@@ -157,14 +157,20 @@ def _layer_key(layer: int | None) -> str:
 
 
 FORCED = ("attn.topk", "router.picks")
-INPUTS = ("in", "engram.in", "attn.pre_mix")
+# a layer's inputs: `in` (engram.in where the Engram step runs), attn.pre_mix, and the compressed KV and index keys a KV
+# source hands down, fired after that layer, so it still runs on its own compressor (user's decision, round 2 Q2)
+INPUTS = ("in", "engram.in", "attn.pre_mix", "cache.compress_kv", "cache.index_k")
+# attn.topk ties where the index source's indexer.score is REF's own, not the forced golden one (round 2 Q1): a
+# differing index ties when its score is within TIE_TOL times the row's largest |score| of the k-th score
+TIE_TOL = 1e-2
 
 
 class TeacherForcing:
     """Hooks that replace REF's values at `points` with the golden ones of the same phase, step and layer.
 
     inputs=True also replaces each layer's input, `in` (at Engram layers `engram.in`, the input of the Engram step that
-    produces `in`), and `attn.pre_mix`, so each layer runs on the golden input. Under last_n only the golden prefill
+    produces `in`), `attn.pre_mix`, and at KV sources `cache.compress_kv` and `cache.index_k`, so each layer runs on
+    the golden input; a KV source itself still runs on its own compressor. Under last_n only the golden prefill
     rows of a positional point are replaced. Register a comparison hook before it to see REF's own values."""
 
     def __init__(
@@ -301,26 +307,32 @@ def _membership(idx: torch.Tensor, n: int) -> torch.Tensor:
     return out[:, :n]
 
 
-def _ties(a: torch.Tensor, b: torch.Tensor, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _ties(
+    a: torch.Tensor, b: torch.Tensor, scores: torch.Tensor, tol: float = 0.0
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """For [R, N] membership masks a (golden) and b: per row whether the sets are equal modulo ties of scores [R, N]
-    (the rule of topk_sets_equal_modulo_ties), and the largest |score - k-th score| over the symmetric difference
-    (0 where the sets are equal)."""
+    (the rule of topk_sets_equal_modulo_ties), the largest |score - k-th score| over the symmetric difference (0 where
+    the sets are equal), and the row's largest finite |score|."""
     k = a.sum(-1)
     kth = scores.sort(dim=-1, descending=True).values.gather(1, (k - 1).clamp(min=0).unsqueeze(1))
     diff = a ^ b
-    gap = torch.where(diff, (scores.double() - kth.double()).abs(), 0.0).nan_to_num(nan=0.0, posinf=0.0)
-    return (k == b.sum(-1)) & (diff <= (scores == kth)).all(-1), gap.amax(-1)
+    dist = (scores.double() - kth.double()).abs()
+    scale = torch.where(scores.isfinite(), scores.double().abs(), 0.0).amax(-1, keepdim=True)
+    tied = (scores == kth) | (dist <= tol * scale)
+    gap = torch.where(diff, dist, 0.0).nan_to_num(nan=0.0, posinf=0.0)
+    return (k == b.sum(-1)) & (diff <= tied).all(-1), gap.amax(-1), scale.squeeze(-1)
 
 
 def topk_sets_equal_modulo_ties(
-    golden_idx: torch.Tensor, other_idx: torch.Tensor, other_scores: torch.Tensor
+    golden_idx: torch.Tensor, other_idx: torch.Tensor, other_scores: torch.Tensor, *, tol: float = 0.0
 ) -> torch.Tensor:
     """Per row of [R, K] indices (-1 = no index): the two sets of valid indices are equal, or have the same size k and
-    every index in their symmetric difference scores exactly the k-th largest of other_scores [R, N] in that row."""
+    every index in their symmetric difference scores exactly the k-th largest of other_scores [R, N] in that row, or,
+    with tol > 0, within tol times the row's largest finite |score| of it."""
     if golden_idx.size(0) != other_idx.size(0) or other_scores.size(0) != golden_idx.size(0):
         raise ValueError(f"row counts differ: {golden_idx.size(0)}, {other_idx.size(0)}, {other_scores.size(0)}")
     n = other_scores.size(1)
-    return _ties(_membership(golden_idx, n), _membership(other_idx, n), other_scores)[0]
+    return _ties(_membership(golden_idx, n), _membership(other_idx, n), other_scores, tol)[0]
 
 
 # --- comparing a Model against a model set
@@ -379,7 +391,7 @@ def _float_metrics(v: torch.Tensor, g: torch.Tensor) -> dict:
     }
 
 
-def _set_metrics(gold: torch.Tensor, own: torch.Tensor, scores: torch.Tensor | None) -> dict:
+def _set_metrics(gold: torch.Tensor, own: torch.Tensor, scores: torch.Tensor | None, tol: float = 0.0) -> dict:
     """rows, unequal and untied of two [R, N] membership masks: the rows whose sets differ, and those whose
     difference the ties of scores [R, N] do not explain (every differing row without scores). With scores, gaps: per
     untied row, the largest |score - k-th score| of a differing index, relative to the row's largest finite |score|
@@ -388,8 +400,8 @@ def _set_metrics(gold: torch.Tensor, own: torch.Tensor, scores: torch.Tensor | N
     m = {"rows": gold.size(0), "unequal": int(unequal.sum())}
     if scores is None:
         return m | {"untied": m["unequal"]}
-    tied, gap = _ties(gold, own, scores)
-    scale = torch.where(scores.isfinite(), scores.double().abs(), 0.0).amax(-1).clamp(min=1e-30)
+    tied, gap, scale = _ties(gold, own, scores, tol)
+    scale = scale.clamp(min=1e-30)
     untied = ~tied
     m["untied"] = int(untied.sum())
     gaps = (gap / scale)[untied].sort(descending=True).values.tolist()
@@ -401,8 +413,9 @@ class _Comparer:
     registered after it, that keeps the top-k inputs REF goes on with (router.scores + the gate bias, indexer.score)
     for the tie rule."""
 
-    def __init__(self, model: Model, info: dict, reader: _Reader, names: frozenset[str]):
+    def __init__(self, model: Model, info: dict, reader: _Reader, names: frozenset[str], forced: frozenset[str]):
         self.model, self.args, self.info, self.reader, self.names = model, model.args, info, reader, names
+        self.forced = forced
         self.points: dict[str, dict[str, dict]] = {}
         self.kl: list[float] = []
         self.top1: list[int] = []
@@ -452,7 +465,8 @@ class _Comparer:
 
     def _topk(self, ctx: HookContext, value: torch.Tensor, own: torch.Tensor, gold: torch.Tensor) -> dict:
         """The window columns must be equal; the compressed ones, minus the window offset, are sets judged on the
-        index source's indexer.score (Attention.forward, model.py L770ff: window_kv then compress_kv)."""
+        index source's indexer.score (Attention.forward, model.py L770ff: window_kv then compress_kv): exact ties
+        where that score is the forced golden one, else ties within TIE_TOL (tie_tol)."""
         layer, args = ctx.layer, self.args
         if ctx.phase == "prefill":
             width, offset = min(value.size(1), args.window_size), value.size(1)
@@ -464,14 +478,16 @@ class _Comparer:
             return m
         source = max(s for s in args.index_source_layers if s <= layer)
         scores = self._scores.get((ctx.phase, ctx.start_pos, "indexer.score", source))
+        file = self.reader.opened.get((phase_key(ctx.phase, self.reader.step(ctx)), str(source)), frozenset())
+        tol = 0.0 if "indexer.score" in self.forced and "indexer.score" in file else TIE_TOL
         own_c, gold_c = (torch.where(t[:, width:] >= 0, t[:, width:] - offset, -1) for t in (own, gold))
         n = scores.size(1) if scores is not None else int(max(own_c.max(), gold_c.max())) + 1
-        c = _set_metrics(_membership(gold_c, n), _membership(own_c, n), scores)
+        c = _set_metrics(_membership(gold_c, n), _membership(own_c, n), scores, tol) | {"tie_tol": tol}
         if window_unequal.any():  # a differing window row counts once, whatever its compressed columns
             c_rows = (_membership(gold_c, n) != _membership(own_c, n)).any(-1)
             m["unequal"] = int((window_unequal | c_rows).sum())
             m["untied"] = m["unequal"] if scores is None else int(window_unequal.sum()) + c["untied"]
-            return m | {k: v for k, v in c.items() if k.startswith("gap")}
+            return m | {k: v for k, v in c.items() if k.startswith(("gap", "tie_tol"))}
         return c
 
     def _candidates(self, ctx: HookContext, own: torch.Tensor, gold: torch.Tensor) -> dict:
@@ -534,7 +550,8 @@ def compare(
     if not 0 <= steps <= info["n_decode"]:
         raise ValueError(f"n_decode must be in 0..{info['n_decode']}, not {n_decode}")
     reader = _Reader(info)
-    comparer = _Comparer(model, info, reader, names)
+    forced = {"free": frozenset(), "forced": frozenset(FORCED), "chain": names}.get(mode, frozenset(FORCED))
+    comparer = _Comparer(model, info, reader, names, forced)
     tie_inputs = {"router.scores"} if "router.picks" in names else set()
     tie_inputs |= {"indexer.score"} if names & {"attn.topk", "indexer.candidates"} else set()
     handles, forcing = [model.add_hook(comparer.hook, names | {"logits"})], None

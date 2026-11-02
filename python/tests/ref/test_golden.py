@@ -175,6 +175,16 @@ def test_topk_sets_of_different_sizes_are_unequal_even_when_tied():
     assert golden.topk_sets_equal_modulo_ties(g, o, scores).tolist() == [False]
 
 
+def test_topk_sets_accept_near_ties_within_a_tolerance_of_the_rows_largest_score():
+    # k = 2; the 2nd largest score is 2.0, the largest |score| 10.0: with tol 1e-2 an index within 0.1 of 2.0 ties
+    g = torch.tensor([[0, 1], [0, 1]])
+    o = torch.tensor([[0, 2], [0, 3]])
+    scores = torch.tensor([[10.0, 2.0, 1.95, 1.0], [10.0, 2.0, 1.95, 1.85]])
+
+    assert golden.topk_sets_equal_modulo_ties(g, o, scores).tolist() == [False, False]
+    assert golden.topk_sets_equal_modulo_ties(g, o, scores, tol=1e-2).tolist() == [True, False]
+
+
 def test_topk_sets_tie_at_minus_infinity():
     # a masked position (-inf) picked in place of another masked one: both tie at the k-th largest, -inf
     ninf = float("-inf")
@@ -345,19 +355,26 @@ def test_teacher_forcing_hands_on_the_golden_values_of_the_named_points_only(mod
     assert not torch.equal(after.values["prefill", 0, 1, "attn.topk"][0], _golden("fake", "prefill", 0, 1, "attn.topk"))
 
 
-def test_teacher_forcing_with_inputs_also_hands_on_in_and_pre_mix(model, edited):
-    _edit(edited / "prefill/L03.safetensors", "in", lambda t: t * 2)
-    _edit(edited / "prefill/L03.safetensors", "attn.pre_mix", lambda t: t / 2)
+def test_teacher_forcing_with_inputs_also_hands_on_in_pre_mix_and_the_shared_kv(model, edited):
+    # layer 3 is a KV source of the test config (kv_source_layers 1 and 3): its caches reach layer 4
+    for name, fn in (("in", lambda t: t * 2), ("attn.pre_mix", lambda t: t / 2)):
+        _edit(edited / "prefill/L02.safetensors", name, fn)
+    for name in ("cache.compress_kv", "cache.index_k", "attn.compress_kv", "indexer.k"):
+        _edit(edited / "prefill/L03.safetensors", name, lambda t: t * 2)
     forcing = golden.TeacherForcing(model, "fake", inputs=True)
-    after = Recorder(model, ["in", "attn.pre_mix"])
+    after = Recorder(
+        model, ["in", "attn.pre_mix", "cache.compress_kv", "cache.index_k", "attn.compress_kv", "indexer.k"]
+    )
     try:
         _run(model, golden.golden_prompt("fake"))
     finally:
         after.handle.remove()
         forcing.close()
 
-    for name in ("in", "attn.pre_mix"):
-        assert torch.equal(after.values["prefill", 0, 3, name][0], _golden("fake", "prefill", 0, 3, name))
+    for layer, name in ((2, "in"), (2, "attn.pre_mix"), (3, "cache.compress_kv"), (3, "cache.index_k")):
+        assert torch.equal(after.values["prefill", 0, layer, name][0], _golden("fake", "prefill", 0, layer, name)), name
+    for name in ("attn.compress_kv", "indexer.k"):  # the source layer runs on its own compressor
+        assert not torch.equal(after.values["prefill", 0, 3, name][0], _golden("fake", "prefill", 0, 3, name)), name
 
 
 def test_teacher_forcing_under_last_n_hands_on_the_golden_rows_only(model, edited):
@@ -431,6 +448,9 @@ def test_chain_against_refs_own_dump_is_exact_everywhere(model, at_data_dir):
     assert report["sets"]["router.picks"]["2"] == {"rows": T + N_DECODE, "unequal": 0, "untied": 0, "gap": 0.0}
     assert report["sets"]["indexer.candidates"]["3"] == {"rows": T + N_DECODE, "unequal": 0, "untied": 0, "gap": 0.0}
     assert report["missing"] == []
+    # the golden indexer.score is forced at every index source here, so ties are exact
+    tols = {pts["attn.topk"].get("tie_tol") for pts in report["points"]["prefill"].values() if "attn.topk" in pts}
+    assert tols == {None, 0.0}  # None: a window-only layer
     assert report["commit"] == dump.commit() and report["torch"] == torch.__version__
     assert report["rounding"] == "official" and report["wall_s"] > 0 and report["peak_rss_anon"] > 0
 
@@ -467,13 +487,8 @@ def test_a_reordered_topk_row_is_an_equal_set(model, edited):
 
     report = golden.compare(model, "fake", "free")
 
-    assert report["points"]["prefill"]["2"]["attn.topk"] == {
-        "rows": T,
-        "unequal": 0,
-        "untied": 0,
-        "gap": 0.0,
-        "gaps": [],
-    }
+    topk = report["points"]["prefill"]["2"]["attn.topk"]
+    assert topk == {"rows": T, "unequal": 0, "untied": 0, "gap": 0.0, "gaps": [], "tie_tol": golden.TIE_TOL}
 
 
 def test_a_golden_point_ref_never_fires_is_missing(model, edited):
