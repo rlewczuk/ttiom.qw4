@@ -27,7 +27,7 @@ from ...convert.source_files import fds_on as _fds_on
 from ...convert.source_files import linked_copy as _linked_copy
 from ...convert.source_files import replace as _replace
 from ...convert.source_files import stored_bytes as _stored_bytes
-from ...ref.formats_doc import section
+from .formats_doc import section
 
 Q = gguf.GGMLQuantizationType
 V = gguf.GGUFValueType

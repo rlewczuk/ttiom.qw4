@@ -22,7 +22,7 @@ def test_registry_imports_no_client_or_eval():
     code = (
         "import sys\n"
         "from ttiom.models import model_data\n"
-        "model_data('deepseek-v4.1-flash'); model_data('qwen4-35b-a3b')\n"
+        "model_data('qwen4-35b-a3b')\n"
         "print(sorted(m for m in sys.modules if m.startswith(('ttiom.client', 'ttiom.eval'))))\n"
     )
     run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=T)
@@ -30,7 +30,7 @@ def test_registry_imports_no_client_or_eval():
     assert run.stdout == "[]\n"
 
 
-@pytest.mark.parametrize("model", ["deepseek", "qwen4"])
+@pytest.mark.parametrize("model", ["qwen4"])
 def test_served_name_is_ready_model(model, engine_bin):
     with Engine(engine=engine_bin, fake=True, sets=[f"fake.model={model}"]) as engine:
         served = engine.wait_ready(timeout=T)["model"]

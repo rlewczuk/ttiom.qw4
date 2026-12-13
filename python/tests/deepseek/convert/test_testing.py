@@ -27,7 +27,7 @@ from ttiom.ref.ista import shard_files
 from ttiom.ref.weights import CheckpointSource, checkpoint_layout
 
 from ...convert import checks
-from ...ref.formats_doc import section
+from .formats_doc import section
 
 
 def test_mini_shape_defaults_and_engram_rows():

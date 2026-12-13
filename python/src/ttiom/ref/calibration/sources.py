@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The pinned sources file (calibration_sources.json), and the download of its files over plain HTTPS."""
+"""The pinned sources file (calibration_sources_qwen4.json), and the download of its files over plain HTTPS."""
 
 import dataclasses
 import hashlib
@@ -17,8 +17,8 @@ CODING_SESSION = "coding-session"
 QWEN4 = "qwen4"
 ALLOWED_LICENSES = frozenset({"CC0", "CC-BY", "CC-BY-SA", "ODC-BY", "MIT", "Apache-2.0"})
 HUB = "https://huggingface.co/datasets"
-COMMITTED = Path(__file__).resolve().parents[1] / "calibration_sources.json"
-COMMITTED_QWEN4 = Path(__file__).resolve().parents[1] / "calibration_sources_qwen4.json"
+COMMITTED = Path(__file__).resolve().parents[1] / "calibration_sources_qwen4.json"
+COMMITTED_QWEN4 = COMMITTED
 _LIMITS = ("max_tokens", "long_tokens", "total_tokens", "share_tolerance", "language_share", "min_languages")
 _HEX40, _HEX64 = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{64}")
 _RETRIES = 3
@@ -173,15 +173,11 @@ def load(path: Path | str = COMMITTED) -> Sources:
     limits = raw.get("limits") or {}
     _require(all(k in limits for k in _LIMITS), where, f"limits must have {', '.join(_LIMITS)}")
     model = raw.get("model")
-    _require(model in (None, QWEN4), where, f"model {model!r} is not {QWEN4} (or absent, for DeepSeek)")
-    order = CATEGORIES + ((CODING_SESSION,) if model == QWEN4 else ())
+    _require(model == QWEN4, where, f"model {model!r} is not {QWEN4}")
+    order = CATEGORIES + (CODING_SESSION,)
     categories = raw.get("categories") or {}
     _require(tuple(categories) == order, where, f"categories must be {', '.join(order)}, in this order")
-    stoplist = None
-    if model == QWEN4:
-        stoplist = _stoplist(raw.get("stoplist"), where)
-    else:
-        _require("stoplist" not in raw, where, "a stoplist is Qwen's only")
+    stoplist = _stoplist(raw.get("stoplist"), where)
     datasets = tuple(_dataset(d, categories) for d in raw.get("datasets") or [])
     keys = [d.key for d in datasets]
     _require(len(set(keys)) == len(keys), where, "dataset keys must be unique")

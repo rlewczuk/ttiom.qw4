@@ -29,7 +29,6 @@ PRUNED_DIRS = (
     ".cache",
     "generated",
     "python/.venv",
-    "tools/golden/.venv",
     "src/__pycache__",
 )
 

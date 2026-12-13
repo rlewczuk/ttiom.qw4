@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Each Model's committed speed prompts (ttiom-quality speed-ids writes the ids files; tests/quality/test_speed_ids.py
-regenerates them): their format, lead id, batch prompt set and Teacher-set check; DeepSeek's moved unchanged."""
+"""Qwen4's committed speed prompts (ttiom-quality speed-ids writes the ids files; tests/quality/test_speed_ids.py
+regenerates them): their format, lead id, batch prompt set and Teacher-set check."""
 
 import hashlib
 import json
@@ -11,14 +11,6 @@ from ttiom.eval import batch, cli, prompt, speed
 from ttiom.models import MODELS, by_id
 from ttiom.quality.speed_ids import overlaps, teacher_sets
 
-# The sha256 of DeepSeek's files when they were python/src/ttiom/eval/data/<name> (19a5977f).
-DEEPSEEK_SHA256 = {
-    "speed-prompt.txt": "ab0ac2641b3d7ffd48b3a4eff0622877e160151e2b90749877cb60618dfc0928",
-    "speed-prompt.ids.json": "a4e2ac2fc6426245e2b7c63477a1ceb075cc40f7f66b46914bf92123fc71700a",
-    "speed-prompt-32k.txt": "c93edf0b2c460311618e53ede14d50e295bdc1da7efc033a9b9147482a39b33d",
-    "speed-prompt-32k.ids.json": "2ee0d90937e66c079a090ae225a07036c80918e4e584927bf52ded718e511286",
-    "batch-prompts.json": "2aa4f1fe495a52b6db7f69d85f794f845f59687c25490d9286c7fb04711e47a4",
-}
 QWEN_VOCAB = 248_320
 PAIRS = pytest.mark.parametrize("tokens", sorted(prompt.NAMES))
 EACH = pytest.mark.parametrize("model", MODELS)
@@ -26,11 +18,6 @@ EACH = pytest.mark.parametrize("model", MODELS)
 
 def _committed(model: str, tokens: int) -> dict:
     return json.loads(prompt.pairs(by_id(model).speed_prompts)[tokens][1].read_text())
-
-
-def test_deepseek_files_are_the_former_ones():
-    d = by_id("deepseek").speed_prompts
-    assert {n: hashlib.sha256((d / n).read_bytes()).hexdigest() for n in DEEPSEEK_SHA256} == DEEPSEEK_SHA256
 
 
 @EACH
@@ -51,7 +38,6 @@ def test_committed_ids_file(model, tokens):
 def test_qwen_ids_have_no_lead_and_are_in_its_vocabulary(tokens):
     d = _committed("qwen4", tokens)
     assert all(0 <= i < QWEN_VOCAB for i in d["ids"]) and d["ids"][0] != 0
-    assert _committed("deepseek", tokens)["text_sha256"] == d["text_sha256"]  # the same texts
 
 
 @EACH

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ttiom import paths, qwen4
 from ttiom.models import MODELS, by_id
-from ttiom.quality import ids, sessions, speed_ids, teacher
+from ttiom.quality import ids, sessions, speed_ids
 from ttiom.quality.metrics import compare
 from ttiom.quality.rows import read_rows
 from ttiom.qwen4.tokenizer import PINS
@@ -37,39 +37,31 @@ def _count(minimum: int) -> Callable[[str], int]:
 # ids
 
 
-_IDS_OUT = {"deepseek": "set.ids.json", "qwen4": "qwen4.ids.json"}
+_IDS_OUT = {"qwen4": "qwen4.ids.json"}
 
 
 def _ids_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         choices=tuple(_IDS_OUT),
-        default="deepseek",
-        help="whose tokenizer: deepseek (tokenizer.json) or qwen4 ($TTIOM_QWEN4_CHECKPOINT_DIR, specials matched)",
-    )
-    parser.add_argument(
-        "--tokenizer",
-        metavar="FILE",
-        type=Path,
-        help="deepseek only: tokenizer.json (default: $TTIOM_CHECKPOINT_DIR/tokenizer.json)",
+        default="qwen4",
+        help="whose tokenizer: qwen4 ($TTIOM_QWEN4_CHECKPOINT_DIR, specials matched)",
     )
     parser.add_argument(
         "--set", metavar="DIR", type=Path, default=ids.TEXTS_DIR, help="the texts (default data/teacher)"
     )
     parser.add_argument("--seg-tokens", metavar="N", type=_count(2), default=ids.SEG_TOKENS, help="ids per segment")
-    parser.add_argument("--out", metavar="FILE", type=Path, help="default: <set>/set.ids.json, <set>/qwen4.ids.json")
+    parser.add_argument("--out", metavar="FILE", type=Path, help="default: <set>/qwen4.ids.json")
 
 
-def _encoder(model: str, tokenizer: Path | None = None) -> tuple[Callable[[str], list[int]], str]:
+def _encoder(model: str) -> tuple[Callable[[str], list[int]], str]:
     """The Model's tokenizer as an encode function (special texts matched) and the sha256 naming its file."""
-    if model == "qwen4":
-        tok = qwen4.tokenizer()
-        return (lambda text: tok.tokenize_segment(text, allow_special=True)), PINS["tiktoken.model"]
-    return ids.deepseek_encode(tokenizer or paths.checkpoint_dir() / "tokenizer.json")
+    tok = qwen4.tokenizer()
+    return (lambda text: tok.tokenize_segment(text, allow_special=True)), PINS["tiktoken.model"]
 
 
 def _ids(args: argparse.Namespace) -> int:
-    encode, sha = _encoder(args.model, args.tokenizer)
+    encode, sha = _encoder(args.model)
     data = ids.make_ids(encode, sha, args.set, args.seg_tokens)
     out = args.out or args.set / _IDS_OUT[args.model]
     ids.write_ids(out, data)
@@ -105,30 +97,6 @@ def _speed_ids(args: argparse.Namespace) -> int:
     out = args.out or out
     out.write_text(json.dumps(data) + "\n")
     print(f"wrote {out}: {len(data['ids'])} ids")
-    return 0
-
-
-# teacher
-
-
-def _teacher_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--source", choices=("golden", "ref"), default="golden", help="where the logits come from")
-    parser.add_argument("--ids", metavar="FILE", type=Path, default=ids.TEXTS_DIR / "set.ids.json", help="the ids file")
-    parser.add_argument("--out", metavar="DIR", type=Path, help="default: $TTIOM_DATA_DIR/teacher")
-    parser.add_argument("--checkpoint", metavar="DIR", type=Path, help="for ref (default: $TTIOM_CHECKPOINT_DIR)")
-
-
-def _teacher(args: argparse.Namespace) -> int:
-    segments = ids.read_ids(args.ids)
-    out = args.out or paths.data_dir() / "teacher"
-    if args.source == "golden":
-        rows, extra = teacher.from_golden(segments)
-    else:
-        rows, extra = teacher.from_ref(segments, args.checkpoint or paths.checkpoint_dir())
-    teacher.write(out, args.source, args.ids, rows, extra)
-    for s in json.loads((out / "teacher.tsv.seg.json").read_text())["segments"]:
-        print(f"{s['name']:13s} {s['n']:5d}  ppl {s['ppl']:.3f}  top-1 {s['top1']:.3f}")
-    print(f"wrote {out}")
     return 0
 
 
@@ -221,13 +189,12 @@ def _long_sample(args: argparse.Namespace) -> int:
 
 
 COMMANDS: dict[str, Command] = {
-    "ids": Command("tokenize the Teacher's texts into set.ids.json", _ids_arguments, _ids),
+    "ids": Command("tokenize the Teacher's texts into qwen4.ids.json", _ids_arguments, _ids),
     "speed-ids": Command(
         "tokenize a Model's speed prompt text into its ids file (ttiom-eval's speed prompts)",
         _speed_ids_arguments,
         _speed_ids,
     ),
-    "teacher": Command("write the Teacher rows from the golden logits or from REF", _teacher_arguments, _teacher),
     "long-sample": Command(
         "build the Qwen Teacher's long coding-session sample from its recipe (data/teacher/qwen4-long.json)",
         _long_sample_arguments,
@@ -247,8 +214,6 @@ def main(argv: list[str] | None = None) -> int:
         command.add_arguments(sub.add_parser(name, help=command.help, description=command.help))
     try:
         args = parser.parse_args(argv)
-        if args.command == "ids" and args.model == "qwen4" and args.tokenizer is not None:
-            parser.error("ids: --tokenizer is DeepSeek's; qwen4's is $TTIOM_QWEN4_CHECKPOINT_DIR")
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 2
     try:

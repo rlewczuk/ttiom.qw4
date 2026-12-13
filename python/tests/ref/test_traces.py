@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import ast
+import re
 import struct
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -9,9 +11,22 @@ import pytest
 from ttiom.ref import traces, usage_profile
 from ttiom.ref.traces import TraceWriter
 
-from .formats_doc import reading_example
+FORMATS_MD = Path(__file__).resolve().parents[3] / "docs" / "formats.md"
 
-doc_read_trace = reading_example()
+
+def _reading_example():
+    """The `read_trace` of the first ```python block of § Python reading example in docs/formats.md."""
+    text = FORMATS_MD.read_text(encoding="utf-8")
+    m = re.search(r"^#{2,3} Python reading example\n(.*?)(?=^#{1,3} |\Z)", text, re.M | re.S)
+    assert m, f"no heading 'Python reading example' in {FORMATS_MD}"
+    block = re.search(r"^```python\n(.*?)^```", m.group(1), re.M | re.S)
+    assert block, "no ```python block in Python reading example"
+    namespace: dict = {}
+    exec(block.group(1), namespace)
+    return namespace["read_trace"]
+
+
+doc_read_trace = _reading_example()
 QUIET_NAN = 0x7FC00000
 DEEPSEEK = {"writer": "ttiom.ref calibration", "experts": 384, "model": "DeepSeek-V4.1-Flash-1017"}
 

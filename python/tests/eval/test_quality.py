@@ -22,7 +22,7 @@ from ttiom.quality.rows import read_rows, write_rows
 from .conftest import OLD_V1_HEAD, V1_SCORE, T, write_stub
 
 CONFIGS = ("default", "cpu-repro")
-SETS = ["fake.salt=7", "placement.profile.shipped_only=false"]
+SETS = ["fake.model=qwen4", "fake.salt=7", "placement.profile.shipped_only=false"]
 COMMON = (
     "kind started finished engine_cmd ttiom_commit ttiom_dirty tt_metal_commit model_dir manifest host overrides "
     "out configs"
@@ -50,7 +50,7 @@ def run(engine_bin, tmp_path_factory):
     ids = _ids_file(tmp / "ids.json")
     teacher = tmp / "teacher.tsv"
     segments = {s["name"]: fake_ids(s["ids"]) for s in json.loads(ids.read_text())["segments"]}
-    with Engine(engine=engine_bin, fake=True) as engine:
+    with Engine(engine=engine_bin, fake=True, sets=["fake.model=qwen4"]) as engine:
         engine.wait_ready(T)
         write_rows(teacher, score_segments(engine, segments, timeout=T))
     out = tmp / "out"
@@ -256,7 +256,18 @@ def test_configs_default_alone(run, engine_bin, tmp_path, monkeypatch):
     _, _, ids, teacher, _ = run
     monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
     out = tmp_path / "out"
-    argv = ["quality", "--fake", "--engine", str(engine_bin), "--ids", str(ids), "--teacher", str(teacher)]
+    argv = [
+        "quality",
+        "--fake",
+        "--engine",
+        str(engine_bin),
+        "--ids",
+        str(ids),
+        "--teacher",
+        str(teacher),
+        "--set",
+        "fake.model=qwen4",
+    ]
     assert cli.main([*argv, "--out", str(out), "--configs", "default"]) == 0
     summary = json.loads((out / "summary.json").read_text())
     assert [c["name"] for c in summary["configs"]] == ["default"]

@@ -59,7 +59,7 @@ def _trace(tmp_path, **kw):
 def test_the_table_has_each_models_shape_and_rule():
     assert (QWEN.layers, QWEN.experts, QWEN.k, QWEN.weight_sum) == (40, 256, 8, 1.0)
     assert QWEN.name == "Qwen4-35B-A3B" and QWEN.sources == ("teacher",) and QWEN.max_document_tokens == 32_768
-    assert models.of({"model": "qwen4"}) is QWEN and models.of({}) is models.DEEPSEEK
+    assert models.of({"model": "qwen4"}) is QWEN
     assert build.default_out(QWEN) == build.CHECKOUT / "data/usage-profile-qwen4"
     with pytest.raises(ValueError, match="'llama'"):
         models.of({"model": "llama"})
@@ -103,7 +103,7 @@ def test_another_models_source_is_refused(tmp_path, fake, source, capsys):
         _trace(tmp_path, source=source, layers=2, traces=tmp_path / "t")
     argv = ["profile", "trace", "--calibration", str(tmp_path / "cal"), "--source", source, "--traces", "x"]
     assert cli.main(argv) == 2
-    assert "usage error" in capsys.readouterr().err
+    assert "invalid choice" in capsys.readouterr().err
     assert fake.calls() == []
 
 
@@ -263,15 +263,7 @@ def test_the_default_out_refuses_a_partial_run(tmp_path, monkeypatch, kw):
     assert not (tmp_path / "checkout").exists()
 
 
-# compare and all
-
-
-def test_compare_refuses_a_qwen_set_naming_the_model(tmp_path, capsys):
-    traces = _traced(tmp_path, layers=2)
-    build.build(traces, tmp_path / "out", tmp_path / "cal")
-    argv = ["profile", "compare", "--calibration", str(tmp_path / "cal"), "--out", str(tmp_path / "out")]
-    assert cli.main(argv) == 1
-    assert "Qwen4-35B-A3B's Calibration Set, which has no reference profile" in capsys.readouterr().err
+# all
 
 
 def test_all_ends_after_build_on_a_qwen_set(tmp_path, fake, data_dir, monkeypatch, capsys):
@@ -283,7 +275,7 @@ def test_all_ends_after_build_on_a_qwen_set(tmp_path, fake, data_dir, monkeypatc
     argv += ["--traces", str(tmp_path / "t"), "--out", str(tmp_path / "out")]
     assert cli.main(argv) == 0
     out = capsys.readouterr().out
-    assert "profile: 4 layers, 1200 tokens" in out and "no compare: Qwen4-35B-A3B" in out
+    assert "profile: 4 layers, 1200 tokens" in out
     assert usage_profile.check(tmp_path / "out/usage-profile.shipped", 4, 256).k == 8
     assert not (tmp_path / "cal/compare.json").exists()
 

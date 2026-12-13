@@ -10,7 +10,6 @@ from pathlib import Path
 
 from ttiom.quality.ids import TEXTS_DIR
 from ttiom.ref.calibration import reader, rules, sources
-from ttiom.ref.tokenizer import Tokenizer
 
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 
@@ -104,20 +103,18 @@ def _recount(cal: dict, docs: list[reader.Document]) -> tuple[dict, list[str]]:
 def check(
     dir: Path | str | None = None,
     teacher_dir: Path = TEXTS_DIR,
-    tokenizer: Tokenizer | None = None,
     *,
     renderer=None,
     long_ids: Path | None = None,
 ) -> Findings:
-    """The findings of the set in dir (default $TTIOM_DATA_DIR/calibration) against calibration.json, the length
-    bounds, the span rules, the totals and shares, and the overlap with the Teacher texts; for a Qwen set (its
-    calibration.json's `model`) also with the long sample (long_ids, default its long.ids.json) outside the stoplist
-    rebuilt from dir/sources. renderer defaults to the Model's: DeepSeek's on tokenizer (default the checkpoint's),
-    or Qwen's production renderer."""
+    """The findings of the set in dir (default $TTIOM_DATA_DIR/calibration-qwen4) against calibration.json, the length
+    bounds, the span rules, the totals and shares, and the overlap with the Teacher texts and the long sample
+    (long_ids, default its long.ids.json) outside the stoplist rebuilt from dir/sources. renderer defaults to Qwen's
+    production renderer."""
     dir = Path(dir) if dir is not None else reader.default_dir()
     cal = json.loads((dir / "calibration.json").read_text())
     rule = rules.for_model(cal.get("model"), teacher_dir, long_ids)
-    renderer = renderer if renderer is not None else rule.checker(tokenizer)
+    renderer = renderer if renderer is not None else rule.checker()
     over = cal["overlap"]
     out, dropped = [], over["dropped"]
     ids_sha = hashlib.sha256((dir / "ids.u32").read_bytes()).hexdigest()

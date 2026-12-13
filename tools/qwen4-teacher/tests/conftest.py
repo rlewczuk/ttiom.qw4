@@ -163,4 +163,6 @@ def repo_ids():
 @pytest.fixture(scope="session")
 def opt_in_text() -> str:
     """The opt-in tests' docs/ and src/ text, for the default test that it stays fixed."""
+    if not (Path(__file__).resolve().parents[3] / ".git").exists():
+        pytest.skip("no .git in remote mirror")
     return _text_at(TEXT_REVISION, ["docs", "src"])

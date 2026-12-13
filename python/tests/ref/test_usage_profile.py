@@ -1,11 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
+import re
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from ttiom.ref import usage_profile
 from ttiom.ref.usage_profile import UsageProfile
 
-from .formats_doc import usage_profile_example
+FORMATS_MD = Path(__file__).resolve().parents[3] / "docs" / "formats.md"
+
+
+def _usage_profile_example() -> bytes:
+    """The 192 bytes of the hexdump after `**Example:**` in docs/formats.md § Usage Profile."""
+    text = FORMATS_MD.read_text(encoding="utf-8")
+    m = re.search(r"^#{2,3} Usage Profile\n(.*?)(?=^#{1,2} |\Z)", text, re.M | re.S)
+    assert m, f"no heading 'Usage Profile' in {FORMATS_MD}"
+    section = m.group(1)
+    start = section.index("**Example:**")
+    block = re.search(r"^```\n(.*?)^```", section[start:], re.M | re.S)
+    assert block, "no ``` block in Usage Profile"
+    data = bytearray()
+    for line in block.group(1).splitlines():
+        hexpart = line.split("|", 1)[0].split(None, 1)[1]
+        data += bytes.fromhex(hexpart)
+    assert len(data) == 192, len(data)
+    return bytes(data)
+
 
 # docs/formats.md § Usage Profile, Example: its parameters as the prose gives them.
 EXAMPLE = dict(counts=[[3, 0, 4, 1], [2, 2, 0, 4]], k=2, tokens=4, source="example", model="example-2x4")
@@ -14,7 +35,7 @@ EXAMPLE = dict(counts=[[3, 0, 4, 1], [2, 2, 0, 4]], k=2, tokens=4, source="examp
 def test_write_gives_the_doc_example_bytes(tmp_path):
     path = tmp_path / "p.bin"
     usage_profile.write(path, UsageProfile(**EXAMPLE))
-    assert path.read_bytes() == usage_profile_example()
+    assert path.read_bytes() == _usage_profile_example()
 
 
 @pytest.mark.parametrize("delta", [-1, 1])
@@ -67,7 +88,7 @@ def _assert_profile(got, want):
 
 def test_read_of_the_doc_example_bytes(tmp_path):
     path = tmp_path / "p.bin"
-    path.write_bytes(usage_profile_example())
+    path.write_bytes(_usage_profile_example())
     got = usage_profile.read(path)
     _assert_profile(got, UsageProfile(**EXAMPLE))
     got.counts[0, 0] += 1  # a writable copy
@@ -97,14 +118,14 @@ def test_a_40x384_profile_round_trips_through_write_read_and_check(tmp_path):
     ],
 )
 def test_read_refuses_a_bad_header(tmp_path, offset, value, match):
-    data = bytearray(usage_profile_example())
+    data = bytearray(_usage_profile_example())
     data[offset : offset + len(value)] = value
     (tmp_path / "p.bin").write_bytes(data)
     with pytest.raises(ValueError, match=match):
         usage_profile.read(tmp_path / "p.bin")
 
 
-@pytest.mark.parametrize("data", [usage_profile_example()[:-8], usage_profile_example() + bytes(8), b"TTIOM-UP"])
+@pytest.mark.parametrize("data", [_usage_profile_example()[:-8], _usage_profile_example() + bytes(8), b"TTIOM-UP"])
 def test_read_refuses_a_file_of_the_wrong_size(tmp_path, data):
     (tmp_path / "p.bin").write_bytes(data)
     with pytest.raises(ValueError):
@@ -112,7 +133,7 @@ def test_read_refuses_a_file_of_the_wrong_size(tmp_path, data):
 
 
 def test_read_accepts_a_minor_1_file_with_a_longer_header(tmp_path):
-    data = usage_profile_example()
+    data = _usage_profile_example()
     patched = bytearray(data[:128])
     patched[10:12] = (1).to_bytes(2, "little")
     patched[12:16] = (136).to_bytes(4, "little")

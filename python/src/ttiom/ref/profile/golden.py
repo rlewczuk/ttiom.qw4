@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One trace batch as its own process: flock on ram.lock, then gpu.lock, then timeout, then the source's command:
-scripts/golden trace (golden) or scripts/qwen4-teacher trace (teacher).
+"""One trace batch as its own process: flock on ram.lock, then gpu.lock, then timeout, then scripts/qwen4-teacher
+trace.
 
 The batch runs in its own session. GNU timeout puts itself into a process group of its own, so stopping a batch
 signals every process of the session (found in /proc), not one group."""
@@ -14,7 +14,6 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parents[5]
-GOLDEN = [str(CHECKOUT / "scripts" / "golden")]
 TEACHER = [str(CHECKOUT / "scripts" / "qwen4-teacher")]
 LOCK_WAIT_S, TIMEOUT_S, KILL_AFTER_S = 600, 900, 30
 BUSY = 75  # flock -E: a lock stayed busy for lock_wait_s
@@ -27,7 +26,7 @@ _HINTS = {
 
 
 class RunError(ValueError):
-    """A batch or --finish failed; the message names the batch."""
+    """A batch failed; the message names the batch."""
 
 
 class Signalled(BaseException):
@@ -54,16 +53,16 @@ def signals() -> Iterator[None]:
 
 
 def command(source: str) -> list[str]:
-    """The batch command of a trace source (read at the call, so tests can patch GOLDEN and TEACHER)."""
-    return {"golden": GOLDEN, "teacher": TEACHER}[source]
+    """The batch command of a trace source (read at the call, so tests can patch TEACHER)."""
+    return {"teacher": TEACHER}[source]
 
 
 def command_name(source: str) -> str:
-    return {"golden": "scripts/golden trace", "teacher": "scripts/qwen4-teacher trace"}[source]
+    return {"teacher": "scripts/qwen4-teacher trace"}[source]
 
 
 def batch_command(
-    golden: Sequence[str],
+    cmd: Sequence[str],
     lock_dir: Path,
     batch_file: Path,
     out: Path,
@@ -81,7 +80,7 @@ def batch_command(
     ]
     timeout = ["timeout", "-k", f"{kill_after_s:g}", f"{timeout_s:g}"]
     trace = ["trace", "--batch", str(batch_file), "--out", str(out), "--layers", str(layers)]
-    return [*flock, *timeout, *golden, *trace]
+    return [*flock, *timeout, *cmd, *trace]
 
 
 def _session(sid: int) -> list[int]:
@@ -116,7 +115,7 @@ def run_batch(
     *,
     log: Callable[[str], None],
     kill_after_s: float = KILL_AFTER_S,
-    what: str = "scripts/golden trace",
+    what: str = "scripts/qwen4-teacher trace",
 ) -> float:
     """Run one batch, retrying while a lock is busy; the seconds it took, lock waits included. RunError on a failure;
     on any exception (Signalled) the batch's session is killed and waited for first."""
@@ -135,10 +134,3 @@ def run_batch(
             hint = f" ({_HINTS[code]})" if code in _HINTS else ""
             raise RunError(f"batch {batch}: {what} exited {code}{hint}; a rerun resumes from this batch")
         log(f"batch {batch}: a lock stayed busy (exit 75); retrying")
-
-
-def finish(golden: Sequence[str], staging: Path, rel: str = "traces/calibration") -> None:
-    """scripts/golden trace --finish STAGING --set REL, without locks."""
-    code = subprocess.run([*golden, "trace", "--finish", str(staging), "--set", rel], stdout=2).returncode
-    if code != 0:
-        raise RunError(f"scripts/golden trace --finish {staging} --set {rel} exited {code}")

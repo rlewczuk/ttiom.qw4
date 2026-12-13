@@ -18,17 +18,17 @@ from ttiom.models import by_id
 
 from .conftest import BATCH_V1, BATCH_V1_TOKENS, OLD_V1_HEAD, write_stub
 
-# --- the prompt set (both Models': tests/eval/test_prompt.py; here DeepSeek's by hand)
+# --- the prompt set (Qwen4's by hand)
 
-DEEPSEEK = by_id("deepseek").speed_prompts
+QWEN4 = by_id("qwen4").speed_prompts
 
 
 def test_the_committed_file_is_the_formula():
-    data = json.loads((DEEPSEEK / prompt.BATCH).read_text())
-    ids_path = prompt.pairs(DEEPSEEK)[prompt.TOKENS][1]
+    data = json.loads((QWEN4 / prompt.BATCH).read_text())
+    ids_path = prompt.pairs(QWEN4)[prompt.TOKENS][1]
     assert data["version"] == "v1"
     assert data["sha256"] == hashlib.sha256(ids_path.read_bytes()).hexdigest()
-    assert (DEEPSEEK / prompt.BATCH).read_text() == batch.prompts_json(ids_path)
+    assert (QWEN4 / prompt.BATCH).read_text() == batch.prompts_json(ids_path)
     lengths = [e["tokens"] for e in data["prompts"]]
     assert len(lengths) == 32 == len(set(lengths))
     assert (min(lengths), max(lengths), sum(lengths)) == (100, 2000, 33585)
@@ -38,19 +38,19 @@ def test_the_committed_file_is_the_formula():
 
 
 def test_prompts_are_the_lead_then_the_speed_prompt_slice():
-    ids = prompt.read_prompt(prompt.pairs(DEEPSEEK)[prompt.TOKENS][1])
-    ps = batch.read_prompts(DEEPSEEK, 0)
+    ids = prompt.read_prompt(prompt.pairs(QWEN4)[prompt.TOKENS][1])
+    ps = batch.read_prompts(QWEN4, 0)
     assert [len(p) for p in ps] == [e["tokens"] for e in batch.entries()]
     assert ps[3] == [0, *ids[3064:3592]]
     assert all(p[0] == 0 for p in ps)
-    assert batch.read_prompts(DEEPSEEK, None)[3] == ids[3063:3592]  # no lead: the slice from the offset
+    assert batch.read_prompts(QWEN4, None)[3] == ids[3063:3592]  # no lead: the slice from the offset
 
 
 @pytest.fixture
 def copy(tmp_path):
-    """A copy of DeepSeek's batch-prompts.json and 8K ids file."""
-    for name in (prompt.BATCH, prompt.pairs(DEEPSEEK)[prompt.TOKENS][1].name):
-        (tmp_path / name).write_bytes((DEEPSEEK / name).read_bytes())
+    """A copy of Qwen4's batch-prompts.json and 8K ids file."""
+    for name in (prompt.BATCH, prompt.pairs(QWEN4)[prompt.TOKENS][1].name):
+        (tmp_path / name).write_bytes((QWEN4 / name).read_bytes())
     return tmp_path
 
 
@@ -228,7 +228,18 @@ def speed(engine_bin, tmp_path_factory):
     tmp = tmp_path_factory.mktemp("batch-speed")
     out = tmp / "out"
     # 1 ms a step, so that the client's stamps follow the engine's steps
-    argv = ["batch-speed", "--fake", "--engine", str(engine_bin), "--out", str(out), "--set", "fake.step_ms=1"]
+    argv = [
+        "batch-speed",
+        "--fake",
+        "--engine",
+        str(engine_bin),
+        "--out",
+        str(out),
+        "--set",
+        "fake.model=qwen4",
+        "--set",
+        "fake.step_ms=1",
+    ]
     assert _cli(tmp, argv) == 0
     return tmp, out, json.loads((out / "summary.json").read_text())
 
@@ -264,7 +275,18 @@ def test_batch_speed_report(speed):
 
 def test_batch_speed_sessions_selects_configurations(engine_bin, tmp_path):
     out = tmp_path / "out"
-    argv = ["batch-speed", "--fake", "--engine", str(engine_bin), "--out", str(out), "--set", "fake.step_ms=1"]
+    argv = [
+        "batch-speed",
+        "--fake",
+        "--engine",
+        str(engine_bin),
+        "--out",
+        str(out),
+        "--set",
+        "fake.model=qwen4",
+        "--set",
+        "fake.step_ms=1",
+    ]
     assert _cli(tmp_path, [*argv, "--sessions", "1"]) == 0
     summary = json.loads((out / "summary.json").read_text())
     assert [c["name"] for c in summary["configs"]] == ["sessions-1"]
@@ -274,7 +296,18 @@ def test_batch_speed_sessions_selects_configurations(engine_bin, tmp_path):
 
 def test_batch_speed_tokens(engine_bin, tmp_path):
     out = tmp_path / "out"
-    argv = ["batch-speed", "--fake", "--engine", str(engine_bin), "--out", str(out), "--set", "fake.step_ms=1"]
+    argv = [
+        "batch-speed",
+        "--fake",
+        "--engine",
+        str(engine_bin),
+        "--out",
+        str(out),
+        "--set",
+        "fake.model=qwen4",
+        "--set",
+        "fake.step_ms=1",
+    ]
     assert _cli(tmp_path, [*argv, "--sessions", "1,8", "--tokens", "16"]) == 0
     summary = json.loads((out / "summary.json").read_text())
     for c in summary["configs"]:
@@ -318,7 +351,18 @@ def test_batch_speed_window_ignores_client_thread_lag(engine_bin, tmp_path, monk
     monkeypatch.setattr(Engine, "_write", logged_write)
     monkeypatch.setattr(Generation, "__next__", lagging)
     out = tmp_path / "out"
-    argv = ["batch-speed", "--fake", "--engine", str(engine_bin), "--out", str(out), "--set", "fake.step_ms=1"]
+    argv = [
+        "batch-speed",
+        "--fake",
+        "--engine",
+        str(engine_bin),
+        "--out",
+        str(out),
+        "--set",
+        "fake.model=qwen4",
+        "--set",
+        "fake.step_ms=1",
+    ]
     assert _cli(tmp_path, [*argv, "--sessions", "8", "--tokens", "16"]) == 0
     first_next = seen.index(next(e for e in seen if e[0] == "next"))
     assert seen[:first_next] == [("write", caller)] * 8
@@ -374,11 +418,22 @@ def quality(engine_bin, tmp_path_factory):
     ids = _ids_file(tmp / "ids.json")
     teacher = tmp / "teacher.tsv"
     segments = {s["name"]: fake_ids(s["ids"]) for s in json.loads(ids.read_text())["segments"]}
-    with Engine(engine=engine_bin, fake=True) as engine:
+    with Engine(engine=engine_bin, fake=True, sets=["fake.model=qwen4"]) as engine:
         engine.wait_ready(T)
         write_rows(teacher, score_segments(engine, segments, timeout=T))
     out = tmp / "out"
-    argv = ["batch-quality", "--fake", "--engine", str(engine_bin), "--ids", str(ids), "--teacher", str(teacher)]
+    argv = [
+        "batch-quality",
+        "--fake",
+        "--engine",
+        str(engine_bin),
+        "--ids",
+        str(ids),
+        "--teacher",
+        str(teacher),
+        "--set",
+        "fake.model=qwen4",
+    ]
     # 16-token generators at 1 ms a step, so that some end `length` and are replaced while the scores run; whether
     # any is still live for stop() to cancel is timing, so the Generators tests below check replacement and cancel
     with pytest.MonkeyPatch.context() as mp:
@@ -430,12 +485,14 @@ def generators(engine_bin):
     from .conftest import T
 
     started = []
-    with Engine(engine=engine_bin, fake=True, sets=[("sessions", 32), ("fake.step_ms", 1)]) as engine:
+    with Engine(
+        engine=engine_bin, fake=True, sets=[("fake.model", "qwen4"), ("sessions", 32), ("fake.step_ms", 1)]
+    ) as engine:
         engine.wait_ready(T)
         run = Run("loaded", engine, time.monotonic() + T)
 
         def start():
-            started.append(batch.Generators(run, batch._cut_prompts(by_id("deepseek"), True)))
+            started.append(batch.Generators(run, batch._cut_prompts(by_id("qwen4"), True)))
             return started[-1]
 
         yield start

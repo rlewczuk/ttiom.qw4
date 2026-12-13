@@ -9,10 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from ttiom import paths
-from ttiom.ref.calibration.render import Renderer
 
 GRAM = 13
-OVERLAP_METHOD = "token 13-grams vs the 5 Teacher texts, tokenized raw"
 
 
 def _distinct(values: np.ndarray) -> np.ndarray:
@@ -71,11 +69,6 @@ def teacher_texts(teacher_dir: Path) -> list[Path]:
     if not files:
         raise ValueError(f"{teacher_dir}: no Teacher texts (*.txt)")
     return files
-
-
-def teacher_grams(teacher_dir: Path, renderer: Renderer) -> Grams:
-    """The Teacher texts tokenized raw, without BOS (parent spec § Calibration Set)."""
-    return Grams([renderer.teacher_ids(f.read_text(encoding="utf-8")) for f in teacher_texts(teacher_dir)])
 
 
 # Qwen's rule: the Teacher texts and the long sample's ids, minus a template stoplist (007-QWEN4-35B/CALIB spec

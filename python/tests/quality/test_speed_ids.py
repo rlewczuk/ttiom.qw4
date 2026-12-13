@@ -137,7 +137,6 @@ def test_teacher_sets_are_the_ids_file_and_each_rows_dir_ids_file(tmp_path):
 @pytest.mark.parametrize(
     "model",
     [
-        pytest.param("deepseek", marks=pytest.mark.needs("TTIOM_CHECKPOINT_DIR", "TTIOM_DATA_DIR")),
         pytest.param("qwen4", marks=pytest.mark.needs("TTIOM_QWEN4_CHECKPOINT_DIR", "TTIOM_DATA_DIR")),
     ],
 )

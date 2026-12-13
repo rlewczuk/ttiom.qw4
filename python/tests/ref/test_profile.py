@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom-ref profile trace, build, compare and all (002-ENGINE/PROFILE/PIPELINE)."""
+"""ttiom-ref profile trace, build and all (Qwen4)."""
 
 import contextlib
 import fcntl
@@ -13,32 +13,28 @@ import subprocess
 import sys
 import time
 import traceback
-import types
 import warnings
 from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
 
 from ttiom.ref import calibration, cli, usage_profile
 from ttiom.ref import traces as traces_mod
-from ttiom.ref.profile import build, compare, golden, models, plan, tracing
+from ttiom.ref.profile import build, golden, models, plan, tracing
 
-from . import fake_golden
-
-DEEPSEEK_TRACE = {"writer": "ttiom.ref calibration", "experts": 384, "model": "DeepSeek-V4.1-Flash-1017"}
+QWEN_TRACE = {"writer": "ttiom.ref teacher", "experts": 256, "model": "Qwen4-35B-A3B"}
 
 
 def write_set(root, lengths, *, decode=None, categories=None, name="test-calibration"):
-    """A synthetic Calibration Set in root: document i has lengths[i] ids (i * 1000 + position, mod 129280) and
-    decode[i] spans (default none); calibration.json has name and ids_sha256."""
+    """A synthetic Qwen4 Calibration Set in root: document i has lengths[i] ids (i * 1000 + position, mod 248320) and
+    decode[i] spans (default none); calibration.json has model, name and ids_sha256."""
     root.mkdir(parents=True, exist_ok=True)
     decode = decode or {}
     categories = categories or {}
     ids, lines, offset = [], [], 0
     for i, n in enumerate(lengths):
-        ids.append((np.arange(n, dtype=np.int64) + i * 1000) % 129_280)
+        ids.append((np.arange(n, dtype=np.int64) + i * 1000) % 248_320)
         doc = {
             "index": i,
             "category": categories.get(i, "code" if i % 2 == 0 else "chat"),
@@ -53,7 +49,7 @@ def write_set(root, lengths, *, decode=None, categories=None, name="test-calibra
     data = np.concatenate(ids).astype("<u4").tobytes() if ids else b""
     (root / "ids.u32").write_bytes(data)
     (root / "documents.jsonl").write_text("".join(line + "\n" for line in lines))
-    cal = {"name": name, "ids_sha256": hashlib.sha256(data).hexdigest(), "tokens": offset}
+    cal = {"model": "qwen4", "name": name, "ids_sha256": hashlib.sha256(data).hexdigest(), "tokens": offset}
     (root / "calibration.json").write_text(json.dumps(cal))
     return root
 
@@ -92,12 +88,12 @@ def test_plan_covers_every_document_exactly_once(tmp_path):
         assert len(b) == 1 or sum(d.tokens for d in b) <= 4000
 
 
-def test_plan_refuses_a_document_of_24577_tokens(tmp_path):
-    root = write_set(tmp_path / "cal", [100, 24_577])
-    with pytest.raises(plan.PlanError, match="document 1.*24577 tokens"):
+def test_plan_refuses_a_document_of_32769_tokens(tmp_path):
+    root = write_set(tmp_path / "cal", [100, 32_769])
+    with pytest.raises(plan.PlanError, match="document 1.*32769 tokens"):
         _plan(root)
-    write_set(tmp_path / "ok", [100, 24_576])
-    assert _sessions(_plan(tmp_path / "ok")) == [[0], [1]]
+    write_set(tmp_path / "ok", [100, 32_768])
+    assert _sessions(_plan(tmp_path / "ok")) == [[0, 1]]
 
 
 def test_plan_writes_batch_files_and_index(tmp_path):
@@ -124,7 +120,7 @@ def test_plan_writes_batch_files_and_index(tmp_path):
         "0001.trace": [{"session": 2, "document": 2, "category": "math", "tokens": 4}],
     }
     options = index["options"]
-    assert options["source"] == "golden" and options["layers"] == 4 and options["limit_tokens"] is None
+    assert options["source"] == "teacher" and options["layers"] == 4 and options["limit_tokens"] is None
     assert options["batch_tokens"] == 5 and options["batch_tokens_from"] == "option"
     assert options["ids_sha256"] == json.loads((root / "calibration.json").read_text())["ids_sha256"]
     assert options["calibration"] == "test-calibration"
@@ -133,8 +129,9 @@ def test_plan_writes_batch_files_and_index(tmp_path):
 def test_default_batch_tokens_and_its_rule_are_in_the_options(tmp_path):
     root = write_set(tmp_path / "cal", [10])
     options = _plan(root).options
-    assert options["batch_tokens"] == 20_000 and options["batch_tokens_from"] == "default"
-    assert options["fixed_s"] == 100 and options["tokens_per_s"] == 100 and "300" in options["batch_rule"]
+    assert options["batch_tokens"] == (900 - models.QWEN4.fixed_s) * models.QWEN4.tokens_per_s
+    assert options["batch_tokens_from"] == "default"
+    assert options["fixed_s"] == 135 and options["tokens_per_s"] == 250 and "900" in options["batch_rule"]
     assert options["layers"] == 40
 
 
@@ -205,14 +202,14 @@ def test_plan_leftovers_without_index_are_replaced(tmp_path):
     assert [p.name for p in (traces / "batches").iterdir()] == ["0000.json"]
 
 
-# the batch runner, with the fake golden
+# the batch runner, with the fake teacher
 
 FAKE = [sys.executable, str(Path(__file__).with_name("fake_golden.py"))]
 
 
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
-    """The fake golden's control (a dict: edit it, then call .save()) and its log; locks in tmp_path/locks."""
+    """The fake command's control (a dict: edit it, then call .save()) and its log; locks in tmp_path/locks."""
     locks = tmp_path / "locks"
     locks.mkdir()
     control = Control(tmp_path / "fake.json", lock_dir=str(locks), log=str(tmp_path / "fake.jsonl"))
@@ -308,7 +305,7 @@ def test_run_batch_over_its_timeout_fails_naming_the_batch(tmp_path, fake):
     assert time.monotonic() - start < 15
 
 
-# trace --source golden: the loop, locks and resume
+# trace: the loop, locks and resume
 
 
 def _free(lock_dir):
@@ -351,7 +348,7 @@ def test_trace_logs_each_batch_and_the_projection(tmp_path, fake):
 
 
 @pytest.mark.parametrize("held", ["ram", "gpu", "device,ram"])
-def test_trace_golden_refuses_under_an_outer_lock(tmp_path, fake, monkeypatch, held):
+def test_trace_refuses_under_an_outer_lock(tmp_path, fake, monkeypatch, held):
     monkeypatch.setenv("TTIOM_LOCKS_HELD", held)
     opts = _three(tmp_path)
     with pytest.raises(ValueError, match="TTIOM_LOCKS_HELD"):
@@ -379,7 +376,6 @@ def test_trace_resume_skips_complete_batches_and_reruns_a_trace_without_its_side
         ({"batch_tokens": 999}, "batch_tokens"),
         ({"layers": 3}, "layers"),
         ({"limit_tokens": 2000}, "limit_tokens"),
-        ({"source": "ref"}, "source"),
         ({}, "ids_sha256"),
     ],
 )
@@ -460,11 +456,8 @@ class _Forked:
 
 
 def _fork_driver(kw, err=None):
-    """tracing.trace(**kw) in a child forked from this process, so it does not import torch again (~0.65 s quiet, 2-4
-    s under load or cold, in a fresh interpreter): its own process and main thread, golden.signals() as in the CLI,
-    exit 128 + signum on a signal, 0 on return, 70 on any other error (traceback to err). Stdout and stderr go to
-    err, or are dropped (python/tests/convert/forked.py fork_cli does the same for ttiom-convert)."""
-    # The idle BLAS and OpenMP pools of this process make Python warn; the child never enters them.
+    """tracing.trace(**kw) in a child forked from this process: its own process and main thread, golden.signals() as
+    in the CLI, exit 128 + signum on a signal, 0 on return, 70 on any other error (traceback to err)."""
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", "This process .* is multi-threaded", DeprecationWarning)
         pid = os.fork()
@@ -547,7 +540,7 @@ def test_a_signal_during_batch_1_of_3_kills_its_processes_and_a_restart_complete
     assert all((traces / f"{n:04d}.{x}").is_file() for n in (1, 2) for x in ("trace", "json"))
 
 
-# staging and --finish
+# build
 
 
 @pytest.fixture
@@ -558,217 +551,22 @@ def data_dir(tmp_path, monkeypatch):
     return data
 
 
-def _finishes(fake):
-    return [c["argv"] for c in fake.calls() if "--finish" in c["argv"]]
-
-
-def test_a_full_run_stages_and_finishes_once_after_the_last_batch(tmp_path, fake, data_dir):
-    write_set(tmp_path / "cal", [400, 300, 500])
-    final = _trace_result(tmp_path, batch_tokens=700)
-    staging = data_dir / "staging/traces/calibration"
-    calls = fake.calls()
-    assert [c.get("batch") for c in calls] == [0, 1, None]
-    assert calls[-1]["argv"] == ["trace", "--finish", str(staging), "--set", "traces/calibration"]
-    assert all(c["argv"][c["argv"].index("--out") + 1].startswith(str(staging)) for c in calls[:-1])
-    assert all(c["argv"][-2:] == ["--layers", "40"] for c in calls[:-1])
-    assert (staging / "index.json").is_file() and final == data_dir / "refdata/traces/calibration"
-
-
-def _trace_result(tmp_path, **kw):
-    kw.setdefault("calibration_dir", tmp_path / "cal")
-    kw.setdefault("golden_cmd", FAKE)
-    return tracing.trace(log=lambda s: None, **kw)
-
-
-@pytest.mark.parametrize("kw", [{"layers": 4}, {"limit_tokens": 500}, {"layers": 40, "limit_tokens": 10_000}])
-def test_fast_runs_need_traces_and_never_finish(tmp_path, fake, data_dir, kw):
-    write_set(tmp_path / "cal", [400, 300])
-    with pytest.raises(ValueError, match="need --traces"):
-        _trace_result(tmp_path, **kw)
-    _trace_result(tmp_path, traces=tmp_path / "t", **kw)
-    assert fake.calls() and _finishes(fake) == []
-    assert not (data_dir / "staging").exists()
-
-
-def test_source_ref_needs_traces(tmp_path, fake, data_dir):
-    write_set(tmp_path / "cal", [400])
-    with pytest.raises(ValueError, match="need --traces"):
-        _trace_result(tmp_path, source="ref")
-
-
-def test_the_full_run_refuses_traces(tmp_path, fake, data_dir):
-    write_set(tmp_path / "cal", [400])
-    with pytest.raises(ValueError, match="takes no --traces"):
-        _trace_result(tmp_path, traces=tmp_path / "t")
-    assert fake.calls() == [] and not (tmp_path / "t").exists()
-
-
-def test_traces_inside_refdata_are_refused(tmp_path, fake, data_dir):
-    write_set(tmp_path / "cal", [400])
-    with pytest.raises(ValueError, match="refdata"):
-        _trace_result(tmp_path, layers=4, traces=data_dir / "refdata/traces/fast")
-    assert not (data_dir / "refdata").exists()
-
-
-def test_a_finished_dataset_is_reported_done_and_not_touched(tmp_path, fake, data_dir):
-    write_set(tmp_path / "cal", [400])
-    final = data_dir / "refdata/traces/calibration"
-    final.mkdir(parents=True)
-    (final / "manifest.json").write_text("{}")
-    final.chmod(0o555)
-    try:
-        lines = []
-        tracing.trace(calibration_dir=tmp_path / "cal", golden_cmd=FAKE, log=lines.append)
-    finally:
-        final.chmod(0o755)
-    assert fake.calls() == [] and any("finished" in s for s in lines)
-    assert not (data_dir / "staging").exists()
-
-
-def test_an_interrupted_finish_is_completed(tmp_path, fake, data_dir):
-    write_set(tmp_path / "cal", [400])
-    final = data_dir / "refdata/traces/calibration"
-    final.mkdir(parents=True)
-    (final / "manifest.json").write_text("{}")
-    _trace_result(tmp_path)
-    assert _finishes(fake) == [
-        ["trace", "--finish", str(data_dir / "staging/traces/calibration"), "--set", "traces/calibration"]
-    ]
-
-
-# trace --source ref, with a fake Model
-
-
-class FakeModel:
-    """Fires router.picks then router.weights per layer, as [1, T, 6] tensors from fake_golden.picks; records each
-    layer's experts as run after the hooks return. Picks of layer 1 come out of rank order, to check they are kept."""
-
-    def __init__(self, n_layers):
-        self.n_layers, self.hooks, self.ran, self.prefills = n_layers, [], [], []
-
-    def add_hook(self, fn, points):
-        entry = (fn, set(points))
-        self.hooks.append(entry)
-        return types.SimpleNamespace(remove=lambda: self.hooks.remove(entry))
-
-    def prefill(self, ids, logits="all"):
-        assert logits == "none" and ids.shape[0] == 1
-        self.prefills.append(ids.shape[1])
-        for layer in range(self.n_layers):
-            e, w = fake_golden.picks(ids[0].numpy(), layer)
-            values = {
-                "router.picks": torch.from_numpy(e.astype(np.int64))[None],
-                "router.weights": torch.from_numpy(w)[None],
-            }
-            for point, value in values.items():
-                ctx = types.SimpleNamespace(layer=layer, phase="prefill", start_pos=0)
-                for fn, points in list(self.hooks):
-                    if point in points:
-                        fn(ctx, point, value)
-            self.ran.append(layer)
-
-
-def _decoded(path):
-    return [
-        (h["session"], h["phase"], h["pos"], h["layer"], e.tolist(), w.tolist())
-        for kind, h, e, w, *_ in traces_mod.read_trace(path)
-    ]
-
-
-def test_trace_ref_writes_the_hooks_picks_and_stops_after_the_last_layer(tmp_path, monkeypatch):
-    monkeypatch.setenv("TTIOM_LOCKS_HELD", "ram")
-    monkeypatch.setattr(torch, "set_num_threads", lambda n: monkeypatch.setattr(torch, "get_num_threads", lambda: n))
-    write_set(tmp_path / "cal", [5, 7, 4], decode={1: [(2, 5)]})
-    models = []
-
-    def factory(layers):
-        models.append(FakeModel(6))
-        return models[-1]
-
-    traces = tmp_path / "t"
-    out = _trace_result(
-        tmp_path,
-        source="ref",
-        layers=4,
-        batch_tokens=12,
-        traces=traces,
-        model_factory=factory,
-        threads=2,
-        golden_cmd=["false"],
-    )
-    assert out == traces and len(models) == 1 and models[0].prefills == [5, 7, 4]
-    assert max(models[0].ran) == 2, "layer 3's experts ran"
-    want = tmp_path / "want.trace"
-    with traces_mod.TraceWriter(want, 4, **DEEPSEEK_TRACE) as w:
-        for session, n, spans in ((0, 5, []), (1, 7, [(2, 5)])):
-            e, g = zip(*(fake_golden.picks(np.arange(n) + session * 1000, layer) for layer in range(4)), strict=True)
-            w.document(session, e, g, spans)
-    assert _decoded(traces / "0000.trace") == _decoded(want)
-    sidecar = json.loads((traces / "0000.json").read_text())
-    assert sidecar["tokens"] == 12 and sidecar["threads"] == 2 and len(sidecar["commit"]) >= 7
-    assert {"wall_s", "tokens_per_s"} <= sidecar.keys()
-    assert sorted(p.name for p in traces.iterdir()) == [
-        "0000.json",
-        "0000.trace",
-        "0001.json",
-        "0001.trace",
-        "batches",
-        "index.json",
-    ]
-
-
-def test_trace_ref_resumes_without_building_a_model_for_complete_batches(tmp_path, monkeypatch):
-    monkeypatch.setenv("TTIOM_LOCKS_HELD", "ram")
-    write_set(tmp_path / "cal", [5, 7])
-    models = []
-
-    def factory(layers):
-        models.append(FakeModel(layers))
-        return models[-1]
-
-    kw = {"source": "ref", "layers": 2, "batch_tokens": 6, "traces": tmp_path / "t", "model_factory": factory}
-    _trace_result(tmp_path, **kw)
-    (tmp_path / "t/0001.json").unlink()
-    (tmp_path / "t/0000.trace.tmp").write_bytes(b"junk")
-    _trace_result(tmp_path, **kw)
-    assert [m.prefills for m in models] == [[5, 7], [7]]
-    assert not list((tmp_path / "t").glob("*.tmp"))
-
-
-@pytest.mark.parametrize("held", ["", "device", "gpu"])
-def test_trace_ref_refuses_without_the_ram_lock(tmp_path, monkeypatch, held):
-    monkeypatch.setenv("TTIOM_LOCKS_HELD", held)
-    write_set(tmp_path / "cal", [5])
-    with pytest.raises(ValueError, match="device-run --ram"):
-        _trace_result(tmp_path, source="ref", traces=tmp_path / "t", model_factory=FakeModel)
-    assert not (tmp_path / "t").exists()
-
-
-def test_threads_is_refused_with_source_golden(tmp_path):
-    write_set(tmp_path / "cal", [5])
-    with pytest.raises(ValueError, match="--threads"):
-        _trace_result(tmp_path, layers=4, traces=tmp_path / "t", threads=4)
-
-
-# build
-
-
 def _const_picks(session, n, layer):
-    """Session 0 picks experts 0..5, session 1 picks 3..8, others 6 * session + 0..5; plus 100 * layer."""
-    first = {0: 0, 1: 3}.get(session, 6 * session)
-    experts = np.tile(np.arange(first, first + 6) + 100 * layer, (n, 1)).astype(np.int16)
-    return experts, np.full((n, 6), 0.25, np.float32)
+    """Session 0 picks experts 0..7, session 1 picks 4..11, others 8 * session + 0..7; plus 64 * layer."""
+    first = {0: 0, 1: 4}.get(session, 8 * session)
+    experts = np.tile((np.arange(first, first + 8) + 64 * layer) % 256, (n, 1)).astype(np.int16)
+    return experts, np.full((n, 8), 0.125, np.float32)
 
 
 def _traced(tmp_path, lengths=(3, 2, 4), layers=2, batch_tokens=5, picks=_const_picks, edit=None):
     """A set planned into tmp_path/traces with its traces written directly; edit(session, experts, weights) may
-    change a document's [L][T, 6] arrays (or return new ones) before it is written."""
+    change a document's [L][T, 8] arrays (or return new ones) before it is written."""
     write_set(tmp_path / "cal", list(lengths))
     traces = tmp_path / "traces"
-    plan.write_plan(traces, _plan(tmp_path / "cal", layers=layers, batch_tokens=batch_tokens, source="ref"))
+    plan.write_plan(traces, _plan(tmp_path / "cal", layers=layers, batch_tokens=batch_tokens))
     for batch_file in sorted((traces / "batches").glob("*.json")):
         batch = json.loads(batch_file.read_text())
-        with traces_mod.TraceWriter(traces / f"{batch_file.stem}.trace", layers, **DEEPSEEK_TRACE) as w:
+        with traces_mod.TraceWriter(traces / f"{batch_file.stem}.trace", layers, **QWEN_TRACE) as w:
             for d in batch["documents"]:
                 e, g = (
                     list(x) for x in zip(*(picks(d["session"], len(d["ids"]), x) for x in range(layers)), strict=True)
@@ -784,18 +582,18 @@ def test_build_counts_picks_per_layer_and_expert(tmp_path):
     traces = _traced(tmp_path)
     out = tmp_path / "out"
     build.build(traces, out, tmp_path / "cal")
-    profile = usage_profile.check(out / "usage-profile.shipped", layers=2, experts=384)
-    want = np.zeros((2, 384), np.uint64)
-    # session 0 (3 tokens): 0..5; session 1 (2 tokens): 3..8; session 2 (4 tokens): 12..17; layer 1 adds 100
+    profile = usage_profile.check(out / "usage-profile.shipped", layers=2, experts=256)
+    want = np.zeros((2, 256), np.uint64)
+    # session 0 (3 tokens): 0..7; session 1 (2 tokens): 4..11; session 2 (4 tokens): 16..23; layer 1 adds 64
     for layer in range(2):
-        b = 100 * layer
-        want[layer, b + 0 : b + 3] = 3
-        want[layer, b + 3 : b + 6] = 5
-        want[layer, b + 6 : b + 9] = 2
-        want[layer, b + 12 : b + 18] = 4
+        b = 64 * layer
+        want[layer, b + 0 : b + 4] = 3
+        want[layer, b + 4 : b + 8] = 5
+        want[layer, b + 8 : b + 12] = 2
+        want[layer, b + 16 : b + 24] = 4
     assert (profile.counts == want).all()
-    assert profile.k == 6 and profile.tokens == 9 and (profile.counts.sum(axis=1) == 6 * 9).all()
-    assert profile.source == "test-calibration" and profile.model == "DeepSeek-V4.1-Flash-1017"
+    assert profile.k == 8 and profile.tokens == 9 and (profile.counts.sum(axis=1) == 8 * 9).all()
+    assert profile.source == "test-calibration" and profile.model == "Qwen4-35B-A3B"
 
 
 def test_build_writes_calibration_json_with_the_profile_and_reruns_byte_identically(tmp_path):
@@ -807,9 +605,9 @@ def test_build_writes_calibration_json_with_the_profile_and_reruns_byte_identica
     p = cal["profile"]
     data = (out / "usage-profile.shipped").read_bytes()
     assert p["sha256"] == hashlib.sha256(data).hexdigest()
-    assert (p["layers"], p["k"], p["tokens"], p["source"]) == (2, 6, 9, "test-calibration")
+    assert (p["layers"], p["k"], p["tokens"], p["source"]) == (2, 8, 9, "test-calibration")
     assert p["traces"] == str(traces.resolve()) and p["manifest_sha256"] is None
-    # layer 0: 18 experts used of 384; top-32 holds all of them
+    # layer 0: 20 experts used of 256; top-32 holds all of them
     assert [x["top32_share"] for x in p["per_layer"]] == [1.0, 1.0]
     counts = usage_profile.read(out / "usage-profile.shipped").counts[0].astype(float)
     assert p["per_layer"][0]["cv"] == pytest.approx(counts.std() / counts.mean(), rel=1e-12)
@@ -842,9 +640,9 @@ def _row(change):
     [
         (_drop_last, (3, 2, 4), "session 1 layer 0 pos 1", "missing"),
         (_twice, (3, 2, 4), "session 1 layer 0 pos 0", "covered 2 times"),
-        (_row(lambda e, g: e.__setitem__(5, e[0])), (3, 2, 4), "session 2 layer 1 pos 3", "5 distinct"),
-        (_row(lambda e, g: e.__setitem__(0, 384)), (3, 2, 4), "session 2 layer 1 pos 3", "outside 0..383"),
-        (_row(lambda e, g: g.__setitem__(0, g[0] + 2e-3)), (3, 2, 4), "session 2 layer 1 pos 3", "sum to 1.502"),
+        (_row(lambda e, g: e.__setitem__(5, e[0])), (3, 2, 4), "session 2 layer 1 pos 3", "7 distinct"),
+        (_row(lambda e, g: e.__setitem__(0, 256)), (3, 2, 4), "session 2 layer 1 pos 3", "outside 0..255"),
+        (_row(lambda e, g: g.__setitem__(0, g[0] + 2e-3)), (3, 2, 4), "session 2 layer 1 pos 3", "sum to 1.002"),
     ],
 )
 def test_build_fails_naming_session_layer_and_pos(tmp_path, edit, lengths, where, what):
@@ -862,105 +660,14 @@ def test_build_refuses_the_default_out_for_a_fast_profile(tmp_path, monkeypatch)
     assert not (tmp_path / "checkout").exists()
 
 
-# compare
-
-
-def _profile(out, rows, k=6):
-    rows = np.asarray(rows, np.uint64)
-    out.mkdir(parents=True, exist_ok=True)
-    tokens = int(rows[0].sum()) // k
-    usage_profile.write(out / "usage-profile.shipped", usage_profile.UsageProfile(rows, k, tokens, "s", "m"))
-    (out / "calibration.json").write_text(json.dumps({"name": "s"}))
-    return out
-
-
-def _strata(path, rows):
-    full = np.zeros((43, 384), "<u4")
-    full[: len(rows)] = rows
-    path.write_bytes(full.tobytes())
-    return path
-
-
-def _compare(tmp_path, profile_rows, strata_rows):
-    out = _profile(tmp_path / "out", profile_rows)
-    strata = _strata(tmp_path / "strata.bin", strata_rows)
-    (tmp_path / "cal").mkdir(exist_ok=True)
-    compare.compare(out, strata, tmp_path / "cal")
-    return json.loads((tmp_path / "cal/compare.json").read_text()), json.loads((out / "calibration.json").read_text())
-
-
-EXPERT = np.arange(384)
-
-
-def test_compare_identical_profiles_give_spearman_and_overlap_1(tmp_path):
-    rows = [EXPERT * 6, (EXPERT * 7) % 384 * 6]
-    report, cal = _compare(tmp_path, rows, rows)
-    assert [x["spearman"] for x in report["layers"]] == [pytest.approx(1, abs=1e-12)] * 2
-    assert [x["top32_overlap"] for x in report["layers"]] == [1.0, 1.0]
-    assert cal["compare"]["spearman"]["median"] == pytest.approx(1, abs=1e-12)
-    assert cal["name"] == "s"
-
-
-def test_compare_a_reversed_ranking_gives_spearman_minus_1(tmp_path):
-    report, cal = _compare(tmp_path, [EXPERT * 6], [383 - EXPERT])
-    assert report["layers"][0]["spearman"] == pytest.approx(-1, abs=1e-12)
-    assert report["layers"][0]["top32_overlap"] == 0.0
-    assert cal["compare"]["spearman"]["minimum"] == pytest.approx(-1, abs=1e-12)
-
-
-def test_compare_with_ties_matches_the_hand_computed_value(tmp_path):
-    # profile: expert i has i // 2 (pairs tied, average ranks 2k + 1.5); Strata: i. With rb = i + 1 and
-    # ra = rb + e (e = +-0.5 alternating): sum (ra-m)(rb-m) = n(n^2-1)/12 - 96 = 4718464 = sum (ra-m)^2, so
-    # rho = sqrt(4718464 / 4718560).
-    report, _ = _compare(tmp_path, [EXPERT // 2 * 6], [EXPERT])
-    assert report["layers"][0]["spearman"] == pytest.approx((4718464 / 4718560) ** 0.5, abs=1e-12)
-    # top-32 by count, ties by expert index: both are experts 352..383
-    assert report["layers"][0]["top32_overlap"] == 1.0
-
-
-def test_compare_top32_overlap_breaks_ties_by_expert_index(tmp_path):
-    # profile: all equal, so its top 32 is experts 0..31; Strata's top 32 is experts 16..47
-    strata = np.zeros(384, int)
-    strata[16:48] = 5
-    report, _ = _compare(tmp_path, [np.full(384, 6)], [strata])
-    assert report["layers"][0]["top32_overlap"] == 0.5
-    assert report["layers"][0]["spearman"] is None and report["summary"]["constant_layers"] == [0]
-
-
-def test_compare_refuses_a_wrong_sized_strata_file(tmp_path):
-    out = _profile(tmp_path / "out", [EXPERT * 6])
-    (tmp_path / "strata.bin").write_bytes(bytes(66_044))
-    with pytest.raises(ValueError, match="66044 bytes.*66048"):
-        compare.compare(out, tmp_path / "strata.bin", tmp_path)
-    assert not (tmp_path / "compare.json").exists()
-
-
-def test_compare_strata_profile_with_itself(tmp_path):
-    strata = compare.STRATA_PROFILE
-    rows = np.frombuffer(strata.read_bytes(), "<u4").reshape(43, 384)[:40].astype(np.uint64)
-    assert (rows.sum(axis=1) == 6 * 1_776_873).all()
-    out = _profile(tmp_path / "out", rows)
-    compare.compare(out, strata, tmp_path)
-    report = json.loads((tmp_path / "compare.json").read_text())
-    summary = json.loads((out / "calibration.json").read_text())["compare"]
-    assert len(report["layers"]) == 40
-    assert all(x["spearman"] == pytest.approx(1, abs=1e-12) and x["top32_overlap"] == 1 for x in report["layers"])
-    for s in (report["summary"], summary):
-        assert s["spearman"]["median"] == pytest.approx(1, abs=1e-12)
-        assert s["spearman"]["minimum"] == pytest.approx(1, abs=1e-12)
-        assert s["top32_overlap"]["median"] == 1 and s["top32_overlap"]["minimum"] == 1
-        assert len(s["spearman"]["layers"]) == 40 and len(s["top32_overlap"]["layers"]) == 40
-
-
 # the CLI and all
 
 
 @pytest.fixture
 def cli_set(tmp_path, fake, data_dir, monkeypatch):
-    """A synthetic set, the fake golden as the module default, and a passing `check` (the synthetic set has none of
-    the real set's shares or Teacher texts)."""
+    """A synthetic set, the fake teacher as the module default, and a passing `check`."""
     write_set(tmp_path / "cal", [400, 300, 500, 200])
-    monkeypatch.setattr(golden, "GOLDEN", FAKE)
+    monkeypatch.setattr(golden, "TEACHER", FAKE)
     checks = []
 
     def check(dir, teacher):
@@ -968,33 +675,24 @@ def cli_set(tmp_path, fake, data_dir, monkeypatch):
         return calibration.verify.Findings([], 0, 0)
 
     monkeypatch.setattr(calibration, "check", check)
-    _strata(tmp_path / "strata.bin", [EXPERT] * 4)
     return checks
 
 
 def _all(tmp_path, *extra):
     return cli.main(
         ["profile", "all", "--calibration", str(tmp_path / "cal"), "--layers", "4", "--batch-tokens", "700"]
-        + [
-            "--traces",
-            str(tmp_path / "t"),
-            "--out",
-            str(tmp_path / "out"),
-            "--strata-profile",
-            str(tmp_path / "strata.bin"),
-        ]
+        + ["--traces", str(tmp_path / "t"), "--out", str(tmp_path / "out")]
         + list(extra)
     )
 
 
-def test_all_runs_check_trace_build_and_compare_and_a_rerun_resumes(tmp_path, fake, cli_set):
+def test_all_runs_check_trace_and_build_and_a_rerun_resumes(tmp_path, fake, cli_set):
     assert _all(tmp_path) == 0
     assert cli_set == [tmp_path / "cal"], "fetch is skipped: calibration.json exists"
     assert [c["batch"] for c in fake.calls()] == [0, 1]
-    usage_profile.check(tmp_path / "out/usage-profile.shipped", layers=4, experts=384)
+    usage_profile.check(tmp_path / "out/usage-profile.shipped", layers=4, experts=256)
     cal = json.loads((tmp_path / "out/calibration.json").read_text())
-    assert cal["profile"]["tokens"] == 1400 and len(cal["compare"]["spearman"]["layers"]) == 4
-    assert (tmp_path / "cal/compare.json").is_file()
+    assert cal["profile"]["tokens"] == 1400
     assert _all(tmp_path) == 0
     assert [c["batch"] for c in fake.calls()] == [0, 1]
 
@@ -1021,25 +719,23 @@ def test_cli_trace_refuses_changed_options_with_exit_1(tmp_path, fake, cli_set, 
     assert "batch_tokens" in capsys.readouterr().err
 
 
-def test_cli_build_and_compare(tmp_path, fake, cli_set):
+def test_cli_build(tmp_path, fake, cli_set):
     base = ["--calibration", str(tmp_path / "cal")]
     assert cli.main(["profile", "trace", *base, "--layers", "4", "--traces", str(tmp_path / "t")]) == 0
     assert cli.main(["profile", "build", *base, "--traces", str(tmp_path / "t"), "--out", str(tmp_path / "o")]) == 0
-    strata = ["--strata-profile", str(tmp_path / "strata.bin")]
-    assert cli.main(["profile", "compare", *base, "--out", str(tmp_path / "o"), *strata]) == 0
-    assert "compare" in json.loads((tmp_path / "o/calibration.json").read_text())
+    assert "profile" in json.loads((tmp_path / "o/calibration.json").read_text())
 
 
 # runs on the model (long; § Verification of the plan)
 
 TTIOM_REF = Path(sys.executable).with_name("ttiom-ref")
 DEVICE_RUN = golden.CHECKOUT / "scripts" / "device-run"
-REAL = pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_LOCK_DIR", "TTIOM_CHECKPOINT_DIR")
+REAL = pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_LOCK_DIR", "TTIOM_QWEN4_CHECKPOINT_DIR")
 
 
 def _no_outer_lock():
     if tracing.locks_held() & {"ram", "gpu"}:
-        pytest.skip("trace --source golden takes the ram and gpu locks per batch: run this without an outer lock")
+        pytest.skip("trace takes the ram and gpu locks per batch: run this without an outer lock")
 
 
 def _records(path):
@@ -1051,21 +747,13 @@ def _records(path):
     ]
 
 
-def _picks(path):
-    """{(session, layer): [T, 6] picks}, assembled from the records by pos."""
-    rows = {}
-    for _kind, h, e, _w, *_ in traces_mod.read_trace(path):
-        rows.setdefault((h["session"], h["layer"]), []).append((h["pos"], np.array(e)))
-    return {key: np.concatenate([e for _, e in sorted(parts, key=lambda p: p[0])]) for key, parts in rows.items()}
-
-
 def _run_logged(argv, log, **kw):
     with open(log, "w") as f:
         return subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=f, **kw)
 
 
-def _golden_pids(batch_file):
-    """The pids of the ttiom-golden Python processes (not flock, timeout, bash or uv) running batch_file."""
+def _teacher_pids(batch_file):
+    """The pids of the ttiom-qwen4-teacher Python processes (not flock, timeout, bash or uv) running batch_file."""
     pids = []
     for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
         try:
@@ -1081,23 +769,14 @@ def _stat(traces, names):
     return {n: (os.stat(traces / n).st_ino, os.stat(traces / n).st_mtime_ns, (traces / n).read_bytes()) for n in names}
 
 
-# Past this many seconds of waiting for other jobs' locks, a profile pytest stops its job and skips with a note: the
-# user's choice, Spec § Re-plan answers of 002-ENGINE/PYTEST-MODEL-TIMEOUT. Nothing limits how long another job
-# holds ram, so without it these tests' run time would be unbounded.
 LOCK_WAIT_BUDGET_S = 3600
 STOP_S = 120  # for a job to end after SIGTERM: device-run and profile trace stop their sessions within ~30 s
 
 
 def _lock_waits(logs, now):
     """(seconds waited, lock names, lines showing it) from the device-run and profile trace lines in logs/*.log,
-    as they are at now (time.time()), before the job is stopped.
-
-    - A trace batch's "lock wait N s" is cumulative: it includes the batch's 600 s retries ("a lock stayed busy"),
-      so it replaces them. Under 10 s it is the batch's start-up (quiet: ~1 s), not a wait.
-    - A wait still running counts until now, from the log's mtime: nothing is written during a wait. That is a
-      device-run log ending in "waiting for", or a trace log ending in a batch's "started" or "a lock stayed busy"
-      (once it has its locks, scripts/golden writes uv's and torch's warnings to the log)."""
-    waits = []  # [seconds, lock, shown line], or None for a retry that a later "lock wait" line includes
+    as they are at now (time.time()), before the job is stopped."""
+    waits = []
     for log in sorted(logs.glob("*.log"), key=lambda p: p.stat().st_mtime):
         lines = [line.strip() for line in log.read_text(errors="replace").splitlines() if line.strip()]
         waiting, retries = None, {}
@@ -1132,9 +811,7 @@ def _lock_waits(logs, now):
 
 class _Deadline:
     """A test's wall-clock deadline: its quiet time plus budget_s of lock waits. Past it, the job waited for is
-    stopped (SIGTERM, then SIGKILL after STOP_S). The test skips with a note when logs/*.log show waits for other
-    jobs' locks that make up its time past the quiet time, and fails otherwise: a slow run of its own must not hide
-    behind a skip."""
+    stopped (SIGTERM, then SIGKILL after STOP_S)."""
 
     def __init__(self, quiet_s, logs, budget_s=LOCK_WAIT_BUDGET_S):
         self.quiet_s, self.budget_s, self.logs = quiet_s, budget_s, logs
@@ -1142,14 +819,12 @@ class _Deadline:
         self.end = self.start + quiet_s + budget_s
 
     def wait(self, proc, what):
-        """proc's exit code, if it ends by the deadline."""
         try:
             return proc.wait(max(0.0, self.end - time.monotonic()))
         except subprocess.TimeoutExpired:
             self._expire(proc, what)
 
     def poll_until(self, cond, proc, what):
-        """Return once cond() holds; fail if proc ends first."""
         while not cond():
             assert proc.poll() is None, f"{what}: exited {proc.returncode}\n{self._tail()}"
             if time.monotonic() > self.end:
@@ -1162,7 +837,6 @@ class _Deadline:
 
     def _expire(self, proc, what):
         elapsed = time.monotonic() - self.start
-        # before the stop: profile trace writes "stopped by signal 15" to its log, after a wait that is still running
         total, locks, shown = _lock_waits(self.logs, time.time())
         proc.send_signal(signal.SIGTERM)
         try:
@@ -1186,7 +860,6 @@ class _Deadline:
 
 
 def _running(marker):
-    """The pids whose command line has marker."""
     pids = []
     for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
         try:
@@ -1195,6 +868,14 @@ def _running(marker):
         except OSError:
             continue
     return pids
+
+
+def _run_ram(argv, log, deadline, what):
+    while True:
+        with open(log, "a") as f:
+            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=f)
+        if (code := deadline.wait(proc, what)) != 75:
+            return code
 
 
 def test_a_profile_deadline_stops_its_job_and_skips_naming_the_lock_wait(tmp_path, monkeypatch):
@@ -1207,7 +888,7 @@ def test_a_profile_deadline_stops_its_job_and_skips_naming_the_lock_wait(tmp_pat
             _run_ram(
                 [str(DEVICE_RUN), "--ram", "--wait", "600", "--", "true", marker],
                 tmp_path / "job.log",
-                _Deadline(1, tmp_path, budget_s=0.5),  # 1 s quiet: device-run's start-up comes before its wait
+                _Deadline(1, tmp_path, budget_s=0.5),
                 "the job",
             )
     note = str(skipped.value)
@@ -1220,7 +901,6 @@ def test_a_profile_deadline_stops_its_job_and_skips_naming_the_lock_wait(tmp_pat
 
 
 def test_a_profile_deadline_fails_when_its_lock_waits_do_not_make_up_the_overrun(tmp_path):
-    # 1 s of waiting, under the 1.5 s overrun; a batch's 0.6 s "lock wait" is its start-up, not a wait
     (tmp_path / "job.log").write_text(
         "device-run: acquired ram.lock after 1 s\n"
         "ttiom-ref profile trace: batch 0000: 10 tokens, lock wait 0.6 s (elapsed - the sidecar's wall_s), wall 1.0 s\n"
@@ -1231,7 +911,7 @@ def test_a_profile_deadline_fails_when_its_lock_waits_do_not_make_up_the_overrun
     assert proc.poll() == -signal.SIGTERM
 
 
-def test_the_skip_note_counts_a_retried_golden_wait_once_and_a_running_one_up_to_now(tmp_path):
+def test_the_skip_note_counts_a_retried_wait_once_and_a_running_one_up_to_now(tmp_path):
     t = "ttiom-ref profile trace:"
     (tmp_path / "a1.log").write_text(
         f"{t} batch 0000: started, 1980 tokens\n"
@@ -1240,12 +920,10 @@ def test_the_skip_note_counts_a_retried_golden_wait_once_and_a_running_one_up_to
         f"{t} batch 0001: started, 1820 tokens\n"
         f"{t} batch 0001: a lock stayed busy (exit 75); retrying\n"
     )
-    # batch 0000 of a2 has its locks and runs: its scripts/golden has written to the log
     (tmp_path / "a2.log").write_text(f"{t} batch 0000: started, 1980 tokens\nwarning: `VIRTUAL_ENV=...`\n")
     for name in ("a1.log", "a2.log"):
         os.utime(tmp_path / name, (1000.0, 1000.0))
     total, locks, shown = _lock_waits(tmp_path, now=1100.0)
-    # batch 0000's 900 s include its 600 s retry; batch 0001: one 600 s retry, then 100 s since its last line
     assert total == 900 + 600 + 100
     assert locks == ["ram.lock or gpu.lock"]
     assert shown == [
@@ -1255,8 +933,7 @@ def test_the_skip_note_counts_a_retried_golden_wait_once_and_a_running_one_up_to
     ]
 
 
-def test_a_profile_deadline_reads_a_running_golden_wait_before_the_stop_writes_to_the_log(tmp_path):
-    # like profile trace: a batch waits for its locks (nothing written), and SIGTERM writes a last line
+def test_a_profile_deadline_reads_a_running_wait_before_the_stop_writes_to_the_log(tmp_path):
     job = (
         "echo 'ttiom-ref profile trace: batch 0000: started, 10 tokens' >&2; sleep 30 &"
         " trap 'echo ttiom-ref profile: stopped by signal 15 >&2; kill $!; exit 143' TERM; wait"
@@ -1267,27 +944,23 @@ def test_a_profile_deadline_reads_a_running_golden_wait_before_the_stop_writes_t
     assert proc.poll() == 143
 
 
-RESUME_QUIET_S = 900  # quiet runs took 64 s and 300 s
+RESUME_QUIET_S = 900
 
 
 @pytest.mark.model
 @REAL
 def test_resume_on_the_gpu(tmp_path):
     _no_outer_lock()
-    # 2 batches (1980 and 1820 tokens): resuming past a later batch is the same code, covered by
-    # test_a_signal_during_batch_1_of_3_... on the fake golden; each batch here waits for the ram and gpu locks
     fast = [str(TTIOM_REF), "profile", "trace", "--layers", "4", "--limit-tokens", "3800", "--batch-tokens", "2000"]
     a, b = tmp_path / "a", tmp_path / "b"
     d = _Deadline(RESUME_QUIET_S, tmp_path)
     proc = _run_logged([*fast, "--traces", str(a)], tmp_path / "a1.log")
     batch_1 = a / "batches" / "0001.json"
-    # signal as soon as batch 1's ttiom-golden runs: it builds and loads the model for seconds before it can write
-    # 0001.json, so the kill lands inside batch 1 however long a batch takes
-    d.poll_until(lambda: _golden_pids(batch_1), proc, "run a1, before batch 1")
+    d.poll_until(lambda: _teacher_pids(batch_1), proc, "run a1, before batch 1")
     assert not (a / "0001.json").exists()
     proc.send_signal(signal.SIGTERM)
-    assert proc.wait(STOP_S) == 128 + signal.SIGTERM  # outside the deadline: its TIMEOUT counts 2 x STOP_S
-    assert not _golden_pids(batch_1)
+    assert proc.wait(STOP_S) == 128 + signal.SIGTERM
+    assert not _teacher_pids(batch_1)
     batches = len(list((a / "batches").glob("*.json")))
     assert batches == 2 and not (a / "0001.trace").exists()
     done = sorted(p.name for p in a.glob("0000.*"))
@@ -1310,95 +983,14 @@ def test_resume_on_the_gpu(tmp_path):
     for traces in (a, b):
         build.build(traces, tmp_path / f"out-{traces.name}")
     counts = [
-        usage_profile.check(tmp_path / f"out-{x}/usage-profile.shipped", layers=4, experts=384).counts for x in "ab"
+        usage_profile.check(tmp_path / f"out-{x}/usage-profile.shipped", layers=4, experts=256).counts for x in "ab"
     ]
     assert (counts[0] == counts[1]).all()
 
 
-HOOK = """
-import argparse, json, sys
-import numpy as np, torch
-from ttiom.ref import cli
-cal, out, threads = sys.argv[1], sys.argv[2], int(sys.argv[3])
-torch.set_num_threads(threads)
-ids = np.fromfile(f"{cal}/ids.u32", dtype="<u4").astype(np.int64)
-model = cli.make_model(argparse.Namespace())
-picks = {}
-model.add_hook(lambda ctx, point, value: picks.__setitem__(ctx.layer, value[0].numpy().copy()), ["router.picks"])
-model.prefill(torch.tensor([ids.tolist()]), logits="none")
-np.save(out, np.stack([picks[i] for i in range(40)]))
-"""
-
-
-def _one_document_set(root, tokens):
-    """The first real document with >= tokens ids and a decode span inside them, cut to tokens, as a set."""
-    d = next(d for d in calibration.load() if d.tokens >= tokens and any(s < tokens for s, _ in d.decode))
-    root.mkdir()
-    data = d.ids[:tokens].astype("<u4").tobytes()
-    (root / "ids.u32").write_bytes(data)
-    spans = [[s, min(e, tokens)] for s, e in d.decode if s < tokens]
-    doc = {"index": 0, "category": d.category, "dataset": d.dataset, "row": d.row, "offset": 0, "tokens": tokens}
-    (root / "documents.jsonl").write_text(json.dumps(doc | {"decode": spans}) + "\n")
-    name = f"ttiom-calibration-1 document {d.index}, first {tokens}"
-    (root / "calibration.json").write_text(json.dumps({"name": name, "ids_sha256": hashlib.sha256(data).hexdigest()}))
-    return d.index
-
-
-def _run_ram(argv, log, deadline, what):
-    """Run a device-run --ram job until deadline, again while the ram lock stays busy (exit 75); its stderr goes to
-    log."""
-    while True:
-        with open(log, "a") as f:
-            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=f)
-        if (code := deadline.wait(proc, what)) != 75:
-            return code
-
-
-# Past the 128-token sliding window, with a decode span. A REF job then holds the ram lock ~750 s, not ~30 min:
-# ~600 s of it is the first prefill's weight load, whatever the length
-REF_TOKENS = 256
-# A REF or hook job: 746-793 s at load <= 15, over 1200 s at load ~40 on 32 cores (16 threads each, CPU-bound)
-REF_JOB_S = 3600
-# Both jobs up to their limit, then the golden trace (~30 s): a run without lock waits never reaches the deadline
-REF_QUIET_S = 2 * REF_JOB_S + 100
-
-
-@pytest.mark.model
-@REAL
-def test_source_ref_equals_the_hook(tmp_path):
-    _no_outer_lock()
-    cal = tmp_path / "cal"
-    index = _one_document_set(cal, REF_TOKENS)
-    d = _Deadline(REF_QUIET_S, tmp_path)
-    ram = [str(DEVICE_RUN), "--ram", "--timeout", str(REF_JOB_S), "--"]
-    trace = [str(TTIOM_REF), "profile", "trace", "--calibration", str(cal)]
-    ref = [*ram, *trace, "--source", "ref", "--threads", "16", "--traces", str(tmp_path / "ref")]
-    assert _run_ram(ref, tmp_path / "ref.log", d, "REF trace") == 0, (tmp_path / "ref.log").read_text()[-2000:]
-    hook = [*ram, sys.executable, "-c", HOOK, str(cal), str(tmp_path / "hook.npy"), "16"]
-    assert _run_ram(hook, tmp_path / "hook.log", d, "hook") == 0, (tmp_path / "hook.log").read_text()[-2000:]
-    traced = _picks(tmp_path / "ref/0000.trace")
-    want = np.load(tmp_path / "hook.npy")
-    assert want.shape == (40, REF_TOKENS, 6)
-    for layer in range(40):
-        assert np.array_equal(traced[(0, layer)], want[layer]), f"layer {layer}"
-    assert json.loads((tmp_path / "ref/0000.json").read_text())["threads"] == 16
-
-    gold = [*trace, "--layers", "40", "--traces", str(tmp_path / "golden")]
-    assert d.wait(_run_logged(gold, tmp_path / "golden.log"), "golden trace") == 0, (
-        tmp_path / "golden.log"
-    ).read_text()[-2000:]
-    golden_picks = _picks(tmp_path / "golden/0000.trace")
-    differ = [
-        int((np.sort(traced[(0, layer)], axis=1) != np.sort(golden_picks[(0, layer)], axis=1)).any(axis=1).sum())
-        for layer in range(40)
-    ]
-    print(f"document {index}, {REF_TOKENS} tokens: rows whose picks differ as sets, REF vs golden, per layer: {differ}")
-
-
 def test_the_profile_entries_timeouts_follow_from_their_deadlines():
     """TIMEOUT = (deadline + the stops after it) / 0.8, rounded up to 100 s: a run that skips at its deadline still
-    ends within 80 % of its TIMEOUT. Resume has two stops after its deadline: a1's after the test's own SIGTERM,
-    then a2's."""
+    ends within 80 % of its TIMEOUT."""
     cmake = (golden.CHECKOUT / "test" / "CMakeLists.txt").read_text()
 
     def timeout(name):
@@ -1408,27 +1000,3 @@ def test_the_profile_entries_timeouts_follow_from_their_deadlines():
         return math.ceil(s / 0.8 / 100) * 100
 
     assert timeout("pytest_model_profile_resume") == rounded(RESUME_QUIET_S + LOCK_WAIT_BUDGET_S + 2 * STOP_S)
-    assert timeout("pytest_model_profile_ref") == rounded(REF_QUIET_S + LOCK_WAIT_BUDGET_S + STOP_S)
-
-
-@pytest.mark.model
-@pytest.mark.ram
-@REAL
-def test_fast_cpu_run(tmp_path):
-    traces = tracing.trace(source="ref", layers=4, limit_tokens=20_000, traces=tmp_path / "traces")
-    build.build(traces, tmp_path / "out")
-    profile = usage_profile.check(tmp_path / "out/usage-profile.shipped", layers=4, experts=384)
-    assert profile.tokens == 20_000
-
-
-@pytest.mark.model
-@pytest.mark.needs("TTIOM_DATA_DIR")
-def test_the_committed_profile_is_rebuilt_byte_for_byte_from_the_golden_traces(tmp_path):
-    """DeepSeek's data/usage-profile/usage-profile.shipped from refdata's traces (2.5 GB read, ~1-2 min)."""
-    data = Path(os.environ["TTIOM_DATA_DIR"])
-    traces, cal = data / "refdata/traces/calibration", data / "calibration"
-    if not (traces / "manifest.json").is_file():
-        pytest.skip(f"no {traces / 'manifest.json'}")
-    build.build(traces, tmp_path, cal)
-    committed = build.default_out(models.DEEPSEEK) / "usage-profile.shipped"
-    assert (tmp_path / "usage-profile.shipped").read_bytes() == committed.read_bytes()

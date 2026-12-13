@@ -2,12 +2,10 @@
 """data/teacher's texts are Strata's data/quant_quality/v1 files at 46c152a1, byte for byte."""
 
 import hashlib
-import json
 
 import pytest
 
 from ttiom.quality import SEGMENTS, TEXTS_DIR
-from ttiom.ref import golden
 
 # sha256sum of Strata's data/quant_quality/v1/*.txt at 46c152a1 (research/planning-probes.md)
 STRATA_SHA256 = {
@@ -30,12 +28,3 @@ def test_segments_are_strata_s_in_order():
 @pytest.mark.parametrize("name", STRATA_SHA256)
 def test_text_is_strata_s(name):
     assert _sha256(name) == STRATA_SHA256[name]
-
-
-@pytest.mark.needs("TTIOM_DATA_DIR")
-@pytest.mark.parametrize("name", STRATA_SHA256)
-def test_text_is_the_golden_capture_s(require_refdata, name):
-    prompts = json.loads((golden.refdata_dir() / "model" / "prompts.json").read_text())
-    sources = prompts[f"teacher-{name}"]["source_files"]
-    (sha,) = [v for k, v in sources.items() if k.endswith(f"/data/quant_quality/v1/{name}.txt")]
-    assert _sha256(name) == sha

@@ -22,7 +22,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-K_BY_MODEL = {"qwen4": 8, "deepseek": 6}  # MoeShape::k: picks per row
+K_BY_MODEL = {"qwen4": 8}  # MoeShape::k: picks per row
 CHUNK_ROWS = 2048  # chunk_tokens of the profiled prefill chunks
 MXFP4 = "Mxfp4MatmulDeviceOperation"
 SHAPE = re.compile(r"in (\d+)x(\d+)x(\d+)x(\d+) ")

@@ -21,7 +21,7 @@ from ttiom.eval.runs import claim_dir
 
 KINDS = ("speed", "batch-speed", "quality")
 CORES = (8, 16)
-FORMS = ("iq2_xs", "mxfp4")
+FORMS = ("mxfp4",)
 DEFAULTS = {
     "cores": ",".join(map(str, CORES)),
     "caps": "64,128,default",
@@ -125,7 +125,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--cells",
         metavar="C:CAP:FORM,...",
         type=_list(_cell, "cell"),
-        help="the cells in this order, e.g. 8:64:iq2_xs,16:default:mxfp4 (not with --cores, --caps, --host-forms)",
+        help="the cells in this order, e.g. 8:64:mxfp4,16:default:mxfp4 (not with --cores, --caps, --host-forms)",
     )
     parser.add_argument("--speed-runs", metavar="N", type=_speed_runs, default=3, help="speed --runs (default 3)")
     parser.add_argument("--dry-run", action="store_true", help="print the plan, its engines and an estimate; no run")

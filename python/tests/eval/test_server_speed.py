@@ -118,7 +118,7 @@ def fake_run(tmp_path_factory):
     out = tmp / "out"
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("TTIOM_DATA_DIR", str(tmp / "data"))
-        code = cli.main(["server-speed", "--fake", "--runs", "2", "--out", str(out)])
+        code = cli.main(["server-speed", "--fake", "--runs", "2", "--out", str(out), "--set", "fake.model=qwen4"])
     assert code == 0
     return out, json.loads((out / "summary.json").read_text())
 

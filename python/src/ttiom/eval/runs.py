@@ -25,8 +25,8 @@ FIXED = ("placement.profile.shipped_only", True)
 # The kinds that send only protocol 1's requests and read its finals, so they also serve builds of protocol 1 and 2
 # (the pre-Epic 98dea9f speaks 1; docs/PERF.md § A-B-B-A runner). Every other kind requires PROTOCOL.
 PROTOCOL_1_KINDS = frozenset({"speed", "quality", "batch-speed"})
-# The Model of a ready event without `model`: builds before ready.model served this Model only (plan Decision 3).
-UNNAMED_MODEL = "deepseek"
+# The Model of a ready event without `model`.
+UNNAMED_MODEL = "qwen4"
 # The request id of the sampler's cache.stats polls: one outstanding at a time, never one of a kind's own r<N> ids.
 POOL_ID = "ttiom-eval-pool"
 # The start state's hygiene keys of a run without --cold.

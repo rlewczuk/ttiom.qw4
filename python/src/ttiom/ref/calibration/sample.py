@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 from ttiom.quality.ids import TEXTS_DIR
 from ttiom.ref.calibration import adapters, rules, sources, verify
 from ttiom.ref.calibration.reader import default_dir
-from ttiom.ref.calibration.render import NO_LINE, SPECIAL
+from ttiom.ref.calibration.render_qwen import NO_LINE, SPECIAL
 
 DUPLICATE, OVERLAP = "duplicate", "overlap"
 DROPS = (adapters.FILTER, SPECIAL, NO_LINE, DUPLICATE, OVERLAP)  # then the rule's extra_drops

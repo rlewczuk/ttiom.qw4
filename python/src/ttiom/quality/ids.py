@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Teacher's texts and their ids files (DeepSeek's set.ids.json, Qwen's qwen4.ids.json): Strata's format
-(tools/quant_quality.py cmd_ids) plus the sha256 of the tokenizer file that made it."""
+"""The Teacher's texts and their ids file (qwen4.ids.json): Strata's format (tools/quant_quality.py cmd_ids) plus
+the sha256 of the tokenizer file that made it."""
 
-import hashlib
 import json
 from collections.abc import Callable
 from pathlib import Path
-
-from tokenizers import Tokenizer
 
 SEGMENTS = ("code", "docs", "english", "multilingual", "agent")
 # the editable install keeps the package inside the checkout: python/src/ttiom/quality/ids.py
@@ -27,13 +24,6 @@ def make_ids(
             raise ValueError(f"{name}: only {len(ids)} tokens (< {seg_tokens})")
         segments.append({"name": name, "ids": ids[:seg_tokens]})
     return {"version": "v1", "seg_tokens": seg_tokens, "tokenizer": tokenizer_sha, "segments": segments}
-
-
-def deepseek_encode(tokenizer: Path) -> tuple[Callable[[str], list[int]], str]:
-    """DeepSeek's tokenizer.json as make_ids' encode (added tokens such as agent's <think> matched) and its sha256."""
-    raw = tokenizer.read_bytes()  # an OSError when missing; tokenizers raises a bare Exception
-    tok = Tokenizer.from_str(raw.decode())
-    return (lambda text: tok.encode(text, add_special_tokens=False).ids), hashlib.sha256(raw).hexdigest()
 
 
 def write_ids(path: Path, data: dict) -> None:

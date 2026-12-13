@@ -99,43 +99,31 @@ if(UV_EXECUTABLE)
                  LABEL device WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # -rs, --durations=0: the summary lists the skipped pytests and why, and each pytest's time.
   set(profile python/tests/ref/test_profile.py)
-  set(profile_deselects --deselect ${profile}::test_resume_on_the_gpu
-                        --deselect ${profile}::test_source_ref_equals_the_hook)
+  set(profile_deselects --deselect ${profile}::test_resume_on_the_gpu)
   # ~2.0 GiB under TMPDIR, all of it deepseek/convert/test_engram.py::test_real_write_rows_of_eight_pieces; 798 s, no lock.
   ttiom_add_test(NAME pytest_model COMMAND ${pytest} -m "model and not ram" -rs --durations=0 ${profile_deselects}
                  LABEL model WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # The model pytests marked ram, holding the ram lock (002-ENGINE/EVAL/PYTEST-MODEL-RAM-LOCK): REF on the CPU over
-  # the real model: 4501 s measured (002-ENGINE/EVAL/PYTEST-MODEL-RAM-LOCK, load 0.1 to 16), under the default
-  # 10800 s; ~3 MiB written.
-  # python/tests/ref/test_golden_real.py (~6.2 h) is in no entry: a manual check (docs/TESTING_MANUAL.md
-  # § Manual checks).
+  # The model pytests marked ram, holding the ram lock (002-ENGINE/EVAL/PYTEST-MODEL-RAM-LOCK).
   # Run: scripts/device-run --ram --timeout 11000 -- ctest --test-dir build -R '^pytest_model_ram$'
   ttiom_add_test(NAME pytest_model_ram COMMAND ${pytest} -m "model and ram" -rs --durations=0 ${profile_deselects}
-                 --ignore python/tests/ref/test_golden_real.py
                  LABEL model LOCKS ram WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # The two profile pytests take the ram and gpu locks per job, so each has its own entry; with no -m they run because
-  # they are named by node ID (python/tests/conftest.py leaves out model items otherwise). Deadline = quiet time
+  # The profile pytest takes the ram and gpu locks per job, so it has its own entry; with no -m it runs because
+  # it is named by node ID (python/tests/conftest.py leaves out model items otherwise). Deadline = quiet time
   # + 3600 s of lock waits, then the test stops its job and skips with a note (-rs lists it);
-  # TIMEOUT = (deadline + 120 s per stop after it) / 0.8, rounded up to 100 s; test_profile.py checks these
+  # TIMEOUT = (deadline + 120 s per stop after it) / 0.8, rounded up to 100 s; test_profile.py checks this
   # against its constants. Resume: (900 + 3600 + 2 x 120) / 0.8 = 5925 (a1's stop after the test's own SIGTERM
   # runs outside the deadline).
   # Run without an outer lock: ctest --test-dir build -R '^pytest_model_profile_resume$'
   ttiom_add_test(NAME pytest_model_profile_resume COMMAND ${pytest} -rs --durations=0 ${profile}::test_resume_on_the_gpu
                  LABEL model TIMEOUT 6000 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # REF = hook: (7300 + 3600 + 120) / 0.8 = 13775, rounded up; -s: its REF-vs-golden line reaches the log.
-  # Run without an outer lock: ctest --test-dir build -R '^pytest_model_profile_ref$'
-  ttiom_add_test(NAME pytest_model_profile_ref COMMAND ${pytest} -rs -s --durations=0
-                 ${profile}::test_source_ref_equals_the_hook
-                 LABEL model TIMEOUT 13800 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # ~8.1 GB written under TMPDIR (docs/TESTING_MANUAL.md § Test disk writes; 002-ENGINE/TEST-DISK-WRITES audit.md):
-  # REF's synthetic ISTA, Engram and config checkpoints (0.6-1.2 GB each) and test_golden.py's copies of data1
-  # (~330 MB per test). pytest.ini's tmp_path_retention_policy = failed removes them after a pass.
+  # ~8.1 GB written under TMPDIR (docs/TESTING_MANUAL.md § Test disk writes; 002-ENGINE/TEST-DISK-WRITES audit.md).
+  # pytest.ini's tmp_path_retention_policy = failed removes them after a pass.
   ttiom_add_test(NAME pytest_long COMMAND ${pytest_nosync} -m "long and not model"
                  LABEL long WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_property(TEST pytest_long APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)
 else()
   message(STATUS "uv not found: pytest_host, pytest_device, pytest_model, pytest_model_ram, "
-                 "pytest_model_profile_resume, pytest_model_profile_ref and pytest_long are not registered")
+                 "pytest_model_profile_resume and pytest_long are not registered")
 endif()
 
 # Qwen4's tokenizer as a header-only GGUF, written by test/tokenizer's qwen4_tokenizer_fixture; read by the tokenizer's

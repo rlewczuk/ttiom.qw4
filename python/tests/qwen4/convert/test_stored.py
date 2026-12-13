@@ -10,7 +10,6 @@ from ttiom.convert.sources import Checkpoint
 from ttiom.qwen4.convert import stored as tf
 from ttiom.qwen4.convert import testing
 from ttiom.qwen4.convert.rules import RULES, read
-from ttiom.ref import model as ref_model
 
 THETA, RD = 1e7, 64
 
@@ -40,12 +39,14 @@ def hf_cos_sin(positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def ref_rope(x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-    """REF's apply_rotary_emb on the last RD dims, adjacent pairs, θ 10⁷, no YaRN."""
-    out = []
-    for p, row in zip(positions.tolist(), x, strict=True):
-        freqs = ref_model.precompute_freqs_cis(RD, p, p + 1, 0, THETA, 1.0, 0, 0)
-        out.append(ref_model.apply_rotary_emb(row.view(1, 1, -1), RD, freqs).view(-1))
-    return torch.stack(out)
+    """Adjacent-pair RoPE on the last RD dims, θ 10⁷, no YaRN (matches the engine's layout)."""
+    inv_freq = 1.0 / (THETA ** (torch.arange(0, RD, 2, dtype=torch.float32) / RD))
+    angles = positions.float()[:, None] * inv_freq[None]
+    freqs = torch.polar(torch.ones_like(angles), angles)
+    x_nope, x_rope = x[..., :-RD], x[..., -RD:]
+    z = torch.view_as_complex(x_rope.float().unflatten(-1, (-1, 2)))
+    rot = torch.view_as_real(z * freqs).flatten(-2).to(x.dtype)
+    return torch.cat([x_nope, rot], dim=-1)
 
 
 def _close(got: torch.Tensor, want: torch.Tensor, rel: float = 1e-6) -> None:

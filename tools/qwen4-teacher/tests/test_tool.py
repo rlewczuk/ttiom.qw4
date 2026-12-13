@@ -105,6 +105,8 @@ def test_editable_paths_outside_the_main_checkout_are_found(tmp_path):
 
 def test_the_shared_venv_points_only_at_the_main_checkout():
     """After test_the_runner_runs_env, so that a re-point by it in this session shows."""
+    if not (REPO / ".git").exists():
+        pytest.skip("no .git in remote mirror")
     common = subprocess.run(
         ["git", "-C", REPO, "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True,

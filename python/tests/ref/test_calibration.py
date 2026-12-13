@@ -8,18 +8,16 @@ import re
 import subprocess
 from pathlib import Path
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import tokenizers
-from tokenizers import decoders, models, pre_tokenizers
 
-from ttiom.ref import calibration, cli, prompts, tokenizer
-from ttiom.ref.calibration import adapters, render, sample, sources
+from ttiom.ref import cli
+from ttiom.ref.calibration import adapters, sample, sources
 
 REPO = Path(__file__).resolve().parents[3]
 REV = "0123456789abcdef0123456789abcdef01234567"
+QWEN_CATEGORIES = (*sources.CATEGORIES, sources.CODING_SESSION)
 
 
 def test_git_commit_is_the_checkout_head_or_unknown_outside_git(monkeypatch, tmp_path):
@@ -79,7 +77,7 @@ def _sources_doc(datasets, seed="s1", categories=None):
             "required_languages": [],
         },
         "categories": categories
-        or {c: sum(d["target"] for d in datasets if d["category"] == c) for c in sources.CATEGORIES},
+        or {c: sum(d["target"] for d in datasets if d["category"] == c) for c in QWEN_CATEGORIES},
         "datasets": datasets,
     }
 
@@ -110,7 +108,9 @@ def _write(tmp_path, doc, name="sources.json"):
 @pytest.fixture
 def one_file(tmp_path):
     entry = _file_entry(tmp_path, "org/code", "data/a.jsonl", b'{"code": "x"}\n')
-    doc = _sources_doc([_dataset("code", "code", [entry], 10)])
+    stop = _file_entry(tmp_path, "org/swe", "a.parquet", b"y")
+    block = {"repo": "org/swe", "revision": REV, "rows": 2, "min_docs": 3, "max_tokens": 9, "max_exempt_share": 0.05}
+    doc = _sources_doc([_dataset("code", "code", [entry], 10)]) | {"model": "qwen4", "stoplist": block | stop}
     return doc, entry
 
 
@@ -325,141 +325,7 @@ def test_adapter_registry_covers_the_six_keys():
     assert set(adapters.ADAPTERS) == {"toucan", "github-code-clean", "oasst2", "openr1-math", "wikipedia", "arxiv"}
 
 
-# render
-
-BOS, EOS, USER, ASSISTANT, SYSTEM = (
-    "<｜begin▁of▁sentence｜>",
-    "<｜end▁of▁sentence｜>",
-    "<｜User｜>",
-    "<｜Assistant｜>",
-    "<｜System｜>",
-)
-CONTROLS = [BOS, EOS, USER, ASSISTANT, SYSTEM, "<think>", "</think>", "｜DSML｜"]
-
-
-@pytest.fixture(scope="module")
-def tok(tmp_path_factory):
-    """Byte-level, no merges: one id per byte, BOS 0 and EOS 1, and the control strings as added tokens."""
-    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
-    vocab = {c: i for i, c in enumerate([BOS, EOS, *alphabet])}
-    backend = tokenizers.Tokenizer(models.BPE(vocab=vocab, merges=[]))
-    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
-    backend.decoder = decoders.ByteLevel()
-    backend.add_special_tokens(CONTROLS)
-    path = tmp_path_factory.mktemp("tok") / "tokenizer.json"
-    backend.save(str(path))
-    return tokenizer.load(path)
-
-
-def stand_in_encode(messages, thinking_mode):
-    """The shape of encode_messages: headers after user and tool turns, reasoning then </think> in thinking mode."""
-    out = BOS
-    for i, m in enumerate(messages):
-        if m["role"] == "system":
-            out += SYSTEM + m["content"] + "".join(json.dumps(t) for t in m.get("tools", []))
-        elif m["role"] == "user":
-            out += USER + m["content"]
-        elif m["role"] == "tool":
-            out += USER + "<tool_result>" + m["content"] + "</tool_result>"
-        else:
-            think = m.get("reasoning_content", "") + "</think>" if thinking_mode == "thinking" else ""
-            calls = "".join(f"<｜DSML｜{c['function']['name']}>" for c in m.get("tool_calls", []))
-            out += think + m["content"] + calls + EOS
-        if m["role"] != "assistant" and i + 1 < len(messages) and messages[i + 1]["role"] == "assistant":
-            out += ASSISTANT + ("<think>" if thinking_mode == "thinking" else "</think>")
-    return out
-
-
-@pytest.fixture(scope="module")
-def renderer(tok):
-    return render.Renderer(tok, stand_in_encode)
-
-
-def _ids(tok, *texts):
-    return [i for t in texts for i in tok.encode(t)]
-
-
-def _chat(*pairs):
-    return adapters.Sample(
-        messages=[{"role": r, "content": c} for q, a in pairs for r, c in (("user", q), ("assistant", a))]
-    )
-
-
-def test_render_finds_one_span_per_assistant_turn(tok, renderer):
-    out = renderer.render(_chat(("Hi", "Yo"), ("Again", "No\n")), "chat")
-    assert out.ids.dtype == np.uint32
-    head = f"{BOS}{USER}Hi{ASSISTANT}</think>"
-    assert out.ids.tolist() == _ids(tok, head, f"Yo{EOS}{USER}Again{ASSISTANT}</think>No\n{EOS}")
-    # BOS User H i Assistant </think>: ids 0-5, "Yo" 6-7, EOS 8, User A g a i n Assistant </think> 9-16, "No\\n" 17-19
-    assert out.spans == [(6, 8), (17, 20)]
-    assert [tok.decode(out.ids[s:e].tolist()) for s, e in out.spans] == ["Yo", "No\n"]
-
-
-def test_render_thinking_spans_cover_the_reasoning(tok, renderer):
-    sample = adapters.Sample(
-        messages=[{"role": "user", "content": "Q"}, {"role": "assistant", "content": "A", "reasoning_content": "r"}]
-    )
-    out = renderer.render(sample, "thinking")
-    assert [tok.decode(out.ids[s:e].tolist()) for s, e in out.spans] == ["r</think>A"]
-    assert out.ids[out.spans[0][0] - 1] == tok.encode("<think>")[0]
-
-
-def test_render_raw_text_is_bos_then_its_ids(tok, renderer):
-    out = renderer.render(adapters.Sample(text="ab\n"), None)
-    assert out.ids.tolist() == [0, *tok.encode("ab\n")] and out.spans == []
-
-
-def test_render_cuts_after_the_last_newline_within_max_tokens(tok, renderer):
-    out = renderer.render(adapters.Sample(text="ab\ncd\nef"), None, max_tokens=6)
-    assert out.ids.tolist() == [0, *tok.encode("ab\n")]  # "ab\ncd\n" would be 7 ids
-    assert renderer.render(adapters.Sample(text="abcdef"), None, max_tokens=5) == render.NO_LINE
-
-
-def test_render_a_span_crossing_the_cut_ends_at_the_cut(tok, renderer):
-    out = renderer.render(_chat(("Hi", "one\ntwo\nthree"), ("Q", "A")), "chat", max_tokens=14)
-    # the span opens at 6; "one\n" ends at 9, "one\ntwo\n" at 13: the cut keeps ids 0..13
-    assert len(out.ids) == 14 and out.spans == [(6, 14)]
-
-
-def test_render_a_cut_before_every_span_leaves_a_conversation_without_spans(renderer):
-    out = renderer.render(_chat(("line\n" * 4, "A")), "chat", max_tokens=12)
-    assert out.spans == [] and renderer.violations("chat", out.ids, out.spans)
-
-
-def test_render_drops_a_source_holding_an_added_token_string(renderer):
-    assert renderer.render(adapters.Sample(text="see <think> here"), None) == render.SPECIAL
-    assert renderer.render(_chat(("Hi", f"Yo{EOS}")), "chat") == render.SPECIAL
-    tool_call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": '{"x": "<｜User｜>"}'}}
-    calls = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "", "tool_calls": [tool_call]}]
-    assert renderer.render(adapters.Sample(messages=calls), "chat") == render.SPECIAL
-
-
-def _agent(result="ok"):
-    call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
-    return adapters.Sample(
-        messages=[
-            {"role": "system", "content": "", "tools": []},
-            {"role": "user", "content": "Q"},
-            {"role": "assistant", "content": "", "tool_calls": [call]},
-            {"role": "tool", "tool_call_id": "c1", "content": result},
-            {"role": "assistant", "content": "done"},
-        ]
-    )
-
-
-def test_render_violations_of_the_category_span_rules(renderer):
-    agent = renderer.render(_agent(), "thinking")
-    assert len(agent.spans) == 2 and renderer.violations("agent", agent.ids, agent.spans) == []
-    chat = renderer.render(_chat(("Hi", "Yo")), "chat")
-    assert renderer.violations("chat", chat.ids, chat.spans) == []
-    assert renderer.violations("agent", chat.ids, chat.spans)  # no DSML in a span, no <tool_result>
-    assert renderer.violations("code", chat.ids, chat.spans)  # raw-text categories have no spans
-    text = renderer.render(adapters.Sample(text="x"), None)
-    assert renderer.violations("code", text.ids, text.spans) == []
-    assert renderer.violations("math", text.ids, text.spans)
-
-
-# fetch
+# synthetic row helpers shared with test_calibration_qwen.py
 
 TEACHER = "The quick brown fox jumps over the lazy dog near the riverbank.\n"
 PLANTED = "x = 'quick brown fox jumps'\n"  # 13+ bytes of the Teacher text, so 13+ shared ids
@@ -509,268 +375,12 @@ def _synthetic_rows():
     return code, chat, agent, math, wiki, arxiv
 
 
-@pytest.fixture
-def synthetic(tmp_path):
-    """A sources file of the six adapters over small synthetic files, and a Teacher directory; returns
-    write(seed=..., **limits) -> the sources path."""
-    code, chat, agent, math, wiki, arxiv = _synthetic_rows()
-    files = {
-        "code": [_file_entry(tmp_path, "org/code", "data/code.parquet", _parquet(code))],
-        "chat": [_file_entry(tmp_path, "org/chat", "trees.jsonl.gz", _jsonl_gz(chat))],
-        "agent": [_file_entry(tmp_path, "org/agent", "OSS/t.parquet", _parquet(agent))],
-        "math": [_file_entry(tmp_path, "org/math", "data/m.parquet", _parquet(math))],
-        "wiki": [
-            _file_entry(
-                tmp_path, "org/wiki", f"{lang}/w.parquet", _parquet(rows), target=150, stop_gap=5, language=lang
-            )
-            for lang, rows in wiki.items()
-        ],
-        "arxiv": [_file_entry(tmp_path, "org/arxiv", "arxiv.json.gz", _jsonl_gz(arxiv))],
-    }
-    teacher = tmp_path / "teacher"
-    teacher.mkdir()
-    (teacher / "english.txt").write_text(TEACHER)
-
-    def write(seed="s1", **limits):
-        datasets = [
-            _dataset("github-code-clean", "code", files["code"], 10_000, filters={"licenses": ["mit", "apache-2.0"]}),
-            _dataset("oasst2", "chat", files["chat"], 10_000, thinking_mode="chat"),
-            _dataset("toucan", "agent", files["agent"], 10_000, thinking_mode="thinking", filters=TOUCAN),
-            _dataset("wikipedia", "multilingual", files["wiki"], 300),
-            _dataset("openr1-math", "math", files["math"], 10_000, thinking_mode="thinking"),
-            _dataset("arxiv", "long", files["arxiv"], 10_000, filters={"licenses": ["CC BY"]}),
-        ]
-        doc = _sources_doc(datasets, seed=seed)
-        doc["limits"] |= {"max_tokens": 400, "long_tokens": [60, 200]} | limits
-        return _write(tmp_path, doc, f"sources-{seed}.json")
-
-    return write, teacher
-
-
-def test_fetch_twice_gives_byte_identical_files_and_another_seed_other_ids(tmp_path, synthetic, renderer):
-    write, teacher = synthetic
-    a = sample.fetch(write(), tmp_path / "a", renderer, teacher)
-    b = sample.fetch(write(), tmp_path / "b", renderer, teacher)
-    for name in ("ids.u32", "documents.jsonl", "calibration.json"):
-        assert (tmp_path / "a" / name).read_bytes() == (tmp_path / "b" / name).read_bytes(), name
-    assert a.downloaded > 0 and b.downloaded > 0
-    assert sample.fetch(write(), tmp_path / "a", renderer, teacher).downloaded == 0  # the cache is reused
-    sample.fetch(write("s2"), tmp_path / "c", renderer, teacher)
-    assert (tmp_path / "a/ids.u32").read_bytes() != (tmp_path / "c/ids.u32").read_bytes()
-    assert sorted((tmp_path / "a").iterdir()) == [
-        tmp_path / "a" / n for n in ("calibration.json", "documents.jsonl", "ids.u32", "sources")
-    ]
-
-
-def test_fetch_drops_and_counts_a_teacher_13_gram_and_a_duplicate(tmp_path, synthetic, renderer):
-    write, teacher = synthetic
-    cal = sample.fetch(write(), tmp_path / "a", renderer, teacher).calibration
-    code = cal["datasets"]["github-code-clean"]
-    assert code["drops"] == {"filter": 10, "special token": 0, "no line boundary": 0, "duplicate": 1, "overlap": 1}
-    assert code["documents"] == 28  # 40 rows, 10 gpl-3.0, one Teacher overlap, one duplicate
-    assert cal["overlap"]["dropped"] == 1
-    assert cal["datasets"]["toucan"]["drops"]["filter"] == 4  # every tool result an error
-    docs = [json.loads(line) for line in (tmp_path / "a/documents.jsonl").read_text().splitlines()]
-    assert not [d for d in docs if d["dataset"] == "github-code-clean" and d["row"] == "data/code.parquet:5"]
-
-
-def test_fetch_writes_documents_in_category_order_with_their_spans(tmp_path, synthetic, renderer, tok):
-    write, teacher = synthetic
-    cal = sample.fetch(write(), tmp_path / "a", renderer, teacher).calibration
-    docs = [json.loads(line) for line in (tmp_path / "a/documents.jsonl").read_text().splitlines()]
-    ids = np.fromfile(tmp_path / "a/ids.u32", dtype="<u4")
-    order = [d["category"] for d in docs]
-    assert order == sorted(order, key=sources.CATEGORIES.index)
-    assert [d["index"] for d in docs] == list(range(len(docs)))
-    assert sum(d["tokens"] for d in docs) == len(ids) == cal["tokens"]
-    for d in (d for d in docs if d["dataset"] == "openr1-math"):
-        n = int(d["row"].rsplit(":", 1)[1])
-        (s, e), doc = d["decode"][0], ids[d["offset"] : d["offset"] + d["tokens"]]
-        assert d["decode"] == [[s, e]] and tok.decode(doc[s:e].tolist()) == f"{n} plus one</think>{n + 1}"
-        assert doc[0] == 0 and doc[e] == 1 and e == len(doc) - 1
-
-
-def test_fetch_takes_within_each_bucket_and_records_the_languages(tmp_path, synthetic, renderer):
-    write, teacher = synthetic
-    cal = sample.fetch(write(), tmp_path / "a", renderer, teacher).calibration
-    assert set(cal["languages"]) == {"a", "b"}
-    assert all(150 - 25 < t <= 150 for t in cal["languages"].values())  # an article is 21-23 ids
-    arxiv = cal["datasets"]["arxiv"]
-    assert arxiv["documents"] == 10 and arxiv["drops"]["filter"] == 5  # the three-body papers are over 200 ids
-
-
-def test_fetch_refuses_a_set_outside_the_share_tolerance(tmp_path, synthetic, renderer):
-    write, teacher = synthetic
-    with pytest.raises(ValueError, match="category code"):
-        sample.fetch(write(share_tolerance=0.001), tmp_path / "a", renderer, teacher)
-    assert not (tmp_path / "a/calibration.json").exists()
-
-
-# load and check
-
-
-@pytest.fixture
-def fetched(tmp_path, synthetic, renderer):
-    """The synthetic set in tmp_path/set, and its Teacher directory."""
-    write, teacher = synthetic
-    sample.fetch(write(), tmp_path / "set", renderer, teacher)
-    return tmp_path / "set", teacher
-
-
-def _rewrite(path, change):
-    lines = [json.loads(line) for line in path.read_text().splitlines()]
-    change(lines)
-    path.write_text("".join(json.dumps(x) + "\n" for x in lines))
-
-
-def test_load_returns_every_document_with_its_ids(fetched):
-    root, _ = fetched
-    docs = calibration.load(root)
-    lines = (root / "documents.jsonl").read_text().splitlines()
-    ids = np.fromfile(root / "ids.u32", dtype="<u4")
-    assert len(docs) == len(lines) and sum(d.tokens for d in docs) == len(ids)
-    first = json.loads(lines[0])
-    assert (docs[0].dataset, docs[0].row, docs[0].offset) == (first["dataset"], first["row"], 0)
-    chat = next(d for d in docs if d.category == "chat")
-    assert isinstance(chat.decode[0], tuple) and chat.ids.dtype == np.uint32 and chat.ids[0] == 0
-    assert chat.ids.tolist() == ids[chat.offset : chat.offset + chat.tokens].tolist()
-
-
-def test_load_refuses_documents_that_do_not_tile_the_ids(fetched):
-    root, _ = fetched
-    _rewrite(root / "documents.jsonl", lambda docs: docs[3].update(offset=docs[3]["offset"] + 1))
-    with pytest.raises(ValueError, match="document 3"):
-        calibration.load(root)
-
-
-def test_check_passes_the_fetched_set(fetched, tok):
-    root, teacher = fetched
-    assert calibration.check(root, teacher, tok) == calibration.verify.Findings([], 0, 1)
-
-
-def test_check_finds_a_planted_teacher_13_gram(fetched, tok):
-    root, teacher = fetched
-    docs = calibration.load(root)
-    code = next(d for d in docs if d.category == "code" and d.tokens > 14)
-    ids = np.fromfile(root / "ids.u32", dtype="<u4")
-    ids[code.offset + 1 : code.offset + 14] = tok.encode(TEACHER)[:13]
-    ids.tofile(root / "ids.u32")
-    cal = json.loads((root / "calibration.json").read_text())
-    cal["ids_sha256"] = hashlib.sha256(ids.tobytes()).hexdigest()  # so that only the overlap fails
-    (root / "calibration.json").write_text(json.dumps(cal))
-    found = calibration.check(root, teacher, tok)
-    assert found.shared == 1 and found.problems == ["1 token 13-grams shared with the Teacher texts"]
-
-
-def test_check_finds_a_broken_tiling_and_a_span_outside_its_document(fetched, tok):
-    root, teacher = fetched
-    path = root / "documents.jsonl"
-    original = path.read_text()
-    _rewrite(path, lambda docs: docs[0].update(tokens=docs[0]["tokens"] + 1))
-    assert any("tile" in p for p in calibration.check(root, teacher, tok).problems)
-
-    def outside(docs):
-        chat = next(d for d in docs if d["category"] == "chat")
-        chat["decode"] = [[chat["decode"][0][0], chat["tokens"] + 5]]
-
-    path.write_text(original)
-    _rewrite(path, outside)
-    assert any("out of range" in p for p in calibration.check(root, teacher, tok).problems)
-
-
 # cli
 
 
-def test_cli_profile_help_lists_fetch_and_check(capsys):
-    assert {"fetch", "check"} <= set(cli.PROFILE_COMMANDS)
+def test_cli_exposes_only_profile_and_lists_fetch_and_check(capsys):
+    assert list(cli.COMMANDS) == ["profile"]
+    assert {"fetch", "check", "trace", "build", "all"} == set(cli.PROFILE_COMMANDS)
     assert cli.main(["profile", "--help"]) == 0
     out = capsys.readouterr().out
     assert "fetch" in out and "check" in out
-
-
-def test_cli_profile_check_exits_0_on_the_set_and_1_on_a_violation(fetched, tok, monkeypatch, capsys):
-    root, teacher = fetched
-    monkeypatch.setattr(prompts, "_tokenizer", lambda: tok)  # the set's tokenizer stands in for the checkpoint's
-    argv = ["profile", "check", "--dir", str(root), "--teacher-texts", str(teacher)]
-    assert cli.main(argv) == 0
-    assert "0 token 13-grams shared with the Teacher texts; 1 dropped by fetch" in capsys.readouterr().out
-    _rewrite(root / "documents.jsonl", lambda docs: docs[0].update(category="chat"))
-    assert cli.main(argv) == 1
-    assert "FAIL" in capsys.readouterr().out
-
-
-# the real sources and the real Renderer
-
-
-def test_real_sources_file_pins_the_six_datasets():
-    src = sources.load()
-    assert src.name == "ttiom-calibration-1"
-    assert [d.key for d in src.datasets] == [
-        "github-code-clean",
-        "oasst2",
-        "toucan",
-        "wikipedia",
-        "openr1-math",
-        "arxiv",
-    ]
-    assert src.categories == {
-        "code": 450_000, "chat": 450_000, "agent": 270_000, "multilingual": 270_000, "math": 180_000, "long": 180_000
-    }  # fmt: skip
-    for d in src.datasets:
-        assert set(d.license) <= {"CC0", "CC-BY", "CC-BY-SA", "ODC-BY", "MIT", "Apache-2.0"}
-        assert all(f.url == f"https://huggingface.co/datasets/{d.repo}/resolve/{d.revision}/{f.path}" for f in d.files)
-    wiki = next(d for d in src.datasets if d.key == "wikipedia")
-    assert {f.language for f in wiki.files} >= {"zh"} and len(wiki.files) >= 8
-    assert all(f.target == 27_000 for f in wiki.files)
-
-
-DSML_CALL = (
-    '\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="search">\n'
-    '<｜DSML｜ parameter name="q" string="true">cats</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
-)
-
-
-@pytest.mark.needs("TTIOM_CHECKPOINT_DIR")
-@pytest.mark.parametrize(
-    ("category", "messages", "spans"),
-    [
-        (
-            "agent",
-            adapters.toucan(
-                _toucan_row(
-                    [
-                        {"role": "user", "content": "Find cats."},
-                        {"role": "assistant", "content": "", "reasoning_content": "Search."},
-                        _call("search", '{"q": "cats"}', "c1"),
-                        {"role": "function", "content": "3 cats", "name": "search"},
-                        {"role": "assistant", "content": "", "reasoning_content": "Summarize."},
-                        {"role": "assistant", "content": "Three cats."},
-                    ]
-                ),
-                TOUCAN,
-            ).messages,
-            ["Search.</think>" + DSML_CALL, "Summarize.</think>Three cats."],
-        ),
-        (
-            "math",
-            adapters.openr1_math(
-                {
-                    "problem": "What is 1+1?",
-                    "generations": ["<think>\nOne plus one.\n</think>\n\nThe answer is $\\boxed{2}$."],
-                    "correctness_math_verify": [True],
-                    "is_reasoning_complete": [True],
-                },
-                {},
-            ).messages,
-            ["One plus one.</think>The answer is $\\boxed{2}$."],
-        ),
-    ],
-)
-def test_real_renderer_spans_are_the_assistant_turns(category, messages, spans):
-    real = render.production()
-    out = real.render(adapters.Sample(messages=messages), "thinking", max_tokens=8192)
-    assert real.violations(category, out.ids, out.spans) == []
-    assert out.ids[0] == 0
-    for s, e in out.spans:
-        assert out.ids[s - 2] == 128804 and out.ids[s - 1] in (128821, 128822) and out.ids[e] == 1
-    assert [prompts.decode(out.ids[s:e].tolist()) for s, e in out.spans] == spans

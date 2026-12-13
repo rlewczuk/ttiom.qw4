@@ -29,7 +29,7 @@ from ttiom.deepseek.convert.testing import MiniShape
 from ttiom.ref.weights import config
 
 from ...convert import checks
-from ...ref.formats_doc import section
+from .formats_doc import section
 
 Q = gguf.GGMLQuantizationType
 V = gguf.GGUFValueType

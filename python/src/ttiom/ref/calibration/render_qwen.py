@@ -6,6 +6,7 @@ render.Renderer, so that fetch and check run one pipeline for both Models.
 The encoder tokenizes data with allow_special=False, so no source text becomes a control id and nothing is dropped
 as `special token`; raw text is tokenized the same way, without BOS (Qwen has none)."""
 
+import dataclasses
 import hashlib
 from importlib.metadata import version
 from pathlib import Path
@@ -13,12 +14,19 @@ from pathlib import Path
 import numpy as np
 
 from ttiom.ref.calibration.adapters import FILTER, Sample
-from ttiom.ref.calibration.render import NO_LINE, Rendered
 from ttiom.ref.calibration.sources import CODING_SESSION, QWEN4
 
+SPECIAL = "special token"
+NO_LINE = "no line boundary"
 CONVERSATIONS = frozenset({"chat", "agent", "math", CODING_SESSION})
 TOOLS = frozenset({"agent", CODING_SESSION})  # a tool call inside a span, a tool turn outside
 EFFORT = {"chat": "off", "thinking": "xhigh"}  # thinking_mode -> reasoning effort (xhigh: the rollouts' effort)
+
+
+@dataclasses.dataclass(frozen=True)
+class Rendered:
+    ids: np.ndarray  # u32
+    spans: list[tuple[int, int]]  # decode spans [s, e), relative to ids[0]
 
 
 def production() -> "QwenRenderer":

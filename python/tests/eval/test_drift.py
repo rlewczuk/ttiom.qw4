@@ -165,7 +165,6 @@ def test_two_depths_closer_than_t_keep_their_own_rows(first, tmp_path):
 @pytest.mark.parametrize(
     ("sets", "message"),
     [
-        (["fake.model=deepseek"], "deepseek-v4.1-flash has no verified generation prompt"),
         (["fake.model=qwen4", "prompt_cache.host.mib=0"], "Prompt Cache is off"),
     ],
 )

@@ -10,19 +10,14 @@ import json
 
 import numpy as np
 import pytest
-import tokenizers
-from tokenizers import decoders, models, pre_tokenizers
 
 import ttiom.qwen4
 from ttiom.quality import sessions
 from ttiom.qwen4 import testing
-from ttiom.ref import calibration, cli, tokenizer
-from ttiom.ref.calibration import adapters, overlap, render, render_qwen, sample, sources, verify
+from ttiom.ref import calibration
+from ttiom.ref.calibration import adapters, overlap, render_qwen, sample, sources, verify
 
 from .test_calibration import (
-    BOS,
-    CONTROLS,
-    EOS,
     REV,
     TEACHER,
     TOUCAN,
@@ -33,7 +28,6 @@ from .test_calibration import (
     _sources_doc,
     _synthetic_rows,
     _write,
-    stand_in_encode,
 )
 
 QWEN_CATEGORIES = (*sources.CATEGORIES, sources.CODING_SESSION)
@@ -202,15 +196,10 @@ def test_sources_load_a_qwen_file(tmp_path):
     assert (sl.file.repo, sl.file.path, sl.file.size) == ("org/swe", "a.parquet", 1)
 
 
-def _deepseek_with_coding_session(d):
-    d.pop("model")
-    d.pop("stoplist")
-
-
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (_deepseek_with_coding_session, "categories must be code, chat, agent, multilingual, math, long,"),
+        (lambda d: d.pop("model"), "model"),
         (lambda d: d.update(model="deepseek"), "model"),
         (lambda d: d["categories"].pop(sources.CODING_SESSION), "coding-session"),
         (
@@ -231,24 +220,6 @@ def test_sources_load_refuses_a_bad_qwen_field(tmp_path, change, message):
     change(doc)
     with pytest.raises(ValueError, match=message):
         sources.load(_write(tmp_path, doc))
-
-
-def test_sources_load_refuses_a_coding_session_or_a_stoplist_in_a_deepseek_file(tmp_path):
-    doc = _qwen_doc(tmp_path)
-    doc.pop("model")
-    stoplist = doc.pop("stoplist")
-    doc["categories"].pop(sources.CODING_SESSION)
-    with pytest.raises(ValueError, match="unknown category 'coding-session'"):
-        sources.load(_write(tmp_path, doc))
-    doc["datasets"].pop()
-    assert sources.load(_write(tmp_path, doc)).model is None
-    with pytest.raises(ValueError, match="a stoplist is Qwen's only"):
-        sources.load(_write(tmp_path, doc | {"stoplist": stoplist}))
-
-
-def test_deepseek_sources_file_is_byte_unchanged():
-    digest = hashlib.sha256(sources.COMMITTED.read_bytes()).hexdigest()
-    assert digest == "f77ef38977471ac1482552192ef78618e80d648409c8c32808c0950b5599b765"
 
 
 # the Qwen renderer
@@ -295,7 +266,7 @@ def test_render_cuts_after_the_last_newline_within_max_tokens(renderer):
     tok = renderer.tokenizer
     out = renderer.render(adapters.Sample(text="ab\ncd\nef"), None, max_tokens=4)
     assert out.ids.tolist() == tok.encode("ab\n")  # "ab" is one id: "ab\ncd\n" would be 5
-    assert renderer.render(adapters.Sample(text="xyzuvw"), None, max_tokens=5) == render.NO_LINE
+    assert renderer.render(adapters.Sample(text="xyzuvw"), None, max_tokens=5) == render_qwen.NO_LINE
 
 
 def test_render_a_span_crossing_the_cut_ends_at_the_cut(renderer):
@@ -562,60 +533,32 @@ def test_check_refuses_a_long_sample_of_another_sha256(fetched, renderer):
     assert "the Teacher texts" in problems[0] and "long.ids.json" in problems[-1]
 
 
-# DeepSeek's path
-
-
-DEEPSEEK_KEYS = [
-    "name", "seed", "sources_sha256", "ids_sha256", "tokenizer_sha256", "tokenizers_version", "commit", "dirty",
-    "tokens", "limits", "categories", "languages", "datasets", "overlap",
-]  # fmt: skip
-
-
-def _deepseek_tokenizer(path):
-    """test_calibration's `tok`: one id per byte, BOS 0 and EOS 1, the control strings as added tokens."""
-    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
-    backend = tokenizers.Tokenizer(models.BPE(vocab={c: i for i, c in enumerate([BOS, EOS, *alphabet])}, merges=[]))
-    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
-    backend.decoder = decoders.ByteLevel()
-    backend.add_special_tokens(CONTROLS)
-    backend.save(str(path))
-    return tokenizer.load(path)
-
-
-def test_a_deepseek_fetch_keeps_its_keys_rule_and_drops(tmp_path, qwen):
-    write, teacher, _ = qwen
-    doc = json.loads(write().read_text())
-    for key in ("model", "stoplist"):
-        doc.pop(key)
-    doc["categories"].pop(sources.CODING_SESSION)
-    doc["datasets"] = [d for d in doc["datasets"] if d["category"] != sources.CODING_SESSION]
-    deepseek = render.Renderer(_deepseek_tokenizer(tmp_path / "tokenizer.json"), stand_in_encode)
-    cal = sample.fetch(_write(tmp_path, doc, "deepseek.json"), tmp_path / "d", deepseek, teacher).calibration
-    assert list(cal) == DEEPSEEK_KEYS
-    assert list(cal["overlap"]) == ["method", "teacher", "dropped"]
-    assert cal["overlap"]["method"] == "token 13-grams vs the 5 Teacher texts, tokenized raw"
-    for ds in cal["datasets"].values():
-        assert list(ds["drops"]) == ["filter", "special token", "no line boundary", "duplicate", "overlap"]
-        assert "max_tokens" not in ds
-    assert not (tmp_path / "d/sources/org/swe").exists()  # no stoplist file
-
-
-def test_cli_all_refuses_a_qwen_sources_file(tmp_path, capsys):
-    sources_file = _write(tmp_path, _qwen_doc(tmp_path))
-    argv = ["profile", "all", "--calibration", str(tmp_path / "none"), "--sources", str(sources_file)]
-    assert cli.main(argv) == 1
-    assert "qwen4" in capsys.readouterr().err
-
-
 # the real sources file and the built set
 
 
-def test_real_qwen_sources_file_pins_deepseeks_six_and_the_coding_sessions():
-    src, deepseek = sources.load(sources.COMMITTED_QWEN4), sources.load()
+def test_real_qwen_sources_file_pins_the_seven_datasets():
+    src = sources.load()
     assert (src.model, src.name, src.seed) == ("qwen4", "ttiom-calibration-qwen4-1", "ttiom-calibration-1")
-    assert src.datasets[:6] == deepseek.datasets
-    assert src.limits == deepseek.limits | {"total_tokens": [2_110_000, 2_210_000]}
-    assert src.categories == deepseek.categories | {sources.CODING_SESSION: 360_000}
+    assert [d.key for d in src.datasets] == [
+        "github-code-clean",
+        "oasst2",
+        "toucan",
+        "wikipedia",
+        "openr1-math",
+        "arxiv",
+        "open-swe-traces",
+    ]
+    assert src.categories == {
+        "code": 450_000, "chat": 450_000, "agent": 270_000, "multilingual": 270_000, "math": 180_000, "long": 180_000,
+        sources.CODING_SESSION: 360_000,
+    }  # fmt: skip
+    assert src.limits["total_tokens"] == [2_110_000, 2_210_000]
+    for d in src.datasets:
+        assert set(d.license) <= {"CC0", "CC-BY", "CC-BY-SA", "ODC-BY", "MIT", "Apache-2.0"}
+        assert all(f.url == f"https://huggingface.co/datasets/{d.repo}/resolve/{d.revision}/{f.path}" for f in d.files)
+    wiki = next(d for d in src.datasets if d.key == "wikipedia")
+    assert {f.language for f in wiki.files} >= {"zh"} and len(wiki.files) >= 8
+    assert all(f.target == 27_000 for f in wiki.files)
     (swe,) = src.datasets[6:]
     assert (swe.key, swe.category, swe.repo, swe.license) == (
         "open-swe-traces", sources.CODING_SESSION, "nvidia/Open-SWE-Traces", ("CC-BY",)
@@ -703,9 +646,3 @@ def test_the_built_qwen_set_passes_check():
 @pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_QWEN4_CHECKPOINT_DIR")
 def test_the_qwen_fetch_reproduces_the_built_set():
     _rerun("calibration-qwen4", sources.COMMITTED_QWEN4, "calibration-qwen4-rerun")
-
-
-@pytest.mark.long
-@pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_CHECKPOINT_DIR")
-def test_the_deepseek_fetch_reproduces_the_built_set():
-    _rerun("calibration", sources.COMMITTED, "calibration-rerun")

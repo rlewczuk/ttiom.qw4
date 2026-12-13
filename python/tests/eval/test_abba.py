@@ -218,7 +218,20 @@ def test_metrics_from_a_kind_summary():
 def _abba(engine_bin, tmp_path, monkeypatch, *extra) -> tuple[int, object]:
     monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
     out = tmp_path / "out"
-    argv = ["abba", "--kind", "speed", "--rounds", "1", "--fake", "--cap-gib", "1", "--engine", str(engine_bin)]
+    argv = [
+        "abba",
+        "--kind",
+        "speed",
+        "--rounds",
+        "1",
+        "--fake",
+        "--cap-gib",
+        "1",
+        "--engine",
+        str(engine_bin),
+        "--set",
+        "fake.model=qwen4",
+    ]
     return cli.main([*argv, "--out", str(out), "--timeout", "30", *extra]), out
 
 

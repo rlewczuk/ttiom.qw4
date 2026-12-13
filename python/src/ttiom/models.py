@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 __all__ = ["MODELS", "ROOT", "ChatEncoder", "ModelData", "by_id", "model_data"]
 
 # The Model ids: ttiom.<id>.model_data's MODEL_DATA is the Model's ModelData.
-MODELS = ("deepseek", "qwen4")
+MODELS = ("qwen4",)
 # The checkout (the editable install keeps the package inside it): ModelData's checkout paths start here.
 ROOT = Path(__file__).resolve().parents[3]
 
