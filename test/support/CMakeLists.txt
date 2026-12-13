@@ -8,6 +8,7 @@ add_library(ttiom_test_main STATIC
         main.cpp
         test_paths.cpp
         test_paths.hpp
+        require_dir_listener.hpp
         test_times.hpp
         time_bound.hpp
         ref_dump.hpp

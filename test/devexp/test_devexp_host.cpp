@@ -19,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,12 +31,22 @@
 #include "devexp/tables.hpp"
 #include "emulation.hpp"
 #include "ref_dump.hpp"
+#include "require_dir_listener.hpp"
 #include "test_paths.hpp"
 #include "ttiom/ops/row_write.hpp"
 
 using namespace ttiom::test::devexp;
 
 namespace {
+
+struct RequireRefdataForHostGolden : ttiom::test::EmptyReporter {
+    using EmptyReporter::EmptyReporter;
+    void test_case_start(const doctest::TestCaseData& in) override {
+        if (std::string_view(in.m_test_suite) == "host_golden") {
+            (void)ttiom::test::require_dir_or_skip("TTIOM_DATA_DIR", "refdata");
+        }
+    }
+};
 
 // E2M1 values {0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6} times 2^e per 32 consecutive columns (one scale block along K),
 // e in [-8, -5], the first of the 32 ±4 or ±6: the block's scale is then exactly 2^e, so pack_coded stores every
@@ -291,7 +302,9 @@ bool same_pass(const ttiom::devexp::PrefillPass& a, const ttiom::devexp::Prefill
 
 }  // namespace
 
-TEST_SUITE("host") {
+DOCTEST_REGISTER_LISTENER("ttiom_devexp_require_refdata", 0, RequireRefdataForHostGolden);
+
+TEST_SUITE("host_golden") {
     TEST_CASE("act_quant_fp8 maps the GPU golden rounding set bit for bit") {
         const auto path = ttiom::test::require_path("TTIOM_DATA_DIR") / "refdata" / "kernels" / "rounding" /
                           "fp8_e8m0_32.safetensors";
@@ -313,7 +326,9 @@ TEST_SUITE("host") {
         MESSAGE(got.size(), " values in ", dump.shape("x")[0], " rows");
         CHECK(differing == 0);
     }
+}
 
+TEST_SUITE("host") {
     TEST_CASE("act_quant_fp8 edge values") {
         std::vector<float> block(32, 0.0F);
         block[0] = -0.0F;

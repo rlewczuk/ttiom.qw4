@@ -14,7 +14,7 @@ FIXTURE = Path(__file__).resolve().parents[3] / "test" / "data" / "dense_testkit
 
 
 @pytest.mark.needs("TTIOM_DATA_DIR")
-def test_the_committed_fixture_is_what_the_generator_computes():
+def test_the_committed_fixture_is_what_the_generator_computes(require_refdata):
     assert FIXTURE.stat().st_size <= 1 << 20
     tensors, metadata = dump.read(FIXTURE)
     assert metadata == dense_testkit_expected.METADATA

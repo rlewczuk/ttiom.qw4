@@ -66,6 +66,6 @@ def test_a_short_text_exits_1_naming_it(tmp_path, capsys):
 
 
 @pytest.mark.needs("TTIOM_DATA_DIR")
-def test_ids_equal_the_golden_ids():
+def test_ids_equal_the_golden_ids(require_refdata):
     for s in json.loads(COMMITTED.read_text())["segments"]:
         assert s["ids"] == golden.golden_prompt(f"teacher-{s['name']}")["ids"], s["name"]

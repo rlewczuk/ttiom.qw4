@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <tt-metalium/bfloat16.hpp>
@@ -31,6 +32,7 @@
 
 #include "device_fixture.hpp"
 #include "ref_dump.hpp"
+#include "require_dir_listener.hpp"
 #include "test_paths.hpp"
 #include "ttiom/ops/rounding.hpp"
 
@@ -38,6 +40,16 @@ using ttiom::test::RefDump;
 using ttiom::test::dense::device;
 
 namespace {
+
+struct RequireRefdata : ttiom::test::EmptyReporter {
+    using EmptyReporter::EmptyReporter;
+    void test_case_start(const doctest::TestCaseData& in) override {
+        if (!std::string_view(in.m_name).starts_with("mock:")) {
+            (void)ttiom::test::require_dir_or_skip("TTIOM_DATA_DIR", "ref/rounding");
+            (void)ttiom::test::require_dir_or_skip("TTIOM_DATA_DIR", "refdata");
+        }
+    }
+};
 
 using Bits = std::vector<std::uint16_t>;
 
@@ -239,6 +251,8 @@ Compared check_pool_shape(const Op& op, const std::vector<std::uint32_t>& shape,
 }
 
 }  // namespace
+
+DOCTEST_REGISTER_LISTENER("ttiom_rounding_require_refdata", 0, RequireRefdata);
 
 TEST_CASE("the ops refuse tensors outside the contract") {
     const auto spec = bf16_spec({32, 64});

@@ -22,6 +22,7 @@
 #include "golden.hpp"
 #include "ref_dump.hpp"
 #include "ref_report.hpp"
+#include "require_dir_listener.hpp"
 #include "selection.hpp"
 
 using namespace ttiom::test::dense;
@@ -89,6 +90,8 @@ std::vector<std::int64_t> fixture_ids(const std::string& name) {
 }
 
 }  // namespace
+
+DOCTEST_REGISTER_LISTENER("ttiom_require_refdata", 0, ttiom::test::RequireRefdata);
 
 TEST_CASE("the readers return the fixture's golden slices bitwise") {
     CHECK(bits(s2().rows(2, "out", 198, 2).data) == fixture_bits("golden.s2.L2.out"));

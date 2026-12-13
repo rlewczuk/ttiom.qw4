@@ -274,6 +274,18 @@ def fixture_writes() -> FixtureWrites:
     return FixtureWrites()
 
 
+@pytest.fixture
+def require_refdata() -> Path:
+    """Skip when TTIOM_DATA_DIR is unset or lacks DeepSeek's refdata/ (e.g. ttb1 pending 008-REMOVE-DS41)."""
+    data = paths.get("TTIOM_DATA_DIR")
+    if data is None:
+        pytest.skip("needs TTIOM_DATA_DIR")
+    refdata = data / "refdata"
+    if not refdata.is_dir():
+        pytest.skip(f"no {refdata}: TTIOM_DATA_DIR lacks DeepSeek refdata/")
+    return refdata
+
+
 def pytest_configure(config):
     # Before any tmp_path: pytest picks its base temp directory lazily, from tempfile.gettempdir().
     paths.apply_tmp_dir()

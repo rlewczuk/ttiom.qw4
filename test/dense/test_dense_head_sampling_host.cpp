@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // HEAD's host sampling (HEAD spec § Sampling): sample_key against splitmix64 values computed independently, the
-// exact rules on small logits, and chi-square tests of 10,000 draws per setting on golden logits (s2's prefill
-// positions 199 and 100) against the distribution this file computes from the definition, with a full sort in double.
+// exact rules on small logits, and chi-square tests of 10,000 draws per setting on synthetic multi_bin_logits() in
+// `head sampling` (and on s2's prefill positions 199 and 100 in `golden`) against exact_distribution().
 
 #include <doctest/doctest.h>
 
@@ -18,11 +18,14 @@
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "dense/sampling.hpp"
 #include "golden.hpp"
+#include "require_dir_listener.hpp"
 
 using ttiom::dense::Penalties;
 using ttiom::dense::plan_sample_reads;
@@ -36,6 +39,15 @@ using ttiom::dense::TokenCount;
 using namespace ttiom::test::dense;
 
 namespace {
+
+struct RequireRefdataForGolden : ttiom::test::EmptyReporter {
+    using EmptyReporter::EmptyReporter;
+    void test_case_start(const doctest::TestCaseData& in) override {
+        if (std::string_view(in.m_test_suite) == "golden") {
+            (void)ttiom::test::require_dir_or_skip("TTIOM_DATA_DIR", "refdata");
+        }
+    }
+};
 
 // Equal maxima at a and b (a < b), everything else lower.
 std::vector<float> tie(std::size_t n, std::size_t a, std::size_t b) {
@@ -223,6 +235,19 @@ std::vector<float> synthetic_logits(std::uint32_t seed) {
     return v;
 }
 
+// Deterministic logits over kVocab with 64 spread entries carrying non-trivial softmax weights across
+// T = 0.7, top_k = 40, top_p = 0.9, and an id % 3 == 0 mask (df >= 15 under every tested setting).
+const std::vector<float>& multi_bin_logits() {
+    static const std::vector<float> logits = [] {
+        std::vector<float> v(kVocab, -50.0f);
+        for (std::size_t j = 0; j < 64; ++j) {
+            v[(j * 2003) + 1] = 3.0f - (0.025f * static_cast<float>(j));
+        }
+        return v;
+    }();
+    return logits;
+}
+
 // Golden s2 logits at a prefill position.
 const std::vector<float>& s2_logits(std::int64_t position) {
     static std::map<std::int64_t, std::vector<float>> rows;
@@ -236,6 +261,32 @@ const std::vector<float>& s2_logits(std::int64_t position) {
 
 const std::vector<float>& s2_last_logits() { return s2_logits(199); }
 
+void check_chi_square_logits(
+    const char* what,
+    const char* source,
+    std::span<const float> logits,
+    const Sampling& s,
+    std::span<const std::uint64_t> allowed = {},
+    int min_df = 2) {
+    constexpr std::int64_t draws = 10'000;
+    REQUIRE(logits.size() == std::size_t{kVocab});
+    const std::vector<double> prob =
+        exact_distribution(logits, s, allowed.empty() ? std::vector<bool>{} : flags(kVocab, allowed));
+    const std::vector<std::int64_t> counts = draw_counts(logits, s, draws, allowed);
+    for (std::size_t i = 0; i < prob.size(); ++i) {
+        if (prob[i] == 0) {
+            REQUIRE_MESSAGE(counts[i] == 0, what, ": id ", i, " drawn outside the support");
+        }
+    }
+    const ChiSquare c = chi_square(counts, prob, draws);
+    std::clog << "sampling chi-square, " << what << ", " << source << ": statistic " << c.statistic << ", df " << c.df
+              << ", p " << c.p << "\n";
+    CHECK_MESSAGE(c.p >= 0.01, what, ": chi-square ", c.statistic, " df ", c.df, " p ", c.p);
+    if (min_df > 0) {
+        CHECK(c.df >= min_df);
+    }
+}
+
 // The Acceptance's row, s2's last prefill position 199, is all but one-hot (p ≈ 1 − 2e-6 at T = 1), so its test has
 // one bin and df 0. Position 100 (top p ≈ 0.45, 52 ids of expected count >= 5 at T = 1) is the one that tests the
 // draw's distribution.
@@ -245,26 +296,10 @@ void check_chi_square(
     const Sampling& s,
     std::span<const std::int64_t> positions = std::array<std::int64_t, 2>{199, 100},
     std::span<const std::uint64_t> allowed = {}) {
-    constexpr std::int64_t draws = 10'000;
     for (const std::int64_t position : positions) {
         CAPTURE(position);
-        const std::vector<float>& logits = s2_logits(position);
-        REQUIRE(logits.size() == std::size_t{kVocab});
-        const std::vector<double> prob =
-            exact_distribution(logits, s, allowed.empty() ? std::vector<bool>{} : flags(kVocab, allowed));
-        const std::vector<std::int64_t> counts = draw_counts(logits, s, draws, allowed);
-        for (std::size_t i = 0; i < prob.size(); ++i) {
-            if (prob[i] == 0) {
-                REQUIRE_MESSAGE(counts[i] == 0, what, ": id ", i, " drawn outside the support");
-            }
-        }
-        const ChiSquare c = chi_square(counts, prob, draws);
-        std::clog << "sampling chi-square, " << what << ", s2 logits at " << position << ": statistic " << c.statistic
-                  << ", df " << c.df << ", p " << c.p << "\n";
-        CHECK_MESSAGE(c.p >= 0.01, what, ": chi-square ", c.statistic, " df ", c.df, " p ", c.p);
-        if (position == 100) {
-            CHECK(c.df >= 2);  // top_p 0.9 at T 0.7 keeps 3 ids
-        }
+        const std::string source = "s2 logits at " + std::to_string(position);
+        check_chi_square_logits(what, source.c_str(), s2_logits(position), s, allowed, position == 100 ? 2 : 0);
     }
 }
 
@@ -324,6 +359,8 @@ std::vector<float> penalized(std::span<const float> logits, const Penalties& p) 
 
 }  // namespace
 
+DOCTEST_REGISTER_LISTENER("ttiom_head_sampling_require_refdata", 0, RequireRefdataForGolden);
+
 TEST_SUITE("head sampling") {
     TEST_CASE("sample_key: splitmix64 of the seed and splitmix64 of the position") {
         // Values from a Python splitmix64 (head-plan-facts.md); splitmix64(0) = 0xE220A8397B1DCDAF is the published
@@ -353,11 +390,10 @@ TEST_SUITE("head sampling") {
     }
 
     TEST_CASE("sample_logits: the same logits, settings, seed and position repeat") {
-        // Position 100's row (52 bins at T = 1, see check_chi_square), where the drawn id depends on u; the last
-        // prefill row is all but one-hot and would repeat by construction. A call on other logits between the two
+        // Multi-bin logits, where the drawn id depends on u. A call on other logits between the two
         // leaves the sampler's scratch in another state.
-        const std::vector<float>& logits = s2_logits(100);
-        const std::vector<float>& other = s2_last_logits();
+        const std::vector<float>& logits = multi_bin_logits();
+        const std::vector<float> other = synthetic_logits(1);
         for (const Sampling& s :
              {Sampling{.temperature = 1.0f, .seed = 1},
               Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}}) {
@@ -383,7 +419,7 @@ TEST_SUITE("head sampling") {
     }
 
     TEST_CASE("sample_logits: top_k 1 and top_p 1e-9 return the argmax") {
-        const std::vector<float>& logits = s2_last_logits();
+        const std::vector<float>& logits = multi_bin_logits();
         const auto argmax_id = static_cast<std::int32_t>(argmax(logits));
         for (std::int64_t p = 0; p < 64; ++p) {
             CAPTURE(p);
@@ -451,42 +487,34 @@ TEST_SUITE("head sampling") {
         CHECK(gamma_q(50.0, 124.342 / 2) == doctest::Approx(0.05).epsilon(2e-3));  // df 100
     }
 
-    // One s2 row a case, 10,000 full-vocabulary draws on 16 threads, exp-bound: 0.47-0.70 s at load 10 (io full avg60
-    // 10-11), 2.3-3.6 s at load 57-70 (io 1-2); both rows in one case took up to 10.1 s at load 76
-    // (005-SSD-STREAMING/HEAD-SAMPLING-CHI-SQUARE-TOP-P-10S-AT-LOAD-76).
-    constexpr std::array<std::int64_t, 1> at199{199};
-    constexpr std::array<std::int64_t, 1> at100{100};
-
-    TEST_CASE("chi-square: temperature 0.7, s2 at 199") {
-        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at199);
+    TEST_CASE("chi-square: temperature 0.7") {
+        check_chi_square_logits(
+            "temperature 0.7",
+            "multi_bin_logits",
+            multi_bin_logits(),
+            Sampling{.temperature = 0.7f, .seed = 1},
+            {},
+            15);
     }
 
-    TEST_CASE("chi-square: temperature 0.7, s2 at 100") {
-        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at100);
+    TEST_CASE("chi-square: top_k 40") {
+        check_chi_square_logits(
+            "top_k 40", "multi_bin_logits", multi_bin_logits(), Sampling{.top_k = 40, .seed = 1}, {}, 15);
     }
 
-    TEST_CASE("chi-square: top_k 40, s2 at 199") {
-        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at199);
+    TEST_CASE("chi-square: top_p 0.9") {
+        check_chi_square_logits(
+            "top_p 0.9", "multi_bin_logits", multi_bin_logits(), Sampling{.top_p = 0.9f, .seed = 1}, {}, 15);
     }
 
-    TEST_CASE("chi-square: top_k 40, s2 at 100") {
-        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at100);
-    }
-
-    TEST_CASE("chi-square: top_p 0.9, s2 at 199") {
-        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at199);
-    }
-
-    TEST_CASE("chi-square: top_p 0.9, s2 at 100") {
-        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at100);
-    }
-
-    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 199") {
-        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at199);
-    }
-
-    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 100") {
-        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at100);
+    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9") {
+        check_chi_square_logits(
+            "all three",
+            "multi_bin_logits",
+            multi_bin_logits(),
+            Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1},
+            {},
+            15);
     }
 
     TEST_CASE("sample_logits mask: empty and all-ones masks give today's ids") {
@@ -608,10 +636,15 @@ TEST_SUITE("head sampling") {
             thirds.push_back(i);
         }
         const std::vector<std::uint64_t> m = mask_of(kVocab, thirds);
-        check_chi_square("masked, temperature 1", Sampling{.seed = 1}, at100, m);
-        // With top_p 0.9 the masked row keeps one id (df 0), so the cut is tested with top_k alone.
-        check_chi_square(
-            "masked, temperature 0.7, top_k 40", Sampling{.temperature = 0.7f, .top_k = 40, .seed = 1}, at100, m);
+        check_chi_square_logits(
+            "masked, temperature 1", "multi_bin_logits", multi_bin_logits(), Sampling{.seed = 1}, m, 15);
+        check_chi_square_logits(
+            "masked, temperature 0.7, top_k 40",
+            "multi_bin_logits",
+            multi_bin_logits(),
+            Sampling{.temperature = 0.7f, .top_k = 40, .seed = 1},
+            m,
+            15);
     }
 
     TEST_CASE("sample_logits mask: a mask of the wrong size or with no allowed id throws") {
@@ -1017,5 +1050,90 @@ TEST_SUITE("head sampling") {
             CHECK(want[static_cast<std::size_t>(row)] != argmax(row_of(row)));
         }
         CHECK(sample_list(logits, list) == want);
+    }
+}
+
+TEST_SUITE("golden") {
+    TEST_CASE("sample_logits: the same golden logits, settings, seed and position repeat") {
+        // Position 100's row (52 bins at T = 1, see check_chi_square), where the drawn id depends on u; the last
+        // prefill row is all but one-hot and would repeat by construction. A call on other logits between the two
+        // leaves the sampler's scratch in another state.
+        const std::vector<float>& logits = s2_logits(100);
+        const std::vector<float>& other = s2_last_logits();
+        for (const Sampling& s :
+             {Sampling{.temperature = 1.0f, .seed = 1},
+              Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}}) {
+            CAPTURE(s.temperature);
+            std::vector<std::int32_t> ids;
+            for (std::int64_t p = 0; p < 16; ++p) {
+                CAPTURE(p);
+                const std::int32_t first = sample_logits(logits, s, p);
+                (void)sample_logits(other, s, p + 1);
+                CHECK(sample_logits(logits, s, p) == first);
+                ids.push_back(first);
+            }
+            std::sort(ids.begin(), ids.end());
+            CHECK(std::unique(ids.begin(), ids.end()) - ids.begin() > 1);  // the row is not one-hot under s
+        }
+    }
+
+    TEST_CASE("sample_logits: top_k 1 and top_p 1e-9 return the golden argmax") {
+        const std::vector<float>& logits = s2_last_logits();
+        const auto argmax_id = static_cast<std::int32_t>(argmax(logits));
+        for (std::int64_t p = 0; p < 64; ++p) {
+            CAPTURE(p);
+            CHECK(sample_logits(logits, Sampling{.top_k = 1, .seed = 1}, p) == argmax_id);
+            CHECK(sample_logits(logits, Sampling{.top_p = 1e-9f, .seed = 1}, p) == argmax_id);
+        }
+    }
+
+    // One s2 row a case, 10,000 full-vocabulary draws on 16 threads, exp-bound: 0.47-0.70 s at load 10 (io full avg60
+    // 10-11), 2.3-3.6 s at load 57-70 (io 1-2); both rows in one case took up to 10.1 s at load 76
+    // (005-SSD-STREAMING/HEAD-SAMPLING-CHI-SQUARE-TOP-P-10S-AT-LOAD-76).
+    constexpr std::array<std::int64_t, 1> at199{199};
+    constexpr std::array<std::int64_t, 1> at100{100};
+
+    TEST_CASE("chi-square: temperature 0.7, s2 at 199") {
+        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: temperature 0.7, s2 at 100") {
+        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at100);
+    }
+
+    TEST_CASE("chi-square: top_k 40, s2 at 199") {
+        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: top_k 40, s2 at 100") {
+        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at100);
+    }
+
+    TEST_CASE("chi-square: top_p 0.9, s2 at 199") {
+        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: top_p 0.9, s2 at 100") {
+        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at100);
+    }
+
+    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 199") {
+        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 100") {
+        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at100);
+    }
+
+    TEST_CASE("chi-square mask: every third id on s2 at 100, renormalized over the allowed ids") {
+        std::vector<std::size_t> thirds;
+        for (std::size_t i = 0; i < kVocab; i += 3) {
+            thirds.push_back(i);
+        }
+        const std::vector<std::uint64_t> m = mask_of(kVocab, thirds);
+        check_chi_square("masked, temperature 1", Sampling{.seed = 1}, at100, m);
+        // With top_p 0.9 the masked row keeps one id (df 0), so the cut is tested with top_k alone.
+        check_chi_square(
+            "masked, temperature 0.7, top_k 40", Sampling{.temperature = 0.7f, .top_k = 40, .seed = 1}, at100, m);
     }
 }

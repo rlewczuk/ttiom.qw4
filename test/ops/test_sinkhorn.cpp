@@ -20,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,7 @@
 #include "ops/sinkhorn/partition.hpp"
 #include "ops/sinkhorn/sinkhorn_detail.hpp"
 #include "ref_dump.hpp"
+#include "require_dir_listener.hpp"
 #include "ttiom/ops/sinkhorn.hpp"
 
 // ---- partition (host) ----------------------------------------------------------------------------------------------
@@ -48,6 +50,15 @@ using ttiom::ops::detail::SinkhornCore;
 using ttiom::ops::detail::SinkhornPartition;
 
 namespace {
+
+struct RequireRefdata : ttiom::test::EmptyReporter {
+    using EmptyReporter::EmptyReporter;
+    void test_case_start(const doctest::TestCaseData& in) override {
+        if (!std::string_view(in.m_name).starts_with("partition")) {
+            (void)ttiom::test::require_dir_or_skip("TTIOM_DATA_DIR", "refdata");
+        }
+    }
+};
 
 constexpr std::pair<std::uint32_t, std::uint32_t> kGrids[] = {{11, 10}, {8, 8}, {1, 1}};
 constexpr std::uint32_t kCoresPerTile[] = {1, 2, 3, 5, 9, 17};
@@ -83,6 +94,8 @@ void check_partition(const SinkhornPartition& p, std::uint32_t tiles, std::uint3
 }
 
 }  // namespace
+
+DOCTEST_REGISTER_LISTENER("ttiom_sinkhorn_require_refdata", 0, RequireRefdata);
 
 TEST_CASE("partition: every plane once, its columns read, one unit a core when split") {
     for (const auto& [gx, gy] : kGrids) {

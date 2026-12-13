@@ -34,7 +34,7 @@ def test_text_is_strata_s(name):
 
 @pytest.mark.needs("TTIOM_DATA_DIR")
 @pytest.mark.parametrize("name", STRATA_SHA256)
-def test_text_is_the_golden_capture_s(name):
+def test_text_is_the_golden_capture_s(require_refdata, name):
     prompts = json.loads((golden.refdata_dir() / "model" / "prompts.json").read_text())
     sources = prompts[f"teacher-{name}"]["source_files"]
     (sha,) = [v for k, v in sources.items() if k.endswith(f"/data/quant_quality/v1/{name}.txt")]

@@ -20,6 +20,7 @@
 #include "drivers.hpp"
 #include "golden.hpp"
 #include "ref_hooks.hpp"
+#include "require_dir_listener.hpp"
 #include "selection.hpp"
 #include "ttiom/dense/step.hpp"
 
@@ -48,6 +49,8 @@ std::uint32_t bf16_bits(float f) {  // round to nearest even, as fp32 bits; no N
 }
 
 }  // namespace
+
+DOCTEST_REGISTER_LISTENER("ttiom_require_refdata", 0, ttiom::test::RequireRefdata);
 
 TEST_CASE("to_steps: s2's prefill, Rows32 + Decode and Score16 schedules as the Spec's table gives them") {
     const auto& runs = dense_fast().runs;

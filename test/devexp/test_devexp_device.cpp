@@ -4,7 +4,7 @@
 // acceptance 1, 3, 4; 004-IQUANTS/CODED-FFN). Weights N(0, 0.02) rounded to FP4 values per 32 along K (the Coded
 // Form's scale block), packed by pack_coded once per matrix. Slot s of a matrix holds those pages rotated by a
 // slot-specific number of tile rows, a distinct expert; the reference is the emulation on the host decode of the
-// pages. Inputs are golden s2 ffn.x rows, FP8-rounded.
+// pages. Inputs are deterministic N(0, 1) bf16 rows, FP8-rounded.
 
 #include <doctest/doctest.h>
 
@@ -39,7 +39,6 @@
 #include "devexp/tables.hpp"
 #include "devexp_test.hpp"
 #include "emulation.hpp"
-#include "golden.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
@@ -226,11 +225,15 @@ Model& model() {
     return *m;
 }
 
-// rows golden s2 ffn.x rows of layer 0 from position first, FP8-rounded: [rows, 5120].
-std::vector<float> golden_x(int first, int rows) {
-    static const test::dense::Golden golden = test::dense::Golden::open("s2");
-    const auto x = golden.rows(0, "ffn.x", first, rows);
-    return act_quant_fp8(std::span<const float>(x.data));
+// Deterministic FP8-rounded N(0, 1) bf16 rows: [rows, 5120].
+std::vector<float> synthetic_x(int seed_offset, int rows) {
+    std::mt19937 rng(static_cast<unsigned>(0x5EED0000 + seed_offset));
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<float> x(static_cast<std::size_t>(rows) * kDim);
+    for (float& v : x) {
+        v = round_bf16(normal(rng));
+    }
+    return act_quant_fp8(std::span<const float>(x));
 }
 
 // picks for rows [0, rows): row r takes k slots starting at (r + start) % S, weights in (0, 0.5].
@@ -296,7 +299,7 @@ void check_call(int layer_index, int R, const std::vector<float>& x, std::span<c
 
 TEST_SUITE("device") {
     TEST_CASE("decode: one row with 0 to 6 picks") {
-        const std::vector<float> x = golden_x(5, 1);
+        const std::vector<float> x = synthetic_x(5, 1);
         for (int layer = 0; layer < 4; ++layer) {
             CAPTURE(layer);
             for (int k = 0; k <= 6; ++k) {
@@ -307,12 +310,12 @@ TEST_SUITE("device") {
     }
 
     TEST_CASE("a layer without slots writes zeros") {
-        const std::vector<float> x = golden_x(5, 1);
+        const std::vector<float> x = synthetic_x(5, 1);
         check_call(4, 32, x, {});
     }
 
     TEST_CASE("score window: 16 rows with 6 picks each") {
-        const std::vector<float> x = golden_x(20, 16);
+        const std::vector<float> x = synthetic_x(20, 16);
         for (int layer = 0; layer < 4; ++layer) {
             CAPTURE(layer);
             check_call(layer, 32, x, picks_for(model().layers[layer], 16, 6, layer));
@@ -322,7 +325,7 @@ TEST_SUITE("device") {
     TEST_CASE("other active slots after a call, eager and replayed from a trace: no stale places") {
         Model& m = model();
         const Layer& layer = m.layers[0];
-        const std::vector<float> x = golden_x(40, 2);
+        const std::vector<float> x = synthetic_x(40, 2);
         const std::vector<HotPick> first{
             {0, layer.ids[0], 0, 0.3F}, {0, layer.ids[1], 1, 0.2F}, {1, layer.ids[2], 2, 0.4F}};
         const std::vector<HotPick> second{{0, layer.ids[5], 5, 0.3F}, {1, layer.ids[7], 7, 0.25F}};
@@ -360,7 +363,7 @@ TEST_SUITE("device") {
     TEST_CASE("prefill chunk: 128 rows with 6 picks each, in several passes") {
         // Layer 0 has 8 slots: every slot gets 96 of the 128 rows, 2 groups of 128 rows fit a pass (2R = 256): 4
         // passes; layers 1-3 have 6 or 7.
-        const std::vector<float> x = golden_x(0, kMaxRows);
+        const std::vector<float> x = synthetic_x(0, kMaxRows);
         for (int layer = 0; layer < 4; ++layer) {
             CAPTURE(layer);
             check_call(layer, kMaxRows, x, picks_for(model().layers[layer], kMaxRows, 6, layer));
@@ -368,7 +371,7 @@ TEST_SUITE("device") {
     }
 
     TEST_CASE("a prefill chunk without picks writes zeros") {
-        const std::vector<float> x = golden_x(0, kMaxRows);
+        const std::vector<float> x = synthetic_x(0, kMaxRows);
         // device_out() fills out with 7s; the first call leaves passes in the prefill tables.
         (void)run_call(3, kMaxRows, x, picks_for(model().layers[3], kMaxRows, 6, 0));
         check_call(3, kMaxRows, x, {});
@@ -378,7 +381,7 @@ TEST_SUITE("device") {
     TEST_CASE("prefill and the 32-row path agree on the same rows and picks") {
         Model& m = model();
         const Layer& layer = m.layers[2];
-        const std::vector<float> x = golden_x(60, 16);
+        const std::vector<float> x = synthetic_x(60, 16);
         const std::vector<HotPick> picks = picks_for(layer, 16, 6, 1);
         ttnn::Tensor scan_out = device_out(32);
         m.ffn->run(2, layer.slots, device_x(x, 32), picks, scan_out);
@@ -399,7 +402,7 @@ TEST_SUITE("device") {
         // 005-SSD-STREAMING/LAYER-SKIP (findings § 10 rule 12): rows a layer-skip prompt changes (the cone rows at
         // stale inputs) must not change a needed row's Hot sums through the grouped passes. Alone, each slot holds one
         // row (one group of 32); among the others ~96 rows a slot, several passes of 128-row groups.
-        const std::vector<float> x = golden_x(0, kMaxRows);
+        const std::vector<float> x = synthetic_x(0, kMaxRows);
         for (const int layer : {0, 3}) {
             CAPTURE(layer);
             const Layer& l = model().layers[layer];
@@ -425,22 +428,22 @@ TEST_SUITE("device") {
 
     TEST_CASE("decode scan: a row's output is the same bits alone and among 31 other rows") {
         // 002-ENGINE/BATCH/MOE-ROWS: a row's Hot output must not depend on the other sessions' rows in the step.
-        const std::vector<float> golden = golden_x(100, 32);
-        const auto golden_row = [&](int g) {
-            return std::span<const float>(golden).subspan(static_cast<std::size_t>(g) * kDim, kDim);
+        const std::vector<float> synth = synthetic_x(100, 32);
+        const auto synth_row = [&](int g) {
+            return std::span<const float>(synth).subspan(static_cast<std::size_t>(g) * kDim, kDim);
         };
         for (int layer = 0; layer < 4; ++layer) {
             CAPTURE(layer);
             const Layer& l = model().layers[layer];
             const std::vector<HotPick> mine = picks_for(l, 1, 6, 0);
             const std::vector<float> alone =
-                run_call(layer, 32, std::vector<float>(golden.begin(), golden.begin() + kDim), mine);
+                run_call(layer, 32, std::vector<float>(synth.begin(), synth.begin() + kDim), mine);
             const std::vector<HotPick> others = picks_for(l, 32, 6, layer);  // with 6+ picks each, every slot active
             for (const int t : {0, 17, 31}) {
                 CAPTURE(t);
                 std::vector<float> x(32 * static_cast<std::size_t>(kDim));
                 for (int r = 0; r < 32; ++r) {
-                    const auto src = golden_row(r == t ? 0 : r < t ? r + 1 : r);
+                    const auto src = synth_row(r == t ? 0 : r < t ? r + 1 : r);
                     std::copy(src.begin(), src.end(), x.begin() + static_cast<std::ptrdiff_t>(r) * kDim);
                 }
                 std::vector<HotPick> picks;
@@ -467,7 +470,7 @@ TEST_SUITE("device") {
         std::mt19937 rng(11);
         for (const auto [R, rows] : {std::pair{32, 1}, std::pair{32, 16}, std::pair{kMaxRows, kMaxRows}}) {
             CAPTURE(R);
-            const std::vector<float> x = golden_x(3, rows);
+            const std::vector<float> x = synthetic_x(3, rows);
             std::vector<HotPick> picks = picks_for(layer, rows, 6, 2);
             const std::vector<float> first = run_call(0, R, x, picks);
             CHECK(run_call(0, R, x, picks) == first);
@@ -493,13 +496,13 @@ TEST_SUITE("device") {
         };
         for (const int R : {32, kMaxRows}) {
             CAPTURE(R);
-            const std::vector<float> x = golden_x(9, 1);
+            const std::vector<float> x = synthetic_x(9, 1);
             for (std::int16_t slot = 0; slot < 6; ++slot) {
                 const std::vector<HotPick> one{{0, two.ids[slot], slot, 0.37F}};
                 CHECK(run_call(2, R, x, one) == run_call(5, R, x, moved(one)));
             }
             const int rows = R == 32 ? 16 : kMaxRows;
-            const std::vector<float> xs = golden_x(30, rows);
+            const std::vector<float> xs = synthetic_x(30, rows);
             const std::vector<HotPick> picks = picks_for(two, rows, 6, 4);
             const std::vector<float> a = run_call(2, R, xs, picks);
             const std::vector<float> b = run_call(5, R, xs, moved(picks));
@@ -539,8 +542,8 @@ TEST_SUITE("device") {
             s.chunk = picks_for(l, kMaxRows, most, 2);
             sets.push_back(std::move(s));
         }
-        const ttnn::Tensor x32 = device_x(golden_x(0, 16), 32);
-        const ttnn::Tensor x_chunk = device_x(golden_x(0, kMaxRows), kMaxRows);
+        const ttnn::Tensor x32 = device_x(synthetic_x(0, 16), 32);
+        const ttnn::Tensor x_chunk = device_x(synthetic_x(16, kMaxRows), kMaxRows);
         ttnn::Tensor out32 = device_out(32);
         ttnn::Tensor out_chunk = device_out(kMaxRows);
         auto call = [&](int i) {
@@ -699,7 +702,7 @@ TEST_SUITE("device") {
             slots.push_back(l.slots.count);
         }
         ffn.allocate_scan(slots, kSets);
-        const std::vector<float> x = golden_x(0, kMaxRows);
+        const std::vector<float> x = synthetic_x(0, kMaxRows);
         const ttnn::Tensor x_device = device_x(x, kMaxRows);
         std::vector<std::vector<HotPick>> picks;
         for (int c = 0; c < kSets; ++c) {
@@ -731,7 +734,7 @@ TEST_SUITE("device") {
         // Not a bound: the numbers of docs/architecture.md § 5.2 (Debug packages; trace replays, so no host time).
         Model& m = model();
         auto& d = device();
-        const ttnn::Tensor x = device_x(golden_x(5, 1), 32);
+        const ttnn::Tensor x = device_x(synthetic_x(5, 1), 32);
         ttnn::Tensor out = device_out(32);
         for (const int layer : {0, 1}) {
             const Layer& l = m.layers[layer];
@@ -1117,7 +1120,7 @@ TEST_SUITE("device") {
         SUBCASE("mini DeepSeek shape, k 6") {
             const Layer& layer = model().layers[0];
             check_blocks(
-                *model().ffn, 0, layer, golden_x(0, kMaxRows), uneven_picks(layer, kMaxRows, 6, 6000 + kDim), kDim);
+                *model().ffn, 0, layer, synthetic_x(0, kMaxRows), uneven_picks(layer, kMaxRows, 6, 6000 + kDim), kDim);
         }
         SUBCASE("Qwen-like shape, k 8") {
             static std::unique_ptr<HotExpertFfn> ffn;
@@ -1378,8 +1381,8 @@ TEST_SUITE("long") {
             slots.push_back(l.slots.count);
         }
         ffn.allocate_scan(slots);
-        // s2's 200 prefill rows, repeated.
-        const std::vector<float> distinct = golden_x(0, 200);
+        // 200 distinct deterministic rows, repeated.
+        const std::vector<float> distinct = synthetic_x(0, 200);
         std::vector<float> x;
         while (x.size() < static_cast<std::size_t>(R) * kDim) {
             x.insert(
