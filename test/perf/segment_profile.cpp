@@ -64,7 +64,7 @@
 #include "test_paths.hpp"
 #include "test_times.hpp"
 #include "ttiom/dense/layer_stack.hpp"
-#include "models/qwen4/model.hpp"
+#include "model/model.hpp"
 #include "ttiom/perf/breakdown.hpp"
 
 extern char** environ;  // NOLINT(readability-redundant-declaration): posix_spawn's envp

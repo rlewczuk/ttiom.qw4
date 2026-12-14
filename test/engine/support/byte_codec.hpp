@@ -2,7 +2,7 @@
 
 #pragma once
 
-#include "models/qwen4/model.hpp"
+#include "model/model.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/fake_backend.hpp"
 

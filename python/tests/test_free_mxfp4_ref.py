@@ -8,7 +8,7 @@ import types
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = REPO / "test" / "models" / "qwen4" / "free_mxfp4_ref.py"
+SCRIPT = REPO / "test" / "model" / "free_mxfp4_ref.py"
 
 
 def _load_module(monkeypatch):
@@ -114,6 +114,7 @@ def _git_commit_file(directory: Path, name: str, text: str) -> str:
 
 def test_main_records_checkout_commit_or_unknown_without_enclosing_git_hijack(monkeypatch, tmp_path):
     mod = _load_module(monkeypatch)
+    assert mod._REPO == REPO
     live = _run_main(mod, monkeypatch, tmp_path, "live.json")
     if (REPO / ".git").exists():
         assert re.fullmatch(r"[0-9a-f]{40}", live["commit"])

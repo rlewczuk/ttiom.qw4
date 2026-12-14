@@ -35,10 +35,10 @@
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
 #include "dense/weights.hpp"
-#include "models/qwen4/dense/program.hpp"
-#include "models/qwen4/dense/recipe.hpp"
-#include "models/qwen4/dense/session_state.hpp"
-#include "models/qwen4/model.hpp"
+#include "model/dense/program.hpp"
+#include "model/dense/recipe.hpp"
+#include "model/dense/session_state.hpp"
+#include "model/model.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 
 namespace ttiom::dense {

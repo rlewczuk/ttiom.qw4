@@ -62,8 +62,8 @@
     "promotion_queue": true
   },
   "targets": ["credit_stops", "gain_order"],
-  "inputs_digest": "525c3c7b04578658",
-  "profile_digest": "f6178fac06ecf1fd",
+  "inputs_digest": "cbf99fbedbc8684a",
+  "profile_digest": "f20caf471006cdfe",
   "placement": {
     "slots": [26, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20],
     "spare": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],

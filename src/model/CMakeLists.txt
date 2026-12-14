@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# The Qwen4 model adapters and dense recipe (part of libttiom), namespace ttiom::models::qwen4.
+target_sources(libttiom
+    PRIVATE
+        dense/args.cpp
+        dense/args.hpp
+        dense/buffers.cpp
+        dense/buffers.hpp
+        dense/dram_sharded_table.hpp
+        dense/engram_add.cpp
+        dense/engram_add.hpp
+        dense/engram_history.cpp
+        dense/engram_history.hpp
+        dense/ffn_combine.cpp
+        dense/ffn_stages.hpp
+        dense/gdn.cpp
+        dense/gdn.hpp
+        dense/gdn_state.cpp
+        dense/gdn_state.hpp
+        dense/gdn_tables.cpp
+        dense/gdn_tables.hpp
+        dense/gr.cpp
+        dense/gr.hpp
+        dense/head.cpp
+        dense/head.hpp
+        dense/kv_io.cpp
+        dense/kv_io.hpp
+        dense/precision.cpp
+        dense/precision.hpp
+        dense/program.cpp
+        dense/program.hpp
+        dense/qsa.cpp
+        dense/qsa.hpp
+        dense/qsa_state.cpp
+        dense/qsa_state.hpp
+        dense/qsa_tables.cpp
+        dense/qsa_tables.hpp
+        dense/recipe.cpp
+        dense/recipe.hpp
+        dense/rope.cpp
+        dense/rope.hpp
+        dense/router.cpp
+        dense/session_state.cpp
+        dense/session_state.hpp
+        dense/shared_expert.cpp
+        dense/stage.cpp
+        dense/stage.hpp
+        dense/step_tables.cpp
+        dense/step_tables.hpp
+        dense/testing.cpp
+        dense/testing.hpp
+        dense/upload_rule.cpp
+        dense/upload_rule.hpp
+        fp32.cpp
+        fp32.hpp
+        kv_format.cpp
+        kv_format.hpp
+        kv_layout.hpp
+        kv_policy.cpp
+        kv_reach.cpp
+        model.cpp
+        model.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/engine/kv_policy.hpp
+)

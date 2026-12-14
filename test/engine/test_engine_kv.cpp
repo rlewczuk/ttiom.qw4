@@ -2,7 +2,7 @@
 
 // The Backend's KV I/O seam (006-CACHE/KV-IO/KV-SEAM): the defaults of a Backend without KV I/O, FakeBackend's KV
 // I/O and TimedBackend's forwarding. Expected sizes come from the Spec's arithmetic (006-CACHE/KV-IO spec § Byte
-// layout), not from the code; format 2/3's sizes are tested in test/models/qwen4/test_kv_policy.cpp.
+// layout), not from the code; format 2/3's sizes are tested in test/model/test_kv_policy.cpp.
 
 #include <doctest/doctest.h>
 

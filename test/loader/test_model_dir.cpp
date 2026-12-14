@@ -35,7 +35,7 @@
 #include "ttiom/loader/error.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/io.hpp"
-#include "models/qwen4/model.hpp"
+#include "model/model.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
 using ttiom::FileRole;

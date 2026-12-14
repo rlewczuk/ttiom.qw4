@@ -37,7 +37,7 @@
 
 #include "../host/alloc_hook.hpp"
 #include "engram/testing_lookup.hpp"
-#include "models/qwen4/model.hpp"
+#include "model/model.hpp"
 #include "ttiom/engram/engram.hpp"
 #include "ttiom/engram/lookup.hpp"
 

@@ -42,7 +42,7 @@ inline std::vector<Token> byte_tokens() {
 }
 inline constexpr std::int32_t byte_eos = 1;
 
-// The ByteCodec-shaped vocabulary of Qwen's fake (src/models/qwen4/model.cpp fake_codec_of_qwen): ids 0-2 and 259-262
+// The ByteCodec-shaped vocabulary of Qwen's fake (src/model/model.cpp fake_codec_of_qwen): ids 0-2 and 259-262
 // special, 3 + b the byte b; the end ids <|im_end|> 1 then <|endoftext|> 0 (qwen4::Model::end_ids' order).
 inline std::vector<Token> qwen_byte_tokens() {
     std::vector<Token> t;

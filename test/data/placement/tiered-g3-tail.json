@@ -61,8 +61,8 @@
     "promotion_queue": true
   },
   "targets": ["g3_waits", "g3_then_prefetch", "tail_prefetches"],
-  "inputs_digest": "675717d1ae2386ad",
-  "profile_digest": "7df823d6429e6f74",
+  "inputs_digest": "acb31067cd77f282",
+  "profile_digest": "be21b552a4d858fd",
   "placement": {
     "slots": [26, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20],
     "spare": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],

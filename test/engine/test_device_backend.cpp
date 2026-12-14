@@ -28,7 +28,7 @@
 #include "moe/adapters.hpp"
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/engine/config.hpp"
-#include "models/qwen4/model.hpp"
+#include "model/model.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/host/thread_pool.hpp"

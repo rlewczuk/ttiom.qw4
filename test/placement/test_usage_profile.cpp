@@ -159,7 +159,7 @@ TEST_SUITE("usage_profile") {
         CHECK(text_at(b, 0, 8) == "TTIOM-UP");
         CHECK(u64_at(b, 32) == 500);
         CHECK(text_at(b, 40, 56) == "learned");
-        CHECK(text_at(b, 96, 32) == "DeepSeek-V4.1-Flash-1017");
+        CHECK(text_at(b, 96, 32) == "Qwen4-35B-A3B");
         CHECK(u64_at(b, 128 + 8 * (5 * 384 + 2)) == 2 % 7 + 5 + 500);
         // The shipped file is untouched.
         CHECK(read_file(f.shipped) == shipped_bytes);

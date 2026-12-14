@@ -279,7 +279,7 @@ std::vector<std::uint8_t> expected_header(
     put<std::uint16_t>(b, 40);
     put<std::uint16_t>(b, 384);
     put<std::uint32_t>(b, 0);
-    put_text(b, "DeepSeek-V4.1-Flash-1017", 32);
+    put_text(b, "Qwen4-35B-A3B", 32);
     put_text(b, writer, 64);
     REQUIRE(b.size() == 128);
     return b;
@@ -403,7 +403,7 @@ TEST_SUITE("trace") {
         CHECK(r.header().start_unix_ns == 1'700'000'000'123'456'789);
         CHECK(r.header().layers == 40);
         CHECK(r.header().experts == 384);
-        CHECK(r.header().model == "DeepSeek-V4.1-Flash-1017");
+        CHECK(r.header().model == "Qwen4-35B-A3B");
         for (const StepInput& s : three_steps_two_layers()) {
             auto rec = r.next();
             REQUIRE(rec);

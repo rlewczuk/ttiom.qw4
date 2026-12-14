@@ -21,7 +21,7 @@
 #include "dense/cpu_mask.hpp"
 #include "dense/sampling.hpp"
 #include "engine/cache_reads.hpp"
-#include "models/qwen4/model.hpp"
+#include "model/model.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/kv_policy.hpp"
 #include "ttiom/hostcache/host_cache.hpp"

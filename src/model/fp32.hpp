@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include "model/dense/precision.hpp"
+
+namespace ttiom::dense {
+struct Config;
+}  // namespace ttiom::dense
+
+namespace ttiom::models::qwen4 {
+
+// qwen4.fp32 (docs/engine.md § Configuration keys): the stage parts that run in fp32, from dense::Config::fp32
+// (default hc,qsa,indexer,router). "" is Precision{}. A part other than hc, qsa, indexer or router, an empty part
+// or a repeated one throws std::invalid_argument naming the key and the value.
+Precision fp32(const dense::Config&);
+
+}  // namespace ttiom::models::qwen4

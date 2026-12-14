@@ -95,7 +95,7 @@ struct ProfileFile {
     std::uint32_t k = 6;
     std::uint64_t tokens = 0;
     std::string source = "test";
-    std::string model = "DeepSeek-V4.1-Flash-1017";
+    std::string model = "Qwen4-35B-A3B";
     std::vector<std::uint64_t> counts;  // layers x experts, layer-major; empty = zeros
 
     std::vector<std::uint8_t> bytes() const {

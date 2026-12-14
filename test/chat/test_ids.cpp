@@ -13,7 +13,7 @@
 #include "cases.hpp"
 #include "ttiom/chat/format.hpp"
 #include "engine/prompt_check.hpp"
-#include "models/qwen4/model.hpp"
+#include "model/model.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/loader/gguf.hpp"
 

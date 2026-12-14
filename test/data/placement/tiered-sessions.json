@@ -62,8 +62,8 @@
     "promotion_queue": true
   },
   "targets": ["admit_from_prompt_rows", "chunk_steps", "mixed_step"],
-  "inputs_digest": "8c1cf8f5ea0c35e2",
-  "profile_digest": "0bfedd5be4167b55",
+  "inputs_digest": "e01486787a744659",
+  "profile_digest": "8fdb811dc1f6a078",
   "placement": {
     "slots": [26, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20],
     "spare": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],

@@ -3,7 +3,7 @@
 // Plans of steps over several Sessions and their runs "alone" (docs/architecture.md § 8.2.4, 8.2.7 row 4), Model-free:
 // a Plan of mixed steps and resets, the same plan restricted to one Session in another slot, and a run recording each
 // Session's logits rows. Each Model reads its own Session state (DeepSeek: test/models/deepseek/support/sessions.hpp;
-// Qwen: session_bytes in test/models/qwen4/support/full_stack.hpp).
+// Qwen: session_bytes in test/model/support/full_stack.hpp).
 
 #pragma once
 

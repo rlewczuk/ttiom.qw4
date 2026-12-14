@@ -26,7 +26,7 @@
 
 namespace ttiom::test::loader {
 
-// Qwen's file roles (src/models/qwen4/model.cpp's files()) with the given shape, written out so that the
+// Qwen's file roles (src/model/model.cpp's files()) with the given shape, written out so that the
 // fixture cases do not depend on a registered Model.
 inline ModelFiles qwen4_files(const ModelShape& shape) {
     return {

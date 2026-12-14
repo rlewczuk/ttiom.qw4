@@ -34,7 +34,7 @@
 #include "dense/cpu_mask.hpp"
 #include "engine/build_info.hpp"
 #include "engine/foreign_output.hpp"
-#include "models/qwen4/model.hpp"
+#include "model/model.hpp"
 #include "reader/calibration.hpp"
 #include "ttiom/reader/replicas.hpp"
 #include "ttiom/dense/device.hpp"

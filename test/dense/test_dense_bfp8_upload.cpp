@@ -65,7 +65,7 @@ TEST_CASE("upload_pack_tensor: a bfp8_b tensor reads back as the converter's dec
 }
 
 TEST_CASE("ds::Linear: a bfp8_b (5 chunks) and a bf16 (7 chunks) head chunk with an fp32 out match the host product") {
-    // Qwen's lm_head (src/models/qwen4/dense/dram_sharded_table.hpp): [2,048, 248,320], 2 readers, fp32 out; bfp8_b
+    // Qwen's lm_head (src/model/dense/dram_sharded_table.hpp): [2,048, 248,320], 2 readers, fp32 out; bfp8_b
     // in 5 chunks, bf16 (the full-16-bit dense option) in 7. One chunk of each, at DeepSeek's head fidelity (HiFi4).
     // A format check: the real values are GR/HEAD's.
     namespace ds = ttiom::dense::ds;

@@ -425,7 +425,7 @@ void add_weight_matmuls(Table& t) {
          kChunk});
 }
 
-// ---- Qwen's dense weight matmuls (src/models/qwen4/dense/*.cpp) at the default Device Pack's weight dtypes ---------
+// ---- Qwen's dense weight matmuls (src/model/dense/*.cpp) at the default Device Pack's weight dtypes ---------
 // and the stages' x, out and fidelity under the default qwen4.fp32 (QWEN-PERF/FIXES/DENSE-DS-CONFIGS).
 
 struct QwenMatmul {

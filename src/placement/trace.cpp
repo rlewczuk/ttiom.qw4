@@ -101,7 +101,7 @@ std::unique_ptr<TraceRecorder> open_trace(const Config& config, TraceDims dims, 
     put<std::uint16_t>(h, dims.layers);
     put<std::uint16_t>(h, dims.experts);
     put<std::uint32_t>(h, 0);
-    put_text(h, "DeepSeek-V4.1-Flash-1017", 32);
+    put_text(h, "Qwen4-35B-A3B", 32);
     put_text(h, "ttiom " TTIOM_PROJECT_VERSION " placement.policy=" + config.policy, 64);
     rec->append(h);
     return rec;

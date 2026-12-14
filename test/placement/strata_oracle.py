@@ -55,7 +55,7 @@ import numpy as np
 import xxhash
 
 L, E, K = 40, 384, 6
-MODEL = "DeepSeek-V4.1-Flash-1017"
+MODEL = "Qwen4-35B-A3B"
 # Strata's constants (L1108-1114). ttiom's defaults may differ (docs/engine.md): every scenario pins them.
 STRATA = {"heat_scale": 512.0, "decay": 0.9, "decay_tokens": 256, "margin": 1.25, "bonus": 1.0, "max_inflight": 8}
 GOLDEN = Path(__file__).resolve().parents[1] / "data" / "placement"

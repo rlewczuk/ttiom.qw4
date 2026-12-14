@@ -21,7 +21,7 @@ namespace ttiom::placement {
 namespace {
 
 constexpr std::size_t kHeaderBytes = 128;
-constexpr const char* kModel = "DeepSeek-V4.1-Flash-1017";
+constexpr const char* kModel = "Qwen4-35B-A3B";
 
 template <typename T>
 T get(const std::vector<std::uint8_t>& b, std::size_t off) {

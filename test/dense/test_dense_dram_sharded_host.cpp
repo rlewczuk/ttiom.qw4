@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "dense/dram_sharded.hpp"
-#include "models/qwen4/dense/dram_sharded_table.hpp"
+#include "model/dense/dram_sharded_table.hpp"
 
 namespace ds = ttiom::dense::ds;
 using ttnn::DataType;

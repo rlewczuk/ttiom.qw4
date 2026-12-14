@@ -17,7 +17,7 @@
 #include <utility>
 
 #include "engine/build_info.hpp"
-#include "models/qwen4/model.hpp"
+#include "model/model.hpp"
 #include "ttiom/engine/hardware_defaults.hpp"
 #include "engine/memory_ledger.hpp"
 #include "ttiom/protocol/event.hpp"

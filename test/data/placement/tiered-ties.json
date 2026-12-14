@@ -62,8 +62,8 @@
     "promotion_queue": true
   },
   "targets": ["host_ties", "victim_ties"],
-  "inputs_digest": "0d98bb30e080bb2a",
-  "profile_digest": "0b06f7a7d23a9ca9",
+  "inputs_digest": "b5a1158cec7bcf26",
+  "profile_digest": "af7d8adb58653528",
   "placement": {
     "slots": [26, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20, 20],
     "spare": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
