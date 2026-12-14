@@ -212,10 +212,10 @@ Two checks every QWEN-PERF fix and REMEASURE run against main, beside the Teache
 
 ```sh
 ttiom-eval quality --model-dir $TTIOM_QWEN4_MODEL_DIR --teacher-set long --first 129024 --last 2048 --prefix-prefill \
-    --configs default --cap-gib 128 --baseline $TTIOM_DATA_DIR/eval/LONG-CHECK-baseline-long
+    --configs default --cap-gib 48 --baseline $TTIOM_DATA_DIR/eval/LONG-CHECK-baseline-032fb623-long
 ```
 
-Positions 126,975 … 129,022 (2,048 rows), the 126,975-id history prefilled by one generate, the rows scored from its Restore Point. Pass (`QWEN-PERF/plan.md` decision 3): KL ≤ main's + 0.002 and no confident top-1 drop whose 95 % paired interval excludes 0; a bit-exact change: `default/run.tsv` byte-identical to the baseline's `teacher.tsv` (`cmp`).
+Positions 126,975 … 129,022 (2,048 rows), the 126,975-id history prefilled by one generate, the rows scored from its Restore Point. Pass (`QWEN-PERF/plan.md` decision 3): KL ≤ main's (0.12631) + 0.002 and no confident top-1 drop whose 95 % paired interval excludes 0; a bit-exact change: `default/run.tsv` byte-identical to the baseline's `teacher.tsv` (`cmp`).
 
 ### Check 4: multi-turn drift (`ttiom-eval drift`)
 
@@ -226,37 +226,37 @@ Positions 126,975 … 129,022 (2,048 rows), the 126,975-id history prefilled by 
 - **Replay** (one engine; every request `tokens` with `cache.history_end` its prompt length, so the Prompt Cache carries each turn from the previous one): per boundary b in order a generate of ids[0:b] (`max_tokens` 1, temperature 0), request `r<turn>`. At a depth instead: `d<k>-pre`, a generate of ids[0:b − 1] (a Restore Point at b − 1); `d<k>-gen`, ids[0:b] with `max_tokens` T, temperature 0, `ignore_eos` → tokens D; `d<k>-score`, `score(ids[0:b] + D, start=b − 1)` → T rows, positions b − 1 … b + T − 2 (its `cached_tokens` must be b − 1). The next turn continues the transcript (D dropped).
 - **Report:** `summary.json` `drift` {`sha256` of the cut ids, `M`, `S`, `K`, `T`, `boundaries`, `depths`, `targets`}; `results` `depths` [{`depth`, `target`, `turn`, `tokens` (D), `finish_reason`, `decode_tok_s`, `rows`}], `requests` [{`id`, `type`, `prompt`, `cached_tokens`, `prefill_ms`, `wall_s`}], `walls` {`replay_s`, `decode_s`, `score_s`}; `default/rows.tsv` (segments `d1` … `dK`, absolute positions) and `default/events.jsonl` (the score events as received).
 - **`--baseline DIR`** (another drift report; the same `sha256`, M, S, K, T, boundaries and depths, else an error before the first request): where D ≠ D_base, `d<k>-forced` scores ids[0:b] + D_base too (`default/forced.tsv`); where equal, the own rows serve. Per depth: `first_difference` (token index, or null), `tokens_equal`, `rows_equal` (every score event field but `id`), and `forced` {`positions`, `mean_kl` KL(baseline ‖ this) over the baseline's top 64, `agreement` top-1}; `compare` {`bitwise_equal` (tokens, rows and the `cached_tokens` sequence of the non-forced requests), `mean_kl` over all K·T positions, `max_depth_mean_kl`, `agreement`}.
-- **Pass rules** (user-approved): a bit-exact change: every token and row bitwise equal at every depth (`compare.bitwise_equal`). A numerics-changing change: `compare.mean_kl` ≤ max(0.005, R) = 0.00693 overall, and at each depth k `forced.mean_kl` ≤ 2 · max(max(0.005, R), R_k), where R_k is R's run at that depth (user decision 2026-12-12; table below). A miss goes to the user with the numbers before merge. `drift` reports the numbers; it gives no verdict.
+- **Pass rules** (user-approved): a bit-exact change: every token and row bitwise equal at every depth (`compare.bitwise_equal`). A numerics-changing change: `compare.mean_kl` ≤ max(0.005, R) = 0.00923 overall, and at each depth k `forced.mean_kl` ≤ 2 · max(max(0.005, R), R_k), where R_k is R's run at that depth (user decision 2026-12-12; table below). A miss goes to the user with the numbers before merge. `drift` reports the numbers; it gives no verdict.
 
 ### Baselines and R
 
-Main's baselines were built from main 636b8e4f plus LONG-CHECK (the pre-rebase build 47748993, the reports' `ttiom_commit`), with main's numerics. They hold for a change whose base has no later numerics-changing merge; otherwise run them anew at the base.
+Main's current baselines were built from main `032fb623` on `tt-metalium` `0.81.0~dev20261013+1144.e2c005851b` (`LONG-CHECK-REBASELINE`, 2026-12-14, on `ttb1` with `--cap-gib 48`). They hold for a change whose base has no later numerics-changing merge; otherwise run them anew at the base.
 
 | baseline | path | from |
 |---|---|---|
-| check 3 | `$TTIOM_DATA_DIR/eval/LONG-CHECK-baseline-long/teacher.tsv` (+ `.seg.json`, 2,048 rows, sha256 2b9a040d…) | run 4: KL 0.13353, top-1 93.70 %, conf. top-1 98.04 % against the Teacher |
-| check 4 | `$TTIOM_DATA_DIR/eval/LONG-CHECK-baseline-drift/` | run 5 |
+| check 3 | `$TTIOM_DATA_DIR/eval/LONG-CHECK-baseline-032fb623-long/teacher.tsv` (+ `.seg.json`, 2,048 rows, sha256 `4d10abe2…`) | run 1: KL 0.12631, KL p99 3.4555, top-1 93.31 %, conf. top-1 97.61 % against the Teacher |
+| check 4 | `$TTIOM_DATA_DIR/eval/LONG-CHECK-baseline-032fb623-drift/` (`default/rows.tsv`, sha256 `5d4eb323…`) | run 2: decode 23.27 → 22.60 tok/s; replay 141.5 s, decode 178.9 s, score 41.3 s |
 
-LONG-CHECK's runs on 2026-12-12 (A = B with DECODE-MOE-COMPACT and PREFILL-MOE-COMBINE reverted):
+`LONG-CHECK-REBASELINE` runs on 2026-12-14 (main `032fb623`, `tt-metalium` `e2c005851b`, `ttb1`, `--cap-gib 48`):
 
 | run | what | wall | written | result |
 |---|---|---|---|---|
-| 2 | check 3 on A | 491 s | 2.3 MB | 2,048 rows, `cached_tokens` 126,975 |
-| 3 | drift on A | 1,316 s | 13.1 MB | decode 7.9 tok/s; replay 700 s, decode 524 s, score 46 s |
-| 4 | check 3 on B, baseline run 2 | 203 s | 2.2 MB | `run.tsv` byte-identical, paired deltas 0 |
-| 5 | drift on B, baseline run 3 | 575 s | 13.0 MB | bitwise equal at all 8 depths; decode 16.2 tok/s; replay 225 s, decode 256 s, score 46 s |
-| 6 | drift on B with `qwen4.kv_format=bf16`, baseline run 5 | 621 s | 17.4 MB | R |
+| 1 | check 3 on main | 113 s | 2.2 MB | 2,048 rows, `cached_tokens` 126,975; KL 0.12631, top-1 93.31 %, conf. top-1 97.61 % |
+| 2 | drift on main | 377 s | 13.0 MB | 8 depths × 512 tokens; decode 23.27 → 22.60 tok/s; replay 141.5 s, decode 178.9 s, score 41.3 s |
+| 3 | drift on main with `qwen4.kv_format=bf16`, baseline run 2 | 429 s | 17.4 MB | R = 0.00923, top-1 agreement 97.71 % |
 
-R is the mean KL(B ‖ B with bf16 KV) over the 4,096 decoded positions: **R = 0.00693**, top-1 agreement 97.78 %. The overall threshold is therefore max(0.005, R) = 0.00693. The per-depth values R_k, and the per-depth bounds of the pass rule that follow from them:
+R is the mean KL(main ‖ main with bf16 KV) over the 4,096 decoded positions: **R = 0.00923** (`0.009227`), top-1 agreement 97.71 %. The overall threshold is therefore max(0.005, R) = 0.00923. The per-depth values R_k, and the per-depth bounds of the pass rule that follow from them:
 
 | depth | 7,795 | 24,469 | 42,533 | 56,668 | 76,930 | 92,201 | 111,235 | 128,270 |
 |---|---|---|---|---|---|---|---|---|
-| R_k mean KL | 0.016586 | 0.021652 | 0.003346 | 0.002398 | 0.001848 | 0.001767 | 0.005870 | 0.001982 |
-| agreement | 96.88 % | 95.51 % | 99.02 % | 97.27 % | 99.41 % | 97.85 % | 98.63 % | 97.66 % |
-| first difference | 115 | 87 | 55 | 52 | 17 | 109 | 5 | 35 |
-| per-depth bound 2 · max(0.00693, R_k) | 0.03317 | 0.04330 | 0.01386 | 0.01386 | 0.01386 | 0.01386 | 0.01386 | 0.01386 |
+| R_k mean KL | 0.021584 | 0.004115 | 0.011985 | 0.002847 | 0.016283 | 0.001772 | 0.007027 | 0.008205 |
+| agreement | 97.07 % | 98.05 % | 97.46 % | 97.85 % | 96.88 % | 98.44 % | 97.46 % | 98.44 % |
+| first difference | 124 | 85 | 55 | 2 | 9 | 71 | 5 | 111 |
+| per-depth bound 2 · max(0.00923, R_k) | 0.04317 | 0.01845 | 0.02397 | 0.01845 | 0.03257 | 0.01845 | 0.01845 | 0.01845 |
 
-Drift runs 3, 5 and 6 (before the `prompt_cache_host_used` column) read `ledger_ratio` about 0.78 and `cap_honoured` null under the rule of § memory fields; new drift runs pair the pool's fill with each row's RSS and read true. Peak RSS was 27–29 GiB under a 128 GiB cap, with no OOM.
+Self-checks (runs 4 and 5 against the new baselines) passed: run 4 `default/run.tsv` is byte-identical (`cmp`) with paired deltas 0; run 5 `compare.bitwise_equal` is true at all 8 depths. Peak RSS was 19.1 GiB (quality) and 27.5–29.1 GiB (drift) under `--cap-gib 48`, with `cap_honoured` true on every run.
+
+History: the previous baselines (`$TTIOM_DATA_DIR/eval/LONG-CHECK-baseline-long`, sha256 `2b9a040d…`, KL 0.13353, top-1 93.70 %, conf. top-1 98.04 %; and `LONG-CHECK-baseline-drift`, R = 0.00693, bounds 0.03317 / 0.04330 / 0.01386×6) were built on 2026-12-12 from main `636b8e4f` + LONG-CHECK (build `47748993`) on `tt-metalium` `670c211f1e` before `DENSE-DS-CONFIGS`.
 
 ## Prefill Sweep (`prefill.sweep_tokens`)
 
