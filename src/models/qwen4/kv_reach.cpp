@@ -28,12 +28,7 @@ std::int64_t QwenReach::at(int session) const { return positions_[index(session)
 
 void QwenReach::reset(int session) { at(session) = 0; }
 
-void QwenReach::fed(int session, std::int64_t rows, bool skipped) {
-    if (skipped) {
-        throw std::logic_error("QwenReach: a call with layer skip; Qwen has none");
-    }
-    at(session) += rows;
-}
+void QwenReach::fed(int session, std::int64_t rows) { at(session) += rows; }
 
 void QwenReach::restored(int session, std::int64_t R, bool with_point) {
     std::int64_t& p = at(session);

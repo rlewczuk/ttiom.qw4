@@ -3,7 +3,7 @@
 // build/ttiom as a process against 002-ENGINE/ENGINE/PROCESS's Spec: the command line, exit codes, signals, EOF,
 // a closed stdout and the step watchdog, each through a subprocess (test/support/subprocess.hpp); then Watchdog and
 // TimedBackend in-process. Expected codes and orders come from the Spec's tables. Suite startup: the startup failures
-// before the device on $TTIOM_MODEL_DIR: a manifest without the Coded Pack (on a copy), a cap below the ledger.
+// before the device on $TTIOM_QWEN4_MODEL_DIR: a manifest without the Coded Pack (on a copy), a cap below the ledger.
 
 #include <doctest/doctest.h>
 
@@ -281,11 +281,11 @@ std::string temp_dir() {
     return templ;
 }
 
-// A Model Directory holding only a manifest that names DeepSeek: the Config's Model step passes, ModelDir::open
+// A Model Directory holding only a manifest that names Qwen4: the Config's Model step passes, ModelDir::open
 // fails at step model_dir.
 std::string manifest_only_dir() {
     const std::string dir = temp_dir();
-    std::ofstream(dir + "/manifest.json") << R"({"model": "DeepSeek-V4.1-Flash-1017"})";
+    std::ofstream(dir + "/manifest.json") << R"({"model": "Qwen4-35B-A3B"})";
     return dir;
 }
 
@@ -375,7 +375,7 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
             {"warn", plain({"--fake-backend", "--set", "fake.warn_at_step=1"}, generate("a", 4))},
             {"unknown_key", plain({"--fake-backend", "--set", "no.such_key=1"})},
             {"wrong_type", plain({"--fake-backend", "--set", "context_length=\"x\""})},
-            {"out_of_range", plain({"--fake-backend", "--set", "context_length=131073"})},
+            {"out_of_range", plain({"--fake-backend", "--set", "context_length=1048577"})},
             {"skip_inactive", plain({"--fake-backend", "--set", "moe.skip.mass_budget=0.2"}, generate("a", 4))},
             {"tier_inactive", plain({"--fake-backend", "--set", "moe.reproducible_tier=host"}, generate("a", 4))},
             {"tier_reproducible",
@@ -533,7 +533,7 @@ public:
     void load_initial_experts(bool) override { act(); }
     void reset(std::int32_t) override { act(); }
     std::int64_t position(std::int32_t) const override { return 0; }
-    void prefill(std::int32_t, std::span<const std::int32_t>, std::size_t) override { act(); }
+    void prefill(std::int32_t, std::span<const std::int32_t>) override { act(); }
     void end_prompt(std::int32_t, bool, std::int64_t) override { act(); }
     void window(std::span<const ttiom::engine::Part>) override { act(); }
     void sample(std::span<const ttiom::engine::SampleRow>, std::span<std::int32_t> out) override {
@@ -554,19 +554,23 @@ private:
             throw std::runtime_error("sleepy");
         }
     }
-    ttiom::engine::ByteCodec codec_{ttiom::test::engine::deepseek_fake()};
+    ttiom::engine::ByteCodec codec_{ttiom::test::engine::qwen4_fake()};
 };
 
 const std::vector<std::int32_t> one_token{3};
 
-// $TTIOM_MODEL_DIR's manifest without the Coded Pack, and symlinks to the other files it lists: nothing unlisted
+const char* qwen4_model_dir() {
+    const char* model = std::getenv("TTIOM_QWEN4_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
+    REQUIRE(model != nullptr);
+    return model;
+}
+
+// $TTIOM_QWEN4_MODEL_DIR's manifest without the Coded Pack, and symlinks to the other files it lists: nothing unlisted
 // (usage-profile.learned, the journal) is linked, so the engine cannot write into the real Model Directory.
 struct NoCodedPackCopy {
     std::filesystem::path dir;
     NoCodedPackCopy() {
-        const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
-        REQUIRE(model != nullptr);
-        const std::filesystem::path source(model);
+        const std::filesystem::path source(qwen4_model_dir());
         const char* tmp = std::getenv("TMPDIR");  // NOLINT(concurrency-mt-unsafe): read only
         std::string templ = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/ttiom-nocoded-XXXXXX";
         REQUIRE(mkdtemp(templ.data()) != nullptr);
@@ -977,12 +981,12 @@ TEST_SUITE("process") {
         CHECK(o.out[0].at("config").at("input.max_line_bytes") == 8388608);
     }
 
-    TEST_CASE("ready.model: fake.model's served name, deepseek-v4.1-flash by default") {
+    TEST_CASE("ready.model: fake.model's served name, qwen4-35b-a3b by default") {
         const Outcome& o = run("eof");
         const auto ready = of_type(o.err, "ready");
         REQUIRE(ready.size() == 1);
-        CHECK(ready[0].value("model", "") == "deepseek-v4.1-flash");
-        CHECK(o.err[0].at("hardware").at("model") == "deepseek");
+        CHECK(ready[0].value("model", "") == "qwen4-35b-a3b");
+        CHECK(o.err[0].at("hardware").at("model") == "qwen4");
     }
 
     TEST_CASE("--version and --help: exit 0, plain text") {
@@ -1201,9 +1205,9 @@ TEST_SUITE("process") {
     }
 }
 
-// build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack (host_engine_startup): ModelDir::open
-// refuses its manifest, so it fails at step model_dir, before the device opens. With memory.cap_mib=1024 on
-// the real directory it fails at step memory, also before the device.
+// build/ttiom on symlinks to $TTIOM_QWEN4_MODEL_DIR's files without the Coded Pack (host_engine_startup):
+// ModelDir::open refuses its manifest, so it fails at step model_dir, before the device opens. With memory.cap_mib=1024
+// on the real directory it fails at step memory, also before the device.
 TEST_SUITE("startup") {
     TEST_CASE(
         "build/ttiom: a Model Directory without the Coded Pack is startup_failed at step model_dir, exit 3, naming "
@@ -1239,8 +1243,7 @@ TEST_SUITE("startup") {
     }
 
     TEST_CASE("build/ttiom: memory.cap_mib=1024 writes memory_ledger, then startup_failed at step memory, exit 3") {
-        const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
-        REQUIRE(model != nullptr);
+        const char* model = qwen4_model_dir();
         Subprocess p(
             {TTIOM_BIN,
              "--model-dir",
@@ -1260,14 +1263,20 @@ TEST_SUITE("startup") {
         CHECK(f.exit_code == 3);
         CHECK(f.out.empty());
         // The reader's diag (step reader, before memory), then nothing between the ledger and the fatal: the device
-        // never opened.
-        REQUIRE(f.err.size() == 4);
+        // never opened. Drop reader_uncalibrated warnings (the machine's calibration need not cover Qwen4's drive).
+        std::vector<json> err;
         for (const auto& l : f.err) {
             ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
+            json j = json::parse(l.text);
+            if (j.value("type", "") == "warning" && j.value("code", "") == "reader_uncalibrated") {
+                continue;
+            }
+            err.push_back(std::move(j));
         }
-        CHECK(json::parse(f.err[0].text)["type"] == "config");
-        CHECK(json::parse(f.err[1].text)["type"] == "diag");
-        const json ledger = json::parse(f.err[2].text);
+        REQUIRE(err.size() == 4);
+        CHECK(err[0]["type"] == "config");
+        CHECK(err[1]["type"] == "diag");
+        const json& ledger = err[2];
         CHECK(ledger["type"] == "memory_ledger");
         CHECK(ledger["cap"] == 1073741824);
         CHECK(ledger["cap_source"] == "set");
@@ -1275,15 +1284,15 @@ TEST_SUITE("startup") {
         for (const json& e : ledger.at("entries")) {
             entries[e.at("name")] = e.at("bytes");
         }
-        // ledger_inputs on the real Coded Pack and the default config.
+        // ledger_inputs on the real Qwen4 Coded Pack and the default config.
         CHECK(entries.size() == 14);
         CHECK(entries["prefill_sweep"] == 0);  // "auto" fails at its first split, without the sweep
         CHECK(ledger["sweep_tokens"] == 2048);
         CHECK(entries["promotion_staging"] == 16'711'680);
-        CHECK(entries["host_cache_metadata"] == 983'040);
-        CHECK(entries["session_state"] == 31'796'208);
+        CHECK(entries["host_cache_metadata"] == 655'360);
+        CHECK(entries["session_state"] == 3'091'440);
         CHECK(ledger.at("host_cache").at("classes").empty());
-        const json fatal = json::parse(f.err[3].text);
+        const json& fatal = err[3];
         CHECK(fatal["type"] == "fatal");
         CHECK(fatal["code"] == "startup_failed");
         const std::string message = fatal.value("message", "");
@@ -1293,51 +1302,41 @@ TEST_SUITE("startup") {
 
     // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: the mini Model Directory stops at step model_dir (its shape is not
     // the model's), so the case reads the real directory, read-only, and stops at step reader before the device.
-    // With prefill.layer_skip on too: its open step (the layout check) runs after model_dir and passes on the model's
-    // layout, before the reader and the device (005-SSD-STREAMING/LAYER-SKIP).
     TEST_CASE("build/ttiom: a missing reader.replica_dirs directory is startup_failed at step reader, exit 3") {
-        const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
-        REQUIRE(model != nullptr);
+        const char* model = qwen4_model_dir();
         const std::string missing =
             (std::filesystem::temp_directory_path() / ("ttiom-no-replica-" + std::to_string(::getpid()))).string();
-        for (const bool layer_skip : {false, true}) {
-            CAPTURE(layer_skip);
-            Subprocess p(
-                {TTIOM_BIN,
-                 "--model-dir",
-                 model,
-                 "--set",
-                 "reader.replica_dirs=[\"" + missing + "\"]",
-                 "--set",
-                 "memory.lock_host_variants=false",
-                 "--set",
-                 "placement.profile.read_only=true",
-                 "--set",
-                 std::string("prefill.layer_skip=") + (layer_skip ? "true" : "false")});
-            p.close_stdin();
-            const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
-            CHECK_FALSE(f.killed);
-            CHECK(f.exit_code == 3);
-            CHECK(f.out.empty());
-            REQUIRE(f.err.size() == 2);  // no reader diag: the check runs before the Reader
-            for (const auto& l : f.err) {
-                ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
-            }
-            CHECK(json::parse(f.err[0].text)["type"] == "config");
-            CHECK(json::parse(f.err[0].text)["config"]["prefill.layer_skip"] == layer_skip);
-            const json fatal = json::parse(f.err[1].text);
-            CHECK(fatal["type"] == "fatal");
-            CHECK(fatal["code"] == "startup_failed");
-            const std::string message = fatal.value("message", "");
-            CAPTURE(message);
-            CHECK(message.starts_with("reader: replica " + missing + ": cannot open the directory: "));
+        Subprocess p(
+            {TTIOM_BIN,
+             "--model-dir",
+             model,
+             "--set",
+             "reader.replica_dirs=[\"" + missing + "\"]",
+             "--set",
+             "memory.lock_host_variants=false",
+             "--set",
+             "placement.profile.read_only=true"});
+        p.close_stdin();
+        const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
+        CHECK_FALSE(f.killed);
+        CHECK(f.exit_code == 3);
+        CHECK(f.out.empty());
+        REQUIRE(f.err.size() == 2);  // no reader diag: the check runs before the Reader
+        for (const auto& l : f.err) {
+            ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
         }
+        CHECK(json::parse(f.err[0].text)["type"] == "config");
+        const json fatal = json::parse(f.err[1].text);
+        CHECK(fatal["type"] == "fatal");
+        CHECK(fatal["code"] == "startup_failed");
+        const std::string message = fatal.value("message", "");
+        CAPTURE(message);
+        CHECK(message.starts_with("reader: replica " + missing + ": cannot open the directory: "));
     }
 
     TEST_CASE(
         "--calibrate-reader: a missing reader.replica_dirs directory is startup_failed before any sweep, exit 3") {
-        const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
-        REQUIRE(model != nullptr);
+        const char* model = qwen4_model_dir();
         const std::string missing =
             (std::filesystem::temp_directory_path() / ("ttiom-no-replica-" + std::to_string(::getpid()))).string();
         Subprocess p(

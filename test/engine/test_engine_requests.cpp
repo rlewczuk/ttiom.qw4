@@ -49,7 +49,7 @@ using Lines = std::vector<json>;
 
 namespace {
 
-const std::size_t vocab = static_cast<std::size_t>(ttiom::test::engine::deepseek_layout().vocab);
+const std::size_t vocab = static_cast<std::size_t>(ttiom::test::engine::qwen4_layout().vocab);
 const Sampling greedy{.temperature = 0.0f};
 
 json gen(const std::string& id, const json& fields = json::object()) {
@@ -85,7 +85,7 @@ std::string token_text(const Lines& out, const std::string& id) {
 }
 
 std::string decode(const Ids& ids) {
-    const auto d = ttiom::engine::ByteCodec(ttiom::test::engine::deepseek_fake()).decoder();
+    const auto d = ttiom::engine::ByteCodec(ttiom::test::engine::qwen4_fake()).decoder();
     std::string text;
     for (const std::int32_t id : ids) {
         text += d->push(id);
@@ -108,7 +108,7 @@ Ids expected_ids(const Ids& prompt, std::size_t n, const Sampling& s, std::int64
     std::int32_t x = prompt.back();
     std::vector<float> row(vocab);
     for (std::size_t k = 0; k < n; ++k) {
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 0, eos_after, false, p, x, k, row);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 0, eos_after, false, p, x, k, row);
         std::int32_t id = 0;
         if (s.temperature == 0) {
             id = static_cast<std::int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
@@ -134,7 +134,7 @@ Ids penalized_ids(
     std::vector<float> row(vocab);
     std::map<std::int32_t, std::int32_t> seen;
     for (std::size_t k = 0; k < n; ++k) {
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 0, eos_after, false, p, x, k, row);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 0, eos_after, false, p, x, k, row);
         std::vector<ttiom::dense::TokenCount> counts;
         for (const auto& [id, c] : seen) {
             counts.push_back({id, c});
@@ -377,7 +377,7 @@ TEST_SUITE("requests") {
         const Lines err = h.err().lines();
         const Lines ready = of(err, "ready");
         REQUIRE(ready.size() == 1);
-        CHECK(ready[0].at("vocab") == 266);
+        CHECK(ready[0].at("vocab") == 263);
         CHECK(ready[0].at("startup_ms").get<double>() >= 0);
         CHECK(ready[0].at("kv_mib") == 96.5);
         CHECK(ready[0].at("cache_slots") == 48);
@@ -802,11 +802,11 @@ TEST_SUITE("requests") {
     }
 
     TEST_CASE("parts: the same token events and prompt_tokens as the equivalent tokens or text prompt") {
-        const json user{{"special", "<｜User｜>"}};
+        const json user{{"special", "<|im_start|>"}};
         // {parts prompt, the equivalent prompt}
         const std::vector<std::pair<json, json>> cases = {
-            {{{"parts", json::array({"a", user, "b"})}}, {{"tokens", {100, 259, 101}}}},
-            {{{"parts", json::array({"<｜User｜>"})}}, {{"tokens", bytes("<｜User｜>")}}},
+            {{{"parts", json::array({"a", user, "b"})}}, {{"tokens", {100, 2, 101}}}},
+            {{{"parts", json::array({"<|im_start|>"})}}, {{"tokens", bytes("<|im_start|>")}}},
             {{{"parts", json::array({"He", "llo"})}}, {{"text", "Hello"}}},
             {{{"parts", json::array({"Hello"})}}, {{"text", "Hello"}}},
         };
@@ -841,10 +841,10 @@ TEST_SUITE("requests") {
     }
 
     TEST_CASE("parts: count answers the generate's prompt_tokens, or the same bad_request") {
-        const json user{{"special", "<｜User｜>"}};
+        const json user{{"special", "<|im_start|>"}};
         const std::vector<json> prompts = {
             json::array({"a", user, "b"}),
-            json::array({"<｜User｜>"}),
+            json::array({"<|im_start|>"}),
             json::array({"He", "llo"}),
             json::array({"Hello"}),
             json::array({"a", json{{"special", "<｜Foo｜>"}}}),
@@ -914,11 +914,11 @@ TEST_SUITE("requests") {
                      {"temperature", 0},
                      {"ignore_eos", true},
                      {"max_tokens", 5},
-                     {"stop", {"<｜end▁of▁sentence｜>"}}})});
+                     {"stop", {"<|im_end|>"}}})});
             const std::vector<std::string> t = texts(out, "a");
             REQUIRE(t.size() == 5);
             for (const std::string& e : t) {
-                CHECK(e.ends_with("<｜end▁of▁sentence｜>"));
+                CHECK(e.ends_with("<|im_end|>"));
             }
             CHECK(of(out, "final", "a")[0].at("finish_reason") == "length");
         }
@@ -966,7 +966,7 @@ TEST_SUITE("requests") {
             CHECK(ids == expected_ids(prompt, 6, greedy, 5));
             CHECK(ids.back() == 1);
             // The EOS's piece: its special text, after U+FFFD for any byte still held back.
-            CHECK(of(out, "token", "a").back().at("text").get<std::string>().ends_with("<｜end▁of▁sentence｜>"));
+            CHECK(of(out, "token", "a").back().at("text").get<std::string>().ends_with("<|im_end|>"));
             CHECK(of(out, "final", "a")[0].at("finish_reason") == "stop");
             CHECK_FALSE(of(out, "final", "a")[0].contains("stop_text"));
         }
@@ -1438,114 +1438,6 @@ TEST_SUITE("requests") {
         CHECK(h.fake().record().windows.size() < 100);
     }
 
-    TEST_CASE("layer skip: each chunk's full_from follows the plan; score never skips; the diag sums it") {
-        // Tail 100 at chunk 64: a 300-token prompt is fed 64, 64, 64, 64, 44 with 300, 236, 172, 108, 44 rows left;
-        // a chunk skips while 100 rows are left after it.
-        const std::vector<std::size_t> skipping{64, 64, 64, 0, 0};
-        Ids prompt(300);
-        for (std::size_t i = 0; i < prompt.size(); ++i) {
-            prompt[i] = static_cast<std::int32_t>(3 + i % 200);
-        }
-        for (const bool on : {true, false}) {
-            CAPTURE(on);
-            EngineHarness h({"prefill.chunk_tokens=64", std::string("prefill.layer_skip=") + (on ? "true" : "false")});
-            Forwarding backend(h);
-            backend.info_layer_skip_tail = on ? 100 : 0;  // ModelInfo::layer_skip_tail: 0 with the key off
-            json a = gen("a", {{"temperature", 0}, {"max_tokens", 2}});
-            a["tokens"] = prompt;
-            json b = gen("b", {{"temperature", 0}, {"max_tokens", 2}});
-            b["tokens"] = Ids(prompt.begin(), prompt.begin() + 100);  // P <= T: nothing skips
-            h.send(a);
-            h.send(b);
-            h.send(json{{"type", "score"}, {"id", "s"}, {"tokens", prompt}});
-            h.close();
-            h.start(&backend);
-            CHECK(h.join() == 0);
-            // a's five chunks, then b's two (64 + 36); the score request makes no prefill call.
-            std::vector<std::size_t> expected = on ? skipping : std::vector<std::size_t>(5, 0);
-            expected.insert(expected.end(), {0, 0});
-            CHECK(backend.full_froms == expected);
-            Lines diags;
-            const Lines err = h.err().lines();
-            std::copy_if(err.begin(), err.end(), std::back_inserter(diags), [](const json& l) {
-                return l.at("type") == "diag" && l.contains("prompt_tokens");
-            });
-            REQUIRE(diags.size() == 2);
-            CHECK(diags[0].at("id") == "a");
-            CHECK(diags[0].at("prefill_skipped_rows") == (on ? 192 : 0));
-            CHECK(diags[1].at("prefill_skipped_rows") == 0);
-            CHECK(of(h.out().lines(), "final", "s").size() == 1);
-        }
-    }
-
-    TEST_CASE("layer skip under Prefill Sweeps: a sweep call never skips, a chunk call still does") {
-        // Tail 100 at chunk 64, sweep_tokens 256. Alone, a 700-token prompt is fed as sweeps of 256, 256 and 188 rows,
-        // which run every layer though the first two end before P − T (the reach of a prompt over sweep_tokens + T).
-        // Beside a decoding request (sessions 2), the turns while it has parts ready are 64-row chunks, and those
-        // that end at or before P − T skip. Which turns those are depends on when the reader admits it (load): every
-        // call keeps the rule; host_engine_sessions' sweep-rule simulation pins the mix.
-        Ids prompt(700);
-        for (std::size_t i = 0; i < prompt.size(); ++i) {
-            prompt[i] = static_cast<std::int32_t>(3 + i % 200);
-        }
-        {
-            EngineHarness h({"prefill.chunk_tokens=64", "prefill.sweep_tokens=256", "prefill.layer_skip=true"});
-            Forwarding backend(h);
-            backend.info_layer_skip_tail = 100;
-            json a = gen("a", {{"temperature", 0}, {"max_tokens", 2}});
-            a["tokens"] = prompt;
-            h.send(a);
-            h.close();
-            h.start(&backend);
-            CHECK(h.join() == 0);
-            CHECK(backend.prefill_rows == std::vector<std::size_t>{256, 256, 188});
-            CHECK(backend.full_froms == std::vector<std::size_t>{0, 0, 0});
-            CHECK(of(h.out().lines(), "final", "a").at(0).at("finish_reason") == "length");
-        }
-        {
-            EngineHarness h(
-                {"prefill.chunk_tokens=64",
-                 "prefill.sweep_tokens=256",
-                 "prefill.layer_skip=true",
-                 "sessions=2",
-                 "fake.eos_after=-1"});
-            Forwarding backend(h);
-            backend.info_layer_skip_tail = 100;
-            json d = gen("d", {{"temperature", 0}, {"max_tokens", 4}});
-            d["tokens"] = Ids{5, 6};
-            json a = gen("a", {{"temperature", 0}, {"max_tokens", 2}});
-            a["tokens"] = prompt;
-            h.send(a);  // session 0, the one Forwarding prefills; d at 1 feeds by parts
-            h.send(d);
-            h.close();
-            h.start(&backend);
-            CHECK(h.join() == 0);
-            REQUIRE(backend.prefill_rows.size() == backend.full_froms.size());
-            std::size_t at = 0, skipped = 0, sweeps = 0;
-            for (std::size_t i = 0; i < backend.prefill_rows.size(); ++i) {
-                const std::size_t n = backend.prefill_rows[i], from = backend.full_froms[i];
-                CAPTURE(i);
-                if (n > 64) {
-                    CHECK(from == 0);
-                    ++sweeps;
-                } else {
-                    CHECK(from == (at + n + 100 <= prompt.size() ? n : 0));
-                }
-                skipped += from;
-                at += n;
-            }
-            CHECK(at == prompt.size());
-            MESSAGE("beside a decoding request: ", sweeps, " sweeps, ", skipped, " rows skipped");
-            Lines diags;
-            const Lines err = h.err().lines();
-            std::copy_if(err.begin(), err.end(), std::back_inserter(diags), [](const json& l) {
-                return l.at("type") == "diag" && l.contains("prompt_tokens") && l.at("id") == "a";
-            });
-            REQUIRE(diags.size() == 1);
-            CHECK(diags[0].at("prefill_skipped_rows") == skipped);
-        }
-    }
-
     TEST_CASE("stderr: t on every line, code and message on warnings and errors; promotion_failed; diag per level") {
         for (const char* level : {"info", "warning"}) {
             CAPTURE(level);
@@ -1645,8 +1537,8 @@ TEST_SUITE("requests") {
                 own_calls_.at(static_cast<std::size_t>(session)) = 0;
                 own_stall_.at(static_cast<std::size_t>(session)) = 0;
             }
-            void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
-                Forwarding::prefill(session, ids, full_from);
+            void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+                Forwarding::prefill(session, ids);
                 ++own_calls_.at(static_cast<std::size_t>(session));
                 own_stall_.at(static_cast<std::size_t>(session)) += prefill_step().stall_ms;
                 bump(prefill_step());

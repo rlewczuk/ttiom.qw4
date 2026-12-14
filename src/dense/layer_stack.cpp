@@ -161,8 +161,7 @@ struct Runtime {
     std::vector<std::uint8_t> last_logit_rows;
     Step last_step{};
     Shape* last_shape = nullptr;
-    int last_first_row = 0;     // the row of last_step where last_shape's tables start: a sweep's last chunk's
-    bool last_skipped = false;  // the last step stopped after the skip source's segment A: no head ran
+    int last_first_row = 0;  // the row of last_step where last_shape's tables start: a sweep's last chunk's
     bool replay_on = true;
     std::vector<Step> chunk_steps;  // a sweep's chunk steps for its program's tables: views of its Step, that call only
     Traces traces{device, dims.moe.layers};  // last: its destructor releases the traces before any buffer goes
@@ -473,10 +472,6 @@ void Runtime::run(const Step& step) {
 
         // A point sink is the eager mode: its points and runs_layer are host calls inside the segments.
         const bool replay = replays(R, replay_on, sink != nullptr);
-        // prefill.layer_skip (docs/architecture.md § 3.1): a chunk before its prompt's tail stops after the source's
-        // segment A, which writes its ring, compressed KV, index keys and candidates; nothing reads its FFN, the
-        // later layers or H. A_S's router stage runs with the captured segment, its output unread.
-        const bool skips = step.full_from != 0;
         for (int layer = 0; layer < dims.moe.layers; ++layer) {
             if (engram_layer(layer)) {
                 engram->upload(step, layer);
@@ -484,9 +479,6 @@ void Runtime::run(const Step& step) {
             run_segment(s, {.kind = SegmentId::Kind::A, .layer = layer}, replay);
             if (layer > 0) {
                 perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
-            }
-            if (skips && layer == dims.skip_source) {
-                break;
             }
             read_staging(s, rows);
             perf::landed(bd, layer);
@@ -498,10 +490,8 @@ void Runtime::run(const Step& step) {
             perf::mark(bd, layer, perf::Event::b_enqueued);
             moe.cold(in);
         }
-        if (!skips) {
-            run_segment(s, {.kind = SegmentId::Kind::H, .layer = dims.moe.layers}, replay);
-            perf::mark(bd, dims.moe.layers - 1, perf::Event::a_next_enqueued);
-        }
+        run_segment(s, {.kind = SegmentId::Kind::H, .layer = dims.moe.layers}, replay);
+        perf::mark(bd, dims.moe.layers - 1, perf::Event::a_next_enqueued);
         if (call_session >= 0) {
             state().end_call(call_session);
         }
@@ -529,7 +519,6 @@ void Runtime::run(const Step& step) {
         .modes = last_modes,
         .logit_rows = last_logit_rows};
     last_shape = &s;
-    last_skipped = step.full_from != 0;
 }
 
 // Under sync_segments a Finish after every segment, its device time per kind and per layer.
@@ -749,9 +738,6 @@ std::span<const float> LayerStack::logits() {
     if (runtime_->last_shape == nullptr) {
         return {};
     }
-    if (runtime_->last_skipped) {
-        throw std::logic_error("LayerStack::logits: the last step skipped the layers past the source (full_from)");
-    }
     return runtime_->last_shape->program->head().logits(runtime_->last_step);
 }
 
@@ -759,9 +745,6 @@ std::vector<int32_t> LayerStack::sample(std::span<const RowSample> entries) {
     detail::Runtime& r = *runtime_;
     if (r.last_shape == nullptr) {
         throw std::logic_error("LayerStack::sample: no step has run");
-    }
-    if (r.last_skipped) {
-        throw std::logic_error("LayerStack::sample: the last step skipped the layers past the source (full_from)");
     }
     const std::size_t words = (static_cast<std::size_t>(r.dims.vocab) + 63) / 64;
     for (std::size_t i = 0; i < entries.size(); ++i) {
@@ -792,9 +775,6 @@ int32_t LayerStack::sample(
     const Sampling& sampling, std::span<const std::uint64_t> allowed, const Penalties& penalties) {
     if (runtime_->last_shape == nullptr) {
         throw std::logic_error("LayerStack::sample: no step has run");
-    }
-    if (runtime_->last_skipped) {
-        throw std::logic_error("LayerStack::sample: the last step skipped the layers past the source (full_from)");
     }
     const Step& last = runtime_->last_step;
     const auto rows = static_cast<int>(last.tokens.size());

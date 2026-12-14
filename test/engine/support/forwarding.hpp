@@ -78,7 +78,7 @@ public:
     }
 
 private:
-    ttiom::engine::ByteCodec bytes_{ttiom::test::engine::deepseek_fake()};
+    ttiom::engine::ByteCodec bytes_{ttiom::test::engine::qwen4_fake()};
     mutable std::vector<std::thread::id> threads_;
     mutable std::mutex mutex_;
     mutable std::condition_variable cv_;
@@ -100,19 +100,19 @@ public:
     const ttiom::engine::Codec* codec_override = nullptr;
     std::optional<std::int32_t> info_sessions;
     std::optional<std::int64_t> info_max_context;
-    std::optional<std::int64_t> info_layer_skip_tail;
     std::optional<std::uint64_t> info_prompt_cache_host_bytes;
     std::optional<std::vector<std::int32_t>> info_end_ids;
-    std::vector<std::size_t> full_froms;    // every prefill call's full_from, in call order
-    std::vector<std::size_t> prefill_rows;  // and its ids
+    std::vector<std::size_t> prefill_rows;  // every prefill call's ids, in call order
 
     ttiom::engine::ModelInfo info() const override {
         ttiom::engine::ModelInfo i = fake_.info();
         i.sessions = info_sessions.value_or(i.sessions);
         i.max_context = info_max_context.value_or(i.max_context);
-        i.layer_skip_tail = info_layer_skip_tail.value_or(i.layer_skip_tail);
         i.prompt_cache_host_bytes = info_prompt_cache_host_bytes.value_or(i.prompt_cache_host_bytes);
         i.end_ids = info_end_ids.value_or(i.end_ids);
+        if (codec_override != nullptr) {
+            i.vocab = codec_override->vocab();
+        }
         return i;
     }
     const ttiom::engine::Codec& codec() const override {
@@ -122,17 +122,11 @@ public:
     void reset(std::int32_t session) override { fake_.reset(session); }
     std::int64_t position(std::int32_t session) const override { return fake_.position(session); }
     virtual bool prefill(std::span<const std::int32_t> chunk, const ttiom::engine::Progress&) {
-        fake_.prefill(0, chunk, 0);
+        fake_.prefill(0, chunk);
         return true;
     }
-    // FakeBackend never skips: the call's full_from is recorded, and the chunk fed whole. A skip is a chunk's alone, as
-    // dense::check_step requires: never a Prefill Sweep's (over chunk_tokens).
-    void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
         REQUIRE(session == 0);
-        CHECK(
-            (full_from == 0 ||
-             (full_from == ids.size() && ids.size() <= static_cast<std::size_t>(info().chunk_tokens))));
-        full_froms.push_back(full_from);
         prefill_rows.push_back(ids.size());
         (void)prefill(ids, ttiom::engine::Progress{});
     }

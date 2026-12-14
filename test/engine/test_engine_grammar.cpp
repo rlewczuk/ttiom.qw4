@@ -90,11 +90,11 @@ std::vector<std::int32_t> token_ids(const Lines& out, const std::string& id) {
     return ids;
 }
 
-// The output's text: every token's but EOS's (its special text).
+// The output's text: every token's but end tokens' (their special texts).
 std::string text_of(const Lines& out, const std::string& id) {
     std::string text;
     for (const json& t : of(out, "token", id)) {
-        if (t.at("token") != 1) {
+        if (t.at("token") != 1 && t.at("token") != 0) {
             text += t.at("text").get<std::string>();
         }
     }
@@ -215,19 +215,20 @@ TEST_SUITE("grammar") {
         CHECK(tokens == token_ids(after.out().lines(), "g"));
     }
 
-    TEST_CASE("fake.special_logit 30: an unconstrained greedy request's first token is 259") {
+    TEST_CASE("fake.special_logit 30: an unconstrained greedy request's first token is 2") {
         const Lines out = run_fake(
             {"fake.special_logit=30", "fake.eos_after=-1"},
             {gen("u", {{"text", "hi"}, {"temperature", 0}, {"max_tokens", 1}})});
-        CHECK(token_ids(out, "u") == std::vector<std::int32_t>{259});
+        CHECK(token_ids(out, "u") == std::vector<std::int32_t>{2});
     }
 
     TEST_CASE("EOS rule: allowed in an accepting state, forced when nothing else is") {
         const json exact = gen("ab", {{"text", "hi"}, {"grammar", "root ::= \"ab\""}, {"seed", 3}});
-        for (const char* eos_after : {"fake.eos_after=0", "fake.eos_after=-1"}) {
+        for (const auto& [eos_after, end_id] :
+             std::vector<std::pair<const char*, std::int32_t>>{{"fake.eos_after=0", eos}, {"fake.eos_after=-1", 0}}) {
             CAPTURE(eos_after);
             const Lines out = run_fake({eos_after}, {exact});
-            CHECK(token_ids(out, "ab") == std::vector<std::int32_t>{byte('a'), byte('b'), eos});
+            CHECK(token_ids(out, "ab") == std::vector<std::int32_t>{byte('a'), byte('b'), end_id});
             CHECK(text_of(out, "ab") == "ab");
             const json f = final_of(out, "ab");
             CHECK(f.at("completion_tokens") == 3);
@@ -300,7 +301,7 @@ TEST_SUITE("grammar") {
         const std::string grammar = "root ::= ( \"x\" | \"y\" [a-z] ) ( <\"</think>\"> | \"-\" ) [0-9]+";
         const ttiom::grammar::Vocabulary vocabulary = ttiom::test::engine::byte_vocabulary();
         const ttiom::grammar::Grammar compiled = ttiom::grammar::compile(grammar, vocabulary);
-        const ttiom::engine::ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+        const ttiom::engine::ByteCodec codec{ttiom::test::engine::qwen4_fake()};
         // Also with penalties: they lower logits before the mask's draw, never lift a masked id into it.
         for (const bool penalized : {false, true}) {
             CAPTURE(penalized);
@@ -329,7 +330,7 @@ TEST_SUITE("grammar") {
                     CHECK((codec.is_special(ids[i]) ? m.accept_special(bytes) : m.accept_bytes(bytes)));
                 }
                 CHECK(m.accepting());
-                thinks += std::count(ids.begin(), ids.end(), 264) > 0 ? 1 : 0;  // </think>
+                thinks += std::count(ids.begin(), ids.end(), 260) > 0 ? 1 : 0;  // </think>
             }
             CHECK(thinks >= 1);
         }
@@ -387,7 +388,7 @@ TEST_SUITE("grammar") {
         CHECK(ids.back() == eos);
         const ttiom::grammar::Grammar compiled = ttiom::grammar::compile(deep, ttiom::test::engine::byte_vocabulary());
         ttiom::grammar::Matcher m(compiled);
-        const ttiom::engine::ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+        const ttiom::engine::ByteCodec codec{ttiom::test::engine::qwen4_fake()};
         for (std::size_t i = 0; i + 1 < ids.size(); ++i) {
             CAPTURE(i);
             REQUIRE(m.accept_bytes(codec.token_bytes(ids[i])));

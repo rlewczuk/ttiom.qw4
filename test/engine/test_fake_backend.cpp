@@ -130,8 +130,7 @@ struct BlockingNotices final : ttiom::engine::Notices {
     void memory_ledger(const nlohmann::json&) override {}
 };
 
-const std::size_t vocab =
-    static_cast<std::size_t>(ttiom::engine::ByteCodec(ttiom::test::engine::deepseek_fake()).vocab());
+const std::size_t vocab = static_cast<std::size_t>(ttiom::engine::ByteCodec(ttiom::test::engine::qwen4_fake()).vocab());
 const Sampling greedy{.temperature = 0.0f};
 using dense_sampling = ttiom::dense::Sampling;
 
@@ -157,7 +156,7 @@ Ids prompt(std::size_t n) {
 Row expected_row(
     std::uint64_t salt, std::int64_t eos_after, bool tie, std::int64_t p, std::int32_t x, std::uint64_t g) {
     Row row(vocab);
-    FakeBackend::logits(ttiom::test::engine::deepseek_layout(), salt, eos_after, tie, p, x, g, row);
+    FakeBackend::logits(ttiom::test::engine::qwen4_layout(), salt, eos_after, tie, p, x, g, row);
     return row;
 }
 
@@ -198,11 +197,11 @@ TEST_SUITE("seam") {
         CHECK_THROWS_AS((void)ttiom::engine::make_device_backend(config, notices), DeviceError);
     }
 
-    TEST_CASE("fake info: 266 ids, end ids {1}, max_context from context_length; a ByteCodec") {
+    TEST_CASE("fake info: 263 ids, end ids {1, 0}, max_context from context_length; a ByteCodec") {
         const Fake f({"context_length=64"});
         const auto info = f->info();
-        CHECK(info.vocab == 266);
-        CHECK(info.end_ids == std::vector<std::int32_t>{1});
+        CHECK(info.vocab == 263);
+        CHECK(info.end_ids == std::vector<std::int32_t>{1, 0});
         CHECK(info.max_context == 64);
         CHECK(info.kv_mib == 0.0);
         CHECK(info.cache_slots == 0);
@@ -213,8 +212,8 @@ TEST_SUITE("seam") {
         const auto info = Fake({})->info();
         CHECK(info.prompt_cache_host_bytes == 4'294'967'296);
         CHECK(info.prompt_cache_host_source == "host_cache");
-        CHECK(info.kv_identity == "fake\nfake.model=deepseek\nfake.salt=0");
-        CHECK(Fake({"fake.salt=7"})->info().kv_identity == "fake\nfake.model=deepseek\nfake.salt=7");
+        CHECK(info.kv_identity == "fake\nfake.model=qwen4\nfake.salt=0");
+        CHECK(Fake({"fake.salt=7"})->info().kv_identity == "fake\nfake.model=qwen4\nfake.salt=7");
         const auto set = Fake({"prompt_cache.host.mib=64"})->info();
         CHECK(set.prompt_cache_host_bytes == 64ULL << 20);
         CHECK(set.prompt_cache_host_source == "set");
@@ -227,14 +226,14 @@ TEST_SUITE("seam") {
 
     // R2-5: the fake Models never share a Prompt Cache namespace: kv_identity names fake.model.
     TEST_CASE("fake info: kv_identity names fake.model") {
-        const std::string identity = Fake({"fake.model=deepseek"})->info().kv_identity;
-        CHECK(identity.find("\nfake.model=deepseek\n") != std::string::npos);
+        const std::string identity = Fake({"fake.model=qwen4"})->info().kv_identity;
+        CHECK(identity.find("\nfake.model=qwen4\n") != std::string::npos);
     }
 
     TEST_CASE("FakeRecord::kv_reads counts read_rows and read_point calls") {
         const Fake f({});
         const std::vector<std::int32_t> ids(600, 5);
-        f->prefill(0, ids, 0);
+        f->prefill(0, ids);
         const ttiom::engine::KvPolicy& policy = *f->kv_policy();
         std::vector<std::byte> rows(policy.rows_bytes(0, 512));
         f->read_rows(0, 0, 512, rows);
@@ -265,48 +264,49 @@ TEST_SUITE("seam") {
         }
         Row short_row(vocab - 1);
         CHECK_THROWS_AS(
-            FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, -1, false, 5, 100, 0, short_row),
+            FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, -1, false, 5, 100, 0, short_row),
             std::invalid_argument);
     }
 
     TEST_CASE(
         "FakeBackend::logits on another layout: its held, end and markup ids, every other special special_logit") {
         const ttiom::engine::FakeLogitLayout layout{
-            .vocab = 263, .end = 1, .held_ids = {0}, .markup_ids = {3 + '<', 3 + '/', 3 + '"', 261, 262}};
-        Row row(263);
+            .vocab = 266, .end = 1, .held_ids = {0, 2}, .markup_ids = {3 + '<', 3 + '/', 3 + '"', 265}};
+        Row row(266);
         FakeBackend::logits(layout, 7, 3, false, 5, 100, 0, row, 5.0f, 10.0f);
         CHECK(row[0] == -30.0f);
         CHECK(row[1] == -30.0f);  // the end, before eos_after
-        for (const std::size_t id : {2, 259, 260}) {
+        CHECK(row[2] == -30.0f);
+        for (std::size_t id = 259; id < 265; ++id) {
             CAPTURE(id);
             CHECK(row[id] == 5.0f);
         }
-        for (const std::size_t id : {3 + '<', 3 + '/', 3 + '"', 261, 262}) {
+        for (const std::size_t id : {3 + '<', 3 + '/', 3 + '"', 265}) {
             CAPTURE(id);
             CHECK(row[id] == 10.0f);
         }
-        // The other bytes keep the hash: those of DeepSeek's row at the same p, x and g.
-        const Row deepseek = expected_row(7, 3, false, 5, 100, 0);
-        CHECK(row[42] == deepseek[42]);
+        // The other bytes keep the hash: those of Qwen4's row at the same p, x and g.
+        const Row qwen = expected_row(7, 3, false, 5, 100, 0);
+        CHECK(row[42] == qwen[42]);
         FakeBackend::logits(layout, 7, 3, false, 5, 100, 3, row, 5.0f, 10.0f);
         CHECK(row[1] == 30.0f);  // g >= eos_after
 
-        Row deepseek_size(vocab);
-        CHECK_THROWS_AS(FakeBackend::logits(layout, 7, 3, false, 5, 100, 0, deepseek_size), std::invalid_argument);
+        Row qwen_size(vocab);
+        CHECK_THROWS_AS(FakeBackend::logits(layout, 7, 3, false, 5, 100, 0, qwen_size), std::invalid_argument);
         auto outside = layout;
-        outside.held_ids = {263};
+        outside.held_ids = {266};
         CHECK_THROWS_AS(FakeBackend::logits(outside, 7, 3, false, 5, 100, 0, row), std::invalid_argument);
         outside = layout;
         outside.markup_ids = {-1};
         CHECK_THROWS_AS(FakeBackend::logits(outside, 7, 3, false, 5, 100, 0, row), std::invalid_argument);
     }
 
-    TEST_CASE("fake_logit_layout: DeepSeek's vocabulary, end id, held and markup ids") {
-        const ttiom::engine::FakeLogitLayout& l = ttiom::test::engine::deepseek_layout();
-        CHECK(l.vocab == 266);
+    TEST_CASE("fake_logit_layout: Qwen4's vocabulary, end id, held and markup ids") {
+        const ttiom::engine::FakeLogitLayout& l = ttiom::test::engine::qwen4_layout();
+        CHECK(l.vocab == 263);
         CHECK(l.end == 1);
-        CHECK(l.held_ids == std::vector<std::int32_t>{0, 2});
-        CHECK(l.markup_ids == std::vector<std::int32_t>{63, 50, 37, 265});
+        CHECK(l.held_ids == std::vector<std::int32_t>{0});
+        CHECK(l.markup_ids == std::vector<std::int32_t>{63, 50, 37, 261, 262});
     }
 
     TEST_CASE("fake Qwen: 263 ids, end ids {1, 0}, its kv_identity, layout and logit rule") {
@@ -419,16 +419,16 @@ TEST_SUITE("seam") {
         }
     }
 
-    TEST_CASE("fake.special_logit: ids 259-265 at its value, BOS and pad at -30, EOS by fake.eos_after alone") {
+    TEST_CASE("fake.special_logit: ids 2 and 259-262 at its value, endoftext at -30, EOS by fake.eos_after alone") {
         Row row(vocab);
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, 3, false, 5, 100, 2, row, 5.0f);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, 3, false, 5, 100, 2, row, 5.0f);
+        CHECK(row[2] == 5.0f);
         for (std::size_t id = 259; id < vocab; ++id) {
             CHECK(row[id] == 5.0f);
         }
         CHECK(row[0] == -30.0f);
-        CHECK(row[2] == -30.0f);
         CHECK(row[1] == -30.0f);
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, 3, false, 5, 100, 3, row, 5.0f);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, 3, false, 5, 100, 3, row, 5.0f);
         CHECK(row[1] == 30.0f);
         const Row plain = expected_row(7, 3, false, 5, 100, 3);
         CHECK(bitwise_equal(std::span(row).subspan(3, 256), std::span(plain).subspan(3, 256)));
@@ -437,29 +437,30 @@ TEST_SUITE("seam") {
         const Ids ids = prompt(3);
         const Row rows = window_rows(*f, ids);
         Row want(vocab);
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, -1, false, 2, ids[2], 0, want, 5.0f);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, -1, false, 2, ids[2], 0, want, 5.0f);
         CHECK(bitwise_equal(std::span(rows).subspan(2 * vocab, vocab), want));
 
         const Fake top({"fake.special_logit=30", "fake.eos_after=-1"});
-        CHECK(generate(*top, prompt(5), 1) == Ids{259});
+        CHECK(generate(*top, prompt(5), 1) == Ids{2});
     }
 
-    TEST_CASE("fake.markup_logit: ids of '<', '/', '\"' and DSML at its value; 259-264 keep fake.special_logit") {
-        const std::vector<std::size_t> markup{3 + 0x3C, 3 + 0x2F, 3 + 0x22, 265};
+    TEST_CASE(
+        "fake.markup_logit: ids of '<', '/', '\"', <tool_call>, </tool_call> at its value; 2, 259-260 keep "
+        "fake.special_logit") {
+        const std::vector<std::size_t> markup{3 + 0x3C, 3 + 0x2F, 3 + 0x22, 261, 262};
         const auto is_markup = [&](std::size_t id) {
             return std::find(markup.begin(), markup.end(), id) != markup.end();
         };
         Row row(vocab);
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, 3, false, 5, 100, 3, row, 5.0f, 10.0f);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, 3, false, 5, 100, 3, row, 5.0f, 10.0f);
         for (const std::size_t id : markup) {
             CHECK(row[id] == 10.0f);
         }
-        for (std::size_t id = 259; id < 265; ++id) {
+        for (const std::size_t id : {2, 259, 260}) {
             CHECK(row[id] == 5.0f);
         }
         CHECK(row[0] == -30.0f);
         CHECK(row[1] == 30.0f);
-        CHECK(row[2] == -30.0f);
         const Row plain = expected_row(7, 3, false, 5, 100, 3);
         for (std::size_t id = 3; id < 259; ++id) {
             if (!is_markup(id)) {
@@ -468,25 +469,25 @@ TEST_SUITE("seam") {
             }
         }
 
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, -1, true, 5, 100, 0, row, 5.0f, 9.6f);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, -1, true, 5, 100, 0, row, 5.0f, 9.6f);
         for (const std::size_t id : markup) {
             CHECK(row[id] == 10.0f);
         }
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, -1, true, 5, 100, 0, row, 5.0f, -2.5f);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, -1, true, 5, 100, 0, row, 5.0f, -2.5f);
         for (const std::size_t id : markup) {
             CHECK(row[id] == -3.0f);
         }
 
         Row off(vocab);
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, 3, false, 5, 100, 3, row, 5.0f);
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, 3, false, 5, 100, 3, off, 5.0f, std::nullopt);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, 3, false, 5, 100, 3, row, 5.0f);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, 3, false, 5, 100, 3, off, 5.0f, std::nullopt);
         CHECK(bitwise_equal(row, off));
 
         const Fake f({"fake.markup_logit=10", "fake.special_logit=5", "fake.salt=7", "fake.eos_after=-1"});
         const Ids ids = prompt(3);
         const Row rows = window_rows(*f, ids);
         Row want(vocab);
-        FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 7, -1, false, 2, ids[2], 0, want, 5.0f, 10.0f);
+        FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 7, -1, false, 2, ids[2], 0, want, 5.0f, 10.0f);
         CHECK(bitwise_equal(std::span(rows).subspan(2 * vocab, vocab), want));
     }
 

@@ -26,14 +26,6 @@ struct PromptFeed {
 };
 PromptFeed prompt_feed(std::int64_t left, std::int64_t cap, std::int32_t sessions);
 
-// prefill.layer_skip (docs/architecture.md § 3.1): a prompt chunk of `rows` with `left` rows to the next exactness
-// target (its own included: to P, or with the Prompt Cache on to the next mark or end of prompt, target_left) ends
-// at or before X − T when left − rows >= T, X that target; it then skips the source's FFN and the layers after, and
-// its Backend::prefill full_from is `rows`. Else 0: every row runs every layer. `tail` 0 (the key off) never skips,
-// nor does a chunk of at most 32 rows (a 32-row step's shape, never a chunk step's), nor a Prefill Sweep (more rows
-// than `chunk`, prefill.chunk_tokens), wherever it ends.
-std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk, std::int64_t tail);
-
 // Restore Points (docs/architecture.md § 8.2.5 rule 7): where a generate's points fall and the calls a mark, or an
 // end of prompt or Q no later call end could give (KvPolicy::readable), cuts. Positions are Session positions: a point
 // at R holds the KV of tokens [0, R).
@@ -54,9 +46,6 @@ struct CacheTargets {  // one generate's, Session positions; on false: the Promp
     std::optional<std::int64_t> pre_token;      // Q: kept as `keep`, but read exactly (PromptCache::targets)
 };
 
-// The rows from `at` to the next exactness target, the next mark or H after `at`, else to P (the `left` of
-// full_from); P − at with the cache off.
-std::int64_t target_left(const CacheTargets&, std::int64_t at, std::int64_t prompt);
 // prompt_feed's offer [at, at + rows), ending at the first target in (at, at + rows) that it cuts at: a mark; H or Q
 // at R unless readable(R, R + 1) (a later call end still gives it); a `keep` segment end at R unless readable(R, R + 1)
 // or readable(R − 1, R + 1). The cut call is a short-prompt part when of at most 32 rows at sessions > 1, else a
@@ -81,13 +70,10 @@ std::vector<PlannedPoint> call_points(
 std::optional<PlannedPoint> final_point(const CacheTargets&, std::int64_t position, std::int64_t lowest);
 
 // A prompt's calls alone (cache_feed's sequence from targets.start, uncut by the chooser, at most max(chunk_tokens,
-// sweep_tokens) rows), each with its full_from and its points (call_points with `lowest` = max(first, the end of the
-// last skipped call + tail − 1), the plan's model of the ring's reach); flag false skips nothing. A pure function of
-// its arguments (rules 5 and 6).
+// sweep_tokens) rows), each with its points. A pure function of its arguments (rules 5 and 6).
 struct PlannedChunk {
     std::int64_t first, rows;
-    bool chunk;  // false: a short-prompt part, which never skips
-    std::int64_t full_from;
+    bool chunk;  // false: a short-prompt part
     std::vector<PlannedPoint> points{};
     bool operator==(const PlannedChunk&) const = default;
 };
@@ -96,8 +82,6 @@ std::vector<PlannedChunk> prompt_plan(
     std::int64_t chunk_tokens,
     std::int64_t sweep_tokens,
     std::int32_t sessions,
-    std::int64_t tail,
-    bool flag,
     const CacheTargets& targets = {});
 
 // The lowest free session (rule 3); -1 when every one is used.

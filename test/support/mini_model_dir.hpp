@@ -15,7 +15,6 @@
 #include <stdexcept>
 #include <string>
 
-#include "ttiom/engine/model.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
 namespace ttiom::test::mini {
@@ -39,11 +38,17 @@ inline ModelShape shape(const std::filesystem::path& mini) {
         .ista_tensors = s["ista_tensors"].get<std::uint32_t>()};
 }
 
-// DeepSeek's file roles with the mini directory's shape.
+// File roles with the mini directory's shape.
 inline ModelFiles files(const std::filesystem::path& mini) {
-    ModelFiles f = engine::model_by_id("deepseek").files();
-    f.shape = shape(mini);
-    return f;
+    return {
+        .required =
+            {FileRole::device_pack,
+             FileRole::coded_pack,
+             FileRole::engram,
+             FileRole::ista_shards,
+             FileRole::usage_profile},
+        .optional = {FileRole::host_pack},
+        .shape = shape(mini)};
 }
 
 // The mini directory without the Host Pack: symlinks to its files under TMPDIR, the manifest without the entry.

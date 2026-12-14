@@ -124,8 +124,8 @@ TEST_SUITE("qwen4-kv-policy") {
     TEST_CASE("Qwen reach: point_reach is the position, source 0 there only, in place only at the position") {
         qwen4::QwenReach r(2);
         CHECK(r.point_reach(0) == 0);
-        r.fed(0, 37, false);
-        r.fed(0, 1, false);
+        r.fed(0, 37);
+        r.fed(0, 1);
         CHECK(r.point_reach(0) == 38);
         CHECK(r.point_reach(1) == 0);
         CHECK(r.source(0, 38) == 0);
@@ -139,13 +139,12 @@ TEST_SUITE("qwen4-kv-policy") {
         r.reset(0);
         CHECK(r.point_reach(0) == 0);
         CHECK_THROWS_AS(r.reset(2), std::invalid_argument);
-        CHECK_THROWS_AS(r.fed(-1, 1, false), std::invalid_argument);
+        CHECK_THROWS_AS(r.fed(-1, 1), std::invalid_argument);
         CHECK_THROWS_AS(qwen4::QwenReach(0), std::invalid_argument);
-        CHECK_THROWS_AS(r.fed(0, 1, true), std::logic_error);  // Qwen has no layer skip
         CHECK(r.point_reach(0) == 0);
     }
 
-    TEST_CASE("Qwen: reach_rule is QwenReach for the fake and the device; a layer-skip tail is a logic_error") {
+    TEST_CASE("Qwen: reach_rule is QwenReach for the fake and the device") {
         static const std::vector<ttiom::engine::HardwareRow> no_rows;
         for (const bool fake : {true, false}) {
             CAPTURE(fake);
@@ -153,11 +152,10 @@ TEST_SUITE("qwen4-kv-policy") {
                 ttiom::engine::ConfigOptions{.fake = fake, .hardware_rows = &no_rows, .model = &qwen4::model()});
             c.apply_set("model_dir=/m");
             c.finish();
-            const auto r = qwen4::model().reach_rule(c, 1, 0);
+            const auto r = qwen4::model().reach_rule(c, 1);
             CHECK(dynamic_cast<const qwen4::QwenReach*>(r.get()) != nullptr);
-            r->fed(0, 5, false);
+            r->fed(0, 5);
             CHECK(r->point_reach(0) == 5);
-            CHECK_THROWS_AS((void)qwen4::model().reach_rule(c, 1, 64), std::logic_error);
         }
     }
 

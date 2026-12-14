@@ -38,8 +38,8 @@ class KvReachRule {
 public:
     virtual ~KvReachRule() = default;
     virtual void reset(int session) = 0;
-    // One call of `rows` from the Session's position; `skipped`: its full_from = rows (prefill.layer_skip).
-    virtual void fed(int session, std::int64_t rows, bool skipped) = 0;
+    // One call of `rows` from the Session's position.
+    virtual void fed(int session, std::int64_t rows) = 0;
     // The Session resumed at R, from a point (with_point) or in place (R readable now, else std::invalid_argument).
     virtual void restored(int session, std::int64_t R, bool with_point) = 0;
     // The lowest R from which every R the policy finds readable up to the position is reachable.

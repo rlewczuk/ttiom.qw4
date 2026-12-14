@@ -67,7 +67,12 @@ LedgerInputs column_a() {
         .promotion_staging_bytes = 16'711'680,
         .layers = 40,
         .experts = 384,
-        .model = ttiom::engine::model_by_id("deepseek").ledger()};
+        .model = {
+            .engram_allowance = 1'000'000'000,
+            .fixed_buffers = 1'764'500'000 - 4'194'304,
+            .prefill_per_row = 170'514,
+            .sweep_per_row = 76'485,
+            .session_token_bytes = 239}};
 }
 
 std::map<std::string, std::uint64_t> by_name(const MemoryLedger& l) {

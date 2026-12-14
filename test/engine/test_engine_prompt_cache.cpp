@@ -80,7 +80,7 @@ struct Oracle {
     void feed(std::span<const std::int32_t> ids) {
         b.reset(0);
         for (std::size_t at = 0; at < ids.size(); at += 2048) {
-            b.prefill(0, ids.subspan(at, std::min<std::size_t>(2048, ids.size() - at)), 0);
+            b.prefill(0, ids.subspan(at, std::min<std::size_t>(2048, ids.size() - at)));
         }
     }
     Bytes rows(std::int64_t first, std::int64_t end) {
@@ -208,18 +208,16 @@ std::string kind_name(pc::PointKind k) {
 
 using Points = std::vector<std::pair<std::int64_t, std::string>>;
 
-// The FakeBackend's cut rule under fake.model deepseek: the fake DeepSeek's policy.
-const ttiom::engine::KvPolicy& deepseek_policy() {
-    static const std::unique_ptr<ttiom::engine::FakeKvPolicy> p =
-        ttiom::engine::model_by_id("deepseek").fake_kv_policy();
+// The FakeBackend's cut rule under fake.model qwen4: the fake Qwen4's policy.
+const ttiom::engine::KvPolicy& qwen4_policy() {
+    static const std::unique_ptr<ttiom::engine::FakeKvPolicy> p = ttiom::engine::model_by_id("qwen4").fake_kv_policy();
     return *p;
 }
 
-// prompt_plan's points for the prompt (sessions 1, chunk and sweep 2,048, no layer skip: the FakeBackend's ring
-// reaches every point of its call), then the end of generation at F.
+// prompt_plan's points for the prompt (sessions 1, chunk and sweep 2,048), then the end of generation at F.
 Points expected_points(std::int64_t P, const CacheTargets& t, std::int64_t F, std::int32_t sessions = 1) {
     Points out;
-    for (const auto& c : ttiom::engine::detail::prompt_plan(P, 2048, 2048, sessions, 0, false, t)) {
+    for (const auto& c : ttiom::engine::detail::prompt_plan(P, 2048, 2048, sessions, t)) {
         for (const PlannedPoint& p : c.points) {
             out.emplace_back(p.position, kind_name(p.kind));
         }
@@ -304,15 +302,16 @@ void check_save(std::int32_t sessions, int n, const std::vector<std::string>& ex
     sets.insert(sets.end(), extra.begin(), extra.end());
     const Run r = serve(sets, requests);
     // keep: no Anchor (kind "message"); the last message ending at or before H = 5,990 ends at boundary 54 (5,400)
-    // and starts at boundary 48 (4,800).
+    // and starts at boundary 48 (4,800); with joins_strings = false, part 59 ([5,900, 5,990)) is its own pre-token
+    // starting at 5,900.
     const CacheTargets t{
         .on = true,
-        .policy = &deepseek_policy(),
+        .policy = &qwen4_policy(),
         .start = 0,
         .prompt_end = 5990,
         .segments = segment_ends,
         .marks = {3000},
-        .keep = {4800}};
+        .keep = {4800, 5900}};
     const Points want = expected_points(6000, t, 6019, sessions);
     CHECK(std::any_of(want.begin(), want.end(), [](const auto& p) { return p.second == "segment"; }));
     for (int k = 0; k < n; ++k) {
@@ -372,12 +371,12 @@ std::unique_ptr<EngineHarness> cancel_in_first_chunk(const Ids& prompt, std::vec
 
 TEST_SUITE("prompt_cache") {
     TEST_CASE("boundary_positions: parts by bytes, a token across two strings after the boundary, tokens as b") {
-        const ttiom::engine::ByteCodec bytes{ttiom::test::engine::deepseek_fake()};
+        const ttiom::engine::ByteCodec bytes{ttiom::test::engine::qwen4_fake()};
         using ttiom::engine::detail::boundary_positions;
         using ttiom::protocol::Parts;
         using ttiom::protocol::Special;
-        const Parts parts{{std::string("ab"), Special{"<｜User｜>"}, std::string("c"), std::string("de")}};
-        const Ids ids{3 + 'a', 3 + 'b', 259, 3 + 'c', 3 + 'd', 3 + 'e'};
+        const Parts parts{{std::string("ab"), Special{"<|im_start|>"}, std::string("c"), std::string("de")}};
+        const Ids ids{3 + 'a', 3 + 'b', 2, 3 + 'c', 3 + 'd', 3 + 'e'};
         CHECK(boundary_positions(parts, ids, bytes) == std::vector<std::int64_t>{0, 2, 3, 4, 6});
         CHECK(
             boundary_positions(ttiom::protocol::Tokens{{5, 6, 7}}, {}, bytes) == std::vector<std::int64_t>{0, 1, 2, 3});
@@ -385,7 +384,7 @@ TEST_SUITE("prompt_cache") {
 
         // A codec whose id 1000 stands for "cd": it spans the strings "xc" and "dy", so it falls after their boundary.
         struct Pair final : ttiom::engine::Codec {
-            ttiom::engine::ByteCodec b{ttiom::test::engine::deepseek_fake()};
+            ttiom::engine::ByteCodec b{ttiom::test::engine::qwen4_fake()};
             std::vector<std::int32_t> encode(std::string_view t) const override { return b.encode(t); }
             std::vector<std::int32_t> encode_plain(std::string_view t) const override { return b.encode_plain(t); }
             std::optional<std::int32_t> special(std::string_view t) const override { return b.special(t); }
@@ -641,13 +640,13 @@ TEST_SUITE("prompt_cache") {
             serve({"fake.eos_after=-1"}, {gen("r", {{"tokens", prompt}, {"max_tokens", 4}, {"cache", cache}})});
         const CacheTargets t{
             .on = true,
-            .policy = &deepseek_policy(),
+            .policy = &qwen4_policy(),
             .start = 0,
             .prompt_end = 5991,
             .segments = {},
             .marks = {1500, 4100}};
         std::vector<std::size_t> want, got;
-        for (const auto& c : ttiom::engine::detail::prompt_plan(6000, 2048, 2048, 1, 0, false, t)) {
+        for (const auto& c : ttiom::engine::detail::prompt_plan(6000, 2048, 2048, 1, t)) {
             want.push_back(static_cast<std::size_t>(c.rows));
         }
         for (const auto& c : r.h->fake().record().chunks) {
@@ -962,9 +961,9 @@ TEST_SUITE("prompt_cache") {
         const Points want = entry_points(first.store(), final_of(first.out, "a").at("cache").at("entry"));
         CHECK_FALSE(want.empty());
         CHECK(entry_points(both.store(), eb) == want);
-        // b restores a's Session in place at R (ENGINE-RESTORE): its diag names a's points after R.
+        // b restores from a's stored mark at 1,000 (position-only policy: no live cut below position).
         const std::int64_t R = final_of(both.out, "b").at("cached_tokens");
-        CHECK(R == 2998);
+        CHECK(R == 1000);
         Points after;
         for (const auto& p : diag_points(diag_of(both.err, "a"))) {
             if (p.first > R) {
@@ -984,7 +983,8 @@ TEST_SUITE("prompt_cache") {
                  {"max_tokens", 32},
                  {"temperature", 0},
                  {"frequency_penalty", 2},
-                 {"presence_penalty", 0.5}});
+                 {"presence_penalty", 0.5},
+                 {"cache", {{"marks", {2000}}}}});
         Lines two{pen, pen};
         two[1]["id"] = "b";
         json plain = pen;

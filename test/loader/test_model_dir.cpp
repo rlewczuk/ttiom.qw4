@@ -30,7 +30,6 @@
 
 #include "bfp8.hpp"
 #include "loader_test.hpp"
-#include "ref_dump.hpp"
 #include "test_paths.hpp"
 #include "ttiom/loader/checksum.hpp"
 #include "ttiom/loader/error.hpp"
@@ -45,7 +44,6 @@ using ttiom::Matrix;
 using ttiom::ModelDir;
 using ttiom::ModelFiles;
 using ttiom::ModelShape;
-using ttiom::test::RefDump;
 using ttiom::test::loader::deepseek_files;
 using ttiom::test::loader::fixture;
 using ttiom::test::loader::qwen4_files;
@@ -354,46 +352,6 @@ std::string record_checksum(const std::string& name, const json& described = mod
     }
     FAIL("no file " << name << " in the record");
     return {};
-}
-
-// $TTIOM_MODEL_DIR, or exit 77 (ctest's skip) while it holds no manifest.json:
-// 002-ENGINE/CONVERT builds the real Model Directory.
-std::filesystem::path real_dir_or_skip() {
-    const auto dir = ttiom::test::require_path("TTIOM_MODEL_DIR");
-    if (!std::filesystem::exists(dir / "manifest.json")) {
-        std::cerr << "skipped: no " << (dir / "manifest.json").string()
-                  << "; the Model Directory is built by 002-ENGINE/CONVERT\n";
-        std::exit(77);
-    }
-    return dir;
-}
-
-// VmRSS of /proc/self/status, in bytes.
-std::uint64_t vm_rss() {
-    std::ifstream status("/proc/self/status");
-    for (std::string line; std::getline(status, line);) {
-        if (line.starts_with("VmRSS:")) {
-            return std::stoull(line.substr(6)) * 1024;  // "VmRSS:     123 kB"
-        }
-    }
-    FAIL("no VmRSS in /proc/self/status");
-    return 0;
-}
-
-// A tensor's bytes from a GGUF file, through gguf::Reader and a buffered DirectReader.
-std::vector<std::byte> gguf_tensor_bytes(const std::filesystem::path& path, const std::string& name) {
-    const ttiom::gguf::Reader header(path);
-    const auto* info = header.find(name);
-    REQUIRE_MESSAGE(info != nullptr, path.string() << ": no " << name);
-    std::vector<std::byte> bytes(info->size);
-    ttiom::io::DirectReader(path, false).read(info->offset, bytes);
-    return bytes;
-}
-
-template <class T>
-std::vector<std::byte> as_bytes_vector(std::span<const T> values) {
-    const auto bytes = std::as_bytes(values);
-    return {bytes.begin(), bytes.end()};
 }
 
 // copy/name a sparse copy of the fixture's ttiom GGUF: its header with the <arch>.header_pad filler a hole, and the
@@ -1423,114 +1381,6 @@ TEST_SUITE("host") {
                 f["covers"] == "header" ? f["header_bytes"].get<std::uint64_t>() : reader.size();
             CHECK(ttiom::checksum(reader, 0, covered, buf).hex() == f["checksum"].get<std::string>());
         }
-    }
-}
-
-// On the real Model Directory: everything but the full check, then the full check.
-TEST_SUITE("model") {
-    TEST_CASE("modeldir: real directory opens a second time within 2 s and 256 MB of VmRSS") {
-        const auto dir = real_dir_or_skip();
-        {
-            const ModelDir warm = ModelDir::open(dir, ttiom::engine::model_by_id("deepseek").files());
-        }
-        const std::uint64_t before = vm_rss();
-        const auto start = std::chrono::steady_clock::now();
-        const ModelDir model = ModelDir::open(dir, ttiom::engine::model_by_id("deepseek").files());
-        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
-        const std::uint64_t after = vm_rss();
-        MESSAGE("second open: " << took.count() << " s, VmRSS +" << (after - std::min(after, before)) << " B");
-        CHECK(took.count() <= 2.0);
-        CHECK(after <= before + 256'000'000);
-    }
-
-    TEST_CASE("modeldir: real Pack verifies 64 random tensors") {
-        const ModelDir model = ModelDir::open(real_dir_or_skip(), ttiom::engine::model_by_id("deepseek").files());
-        const auto& pack = model.device_pack();
-        const auto tensors = pack.tensors();
-        std::mt19937_64 rng(0x6D6F646C);
-        std::uniform_int_distribution<std::size_t> tensor_of(0, tensors.size() - 1);
-        for (int i = 0; i < 64; ++i) {
-            const auto& t = tensors[tensor_of(rng)];
-            CAPTURE(t.name);
-            CHECK(pack.verify(t));
-        }
-    }
-
-    TEST_CASE("modeldir: real Engram hash tables equal ISTA shard 1's") {
-        const ModelDir model = ModelDir::open(real_dir_or_skip(), ttiom::engine::model_by_id("deepseek").files());
-        const auto shard1 = ttiom::test::require_path("TTIOM_ISTA_DIR") / ttiom::IstaGguf::shard_name(0);
-        const auto& engram = model.engram();
-        CHECK(as_bytes_vector(engram.token_map()) == gguf_tensor_bytes(shard1, "engram_token_map.weight"));
-        const auto primes = gguf_tensor_bytes(shard1, "engram_primes.weight");
-        const auto offsets = gguf_tensor_bytes(shard1, "engram_offsets.weight");
-        const auto multipliers = gguf_tensor_bytes(shard1, "engram_multipliers.weight");
-        std::vector<std::byte> ours_primes, ours_offsets, ours_multipliers;
-        for (const int layer : engram.layers()) {  // row i of a table is table i
-            for (const auto& [ours, part] :
-                 {std::pair{&ours_primes, engram.primes(layer)},
-                  std::pair{&ours_offsets, engram.offsets(layer)},
-                  std::pair{&ours_multipliers, engram.multipliers(layer)}}) {
-                const auto bytes = std::as_bytes(part);
-                ours->insert(ours->end(), bytes.begin(), bytes.end());
-            }
-        }
-        CHECK(ours_primes == primes);
-        CHECK(ours_offsets == offsets);
-        CHECK(ours_multipliers == multipliers);
-    }
-
-    TEST_CASE("modeldir: real Engram rows equal the checkpoint's FP8 and E8M0 bytes for 1,000 rows per layer") {
-        const ModelDir model = ModelDir::open(real_dir_or_skip(), ttiom::engine::model_by_id("deepseek").files());
-        const auto checkpoint = ttiom::test::require_path("TTIOM_CHECKPOINT_DIR");
-        std::vector<RefDump> shards;
-        for (const char* name : {"model-00047-of-00048.safetensors", "model-00048-of-00048.safetensors"}) {
-            shards.push_back(RefDump::open(checkpoint / name));
-        }
-        // The shard holding a tensor, found by its header.
-        const auto holding = [&](const std::string& tensor) -> const RefDump& {
-            for (const RefDump& shard : shards) {
-                const auto names = shard.names();
-                if (std::find(names.begin(), names.end(), tensor) != names.end()) {
-                    return shard;
-                }
-            }
-            FAIL("no checkpoint shard holds " << tensor);
-            throw std::logic_error("unreachable");
-        };
-        const auto& engram = model.engram();
-        std::mt19937_64 rng(0xE6A3);
-        for (const int layer : engram.layers()) {
-            CAPTURE(layer);
-            const std::string prefix = "layers." + std::to_string(layer) + ".engram.embed.";
-            const auto weight = holding(prefix + "weight").data<std::uint8_t>(prefix + "weight");
-            const auto scale = holding(prefix + "scale").data<std::uint8_t>(prefix + "scale");
-            REQUIRE(weight.size() == engram.rows(layer) * 256);
-            REQUIRE(scale.size() == engram.rows(layer) * 8);
-            std::uniform_int_distribution<std::uint64_t> row_of(0, engram.rows(layer) - 1);
-            std::array<std::byte, ttiom::engram_row_bytes> row{};
-            for (int i = 0; i < 1000; ++i) {
-                const std::uint64_t r = row_of(rng);
-                engram.read_row(layer, r, row);
-                const auto* w = reinterpret_cast<const std::byte*>(weight.data() + r * 256);
-                const auto* c = reinterpret_cast<const std::byte*>(scale.data() + r * 8);
-                if (!std::equal(w, w + 256, row.begin()) || !std::equal(c, c + 8, row.begin() + 256)) {
-                    FAIL_CHECK("layer " << layer << " row " << r << " differs from the checkpoint");
-                }
-            }
-        }
-    }
-
-    TEST_CASE("modeldir: real directory passes verify_full(16) [full]") {
-        const ModelDir model = ModelDir::open(real_dir_or_skip(), ttiom::engine::model_by_id("deepseek").files());
-        const auto start = std::chrono::steady_clock::now();
-        const Progress calls = verify(model, 16);
-        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
-        MESSAGE("verify_full(16): " << took.count() << " s");
-        std::vector<std::string> listed;
-        for (const json& f : model.manifest()["files"]) {
-            listed.push_back(f["name"].get<std::string>());
-        }
-        check_progress(calls, listed);
     }
 }
 

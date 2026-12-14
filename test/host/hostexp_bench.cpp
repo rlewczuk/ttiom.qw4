@@ -52,11 +52,10 @@
 #include "bfp8.hpp"
 #include "coded.hpp"
 #include "host/bfp8_form.hpp"
-#include "host/mxfp4_form.hpp"
-#include "models/deepseek/model.hpp"
 #include "host/kernels.hpp"
+#include "host/mxfp4_form.hpp"
+#include "host_test.hpp"
 #include "synthetic.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/moe/moe_shape.hpp"
@@ -70,6 +69,18 @@ namespace {
 
 constexpr int hidden = 5120;
 constexpr int layers[] = {0, 17, 23, 25};
+
+ttiom::ModelFiles deepseek_files() {
+    return {
+        .required =
+            {ttiom::FileRole::device_pack,
+             ttiom::FileRole::coded_pack,
+             ttiom::FileRole::engram,
+             ttiom::FileRole::ista_shards,
+             ttiom::FileRole::usage_profile},
+        .optional = {ttiom::FileRole::host_pack},
+        .shape = {.layers = 40, .experts = 384, .hidden = 5120, .intermediate = 2304, .ista_tensors = 1008}};
+}
 
 struct Case {
     std::string name;
@@ -536,9 +547,8 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
         std::fprintf(stderr, "hostexp_bench: --form mxfp4 needs --cases of decode,G,chunk,R\n");
         return 64;
     }
-    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, ttiom::engine::model_by_id("deepseek").files());
-    const auto form =
-        ttiom::host::make_host_form(ttiom::host::FormKind::mxfp4, dir, ttiom::models::deepseek::model().moe_shape(dir));
+    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, deepseek_files());
+    const auto form = ttiom::host::make_host_form(ttiom::host::FormKind::mxfp4, dir, ttiom::test::host::deepseek_shape);
     int max_rows = 1;
     for (const auto& g : groups) {
         for (const auto& c : g) {
@@ -1002,9 +1012,8 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "hostexp_bench: set TTIOM_MODEL_DIR\n");
         return 64;
     }
-    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, ttiom::engine::model_by_id("deepseek").files());
-    const auto iq2 = ttiom::host::make_host_form(
-        ttiom::host::FormKind::iq2_xs, dir, ttiom::models::deepseek::model().moe_shape(dir));
+    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, deepseek_files());
+    const auto iq2 = ttiom::host::make_host_form(ttiom::host::FormKind::iq2_xs, dir, ttiom::test::host::deepseek_shape);
 
     std::vector<Case> cases{decode_case()};
     for (const int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32, 48, 64, 128, 256}) {

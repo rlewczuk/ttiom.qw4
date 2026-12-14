@@ -70,7 +70,6 @@ DeviceParams device_params(const Config& c) {
     p.dense.sessions = kv_sets(c);
     p.dense.context_length = c.get_int("context_length");
     p.dense.chunk_tokens = static_cast<int>(c.get_int("prefill.chunk_tokens"));
-    p.dense.layer_skip = c.get_bool("prefill.layer_skip");
     p.dense.model_keys = c.model_keys();
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
@@ -388,7 +387,7 @@ public:
         return stack_->position(session);
     }
 
-    void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
         check_session(session);
         check_feed(session, ids, "prefill");
         check_written(session, "prefill");
@@ -397,19 +396,13 @@ public:
                 "prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than prefill.sweep_tokens " +
                 std::to_string(dense::sweep_rows(p_.dense)));
         }
-        if (full_from != 0 && (layer_skip_tail_ == 0 || full_from != ids.size())) {
-            throw std::invalid_argument(
-                "prefill: full_from " + std::to_string(full_from) + " of " + std::to_string(ids.size()) +
-                " ids, with layer_skip_tail " + std::to_string(layer_skip_tail_));
-        }
         if (!rows_) {
             stack_->run(dense::Step{
                 .mode = dense::Mode::Prefill,
                 .tokens = ids,
                 .start_pos = stack_->position(),
-                .logits = dense::Logits::None,
-                .full_from = full_from});
-            reach_->fed(session, static_cast<std::int64_t>(ids.size()), full_from != 0);
+                .logits = dense::Logits::None});
+            reach_->fed(session, static_cast<std::int64_t>(ids.size()));
             return;
         }
         const std::int64_t start = stack_->position(session);
@@ -426,9 +419,8 @@ public:
             .logits = dense::Logits::None,
             .sessions = std::span<const std::int32_t>(row_sessions_).first(n),
             .positions = std::span<const std::int64_t>(row_positions_).first(n),
-            .modes = std::span<const dense::Mode>(row_modes_).first(n),
-            .full_from = full_from});
-        reach_->fed(session, static_cast<std::int64_t>(n), full_from != 0);
+            .modes = std::span<const dense::Mode>(row_modes_).first(n)});
+        reach_->fed(session, static_cast<std::int64_t>(n));
         last_row_.fill(-1);
         last_row_[static_cast<std::size_t>(session)] = static_cast<int>(n) - 1;
     }
@@ -460,12 +452,12 @@ public:
                 .tokens = ids,
                 .start_pos = stack_->position(),
                 .logits = dense::Logits::None});
-            reach_->fed(part.session, static_cast<std::int64_t>(ids.size()), false);
+            reach_->fed(part.session, static_cast<std::int64_t>(ids.size()));
             return;
         }
         stack_->run(dense::Step{
             .mode = dense::Mode::Score, .tokens = ids, .start_pos = stack_->position(), .logits = dense::Logits::All});
-        reach_->fed(part.session, static_cast<std::int64_t>(ids.size()), false);
+        reach_->fed(part.session, static_cast<std::int64_t>(ids.size()));
         const std::span<const float> rows = stack_->logits();
         check_read_back(rows.size(), logits.size());
         std::copy(rows.begin(), rows.end(), logits.begin());
@@ -650,11 +642,9 @@ private:
     // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1); docs/engine.md § Startup gives the order.
     void open(const Config& config) {
         dir_ = at_step("model_dir", [&] { return ModelDir::open(p_.model_dir, p_.model->files()); });
-        // Before the device opens: a Device Pack unlike the Model's description, or a layout that does not qualify
-        // for prefill.layer_skip, refuses.
+        // Before the device opens: a Device Pack unlike the Model's description refuses.
         recipe_ = at_step("recipe", [&] { return p_.model->open_recipe(*dir_, p_.dense); });
         const dense::RecipeShape& shape = recipe_->shape();
-        layer_skip_tail_ = shape.skip_tail;
         logit_columns_ = shape.vocab;  // the head's width is the Device Pack's
         moe_shape_ = shape.moe;
         form_ = open_host_form(*dir_, p_.host_form, moe_shape_);
@@ -741,7 +731,7 @@ private:
         });
         at_step("kv_io", [&] {
             kv_policy_ = p_.model->kv_policy(config);
-            reach_ = p_.model->reach_rule(config, p_.dense.sessions, layer_skip_tail_);
+            reach_ = p_.model->reach_rule(config, p_.dense.sessions);
         });
         const double kv_mib = static_cast<double>(stack_->memory().kv_all()) / static_cast<double>(1 << 20);
         std::vector<std::uint32_t> slots(static_cast<std::size_t>(p_.model->constants().layers));
@@ -788,7 +778,6 @@ private:
                 .sessions = p_.sessions,
                 .chunk_tokens = p_.dense.chunk_tokens,
                 .sweep_tokens = dense::sweep_rows(p_.dense),
-                .layer_skip_tail = layer_skip_tail_,
                 .kv_identity =
                     kv_identity(dir_->manifest(), p_.model->kv_files(form_name(p_.host_form)), form_name(p_.host_form)),
                 .prompt_cache_host_bytes = prompt_cache_host_.bytes,
@@ -964,7 +953,7 @@ private:
             .logit_rows =
                 score ? std::span<const std::uint8_t>(logit_rows_).first(n) : std::span<const std::uint8_t>{}});
         for (const Part& part : parts) {
-            reach_->fed(part.session, static_cast<std::int64_t>(part.ids.size()), false);
+            reach_->fed(part.session, static_cast<std::int64_t>(part.ids.size()));
         }
         if (!score) {
             return;
@@ -1104,7 +1093,6 @@ private:
     std::atomic<bool> loads_reported_{false};  // set on CACHE's thread
     ModelInfo info_{};
     std::int32_t logit_columns_ = 0;  // the recipe's vocab, set at open (recipe)
-    std::int64_t layer_skip_tail_ = 0;
     // sessions > 1 (picked once at open): the per-row fields of a step, allocated at open (no allocation in a step).
     bool rows_ = false;
     std::vector<std::int32_t> row_tokens_, row_sessions_;

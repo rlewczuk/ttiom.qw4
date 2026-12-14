@@ -57,7 +57,7 @@ Ids ids_of(std::string_view text) {
 
 // ByteCodec's decode of ids [begin, end), clamped to the ids.
 std::string decode(const Ids& ids, std::size_t begin, std::size_t end) {
-    static const ttiom::engine::ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+    static const ttiom::engine::ByteCodec codec{ttiom::test::engine::qwen4_fake()};
     const auto d = codec.decoder();
     std::string out;
     for (std::size_t k = begin; k < std::min(end, ids.size()); ++k) {
@@ -213,7 +213,7 @@ json entries(const std::vector<json>& map, std::size_t first, std::size_t last) 
 // The 40-tool prompt: a header, (with `system`) a system message 0, a tools entry and 40 tool_schema entries (on
 // message 0, or none without `system`), a user message, the generation prompt. `edit`: tool 5's bytes from 10 on.
 std::vector<Item> tool_items(bool system, bool edit) {
-    std::vector<Item> items{{.text = "<｜begin▁of▁sentence｜>", .special = true, .kind = "header"}};
+    std::vector<Item> items{{.text = "<|endoftext|>", .special = true, .kind = "header"}};
     const std::optional<std::int64_t> tools_message = system ? std::optional<std::int64_t>(0) : std::nullopt;
     if (system) {
         items.push_back({.text = letters(200, 1), .message = 0, .kind = "system"});
@@ -228,7 +228,7 @@ std::vector<Item> tool_items(bool system, bool edit) {
             {.text = schema, .message = tools_message, .kind = "tool_schema", .tool = "t" + std::to_string(t)});
     }
     items.push_back({.text = letters(100, 9), .message = system ? 1 : 0, .kind = "user"});
-    items.push_back({.text = "<｜Assistant｜>", .special = true, .kind = "generation_prompt"});
+    items.push_back({.text = "<|im_start|>", .special = true, .kind = "generation_prompt"});
     return items;
 }
 
@@ -236,10 +236,10 @@ std::vector<Item> tool_items(bool system, bool edit) {
 // prompt; the break between two such prompts is at 1 + 1,000 + 100.
 std::vector<Item> dump_items(char at100) {
     return {
-        {.text = "<｜begin▁of▁sentence｜>", .special = true, .kind = "header"},
+        {.text = "<|endoftext|>", .special = true, .kind = "header"},
         {.text = letters(1000, 1), .message = 0, .kind = "system"},
         {.text = letters(100, 2) + std::string(1, at100) + letters(99, 5), .message = 1, .kind = "user"},
-        {.text = "<｜Assistant｜>", .special = true, .kind = "generation_prompt"}};
+        {.text = "<|im_start|>", .special = true, .kind = "generation_prompt"}};
 }
 
 // The expected marked text of a dump file, from text pieces: a marker ends the current line when it is not empty.
@@ -321,8 +321,8 @@ TEST_SUITE("cache_break") {
         CHECK(e.at("kind") == "break");
         CHECK(e.at("entry") == "c");
         CHECK(e.at("reference") == "c");
-        CHECK(e.at("cached_tokens") == 1200);  // the in-place cut: D = 1,201 down to an even ring position
-        CHECK(e.at("point") == json{{"position", 1200}, {"kind", "resident"}});
+        CHECK(e.at("cached_tokens") == 0);  // position-only policy: no live cut below position
+        CHECK_FALSE(e.contains("point"));
         CHECK_FALSE(e.contains("generated_span"));
         CHECK(e.at("before") == B2.substr(1101, 100));
         // No cache.segments: no segment, offsets from 0.
@@ -411,12 +411,12 @@ TEST_SUITE("cache_break") {
         REQUIRE(head.size() == 50);
         const auto items = [&](char at50) {
             return std::vector<Item>{
-                {.text = "<｜begin▁of▁sentence｜>", .special = true, .kind = "header"},
+                {.text = "<|endoftext|>", .special = true, .kind = "header"},
                 {.text = letters(600, 1), .message = 0, .kind = "system"},
                 {.text = letters(300, 2), .message = 1, .kind = "user"},
                 {.text = head + std::string(1, at50) + letters(249, 5), .message = 1, .kind = "user"},
                 {.text = letters(200, 6), .message = 2, .kind = "content"},
-                {.text = "<｜Assistant｜>", .special = true, .kind = "generation_prompt"}};
+                {.text = "<|im_start|>", .special = true, .kind = "generation_prompt"}};
         };
         const Built a = build(items('q'), "c"), b = build(items('Z'), "c");
         Live live(base);
@@ -522,8 +522,8 @@ TEST_SUITE("cache_break") {
         const std::vector<std::string> paths = dump_paths(e, dir, "c");
         const std::string old_text = read_file(paths[0]), new_text = read_file(paths[1]);
         Ids a_prompt = ids_of(a.flat);
-        a_prompt.front() = 0;   // <｜begin▁of▁sentence｜>
-        a_prompt.back() = 260;  // <｜Assistant｜>
+        a_prompt.front() = 0;  // <|endoftext|>
+        a_prompt.back() = 2;   // <|im_start|>
         const Ids head = live.head(a_prompt, "a");
         REQUIRE(head.size() == 1203);
         CHECK(old_text == dump_text('q', decode(head, 1202, 1203)));

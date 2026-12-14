@@ -99,8 +99,6 @@ const std::vector<KeyDef>& engine_keys() {
         {"prefill.shared_chunk_tokens", Kind::integer, 2048, 32, 131072},
         {"prefill.stream_slots", Kind::budget, "auto", 2},
         {"prefill.sweep_tokens", Kind::budget, "auto", 32},
-        // 005-SSD-STREAMING/LAYER-SKIP; docs/engine.md. Needs DeepSeek's ratio-1 KV source.
-        {"prefill.layer_skip", Kind::boolean, false, 0, int32_max, {}, false, nullptr, 0.0, 1.0, "deepseek"},
         // QSA's K/V dtype and the Prompt Cache format (models::qwen4::kv_format); the default from QUANT-FORMATS (KV
         // stays BFP8_b), docs/MODELS.md § 6.9.
         {"qwen4.kv_format", Kind::enumeration, "bfp8_b", 0, 0, {"bfp8_b", "bf16"}, false, nullptr, 0.0, 1.0, "qwen4"},
@@ -195,7 +193,7 @@ const std::vector<KeyDef>& fake_keys() {
         {"fake.cache_read_ms", Kind::integer, 0},
         {"fake.ssd_disk_gib", Kind::integer, 0},
         {"fake.cache_arrival_first", Kind::boolean, false},
-        {"fake.model", Kind::string, "deepseek"},  // a Model id (engine::model_by_id), checked in finish
+        {"fake.model", Kind::string, "qwen4"},  // a Model id (engine::model_by_id), checked in finish
     };
     return keys;
 }

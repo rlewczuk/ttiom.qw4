@@ -42,7 +42,7 @@ using Lines = std::vector<json>;
 
 namespace {
 
-const std::size_t vocab = static_cast<std::size_t>(ttiom::test::engine::deepseek_layout().vocab);
+const std::size_t vocab = static_cast<std::size_t>(ttiom::test::engine::qwen4_layout().vocab);
 
 json score(const std::string& id, const json& tokens) { return {{"type", "score"}, {"id", id}, {"tokens", tokens}}; }
 
@@ -179,9 +179,7 @@ public:
     void load_initial_experts(bool wait) override { fake_.load_initial_experts(wait); }
     void reset(std::int32_t session) override { fake_.reset(session); }
     std::int64_t position(std::int32_t session) const override { return fake_.position(session); }
-    void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
-        fake_.prefill(session, ids, full_from);
-    }
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override { fake_.prefill(session, ids); }
     void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override {
         fake_.end_prompt(session, completed, prompt_tokens);
     }

@@ -37,8 +37,7 @@ public:
     std::unique_ptr<dense::LayerRecipe> open_recipe(const ModelDir& dir, const dense::Config& config) const override;
     std::unique_ptr<ttiom::engram::HashPolicy> engram_policy(const ModelDir& dir) const override;
     std::unique_ptr<engine::KvPolicy> kv_policy(const engine::Config& config) const override;
-    std::unique_ptr<engine::KvReachRule> reach_rule(
-        const engine::Config& config, std::int32_t sets, std::int64_t layer_skip_tail) const override;
+    std::unique_ptr<engine::KvReachRule> reach_rule(const engine::Config& config, std::int32_t sets) const override;
     std::unique_ptr<engine::FakeKvPolicy> fake_kv_policy() const override;
 
 private:

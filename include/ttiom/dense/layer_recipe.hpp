@@ -60,11 +60,9 @@ public:
     virtual void warm() {}
 };
 
-struct RecipeShape {             // what the shared Runtime and DeviceBackend size by, parsed once from the Device Pack
-    moe::MoeShape moe;           // layers, experts (the staging's router columns), k, dim (the MoE x width), inter
-    int vocab = 0;               // logits' columns
-    std::int64_t skip_tail = 0;  // ModelInfo::layer_skip_tail under Config::layer_skip; 0: no layer skip
-    int skip_source = -1;        // the layer after whose segment A a skipping chunk stops; −1: none
+struct RecipeShape {    // what the shared Runtime and DeviceBackend size by, parsed once from the Device Pack
+    moe::MoeShape moe;  // layers, experts (the staging's router columns), k, dim (the MoE x width), inter
+    int vocab = 0;      // logits' columns
 };
 
 // One per shape, the Runtime's; no Model field. The program's stages read the per-step fields.

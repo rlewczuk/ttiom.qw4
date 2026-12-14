@@ -220,8 +220,6 @@ dense::RecipeShape shape(const Qwen4Args& args) {
                 .swiglu_limit = 0.0f,  // none
                 .round_fp8 = false},
         .vocab = args.vocab_size,
-        .skip_tail = 0,
-        .skip_source = -1,
     };
 }
 

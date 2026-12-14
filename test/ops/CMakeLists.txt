@@ -35,26 +35,6 @@ target_link_libraries(test_ops_row_write
 
 ttiom_add_test(NAME dense_op_row_write_device COMMAND test_ops_row_write LABEL device TIMEOUT 450)
 
-add_executable(test_ops_sinkhorn
-        test_sinkhorn.cpp
-)
-
-target_include_directories(test_ops_sinkhorn
-    PRIVATE
-        ${PROJECT_SOURCE_DIR}/src
-)
-
-target_link_libraries(test_ops_sinkhorn
-    PRIVATE
-        ttiom_dense_test_support
-        ttiom_deepseek_testkit
-)
-
-# The deal of sinkhorn_partition on several grids, host only.
-ttiom_add_test(NAME dense_op_sinkhorn_host COMMAND test_ops_sinkhorn --test-case=partition* LABEL host)
-ttiom_add_test(NAME dense_op_sinkhorn_device COMMAND test_ops_sinkhorn --test-case-exclude=partition* LABEL device
-               TIMEOUT 450 NEEDS TTIOM_DATA_DIR)
-
 add_executable(test_ops_tile_row_write
         test_tile_row_write.cpp
 )
@@ -103,36 +83,6 @@ target_link_libraries(test_ops_hc_post
 # that a hang holds the device for minutes, not the long default's 1.5 hours.
 ttiom_add_test(NAME dense_op_hc_post_long COMMAND test_ops_hc_post LABEL long TIMEOUT 180 LOCKS device)
 
-add_executable(test_ops_hc_mixes
-        test_hc_mixes.cpp
-        hc_reference.cpp
-)
-
-target_include_directories(test_ops_hc_mixes
-    PRIVATE
-        ${PROJECT_SOURCE_DIR}/src
-)
-
-target_link_libraries(test_ops_hc_mixes
-    PRIVATE
-        ttiom_dense_test_support
-        ttiom_deepseek_testkit
-)
-
-# The K partition and the reducer order on several grids, host only.
-ttiom_add_test(NAME dense_op_hc_mixes_host COMMAND test_ops_hc_mixes --test-case=partition* LABEL host)
-# Row independence (docs/architecture.md § 8.2.7 row 4): golden s2 rows of layers 0-1 copied into every row.
-# 0.9 s in the Quickcheck with a warm kernel cache (load 15.5 -> 2.0, io 1.1 -> 4.5); writes 0.2 MiB, tt-metal's logs
-# 0.1 MiB.
-ttiom_add_test(NAME dense_op_hc_mixes_rows COMMAND test_ops_hc_mixes --test-case=rows*
-               LABEL device TIMEOUT 120 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
-# The device cases, opt-in: golden s2 and the Device Pack's layer 1 (TTIOM_MODEL_DIR); the largest upload is
-# R = 8,192's 671 MB (three launches, with an fp64 host reference of its rows). 8.2 s with a warm kernel cache (load
-# 10.3, io 6.1); writes 0.1 MiB, tt-metal's logs 0.6 MiB and its kernel cache (a cold compile adds its build).
-#   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^dense_op_hc_mixes_long$'
-ttiom_add_test(NAME dense_op_hc_mixes_long COMMAND test_ops_hc_mixes --test-case=device*
-               LABEL long TIMEOUT 180 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
-
 add_executable(test_ops_hc_pre
         test_hc_pre.cpp
         hc_reference.cpp
@@ -154,24 +104,6 @@ target_link_libraries(test_ops_hc_pre
 # minutes, not the long default's 1.5 hours. The mock: case (a compile check without the device) is left out.
 ttiom_add_test(NAME dense_op_hc_pre_long COMMAND test_ops_hc_pre --test-case-exclude=mock*
                LABEL long TIMEOUT 180 LOCKS device)
-
-add_executable(test_ops_index_candidates
-        test_index_candidates.cpp
-)
-
-target_include_directories(test_ops_index_candidates
-    PRIVATE
-        ${PROJECT_SOURCE_DIR}/src
-)
-
-target_link_libraries(test_ops_index_candidates
-    PRIVATE
-        ttiom_deepseek_test_support
-)
-
-# The mock: case (a compile check without the device) is left out.
-ttiom_add_test(NAME dense_op_index_candidates_device COMMAND test_ops_index_candidates --test-case-exclude=mock*
-               LABEL device TIMEOUT 450)
 
 add_executable(test_ops_block_norm
         test_block_norm.cpp
@@ -198,31 +130,6 @@ ttiom_add_test(NAME dense_op_block_norm_device COMMAND test_ops_block_norm --tes
 # (three launches). The mock: case and the default group: case are left out.
 #   scripts/device-run --device --ram --timeout 450 -- ctest --test-dir build -R '^dense_op_block_norm_long$'
 ttiom_add_test(NAME dense_op_block_norm_long COMMAND test_ops_block_norm --test-case-exclude=partition*,mock*,group:*
-               LABEL long TIMEOUT 180 LOCKS device)
-
-add_executable(test_ops_index_list
-        test_index_list.cpp
-)
-
-target_include_directories(test_ops_index_list
-    PRIVATE
-        ${PROJECT_SOURCE_DIR}/src
-        ${PROJECT_SOURCE_DIR}/test/support/deepseek
-)
-
-target_link_libraries(test_ops_index_list
-    PRIVATE
-        ttiom_dense_test_support
-)
-
-# The deal and the chunk bounds on several grids, host only.
-ttiom_add_test(NAME dense_op_index_list_host COMMAND test_ops_index_list --test-case=partition* LABEL host)
-# The device cases, opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time). The mock: case is
-# left out. 1.7 s with a warm kernel cache, 3.8 s with the op's kernels compiled (load 0.5, io 0.3); writes 0.1 MiB,
-# tt-metal's logs 0.2 MiB and its kernel cache on a cold compile. TIMEOUT 180 so that a hang holds the device for
-# minutes, not the long default's 1.5 hours.
-#   scripts/device-run --device --ram --timeout 450 -- ctest --test-dir build -R '^dense_op_index_list_long$'
-ttiom_add_test(NAME dense_op_index_list_long COMMAND test_ops_index_list --test-case-exclude=partition*,mock*
                LABEL long TIMEOUT 180 LOCKS device)
 
 # mxfp4_matmul (004-IQUANTS/OP-MXFP4-MATMUL): the host decode against the fixture oracle (test/ops/mxfp4_fixture.py),

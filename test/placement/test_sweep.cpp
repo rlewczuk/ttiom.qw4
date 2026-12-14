@@ -536,7 +536,7 @@ TEST_SUITE("sweep") {
     }
 
     TEST_CASE("a layer-skip chunk's step of records 0 .. S − 1 groups as one step and replays") {
-        // prefill.layer_skip: the first chunk's records stop at the skip source; the trace format is unchanged.
+        // The first chunk's records stop at an earlier layer; the trace format is unchanged.
         constexpr std::uint16_t S = 20;
         const fs::path path = scratch_dir() / "sweep-layer-skip.trace";
         Config c;

@@ -88,7 +88,7 @@ ConfigOptions options(bool fake = false) {
     o.model_dir_env = "/env/model";
     o.memory_limits = limits160();
     o.hardware_rows = &no_rows;
-    o.model = &ttiom::engine::model_by_id("deepseek");  // model_dir is a placeholder: no manifest to read
+    o.model = &ttiom::engine::model_by_id("qwen4");  // model_dir is a placeholder: no manifest to read
     return o;
 }
 
@@ -104,9 +104,9 @@ std::vector<HardwareRow> test_rows() {
                 {.cores = cores,
                  .cap_mib = gib * 1024,
                  .name = name,
-                 .form = gib == 160 ? "iq2_xs" : "mxfp4",
+                 .form = gib == 160 ? "bfp8_b" : "mxfp4",
                  .forms = {
-                     {.form = "iq2_xs",
+                     {.form = "bfp8_b",
                       .values = {{"placement.tiered.swap_io_budget", mark}, {"prefill.chunk_tokens", 4096}}},
                      {.form = "mxfp4",
                       .values = {{"placement.tiered.swap_io_budget", mark + 1}, {"prefill.sweep_tokens", 8192}}}}});
@@ -226,7 +226,8 @@ const std::set<std::string> engine_keys = {
     "prefill.shared_chunk_tokens",
     "prefill.stream_slots",
     "prefill.sweep_tokens",
-    "prefill.layer_skip",
+    "qwen4.kv_format",
+    "qwen4.fp32",
     "threads.step_cpu",
     "threads.aux_cpus",
     "host.cpus",
@@ -348,9 +349,7 @@ public:
     }
     std::unique_ptr<ttiom::engram::HashPolicy> engram_policy(const ttiom::ModelDir&) const override { never(); }
     std::unique_ptr<ttiom::engine::KvPolicy> kv_policy(const Config&) const override { never(); }
-    std::unique_ptr<ttiom::engine::KvReachRule> reach_rule(const Config&, std::int32_t, std::int64_t) const override {
-        never();
-    }
+    std::unique_ptr<ttiom::engine::KvReachRule> reach_rule(const Config&, std::int32_t) const override { never(); }
     std::unique_ptr<ttiom::engine::FakeKvPolicy> fake_kv_policy() const override { never(); }
 
 private:
@@ -456,8 +455,6 @@ TEST_SUITE("config") {
         CHECK(c.get_int("device.trace_region_mib") == 160);
         CHECK(c.get_int("prefill.chunk_tokens") == 2048);
         CHECK(c.get_int("prefill.shared_chunk_tokens") == 2048);
-        CHECK_FALSE(c.get_bool("prefill.layer_skip"));
-        CHECK(with_sets({"prefill.layer_skip=true"}).get_bool("prefill.layer_skip"));
         CHECK(c.get_int("cache.reserve_mib") == 600);
         CHECK(c.get_int("cache.write_kib") == 256);
         CHECK(c.get_int("engram.batch_readers") == 16);
@@ -487,19 +484,19 @@ TEST_SUITE("config") {
         CHECK(event_of(f)["config"]["fake.markup_logit"].is_null());
     }
 
-    TEST_CASE("host.form: iq2_xs by default (source default), mxfp4 by --set or file") {
+    TEST_CASE("host.form: mxfp4 by default (source default), bfp8_b by --set or file") {
         const Config d = with_sets({});
-        CHECK(d.get_string("host.form") == "iq2_xs");
+        CHECK(d.get_string("host.form") == "mxfp4");
         const json e = event_of(d);
-        CHECK(e["config"]["host.form"] == "iq2_xs");
+        CHECK(e["config"]["host.form"] == "mxfp4");
         CHECK(e["source"]["host.form"] == "default");
+        CHECK(with_sets({"host.form=bfp8_b"}).get_string("host.form") == "bfp8_b");
         CHECK(with_sets({"host.form=mxfp4"}).get_string("host.form") == "mxfp4");
-        CHECK(with_sets({"host.form=iq2_xs"}).get_string("host.form") == "iq2_xs");
         TempDir dir;
         Config f(options());
-        f.load_file(dir.write("c.json", R"({"host": {"form": "mxfp4"}})"));
+        f.load_file(dir.write("c.json", R"({"host": {"form": "bfp8_b"}})"));
         f.finish();
-        CHECK(f.get_string("host.form") == "mxfp4");
+        CHECK(f.get_string("host.form") == "bfp8_b");
         CHECK(event_of(f)["source"]["host.form"] == "file");
     }
 
@@ -660,7 +657,7 @@ TEST_SUITE("config") {
             "context_length");
         check_names(set_error("reproducible=3"), "reproducible");
         check_names(set_error("context_length=\"x\""), "context_length");
-        check_names(set_error("context_length=131073"), "context_length");
+        check_names(set_error("context_length=1048577"), "context_length");
         check_names(set_error("context_length=0"), "context_length");
         check_names(set_error("context_length=100.0"), "context_length");
         check_names(set_error("step_timeout_ms=999"), "step_timeout_ms");
@@ -755,13 +752,13 @@ TEST_SUITE("config") {
              "moe.skip.threshold=0.05",
              "moe.skip.layer_thresholds=3:0.1,39:0",
              "moe.skip.mass_budget=1",
-             "moe.skip.min_keep=6",
-             "moe.skip.substitute_top=384"});
+             "moe.skip.min_keep=8",
+             "moe.skip.substitute_top=256"});
         CHECK(c.get_string("moe.skip.candidates") == "cold");
         CHECK(c.get_number("moe.skip.threshold") == 0.05);
         CHECK(c.get_number("moe.skip.mass_budget") == 1.0);
-        CHECK(c.get_int("moe.skip.min_keep") == 6);
-        CHECK(c.get_int("moe.skip.substitute_top") == 384);
+        CHECK(c.get_int("moe.skip.min_keep") == 8);
+        CHECK(c.get_int("moe.skip.substitute_top") == 256);
         CHECK(
             ttiom::engine::parse_layer_thresholds(c.get_string("moe.skip.layer_thresholds"), 40) ==
             std::vector<std::pair<int, double>>{{3, 0.1}, {39, 0.0}});
@@ -783,9 +780,9 @@ TEST_SUITE("config") {
               "moe.skip.layer_thresholds=-1:0.1",
               "moe.skip.layer_thresholds=5",
               "moe.skip.min_keep=0",
-              "moe.skip.min_keep=7",
-              "moe.skip.substitute_top=6",
-              "moe.skip.substitute_top=385",
+              "moe.skip.min_keep=9",
+              "moe.skip.substitute_top=8",
+              "moe.skip.substitute_top=257",
               "moe.skip.renormalize=1"}) {
             CAPTURE(bad);
             const std::string set = bad;
@@ -817,11 +814,11 @@ TEST_SUITE("config") {
         refused(2, 12, "40:0.1", "moe.skip.layer_thresholds", "L 0..39");
     }
 
-    TEST_CASE("moe.skip.*: DeepSeek's bounds keep their texts") {
-        CHECK(std::string(set_error("moe.skip.min_keep=7").what()) == "moe.skip.min_keep: out of range 1..6");
+    TEST_CASE("moe.skip.*: Qwen4's bounds keep their texts") {
+        CHECK(std::string(set_error("moe.skip.min_keep=9").what()) == "moe.skip.min_keep: out of range 1..8");
         CHECK(
-            std::string(set_error("moe.skip.substitute_top=6").what()) ==
-            "moe.skip.substitute_top: out of range 7..384");
+            std::string(set_error("moe.skip.substitute_top=8").what()) ==
+            "moe.skip.substitute_top: out of range 9..256");
         CHECK(
             std::string(set_error("moe.skip.layer_thresholds=40:0.1").what()) ==
             "moe.skip.layer_thresholds: item \"40:0.1\": the layer is out of range (\"L:v,L:v\", L 0..39, v 0..1)");
@@ -851,11 +848,6 @@ TEST_SUITE("config") {
         CHECK_FALSE(reproducible_tier_inactive(d));
     }
 
-    TEST_CASE("prefill.layer_skip reaches the dense config") {
-        CHECK_FALSE(ttiom::engine::device_params(with_sets({"model_dir=/m"})).dense.layer_skip);
-        CHECK(ttiom::engine::device_params(with_sets({"model_dir=/m", "prefill.layer_skip=true"})).dense.layer_skip);
-    }
-
     TEST_CASE("model_keys reach the dense config: the run's Model's own keys only") {
         const TempDir dir;
         dir.write("manifest.json", R"({"model": "Qwen4-35B-A3B"})");
@@ -872,12 +864,6 @@ TEST_SUITE("config") {
         };
         CHECK(qwen_keys({}).at("qwen4.kv_format") == "bfp8_b");
         CHECK(qwen_keys({"qwen4.kv_format=bf16"}).at("qwen4.kv_format") == "bf16");
-
-        const auto deepseek = ttiom::engine::device_params(with_sets({"model_dir=/m"})).dense.model_keys;
-        for (const auto& [key, value] : deepseek) {
-            CHECK_FALSE(key.starts_with("qwen4."));
-        }
-        CHECK(deepseek.at("prefill.layer_skip") == "false");  // DeepSeek's own key, as its JSON text
         CHECK(ttiom::engine::device_params(other_with_sets({"model_dir=/m"})).dense.model_keys.empty());
     }
 
@@ -1165,32 +1151,27 @@ TEST_SUITE("config") {
         check_names(error_of([&] { (void)qwen({"context_length=1048577"}); }), "context_length");
         CHECK(qwen({"host.form=bfp8_b"}).get_string("host.form") == "bfp8_b");
         check_names(error_of([&] { (void)qwen({"host.form=iq2_xs"}); }), "host.form");
-        const ConfigError owned = error_of([&] { (void)qwen({"prefill.layer_skip=true"}); });
-        check_names(owned, "prefill.layer_skip");
-        CHECK(std::string(owned.what()) == "prefill.layer_skip: a deepseek key; the Model Directory holds qwen4");
         CHECK(qwen({"moe.skip.substitute_top=256"}).get_int("moe.skip.substitute_top") == 256);
         check_names(error_of([&] { (void)qwen({"moe.skip.substitute_top=257"}); }), "moe.skip.substitute_top");
-        // DeepSeek refuses the new form.
-        check_names(set_error("host.form=bfp8_b"), "host.form");
     }
 
-    TEST_CASE("another Model: its key owners, ranges and Host Forms; DeepSeek's keys left out of its event") {
+    TEST_CASE("another Model: its key owners, ranges and Host Forms; Qwen4's keys left out of its event") {
         const Config d = other_with_sets({});
         CHECK(d.model().id() == "other");
         CHECK(d.get_string("host.form") == "mxfp4");  // the Model's first form
         CHECK(d.source("host.form") == Source::default_value);
         CHECK(d.get_int("context_length") == 4096);  // min(131,072, max_context)
         const json e = event_of(d);
-        CHECK_FALSE(e["config"].contains("prefill.layer_skip"));
-        CHECK_FALSE(e["source"].contains("prefill.layer_skip"));
+        CHECK_FALSE(e["config"].contains("qwen4.kv_format"));
+        CHECK_FALSE(e["source"].contains("qwen4.kv_format"));
         CHECK(e["hardware"] == json{{"cores", 16}, {"cap", 163840}, {"model", "other"}, {"row", nullptr}});
-        CHECK(event_of(with_sets({}))["config"].contains("prefill.layer_skip"));
+        CHECK(event_of(with_sets({}))["config"].contains("qwen4.kv_format"));
 
-        const ConfigError owned = error_of([] { (void)other_with_sets({"prefill.layer_skip=true"}); });
-        check_names(owned, "prefill.layer_skip");
-        CHECK(std::string(owned.what()) == "prefill.layer_skip: a deepseek key; the Model Directory holds other");
-        const ConfigError fake_owned = error_of([] { (void)other_with_sets({"prefill.layer_skip=false"}, true); });
-        CHECK(std::string(fake_owned.what()) == "prefill.layer_skip: a deepseek key; fake.model is other");
+        const ConfigError owned = error_of([] { (void)other_with_sets({"qwen4.kv_format=bf16"}); });
+        check_names(owned, "qwen4.kv_format");
+        CHECK(std::string(owned.what()) == "qwen4.kv_format: a qwen4 key; the Model Directory holds other");
+        const ConfigError fake_owned = error_of([] { (void)other_with_sets({"qwen4.kv_format=bf16"}, true); });
+        CHECK(std::string(fake_owned.what()) == "qwen4.kv_format: a qwen4 key; fake.model is other");
 
         check_names(error_of([] { (void)other_with_sets({"context_length=4097"}); }), "context_length");
         CHECK(other_with_sets({"context_length=4096"}).get_int("context_length") == 4096);
@@ -1199,11 +1180,12 @@ TEST_SUITE("config") {
         const ConfigError above = error_of([] { (void)other_with_sets({"prefill.shared_chunk_tokens=576"}); });
         CHECK(std::string(above.what()) == "prefill.shared_chunk_tokens: must be a multiple of 512 above 512");
         CHECK(other_with_sets({"prefill.chunk_tokens=448"}).get_int("prefill.chunk_tokens") == 448);
-        const ConfigError form = error_of([] { (void)other_with_sets({"host.form=iq2_xs"}); });
-        CHECK(std::string(form.what()) == "host.form: iq2_xs is not a Host Form of other");
+        const ConfigError form = error_of([] { (void)other_with_sets({"host.form=bfp8_b"}); });
+        CHECK(std::string(form.what()) == "host.form: bfp8_b is not a Host Form of other");
     }
 
-    TEST_CASE("qwen4.kv_format: Qwen's key; bfp8_b by default or bf16; an error under DeepSeek; in Qwen's event only") {
+    TEST_CASE(
+        "qwen4.kv_format: Qwen's key; bfp8_b by default or bf16; an error under another Model; in Qwen's event only") {
         const TempDir dir;
         dir.write("manifest.json", R"({"model": "Qwen4-35B-A3B"})");
         const auto qwen = [&](std::initializer_list<const char*> sets) {
@@ -1248,19 +1230,19 @@ TEST_SUITE("config") {
             CHECK(be["source"]["qwen4.kv_format"] == "set");
         }
 
-        // DeepSeek: the owner check's texts, a ConfigError (bad_config, exit 2); left out of its event.
-        const ConfigError dir_owned = set_error("qwen4.kv_format=bf16");
+        // Another Model: the owner check's texts, a ConfigError (bad_config, exit 2); left out of its event.
+        const ConfigError dir_owned = error_of([] { (void)other_with_sets({"qwen4.kv_format=bf16"}); });
         check_names(dir_owned, "qwen4.kv_format");
-        CHECK(std::string(dir_owned.what()) == "qwen4.kv_format: a qwen4 key; the Model Directory holds deepseek");
-        const ConfigError fake_owned = set_error("qwen4.kv_format=bf16", true);
-        CHECK(std::string(fake_owned.what()) == "qwen4.kv_format: a qwen4 key; fake.model is deepseek");
-        const json e = event_of(with_sets({}));
+        CHECK(std::string(dir_owned.what()) == "qwen4.kv_format: a qwen4 key; the Model Directory holds other");
+        const ConfigError fake_owned = error_of([] { (void)other_with_sets({"qwen4.kv_format=bf16"}, true); });
+        CHECK(std::string(fake_owned.what()) == "qwen4.kv_format: a qwen4 key; fake.model is other");
+        const json e = event_of(other_with_sets({}));
         CHECK_FALSE(e["config"].contains("qwen4.kv_format"));
         CHECK_FALSE(e["source"].contains("qwen4.kv_format"));
     }
 
-    TEST_CASE("DeepSeek's range errors keep their texts") {
-        CHECK(std::string(set_error("context_length=131073").what()) == "context_length: out of range 1..131072");
+    TEST_CASE("Qwen4's range errors keep their texts") {
+        CHECK(std::string(set_error("context_length=1048577").what()) == "context_length: out of range 1..1048576");
         CHECK(
             std::string(set_error("prefill.chunk_tokens=48").what()) ==
             "prefill.chunk_tokens: must be a multiple of 32");
@@ -1297,27 +1279,27 @@ TEST_SUITE("config") {
         check_manifest_error("\"model\"");
         dir.write("manifest.json", R"({"model": "Llama-9"})");
         check_manifest_error("Llama-9");
-        dir.write("manifest.json", R"({"model": "DeepSeek-V4.1-Flash-1017", "files": {}})");
+        dir.write("manifest.json", R"({"model": "Qwen4-35B-A3B", "files": {}})");
         const Config c = finish_in();
-        CHECK(c.model().id() == "deepseek");
-        CHECK(event_of(c)["hardware"]["model"] == "deepseek");
+        CHECK(c.model().id() == "qwen4");
+        CHECK(event_of(c)["hardware"]["model"] == "qwen4");
     }
 
-    TEST_CASE("fake.model: deepseek by default, a Model id, read only under --fake-backend") {
+    TEST_CASE("fake.model: qwen4 by default, a Model id, read only under --fake-backend") {
         ConfigOptions o = options(true);
         o.model = nullptr;  // from fake.model
         Config d(o);
         d.finish();
-        CHECK(d.get_string("fake.model") == "deepseek");
+        CHECK(d.get_string("fake.model") == "qwen4");
         CHECK(d.source("fake.model") == Source::default_value);
-        CHECK(d.model().id() == "deepseek");
-        CHECK(event_of(d)["hardware"]["model"] == "deepseek");
+        CHECK(d.model().id() == "qwen4");
+        CHECK(event_of(d)["hardware"]["model"] == "qwen4");
         Config bad(o);
         bad.apply_set("fake.model=llama");
         const ConfigError e = error_of([&] { bad.finish(); });
         check_names(e, "fake.model");
         CHECK(std::string(e.what()).find("llama") != std::string::npos);
-        check_names(set_error("fake.model=deepseek"), "fake.model");  // only with --fake-backend
+        check_names(set_error("fake.model=qwen4"), "fake.model");  // only with --fake-backend
     }
 
     TEST_CASE("Reproducible Mode forces placement.profile.shipped_only") {
@@ -1413,19 +1395,19 @@ TEST_SUITE("config") {
                 c.finish();
                 return c;
             };
-        // 16 cores, "auto" at RLIMIT_MEMLOCK 160 GiB: the top row, iq2_xs.
+        // 16 cores, "auto" at RLIMIT_MEMLOCK 160 GiB: the top row, bfp8_b.
         const Config top = config(smt16(), {});
-        CHECK(top.get_string("host.form") == "iq2_xs");
+        CHECK(top.get_string("host.form") == "bfp8_b");
         CHECK(top.source("host.form") == Source::hardware);
         CHECK(top.get_int("placement.tiered.swap_io_budget") == 16160);
         CHECK(top.placement().tiered.swap_io_budget == 16160);
         CHECK(top.source("placement.tiered.swap_io_budget") == Source::hardware);
         CHECK(top.get_int("prefill.chunk_tokens") == 4096);
         CHECK(top.get_int("cache.reserve_mib") == 600);                      // the reserve still follows the chunk
-        CHECK(top.source("prefill.sweep_tokens") == Source::default_value);  // not iq2_xs's key
+        CHECK(top.source("prefill.sweep_tokens") == Source::default_value);  // not bfp8_b's key
         const json e = event_of(top);
         CHECK(e["source"]["host.form"] == "hardware");
-        CHECK(e["hardware"] == json{{"cores", 16}, {"cap", 163840}, {"model", "deepseek"}, {"row", "16c-160"}});
+        CHECK(e["hardware"] == json{{"cores", 16}, {"cap", 163840}, {"model", "qwen4"}, {"row", "16c-160"}});
 
         // 8 cores at a set 64 GiB cap: that row's form, mxfp4, and its values.
         const Config small = config(smt8(), {"memory.cap_mib=65536"});
@@ -1434,11 +1416,10 @@ TEST_SUITE("config") {
         CHECK(small.value("prefill.sweep_tokens") == 8192);
         CHECK(small.source("prefill.sweep_tokens") == Source::hardware);
         CHECK(small.get_int("prefill.chunk_tokens") == 2048);
-        CHECK(
-            event_of(small)["hardware"] == json{{"cores", 8}, {"cap", 65536}, {"model", "deepseek"}, {"row", "8c-64"}});
+        CHECK(event_of(small)["hardware"] == json{{"cores", 8}, {"cap", 65536}, {"model", "qwen4"}, {"row", "8c-64"}});
 
         // A Host Form set by the user picks that form's values in the row.
-        const Config user_form = config(smt8(), {"memory.cap_mib=65536", "host.form=iq2_xs"});
+        const Config user_form = config(smt8(), {"memory.cap_mib=65536", "host.form=bfp8_b"});
         CHECK(user_form.source("host.form") == Source::set);
         CHECK(user_form.get_int("placement.tiered.swap_io_budget") == 8064);
         CHECK(user_form.get_int("prefill.chunk_tokens") == 4096);
@@ -1524,7 +1505,7 @@ TEST_SUITE("config") {
         c.finish();
         CHECK(
             event_of(c)["hardware"] ==
-            json{{"cores", 8}, {"cap", 17592186044415ULL}, {"model", "deepseek"}, {"row", "8c-160"}});
+            json{{"cores", 8}, {"cap", 17592186044415ULL}, {"model", "qwen4"}, {"row", "8c-160"}});
     }
 
     TEST_CASE("the measured table: rows of 8 and 16 cores at 128 GiB and the top cap; each form's values") {
@@ -1558,49 +1539,36 @@ TEST_SUITE("config") {
             }
             CHECK(row_of(config(t, {("memory.cap_mib=" + std::to_string(cap)).c_str()})) == row);
         }
-        // "auto" at RLIMIT_MEMLOCK 160 GiB: the top rows.
+        // "auto" at RLIMIT_MEMLOCK 160 GiB: the top rows (MXFP4, chunk 2,048, sweep "auto").
         const Config top16 = config(smt16(), {});
         CHECK(row_of(top16) == "16c-top");
         CHECK(event_of(top16)["hardware"]["cap"] == 163840);
         CHECK(top16.get_string("host.form") == "mxfp4");
         CHECK(top16.source("host.form") == Source::hardware);
         CHECK(top16.get_int("prefill.chunk_tokens") == 2048);
-        CHECK(top16.value("prefill.sweep_tokens") == 8192);
-        CHECK_FALSE(top16.get_bool("prefill.layer_skip"));
-        CHECK(top16.source("prefill.layer_skip") == Source::hardware);
+        CHECK(top16.value("prefill.sweep_tokens") == "auto");
         CHECK(top16.placement().policy == "tiered");
         CHECK(top16.source("placement.policy") == Source::default_value);
-        CHECK(top16.get_int("placement.tiered.swap_io_budget") == 4194304);
-        // IQ2_XS at the top cap: no sweep, layer-skip on; chunk 4,096 at 16 cores, 2,048 at 8.
-        const Config iq16 = config(smt16(), {"host.form=iq2_xs"});
-        CHECK(iq16.get_int("prefill.chunk_tokens") == 4096);
-        CHECK(iq16.value("prefill.sweep_tokens") == 4096);
-        CHECK(iq16.get_bool("prefill.layer_skip"));
+        const Config bfp8 = config(smt16(), {"host.form=bfp8_b"});
+        CHECK(bfp8.get_int("prefill.chunk_tokens") == 2048);
+        CHECK(bfp8.value("prefill.sweep_tokens") == "auto");
         const Config top8 = config(smt8(), {});
         CHECK(row_of(top8) == "8c-top");
-        CHECK(top8.get_string("host.form") == "iq2_xs");
+        CHECK(top8.get_string("host.form") == "mxfp4");
         CHECK(top8.source("host.form") == Source::hardware);
         CHECK(top8.get_int("prefill.chunk_tokens") == 2048);
-        CHECK(top8.value("prefill.sweep_tokens") == 2048);
-        CHECK(top8.get_bool("prefill.layer_skip"));
-        // Below the top: MXFP4 with the 8,192-row sweep in every row, IQ2_XS the same when set.
+        CHECK(top8.value("prefill.sweep_tokens") == "auto");
         for (const char* cap : {"memory.cap_mib=65536", "memory.cap_mib=131072"}) {
             for (const CpuTopology& t : {smt8(), smt16()}) {
                 const Config m = config(t, {cap});
                 CHECK(m.get_string("host.form") == "mxfp4");
-                CHECK(m.value("prefill.sweep_tokens") == 8192);
-                const Config i = config(t, {cap, "host.form=iq2_xs"});
-                CHECK(i.get_int("prefill.chunk_tokens") == 2048);
-                CHECK(i.value("prefill.sweep_tokens") == 8192);
-                CHECK_FALSE(i.get_bool("prefill.layer_skip"));
+                CHECK(m.value("prefill.sweep_tokens") == "auto");
+                const Config b = config(t, {cap, "host.form=bfp8_b"});
+                CHECK(b.get_int("prefill.chunk_tokens") == 2048);
+                CHECK(b.value("prefill.sweep_tokens") == "auto");
             }
         }
-        // The file, --set and Reproducible Mode win; a user chunk the table's sweep does not divide gets the chunk.
-        CHECK(config(smt16(), {"prefill.sweep_tokens=auto"}).value("prefill.sweep_tokens") == "auto");
-        const Config chunk = config(smt16(), {"prefill.chunk_tokens=3072"});
-        CHECK(chunk.value("prefill.sweep_tokens") == 3072);
-        const Config repro = config(smt16(), {"reproducible=true", "sessions=32"});
-        CHECK(repro.value("prefill.sweep_tokens") == 2048);
+        CHECK(config(smt16(), {"prefill.sweep_tokens=8192"}).value("prefill.sweep_tokens") == 8192);
     }
 
     TEST_CASE("hardware defaults: no row without a table; the key still in the config event") {
@@ -1610,7 +1578,7 @@ TEST_SUITE("config") {
         Config c(o);
         c.apply_set("memory.cap_mib=131072");
         c.finish();
-        CHECK(event_of(c)["hardware"] == json{{"cores", 16}, {"cap", 131072}, {"model", "deepseek"}, {"row", nullptr}});
+        CHECK(event_of(c)["hardware"] == json{{"cores", 16}, {"cap", 131072}, {"model", "qwen4"}, {"row", nullptr}});
         CHECK(c.source("host.form") == Source::default_value);
         o.memory_limits = MemoryLimits{.rlimit_memlock_soft = 200 * kGiB, .mem_available = 72 * kGiB};
         Config low(o);

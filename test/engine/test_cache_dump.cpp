@@ -52,7 +52,7 @@ using Ids = std::vector<std::int32_t>;
 
 namespace {
 
-const ByteCodec byte_codec{ttiom::test::engine::deepseek_fake()};
+const ByteCodec byte_codec{ttiom::test::engine::qwen4_fake()};
 const system_clock::time_point fixed = sys_days{2026y / 11 / 28} + 16h + 59min + 49s + 123ms;
 constexpr std::string_view stamp = "20261128T165949.123Z";
 
@@ -237,13 +237,13 @@ TEST_SUITE("cache_dump") {
         // "ab\ncd" with marks at 4 (mid-line), 0, past the end, and two ties at 3 (a line start).
         const Ids text = ids_of("ab\ncd");
         Ids with_special = text;
-        with_special.insert(with_special.begin() + 1, *byte_codec.special("<｜User｜>"));
+        with_special.insert(with_special.begin() + 1, *byte_codec.special("<|im_start|>"));
         const Written w = write_one(
             tmp.path("d"),
             {text, {{4, "mid"}, {0, "system m=0"}, {9, "end"}, {3, "t1"}, {3, "t2"}}},
             {with_special, {{2, "break"}}});
         CHECK(w.old_text == "⟦system m=0 @0⟧\nab\n⟦t1 @3⟧\n⟦t2 @3⟧\nc\n⟦mid @4⟧\nd\n⟦end @9⟧\n");
-        CHECK(w.new_text == "a<｜User｜>\n⟦break @2⟧\nb\ncd\n");
+        CHECK(w.new_text == "a<|im_start|>\n⟦break @2⟧\nb\ncd\n");
         check_applies(w);
     }
 

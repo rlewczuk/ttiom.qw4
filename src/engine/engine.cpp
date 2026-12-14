@@ -1089,7 +1089,6 @@ void Running::final(
             json body{
                 {"prompt_tokens", prompt_tokens},
                 {"completion_tokens", completion_tokens},
-                {"prefill_skipped_rows", prefill_skipped_rows},
                 {"prefill_tok_s", per_second(prompt_tokens - cached_tokens.value_or(0), timings.prefill_ms)},
                 {"decode_tok_s", per_second(completion_tokens, timings.decode_ms)},
                 {"hot_share", hot_share}};
@@ -1313,9 +1312,6 @@ int serve(
         .always_shared = s.reproducible && s.sessions > 1,
         .sweep = info.sweep_tokens,
     });
-    // prefill.layer_skip's tail, 0 with the key off: a chunk before it skips the source's FFN and the layers after
-    // (docs/architecture.md § 3.1).
-    const std::int64_t tail = info.layer_skip_tail;
     std::uint64_t steps = 0, admissions = 0;
     bool ended_on_backend = false;  // a request that reached the backend ended since the last save
 
@@ -1516,17 +1512,10 @@ int serve(
             const auto& f = feed.second;
             who.push_back(a);
             phases.push_back(Phase::prefill);
-            const std::int64_t from = full_from(f.left, choice.rows, info.chunk_tokens, tail);
             call(
-                [&] {
-                    backend.prefill(
-                        a->r->session,
-                        f.ids.first(static_cast<std::size_t>(choice.rows)),
-                        static_cast<std::size_t>(from));
-                },
+                [&] { backend.prefill(a->r->session, f.ids.first(static_cast<std::size_t>(choice.rows))); },
                 who,
                 phases);
-            a->r->prefill_skipped_rows += from;
         } else {
             std::vector<Part> parts;
             for (const std::size_t i : choice.parts) {

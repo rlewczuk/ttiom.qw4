@@ -2,7 +2,7 @@
 
 // The Backend's KV I/O seam (006-CACHE/KV-IO/KV-SEAM): the defaults of a Backend without KV I/O, FakeBackend's KV
 // I/O and TimedBackend's forwarding. Expected sizes come from the Spec's arithmetic (006-CACHE/KV-IO spec § Byte
-// layout), not from the code; format 1's sizes are tested in test/models/deepseek/test_kv_policy.cpp.
+// layout), not from the code; format 2/3's sizes are tested in test/models/qwen4/test_kv_policy.cpp.
 
 #include <doctest/doctest.h>
 
@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "support/byte_codec.hpp"
-#include "models/deepseek/kv_policy.hpp"
+#include "models/qwen4/fake_kv.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
@@ -35,7 +35,7 @@ using ttiom::engine::FakeBackend;
 using ttiom::engine::Part;
 using ttiom::engine::PartKind;
 using ttiom::engine::SampleRow;
-using ttiom::models::deepseek::FakeFormat1Policy;
+using ttiom::models::qwen4::FakeQwenPolicy;
 using Bytes = std::vector<std::byte>;
 
 namespace {
@@ -50,7 +50,7 @@ public:
     void reset(std::int32_t) override {}
     std::int64_t position(std::int32_t) const override { return 7; }
     using Backend::prefill;
-    void prefill(std::int32_t, std::span<const std::int32_t>, std::size_t) override {}
+    void prefill(std::int32_t, std::span<const std::int32_t>) override {}
     void end_prompt(std::int32_t, bool, std::int64_t) override {}
     using Backend::window;
     void window(std::span<const ttiom::engine::Part>) override {}
@@ -106,7 +106,7 @@ std::unique_ptr<FakeBackend> make_fake(const std::vector<std::string>& sets) {
     return std::make_unique<FakeBackend>(c, notices());
 }
 
-const std::size_t kVocab = static_cast<std::size_t>(ttiom::test::engine::deepseek_layout().vocab);
+const std::size_t kVocab = static_cast<std::size_t>(ttiom::test::engine::qwen4_layout().vocab);
 using Ids = std::vector<std::int32_t>;
 using Row = std::vector<float>;
 
@@ -158,7 +158,7 @@ Bytes read_point(ttiom::engine::Backend& b, std::int32_t s, std::int64_t R) {
 
 // ids [first, end) of `ids` as one prefill call of s.
 void feed(ttiom::engine::Backend& b, std::int32_t s, const Ids& ids, std::size_t first, std::size_t end) {
-    b.prefill(s, std::span(ids).subspan(first, end - first), 0);
+    b.prefill(s, std::span(ids).subspan(first, end - first));
 }
 
 // The rows [0, R) of s in 512-position ranges (the last one shorter), as ENGINE-SAVE stores them.
@@ -178,7 +178,7 @@ void write_blocks(
 }
 
 std::span<const std::int32_t> tail_at(const Ids& ids, std::int64_t R) {
-    const auto from = static_cast<std::size_t>(std::max<std::int64_t>(0, R - 3));
+    const auto from = static_cast<std::size_t>(std::max<std::int64_t>(0, R - 2));
     return std::span(ids).subspan(from, static_cast<std::size_t>(R) - from);
 }
 
@@ -243,16 +243,16 @@ TEST_SUITE("kv") {
                 "sessions=2", "fake.eos_after=-1", std::string("fake.kv_logits=") + (on ? "true" : "false")};
             const auto one = make_fake(sets);
             const auto two = make_fake(sets);
-            one->prefill(0, a, 0);
-            one->prefill(1, a, 0);
-            two->prefill(0, b, 0);
+            one->prefill(0, a);
+            one->prefill(1, a);
+            two->prefill(0, b);
             const Row ra = score(*one, 0, next);
             CHECK(same_bits(ra, score(*one, 1, next)));  // the same prompt in another Session
             const Row rb = score(*two, 0, next);
             CHECK(same_bits(ra, rb) == !on);
             if (!on) {  // off: today's (p, x, g) logits
                 Row expected(kVocab);
-                FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 0, -1, false, 201, 8, 0, expected);
+                FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 0, -1, false, 201, 8, 0, expected);
                 CHECK(same_bits(std::span(ra).subspan(kVocab), expected));
             }
         }
@@ -260,25 +260,16 @@ TEST_SUITE("kv") {
 
     TEST_CASE("KV: FakeBackend's layout") {
         const auto b = make_fake(kv_sets(1));
-        const auto* policy = dynamic_cast<const FakeFormat1Policy*>(b->kv_policy());
+        const auto* policy = dynamic_cast<const FakeQwenPolicy*>(b->kv_policy());
         REQUIRE(policy != nullptr);
-        const ttiom::models::deepseek::KvLayout& l = policy->layout();
-        CHECK(policy->format() == 1);
-        REQUIRE(l.sources.size() == 4);
-        const std::vector<std::pair<std::int32_t, std::int32_t>> sources{{2, 2}, {8, 2}, {14, 2}, {20, 1}};
-        for (std::size_t k = 0; k < 4; ++k) {
-            CHECK(l.sources[k].layer == sources[k].first);
-            CHECK(l.sources[k].ratio == sources[k].second);
-            CHECK(l.sources[k].kv_row_bytes == 16);
-            CHECK(l.sources[k].key_row_bytes == 16);
-        }
-        CHECK(l.ring_layers == 40);
-        CHECK(l.ring_positions == 127);
-        CHECK(l.ring_row_bytes == 16);
-        CHECK(l.state_bytes == 16);
+        CHECK(policy->format() == 2);
+        CHECK(policy->row_align() == 32);
+        CHECK(policy->rows_bytes(0, 32) == FakeQwenPolicy::kGroupBytes);
+        CHECK(policy->point_bytes(0) == FakeQwenPolicy::kPointCells * ttiom::engine::FakeKvPolicy::kCellBytes);
+        CHECK(policy->point_bytes(300) == FakeQwenPolicy::kPointCells * ttiom::engine::FakeKvPolicy::kCellBytes);
     }
 
-    TEST_CASE("KV: FakeBackend round trip at a call end and mid-call") {
+    TEST_CASE("KV: FakeBackend round trip at odd and even R") {
         const Ids prompt = ids_of(5000, 3);
         for (const std::int32_t sessions : {1, 4}) {
             for (const std::int64_t R : {4097, 4096, 3000}) {
@@ -286,12 +277,11 @@ TEST_SUITE("kv") {
                 const auto rr = static_cast<std::size_t>(R);
                 const auto b = make_fake(kv_sets(sessions));
                 feed(*b, 0, prompt, 0, 2048);
-                feed(*b, 0, prompt, 2048, 4097);
+                feed(*b, 0, prompt, 2048, rr);
                 const auto saved = blocks(*b, 0, R);
                 const Bytes point = read_point(*b, 0, R);
-                feed(*b, 0, prompt, 4097, 5000);
-                // At several sets the 903-row call moves the chunk ring's reach to 4,097; at one set 3,000 stays.
-                CHECK(b->point_reach(0) == (sessions == 1 ? 5000 - 2049 : 4097));
+                feed(*b, 0, prompt, rr, 5000);
+                CHECK(b->point_reach(0) == 5000);
                 const std::int32_t t = sessions == 1 ? 0 : 1;
                 if (sessions == 1) {
                     b->reset(0);
@@ -333,8 +323,8 @@ TEST_SUITE("kv") {
         const Ids prompt = ids_of(5000, 11);
         std::vector<std::string> sets = kv_sets(1);
         sets.emplace_back("fake.model=qwen4");
-        const auto two = [&](std::int64_t R) {
-            const auto from = static_cast<std::size_t>(std::max<std::int64_t>(0, R - 2));
+        const auto three = [&](std::int64_t R) {
+            const auto from = static_cast<std::size_t>(std::max<std::int64_t>(0, R - 3));
             return std::span(prompt).subspan(from, static_cast<std::size_t>(R) - from);
         };
         for (const std::int64_t R : {3001, 3000}) {
@@ -350,13 +340,13 @@ TEST_SUITE("kv") {
             feed(*b, 0, prompt, rr, 4000);
             CHECK(b->point_reach(0) == 4000);
             // In place only at the position; a point with Engram's 2 tail ids, not 3.
-            CHECK_THROWS_AS(b->restore(0, R, two(R), {}), std::invalid_argument);
-            CHECK_THROWS_AS(b->restore(0, 4000, tail_at(prompt, 4000), {}), std::invalid_argument);
+            CHECK_THROWS_AS(b->restore(0, R, tail_at(prompt, R), {}), std::invalid_argument);
+            CHECK_THROWS_AS(b->restore(0, 4000, three(4000), {}), std::invalid_argument);
             b->reset(0);
             feed(*b, 0, ids_of(100, 5), 0, 100);
             write_blocks(*b, 0, R, saved);
-            CHECK_THROWS_AS(b->restore(0, R, tail_at(prompt, R), point), std::invalid_argument);
-            b->restore(0, R, two(R), point);
+            CHECK_THROWS_AS(b->restore(0, R, three(R), point), std::invalid_argument);
+            b->restore(0, R, tail_at(prompt, R), point);
             CHECK(b->position(0) == R);
             CHECK(b->point_reach(0) == R);
             feed(*b, 0, prompt, rr, 5000);
@@ -375,7 +365,7 @@ TEST_SUITE("kv") {
             INFO("sessions " << sessions);
             const auto b = make_fake(kv_sets(sessions));
             feed(*b, 0, prompt, 0, 2048);
-            feed(*b, 0, prompt, 2048, 4097);
+            feed(*b, 0, prompt, 2048, 3000);
             b->restore(0, 3000, tail_at(prompt, 3000), {});
             CHECK(b->position(0) == 3000);
             REQUIRE(b->record().restore_log.size() == 1);
@@ -403,7 +393,7 @@ TEST_SUITE("kv") {
         feed(*b, 0, prompt, 0, 300);
         feed(*b, 1, prompt, 0, 600);
         CHECK(b->session_picks(1).routed_picks > 0);
-        b->restore(1, 300, tail_at(prompt, 300), {});
+        b->restore(1, 600, tail_at(prompt, 600), {});
         CHECK(b->session_picks(1).routed_picks == 0);
         std::int32_t out = 0;
         const SampleRow other{.session = 0, .sampling = {.temperature = 0}, .step = 0};
@@ -417,14 +407,17 @@ TEST_SUITE("kv") {
         const std::int64_t R = 4096;
         const auto b = make_fake(kv_sets(4));
         feed(*b, 0, prompt, 0, 2048);
-        feed(*b, 0, prompt, 2048, 4097);
+        feed(*b, 0, prompt, 2048, 4096);
         const auto saved = blocks(*b, 0, R);
         const Bytes point = read_point(*b, 0, R);
-        const Bytes other_r = read_point(*b, 0, 3000);
+        const auto earlier = make_fake(kv_sets(4));
+        feed(*earlier, 0, prompt, 0, 2048);
+        feed(*earlier, 0, prompt, 2048, 3000);
+        const Bytes other_r = read_point(*earlier, 0, 3000);
         const auto stranger = make_fake(kv_sets(4));
         const Ids other = ids_of(4097, 8);
         feed(*stranger, 0, other, 0, 2048);
-        feed(*stranger, 0, other, 2048, 4097);
+        feed(*stranger, 0, other, 2048, 4096);
         const Bytes other_prefix = read_point(*stranger, 0, R);
         const auto tail = tail_at(prompt, R);
         const std::int32_t t = 2;
@@ -469,46 +462,49 @@ TEST_SUITE("kv") {
         const Ids prompt = ids_of(4097, 9);
         const auto b = make_fake(kv_sets(2));
         feed(*b, 0, prompt, 0, 2048);
-        feed(*b, 0, prompt, 2048, 4097);  // own reach 4,096, the chunk ring's 2,048
+        feed(*b, 0, prompt, 2048, 4096);
         const Snapshot before = Snapshot::of(*b, 0);
-        CHECK(b->point_reach(0) == 2048);
+        CHECK(b->point_reach(0) == 4096);
         const ttiom::engine::KvPolicy& l = *b->kv_policy();
         const Bytes rows = read_rows(*b, 0, 0, 512);
         const Bytes point = read_point(*b, 0, 4096);
         const auto tail = tail_at(prompt, 4096);
         const auto refuse = [&](auto&& f) { CHECK_THROWS_AS(f(), std::invalid_argument); };
-        Bytes buf(l.rows_bytes(0, 4));
-        refuse([&] { b->read_rows(0, 1, 5, buf); });  // odd first
+        Bytes buf(l.rows_bytes(0, 32));
+        refuse([&] { b->read_rows(0, 1, 33, buf); });  // unaligned first
         refuse([&] {
             Bytes o(l.rows_bytes(0, 4098));
             b->read_rows(0, 0, 4098, o);
         });                                               // end > position
-        refuse([&] { b->read_rows(0, 0, 6, buf); });      // a buffer of another size
-        refuse([&] { b->read_rows(0, 4, 4, buf); });      // no rows
-        refuse([&] { b->read_rows(2, 0, 4, buf); });      // session out of range
-        refuse([&] { b->write_rows(0, 1, 513, rows); });  // odd first
-        refuse([&] { b->write_rows(0, 0, 510, rows); });  // a buffer of another size
+        refuse([&] { b->read_rows(0, 0, 64, buf); });     // a buffer of another size
+        refuse([&] { b->read_rows(0, 32, 32, buf); });    // no rows
+        refuse([&] { b->read_rows(2, 0, 32, buf); });     // session out of range
+        refuse([&] { b->write_rows(0, 1, 513, rows); });  // unaligned first
+        refuse([&] { b->write_rows(0, 0, 480, rows); });  // a buffer of another size
         refuse([&] {
-            Bytes o(l.rows_bytes(8190, 8194));
-            b->write_rows(0, 8190, 8194, o);
+            Bytes o(l.rows_bytes(8160, 8224));
+            b->write_rows(0, 8160, 8224, o);
         });  // > context
         refuse([&] { b->write_rows(2, 0, 512, rows); });
         Bytes pbuf(point.size());
-        refuse([&] { b->read_point(0, 4095, pbuf); });  // odd R, not p
-        refuse([&] { b->read_point(0, 2046, pbuf); });  // below point_reach
+        refuse([&] { b->read_point(0, 4095, pbuf); });  // below position
+        refuse([&] { b->read_point(0, 2048, pbuf); });  // below position
         refuse([&] { b->read_point(0, 4098, pbuf); });  // above p
-        refuse([&] { b->read_point(0, 4097, pbuf); });  // another size (odd R has the states)
+        refuse([&] {
+            Bytes bad_p(point.size() - 16);
+            b->read_point(0, 4096, bad_p);
+        });  // another size
         refuse([&] { b->read_point(2, 4096, pbuf); });
         refuse([&] { b->restore(0, 8192, tail, point); });  // R >= context_length
         refuse([&] { b->restore(0, -2, tail, point); });
-        refuse([&] { b->restore(0, 4096, tail.subspan(1), point); });          // tail of 2, not 3
-        refuse([&] { b->restore(0, 2, tail, Bytes(point.size())); });          // tail of 3, not 2
+        refuse([&] { b->restore(0, 4096, tail.subspan(1), point); });          // tail of 1, not 2
+        refuse([&] { b->restore(0, 1, tail, Bytes(point.size())); });          // tail of 2, not 1
         refuse([&] { b->restore(0, 4096, tail, Bytes(point.size() - 16)); });  // point of another size
-        refuse([&] { b->restore(0, 4095, tail_at(prompt, 4095), {}); });       // in place: odd R, not p
-        refuse([&] { b->restore(0, 2046, tail_at(prompt, 2046), {}); });       // in place: below the reach
+        refuse([&] { b->restore(0, 4095, tail_at(prompt, 4095), {}); });       // in place: below position
+        refuse([&] { b->restore(0, 2048, tail_at(prompt, 2048), {}); });       // in place: below position
         refuse([&] { b->restore(2, 4096, tail, point); });
         CHECK(Snapshot::of(*b, 0) == before);
-        CHECK(b->point_reach(0) == 2048);
+        CHECK(b->point_reach(0) == 4096);
     }
 
     TEST_CASE("KV: FakeBackend after write_rows only writes, restore or reset") {
@@ -526,7 +522,7 @@ TEST_SUITE("kv") {
         std::int32_t id = 0;
         Bytes pbuf(point.size());
         Bytes rbuf(rows.size());
-        CHECK(refused_naming([&] { b->prefill(0, one, 0); }, "written"));
+        CHECK(refused_naming([&] { b->prefill(0, one); }, "written"));
         feed(*b, 1, prompt, 100, 150);  // another Session's calls still run
         CHECK(refused_naming([&] { b->window(std::span(&part, 1)); }, "written"));
         (void)score(*b, 1, one);
@@ -554,14 +550,12 @@ TEST_SUITE("kv") {
             feed(*b, 0, prompt, 0, 300);
         }
         CHECK(timed.kv_policy() == inner->kv_policy());
-        const auto* policy = dynamic_cast<const FakeFormat1Policy*>(timed.kv_policy());
+        const auto* policy = dynamic_cast<const FakeQwenPolicy*>(timed.kv_policy());
         REQUIRE(policy != nullptr);
-        const ttiom::models::deepseek::KvLayout& l = policy->layout();
-        CHECK(policy->format() == 1);
-        CHECK(l.sources.size() == 4);
-        CHECK(l.ring_positions == 127);
+        CHECK(policy->format() == 2);
+        CHECK(policy->row_align() == 32);
         CHECK(timed.point_reach(0) == direct->point_reach(0));
-        CHECK(read_rows(timed, 0, 2, 300) == read_rows(*direct, 0, 2, 300));
+        CHECK(read_rows(timed, 0, 32, 300) == read_rows(*direct, 0, 32, 300));
         const Bytes point = read_point(timed, 0, 300);
         CHECK(point == read_point(*direct, 0, 300));
         timed.write_rows(1, 0, 300, read_rows(*direct, 0, 0, 300));

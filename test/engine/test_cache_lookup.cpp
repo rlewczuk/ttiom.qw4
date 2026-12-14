@@ -61,11 +61,25 @@ Resident resident(const Ids& tokens, std::int64_t reach, std::int64_t last_used 
 
 Resident never_used() { return {}; }
 
-// DeepSeek's cut rule (R even or R = position, row_align 2): the fake's policy, with no pack.
+// A cut rule with row_align 2 (R even or R = position), for testing in-place cuts alongside PositionOnly below.
+class EvenCutPolicy final : public ttiom::engine::KvPolicy {
+public:
+    std::uint32_t format() const override { return 1; }
+    std::int64_t row_align() const override { return 2; }
+    std::size_t rows_bytes(std::int64_t, std::int64_t) const override { return 0; }
+    std::vector<std::byte> slice_rows(
+        std::int64_t, std::int64_t, std::int64_t, std::span<const std::byte>) const override {
+        return {};
+    }
+    std::size_t point_bytes(std::int64_t) const override { return 0; }
+    bool readable(std::int64_t R, std::int64_t position) const override {
+        return R >= 0 && (R % 2 == 0 || R == position);
+    }
+};
+
 const ttiom::engine::KvPolicy& policy() {
-    static const std::unique_ptr<ttiom::engine::FakeKvPolicy> p =
-        ttiom::engine::model_by_id("deepseek").fake_kv_policy();
-    return *p;
+    static const EvenCutPolicy p;
+    return p;
 }
 
 // A Model whose state cannot be cut back (Qwen's rule, docs/MODELS.md § 6.6): R readable only at the position.

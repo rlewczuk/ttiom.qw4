@@ -6,7 +6,6 @@
 #include <stdexcept>
 #include <string>
 
-#include "models/deepseek/model.hpp"
 #include "models/qwen4/model.hpp"
 #include "ttiom/engine/model.hpp"
 #include "ttiom/engram/policy.hpp"
@@ -15,7 +14,7 @@ namespace ttiom::engine {
 
 namespace {
 
-std::array<const Model*, 2> models() { return {&models::deepseek::model(), &models::qwen4::model()}; }
+std::array<const Model*, 1> models() { return {&models::qwen4::model()}; }
 
 template <class Key>
 const Model& find(std::string_view value, const char* what, Key key) {

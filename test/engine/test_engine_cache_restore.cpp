@@ -145,8 +145,8 @@ Bytes oracle_rows(std::span<const std::int32_t> ids, std::int64_t end) {
     for (std::int64_t at = 0; at < end; at += 2048) {
         b.prefill(
             0,
-            ids.subspan(static_cast<std::size_t>(at), static_cast<std::size_t>(std::min<std::int64_t>(2048, end - at))),
-            0);
+            ids.subspan(
+                static_cast<std::size_t>(at), static_cast<std::size_t>(std::min<std::int64_t>(2048, end - at))));
     }
     Bytes out(b.kv_policy()->rows_bytes(0, end));
     b.read_rows(0, 0, end, out);
@@ -204,9 +204,7 @@ struct CancelAtRestore final : ttiom::test::engine::Forwarding {
 struct HoldAtRestore final : ttiom::test::engine::Forwarding {
     using Forwarding::Forwarding;
     using Forwarding::prefill;
-    void prefill(std::int32_t s, std::span<const std::int32_t> ids, std::size_t full_from) override {
-        fake_.prefill(s, ids, full_from);
-    }
+    void prefill(std::int32_t s, std::span<const std::int32_t> ids) override { fake_.prefill(s, ids); }
     std::atomic<bool> armed{false};
     bool held = false;  // the Step Thread's alone; read after join
     void restore(
@@ -223,9 +221,7 @@ struct HoldAtRestore final : ttiom::test::engine::Forwarding {
 struct RecordWrites final : ttiom::test::engine::Forwarding {
     using Forwarding::Forwarding;
     using Forwarding::prefill;
-    void prefill(std::int32_t s, std::span<const std::int32_t> ids, std::size_t full_from) override {
-        fake_.prefill(s, ids, full_from);
-    }
+    void prefill(std::int32_t s, std::span<const std::int32_t> ids) override { fake_.prefill(s, ids); }
     struct Write {
         std::int32_t session;
         std::int64_t first, end;
@@ -384,8 +380,8 @@ TEST_SUITE("cache_restore") {
         check_cache(p, 1515, 1515, "host");
         CHECK(f.at("cached_tokens") == 1515);
         live.close();
-        // Blocks [0, 1,024) are resident; the point's tail [1,024, 1,515) is written from e = 1,300 only.
-        const std::vector<RecordWrites::Write> want{{0, 1300, 1515}};
+        // Blocks [0, 1,024) are resident; the point's tail [1,024, 1,515) is written from e = 1,280 (row_align 32).
+        const std::vector<RecordWrites::Write> want{{0, 1280, 1515}};
         CHECK(std::vector(backend.writes.begin() + static_cast<std::ptrdiff_t>(before), backend.writes.end()) == want);
         const auto& restores = live.h->fake().record().restore_log;
         REQUIRE_FALSE(restores.empty());
@@ -438,14 +434,14 @@ TEST_SUITE("cache_restore") {
         CHECK(live.ids("b") == cold(base, gen("b", A, 4)));
     }
 
-    TEST_CASE("Divergence at 1,300: an even live cut at sessions 1; at sessions 2, out of reach, nothing") {
+    TEST_CASE("Divergence at 1,300: position-only policy never cuts live below position") {
         const Ids B = cat(Ids(A.begin(), A.begin() + 1300), prompt_of(300, 1));
         SUBCASE("sessions 1") {
             Live live(base);
             (void)run_a(live);
             const json f = live.run(gen("b", B, 4));
-            check_cache(admission_of(live.h->out().lines(), "b"), 1300, 1300, "device");
-            CHECK(f.at("cached_tokens") == 1300);
+            check_cache(admission_of(live.h->out().lines(), "b"), 1300, 0, nullptr);
+            CHECK(f.at("cached_tokens") == 0);
             live.close();
             CHECK(live.ids("b") == cold(base, gen("b", B, 4)));
         }
@@ -723,7 +719,7 @@ TEST_SUITE("cache_restore") {
         const Ids probe = prompt_of(16, 8);
         std::vector<std::vector<float>> logits;
         for (std::int32_t s = 0; s < 2; ++s) {
-            logits.emplace_back(probe.size() * static_cast<std::size_t>(ttiom::test::engine::deepseek_layout().vocab));
+            logits.emplace_back(probe.size() * static_cast<std::size_t>(ttiom::test::engine::qwen4_layout().vocab));
             const ttiom::engine::Part part{
                 .session = s, .kind = ttiom::engine::PartKind::score, .ids = probe, .logits = logits.back()};
             b.window(std::span(&part, 1));
@@ -787,11 +783,11 @@ TEST_SUITE("cache_restore") {
             const std::string system = text(prompt_of(1500)), trailer = text(prompt_of(10, 2));
             const std::string user = text(prompt_of(length - 8, 1)) + " stores.";
             const json parts{
-                {{"special", "<｜begin▁of▁sentence｜>"}},
+                {{"special", "<|endoftext|>"}},
                 system,
-                {{"special", "<｜User｜>"}},
+                {{"special", "<|im_start|>"}},
                 user,
-                {{"special", "<｜Assistant｜>"}},
+                {{"special", "<|im_end|>"}},
                 trailer};
             const json segments{
                 {{"end", 1}, {"kind", "header"}},
@@ -802,7 +798,7 @@ TEST_SUITE("cache_restore") {
             for (const char c : system) {
                 first.push_back(3 + c);
             }
-            first.push_back(259);
+            first.push_back(2);
             for (const char c : user) {
                 first.push_back(3 + c);
             }

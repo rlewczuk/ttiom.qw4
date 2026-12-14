@@ -49,7 +49,7 @@ using Row = std::vector<float>;
 
 namespace {
 
-const std::size_t vocab = static_cast<std::size_t>(ttiom::test::engine::deepseek_layout().vocab);
+const std::size_t vocab = static_cast<std::size_t>(ttiom::test::engine::qwen4_layout().vocab);
 
 struct Quiet final : ttiom::engine::Notices {
     void warning(std::string_view, std::string_view) override {}
@@ -71,7 +71,7 @@ struct Fake {
 
 Row expected_row(std::int64_t p, std::int32_t x, std::uint64_t g) {
     Row row(vocab);
-    FakeBackend::logits(ttiom::test::engine::deepseek_layout(), 0, -1, false, p, x, g, row);
+    FakeBackend::logits(ttiom::test::engine::qwen4_layout(), 0, -1, false, p, x, g, row);
     return row;
 }
 
@@ -248,9 +248,7 @@ void check_cancelled_prefill(const json& f) {
 struct RecordWrites final : Forwarding {
     using Forwarding::Forwarding;
     using Forwarding::prefill;
-    void prefill(std::int32_t s, std::span<const std::int32_t> ids, std::size_t full_from) override {
-        fake_.prefill(s, ids, full_from);
-    }
+    void prefill(std::int32_t s, std::span<const std::int32_t> ids) override { fake_.prefill(s, ids); }
     struct Write {
         std::int32_t session;
         std::int64_t first, end;
@@ -268,11 +266,11 @@ struct AtHang final : Forwarding {
     AtHang(EngineHarness& h, std::uint64_t hang_step) : Forwarding(h), hang_step_(hang_step) {}
     using Forwarding::prefill;
     std::atomic<bool> at_hang{false};
-    void prefill(std::int32_t s, std::span<const std::int32_t> ids, std::size_t full_from) override {
+    void prefill(std::int32_t s, std::span<const std::int32_t> ids) override {
         if (fake_.record().steps >= hang_step_) {
             at_hang = true;
         }
-        fake_.prefill(s, ids, full_from);
+        fake_.prefill(s, ids);
     }
 
 private:
@@ -463,7 +461,7 @@ TEST_SUITE("sessions") {
         Fake f({"sessions=4", "fake.eos_after=-1", "prefill.chunk_tokens=32"});
         const Ids a = sequence(40), b = sequence(10, 1), c = sequence(3, 2);
         // Session 2: a 32-id chunk; sessions 0, 2, 3 share a window: a score part, a prompt part, a decode part.
-        f.b.prefill(2, std::span(a).subspan(0, 32), 0);
+        f.b.prefill(2, std::span(a).subspan(0, 32));
         Row score(3 * vocab);
         const Part parts[] = {
             {.session = 3, .kind = PartKind::score, .ids = c, .logits = score},
@@ -508,8 +506,8 @@ TEST_SUITE("sessions") {
         const Ids a = sequence(64), b = sequence(5, 1);
         f.b.reset(0);
         f.b.reset(1);
-        f.b.prefill(0, std::span(a).subspan(0, 32), 0);  // step 0
-        f.b.prefill(0, std::span(a).subspan(32), 0);     // step 1
+        f.b.prefill(0, std::span(a).subspan(0, 32));  // step 0
+        f.b.prefill(0, std::span(a).subspan(32));     // step 1
         const Part prompt[] = {{.session = 1, .kind = PartKind::prompt, .ids = b, .logits = {}}};
         f.b.window(prompt);  // step 2: prompt rows only, no tick
         f.b.end_prompt(0, true, 64);
@@ -518,9 +516,9 @@ TEST_SUITE("sessions") {
         const Part decode[] = {
             {.session = 1, .kind = PartKind::decode, .ids = std::span(&t1, 1), .logits = {}},
             {.session = 0, .kind = PartKind::decode, .ids = std::span(&t0, 1), .logits = {}}};
-        f.b.window(decode);                              // step 3: one tick for the step
-        f.b.prefill(2, std::span(a).subspan(0, 32), 0);  // step 4
-        f.b.end_prompt(2, false, 50);                    // cancelled: no tick
+        f.b.window(decode);                           // step 3: one tick for the step
+        f.b.prefill(2, std::span(a).subspan(0, 32));  // step 4
+        f.b.end_prompt(2, false, 50);                 // cancelled: no tick
         const auto r = f.b.record();
         CHECK(r.steps == 5);
         CHECK(r.ticks == 3);  // two prompts and one decode step
@@ -572,7 +570,7 @@ TEST_SUITE("sessions") {
                 .ids = std::span(ids).subspan(0, n),
                 .logits = with_logits ? std::span(logits).subspan(0, n * vocab) : std::span<float>{}};
         };
-        f.b.prefill(1, std::span(ids).subspan(0, 32), 0);  // session 1 at 32
+        f.b.prefill(1, std::span(ids).subspan(0, 32));  // session 1 at 32
         const std::vector<std::pair<std::string, std::vector<Part>>> windows = {
             {"no parts", {}},
             {"two parts of one session", {part(0, PartKind::decode, 1), part(0, PartKind::decode, 1)}},
@@ -591,11 +589,10 @@ TEST_SUITE("sessions") {
             CAPTURE(name);
             CHECK_THROWS_AS(f.b.window(parts), std::invalid_argument);
         }
-        CHECK_THROWS_AS(f.b.prefill(0, std::span(ids).subspan(0, 33), 0), std::invalid_argument);  // over chunk_tokens
-        CHECK_THROWS_AS(f.b.prefill(0, std::span(ids).subspan(0, 0), 0), std::invalid_argument);
-        CHECK_THROWS_AS(f.b.prefill(4, std::span(ids).subspan(0, 1), 0), std::invalid_argument);
-        CHECK_THROWS_AS(
-            f.b.prefill(1, std::span(ids).subspan(0, 17), 0), std::invalid_argument);  // past context_length
+        CHECK_THROWS_AS(f.b.prefill(0, std::span(ids).subspan(0, 33)), std::invalid_argument);  // over chunk_tokens
+        CHECK_THROWS_AS(f.b.prefill(0, std::span(ids).subspan(0, 0)), std::invalid_argument);
+        CHECK_THROWS_AS(f.b.prefill(4, std::span(ids).subspan(0, 1)), std::invalid_argument);
+        CHECK_THROWS_AS(f.b.prefill(1, std::span(ids).subspan(0, 17)), std::invalid_argument);  // past context_length
         CHECK_THROWS_AS(f.b.reset(4), std::invalid_argument);
         CHECK_THROWS_AS(f.b.end_prompt(4, true, 1), std::invalid_argument);
         CHECK_THROWS_AS((void)f.b.position(-1), std::invalid_argument);
@@ -615,7 +612,7 @@ TEST_SUITE("sessions") {
     TEST_CASE("fake seam: session_picks counts a session's own rows since its reset") {
         Fake f({"sessions=2", "prefill.chunk_tokens=32"});
         const Ids ids = sequence(20);
-        f.b.prefill(0, std::span(ids).subspan(0, 20), 0);
+        f.b.prefill(0, std::span(ids).subspan(0, 20));
         const Part parts[] = {
             {.session = 1, .kind = PartKind::prompt, .ids = std::span(ids).subspan(0, 7), .logits = {}},
             {.session = 0, .kind = PartKind::decode, .ids = std::span(ids).subspan(0, 1), .logits = {}}};
@@ -917,8 +914,8 @@ TEST_SUITE("sessions") {
         class StopOnFinal final : public Forwarding {
         public:
             using Forwarding::Forwarding;
-            void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
-                fake_.prefill(session, ids, full_from);
+            void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+                fake_.prefill(session, ids);
             }
             ttiom::engine::Counters counters() const override {
                 after_counters_ = true;

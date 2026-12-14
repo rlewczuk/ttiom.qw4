@@ -31,9 +31,7 @@ public:
     void load_initial_experts(bool wait) override { inner_.load_initial_experts(wait); }
     void reset(std::int32_t session) override { inner_.reset(session); }
     std::int64_t position(std::int32_t session) const override { return inner_.position(session); }
-    void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
-        inner_.prefill(session, ids, full_from);
-    }
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override { inner_.prefill(session, ids); }
     void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override {
         inner_.end_prompt(session, completed, prompt_tokens);
     }

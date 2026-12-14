@@ -70,31 +70,28 @@ Ids tiny_byte_ids(std::string_view s) {
 
 TEST_SUITE("seam") {
     TEST_CASE("ByteCodec encode: special texts, then bytes at 3 + b") {
-        const ByteCodec codec{ttiom::test::engine::deepseek_fake()};
-        CHECK(codec.encode("a<｜end▁of▁sentence｜>b") == Ids{100, 1, 101});
-        CHECK(codec.encode("<｜begin▁of▁sentence｜>") == Ids{0});
-        CHECK(codec.encode("<｜▁pad▁｜>x<｜▁pad▁｜>") == Ids{2, 3 + 'x', 2});
+        const ByteCodec codec{ttiom::test::engine::qwen4_fake()};
+        CHECK(codec.encode("a<|im_end|>b") == Ids{100, 1, 101});
+        CHECK(codec.encode("<|endoftext|>") == Ids{0});
+        CHECK(codec.encode("<|im_start|>x<|im_start|>") == Ids{2, 3 + 'x', 2});
         CHECK(codec.encode("é") == Ids{3 + 0xC3, 3 + 0xA9});
-        CHECK(codec.encode("<｜end▁of▁sentence") == byte_ids("<｜end▁of▁sentence"));
+        CHECK(codec.encode("<|im_end") == byte_ids("<|im_end"));
         CHECK(codec.encode("").empty());
         CHECK_THROWS_AS((void)codec.encode("\xff"), std::invalid_argument);
         CHECK_THROWS_AS((void)codec.encode("a\xC3"), std::invalid_argument);
     }
 
-    TEST_CASE("ByteCodec: the ten special texts, vocabulary 266") {
-        const ByteCodec codec{ttiom::test::engine::deepseek_fake()};
-        CHECK(codec.vocab() == 266);
+    TEST_CASE("ByteCodec: the seven special texts, vocabulary 263") {
+        const ByteCodec codec{ttiom::test::engine::qwen4_fake()};
+        CHECK(codec.vocab() == 263);
         const std::vector<std::pair<std::string, std::int32_t>> table = {
-            {"<｜begin▁of▁sentence｜>", 0},
-            {"<｜end▁of▁sentence｜>", 1},
-            {"<｜▁pad▁｜>", 2},
-            {"<｜User｜>", 259},
-            {"<｜Assistant｜>", 260},
-            {"<｜System｜>", 261},
-            {"<｜latest_reminder｜>", 262},
-            {"<think>", 263},
-            {"</think>", 264},
-            {"｜DSML｜", 265},
+            {"<|endoftext|>", 0},
+            {"<|im_end|>", 1},
+            {"<|im_start|>", 2},
+            {"<think>", 259},
+            {"</think>", 260},
+            {"<tool_call>", 261},
+            {"</tool_call>", 262},
         };
         for (const auto& [text, id] : table) {
             CAPTURE(text);
@@ -103,7 +100,7 @@ TEST_SUITE("seam") {
             CHECK(codec.encode_plain(text) == byte_ids(text));
             CHECK(pieces(codec, {id}) == Pieces{text, ""});
         }
-        CHECK_FALSE(codec.special("<｜Foo｜>").has_value());
+        CHECK_FALSE(codec.special("<|Foo|>").has_value());
         CHECK_FALSE(codec.special("a").has_value());
         CHECK_FALSE(codec.special("").has_value());
         for (std::int32_t id = 0; id < codec.vocab(); ++id) {
@@ -113,40 +110,33 @@ TEST_SUITE("seam") {
         CHECK_THROWS_AS((void)codec.is_special(codec.vocab()), std::out_of_range);
         CHECK_THROWS_AS((void)codec.is_special(-1), std::out_of_range);
 
-        CHECK(codec.encode_plain("<｜User｜>").size() == 12);
-        CHECK(codec.encode("<｜User｜>") == Ids{259});
-        CHECK(codec.encode("a<｜User｜>b</think>") == Ids{100, 259, 101, 264});
-        CHECK(codec.encode_plain("a<｜User｜>b") == byte_ids("a<｜User｜>b"));
+        CHECK(codec.encode_plain("<|im_start|>").size() == 12);
+        CHECK(codec.encode("<|im_start|>") == Ids{2});
+        CHECK(codec.encode("a<|im_start|>b</think>") == Ids{100, 2, 101, 260});
+        CHECK(codec.encode_plain("a<|im_start|>b") == byte_ids("a<|im_start|>b"));
         CHECK(codec.encode_plain("").empty());
         CHECK_THROWS_AS((void)codec.encode_plain("\xff"), std::invalid_argument);
     }
 
     TEST_CASE("ByteCodec token_bytes: byte b at 3 + b, the specials' texts") {
-        const ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+        const ByteCodec codec{ttiom::test::engine::qwen4_fake()};
         for (int b = 0; b < 256; ++b) {
             CAPTURE(b);
             CHECK(codec.token_bytes(3 + b) == std::string(1, static_cast<char>(b)));
         }
-        CHECK(codec.token_bytes(0) == "<｜begin▁of▁sentence｜>");
-        CHECK(codec.token_bytes(1) == "<｜end▁of▁sentence｜>");
-        CHECK(codec.token_bytes(2) == "<｜▁pad▁｜>");
-        const std::vector<std::string> templates = {
-            "<｜User｜>",
-            "<｜Assistant｜>",
-            "<｜System｜>",
-            "<｜latest_reminder｜>",
-            "<think>",
-            "</think>",
-            "｜DSML｜"};
-        for (std::int32_t id = 259; id < 266; ++id) {
+        CHECK(codec.token_bytes(0) == "<|endoftext|>");
+        CHECK(codec.token_bytes(1) == "<|im_end|>");
+        CHECK(codec.token_bytes(2) == "<|im_start|>");
+        const std::vector<std::string> templates = {"<think>", "</think>", "<tool_call>", "</tool_call>"};
+        for (std::int32_t id = 259; id < 263; ++id) {
             CHECK(codec.token_bytes(id) == templates[static_cast<std::size_t>(id - 259)]);
         }
         CHECK_THROWS_AS((void)codec.token_bytes(-1), std::out_of_range);
-        CHECK_THROWS_AS((void)codec.token_bytes(266), std::out_of_range);
+        CHECK_THROWS_AS((void)codec.token_bytes(263), std::out_of_range);
     }
 
     TEST_CASE("ByteCodec decode: complete characters piece by piece") {
-        const ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+        const ByteCodec codec{ttiom::test::engine::qwen4_fake()};
         const std::string text = "aé€😀";
         const auto got = pieces(codec, byte_ids(text));
         // a | C3 A9 | E2 82 AC | F0 9F 98 80, then flush.
@@ -160,15 +150,14 @@ TEST_SUITE("seam") {
     }
 
     TEST_CASE("ByteCodec decode: special ids render as their text") {
-        const ByteCodec codec{ttiom::test::engine::deepseek_fake()};
-        CHECK(
-            pieces(codec, {0, 1, 2}) == Pieces{"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜▁pad▁｜>", ""});
+        const ByteCodec codec{ttiom::test::engine::qwen4_fake()};
+        CHECK(pieces(codec, {0, 1, 2}) == Pieces{"<|endoftext|>", "<|im_end|>", "<|im_start|>", ""});
         // After an incomplete character, as the Tokenizer::Decoder: U+FFFD, then the text.
-        CHECK(pieces(codec, {3 + 0xE2, 1}) == Pieces{"", fffd + "<｜end▁of▁sentence｜>", ""});
+        CHECK(pieces(codec, {3 + 0xE2, 1}) == Pieces{"", fffd + "<|im_end|>", ""});
     }
 
     TEST_CASE("ByteCodec decode: invalid UTF-8 as Tokenizer::Decoder") {
-        const ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+        const ByteCodec codec{ttiom::test::engine::qwen4_fake()};
         CHECK(pieces(codec, byte_ids("\x80")) == Pieces{fffd, ""});
         CHECK(pieces(codec, byte_ids("\xE2\x82\x61")) == Pieces{"", "", fffd + "a", ""});
         CHECK(pieces(codec, byte_ids("\xF0\x9F")) == Pieces{"", "", fffd});
@@ -190,7 +179,7 @@ TEST_SUITE("seam") {
     }
 
     TEST_CASE("ByteCodec decode: an id outside the vocabulary throws std::out_of_range") {
-        const ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+        const ByteCodec codec{ttiom::test::engine::qwen4_fake()};
         const auto d = codec.decoder();
         CHECK_THROWS_AS((void)d->push(codec.vocab()), std::out_of_range);
         CHECK_THROWS_AS((void)d->push(-1), std::out_of_range);

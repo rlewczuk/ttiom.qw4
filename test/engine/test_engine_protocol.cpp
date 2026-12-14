@@ -114,9 +114,9 @@ class StepThreads final : public Forwarding {
 public:
     using Forwarding::Forwarding;
     using Forwarding::prefill;
-    void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
         record();
-        fake_.prefill(session, ids, full_from);
+        fake_.prefill(session, ids);
     }
     void window(std::span<const ttiom::engine::Part> parts) override {
         record();
@@ -577,10 +577,10 @@ TEST_SUITE("protocol") {
     }
 
     TEST_CASE("check_prompt: ids, codes, messages and tokenize_ms") {
-        const ttiom::engine::ByteCodec bytes{ttiom::test::engine::deepseek_fake()};
+        const ttiom::engine::ByteCodec bytes{ttiom::test::engine::qwen4_fake()};
         const ttiom::engine::ModelInfo info{
-            .vocab = ttiom::test::engine::deepseek_layout().vocab,
-            .end_ids = {1},
+            .vocab = ttiom::test::engine::qwen4_layout().vocab,
+            .end_ids = {1, 0},
             .max_context = 1 << 20,
             .kv_mib = 0,
             .cache_slots = 0};
@@ -607,9 +607,9 @@ TEST_SUITE("protocol") {
         };
         rejected(check_prompt(text(""), bytes, info, 64), ErrorCode::bad_request, "text: no tokens", 0);
         rejected(
-            check_prompt(ids({5, 266}), bytes, info, 64),
+            check_prompt(ids({5, 263}), bytes, info, 64),
             ErrorCode::bad_request,
-            "tokens: id 266 is outside the vocabulary of 266",
+            "tokens: id 263 is outside the vocabulary of 263",
             0);
         rejected(
             check_prompt(text(std::string(64, 'a')), bytes, info, 64),
@@ -630,14 +630,14 @@ TEST_SUITE("protocol") {
             0);
     }
 
-    TEST_CASE("check_prompt: parts concatenate string runs, name specials, and reject unknown names") {
+    TEST_CASE("check_prompt: parts encode string runs, name specials, and reject unknown names") {
         using ttiom::protocol::ErrorCode;
         using ttiom::protocol::Part;
         using ttiom::protocol::Special;
-        const ttiom::engine::ByteCodec bytes{ttiom::test::engine::deepseek_fake()};
+        const ttiom::engine::ByteCodec bytes{ttiom::test::engine::qwen4_fake()};
         const ttiom::engine::ModelInfo info{
-            .vocab = ttiom::test::engine::deepseek_layout().vocab,
-            .end_ids = {1},
+            .vocab = ttiom::test::engine::qwen4_layout().vocab,
+            .end_ids = {1, 0},
             .max_context = 1 << 20,
             .kv_mib = 0,
             .cache_slots = 0};
@@ -645,14 +645,14 @@ TEST_SUITE("protocol") {
             return ttiom::protocol::Prompt{ttiom::protocol::Parts{std::move(v)}};
         };
 
-        PromptCheck c = check_prompt(parts({"a", Special{"<｜User｜>"}, "b", "c"}), bytes, info, 64);
+        PromptCheck c = check_prompt(parts({"a", Special{"<|im_start|>"}, "b", "c"}), bytes, info, 64);
         CHECK_FALSE(c.rejection);
-        CHECK(c.ids == std::vector<std::int32_t>{3 + 'a', 259, 3 + 'b', 3 + 'c'});
+        CHECK(c.ids == std::vector<std::int32_t>{3 + 'a', 2, 3 + 'b', 3 + 'c'});
         CHECK(c.tokenize_ms >= 0);
         c = check_prompt(parts({"<think>x", Special{"</think>"}}), bytes, info, 64);
         CHECK_FALSE(c.rejection);
         std::vector<std::int32_t> expected = bytes.encode_plain("<think>x");  // the text stays bytes
-        expected.push_back(264);
+        expected.push_back(260);
         CHECK(c.ids == expected);
 
         const auto rejected = [](const PromptCheck& p, ErrorCode code, const std::string& message) {
@@ -662,9 +662,9 @@ TEST_SUITE("protocol") {
             CHECK(p.rejection->prompt_tokens == 0);
         };
         rejected(
-            check_prompt(parts({"a", Special{"<｜Foo｜>"}}), bytes, info, 64),
+            check_prompt(parts({"a", Special{"<|Foo|>"}}), bytes, info, 64),
             ErrorCode::bad_request,
-            "parts[1]: \"<｜Foo｜>\" is not a special token");
+            "parts[1]: \"<|Foo|>\" is not a special token");
         rejected(
             check_prompt(parts({Special{"a"}}), bytes, info, 64),
             ErrorCode::bad_request,
@@ -672,10 +672,10 @@ TEST_SUITE("protocol") {
         rejected(check_prompt(parts({"", ""}), bytes, info, 64), ErrorCode::bad_request, "parts: no tokens");
         rejected(check_prompt(parts({}), bytes, info, 64), ErrorCode::bad_request, "parts: no tokens");
         rejected(
-            check_prompt(parts({Special{"<｜User｜>"}, "x", "y\xff"}), bytes, info, 64),
+            check_prompt(parts({Special{"<|im_start|>"}, "x", "y\xff"}), bytes, info, 64),
             ErrorCode::bad_request,
-            "parts[1]: ByteCodec::encode_plain: invalid UTF-8 at byte 2");
-        c = check_prompt(parts({std::string(63, 'a'), Special{"<｜User｜>"}}), bytes, info, 64);
+            "parts[2]: ByteCodec::encode_plain: invalid UTF-8 at byte 1");
+        c = check_prompt(parts({std::string(63, 'a'), Special{"<|im_start|>"}}), bytes, info, 64);
         REQUIRE(c.rejection);
         const auto& r = *c.rejection;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
         CHECK(r.code == ErrorCode::context_length_exceeded);

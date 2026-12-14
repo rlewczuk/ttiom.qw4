@@ -119,16 +119,7 @@ inline const std::vector<std::string> kSmallCapNoFill{"--set", "memory.cap_mib=1
 // (005-SSD-STREAMING/FINAL-BENCH; docs/engine.md § Hardware defaults): run_engine puts them first, so a test's own
 // --set of any of them wins.
 inline const std::vector<std::string> kPreTableDefaults{
-    "--set",
-    "host.form=iq2_xs",
-    "--set",
-    "prefill.chunk_tokens=2048",
-    "--set",
-    "prefill.sweep_tokens=auto",
-    "--set",
-    "prefill.layer_skip=false",
-    "--set",
-    "placement.policy=strata"};
+    "--set", "prefill.chunk_tokens=2048", "--set", "prefill.sweep_tokens=auto", "--set", "placement.policy=strata"};
 // Appended to a run's args by a test that keeps the default cap and fill (later --sets win), with the reason at its
 // registration.
 inline const std::vector<std::string> kDefaultCapAndFill{"--set", "memory.cap_mib=auto", "--set", "moe.host_fill=true"};

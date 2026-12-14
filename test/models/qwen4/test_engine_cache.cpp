@@ -209,9 +209,9 @@ public:
         log_.format = inner.kv_policy()->format();
     }
 
-    void prefill(std::int32_t s, std::span<const std::int32_t> ids, std::size_t full_from) override {
+    void prefill(std::int32_t s, std::span<const std::int32_t> ids) override {
         log_.calls.push_back({log_.phase.load(), s, position(s), std::ssize(ids)});
-        ForwardBackend::prefill(s, ids, full_from);
+        ForwardBackend::prefill(s, ids);
     }
     void window(std::span<const ttiom::engine::Part> parts) override {
         for (const ttiom::engine::Part& p : parts) {

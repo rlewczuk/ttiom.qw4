@@ -103,7 +103,6 @@ public:
     std::int64_t prompt_tokens = 0, completion_tokens = 0;
     std::vector<std::int32_t> completion_ids;  // a generate's sampled ids, in order
     std::optional<std::int64_t> positions;     // a score request's rows so far; every final of it carries them
-    std::int64_t prefill_skipped_rows = 0;  // Σ Backend::prefill full_from: rows that skipped S's FFN and later layers
     // A generate admitted while the Prompt Cache is on: R, the prompt tokens restored; and the lookup's start to the
     // restore's (or reset's) return.
     std::optional<std::int64_t> cached_tokens;
@@ -173,7 +172,6 @@ struct Feed {
     PartKind kind;  // prompt for a chunk
     std::span<const std::int32_t> ids;
     std::span<float> logits;  // a score part's
-    std::int64_t left = 0;    // a prompt chunk's: the rows to the next exactness target, its own included
 };
 
 inline Phase phase_of(const Feed& f) {

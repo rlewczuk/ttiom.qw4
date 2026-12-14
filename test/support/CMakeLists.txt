@@ -13,7 +13,6 @@ add_library(ttiom_test_main STATIC
         time_bound.hpp
         ref_dump.hpp
         host_pack_map.hpp
-        deepseek_shape.hpp
 )
 
 target_include_directories(ttiom_test_main
@@ -36,6 +35,5 @@ target_link_libraries(ttiom_device_probe PRIVATE umd::tt-umd)
 ttiom_add_test(NAME device_probe COMMAND ttiom_device_probe LABEL device)
 
 add_subdirectory(dense)
-add_subdirectory(deepseek)
 add_subdirectory(qwen4)
 add_subdirectory(devexp)

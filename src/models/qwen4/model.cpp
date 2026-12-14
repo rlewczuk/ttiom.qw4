@@ -51,7 +51,6 @@ engine::FakeCodec fake_codec_of_qwen() {
 }
 
 // One (cores, cap) row: MXFP4 by default, chunk 2,048 and the sweep at its "auto" value under both forms.
-// No prefill.layer_skip: it is DeepSeek's key.
 HardwareRow row(int cores, std::uint64_t gib, std::string name) {
     using Values = std::vector<std::pair<std::string, nlohmann::json>>;
     const Values values{{"prefill.chunk_tokens", 2048}, {"prefill.sweep_tokens", "auto"}};
@@ -172,13 +171,7 @@ std::unique_ptr<engine::KvPolicy> Model::kv_policy(const engine::Config& config)
     return std::make_unique<Qwen4KvPolicy>(kv_format(config).format);
 }
 
-std::unique_ptr<engine::KvReachRule> Model::reach_rule(
-    const engine::Config&, std::int32_t sets, std::int64_t layer_skip_tail) const {
-    if (layer_skip_tail != 0) {
-        throw std::logic_error(
-            "qwen4: reach_rule with a layer-skip tail of " + std::to_string(layer_skip_tail) +
-            "; Qwen has no layer skip");
-    }
+std::unique_ptr<engine::KvReachRule> Model::reach_rule(const engine::Config&, std::int32_t sets) const {
     return std::make_unique<QwenReach>(sets);
 }
 

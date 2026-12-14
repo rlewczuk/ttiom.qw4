@@ -146,7 +146,7 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     for (Sequence& s : seqs_) {
         s.last_row.resize(static_cast<std::size_t>(layout_.vocab));
     }
-    reach_ = config.model().reach_rule(config, sessions_, 0);
+    reach_ = config.model().reach_rule(config, sessions_);
 }
 
 FakeBackend::~FakeBackend() {
@@ -394,12 +394,9 @@ void FakeBackend::feed_prompt(Sequence& s, std::uint64_t step) {
     s.prompt_step = step;
 }
 
-void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) {
+void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> ids) {
     Sequence& s = seq(session);
     check_feed(s, ids);
-    if (full_from != 0) {  // it reports layer_skip_tail 0
-        throw std::invalid_argument("FakeBackend::prefill: full_from " + std::to_string(full_from) + ", not 0");
-    }
     if (ids.size() > sweep_) {
         throw std::invalid_argument(
             "FakeBackend::prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than " +
@@ -410,7 +407,7 @@ void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> id
     feed_prompt(s, step);
     ++s.prompt_chunks;
     extend(s, ids);
-    reach_->fed(session, static_cast<std::int64_t>(ids.size()), false);
+    reach_->fed(session, static_cast<std::int64_t>(ids.size()));
     s.position += static_cast<std::int64_t>(ids.size());
     count_rows(session, ids.size());
     // Only the last fed row is ever read (by sample): the inner rows are not computed.
@@ -496,7 +493,7 @@ void FakeBackend::window(std::span<const Part> parts) {
                 feed_prompt(s, step);
             }
             s.has_row = true;
-            reach_->fed(p.session, static_cast<std::int64_t>(p.ids.size()), false);
+            reach_->fed(p.session, static_cast<std::int64_t>(p.ids.size()));
             s.position += static_cast<std::int64_t>(p.ids.size());
             count_rows(p.session, p.ids.size());
             records.push_back(

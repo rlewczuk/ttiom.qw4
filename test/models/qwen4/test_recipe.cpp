@@ -115,8 +115,6 @@ void check_real_shape(const Qwen4Args& a) {
     CHECK(s.moe.swiglu_limit == 0.0f);
     CHECK_FALSE(s.moe.round_fp8);
     CHECK(s.vocab == 248320);
-    CHECK(s.skip_tail == 0);
-    CHECK(s.skip_source == -1);
 }
 
 std::string check_refusal(const json& j, std::int64_t context_length = 131072) {

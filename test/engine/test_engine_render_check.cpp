@@ -71,7 +71,7 @@ Ids slice(const Ids& ids, std::int64_t begin, std::int64_t end) {
 
 // ByteCodec's decode of ids [begin, end), clamped to the ids.
 std::string decode(const Ids& ids, std::int64_t begin, std::int64_t end) {
-    static const ttiom::engine::ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+    static const ttiom::engine::ByteCodec codec{ttiom::test::engine::qwen4_fake()};
     const auto d = codec.decoder();
     std::string out;
     for (std::int64_t k = std::max<std::int64_t>(0, begin); k < std::min<std::int64_t>(end, std::ssize(ids)); ++k) {
@@ -407,7 +407,7 @@ TEST_SUITE("render_check") {
 
     TEST_CASE("Compare: a parts prompt whose tokens do not map to its items: new.part and new.char_offset are null") {
         // boundary_positions gives no boundaries for such a prompt (a tokenizer that normalizes): the starts are empty.
-        const ttiom::engine::ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+        const ttiom::engine::ByteCodec codec{ttiom::test::engine::qwen4_fake()};
         const Ids head = ids_of("hello world"), render = ids_of("hello there");
         const auto f = ttiom::engine::detail::compare_render(head, 0, render, {});
         CHECK(f.D == 6);
@@ -472,7 +472,7 @@ TEST_SUITE("render_check") {
         Live live(base);
         const Turn a = live.turn("a", "e", letters(120), trailer);
         live.h->send(Live::check_line("a", "e", tokens(changed_at(a.rendered(), 10))));
-        CHECK(live.wait_final("a").at("result").at("point_status") == "saved");
+        CHECK(live.wait_final("a").at("result").at("point_status") == "out_of_reach");
         live.h->send(Live::check_line("a", "e", tokens(a.rendered())));
         live.h->close();
         CHECK(live.wait_final("a").at("result").at("result") == "match");
@@ -516,44 +516,24 @@ TEST_SUITE("render_check") {
 
     // ---- Point at D ----
 
-    TEST_CASE("Point: an even D is saved at D, an odd one at D - 1; a generate of the head's first D ids gets it") {
+    TEST_CASE("Point: D strictly below F is out_of_reach under position-only policy") {
         Live live(base);
         const Turn a = live.turn("a", "e", letters(120), trailer);  // H 120
-        SUBCASE("even") {
-            const std::uint64_t reads = live.kv_reads();
-            const json r = live.result("a", "e", tokens(changed_at(a.rendered(), 10)));
-            CHECK(r.at("point_status") == "saved");
-            CHECK(r.at("point") == a.H + 10);
-            CHECK(live.kv_reads() > reads);
-            CHECK(has_point(live.points("e"), a.H + 10, "render"));
-            // Session 0 reused first, so only the host Tier's render point can serve the next prompt.
-            live.other("x");
-            const json g = live.run(
-                {{"type", "generate"},
-                 {"id", "g"},
-                 {"tokens", concat(slice(a.head, 0, a.H + 10), ids_of(letters(30, 2)))},
-                 {"max_tokens", 1},
-                 {"temperature", 0}});
-            CHECK(g.at("cached_tokens") == a.H + 10);
+        const std::uint64_t reads = live.kv_reads();
+        const json points = live.points("e");
+        for (const std::int64_t delta : {std::int64_t{10}, std::int64_t{11}}) {
+            CAPTURE(delta);
+            const json r = live.result("a", "e", tokens(changed_at(a.rendered(), delta)));
+            CHECK(r.at("result") == "mismatch");
+            CHECK(r.at("offset") == delta);
+            CHECK(r.at("point_status") == "out_of_reach");
+            CHECK(r.at("point") == nullptr);
         }
-        SUBCASE("odd") {
-            const json r = live.result("a", "e", tokens(changed_at(a.rendered(), 11)));
-            CHECK(r.at("offset") == 11);
-            CHECK(r.at("point_status") == "saved");
-            CHECK(r.at("point") == a.H + 10);
-            CHECK(has_point(live.points("e"), a.H + 10, "render"));
-            live.other("x");
-            const json g = live.run(
-                {{"type", "generate"},
-                 {"id", "g"},
-                 {"tokens", concat(slice(a.head, 0, a.H + 11), ids_of(letters(30, 2)))},
-                 {"max_tokens", 1},
-                 {"temperature", 0}});
-            CHECK(g.at("cached_tokens") == a.H + 10);
-        }
+        CHECK(live.kv_reads() == reads);
+        CHECK(live.points("e") == points);
     }
 
-    TEST_CASE("Point: exists at D = H, at D = F, at D - 1 = H, and where the point is already there") {
+    TEST_CASE("Point: exists at D = H, at D = F, and at D - 1 = H") {
         Live live(base);
         const Turn a = live.turn("a", "e", letters(120), trailer);
         const json points = live.points("e");
@@ -565,13 +545,11 @@ TEST_SUITE("render_check") {
             CHECK(r.at("point") == point);
         };
         check(changed_at(a.rendered(), 0), a.H);
-        check(changed_at(a.rendered(), 1), a.H);  // odd: D - 1 = H
+        check(changed_at(a.rendered(), 1), a.H);  // D - 1 = H
         check(changed_at(a.rendered(), a.F() - a.H), a.F());
         check(concat(a.rendered(), ids_of("more")), a.F());  // D past F
         CHECK(live.kv_reads() == reads);
         CHECK(live.points("e") == points);
-        live.result("a", "e", tokens(changed_at(a.rendered(), 20)));
-        check(changed_at(a.rendered(), 21), a.H + 20);
     }
 
     TEST_CASE("Point: an odd H (the prompt_end point) and an odd F: a check at D = H or D = F gives exists there") {
@@ -594,51 +572,16 @@ TEST_SUITE("render_check") {
         }
     }
 
-    TEST_CASE("Point: with no history_end H is P, where the Entry holds no point: a check at D = H saves one there") {
+    TEST_CASE(
+        "Point: with no history_end H is P, where the Entry holds no point: a check at D = H hits H - 1 if held") {
         Live live(base);
         const Turn a = live.turn("a", "e", letters(120), trailer, false);  // P 142
         REQUIRE_FALSE(has_any_point(live.points("e"), a.H));
         const json r = live.result("a", "e", tokens(changed_at(a.rendered(), 0)));
         CHECK(r.at("start") == a.P);
         CHECK(r.at("offset") == 0);
-        CHECK(r.at("point_status") == "saved");
-        CHECK(r.at("point") == a.H);
-        CHECK(has_point(live.points("e"), a.H, "render"));
-    }
-
-    TEST_CASE(
-        "Point: dropped when the host Tier has no room: no point, the save warning, the Entry's points unchanged") {
-        // A running generate on Session 1 holds its mark points uncommitted, so no eviction makes room in 1 MiB; each
-        // of them is smaller than the render point (fewer rows past its Block).
-        Live live(with({"sessions=2", "prompt_cache.host.mib=1", "fake.step_ms=2"}));
-        const Turn a = live.turn("a", "e", letters(120), trailer);
-        json marks = json::array();
-        for (int b = 64; b < 124; b += 2) {
-            marks.push_back(b);
-        }
-        live.h->send(
-            {{"type", "generate"},
-             {"id", "g"},
-             {"tokens", ids_of(letters(200, 3))},
-             {"max_tokens", 1000},
-             {"temperature", 0},
-             {"cache", {{"marks", marks}}}});
-        REQUIRE(live.h->out().wait_for([](const Lines& l) { return !of(l, "token", "g").empty(); }));
-        const json points = live.points("e");
-        const std::int64_t D = a.F() - 2;  // in the reach of a Session with several KV sets (~33 after decode)
-        const json r = live.result("a", "e", tokens(changed_at(a.rendered(), D - a.H)));
-        CHECK(r.at("result") == "mismatch");
-        CHECK(r.at("point_status") == "dropped");
-        CHECK(r.at("point") == nullptr);
-        CHECK(live.points("e") == points);
-        const Lines warnings = of(live.h->err().lines(), "warning");
-        CHECK(std::any_of(warnings.begin(), warnings.end(), [&](const json& w) {
-            return w.at("code") == "prompt_cache_save_failed" &&
-                   w.at("message").get<std::string>().find("the render point at " + std::to_string(D - D % 2)) !=
-                       std::string::npos;
-        }));
-        live.h->send(json{{"type", "cancel"}, {"id", "g"}});
-        CHECK(live.wait_final("g").at("finish_reason") == "cancel");
+        CHECK(r.at("point_status") == "exists");
+        CHECK(r.at("point") == a.H - 1);
     }
 
     TEST_CASE("Point: out_of_reach below point_reach and session_reused after another Request read or save nothing") {
@@ -652,8 +595,6 @@ TEST_SUITE("render_check") {
             CHECK(r.at("point") == nullptr);
             CHECK(live.kv_reads() == reads);
             CHECK(live.points("e") == points);
-            // In reach near the end of the same turn.
-            CHECK(live.result("a", "e", tokens(changed_at(a.rendered(), 2200))).at("point_status") == "saved");
         }
         SUBCASE("session_reused") {
             Live live(base);
@@ -683,7 +624,7 @@ TEST_SUITE("render_check") {
         live.h->send(Live::check_line("a", "e", tokens(changed_at(a.rendered(), 10))).dump() + "\n" + b.dump() + "\n");
         const json k = live.wait_final("a");
         live.wait_final("b");
-        CHECK(k.at("result").at("point_status") == "saved");
+        CHECK(k.at("result").at("point_status") == "out_of_reach");
         const Lines out = live.h->out().lines();
         std::optional<std::size_t> check_at;
         for (std::size_t i = 0; i < out.size(); ++i) {

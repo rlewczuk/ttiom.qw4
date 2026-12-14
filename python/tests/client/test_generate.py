@@ -160,7 +160,7 @@ def test_busy_lines_during_a_long_step_are_kept_in_events(engine_bin):
 
 
 # A protocol-2 parts prompt: a special item, then text holding a special token's text, which stays plain text.
-PARTS = [{"special": "<｜begin▁of▁sentence｜>"}, "Hello <｜User｜>", {"special": "<｜User｜>"}, "there"]
+PARTS = [{"special": "<|endoftext|>"}, "Hello <|im_start|>", {"special": "<|im_start|>"}, "there"]
 
 
 def test_parts_generate_matches_raw_and_count_agrees(engine, engine_bin):
@@ -172,7 +172,7 @@ def test_parts_generate_matches_raw_and_count_agrees(engine, engine_bin):
     assert counted["prompt_tokens"] == done.final["prompt_tokens"] > 0
     assert counted["timings"]["tokenize_ms"] >= 0
     # The text form parses the special token's text: one token fewer than the parts form's plain text of it.
-    assert engine.count(text="Hello <｜User｜>", timeout=T)["prompt_tokens"] < len("Hello <｜User｜>".encode())
+    assert engine.count(text="Hello <|im_start|>", timeout=T)["prompt_tokens"] < len(b"Hello <|im_start|>")
 
 
 def test_eos_token_is_special(engine):

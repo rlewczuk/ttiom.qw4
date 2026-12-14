@@ -90,10 +90,9 @@ public:
     virtual std::unique_ptr<engram::HashPolicy> engram_policy(const ModelDir&) const = 0;
     // The Prompt Cache's layout on the device for this configuration (docs/MODELS.md § 6.6).
     virtual std::unique_ptr<KvPolicy> kv_policy(const Config&) const = 0;
-    // The reach rule of `sets` KV sets (kv_sets, the device's after its memory ledger), with prefill.layer_skip's tail
-    // (ModelInfo::layer_skip_tail; 0: no skip); both backends drive it from their calls.
-    virtual std::unique_ptr<KvReachRule> reach_rule(
-        const Config&, std::int32_t sets, std::int64_t layer_skip_tail) const = 0;
+    // The reach rule of `sets` KV sets (kv_sets, the device's after its memory ledger); both backends drive it from
+    // their calls.
+    virtual std::unique_ptr<KvReachRule> reach_rule(const Config&, std::int32_t sets) const = 0;
     // FakeBackend's layout: the fake Model's policy at 16-B rows, every payload a run of FakeCells.
     virtual std::unique_ptr<FakeKvPolicy> fake_kv_policy() const = 0;
 };

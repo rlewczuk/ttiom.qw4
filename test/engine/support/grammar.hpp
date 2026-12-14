@@ -20,13 +20,13 @@
 namespace ttiom::test::engine {
 
 inline ttiom::grammar::Vocabulary byte_vocabulary() {
-    const ttiom::engine::ByteCodec codec{ttiom::test::engine::deepseek_fake()};
+    const ttiom::engine::ByteCodec codec{ttiom::test::engine::qwen4_fake()};
     std::vector<ttiom::grammar::Token> tokens;
     tokens.reserve(static_cast<std::size_t>(codec.vocab()));
     for (std::int32_t id = 0; id < codec.vocab(); ++id) {
         tokens.push_back({.bytes = codec.token_bytes(id), .special = codec.is_special(id)});
     }
-    return {std::move(tokens), {1}};
+    return {std::move(tokens), {1, 0}};
 }
 
 // The unsupported_grammar message for a grammar GRAMMAR refuses (plan decision 2); "" when it compiles.

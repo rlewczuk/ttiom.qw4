@@ -28,7 +28,7 @@ using ttiom::perf::Write;
 
 namespace {
 
-constexpr int kLayers = 40;  // DeepSeek's layer count
+constexpr int kLayers = 40;  // layer count
 
 Breakdown::Clock::time_point fake_time{};
 Breakdown::Clock::time_point fake_now() { return fake_time; }

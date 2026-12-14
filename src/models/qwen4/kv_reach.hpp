@@ -17,8 +17,7 @@ class QwenReach final : public engine::KvReachRule {
 public:
     explicit QwenReach(std::int32_t sets);  // std::invalid_argument for sets < 1
     void reset(int session) override;
-    // `skipped` is std::logic_error: Qwen has no layer skip.
-    void fed(int session, std::int64_t rows, bool skipped) override;
+    void fed(int session, std::int64_t rows) override;
     // In place only at the position (std::invalid_argument otherwise).
     void restored(int session, std::int64_t R, bool with_point) override;
     std::int64_t point_reach(int session) const override;

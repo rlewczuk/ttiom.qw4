@@ -19,10 +19,6 @@ PromptFeed prompt_feed(std::int64_t left, std::int64_t cap, std::int32_t session
     return {.chunk = false, .rows = left};
 }
 
-std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk, std::int64_t tail) {
-    return tail > 0 && rows > static_cast<std::int64_t>(step_rows) && rows <= chunk && left - rows >= tail ? rows : 0;
-}
-
 namespace {
 
 // The next mark or H after `at`, else P.
@@ -57,10 +53,6 @@ int point_rank(PointKind k) {  // on a tie the lower wins (rule 6)
 }
 
 }  // namespace
-
-std::int64_t target_left(const CacheTargets& t, std::int64_t at, std::int64_t prompt) {
-    return (t.on ? next_target(t, at, prompt) : prompt) - at;
-}
 
 PromptFeed cache_feed(
     const CacheTargets& t, std::int64_t at, std::int64_t prompt, std::int64_t cap, std::int32_t sessions) {
@@ -168,27 +160,18 @@ std::vector<PlannedChunk> prompt_plan(
     std::int64_t chunk_tokens,
     std::int64_t sweep_tokens,
     std::int32_t sessions,
-    std::int64_t tail,
-    bool flag,
     const CacheTargets& targets) {
     std::vector<PlannedChunk> plan;
     const std::int64_t cap = std::max(chunk_tokens, sweep_tokens);
-    std::optional<std::int64_t> skipped_end;  // the end of the last skipped call
     std::int64_t last_point = targets.start;
     for (std::int64_t at = targets.start; at < prompt;) {
         const PromptFeed f = cache_feed(targets, at, prompt, cap, sessions);
         const std::int64_t end = at + f.rows;
-        const std::int64_t from =
-            f.chunk && flag ? full_from(target_left(targets, at, prompt), f.rows, chunk_tokens, tail) : 0;
-        if (from > 0) {
-            skipped_end = end;
-        }
-        const std::int64_t lowest = skipped_end ? std::max(at, *skipped_end + tail - 1) : at;
-        std::vector<PlannedPoint> points = call_points(targets, at, end, prompt, lowest, last_point);
+        std::vector<PlannedPoint> points = call_points(targets, at, end, prompt, at, last_point);
         if (!points.empty()) {
             last_point = points.back().position;
         }
-        plan.push_back({.first = at, .rows = f.rows, .chunk = f.chunk, .full_from = from, .points = std::move(points)});
+        plan.push_back({.first = at, .rows = f.rows, .chunk = f.chunk, .points = std::move(points)});
         at = end;
     }
     return plan;
