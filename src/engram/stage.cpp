@@ -115,7 +115,7 @@ void EngramStage::prepare(const ttiom::dense::Context& ctx) {
 const ttnn::Tensor& EngramStage::rows(int layer, int R) { return state_->shape(R).staging.at(layer); }
 
 void EngramStage::begin(const ttiom::dense::Step& step) {
-    const perf::Scope s(state_->breakdown, perf::Part::engram);
+    const perf::Scope s(state_->breakdown, perf::Part::engram, perf::SubPart::engram_issue);
     source_.begin(step);
 }
 
@@ -135,7 +135,7 @@ void EngramStage::upload_rows(const ttiom::dense::Step& step, int layer, int fir
     }
     ttnn::Tensor& staging = s.staging.at(layer);
     const std::span<const bfloat16> src = [&] {
-        const perf::Scope wait(st.breakdown, perf::Part::engram);
+        const perf::Scope wait(st.breakdown, perf::Part::engram, perf::SubPart::engram_wait);
         return source_.wait(layer);
     }();
     if (src.size() != static_cast<std::size_t>(n) * st.width) {
@@ -149,7 +149,7 @@ void EngramStage::upload_rows(const ttiom::dense::Step& step, int layer, int fir
     const auto* bytes =
         reinterpret_cast<const std::byte*>(src.data()) + (static_cast<std::size_t>(first_row) * row_bytes);
     int& staged = s.staged_rows.at(layer);
-    const perf::Scope write(st.breakdown, perf::Part::sync);
+    const perf::Scope write(st.breakdown, perf::Part::sync, perf::SubPart::sync_e);
     const std::vector<ttiom::dense::E0Region> regions = ttiom::dense::e0_regions(staged, rows);
     perf::count_writes(st.breakdown, perf::Write::e, regions.size());
     for (const ttiom::dense::E0Region& r : regions) {

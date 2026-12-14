@@ -23,6 +23,7 @@ using ttiom::perf::LatencyHistogram;
 using ttiom::perf::Part;
 using ttiom::perf::Scope;
 using ttiom::perf::SegmentTimes;
+using ttiom::perf::SubPart;
 using ttiom::perf::Totals;
 using ttiom::perf::Write;
 
@@ -427,5 +428,52 @@ TEST_SUITE("breakdown") {
         CHECK(none.at("a_ms")[21].is_null());
         CHECK(none.at("b_ms")[20].is_null());
         CHECK(none.at("h_ms").is_null());
+    }
+
+    TEST_CASE("subparts: exclusive when nested, paused by inner scopes without a subpart, untimed zero, in deltas") {
+        Breakdown b(fake());
+        {
+            const Scope route(&b, Part::routing, SubPart::routing_split);
+            advance(4);
+            {
+                const Scope cold(&b, Part::cold);  // no subpart: pauses routing_split
+                advance(3);
+            }
+            {
+                const Scope l2(&b, Part::sync, SubPart::sync_l2);
+                advance(2);
+            }
+            advance(1);
+        }
+        CHECK(b.totals()[Part::routing] == doctest::Approx(5.0));
+        CHECK(b.totals()[Part::cold] == doctest::Approx(3.0));
+        CHECK(b.totals()[Part::sync] == doctest::Approx(2.0));
+        CHECK(b.totals()[SubPart::routing_split] == doctest::Approx(5.0));
+        CHECK(b.totals()[SubPart::sync_l2] == doctest::Approx(2.0));
+        CHECK(b.totals()[SubPart::engram_hash] == doctest::Approx(0.0));
+
+        const Totals before = b.totals();
+        {
+            const Scope begin(&b, Part::engram, SubPart::engram_issue);
+            advance(1);
+            {
+                const Scope hash(&b, Part::engram, SubPart::engram_hash);
+                advance(3);
+            }
+            advance(2);
+        }
+        const Totals d = b.totals() - before;
+        CHECK(d[Part::engram] == doctest::Approx(6.0));
+        CHECK(d[SubPart::engram_hash] == doctest::Approx(3.0));
+        CHECK(d[SubPart::engram_issue] == doctest::Approx(3.0));
+        CHECK((before + d)[SubPart::routing_split] == doctest::Approx(5.0));
+        CHECK((before + d)[SubPart::engram_hash] == doctest::Approx(3.0));
+
+        Breakdown untimed(fake(false));
+        {
+            const Scope s(&untimed, Part::sync, SubPart::sync_p_compute);
+            advance(5);
+        }
+        CHECK(untimed.totals()[SubPart::sync_p_compute] == 0.0);
     }
 }

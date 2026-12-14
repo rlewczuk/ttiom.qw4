@@ -378,7 +378,11 @@ void Runtime::read_staging(Shape& s, int rows) {
         copy_scores(s);
     }
     perf::count_readback(bd);
-    const perf::Scope read(bd, bd != nullptr && bd->sync_segments() ? perf::Part::sync : perf::Part::device_a);
+    const bool sync = bd != nullptr && bd->sync_segments();
+    const perf::Scope read(
+        bd,
+        sync ? perf::Part::sync : perf::Part::device_a,
+        sync ? std::optional(perf::SubPart::sync_l1_read) : std::nullopt);
     ttnn::copy_to_host(
         device.mesh_command_queue(0),
         *s.scores,
@@ -403,7 +407,11 @@ void Runtime::copy_scores(Shape& s) {
 void Runtime::read_staging_rows(Shape& s, int rows) {
     perf::Breakdown* bd = config.breakdown;
     perf::count_readback(bd);
-    const perf::Scope read(bd, bd != nullptr && bd->sync_segments() ? perf::Part::sync : perf::Part::device_a);
+    const bool sync = bd != nullptr && bd->sync_segments();
+    const perf::Scope read(
+        bd,
+        sync ? perf::Part::sync : perf::Part::device_a,
+        sync ? std::optional(perf::SubPart::sync_l1_read) : std::nullopt);
     const std::size_t bytes = static_cast<std::size_t>(rows) * s.staging_width * sizeof(float);
     ttnn::copy_to_host(
         device.mesh_command_queue(0),
@@ -450,9 +458,15 @@ void Runtime::run(const Step& step) {
         sweep(step, s);
     } else {
         {
-            const perf::Scope upload(bd, perf::Part::sync);
+            const perf::Scope compute(bd, perf::Part::sync, perf::SubPart::sync_p_compute);
             s.program->tables(std::span(&step, 1));
+        }
+        {
+            const perf::Scope write_p(bd, perf::Part::sync, perf::SubPart::sync_p_write);
             perf::count_writes(bd, perf::Write::p, s.program->write_tables(0));
+        }
+        {
+            const perf::Scope upload_e0(bd, perf::Part::sync, perf::SubPart::sync_e0);
             write_e0(s, step.tokens);
         }
         s.env.point("embed", -1, s.program->e0());
@@ -533,7 +547,7 @@ void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
 }
 
 void Runtime::route_rows(Shape& s, int layer, int rows) {
-    const perf::Scope routing(config.breakdown, perf::Part::routing);
+    const perf::Scope routing(config.breakdown, perf::Part::routing, perf::SubPart::routing_pick);
     const std::size_t p = static_cast<std::size_t>(rows) * static_cast<std::size_t>(moe_shape.k);
     const std::size_t alts = static_cast<std::size_t>(rows) * static_cast<std::size_t>(config.alternates);
     s.program->router(layer).pick(
@@ -599,7 +613,7 @@ void Runtime::sweep(const Step& step, Shape& s) {
             " chunk sets");
     }
     {
-        const perf::Scope upload(bd, perf::Part::sync);
+        const perf::Scope upload(bd, perf::Part::sync, perf::SubPart::sync_p_compute);
         chunk_steps.clear();
         for (const SweepChunk& ch : cut) {
             chunk_steps.push_back(ch.step);
@@ -635,11 +649,12 @@ void Runtime::sweep(const Step& step, Shape& s) {
             const SweepChunk& ch = cut[static_cast<std::size_t>(c)];
             bind(c);
             {
-                const perf::Scope upload(bd, perf::Part::sync);
+                const perf::Scope write_p(bd, perf::Part::sync, perf::SubPart::sync_p_write);
                 perf::count_writes(bd, perf::Write::p, s.program->write_tables(c));
-                if (layer == 0) {
-                    write_e0(s, ch.step.tokens);
-                }
+            }
+            if (layer == 0) {
+                const perf::Scope upload_e0(bd, perf::Part::sync, perf::SubPart::sync_e0);
+                write_e0(s, ch.step.tokens);
             }
             if (layer == 0) {
                 s.env.point("embed", -1, s.program->e0());

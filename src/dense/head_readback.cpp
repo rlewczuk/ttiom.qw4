@@ -52,7 +52,7 @@ void HeadReadback::sample(std::span<const RowSample> entries, const SampleReads&
     if (reads.ids_from != SampleReads::From::none) {
         const bool rows = reads.ids_from == SampleReads::From::argmax_rows;
         perf::count_readback(shape_.breakdown);
-        const perf::Scope read(shape_.breakdown, perf::Part::sync);
+        const perf::Scope read(shape_.breakdown, perf::Part::sync, perf::SubPart::sync_head_read);
         ttnn::copy_to_host(
             shape_.device.mesh_command_queue(0),
             rows ? *argmax_rows_ : argmax_out_,
@@ -126,7 +126,7 @@ int HeadReadback::last_row(int rows) const { return shape_.R == kRows ? rows - 1
 // Rows [first, first + n) of logits_rm into host_ from its start, remembered for this step.
 void HeadReadback::read_rows(int first, int n) {
     perf::count_readback(shape_.breakdown);
-    const perf::Scope read(shape_.breakdown, perf::Part::sync);
+    const perf::Scope read(shape_.breakdown, perf::Part::sync, perf::SubPart::sync_head_read);
     const std::size_t row_bytes = vocab_ * sizeof(float);
     ttnn::copy_to_host(
         shape_.device.mesh_command_queue(0),

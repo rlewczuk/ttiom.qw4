@@ -53,6 +53,46 @@ enum class Write : std::uint8_t { p, l2, l3, e0, e };
 inline constexpr std::size_t kWrites = 5;
 inline constexpr std::array<std::string_view, kWrites> kWriteNames{"p", "l2", "l3", "e0", "e"};
 
+// Sub-terms of engram, sync and routing, timed exclusively alongside Part for the perf_subterms diag.
+enum class SubPart : std::uint8_t {
+    engram_hash,
+    engram_issue,
+    engram_wait,
+    sync_p_compute,
+    sync_p_write,
+    sync_e0,
+    sync_e,
+    sync_l2,
+    sync_l3,
+    sync_head_read,
+    sync_l1_read,
+    routing_pick,
+    routing_split,
+    routing_observe,
+    routing_count,
+    routing_tick,
+    routing_trace
+};
+inline constexpr std::size_t kSubParts = 17;
+inline constexpr std::array<std::string_view, kSubParts> kSubPartNames{
+    "engram_hash_ms",
+    "engram_issue_ms",
+    "engram_wait_ms",
+    "sync_p_compute_ms",
+    "sync_p_write_ms",
+    "sync_e0_ms",
+    "sync_e_ms",
+    "sync_l2_ms",
+    "sync_l3_ms",
+    "sync_head_read_ms",
+    "sync_l1_read_ms",
+    "routing_pick_ms",
+    "routing_split_ms",
+    "routing_observe_ms",
+    "routing_count_ms",
+    "routing_tick_ms",
+    "routing_trace_ms"};
+
 // Demand latencies in ms, log-spaced bins; summable, like Totals' other fields. Bin 0 holds values below kMinMs
 // (NaN and negatives too), the last bin those at or above kMaxMs, bin i in between [kMinMs·2^((i−1)/32),
 // kMinMs·2^(i/32)). p50 reports the bin's geometric midpoint: within 2^(1/64) (±1.1 %) of the true median.
@@ -124,9 +164,10 @@ inline LatencyHistogram operator-(const LatencyHistogram& a, const LatencyHistog
 
 // Totals since construction; the engine takes deltas around each phase.
 struct Totals {
-    std::array<double, kParts> ms{};  // by Part
-    std::uint64_t steps = 0;          // LayerStack::run calls (prefill chunks, decode and score windows)
-    std::uint64_t writes = 0;         // host → device writes
+    std::array<double, kParts> ms{};         // by Part
+    std::array<double, kSubParts> sub_ms{};  // by SubPart (subdivisions of engram, sync, routing)
+    std::uint64_t steps = 0;                 // LayerStack::run calls (prefill chunks, decode and score windows)
+    std::uint64_t writes = 0;                // host → device writes
     std::array<std::uint64_t, kWrites> class_writes{};  // the same, by Write
     std::uint64_t readbacks = 0;                        // blocking device → host reads
     std::uint64_t replays = 0;                          // trace replays
@@ -151,6 +192,8 @@ struct Totals {
 
     double& operator[](Part p) { return ms[static_cast<std::size_t>(p)]; }
     double operator[](Part p) const { return ms[static_cast<std::size_t>(p)]; }
+    double& operator[](SubPart p) { return sub_ms[static_cast<std::size_t>(p)]; }
+    double operator[](SubPart p) const { return sub_ms[static_cast<std::size_t>(p)]; }
     double sum_ms() const {
         double s = 0;
         for (const double v : ms) {
@@ -164,6 +207,9 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     Totals d;
     for (std::size_t i = 0; i < kParts; ++i) {
         d.ms[i] = a.ms[i] - b.ms[i];
+    }
+    for (std::size_t i = 0; i < kSubParts; ++i) {
+        d.sub_ms[i] = a.sub_ms[i] - b.sub_ms[i];
     }
     d.steps = a.steps - b.steps;
     d.writes = a.writes - b.writes;
@@ -193,6 +239,9 @@ inline Totals operator+(const Totals& a, const Totals& b) {
     Totals s;
     for (std::size_t i = 0; i < kParts; ++i) {
         s.ms[i] = a.ms[i] + b.ms[i];
+    }
+    for (std::size_t i = 0; i < kSubParts; ++i) {
+        s.sub_ms[i] = a.sub_ms[i] + b.sub_ms[i];
     }
     s.steps = a.steps + b.steps;
     s.writes = a.writes + b.writes;
@@ -389,17 +438,21 @@ public:
     // every scope is charged to nothing (the engine's other_ms).
     class Scope {
     public:
-        Scope(Breakdown* b, Part part) : b_(b != nullptr && b->timed() ? b : nullptr) {
+        Scope(Breakdown* b, Part part, std::optional<SubPart> sub = std::nullopt) :
+            b_(b != nullptr && b->timed() ? b : nullptr) {
             if (b_ != nullptr) {
                 b_->charge(b_->now());
                 outer_ = b_->current_;
+                outer_sub_ = b_->current_sub_;
                 b_->current_ = static_cast<int>(part);
+                b_->current_sub_ = sub ? static_cast<int>(*sub) : -1;
             }
         }
         ~Scope() {
             if (b_ != nullptr) {
                 b_->charge(b_->now());
                 b_->current_ = outer_;
+                b_->current_sub_ = outer_sub_;
             }
         }
         Scope(const Scope&) = delete;
@@ -408,20 +461,25 @@ public:
     private:
         Breakdown* b_;
         int outer_ = -1;
+        int outer_sub_ = -1;
     };
 
 private:
     void charge(Clock::time_point t) {
+        const double dt = std::chrono::duration<double, std::milli>(t - since_).count();
         if (current_ >= 0) {
-            totals_.ms[static_cast<std::size_t>(current_)] +=
-                std::chrono::duration<double, std::milli>(t - since_).count();
+            totals_.ms[static_cast<std::size_t>(current_)] += dt;
+        }
+        if (current_sub_ >= 0) {
+            totals_.sub_ms[static_cast<std::size_t>(current_sub_)] += dt;
         }
         since_ = t;
     }
 
     Options options_;
     Totals totals_;
-    int current_ = -1;  // the Part being charged; -1: none
+    int current_ = -1;      // the Part being charged; -1: none
+    int current_sub_ = -1;  // the SubPart being charged; -1: none
     Clock::time_point since_{};
     std::vector<SegmentTimes> segments_;
     std::vector<Clock::time_point> landed_;  // layer_events: per layer, its L1 readback's time

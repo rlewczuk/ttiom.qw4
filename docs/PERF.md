@@ -45,6 +45,67 @@ Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A deco
 - `summary.md`'s table: one row per component, prefill ms over the whole 8,192-token prompt with its share of prefill's `total_ms`, decode ms per step with its share; then the counts (prefill: over the prompt, decode: per step). The median over runs, per component.
 - `perf_layers` (sync_segments) and `perf_events` (layer_events): their per-layer arrays hold one entry per layer (40). `a_ms[L]` is A_L from its enqueue to the end of its Finish, layer L−1's combine at its head; `b_ms[L]` the Shared Expert and the Hot Experts; the gap between `device_a_ms` per step and Σ `a_ms` is what the normal mode overlaps.
 - Per-class writes (`perf_writes` diag after each request's `final` when `perf.breakdown` is on and `log.level` is `info`): `{"id", "perf_writes": {"phase", "steps", "p", "l2", "l3", "e0", "e"}}`, each the mean writes per step (`docs/ENGINE-JSONL.md` § stderr): P step tables, L2 Hot pick tables, L3 Cold sum staging, E0 embedding rows, E Engram rows (`docs/architecture.md` § 3.5).
+- Sub-term timers (`perf_subterms` diag, emitted right after `perf_writes` when `perf.breakdown` is on and `log.level` is `info`): `{"id", "perf_subterms": {"phase", "steps", "engram_hash_ms", "engram_issue_ms", "engram_wait_ms", "sync_p_compute_ms", "sync_p_write_ms", "sync_e0_ms", "sync_e_ms", "sync_l2_ms", "sync_l3_ms", "sync_head_read_ms", "sync_l1_read_ms", "routing_pick_ms", "routing_split_ms", "routing_observe_ms", "routing_count_ms", "routing_tick_ms", "routing_trace_ms"}}`, phase-total ms splitting `engram_ms`, `sync_ms` and `routing_ms` exclusively (`include/ttiom/perf/breakdown.hpp`).
+
+### Engine-level prefill extras
+
+How to measure and repeat the engine-vs-runner 8,192-id prefill breakdown (`007-QWEN4-35B/QWEN-PERF/FIXES/PREFILL-HOST-EXTRAS`, repeatable by `REMEASURE`):
+
+- **Commands and configuration** (on `ttb1`, `RelWithDebInfo`, `memory.cap_mib=49152`, quiet machine `load1 < 16`, `io full avg60 < 5`, inside `scripts/device-run --device --ram`):
+  1. Runner baseline (4 chunks, `P = 0`, profiler off):
+     ```sh
+     build/test/perf/test_segment_profile --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+       --mode prefill --chunks 4 --profiler off --out "$TTIOM_TMP_DIR/prefill-runner"
+     ```
+  2. Engine 8k warm (`--runs 2`) and cold (`--runs 1 --cold`):
+     ```sh
+     uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+       --runs 2 --set memory.cap_mib=49152 --timeout 1200 --out "$TTIOM_TMP_DIR/prefill-warm"
+     uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+       --runs 1 --cold --set memory.cap_mib=49152 --timeout 1200 --out "$TTIOM_TMP_DIR/prefill-cold"
+     ```
+  3. CQ back-pressure & pure L1 transfer isolation (`perf.sync_segments=true`):
+     ```sh
+     uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+       --runs 1 --set memory.cap_mib=49152 --set perf.sync_segments=true --timeout 1200 \
+       --out "$TTIOM_TMP_DIR/prefill-sync"
+     ```
+  4. First-sight program compiles: send the 8,192-id speed prompt (`python/src/ttiom/eval/data/qwen4/speed-prompt.ids.json`, `max_tokens=1`, `temperature=0`) twice to one `build/ttiom --set memory.cap_mib=49152 --set prompt_cache.host.mib=0 --set placement.profile.shipped_only=true` process after waiting for `ready`, `cache_loaded` and `host_cache_loaded`; `r1 − r2` `dispatch_ms` isolates first-sight program compiles.
+- **Reading the table:** extract `engram_*`, `sync_*` and `routing_*` from the `perf_subterms` diags in `default/engine.stderr.jsonl`, `sync_l1_read_ms` and base `sync_l2_ms` from the `perf.sync_segments=true` run, and first-sight compiles from `r1 − r2`.
+
+Baseline on `main` `f13c8ee5` + `perf_subterms` (`bca9fc00`, `ttb1`, 2026-12-14, warm median unless marked; gap vs 4 × clean runner chunks 0–2 mean `6,369.9 ms`, raw 4-chunk sum `6,753.5 ms` with chunk 3's +423 ms compile spike):
+
+| term | ms per 8k | what | after |
+|---|---:|---|---|
+| **Totals: engine prefill `total_ms`** | **6,347.8** | `ttiom-eval speed --runs 2` warm median (`1,290.5 tok/s`; decode `22.63 tok/s`) | n/a (Deliverable 1 only: `H < 300 ms`) |
+| **Totals: 4 × runner chunk wall** | **6,369.9** | `test_segment_profile --mode prefill --chunks 4 --profiler off` (4 × chunks 0–2 mean; raw 4-chunk sum `6,753.5`) | — |
+| **Totals: gap (engine − 4 × runner)** | **−22.1** | `6,347.8 − 6,369.9` (`−405.7` vs raw 4-chunk sum) | — |
+| `engram`: hash | 0.20 | `Lookup::begin` (`src/engram/lookup.cpp`) — host-overlappable | — |
+| `engram`: issue | 4.24 | `EngramStage::begin` / `RowReader::issue` (`src/engram/stage.cpp`) — host-overlappable | — |
+| `engram`: read wait, warm | 28.08 | `EngramStage::upload_rows` (`src/engram/stage.cpp`; run 1 `56.16`, run 2 `0.004`) — host-overlappable | — |
+| `engram`: read wait, `--cold` *(outside warm sum)* | 16.84 | `EngramStage::upload_rows` under `--cold` (total cold `engram_ms` `21.12`) — host-overlappable | — |
+| `sync`: P tables compute | 0.20 | `Runtime::run` `tables()` (`src/dense/layer_stack.cpp`) — host-overlappable | — |
+| `sync`: P tables write | 0.26 | `Runtime::run` `write_tables()` (`src/dense/layer_stack.cpp`) — host-overlappable | — |
+| `sync`: E0 gather + write | 3.54 | `Runtime::write_e0` (`src/dense/layer_stack.cpp`) — host-overlappable | — |
+| `sync`: E upload write | 1.72 | `EngramStage::upload_rows` (`src/engram/stage.cpp`) — host-overlappable | — |
+| `sync`: L2 and pass tables (base) | 61.43 | `MoeStep::route_body` `write_picks` (`src/moe/moe_step.cpp`; `sync_segments` value; runner `sync` `64.3`) — device work | — |
+| `sync`: L2 CQ back-pressure | 20.81 | Excess `sync_l2_ms` (`82.24 − 61.43`) — back-pressure | — |
+| `sync`: L3 Cold staging | 0.01 | `MoeStep::write_cold_rows` (`src/moe/moe_step.cpp`, 0 writes, 100% Hot) — host-removable | — |
+| `sync`: readbacks after head | 0.00 | `HeadReadback` (`src/dense/head_readback.cpp`; first sample in decode) — device work | — |
+| `sync`: L1 transfer *(under `sync_segments`)* | 57.34 | `Runtime::read_staging` (`src/dense/layer_stack.cpp`, 160 readbacks) — device work | — |
+| `routing`: router `pick` | 226.86 | `Runtime::route_rows` (`src/dense/layer_stack.cpp`; shared with runner, `PREFILL-ROUTE-REST`) — shared with runner | — |
+| `routing`: Hot/Cold split | 14.51 | `MoeStep::route` (`src/moe/moe_step.cpp`; shared with runner) — shared with runner | — |
+| `routing`: Policy `observe` | 3.23 | `MoeStep::observe` → `Policy::observe` (`src/moe/moe_step.cpp`) — host-overlappable | — |
+| `routing`: `UsageProfile::count` | 0.02 | `MoeStep::observe` → `profile.count` (`src/moe/moe_step.cpp`) — host-overlappable | — |
+| `routing`: Policy `tick` / release | 0.29 | `MoeStep::tick` / `end` (`src/moe/moe_step.cpp`) — host-removable | — |
+| `routing`: routing trace | 0.00 | `TraceRecorder` (`src/moe/moe_step.cpp`; off) — host-removable | — |
+| `dispatch` over runner: first-sight compiles | 72.10 | `r1 − r2` `dispatch_ms` (`483.6 − 411.5`; net wall `22.4 ms`) — host-removable | — |
+| `dispatch` over runner: CQ back-pressure | 180.30 | Excess `dispatch_ms` (`665.8 − 413.4 − 72.1`) — back-pressure | — |
+| `promotion_ms` | 6.50 | `MoeStep::begin` initial-load `commit()` (`src/moe/moe_step.cpp`; `0.02 ms` on `r2`) — host-removable | — |
+| `device_a` difference | −141.50 | `5,309.2 − 5,450.7` (shifted into CQ back-pressure) — back-pressure / device work | — |
+| `other` difference | −185.70 | `1.0 − 186.7` (runner untimed Engram + harness) — runner-only | — |
+
+Component Δ sum: `−21.9 ms` vs measured gap `−22.1 ms` (within 0.2 ms). **`H` (host-removable + host-overlappable engine-level extras) = `121.4 ms` per 8k** (`< 300 ms` gate; Orchestrator decision 2026-12-14: finish with Deliverable 1 only, no prefill host path changes).
 
 ## Benchmark harness (`ttiom-eval matrix`, `abba`)
 

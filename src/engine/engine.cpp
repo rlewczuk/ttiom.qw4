@@ -101,6 +101,15 @@ json perf_writes(std::string_view phase, const perf::Totals& t) {
     return j;
 }
 
+// The perf_subterms diag's object: the phase's total ms per SubPart (subdivisions of engram, sync and routing).
+json perf_subterms(std::string_view phase, const perf::Totals& t) {
+    json j{{"phase", phase}, {"steps", t.steps}};
+    for (std::size_t i = 0; i < perf::kSubParts; ++i) {
+        j[std::string(perf::kSubPartNames[i])] = t.sub_ms[i];
+    }
+    return j;
+}
+
 // A request's seed when its line has none: drawn at arrival (§ Requests).
 std::uint64_t arrival_seed() {
     std::random_device rd;
@@ -1113,6 +1122,7 @@ void Running::final(
               std::pair{"score", &timings.score}}) {
             if (t->steps > 0) {
                 diag({{"perf_writes", perf_writes(phase, *t)}});
+                diag({{"perf_subterms", perf_subterms(phase, *t)}});
             }
         }
     }

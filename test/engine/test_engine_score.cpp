@@ -321,7 +321,7 @@ TEST_SUITE("score") {
         REQUIRE(record.windows.size() == 1);
         CHECK(record.windows[0].length == 1);
         Lines diag = of(h.err().lines(), "diag", "s");
-        std::erase_if(diag, [](const json& l) { return l.contains("perf_writes"); });
+        std::erase_if(diag, [](const json& l) { return l.contains("perf_writes") || l.contains("perf_subterms"); });
         REQUIRE(diag.size() == 1);
         CHECK(diag[0].at("positions") == 1);
         CHECK(diag[0].contains("score_rows_s"));

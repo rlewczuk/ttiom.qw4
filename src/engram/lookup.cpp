@@ -39,6 +39,7 @@ struct Lookup::State {
     bool begun = false;
     Path path = Path::Decode;  // of the last begin's reads
     Timings timings{};
+    perf::Breakdown* breakdown = nullptr;
 
     State(const EngramFile& f, const HashPolicy& p, const Config& config) :
         policy(p),
@@ -50,7 +51,8 @@ struct Lookup::State {
         layer_ids(layer_ids_of.size()),
         out(layer_ids_of.size()),
         in_flight(layer_ids_of.size(), 0),
-        error(layer_ids_of.size()) {
+        error(layer_ids_of.size()),
+        breakdown(config.breakdown) {
         timings.read_ms.assign(layer_ids_of.size(), 0.0);
         timings.wait_ms.assign(layer_ids_of.size(), 0.0);
         reader.reserve(std::size_t{kChunkRows} * columns);  // no allocation in a step of up to kChunkRows rows
@@ -124,13 +126,16 @@ void Lookup::begin(const dense::Step& step) {
     s.reserve(n);
 
     const auto t0 = Clock::now();
-    s.hashers.hash(step, std::span(s.ids).first(n * layers * s.columns));
-    for (std::size_t r = 0; r < n; ++r) {
-        for (std::size_t t = 0; t < layers; ++t) {
-            std::copy_n(
-                s.ids.begin() + static_cast<std::ptrdiff_t>((r * layers + t) * s.columns),
-                s.columns,
-                s.layer_ids[t].begin() + static_cast<std::ptrdiff_t>(r * s.columns));
+    {
+        const perf::Scope hash_scope(s.breakdown, perf::Part::engram, perf::SubPart::engram_hash);
+        s.hashers.hash(step, std::span(s.ids).first(n * layers * s.columns));
+        for (std::size_t r = 0; r < n; ++r) {
+            for (std::size_t t = 0; t < layers; ++t) {
+                std::copy_n(
+                    s.ids.begin() + static_cast<std::ptrdiff_t>((r * layers + t) * s.columns),
+                    s.columns,
+                    s.layer_ids[t].begin() + static_cast<std::ptrdiff_t>(r * s.columns));
+            }
         }
     }
     // Zero-filled in place: the vectors keep their storage (a step allocates nothing).

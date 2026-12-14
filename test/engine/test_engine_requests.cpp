@@ -1460,10 +1460,11 @@ TEST_SUITE("requests") {
             CHECK(of(err, "error").size() == 1);
             Lines diags;
             std::copy_if(err.begin(), err.end(), std::back_inserter(diags), [](const json& l) {
-                return l.at("type") == "diag" && !l.contains("perf_writes");
+                return l.at("type") == "diag" && !l.contains("perf_writes") && !l.contains("perf_subterms");
             });
             if (std::string_view(level) == "info") {
-                CHECK(of(err, "diag").size() == 6);  // and per request a perf_writes per phase: prefill, decode
+                // request + perf_writes + perf_subterms per phase (prefill, decode)
+                CHECK(of(err, "diag").size() == 10);
                 REQUIRE(diags.size() == 2);
                 CHECK(diags[0].at("id") == "a");
                 CHECK(diags[0].at("prompt_tokens") == 1);
@@ -1947,6 +1948,23 @@ TEST_SUITE("requests") {
             CHECK(w.at("p") == 1.0);  // the fake backend's one write per step
             for (const char* c : {"l2", "l3", "e0", "e"}) {
                 CHECK(w.at(c) == 0.0);
+            }
+        }
+        Lines subterms;
+        std::copy_if(err.begin(), err.end(), std::back_inserter(subterms), [](const json& l) {
+            return l.at("type") == "diag" && l.contains("perf_subterms");
+        });
+        REQUIRE(subterms.size() == 3);
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CAPTURE(i);
+            const auto& [id, phase, steps] = want[i];
+            CHECK(subterms[i].at("id") == id);
+            const json& st = subterms[i].at("perf_subterms");
+            CHECK(st.at("phase") == phase);
+            CHECK(st.at("steps") == steps);
+            for (const std::string_view name : ttiom::perf::kSubPartNames) {
+                CHECK(st.contains(std::string(name)));
+                CHECK(st.at(std::string(name)).get<double>() >= 0.0);
             }
         }
     }

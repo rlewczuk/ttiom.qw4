@@ -468,6 +468,7 @@ struct MoeStep::Impl {
         placement::LayerTiming& t = timings[pending->layer];
         t.layer_ms = ms_since(layer_start);
         if (trace != nullptr && !sweeping()) {
+            const perf::Scope tr(bd(), perf::Part::routing, perf::SubPart::routing_trace);
             trace->step(*pending, t);
         }
         pending.reset();
@@ -1135,7 +1136,7 @@ struct MoeStep::Impl {
                 ", the backend's dims are " + std::to_string(dims.picks) + " picks and " + std::to_string(dims.layers) +
                 " layers");
         }
-        const perf::Scope routing(bd(), perf::Part::routing);
+        const perf::Scope routing(bd(), perf::Part::routing, perf::SubPart::routing_split);
         if (in.chunks > 1) {
             route_chunk(in);
             return 0;
@@ -1314,7 +1315,7 @@ struct MoeStep::Impl {
         }
         try {
             if (placement.slots[in.layer] > 0) {
-                const perf::Scope write(bd(), perf::Part::sync);
+                const perf::Scope write(bd(), perf::Part::sync, perf::SubPart::sync_l2);
                 perf::count_writes(
                     bd(),
                     perf::Write::l2,
@@ -1546,7 +1547,7 @@ struct MoeStep::Impl {
     // zeroes what is not 0 yet: zeros after zeros write nothing.
     void write_cold_rows(int R, int rows, int first, bool any) {
         int& dirty = cold_rows[R];
-        const perf::Scope write(bd(), perf::Part::sync);
+        const perf::Scope write(bd(), perf::Part::sync, perf::SubPart::sync_l3);
         std::vector<dense::E0Region> regions;
         if (any) {
             regions = dense::e0_regions(dirty, rows);
@@ -1705,11 +1706,14 @@ struct MoeStep::Impl {
     // The Policy's observe and the Usage Profile's count of the pending layer: host-only, so they run while the
     // write gate is open.
     void observe(const placement::LayerStep& step) {
-        const perf::Scope routing(bd(), perf::Part::routing);
         if (!options.forced) {
+            const perf::Scope obs(bd(), perf::Part::routing, perf::SubPart::routing_observe);
             policy->observe(step);
         }
-        profile.count(step);
+        {
+            const perf::Scope cnt(bd(), perf::Part::routing, perf::SubPart::routing_count);
+            profile.count(step);
+        }
     }
 
     // Where the Policy does not decide (a forced placement, a step that does not tick: chunk steps never admit), the
@@ -1733,7 +1737,7 @@ struct MoeStep::Impl {
             .hints = {},
             .transients = tick_transients,
             .io = backend->io()};
-        const perf::Scope routing(bd(), perf::Part::routing);
+        const perf::Scope routing(bd(), perf::Part::routing, perf::SubPart::routing_tick);
         placement::Decisions d;
         if (options.forced) {
             release(d);
@@ -1771,6 +1775,7 @@ struct MoeStep::Impl {
             publish_heat();
         }
         if (trace != nullptr) {
+            const perf::Scope tr(bd(), perf::Part::routing, perf::SubPart::routing_trace);
             trace->tick(t, d, session);
         }
         results.clear();
@@ -1814,7 +1819,7 @@ struct MoeStep::Impl {
             tick(decode ? placement::Phase::decode : placement::Phase::score, ticked, first);
         } else {
             // A step that does not tick (a chunk, or prompt rows only) releases its transients all the same.
-            const perf::Scope routing(bd(), perf::Part::routing);
+            const perf::Scope routing(bd(), perf::Part::routing, perf::SubPart::routing_tick);
             placement::Decisions d;
             release(d);
             const perf::Scope apply(bd(), perf::Part::promotion);
@@ -1841,6 +1846,7 @@ struct MoeStep::Impl {
                 const placement::LayerStep s = layer_step(layer, first, rows, step);
                 observe(s);
                 if (trace != nullptr) {
+                    const perf::Scope tr(bd(), perf::Part::routing, perf::SubPart::routing_trace);
                     const bool last_chunk = c + 1 == sw.first_row.size();
                     trace->step(s, last_chunk ? timings[layer] : placement::LayerTiming{});
                 }
