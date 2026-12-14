@@ -201,9 +201,69 @@ def test_bfp8_equals_the_tt_metal_fixture(fmt, fixture, dtype):
 
 def test_bfp8_values_are_exact_in_bf16():
     x = gaussian((64, 256), seed=10).float() * torch.exp2(torch.randint(-30, 30, (64, 1)).float())
-    for fmt in ("bfp8", "mxfp4", "mxfp4s"):
+    for fmt in ("bfp8", "bfp4", "mxfp4", "mxfp4s"):
         v = rtn.fake(x, fmt)
         assert bits_equal(v, v.bfloat16().float()), fmt
+
+
+# BFP4_b
+
+
+def test_bfp4_packing_rules_and_decode():
+    """Worked examples against convert_u32_to_bfp<Bfp4_b, false>: shared exp = max biased exp of 16, RNE ties to even,
+    saturation at 7, zero magnitude clears sign (+0), subnormals/zeros -> 0."""
+    row0 = torch.tensor(
+        [
+            1.0,  # m=4, rest=0 -> 4 (1.0)
+            1.5,  # m=6, rest=0 -> 6 (1.5)
+            -1.75,  # m=7, rest=0, neg -> 8|7=15 (-1.75)
+            1.875,  # m=7, tie, odd -> 8 clamped to 7 (1.75)
+            1.625,  # m=6, tie, even -> 6 (1.5)
+            0.5,  # m=2, rest=0 -> 2 (0.5)
+            0.25,  # m=1, rest=0 -> 1 (0.25)
+            0.125,  # m=0, tie, even -> 0 (0.0)
+            -0.125,  # m=0, tie, even -> +0 (sign cleared)
+            0.375,  # m=1, tie, odd -> 2 (0.5)
+            -0.375,  # m=1, tie, odd, neg -> 8|2=10 (-0.5)
+            0.126,  # m=0, rest > tie -> 1 (0.25)
+            -0.0,  # zero -> +0
+            1e-40,  # subnormal -> +0
+            -1e-40,  # neg subnormal -> +0
+            0.0,  # zero -> +0
+        ],
+        dtype=torch.float32,
+    )
+    row1 = torch.zeros(16, dtype=torch.float32)  # all-zero block -> shared exp 0, all +0
+    row2 = torch.tensor([-0.0] * 16, dtype=torch.float32)  # negative zeros -> +0
+    x = torch.stack([row0, row1, row2])
+
+    exps, sm = rtn.bfp4(x)
+    assert exps.shape == (3, 1) and sm.shape == (3, 16)
+    assert exps.dtype == torch.uint8 and sm.dtype == torch.uint8
+    assert exps[:, 0].tolist() == [127, 0, 0]
+    assert sm[0].tolist() == [4, 6, 15, 7, 6, 2, 1, 0, 0, 2, 10, 1, 0, 0, 0, 0]
+    assert sm[1].tolist() == [0] * 16
+    assert sm[2].tolist() == [0] * 16
+
+    want0 = torch.tensor(
+        [1.0, 1.5, -1.75, 1.75, 1.5, 0.5, 0.25, 0.0, 0.0, 0.5, -0.5, 0.25, 0.0, 0.0, 0.0, 0.0],
+        dtype=torch.float32,
+    )
+    got = rtn.decode_bfp4(exps, sm)
+    assert bits_equal(got[0], want0)
+    assert bits_equal(got[1], torch.zeros(16))
+    assert bits_equal(got[2], torch.zeros(16))
+    assert bits_equal(rtn.fake(x, "bfp4"), got)
+
+
+def test_bfp4_shape_and_format_registration():
+    assert "bfp4" in rtn.FORMATS
+    assert rtn.BLOCK["bfp4"] == 16
+    with pytest.raises(ValueError, match=r"\[2, 24\].*multiple of the block 16"):
+        rtn.bfp4(torch.zeros(2, 24))
+    x = gaussian((8, 64), seed=11)
+    got = rtn.fake(x, "bfp4")
+    assert got.shape == x.shape and got.dtype == torch.float32
 
 
 def test_the_host_packer_and_the_device_differ_on_ties():

@@ -8,8 +8,8 @@ Teacher lists the formats and their oracles; the Qwen Teacher's fake quantizatio
 
 import torch
 
-FORMATS = ("bf16", "mxfp4", "mxfp4s", "bfp8", "bfp8tc", "q8_0", "iq4_nl")
-BLOCK = {"bf16": 1, "mxfp4": 32, "mxfp4s": 32, "bfp8": 16, "bfp8tc": 16, "q8_0": 32, "iq4_nl": 32}
+FORMATS = ("bf16", "mxfp4", "mxfp4s", "bfp8", "bfp8tc", "bfp4", "q8_0", "iq4_nl")
+BLOCK = {"bf16": 1, "mxfp4": 32, "mxfp4s": 32, "bfp8": 16, "bfp8tc": 16, "bfp4": 16, "q8_0": 32, "iq4_nl": 32}
 
 # ttiom.convert.coded.S_MIN, S_MAX (coded imports gguf, which the Teacher's venv need not have): the scale bytes the
 # Coded Form's decode is exact for.
@@ -134,6 +134,34 @@ def decode_bfp8(exponents: torch.Tensor, sm: torch.Tensor) -> torch.Tensor:
     return (v * _pow2(e - 127).unsqueeze(-1)).flatten(-2)
 
 
+# BFP4_b: exponent bytes [..., K/16] + sign|magnitude uint8 [..., K] (bits 3 and 2..0)
+
+
+def bfp4(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """(shared exponents uint8 [..., K/16], sign|magnitude uint8 [..., K] in 0..15) by tt-metal's host packer,
+    convert_u32_to_bfp<Bfp4_b, false> (blockfloat_common.cpp): 16-element blocks, shared exponent is the largest
+    biased fp32 exponent of the 16; each value's 24-bit mantissa (hidden 1 added; 0 for zero or denormal) is shifted
+    right by (shared - e), rounded to 3 bits with ties to even, clamped at 7. A zero magnitude drops the sign."""
+    bits = _blocks(x, 16, "bfp4").view(torch.int32)
+    e = (bits >> 23) & 0xFF
+    shared = e.amax(-1, keepdim=True)
+    m = torch.where(e > 0, (bits & 0x7FFFFF) | 0x800000, torch.zeros_like(bits))
+    m = m >> (shared - e).clamp(max=31)
+    rest, m = m & 0x1FFFFF, m >> 21
+    up = (rest > 0x100000) | ((rest == 0x100000) & ((m & 1) == 1))
+    m = (m + up.int()).clamp(max=7)
+    sign = ((bits < 0) & (m > 0)).int() << 3
+    return shared.squeeze(-1).to(torch.uint8), (sign | m).to(torch.uint8).flatten(-2)
+
+
+def decode_bfp4(exponents: torch.Tensor, sm: torch.Tensor) -> torch.Tensor:
+    """magnitude · 2^(shared − 129), signed."""
+    v = (sm & 0x7).float() * 2.0**-2
+    v = torch.where((sm & 0x8) != 0, -v, v).unflatten(-1, (-1, 16))
+    e = exponents.int().clamp(min=1)  # a zero exponent has only zero magnitudes
+    return (v * _pow2(e - 127).unsqueeze(-1)).flatten(-2)
+
+
 # GGUF blocks: Q8_0 (fp16 d, 32 int8) and IQ4_NL (fp16 d, 16 bytes of nibbles), [..., K/32 · block bytes]
 
 
@@ -210,6 +238,8 @@ def fake(x: torch.Tensor, fmt: str) -> torch.Tensor:
         return decode_bfp8(*bfp8(x)).view(x.shape)
     if fmt == "bfp8tc":
         return decode_bfp8(*bfp8tc(x)).view(x.shape)
+    if fmt == "bfp4":
+        return decode_bfp4(*bfp4(x)).view(x.shape)
     if fmt == "q8_0":
         return decode_q8_0(q8_0(x)).view(x.shape)
     if fmt == "iq4_nl":

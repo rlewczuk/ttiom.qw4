@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/allocator.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
 #include <tt-metalium/mesh_device.hpp>
@@ -68,6 +69,21 @@
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/operations/transformer/concatenate_heads/concatenate_heads.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
+
+#if __has_include(<ttnn/operations/experimental/deepseek_prefill/moe_fused_swiglu/device/moe_fused_swiglu_types.hpp>)
+#include <ttnn/operations/experimental/deepseek_prefill/moe_fused_swiglu/moe_fused_swiglu.hpp>
+#define TTIOM_HAS_MOE_FUSED_SWIGLU 1
+#else
+#define TTIOM_HAS_MOE_FUSED_SWIGLU 0
+#endif
+
+#if __has_include( \
+    <ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/unified_routed_expert_ffn_types.hpp>)
+#include <ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/unified_routed_expert_ffn.hpp>
+#define TTIOM_HAS_UNIFIED_ROUTED_EXPERT_MOE 1
+#else
+#define TTIOM_HAS_UNIFIED_ROUTED_EXPERT_MOE 0
+#endif
 
 #include "dense/compute_config.hpp"
 #include "dense/dram_sharded.hpp"
@@ -2465,6 +2481,500 @@ void add_gdn_step(Table& t) {
     t.push_back({"gdn_step/mix", 20, 0, bench(mix)});
 }
 
+// ---- bfp4_hot: stock ttnn ops on BFLOAT4_B tiles at Qwen4-35B-A3B Routed Expert shapes (gate/up K 2048 N 512,
+// down K 512 N 2048; S = 64 and 256 slots; zero-copy at_address alias over [1, S, P, 144] UINT32 ROW_MAJOR, 576 B/tile)
+// plus contract probes (scan/indexed/grouped bitwise equality, run-to-run, eager == replay, row independence,
+// inactive/padding +0, zero DRAM allocation inside trace capture).
+
+PageView bfp4_nd_view(const Tensor& base, const std::vector<std::uint32_t>& dims, Layout layout, DataType dtype) {
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape(ttsl::SmallVector<std::uint32_t>(dims.begin(), dims.end())),
+        tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(layout), base.memory_config()));
+    const auto& buffer = base.device_storage().get_mesh_buffer();
+    const std::uint64_t page = base.tensor_spec().compute_page_size_bytes();
+    if (spec.compute_page_size_bytes() != page) {
+        throw std::invalid_argument("bfp4_nd_view: page size mismatch");
+    }
+    if (spec.compute_packed_buffer_size_bytes() != base.tensor_spec().compute_packed_buffer_size_bytes()) {
+        throw std::invalid_argument("bfp4_nd_view: buffer size mismatch");
+    }
+    const tt::tt_metal::distributed::ReplicatedBufferConfig global{.size = spec.compute_packed_buffer_size_bytes()};
+    auto view = tt::tt_metal::distributed::MeshBuffer::create(
+        global, buffer.device_local_config(), buffer.device(), buffer.address());
+    return {Tensor(tt::tt_metal::MeshTensor::from_buffer(std::move(*view), spec)), base};
+}
+
+struct Bfp4Slots {
+    Tensor raw;   // [1, S, P, 144] UINT32 ROW_MAJOR (576 B/page)
+    Tensor view;  // [1, S, N, K] BFLOAT4_B TILE zero-copy alias
+};
+
+Bfp4Slots make_bfp4_slots(
+    ttnn::MeshDevice& dev,
+    std::uint32_t n,
+    std::uint32_t k,
+    std::uint32_t s,
+    bool populate = false,
+    std::uint32_t seed = 42) {
+    const std::uint32_t pages = (n / 32) * (k / 32);
+    Tensor raw = zeros(dev, {1, s, pages, 144}, DataType::UINT32, Layout::ROW_MAJOR);
+    Tensor view = ttiom::dense::page_view(raw, shape({1, s, n, k}), 0, Layout::TILE, DataType::BFLOAT4_B);
+    if (populate) {
+        const std::size_t elems = std::size_t{s} * n * k;
+        Tensor tmp = upload(dev, normal(elems, 0.05F, seed), {1, s, n, k}, DataType::BFLOAT4_B, Layout::TILE);
+        ttnn::copy(tmp, view);
+        finish(dev);
+    }
+    return {std::move(raw), std::move(view)};
+}
+
+mm::MatmulProgramConfig bfp4_prog_cfg(
+    const ttnn::MeshDevice& dev,
+    std::uint32_t m_tiles,
+    std::uint32_t n_tiles,
+    std::uint32_t per_core_n,
+    std::uint32_t in0_block_w,
+    std::uint32_t out_subblock_h = 1,
+    std::uint32_t out_block_h = 1) {
+    const std::uint32_t cores = n_tiles / per_core_n;
+    const CoreCoord grid = dev.compute_with_storage_grid_size();
+    std::uint32_t cy = std::min(static_cast<std::uint32_t>(grid.y), cores);
+    while (cores % cy != 0 || cores / cy > grid.x) {
+        --cy;
+    }
+    return mm::MatmulMultiCoreReuseMultiCast1DProgramConfig{
+        .compute_with_storage_grid_size = CoreCoord(cores / cy, cy),
+        .in0_block_w = in0_block_w,
+        .out_subblock_h = out_subblock_h,
+        .out_subblock_w = 1,
+        .out_block_h = out_block_h,
+        .out_block_w = per_core_n,
+        .per_core_M = m_tiles,
+        .per_core_N = per_core_n,
+        .fuse_batch = false,
+        .fused_activation = std::nullopt,
+        .mcast_in0 = true,
+        .hop_cores = {}};
+}
+
+ttnn::DeviceComputeKernelConfig bfp4_compute_cfg(const ttnn::MeshDevice& dev, bool l1_acc) {
+    return ttnn::init_device_compute_kernel_config(
+        dev.arch(),
+        std::nullopt,
+        MathFidelity::LoFi,
+        /*default_approx_mode=*/false,
+        /*default_fp32_acc=*/true,
+        /*default_l1_acc=*/l1_acc);
+}
+
+void call_bfp4_sparse(
+    const Tensor& a,
+    const Tensor& b,
+    const Tensor& sparsity,
+    const mm::MatmulProgramConfig& cfg,
+    bool a_sparse,
+    DataType odt,
+    const ttnn::DeviceComputeKernelConfig& compute,
+    const Tensor& out,
+    const std::optional<Tensor>& indices = std::nullopt) {
+    (void)ttnn::sparse_matmul(
+        a,
+        b,
+        sparsity,
+        cfg,
+        /*nnz=*/std::nullopt,
+        a_sparse,
+        /*is_input_b_sparse=*/true,
+        /*memory_config=*/std::nullopt,
+        odt,
+        compute,
+        /*core_grid=*/std::nullopt,
+        /*output_tile=*/std::nullopt,
+        out,
+        /*global_cb=*/std::nullopt,
+        /*sub_device_id=*/std::nullopt,
+        indices,
+        /*bias=*/std::nullopt,
+        /*prefetcher_pipes=*/{},
+        /*transpose_b=*/true);
+}
+
+std::vector<std::uint32_t> read_row_bits(
+    const Tensor& t, std::uint32_t group, std::uint32_t row, std::uint32_t rows_per_group, std::uint32_t cols) {
+    const std::vector<float> v = host_values(t);
+    const std::size_t base = (std::size_t{group} * rows_per_group + row) * cols;
+    std::vector<std::uint32_t> bits(cols);
+    for (std::uint32_t c = 0; c < cols; ++c) {
+        bits[c] = std::bit_cast<std::uint32_t>(v[base + c]);
+    }
+    return bits;
+}
+
+std::size_t count_bit_diffs(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b) {
+    if (a.size() != b.size()) {
+        return std::max(a.size(), b.size());
+    }
+    std::size_t diff = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        diff += static_cast<std::size_t>(a[i] != b[i]);
+    }
+    return diff;
+}
+
+std::size_t run_bfp4_sparse_probes(ttnn::MeshDevice& dev, bool l1_acc) {
+    namespace trace = ttnn::operations::trace;
+    constexpr std::uint32_t kS = 64;
+    constexpr std::uint32_t kG = 8;
+    const std::vector<std::uint32_t> active = {0, 8, 13, 21, 32, 40, 48, 56};
+    const std::vector<std::uint32_t> active_alt = {1, 9, 14, 22, 33, 41, 49, 57};
+    constexpr std::uint32_t kTestSlot = 13;
+    constexpr std::uint32_t kTestGroup = 2;  // active[2] == 13
+    constexpr std::uint32_t kTestRow = 5;
+    const auto compute = bfp4_compute_cfg(dev, l1_acc);
+    std::size_t total_failures = 0;
+
+    struct ProbeShape {
+        const char* name;
+        std::uint32_t n, k;
+        DataType odt;
+        bool down;
+    };
+    const ProbeShape shapes[] = {
+        {"gate", 512, 2048, DataType::BFLOAT16, false},
+        {"down", 2048, 512, DataType::FLOAT32, true},
+    };
+    for (const ProbeShape& sh : shapes) {
+        const Bfp4Slots slots = make_bfp4_slots(dev, sh.n, sh.k, kS, /*populate=*/true, 100 + sh.n);
+        const Tensor mask = mx_mask_tensor(dev, active, kS);
+        const std::vector<std::uint16_t> idx_vec(active.begin(), active.end());
+        Tensor idx_t = Tensor::from_vector(idx_vec, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1, 1, 1, kG}), &dev);
+        const auto cfg32 = bfp4_prog_cfg(dev, 1, sh.n / 32, 1, 8);
+
+        // Seeded x rows: for gate shared [1, 1, 32, K]; for down per-slot [1, S, 32, K] with group kTestGroup's row
+        // matching slot kTestSlot's row.
+        const std::vector<float> x_base = normal(std::size_t{R} * sh.k, sh.down ? 0.05F : 1.0F, 200 + sh.n);
+        const Tensor x_shared = upload(dev, x_base, {1, 1, R, sh.k}, DataType::BFLOAT16);
+        std::vector<float> x_s_vec(std::size_t{kS} * R * sh.k, 0.0F);
+        for (std::uint32_t s = 0; s < kS; ++s) {
+            std::copy(x_base.begin(), x_base.end(), x_s_vec.begin() + std::size_t{s} * R * sh.k);
+        }
+        const Tensor x_scan = sh.down ? upload(dev, x_s_vec, {1, kS, R, sh.k}, DataType::BFLOAT16) : x_shared;
+        std::vector<float> x_g_vec(std::size_t{kG} * R * sh.k, 0.0F);
+        for (std::uint32_t g = 0; g < kG; ++g) {
+            std::copy(x_base.begin(), x_base.end(), x_g_vec.begin() + std::size_t{g} * R * sh.k);
+        }
+        const Tensor x_copied = upload(dev, x_g_vec, {1, kG, R, sh.k}, DataType::BFLOAT16);
+
+        // Probe 5 + baseline scan: pre-fill out with non-zero sentinel (-1.25f) before mask scan.
+        Tensor out_scan_4d =
+            upload(dev, std::vector<float>(std::size_t{kS} * R * sh.n, -1.25F), {1, kS, R, sh.n}, sh.odt);
+        const PageView out_scan = sh.down ? PageView{out_scan_4d, out_scan_4d}
+                                          : bfp4_nd_view(out_scan_4d, {1, 1, 1, kS, R, sh.n}, Layout::TILE, sh.odt);
+        call_bfp4_sparse(x_scan, slots.view, mask, cfg32, sh.down, sh.odt, compute, out_scan.view);
+        finish(dev);
+        const auto scan_bits = read_row_bits(out_scan_4d, kTestSlot, kTestRow, R, sh.n);
+
+        // Probe 5 check: every inactive slot's every element must be exact +0.0 (bit pattern 0x00000000).
+        std::size_t inactive_nonzero = 0;
+        {
+            const std::vector<float> all_vals = host_values(out_scan_4d);
+            std::vector<bool> is_active(kS, false);
+            for (const std::uint32_t s : active) {
+                is_active[s] = true;
+            }
+            const std::size_t slot_elems = std::size_t{R} * sh.n;
+            for (std::uint32_t s = 0; s < kS; ++s) {
+                if (is_active[s]) {
+                    continue;
+                }
+                for (std::size_t i = 0; i < slot_elems; ++i) {
+                    if (std::bit_cast<std::uint32_t>(all_vals[std::size_t{s} * slot_elems + i]) != 0U) {
+                        ++inactive_nonzero;
+                    }
+                }
+            }
+        }
+
+        // Probe 1a: indexed copied-x G=8 vs scan.
+        Tensor out_idx_copied = zeros(dev, {1, kG, R, sh.n}, sh.odt);
+        call_bfp4_sparse(x_copied, slots.view, mask, cfg32, true, sh.odt, compute, out_idx_copied, idx_t);
+        finish(dev);
+        const std::size_t diff_idx_copied =
+            count_bit_diffs(scan_bits, read_row_bits(out_idx_copied, kTestGroup, kTestRow, R, sh.n));
+
+        // Probe 1b: indexed shared-x G=8 vs scan (gate only).
+        std::size_t diff_idx_shared = 0;
+        if (!sh.down) {
+            Tensor out_idx_shared_4d = zeros(dev, {1, kG, R, sh.n}, sh.odt);
+            const PageView out_idx_shared =
+                bfp4_nd_view(out_idx_shared_4d, {1, 1, 1, kG, R, sh.n}, Layout::TILE, sh.odt);
+            call_bfp4_sparse(x_shared, slots.view, mask, cfg32, false, sh.odt, compute, out_idx_shared.view, idx_t);
+            finish(dev);
+            diff_idx_shared =
+                count_bit_diffs(scan_bits, read_row_bits(out_idx_shared_4d, kTestGroup, kTestRow, R, sh.n));
+        }
+
+        // Probe 1c: grouped prefill Mg = 32, 64, 128 (n = 4, slot kTestSlot at group 2) vs scan.
+        std::size_t diff_mg32 = 0, diff_mg64 = 0, diff_mg128 = 0;
+        for (const std::uint32_t mg : {32U, 64U, 128U}) {
+            constexpr std::uint32_t kPrefillG = 4;
+            const std::vector<std::uint16_t> pidx = {0, 8, static_cast<std::uint16_t>(kTestSlot), 21};
+            const Tensor pidx_t =
+                Tensor::from_vector(pidx, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1, 1, 1, kPrefillG}), &dev);
+            std::vector<float> px_vec = normal(std::size_t{kPrefillG} * mg * sh.k, sh.down ? 0.05F : 1.0F, 300 + mg);
+            // Copy row kTestRow of x_base into row kTestRow of group 2.
+            const std::size_t src_off = std::size_t{kTestRow} * sh.k;
+            const std::size_t dst_off = (std::size_t{2} * mg + kTestRow) * sh.k;
+            std::copy(x_base.begin() + src_off, x_base.begin() + src_off + sh.k, px_vec.begin() + dst_off);
+            const Tensor px = upload(dev, px_vec, {1, kPrefillG, mg, sh.k}, DataType::BFLOAT16);
+            Tensor pout = zeros(dev, {1, kPrefillG, mg, sh.n}, sh.odt);
+            const auto pcfg = bfp4_prog_cfg(dev, mg / 32, sh.n / 32, 1, 8);
+            call_bfp4_sparse(px, slots.view, mask, pcfg, true, sh.odt, compute, pout, pidx_t);
+            finish(dev);
+            const std::size_t d = count_bit_diffs(scan_bits, read_row_bits(pout, 2, kTestRow, mg, sh.n));
+            if (mg == 32) {
+                diff_mg32 = d;
+            } else if (mg == 64) {
+                diff_mg64 = d;
+            } else {
+                diff_mg128 = d;
+            }
+        }
+
+        // Probe 2: run-to-run bitwise equality.
+        Tensor out_run2 = zeros(dev, {1, kG, R, sh.n}, sh.odt);
+        call_bfp4_sparse(x_copied, slots.view, mask, cfg32, true, sh.odt, compute, out_run2, idx_t);
+        finish(dev);
+        const std::size_t diff_r2r = sh.odt == DataType::BFLOAT16 ? bf16_differing(out_idx_copied, out_run2)
+                                                                  : differing(out_idx_copied, out_run2);
+
+        // Probe 3 + Probe 6: eager == trace replay (with updated indices) AND zero DRAM allocation inside capture.
+        Tensor out_trace = zeros(dev, {1, kG, R, sh.n}, sh.odt);
+        Tensor out_eager_alt = zeros(dev, {1, kG, R, sh.n}, sh.odt);
+        // Warm up once before measuring DRAM delta inside capture.
+        call_bfp4_sparse(x_copied, slots.view, mask, cfg32, true, sh.odt, compute, out_trace, idx_t);
+        finish(dev);
+        const auto& alloc = dev.allocator();
+        const std::size_t dram_before = alloc->get_statistics(BufferType::DRAM).total_allocated_bytes;
+        const auto tid = trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+        call_bfp4_sparse(x_copied, slots.view, mask, cfg32, true, sh.odt, compute, out_trace, idx_t);
+        const std::size_t dram_during = alloc->get_statistics(BufferType::DRAM).total_allocated_bytes;
+        trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+        const std::size_t dram_after = alloc->get_statistics(BufferType::DRAM).total_allocated_bytes;
+        const std::size_t dram_alloc_fail =
+            static_cast<std::size_t>(dram_during != dram_before || dram_after != dram_before);
+        // Update indices on device and replay trace.
+        const std::vector<std::uint16_t> alt_u16(active_alt.begin(), active_alt.end());
+        const Tensor alt_host = Tensor::from_vector(alt_u16, idx_t.tensor_spec());
+        ttnn::copy_to_device(alt_host, idx_t, ttnn::QueueId(0));
+        finish(dev);
+        trace::execute_trace(&dev, tid, ttnn::QueueId(0), false);
+        finish(dev);
+        trace::release_trace(&dev, tid);
+        call_bfp4_sparse(x_copied, slots.view, mask, cfg32, true, sh.odt, compute, out_eager_alt, idx_t);
+        finish(dev);
+        const std::size_t diff_replay = sh.odt == DataType::BFLOAT16 ? bf16_differing(out_trace, out_eager_alt)
+                                                                     : differing(out_trace, out_eager_alt);
+
+        // Restore original indices for Probe 4 (row independence).
+        const Tensor orig_host = Tensor::from_vector(idx_vec, idx_t.tensor_spec());
+        ttnn::copy_to_device(orig_host, idx_t, ttnn::QueueId(0));
+        finish(dev);
+        std::vector<float> x_pert = normal(std::size_t{kG} * R * sh.k, sh.down ? 0.05F : 1.0F, 999 + sh.n);
+        const std::size_t row_off = (std::size_t{kTestGroup} * R + kTestRow) * sh.k;
+        std::copy(x_g_vec.begin() + row_off, x_g_vec.begin() + row_off + sh.k, x_pert.begin() + row_off);
+        const Tensor x_pert_t = upload(dev, x_pert, {1, kG, R, sh.k}, DataType::BFLOAT16);
+        Tensor out_pert = zeros(dev, {1, kG, R, sh.n}, sh.odt);
+        call_bfp4_sparse(x_pert_t, slots.view, mask, cfg32, true, sh.odt, compute, out_pert, idx_t);
+        finish(dev);
+        const std::size_t diff_row_indep =
+            count_bit_diffs(scan_bits, read_row_bits(out_pert, kTestGroup, kTestRow, R, sh.n));
+
+        std::printf(
+            "  probe-sparse(l1_acc=%d, %s): cross[idx_copied=%zu idx_shared=%zu mg32=%zu mg64=%zu mg128=%zu] "
+            "r2r=%zu replay=%zu row_indep=%zu inactive_nz=%zu dram_alloc=%zu\n",
+            int(l1_acc),
+            sh.name,
+            diff_idx_copied,
+            diff_idx_shared,
+            diff_mg32,
+            diff_mg64,
+            diff_mg128,
+            diff_r2r,
+            diff_replay,
+            diff_row_indep,
+            inactive_nonzero,
+            dram_alloc_fail);
+        std::fflush(stdout);
+        total_failures += diff_idx_copied + diff_idx_shared + diff_mg32 + diff_mg64 + diff_mg128 + diff_r2r +
+                          diff_replay + diff_row_indep + inactive_nonzero + dram_alloc_fail;
+    }
+    return total_failures;
+}
+
+void add_bfp4_hot(Table& t) {
+    struct QwenShape {
+        const char* name;
+        std::uint32_t n, k;
+        DataType odt;
+        bool down;
+    };
+    constexpr QwenShape kShapes[] = {
+        {"gate", 512, 2048, DataType::BFLOAT16, false},
+        {"down", 2048, 512, DataType::FLOAT32, true},
+    };
+    const auto bfp4_bytes = [](const QwenShape& sh, std::uint32_t n_active) {
+        return double(n_active) * (double(sh.n) * sh.k / 1024.0) * 576.0;
+    };
+
+    for (const QwenShape& sh : kShapes) {
+        // 1. sparse_matmul mask mode (scan): S = 64 (n = 8, 64) and S = 256 (n = 8, 64, 200).
+        struct ScanCfg {
+            std::uint32_t s, n;
+        };
+        for (const ScanCfg sc : {ScanCfg{64, 8}, {64, 64}, {256, 8}, {256, 64}, {256, 200}}) {
+            const auto make = [=](ttnn::MeshDevice& d) {
+                const Bfp4Slots w = make_bfp4_slots(d, sh.n, sh.k, sc.s);
+                const Tensor mask = mx_mask_tensor(d, mx_spread(sc.n, sc.s), sc.s);
+                const std::uint32_t xs = sh.down ? sc.s : 1;
+                const Tensor x = zeros(d, {1, xs, R, sh.k}, DataType::BFLOAT16);
+                const Tensor out4d = zeros(d, {1, sc.s, R, sh.n}, sh.odt);
+                const PageView out = sh.down ? PageView{out4d, out4d}
+                                             : bfp4_nd_view(out4d, {1, 1, 1, sc.s, R, sh.n}, Layout::TILE, sh.odt);
+                const auto pcfg = bfp4_prog_cfg(d, 1, sh.n / 32, 1, 8);
+                const auto ccfg = bfp4_compute_cfg(d, false);
+                return Case{.run = [=] { call_bfp4_sparse(x, w.view, mask, pcfg, sh.down, sh.odt, ccfg, out.view); }};
+            };
+            t.push_back(
+                {std::format("bfp4_hot/sparse-mask-{}-s{}-n{}", sh.name, sc.s, sc.n), 20, bfp4_bytes(sh, sc.n), make});
+        }
+
+        // 2. sparse_matmul indexed mode: decode compact G = 8 (S = 64 and 256; gate shared & copied, down per-group).
+        for (const std::uint32_t s : {64U, 256U}) {
+            constexpr std::uint32_t kG = 8;
+            const auto add_idx = [&](const std::string& tag, bool shared, bool l1_acc, std::uint32_t bw = 8) {
+                const auto make = [=](ttnn::MeshDevice& d) {
+                    const Bfp4Slots w = make_bfp4_slots(d, sh.n, sh.k, s);
+                    const std::vector<std::uint32_t> active = mx_spread(kG, s);
+                    const Tensor mask = mx_mask_tensor(d, active, s);
+                    const std::vector<std::uint16_t> idx_u16(active.begin(), active.end());
+                    const Tensor idx =
+                        Tensor::from_vector(idx_u16, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1, 1, 1, kG}), &d);
+                    const Tensor x = zeros(d, {1, shared ? 1U : kG, R, sh.k}, DataType::BFLOAT16);
+                    const Tensor out4d = zeros(d, {1, kG, R, sh.n}, sh.odt);
+                    const PageView out = shared ? bfp4_nd_view(out4d, {1, 1, 1, kG, R, sh.n}, Layout::TILE, sh.odt)
+                                                : PageView{out4d, out4d};
+                    const auto pcfg = bfp4_prog_cfg(d, 1, sh.n / 32, 1, bw);
+                    const auto ccfg = bfp4_compute_cfg(d, l1_acc);
+                    return Case{
+                        .run = [=] { call_bfp4_sparse(x, w.view, mask, pcfg, !shared, sh.odt, ccfg, out.view, idx); }};
+                };
+                t.push_back(
+                    {std::format("bfp4_hot/sparse-idx-{}-s{}-{}", sh.name, s, tag), 20, bfp4_bytes(sh, kG), make});
+            };
+            if (!sh.down) {
+                add_idx("shared-g8", true, false);
+                add_idx("copied-g8", false, false);
+                if (s == 256) {
+                    add_idx("shared-g8-l1acc", true, true);
+                    add_idx("shared-g8-bw16", true, false, 16);
+                }
+            } else {
+                add_idx("g8", false, false);
+                if (s == 256) {
+                    add_idx("g8-l1acc", false, true);
+                    add_idx("g8-bw16", false, false, 16);
+                }
+            }
+        }
+
+        // 3. sparse_matmul indexed mode: prefill grouped (PREFILL-MOE-PASSES shapes, S = 256).
+        struct PrefillShape {
+            std::uint32_t n, mg;
+        };
+        for (const PrefillShape ps : {PrefillShape{32, 128}, {64, 64}, {128, 32}, {16, 128}, {32, 64}, {32, 32}}) {
+            const auto add_pre = [&](const std::string& suffix,
+                                     bool l1_acc,
+                                     std::uint32_t bw = 8,
+                                     std::uint32_t sub_h = 1,
+                                     std::uint32_t blk_h = 1) {
+                const auto make = [=](ttnn::MeshDevice& d) {
+                    constexpr std::uint32_t kS = 256;
+                    const Bfp4Slots w = make_bfp4_slots(d, sh.n, sh.k, kS);
+                    const std::vector<std::uint32_t> active = mx_spread(ps.n, kS);
+                    const Tensor mask = mx_mask_tensor(d, active, kS);
+                    const std::vector<std::uint16_t> idx_u16(active.begin(), active.end());
+                    const Tensor idx =
+                        Tensor::from_vector(idx_u16, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1, 1, 1, ps.n}), &d);
+                    const Tensor x = zeros(d, {1, ps.n, ps.mg, sh.k}, DataType::BFLOAT16);
+                    const Tensor out = zeros(d, {1, ps.n, ps.mg, sh.n}, sh.odt);
+                    const auto pcfg = bfp4_prog_cfg(d, ps.mg / 32, sh.n / 32, 1, bw, sub_h, blk_h);
+                    const auto ccfg = bfp4_compute_cfg(d, l1_acc);
+                    return Case{.run = [=] { call_bfp4_sparse(x, w.view, mask, pcfg, true, sh.odt, ccfg, out, idx); }};
+                };
+                t.push_back(
+                    {std::format("bfp4_hot/sparse-idx-{}-prefill-mg{}-g{}{}", sh.name, ps.mg, ps.n, suffix),
+                     20,
+                     bfp4_bytes(sh, ps.n),
+                     make,
+                     ps.n * ps.mg});
+            };
+            add_pre("", false);
+            if (ps.n == 32 && ps.mg == 128) {
+                add_pre("-l1acc", true);
+                add_pre("-tuned", false, 16, 4, 4);
+            }
+        }
+
+        // 4. Reference batched ttnn::linear (transpose_b = true, pre-gathered BFLOAT4_B weights, no gather copy timed).
+        for (const auto& [tag, g, mg] : std::initializer_list<std::tuple<const char*, std::uint32_t, std::uint32_t>>{
+                 {"g8", 8, R}, {"prefill-mg128-g32", 32, 128}}) {
+            const auto make = [=](ttnn::MeshDevice& d) {
+                const Tensor w = zeros(d, {1, g, sh.n, sh.k}, DataType::BFLOAT4_B);
+                const Tensor x = zeros(d, {1, g, mg, sh.k}, DataType::BFLOAT16);
+                const Tensor out = zeros(d, {1, g, mg, sh.n}, sh.odt);
+                const auto ccfg = bfp4_compute_cfg(d, false);
+                return Case{.run = [=] {
+                    (void)ttnn::linear(
+                        x,
+                        w,
+                        std::nullopt,
+                        false,
+                        true,
+                        std::nullopt,
+                        sh.odt,
+                        std::nullopt,
+                        std::nullopt,
+                        ccfg,
+                        std::nullopt,
+                        std::nullopt,
+                        out);
+                }};
+            };
+            t.push_back({std::format("bfp4_hot/ref-linear-{}-{}", sh.name, tag), 20, bfp4_bytes(sh, g), make, g * mg});
+        }
+    }
+
+    // 5. deepseek_prefill fused MoE ops (guarded by __has_include).
+    t.push_back({"bfp4_hot/deepseek-prefill-check", 1, 0, [](ttnn::MeshDevice&) {
+                     std::printf(
+                         "  deepseek_prefill headers installed: moe_fused_swiglu=%d unified_routed_expert_moe=%d\n",
+                         TTIOM_HAS_MOE_FUSED_SWIGLU,
+                         TTIOM_HAS_UNIFIED_ROUTED_EXPERT_MOE);
+                     std::fflush(stdout);
+                     return Case{};
+                 }});
+
+    // 6. Contract probes (l1_acc = false and l1_acc = true).
+    for (const bool l1_acc : {false, true}) {
+        const auto make = [=](ttnn::MeshDevice& d) {
+            const std::size_t fails = run_bfp4_sparse_probes(d, l1_acc);
+            return Case{.differing = [=] { return fails; }, .against = "contract", .bound = 0.0};
+        };
+        t.push_back({std::format("bfp4_hot/probe-sparse-l1acc{}", int(l1_acc)), 1, 0, make});
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -2483,6 +2993,7 @@ Table benches() {
     add_sdpa_glue(t);
     add_mxfp4_matmul(t);
     add_bfp8_slot_matmul(t);
+    add_bfp4_hot(t);
     add_qsa_attention(t);
     add_gdn_step(t);
     add_qwen_narrow(t);
@@ -2547,12 +3058,15 @@ void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
     }
     std::vector<double> us;
     std::optional<ttnn::MeshTraceId> id;
+    std::size_t trace_bytes = 0;
     try {
+        const std::size_t trace_before = dev.get_trace_buffers_size();
         id = trace::begin_trace_capture(&dev, ttnn::QueueId(0));
         for (int i = 0; i < reps; ++i) {
             c.run();
         }
         trace::end_trace_capture(&dev, *id, ttnn::QueueId(0));
+        trace_bytes = dev.get_trace_buffers_size() - trace_before;
         for (int r = 0; r < kReplays; ++r) {
             if (c.before_replay) {
                 c.before_replay(r);
@@ -2587,6 +3101,9 @@ void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
     std::printf("%-34s %9.1f us/call (best %9.1f)", b.name.c_str(), median, us.front());
     if (b.bytes > 0) {
         std::printf("  %6.1f GB/s", b.bytes / (median * 1e3));
+    }
+    if (trace_bytes > 0) {
+        std::printf("  trace %zu B/call", trace_bytes / static_cast<std::size_t>(reps));
     }
     std::printf("\n");
     checks();

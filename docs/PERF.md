@@ -796,6 +796,30 @@ The same change as § mxfp4_matmul's record of this Issue, in `bfp8_slot_matmul`
 
 - The fixed ≈ 50 µs a call was the launch: the short calls now take 10–35 µs (down grouped Mg 32 × 1: 48.5 → 10.7; gate scan n = 1: 49.8 → 19.0) and gate scan n = 8 39.5 (bfp8) / 45.1 (mx). Calls whose kernels run longer than the launch gain ≈ 2–2.5 µs (the dispatch overlaps the call before it in a trace). Down at scan n 1 and 8 (63.3, 74.5) is kernel-bound, not launch-bound.
 
+### bfp4_hot (`007-QWEN4-35B/QWEN-PERF/FIXES/EXPERTS-BFP4/STUDY`)
+
+2026-12-14 on `ttb1` (Blackhole p150a, 11×10 grid, tt-metal `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`), base `main` `c39cc4fd` (`OP-MXFP4-MATMUL-SPEED` merged): `build/test/perf/opbench 'bfp4_hot/*' 'mxfp4_matmul/qwen-*' 'bfp8_slot_matmul/*'` (110 benches, quiet: load 3.50 → 4.29, io full avg60 1.13 → 0.68), plus a 4-bench tuned config job (`*-bw16`, `*-tuned`; load 3.07 → 2.91, io 0.28). `bfp4_hot/*` aliases `[1, S, 1024, 144]` UINT32 ROW_MAJOR slots (576 B/tile) zero-copy as `[1, S, N, K]` `BFLOAT4_B` TILE and runs `ttnn::sparse_matmul` (`transpose_b=true`, `LoFi`, `fp32_dest_acc_en=true`, `math_approx_mode=false`, `MatmulMultiCoreReuseMultiCast1DProgramConfig` `mcast_in0=true`, `per_core_N=1`, 16 cores for `gate` `Nt=16`, 64 cores for `down` `Nt=64`), plus reference batched `ttnn::linear`.
+
+| mode / shape | `mxfp4_matmul` µs (GB/s) | `bfp4_hot` `sparse_matmul` µs (GB/s) | trace B/call (`gate` / `down`) | 40-layer estimate vs `mxfp4` |
+|---|---:|---:|---:|---|
+| decode compact `G=8` (`gate` / `down`, `S=256`, `bw=16`) | **34.9** (127.6) / **36.2** (123.1) | 56.4 (83.6) / 42.2 (111.9) | 7,372 / 10,649 (mx: 8,601) | **6.20 vs 4.24 ms/step** (+1.96 ms, 1.46× slower) |
+| decode compact `G=8` (`gate` / `down`, `S=256`, `bw=8`, `l1acc=0`) | 34.9 / 36.2 | 80.5 (58.6) / 44.9 (105.2) | 7,372 / 10,649 | 8.24 vs 4.24 ms/step (+4.00 ms, 1.94× slower) |
+| decode `ref-linear` `G=8` (`gate` / `down`, pre-gathered) | — | 220.4 (21.4) / 76.3 (61.9) | 2,867 / 6,144 | 20.68 ms/step |
+| scan `S=64, n=8` (`gate` / `down`) | 37.4 (119.1) / 75.1 (59.3) | 126.3 (37.4) / 174.4 (27.1) | 7,372 / 10,649 | 3.38× / 2.32× slower |
+| scan `S=64, n=64` (`gate` / `down`) | 133.5 (267.1) / 148.5 (240.1) | 639.7 (59.0) / 329.4 (114.6) | 7,372 / 10,649 | 4.79× / 2.22× slower |
+| scan `S=256, n=8 / 64 / 200` (`gate`) | — | 281.8 / 791.2 / 2,034.8 | 7,372 | — |
+| scan `S=256, n=8 / 64 / 200` (`down`) | — | 623.6 / 771.2 / 1,139.3 | 10,649 | — |
+| prefill `g32 × mg128` (`gate` / `down`, tuned `bw=16, sub_h=4`) | **275.8** (64.6) / **212.3** (84.0) | 627.0 (30.1) / 463.9 (40.7) | 7,372 / 10,649 | **274.9 vs 122.2 ms/chunk** (+152.7 ms, 2.25× slower) |
+| prefill `g32 × mg128` (`gate` / `down`, `bw=8`) | 275.8 / 212.3 | 1,288.5 (14.6) / 671.7 (28.1) | 7,372 / 10,649 | 519.8 vs 122.2 ms/chunk (4.25× slower) |
+| prefill `g64 × mg64` (`gate` / `down`, `bw=8`) | 288.3 / 217.9 | 1,288.7 / 673.7 | 7,372 / 10,649 | 4.09× slower |
+| prefill `g128 × mg32` (`gate` / `down`, `bw=8`) | 305.4 / 283.6 | 1,248.6 / 665.2 | 7,372 / 10,649 | 3.54× slower |
+| prefill `g16 × mg128` / `g32 × mg64` / `g32 × mg32` (`gate` / `down`) | 214.8/118.6, 184.0/122.4, 129.4/86.0 | 655.1/332.0, 654.7/336.5, 311.0/169.9 | 7,372 / 10,649 | 3.00× / 3.36× / 2.30× slower |
+
+- **Why `sparse_matmul` loses:** 1D `mcast_in0` only parallelizes across `Nt`, capping `gate/up` (`Nt = 16`) at 16 of 110 cores and `down` (`Nt = 64`) at 64 of 110 cores, whereas `mxfp4_matmul` parallelizes across both `Nt` and groups on all 110 cores. `ttnn.experimental.deepseek_prefill` (`moe_fused_swiglu`, `unified_routed_expert_moe`) do not package `device/*_types.hpp` in the installed `.deb` and pack activations/outputs to `BFLOAT8_B`/`BFLOAT16` rather than `FLOAT32`.
+- **Contract probes (`bfp4_hot/probe-sparse-l1acc{0,1}`, at `in0_block_w=8`, `out_subblock_h=1`, `out_block_h=1`):** all 6 invariants pass (0 differing bits) on both `gate` and `down` for `packer_l1_acc = false` and `true` (cross-mode `scan`/`idx_copied`/`idx_shared`/`mg32`/`mg64`/`mg128`, run-to-run, eager == replay with updated indices, row independence, inactive `+0` from `-1.25f` sentinel, zero DRAM allocation inside trace capture). `packer_l1_acc = true` changes latency by ≤ 0.7 µs decode / ≤ 3 µs prefill pass.
+- **HF-emulation quantizer comparison (`beha`, RTX 5090, ceiling precision, 64-pos block bootstrap 4,000 resamples):** `bfp4` M2 (damp 1.0, fixed per-16-block shared exponents) beats `bfp4` RTN (`rtn.FORMATS["bfp4"]`) on both Teacher set (`KL 0.0903 vs 0.1125`, `ΔKL = −0.0223 [−0.0359, −0.0105]`) and long sample last 2,048 (`KL 0.0163 vs 0.0195`, `ΔKL = −0.0032 [−0.0046, −0.0018]`). Against `mxfp4` M2 (`0.0916` / `0.0166`), `bfp4` M2 is statistically tied (`ΔKL = −0.0014 [−0.0122, +0.0115]` Teacher, `−0.0003 [−0.0016, +0.0010]` long; `Δconf. top-1 = +0.00 pp` on both).
+- **Stop-rule verdict:** **STOP** — fails both speed bars (+1.96 ms/step decode vs ≥ 1 ms savings; +152.7 ms/chunk prefill vs ≥ 50 ms savings) and offers no accuracy gain over `mxfp4` M2 at +5.9% DRAM per expert; recommendation to cancel `FORM`, `HOT`, and `MEASURE` raised to the Orchestrator.
+
 ### block_norm groups (`007-QWEN4-35B/OP-BLOCK-NORM-GROUPS`)
 
 2026-12-05, ttiom `464cff0` plus this Issue's change (branch commit `d2c71f8`, squashed at its merge), tt-metal 0.81.0~dev20261013+1143.670c211f1e, `block_norm/g*` and `block_norm/op-r32`, one device job with the base `464cff0` built in a scratch worktree, load 2.6 → 2.6, io full avg60 3.8 → 3.6. µs per call (median), zero-centred weight, R = 32 unless named. The sweep chose `kBlockNormChunksByWidth`'s new entries G / 32 = 64 → C = 16 and 8 → C = 4 (without them: the fallback's 8 and 1).
