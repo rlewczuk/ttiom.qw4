@@ -25,6 +25,7 @@ STARTED_LINE = (
 STARTED_PREFIX = STARTED_LINE.partition("{cap}")[0]
 HELPER_PREFIX = "ttiom-eval: --cap-gib default: "  # every line of the helper, its errors included
 CALL_TIMEOUT_S = 10  # every systemctl / journalctl call
+STOP_TIMEOUT_S = CALL_TIMEOUT_S + 2  # Sampler.stop() join timeout: outlasts an in-flight _show() under load
 OOM_WAIT_S = 5  # how long check_oom waits for a scope still active or deactivating
 OOM_LINE = "killed by the OOM killer"  # journalctl --user -u <unit>.scope, when show fails
 TOLERANCE = 0.03  # cap_honoured: |ledger_ratio - 1|
@@ -343,7 +344,7 @@ class Sampler:
         self._stop.set()
         for thread in (self._thread, self._pool_thread):
             if thread is not None:
-                thread.join(timeout=2)
+                thread.join(timeout=STOP_TIMEOUT_S)
 
     def _loop(self) -> None:
         t0 = time.monotonic()

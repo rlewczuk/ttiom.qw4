@@ -2,7 +2,6 @@
 """The cgroup scope runner (RUNNER spec): cap and CPU rules, the sampler on fixture trees, OOM detection with
 fake_systemd, the scope argv and options, and Session's memory records end to end with stub engines."""
 
-import functools
 import json
 import os
 import resource
@@ -359,6 +358,36 @@ def test_sampler_pool_poll_ends_at_an_error(tmp_path, fake_systemd):
     failing.stop()
 
 
+def test_sampler_stop_waits_for_in_flight_sample(tmp_path, monkeypatch):
+    """stop() joins with a timeout above CALL_TIMEOUT_S and waits for an in-flight _show() before returning."""
+    assert scope.STOP_TIMEOUT_S > scope.CALL_TIMEOUT_S
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_show(unit: str, *props: str) -> dict | None:
+        entered.set()
+        release.wait(timeout=5)
+        return {}
+
+    monkeypatch.setattr(scope, "_show", slow_show)
+    sampler = scope.Sampler("ttiom-eval-1-1", tmp_path / "memory.tsv", 1, interval_s=0.05, **_trees(tmp_path, "x"))
+    sampler.start()
+    assert entered.wait(timeout=5)
+    stopped = threading.Event()
+
+    def do_stop() -> None:
+        sampler.stop()
+        stopped.set()
+
+    stopper = threading.Thread(target=do_stop, daemon=True)
+    stopper.start()
+    assert not stopped.wait(timeout=0.05)
+    release.set()
+    assert stopped.wait(timeout=5)
+    stopper.join(timeout=5)
+    assert not sampler._thread.is_alive()
+    assert not _samplers()
+
+
 # --- OOM detection
 
 
@@ -640,27 +669,44 @@ def test_speed_with_a_cap_records_memory(tmp_path, monkeypatch, fake_systemd):
     assert calls[-1] == f"systemctl --user reset-failed {unit}.scope"
 
 
-# SPEED that logs each request line's type to TYPES, answers cache.stats with the host pool's used_bytes USED, and
-# takes 0.3 s per generate, so the sampler's rows see the poll's answer.
+# SPEED that logs each request line's type to TYPES, answers cache.stats on the stdin loop with the host pool's
+# used_bytes USED, and handles generate on a worker thread (matching the real engine's concurrent stdin reader). When
+# GATE is set, generate waits for GATE to appear (bounded below --timeout) before emitting tokens and final, so the
+# test synchronizes on Sampler.sample() observing USED instead of wall-clock sleep.
 POOL_SPEED = """
-import time
+import os, threading, time
 types_log = open(TYPES, "a")
+out_lock = threading.Lock()
+workers = []
 stats = {"routed_picks": 2, "hot_picks": 1, "promotions": 0, "promotion_failures": 0, "evictions": 0}
 breakdown = {"prefill": {"total_ms": 10.0, "steps": 1}, "decode": {"total_ms": 256.0, "steps": 256}}
+
+def emit(obj):
+    with out_lock:
+        print(json.dumps(obj), flush=True)
+
+def run_generate(req):
+    if GATE is not None:
+        deadline = time.monotonic() + 20.0
+        while not os.path.exists(GATE) and time.monotonic() < deadline:
+            time.sleep(0.01)
+    for i in range(257):
+        emit({"type": "token", "id": req["id"], "token": 3, "text": "a", "ms": 1.0})
+    emit({"type": "final", "id": req["id"], "finish_reason": "length", "prompt_tokens": len(req["tokens"]),
+          "completion_tokens": 257, "timings": {"prefill_tok_s": 1.0, "breakdown": breakdown}, "stats": stats})
+
 for line in sys.stdin:
     req = json.loads(line)
     print(req["type"], req["id"], file=types_log, flush=True)
     if req["type"] == "cache.stats":
         result = {"enabled": True, "tiers": {"host": {"capacity_bytes": 1 << 30, "used_bytes": USED}}}
-        print(json.dumps({"type": "final", "id": req["id"], "finish_reason": "done", "prompt_tokens": 0,
-                          "result": result}), flush=True)
+        emit({"type": "final", "id": req["id"], "finish_reason": "done", "prompt_tokens": 0, "result": result})
         continue
-    time.sleep(0.3)
-    for i in range(257):
-        print(json.dumps({"type": "token", "id": req["id"], "token": 3, "text": "a", "ms": 1.0}), flush=True)
-    print(json.dumps({"type": "final", "id": req["id"], "finish_reason": "length", "prompt_tokens": len(req["tokens"]),
-                      "completion_tokens": 257, "timings": {"prefill_tok_s": 1.0, "breakdown": breakdown},
-                      "stats": stats}), flush=True)
+    t = threading.Thread(target=run_generate, args=(req,))
+    t.start()
+    workers.append(t)
+for t in workers:
+    t.join()
 """
 POOL_HEAD = STUB_HEAD.replace(
     '"startup_ms": 0.0}', '"startup_ms": 0.0, "prompt_cache": {"host": {"bytes": 1073741824}}}'
@@ -668,16 +714,30 @@ POOL_HEAD = STUB_HEAD.replace(
 assert POOL_HEAD != STUB_HEAD
 
 
-def _pool_stub(path: Path, head: str, types_log: Path, used: int) -> Path:
-    return write_stub(path, f"TYPES = {str(types_log)!r}\nUSED = {used}\n{POOL_SPEED}", head)
+def _pool_stub(path: Path, head: str, types_log: Path, used: int, gate: Path | None = None) -> Path:
+    gate_val = None if gate is None else str(gate)
+    return write_stub(path, f"TYPES = {str(types_log)!r}\nUSED = {used}\nGATE = {gate_val!r}\n{POOL_SPEED}", head)
 
 
 def test_speed_with_a_cap_polls_the_prompt_cache_pool(tmp_path, monkeypatch, fake_systemd):
     """ready.prompt_cache: the session polls cache.stats under one fixed id; memory.tsv and pool_filled carry the
     pool's used_bytes, and no poller thread is left. Without it, no cache.stats line is ever sent."""
-    monkeypatch.setattr(scope, "Sampler", functools.partial(scope.Sampler, interval_s=0.05))
-    types_log, used = tmp_path / "types", 123_456_789
-    stub = _pool_stub(tmp_path / "speed", POOL_HEAD, types_log, used)
+    types_log, used, gate = tmp_path / "types", 123_456_789, tmp_path / "gate"
+    base_sampler = scope.Sampler
+
+    class _GatedSampler(base_sampler):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("interval_s", 0.05)
+            super().__init__(*args, **kwargs)
+
+        def sample(self) -> dict:
+            row = super().sample()
+            if row[scope.POOL_USED] == used:
+                gate.touch()
+            return row
+
+    monkeypatch.setattr(scope, "Sampler", _GatedSampler)
+    stub = _pool_stub(tmp_path / "speed", POOL_HEAD, types_log, used, gate)
     assert _speed(tmp_path, monkeypatch, stub, "--cap-gib", "1") == 0
     assert not _samplers()
     lines = types_log.read_text().splitlines()
