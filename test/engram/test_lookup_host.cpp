@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// engram_lookup_host (LOOKUP spec § Tests): the host half of Engram. Hashing against golden engram.hash with ISTA
-// shard 1's tables; row reads and Lookup on the loader's synthetic Engram File (TTIOM_LOADER_FIXTURES); the
-// dequantization against an ldexp decode.
+// engram_lookup_host (LOOKUP spec § Tests): the host half of Engram. Hashing, row reads, and Lookup on the loader's
+// synthetic Engram File (TTIOM_LOADER_FIXTURES), and e4m3 dequantization against an ldexp decode.
 
 #include <doctest/doctest.h>
 #include <fcntl.h>
@@ -28,37 +27,75 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
 #include <tt-metalium/bfloat16.hpp>
 
-#include "golden.hpp"
-#include "selection.hpp"
-#include "test_paths.hpp"
 #include "../host/alloc_hook.hpp"
 #include "engram/testing_lookup.hpp"
-#include "models/deepseek/engram/hash_policy.hpp"
-#include "models/deepseek/model.hpp"
 #include "ttiom/engine/model.hpp"
 #include "ttiom/engram/engram.hpp"
 #include "ttiom/engram/lookup.hpp"
-#include "ttiom/loader/ista.hpp"
 
 using namespace ttiom::engram;
 using ttiom::dense::Mode;
 using ttiom::dense::Step;
-namespace golden = ttiom::test::dense;
-namespace ds = ttiom::models::deepseek::engram;
 
 namespace {
 
-// DeepSeek's sizes: its policy is the one under these cases.
-constexpr int kTables = ds::kEngramLayers;
-constexpr int kColumns = ds::kColumns;
-constexpr int kRowValues = ds::kRowValues;
+// Sizes matching the loader's synthetic v1 Engram File (2 layers, 24 columns, 256-value e4m3 rows).
+constexpr int kTables = 2;
+constexpr int kColumns = 24;
+constexpr int kRowValues = 256;
 constexpr int kTokenValues = kColumns * kRowValues;  // 6144 per token and layer
+
+struct SyntheticRowFormat final : RowFormat {
+    std::string_view name() const override { return "e4m3"; }
+    int values() const override { return kRowValues; }
+    std::size_t bytes() const override { return ttiom::engram_row_bytes; }
+    void dequantize(std::span<const std::byte> raw, std::span<bfloat16> out) const override {
+        if (raw.size() != bytes() || out.size() != static_cast<std::size_t>(values())) {
+            throw std::invalid_argument("SyntheticRowFormat::dequantize: wrong buffer size");
+        }
+        dequantize_e4m3(raw, out);
+    }
+};
+
+struct SyntheticPolicy final : HashPolicy {
+    explicit SyntheticPolicy(const ttiom::EngramFile& file) :
+        vocab_(static_cast<std::int32_t>(file.token_map().size())),
+        layer_rows_{file.rows(file.layers()[0]), file.rows(file.layers()[1])} {}
+
+    int history() const override { return 3; }
+    int layers() const override { return kTables; }
+    int columns() const override { return kColumns; }
+    std::int32_t vocab() const override { return vocab_; }
+    void rows(int layer_index, std::span<const std::int32_t> prior, std::int32_t token, std::span<std::uint32_t> out)
+        const override {
+        std::uint64_t h = (static_cast<std::uint64_t>(layer_index) + 1) * 0x9E3779B97F4A7C15ULL;
+        for (const std::int32_t p : prior) {
+            h ^= static_cast<std::uint64_t>(p) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        }
+        h ^= static_cast<std::uint64_t>(token) + 0xBF58476D1CE4E5B9ULL + (h << 6) + (h >> 2);
+        const std::uint64_t mod = layer_rows_.at(static_cast<std::size_t>(layer_index));
+        for (std::size_t c = 0; c < out.size(); ++c) {
+            std::uint64_t z = h + (static_cast<std::uint64_t>(c) + 1) * 0x94D049BB133111EBULL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            z ^= z >> 31;
+            out[c] = static_cast<std::uint32_t>(z % mod);
+        }
+    }
+    const RowFormat& row_format() const override { return format_; }
+
+private:
+    std::int32_t vocab_;
+    std::array<std::uint64_t, kTables> layer_rows_;
+    SyntheticRowFormat format_;
+};
 
 std::uint16_t bits(bfloat16 v) { return std::bit_cast<std::uint16_t>(v); }
 
@@ -83,40 +120,6 @@ const nlohmann::json& record() {
         return nlohmann::json::parse(f);
     }();
     return parsed;
-}
-
-// DeepSeek's policy over ISTA shard 1's tables.
-const ds::HashPolicy& ista_policy() {
-    static const ds::HashPolicy policy(ds::HashTables::from(
-        ttiom::gguf::Reader(ttiom::test::require_path("TTIOM_ISTA_DIR") / ttiom::IstaGguf::shard_name(0))));
-    return policy;
-}
-
-// The golden sets of dense_fast(), each once: s2 and c1.
-std::vector<std::string> golden_sets() {
-    std::vector<std::string> sets;
-    for (const auto& run : golden::dense_fast().runs) {
-        if (std::find(sets.begin(), sets.end(), run.set) == sets.end()) {
-            sets.push_back(run.set);
-        }
-    }
-    return sets;
-}
-
-// Golden engram.hash of a whole set as [end, kTables, kColumns].
-std::vector<std::uint32_t> golden_ids(const golden::Golden& g) {
-    const std::int64_t n = g.end();
-    std::vector<std::uint32_t> ids(static_cast<std::size_t>(n) * kTables * kColumns);
-    for (int t = 0; t < kTables; ++t) {
-        const auto rows = g.index_rows(t == 0 ? 1 : 14, "engram.hash", 0, n);
-        REQUIRE(rows.row_size() == kColumns);
-        for (std::int64_t p = 0; p < n; ++p) {
-            for (int c = 0; c < kColumns; ++c) {
-                ids[(p * kTables + t) * kColumns + c] = static_cast<std::uint32_t>(rows.row(p)[c]);
-            }
-        }
-    }
-    return ids;
 }
 
 // The ids of tokens [0, n) hashed in steps of `rows` (the last one shorter), Decode for 1 row, Score for `score`.
@@ -161,16 +164,16 @@ struct Rows {
     }
 };
 
-// n token ids in ISTA's token map, fixed seed.
-std::vector<std::int32_t> ista_tokens(std::size_t n, unsigned seed) {
-    std::mt19937 rng(seed);
-    std::uniform_int_distribution<std::int32_t> pick(
-        0, static_cast<std::int32_t>(ista_policy().tables().token_map.size() - 1));
-    std::vector<std::int32_t> tokens(n);
-    for (auto& t : tokens) {
-        t = pick(rng);
-    }
-    return tokens;
+// The synthetic Engram File, opened once.
+const ttiom::EngramFile& synthetic() {
+    static const auto file = ttiom::EngramFile::open(fixture("model/engram.gguf"));
+    return file;
+}
+
+// Synthetic policy matching the synthetic Engram File.
+const SyntheticPolicy& synthetic_policy() {
+    static const SyntheticPolicy policy(synthetic());
+    return policy;
 }
 
 // One row's 48 ids of a [rows, kTables, kColumns] output.
@@ -181,7 +184,7 @@ std::vector<std::uint32_t> row_ids(std::span<const std::uint32_t> ids, std::size
 
 // The ids of a whole sequence hashed in one pass by a fresh Hasher.
 std::vector<std::uint32_t> alone(std::span<const std::int32_t> tokens) {
-    Hasher hasher(ista_policy());
+    Hasher hasher(synthetic_policy());
     return hasher.hash(Step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None});
 }
 
@@ -195,18 +198,6 @@ bool throws_naming(F&& f, const std::string& what) {
         return std::string(e.what()).find(what) != std::string::npos;
     }
     return false;
-}
-
-// The synthetic Engram File, opened once.
-const ttiom::EngramFile& synthetic() {
-    static const auto file = ttiom::EngramFile::open(fixture("model/engram.gguf"));
-    return file;
-}
-
-// DeepSeek's policy of the synthetic Engram File.
-const ds::HashPolicy& synthetic_policy() {
-    static const auto policy = ds::HashPolicy::open(synthetic());
-    return *policy;
 }
 
 std::vector<std::byte> slurp(const std::filesystem::path& path) {
@@ -279,13 +270,12 @@ std::vector<std::uint32_t> layer_ids(std::span<const std::uint32_t> ids, int t) 
     return out;
 }
 
-// The expected wait() output of a layer: DeepSeek's RowFormat::dequantize of the plain-pread rows at the ids, [rows,
-// kTokenValues].
+// The expected wait() output of a layer: e4m3 dequantize of the plain-pread rows at the ids, [rows, kTokenValues].
 std::vector<bfloat16> expected_rows(int layer, std::span<const std::uint32_t> ids) {
     const auto& table = table_rows(layer);
     std::vector<bfloat16> out(ids.size() * kRowValues);
     for (std::size_t i = 0; i < ids.size(); ++i) {
-        ds::RowFormat{}.dequantize(
+        SyntheticRowFormat{}.dequantize(
             std::span<const std::byte>(
                 table.data() + std::size_t{ids[i]} * ttiom::engram_row_bytes, ttiom::engram_row_bytes),
             std::span<bfloat16>(out.data() + i * kRowValues, kRowValues));
@@ -300,33 +290,28 @@ bool same_bits(std::span<const bfloat16> a, std::span<const bfloat16> b) {
 
 }  // namespace
 
-TEST_CASE("LOOKUP: hash golden ids in any step shape") {
-    for (const auto& set : golden_sets()) {
-        const auto g = golden::Golden::open(set);
-        const auto expected = golden_ids(g);
-        const std::span<const std::int32_t> tokens = g.tokens();
-        for (const auto& [rows, score] : std::vector<std::pair<std::size_t, bool>>{
-                 {tokens.size(), false}, {128, false}, {32, false}, {7, false}, {1, false}, {16, true}}) {
-            INFO(set << ", steps of " << rows << (score ? " (score)" : ""));
-            Hasher hasher(ista_policy());
-            CHECK(hash_in_steps(hasher, tokens, rows, score) == expected);
-        }
+TEST_CASE("LOOKUP: hash ids in any step shape") {
+    const auto tokens = random_tokens(300, 31);
+    const auto expected = alone(tokens);
+    for (const auto& [rows, score] : std::vector<std::pair<std::size_t, bool>>{
+             {tokens.size(), false}, {128, false}, {32, false}, {7, false}, {1, false}, {16, true}}) {
+        INFO("steps of " << rows << (score ? " (score)" : ""));
+        Hasher hasher(synthetic_policy());
+        CHECK(hash_in_steps(hasher, tokens, rows, score) == expected);
     }
 }
 
 TEST_CASE("LOOKUP: hash start_pos 0 starts over") {
-    const auto sets = golden_sets();
-    REQUIRE(sets.size() >= 2);
-    Hasher hasher(ista_policy());
-    for (const auto& set : sets) {
-        INFO(set);
-        const auto g = golden::Golden::open(set);
-        CHECK(hash_in_steps(hasher, g.tokens(), 64) == golden_ids(g));
+    Hasher hasher(synthetic_policy());
+    for (const unsigned seed : {32U, 33U}) {
+        INFO("seed " << seed);
+        const auto tokens = random_tokens(200, seed);
+        CHECK(hash_in_steps(hasher, tokens, 64) == alone(tokens));
     }
 }
 
 TEST_CASE("LOOKUP: hash refuses a gap and an unknown token") {
-    Hasher hasher(ista_policy());
+    Hasher hasher(synthetic_policy());
     const std::vector<std::int32_t> tokens{0, 1, 2};
     CHECK(hasher.hash(Step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None}).size() == 3 * kTables * kColumns);
     CHECK_THROWS_AS(
@@ -335,11 +320,11 @@ TEST_CASE("LOOKUP: hash refuses a gap and an unknown token") {
     CHECK_THROWS_AS(
         hasher.hash(Step{Mode::Decode, std::span(tokens).first(1), 2, ttiom::dense::Logits::None}),
         std::invalid_argument);
-    const std::vector<std::int32_t> bad{static_cast<std::int32_t>(ista_policy().tables().token_map.size())};
+    const std::vector<std::int32_t> bad{synthetic_policy().vocab()};
     CHECK_THROWS_AS(hasher.hash(Step{Mode::Decode, bad, 3, ttiom::dense::Logits::None}), std::out_of_range);
     // Neither refusal changed the history: position 3 hashes as after the first step.
     const std::vector<std::int32_t> next{5};
-    Hasher fresh(ista_policy());
+    Hasher fresh(synthetic_policy());
     const std::vector<std::int32_t> all{0, 1, 2, 5};
     const auto whole = fresh.hash(Step{Mode::Prefill, all, 0, ttiom::dense::Logits::None});
     const auto last = hasher.hash(Step{Mode::Decode, next, 3, ttiom::dense::Logits::None});
@@ -347,24 +332,19 @@ TEST_CASE("LOOKUP: hash refuses a gap and an unknown token") {
 }
 
 TEST_CASE("LOOKUP: sessions in one step hash as each alone") {
-    const auto sets = golden_sets();
-    REQUIRE(sets.size() >= 2);
-    std::vector<golden::Golden> goldens;
-    goldens.reserve(sets.size());
-    for (const auto& set : sets) {
-        goldens.push_back(golden::Golden::open(set));
-    }
-    // Sessions 0 and 1 run the first two sets; session 2 the first set again, joining 5 steps later.
-    const std::array<std::size_t, 3> set_of{0, 1, 0};
+    // Sessions 0 and 1 run distinct sequences; session 2 runs session 0's sequence, joining 5 steps later.
     const std::array<int, 3> joins{0, 0, 5};
-    std::array<std::span<const std::int32_t>, 3> tokens;
+    std::array<std::vector<std::int32_t>, 3> tokens{
+        random_tokens(120, 34),
+        random_tokens(120, 35),
+        random_tokens(120, 34),
+    };
     std::array<std::vector<std::uint32_t>, 3> expected;
     for (int s = 0; s < 3; ++s) {
-        tokens[s] = goldens[set_of[s]].tokens();
-        expected[s] = golden_ids(goldens[set_of[s]]);
+        expected[s] = alone(tokens[s]);
         REQUIRE(tokens[s].size() > 64);
     }
-    SessionHashers hashers(ista_policy());
+    SessionHashers hashers(synthetic_policy());
     std::array<std::int64_t, 3> next{};
     const auto check_step = [&](const Rows& rows) {
         const auto ids = hashers.hash(rows.step());
@@ -377,7 +357,7 @@ TEST_CASE("LOOKUP: sessions in one step hash as each alone") {
         }
     };
     // A prefill chunk of 64 rows of session 0.
-    check_step(Rows{}.run(0, tokens[0].first(64), 0));
+    check_step(Rows{}.run(0, std::span(tokens[0]).first(64), 0));
     next[0] = 64;
     const std::array<std::array<int, 3>, 3> orders{{{2, 0, 1}, {0, 1, 2}, {1, 2, 0}}};
     bool out_of_order = false;
@@ -390,7 +370,10 @@ TEST_CASE("LOOKUP: sessions in one step hash as each alone") {
                 continue;
             }
             const auto n = std::min<std::int64_t>(1 + (k * 3 + s * 5) % 7, left);
-            rows.run(s, tokens[s].subspan(static_cast<std::size_t>(next[s]), static_cast<std::size_t>(n)), next[s]);
+            rows.run(
+                s,
+                std::span(tokens[s]).subspan(static_cast<std::size_t>(next[s]), static_cast<std::size_t>(n)),
+                next[s]);
             next[s] += n;
             order.push_back(s);
         }
@@ -409,7 +392,7 @@ TEST_CASE("LOOKUP: a session's gap or unknown token changes no session") {
     std::array<std::vector<std::int32_t>, 3> tokens;
     std::array<std::vector<std::uint32_t>, 3> expected;  // each session's 4 tokens alone
     for (int s = 0; s < 3; ++s) {
-        tokens[s] = ista_tokens(4, 41 + static_cast<unsigned>(s));
+        tokens[s] = random_tokens(4, 41 + static_cast<unsigned>(s));
         expected[s] = alone(tokens[s]);
     }
     const auto first = [&] {
@@ -419,7 +402,7 @@ TEST_CASE("LOOKUP: a session's gap or unknown token changes no session") {
         }
         return rows;
     }();
-    const std::vector<std::int32_t> unknown{static_cast<std::int32_t>(ista_policy().tables().token_map.size())};
+    const std::vector<std::int32_t> unknown{synthetic_policy().vocab()};
     const auto t = [&](int s) { return std::span(tokens[s]).subspan(3, 1); };
     struct Refused {
         const char* name;
@@ -445,7 +428,7 @@ TEST_CASE("LOOKUP: a session's gap or unknown token changes no session") {
     refused.push_back({"a short sessions span", short_sessions, false, ""});
     for (const auto& [name, rows, out_of_range, named] : refused) {
         INFO(name);
-        SessionHashers hashers(ista_policy());
+        SessionHashers hashers(synthetic_policy());
         (void)hashers.hash(first.step());
         const auto step = rows.step();
         if (out_of_range) {
@@ -464,10 +447,10 @@ TEST_CASE("LOOKUP: a session's gap or unknown token changes no session") {
 TEST_CASE("LOOKUP: reset(session) starts only that session over") {
     std::array<std::vector<std::int32_t>, 3> tokens;
     for (int s = 0; s < 3; ++s) {
-        tokens[s] = ista_tokens(5, 51 + static_cast<unsigned>(s));
+        tokens[s] = random_tokens(5, 51 + static_cast<unsigned>(s));
     }
-    const auto fresh = ista_tokens(1, 61);
-    SessionHashers hashers(ista_policy());
+    const auto fresh = random_tokens(1, 61);
+    SessionHashers hashers(synthetic_policy());
     Rows first;
     for (const int s : {0, 1, 2}) {
         first.run(s, std::span(tokens[s]).first(4), 0);
@@ -485,13 +468,13 @@ TEST_CASE("LOOKUP: reset(session) starts only that session over") {
 }
 
 TEST_CASE("LOOKUP: seed(R, tail) continues as one pass") {
-    const auto tokens = ista_tokens(2000, 81);
+    const auto tokens = random_tokens(2000, 81);
     const std::span<const std::int32_t> all(tokens);
     const auto whole = alone(tokens);
-    const auto other = ista_tokens(40, 82);
+    const auto other = random_tokens(40, 82);
     for (const std::int64_t R : {0, 1, 2, 3, 1000}) {
         INFO("R " << R);
-        Hasher hasher(ista_policy());
+        Hasher hasher(synthetic_policy());
         (void)hasher.hash(Step{Mode::Prefill, other, 0, ttiom::dense::Logits::None});  // another history first
         const auto from = static_cast<std::size_t>(std::max<std::int64_t>(0, R - 3));
         hasher.seed(R, all.subspan(from, static_cast<std::size_t>(R) - from));
@@ -503,12 +486,11 @@ TEST_CASE("LOOKUP: seed(R, tail) continues as one pass") {
 }
 
 TEST_CASE("LOOKUP: seed refuses before any change") {
-    const auto tokens = ista_tokens(8, 83);
+    const auto tokens = random_tokens(8, 83);
     const std::span<const std::int32_t> all(tokens);
-    Hasher hasher(ista_policy());
+    Hasher hasher(synthetic_policy());
     (void)hasher.hash(Step{Mode::Prefill, all.first(5), 0, ttiom::dense::Logits::None});
-    const std::vector<std::int32_t> bad{
-        tokens[0], tokens[1], static_cast<std::int32_t>(ista_policy().tables().token_map.size())};
+    const std::vector<std::int32_t> bad{tokens[0], tokens[1], synthetic_policy().vocab()};
     CHECK_THROWS_AS(hasher.seed(100, bad), std::out_of_range);
     CHECK_THROWS_AS(hasher.seed(100, all.first(2)), std::invalid_argument);  // min(3, R) ids
     CHECK_THROWS_AS(hasher.seed(1, all.first(0)), std::invalid_argument);
@@ -520,10 +502,10 @@ TEST_CASE("LOOKUP: seed refuses before any change") {
 }
 
 TEST_CASE("LOOKUP: SessionHashers::seed seeds only that session") {
-    std::array<std::vector<std::int32_t>, 2> tokens{ista_tokens(12, 84), ista_tokens(12, 85)};
+    std::array<std::vector<std::int32_t>, 2> tokens{random_tokens(12, 84), random_tokens(12, 85)};
     const auto t = [&](int s, std::size_t first, std::size_t n) { return std::span(tokens[s]).subspan(first, n); };
-    SessionHashers hashers(ista_policy());
-    (void)hashers.hash(Rows{}.run(0, t(0, 0, 6), 0).run(1, ista_tokens(3, 86), 0).step());
+    SessionHashers hashers(synthetic_policy());
+    (void)hashers.hash(Rows{}.run(0, t(0, 0, 6), 0).run(1, random_tokens(3, 86), 0).step());
     hashers.seed(1, 8, t(1, 5, 3));
     CHECK_THROWS_AS(hashers.seed(kSessions, 0, {}), std::out_of_range);
     const auto ids = hashers.hash(Rows{}.run(0, t(0, 6, 6), 6).run(1, t(1, 8, 4), 8).step());
@@ -539,9 +521,9 @@ TEST_CASE("LOOKUP: SessionHashers::seed seeds only that session") {
 
 // The Spec's "a step allocates nothing": every row of a step of several Sessions, through the span overload.
 TEST_CASE("LOOKUP: a step of several sessions allocates nothing") {
-    const auto tokens = ista_tokens(2, 71);
-    const auto chunk = ista_tokens(60, 72);  // session 2's sequence
-    SessionHashers hashers(ista_policy());
+    const auto tokens = random_tokens(2, 71);
+    const auto chunk = random_tokens(60, 72);  // session 2's sequence
+    SessionHashers hashers(synthetic_policy());
     std::vector<std::uint32_t> ids(std::size_t{32} * kTables * kColumns);
     // Session 2's 30-row chunk, then a shared step of 1, 1 and 30 rows: every row's checks run, none throws.
     const Rows prefill = Rows{}.run(2, std::span(chunk).first(30), 0);
@@ -556,27 +538,6 @@ TEST_CASE("LOOKUP: a step of several sessions allocates nothing") {
     const std::size_t allocations = ttiom::test::host::stop_counting_allocations();
     CHECK(allocations == 0);
     CHECK(row_ids(ids, 2) == row_ids(alone(chunk), 30));
-}
-
-TEST_CASE("LOOKUP: hash tables from the Engram File") {
-    const auto file = ttiom::EngramFile::open(fixture("model/engram.gguf"));
-    const auto tables = ds::HashTables::from(file);
-    const auto& e = record()["engram"];
-    CHECK(tables.token_map == e["token_map"].get<std::vector<std::int32_t>>());
-    CHECK(tables.pad_id == file.pad_id());
-    for (int t = 0; t < kTables; ++t) {
-        CHECK(tables.tables[t].layer == file.layers()[t]);
-        CHECK(tables.tables[t].rows == file.rows(file.layers()[t]));
-        CHECK(
-            std::vector(tables.tables[t].primes.begin(), tables.tables[t].primes.end()) ==
-            e["primes"][t].get<std::vector<std::int64_t>>());
-        CHECK(
-            std::vector(tables.tables[t].offsets.begin(), tables.tables[t].offsets.end()) ==
-            e["offsets"][t].get<std::vector<std::int64_t>>());
-        CHECK(
-            std::vector(tables.tables[t].multipliers.begin(), tables.tables[t].multipliers.end()) ==
-            e["multipliers"][t].get<std::vector<std::int64_t>>());
-    }
 }
 
 TEST_CASE("LOOKUP: reads rows on both paths") {
@@ -859,9 +820,9 @@ TEST_CASE("LOOKUP: truncated file") {
     } remove{copy};
     {
         const auto file = ttiom::EngramFile::open(copy);  // checks the size, so truncate after
-        const auto policy = ds::HashPolicy::open(file);
-        Lookup lookup(file, *policy, Config{});
-        Hasher hasher(*policy);
+        const SyntheticPolicy policy(file);
+        Lookup lookup(file, policy, Config{});
+        Hasher hasher(policy);
         const auto tokens = random_tokens(64, 13);
         const Step step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None};
         const auto ids = hasher.hash(step);
@@ -938,7 +899,7 @@ TEST_CASE("LOOKUP: dequantize") {
                 for (int b = 0; b < 8; ++b) {
                     row[kRowValues + b] = std::byte(static_cast<unsigned char>(b == block ? e : 127));
                 }
-                ds::RowFormat{}.dequantize(row, out);
+                SyntheticRowFormat{}.dequantize(row, out);
                 for (int i = block * 32; i < block * 32 + 32; ++i) {
                     const unsigned code = first + i % 32;
                     if ((code & 0x7F) == 0x7F) {
@@ -959,25 +920,12 @@ TEST_CASE("LOOKUP: dequantize") {
     for (int b = 0; b < 8; ++b) {
         row[kRowValues + b] = std::byte(b % 2 ? 0xFF : 0x00);
     }
-    ds::RowFormat{}.dequantize(row, out);
+    SyntheticRowFormat{}.dequantize(row, out);
     CHECK(bits(out[0]) == fp32_to_bf16_bits_round_to_nearest_even(std::ldexp(1.0f, -127)));
     CHECK(std::isnan(static_cast<float>(out[32])));
 }
 
-TEST_CASE("POLICY: DeepSeek's policy and row format values") {
-    const ds::HashPolicy& policy = ista_policy();
-    CHECK(policy.history() == 3);
-    CHECK(policy.layers() == 2);
-    CHECK(policy.columns() == 24);
-    CHECK(policy.vocab() == static_cast<std::int32_t>(policy.tables().token_map.size()));
-    const RowFormat& format = policy.row_format();
-    CHECK(format.name() == "e4m3");
-    CHECK(format.values() == 256);
-    CHECK(format.bytes() == 264);
-    CHECK(synthetic_policy().vocab() == static_cast<std::int32_t>(synthetic().token_map().size()));
-}
-
-TEST_CASE("POLICY: dequantize_e4m3 of a 132-B row equals DeepSeek's decode of the 264-B row's first 128 values") {
+TEST_CASE("POLICY: dequantize_e4m3 of a 132-B row equals decoding the 264-B row's first 128 values") {
     const RowFormat& format = synthetic_policy().row_format();
     const int layer = synthetic().layers()[0];
     const auto& table = table_rows(layer);
@@ -1001,80 +949,42 @@ TEST_CASE("POLICY: dequantize_e4m3 of a 132-B row equals DeepSeek's decode of th
 TEST_CASE("POLICY: the history check refuses a policy of another history than the description's") {
     struct Stub final : HashPolicy {
         int history() const override { return 2; }
-        int layers() const override { return 2; }
-        int columns() const override { return 24; }
+        int layers() const override { return 1; }
+        int columns() const override { return 16; }
         std::int32_t vocab() const override { return 1; }
         void rows(int, std::span<const std::int32_t>, std::int32_t, std::span<std::uint32_t>) const override {}
         const RowFormat& row_format() const override { return format; }
-        ds::RowFormat format;
+        SyntheticRowFormat format;
     } stub;
-    const auto& model = ttiom::models::deepseek::model();
+    const auto& model = ttiom::engine::model_by_id("qwen4");
     try {
-        ttiom::engine::check_engram_policy(model, &stub);
-        FAIL("a history of 2 passed");
+        ttiom::engine::check_engram_policy(model, &synthetic_policy());
+        FAIL("a history of 3 passed");
     } catch (const std::invalid_argument& e) {
         const std::string what = e.what();
         INFO(what);
-        CHECK(what.find("deepseek") != std::string::npos);
-        CHECK(what.find('2') != std::string::npos);
+        CHECK(what.find("qwen4") != std::string::npos);
         CHECK(what.find('3') != std::string::npos);
+        CHECK(what.find('2') != std::string::npos);
     }
     CHECK_THROWS_AS(ttiom::engine::check_engram_policy(model, nullptr), std::invalid_argument);
-    CHECK_NOTHROW(ttiom::engine::check_engram_policy(model, &ista_policy()));
+    CHECK_NOTHROW(ttiom::engine::check_engram_policy(model, &stub));
 }
 
-TEST_CASE("POLICY: a policy's rows and Hasher::hash agree for every token of a golden step") {
-    const auto g = golden::Golden::open(golden_sets().front());
-    const std::span<const std::int32_t> tokens = g.tokens();
-    const ds::HashPolicy& policy = ista_policy();
+TEST_CASE("POLICY: a policy's rows and Hasher::hash agree for every token of a step") {
+    const auto tokens = random_tokens(128, 99);
+    const SyntheticPolicy& policy = synthetic_policy();
     Hasher hasher(policy);
     const auto ids = hasher.hash(Step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None});
     std::vector<std::uint32_t> got(kColumns);
     for (std::size_t i = 0; i < tokens.size(); ++i) {
         const std::size_t from = i < 3 ? 0 : i - 3;
         for (int t = 0; t < kTables; ++t) {
-            policy.rows(t, tokens.subspan(from, i - from), tokens[i], got);
+            policy.rows(t, std::span(tokens).subspan(from, i - from), tokens[i], got);
             const auto want = std::span(ids).subspan((i * kTables + t) * kColumns, kColumns);
             if (!std::equal(got.begin(), got.end(), want.begin())) {
                 FAIL("token " << i << ", layer index " << t);
             }
         }
     }
-}
-
-// Hashing speed (ENGRAM-POLICY AC 5): one 2,048-row Prefill step of golden ids, a fresh Hasher each run, 3 warm-ups,
-// then the median, p10 and p90 of 20. Prints only; opt-in:
-//   build/test/engram/test_engram_lookup --test-case='LOOKUP bench*' --no-skip
-TEST_CASE("LOOKUP bench: Hasher::hash of a 2,048-row step" * doctest::skip()) {
-    constexpr std::size_t kRows = 2048;
-    std::vector<std::int32_t> longest;
-    for (const auto& set : golden_sets()) {
-        const auto g = golden::Golden::open(set);
-        if (g.tokens().size() > longest.size()) {
-            longest.assign(g.tokens().begin(), g.tokens().end());
-        }
-    }
-    REQUIRE(!longest.empty());
-    std::vector<std::int32_t> tokens(kRows);
-    for (std::size_t i = 0; i < kRows; ++i) {
-        tokens[i] = longest[i % longest.size()];
-    }
-    const Step step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None};
-    std::vector<std::uint32_t> ids(kRows * kTables * kColumns);
-    std::vector<double> us;
-    for (int run = 0; run < 23; ++run) {
-        Hasher hasher(ista_policy());
-        const auto t0 = std::chrono::steady_clock::now();
-        hasher.hash(step, ids);
-        const auto t1 = std::chrono::steady_clock::now();
-        if (run >= 3) {
-            us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
-        }
-    }
-    std::sort(us.begin(), us.end());
-    std::string load;
-    std::getline(std::ifstream("/proc/loadavg"), load);
-    MESSAGE(
-        "hash of " << kRows << " rows: median " << us[us.size() / 2] << " us, p10 " << us[us.size() / 10] << " us, p90 "
-                   << us[us.size() * 9 / 10] << " us; loadavg " << load);
 }

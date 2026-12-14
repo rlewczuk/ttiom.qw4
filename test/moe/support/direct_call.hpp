@@ -19,7 +19,7 @@
 #include <tt-metalium/bfloat16.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
-#include "moe_stack.hpp"
+#include "moe_step_kit.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/loader/coded_pack.hpp"

@@ -37,13 +37,12 @@ ttiom_add_test(NAME host_models COMMAND test_models --test-suite-exclude=pack,qw
                LABEL host)
 # Suite qwen4-kv-policy: Qwen's device KvPolicy and reach rule (< 1 s).
 ttiom_add_test(NAME host_qwen4_kv_policy COMMAND test_models --test-suite=qwen4-kv-policy LABEL host)
-# Suite qwen4-config: qwen4.fp32, its reader, Qwen's and DeepSeek's owner errors, --print-config (< 1 s, writes only
-# temp manifests).
+# Suite qwen4-config: qwen4.fp32, its reader, manifest defaults, --print-config (< 1 s, writes only temp manifests).
 ttiom_add_test(NAME host_qwen4_config COMMAND test_models --test-suite=qwen4-config LABEL host)
 # Suite qwen4-startup: build/ttiom with an explicit missing shipped Usage Profile, or one whose k is not the Model's,
-# fails at step usage profile, both Models (no device; ≈ 2 s).
+# fails at step usage profile (no device; ≈ 1 s).
 ttiom_add_test(NAME host_qwen4_startup COMMAND test_models --test-suite=qwen4-startup LABEL host
-               NEEDS TTIOM_MODEL_DIR TTIOM_QWEN4_MODEL_DIR)
+               NEEDS TTIOM_QWEN4_MODEL_DIR)
 # Suite pack: the real Device Pack's headers and build/ttiom --print-config on it (no device, ≈ 1 s).
 ttiom_add_test(NAME host_models_pack COMMAND test_models --test-suite=pack LABEL host NEEDS TTIOM_MODEL_DIR)
 # Suite qwen4-codec: Qwen's codec on qwen4_tokenizer_fixture's header-only GGUF (no device, < 1 s).

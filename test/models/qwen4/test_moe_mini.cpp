@@ -41,7 +41,7 @@
 #include "metrics.hpp"
 #include "models/qwen4/dense/args.hpp"
 #include "moe/adapters.hpp"
-#include "moe_stack.hpp"
+#include "moe_step_kit.hpp"
 #include "open_device_listener.hpp"
 #include "temp_dir.hpp"
 #include "ttiom/dense/layer_recipe.hpp"

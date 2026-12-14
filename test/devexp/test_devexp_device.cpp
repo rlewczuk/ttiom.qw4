@@ -34,7 +34,6 @@
 #include "bfp8.hpp"
 #include "alloc_check.hpp"
 #include "coded.hpp"
-#include "deepseek_shape.hpp"
 #include "device_fixture.hpp"
 #include "devexp/tables.hpp"
 #include "devexp_test.hpp"
@@ -51,6 +50,9 @@ using ttiom::test::dense::device;
 namespace {
 
 constexpr int kMaxRows = 128;
+
+constexpr ttiom::moe::MoeShape kSyntheticShape{
+    .layers = 40, .experts = 384, .k = 6, .dim = kDim, .inter = kInter, .swiglu_limit = 10.0F, .round_fp8 = true};
 
 // One packing of an FP4-valued N(0, 0.02) matrix, gate and up [2304, 5120], down [5120, 2304]: its Coded Form pages
 // and their host decode.
@@ -213,8 +215,7 @@ Model& model() {
         m->layers.push_back(make_layer(6, 3));
         m->layers.emplace_back();
         m->layers.push_back(make_layer(6, 2, {5, 3, 1, 4, 0, 2}));
-        m->ffn =
-            std::make_unique<HotExpertFfn>(device(), ttiom::test::kDeepSeekShape, &ttiom::ops::mxfp4_matmul, kMaxRows);
+        m->ffn = std::make_unique<HotExpertFfn>(device(), kSyntheticShape, &ttiom::ops::mxfp4_matmul, kMaxRows);
         std::vector<std::uint16_t> slots;
         for (const Layer& l : m->layers) {
             slots.push_back(l.slots.count);
@@ -647,8 +648,7 @@ std::uint64_t scan_taken(
 TEST_SUITE("device") {
     TEST_CASE("scan_bytes equals what allocate_scan takes for a layer of 7 slots") {
         CHECK(
-            scan_taken(ttiom::test::kDeepSeekShape, 7) ==
-            HotExpertFfn::scan_bytes(ttiom::test::kDeepSeekShape, 7, &ttiom::ops::mxfp4_matmul));
+            scan_taken(kSyntheticShape, 7) == HotExpertFfn::scan_bytes(kSyntheticShape, 7, &ttiom::ops::mxfp4_matmul));
     }
 
     // MOE/MINI: the mini's buffers are not whole bank rows (6 and 8 bf16 pages, y_one) and y holds more than S × dim;
@@ -672,20 +672,18 @@ TEST_SUITE("device") {
         auto& d = device();
         const std::size_t banks = d.allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
         const auto taken = [&](int sets) {
-            HotExpertFfn ffn(d, ttiom::test::kDeepSeekShape, &ttiom::ops::mxfp4_matmul, kMaxRows);
+            HotExpertFfn ffn(d, kSyntheticShape, &ttiom::ops::mxfp4_matmul, kMaxRows);
             const auto [b, a] = test::dense::allocation_around(
                 d, [&] { ffn.allocate_scan(std::vector<std::uint16_t>{kSlots, 3}, sets); }, "allocate_scan");
             return a.dram - b.dram;
         };
         (void)taken(1);  // a first zeros_like in the process compiles its program, whose binary stays in DRAM
         const std::size_t one = taken(1), three = taken(3);
-        HotExpertFfn ffn(d, ttiom::test::kDeepSeekShape, &ttiom::ops::mxfp4_matmul, kMaxRows);
+        HotExpertFfn ffn(d, kSyntheticShape, &ttiom::ops::mxfp4_matmul, kMaxRows);
         MESSAGE("one set ", one, ", three sets ", three, ", a set ", ffn.prefill_table_bytes(kSlots));
         CHECK((three - one) * banks == 2 * ffn.prefill_table_bytes(kSlots));
         CHECK(ffn.prefill_table_bytes(0) == 0);
-        CHECK(
-            HotExpertFfn(d, ttiom::test::kDeepSeekShape, &ttiom::ops::mxfp4_matmul, 32).prefill_table_bytes(kSlots) ==
-            0);
+        CHECK(HotExpertFfn(d, kSyntheticShape, &ttiom::ops::mxfp4_matmul, 32).prefill_table_bytes(kSlots) == 0);
     }
 }
 
@@ -696,7 +694,7 @@ TEST_SUITE("device") {
         constexpr int kSets = 3;
         Model& m = model();
         const Layer& layer = m.layers[0];
-        HotExpertFfn ffn(device(), ttiom::test::kDeepSeekShape, &ttiom::ops::mxfp4_matmul, kMaxRows);
+        HotExpertFfn ffn(device(), kSyntheticShape, &ttiom::ops::mxfp4_matmul, kMaxRows);
         std::vector<std::uint16_t> slots;
         for (const Layer& l : m.layers) {
             slots.push_back(l.slots.count);
@@ -1374,7 +1372,7 @@ TEST_SUITE("long") {
     TEST_CASE("prefill chunk of DENSE's prefill rows (2,048) with 6 picks each") {
         Model& m = model();
         const int R = dense::Config{}.chunk_tokens;
-        HotExpertFfn ffn(device(), ttiom::test::kDeepSeekShape, &ttiom::ops::mxfp4_matmul, R);
+        HotExpertFfn ffn(device(), kSyntheticShape, &ttiom::ops::mxfp4_matmul, R);
         std::vector<std::uint16_t> slots;
         slots.reserve(m.layers.size());
         for (const Layer& l : m.layers) {

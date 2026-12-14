@@ -47,12 +47,12 @@ target_include_directories(ttiom_qwen4_test_support
 # profile_target.cpp reads data/teacher/qwen4.ids.json.
 target_compile_definitions(ttiom_qwen4_test_support PRIVATE TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 
-# ttiom_moe_testkit is public: golden_call.hpp returns its DirectCall. ttiom_devexp_testkit: float_to_bf16.
+# ttiom_moe_direct is public: golden_call.hpp returns its DirectCall. ttiom_devexp_testkit: float_to_bf16.
 target_link_libraries(ttiom_qwen4_test_support
     PUBLIC
         ttiom_qwen4_testkit
         ttiom_dense_test_support
-        ttiom_moe_testkit
+        ttiom_moe_direct
     PRIVATE
         ttiom_devexp_testkit
 )

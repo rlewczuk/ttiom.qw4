@@ -24,7 +24,7 @@
 #include "models/qwen4/dense/qsa_state.hpp"
 #include "models/qwen4/dense/recipe.hpp"
 #include "models/qwen4/kv_policy.hpp"
-#include "moe_stack.hpp"
+#include "moe_step_kit.hpp"
 #include "qsa_picks.hpp"
 #include "rope_permutation.hpp"
 #include "temp_dir.hpp"

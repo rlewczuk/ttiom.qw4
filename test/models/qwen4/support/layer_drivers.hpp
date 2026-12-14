@@ -37,7 +37,7 @@ namespace ttiom::test {
 class TempDir;  // test/support/temp_dir.hpp
 }
 namespace ttiom::test::moe {
-class MoeStepKit;  // test/moe/support/moe_stack.hpp
+class MoeStepKit;  // test/moe/support/moe_step_kit.hpp
 }
 
 namespace ttiom::test::qwen4 {

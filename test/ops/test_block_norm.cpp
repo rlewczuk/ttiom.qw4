@@ -2,12 +2,11 @@
 
 // ttiom::ops::block_norm. The `partition: …` cases are host only (dense_op_block_norm_host): the partition and the
 // reducer order of block_norm_partition on several grids. The `device: …` cases (dense_op_block_norm_long) run the op
-// against a host fp64 evaluation of the formula with bf16 rounding to nearest even, and against the composite it
-// replaces (deepseek::block_norm), on golden s2 rows of layer 1 and the Device Pack's layers.1.attn_norm.weight, and on
-// random rows up to R = 8,192 (several launches) against fp64 and the hashes of the single-program op's outputs. The
-// `rows: …` case (also in dense_op_block_norm_long) checks that a row's bits do not depend on its row index. The
-// `group: …` case (dense_op_block_norm_device, default) runs a grouped, zero-centred call against fp64; the `device:`
-// cases on groups (long) add the other shapes, a W = G call per group, every finite zero-centred weight, rows, replays.
+// against a host fp64 evaluation of the formula with bf16 rounding to nearest even, on synthetic random rows up to
+// R = 8,192 (several launches) against fp64 and the hashes of the single-program op's outputs. The `rows: …` case
+// (also in dense_op_block_norm_long) checks that a row's bits do not depend on its row index. The `group: …` case
+// (dense_op_block_norm_device, default) runs a grouped, zero-centred call against fp64; the `device:` cases on groups
+// (long) add the other shapes, a W = G call per group, every finite zero-centred weight, rows, replays.
 
 #include <doctest/doctest.h>
 
@@ -36,15 +35,9 @@
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
-#include "models/deepseek/dense/model_args.hpp"
-#include "models/deepseek/dense/stages/hc_shared.hpp"
-#include "dense/weights.hpp"
 #include "device_fixture.hpp"
-#include "golden.hpp"
 #include "ops/block_norm/block_norm_detail.hpp"
 #include "ops/block_norm/partition.hpp"
-#include "test_paths.hpp"
-#include "ttiom/loader/device_pack.hpp"
 #include "ttiom/ops/block_norm.hpp"
 
 using ttiom::ops::detail::block_norm_l1_bytes;
@@ -408,26 +401,6 @@ struct Weight {
     Floats v;
 };
 
-const ttiom::DevicePack& pack() {
-    static const ttiom::DevicePack p =
-        ttiom::DevicePack::open(ttiom::test::require_path("TTIOM_MODEL_DIR") / "device-pack.gguf");
-    return p;
-}
-
-// The Device Pack's layers.1.attn_norm.weight, uploaded as Weights does.
-Weight pack_weight(const MemoryConfig& memory = dram) {
-    const ttiom::PackTensor* p = pack().find("layers.1.attn_norm.weight");
-    REQUIRE(p != nullptr);
-    ttnn::Tensor t = ttiom::dense::upload_pack_tensor(device(), pack(), *p);
-    REQUIRE(t.dtype() == DataType::BFLOAT16);
-    REQUIRE(t.logical_shape() == ttnn::Shape({1, kW}));
-    Floats v = t.to_vector<float>();
-    if (memory.buffer_type() != BufferType::DRAM) {
-        t = ttnn::to_memory_config(t, memory);
-    }
-    return {std::move(t), std::move(v)};
-}
-
 // splitmix64
 struct Random {
     std::uint64_t state;
@@ -451,8 +424,8 @@ Floats random_values(std::size_t n, float lo, float hi, std::uint64_t seed) {
     return v;
 }
 
-// A random bf16 weight of width W (values near the Pack's, in [0.5, 1.5]).
-Weight random_weight(std::uint32_t width, std::uint64_t seed) {
+// A random bf16 weight of width W (values in [0.5, 1.5]).
+Weight random_weight(std::uint32_t width, std::uint64_t seed, const MemoryConfig& memory = dram) {
     Floats v = random_values(width, 0.5f, 1.5f, seed);
     std::transform(v.begin(), v.end(), v.begin(), bf16_rne);
     const ttnn::Tensor f = ttnn::Tensor::from_vector(
@@ -461,31 +434,11 @@ Weight random_weight(std::uint32_t width, std::uint64_t seed) {
             ttnn::Shape({1, width}),
             tt::tt_metal::TensorLayout(DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), dram)),
         &device());
-    return {ttnn::typecast(f, DataType::BFLOAT16), std::move(v)};  // exact: bf16 values
-}
-
-// Golden s2 rows 0-31 of layer 1's `in` (stream 0's first W columns), every other value × √2 to fill all 24
-// significand bits (as hc_checks.cpp's check_rms_scale).
-Floats golden_rows(std::uint32_t width = kW) {
-    static const ttiom::test::dense::Golden g = ttiom::test::dense::Golden::open("s2");
-    const Floats src = g.rows(1, "in", 0, 32).data;
-    const std::size_t src_width = src.size() / 32;
-    REQUIRE(width <= src_width);
-    Floats v(std::size_t{32} * width);
-    for (std::size_t r = 0; r < 32; ++r) {
-        for (std::size_t c = 0; c < width; ++c) {
-            const float x = src[(r * src_width) + c];
-            v[(r * width) + c] = c % 2 == 0 ? x * 1.4142135f : x;
-        }
+    ttnn::Tensor t = ttnn::typecast(f, DataType::BFLOAT16);  // exact: bf16 values
+    if (memory.buffer_type() != BufferType::DRAM) {
+        t = ttnn::to_memory_config(t, memory);
     }
-    return v;
-}
-
-float norm_eps() {
-    static const float eps = static_cast<float>(
-        ttiom::models::deepseek::ModelArgs::parse(pack().metadata().get<std::string>("ttiom-pack.config.inference"))
-            .norm_eps);
-    return eps;
+    return {std::move(t), std::move(v)};
 }
 
 // The formula in fp64 on fp32 x and the weight: [rows × W], before the bf16 rounding. group 0: G = W; zero-centred:
@@ -510,14 +463,6 @@ std::vector<double> reference(
         }
     }
     return out;
-}
-
-// x with the low 13 significand bits cleared: what a TF32 path would read.
-Floats tf32(Floats x) {
-    for (float& v : x) {
-        v = std::bit_cast<float>(std::bit_cast<std::uint32_t>(v) & 0xFFFFE000U);
-    }
-    return x;
 }
 
 struct Matches {
@@ -669,27 +614,6 @@ void write_in(Site& s, const Floats& x) {
     ttnn::copy_to_device(ttnn::Tensor::from_vector(x, spec(s.rows, s.width)), s.in, ttnn::QueueId(0));
 }
 
-struct Differ {
-    std::size_t differ = 0;  // values not bitwise equal to the composite's
-    std::size_t far = 0;     // values more than one bf16 ulp from it (same sign)
-};
-
-// The composite deepseek::block_norm on the site's tensors against got, the op's output there.
-Differ against_composite(const Site& site, const Weight& w, float eps, const Floats& got) {
-    const ttnn::Tensor today = ttnn::create_device_tensor(spec(site.rows, site.width, DataType::BFLOAT16), &device());
-    ttiom::models::deepseek::block_norm(site.in, w.t, eps, today);
-    const Floats want = today.to_vector<float>();
-    REQUIRE(want.size() == got.size());
-    Differ d;
-    for (std::size_t i = 0; i < got.size(); ++i) {
-        const auto a = static_cast<std::int64_t>(std::bit_cast<std::uint32_t>(got[i]));
-        const auto b = static_cast<std::int64_t>(std::bit_cast<std::uint32_t>(want[i]));
-        d.differ += static_cast<std::size_t>(a != b);
-        d.far += static_cast<std::size_t>(std::abs(a - b) > 0x10000);
-    }
-    return d;
-}
-
 Floats repeat_rows(const Floats& x, std::size_t times) {
     Floats out;
     out.reserve(x.size() * times);
@@ -756,30 +680,10 @@ TEST_CASE("device: R <= 3,520 outputs are today's op's bits") {
     }
 }
 
-TEST_CASE("device: golden s2 at R = 32 against fp64, the composite and a TF32 x") {
-    const float eps = norm_eps();
-    const Floats x = golden_rows();
-    const Weight w = pack_weight();
-    const Site site(x);
-    const Floats got = site.call(w, eps);
-    const Matches exact = check_accuracy("golden", got, reference(x, w.v, eps), kW);
-
-    // The composite on the same tensors: equal, or one bf16 ulp apart.
-    const Differ d = against_composite(site, w, eps, got);
-    MESSAGE("golden: ", d.differ, " values differ from deepseek::block_norm, ", d.far, " by more than one bf16 ulp");
-    CHECK(d.far == 0);
-
-    // Not TF32: the op's output against a reference on x read at TF32 fails clearly more often.
-    const Matches lost = matches(got, reference(tf32(x), w.v, eps));
-    MESSAGE("golden: against a TF32 x, ", lost.mismatches, " mismatches (exact: ", exact.boundary, " boundary values)");
-    CHECK(lost.mismatches >= got.size() / 100);
-    CHECK(lost.mismatches >= 10 * exact.boundary);
-}
-
 TEST_CASE("device: R = 2048, L1 tensors and W = 128, 512, 1280") {
-    const float eps = norm_eps();
-    const Floats x = golden_rows();
-    const Weight w = pack_weight();
+    constexpr float eps = 1e-6F;
+    const Floats x = random_values(std::size_t{32} * kW, -3.0f, 3.0f, 11);
+    const Weight w = random_weight(kW, 12);
     const Floats once = Site(x).call(w, eps);
     const Floats many = Site(repeat_rows(x, 64)).call(w, eps);
     REQUIRE(many.size() == once.size() * 64);
@@ -789,58 +693,16 @@ TEST_CASE("device: R = 2048, L1 tensors and W = 128, 512, 1280") {
             std::memcmp(&many[i * once.size()], once.data(), once.size() * sizeof(float)) != 0);
     }
     CHECK_MESSAGE(differ == 0, differ, " of the 64 repeats differ from R = 32");
-    CHECK(bitwise_equal(Site(x, kW, l1).call(pack_weight(l1), eps), once));
+    CHECK(bitwise_equal(Site(x, kW, l1).call(random_weight(kW, 12, l1), eps), once));
 
-    // The attention stage's widths (indexer k_norm, kv_norm and the compressor's, q_norm): C = 4, 8, 8 on the p150a
-    // (kBlockNormChunksByWidth); the output equals the composite's bitwise.
     for (const std::uint32_t width : {128U, 512U, 1280U}) {
         CAPTURE(width);
         const std::string what = "W = " + std::to_string(width);
-        const Floats xw = golden_rows(width);
+        const Floats xw = random_values(std::size_t{32} * width, -3.0f, 3.0f, 13 + width);
         const Weight ww = random_weight(width, width);
         const Site site(xw, width);
         const Floats got = site.call(ww, eps);
         check_accuracy(what, got, reference(xw, ww.v, eps), width);
-        const Differ d = against_composite(site, ww, eps, got);
-        MESSAGE(
-            what, ": ", d.differ, " values differ from deepseek::block_norm, ", d.far, " by more than one bf16 ulp");
-        CHECK(d.differ == 0);
-    }
-}
-
-// kBlockNormChunksByWidth changed C at W = 128 (1 -> 4) and 512 (2 -> 8), which changes the fp32 order of the
-// statistic: on many real rows both C round every value as fp64 does but for rounding-boundary ties, so neither is less
-// exact.
-TEST_CASE("device: W = 128, 512 on golden c1 rows, the tuned C and the earlier one against fp64") {
-    static const ttiom::test::dense::Golden g = ttiom::test::dense::Golden::open("c1");
-    const auto rows = static_cast<std::uint32_t>(std::min<std::int64_t>(2048, g.n_tokens() / 32 * 32));
-    REQUIRE(rows >= 1024);
-    const Floats src = g.rows(1, "in", 0, rows).data;
-    const std::size_t src_width = src.size() / rows;
-    const float eps = norm_eps();
-    for (const auto& [width, earlier] : {std::pair{128U, 1U}, std::pair{512U, 2U}}) {
-        CAPTURE(width);
-        const std::string what = "c1 W = " + std::to_string(width);
-        Floats x(std::size_t{rows} * width);
-        for (std::size_t r = 0; r < rows; ++r) {
-            std::copy_n(&src[r * src_width], width, &x[r * width]);
-        }
-        const Weight w = random_weight(width, width);
-        const Site site(x, width);
-        const Floats got = site.call(w, eps);
-        REQUIRE(block_norm_partition(rows, width, 11, 10).chunks != earlier);
-        ttiom::ops::detail::block_norm(site.in, w.t, eps, site.out, earlier);
-        const Floats before = site.out.to_vector<float>();
-        const std::vector<double> want = reference(x, w.v, eps);
-        const Matches now = check_accuracy(what, got, want, width);
-        const Matches then = check_accuracy(what + " earlier C", before, want, width);
-        std::size_t differ = 0;
-        for (std::size_t i = 0; i < got.size(); ++i) {
-            differ += static_cast<std::size_t>(
-                std::bit_cast<std::uint32_t>(got[i]) != std::bit_cast<std::uint32_t>(before[i]));
-        }
-        MESSAGE(what, ": ", differ, " values differ from the earlier C");
-        CHECK(differ <= now.boundary + then.boundary);
     }
 }
 
@@ -881,9 +743,10 @@ TEST_CASE("device: R = 4,096 and 8,192 against fp64, and the same bits as R <= 3
 }
 
 TEST_CASE("device: repeated calls, a program-cache hit and a trace replay are bitwise equal") {
-    const float eps = norm_eps();
-    const Floats xa = golden_rows(), xb = random_values(std::size_t{32} * kW, -2.0f, 2.0f, 7);
-    const Weight wa = pack_weight(), wb = random_weight(kW, 8);
+    constexpr float eps = 1e-6F;
+    const Floats xa = random_values(std::size_t{32} * kW, -2.0f, 2.0f, 6),
+                 xb = random_values(std::size_t{32} * kW, -2.0f, 2.0f, 7);
+    const Weight wa = random_weight(kW, 8), wb = random_weight(kW, 9);
     Site a(xa), b(xb);
     const Floats first = a.call(wa, eps);
     CHECK(bitwise_equal(a.call(wa, eps), first));
@@ -983,10 +846,8 @@ Floats crafted_row(int k) {
     return row;
 }
 
-TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, and R = 64 the same") {
-    static const ttiom::test::dense::Golden g = ttiom::test::dense::Golden::open("s2");
-    const float eps = norm_eps();
-    const Weight real = pack_weight();
+TEST_CASE("rows: a crafted row copied into 32 rows gives every row the same bits, and R = 64 the same") {
+    constexpr float eps = 1e-6F;
     Weight ones{ttnn::Tensor(), Floats(kW, 1.0f)};
     ones.t = ttnn::typecast(
         ttnn::Tensor::from_vector(
@@ -998,56 +859,29 @@ TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, a
         DataType::BFLOAT16);
     Site r32(Floats(std::size_t{32} * kW)), r64(Floats(std::size_t{64} * kW));
     std::size_t sources = 0, failing = 0;
-    for (const int layer : {0, 1, -1}) {  // -1: the crafted rows
-        for (const std::string point : {"in", "attn.stream"}) {
-            if (layer == -1 && point != "in") {
-                continue;
+    for (int k = 0; k < 32; ++k) {
+        const Floats row = crafted_row(k);
+        write_in(r32, repeat_rows(row, 32));
+        const Floats got = r32.call(ones, eps);
+        write_in(r64, repeat_rows(row, 64));
+        const Floats got64 = r64.call(ones, eps);
+        std::string differ;  // "5" is row 5 at R = 32, "R64:5" row 5 at R = 64
+        for (std::size_t r = 1; r < 32; ++r) {
+            // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact rows wanted
+            if (std::memcmp(&got[r * kW], got.data(), kW * sizeof(float)) != 0) {
+                differ += " " + std::to_string(r);
             }
-            Floats x;
-            if (layer == -1) {
-                for (int k = 0; k < 32; ++k) {
-                    const Floats row = crafted_row(k);
-                    x.insert(x.end(), row.begin(), row.end());
-                }
-            } else {
-                x = point == "in" ? g.rows(layer, point, 0, 32).data : g.post_attn_streams(layer, 0, 32).data;
-                REQUIRE(x.size() == std::size_t{32} * 4 * kW);
+        }
+        for (std::size_t r = 0; r < 64; ++r) {
+            // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact rows wanted
+            if (std::memcmp(&got64[r * kW], got.data(), kW * sizeof(float)) != 0) {
+                differ += " R64:" + std::to_string(r);
             }
-            const Weight& w = layer == -1 ? ones : real;
-            const std::size_t streams = layer == -1 ? 1 : 4;
-            for (std::size_t src = 0; src < x.size() / kW; ++src) {
-                const auto first = x.begin() + static_cast<std::ptrdiff_t>(src * kW);
-                const Floats row(first, first + kW);
-                write_in(r32, repeat_rows(row, 32));
-                const Floats got = r32.call(w, eps);
-                write_in(r64, repeat_rows(row, 64));
-                const Floats got64 = r64.call(w, eps);
-                std::string differ;  // "5" is row 5 at R = 32, "R64:5" row 5 at R = 64
-                for (std::size_t r = 1; r < 32; ++r) {
-                    // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact rows wanted
-                    if (std::memcmp(&got[r * kW], got.data(), kW * sizeof(float)) != 0) {
-                        differ += " " + std::to_string(r);
-                    }
-                }
-                for (std::size_t r = 0; r < 64; ++r) {
-                    // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact rows wanted
-                    if (std::memcmp(&got64[r * kW], got.data(), kW * sizeof(float)) != 0) {
-                        differ += " R64:" + std::to_string(r);
-                    }
-                }
-                ++sources;
-                if (!differ.empty()) {
-                    ++failing;
-                    MESSAGE(
-                        (layer == -1 ? std::string("crafted") : "layer " + std::to_string(layer) + " " + point),
-                        " row ",
-                        src / streams,
-                        " stream ",
-                        src % streams,
-                        ": rows differing from row 0:",
-                        differ);
-                }
-            }
+        }
+        ++sources;
+        if (!differ.empty()) {
+            ++failing;
+            MESSAGE("crafted row ", k, ": rows differing from row 0:", differ);
         }
     }
     CHECK_MESSAGE(failing == 0, failing, " of ", sources, " source rows give row-dependent bits");

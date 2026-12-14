@@ -6,8 +6,7 @@
 # test/CMakeLists.txt finds uv only after this directory; the loader fixtures need it.
 find_program(UV_EXECUTABLE uv)
 
-# engram_lookup_host: hashing against golden engram.hash with ISTA shard 1's tables, row reads and Lookup on the
-# loader's synthetic Engram File, the dequantization.
+# engram_lookup_host: hashing, row reads, Lookup, and dequantization on the loader's synthetic Engram File.
 if(UV_EXECUTABLE)
   # alloc_hook.cpp replaces the global operator new to count allocations (HOSTEXP's hook).
   add_executable(test_engram_lookup
@@ -18,7 +17,6 @@ if(UV_EXECUTABLE)
   target_link_libraries(test_engram_lookup
       PRIVATE
           ttiom_test_main
-          ttiom_deepseek_testkit
           libttiom
   )
 
@@ -32,7 +30,7 @@ if(UV_EXECUTABLE)
           TTIOM_LOADER_FIXTURES="${PROJECT_BINARY_DIR}/test/loader/fixtures"
   )
 
-  ttiom_add_test(NAME engram_lookup_host COMMAND test_engram_lookup LABEL host NEEDS TTIOM_ISTA_DIR TTIOM_DATA_DIR)
+  ttiom_add_test(NAME engram_lookup_host COMMAND test_engram_lookup LABEL host)
   set_tests_properties(engram_lookup_host PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 else()
   message(STATUS "uv not found: engram_lookup_host is not registered")

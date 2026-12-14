@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// DEVEXP's host cases: the act_quant port against the GPU golden rounding set, and the emulation against a direct
-// fp32 reference on tiny synthetic slots.
+// DEVEXP's host cases: act_quant edge values, pick tables, and the emulation against a direct fp32 reference on tiny
+// synthetic slots.
 
 #include <doctest/doctest.h>
 
@@ -30,23 +30,11 @@
 #include "coded.hpp"
 #include "devexp/tables.hpp"
 #include "emulation.hpp"
-#include "ref_dump.hpp"
-#include "require_dir_listener.hpp"
-#include "test_paths.hpp"
 #include "ttiom/ops/row_write.hpp"
 
 using namespace ttiom::test::devexp;
 
 namespace {
-
-struct RequireRefdataForHostGolden : ttiom::test::EmptyReporter {
-    using EmptyReporter::EmptyReporter;
-    void test_case_start(const doctest::TestCaseData& in) override {
-        if (std::string_view(in.m_test_suite) == "host_golden") {
-            (void)ttiom::test::require_dir_or_skip("TTIOM_DATA_DIR", "refdata");
-        }
-    }
-};
 
 // E2M1 values {0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6} times 2^e per 32 consecutive columns (one scale block along K),
 // e in [-8, -5], the first of the 32 ±4 or ±6: the block's scale is then exactly 2^e, so pack_coded stores every
@@ -301,32 +289,6 @@ bool same_pass(const ttiom::devexp::PrefillPass& a, const ttiom::devexp::Prefill
 }
 
 }  // namespace
-
-DOCTEST_REGISTER_LISTENER("ttiom_devexp_require_refdata", 0, RequireRefdataForHostGolden);
-
-TEST_SUITE("host_golden") {
-    TEST_CASE("act_quant_fp8 maps the GPU golden rounding set bit for bit") {
-        const auto path = ttiom::test::require_path("TTIOM_DATA_DIR") / "refdata" / "kernels" / "rounding" /
-                          "fp8_e8m0_32.safetensors";
-        const auto dump = ttiom::test::RefDump::open(path);
-        const auto x = dump.data<std::uint16_t>("x");
-        const auto y = dump.data<std::uint16_t>("y");
-        REQUIRE(x.size() == y.size());
-        REQUIRE(dump.shape("x").size() == 2);
-        const std::vector<std::uint16_t> got = act_quant_fp8(x);
-        std::size_t differing = 0;
-        for (std::size_t i = 0; i < got.size(); ++i) {
-            if (got[i] != y[i]) {
-                if (differing < 4) {
-                    MESSAGE("value ", i, ": x ", x[i], " y ", y[i], " got ", got[i]);
-                }
-                ++differing;
-            }
-        }
-        MESSAGE(got.size(), " values in ", dump.shape("x")[0], " rows");
-        CHECK(differing == 0);
-    }
-}
 
 TEST_SUITE("host") {
     TEST_CASE("act_quant_fp8 edge values") {

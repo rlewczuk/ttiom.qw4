@@ -141,7 +141,8 @@ if(UV_EXECUTABLE)
   )
   target_link_libraries(test_qwen4_moe_mini
       PRIVATE
-          ttiom_moe_testkit
+          ttiom_moe_direct
+          ttiom_dense_testkit
           ttiom_devexp_testkit
   )
   target_compile_definitions(test_qwen4_moe_mini
@@ -345,7 +346,7 @@ add_executable(test_qwen4_moe_direct
 target_link_libraries(test_qwen4_moe_direct
     PRIVATE
         ttiom_qwen4_test_support
-        ttiom_moe_testkit
+        ttiom_moe_direct
 )
 ttiom_add_test(NAME qwen4_moe_direct COMMAND test_qwen4_moe_direct
                LABEL model TIMEOUT 900 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
@@ -370,7 +371,7 @@ target_include_directories(test_qwen4_moe_all_hot
 target_link_libraries(test_qwen4_moe_all_hot
     PRIVATE
         ttiom_qwen4_test_support
-        ttiom_moe_testkit
+        ttiom_moe_direct
 )
 ttiom_add_test(NAME qwen4_moe_all_hot COMMAND test_qwen4_moe_all_hot
                LABEL model TIMEOUT 900 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)

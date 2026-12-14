@@ -95,16 +95,13 @@ target_include_directories(test_ops_hc_post
 target_link_libraries(test_ops_hc_post
     PRIVATE
         ttiom_dense_test_support
-        ttiom_deepseek_testkit
 )
 
 # scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^dense_op_hc_post_long$'
 # Opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time). ~1.8 s quiet with a warm kernel cache
 # (load 2.5), ~6 s with the kernels compiled; writes 0.5 MiB (0.1 by the cases, 0.4 tt-metal's logs). TIMEOUT 180 so
 # that a hang holds the device for minutes, not the long default's 1.5 hours.
-# The rows: case reads golden s2 (TTIOM_DATA_DIR).
-ttiom_add_test(NAME dense_op_hc_post_long COMMAND test_ops_hc_post LABEL long TIMEOUT 180 LOCKS device
-               NEEDS TTIOM_DATA_DIR)
+ttiom_add_test(NAME dense_op_hc_post_long COMMAND test_ops_hc_post LABEL long TIMEOUT 180 LOCKS device)
 
 add_executable(test_ops_hc_mixes
         test_hc_mixes.cpp
@@ -149,16 +146,14 @@ target_include_directories(test_ops_hc_pre
 target_link_libraries(test_ops_hc_pre
     PRIVATE
         ttiom_dense_test_support
-        ttiom_deepseek_testkit
 )
 
 # scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^dense_op_hc_pre_long$'
 # Opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time). 1.6 s quiet with a warm kernel cache
 # (load 1.3, io 1.9); writes 0.1 MiB, tt-metal's logs 0.1 MiB. TIMEOUT 180 so that a hang holds the device for
-# minutes, not the long default's 1.5 hours. The mock: case (a compile check without the device) is left out. The
-# rows: case reads golden s2 (TTIOM_DATA_DIR).
+# minutes, not the long default's 1.5 hours. The mock: case (a compile check without the device) is left out.
 ttiom_add_test(NAME dense_op_hc_pre_long COMMAND test_ops_hc_pre --test-case-exclude=mock*
-               LABEL long TIMEOUT 180 LOCKS device NEEDS TTIOM_DATA_DIR)
+               LABEL long TIMEOUT 180 LOCKS device)
 
 add_executable(test_ops_index_candidates
         test_index_candidates.cpp
@@ -190,7 +185,6 @@ target_include_directories(test_ops_block_norm
 target_link_libraries(test_ops_block_norm
     PRIVATE
         ttiom_dense_test_support
-        ttiom_deepseek_testkit
 )
 
 # The W partition and the reducer order on several grids, host only.
@@ -199,15 +193,12 @@ ttiom_add_test(NAME dense_op_block_norm_host COMMAND test_ops_block_norm --test-
 # fp64, on random inputs (no model files). 0.9 s with the kernels compiled (load 19, io 18; 15 s at load 118 just after
 # a device reset); writes 0.1 MiB of tt-metal's logs and its kernel cache on a cold compile.
 ttiom_add_test(NAME dense_op_block_norm_device COMMAND test_ops_block_norm --test-case=group:* LABEL device TIMEOUT 90)
-# The device cases, opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time): golden s2 and the
-# Device Pack's layer 1 attn_norm.weight (TTIOM_MODEL_DIR), and the groups' cases on random inputs (among them every
-# finite bf16 zero-centred weight); the largest upload is R = 8,192's 168 MB (three launches). The mock: case and the
-# default group: case are left out. 4.1 s with the kernels compiled (load 3.3, io 1.8), 25 s into an empty kernel
-# cache; writes 0.1 MiB, tt-metal's logs 5.3 MiB and its kernel cache (324 MiB into an empty cache: every kernel the
-# entry runs, tt-metal's firmware and the ttnn ops' included).
+# The device cases, opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time): synthetic random inputs
+# and the groups' cases (among them every finite bf16 zero-centred weight); the largest upload is R = 8,192's 168 MB
+# (three launches). The mock: case and the default group: case are left out.
 #   scripts/device-run --device --ram --timeout 450 -- ctest --test-dir build -R '^dense_op_block_norm_long$'
 ttiom_add_test(NAME dense_op_block_norm_long COMMAND test_ops_block_norm --test-case-exclude=partition*,mock*,group:*
-               LABEL long TIMEOUT 180 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+               LABEL long TIMEOUT 180 LOCKS device)
 
 add_executable(test_ops_index_list
         test_index_list.cpp

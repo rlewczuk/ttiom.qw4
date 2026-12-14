@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // 007-QWEN4-35B/QWEN-STACK/RUNTIME/KEYS. Suite qwen4-config (host_qwen4_config, < 1 s, writes only temp manifests):
-// qwen4.fp32's grammar and canonical form, its reader models::qwen4::fp32 tied to the registry, the owner errors of
-// Qwen's and DeepSeek's keys, and build/ttiom --print-config's exit 2.
+// qwen4.fp32's grammar and canonical form, its reader models::qwen4::fp32 tied to the registry, manifest defaults,
+// and build/ttiom --print-config's exit 2.
 
 #include <doctest/doctest.h>
 
@@ -102,18 +102,6 @@ Config dir_config(const TempDir& dir, std::initializer_list<const char*> sets) {
     static const std::vector<ttiom::engine::HardwareRow> no_rows;
     Config c(ttiom::engine::ConfigOptions{.hardware_rows = &no_rows});  // .model unset: from the manifest
     c.apply_model_dir(dir.path(""));
-    for (const char* s : sets) {
-        c.apply_set(s);
-    }
-    c.finish();
-    return c;
-}
-
-// The same under --fake-backend, the Model from fake.model.
-Config fake_config(const char* model, std::initializer_list<const char*> sets) {
-    static const std::vector<ttiom::engine::HardwareRow> no_rows;
-    Config c(ttiom::engine::ConfigOptions{.fake = true, .hardware_rows = &no_rows});
-    c.apply_set(std::string("fake.model=") + model);
     for (const char* s : sets) {
         c.apply_set(s);
     }
@@ -263,52 +251,20 @@ TEST_SUITE("qwen4-config") {
         }
     }
 
-    TEST_CASE("owner errors: Qwen's keys under DeepSeek, DeepSeek's under Qwen, from the manifest or fake.model") {
-        TempDir deepseek;
-        deepseek.write("manifest.json", R"({"model": "DeepSeek-V4.1-Flash-1017"})");
+    TEST_CASE("manifest: Qwen4 Model Directory defaults qwen4.fp32") {
         TempDir qwen;
         qwen.write("manifest.json", R"({"model": "Qwen4-35B-A3B"})");
-        struct Case {
-            const TempDir* dir;
-            const char* fake_model;
-            const char* set;
-            const char* key;
-            const char* owner;
-            const char* holder;
-        };
-        for (const Case& k : {
-                 Case{&deepseek, "deepseek", "qwen4.fp32=hc", "qwen4.fp32", "qwen4", "deepseek"},
-                 Case{&deepseek, "deepseek", "qwen4.kv_format=bf16", "qwen4.kv_format", "qwen4", "deepseek"},
-                 Case{&qwen, "qwen4", "prefill.layer_skip=true", "prefill.layer_skip", "deepseek", "qwen4"},
-             }) {
-            CAPTURE(k.set);
-            const ConfigError dir_e = error_of([&] { (void)dir_config(*k.dir, {k.set}); });
-            CHECK(dir_e.key() == k.key);
-            CHECK(
-                std::string(dir_e.what()) ==
-                std::string(k.key) + ": a " + k.owner + " key; the Model Directory holds " + k.holder);
-            const ConfigError fake_e = error_of([&] { (void)fake_config(k.fake_model, {k.set}); });
-            CHECK(fake_e.key() == k.key);
-            CHECK(
-                std::string(fake_e.what()) ==
-                std::string(k.key) + ": a " + k.owner + " key; fake.model is " + k.holder);
-        }
-        const json e = event_of(dir_config(deepseek, {}));
-        CHECK_FALSE(e["config"].contains("qwen4.fp32"));
-        CHECK_FALSE(e["source"].contains("qwen4.fp32"));
         CHECK(event_of(dir_config(qwen, {}))["config"]["qwen4.fp32"] == "hc,qsa,indexer,router");
     }
 
     TEST_CASE(
-        "build/ttiom --print-config --fake-backend: a bad qwen4.fp32 or another Model's host.form is one fatal "
+        "build/ttiom --print-config --fake-backend: a bad qwen4.fp32 or unsupported host.form is one fatal "
         "bad_config, exit 2") {
         // The last set names the key the message names.
         const std::vector<std::vector<std::string>> cases{
             {"fake.model=qwen4", "qwen4.fp32=gdn"},
             {"fake.model=qwen4", "qwen4.fp32=hc,hc"},
-            {"qwen4.fp32=hc"},  // under DeepSeek, fake.model's default
             {"fake.model=qwen4", "host.form=iq2_xs"},
-            {"host.form=bfp8_b"},  // under DeepSeek
         };
         std::vector<std::unique_ptr<Subprocess>> runs;  // started together, then collected
         for (const auto& sets : cases) {
@@ -338,10 +294,10 @@ TEST_SUITE("qwen4-config") {
 }
 
 TEST_SUITE("qwen4-startup") {
-    TEST_CASE("build/ttiom: an explicit missing shipped profile is startup_failed at step usage profile, both Models") {
+    TEST_CASE("build/ttiom: an explicit missing shipped profile is startup_failed at step usage profile") {
         const TempDir tmp;
         const std::string missing = tmp.path("missing.shipped");
-        const std::vector<const char*> envs{"TTIOM_QWEN4_MODEL_DIR", "TTIOM_MODEL_DIR"};
+        const std::vector<const char*> envs{"TTIOM_QWEN4_MODEL_DIR"};
         std::vector<std::unique_ptr<Subprocess>> runs;
         for (const char* env : envs) {
             runs.push_back(
@@ -367,10 +323,10 @@ TEST_SUITE("qwen4-startup") {
         }
     }
 
-    TEST_CASE("build/ttiom: a shipped profile whose k is not the Model's is startup_failed naming both, both Models") {
+    TEST_CASE("build/ttiom: a shipped profile whose k is not the Model's is startup_failed naming both") {
         // The Model Directory's own profile with its k (header offset 28, docs/formats.md § Usage Profile) one more.
         const TempDir tmp;
-        const std::vector<const char*> envs{"TTIOM_QWEN4_MODEL_DIR", "TTIOM_MODEL_DIR"};
+        const std::vector<const char*> envs{"TTIOM_QWEN4_MODEL_DIR"};
         std::vector<std::string> paths;
         std::vector<std::uint32_t> ks;
         std::vector<std::unique_ptr<Subprocess>> runs;

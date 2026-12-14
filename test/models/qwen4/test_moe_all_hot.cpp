@@ -24,7 +24,7 @@
 #include "golden_call.hpp"
 #include "models/qwen4/dense/recipe.hpp"
 #include "models/qwen4/model.hpp"
-#include "moe_stack.hpp"
+#include "moe_step_kit.hpp"
 #include "qwen4/golden.hpp"
 #include "qwen4/selection.hpp"
 #include "temp_dir.hpp"

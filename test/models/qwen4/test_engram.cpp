@@ -18,14 +18,14 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 #include <tt-metalium/bfloat16.hpp>
 
-#include "models/deepseek/engram/row_format.hpp"
-#include "test_paths.hpp"
 #include "models/qwen4/engram/row_format.hpp"
+#include "test_paths.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/engram/lookup.hpp"
 #include "ttiom/engram/policy.hpp"
@@ -39,7 +39,16 @@ using ttiom::engram::Config;
 using ttiom::engram::Path;
 using ttiom::engram::RowReader;
 using QwenFormat = ttiom::models::qwen4::engram::RowFormat;
-using DeepSeekFormat = ttiom::models::deepseek::engram::RowFormat;
+
+// Synthetic mismatched RowFormat for format-refusal checks.
+struct OtherFormat final : ttiom::engram::RowFormat {
+    std::string_view name() const override { return "other_stub"; }
+    int values() const override { return 128; }
+    std::size_t bytes() const override { return 132; }
+    void dequantize(std::span<const std::byte>, std::span<bfloat16>) const override {
+        throw std::logic_error("OtherFormat::dequantize should not be called");
+    }
+};
 
 const std::filesystem::path& fixtures() {
     static const std::filesystem::path dir = TTIOM_LOADER_FIXTURES;
@@ -115,7 +124,7 @@ void check_refused(const std::function<void()>& make, const std::string& a, cons
     }
 }
 
-// One Engram layer of 16 columns, rows c of column c for every token; Qwen's or DeepSeek's format.
+// One Engram layer of 16 columns, rows c of column c for every token.
 struct Stub final : ttiom::engram::HashPolicy {
     explicit Stub(const ttiom::engram::RowFormat& f) : format(f) {}
     int history() const override { return 2; }
@@ -185,14 +194,14 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("qwen4 engram: a RowFormat other than the file's is refused naming both") {
-        const DeepSeekFormat deepseek;
-        check_refused([&] { RowReader(file(), deepseek, Config{}); }, "q8_0", "e4m3");
+        const OtherFormat other;
+        check_refused([&] { RowReader(file(), other, Config{}); }, "q8_0", "other_stub");
         const QwenFormat qwen;
         const EngramFile v1 = EngramFile::open(fixtures() / record()["engram"]["file"].get<std::string>());
         check_refused([&] { RowReader(v1, qwen, Config{}); }, "e4m3", "q8_0");
     }
 
-    TEST_CASE("qwen4 engram: a Lookup of Qwen's format reads the policy's rows; DeepSeek's format is refused") {
+    TEST_CASE("qwen4 engram: a Lookup of Qwen's format reads the policy's rows; another format is refused") {
         const QwenFormat qwen;
         const Stub policy(qwen);
         ttiom::engram::Lookup lookup(file(), policy, Config{.decode_readers = 1, .batch_readers = 1});
@@ -202,9 +211,9 @@ TEST_SUITE("host") {
         REQUIRE(got.size() == 16 * kValues);
         CHECK(bits(got) == std::vector<std::uint16_t>(decoded().begin(), decoded().begin() + 16 * kValues));
 
-        const DeepSeekFormat deepseek;
-        const Stub other(deepseek);
-        check_refused([&] { ttiom::engram::Lookup(file(), other, Config{}); }, "q8_0", "e4m3");
+        const OtherFormat other_format;
+        const Stub other(other_format);
+        check_refused([&] { ttiom::engram::Lookup(file(), other, Config{}); }, "q8_0", "other_stub");
     }
 }
 

@@ -20,7 +20,7 @@
 #include "models/qwen4/dense/recipe.hpp"
 #include "models/qwen4/kv_policy.hpp"
 #include "models/qwen4/model.hpp"
-#include "moe_stack.hpp"
+#include "moe_step_kit.hpp"
 #include "profile_target.hpp"
 #include "qwen4/layer_kind.hpp"
 #include "ttiom/host/host_form.hpp"

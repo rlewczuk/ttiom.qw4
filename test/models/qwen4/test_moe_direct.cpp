@@ -44,7 +44,7 @@
 #include "driver.hpp"
 #include "golden_call.hpp"
 #include "metrics.hpp"
-#include "moe_stack.hpp"
+#include "moe_step_kit.hpp"
 #include "temp_dir.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
