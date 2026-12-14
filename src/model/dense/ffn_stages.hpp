@@ -13,6 +13,10 @@
 #include "model/dense/stage.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 
+namespace ttiom::host {
+class ThreadPool;
+}
+
 namespace ttiom::models::qwen4 {
 
 // Slot `router`, end of segment A_L after the FFN GR read: logits = ffn_x · mlp.gate.weight (point router.logits),
@@ -42,6 +46,7 @@ void pick_rows(
     std::span<std::int32_t> picks,
     std::span<float> weights,
     std::span<std::int32_t> alternates,
-    std::span<float> alternate_weights);
+    std::span<float> alternate_weights,
+    host::ThreadPool* pool = nullptr);
 
 }  // namespace ttiom::models::qwen4

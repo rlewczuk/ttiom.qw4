@@ -1044,4 +1044,129 @@ TEST_SUITE("host") {
             CHECK(same_pass(got[0], want[0]));
         }
     }
+
+    TEST_CASE("PrefillPlanner::pack writes flat tables and tiled weights bit for bit as prefill_passes") {
+        using ttiom::HotPick;
+        constexpr std::size_t kTile = 32;
+        constexpr std::size_t kWeightAlign = 8 * kTile;  // 8 DRAM banks × 32 rows
+        constexpr std::size_t kAlignment = 64;
+        ttiom::devexp::PrefillPlanner planner;
+
+        const auto check_pack = [&](int slots, int R, int k, const std::vector<HotPick>& picks) {
+            const std::size_t table_rows = ttiom::devexp::max_prefill_rows(slots, R, k);
+            const std::size_t pass_cap = ttiom::devexp::max_prefill_passes(slots, R, k);
+            const std::size_t index_stride =
+                ((static_cast<std::size_t>(slots) * 2 + kAlignment - 1) / kAlignment) * kAlignment / 2;
+            const std::size_t weight_rows_cap = table_rows + (pass_cap * kWeightAlign);
+
+            // Seed with non-zero sentinels in writable regions (non-col-0 of weight tiles stay 0.0F as allocated).
+            std::vector<std::uint32_t> gather(table_rows, 0xDEADBEEFU);
+            std::vector<std::uint32_t> target(table_rows, 0xCAFEBABEU);
+            std::vector<std::uint16_t> index(pass_cap * index_stride, 0xBEEFU);
+            std::vector<float> weights(weight_rows_cap / kTile * kTile * kTile, 0.0F);
+            for (std::size_t row = 0; row < std::min<std::size_t>(weight_rows_cap, 4096); ++row) {
+                const std::size_t in_tile = row % kTile;
+                weights[(row / kTile * kTile * kTile) + (in_tile < 16 ? in_tile * 16 : 512 + ((in_tile - 16) * 16))] =
+                    -99.0F;
+            }
+
+            const ttiom::devexp::PackTargets dst{
+                .gather = gather,
+                .target = target,
+                .index = index,
+                .weight_tiles = weights,
+                .pass_cap = pass_cap,
+                .index_stride = index_stride,
+                .weight_align = kWeightAlign};
+            const ttiom::devexp::PackResult got = planner.pack(slots, R, k, picks, dst);
+
+            // Reference: prefill_passes() + HotExpertFfn::write_prefill's original packing.
+            const std::vector<ttiom::devexp::PrefillPass> want = ttiom::devexp::prefill_passes(slots, R, k, picks);
+            REQUIRE(got.passes.size() == want.size());
+            std::size_t gather_at = 0;
+            std::size_t weight_at = 0;
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                const auto& w = want[i];
+                const auto& g = got.passes[i];
+                const auto rows = static_cast<std::size_t>(w.rows());
+                CHECK(g.groups == w.groups);
+                CHECK(g.group_rows == w.group_rows);
+                CHECK(g.gather_offset == gather_at);
+                CHECK(g.weight_offset == weight_at);
+                CHECK(g.index_offset == i * index_stride);
+                CHECK(std::equal(
+                    w.gather.begin(), w.gather.end(), gather.begin() + static_cast<std::ptrdiff_t>(gather_at)));
+                CHECK(std::equal(
+                    w.targets.begin(), w.targets.end(), target.begin() + static_cast<std::ptrdiff_t>(gather_at)));
+                CHECK(std::equal(
+                    w.slots.begin(), w.slots.end(), index.begin() + static_cast<std::ptrdiff_t>(i * index_stride)));
+                for (std::size_t j = 0; j < rows; ++j) {
+                    const std::size_t row = weight_at + j;
+                    const std::size_t in_tile = row % kTile;
+                    const std::size_t at =
+                        (row / kTile * kTile * kTile) + (in_tile < 16 ? in_tile * 16 : 512 + ((in_tile - 16) * 16));
+                    CHECK(std::bit_cast<std::uint32_t>(weights[at]) == std::bit_cast<std::uint32_t>(w.weights[j]));
+                }
+                gather_at += rows;
+                weight_at += ((rows + kWeightAlign - 1) / kWeightAlign) * kWeightAlign;
+            }
+            CHECK(got.gather_rows == gather_at);
+            CHECK(got.weight_rows == weight_at);
+        };
+
+        for (const char* routing : {"uniform", "skewed", "one pick"}) {
+            CAPTURE(routing);
+            std::vector<HotPick> picks = model_routing(256, 8, 2048, routing);
+            check_pack(256, 2048, 8, picks);
+            // Partial rows (Cold picks removed) and shuffled order, reusing the same planner.
+            std::mt19937 rng(20261214);
+            std::bernoulli_distribution drop(0.35);
+            std::vector<HotPick> partial;
+            for (const HotPick& p : picks) {
+                if (!drop(rng)) {
+                    partial.push_back(p);
+                }
+            }
+            std::shuffle(partial.begin(), partial.end(), rng);
+            check_pack(256, 2048, 8, partial);
+        }
+        check_pack(256, 2048, 8, {});
+
+        // Refusal cases: invalid picks and undersized target buffers leave destination untouched.
+        std::vector<std::uint32_t> g(64, 7U), t(64, 8U);
+        std::vector<std::uint16_t> idx(64, 9U);
+        std::vector<float> wt(kWeightAlign / kTile * kTile * kTile, 0.0F);
+        const ttiom::devexp::PackTargets small{
+            .gather = g,
+            .target = t,
+            .index = idx,
+            .weight_tiles = wt,
+            .pass_cap = 1,
+            .index_stride = 32,
+            .weight_align = kWeightAlign};
+        CHECK_THROWS_AS(
+            (void)planner.pack(8, 128, 2, std::vector<HotPick>{{128, 1, 1, 0.5F}}, small), std::invalid_argument);
+        // 3 slots of 1 row at R=128 → 4 groups × 32 = 128 rows > 64 capacity in `small`.
+        const std::vector<HotPick> overflow{{0, 0, 0, 1.0F}, {0, 1, 1, 1.0F}, {1, 2, 2, 1.0F}};
+        CHECK_THROWS_AS((void)planner.pack(8, 128, 2, overflow, small), std::logic_error);
+        CHECK(g == std::vector<std::uint32_t>(64, 7U));
+        CHECK(t == std::vector<std::uint32_t>(64, 8U));
+        CHECK(idx == std::vector<std::uint16_t>(64, 9U));
+
+        // index_stride smaller than a pass's padded group count (4 > 2) even though n_passes * index_stride <=
+        // idx.size().
+        std::vector<std::uint32_t> g2(128, 7U), t2(128, 8U);
+        const ttiom::devexp::PackTargets narrow_stride{
+            .gather = g2,
+            .target = t2,
+            .index = idx,
+            .weight_tiles = wt,
+            .pass_cap = 1,
+            .index_stride = 2,
+            .weight_align = kWeightAlign};
+        CHECK_THROWS_AS((void)planner.pack(8, 128, 2, overflow, narrow_stride), std::logic_error);
+        CHECK(g2 == std::vector<std::uint32_t>(128, 7U));
+        CHECK(t2 == std::vector<std::uint32_t>(128, 8U));
+        CHECK(idx == std::vector<std::uint16_t>(64, 9U));
+    }
 }

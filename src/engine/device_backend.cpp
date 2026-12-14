@@ -717,6 +717,7 @@ private:
                                                    ", context_length=" + std::to_string(p_.dense.context_length) + ")"
                                              : std::string("layer_stack");
         at_step(stack_step, [&] {
+            p_.dense.pool = pool_.get();
             stack_ = dense::LayerStack::open(*device_, *dir_, p_.dense, std::move(recipe_), *moe_, engram_.get());
         });
         at_step("kv_io", [&] {

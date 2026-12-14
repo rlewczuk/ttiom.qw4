@@ -488,6 +488,11 @@ public:
         ZoneTextV(zone, text.c_str(), text.size());
         ForwardingMoe::end(s);
     }
+    void b_begin(int layer) {
+        ZoneNamedN(zone, "ttiom.hook.b_begin", chunk_ >= 0);
+        const std::string text = mark("b_begin", layer);
+        ZoneTextV(zone, text.c_str(), text.size());
+    }
     int route(const ttiom::dense::MoeInput& in) override {
         ZoneNamedN(zone, "ttiom.hook.route", chunk_ >= 0);
         const std::string text = mark("route", in.layer);
@@ -552,13 +557,18 @@ json segment_ops(const std::vector<ProfileMoe::Mark>& marks, std::uint32_t devic
         }
         return tt::tt_metal::detail::EncodePerDeviceProgramID(static_cast<std::uint32_t>(it->id), device_id);
     };
+    const auto has = [&](const std::string& hook, int layer) {
+        return std::any_of(
+            marks.begin(), marks.end(), [&](const ProfileMoe::Mark& m) { return m.hook == hook && m.layer == layer; });
+    };
+    const auto b_start = [&](int layer) { return has("b_begin", layer) ? at("b_begin", layer) : at("route", layer); };
     const int last = n_layers - 1;
     json ops = json::object();
-    ops["A_0"] = {at("run", -1), at("route", 0)};
+    ops["A_0"] = {at("run", -1), b_start(0)};
     for (int L = 0; L < n_layers; ++L) {
-        ops["B_" + std::to_string(L)] = {at("route", L), at("cold", L)};
+        ops["B_" + std::to_string(L)] = {b_start(L), at("cold", L)};
         if (L < last) {
-            ops["A_" + std::to_string(L + 1)] = {at("cold", L), at("route", L + 1)};
+            ops["A_" + std::to_string(L + 1)] = {at("cold", L), b_start(L + 1)};
         }
     }
     ops["H"] = {at("cold", last), at("end", -1)};
@@ -981,11 +991,13 @@ TEST_CASE("segment_profile") {
             const std::int64_t at = first + (static_cast<std::int64_t>(c) * chunk_tokens);
             const ttiom::perf::Totals before = breakdown.totals();
             ttiom::dense::testing::set_breakdown(stack, &breakdown);
+            ttiom::dense::testing::set_segment_b_hook(stack, [&](int layer) { hook.b_begin(layer); });
             hook.record(c);
             const auto start = clock_type::now();
             run_rows(ttiom::dense::Mode::Prefill, at, chunk_tokens);  // its Finish: no profiler read inside
             const double wall = ms_since(start);
             const std::vector<ProfileMoe::Mark> marks = hook.stop();
+            ttiom::dense::testing::set_segment_b_hook(stack, nullptr);
             ttiom::dense::testing::set_breakdown(stack, nullptr);
             json p = read_profiler(device, r.out, rows);
             p["name"] = "prefill chunk " + std::to_string(c) + " (measured)";

@@ -68,6 +68,7 @@
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/io.hpp"
+#include "ttiom/perf/breakdown.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
 using ttiom::DevicePack;
@@ -1040,6 +1041,54 @@ TEST_CASE("No allocation inside a step: DRAM and L1 totals around Decode, a Scor
         CHECK(allocated(BufferType::DRAM) == dram);
         CHECK(allocated(BufferType::L1) == l1);
     }
+}
+
+TEST_CASE("Chunk step runs shared_expert (b_begin) before moe.route while preserving hook order and bitwise logits") {
+    Shared& s = shared();
+    s.recorder.calls.clear();
+    dense_testing::set_segment_b_hook(
+        *s.stack, [&](int layer) { s.recorder.calls.push_back("b_begin " + std::to_string(layer)); });
+    run_step(s, Mode::Prefill, 2'048, 0, Logits::Last, 520);
+    const auto overlap_span = s.stack->logits();
+    const std::vector<float> overlap_logits(overlap_span.begin(), overlap_span.end());
+    REQUIRE(!overlap_logits.empty());
+    // For every layer: b_begin L appears before moe.route L, followed by moe.hot L and moe.cold L.
+    for (int L = 0; L < kLayers; ++L) {
+        const auto find_call = [&](const std::string& name) {
+            return std::find(s.recorder.calls.begin(), s.recorder.calls.end(), name);
+        };
+        const auto b_begin = find_call("b_begin " + std::to_string(L));
+        const auto route = find_call("moe.route " + std::to_string(L));
+        const auto hot = find_call("moe.hot " + std::to_string(L));
+        const auto cold = find_call("moe.cold " + std::to_string(L));
+        REQUIRE(b_begin != s.recorder.calls.end());
+        REQUIRE(route != s.recorder.calls.end());
+        REQUIRE(hot != s.recorder.calls.end());
+        REQUIRE(cold != s.recorder.calls.end());
+        CHECK(b_begin < route);
+        CHECK(route < hot);
+        CHECK(hot < cold);
+    }
+    // Non-overlapped chunk step (sync_segments = true) must not invoke b_begin and must match logits bit for bit.
+    s.recorder.calls.clear();
+    ttiom::perf::Breakdown sync_bd(ttiom::perf::Breakdown::Options{.sync_segments = true, .layers = kLayers});
+    dense_testing::set_breakdown(*s.stack, &sync_bd);
+    run_step(s, Mode::Prefill, 2'048, 0, Logits::Last, 520);
+    const auto sync_span = s.stack->logits();
+    const std::vector<float> sync_logits(sync_span.begin(), sync_span.end());
+    dense_testing::set_breakdown(*s.stack, nullptr);
+    CHECK(std::none_of(s.recorder.calls.begin(), s.recorder.calls.end(), [](const std::string& c) {
+        return c.starts_with("b_begin ");
+    }));
+    REQUIRE(sync_logits.size() == overlap_logits.size());
+    CHECK(std::memcmp(overlap_logits.data(), sync_logits.data(), overlap_logits.size() * sizeof(float)) == 0);
+    // Decode (R = 32) must not invoke b_begin.
+    s.recorder.calls.clear();
+    run_step(s, Mode::Decode, 1, s.stack->position(), Logits::None, 521);
+    CHECK(std::none_of(s.recorder.calls.begin(), s.recorder.calls.end(), [](const std::string& c) {
+        return c.starts_with("b_begin ");
+    }));
+    dense_testing::set_segment_b_hook(*s.stack, nullptr);
 }
 
 // The last case: it replaces the shared stack.

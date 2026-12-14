@@ -167,6 +167,9 @@ FullStack::FullStack(const FullStackOptions& o) {
         config_.kv_format = *o.kv_format;
     }
     ttiom::dense::MoeHook& moe = o.moe ? o.moe(*dir_) : zero_;
+    if (o.pool) {
+        config_.pool = o.pool();
+    }
     moe_log_ = std::make_unique<LoggingMoe>(moe, calls_, o.chunk_tokens);
     engram_log_ = std::make_unique<LoggingEngram>(*engram_, calls_, o.chunk_tokens);
     std::unique_ptr<q::Recipe> recipe = q::open_recipe(*dir_, config_);

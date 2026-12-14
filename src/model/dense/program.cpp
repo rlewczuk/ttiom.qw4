@@ -181,12 +181,16 @@ void Program::segment_a(int layer, dense::SegmentHooks& hooks) {
     }
 }
 
+void Program::segment_b_shared(int layer) {
+    ZoneScopedN("ttiom.stage.shared_expert");
+    slots_.shared_expert->run(layer);
+}
+
+void Program::segment_b_hot(int layer, dense::SegmentHooks& hooks) { hooks.moe_hot(layer); }
+
 void Program::segment_b(int layer, dense::SegmentHooks& hooks) {
-    {
-        ZoneScopedN("ttiom.stage.shared_expert");
-        slots_.shared_expert->run(layer);
-    }
-    hooks.moe_hot(layer);
+    segment_b_shared(layer);
+    segment_b_hot(layer, hooks);
 }
 
 void Program::segment_h(dense::SegmentHooks& hooks) {

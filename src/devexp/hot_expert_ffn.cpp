@@ -224,7 +224,8 @@ struct HotExpertFfn::State {
     std::vector<std::uint32_t> gather_host, target_host;
     std::vector<std::uint16_t> index_host;
     std::vector<float> weight_host;
-    devexp::PrefillPlanner planner;  // write_prefill's passes, its storage kept across layers
+    devexp::PrefillPlanner planner;         // write_prefill's passes, its storage kept across layers
+    std::vector<PassViews> scratch_passes;  // reused across write_prefill calls to avoid per-layer vector allocation
     std::map<std::pair<std::uint32_t, std::uint32_t>, ShapeViews> shape_views;  // views_at's, by [n', Mg]
     // One set of device tables per Prefill Sweep chunk (docs/architecture.md § 4.4), each holding one layer's picks
     // and its kept passes.
@@ -367,54 +368,41 @@ struct HotExpertFfn::State {
         return at->second;
     }
 
-    // The host part of the prefill shape: the layer's passes into the flat tables, and their views. The kept passes
-    // change only at the end, so a refused call leaves the previous ones (and the device tables) as they were.
+    // The host part of the prefill shape: the layer's passes packed directly into the flat tables, and their views.
+    // The kept passes change only at the end, so a refused call leaves the previous ones (and the device tables) as
+    // they were.
     int write_prefill(int layer, std::span<const HotPick> picks, int set) {
         const LayerTables& t = tables(layer);
         PrefillSet& tables_of_set = prefill_set(set);
-        const std::span<const devexp::PrefillPass> passes = planner.plan(t.slots, max_rows, shape.k, picks);
-        std::size_t all_rows = 0, all_weights = 0;
-        for (const devexp::PrefillPass& p : passes) {
-            const auto rows = static_cast<std::size_t>(p.rows());
-            all_rows += rows;
-            all_weights += (rows + geo.weight_align - 1) / geo.weight_align * geo.weight_align;
-        }
-        if (passes.size() > geo.pass_cap || all_rows > geo.table_rows || all_weights > geo.weight_rows) {
-            throw std::logic_error(std::string(kWho) + ": the prefill passes exceed their tables");
-        }
-        std::vector<PassViews> built;
-        std::size_t gather_at = 0, weight_at = 0;
-        for (std::size_t i = 0; i < passes.size(); ++i) {
-            const devexp::PrefillPass& p = passes[i];
-            const auto rows = static_cast<std::size_t>(p.rows());
+        const devexp::PackTargets dst{
+            .gather = gather_host,
+            .target = target_host,
+            .index = index_host,
+            .weight_tiles = weight_host,
+            .pass_cap = geo.pass_cap,
+            .index_stride = geo.index_stride,
+            .weight_align = geo.weight_align};
+        const devexp::PackResult packed = planner.pack(t.slots, max_rows, shape.k, picks, dst);
+        scratch_passes.clear();
+        scratch_passes.reserve(packed.passes.size());
+        for (const devexp::PackedPass& p : packed.passes) {
             PassViews v;
             v.rows = p.rows();
             v.group_rows = static_cast<std::uint32_t>(p.group_rows);
             const auto n = static_cast<std::uint32_t>(p.groups);
             const auto m = v.group_rows;
-            const auto r = static_cast<std::uint32_t>(rows);
-            std::copy(p.gather.begin(), p.gather.end(), gather_host.begin() + static_cast<std::ptrdiff_t>(gather_at));
-            v.gather = in_page(tables_of_set.gather_table, row_major_spec(DataType::UINT32, {1, r}), gather_at * 4);
-            std::copy(p.targets.begin(), p.targets.end(), target_host.begin() + static_cast<std::ptrdiff_t>(gather_at));
-            v.targets = in_page(tables_of_set.target_table, row_major_spec(DataType::UINT32, {r}), gather_at * 4);
-            std::copy(
-                p.slots.begin(), p.slots.end(), index_host.begin() + static_cast<std::ptrdiff_t>(i * geo.index_stride));
-            v.indices = in_page(
-                tables_of_set.index_table, row_major_spec(DataType::UINT16, {1, 1, 1, n}), i * geo.index_stride * 2);
-            // Column 0 of each 32 x 32 fp32 tile, in its faces: rows 0-15 in face 0, rows 16-31 in face 2.
-            for (std::size_t j = 0; j < rows; ++j) {
-                const std::size_t row = weight_at + j;
-                const std::size_t in_tile = row % kTile;
-                weight_host[row / kTile * kTile * kTile + (in_tile < 16 ? in_tile * 16 : 512 + (in_tile - 16) * 16)] =
-                    p.weights[j];
-            }
-            v.weights = view(tables_of_set.weight_table, tile_spec(DataType::FLOAT32, {1, n, m, 1}), weight_at / kTile);
+            const auto r = static_cast<std::uint32_t>(v.rows);
+            v.gather =
+                in_page(tables_of_set.gather_table, row_major_spec(DataType::UINT32, {1, r}), p.gather_offset * 4);
+            v.targets = in_page(tables_of_set.target_table, row_major_spec(DataType::UINT32, {r}), p.gather_offset * 4);
+            v.indices =
+                in_page(tables_of_set.index_table, row_major_spec(DataType::UINT16, {1, 1, 1, n}), p.index_offset * 2);
+            v.weights =
+                view(tables_of_set.weight_table, tile_spec(DataType::FLOAT32, {1, n, m, 1}), p.weight_offset / kTile);
             v.buffers = &views_at(n, m);
-            built.push_back(std::move(v));
-            gather_at += rows;
-            weight_at += (rows + geo.weight_align - 1) / geo.weight_align * geo.weight_align;
+            scratch_passes.push_back(std::move(v));
         }
-        if (!built.empty()) {
+        if (!scratch_passes.empty()) {
             auto& queue = device.mesh_command_queue(0);
             // Only the bytes the passes read, through a one-page alias of the used prefix (a buffer region must be
             // whole pages, and these tables are one page): each pass's views lie in its own region (in_page), so the
@@ -422,10 +410,10 @@ struct HotExpertFfn::State {
             const auto prefix = [&](const ttnn::Tensor& table, DataType dtype, std::size_t n) {
                 return in_page(table, row_major_spec(dtype, {1, static_cast<std::uint32_t>(n)}), 0);
             };
-            ttnn::Tensor gather_used = prefix(tables_of_set.gather_table, DataType::UINT32, gather_at);
-            ttnn::Tensor target_used = prefix(tables_of_set.target_table, DataType::UINT32, gather_at);
+            ttnn::Tensor gather_used = prefix(tables_of_set.gather_table, DataType::UINT32, packed.gather_rows);
+            ttnn::Tensor target_used = prefix(tables_of_set.target_table, DataType::UINT32, packed.gather_rows);
             ttnn::Tensor index_used =
-                prefix(tables_of_set.index_table, DataType::UINT16, passes.size() * geo.index_stride);
+                prefix(tables_of_set.index_table, DataType::UINT16, packed.passes.size() * geo.index_stride);
             ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(gather_host.data()), gather_used);
             ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(target_host.data()), target_used);
             ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(index_host.data()), index_used);
@@ -433,10 +421,10 @@ struct HotExpertFfn::State {
                 queue,
                 reinterpret_cast<const std::byte*>(weight_host.data()),
                 tables_of_set.weight_table,
-                mt::BufferRegion(0, weight_at * kTile * sizeof(float)));
+                mt::BufferRegion(0, packed.weight_rows * kTile * sizeof(float)));
         }
-        const int writes = built.empty() ? 0 : 4;
-        tables_of_set.prefill = std::move(built);
+        const int writes = scratch_passes.empty() ? 0 : 4;
+        std::swap(tables_of_set.prefill, scratch_passes);
         tables_of_set.prefill_layer = layer;
         // check_picks and prefill_passes allow at most k distinct picks a row, so k·R picks are k in every row.
         tables_of_set.every_plane =

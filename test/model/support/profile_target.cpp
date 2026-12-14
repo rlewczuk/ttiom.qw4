@@ -93,6 +93,7 @@ ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMo
         hook.wrap(kit_->step());
         return hook;
     };
+    fo.pool = [&] { return &kit_->pool(); };
     full_ = std::make_unique<qwen4::FullStack>(fo);
     const auto t0 = std::chrono::steady_clock::now();
     kit_->step().load_initial_experts(true);

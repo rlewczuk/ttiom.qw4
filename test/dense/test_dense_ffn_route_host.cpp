@@ -6,13 +6,17 @@
 // hand; expected weights come from this file's own fp32 loop.
 
 #include <doctest/doctest.h>
+#include <sched.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
 #include <span>
@@ -21,6 +25,7 @@
 #include <vector>
 
 #include "dense/routing.hpp"
+#include "ttiom/host/thread_pool.hpp"
 
 using ttiom::dense::route_rows;
 using ttiom::dense::RouterParams;
@@ -392,6 +397,149 @@ TEST_CASE("route_rows equals the partial_sort reference bit for bit at Qwen's an
                 CHECK(same_bits(weights, want_weights));
                 CHECK(alts == want_alts);
                 CHECK(same_bits(alt_w, want_alt_w));
+            }
+        }
+    }
+}
+
+namespace {
+
+// Frozen copy of the pre-SSE2 scalar insertion loop (handles NaN identically to today's route_rows).
+void scalar_route_rows(
+    std::span<const float> staging,
+    int rows,
+    std::span<const float> bias,
+    const RouterParams& params,
+    std::span<std::int32_t> picks,
+    std::span<float> weights,
+    std::span<std::int32_t> alternates,
+    std::span<float> alternate_weights) {
+    const std::size_t n = bias.size();
+    const auto k = static_cast<std::size_t>(params.k);
+    const std::size_t width = staging.size() / static_cast<std::size_t>(rows);
+    const std::size_t a = alternates.size() / static_cast<std::size_t>(rows);
+    const std::size_t m = k + a;
+    std::vector<float> top_b(m);
+    std::vector<std::int32_t> top_id(m);
+    for (std::size_t r = 0; r < static_cast<std::size_t>(rows); ++r) {
+        const float* const scores = staging.data() + (r * width) + width - n;
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const float b = scores[i] + bias[i];
+            std::size_t at = kept;
+            if (kept == m) {
+                if (!(b > top_b[m - 1])) {
+                    continue;
+                }
+                at = m - 1;
+            } else {
+                ++kept;
+            }
+            for (; at > 0 && b > top_b[at - 1]; --at) {
+                top_b[at] = top_b[at - 1];
+                top_id[at] = top_id[at - 1];
+            }
+            top_b[at] = b;
+            top_id[at] = static_cast<std::int32_t>(i);
+        }
+        float sum = 0.0f;
+        for (std::size_t j = 0; j < k; ++j) {
+            sum += scores[top_id[j]];
+        }
+        for (std::size_t j = 0; j < k; ++j) {
+            picks[(r * k) + j] = top_id[j];
+            weights[(r * k) + j] = scores[top_id[j]] / (sum + 1e-20f) * params.route_scale;
+        }
+        for (std::size_t j = 0; j < a; ++j) {
+            const std::int32_t id = top_id[k + j];
+            alternates[(r * a) + j] = id;
+            alternate_weights[(r * a) + j] = scores[id] / (sum + 1e-20f) * params.route_scale;
+        }
+    }
+}
+
+std::vector<int> process_cpus() {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    REQUIRE(sched_getaffinity(0, sizeof set, &set) == 0);
+    std::vector<int> out;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &set)) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE(
+    "route_rows: SSE2 and AVX2 single-threaded and ThreadPool multi-threaded match scalar reference bit for bit") {
+    constexpr int kN = 256;
+    constexpr int kK = 8;
+    constexpr int kQwenWidth = 256;  // scores-only layout (width == n)
+    const RouterParams params{.k = kK, .route_scale = 1.0f};
+    const std::vector<float> zero_bias(kN, 0.0f);
+    std::vector<float> nonzero_bias(kN);
+    for (int i = 0; i < kN; ++i) {
+        nonzero_bias[static_cast<std::size_t>(i)] = static_cast<float>((i % 17) - 8) * 0.03125f;
+    }
+    const std::vector<int> cpus = process_cpus();
+    std::uint32_t seed = 20261214;
+
+    std::vector<ttiom::dense::testing::RouteIsa> isas{ttiom::dense::testing::RouteIsa::Sse2};
+    if (ttiom::dense::testing::route_avx2_supported()) {
+        isas.push_back(ttiom::dense::testing::RouteIsa::Avx2);
+    }
+
+    for (const auto isa : isas) {
+        for (const bool use_zero_bias : {true, false}) {
+            const std::vector<float>& bias = use_zero_bias ? zero_bias : nonzero_bias;
+            for (const int workers : {0, 1, 4, 8}) {
+                std::unique_ptr<ttiom::host::ThreadPool> pool;
+                if (workers > 0) {
+                    pool = std::make_unique<ttiom::host::ThreadPool>(
+                        ttiom::host::ThreadPoolOptions{.cpus = cpus, .spin_us = 0, .unpinned = workers});
+                }
+                for (const int alternates : {0, 4}) {
+                    for (const int rows : {1, 32, 129, 2048}) {
+                        // kind 0: continuous, 1: ties, 2: ±0 + negatives, 3: NaNs mixed in
+                        for (int kind = 0; kind < 4; ++kind) {
+                            CAPTURE(static_cast<int>(isa));
+                            CAPTURE(use_zero_bias);
+                            CAPTURE(workers);
+                            CAPTURE(alternates);
+                            CAPTURE(rows);
+                            CAPTURE(kind);
+                            std::vector<float> staging =
+                                seeded_staging(rows, kQwenWidth, kN, kind < 3 ? kind : 2, seed++);
+                            if (kind == 3) {
+                                std::mt19937 rng(seed++);
+                                std::uniform_int_distribution<int> pos(0, kN - 1);
+                                for (int r = 0; r < rows; ++r) {
+                                    // Inject NaNs both in the initial m seed window and in the vectorised tail.
+                                    staging[(static_cast<std::size_t>(r) * kQwenWidth) + (r % kK)] =
+                                        std::numeric_limits<float>::quiet_NaN();
+                                    staging[(static_cast<std::size_t>(r) * kQwenWidth) + pos(rng)] =
+                                        std::numeric_limits<float>::quiet_NaN();
+                                }
+                            }
+                            const std::size_t p = static_cast<std::size_t>(rows) * kK;
+                            const std::size_t a = static_cast<std::size_t>(rows) * static_cast<std::size_t>(alternates);
+                            std::vector<std::int32_t> picks(p, -1), want_picks(p, -2), alts(a, -1), want_alts(a, -2);
+                            std::vector<float> weights(p, -1.0f), want_weights(p, -2.0f);
+                            std::vector<float> alt_w(a, -1.0f), want_alt_w(a, -2.0f);
+                            ttiom::dense::testing::route_rows_isa(
+                                isa, staging, rows, bias, params, picks, weights, alts, alt_w, pool.get());
+                            scalar_route_rows(
+                                staging, rows, bias, params, want_picks, want_weights, want_alts, want_alt_w);
+                            CHECK(picks == want_picks);
+                            CHECK(same_bits(weights, want_weights));
+                            CHECK(alts == want_alts);
+                            CHECK(same_bits(alt_w, want_alt_w));
+                        }
+                    }
+                }
             }
         }
     }

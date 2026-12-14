@@ -25,6 +25,10 @@
 #include "ttiom/engram/engram.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
+namespace ttiom::host {
+class ThreadPool;
+}
+
 namespace ttiom::test::qwen4 {
 
 // Routed Experts zeroed: combine writes [1, 1, R, 2048] fp32 TILE zeros (Qwen4's width); cold_sum does nothing, so a
@@ -73,6 +77,8 @@ struct FullStackOptions {
     // The stack's MoE hook, made after the directory opens and before LayerStack::open (it outlives the stack); empty:
     // the stack's own ZeroMoe.
     std::function<ttiom::dense::MoeHook&(const ModelDir&)> moe{};
+    // Optional worker pool for dense::Config::pool, resolved after `moe` runs (it outlives the stack).
+    std::function<ttiom::host::ThreadPool*()> pool{};
 };
 
 class FullStack {

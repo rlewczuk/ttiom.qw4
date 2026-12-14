@@ -347,10 +347,12 @@ def read_host_zones(path: Path) -> HostZones:
     return zones
 
 
-def opening_hook(seg: Segment) -> tuple[str, int]:
-    """The runner's zone a prefill segment's programs follow: run (its LayerStack::run call) before A_0, route(L) before
-    B_L, cold(L - 1) before A_L and H."""
+def opening_hook(seg: Segment, zones: HostZones | None = None, chunk: int | None = None) -> tuple[str, int]:
+    """The runner's zone a prefill segment's programs follow: run (its LayerStack::run call) before A_0, b_begin(L)
+    (or route(L) in older runs) before B_L, cold(L - 1) before A_L and H."""
     if seg.cls == "B":
+        if zones is not None and (chunk, "b_begin", seg.layer) in zones.hooks:
+            return ("b_begin", seg.layer)
         return ("route", seg.layer)
     if seg.cls == "A" and seg.layer == 0:
         return ("run", -1)
@@ -468,17 +470,24 @@ def op_rows(run: Run, attrs: dict[int, str], stages: dict[int, str], zones: Host
 
 def _prefill_host(rows: list[OpRow], zones: HostZones) -> None:
     """host_us of each prefill op: its TT_DNN_DEVICE_OP zone's start less the end of the previous op's zone in the
-    segment, or for the first op the end of the segment's opening hook zone. The op zone opens after the enqueue
-    returns and holds only the profiler's own message, so the time between holds the op's whole host path."""
+    segment, or for the first op the end of the segment's opening hook zone. When B_L overlaps shared_expert with
+    routing (b_begin present), the first op after ttiom.hook.route starts from route's end so route_rows + moe.route
+    are not charged as dispatch. The op zone opens after the enqueue returns and holds only the profiler's own
+    message, so the time between holds the op's whole host path."""
     prev_end: int | None = None
     for r in rows:  # sorted by chunk, segment, idx
         if r.mode != "prefill":
             continue
         if r.idx == 0:
-            hook, layer = opening_hook(r.segment)
+            hook, layer = opening_hook(r.segment, zones, r.chunk)
             span = zones.hooks.get((r.chunk, hook, layer))
             prev_end = span[1] if span else None
         op = zones.ops.get(r.call)
+        if op and prev_end is not None and r.segment.cls == "B":
+            if (r.chunk, "b_begin", r.segment.layer) in zones.hooks:
+                route = zones.hooks.get((r.chunk, "route", r.segment.layer))
+                if route is not None and prev_end <= route[0] and op[0] >= route[1]:
+                    prev_end = route[1]
         r.host_us = (op[0] - prev_end) / 1000 if op and prev_end is not None else None
         prev_end = op[1] if op else None
 
@@ -570,32 +579,45 @@ class HostPhase:
 def host_phases(run: Run, phase: dict, ops: list[OpRow], zones: HostZones) -> list[HostPhase]:
     chunk = phase["chunk"]
     last: dict[str, OpRow] = {}
+    b_ops: dict[int, list[OpRow]] = defaultdict(list)
     for r in ops:
-        if (
-            r.mode == "prefill"
-            and r.chunk == chunk
-            and (r.segment.name not in last or r.idx > last[r.segment.name].idx)
-        ):
-            last[r.segment.name] = r
+        if r.mode == "prefill" and r.chunk == chunk:
+            if r.segment.name not in last or r.idx > last[r.segment.name].idx:
+                last[r.segment.name] = r
+            if r.segment.cls == "B":
+                b_ops[r.segment.layer].append(r)
     picks = (phase.get("layer_events") or {}).get("picks") or []
     out = []
     for name, seg in run.segments.items():
         if seg.cls != "A" or name not in last or f"B_{seg.layer}" not in phase["ops"]:
             continue
         op = zones.ops.get(last[name].call)
+        b_begin = zones.hooks.get((chunk, "b_begin", seg.layer))
         route = zones.hooks.get((chunk, "route", seg.layer))
         cold = zones.hooks.get((chunk, "cold", seg.layer))
         if op is None or route is None or cold is None:
             continue
         both = (route[0] - op[1]) / 1000
         pick = picks[seg.layer] * 1000 if seg.layer < len(picks) and picks[seg.layer] is not None else None
+        if b_begin is not None:
+            # shared_expert ops enqueued between b_begin and route; readback wait runs after the last such op
+            # (or after b_begin if none) until route_rows (pick) starts.
+            pre_route_ends = [
+                zones.ops[r.call][1]
+                for r in b_ops.get(seg.layer, ())
+                if r.call in zones.ops and zones.ops[r.call][1] <= route[0]
+            ]
+            wait_start = max(pre_route_ends) if pre_route_ends else b_begin[1]
+            readback = (route[0] - wait_start) / 1000 - pick if pick is not None else None
+        else:
+            readback = both - pick if pick is not None else None
         out.append(
             HostPhase(
                 layer=seg.layer,
                 kind=seg.layer_kind,
                 readback_pick_us=both,
                 pick_rows_us=pick,
-                readback_us=both - pick if pick is not None else None,
+                readback_us=readback,
                 route_us=(route[1] - route[0]) / 1000,
                 cold_us=(cold[1] - cold[0]) / 1000,
             )

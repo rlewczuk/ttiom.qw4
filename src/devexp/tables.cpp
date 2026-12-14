@@ -209,8 +209,7 @@ std::vector<PrefillPass> prefill_passes(int slots, int R, int k, std::span<const
     return {passes.begin(), passes.end()};
 }
 
-std::span<const PrefillPass> PrefillPlanner::plan(int slots, int R, int k, std::span<const HotPick> picks) {
-    used_ = 0;
+void PrefillPlanner::prepare_buckets(int slots, int R, int k, std::span<const HotPick> picks) {
     const std::size_t n = picks.size();
     // By row: a counting sort (stable, so each row's picks in input order), then each row's <= k picks by slot.
     row_start_.assign(static_cast<std::size_t>(R) + 1, 0);
@@ -291,6 +290,12 @@ std::span<const PrefillPass> PrefillPlanner::plan(int slots, int R, int k, std::
             add(slot, at, r, 128);
         }
     }
+}
+
+std::span<const PrefillPass> PrefillPlanner::plan(int slots, int R, int k, std::span<const HotPick> picks) {
+    used_ = 0;
+    prepare_buckets(slots, R, k, picks);
+    constexpr std::array<int, 3> kBuckets{128, 64, 32};
     for (std::size_t b = 0; b < kBuckets.size(); ++b) {
         const std::vector<Piece>& groups = buckets_[b];
         const int mg = kBuckets[b];
@@ -325,6 +330,107 @@ std::span<const PrefillPass> PrefillPlanner::plan(int slots, int R, int k, std::
         }
     }
     return std::span<const PrefillPass>(passes_).first(used_);
+}
+
+PackResult PrefillPlanner::pack(int slots, int R, int k, std::span<const HotPick> picks, const PackTargets& dst) {
+    constexpr std::size_t kTile = 32;
+    if (dst.weight_align == 0 || dst.weight_align % kTile != 0) {
+        throw std::invalid_argument("HotExpertFfn: weight_align must be a positive multiple of 32");
+    }
+    prepare_buckets(slots, R, k, picks);
+    constexpr std::array<int, 3> kBuckets{128, 64, 32};
+    std::size_t n_passes = 0;
+    std::size_t all_rows = 0;
+    std::size_t all_weights = 0;
+    std::size_t max_groups = 0;
+    for (std::size_t b = 0; b < kBuckets.size(); ++b) {
+        const int mg = kBuckets[b];
+        pass_sizes(static_cast<int>(buckets_[b].size()), mg, group_cap(slots, R, mg), bucket_sizes_[b]);
+        for (const int padded : bucket_sizes_[b]) {
+            const auto padded_u = static_cast<std::size_t>(padded);
+            const auto rows = padded_u * static_cast<std::size_t>(mg);
+            ++n_passes;
+            all_rows += rows;
+            all_weights += ((rows + dst.weight_align - 1) / dst.weight_align) * dst.weight_align;
+            max_groups = std::max(max_groups, padded_u);
+        }
+    }
+    if (n_passes > dst.pass_cap || all_rows > dst.gather.size() || all_rows > dst.target.size() ||
+        max_groups > dst.index_stride || n_passes * dst.index_stride > dst.index.size() ||
+        all_weights * kTile > dst.weight_tiles.size()) {
+        throw std::logic_error("HotExpertFfn: the prefill passes exceed their tables");
+    }
+    packed_.clear();
+    packed_.reserve(n_passes);
+    const auto set_weight = [&](std::size_t row, float w) {
+        const std::size_t in_tile = row % kTile;
+        dst.weight_tiles[(row / kTile * kTileElems) + (in_tile < 16 ? in_tile * 16 : 512 + ((in_tile - 16) * 16))] = w;
+    };
+    const auto zero_weight_tiles = [&](std::size_t row_begin, std::size_t n_rows) {
+        float* tile = dst.weight_tiles.data() + ((row_begin / kTile) * kTileElems);
+        const std::size_t n_tiles = n_rows / kTile;
+        for (std::size_t t = 0; t < n_tiles; ++t, tile += kTileElems) {
+            for (std::size_t r = 0; r < 16; ++r) {
+                tile[r * 16] = 0.0F;
+                tile[512 + (r * 16)] = 0.0F;
+            }
+        }
+    };
+    std::size_t pass_idx = 0;
+    std::size_t gather_at = 0;
+    std::size_t weight_at = 0;
+    for (std::size_t b = 0; b < kBuckets.size(); ++b) {
+        const std::vector<Piece>& groups = buckets_[b];
+        const int mg = kBuckets[b];
+        const auto mg_u = static_cast<std::size_t>(mg);
+        std::size_t at = 0;
+        for (const int padded : bucket_sizes_[b]) {
+            const auto padded_u = static_cast<std::size_t>(padded);
+            const std::size_t count = std::min(padded_u, groups.size() - at);
+            const std::size_t rows = padded_u * mg_u;
+            const std::size_t idx_off = pass_idx * dst.index_stride;
+            packed_.push_back(PackedPass{
+                .groups = padded,
+                .group_rows = mg,
+                .gather_offset = gather_at,
+                .weight_offset = weight_at,
+                .index_offset = idx_off});
+            const std::uint16_t pad_slot = groups[at].slot;
+            for (std::size_t g = 0; g < count; ++g) {
+                const Piece& piece = groups[at + g];
+                dst.index[idx_off + g] = piece.slot;
+                const std::size_t base_g = gather_at + (g * mg_u);
+                const std::size_t base_w = weight_at + (g * mg_u);
+                for (std::uint32_t i = 0; i < piece.count; ++i) {
+                    const std::uint32_t pick = by_slot_[piece.first + i];
+                    const HotPick& hp = picks[pick];
+                    dst.gather[base_g + i] = static_cast<std::uint32_t>(hp.row);
+                    dst.target[base_g + i] =
+                        (rank_[pick] * static_cast<std::uint32_t>(R)) + static_cast<std::uint32_t>(hp.row);
+                    set_weight(base_w + i, hp.weight);
+                }
+                if (piece.count < mg_u) {
+                    std::fill_n(dst.gather.data() + base_g + piece.count, mg_u - piece.count, 0U);
+                    std::fill_n(dst.target.data() + base_g + piece.count, mg_u - piece.count, ops::skip_row);
+                    for (std::size_t i = piece.count; i < mg_u; ++i) {
+                        set_weight(base_w + i, 0.0F);
+                    }
+                }
+            }
+            if (count < padded_u) {
+                std::fill_n(dst.index.data() + idx_off + count, padded_u - count, pad_slot);
+                const std::size_t pad_rows = (padded_u - count) * mg_u;
+                std::fill_n(dst.gather.data() + gather_at + (count * mg_u), pad_rows, 0U);
+                std::fill_n(dst.target.data() + gather_at + (count * mg_u), pad_rows, ops::skip_row);
+                zero_weight_tiles(weight_at + (count * mg_u), pad_rows);
+            }
+            ++pass_idx;
+            at += count;
+            gather_at += rows;
+            weight_at += ((rows + dst.weight_align - 1) / dst.weight_align) * dst.weight_align;
+        }
+    }
+    return PackResult{.passes = packed_, .gather_rows = gather_at, .weight_rows = weight_at};
 }
 
 std::size_t max_prefill_rows(int slots, int R, int k) {

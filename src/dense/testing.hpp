@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <functional>
 #include <vector>
 
 #include <ttnn/device.hpp>
@@ -23,5 +24,7 @@ void warm_kv_io(LayerStack&);        // open's kv_io warm-up again: a row read a
 const TraceStats& trace_stats(const LayerStack&);                    // the captures of open
 const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // theirs, in segment_order(layers)
 ttnn::MeshTraceId trace_id(const LayerStack&, SegmentId);            // any segment's, B_L's variants included
+// Called right before segment_b_shared(layer) on chunk steps that overlap shared_expert with routing; null: none.
+void set_segment_b_hook(LayerStack&, std::function<void(int)>);
 
 }  // namespace ttiom::dense::testing

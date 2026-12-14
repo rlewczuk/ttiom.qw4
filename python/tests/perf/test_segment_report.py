@@ -483,3 +483,56 @@ def test_a_traced_program_in_a_prefill_chunk_fails(qwen_dir):
         f"row 7 (prefill chunk 0 (measured)): traced program call {rows[7]['GLOBAL CALL COUNT']} in an eager chunk"
         in str(e.value)
     )
+
+
+def test_prefill_b_begin_splits_shared_expert_and_moe_hot_host_us_and_phases(qwen_dir):
+    # B_0 has 2 ops: shared_expert (call 12*1024 - 1, before route(0)) and moe_hot (call 12*1024, after route(0)).
+    # Layer 0 timeline (ns): A_0 last op 11 ends 1530; b_begin(0) 2100+10; shared_expert op at 2200+20;
+    # route(0) 2530+50; moe_hot op 12 at 2700+20; cold(0) 2800+40.
+    # Layer 1 timeline (ns): A_1 last op 14 ends 3120; b_begin(1) 4600+10; route(1) 5120+60; op 15 at 5300+20.
+    seg_path = qwen_dir / "segments.json"
+    data = json.loads(seg_path.read_text())
+    pre = next(p for p in data["phases"] if p["mode"] == "prefill")
+    pre["ops"]["A_0"] = [10 * 1024, 12 * 1024 - 1]
+    pre["ops"]["B_0"] = [12 * 1024 - 1, 13 * 1024]
+    pre["rows"][1] += 1
+    seg_path.write_text(json.dumps(data))
+
+    report = qwen_dir / sr.REPORT
+    with report.open(newline="") as f:
+        reader = csv.DictReader(f)
+        columns, rows = reader.fieldnames, list(reader)
+    se_row = dict(rows[9])  # copy B_0's op 12 row
+    se_row["GLOBAL CALL COUNT"] = str(12 * 1024 - 1)
+    se_row["DEVICE KERNEL DURATION [ns]"] = "500"
+    se_row["OP TO OP LATENCY [ns]"] = "1000"
+    rows.insert(9, se_row)
+    with report.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=columns)
+        w.writeheader()
+        w.writerows(rows)
+
+    with (qwen_dir / sr.HOST_ZONES).open("a", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["ttiom.hook.b_begin", "x.cpp", "1", "", "chunk:0 layer:0", "2100", "10", "1", ""])
+        w.writerow(["ttiom.stage.shared_expert", "x.cpp", "1", "", "", "2150", "100", "1", ""])
+        w.writerow(["TT_DNN_DEVICE_OP", "x.cpp", "1", "", f"id:{12 * 1024 - 1}", "2200", "20", "1", ""])
+        w.writerow(["ttiom.hook.b_begin", "x.cpp", "1", "", "chunk:0 layer:1", "4600", "10", "1", ""])
+
+    run, zones, ops_list, ops = prefill_ops(qwen_dir)
+    # B_0 idx 0 is shared_expert: 2200 - 2110 (b_begin end) = 90 ns = 0.09 µs.
+    assert ops[("B_0", 0)].stage == "shared_expert"
+    assert ops[("B_0", 0)].host_us == pytest.approx(0.09)
+    # B_0 idx 1 is moe_hot: 2700 - 2580 (route(0) end) = 120 ns = 0.12 µs (NOT 2700 - 2220 = 480 ns!).
+    assert ops[("B_0", 1)].stage == "moe_hot"
+    assert ops[("B_0", 1)].host_us == pytest.approx(0.12)
+    # B_1 idx 0 is after route(1): 5300 - 5180 = 120 ns = 0.12 µs.
+    assert ops[("B_1", 0)].host_us == pytest.approx(0.12)
+
+    phase = next(p for p in run.phases if p["mode"] == "prefill")
+    layers = sr.host_phases(run, phase, ops_list, zones)
+    # Layer 0: shared_expert op ends 2220, route(0) starts 2530 (0.31 µs), pick_rows 0.4 -> wait = -0.09 µs (synthetic);
+    # test with b_begin right after A_0: wait_start = 2220 -> (2530 - 2220) / 1000 - 0.4.
+    assert layers[0].readback_us == pytest.approx((2530 - 2220) / 1000 - 0.4)
+    # Layer 1: no pre-route B_1 ops, b_begin(1) ends 4610, route(1) starts 5120 (0.51 µs), pick_rows 0.5 -> 0.01 µs.
+    assert layers[1].readback_us == pytest.approx((5120 - 4610) / 1000 - 0.5)

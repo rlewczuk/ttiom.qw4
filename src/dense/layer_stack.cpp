@@ -166,6 +166,7 @@ struct Runtime {
     Shape* last_shape = nullptr;
     int last_first_row = 0;  // the row of last_step where last_shape's tables start: a sweep's last chunk's
     bool replay_on = true;
+    std::function<void(int)> segment_b_hook;  // test-only: before segment_b_shared on overlapped chunk steps
     std::vector<Step> chunk_steps;  // a sweep's chunk steps for its program's tables: views of its Step, that call only
     Traces traces{device, moe_shape.layers};  // last: its destructor releases the traces before any buffer goes
 
@@ -473,6 +474,9 @@ void Runtime::run(const Step& step) {
 
         // A point sink is the eager mode: its points and runs_layer are host calls inside the segments.
         const bool replay = replays(R, replay_on, sink != nullptr);
+        const bool sync_segments = bd != nullptr && bd->sync_segments();
+        const bool overlap_b =
+            !replay && R > kDecodeRows && !sync_segments && s.scores.has_value() && rows >= kScoresReadRows;
         for (int layer = 0; layer < moe_shape.layers; ++layer) {
             if (engram_layer(layer)) {
                 engram->upload(step, layer);
@@ -481,13 +485,64 @@ void Runtime::run(const Step& step) {
             if (layer > 0) {
                 perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
             }
-            read_staging(s, rows);
+            if (overlap_b) {
+                // Non-blocking scores read + event, then enqueue shared_expert on CQ0 before waiting for the scores:
+                // shared_expert starts on the device as soon as the DMA read ends, overlapping its device execution
+                // with route_rows + moe.route without paying shared_expert's host dispatch on the critical path.
+                s.x_host_ready = false;
+                s.scores_only = true;
+                {
+                    const perf::Scope dispatch(bd, perf::Part::dispatch);
+                    copy_scores(s);
+                }
+                auto& cq0 = device.mesh_command_queue(0);
+                perf::count_readback(bd);
+                ttnn::copy_to_host(
+                    cq0,
+                    *s.scores,
+                    reinterpret_cast<std::byte*>(s.scores_host.data()),
+                    tt::tt_metal::BufferRegion(0, static_cast<std::size_t>(rows) * s.experts * sizeof(float)),
+                    false);
+                const auto scores_ready = cq0.enqueue_record_event_to_host();
+                struct SyncOnExit {
+                    const tt::tt_metal::distributed::MeshEvent& ev;
+                    bool synced = false;
+                    ~SyncOnExit() {
+                        if (!synced) {
+                            try {
+                                tt::tt_metal::distributed::EventSynchronize(ev);
+                            } catch (...) {
+                            }
+                        }
+                    }
+                } scores_guard{scores_ready};
+                if (segment_b_hook) {
+                    segment_b_hook(layer);
+                }
+                {
+                    const perf::Scope dispatch(bd, perf::Part::dispatch);
+                    s.program->segment_b_shared(layer);
+                }
+                {
+                    const perf::Scope wait(bd, perf::Part::device_a);
+                    tt::tt_metal::distributed::EventSynchronize(scores_ready);
+                    scores_guard.synced = true;
+                }
+            } else {
+                read_staging(s, rows);
+            }
             perf::landed(bd, layer);
             route_rows(s, layer, rows);
             perf::mark(bd, layer, perf::Event::picks);
             const MoeInput in = moe_input(step, s, layer, rows);
             const int variant = moe.route(in);
-            run_segment(s, {.kind = SegmentId::Kind::B, .layer = layer, .variant = variant}, replay);
+            if (overlap_b) {
+                s.env.variant = variant;
+                const perf::Scope dispatch(bd, perf::Part::dispatch);
+                s.program->segment_b_hot(layer, s.hooks);
+            } else {
+                run_segment(s, {.kind = SegmentId::Kind::B, .layer = layer, .variant = variant}, replay);
+            }
             perf::mark(bd, layer, perf::Event::b_enqueued);
             moe.cold(in);
         }
@@ -939,6 +994,10 @@ void set_breakdown(LayerStack& stack, perf::Breakdown* bd) {
 }
 
 void set_replay(LayerStack& stack, bool on) { Access::runtime(stack).replay_on = on; }
+
+void set_segment_b_hook(LayerStack& stack, std::function<void(int)> fn) {
+    Access::runtime(stack).segment_b_hook = std::move(fn);
+}
 
 void warm_kv_io(LayerStack& stack) { Access::runtime(stack).state().warm(); }
 

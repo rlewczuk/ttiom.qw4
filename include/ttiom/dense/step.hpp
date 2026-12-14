@@ -8,6 +8,10 @@
 
 #include "ttiom/perf/breakdown.hpp"
 
+namespace ttiom::host {
+class ThreadPool;
+}
+
 namespace ttiom::dense {
 
 enum class Mode { Decode, Prefill, Score };  // NOLINT(performance-enum-size): the declaration of the Epic's Spec
@@ -41,6 +45,9 @@ struct Config {
     // Qwen4 stage precision (qwen4.fp32) and QSA KV format (qwen4.kv_format), populated from engine::Config.
     std::string fp32 = "hc,qsa,indexer,router";
     std::string kv_format = "bfp8_b";
+    // Optional worker pool for host routing on chunk shapes (>= 128 rows); must outlive the stack and be idle during
+    // route_rows (between A_L's readback and moe.route).
+    host::ThreadPool* pool = nullptr;
 };
 
 // Config::sweep_tokens resolved: chunk_tokens when 0.

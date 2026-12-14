@@ -71,7 +71,8 @@ public:
             dense::matmul_config(fp32_logits_ ? tt::tt_metal::MathFidelity::HiFi4 : tt::tt_metal::MathFidelity::HiFi2)),
         softmax_(dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4)),
         experts_(env.args.num_experts),
-        k_(env.args.num_experts_per_tok) {
+        k_(env.args.num_experts_per_tok),
+        pool_(env.shape.config.pool) {
         if (!merged_) {
             return;
         }
@@ -121,7 +122,7 @@ public:
         std::span<float> weights,
         std::span<std::int32_t> alternates,
         std::span<float> alternate_weights) override {
-        pick_rows(experts_, k_, staging_rows, rows, picks, weights, alternates, alternate_weights);
+        pick_rows(experts_, k_, staging_rows, rows, picks, weights, alternates, alternate_weights, pool_);
     }
 
 private:
@@ -160,6 +161,7 @@ private:
     ttnn::Tensor logits_;                   // [1,1,R,256]: probs_ itself with fp32 logits, else its own bf16
     ttnn::ComputeKernelConfig matmul_, softmax_;
     int experts_, k_;
+    host::ThreadPool* pool_ = nullptr;
 };
 
 }  // namespace
@@ -174,7 +176,8 @@ void pick_rows(
     std::span<std::int32_t> picks,
     std::span<float> weights,
     std::span<std::int32_t> alternates,
-    std::span<float> alternate_weights) {
+    std::span<float> alternate_weights,
+    host::ThreadPool* pool) {
     // No bias, route_scale 1: route_rows' weights are then p / (Σ picks' p + 1e-20), HF's renormalization.
     static constexpr std::array<float, kExperts> kZeroBias{};
     if (experts < 0 || experts > kExperts) {
@@ -188,7 +191,8 @@ void pick_rows(
         picks,
         weights,
         alternates,
-        alternate_weights);
+        alternate_weights,
+        pool);
 }
 
 }  // namespace ttiom::models::qwen4

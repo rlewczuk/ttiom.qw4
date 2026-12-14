@@ -45,6 +45,10 @@ public:
     int head_row() const { return head_row_; }
     void segment_a(int layer, dense::SegmentHooks&);
     void segment_b(int layer, dense::SegmentHooks&);
+    // Split B_L for non-replayed chunk steps: shared_expert reads only ffn_x and writes shared_y, so it can enqueue
+    // before host routing while moe_hot enqueues after moe.route writes the Hot pick tables.
+    void segment_b_shared(int layer);
+    void segment_b_hot(int layer, dense::SegmentHooks&);
     void segment_h(dense::SegmentHooks&);
     dense::RouterStage& router(int /*layer*/) { return *slots_.router; }
     dense::HeadStage& head() { return *slots_.head; }
