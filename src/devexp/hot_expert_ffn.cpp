@@ -28,6 +28,7 @@
 #include "devexp/tables.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/row_write.hpp"
+#include "ttiom/ops/untilize_row_scatter.hpp"
 
 namespace ttiom {
 
@@ -480,7 +481,7 @@ struct HotExpertFfn::State {
                 std::nullopt,
                 v.buffers->x_rows);
             ffn(v.buffers->ffn, slots, t.mask, v.buffers->x, v.weights, v.indices);
-            ops::write_rows(ttnn::untilize(v.buffers->y_rows), v.targets, yall, 0);
+            ops::untilize_row_scatter(v.buffers->y_rows, v.targets, yall, 0);
         }
         // Plane by plane, each tilized right before its add: the transient stays [R, dim] fp32.
         const auto R = static_cast<std::uint32_t>(max_rows);

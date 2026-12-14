@@ -623,6 +623,28 @@ The `qwen_*` families: Qwen's dense weight matmuls at the default Device Pack's 
 - **In place** (`HEAD-ROW-READ`, `segment_profile_qwen4 --mode step --segments all`, profiled, decode, d9d525ca → the leaf, 2026-12-13, load 0.8–2.8): the head chain after `lm_head` 532.1 µs (untilize 188.1, copy 228.7, `write_rows` 33.4, argmax 81.9) → 127.1 µs (`read_tile_rows` of the head row 43.2, argmax 83.8); segment H 2,623.5 → 2,219.0 µs; step wall (profiler off) 43.881 → 43.487 ms. `ttiom-eval speed` decode p50 44.585 → 44.165 ms (22.43 → 22.64 tok/s).
 - Earlier record, tt-metal 670c211f1e (before the 17:19 reinstall), ttiom `05505029`, row by row only: `row1` 48.7, `rows32` 1,072.2, `untilize-copy` 432.7, `untilize-write_rows` 231.8 µs (load 11.1, io 0.16).
 
+### Untilize row scatter (`007-QWEN4-35B/QWEN-PERF/FIXES/OP-UNTILIZE-ROW-SCATTER`)
+
+`untilize_row_scatter/*`: `ttiom::ops::untilize_row_scatter` fuses `ttnn::untilize` + `ops::write_rows` for Qwen's prefill MoE output `y` `[1, 1, R, 2048]` (fp32 TILE) scattered into `yall` `[1, 1, 16384, 2048]` (fp32 ROW_MAJOR, ~79% valid rows), eliminating the transient ROW_MAJOR copy and ~432 dispatches/chunk. It uses a row-parallel 3-kernel `pack_untilize` pipeline (`UnpackToDestFp32`, `fp32_dest_acc_en = true`, adaptive power-of-2 column strips when `Ht < num_cores`, double-buffered `cb_out` capped at `max_full_ct = 8` → 1,024 B writes and 96 KiB L1/core), bit-exact (`differing = 0`, bound 0) including `-0`, NaN payloads, infinities, and denormals.
+
+2026-12-14 on `ttb1` (grid 11×10, DRAM 8×1, tt-metal `e2c005851b`, load 1.02, io 0.23), `opbench 'untilize_row_scatter/*'` (median µs/call, effective DRAM GB/s):
+
+| bench | µs | GB/s | differing |
+|---|---|---|---|
+| **`untilize_row_scatter/r4096`** | **144.4** | **417.3** | 0 |
+| `untilize_row_scatter/r2048` | 75.0 | 399.6 | 0 |
+| **`untilize_row_scatter/r1024`** | **42.4** | **352.0** | 0 |
+| `untilize_row_scatter/r512` | 24.8 | 309.6 | 0 |
+| `untilize_row_scatter/r128` | 9.5 | 194.6 | 0 |
+| `untilize_row_scatter/r32` | 6.8 | 66.6 | 0 |
+| `untilize_row_scatter/untilize-write_rows-r4096` | 377.4 | 159.6 | — |
+| `untilize_row_scatter/untilize-write_rows-r1024` | 113.1 | 132.0 | — |
+
+- **`full_ct` tuning (`r4096` / `r2048` / `r1024` µs):** single-buffered 64 (8,192 B writes) 162.1 / 91.0 / 47.1; double-buffered 32 (4,096 B) 151.4 / 85.9 / 47.0; 16 (2,048 B) 145.1 / 80.6 / 44.7; **8 (1,024 B) 144.4 / 75.0 / 42.4** (kept); 4 (512 B) 149.4 / 75.7 / 42.9.
+- **In place at 8k (`segment_profile_qwen4 --mode prefill --chunks 4`, `00bad45171be` path → `a4ea21475027`, 2026-12-14 on `ttb1`):** mean over 4 chunks (432.5 calls/chunk): `y` `Untilize` (40.24 ms) + `RowWrite` (40.98 ms) = **81.22 ms/chunk** → `UntilizeRowScatterDeviceOperation` **30.36 ms/chunk** (**−50.86 ms/chunk**, −62.6%, 2.68× faster; `moe_hot` 432.83 → 381.84 ms/chunk). Profiler-off chunk wall: **1,139.8 → 1,094.8 ms/chunk** (**−45.0 ms/chunk**, −3.95%).
+- **End-to-end 8k (`ttiom-eval speed` 8k, `--cap-gib 48` on `ttb1`):** prefill **1,747.9 → 1,853.1 tok/s** (+6.0%, total 4,686.8 → 4,420.8 ms, −66.5 ms/chunk; `device_a` 3,943.4 → 3,784.1 ms, `dispatch` 587.2 → 480.5 ms); decode **23.43 → 23.44 tok/s** (p50 42.67 → 42.65 ms, unchanged); 257/257 tokens identical; Teacher `ttiom-eval quality --configs default` `run.tsv` byte-identical (`cmp`).
+- **Gate:** saved 50.86 ms/chunk device time ≥ 20 ms/chunk gate; wired into `HotExpertFfn::enqueue_prefill`.
+
 ### mxfp4_matmul (`004-IQUANTS/OP-MXFP4-MATMUL/BENCH`)
 
 2026-11-17, ttiom `e83dd97369`, tt-metal `0.81.0~dev20261013+1143.670c211f1e` RelWithDebInfo; the family (33 benches) in 11.9 s wall, then the prototype's `mm bench … 20 decode` (MXFP4-MATMUL's `experiments/`, rebuilt from `fa02706` in `/v/data2/tmp/iquants-op-mxfp4-matmul/`, pages from `pack_slots.py bench`), then the slot-list benches again, in one `device-run` session; load 1.94 → 1.62, io full avg60 3.37 → 2.20. µs per call (median), GB/s of Coded Form pages; every check within its bound (rel L2 ≈ 5.0e-4 bf16 out, ≈ 7.2e-5 fp32 out).

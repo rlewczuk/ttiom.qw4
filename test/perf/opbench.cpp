@@ -109,6 +109,7 @@
 #include "ttiom/ops/qsa_attention.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
+#include "ttiom/ops/untilize_row_scatter.hpp"
 
 namespace {
 
@@ -860,6 +861,69 @@ void add_tile_row_read(Table& t) {
                      const Tensor out = zeros(d, {1, vocab}, DataType::FLOAT32, Layout::ROW_MAJOR);
                      return Case{.run = [=] { ttiom::ops::write_rows(ttnn::untilize(logits), rows, out, 0); }};
                  }});
+}
+
+// ---- untilize_row_scatter/*: fused untilize + row-scatter for Qwen prefill MoE y -> yall (W = 2,048, T = 16,384,
+// ~79% valid scattered rows), against ttnn::untilize + ops::write_rows -----------------------------------------------
+
+void add_untilize_row_scatter(Table& t) {
+    constexpr std::uint32_t W = 2048;
+    constexpr std::uint32_t T = 16384;
+    const auto make_ids = [](std::uint32_t r) {
+        std::mt19937_64 rng(0x5CA77E00ULL + r);
+        std::vector<std::uint32_t> pool(T);
+        std::iota(pool.begin(), pool.end(), 0U);
+        for (std::uint32_t i = 0; i < r && i < T; ++i) {
+            std::swap(pool[i], pool[i + rng() % (T - i)]);
+        }
+        std::vector<std::uint32_t> ids(r, ttiom::ops::skip_row);
+        std::uint32_t valid = 0;
+        for (std::uint32_t i = 0; i < r; ++i) {
+            if (rng() % 100 < 79) {
+                ids[i] = pool[i];
+                ++valid;
+            }
+        }
+        return std::pair{std::move(ids), valid};
+    };
+    const auto ids_tensor = [](ttnn::MeshDevice& d, const std::vector<std::uint32_t>& v) {
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({static_cast<std::uint32_t>(v.size())}),
+            tt::tt_metal::TensorLayout(DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        return Tensor::from_vector(v, spec, &d);
+    };
+    for (const std::uint32_t r : {4096U, 2048U, 1024U, 512U, 128U, 32U}) {
+        const auto [ids, valid] = make_ids(r);
+        const double bytes = static_cast<double>(std::uint64_t{r} + valid) * W * 4;
+        const std::string name = "untilize_row_scatter/r" + std::to_string(r);
+        t.push_back({name, 10, bytes, [=](ttnn::MeshDevice& d) {
+                         const Tensor src = rnd(d, {r, W}, DataType::FLOAT32);
+                         const Tensor rows = ids_tensor(d, ids);
+                         const Tensor out = zeros(d, {T, W}, DataType::FLOAT32, Layout::ROW_MAJOR);
+                         const Tensor want = zeros(d, {T, W}, DataType::FLOAT32, Layout::ROW_MAJOR);
+                         return Case{
+                             .run = [=] { ttiom::ops::untilize_row_scatter(src, rows, out, 0); },
+                             .differing =
+                                 [=] {
+                                     ttiom::ops::write_rows(ttnn::untilize(src), rows, want, 0);
+                                     ttiom::ops::untilize_row_scatter(src, rows, out, 0);
+                                     return differing(out, want);
+                                 },
+                             .against = "untilize+write_rows",
+                             .bound = 0};
+                     }});
+    }
+    for (const std::uint32_t r : {4096U, 1024U}) {
+        const auto [ids, valid] = make_ids(r);
+        const double bytes = static_cast<double>(std::uint64_t{r} + valid) * W * 4;
+        const std::string name = "untilize_row_scatter/untilize-write_rows-r" + std::to_string(r);
+        t.push_back({name, 10, bytes, [=](ttnn::MeshDevice& d) {
+                         const Tensor src = rnd(d, {r, W}, DataType::FLOAT32);
+                         const Tensor rows = ids_tensor(d, ids);
+                         const Tensor out = zeros(d, {T, W}, DataType::FLOAT32, Layout::ROW_MAJOR);
+                         return Case{.run = [=] { ttiom::ops::write_rows(ttnn::untilize(src), rows, out, 0); }};
+                     }});
+    }
 }
 
 // ---- qwen_*: Qwen's narrow decode ops (NARROW-OPS), at R = 32 and the Pack's dtypes (a, b, the SE gate and the
@@ -2989,6 +3053,7 @@ Table benches() {
     add_qsa_index_list(t);
     add_head_tail(t);
     add_tile_row_read(t);
+    add_untilize_row_scatter(t);
     add_attn_glue(t);
     add_sdpa_glue(t);
     add_mxfp4_matmul(t);

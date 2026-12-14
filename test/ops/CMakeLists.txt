@@ -40,6 +40,22 @@ target_link_libraries(test_ops_tile_row_read
 
 ttiom_add_test(NAME dense_op_tile_row_read_device COMMAND test_ops_tile_row_read LABEL device TIMEOUT 450)
 
+add_executable(test_ops_untilize_row_scatter
+        test_untilize_row_scatter.cpp
+)
+
+target_include_directories(test_ops_untilize_row_scatter
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_untilize_row_scatter
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_op_untilize_row_scatter_device COMMAND test_ops_untilize_row_scatter LABEL device TIMEOUT 450)
+
 add_executable(test_ops_hc_post
         test_hc_post.cpp
         hc_reference.cpp
