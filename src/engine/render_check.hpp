@@ -19,7 +19,7 @@ struct RenderFacts {
     bool match = false;
     std::int64_t D = 0;  // H + the first index where the render and the head from H differ, or the shorter length
     // The sent part holding D − H, the part count past the render's end; none without part boundaries.
-    std::optional<std::int64_t> part;
+    std::optional<std::int64_t> part{};
     std::int64_t part_start = 0;  // the render's token offset where that part starts (part < the count)
 };
 

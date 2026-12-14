@@ -127,7 +127,7 @@ struct QsaTask {
     std::uint32_t row, head;
     std::uint32_t piece = 0;
     QsaRecord src{}, dst{};
-    std::vector<QsaInput> inputs;
+    std::vector<QsaInput> inputs{};
     bool finish = false;
     bool fresh = false;
     std::uint32_t index = 0;

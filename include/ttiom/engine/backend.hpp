@@ -38,11 +38,11 @@ struct PromptCacheDir {          // a usable prompt_cache.ssd.dirs entry (SSD-RE
 };
 
 struct ModelInfo {
-    std::int32_t vocab;
-    std::vector<std::int32_t> end_ids;  // the end tokens, the primary first; non-empty (Model::end_ids)
-    std::int64_t max_context;           // per session
-    double kv_mib;
-    std::uint32_t cache_slots;
+    std::int32_t vocab = 0;
+    std::vector<std::int32_t> end_ids{};  // the end tokens, the primary first; non-empty (Model::end_ids)
+    std::int64_t max_context = 0;         // per session
+    double kv_mib = 0;
+    std::uint32_t cache_slots = 0;
     std::int32_t sessions = 1;         // Requests run at once: the `sessions` key
     std::int64_t chunk_tokens = 2048;  // the chunk shape R: prefill.chunk_tokens
     // prefill.sweep_tokens resolved, a multiple of chunk_tokens: a call above chunk_tokens is a Prefill Sweep

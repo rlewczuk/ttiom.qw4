@@ -80,7 +80,6 @@ private:
     friend std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const KitForm&, const MoeStepOptions&);
     MoeStepKit(const ModelDir&, const KitForm&, const MoeStepOptions&, std::vector<int> cpus);
 
-    const ModelDir& dir_;
     ttiom::moe::MoeShape shape_;
     // MoeStep keeps references to both configs (src/moe/adapters.cpp), so the kit owns copies.
     ExpertCacheConfig cache_;

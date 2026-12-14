@@ -58,10 +58,10 @@ struct SsdDirKey {  // one prompt_cache.ssd.dirs entry, as given
 };
 
 struct ConfigOptions {
-    bool fake = false;                          // --fake-backend: the fake.* keys exist, model_dir may be empty
-    std::optional<CpuTopology> topology;        // unset: read_cpu_topology()
-    std::optional<std::string> model_dir_env;   // unset: getenv("TTIOM_MODEL_DIR")
-    std::optional<MemoryLimits> memory_limits;  // memory.cap_mib "auto"'s inputs; unset: read_memory_limits()
+    bool fake = false;                            // --fake-backend: the fake.* keys exist, model_dir may be empty
+    std::optional<CpuTopology> topology{};        // unset: read_cpu_topology()
+    std::optional<std::string> model_dir_env{};   // unset: getenv("TTIOM_MODEL_DIR")
+    std::optional<MemoryLimits> memory_limits{};  // memory.cap_mib "auto"'s inputs; unset: read_memory_limits()
     const std::vector<HardwareRow>* hardware_rows = nullptr;  // unset: Qwen4's rows, the measured table
     bool check_manifest = true;  // false: skip reading model_dir's manifest.json (tests with placeholder model_dir)
 };

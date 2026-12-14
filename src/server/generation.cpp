@@ -642,7 +642,7 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
     std::map<int, Call> calls;  // the parser's index → the sink's
     int next_index = 0;
     // The produced turn as the sink got it, for the render check: reasoning, content and the complete calls.
-    Message turn{Role::assistant};
+    Message turn{.role = Role::assistant};
     std::map<int, ToolCall> turn_calls;  // the sink's index → the call so far
     bool output_started = false, any_done = false;
     std::vector<chat::OutputEvent> events;

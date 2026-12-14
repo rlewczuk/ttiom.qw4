@@ -199,7 +199,7 @@ std::vector<ParserCase> parser_cases() {
     std::vector<ParserCase> out;
     for (const std::string& line : read_lines(data_dir + "parser_cases.jsonl")) {
         const auto j = ordered_json::parse(line);
-        ParserCase c{j.at("name").get<std::string>(), start_of(j.at("start"))};
+        ParserCase c{.name = j.at("name").get<std::string>(), .start = start_of(j.at("start"))};
         for (const auto& t : j.at("tools")) {
             const ordered_json& f = t.at("function");
             c.tools.push_back({f.at("name").get<std::string>(), f.value("parameters", ordered_json())});

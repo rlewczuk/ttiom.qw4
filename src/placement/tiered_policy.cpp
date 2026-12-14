@@ -76,8 +76,8 @@ struct TieredPolicy::Impl {
         std::uint32_t resident = 0, loading = 0, pinned = 0;
         double ema = 0;
         std::int64_t target = 0;
-        std::vector<std::uint32_t> members;  // its resident records, in no order
-        Order order;
+        std::vector<std::uint32_t> members{};  // its resident records, in no order
+        Order order{};
     };
 
     std::uint16_t layers = 0, experts = 0;

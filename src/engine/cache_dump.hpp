@@ -56,9 +56,9 @@ public:
 
 private:
     struct Job {
-        DumpSide old_side, new_side;
-        DumpNames paths;
-        std::string old_name, new_name;  // base names, for the diff's headers
+        DumpSide old_side{}, new_side{};
+        DumpNames paths{};
+        std::string old_name{}, new_name{};  // base names, for the diff's headers
     };
     void write_loop();
     void write(Job&);

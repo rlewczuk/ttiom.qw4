@@ -43,9 +43,9 @@ std::string text(const std::vector<std::uint8_t>& b, std::size_t off, std::size_
 struct ProfileData {
     std::uint32_t k = 0;
     std::uint64_t tokens = 0;
-    std::string model;
+    std::string model{};
     std::uint16_t layers = 0, experts = 0;  // the rows used
-    std::vector<std::uint64_t> counts;      // rows 0…layers−1, layer-major
+    std::vector<std::uint64_t> counts{};    // rows 0…layers−1, layer-major
 };
 
 // The file at `path`, or the reason it is not a Usage Profile of `layers` × `experts` (0: the file's).

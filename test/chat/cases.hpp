@@ -40,11 +40,11 @@ struct EncodingCase {
     ttiom::chat::ordered_json json;    // the whole line
 };
 struct ParserCase {
-    std::string name;
-    ttiom::chat::Start start;
-    std::vector<ttiom::chat::ConstraintTool> tools;  // {function.name, function.parameters}
-    std::string completion, reasoning, content;
-    std::vector<std::pair<std::string, std::string>> calls;  // name, arguments JSON text
+    std::string name{};
+    ttiom::chat::Start start{};
+    std::vector<ttiom::chat::ConstraintTool> tools{};  // {function.name, function.parameters}
+    std::string completion{}, reasoning{}, content{};
+    std::vector<std::pair<std::string, std::string>> calls{};  // name, arguments JSON text
 };
 struct GrammarCase {
     std::string name;

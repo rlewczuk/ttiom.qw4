@@ -36,8 +36,8 @@ ReplayEntry read_entry(std::string name, const ttnn::Tensor&);  // raw_bytes, th
 
 // What the check reads besides the logits. Either may be empty.
 struct ReplayProbe {
-    std::function<ReplayEntries()> after_rows32;  // after each step of at most 32 rows (replayed in the traced run)
-    std::function<ReplayEntries()> final_state;   // after the last step, after its logits
+    std::function<ReplayEntries()> after_rows32{};  // after each step of at most 32 rows (replayed in the traced run)
+    std::function<ReplayEntries()> final_state{};   // after the last step, after its logits
 };
 
 // One entry that differs between the runs: the step's index, the entry's name, and where its bytes first differ.

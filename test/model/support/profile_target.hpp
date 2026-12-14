@@ -67,7 +67,7 @@ struct TargetOptions {
     std::int64_t context = 0;
     bool zero_engram = false;
     bool jump = false;                            // --position-fill jump
-    std::filesystem::path out;                    // the run directory, for a target's own files
+    std::filesystem::path out{};                  // the run directory, for a target's own files
     ttiom::perf::Breakdown* breakdown = nullptr;  // for a target's MoE hook that times itself (null: none)
 };
 

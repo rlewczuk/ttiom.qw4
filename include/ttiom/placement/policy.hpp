@@ -151,8 +151,8 @@ struct CardPlacement {                 // one Expert Cache's
     std::vector<Promotion> loads;      // the initial Hot Experts, replaces = -1, in load order
 };
 struct Placement {
-    std::vector<CardPlacement> cards;  // in Budgets::cards' order
-    std::vector<Prefetch> host_loads;  // the Host Cache fill, in the Policy's rank (MOE sorts bands by file offset)
+    std::vector<CardPlacement> cards{};  // in Budgets::cards' order
+    std::vector<Prefetch> host_loads{};  // the Host Cache fill, in the Policy's rank (MOE sorts bands by file offset)
 };
 
 // Contract violations throw: an unknown or repeated Result id, or tick()/observe()

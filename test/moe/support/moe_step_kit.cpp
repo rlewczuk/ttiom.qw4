@@ -141,7 +141,6 @@ const ttiom::moe::MoeShape& checked_shape(const ModelDir& dir, const KitForm& fo
 }  // namespace
 
 MoeStepKit::MoeStepKit(const ModelDir& dir, const KitForm& kf, const MoeStepOptions& o, std::vector<int> cpus) :
-    dir_(dir),
     shape_(checked_shape(dir, kf)),
     cache_(kit_cache(o.cache)),
     placement_(forced_profile(dir, o.placement)),

@@ -286,12 +286,6 @@ Ids changed_at(Ids render, std::int64_t k) {
     return render;
 }
 
-bool has_point(const json& points, std::int64_t position, std::string_view kind) {
-    return std::any_of(points.begin(), points.end(), [&](const json& p) {
-        return p.at("position") == position && p.at("kind") == kind;
-    });
-}
-
 bool has_any_point(const json& points, std::int64_t position) {
     return std::any_of(points.begin(), points.end(), [&](const json& p) { return p.at("position") == position; });
 }

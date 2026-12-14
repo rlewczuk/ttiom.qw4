@@ -33,7 +33,7 @@ struct Req {
     std::string path;
     json body;
     int max_tokens = 0;
-    std::string headers;  // extra header lines, each ending in \r\n
+    std::string headers{};  // extra header lines, each ending in \r\n
 };
 
 // ---- One output, as the client and the engine saw it ----

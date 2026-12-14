@@ -111,7 +111,7 @@ struct LookupOptions {
 
 struct Segment {
     std::int32_t begin = 0, end = 0, message = 0;  // token offsets [begin, end)
-    std::string kind, tool;
+    std::string kind{}, tool{};
 };
 
 struct Ttl {
@@ -149,14 +149,14 @@ struct NewObject {
 };
 
 struct Turn {
-    std::string id, group, parent;  // id "": anonymous
+    std::string id{}, group{}, parent{};  // id "": anonymous
     const Chain* chain = nullptr;
     std::int32_t history_end = 0, prompt_tokens = 0, kv_tokens = 0;
-    std::vector<Segment> segments;
-    std::vector<std::int32_t> marks;
-    Ttl ttl;
-    std::vector<PointRef> points;  // PointRef::turn ignored
-    std::vector<NewObject> objects;
+    std::vector<Segment> segments{};
+    std::vector<std::int32_t> marks{};
+    Ttl ttl{};
+    std::vector<PointRef> points{};  // PointRef::turn ignored
+    std::vector<NewObject> objects{};
 };
 
 struct Committed {
@@ -186,9 +186,9 @@ struct Ref {
 };
 
 struct ObjectFacts {
-    ObjectRef object;
+    ObjectRef object{};
     double last_used = 0, unreferenced_since = 0;  // NaN: referenced
-    std::span<const Ref> refs;
+    std::span<const Ref> refs{};
 };
 
 struct ObjectSummary {

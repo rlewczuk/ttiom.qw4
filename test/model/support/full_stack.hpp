@@ -55,8 +55,8 @@ struct HookCall {
 // Session s's rows [0, R) (read_rows) and point (read_point at R, source 0), R its position; sizes from Qwen's
 // KvPolicy at the stack's qwen4.kv_format.
 struct SessionBytes {
-    std::int64_t R;
-    std::vector<std::byte> rows, point;
+    std::int64_t R = 0;
+    std::vector<std::byte> rows{}, point{};
 };
 
 class LoggingMoe;
@@ -66,13 +66,13 @@ struct FullStackOptions {
     int sessions = 1;
     std::int64_t context_length = 8'192;
     int chunk_tokens = 2'048;
-    int sweep_tokens = 0;                  // dense::Config::sweep_tokens; 0: the chunk (no sweep)
-    std::optional<std::string> fp32;       // qwen4.fp32 in Config::model_keys; nullopt: the registry default
-    std::optional<std::string> kv_format;  // qwen4.kv_format likewise
-    bool replay = true;                    // dense::testing::set_replay after open
+    int sweep_tokens = 0;                    // dense::Config::sweep_tokens; 0: the chunk (no sweep)
+    std::optional<std::string> fp32{};       // qwen4.fp32 in Config::model_keys; nullopt: the registry default
+    std::optional<std::string> kv_format{};  // qwen4.kv_format likewise
+    bool replay = true;                      // dense::testing::set_replay after open
     // The stack's MoE hook, made after the directory opens and before LayerStack::open (it outlives the stack); empty:
     // the stack's own ZeroMoe.
-    std::function<ttiom::dense::MoeHook&(const ModelDir&)> moe;
+    std::function<ttiom::dense::MoeHook&(const ModelDir&)> moe{};
 };
 
 class FullStack {

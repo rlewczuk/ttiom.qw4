@@ -36,11 +36,11 @@ inline constexpr std::int64_t kMaxMultiplier = INT64_MAX / kVocab;
 
 // The Engram File's identity and its (only) table's hash constants as stored, unchecked: HashPolicy checks them.
 struct HashConstants {
-    std::filesystem::path file;  // named in every file-side refusal
+    std::filesystem::path file{};  // named in every file-side refusal
     std::uint32_t version = 0;
-    std::string hash_family, row_format;
-    std::vector<int> layer_ids;                              // every table's (EngramFile::layers())
-    std::vector<std::int64_t> multipliers, primes, offsets;  // layer_ids[0]'s, at their stored lengths
+    std::string hash_family{}, row_format{};
+    std::vector<int> layer_ids{};                                  // every table's (EngramFile::layers())
+    std::vector<std::int64_t> multipliers{}, primes{}, offsets{};  // layer_ids[0]'s, at their stored lengths
 
     // Copies only; never throws on content.
     static HashConstants from(const EngramFile& file);

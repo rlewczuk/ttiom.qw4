@@ -96,7 +96,7 @@ struct ProfileFile {
     std::uint64_t tokens = 0;
     std::string source = "test";
     std::string model = "Qwen4-35B-A3B";
-    std::vector<std::uint64_t> counts;  // layers x experts, layer-major; empty = zeros
+    std::vector<std::uint64_t> counts{};  // layers x experts, layer-major; empty = zeros
 
     std::vector<std::uint8_t> bytes() const {
         std::vector<std::uint8_t> b;

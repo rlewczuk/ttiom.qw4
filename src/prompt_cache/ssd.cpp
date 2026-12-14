@@ -197,7 +197,7 @@ struct SsdTier::Impl final : TierHooks {
     struct Delete {
         bool entry = false;
         RecKey rk{};
-        std::string id;
+        std::string id{};
     };
     struct Waiter {
         std::uint64_t fetch;
@@ -218,8 +218,8 @@ struct SsdTier::Impl final : TierHooks {
     };
     struct Fetch {
         Hold* hold = nullptr;
-        std::function<void(const FetchResult&)> done;
-        FetchResult result;
+        std::function<void(const FetchResult&)> done{};
+        FetchResult result{};
         int left = 1;  // fetch()'s own guard while it issues the reads
     };
     using Done = std::pair<std::function<void(const FetchResult&)>, FetchResult>;

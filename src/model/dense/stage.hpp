@@ -38,11 +38,11 @@ struct Slots;
 
 // Which dense weights a Recipe loads (tests load fewer), plus test hooks for synthetic state/slots.
 struct RecipeOptions {
-    std::optional<std::vector<int>> layers;  // only these layers' weights; default all
-    bool top = true;                         // hyper_connection_mixer.* and lm_head.weight
-    bool allocate_state = true;              // false: skip GDN/Engram/QSA state allocation (tests)
-    std::function<void(SessionState&)> configure_state;
-    std::function<void(StageEnv&, Slots&)> make_slots;
+    std::optional<std::vector<int>> layers{};  // only these layers' weights; default all
+    bool top = true;                           // hyper_connection_mixer.* and lm_head.weight
+    bool allocate_state = true;                // false: skip GDN/Engram/QSA state allocation (tests)
+    std::function<void(SessionState&)> configure_state{};
+    std::function<void(StageEnv&, Slots&)> make_slots{};
 };
 
 // run only enqueues (no host I/O, no allocation); tables, in the host phase, fills the stage's own step tables for

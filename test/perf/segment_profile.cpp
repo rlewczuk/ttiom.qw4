@@ -975,7 +975,7 @@ TEST_CASE("segment_profile") {
             p["mode"] = "warmup";
             phases.push_back(p);
         }
-        const std::uint32_t device_id = device.get_devices().front()->id();
+        const std::uint32_t device_id = static_cast<std::uint32_t>(device.get_device_ids().front());
         breakdown.take_segments();
         for (int c = 0; c < options.chunks; ++c) {
             const std::int64_t at = first + (static_cast<std::int64_t>(c) * chunk_tokens);

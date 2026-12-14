@@ -167,7 +167,7 @@ void check_counts(
 struct Item {
     std::string text;  // a special's text when special
     bool special = false;
-    std::optional<std::int64_t> message;
+    std::optional<std::int64_t> message{};
     std::string kind;
     std::optional<std::string> tool{};
 };

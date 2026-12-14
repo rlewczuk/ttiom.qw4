@@ -123,12 +123,12 @@ class PromptCache {
 public:
     struct Options {
         std::uint64_t host_bytes = 0;
-        prompt_cache::Key ns;
-        prompt_cache::RetentionConfig retention;
+        prompt_cache::Key ns{};
+        prompt_cache::RetentionConfig retention{};
         std::int32_t sessions = 1;         // the KV sets: every one has a Resident, the choice ranges over them
         std::int32_t device_sessions = 0;  // of them, those beyond the running sessions: cache.stats' device Tier
-        std::function<void(std::string_view code, std::string_view message)> warn;
-        std::vector<int> cpus;         // the Store's sweeper and the SSD Tier's writer; empty: the creating thread's
+        std::function<void(std::string_view code, std::string_view message)> warn{};
+        std::vector<int> cpus{};       // the Store's sweeper and the SSD Tier's writer; empty: the creating thread's
         std::int32_t restore_ids = 0;  // ModelInfo::restore_ids: restore()'s tail
     };
     PromptCache(Options, const KvPolicy&);
@@ -226,7 +226,7 @@ public:
     enum class PointStatus : std::uint8_t { saved, exists, out_of_reach, session_reused, dropped, stale };
     struct RenderPoint {
         PointStatus status = PointStatus::exists;
-        std::optional<std::int64_t> point;  // the position serving D: saved or already there
+        std::optional<std::int64_t> point{};  // the position serving D: saved or already there
     };
     // The Restore Point serving the render's first difference D (the mismatch's) at u, D clamped to [H, F] and moved
     // to u − 1 when not held and not readable at F: exists when the Entry holds a point at u, else saved as kind render
@@ -248,8 +248,8 @@ private:
         std::vector<std::string> dropped;  // what a failed allocation left out
     };
     struct PointRead {
-        prompt_cache::PointRef ref;
-        std::optional<prompt_cache::NewObject> object;  // none: the store holds the point already
+        prompt_cache::PointRef ref{};
+        std::optional<prompt_cache::NewObject> object{};  // none: the store holds the point already
     };
     // The point at `point` from `session`'s ring and tail rows; nullopt when the host Tier has no room.
     std::optional<PointRead> read_point(Backend&, std::int32_t session, const prompt_cache::Chain&, PlannedPoint);

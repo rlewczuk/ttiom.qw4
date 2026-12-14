@@ -41,9 +41,9 @@ struct ToolCall {
 };
 struct Message {
     Role role = Role::user;
-    std::string content, reasoning;  // content: text parts already joined
-    std::vector<ToolCall> tool_calls;
-    std::string tool_call_id;
+    std::string content{}, reasoning{};  // content: text parts already joined
+    std::vector<ToolCall> tool_calls{};
+    std::string tool_call_id{};
     bool prefix = false;  // assistant, Chat Completions only: the last message is an open prefix to continue
 };
 struct Tool {
@@ -65,10 +65,10 @@ struct ResponseFormat {
 };
 // The Request's Prompt Cache identities (cache::resolve_identity), sent as generate.cache with the segment map.
 struct CacheIdentity {
-    std::optional<std::string> entry, group, parent;
-    std::optional<protocol::Ttl> ttl_s;  // absent: the engine's TTL; a nullopt Ttl: no expiry
-    std::vector<std::int64_t> marks;     // ttiom:cache.marks as message indexes; -1: the Anchor
-    bool echo = false;                   // the response carries the ttiom:cache object
+    std::optional<std::string> entry{}, group{}, parent{};
+    std::optional<protocol::Ttl> ttl_s{};  // absent: the engine's TTL; a nullopt Ttl: no expiry
+    std::vector<std::int64_t> marks{};     // ttiom:cache.marks as message indexes; -1: the Anchor
+    bool echo = false;                     // the response carries the ttiom:cache object
 };
 struct Request {
     std::optional<std::string> model;
@@ -100,7 +100,7 @@ struct UsageCache {
 // total = prompt + completion; cached = the final's cached_tokens.
 struct Usage {
     std::int64_t prompt = 0, completion = 0, reasoning = 0, cached = 0;
-    UsageCache cache;
+    UsageCache cache{};
     bool thinking = false;  // the resolved mode
 };
 struct ToolCallStart {

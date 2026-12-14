@@ -47,13 +47,13 @@ q::Precision ceiling_precision(std::string_view spec);
 q::Precision ceiling_precision(const CeilingReport&);
 
 struct FixtureOptions {
-    std::vector<int> layers;
-    std::optional<q::Precision> precision;  // default: the ceiling precision of s1's report
+    std::vector<int> layers{};
+    std::optional<q::Precision> precision{};  // default: the ceiling precision of s1's report
     bool top = false;
     bool engram = false;  // load the Engram weights and history (Context::engram_layers = the recipe's)
     int sessions = 1;     // dense::Config::sessions: the Session state's sets
     std::int64_t context_length = 131'072;  // dense::Config::context_length (C): 4,096 for small multi-set fixtures
-    std::string kv_format;                  // model_keys["qwen4.kv_format"]; empty: the default (bfp8_b)
+    std::string kv_format{};                // model_keys["qwen4.kv_format"]; empty: the default (bfp8_b)
 };
 
 // The device, $TTIOM_QWEN4_MODEL_DIR and a loaded Recipe of the chosen layers: one per distinct options per binary,

@@ -27,11 +27,11 @@ struct KeyHash {
 
 // What makes KV of one model and format comparable: a different namespace never shares an object.
 struct NamespaceInputs {
-    std::vector<std::pair<std::string, std::string>> files;  // (name, checksum hex), any order
-    std::string host_form;
+    std::vector<std::pair<std::string, std::string>> files{};  // (name, checksum hex), any order
+    std::string host_form{};
     std::uint32_t kv_format = 0;
     std::int32_t block_tokens = 512;
-    std::string salt;
+    std::string salt{};
 };
 Key namespace_key(const NamespaceInputs&);
 

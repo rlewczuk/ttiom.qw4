@@ -101,10 +101,10 @@ inline bool in_host(const Store& s, ObjectKind kind, Key key) {
 // A Turn with a prompt/completion split: prompt [0, prompt), KV [0, kv), kinded points (PointRef::turn ignored).
 // Payloads are allocated only for the Blocks up to kv and the points that the host Tier does not hold yet.
 struct TurnSpec {
-    std::string id, group;
+    std::string id{}, group{};
     std::int32_t history_end = -1, prompt = -1, kv = -1;  // -1: kv = the chain, prompt = kv, history_end = prompt
-    std::vector<PointRef> points;
-    Ttl ttl;
+    std::vector<PointRef> points{};
+    Ttl ttl{};
 };
 
 inline Turn turn_of(Store& s, const Chain& c, TurnSpec spec, std::uint64_t bytes = payload) {

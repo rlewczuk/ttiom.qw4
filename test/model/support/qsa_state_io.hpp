@@ -21,9 +21,9 @@ namespace ttiom::test::qwen4 {
 // One set's QSA state at position R, one layer, in HF's layout and order (golden's: q/k not RoPE-permuted).
 struct QsaRows {
     std::int64_t R = 0;
-    std::vector<float> k, v;    // [R, 2, 256]
-    std::vector<float> pooled;  // [⌊R/4⌋, 128]
-    std::vector<float> tail;    // [slots, 128]: the raw keys of positions 4⌊R/4⌋ … (loaded: R mod 4 slots; read: 3)
+    std::vector<float> k{}, v{};  // [R, 2, 256]
+    std::vector<float> pooled{};  // [⌊R/4⌋, 128]
+    std::vector<float> tail{};    // [slots, 128]: the raw keys of positions 4⌊R/4⌋ … (loaded: R mod 4 slots; read: 3)
 };
 
 // kv(layer, "qsa.k"/"qsa.v", 0, R), state(R, layer, "indexer.keys"), and indexer.tail's columns 0–127 of its first

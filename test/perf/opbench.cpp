@@ -886,7 +886,8 @@ mm::MatmulProgramConfig one_row_config(ttnn::MeshDevice& d, std::uint32_t block)
         .per_core_N = 1,
         .fuse_batch = true,
         .fused_activation = std::nullopt,
-        .mcast_in0 = true};
+        .mcast_in0 = true,
+        .hop_cores = {}};
 }
 
 std::optional<mm::MatmulProgramConfig> block_config(ttnn::MeshDevice& d, std::uint32_t block) {

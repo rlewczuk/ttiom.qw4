@@ -140,8 +140,8 @@ std::optional<std::string> free_ref_pack_miss(std::string_view quant);
 enum class Routed : std::uint8_t { zero, real };
 
 struct LayersOptions {
-    std::optional<std::string> fp32;       // qwen4.fp32; nullopt: the registry default
-    std::optional<std::string> kv_format;  // qwen4.kv_format; nullopt: the default
+    std::optional<std::string> fp32{};       // qwen4.fp32; nullopt: the registry default
+    std::optional<std::string> kv_format{};  // qwen4.kv_format; nullopt: the default
     Routed routed = Routed::zero;
 };
 

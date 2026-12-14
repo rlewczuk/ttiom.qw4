@@ -52,11 +52,11 @@ public:
 // The fake model's description (fake_codec): its ByteCodec's special tokens and the
 // ids of the fake's logit rows. Byte b is id 3 + b, so the specials are exactly ids 0-2 and 259 .. vocab − 1.
 struct FakeCodec {
-    std::vector<std::pair<std::string, std::int32_t>> specials;  // text, id
-    std::string pre;                                             // join_start's rule, a tokenizer.ggml.pre value
-    bool joins_strings;                                          // Codec::joins_strings
-    std::vector<std::int32_t> held_ids;                          // always −30
-    std::vector<std::int32_t> markup_ids;                        // at fake.markup_logit when it is set
+    std::vector<std::pair<std::string, std::int32_t>> specials{};  // text, id
+    std::string pre{};                                             // join_start's rule, a tokenizer.ggml.pre value
+    bool joins_strings = false;                                    // Codec::joins_strings
+    std::vector<std::int32_t> held_ids{};                          // always −30
+    std::vector<std::int32_t> markup_ids{};                        // at fake.markup_logit when it is set
 };
 
 // FakeBackend's codec: id 3 + b is byte b, the description's specials the other ids; join_start and joins_strings

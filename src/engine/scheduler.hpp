@@ -38,12 +38,12 @@ struct PlannedPoint {
 };
 struct CacheTargets {  // one generate's, Session positions; on false: the Prompt Cache is off for it
     bool on = false;
-    const KvPolicy* policy = nullptr;           // the cut rule's readable R; non-null while on
-    std::int64_t start = 0;                     // the Session's position before its first prompt call (a restore's R)
-    std::optional<std::int64_t> prompt_end;     // H, from generate.cache.history_end
-    std::vector<std::int64_t> segments, marks;  // ascending, unique, each in (start, P]
-    std::vector<std::int64_t> keep;             // segment ends planned whatever segment_gap says; as segments
-    std::optional<std::int64_t> pre_token;      // Q: kept as `keep`, but read exactly (PromptCache::targets)
+    const KvPolicy* policy = nullptr;          // the cut rule's readable R; non-null while on
+    std::int64_t start = 0;                    // the Session's position before its first prompt call (a restore's R)
+    std::optional<std::int64_t> prompt_end{};  // H, from generate.cache.history_end
+    std::vector<std::int64_t> segments{}, marks{};  // ascending, unique, each in (start, P]
+    std::vector<std::int64_t> keep{};               // segment ends planned whatever segment_gap says; as segments
+    std::optional<std::int64_t> pre_token{};        // Q: kept as `keep`, but read exactly (PromptCache::targets)
 };
 
 // prompt_feed's offer [at, at + rows), ending at the first target in (at, at + rows) that it cuts at: a mark; H or Q

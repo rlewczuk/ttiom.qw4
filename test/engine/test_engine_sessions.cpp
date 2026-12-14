@@ -277,20 +277,6 @@ private:
     std::uint64_t hang_step_;
 };
 
-// Greedy generates served one at a time, each sent after the previous final, on `backend` (the FakeBackend unless
-// given). Returns stdout's lines.
-Lines one_by_one(EngineHarness& h, const std::vector<json>& requests, ttiom::engine::Backend* backend = nullptr) {
-    h.start(backend);
-    for (const json& r : requests) {
-        const std::string id = r.at("id");
-        h.send(r);
-        REQUIRE(h.out().wait_for([&](const Lines& out) { return !of(out, "final", id).empty(); }));
-    }
-    h.close();
-    CHECK(h.join() == 0);
-    return h.out().lines();
-}
-
 // The admission progress line of `id`: its session and cache.
 json admission(const Lines& out, const std::string& id) {
     const Lines p = of(out, "progress", id);

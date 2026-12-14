@@ -39,6 +39,7 @@ inline std::string failure_name(srv::Failure::Kind k) {
         case srv::Failure::Kind::queue_timeout: return "queue_timeout";
         case srv::Failure::Kind::engine_restarting: return "engine_restarting";
         case srv::Failure::Kind::context_length_exceeded: return "context_length_exceeded";
+        case srv::Failure::Kind::model_not_found: return "model_not_found";
     }
     return "";
 }

@@ -36,11 +36,11 @@ constexpr std::uint64_t file_bytes(std::int32_t block_tokens, std::uint64_t payl
 struct ObjectHeader {
     ObjectKind kind = ObjectKind::block;
     std::uint32_t header_bytes = 0;
-    Key ns, key;
+    Key ns{}, key{};
     std::int32_t position = 0, first = 0;  // first token position: a Block's p − B, a point's ⌊R/B⌋·B
     std::uint64_t payload_bytes = 0;
-    Key checksum;
-    std::vector<std::int32_t> ids;  // [first, position)
+    Key checksum{};
+    std::vector<std::int32_t> ids{};  // [first, position)
 };
 
 // Writes h into out (h.header_bytes bytes, h.checksum ignored) with the checksum over it and padded_payload

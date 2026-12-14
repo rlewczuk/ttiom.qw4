@@ -147,7 +147,7 @@ Ids token_ids(const Lines& out, const std::string& id) {
 // One run: `requests` queued before run(), then EOF. The harness stays for the store and the FakeRecord.
 struct Run {
     std::unique_ptr<EngineHarness> h;
-    Lines out, err;
+    Lines out{}, err{};
     const pc::Store& store() const {
         REQUIRE(h->engine().prompt_cache() != nullptr);
         return *h->engine().prompt_cache();
@@ -190,6 +190,7 @@ std::string kind_name(PointKind k) {
         case PointKind::prompt_end: return "prompt_end";
         case PointKind::mark: return "mark";
         case PointKind::generation_end: return "generation_end";
+        case PointKind::render: return "render";
     }
     return "?";
 }

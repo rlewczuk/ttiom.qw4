@@ -63,10 +63,10 @@ struct Reference {  // the Entry break detection compares with
 
 struct CacheMatch {
     std::int64_t prompt_tokens = 0;
-    std::int32_t blocks = 0;                  // k: leading Cache Blocks present
-    std::vector<std::int64_t> shared;         // m_s per Session, busy ones too
-    std::vector<SessionPlan> in_place, best;  // I_s and R_s per Session; 0 for a busy one
-    std::int32_t session = -1;                // choose_session's; −1 when none is idle and for a count
+    std::int32_t blocks = 0;                      // k: leading Cache Blocks present
+    std::vector<std::int64_t> shared{};           // m_s per Session, busy ones too
+    std::vector<SessionPlan> in_place{}, best{};  // I_s and R_s per Session; 0 for a busy one
+    std::int32_t session = -1;                    // choose_session's; −1 when none is idle and for a count
     std::int64_t cached_tokens = 0, matched_tokens = 0;
     MatchSource source = MatchSource::none;
     MatchPoint point{};

@@ -115,7 +115,7 @@ Config dir_config(const TempDir& dir, std::initializer_list<const char*> sets) {
 // calibration need not cover Qwen's drive), and its exit code.
 struct Startup {
     int exit_code = 0;
-    std::vector<json> err;
+    std::vector<json> err{};
 };
 
 // The argv of one start; started together (each start costs ~0.3 s, most of it waiting), then collected.

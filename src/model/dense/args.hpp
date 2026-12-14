@@ -68,8 +68,8 @@ struct Qwen4Args {
     int split_ngram_parts = 0;
     int eos_token_id = 0;
     // Derived
-    std::vector<int> qsa_layers;     // the indices of layer_types' "full_attention" entries
-    std::vector<int> engram_layers;  // each ple_layer_ids entry − 1
+    std::vector<int> qsa_layers{};     // the indices of layer_types' "full_attention" entries
+    std::vector<int> engram_layers{};  // each ple_layer_ids entry − 1
 
     // The whole config.json; reads its text_config. A missing or mistyped field: std::invalid_argument naming
     // text_config.<field>.
