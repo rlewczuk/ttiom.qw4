@@ -13,18 +13,18 @@
 #include <vector>
 
 #include "grammar/vocab.hpp"
-#include "deepseek/grammar_check.hpp"
+#include "qwen4/grammar_check.hpp"
 #include "time_bound.hpp"
 #include "ttiom/chat/output_constraint.hpp"
 
 namespace {
 
 using namespace ttiom::chat;
-using ttiom::test::chat::accepts;
 using ttiom::test::chat::json_content;
-using ttiom::test::chat::matcher_for;
-using ttiom::test::chat::refusal;
 using ttiom::test::chat::with_calls;
+using ttiom::test::chat::qwen4::accepts;
+using ttiom::test::chat::qwen4::matcher_for;
+using ttiom::test::chat::qwen4::refusal;
 
 std::string check(const char* schema, const std::string& doc) {
     return refusal(matcher_for(json_content(ordered_json::parse(schema))), doc);
@@ -478,7 +478,8 @@ TEST_SUITE("output_grammar_json") {
         for (int i = 0; i < depth; ++i) {
             REQUIRE(m.accept_bytes(R"({"c": )"));
         }
-        const ttiom::grammar::Vocabulary v(ttiom::test::grammar::byte_tokens(), {ttiom::test::grammar::byte_eos});
+        const ttiom::grammar::Vocabulary v(
+            ttiom::test::grammar::qwen_byte_tokens(), ttiom::test::grammar::qwen_end_ids);
         std::vector<std::uint64_t> bits(v.words());
         m.mask(bits);
         const double s = cpu.seconds();

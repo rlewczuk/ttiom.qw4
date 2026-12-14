@@ -468,23 +468,13 @@ Startup parse_startup(const json& j, const std::string& path) {
 
 const std::vector<std::string>& specials() {
     static const std::vector<std::string> list = {
-        "<｜begin▁of▁sentence｜>",
-        "<｜end▁of▁sentence｜>",
-        "<｜▁pad▁｜>",
-        "<｜User｜>",
-        "<｜Assistant｜>",
-        "<｜System｜>",
-        "<｜latest_reminder｜>",
+        "<|endoftext|>",
+        "<|im_end|>",
+        "<|im_start|>",
         "<think>",
         "</think>",
-        "｜DSML｜",
-        "<｜deepseek_image｜>",
-        "<｜action｜>",
-        "<｜title｜>",
-        "<｜query｜>",
-        "<｜authority｜>",
-        "<｜domain｜>",
-        "<｜read_url｜>",
+        "<tool_call>",
+        "</tool_call>",
     };
     return list;
 }

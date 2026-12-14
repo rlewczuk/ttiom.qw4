@@ -6,15 +6,15 @@
 // the JSON content against the schema (json_schema_check, the test's own validator) and the tool arguments.
 //
 // The fake model's logits are a hash of (salt, position, previous token): bytes in −8..8, `fake.markup_logit` on
-// `<`, `/`, `"` and ｜DSML｜, `fake.special_logit` on the other specials (here only </think> is ever allowed), EOS +30
-// from `fake.eos_after` tokens on, allowed only where the grammar accepts.
+// `<`, `/`, `"`, <tool_call> and </tool_call>, `fake.special_logit` on the other specials (here only </think> is ever
+// allowed), EOS +30 from `fake.eos_after` tokens on, allowed only where the grammar accepts.
 //
 // The keys' defaults (struct Keys) and why; a case's other values, with their reasons and its largest
 // completion_tokens (over seeds 1–20; for J4, over 120 engine-drawn seeds; for T8, the tail over 5,000 seeds of its
 // grammar and keys), sit at the case:
-// - markup 10: in JSON, `"` ends strings and keys, so strings stay short and the object closes; in DSML, `<`, `/`
-//   and ｜DSML｜ open the calls block and its invoke and parameter loops, and close them.
-// - special -30 in chat mode (no special is ever allowed); 5 in thinking mode: </think> comes, ending the reasoning,
+// - markup 10: in JSON, `"` ends strings and keys, so strings stay short and the object closes; in Qwen4 tool calls,
+//   `<`, `/`, <tool_call> and </tool_call> open and close blocks and parameters.
+// - special -30 in chat mode (no special is ever allowed); 7.5 in thinking mode: </think> comes, ending the reasoning,
 //   but never as its first token, so reasoning is non-empty in every seed.
 // - eos_after 1: EOS as soon as the grammar first accepts (the JSON object or a forced calls block closes).
 // - salt 0.
@@ -49,9 +49,8 @@ namespace tg = ttiom::grammar;
 
 namespace {
 
-const std::string model_id = "deepseek-v4.1-flash";
-constexpr int eos_id = ttiom::test::grammar::byte_eos;
-constexpr int dsml_id = 265;
+const std::string model_id = "qwen4-35b-a3b";
+constexpr int tool_call_id = 261;  // <tool_call> in qwen_byte_tokens()
 
 // The seeds 1..20 of the CC rows, and the number of R Requests. The keys are tuned so the rows' "at least one seed"
 // conditions hold over all 20 (fewer seeds fail some: T1 has no >= 2-invoke block within seeds 1-5).
@@ -82,8 +81,9 @@ const json schema_s = json::parse(R"({
 // name → parameters. A: strings only (string="true"); B: integer, number, boolean, enum, array of strings
 // (string="false"); C: a nested object through $ref.
 const std::vector<std::pair<std::string, json>> tools_abc = {
-    {"find_text",
-     json::parse(R"({"type": "object", "properties": {"query": {"type": "string"}, "lang": {"type": "string"}}})")},
+    {"find_text", json::parse(R"({"type": "object", "properties": {
+         "query": {"type": "string", "enum": ["ttiom", "qwen"]},
+         "lang": {"type": "string", "enum": ["en", "zh"]}}})")},
     {"set_level", json::parse(R"({"type": "object", "properties": {
         "count": {"type": "integer"}, "ratio": {"type": "number"}, "on": {"type": "boolean"},
         "mode": {"type": "string", "enum": ["fast", "slow"]},
@@ -121,6 +121,10 @@ Req cc(int seed, bool thinking, int max_tokens, const json& extra) {
         {"seed", seed},
         {"max_tokens", max_tokens},
         {"thinking", {{"type", thinking ? "enabled" : "disabled"}}}};
+    if (!thinking) {
+        b["top_p"] = 1;
+        b["presence_penalty"] = 0;
+    }
     b.merge_patch(extra);
     return {"/v1/chat/completions", b, max_tokens};
 }
@@ -141,7 +145,7 @@ const json json_schema_cc = {
 // ---- The per-output checks ----
 
 const tg::Vocabulary& vocabulary() {
-    static const tg::Vocabulary v(ttiom::test::grammar::byte_tokens(), {eos_id});
+    static const tg::Vocabulary v(ttiom::test::grammar::qwen_byte_tokens(), ttiom::test::grammar::qwen_end_ids);
     return v;
 }
 
@@ -153,8 +157,12 @@ std::optional<std::size_t> grammar_match(const std::string& grammar, const std::
         g = compiled.emplace(grammar, tg::compile(grammar, vocabulary())).first;
     }
     tg::Matcher m(g->second);
+    const auto is_end = [](int id) {
+        return std::find(ttiom::test::grammar::qwen_end_ids.begin(), ttiom::test::grammar::qwen_end_ids.end(), id) !=
+               ttiom::test::grammar::qwen_end_ids.end();
+    };
     for (std::size_t i = 0; i < ids.size(); ++i) {
-        if (ids[i] == eos_id) {
+        if (is_end(ids[i])) {
             return i + 1 == ids.size() && m.accepting() ? std::nullopt : std::optional(i);
         }
         if (!m.accept(ids[i])) {
@@ -165,7 +173,11 @@ std::optional<std::size_t> grammar_match(const std::string& grammar, const std::
 }
 
 const std::set<std::string> request_warnings = {
-    "dsml_malformed", "tool_not_allowed", "extra_tool_call_dropped", "bad_json_parameter", "response_format_invalid"};
+    "tool_call_malformed",
+    "tool_not_allowed",
+    "extra_tool_call_dropped",
+    "bad_json_parameter",
+    "response_format_invalid"};
 
 // The checks every output gets (spec § Per-output checks).
 void check_output(const Out& o) {
@@ -290,7 +302,7 @@ TEST_SUITE("constrained_e2e") {
     TEST_CASE("J3: thinking, json_schema S: reasoning non-empty and unconstrained, content valid") {
         // special 5 (thinking mode). salt 26: as J2 (with salt 0, `score` is never null). eos_after counts the
         // reasoning too, so EOS is on once content starts. Largest completion_tokens 2,529 (of 8,192).
-        const Keys k{.special = 5, .salt = 26};
+        const Keys k{.special = 7.5, .salt = 26};
         std::vector<Req> reqs;
         for (int seed = 1; seed <= n_seeds; ++seed) {
             reqs.push_back(cc(seed, true, 16384, json_schema_cc));
@@ -331,7 +343,7 @@ TEST_SUITE("constrained_e2e") {
     TEST_CASE("T1: tools A, B, C, auto: content, then at most one calls block") {
         // eos_after 20: EOS from token 20 on; it gives 10 seeds with no call, 10 with one, 4 with >= 2 invokes.
         // Largest completion_tokens 1,899 (of 4,096).
-        const Keys k{.eos_after = 20};
+        const Keys k{.markup = 7.5, .eos_after = 60};
         std::vector<Req> reqs;
         for (int seed = 1; seed <= n_seeds; ++seed) {
             reqs.push_back(cc(seed, false, 8192, {{"tools", cc_tools()}}));
@@ -355,7 +367,7 @@ TEST_SUITE("constrained_e2e") {
     TEST_CASE("T2: thinking, tools A, B, C, auto") {
         // special 5 (thinking mode). eos_after 1000: it counts reasoning tokens too, so content gets 1000 minus the
         // reasoning; with less, no seed reaches a calls block. Largest completion_tokens 4,793 (of 8,192).
-        const Keys k{.special = 5, .eos_after = 1000};
+        const Keys k{.markup = 7.5, .special = 6.5, .eos_after = 200};
         std::vector<Req> reqs;
         for (int seed = 1; seed <= n_seeds; ++seed) {
             reqs.push_back(cc(seed, true, 16384, {{"tools", cc_tools()}}));
@@ -405,8 +417,8 @@ TEST_SUITE("constrained_e2e") {
         MESSAGE("T3 a call " << some << "; largest completion_tokens " << largest(outs));
     }
 
-    TEST_CASE("T4: tool_choice none: no calls, no DSML token") {
-        // eos_after 40: as T3, where most seeds call, so a DSML token would show if the grammar let one through.
+    TEST_CASE("T4: tool_choice none: no calls, no <tool_call> token") {
+        // eos_after 40: as T3, where most seeds call, so a <tool_call> token would show if the grammar let one through.
         // Largest completion_tokens 43 (of 4,096).
         const Keys k{.eos_after = 40};
         std::vector<Req> reqs;
@@ -418,7 +430,7 @@ TEST_SUITE("constrained_e2e") {
             check_output(o);
             CHECK(o.calls.empty());
             CHECK(!o.body["choices"][0]["message"].contains("tool_calls"));
-            CHECK(std::find(o.ids.begin(), o.ids.end(), dsml_id) == o.ids.end());
+            CHECK(std::find(o.ids.begin(), o.ids.end(), tool_call_id) == o.ids.end());
         }
         MESSAGE("T4 largest completion_tokens " << largest(outs));
     }
@@ -444,7 +456,7 @@ TEST_SUITE("constrained_e2e") {
     TEST_CASE("T6: thinking, required: a call in every seed") {
         // special 5 (thinking mode). max_tokens 32,768, since the longest output, 7,378 (mostly reasoning), is over
         // half of 16,384. Largest completion_tokens 7,378 (of 16,384).
-        const Keys k{.special = 5};
+        const Keys k{.special = 7.0};
         std::vector<Req> reqs;
         for (int seed = 1; seed <= n_seeds; ++seed) {
             reqs.push_back(cc(seed, true, 32768, {{"tools", cc_tools()}, {"tool_choice", "required"}}));

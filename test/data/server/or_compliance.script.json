@@ -8,39 +8,19 @@
      "special": "</think>"
     },
     "Hello from the fake engine.",
-    "\n\n<",
     {
-     "special": "｜DSML｜"
+     "special": "<tool_call>"
     },
-    " calls>\n",
-    "<",
-    {
-     "special": "｜DSML｜"
-    },
-    " invoke name=\"get_weather\">\n",
-    "<",
-    {
-     "special": "｜DSML｜"
-    },
-    " parameter name=\"location\" string=\"true\">",
+    "\n<function=get_weather>\n",
+    "<parameter=location>\n",
     "San Francisco, CA",
-    "</",
+    "\n</parameter>\n",
+    "</function>\n",
     {
-     "special": "｜DSML｜"
+     "special": "</tool_call>"
     },
-    " parameter>\n",
-    "</",
     {
-     "special": "｜DSML｜"
-    },
-    " invoke>\n",
-    "</",
-    {
-     "special": "｜DSML｜"
-    },
-    " calls>",
-    {
-     "special": "<｜end▁of▁sentence｜>"
+     "special": "<|im_end|>"
     }
    ]
   }

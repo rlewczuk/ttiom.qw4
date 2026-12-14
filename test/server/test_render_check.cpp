@@ -20,7 +20,7 @@
 #include <variant>
 #include <vector>
 
-#include "chat/deepseek/format.hpp"
+#include "chat/qwen4/format.hpp"
 #include "e2e_helpers.hpp"
 #include "fake_scripts.hpp"
 #include "run_fixture.hpp"
@@ -74,13 +74,13 @@ struct Turn {
         chat::Chat c;
         c.mode = chat::Mode::chat;
         c.messages = {msg(chat::Role::user, "Hi")};
-        prompt = chat::deepseek::format().render(c);
+        prompt = chat::qwen4::format().render(c);
         c.messages.push_back(turn);
         c.messages.push_back(msg(chat::Role::user, ""));
-        next = chat::deepseek::format().render(c);
+        next = chat::qwen4::format().render(c);
     }
     srv::RenderCheckFacts facts() const {
-        return {"g-1", "e", 20, 5, next, prompt.history_end, turn, chat::deepseek::format()};
+        return {"g-1", "e", 20, 5, next, prompt.history_end, turn, chat::qwen4::format()};
     }
 };
 
@@ -154,7 +154,7 @@ json weather_tool() {
 }
 json body_of(const std::string& text, bool thinking = false) {
     return {
-        {"model", "deepseek-v4.1-flash"},
+        {"model", "qwen4-35b-a3b"},
         {"messages", {{{"role", "user"}, {"content", text}}}},
         {"thinking", {{"type", thinking ? "enabled" : "disabled"}}}};
 }
@@ -184,7 +184,7 @@ json expected_parts(chat::Chat c, const chat::Message& turn, std::int64_t from) 
     const std::size_t at = c.messages.size();
     c.messages.push_back(turn);
     c.messages.push_back(msg(chat::Role::user, ""));
-    const chat::Rendered r = chat::deepseek::format().render(c);
+    const chat::Rendered r = chat::qwen4::format().render(c);
     const auto& parts = std::get<p::Parts>(r.prompt).parts;
     p::Parts slice;
     slice.parts.assign(parts.begin() + from, parts.begin() + r.message_ends.at(at));
@@ -240,7 +240,7 @@ std::vector<json> engine_in(InProcess& s) {
 TEST_SUITE("render_check") {
     TEST_CASE("log_render_check: a mismatch is one render_mismatch line, its fields in order, under breaks and all") {
         const Turn t;
-        const chat::RenderCause cause = chat::deepseek::format().classify_render(
+        const chat::RenderCause cause = chat::qwen4::format().classify_render(
             chat::read_render_check(mismatch_answer()), t.next, t.prompt.history_end, 20, t.turn);
         json segment{{"kind", cause.segment.kind}};
         if (cause.segment.message >= 0) {
@@ -468,11 +468,13 @@ TEST_SUITE("render_check") {
             const std::int64_t from = gen["cache"]["history_end"];
             chat::Chat request = chat_of(c.text, c.thinking, c.tools);
             if (!c.tools) {
-                CHECK(from == chat::deepseek::format().render(request).history_end);
+                CHECK(from == chat::qwen4::format().render(request).history_end);
             }
             CHECK(check["parts"] == expected_parts(request, turn, from));
-            // The parts end with the turn's EOS.
-            CHECK(check["parts"].back() == json{{"special", "<｜end▁of▁sentence｜>"}});
+            // The parts end with the turn's EOS and trailing newline.
+            REQUIRE(check["parts"].size() >= 2);
+            CHECK(check["parts"][check["parts"].size() - 2] == json{{"special", "<|im_end|>"}});
+            CHECK(check["parts"].back() == "\n");
         }
     }
 
@@ -645,14 +647,14 @@ TEST_SUITE("render_check") {
         chat::Chat request = chat_of("days-turn");
         request.tools = chat::ordered_json::array({chat::ordered_json(tool)});
         request.constrain_calls = true;
-        const std::int64_t sent_from = chat::deepseek::format().render(request).history_end;
+        const std::int64_t sent_from = chat::qwen4::format().render(request).history_end;
         chat::Message turn{chat::Role::assistant};
         turn.tool_calls.push_back(chat::ToolCall{"c1", "get_weather", "", R"({"days": [1,2]})"});
         chat::Chat next = request;
         next.constrain_calls = false;
         next.messages.push_back(turn);
         next.messages.push_back(msg(chat::Role::user, ""));
-        const chat::Rendered rendered = chat::deepseek::format().render(next);
+        const chat::Rendered rendered = chat::qwen4::format().render(next);
         std::int64_t part = -1, start = 0;
         for (const chat::Segment& seg : rendered.segments) {
             if (seg.kind == chat::Segment::Kind::tool_call && start >= sent_from) {
@@ -663,9 +665,8 @@ TEST_SUITE("render_check") {
         }
         REQUIRE(part >= 0);
 
-        const std::string before =
-            "<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"days\" string=\"false\">[1,";
-        const std::string tail = "2]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        const std::string before = "<tool_call>\n<function=get_weather>\n<parameter=days>\n[1,";
+        const std::string tail = "2]\n</parameter>\n</function>\n</tool_call>";
         json answer{
             {"entry", "chat-1"},
             {"result", "mismatch"},
@@ -676,20 +677,7 @@ TEST_SUITE("render_check") {
             {"new", {{"tokens", 61}, {"after", " " + tail}, {"part", part}, {"char_offset", 3}}},
             {"point", nullptr},
             {"point_status", "out_of_reach"}};
-        const json tokens = cat(
-            {open_calls(),
-             json::array(
-                 {"<",
-                  ttiom::test::server::DSML,
-                  " invoke name=\"get_weather\">\n<",
-                  ttiom::test::server::DSML,
-                  " parameter name=\"days\" string=\"false\">[1,2]</",
-                  ttiom::test::server::DSML,
-                  " parameter>\n</",
-                  ttiom::test::server::DSML,
-                  " invoke>\n"}),
-             close_calls(),
-             json::array({EOS})});
+        const json tokens = cat({call("get_weather", "days", "[1,2]"), json::array({EOS})});
         const json rules = json::array(
             {check_rule(answer), {{"when", {{"contains", "days-turn"}}}, {"prompt_tokens", 100}, {"tokens", tokens}}});
         InProcess s({}, engine(rules));
@@ -714,17 +702,18 @@ TEST_SUITE("render_check") {
 // The chain (Epic AC Logs, render side): run() on build/ttiom --fake-backend, whose Prompt Cache, check and dumps are
 // the real ones.
 TEST_SUITE("render_check_e2e") {
-    TEST_CASE("a thinking-mode turn without tools: render_mismatch in the trailer, reasoning_dropped, three files") {
+    TEST_CASE("a thinking-mode turn without tools: render_mismatch in reasoning, three files") {
         ttiom::test::TempDir dir;
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.cache=all"},
-            {"prompt_cache.min_tokens=64",
+            {"fake.model=qwen4",
+             "prompt_cache.min_tokens=64",
              "prompt_cache.host.mib=64",
              "prompt_cache.log.dir=" + dir.path("dumps"),
              "fake.eos_after=8"},
             false);
         wait_healthy(s.port());
-        // The fake model writes no </think>: its whole reply is reasoning, which the next render drops.
+        // The fake model writes no </think>: Qwen4's next render closes and strips the reasoning, mismatching it.
         json b = body_of("Tell me a story about a lighthouse keeper and the sea, in a few sentences please.", true);
         b["max_tokens"] = 8;
         b["seed"] = 7;
@@ -735,9 +724,9 @@ TEST_SUITE("render_check_e2e") {
         const json m = s.logs("render_mismatch").at(0);
         INFO(m);
         CHECK(m["entry"] == "sid:chain-1");
-        CHECK(m["segment"]["kind"] == "trailer");
-        CHECK(m["offset"] == -1);
-        CHECK(m["cause"] == "reasoning_dropped");
+        CHECK(m["segment"]["kind"] == "reasoning");
+        CHECK(m["offset"].is_number_integer());
+        CHECK(m["cause"] == "other");
         REQUIRE(m.contains("files"));
         for (const char* side : {"old", "new", "diff"}) {
             const std::string path = m["files"][side];

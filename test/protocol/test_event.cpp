@@ -74,8 +74,7 @@ const json stats{
 TEST_CASE("every event type round-trips strictly through its stream") {
     const std::vector<std::pair<Event, Stream>> events{
         {TokenEvent{.id = "r1", .token = 7, .text = "Hi", .ms = 0.5}, Stream::out},
-        {TokenEvent{.id = "r1", .token = 1, .text = "<｜end▁of▁sentence｜>", .ms = 101.52, .special = true},
-         Stream::out},
+        {TokenEvent{.id = "r1", .token = 1, .text = "<|im_end|>", .ms = 101.52, .special = true}, Stream::out},
         {ScoreEvent{
              .id = "s1",
              .pos = 3,
@@ -423,7 +422,7 @@ TEST_CASE("the Prompt Cache fields and cache_break round-trip strictly") {
              .sessions = 2,
              .context_length = 4096,
              .prompt_cache = json{{"ns", "0123456789abcdef0123456789abcdef"}, {"device", {{"sessions", 1}}}},
-             .model = "deepseek-v4.1-flash"},
+             .model = "qwen4-35b-a3b"},
          Stream::err},
         {CacheBreakEvent{
              .t = 3.5,
@@ -537,7 +536,7 @@ TEST_CASE("strict against tolerant for the Prompt Cache fields") {
         const std::string head =
             R"({"type":"ready","t":1,"protocol":6,"startup_ms":1,"kv_mib":0,"cache_slots":0,"vocab":259,"sessions":1,"context_length":4096)";
         CHECK(as<ReadyEvent>(head + "}", Mode::strict).model == std::nullopt);
-        CHECK(as<ReadyEvent>(head + R"(,"model":"deepseek-v4.1-flash"})", Mode::strict).model == "deepseek-v4.1-flash");
+        CHECK(as<ReadyEvent>(head + R"(,"model":"qwen4-35b-a3b"})", Mode::strict).model == "qwen4-35b-a3b");
         CHECK(!json::parse(serialize(ReadyEvent{})).contains("model"));
         rejected(R"({"type":"ready","model":7})", "model");
     }

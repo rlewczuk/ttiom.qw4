@@ -35,7 +35,10 @@ struct Engine : InProcess {
     Engine() :
         InProcess(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"prompt_cache.min_tokens=256", "prompt_cache.orphan_ttl=1", "prompt_cache.host.mib=256"},
+            {"fake.model=qwen4",
+             "prompt_cache.min_tokens=256",
+             "prompt_cache.orphan_ttl=1",
+             "prompt_cache.host.mib=256"},
             false) {
         wait_healthy(port());
     }
@@ -88,7 +91,7 @@ json user(const std::string& text) { return {{"role", "user"}, {"content", text}
 json system(const std::string& text) { return {{"role", "system"}, {"content", text}}; }
 json assistant(const std::string& text) { return {{"type", "message"}, {"role", "assistant"}, {"content", text}}; }
 json body(const json& input, const json& cache = nullptr) {
-    json b{{"model", "deepseek-v4.1-flash"}, {"input", input}, {"reasoning", {{"effort", "none"}}}};
+    json b{{"model", "qwen4-35b-a3b"}, {"input", input}, {"reasoning", {{"effort", "none"}}}};
     if (!cache.is_null()) {
         b["ttiom:cache"] = cache;
     }
@@ -194,9 +197,8 @@ TEST_SUITE("cache_api_e2e") {
         next.push_back(assistant(reply(rp)));
         next.push_back(user("Go on."));
         const json r = s.respond(body(next, {{"entry", "p"}}));
-        CHECK(
-            cached(r) >=
-            rp["usage"]["input_tokens"].get<std::int64_t>() + rp["usage"]["output_tokens"].get<std::int64_t>() - 1);
+        // Qwen4's hybrid Prompt Cache restores from the saved Restore Point (at least the whole shared head).
+        CHECK(cached(r) > 2000);
     }
 
     TEST_CASE("Heads and TTL: an identity-less Request leaves e alone; PUT ttl 2h; ttl null is no expiry") {

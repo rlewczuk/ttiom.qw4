@@ -2,8 +2,8 @@
 
 #pragma once
 
-// Fake-engine script pieces shared by the server's tests: the --set of an inline script, and DeepSeek's DSML tool
-// calls as the tokenizer splits them.
+// Fake-engine script pieces shared by the server's tests: the --set of an inline script, and Qwen4's <tool_call>
+// tool calls as the tokenizer splits them.
 
 #include <initializer_list>
 #include <nlohmann/json.hpp>
@@ -17,9 +17,10 @@ using nlohmann::json;
 
 inline std::string script(const json& s) { return "fake.script=" + s.dump(); }
 
-// The tokenizer's split of DeepSeek's DSML: plain `<`/`</`, the flagged ｜DSML｜, the plain tail.
-inline const json DSML = {{"special", "｜DSML｜"}};
-inline const json EOS = {{"special", "<｜end▁of▁sentence｜>"}};
+// Qwen4's flagged tool-call delimiters and EOS token.
+inline const json TOOL_CALL_OPEN = {{"special", "<tool_call>"}};
+inline const json TOOL_CALL_CLOSE = {{"special", "</tool_call>"}};
+inline const json EOS = {{"special", "<|im_end|>"}};
 inline json cat(std::initializer_list<json> parts) {
     json out = json::array();
     for (const json& x : parts) {
@@ -29,26 +30,18 @@ inline json cat(std::initializer_list<json> parts) {
     }
     return out;
 }
-inline json open_calls() { return json::array({"\n\n<", DSML, " calls>\n"}); }
-inline json close_calls() { return json::array({"</", DSML, " calls>"}); }
-// One invoke with string="true" parameters in the given order (a name may repeat).
+inline json open_calls() { return json::array(); }
+inline json close_calls() { return json::array(); }
+// One <tool_call> block with parameters in the given order (a name may repeat).
 inline json call(const std::string& name, const std::vector<std::pair<std::string, std::string>>& params) {
-    json out = json::array({"<", DSML, " invoke name=\"" + name + "\">\n"});
+    json out = json::array({TOOL_CALL_OPEN, "\n<function=" + name + ">\n"});
     for (const auto& [param, value] : params) {
-        for (const json& t :
-             {json("<"),
-              DSML,
-              json(" parameter name=\"" + param + "\" string=\"true\">"),
-              json(value),
-              json("</"),
-              DSML,
-              json(" parameter>\n")}) {
-            out.push_back(t);
-        }
+        out.push_back("<parameter=" + param + ">\n");
+        out.push_back(value);
+        out.push_back("\n</parameter>\n");
     }
-    for (const json& t : {json("</"), DSML, json(" invoke>\n")}) {
-        out.push_back(t);
-    }
+    out.push_back("</function>\n");
+    out.push_back(TOOL_CALL_CLOSE);
     return out;
 }
 inline json call(const std::string& name, const std::string& param, const std::string& value) {

@@ -38,7 +38,7 @@ namespace keys = ttiom::test::server;
 
 namespace {
 
-const std::string model_id = "deepseek-v4.1-flash";
+const std::string model_id = "qwen4-35b-a3b";
 const std::string ire = "invalid_request_error";
 
 json body(const json& input, const json& extra = json::object()) {
@@ -127,19 +127,21 @@ std::vector<json> prompts(InProcess& s) {
     return out;
 }
 
-// The text of the last user turn: the strings after the last <｜User｜> up to the next special.
+// The text of the last user turn: the strings after the last <|im_start|> followed by "user\n", up to the next special.
 std::string last_user_turn(const json& parts) {
-    std::size_t start = parts.size();
+    std::string last;
     for (std::size_t i = 0; i < parts.size(); ++i) {
-        if (parts[i].is_object() && parts[i].value("special", "") == "<｜User｜>") {
-            start = i + 1;
+        if (parts[i].is_object() && parts[i].value("special", "") == "<|im_start|>") {
+            std::string text;
+            for (std::size_t j = i + 1; j < parts.size() && parts[j].is_string(); ++j) {
+                text += parts[j].get<std::string>();
+            }
+            if (text.starts_with("user\n")) {
+                last = text.substr(5);
+            }
         }
     }
-    std::string text;
-    for (std::size_t i = start; i < parts.size() && parts[i].is_string(); ++i) {
-        text += parts[i].get<std::string>();
-    }
-    return text;
+    return last;
 }
 
 std::size_t warnings(InProcess& s, const std::string& code) {
@@ -168,7 +170,7 @@ TEST_SUITE("responses_compact") {
         REQUIRE(sent.size() == 1);
         CAPTURE(sent.back().dump());
         CHECK(last_user_turn(sent.back()).ends_with(std::string(rs::summarization_prompt)));
-        CHECK(sent.back().dump().find("## Tools") == std::string::npos);
+        CHECK(sent.back().dump().find("# Tools") == std::string::npos);
 
         // The compaction item as input[0] of /v1/responses: its summary is a user message of the prompt.
         const json item = json::parse(post(p, body(conversation)).body)["output"][0];
@@ -179,9 +181,15 @@ TEST_SUITE("responses_compact") {
         REQUIRE(after.size() == 3);
         const json& parts = after.back();
         bool seen = false;
-        for (std::size_t i = 0; i + 1 < parts.size(); ++i) {
-            if (parts[i].is_object() && parts[i].value("special", "") == "<｜User｜>" && parts[i + 1].is_string()) {
-                seen = seen || parts[i + 1].get<std::string>().starts_with(expected(summary));
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (parts[i].is_object() && parts[i].value("special", "") == "<|im_start|>") {
+                std::string text;
+                for (std::size_t j = i + 1; j < parts.size() && parts[j].is_string(); ++j) {
+                    text += parts[j].get<std::string>();
+                }
+                if (text.starts_with("user\n" + expected(summary))) {
+                    seen = true;
+                }
             }
         }
         CHECK_MESSAGE(seen, parts.dump());

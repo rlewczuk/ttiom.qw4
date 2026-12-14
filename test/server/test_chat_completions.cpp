@@ -93,7 +93,7 @@ const std::string fn_tool = R"({"type":"function","function":{"name":"f","parame
 
 // ---- e2e helpers ----
 
-const std::string model_id = "deepseek-v4.1-flash";
+const std::string model_id = "qwen4-35b-a3b";
 
 json chat(const std::string& text, const json& extra = json::object()) {
     json b{{"model", model_id}, {"messages", {{{"role", "user"}, {"content", text}}}}};
@@ -848,7 +848,7 @@ TEST_SUITE("chat_completions") {
         check_error(nf, 404, "invalid_request_error", "model_not_found", "model");
 
         InProcess a({"model.id=" + model_id, "auth.keys=[\"k1\"]"}, {});
-        for (const char* path : {"/v1/models", "/v1/models/deepseek-v4.1-flash"}) {
+        for (const char* path : {"/v1/models", "/v1/models/qwen4-35b-a3b"}) {
             CAPTURE(path);
             const auto wrong = roundtrip(
                 a.port(), "GET " + std::string(path) + " HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k2\r\n\r\n");
@@ -865,11 +865,12 @@ TEST_SUITE("chat_completions_e2e") {
         "penalties on build/ttiom --fake-backend: frequency_penalty 2 changes the greedy text; the generate line") {
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"fake.eos_after=-1"},
+            {"fake.model=qwen4", "fake.eos_after=-1"},
             false);
         wait_healthy(s.port());
         json body = chat("hello", chat_mode);
         body["temperature"] = 0;
+        body["presence_penalty"] = 0;
         body["max_tokens"] = 48;
         const auto text = [&](const json& b) {
             const ClientResponse r = post_chat(s.port(), b);
@@ -1307,7 +1308,7 @@ TEST_SUITE("chat_completions_e2e") {
     TEST_CASE("build/ttiom --fake-backend: streaming chat mode, non-streaming thinking, context_length_exceeded") {
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"context_length=256"},
+            {"fake.model=qwen4", "context_length=256"},
             false);
         wait_healthy(s.port());
         {

@@ -28,12 +28,12 @@ target_link_libraries(ttiom_chat_test_support
 
 # ttiom_chat's Model-free tests (003-SERVER/CONSTRAINED-DECODING/GRAMMAR-BUILD, 007-QWEN4-35B/SEAMS/CHAT-FORMAT); each
 # Model's chat tests are in <model>/. They write nothing. ttiom_grammar is linked here only, to compile and match the
-# output grammars, which the JSON Schema cases build through DeepSeek's format (deepseek/grammar_check.cpp).
+# output grammars, which the JSON Schema cases build through Qwen4's format (qwen4/grammar_check.cpp).
 add_executable(test_chat
-        deepseek/cases.cpp
-        deepseek/cases.hpp
-        deepseek/grammar_check.cpp
-        deepseek/grammar_check.hpp
+        qwen4/cases.cpp
+        qwen4/cases.hpp
+        qwen4/grammar_check.cpp
+        qwen4/grammar_check.hpp
         test_client_json.cpp
         test_format.cpp
         test_json_schema_grammar.cpp
@@ -50,6 +50,11 @@ target_link_libraries(test_chat
         ttiom_test_main
         ttiom_chat
         ttiom_grammar
+)
+
+target_compile_definitions(test_chat
+    PRIVATE
+        TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 )
 
 ttiom_add_test(NAME host_chat COMMAND test_chat LABEL host)

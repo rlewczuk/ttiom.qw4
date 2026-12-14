@@ -17,7 +17,7 @@
 //   fake.transcript                         the JSONL transcript file
 //
 // Without a script the fake behaves as `ttiom --fake-backend`: ByteCodec counts (one token per byte, its three
-// special texts one token each in `text`; in `parts` one per special item, ByteCodec's or DeepSeek's), a reply of
+// special texts one token each in `text`; in `parts` one per special item, ByteCodec's or Qwen4's), a reply of
 // fake.eos_after plain tokens (ids 3 + byte of a fixed ASCII text) and the EOS, stop strings with held text, steps
 // numbered as FakeBackend's at sessions 1 (chunk k is step k, token j >= 2 is step chunks + j - 2). A generate's
 // `grammar` does not change the reply, with one exception, which keeps the fake in step with ttiom before and after
@@ -42,7 +42,7 @@
 //   startup.ready          fields overriding the computed ready (sessions, context_length, vocab, kv_mib,
 //                          cache_slots, startup_ms, protocol, prompt_cache, model); admission, L and vocab follow them;
 //                          prompt_cache (an object, written as given) tells the server the Prompt Cache is on;
-//                          model (default "deepseek-v4.1-flash"; null leaves the field out) is the served name
+//                          model (default "qwen4-35b-a3b"; null leaves the field out) is the served name
 //   startup.exit           {"code": 2|3, "after_config": true, "message"}: exit instead of ready, with a fatal; 3
 //                          fails the queued requests first (after ready_ms)
 //   startup.ignore_sigterm SIGTERM and SIGINT are taken and dropped for the whole run, before ready too (false)
@@ -80,7 +80,7 @@
 //                   spaced, the last at prefilled P
 //   tokens          the reply: "text" (a plain token), {"special": "</think>"} (a flagged token), or
 //                   {"text"|"special", "token", "ms"}. An id is the given token, else a special's index in the fake's
-//                   list (ByteCodec's 3, then DeepSeek's), else 1000 + its position. The list ends with stop; an EOS
+//                   list (ByteCodec's 3, then Qwen4's), else 1000 + its position. The list ends with stop; an EOS
 //                   item ends it with stop too, unless ignore_eos (then it is an ordinary flagged token)
 //   token_ms        the delay before each token (default: the first with the last chunk, then fake.step_ms)
 //   final           fields merged (JSON merge patch) into the computed final, which carries the request's id; a
@@ -123,8 +123,8 @@
 //       "rules": [
 //         {"type": "count", "when": {"contains": "big"}, "prompt_tokens": 9000, "delay_ms": 5},
 //         {"when": {"contains": "think"}, "times": 1, "progress": 2, "prefill_ms": 20, "token_ms": 5,
-//          "tokens": [{"special": "<think>"}, "Hm", {"special": "</think>"}, "Yes", {"special":
-//          "<｜end▁of▁sentence｜>"}], "final": {"stats": {"routed_picks": 7}}},
+//          "tokens": [{"special": "<think>"}, "Hm", {"special": "</think>"}, "Yes", {"special": "<|im_end|>"}],
+//          "final": {"stats": {"routed_picks": 7}}},
 //         {"when": {"index": 3}, "error": {"code": "backend_error", "message": "scripted"}},
 //         {"when": {"contains": "crash"}, "actions": [{"at": 2, "raw": {"stream": "stderr", "text": "oops"}},
 //                                                     {"at": 2, "signal": "SIGKILL"}]}
@@ -230,9 +230,9 @@ json boot_script(const json& script, std::int64_t boot);
 // Throws std::invalid_argument "<field>: <reason>".
 Script parse_script(const json& script);
 
-// The fake's special tokens: ByteCodec's three (ids 0-2), then DeepSeek's (ENGINE-JSONL § Prompts).
+// The fake's special tokens: ByteCodec's three (ids 0-2), then Qwen4's (ENGINE-JSONL § Prompts).
 const std::vector<std::string>& specials();
 inline constexpr std::size_t byte_codec_specials = 3;
-inline const std::string eos_text = "<｜end▁of▁sentence｜>";
+inline const std::string eos_text = "<|im_end|>";
 
 }  // namespace ttiom::fake

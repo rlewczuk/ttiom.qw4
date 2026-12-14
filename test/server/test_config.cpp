@@ -322,7 +322,7 @@ TEST_SUITE("config") {
         CHECK_NOTHROW((void)finished(with_tls({"listen.http=127.0.0.1:8443", "listen.https=0.0.0.0:8443"})));
         CHECK(failing_key({"model.aliases=[\"a\",\"a\"]"}) == "model.aliases");
         CHECK(failing_key({"model.id=m", "model.aliases=[\"m\"]"}) == "model.aliases");
-        CHECK_NOTHROW((void)finished({"model.aliases=[\"deepseek-v4.1-flash\"]"}));  // model.id unset
+        CHECK_NOTHROW((void)finished({"model.aliases=[\"qwen4-35b-a3b\"]"}));  // model.id unset
         CHECK_NOTHROW((void)finished({"model.aliases=[\"a\",\"b\"]"}));
         const ConfigError e = failure({"engine.set=[\"a=1\",\"novalue\"]"});
         CHECK(e.key() == "engine.set");

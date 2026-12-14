@@ -15,7 +15,7 @@
 
 set -euo pipefail
 
-server='' fake='' script='' base_url='' api_key=${TTIOM_API_KEY:-} model=deepseek-v4.1-flash
+server='' fake='' script='' base_url='' api_key=${TTIOM_API_KEY:-} model=qwen4-35b-a3b
 work=${TMPDIR:-/tmp}/ttiom-or-suite
 while [ $# -gt 0 ]; do
     case $1 in

@@ -29,7 +29,7 @@ namespace p = ttiom::protocol;
 namespace {
 
 const Engine& ttiom_engine() {
-    static const Engine e{.name = "ttiom", .argv = {TTIOM_BIN, "--fake-backend"}};
+    static const Engine e{.name = "ttiom", .argv = {TTIOM_BIN, "--fake-backend", "--set", "fake.model=qwen4"}};
     return e;
 }
 const Engine& fake_engine() {
@@ -289,14 +289,12 @@ Outcome stop_trimming(const Engine& e) {
 
 Outcome parts_and_special(const Engine& e) {
     Run r(e, {"fake.eos_after=2"});
-    const std::string eos =
-        "<\xEF\xBD\x9C"
-        "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>";
+    const std::string eos = "<|im_end|>";
     if (r.wait(Stream::err, ready, 10, "ready")) {
         r.send(count_of("c1", p::Parts{{std::string("a" + eos + "b")}}));
         r.send(count_of("c2", p::Parts{{std::string("a"), p::Special{eos}, std::string("b")}}));
         r.send(count_of("c3", p::Text{"a" + eos + "b"}));
-        r.send(count_of("c4", p::Parts{{p::Special{"<\xEF\xBD\x9Cnot_a_token\xEF\xBD\x9C>"}}}));
+        r.send(count_of("c4", p::Parts{{p::Special{"<|not_a_token|>"}}}));
         r.send(gen("g", p::Parts{{std::string("hi"), p::Special{eos}, std::string("there")}}));
         (void)r.wait(Stream::out, final_of_id("g"), 10, "g's final");
     }
@@ -574,10 +572,7 @@ void check_generate(const Outcome& o) {
     const auto t1 = tokens_of(o.out, "g1");
     REQUIRE(!t1.empty());
     CHECK(t1.back()->j.value("special", false));
-    CHECK(t1.back()
-              ->j.value("text", "")
-              .ends_with("<\xEF\xBD\x9C"
-                         "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>"));
+    CHECK(t1.back()->j.value("text", "").ends_with("<|im_end|>"));
     CHECK(std::count_if(t1.begin(), t1.end(), [](const Line* l) { return l->j.contains("special"); }) == 1);
     CHECK(reason(f2) == "length");
     CHECK(tokens_of(o.out, "g2").size() == 4);

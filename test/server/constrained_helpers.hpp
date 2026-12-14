@@ -142,7 +142,7 @@ struct Keys {
     double special = -30;
     int eos_after = 1;
     int salt = 0;
-    std::string model;  // fake.model; "": the fake's default, DeepSeek
+    std::string model = "qwen4";  // fake.model; passed explicitly until DEEPSEEK-MODEL switches the default
     std::vector<std::string> sets() const {
         std::vector<std::string> s{
             "fake.markup_logit=" + json(markup).dump(),

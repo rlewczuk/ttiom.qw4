@@ -26,7 +26,7 @@ using ttiom::test::server::wait_healthy;
 
 namespace {
 
-const std::string served = "deepseek-v4.1-flash";
+const std::string served = "qwen4-35b-a3b";
 
 std::vector<std::string> listed(const ClientResponse& r) {
     std::vector<std::string> ids;
@@ -64,7 +64,7 @@ TEST_SUITE("model_identity_e2e") {
     TEST_CASE("build/ttiom --fake-backend, model.id unset: /v1/models lists ready.model; a chat under it is 200") {
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), R"(model.aliases=["short"])"},
-            {},
+            {"fake.model=qwen4"},
             false);
         wait_healthy(s.port());
         const ClientResponse list = roundtrip(s.port(), request("GET", "/v1/models", ""));
@@ -120,19 +120,19 @@ TEST_SUITE("model_identity_e2e") {
     }
 
     TEST_CASE("a second ready naming another Model ends the server: engine_unknown_model naming both, exit 1") {
-        // Boot 0 serves deepseek-v4.1-flash and exits at its first Request's admission; boot 1 names another Model
+        // Boot 0 serves qwen4-35b-a3b and exits at its first Request's admission; boot 1 names another Model
         // (with a format or not, the server refuses the change).
         const ttiom::test::TempDir dir;
         const json boots = {
             {"boots",
              {{{"rules", {{{"actions", {{{"at", "admission"}, {"exit", {{"code", 3}}}}}}}}}},
-              {{"startup", {{"ready", {{"model", "deepseek-other"}}}}}}}}};
+              {{"startup", {{"ready", {{"model", "other-model"}}}}}}}}};
         InProcess s({}, {script(boots), "fake.boot_file=" + dir.path("boot")});
         wait_healthy(s.port());
         const ClientResponse r = roundtrip(s.port(), chat(served));
         CAPTURE(r.raw);
         CHECK(r.status == 503);  // the engine ended under it, then for good
-        check_unknown_model(s, {"deepseek-other", served});
+        check_unknown_model(s, {"other-model", served});
     }
 
     TEST_CASE("a Chat Completions Request sent before a delayed ready is answered after it") {

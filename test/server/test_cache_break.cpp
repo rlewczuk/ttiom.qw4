@@ -17,7 +17,7 @@
 #include <variant>
 #include <vector>
 
-#include "chat/deepseek/format.hpp"
+#include "chat/qwen4/format.hpp"
 #include "e2e_helpers.hpp"
 #include "fake_scripts.hpp"
 #include "run_fixture.hpp"
@@ -121,7 +121,7 @@ struct Rec {
     srv::Log log{os, srv::Level::info};
     srv::CacheRecord record;
     explicit Rec(srv::LogCache mode, bool log_text = false, std::optional<std::string> entry = "chat-1") :
-        record(log, mode, log_text, chat::deepseek::format(), nullptr, std::move(entry)) {}
+        record(log, mode, log_text, chat::qwen4::format(), nullptr, std::move(entry)) {}
     void feed() {
         record.observe(tool_result_break());
         record.observe(admission());
@@ -133,7 +133,7 @@ const std::string chat_path = "/v1/chat/completions";
 
 json chat_body(const std::string& text) {
     return {
-        {"model", "deepseek-v4.1-flash"},
+        {"model", "qwen4-35b-a3b"},
         {"messages", {{{"role", "user"}, {"content", text}}}},
         {"thinking", {{"type", "disabled"}}}};
 }
@@ -285,7 +285,7 @@ TEST_SUITE("cache_break") {
     TEST_CASE("CacheRecord: both lines are written at log.level warning") {
         std::ostringstream os;
         srv::Log log(os, srv::Level::warning);
-        srv::CacheRecord record(log, srv::LogCache::all, false, chat::deepseek::format(), nullptr, std::nullopt);
+        srv::CacheRecord record(log, srv::LogCache::all, false, chat::qwen4::format(), nullptr, std::nullopt);
         record.observe(tool_result_break());
         record.observe(admission());
         record.observe(final_of());
@@ -472,10 +472,8 @@ TEST_SUITE("cache_break") {
         }
         REQUIRE(at);
         const chat::Segment& seg = render->segments[*at];
-        const std::string before =
-            "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter "
-            "name=\"days\" string=\"false\">[1,";
-        const std::string tail = "2]</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        const std::string before = "</think><tool_call>\n<function=get_weather>\n<parameter=days>\n[1,";
+        const std::string tail = "2]\n</parameter>\n</function>\n</tool_call>";
         const json brk{
             {"kind", "break"},
             {"reference", "e"},

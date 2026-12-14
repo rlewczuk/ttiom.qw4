@@ -4,16 +4,13 @@
 // generate() and count() through a real Supervisor and Scheduler on the fake engine with a recording Sink. What the
 // engine got comes from the fake's transcript; warnings from the captured Log.
 
-#include "chat/deepseek/format.hpp"
+#include "chat/qwen4/format.hpp"
 #include "server/generation.hpp"
 
 #include <doctest/doctest.h>
-#include <openssl/evp.h>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -22,6 +19,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -43,12 +41,13 @@ using ttiom::test::TempDir;
 using ttiom::test::server::call;
 using ttiom::test::server::cat;
 using ttiom::test::server::close_calls;
-using ttiom::test::server::DSML;
 using ttiom::test::server::EOS;
 using ttiom::test::server::LockedBuf;
 using ttiom::test::server::open_calls;
 using ttiom::test::server::script;
 using ttiom::test::server::slack;
+using ttiom::test::server::TOOL_CALL_CLOSE;
+using ttiom::test::server::TOOL_CALL_OPEN;
 namespace p = ttiom::protocol;
 namespace srv = ttiom::server;
 namespace gen = ttiom::server::generation;
@@ -59,7 +58,7 @@ srv::Config config(const std::vector<std::string>& sets = {}) {
     srv::ConfigOptions o;
     o.server_dir = "/opt/ttiom-test/bin";
     srv::Config c(o);
-    c.apply_set("model.id=deepseek-v4.1-flash");  // no engine, so no ready.model
+    c.apply_set("model.id=qwen4-35b-a3b");  // no engine, so no ready.model
     for (const auto& s : sets) {
         c.apply_set(s);
     }
@@ -97,9 +96,9 @@ srv::SchedulerOptions with_names(srv::SchedulerOptions o, const srv::Config& c) 
     return o;
 }
 
-// DeepSeek's format under other sampling defaults, for the fill.
+// Qwen4's format under other sampling defaults, for the fill.
 struct TestFormat final : ttiom::chat::ChatFormat {
-    const ttiom::chat::ChatFormat& base = ttiom::chat::deepseek::format();
+    const ttiom::chat::ChatFormat& base = ttiom::chat::qwen4::format();
     ttiom::chat::Rendered render(const ttiom::chat::Chat& c) const override { return base.render(c); }
     std::string output_grammar(const ttiom::chat::OutputConstraint& c) const override { return base.output_grammar(c); }
     std::unique_ptr<ttiom::chat::OutputParser> parser(ttiom::chat::ParserOptions o) const override {
@@ -144,7 +143,7 @@ struct Unit {
     srv::Scheduler sched;
     gen::Generation g;
 
-    gen::Prepared ok(const gen::Request& r, const ttiom::chat::ChatFormat& f = ttiom::chat::deepseek::format()) const {
+    gen::Prepared ok(const gen::Request& r, const ttiom::chat::ChatFormat& f = ttiom::chat::qwen4::format()) const {
         auto x = g.prepare(r, f);
         if (const auto* e = std::get_if<gen::ApiError>(&x)) {
             FAIL("prepare failed: " << e->code << " " << e->param.value_or("") << ": " << e->message);
@@ -152,34 +151,22 @@ struct Unit {
         return std::get<gen::Prepared>(std::move(x));
     }
     gen::ApiError error(const gen::Request& r) const {
-        auto x = g.prepare(r, ttiom::chat::deepseek::format());
+        auto x = g.prepare(r, ttiom::chat::qwen4::format());
         REQUIRE(std::holds_alternative<gen::ApiError>(x));
         return std::get<gen::ApiError>(x);
     }
 };
 
-std::string sha256_hex(const std::string& s) {
-    std::array<unsigned char, 32> md{};
-    unsigned int n = 0;
-    REQUIRE(EVP_Digest(s.data(), s.size(), md.data(), &n, EVP_sha256(), nullptr) == 1);
-    std::string hex;
-    for (unsigned int i = 0; i < n; ++i) {
-        std::array<char, 3> b{};
-        std::snprintf(b.data(), b.size(), "%02x", md[i]);
-        hex += b.data();
-    }
-    return hex;
-}
-
 std::string prompt_text(const gen::Prepared& pr) { return p::joined(std::get<p::Parts>(pr.generate.prompt)); }
-std::optional<int> effort_line(const gen::Prepared& pr) {
+std::optional<std::string> effort_line(const gen::Prepared& pr) {
     const std::string t = prompt_text(pr);
-    const std::string marker = "Reasoning Effort: ";
+    const std::string marker = "Reasoning effort is set to ";
     const auto at = t.find(marker);
     if (at == std::string::npos) {
         return std::nullopt;
     }
-    return std::stoi(t.substr(at + marker.size()));
+    const auto end = t.find('.', at + marker.size());
+    return t.substr(at + marker.size(), end == std::string::npos ? end : end - (at + marker.size()));
 }
 
 void check_body(
@@ -445,12 +432,12 @@ TEST_SUITE("generation") {
     // ---- prepare: model and validation ----
 
     TEST_CASE("model: absent, model.id and an alias pass; another name is 404") {
-        const Unit u({"model.aliases=[\"ds\"]"});
+        const Unit u({"model.aliases=[\"qw4\"]"});
         gen::Request r = req();
         u.ok(r);
-        r.model = "deepseek-v4.1-flash";
+        r.model = "qwen4-35b-a3b";
         u.ok(r);
-        r.model = "ds";
+        r.model = "qw4";
         u.ok(r);
         r.model = "gpt-4o";
         check_body(
@@ -549,18 +536,18 @@ TEST_SUITE("generation") {
         struct Row {
             const char* name;
             bool thinking;
-            std::optional<int> effort;
+            const char* effort;
             std::int64_t max_tokens;
         };
         for (const Row& row : {
-                 Row{"none", false, std::nullopt, 8192},
-                 Row{"minimal", true, 50, 65536},
-                 Row{"low", true, 50, 65536},
-                 Row{"medium", true, 75, 65536},
-                 Row{"high", true, 75, 65536},
-                 Row{"xhigh", true, 75, 65536},
-                 Row{"max", true, 100, 131072},
-                 Row{"ultra", true, 100, 131072},
+                 Row{"none", false, "off", 8192},
+                 Row{"minimal", true, "off", 65536},
+                 Row{"low", true, "low", 65536},
+                 Row{"medium", true, "high", 65536},
+                 Row{"high", true, "xhigh", 65536},
+                 Row{"xhigh", true, "xhigh", 65536},
+                 Row{"max", true, "xhigh", 131072},
+                 Row{"ultra", true, "xhigh", 131072},
              }) {
             CAPTURE(row.name);
             gen::Request r = req();
@@ -571,8 +558,8 @@ TEST_SUITE("generation") {
             CHECK(effort_line(pr) == row.effort);
             CHECK(pr.generate.max_tokens == row.max_tokens);
             CHECK(
-                pr.start.kind ==
-                (row.thinking ? ttiom::chat::Start::Kind::reasoning : ttiom::chat::Start::Kind::content));
+                pr.start.kind == (std::string_view(row.effort) == "off" ? ttiom::chat::Start::Kind::content
+                                                                        : ttiom::chat::Start::Kind::reasoning));
         }
         CHECK(!gen::parse_effort("huge"));
     }
@@ -581,29 +568,29 @@ TEST_SUITE("generation") {
         const Unit u;
         gen::Request r = req();
         r.thinking = true;
-        CHECK(effort_line(u.ok(r)) == 75);  // defaults.effort high
+        CHECK(effort_line(u.ok(r)) == "xhigh");  // defaults.effort high
         r.effort = gen::Effort::none;
-        CHECK(effort_line(u.ok(r)) == 75);
+        CHECK(effort_line(u.ok(r)) == "xhigh");
         r.effort = gen::Effort::max;
-        CHECK(effort_line(u.ok(r)) == 100);
+        CHECK(effort_line(u.ok(r)) == "xhigh");
         CHECK(u.ok(r).generate.max_tokens == 131072);
         r.thinking = false;
         CHECK(!u.ok(r).thinking);
-        CHECK(!effort_line(u.ok(r)));
+        CHECK(effort_line(u.ok(r)) == "off");
         CHECK(u.ok(r).generate.max_tokens == 8192);
         r.effort = gen::Effort::low;
-        CHECK(!effort_line(u.ok(r)));
+        CHECK(effort_line(u.ok(r)) == "off");
 
         const gen::Request plain = req();
         CHECK(u.ok(plain).thinking);
-        CHECK(effort_line(u.ok(plain)) == 75);
+        CHECK(effort_line(u.ok(plain)) == "xhigh");
         CHECK(u.ok(plain).generate.max_tokens == 65536);
         const Unit chat({"defaults.thinking=false"});
         CHECK(!chat.ok(plain).thinking);
-        CHECK(!effort_line(chat.ok(plain)));
+        CHECK(effort_line(chat.ok(plain)) == "off");
         CHECK(chat.ok(plain).generate.max_tokens == 8192);
         const Unit low({"defaults.effort=low"});
-        CHECK(effort_line(low.ok(plain)) == 50);
+        CHECK(effort_line(low.ok(plain)) == "low");
     }
 
     TEST_CASE("sampling") {
@@ -616,11 +603,11 @@ TEST_SUITE("generation") {
             const auto g = u.ok(r).generate;
             CHECK(g.temperature == 0.3);
             CHECK(g.top_p == 0.5);
-            CHECK(!g.top_k);
+            CHECK(g.top_k == 20);
             r.temperature.reset();
             r.top_p.reset();
-            CHECK(u.ok(r).generate.temperature == 1.0);
-            CHECK(u.ok(r).generate.top_p == 1.0);
+            CHECK(u.ok(r).generate.temperature == 0.7);
+            CHECK(u.ok(r).generate.top_p == 0.8);
         }
         SUBCASE("thinking mode with sampling.thinking_overrides: the defaults") {
             const Unit u({"defaults.temperature=0.6"});
@@ -673,7 +660,11 @@ TEST_SUITE("generation") {
                 r.thinking = thinking;
                 r.presence_penalty.reset();
                 r.frequency_penalty.reset();
-                CHECK(!u.ok(r).generate.presence_penalty);
+                if (thinking) {
+                    CHECK(!u.ok(r).generate.presence_penalty);
+                } else {
+                    CHECK(u.ok(r).generate.presence_penalty == 1.5);
+                }
                 CHECK(!u.ok(r).generate.frequency_penalty);
                 r.presence_penalty = 0;
                 r.frequency_penalty = 0;
@@ -766,25 +757,26 @@ TEST_SUITE("generation") {
             CHECK(g.temperature == 0.6);
             CHECK(g.top_k == 30);
         }
-        SUBCASE("DeepSeek's format: no top_k in either mode") {
+        SUBCASE("Qwen4's format: top_k 20 in both modes") {
             const Unit u;
             for (const bool thinking : {false, true}) {
                 CAPTURE(thinking);
                 r.thinking = thinking;
-                CHECK(!u.ok(r).generate.top_k);
+                CHECK(u.ok(r).generate.top_k == 20);
             }
         }
     }
 
-    TEST_CASE("DeepSeek's format defaults are the six keys' built-in values") {
-        const Unit u;
-        const ttiom::chat::FormatDefaults& d = ttiom::chat::deepseek::format().defaults();
-        CHECK(u.cfg.get_number("defaults.temperature") == d.chat.temperature);
-        CHECK(u.cfg.get_number("defaults.top_p") == d.chat.top_p);
-        CHECK(u.cfg.get_number("defaults.presence_penalty.chat") == d.chat.presence_penalty);
-        CHECK(u.cfg.get_number("sampling.thinking.temperature") == d.thinking.temperature);
-        CHECK(u.cfg.get_number("sampling.thinking.min_top_p") == d.thinking.top_p);
-        CHECK(u.cfg.get_number("defaults.presence_penalty.thinking") == d.thinking.presence_penalty);
+    TEST_CASE("Qwen4's format defaults") {
+        const ttiom::chat::FormatDefaults& d = ttiom::chat::qwen4::format().defaults();
+        CHECK(d.chat.temperature == 0.7);
+        CHECK(d.chat.top_p == 0.8);
+        CHECK(d.chat.top_k == 20);
+        CHECK(d.chat.presence_penalty == 1.5);
+        CHECK(d.thinking.temperature == 1.0);
+        CHECK(d.thinking.top_p == 0.95);
+        CHECK(d.thinking.top_k == 20);
+        CHECK(d.thinking.presence_penalty == 0.0);
     }
 
     TEST_CASE("stop and seed are passed") {
@@ -815,9 +807,11 @@ TEST_SUITE("generation") {
             r.tool_choice.kind = gen::ToolChoice::Kind::none;
             auto pr = u.ok(r);
             CHECK(pr.allowed == std::set<std::string>{});
-            CHECK(prompt_text(pr).find("Do not call any tools") == std::string::npos);
+            REQUIRE(pr.constraint);
+            CHECK(pr.constraint->calls == ttiom::chat::OutputConstraint::Calls::none);
             pr = Unit({"constraints.tool_calls=false"}).ok(r);
-            CHECK(prompt_text(pr).find("Do not call any tools") != std::string::npos);
+            CHECK(pr.allowed == std::set<std::string>{});
+            CHECK(!pr.constraint);
         }
         SUBCASE("required: thinking kept under the constraint, chat mode with the opener without it") {
             r.tool_choice.kind = gen::ToolChoice::Kind::required;
@@ -825,20 +819,20 @@ TEST_SUITE("generation") {
             auto pr = u.ok(r);
             CHECK(pr.thinking);
             CHECK(pr.effort == gen::Effort::high);
-            CHECK(effort_line(pr) == 75);
+            CHECK(effort_line(pr) == "xhigh");
             CHECK(pr.generate.max_tokens == 65536);
             CHECK(!pr.allowed);
             CHECK(pr.start.kind == ttiom::chat::Start::Kind::reasoning);
-            CHECK(prompt_text(pr).ends_with("<｜Assistant｜><think>"));
+            CHECK(prompt_text(pr).ends_with("<|im_start|>assistant\n<think>"));
             CHECK(u.buf.text().find("forced_chat_mode") == std::string::npos);
 
             Unit off({"constraints.tool_calls=false"});
             pr = off.ok(r);
             CHECK(!pr.thinking);
-            CHECK(!effort_line(pr));
+            CHECK(effort_line(pr) == "off");
             CHECK(pr.generate.max_tokens == 8192);
             CHECK(pr.start.kind == ttiom::chat::Start::Kind::calls);
-            CHECK(prompt_text(pr).ends_with("</think>\n\n<｜DSML｜ calls>\n"));
+            CHECK(prompt_text(pr).ends_with("</think><tool_call>\n"));
             CHECK(off.buf.text().find("forced_chat_mode") != std::string::npos);
         }
         SUBCASE("named") {
@@ -852,7 +846,7 @@ TEST_SUITE("generation") {
             CHECK(!pr.thinking);
             CHECK(pr.start.kind == ttiom::chat::Start::Kind::invoke);
             CHECK(pr.start.tool == "g");
-            CHECK(prompt_text(pr).ends_with("<｜DSML｜ invoke name=\"g\">\n"));
+            CHECK(prompt_text(pr).ends_with("<tool_call>\n<function=g>\n"));
         }
         SUBCASE("allowed_tools, auto and required") {
             r.tool_choice.kind = gen::ToolChoice::Kind::allowed;
@@ -873,12 +867,12 @@ TEST_SUITE("generation") {
             r.tool_choice.kind = gen::ToolChoice::Kind::allowed;
             r.tool_choice.allowed = {"g"};
             const std::string text = prompt_text(u.ok(r));
-            CHECK(text.find(R"({"name": "g", "description": "Tool g")") != std::string::npos);
+            CHECK(text.find(R"("name": "g", "description": "Tool g")") != std::string::npos);
             CHECK(text.find(R"("name": "f")") == std::string::npos);
             CHECK(text.find("Tool f") == std::string::npos);
 
             r.tool_choice.allowed = {};
-            CHECK(prompt_text(u.ok(r)).find("## Tools") == std::string::npos);
+            CHECK(prompt_text(u.ok(r)).find("# Tools") == std::string::npos);
             r.tool_choice.allowed_required = true;
             check_invalid(u.error(r), "tool_choice");  // required with nothing to call
         }
@@ -910,24 +904,22 @@ TEST_SUITE("generation") {
         CHECK(names(u.ok(req())).empty());
     }
 
-    TEST_CASE("a trailing assistant message: open with prefix, else closed with a new assistant turn") {
+    TEST_CASE("a trailing assistant message: closed with a new assistant turn; prefix is rejected by Qwen4") {
         const Unit u;
         gen::Request r = req("Q");
         r.messages.push_back(msg(gen::Role::assistant, "The answer is"));
         SUBCASE("thinking") {
             const auto closed = u.ok(r);
-            CHECK(prompt_text(closed).ends_with("The answer is<｜end▁of▁sentence｜><｜Assistant｜><think>"));
+            CHECK(prompt_text(closed).ends_with("The answer is<|im_end|>\n<|im_start|>assistant\n<think>"));
             CHECK(closed.start.kind == ttiom::chat::Start::Kind::reasoning);
             r.messages.back().prefix = true;
-            const auto open = u.ok(r);
-            CHECK(prompt_text(open).ends_with("</think>The answer is"));
-            CHECK(open.start.kind == ttiom::chat::Start::Kind::content);
+            check_invalid(u.error(r), "messages[1].prefix");
         }
         SUBCASE("chat") {
             r.thinking = false;
-            CHECK(prompt_text(u.ok(r)).ends_with("The answer is<｜end▁of▁sentence｜><｜Assistant｜></think>"));
+            CHECK(prompt_text(u.ok(r)).ends_with("The answer is<|im_end|>\n<|im_start|>assistant\n<think></think>"));
             r.messages.back().prefix = true;
-            CHECK(prompt_text(u.ok(r)).ends_with("<｜Assistant｜></think>The answer is"));
+            check_invalid(u.error(r), "messages[1].prefix");
         }
     }
 
@@ -944,7 +936,8 @@ TEST_SUITE("generation") {
         r.response_format.schema = ordered_json::parse(R"({"type": "object", "required": ["z", "a"]})");
         const auto pr = u.ok(r);
         CHECK(pr.json_output);
-        CHECK(prompt_text(pr).find(R"({"type": "object", "required": ["z", "a"]})") != std::string::npos);
+        REQUIRE(pr.constraint);
+        CHECK(pr.constraint->json == r.response_format.schema);
     }
 
     TEST_CASE("constraint selection") {
@@ -982,7 +975,7 @@ TEST_SUITE("generation") {
             }
             CHECK(got.first_tool == want.first_tool);
             CHECK(got.single_invoke == want.single_invoke);
-            CHECK(pr.generate.grammar == ttiom::chat::deepseek::format().output_grammar(want));
+            CHECK(pr.generate.grammar == ttiom::chat::qwen4::format().output_grammar(want));
         };
 
         SUBCASE("no tools, no format: no grammar, thinking and chat") {
@@ -1041,14 +1034,12 @@ TEST_SUITE("generation") {
             const Unit json_off({"constraints.response_format=false"});
             expect(json_off, r, K{.reasoning = true});
         }
-        SUBCASE("a trailing assistant message: none when open, normal selection when closed") {
+        SUBCASE("a trailing assistant message: normal selection when closed, prefix rejected by Qwen4") {
             gen::Request r = with_tools(gen::ToolChoice::Kind::required);
             r.messages.push_back(msg(gen::Role::assistant, "The answer is"));
             expect(u, r, K{.reasoning = true, .calls = Calls::required, .tools = {f, g}});
             r.messages.back().prefix = true;
-            r.tool_choice.kind = gen::ToolChoice::Kind::auto_;
-            r.response_format.kind = gen::ResponseFormat::Kind::json_object;
-            none(u, r);
+            check_invalid(u.error(r), "messages[1].prefix");
         }
     }
 
@@ -1087,7 +1078,6 @@ TEST_SUITE("generation") {
         cases.back().response_format.kind = gen::ResponseFormat::Kind::json_object;
         cases.push_back(req("Q"));
         cases.back().messages.push_back(msg(gen::Role::assistant, "The answer is"));
-        cases.back().messages.back().prefix = true;
 
         std::string lines;
         for (std::size_t i = 0; i < cases.size(); ++i) {
@@ -1145,8 +1135,8 @@ TEST_SUITE("generation") {
         c::Message ct{c::Role::tool, {c::Block{c::Block::Kind::text, "done"}}};
         ct.tool_call_id = "call_1";
         chat.messages.push_back(ct);
-        CHECK(pr.generate.prompt == c::deepseek::format().render(chat).prompt);
-        CHECK(prompt_text(pr).find("<｜System｜>") != std::string::npos);
+        CHECK(pr.generate.prompt == c::qwen4::format().render(chat).prompt);
+        CHECK(prompt_text(pr).find("<|im_start|>system\nBe brief.") != std::string::npos);
         // The description once, on the function; the input parameter has none.
         const std::string text = prompt_text(pr);
         const auto first = text.find("Tool patch");
@@ -1155,7 +1145,7 @@ TEST_SUITE("generation") {
         CHECK(text.find(R"("properties": {"input": {"type": "string"}})") != std::string::npos);
     }
 
-    TEST_CASE("Codex's apply_patch custom tool renders DeepSeek's fixed definition") {
+    TEST_CASE("custom tools pass through unchanged under Qwen4") {
         const Unit u;
         gen::Request r = req();
         r.tools = {tool("apply_patch", true), tool("other", true)};
@@ -1166,25 +1156,14 @@ TEST_SUITE("generation") {
             const auto pr = u.ok(r);
             CHECK(pr.custom_tools == std::set<std::string>{"apply_patch", "other"});
             const std::string text = prompt_text(pr);
-            CHECK(text.find("The client's own description.") == std::string::npos);
-            const auto at = text.find(R"({"name": "apply_patch")");
-            REQUIRE(at != std::string::npos);
-            const ordered_json f = ordered_json::parse(text.substr(at, text.find('\n', at) - at));
-            const std::string d = f.at("description");
-            CHECK(d.starts_with("Use the `apply_patch` tool to edit files.\n"));
-            CHECK(d.ends_with("NEVER ABSOLUTE.\n"));
-            CHECK(d.size() == 2904);
-            // deepseek-recipe 935817c's text, decoded from its Rust source (research/recipe-rendering.md).
-            CHECK(sha256_hex(d) == "61ba80c17ce57a268eb51183c72d8edd5b71cfacacaf10e2bc6196e0cf1a842c");
             CHECK(
-                f.at("parameters").dump() ==
-                R"({"type":"object","additionalProperties":false,"properties":{"input":{"type":"string",)"
-                R"("description":"The entire contents of the apply_patch command (the *** Begin Patch ... *** End )"
-                R"(Patch envelope)."}},"required":["input"]})");
-            // Another custom tool keeps the generic form.
+                text.find(
+                    R"("name": "apply_patch", "description": "The client's own description.", "parameters": )"
+                    R"({"type": "object", "properties": {"input": {"type": "string"}}, "required": ["input"]})") !=
+                std::string::npos);
             CHECK(
-                text.find(R"({"name": "other", "description": "Tool other", "parameters": {"type": "object", )"
-                          R"("properties": {"input": {"type": "string"}}, "required": ["input"]}})") !=
+                text.find(R"("name": "other", "description": "Tool other", "parameters": {"type": "object", )"
+                          R"("properties": {"input": {"type": "string"}}, "required": ["input"]})") !=
                 std::string::npos);
         }
     }
@@ -1484,7 +1463,7 @@ TEST_SUITE("generation") {
         RecordingSink s;
         b.g().generate(r, s, nullptr, nullptr);
         CHECK(s.starts.empty());
-        CHECK(s.joined('C').find("invoke name=\"f\"") != std::string::npos);
+        CHECK(s.joined('C').find("<function=f>") != std::string::npos);
         CHECK(s.finished == gen::Finish::stop);
         CHECK(b.warnings("tool_not_allowed").size() == 1);
         const auto prompt = b.sent("generate").at(0)["parts"].dump();
@@ -1503,16 +1482,17 @@ TEST_SUITE("generation") {
         CHECK(s.starts[0].custom);
     }
 
-    TEST_CASE("generate: malformed DSML after a started call → an incomplete call, then its raw text") {
-        // An invoke closed by </calls> without </invoke>: a close that does not match.
+    TEST_CASE("generate: malformed tool call after a started call → an incomplete call") {
+        // A block closed by </tool_call> without </function>\n: malformed after the parameter closed.
         const auto broken = [](const std::string& name, const std::string& param, const std::string& value) {
-            return cat(
-                {open_calls(),
-                 json::array({"<", DSML, " invoke name=\"" + name + "\">\n"}),
-                 json::array({"<", DSML, " parameter name=\"" + param + "\" string=\"true\">", value}),
-                 json::array({"</", DSML, " parameter>\n"}),
-                 close_calls(),
-                 json{EOS}});
+            return json::array(
+                {TOOL_CALL_OPEN,
+                 "\n<function=" + name + ">\n",
+                 "<parameter=" + param + ">\n",
+                 value,
+                 "\n</parameter>\n",
+                 TOOL_CALL_CLOSE,
+                 EOS});
         };
         Bench b({script(
             {{"rules",
@@ -1524,7 +1504,7 @@ TEST_SUITE("generation") {
         RecordingSink s;
         b.g().generate(r, s, nullptr, nullptr);
         const auto outs = s.outputs();
-        REQUIRE(outs.size() >= 4);
+        REQUIRE(outs.size() >= 3);
         CHECK(outs.front() == "S0:f");
         std::string args;
         std::size_t i = 1;
@@ -1532,10 +1512,8 @@ TEST_SUITE("generation") {
             args += outs[i].substr(3);
         }
         CHECK(args == "{\"k\": \"v1\"");
-        REQUIRE(i + 1 < outs.size());
+        REQUIRE(i < outs.size());
         CHECK(outs[i] == "I0:");
-        CHECK(outs[i + 1].starts_with("C:"));
-        CHECK(s.joined('C').find("invoke name=\"f\"") != std::string::npos);
         CHECK(outs.back() == "F:stop");
         for (const auto& c : outs) {
             CHECK(!c.starts_with("D"));
@@ -1549,7 +1527,6 @@ TEST_SUITE("generation") {
         REQUIRE(couts.size() >= 3);
         CHECK(couts[0] == "S0:patch:custom");
         CHECK(couts[1] == "I0:*** raw\nedit ***");
-        CHECK(couts[2].starts_with("C:"));
         CHECK(couts.back() == "F:stop");
     }
 
@@ -1558,7 +1535,7 @@ TEST_SUITE("generation") {
         Bench b({script({{"rules", {{{"when", {{"contains", "cut"}}}, {"tokens", tokens}}}}})});
         gen::Request r = chat_req("cut short");
         r.tools = {tool("f")};
-        r.max_tokens = 8;  // inside the parameter's value
+        r.max_tokens = 4;  // inside the parameter's value
         RecordingSink s;
         b.g().generate(r, s, nullptr, nullptr);
         REQUIRE(s.starts.size() == 1);
@@ -1567,7 +1544,7 @@ TEST_SUITE("generation") {
             CHECK(!c.starts_with("D"));
         }
         CHECK(std::count(s.calls.begin(), s.calls.end(), "I0:") == 1);
-        CHECK(s.usage.completion == 8);
+        CHECK(s.usage.completion == 4);
     }
 
     TEST_CASE("generate: response_format json_object") {

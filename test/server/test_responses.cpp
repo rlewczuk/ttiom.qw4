@@ -37,7 +37,6 @@ using ttiom::test::server::check_abort;
 using ttiom::test::server::check_error;
 using ttiom::test::server::ClientResponse;
 using ttiom::test::server::close_calls;
-using ttiom::test::server::DSML;
 using ttiom::test::server::EOS;
 using ttiom::test::server::InProcess;
 using ttiom::test::server::Keys;
@@ -50,6 +49,8 @@ using ttiom::test::server::script;
 using ttiom::test::server::send_and_close;
 using ttiom::test::server::slack;
 using ttiom::test::server::TestClient;
+using ttiom::test::server::TOOL_CALL_CLOSE;
+using ttiom::test::server::TOOL_CALL_OPEN;
 using ttiom::test::server::wait_healthy;
 namespace gen = ttiom::server::generation;
 namespace rs = ttiom::server::responses;
@@ -800,11 +801,11 @@ TEST_SUITE("responses") {
     }
 
     TEST_CASE("render: defaults and echoes of the response object") {
-        const json minimal = json::parse(
-            rs::Responder(ok(body()), "deepseek", 5, rs::Dialect::openai, counter()).response_json().dump());
+        const json minimal =
+            json::parse(rs::Responder(ok(body()), "qwen4", 5, rs::Dialect::openai, counter()).response_json().dump());
         check_response(minimal);
         CHECK(minimal == json::parse(R"({"id":"resp_0","object":"response","created_at":5,"completed_at":null,
-            "status":"in_progress","incomplete_details":null,"model":"deepseek","previous_response_id":null,
+            "status":"in_progress","incomplete_details":null,"model":"qwen4","previous_response_id":null,
             "instructions":null,"output":[],"error":null,"tools":[],"tool_choice":"auto","truncation":"disabled",
             "parallel_tool_calls":true,"text":{"format":{"type":"text"}},"top_p":1.0,"presence_penalty":0.0,
             "frequency_penalty":0.0,"top_logprobs":0,"temperature":1.0,"reasoning":{"effort":null,"summary":null},
@@ -1120,7 +1121,7 @@ namespace {
 
 // ---- e2e helpers ----
 
-const std::string model_id = "deepseek-v4.1-flash";
+const std::string model_id = "qwen4-35b-a3b";
 
 json resp(const json& input, const json& extra = json::object()) {
     json b{{"model", model_id}, {"input", input}};
@@ -1321,10 +1322,15 @@ TEST_SUITE("responses_e2e") {
     TEST_CASE("penalties on build/ttiom --fake-backend: frequency_penalty 2 changes the greedy text; the echo") {
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"fake.eos_after=-1"},
+            {"fake.model=qwen4", "fake.eos_after=-1"},
             false);
         wait_healthy(s.port());
-        json b = resp("hello", {{"temperature", 0}, {"max_output_tokens", 48}, {"reasoning", {{"effort", "none"}}}});
+        json b = resp(
+            "hello",
+            {{"temperature", 0},
+             {"presence_penalty", 0},
+             {"max_output_tokens", 48},
+             {"reasoning", {{"effort", "none"}}}});
         const auto run = [&](const json& body) {
             const ClientResponse r = post(s.port(), body);
             CAPTURE(r.raw);
@@ -1537,16 +1543,17 @@ TEST_SUITE("responses_e2e") {
         CHECK(normalized(nb) == normalized(f));
     }
 
-    TEST_CASE("an incomplete call (malformed DSML, length): its item incomplete, streaming and not") {
-        // An invoke closed by </calls> without </invoke>: a close that does not match.
+    TEST_CASE("an incomplete call (malformed tool call, length): its item incomplete, streaming and not") {
+        // A block closed by </tool_call> without </function>\n: malformed after the parameter closed.
         const auto broken = [](const std::string& name, const std::string& param, const std::string& value) {
-            return cat(
-                {open_calls(),
-                 json::array({"<", DSML, " invoke name=\"" + name + "\">\n"}),
-                 json::array({"<", DSML, " parameter name=\"" + param + "\" string=\"true\">", value}),
-                 json::array({"</", DSML, " parameter>\n"}),
-                 close_calls(),
-                 json{EOS}});
+            return json::array(
+                {TOOL_CALL_OPEN,
+                 "\n<function=" + name + ">\n",
+                 "<parameter=" + param + ">\n",
+                 value,
+                 "\n</parameter>\n",
+                 TOOL_CALL_CLOSE,
+                 EOS});
         };
         const json rules{
             {"rules",
@@ -1558,8 +1565,7 @@ TEST_SUITE("responses_e2e") {
         wait_healthy(s.port());
         const auto p = s.port();
 
-        // The call's item done (incomplete), the raw-text message after it, the response completed; the same body
-        // without streaming.
+        // The call's item done (incomplete), the response completed; the same body without streaming.
         const auto malformed = [&](const std::string& input,
                                    const std::string& type,
                                    const std::string& field,
@@ -1573,7 +1579,6 @@ TEST_SUITE("responses_e2e") {
             const auto o = outline(st);
             const auto done = std::find(o.begin(), o.end(), "done " + type);
             REQUIRE(done != o.end());
-            CHECK(std::find(done, o.end(), "added message") != o.end());
             json item;
             for (std::size_t i = 0; i < st.events.size(); ++i) {
                 if (st.types[i] == "response.output_item.done" && st.events[i]["item"]["type"] == type) {
@@ -1588,19 +1593,15 @@ TEST_SUITE("responses_e2e") {
             while (at < f["output"].size() && f["output"][at]["type"] != type) {
                 ++at;
             }
-            REQUIRE(at + 1 < f["output"].size());
+            REQUIRE(at < f["output"].size());
             CHECK(f["output"][at] == item);
-            const json& msg = f["output"][at + 1];
-            CHECK(msg["type"] == "message");
-            CHECK(msg["status"] == "completed");
-            CHECK(msg["content"][0]["text"].get<std::string>().find("invoke name=") != std::string::npos);
             CHECK(normalized(body_of(post(p, b))) == normalized(f));
         };
         malformed("broken function", "function_call", "arguments", "{\"k\": \"v1\"");
         malformed("broken custom", "custom_tool_call", "input", "*** raw\nedit ***");
 
         // Length inside the value: the call's item incomplete with its fragment, the response incomplete.
-        json b = resp("cut", {{"max_output_tokens", 10}, {"reasoning", {{"effort", "none"}}}});  // the value: token 10
+        json b = resp("cut", {{"max_output_tokens", 4}, {"reasoning", {{"effort", "none"}}}});  // the value: token 4
         b["tools"] = tools_fg;
         json sb = b;
         sb["stream"] = true;
@@ -1803,7 +1804,7 @@ TEST_SUITE("responses_e2e") {
             REQUIRE(!prompts.empty());
             CAPTURE(prompts.back());
             CHECK(prompts.back().ends_with(
-                R"(ponder",{"special":"<｜end▁of▁sentence｜>"},{"special":"<｜Assistant｜>"},{"special":"<think>"}])"));
+                R"(ponder",{"special":"<|im_end|>"},"\n",{"special":"<|im_start|>"},"assistant\n",{"special":"<think>"}])"));
         }
     }
 

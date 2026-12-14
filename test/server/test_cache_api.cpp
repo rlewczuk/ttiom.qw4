@@ -4,7 +4,7 @@
 // fake engine got), their 400s, the response's ttiom:cache object, the dry run's cached_tokens and the
 // /v1/ttiom/cache endpoints, all on the scripted fake engine.
 
-#include "chat/deepseek/format.hpp"
+#include "chat/qwen4/format.hpp"
 #include "server/cache_api.hpp"
 
 #include <doctest/doctest.h>
@@ -53,7 +53,7 @@ namespace cache = ttiom::server::cache;
 
 namespace {
 
-const std::string model_id = "deepseek-v4.1-flash";
+const std::string model_id = "qwen4-35b-a3b";
 const std::string chat_path = "/v1/chat/completions", responses_path = "/v1/responses";
 const std::string tokens_path = "/v1/responses/input_tokens", cache_path = "/v1/ttiom/cache";
 
@@ -77,7 +77,7 @@ struct Unit {
     gen::Generation g;
 
     p::GenerateCache cache_of(const gen::Request& r) const {
-        auto x = g.prepare(r, ttiom::chat::deepseek::format());
+        auto x = g.prepare(r, ttiom::chat::qwen4::format());
         REQUIRE(std::holds_alternative<gen::Prepared>(x));
         const auto& c = std::get<gen::Prepared>(x).generate.cache;
         REQUIRE(c);
@@ -208,10 +208,12 @@ TEST_SUITE("cache_api") {
         CHECK(json::parse(p::serialize(p::Request{p::Generate{.prompt = p::Text{"x"}, .cache = c}}))["cache"]["ttl_s"]
                   .is_null());
 
-        // No Anchor (no system prompt or tools): -1 is left out.
+        // Qwen4 always emits the effort system turn as the Anchor, so -1 marks its end.
         r.messages = {msg(gen::Role::user, "U")};
         r.cache.marks = {-1};
-        CHECK(u.cache_of(r).marks.empty());
+        const p::GenerateCache a = u.cache_of(r);
+        REQUIRE(!a.segments.empty());
+        CHECK(a.marks == std::vector<std::int64_t>{a.segments.front().end});
         // An empty message still renders its part: the mark is at its own end.
         r.messages = {msg(gen::Role::user, "U"), msg(gen::Role::system, ""), msg(gen::Role::user, "V")};
         r.cache.marks = {1};

@@ -119,7 +119,8 @@ class Chain {
 public:
     Chain() :
         s_({"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.cache=all", "log.traffic=all"},
-           {"prompt_cache.min_tokens=64",
+           {"fake.model=qwen4",
+            "prompt_cache.min_tokens=64",
             "prompt_cache.host.mib=64",
             "prompt_cache.log.break_tokens=0",
             "prompt_cache.log.dir=" + dir_.path("dumps"),
@@ -159,7 +160,7 @@ private:
 
 json body_of(json messages, const json& extra = json::object()) {
     // A fixed seed: the fake model's reply (Request 1's completion, which the old side holds) is the same each run.
-    json b{{"model", "deepseek-v4.1-flash"}, {"messages", std::move(messages)}, {"max_tokens", 8}, {"seed", 7}};
+    json b{{"model", "qwen4-35b-a3b"}, {"messages", std::move(messages)}, {"max_tokens", 8}, {"seed", 7}};
     b.merge_patch(extra);
     return b;
 }

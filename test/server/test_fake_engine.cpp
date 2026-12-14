@@ -270,7 +270,7 @@ TEST_SUITE("fake_engine") {
         }
         CHECK(tokens[16]["special"] == true);
         CHECK(tokens[16]["token"] == 1);
-        CHECK(tokens[16]["text"] == "<｜end▁of▁sentence｜>");
+        CHECK(tokens[16]["text"] == "<|im_end|>");
         const json fin = r.final_of("r1");
         CHECK(fin["finish_reason"] == "stop");
         CHECK(fin["prompt_tokens"] == 5);
@@ -282,7 +282,7 @@ TEST_SUITE("fake_engine") {
         const Run r = serve(
             {"context_length=8"},
             {count("c1", {{"text", "hello"}}),
-             count("c2", {{"parts", json::array({"a", {{"special", "<｜User｜>"}}})}}),
+             count("c2", {{"parts", json::array({"a", {{"special", "<|im_start|>"}}})}}),
              count("c3", {{"text", "hello world"}}),
              count("c4", {{"parts", json::array({"a", {{"special", "<nope>"}}})}})});
         CHECK(r.final_of("c1")["finish_reason"] == "done");
@@ -598,7 +598,7 @@ TEST_SUITE("fake_engine") {
         CHECK(tokens[0]["token"] == 1000);
         CHECK(tokens[1]["special"] == true);
         CHECK(tokens[1]["text"] == "</think>");
-        CHECK(tokens[1]["token"] == 8);  // its index in the fake's special list
+        CHECK(tokens[1]["token"] == 4);  // its index in the fake's special list
         CHECK(!tokens[2].contains("special"));
         CHECK(tokens[2]["token"] == 77);
         CHECK(tokens[0]["ms"].get<double>() >= 200 + 20 - 1);  // since the prefill started
@@ -711,8 +711,7 @@ TEST_SUITE("fake_engine") {
         // L comes from startup.ready (context_length stays at its default); Decision 13: ignore_eos with an EOS item.
         const json rules = json::array(
             {{{"when", {{"contains", "p8"}}}, {"prompt_tokens", 8}},
-             {{"when", {{"contains", "eos"}}},
-              {"tokens", json::array({"x", {{"special", "<｜end▁of▁sentence｜>"}}, "y"})}}});
+             {{"when", {{"contains", "eos"}}}, {"tokens", json::array({"x", {{"special", "<|im_end|>"}}, "y"})}}});
         const json script = {{"startup", {{"ready", {{"context_length", 10}}}}}, {"rules", rules}};
         const Run r = serve(
             {set_script(script)},
@@ -972,7 +971,7 @@ TEST_SUITE("fake_engine") {
         CHECK(r.f.err[0].text == "device-run: lock taken");
         CHECK(r.of(Stream::err, "ready")[0]["sessions"] == 2);
         CHECK(r.final_of("c")["prompt_tokens"] == 9000);
-        CHECK(r.text_of("t") == "<think>Hm</think>Yes<｜end▁of▁sentence｜>");
+        CHECK(r.text_of("t") == "<think>Hm</think>Yes<|im_end|>");
         CHECK(r.final_of("t")["stats"]["routed_picks"] == 7);
     }
 
