@@ -19,7 +19,6 @@
 
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
-#include "ttiom/host/cold_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/placement/policy.hpp"
@@ -42,10 +41,10 @@ public:
         int layer, const SlotTensors& slots, const ttnn::Tensor& x, ttnn::Tensor& out, int set, int variant) = 0;
 };
 
-class ColdSeam {  // host::ColdExpertFfn
+class ColdSeam {  // host::HostKernel
 public:
     virtual ~ColdSeam() = default;
-    // As ColdExpertFfn's: start returns at once; wait returns once y is complete (at once with no run in flight).
+    // start returns at once; wait returns once y is complete (at once with no run in flight).
     virtual void start(
         int layer,
         std::span<const float> x,

@@ -264,7 +264,7 @@ TEST_SUITE("qwen4-config") {
         const std::vector<std::vector<std::string>> cases{
             {"fake.model=qwen4", "qwen4.fp32=gdn"},
             {"fake.model=qwen4", "qwen4.fp32=hc,hc"},
-            {"fake.model=qwen4", "host.form=iq2_xs"},
+            {"fake.model=qwen4", "host.form=q4"},
         };
         std::vector<std::unique_ptr<Subprocess>> runs;  // started together, then collected
         for (const auto& sets : cases) {

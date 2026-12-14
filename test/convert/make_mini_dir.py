@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Writes the mini sources and the Model Directory ttiom-convert build makes of them into OUT (OUT/model), and
+"""Writes the mini Qwen4 sources and the Model Directory ttiom-convert build makes of them into OUT (OUT/model), and
 OUT/model_shape.json, the ModelShape of the mini sources.
 
     uv run --project python --frozen python -B test/convert/make_mini_dir.py OUT
@@ -12,7 +12,8 @@ import shutil
 import sys
 from pathlib import Path
 
-from ttiom.deepseek.convert import testing
+from ttiom.convert import build
+from ttiom.qwen4.convert import testing
 
 
 def main(argv: list[str]) -> int:
@@ -21,8 +22,23 @@ def main(argv: list[str]) -> int:
         return 2
     out = Path(argv[0])
     shutil.rmtree(out, ignore_errors=True)
-    mini = testing.build_mini_dir(out)
-    (out / "model_shape.json").write_text(json.dumps(mini.model_shape, indent=2) + "\n")
+    checkpoint = out / "checkpoint"
+    stats = out / "expert-stats"
+    profile = out / "usage-profile.shipped"
+    model = out / "model"
+    testing.write_mini_checkpoint(checkpoint)
+    testing.write_expert_stats(stats)
+    testing.write_mini_profile(profile)
+    with testing.pinned(checkpoint):
+        build.build(checkpoint, model, 2, False, dirs={"expert-stats": stats}, profile=profile)
+    s = testing.DEFAULT_SHAPE
+    shape = {
+        "layers": s.layers,
+        "experts": s.experts,
+        "hidden": s.hidden,
+        "intermediate": s.intermediate,
+    }
+    (out / "model_shape.json").write_text(json.dumps(shape, indent=2) + "\n")
     return 0
 
 

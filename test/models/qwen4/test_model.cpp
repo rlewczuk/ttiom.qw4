@@ -72,7 +72,6 @@ TEST_CASE("Qwen: the Model Directory's roles and shape") {
     CHECK(f.shape.experts == 256);
     CHECK(f.shape.hidden == 2048);
     CHECK(f.shape.intermediate == 512);
-    CHECK(f.shape.ista_tensors == 0);
 }
 
 TEST_CASE("Qwen: the Prompt Cache's files per host.form") {
@@ -80,10 +79,10 @@ TEST_CASE("Qwen: the Prompt Cache's files per host.form") {
     CHECK(m.kv_files("mxfp4") == std::vector<std::string>{"device-pack", "coded-pack", "engram"});
     CHECK(m.kv_files("bfp8_b") == std::vector<std::string>{"device-pack", "coded-pack-bfp8", "engram"});
     try {
-        (void)m.kv_files("iq2_xs");
+        (void)m.kv_files("q4");
         FAIL("no throw");
     } catch (const std::invalid_argument& e) {
-        CHECK(std::string(e.what()).find("iq2_xs") != std::string::npos);
+        CHECK(std::string(e.what()).find("q4") != std::string::npos);
         CHECK(std::string(e.what()).find("qwen4") != std::string::npos);
     }
 }

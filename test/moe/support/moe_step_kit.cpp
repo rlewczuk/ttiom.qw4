@@ -2,10 +2,16 @@
 
 #include "moe_step_kit.hpp"
 
+#include <fcntl.h>
 #include <sched.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <future>
 #include <iostream>
@@ -15,7 +21,6 @@
 #include <utility>
 
 #include "../../placement/placement_test.hpp"
-#include "host_pack_map.hpp"
 #include "moe/adapters.hpp"
 #include "moe/testing.hpp"
 #include "ttiom/reader/replicas.hpp"
@@ -161,6 +166,43 @@ MoeStepKit::MoeStepKit(const ModelDir& dir, const KitForm& kf, const MoeStepOpti
         kit_moe(o.moe, o.host, loaded_),
         host_budget_)) {}
 
+struct MoeStepKit::MappedPack {
+    std::filesystem::path path;
+    std::byte* base = nullptr;
+    std::size_t bytes = 0;
+
+    explicit MappedPack(std::filesystem::path p) : path(std::move(p)) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            throw std::runtime_error(path.string() + ": open: " + std::strerror(errno));
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            const int e = errno;
+            ::close(fd);
+            throw std::runtime_error(path.string() + ": fstat: " + std::strerror(e));
+        }
+        bytes = static_cast<std::size_t>(st.st_size);
+        void* m = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+        const int e = errno;
+        ::close(fd);
+        if (m == MAP_FAILED) {
+            throw std::runtime_error(path.string() + ": mmap: " + std::strerror(e));
+        }
+        base = static_cast<std::byte*>(m);
+    }
+    ~MappedPack() { ::munmap(base, bytes); }
+    MappedPack(const MappedPack&) = delete;
+    MappedPack& operator=(const MappedPack&) = delete;
+
+    const std::byte* at(std::uint64_t offset) const {
+        if (offset >= bytes) {
+            throw std::out_of_range(path.string() + ": offset " + std::to_string(offset) + " past the end");
+        }
+        return base + offset;
+    }
+};
+
 MoeStepKit::~MoeStepKit() = default;
 
 MoeStep& MoeStepKit::step() { return *step_; }
@@ -173,9 +215,7 @@ void MoeStepKit::wait_host_cache_loaded() { loaded_future_.wait(); }
 const std::byte* MoeStepKit::record(int layer, int expert) {
     const FileRange r = form_->locate(layer, expert);
     if (!map_) {
-        map_ = HostPackMap::file(
-            r.file == static_cast<std::uint32_t>(reader::Pack::host) ? dir_.host_pack().reader(0).path()
-                                                                     : device_form_.pack->reader(0).path());
+        map_ = std::make_unique<MappedPack>(device_form_.pack->reader(0).path());
     }
     return map_->at(r.offset);
 }

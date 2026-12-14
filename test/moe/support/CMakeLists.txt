@@ -17,7 +17,7 @@ target_include_directories(ttiom_moe_direct
         ${PROJECT_SOURCE_DIR}/src
 )
 
-# ttiom_dense_test_support: device(), host_pack_map.hpp (via ttiom_test_main), doctest;
+# ttiom_dense_test_support: device(), doctest;
 # ttiom_devexp_testkit: float_to_bf16 for the direct calls' device x.
 target_link_libraries(ttiom_moe_direct
     PUBLIC

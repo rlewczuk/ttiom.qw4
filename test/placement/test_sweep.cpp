@@ -664,6 +664,7 @@ TEST_SUITE("sweep") {
         refused([] { sw::parse_setting("host.speed=1"); }, "host.speed");
         refused([] { sw::parse_setting("placement.policy=8"); }, "placement.policy");
         refused([] { sw::parse_setting("host.form=fp16"); }, "host.form");
+        refused([] { sw::parse_setting("host.form=bfp8_b"); }, "host.form");
         refused([] { sw::parse_setting("host.bytes=-1"); }, "host.bytes");
         refused([] { sw::parse_setting("host.reserve_floor=2.5"); }, "host.reserve_floor");
         refused([] { sw::parse_setting("prefill.chunk_tokens=0"); }, "prefill.chunk_tokens");

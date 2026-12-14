@@ -42,14 +42,14 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.coded and not args.only_pack:
         parser.error("--coded needs --only-pack (the full set always holds the Coded Pack)")
-    if args.layers < 3:
-        parser.error("--layers must be at least 3 (ISTA's 4 shards)")
+    if args.layers < 1:
+        parser.error("--layers must be at least 1")
     if args.experts < 1:
         parser.error("--experts must be at least 1")
     for name in ("hidden", "intermediate"):
         value = getattr(args, name)
-        if value < 256 or value % 256:
-            parser.error(f"--{name} must be a positive multiple of 256 (ISTA blocks), got {value}")
+        if value < 64 or value % 64:
+            parser.error(f"--{name} must be a positive multiple of 64, got {value}")
     return args
 
 

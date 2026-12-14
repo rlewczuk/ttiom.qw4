@@ -334,7 +334,7 @@ inline std::vector<FileRange> records(const placement::HostBudget& b) {
     r.reserve(b.record_class.size());
     for (std::uint32_t e = 0; e < b.record_class.size(); ++e) {
         r.push_back(
-            {static_cast<std::uint32_t>(reader::Pack::host),
+            {static_cast<std::uint32_t>(reader::Pack::coded),
              std::uint64_t{e} * 12288,
              b.classes[b.record_class[e]].slot_bytes - 96});
     }

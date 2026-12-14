@@ -47,14 +47,9 @@
 namespace ttiom::engine {
 
 namespace {
-// The IQ2_XS kernel's scratch a row (src/host/iq2xs_form.cpp, its x quants and windows), which the prefill-window
-// slope holds at R and its scratch_bytes does not count: the prefill-sweep entry's per-row part past R (§ 10.8).
-constexpr std::uint64_t kIq2xsSweepRowScratch = 21'912;
-
 // host.form's value of the form device_params parsed.
 std::string_view form_name(host::FormKind form) {
     switch (form) {
-        case host::FormKind::iq2_xs: return "iq2_xs";
         case host::FormKind::mxfp4: return "mxfp4";
         case host::FormKind::bfp8_b: return "bfp8_b";
     }
@@ -140,8 +135,6 @@ DeviceParams device_params(const Config& c) {
         p.host_form = host::FormKind::mxfp4;
     } else if (form == "bfp8_b") {
         p.host_form = host::FormKind::bfp8_b;
-    } else if (form == "iq2_xs") {
-        p.host_form = host::FormKind::iq2_xs;
     } else {
         throw std::logic_error("device_params: host.form " + form + " is not one of Config's choices");
     }
@@ -203,7 +196,7 @@ LedgerInputs ledger_inputs(
         .model = p.model->ledger(),
         .slot_bytes = std::move(slot_bytes),
         .host_form_scratch = form.scratch_bytes(p.dense.chunk_tokens),
-        .sweep_row_scratch = p.host_form == host::FormKind::iq2_xs ? kIq2xsSweepRowScratch : 0,
+        .sweep_row_scratch = 0,
         .reserve_floor = static_cast<std::uint32_t>(floor),
         .copies_feed_promotions = form.slots_hold_coded_form()};
 }
@@ -296,15 +289,12 @@ nlohmann::json reader_diag(
     for (int d = 0; d < static_cast<int>(all.size()); ++d) {
         nlohmann::json packs = nlohmann::json::array();
         nlohmann::json copies = nlohmann::json::array();
-        for (const reader::Pack p : {reader::Pack::coded, reader::Pack::host}) {
-            const char* name = p == reader::Pack::coded ? "coded" : "host";
-            if (r.holds(d, p)) {
-                packs.push_back(name);
-            }
-            for (const reader::Copy& c : replicas.copies(p)) {
-                if (c.disk == r.disk(d)) {
-                    copies.push_back({{"pack", name}, {"path", c.path.string()}});
-                }
+        if (r.holds(d, reader::Pack::coded)) {
+            packs.push_back("coded");
+        }
+        for (const reader::Copy& c : replicas.copies(reader::Pack::coded)) {
+            if (c.disk == r.disk(d)) {
+                copies.push_back({{"pack", "coded"}, {"path", c.path.string()}});
             }
         }
         nlohmann::json cache = nlohmann::json::array();

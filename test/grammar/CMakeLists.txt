@@ -24,8 +24,16 @@ target_link_libraries(test_grammar
         libttiom
 )
 
+target_compile_definitions(test_grammar
+    PRIVATE
+        TTIOM_QWEN4_TOKENIZER_GGUF="${TTIOM_QWEN4_TOKENIZER_GGUF}"
+)
+
 ttiom_add_test(NAME host_grammar COMMAND test_grammar --test-suite-exclude=tokenizer LABEL host)
 set_tests_properties(host_grammar PROPERTIES RUN_SERIAL TRUE)  # alone under ctest -j: wall-clock bounds
-# On the vocabulary of $TTIOM_ISTA_DIR's shard 1 (its header only, a few MB): the real trie and the mask costs.
-ttiom_add_test(NAME host_grammar_tokenizer COMMAND test_grammar --test-suite=tokenizer
-               LABEL host NEEDS TTIOM_ISTA_DIR)
+# On Qwen4's vocabulary (qwen4_tokenizer_fixture's GGUF): the real trie and the mask costs.
+if(UV_EXECUTABLE)
+  ttiom_add_test(NAME host_grammar_tokenizer COMMAND test_grammar --test-suite=tokenizer
+                 LABEL host NEEDS TTIOM_QWEN4_CHECKPOINT_DIR)
+  set_tests_properties(host_grammar_tokenizer PROPERTIES FIXTURES_REQUIRED qwen4_tokenizer_fixture)
+endif()

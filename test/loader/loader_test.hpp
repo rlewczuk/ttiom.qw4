@@ -26,31 +26,18 @@
 
 namespace ttiom::test::loader {
 
-// File roles for a model with coded/engram/mxfp4 packs and the given shape, written out so that the
+// Qwen's file roles (src/models/qwen4/model.cpp's files()) with the given shape, written out so that the
 // fixture cases do not depend on a registered Model.
-inline ModelFiles deepseek_files(const ModelShape& shape) {
-    return {
-        .required =
-            {FileRole::device_pack,
-             FileRole::coded_pack,
-             FileRole::engram,
-             FileRole::ista_shards,
-             FileRole::usage_profile},
-        .optional = {FileRole::host_pack},
-        .shape = shape};
-}
-
-// DeepSeek's roles with the 40-layer shape of the real Model Directory, for fixture cases.
-inline ModelFiles deepseek_files() {
-    return deepseek_files({.layers = 40, .experts = 384, .hidden = 5120, .intermediate = 2304, .ista_tensors = 1008});
-}
-
-// Qwen's file roles (src/models/qwen4/model.cpp's files()) with the given shape, written out as deepseek_files.
 inline ModelFiles qwen4_files(const ModelShape& shape) {
     return {
         .required = {FileRole::device_pack, FileRole::coded_pack, FileRole::engram, FileRole::usage_profile},
         .optional = {FileRole::coded_pack_bfp8},
         .shape = shape};
+}
+
+// Qwen's roles with the 40-layer shape of the real Model Directory, for fixture cases.
+inline ModelFiles qwen4_files() {
+    return qwen4_files({.layers = 40, .experts = 256, .hidden = 2048, .intermediate = 512});
 }
 
 // A path under the fixture directory.

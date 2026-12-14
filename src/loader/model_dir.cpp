@@ -37,7 +37,6 @@ using loader::detail::nk_text;
 constexpr std::string_view manifest_name = "manifest.json";
 constexpr std::string_view profile_name = "usage-profile.shipped";
 constexpr std::string_view learned_name = "usage-profile.learned";
-constexpr std::string_view host_name = "host-pack.gguf";
 constexpr std::string_view coded_bfp8_name = "coded-pack-bfp8.gguf";
 constexpr std::uint64_t pack_d = std::uint64_t{16} * 1024 * 1024;  // docs/formats.md § Byte order and GGUF rules
 
@@ -51,13 +50,13 @@ struct Entry {
     std::uint64_t header_bytes = 0;  // covers_header only
 };
 
-constexpr std::size_t role_count = 7;
+constexpr std::size_t role_count = 5;
 
 std::size_t role_index(FileRole role) { return static_cast<std::size_t>(role); }
 
 std::string role_text(FileRole role) {
     constexpr std::array<std::string_view, role_count> names{
-        "device_pack", "coded_pack", "engram", "usage_profile", "ista_shards", "host_pack", "coded_pack_bfp8"};
+        "device_pack", "coded_pack", "engram", "usage_profile", "coded_pack_bfp8"};
     return "FileRole::" + std::string(names[role_index(role)]);
 }
 
@@ -80,22 +79,14 @@ struct RoleRow {
 
 // In the order of the quick check's file steps, which the "no entry for" messages follow.
 const std::vector<RoleRow>& role_table() {
-    static const std::vector<RoleRow> table = [] {
-        std::vector<std::string> shards;
-        for (std::uint32_t i = 0; i < IstaGguf::shard_count; ++i) {
-            shards.push_back(IstaGguf::shard_name(i).string());
-        }
-        return std::vector<RoleRow>{
-            {FileRole::device_pack, {"device-pack.gguf"}, "device-pack", "ttiom-pack", 3, pack_d, 2},
-            {FileRole::engram, {"engram.gguf"}, "engram", "ttiom-engram", 2, engram_data_offset, 1},
-            {FileRole::ista_shards, shards, "ista-shard", "gguf", 3, 0},
-            {FileRole::usage_profile, {std::string(profile_name)}, "usage-profile", "ttiom-usage-profile", 1, 0},
-            {FileRole::coded_pack, {"coded-pack.gguf"}, "coded-pack", "ttiom-coded", 2, pack_d, 1},
-            // Version 2 only: a version 1 Coded Pack is MXFP4.
-            {FileRole::coded_pack_bfp8, {std::string(coded_bfp8_name)}, "coded-pack-bfp8", "ttiom-coded", 2, pack_d},
-            {FileRole::host_pack, {std::string(host_name)}, "host-pack", "ttiom-host", 1, pack_d},
-        };
-    }();
+    static const std::vector<RoleRow> table = {
+        {FileRole::device_pack, {"device-pack.gguf"}, "device-pack", "ttiom-pack", 3, pack_d, 2},
+        {FileRole::engram, {"engram.gguf"}, "engram", "ttiom-engram", 2, engram_data_offset, 1},
+        {FileRole::usage_profile, {std::string(profile_name)}, "usage-profile", "ttiom-usage-profile", 1, 0},
+        {FileRole::coded_pack, {"coded-pack.gguf"}, "coded-pack", "ttiom-coded", 2, pack_d, 1},
+        // Version 2 only: a version 1 Coded Pack is MXFP4.
+        {FileRole::coded_pack_bfp8, {std::string(coded_bfp8_name)}, "coded-pack-bfp8", "ttiom-coded", 2, pack_d},
+    };
     return table;
 }
 
@@ -119,11 +110,6 @@ void check_model_files(const ModelFiles& files) {
     }
     if (std::find(files.required.begin(), files.required.end(), FileRole::device_pack) == files.required.end()) {
         throw std::invalid_argument("ModelFiles: " + role_text(FileRole::device_pack) + " is not required");
-    }
-    if (count[role_index(FileRole::host_pack)] != 0 && count[role_index(FileRole::ista_shards)] == 0) {
-        throw std::invalid_argument(
-            "ModelFiles: " + role_text(FileRole::host_pack) + " without " + role_text(FileRole::ista_shards) +
-            ", whose entries its source check reads");
     }
 }
 
@@ -379,32 +365,6 @@ void check_coded_sources(const ManifestReader& r, const json& manifest, std::siz
     }
 }
 
-// The Host Pack's same-model check, its manifest part (docs/formats.md § Host Pack, Keys): each
-// (source.files[i], source.checksum[i]) is the name and checksum of ISTA shard i's entry.
-void check_host_sources(
-    const HostPack& host, const std::vector<Entry>& entries, const std::vector<std::size_t>& shards) {
-    const auto& path = host.metadata().path();
-    if (shards.size() != IstaGguf::shard_count) {
-        throw LoadError(path, "the manifest lists no ISTA shards, whose entries the Host Pack's sources name");
-    }
-    for (std::uint32_t i = 0; i < IstaGguf::shard_count; ++i) {
-        const Entry& shard = entries[shards[i]];
-        if (host.source_files()[i] != shard.name) {
-            throw LoadError(
-                path,
-                "ttiom-host.source.files[" + std::to_string(i) + "] " + host.source_files()[i] +
-                    ", the manifest's ISTA shard " + std::to_string(i + 1) + " is " + shard.name);
-        }
-        if (host.source_checksums()[i] != shard.checksum) {
-            throw LoadError(
-                path,
-                "ttiom-host.source.checksum[" + std::to_string(i) + "] " + host.source_checksums()[i].hex() +
-                    ", the manifest's " + shard.name + " has " + shard.checksum.hex() +
-                    "; the Host Pack was cut from other shards");
-        }
-    }
-}
-
 // The form a Coded Pack role holds: coded_pack mxfp4, coded_pack_bfp8 bfp8_b. Throws LoadError naming the file.
 void check_coded_form(const CodedPack& coded, FileRole role) {
     const CodedForm want = role == FileRole::coded_pack_bfp8 ? CodedForm::bfp8_b : CodedForm::mxfp4;
@@ -515,51 +475,6 @@ void check_coded_shape(const CodedPack& coded, const ModelShape& shape) {
     }
 }
 
-// Quick check step 6 for the ISTA shards: shard 1's keys and the stacked expert shapes.
-void check_ista_shape(const IstaGguf& ista, const ModelShape& shape) {
-    const gguf::Reader& m = ista.metadata();
-    const auto& path = m.path();
-    check_equal(
-        path,
-        "deepseek41.block_count",
-        m.get<std::uint32_t>("deepseek41.block_count"),
-        static_cast<std::uint64_t>(shape.layers));
-    check_equal(
-        path,
-        "deepseek41.expert_count",
-        m.get<std::uint32_t>("deepseek41.expert_count"),
-        static_cast<std::uint64_t>(shape.experts));
-    check_equal(path, "deepseek41.embedding_length", m.get<std::uint32_t>("deepseek41.embedding_length"), shape.hidden);
-    check_equal(
-        path,
-        "deepseek41.expert_feed_forward_length",
-        m.get<std::uint32_t>("deepseek41.expert_feed_forward_length"),
-        shape.intermediate);
-    const auto tensors = m.get<std::int32_t>("split.tensors.count");
-    if (tensors < 0 || static_cast<std::uint64_t>(tensors) != shape.ista_tensors) {
-        throw LoadError(
-            path,
-            "split.tensors.count " + std::to_string(tensors) + ", expected " + std::to_string(shape.ista_tensors));
-    }
-    const auto experts = static_cast<std::uint64_t>(shape.experts);
-    for (int l = 0; l < shape.layers; ++l) {
-        for (const Matrix matrix : {Matrix::gate, Matrix::up, Matrix::down}) {
-            const auto& t = ista.experts(l, matrix);
-            const std::array<std::uint64_t, 3> ne =
-                matrix == Matrix::down ? std::array<std::uint64_t, 3>{shape.intermediate, shape.hidden, experts}
-                                       : std::array<std::uint64_t, 3>{shape.hidden, shape.intermediate, experts};
-            if (t.ne != ne) {
-                throw LoadError(
-                    ista.reader(t.bytes.file).path(),
-                    "layer " + std::to_string(l) + " matrix " + std::to_string(static_cast<int>(matrix)) + ": ne [" +
-                        std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) + ", " + std::to_string(t.ne[2]) +
-                        "], expected [" + std::to_string(ne[0]) + ", " + std::to_string(ne[1]) + ", " +
-                        std::to_string(ne[2]) + "]");
-            }
-        }
-    }
-}
-
 template <class T>
 T load_le(const std::byte* p) {
     T v{};
@@ -605,11 +520,9 @@ struct ModelDir::State {
     // Set by open(), so never null in a ModelDir.
     std::unique_ptr<DevicePack> pack;
     // Null when the directory does not hold the role.
-    std::unique_ptr<IstaGguf> ista;
     std::unique_ptr<EngramFile> engram;
     std::unique_ptr<CodedPack> coded_pack;
     std::unique_ptr<CodedPack> coded_pack_bfp8;
-    std::unique_ptr<HostPack> host_pack;
     const PackTensor* embedding = nullptr;
 
     bool holds(FileRole role) const { return !held[role_index(role)].empty(); }
@@ -662,9 +575,6 @@ ModelDir ModelDir::open(const std::filesystem::path& dir, const ModelFiles& file
         s->engram = std::make_unique<EngramFile>(EngramFile::open(dir / engram.name));
         check_version_major(s->engram->metadata(), "ttiom-engram", engram);
     }
-    if (s->holds(FileRole::ista_shards)) {
-        s->ista = std::make_unique<IstaGguf>(dir);
-    }
 
     s->embedding = &check_pack_shape(*s->pack, shape);
     for (const auto* coded : {s->coded_pack.get(), s->coded_pack_bfp8.get()}) {
@@ -672,23 +582,10 @@ ModelDir ModelDir::open(const std::filesystem::path& dir, const ModelFiles& file
             check_coded_shape(*coded, shape);
         }
     }
-    if (s->ista) {
-        check_ista_shape(*s->ista, shape);
-    }
 
     if (s->holds(FileRole::usage_profile)) {
         const Entry& profile = s->entry(FileRole::usage_profile);
         check_profile(dir / profile.name, profile, shape);
-    }
-
-    // The Host Pack last, as verify.py checks it: its checks need the shape and the shards' entries checked first.
-    if (s->holds(FileRole::host_pack)) {
-        const Entry& host = s->entry(FileRole::host_pack);
-        check_header_checksum(dir / host.name, host);
-        s->host_pack =
-            std::make_unique<HostPack>(HostPack::open(dir / host.name, *s->pack, shape.hidden, shape.intermediate));
-        check_version_major(s->host_pack->metadata(), "ttiom-host", host);
-        check_host_sources(*s->host_pack, s->entries, s->held[role_index(FileRole::ista_shards)]);
     }
     return ModelDir(std::move(s));
 }
@@ -699,11 +596,7 @@ void ModelDir::verify_full(
     // The held ttiom files, whose tensors are hashed one by one.
     std::vector<std::size_t> ttiom_files;
     for (const FileRole role :
-         {FileRole::device_pack,
-          FileRole::engram,
-          FileRole::coded_pack,
-          FileRole::coded_pack_bfp8,
-          FileRole::host_pack}) {
+         {FileRole::device_pack, FileRole::engram, FileRole::coded_pack, FileRole::coded_pack_bfp8}) {
         if (s.holds(role)) {
             ttiom_files.push_back(s.first(role));
         }
@@ -734,16 +627,6 @@ void ModelDir::verify_full(
         if (coded != nullptr) {
             for (const CodedMatrix& t : coded->tensors()) {
                 items.push_back({s.first(role), t.name, t.bytes.offset, t.bytes.size, t.checksum});
-            }
-        }
-    }
-    if (s.host_pack) {  // each record's rec(L) bytes, not its padding (§ Full check)
-        const std::size_t host_file = s.first(FileRole::host_pack);
-        const HostPack& h = *s.host_pack;
-        for (int l = 0; l < h.layers(); ++l) {
-            for (int e = 0; e < h.experts(); ++e) {
-                const FileRange r = h.record(l, e);
-                items.push_back({host_file, h.name(l, e), r.offset, r.size, h.checksum(l, e)});
             }
         }
     }
@@ -893,19 +776,6 @@ const CodedPack& ModelDir::coded_pack_bfp8() const {
         throw LoadError(state_->dir / coded_bfp8_name, "not in manifest.json; run ttiom-convert coded-pack-bfp8");
     }
     return *state_->coded_pack_bfp8;
-}
-bool ModelDir::has_host_pack() const { return state_->host_pack != nullptr; }
-const HostPack& ModelDir::host_pack() const {
-    if (!state_->host_pack) {
-        throw LoadError(state_->dir / host_name, "not in manifest.json; run ttiom-convert host-pack");
-    }
-    return *state_->host_pack;
-}
-const IstaGguf& ModelDir::ista() const {
-    if (!state_->ista) {
-        state_->not_held(FileRole::ista_shards);
-    }
-    return *state_->ista;
 }
 const EngramFile& ModelDir::engram() const {
     if (!state_->engram) {

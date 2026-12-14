@@ -21,7 +21,7 @@
 // (Cartesian product): every parse_config key (placement.policy, placement.strata.*, ...),
 // prefill.chunk_tokens, cache.reserve_mib, host.bytes, host.form, host.reserve_floor and io.drives, io.link_gbps,
 // io.free_swaps, io.fill.
-// --model-dir (default $TTIOM_MODEL_DIR): its host-pack.gguf gives the IQ2_XS record sizes.
+// --model-dir (default $TTIOM_MODEL_DIR): where usage-profile.shipped lives when --profile is omitted.
 
 #include <algorithm>
 #include <array>
@@ -45,7 +45,6 @@
 #include <vector>
 
 #include "sweep.hpp"
-#include "ttiom/loader/gguf.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -266,8 +265,6 @@ struct Setup {
     std::uint64_t cache_bytes = 0;  // the trace's Placement
     std::uint64_t raw_budget = 0;   // before MOE's sizing loop, at the trace's chunk and reserve
     double chunk = kDefaultChunk, reserve_mib = kDefaultReserve;  // the trace's (--set)
-    fs::path model_dir{};
-    std::vector<std::uint64_t> iq2_slot_bytes{};  // per (layer, expert), read once when a row needs them
 };
 
 std::uint32_t total(const std::vector<std::uint16_t>& s) { return std::accumulate(s.begin(), s.end(), 0u); }
@@ -307,48 +304,22 @@ std::uint64_t budget_for(const Setup& s, double chunk, double reserve_mib) {
     return sw::settle(raw, kScanBytesPerSlot, s.slot_bytes, s.profile);
 }
 
-// The IQ2_XS Host Form's slot bytes per (layer, expert): the Host Pack's tensor infos, one per record in
-// layer-major order (docs/formats.md § Host Pack, Records), rounded up to 4 KiB.
-std::vector<std::uint64_t> host_pack_slot_bytes(const fs::path& model_dir, std::size_t records) {
-    if (model_dir.empty()) {
-        usage("host.form iq2_xs needs --model-dir or TTIOM_MODEL_DIR (its host-pack.gguf)");
-    }
-    const ttiom::gguf::Reader pack(model_dir / "host-pack.gguf");
-    const auto tensors = pack.tensors();
-    if (tensors.size() != records) {
-        throw std::runtime_error(
-            (model_dir / "host-pack.gguf").string() + " has " + std::to_string(tensors.size()) + " records, not " +
-            std::to_string(records));
-    }
-    std::vector<std::uint64_t> out;
-    out.reserve(records);
-    for (const ttiom::gguf::TensorInfo& t : tensors) {
-        out.push_back((t.size + 4095) / 4096 * 4096);
-    }
-    return out;
-}
-
 // A row's Host budget from host.bytes, host.form and host.reserve_floor; none without host.bytes.
 HostBudget host_of(Setup& s, const sw::Settings& keys) {
     const auto it = keys.find("host.bytes");
     if (it == keys.end()) {
         return {};
     }
-    const auto form = keys.find("host.form");
-    const bool mxfp4 = form != keys.end() && form->second == "mxfp4";
     const auto floor = keys.find("host.reserve_floor");
     const TraceHeader& th = s.traces[0].trace.header;
     const std::size_t records = std::size_t{th.layers} * th.experts;
-    if (!mxfp4 && s.iq2_slot_bytes.empty()) {
-        s.iq2_slot_bytes = host_pack_slot_bytes(s.model_dir, records);
-    }
-    const std::vector<std::uint64_t> mx(mxfp4 ? records : 0, kMxfp4Slot);
+    const std::vector<std::uint64_t> mx(records, kMxfp4Slot);
     HostBudget h = host_classes(
         it->second.get<std::uint64_t>(),
-        mxfp4 ? mx : s.iq2_slot_bytes,
+        mx,
         static_cast<std::uint32_t>(floor == keys.end() ? kDefaultFloor : floor->second.get<double>()),
         s.profile);
-    h.copies_feed_promotions = mxfp4;  // HostForm::slots_hold_coded_form()
+    h.copies_feed_promotions = true;  // HostForm::slots_hold_coded_form()
     return h;
 }
 
@@ -502,7 +473,6 @@ static int run(int argc, char** argv) {
                 "'s");
         }
     }
-    s.model_dir = args.model_dir;
     s.cache_bytes = sw::cache_bytes_for_total(args.slots, s.slot_bytes, s.profile);
     s.raw_budget = raw_budget_of(s, args.slots);
     if (const auto it = args.base.find("prefill.chunk_tokens"); it != args.base.end()) {

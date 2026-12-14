@@ -80,7 +80,7 @@ TENSORS = [
     ("t.q5_k", T.Q5_K, [256, 2]),
     ("t.q6_k", T.Q6_K, [256]),
     ("t.iq2_xxs", T.IQ2_XXS, [256, 1, 2]),
-    ("t.iq2_xs", T.IQ2_XS, [512, 2]),
+    ("t.iq2xs", T.IQ2_XS, [512, 2]),
     ("t.iq3_xxs", T.IQ3_XXS, [256, 3]),
     ("t.iq4_nl", T.IQ4_NL, [32, 5]),
     ("t.iq2_s", T.IQ2_S, [256, 1, 1, 2]),

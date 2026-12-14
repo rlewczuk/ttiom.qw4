@@ -21,15 +21,15 @@ class ModelDir;
 
 namespace ttiom::host {
 
-enum class FormKind : std::uint8_t { iq2_xs, mxfp4, bfp8_b };  // host.form
+enum class FormKind : std::uint8_t { mxfp4, bfp8_b };  // host.form
 
 struct ColdPick {
     std::int32_t row;        // row of x
     std::int32_t expert;     // 0..383
     float weight;            // the gate weight as the router outputs it (normalized, × 1.5)
     std::int32_t group = 0;  // the row's session: compared for equality only; ≥ 0
-    // A HostKernel's (ColdExpertFfn ignores both): the expert's record in its Host Cache slot, and its read's landed
-    // mark (null: the record is there already). Every pick of one expert carries the same two.
+    // The expert's record in its Host Cache slot, and its read's landed mark (null: the record is there already). Every
+    // pick of one expert carries the same two.
     const std::byte* record = nullptr;
     const std::atomic<bool>* landed = nullptr;
 };
@@ -51,16 +51,17 @@ struct WaveReads {
     bool downs_first = false;
 };
 
-// The form's CPU job over slot memory: start and wait as ColdExpertFfn's. Each row's experts are summed into y in
-// ascending id whatever the arrival order (decision 12), so y is the same bits as with every record resident.
+// The form's CPU job over slot memory: start returns at once; wait returns once y is complete. Each row's experts are
+// summed into y in ascending id whatever the arrival order (decision 12), so y is the same bits as with every record
+// resident.
 class HostKernel {
 public:
     virtual ~HostKernel() = default;
-    // As ColdExpertFfn::start, plus: every pick needs a record, and the picks of one expert one record and one
-    // landed. waves: each after and expert picked, after < expert, an expert or an after at most once, and the
-    // expert's picks carry after's record and landed == mark. When after's last down block is done, the job clears
-    // *mark, calls submit, and only then may expert's gate + up start, once *mark is set again. Throws
-    // std::invalid_argument before y is written; std::logic_error while a job of this kernel is in flight.
+    // Every pick needs a record, and the picks of one expert one record and one landed. waves: each after and expert
+    // picked, after < expert, an expert or an after at most once, and the expert's picks carry after's record and
+    // landed == mark. When after's last down block is done, the job clears *mark, calls submit, and only then may
+    // expert's gate + up start, once *mark is set again. Throws std::invalid_argument before y is written;
+    // std::logic_error while a job of this kernel is in flight.
     virtual void start(
         int layer,
         std::span<const float> x,
@@ -86,11 +87,10 @@ public:
 };
 
 // The one choice point: host.form, once at startup, right after ModelDir::open, at the Model's MoeShape. The form
-// refers into dir, which must outlive it. iq2_xs: the Host Pack; mxfp4: coded-pack.gguf; bfp8_b: coded-pack-bfp8.gguf
-// (the Coded Pack the device reads, so a slot holds the expert's region as the Expert Cache does). Throws
-// std::runtime_error for iq2_xs without the Host Pack, ModelDir's LoadError for bfp8_b without the BFP8_b pack, and,
-// for mxfp4 and bfp8_b, on a CPU without the kernels' set (AVX-512 F, BW, DQ, VL and AVX512_BF16), naming the first
-// missing one.
+// refers into dir, which must outlive it. mxfp4: coded-pack.gguf; bfp8_b: coded-pack-bfp8.gguf (the Coded Pack the
+// device reads, so a slot holds the expert's region as the Expert Cache does). Throws ModelDir's LoadError for bfp8_b
+// without the BFP8_b pack, and on a CPU without the kernels' set (AVX-512 F, BW, DQ, VL and AVX512_BF16), naming the
+// first missing one.
 std::unique_ptr<HostForm> make_host_form(FormKind kind, const ModelDir& dir, const moe::MoeShape& shape);
 
 }  // namespace ttiom::host

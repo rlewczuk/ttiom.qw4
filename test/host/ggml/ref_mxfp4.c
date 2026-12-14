@@ -9,9 +9,9 @@
 // GGML_COMPUTE_FP32_TO_FP16 (L446) and GGML_FP32_TO_FP16 (L449),
 // ggml_e8m0_to_fp32_half with its macros (L487-510), and UNUSED
 // (ggml/src/ggml-cpu/quants.c L23).
-// Changed: the includes are src/host/ggml's ggml-common.h (block_q8_0, block_mxfp4,
-// kvalues_mxfp4) and ggml-shim.h (GGML_RESTRICT, GGML_UNUSED and
-// GGML_CPU_FP16_TO_FP32, exact at the baseline), plus assert.h, math.h and string.h.
+// Changed: minimal ggml types and macros (block_q8_0, block_mxfp4, kvalues_mxfp4,
+// GGML_RESTRICT, GGML_UNUSED, GGML_CPU_FP16_TO_FP32) are inlined here, plus assert.h,
+// math.h, stdint.h and string.h.
 // Compiled at the baseline as the reference of the MXFP4 kernel's ggml check;
 // ref_mxfp4.h declares them for C++ (with void pointers for the block types). See
 // THIRD_PARTY_NOTICES.md.
@@ -20,14 +20,62 @@
 // upstream code (scripts/fullcheck static).
 // NOLINTBEGIN
 
-#define GGML_COMMON_IMPL_C
-#define GGML_COMMON_DECL_C
-#include "ggml-common.h"
-#include "ggml-shim.h"
-
 #include <assert.h>
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
+
+#ifdef __cplusplus
+#define GGML_RESTRICT __restrict__
+#else
+#define GGML_RESTRICT restrict
+#endif
+#define GGML_UNUSED(x) (void)(x)
+
+typedef uint16_t ggml_half;
+
+static inline float ggml_shim_fp16_to_fp32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t man = h & 0x3ffu;
+    uint32_t bits;
+    if (exp == 0x1fu) {
+        bits = sign | 0x7f800000u | (man << 13);
+    } else if (exp != 0) {
+        bits = sign | ((exp + 112u) << 23) | (man << 13);
+    } else if (man == 0) {
+        bits = sign;
+    } else {
+        exp = 113u;
+        while ((man & 0x400u) == 0) {
+            man <<= 1;
+            --exp;
+        }
+        bits = sign | (exp << 23) | ((man & 0x3ffu) << 13);
+    }
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+#define GGML_CPU_FP16_TO_FP32(x) ggml_shim_fp16_to_fp32(x)
+
+#define QK_MXFP4 32
+typedef struct {
+    uint8_t e; // E8M0
+    uint8_t qs[QK_MXFP4/2];
+} block_mxfp4;
+static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4/2, "wrong mxfp4 block size/padding");
+
+#define QK8_0 32
+typedef struct {
+    ggml_half d;       // delta
+    int8_t  qs[QK8_0]; // quants
+} block_q8_0;
+static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "wrong q8_0 block size/padding");
+
+static const int8_t kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
 
 // ggml/include/ggml.h L370
     typedef uint16_t ggml_fp16_t;

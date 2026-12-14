@@ -63,7 +63,7 @@ struct DeviceParams {
     bool sync_segments = false;  // perf.sync_segments
     bool layer_events = false;   // perf.layer_events
     // host.form: the form of step host_form (open_host_form)
-    host::FormKind host_form = host::FormKind::iq2_xs;
+    host::FormKind host_form = host::FormKind::mxfp4;
     bool prompt_cache = false;                      // prompt_cache_wanted: step memory adds the host Tier's entry
     std::optional<std::uint64_t> prompt_cache_mib;  // prompt_cache.host.mib; nullopt: "auto"
     std::vector<SsdDirKey> prompt_cache_ssd_dirs;   // prompt_cache.ssd.dirs while prompt_cache; prepared at step reader

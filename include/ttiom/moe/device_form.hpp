@@ -26,7 +26,7 @@ struct DeviceForm {
     HotKernel hot;          // the kernel over the pack's pages
 };
 
-// host.form's device side, no Model knowledge: iq2_xs and mxfp4 → coded-pack.gguf on mxfp4_matmul; bfp8_b →
+// host.form's device side, no Model knowledge: mxfp4 → coded-pack.gguf on mxfp4_matmul; bfp8_b →
 // coded-pack-bfp8.gguf on bfp8_slot_matmul (ModelDir opens each with its own form). The form refers into dir, which
 // must outlive it. Throws ModelDir's LoadError when the pack is missing.
 DeviceForm make_device_form(host::FormKind kind, const ModelDir& dir);

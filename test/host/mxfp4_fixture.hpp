@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "emulation.hpp"
-#include "record_fixture.hpp"
+#include "synthetic.hpp"
 
 namespace ttiom::test::host {
 

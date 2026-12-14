@@ -336,8 +336,7 @@ TEST_SUITE("reader") {
         // The smaller copy comes first and is smaller than 18,800,640 B: a sweep over it would have 10 points.
         const fs::path small = sparse_copy(tmp.path, "a", 12 * MiB);
         const fs::path large = sparse_copy(tmp.path, "b", 20 * MiB);
-        f.coded = {small};
-        f.host = {large};
+        f.coded = {small, large};
         f.sysfs = tmp.path / "sys";
         map_dev(f.sysfs, dev_of(small), "nvme9n1", true);
         set_identity(f.sysfs, "nvme9n1", "FAKE SSD", "S1");
@@ -345,7 +344,7 @@ TEST_SUITE("reader") {
         const bool two_disks = dev_of(elsewhere) != dev_of(small);
         if (two_disks) {
             map_dev(f.sysfs, dev_of(elsewhere), "nvme8n1", false);  // no device/model nor serial
-            f.host.push_back(elsewhere);
+            f.coded.push_back(elsewhere);
         } else {
             MESSAGE("TMPDIR and the test binary share a device: the unkeyed second disk is left out");
         }

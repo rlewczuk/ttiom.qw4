@@ -40,11 +40,9 @@
 
 using ttiom::FileRole;
 using ttiom::LoadError;
-using ttiom::Matrix;
 using ttiom::ModelDir;
 using ttiom::ModelFiles;
 using ttiom::ModelShape;
-using ttiom::test::loader::deepseek_files;
 using ttiom::test::loader::fixture;
 using ttiom::test::loader::qwen4_files;
 using ttiom::test::loader::record;
@@ -60,14 +58,11 @@ const std::string pack_name = "device-pack.gguf";
 const std::string engram_name = "engram.gguf";
 const std::string profile_name = "usage-profile.shipped";
 const std::string coded_name = "coded-pack.gguf";
-const std::string host_name = "host-pack.gguf";
 const std::string coded_bfp8_name = "coded-pack-bfp8.gguf";
 constexpr std::uint64_t pack_d = std::uint64_t{16} * 1024 * 1024;
 constexpr std::uint64_t engram_d = std::uint64_t{64} * 1024;
 
 const json& modeldir_record() { return record()["modeldir"]; }
-
-std::string shard_name(std::uint32_t file) { return ttiom::IstaGguf::shard_name(file).string(); }
 
 ModelShape shape_from_record() {
     const json& s = modeldir_record()["shape"];
@@ -75,8 +70,7 @@ ModelShape shape_from_record() {
         .layers = s["layers"].get<int>(),
         .experts = s["experts"].get<int>(),
         .hidden = s["hidden"].get<std::uint32_t>(),
-        .intermediate = s["intermediate"].get<std::uint32_t>(),
-        .ista_tensors = s["ista_tensors"].get<std::uint32_t>()};
+        .intermediate = s["intermediate"].get<std::uint32_t>()};
 }
 
 // The mini Qwen shape of record["qwen4_coded"].
@@ -86,8 +80,7 @@ ModelShape qwen4_coded_shape() {
         .layers = s["layers"].get<int>(),
         .experts = s["experts"].get<int>(),
         .hidden = s["hidden"].get<std::uint32_t>(),
-        .intermediate = s["intermediate"].get<std::uint32_t>(),
-        .ista_tensors = 0};
+        .intermediate = s["intermediate"].get<std::uint32_t>()};
 }
 
 std::filesystem::path next_copy_dir() {
@@ -115,9 +108,9 @@ struct ModelCopy {
         std::filesystem::create_directories(dir);
         for (const auto& file : std::filesystem::directory_iterator(fixture("model"))) {
             const auto name = file.path().filename().string();
-            if (name == coded_name || name == host_name) {
-                // The Coded and the Host Pack: a link to the read-only fixture, which a test replaces
-                // (sparse_*_pack) rather than writes; a symlink, as the fixture is on another file system.
+            if (name == coded_name) {
+                // The Coded Pack: a link to the read-only fixture, which a test replaces
+                // (sparse_coded_pack) rather than writes; a symlink, as the fixture is on another file system.
                 std::filesystem::create_symlink(file.path(), dir / name);
             } else if (file.file_size() > linked_size) {
                 std::filesystem::create_hard_link(scratch_file(name), dir / name);
@@ -140,7 +133,7 @@ struct ModelCopy {
         --alive;
     }
     std::filesystem::path operator/(const std::string& name) const { return dir / name; }
-    ModelDir open() const { return ModelDir::open(dir, deepseek_files(shape_from_record())); }
+    ModelDir open() const { return ModelDir::open(dir, qwen4_files(shape_from_record())); }
 };
 
 std::uint8_t get_byte(const std::filesystem::path& path, std::uint64_t offset) {
@@ -227,8 +220,6 @@ std::uint64_t filler_offset(
 // then gets), and the payloads written only with_payloads (~6.4 MiB; the quick check reads none). Writes
 // ~10 KiB, or ~6.4 MiB with the payloads.
 void sparse_coded_pack(const ModelCopy& copy, bool with_payloads);
-// The same for the Host Pack, its records written only with_records (~3.5 MiB).
-void sparse_host_pack(const ModelCopy& copy, bool with_records);
 
 // fn throws LoadError whose message holds every one of parts.
 void require_throws_naming(const std::function<void()>& fn, std::initializer_list<std::string> parts) {
@@ -305,17 +296,8 @@ std::vector<std::string> listed_names_but(const std::vector<std::string>& names)
     return left;
 }
 
-std::vector<std::string> shard_names() {
-    std::vector<std::string> names;
-    for (std::uint32_t i = 0; i < ttiom::IstaGguf::shard_count; ++i) {
-        names.push_back(shard_name(i));
-    }
-    return names;
-}
-
-// A Model with the Device Pack, the Coded Pack and the Engram File, and the Usage Profile optional:
-// no ISTA shards, no Host Pack.
-ModelFiles without_shards() {
+// A Model with the Device Pack, the Coded Pack and the Engram File, and the Usage Profile optional.
+ModelFiles with_optional_profile() {
     return {
         .required = {FileRole::device_pack, FileRole::coded_pack, FileRole::engram},
         .optional = {FileRole::usage_profile},
@@ -397,10 +379,6 @@ void sparse_coded_pack(const ModelCopy& copy, const bool with_payloads) {
     sparse_pack(copy, coded_name, "ttiom-coded", with_payloads ? &record()["coded"]["tensors"] : nullptr);
 }
 
-void sparse_host_pack(const ModelCopy& copy, const bool with_records) {
-    sparse_pack(copy, host_name, "ttiom-host", with_records ? &record()["host"]["records"] : nullptr);
-}
-
 }  // namespace
 
 TEST_SUITE("host") {
@@ -447,9 +425,9 @@ TEST_SUITE("host") {
     TEST_CASE("modeldir: the synthetic directory opens") {
         const ModelShape shape = shape_from_record();
         {
-            const ModelDir model = ModelDir::open(fixture("model"), deepseek_files(shape));
+            const ModelDir model = ModelDir::open(fixture("model"), qwen4_files(shape));
             CHECK(model.manifest()["format"] == "ttiom-manifest");
-            CHECK(model.manifest()["files"].size() == 9);
+            CHECK(model.manifest()["files"].size() == 4);
             CHECK(model.shipped_profile() == fixture("model") / profile_name);
             CHECK(model.learned_profile() == fixture("model") / "usage-profile.learned");
 
@@ -461,36 +439,13 @@ TEST_SUITE("host") {
 
             CHECK(model.device_pack().layers() == shape.layers);
             CHECK(model.device_pack().experts() == shape.experts);
-            const auto& gate = model.ista().experts(shape.layers - 1, Matrix::gate);
-            CHECK(
-                gate.ne == std::array<std::uint64_t, 3>{
-                               shape.hidden, shape.intermediate, static_cast<std::uint64_t>(shape.experts)});
             CHECK(model.engram().path() == fixture("model") / engram_name);
             CHECK(model.engram().token_map().size() == record()["engram"]["token_map"].size());
         }
     }
 
-    TEST_CASE("modeldir: open lists and checks the four ISTA shards but maps none of them") {
-        const ModelDir model = ModelDir::open(fixture("model"), deepseek_files(shape_from_record()));
-        std::vector<std::string> shards;
-        for (std::uint32_t file = 0; file < ttiom::IstaGguf::shard_count; ++file) {
-            const std::filesystem::path path = fixture("model") / ttiom::IstaGguf::shard_name(file);
-            REQUIRE(std::filesystem::exists(path));
-            CHECK(model.ista().reader(file).size() == std::filesystem::file_size(path));
-            shards.push_back(path.string());
-            shards.push_back(std::filesystem::canonical(path).string());
-        }
-        std::ifstream maps("/proc/self/maps");
-        REQUIRE(maps);
-        for (std::string line; std::getline(maps, line);) {
-            for (const std::string& shard : shards) {
-                CHECK_MESSAGE(line.find(shard) == std::string::npos, line);
-            }
-        }
-    }
-
     TEST_CASE("modeldir: a moved ModelDir keeps its readers") {
-        ModelDir a = ModelDir::open(fixture("model"), deepseek_files(shape_from_record()));
+        ModelDir a = ModelDir::open(fixture("model"), qwen4_files(shape_from_record()));
         const ttiom::DevicePack* pack = &a.device_pack();
         const ttiom::PackTensor* embedding = &a.embedding();
         const ModelDir b = std::move(a);
@@ -570,9 +525,6 @@ TEST_SUITE("host") {
 
     TEST_CASE("modeldir: each fixed file missing from the manifest throws naming it") {
         for (const std::string& name : listed_names()) {
-            if (name == host_name) {
-                continue;  // optional: "modeldir: host ..." below
-            }
             CAPTURE(name);
             const ModelCopy copy;
             edit_manifest(copy, [&](json& m) {
@@ -614,8 +566,8 @@ TEST_SUITE("host") {
             require_throws_naming([&] { copy.open(); }, {"manifest.json", engram_name, "4096", "65536"});
         }
         SUBCASE("a role on a fixed name") {
-            edit_manifest(copy, [](json& m) { entry(m, shard_name(1))["role"] = "engram"; });
-            require_throws_naming([&] { copy.open(); }, {"manifest.json", shard_name(1), "engram", "ista-shard"});
+            edit_manifest(copy, [](json& m) { entry(m, profile_name)["role"] = "engram"; });
+            require_throws_naming([&] { copy.open(); }, {"manifest.json", profile_name, "engram", "usage-profile"});
         }
         SUBCASE("a name listed twice") {
             edit_manifest(copy, [](json& m) { m["files"].push_back(entry(m, profile_name)); });
@@ -659,13 +611,6 @@ TEST_SUITE("host") {
 
     TEST_CASE("modeldir: a file of another size throws naming it and both sizes") {
         const ModelCopy copy;
-        SUBCASE("one byte appended to a shard") {
-            const auto path = copy / shard_name(2);
-            const auto size = std::filesystem::file_size(path);
-            std::ofstream(path, std::ios::binary | std::ios::app).put('\0');
-            require_throws_naming(
-                [&] { copy.open(); }, {shard_name(2), std::to_string(size + 1), std::to_string(size)});
-        }
         SUBCASE("the profile truncated by one byte") {
             const auto path = copy / profile_name;
             const auto size = std::filesystem::file_size(path);
@@ -746,15 +691,14 @@ TEST_SUITE("host") {
     TEST_CASE("modeldir: the 40-layer shape throws naming the Pack and both layer counts") {
         const int layers = shape_from_record().layers;
         require_throws_naming(
-            [] { (void)ModelDir::open(fixture("model"), deepseek_files()); },
-            {pack_name, std::to_string(layers), "40"});
+            [] { (void)ModelDir::open(fixture("model"), qwen4_files()); }, {pack_name, std::to_string(layers), "40"});
     }
 
     TEST_CASE("modeldir: one ModelShape field changed throws naming the first file holding it") {
         const ModelShape good = shape_from_record();
         auto check = [](ModelShape shape, const std::string& file, std::uint64_t found, std::uint64_t expected) {
             require_throws_naming(
-                [&] { (void)ModelDir::open(fixture("model"), deepseek_files(shape)); },
+                [&] { (void)ModelDir::open(fixture("model"), qwen4_files(shape)); },
                 {file, std::to_string(found), std::to_string(expected)});
         };
         SUBCASE("layers") {
@@ -772,11 +716,6 @@ TEST_SUITE("host") {
             s.hidden += 256;
             check(s, pack_name, good.hidden, s.hidden);
         }
-        SUBCASE("ista_tensors") {
-            ModelShape s = good;
-            s.ista_tensors += 1;
-            check(s, shard_name(0), good.ista_tensors, s.ista_tensors);
-        }
     }
 
     // ModelShape::intermediate is checked on the Coded Pack's [N, K] only.
@@ -788,7 +727,7 @@ TEST_SUITE("host") {
         ModelShape s = good;
         s.intermediate += 256;
         require_throws_naming(
-            [&] { (void)ModelDir::open(fixture("model"), deepseek_files(s)); },
+            [&] { (void)ModelDir::open(fixture("model"), qwen4_files(s)); },
             {coded_name,
              "layers.0.ffn.experts.0.w1.weight",
              nk(good.intermediate, good.hidden),
@@ -815,7 +754,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("modeldir: verify_full passes with 1 and 8 threads, reporting every listed file") {
-        const ModelDir model = ModelDir::open(fixture("model"), deepseek_files(shape_from_record()));
+        const ModelDir model = ModelDir::open(fixture("model"), qwen4_files(shape_from_record()));
         for (const unsigned threads : {1u, 8u}) {
             CAPTURE(threads);
             check_progress(verify(model, threads), listed_names());
@@ -858,26 +797,17 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("modeldir: verify_full throws at a flipped byte of a whole-file entry naming it") {
-        std::vector<std::pair<std::string, std::uint64_t>> flips;
-        for (std::uint32_t i = 0; i < ttiom::IstaGguf::shard_count; ++i) {
-            const json& t = record()["ista"]["shards"][i]["tensors"][0];
-            flips.emplace_back(shard_name(i), t["offset"].get<std::uint64_t>() + t["size"].get<std::uint64_t>() / 2);
-        }
-        flips.emplace_back(profile_name, 128 + 8 * 3);
-        for (const auto& [name, offset] : flips) {
-            CAPTURE(name);
-            const ModelCopy copy;
-            const ModelDir model = copy.open();
-            flip(copy / name, offset);
-            require_throws_naming([&] { model.verify_full(8); }, {name, record_checksum(name)});
-        }
+        const ModelCopy copy;
+        const ModelDir model = copy.open();
+        flip(copy / profile_name, 128 + 8 * 3);
+        require_throws_naming([&] { model.verify_full(8); }, {profile_name, record_checksum(profile_name)});
     }
 
     TEST_CASE("modeldir: verify_full throws at a listed file resized after open") {
         const ModelCopy copy;
         const ModelDir model = copy.open();
-        std::ofstream(copy / shard_name(3), std::ios::binary | std::ios::app).put('\0');
-        require_throws_naming([&] { model.verify_full(2); }, {shard_name(3), "size"});
+        std::ofstream(copy / profile_name, std::ios::binary | std::ios::app).put('\0');
+        require_throws_naming([&] { model.verify_full(2); }, {profile_name, "size"});
     }
 
     TEST_CASE("modeldir: verify_full combines the pieces of an extra file of 2^28 + 1 bytes") {
@@ -926,9 +856,9 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("modeldir: the directory gives the Coded Pack") {
-        const ModelDir model = ModelDir::open(fixture("model"), deepseek_files(shape_from_record()));
+        const ModelDir model = ModelDir::open(fixture("model"), qwen4_files(shape_from_record()));
         CHECK(model.manifest()["version"] == json::array({1, 2}));
-        CHECK(model.manifest()["files"].size() == 9);
+        CHECK(model.manifest()["files"].size() == 4);
         const ttiom::CodedPack& coded = model.coded_pack();
         CHECK(coded.metadata().path() == fixture("model") / coded_name);
         CHECK(coded.layers() == shape_from_record().layers);
@@ -998,114 +928,26 @@ TEST_SUITE("host") {
         require_throws_naming([&] { model.verify_full(4); }, {coded_name, tensor});
     }
 
-    TEST_CASE("modeldir: host the directory gives the Host Pack, and verify_full hashes each record once") {
-        const ModelDir model = ModelDir::open(fixture("model"), deepseek_files(shape_from_record()));
-        REQUIRE(model.has_host_pack());
-        const ttiom::HostPack& h = model.host_pack();
-        CHECK(h.metadata().path() == fixture("model") / host_name);
-        CHECK(h.layers() == shape_from_record().layers);
-        CHECK(h.checksum(0, 1).hex() == record()["host"]["records"][1]["checksum"].get<std::string>());
-        const Progress calls = verify(model, 4);
-        check_progress(calls, listed_names());
-        // The header's report, then one per record: every record hashed once (each is one piece).
-        CHECK(calls.at(host_name).size() == 1 + record()["host"]["records"].size());
-    }
-
-    TEST_CASE("modeldir: host a directory without its entry passes both checks, and host_pack() names the step") {
-        const auto check = [](const std::filesystem::path& dir) {
-            const ModelDir model = ModelDir::open(dir, deepseek_files(shape_from_record()));
-            CHECK_FALSE(model.has_host_pack());
-            CHECK(model.manifest()["files"].size() == 8);
-            CHECK_THROWS_WITH_AS(
-                (void)model.host_pack(),
-                ((dir / host_name).string() + ": not in manifest.json; run ttiom-convert host-pack").c_str(),
-                LoadError);
-            model.verify_full(4);
-        };
-        SUBCASE("[1, 1]") { check(fixture(modeldir_record()["no_host"].get<std::string>())); }
-        SUBCASE("[1, 2]") {
-            const ModelCopy copy;
-            edit_manifest(copy, [&](json& m) {
-                json& files = m["files"];
-                files.erase(
-                    std::remove_if(files.begin(), files.end(), [](const json& f) { return f["name"] == host_name; }),
-                    files.end());
-            });
-            std::filesystem::remove(copy / host_name);
-            check(copy.dir);
-        }
-    }
-
-    TEST_CASE("modeldir: host a wrong size, a flipped header byte or other shards throw naming host-pack.gguf") {
-        {
-            const ModelCopy copy;
-            edit_manifest(
-                copy, [&](json& m) { entry(m, host_name)["size"] = entry(m, host_name)["size"].get<int>() + 4096; });
-            require_throws_naming([&] { copy.open(); }, {host_name, "size"});
-        }
-        {
-            const ModelCopy copy;
-            sparse_host_pack(copy, false);
-            REQUIRE_NOTHROW(copy.open());  // the manifest pins the sparse header
-            const std::string pinned = entry_checksum(copy, host_name);
-            flip(copy / host_name, filler_offset(copy / host_name, "ttiom-host.header_pad", pack_d, 0x00));
-            require_throws_naming([&] { copy.open(); }, {host_name, pinned});
-        }
-        {
-            const ModelCopy copy;
-            const std::string shard = shard_name(2);
-            edit_manifest(copy, [&](json& m) { entry(m, shard)["checksum"] = std::string(32, '0'); });
-            require_throws_naming([&] { copy.open(); }, {host_name, "ttiom-host.source.checksum[2]", shard});
-        }
-    }
-
-    TEST_CASE("modeldir: host verify_full names a flipped record byte and passes a flipped padding byte") {
-        const json& records = record()["host"]["records"];
-        const json& first = records[0];
-        const json& other = records[3];
-        const ModelCopy copy;
-        sparse_host_pack(copy, true);
-        const ModelDir model = copy.open();
-        REQUIRE(first["size"].get<std::uint64_t>() % 4096 != 0);
-        flip(copy / host_name, first["offset"].get<std::uint64_t>() + first["size"].get<std::uint64_t>() + 7);
-        model.verify_full(4);  // the padding is not covered
-        flip(copy / host_name, other["offset"].get<std::uint64_t>() + 1000);
-        require_throws_naming([&] { model.verify_full(4); }, {host_name, other["name"].get<std::string>()});
-    }
-
     // After the ModelCopy cases above, which pay for the process's scratch copy (scratch_file).
-    TEST_CASE(
-        "modeldir: files a directory without ISTA shards or Usage Profile opens under a Model without them, not with a "
-        "Host Pack") {
-        std::vector<std::string> dropped = shard_names();
-        dropped.push_back(profile_name);
+    TEST_CASE("modeldir: files a directory without Usage Profile opens under a Model where it is optional") {
+        const std::vector<std::string> dropped{profile_name};
         const ModelCopy copy;
         drop_entries(copy, dropped);
         {
-            const ModelDir model = ModelDir::open(copy.dir, without_shards());
-            check_progress(verify(model, 4), listed_names_but(dropped));  // host-pack.gguf a plain entry
-            CHECK_THROWS_WITH_AS(
-                (void)model.ista(), ((copy / shard_name(0)).string() + ": not in manifest.json").c_str(), LoadError);
+            const ModelDir model = ModelDir::open(copy.dir, with_optional_profile());
+            check_progress(verify(model, 4), listed_names_but(dropped));
         }
         require_throws_naming(
-            [&] { (void)ModelDir::open(copy.dir, deepseek_files(shape_from_record())); },
-            {"manifest.json", "no entry for " + shard_name(0)});
-        // The Host Pack listed, its sources' ISTA shards optional and not held.
-        const ModelFiles host_without_shards{
-            .required = {FileRole::device_pack, FileRole::coded_pack, FileRole::engram},
-            .optional = {FileRole::ista_shards, FileRole::host_pack, FileRole::usage_profile},
-            .shape = shape_from_record()};
-        require_throws_naming(
-            [&] { (void)ModelDir::open(copy.dir, host_without_shards); }, {host_name, "no ISTA shards"});
+            [&] { (void)ModelDir::open(copy.dir, qwen4_files(shape_from_record())); },
+            {"manifest.json", "no entry for " + profile_name});
     }
 
     TEST_CASE("modeldir: files an optional Usage Profile that is listed is checked") {
         const ModelCopy copy;
-        drop_entries(copy, shard_names());
         set_byte(copy / profile_name, 7, 'X');
         refresh_entry(copy, profile_name);
         require_throws_naming(
-            [&] { (void)ModelDir::open(copy.dir, without_shards()); }, {profile_name, "TTIOM-UX", "TTIOM-UP"});
+            [&] { (void)ModelDir::open(copy.dir, with_optional_profile()); }, {profile_name, "TTIOM-UX", "TTIOM-UP"});
     }
 
     TEST_CASE("modeldir: files open refuses a file set it cannot check") {
@@ -1132,16 +974,6 @@ TEST_SUITE("host") {
                 },
                 "engram");
         }
-        SUBCASE("the Host Pack without the ISTA shards") {
-            require_invalid_naming(
-                [&] {
-                    (void)ModelDir::open(
-                        fixture("model"),
-                        ModelFiles{
-                            .required = {FileRole::device_pack}, .optional = {FileRole::host_pack}, .shape = shape});
-                },
-                "host_pack");
-        }
     }
 
     TEST_CASE("modeldir: the converter's mini Qwen directories open with the roles of Qwen's rules") {
@@ -1151,8 +983,7 @@ TEST_SUITE("host") {
             {.layers = s["layers"].get<int>(),
              .experts = s["experts"].get<int>(),
              .hidden = s["hidden"].get<std::uint32_t>(),
-             .intermediate = s["intermediate"].get<std::uint32_t>(),
-             .ista_tensors = 0});
+             .intermediate = s["intermediate"].get<std::uint32_t>()});
         const ModelDir dir = ModelDir::open(fixture(q["dir"].get<std::string>()), files);
         const ttiom::DevicePack& pack = dir.device_pack();
         CHECK(pack.version_major() == 3);

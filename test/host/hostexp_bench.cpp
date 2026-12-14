@@ -1,32 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// hostexp_bench: the IQ2_XS Host Form's HostKernel (the engine's Cold Experts' FFN) on the
-// Host Pack records of layers 0, 17, 23 and 25, for decode (1 row, 6 experts), batches of R
-// rows per expert over 64 experts, n sessions in decode (G=n: n rows, row i in group i, 6 picks
-// each, shared experts or spread over 384) and a prefill chunk (2,048 rows, layer 0).
+// hostexp_bench: the MXFP4 and BFP8_b Host Forms' HostKernels on Coded Pack records or synthetic records.
 // Prints a Markdown table: ms per run, rows/s and GB/s of expert weights read (the record
-// of each distinct picked expert), per core set and kernel set, and optionally the DRAM read
-// ceiling of the same core set. Built, not registered in
-// ctest; run it under `scripts/device-run --device --ram` (timing-sensitive). How to
-// run and read it: docs/PERF.md § Host kernels.
+// of each distinct picked expert), per core set, and optionally the DRAM read ceiling of the
+// same core set. Built, not registered in ctest; run it under `scripts/device-run --device --ram`
+// (timing-sensitive). How to run and read it: docs/PERF.md § Host kernels.
 //
-//   hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both]
-//                 [--path auto|vec_dot|tiled|both] [--stream]
-//   hostexp_bench --idle-us N [--spin-us N] [--cpus LIST | --unpinned N]... [--seconds S]
-//   hostexp_bench --form mxfp4 [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds S] [--stream]
+//   hostexp_bench [--form mxfp4] [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds S] [--stream]
 //   hostexp_bench --form bfp8_b|mxfp4 --synthetic --dim D --inter I --k K --experts E [--cases ...] [--cpus ...]...
 //                 [--seconds S] [--stream]
 //
 // Without --cpus or --unpinned: the core sets 0-15 (16 threads) and 2-15 (one worker per core from the third). --cpus:
 // one pinned worker per CPU; --unpinned N: N workers that the OS places over the process's affinity at start. Each
 // pool's placement column names the L3 groups (CCDs, from sysfs, printed first) its CPUs are on.
-// --kernels: the vec_dot path's kernels (experts with < tiled_min_rows rows): ggml's AVX2
-// vec_dots, ttiom's AVX-512 rows, or both in turn per case (default). --path: every expert's
-// path: by its rows (auto, as the engine), forced to the vec_dots or the tiled kernel, or
-// both in turn for the cases from R=7 on (default; auto below). --stream: each worker reads
-// its share of a 2 GiB buffer with 512-bit loads, best of 5, printed as GB/s.
-// The records are read by O_DIRECT from $TTIOM_MODEL_DIR/host-pack.gguf (only the cases' experts, at most 16 GB).
-// --form mxfp4: the MXFP4 HostKernel on $TTIOM_MODEL_DIR/coded-pack.gguf's records instead (mxfp4_mode).
+// --stream: each worker reads its share of a 2 GiB buffer with 512-bit loads, best of 5, printed as GB/s.
+// --form mxfp4: the MXFP4 HostKernel on $TTIOM_MODEL_DIR/coded-pack.gguf's records (mxfp4_mode).
 // --synthetic: the BFP8_b or MXFP4 kernel on synthetic records in RAM at the given dims, no model (synthetic_mode).
 
 #include <immintrin.h>
@@ -52,7 +40,6 @@
 #include "bfp8.hpp"
 #include "coded.hpp"
 #include "host/bfp8_form.hpp"
-#include "host/kernels.hpp"
 #include "host/mxfp4_form.hpp"
 #include "host_test.hpp"
 #include "synthetic.hpp"
@@ -63,23 +50,22 @@
 using ttiom::host::ColdPick;
 using ttiom::host::ThreadPool;
 using ttiom::host::ThreadPoolOptions;
-using ttiom::host::detail::Path;
 
 namespace {
 
-constexpr int hidden = 5120;
-constexpr int layers[] = {0, 17, 23, 25};
+constexpr int hidden = 2048;
+constexpr int qwen4_experts = 256;
+constexpr int qwen4_k = 8;
 
-ttiom::ModelFiles deepseek_files() {
+ttiom::ModelFiles qwen4_files() {
     return {
         .required =
             {ttiom::FileRole::device_pack,
              ttiom::FileRole::coded_pack,
              ttiom::FileRole::engram,
-             ttiom::FileRole::ista_shards,
              ttiom::FileRole::usage_profile},
-        .optional = {ttiom::FileRole::host_pack},
-        .shape = {.layers = 40, .experts = 384, .hidden = 5120, .intermediate = 2304, .ista_tensors = 1008}};
+        .optional = {ttiom::FileRole::coded_pack_bfp8},
+        .shape = {.layers = 40, .experts = 256, .hidden = 2048, .intermediate = 512}};
 }
 
 struct Case {
@@ -90,82 +76,6 @@ struct Case {
     int expert_rows;                            // rows per expert
     std::vector<int> layers = {0, 17, 23, 25};  // run in turn
 };
-
-Case decode_case() {
-    Case c{"decode", 1, {}, 6, 1};
-    for (int i = 0; i < 6; ++i) {
-        c.picks.push_back({0, 17 + 61 * i, 0.25F});
-    }
-    return c;
-}
-
-// 64 experts (every 6th), each with exactly rows_per_expert rows; picks laid out
-// expert-minor so each row's (at most) 6 picks are distinct experts.
-Case batch_case(int rows_per_expert) {
-    const int n_picks = 64 * rows_per_expert;
-    Case c{"R=" + std::to_string(rows_per_expert), (n_picks + 5) / 6, {}, 64, rows_per_expert};
-    for (int p = 0; p < n_picks; ++p) {
-        c.picks.push_back({p / 6, 6 * (p % 64), 0.25F});
-    }
-    return c;
-}
-
-// n sessions in decode: n rows, row i in group i with 6 picks. shared: every row picks the decode case's 6 experts;
-// spread: 6 distinct experts per row, drawn uniform over the layer's 384 (seeded). One path (no expert reaches the
-// tiled threshold), so expert_rows = 1: the vec_dot path only.
-Case group_case(int n, bool shared, std::uint64_t seed) {
-    Case c{"G=" + std::to_string(n) + (shared ? " shared" : " spread"), n, {}, 0, 1};
-    const Case decode = decode_case();
-    ttiom::test::host::Rng rng(seed);
-    std::vector<bool> used(384, false);
-    for (int r = 0; r < n; ++r) {
-        std::vector<int> experts;
-        if (shared) {
-            for (const ColdPick& p : decode.picks) {
-                experts.push_back(p.expert);
-            }
-        } else {
-            while (experts.size() < 6) {
-                const int e = static_cast<int>(rng.below(384));
-                if (std::find(experts.begin(), experts.end(), e) == experts.end()) {
-                    experts.push_back(e);
-                }
-            }
-        }
-        for (const int e : experts) {
-            c.picks.push_back({r, e, 0.25F, r});
-            used[static_cast<std::size_t>(e)] = true;
-        }
-    }
-    c.experts = static_cast<int>(std::count(used.begin(), used.end(), true));
-    return c;
-}
-
-// A prefill chunk: 2,048 rows, 6 distinct experts per row drawn uniform over 384 (seed 2048), layer 0, as
-// MXFP4-KERNEL-BENCH's branch. expert_rows: its mean, 32.
-Case chunk_case() {
-    Case c{"chunk", 2048, {}, 0, 32, {0}};
-    ttiom::test::host::Rng rng(2048);
-    std::vector<bool> used(384, false);
-    for (int r = 0; r < c.n_rows; ++r) {
-        std::vector<int> experts;
-        while (experts.size() < 6) {
-            const int e = static_cast<int>(rng.below(384));
-            if (std::find(experts.begin(), experts.end(), e) == experts.end()) {
-                experts.push_back(e);
-            }
-        }
-        for (const int e : experts) {
-            c.picks.push_back({r, e, 0.25F});
-            used[static_cast<std::size_t>(e)] = true;
-        }
-    }
-    c.experts = static_cast<int>(std::count(used.begin(), used.end(), true));
-    return c;
-}
-
-// An expert's record: its gate, up and down slices.
-std::uint64_t layer_bytes(const ttiom::host::HostForm& form, int layer) { return form.locate(layer, 0).size; }
 
 // The 1-minute load and /proc/pressure/io's full avg60.
 std::string machine_load() {
@@ -392,97 +302,13 @@ private:
     std::map<std::pair<int, int>, const std::byte*> where_;
 };
 
-// The case's picks at layer l with their records.
-std::vector<ColdPick> with_records(const Records& rec, const Case& c, int l) {
-    std::vector<ColdPick> p = c.picks;
-    for (ColdPick& q : p) {
-        q.record = rec.get(l, q.expert);
-    }
-    return p;
-}
-
-// The kernel's run on the case's picks at layer l, their records filled in (Records::picks).
-void run_kernel(
-    ttiom::host::HostKernel& k,
-    int l,
-    const std::vector<float>& x,
-    int rows,
-    const std::vector<ColdPick>& p,
-    std::vector<float>& y) {
-    k.start(l, x, rows, p, y, -1, {});
-    k.wait();
-}
-
-int wake_mode(
-    const ttiom::host::HostForm& form,
-    const Records& rec,
-    const std::vector<Pool>& pools,
-    int idle_us,
-    int spin_us,
-    double seconds,
-    std::vector<float>& x,
-    std::vector<float>& y) {
-    const Case c = decode_case();
-    const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
-    const auto median = [](std::vector<double> v) {
-        std::sort(v.begin(), v.end());
-        return v.empty() ? 0.0 : v[v.size() / 2];
-    };
-    std::printf("idle %d us, spin_us %d\n\n", idle_us, spin_us);
-    std::printf(
-        "| core set | threads | placement | runs | wake ms | cpu ms | seen ms |\n|---|---|---|---|---|---|---|\n");
-    for (const Pool& p : pools) {
-        ThreadPoolOptions options = p.options;
-        if (spin_us >= 0) {
-            options.spin_us = spin_us;
-        }
-        ThreadPool pool(options);
-        const auto kernel = form.make_kernel(pool, c.n_rows);
-        std::map<int, std::vector<ColdPick>> picks;
-        for (const int l : layers) {
-            picks[l] = with_records(rec, c, l);
-            run_kernel(*kernel, l, x, c.n_rows, picks[l], y);
-        }
-        std::vector<double> wake, cpu, seen;
-        const auto start = std::chrono::steady_clock::now();
-        while (ms(std::chrono::steady_clock::now() - start) < seconds * 1e3) {
-            for (const int l : layers) {
-                std::this_thread::sleep_for(std::chrono::microseconds(idle_us));
-                kernel->start(l, x, c.n_rows, picks[l], y, -1, {});
-                const ttiom::host::JobTimes t = kernel->wait();
-                const auto back = std::chrono::steady_clock::now();
-                wake.push_back(ms(t.first_task - t.start));
-                cpu.push_back(ms(t.done - t.start));
-                seen.push_back(ms(back - t.done));
-            }
-        }
-        std::printf(
-            "| %s | %d | %s | %zu | %.4f | %.4f | %.4f |\n",
-            p.set.c_str(),
-            pool.size(),
-            p.placement.c_str(),
-            cpu.size(),
-            median(wake),
-            median(cpu),
-            median(seen));
-        std::fflush(stdout);
-    }
-    std::printf("\nend: %s\n", machine_load().c_str());
-    return 0;
-}
-
-// --form mxfp4 (from MXFP4-KERNEL-BENCH's branch, research/mxfp4-kernel-bench 1e109c0): the MXFP4 HostKernel on
-// Coded Pack records. decode: 1 row, experts 17 + 61i; G=8 / G=32 spread: 32 rows of 6 distinct experts uniform over
-// 384 (seed 132), G=8 their first 8 rows; these rotate over layers 0, 17, 23, 25. chunk: 2,048 rows, 6 distinct
-// uniform experts each (seed 2048), layer 0; R=r: 64 experts (every 6th) × r rows, layer 0. The records of decode and
-// G (11.4 GB), then of chunk and R (layer 0's 384, 7.2 GB), are read in turn, at most 12 GB at once.
-std::vector<ColdPick> spread(int rows, std::uint64_t seed) {
+std::vector<ColdPick> spread_of(int rows, int k, int experts, std::uint64_t seed) {
     ttiom::test::host::Rng rng(seed);
     std::vector<ColdPick> p;
     for (int r = 0; r < rows; ++r) {
         std::vector<int> ex;
-        while (ex.size() < 6) {
-            const int e = static_cast<int>(rng.below(384));
+        while (static_cast<int>(ex.size()) < k) {
+            const int e = static_cast<int>(rng.below(static_cast<std::size_t>(experts)));
             if (std::find(ex.begin(), ex.end(), e) == ex.end()) {
                 ex.push_back(e);
             }
@@ -494,14 +320,18 @@ std::vector<ColdPick> spread(int rows, std::uint64_t seed) {
     return p;
 }
 
-int distinct(const std::vector<ColdPick>& p) {
-    std::vector<bool> u(384);
+int distinct_of(const std::vector<ColdPick>& p, int experts) {
+    std::vector<bool> u(static_cast<std::size_t>(experts));
     for (const auto& q : p) {
         u[static_cast<std::size_t>(q.expert)] = true;
     }
     return static_cast<int>(std::count(u.begin(), u.end(), true));
 }
 
+// --form mxfp4: the MXFP4 HostKernel on Qwen4's Coded Pack records (40 layers, 256 experts, k = 8, dim = 2048,
+// inter = 512). decode: 1 row, experts 17 + 31i (i = 0..7); G=8 / G=32 spread: 32 rows of 8 distinct experts
+// uniform over 256 (seed 132), G=8 their first 8 rows; these rotate over layers 0, 17, 23, 25. chunk: 2,048 rows,
+// 8 distinct uniform experts each (seed 2048), layer 0; R=r: 64 experts (every 4th) × r rows, layer 0.
 // The branch's FNV-1a offset basis (a digit short of the standard one): with it, the y hashes compare with
 // MXFP4-KERNEL-BENCH's K-BF16 tables.
 constexpr std::uint64_t branch_basis = 1469598103934665603ULL;
@@ -518,27 +348,28 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
     const std::vector<int> rot = {0, 17, 23, 25};
     std::vector<std::vector<Case>> groups(2);  // records read per group
     if (want("decode")) {
-        Case c{"decode", 1, {}, 6, 1, rot};
-        for (int i = 0; i < 6; ++i) {
-            c.picks.push_back({0, 17 + 61 * i, 0.25F});
+        Case c{"decode", 1, {}, qwen4_k, 1, rot};
+        for (int i = 0; i < qwen4_k; ++i) {
+            c.picks.push_back({0, 17 + 31 * i, 0.25F});
         }
         groups[0].push_back(c);
     }
     if (want("G")) {
-        const auto g32 = spread(32, 132);
-        const std::vector<ColdPick> g8(g32.begin(), g32.begin() + 48);
-        groups[0].push_back({"G=8 spread", 8, g8, distinct(g8), 1, rot});
-        groups[0].push_back({"G=32 spread", 32, g32, distinct(g32), 1, rot});
+        const auto g32 = spread_of(32, qwen4_k, qwen4_experts, 132);
+        const std::vector<ColdPick> g8(g32.begin(), g32.begin() + 8 * qwen4_k);
+        groups[0].push_back({"G=8 spread", 8, g8, distinct_of(g8, qwen4_experts), 1, rot});
+        groups[0].push_back({"G=32 spread", 32, g32, distinct_of(g32, qwen4_experts), 1, rot});
     }
     if (want("chunk")) {
-        const auto p = spread(2048, 2048);
-        groups[1].push_back({"chunk", 2048, p, distinct(p), 32, {0}});
+        const auto p = spread_of(2048, qwen4_k, qwen4_experts, 2048);
+        groups[1].push_back({"chunk", 2048, p, distinct_of(p, qwen4_experts), 32, {0}});
     }
     if (want("R")) {
+        constexpr int every = qwen4_experts / 64;
         for (const int r : {1, 2, 4, 8, 16, 32, 64, 128, 256}) {
-            Case c{"R=" + std::to_string(r), (64 * r + 5) / 6, {}, 64, r, {0}};
+            Case c{"R=" + std::to_string(r), (64 * r + qwen4_k - 1) / qwen4_k, {}, 64, r, {0}};
             for (int q = 0; q < 64 * r; ++q) {
-                c.picks.push_back({q / 6, 6 * (q % 64), 0.25F});
+                c.picks.push_back({q / qwen4_k, every * (q % 64), 0.25F});
             }
             groups[1].push_back(c);
         }
@@ -547,8 +378,11 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
         std::fprintf(stderr, "hostexp_bench: --form mxfp4 needs --cases of decode,G,chunk,R\n");
         return 64;
     }
-    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, deepseek_files());
-    const auto form = ttiom::host::make_host_form(ttiom::host::FormKind::mxfp4, dir, ttiom::test::host::deepseek_shape);
+    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, qwen4_files());
+    const auto form = ttiom::host::make_host_form(
+        ttiom::host::FormKind::mxfp4,
+        dir,
+        ttiom::moe::MoeShape{.layers = 40, .experts = 256, .k = 8, .dim = 2048, .inter = 512, .swiglu_limit = 0.0F});
     int max_rows = 1;
     for (const auto& g : groups) {
         for (const auto& c : g) {
@@ -657,32 +491,6 @@ struct SynthCase {
     int n_rows;
     std::vector<std::vector<ColdPick>> sets;  // rotated per run
 };
-
-std::vector<ColdPick> spread_of(int rows, int k, int experts, std::uint64_t seed) {
-    ttiom::test::host::Rng rng(seed);
-    std::vector<ColdPick> p;
-    for (int r = 0; r < rows; ++r) {
-        std::vector<int> ex;
-        while (static_cast<int>(ex.size()) < k) {
-            const int e = static_cast<int>(rng.below(static_cast<std::size_t>(experts)));
-            if (std::find(ex.begin(), ex.end(), e) == ex.end()) {
-                ex.push_back(e);
-            }
-        }
-        for (const int e : ex) {
-            p.push_back({r, e, 0.25F});
-        }
-    }
-    return p;
-}
-
-int distinct_of(const std::vector<ColdPick>& p, int experts) {
-    std::vector<bool> u(static_cast<std::size_t>(experts));
-    for (const auto& q : p) {
-        u[static_cast<std::size_t>(q.expert)] = true;
-    }
-    return static_cast<int>(std::count(u.begin(), u.end(), true));
-}
 
 struct SynthShape {
     std::string form;  // bfp8_b or mxfp4
@@ -872,15 +680,12 @@ int synthetic_mode(
 int run(int argc, char** argv) {
     std::vector<std::pair<bool, std::string>> pool_args;  // (unpinned, LIST or N) in command-line order
     double seconds = 2.0;
-    std::string kernels = "both";
-    std::string path = "both";
     bool stream = false;
-    int idle_us = 0;   // the wake mode: the decode case only, the caller idle N µs between runs (A_L's ≈ 5,000)
-    int spin_us = -1;  // the pool's spin_us (default: ThreadPoolOptions')
-    std::string form = "records";
+    std::string form = "mxfp4";
     std::string mx_cases = "decode,G,chunk,R";
     bool synthetic = false;
     SynthShape synth;
+    bool bad_arg = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpus") == 0 && i + 1 < argc) {
             pool_args.emplace_back(false, argv[++i]);
@@ -888,16 +693,8 @@ int run(int argc, char** argv) {
             pool_args.emplace_back(true, argv[++i]);
         } else if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             seconds = std::atof(argv[++i]);
-        } else if (std::strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) {
-            kernels = argv[++i];
-        } else if (std::strcmp(argv[i], "--path") == 0 && i + 1 < argc) {
-            path = argv[++i];
         } else if (std::strcmp(argv[i], "--stream") == 0) {
             stream = true;
-        } else if (std::strcmp(argv[i], "--idle-us") == 0 && i + 1 < argc) {
-            idle_us = std::atoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--spin-us") == 0 && i + 1 < argc) {
-            spin_us = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--form") == 0 && i + 1 < argc) {
             form = argv[++i];
         } else if (std::strcmp(argv[i], "--cases") == 0 && i + 1 < argc) {
@@ -913,55 +710,20 @@ int run(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--experts") == 0 && i + 1 < argc) {
             synth.experts = std::atoi(argv[++i]);
         } else {
-            kernels = "";
+            bad_arg = true;
             break;
         }
     }
-    if ((kernels != "ggml" && kernels != "own" && kernels != "both") ||
-        (path != "auto" && path != "vec_dot" && path != "tiled" && path != "both") ||
-        (form != "records" && form != "mxfp4" && !(synthetic && form == "bfp8_b")) ||
-        (synthetic && form == "records")) {
+    if (bad_arg || (form != "mxfp4" && !(synthetic && form == "bfp8_b"))) {
         std::fprintf(
             stderr,
-            "usage: hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both]\n"
-            "                     [--path auto|vec_dot|tiled|both] [--stream]\n"
-            "       hostexp_bench --idle-us N [--spin-us N] [--cpus LIST | --unpinned N]... [--seconds S]\n"
-            "       hostexp_bench --form mxfp4 [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds "
+            "usage: hostexp_bench [--form mxfp4] [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds "
             "S] [--stream]\n"
             "       hostexp_bench --form bfp8_b|mxfp4 --synthetic --dim D --inter I --k K --experts E\n"
             "                     [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds S] "
             "[--stream]\n");
         return 64;
     }
-    std::vector<bool> forced_ggml;  // per kernel set
-    if (kernels != "own") {
-        forced_ggml.push_back(true);
-    }
-    if (kernels != "ggml") {
-        forced_ggml.push_back(false);
-    }
-    // A case's runs: (tiled, forced ggml) per path and, on the vec_dot path, kernel set.
-    const auto variants = [&](const Case& c) {
-        std::vector<bool> tiled;
-        if (path == "vec_dot" || path == "tiled") {
-            tiled.push_back(path == "tiled");
-        } else if (path == "both" && c.expert_rows >= 7) {
-            tiled = {false, true};
-        } else {
-            tiled.push_back(ttiom::host::detail::tiled_for(c.expert_rows));
-        }
-        std::vector<std::pair<bool, bool>> out;
-        for (const bool t : tiled) {
-            if (t) {
-                out.emplace_back(true, false);
-            } else {
-                for (const bool ggml : forced_ggml) {
-                    out.emplace_back(false, ggml);
-                }
-            }
-        }
-        return out;
-    };
     if (pool_args.empty()) {
         pool_args = {{false, "0-15"}, {false, "2-15"}};
     }
@@ -995,137 +757,16 @@ int run(int argc, char** argv) {
             pools.push_back({arg, ThreadPoolOptions{cpus}, placement_of(cpus, group)});
         }
     }
-    if (form == "mxfp4" || synthetic) {
-        std::printf("start: %s\n", machine_load().c_str());
-        for (std::size_t g = 0; g < l3_lists.size(); ++g) {
-            std::printf("L3 %zu: CPUs %s\n", g, l3_lists[g].c_str());
-        }
-        std::printf("\n");
-        if (synthetic) {
-            synth.form = form;
-            return synthetic_mode(pools, synth, mx_cases, seconds, stream);
-        }
-        return mxfp4_mode(pools, mx_cases, seconds, stream);
-    }
-    const char* model = std::getenv("TTIOM_MODEL_DIR");
-    if (model == nullptr || *model == '\0') {
-        std::fprintf(stderr, "hostexp_bench: set TTIOM_MODEL_DIR\n");
-        return 64;
-    }
-    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, deepseek_files());
-    const auto iq2 = ttiom::host::make_host_form(ttiom::host::FormKind::iq2_xs, dir, ttiom::test::host::deepseek_shape);
-
-    std::vector<Case> cases{decode_case()};
-    for (const int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32, 48, 64, 128, 256}) {
-        cases.push_back(batch_case(r));
-    }
-    for (const int n : {8, 32}) {
-        cases.push_back(group_case(n, true, 0));
-        cases.push_back(group_case(n, false, 100 + static_cast<std::uint64_t>(n)));
-    }
-    cases.push_back(chunk_case());
-    int max_rows = 1;
-    for (const auto& c : cases) {
-        max_rows = std::max(max_rows, c.n_rows);
-    }
-    ttiom::test::host::Rng rng(7);
-    std::vector<float> x(static_cast<std::size_t>(max_rows) * hidden);
-    for (auto& v : x) {
-        v = static_cast<float>(0.4 * rng.normal());
-    }
-    std::vector<float> y(x.size());
-
     std::printf("start: %s\n", machine_load().c_str());
     for (std::size_t g = 0; g < l3_lists.size(); ++g) {
         std::printf("L3 %zu: CPUs %s\n", g, l3_lists[g].c_str());
     }
     std::printf("\n");
-    const Records rec(dir.host_pack().reader(0), *iq2, cases, 16'000'000'000ULL);
-    std::printf(
-        "records: %zu, %.2f GB (budget %.0f GB)",
-        rec.count(),
-        static_cast<double>(rec.bytes()) / 1e9,
-        static_cast<double>(rec.max_bytes()) / 1e9);
-    if (!rec.loaded()) {
-        std::printf(": over the budget, not read\n");
-        return 2;
+    if (synthetic) {
+        synth.form = form;
+        return synthetic_mode(pools, synth, mx_cases, seconds, stream);
     }
-    std::printf(
-        ", read by O_DIRECT from host-pack.gguf in %.1f s (%.2f GB/s), %s\n\n",
-        rec.load_s(),
-        static_cast<double>(rec.bytes()) / 1e9 / rec.load_s(),
-        rec.locked() ? "mlocked" : "not mlocked");
-    if (idle_us > 0) {
-        return wake_mode(*iq2, rec, pools, idle_us, spin_us, seconds, x, y);
-    }
-    std::printf("| core set | threads | placement | path | kernels | case | rows | ms per run | rows/s | GB/s |\n");
-    std::printf("|---|---|---|---|---|---|---|---|---|---|\n");
-    std::vector<std::string> ceilings;
-    for (const Pool& p : pools) {
-        const std::string& set = p.set;
-        ThreadPool pool(p.options);
-        const auto kernel = iq2->make_kernel(pool, max_rows);
-        for (const auto& c : cases) {
-            std::map<int, std::vector<ColdPick>> picks;
-            for (const int l : c.layers) {
-                picks[l] = with_records(rec, c, l);
-            }
-            for (const auto& [p_tiled, ggml] : variants(c)) {
-                // between runs: no matmul_rows runs
-                ttiom::host::detail::force_path(p_tiled ? Path::tiled : Path::vec_dot);
-                ttiom::host::detail::force_ggml_vec_dots(ggml);
-                for (const int l : c.layers) {  // warm-up, one pass per layer
-                    run_kernel(*kernel, l, x, c.n_rows, picks[l], y);
-                }
-                int runs = 0;
-                std::uint64_t bytes = 0;
-                const auto start = std::chrono::steady_clock::now();
-                double elapsed = 0;
-                do {
-                    for (const int l : c.layers) {
-                        run_kernel(*kernel, l, x, c.n_rows, picks[l], y);
-                        bytes += layer_bytes(*iq2, l) * static_cast<std::uint64_t>(c.experts);
-                        ++runs;
-                    }
-                    elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                } while (elapsed < seconds);
-                std::printf(
-                    "| %s | %d | %s | %s | %s | %s | %d | %.3f | %.0f | %.1f |\n",
-                    set.c_str(),
-                    pool.size(),
-                    p.placement.c_str(),
-                    p_tiled ? "tiled" : "vec_dot",
-                    p_tiled ? "-"
-                    : ggml  ? "ggml"
-                            : "own",
-                    c.name.c_str(),
-                    c.n_rows,
-                    1e3 * elapsed / runs,
-                    c.n_rows * runs / elapsed,
-                    static_cast<double>(bytes) / elapsed / 1e9);
-                std::fflush(stdout);
-            }
-        }
-        ttiom::host::detail::force_ggml_vec_dots(false);
-        ttiom::host::detail::force_path(Path::by_rows);
-        if (stream) {
-            char line[128];
-            std::snprintf(
-                line,
-                sizeof line,
-                "stream ceiling %s (%d threads): %.1f GB/s",
-                set.c_str(),
-                pool.size(),
-                stream_gbps(pool));
-            ceilings.emplace_back(line);
-        }
-    }
-    std::printf("\n");
-    for (const auto& line : ceilings) {
-        std::printf("%s\n", line.c_str());
-    }
-    std::printf("end: %s\n", machine_load().c_str());
-    return 0;
+    return mxfp4_mode(pools, mx_cases, seconds, stream);
 }
 
 }  // namespace

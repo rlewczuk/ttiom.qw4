@@ -112,21 +112,19 @@ ttiom_add_test(NAME host_engine_grep COMMAND sh -c "! grep -rE 'TTIOM_(CHECKPOIN
 # BATCH/TESTS' reports (ttiom-eval batch-speed and batch-quality, python/src/ttiom/eval/batch.py; default check
 # python/tests/eval/test_batch.py): each engine a nested scripts/device-run job, which inherits TTIOM_LOCKS_HELD.
 # Exit 0 means the report was written under $TTIOM_DATA_DIR/eval; there is no threshold.
-# Both pin IQ2_XS, the form the batch benchmarks are recorded at: under the hardware table's MXFP4 default
-# (16c-128, 16c-top) the entries run over their 3,600 s TIMEOUT (python/tests/eval/test_batch.py checks the pin).
 if(UV_EXECUTABLE)
   # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
   #   scripts/device-run --device --ram -- ctest --preset model -R '^batch_bench$'
   ttiom_add_test(NAME batch_bench
                  COMMAND ${UV_EXECUTABLE} run --project python --frozen ttiom-eval batch-speed
-                         --engine $<TARGET_FILE:ttiom> --timeout 3600 --set host.form=iq2_xs
+                         --engine $<TARGET_FILE:ttiom> --timeout 3600
                  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                  LABEL model TIMEOUT 3600 LOCKS device ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
   # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
   #   scripts/device-run --device --ram -- ctest --preset model -R '^batch_quality$'
   ttiom_add_test(NAME batch_quality
                  COMMAND ${UV_EXECUTABLE} run --project python --frozen ttiom-eval batch-quality
-                         --engine $<TARGET_FILE:ttiom> --timeout 3600 --set host.form=iq2_xs
+                         --engine $<TARGET_FILE:ttiom> --timeout 3600
                  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                  LABEL model TIMEOUT 3600 LOCKS device ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
 endif()

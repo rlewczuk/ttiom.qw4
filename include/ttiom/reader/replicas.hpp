@@ -31,10 +31,10 @@ class Replicas {
 public:
     // Pack::coded is `coded`, the run's Coded Pack (the DeviceForm's: coded-pack.gguf or coded-pack-bfp8.gguf),
     // one of the Model Directory's. Checks each directory in order, the first failure throwing
-    // std::runtime_error("replica <file or directory>: <why>"): it must open and hold at least one pack the manifest
-    // lists (the file of `coded`'s name, host-pack.gguf when listed); each such pack must have the manifest's size and
-    // header checksum. A copy on a disk that already has one is checked, then left out. The disk is disk_of(path) (a
-    // test seam, ReaderFiles::disk_of) or the disk of stat(path), which follows a symlink.
+    // std::runtime_error("replica <file or directory>: <why>"): it must open and hold the pack the manifest lists
+    // (the file of `coded`'s name), with the manifest's size and header checksum. A copy on a disk that already has
+    // one is checked, then left out. The disk is disk_of(path) (a test seam, ReaderFiles::disk_of) or the disk of
+    // stat(path), which follows a symlink.
     static Replicas open(
         const ModelDir&,
         const CodedPack& coded,
@@ -43,10 +43,10 @@ public:
         std::function<std::string(const std::filesystem::path&)> disk_of = {});
 
     std::span<const Copy> copies(Pack) const;  // the used ones: the Model Directory's first, then dirs in order
-    ReaderFiles files() const;                 // copies(coded/host), engram.gguf, sysfs, disk_of
+    ReaderFiles files() const;                 // copies(coded), engram.gguf, sysfs, disk_of
 
 private:
-    std::array<std::vector<Copy>, 2> copies_;
+    std::array<std::vector<Copy>, 1> copies_;
     std::filesystem::path engram_, sysfs_;
     std::function<std::string(const std::filesystem::path&)> disk_of_;
 };

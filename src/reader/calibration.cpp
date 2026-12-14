@@ -408,19 +408,17 @@ std::vector<DriveRun> run(
         std::vector<fs::path> copies, dirs;
     };
     std::vector<Group> groups;
-    for (const auto* paths : {&files.coded, &files.host}) {
-        for (const auto& path : *paths) {
-            detail::WholeDisk d = detail::disk_for(path, files.sysfs, files.disk_of);
-            auto g = std::find_if(groups.begin(), groups.end(), [&](const Group& x) { return x.disk.name == d.name; });
-            if (g == groups.end()) {
-                groups.push_back({std::move(d), {}, {}});
-                g = groups.end() - 1;
-            }
-            g->copies.push_back(path);
-            const fs::path dir = path.parent_path();
-            if (std::find(g->dirs.begin(), g->dirs.end(), dir) == g->dirs.end()) {
-                g->dirs.push_back(dir);
-            }
+    for (const auto& path : files.coded) {
+        detail::WholeDisk d = detail::disk_for(path, files.sysfs, files.disk_of);
+        auto g = std::find_if(groups.begin(), groups.end(), [&](const Group& x) { return x.disk.name == d.name; });
+        if (g == groups.end()) {
+            groups.push_back({std::move(d), {}, {}});
+            g = groups.end() - 1;
+        }
+        g->copies.push_back(path);
+        const fs::path dir = path.parent_path();
+        if (std::find(g->dirs.begin(), g->dirs.end(), dir) == g->dirs.end()) {
+            g->dirs.push_back(dir);
         }
     }
     for (const auto& g : groups) {

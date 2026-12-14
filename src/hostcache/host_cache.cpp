@@ -158,7 +158,7 @@ std::uint64_t round_up(std::uint64_t n) { return (n + kPage - 1) / kPage * kPage
 // Why reader::Reader::submit would refuse the record's read into a slot of slot_bytes (the checks it can make
 // without the pack's file size); empty: it would not.
 std::string refusal(const FileRange& f, std::uint64_t slot_bytes) {
-    if (f.file > static_cast<std::uint32_t>(reader::Pack::host)) {
+    if (f.file > static_cast<std::uint32_t>(reader::Pack::coded)) {
         return "'s file is not a reader::Pack";
     }
     if (f.offset % kPage != 0) {

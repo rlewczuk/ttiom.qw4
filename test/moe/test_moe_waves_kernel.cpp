@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// MoeStep's waves on HOST-FORM's real IQ2_XS HostKernel (005-SSD-STREAMING/HOST-TIER/OFFLINE-MISS/WAVES): layer 0's
+// MoeStep's waves on HOST-FORM's real MXFP4 HostKernel (005-SSD-STREAMING/HOST-TIER/OFFLINE-MISS/WAVES): layer 0's
 // Cold picks over test/host's synthetic records in a real HostCache behind the fake seams, its reads served in a
 // seeded random order by a thread, against the same picks all resident, bit for bit. Exits 77 on a CPU without the
-// IQ2_XS kernel's instruction sets (waves_kernel_main.cpp). Nothing is written to disk.
+// MXFP4 kernel's instruction sets (waves_kernel_main.cpp). Nothing is written to disk.
 
 #include <doctest/doctest.h>
 
@@ -23,9 +23,9 @@
 #include <vector>
 
 #include "fakes.hpp"
-#include "host/iq2xs_form.hpp"
+#include "host/mxfp4_form.hpp"
 #include "host_test.hpp"
-#include "record_fixture.hpp"
+#include "mxfp4_fixture.hpp"
 #include "synthetic.hpp"
 
 namespace {
@@ -39,31 +39,27 @@ using ttiom::reader::ReadRequest;
 using ttiom::reader::ReadResult;
 
 constexpr int kRows = 3;
-constexpr int kCold = th::record_experts;  // layer 0's experts 0..15 have records
+constexpr int kCold = th::mxfp4_experts;  // layer 0's experts 0..15 have records
 
-std::uint64_t pad() { return th::RecordModel::get().pad_rec(0); }
+constexpr std::uint64_t pad() { return th::mxfp4_record_bytes; }
 
 constexpr int kAliased = 20;  // layer 0's experts 16..19 read the records of 0..3 (BATCH-STREAM's 20 Offline Experts)
 
-// Layer 0's 16 records at their RecordModel offsets, and experts 16..19 aliased to the records of e mod 16; every
+// Layer 0's 16 records at their Mxfp4Records offsets, and experts 16..19 aliased to the records of e mod 16; every
 // other (layer, expert) at one dummy 4 KiB range past them.
 std::vector<ttiom::FileRange> model_records() {
-    const auto host = static_cast<std::uint32_t>(ttiom::reader::Pack::host);
-    std::vector<ttiom::FileRange> r(std::size_t{kLayers} * 384, {host, kCold * pad(), 4096});
+    const auto coded = static_cast<std::uint32_t>(ttiom::reader::Pack::coded);
+    std::vector<ttiom::FileRange> r(std::size_t{kLayers} * 384, {coded, kCold * pad(), 4096});
     for (int e = 0; e < kAliased; ++e) {
-        r[static_cast<std::size_t>(e)] = {host, (e % kCold) * pad(), th::RecordModel::get().rec(0)};
+        r[static_cast<std::size_t>(e)] = {coded, (e % kCold) * pad(), th::mxfp4_record_bytes};
     }
     return r;
 }
 
-// One class of slots of the largest record stride.
+// One class of slots of the record stride.
 ttiom::placement::HostBudget one_class(std::uint32_t slots, std::uint32_t floor) {
-    std::uint64_t bytes = 0;
-    for (int l = 0; l < 4; ++l) {
-        bytes = std::max(bytes, th::RecordModel::get().pad_rec(l));
-    }
     ttiom::placement::HostBudget b;
-    b.classes.push_back({.slot_bytes = bytes, .slots = slots, .reserve_floor = floor});
+    b.classes.push_back({.slot_bytes = pad(), .slots = slots, .reserve_floor = floor});
     b.record_class.assign(std::size_t{kLayers} * 384, 0);
     return b;
 }
@@ -110,7 +106,8 @@ private:
             std::this_thread::sleep_for(wait);
             const std::uint64_t at = q.range.offset;
             if (at < kCold * pad()) {
-                std::memcpy(q.dst.data(), th::RecordModel::get().record(0, static_cast<int>(at / pad())), q.range.size);
+                std::memcpy(
+                    q.dst.data(), th::Mxfp4Records::get().record(0, static_cast<int>(at / pad())), q.range.size);
             } else {
                 std::memset(q.dst.data(), 0, q.range.size);
             }
@@ -133,15 +130,8 @@ ttiom::host::ThreadPool& pool() {
     return p;
 }
 
-// RecordModel's layout with kAliased experts a layer: the kernel's pick range (its picks carry their records).
-const hd::RecordLayout& wide_layout() {
-    static const hd::RecordLayout l = [] {
-        hd::RecordLayout w = th::RecordModel::get().layout();
-        w.experts = kAliased;
-        return w;
-    }();
-    return l;
-}
+// Mxfp4Layout with kAliased experts a layer: the kernel's pick range (its picks carry their records).
+hd::Mxfp4Layout wide_layout() { return {th::mxfp4_layers, kAliased, kK, 10.0F, 5120, 2304}; }
 
 // A HostRig over the records, the reads and the real kernel; only layer 0 has Cold picks.
 struct KernelRig {
@@ -155,7 +145,7 @@ struct KernelRig {
             .reads = &reads,
             .cold =
                 [](int max_rows) {
-                    return ttiom::moe::make_cold_seam(hd::make_iq2xs_kernel(wide_layout(), pool(), max_rows));
+                    return ttiom::moe::make_cold_seam(hd::make_mxfp4_kernel(wide_layout(), pool(), max_rows));
                 },
             .options = {}}) {
         rig.world.slot = [](int layer, int) { return layer == 0 ? -1 : 0; };
@@ -245,7 +235,7 @@ std::vector<std::string> with_prefix(const std::vector<std::string>& log, const 
 
 }  // namespace
 
-TEST_CASE("waves on the IQ2_XS kernel: all Offline in waves and lingering hits give the all-resident y") {
+TEST_CASE("waves on the MXFP4 kernel: all Offline in waves and lingering hits give the all-resident y") {
     const std::array<int, kK> first{1, 3, 6, 8, 11, 14}, second{3, 8, 2, 5, 9, 12};
     const Picks picks = picks_of(first, second);
     const std::vector<float> want = resident_y(first, picks, 0);
@@ -286,7 +276,7 @@ TEST_CASE("waves on the IQ2_XS kernel: all Offline in waves and lingering hits g
     CHECK(k.rig.world.count("wave_read 0 12") == 1);
 }
 
-TEST_CASE("waves on the IQ2_XS kernel: lingering hits that take every slot of the class are the chain heads") {
+TEST_CASE("waves on the MXFP4 kernel: lingering hits that take every slot of the class are the chain heads") {
     // Step 1 of a 3-slot class: 1, 3 and 6 leased, then 8, 11 and 14 in waves, which linger. Step 2 touches all three.
     const std::array<int, kK> first{1, 3, 6, 8, 11, 14};
     struct Case {
@@ -331,7 +321,7 @@ TEST_CASE("waves on the IQ2_XS kernel: lingering hits that take every slot of th
     }
 }
 
-TEST_CASE("waves on the IQ2_XS kernel: 32 Sessions' rows over 20 Offline Experts in a 4-slot reserve") {
+TEST_CASE("waves on the MXFP4 kernel: 32 Sessions' rows over 20 Offline Experts in a 4-slot reserve") {
     // Row r picks (r + 3j) mod 20, j < 6: all 20 experts over the 32 rows, each in 9 or 10 rows.
     const Picks picks = [](int layer, std::int64_t pos, int j) {
         return layer != 0 ? default_pick(layer, pos, j) : static_cast<int>((pos + (3 * j)) % kAliased);

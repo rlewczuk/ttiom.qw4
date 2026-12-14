@@ -19,7 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include "record_fixture.hpp"
 #include "synthetic.hpp"
 #include "ttiom/host/host_form.hpp"
 

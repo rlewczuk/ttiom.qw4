@@ -93,12 +93,7 @@ ModelFiles Model::files() const {
     return {
         .required = {FileRole::device_pack, FileRole::coded_pack, FileRole::engram, FileRole::usage_profile},
         .optional = {FileRole::coded_pack_bfp8},
-        .shape = {
-            .layers = constants_.layers,
-            .experts = constants_.experts,
-            .hidden = 2048,
-            .intermediate = 512,
-            .ista_tensors = 0}};
+        .shape = {.layers = constants_.layers, .experts = constants_.experts, .hidden = 2048, .intermediate = 512}};
 }
 
 // Each Host Form's source: MXFP4's the Coded Pack, BFP8_b's the BFP8_b Coded Pack.

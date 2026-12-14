@@ -119,9 +119,9 @@ TEST_SUITE("reader") {
 namespace {
 
 const fs::path mini_dir{TTIOM_CONVERT_MINI_DIR};
-constexpr std::array<const char*, 2> kPack = {"coded-pack.gguf", "host-pack.gguf"};
+constexpr const char* kCodedPack = "coded-pack.gguf";
 
-// Replica directories under TMPDIR of symlinks to the mini Model Directory's packs; disk_of maps a file's directory to
+// Replica directories under TMPDIR of symlinks to the mini Model Directory's pack; disk_of maps a file's directory to
 // its fake disk (the Model Directory's: fake0n1).
 struct Layout {
     TempDir tmp;
@@ -130,14 +130,12 @@ struct Layout {
     std::vector<fs::path> dirs{};
 
     explicit Layout(fs::path model_dir = mini_dir / "model") : model(std::move(model_dir)) {}
-    // A Replica directory <tmp>/<name> on `on`, with links to the packs listed (0 coded, 1 host).
-    fs::path add(const std::string& name, const std::string& on, std::initializer_list<int> packs) {
+    // A Replica directory <tmp>/<name> on `on`, with a link to coded-pack.gguf when with_coded is true.
+    fs::path add(const std::string& name, const std::string& on, bool with_coded = true) {
         const fs::path d = tmp.path / name;
         fs::create_directories(d);
-        for (const int p : packs) {
-            fs::create_symlink(
-                fs::absolute(mini_dir / "model" / kPack[static_cast<std::size_t>(p)]),
-                d / kPack[static_cast<std::size_t>(p)]);
+        if (with_coded) {
+            fs::create_symlink(fs::absolute(mini_dir / "model" / kCodedPack), d / kCodedPack);
         }
         disk[d] = on;
         dirs.push_back(d);
@@ -162,73 +160,57 @@ std::vector<fs::path> paths(std::span<const Copy> copies) {
     return out;
 }
 
-// A Reader over the Replicas' files, round robin: a prefetch of the first 8 MiB of each pack in 1 MiB parts, every part
-// read through the hook, which records its copy's path. Each pack's bytes must equal the Model Directory's, every used
-// copy must serve a part, and lanes(pack) is Σ depth over the drives holding a used copy.
+// A Reader over the Replicas' files, round robin: a prefetch of the first 8 MiB of the pack in 1 MiB parts, every part
+// read through the hook, which records its copy's path. The pack's bytes must equal the Model Directory's, every used
+// copy must serve a part, and lanes(Pack::coded) is Σ depth over the drives holding a used copy.
 void read_through(const Replicas& reps, const fs::path& model) {
     std::mutex mu;
-    std::array<std::set<fs::path>, 2> served;
+    std::set<fs::path> served;
     ReaderFiles f = reps.files();
     f.part_io = [&](const PartRead& p) {
         {
             const std::lock_guard lk(mu);
-            served[static_cast<std::size_t>(p.pack)].insert(p.file.path());
+            served.insert(p.file.path());
         }
         p.file.read(p.offset, p.dst);
     };
     ReaderConfig c;
     c.part_bytes = 1 * MiB;
     c.round_robin = true;  // every holder gets a part whatever the measured rates (the choice: test_choice.cpp)
-    std::array<ttiom::io::AlignedBuffer, 2> got{ttiom::io::AlignedBuffer(8 * MiB), ttiom::io::AlignedBuffer(8 * MiB)};
+    ttiom::io::AlignedBuffer got(8 * MiB);
     {
         Reader r(f, c);
-        for (const Pack p : {Pack::coded, Pack::host}) {
-            const auto copies = reps.copies(p);
-            int lanes = 0;
-            for (int d = 0; d < static_cast<int>(r.drives().size()); ++d) {
-                const bool holds =
-                    std::any_of(copies.begin(), copies.end(), [&](const Copy& x) { return x.disk == r.disk(d); });
-                CHECK(r.holds(d, p) == holds);
-                lanes += holds ? r.drives()[static_cast<std::size_t>(d)].depth : 0;
-            }
-            CHECK(r.lanes(p) == lanes);
+        const auto copies = reps.copies(Pack::coded);
+        int lanes = 0;
+        for (int d = 0; d < static_cast<int>(r.drives().size()); ++d) {
+            const bool holds =
+                std::any_of(copies.begin(), copies.end(), [&](const Copy& x) { return x.disk == r.disk(d); });
+            CHECK(r.holds(d, Pack::coded) == holds);
+            lanes += holds ? r.drives()[static_cast<std::size_t>(d)].depth : 0;
         }
+        CHECK(r.lanes(Pack::coded) == lanes);
         std::mutex dm;
         std::condition_variable cv;
         int done = 0;
-        for (const Pack p : {Pack::coded, Pack::host}) {
-            if (reps.copies(p).empty()) {
-                continue;
-            }
-            (void)r.submit(
-                {.range = {static_cast<std::uint32_t>(p), 0, 8 * MiB},
-                 .dst = got[static_cast<std::size_t>(p)].span(),
-                 .priority = Priority::prefetch,
-                 .cls = ByteClass::prefetch,
-                 .done = [&](const ReadResult& res) {
-                     CHECK(res.status == ReadResult::Status::done);
-                     const std::lock_guard lk(dm);
-                     ++done;
-                     cv.notify_all();
-                 }});
-        }
+        (void)r.submit(
+            {.range = {static_cast<std::uint32_t>(Pack::coded), 0, 8 * MiB},
+             .dst = got.span(),
+             .priority = Priority::prefetch,
+             .cls = ByteClass::prefetch,
+             .done = [&](const ReadResult& res) {
+                 CHECK(res.status == ReadResult::Status::done);
+                 const std::lock_guard lk(dm);
+                 ++done;
+                 cv.notify_all();
+             }});
         std::unique_lock lk(dm);
-        const int want =
-            static_cast<int>(!reps.copies(Pack::coded).empty()) + static_cast<int>(!reps.copies(Pack::host).empty());
-        REQUIRE(cv.wait_for(lk, std::chrono::seconds(10), [&] { return done == want; }));
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(10), [&] { return done == 1; }));
     }
-    for (const Pack p : {Pack::coded, Pack::host}) {
-        CAPTURE(static_cast<int>(p));
-        const auto copies = reps.copies(p);
-        if (copies.empty()) {
-            continue;
-        }
-        const std::vector<fs::path> used = paths(copies);
-        CHECK(served[static_cast<std::size_t>(p)] == std::set<fs::path>(used.begin(), used.end()));
-        ttiom::io::AlignedBuffer want(8 * MiB);
-        ttiom::io::DirectReader(model / kPack[static_cast<std::size_t>(p)]).read(0, want.span());
-        CHECK(std::equal(want.span().begin(), want.span().end(), got[static_cast<std::size_t>(p)].span().begin()));
-    }
+    const std::vector<fs::path> used = paths(reps.copies(Pack::coded));
+    CHECK(served == std::set<fs::path>(used.begin(), used.end()));
+    ttiom::io::AlignedBuffer want(8 * MiB);
+    ttiom::io::DirectReader(model / kCodedPack).read(0, want.span());
+    CHECK(std::equal(want.span().begin(), want.span().end(), got.span().begin()));
 }
 
 }  // namespace
@@ -236,56 +218,23 @@ void read_through(const Replicas& reps, const fs::path& model) {
 TEST_SUITE("replicas") {
     TEST_CASE("replicas: every layout lists the used copies, the Model Directory's first, and serves reads from each") {
         const ttiom::ModelDir dir = ttiom::ModelDir::open(mini_dir / "model", ttiom::test::mini::files(mini_dir));
-        REQUIRE(dir.has_host_pack());
         const fs::path model = dir.coded_pack().reader(0).path().parent_path();
-        const auto in_model = [&](int p) { return model / kPack[static_cast<std::size_t>(p)]; };
         Layout l(model);
-        std::vector<fs::path> coded{in_model(0)}, host{in_model(1)};
+        std::vector<fs::path> coded{model / kCodedPack};
         SUBCASE("no Replica") {}
-        SUBCASE("the Coded Pack only") { coded.push_back(l.add("r1", "fake1n1", {0}) / kPack[0]); }
-        SUBCASE("the Host Pack only") { host.push_back(l.add("r1", "fake1n1", {1}) / kPack[1]); }
-        SUBCASE("both") {
-            const fs::path d = l.add("r1", "fake1n1", {0, 1});
-            coded.push_back(d / kPack[0]);
-            host.push_back(d / kPack[1]);
+        SUBCASE("one Replica") { coded.push_back(l.add("r1", "fake1n1") / kCodedPack); }
+        SUBCASE("two Replicas") {
+            coded.push_back(l.add("r1", "fake1n1") / kCodedPack);
+            coded.push_back(l.add("r2", "fake2n1") / kCodedPack);
         }
-        SUBCASE("mixed: the Coded Pack, then both") {
-            coded.push_back(l.add("r1", "fake1n1", {0}) / kPack[0]);
-            const fs::path d = l.add("r2", "fake2n1", {0, 1});
-            coded.push_back(d / kPack[0]);
-            host.push_back(d / kPack[1]);
-        }
-        SUBCASE("a directory on the Model Directory's disk: checked, not used") {
-            (void)l.add("same", "fake0n1", {0, 1});
-        }
+        SUBCASE("a directory on the Model Directory's disk: checked, not used") { (void)l.add("same", "fake0n1"); }
         const Replicas reps = l.open(dir);
         CHECK(paths(reps.copies(Pack::coded)) == coded);
-        CHECK(paths(reps.copies(Pack::host)) == host);
         CHECK(reps.copies(Pack::coded)[0].disk == "fake0n1");
         const ReaderFiles f = reps.files();
         CHECK(f.coded == coded);
-        CHECK(f.host == host);
         CHECK(f.engram == dir.engram().path());
         read_through(reps, model);
-    }
-
-    TEST_CASE("replicas: a host-pack.gguf in a Replica is ignored while the manifest lists none") {
-        const ttiom::test::mini::NoHostPackDir nohost(mini_dir, "reader-replicas");
-        const ttiom::ModelDir dir = ttiom::ModelDir::open(nohost.dir, ttiom::test::mini::files(mini_dir));
-        REQUIRE_FALSE(dir.has_host_pack());
-        Layout l(nohost.dir);
-        const fs::path d = l.add("r1", "fake1n1", {0, 1});
-        const Replicas reps = l.open(dir);
-        CHECK(
-            paths(reps.copies(Pack::coded)) == std::vector<fs::path>{dir.coded_pack().reader(0).path(), d / kPack[0]});
-        CHECK(reps.copies(Pack::host).empty());
-        CHECK(reps.files().host.empty());
-        // Only the Host Pack in a Replica: it holds no pack the manifest lists.
-        Layout only_host(nohost.dir);
-        const fs::path h = only_host.add("r1", "fake1n1", {1});
-        CHECK(thrown([&] {
-                  (void)only_host.open(dir);
-              }) == "replica " + h.string() + ": holds no pack the manifest lists (coded-pack.gguf)");
     }
 
     TEST_CASE("replicas: a check failure names the file or directory; the first in list order throws") {
@@ -299,34 +248,34 @@ TEST_SUITE("replicas") {
             REQUIRE(fd >= 0);
             REQUIRE(::ftruncate(fd, 4 * MiB) == 0);
             ::close(fd);
-            fs::remove(d / kPack[0]);
-            fs::create_symlink(other, d / kPack[0]);
+            fs::remove(d / kCodedPack);
+            fs::create_symlink(other, d / kCodedPack);
         };
         SUBCASE("a wrong-size copy") {
-            const fs::path d = l.add("r1", "fake1n1", {0, 1});
+            const fs::path d = l.add("r1", "fake1n1");
             wrong_size(d);
             const std::string what = thrown([&] { (void)l.open(dir); });
-            CHECK(starts(what, "replica " + (d / kPack[0]).string() + ": size 4194304 B, manifest "));
+            CHECK(starts(what, "replica " + (d / kCodedPack).string() + ": size 4194304 B, manifest "));
         }
         SUBCASE("a wrong-size copy on the Model Directory's disk") {
-            const fs::path d = l.add("same", "fake0n1", {0});
+            const fs::path d = l.add("same", "fake0n1");
             wrong_size(d);
-            CHECK(starts(thrown([&] { (void)l.open(dir); }), "replica " + (d / kPack[0]).string() + ": size "));
+            CHECK(starts(thrown([&] { (void)l.open(dir); }), "replica " + (d / kCodedPack).string() + ": size "));
         }
         SUBCASE("a missing directory, listed before a bad one") {
             const fs::path missing = l.tmp.path / "missing";
             l.dirs.push_back(missing);
-            wrong_size(l.add("r1", "fake1n1", {0}));
+            wrong_size(l.add("r1", "fake1n1"));
             CHECK(thrown([&] {
                       (void)l.open(dir);
                   }) == "replica " + missing.string() + ": cannot open the directory: No such file or directory");
         }
         SUBCASE("a directory holding no listed pack") {
-            const fs::path d = l.add("r1", "fake1n1", {});
+            const fs::path d = l.add("r1", "fake1n1", false);
             std::ofstream(d / "notes.txt") << "x";
-            CHECK(
-                thrown([&] { (void)l.open(dir); }) ==
-                "replica " + d.string() + ": holds no pack the manifest lists (coded-pack.gguf, host-pack.gguf)");
+            CHECK(thrown([&] {
+                      (void)l.open(dir);
+                  }) == "replica " + d.string() + ": holds no pack the manifest lists (coded-pack.gguf)");
         }
     }
 }

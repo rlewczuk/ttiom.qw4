@@ -24,11 +24,9 @@
 #include <vector>
 
 #include "fakes.hpp"
-#include "host/iq2xs_form.hpp"
 #include "host/mxfp4_form.hpp"
 #include "host_test.hpp"
 #include "mxfp4_fixture.hpp"
-#include "record_fixture.hpp"
 #include "synthetic.hpp"
 
 namespace {
@@ -50,18 +48,6 @@ struct Form {
     std::function<const std::byte*(int expert)> record;
     std::function<std::unique_ptr<ttiom::host::HostKernel>(ttiom::host::ThreadPool&, int max_rows)> kernel;
 };
-
-Form iq2xs() {
-    const auto& m = th::RecordModel::get();
-    return {
-        "iq2_xs",
-        m.pad_rec(0),
-        m.rec(0),
-        [](int e) { return th::RecordModel::get().record(0, e); },
-        [](ttiom::host::ThreadPool& p, int rows) {
-            return hd::make_iq2xs_kernel(th::RecordModel::get().layout(), p, rows);
-        }};
-}
 
 Form mxfp4() {
     (void)th::Mxfp4Records::get();
@@ -170,10 +156,10 @@ struct StreamRig {
         rig.cache->wait_fill();
     }
     HostRig::Setup setup(const Form& f, ttiom::perf::Breakdown* bd) {
-        const auto host = static_cast<std::uint32_t>(ttiom::reader::Pack::host);
-        std::vector<ttiom::FileRange> records(std::size_t{kLayers} * 384, {host, kExperts * f.stride, 4096});
+        const auto coded = static_cast<std::uint32_t>(ttiom::reader::Pack::coded);
+        std::vector<ttiom::FileRange> records(std::size_t{kLayers} * 384, {coded, kExperts * f.stride, 4096});
         for (int e = 0; e < kExperts; ++e) {
-            records[static_cast<std::size_t>(e)] = {host, e * f.stride, f.size};
+            records[static_cast<std::size_t>(e)] = {coded, e * f.stride, f.size};
         }
         ttiom::placement::HostBudget b;
         b.classes.push_back({.slot_bytes = f.stride, .slots = kExperts + kS, .reserve_floor = kS});
@@ -233,7 +219,8 @@ std::vector<std::string> layer0(const World& w, const std::string& prefix) {
 }  // namespace
 
 TEST_CASE("stream on the kernels: none, half and all Offline give the all-resident bits, each read once, ascending") {
-    for (const Form& f : {iq2xs(), mxfp4()}) {
+    const Form f = mxfp4();
+    {
         CAPTURE(f.name);
         std::vector<float> want;
         {
@@ -272,21 +259,21 @@ TEST_CASE("stream on the kernels: counts on a serial drive of 25 ms per read (lo
     // sanitizer's build), so the compute stays a small part of the span and the stall.
     std::chrono::microseconds delay = 25ms;
     {
-        StreamRig all(iq2xs(), range(0, kExperts, 1), 7);
+        StreamRig all(mxfp4(), range(0, kExperts, 1), 7);
         const auto t0 = std::chrono::steady_clock::now();
         (void)chunk_y(all.rig, kDecodeRows + 1);
         const auto per_expert = (std::chrono::steady_clock::now() - t0) / kExperts;
         delay = std::max(delay, std::chrono::duration_cast<std::chrono::microseconds>(20 * per_expert));
     }
     ttiom::perf::Breakdown bd({.timed = false});
-    StreamRig s(iq2xs(), {}, 7, &bd, delay);
+    StreamRig s(mxfp4(), {}, 7, &bd, delay);
     (void)chunk_y(s.rig, kDecodeRows + 1);
     const ttiom::perf::Totals& t = bd.totals();
     const double injected = std::chrono::duration<double, std::milli>(delay).count() * kExperts;
     CAPTURE(injected);
     CHECK(t.stream_reads == kExperts);
     CHECK(t.stream_bytes == t.stream_offline_bytes);
-    CHECK(t.stream_offline_bytes == kExperts * iq2xs().stride);  // whole pages, as read
+    CHECK(t.stream_offline_bytes == kExperts * mxfp4().stride);  // whole pages, as read
     CHECK(t.stream_joins == 0);
     CHECK(t.demand_reads == kExperts);  // stream reads are demand reads too
     // The span is the serial delays plus the scheduling latency at 16 hand-offs, and the stall is cut while a worker
@@ -314,7 +301,7 @@ TEST_CASE("stream on the kernels: a sweep's one Cold job gives each chunk's Cold
     const std::vector<int> resident = range(8, kExperts, 2);
     std::vector<std::vector<float>> want;
     {
-        StreamRig ref(iq2xs(), resident, 11);
+        StreamRig ref(mxfp4(), resident, 11);
         ref.rig.world.slot = slot;
         for (int first = 0; first < kRows; first += kChunk) {
             const int rows = std::min(kChunk, kRows - first);
@@ -339,7 +326,7 @@ TEST_CASE("stream on the kernels: a sweep's one Cold job gives each chunk's Cold
     CHECK(nonzero(want[0]));
     CHECK(!nonzero(want[1]));  // Hot only
     CHECK(nonzero(want[2]));
-    StreamRig s(iq2xs(), resident, 12, nullptr, {}, 3 * kChunk);
+    StreamRig s(mxfp4(), resident, 12, nullptr, {}, 3 * kChunk);
     s.rig.world.slot = slot;
     Driver d = s.rig.driver();
     d.picks = picks;

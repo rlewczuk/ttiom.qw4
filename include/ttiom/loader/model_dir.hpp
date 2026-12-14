@@ -13,28 +13,17 @@
 #include "ttiom/loader/coded_pack.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/engram_file.hpp"
-#include "ttiom/loader/host_pack.hpp"
-#include "ttiom/loader/ista.hpp"
 
 namespace ttiom {
 
 // The kinds of file a Model Directory may hold (docs/formats.md § Model Directory); the loader knows each
 // one's file names, manifest role, format and majors. coded_pack holds the Coded Pack of form mxfp4,
 // coded_pack_bfp8 the BFP8_b Coded Pack (coded-pack-bfp8.gguf, form bfp8_b). New roles are appended.
-enum class FileRole : std::uint8_t {
-    device_pack,
-    coded_pack,
-    engram,
-    usage_profile,
-    ista_shards,
-    host_pack,
-    coded_pack_bfp8
-};
+enum class FileRole : std::uint8_t { device_pack, coded_pack, engram, usage_profile, coded_pack_bfp8 };
 
 struct ModelShape {  // the dimensions every file must have; each Model gives its own
     int layers, experts;
     std::uint32_t hidden, intermediate;
-    std::uint32_t ista_tensors;  // per ISTA shard; read only when the Model has FileRole::ista_shards
 };
 
 // A Model's file set (docs/MODELS.md § 6.4): the roles its directory must and may list, and their shape.
@@ -51,8 +40,8 @@ public:
     // The quick check (docs/formats.md § Quick check) of the roles in files; throws LoadError naming the
     // file, and the manifest entry, key or tensor, with the found and expected values. A required role
     // the manifest lacks throws; an optional one is skipped; an entry of no role in files is a plain entry
-    // (its size and checksum only). std::invalid_argument for files without device_pack in required,
-    // with a role twice, or with host_pack but not ista_shards.
+    // (its size and checksum only). std::invalid_argument for files without device_pack in required or
+    // with a role twice.
     static ModelDir open(const std::filesystem::path& dir, const ModelFiles& files);
 
     ModelDir(ModelDir&&) noexcept;
@@ -70,7 +59,7 @@ public:
     std::filesystem::path shipped_profile() const;  // <dir>/usage-profile.shipped
     std::filesystem::path learned_profile() const;  // <dir>/usage-profile.learned, whether or not it exists
     const DevicePack& device_pack() const;
-    // The Coded Pack, form mxfp4, opened and checked at open like the Device Pack. This, ista() and engram()
+    // The Coded Pack, form mxfp4, opened and checked at open like the Device Pack. This and engram()
     // throw LoadError "<dir>/<file>: not in manifest.json" when the directory does not hold the role.
     const CodedPack& coded_pack() const;
     // The BFP8_b Coded Pack, form bfp8_b, opened and checked at open whenever the manifest lists it.
@@ -78,11 +67,6 @@ public:
     // Throws LoadError "<dir>/coded-pack-bfp8.gguf: not in manifest.json; run ttiom-convert coded-pack-bfp8"
     // without it.
     const CodedPack& coded_pack_bfp8() const;
-    // The Host Pack, opened and checked at open whenever the manifest lists it (docs/formats.md § Manifest).
-    bool has_host_pack() const;
-    // Throws LoadError "<dir>/host-pack.gguf: not in manifest.json; run ttiom-convert host-pack" without it.
-    const HostPack& host_pack() const;
-    const IstaGguf& ista() const;
     const EngramFile& engram() const;
     const PackTensor& embedding() const;  // the Pack's embed.weight
 

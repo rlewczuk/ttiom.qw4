@@ -13,7 +13,6 @@
 #include <utility>
 #include <vector>
 
-#include "host/kernels.hpp"
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/moe/moe_shape.hpp"
 
@@ -60,25 +59,5 @@ inline bool same_bits(std::span<const float> a, std::span<const float> b) {
     constexpr auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
     return std::ranges::equal(a, b, {}, bits, bits);
 }
-
-// The vec_dot path runs ggml's AVX2 vec_dots while this object lives (the reference of
-// the own kernels' bit-identity tests). Not thread-safe; no matmul_rows may run meanwhile.
-class ScopedGgmlVecDots {
-public:
-    ScopedGgmlVecDots() { ttiom::host::detail::force_ggml_vec_dots(true); }
-    ~ScopedGgmlVecDots() { ttiom::host::detail::force_ggml_vec_dots(false); }
-    ScopedGgmlVecDots(const ScopedGgmlVecDots&) = delete;
-    ScopedGgmlVecDots& operator=(const ScopedGgmlVecDots&) = delete;
-};
-
-// Every expert takes the given path while this object lives (tests of each path whatever
-// tiled_min_rows is). Not thread-safe; no matmul_rows may run meanwhile.
-class ScopedPath {
-public:
-    explicit ScopedPath(ttiom::host::detail::Path p) { ttiom::host::detail::force_path(p); }
-    ~ScopedPath() { ttiom::host::detail::force_path(ttiom::host::detail::Path::by_rows); }
-    ScopedPath(const ScopedPath&) = delete;
-    ScopedPath& operator=(const ScopedPath&) = delete;
-};
 
 }  // namespace ttiom::test::host

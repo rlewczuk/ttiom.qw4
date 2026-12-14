@@ -1150,7 +1150,7 @@ TEST_SUITE("config") {
         CHECK(qwen({"context_length=1048576"}).get_int("context_length") == 1'048'576);
         check_names(error_of([&] { (void)qwen({"context_length=1048577"}); }), "context_length");
         CHECK(qwen({"host.form=bfp8_b"}).get_string("host.form") == "bfp8_b");
-        check_names(error_of([&] { (void)qwen({"host.form=iq2_xs"}); }), "host.form");
+        check_names(error_of([&] { (void)qwen({"host.form=q4"}); }), "host.form");
         CHECK(qwen({"moe.skip.substitute_top=256"}).get_int("moe.skip.substitute_top") == 256);
         check_names(error_of([&] { (void)qwen({"moe.skip.substitute_top=257"}); }), "moe.skip.substitute_top");
     }
@@ -1249,7 +1249,7 @@ TEST_SUITE("config") {
         CHECK(
             std::string(set_error("prefill.chunk_tokens=288").what()) ==
             "prefill.chunk_tokens: must be a multiple of 256 above 256");
-        CHECK(std::string(set_error("host.form=q4").what()) == "host.form: must be one of iq2_xs, mxfp4, bfp8_b");
+        CHECK(std::string(set_error("host.form=q4").what()) == "host.form: must be one of mxfp4, bfp8_b");
     }
 
     TEST_CASE("the Model: model_dir's manifest.json names it; a missing or bad manifest is a model_dir error") {

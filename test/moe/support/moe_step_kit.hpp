@@ -28,10 +28,6 @@
 #include "ttiom/placement/usage_profile.hpp"
 #include "ttiom/reader/reader.hpp"
 
-namespace ttiom::test {
-class HostPackMap;  // test/support/host_pack_map.hpp
-}
-
 namespace ttiom::test::moe {
 
 namespace placement = ::ttiom::placement;  // not ttiom::test::placement
@@ -76,11 +72,11 @@ public:
     const ttiom::moe::DeviceForm& device_form() const;
     KitHost host() const;
     void wait_host_cache_loaded();  // MoeOptions::host_cache_loaded's call, once prepare() started the fill
-    // The expert's record in the pack the form locates it in (the Host Pack for IQ2_XS, the run's Coded Pack for MXFP4
-    // and BFP8_b), mapped read-only on first use.
+    // The expert's record in the run's Coded Pack, mapped read-only on first use.
     const std::byte* record(int layer, int expert);
 
 private:
+    struct MappedPack;
     friend std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const KitForm&, const MoeStepOptions&);
     MoeStepKit(const ModelDir&, const KitForm&, const MoeStepOptions&, std::vector<int> cpus);
 
@@ -99,7 +95,7 @@ private:
     std::shared_ptr<std::promise<void>> loaded_ = std::make_shared<std::promise<void>>();
     std::shared_future<void> loaded_future_ = loaded_->get_future().share();
     placement::HostBudget host_budget_;
-    std::unique_ptr<HostPackMap> map_;  // record()'s, made on first use
+    std::unique_ptr<MappedPack> map_;  // record()'s, made on first use
     std::unique_ptr<MoeStep> step_;
 };
 

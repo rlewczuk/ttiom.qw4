@@ -54,25 +54,20 @@ void check_copy(const fs::path& file, const CopyEntry& e) {
 
 namespace {
 
-// The manifest's entry of each pack it lists, by file name (Pack::coded's, Pack::host's); an entry's checksum covers
-// the header, or the whole file.
-std::array<std::optional<detail::CopyEntry>, 2> pack_entries(
-    const nlohmann::json& manifest, const std::array<std::string, 2>& names) {
-    std::array<std::optional<detail::CopyEntry>, 2> out;
+// The manifest's entry of the Coded Pack, by file name; an entry's checksum covers the header, or the whole file.
+std::optional<detail::CopyEntry> pack_entry(const nlohmann::json& manifest, const std::string& name) {
     for (const auto& f : manifest.at("files")) {
-        for (std::size_t p = 0; p < names.size(); ++p) {
-            if (f.at("name") == names[p]) {
-                const auto size = f.at("size").get<std::uint64_t>();
-                out[p] = detail::CopyEntry{
-                    .name = names[p],
-                    .size = size,
-                    .checksum = Checksum::from_hex(f.at("checksum").get<std::string>()),
-                    .header_bytes =
-                        f.value("covers", "file") == "header" ? f.at("header_bytes").get<std::uint64_t>() : size};
-            }
+        if (f.at("name") == name) {
+            const auto size = f.at("size").get<std::uint64_t>();
+            return detail::CopyEntry{
+                .name = name,
+                .size = size,
+                .checksum = Checksum::from_hex(f.at("checksum").get<std::string>()),
+                .header_bytes =
+                    f.value("covers", "file") == "header" ? f.at("header_bytes").get<std::uint64_t>() : size};
         }
     }
-    return out;
+    return std::nullopt;
 }
 
 void check_directory(const fs::path& dir) {
@@ -102,36 +97,23 @@ Replicas Replicas::open(
             list.push_back({.pack = p, .path = path, .disk = std::move(disk)});
         }
     };
-    // The Model Directory's copies passed ModelDir::open's quick check.
+    // The Model Directory's copy passed ModelDir::open's quick check.
     const fs::path coded_path = coded.reader(0).path();
     add(Pack::coded, coded_path);
-    if (dir.has_host_pack()) {
-        add(Pack::host, dir.host_pack().reader(0).path());
-    }
-    const auto entries = pack_entries(dir.manifest(), {coded_path.filename().string(), "host-pack.gguf"});
+    const auto entry = pack_entry(dir.manifest(), coded_path.filename().string());
     for (const fs::path& d : dirs) {
         check_directory(d);
-        std::string listed;
-        bool any = false;
-        for (std::size_t p = 0; p < entries.size(); ++p) {
-            const auto& entry = entries[p];
-            if (!entry) {
-                continue;  // not in the manifest: a file of that name in a Replica is ignored
-            }
-            listed += listed.empty() ? "" : ", ";
-            listed += entry->name;
-            const fs::path file = d / entry->name;
-            std::error_code ec;
-            if (!fs::exists(fs::symlink_status(file, ec))) {
-                continue;
-            }
-            any = true;
-            detail::check_copy(file, *entry);
-            add(static_cast<Pack>(p), file);
+        if (!entry) {
+            throw std::runtime_error("replica " + d.string() + ": holds no pack the manifest lists ()");
         }
-        if (!any) {
-            throw std::runtime_error("replica " + d.string() + ": holds no pack the manifest lists (" + listed + ")");
+        const fs::path file = d / entry->name;
+        std::error_code ec;
+        if (!fs::exists(fs::symlink_status(file, ec))) {
+            throw std::runtime_error(
+                "replica " + d.string() + ": holds no pack the manifest lists (" + entry->name + ")");
         }
+        detail::check_copy(file, *entry);
+        add(Pack::coded, file);
     }
     return r;
 }
@@ -142,9 +124,6 @@ ReaderFiles Replicas::files() const {
     ReaderFiles f;
     for (const Copy& c : copies_[0]) {
         f.coded.push_back(c.path);
-    }
-    for (const Copy& c : copies_[1]) {
-        f.host.push_back(c.path);
     }
     f.engram = engram_;
     f.sysfs = sysfs_;

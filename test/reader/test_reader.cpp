@@ -706,21 +706,19 @@ TEST_SUITE("reader") {
             map_dev(sysfs, dev_of(elsewhere_file), "nvme8n1", false);
         }
         ReaderFiles f;
-        f.coded = {coded};
-        f.host = {host};
+        f.coded = {coded, host};
         f.engram = engram;
         f.sysfs = sysfs;
         {
             const Reader r(f, {});
-            REQUIRE(r.drives().size() == 1);  // coded and host on one disk
+            REQUIRE(r.drives().size() == 1);  // both copies on one disk
             CHECK(r.disk(0) == "nvme9n1");
             CHECK(r.engram_drive() == 0);
             CHECK(r.drives()[0].depth == 1);  // 2 - 1
             CHECK(r.drives()[0].rate_bps == 0);
             CHECK(r.drives()[0].card_links == 0);
             CHECK(r.lanes(Pack::coded) == 1);
-            CHECK(r.lanes(Pack::host) == 1);
-            CHECK(r.holds(0, Pack::host));
+            CHECK(r.holds(0, Pack::coded));
         }
         ReaderConfig one;
         one.depth = {{"nvme9n1", 1}};
@@ -730,20 +728,20 @@ TEST_SUITE("reader") {
         CHECK(Reader(f, three).drives()[0].depth == 3);
         CHECK(Reader(f, three).lanes(Pack::coded) == 3);
 
-        f.host = {};
+        f.coded = {coded};
         f.engram.clear();
         {
             const Reader r(f, {});
             CHECK(r.drives()[0].depth == 2);
             CHECK(r.engram_drive() == -1);
-            CHECK(r.lanes(Pack::host) == 0);
+            CHECK(r.lanes(Pack::coded) == 2);
         }
 
         if (!two_devs) {
             MESSAGE("TMPDIR and the test binary share a device: the two-disk cases are skipped");
             return;
         }
-        f.host = {elsewhere_file};
+        f.coded = {coded, elsewhere_file};
         f.engram = engram;
         ReaderConfig depths;
         depths.depth = {{"nvme8n1", 4}};
@@ -753,9 +751,9 @@ TEST_SUITE("reader") {
             CHECK(r.disk(1) == "nvme8n1");
             CHECK(r.drives()[0].depth == 1);
             CHECK(r.drives()[1].depth == 4);
-            CHECK(r.lanes(Pack::coded) == 1);
-            CHECK(r.lanes(Pack::host) == 4);
-            CHECK_FALSE(r.holds(0, Pack::host));
+            CHECK(r.lanes(Pack::coded) == 5);
+            CHECK(r.holds(0, Pack::coded));
+            CHECK(r.holds(1, Pack::coded));
         }
         const fs::path bare = tmp.path / "sys2";  // the binary's device unmapped: a tmpfs-like st_dev
         map_dev(bare, dev_of(coded), "nvme9n1", true);
@@ -941,7 +939,7 @@ TEST_SUITE("reader") {
             return;
         }
         map_dev(sysfs, dev_of(elsewhere_file), "nvme8n1", false);
-        f.host = {elsewhere_file};
+        f.coded.push_back(elsewhere_file);
         w.got.clear();
         {
             const Reader r(f, c);

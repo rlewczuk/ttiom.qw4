@@ -39,7 +39,7 @@ namespace {
 
 ReadRequest request(std::vector<std::byte>& dst, std::uint64_t offset, ByteClass cls, bool& done, ReadResult& got) {
     return {
-        .range = {static_cast<std::uint32_t>(ttiom::reader::Pack::host), offset, 4096},
+        .range = {static_cast<std::uint32_t>(ttiom::reader::Pack::coded), offset, 4096},
         .dst = dst,
         .priority = cls == ByteClass::demand ? Priority::demand : Priority::prefetch,
         .cls = cls,
@@ -55,7 +55,7 @@ TEST_CASE("MOE: DemandReads records demand-class results by destination before t
     hc::FakeReads inner;
     inner.set_lanes(3);
     ttiom::moe::DemandReads reads(inner);
-    CHECK(reads.lanes(ttiom::reader::Pack::host) == 3);
+    CHECK(reads.lanes(ttiom::reader::Pack::coded) == 3);
     std::vector<std::byte> a(4096), b(4096), c(4096);
     bool a_done = false, b_done = false, c_done = false;
     ReadResult a_got{}, b_got{}, c_got{};

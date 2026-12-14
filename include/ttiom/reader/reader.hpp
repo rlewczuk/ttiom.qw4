@@ -31,7 +31,7 @@ enum class Priority : std::uint8_t { demand, cache, promotion, prefetch };  // s
 enum class ByteClass : std::uint8_t { demand, promotion, prefetch, fill, cache };
 inline constexpr std::size_t kPriorities = 4, kByteClasses = 5;
 // NOLINTNEXTLINE(performance-enum-size): the FileRange::file value, cast to Pack unchecked (reader.cpp)
-enum class Pack : std::uint32_t { coded, host };  // FileRange::file
+enum class Pack : std::uint32_t { coded };  // FileRange::file
 using Ticket = std::uint64_t;
 
 struct ReadResult {
@@ -91,9 +91,8 @@ struct PartRead {
 };
 
 struct ReaderFiles {
-    // The copies of each pack (host empty without a Host Pack), all of one size; a drive reads its first copy of a
-    // pack.
-    std::vector<std::filesystem::path> coded{}, host{};
+    // The copies of the Coded Pack, all of one size; a drive reads its first copy.
+    std::vector<std::filesystem::path> coded{};
     std::filesystem::path engram{};  // engram.gguf; empty: no Engram cap
     std::filesystem::path sysfs = "/sys";
     // Test seams: the part's I/O on its pool thread (empty: file.read(offset, dst)), and a monotonic clock in seconds

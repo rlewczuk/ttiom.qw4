@@ -3,11 +3,8 @@
 #pragma once
 
 // The mini Model Directory of the ctest fixture convert_mini_dir (its build directory, TTIOM_CONVERT_MINI_DIR in the
-// test target): its shape and file roles, and a copy without the Host Pack. Header only; the target links libttiom.
+// test target): its shape and file roles. Header only; the target links libttiom.
 
-#include <unistd.h>
-
-#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -34,53 +31,15 @@ inline ModelShape shape(const std::filesystem::path& mini) {
         .layers = s["layers"].get<int>(),
         .experts = s["experts"].get<int>(),
         .hidden = s["hidden"].get<std::uint32_t>(),
-        .intermediate = s["intermediate"].get<std::uint32_t>(),
-        .ista_tensors = s["ista_tensors"].get<std::uint32_t>()};
+        .intermediate = s["intermediate"].get<std::uint32_t>()};
 }
 
 // File roles with the mini directory's shape.
 inline ModelFiles files(const std::filesystem::path& mini) {
     return {
-        .required =
-            {FileRole::device_pack,
-             FileRole::coded_pack,
-             FileRole::engram,
-             FileRole::ista_shards,
-             FileRole::usage_profile},
-        .optional = {FileRole::host_pack},
+        .required = {FileRole::device_pack, FileRole::coded_pack, FileRole::engram, FileRole::usage_profile},
+        .optional = {FileRole::coded_pack_bfp8},
         .shape = shape(mini)};
 }
-
-// The mini directory without the Host Pack: symlinks to its files under TMPDIR, the manifest without the entry.
-// Removed on destruction; only the manifest's KiB are written.
-struct NoHostPackDir {
-    std::filesystem::path dir;
-    explicit NoHostPackDir(const std::filesystem::path& mini, const std::string& tag = "hostform-mini") :
-        dir(std::filesystem::temp_directory_path() / ("ttiom-" + tag + "-" + std::to_string(::getpid()))) {
-        namespace fs = std::filesystem;
-        fs::remove_all(dir);
-        fs::create_directories(dir);
-        const fs::path src = mini / "model";
-        for (const auto& entry : fs::directory_iterator(src)) {
-            const auto name = entry.path().filename();
-            if (name != "manifest.json" && name != "host-pack.gguf") {
-                fs::create_symlink(fs::absolute(entry.path()), dir / name);
-            }
-        }
-        nlohmann::json m = read_json(src / "manifest.json");
-        nlohmann::json& files = m["files"];
-        files.erase(
-            std::remove_if(
-                files.begin(), files.end(), [](const nlohmann::json& f) { return f["name"] == "host-pack.gguf"; }),
-            files.end());
-        std::ofstream(dir / "manifest.json") << m.dump(2);
-    }
-    ~NoHostPackDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
-    NoHostPackDir(const NoHostPackDir&) = delete;
-    NoHostPackDir& operator=(const NoHostPackDir&) = delete;
-};
 
 }  // namespace ttiom::test::mini

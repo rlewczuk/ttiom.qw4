@@ -102,8 +102,8 @@ struct Reader::Impl {
         std::filesystem::path sysfs_dir;
         std::vector<calibration::Latency> latency;  // empty: uncalibrated
         int depth = 2;
-        std::array<bool, 2> packs{};
-        std::array<int, 2> copy{-1, -1};  // index into files[pack]; -1: no copy on this drive
+        std::array<bool, 1> packs{};
+        std::array<int, 1> copy{-1};  // index into files[pack]; -1: no copy on this drive
         bool engram = false;
         std::string model;           // sysfs device/model; "" without
         double calibrated_rate = 0;  // 0: uncalibrated
@@ -130,7 +130,7 @@ struct Reader::Impl {
         double submit_t = 0, first_start = -1, last_end = 0;
     };
 
-    std::array<std::vector<io::DirectReader>, 2> files;  // the used copies: one per drive holding the pack
+    std::array<std::vector<io::DirectReader>, 1> files;  // the used copies: one per drive holding the pack
     std::function<void(const PartRead&)> part_io;
     std::function<double()> now;
     std::uint64_t part_bytes = 0;
@@ -339,25 +339,23 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
         d.sysfs_dir = std::move(whole.sysfs_dir);
         return static_cast<int>(m.drives.size() - 1);
     };
-    // The calibration files beside the pack copies, coded then host order (docs/engine.md § Reader calibration).
+    // The calibration files beside the pack copies (docs/engine.md § Reader calibration).
     std::vector<calibration::Entry> entries;
     std::vector<std::filesystem::path> dirs;
-    for (const Pack p : {Pack::coded, Pack::host}) {
-        const auto& paths = p == Pack::coded ? f.coded : f.host;
-        for (const auto& path : paths) {
-            Impl::Drive& d = m.drives[static_cast<std::size_t>(drive_of(path))];
-            auto& files = m.files[static_cast<std::size_t>(p)];
-            if (d.copy[static_cast<std::size_t>(p)] < 0) {  // a drive's first copy of the pack is the one it reads
-                d.copy[static_cast<std::size_t>(p)] = static_cast<int>(files.size());
-                d.packs[static_cast<std::size_t>(p)] = true;
-                files.emplace_back(path);
-            }
-            const std::filesystem::path dir = path.parent_path();
-            if (std::find(dirs.begin(), dirs.end(), dir) == dirs.end()) {
-                dirs.push_back(dir);
-                for (auto& e : calibration::read_file(dir)) {
-                    entries.push_back(std::move(e));
-                }
+    for (const auto& path : f.coded) {
+        constexpr auto p = static_cast<std::size_t>(Pack::coded);
+        Impl::Drive& d = m.drives[static_cast<std::size_t>(drive_of(path))];
+        auto& files = m.files[p];
+        if (d.copy[p] < 0) {  // a drive's first copy of the pack is the one it reads
+            d.copy[p] = static_cast<int>(files.size());
+            d.packs[p] = true;
+            files.emplace_back(path);
+        }
+        const std::filesystem::path dir = path.parent_path();
+        if (std::find(dirs.begin(), dirs.end(), dir) == dirs.end()) {
+            dirs.push_back(dir);
+            for (auto& e : calibration::read_file(dir)) {
+                entries.push_back(std::move(e));
             }
         }
     }
@@ -486,7 +484,7 @@ Reader::~Reader() {
 Ticket Reader::submit(ReadRequest r) {
     Impl& m = *impl_;
     const auto bad = [](const std::string& why) { return std::invalid_argument("reader submit: " + why); };
-    if (r.range.file > 1 || m.files[r.range.file].empty()) {
+    if (r.range.file > 0 || m.files[r.range.file].empty()) {
         throw bad("no pack " + std::to_string(r.range.file));
     }
     if (r.range.offset % kPage != 0 || r.range.size % kPage != 0 || r.range.size == 0) {

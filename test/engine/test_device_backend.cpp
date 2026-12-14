@@ -84,20 +84,16 @@ Config with_sets(std::initializer_list<const char*> sets) {
 
 constexpr std::size_t kMiB = std::size_t{1} << 20;
 
-constexpr ttiom::moe::MoeShape kFixtureShape{
-    .layers = 40, .experts = 384, .k = 6, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F};
-
 // The loader fixtures' Model Directories (loader_fixtures), for make_backend: nothing is bound, so no device opens.
 ModelDir open_fixture(const char* name) {
     const auto& s = record()["modeldir"]["shape"];
     return ModelDir::open(
         fixture(name),
-        ttiom::test::loader::deepseek_files(
+        ttiom::test::loader::qwen4_files(
             {.layers = s["layers"].get<int>(),
              .experts = s["experts"].get<int>(),
              .hidden = s["hidden"].get<std::uint32_t>(),
-             .intermediate = s["intermediate"].get<std::uint32_t>(),
-             .ista_tensors = s["ista_tensors"].get<std::uint32_t>()}));
+             .intermediate = s["intermediate"].get<std::uint32_t>()}));
 }
 
 // The converter's mini Qwen Model Directories (record.json's qwen4): "qwen4-model" with both Coded Packs,
@@ -110,8 +106,7 @@ ModelDir open_qwen_fixture(const char* name) {
             {.layers = s["layers"].get<int>(),
              .experts = s["experts"].get<int>(),
              .hidden = s["hidden"].get<std::uint32_t>(),
-             .intermediate = s["intermediate"].get<std::uint32_t>(),
-             .ista_tensors = 0}));
+             .intermediate = s["intermediate"].get<std::uint32_t>()}));
 }
 
 // The mini Qwen's MoeShape: 4 layers of 4 experts, k 2, dim and inter 64.
@@ -423,8 +418,8 @@ TEST_SUITE("device") {
     }
 
     TEST_CASE("ledger_inputs: the Promotion staging is CACHE's ExpertCache::staging_bytes") {
-        const ModelDir dir = open_fixture("model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs, kFixtureShape);
+        const ModelDir dir = open_qwen_fixture("qwen4-model");
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
         const ttiom::reader::Reader reader(dir, {});
         for (const char* part : {"reader.part_kib=4096", "reader.part_kib=68", "reader.part_kib=204"}) {
             CAPTURE(part);
@@ -435,9 +430,9 @@ TEST_SUITE("device") {
         }
     }
 
-    TEST_CASE("ledger_inputs: the Host Form's slot bytes and scratch, floor = the Host Pack's lanes + host.cpus") {
-        const ModelDir dir = open_fixture("model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs, kFixtureShape);
+    TEST_CASE("ledger_inputs: the Host Form's slot bytes and scratch, floor = the Coded Pack's lanes + host.cpus") {
+        const ModelDir dir = open_qwen_fixture("qwen4-model");
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
         const ttiom::reader::Reader reader(dir, {});
         for (const char* cpus : {"host.cpus=4-6", "host.cpus=4-11"}) {
             CAPTURE(cpus);
@@ -452,9 +447,9 @@ TEST_SUITE("device") {
                 }
             }
             CHECK(in.host_form_scratch == form->scratch_bytes(512));
-            CHECK(reader.lanes(ttiom::reader::Pack::host) > 0);
-            CHECK(in.reserve_floor == reader.lanes(ttiom::reader::Pack::host) + p.pool.cpus.size());
-            CHECK_FALSE(in.copies_feed_promotions);  // IQ2_XS slots hold the Host Form, not the Coded Form
+            CHECK(reader.lanes(ttiom::reader::Pack::coded) > 0);
+            CHECK(in.reserve_floor == reader.lanes(ttiom::reader::Pack::coded) + p.pool.cpus.size());
+            CHECK(in.copies_feed_promotions);  // MXFP4 slots hold the Coded Form
         }
         // An explicit prefill.stream_slots above lanes + workers raises the floor; one below leaves it.
         for (const auto& [slots, raised] :
@@ -463,13 +458,13 @@ TEST_SUITE("device") {
             const DeviceParams p = device_params(with_sets({"model_dir=/m", "host.cpus=4-6", slots}));
             const ttiom::engine::LedgerInputs in =
                 ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader);
-            CHECK(in.reserve_floor == (raised ? 40u : reader.lanes(ttiom::reader::Pack::host) + 3u));
+            CHECK(in.reserve_floor == (raised ? 40u : reader.lanes(ttiom::reader::Pack::coded) + 3u));
         }
     }
 
     TEST_CASE("ledger_inputs: S is the KV sets, sessions + prompt_cache.device.sessions") {
-        const ModelDir dir = open_fixture("model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs, kFixtureShape);
+        const ModelDir dir = open_qwen_fixture("qwen4-model");
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
         const ttiom::reader::Reader reader(dir, {});
         const auto S = [&](std::initializer_list<const char*> sets) {
             return ttiom::engine::ledger_inputs(
@@ -482,9 +477,8 @@ TEST_SUITE("device") {
     }
 
     TEST_CASE("ledger_inputs: the per-row sweep scratch by host.form, MXFP4 and BFP8_b 0 (in scratch_bytes)") {
-        const ModelDir dir = open_fixture("model");
-        const auto form =
-            ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs, kFixtureShape);  // the fixture's form
+        const ModelDir dir = open_qwen_fixture("qwen4-model");
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
         const ttiom::reader::Reader reader(dir, {});
         for (const auto& [form_key, row] :
              {std::pair{"host.form=mxfp4", std::uint64_t{0}}, std::pair{"host.form=bfp8_b", std::uint64_t{0}}}) {
@@ -512,36 +506,19 @@ TEST_SUITE("device") {
         CHECK(resolve_stream_slots(std::nullopt, 12, 12) >= 23);
     }
 
-    TEST_CASE("open_host_form: a Model Directory without the Host Pack names the file and the converter step") {
-        const ModelDir dir = open_fixture("model-no-host");
-        try {
-            (void)ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs, kFixtureShape);
-            FAIL("open_host_form did not throw");
-        } catch (const ttiom::engine::DeviceError& e) {
-            const std::string what = e.what();
-            CAPTURE(what);
-            CHECK(what.rfind("host_form: ", 0) == 0);
-            CHECK(what.find("host_form", 1) == std::string::npos);  // the step's name once: open_host_form's
-            CHECK(what.find("host-pack.gguf") != std::string::npos);
-            CHECK(what.find("ttiom-convert host-pack") != std::string::npos);
-        }
-    }
-
     // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: a Replica of symlinks on a fake, calibrated disk (disk_of).
     TEST_CASE(
         "reader_diag: the choice and each drive's disk, model, depth, rate_bps, card_links, packs, engram, copies") {
         namespace fs = std::filesystem;
         using nlohmann::json;
-        const ModelDir dir = open_fixture("model");
-        REQUIRE(dir.has_host_pack());
+        const ModelDir dir = open_qwen_fixture("qwen4-model");
         std::string tmpl = (fs::temp_directory_path() / "ttiom-reader-diag-XXXXXX").string();
         REQUIRE(mkdtemp(tmpl.data()) != nullptr);
         const fs::path tmp = tmpl;
         const fs::path rep = tmp / "replica", sysfs = tmp / "sys";
         fs::create_directories(rep);
-        const fs::path coded = dir.coded_pack().reader(0).path(), host = dir.host_pack().reader(0).path();
+        const fs::path coded = dir.coded_pack().reader(0).path();
         fs::create_symlink(fs::absolute(coded), rep / "coded-pack.gguf");
-        fs::create_symlink(fs::absolute(host), rep / "host-pack.gguf");
         fs::create_directories(sysfs / "block/fake1n1/device");
         std::ofstream(sysfs / "block/fake1n1/device/model") << "FAKE SSD\n";
         std::ofstream(sysfs / "block/fake1n1/device/serial") << "S1\n";
@@ -572,21 +549,18 @@ TEST_SUITE("device") {
                   {"depth", 1},  // the Engram drive: 2 - 1
                   {"rate_bps", nullptr},
                   {"card_links", 0},
-                  {"packs", {"coded", "host"}},
+                  {"packs", {"coded"}},
                   {"engram", true},
-                  {"copies",
-                   {{{"pack", "coded"}, {"path", coded.string()}}, {{"pack", "host"}, {"path", host.string()}}}},
+                  {"copies", {{{"pack", "coded"}, {"path", coded.string()}}}},
                   {"cache", json::array()}},
                  {{"disk", "fake1n1"},
                   {"model", "FAKE SSD"},
                   {"depth", 3},
                   {"rate_bps", 2.5e9},
                   {"card_links", 0},
-                  {"packs", {"coded", "host"}},
+                  {"packs", {"coded"}},
                   {"engram", false},
-                  {"copies",
-                   {{{"pack", "coded"}, {"path", (rep / "coded-pack.gguf").string()}},
-                    {{"pack", "host"}, {"path", (rep / "host-pack.gguf").string()}}}},
+                  {"copies", {{{"pack", "coded"}, {"path", (rep / "coded-pack.gguf").string()}}}},
                   {"cache", json::array()}}});
             CHECK(d["reader"]["drives"] == want);
             CHECK(ttiom::engine::reader_diag(r, reps, true)["reader"]["choice"] == "round_robin");
@@ -632,22 +606,18 @@ TEST_SUITE("device") {
         };
         const auto identity = [&](const std::string& form) {
             const std::vector<std::string> files =
-                form == "iq2_xs" ? std::vector<std::string>{"device-pack", "coded-pack", "engram", "host-pack"}
+                form == "bfp8_b" ? std::vector<std::string>{"device-pack", "coded-pack-bfp8", "engram"}
                                  : std::vector<std::string>{"device-pack", "coded-pack", "engram"};
             return ttiom::engine::kv_identity(dir.manifest(), files, form);
         };
-        const std::string iq2 = identity("iq2_xs");
         const std::string mx = identity("mxfp4");
-        CHECK(
-            iq2 == line_of("device-pack") + "\n" + line_of("engram") + "\n" + line_of("coded-pack") + "\n" +
-                       line_of("host-pack") + "\nhost.form=iq2_xs");
         CHECK(
             mx ==
             line_of("device-pack") + "\n" + line_of("engram") + "\n" + line_of("coded-pack") + "\nhost.form=mxfp4");
         const auto ns = [&](const char* set, const char* salt) {
             const DeviceParams p = device_params(with_sets({"model_dir=/m", set}));
             return ttiom::engine::detail::prompt_cache_ns(
-                identity(p.host_form == ttiom::host::FormKind::bfp8_b ? "iq2_xs" : "mxfp4"), salt, 2);
+                identity(p.host_form == ttiom::host::FormKind::bfp8_b ? "bfp8_b" : "mxfp4"), salt, 2);
         };
         const auto base = ns("sessions=1", "");
         CHECK(base.hex().size() == 32);
@@ -721,23 +691,15 @@ TEST_SUITE("device") {
             ttiom::engine::DeviceError);
     }
 
-    TEST_CASE("make_device_form: the pack and Hot kernel of each host.form on the mini Qwen and DeepSeek") {
+    TEST_CASE("make_device_form: the pack and Hot kernel of each host.form on the mini Qwen") {
         using ttiom::host::FormKind;
         const ModelDir qwen = open_qwen_fixture("qwen4-model");
-        const ModelDir deepseek = open_fixture("model");
-        for (const ModelDir* dir : {&qwen, &deepseek}) {
-            for (const FormKind kind : {FormKind::iq2_xs, FormKind::mxfp4}) {
-                const ttiom::moe::DeviceForm f = ttiom::moe::make_device_form(kind, *dir);
-                CHECK(f.pack == &dir->coded_pack());
-                CHECK(f.hot == &ttiom::ops::mxfp4_matmul);
-            }
-        }
+        const ttiom::moe::DeviceForm mx = ttiom::moe::make_device_form(FormKind::mxfp4, qwen);
+        CHECK(mx.pack == &qwen.coded_pack());
+        CHECK(mx.hot == &ttiom::ops::mxfp4_matmul);
         const ttiom::moe::DeviceForm f = ttiom::moe::make_device_form(FormKind::bfp8_b, qwen);
         CHECK(f.pack == &qwen.coded_pack_bfp8());
         CHECK(f.hot == &ttiom::ops::bfp8_slot_matmul);
-        CHECK_THROWS_WITH(
-            (void)ttiom::moe::make_device_form(FormKind::bfp8_b, deepseek),
-            doctest::Contains("ttiom-convert coded-pack-bfp8"));
         CHECK_THROWS_WITH(
             (void)ttiom::moe::make_device_form(FormKind::bfp8_b, open_qwen_fixture("qwen4-model-bf16")),
             doctest::Contains("ttiom-convert coded-pack-bfp8"));
@@ -769,14 +731,13 @@ TEST_SUITE("device") {
     }
 
     TEST_CASE("make_backend: constructs") {
-        const ModelDir dir = open_fixture("model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs, kFixtureShape);
-        const ttiom::moe::DeviceForm device_form = ttiom::moe::make_device_form(ttiom::host::FormKind::iq2_xs, dir);
+        const ModelDir dir = open_qwen_fixture("qwen4-model");
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
+        const ttiom::moe::DeviceForm device_form = ttiom::moe::make_device_form(ttiom::host::FormKind::mxfp4, dir);
         ttiom::reader::Reader reader(dir, {});
         const ttiom::HostCacheConfig host_config;
         CHECK(
             ttiom::moe::make_backend(
-                kFixtureShape, *form, device_form, fixture_pool(), ExpertCacheConfig{}, reader, host_config) !=
-            nullptr);
+                kMiniQwen, *form, device_form, fixture_pool(), ExpertCacheConfig{}, reader, host_config) != nullptr);
     }
 }

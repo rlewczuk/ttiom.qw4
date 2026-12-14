@@ -26,7 +26,6 @@
 #include "host/cpu_features.hpp"
 #include "host_test.hpp"
 #include "mxfp4_fixture.hpp"
-#include "record_fixture.hpp"
 #include "sweep_harness.hpp"
 #include "synthetic.hpp"
 #include "ttiom/host/host_form.hpp"
