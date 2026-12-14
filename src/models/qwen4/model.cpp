@@ -11,13 +11,13 @@
 
 #include "models/qwen4/dense/args.hpp"
 #include "models/qwen4/dense/recipe.hpp"
-#include "models/qwen4/engram/hash_policy.hpp"
 #include "models/qwen4/fake_kv.hpp"
 #include "models/qwen4/fp32.hpp"
 #include "models/qwen4/kv_format.hpp"
 #include "models/qwen4/kv_policy.hpp"
 #include "models/qwen4/kv_reach.hpp"
 #include "ttiom/engine/config.hpp"
+#include "ttiom/engram/policy.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/tokenizer.hpp"
@@ -158,8 +158,16 @@ std::unique_ptr<dense::LayerRecipe> Model::open_recipe(const ModelDir& dir, cons
 }
 
 std::unique_ptr<ttiom::engram::HashPolicy> Model::engram_policy(const ModelDir& dir) const {
-    return std::make_unique<engram::HashPolicy>(
-        engram::HashConstants::from(dir.engram()), Qwen4Args::read(dir.device_pack()));
+    const Qwen4Args args = Qwen4Args::read(dir.device_pack());
+    const ttiom::engram::HashConfig cfg{
+        .eos_token_id = args.eos_token_id,
+        .vocab_size = args.vocab_size,
+        .ngram_size = args.ngram_size,
+        .heads_per_ngram = args.heads_per_ngram,
+        .ple_layer_ids = args.ple_layer_ids,
+        .ple_embed_dim = args.ple_embed_dim,
+        .ple_conv_kernel_size = args.ple_conv_kernel_size};
+    return std::make_unique<ttiom::engram::HashPolicy>(ttiom::engram::HashConstants::from(dir.engram()), cfg);
 }
 
 std::unique_ptr<engine::KvPolicy> Model::kv_policy(const engine::Config& config) const {

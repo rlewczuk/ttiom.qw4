@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The synthetic Engram File (docs/formats.md § Engram File) for EngramFile, its row oracle and faulty copies.
+"""The synthetic version-2 Engram File (docs/formats.md § Engram File) for EngramFile, its row oracle and faulty copies.
 
-Writes OUT/model/engram.gguf, OUT/engram-rows/layer-{id}.bin (each table's rows at a 264-B stride) and
-OUT/engram-bad/*.gguf (one broken rule each), and sets record["engram"]. Version 2 (QWEN-ENGRAM-FILE spec § Version
-2): OUT/engram-v2/engram.gguf, its rows at a 136-B stride in OUT/engram-v2/rows.bin and its faulty copies in
-OUT/engram-v2/bad/, record["engram_v2"].
+Writes OUT/model/engram.gguf (version 2, q8_0, layer 1, 1,009 rows), OUT/engram-rows/layer-1.bin (each row at a 136-B
+stride), OUT/engram-bad/*.gguf (one broken rule each, including version1.gguf), and OUT/engram-other-format.gguf (a
+valid version-2 file with row_format="other", 64 values, 68 B for format-mismatch refusal tests), and sets
+record["engram"].
 """
 
 import argparse
@@ -19,33 +19,32 @@ V = gguf.GGUFValueType
 T = gguf.GGMLQuantizationType
 ARCH = "ttiom-engram"
 D = 65536
-ROW_BYTES, ROWS_PER_BLOCK, BLOCK_BYTES = 264, 15, 4096
+BLOCK_BYTES = 4096
 
-LAYER_IDS = [1, 14]  # whatever --layers is (LOADER plan decision 16)
-NUM_EMBEDDINGS = [1009, 1012]  # not multiples of 15: each table's last block is partial
-N_COLUMNS = 24  # 3 n-gram sizes x 8 heads
-N_MULTIPLIERS = 4
-VOCAB = 300  # the token map's length V
-COMPRESSED_VOCAB = 97
-PAD_TOKEN_ID = 2
-SOURCE_FILES = [
-    "model-00047-of-00048.safetensors",
-    "model-00048-of-00048.safetensors",
-    "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf",
-]
-HASH_TABLES = ["engram_token_map.weight", "engram_primes.weight", "engram_offsets.weight", "engram_multipliers.weight"]
+LAYER = 1
+NUM_EMBEDDINGS = 1009  # not a multiple of 30: the last block holds 19 of 30
+ROW_VALUES, ROW_BYTES = 128, 136
+ROWS_PER_BLOCK = BLOCK_BYTES // ROW_BYTES  # 30
+N_COLUMNS = 16  # 2 n-gram sizes x 8 heads
+N_MULTIPLIERS = 3
+MAX_MULTIPLIER = (2**63 - 1) // 248320  # HashPolicy::kMaxMultiplier
+SOURCE_FILES = ["model-00011-of-00033.safetensors"]
+HASH_TABLES = ["engram_multipliers.weight", "engram_primes.weight", "engram_offsets.weight"]
 CHECKSUM_KEY = f"{ARCH}.tensor.checksum"
 
 # The faulty variants: file -> (the one change, the word the reader's error must name).
 BAD = {
+    "version1.gguf": ("version1", "version_major"),
     "major3.gguf": ("major3", "version_major"),
-    "row-bytes.gguf": ("row_bytes", "row_bytes"),
-    "short-table.gguf": ("short_table", f"layers.{LAYER_IDS[1]}.engram.rows"),
+    "rows-per-block.gguf": ("rows_per_block", "rows_per_block"),
+    "short-table.gguf": ("short_table", f"layers.{LAYER}.engram.rows"),
+    "no-row-format.gguf": ("no_row_format", "row_format"),
+    "bucket.gguf": ("bucket", "engram_offsets.weight"),
 }
 
 
-def _blocks(rows: int) -> int:
-    return -(-rows // ROWS_PER_BLOCK)
+def _blocks(rows: int, rpb: int = ROWS_PER_BLOCK) -> int:
+    return -(-rows // rpb)
 
 
 def _primes_below(n: int) -> list[int]:
@@ -57,70 +56,73 @@ def _primes_below(n: int) -> list[int]:
     return [int(p) for p in np.flatnonzero(sieve)]
 
 
-def _data(rng: np.random.Generator) -> dict:
-    """Rows and hash tables; the hash tables follow inference/engram.py's shapes, not its values."""
+def _data(rng: np.random.Generator, n_rows: int = NUM_EMBEDDINGS, row_bytes: int = ROW_BYTES) -> dict:
+    """Rows and hash tables: 16 distinct primes whose buckets fit n_rows, odd multipliers <= MAX_MULTIPLIER."""
     candidates = _primes_below(128)
-    primes, offsets = [], []
-    for rows in NUM_EMBEDDINGS:
-        while True:  # 24 distinct primes whose buckets fit the table: every row id < rows
-            p = sorted(int(x) for x in rng.choice(candidates, N_COLUMNS, replace=False))
-            if sum(p) <= rows:
-                break
-        primes.append(p)
-        offsets.append([int(x) for x in np.concatenate([[0], np.cumsum(p)[:-1]])])
+    while True:
+        primes = sorted(int(x) for x in rng.choice(candidates, N_COLUMNS, replace=False))
+        if sum(primes) <= n_rows:
+            break
+    offsets = [int(x) for x in np.concatenate([[0], np.cumsum(primes)[:-1]])]
+    multipliers = [int(x) | 1 for x in rng.integers(1, MAX_MULTIPLIER, N_MULTIPLIERS)]
     return {
-        "rows": [rng.integers(0, 256, (rows, ROW_BYTES), dtype=np.uint8) for rows in NUM_EMBEDDINGS],
-        "token_map": [int(x) for x in rng.integers(0, COMPRESSED_VOCAB, VOCAB)],
+        "rows": rng.integers(0, 256, (n_rows, row_bytes), dtype=np.uint8),
+        "multipliers": multipliers,
         "primes": primes,
         "offsets": offsets,
-        "multipliers": [[int(x) | 1 for x in rng.integers(1, 2**62, N_MULTIPLIERS)] for _ in LAYER_IDS],
     }
 
 
-def _table(rows: np.ndarray, blocks: int) -> bytes:
-    """rows (n, 264) placed 15 per zeroed 4 KiB block, blocks blocks long (cut short if fewer than needed)."""
-    table = np.zeros((_blocks(len(rows)), BLOCK_BYTES), dtype=np.uint8)
-    slots = np.zeros((len(table) * ROWS_PER_BLOCK, ROW_BYTES), dtype=np.uint8)
+def _table(rows: np.ndarray, blocks: int, row_bytes: int = ROW_BYTES, rpb: int = ROWS_PER_BLOCK) -> bytes:
+    """rows (n, row_bytes) placed rpb per zeroed 4 KiB block, blocks blocks long (cut short if fewer than needed)."""
+    full = _blocks(len(rows), rpb)
+    table = np.zeros((full, BLOCK_BYTES), dtype=np.uint8)
+    slots = np.zeros((full * rpb, row_bytes), dtype=np.uint8)
     slots[: len(rows)] = rows
-    table[:, : ROWS_PER_BLOCK * ROW_BYTES] = slots.reshape(len(table), -1)
+    table[:, : rpb * row_bytes] = slots.reshape(full, -1)
     return table[:blocks].tobytes()
 
 
-def _build(data: dict, change: str | None) -> tuple[list, list]:
-    """kvs and tensors of the Engram File; change names the one rule a faulty variant breaks."""
-    blocks = [_blocks(rows) for rows in NUM_EMBEDDINGS]
-    if change == "short_table":
-        blocks[1] -= 1
-    names = [f"layers.{layer}.engram.rows" for layer in LAYER_IDS] + HASH_TABLES
-    sources = [f"layers.{layer}.engram.embed.weight,layers.{layer}.engram.embed.scale" for layer in LAYER_IDS]
+def _build(
+    data: dict,
+    change: str | None,
+    *,
+    row_format: str = "q8_0",
+    row_values: int = ROW_VALUES,
+    row_bytes: int = ROW_BYTES,
+) -> tuple[list, list]:
+    """kvs and tensors of a version-2 Engram File; change names the one rule a faulty variant breaks."""
+    n_rows = len(data["rows"])
+    rpb = BLOCK_BYTES // row_bytes
+    blocks = _blocks(n_rows, rpb) - (change == "short_table")
+    offsets = list(data["offsets"])
+    if change == "bucket":
+        offsets[-1] = n_rows - data["primes"][-1] + 1  # its bucket ends past the table
+    major = 1 if change == "version1" else 3 if change == "major3" else 2
+    names = [f"layers.{LAYER}.engram.rows", *HASH_TABLES]
     kvs = [
-        ("general.name", V.STRING, "DeepSeek-V4.1-Flash-1017"),
-        (f"{ARCH}.version_major", V.UINT32, 3 if change == "major3" else 1),
+        ("general.name", V.STRING, "Qwen4-35B-A3B"),
+        (f"{ARCH}.version_major", V.UINT32, major),
         (f"{ARCH}.version_minor", V.UINT32, 0),
         (f"{ARCH}.converter", V.STRING, "ttiom-convert 0.0.0+gsynthetic"),
-        (f"{ARCH}.layer_ids", V.ARRAY, LAYER_IDS, V.INT32),
-        (f"{ARCH}.num_embeddings", V.ARRAY, NUM_EMBEDDINGS, V.INT32),
-        (f"{ARCH}.n_heads", V.UINT32, 8),
-        (f"{ARCH}.head_dim", V.UINT32, 256),
-        (f"{ARCH}.max_ngram_size", V.UINT32, 4),
-        (f"{ARCH}.vocab_size", V.UINT32, 16000000),
-        (f"{ARCH}.compressed_vocab_size", V.UINT32, COMPRESSED_VOCAB),
-        (f"{ARCH}.pad_token_id", V.UINT32, PAD_TOKEN_ID),
-        (f"{ARCH}.row_bytes", V.UINT32, ROW_BYTES - 1 if change == "row_bytes" else ROW_BYTES),
-        (f"{ARCH}.rows_per_block", V.UINT32, ROWS_PER_BLOCK),
+        (f"{ARCH}.layer_ids", V.ARRAY, [LAYER], V.INT32),
+        (f"{ARCH}.num_embeddings", V.ARRAY, [n_rows], V.INT32),
+        (f"{ARCH}.hash_family", V.STRING, "qwen4"),
+        (f"{ARCH}.row_values", V.UINT32, row_values),
+        *([] if change == "no_row_format" else [(f"{ARCH}.row_format", V.STRING, row_format)]),
+        (f"{ARCH}.row_bytes", V.UINT32, row_bytes),
+        (f"{ARCH}.rows_per_block", V.UINT32, rpb + (change == "rows_per_block")),
         (f"{ARCH}.block_bytes", V.UINT32, BLOCK_BYTES),
         (f"{ARCH}.source.files", V.ARRAY, SOURCE_FILES, V.STRING),
-        (f"{ARCH}.tensor.source", V.ARRAY, sources + HASH_TABLES, V.STRING),
-        (f"{ARCH}.tensor.source_file", V.ARRAY, [0, 1, 2, 2, 2, 2], V.UINT16),
+        (f"{ARCH}.tensor.source", V.ARRAY, ["shards", *HASH_TABLES], V.STRING),
+        (f"{ARCH}.tensor.source_file", V.ARRAY, [0, 0, 0, 0], V.UINT16),
         (CHECKSUM_KEY, V.ARRAY, [0] * 2 * len(names), V.UINT64),
     ]
-    payloads = [_table(rows, n) for rows, n in zip(data["rows"], blocks, strict=True)]
-    tensors = [(names[i], T.I8, [BLOCK_BYTES, blocks[i]], payloads[i]) for i in range(len(LAYER_IDS))]
-    tensors += [
-        (names[2], T.I32, [VOCAB], np.array(data["token_map"], dtype="<i4").tobytes()),
-        (names[3], T.I64, [N_COLUMNS, 2], np.array(data["primes"], dtype="<i8").tobytes()),
-        (names[4], T.I64, [N_COLUMNS, 2], np.array(data["offsets"], dtype="<i8").tobytes()),
-        (names[5], T.I64, [N_MULTIPLIERS, 2], np.array(data["multipliers"], dtype="<i8").tobytes()),
+    tensors = [
+        (names[0], T.I8, [BLOCK_BYTES, blocks], _table(data["rows"], blocks, row_bytes, rpb)),
+        (names[1], T.I64, [N_MULTIPLIERS, 1], np.array(data["multipliers"], dtype="<i8").tobytes()),
+        (names[2], T.I64, [N_COLUMNS, 1], np.array(data["primes"], dtype="<i8").tobytes()),
+        (names[3], T.I64, [N_COLUMNS, 1], np.array(offsets, dtype="<i8").tobytes()),
     ]
     return kvs, tensors
 
@@ -135,8 +137,8 @@ def _check(path: Path, described: dict, kv_records: list[dict], tensors: list, d
     if int(reader.data_offset) != D:
         _fail(path, f"data offset {reader.data_offset}, not D = {D}")
     keys = [field.name for field in reader.fields.values() if not field.name.startswith("GGUF.")]
-    if keys != [kv["key"] for kv in kv_records] or len(keys) != 22:
-        _fail(path, f"keys {keys} differ from the record's 22")
+    if keys != [kv["key"] for kv in kv_records] or len(keys) != 19:
+        _fail(path, f"keys {keys} differ from the record's 19")
     offset = D
     for info, (name, *_, payload) in zip(described["tensors"], tensors, strict=True):
         if info["name"] != name or info["offset"] != offset or info["size"] != len(payload):
@@ -148,20 +150,20 @@ def _check(path: Path, described: dict, kv_records: list[dict], tensors: list, d
     if checksums != [v for *_, payload in tensors for v in common.cs_lohi(payload)]:
         _fail(path, f"{CHECKSUM_KEY} {checksums} differs from cs() of the payloads")
     file = np.fromfile(path, dtype=np.uint8)
-    for info, rows in zip(described["tensors"][: len(LAYER_IDS)], data["rows"], strict=True):
-        blocks = file[info["offset"] : info["offset"] + info["size"]].reshape(-1, BLOCK_BYTES)
-        slots = blocks[:, : ROWS_PER_BLOCK * ROW_BYTES].reshape(-1, ROW_BYTES)
-        if blocks[:, ROWS_PER_BLOCK * ROW_BYTES :].any() or slots[len(rows) :].any():
-            _fail(path, f"{info['name']}: block bytes 3960-4095 or the slots after the last row are not zero")
-        if not np.array_equal(slots[: len(rows)], rows):
-            _fail(path, f"{info['name']}: rows differ from the oracle")
+    info = described["tensors"][0]
+    blocks = file[info["offset"] : info["offset"] + info["size"]].reshape(-1, BLOCK_BYTES)
+    slots = blocks[:, : ROWS_PER_BLOCK * ROW_BYTES].reshape(-1, ROW_BYTES)
+    if blocks[:, ROWS_PER_BLOCK * ROW_BYTES :].any() or slots[len(data["rows"]) :].any():
+        _fail(path, f"{info['name']}: block padding bytes or slots after the last row are not zero")
+    if not np.array_equal(slots[: len(data["rows"])], data["rows"]):
+        _fail(path, f"{info['name']}: rows differ from the oracle")
 
 
 def write(args: argparse.Namespace, record: dict) -> None:
     out: Path = args.out
     for sub in ("model", "engram-rows", "engram-bad"):
-        (out / sub).mkdir(parents=True, exist_ok=True)  # ISTA and PACK write OUT/model/ too
-    data = _data(np.random.default_rng(0xE6A3))
+        (out / sub).mkdir(parents=True, exist_ok=True)
+    data = _data(np.random.default_rng(0xE6A4))
 
     path = out / "model" / "engram.gguf"
     kvs, tensors = _build(data, None)
@@ -177,11 +179,8 @@ def write(args: argparse.Namespace, record: dict) -> None:
     ]
     _check(path, described, kv_records, tensors, data)
 
-    rows = {}
-    for layer, table in zip(LAYER_IDS, data["rows"], strict=True):
-        oracle = out / "engram-rows" / f"layer-{layer}.bin"
-        oracle.write_bytes(table.tobytes())
-        rows[str(layer)] = oracle.relative_to(out).as_posix()
+    oracle = out / "engram-rows" / f"layer-{LAYER}.bin"
+    oracle.write_bytes(data["rows"].tobytes())
 
     bad = {}
     for name, (change, word) in BAD.items():
@@ -189,100 +188,19 @@ def write(args: argparse.Namespace, record: dict) -> None:
         common.write_fixed_d(bad_path, ARCH, D, *_build(data, change), CHECKSUM_KEY, out=out)
         bad[bad_path.relative_to(out).as_posix()] = word
 
-    write_v2(out, record)
+    # A valid version-2 file with another row_format/size for RowReader and Lookup mismatch refusal tests.
+    other_path = out / "engram-other-format.gguf"
+    other_data = _data(np.random.default_rng(0xE6A5), n_rows=NUM_EMBEDDINGS, row_bytes=68)
+    other_kvs, other_tensors = _build(other_data, None, row_format="other", row_values=64, row_bytes=68)
+    common.write_fixed_d(other_path, ARCH, D, other_kvs, other_tensors, CHECKSUM_KEY, out=out)
+
     record["engram"] = described | {
         "kv": kv_records,
-        "token_map": data["token_map"],
+        "layer": LAYER,
         "primes": data["primes"],
         "offsets": data["offsets"],
         "multipliers": data["multipliers"],
-        "rows": rows,
+        "rows": {str(LAYER): oracle.relative_to(out).as_posix()},
         "bad": bad,
-    }
-
-
-# Version 2: one table of q8_0 rows (128 values, 136 B, 30 a block), the hash tensors of one row each.
-V2_LAYER, V2_ROWS, V2_ROW_VALUES, V2_ROW_BYTES = 1, 97, 128, 136  # 97 rows: the last block holds 7 of 30
-V2_RPB = BLOCK_BYTES // V2_ROW_BYTES
-V2_COLUMNS, V2_MULTIPLIERS = 16, 3
-V2_HASH = ["engram_multipliers.weight", "engram_primes.weight", "engram_offsets.weight"]
-V2_BAD = {
-    "rows-per-block.gguf": ("rows_per_block", "rows_per_block"),
-    "short-table.gguf": ("short_table", f"layers.{V2_LAYER}.engram.rows"),
-    "no-row-format.gguf": ("no_row_format", "row_format"),
-    "bucket.gguf": ("bucket", "engram_offsets.weight"),
-}
-
-
-def _v2_data(rng: np.random.Generator) -> dict:
-    primes = [int(x) for x in rng.choice([2, 3, 5], V2_COLUMNS)]  # Σ <= 80 < 97: padding rows follow
-    return {
-        "rows": rng.integers(0, 256, (V2_ROWS, V2_ROW_BYTES), dtype=np.uint8),
-        "multipliers": [int(x) | 1 for x in rng.integers(1, 2**62, V2_MULTIPLIERS)],
-        "primes": primes,
-        "offsets": [int(x) for x in np.concatenate([[0], np.cumsum(primes)[:-1]])],
-    }
-
-
-def _v2_build(data: dict, change: str | None) -> tuple[list, list]:
-    blocks = -(-V2_ROWS // V2_RPB) - (change == "short_table")
-    slots = np.zeros((blocks + 1) * V2_RPB * V2_ROW_BYTES, dtype=np.uint8)
-    slots[: V2_ROWS * V2_ROW_BYTES] = data["rows"].reshape(-1)
-    table = np.zeros((blocks + 1, BLOCK_BYTES), dtype=np.uint8)
-    table[:, : V2_RPB * V2_ROW_BYTES] = slots.reshape(blocks + 1, -1)
-    offsets = list(data["offsets"])
-    if change == "bucket":
-        offsets[-1] = V2_ROWS - data["primes"][-1] + 1  # its bucket ends past the table
-    kvs = [
-        ("general.name", V.STRING, "Qwen4-35B-A3B"),
-        (f"{ARCH}.version_major", V.UINT32, 2),
-        (f"{ARCH}.version_minor", V.UINT32, 0),
-        (f"{ARCH}.converter", V.STRING, "ttiom-convert 0.0.0+gsynthetic"),
-        (f"{ARCH}.layer_ids", V.ARRAY, [V2_LAYER], V.INT32),
-        (f"{ARCH}.num_embeddings", V.ARRAY, [V2_ROWS], V.INT32),
-        (f"{ARCH}.hash_family", V.STRING, "qwen4"),
-        (f"{ARCH}.row_values", V.UINT32, V2_ROW_VALUES),
-        *([] if change == "no_row_format" else [(f"{ARCH}.row_format", V.STRING, "q8_0")]),
-        (f"{ARCH}.row_bytes", V.UINT32, V2_ROW_BYTES),
-        (f"{ARCH}.rows_per_block", V.UINT32, V2_RPB + (change == "rows_per_block")),
-        (f"{ARCH}.block_bytes", V.UINT32, BLOCK_BYTES),
-        (f"{ARCH}.source.files", V.ARRAY, ["model-00011-of-00033.safetensors"], V.STRING),
-        (f"{ARCH}.tensor.source", V.ARRAY, ["shards", *V2_HASH], V.STRING),
-        (f"{ARCH}.tensor.source_file", V.ARRAY, [0, 0, 0, 0], V.UINT16),
-        (CHECKSUM_KEY, V.ARRAY, [0] * 8, V.UINT64),
-    ]
-    tensors = [
-        (f"layers.{V2_LAYER}.engram.rows", T.I8, [BLOCK_BYTES, blocks], table[:blocks].tobytes()),
-        (V2_HASH[0], T.I64, [V2_MULTIPLIERS, 1], np.array(data["multipliers"], dtype="<i8").tobytes()),
-        (V2_HASH[1], T.I64, [V2_COLUMNS, 1], np.array(data["primes"], dtype="<i8").tobytes()),
-        (V2_HASH[2], T.I64, [V2_COLUMNS, 1], np.array(offsets, dtype="<i8").tobytes()),
-    ]
-    return kvs, tensors
-
-
-def write_v2(out: Path, record: dict) -> None:
-    root = out / "engram-v2"
-    (root / "bad").mkdir(parents=True, exist_ok=True)
-    data = _v2_data(np.random.default_rng(0xE6A4))
-    path = root / "engram.gguf"
-    described = common.write_fixed_d(path, ARCH, D, *_v2_build(data, None), CHECKSUM_KEY, out=out)
-    # independently of the C++ reader: each row at D + ⌊r / 30⌋ · 4096 + (r mod 30) · 136, the rest zero
-    file = np.fromfile(path, dtype=np.uint8)
-    blocks = file[D : D + described["tensors"][0]["size"]].reshape(-1, BLOCK_BYTES)
-    slots = blocks[:, : V2_RPB * V2_ROW_BYTES].reshape(-1, V2_ROW_BYTES)
-    if not np.array_equal(slots[:V2_ROWS], data["rows"]) or slots[V2_ROWS:].any() or blocks[:, 4080:].any():
-        _fail(path, "the v2 rows are not at the formula's offsets, or the padding is not zero")
-    (root / "rows.bin").write_bytes(data["rows"].tobytes())
-    bad = {}
-    for name, (change, word) in V2_BAD.items():
-        bad_path = root / "bad" / name
-        common.write_fixed_d(bad_path, ARCH, D, *_v2_build(data, change), CHECKSUM_KEY, out=out)
-        bad[bad_path.relative_to(out).as_posix()] = word
-    record["engram_v2"] = described | {
-        "layer": V2_LAYER,
-        "rows_file": (root / "rows.bin").relative_to(out).as_posix(),
-        "multipliers": data["multipliers"],
-        "primes": data["primes"],
-        "offsets": data["offsets"],
-        "bad": bad,
+        "other_format": other_path.relative_to(out).as_posix(),
     }

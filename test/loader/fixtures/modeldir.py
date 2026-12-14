@@ -72,7 +72,7 @@ def write(args: argparse.Namespace, record: dict) -> None:
     # (name, role, format, version, header_bytes or None for covers file), in § Model Directory order.
     listed = [
         ("device-pack.gguf", "device-pack", pack.ARCH, [2, 0], pack.D),
-        ("engram.gguf", "engram", engram.ARCH, [1, 0], engram.D),
+        ("engram.gguf", "engram", engram.ARCH, [2, 0], engram.D),
         (PROFILE, "usage-profile", "ttiom-usage-profile", [1, 0], None),
         (coded.NAME, "coded-pack", coded.ARCH, [1, 0], coded.D),
     ]

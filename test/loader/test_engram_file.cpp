@@ -10,7 +10,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <map>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -30,6 +29,10 @@ using json = nlohmann::json;
 
 namespace {
 
+constexpr std::size_t kRowBytes = 136;
+constexpr std::size_t kRowsPerBlock = 30;
+constexpr int kLayer = 1;
+
 const json& engram() { return record()["engram"]; }
 
 EngramFile open_synthetic() { return EngramFile::open(fixture(engram()["file"].get<std::string>())); }
@@ -38,7 +41,7 @@ EngramFile open_synthetic() { return EngramFile::open(fixture(engram()["file"].g
 // fixtures' disk (29.6 s and 15.9 s with /v/data2 saturated, 0.1 s quiet; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO).
 EngramFile open_synthetic_shm() { return EngramFile::open(shm_copy(engram()["file"].get<std::string>())); }
 
-using Row = std::array<std::byte, ttiom::engram_row_bytes>;
+using Row = std::array<std::byte, kRowBytes>;
 
 std::vector<char> read_file(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::binary);
@@ -46,17 +49,13 @@ std::vector<char> read_file(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
-// Each layer's rows from the oracle file engram.py wrote, independent of the Engram File.
-const std::map<int, std::vector<Row>>& oracle() {
-    static const std::map<int, std::vector<Row>> rows = [] {
-        std::map<int, std::vector<Row>> result;
-        for (const auto& [layer, file] : engram()["rows"].items()) {
-            const auto bytes = read_file(fixture(file.get<std::string>()));
-            auto& table = result[std::stoi(layer)];
-            table.resize(bytes.size() / sizeof(Row));
-            std::memcpy(table.data(), bytes.data(), table.size() * sizeof(Row));
-        }
-        return result;
+// Layer 1's rows from the oracle file engram.py wrote, independent of the Engram File.
+const std::vector<Row>& oracle() {
+    static const std::vector<Row> rows = [] {
+        const auto bytes = read_file(fixture(engram()["rows"][std::to_string(kLayer)].get<std::string>()));
+        std::vector<Row> table(bytes.size() / sizeof(Row));
+        std::memcpy(table.data(), bytes.data(), table.size() * sizeof(Row));
+        return table;
     }();
     return rows;
 }
@@ -121,10 +120,16 @@ void check_open_fails(const std::filesystem::path& path, const std::string& word
 }  // namespace
 
 TEST_SUITE("host") {
-    TEST_CASE("engram: open gives the synthetic file's layers, rows, path and keys") {
+    TEST_CASE("engram: open gives the synthetic v2 file's layout, layers, rows, path and keys") {
         const EngramFile file = open_synthetic();
         CHECK(file.path() == fixture(engram()["file"].get<std::string>()));
-        CHECK(std::vector<int>(file.layers().begin(), file.layers().end()) == std::vector<int>{1, 14});
+        CHECK(file.version() == 2);
+        CHECK(file.row_format() == "q8_0");
+        CHECK(file.row_values() == 128);
+        CHECK(file.row_bytes() == kRowBytes);
+        CHECK(file.rows_per_block() == kRowsPerBlock);
+        CHECK(file.hash_family() == "qwen4");
+        CHECK(std::vector<int>(file.layers().begin(), file.layers().end()) == std::vector<int>{kLayer});
 
         std::vector<std::int32_t> num_embeddings;
         std::vector<std::string> keys;
@@ -134,9 +139,8 @@ TEST_SUITE("host") {
                 num_embeddings = kv["value"].get<std::vector<std::int32_t>>();
             }
         }
-        REQUIRE(num_embeddings.size() == 2);
-        CHECK(file.rows(1) == static_cast<std::uint64_t>(num_embeddings[0]));
-        CHECK(file.rows(14) == static_cast<std::uint64_t>(num_embeddings[1]));
+        REQUIRE(num_embeddings.size() == 1);
+        CHECK(file.rows(kLayer) == static_cast<std::uint64_t>(num_embeddings[0]));
 
         const auto& metadata = file.metadata();
         CHECK(std::vector<std::string>(metadata.keys().begin(), metadata.keys().end()) == keys);
@@ -147,44 +151,36 @@ TEST_SUITE("host") {
         CHECK(metadata.data_offset() == engram()["data_offset"].get<std::uint64_t>());
     }
 
-    TEST_CASE("engram: version is ttiom-engram.version_major, 1 on the synthetic file") {
-        CHECK(open_synthetic().version() == 1);
-    }
-
-    TEST_CASE("engram: row_offset of the first and last rows follows docs/formats.md and holds the oracle's row") {
+    TEST_CASE("engram: row_offset follows docs/formats.md and holds the oracle's row") {
         const EngramFile file = open_synthetic();
         const auto bytes = read_file(file.path());
-        for (const int layer : {1, 14}) {
-            CAPTURE(layer);
-            const auto& rows = oracle().at(layer);
-            REQUIRE(file.rows(layer) == rows.size());
-            for (const std::uint64_t r : {std::uint64_t{0}, std::uint64_t{rows.size() - 1}}) {
-                CAPTURE(r);
-                const std::uint64_t offset = file.row_offset(layer, r);
-                CHECK(offset == table_offset(layer) + r / 15 * 4096 + r % 15 * 264);
-                REQUIRE(offset + sizeof(Row) <= bytes.size());
-                CHECK(std::memcmp(bytes.data() + offset, rows[r].data(), sizeof(Row)) == 0);
-            }
+        const auto& rows = oracle();
+        REQUIRE(file.rows(kLayer) == rows.size());
+        for (const std::uint64_t r : {std::uint64_t{0}, std::uint64_t{29}, std::uint64_t{30}, rows.size() - 1}) {
+            CAPTURE(r);
+            const std::uint64_t offset = file.row_offset(kLayer, r);
+            CHECK(
+                offset ==
+                table_offset(kLayer) + r / kRowsPerBlock * ttiom::engram_block_bytes + r % kRowsPerBlock * kRowBytes);
+            REQUIRE(offset + sizeof(Row) <= bytes.size());
+            CHECK(std::memcmp(bytes.data() + offset, rows[r].data(), sizeof(Row)) == 0);
         }
     }
 
-    TEST_CASE("engram: read_row gives the oracle's first, last and 1,000 random rows of each layer") {
+    TEST_CASE("engram: read_row gives the oracle's first, last and 1,000 random rows") {
         const EngramFile file = open_synthetic_shm();
         std::mt19937_64 rng(20261103);
-        for (const int layer : {1, 14}) {
-            CAPTURE(layer);
-            const auto& rows = oracle().at(layer);
-            std::vector<std::uint64_t> picks{0, rows.size() - 1};
-            std::uniform_int_distribution<std::uint64_t> pick(0, rows.size() - 1);
-            for (int i = 0; i < 1000; ++i) {
-                picks.push_back(pick(rng));
-            }
-            int wrong = 0;
-            for (const std::uint64_t r : picks) {
-                wrong += read_row(file, layer, r) != rows[r];
-            }
-            CHECK(wrong == 0);
+        const auto& rows = oracle();
+        std::vector<std::uint64_t> picks{0, 29, 30, rows.size() - 1};
+        std::uniform_int_distribution<std::uint64_t> pick(0, rows.size() - 1);
+        for (int i = 0; i < 1000; ++i) {
+            picks.push_back(pick(rng));
         }
+        int wrong = 0;
+        for (const std::uint64_t r : picks) {
+            wrong += read_row(file, kLayer, r) != rows[r];
+        }
+        CHECK(wrong == 0);
     }
 
     TEST_CASE("engram: 16 threads sharing one EngramFile all read the oracle's rows") {
@@ -197,10 +193,9 @@ TEST_SUITE("host") {
             threads.emplace_back([&, t] {
                 std::mt19937_64 rng(2000 + t);
                 for (int i = 0; i < 1000; ++i) {
-                    const int layer = rng() % 2 ? 14 : 1;
-                    const auto& rows = oracle_rows.at(layer);
-                    const std::uint64_t r = std::uniform_int_distribution<std::uint64_t>(0, rows.size() - 1)(rng);
-                    if (read_row(file, layer, r) != rows[r]) {
+                    const std::uint64_t r =
+                        std::uniform_int_distribution<std::uint64_t>(0, oracle_rows.size() - 1)(rng);
+                    if (read_row(file, kLayer, r) != oracle_rows[r]) {
                         wrong.fetch_add(1);
                     }
                 }
@@ -212,10 +207,10 @@ TEST_SUITE("host") {
         CHECK(wrong.load() == 0);
     }
 
-    TEST_CASE("engram: a layer without a table or a row past the table throws std::out_of_range") {
+    TEST_CASE("engram: a layer without a table, a row past the table, or a wrong dst size throws") {
         const EngramFile file = open_synthetic();
         Row dst{};
-        for (const int layer : {0, 2, 15}) {
+        for (const int layer : {0, 2, 14}) {
             CAPTURE(layer);
             CHECK_THROWS_AS(file.rows(layer), std::out_of_range);
             CHECK_THROWS_AS(file.row_offset(layer, 0), std::out_of_range);
@@ -224,36 +219,33 @@ TEST_SUITE("host") {
             CHECK_THROWS_AS(file.offsets(layer), std::out_of_range);
             CHECK_THROWS_AS(file.multipliers(layer), std::out_of_range);
         }
-        for (const int layer : {1, 14}) {
-            CAPTURE(layer);
-            const std::uint64_t rows = oracle().at(layer).size();
-            CHECK_THROWS_AS(file.row_offset(layer, rows), std::out_of_range);
-            CHECK_THROWS_AS(file.read_row(layer, rows, dst), std::out_of_range);
-            CHECK_NOTHROW(file.read_row(layer, rows - 1, dst));
-        }
+        const std::uint64_t rows = oracle().size();
+        CHECK_THROWS_AS(file.row_offset(kLayer, rows), std::out_of_range);
+        CHECK_THROWS_AS(file.read_row(kLayer, rows, dst), std::out_of_range);
+        CHECK_NOTHROW(file.read_row(kLayer, rows - 1, dst));
+
+        std::array<std::byte, kRowBytes - 1> short_row{};
+        CHECK_THROWS_AS(file.read_row(kLayer, 0, short_row), std::invalid_argument);
     }
 
-    TEST_CASE("engram: the token map, pad id and each layer's hash tables equal the record's") {
+    TEST_CASE("engram: hash tables equal the record's") {
         const EngramFile file = open_synthetic();
-        const auto token_map = engram()["token_map"].get<std::vector<std::int32_t>>();
-        CHECK(std::vector<std::int32_t>(file.token_map().begin(), file.token_map().end()) == token_map);
-        REQUIRE(token_map.size() > 2);
-        CHECK(file.pad_id() == token_map[2]);
-
         using Values = std::vector<std::int64_t>;
         const auto values = [](std::span<const std::int64_t> s) { return Values(s.begin(), s.end()); };
-        const std::vector<int> layers{1, 14};
-        for (std::size_t i = 0; i < layers.size(); ++i) {
-            CAPTURE(layers[i]);
-            CHECK(values(file.primes(layers[i])) == engram()["primes"][i].get<Values>());
-            CHECK(values(file.offsets(layers[i])) == engram()["offsets"][i].get<Values>());
-            CHECK(values(file.multipliers(layers[i])) == engram()["multipliers"][i].get<Values>());
-        }
+        CHECK(values(file.primes(kLayer)) == engram()["primes"].get<Values>());
+        CHECK(values(file.offsets(kLayer)) == engram()["offsets"].get<Values>());
+        CHECK(values(file.multipliers(kLayer)) == engram()["multipliers"].get<Values>());
+        CHECK(file.primes(kLayer).size() == 16);
+        CHECK(file.multipliers(kLayer).size() == 3);
+    }
+
+    TEST_CASE("engram: version 1 is refused with LoadError naming the file and version_major") {
+        check_open_fails(fixture("engram-bad/version1.gguf"), "version_major");
     }
 
     TEST_CASE("engram: each faulty file throws LoadError naming the file and its broken rule") {
         const json& bad = engram()["bad"];
-        CHECK(bad.size() == 3);
+        CHECK(bad.size() == 6);
         for (const auto& [name, word] : bad.items()) {
             check_open_fails(fixture(name), word.get<std::string>());
         }
@@ -263,64 +255,6 @@ TEST_SUITE("host") {
         check_open_fails(
             fixture(record()["gguf"]["files"]["generic-a4096.gguf"]["file"].get<std::string>()),
             "general.architecture");
-    }
-
-    TEST_CASE("engram: version 1's per-file values are DeepSeek's layout") {
-        const EngramFile file = open_synthetic();
-        CHECK(file.row_format() == "e4m3");
-        CHECK(file.row_values() == 256);
-        CHECK(file.row_bytes() == 264);
-        CHECK(file.rows_per_block() == 15);
-        CHECK(file.hash_family().empty());
-        CHECK(file.primes(1).size() == 24);
-        CHECK(file.multipliers(14).size() == 4);
-        std::array<std::byte, 263> short_row{};
-        CHECK_THROWS_AS(file.read_row(1, 0, short_row), std::invalid_argument);
-    }
-
-    TEST_CASE("engram: version 2 gives its keys' layout, its hash rows and its rows at the formula's offsets") {
-        const json& v2 = record()["engram_v2"];
-        const EngramFile file = EngramFile::open(fixture(v2["file"].get<std::string>()));
-        const int layer = v2["layer"].get<int>();
-        CHECK(file.version() == 2);
-        CHECK(file.row_format() == "q8_0");
-        CHECK(file.row_values() == 128);
-        CHECK(file.row_bytes() == 136);
-        CHECK(file.rows_per_block() == 30);
-        CHECK(file.hash_family() == "qwen4");
-        CHECK(std::vector<int>(file.layers().begin(), file.layers().end()) == std::vector<int>{layer});
-        CHECK(file.token_map().empty());
-        CHECK(file.pad_id() == 0);
-        using Values = std::vector<std::int64_t>;
-        const auto values = [](std::span<const std::int64_t> s) { return Values(s.begin(), s.end()); };
-        CHECK(values(file.primes(layer)) == v2["primes"].get<Values>());
-        CHECK(values(file.offsets(layer)) == v2["offsets"].get<Values>());
-        CHECK(values(file.multipliers(layer)) == v2["multipliers"].get<Values>());
-        CHECK(file.primes(layer).size() == 16);
-        CHECK(file.multipliers(layer).size() == 3);
-
-        const auto rows = read_file(fixture(v2["rows_file"].get<std::string>()));
-        const std::uint64_t n = rows.size() / 136;
-        REQUIRE(file.rows(layer) == n);
-        const std::uint64_t table = v2["tensors"][0]["offset"].get<std::uint64_t>();
-        for (const std::uint64_t r : {std::uint64_t{0}, std::uint64_t{29}, std::uint64_t{30}, n - 1}) {
-            CAPTURE(r);
-            CHECK(file.row_offset(layer, r) == table + r / 30 * 4096 + r % 30 * 136);
-            std::vector<std::byte> got(136);
-            file.read_row(layer, r, got);
-            CHECK(std::memcmp(got.data(), rows.data() + r * 136, 136) == 0);
-        }
-        std::vector<std::byte> wrong(264);
-        CHECK_THROWS_AS(file.read_row(layer, 0, wrong), std::invalid_argument);
-        CHECK_THROWS_AS(file.row_offset(layer, n), std::out_of_range);
-    }
-
-    TEST_CASE("engram: each faulty version 2 file throws LoadError naming the file and its broken rule") {
-        const json& bad = record()["engram_v2"]["bad"];
-        CHECK(bad.size() == 4);
-        for (const auto& [name, word] : bad.items()) {
-            check_open_fails(fixture(name), word.get<std::string>());
-        }
     }
 
     TEST_CASE("engram: a missing file throws LoadError naming the path") {

@@ -6,6 +6,7 @@ mirror test/loader/test_model_dir.cpp. Cases that change files work on a copy; t
 """
 
 import builtins
+import dataclasses
 import errno
 import json
 import os
@@ -34,7 +35,12 @@ PACK_D, ENGRAM_D = 1 << 24, 1 << 16
 
 @pytest.fixture(autouse=True)
 def _no_ista_or_host_pack_in_rules(monkeypatch):
-    monkeypatch.setattr(RULES, "files", tuple(f for f in RULES.files if f.role not in ("ista-shard", "host-pack")))
+    files = tuple(
+        dataclasses.replace(f, major=2) if f.role == "engram" else f
+        for f in RULES.files
+        if f.role not in ("ista-shard", "host-pack")
+    )
+    monkeypatch.setattr(RULES, "files", files)
 
 
 # The loader's fixtures, ~600 MiB, a generated input (the Pack variants, the Coded Pack and its coded variants are at
@@ -212,7 +218,8 @@ def test_quick_check_names_manifest_json_for_a_wrong_header_field(copy, shape, f
 
 # (file, the entry's major, the majors this reader knows); a Pack entry [1, 0] is an old Pack.
 @pytest.mark.parametrize(
-    ("name", "major", "known"), [(PACK, 1, "2–3"), (PACK, 4, "2–3"), (ENGRAM, 2, 1), (PROFILE, 2, 1), (CODED, 2, 1)]
+    ("name", "major", "known"),
+    [(PACK, 1, "2–3"), (PACK, 4, "2–3"), (ENGRAM, 1, 2), (ENGRAM, 3, 2), (PROFILE, 2, 1), (CODED, 2, 1)],
 )
 def test_quick_check_names_the_entry_of_an_unknown_major(copy, shape, name, major, known):
     edit_manifest(copy, lambda m: entry(m, name).update(version=[major, 0]))
@@ -348,7 +355,14 @@ def test_quick_check_names_a_pack_whose_architecture_differs(copy, shape):
 PACK_CASES = ("minor", "arch", "major", "offset", "alignment", "length", "code", "code3", "tile", "padded")
 PACK_CASES += ("size", "source", "truncated", "major4", "major3", "bfp8", "bfp8_major2", "bfp8_row_major")
 PACK_CASES += ("code3_major3",)
-ENGRAM_BAD = ("major3.gguf", "row-bytes.gguf", "short-table.gguf")
+ENGRAM_BAD = (
+    "version1.gguf",
+    "major3.gguf",
+    "rows-per-block.gguf",
+    "short-table.gguf",
+    "no-row-format.gguf",
+    "bucket.gguf",
+)
 
 
 @pytest.mark.parametrize("case", PACK_CASES)
@@ -390,11 +404,11 @@ def _qwen4_copy(out: Path, record: dict, dst: Path) -> tuple[Path, ModelShape]:
 
 def test_quick_check_opens_the_synthetic_version_2_engram_file_and_names_each_broken_rule(out, record, tmp_path):
     dir, shape = _qwen4_copy(out, record, tmp_path / "qwen4")
-    v2 = record["engram_v2"]
-    use_instead(dir, ENGRAM, out / v2["file"])
+    engram = record["engram"]
+    use_instead(dir, ENGRAM, out / engram["file"])
     quick_check(dir, shape=shape)
-    assert len(v2["bad"]) == 4
-    for name, word in v2["bad"].items():
+    assert len(engram["bad"]) == 6
+    for name, word in engram["bad"].items():
         use_instead(dir, ENGRAM, out / name)
         raises(lambda: quick_check(dir, shape=shape), ENGRAM, word)
 
@@ -592,8 +606,8 @@ def tensor_flips(record) -> list[tuple[str, str | None, int, int, int, str]]:
     flips = [
         tensor("pack", PACK, record["pack"]["tensors"][0]["name"], 77),
         tensor("pack", PACK, "embed.weight", 3),
-        tensor("engram", ENGRAM, "layers.14.engram.rows", 1000),
-        tensor("engram", ENGRAM, "engram_token_map.weight", 5),
+        tensor("engram", ENGRAM, "layers.1.engram.rows", 1000),
+        tensor("engram", ENGRAM, "engram_multipliers.weight", 5),
     ]
     checksums = {f["name"]: (f["size"], f["checksum"]) for f in record["modeldir"]["files"]}
     flips.append((PROFILE, None, 128 + 8 * 3, 0, *checksums[PROFILE]))

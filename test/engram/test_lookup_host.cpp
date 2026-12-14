@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // engram_lookup_host (LOOKUP spec § Tests): the host half of Engram. Hashing, row reads, and Lookup on the loader's
-// synthetic Engram File (TTIOM_LOADER_FIXTURES), and e4m3 dequantization against an ldexp decode.
+// synthetic version-2 Engram File (TTIOM_LOADER_FIXTURES), and q8_0 dequantization against an independent fp16 decode.
 
 #include <doctest/doctest.h>
 #include <fcntl.h>
@@ -20,6 +20,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <random>
@@ -46,64 +47,24 @@ using ttiom::dense::Step;
 
 namespace {
 
-// Sizes matching the loader's synthetic v1 Engram File (2 layers, 24 columns, 256-value e4m3 rows).
-constexpr int kTables = 2;
-constexpr int kColumns = 24;
-constexpr int kRowValues = 256;
-constexpr int kTokenValues = kColumns * kRowValues;  // 6144 per token and layer
-
-struct SyntheticRowFormat final : RowFormat {
-    std::string_view name() const override { return "e4m3"; }
-    int values() const override { return kRowValues; }
-    std::size_t bytes() const override { return ttiom::engram_row_bytes; }
-    void dequantize(std::span<const std::byte> raw, std::span<bfloat16> out) const override {
-        if (raw.size() != bytes() || out.size() != static_cast<std::size_t>(values())) {
-            throw std::invalid_argument("SyntheticRowFormat::dequantize: wrong buffer size");
-        }
-        dequantize_e4m3(raw, out);
-    }
-};
-
-struct SyntheticPolicy final : HashPolicy {
-    explicit SyntheticPolicy(const ttiom::EngramFile& file) :
-        vocab_(static_cast<std::int32_t>(file.token_map().size())),
-        layer_rows_{file.rows(file.layers()[0]), file.rows(file.layers()[1])} {}
-
-    int history() const override { return 3; }
-    int layers() const override { return kTables; }
-    int columns() const override { return kColumns; }
-    std::int32_t vocab() const override { return vocab_; }
-    void rows(int layer_index, std::span<const std::int32_t> prior, std::int32_t token, std::span<std::uint32_t> out)
-        const override {
-        std::uint64_t h = (static_cast<std::uint64_t>(layer_index) + 1) * 0x9E3779B97F4A7C15ULL;
-        for (const std::int32_t p : prior) {
-            h ^= static_cast<std::uint64_t>(p) + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
-        }
-        h ^= static_cast<std::uint64_t>(token) + 0xBF58476D1CE4E5B9ULL + (h << 6) + (h >> 2);
-        const std::uint64_t mod = layer_rows_.at(static_cast<std::size_t>(layer_index));
-        for (std::size_t c = 0; c < out.size(); ++c) {
-            std::uint64_t z = h + (static_cast<std::uint64_t>(c) + 1) * 0x94D049BB133111EBULL;
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-            z ^= z >> 31;
-            out[c] = static_cast<std::uint32_t>(z % mod);
-        }
-    }
-    const RowFormat& row_format() const override { return format_; }
-
-private:
-    std::int32_t vocab_;
-    std::array<std::uint64_t, kTables> layer_rows_;
-    SyntheticRowFormat format_;
-};
+constexpr int kTokenValues = kColumns * kRowValues;  // 2048 per token and layer
 
 std::uint16_t bits(bfloat16 v) { return std::bit_cast<std::uint16_t>(v); }
 
-// E4M3fn code c (not NaN) by its fields: (-1)^s · (e ? 1 + m/8 : m/8) · 2^(e ? e - 7 : -6).
-double e4m3(unsigned c) {
-    const unsigned s = c >> 7, e = (c >> 3) & 15, m = c & 7;
-    const double v = std::ldexp(e ? 1.0 + m / 8.0 : m / 8.0, e ? static_cast<int>(e) - 7 : -6);
-    return s ? -v : v;
+// Independent IEEE fp16 decode via ldexp for testing dequantize_q8_0.
+float fp16_ref(std::uint16_t h) {
+    const bool neg = (h & 0x8000u) != 0;
+    const unsigned e = (h >> 10) & 0x1Fu;
+    const unsigned m = h & 0x3FFu;
+    if (e == 31) {
+        if (m == 0) {
+            return neg ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
+        }
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    const double v = e == 0 ? std::ldexp(static_cast<double>(m), -24)
+                            : std::ldexp(1.0 + static_cast<double>(m) / 1024.0, static_cast<int>(e) - 15);
+    return static_cast<float>(neg ? -v : v);
 }
 
 std::filesystem::path fixture(const std::filesystem::path& relative) {
@@ -170,15 +131,15 @@ const ttiom::EngramFile& synthetic() {
     return file;
 }
 
-// Synthetic policy matching the synthetic Engram File.
-const SyntheticPolicy& synthetic_policy() {
-    static const SyntheticPolicy policy(synthetic());
+// Concrete Qwen4 HashPolicy over the synthetic v2 Engram File.
+const HashPolicy& synthetic_policy() {
+    static const HashPolicy policy(HashConstants::from(synthetic()), HashConfig::qwen4());
     return policy;
 }
 
-// One row's 48 ids of a [rows, kTables, kColumns] output.
+// One row's 16 ids of a [rows, kLayers, kColumns] output.
 std::vector<std::uint32_t> row_ids(std::span<const std::uint32_t> ids, std::size_t row) {
-    const auto r = ids.subspan(row * kTables * kColumns, std::size_t{kTables} * kColumns);
+    const auto r = ids.subspan(row * kLayers * kColumns, std::size_t{kLayers} * kColumns);
     return {r.begin(), r.end()};
 }
 
@@ -209,7 +170,7 @@ std::vector<std::byte> slurp(const std::filesystem::path& path) {
     return bytes;
 }
 
-// A table's rows at a 264-B stride, by one plain pread per row at row_offset, after checking them against the
+// A table's rows at a 136-B stride, by one plain pread per row at row_offset, after checking them against the
 // fixture's row oracle engram-rows/layer-{id}.bin.
 const std::vector<std::byte>& table_rows(int layer) {
     static std::map<int, std::vector<std::byte>> tables;
@@ -217,16 +178,13 @@ const std::vector<std::byte>& table_rows(int layer) {
     if (it == tables.end()) {
         const auto& file = synthetic();
         const auto rows = file.rows(layer);
-        std::vector<std::byte> read(rows * ttiom::engram_row_bytes);
+        std::vector<std::byte> read(rows * kRowBytes);
         const int fd = ::open(file.path().c_str(), O_RDONLY | O_CLOEXEC);
         REQUIRE(fd >= 0);
         for (std::uint64_t r = 0; r < rows; ++r) {
             REQUIRE(
-                ::pread(
-                    fd,
-                    read.data() + r * ttiom::engram_row_bytes,
-                    ttiom::engram_row_bytes,
-                    static_cast<off_t>(file.row_offset(layer, r))) == static_cast<ssize_t>(ttiom::engram_row_bytes));
+                ::pread(fd, read.data() + r * kRowBytes, kRowBytes, static_cast<off_t>(file.row_offset(layer, r))) ==
+                static_cast<ssize_t>(kRowBytes));
         }
         ::close(fd);
         const auto oracle = slurp(fixture(record()["engram"]["rows"][std::to_string(layer)].get<std::string>()));
@@ -249,10 +207,10 @@ std::vector<std::uint32_t> random_ids(int layer, std::size_t n, unsigned seed) {
 
 std::size_t distinct(std::span<const std::uint32_t> ids) { return std::set(ids.begin(), ids.end()).size(); }
 
-// n token ids below the synthetic file's vocabulary (300), fixed seed.
+// n token ids below Qwen4's vocabulary (kVocab), fixed seed.
 std::vector<std::int32_t> random_tokens(std::size_t n, unsigned seed) {
     std::mt19937 rng(seed);
-    std::uniform_int_distribution<std::int32_t> pick(0, static_cast<std::int32_t>(synthetic().token_map().size() - 1));
+    std::uniform_int_distribution<std::int32_t> pick(0, kVocab - 1);
     std::vector<std::int32_t> tokens(n);
     for (auto& t : tokens) {
         t = pick(rng);
@@ -260,30 +218,29 @@ std::vector<std::int32_t> random_tokens(std::size_t n, unsigned seed) {
     return tokens;
 }
 
-// Layer index t's ids of a Hasher output [rows, kTables, kColumns], in token order.
+// Layer index t's ids of a Hasher output [rows, kLayers, kColumns], in token order.
 std::vector<std::uint32_t> layer_ids(std::span<const std::uint32_t> ids, int t) {
     std::vector<std::uint32_t> out;
-    for (std::size_t r = 0; r < ids.size() / (std::size_t{kTables} * kColumns); ++r) {
-        const auto row = ids.subspan((r * kTables + t) * kColumns, kColumns);
+    for (std::size_t r = 0; r < ids.size() / (std::size_t{kLayers} * kColumns); ++r) {
+        const auto row = ids.subspan((r * kLayers + t) * kColumns, kColumns);
         out.insert(out.end(), row.begin(), row.end());
     }
     return out;
 }
 
-// The expected wait() output of a layer: e4m3 dequantize of the plain-pread rows at the ids, [rows, kTokenValues].
+// The expected wait() output of a layer: q8_0 dequantize of the plain-pread rows at the ids, [rows, kTokenValues].
 std::vector<bfloat16> expected_rows(int layer, std::span<const std::uint32_t> ids) {
     const auto& table = table_rows(layer);
     std::vector<bfloat16> out(ids.size() * kRowValues);
     for (std::size_t i = 0; i < ids.size(); ++i) {
-        SyntheticRowFormat{}.dequantize(
-            std::span<const std::byte>(
-                table.data() + std::size_t{ids[i]} * ttiom::engram_row_bytes, ttiom::engram_row_bytes),
+        dequantize_q8_0(
+            std::span<const std::byte>(table.data() + std::size_t{ids[i]} * kRowBytes, kRowBytes),
             std::span<bfloat16>(out.data() + i * kRowValues, kRowValues));
     }
     return out;
 }
 
-// Bitwise: the synthetic rows hold NaN codes and scales, so float == would fail on equal bits.
+// Bitwise: random synthetic bytes can produce NaN scales, so float == would fail on equal bits.
 bool same_bits(std::span<const bfloat16> a, std::span<const bfloat16> b) {
     return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
 }
@@ -313,14 +270,14 @@ TEST_CASE("LOOKUP: hash start_pos 0 starts over") {
 TEST_CASE("LOOKUP: hash refuses a gap and an unknown token") {
     Hasher hasher(synthetic_policy());
     const std::vector<std::int32_t> tokens{0, 1, 2};
-    CHECK(hasher.hash(Step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None}).size() == 3 * kTables * kColumns);
+    CHECK(hasher.hash(Step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None}).size() == 3 * kLayers * kColumns);
     CHECK_THROWS_AS(
         hasher.hash(Step{Mode::Decode, std::span(tokens).first(1), 4, ttiom::dense::Logits::None}),
         std::invalid_argument);
     CHECK_THROWS_AS(
         hasher.hash(Step{Mode::Decode, std::span(tokens).first(1), 2, ttiom::dense::Logits::None}),
         std::invalid_argument);
-    const std::vector<std::int32_t> bad{synthetic_policy().vocab()};
+    const std::vector<std::int32_t> bad{kVocab};
     CHECK_THROWS_AS(hasher.hash(Step{Mode::Decode, bad, 3, ttiom::dense::Logits::None}), std::out_of_range);
     // Neither refusal changed the history: position 3 hashes as after the first step.
     const std::vector<std::int32_t> next{5};
@@ -328,7 +285,7 @@ TEST_CASE("LOOKUP: hash refuses a gap and an unknown token") {
     const std::vector<std::int32_t> all{0, 1, 2, 5};
     const auto whole = fresh.hash(Step{Mode::Prefill, all, 0, ttiom::dense::Logits::None});
     const auto last = hasher.hash(Step{Mode::Decode, next, 3, ttiom::dense::Logits::None});
-    CHECK(std::vector(whole.end() - (std::ptrdiff_t{kTables} * kColumns), whole.end()) == last);
+    CHECK(std::vector(whole.end() - (std::ptrdiff_t{kLayers} * kColumns), whole.end()) == last);
 }
 
 TEST_CASE("LOOKUP: sessions in one step hash as each alone") {
@@ -348,7 +305,7 @@ TEST_CASE("LOOKUP: sessions in one step hash as each alone") {
     std::array<std::int64_t, 3> next{};
     const auto check_step = [&](const Rows& rows) {
         const auto ids = hashers.hash(rows.step());
-        REQUIRE(ids.size() == rows.tokens.size() * kTables * kColumns);
+        REQUIRE(ids.size() == rows.tokens.size() * kLayers * kColumns);
         for (std::size_t r = 0; r < rows.tokens.size(); ++r) {
             const int s = rows.sessions[r];
             const auto p = static_cast<std::size_t>(rows.positions[r]);
@@ -402,7 +359,7 @@ TEST_CASE("LOOKUP: a session's gap or unknown token changes no session") {
         }
         return rows;
     }();
-    const std::vector<std::int32_t> unknown{synthetic_policy().vocab()};
+    const std::vector<std::int32_t> unknown{kVocab};
     const auto t = [&](int s) { return std::span(tokens[s]).subspan(3, 1); };
     struct Refused {
         const char* name;
@@ -476,12 +433,12 @@ TEST_CASE("LOOKUP: seed(R, tail) continues as one pass") {
         INFO("R " << R);
         Hasher hasher(synthetic_policy());
         (void)hasher.hash(Step{Mode::Prefill, other, 0, ttiom::dense::Logits::None});  // another history first
-        const auto from = static_cast<std::size_t>(std::max<std::int64_t>(0, R - 3));
+        const auto from = static_cast<std::size_t>(std::max<std::int64_t>(0, R - kHistory));
         hasher.seed(R, all.subspan(from, static_cast<std::size_t>(R) - from));
         CHECK(hasher.next_position() == R);
         const auto rest =
             hasher.hash(Step{Mode::Prefill, all.subspan(static_cast<std::size_t>(R)), R, ttiom::dense::Logits::None});
-        CHECK(rest == std::vector(whole.begin() + R * kTables * kColumns, whole.end()));
+        CHECK(rest == std::vector(whole.begin() + R * kLayers * kColumns, whole.end()));
     }
 }
 
@@ -490,15 +447,15 @@ TEST_CASE("LOOKUP: seed refuses before any change") {
     const std::span<const std::int32_t> all(tokens);
     Hasher hasher(synthetic_policy());
     (void)hasher.hash(Step{Mode::Prefill, all.first(5), 0, ttiom::dense::Logits::None});
-    const std::vector<std::int32_t> bad{tokens[0], tokens[1], synthetic_policy().vocab()};
+    const std::vector<std::int32_t> bad{tokens[0], kVocab};
     CHECK_THROWS_AS(hasher.seed(100, bad), std::out_of_range);
-    CHECK_THROWS_AS(hasher.seed(100, all.first(2)), std::invalid_argument);  // min(3, R) ids
+    CHECK_THROWS_AS(hasher.seed(100, all.first(1)), std::invalid_argument);  // min(2, R) ids
     CHECK_THROWS_AS(hasher.seed(1, all.first(0)), std::invalid_argument);
     CHECK_THROWS_AS(hasher.seed(-1, all.first(0)), std::invalid_argument);
     CHECK(hasher.next_position() == 5);
     const auto last = hasher.hash(Step{Mode::Prefill, all.subspan(5), 5, ttiom::dense::Logits::None});
     const auto whole = alone(tokens);
-    CHECK(last == std::vector(whole.begin() + 5 * kTables * kColumns, whole.end()));
+    CHECK(last == std::vector(whole.begin() + 5 * kLayers * kColumns, whole.end()));
 }
 
 TEST_CASE("LOOKUP: SessionHashers::seed seeds only that session") {
@@ -506,7 +463,7 @@ TEST_CASE("LOOKUP: SessionHashers::seed seeds only that session") {
     const auto t = [&](int s, std::size_t first, std::size_t n) { return std::span(tokens[s]).subspan(first, n); };
     SessionHashers hashers(synthetic_policy());
     (void)hashers.hash(Rows{}.run(0, t(0, 0, 6), 0).run(1, random_tokens(3, 86), 0).step());
-    hashers.seed(1, 8, t(1, 5, 3));
+    hashers.seed(1, 8, t(1, 6, kHistory));
     CHECK_THROWS_AS(hashers.seed(kSessions, 0, {}), std::out_of_range);
     const auto ids = hashers.hash(Rows{}.run(0, t(0, 6, 6), 6).run(1, t(1, 8, 4), 8).step());
     const auto whole0 = alone(tokens[0]);
@@ -524,14 +481,14 @@ TEST_CASE("LOOKUP: a step of several sessions allocates nothing") {
     const auto tokens = random_tokens(2, 71);
     const auto chunk = random_tokens(60, 72);  // session 2's sequence
     SessionHashers hashers(synthetic_policy());
-    std::vector<std::uint32_t> ids(std::size_t{32} * kTables * kColumns);
+    std::vector<std::uint32_t> ids(std::size_t{32} * kLayers * kColumns);
     // Session 2's 30-row chunk, then a shared step of 1, 1 and 30 rows: every row's checks run, none throws.
     const Rows prefill = Rows{}.run(2, std::span(chunk).first(30), 0);
     const Rows shared = Rows{}
                             .run(0, std::span(tokens).first(1), 0)
                             .run(1, std::span(tokens).subspan(1), 0)
                             .run(2, std::span(chunk).subspan(30), 30);
-    hashers.hash(prefill.step(), std::span(ids).first(std::size_t{30} * kTables * kColumns));
+    hashers.hash(prefill.step(), std::span(ids).first(std::size_t{30} * kLayers * kColumns));
     const Step step = shared.step();
     ttiom::test::host::start_counting_allocations();
     hashers.hash(step, ids);
@@ -541,20 +498,19 @@ TEST_CASE("LOOKUP: a step of several sessions allocates nothing") {
 }
 
 TEST_CASE("LOOKUP: reads rows on both paths") {
-    RowReader reader(synthetic(), synthetic_policy().row_format(), Config{});
+    RowReader reader(synthetic(), Config{});
     for (const int layer : synthetic().layers()) {
         const auto& rows = table_rows(layer);
         for (const std::size_t n : {std::size_t{1}, std::size_t{48}, std::size_t{98304}}) {
             const auto ids = random_ids(layer, n, 17 + static_cast<unsigned>(n));
             for (const Path path : {Path::Decode, Path::Batch}) {
                 INFO("layer " << layer << ", " << n << " ids, " << (path == Path::Decode ? "decode" : "batch"));
-                std::vector<std::byte> out(n * ttiom::engram_row_bytes);
+                std::vector<std::byte> out(n * kRowBytes);
                 CHECK(reader.read(layer, ids, path, out) == distinct(ids));
                 for (std::size_t i = 0; i < n; ++i) {
                     if (std::memcmp(
-                            out.data() + i * ttiom::engram_row_bytes,
-                            rows.data() + std::size_t{ids[i]} * ttiom::engram_row_bytes,
-                            ttiom::engram_row_bytes) != 0) {
+                            out.data() + i * kRowBytes, rows.data() + std::size_t{ids[i]} * kRowBytes, kRowBytes) !=
+                        0) {
                         FAIL("slot " << i << " (row " << ids[i] << ") differs");
                     }
                 }
@@ -564,11 +520,12 @@ TEST_CASE("LOOKUP: reads rows on both paths") {
 }
 
 TEST_CASE("LOOKUP: reads refuse an id outside the table") {
-    RowReader reader(synthetic(), synthetic_policy().row_format(), Config{});
-    const std::vector<std::uint32_t> ids{0, static_cast<std::uint32_t>(synthetic().rows(14))};
-    std::vector<std::byte> out(ids.size() * ttiom::engram_row_bytes);
-    CHECK_THROWS_AS(reader.read(14, ids, Path::Batch, out), std::out_of_range);
-    CHECK(reader.read(14, std::span(ids).first(1), Path::Batch, std::span(out).first(ttiom::engram_row_bytes)) == 1);
+    RowReader reader(synthetic(), Config{});
+    const int layer = synthetic().layers()[0];
+    const std::vector<std::uint32_t> ids{0, static_cast<std::uint32_t>(synthetic().rows(layer))};
+    std::vector<std::byte> out(ids.size() * kRowBytes);
+    CHECK_THROWS_AS(reader.read(layer, ids, Path::Batch, out), std::out_of_range);
+    CHECK(reader.read(layer, std::span(ids).first(1), Path::Batch, std::span(out).first(kRowBytes)) == 1);
 }
 
 TEST_CASE("LOOKUP: rows by mode") {
@@ -599,7 +556,7 @@ TEST_CASE("LOOKUP: rows by mode") {
             continue;
         }
         std::size_t unique = 0;
-        for (int t = 0; t < kTables; ++t) {
+        for (int t = 0; t < kLayers; ++t) {
             const int layer = file.layers()[t];
             const auto layer_row_ids = layer_ids(ids, t);
             const auto rows = lookup.wait(layer);
@@ -607,7 +564,7 @@ TEST_CASE("LOOKUP: rows by mode") {
             CHECK(same_bits(rows, expected_rows(layer, layer_row_ids)));
             unique += distinct(layer_row_ids);
         }
-        CHECK(lookup.timings().rows == step.tokens.size() * kTables * kColumns);
+        CHECK(lookup.timings().rows == step.tokens.size() * kLayers * kColumns);
         CHECK(lookup.timings().unique_rows == unique);
     }
 }
@@ -622,8 +579,8 @@ TEST_CASE("LOOKUP: one step of a sweep's rows equals its chunks as consecutive s
     Lookup sweep(file, synthetic_policy(), Config{});
     sweep.reserve(kRows);
     sweep.begin(Step{Mode::Prefill, all, 0, ttiom::dense::Logits::None});
-    std::array<std::vector<bfloat16>, kTables> whole;
-    for (int t = 0; t < kTables; ++t) {
+    std::array<std::vector<bfloat16>, kLayers> whole;
+    for (int t = 0; t < kLayers; ++t) {
         const auto rows = sweep.wait(file.layers()[t]);
         REQUIRE(rows.size() == kRows * kTokenValues);
         whole[t].assign(rows.begin(), rows.end());
@@ -634,7 +591,7 @@ TEST_CASE("LOOKUP: one step of a sweep's rows equals its chunks as consecutive s
         INFO("chunk at " << first);
         chunks.begin(
             Step{Mode::Prefill, all.subspan(first, n), static_cast<std::int64_t>(first), ttiom::dense::Logits::None});
-        for (int t = 0; t < kTables; ++t) {
+        for (int t = 0; t < kLayers; ++t) {
             const auto rows = chunks.wait(file.layers()[t]);
             CHECK(same_bits(rows, std::span<const bfloat16>(whole[t]).subspan(first * kTokenValues, n * kTokenValues)));
         }
@@ -643,6 +600,7 @@ TEST_CASE("LOOKUP: one step of a sweep's rows equals its chunks as consecutive s
 
 TEST_CASE("LOOKUP: rows of mixed sessions equal each session alone") {
     const auto& file = synthetic();
+    const int layer = file.layers()[0];
     std::array<std::vector<std::int32_t>, 3> tokens;
     for (int s = 0; s < 3; ++s) {
         tokens[s] = random_tokens(40, 71 + static_cast<unsigned>(s));
@@ -655,8 +613,8 @@ TEST_CASE("LOOKUP: rows of mixed sessions equal each session alone") {
         {{0, 1}},
         {{1, 1}, {0, 4}, {2, 2}},
     };
-    // Reference: a fresh Lookup per session, running that session's runs alone as v1 steps.
-    std::array<std::vector<std::vector<bfloat16>>, 3> expected;  // per session and position: both layers' rows
+    // Reference: a fresh Lookup per session, running that session's runs alone.
+    std::array<std::vector<std::vector<bfloat16>>, 3> expected;
     for (int s = 0; s < 3; ++s) {
         Lookup lookup(file, synthetic_policy(), Config{});
         std::size_t next = 0;
@@ -670,14 +628,10 @@ TEST_CASE("LOOKUP: rows of mixed sessions equal each session alone") {
                     std::span(tokens[s]).subspan(next, rows),
                     static_cast<std::int64_t>(next),
                     ttiom::dense::Logits::None});
-                const auto l1 = lookup.wait(file.layers()[0]);
-                const auto l14 = lookup.wait(file.layers()[1]);
+                const auto l1 = lookup.wait(layer);
                 for (std::size_t r = 0; r < rows; ++r) {
                     const auto a = l1.subspan(r * kTokenValues, kTokenValues);
-                    const auto b = l14.subspan(r * kTokenValues, kTokenValues);
-                    std::vector<bfloat16> row(a.begin(), a.end());
-                    row.insert(row.end(), b.begin(), b.end());
-                    expected[s].push_back(std::move(row));
+                    expected[s].emplace_back(a.begin(), a.end());
                 }
                 next += rows;
             }
@@ -693,15 +647,12 @@ TEST_CASE("LOOKUP: rows of mixed sessions equal each session alone") {
         }
         INFO("step of " << rows.tokens.size() << " rows");
         lookup.begin(rows.step());
-        const auto l1 = lookup.wait(file.layers()[0]);
-        const auto l14 = lookup.wait(file.layers()[1]);
+        const auto l1 = lookup.wait(layer);
         REQUIRE(l1.size() == rows.tokens.size() * kTokenValues);
-        REQUIRE(l14.size() == l1.size());
         for (std::size_t r = 0; r < rows.tokens.size(); ++r) {
             INFO("row " << r << ": session " << rows.sessions[r] << " at " << rows.positions[r]);
             const auto& want = expected[rows.sessions[r]][static_cast<std::size_t>(rows.positions[r])];
-            CHECK(same_bits(l1.subspan(r * kTokenValues, kTokenValues), std::span(want).first(kTokenValues)));
-            CHECK(same_bits(l14.subspan(r * kTokenValues, kTokenValues), std::span(want).subspan(kTokenValues)));
+            CHECK(same_bits(l1.subspan(r * kTokenValues, kTokenValues), want));
         }
     }
 }
@@ -751,11 +702,11 @@ TEST_CASE("LOOKUP: EngramStage::seed reaches its own Lookup") {
     const auto tokens = random_tokens(8, 92);
     const std::span<const std::int32_t> all(tokens);
     stage.begin(Rows{}.run(1, all.first(4), 0).step());
-    stage.seed(1, 20, all.first(3));
+    stage.seed(1, 20, all.first(kHistory));
     CHECK_THROWS_AS(stage.begin(Rows{}.run(1, all.subspan(4, 1), 4).step()), std::invalid_argument);
     CHECK_THROWS_AS(stage.begin(Rows{}.run(1, all.subspan(4, 1), 21).step()), std::invalid_argument);
     stage.begin(Rows{}.run(1, all.subspan(4, 1), 20).step());
-    stage.seed(1, 20, all.first(3));
+    stage.seed(1, 20, all.first(kHistory));
     stage.begin(Rows{}.run(1, all.subspan(4, 1), 0).step());
     CHECK_THROWS_AS(stage.seed(kSessions, 0, {}), std::out_of_range);
 }
@@ -779,8 +730,9 @@ TEST_CASE("LOOKUP: EngramStage::reset over a plain RowSource does nothing") {
     CHECK(source.waits == 0);
 }
 
-TEST_CASE("LOOKUP: both layers issued at begin") {
+TEST_CASE("LOOKUP: layer reads issued at begin") {
     const auto& file = synthetic();
+    const int layer = file.layers()[0];
     Lookup lookup(file, synthetic_policy(), Config{});
     Hasher hasher(synthetic_policy());
     const auto tokens = random_tokens(1 + 2048, 11);
@@ -788,22 +740,17 @@ TEST_CASE("LOOKUP: both layers issued at begin") {
     const Step first{Mode::Decode, std::span(tokens).first(1), 0, ttiom::dense::Logits::None};
     (void)hasher.hash(first);
     lookup.begin(first);
-    lookup.wait(1);
-    lookup.wait(14);
+    lookup.wait(layer);
     const Step step{Mode::Prefill, std::span(tokens).subspan(1), 1, ttiom::dense::Logits::None};
     const auto ids = hasher.hash(step);
     const auto t0 = std::chrono::steady_clock::now();
     lookup.begin(step);
     const auto t = std::chrono::steady_clock::now();
-    // Both layers' reads were queued inside begin, before either wait.
+    // Reads were queued inside begin, before wait.
     const auto issued = ttiom::engram::testing::issued(lookup);
-    for (int i = 0; i < kTables; ++i) {
-        INFO("layer index " << i);
-        CHECK(t0 <= issued[i]);
-        CHECK(issued[i] <= t);
-    }
-    CHECK(same_bits(lookup.wait(14), expected_rows(14, layer_ids(ids, 1))));
-    CHECK(same_bits(lookup.wait(1), expected_rows(1, layer_ids(ids, 0))));
+    CHECK(t0 <= issued[0]);
+    CHECK(issued[0] <= t);
+    CHECK(same_bits(lookup.wait(layer), expected_rows(layer, layer_ids(ids, 0))));
 }
 
 TEST_CASE("LOOKUP: truncated file") {
@@ -820,41 +767,43 @@ TEST_CASE("LOOKUP: truncated file") {
     } remove{copy};
     {
         const auto file = ttiom::EngramFile::open(copy);  // checks the size, so truncate after
-        const SyntheticPolicy policy(file);
+        const int layer = file.layers()[0];
+        const HashPolicy policy(HashConstants::from(file), HashConfig::qwen4());
         Lookup lookup(file, policy, Config{});
         Hasher hasher(policy);
         const auto tokens = random_tokens(64, 13);
         const Step step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None};
         const auto ids = hasher.hash(step);
-        // Cut layer 14's table at the start of the block of its highest id in the step: its last blocks.
-        const auto l14 = layer_ids(ids, 1);
-        const std::uint32_t top = *std::max_element(l14.begin(), l14.end());
-        const auto cut = file.row_offset(14, top - top % ttiom::engram_rows_per_block);
+        // Cut layer 1's table at the start of the block of its highest id in the step: its last blocks.
+        const auto l1 = layer_ids(ids, 0);
+        const std::uint32_t top = *std::max_element(l1.begin(), l1.end());
+        const auto rpb = static_cast<std::uint32_t>(file.rows_per_block());
+        const auto cut = file.row_offset(layer, top - top % rpb);
         REQUIRE(original - cut <= 1 << 20);
         std::filesystem::resize_file(copy, cut);
         lookup.begin(step);
         try {
-            lookup.wait(14);
-            FAIL("wait(14) did not throw");
+            lookup.wait(layer);
+            FAIL("wait(" << layer << ") did not throw");
         } catch (const std::runtime_error& e) {
             const std::string what = e.what();
             INFO(what);
             CHECK(what.find(copy.string()) != std::string::npos);
-            CHECK(what.find("layer 14") != std::string::npos);
-            // The row named is one of the step's layer 14 ids in the cut blocks.
-            const std::string key = "layer 14 row ";
+            const std::string layer_tag = "layer " + std::to_string(layer);
+            CHECK(what.find(layer_tag) != std::string::npos);
+            // The row named is one of the step's layer 1 ids in the cut blocks.
+            const std::string key = layer_tag + " row ";
             const auto at = what.find(key);
             REQUIRE(at != std::string::npos);
             const auto row = std::stoul(what.substr(at + key.size()));
-            CHECK(row >= top - top % ttiom::engram_rows_per_block);
-            CHECK(std::find(l14.begin(), l14.end(), row) != l14.end());
+            CHECK(row >= top - top % rpb);
+            CHECK(std::find(l1.begin(), l1.end(), row) != l1.end());
         }
         std::filesystem::copy_file(
             fixture("model/engram.gguf"), copy, std::filesystem::copy_options::overwrite_existing);
         REQUIRE(std::filesystem::file_size(copy) == original);
         lookup.begin(step);  // start_pos 0 again
-        CHECK(same_bits(lookup.wait(1), expected_rows(1, layer_ids(ids, 0))));
-        CHECK(same_bits(lookup.wait(14), expected_rows(14, l14)));
+        CHECK(same_bits(lookup.wait(layer), expected_rows(layer, l1)));
     }
 }
 
@@ -886,102 +835,90 @@ TEST_CASE("LOOKUP: reader threads pinned") {
     }
 }
 
-TEST_CASE("LOOKUP: dequantize") {
-    std::array<std::byte, ttiom::engram_row_bytes> row{};
-    std::array<bfloat16, kRowValues> out{};
-    for (unsigned e = 107; e <= 147; ++e) {
-        for (int block = 0; block < 8; ++block) {
-            // Every code in every value of the block, 32 at a time; the other blocks get scale 2^0.
-            for (unsigned first = 0; first < 256; first += 32) {
-                for (int i = 0; i < kRowValues; ++i) {
-                    row[i] = std::byte(static_cast<unsigned char>(first + i % 32));
-                }
-                for (int b = 0; b < 8; ++b) {
-                    row[kRowValues + b] = std::byte(static_cast<unsigned char>(b == block ? e : 127));
-                }
-                SyntheticRowFormat{}.dequantize(row, out);
-                for (int i = block * 32; i < block * 32 + 32; ++i) {
-                    const unsigned code = first + i % 32;
-                    if ((code & 0x7F) == 0x7F) {
-                        CHECK(std::isnan(static_cast<float>(out[i])));
-                        continue;
-                    }
-                    const auto expected = static_cast<float>(e4m3(code) * std::ldexp(1.0, static_cast<int>(e) - 127));
-                    INFO("code " << code << " scale 2^" << static_cast<int>(e) - 127);
+TEST_CASE("LOOKUP: dequantize_q8_0 exhaustive fp16 scales and int8 values") {
+    // Test all 65,536 fp16 scale patterns with a spread of int8 codes, plus all 256 int8 codes on key scales
+    // (subnormals, ±0, normal, max finite, ±inf, NaN).
+    std::array<std::byte, 34> block{};
+    std::array<bfloat16, 32> out{};
+    const std::array<std::int8_t, 32> sample_q{-128, -127, -65, -64, -33, -32, -17, -16, -9,  -8, -5,
+                                               -3,   -2,   -1,  0,   1,   2,   3,   5,   7,   8,  9,
+                                               15,   16,   17,  31,  32,  33,  63,  64,  126, 127};
+    for (std::size_t i = 0; i < 32; ++i) {
+        block[2 + i] = static_cast<std::byte>(static_cast<std::uint8_t>(sample_q[i]));
+    }
+    for (std::uint32_t h = 0; h < 65536; ++h) {
+        block[0] = static_cast<std::byte>(h & 0xFFu);
+        block[1] = static_cast<std::byte>((h >> 8) & 0xFFu);
+        dequantize_q8_0(block, out);
+        const float d = fp16_ref(static_cast<std::uint16_t>(h));
+        for (std::size_t i = 0; i < 32; ++i) {
+            const float expected = static_cast<float>(sample_q[i]) * d;
+            if (std::isnan(expected)) {
+                CHECK(std::isnan(static_cast<float>(out[i])));
+            } else {
+                REQUIRE(bits(out[i]) == fp32_to_bf16_bits_round_to_nearest_even(expected));
+            }
+        }
+    }
+    // All 256 int8 values across key fp16 scales (0, -0, smallest/largest subnormal, 1.0, -1.0, max finite, +inf, NaN).
+    for (const std::uint16_t h : std::array<std::uint16_t, 9>{
+             0x0000u, 0x8000u, 0x0001u, 0x03FFu, 0x3C00u, 0xBC00u, 0x7BFFu, 0x7C00u, 0x7E00u}) {
+        block[0] = static_cast<std::byte>(h & 0xFFu);
+        block[1] = static_cast<std::byte>((h >> 8) & 0xFFu);
+        const float d = fp16_ref(h);
+        for (int first = -128; first < 128; first += 32) {
+            for (int i = 0; i < 32; ++i) {
+                block[2 + i] = static_cast<std::byte>(static_cast<std::uint8_t>(static_cast<std::int8_t>(first + i)));
+            }
+            dequantize_q8_0(block, out);
+            for (int i = 0; i < 32; ++i) {
+                const float expected = static_cast<float>(first + i) * d;
+                if (std::isnan(expected)) {
+                    CHECK(std::isnan(static_cast<float>(out[i])));
+                } else {
                     REQUIRE(bits(out[i]) == fp32_to_bf16_bits_round_to_nearest_even(expected));
                 }
             }
         }
     }
-    // The extreme scales: 2^-127 (a subnormal fp32) and NaN.
-    for (int i = 0; i < kRowValues; ++i) {
-        row[i] = std::byte(0x38);  // 1.0
-    }
-    for (int b = 0; b < 8; ++b) {
-        row[kRowValues + b] = std::byte(b % 2 ? 0xFF : 0x00);
-    }
-    SyntheticRowFormat{}.dequantize(row, out);
-    CHECK(bits(out[0]) == fp32_to_bf16_bits_round_to_nearest_even(std::ldexp(1.0f, -127)));
-    CHECK(std::isnan(static_cast<float>(out[32])));
 }
 
-TEST_CASE("POLICY: dequantize_e4m3 of a 132-B row equals decoding the 264-B row's first 128 values") {
-    const RowFormat& format = synthetic_policy().row_format();
+TEST_CASE("POLICY: dequantize_q8_0 accepts any multiple of 32 values and refuses other sizes") {
     const int layer = synthetic().layers()[0];
     const auto& table = table_rows(layer);
     const std::size_t rows = std::min<std::size_t>(synthetic().rows(layer), 64);
     for (std::size_t r = 0; r < rows; ++r) {
         INFO("row " << r);
-        const std::span<const std::byte> row(table.data() + r * ttiom::engram_row_bytes, ttiom::engram_row_bytes);
-        std::vector<bfloat16> whole(256);
-        format.dequantize(row, whole);
-        std::vector<std::byte> half(row.begin(), row.begin() + 128);    // values 0 .. 127
-        half.insert(half.end(), row.begin() + 256, row.begin() + 260);  // their 4 scales
-        std::vector<bfloat16> out(128);
-        dequantize_e4m3(half, out);
-        CHECK(same_bits(out, std::span<const bfloat16>(whole).first(128)));
+        const std::span<const std::byte> row(table.data() + r * kRowBytes, kRowBytes);
+        std::vector<bfloat16> whole(kRowValues);
+        dequantize_q8_0(row, whole);
+        std::vector<bfloat16> half(64);
+        dequantize_q8_0(row.first(68), half);
+        CHECK(same_bits(half, std::span<const bfloat16>(whole).first(64)));
     }
-    std::vector<bfloat16> out(128);
-    CHECK_THROWS_AS(dequantize_e4m3(std::vector<std::byte>(131), out), std::invalid_argument);
-    CHECK_THROWS_AS(format.dequantize(std::vector<std::byte>(132), out), std::invalid_argument);
+    std::vector<bfloat16> out(64);
+    std::vector<bfloat16> short_out(60);
+    CHECK_THROWS_AS(dequantize_q8_0(std::vector<std::byte>(67), out), std::invalid_argument);
+    CHECK_THROWS_AS(dequantize_q8_0(std::vector<std::byte>(68), short_out), std::invalid_argument);
 }
 
-TEST_CASE("POLICY: the history check refuses a policy of another history than the description's") {
-    struct Stub final : HashPolicy {
-        int history() const override { return 2; }
-        int layers() const override { return 1; }
-        int columns() const override { return 16; }
-        std::int32_t vocab() const override { return 1; }
-        void rows(int, std::span<const std::int32_t>, std::int32_t, std::span<std::uint32_t>) const override {}
-        const RowFormat& row_format() const override { return format; }
-        SyntheticRowFormat format;
-    } stub;
+TEST_CASE("POLICY: check_engram_policy accepts Qwen4's policy and refuses nullptr") {
     const auto& model = ttiom::engine::model_by_id("qwen4");
-    try {
-        ttiom::engine::check_engram_policy(model, &synthetic_policy());
-        FAIL("a history of 3 passed");
-    } catch (const std::invalid_argument& e) {
-        const std::string what = e.what();
-        INFO(what);
-        CHECK(what.find("qwen4") != std::string::npos);
-        CHECK(what.find('3') != std::string::npos);
-        CHECK(what.find('2') != std::string::npos);
-    }
     CHECK_THROWS_AS(ttiom::engine::check_engram_policy(model, nullptr), std::invalid_argument);
-    CHECK_NOTHROW(ttiom::engine::check_engram_policy(model, &stub));
+    CHECK_NOTHROW(ttiom::engine::check_engram_policy(model, &synthetic_policy()));
 }
 
 TEST_CASE("POLICY: a policy's rows and Hasher::hash agree for every token of a step") {
     const auto tokens = random_tokens(128, 99);
-    const SyntheticPolicy& policy = synthetic_policy();
+    const HashPolicy& policy = synthetic_policy();
     Hasher hasher(policy);
     const auto ids = hasher.hash(Step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None});
     std::vector<std::uint32_t> got(kColumns);
     for (std::size_t i = 0; i < tokens.size(); ++i) {
-        const std::size_t from = i < 3 ? 0 : i - 3;
-        for (int t = 0; t < kTables; ++t) {
+        const std::size_t from = i < static_cast<std::size_t>(kHistory) ? 0 : i - static_cast<std::size_t>(kHistory);
+        for (int t = 0; t < kLayers; ++t) {
             policy.rows(t, std::span(tokens).subspan(from, i - from), tokens[i], got);
-            const auto want = std::span(ids).subspan((i * kTables + t) * kColumns, kColumns);
+            const auto want = std::span(ids).subspan((i * kLayers + t) * kColumns, kColumns);
             if (!std::equal(got.begin(), got.end(), want.begin())) {
                 FAIL("token " << i << ", layer index " << t);
             }

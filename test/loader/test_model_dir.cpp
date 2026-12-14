@@ -440,7 +440,8 @@ TEST_SUITE("host") {
             CHECK(model.device_pack().layers() == shape.layers);
             CHECK(model.device_pack().experts() == shape.experts);
             CHECK(model.engram().path() == fixture("model") / engram_name);
-            CHECK(model.engram().token_map().size() == record()["engram"]["token_map"].size());
+            CHECK(model.engram().version() == 2);
+            CHECK(model.engram().primes(1).size() == record()["engram"]["primes"].size());
         }
     }
 
@@ -770,12 +771,12 @@ TEST_SUITE("host") {
               std::tuple{pack_name, std::string("embed.weight"), record_offset(pack_tensors, "embed.weight") + 3},
               std::tuple{
                   engram_name,
-                  std::string("layers.14.engram.rows"),
-                  record_offset(engram_tensors, "layers.14.engram.rows") + 1000},
+                  std::string("layers.1.engram.rows"),
+                  record_offset(engram_tensors, "layers.1.engram.rows") + 1000},
               std::tuple{
                   engram_name,
-                  std::string("engram_token_map.weight"),
-                  record_offset(engram_tensors, "engram_token_map.weight") + 5}}) {
+                  std::string("engram_multipliers.weight"),
+                  record_offset(engram_tensors, "engram_multipliers.weight") + 5}}) {
             CAPTURE(tensor);
             const ModelCopy copy;
             const ModelDir model = copy.open();

@@ -146,8 +146,8 @@ TEST_CASE("engram_policy: Qwen's policy from the real Model Directory") {
     CHECK(p.layers() == 1);
     CHECK(p.columns() == kColumns);
     CHECK(p.vocab() == 248'320);
-    CHECK(p.row_format().name() == model_dir().engram().row_format());
-    CHECK(p.row_format().name() == "q8_0");
+    CHECK(model_dir().engram().row_format() == ttiom::engram::kRowFormat);
+    CHECK(ttiom::engram::kRowFormat == "q8_0");
 }
 
 TEST_CASE("SessionHashers over s1's calls: every row id equals golden engram.ids") {
@@ -175,7 +175,7 @@ TEST_CASE("SessionHashers seeded from state/64's engram.history: positions 64-10
 
 TEST_CASE("Lookup: s1's rows [0, 96) within the bound of golden engram.rows") {
     ttiom::engram::Lookup lookup(model_dir().engram(), policy(), ttiom::engram::Config{});
-    const int width = kColumns * policy().row_format().values();
+    const int width = kColumns * ttiom::engram::kRowValues;
     std::vector<float> rows;
     for (const Step& s : steps(0)) {
         if (s.mode != StepMode::Prefill) {

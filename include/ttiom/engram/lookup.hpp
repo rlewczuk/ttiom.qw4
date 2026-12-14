@@ -103,19 +103,18 @@ private:
 enum class Path : std::uint8_t { Decode, Batch };
 
 // Row reads from the Engram File: its own fd (POSIX_FADV_RANDOM, no mmap, no O_DIRECT), one pread of
-// RowFormat::bytes() per distinct row id, each task's rows first hinted with POSIX_FADV_WILLNEED so that its uncached
+// kRowBytes per distinct row id, each task's rows first hinted with POSIX_FADV_WILLNEED so that its uncached
 // rows are read from the SSD at once, on two persistent pools of blocking threads (Config::decode_readers,
-// batch_readers), each thread on all of Config::cpus when not empty. Borrows the file and the format, which must
-// outlive it.
+// batch_readers), each thread on all of Config::cpus when not empty. Borrows the file, which must outlive it.
 class RowReader {
 public:
-    // Raw rows (bytes() per id) or dequantized ones (values() bf16 per id), in the ids' order.
+    // Raw rows (kRowBytes per id) or dequantized ones (kRowValues bf16 per id), in the ids' order.
     using Sink = std::variant<std::span<std::byte>, std::span<bfloat16>>;
     static constexpr int kSlots = 2;  // jobs in flight at once
 
-    // Throws std::invalid_argument for a file whose row_format, row_values or row_bytes differ from the RowFormat's
-    // (naming both), a bad CPU or a pool size < 1, std::system_error when a thread cannot start or be pinned.
-    RowReader(const EngramFile&, const RowFormat&, const Config&);
+    // Throws std::invalid_argument for a file whose row_format, row_values or row_bytes differ from Qwen4's q8_0
+    // layout (naming both), a bad CPU or a pool size < 1, std::system_error when a thread cannot start or be pinned.
+    RowReader(const EngramFile&, const Config&);
     ~RowReader();
     RowReader(const RowReader&) = delete;
     RowReader& operator=(const RowReader&) = delete;
@@ -157,7 +156,7 @@ struct LookupAccess;  // src/engram/testing_lookup.hpp
 class Lookup {
 public:
     // std::invalid_argument when the policy's layers() is not the file's layer count or exceeds RowReader::kSlots, or
-    // when the file's rows are not of the policy's row_format() (RowReader's check).
+    // when the file's rows are not q8_0 of kRowValues / kRowBytes (RowReader's check).
     Lookup(const EngramFile&, const HashPolicy&, const Config&);
     ~Lookup();
     Lookup(const Lookup&) = delete;

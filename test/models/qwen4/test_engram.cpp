@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's RowFormat and RowReader on the converter-built mini Engram File (qwen4-model/engram.gguf, version 2) of
-// test/loader/make_fixtures.py, against the generator's rows: ttiom.convert.rtn's q8_0 of the checkpoint rows and its
-// decode then .bfloat16().
+// Qwen's q8_0 Engram decode, RowReader, and Lookup on the converter-built mini Engram File
+// (qwen4-model/engram.gguf, version 2) of test/loader/make_fixtures.py, against the generator's rows:
+// ttiom.convert.rtn's q8_0 of the checkpoint rows and its decode then .bfloat16().
 
 #include <doctest/doctest.h>
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -24,7 +25,6 @@
 #include <nlohmann/json.hpp>
 #include <tt-metalium/bfloat16.hpp>
 
-#include "models/qwen4/engram/row_format.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/engram/lookup.hpp"
@@ -36,19 +36,16 @@ namespace {
 using json = nlohmann::json;
 using ttiom::EngramFile;
 using ttiom::engram::Config;
+using ttiom::engram::dequantize_q8_0;
+using ttiom::engram::HashConfig;
+using ttiom::engram::HashConstants;
+using ttiom::engram::HashPolicy;
+using ttiom::engram::kColumns;
+using ttiom::engram::kRowBytes;
+using ttiom::engram::kRowFormat;
+using ttiom::engram::kRowValues;
 using ttiom::engram::Path;
 using ttiom::engram::RowReader;
-using QwenFormat = ttiom::models::qwen4::engram::RowFormat;
-
-// Synthetic mismatched RowFormat for format-refusal checks.
-struct OtherFormat final : ttiom::engram::RowFormat {
-    std::string_view name() const override { return "other_stub"; }
-    int values() const override { return 128; }
-    std::size_t bytes() const override { return 132; }
-    void dequantize(std::span<const std::byte>, std::span<bfloat16>) const override {
-        throw std::logic_error("OtherFormat::dequantize should not be called");
-    }
-};
 
 const std::filesystem::path& fixtures() {
     static const std::filesystem::path dir = TTIOM_LOADER_FIXTURES;
@@ -94,8 +91,6 @@ const std::vector<std::uint16_t>& decoded() {
     return d;
 }
 
-constexpr std::size_t kBytes = 136, kValues = 128;
-
 std::vector<std::uint16_t> bits(std::span<const bfloat16> v) {
     std::vector<std::uint16_t> out;
     for (const bfloat16 x : v) {
@@ -124,96 +119,81 @@ void check_refused(const std::function<void()>& make, const std::string& a, cons
     }
 }
 
-// One Engram layer of 16 columns, rows c of column c for every token.
-struct Stub final : ttiom::engram::HashPolicy {
-    explicit Stub(const ttiom::engram::RowFormat& f) : format(f) {}
-    int history() const override { return 2; }
-    int layers() const override { return 1; }
-    int columns() const override { return 16; }
-    std::int32_t vocab() const override { return 8; }
-    void rows(int, std::span<const std::int32_t>, std::int32_t, std::span<std::uint32_t> out) const override {
-        for (std::size_t c = 0; c < out.size(); ++c) {
-            out[c] = static_cast<std::uint32_t>(c);
-        }
-    }
-    const ttiom::engram::RowFormat& row_format() const override { return format; }
-    const ttiom::engram::RowFormat& format;
-};
-
 }  // namespace
 
 TEST_SUITE("host") {
-    TEST_CASE("qwen4 engram: the file is version 2 of Qwen's RowFormat") {
-        const QwenFormat format;
-        CHECK(format.name() == "q8_0");
-        CHECK(format.values() == 128);
-        CHECK(format.bytes() == 136);
+    TEST_CASE("qwen4 engram: the file is version 2 of Qwen's q8_0 layout") {
+        CHECK(kRowFormat == "q8_0");
+        CHECK(kRowValues == 128);
+        CHECK(kRowBytes == 136);
         CHECK(file().version() == 2);
-        CHECK(file().row_format() == format.name());
-        CHECK(file().row_bytes() == format.bytes());
+        CHECK(file().row_format() == kRowFormat);
+        CHECK(file().row_values() == static_cast<std::uint32_t>(kRowValues));
+        CHECK(file().row_bytes() == kRowBytes);
         CHECK(file().hash_family() == "qwen4");
         CHECK(file().rows(q()["layer"].get<int>()) == q()["rows"].get<std::uint64_t>());
     }
 
-    TEST_CASE("qwen4 engram: RowFormat decodes every generator row to its bf16 bit for bit") {
-        const QwenFormat format;
+    TEST_CASE("qwen4 engram: dequantize_q8_0 decodes every generator row to its bf16 bit for bit") {
         const auto n = q()["rows"].get<std::size_t>();
-        REQUIRE(stored().size() == n * kBytes);
-        REQUIRE(decoded().size() == n * kValues);
-        std::vector<bfloat16> out(kValues);
+        REQUIRE(stored().size() == n * kRowBytes);
+        REQUIRE(decoded().size() == n * kRowValues);
+        std::vector<bfloat16> out(kRowValues);
         int wrong = 0;
         for (std::size_t r = 0; r < n; ++r) {
-            format.dequantize(std::as_bytes(std::span(stored().data() + r * kBytes, kBytes)), out);
-            const auto want = std::span(decoded()).subspan(r * kValues, kValues);
+            dequantize_q8_0(std::as_bytes(std::span(stored().data() + r * kRowBytes, kRowBytes)), out);
+            const auto want = std::span(decoded()).subspan(r * kRowValues, kRowValues);
             wrong += bits(out) != std::vector<std::uint16_t>(want.begin(), want.end());
         }
         CHECK(wrong == 0);
-        CHECK_THROWS_AS(format.dequantize(std::vector<std::byte>(132), out), std::invalid_argument);
+        CHECK_THROWS_AS(dequantize_q8_0(std::vector<std::byte>(132), out), std::invalid_argument);
     }
 
     TEST_CASE("qwen4 engram: RowReader reads the generator's rows, raw and decoded, on both paths") {
-        const QwenFormat format;
-        RowReader reader(file(), format, Config{.decode_readers = 2, .batch_readers = 2});
+        RowReader reader(file(), Config{.decode_readers = 2, .batch_readers = 2});
         const int layer = q()["layer"].get<int>();
         const auto list = ids();
         for (const Path path : {Path::Decode, Path::Batch}) {
-            std::vector<std::byte> raw(list.size() * kBytes);
+            std::vector<std::byte> raw(list.size() * kRowBytes);
             CHECK(reader.read(layer, list, path, raw) == 8);
-            std::vector<bfloat16> values(list.size() * kValues);
+            std::vector<bfloat16> values(list.size() * kRowValues);
             reader.issue(0, layer, list, path, std::span<bfloat16>(values));
             CHECK(reader.wait(0) == 8);
             for (std::size_t i = 0; i < list.size(); ++i) {
                 CAPTURE(i);
-                CHECK(std::memcmp(raw.data() + i * kBytes, stored().data() + list[i] * kBytes, kBytes) == 0);
-                const auto want = std::span(decoded()).subspan(list[i] * kValues, kValues);
+                CHECK(std::memcmp(raw.data() + i * kRowBytes, stored().data() + list[i] * kRowBytes, kRowBytes) == 0);
+                const auto want = std::span(decoded()).subspan(list[i] * kRowValues, kRowValues);
                 CHECK(
-                    bits(std::span(values).subspan(i * kValues, kValues)) ==
+                    bits(std::span(values).subspan(i * kRowValues, kRowValues)) ==
                     std::vector<std::uint16_t>(want.begin(), want.end()));
             }
         }
     }
 
-    TEST_CASE("qwen4 engram: a RowFormat other than the file's is refused naming both") {
-        const OtherFormat other;
-        check_refused([&] { RowReader(file(), other, Config{}); }, "q8_0", "other_stub");
-        const QwenFormat qwen;
-        const EngramFile v1 = EngramFile::open(fixtures() / record()["engram"]["file"].get<std::string>());
-        check_refused([&] { RowReader(v1, qwen, Config{}); }, "e4m3", "q8_0");
+    TEST_CASE("qwen4 engram: a file with another row_format is refused by RowReader and Lookup naming both") {
+        const EngramFile other = EngramFile::open(fixtures() / record()["engram"]["other_format"].get<std::string>());
+        check_refused([&] { RowReader(other, Config{}); }, "other", "q8_0");
+        const HashPolicy policy(HashConstants::from(file()), HashConfig::qwen4());
+        check_refused([&] { ttiom::engram::Lookup(other, policy, Config{}); }, "other", "q8_0");
     }
 
-    TEST_CASE("qwen4 engram: a Lookup of Qwen's format reads the policy's rows; another format is refused") {
-        const QwenFormat qwen;
-        const Stub policy(qwen);
+    TEST_CASE("qwen4 engram: Lookup reads the policy's hashed rows bit for bit") {
+        const HashPolicy policy(HashConstants::from(file()), HashConfig::qwen4());
         ttiom::engram::Lookup lookup(file(), policy, Config{.decode_readers = 1, .batch_readers = 1});
         const std::vector<std::int32_t> tokens{1};
         lookup.begin(ttiom::dense::Step{ttiom::dense::Mode::Prefill, tokens, 0, ttiom::dense::Logits::None});
         const auto got = lookup.wait(q()["layer"].get<int>());
-        REQUIRE(got.size() == 16 * kValues);
-        CHECK(bits(got) == std::vector<std::uint16_t>(decoded().begin(), decoded().begin() + 16 * kValues));
+        REQUIRE(got.size() == static_cast<std::size_t>(kColumns * kRowValues));
 
-        const OtherFormat other_format;
-        const Stub other(other_format);
-        check_refused([&] { ttiom::engram::Lookup(file(), other, Config{}); }, "q8_0", "other_stub");
+        std::array<std::uint32_t, kColumns> expected_ids{};
+        policy.rows(0, {}, 1, expected_ids);
+        std::vector<std::uint16_t> want;
+        want.reserve(static_cast<std::size_t>(kColumns * kRowValues));
+        for (const std::uint32_t id : expected_ids) {
+            const auto row = std::span(decoded()).subspan(static_cast<std::size_t>(id) * kRowValues, kRowValues);
+            want.insert(want.end(), row.begin(), row.end());
+        }
+        CHECK(bits(got) == want);
     }
 }
 
@@ -232,16 +212,15 @@ TEST_SUITE("model") {
         std::memcpy(list.data(), id_bytes.data(), id_bytes.size());
         REQUIRE(list.size() == 4096);
         const auto want_bytes = read_file(sample / "rows.bf16");
-        REQUIRE(want_bytes.size() == list.size() * kValues * 2);
+        REQUIRE(want_bytes.size() == list.size() * kRowValues * 2);
 
         const EngramFile real = EngramFile::open(dir / "engram.gguf");
         CHECK(real.version() == 2);
         CHECK(real.layers().size() == 1);
         const int layer = real.layers()[0];
         CHECK(real.rows(layer) == 160'003'584);
-        const QwenFormat format;
-        RowReader reader(real, format, Config{});
-        std::vector<bfloat16> values(list.size() * kValues);
+        RowReader reader(real, Config{});
+        std::vector<bfloat16> values(list.size() * kRowValues);
         reader.issue(0, layer, list, Path::Batch, std::span<bfloat16>(values));
         reader.wait(0);
         CHECK(std::memcmp(values.data(), want_bytes.data(), want_bytes.size()) == 0);

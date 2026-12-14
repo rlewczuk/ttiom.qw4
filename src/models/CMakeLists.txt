@@ -54,10 +54,6 @@ target_sources(libttiom
         qwen4/dense/testing.hpp
         qwen4/dense/upload_rule.cpp
         qwen4/dense/upload_rule.hpp
-        qwen4/engram/hash_policy.cpp
-        qwen4/engram/hash_policy.hpp
-        qwen4/engram/row_format.cpp
-        qwen4/engram/row_format.hpp
         qwen4/fake_kv.cpp
         qwen4/fake_kv.hpp
         qwen4/fp32.cpp

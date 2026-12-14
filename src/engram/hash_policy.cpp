@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#include "models/qwen4/engram/hash_policy.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -11,12 +9,13 @@
 #include <type_traits>
 #include <vector>
 
-namespace ttiom::models::qwen4::engram {
+#include "ttiom/engram/policy.hpp"
+
+namespace ttiom::engram {
 
 namespace {
 
 constexpr std::string_view kHashFamily = "qwen4";
-constexpr std::string_view kRowFormat = "q8_0";
 constexpr int kLayer = 1;              // the Engram File's table: model layer id
 constexpr int kPleLayer = kLayer + 1;  // config.hf's ple_layer_ids are 1-based
 constexpr int kNgram = 3, kHeads = 8;  // config.hf's ngram_size and heads_per_ngram
@@ -82,7 +81,7 @@ HashConstants HashConstants::from(const EngramFile& file) {
     return c;
 }
 
-HashPolicy::HashPolicy(const HashConstants& c, const Qwen4Args& args) {
+HashPolicy::HashPolicy(const HashConstants& c, const HashConfig& config) {
     check_file(c.version == 2, c, "the Engram File version", std::to_string(c.version), "2");
     check_file(c.hash_family == kHashFamily, c, "hash_family", in_quotes(c.hash_family), in_quotes(kHashFamily));
     check_file(c.row_format == kRowFormat, c, "row_format", in_quotes(c.row_format), in_quotes(kRowFormat));
@@ -118,13 +117,13 @@ HashPolicy::HashPolicy(const HashConstants& c, const Qwen4Args& args) {
         primes_[h] = static_cast<std::uint64_t>(prime);
         offsets_[h] = static_cast<std::uint64_t>(offset);
     }
-    check_config("eos_token_id", args.eos_token_id, int{kEos});
-    check_config("vocab_size", args.vocab_size, int{kVocab});
-    check_config("ngram_size", args.ngram_size, kNgram);
-    check_config("heads_per_ngram", args.heads_per_ngram, kHeads);
-    check_config("ple_layer_ids", args.ple_layer_ids, std::vector<int>{kPleLayer});
-    check_config("ple_embed_dim", args.ple_embed_dim, kColumns * kRowValues);
-    check_config("ple_conv_kernel_size", args.ple_conv_kernel_size, kConvKernel);
+    check_config("eos_token_id", config.eos_token_id, int{kEos});
+    check_config("vocab_size", config.vocab_size, int{kVocab});
+    check_config("ngram_size", config.ngram_size, kNgram);
+    check_config("heads_per_ngram", config.heads_per_ngram, kHeads);
+    check_config("ple_layer_ids", config.ple_layer_ids, std::vector<int>{kPleLayer});
+    check_config("ple_embed_dim", config.ple_embed_dim, kColumns * kRowValues);
+    check_config("ple_conv_kernel_size", config.ple_conv_kernel_size, kConvKernel);
 }
 
 void HashPolicy::rows(
@@ -144,4 +143,4 @@ void HashPolicy::rows(
     }
 }
 
-}  // namespace ttiom::models::qwen4::engram
+}  // namespace ttiom::engram
