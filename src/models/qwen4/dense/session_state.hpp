@@ -10,8 +10,6 @@
 #include <memory>
 #include <span>
 
-#include "ttiom/dense/session_state.hpp"
-
 namespace ttiom::models::qwen4 {
 
 class KvIo;
@@ -24,39 +22,34 @@ public:
     virtual std::size_t bytes_per_session() const = 0;
 };
 
-class SessionState final : public dense::SessionState {
+class SessionState {
 public:
     SessionState();
-    ~SessionState() override;
+    ~SessionState();
 
     // The parts, null until their owner fills them (Recipe::load), in the Restore Point's order.
     std::unique_ptr<StatePart> gdn;     // 007-QWEN4-35B/QWEN-STACK/GDN: the Recurrent State and the conv state
     std::unique_ptr<StatePart> engram;  // 007-QWEN4-35B/QWEN-STACK/ENGRAM: the conv history
     std::unique_ptr<StatePart> qsa;     // 007-QWEN4-35B/QWEN-STACK/QSA: K/V, pooled keys, index-key tails
 
-    void reset(int session) override;                // each filled part's
-    std::size_t bytes_per_session() const override;  // the filled parts' sum
-    // begin_call, end_call: nothing (docs/MODELS.md § 6.5 item 3). stale: never (no derived copy of the rows).
+    void reset(int session);                // each filled part's
+    std::size_t bytes_per_session() const;  // the filled parts' sum
     // Builds the KV I/O when all three parts are filled, so its form check runs at open; nothing to compile.
-    void warm() override;
+    void warm();
 
     // The KV I/O over the three parts, built on first use; std::logic_error naming a part that is not filled (a
     // recipe that loaded no GDN layer, no Engram hook or no QSA layer).
     KvIo& kv_io();
 
     // KvIo's checks first (std::invalid_argument), then its copies; `source` must be 0 (QwenReach's).
-    void read_rows(int session, std::int64_t first, std::int64_t end, std::span<std::byte> out) override;
-    void write_rows(int session, std::int64_t first, std::int64_t end, std::span<const std::byte> in) override;
+    void read_rows(int session, std::int64_t first, std::int64_t end, std::span<std::byte> out);
+    void write_rows(int session, std::int64_t first, std::int64_t end, std::span<const std::byte> in);
     // R in [0, context_length]: the Session's current state (the reach rule has checked R = position).
-    void read_point(int session, std::int64_t R, std::span<std::byte> out, std::uint32_t source) override;
+    void read_point(int session, std::int64_t R, std::span<std::byte> out, std::uint32_t source);
     // Every check first (size, source, R). A point is written into the four parts (rows ≥ R left as they are); R = 0
     // is reset; an empty point is accepted only at R = position (nothing changes) or R = 0.
     void restore(
-        int session,
-        std::int64_t R,
-        std::int64_t position,
-        std::span<const std::byte> point,
-        std::uint32_t source) override;
+        int session, std::int64_t R, std::int64_t position, std::span<const std::byte> point, std::uint32_t source);
 
 private:
     template <typename F>

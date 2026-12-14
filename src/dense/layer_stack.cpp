@@ -35,9 +35,11 @@
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
 #include "dense/weights.hpp"
+#include "models/qwen4/dense/program.hpp"
+#include "models/qwen4/dense/recipe.hpp"
+#include "models/qwen4/dense/session_state.hpp"
 #include "models/qwen4/model.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
-#include "ttiom/dense/session_state.hpp"
 
 namespace ttiom::dense {
 
@@ -69,7 +71,7 @@ struct Shape {
     Shape(
         ttnn::MeshDevice& device,
         const Config& config,
-        LayerRecipe& recipe,
+        models::qwen4::Recipe& recipe,
         MoeHook& moe,
         EngramHook* engram,
         const std::vector<int>& engram_layers,
@@ -79,14 +81,14 @@ struct Shape {
         env{.device = device, .R = R, .config = config},
         program(recipe.program(env)),
         hooks(moe, engram, env, *program, engram_layers),
-        row_bytes(static_cast<std::size_t>(recipe.shape().moe.dim) * 2),
-        staging_width(static_cast<std::size_t>((recipe.shape().moe.dim / 2) + recipe.shape().moe.experts)),
+        row_bytes(static_cast<std::size_t>(recipe.moe_shape().dim) * 2),
+        staging_width(static_cast<std::size_t>((recipe.moe_shape().dim / 2) + recipe.moe_shape().experts)),
         e0_host(R * row_bytes),
         zero_host(R * row_bytes),
         staging_host(R * staging_width),
-        experts(static_cast<std::size_t>(recipe.shape().moe.experts)),
-        x_host(static_cast<std::size_t>(R) * recipe.shape().moe.dim),
-        picks(static_cast<std::size_t>(R) * recipe.shape().moe.k),
+        experts(static_cast<std::size_t>(recipe.moe_shape().experts)),
+        x_host(static_cast<std::size_t>(R) * recipe.moe_shape().dim),
+        picks(static_cast<std::size_t>(R) * recipe.moe_shape().k),
         weights(picks.size()),
         alternates(static_cast<std::size_t>(R) * static_cast<std::size_t>(alternates_per_row)),
         alternate_weights(alternates.size()) {
@@ -107,7 +109,7 @@ struct Shape {
 
     int R;
     ShapeEnv env;
-    std::unique_ptr<LayerProgram> program;
+    std::unique_ptr<models::qwen4::Program> program;
     SegmentHooks hooks;
 
     // Host buffers that non-blocking writes read: rewritten only after the next step's blocking readbacks.
@@ -135,7 +137,7 @@ struct Runtime {
         ttnn::MeshDevice& device,
         const ModelDir& model_dir,
         const Config& config,
-        std::unique_ptr<LayerRecipe> recipe,
+        std::unique_ptr<models::qwen4::Recipe> recipe,
         MoeHook& moe,
         EngramHook* engram,
         std::shared_ptr<const EmbeddingTable> embedding);
@@ -145,9 +147,10 @@ struct Runtime {
     Config config;
     MoeHook& moe;
     EngramHook* engram;
-    std::unique_ptr<LayerRecipe> recipe;  // before shapes: their programs refer into it
-    const RecipeShape& dims;              // recipe's
-    std::vector<int> engram_layers;       // recipe's; Context::engram_layers only with an Engram hook
+    std::unique_ptr<models::qwen4::Recipe> recipe;  // before shapes: their programs refer into it
+    const moe::MoeShape& moe_shape;                 // recipe's
+    int vocab;                                      // recipe's
+    std::vector<int> engram_layers;                 // recipe's; Context::engram_layers only with an Engram hook
     std::shared_ptr<const EmbeddingTable> embedding;
     std::vector<std::unique_ptr<Shape>> shapes;
     std::optional<Context> context;
@@ -164,17 +167,17 @@ struct Runtime {
     int last_first_row = 0;  // the row of last_step where last_shape's tables start: a sweep's last chunk's
     bool replay_on = true;
     std::vector<Step> chunk_steps;  // a sweep's chunk steps for its program's tables: views of its Step, that call only
-    Traces traces{device, dims.moe.layers};  // last: its destructor releases the traces before any buffer goes
+    Traces traces{device, moe_shape.layers};  // last: its destructor releases the traces before any buffer goes
 
     Shape& shape(int R);
-    SessionState& state() { return recipe->state(); }
+    models::qwen4::SessionState& state() { return recipe->session_state(); }
     bool engram_layer(int layer) const {
         return engram != nullptr && std::find(engram_layers.begin(), engram_layers.end(), layer) != engram_layers.end();
     }
 
     void run(const Step&);
     // A Step of more than R rows (docs/architecture.md § 3.2 Prefill Sweep), after run's begins.
-    void sweep(const Step&, Shape&, int call_session);
+    void sweep(const Step&, Shape&);
     void run_segment(Shape&, SegmentId, bool replay);
     // The host routing of the `rows` staged rows into the shape's picks, weights and alternates.
     void route_rows(Shape&, int layer, int rows);
@@ -207,7 +210,7 @@ Runtime::Runtime(
     ttnn::MeshDevice& device_,
     const ModelDir& model_dir_,
     const Config& config_,
-    std::unique_ptr<LayerRecipe> recipe_,
+    std::unique_ptr<models::qwen4::Recipe> recipe_,
     MoeHook& moe_,
     EngramHook* engram_,
     std::shared_ptr<const EmbeddingTable> embedding_) :
@@ -217,10 +220,11 @@ Runtime::Runtime(
     moe(moe_),
     engram(engram_),
     recipe(std::move(recipe_)),
-    dims(recipe->shape()),
+    moe_shape(recipe->moe_shape()),
+    vocab(recipe->args().vocab_size),
     engram_layers(recipe->engram_layers()) {
     const DevicePack& pack = model_dir.device_pack();
-    check_config(config, dims.moe.experts, dims.moe.k);
+    check_config(config, moe_shape.experts, moe_shape.k);
     embedding =
         embedding_ ? std::move(embedding_) : std::make_shared<const EmbeddingTable>(pack, model_dir.embedding());
     context.emplace(Context{
@@ -292,15 +296,11 @@ void Runtime::capture() {
         const auto start = std::chrono::steady_clock::now();
         chunk->env.rows = 0;
         chunk->env.points = nullptr;
-        // The chunk call of Session 0 with 0 rows, the state's begin_call and end_call included, so that no Session
-        // compiles anything at its first chunk.
         chunk->program->tables(std::span(&zero, 1));
         chunk->program->write_tables(0);
-        state().begin_call(0, 0, 0);
-        for (const SegmentId id : segment_order(dims.moe.layers)) {
+        for (const SegmentId id : segment_order(moe_shape.layers)) {
             segment(*chunk, id);
         }
-        state().end_call(0);
         if (chunk->scores) {  // 0 rows read nothing: the scores copy of read_staging's chunks from kScoresReadRows on
             copy_scores(*chunk);
         }
@@ -422,22 +422,12 @@ void Runtime::segment(Shape& s, SegmentId id) {
 }
 
 void Runtime::run(const Step& step) {
-    const int R = check_step(step, positions, config, dims.vocab);
+    const int R = check_step(step, positions, config, vocab);
     const std::vector<int> restarted = restarted_sessions(step);
-    for (std::size_t i = 0; i < step.tokens.size(); ++i) {
-        const int session = step.sessions.empty() ? 0 : step.sessions[i];
-        if (state().stale(session) && std::find(restarted.begin(), restarted.end(), session) == restarted.end()) {
-            throw std::logic_error(
-                "LayerStack::run: Session " + std::to_string(session) +
-                "'s index keys were written (write_rows) without a restore or reset since");
-        }
-    }
     for (const int session : restarted) {
         reset(session);
     }
     Shape& s = shape(R);
-    // A call at the chunk shape is one Session's (check_step); the state's begin_call and end_call wrap it.
-    const int call_session = R == kDecodeRows ? -1 : step.sessions.empty() ? 0 : step.sessions[0];
     perf::Breakdown* bd = config.breakdown;
     if (bd != nullptr) {
         bd->step();
@@ -457,7 +447,7 @@ void Runtime::run(const Step& step) {
 
     last_first_row = 0;
     if (rows > R) {
-        sweep(step, s, call_session);
+        sweep(step, s);
     } else {
         {
             const perf::Scope upload(bd, perf::Part::sync);
@@ -466,13 +456,10 @@ void Runtime::run(const Step& step) {
             write_e0(s, step.tokens);
         }
         s.env.point("embed", -1, s.program->e0());
-        if (call_session >= 0) {
-            state().begin_call(call_session, positions[static_cast<std::size_t>(call_session)], rows);
-        }
 
         // A point sink is the eager mode: its points and runs_layer are host calls inside the segments.
         const bool replay = replays(R, replay_on, sink != nullptr);
-        for (int layer = 0; layer < dims.moe.layers; ++layer) {
+        for (int layer = 0; layer < moe_shape.layers; ++layer) {
             if (engram_layer(layer)) {
                 engram->upload(step, layer);
             }
@@ -490,11 +477,8 @@ void Runtime::run(const Step& step) {
             perf::mark(bd, layer, perf::Event::b_enqueued);
             moe.cold(in);
         }
-        run_segment(s, {.kind = SegmentId::Kind::H, .layer = dims.moe.layers}, replay);
-        perf::mark(bd, dims.moe.layers - 1, perf::Event::a_next_enqueued);
-        if (call_session >= 0) {
-            state().end_call(call_session);
-        }
+        run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.layers}, replay);
+        perf::mark(bd, moe_shape.layers - 1, perf::Event::a_next_enqueued);
     }
     if (engram != nullptr) {
         engram->end(step);
@@ -550,7 +534,7 @@ void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
 
 void Runtime::route_rows(Shape& s, int layer, int rows) {
     const perf::Scope routing(config.breakdown, perf::Part::routing);
-    const std::size_t p = static_cast<std::size_t>(rows) * static_cast<std::size_t>(dims.moe.k);
+    const std::size_t p = static_cast<std::size_t>(rows) * static_cast<std::size_t>(moe_shape.k);
     const std::size_t alts = static_cast<std::size_t>(rows) * static_cast<std::size_t>(config.alternates);
     s.program->router(layer).pick(
         layer,
@@ -565,14 +549,14 @@ void Runtime::route_rows(Shape& s, int layer, int rows) {
 
 MoeInput Runtime::moe_input(
     const Step& step, Shape& s, int layer, int rows, bool picked, int chunk_, int chunks_, int first_row) {
-    const int k = dims.moe.k;
+    const int k = moe_shape.k;
     const std::size_t p = picked ? static_cast<std::size_t>(rows) * static_cast<std::size_t>(k) : 0;
     const std::size_t alts = picked ? static_cast<std::size_t>(rows) * static_cast<std::size_t>(config.alternates) : 0;
     std::function<std::span<const bfloat16>()> x_host;
     if (picked) {
         // The staged x rows, copied out of the readback on first use (valid until the next readback); after a
         // scores-only readback the whole rows are read first: the staging tensor holds them until the next segment A.
-        x_host = [this, &s, rows, dim = static_cast<std::size_t>(dims.moe.dim)] {
+        x_host = [this, &s, rows, dim = static_cast<std::size_t>(moe_shape.dim)] {
             if (!s.x_host_ready) {
                 if (s.scores_only) {
                     read_staging_rows(s, rows);
@@ -604,10 +588,9 @@ MoeInput Runtime::moe_input(
 // segment A, readback and route; then every chunk's segment B; then the layer's one `cold`. After layer 39 only the
 // last chunk's Cold sum and segment H. Each chunk runs on its own tensor set (§ 4.4), with the host tables, E0 rows
 // and Engram rows of its chunk step.
-void Runtime::sweep(const Step& step, Shape& s, int call_session) {
+void Runtime::sweep(const Step& step, Shape& s) {
     perf::Breakdown* bd = config.breakdown;
     const int R = s.R;
-    const int n = static_cast<int>(step.tokens.size());
     const std::vector<SweepChunk> cut = sweep_chunks(step, R);  // views of `step`: this call only
     const int W = static_cast<int>(cut.size());
     if (W > s.program->chunk_sets()) {
@@ -623,7 +606,6 @@ void Runtime::sweep(const Step& step, Shape& s, int call_session) {
         }
         s.program->tables(chunk_steps);
     }
-    state().begin_call(call_session, positions[static_cast<std::size_t>(call_session)], n);
     // Chunk 0's set and no carry copies again when the call ends, by an exception too.
     struct Unbind {
         Shape& s;
@@ -648,7 +630,7 @@ void Runtime::sweep(const Step& step, Shape& s, int call_session) {
         return moe_input(step, s, layer, ch.rows, picked, c, W, ch.first_row);
     };
 
-    for (int layer = 0; layer < dims.moe.layers; ++layer) {
+    for (int layer = 0; layer < moe_shape.layers; ++layer) {
         for (int c = 0; c < W; ++c) {
             const SweepChunk& ch = cut[static_cast<std::size_t>(c)];
             bind(c);
@@ -688,10 +670,9 @@ void Runtime::sweep(const Step& step, Shape& s, int call_session) {
     }
     // The other chunks' layer-39 output reaches nothing: no logits, and attention wrote their KV rows.
     bind(W - 1);
-    moe.cold_sum(chunk_input(dims.moe.layers - 1, W - 1, false));
-    run_segment(s, {.kind = SegmentId::Kind::H, .layer = dims.moe.layers}, false);
-    perf::mark(bd, dims.moe.layers - 1, perf::Event::a_next_enqueued);
-    state().end_call(call_session);
+    moe.cold_sum(chunk_input(moe_shape.layers - 1, W - 1, false));
+    run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.layers}, false);
+    perf::mark(bd, moe_shape.layers - 1, perf::Event::a_next_enqueued);
     last_first_row = cut.back().first_row;
 }
 
@@ -715,7 +696,7 @@ std::unique_ptr<LayerStack> LayerStack::open(
     ttnn::MeshDevice& device,
     const ModelDir& model_dir,
     const Config& config,
-    std::unique_ptr<LayerRecipe> recipe,
+    std::unique_ptr<models::qwen4::Recipe> recipe,
     MoeHook& moe,
     EngramHook* engram) {
     return detail::open(device, model_dir, config, std::move(recipe), moe, engram, nullptr);
@@ -746,7 +727,7 @@ std::vector<int32_t> LayerStack::sample(std::span<const RowSample> entries) {
     if (r.last_shape == nullptr) {
         throw std::logic_error("LayerStack::sample: no step has run");
     }
-    const std::size_t words = (static_cast<std::size_t>(r.dims.vocab) + 63) / 64;
+    const std::size_t words = (static_cast<std::size_t>(r.vocab) + 63) / 64;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const std::span<const std::uint64_t> allowed = entries[i].allowed;
         if (!allowed.empty() && allowed.size() != words) {
@@ -755,7 +736,7 @@ std::vector<int32_t> LayerStack::sample(std::span<const RowSample> entries) {
                 ") has a mask of " + std::to_string(allowed.size()) + " words; the vocabulary takes " +
                 std::to_string(words));
         }
-        check_penalties(entries[i].penalties, static_cast<std::size_t>(r.dims.vocab));
+        check_penalties(entries[i].penalties, static_cast<std::size_t>(r.vocab));
     }
     const auto rows = static_cast<int>(r.last_step.tokens.size());
     const int h_row = r.last_first_row + r.last_shape->program->head_row();
@@ -889,7 +870,7 @@ std::unique_ptr<LayerStack> open(
     ttnn::MeshDevice& device,
     const ModelDir& model_dir,
     const Config& config,
-    std::unique_ptr<LayerRecipe> recipe,
+    std::unique_ptr<models::qwen4::Recipe> recipe,
     MoeHook& moe,
     EngramHook* engram,
     std::shared_ptr<const EmbeddingTable> embedding) {
@@ -897,9 +878,9 @@ std::unique_ptr<LayerStack> open(
         std::make_unique<Runtime>(device, model_dir, config, std::move(recipe), moe, engram, std::move(embedding)));
 }
 
-LayerRecipe& recipe(LayerStack& stack) { return *Access::runtime(stack).recipe; }
-const LayerRecipe& recipe(const LayerStack& stack) { return *Access::runtime(stack).recipe; }
-LayerProgram& program(LayerStack& stack, int R) { return *Access::runtime(stack).shape(R).program; }
+models::qwen4::Recipe& recipe(LayerStack& stack) { return *Access::runtime(stack).recipe; }
+const models::qwen4::Recipe& recipe(const LayerStack& stack) { return *Access::runtime(stack).recipe; }
+models::qwen4::Program& program(LayerStack& stack, int R) { return *Access::runtime(stack).shape(R).program; }
 
 }  // namespace detail
 

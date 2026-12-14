@@ -24,7 +24,7 @@ Recipe::Recipe(const ModelDir& dir, const dense::Config& config, Precision preci
     precision_(precision),
     options_(std::move(options)) {
     check_args(args_, config);
-    shape_ = qwen4::shape(args_);
+    moe_shape_ = qwen4::moe_shape(args_);
 }
 
 void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
@@ -38,13 +38,18 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
     });
     report.kv = dense::detail::measure(device, [&] {
         state_ = std::make_unique<SessionState>();
-        // The state parts, one line each under their owner: a sibling replaces its line with its part's factory.
-        // 007-QWEN4-35B/QWEN-STACK/GDN
-        state_->gdn = make_gdn_state(args_, device, sets_, options_.layers);
-        // 007-QWEN4-35B/QWEN-STACK/ENGRAM
-        state_->engram = make_engram_history(ctx, sets_);
-        // 007-QWEN4-35B/QWEN-STACK/QSA
-        state_->qsa = make_qsa_state(args_, device, qsa_, sets_, options_.layers);
+        if (options_.allocate_state) {
+            // The state parts, one line each under their owner: a sibling replaces its line with its part's factory.
+            // 007-QWEN4-35B/QWEN-STACK/GDN
+            state_->gdn = make_gdn_state(args_, device, sets_, options_.layers);
+            // 007-QWEN4-35B/QWEN-STACK/ENGRAM
+            state_->engram = make_engram_history(ctx, sets_);
+            // 007-QWEN4-35B/QWEN-STACK/QSA
+            state_->qsa = make_qsa_state(args_, device, qsa_, sets_, options_.layers);
+        }
+        if (options_.configure_state) {
+            options_.configure_state(*state_);
+        }
     });
 }
 
@@ -62,8 +67,6 @@ SessionState& Recipe::session_state() {
     return *state_;
 }
 
-std::unique_ptr<dense::LayerProgram> Recipe::program(dense::ShapeEnv& env) {
-    return std::make_unique<Program>(env, *this);
-}
+std::unique_ptr<Program> Recipe::program(dense::ShapeEnv& env) { return std::make_unique<Program>(env, *this); }
 
 }  // namespace ttiom::models::qwen4

@@ -386,7 +386,7 @@ std::vector<BucketResult> compare_buckets(
 
 struct Driver::ShapeRun {
     ttiom::dense::ShapeEnv env;
-    std::unique_ptr<ttiom::dense::LayerProgram> program;
+    std::unique_ptr<q::Program> program;
     std::unique_ptr<ttiom::dense::SegmentHooks> hooks;
 
     ShapeRun(Driver& d, int R) :
@@ -394,7 +394,7 @@ struct Driver::ShapeRun {
         program(d.fixture_.recipe().program(env)),
         hooks(std::make_unique<ttiom::dense::SegmentHooks>(
             *d.forward_, nullptr, env, *program, d.fixture_.engram_layers())) {}
-    q::Program& qwen() { return static_cast<q::Program&>(*program); }
+    q::Program& qwen() { return *program; }
 };
 
 Driver::Driver(Fixture& f, std::string_view set, int layer) :

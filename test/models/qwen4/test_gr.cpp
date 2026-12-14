@@ -85,11 +85,11 @@ Gr& gr() {
 // One shape's program over the shared recipe.
 struct Shape {
     dense::ShapeEnv env;
-    std::unique_ptr<dense::LayerProgram> program;
+    std::unique_ptr<qwen4::Program> program;
 
     explicit Shape(int R) :
         env{.device = device(), .R = R, .config = gr().config}, program(gr().recipe->program(env)) {}
-    qwen4::Program& qwen() { return static_cast<qwen4::Program&>(*program); }
+    qwen4::Program& qwen() { return *program; }
 };
 
 std::string logic_error_of(const std::function<void()>& f) {
@@ -195,7 +195,6 @@ TEST_CASE("load: layers {0, 3} but their Engram projections, the mixer and lm_he
 
 TEST_CASE("SessionState: the GDN and QSA parts; without the Engram, KV I/O throws naming it") {
     qwen4::SessionState& s = gr().recipe->session_state();
-    CHECK(&gr().recipe->state() == &s);
     // Layer 0 is GDN: GdnState of all 30 layers; layer 3 is QSA: QsaState of all 10 at the fixture's C 131,072 and the
     // key's default bfp8_b (QSA/STATE's host bytes form); no Engram.
     constexpr std::size_t kQsaBytes = 1'470'643'200;
@@ -213,8 +212,6 @@ TEST_CASE("SessionState: the GDN and QSA parts; without the Engram, KV I/O throw
     CHECK(gr().report.kv >= per_set * sets);
     CHECK(gr().report.kv <= (per_set * sets) + (std::size_t{10} << 20));
     s.reset(0);
-    s.begin_call(0, 0, 1);
-    s.end_call(0);
     s.warm();  // partial parts: nothing built, no error
     std::vector<std::byte> buf(16);
     // KV-POLICY's KV I/O needs all three parts; this recipe loads no Engram hook (std::logic_error naming it).

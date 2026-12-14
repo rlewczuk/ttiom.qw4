@@ -57,7 +57,7 @@ const ttiom::ModelDir& model_dir() {
 
 // GR's shape().moe from a Recipe made on the host only (check_args included; no load).
 const ttiom::moe::MoeShape& shape() {
-    static const ttiom::moe::MoeShape s = q::Recipe(model_dir(), ttiom::dense::Config{}, q::Precision{}).shape().moe;
+    static const ttiom::moe::MoeShape s = q::Recipe(model_dir(), ttiom::dense::Config{}, q::Precision{}).moe_shape();
     return s;
 }
 

@@ -56,12 +56,16 @@
 #include "models/qwen4/dense/args.hpp"
 #include "models/qwen4/dense/buffers.hpp"
 #include "models/qwen4/dense/dram_sharded_table.hpp"
+#include "models/qwen4/dense/precision.hpp"
+#include "models/qwen4/dense/program.hpp"
+#include "models/qwen4/dense/recipe.hpp"
+#include "models/qwen4/dense/session_state.hpp"
+#include "models/qwen4/dense/stage.hpp"
 #include "models/qwen4/dense/upload_rule.hpp"
 #include "models/qwen4/model.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/layer_stack.hpp"
-#include "ttiom/dense/session_state.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/loader/model_dir.hpp"
@@ -122,36 +126,71 @@ auto qwen4_table() {
     return qwen4::dram_sharded_table(head != nullptr ? ttiom::to_data_type(head->format) : ttnn::DataType::BFLOAT8_B);
 }
 
-// Local stub SessionState: records resets without allocating device KV buffers.
-class StubSessionState : public ttiom::dense::SessionState {
+// Local stub StatePart: records resets without allocating device KV buffers.
+class RecordingStatePart : public qwen4::StatePart {
 public:
     void reset(int session) override { resets.push_back(session); }
     std::size_t bytes_per_session() const override { return 0; }
-    void read_rows(int, std::int64_t, std::int64_t, std::span<std::byte>) override {
-        throw std::logic_error("StubSessionState::read_rows");
-    }
-    void write_rows(int, std::int64_t, std::int64_t, std::span<const std::byte>) override {
-        throw std::logic_error("StubSessionState::write_rows");
-    }
-    void read_point(int, std::int64_t, std::span<std::byte>, std::uint32_t) override {
-        throw std::logic_error("StubSessionState::read_point");
-    }
-    void restore(int, std::int64_t, std::int64_t, std::span<const std::byte>, std::uint32_t) override {
-        throw std::logic_error("StubSessionState::restore");
-    }
 
     std::vector<int> resets;
 };
 
-class IdentityRouter : public ttiom::dense::RouterStage {
+class NoopStage : public qwen4::Stage {
 public:
-    IdentityRouter(ttiom::dense::ShapeEnv& env, qwen4::Buffers& b, ttnn::Tensor& staging_x) :
-        env_(env), b_(b), staging_x_(staging_x) {}
+    void run(int /*layer*/) override {}
+};
 
-    void run(int /*layer*/) override {
+class IdentityEngram : public qwen4::EngramStage {
+public:
+    explicit IdentityEngram(qwen4::StageEnv& env) : env_(env) {}
+
+    void run(int layer, const ttnn::Tensor& /*rows*/) override { env_.point("engram.in", layer, env_.buffers.streams); }
+
+private:
+    qwen4::StageEnv& env_;
+};
+
+class IdentityGrReadFfn : public qwen4::Stage {
+public:
+    explicit IdentityGrReadFfn(qwen4::StageEnv& env) : env_(env) {}
+
+    void run(int layer) override {
+        if (env_.shape.points != nullptr && !env_.shape.points->runs_layer(layer)) {
+            return;
+        }
         const auto R = static_cast<std::uint32_t>(env_.R);
         const auto W = static_cast<std::uint32_t>(kDim);
-        ttnn::experimental::slice_write(ttnn::untilize(b_.ffn_x), staging_x_, {0, 0, 0, 0}, {1, 1, R, W}, {1, 1, 1, 1});
+        const ttsl::SmallVector<std::uint32_t> begins{0, 0, 0, 0}, ends{1, 1, R, W}, step{1, 1, 1, 1};
+        ttnn::typecast(
+            ttnn::slice(env_.buffers.streams, begins, ends, step),
+            ttnn::DataType::BFLOAT16,
+            std::nullopt,
+            env_.buffers.ffn_x);
+    }
+
+private:
+    qwen4::StageEnv& env_;
+};
+
+class IdentityRouter : public ttiom::dense::RouterStage {
+public:
+    explicit IdentityRouter(qwen4::StageEnv& env) :
+        env_(env),
+        staging_x_(ttiom::dense::page_view(
+            env.buffers.staging,
+            ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), static_cast<std::uint32_t>(kDim + (2 * kExperts))}),
+            0,
+            ttnn::Layout::ROW_MAJOR,
+            ttnn::DataType::BFLOAT16)) {}
+
+    void run(int layer) override {
+        if (env_.shape.points != nullptr && !env_.shape.points->runs_layer(layer)) {
+            return;
+        }
+        const auto R = static_cast<std::uint32_t>(env_.R);
+        const auto W = static_cast<std::uint32_t>(kDim);
+        ttnn::experimental::slice_write(
+            ttnn::untilize(env_.buffers.ffn_x), staging_x_, {0, 0, 0, 0}, {1, 1, R, W}, {1, 1, 1, 1});
     }
 
     void pick(
@@ -177,9 +216,8 @@ public:
     }
 
 private:
-    ttiom::dense::ShapeEnv& env_;
-    qwen4::Buffers& b_;
-    ttnn::Tensor& staging_x_;
+    qwen4::StageEnv& env_;
+    ttnn::Tensor staging_x_;
 };
 
 class IdentityHead : public ttiom::dense::HeadStage {
@@ -216,130 +254,6 @@ private:
     std::vector<float> zeros_;
 };
 
-class IdentityProgram : public ttiom::dense::LayerProgram {
-public:
-    IdentityProgram(ttiom::dense::ShapeEnv& env, const std::vector<int>& engram_layers) :
-        env_(env),
-        engram_layers_(engram_layers),
-        b_(env.device, env.R),
-        staging_x_(ttiom::dense::page_view(
-            b_.staging,
-            ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), static_cast<std::uint32_t>(kDim + (2 * kExperts))}),
-            0,
-            ttnn::Layout::ROW_MAJOR,
-            ttnn::DataType::BFLOAT16)),
-        router_(env_, b_, staging_x_),
-        head_(env.R),
-        head_row_(env.R) {}
-
-    void tables(std::span<const Step> chunks) override {
-        const int rows = static_cast<int>(chunks.back().tokens.size());
-        head_row_ = rows > 0 ? rows - 1 : env_.R;
-    }
-    std::size_t write_tables(int /*chunk*/) override { return 0; }
-    int head_row() const override { return head_row_; }
-
-    void segment_a(int layer, ttiom::dense::SegmentHooks& hooks) override {
-        if (layer == 0) {
-            ttiom::dense::expand_embedding(b_.e0, b_.streams);
-        } else {
-            hooks.moe_combine(layer - 1, b_.routed);
-            env_.point("routed.out", layer - 1, b_.routed);
-            env_.point("out", layer - 1, b_.streams);
-        }
-        if (is_engram(layer) && hooks.engram_rows(layer) != nullptr) {
-            env_.point("engram.in", layer, b_.streams);
-        }
-        env_.point("in", layer, b_.streams);
-        if (runs(layer)) {
-            const auto R = static_cast<std::uint32_t>(env_.R);
-            const auto W = static_cast<std::uint32_t>(kDim);
-            const ttsl::SmallVector<std::uint32_t> begins{0, 0, 0, 0}, ends{1, 1, R, W}, step{1, 1, 1, 1};
-            ttnn::typecast(
-                ttnn::slice(b_.streams, begins, ends, step), ttnn::DataType::BFLOAT16, std::nullopt, b_.ffn_x);
-            router_.run(layer);
-        }
-    }
-
-    void segment_b(int layer, ttiom::dense::SegmentHooks& hooks) override { hooks.moe_hot(layer); }
-
-    void segment_h(ttiom::dense::SegmentHooks& hooks) override {
-        hooks.moe_combine(kLayers - 1, b_.routed);
-        env_.point("routed.out", kLayers - 1, b_.routed);
-        env_.point("out", kLayers - 1, b_.streams);
-        head_.run(kLayers - 1);
-    }
-
-    ttiom::dense::RouterStage& router(int /*layer*/) override { return router_; }
-    ttiom::dense::HeadStage& head() override { return head_; }
-    const ttnn::Tensor& moe_x() const override { return b_.ffn_x; }
-    ttnn::Tensor& e0() override { return b_.e0; }
-    ttnn::Tensor& staging() override { return b_.staging; }
-    void add_chunk_sets(int extra) override { b_.add_chunk_sets(extra); }
-    int chunk_sets() const override { return b_.chunk_sets(); }
-    void bind_chunk(int c) override { b_.bind_chunk(c); }
-
-    qwen4::Buffers& buffers() { return b_; }
-
-private:
-    bool runs(int layer) const { return env_.points == nullptr || env_.points->runs_layer(layer); }
-    bool is_engram(int layer) const {
-        return std::find(engram_layers_.begin(), engram_layers_.end(), layer) != engram_layers_.end();
-    }
-
-    ttiom::dense::ShapeEnv& env_;
-    std::vector<int> engram_layers_;
-    qwen4::Buffers b_;
-    ttnn::Tensor staging_x_;
-    IdentityRouter router_;
-    IdentityHead head_;
-    int head_row_;
-};
-
-class IdentityRecipe : public ttiom::dense::LayerRecipe {
-public:
-    IdentityRecipe(
-        const ModelDir& dir, const Config& config, std::optional<std::vector<int>> weight_layers, bool top_weights) :
-        args_(qwen4::Qwen4Args::read(dir.device_pack())),
-        weight_layers_(std::move(weight_layers)),
-        top_weights_(top_weights) {
-        qwen4::check_args(args_, config);
-        shape_ = qwen4::shape(args_);
-    }
-
-    const ttiom::dense::RecipeShape& shape() const override { return shape_; }
-    std::vector<int> engram_layers() const override { return args_.engram_layers; }
-
-    void load(const Context& ctx, ttiom::dense::MemoryReport& report) override {
-        const DevicePack& p = ctx.model_dir.device_pack();
-        const PackTensor* head = p.find("lm_head.weight");
-        const auto table =
-            qwen4::dram_sharded_table(head != nullptr ? ttiom::to_data_type(head->format) : ttnn::DataType::BFLOAT8_B);
-        report.weights = ttiom::dense::detail::measure(ctx.device, [&] {
-            weights_ = std::make_unique<const ttiom::dense::Weights>(
-                ctx.device, p, table, qwen4::upload_rule(!ctx.engram_layers.empty()), weight_layers_, top_weights_);
-        });
-        state_ = std::make_unique<StubSessionState>();
-        report.kv = 0;
-    }
-
-    ttiom::dense::SessionState& state() override { return *state_; }
-    std::unique_ptr<ttiom::dense::LayerProgram> program(ttiom::dense::ShapeEnv& env) override {
-        return std::make_unique<IdentityProgram>(env, args_.engram_layers);
-    }
-
-    const ttiom::dense::Weights& weights() const { return *weights_; }
-    StubSessionState& stub_state() { return *state_; }
-
-private:
-    qwen4::Qwen4Args args_;
-    ttiom::dense::RecipeShape shape_;
-    std::optional<std::vector<int>> weight_layers_;
-    bool top_weights_;
-    std::unique_ptr<const ttiom::dense::Weights> weights_;
-    std::unique_ptr<StubSessionState> state_;
-};
-
 std::unique_ptr<LayerStack> open_identity(
     ttnn::MeshDevice& dev,
     const ModelDir& dir,
@@ -348,17 +262,32 @@ std::unique_ptr<LayerStack> open_identity(
     EngramHook* engram,
     std::optional<std::vector<int>> weight_layers = std::nullopt,
     bool top_weights = true) {
-    auto recipe = std::make_unique<IdentityRecipe>(dir, config, std::move(weight_layers), top_weights);
+    qwen4::RecipeOptions opts;
+    opts.layers = std::move(weight_layers);
+    opts.top = top_weights;
+    opts.allocate_state = false;
+    opts.configure_state = [](qwen4::SessionState& state) { state.gdn = std::make_unique<RecordingStatePart>(); };
+    opts.make_slots = [](qwen4::StageEnv& env, qwen4::Slots& slots) {
+        slots.gdn = std::make_unique<NoopStage>();
+        slots.qsa = std::make_unique<NoopStage>();
+        slots.engram = std::make_unique<IdentityEngram>(env);
+        slots.router = std::make_unique<IdentityRouter>(env);
+        slots.ffn_combine = std::make_unique<NoopStage>();
+        slots.shared_expert = std::make_unique<NoopStage>();
+        slots.gr_read_attn = std::make_unique<NoopStage>();
+        slots.gr_write_attn = std::make_unique<NoopStage>();
+        slots.gr_read_ffn = std::make_unique<IdentityGrReadFfn>(env);
+        slots.gr_write_ffn = std::make_unique<NoopStage>();
+        slots.final_mix = std::make_unique<NoopStage>();
+        slots.head = std::make_unique<IdentityHead>(env.R);
+    };
+    auto recipe = std::make_unique<qwen4::Recipe>(dir, config, qwen4::Precision{}, std::move(opts));
     return ttiom::dense::detail::open(dev, dir, config, std::move(recipe), moe, engram, nullptr);
 }
 
-IdentityRecipe& identity_recipe(LayerStack& stack) {
-    return dynamic_cast<IdentityRecipe&>(ttiom::dense::detail::recipe(stack));
-}
+qwen4::Recipe& identity_recipe(LayerStack& stack) { return ttiom::dense::detail::recipe(stack); }
 
-qwen4::Buffers& identity_buffers(LayerStack& stack, int R) {
-    return dynamic_cast<IdentityProgram&>(ttiom::dense::detail::program(stack, R)).buffers();
-}
+qwen4::Buffers& identity_buffers(LayerStack& stack, int R) { return ttiom::dense::detail::program(stack, R).buffers(); }
 
 // The device buffer's pages, read back raw.
 std::vector<std::byte> raw(const ttnn::Tensor& t) {
@@ -928,7 +857,7 @@ TEST_CASE("engram_rows: the hook's rows at an Engram layer, nullptr without a ho
     Shared& s = shared();
     const Config config{.context_length = 4'096, .chunk_tokens = 2'048};
     ttiom::dense::ShapeEnv env{.device = device(), .R = 32, .config = config};
-    ttiom::dense::LayerProgram& program = ttiom::dense::detail::program(*s.stack, 32);
+    qwen4::Program& program = ttiom::dense::detail::program(*s.stack, 32);
     const std::vector<int> layers{1};
     ttiom::dense::SegmentHooks without(s.moe, nullptr, env, program, layers);
     CHECK(without.engram_rows(1) == nullptr);
@@ -995,7 +924,7 @@ TEST_CASE("A rejected step makes no hook call; start_pos 0 resets SessionState a
     Shared& s = shared();
     run_step(s, Mode::Prefill, 20, 0, Logits::Last, 300);
     s.recorder.calls.clear();
-    StubSessionState& state = identity_recipe(*s.stack).stub_state();
+    auto& state = dynamic_cast<RecordingStatePart&>(*identity_recipe(*s.stack).session_state().gdn);
     state.resets.clear();
     const auto t = tokens(2, 301);
     for (const Step& bad : {
@@ -1030,7 +959,16 @@ public:
         CHECK(rows == rows_);
         CHECK(map == nullptr);
         qwen4::Buffers& b = identity_buffers(stack_, R_);
-        const ttnn::Tensor* role = name == "embed" ? &b.e0 : name == "routed.out" ? &b.routed : &b.streams;
+        const ttnn::Tensor* role = &b.streams;
+        if (name == "embed") {
+            role = &b.e0;
+        } else if (name == "routed.out") {
+            role = &b.routed;
+        } else if (name == "ffn.y") {
+            role = &b.ffn_y;
+        } else if (name == "mid") {
+            role = &b.mid;
+        }
         CHECK(&t == role);
     }
     void step_end() override { calls.emplace_back("step_end"); }
@@ -1043,14 +981,17 @@ public:
         for (int L = 0; L < kLayers; ++L) {
             if (L > 0) {
                 at("routed.out", L - 1);
+                at("ffn.y", L - 1);
                 at("out", L - 1);
             }
+            at("in", L);
             if (engram && kEngramLayers.contains(L)) {
                 at("engram.in", L);
             }
-            at("in", L);
+            at("mid", L);
         }
         at("routed.out", kLayers - 1);
+        at("ffn.y", kLayers - 1);
         at("out", kLayers - 1);
         c.emplace_back("step_end");
         return c;

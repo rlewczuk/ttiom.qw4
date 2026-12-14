@@ -14,11 +14,11 @@
 
 #include <nlohmann/json.hpp>
 
-#include "ttiom/dense/layer_recipe.hpp"
 #include "models/qwen4/model.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/gguf.hpp"
+#include "ttiom/moe/moe_shape.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -208,18 +208,14 @@ void check_args(const Qwen4Args& args, const dense::Config& config) {
     }
 }
 
-dense::RecipeShape shape(const Qwen4Args& args) {
-    return dense::RecipeShape{
-        .moe =
-            moe::MoeShape{
-                .layers = args.num_hidden_layers,
-                .experts = args.num_experts,
-                .k = args.num_experts_per_tok,
-                .dim = args.hidden_size,
-                .inter = args.moe_intermediate_size,
-                .swiglu_limit = 0.0f},  // none
-        .vocab = args.vocab_size,
-    };
+moe::MoeShape moe_shape(const Qwen4Args& args) {
+    return moe::MoeShape{
+        .layers = args.num_hidden_layers,
+        .experts = args.num_experts,
+        .k = args.num_experts_per_tok,
+        .dim = args.hidden_size,
+        .inter = args.moe_intermediate_size,
+        .swiglu_limit = 0.0f};  // none
 }
 
 }  // namespace ttiom::models::qwen4

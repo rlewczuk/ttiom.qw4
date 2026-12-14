@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Qwen's hyperparameters (config.json's text_config, as the Device Pack's ttiom-pack.config.hf holds it), their
-// checks at open and the RecipeShape they give. Host only: no device, no tt-metal headers.
+// checks at open and the MoeShape they give. Host only: no device, no tt-metal headers.
 
 #pragma once
 
@@ -14,8 +14,10 @@ class DevicePack;
 }
 namespace ttiom::dense {
 struct Config;
-struct RecipeShape;
 }  // namespace ttiom::dense
+namespace ttiom::moe {
+struct MoeShape;
+}  // namespace ttiom::moe
 
 namespace ttiom::models::qwen4 {
 
@@ -83,7 +85,7 @@ struct Qwen4Args {
 // config.context_length against model.limits(). A mismatch: std::invalid_argument naming the field and its value.
 void check_args(const Qwen4Args& args, const dense::Config& config);
 
-// The recipe's shape: moe (no clamp, no FP8 rounding), vocab, no layer skip. Call after check_args.
-dense::RecipeShape shape(const Qwen4Args& args);
+// The recipe's MoE shape (no clamp, no FP8 rounding). Call after check_args.
+moe::MoeShape moe_shape(const Qwen4Args& args);
 
 }  // namespace ttiom::models::qwen4

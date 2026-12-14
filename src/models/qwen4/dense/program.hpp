@@ -31,7 +31,7 @@ struct Slots {
     std::unique_ptr<dense::HeadStage> head;
 };
 
-class Program final : public dense::LayerProgram {
+class Program {
 public:
     // After recipe.load; shape and recipe outlive the program.
     Program(dense::ShapeEnv& shape, Recipe& recipe);
@@ -40,20 +40,20 @@ public:
 
     // GR's positions [R] (each row's absolute position, padded rows 0) and head_row [R] (0 at the chunk's last valid
     // row, ops::skip_row elsewhere), then each Stage and EngramStage slot's tables, in segment order.
-    void tables(std::span<const dense::Step> chunks) override;
-    std::size_t write_tables(int chunk) override { return tables_.write(chunk); }
-    int head_row() const override { return head_row_; }
-    void segment_a(int layer, dense::SegmentHooks&) override;
-    void segment_b(int layer, dense::SegmentHooks&) override;
-    void segment_h(dense::SegmentHooks&) override;
-    dense::RouterStage& router(int /*layer*/) override { return *slots_.router; }
-    dense::HeadStage& head() override { return *slots_.head; }
-    const ttnn::Tensor& moe_x() const override { return b_.ffn_x; }
-    ttnn::Tensor& e0() override { return b_.e0; }
-    ttnn::Tensor& staging() override { return b_.staging; }
-    void add_chunk_sets(int extra) override { b_.add_chunk_sets(extra); }
-    int chunk_sets() const override { return b_.chunk_sets(); }
-    void bind_chunk(int c) override { b_.bind_chunk(c); }
+    void tables(std::span<const dense::Step> chunks);
+    std::size_t write_tables(int chunk) { return tables_.write(chunk); }
+    int head_row() const { return head_row_; }
+    void segment_a(int layer, dense::SegmentHooks&);
+    void segment_b(int layer, dense::SegmentHooks&);
+    void segment_h(dense::SegmentHooks&);
+    dense::RouterStage& router(int /*layer*/) { return *slots_.router; }
+    dense::HeadStage& head() { return *slots_.head; }
+    const ttnn::Tensor& moe_x() const { return b_.ffn_x; }
+    ttnn::Tensor& e0() { return b_.e0; }
+    ttnn::Tensor& staging() { return b_.staging; }
+    void add_chunk_sets(int extra) { b_.add_chunk_sets(extra); }
+    int chunk_sets() const { return b_.chunk_sets(); }
+    void bind_chunk(int c) { b_.bind_chunk(c); }
 
     // Tests and the stage-test driver (testing.hpp puts a stage into a slot by name).
     Slots& slots() { return slots_; }

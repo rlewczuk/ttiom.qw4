@@ -163,7 +163,7 @@ const engine::FakeCodec& fake_codec() {
     return fake;
 }
 
-std::unique_ptr<dense::LayerRecipe> open_recipe(const ModelDir& dir, const dense::Config& config) {
+std::unique_ptr<Recipe> open_recipe(const ModelDir& dir, const dense::Config& config) {
     return std::make_unique<Recipe>(dir, config, fp32(config));
 }
 

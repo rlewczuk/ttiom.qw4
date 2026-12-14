@@ -100,7 +100,7 @@ const ttiom::ModelDir& mini_dir() {
 // The mini's own MoeShape: shape() reads the fields only; check_args would refuse the mini's 4 layers.
 const ttiom::moe::MoeShape& mini_shape() {
     static const ttiom::moe::MoeShape s =
-        ttiom::models::qwen4::shape(ttiom::models::qwen4::Qwen4Args::read(mini_dir().device_pack())).moe;
+        ttiom::models::qwen4::moe_shape(ttiom::models::qwen4::Qwen4Args::read(mini_dir().device_pack()));
     return s;
 }
 

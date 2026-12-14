@@ -31,6 +31,7 @@
 #include "engine/events.hpp"
 #include "ttiom/engine/kv_policy.hpp"
 #include "memory_ledger.hpp"
+#include "models/qwen4/dense/recipe.hpp"
 #include "models/qwen4/model.hpp"
 #include "moe/adapters.hpp"
 #include "ttiom/cache/expert_cache.hpp"
@@ -634,9 +635,8 @@ private:
         dir_ = at_step("model_dir", [&] { return ModelDir::open(p_.model_dir, models::qwen4::files()); });
         // Before the device opens: a Device Pack unlike the Model's description refuses.
         recipe_ = at_step("recipe", [&] { return models::qwen4::open_recipe(*dir_, p_.dense); });
-        const dense::RecipeShape& shape = recipe_->shape();
-        logit_columns_ = shape.vocab;  // the head's width is the Device Pack's
-        moe_shape_ = shape.moe;
+        logit_columns_ = recipe_->args().vocab_size;  // the head's width is the Device Pack's
+        moe_shape_ = recipe_->moe_shape();
         form_ = open_host_form(*dir_, p_.host_form, moe_shape_);
         device_form_ = at_host_form([&] { return moe::make_device_form(p_.host_form, *dir_); });
         at_step("reader", [&] { open_reader(); });
@@ -1059,7 +1059,7 @@ private:
     Notices& notices_;
     perf::Breakdown breakdown_;  // the stages' timers; before them, so it outlives them
     std::optional<ModelDir> dir_;
-    std::unique_ptr<dense::LayerRecipe> recipe_;     // from step recipe until step layer_stack takes it
+    std::unique_ptr<models::qwen4::Recipe> recipe_;  // from step recipe until step layer_stack takes it
     moe::MoeShape moe_shape_{};                      // the recipe's, at step recipe
     std::unique_ptr<host::HostForm> form_;           // refers into dir_
     moe::DeviceForm device_form_{};                  // refers into dir_

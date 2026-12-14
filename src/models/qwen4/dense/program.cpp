@@ -41,6 +41,10 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
     const auto r = static_cast<std::uint32_t>(shape.R);
     tables_.add("positions", {r});
     tables_.add("head_row", {r});
+    if (recipe.options().make_slots) {
+        recipe.options().make_slots(env_, slots_);
+        return;
+    }
     // The slots, one line each under their owner: a sibling replaces its line with its factory call.
     // 007-QWEN4-35B/QWEN-STACK/GDN
     slots_.gdn = make_gdn(env_);

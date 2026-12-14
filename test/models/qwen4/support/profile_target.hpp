@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// segment_profile's Model seam (docs/PERF.md § Segment profiles): what the runner needs of a Model's stack, each Model
-// implementing it in its own test support (test/models/<model>/support/profile_target.*). The runner names a Model
-// only in its table of these targets, keyed by the Model Directory's manifest (docs/MODELS.md R1).
+// segment_profile's Qwen target (docs/PERF.md § Segment profiles): FullStack at the registry defaults (qwen4.fp32,
+// qwen4.kv_format) with the real Engram and the MoE kit's MXFP4 MoeStep, every Routed Expert Hot.
 
 #pragma once
 
@@ -16,10 +15,24 @@
 
 #include <nlohmann/json.hpp>
 
+#include "models/qwen4/dense/args.hpp"
 #include "ttiom/dense/layer_stack.hpp"
+#include "ttiom/moe/moe_step.hpp"
+
+namespace ttiom::engine {
+class KvPolicy;
+}
 
 namespace ttiom::perf {
 class Breakdown;
+}
+
+namespace ttiom::test::moe {
+class MoeStepKit;
+}
+
+namespace ttiom::test::qwen4 {
+class FullStack;
 }
 
 namespace ttiom::test::perf {
@@ -58,49 +71,48 @@ struct TargetOptions {
     ttiom::perf::Breakdown* breakdown = nullptr;  // for a target's MoE hook that times itself (null: none)
 };
 
-class ProfileTarget {
+class Qwen4Target {
 public:
-    virtual ~ProfileTarget() = default;
+    Qwen4Target(const std::filesystem::path& model_dir, const TargetOptions&);
+    ~Qwen4Target();
+    Qwen4Target(const Qwen4Target&) = delete;
+    Qwen4Target& operator=(const Qwen4Target&) = delete;
 
-    virtual std::string model() const = 0;  // the Model's id (config.json's model)
-    virtual int layers() const = 0;
+    std::string model() const { return "qwen4"; }
+    int layers() const { return args_.num_hidden_layers; }
     // The layer's kind in segments.json and the tables: the kind of attention, then +<feature>s.
-    virtual std::string layer_kind(int layer) const = 0;
-    virtual std::string default_segments() const = 0;  // the --segments default
+    std::string layer_kind(int layer) const;
+    std::string default_segments() const;
     // n prompt ids of real text, cyclically.
-    virtual std::vector<std::int32_t> tokens(std::size_t n) const = 0;
+    std::vector<std::int32_t> tokens(std::size_t n) const;
     // std::invalid_argument for options the target does not run.
-    virtual void check(const TargetOptions&) const {}
+    void check(const TargetOptions&) const;
     // Opens the stack on the device fixture, its MoE hook `moe` after `moe.wrap(<the target's hook>)`; the target
     // owns the stack and closes it before `moe`, which outlives the target.
-    virtual ttiom::dense::LayerStack& open(const TargetOptions&, ForwardingMoe& moe) = 0;
+    ttiom::dense::LayerStack& open(const TargetOptions&, ForwardingMoe& moe);
     // The Session starts over at position 0 (the stack's, the Engram's and the MoE hook's state).
-    virtual void reset(int session) = 0;
+    void reset(int session);
     // The Session at position P without computing rows 0 .. P − 1 (the rows keep what they hold, the rest of the
-    // state is zeros), its Engram history the ids before P. A target that cannot refuses TargetOptions::jump in
-    // check.
-    virtual void jump(int session, std::int64_t P, std::span<const std::int32_t> ids) = 0;
+    // state is zeros), its Engram history the ids before P.
+    void jump(int session, std::int64_t P, std::span<const std::int32_t> ids);
     // The Session handed over between processes (segment_profile's unprofiled fill): save writes the Session at P,
     // computed, to `file` and returns its bytes; load resumes the Session at P from such a file, as the engine's
-    // restore does, its Engram history the ids before P. Only where hands_over(); the defaults throw std::logic_error.
-    virtual bool hands_over() const { return false; }
-    virtual std::uint64_t save(int /*session*/, std::int64_t /*P*/, const std::filesystem::path& /*file*/) {
-        throw std::logic_error("segment_profile: " + model() + " cannot hand a Session over");
-    }
-    virtual void load(
-        int /*session*/,
-        std::int64_t /*P*/,
-        const std::filesystem::path& /*file*/,
-        std::span<const std::int32_t> /*ids*/) {
-        throw std::logic_error("segment_profile: " + model() + " cannot hand a Session over");
-    }
-    // config.json's moe after the run: the MoE hook's counters, null for a hook without; std::runtime_error when a
-    // check on them fails.
-    virtual nlohmann::json moe_record() = 0;
-};
+    // restore does, its Engram history the ids before P.
+    bool hands_over() const { return true; }
+    std::uint64_t save(int session, std::int64_t P, const std::filesystem::path& file);
+    void load(int session, std::int64_t P, const std::filesystem::path& file, std::span<const std::int32_t> ids);
+    // config.json's moe after the run: the MoE hook's counters; std::runtime_error when a check on them fails.
+    nlohmann::json moe_record();
 
-// The Model Directory's target (the factories below); std::invalid_argument for a Model without one.
-std::unique_ptr<ProfileTarget> make_deepseek_target(const std::filesystem::path& model_dir, const TargetOptions&);
-std::unique_ptr<ProfileTarget> make_qwen4_target(const std::filesystem::path& model_dir, const TargetOptions&);
+private:
+    ttiom::engine::KvPolicy kv_policy(std::int64_t P) const;
+
+    ttiom::models::qwen4::Qwen4Args args_;
+    std::unique_ptr<ttiom::test::moe::MoeStepKit> kit_;
+    std::unique_ptr<ttiom::test::qwen4::FullStack> full_;
+    int experts_ = 0, s_max_ = 0, history_ = 0;
+    double load_s_ = 0;
+    ttiom::MoeCounters before_;
+};
 
 }  // namespace ttiom::test::perf

@@ -15,6 +15,11 @@
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 
+namespace ttiom::models::qwen4 {
+class Program;
+class Recipe;
+}  // namespace ttiom::models::qwen4
+
 namespace ttiom::dense::detail {
 
 // LayerStack::open over `recipe`, with an embedding table already read (null: open reads embed.weight itself).
@@ -22,14 +27,14 @@ std::unique_ptr<LayerStack> open(
     ttnn::MeshDevice&,
     const ModelDir&,
     const Config&,
-    std::unique_ptr<LayerRecipe> recipe,
+    std::unique_ptr<models::qwen4::Recipe> recipe,
     MoeHook&,
     EngramHook*,
     std::shared_ptr<const EmbeddingTable> embedding);
 
-LayerRecipe& recipe(LayerStack&);
-const LayerRecipe& recipe(const LayerStack&);
-LayerProgram& program(LayerStack&, int R);  // std::out_of_range for a shape the stack lacks
+models::qwen4::Recipe& recipe(LayerStack&);
+const models::qwen4::Recipe& recipe(const LayerStack&);
+models::qwen4::Program& program(LayerStack&, int R);  // std::out_of_range for a shape the stack lacks
 
 // The Runtime's checks of a Config: std::invalid_argument for one the Runtime does not run (chunk_tokens a multiple
 // of 32 of at least 32, context_length >= 1, sessions in [1, kMaxSessions], the sweep rules, alternates in

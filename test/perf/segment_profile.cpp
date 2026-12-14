@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // segment_profile (docs/PERF.md § Segment profiles): runs the Traced Segments of the Model Directory's 40-layer stack
-// (Config{} or the options' sessions and context; the Model's target, profile_target.hpp: DeepSeek with a zero MoE
-// hook, Qwen with every Routed Expert Hot), one Session decoding alone at a chosen slot and position, or prefilling
-// eager chunks, under tt-metal's device profiler and writes a run directory for python -m ttiom.perf.segment_report.
+// (Config{} or the options' sessions and context; Qwen4Target in profile_target.hpp with every Routed Expert Hot), one
+// Session decoding alone at a chosen slot and position, or prefilling eager chunks, under tt-metal's device profiler
+// and writes a run directory for python -m ttiom.perf.segment_report.
 // It records what the profiler measures and does no timing analysis of its own.
 // Its own main: it strips the runner's options, sets the profiler's environment and runs itself again (tt-metal reads
 // TT_METAL_PROFILER_DIR in static initializers), then doctest runs the one case, so dense::device() and its
@@ -100,7 +100,7 @@ Options options;
 // loads it instead of filling, so no fill program reaches the profiler.
 bool handover = false, fill_child = false;
 std::vector<std::string> args_seen;  // the runner's options as given, for config.json
-std::unique_ptr<tp::ProfileTarget> target;
+std::unique_ptr<tp::Qwen4Target> target;
 int n_layers = 0;  // target->layers()
 
 bool decodes() { return options.mode != RunMode::prefill; }
@@ -316,26 +316,16 @@ void check_session_options() {
     target->check(target_options());
 }
 
-// The Model Directory's target, by its manifest's Model: the only place the runner names a Model. Exit 77 (ctest's
-// skip) while the directory holds no manifest.json, as dense::model_dir().
-std::unique_ptr<tp::ProfileTarget> make_target(const std::filesystem::path& dir) {
+// The Model Directory's Qwen4 target after checking its manifest. Exit 77 (ctest's skip) while the directory holds no
+// manifest.json, as dense::model_dir().
+std::unique_ptr<tp::Qwen4Target> make_target(const std::filesystem::path& dir) {
     if (!std::filesystem::exists(dir / "manifest.json")) {
         std::cerr << "skipped: no " << (dir / "manifest.json").string() << "\n";
         std::exit(77);
     }
     const std::string name = json::parse(std::ifstream(dir / "manifest.json")).at("model").get<std::string>();
     ttiom::models::qwen4::check_manifest_name(name);
-    const std::string_view id = ttiom::models::qwen4::kId;
-    using Factory = std::unique_ptr<tp::ProfileTarget> (*)(const std::filesystem::path&, const tp::TargetOptions&);
-    constexpr std::array<std::pair<std::string_view, Factory>, 1> kTargets = {{
-        {"qwen4", &tp::make_qwen4_target},
-    }};
-    for (const auto& [model, make] : kTargets) {
-        if (model == id) {
-            return make(dir, target_options());
-        }
-    }
-    throw std::invalid_argument("segment_profile: no target for the Model " + std::string(id));
+    return std::make_unique<tp::Qwen4Target>(dir, target_options());
 }
 
 // The profiler's environment: set (on) or unset (off), before the first tt-metal call.

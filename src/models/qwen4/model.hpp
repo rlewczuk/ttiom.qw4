@@ -21,7 +21,6 @@ struct ModelFiles;
 }  // namespace ttiom
 
 namespace ttiom::dense {
-class LayerRecipe;
 struct Config;
 }  // namespace ttiom::dense
 
@@ -83,8 +82,10 @@ std::vector<std::int32_t> end_ids(const engine::Codec&);
 // The fake backend's description: its ByteCodec and logit ids.
 const engine::FakeCodec& fake_codec();
 
+class Recipe;
+
 // The layer recipe of the Model Directory's Device Pack.
-std::unique_ptr<dense::LayerRecipe> open_recipe(const ModelDir&, const dense::Config&);
+std::unique_ptr<Recipe> open_recipe(const ModelDir&, const dense::Config&);
 
 // The Engram hashing of the Model Directory's Engram File.
 std::unique_ptr<engram::HashPolicy> engram_policy(const ModelDir&);

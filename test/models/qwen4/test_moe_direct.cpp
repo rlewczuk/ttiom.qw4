@@ -144,7 +144,7 @@ const std::vector<SetRun>& sets() {
 // ---- The fixture and the shape
 
 t::Fixture& fixture() { return t::Fixture::get({.layers = {0, 1, 2, 3, 39}}); }
-const ttiom::moe::MoeShape& shape() { return fixture().recipe().shape().moe; }
+const ttiom::moe::MoeShape& shape() { return fixture().recipe().moe_shape(); }
 int dim() { return shape().dim; }
 int top_k() { return shape().k; }
 

@@ -403,7 +403,7 @@ TEST_CASE("engram: a chunk step and a 32-row step allocate nothing after the war
         int i = 0;
         for (t::Fixture* f : {&with, &without}) {
             ttiom::dense::ShapeEnv env{.device = device(), .R = R, .config = f->config()};
-            std::unique_ptr<ttiom::dense::LayerProgram> p;
+            std::unique_ptr<q::Program> p;
             bytes[i++] = ttiom::dense::detail::measure(device(), [&] { p = f->recipe().program(env); });
         }
         MESSAGE(

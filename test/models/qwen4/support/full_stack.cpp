@@ -169,11 +169,8 @@ FullStack::FullStack(const FullStackOptions& o) {
     ttiom::dense::MoeHook& moe = o.moe ? o.moe(*dir_) : zero_;
     moe_log_ = std::make_unique<LoggingMoe>(moe, calls_, o.chunk_tokens);
     engram_log_ = std::make_unique<LoggingEngram>(*engram_, calls_, o.chunk_tokens);
-    std::unique_ptr<ttiom::dense::LayerRecipe> recipe = q::open_recipe(*dir_, config_);
-    recipe_ = dynamic_cast<q::Recipe*>(recipe.get());
-    if (recipe_ == nullptr) {
-        throw std::logic_error("FullStack: Qwen's open_recipe made no models::qwen4::Recipe");
-    }
+    std::unique_ptr<q::Recipe> recipe = q::open_recipe(*dir_, config_);
+    recipe_ = recipe.get();
     stack_ = ttiom::dense::LayerStack::open(device(), *dir_, config_, std::move(recipe), *moe_log_, engram_log_.get());
     ttiom::dense::testing::set_replay(*stack_, o.replay);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

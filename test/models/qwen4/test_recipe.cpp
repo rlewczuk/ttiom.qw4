@@ -21,13 +21,14 @@
 #include "models/qwen4/dense/args.hpp"
 #include "models/qwen4/dense/dram_sharded_table.hpp"
 #include "models/qwen4/dense/precision.hpp"
+#include "models/qwen4/dense/recipe.hpp"
 #include "models/qwen4/model.hpp"
 #include "real_config.hpp"
 #include "test_paths.hpp"
-#include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/model_dir.hpp"
+#include "ttiom/moe/moe_shape.hpp"
 
 namespace {
 
@@ -106,14 +107,14 @@ void check_real_values(const Qwen4Args& a) {
 }
 
 void check_real_shape(const Qwen4Args& a) {
-    const ttiom::dense::RecipeShape s = ttiom::models::qwen4::shape(a);
-    CHECK(s.moe.layers == 40);
-    CHECK(s.moe.experts == 256);
-    CHECK(s.moe.k == 8);
-    CHECK(s.moe.dim == 2048);
-    CHECK(s.moe.inter == 512);
-    CHECK(s.moe.swiglu_limit == 0.0f);
-    CHECK(s.vocab == 248320);
+    const ttiom::moe::MoeShape s = ttiom::models::qwen4::moe_shape(a);
+    CHECK(s.layers == 40);
+    CHECK(s.experts == 256);
+    CHECK(s.k == 8);
+    CHECK(s.dim == 2048);
+    CHECK(s.inter == 512);
+    CHECK(s.swiglu_limit == 0.0f);
+    CHECK(a.vocab_size == 248320);
 }
 
 std::string check_refusal(const json& j, std::int64_t context_length = 131072) {
@@ -231,7 +232,7 @@ TEST_SUITE("host") {
             check_refusal(copy(), 1048577) == "qwen4: context_length 1048577 is over the Model's max_context 1048576");
     }
 
-    TEST_CASE("shape: the copy's RecipeShape") { check_real_shape(parse(copy())); }
+    TEST_CASE("moe_shape: the copy's MoeShape") { check_real_shape(parse(copy())); }
 
     TEST_CASE("Qwen4Args::read: the mini Qwen directory's Device Pack") {
         const std::filesystem::path fixtures = TTIOM_LOADER_FIXTURES;
