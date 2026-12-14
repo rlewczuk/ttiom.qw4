@@ -69,16 +69,10 @@
 #include <ttnn/operations/transformer/concatenate_heads/concatenate_heads.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
-#include "dense/dram_sharded.hpp"
-#include "models/deepseek/dense/layer_table.hpp"
-#include "models/deepseek/dense/model_args.hpp"
-#include "models/deepseek/dense/hc.hpp"
-#include "dense/tensor_helpers.hpp"
-#include "dense/rope.hpp"
 #include "dense/compute_config.hpp"
-#include "models/deepseek/dense/stages/hc_shared.hpp"
-#include "models/deepseek/dense/step_tables.hpp"
-#include "dense_model_config.hpp"
+#include "dense/dram_sharded.hpp"
+#include "dense/rope.hpp"
+#include "dense/tensor_helpers.hpp"
 #include "act_quant.hpp"
 #include "bfp8.hpp"
 #include "coded.hpp"
@@ -105,7 +99,6 @@
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/sinkhorn.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
-#include "ttnn_compat/gather.hpp"
 
 namespace {
 
@@ -123,7 +116,6 @@ using tt::tt_metal::TensorMemoryLayout;
 using ttiom::dense::matmul_config;
 using ttnn::Tensor;
 namespace mm = ttnn::operations::matmul;
-namespace hc = ttiom::models::deepseek::hc;
 namespace hc_reference = ttiom::test::hc_reference;
 namespace ds = ttiom::dense::ds;
 
@@ -423,7 +415,7 @@ void add_weight_matmuls(Table& t) {
              2.0 * 6144 * 25600,
              [engram, chunks](ttnn::MeshDevice& d) { return weight_ds(d, engram, 2, chunks, R); }});
     }
-    // models/deepseek/dense/engram_add.cpp's wkv: the table's 2 chunks at 2 readers; a prefill block unshards each
+    // Engram wkv: 2 chunks at 2 readers; a prefill block unshards each
     // chunk.
     t.push_back(
         {"engram_wkv/prefill-today",
@@ -716,7 +708,7 @@ void add_head(Table& t) {
 // ---- HC's mixes projection: x [R,20480] (bf16 hi, lo) · fn [20480,24] (hi, lo), fp32 HiFi4 (mix_projection) --------
 
 constexpr std::uint32_t kStreamsW = 4 * kDim;  // 20480
-constexpr auto kMixes = static_cast<std::uint32_t>(hc::kMixes);
+constexpr std::uint32_t kMixes = 24;
 constexpr auto kPitch =
     static_cast<std::uint32_t>(ttiom::dense::kColumnPitch);  // the mixes' column pitch (sinkhorn.hpp)
 
@@ -968,47 +960,6 @@ void add_hc_column(Table& t) {
                      const auto [x, col, y] = operands(d);
                      return Case{.run = [=] { ttnn::addcmul(y, x, col, 1.0f, std::nullopt, y); }};
                  }});
-}
-
-// ---- hc: the engine's own HC functions at R = 32, so a baseline follows the code -----------------------------------
-
-void add_hc(Table& t) {
-    constexpr float kEps = 1e-6f;  // norm_eps, hc_eps
-    t.push_back({"hc/pre", 20, 0, [](ttnn::MeshDevice& d) {
-                     const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
-                     const Tensor mix = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32, 0.5f);
-                     const Tensor out = zeros(d, {R, kDim}, DataType::FLOAT32);
-                     return Case{.run = [=] { hc::pre(streams, mix, out); }};
-                 }});
-    t.push_back({"hc/post", 20, 0, [](ttnn::MeshDevice& d) {
-                     const Tensor x = rnd(d, {R, kDim}, DataType::BFLOAT16);
-                     const Tensor residual = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
-                     const Tensor post = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32, 0.5f);
-                     const Tensor comb = rnd(d, {R, 16 * kPitch}, DataType::FLOAT32, 0.25f);
-                     const Tensor out = zeros(d, {R, kStreamsW}, DataType::FLOAT32);
-                     return Case{.run = [=] { hc::post(x, residual, post, comb, out); }};
-                 }});
-    t.push_back({"hc/rms_scale", 20, 0, [](ttnn::MeshDevice& d) {
-                     const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
-                     return Case{.run = [=] { hc::rms_scale(streams, kEps); }};
-                 }});
-    // The whole of Block.hc_mixes: the hc_mixes op and the Sinkhorn split (20 iterations, compiled
-    // in; scale and base are runtime arguments, so their values do not change the time).
-    t.push_back(
-        {"hc/mixes", 20, 0, [](ttnn::MeshDevice& d) {
-             const MixOperands o;
-             const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
-             const Tensor fn_hi = upload(d, o.fn_hi, {kStreamsW, kMixes}, DataType::BFLOAT16);
-             const Tensor fn_lo = upload(d, o.fn_lo, {kStreamsW, kMixes}, DataType::BFLOAT16);
-             const Tensor m = zeros(d, {R, kMixes}, DataType::FLOAT32);
-             const Tensor pre = zeros(d, {R, 4 * kPitch}, DataType::FLOAT32);
-             const Tensor post = zeros(d, {R, 4 * kPitch}, DataType::FLOAT32);
-             const Tensor comb = zeros(d, {R, 16 * kPitch}, DataType::FLOAT32);
-             ttiom::ops::SinkhornParams params{.scale = {1.0f, 1.0f, 1.0f}, .base = {}, .iters = 20, .eps = kEps};
-             return Case{.run = [=] {
-                 hc::mixes(streams, {.fn_hi = fn_hi, .fn_lo = fn_lo, .sinkhorn = params}, kEps, m, pre, post, comb);
-             }};
-         }});
 }
 
 // ---- the head's tail: logits untilize + copy, argmax (head.cpp:106-108) -------------------------------------------
@@ -1779,12 +1730,12 @@ void add_hc_pre(Table& t) {
     t.push_back({"hc_pre/op-l1mix", 20, 0, bench(true)});
 }
 
-// ---- block_norm: ttiom::ops::block_norm against today's composite (deepseek::block_norm), W = 5120, w<W>-* at the
-// attention norms' widths W = 128, 512, 1280, and g<G>-w<W>-* grouped and zero-centred
+// ---- block_norm: ttiom::ops::block_norm at W = 5120, attention norms W = 128, 512, 1280, and g<G>-w<W>-* grouped and
+// zero-centred
 
 void add_block_norm(Table& t) {
-    // in at `rows` x `width` (DRAM, or L1 for op-r32-l1in), the op at `chunks` (0: the default C); differing: vs today.
-    const auto bench = [](std::uint32_t rows, std::uint32_t width, std::uint32_t chunks, bool op, bool l1_in) {
+    // in at `rows` x `width` (DRAM, or L1 for op-r32-l1in), the op at `chunks` (0: the default C).
+    const auto bench = [](std::uint32_t rows, std::uint32_t width, std::uint32_t chunks, bool l1_in) {
         return [=](ttnn::MeshDevice& d) {
             constexpr float kEps = 1e-6f;
             Tensor in = rnd(d, {rows, width}, DataType::FLOAT32);
@@ -1793,45 +1744,32 @@ void add_block_norm(Table& t) {
             }
             const Tensor w = rnd(d, {1, width}, DataType::BFLOAT16);
             const Tensor out = zeros(d, {rows, width}, DataType::BFLOAT16);
-            const Tensor want = zeros(d, {rows, width}, DataType::BFLOAT16);
-            if (!op) {
-                return Case{.run = [=] { ttiom::models::deepseek::block_norm(in, w, kEps, want); }};
-            }
-            const auto run = [=] { ttiom::ops::detail::block_norm(in, w, kEps, out, chunks); };
-            const Tensor dram_in = l1_in ? ttnn::to_memory_config(in, MemoryConfig{}) : in;
-            return Case{.run = run, .differing = [=] {
-                            ttiom::models::deepseek::block_norm(dram_in, w, kEps, want);
-                            run();
-                            return differing(out, want);
-                        }};
+            return Case{.run = [=] { ttiom::ops::detail::block_norm(in, w, kEps, out, chunks); }};
         };
     };
     for (const std::uint32_t rows : {R, kChunk}) {
         const std::string at = rows == R ? "r32" : "r2048";
         const int reps = rows == R ? 20 : 4;
-        t.push_back({"block_norm/today-" + at, reps, 0, bench(rows, kDim, 0, false, false), rows});
-        t.push_back({"block_norm/op-" + at, reps, 0, bench(rows, kDim, 0, true, false), rows});
+        t.push_back({"block_norm/op-" + at, reps, 0, bench(rows, kDim, 0, false), rows});
     }
     for (const std::uint32_t chunks : {10U, 16U, 20U, 32U, 40U}) {
-        t.push_back({"block_norm/op-r32-c" + std::to_string(chunks), 20, 0, bench(R, kDim, chunks, true, false)});
+        t.push_back({"block_norm/op-r32-c" + std::to_string(chunks), 20, 0, bench(R, kDim, chunks, false)});
     }
-    t.push_back({"block_norm/op-r32-l1in", 20, 0, bench(R, kDim, 0, true, true)});
+    t.push_back({"block_norm/op-r32-l1in", 20, 0, bench(R, kDim, 0, true)});
     // Every divisor C <= 110 of Wt at R = 32; at R = 2048 the same C at 512 and 1280 (the prefill chunk's few calls).
     const std::pair<std::uint32_t, std::vector<std::uint32_t>> widths[] = {
         {128, {1, 2, 4}}, {512, {1, 2, 4, 8, 16}}, {1280, {1, 2, 4, 5, 8, 10, 20, 40}}};
     for (const auto& [width, divisors] : widths) {
         const std::string w = "block_norm/w" + std::to_string(width) + "-";
-        t.push_back({w + "today-r32", 20, 0, bench(R, width, 0, false, false)});
-        t.push_back({w + "op-r32", 20, 0, bench(R, width, 0, true, false)});
+        t.push_back({w + "op-r32", 20, 0, bench(R, width, 0, false)});
         for (const std::uint32_t c : divisors) {
-            t.push_back({w + "op-r32-c" + std::to_string(c), 20, 0, bench(R, width, c, true, false)});
+            t.push_back({w + "op-r32-c" + std::to_string(c), 20, 0, bench(R, width, c, false)});
         }
         if (width == 128) {
             continue;
         }
-        t.push_back({w + "today-r2048", 4, 0, bench(kChunk, width, 0, false, false), kChunk});
         for (const std::uint32_t c : divisors) {
-            t.push_back({w + "op-r2048-c" + std::to_string(c), 4, 0, bench(kChunk, width, c, true, false), kChunk});
+            t.push_back({w + "op-r2048-c" + std::to_string(c), 4, 0, bench(kChunk, width, c, false), kChunk});
         }
     }
 
@@ -1861,57 +1799,28 @@ void add_block_norm(Table& t) {
     t.push_back({"block_norm/g2048-w8192-bf16-r2048", 4, 0, grouped(kChunk, 8192, 2048, false, 0), kChunk});
 }
 
-// ---- index_list: ttiom::ops::index_list against the five programs attn::build_index_list ran before INDEX-LIST-OPS
-
-// The five programs attn::build_index_list ran before INDEX-LIST-OPS, on a preallocated sentinel-filled source
-// [1,1,R,672]: per part a u32 add of its base (a transient) and a slice_write into the source, then the gather by the
-// perm.
-void index_list_today(
-    const Tensor& slots,
-    std::uint32_t ring_base,
-    const Tensor* picks,
-    std::uint32_t compressed_base,
-    const Tensor& perm,
-    const Tensor& source,
-    const Tensor& list) {
-    const std::uint32_t rows = perm.logical_shape()[-2];
-    const auto place = [&](const Tensor& part, std::uint32_t base, std::uint32_t first) {
-        const std::uint32_t width = part.logical_shape()[-1];
-        Tensor s = source;
-        ttnn::experimental::slice_write(
-            ttnn::add(part, base), s, {0, 0, 0, first}, {1, 1, rows, first + width}, kStep1);
-    };
-    place(slots, ring_base, 0);
-    if (picks != nullptr) {
-        place(*picks, compressed_base, 128);
-    }
-    ttnn::gather(source, -1, perm, false, std::nullopt, list);
-}
+// ---- index_list: ttiom::ops::index_list on synthetic window_slots, perm, picks and bases
 
 void add_index_list(Table& t) {
-    // Real step tables at start 3,001 (all rows valid), layer 20's bases, synthetic picks (each row's first
-    // min(512, p + 1) lanes distinct rows below 512, shuffled; the rest -1). chunks 0: the default C.
-    const auto bench = [](std::uint32_t rows, bool with_picks, bool op, std::uint32_t chunks) {
+    const auto bench = [](std::uint32_t rows, bool with_picks, std::uint32_t chunks) {
         return [=](ttnn::MeshDevice& d) {
-            namespace deepseek = ttiom::models::deepseek;
-            const deepseek::LayerTable table = deepseek::LayerTable::build(
-                deepseek::ModelArgs::parse(ttiom::test::dense::kModelConfigJson), 131'072, 2'048);
-            constexpr int layer = 20;
-            const deepseek::HostStepTables h =
-                deepseek::compute_step_tables(table, 3'001, static_cast<int>(rows), static_cast<int>(rows));
-            const auto& g = table.groups()[table[layer].kv_group];
-            const auto rb = static_cast<std::uint32_t>(table[layer].ring_base);
-            const auto cb = static_cast<std::uint32_t>(g.compressed_base);
+            constexpr std::uint32_t rb = 1024;
+            constexpr std::uint32_t cb = 8192;
+            std::vector<std::uint32_t> host_slots(std::size_t{rows} * 128);
+            std::vector<std::uint32_t> host_perm(std::size_t{rows} * 640);
             std::vector<std::uint32_t> host_picks(std::size_t{rows} * 512, 0xFFFF'FFFF);
             std::mt19937 rng(20);
             for (std::uint32_t i = 0; i < rows; ++i) {
+                for (std::uint32_t j = 0; j < 128; ++j) {
+                    host_slots[(std::size_t{i} * 128) + j] = (i + j) % 128;
+                }
+                for (std::uint32_t j = 0; j < 640; ++j) {
+                    host_perm[(std::size_t{i} * 640) + j] = with_picks ? j : (j < 128 ? j : 640U);
+                }
                 std::vector<std::uint32_t> ids(512);
                 std::iota(ids.begin(), ids.end(), 0U);
                 std::shuffle(ids.begin(), ids.end(), rng);
-                std::copy_n(
-                    ids.begin(),
-                    std::min<std::int64_t>(512, 3'001 + i + 1),
-                    host_picks.begin() + (std::ptrdiff_t{i} * 512));
+                std::copy_n(ids.begin(), 512, host_picks.begin() + (std::ptrdiff_t{i} * 512));
             }
             const auto u32 = [&](const std::vector<std::uint32_t>& v, std::uint32_t width) {
                 const tt::tt_metal::TensorSpec spec(
@@ -1920,42 +1829,20 @@ void add_index_list(Table& t) {
                         DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
                 return Tensor::from_vector(v, spec, &d);
             };
-            const Tensor slots = u32(h.window_slots, 128);
-            const Tensor perm = u32(with_picks ? h.index_perm1 : h.index_perm0, 640);
+            const Tensor slots = u32(host_slots, 128);
+            const Tensor perm = u32(host_perm, 640);
             const Tensor picks = u32(host_picks, 512);
-            const Tensor source = u32(std::vector<std::uint32_t>(std::size_t{rows} * 672, 0xFFFF'FFFF), 672);
-            const Tensor want = zeros(d, {rows, 640}, DataType::UINT32, Layout::ROW_MAJOR);
-            const auto today = [=] {
-                index_list_today(slots, rb, with_picks ? &picks : nullptr, cb, perm, source, want);
-            };
-            if (!op) {
-                return Case{.run = today};
-            }
             const Tensor out = zeros(d, {rows, 640}, DataType::UINT32, Layout::ROW_MAJOR);
-            const auto run = [=] {
+            return Case{.run = [=] {
                 ttiom::ops::detail::index_list(slots, rb, with_picks ? &picks : nullptr, cb, perm, out, chunks);
-            };
-            return Case{.run = run, .differing = [=] {
-                            today();
-                            run();
-                            const std::vector<std::uint32_t> a = out.to_vector<std::uint32_t>();
-                            const std::vector<std::uint32_t> b = want.to_vector<std::uint32_t>();
-                            std::size_t n = 0;
-                            for (std::size_t i = 0; i < a.size(); ++i) {
-                                n += static_cast<std::size_t>(a[i] != b[i]);
-                            }
-                            return n;
-                        }};
+            }};
         };
     };
-    t.push_back({"index_list/today-r32", 20, 0, bench(R, true, false, 0)});
-    t.push_back({"index_list/today-r32-nopicks", 20, 0, bench(R, false, false, 0)});
-    t.push_back({"index_list/today-r2048", 4, 0, bench(kChunk, true, false, 0), kChunk});
-    t.push_back({"index_list/op-r32", 20, 0, bench(R, true, true, 0)});
-    t.push_back({"index_list/op-r32-nopicks", 20, 0, bench(R, false, true, 0)});
-    t.push_back({"index_list/op-r2048", 4, 0, bench(kChunk, true, true, 0), kChunk});
+    t.push_back({"index_list/op-r32", 20, 0, bench(R, true, 0)});
+    t.push_back({"index_list/op-r32-nopicks", 20, 0, bench(R, false, 0)});
+    t.push_back({"index_list/op-r2048", 4, 0, bench(kChunk, true, 0), kChunk});
     for (const std::uint32_t chunks : {1U, 2U, 3U, 4U}) {
-        t.push_back({"index_list/op-r32-c" + std::to_string(chunks), 20, 0, bench(R, true, true, chunks)});
+        t.push_back({"index_list/op-r32-c" + std::to_string(chunks), 20, 0, bench(R, true, chunks)});
     }
 }
 
@@ -2928,7 +2815,6 @@ Table benches() {
     add_hc_mixes_op(t);
     add_rms(t);
     add_hc_column(t);
-    add_hc(t);
     add_hc_post(t);
     add_hc_pre(t);
     add_block_norm(t);

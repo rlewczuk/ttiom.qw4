@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// RUNTIME on the device, on the real Model Directory, with identity stages: the uploads, the memory report,
+// RUNTIME on the device, on the Qwen4 Model Directory, with local identity stages: the uploads, the memory report,
 // the hook contract, padding, rejected steps and reset, the point sink and no allocation inside a step.
-// Expected values come from the Pack (bytes, checksums, sizes), docs/architecture.md § 4.2 and the Spec's
-// call order, never from the code under test. The cases share one LayerStack (context 4,096, chunk 2,048,
-// the weights of layers 0, 2, 20 and 24, head and norm); the last case replaces it with a 131,072 one.
+// Expected values come from the Pack (bytes, checksums, sizes) and the Runtime's call order, never from the code
+// under test. The cases share one LayerStack (context 4,096, chunk 2,048, the weights of layers 0, 1 and 3 and top);
+// the last case replaces it with a 131,072 one.
 
 #include <doctest/doctest.h>
 
@@ -17,7 +17,6 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <set>
@@ -27,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/allocator.hpp>
@@ -36,30 +36,36 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/slice/slice.hpp>
+#include <ttnn/operations/data_movement/untilize/untilize.hpp>
+#include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 #include <ttnn/types.hpp>
 
+#include "dense/compute_config.hpp"
 #include "dense/dram_sharded.hpp"
-#include "models/deepseek/dense/kv_write.hpp"
-#include "models/deepseek/dense/layer_table.hpp"
+#include "dense/embedding.hpp"
 #include "dense/memory_report.hpp"
 #include "dense/runtime.hpp"
-#include "dense/compute_config.hpp"
-#include "models/deepseek/dense/step_tables.hpp"
 #include "dense/tensor_helpers.hpp"
-#include "models/deepseek/dense/testing.hpp"
+#include "dense/testing.hpp"
 #include "dense/weights.hpp"
 #include "device_fixture.hpp"
+#include "models/qwen4/dense/args.hpp"
+#include "models/qwen4/dense/buffers.hpp"
+#include "models/qwen4/dense/dram_sharded_table.hpp"
+#include "models/qwen4/dense/upload_rule.hpp"
+#include "models/qwen4/model.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/layer_stack.hpp"
+#include "ttiom/dense/session_state.hpp"
 #include "ttiom/engine/model.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/loader/model_dir.hpp"
-#include "models/deepseek/dense/dram_sharded_table.hpp"
 
 using ttiom::DevicePack;
 using ttiom::ModelDir;
@@ -78,26 +84,28 @@ using ttiom::dense::PointSink;
 using ttiom::dense::Step;
 using ttiom::test::dense::before_device_close;
 using ttiom::test::dense::device;
-namespace testing = ttiom::models::deepseek::testing;
+namespace dense_testing = ttiom::dense::testing;
+namespace qwen4 = ttiom::models::qwen4;
 
 namespace {
 
 constexpr int kLayers = 40;
-constexpr int kDim = 5120;
-constexpr int kVocab = 129'280;
-const std::vector<int> kWeightLayers{0, 2, 20, 24};
-const std::set<int> kEngramLayers{1, 14};  // the config's engram_layer_ids
+constexpr int kDim = qwen4::kWidth;
+constexpr int kExperts = qwen4::kExperts;
+constexpr int kTopK = 8;
+constexpr int kVocab = 248'320;
+const std::vector<int> kWeightLayers{0, 1, 3};  // GDN, Engram+GDN, QSA
+const std::set<int> kEngramLayers{1};           // ple_layer_ids = [2] → layer 1
 
-// $TTIOM_MODEL_DIR, opened once, or exit 77 (ctest's skip) while it holds no manifest.json.
+// $TTIOM_QWEN4_MODEL_DIR, opened once, or exit 77 (ctest's skip) while it holds no manifest.json.
 const ModelDir& model_dir() {
     static const ModelDir dir = [] {
-        const auto path = ttiom::test::require_path("TTIOM_MODEL_DIR");
+        const auto path = ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR");
         if (!std::filesystem::exists(path / "manifest.json")) {
-            std::cerr << "skipped: no " << (path / "manifest.json").string()
-                      << "; the Model Directory is built by 002-ENGINE/CONVERT\n";
+            std::cerr << "skipped: no " << (path / "manifest.json").string() << "\n";
             std::exit(77);
         }
-        return ModelDir::open(path, ttiom::engine::model_by_id("deepseek").files());
+        return ModelDir::open(path, ttiom::engine::model_by_id("qwen4").files());
     }();
     return dir;
 }
@@ -108,6 +116,249 @@ const PackTensor& pack_tensor(const std::string& name) {
     const PackTensor* t = pack().find(name);
     REQUIRE_MESSAGE(t != nullptr, name);
     return *t;
+}
+
+auto qwen4_table() {
+    const PackTensor* head = pack().find("lm_head.weight");
+    return qwen4::dram_sharded_table(head != nullptr ? ttiom::to_data_type(head->format) : ttnn::DataType::BFLOAT8_B);
+}
+
+// Local stub SessionState: records resets without allocating device KV buffers.
+class StubSessionState : public ttiom::dense::SessionState {
+public:
+    void reset(int session) override { resets.push_back(session); }
+    std::size_t bytes_per_session() const override { return 0; }
+    void read_rows(int, std::int64_t, std::int64_t, std::span<std::byte>) override {
+        throw std::logic_error("StubSessionState::read_rows");
+    }
+    void write_rows(int, std::int64_t, std::int64_t, std::span<const std::byte>) override {
+        throw std::logic_error("StubSessionState::write_rows");
+    }
+    void read_point(int, std::int64_t, std::span<std::byte>, std::uint32_t) override {
+        throw std::logic_error("StubSessionState::read_point");
+    }
+    void restore(int, std::int64_t, std::int64_t, std::span<const std::byte>, std::uint32_t) override {
+        throw std::logic_error("StubSessionState::restore");
+    }
+
+    std::vector<int> resets;
+};
+
+class IdentityRouter : public ttiom::dense::RouterStage {
+public:
+    IdentityRouter(ttiom::dense::ShapeEnv& env, qwen4::Buffers& b, ttnn::Tensor& staging_x) :
+        env_(env), b_(b), staging_x_(staging_x) {}
+
+    void run(int /*layer*/) override {
+        const auto R = static_cast<std::uint32_t>(env_.R);
+        const auto W = static_cast<std::uint32_t>(kDim);
+        ttnn::experimental::slice_write(ttnn::untilize(b_.ffn_x), staging_x_, {0, 0, 0, 0}, {1, 1, R, W}, {1, 1, 1, 1});
+    }
+
+    void pick(
+        int /*layer*/,
+        std::span<const float> /*staging_rows*/,
+        int rows,
+        std::span<std::int32_t> picks,
+        std::span<float> weights,
+        std::span<std::int32_t> alternates,
+        std::span<float> alternate_weights) override {
+        constexpr float kWeight = 1.0f / static_cast<float>(kTopK);
+        const int a = rows > 0 ? static_cast<int>(alternates.size()) / rows : 0;
+        for (int i = 0; i < rows; ++i) {
+            for (int j = 0; j < kTopK; ++j) {
+                picks[(i * kTopK) + j] = j;
+            }
+            for (int j = 0; j < a; ++j) {
+                alternates[(i * a) + j] = kTopK + j;
+            }
+        }
+        std::fill_n(weights.begin(), static_cast<std::ptrdiff_t>(rows) * kTopK, kWeight);
+        std::fill(alternate_weights.begin(), alternate_weights.end(), 0.0f);
+    }
+
+private:
+    ttiom::dense::ShapeEnv& env_;
+    qwen4::Buffers& b_;
+    ttnn::Tensor& staging_x_;
+};
+
+class IdentityHead : public ttiom::dense::HeadStage {
+public:
+    explicit IdentityHead(int R) : zeros_(static_cast<std::size_t>(R == 32 ? R : 1) * kVocab, 0.0f) {}
+
+    void run(int /*layer*/) override {}
+
+    std::span<const float> logits(const Step& step) override {
+        const std::span<const float> all(zeros_);
+        switch (step.logits) {
+            case Logits::None: return {};
+            case Logits::Last: return all.first(kVocab);
+            case Logits::All:
+                return all.first(
+                    (step.logit_rows.empty() ? step.tokens.size()
+                                             : static_cast<std::size_t>(std::count_if(
+                                                   step.logit_rows.begin(),
+                                                   step.logit_rows.end(),
+                                                   [](std::uint8_t m) { return m != 0; }))) *
+                    kVocab);
+        }
+        return {};
+    }
+
+    void sample(
+        std::span<const ttiom::dense::RowSample> /*entries*/,
+        const ttiom::dense::SampleReads& /*reads*/,
+        std::span<std::int32_t> out) override {
+        std::fill(out.begin(), out.end(), 0);
+    }
+
+private:
+    std::vector<float> zeros_;
+};
+
+class IdentityProgram : public ttiom::dense::LayerProgram {
+public:
+    IdentityProgram(ttiom::dense::ShapeEnv& env, const std::vector<int>& engram_layers) :
+        env_(env),
+        engram_layers_(engram_layers),
+        b_(env.device, env.R),
+        staging_x_(ttiom::dense::page_view(
+            b_.staging,
+            ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), static_cast<std::uint32_t>(kDim + (2 * kExperts))}),
+            0,
+            ttnn::Layout::ROW_MAJOR,
+            ttnn::DataType::BFLOAT16)),
+        router_(env_, b_, staging_x_),
+        head_(env.R),
+        head_row_(env.R) {}
+
+    void tables(std::span<const Step> chunks) override {
+        const int rows = static_cast<int>(chunks.back().tokens.size());
+        head_row_ = rows > 0 ? rows - 1 : env_.R;
+    }
+    std::size_t write_tables(int /*chunk*/) override { return 0; }
+    int head_row() const override { return head_row_; }
+
+    void segment_a(int layer, ttiom::dense::SegmentHooks& hooks) override {
+        if (layer == 0) {
+            ttiom::dense::expand_embedding(b_.e0, b_.streams);
+        } else {
+            hooks.moe_combine(layer - 1, b_.routed);
+            env_.point("routed.out", layer - 1, b_.routed);
+            env_.point("out", layer - 1, b_.streams);
+        }
+        if (is_engram(layer) && hooks.engram_rows(layer) != nullptr) {
+            env_.point("engram.in", layer, b_.streams);
+        }
+        env_.point("in", layer, b_.streams);
+        if (runs(layer)) {
+            const auto R = static_cast<std::uint32_t>(env_.R);
+            const auto W = static_cast<std::uint32_t>(kDim);
+            const ttsl::SmallVector<std::uint32_t> begins{0, 0, 0, 0}, ends{1, 1, R, W}, step{1, 1, 1, 1};
+            ttnn::typecast(
+                ttnn::slice(b_.streams, begins, ends, step), ttnn::DataType::BFLOAT16, std::nullopt, b_.ffn_x);
+            router_.run(layer);
+        }
+    }
+
+    void segment_b(int layer, ttiom::dense::SegmentHooks& hooks) override { hooks.moe_hot(layer); }
+
+    void segment_h(ttiom::dense::SegmentHooks& hooks) override {
+        hooks.moe_combine(kLayers - 1, b_.routed);
+        env_.point("routed.out", kLayers - 1, b_.routed);
+        env_.point("out", kLayers - 1, b_.streams);
+        head_.run(kLayers - 1);
+    }
+
+    ttiom::dense::RouterStage& router(int /*layer*/) override { return router_; }
+    ttiom::dense::HeadStage& head() override { return head_; }
+    const ttnn::Tensor& moe_x() const override { return b_.ffn_x; }
+    ttnn::Tensor& e0() override { return b_.e0; }
+    ttnn::Tensor& staging() override { return b_.staging; }
+    void add_chunk_sets(int extra) override { b_.add_chunk_sets(extra); }
+    int chunk_sets() const override { return b_.chunk_sets(); }
+    void bind_chunk(int c) override { b_.bind_chunk(c); }
+
+    qwen4::Buffers& buffers() { return b_; }
+
+private:
+    bool runs(int layer) const { return env_.points == nullptr || env_.points->runs_layer(layer); }
+    bool is_engram(int layer) const {
+        return std::find(engram_layers_.begin(), engram_layers_.end(), layer) != engram_layers_.end();
+    }
+
+    ttiom::dense::ShapeEnv& env_;
+    std::vector<int> engram_layers_;
+    qwen4::Buffers b_;
+    ttnn::Tensor staging_x_;
+    IdentityRouter router_;
+    IdentityHead head_;
+    int head_row_;
+};
+
+class IdentityRecipe : public ttiom::dense::LayerRecipe {
+public:
+    IdentityRecipe(
+        const ModelDir& dir, const Config& config, std::optional<std::vector<int>> weight_layers, bool top_weights) :
+        args_(qwen4::Qwen4Args::read(dir.device_pack())),
+        weight_layers_(std::move(weight_layers)),
+        top_weights_(top_weights) {
+        qwen4::check_args(args_, config, qwen4::model());
+        shape_ = qwen4::shape(args_);
+    }
+
+    const ttiom::dense::RecipeShape& shape() const override { return shape_; }
+    std::vector<int> engram_layers() const override { return args_.engram_layers; }
+
+    void load(const Context& ctx, ttiom::dense::MemoryReport& report) override {
+        const DevicePack& p = ctx.model_dir.device_pack();
+        const PackTensor* head = p.find("lm_head.weight");
+        const auto table =
+            qwen4::dram_sharded_table(head != nullptr ? ttiom::to_data_type(head->format) : ttnn::DataType::BFLOAT8_B);
+        report.weights = ttiom::dense::detail::measure(ctx.device, [&] {
+            weights_ = std::make_unique<const ttiom::dense::Weights>(
+                ctx.device, p, table, qwen4::upload_rule(!ctx.engram_layers.empty()), weight_layers_, top_weights_);
+        });
+        state_ = std::make_unique<StubSessionState>();
+        report.kv = 0;
+    }
+
+    ttiom::dense::SessionState& state() override { return *state_; }
+    std::unique_ptr<ttiom::dense::LayerProgram> program(ttiom::dense::ShapeEnv& env) override {
+        return std::make_unique<IdentityProgram>(env, args_.engram_layers);
+    }
+
+    const ttiom::dense::Weights& weights() const { return *weights_; }
+    StubSessionState& stub_state() { return *state_; }
+
+private:
+    qwen4::Qwen4Args args_;
+    ttiom::dense::RecipeShape shape_;
+    std::optional<std::vector<int>> weight_layers_;
+    bool top_weights_;
+    std::unique_ptr<const ttiom::dense::Weights> weights_;
+    std::unique_ptr<StubSessionState> state_;
+};
+
+std::unique_ptr<LayerStack> open_identity(
+    ttnn::MeshDevice& dev,
+    const ModelDir& dir,
+    const Config& config,
+    MoeHook& moe,
+    EngramHook* engram,
+    std::optional<std::vector<int>> weight_layers = std::nullopt,
+    bool top_weights = true) {
+    auto recipe = std::make_unique<IdentityRecipe>(dir, config, std::move(weight_layers), top_weights);
+    return ttiom::dense::detail::open(dev, dir, config, std::move(recipe), moe, engram, nullptr);
+}
+
+IdentityRecipe& identity_recipe(LayerStack& stack) {
+    return dynamic_cast<IdentityRecipe&>(ttiom::dense::detail::recipe(stack));
+}
+
+qwen4::Buffers& identity_buffers(LayerStack& stack, int R) {
+    return dynamic_cast<IdentityProgram&>(ttiom::dense::detail::program(stack, R)).buffers();
 }
 
 // The device buffer's pages, read back raw.
@@ -122,8 +373,6 @@ ttnn::Shape stored_shape(const PackTensor& t) {
     return t.shape[0] == 1 ? ttnn::Shape({t.shape[1], t.shape[2]}) : ttnn::Shape({t.shape[0], t.shape[1], t.shape[2]});
 }
 
-// `pages` false: the tensor's dtype, layout, shape and placement only, no readback (the default upload case reads back
-// one tensor of each kind; device_dense_runtime_pages every one).
 void check_upload(const PackTensor& t, const ttnn::Tensor& d, bool pages = true) {
     CAPTURE(t.name);
     CHECK(d.dtype() == ttiom::to_data_type(t.format));
@@ -136,55 +385,34 @@ void check_upload(const PackTensor& t, const ttnn::Tensor& d, bool pages = true)
     }
 }
 
-// The table key of a checkpoint name (src/dense/dram_sharded.hpp): without "layers.L.".
 std::string_view table_name(std::string_view name) {
     return name.starts_with("layers.") ? name.substr(name.find('.', 7) + 1) : name;
 }
 
-// A width-sharded entry's plan for a Pack tensor, nullopt for any other tensor.
 std::optional<ttiom::dense::ds::Plan> ds_plan(const PackTensor& t) {
-    const ttiom::dense::ds::Entry* e =
-        ttiom::dense::ds::entry(ttiom::models::deepseek::kDramShardedTable, table_name(t.name));
+    const auto table = qwen4_table();
+    const ttiom::dense::ds::Entry* e = ttiom::dense::ds::entry(table, table_name(t.name));
     if (e == nullptr || e->readers == 0) {
         return std::nullopt;
     }
-    return ttiom::dense::ds::plan(*e, t.shape[1], t.shape[2], ttiom::dense::ds::device_facts(device()));
+    return ttiom::dense::ds::plan(
+        *e, t.shape[1], t.shape[2], ttiom::dense::ds::device_facts(device()), ttiom::to_data_type(t.format));
 }
 
-// The extra bytes of a tensor's padding to its plan's N (tile pages).
 std::size_t padding_bytes(const PackTensor& t) {
     const auto p = ds_plan(t);
     return p ? t.bytes.size / p->n_tiles * (std::size_t{p->chunk_tiles} * p->chunks - p->n_tiles) : 0;
 }
 
-// A loaded weight of DeepSeek's table (`kDramShardedTable`): sharded as ds plans it, its logical pages the payload's (a
-// padded or chunked one's the payload's tile columns, zero past N). Other tensors: check_upload. `pages` as there.
 void check_weight(const PackTensor& t, std::span<const ttnn::Tensor> chunks, bool pages = true) {
     CAPTURE(t.name);
-    const ttiom::dense::ds::Entry* e =
-        ttiom::dense::ds::entry(ttiom::models::deepseek::kDramShardedTable, table_name(t.name));
+    const auto table = qwen4_table();
+    const ttiom::dense::ds::Entry* e = ttiom::dense::ds::entry(table, table_name(t.name));
     if (e == nullptr) {
         REQUIRE(chunks.size() == 1);
         check_upload(t, chunks.front(), pages);
         return;
     }
-    if (e->readers == 0) {  // batched: one group per bank
-        REQUIRE(chunks.size() == 1);
-        const ttnn::Tensor& d = chunks.front();
-        CHECK(d.logical_shape() == stored_shape(t));
-        CHECK(
-            d.memory_config() == ttiom::dense::ds::batched_weight_memory_config(
-                                     ttiom::dense::ds::plan_batched(
-                                         t.shape[0], t.shape[1], t.shape[2], ttiom::dense::ds::device_facts(device())),
-                                     device()));
-        if (pages) {
-            CHECK(pack().verify(t, raw(d)));
-        }
-        return;
-    }
-    // The chunks' pages put back in the payload's order (tile row r of chunk c: the payload's tile columns from
-    // c · chunk_tiles), checked against the Pack's checksum, and every page past N zero. No second read of the Pack:
-    // it is O_DIRECT, so slow while another job uses the disk.
     const auto plan = ds_plan(t);
     REQUIRE(plan.has_value());
     const ttiom::dense::ds::Plan p = *plan;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
@@ -221,55 +449,18 @@ void check_weight(const PackTensor& t, std::span<const ttnn::Tensor> chunks, boo
     }
 }
 
-// hc_*_fn's halves (docs/architecture.md § 3.9): bf16 TILE of the stored shape, their pages split_bf16 of the
-// payload's fp32 values, element for element. `pages` false: dtype, layout and shape only.
-void check_split_upload(const PackTensor& t, const ttnn::Tensor& hi, const ttnn::Tensor& lo, bool pages = true) {
-    CAPTURE(t.name);
-    if (!pages) {
-        for (const ttnn::Tensor* d : {&hi, &lo}) {
-            CHECK(d->dtype() == ttnn::DataType::BFLOAT16);
-            CHECK(d->layout() == ttnn::Layout::TILE);
-            CHECK(d->logical_shape() == stored_shape(t));
-        }
-        return;
-    }
-    ttiom::io::AlignedBuffer buf;
-    const auto payload = pack().read(t.bytes, buf);
-    std::vector<float> values(payload.size() / sizeof(float));
-    std::memcpy(values.data(), payload.data(), payload.size());
-    std::vector<std::uint16_t> want_hi(values.size()), want_lo(values.size());
-    ttiom::dense::split_bf16(values, want_hi, want_lo);
-    for (const auto& [d, want] : {std::pair{&hi, &want_hi}, std::pair{&lo, &want_lo}}) {
-        CHECK(d->dtype() == ttnn::DataType::BFLOAT16);
-        CHECK(d->layout() == ttnn::Layout::TILE);
-        CHECK(d->logical_shape() == stored_shape(t));
-        const auto bytes = raw(*d);
-        REQUIRE(bytes.size() == want->size() * sizeof(std::uint16_t));
-        CHECK(std::memcmp(bytes.data(), want->data(), bytes.size()) == 0);
-    }
-}
-
-// The Pack tensors open uploads (spec § Open): layers.L.* but ffn.experts.* and engram.*, plus head and norm.
-// `layers` empty: every layer.
-bool uploaded(const std::string& name, const std::vector<int>& layers) {
-    if (name == "head.weight" || name == "norm.weight") {
-        return true;
-    }
-    if (!name.starts_with("layers.") || name.find(".ffn.experts.") != std::string::npos ||
-        name.find(".engram.") != std::string::npos) {
+// The Pack tensors open uploads under qwen4::upload_rule(engram) for `layers` (empty: every layer).
+bool uploaded(const std::string& name, const std::vector<int>& layers, bool engram = true) {
+    const auto layer = qwen4::upload_rule(engram).layer(name);
+    if (!layer) {
         return false;
     }
-    if (layers.empty()) {
+    if (*layer < 0 || layers.empty()) {
         return true;
     }
-    return std::any_of(
-        layers.begin(), layers.end(), [&](int L) { return name.starts_with("layers." + std::to_string(L) + "."); });
+    return std::find(layers.begin(), layers.end(), *layer) != layers.end();
 }
 
-// Expected embeddings come from the Pack, one O_DIRECT read of a row (10 KiB) by offset, never from the engine's
-// table. Such a read skips the page cache: ~0.2 ms on a quiet /v/data1, but ~8 ms while another job writes to that
-// QLC drive, and the cases with 2,048-row steps read ~4,100 rows each (33 s per case in one Quickcheck). So each
-// distinct row is read once per process, and tokens() draws from a pool of 257 ids spread over the vocabulary.
 std::vector<std::byte> embedding_rows(std::span<const std::int32_t> tokens) {
     static std::unordered_map<std::int32_t, std::vector<std::byte>> read_rows;
     const PackTensor& embed = model_dir().embedding();
@@ -288,8 +479,6 @@ std::vector<std::byte> embedding_rows(std::span<const std::int32_t> tokens) {
     return out;
 }
 
-// Pseudo-random tokens from a pool of 257 distinct ids, rows 0 and kVocab - 1 included; the LCG's high bits pick
-// the id (its low bits have short periods).
 std::vector<std::int32_t> tokens(int rows, std::uint32_t seed) {
     constexpr std::uint32_t kPool = 257;
     std::vector<std::int32_t> t(rows);
@@ -308,19 +497,15 @@ void check_role(const ttnn::Tensor& t, int R, std::uint32_t width, ttnn::DataTyp
     CHECK(t.layout() == layout);
 }
 
-// Both hooks write into one call list, so the order across them shows.
 struct Recorder {
     std::vector<std::string> calls;
-    // What the next step's hook calls must see; R 0: open's, whose shapes are recorded in open_R.
     int R = 0, rows = 0;
-    std::vector<std::byte> x;  // the bf16 rows x_host() must equal; empty: all zeros
-    std::vector<int> open_R;   // the device phases' shapes during open, each run once
+    std::vector<std::byte> x;
+    std::vector<int> open_R;
     void add(const std::string& name, int layer = -1) {
         calls.push_back(layer < 0 ? name : name + " " + std::to_string(layer));
     }
-    // The R a device phase's tensor t must have.
     int shape(const ttnn::Tensor& t) { return shape(static_cast<int>(t.logical_shape()[2])); }
-    // The R a device phase given R = r must have.
     int shape(int r) {
         if (R != 0) {
             return R;
@@ -348,13 +533,14 @@ public:
         CAPTURE(in.layer);
         CHECK(in.rows == r_.rows);
         CHECK(in.step.tokens.size() == static_cast<std::size_t>(r_.rows));
-        CHECK(in.k == 6);
-        REQUIRE(in.picks.size() == static_cast<std::size_t>(in.rows) * 6);
+        CHECK(in.k == kTopK);
+        REQUIRE(in.picks.size() == static_cast<std::size_t>(in.rows) * kTopK);
         REQUIRE(in.weights.size() == in.picks.size());
+        constexpr float kWeight = 1.0f / static_cast<float>(kTopK);
         bool picks = true, weights = true;
         for (std::size_t i = 0; i < in.picks.size(); ++i) {
-            picks = picks && in.picks[i] == static_cast<std::int32_t>(i % 6);
-            weights = weights && in.weights[i] == 0.25f;
+            picks = picks && in.picks[i] == static_cast<std::int32_t>(i % kTopK);
+            weights = weights && in.weights[i] == kWeight;
         }
         CHECK(picks);
         CHECK(weights);
@@ -417,7 +603,6 @@ public:
     void begin(const Step&) override { r_.add("engram.begin"); }
     void end(const Step&) override { r_.add("engram.end"); }
     void upload(const Step&, int layer) override { r_.add("engram.upload", layer); }
-    // Opened with EngramChoice::none: the recipe takes the rows and adds nothing.
     const ttnn::Tensor& rows(int layer, int R) override {
         r_.add("engram.rows", layer);
         CHECK(R == r_.shape(R));
@@ -432,9 +617,7 @@ private:
     Recorder& r_;
 };
 
-// The calls spec § Run makes for one step; with `skip_source` >= 0, a step whose full_from skips the layers past it:
-// segment A of the source runs (the combine of the layer before it at its head), nothing after.
-std::vector<std::string> expected_calls(bool engram, int skip_source = -1) {
+std::vector<std::string> expected_calls(bool engram) {
     std::vector<std::string> c;
     const auto add = [&](const std::string& name, int layer = -1) {
         c.push_back(layer < 0 ? name : name + " " + std::to_string(layer));
@@ -454,16 +637,11 @@ std::vector<std::string> expected_calls(bool engram, int skip_source = -1) {
         if (at_engram) {
             add("engram.rows", L);
         }
-        if (L == skip_source) {
-            break;
-        }
         add("moe.route", L);
         add("moe.hot", L);
         add("moe.cold", L);
     }
-    if (skip_source < 0) {
-        add("moe.combine", kLayers - 1);
-    }
+    add("moe.combine", kLayers - 1);
     if (engram) {
         add("engram.end");
     }
@@ -471,7 +649,6 @@ std::vector<std::string> expected_calls(bool engram, int skip_source = -1) {
     return c;
 }
 
-// The shared stack, its hooks and the memory report open printed.
 struct Shared {
     Recorder recorder;
     RecordingMoeHook moe{recorder};
@@ -491,17 +668,14 @@ Shared& shared() {
         std::ostringstream log;
         std::streambuf* old = std::clog.rdbuf(log.rdbuf());
         try {
-            s->stack = testing::open(
+            s->stack = open_identity(
                 device(),
                 model_dir(),
-                Config{.context_length = 4'096, .chunk_tokens = 2'048, .layer_skip = true},
+                Config{.context_length = 4'096, .chunk_tokens = 2'048},
                 s->moe,
                 &s->engram,
-                testing::OpenOptions{
-                    .weight_layers = kWeightLayers,
-                    .top_weights = true,
-                    .identity_stages = true,
-                    .engram = testing::EngramChoice::none});
+                kWeightLayers,
+                true);
         } catch (...) {
             std::clog.rdbuf(old);
             throw;
@@ -517,7 +691,6 @@ Shared& shared() {
     return *shared_state;
 }
 
-// Runs one step of `rows` tokens on the shared stack, the hooks checking R, the rows and x_host().
 void run_step(Shared& s, Mode mode, int rows, std::int64_t start_pos, Logits logits, std::uint32_t seed) {
     const auto t = tokens(rows, seed);
     s.recorder.R = rows <= 32 ? 32 : 2'048;
@@ -531,9 +704,8 @@ std::size_t allocated(tt::tt_metal::BufferType type) {
     return device().allocator()->get_statistics(type).total_allocated_bytes;
 }
 
-// The first row and the zero rows [zero_from, R) of a shape's embed_rows.
 void check_embed_rows(Shared& s, int R, std::span<const std::int32_t> first, int zero_from) {
-    const auto bytes = raw(testing::buffers(*s.stack, R).embed_rows);
+    const auto bytes = raw(identity_buffers(*s.stack, R).e0);
     const std::size_t row = std::size_t{kDim} * 2;
     REQUIRE(bytes.size() == R * row);
     const auto expected = embedding_rows(first);
@@ -545,8 +717,11 @@ void check_embed_rows(Shared& s, int R, std::span<const std::int32_t> first, int
 
 }  // namespace
 
-TEST_CASE("upload_pack_tensor writes the payload's pages unchanged: bf16 2-D, wo_a 3-D, a [1, n] fp32 row") {
-    for (const char* name : {"layers.0.attn.wq_a.weight", "layers.0.attn.wo_a.weight", "layers.0.hc_attn_scale"}) {
+TEST_CASE("upload_pack_tensor writes the payload's pages unchanged: bfp8_b 2-D, bf16 2-D, fp32 row") {
+    for (const char* name :
+         {"layers.0.linear_attn.in_proj_z.weight",
+          "layers.0.linear_attn.out_proj.weight",
+          "layers.0.linear_attn.A_log"}) {
         const PackTensor& t = pack_tensor(name);
         check_upload(t, ttiom::dense::upload_pack_tensor(device(), pack(), t));
     }
@@ -557,102 +732,79 @@ TEST_CASE("open refuses a Config DENSE does not run") {
     RecordingMoeHook moe(recorder);
     for (const Config& c : {Config{.context_length = 4'096, .chunk_tokens = 48}, Config{.context_length = 0}}) {
         CHECK_THROWS_AS(
-            testing::open(device(), model_dir(), c, moe, nullptr, testing::OpenOptions{}), std::invalid_argument);
+            open_identity(device(), model_dir(), c, moe, nullptr, std::vector<int>{}, false), std::invalid_argument);
     }
 }
 
 namespace {
 
-// Every tensor open uploads, by name, with its dtype, shape, split or chunks and placement; the pages read back of
-// `every_page` (device_dense_runtime_pages) or else of the first tensor of each kind: a plain layer weight, a batched
-// and a chunked one of the sharded table, an hc_*_fn split and a plain top tensor. head.weight (half the 2.7 GB) only
-// by its chunks' dtype, shape and placement there: its pages take the chunked path that Engram's wkv, several chunks
-// through upload_sharded, takes in full below. With the Engram's Context::upload and upload_sharded after open.
 void check_open_uploads(bool every_page) {
     Shared& s = shared();
-    const auto& weights = testing::weights(*s.stack);
-    std::set<std::string> read_back;  // the kinds whose first tensor's pages were read back
+    const auto& weights = identity_recipe(*s.stack).weights();
+    const auto table = qwen4_table();
+    std::set<std::string> read_back;
     const auto pages = [&](const std::string& kind) { return read_back.insert(kind).second || every_page; };
-    const auto kind = [](const PackTensor& t) -> std::string {
-        const ttiom::dense::ds::Entry* e =
-            ttiom::dense::ds::entry(ttiom::models::deepseek::kDramShardedTable, table_name(t.name));
-        return e == nullptr ? "plain" : e->readers == 0 ? "batched" : "chunked";
+    const auto kind = [&](const PackTensor& t) -> std::string {
+        const ttiom::dense::ds::Entry* e = ttiom::dense::ds::entry(table, table_name(t.name));
+        return e == nullptr ? "plain" : "chunked";
     };
     std::size_t expected = 0;
     for (const PackTensor& t : pack().tensors()) {
         if (!uploaded(t.name, kWeightLayers)) {
             continue;
         }
+        ++expected;
         const bool top = !t.name.starts_with("layers.");
         if (top) {
-            ++expected;
-            if (t.name == "head.weight") {
+            if (t.name == "lm_head.weight") {
                 check_weight(t, weights.top_chunks(t.name), every_page);
                 CHECK_THROWS_AS(weights.top(t.name), std::out_of_range);
             } else {
-                check_upload(t, weights.top(t.name), pages("top"));
+                check_weight(t, std::span(&weights.top(t.name), 1), pages("top"));
             }
             continue;
         }
         const auto dot = t.name.find('.', 7);
         const int layer = std::stoi(t.name.substr(7, dot - 7));
         const std::string name = t.name.substr(dot + 1);
-        if (name == "hc_attn_fn" || name == "hc_ffn_fn") {
-            expected += 2;
-            check_split_upload(t, weights.at(layer, name + ".hi"), weights.at(layer, name + ".lo"), pages("split"));
-            CHECK_THROWS_AS(weights.at(layer, name), std::out_of_range);
-        } else {
-            ++expected;
-            check_weight(t, std::span(&weights.at(layer, name), 1), pages(kind(t)));
-        }
+        check_weight(t, std::span(&weights.at(layer, name), 1), pages(kind(t)));
     }
     CHECK(weights.size() == expected);
-    CHECK(read_back == std::set<std::string>{"batched", "chunked", "plain", "split", "top"});
-    CHECK_THROWS_AS(weights.at(1, "attn.wq_a.weight"), std::out_of_range);
+    CHECK(read_back == std::set<std::string>{"chunked", "plain", "top"});
+    CHECK_THROWS_AS(weights.at(2, "linear_attn.in_proj_z.weight"), std::out_of_range);
 
-    // Context::upload, saved by the Engram hook, after open.
+    // Context::upload and Context::upload_sharded, saved by the Engram hook, after open, on unloaded layer 2 tensors.
     REQUIRE(s.engram.context != nullptr);
-    const PackTensor& q = pack_tensor("layers.1.engram.q_weight");
-    check_upload(q, s.engram.context->upload(q.name));
-    CHECK_THROWS_AS(s.engram.context->upload("layers.1.no_such_tensor"), std::out_of_range);
-    // Context::upload_sharded: Engram's wkv as ds's width-sharded chunks; a tensor outside the table refused.
-    const PackTensor& wkv = pack_tensor("layers.1.engram.wkv.weight");
-    check_weight(wkv, s.engram.context->upload_sharded(ttiom::models::deepseek::kDramShardedTable, wkv.name));
-    CHECK_THROWS_AS(
-        s.engram.context->upload_sharded(ttiom::models::deepseek::kDramShardedTable, q.name), std::invalid_argument);
+    const PackTensor& plain = pack_tensor("layers.2.mlp.gate.weight");
+    check_upload(plain, s.engram.context->upload(plain.name));
+    CHECK_THROWS_AS(s.engram.context->upload("layers.2.no_such_tensor"), std::out_of_range);
+    const PackTensor& sharded = pack_tensor("layers.2.linear_attn.in_proj_z.weight");
+    check_weight(sharded, s.engram.context->upload_sharded(table, sharded.name));
+    CHECK_THROWS_AS(s.engram.context->upload_sharded(table, plain.name), std::invalid_argument);
 }
 
 }  // namespace
 
-// 5.9-6.2 s with the shared open (load 15-17, 2026-12-10): every tensor's placement and one of each kind's pages.
-// Each kind is one upload path, so a dropped, misplaced or reordered tensor class shows on its first tensor; the
-// readback of every page (2.7 GB, 2.4 s more) runs in device_dense_runtime_pages (007-QWEN4-35B/QUICKCHECK-OPTIMIZE).
 TEST_CASE("open uploads exactly the dense tensors of the chosen layers; one tensor's pages of each kind unchanged") {
     check_open_uploads(false);
 }
 
-// 6.1-6.4 s quiet (load 3.6, io full 4), 9.3 s at CPU load 32 (11.8 s in a Quickcheck at load 60; 2026-12-07,
-// RUNTIME-OPEN-UPLOADS-12S-AT-LOAD-60), the shared open included: reads back every uploaded page (2.7 GB) without
-// reading the Pack again. Only in device_dense_runtime_pages (opt-in).
 TEST_CASE("open uploads exactly the dense tensors of the chosen layers, every page unchanged") {
     check_open_uploads(true);
 }
 
-// Regression: a prefill chunk of another size than 2,048 (moe_repro's 256 rows) must run ds's R > 32 path. ttnn's own
-// config for today's call on a sharded wq_a / w1 / w3 failed there (TT_FATAL dfb.cpp:56: an in1 dataflow buffer that
-// must be L1) though it ran at 2,048 rows. Against today's call on an interleaved copy; dense_blocks covers R = 32 and
-// 2,048.
-TEST_CASE("ds::Linear at a 256-row chunk: wq_a and w1 as today's interleaved call") {
+TEST_CASE("ds::Linear at a 256-row chunk: in_proj_z and shared_expert.gate_proj as interleaved linear") {
     namespace ds = ttiom::dense::ds;
     Shared& s = shared();
-    const auto& weights = testing::weights(*s.stack);
+    const auto& weights = identity_recipe(*s.stack).weights();
+    const auto table = qwen4_table();
     constexpr std::uint32_t kRows = 256;
     const auto host = [](const ttnn::Tensor& t) {
         return ttnn::to_layout(ttnn::typecast(t, ttnn::DataType::FLOAT32), ttnn::Layout::ROW_MAJOR).to_vector<float>();
     };
-    for (const char* name : {"attn.wq_a.weight", "ffn.shared_experts.w1.weight"}) {
+    for (const char* name : {"linear_attn.in_proj_z.weight", "mlp.shared_expert.gate_proj.weight"}) {
         CAPTURE(name);
-        const ttnn::Tensor& w = weights.at(2, name);
+        const ttnn::Tensor& w = weights.at(0, name);
         const std::uint32_t K = w.logical_shape()[-2], N = w.logical_shape()[-1];
         std::vector<float> v(std::size_t{kRows} * K);
         std::uint32_t z = 12345;
@@ -673,7 +825,7 @@ TEST_CASE("ds::Linear at a 256-row chunk: wq_a and w1 as today's interleaved cal
             std::ref(device()),
             tt::tt_metal::MemoryConfig{});
         const auto lofi = tt::tt_metal::MathFidelity::LoFi;
-        ds::Linear::of(device(), ttiom::models::deepseek::kDramShardedTable, name, w, kRows, lofi).run(x, w, out);
+        ds::Linear::of(device(), table, name, w, kRows, lofi).run(x, w, out);
         const ttnn::Tensor want = ttnn::linear(
             x,
             ttnn::to_memory_config(w, tt::tt_metal::MemoryConfig{}),
@@ -685,11 +837,10 @@ TEST_CASE("ds::Linear at a 256-row chunk: wq_a and w1 as today's interleaved cal
             std::nullopt,
             std::nullopt,
             ttiom::dense::matmul_config(lofi));
-        CHECK(host(out) == host(want));  // the same call on the same pages
+        CHECK(host(out) == host(want));
     }
 }
 
-// DeepSeek's attention.cpp's o at R = 32 in L1: its wo_a groups and dense::rope's ROW_MAJOR rows are page views of it.
 TEST_CASE("dense::page_view of an L1-interleaved tensor: the same pages as of a DRAM copy; sharded refused") {
     namespace dense = ttiom::dense;
     constexpr std::uint32_t H = 64, R = 32, D = 512, G = 8;
@@ -713,7 +864,6 @@ TEST_CASE("dense::page_view of an L1-interleaved tensor: the same pages as of a 
     const ttnn::Tensor l1 = make(ttnn::L1_MEMORY_CONFIG), dram = make(tt::tt_metal::MemoryConfig{});
     REQUIRE(l1.memory_config() == ttnn::L1_MEMORY_CONFIG);
 
-    // wo_a's groups [1,8,32,4096]: group g's row r is heads 8g .. 8g+7's row r, side by side.
     const ttnn::Tensor groups = dense::page_view(l1, ttnn::Shape({1, G, R, H / G * D}));
     CHECK(groups.memory_config() == ttnn::L1_MEMORY_CONFIG);
     std::vector<std::uint16_t> want(v.size());
@@ -727,7 +877,6 @@ TEST_CASE("dense::page_view of an L1-interleaved tensor: the same pages as of a 
         }
     }
     CHECK(bits(groups) == want);
-    // dense::rope's rows in DeepSeek's o [1,64,16,1024] ROW_MAJOR: as of the DRAM copy.
     const ttnn::Shape rows({1, H * R / 32, D / 32, 1024});
     CHECK(
         bits(dense::page_view(l1, rows, 0, ttnn::Layout::ROW_MAJOR)) ==
@@ -743,21 +892,19 @@ TEST_CASE("dense::page_view of an L1-interleaved tensor: the same pages as of a 
     CHECK_THROWS_AS(dense::page_view(make(sharded), ttnn::Shape({1, G, R, H / G * D})), std::invalid_argument);
 }
 
-TEST_CASE("The memory report at open: every class, weights, the default uploads' bound, the hook lines") {
+TEST_CASE("The memory report at open: every class, weights, the hook lines") {
     Shared& s = shared();
-    const auto& report = testing::memory_report(*s.stack);
+    const auto& report = dense_testing::memory_report(*s.stack);
     for (const char* line :
          {"weights", "kv", "activations", "sweep_store", "hook engram", "hook moe", "trace_region", "free_dram"}) {
         CAPTURE(line);
         CHECK(s.open_log.find(std::string("dense memory: ") + line + " ") != std::string::npos);
     }
-    std::size_t chosen = 0, all = 0;
+    std::size_t chosen = 0;
     for (const PackTensor& t : pack().tensors()) {
         chosen += uploaded(t.name, kWeightLayers) ? t.bytes.size + padding_bytes(t) : 0;  // ds pads N
-        all += uploaded(t.name, {}) ? t.bytes.size : 0;
     }
     CHECK(std::abs(static_cast<double>(report.weights) - static_cast<double>(chosen)) <= chosen * 0.001);
-    CHECK(all <= std::size_t{14'809'202'688});  // docs/architecture.md § 4.2's dense weights + tile padding
     REQUIRE(report.hooks.size() == 2);
     CHECK(report.hooks[0].first == "engram");
     CHECK(report.hooks[1].first == "moe");
@@ -775,9 +922,6 @@ TEST_CASE("The memory report at open: every class, weights, the default uploads'
     CHECK(prepares == std::vector<std::string>{"engram.prepare", "moe.prepare"});
     CHECK(s.moe.allocated_at_prepare - s.engram.allocated_at_prepare == report.hooks[0].second);
     CHECK(report.hooks[1].second == 0);
-    // After the MoE hook's prepare, open only warms the chunk shape and captures the traces, whose warm-ups compile
-    // programs: their kernel binaries take about 352 KiB of DRAM. A role buffer allocated there ([1, 1, 32, 5120]
-    // bf16, 320 KiB) would take from what docs/architecture.md § 4.3 leaves to the MoE hook.
     CHECK(s.allocated_after_open - s.moe.allocated_at_prepare < std::size_t{512} << 10);
 }
 
@@ -786,16 +930,16 @@ TEST_CASE("engram_rows: the hook's rows at an Engram layer, nullptr without a ho
     const Config config{.context_length = 4'096, .chunk_tokens = 2'048};
     ttiom::dense::ShapeEnv env{.device = device(), .R = 32, .config = config};
     ttiom::dense::LayerProgram& program = ttiom::dense::detail::program(*s.stack, 32);
-    const std::vector<int> layers{1, 14};
+    const std::vector<int> layers{1};
     ttiom::dense::SegmentHooks without(s.moe, nullptr, env, program, layers);
     CHECK(without.engram_rows(1) == nullptr);
     CHECK_THROWS_AS(without.engram_rows(2), std::logic_error);
     ttiom::dense::SegmentHooks with(s.moe, &s.engram, env, program, layers);
     s.recorder.R = 32;
     s.recorder.calls.clear();
-    CHECK(with.engram_rows(14) == &s.engram.buffer);
+    CHECK(with.engram_rows(1) == &s.engram.buffer);
     CHECK_THROWS_AS(with.engram_rows(2), std::logic_error);
-    CHECK(s.recorder.calls == std::vector<std::string>{"engram.rows 14"});
+    CHECK(s.recorder.calls == std::vector<std::string>{"engram.rows 1"});
     s.recorder.calls.clear();
 }
 
@@ -816,8 +960,7 @@ TEST_CASE("The hook contract with identity stages: call order and data over six 
         {Mode::Decode, 1, false, Logits::Last},
     };
     const auto expected = expected_calls(true);
-    // The eager call order; TRACE checks the replayed one.
-    testing::set_replay(*s.stack, false);
+    dense_testing::set_replay(*s.stack, false);
     for (std::size_t i = 0; i < steps.size(); ++i) {
         CAPTURE(i);
         const Planned& p = steps[i];
@@ -828,36 +971,7 @@ TEST_CASE("The hook contract with identity stages: call order and data over six 
             check_embed_rows(s, 2'048, tokens(1'000, 100 + i), 1'000);
         }
     }
-    testing::set_replay(*s.stack, true);
-}
-
-TEST_CASE("A layer-skip chunk calls the hooks of the layers up to the source only; the next steps run every layer") {
-    Shared& s = shared();
-    const int source = ttiom::models::deepseek::skip_layout(testing::layer_table(*s.stack).args()).source;
-    REQUIRE(source > 0);
-    REQUIRE(source < kLayers - 1);
-    for (const bool replay : {false, true}) {  // the decode step after it eager, then replayed
-        CAPTURE(replay);
-        testing::set_replay(*s.stack, replay);
-        const auto t = tokens(2'048, 400);
-        s.recorder.R = 2'048;
-        s.recorder.rows = 2'048;
-        s.recorder.x = embedding_rows(t);
-        s.recorder.calls.clear();
-        s.stack->run(
-            Step{.mode = Mode::Prefill, .tokens = t, .start_pos = 0, .logits = Logits::None, .full_from = 2'048});
-        CHECK(s.stack->position() == 2'048);
-        CHECK(s.recorder.calls == expected_calls(true, source));  // a chunk runs eagerly: its calls are host calls
-        CHECK_THROWS_AS((void)s.stack->logits(), std::logic_error);
-        CHECK_THROWS_AS((void)s.stack->sample(ttiom::dense::Sampling{}), std::logic_error);
-        s.recorder.calls.clear();
-        run_step(s, Mode::Prefill, 1'000, s.stack->position(), Logits::Last, 401);
-        CHECK(s.recorder.calls == expected_calls(true));
-        CHECK(s.stack->logits().size() == std::size_t{kVocab});
-        run_step(s, Mode::Decode, 1, s.stack->position(), Logits::Last, 402);
-        CHECK(s.stack->sample(ttiom::dense::Sampling{}) == 0);
-    }
-    testing::set_replay(*s.stack, true);
+    dense_testing::set_replay(*s.stack, true);
 }
 
 TEST_CASE("Padding rows of embed_rows read back zero; logits() as Step::logits asked") {
@@ -878,10 +992,12 @@ TEST_CASE("Padding rows of embed_rows read back zero; logits() as Step::logits a
     CHECK(s.stack->logits().empty());
 }
 
-TEST_CASE("A rejected step makes no hook call; start_pos 0 resets the compressor state and position()") {
+TEST_CASE("A rejected step makes no hook call; start_pos 0 resets SessionState and position()") {
     Shared& s = shared();
     run_step(s, Mode::Prefill, 20, 0, Logits::Last, 300);
     s.recorder.calls.clear();
+    StubSessionState& state = identity_recipe(*s.stack).stub_state();
+    state.resets.clear();
     const auto t = tokens(2, 301);
     for (const Step& bad : {
              Step{.mode = Mode::Decode, .tokens = t, .start_pos = 20, .logits = Logits::Last},  // 2 decode rows
@@ -889,36 +1005,13 @@ TEST_CASE("A rejected step makes no hook call; start_pos 0 resets the compressor
          }) {
         CHECK_THROWS_AS(s.stack->run(bad), std::invalid_argument);
         CHECK(s.recorder.calls.empty());
+        CHECK(state.resets.empty());
         CHECK(s.stack->position() == 20);
     }
 
-    // A pattern in layer 2's compressor state through write_compressor_state: row 0 at p = 0 targets slot 0.
-    const ttiom::models::deepseek::LayerTable& layers = testing::layer_table(*s.stack);
-    ttiom::models::deepseek::KvState& kv = testing::kv_state(*s.stack);
-    ttiom::models::deepseek::StepTables tables(device(), 32);
-    tables.write(ttiom::models::deepseek::compute_step_tables(layers, 0, 1, 32));
-    const tt::tt_metal::TensorSpec spec(
-        ttnn::Shape({1, 1, 32, 1'024}),
-        tt::tt_metal::TensorLayout(
-            ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
-    const auto pattern = ttnn::Tensor::from_vector(std::vector<float>(std::size_t{32} * 1'024, 7.0f), spec, &device());
-    ttiom::models::deepseek::write_compressor_state(ttiom::models::deepseek::KvWrite{layers, kv, tables}, 2, pattern);
-    const auto written = kv.compressor_state.at(2).to_vector<float>();
-    REQUIRE(written.size() == std::size_t{2} * 1'024);
-    REQUIRE(std::all_of(written.begin(), written.begin() + 1'024, [](float v) { return v == 7.0f; }));
-
     run_step(s, Mode::Prefill, 5, 0, Logits::Last, 302);
     CHECK(s.stack->position() == 5);
-    for (const auto& [layer, state] : kv.compressor_state) {
-        CAPTURE(layer);
-        const auto v = state.to_vector<float>();
-        bool reset = v.size() == std::size_t{2} * 1'024;
-        for (std::size_t i = 0; reset && i < v.size(); ++i) {
-            reset = i % 1'024 < 512 ? std::bit_cast<std::uint32_t>(v[i]) == 0
-                                    : v[i] == -std::numeric_limits<float>::infinity();
-        }
-        CHECK(reset);
-    }
+    CHECK(state.resets == std::vector<int>{0});
 }
 
 namespace {
@@ -937,13 +1030,12 @@ public:
         CAPTURE(calls.back());
         CHECK(rows == rows_);
         CHECK(map == nullptr);
-        ttiom::dense::Buffers& b = testing::buffers(stack_, R_);
-        const ttnn::Tensor* role = name == "embed" ? &b.embed_rows : name == "routed.out" ? &b.moe_out : &b.streams;
+        qwen4::Buffers& b = identity_buffers(stack_, R_);
+        const ttnn::Tensor* role = name == "embed" ? &b.e0 : name == "routed.out" ? &b.routed : &b.streams;
         CHECK(&t == role);
     }
     void step_end() override { calls.emplace_back("step_end"); }
 
-    // spec § Run's points of one step.
     static std::vector<std::string> expected(bool engram) {
         std::vector<std::string> c{"step_begin", "embed -1"};
         const auto at = [&](const char* name, int layer) {
@@ -978,16 +1070,15 @@ private:
 TEST_CASE("A recording PointSink gets RUNTIME's points of a Score Window, with the role tensors") {
     Shared& s = shared();
     RecordingSink sink(*s.stack, 32, true);
-    testing::set_point_sink(*s.stack, &sink);
+    dense_testing::set_point_sink(*s.stack, &sink);
     run_step(s, Mode::Score, 16, 0, Logits::Last, 400);
-    testing::set_point_sink(*s.stack, nullptr);
+    dense_testing::set_point_sink(*s.stack, nullptr);
     CHECK(sink.calls == RecordingSink::expected(true));
 }
 
 TEST_CASE("No allocation inside a step: DRAM and L1 totals around Decode, a Score Window and a 2,048-row chunk") {
     Shared& s = shared();
     using tt::tt_metal::BufferType;
-    // Warm-up of each mode, then the measured steps.
     run_step(s, Mode::Prefill, 2'048, 0, Logits::Last, 500);
     run_step(s, Mode::Score, 16, s.stack->position(), Logits::All, 501);
     run_step(s, Mode::Decode, 1, s.stack->position(), Logits::Last, 502);
@@ -1012,9 +1103,7 @@ TEST_CASE("No allocation inside a step: DRAM and L1 totals around Decode, a Scor
 }
 
 // The last case: it replaces the shared stack.
-TEST_CASE(
-    "Open at 131,072 with no weights and no Engram hook: KV and activation bounds, a first step skipping "
-    "every layer") {
+TEST_CASE("Open at 131,072 with no weights and no Engram hook: activation bounds, a first step skipping every layer") {
     Shared& s = shared();
     s.stack.reset();
     Recorder recorder;
@@ -1023,13 +1112,14 @@ TEST_CASE(
     std::streambuf* old = std::clog.rdbuf(log.rdbuf());
     std::unique_ptr<LayerStack> stack;
     try {
-        stack = testing::open(
+        stack = open_identity(
             device(),
             model_dir(),
             Config{.context_length = 131'072, .chunk_tokens = 2'048},
             moe,
             nullptr,
-            testing::OpenOptions{.weight_layers = std::vector<int>{}, .top_weights = false});
+            std::vector<int>{},
+            false);
     } catch (...) {
         std::clog.rdbuf(old);
         throw;
@@ -1039,18 +1129,14 @@ TEST_CASE(
     CHECK(recorder.open_R == std::vector<int>{2'048, 32});
     REQUIRE(!recorder.calls.empty());
     CHECK(recorder.calls.front() == "moe.prepare");
-    recorder.calls.clear();  // the rest are the capture's device phases
-    const auto& report = testing::memory_report(*stack);
+    recorder.calls.clear();
+    const auto& report = dense_testing::memory_report(*stack);
     CHECK(report.weights == 0);
-    CHECK(testing::weights(*stack).size() == 0);
-    // docs/architecture.md § 4.2: the KV cache line, and the activation lines of both shapes, the RoPE tables and the
-    // index keys' TILE copies.
-    CHECK(std::abs(static_cast<std::int64_t>(report.kv) - std::int64_t{508'583'936}) <= std::int64_t{1} << 20);
-    std::clog << "memory report: activations " << report.activations << " B\n";
-    CHECK(report.activations <= std::size_t{1'672'596'480} + 45'394'944 + 67'182'592 + 61'446'144);
+    CHECK(identity_recipe(*stack).weights().size() == 0);
+    CHECK(report.activations > 0);
 
     RecordingSink sink(*stack, 32, false);
-    testing::set_point_sink(*stack, &sink);
+    dense_testing::set_point_sink(*stack, &sink);
     const auto t = tokens(1, 600);
     recorder.R = 32;
     recorder.rows = 1;

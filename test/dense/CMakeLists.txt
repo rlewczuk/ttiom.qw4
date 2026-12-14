@@ -58,7 +58,6 @@ target_include_directories(test_dense_runtime_host
 target_link_libraries(test_dense_runtime_host
     PRIVATE
         libttiom
-        ttiom_deepseek_testkit
         ttiom_test_main
 )
 
@@ -107,7 +106,7 @@ target_link_libraries(test_dense_hc_host
 ttiom_add_test(NAME dense_hc_host COMMAND test_dense_hc_host LABEL host)
 
 # HEAD: host sampling, on small logits and synthetic multi-bin logits (chi-square over 10,000 draws per setting, on
-# threads); the s2 golden logits cases run in dense_head_sampling_golden_host.
+# threads).
 add_executable(test_dense_head_sampling_host
         test_dense_head_sampling_host.cpp
 )
@@ -120,16 +119,12 @@ target_include_directories(test_dense_head_sampling_host
 target_link_libraries(test_dense_head_sampling_host
     PRIVATE
         libttiom
-        ttiom_deepseek_testkit
         ttiom_test_main
 )
 
-ttiom_add_test(NAME dense_head_sampling_host COMMAND test_dense_head_sampling_host --test-suite-exclude=golden
-               LABEL host)
-ttiom_add_test(NAME dense_head_sampling_golden_host COMMAND test_dense_head_sampling_host --test-suite=golden
-               LABEL host NEEDS TTIOM_DATA_DIR)
+ttiom_add_test(NAME dense_head_sampling_host COMMAND test_dense_head_sampling_host LABEL host)
 
-# The device half on the real Model Directory; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
+# The device half on the Qwen4 Model Directory; exits 77 while $TTIOM_QWEN4_MODEL_DIR holds no manifest.json.
 add_executable(test_dense_runtime
         test_dense_runtime.cpp
 )
@@ -145,13 +140,11 @@ target_link_libraries(test_dense_runtime
 )
 
 ttiom_add_test(NAME device_dense_runtime COMMAND test_dense_runtime "--test-case-exclude=*every page unchanged" LABEL device
-               NEEDS TTIOM_MODEL_DIR)
-# The readback of every uploaded page (2.7 GB) after the shared open: 2.4 s more than the default case's one tensor of
-# each kind, 10.5 s with the open (load 17-21, 2026-12-10, 007-QWEN4-35B/QUICKCHECK-OPTIMIZE); writes nothing but
-# tt-metal's logs.
+               NEEDS TTIOM_QWEN4_MODEL_DIR)
+# The readback of every uploaded page after the shared open (opt-in; writes nothing but tt-metal's logs):
 #   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^device_dense_runtime_pages$'
 ttiom_add_test(NAME device_dense_runtime_pages COMMAND test_dense_runtime "--test-case=*every page unchanged" LABEL long
-               LOCKS device TIMEOUT 300 NEEDS TTIOM_MODEL_DIR)
+               LOCKS device TIMEOUT 300 NEEDS TTIOM_QWEN4_MODEL_DIR)
 
 # TRACE: the Traced Segments; the host half (names, order, the replay rule, TraceStats).
 add_executable(test_dense_trace_host
@@ -201,27 +194,6 @@ target_link_libraries(test_dense_transients_host
 
 ttiom_add_test(NAME dense_transients_host COMMAND test_dense_transients_host LABEL host)
 
-# The device half: capture, replay = eager, the allocation and transients checks with pattern hooks; exits 77 while
-# $TTIOM_MODEL_DIR holds no manifest.json.
-add_executable(test_dense_trace
-        test_dense_trace.cpp
-)
-
-target_include_directories(test_dense_trace
-    PRIVATE
-        ${PROJECT_SOURCE_DIR}/src
-)
-
-target_link_libraries(test_dense_trace
-    PRIVATE
-        ttiom_deepseek_test_support
-)
-
-ttiom_add_test(NAME dense_trace COMMAND test_dense_trace LABEL device NEEDS TTIOM_MODEL_DIR)
-# tt-metal's trace allocation tracker: the case on it and the transients check's allocation contexts (no
-# measurable writes; 0-1.2 s, 4.0-5.7 s with it and 4.3-4.5 s without at load 21-23).
-set_property(TEST dense_trace APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_TRACE_ALLOC_TRACKING=set:1)
-
 # DRAM-SHARDED: the weights' host planning and page remap (src/dense/dram_sharded.hpp).
 add_executable(test_dense_dram_sharded_host
         test_dense_dram_sharded_host.cpp
@@ -239,31 +211,6 @@ target_link_libraries(test_dense_dram_sharded_host
 )
 
 ttiom_add_test(NAME dense_dram_sharded_host COMMAND test_dense_dram_sharded_host LABEL host)
-
-# SWEEP-DENSE: a Prefill Sweep against the chunk steps it replaces, bitwise, with fake hooks (R = 128, W = 3-4): the
-# store's bytes, the phase order, dense_blocks' layers, a sink that skips layers, identity_stages; exits 77 while
-# $TTIOM_MODEL_DIR holds no manifest.json. Writes nothing. dense_sweep_sessions is the same binary's 4-Session
-# chunk-ring case, opt-in (its own open):
-#   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_sweep_sessions$'
-add_executable(test_dense_sweep
-        test_dense_sweep.cpp
-)
-
-target_include_directories(test_dense_sweep
-    PRIVATE
-        ${PROJECT_SOURCE_DIR}/src
-        ${PROJECT_SOURCE_DIR}/test/models/deepseek/blocks
-)
-
-target_link_libraries(test_dense_sweep
-    PRIVATE
-        ttiom_deepseek_test_support
-)
-
-ttiom_add_test(NAME dense_sweep COMMAND test_dense_sweep --test-suite-exclude=sweep-sessions LABEL device
-               NEEDS TTIOM_MODEL_DIR)
-ttiom_add_test(NAME dense_sweep_sessions COMMAND test_dense_sweep --test-suite=sweep-sessions LABEL long LOCKS device
-               TIMEOUT 600 NEEDS TTIOM_MODEL_DIR)
 
 # A bfp8_b Device Pack tensor uploaded and read back against the converter's decode (QWEN-PACKS; loader_fixtures'
 # mini Qwen directory).

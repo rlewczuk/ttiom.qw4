@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The DRAM-sharded weights' host planning (src/dense/dram_sharded.hpp): every table row against the configs opbench
-// measured (docs/PERF.md § Op microbenchmarks, DEVICE-PROFILE's jobs 3-5), the circular-buffer limit against the
-// configs opbench saw refused, other bank counts, and the column page remap on a hand-written grid.
+// The DRAM-sharded weights' host planning (src/dense/dram_sharded.hpp): every Qwen4 table row against the configs
+// opbench measured, the circular-buffer limit against the configs opbench saw refused, other bank counts, fp32 in0,
+// and the column page remap on a hand-written grid.
 
 #include <doctest/doctest.h>
 
@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "dense/dram_sharded.hpp"
-#include "models/deepseek/dense/dram_sharded_table.hpp"
+#include "models/qwen4/dense/dram_sharded_table.hpp"
 
 namespace ds = ttiom::dense::ds;
 using ttnn::DataType;
@@ -23,43 +23,44 @@ using ttnn::DataType;
 namespace {
 
 constexpr ds::Device kBlackhole{.banks = 8, .cores = 110};
-constexpr const auto& kTable =
-    ttiom::models::deepseek::kDramShardedTable;  // DeepSeek's, the table the configs were measured on
+constexpr auto kTableBfp8 = ttiom::models::qwen4::dram_sharded_table(DataType::BFLOAT8_B);
+constexpr auto kTableBf16 = ttiom::models::qwen4::dram_sharded_table(DataType::BFLOAT16);
 
 struct Row {
     const char* name;
     std::uint32_t K, N;
-    DataType out;
+    DataType out, in1;
     // expected
     std::uint32_t chunk_tiles, shard_tiles, in0_cores, per_core_n, in0_block_w, chunks;
 };
 
 }  // namespace
 
-TEST_CASE("plan: every table row as opbench ran it") {
-    const DataType bf16 = DataType::BFLOAT16, fp32 = DataType::FLOAT32;
+TEST_CASE("plan: every Qwen4 table row as opbench ran it") {
+    const DataType bf16 = DataType::BFLOAT16, fp32 = DataType::FLOAT32, bfp8 = DataType::BFLOAT8_B;
     const std::vector<Row> rows{
-        {"attn.wq_a.weight", 5120, 1280, bf16, 40, 5, 8, 5, 5, 1},
-        {"attn.wkv.weight", 5120, 512, bf16, 16, 2, 8, 2, 5, 1},
-        {"ffn.gate.weight", 5120, 384, fp32, 16, 2, 8, 2, 5, 1},  // N 12 → 16 tiles
-        {"attn.wq_b.weight", 1280, 32768, bf16, 1024, 128, 8, 128, 1, 1},
-        {"attn.wo_b.weight", 8192, 5120, bf16, 160, 20, 8, 20, 8, 1},
-        {"ffn.shared_experts.w1.weight", 5120, 2304, bf16, 72, 9, 8, 9, 5, 1},
-        {"ffn.shared_experts.w3.weight", 5120, 2304, bf16, 72, 9, 8, 9, 5, 1},
-        {"ffn.shared_experts.w2.weight", 2304, 5120, bf16, 160, 20, 8, 20, 1, 1},
-        {"head.weight", 5120, 129280, fp32, 512, 64, 8, 64, 5, 8},  // 4040 → 4096 tiles, 8 chunks of 512
-        {"attn.compressor.wkv.weight", 5120, 512, fp32, 16, 2, 8, 2, 5, 1},
-        {"attn.compressor.wgate.weight", 5120, 512, fp32, 16, 2, 8, 2, 5, 1},
-        {"attn.indexer.weights_proj.weight", 5120, 32, bf16, 16, 2, 8, 2, 5, 1},  // N 1 → 16 tiles
-        {"engram.wkv.weight", 6144, 25600, bf16, 400, 50, 8, 50, 6, 2},           // 800 tiles, 2 chunks, no padding
+        {"lm_head.weight", 2048, 248320, fp32, bfp8, 1552, 194, 8, 194, 2, 5},
+        {"attn_hyper_connection.down_inject.weight", 8192, 384, fp32, bf16, 16, 2, 8, 2, 8, 1},  // N 12 → 16 tiles
+        {"mlp_hyper_connection.down_inject.weight", 8192, 384, fp32, bf16, 16, 2, 8, 2, 8, 1},   // N 12 → 16 tiles
+        {"hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256, fp32, bf16, 8, 1, 8, 1, 8, 1},
+        {"linear_attn.out_proj.weight", 4096, 2048, fp32, bf16, 64, 8, 8, 8, 4, 1},
+        {"linear_attn.in_proj_z.weight", 2048, 4096, bf16, bfp8, 128, 16, 8, 16, 2, 1},
+        {"self_attn.o_proj.weight", 4096, 2048, fp32, bf16, 64, 8, 8, 8, 4, 1},
+        {"self_attn.k_proj.weight", 2048, 512, fp32, bfp8, 16, 2, 8, 2, 2, 1},
+        {"self_attn.v_proj.weight", 2048, 512, bf16, bfp8, 16, 2, 8, 2, 2, 1},
+        {"self_attn.indexer.index_qk_proj.weight", 2048, 640, fp32, bfp8, 32, 4, 8, 4, 2, 1},  // N 20 → 32 tiles
+        {"mlp.shared_expert.gate_proj.weight", 2048, 512, bf16, bfp8, 16, 2, 8, 2, 2, 1},
+        {"mlp.shared_expert.up_proj.weight", 2048, 512, bf16, bfp8, 16, 2, 8, 2, 2, 1},
+        {"mlp.shared_expert.down_proj.weight", 512, 2048, bf16, bfp8, 64, 8, 8, 8, 1, 1},
     };
+    CHECK(rows.size() == kTableBfp8.size());
     for (const Row& r : rows) {
         CAPTURE(r.name);
-        const ds::Entry* e = ds::entry(kTable, r.name);
+        const ds::Entry* e = ds::entry(kTableBfp8, r.name);
         REQUIRE(e != nullptr);
         REQUIRE(e->readers > 0);
         CHECK(e->out == r.out);
-        const ds::Plan p = ds::plan(r.K, r.N, e->readers, e->chunks, kBlackhole, r.out);
+        const ds::Plan p = ds::plan(r.K, r.N, e->readers, e->chunks, kBlackhole, r.out, r.in1);
         CHECK(p.chunks == r.chunks);
         CHECK(p.chunk_tiles == r.chunk_tiles);
         CHECK(p.shard_tiles == r.shard_tiles);
@@ -68,29 +69,28 @@ TEST_CASE("plan: every table row as opbench ran it") {
         CHECK(p.in0_block_w == r.in0_block_w);
         CHECK(p.cb_bytes <= ds::kCbBudget);
     }
-    const ds::Entry* wo_a = ds::entry(kTable, "attn.wo_a.weight");
-    REQUIRE(wo_a != nullptr);
-    CHECK(wo_a->readers == 0);
     const ds::BatchedPlan b = ds::plan_batched(8, 4096, 1024, kBlackhole);
     CHECK(b.groups_per_bank == 1);
     CHECK(b.in0_block_w == 4);
     CHECK(b.n_tiles == 32);
-    CHECK(ds::entry(kTable, "attn.q_norm.weight") == nullptr);
-    CHECK(ds::entry(kTable, "attn.indexer.wk.weight") == nullptr);
-    // entry reads the table it is given: a local one-row table, not DeepSeek's.
+    CHECK(b.k_tiles == 128);
+    CHECK(b.cb_bytes == 999424);
+    CHECK(ds::entry(kTableBfp8, "self_attn.q_norm.weight") == nullptr);
+    CHECK(ds::entry(kTableBfp8, "embed.weight") == nullptr);
+    // entry reads the table it is given: a local one-row table, not Qwen4's.
     static constexpr std::array<ds::Entry, 1> local{
         {{.name = "x.weight", .readers = 1, .chunks = 1, .out = DataType::BFLOAT16, .pads = false}}};
     CHECK(ds::entry(local, "x.weight") == &local[0]);
-    CHECK(ds::entry(local, "attn.wq_a.weight") == nullptr);  // only DeepSeek's table has it
-    CHECK(ds::entry({}, "attn.wq_a.weight") == nullptr);
+    CHECK(ds::entry(local, "lm_head.weight") == nullptr);
+    CHECK(ds::entry({}, "lm_head.weight") == nullptr);
 }
 
 TEST_CASE("plan: the circular-buffer limit refuses what tt-metal refused") {
     const DataType bf16 = DataType::BFLOAT16, fp32 = DataType::FLOAT32;
-    CHECK_THROWS_AS(ds::plan(1280, 32768, 1, 1, kBlackhole, bf16), std::invalid_argument);   // wq_b, 1 reader
-    CHECK_THROWS_AS(ds::plan(5120, 129280, 1, 8, kBlackhole, fp32), std::invalid_argument);  // head chunks, 1
-    CHECK_THROWS_AS(ds::plan(5120, 129280, 2, 1, kBlackhole, fp32), std::invalid_argument);  // head unchunked
-    // The configs that ran stay inside it: wo_b and w1 at 1 reader, the others at 2.
+    CHECK_THROWS_AS(ds::plan(1280, 32768, 1, 1, kBlackhole, bf16), std::invalid_argument);
+    CHECK_THROWS_AS(ds::plan(5120, 129280, 1, 8, kBlackhole, fp32), std::invalid_argument);
+    CHECK_THROWS_AS(ds::plan(5120, 129280, 2, 1, kBlackhole, fp32), std::invalid_argument);
+    // The configs that ran stay inside it.
     CHECK_NOTHROW(ds::plan(8192, 5120, 1, 1, kBlackhole, bf16));
     CHECK_NOTHROW(ds::plan(8192, 5120, 2, 1, kBlackhole, bf16));
     CHECK_NOTHROW(ds::plan(2304, 5120, 1, 1, kBlackhole, bf16));
@@ -123,113 +123,104 @@ TEST_CASE("plan: other bank counts, and shapes no plan fits") {
         CHECK(p.per_core_n * p.in0_cores == p.chunk_tiles);
         CHECK(160 % p.in0_cores == 0);
     }
-    // The head's 8 chunks are a table constant: 12 banks fit, 4 banks give each worker 64 tiles, which do not.
     const ds::Plan h = ds::plan(5120, 129280, 2, 8, {.banks = 12, .cores = 110}, DataType::FLOAT32);
     CHECK(h.chunk_tiles == 528);
     CHECK_THROWS_AS(ds::plan(5120, 129280, 2, 8, {.banks = 4, .cores = 110}, DataType::FLOAT32), std::invalid_argument);
     CHECK(ds::plan(5120, 1280, 1, 1, {.banks = 12, .cores = 110}, DataType::BFLOAT16).chunk_tiles == 48);
     CHECK(ds::plan_batched(8, 4096, 1024, {.banks = 4, .cores = 110}).groups_per_bank == 2);
     CHECK_THROWS_AS(ds::plan_batched(8, 4096, 1024, {.banks = 12, .cores = 110}), std::invalid_argument);
-    CHECK_THROWS_AS(ds::plan_batched(2, 64, 64, kBlackhole), std::invalid_argument);  // the fixture's wo_a
+    CHECK_THROWS_AS(ds::plan_batched(2, 64, 64, kBlackhole), std::invalid_argument);
     CHECK_THROWS_AS(ds::plan(100, 64, 1, 1, kBlackhole, DataType::BFLOAT16), std::invalid_argument);
     CHECK_THROWS_AS(ds::plan(32 * 7, 256, 1, 1, kBlackhole, DataType::BFLOAT16), std::invalid_argument);  // 7 tiles
 }
 
 TEST_CASE(
-    "plan(entry): only the router, the head and weights_proj may pad; any other entry that would pad fails at open") {
-    CHECK(ds::entry(kTable, "ffn.gate.weight")->pads);
-    CHECK(ds::entry(kTable, "head.weight")->pads);
-    CHECK(ds::entry(kTable, "attn.indexer.weights_proj.weight")->pads);
-    CHECK_FALSE(ds::entry(kTable, "attn.wq_a.weight")->pads);
-    CHECK_FALSE(ds::entry(kTable, "attn.compressor.wkv.weight")->pads);
-    // 8 banks: nothing but the router, the head and weights_proj pads.
-    CHECK(ds::plan(*ds::entry(kTable, "attn.wq_a.weight"), 5120, 1280, kBlackhole).chunk_tiles == 40);
-    CHECK(ds::plan(*ds::entry(kTable, "ffn.gate.weight"), 5120, 384, kBlackhole).chunk_tiles == 16);
-    // 12 banks: wq_a would pad 40 → 48 tiles.
+    "plan(entry): only lm_head, down_inject and index_qk_proj may pad; any other entry that would pad fails at open") {
+    CHECK(ds::entry(kTableBfp8, "lm_head.weight")->pads);
+    CHECK(ds::entry(kTableBfp8, "attn_hyper_connection.down_inject.weight")->pads);
+    CHECK(ds::entry(kTableBfp8, "mlp_hyper_connection.down_inject.weight")->pads);
+    CHECK(ds::entry(kTableBfp8, "self_attn.indexer.index_qk_proj.weight")->pads);
+    CHECK_FALSE(ds::entry(kTableBfp8, "linear_attn.in_proj_z.weight")->pads);
+    CHECK_FALSE(ds::entry(kTableBfp8, "self_attn.k_proj.weight")->pads);
+    // 8 banks: nothing but lm_head, down_inject and index_qk_proj pads.
+    CHECK(
+        ds::plan(*ds::entry(kTableBfp8, "linear_attn.in_proj_z.weight"), 2048, 4096, kBlackhole, DataType::BFLOAT8_B)
+            .chunk_tiles == 128);
+    CHECK(
+        ds::plan(*ds::entry(kTableBfp8, "attn_hyper_connection.down_inject.weight"), 8192, 384, kBlackhole)
+            .chunk_tiles == 16);
+    CHECK(
+        ds::plan(
+            *ds::entry(kTableBfp8, "self_attn.indexer.index_qk_proj.weight"),
+            2048,
+            640,
+            kBlackhole,
+            DataType::BFLOAT8_B)
+            .chunk_tiles == 32);
+    // 12 banks: in_proj_z (128 tiles) would pad to 144 tiles (12 * 2 readers = 24), so plan(entry) refuses.
     const ds::Device d12{.banks = 12, .cores = 110};
-    CHECK(ds::plan(*ds::entry(kTable, "ffn.gate.weight"), 5120, 384, d12).chunk_tiles == 24);
-    CHECK(ds::plan(*ds::entry(kTable, "head.weight"), 5120, 129280, d12).chunk_tiles == 528);
-    CHECK(ds::plan(*ds::entry(kTable, "attn.indexer.weights_proj.weight"), 5120, 32, d12).chunk_tiles == 24);
+    CHECK(
+        ds::plan(*ds::entry(kTableBfp8, "attn_hyper_connection.down_inject.weight"), 8192, 384, d12).chunk_tiles == 12);
+    CHECK(
+        ds::plan(*ds::entry(kTableBfp8, "self_attn.indexer.index_qk_proj.weight"), 2048, 640, d12, DataType::BFLOAT8_B)
+            .chunk_tiles == 24);
     try {
-        (void)ds::plan(*ds::entry(kTable, "attn.wq_a.weight"), 5120, 1280, d12);
-        FAIL("wq_a padded at 12 banks without a throw");
+        (void)ds::plan(*ds::entry(kTableBfp8, "linear_attn.in_proj_z.weight"), 2048, 4096, d12, DataType::BFLOAT8_B);
+        FAIL("in_proj_z padded at 12 banks without a throw");
     } catch (const std::invalid_argument& e) {
         const std::string what = e.what();
-        CHECK(what.find("attn.wq_a.weight") != std::string::npos);
+        CHECK(what.find("linear_attn.in_proj_z.weight") != std::string::npos);
         CHECK(what.find("12 banks") != std::string::npos);
     }
-    CHECK_THROWS_AS(ds::plan(*ds::entry(kTable, "attn.wkv.weight"), 5120, 512, d12), std::invalid_argument);
-    CHECK_THROWS_AS(ds::plan(*ds::entry(kTable, "attn.compressor.wkv.weight"), 5120, 512, d12), std::invalid_argument);
-    REQUIRE(ds::entry(kTable, "engram.wkv.weight") != nullptr);
-    CHECK_THROWS_AS(ds::plan(*ds::entry(kTable, "engram.wkv.weight"), 6144, 25600, d12), std::invalid_argument);
-    CHECK_THROWS_AS(ds::plan(*ds::entry(kTable, "attn.wo_b.weight"), 8192, 5120, d12), std::invalid_argument);
+    CHECK_THROWS_AS(
+        ds::plan(*ds::entry(kTableBfp8, "linear_attn.out_proj.weight"), 4096, 2048, d12), std::invalid_argument);
+    CHECK_THROWS_AS(
+        ds::plan(*ds::entry(kTableBfp8, "self_attn.k_proj.weight"), 2048, 512, d12, DataType::BFLOAT8_B),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        ds::plan(*ds::entry(kTableBfp8, "mlp.shared_expert.gate_proj.weight"), 2048, 512, d12, DataType::BFLOAT8_B),
+        std::invalid_argument);
 }
 
-TEST_CASE("plan: DeepSeek's table plans as before the in0 dtype, at bf16 and bfp8_b weights") {
-    // Literals printed by main's code at f47d01b4, before in0 had a dtype (QWEN-PERF/FIXES/DENSE-DS-CONFIGS): a change
-    // here changes DeepSeek's programs and needs its A-B.
-    struct Expected {
+TEST_CASE("plan: Qwen4's table plans at both bf16 and bfp8_b weights") {
+    struct EntryShape {
         const char* name;
         std::uint32_t K, N;
-        DataType in1;
-        ds::Plan plan;
     };
-    const DataType bf16 = DataType::BFLOAT16, bfp8 = DataType::BFLOAT8_B;
-    const std::vector<Expected> rows{
-        {"attn.wq_a.weight", 5120, 1280, bf16, {160, 40, 1, 40, 5, 8, 5, 5, 1, 204800}},
-        {"attn.wkv.weight", 5120, 512, bf16, {160, 16, 1, 16, 2, 8, 2, 5, 2, 57344}},
-        {"attn.wq_b.weight", 1280, 32768, bf16, {40, 1024, 1, 1024, 128, 8, 128, 1, 2, 790528}},
-        {"attn.wo_b.weight", 8192, 5120, bf16, {256, 160, 1, 160, 20, 8, 20, 8, 1, 1138688}},
-        {"ffn.gate.weight", 5120, 384, bf16, {160, 12, 1, 16, 2, 8, 2, 5, 2, 55296}},
-        {"ffn.shared_experts.w1.weight", 5120, 2304, bf16, {160, 72, 1, 72, 9, 8, 9, 5, 1, 352256}},
-        {"ffn.shared_experts.w3.weight", 5120, 2304, bf16, {160, 72, 1, 72, 9, 8, 9, 5, 1, 352256}},
-        {"ffn.shared_experts.w2.weight", 2304, 5120, bf16, {72, 160, 1, 160, 20, 8, 20, 1, 2, 126976}},
-        {"head.weight", 5120, 129280, bf16, {160, 4040, 8, 512, 64, 8, 64, 5, 2, 1134592}},
-        {"attn.compressor.wkv.weight", 5120, 512, bf16, {160, 16, 1, 16, 2, 8, 2, 5, 2, 55296}},
-        {"attn.compressor.wgate.weight", 5120, 512, bf16, {160, 16, 1, 16, 2, 8, 2, 5, 2, 55296}},
-        {"attn.indexer.weights_proj.weight", 5120, 32, bf16, {160, 1, 1, 16, 2, 8, 2, 5, 2, 57344}},
-        {"engram.wkv.weight", 6144, 25600, bf16, {192, 800, 2, 400, 50, 8, 50, 6, 2, 1099776}},
-        {"attn.wq_a.weight", 5120, 1280, bfp8, {160, 40, 1, 40, 5, 8, 5, 5, 1, 132800}},
-        {"attn.wkv.weight", 5120, 512, bfp8, {160, 16, 1, 16, 2, 8, 2, 5, 2, 42944}},
-        {"attn.wq_b.weight", 1280, 32768, bfp8, {40, 1024, 1, 1024, 128, 8, 128, 1, 2, 606208}},
-        {"attn.wo_b.weight", 8192, 5120, bfp8, {256, 160, 1, 160, 20, 8, 20, 8, 1, 677888}},
-        {"ffn.gate.weight", 5120, 384, bfp8, {160, 12, 1, 16, 2, 8, 2, 5, 2, 40896}},
-        {"ffn.shared_experts.w1.weight", 5120, 2304, bfp8, {160, 72, 1, 72, 9, 8, 9, 5, 1, 222656}},
-        {"ffn.shared_experts.w3.weight", 5120, 2304, bfp8, {160, 72, 1, 72, 9, 8, 9, 5, 1, 222656}},
-        {"ffn.shared_experts.w2.weight", 2304, 5120, bfp8, {72, 160, 1, 160, 20, 8, 20, 1, 2, 98176}},
-        {"head.weight", 5120, 129280, bfp8, {160, 4040, 8, 512, 64, 8, 64, 5, 2, 673792}},
-        {"attn.compressor.wkv.weight", 5120, 512, bfp8, {160, 16, 1, 16, 2, 8, 2, 5, 2, 40896}},
-        {"attn.compressor.wgate.weight", 5120, 512, bfp8, {160, 16, 1, 16, 2, 8, 2, 5, 2, 40896}},
-        {"attn.indexer.weights_proj.weight", 5120, 32, bfp8, {160, 1, 1, 16, 2, 8, 2, 5, 2, 42944}},
-        {"engram.wkv.weight", 6144, 25600, bfp8, {192, 800, 2, 400, 50, 8, 50, 6, 2, 667776}},
+    const std::vector<EntryShape> shapes{
+        {"lm_head.weight", 2048, 248320},
+        {"attn_hyper_connection.down_inject.weight", 8192, 384},
+        {"mlp_hyper_connection.down_inject.weight", 8192, 384},
+        {"hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256},
+        {"linear_attn.out_proj.weight", 4096, 2048},
+        {"linear_attn.in_proj_z.weight", 2048, 4096},
+        {"self_attn.o_proj.weight", 4096, 2048},
+        {"self_attn.k_proj.weight", 2048, 512},
+        {"self_attn.v_proj.weight", 2048, 512},
+        {"self_attn.indexer.index_qk_proj.weight", 2048, 640},
+        {"mlp.shared_expert.gate_proj.weight", 2048, 512},
+        {"mlp.shared_expert.up_proj.weight", 2048, 512},
+        {"mlp.shared_expert.down_proj.weight", 512, 2048},
     };
-    std::size_t width_sharded = 0;
-    for (const ds::Entry& e : kTable) {
-        width_sharded += e.readers > 0 ? 1 : 0;
+    CHECK(shapes.size() == kTableBfp8.size());
+    for (const auto& [table, in1] :
+         {std::pair{kTableBf16, DataType::BFLOAT16}, std::pair{kTableBfp8, DataType::BFLOAT8_B}}) {
+        for (const EntryShape& s : shapes) {
+            CAPTURE(s.name);
+            CAPTURE(in1);
+            const ds::Entry* e = ds::entry(table, s.name);
+            REQUIRE(e != nullptr);
+            const ds::Plan p = ds::plan(*e, s.K, s.N, kBlackhole, in1);
+            CHECK(p.k_tiles == s.K / 32);
+            CHECK(p.n_tiles == s.N / 32);
+            CHECK(p.chunks == e->chunks);
+            CHECK(p.readers == e->readers);
+            CHECK(p.cb_bytes <= ds::kCbBudget);
+            if (!e->pads) {
+                CHECK(p.chunk_tiles * p.chunks == p.n_tiles);
+            }
+        }
     }
-    CHECK(rows.size() == 2 * width_sharded);  // every width-sharded entry, at both weight dtypes
-    for (const Expected& r : rows) {
-        CAPTURE(r.name);
-        CAPTURE(r.in1);
-        const ds::Plan p = ds::plan(*ds::entry(kTable, r.name), r.K, r.N, kBlackhole, r.in1);
-        const ds::Plan& x = r.plan;
-        CHECK(p.k_tiles == x.k_tiles);
-        CHECK(p.n_tiles == x.n_tiles);
-        CHECK(p.chunks == x.chunks);
-        CHECK(p.chunk_tiles == x.chunk_tiles);
-        CHECK(p.shard_tiles == x.shard_tiles);
-        CHECK(p.in0_cores == x.in0_cores);
-        CHECK(p.per_core_n == x.per_core_n);
-        CHECK(p.in0_block_w == x.in0_block_w);
-        CHECK(p.readers == x.readers);
-        CHECK(p.cb_bytes == x.cb_bytes);
-    }
-    const ds::BatchedPlan b = ds::plan_batched(8, 4096, 1024, kBlackhole);  // wo_a
-    CHECK(b.groups_per_bank == 1);
-    CHECK(b.k_tiles == 128);
-    CHECK(b.n_tiles == 32);
-    CHECK(b.in0_block_w == 4);
-    CHECK(b.cb_bytes == 999424);
 }
 
 TEST_CASE("plan: an fp32 x counts in0's double buffer at 4,096-B tiles") {

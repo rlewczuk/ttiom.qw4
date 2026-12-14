@@ -58,8 +58,8 @@
 
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
+#include "full_stack.hpp"
 #include "git_commit.hpp"
-#include "model_stack.hpp"
 #include "profile_target.hpp"
 #include "test_paths.hpp"
 #include "test_times.hpp"
@@ -71,7 +71,6 @@ extern char** environ;  // NOLINT(readability-redundant-declaration): posix_spaw
 
 namespace {
 
-namespace dense = ttiom::test::dense;
 namespace tp = ttiom::test::perf;
 using ttiom::dense::SegmentId;
 using json = nlohmann::json;
@@ -327,8 +326,7 @@ std::unique_ptr<tp::ProfileTarget> make_target(const std::filesystem::path& dir)
     const std::string name = json::parse(std::ifstream(dir / "manifest.json")).at("model").get<std::string>();
     const std::string_view id = ttiom::engine::model_for_manifest(name).id();
     using Factory = std::unique_ptr<tp::ProfileTarget> (*)(const std::filesystem::path&, const tp::TargetOptions&);
-    constexpr std::array<std::pair<std::string_view, Factory>, 2> kTargets = {{
-        {"deepseek", &tp::make_deepseek_target},
+    constexpr std::array<std::pair<std::string_view, Factory>, 1> kTargets = {{
         {"qwen4", &tp::make_qwen4_target},
     }};
     for (const auto& [model, make] : kTargets) {
@@ -737,7 +735,7 @@ TEST_CASE("segment_profile") {
     const std::vector<std::int32_t> tokens =
         target->tokens(static_cast<std::size_t>(first + std::max(n_positions, prefill_positions())));
     json config = r.config;
-    config["load_start"] = dense::machine_state();
+    config["load_start"] = ttiom::test::qwen4::machine_state();
     if (decodes()) {
         config["decode_positions"] = {first, first + n_positions - 1};
     }
@@ -896,7 +894,7 @@ TEST_CASE("segment_profile") {
              {"save_ms", save_ms},
              {"state_bytes", state_bytes},
              {"load_start", config["load_start"]},
-             {"load_end", dense::machine_state()}});
+             {"load_end", ttiom::test::qwen4::machine_state()}});
         std::cout << "segment_profile: fill process: " << filled.chunks << " chunks, " << filled.wall_ms
                   << " ms, saved " << state_bytes << " bytes in " << save_ms << " ms\n";
         return;
@@ -1042,7 +1040,7 @@ TEST_CASE("segment_profile") {
                   << filled.drain_ms << " ms, " << filled.report_bytes << " report bytes not recorded\n";
     }
     config["moe"] = target->moe_record();
-    config["load_end"] = dense::machine_state();
+    config["load_end"] = ttiom::test::qwen4::machine_state();
     write_json(r.out / "config.json", config);
     write_json(r.out / "segments.json", {{"segments", segments}, {"variants", variants}, {"phases", phases}});
     std::cout << "segment_profile: " << r.out.string() << " (" << rows << " profiled programs)\n";
@@ -1058,7 +1056,7 @@ int main(int argc, char** argv) {
     try {
         rest = parse_options(args);
         if (!options.model_dir) {
-            options.model_dir = ttiom::test::require_path("TTIOM_MODEL_DIR");
+            options.model_dir = ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR");
         }
         target = make_target(*options.model_dir);
         n_layers = target->layers();
