@@ -2,28 +2,6 @@
 
 # The tests of ttiom's own device ops.
 
-add_executable(test_rounding
-        test_rounding.cpp
-)
-
-target_link_libraries(test_rounding
-    PRIVATE
-        ttiom_dense_test_support
-)
-
-# rounding_device: generated cases, the golden rounding set and a sample of s2's call records (one per phase,
-# site, in-place and tile class); rounding_long: every s2 record; rounding_model: every cs1 record.
-ttiom_add_test(NAME rounding_device COMMAND test_rounding --test-case-exclude=*cs1*,*s2?all*,mock*
-               LABEL device NEEDS TTIOM_DATA_DIR)
-# scripts/device-run --device --timeout 1350 -- ctest --test-dir build -R '^rounding_long$'
-# TIMEOUT 180 (it takes ~10 s): the long default of 5400 s would let a hang hold the device for 1.5 hours.
-ttiom_add_test(NAME rounding_long COMMAND test_rounding --test-case=*s2?all*
-               LABEL long TIMEOUT 180 LOCKS device NEEDS TTIOM_DATA_DIR)
-# scripts/device-run --device --timeout 1350 -- ctest --test-dir build -R '^rounding_model$'
-# TIMEOUT 810 (it takes ~70-125 s): + 30 s kill grace + 300 s reset keeps a hang's device hold under 22.5 min.
-ttiom_add_test(NAME rounding_model COMMAND test_rounding --test-case=*cs1*
-               LABEL model TIMEOUT 810 LOCKS device NEEDS TTIOM_DATA_DIR)
-
 add_executable(test_ops_row_write
         test_row_write.cpp
 )

@@ -85,7 +85,7 @@ Config with_sets(std::initializer_list<const char*> sets) {
 constexpr std::size_t kMiB = std::size_t{1} << 20;
 
 constexpr ttiom::moe::MoeShape kFixtureShape{
-    .layers = 40, .experts = 384, .k = 6, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F, .round_fp8 = true};
+    .layers = 40, .experts = 384, .k = 6, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F};
 
 // The loader fixtures' Model Directories (loader_fixtures), for make_backend: nothing is bound, so no device opens.
 ModelDir open_fixture(const char* name) {
@@ -115,7 +115,7 @@ ModelDir open_qwen_fixture(const char* name) {
 }
 
 // The mini Qwen's MoeShape: 4 layers of 4 experts, k 2, dim and inter 64.
-constexpr ttiom::moe::MoeShape kMiniQwen{4, 4, 2, 64, 64, 0.0F, false};
+constexpr ttiom::moe::MoeShape kMiniQwen{4, 4, 2, 64, 64, 0.0F};
 
 // One unpinned worker on the process's first CPU: the Backend only keeps the pool.
 ttiom::host::ThreadPool& fixture_pool() {

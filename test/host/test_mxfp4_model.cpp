@@ -16,7 +16,6 @@
 #include <thread>
 #include <vector>
 
-#include "act_quant.hpp"
 #include "coded.hpp"
 #include "emulation.hpp"
 #include "host_test.hpp"
@@ -128,7 +127,7 @@ TEST_SUITE("mxfp4_model") {
                 emu.push_back({0, 48 * i, weight, &w[static_cast<std::size_t>(i)]});
             }
             const auto want =
-                devexp::row_sums(1, emu, devexp::pick_outputs(devexp::act_quant_fp8(std::span<const float>(x)), emu));
+                devexp::row_sums(1, emu, devexp::pick_outputs(x, emu, devexp::kDim, devexp::kSwigluLimit));
             std::vector<float> y(kDim);
             kernel->start(layer, x, 1, picks, y, -1, {});
             kernel->wait();

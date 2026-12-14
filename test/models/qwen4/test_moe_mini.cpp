@@ -317,7 +317,6 @@ void check_shape() {
     REQUIRE(s.inter == 64);
     REQUIRE(s.k == 2);
     REQUIRE(s.swiglu_limit == 0.0F);
-    REQUIRE_FALSE(s.round_fp8);
 }
 
 Run run_all_cold(FormKind kind = FormKind::mxfp4) {

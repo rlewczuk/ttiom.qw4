@@ -49,7 +49,7 @@ constexpr int kK = 8;
 constexpr int kMaxRows = 2048;
 constexpr std::size_t kPage = 1088;
 
-constexpr ttiom::moe::MoeShape shape(float limit = 0.0F) { return {kLayers, kExperts, kK, kDim, kInter, limit, false}; }
+constexpr ttiom::moe::MoeShape shape(float limit = 0.0F) { return {kLayers, kExperts, kK, kDim, kInter, limit}; }
 
 // layers × experts records: per (layer, matrix) one page set from make_bfp8_pages; expert e's matrices are those
 // pages rotated by 3e mod Rt whole tile rows (devexp::Matrix::shifted by 32 times that), its record gate | up | down
@@ -314,7 +314,7 @@ void check_rows(int layer, const Batch& b, float limit) {
     for (const auto& p : b.picks) {
         picks.push_back({p.row, p.expert, p.weight, &Bfp8Records::get().expert(layer, p.expert)});
     }
-    const auto want = devexp::row_sums(b.n_rows, picks, devexp::pick_outputs(b.x, picks, kDim, limit, false), kDim);
+    const auto want = devexp::row_sums(b.n_rows, picks, devexp::pick_outputs(b.x, picks, kDim, limit), kDim);
     auto k = hd::make_bfp8_kernel(shape(limit), pool_of(14), kMaxRows);
     const auto y = run(*k, layer, b);
     double worst = 0;
@@ -343,17 +343,17 @@ void check_rows(int layer, const Batch& b, float limit) {
 TEST_SUITE("bfp8") {
     TEST_CASE("the record sizes: 1,114,112 B a Qwen gate, 3,342,336 B a Qwen record") {
         CHECK(hd::bfp8_matrix_bytes(512, 2048) == 1114112);
-        CHECK(hd::bfp8_record_bytes({40, 256, 8, 2048, 512, 0.0F, false}) == 3342336);
+        CHECK(hd::bfp8_record_bytes({40, 256, 8, 2048, 512, 0.0F}) == 3342336);
         CHECK(hd::bfp8_matrix_bytes(96, 96) == 9 * kPage);
         // The pack's 4 KiB tensor alignment: a 64 x 64 matrix's 4,352 B of pages take 8,192 B.
         CHECK(hd::bfp8_matrix_stride(512, 2048) == 1114112);
         CHECK(hd::bfp8_matrix_stride(64, 64) == 8192);
-        CHECK(hd::bfp8_record_bytes({1, 2, 2, 64, 64, 0.0F, false}) == 2 * 8192 + 4352);
+        CHECK(hd::bfp8_record_bytes({1, 2, 2, 64, 64, 0.0F}) == 2 * 8192 + 4352);
     }
 
     TEST_CASE("FFN rows at 64 x 64: matrices at the 4 KiB stride, padding of 0xFF, against devexp's emulation") {
         constexpr int d = 64, n_experts = 2;
-        const ttiom::moe::MoeShape mini{1, n_experts, 2, d, d, 0.0F, false};
+        const ttiom::moe::MoeShape mini{1, n_experts, 2, d, d, 0.0F};
         const std::size_t stride = hd::bfp8_matrix_stride(d, d), matrix = hd::bfp8_matrix_bytes(d, d);
         const std::size_t slot = (hd::bfp8_record_bytes(mini) + 4095) / 4096 * 4096;
         th::AlignedBytes mem(slot * n_experts);
@@ -378,7 +378,7 @@ TEST_SUITE("bfp8") {
         for (const auto& p : picks) {
             want_picks.push_back({p.row, p.expert, p.weight, &experts[static_cast<std::size_t>(p.expert)]});
         }
-        const auto want = devexp::row_sums(3, want_picks, devexp::pick_outputs(x, want_picks, d, 0.0F, false), d);
+        const auto want = devexp::row_sums(3, want_picks, devexp::pick_outputs(x, want_picks, d, 0.0F), d);
         auto k = hd::make_bfp8_kernel(mini, pool_of(2), 32);
         std::vector<float> y(3 * d, 123.0F);
         k->start(0, x, 3, picks, y, -1, {});
@@ -577,14 +577,8 @@ TEST_SUITE("bfp8") {
         CHECK(std::all_of(y.begin(), y.end(), [](float v) { return v == 7.0F; }));
     }
 
-    TEST_CASE(
-        "make_bfp8_kernel refuses round_fp8, dims off the tile grid, max_rows 0, no experts and a CPU without "
-        "AVX512_BF16") {
+    TEST_CASE("make_bfp8_kernel refuses dims off the tile grid, max_rows 0, no experts and a CPU without AVX512_BF16") {
         auto bad = shape();
-        bad.round_fp8 = true;
-        CHECK_THROWS_WITH_AS(
-            (void)hd::make_bfp8_kernel(bad, pool_of(1), 32), doctest::Contains("round_fp8"), std::invalid_argument);
-        bad = shape();
         bad.dim = 2050;
         CHECK_THROWS_WITH_AS(
             (void)hd::make_bfp8_kernel(bad, pool_of(1), 32), doctest::Contains("dim 2050"), std::invalid_argument);
@@ -618,7 +612,7 @@ TEST_SUITE("bfp8") {
         th::stop_counting_allocations();
         const std::size_t got = th::allocated_bytes();
         // The fixture has 16 experts; docs/architecture.md § 10.5 gives Qwen's figure (256 experts, 8 picks).
-        const std::size_t model = hd::bfp8_scratch_bytes({40, 256, 8, 2048, 512, 0.0F, false}, kMaxRows);
+        const std::size_t model = hd::bfp8_scratch_bytes({40, 256, 8, 2048, 512, 0.0F}, kMaxRows);
         std::printf(
             "scratch_bytes(2,048) = %zu B (Qwen's shape: %zu B); make_kernel allocated %zu B\n", want, model, got);
         CHECK(got <= want);

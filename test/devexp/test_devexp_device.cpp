@@ -4,7 +4,7 @@
 // acceptance 1, 3, 4; 004-IQUANTS/CODED-FFN). Weights N(0, 0.02) rounded to FP4 values per 32 along K (the Coded
 // Form's scale block), packed by pack_coded once per matrix. Slot s of a matrix holds those pages rotated by a
 // slot-specific number of tile rows, a distinct expert; the reference is the emulation on the host decode of the
-// pages. Inputs are deterministic N(0, 1) bf16 rows, FP8-rounded.
+// pages. Inputs are deterministic N(0, 1) bf16 rows.
 
 #include <doctest/doctest.h>
 
@@ -52,7 +52,7 @@ namespace {
 constexpr int kMaxRows = 128;
 
 constexpr ttiom::moe::MoeShape kSyntheticShape{
-    .layers = 40, .experts = 384, .k = 6, .dim = kDim, .inter = kInter, .swiglu_limit = 10.0F, .round_fp8 = true};
+    .layers = 40, .experts = 384, .k = 6, .dim = kDim, .inter = kInter, .swiglu_limit = 10.0F};
 
 // One packing of an FP4-valued N(0, 0.02) matrix, gate and up [2304, 5120], down [5120, 2304]: its Coded Form pages
 // and their host decode.
@@ -149,9 +149,9 @@ Layer make_layer(int S, int seed, std::vector<int> order = {}, const Base& (*bas
     return layer;
 }
 
-// A Qwen-like MoeShape (docs/MODELS.md § 6.11): dims 2,048 / 512, k 8, no clamp, no FP8 rounding of h.
+// A Qwen-like MoeShape (docs/MODELS.md § 6.11): dims 2,048 / 512, k 8, no clamp.
 constexpr ttiom::moe::MoeShape kQwenLike{
-    .layers = 1, .experts = 64, .k = 8, .dim = 2048, .inter = 512, .swiglu_limit = 0.0F, .round_fp8 = false};
+    .layers = 1, .experts = 64, .k = 8, .dim = 2048, .inter = 512, .swiglu_limit = 0.0F};
 
 // The three packings at kQwenLike's dims, built once.
 const Base& qwen_base(int matrix) {
@@ -181,11 +181,11 @@ const Base& qwen_bfp8_base(int matrix) {
     return bases[static_cast<std::size_t>(matrix)];
 }
 
-// The mini Qwen directory's MoeShape (LOADER's qwen4-model/): dims 64 / 64, k 2, no clamp, no FP8 rounding. Its
+// The mini Qwen directory's MoeShape (LOADER's qwen4-model/): dims 64 / 64, k 2, no clamp. Its
 // buffers' pages per slot (2) are not a multiple of the DRAM banks, and gate's and up's fp32 copies (2 × 64 columns)
 // do not fit in y's 64.
 constexpr ttiom::moe::MoeShape kMiniShape{
-    .layers = 1, .experts = 4, .k = 2, .dim = 64, .inter = 64, .swiglu_limit = 0.0F, .round_fp8 = false};
+    .layers = 1, .experts = 4, .k = 2, .dim = 64, .inter = 64, .swiglu_limit = 0.0F};
 
 const Base& mini_base(int matrix) {
     static const std::vector<Base> bases = [] {
@@ -226,7 +226,7 @@ Model& model() {
     return *m;
 }
 
-// Deterministic FP8-rounded N(0, 1) bf16 rows: [rows, 5120].
+// Deterministic N(0, 1) bf16 rows: [rows, 5120].
 std::vector<float> synthetic_x(int seed_offset, int rows) {
     std::mt19937 rng(static_cast<unsigned>(0x5EED0000 + seed_offset));
     std::normal_distribution<float> normal(0.0F, 1.0F);
@@ -234,7 +234,7 @@ std::vector<float> synthetic_x(int seed_offset, int rows) {
     for (float& v : x) {
         v = round_bf16(normal(rng));
     }
-    return act_quant_fp8(std::span<const float>(x));
+    return x;
 }
 
 // picks for rows [0, rows): row r takes k slots starting at (r + start) % S, weights in (0, 0.5].
@@ -908,7 +908,7 @@ TEST_SUITE("device") {
             const std::vector<HotPick> picks = picks_for(*layer, R - 1, qwen.k, R);
             const std::vector<Pick> emu = emulation_picks(picks, layer->experts);
             const std::vector<float> want =
-                row_sums(R, emu, pick_outputs(x, emu, qwen.dim, qwen.swiglu_limit, qwen.round_fp8), qwen.dim);
+                row_sums(R, emu, pick_outputs(x, emu, qwen.dim, qwen.swiglu_limit), qwen.dim);
             ttnn::Tensor out = device_out(R, qwen.dim);
             ffn->run(0, layer->slots, device_x(x, R, qwen.dim), picks, out);
             const std::vector<float> got = to_host(out);
@@ -948,7 +948,7 @@ TEST_SUITE("device") {
             const std::vector<HotPick> picks = picks_for(*layer, R - 1, qwen.k, R);
             const std::vector<Pick> emu = emulation_picks(picks, layer->experts);
             const std::vector<float> want =
-                row_sums(R, emu, pick_outputs(x, emu, qwen.dim, qwen.swiglu_limit, qwen.round_fp8), qwen.dim);
+                row_sums(R, emu, pick_outputs(x, emu, qwen.dim, qwen.swiglu_limit), qwen.dim);
             ttnn::Tensor out = device_out(R, qwen.dim);
             ffn->run(0, layer->slots, device_x(x, R, qwen.dim), picks, out);
             const std::vector<float> got = to_host(out);
@@ -1001,7 +1001,7 @@ TEST_SUITE("device") {
                 const std::vector<HotPick> picks = picks_for(*layer, R - 1, mini.k, R);
                 const std::vector<Pick> emu = emulation_picks(picks, layer->experts);
                 const std::vector<float> want =
-                    row_sums(R, emu, pick_outputs(x, emu, mini.dim, mini.swiglu_limit, mini.round_fp8), mini.dim);
+                    row_sums(R, emu, pick_outputs(x, emu, mini.dim, mini.swiglu_limit), mini.dim);
                 ttnn::Tensor out = device_out(R, mini.dim);
                 ffn->run(0, layer->slots, device_x(x, R, mini.dim), picks, out);
                 const std::vector<float> got = to_host(out);
@@ -1158,7 +1158,7 @@ namespace {
 // against the scan's bitwise through row independence: the same rows among a filler row that picks every slot (12
 // distinct, so the scan), and against the emulation.
 constexpr ttiom::moe::MoeShape kCompactShape{
-    .layers = 2, .experts = 64, .k = 8, .dim = 256, .inter = 128, .swiglu_limit = 0.0F, .round_fp8 = false};
+    .layers = 2, .experts = 64, .k = 8, .dim = 256, .inter = 128, .swiglu_limit = 0.0F};
 constexpr int kFillerRow = 31;
 
 const Base& compact_base(int matrix) {
@@ -1233,10 +1233,7 @@ void check_compact(std::span<const HotPick> picks) {
     CHECK(same_rows(c.out, scan.out, kFillerRow));
     const std::vector<Pick> emu = emulation_picks(picks, compact().layer.experts);
     const std::vector<float> want = row_sums(
-        32,
-        emu,
-        pick_outputs(compact().x, emu, kCompactShape.dim, kCompactShape.swiglu_limit, kCompactShape.round_fp8),
-        kCompactShape.dim);
+        32, emu, pick_outputs(compact().x, emu, kCompactShape.dim, kCompactShape.swiglu_limit), kCompactShape.dim);
     check_out(0, c.out, want, picks.size(), kCompactShape.dim);
 }
 

@@ -38,7 +38,7 @@ struct DirectCall {
     std::vector<std::int32_t> tokens{};
     std::vector<float> x{};             // [rows, dim], bf16-exact: the Host Form kernel's input
     std::vector<bfloat16> x_bf16{};     // x as bf16: MoeInput::x_host
-    std::vector<float> x_device{};      // the device's x, written as bf16 (DeepSeek's act_quant_fp8(x)); empty: x
+    std::vector<float> x_device{};      // the device's x, written as bf16; empty: x
     std::vector<std::int32_t> picks{};  // [rows, k]
     std::vector<float> weights{};       // [rows, k]
 
@@ -117,7 +117,7 @@ std::unique_ptr<HotExpertFfn> scan_ffn(
     ttiom::moe::HotKernel kernel = &ttiom::ops::mxfp4_matmul);
 
 // Per call: DEVEXP's fp32 emulation of the routed output of all its picks at `layer` (on x_device, else x), on the
-// Coded Pack's exact FP4 weights at the shape's dims, clamp and FP8 rounding; the experts the calls pick decoded
+// Coded Pack's exact FP4 weights at the shape's dims and clamp; the experts the calls pick decoded
 // `group` at a time (bounding the RAM), ascending. Each result is [rows, shape.dim].
 std::vector<std::vector<float>> emulate(
     const CodedPack& pack, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group);

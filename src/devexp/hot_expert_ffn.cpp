@@ -27,7 +27,6 @@
 
 #include "devexp/tables.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
-#include "ttiom/ops/rounding.hpp"
 #include "ttiom/ops/row_write.hpp"
 
 namespace ttiom {
@@ -446,7 +445,7 @@ struct HotExpertFfn::State {
     }
 
     // The Numerics (Spec § Numerics) over one pass's buffers, into v.y: the gate and up GEMMs, the SiLU-GLU and the
-    // routing weight in fp32, bf16 and FP8 rounding (shape.round_fp8), the down GEMM. Scan mode (no indices) reads all
+    // routing weight in fp32, bf16 rounding of h, and the down GEMM. Scan mode (no indices) reads all
     // of x against every slot, the mask selecting the active ones (inactive places +0 on every call); grouped mode
     // reads x as the pass's groups, group g against slot indices[g], padding groups included (their zero rows and
     // weights make their rows 0). Both shapes run this one chain, so prefill adds each row's picks with the bits of the
@@ -478,9 +477,6 @@ struct HotExpertFfn::State {
         // The routing weight before w2, as REF: a row without a pick in the slot gets exactly 0 there.
         ttnn::multiply(v.gate32, weights, DataType::FLOAT32, std::nullopt, v.gate32);
         ttnn::typecast(v.gate32, DataType::BFLOAT16, std::nullopt, v.h);
-        if (shape.round_fp8) {
-            ops::round_fp8_e4m3(v.h, v.h);
-        }
         hot(mode, v.h, slots.down, select, v.y);
     }
 

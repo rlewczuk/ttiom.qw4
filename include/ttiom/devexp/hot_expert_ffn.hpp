@@ -30,8 +30,8 @@ struct HotPick {
 class HotExpertFfn {
 public:
     // Fixed buffers for the 32-row shape and for max_rows rows with shape.k picks each (max_rows:
-    // dense::Config::chunk_tokens, DENSE's prefill rows; a multiple of 32), at the shape's dims (multiples of 64),
-    // clamp (swiglu_limit; 0: none) and FP8 rounding of h (round_fp8), its GEMMs on hot (the DeviceForm's).
+    // dense::Config::chunk_tokens, DENSE's prefill rows; a multiple of 32), at the shape's dims (multiples of 64) and
+    // clamp (swiglu_limit; 0: none), its GEMMs on hot (the DeviceForm's).
     HotExpertFfn(ttnn::MeshDevice& device, const moe::MoeShape& shape, moe::HotKernel hot, int max_rows);
     HotExpertFfn(const HotExpertFfn&) = delete;
     HotExpertFfn& operator=(const HotExpertFfn&) = delete;
@@ -72,7 +72,7 @@ public:
     // Device part (MoE hot): only enqueues device work, on the calling (step) thread; at R = 32 the same ops on the
     // same buffers whatever the picks, per variant, so DENSE captures each variant in segment B_L.
     // slots: Coded Form, [1, count, P, 272] UINT32 ROW_MAJOR per matrix (P: the matrix's pages in the hot kernel's
-    // form). x: bf16 [1, 1, R, dim] TILE, the MoE input as the recipe made it (DeepSeek's FP8-rounded). out: fp32 [1,
+    // form). x: bf16 [1, 1, R, dim] TILE, the MoE input as the recipe made it. out: fp32 [1,
     // 1, R, dim] TILE, preallocated by the caller and overwritten:
     //      row r = sum over r's picks of weight * FFN_slot(x[r]), in ascending slot order; rows without picks
     //      are 0.

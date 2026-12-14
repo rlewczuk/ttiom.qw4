@@ -806,10 +806,10 @@ int synthetic_mode(
         if (stream && ceiling.count(p.set) == 0) {
             ceiling[p.set] = stream_gbps(pool);
         }
-        const ttiom::moe::MoeShape shape{1, s.experts, s.k, s.dim, s.inter, 0.0F, false};
-        const auto kernel = bfp8 ? hd::make_bfp8_kernel(shape, pool, max_rows)
-                                 : hd::make_mxfp4_kernel(
-                                       hd::Mxfp4Layout{1, s.experts, s.k, 0.0F, s.dim, s.inter, false}, pool, max_rows);
+        const ttiom::moe::MoeShape shape{1, s.experts, s.k, s.dim, s.inter, 0.0F};
+        const auto kernel =
+            bfp8 ? hd::make_bfp8_kernel(shape, pool, max_rows)
+                 : hd::make_mxfp4_kernel(hd::Mxfp4Layout{1, s.experts, s.k, 0.0F, s.dim, s.inter}, pool, max_rows);
         for (auto c : cases) {
             std::vector<int> experts_of;  // distinct experts per set
             for (auto& set : c.sets) {

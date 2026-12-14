@@ -82,8 +82,7 @@ float silu(float v) { return v / (1.0F + std::exp(-v)); }
 
 }  // namespace
 
-std::vector<float> pick_outputs(
-    std::span<const float> x, std::span<const Pick> picks, int dim, float limit, bool round_fp8) {
+std::vector<float> pick_outputs(std::span<const float> x, std::span<const Pick> picks, int dim, float limit) {
     if (dim <= 0 || x.size() % dim != 0) {
         throw std::invalid_argument("devexp::pick_outputs: x is not [rows, dim]");
     }
@@ -128,9 +127,6 @@ std::vector<float> pick_outputs(
                 }
                 h[i] = round_bf16(weight * (silu(g) * u));
             }
-        }
-        if (round_fp8) {
-            h = act_quant_fp8(std::span<const float>(h));
         }
         std::vector<float> y(static_cast<std::size_t>(m) * dim);
         gemm(h.data(), m, ffn->down, y.data());

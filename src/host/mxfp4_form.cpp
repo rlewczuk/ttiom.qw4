@@ -64,7 +64,6 @@ public:
         x_bytes_(x_bytes_of(layout)),
         h_bytes_(h_bytes_of(layout)),
         matrix_stride_(mxfp4_matrix_stride(layout.inter, layout.dim)),
-        quantize_(layout.round_fp8 ? &mxfp4::quantize_row : &mxfp4::round_row),
         xa_(static_cast<std::size_t>(max_rows) * x_bytes_),
         ha_(static_cast<std::size_t>(table_.max_picks()) * h_bytes_),
         sweep_(pool, units(), layout.experts) {}
@@ -134,12 +133,12 @@ private:
         const Mxfp4Kernel& m = *static_cast<const Mxfp4Kernel*>(ctx);
         const int r1 = std::min(m.n_rows_, static_cast<int>(task + 1) * quantize_rows);
         for (int r = static_cast<int>(task) * quantize_rows; r < r1; ++r) {
-            m.quantize_(
+            mxfp4::round_row(
                 m.x_data_ + static_cast<std::size_t>(r) * m.hidden_, m.hidden_, const_cast<std::byte*>(m.x_row(r)));
         }
     }
 
-    // 2. g, u and h per (expert, 64 columns of N); each tile row of 32 columns is one act_quant block of h.
+    // 2. g, u and h per (expert, 64 columns of N); each tile row of 32 columns is one block of h.
     static void gate_up_unit(void* ctx, int a, int unit, int /*worker*/) {
         const Mxfp4Kernel& m = *static_cast<const Mxfp4Kernel*>(ctx);
         const PickTable& t = m.table_;
@@ -169,7 +168,7 @@ private:
                 mxfp4::rows_dot(up, k_tiles, tr, n, acts, up_);
                 for (int i = 0; i < n; ++i) {
                     mxfp4::h_block(g[i], u[i], t.slot_weight()[s0 + i], limit, h);
-                    m.quantize_(h, 32, m.h_slot(s0 + i) + mxfp4::act_bytes(32 * tr));
+                    mxfp4::round_row(h, 32, m.h_slot(s0 + i) + mxfp4::act_bytes(32 * tr));
                 }
             }
         }
@@ -215,9 +214,8 @@ private:
     int hidden_;  // K of gate and up, N of down
     int inter_;   // N of gate and up, K of down
     std::size_t x_bytes_, h_bytes_, matrix_stride_;
-    void (*quantize_)(const float*, int, std::byte*);  // x and h to the activation form: act_quant or bf16 only
-    Scratch xa_;                                       // max_rows × x_bytes_: x in the kernel's form
-    Scratch ha_;                                       // max_picks × h_bytes_: h per slot
+    Scratch xa_;  // max_rows × x_bytes_: x in bf16
+    Scratch ha_;  // max_picks × h_bytes_: h per slot in bf16
     JobTimes times_;
     std::chrono::steady_clock::time_point started_;
 
@@ -238,8 +236,7 @@ public:
             .expert_used_count = shape.k,
             .limit = shape.swiglu_limit,
             .dim = shape.dim,
-            .inter = shape.inter,
-            .round_fp8 = shape.round_fp8};
+            .inter = shape.inter};
     }
 
     FormKind kind() const override { return FormKind::mxfp4; }

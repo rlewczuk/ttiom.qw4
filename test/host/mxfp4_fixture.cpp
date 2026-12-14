@@ -163,7 +163,7 @@ GgmlCheck ggml_check(
         yp[r] = y.data() + static_cast<std::size_t>(r) * N;
     }
     on_threads(
-        n_rows, [&](int r) { mx::quantize_row(x.data() + static_cast<std::size_t>(r) * K, K, acts.data() + ab * r); });
+        n_rows, [&](int r) { mx::round_row(x.data() + static_cast<std::size_t>(r) * K, K, acts.data() + ab * r); });
     std::vector<int> tile_rows;
     if (edge_only) {
         tile_rows = {0, N / 32 - 1};

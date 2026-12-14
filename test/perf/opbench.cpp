@@ -82,22 +82,16 @@
 #include "qsa_attention_reference.hpp"
 #include "qsa_index_list_reference.hpp"
 #include "ops/block_norm/block_norm_detail.hpp"
-#include "ops/hc_mixes/hc_mixes_detail.hpp"
-#include "ops/index_list/index_list_detail.hpp"
 #include "ops/qsa_attention/qsa_attention_detail.hpp"
 #include "ops/qsa_index_list/qsa_index_list_detail.hpp"
-#include "ops/sinkhorn/sinkhorn_detail.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
-#include "ttiom/ops/index_candidates.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/ops/gdn_step.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
-#include "ttiom/ops/rounding.hpp"
 #include "ttiom/ops/row_write.hpp"
-#include "ttiom/ops/sinkhorn.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 
 namespace {
@@ -705,202 +699,8 @@ void add_head(Table& t) {
          }});
 }
 
-// ---- HC's mixes projection: x [R,20480] (bf16 hi, lo) · fn [20480,24] (hi, lo), fp32 HiFi4 (mix_projection) --------
-
 constexpr std::uint32_t kStreamsW = 4 * kDim;  // 20480
-constexpr std::uint32_t kMixes = 24;
-constexpr auto kPitch =
-    static_cast<std::uint32_t>(ttiom::dense::kColumnPitch);  // the mixes' column pitch (sinkhorn.hpp)
-
-float bf16_value(std::uint16_t bits) { return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16); }
-
-// x and fn split into bf16 halves on the host (ttiom::dense::split_bf16), as hc_reference::mix_projection and the
-// loader do; kept as the fp32 values of the halves so that they can be stacked and padded.
-struct MixOperands {
-    std::vector<float> x_hi, x_lo, fn_hi, fn_lo;  // [R, 20480], [20480, 24]
-
-    MixOperands() {
-        const auto halves = [](const std::vector<float>& v, std::vector<float>& hi, std::vector<float>& lo) {
-            std::vector<std::uint16_t> h(v.size()), l(v.size());
-            ttiom::dense::split_bf16(v, h, l);
-            hi.resize(v.size());
-            lo.resize(v.size());
-            std::transform(h.begin(), h.end(), hi.begin(), bf16_value);
-            std::transform(l.begin(), l.end(), lo.begin(), bf16_value);
-        };
-        halves(normal(std::size_t{R} * kStreamsW, 1.0f, 1), x_hi, x_lo);
-        halves(normal(std::size_t{kStreamsW} * kMixes, 0.02f, 2), fn_hi, fn_lo);
-    }
-};
-
-Tensor project(const Tensor& a, const Tensor& b, const std::optional<Tensor>& out) {
-    return linear(a, b, MathFidelity::HiFi4, DataType::FLOAT32, out);
-}
-
-struct MixTensors {
-    Tensor xh, xl, fh, fl, m;  // m: today's [R,24] fp32 result
-
-    MixTensors(ttnn::MeshDevice& d, const MixOperands& o) :
-        xh(upload(d, o.x_hi, {R, kStreamsW}, DataType::BFLOAT16)),
-        xl(upload(d, o.x_lo, {R, kStreamsW}, DataType::BFLOAT16)),
-        fh(upload(d, o.fn_hi, {kStreamsW, kMixes}, DataType::BFLOAT16)),
-        fl(upload(d, o.fn_lo, {kStreamsW, kMixes}, DataType::BFLOAT16)),
-        m(zeros(d, {R, kMixes}, DataType::FLOAT32)) {}
-
-    // today: hi·hi + hi·lo + lo·hi, as hc::mixes
-    void today() const {
-        project(xh, fh, m);
-        ttnn::add(m, project(xh, fl, std::nullopt), std::nullopt, std::nullopt, m);
-        ttnn::add(m, project(xl, fh, std::nullopt), std::nullopt, std::nullopt, m);
-    }
-};
-
-void add_hc_mixes(Table& t) {
-    t.push_back({"hc_mixes/today-3mm-2add", 20, 0, [](ttnn::MeshDevice& d) {
-                     const auto m = std::make_shared<MixTensors>(d, MixOperands());
-                     return Case{.run = [m] { m->today(); }};
-                 }});
-    t.push_back({"hc_mixes/one-matmul", 20, 0, [](ttnn::MeshDevice& d) {
-                     const auto m = std::make_shared<MixTensors>(d, MixOperands());
-                     return Case{.run = [m] { project(m->xh, m->fh, m->m); }};
-                 }});
-    // K split S ways by page views ([1,S,R,K/S] · [1,S,K/S,24], batched), the partials summed over the batch.
-    for (const std::uint32_t S : {10U, 20U, 40U}) {
-        t.push_back({"hc_mixes/ksplit-S" + std::to_string(S), 20, 0, [S](ttnn::MeshDevice& d) {
-                         const auto m = std::make_shared<MixTensors>(d, MixOperands());
-                         const std::uint32_t Kc = kStreamsW / S;
-                         const PageView xhv = page_view(m->xh, {1, S, R, Kc}), xlv = page_view(m->xl, {1, S, R, Kc});
-                         const PageView fhv = page_view(m->fh, {1, S, Kc, kMixes}),
-                                        flv = page_view(m->fl, {1, S, Kc, kMixes});
-                         const Tensor out = zeros(d, {R, kMixes}, DataType::FLOAT32);
-                         const auto run = [=] {
-                             const auto part = [](const Tensor& a, const Tensor& b) {
-                                 return ttnn::sum(
-                                     ttnn::matmul(
-                                         a,
-                                         b,
-                                         false,
-                                         false,
-                                         std::nullopt,
-                                         DataType::FLOAT32,
-                                         std::nullopt,
-                                         std::nullopt,
-                                         matmul_config(MathFidelity::HiFi4)),
-                                     1,
-                                     true);
-                             };
-                             const Tensor a = part(xhv.view, fhv.view), b = part(xhv.view, flv.view),
-                                          c = part(xlv.view, fhv.view);
-                             ttnn::add(a, b, std::nullopt, std::nullopt, out);
-                             ttnn::add(out, c, std::nullopt, std::nullopt, out);
-                         };
-                         return Case{.run = run, .check = [m, run, out] {
-                                         m->today();
-                                         run();
-                                         return rel_l2(out, m->m);
-                                     }};
-                     }});
-    }
-    // The three products as one: [x_hi; x_lo] [2R,20480] · [fn_hi | fn_lo] [20480,64] (each half in its own 32
-    // columns, so every slice starts on a tile), hi·hi + hi·lo + lo·hi taken from three of the 4 output tiles.
-    const auto stacked = [](ttnn::MeshDevice& d, bool with_sum) {
-        const MixOperands o;
-        const auto m = std::make_shared<MixTensors>(d, o);
-        std::vector<float> xs(o.x_hi);
-        xs.insert(xs.end(), o.x_lo.begin(), o.x_lo.end());
-        std::vector<float> fs(std::size_t{kStreamsW} * 64, 0.0f);
-        for (std::size_t k = 0; k < kStreamsW; ++k) {
-            for (std::size_t j = 0; j < kMixes; ++j) {
-                fs[(k * 64) + j] = o.fn_hi[(k * kMixes) + j];
-                fs[(k * 64) + 32 + j] = o.fn_lo[(k * kMixes) + j];
-            }
-        }
-        const Tensor x2 = upload(d, std::move(xs), {2 * R, kStreamsW}, DataType::BFLOAT16);
-        const Tensor f2 = upload(d, std::move(fs), {kStreamsW, 64}, DataType::BFLOAT16);
-        const Tensor out4 = zeros(d, {2 * R, 64}, DataType::FLOAT32);
-        const Tensor out = zeros(d, {R, kMixes}, DataType::FLOAT32);
-        const auto run = [=](bool sum) {
-            project(x2, f2, out4);
-            if (sum) {
-                ttnn::add(
-                    slice(out4, {0, 0, 0, 0}, {1, 1, R, kMixes}),
-                    slice(out4, {0, 0, 0, 32}, {1, 1, R, 32 + kMixes}),
-                    std::nullopt,
-                    std::nullopt,
-                    out);
-                ttnn::add(out, slice(out4, {0, 0, R, 0}, {1, 1, 2 * R, kMixes}), std::nullopt, std::nullopt, out);
-            }
-        };
-        return Case{
-            .run = [run, with_sum] { run(with_sum); },
-            .check =
-                [m, run, out] {
-                    m->today();
-                    run(true);
-                    return rel_l2(out, m->m);
-                }};
-    };
-    t.push_back({"hc_mixes/stacked", 20, 0, [stacked](ttnn::MeshDevice& d) { return stacked(d, true); }});
-    t.push_back({"hc_mixes/stacked-matmul", 20, 0, [stacked](ttnn::MeshDevice& d) { return stacked(d, false); }});
-}
-
-// ---- hc_mixes op: ttiom::ops::hc_mixes against the composite it replaced (hc_reference::mix_projection) ------------
-
-struct HcMixesOp {
-    static constexpr float kEps = 1e-6f;  // norm_eps
-    Tensor streams, fn_hi, fn_lo, mixes, x_hi, x_lo, today;
-
-    HcMixesOp(ttnn::MeshDevice& d, std::uint32_t rows) :
-        streams(rnd(d, {rows, kStreamsW}, DataType::FLOAT32)),
-        fn_hi(zeros(d, {kStreamsW, kMixes}, DataType::BFLOAT16)),
-        fn_lo(zeros(d, {kStreamsW, kMixes}, DataType::BFLOAT16)),
-        mixes(zeros(d, {rows, kMixes}, DataType::FLOAT32)),
-        x_hi(zeros(d, {rows, kStreamsW}, DataType::BFLOAT16)),
-        x_lo(zeros(d, {rows, kStreamsW}, DataType::BFLOAT16)),
-        today(zeros(d, {rows, kMixes}, DataType::FLOAT32)) {
-        const MixOperands o;
-        fn_hi = upload(d, o.fn_hi, {kStreamsW, kMixes}, DataType::BFLOAT16);
-        fn_lo = upload(d, o.fn_lo, {kStreamsW, kMixes}, DataType::BFLOAT16);
-    }
-
-    void op(std::uint32_t chunks) const { ttiom::ops::detail::hc_mixes(streams, fn_hi, fn_lo, kEps, mixes, chunks); }
-
-    void composite() const { hc_reference::mix_projection(streams, fn_hi, fn_lo, kEps, x_hi, x_lo, today); }
-};
-
-// op-*: the op at the grid's default C (check: rel L2 to the composite); op-r32-c<C>: the C sweep at R = 32.
-void add_hc_mixes_op(Table& t) {
-    const auto op = [](std::uint32_t rows, std::uint32_t chunks) {
-        return [rows, chunks](ttnn::MeshDevice& d) {
-            const auto m = std::make_shared<HcMixesOp>(d, rows);
-            return Case{
-                .run = [m, chunks] { m->op(chunks); },
-                .check =
-                    [m, chunks] {
-                        m->op(chunks);
-                        m->composite();
-                        return rel_l2(m->mixes, m->today);
-                    }};
-        };
-    };
-    for (const std::uint32_t rows : {R, kChunk}) {
-        const std::string at = rows == R ? "r32" : "r2048";
-        const int reps = rows == R ? 20 : 4;
-        t.push_back({"hc_mixes/op-" + at, reps, 0, op(rows, 0), rows});
-        t.push_back(
-            {"hc_mixes/composite-" + at,
-             reps,
-             0,
-             [rows](ttnn::MeshDevice& d) {
-                 const auto m = std::make_shared<HcMixesOp>(d, rows);
-                 return Case{.run = [m] { m->composite(); }};
-             },
-             rows});
-    }
-    for (const std::uint32_t chunks : {20U, 32U, 40U, 80U}) {
-        t.push_back({"hc_mixes/op-r32-c" + std::to_string(chunks), 20, 0, op(R, chunks), R});
-    }
-}
+constexpr auto kPitch = static_cast<std::uint32_t>(ttiom::dense::kColumnPitch);
 
 // ---- rms: rms_scale's Σ x² over a row of fp32 (hc.cpp rms_scale) -------------------------------------------------
 
@@ -1388,39 +1188,6 @@ void add_qwen_narrow(Table& t) {
     add_qwen_head_tail(t);
 }
 
-// ---- round_*: ttiom's rounding ops at every shape the decode step calls them with, against a typecast ------------
-// <op>/<tag>-op is the call site's op on that tensor, <op>/<tag>-typecast-bound a bf16 -> fp32 typecast of the same
-// tensor (the bound OP-ROUNDING aims at). Bits are rounding_device's, not checked here.
-
-void add_rounding(Table& t) {
-    using ttiom::ops::Fp4Scale;
-    const auto add = [&t](
-                         const std::string& op, const std::string& tag, const std::vector<std::uint32_t>& d, int reps) {
-        t.push_back({op + "/" + tag + "-op", reps, 0, [op, d](ttnn::MeshDevice& dev) {
-                         const Tensor x = rnd(dev, d, DataType::BFLOAT16);
-                         const Tensor out = zeros(dev, d, DataType::BFLOAT16);
-                         if (op == "round_fp8") {
-                             return Case{.run = [=] { ttiom::ops::round_fp8_e4m3(x, out); }};
-                         }
-                         const Fp4Scale s = op == "round_fp4_32" ? Fp4Scale::E8M0_per32 : Fp4Scale::E4M3_per16;
-                         return Case{.run = [=] { ttiom::ops::round_fp4_e2m1(x, out, s); }};
-                     }});
-        t.push_back({op + "/" + tag + "-typecast-bound", reps, 0, [d](ttnn::MeshDevice& dev) {
-                         const Tensor x = rnd(dev, d, DataType::BFLOAT16);
-                         return Case{.run = [=] { ttnn::typecast(x, DataType::FLOAT32); }};
-                     }});
-    };
-    add("round_fp8", "al", {1, 64, R, 512}, 10);     // attention's o before wo_a
-    add("round_fp8", "oa", {R, 8192}, 20);           // attention's o_a before wo_b
-    add("round_fp8", "engram", {R, 6144}, 20);       // Engram
-    add("round_fp8", "x", {R, kDim}, 20);            // a [R,5120] block input (attention, router)
-    add("round_fp8", "h", {R, 2304}, 20);            // the Shared Expert's h
-    add("round_fp8", "qa", {R, 1280}, 20);           // attention's q_a
-    add("round_fp4_32", "iq", {1, 32, R, 128}, 20);  // the indexer's q
-    add("round_fp4_32", "ik", {R, 128}, 20);         // the indexer's k
-    add("round_fp4_16", "kv", {R, 512}, 20);         // the compressor's rows
-}
-
 // ---- attn_glue: the attention stage's head layouts and RoPE (attention.cpp, attention/rope.cpp) -------------------
 
 // Today's composites as the stage ran them before ATTN-GLUE, kept here so a rerun still shows the before.
@@ -1655,7 +1422,6 @@ void add_sdpa_glue(Table& t) {
                          const auto chain = [=](bool in_l1, const Tensor& oa) {  // attention.cpp:203-221
                              Tensor o = tilize(o_rm, in_l1);
                              ttiom::dense::rope(o, r.cos, r.sin, r.trans, {});
-                             ttiom::ops::round_fp8_e4m3(o, o);
                              lin->run(ttiom::dense::page_view(o, shape({1, 8, R, 4096})), w, oa);
                              o.deallocate();
                          };
@@ -1799,53 +1565,6 @@ void add_block_norm(Table& t) {
     t.push_back({"block_norm/g2048-w8192-bf16-r2048", 4, 0, grouped(kChunk, 8192, 2048, false, 0), kChunk});
 }
 
-// ---- index_list: ttiom::ops::index_list on synthetic window_slots, perm, picks and bases
-
-void add_index_list(Table& t) {
-    const auto bench = [](std::uint32_t rows, bool with_picks, std::uint32_t chunks) {
-        return [=](ttnn::MeshDevice& d) {
-            constexpr std::uint32_t rb = 1024;
-            constexpr std::uint32_t cb = 8192;
-            std::vector<std::uint32_t> host_slots(std::size_t{rows} * 128);
-            std::vector<std::uint32_t> host_perm(std::size_t{rows} * 640);
-            std::vector<std::uint32_t> host_picks(std::size_t{rows} * 512, 0xFFFF'FFFF);
-            std::mt19937 rng(20);
-            for (std::uint32_t i = 0; i < rows; ++i) {
-                for (std::uint32_t j = 0; j < 128; ++j) {
-                    host_slots[(std::size_t{i} * 128) + j] = (i + j) % 128;
-                }
-                for (std::uint32_t j = 0; j < 640; ++j) {
-                    host_perm[(std::size_t{i} * 640) + j] = with_picks ? j : (j < 128 ? j : 640U);
-                }
-                std::vector<std::uint32_t> ids(512);
-                std::iota(ids.begin(), ids.end(), 0U);
-                std::shuffle(ids.begin(), ids.end(), rng);
-                std::copy_n(ids.begin(), 512, host_picks.begin() + (std::ptrdiff_t{i} * 512));
-            }
-            const auto u32 = [&](const std::vector<std::uint32_t>& v, std::uint32_t width) {
-                const tt::tt_metal::TensorSpec spec(
-                    shape({rows, width}),
-                    tt::tt_metal::TensorLayout(
-                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
-                return Tensor::from_vector(v, spec, &d);
-            };
-            const Tensor slots = u32(host_slots, 128);
-            const Tensor perm = u32(host_perm, 640);
-            const Tensor picks = u32(host_picks, 512);
-            const Tensor out = zeros(d, {rows, 640}, DataType::UINT32, Layout::ROW_MAJOR);
-            return Case{.run = [=] {
-                ttiom::ops::detail::index_list(slots, rb, with_picks ? &picks : nullptr, cb, perm, out, chunks);
-            }};
-        };
-    };
-    t.push_back({"index_list/op-r32", 20, 0, bench(R, true, 0)});
-    t.push_back({"index_list/op-r32-nopicks", 20, 0, bench(R, false, 0)});
-    t.push_back({"index_list/op-r2048", 4, 0, bench(kChunk, true, 0), kChunk});
-    for (const std::uint32_t chunks : {1U, 2U, 3U, 4U}) {
-        t.push_back({"index_list/op-r32-c" + std::to_string(chunks), 20, 0, bench(R, true, chunks)});
-    }
-}
-
 // ---- qsa_index_list: ttiom::ops::qsa_index_list at K = 512, checked bitwise against the host reference. full: every
 // row 512 distinct random block ids and tc 3; half: 256 ids, then skip_row lanes, and tc 3. chunks 0: the default C.
 
@@ -1892,96 +1611,6 @@ void add_qsa_index_list(Table& t) {
     t.push_back({"qsa_index_list/r2048-half", 4, 0, bench(kChunk, 256, 0), kChunk});
     for (const std::uint32_t chunks : {1U, 2U, 3U, 4U}) {
         t.push_back({"qsa_index_list/r32-full-c" + std::to_string(chunks), 20, 0, bench(R, 512, chunks)});
-    }
-}
-
-// ---- index_candidates: ttiom::ops::candidate_block_maxima and mask_candidate_blocks, R = 32, on random finite scores.
-// v1-L<L>: one valid_len L at T = 131,104 (layer 20's key capacity), pins at each row's last valid block, candidates
-// random blocks below L / 8. ranges-L<L>: the range forms at T = 32 L + 32, row i at start i L with length L, W = L
-// (32 Sessions' regions), pins and candidates likewise in the row's region. The mask runs in place, so later calls
-// mask masked values (the same reads and writes).
-
-void add_index_candidates(Table& t) {
-    constexpr std::uint32_t kFull = 131'104, kIds = 2048;
-    const auto bench = [](std::uint32_t L, bool mask, bool ranges) {
-        return [=](ttnn::MeshDevice& d) {
-            // The shape as given (pin is rank 1, the table rank 2).
-            const auto u32 = [&](const std::vector<std::uint32_t>& v, const std::vector<std::uint32_t>& dims) {
-                const tt::tt_metal::TensorSpec spec(
-                    ttnn::Shape(ttsl::SmallVector<std::uint32_t>(dims.begin(), dims.end())),
-                    tt::tt_metal::TensorLayout(
-                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
-                return Tensor::from_vector(v, spec, &d);
-            };
-            const std::uint32_t T = ranges ? (32 * L) + 32 : kFull;
-            const Tensor scores = rnd(d, {R, T}, DataType::BFLOAT16, 1.0f, Layout::ROW_MAJOR);
-            // Row i's first block: 0 for v1, i L / 8 in its region for the range forms.
-            const auto base = [&](std::uint32_t i) { return ranges ? i * L / 8 : 0; };
-            std::vector<std::uint32_t> pins(R), table;
-            for (std::uint32_t i = 0; i < R; ++i) {
-                pins[i] = base(i) + ((L - 1) / 8);
-                table.insert(table.end(), {ranges ? i * L : 0, L});
-            }
-            const Tensor pin = u32(pins, {R});
-            const Tensor valid_len = u32({L}, {1, 1});
-            const Tensor range_table = u32(table, {R, 2});
-            std::mt19937 rng(L);
-            std::vector<std::uint32_t> ids(std::size_t{R} * kIds);
-            for (std::size_t k = 0; k < ids.size(); ++k) {
-                ids[k] = base(static_cast<std::uint32_t>(k / kIds)) + static_cast<std::uint32_t>(rng() % (L / 8));
-            }
-            const Tensor candidates = u32(ids, {1, 1, R, kIds});
-            if (ranges && mask) {
-                return Case{.run = [=] { ttiom::ops::mask_candidate_blocks(scores, {range_table, L}, candidates, 0); }};
-            }
-            if (ranges) {
-                return Case{.run = [=] { (void)ttiom::ops::candidate_block_maxima(scores, {range_table, L}, pin, 0); }};
-            }
-            if (mask) {
-                return Case{.run = [=] { ttiom::ops::mask_candidate_blocks(scores, valid_len, candidates, 0); }};
-            }
-            return Case{.run = [=] { (void)ttiom::ops::candidate_block_maxima(scores, valid_len, pin, 0); }};
-        };
-    };
-    for (const std::uint32_t L : {4096U, 16384U}) {
-        const std::string l = "-L" + std::to_string(L);
-        t.push_back({"index_candidates/maxima-v1" + l, 20, 0, bench(L, false, false)});
-        t.push_back({"index_candidates/mask-v1" + l, 20, 0, bench(L, true, false)});
-        t.push_back({"index_candidates/maxima-ranges" + l, 20, 0, bench(L, false, true)});
-        t.push_back({"index_candidates/mask-ranges" + l, 20, 0, bench(L, true, true)});
-    }
-}
-
-// ---- sinkhorn: ttiom::ops::split_sinkhorn, mixes and outputs interleaved in L1 at R = 32 (as the decode step
-// buffers), DRAM at 2,048. op-*: the default cores a tile; s<S>-r32: S cores a tile, differing: vs S = 1.
-
-void add_sinkhorn(Table& t) {
-    const auto bench = [](std::uint32_t rows, std::uint32_t cores_per_tile) {
-        return [=](ttnn::MeshDevice& d) {
-            const MemoryConfig mc =
-                rows == R ? MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1} : MemoryConfig{};
-            const Tensor m = ttnn::to_memory_config(rnd(d, {rows, kMixes}, DataType::FLOAT32), mc);
-            const auto out = [&](std::uint32_t width) {
-                return zeros(d, {rows, width}, DataType::FLOAT32, Layout::TILE, mc);
-            };
-            const Tensor pre = out(4 * kPitch), post = out(4 * kPitch), comb = out(16 * kPitch);
-            const ttiom::ops::SinkhornParams p{.scale = {0.5f, 0.5f, 0.5f}, .base = {}, .iters = 20, .eps = 1e-6f};
-            const auto run = [=] { ttiom::ops::detail::split_sinkhorn(m, p, pre, post, comb, cores_per_tile); };
-            if (cores_per_tile <= 1) {
-                return Case{.run = run};
-            }
-            const Tensor want_pre = out(4 * kPitch), want_post = out(4 * kPitch), want_comb = out(16 * kPitch);
-            return Case{.run = run, .differing = [=] {
-                            ttiom::ops::detail::split_sinkhorn(m, p, want_pre, want_post, want_comb, 1);
-                            run();
-                            return differing(pre, want_pre) + differing(post, want_post) + differing(comb, want_comb);
-                        }};
-        };
-    };
-    t.push_back({"sinkhorn/op-r32", 20, 0, bench(R, 0)});
-    t.push_back({"sinkhorn/op-r2048", 4, 0, bench(kChunk, 0), kChunk});
-    for (const std::uint32_t s : {1U, 2U, 3U, 5U, 9U, 17U}) {
-        t.push_back({"sinkhorn/s" + std::to_string(s) + "-r32", 20, 0, bench(R, s)});
     }
 }
 
@@ -2084,7 +1713,7 @@ std::vector<std::uint32_t> mx_spread(std::uint32_t n, std::uint32_t count = kMxS
     return v;
 }
 
-// FP8-grid activations [rows, K] (act_quant of a bf16 normal sample; sigma 1.0 for gate and up, 0.05 for down's h).
+// bf16 activations [rows, K] (normal sample rounded to bf16; sigma 1.0 for gate and up, 0.05 for down's h).
 std::vector<float> mx_fp8_rows(std::size_t rows, std::size_t cols, std::uint32_t seed, float sigma) {
     std::mt19937 gen(seed);
     std::normal_distribution<float> nd(0.0F, sigma);
@@ -2092,7 +1721,7 @@ std::vector<float> mx_fp8_rows(std::size_t rows, std::size_t cols, std::uint32_t
     for (auto& v : x) {
         v = ttiom::test::devexp::round_bf16(nd(gen));
     }
-    return ttiom::test::devexp::act_quant_fp8(std::span<const float>(x));
+    return x;
 }
 
 // out[r, n] = sum_k x[r, k] W[n, k] in double for the rows of x [rows, K] (test_mxfp4_matmul.cpp's host_mm); threads
@@ -2153,7 +1782,7 @@ double mx_check(
     return std::sqrt(d2 / std::max(w2, 1e-30));
 }
 
-double mx_bound(DataType out) { return out == DataType::FLOAT32 ? 1e-3 : 4e-3; }
+double mx_bound(DataType out) { return out == DataType::FLOAT32 ? 5e-3 : 6e-3; }
 
 Tensor mx_x(ttnn::MeshDevice& dev, const std::vector<float>& x, const std::vector<std::uint32_t>& d) {
     return Tensor::from_vector(x, mx_spec(DataType::BFLOAT16, Layout::TILE, d), &dev);
@@ -2433,9 +2062,8 @@ void add_mxfp4_matmul(Table& t) {
 // expert dims, gate [512, 2048] (up is gate's shape) and down [2048, 512]; each case beside its twin mx-<case>,
 // mxfp4_matmul at the same dims, x and picks on make_coded_pages. <m>-scan-n<n>: decode, 32 rows on n of the 64
 // slots (i · 64 / n), shared x and bf16 out for gate, per-slot h and fp32 out for down; <m>-grouped-mg<Mg>-g<n>:
-// prefill, n groups of Mg rows on slots i · 64 / n. x: random bf16 (sigma 1.0 gate, 0.05 down), no FP8 rounding for
-// bfp8 (HiFi4: exact products); the mx twins' rounded to FP8 as the Hot path's (LoFi drops bf16 x's low bits, over
-// the bounds).
+// prefill, n groups of Mg rows on slots i · 64 / n. x: random bf16 (sigma 1.0 gate, 0.05 down); LoFi on mxfp4
+// drops bf16 x's low bits (~0.0041 rel L2 in fp32 out, ~0.0048 in bf16 out), while HiFi4 on bfp8 is exact.
 // check: rel L2 against an fp64 host matmul on the decoded pages, with the op tests' bounds. GB/s: the active pages'
 // read rate.
 
@@ -2811,20 +2439,14 @@ Table benches() {
     add_qwen_matmuls(t);
     add_wo_a(t);
     add_head(t);
-    add_hc_mixes(t);
-    add_hc_mixes_op(t);
     add_rms(t);
     add_hc_column(t);
     add_hc_post(t);
     add_hc_pre(t);
     add_block_norm(t);
-    add_index_list(t);
     add_qsa_index_list(t);
-    add_index_candidates(t);
-    add_sinkhorn(t);
     add_head_tail(t);
     add_tile_row_read(t);
-    add_rounding(t);
     add_attn_glue(t);
     add_sdpa_glue(t);
     add_mxfp4_matmul(t);

@@ -262,8 +262,8 @@ std::vector<std::vector<float>> emulate(
             if (here.empty()) {
                 continue;
             }
-            const std::vector<float> y = test::devexp::pick_outputs(
-                c.x_device.empty() ? c.x : c.x_device, here, shape.dim, shape.swiglu_limit, shape.round_fp8);
+            const std::vector<float> y =
+                test::devexp::pick_outputs(c.x_device.empty() ? c.x : c.x_device, here, shape.dim, shape.swiglu_limit);
             for (test::devexp::Pick& p : here) {
                 p.ffn = nullptr;  // row_sums reads row, expert and the outputs only
             }

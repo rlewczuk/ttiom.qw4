@@ -113,7 +113,6 @@ void check_real_shape(const Qwen4Args& a) {
     CHECK(s.moe.dim == 2048);
     CHECK(s.moe.inter == 512);
     CHECK(s.moe.swiglu_limit == 0.0f);
-    CHECK_FALSE(s.moe.round_fp8);
     CHECK(s.vocab == 248320);
 }
 

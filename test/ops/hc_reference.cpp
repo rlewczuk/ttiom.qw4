@@ -7,20 +7,13 @@
 #include <stdexcept>
 #include <vector>
 
-#include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
-#include <ttnn/operations/data_movement/reshape_view/reshape.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/ternary/ternary.hpp>
-#include <ttnn/operations/eltwise/unary/unary.hpp>
-#include <ttnn/operations/matmul/matmul.hpp>
-#include <ttnn/operations/reduction/generic/generic_reductions.hpp>
-#include <ttnn/tensor/tensor_ops.hpp>
 #include <ttnn/types.hpp>
 
-#include "dense/compute_config.hpp"
 #include "dense/tensor_helpers.hpp"
 
 namespace ttiom::test::hc_reference {
@@ -38,36 +31,6 @@ ttnn::Tensor stream(const ttnn::Tensor& streams, std::uint32_t s) {
         ttsl::SmallVector<std::uint32_t>{0, 0, 0, s * W},
         ttsl::SmallVector<std::uint32_t>{1, 1, R, (s + 1) * W},
         ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1});
-}
-
-// hi = bf16(x), lo = bf16(x − hi) on the device (typecast and an fp32 subtract).
-void split(const ttnn::Tensor& x, const ttnn::Tensor& hi, const ttnn::Tensor& lo) {
-    ttnn::typecast(x, ttnn::DataType::BFLOAT16, std::nullopt, hi);
-    // x − hi with both operands fp32: with hi's bf16 tensor as the second operand, the subtract reads x at TF32.
-    ttnn::subtract(x, ttnn::typecast(hi, ttnn::DataType::FLOAT32), ttnn::DataType::BFLOAT16, std::nullopt, lo);
-}
-
-ttnn::Tensor row_sum(const ttnn::Tensor& x) {
-    constexpr std::uint32_t kChunk = 1024;  // the view's chunk width: 32 tiles of a tile row
-    const auto& shape = x.logical_shape();
-    const std::uint32_t R = shape[-2];
-    const std::uint32_t W = shape[-1];
-    if (W % kChunk != 0 || W <= kChunk || R % 32 != 0 || x.layout() != ttnn::Layout::TILE ||
-        x.memory_config() != tt::tt_metal::MemoryConfig{}) {
-        return ttnn::sum(x, -1, true);
-    }
-    const ttnn::Tensor view = dense::page_view(x, ttnn::Shape({R / 32, W / kChunk, 32, kChunk}));
-    const ttnn::Tensor chunks = ttnn::sum(view, -1, true);  // [R/32, W/1024, 32, 1]
-    return ttnn::reshape(ttnn::sum(chunks, 1, true), ttnn::Shape({1, 1, R, 1}));
-}
-
-ttnn::Tensor rms_scale(const ttnn::Tensor& x, float eps) {
-    const auto width = static_cast<float>(x.logical_shape()[-1]);
-    const ttnn::Tensor ss = row_sum(ttnn::multiply(x, x));
-    ttnn::multiply(ss, 1.0f / width, std::nullopt, std::nullopt, ss);
-    ttnn::add(ss, eps, std::nullopt, std::nullopt, ss);
-    ttnn::rsqrt(ss, false, std::nullopt, ss);
-    return ss;
 }
 
 }  // namespace
@@ -112,37 +75,6 @@ void post(
         }
     }
     ttnn::copy(ttnn::concat(y, -1), out);
-}
-
-void mix_projection(
-    const ttnn::Tensor& streams,
-    const ttnn::Tensor& fn_hi,
-    const ttnn::Tensor& fn_lo,
-    float norm_eps,
-    const ttnn::Tensor& x_hi,
-    const ttnn::Tensor& x_lo,
-    const ttnn::Tensor& out) {
-    split(streams, x_hi, x_lo);
-    const auto project = [](const ttnn::Tensor& a, const ttnn::Tensor& b, const std::optional<ttnn::Tensor>& o) {
-        return ttnn::linear(
-            a,
-            b,
-            std::nullopt,
-            false,
-            false,
-            std::nullopt,
-            ttnn::DataType::FLOAT32,
-            std::nullopt,
-            std::nullopt,
-            dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4),
-            std::nullopt,
-            std::nullopt,
-            o);
-    };
-    project(x_hi, fn_hi, out);
-    ttnn::add(out, project(x_hi, fn_lo, std::nullopt), std::nullopt, std::nullopt, out);
-    ttnn::add(out, project(x_lo, fn_hi, std::nullopt), std::nullopt, std::nullopt, out);
-    ttnn::multiply(out, rms_scale(streams, norm_eps), std::nullopt, std::nullopt, out);
 }
 
 }  // namespace ttiom::test::hc_reference

@@ -191,32 +191,10 @@ void tile_row_dot(const std::byte* mat, int ct, int tr, int n_rows, const std::b
 
 // ---- roundings ------------------------------------------------------------------------------------------------
 
-inline std::uint32_t bits_of(float f) {
-    std::uint32_t b;
-    std::memcpy(&b, &f, 4);
-    return b;
-}
 inline float float_of(std::uint32_t b) {
     float f;
     std::memcpy(&f, &b, 4);
     return f;
-}
-
-// act_quant's scale: 2^ceil(log2(max(amax, 1e-4) * fp32(1/448))).
-inline float fp8_scale(float amax) {
-    const float p = std::max(amax, 1e-4F) * (1.0F / 448.0F);
-    const std::uint32_t b = bits_of(p);
-    const int k = static_cast<int>((b >> 23) & 0xFF) - 127 + ((b & 0x7FFFFF) != 0 ? 1 : 0);
-    return float_of(static_cast<std::uint32_t>(k + 127) << 23);
-}
-
-// E4M3 (bias 7, 3 mantissa bits, subnormal step 2^-9), round to nearest even, |q| <= 448.
-inline __m512 e4m3_round(__m512 q) {
-    q = _mm512_min_ps(_mm512_max_ps(q, _mm512_set1_ps(-448.0F)), _mm512_set1_ps(448.0F));
-    const __m512 e = _mm512_max_ps(_mm512_getexp_ps(q), _mm512_set1_ps(-6.0F));  // getexp(0) = -inf
-    const __m512 sh = _mm512_sub_ps(_mm512_set1_ps(3.0F), e);
-    const __m512 r = _mm512_roundscale_ps(_mm512_scalef_ps(q, sh), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    return _mm512_scalef_ps(r, _mm512_sub_ps(_mm512_setzero_ps(), sh));
 }
 
 inline __m512 bf16_round(__m512 v) {
@@ -224,16 +202,6 @@ inline __m512 bf16_round(__m512 v) {
     const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(b, 16), _mm512_set1_epi32(1));
     const __m512i r = _mm512_add_epi32(_mm512_add_epi32(b, _mm512_set1_epi32(0x7FFF)), lsb);
     return _mm512_castsi512_ps(_mm512_and_si512(r, _mm512_set1_epi32(static_cast<int>(0xFFFF0000U))));
-}
-
-// The float path's 32 values of one block, from its bf16-rounded input.
-inline void fp8_block(const float* v, __m512& y0, __m512& y1) {
-    const __m512 v0 = bf16_round(_mm512_loadu_ps(v));
-    const __m512 v1 = bf16_round(_mm512_loadu_ps(v + 16));
-    const float s = fp8_scale(_mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1))));
-    const __m512 vs = _mm512_set1_ps(s);
-    y0 = _mm512_mul_ps(e4m3_round(_mm512_div_ps(v0, vs)), vs);
-    y1 = _mm512_mul_ps(e4m3_round(_mm512_div_ps(v1, vs)), vs);
 }
 
 // exp on AVX-512: 2^n · p(r), r = x − n ln 2 (Cody-Waite), degree-6 polynomial; ~1 ulp over the range silu needs.
@@ -254,19 +222,6 @@ inline __m512 exp512(__m512 x) {
 }
 
 }  // namespace
-
-void quantize_row(const float* v, int n_vals, std::byte* out) {
-    for (int b = 0; b < n_vals / 32; ++b) {
-        __m512 y0, y1;
-        fp8_block(v + std::ptrdiff_t{32} * b, y0, y1);
-        // exact: the upper 16 bits
-        auto* o = reinterpret_cast<std::uint16_t*>(out) + std::ptrdiff_t{32} * b;
-        _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(o), _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_castps_si512(y0), 16)));
-        _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(o + 16), _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_castps_si512(y1), 16)));
-    }
-}
 
 void round_row(const float* v, int n_vals, std::byte* out) {
     for (int b = 0; b < n_vals / 32; ++b) {

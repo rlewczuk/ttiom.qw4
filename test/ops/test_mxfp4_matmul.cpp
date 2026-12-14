@@ -422,7 +422,7 @@ ttnn::Tensor slots_of(const Shape& m) {
     return slot_tensor(pages);
 }
 
-// FP8-grid activations [rows, K] (act_quant of a normal sample; sigma 1.0 for gate and up, 0.05 for down's h).
+// bf16 activations [rows, K] (normal sample rounded to bf16; sigma 1.0 for gate and up, 0.05 for down's h).
 std::vector<float> fp8_rows(std::size_t rows, std::size_t cols, std::uint32_t seed, float sigma) {
     std::mt19937 gen(seed);
     std::normal_distribution<float> nd(0.0F, sigma);
@@ -430,7 +430,7 @@ std::vector<float> fp8_rows(std::size_t rows, std::size_t cols, std::uint32_t se
     for (auto& v : x) {
         v = round_bf16(nd(gen));
     }
-    return act_quant_fp8(std::span<const float>(x));
+    return x;
 }
 
 // out[r, n] = sum_k x[r, k] W[n, k] in double, for the rows of x [rows, K]; threads over the columns.
@@ -475,7 +475,8 @@ Compared compare(std::span<const float> got, std::span<const float> want) {
     return {cov / std::sqrt(((sgg / n) - (sg / n * sg / n)) * ((sww / n) - (sw / n * sw / n))), std::sqrt(d2 / sww)};
 }
 
-// The bounds of MXFP4-MATMUL's mm check against the fp64 reference: bf16 out (rounded once) or fp32 out.
+// The bounds of MXFP4-MATMUL's mm check against the fp64 reference: LoFi drops bf16 x's low bits (~0.0041 rel L2 in
+// fp32 out, ~0.0048 with bf16 out rounding).
 void check_close(std::span<const float> got, std::span<const float> exact, bool fp32) {
     std::vector<float> want(exact.begin(), exact.end());
     if (!fp32) {
@@ -487,7 +488,7 @@ void check_close(std::span<const float> got, std::span<const float> exact, bool 
     CAPTURE(c.pcc);
     CAPTURE(c.rel_l2);
     CHECK(c.pcc >= 0.99999);
-    CHECK(c.rel_l2 <= (fp32 ? 1e-3 : 4e-3));
+    CHECK(c.rel_l2 <= (fp32 ? 5e-3 : 6e-3));
 }
 
 // Rows [first, first + count) of a row-major [*, cols] vector.

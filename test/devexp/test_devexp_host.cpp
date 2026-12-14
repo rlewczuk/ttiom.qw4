@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// DEVEXP's host cases: act_quant edge values, pick tables, and the emulation against a direct fp32 reference on tiny
+// DEVEXP's host cases: bf16 rounding, pick tables, and the emulation against a direct fp32 reference on tiny
 // synthetic slots.
 
 #include <doctest/doctest.h>
@@ -98,12 +98,11 @@ std::vector<float> reference(
         u = std::fmax(std::fmin(round_bf16(u), 10.0F), -10.0F);
         h[n] = round_bf16(weight * (g / (1.0F + std::exp(-g)) * u));
     }
-    const std::vector<float> hq = act_quant_fp8(std::span<const float>(h));
     std::vector<float> y(dim);
     for (int n = 0; n < dim; ++n) {
         float s = 0;
         for (int k = 0; k < inter; ++k) {
-            s += hq[k] * w2[static_cast<std::size_t>(n) * inter + k];
+            s += h[k] * w2[static_cast<std::size_t>(n) * inter + k];
         }
         y[n] = s;
     }
@@ -291,28 +290,6 @@ bool same_pass(const ttiom::devexp::PrefillPass& a, const ttiom::devexp::Prefill
 }  // namespace
 
 TEST_SUITE("host") {
-    TEST_CASE("act_quant_fp8 edge values") {
-        std::vector<float> block(32, 0.0F);
-        block[0] = -0.0F;
-        block[1] = 448.0F;    // amax 448: s = 1
-        block[2] = 17.0F;     // between 16 and 18: ties to even, 16
-        block[3] = 19.0F;     // between 18 and 20: ties to even, 20
-        block[4] = 0x1p-10F;  // half the smallest subnormal step 2^-9: ties to even, +0
-        block[5] = -0x1p-10F;
-        const std::vector<float> y = act_quant_fp8(std::span<const float>(block));
-        CHECK(std::signbit(y[0]));
-        CHECK(y[1] == 448.0F);
-        CHECK(y[2] == 16.0F);
-        CHECK(y[3] == 20.0F);
-        CHECK(y[4] == 0.0F);
-        CHECK(std::signbit(y[5]));
-        CHECK(y[6] == 0.0F);
-        // amax under 1e-4 uses the floor: s = 2^ceil(log2(1e-4 / 448)) = 2^-22.
-        std::vector<float> tiny(32, 0.0F);
-        tiny[0] = 0x1p-20F;
-        CHECK(act_quant_fp8(std::span<const float>(tiny))[0] == 0x1p-20F);
-    }
-
     TEST_CASE("bf16 rounds to nearest even") {
         CHECK(float_to_bf16(1.0F) == 0x3F80);
         CHECK(float_to_bf16(std::bit_cast<float>(0x3F808000U)) == 0x3F80);  // tie, even below

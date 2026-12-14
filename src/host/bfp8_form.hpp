@@ -35,8 +35,8 @@ constexpr std::size_t bfp8_record_bytes(const moe::MoeShape& shape) {
 // Each row sums its experts in ascending id from +0 on the ordered sweep (host/sweep.hpp): x per 4 rows, gate + up per
 // (expert, tile row), down per (expert, 32 outputs). Each row takes the same instruction sequence in every call, so y
 // depends neither on the pool nor on the other rows. Throws std::runtime_error naming the first missing CPU feature
-// (require_mxfp4_cpu_features), std::invalid_argument for round_fp8 true, dim or inter not a multiple of 32,
-// max_rows < 1, no experts, or max_rows × k overflowing int.
+// (require_mxfp4_cpu_features), std::invalid_argument for dim or inter not a multiple of 32, max_rows < 1, no
+// experts, or max_rows × k overflowing int.
 std::unique_ptr<HostKernel> make_bfp8_kernel(const moe::MoeShape& shape, ThreadPool& pool, int max_rows);
 
 // What make_bfp8_kernel allocates at most, whatever the pool (HostForm::scratch_bytes): x and h in bf16, the pick

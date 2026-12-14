@@ -217,8 +217,7 @@ dense::RecipeShape shape(const Qwen4Args& args) {
                 .k = args.num_experts_per_tok,
                 .dim = args.hidden_size,
                 .inter = args.moe_intermediate_size,
-                .swiglu_limit = 0.0f,  // none
-                .round_fp8 = false},
+                .swiglu_limit = 0.0f},  // none
         .vocab = args.vocab_size,
     };
 }

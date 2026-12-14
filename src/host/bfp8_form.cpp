@@ -18,7 +18,7 @@ namespace ttiom::host::detail {
 
 namespace {
 
-// The MXFP4 kernel's units (mxfp4_form.cpp) at one tile row of gate + up: h needs no act_quant grouping.
+// The MXFP4 kernel's units (mxfp4_form.cpp) at one tile row of gate + up.
 constexpr int tile = 32;          // gate + up unit: one tile row of h; down unit: one tile row of y
 constexpr int prologue_rows = 4;  // x rows per prologue task
 constexpr int chunk = 16;         // slots per rows_dot call
@@ -32,9 +32,6 @@ int max_picks_of(const moe::MoeShape& shape, int max_rows) { return PickTable::m
 // The checks before any allocation, then the pick table.
 PickTable table_of(const moe::MoeShape& shape, int max_rows) {
     require_mxfp4_cpu_features(who);
-    if (shape.round_fp8) {
-        invalid("round_fp8 is not supported: the BFP8_b form runs bf16 activations only");
-    }
     if (max_rows < 1) {
         invalid("max_rows must be at least 1");
     }

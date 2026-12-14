@@ -19,7 +19,6 @@
 #include <thread>
 #include <vector>
 
-#include "act_quant.hpp"
 #include "alloc_hook.hpp"
 #include "emulation.hpp"
 #include "ggml/ref_mxfp4.h"
@@ -44,7 +43,7 @@ namespace {
 constexpr int kDim = 5120;
 constexpr int kMaxRows = 2048;
 
-hd::Mxfp4Layout layout() { return {th::mxfp4_layers, th::mxfp4_experts, 6, 10.0F, 5120, 2304, true}; }
+hd::Mxfp4Layout layout() { return {th::mxfp4_layers, th::mxfp4_experts, 6, 10.0F, 5120, 2304}; }
 
 ThreadPool& pool_of(int workers) {
     static std::unique_ptr<ThreadPool> pools[15];
@@ -153,13 +152,13 @@ double rel_l2(const float* got, const float* want, int n) {
 
 // FFN rows of b against devexp's emulation: per row with picks rel L2 ≤ 0.01, rows without exactly +0.
 void check_rows(int layer, const Batch& b) {
-    std::vector<float> xq = devexp::act_quant_fp8(std::span<const float>(b.x));
     std::vector<devexp::Pick> picks;
     picks.reserve(b.picks.size());
     for (const auto& p : b.picks) {
         picks.push_back({p.row, p.expert, p.weight, &th::Mxfp4Records::get().expert(layer, p.expert)});
     }
-    const auto want = devexp::row_sums(b.n_rows, picks, devexp::pick_outputs(xq, picks));
+    const auto want =
+        devexp::row_sums(b.n_rows, picks, devexp::pick_outputs(b.x, picks, devexp::kDim, devexp::kSwigluLimit));
     auto k = hd::make_mxfp4_kernel(layout(), pool_of(14), kMaxRows);
     const auto y = run(*k, layer, b);
     double worst = 0;
@@ -233,11 +232,11 @@ TEST_SUITE("mxfp4") {
         check_rows(1, batch(1, 8, {6, 3, 1, 6, 2, 5, 4, 0}, {0, 1, 2, 3, 5, 7, 8, 9, 11, 12, 13, 15}, 921));
     }
 
-    TEST_CASE("a Qwen-like shape (dim 2,048, inter 512, k 8, no clamp, no FP8 rounding) against devexp's emulation") {
-        // 2 layers × 16 experts at 2,048 / 512 (≈ 53 MB); x bf16-exact and not act_quant'ed, as the kernel takes it.
+    TEST_CASE("a Qwen-like shape (dim 2,048, inter 512, k 8, no clamp) against devexp's emulation") {
+        // 2 layers × 16 experts at 2,048 / 512 (≈ 53 MB); x bf16-exact, as the kernel takes it.
         static const th::Mxfp4RecordSet recs(2, 16, 2048, 512);
         constexpr int dim = 2048, rows = 9, k = 8;
-        const hd::Mxfp4Layout qwen{2, 16, k, 0.0F, dim, 512, false};
+        const hd::Mxfp4Layout qwen{2, 16, k, 0.0F, dim, 512};
         const int layer = 1;
         const std::vector<float> x = th::mxfp4_rows(rows, dim, 0.004, 970);
         th::Rng rng(971);
@@ -254,8 +253,7 @@ TEST_SUITE("mxfp4") {
                 want_picks.push_back({r, e, w, &recs.expert(layer, e)});
             }
         }
-        const auto want =
-            devexp::row_sums(rows, want_picks, devexp::pick_outputs(x, want_picks, dim, 0.0F, false), dim);
+        const auto want = devexp::row_sums(rows, want_picks, devexp::pick_outputs(x, want_picks, dim, 0.0F), dim);
         auto kernel = hd::make_mxfp4_kernel(qwen, pool_of(14), kMaxRows);
         std::vector<float> y(static_cast<std::size_t>(rows) * dim, 123.0F);
         kernel->start(layer, x, rows, picks, y, -1, {});
@@ -271,8 +269,8 @@ TEST_SUITE("mxfp4") {
         const float* empty = y.data() + static_cast<std::size_t>(rows - 1) * dim;
         CHECK(std::all_of(empty, empty + dim, [](float v) { return v == 0.0F && !std::signbit(v); }));
         std::printf("Qwen-like FFN rows, %d rows, %zu picks: worst rel L2 %.2e\n", rows, picks.size(), worst);
-        // The DeepSeek path on the same records would clamp and act_quant: the run differs from it.
-        const hd::Mxfp4Layout clamped{2, 16, k, 10.0F, dim, 512, true};
+        // A clamped run on the same records differs from the unclamped Qwen path.
+        const hd::Mxfp4Layout clamped{2, 16, k, 0.001F, dim, 512};
         auto other = hd::make_mxfp4_kernel(clamped, pool_of(14), kMaxRows);
         std::vector<float> y2(y.size());
         other->start(layer, x, rows, picks, y2, -1, {});
@@ -292,10 +290,10 @@ TEST_SUITE("mxfp4") {
     }
 
     TEST_CASE("make_mxfp4_kernel refuses dims off the tile grid") {
-        hd::Mxfp4Layout bad{2, 16, 8, 0.0F, 2048 + 16, 512, false};
+        hd::Mxfp4Layout bad{2, 16, 8, 0.0F, 2048 + 16, 512};
         CHECK_THROWS_WITH_AS(
             (void)hd::make_mxfp4_kernel(bad, pool_of(1), 32), doctest::Contains("dim 2064"), std::invalid_argument);
-        bad = {2, 16, 8, 0.0F, 2048, 512 + 32, false};
+        bad = {2, 16, 8, 0.0F, 2048, 512 + 32};
         CHECK_THROWS_AS((void)hd::make_mxfp4_kernel(bad, pool_of(1), 32), std::invalid_argument);
     }
 
@@ -365,7 +363,7 @@ TEST_SUITE("mxfp4") {
         th::stop_counting_allocations();
         const std::size_t got = th::allocated_bytes();
         // The fixture has 16 experts; docs/architecture.md § 10.5 gives the model's figure (384 experts, 6 picks).
-        const std::size_t model = hd::mxfp4_scratch_bytes({40, 384, 6, 10.0F, 5120, 2304, true}, kMaxRows);
+        const std::size_t model = hd::mxfp4_scratch_bytes({40, 384, 6, 10.0F, 5120, 2304}, kMaxRows);
         std::printf(
             "scratch_bytes(2,048) = %zu B (model layout: %zu B); make_kernel allocated %zu B\n", want, model, got);
         CHECK(got <= want);
