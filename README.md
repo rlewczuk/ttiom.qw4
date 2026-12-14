@@ -151,18 +151,17 @@ tt-metal's variable `TT_METAL_RUNTIME_ROOT` overrides the runtime root, which is
 
 **RAM.** The engine takes one cap (`memory.cap_mib`), sets aside fixed host buffers (Engram's page cache, prompt buffers, the Prompt Cache host Tier) and gives the rest to the Host Cache for Cold Experts when experts do not fit in device memory.
 
-- **Device memory & Expert Cache:** At `host.form=mxfp4` with `qwen4.kv_format=bfp8_b`, all 10,240 Routed Experts (17.11 GB) fit in the 32 GB Blackhole card's Expert Cache up to 512k context (`131072` leaves ≈ 9.27 GB spare). At `host.form=bfp8_b` (34.23 GB total), ≈ 7,894 experts fit Hot at `131072` context and the remaining ≈ 2,346 stay Cold in the Host Cache (≈ 7.8 GB).
+- **Qwen4-35B-A3B:** At `host.form=mxfp4` with `qwen4.kv_format=bfp8_b`, all 10,240 Routed Experts (17.11 GB) fit in the 32 GB Blackhole card's Expert Cache up to 512k context (`131072` leaves ≈ 9.27 GB spare; 100 % Hot picks through 512k, 96.1–96.2 % Hot at 1M), so extra RAM does not buy decode speed in MXFP4. Measured peak RSS on `ttb1` (clean build `adabe770`, 2026-12-14): **17.6–17.7 GiB** at both 128 GiB and 160 GiB caps for 8k prompts (128k–1M) and filled 128k–256k, **21.5 GiB** at filled 512k, and **28.0 GiB** at filled 1M (`cap_honoured` true in every run, max `peak RSS / cap` = 0.262). Each Session's KV + Recurrent State grows with `context_length` (`bfp8_b`: 1.55 GB at 128k, 3.02 GB at 256k, 5.96 GB at 512k, 11.84 GB at 1M; `bf16` at 1M takes 22.22 GB and moves 58.1 % of routed picks to the host). Switching to `host.form=bfp8_b` (34.23 GB total) raises peak RSS to **33.6 GiB** (128 and 160 GiB caps), keeps ≈ 23 % of experts Cold in RAM (11.0 % Host picks on the 8k prompt), and trades speed (decode 20.33 vs 23.44 tok/s, prefill 1,274 vs 1,856 tok/s) for higher quality (KL +0.0098 vs ceiling against `mxfp4`'s +0.0631; `docs/BENCHMARKS.md` § Qwen quality).
 - **Locked-memory limit:** the cap can't exceed `RLIMIT_MEMLOCK` under `"auto"`. Set it to your RAM size (`docs/SETUP.md`), or set `memory.cap_mib` and `memory.lock_host_variants=false`. Leave RAM for the rest of the system: `"auto"` keeps 8 GiB free.
-- **Host Form:** `mxfp4` keeps every expert on the card up to 512k; `bfp8_b` improves quality (KL +0.0098 vs ceiling against `mxfp4`'s +0.0631) while keeping ≈ 23 % of experts Cold on CPU at 128k context (`docs/BENCHMARKS.md` § Qwen quality).
 - **SSD & Replicas:** use a fast NVMe for the Model Directory; when Cold Experts are Offline, copying the Coded Pack to other drives and naming them in `reader.replica_dirs` spreads reads. Calibrate again after changing drives.
 - **Prompt Cache:** the host Tier is RAM: 1 GiB holds multiple long-prefix Cache Entries. Give it an SSD directory too, on a drive that holds no expert pack (`docs/PROMPT-CACHE.md`).
-- **Device memory per Session:** each Session at `131072` context costs ≈ 1.54 GB of KV and Recurrent State with `qwen4.kv_format=bfp8_b` (≈ 2.83 GB with `bf16`). With several Sessions, `prefill.shared_chunk_tokens=512` keeps a running request's wait for another's prompt short.
+- **Concurrency:** with several Sessions, `prefill.shared_chunk_tokens=512` keeps a running request's wait for another's prompt short.
 
 `docs/EXPERT-PLACEMENT.md` explains how the experts move between the card, RAM and SSD.
 
 ## Benchmarks
 
-On a Ryzen 9 9950X with `host.form=mxfp4`, `qwen4.kv_format=bfp8_b`, `qwen4.fp32=hc,qsa,indexer,router` at a 128 GiB cap (`docs/BENCHMARKS.md` § Qwen quality), Qwen4-35B-A3B prefilled at ≈ 330 tok/s and decoded at ≈ 7.9 tok/s on the 8,192-token prompt (initial measurement; server overhead 1.002×). Full speed, quality, concurrency, and Prompt Cache measurements and commands are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+On a Ryzen 9 9950X with one Blackhole p150a (clean build `adabe770`, 2026-12-14, `host.form=mxfp4`, `qwen4.kv_format=bfp8_b`, 16 cores, 160 GiB cap, `--cold --runs 3`), Qwen4-35B-A3B prefilled at **1,856.0 tok/s** and decoded at **23.44 tok/s** on the 8,192-token prompt at 128k context, and at **1,716.1 tok/s** prefill / **21.68 tok/s** decode on the filled 256k prompt (260,096 tokens, 100 % Hot); full speed, context-length, hardware-cell, comparison, and quality tables are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Documentation
 

@@ -4,10 +4,63 @@ Measured results of the Qwen4-35B-A3B engine and how to reproduce them. How to r
 
 ## Setup
 
-- Host: AMD Ryzen 9 9950X (16 cores), no swap, one Blackhole p150a on PCIe 4.0 x4, the Model Directory on NVMe SSD.
+- Host: AMD Ryzen 9 9950X (16 cores), no swap, one Blackhole p150a on PCIe 4.0 x4, the Model Directory on NVMe SSD (`ttb1`: 60.4 GiB RAM, `ulimit -l` 56 GiB).
+- Model Directory: `$TTIOM_QWEN4_MODEL_DIR` (`Qwen4-35B-A3B`, `manifest.sha256` `b11e33336f934540`, `ttiom-convert 0.0.1+gd4ee366`).
+- Speed build & date: clean `ttiom.qw4` `adabe770` (`ttiom_dirty` false, `tt-metal` `e2c005851b`), measured `2026-12-14` (`007-QWEN4-35B/QWEN-RUNS/BENCH`).
+- Gated configuration: `host.form=mxfp4`, `qwen4.kv_format=bfp8_b`, `qwen4.fp32=hc,qsa,indexer,router` (the defaults), `context_length=131,072`, 1 Session, Qwen's committed 8,192-token speed prompt, 256 decode steps, 16 cores, `--cap-gib 160`, `--cold`, `--runs 3`.
 - Memory caps (`memory.cap_mib`) are the engine's whole host-memory budget, enforced by a cgroup, **not RAM sizes**: a machine with that much RAM runs at a smaller cap (`README.md` § Sizing). `"8 cores"` pins the engine to one CCD.
 - Quality is EVAL `default`: KL and top-1 agreement against Qwen4's fp32 Teacher (HF transformers) over 4,995 teacher-forced positions of `data/teacher/qwen4.ids.json`, paired against CEILING's four-part ceiling at ceiling precision (§ Qwen quality).
-- Prompts unless noted: `qwen4` speed prompts (`python/src/ttiom/eval/data/qwen4/`), `placement.profile.read_only=true`, an already loaded Host Cache, the defaults of `docs/engine.md` § Hardware defaults.
+- Prompts unless noted: `qwen4` speed prompts (`python/src/ttiom/eval/data/qwen4/`), `placement.profile.shipped_only=true`, an already loaded Host Cache, the defaults of `docs/engine.md` § Hardware defaults.
+
+## Speed by configuration
+
+Clean build `adabe770` (`tt-metal` `e2c005851b`), `2026-12-14`, `context_length=131,072`, `qwen4.kv_format=bfp8_b`, 1 Session, 8,192-token prompt, 256 decode steps, `--cold --runs 3` (median and range of 3 fresh engines, every run ending at `load1 < 16`). KL and top-1 are quoted from § Qwen quality (`EVAL` and `8BIT`) only on the `16 cores, 128 GiB` cells they measured. The gated row is first and bold.
+
+| cores | cap | Host Form | decode tok/s (range) | prefill tok/s | TTFT | KL | top-1 (conf.) | Hot / Host / Offline picks | stall ms/step |
+|--:|--:|:--|:--|--:|--:|--:|:--|:--|--:|
+| **16** | **160 GiB** | **mxfp4** | **23.44 (23.43–23.45)** | **1,856.0** | **4.43 s** | — | — | **2,703,360 / 0 / 0 (100 %)** | **0.000** |
+| 16 | 128 GiB | mxfp4 | 23.44 (23.43–23.44) | 1,856.8 | 4.43 s | 0.1012 | 90.37 % (97.96 %) | 2,703,360 / 0 / 0 (100 %) | 0.000 |
+| 8 | 160 GiB | mxfp4 | 23.45 (23.43–23.45) | 1,863.9 | 4.41 s | — | — | 2,703,360 / 0 / 0 (100 %) | 0.000 |
+| 8 | 128 GiB | mxfp4 | 23.45 (23.43–23.45) | 1,864.7 | 4.41 s | — | — | 2,703,360 / 0 / 0 (100 %) | 0.000 |
+| 16 | 160 GiB | bfp8_b | 20.33 (20.29–20.33) | 1,274.3 | 6.45 s | — | — | 2,405,327 / 298,033 / 0 (89.0 / 11.0 / 0 %) | 0.003 |
+| 16 | 128 GiB | bfp8_b | 20.32 (20.30–20.33) | 1,275.3 | 6.44 s | 0.0479 | 93.55 % (98.95 %) | 2,405,295 / 298,065 / 0 (89.0 / 11.0 / 0 %) | 0.003 |
+| 8 | 160 GiB | bfp8_b | 20.33 (20.33–20.33) | 1,282.3 | 6.41 s | — | — | 2,405,733 / 297,627 / 0 (89.0 / 11.0 / 0 %) | 0.001 |
+| 8 | 128 GiB | bfp8_b | 20.33 (20.33–20.33) | 1,282.3 | 6.41 s | — | — | 2,405,662 / 297,698 / 0 (89.0 / 11.0 / 0 %) | 0.001 |
+
+- **Speed gate:** the gated row meets prefill (`1,856.0 ≥ 1,500 tok/s`) and misses the Epic's `50 tok/s` decode target (`23.44 tok/s`, device-bound: `device_a_ms` 39.91 ms + `device_h_ms` 2.52 ms of 42.72 ms/step, 0 ms Cold); the `50 tok/s` gate was waived for BENCH by user decision (`2026-12-14`).
+- **Cap & memory:** peak RSS ≤ 0.262 × cap in every run across all 16 BENCH invocations (no OOM kill, `cap_honoured` true in every run; largest `peak RSS ÷ cap` is `33.58 GiB / 128 GiB = 0.262` in `bfp8_b` 16 cores / 128 GiB; MXFP4 8k cells peak at `17.63–17.71 GiB`).
+
+## Context length
+
+Clean build `adabe770` (`tt-metal` `e2c005851b`), `2026-12-14`, `host.form=mxfp4`, 16 cores, `--cap-gib 160`, 1 Session, 256 decode steps, `--cold`. `--runs 3` everywhere except the filled 512k and 1M rows (marked `single run`). Filled prompts use `context_length − 2,048` tokens (leaving one chunk for decode). Zero Cold picks in every MXFP4 row up to 512k (including all gated lengths up to 262,144).
+
+| `context_length` | prompt | KV format | decode tok/s (range) | prefill tok/s | TTFT | Hot / Host / Offline picks |
+|--:|--:|:--|:--|--:|--:|:--|
+| 131,072 | 8,192 | bfp8_b | 23.44 (23.43–23.45) | 1,856.0 | 4.43 s | 2,703,360 / 0 / 0 (100 %) |
+| 262,144 | 8,192 | bfp8_b | 23.44 (23.44–23.45) | 1,859.6 | 4.42 s | 2,703,360 / 0 / 0 (100 %) |
+| 524,288 | 8,192 | bfp8_b | 23.44 (23.43–23.45) | 1,854.7 | 4.43 s | 2,703,360 / 0 / 0 (100 %) |
+| 1,048,576 | 8,192 | bfp8_b | 23.39 (23.36–23.39) | 1,476.5 | 5.56 s | 2,601,311 / 102,049 / 0 (96.2 / 3.8 / 0 %) |
+| 131,072 | 130,048 | bfp8_b | 22.55 (22.54–22.55) | 1,803.2 | 72.13 s | 41,697,280 / 0 / 0 (100 %) |
+| 262,144 | 260,096 | bfp8_b | 21.68 (21.67–21.68) | 1,716.1 | 151.57 s | 83,312,640 / 0 / 0 (100 %) |
+| 524,288 | 522,240 | bfp8_b | 20.10 (single run) | 1,473.9 | 354.33 s | 167,198,720 / 0 / 0 (100 %) |
+| 1,048,576 | 1,046,528 | bfp8_b | 17.54 (single run) | 1,073.5 | 974.85 s | 321,939,308 / 13,031,572 / 0 (96.1 / 3.9 / 0 %) |
+| 1,048,576 | 8,192 | bf16 | 23.58 (23.57–23.64) | 1,276.0 | 6.43 s | 1,132,514 / 1,570,846 / 0 (41.9 / 58.1 / 0 %) |
+
+## Other engines on this p150a
+
+| engine | context | prompt | decode tok/s | prefill tok/s | TTFT | formats & notes |
+|:--|:--|--:|--:|--:|--:|:--|
+| tt-llama.cpp `5c3423ac0` | 8,192 | 8,192 | 20.23 | 515.0 | 15.9 s | MXFP4 native GGUF experts, F16/BF16 KV (2026-12-06, `LLAMACPP-REF`, median of 3) |
+| tt-llama.cpp `5c3423ac0` | 131,072 | 131,072 | 2.65 | 282.4 | 464 s | largest measured; 262,144 did not finish in budget (> 54 min for one prefill pass, < 81 tok/s: indexer/top-k fall back to CPU past ~131k) |
+| p150-regen (published, not rerun) | 131,072 | 8,192 | 97.7 | 5,586 | — | BFP4 routed & shared experts, BFP8 dense & KV, BFP4 host PLE; bare-metal firmware, MTP off |
+| p150-regen (published, not rerun) | 131,072 | 130,816 | 84.6 | 4,076 | 32.1 s | same formats & profile |
+| p150-regen (published, not rerun) | 262,144 | 188,485 | 76.6 | 3,903 | — | 262K profile (published, not rerun); BFP4 experts, BFP8 KV |
+| p150-regen (published, not rerun) | 262,144 | 244,739 | 74.4 | 3,737 | — | 262K profile (published, not rerun); BFP4 experts, BFP8 KV |
+
+- **tt-llama.cpp build:** `5c3423ac0` (`build_number 12181`) against tt-metal `f0404f1e30` (`gcc-14`, Release, `-DGGML_METALIUM=ON`).
+- **tt-llama.cpp GGUF:** `Qwen4-35B-A3B-MXFP4_MOE.gguf` (42.9 GB, converted `bf16 → Q8_0 → MXFP4_MOE`, `token_embd` BF16 on host, `per_layer_token_embd` Q8_0 on host, dense Q8_0 → BFLOAT8_B on device, routed experts native MXFP4 GGUF on device).
+- **tt-llama.cpp flags:** `GGML_METALIUM_MXFP4_STORAGE_DTYPE=GGUF`, `llama-bench -ngl 99 -r 3` (`n_batch 2048`, `n_ubatch 512`, 16 threads, mmap; F16/BF16 KV because `-ctk q8_0` fails `SET_ROWS` on the indexer key cache; 131k prefill used `--no-warmup`).
+- **Differences from ttiom:** tt-llama.cpp uses F16/BF16 KV with an explicit top-k selection mask over the full cache (CPU indexer fallback past ~131k cells), 512-row micro-batches, host BF16 token embedding, and repeats in one process on random ids (real-text 8k check within 3.4 %); `p150-regen` is bare-metal Blackhole firmware (no TTNN) with BFP4 experts, BFP8 KV, and a 262,144 hard context cap (quoted from `007-QWEN4-35B/research/ref-llamacpp-regen.md` § 4, published, not rerun).
 
 ## Qwen quality
 
@@ -79,11 +132,12 @@ Qwen4-35B-A3B (2026-12-11, at SERVING's branch commit `6d1b5d8`, squashed into i
 ```sh
 set -a; . .cswd/machine.env; set +a
 cmake --build build --target ttiom
-uv run --project python ttiom-eval speed --timeout 1350 --runs 3     # prefill and decode
-uv run --project python ttiom-eval quality --timeout 3600            # KL, top-1 and perplexity against the Teacher
-uv run --project python ttiom-eval repro --timeout 1350              # Reproducible Mode gives the same tokens
-uv run --project python ttiom-eval batch-speed --timeout 3600        # 1, 8 and 32 concurrent requests
-uv run --project python ttiom-eval batch-quality --timeout 3600      # quality at sessions=1 and at 32, idle and loaded
+uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" --cold --runs 3 --cores 16 --cap-gib 160 --timeout 1800
+uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" --cold --runs 3 --cores 16 --cap-gib 160 --set context_length=262144 --ids fill-260096.prompt.json --timeout 1800
+uv run --project python ttiom-eval quality --model-dir "$TTIOM_QWEN4_MODEL_DIR" --timeout 3600            # KL, top-1 and perplexity against the Teacher
+uv run --project python ttiom-eval repro --model-dir "$TTIOM_QWEN4_MODEL_DIR" --timeout 1350              # Reproducible Mode gives the same tokens
+uv run --project python ttiom-eval batch-speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" --timeout 3600        # 1, 8 and 32 concurrent requests
+uv run --project python ttiom-eval batch-quality --model-dir "$TTIOM_QWEN4_MODEL_DIR" --timeout 3600      # quality at sessions=1 and at 32, idle and loaded
 ```
 
 Each engine run is its own `scripts/device-run --device --ram` job, which the tool starts. `quality` and `repro` run two engines each. The ctest entries `batch_bench` and `batch_quality` (label `model`) run the batch commands under `scripts/device-run`.

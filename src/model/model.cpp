@@ -60,14 +60,9 @@ HardwareRow row(int cores, std::uint64_t gib, std::string name) {
 }
 
 std::vector<HardwareRow> hardware_table() {
-    return {// Not measured yet (QWEN-RUNS/BENCH).
-            row(8, 128, "8c-128"),
-            row(8, 160, "8c-top"),
-            // Measured: QWEN-STACK/ASSEMBLY's run 1' (2026-12-11, ttiom-eval speed --cap-gib 128: prefill 329.3 tok/s,
-            // decode 7.89 tok/s, every expert Hot, ledger_ratio 1.000); untuned (QWEN-RUNS/BENCH tunes the rows).
-            row(16, 128, "16c-128"),
-            // Not measured yet (QWEN-RUNS/BENCH).
-            row(16, 160, "16c-top")};
+    // Measured: 007-QWEN4-35B/QWEN-RUNS/BENCH (2026-12-14, clean build adabe770, --cold --runs 3):
+    // runs 1-4 (mxfp4) and runs 12-15 (bfp8_b); decode / prefill tok/s recorded in docs/engine.md § Hardware defaults.
+    return {row(8, 128, "8c-128"), row(8, 160, "8c-top"), row(16, 128, "16c-128"), row(16, 160, "16c-top")};
 }
 
 }  // namespace

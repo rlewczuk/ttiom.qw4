@@ -94,12 +94,14 @@ A compiled-in table (`models::qwen4::hardware_rows()` in `src/model/model.cpp`, 
 - **Row:** the largest measured core count ≤ cores (below 8: the 8 row), then among its rows the largest cap ≤ the cap (below 128 GiB: the 128 row). Rows at 8 and 16 cores × 128 GiB (`131,072` MiB) and 160 GiB (`163,840` MiB; a larger cap takes these rows).
 - **Values:** a row's Host Form goes to `host.form`, then the effective Host Form's values (the row's, or the one the file or `--set` chose) to the other table keys. A table value replaces only a built-in default: the file, `--set` and Reproducible Mode win. A table `prefill.sweep_tokens` that would be a config error (not whole chunks of the effective `prefill.chunk_tokens`, above `context_length`, Reproducible Mode at `sessions` > 1, a sweep with a chunk of 32: the same check as a set value) is the chunk, and the built-in `"auto"` where the chunk itself is above `context_length`.
 
-Qwen4's rows (`src/model/model.cpp`): the four (cores, cap) rows each set `host.form` `"mxfp4"` and, under both Host Forms (`"mxfp4"`, `"bfp8_b"`), chunk `2,048` and `sweep_tokens` `"auto"`. `007-QWEN4-35B/QWEN-RUNS/BENCH` tunes them.
+Qwen4's rows (`src/model/model.cpp`): the four (cores, cap) rows each set `host.form` `"mxfp4"` and, under both Host Forms (`"mxfp4"`, `"bfp8_b"`), chunk `2,048` and `sweep_tokens` `"auto"`. All four rows were measured in `007-QWEN4-35B/QWEN-RUNS/BENCH` (2026-12-14, clean build `adabe770`, `--cold --runs 3`, 8,192-id prompt):
 
-| Model | row | `host.form` | MXFP4: chunk, `sweep_tokens` | BFP8_b: chunk, `sweep_tokens` | measured |
+| Model | row | `host.form` | MXFP4: chunk, `sweep_tokens` | BFP8_b: chunk, `sweep_tokens` | measured (2026-12-14, decode / prefill tok/s) |
 |:--|:--|:--|:--|:--|:--|
-| qwen4 | 16 cores, 128 GiB (`16c-128`) | mxfp4 | 2,048, "auto" (the chunk: every record resident) | 2,048, "auto" | 2026-12-11, `QWEN-STACK/ASSEMBLY` run 1′ (`ttiom-eval speed --cap-gib 128`, 8,192-id prompt): prefill 329.3 tok/s, decode 7.89 tok/s, every expert Hot |
-| qwen4 | 8c-128, 8c-top, 16c-top | mxfp4 | 2,048, "auto" | 2,048, "auto" | no: estimates until `QWEN-RUNS/BENCH` |
+| qwen4 | 8 cores, 128 GiB (`8c-128`) | mxfp4 | 2,048, "auto" | 2,048, "auto" | MXFP4: 23.45 / 1,864.7 (run 4); BFP8_b: 20.33 / 1,282.3 (run 15) |
+| qwen4 | 8 cores, 160 GiB (`8c-top`) | mxfp4 | 2,048, "auto" | 2,048, "auto" | MXFP4: 23.45 / 1,863.9 (run 3); BFP8_b: 20.33 / 1,282.3 (run 14) |
+| qwen4 | 16 cores, 128 GiB (`16c-128`) | mxfp4 | 2,048, "auto" | 2,048, "auto" | MXFP4: 23.44 / 1,856.8 (run 2); BFP8_b: 20.32 / 1,275.3 (run 13) |
+| qwen4 | 16 cores, 160 GiB (`16c-top`) | mxfp4 | 2,048, "auto" | 2,048, "auto" | MXFP4: 23.44 / 1,856.0 (run 1); BFP8_b: 20.33 / 1,274.3 (run 12) |
 
 - `--fake-backend` applies the row too (the same config rule, so the `config` event agrees between modes): a fake process's defaults follow the machine's cores and cap. A test of a fake process that depends on a table key (prefill chunking, `host.form`) sets it; in-process fake configs (`test/engine/support/engine_harness.hpp` `fake_config`) take no row.
 - The `config` event shows a table value's source as `hardware` and gives the key as `hardware` {`cores`, `cap` (MiB), `model` (`"qwen4"`), `row`, e.g. `"16c-top"`}; `--print-config` shows both.
