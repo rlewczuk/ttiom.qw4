@@ -7,8 +7,8 @@ ttiom runs large Mixture-of-Experts language models on a Tenstorrent Blackhole c
 ### Models
 
 **Model**:
-The language model the engine runs (`Qwen4-35B-A3B`), loaded from its Model Directory.
-_Avoid_: architecture, family (alone)
+The language model the engine runs (`Qwen4-35B-A3B`), loaded from a portable `qwen4exp` GGUF file (or `split.*` shard set).
+_Avoid_: architecture, family (alone), Model Directory
 
 ### Experts
 
@@ -62,7 +62,7 @@ The one configured limit on all host RAM the engine uses, Engram's page cache in
 The static split of the Host Memory Cap printed at startup, whose remainder is the Host Cache.
 
 **Size Class**:
-The Host Cache slots of one slot size, one per distinct record size of the run's Host Form (one for MXFP4 or BFP8_b).
+The Host Cache slots of one slot size, one per distinct expert record size across the model's layers and quant types (one class for uniform GGUFs, multiple classes for mixed-quant GGUFs).
 
 **Reserve**:
 The free Host Cache slots of a Size Class that Demand Reads and Stream Slots take, kept between its floor (reader lanes + CPU workers) and 2 % of the class.
@@ -98,43 +98,31 @@ All model weights except Engram, the Drafter and any vision tower.
 
 **Engram**:
 The model's hashed n-gram lookup tables.
-_Avoid_: PLE, n-gram embedding
+_Avoid_: PLE, n-gram embedding, Engram File
 
 **Drafter**:
 The Model's speculative-decoding module (Qwen's MTP layer).
 
 **Host Variant**:
-A Routed Expert's copy that the CPU computes, in MXFP4 or BFP8_b; held in host RAM unless the expert is Offline.
+A Routed Expert's exact raw GGUF bytes that the CPU computes and that also feed Promotions; held in the Host Cache unless the expert is Offline.
 _Avoid_: CPU expert
 
 **Host Form**:
-The number format of every Host Variant in a run: MXFP4 or BFP8_b.
+The per-layer, per-matrix raw GGUF tensor types of a run's Host Variants (any of the 20 GGML quant types plus `BF16` or `F16`), read directly from the model's GGUF.
 
 **Device Variant**:
-A weight in the form the device stores, frozen in the Device Pack or the Coded Pack.
-_Avoid_: tensix expert
+A weight in the form the device stores in DRAM, converted on the fly from the portable GGUF during startup upload or Promotion staging (never stored on disk).
+_Avoid_: tensix expert, Device Pack
 
 **Native Form**:
-A Device Variant in a number format the Tensix hardware reads directly: bf16, fp32 or BFP8_b (block floating point, 16 values sharing an exponent).
+A Device Variant in a number format the Tensix hardware reads directly: `bf16`, `fp32`, or `BFP8_b` (block floating point, 16 values sharing an exponent). Dense weights upload as `bf16` (or `fp32` where required), and Routed Experts in non-`MXFP4` or mixed-quant models convert in Promotion staging into uniform `bfp8_b` tiles for `bfp8_slot_matmul`.
 
 **Coded Form**:
-A Device Variant stored as codes and scales that the matmul kernel decodes while it computes.
-_Avoid_: quantized weights (the FP8 dense weights are quantized too), instant dequantization, i-quants
-
-**Device Pack**:
-The frozen file holding every weight but the Routed Experts, in Native Form.
-
-**Coded Pack**:
-The frozen file holding the Routed Experts' variants in Coded Form (`coded-pack.gguf` for MXFP4, `coded-pack-bfp8.gguf` for BFP8_b).
+A Routed Expert's Device Variant converted on the fly in Promotion staging from raw `block_mxfp4` into `bfp4_b` pages decoded in `mxfp4_matmul` (used when all routed experts are `MXFP4`); never stored on disk or in the Host Cache.
+_Avoid_: quantized weights, instant dequantization, i-quants, Coded Pack
 
 **Replica**:
-A fingerprint-checked copy of expert packs on another drive, used to spread reads.
-
-**Engram File**:
-The Engram tables repacked so that one lookup reads one row.
-
-**Model Directory**:
-The flat directory holding every file the engine loads for one model.
+A size- and header-checksum-verified copy of the model's GGUF file or shards on another drive, used to spread reads.
 
 ### Running a step
 

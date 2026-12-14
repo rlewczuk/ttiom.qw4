@@ -4,12 +4,14 @@
 _Amended by: docs/adr/004-iquants.md, "A Routed Expert's Device Variant also exists in Coded Form"_
 _Amended by: docs/adr/retire-native.md, "Routed Experts' Device Variants exist only in Coded Form"_
 _Amended by: docs/adr/005-ssd-streaming.md, "Host Variants always live in a Host Cache"_
+_Amended by: docs/adr/012-portable-gguf.md, "Host Cache stores raw GGUF bytes with QuantRegistry dispatch and no overlays"_
 
 _Issue: 002-ENGINE_
 
 Each Routed Expert has a Host Variant (ISTA's IQ2_XS GGUF quantization, computed by the CPU from RAM) and a Device Variant (bfp8_b or bfp4_b following ISTA's per-tensor allocation, converted from the original FP4). The device cannot compute ISTA's formats and RAM cannot hold device formats for every expert, so each side gets the best copy it can run.
 
 ## Device weights come from the original checkpoint
+_Amended by: docs/adr/012-portable-gguf.md, "Dense weights upload losslessly in flight and Promotions auto-dispatch bfp4_b or bfp8_b"_
 
 _Issue: 002-ENGINE_
 
@@ -18,6 +20,7 @@ All device weights are converted from the original FP8/FP4 checkpoint rather tha
 ## Device Variants are frozen in a Device Pack
 _Amended by: docs/adr/004-iquants.md, "Coded Form Device Variants are frozen in a Coded Pack"_
 _Amended by: docs/adr/retire-native.md, "The Device Pack holds no Routed Experts"_
+_Superseded by: docs/adr/012-portable-gguf.md, "Models are portable standard qwen4exp GGUF v3 files" and "Dense weights upload losslessly in flight and Promotions auto-dispatch bfp4_b or bfp8_b"_
 
 _Issue: 002-ENGINE_
 

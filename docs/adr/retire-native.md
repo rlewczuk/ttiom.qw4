@@ -1,12 +1,14 @@
 # Retire today's Native Form Hot path
 
 ## Routed Experts' Device Variants exist only in Coded Form
+_Amended by: docs/adr/012-portable-gguf.md, "Dense weights upload losslessly in flight and Promotions auto-dispatch bfp4_b or bfp8_b"_
 
 _Issue: RETIRE-NATIVE_
 
 Supersedes `docs/adr/004-iquants.md`, "A Routed Expert's Device Variant also exists in Coded Form", and `docs/adr/002-engine.md`, "IQ2_XXS Device Variants stay bfp4_b"; amends `docs/adr/002-engine.md`, "Two variants per Routed Expert": a Routed Expert's Device Variant is its checkpoint MXFP4 in Coded Form only, and the `cache.expert_form` key and the Native Form Hot path are removed. On one build Coded Form passed every clause of 004-IQUANTS' pass rule (decode ×1.030, prefill ×1.019, 32-session aggregate ×1.052, slots ×1.38, `default` KL 0.0851 → 0.0788; `004-IQUANTS/FINAL-BENCH` `findings.md`). The user accepted its one worse case, +0.1 s time to first token at 1 session on prompts under about 160 ids. Rejected: keeping both forms behind the key, which keeps a second Hot path, ≈ 405 GB of Device Pack and their tests for no measured use.
 
 ## The Device Pack holds no Routed Experts
+_Superseded by: docs/adr/012-portable-gguf.md, "Models are portable standard qwen4exp GGUF v3 files"_
 
 _Issue: RETIRE-NATIVE_
 
