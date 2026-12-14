@@ -4,7 +4,7 @@
     uv run --project python python test/tokenizer/gen_cases_qwen4.py [--check]
     PYTHONPATH=python/src /v/data2/venvs/qwen4-teacher/bin/python -B test/tokenizer/gen_cases_qwen4.py --crosscheck
 
-The oracle is ttiom.qwen4.tokenizer() on $TTIOM_QWEN4_CHECKPOINT_DIR (Qwen4's shipped tokenizer, tiktoken
+The oracle is ttiom.tokenizer.tokenizer() on $TTIOM_QWEN4_CHECKPOINT_DIR (Qwen4's shipped tokenizer, tiktoken
 0.14.0). The texts: DeepSeek's corpus (test/data/tokenizer/corpus/), the Teacher texts (data/teacher/), Qwen4's
 corpus (test/data/tokenizer/qwen4/corpus/, one JSON string per line), every special text, class probes, four
 64 KiB runs, fuzz cases and decode-only sequences. The output is deterministic (fixed seed). --check regenerates
@@ -58,7 +58,7 @@ def scalar_values():
 
 class Generator:
     def __init__(self, checkpoint: Path):
-        from ttiom.qwen4.tokenizer import PINS, tokenizer
+        from ttiom.tokenizer import PINS, tokenizer
 
         self.tok = tokenizer(checkpoint)
         self.pins = PINS

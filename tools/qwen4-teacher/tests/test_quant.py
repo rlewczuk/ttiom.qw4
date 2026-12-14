@@ -91,8 +91,8 @@ def test_aliases_order_and_errors():
     assert quant.parse("shared=q8_0,engram_proj=iq4_nl") == dict.fromkeys(ALIASES["shared"], "q8_0") | dict.fromkeys(
         ("engram_key", "engram_value"), "iq4_nl"
     )
-    resolved = quant.resolve(quant.parse("engram=e4m3"))
-    assert set(resolved) == set(WEIGHT_CLASSES) | set(ACTIVATION_CLASSES) and resolved["engram"] == "e4m3"
+    resolved = quant.resolve(quant.parse("engram=q8_0"))
+    assert set(resolved) == set(WEIGHT_CLASSES) | set(ACTIVATION_CLASSES) and resolved["engram"] == "q8_0"
     with pytest.raises(QuantError, match="unknown quant class 'expert'"):
         quant.parse("expert=bfp8")
     with pytest.raises(QuantError, match="unknown quant format 'bfp4'"):
@@ -171,7 +171,7 @@ def test_kv_and_index_keys_are_stored_as_their_codec_across_chunks(teacher_q, ma
     teacher_q.configure()
 
 
-@pytest.mark.parametrize("fmt", ["e4m3", "q8_0", "iq4_nl", "bfp8"])
+@pytest.mark.parametrize("fmt", ["q8_0", "iq4_nl", "bfp8"])
 def test_engram_rows_are_the_codec_of_the_gathered_rows(teacher_q, make_ids, fmt):
     teacher_q.configure(quant=f"engram={fmt}")
     seen = []
@@ -198,7 +198,7 @@ def test_unquantized_again_is_bitwise_fresh_and_the_manifest_lists_the_formats(t
     ids = {"a": make_ids(40, seed=3)}
     teacher_q.configure()
     fresh = teacher_q.rows(ids, chunk=16)
-    spec = "experts=mxfp4s,dense=bfp8,kv=bfp8tc,index_keys=bfp8tc,engram=e4m3,router=q8_0"
+    spec = "experts=mxfp4s,dense=bfp8,kv=bfp8tc,index_keys=bfp8tc,engram=q8_0,router=q8_0"
     teacher_q.configure(quant=spec)
     quantized = teacher_q.rows(ids, chunk=16)
     assert quantized != fresh

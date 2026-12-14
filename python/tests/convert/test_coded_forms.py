@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Coded Pack writer's versions and forms: DeepSeek's version 1 pinned byte for byte (its sha256 recorded before
-version 2 existed), and version 2's keys, page counts and refusals on stub rules."""
+"""The Coded Pack writer's versions and forms: version 1 and version 2 keys, page counts, BFP8_b pages and refusals on
+stub rules."""
 
 import dataclasses
-import hashlib
 
 import numpy as np
 import pytest
@@ -14,34 +13,13 @@ from ttiom.convert import gguf as ttgguf
 from ttiom.convert.plan import PACK_D, PlanError
 from ttiom.convert.rules import FileRole
 from ttiom.convert.testing import CONVERTER, write_hollow_header
-from ttiom.deepseek.convert import sources as ds_sources
-from ttiom.deepseek.convert.rules import RULES as DS_RULES
 
 CONV = CONVERTER
-# DeepSeek's mini coded-pack.gguf (coded_base's sources, CONV, a hollow header), recorded at da614605, before the
-# writer knew version 2. A real header gives 6305372871c0feee038d2ba368102585bce6743eb61da6301207c5c26ba4f01c.
-DEEPSEEK_V1_SHA256 = "ca51ec25825b2352b9a618c17700b4527b6658cc64e012d577da00a7eca656b6"
-DEEPSEEK_V1_BYTES = 17_661_952
 
 
 @pytest.fixture
 def hollow(monkeypatch):
     monkeypatch.setattr(ttgguf, "write_header", write_hollow_header)
-
-
-def _write(path, rules, src, p, form="mxfp4"):
-    coded.write_header(path, p)
-    digests = {e.name: coded.write_tensor(path, e, rules, src, form) for e in p.entries}
-    coded.patch_checksums(path, p, digests)
-    return path
-
-
-def test_deepseeks_version_1_coded_pack_is_byte_identical(coded_base, tmp_path, hollow):
-    src = ds_sources.load(coded_base / "checkpoint", coded_base / "ista")
-    p = coded.make_plan(DS_RULES, src, conv=CONV)
-    path = _write(tmp_path / "coded-pack.gguf", DS_RULES, src, p)
-    assert path.stat().st_size == DEEPSEEK_V1_BYTES
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == DEEPSEEK_V1_SHA256
 
 
 # make_plan on stub rules: the version from the role's FileRole, the keys, P per form, the refusals.

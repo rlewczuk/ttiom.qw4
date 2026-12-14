@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom.convert.sources on the mini sources, against safetensors' and gguf-py's own readers."""
+"""ttiom.convert.sources on the mini Qwen4 checkpoint, against safetensors' own reader."""
 
 import json
 import os
@@ -11,27 +11,26 @@ import pytest
 import torch
 from safetensors import safe_open
 
+from ttiom.convert.rules import RULES
 from ttiom.convert.sources import Checkpoint, SourceError
-from ttiom.deepseek.convert.sources import METADATA
-from ttiom.deepseek.convert.testing import mini_args
-from ttiom.ref.weights import config
 
 from .source_files import fds_on as _fds_on
 from .source_files import linked_copy as _linked_copy
 from .source_files import replace as _replace
 from .source_files import stored_bytes as _stored_bytes
 
+PREFIX = "model.language_model."
+
 
 @pytest.fixture(scope="module")
 def checkpoint(mini_checkpoint):
-    return Checkpoint(mini_checkpoint, METADATA)
+    return Checkpoint(mini_checkpoint, RULES.metadata)
 
 
 def test_checkpoint_index_matches_safetensors(mini_checkpoint, checkpoint):
     index = json.loads((mini_checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
     assert checkpoint.dir == mini_checkpoint
-    assert config(checkpoint.dir) == mini_args()
-    assert checkpoint.files == sorted(set(index.values())) and checkpoint.files[0] == "model-00001-of-00009.safetensors"
+    assert checkpoint.files == sorted(set(index.values())) and checkpoint.files[0] == "model-00001-of-00002.safetensors"
     assert set(checkpoint.tensors) == set(index)
     for shard in checkpoint.files:
         with safe_open(mini_checkpoint / shard, "pt") as f:
@@ -52,12 +51,12 @@ def test_checkpoint_index_matches_safetensors(mini_checkpoint, checkpoint):
 def test_checkpoint_reads_rows(mini_checkpoint, checkpoint):
     rng = np.random.default_rng(3)
     names = [
-        "layers.1.attn.wq_a.weight",
-        "layers.1.attn.wq_a.scale",
-        "layers.0.engram.embed.weight",
-        "layers.1.engram.embed.scale",
-        "layers.2.ffn.experts.5.w2.weight",
-        "layers.0.hc_attn_fn",
+        f"{PREFIX}embed_tokens.weight",
+        "lm_head.weight",
+        f"{PREFIX}layers.0.linear_attn.in_proj_qkv.weight",
+        f"{PREFIX}layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+        f"{PREFIX}layers.3.self_attn.q_proj.weight",
+        f"{PREFIX}layers.0.mlp.shared_expert.gate_proj.weight",
     ]
     cases = 0
     for name in names:
@@ -74,12 +73,12 @@ def test_checkpoint_reads_rows(mini_checkpoint, checkpoint):
 @pytest.mark.parametrize(
     "name, rows",
     [
-        ("layers.1.attn.wq_a.weight", range(0, 4, 2)),
-        ("layers.1.attn.wq_a.weight", range(0, 129)),
-        ("layers.1.attn.wq_a.weight", range(-1, 3)),
-        ("layers.1.attn.wq_a.weight", range(5, 3)),
-        ("layers.1.attn.wq_a.weight", [0, 1]),
-        ("layers.0.attn.attn_sink", range(0, 1)),
+        (f"{PREFIX}layers.0.linear_attn.in_proj_qkv.weight", range(0, 4, 2)),
+        (f"{PREFIX}layers.0.mlp.shared_expert.gate_proj.weight", range(0, 65)),
+        (f"{PREFIX}layers.0.linear_attn.in_proj_qkv.weight", range(-1, 3)),
+        (f"{PREFIX}layers.0.linear_attn.in_proj_qkv.weight", range(5, 3)),
+        (f"{PREFIX}layers.0.linear_attn.in_proj_qkv.weight", [0, 1]),
+        (f"{PREFIX}layers.0.linear_attn.A_log", range(0, 1)),
     ],
 )
 def test_checkpoint_rejects_bad_rows(checkpoint, name, rows):
@@ -135,10 +134,7 @@ def test_checkpoint_rejects_bad_leading_indices(stacked, name, rows, at):
 
 def test_checkpoint_metadata(mini_checkpoint, checkpoint):
     assert checkpoint.text("config.json") == (mini_checkpoint / "config.json").read_text(encoding="utf-8")
-    text = checkpoint.text("inference/config.json")
-    assert text == (mini_checkpoint / "inference" / "config.json").read_text(encoding="utf-8")
-    names = ["model.safetensors.index.json", "config.json", "inference/config.json", "tokenizer.json"]
-    names += checkpoint.files
+    names = [*RULES.metadata, *checkpoint.files]
     expected = [(n, (s := os.stat(mini_checkpoint / n)).st_size, s.st_mtime_ns) for n in names]
     assert list(checkpoint.stat()) == expected
 
@@ -152,35 +148,37 @@ def _edit_index(root, fn):
 
 def test_checkpoint_name_missing_from_shard(mini_checkpoint, tmp_path):
     root = _linked_copy(mini_checkpoint, tmp_path / "c")
-    _edit_index(root, lambda m: m.update({"layers.0.bogus.weight": "model-00002-of-00009.safetensors"}))
+    _edit_index(root, lambda m: m.update({"layers.0.bogus.weight": "model-00002-of-00002.safetensors"}))
     with pytest.raises(SourceError, match=r"layers\.0\.bogus\.weight"):
         Checkpoint(root)
 
 
 def test_checkpoint_name_missing_from_index(mini_checkpoint, tmp_path):
     root = _linked_copy(mini_checkpoint, tmp_path / "c")
-    _edit_index(root, lambda m: m.pop("layers.0.attn.attn_sink"))
-    with pytest.raises(SourceError, match=r"layers\.0\.attn\.attn_sink"):
+    name = f"{PREFIX}layers.0.linear_attn.A_log"
+    _edit_index(root, lambda m: m.pop(name))
+    with pytest.raises(SourceError, match=name.replace(".", r"\.")):
         Checkpoint(root)
 
 
 def test_checkpoint_name_in_another_shard(mini_checkpoint, tmp_path):
     root = _linked_copy(mini_checkpoint, tmp_path / "c")
-    _edit_index(root, lambda m: m.update({"layers.0.attn.attn_sink": "model-00001-of-00009.safetensors"}))
-    with pytest.raises(SourceError, match=r"layers\.0\.attn\.attn_sink"):
+    name = f"{PREFIX}layers.0.linear_attn.A_log"
+    _edit_index(root, lambda m: m.update({name: "model-00001-of-00002.safetensors"}))
+    with pytest.raises(SourceError, match=name.replace(".", r"\.")):
         Checkpoint(root)
 
 
 def test_checkpoint_byte_range_does_not_match_shape(mini_checkpoint, checkpoint, tmp_path):
     root = _linked_copy(mini_checkpoint, tmp_path / "c")
-    name = "layers.0.attn.attn_sink"
+    name = f"{PREFIX}layers.0.linear_attn.A_log"
     shard = root / checkpoint.tensors[name].file
     data = shard.read_bytes()
     (length,) = struct.unpack("<Q", data[:8])
     header = data[8 : 8 + length].decode()
     entry = header.index(f'"{name}"')
-    shape = header.index('"shape":[8]', entry)
-    patched = header[:shape] + '"shape":[9]' + header[shape + len('"shape":[9]') :]
+    shape = header.index('"shape":[4]', entry)
+    patched = header[:shape] + '"shape":[5]' + header[shape + len('"shape":[5]') :]
     assert len(patched) == len(header)
     _replace(shard, data[:8] + patched.encode() + data[8 + length :])
     with pytest.raises(SourceError, match=name.replace(".", r"\.")):
@@ -209,7 +207,7 @@ def test_checkpoint_pickles_and_holds_no_fd(checkpoint, mini_checkpoint):
     for fd in unrelated:
         os.close(fd)
     assert _fds_on(mini_checkpoint) == []
-    name = "layers.1.attn.wq_b.weight"
+    name = f"{PREFIX}layers.0.linear_attn.in_proj_qkv.weight"
     first = fresh.read(name, rows=range(3, 9))
     assert _fds_on(mini_checkpoint) == []
     clone = pickle.loads(pickle.dumps(fresh))

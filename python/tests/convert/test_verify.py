@@ -22,9 +22,9 @@ import pytest
 
 from ttiom.convert import cli, registry, verify
 from ttiom.convert.gguf import cs_file
+from ttiom.convert.rules import RULES
 from ttiom.convert.testing import LINKED, copy_sparse, restore_blocks
 from ttiom.convert.verify import ModelShape, VerifyError, full_check, quick_check, replica_check
-from ttiom.deepseek.convert.rules import RULES
 
 from . import checks
 
@@ -34,13 +34,20 @@ PACK_D, ENGRAM_D = 1 << 24, 1 << 16
 
 
 @pytest.fixture(autouse=True)
-def _no_ista_or_host_pack_in_rules(monkeypatch):
+def _fixture_model_in_registry(monkeypatch):
+    # test/loader/make_fixtures.py's synthetic out/model uses general.name "DeepSeek-V4.1-Flash-1017" and v1 coded-pack.
     files = tuple(
-        dataclasses.replace(f, major=2) if f.role == "engram" else f
-        for f in RULES.files
-        if f.role not in ("ista-shard", "host-pack")
+        dataclasses.replace(f, major=1) if f.role == "coded-pack" else f for f in RULES.files if not f.optional
     )
-    monkeypatch.setattr(RULES, "files", files)
+    synthetic = types.SimpleNamespace(
+        model_type="synthetic_loader_fixture",
+        manifest_name="DeepSeek-V4.1-Flash-1017",
+        files=files,
+        config_keys={"config.hf": "config.json", "config.inference": "inference/config.json"},
+        shape=RULES.shape,
+        source_dirs={},
+    )
+    monkeypatch.setattr(registry, "_MODELS", {**registry._MODELS, synthetic.model_type: synthetic})
 
 
 # The loader's fixtures, ~600 MiB, a generated input (the Pack variants, the Coded Pack and its coded variants are at
@@ -68,7 +75,7 @@ def record(out) -> dict:
 
 @pytest.fixture(scope="session")
 def shape(record) -> ModelShape:
-    return ModelShape(**record["modeldir"]["shape"], ista_tensors=0)
+    return ModelShape(**record["modeldir"]["shape"])
 
 
 @pytest.fixture(scope="session")
@@ -399,7 +406,7 @@ def _qwen4_copy(out: Path, record: dict, dst: Path) -> tuple[Path, ModelShape]:
             shutil.copyfile(path, dst / path.name)
         else:
             (dst / path.name).symlink_to(path)
-    return dst, ModelShape(**record["qwen4"]["shape"], ista_tensors=0)
+    return dst, ModelShape(**record["qwen4"]["shape"])
 
 
 def test_quick_check_opens_the_synthetic_version_2_engram_file_and_names_each_broken_rule(out, record, tmp_path):
@@ -439,7 +446,6 @@ def test_quick_check_holds_another_model_to_its_own_files_and_shape(shared, shap
         config_keys={"config.hf": "config.json"},
         shape=shape,
         source_dirs={},
-        commands=(),
     )
     monkeypatch.setattr(registry, "_MODELS", {**registry._MODELS, stub.model_type: stub})
     model = tmp_path / "model"
@@ -454,7 +460,7 @@ def test_quick_check_holds_another_model_to_its_own_files_and_shape(shared, shap
     manifest["files"] = [e for e in manifest["files"] if e["name"] in (PACK, PROFILE)]
     (model / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     assert [f["name"] for f in quick_check(model)["files"]] == [PACK, PROFILE]
-    manifest["model"] = RULES.manifest_name  # DeepSeek's rules want its Engram File first
+    manifest["model"] = RULES.manifest_name  # Qwen's rules want its Engram File first
     (model / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     raises(lambda: quick_check(model, shape=shape), ENGRAM, "manifest.json")
 
@@ -475,14 +481,15 @@ def _keys_gguf(path: Path, arch: str, inference: str) -> Path:
 
 def test_the_same_model_check_compares_only_the_models_config_keys(tmp_path):
     """A Model whose rules name config.hf alone: a Coded Pack whose config.inference differs from the Device Pack's
-    belongs to it; DeepSeek's keys (config.hf and config.inference) refuse the same pair naming the key."""
+    belongs to it; rules naming both config.hf and config.inference refuse the same pair naming the key."""
     _keys_gguf(tmp_path / PACK, "ttiom-pack", '{"n_layers": 4}')
     _keys_gguf(tmp_path / CODED, "ttiom-coded", '{"n_layers": 3}')
     pack, coded = verify._Gguf(tmp_path, PACK), verify._Gguf(tmp_path, CODED)
     sources = [("model-00001-of-00001.safetensors", 1024)]
     verify._check_same_model(coded, pack, sources, sources, {"config.hf": "config.json"}, "manifest.json")
+    both = {"config.hf": "config.json", "config.inference": "inference/config.json"}
     raises(
-        lambda: verify._check_same_model(coded, pack, sources, sources, RULES.config_keys, "manifest.json"),
+        lambda: verify._check_same_model(coded, pack, sources, sources, both, "manifest.json"),
         CODED,
         "ttiom-coded.config.inference differs from the Device Pack's ttiom-pack.config.inference",
     )
@@ -721,15 +728,14 @@ def test_cli_verify_takes_the_directory_from_ttiom_model_dir(copy, shape, monkey
 
 
 @pytest.mark.parametrize(
-    "args", [["--shape", "1,2,3"], ["--shape", "1,2,3,0,0"], ["--shape", "1,2,3,4,-1"], ["--threads", "-1"]]
+    "args", [["--shape", "1,2,3"], ["--shape", "1,2,3,0"], ["--shape", "1,2,3,4,5"], ["--threads", "-1"]]
 )
 def test_cli_verify_exits_2_for_a_malformed_value(copy, args, capsys):
     assert cli.main(["verify", "--model-dir", str(copy), *args]) == 2
 
 
-def test_the_shape_argument_takes_ista_tensors_0():
-    """A Model without ISTA shards (Qwen) has ista_tensors 0; every other field must be at least 1."""
-    assert verify._shape("4,4,64,64,0") == ModelShape(4, 4, 64, 64, 0)
+def test_the_shape_argument_takes_four_positive_integers():
+    assert verify._shape("4,4,64,64") == ModelShape(4, 4, 64, 64)
 
 
 def test_cli_help_lists_verify(capsys, monkeypatch):

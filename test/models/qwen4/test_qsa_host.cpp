@@ -397,8 +397,8 @@ TEST_SUITE("host") {
         }
     }
 
-    // Expected values from python/src/ttiom/qwen4/convert/stored.py's rope_permutation (QWEN-PACKS, at 229e8379),
-    // generated 2026-12-09 with `uv run --project python python -c 'from ttiom.qwen4.convert.stored import …'`.
+    // Expected values from python/src/ttiom/convert/stored.py's rope_permutation (QWEN-PACKS, at 229e8379),
+    // generated 2026-12-09 with `uv run --project python python -c 'from ttiom.convert.stored import …'`.
     TEST_CASE("rope_permutation: equals stored.py's; apply then inverse is the identity; refusals") {
         namespace t = ttiom::test::qwen4;
         CHECK(t::rope_permutation(4, 2) == std::vector<int>{2, 3, 0, 1});

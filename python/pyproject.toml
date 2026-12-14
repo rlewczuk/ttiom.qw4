@@ -9,7 +9,6 @@ dependencies = [
     "numpy",
     "pyarrow==26.0.1",
     "safetensors>=0.7",
-    "sympy>=1.14.0",
     "tiktoken==0.14.0",
     "tokenizers>=0.23.3",
     "torch>=2.10",
@@ -34,8 +33,8 @@ target-version = "py312"
 # reformatted nor linted
 extend-exclude = [
     "tests/oracle/strata_quant_quality.py",
-    "src/ttiom/qwen4/encoding_qwen4.py",
-    "src/ttiom/qwen4/qwen4_detector.py",
+    "src/ttiom/client/encoding_qwen4.py",
+    "src/ttiom/client/qwen4_detector.py",
 ]
 
 [tool.ruff.lint]

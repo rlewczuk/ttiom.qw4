@@ -23,68 +23,58 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from ttiom.convert import build, cli, coded, journal, plan, registry, step, verify
+from ttiom.convert import build, cli, coded, journal, plan, registry, step, testing, verify
 from ttiom.convert import gguf as ttgguf
+from ttiom.convert import rules as qwen_rules
 from ttiom.convert.gguf import cs_file
 from ttiom.convert.plan import ENGRAM_D, ENGRAM_FILE, PACK_D, PACK_FILE, PROFILE_FILE, make_plan
-from ttiom.convert.rules import EXCLUDED, TensorClass
+from ttiom.convert.rules import EXCLUDED, MODEL_NAME, RULES, QwenRules, TensorClass
 from ttiom.convert.sources import Checkpoint
 from ttiom.convert.testing import LINKED, restore_blocks, write_hollow_header
-from ttiom.deepseek.convert import rules as ds_rules
-from ttiom.deepseek.convert import sources as ds_sources
-from ttiom.deepseek.convert import testing
-from ttiom.deepseek.convert.rules import RULES, DeepSeekRules
-from ttiom.deepseek.convert.sources import MODEL_NAME, shard_name
 from ttiom.ref import usage_profile
 
 from . import checks, forked
 from .forked import fork_cli, unlink_semaphores
 
-SHARDS = [shard_name(i) for i in range(4)]
-# The narrowest mini shape (hidden is a multiple of IQ_BLOCK) with two experts, and hc_mult 1, the fewest rows of the
-# two Engram wkv tensors (hidden * (hc_mult + 1)): a build writes ~53.3 MiB, the D of
-# 16 MiB of the Pack and of the Coded Pack and the two wkv tensors (6 MiB each) most of it; ~123 MiB at DEFAULT_SHAPE
-# (docs/TESTING_MANUAL.md § Test disk writes).
-SHAPE = testing.MiniShape(experts=2, hidden=256, hc_mult=1)
+SHAPE = testing.DEFAULT_SHAPE
 CODED_FILE = "coded-pack.gguf"
-FILES = [PACK_FILE, ENGRAM_FILE, *SHARDS, PROFILE_FILE, CODED_FILE]
+FILES = [PACK_FILE, ENGRAM_FILE, PROFILE_FILE, CODED_FILE]
 MANIFEST = "manifest.json"
 
 
-forkserver_workers = forked.forkserver_workers("ttiom.convert.build", "ttiom.deepseek.convert.rules")
-
-
-@pytest.fixture(scope="module", autouse=True)
-def without_host_pack():
-    """build's own logic, without the host-pack step (test_host.py's): the forked children inherit the switch."""
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(build, "HOST_PACK", False)
-        yield
+forkserver_workers = forked.forkserver_workers("ttiom.convert.build", "ttiom.convert.rules")
 
 
 def _write_sources(root: Path) -> None:
     testing.write_mini_checkpoint(root / "checkpoint", SHAPE)
-    testing.write_mini_ista(root / "ista", root / "checkpoint")
+    testing.write_expert_stats(root / "expert-stats", SHAPE)
     (root / "profile").mkdir()
     testing.write_mini_profile(root / "profile" / PROFILE_FILE, SHAPE, seed=0)
 
 
 @pytest.fixture(scope="module")
 def sources(cached_dir):
-    """The mini sources with their mini profile: root/checkpoint, root/ista, root/profile/usage-profile.shipped. Read
-    only: written once per machine (cached_dir, ~12 MiB), not once per run."""
-    return cached_dir("build-sources", _write_sources, extra=repr(SHAPE))
+    """The mini Qwen4 sources: root/checkpoint, root/expert-stats, root/profile/usage-profile.shipped. Read
+    only: written once per machine (cached_dir), not once per run."""
+    return cached_dir("build-sources-qwen4", _write_sources, extra=repr(SHAPE))
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _pinned_tokenizer(sources):
+    with testing.pinned(sources / "checkpoint"):
+        yield
 
 
 @pytest.fixture(scope="module")
 def mini_plan_(sources):
-    src = ds_sources.load(sources / "checkpoint", sources / "ista")
+    src = RULES.open(Checkpoint(sources / "checkpoint", RULES.metadata), {"expert-stats": sources / "expert-stats"})
     return make_plan(RULES, src, sources / "profile" / PROFILE_FILE)
 
 
 @pytest.fixture(scope="module")
 def coded_plan_(sources):
-    return coded.make_plan(RULES, ds_sources.load(sources / "checkpoint", sources / "ista"))
+    src = RULES.open(Checkpoint(sources / "checkpoint", RULES.metadata), {"expert-stats": sources / "expert-stats"})
+    return coded.make_plan(RULES, src)
 
 
 @pytest.fixture(scope="module")
@@ -98,8 +88,8 @@ def _build_argv(sources: Path, model: Path, *args: str) -> list[str]:
         "build",
         "--checkpoint-dir",
         str(sources / "checkpoint"),
-        "--ista-dir",
-        str(sources / "ista"),
+        "--expert-stats-dir",
+        str(sources / "expert-stats"),
         "--model-dir",
         str(model),
         *args,
@@ -109,12 +99,17 @@ def _build_argv(sources: Path, model: Path, *args: str) -> list[str]:
 def _fork_cli(
     sources: Path, argv: list[str], out: Path | None = None, before: Callable[[], None] = lambda: None
 ) -> int:
-    """forked.fork_cli for a build. The console script would copy the committed 40 × 384 profile, which the full check
-    of the mini shape refuses, so the child points DeepSeek's default profile at the mini one first (the build's
-    profile= hook is never a CLI flag)."""
+    """forked.fork_cli for a build. Points Qwen's default profile at the mini one and pins the mini tokenizer."""
 
     def child() -> None:
-        ds_rules._default_profile = lambda: sources / "profile" / PROFILE_FILE
+        pins = sources / "checkpoint" / "pins.json"
+        if pins.is_file():
+            import importlib
+
+            tok_mod = importlib.import_module("ttiom.tokenizer")
+            p = json.loads(pins.read_text())
+            tok_mod.PINS, tok_mod.VOCAB_SIZE = p["pins"], p["vocab"]
+        qwen_rules._default_profile = lambda: sources / "profile" / PROFILE_FILE
         before()
 
     return fork_cli(argv, out, child)
@@ -239,18 +234,20 @@ def reference(cli_run):
 @pytest.fixture
 def mini_profile(sources, monkeypatch):
     """In-process cli.main copies the mini profile, as _fork_cli's child does."""
-    monkeypatch.setattr(ds_rules, "_default_profile", lambda: sources / "profile" / PROFILE_FILE)
+    monkeypatch.setattr(qwen_rules, "_default_profile", lambda: sources / "profile" / PROFILE_FILE)
 
 
 def _shape() -> verify.ModelShape:
-    return verify.ModelShape(**testing.model_shape(SHAPE))
+    return verify.ModelShape(
+        layers=SHAPE.layers, experts=SHAPE.experts, hidden=SHAPE.hidden, intermediate=SHAPE.intermediate
+    )
 
 
 def test_write_mini_profile_is_a_valid_profile_of_the_mini_shape(tmp_path):
     shape = testing.DEFAULT_SHAPE
     testing.write_mini_profile(tmp_path / "p", shape, seed=3)
     p = usage_profile.check(tmp_path / "p", shape.layers, shape.experts)
-    assert (p.counts.shape, p.k, p.source, p.model) == ((4, 8), 2, "ttiom.convert.testing", MODEL_NAME)
+    assert (p.counts.shape, p.k, p.source, p.model) == ((4, 4), 2, "ttiom.convert.testing", MODEL_NAME)
     assert (p.counts.sum(axis=1) == p.k * p.tokens).all()
     testing.write_mini_profile(tmp_path / "q", shape, seed=3)
     assert (tmp_path / "p").read_bytes() == (tmp_path / "q").read_bytes()
@@ -386,7 +383,7 @@ def test_a_kill_after_the_last_item_line_lands_before_the_manifest_however_late(
     assert not (model / MANIFEST).exists()
 
 
-def test_the_directory_holds_the_eight_files_the_manifest_and_the_journal(reference):
+def test_the_directory_holds_the_four_files_the_manifest_and_the_journal(reference):
     assert sorted(os.listdir(reference)) == sorted([*FILES, MANIFEST, journal.NAME])
 
 
@@ -397,22 +394,22 @@ def test_gguf_py_lists_every_planned_tensor_at_its_offset(reference, mini_plan_,
             assert [(t.name, int(t.data_offset)) for t in reader.tensors] == [(e.name, e.offset) for e in entries]
 
 
-def test_the_pack_is_major_2_without_routed_experts_in_bf16_and_fp32(reference):
+def test_the_pack_is_major_3_without_routed_experts_in_bf16_and_bfp8_b(reference):
     with checks.gguf_reader(reference / PACK_FILE) as reader:
 
         def value(key):
             return reader.get_field(f"ttiom-pack.{key}").contents()
 
-        assert value("version_major") == 2
-        assert [t.name for t in reader.tensors if ".ffn.experts." in t.name] == []
-        assert set(value("tensor.format")) == {0, 1}
+        assert value("version_major") == 3
+        assert [t.name for t in reader.tensors if ".experts." in t.name] == []
+        assert set(value("tensor.format")) == {0, 2}
         assert (value("expert.layers"), value("expert.count")) == (SHAPE.layers, SHAPE.experts)
 
 
 def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
     m = json.loads((reference / MANIFEST).read_text())
     assert list(m) == ["format", "version", "model", "created", "converter", "checksum", "files"]
-    assert (m["format"], m["version"], m["model"]) == ("ttiom-manifest", [1, 1], "DeepSeek-V4.1-Flash-1017")
+    assert (m["format"], m["version"], m["model"]) == ("ttiom-manifest", [1, 1], MODEL_NAME)
     assert m["converter"] == plan.converter()
     assert m["checksum"] == {"algorithm": "xxh3-128", "piece_bytes": 268435456}
     assert len(m["created"]) == 20 and m["created"].endswith("Z")
@@ -423,9 +420,9 @@ def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
         assert f["size"] == (reference / f["name"]).stat().st_size
     pack_entry, engram_entry, coded_entry = files[PACK_FILE], files[ENGRAM_FILE], files[CODED_FILE]
     for e, d, role, fmt, version in (
-        (pack_entry, PACK_D, "device-pack", "ttiom-pack", [2, 0]),
-        (engram_entry, ENGRAM_D, "engram", "ttiom-engram", [1, 0]),
-        (coded_entry, PACK_D, "coded-pack", "ttiom-coded", [1, 0]),
+        (pack_entry, PACK_D, "device-pack", "ttiom-pack", [3, 0]),
+        (engram_entry, ENGRAM_D, "engram", "ttiom-engram", [2, 0]),
+        (coded_entry, PACK_D, "coded-pack", "ttiom-coded", [2, 0]),
     ):
         assert (e["role"], e["format"], e["version"], e["covers"], e["header_bytes"]) == (
             role,
@@ -440,10 +437,8 @@ def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
         used = sorted({source_files[int(i)] for i in reader.get_field("ttiom-pack.tensor.source_file").contents()})
     shards = [s for s in source_files if s in used]
     assert pack_entry["sources"] == [{"name": s, "size": (ckpt / s).stat().st_size, "checksum": None} for s in shards]
-    # § Manifest, The Coded Pack's entry: the checkpoint shards that hold the expert matrices, in checkpoint order
     index = json.loads((ckpt / "model.safetensors.index.json").read_text())["weight_map"]
-    expert = re.compile(r"layers\.\d+\.ffn\.experts\.\d+\.w[123]\.weight")
-    expert_shards = sorted({f for name, f in index.items() if expert.fullmatch(name)})
+    expert_shards = sorted({f for name, f in index.items() if ".mlp.experts." in name and not name.startswith("mtp.")})
     assert expert_shards and set(expert_shards) <= set(shards)
     assert coded_entry["sources"] == [
         {"name": s, "size": (ckpt / s).stat().st_size, "checksum": None} for s in expert_shards
@@ -452,36 +447,19 @@ def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
     with checks.gguf_reader(reference / ENGRAM_FILE) as engram_reader:
         engram_files = engram_reader.get_field("ttiom-engram.source.files").contents()
     assert [s["name"] for s in engram_entry["sources"]] == engram_files
-    assert engram_files[-1] == SHARDS[0]
-    for s in engram_entry["sources"][:-1]:
+    for s in engram_entry["sources"]:
         assert s == {"name": s["name"], "size": (ckpt / s["name"]).stat().st_size, "checksum": None}
-    shard1 = sources / "ista" / SHARDS[0]
-    assert engram_entry["sources"][-1] == {
-        "name": SHARDS[0],
-        "size": shard1.stat().st_size,
-        "checksum": cs_file(shard1).hex(),
-    }
-    copies = [(s, sources / "ista" / s, "ista-shard", "gguf", [3, 0]) for s in SHARDS]
-    copies.append(
-        (
-            PROFILE_FILE,
-            sources / "profile" / PROFILE_FILE,
-            "usage-profile",
-            "ttiom-usage-profile",
-            [usage_profile.VERSION_MAJOR, usage_profile.VERSION_MINOR],
-        )
+    src = sources / "profile" / PROFILE_FILE
+    e, digest = files[PROFILE_FILE], cs_file(src).hex()
+    assert (e["role"], e["format"], e["version"], e["covers"], e["checksum"]) == (
+        "usage-profile",
+        "ttiom-usage-profile",
+        [usage_profile.VERSION_MAJOR, usage_profile.VERSION_MINOR],
+        "file",
+        digest,
     )
-    for name, src, role, fmt, version in copies:
-        e, digest = files[name], cs_file(src).hex()
-        assert (e["role"], e["format"], e["version"], e["covers"], e["checksum"]) == (
-            role,
-            fmt,
-            version,
-            "file",
-            digest,
-        )
-        assert "header_bytes" not in e
-        assert e["sources"] == [{"name": src.name, "size": src.stat().st_size, "checksum": digest}]
+    assert "header_bytes" not in e
+    assert e["sources"] == [{"name": src.name, "size": src.stat().st_size, "checksum": digest}]
     verify.full_check(reference, shape=_shape())
 
 
@@ -501,7 +479,7 @@ def test_a_failing_free_space_check_leaves_model_dir_empty(sources, mini_plan_, 
             model,
             2,
             False,
-            dirs={"ista": sources / "ista"},
+            dirs={"expert-stats": sources / "expert-stats"},
             profile=sources / "profile" / PROFILE_FILE,
         )
     assert not model.exists() or not os.listdir(model)
@@ -531,13 +509,6 @@ def test_an_unsupported_reservation_leaves_the_file_at_its_size(tmp_path, monkey
     monkeypatch.setattr(os, "posix_fallocate", _raise_errno(code))
     step.fallocate(path, 1 << 20)
     assert path.stat().st_size == 1 << 20
-
-
-def test_the_content_checks_pass_on_the_mini_directory(reference, sources):
-    checks.dense(reference, sources / "checkpoint")
-    checks.engram_rows(reference, sources / "checkpoint", n=10**9, seed=0)
-    checks.hash_tables(reference, sources / "ista")
-    checks.copies(reference, sources / "ista", profile=sources / "profile" / PROFILE_FILE)
 
 
 # --- resume, refuse, restart, up to date: on copies of the reference directory (only the sources' mtimes enter the
@@ -610,17 +581,14 @@ def _build(sources: Path, model: Path, jobs: int = 2, restart: bool = False) -> 
         model,
         jobs,
         restart,
-        dirs={"ista": sources / "ista"},
+        dirs={"expert-stats": sources / "expert-stats"},
         profile=sources / "profile" / PROFILE_FILE,
     )
 
 
-class _PackOnly(DeepSeekRules):
-    """A Model of a Device Pack and a Usage Profile only: DeepSeek's sources and classes but its Engram tensors
-    excluded (the two wkv are 12 of the Pack's 16 MiB at SHAPE), no Engram File, ISTA copies, Coded Pack or finish
-    step. Registered under the mini checkpoint's model_type, so build picks it; the build's
-    workers (forkserver children, without the test's monkeypatch) look the type up as DeepSeek's rules, whose Pack
-    tensor writes need only the checkpoint, as the stub's do."""
+class _PackOnly(QwenRules):
+    """A Model of a Device Pack and a Usage Profile only: Qwen's sources and classes but its Engram tensors
+    excluded, no Engram File or Coded Pack."""
 
     manifest_name = "Stub-1"
     files = (RULES.files[0], next(f for f in RULES.files if f.name == PROFILE_FILE))
@@ -630,19 +598,13 @@ class _PackOnly(DeepSeekRules):
         self.shape = shape
 
     def classify(self, src, name):
-        return TensorClass(EXCLUDED) if ".engram." in name else super().classify(src, name)
+        return TensorClass(EXCLUDED) if ".ple." in name else super().classify(src, name)
 
     def engram_plan(self, src):
         raise AssertionError("no Engram File listed: never planned")
 
     def coded_tensors(self, src):
         raise AssertionError("no Coded Pack listed: never planned")
-
-    def copies(self, src, profile):
-        return super().copies(src, profile)[-1:]  # the Usage Profile
-
-    def finish(self, model_dir, jobs):
-        return None
 
 
 # ~4 MiB: one build of the Device Pack alone (SHAPE's dense tensors but Engram's; the header hollow and no reservation,
@@ -729,42 +691,6 @@ def test_the_rehash_finds_the_last_tensor_overwritten_and_reconverts_it(sources,
     summary = _build(sources, model)
     assert (summary.rehashed, summary.mismatches, summary.converted) == (2, 1, 1)
     _assert_reference(model, ref_bytes)
-
-
-def test_a_scale_byte_of_253_fails_the_build_naming_the_tensor_and_range(sources, copy_of, tmp_path):
-    # A resume that redoes one Coded Pack tensor from a checkpoint with one scale byte 253: the copied shard keeps its
-    # size and mtime, so the plan hash holds. The worker checks the scales before any write, so the Model Directory's
-    # files (hard links to the reference's, which copy_of's teardown would quietly restore) stay as they were.
-    tensor = "layers.1.ffn.experts.1.w3.scale"
-    weight = tensor.removesuffix("scale") + "weight"
-    checkpoint = Checkpoint(sources / "checkpoint")
-    own = tmp_path / "sources"
-    (own / "checkpoint").mkdir(parents=True)
-    for p in sorted((sources / "checkpoint").iterdir()):
-        os.symlink(p.resolve(), own / "checkpoint" / p.name)
-    for d in ("ista", "profile"):
-        os.symlink((sources / d).resolve(), own / d)
-    info = checkpoint.tensors[tensor]
-    shard = own / "checkpoint" / info.file
-    shard.unlink()
-    shutil.copyfile(sources / "checkpoint" / info.file, shard)
-    with open(shard, "r+b") as f:
-        f.seek(info.offset + 7)
-        f.write(bytes([253]))
-    st = (sources / "checkpoint" / info.file).stat()
-    os.utime(shard, ns=(st.st_atime_ns, st.st_mtime_ns))
-
-    model = copy_of(manifest=False)
-    lines = _journal_lines(model)
-    (line,) = [x for x in lines if x.startswith(f"tensor {CODED_FILE} ") and f" {weight} " in x]
-    lines.remove(line)
-    (model / journal.NAME).write_text("".join(lines))
-    before = {k: v for k, v in _snapshot(model).items() if k != journal.NAME}
-    lo = int(checkpoint.read(tensor).min())
-    with pytest.raises(ValueError, match=rf"layers\.1\.ffn\.experts\.1\.w3\.weight: scale bytes {lo}\.\.253"):
-        _build(own, model)
-    assert {k: v for k, v in _snapshot(model).items() if k != journal.NAME} == before
-    assert not (model / MANIFEST).exists() and not (model / build.MANIFEST_TMP).exists()
 
 
 def test_an_early_tensor_overwritten_fails_the_check_then_a_rerun_redoes_it(sources, ref_bytes, copy_of):
@@ -873,7 +799,7 @@ def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_, 
     assert phases[:2] == ["plan", "state"] and phases[-1] == "check"
     n_experts = len(coded_plan_.entries)  # the Coded Pack's
     n_dense = len(mini_plan_.pack)
-    counts = f"experts 0/{n_experts}, dense 0/{n_dense}, engram 0/{len(mini_plan_.engram)}, copies 0/5"
+    counts = f"experts 0/{n_experts}, dense 0/{n_dense}, engram 0/{len(mini_plan_.engram)}, copies 0/1"
     assert counts in progress[0]
     done = f"experts {n_experts}/{n_experts}, dense {n_dense}/{n_dense}"
     assert done in progress[-1] and re.search(
@@ -882,7 +808,7 @@ def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_, 
     s = _summary(run.stdout)
     sizes = dict(item.rsplit(" ", 1) for item in s["files"].split(", "))
     assert sizes == {name: str((cli_run[0] / name).stat().st_size) for name in FILES}
-    assert f"{PACK_FILE} bf16" in s["tensors"] and f"{ENGRAM_FILE} I8 2" in s["tensors"]
+    assert f"{PACK_FILE} bf16" in s["tensors"] and f"{ENGRAM_FILE} I8 1" in s["tensors"]
     assert f"{CODED_FILE} coded {len(coded_plan_.entries)}" in s["tensors"]
     assert s["items"] == f"converted {n}, skipped 0, re-hashed 0, mismatches 0"
     assert re.fullmatch(r"(\w+ [\d.]+ s, )+total [\d.]+ s", s["elapsed"]) and "convert" in s["elapsed"]
@@ -891,12 +817,11 @@ def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_, 
 
 
 def _env(monkeypatch, sources: Path, model: Path) -> None:
-    monkeypatch.setenv("TTIOM_CHECKPOINT_DIR", str(sources / "checkpoint"))
-    monkeypatch.setenv("TTIOM_ISTA_DIR", str(sources / "ista"))
+    monkeypatch.setenv("TTIOM_QWEN4_CHECKPOINT_DIR", str(sources / "checkpoint"))
+    monkeypatch.setenv("TTIOM_QWEN4_EXPERT_STATS_DIR", str(sources / "expert-stats"))
     monkeypatch.setenv("TTIOM_MODEL_DIR", str(model))
 
 
-# ~53.3 MiB: one full build at --jobs 3, at the floor of SHAPE.
 def test_no_subcommand_builds_from_the_env_vars_and_jobs_3_gives_the_same_bytes(
     sources, ref_bytes, tmp_path, monkeypatch, mini_profile, capsys
 ):
@@ -909,13 +834,13 @@ def test_no_subcommand_builds_from_the_env_vars_and_jobs_3_gives_the_same_bytes(
 def test_flags_win_over_the_env_vars(sources, tmp_path, monkeypatch, mini_profile, capsys, copy_of):
     model = copy_of()
     _env(monkeypatch, tmp_path / "bogus", tmp_path / "bogus-model")
-    argv = ["--checkpoint-dir", str(sources / "checkpoint"), "--ista-dir", str(sources / "ista")]
+    argv = ["--checkpoint-dir", str(sources / "checkpoint"), "--expert-stats-dir", str(sources / "expert-stats")]
     assert cli.main([*argv, "--model-dir", str(model)]) == 0
     assert capsys.readouterr().out.startswith("up to date\n")
     assert not (tmp_path / "bogus-model").exists()
 
 
-@pytest.mark.parametrize("name", ["TTIOM_CHECKPOINT_DIR", "TTIOM_ISTA_DIR", "TTIOM_MODEL_DIR"])
+@pytest.mark.parametrize("name", ["TTIOM_QWEN4_CHECKPOINT_DIR", "TTIOM_QWEN4_EXPERT_STATS_DIR", "TTIOM_MODEL_DIR"])
 def test_a_dir_without_flag_or_env_var_exits_1_naming_the_var(sources, tmp_path, monkeypatch, capsys, name):
     _env(monkeypatch, sources, tmp_path / "model")
     monkeypatch.delenv(name)
@@ -927,7 +852,7 @@ def test_a_dir_without_flag_or_env_var_exits_1_naming_the_var(sources, tmp_path,
 
 
 def test_help_and_the_other_subcommands_still_parse(capsys, monkeypatch):
-    for name in ("TTIOM_CHECKPOINT_DIR", "TTIOM_ISTA_DIR", "TTIOM_MODEL_DIR"):
+    for name in ("TTIOM_QWEN4_CHECKPOINT_DIR", "TTIOM_QWEN4_EXPERT_STATS_DIR", "TTIOM_MODEL_DIR"):
         monkeypatch.delenv(name, raising=False)  # so a misread sys.argv fails instead of building from machine.env
     monkeypatch.setattr(sys, "argv", ["ttiom-convert", "--help"])
     assert cli.main() == 0

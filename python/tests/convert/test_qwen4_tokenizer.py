@@ -1,18 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttiom.convert.qwen4_tokenizer: the tokenizer.ggml.* keys of Qwen4's tokenizer, on synthetic and real files."""
 
-import importlib
 import os
 from pathlib import Path
 
 import pytest
 
+from ttiom import testing
+from ttiom import tokenizer as module
 from ttiom.convert import qwen4_tokenizer as builder
-from ttiom.qwen4 import testing
 
 from . import checks
 
-module = importlib.import_module("ttiom.qwen4.tokenizer")
 N = len(testing.BASE)
 ADDED = {
     N: ("<|endoftext|>", True),

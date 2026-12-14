@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttiom.convert.rtn against independent oracles: ttiom.convert.quant.dequant_fp4 and coded.pages (MXFP4), gguf-py
-(Q8_0, IQ4_NL), ttiom.ref.rounding.fp8_e8m0 (E4M3), and the committed fixtures of test/data/rtn/: tt-metal's host
-packer and the device's typecast (BFP8_b), the research port (IQ4_NL)."""
+(Q8_0, IQ4_NL), and the committed fixtures of test/data/rtn/: tt-metal's host packer and the device's typecast
+(BFP8_b), the research port (IQ4_NL)."""
 
 from pathlib import Path
 
@@ -11,7 +11,6 @@ import torch
 from gguf import GGMLQuantizationType, quants
 
 from ttiom.convert import coded, quant, rtn
-from ttiom.ref import rounding
 
 from . import rtn_fixtures
 
@@ -124,16 +123,7 @@ def test_scale_range_matches_coded():
     assert (rtn.S_MIN, rtn.S_MAX) == (coded.S_MIN, coded.S_MAX)
 
 
-# E4M3, Q8_0
-
-
-def test_e4m3_is_fp8_e8m0():
-    x = gaussian((64, 128), std=0.3, seed=4)
-    x[0, :32] = 0
-    y, _, _ = rounding.fp8_e8m0(x)
-    assert bits_equal(rtn.fake(x, "e4m3"), y.float())
-    codes, scales = rtn.e4m3(x)
-    assert codes.shape == (64, 128) and scales.shape == (64, 4)
+# Q8_0
 
 
 def test_q8_0_is_gguf_bitwise():

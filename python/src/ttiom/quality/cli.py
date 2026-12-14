@@ -8,13 +8,13 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from ttiom import paths, qwen4
+from ttiom import paths
 from ttiom.models import MODELS, by_id
 from ttiom.quality import ids, sessions, speed_ids
 from ttiom.quality.metrics import compare
 from ttiom.quality.rows import read_rows
-from ttiom.qwen4.tokenizer import PINS
 from ttiom.ref.calibration import sources
+from ttiom.tokenizer import PINS, tokenizer
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,7 +56,7 @@ def _ids_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _encoder(model: str) -> tuple[Callable[[str], list[int]], str]:
     """The Model's tokenizer as an encode function (special texts matched) and the sha256 naming its file."""
-    tok = qwen4.tokenizer()
+    tok = tokenizer()
     return (lambda text: tok.tokenize_segment(text, allow_special=True)), PINS["tiktoken.model"]
 
 

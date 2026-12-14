@@ -15,8 +15,8 @@ from pathlib import Path
 import gguf
 from gguf import GGUFValueType as V
 
-from ttiom.qwen4 import tokenizer as qwen4_tokenizer
-from ttiom.qwen4.tokenizer import PAT_STR
+from ttiom.tokenizer import PAT_STR
+from ttiom.tokenizer import tokenizer as qwen4_tokenizer
 
 # GGUF token types.
 NORMAL, CONTROL, USER_DEFINED = 1, 3, 4

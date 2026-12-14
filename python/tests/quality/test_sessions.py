@@ -7,9 +7,9 @@ import json
 
 import pytest
 
-import ttiom.qwen4
+from ttiom import testing
+from ttiom.client.encoder import encoder
 from ttiom.quality import sessions
-from ttiom.qwen4 import testing
 from ttiom.ref.calibration.adapters import FILTER
 
 FILTERS = sessions.FILTERS
@@ -19,7 +19,7 @@ OPENAI_TOOL = {"type": "function", "function": {"name": "bash", "description": "
 @pytest.fixture
 def enc(tmp_path, monkeypatch):
     testing.chat_tokenizer(tmp_path / "ckpt", monkeypatch)
-    return ttiom.qwen4.encoder(tmp_path / "ckpt")
+    return encoder(tmp_path / "ckpt")
 
 
 def call(cid: str, command: str) -> dict:

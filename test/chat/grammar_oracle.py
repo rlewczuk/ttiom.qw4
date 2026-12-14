@@ -14,7 +14,7 @@ an accepted output or another constraint on it. A string-typed property (the det
 text without "\n</parameter>" not ending in "\r", except a string enum, which takes only its literals; other
 properties their JSON value. Declared parameters come in the order of `properties`, each at most once, the
 `required` ones present.
-No client text (`constraint`) holds a special text (ttiom.qwen4.SPECIALS).
+No client text (`constraint`) holds a special text (ttiom.client.encoder.SPECIALS).
 
 Cases:
 - the call form: chat_content_and_call, thinking_content_and_call, chat_empty_content_and_call; refused:
@@ -40,7 +40,7 @@ import json
 import sys
 from pathlib import Path
 
-import ttiom.qwen4
+from ttiom.client import encoder as chat_encoder
 
 OUT = Path(__file__).resolve().parents[2] / "test" / "data" / "chat" / "grammar_cases.jsonl"
 END = "<|im_end|>\n"
@@ -238,7 +238,7 @@ SYSTEM = {"role": "system", "content": "You are a helpful assistant."}
 
 
 def render(thinking, tools, turn):
-    encoder = ttiom.qwen4.encoding().Qwen4ChatEncoder(None)
+    encoder = chat_encoder.encoding().Qwen4ChatEncoder(None)
     effort = "high" if thinking else "off"
     messages = [SYSTEM, {"role": "user", "content": "Go."}]
     prompt = encoder.render_string(messages, tools, add_generation_prompt=True, reasoning_effort=effort)
@@ -287,7 +287,7 @@ def cases():
         out.append({"name": name, "constraint": c, "output": output, "accept": False})
     for case in out:
         for s in strings(case["constraint"]):
-            assert not any(special in s for special in ttiom.qwen4.SPECIALS), (case["name"], s)
+            assert not any(special in s for special in chat_encoder.SPECIALS), (case["name"], s)
     return out
 
 

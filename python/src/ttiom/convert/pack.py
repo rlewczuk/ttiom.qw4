@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from ttiom.convert import gguf as ttgguf
-from ttiom.convert import quant, tiles
+from ttiom.convert import tiles
 from ttiom.convert.plan import PACK_ARCH, PACK_D, ROW_MAJOR, Entry, Format, Orientation, Plan
 from ttiom.convert.sources import Checkpoint
 
@@ -65,9 +65,8 @@ def patch_checksums(path: Path | str, plan: Plan, digests: Mapping[str, bytes]) 
 _FORMATS = {
     "BF16": (Format.bf16, Format.bfp8_b),
     "F32": (Format.fp32,),
-    "F8_E4M3": (Format.bf16,),
 }
-_SOURCE_BITS = {"BF16": Format.bf16, "F32": Format.fp32, "F8_E4M3": Format.bf16}  # the decoded values' bits
+_SOURCE_BITS = {"BF16": Format.bf16, "F32": Format.fp32}  # the decoded values' bits
 _BITS = {Format.bf16: np.dtype("<u2"), Format.fp32: np.dtype("<u4")}
 _EXPONENT = {Format.bf16: 0x7F80, Format.fp32: 0x7F800000}
 _NEG_ZERO = {Format.bf16: 0x8000, Format.fp32: 0x80000000}
@@ -102,11 +101,6 @@ class _Source:
             )
         self.n, self.k = rows // b, k
         self.row_bytes = info.nbytes // rows
-        self.scale = None
-        if self.dtype == "F8_E4M3":
-            if len(entry.sources) != 2:
-                raise ValueError(f"{self.name}: a {self.dtype} source needs its scale, got {list(entry.sources)}")
-            self.scale = checkpoint.read(entry.sources[1])  # read whole: at most 368,640 B on the real model
 
     def read(self, rows: range) -> np.ndarray:
         """Raw bytes of global source rows `rows`, uint8 [rows, row bytes]."""
@@ -118,24 +112,9 @@ class _Source:
         """raw: the bytes of global source rows [row0, ...) and value columns [col0, ...) → output values (bits of the
         source's bf16 or fp32)."""
         fmt = _SOURCE_BITS[self.dtype]
-        if self.dtype == "F8_E4M3":
-            return self._fp8(raw, row0, col0)
         bits = np.ascontiguousarray(raw).view(_BITS[fmt])
         self._check(bits & _EXPONENT[fmt] == _EXPONENT[fmt], row0, col0, "a non-finite value")
         bits[bits == _NEG_ZERO[fmt]] = 0
-        return bits
-
-    def _fp8(self, raw: np.ndarray, row0: int, col0: int) -> np.ndarray:
-        """FP8 × its 32 × 32 E8M0 block → bf16 bits, the upper half of the exact fp32 product."""
-        rows, cols = raw.shape
-        if row0 % 32 or col0 % 32:
-            raise ValueError(f"{self.name}: FP8 rows from {row0}, columns from {col0} are not whole scale blocks")
-        scale = self.scale[row0 // 32 : -(-(row0 + rows) // 32), col0 // 32 : -(-(col0 + cols) // 32)]
-        f32 = quant.dequant_fp8(raw, scale).view(np.uint32)
-        self._check(f32 & 0x7F800000 == 0x7F800000, row0, col0, "a non-finite value")
-        self._check(f32 & 0xFFFF != 0, row0, col0, "an FP8 value not exact in bf16")
-        bits = (f32 >> 16).astype(np.uint16)
-        bits[bits == 0x8000] = 0
         return bits
 
     def _check(self, bad: np.ndarray, row0: int, col0: int, what: str) -> None:

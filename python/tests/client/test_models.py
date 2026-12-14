@@ -37,4 +37,4 @@ def test_served_name_is_ready_model(model, engine_bin):
         assert engine.close(timeout=T) == 0
     data = model_data(served)
     assert data.served_name == served
-    assert type(data.encoder()).__module__ == f"ttiom.{model}.model_data"
+    assert type(data.encoder()).__module__ == "ttiom.models"

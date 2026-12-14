@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """The mini Qwen Model Directory, written by the real converter (ttiom-convert build, --jobs 1) from
-ttiom.qwen4.convert.testing's mini checkpoint, for ModelDir::open with Qwen's rules' roles and the bfp8_b upload's
+ttiom.convert.testing's mini checkpoint, for ModelDir::open with Qwen's rules' roles and the bfp8_b upload's
 device test.
 
 Writes OUT/qwen4-model/ (manifest.json, device-pack.gguf: version 3.0 at QUANT-FORMATS' mix, engram.gguf: version 2,
@@ -26,8 +26,7 @@ import numpy as np
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file
-from ttiom.convert import build, coded_bfp8, plan, rtn, tiles
-from ttiom.qwen4.convert import testing
+from ttiom.convert import build, coded_bfp8, plan, rtn, testing, tiles
 
 BFP8_TENSOR = "layers.0.mlp.shared_expert.gate_proj.weight"  # kn [64, 64] at the mini shape: 4 tiles of 1,088 B
 CODED_BFP8_TENSOR = "layers.3.ffn.experts.2.w3.weight"  # gate_up_proj[2, I:2I] of layer 3

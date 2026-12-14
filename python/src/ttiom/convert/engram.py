@@ -16,7 +16,7 @@ import torch
 from ttiom.convert import gguf as ttgguf
 from ttiom.convert import rtn
 from ttiom.convert.gguf import PIECE, Hasher, combine_pieces, cs, lohi
-from ttiom.convert.plan import BLOCK_BYTES, ENGRAM_ARCH, ENGRAM_D, ROW_BYTES, ROWS_PER_BLOCK, Entry, Plan, RowLayout
+from ttiom.convert.plan import BLOCK_BYTES, ENGRAM_ARCH, ENGRAM_D, Entry, Plan, RowLayout
 from ttiom.convert.sources import Checkpoint
 
 if TYPE_CHECKING:
@@ -60,34 +60,11 @@ def _pwrite(fd: int, data, offset: int) -> None:
         view, offset = view[n:], offset + n
 
 
-def _chunk(out: int, sources: dict[str, int], entry: Entry, checkpoint: Checkpoint, blocks: range, hasher) -> None:
-    """Blocks [blocks.start, blocks.stop) of the row table: read, placed, written and hashed. Its arrays die on
-    return, so at most one chunk is alive at a time."""
-    r0, r1 = blocks.start * ROWS_PER_BLOCK, min(blocks.stop * ROWS_PER_BLOCK, entry.rows)
-    full, rem = divmod(r1 - r0, ROWS_PER_BLOCK)
-    buf = np.zeros((len(blocks), BLOCK_BYTES), np.uint8)
-    # A 3-D view: buf[:, :3960].reshape(-1, 264) would be a copy, and assigning into it would leave buf zero.
-    slots = buf[:, : ROWS_PER_BLOCK * ROW_BYTES].reshape(len(blocks), ROWS_PER_BLOCK, ROW_BYTES)
-    start = 0
-    for name in entry.sources:  # weight, then scale
-        part = checkpoint.read(name, rows=range(r0, r1))
-        width = part.shape[1]
-        slots[:full, :, start : start + width] = part[: full * ROWS_PER_BLOCK].reshape(full, ROWS_PER_BLOCK, width)
-        if rem:  # the table's last block
-            slots[full, :rem, start : start + width] = part[full * ROWS_PER_BLOCK :]
-        start += width
-        info = checkpoint.tensors[name]
-        # the 203 GB stream must not evict PACK's page cache
-        os.posix_fadvise(sources[info.file], info.offset + r0 * width, (r1 - r0) * width, os.POSIX_FADV_DONTNEED)
-    _pwrite(out, buf, entry.offset + blocks.start * BLOCK_BYTES)
-    hasher.update(buf)
-
-
-def _chunk_v2(
+def _chunk(
     out: int, sources: dict[str, int], entry: Entry, checkpoint: Checkpoint, blocks: range, hasher, layout: RowLayout
 ) -> None:
-    """_chunk for version 2: table row r is a row of the sources concatenated along dim 0, encoded in the layout's
-    row format and placed rows_per_block to a block."""
+    """Blocks [blocks.start, blocks.stop) of the row table: table row r is a row of the sources concatenated along
+    dim 0, encoded in the layout's row format and placed rows_per_block to a block."""
     rpb, rb = layout.rows_per_block, layout.row_bytes
     r0, r1 = blocks.start * rpb, min(blocks.stop * rpb, entry.rows)
     rows = np.empty((r1 - r0, rb), np.uint8)
@@ -106,7 +83,7 @@ def _chunk_v2(
             )
         first += info.shape[0]
     buf = np.zeros((len(blocks), BLOCK_BYTES), np.uint8)
-    slots = buf[:, : rpb * rb].reshape(len(blocks), rpb, rb)  # a view, as _chunk's
+    slots = buf[:, : rpb * rb].reshape(len(blocks), rpb, rb)  # a 3-D view so assigning writes into buf
     full, rem = divmod(r1 - r0, rpb)
     slots[:full] = rows[: full * rpb].reshape(full, rpb, rb)
     if rem:
@@ -115,15 +92,16 @@ def _chunk_v2(
     hasher.update(buf)
 
 
-def row_layout(path: Path | str) -> RowLayout | None:
-    """The row layout of the Engram File header at path: None for version 1, else its version-2 keys'."""
+def row_layout(path: Path | str) -> RowLayout:
+    """The row layout of the version-2 Engram File header at path."""
     fields = gguf.GGUFReader(path).fields
 
     def value(key: str):
         return fields[f"{ENGRAM_ARCH}.{key}"].contents()
 
-    if value("version_major") == 1:
-        return None
+    version = value("version_major")
+    if version != 2:
+        raise EngramMismatch(f"{path} version_major", 2, version)
     layout = RowLayout(value("row_format"), value("row_values"))
     found = (value("row_bytes"), value("rows_per_block"))
     if found != (layout.row_bytes, layout.rows_per_block):
@@ -163,10 +141,7 @@ def write_rows(
             end = min((p + 1) * per_piece, n_blocks)
             for b in range(p * per_piece, end, chunk_blocks):
                 chunk = range(b, min(b + chunk_blocks, end))
-                if layout is None:
-                    _chunk(out, sources, entry, checkpoint, chunk, hasher)
-                else:
-                    _chunk_v2(out, sources, entry, checkpoint, chunk, hasher, layout)
+                _chunk(out, sources, entry, checkpoint, chunk, hasher, layout)
             digests.append(hasher.digest())
         os.fdatasync(out)
     finally:

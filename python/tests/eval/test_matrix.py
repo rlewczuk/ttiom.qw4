@@ -9,13 +9,13 @@ import statistics
 
 import pytest
 
+from ttiom import models as qwen4_data
 from ttiom.client import Engine
 from ttiom.eval import cli, hygiene, scope
 from ttiom.eval.runs import fake_ids
 from ttiom.eval.scoring import score_segments
 from ttiom.models import by_id
 from ttiom.quality.rows import write_rows
-from ttiom.qwen4 import model_data as qwen4_data
 
 from .conftest import T
 from .test_quality import _ids_file

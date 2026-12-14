@@ -30,8 +30,8 @@ def test_get_gives_the_value_as_a_path_without_checking_it_exists(env):
 
 def test_get_expands_the_home_directory(env, tmp_path):
     env.setenv("HOME", str(tmp_path))
-    env.setenv("TTIOM_CHECKPOINT_DIR", "~/models/checkpoint")
-    assert paths.get("TTIOM_CHECKPOINT_DIR") == tmp_path / "models" / "checkpoint"
+    env.setenv("TTIOM_QWEN4_CHECKPOINT_DIR", "~/models/checkpoint")
+    assert paths.get("TTIOM_QWEN4_CHECKPOINT_DIR") == tmp_path / "models" / "checkpoint"
 
 
 def test_get_rejects_a_name_that_is_not_a_path_option(env):
@@ -58,8 +58,6 @@ ACCESSORS = [
     ("data_dir", "TTIOM_DATA_DIR"),
     ("lock_dir", "TTIOM_LOCK_DIR"),
     ("device_reset", "TTIOM_DEVICE_RESET"),
-    ("checkpoint_dir", "TTIOM_CHECKPOINT_DIR"),
-    ("ista_dir", "TTIOM_ISTA_DIR"),
 ]
 
 
@@ -84,8 +82,6 @@ def test_names_are_the_path_options_in_readme_order():
         "TTIOM_DATA_DIR",
         "TTIOM_LOCK_DIR",
         "TTIOM_DEVICE_RESET",
-        "TTIOM_CHECKPOINT_DIR",
-        "TTIOM_ISTA_DIR",
         "TTIOM_QWEN4_CHECKPOINT_DIR",
         "TTIOM_QWEN4_MODEL_DIR",
         "TTIOM_QWEN4_EXPERT_STATS_DIR",

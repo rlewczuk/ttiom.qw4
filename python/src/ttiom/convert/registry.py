@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Models the converter knows (the counterpart of src/models/registry.cpp): the only module of ttiom.convert
-that names one. Each Model's rules module is imported on its first lookup, so no Model's package is imported by
-ttiom.convert's own imports."""
+"""The converter's Model lookup: Qwen4-35B-A3B (`qwen4_moe`) only."""
 
 import importlib
 import json
@@ -12,8 +10,7 @@ from ttiom.convert.rules import ModelRules
 
 # model_type -> the module whose RULES are the Model's rules (a test may put a rules object in its place)
 _MODELS: dict[str, "str | ModelRules"] = {
-    "deepseek_v41": "ttiom.deepseek.convert.rules",
-    "qwen4_moe": "ttiom.qwen4.convert.rules",
+    "qwen4_moe": "ttiom.convert.rules",
 }
 
 

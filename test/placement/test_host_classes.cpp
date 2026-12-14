@@ -29,18 +29,22 @@ constexpr std::uint64_t kDefaultHostCache = 166'449'840'128;  // § 10.8, column
 constexpr std::uint32_t kFloor = 17;                          // § 10.3
 constexpr std::uint64_t kMxfp4Slot = 18'800'640;              // § 10.3's MXFP4 class
 
-UsageProfile shipped() {
-    const std::filesystem::path path = TTIOM_SHIPPED_PROFILE;
-    return UsageProfile::load(
-        {.shipped = path, .learned = scratch_dir() / "shipped.unused", .read_only = true, .shipped_only = true});
-}
-
 UsageProfile profile(const std::string& name, const std::vector<std::uint64_t>& counts) {
     ProfileFile p;
     p.counts = counts;
     const std::filesystem::path path = scratch_dir() / (name + ".profile");
     write_file(path, p.bytes());
     return UsageProfile::load({.shipped = path, .learned = path.string() + ".learned", .shipped_only = true});
+}
+
+UsageProfile shipped() {
+    std::vector<std::uint64_t> counts(std::size_t{40} * 384);
+    for (std::size_t l = 0; l < 40; ++l) {
+        for (std::size_t e = 0; e < 384; ++e) {
+            counts[l * 384 + e] = 1 + ((l * 131 + e * 17) % 1000);
+        }
+    }
+    return profile("synthetic-shipped", counts);
 }
 
 }  // namespace

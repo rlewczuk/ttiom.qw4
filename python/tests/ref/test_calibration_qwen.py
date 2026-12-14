@@ -5,15 +5,15 @@ the vendored encoder, and the CLI's refusals."""
 
 import copy
 import hashlib
-import importlib
 import json
 
 import numpy as np
 import pytest
 
-import ttiom.qwen4
+from ttiom import testing
+from ttiom.client.encoder import PIN as ENCODER_PIN
+from ttiom.client.encoder import encoder
 from ttiom.quality import sessions
-from ttiom.qwen4 import testing
 from ttiom.ref import calibration
 from ttiom.ref.calibration import adapters, overlap, render_qwen, sample, sources, verify
 
@@ -41,7 +41,7 @@ STOP2 = "a line found in just two reference sessions!"  # in 2 reference session
 @pytest.fixture
 def renderer(tmp_path, monkeypatch):
     testing.chat_tokenizer(tmp_path / "ckpt", monkeypatch)
-    return render_qwen.QwenRenderer(ttiom.qwen4.encoder(tmp_path / "ckpt"), tmp_path / "ckpt")
+    return render_qwen.QwenRenderer(encoder(tmp_path / "ckpt"), tmp_path / "ckpt")
 
 
 def _session(tid, repo, *, resolved=1, license="MIT", results=("out",), tools=None, system=None):
@@ -385,7 +385,7 @@ def test_fetch_writes_seven_categories_in_order_with_their_spans(tmp_path, qwen,
     assert (
         cal["tokenizer_sha256"] == hashlib.sha256((renderer.checkpoint_dir / "tiktoken.model").read_bytes()).hexdigest()
     )
-    assert cal["encoder_sha256"] == importlib.import_module("ttiom.qwen4.encoder").PIN
+    assert cal["encoder_sha256"] == ENCODER_PIN
 
 
 def test_fetch_coding_sessions_keep_their_own_max_tokens_and_skip_reserved_rows(tmp_path, qwen, renderer):

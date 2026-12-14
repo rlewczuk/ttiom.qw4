@@ -13,7 +13,7 @@ calls and invoke: off plus the forced-call trailer, "<tool_call>\n" and, for inv
 before </think> for a reasoning start ("" otherwise); `content` and the calls are Qwen4Detector.detect_and_parse of
 the rest (prefixed with the trailer text for calls and invoke), each call's `arguments` its `parameters` text.
 Edited cases are str.replace edits of a rendered case's completion. No client text (`tools`, `expected`) holds a
-special text (ttiom.qwen4.SPECIALS).
+special text (ttiom.client.encoder.SPECIALS).
 
 Cases:
 - each start: reasoning_plain, content_plain, calls_one, invoke_one; with calls: reasoning_one_call,
@@ -32,7 +32,8 @@ import json
 import sys
 from pathlib import Path
 
-import ttiom.qwen4
+from ttiom.client import detector as chat_detector
+from ttiom.client import encoder as chat_encoder
 
 OUT = Path(__file__).resolve().parents[2] / "test" / "data" / "chat" / "parser_cases.jsonl"
 IM_END, ENDOFTEXT = "<|im_end|>", "<|endoftext|>"
@@ -216,7 +217,7 @@ def trailer(start) -> str:
 
 
 def completion(start, tools, turn) -> str:
-    encoder = ttiom.qwen4.encoding().Qwen4ChatEncoder(None)
+    encoder = chat_encoder.encoding().Qwen4ChatEncoder(None)
     effort = "high" if start["kind"] == "reasoning" else "off"
     messages = [SYSTEM, {"role": "user", "content": "Hi"}]
     prompt = encoder.render_string(messages, tools, add_generation_prompt=True, reasoning_effort=effort)
@@ -235,7 +236,7 @@ def expected(start, tools, text) -> dict:
     if start["kind"] == "reasoning":
         reasoning, sep, text = text.partition(THINK_C)
         assert sep, "no </think>"
-    result = ttiom.qwen4.detector().detect_and_parse(trailer(start) + text, tools)
+    result = chat_detector.detector().detect_and_parse(trailer(start) + text, tools)
     calls = [{"name": c.name, "arguments": c.parameters} for c in result.calls]
     return {"reasoning": reasoning, "content": result.normal_text, "tool_calls": calls}
 
@@ -273,7 +274,7 @@ def records() -> list[dict]:
             "expected": expected(start, tools, text),
         }
         for s in strings([record["tools"], record["expected"]]):
-            assert not any(special in s for special in ttiom.qwen4.SPECIALS), (name, s)
+            assert not any(special in s for special in chat_encoder.SPECIALS), (name, s)
         out.append(record)
     return out
 

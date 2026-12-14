@@ -2,7 +2,7 @@
 """ttiom-convert verify: the quick and full checks of a Model Directory (docs/formats.md § Quick check, § Full check).
 
 The converter's own checker, independent of LOADER's C++ ModelDir. Its checks have the order and the conditions of
-src/loader/model_dir.cpp, device_pack.cpp, engram_file.cpp and ista.cpp, so both checkers fail first on the same fault.
+src/loader/model_dir.cpp, device_pack.cpp and engram_file.cpp, so both checkers fail first on the same fault.
 """
 
 import argparse
@@ -29,18 +29,7 @@ import xxhash
 from ttiom import paths
 from ttiom.convert import coded, registry
 from ttiom.convert.gguf import PIECE, combine_pieces, cs_file
-from ttiom.convert.rules import FileRole, ModelRules
-
-
-@dataclass(frozen=True)
-class ModelShape:
-    """LOADER's ttiom::ModelShape: the dimensions every file must have (a Model's real one: its rules' shape)."""
-
-    layers: int
-    experts: int
-    hidden: int
-    intermediate: int
-    ista_tensors: int
+from ttiom.convert.rules import FileRole, ModelRules, ModelShape
 
 
 class VerifyError(ValueError):
@@ -69,7 +58,6 @@ LEARNED = "usage-profile.learned"
 PACK_D = 1 << 24
 ENGRAM_D = 1 << 16
 CODED_ARCH = "ttiom-coded"
-HOST_ARCH = "ttiom-host"
 
 
 @dataclass
@@ -504,14 +492,13 @@ def _open_pack(g: _Gguf, majors: tuple[int, int]) -> list[_Tensor]:
 # The Engram File (LOADER's EngramFile::open).
 
 ENGRAM_ARCH = "ttiom-engram"
-_ROW_BYTES, _ROWS_PER_BLOCK, _BLOCK_BYTES = 264, 15, 4096
-_TABLES, _COLUMNS, _MULTIPLIERS, _ENGRAM_TENSORS = 2, 24, 4, 6  # version 1
+_BLOCK_BYTES = 4096
 # § Version 2: the hash tensors after the row tables, one row per table
 _V2_HASH = ("engram_multipliers.weight", "engram_primes.weight", "engram_offsets.weight")
 
 
 def _open_engram(g: _Gguf, majors: tuple[int, int]) -> list[_Tensor]:
-    """Version 1 (DeepSeek's two tables of 264-B rows) or version 2 (§ Version 2: its keys give the layout)."""
+    """Version 2 (§ Version 2: its keys give the layout)."""
 
     def key(name: str) -> str:
         return f"{ENGRAM_ARCH}.{name}"
@@ -538,33 +525,15 @@ def _open_engram(g: _Gguf, majors: tuple[int, int]) -> list[_Tensor]:
         g.fail(f"{key('version_major')} is {major}, not {_majors_text(majors)}")
     equal("general.alignment", g.alignment, 4096)
     equal(f"the data section (at the end of {key('header_pad')})", g.data_offset, ENGRAM_D)
-    if major >= 2:
-        return _open_engram_v2(g, key, equal, key_equal, tensor)
-    key_equal("row_bytes", _ROW_BYTES)
-    key_equal("rows_per_block", _ROWS_PER_BLOCK)
-    key_equal("block_bytes", _BLOCK_BYTES)
-
-    _engram_tables(g, key, equal, tensor, _TABLES, _ENGRAM_TENSORS - _TABLES, _ROWS_PER_BLOCK)
-    token_map_ne = g.tensors[2].shape.tolist()
-    vocab = token_map_ne[0] if token_map_ne else 0
-    tensor(2, "engram_token_map.weight", _QT.I32, [vocab])
-    tensor(3, "engram_primes.weight", _QT.I64, [_COLUMNS, _TABLES])
-    tensor(4, "engram_offsets.weight", _QT.I64, [_COLUMNS, _TABLES])
-    tensor(5, "engram_multipliers.weight", _QT.I64, [_MULTIPLIERS, _TABLES])
-    if (pad := g.get(key("pad_token_id"), _VT.UINT32)) >= vocab:
-        g.fail(f"{key('pad_token_id')} is {pad}, not below the token map's {vocab}")
-    return _engram_tensors(g, key, equal)
+    return _open_engram_v2(g, key, equal, key_equal, tensor)
 
 
-def _engram_tables(g: _Gguf, key, equal, tensor, tables: int | None, others: int, rows_per_block: int) -> list[int]:
-    """Both versions' row tables: layer_ids and num_embeddings as long as each other (and `tables`, unless None), at
-    least one, every table at least one row; the tensor count (the tables, then `others`) and each row table's tensor.
-    Returns num_embeddings."""
+def _engram_tables(g: _Gguf, key, equal, tensor, others: int, rows_per_block: int) -> list[int]:
+    """Version 2 row tables: layer_ids and num_embeddings of equal non-zero length, every table at least one row;
+    the tensor count (the tables, then `others`) and each row table's tensor. Returns num_embeddings."""
     layer_ids = g.array(key("layer_ids"), _VT.INT32).tolist()
     num_embeddings = g.array(key("num_embeddings"), _VT.INT32).tolist()
-    if tables is not None:
-        equal(f"{key('layer_ids')} length", len(layer_ids), tables)
-    elif not layer_ids:
+    if not layer_ids:
         g.fail(f"{key('layer_ids')} is empty")
     equal(f"{key('num_embeddings')} length", len(num_embeddings), len(layer_ids))
     for i, rows in enumerate(num_embeddings):
@@ -577,7 +546,7 @@ def _engram_tables(g: _Gguf, key, equal, tensor, tables: int | None, others: int
 
 
 def _engram_tensors(g: _Gguf, key, equal) -> list[_Tensor]:
-    """Both versions' per-tensor arrays, one entry per tensor (two checksum words), every source file index in
+    """Version 2 per-tensor arrays, one entry per tensor (two checksum words), every source file index in
     source.files; the tensors with their checksums."""
     count = len(g.tensors)
     equal(f"{key('tensor.source')} length", len(g.array(key("tensor.source"), _VT.STRING)), count)
@@ -610,7 +579,7 @@ def _open_engram_v2(g: _Gguf, key, equal, key_equal, tensor) -> list[_Tensor]:
     if rows_per_block < 1:
         g.fail(f"{key('row_bytes')} is {row_bytes}, more than a block")
 
-    num_embeddings = _engram_tables(g, key, equal, tensor, None, len(_V2_HASH), rows_per_block)
+    num_embeddings = _engram_tables(g, key, equal, tensor, len(_V2_HASH), rows_per_block)
     n = len(num_embeddings)
     values = {}
     for j, name in enumerate(_V2_HASH):
@@ -761,180 +730,6 @@ def _check_version_major(g: _Gguf, arch: str, e: _Entry) -> None:
         g.fail(f"{arch}.version_major {major}, manifest {e.major}")
 
 
-# The Host Pack (docs/formats.md § Quick check step 3, Host Pack bullets).
-
-# § Host Variants' slice table: bytes per 256-value block of each Host Variant type.
-_HOST_BLOCK_BYTES = {_QT.IQ2_XXS: 66, _QT.IQ2_XS: 74, _QT.IQ2_S: 82, _QT.IQ3_XXS: 98}
-
-
-def _pad4096(x: int) -> int:
-    return -(-x // 4096) * 4096
-
-
-def _open_host(g: _Gguf, pack: _Gguf, shape: ModelShape, f: FileRole, config_keys, shards: int) -> list[_Tensor]:
-    """The header's checks in LOADER's order (HostPack::open): architecture, major, alignment, data offset; the
-    same-model keys against the Device Pack; the record count and the arrays; block_count, the layer types; then the
-    records' names, offsets and shapes, each over all records."""
-
-    def key(name: str) -> str:
-        return f"{HOST_ARCH}.{name}"
-
-    if (found := g.get("general.architecture", _VT.STRING)) != HOST_ARCH:
-        g.fail(f"general.architecture: {found}, expected {HOST_ARCH}")
-    if not f.majors[0] <= (major := g.get(key("version_major"), _VT.UINT32)) <= f.majors[1]:
-        g.fail(f"{key('version_major')}: {major}, this reader knows {_majors_text(f.majors)}")
-    if (alignment := g.get("general.alignment", _VT.UINT32)) != 4096:
-        g.fail(f"general.alignment: {alignment}, expected 4096")
-    if g.data_offset != PACK_D:
-        g.fail(f"data section at {g.data_offset}, expected {PACK_D}")
-    if (a := g.get("general.name", _VT.STRING)) != (b := pack.get("general.name", _VT.STRING)):
-        g.fail(f"general.name {a!r}, the Device Pack's is {b!r}")
-    for k in config_keys:
-        if g.get(key(k), _VT.STRING) != pack.get(f"{PACK_ARCH}.{k}", _VT.STRING):
-            g.fail(f"{key(k)} differs from the Device Pack's {PACK_ARCH}.{k}")
-    layers, count = g.get(key("expert.layers"), _VT.UINT32), g.get(key("expert.count"), _VT.UINT32)
-    for k, found in (("expert.layers", layers), ("expert.count", count)):
-        if found != (want := pack.get(f"{PACK_ARCH}.{k}", _VT.UINT32)):
-            g.fail(f"{key(k)} {found}, the Device Pack's {PACK_ARCH}.{k} is {want}")
-    infos = g.tensors
-    n = len(infos)
-    if n != layers * count:
-        g.fail(
-            f"{key('expert.layers')} {layers} and {key('expert.count')} {count} give {layers * count} records, the "
-            f"file has {n} tensors"
-        )
-    for name, vtype, length in (
-        ("tensor.checksum", _VT.UINT64, 2 * n),
-        ("source.files", _VT.STRING, shards),
-        ("source.checksum", _VT.UINT64, 2 * shards),
-        ("layer.types", _VT.UINT32, 3 * layers),
-        ("swiglu_clamp_exp", _VT.FLOAT32, layers),
-    ):
-        if not g.has(key(name), vtype, True, length):
-            g.fail(f"{key(name)}: expected ARRAY[{vtype.name}] of {length} elements, found {g.describe(key(name))}")
-    if (blocks := g.get(key("block_count"), _VT.UINT32)) != layers:
-        g.fail(f"{key('block_count')} {blocks}, expected {key('expert.layers')} {layers}")
-    types = g.array(key("layer.types"), _VT.UINT32).tolist()
-    rec = []
-    for layer in range(layers):
-        three = types[3 * layer : 3 * layer + 3]
-        for m, t in zip(_STACKED, three, strict=True):
-            if t not in {int(x) for x in _HOST_BLOCK_BYTES}:
-                g.fail(f"{key('layer.types')}: layer {layer} {m}: type {t}, not IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS")
-        if three[0] != three[1]:
-            g.fail(f"{key('layer.types')}: layer {layer}: gate {_QT(three[0]).name} and up {_QT(three[1]).name} differ")
-        rec.append(sum(shape.hidden * (shape.intermediate // 256) * _HOST_BLOCK_BYTES[_QT(t)] for t in three))
-    for i, info in enumerate(infos):
-        if info.name != (expected := f"blk.{i // count}.ffn_exps.{i % count}"):
-            g.fail(f"tensor {i} is {info.name}, expected {expected}")
-    at = PACK_D
-    for i, info in enumerate(infos):
-        if int(info.data_offset) != at:
-            g.fail(
-                f"tensor-info offset {int(info.data_offset) - PACK_D}, expected off(L, E) - D = {at - PACK_D}",
-                info.name,
-            )
-        at += _pad4096(rec[i // count])
-    checksums = g.array(key("tensor.checksum"), _VT.UINT64).tolist()
-    tensors = []
-    for i, info in enumerate(infos):
-        r = rec[i // count]
-        ne = info.shape.tolist()
-        if info.tensor_type != _QT.I8 or ne != [r, 1]:
-            g.fail(
-                f"GGUF type {info.tensor_type.name} with ne {ne}, expected I8 with ne [{r}, 1] ([1, rec(L)])", info.name
-            )
-        checksum = _digest(checksums[2 * i], checksums[2 * i + 1])
-        tensors.append(_Tensor(info.name, int(info.data_offset), r, checksum))
-    return tensors
-
-
-def _check_host_sources(g: _Gguf, shards: list[_Entry]) -> None:
-    """The same-model check's manifest half (§ Host Pack, Keys): each (source.files[i], source.checksum[i]) is the
-    name and checksum of ISTA shard i's manifest entry."""
-    files = g.array(f"{HOST_ARCH}.source.files", _VT.STRING)
-    sums = g.array(f"{HOST_ARCH}.source.checksum", _VT.UINT64).tolist()
-    for i, e in enumerate(shards):
-        if files[i] != e.name:
-            g.fail(f"{HOST_ARCH}.source.files[{i}] {files[i]}, the manifest's ISTA shard {i + 1} is {e.name}")
-        if (found := _digest(sums[2 * i], sums[2 * i + 1])) != e.checksum:
-            g.fail(
-                f"{HOST_ARCH}.source.checksum[{i}] {found.hex()}, the manifest's {e.name} has {e.checksum.hex()}; "
-                "the Host Pack was cut from other shards"
-            )
-
-
-# The ISTA shards (LOADER's IstaGguf constructor).
-
-ISTA_ARCH = "deepseek41"
-_IQ_TYPES = (_QT.IQ2_XXS, _QT.IQ2_XS, _QT.IQ2_S, _QT.IQ3_XXS)  # docs/formats.md § Host Variants
-_STACKED = ("gate", "up", "down")
-
-
-@dataclass(frozen=True)
-class _Ista:
-    shards: list[_Gguf]
-    stacked: dict[str, tuple[int, list[int]]]  # name: (shard, ne), for gate, up, down of each layer
-
-
-def _open_ista(dir: Path, names: list[str]) -> _Ista:
-    shards = [_Gguf(dir, name) for name in names]
-    count_ = len(names)
-    shard1 = shards[0]
-    if (arch := shard1.get("general.architecture", _VT.STRING)) != ISTA_ARCH:
-        shard1.fail(f"general.architecture is '{arch}', expected '{ISTA_ARCH}'")
-    total = shard1.get("split.tensors.count", _VT.INT32)
-    counted = 0
-    for i, g in enumerate(shards):
-        if (count := g.get("split.count", _VT.UINT16)) != count_:
-            g.fail(f"split.count is {count}, expected {count_}")
-        if (no := g.get("split.no", _VT.UINT16)) != i:
-            g.fail(f"split.no is {no}, expected {i} by its name")
-        if (count := g.get("split.tensors.count", _VT.INT32)) != total:
-            g.fail(f"split.tensors.count is {count}, shard 1 has {total}")
-        if i > 0:
-            for k in g.keys():
-                if k == "general.architecture" or k.startswith(f"{ISTA_ARCH}."):
-                    g.fail(f"key {k} is only allowed in shard 1")
-        counted += len(g.tensors)
-    # Faults LOADER reports against the directory name shard 1, which holds split.tensors.count.
-    if total < 0 or counted != total:
-        shard1.fail(f"the shards hold {counted} tensors, split.tensors.count is {total}")
-
-    def dimension(k: str) -> int:
-        if (value := shard1.get(k, _VT.UINT32)) == 0:
-            shard1.fail(f"{k} is 0")
-        return value
-
-    layers = dimension(f"{ISTA_ARCH}.block_count")
-    experts = dimension(f"{ISTA_ARCH}.expert_count")
-    hidden = dimension(f"{ISTA_ARCH}.embedding_length")
-    intermediate = dimension(f"{ISTA_ARCH}.expert_feed_forward_length")
-    if 3 * layers > counted:
-        shard1.fail(
-            f"{ISTA_ARCH}.block_count is {layers}, but the shards hold only {counted} tensors "
-            "(3 expert tensors per layer)"
-        )
-    by_name = [{t.name: t for t in g.tensors} for g in shards]
-    stacked = {}
-    for layer in range(layers):
-        for m in _STACKED:
-            name = f"blk.{layer}.ffn_{m}_exps.weight"
-            found = [i for i in range(count_) if name in by_name[i]]
-            if not found:
-                shard1.fail(f"{name} is in no shard")
-            if len(found) > 1:
-                shard1.fail(f"{name} is in shards {found[0] + 1} and {found[1] + 1}")
-            g, t = shards[found[0]], by_name[found[0]][name]
-            ne = [intermediate, hidden, experts] if m == "down" else [hidden, intermediate, experts]
-            if (got := t.shape.tolist()) != ne:
-                g.fail(f"{name}: ne {got}, expected {ne}")
-            if t.tensor_type not in _IQ_TYPES:
-                g.fail(f"{name}: type {t.tensor_type.name} is not IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS")
-            stacked[name] = (found[0], got)
-    return _Ista(shards, stacked)
-
-
 # Dimensions against the shape (LOADER's ModelDir::open, step 6), and the Usage Profile (step 7).
 
 
@@ -962,27 +757,6 @@ def _check_coded_shape(g: _Gguf, tensors: list[_Tensor], shape: ModelShape) -> N
         nk = (shape.hidden, shape.intermediate) if i % 3 == 2 else (shape.intermediate, shape.hidden)
         if t.shape != nk:
             g.fail(f"shape [N, K] [{t.shape[0]}, {t.shape[1]}], expected [{nk[0]}, {nk[1]}]", t.name)
-
-
-def _check_ista_shape(ista: _Ista, shape: ModelShape) -> None:
-    g = ista.shards[0]
-    for k, expected in (
-        ("block_count", shape.layers),
-        ("expert_count", shape.experts),
-        ("embedding_length", shape.hidden),
-        ("expert_feed_forward_length", shape.intermediate),
-    ):
-        _check_equal(g, f"{ISTA_ARCH}.{k}", g.get(f"{ISTA_ARCH}.{k}", _VT.UINT32), expected)
-    _check_equal(g, "split.tensors.count", g.get("split.tensors.count", _VT.INT32), shape.ista_tensors)
-    for layer in range(shape.layers):
-        for m in _STACKED:
-            name = f"blk.{layer}.ffn_{m}_exps.weight"
-            file, ne = ista.stacked[name]
-            down = m == "down"
-            expected = [shape.intermediate, shape.hidden] if down else [shape.hidden, shape.intermediate]
-            expected.append(shape.experts)
-            if ne != expected:
-                ista.shards[file].fail(f"layer {layer} matrix {m}: ne {ne}, expected {expected}")
 
 
 _PROFILE_HEADER = 128
@@ -1029,8 +803,8 @@ class _State:
     dir: Path
     manifest: dict
     entries: list[_Entry]
-    tensors: dict[int, list[_Tensor]]  # entry index -> its tensors: the Packs', the Engram File's, the Host Pack's
-    packs: list[int]  # the Coded Packs' (MXFP4, BFP8_b) and the Host Pack's entries, the ones a Replica may hold
+    tensors: dict[int, list[_Tensor]]  # entry index -> its tensors: the Packs', the Engram File's
+    packs: list[int]  # the Coded Packs' (MXFP4, BFP8_b) entries, the ones a Replica may hold
 
 
 def _quick(dir, manifest, shape: ModelShape | None) -> _State:
@@ -1080,28 +854,13 @@ def _quick(dir, manifest, shape: ModelShape | None) -> _State:
             _check_same_model(
                 g, opened["device-pack"], _sources(r, parsed, i, e.name), pack_sources, rules.config_keys, name
             )
-    shards = [entries[i] for _, i in listed.get("ista-shard", [])]
-    ista = _open_ista(dir, [e.name for e in shards]) if shards else None
-
     _check_pack_shape(opened["device-pack"], tensors[pack[1]], shape)
     for role in _CODED_ROLES:
         if role in opened:
             _check_coded_shape(opened[role], tensors[one(role)[1]], shape)
-    if ista is not None:
-        _check_ista_shape(ista, shape)
     if (found := one("usage-profile")) is not None:
         _check_profile(dir, entries[found[1]], shape)
-    # The Host Pack last, as LOADER opens it: its checks need the shape and the shards' entries checked first.
     packs = [found[1] for found in map(one, _CODED_ROLES) if found is not None]
-    if (found := one("host-pack")) is not None:
-        f, i = found
-        e = entries[i]
-        _check_header_checksum(dir, e)
-        h = _Gguf(dir, e.name)
-        tensors[i] = _open_host(h, opened["device-pack"], shape, f, rules.config_keys, len(shards))
-        _check_version_major(h, HOST_ARCH, e)
-        _check_host_sources(h, shards)
-        packs.append(i)
     return _State(dir, parsed, entries, tensors, packs)
 
 
@@ -1171,8 +930,8 @@ class _Reader:
 
 
 def _items(s: _State, files: set[str] | None = None) -> list[_Item]:
-    """In manifest order: the Pack's, the Engram File's, the Coded Pack's tensors and the Host Pack's records (their
-    rec(L) bytes, not the padding), every other entry whole (or its header); files: only these entries'."""
+    """In manifest order: the Pack's, the Engram File's, and the Coded Pack's tensors, every other entry whole (or its
+    header); files: only these entries'."""
     items = []
     by_file = s.tensors
     for f, e in enumerate(s.entries):
@@ -1209,7 +968,7 @@ def full_check(
     progress: Callable[[str, float], None] | None = None,
     files: set[str] | None = None,
 ) -> Report:
-    """quick_check, then every Pack, Engram File, Coded Pack and Host Pack tensor and every covers-file entry hashed in
+    """quick_check, then every Pack, Engram File, and Coded Pack tensor and every covers-file entry hashed in
     256 MiB pieces by threads workers (0: os.cpu_count()) with direct reads. Stops at the first mismatch and raises
     VerifyError. files: hash only these entries' items (the quick check is always whole).
 
@@ -1361,10 +1120,8 @@ def _shape(text: str) -> ModelShape:
         values = [int(v) for v in text.split(",")]
     except ValueError:
         values = []
-    if len(values) != len(fields) or min(values[:-1]) < 1 or values[-1] < 0:
-        raise argparse.ArgumentTypeError(
-            f"{text!r}: expected {len(fields)} integers, {','.join(fields)}: >= 1, and ista_tensors >= 0"
-        )
+    if len(values) != len(fields) or min(values) < 1:
+        raise argparse.ArgumentTypeError(f"{text!r}: expected {len(fields)} integers, {','.join(fields)}: >= 1")
     return ModelShape(*values)
 
 
@@ -1395,8 +1152,8 @@ def add_parser(subparsers) -> argparse.ArgumentParser:
         "--shape",
         type=_shape,
         default=None,
-        metavar="L,E,H,I,T",
-        help="layers, experts, hidden, intermediate, ISTA tensors (default: the real model's)",
+        metavar="L,E,H,I",
+        help="layers, experts, hidden, intermediate (default: the real model's)",
     )
     return parser
 

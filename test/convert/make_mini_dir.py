@@ -12,8 +12,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from ttiom.convert import build
-from ttiom.qwen4.convert import testing
+from ttiom.convert import build, testing
 
 
 def main(argv: list[str]) -> int:

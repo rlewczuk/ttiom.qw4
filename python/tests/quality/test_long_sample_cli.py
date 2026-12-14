@@ -7,10 +7,10 @@ import json
 
 import pytest
 
-import ttiom.qwen4
+from ttiom import testing
+from ttiom.client.encoder import encoder
 from ttiom.quality import cli, ids, sessions
-from ttiom.qwen4 import testing
-from ttiom.qwen4.tokenizer import PINS
+from ttiom.tokenizer import PINS
 
 from .test_sessions import TARGET, corpus, seed_with, write_parquet
 
@@ -18,7 +18,7 @@ from .test_sessions import TARGET, corpus, seed_with, write_parquet
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     testing.chat_tokenizer(tmp_path / "ckpt", monkeypatch)
-    enc = ttiom.qwen4.encoder(tmp_path / "ckpt")
+    enc = encoder(tmp_path / "ckpt")
     monkeypatch.setattr(sessions, "qwen4_encoder", lambda: enc)
     parquet = write_parquet(tmp_path / "a.parquet", corpus())
     fetched = []

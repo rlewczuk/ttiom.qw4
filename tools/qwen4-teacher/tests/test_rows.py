@@ -102,7 +102,7 @@ def test_a_bad_plan_exits_2_before_loading(tmp_path, plan, monkeypatch):
 
 
 def test_quant_reaches_the_rows_and_the_manifest_in_rows_and_batch(tiny_q, ids_file, tmp_path):
-    spec = "experts=mxfp4s,dense=bfp8,kv=bfp8tc,index_keys=bfp8tc,engram=e4m3"
+    spec = "experts=mxfp4s,dense=bfp8,kv=bfp8tc,index_keys=bfp8tc,engram=q8_0"
     plain = _rows(tiny_q, ids_file, tmp_path / "plain")
     quantized = _rows(tiny_q, ids_file, tmp_path / "q", "--quant", spec)
     assert quantized != plain

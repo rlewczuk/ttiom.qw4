@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in (QWEN-PACKS' Teacher check): the Teacher with the Device Pack's dense tensors (in $TTIOM_QWEN4_MODEL_DIR,
-decoded and un-transformed by ttiom.qwen4.convert.unpack) against the Teacher with QUANT-FORMATS' mix faked by its
+decoded and un-transformed by ttiom.convert.unpack) against the Teacher with QUANT-FORMATS' mix faked by its
 quant spec (MIX: BFP8_b blocks along K where the Pack's run along N), both against fp32 rows of the same positions
 in the same load, on the Teacher set's ids (data/teacher/qwen4.ids.json). Δtop-1 and ΔKL (Pack − MIX) with the
 paired block bootstrap of QUANT-FORMATS (95 % percentile interval, 64-position blocks within a segment, 4,000
@@ -9,7 +9,7 @@ resamples). Fails when the Pack's run is significantly worse by QUANT-FORMATS' d
 
   set -a; . .cswd/machine.env; set +a
   N=$TTIOM_TMP_DIR/qwen4-pack.npz
-  uv run --project python python -m ttiom.qwen4.convert.unpack $TTIOM_QWEN4_MODEL_DIR $TTIOM_QWEN4_CHECKPOINT_DIR $N
+  uv run --project python python -m ttiom.convert.unpack $TTIOM_QWEN4_MODEL_DIR $TTIOM_QWEN4_CHECKPOINT_DIR $N
   T="env TTIOM_QWEN4_PACK_NPZ=$N scripts/qwen4-teacher run"
   systemd-run --user --scope -p MemoryMax=150G flock -w 600 $TTIOM_LOCK_DIR/ram.lock \\
       flock -w 600 $TTIOM_LOCK_DIR/gpu.lock timeout 3600 $T python -m pytest -m model \\

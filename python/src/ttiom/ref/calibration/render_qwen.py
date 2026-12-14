@@ -31,9 +31,10 @@ class Rendered:
 
 def production() -> "QwenRenderer":
     """The checkpoint's tokenizer and the vendored encoder, both verified against their pins."""
-    from ttiom import paths, qwen4
+    from ttiom import paths
+    from ttiom.client.encoder import encoder
 
-    return QwenRenderer(qwen4.encoder(), paths.require("TTIOM_QWEN4_CHECKPOINT_DIR"))
+    return QwenRenderer(encoder(), paths.require("TTIOM_QWEN4_CHECKPOINT_DIR"))
 
 
 def _find(ids: np.ndarray, run: list[int]) -> np.ndarray:
@@ -48,7 +49,7 @@ def _find(ids: np.ndarray, run: list[int]) -> np.ndarray:
 
 
 class QwenRenderer:
-    """`encoder`: a Qwen4ChatEncoder (ttiom.qwen4.encoder()); `checkpoint_dir`: where its tiktoken.model is."""
+    """`encoder`: a Qwen4ChatEncoder (ttiom.client.encoder.encoder()); `checkpoint_dir`: where its tiktoken.model is."""
 
     bos = None
     model = QWEN4
@@ -72,7 +73,7 @@ class QwenRenderer:
         return np.array(self.tokenizer.tokenize_segment(text, allow_special=True), dtype=np.uint32)
 
     def provenance(self) -> dict:
-        from ttiom.qwen4.encoder import PIN
+        from ttiom.client.encoder import PIN
 
         tiktoken_model = (self.checkpoint_dir / "tiktoken.model").read_bytes()
         return {

@@ -8,10 +8,8 @@ Teacher lists the formats and their oracles; the Qwen Teacher's fake quantizatio
 
 import torch
 
-from ttiom.ref import rounding
-
-FORMATS = ("bf16", "mxfp4", "mxfp4s", "bfp8", "bfp8tc", "e4m3", "q8_0", "iq4_nl")
-BLOCK = {"bf16": 1, "mxfp4": 32, "mxfp4s": 32, "bfp8": 16, "bfp8tc": 16, "e4m3": 32, "q8_0": 32, "iq4_nl": 32}
+FORMATS = ("bf16", "mxfp4", "mxfp4s", "bfp8", "bfp8tc", "q8_0", "iq4_nl")
+BLOCK = {"bf16": 1, "mxfp4": 32, "mxfp4s": 32, "bfp8": 16, "bfp8tc": 16, "q8_0": 32, "iq4_nl": 32}
 
 # ttiom.convert.coded.S_MIN, S_MAX (coded imports gguf, which the Teacher's venv need not have): the scale bytes the
 # Coded Form's decode is exact for.
@@ -137,22 +135,6 @@ def decode_bfp8(exponents: torch.Tensor, sm: torch.Tensor) -> torch.Tensor:
     return (v * _pow2(e - 127).unsqueeze(-1)).flatten(-2)
 
 
-# E4M3 + E8M0 per 32: DeepSeek's Engram row format (ttiom.ref.rounding.fp8_e8m0)
-
-
-def e4m3(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """(E4M3 codes uint8 [..., K], E8M0 scale bytes uint8 [..., K/32]) of x by rounding.fp8_e8m0, which takes bf16:
-    other dtypes are rounded to bf16 first."""
-    _blocks(x, 32, "e4m3")
-    _, s, code = rounding.fp8_e8m0(x.bfloat16())
-    return code, ((s.view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
-
-
-def decode_e4m3(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    v = codes.view(torch.float8_e4m3fn).float().unflatten(-1, (-1, 32))
-    return (v * _pow2(scales.int() - 127).unsqueeze(-1)).flatten(-2)
-
-
 # GGUF blocks: Q8_0 (fp16 d, 32 int8) and IQ4_NL (fp16 d, 16 bytes of nibbles), [..., K/32 · block bytes]
 
 
@@ -229,8 +211,6 @@ def fake(x: torch.Tensor, fmt: str) -> torch.Tensor:
         return decode_bfp8(*bfp8(x)).view(x.shape)
     if fmt == "bfp8tc":
         return decode_bfp8(*bfp8tc(x)).view(x.shape)
-    if fmt == "e4m3":
-        return decode_e4m3(*e4m3(x)).view(x.shape)
     if fmt == "q8_0":
         return decode_q8_0(q8_0(x)).view(x.shape)
     if fmt == "iq4_nl":

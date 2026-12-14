@@ -17,7 +17,8 @@
 // The cases of test/chat/*_oracle.py (test/data/chat/*.jsonl), loaded as the neutral chat's types.
 namespace ttiom::test::chat {
 
-// Qwen's special texts (the oracles' ttiom.qwen4.SPECIALS): <|endoftext|> and encoding_qwen4.py's control texts.
+// Qwen's special texts (the oracles' ttiom.client.encoder.SPECIALS): <|endoftext|> and encoding_qwen4.py's control
+// texts.
 const std::vector<std::string>& specials();
 // The text split at specials(), longest first, into {"special"} items and the strings between.
 ttiom::protocol::Parts split(const std::string& text);

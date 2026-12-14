@@ -20,7 +20,7 @@ from ttiom.quality.metrics import compare  # isort: skip
 
 pytestmark = pytest.mark.model
 
-MIX = "experts=mxfp4s,dense=bfp8,kv=bfp8tc,index_keys=bfp8tc,engram=e4m3"
+MIX = "experts=mxfp4s,dense=bfp8,kv=bfp8tc,index_keys=bfp8tc,engram=q8_0"
 
 
 def _by_pos(rows):

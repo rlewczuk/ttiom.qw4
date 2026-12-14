@@ -120,8 +120,7 @@ def converter() -> str:
 Q = GGMLQuantizationType
 NK, KN = Orientation.nk, Orientation.kn
 
-_DTYPE_FORMAT = {"F8_E4M3": Format.bf16, "BF16": Format.bf16, "F32": Format.fp32}
-_SCALED = ("F8_E4M3",)
+_DTYPE_FORMAT = {"BF16": Format.bf16, "F32": Format.fp32}
 _TILE_BYTES = {Format.bf16: 2048, Format.fp32: 4096, Format.bfp8_b: 1088}  # § Tile byte layout
 _STORED_AS = ("BF16", "F32")  # the source dtypes a class's own format applies to
 _ELEMENT_BYTES = {Format.bf16: 2, Format.fp32: 4}
@@ -148,17 +147,13 @@ class _Classes:
 
 
 def _classify(rules: "ModelRules", src: "Sources") -> _Classes:
-    """Every checkpoint name in exactly one class of the rules; a scale goes with its Pack weight."""
-    from ttiom.convert.rules import EXCLUDED, PACK, PART, SCALE
+    """Every checkpoint name in exactly one class of the rules."""
+    from ttiom.convert.rules import EXCLUDED, PACK, PART
 
     classes = {name: rules.classify(src, name) for name in src.checkpoint.tensors}
     weights = {name: c for name, c in classes.items() if c.kind == PACK}
     parts: dict[str, list[str]] = {}
     for name, c in classes.items():
-        if c.kind == SCALE:
-            weight = name.removesuffix(".scale") + ".weight"
-            if weight not in weights:
-                raise PlanError(f"{name}: a scale without its Pack weight {weight}")
         if c.kind == PART:
             if c.into not in weights:
                 raise PlanError(f"{name}: a part of {c.into}, which is no Pack weight")
@@ -174,28 +169,6 @@ def check_dtype(checkpoint: Checkpoint, name: str, want: str | None) -> str:
     if want is not None and dtype != want:
         raise PlanError(f"{name}: stored as {dtype}, expected {want}")
     return dtype
-
-
-def _check_scale(checkpoint: Checkpoint, classes: _Classes, name: str, dtype: str, shape: list[int]) -> str | None:
-    """The scale folded into `name`, checked against the weight's dtype, logical shape [R, C] and shard."""
-    scale = name.removesuffix(".weight") + ".scale"
-    has = scale in checkpoint.tensors
-    if (dtype in _SCALED) != has:
-        what = "has no scale" if not has else "has a scale"
-        raise PlanError(f"{name}: {dtype} {what} {scale}; scales go with {' and '.join(_SCALED)} only")
-    if not has:
-        return None
-    check_dtype(checkpoint, scale, classes.all[scale].dtype)
-    w, s = checkpoint.tensors[name], checkpoint.tensors[scale]
-    if len(shape) != 2:
-        raise PlanError(f"{name}: {dtype} {shape} with a scale is not 2-D")
-    r, c = shape
-    want = [_blocks32(r), _blocks32(c)]
-    if _shape(s) != want:
-        raise PlanError(f"{scale}: shape {_shape(s)}, expected {want} for {dtype} {name} {shape}")
-    if s.file != w.file:
-        raise PlanError(f"{scale}: in {s.file}, but its weight {name} is in {w.file}")
-    return scale
 
 
 def _stored(name: str, shape: list[int], orientation: Orientation, groups: int) -> tuple[int, int, int]:
@@ -238,7 +211,6 @@ def _pack_specs(rules: "ModelRules", checkpoint: Checkpoint, classes: _Classes, 
             raise PlanError(f"{name}: stored as {stored_name}, as {names[stored_name]} is")
         names[stored_name] = name
         shape = list(cls.shape) if cls.shape is not None else _shape(info)
-        scale = _check_scale(checkpoint, classes, name, dtype, _shape(info))
         orientation, row_major = cls.orientation, cls.row_major
         fmt = _format(name, cls, dtype, dense_bf16)
         if fmt == Format.bfp8_b and row_major:
@@ -257,7 +229,7 @@ def _pack_specs(rules: "ModelRules", checkpoint: Checkpoint, classes: _Classes, 
             "ggml_type": Q.I8,
             "ne": ne,
             "bytes": size,
-            "sources": (name, scale) if scale else (name, *classes.parts.get(name, ())),
+            "sources": (name, *classes.parts.get(name, ())),
             "source_file": file_index[info.file],
             "format": fmt,
             "orientation": orientation,
@@ -288,10 +260,9 @@ def _entries(specs: list[dict], d: int) -> tuple[tuple[Entry, ...], int]:
 
 V = GGUFValueType
 
-# § Engram File § Rows and blocks: a row is 264 bytes, 15 rows per 4 KiB block (version 1)
-ROW_BYTES, ROWS_PER_BLOCK, BLOCK_BYTES = 264, 15, 4096
+BLOCK_BYTES = 4096
 # § Engram File § Version 2: a row format's stored bytes per 32 values, the one table of row formats. The names are
-# FAKE-QUANT's: ttiom.convert.rtn.<name> is the format's encoder (engram._chunk_v2).
+# FAKE-QUANT's: ttiom.convert.rtn.<name> is the format's encoder (engram._chunk).
 ROW_FORMATS = {"q8_0": 34}
 
 
@@ -327,26 +298,19 @@ def config_kvs(rules: "ModelRules", checkpoint: Checkpoint, arch: str) -> list[t
 
 
 def _engram_kvs(
-    name: str, model: list[tuple], files: list[str], engram: tuple[Entry, ...], conv: str, layout: RowLayout | None
+    name: str, model: list[tuple], files: list[str], engram: tuple[Entry, ...], conv: str, layout: RowLayout
 ) -> list[tuple]:
-    """§ Engram File § Keys without general.architecture, general.alignment and the filler: version 1 without a row
-    layout, else version 2 (§ Version 2)."""
+    """§ Engram File § Keys without general.architecture, general.alignment and the filler (version 2)."""
     a = ENGRAM_ARCH
-    if layout is None:
-        rows = [
-            (f"{a}.row_bytes", V.UINT32, ROW_BYTES),
-            (f"{a}.rows_per_block", V.UINT32, ROWS_PER_BLOCK),
-        ]
-    else:
-        rows = [
-            (f"{a}.row_values", V.UINT32, layout.row_values),
-            (f"{a}.row_format", V.STRING, layout.row_format),
-            (f"{a}.row_bytes", V.UINT32, layout.row_bytes),
-            (f"{a}.rows_per_block", V.UINT32, layout.rows_per_block),
-        ]
+    rows = [
+        (f"{a}.row_values", V.UINT32, layout.row_values),
+        (f"{a}.row_format", V.STRING, layout.row_format),
+        (f"{a}.row_bytes", V.UINT32, layout.row_bytes),
+        (f"{a}.rows_per_block", V.UINT32, layout.rows_per_block),
+    ]
     return [
         ("general.name", V.STRING, name),
-        (f"{a}.version_major", V.UINT32, 1 if layout is None else 2),
+        (f"{a}.version_major", V.UINT32, 2),
         (f"{a}.version_minor", V.UINT32, 0),
         (f"{a}.converter", V.STRING, conv),
         *model,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Helpers of the sources tests (convert/test_sources.py, deepseek/convert/test_sources.py): linked copies of a
-source directory, single files replaced, a tensor's stored bytes, the file descriptors open on a directory's files."""
+"""Helpers of convert/test_sources.py: linked copies of a source directory, single files replaced, a tensor's stored
+bytes, the file descriptors open on a directory's files."""
 
 import os
 from pathlib import Path

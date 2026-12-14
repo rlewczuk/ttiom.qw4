@@ -39,7 +39,6 @@ target_compile_definitions(test_placement
         TTIOM_PROJECT_VERSION="${PROJECT_VERSION}"
         TTIOM_PLACEMENT_GOLDEN="${PROJECT_SOURCE_DIR}/test/data/placement"
         TTIOM_PLACEMENT_INPUTS="${CMAKE_CURRENT_BINARY_DIR}/inputs"
-        TTIOM_SHIPPED_PROFILE="${PROJECT_SOURCE_DIR}/data/usage-profile/usage-profile.shipped"
         TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}
 )
 

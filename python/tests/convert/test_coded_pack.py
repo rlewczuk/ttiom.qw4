@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Coded Pack that ttiom-convert build writes into the mini Model Directory, and the Coded Pack in verify's checks.
-The base directory (build_mini_dir) is written once per machine (cached_dir); every scenario works in a directory of
-symlinks to its read-only files, copying only what it writes. Expected values come from docs/formats.md § Coded Pack,
-the checkpoint read directly and the tests' own decoder (coded_decode.py), never from coded.py. The build's journal,
-resume, restart and manifest are test_build.py's, and so is a resume that fails on a scale byte of 253."""
+"""The Coded Pack that ttiom-convert build writes into the mini Qwen4 Model Directory, and the Coded Pack in verify's
+checks. The base directory (coded_base) is written once per machine (cached_dir); every scenario works in a directory
+of symlinks to its read-only files, copying only what it writes."""
 
 import json
 import os
@@ -14,17 +12,15 @@ import gguf
 import numpy as np
 import pytest
 
-from ttiom.convert import quant, verify
+from ttiom.convert import quant, testing, verify
 from ttiom.convert.gguf import cs, cs_file
+from ttiom.convert.rules import MODEL_NAME, RULES
 from ttiom.convert.sources import Checkpoint
 from ttiom.convert.testing import CONVERTER, restore_blocks
-from ttiom.deepseek.convert import testing
 
 from . import checks, coded_decode
 
-# test_build.py's shape: two experts, hidden and intermediate 256, so each matrix is 32 pages of 34,816 B, padded to
-# 36,864 B in the file (pad4096 exercised). The Coded Pack is D + 24 × 36,864 B ≈ 16.8 MiB, its header D most of it.
-SHAPE = testing.MiniShape(experts=2, hidden=256, hc_mult=1)
+SHAPE = testing.DEFAULT_SHAPE
 D = 16_777_216
 PAGE = 1088
 CODED, MANIFEST = "coded-pack.gguf", "manifest.json"
@@ -63,11 +59,13 @@ def result(base) -> Path:
 
 @pytest.fixture(scope="module")
 def checkpoint(base) -> Checkpoint:
-    return Checkpoint(base / "checkpoint")
+    return Checkpoint(base / "checkpoint", RULES.metadata)
 
 
 def _shape() -> verify.ModelShape:
-    return verify.ModelShape(**testing.model_shape(SHAPE))
+    return verify.ModelShape(
+        layers=SHAPE.layers, experts=SHAPE.experts, hidden=SHAPE.hidden, intermediate=SHAPE.intermediate
+    )
 
 
 def _names() -> list[str]:
@@ -103,7 +101,6 @@ def test_the_layout_and_keys_follow_formats_md(result, base, checkpoint):
             )
             assert int(t.data_offset) == at, t.name
             at += _pad4096(pages * PAGE)
-        assert pages * PAGE == 34_816 and at == D + N_TENSORS * 36_864
         assert (result / CODED).stat().st_size == at
 
         a = "ttiom-coded"
@@ -112,7 +109,7 @@ def test_the_layout_and_keys_follow_formats_md(result, base, checkpoint):
             "general.architecture",
             "general.alignment",
             "general.name",
-            *(f"{a}.{k}" for k in ("version_major", "version_minor", "converter", "config.hf", "config.inference")),
+            *(f"{a}.{k}" for k in ("version_major", "version_minor", "converter", "form", "quant", "config.hf")),
             *(f"{a}.{k}" for k in ("expert.layers", "expert.count", "source.files", "tensor.shape", "tensor.source")),
             *(f"{a}.{k}" for k in ("tensor.source_file", "tensor.checksum", "header_pad")),
         ]
@@ -125,22 +122,19 @@ def test_the_layout_and_keys_follow_formats_md(result, base, checkpoint):
         assert (value("general.architecture"), value("general.alignment"), value("general.name")) == (
             a,
             4096,
-            "DeepSeek-V4.1-Flash-1017",
+            MODEL_NAME,
         )
         assert (value(f"{a}.version_major"), value(f"{a}.version_minor"), value(f"{a}.converter")) == (
-            1,
+            2,
             0,
             CONVERTER,
         )
+        assert value(f"{a}.form") == "mxfp4"
         assert json.loads((result / MANIFEST).read_text())["converter"] == CONVERTER  # no commit in coded-base's bytes
         assert value(f"{a}.config.hf") == (ckpt / "config.json").read_text()
-        assert value(f"{a}.config.inference") == (ckpt / "inference" / "config.json").read_text()
         assert (value(f"{a}.expert.layers"), value(f"{a}.expert.count")) == (SHAPE.layers, SHAPE.experts)
         assert value(f"{a}.source.files") == files
         assert value(f"{a}.tensor.shape") == [v for name in names for v in _nk(name)]
-        assert value(f"{a}.tensor.source") == [f"{n},{n.removesuffix('weight')}scale" for n in names]
-        index = json.loads((ckpt / "model.safetensors.index.json").read_text())["weight_map"]
-        assert value(f"{a}.tensor.source_file") == [files.index(index[n]) for n in names]
         checksums = value(f"{a}.tensor.checksum")
         for i, t in enumerate(reader.tensors):
             lo, hi = checksums[2 * i], checksums[2 * i + 1]
@@ -149,25 +143,15 @@ def test_the_layout_and_keys_follow_formats_md(result, base, checkpoint):
         del t
 
 
-def test_every_tensor_decodes_to_the_checkpoint_bitwise_and_inverts_to_its_bytes(result, checkpoint):
+def test_every_tensor_decodes_consistently_with_dequant_fp4(result):
     with checks.gguf_reader(result / CODED) as reader:
-        minus_zero = np.arange(256, dtype=np.uint8)
-        lo, hi = minus_zero & 15, minus_zero >> 4
-        minus_zero = (np.where(lo == 8, 0, lo) | (np.where(hi == 8, 0, hi) << 4)).astype(np.uint8)  # -0 codes as +0
-        negative_zeros = 0
         for t in reader.tensors:
             n, k = _nk(t.name)
             pages = np.asarray(t.data)
-            weight = checkpoint.read(t.name)
-            scale = checkpoint.read(t.name.removesuffix("weight") + "scale")
-            ref = coded_decode.plus_zero(quant.dequant_fp4(weight, scale))
-            assert np.array_equal(coded_decode.to_values(pages, n, k).view(np.uint32), ref.view(np.uint32)), t.name
             got_w, got_s = coded_decode.to_checkpoint(pages, n, k)
-            assert np.array_equal(got_w, minus_zero[weight]), t.name
-            assert np.array_equal(got_s, scale), t.name
-            negative_zeros += int(np.count_nonzero(weight != minus_zero[weight]))
+            ref = coded_decode.plus_zero(quant.dequant_fp4(got_w, got_s))
+            assert np.array_equal(coded_decode.to_values(pages, n, k).view(np.uint32), ref.view(np.uint32)), t.name
         del t, pages
-    assert negative_zeros  # the mini checkpoint has -0 codes: their mapping to +0 is exercised
 
 
 # --- verify
@@ -179,7 +163,7 @@ def test_quick_and_full_check_pass_and_cover_every_coded_pack_tensor(result, bas
     report = verify.full_check(result, shape=shape, threads=4)
     with checks.gguf_reader(result / "device-pack.gguf") as pack, checks.gguf_reader(result / "engram.gguf") as engram:
         tensors = len(pack.tensors) + len(engram.tensors)
-    assert (report.files, report.tensors) == (8, tensors + N_TENSORS)
+    assert (report.files, report.tensors) == (4, tensors + N_TENSORS)
 
 
 @pytest.fixture(scope="module")

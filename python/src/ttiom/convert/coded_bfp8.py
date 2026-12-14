@@ -264,7 +264,7 @@ def add_parser(subparsers) -> argparse.ArgumentParser:
     text = f"add the optional BFP8_b Coded Pack ({FILE}) to a finished Model Directory, or resume it"
     parser = subparsers.add_parser("coded-pack-bfp8", help=text, description=text)
     parser.add_argument("--model-dir", type=Path, help="default: $TTIOM_MODEL_DIR")
-    parser.add_argument("--checkpoint-dir", type=Path, help="default: $TTIOM_CHECKPOINT_DIR")
+    parser.add_argument("--checkpoint-dir", type=Path, help="default: $TTIOM_QWEN4_CHECKPOINT_DIR")
     step.add_jobs(parser)
     parser.add_argument(
         "--restart", action="store_true", help=f"delete {FILE} and its journal (and its manifest entry) first"
@@ -274,7 +274,9 @@ def add_parser(subparsers) -> argparse.ArgumentParser:
 
 def run(args: argparse.Namespace) -> int:
     model_dir = args.model_dir if args.model_dir is not None else paths.model_dir()
-    checkpoint_dir = args.checkpoint_dir if args.checkpoint_dir is not None else paths.checkpoint_dir()
+    checkpoint_dir = (
+        args.checkpoint_dir if args.checkpoint_dir is not None else paths.require("TTIOM_QWEN4_CHECKPOINT_DIR")
+    )
     for line in coded_pack_bfp8(model_dir, checkpoint_dir, args.jobs, args.restart).lines():
         print(line)
     return 0

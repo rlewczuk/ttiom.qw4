@@ -6,9 +6,8 @@ import shutil
 
 import pytest
 
-import ttiom.qwen4
 from ttiom.quality import SEGMENTS, TEXTS_DIR, cli, ids
-from ttiom.qwen4.tokenizer import PINS, VOCAB_SIZE
+from ttiom.tokenizer import PINS, VOCAB_SIZE, tokenizer
 
 COMMITTED = TEXTS_DIR / "qwen4.ids.json"
 IM_START, IM_END, TOOL_CALL = 248045, 248046, 248058
@@ -62,7 +61,7 @@ def test_regenerates_the_committed_file_byte_identical(tmp_path):
 
 @pytest.mark.needs("TTIOM_QWEN4_CHECKPOINT_DIR")
 def test_agent_specials_are_single_ids_wherever_their_text_is():
-    tok = ttiom.qwen4.tokenizer()
+    tok = tokenizer()
     agent = ids.read_ids(COMMITTED)["agent"]
     text = tok.decode(agent)
     for token_id, special in ((IM_START, "<|im_start|>"), (IM_END, "<|im_end|>"), (TOOL_CALL, "<tool_call>")):

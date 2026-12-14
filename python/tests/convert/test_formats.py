@@ -2,7 +2,7 @@
 """The shared plan and Pack writer driven by a rules object's values (docs/MODELS.md § 6.4): a class's own stored
 format (bfp8_b, version 3; --dense-bf16 back to bf16 and version 2), stored name and shape, a part folded into another
 tensor's sources, and ModelRules.stored's transformed values. A stub Model on a 3-tensor checkpoint; the Qwen mini
-build (tests/qwen4/convert/test_build.py) runs the same through build, verify and resume."""
+build (tests/convert/test_qwen4_build.py) runs the same through build, verify and resume."""
 
 import json
 import types

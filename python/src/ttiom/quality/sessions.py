@@ -14,12 +14,12 @@ from pathlib import Path
 
 import numpy as np
 
+from ttiom.client.encoder import PIN as ENCODER_PIN
+from ttiom.client.encoder import encoder as qwen4_encoder
 from ttiom.quality.ids import TEXTS_DIR
-from ttiom.qwen4 import encoder as qwen4_encoder
-from ttiom.qwen4.encoder import PIN as ENCODER_PIN
-from ttiom.qwen4.tokenizer import PINS as TOKENIZER_PINS
 from ttiom.ref.calibration.adapters import FILTER, Sample
 from ttiom.ref.calibration.sample import visit_order
+from ttiom.tokenizer import PINS as TOKENIZER_PINS
 
 ALLOWED_LICENSES = ("MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause")
 FILTERS = {"resolved": 1, "licenses": list(ALLOWED_LICENSES)}
@@ -139,7 +139,7 @@ def render_tagged(messages: list[dict], reasoning_effort: str, *, encoder=None) 
 def render(messages: list[dict], reasoning_effort: str, *, encoder=None) -> tuple[list[int], str]:
     """Messages (a system message's `tools` go to the encoder's tools; a system message left empty is dropped) ->
     (ids, text) by the shipped encoder, thinking preserved, no generation prompt. `encoder`: default
-    ttiom.qwen4.encoder()."""
+    ttiom.client.encoder.encoder()."""
     r = render_tagged(messages, reasoning_effort, encoder=encoder)
     return r.ids, r.text
 

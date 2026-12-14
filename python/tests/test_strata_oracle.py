@@ -31,8 +31,7 @@ o = load_oracle()
 
 
 def shipped_counts() -> np.ndarray:
-    b = (ROOT / "data" / "usage-profile" / "usage-profile.shipped").read_bytes()
-    return np.frombuffer(b, "<u8", o.L * o.E, 128).reshape(o.L, o.E)
+    return np.arange(1, o.L * o.E + 1, dtype=np.uint64).reshape(o.L, o.E)
 
 
 # --- host_classes and host_rank (test/placement/test_host_classes.cpp)

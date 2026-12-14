@@ -14,11 +14,11 @@ with E: chat mode → off; thinking: none, minimal → off; low → low; medium 
 xhigh, max, ultra → xhigh. drop_thinking, tool_choice none and response_format change nothing; tool_choice required
 or named (chat mode) appends the forced-call trailer: the special "<tool_call>\n", then "<function=NAME>\n" as data
 when named, segments tagged `forced`.
-`parts` are ttiom.qwen4.segment_parts of the segments. `segments` are every encoder segment in order: {"tag",
+`parts` are ttiom.client.encoder.segment_parts of the segments. `segments` are every encoder segment in order: {"tag",
 "special" (allow_special), "begin", "end" (its range of parts; an emptied segment has begin = end), "message" (the
 index in case.messages of the message it renders; -1 for inserted turns, `gen` and `forced`)}. `ids` are
 encoder().to_tokens of the segments, and equal the parts tokenized item by item. `error` is the encoder's ValueError.
-No client text holds a special text (ttiom.qwen4.SPECIALS).
+No client text holds a special text (ttiom.client.encoder.SPECIALS).
 
 Cases, by the list they cover:
 - each Effort without tools: effort_none, effort_minimal, effort_low, effort_medium, effort_high, effort_xhigh,
@@ -47,7 +47,7 @@ import os
 import sys
 from pathlib import Path
 
-import ttiom.qwen4
+from ttiom.client import encoder as chat_encoder
 
 OUT = Path(__file__).resolve().parents[2] / "test" / "data" / "chat" / "encoding_cases.jsonl"
 CHECKPOINT = "TTIOM_QWEN4_CHECKPOINT_DIR"
@@ -325,7 +325,7 @@ def encoder_effort(case: dict) -> str:
 
 def encode(case: dict):
     """The encoder's segments of `case` and each one's `message`."""
-    encoding = ttiom.qwen4.encoding()
+    encoding = chat_encoder.encoding()
     encoder = labelling_encoder(encoding)
     messages = copy.deepcopy(case["messages"])
     for i, m in enumerate(messages):
@@ -360,7 +360,7 @@ def strings(value):
 
 def assert_plain(name, value):
     for s in strings(value):
-        assert not any(special in s for special in ttiom.qwen4.SPECIALS), (name, s)
+        assert not any(special in s for special in chat_encoder.SPECIALS), (name, s)
 
 
 def tokenized_parts(parts, tok) -> list[int]:
@@ -382,7 +382,7 @@ def records(with_ids: bool) -> list[dict]:
         parts, described = [], []
         for segment, message in zip(segments, labels, strict=True):
             begin = len(parts)
-            parts += ttiom.qwen4.segment_parts([segment])
+            parts += chat_encoder.segment_parts([segment])
             described.append(
                 {
                     "tag": segment.tag,
@@ -394,7 +394,7 @@ def records(with_ids: bool) -> list[dict]:
             )
         record = {"name": name, "case": case, "parts": parts, "segments": described}
         if with_ids:
-            encoder = ttiom.qwen4.encoder()
+            encoder = chat_encoder.encoder()
             record["ids"] = encoder.to_tokens(segments)
             assert record["ids"] == tokenized_parts(parts, encoder.tok), name
         out.append(record)

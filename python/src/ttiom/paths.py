@@ -11,8 +11,6 @@ NAMES = (
     "TTIOM_DATA_DIR",
     "TTIOM_LOCK_DIR",
     "TTIOM_DEVICE_RESET",
-    "TTIOM_CHECKPOINT_DIR",
-    "TTIOM_ISTA_DIR",
     "TTIOM_QWEN4_CHECKPOINT_DIR",
     "TTIOM_QWEN4_MODEL_DIR",
     "TTIOM_QWEN4_EXPERT_STATS_DIR",
@@ -53,14 +51,6 @@ def lock_dir() -> Path:
 
 def device_reset() -> Path:
     return require("TTIOM_DEVICE_RESET")
-
-
-def checkpoint_dir() -> Path:
-    return require("TTIOM_CHECKPOINT_DIR")
-
-
-def ista_dir() -> Path:
-    return require("TTIOM_ISTA_DIR")
 
 
 def checkout_name(root: Path | str | None = None) -> str:

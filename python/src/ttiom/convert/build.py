@@ -2,12 +2,11 @@
 """ttiom-convert build: the whole Model Directory in one resumable command (BUILD's spec § Run order). The parent
 plans, keeps the journal and decides everything; spawned worker processes write items and return their digests, so
 neither --jobs, the work order nor a kill can change a byte. step.py holds the items, the worker pool, the progress
-lines, the file helpers and the phases build shares with host-pack (step.Journaled)."""
+lines, the file helpers and the phases build shares with coded-pack-bfp8 (step.Journaled)."""
 
 import argparse
 import datetime
 import os
-import time
 from pathlib import Path
 
 import torch
@@ -32,9 +31,6 @@ from ttiom.convert.step import (
 
 MANIFEST = verify.MANIFEST
 
-# build runs the Model's finish step last (DeepSeek's host-pack: docs/formats.md § Manifest, Adding the Host Pack);
-# tests of build's own logic turn it off, as they set step.START_METHOD.
-HOST_PACK = True
 _COPY_READ = 1 << 24
 
 
@@ -94,7 +90,7 @@ def _copy(copy: plan.Copy) -> bytes:
 
 
 def _items(p: Plan, cp: CodedPlan | None) -> list[Item]:
-    """Every item in work order: the Engram row tables and the ISTA copies, longest first, then the Pack and the
+    """Every item in work order: the Engram row tables and any non-profile copies, longest first, then the Pack and the
     Coded Pack in plan order, the hash tables and the profile copy."""
 
     def copy(c: plan.Copy) -> Item:
@@ -205,7 +201,7 @@ def _manifest(
 
 class _Build(step.Journaled):
     """One build of the Model Directory `dir`: run() goes through the phases, and every method below it is one of
-    them or a part of one; step.Journaled has the phases it shares with host-pack."""
+    them or a part of one; step.Journaled has the phases it shares with coded-pack-bfp8."""
 
     NOUN = "build"
     RESTART = "rerun with --restart to build it afresh"
@@ -388,30 +384,19 @@ def source_dirs(rules: ModelRules, dirs) -> dict[str, Path]:
 
 def build(checkpoint_dir, model_dir, jobs: int, restart: bool, *, dirs=None, profile=None, dense_bf16=False) -> Summary:
     """Builds or resumes the Model Directory model_dir from the checkpoint, whose config.json's model_type names the
-    Model, and the Model's other sources `dirs` (DeepSeek: {"ista": ISTA's shards}; a missing one from its
-    environment variable), then runs the Model's finish step (DeepSeek's host-pack, also when the build itself is up
-    to date; HOST_PACK); returns once manifest.json is in place and the checks passed. `profile` replaces the
-    committed Usage Profile (tests only). `dense_bf16` stores the tensors the rules give bfp8_b as bf16 (the plan
-    hash covers it, so a resume with the other setting is refused). An unknown Model or a foreign source directory is
-    refused before model_dir is touched. Raises BuildError (or the PlanError, SourceError or OSError of its cause).
-    Samples the resources of this process and its workers."""
-    start = time.monotonic()
+    Model, and the Model's other sources `dirs` (a missing one from its environment variable); returns once
+    manifest.json is in place and the checks passed. `profile` replaces the committed Usage Profile (tests only).
+    `dense_bf16` stores the tensors the rules give bfp8_b as bf16 (the plan hash covers it, so a resume with the other
+    setting is refused). An unknown Model or a foreign source directory is refused before model_dir is touched. Raises
+    BuildError (or the PlanError, SourceError or OSError of its cause). Samples the resources of this process and its
+    workers."""
     rules = registry.for_checkpoint(checkpoint_dir)
     dirs = source_dirs(rules, dirs)
 
     def make(summary, usage):
         return _Build(rules, checkpoint_dir, dirs, model_dir, jobs, profile, dense_bf16, summary, usage)
 
-    summary = step.run_step(make, jobs, restart)
-    if HOST_PACK and (h := rules.finish(model_dir, jobs)) is not None:
-        summary.files |= h.files
-        summary.tensors |= h.tensors
-        summary.phases["host-pack"] = h.elapsed
-        summary.converted, summary.written = summary.converted + h.converted, summary.written + h.written
-        summary.up_to_date = summary.up_to_date and h.up_to_date
-        summary.peak_rss = max(summary.peak_rss, h.peak_rss)
-        summary.elapsed = time.monotonic() - start
-    return summary
+    return step.run_step(make, jobs, restart)
 
 
 # ttiom-convert build.
@@ -428,7 +413,7 @@ def _source_flags() -> dict[str, str]:
 def add_parser(subparsers) -> argparse.ArgumentParser:
     text = "build or resume the Model Directory (the default subcommand)"
     parser = subparsers.add_parser("build", help=text, description=text)
-    flags = [("checkpoint", "TTIOM_CHECKPOINT_DIR"), *_source_flags().items(), ("model", "TTIOM_MODEL_DIR")]
+    flags = [("checkpoint", "TTIOM_QWEN4_CHECKPOINT_DIR"), *_source_flags().items(), ("model", "TTIOM_MODEL_DIR")]
     for flag, var in flags:
         parser.add_argument(f"--{flag}-dir", type=Path, help=f"default: ${var}")
     step.add_jobs(parser)
@@ -440,7 +425,9 @@ def add_parser(subparsers) -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace) -> int:
-    checkpoint_dir = args.checkpoint_dir if args.checkpoint_dir is not None else paths.checkpoint_dir()
+    checkpoint_dir = (
+        args.checkpoint_dir if args.checkpoint_dir is not None else paths.require("TTIOM_QWEN4_CHECKPOINT_DIR")
+    )
     dirs = {key: d for key in _source_flags() if (d := getattr(args, f"{key.replace('-', '_')}_dir")) is not None}
     model_dir = args.model_dir if args.model_dir is not None else paths.model_dir()
     summary = build(checkpoint_dir, model_dir, args.jobs, args.restart, dirs=dirs, dense_bf16=args.dense_bf16)

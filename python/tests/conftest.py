@@ -576,53 +576,65 @@ def pytest_sessionfinish(session, exitstatus):
         session.exitstatus = pytest.ExitCode.OK
 
 
-# The converter's mini sources (python/tests/convert and python/tests/deepseek), written once per machine while ttiom's
-# Python stays the same (cached_dir: otherwise ~45 MB and the shards per run). Tests that change files copy them first.
+# The converter's mini sources (python/tests/convert), written once per machine while ttiom's
+# Python stays the same (cached_dir). Tests that change files copy them first.
 # Each fixture imports inside its body: this conftest must not import torch for every test.
 
 
 @pytest.fixture(scope="session")
 def mini_checkpoint(cached_dir):
-    from ttiom.deepseek.convert import testing
+    from ttiom.convert import testing
 
-    return cached_dir("mini_checkpoint", testing.write_mini_checkpoint)
-
-
-@pytest.fixture(scope="session")
-def mini_ista(mini_checkpoint, cached_dir):
-    from ttiom.deepseek.convert import testing
-
-    return cached_dir("mini_ista", lambda out: testing.write_mini_ista(out, mini_checkpoint))
+    return cached_dir("mini_checkpoint_qwen4", testing.write_mini_checkpoint)
 
 
 @pytest.fixture(scope="session")
-def mini_plan(mini_checkpoint, mini_ista):
-    """The plan of the default mini sources, with the committed Usage Profile."""
+def mini_expert_stats(cached_dir):
+    from ttiom.convert import testing
+
+    return cached_dir("mini_expert_stats_qwen4", testing.write_expert_stats)
+
+
+@pytest.fixture(scope="session")
+def mini_profile(cached_dir):
+    from ttiom.convert import testing
+
+    return cached_dir("mini_profile_qwen4", lambda out: testing.write_mini_profile(out / "usage-profile.shipped")) / (
+        "usage-profile.shipped"
+    )
+
+
+@pytest.fixture(scope="session")
+def mini_plan(mini_checkpoint, mini_expert_stats, mini_profile):
+    """The plan of the default mini Qwen4 sources."""
+    from ttiom.convert import testing
     from ttiom.convert.plan import make_plan
-    from ttiom.deepseek.convert import sources
-    from ttiom.deepseek.convert.rules import RULES
+    from ttiom.convert.rules import RULES
+    from ttiom.convert.sources import Checkpoint
 
-    return make_plan(RULES, sources.load(mini_checkpoint, mini_ista))
+    with testing.pinned(mini_checkpoint):
+        src = RULES.open(Checkpoint(mini_checkpoint, RULES.metadata), {"expert-stats": mini_expert_stats})
+        return make_plan(RULES, src, profile=mini_profile)
 
 
 @pytest.fixture(scope="session")
 def coded_base(cached_dir):
-    """build_mini_dir at test_build.py's shape, without its Host Pack: base/checkpoint, base/ista, base/profile and
-    base/model, the base of test_coded_pack.py and of test_host.py's host-result. Built under the fixed converter string
-    ttiom.convert.testing.CONVERTER: the converter enters the headers, the manifest and the plan hash, and the live one
-    names the commit, so the entry would be rewritten after every commit. ~67 MiB, over the 64 MiB line for generated
-    inputs: the Device Pack (32 MiB) and Coded Pack (16.8 MiB) carry full 16 MiB headers, which verify's quick and full
-    checks and the host step read, plus the 11 MiB checkpoint; written once per machine while python/src and this file
-    stay the same."""
-    from ttiom.convert.testing import fixed_converter
-    from ttiom.deepseek.convert import testing
+    """Mini Qwen4 Model Directory: base/checkpoint, base/expert-stats, base/profile and base/model, the base of
+    test_coded_pack.py. Built under the fixed converter string ttiom.convert.testing.CONVERTER so a commit outside
+    python/ does not rewrite it."""
+    from ttiom.convert import build, testing
 
     def write(out):
-        with fixed_converter():
-            testing.build_mini_dir(out, shape, host_pack=False)
+        checkpoint = out / "checkpoint"
+        stats = out / "expert-stats"
+        profile = out / "profile" / "usage-profile.shipped"
+        testing.write_mini_checkpoint(checkpoint)
+        testing.write_expert_stats(stats)
+        testing.write_mini_profile(profile)
+        with testing.fixed_converter(), testing.pinned(checkpoint):
+            build.build(checkpoint, out / "model", 2, False, dirs={"expert-stats": stats}, profile=profile)
 
-    shape = testing.MiniShape(experts=2, hidden=256, hc_mult=1)
-    return cached_dir("coded-base", write, extra=f"{shape!r}")
+    return cached_dir("coded-base-qwen4", write)
 
 
 @pytest.fixture

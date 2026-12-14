@@ -44,15 +44,13 @@ std::vector<std::uint64_t> iq2xs_slots() {
 }
 
 const UsageProfile& shipped() {
-    static const UsageProfile p = [] {
-        const std::filesystem::path path =
-            std::filesystem::path(TTIOM_SOURCE_DIR) / "data/usage-profile/usage-profile.shipped";
-        return UsageProfile::load(
-            {.shipped = path,
-             .learned = "/nonexistent/usage-profile.learned",
-             .read_only = true,
-             .shipped_only = true});
-    }();
+    static const UsageProfile p = UsageProfile::load(
+        {.learned = "/nonexistent/usage-profile.learned",
+         .read_only = true,
+         .shipped_only = true,
+         .layers = 40,
+         .experts = 384,
+         .k = 6});
     return p;
 }
 
