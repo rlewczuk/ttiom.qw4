@@ -1100,3 +1100,118 @@ A-B-B-A against main, A = a5611990, 2 rounds:
     - 32 Sessions take the scan, so the cost was on the host: a `std::set` count of the distinct picked slots in `route`, ~12 µs a layer.
   - After the allocation-free count (merged with the leaf, 03c7d860): gain −0.0014, noise 0.0014; A 166.36–166.74 tok/s, B 166.03–166.53.
     - A boundary pass: gain −0.0014031 against noise 0.0014287. The remaining −0.14 % has no identified cause; the candidates in that Issue's `runs-log.md` are `route`'s extra host work and DRAM placement shifted by the 1 MiB `group_x_buf`.
+
+## Qwen speed (`007-QWEN4-35B/QWEN-PERF/REMEASURE`)
+
+Closing measurement of `007-QWEN4-35B/QWEN-PERF` on `main` `7c58c1c0` (clean RelWithDebInfo build, `ttiom_dirty` false) on `ttb1` (Ryzen 9 9950X, 60 GiB RAM, Blackhole p150a, `tt-metalium` `0.81.0~dev20261013+1144.e2c005851b`), 2026-12-14, against `QWEN-STACK/ASSEMBLY` run 1′ (`31963f1c`, `beha`). Full per-run logs, quality, LONG-CHECK, 128k fill, and `bfp8_b` comparisons are in `.cswd/issues/007-QWEN4-35B/QWEN-PERF/REMEASURE/runs-log.md`.
+
+### Speed and `perf::Breakdown` (before vs after FIXES)
+
+Command (`mxfp4` default, `--cap-gib 48` for `ttb1`'s 60 GiB RAM vs `beha`'s `--cap-gib 128`):
+```sh
+uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+  --ids python/src/ttiom/eval/data/qwen4/speed-prompt.ids.json \
+  --cap-gib 48 --cores 16 --runs 3 --timeout 1800 \
+  --out "$TTIOM_DATA_DIR/eval/QWEN-PERF-REMEASURE-run1-speed"
+```
+
+| Metric (8,192 ids, 1 Session, `mxfp4`) | Before (ASSEMBLY run 1′) | After (REMEASURE run 1) | Target | Verdict |
+|---|---:|---:|---:|---|
+| Prefill tok/s | 329.3 | **1,868.4** (range 1,867.5–1,868.7) | 1,500 | **Pass** (+24.6 %, 5.67×) |
+| Decode tok/s (median) | 7.89 | **23.43** (range 23.43–23.45) | ~25 | **−1.57 tok/s** (+2.67 ms/step, 2.97×) |
+| Decode ms p10 / p50 / p90 | 126.53 / 126.67 / 126.89 | **42.65 / 42.67 / 42.70** | 40.00 | +2.67 ms/step |
+| Hot share / Cold picks | 100.0 % / 0 | **100.0 % / 0** (`cache_slots` 10,240) | 100 % / 0 | Pass |
+| Peak RSS / `cap_honoured` | 17.9 GiB / true | **17.6 GiB / true** (`ledger_ratio` 1.007) | ≤ 48 GiB | Pass |
+
+`perf::Breakdown` (median over runs; prefill over 8,192 ids, decode per step):
+
+| component | prefill ms (before) | % | prefill ms (after) | % | decode ms/step (before) | % | decode ms/step (after) | % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cold_ms` | 0.0 | 0.0 | 0.0 | 0.0 | 0.000 | 0.0 | 0.000 | 0.0 |
+| `device_a_ms` | 8,010.1 | 32.2 | **3,805.6** | 86.8 | 118.706 | 93.6 | **39.908** | 93.4 |
+| `device_b_ms` | 0.0 | 0.0 | 0.0 | 0.0 | 0.000 | 0.0 | 0.000 | 0.0 |
+| `device_h_ms` | 0.0 | 0.0 | 0.0 | 0.0 | 4.881 | 3.8 | **2.521** | 5.9 |
+| `dispatch_ms` | 15,764.9 | 63.4 | **464.0** | 10.6 | 0.106 | 0.1 | **0.064** | 0.1 |
+| `engram_ms` | 4.8 | 0.0 | 4.3 | 0.1 | 0.003 | 0.0 | 0.001 | 0.0 |
+| `other_ms` | 1.5 | 0.0 | 2.2 | 0.1 | 0.048 | 0.0 | 0.020 | 0.0 |
+| `promotion_ms` | 8.1 | 0.0 | 6.5 | 0.1 | 0.003 | 0.0 | 0.000 | 0.0 |
+| `routing_ms` | 405.3 | 1.6 | **40.0** | 0.9 | 0.114 | 0.1 | **0.051** | 0.1 |
+| `sync_ms` | 682.8 | 2.7 | **61.8** | 1.4 | 2.977 | 2.3 | **0.170** | 0.4 |
+| `total_ms` | 24,877.4 | 100 | **4,384.5** | 100 | 126.839 | 100 | **42.738** | 100 |
+| `writes` | 707 | | 707 | | 93.58 | | 93.52 | |
+| `readbacks` | 160 | | 160 | | 41.00 | | 41.00 | |
+| `replays` | 0 | | 0 | | 81.00 | | 81.00 | |
+
+### Engine-level prefill extras (after FIXES)
+
+Measured with the 4 commands in § Breakdown › Engine-level prefill extras (`main` `7c58c1c0`, `ttb1`, 2026-12-14, warm median of Run 1 unless marked; compared with `PREFILL-HOST-EXTRAS`'s `f13c8ee5` baseline):
+
+| term | ms per 8k (`f13c8ee5`) | what | after (`7c58c1c0`) |
+|---|---:|---|---:|
+| **Totals: engine prefill `total_ms`** | **6,347.8** | `ttiom-eval speed` warm median (`1,868.4 tok/s`; decode `23.43 tok/s`) | **4,384.5** |
+| **Totals: 4 × runner chunk wall** | **6,369.9** | `test_segment_profile --mode prefill --chunks 4 --profiler off` (`1,073.3 + 1,087.2 + 1,100.0 + 1,092.0`) | **4,352.5** |
+| **Totals: gap (engine − 4 × runner)** | **−22.1** | `4,384.5 − 4,352.5` | **+32.0** |
+| `engram`: hash | 0.20 | `Lookup::begin` — host-overlappable | 0.20 |
+| `engram`: issue | 4.24 | `EngramStage::begin` / `RowReader::issue` — host-overlappable | 4.14 |
+| `engram`: read wait, warm | 28.08 | `EngramStage::upload_rows` (all 3 runs `0.004`) — host-overlappable | 0.00 |
+| `engram`: read wait, `--cold` *(outside warm sum)* | 16.84 | `EngramStage::upload_rows` under `--cold` (total cold `engram_ms` `53.61`, `1,857.0 tok/s`) | 49.31 |
+| `sync`: P tables compute | 0.20 | `Runtime::run` `tables()` — host-overlappable | 0.17 |
+| `sync`: P tables write | 0.26 | `Runtime::run` `write_tables()` — host-overlappable | 0.24 |
+| `sync`: E0 gather + write | 3.54 | `Runtime::write_e0` — host-overlappable | 3.33 |
+| `sync`: E upload write | 1.72 | `EngramStage::upload_rows` — host-overlappable | 1.55 |
+| `sync`: L2 and pass tables (base) | 61.43 | `MoeStep::route_body` `write_picks` (runner `sync` `59.62`; `sync_segments` `78.63`) — device work | 56.50 |
+| `sync`: L2 CQ back-pressure | 20.81 | Excess `sync_l2_ms` over base — back-pressure | 0.00 |
+| `sync`: L3 Cold staging | 0.01 | `MoeStep::write_cold_rows` (0 writes, 100 % Hot) — host-removable | 0.01 |
+| `sync`: readbacks after head | 0.00 | `HeadReadback` (first sample in decode) — device work | 0.00 |
+| `sync`: L1 transfer *(under `sync_segments`)* | 57.34 | `Runtime::read_staging` (160 readbacks) — device work | 54.53 |
+| `routing`: router `pick` | 226.86 | `Runtime::route_rows` (shared with runner, cut by `PREFILL-ROUTE-REST`) | 24.03 |
+| `routing`: Hot/Cold split | 14.51 | `MoeStep::route` (shared with runner) | 13.22 |
+| `routing`: Policy `observe` | 3.23 | `MoeStep::observe` → `Policy::observe` — host-overlappable | 2.76 |
+| `routing`: `UsageProfile::count` | 0.02 | `MoeStep::observe` → `profile.count` — host-overlappable | 0.01 |
+| `routing`: Policy `tick` / release | 0.29 | `MoeStep::tick` / `end` — host-removable | 0.25 |
+| `routing`: routing trace | 0.00 | `TraceRecorder` (off) — host-removable | 0.00 |
+| `dispatch` over runner: first-sight compiles | 72.10 | `r1 − r2` `dispatch_ms` (`462.98 − 400.27`; net wall `38.63 ms`) — host-removable | 62.71 |
+| `dispatch` over runner: CQ back-pressure | 180.30 | Excess `dispatch_ms` (`464.0 − 397.93 − 62.71`) — back-pressure | 3.36 |
+| `promotion_ms` | 6.50 | `MoeStep::begin` initial-load `commit()` (`0.02 ms` on `r2`) — host-removable | 6.50 |
+| `device_a` difference | −141.50 | `3,805.6 − 3,778.9` | +26.70 |
+| `other` difference | −185.70 | `2.2 − 67.1` (runner untimed Engram + harness) | −64.90 |
+
+### Remaining gap and measured causes
+
+- **Prefill:** **target met with margin** (`1,868.4` vs `1,500 tok/s`; `4,384.5` vs `5,461.3 ms` per 8,192 ids, `−1,076.8 ms` ahead). At 130,048 ids (Run 5): `1,804.2 tok/s`, TTFT `72.09 s`, decode `22.54 tok/s`.
+- **Decode:** **−1.57 tok/s short of 25 tok/s** (`23.43 tok/s`, engine p50 `42.67 ms/step` = **+2.67 ms/step** over `40.00 ms`; engine `total_ms` `42.74 ms/step`; `segment_profile_qwen4` profiler-off step wall `41.96 ms`, profiled `44.12 ms`, step-mode device + gaps `43.94 ms`).
+
+Split of the decode step from Run 2 (`segment_profile_qwen4`, `--mode all`, profiled step mode `43.943 ms` device + gaps across `4,698` ops):
+
+| Layer type / class (count) | Ops | Device ms | Gap ms | Sum ms | Share |
+|---|---:|---:|---:|---:|---:|
+| `A gdn` (29) | 1,797 | 18.955 | 1.019 | 19.975 | 45.5 % |
+| `A qsa` (10) | 1,690 | 9.084 | 1.263 | 10.347 | 23.5 % |
+| `B gdn` (29) | 783 | 6.176 | 1.278 | 7.454 | 17.0 % |
+| `B qsa` (10) | 270 | 2.127 | 0.429 | 2.556 | 5.8 % |
+| `H head` (1) | 29 | 2.223 | 0.018 | 2.241 | 5.1 % |
+| `A gdn+engram` (1) | 102 | 1.062 | 0.054 | 1.116 | 2.5 % |
+| `B gdn+engram` (1) | 27 | 0.213 | 0.042 | 0.255 | 0.6 % |
+
+By stage (step mode device + gaps = `43.943 ms`):
+
+| Stage | Ops | Device ms | Gap ms | Sum ms | Share |
+|---|---:|---:|---:|---:|---:|
+| `gr_read_attn` + `gr_read_ffn` | 1,440 | 10.865 | 0.572 | 11.437 | 26.0 % |
+| `gdn` | 420 | 7.491 | 0.281 | 7.772 | 17.7 % |
+| `moe_hot` | 640 | 6.351 | 0.193 | 6.544 | 14.9 % |
+| `qsa` | 1,210 | 5.037 | 1.002 | 6.039 | 13.7 % |
+| `shared_expert` | 440 | 2.165 | 1.555 | 3.721 | 8.5 % |
+| `gr_write_attn` + `gr_write_ffn` | 80 | 2.360 | 0.031 | 2.392 | 5.4 % |
+| `router` | 240 | 2.054 | 0.143 | 2.197 | 5.0 % |
+| `head` | 13 | 2.055 | 0.007 | 2.061 | 4.7 % |
+| `moe_combine` + `engram` + `ffn_combine` + `final_mix` + `embed` | 215 | 1.463 | 0.320 | 1.782 | 4.1 % |
+
+- **Primary cause of the remaining +2.67 ms/step gap:** small-op dispatch/latency floor. `3,666` of the `4,698` ops per step (`78 %`) take `< 10 µs` on the device and together cost **`15.44 ms`** (`12.18 ms` device + `3.26 ms` gaps), concentrated in `gr_read_*` (`1,440` ops, `11.44 ms`), `qsa` (`1,210` ops, `6.04 ms`), and `gdn` (`420` ops, `7.77 ms`). `moe_hot` is already cut 10.1× (`66.3 → 6.54 ms`), and `shared_expert` includes `1.56 ms` of host gaps before `B_L`.
+- **Reachability (`PROFILE/findings.md` § Q6):** `PROFILE` projected `39.5 ms` (~25 tok/s) with F1–F6 (actual `41.96 ms` off / `42.67 ms` engine p50), `~30 ms` (~33 tok/s) with an F7 fusion programme (`gr_read`, `qsa`, `gdn` small-op chains), and `~24 ms` (~42 tok/s) with precision levers P1–P4. `≥ 50 tok/s` remains unreachable without a fused-decode redesign (byte floor ~4.1 GB/step ≈ 9.1 ms at 450 GB/s).
+- **Precision levers left to the user (none applied):**
+  - **P1** (BF16 dense weights → BFP8_b: `gdn qkv`, `gdn out`, `qsa o`, `GR down`, `router`, `a/b`): est. `−3 ms/step` (sufficient on its own to cross 25 tok/s); requires full dense golden, Teacher, long-sample, and drift recheck.
+  - **P2** (GR read with bf16 `x` and HiFi2 instead of fp32 `x` and HiFi4): est. `−0.8 ms/step`; high long-horizon risk across 40 layers.
+  - **P3** (MoE decode intermediates in bf16): est. `−0.8 ms/step`; small KL risk.
+  - **P4** (fp32 residual / hyper-connection stream `[32,8192]` → bf16): est. `−2 ms/step`; highest long-horizon risk.
+
