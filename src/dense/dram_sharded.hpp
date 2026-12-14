@@ -43,10 +43,12 @@ struct Device {
 Device device_facts(ttnn::MeshDevice&);
 
 // The L1 the DRAM-sharded programs' circular buffers may take on a worker core. Calibrated on opbench's measured
-// configs (docs/PERF.md § Op microbenchmarks): every one that ran fits (≤ 1.14 MB: wo_b at 1 reader, the head's
-// chunks at 2), every one refused for its circular buffers does not (≥ 1.58 MB: wq_b at 1 reader, the head's chunks
-// at 1, the head unchunked, batched wo_a at in0_block_w 8).
-inline constexpr std::uint64_t kCbBudget = std::uint64_t{1280} << 10;
+// configs (docs/PERF.md § Op microbenchmarks): every one that ran fits (≤ 1.16 MB: wo_b at 1 reader, the head's
+// chunks at 2, Qwen's lm_head 7c bf16), every one refused does not (≥ 1.30 MB: qwen_head/ds-4chunks-w2 — [2,048,
+// 248,320] bfp8_b, fp32 out, 4 chunks, 2 readers, 1,304,320 B, refused with an L1 clash against the 8 in0_cores'
+// fp32 output and x shards — plus wq_b at 1 reader, the head's chunks at 1, the head unchunked, batched wo_a at
+// in0_block_w 8 at ≥ 1.58 MB).
+inline constexpr std::uint64_t kCbBudget = std::uint64_t{1200} << 10;
 
 // A width-sharded weight [K, N] (bf16 or fp32 x, a bf16 or bfp8_b weight, `out` dtype out, fp32 accumulation): all
 // counts in tiles.

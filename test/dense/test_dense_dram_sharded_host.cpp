@@ -90,6 +90,7 @@ TEST_CASE("plan: the circular-buffer limit refuses what tt-metal refused") {
     CHECK_THROWS_AS(ds::plan(1280, 32768, 1, 1, kBlackhole, bf16), std::invalid_argument);
     CHECK_THROWS_AS(ds::plan(5120, 129280, 1, 8, kBlackhole, fp32), std::invalid_argument);
     CHECK_THROWS_AS(ds::plan(5120, 129280, 2, 1, kBlackhole, fp32), std::invalid_argument);
+    CHECK_THROWS_AS(ds::plan(2048, 248320, 2, 4, kBlackhole, fp32, DataType::BFLOAT8_B), std::invalid_argument);
     // The configs that ran stay inside it.
     CHECK_NOTHROW(ds::plan(8192, 5120, 1, 1, kBlackhole, bf16));
     CHECK_NOTHROW(ds::plan(8192, 5120, 2, 1, kBlackhole, bf16));
