@@ -553,6 +553,7 @@ std::string_view name(RenderCauseKind kind) {
         case RenderCauseKind::reasoning_dropped: return "reasoning_dropped";
         case RenderCauseKind::args_reserialized: return "args_reserialized";
         case RenderCauseKind::whitespace: return "whitespace";
+        case RenderCauseKind::retokenized: return "retokenized";
         case RenderCauseKind::other: return "other";
     }
     return "";
@@ -583,6 +584,9 @@ RenderCause classify_render(
     const auto [a, b] = differing_runs(check.old_side.after, check.new_side.after);
     if ((!a.empty() || !b.empty()) && all_of(a, " \t\n\r") && all_of(b, " \t\n\r")) {
         return {seg, K::whitespace};
+    }
+    if (!check.old_side.after.empty() && ((a.empty() && b.empty()) || check.old_side.after == check.new_side.after)) {
+        return {seg, K::retokenized};
     }
     return {seg, K::other};
 }

@@ -59,8 +59,9 @@ HARNESS_CAUSES = {
     "message_removed",
     "side_request",
 }
-# the break causes no setting or server fix avoids (the tokenizer's merge across a message join)
-INHERENT_CAUSES = {"token_merge"}
+# the break and render_mismatch causes no setting or server fix avoids (the tokenizer's merge across a message join,
+# or the model sampling a non-canonical BPE split that re-tokenizes canonically on the next render)
+INHERENT_CAUSES = {"token_merge", "retokenized"}
 
 
 @dataclass
@@ -286,7 +287,7 @@ def find_causes(reqs: list[Request], lines: list[dict[str, Any]], gets: list[dic
                 "rank": 2,
                 "cause": f"render_mismatch:{m.get('cause')}",
                 "position": m.get("position"),
-                "usual_side": "ttiom",
+                "usual_side": "inherent" if m.get("cause") in INHERENT_CAUSES else "ttiom",
             }
             continue
         if prev is not None and prev.id in entry_after and _failed(entry_after[prev.id]):

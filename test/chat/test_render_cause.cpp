@@ -178,6 +178,46 @@ TEST_SUITE("qwen4_render_cause") {
         CHECK(c.cause == RenderCauseKind::other);
     }
 
+    TEST_CASE("identical text at D with trailing newline after eos is retokenized") {
+        const Turn t = turn_of(Mode::thinking, calling(R"({"path": "/tmp/a"})", "Read it."), true);
+        const std::string exact = completion_of(t);
+        REQUIRE(exact.find("<parameter=path>\n/tmp/a\n</parameter>") != std::string::npos);
+        const CheckCase cc = render_check(t.prompt, edited(exact, "=path>", "=PATH>"), t.next, specials);
+        RenderCheck r = read_render_check(cc.result);
+        REQUIRE(r.result == R::mismatch);
+        r.old_side.after = "=path>\n/tmp/a\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        r.new_side.after = "=path>\n/tmp/a\n</parameter>\n</function>\n</tool_call><|im_end|>\n";
+        const RenderCause c = classify_render(r, t.next, cc.sent_from, cc.P, t.turn);
+        CHECK(c.segment.kind == "tool_call");
+        CHECK(c.segment.tool == "get_weather");
+        CHECK(c.cause == RenderCauseKind::retokenized);
+        CHECK(name(c.cause) == "retokenized");
+    }
+
+    TEST_CASE("short identical text at D (< 8 bytes) is retokenized") {
+        const Turn t = turn_of(Mode::chat, assistant("Hello there, how are you?"));
+        const CheckCase cc = render_check(t.prompt, edited(completion_of(t), "there", "world"), t.next, specials);
+        RenderCheck r = read_render_check(cc.result);
+        REQUIRE(r.result == R::mismatch);
+        r.old_side.after = "=path";
+        r.new_side.after = "=path";
+        const RenderCause c = classify_render(r, t.next, cc.sent_from, cc.P, t.turn);
+        CHECK(c.segment.kind == "content");
+        CHECK(c.cause == RenderCauseKind::retokenized);
+    }
+
+    TEST_CASE("empty old_side.after stays other") {
+        const Turn t = turn_of(Mode::chat, assistant("Hello there, how are you?"));
+        const CheckCase cc = render_check(t.prompt, edited(completion_of(t), "there", "world"), t.next, specials);
+        RenderCheck r = read_render_check(cc.result);
+        REQUIRE(r.result == R::mismatch);
+        r.old_side.after.clear();
+        r.new_side.after.clear();
+        const RenderCause c = classify_render(r, t.next, cc.sent_from, cc.P, t.turn);
+        CHECK(c.segment.kind == "content");
+        CHECK(c.cause == RenderCauseKind::other);
+    }
+
     TEST_CASE("an equal completion is match") {
         const Turn t = turn_of(Mode::thinking, assistant("Hello there", "Let me think."));
         const CheckCase c = render_check(t.prompt, completion_of(t), t.next, specials);

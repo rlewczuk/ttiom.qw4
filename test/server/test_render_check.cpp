@@ -710,7 +710,7 @@ TEST_SUITE("render_check_e2e") {
              "fake.eos_after=8"},
             false);
         wait_healthy(s.port());
-        // The fake model writes no </think>: Qwen4's next render closes and strips the reasoning, mismatching it.
+        // The fake model emits random tokens whose decoded text re-tokenizes differently in Qwen4's next render.
         json b = body_of("Tell me a story about a lighthouse keeper and the sea, in a few sentences please.", true);
         b["max_tokens"] = 8;
         b["seed"] = 7;
@@ -723,7 +723,7 @@ TEST_SUITE("render_check_e2e") {
         CHECK(m["entry"] == "sid:chain-1");
         CHECK(m["segment"]["kind"] == "reasoning");
         CHECK(m["offset"].is_number_integer());
-        CHECK(m["cause"] == "other");
+        CHECK(m["cause"] == "retokenized");
         REQUIRE(m.contains("files"));
         for (const char* side : {"old", "new", "diff"}) {
             const std::string path = m["files"][side];

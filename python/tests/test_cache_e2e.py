@@ -615,3 +615,34 @@ def test_usual_side_of_the_servers_break_causes():
         assert cr.usual_side(cause) == "harness"
     assert cr.usual_side("token_merge") == "inherent"
     assert cr.usual_side("unknown") == "ttiom"
+
+
+def test_render_mismatch_retokenized_is_inherent():
+    log = Log()
+    r1 = log.req(10, 1000, 0)
+    log.mismatch(r1, 1005, cause="retokenized")
+    r2 = log.req(20, 1200, 950, matched=1005)
+    log.mismatch(r2, 1205, cause="eos")
+    r3 = log.req(30, 1400, 1150, matched=1205)
+    log.mismatch(r3, 1405, cause="other")
+    log.req(40, 1600, 1350, matched=1405)
+    result = cr.analyze(log.lines, prompts(("p1", 0, 50)), [], [])
+    causes = {x["n"]: x["cause"] for x in result["recomputed"]["requests"]}
+    assert causes[2] == {
+        "rank": 2,
+        "cause": "render_mismatch:retokenized",
+        "position": 1005,
+        "usual_side": "inherent",
+    }
+    assert causes[3] == {
+        "rank": 2,
+        "cause": "render_mismatch:eos",
+        "position": 1205,
+        "usual_side": "ttiom",
+    }
+    assert causes[4] == {
+        "rank": 2,
+        "cause": "render_mismatch:other",
+        "position": 1405,
+        "usual_side": "ttiom",
+    }

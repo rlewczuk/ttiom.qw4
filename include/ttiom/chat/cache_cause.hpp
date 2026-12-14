@@ -66,7 +66,7 @@ struct RenderCheck {
 RenderCheck read_render_check(const nlohmann::json& result);
 
 // Where a render mismatch lies in the produced turn and why (006-CACHE/RENDER-CHECK § Classifier).
-enum class RenderCauseKind : std::uint8_t { eos, reasoning_dropped, args_reserialized, whitespace, other };
+enum class RenderCauseKind : std::uint8_t { eos, reasoning_dropped, args_reserialized, whitespace, retokenized, other };
 struct RenderSegment {
     std::string kind, tool, argument;  // "": none
     int message = -1;                  // -1: none
