@@ -22,7 +22,7 @@
 
 namespace ttiom::reader::calibration {
 
-// One MXFP4 record, the smallest and the largest IQ2_XS Host Pack slot (decision 9). kChoiceBytes chooses the depth.
+// Sample record sizes for drive depth calibration (decision 9). kChoiceBytes chooses the depth.
 inline constexpr std::array<std::uint64_t, 3> kSizes = {18'800'640, 9'125'888, 11'337'728};
 inline constexpr std::array<int, 5> kDepths = {1, 2, 4, 8, 16};
 inline constexpr std::uint64_t kChoiceBytes = 18'800'640;

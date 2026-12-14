@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The oracle of ttiom's StrataPolicy, StaticPolicy and TieredPolicy, and their golden scenarios.
 
-A numpy float32 transcription of Strata's DeepSeek-V4.1 Expert Cache policy at
+A numpy float32 transcription of Strata's Expert Cache policy at
 commit 46c152a1310f77cd2f0ce2c7cd213962df14fe83 (MIT, THIRD_PARTY_NOTICES.md
 § Strata), src/dsv41/ds4_model.cu:
 
@@ -173,7 +173,7 @@ class StrataOracle:
         self.observe_runs(row_runs(rows), experts, on_device)
 
     def observe_runs(self, runs, experts: np.ndarray, on_device: np.ndarray) -> None:
-        """strata_policy.cpp:186-205: a step's row runs (docs/architecture.md § 8.2.6), one observe each."""
+        """strata_policy.cpp:186-205: a step's row runs (docs/architecture.md § 8.1.4), one observe each."""
         for phase, a, b in runs:
             self.observe(phase, experts[:, a * K : b * K], on_device[:, a * K : b * K])
 
@@ -722,7 +722,7 @@ class Decisions:
 
 FIRST_PREFETCH_ID = 0x8000_0001  # policy.hpp kFirstPrefetchId
 DEVICE, HOST, OFFLINE, SKIPPED = 0, 1, 2, 3  # Tier
-# docs/formats.md § Records: pad(rec(L)) per layer of the IQ2_XS Host Pack (test/placement/placement_test.hpp).
+# Synthetic 7-class per-layer record sizes, 4 KiB-rounded (test/placement/placement_test.hpp).
 _A, _B, _C, _D, _E, _F, _G = 9_125_888, 9_494_528, 9_863_168, 10_231_808, 10_600_448, 10_969_088, 11_337_728
 IQ2XS_LAYER = [_A, _A, _A, _A, _A, _A, _A, _A, _C, _D, _C, _B, _D, _A, _B, _A, _C, _F, _B, _A]
 IQ2XS_LAYER += [_A, _C, _C, _G, _E, _G, _D, _D, _B, _B, _E, _C, _C, _A, _B, _A, _A, _A, _E, _C]
@@ -1630,7 +1630,7 @@ def profile_counts(rng, p_global: np.ndarray, kind: str) -> np.ndarray:
 
 
 def row_runs(rows) -> list[tuple[int, int, int]]:
-    """docs/architecture.md § 8.2.6: decode and score rows one by one; a maximal run of prefill rows of one request
+    """docs/architecture.md § 8.1.4: decode and score rows one by one; a maximal run of prefill rows of one request
     number is one chunk. rows: [(session, pos, phase)]; returns [(phase, first row, end row)]."""
     out, a = [], 0
     while a < len(rows):
@@ -2136,9 +2136,9 @@ def capped_scenarios(s) -> list[dict]:
     Strata's constants; targets: the rules check_coverage must see each one exercise."""
     gib = 1 << 30
 
-    def host(name, about, seed, segments, targets, *, form="IQ2_XS", gb=64, floor=17, policy="strata", cfp=False,
+    def host(name, about, seed, segments, targets, *, form="7-class", gb=64, floor=17, policy="strata", cfp=False,
              tiered=None, **script):  # fmt: skip
-        record = IQ2XS_LAYER if form == "IQ2_XS" else [MXFP4_RECORD] * L
+        record = IQ2XS_LAYER if form == "7-class" else [MXFP4_RECORD] * L
         h = {"form": form, "bytes": gb * gib, "reserve_floor": floor, "copies_feed_promotions": cfp}
         budgets = {"cache_bytes": CACHE_5_1, "slot_bytes": table_5_1(), "host": dict(h, record_bytes=record)}
         script = {"host_load_rate": 2000, "p_host_fail": 0.0, **script}
@@ -2156,7 +2156,7 @@ def capped_scenarios(s) -> list[dict]:
     return [
         host(
             "host-decode",
-            "decode under a 64 GiB IQ2_XS Host Cache: seven classes, lingering transients hit again",
+            "decode under a 64 GiB 7-class Host Cache: seven classes, lingering transients hit again",
             401,
             [["decode", 600]] * 3,
             ["seven_classes", "lingering_hit"],
@@ -2227,7 +2227,7 @@ def tiered_scenarios(host) -> list[dict]:
         ),
         t(
             "tiered-g2-credit",
-            "G2: decode under the 64 GiB IQ2_XS cap, and a prompt whose tick refills the credit: "
+            "G2: decode under the 64 GiB 7-class cap, and a prompt whose tick refills the credit: "
             "swaps stop at the credit, several in one tick by gain",
             502,
             [["decode", 200], ["prompt", [512], 150]],

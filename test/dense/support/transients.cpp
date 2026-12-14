@@ -25,7 +25,7 @@ namespace ttiom::test::dense {
 
 namespace {
 
-constexpr int kStackLayers = 40;  // the LayerStack's backbone layers (DeepSeek's)
+constexpr int kStackLayers = 40;  // the LayerStack's backbone layers
 
 using tt::tt_metal::BufferType;
 

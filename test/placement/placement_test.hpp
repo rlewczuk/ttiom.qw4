@@ -28,7 +28,7 @@
 
 namespace ttiom::test::placement {
 
-// DeepSeek-V4.1-Flash's: 40 Backbone layers, 384 Routed Experts, 6 picks per token.
+// Synthetic 40-layer shape: 40 Backbone layers, 384 Routed Experts, 6 picks per token.
 inline constexpr ttiom::placement::TraceDims kDims{40, 384, 6};
 
 // Budgets of one card at the model's dimensions, no Host Cache classes (every Host Variant resident).
@@ -56,7 +56,7 @@ inline const std::filesystem::path& scratch_dir() {
     return dir.path;
 }
 
-// docs/formats.md § Records: pad(rec(L)) per layer of the IQ2_XS Host Pack.
+// Synthetic 7-class per-layer record sizes, 4 KiB-rounded.
 inline constexpr std::uint64_t kA = 9'125'888, kB = 9'494'528, kC = 9'863'168, kD = 10'231'808, kE = 10'600'448,
                                kF = 10'969'088, kG = 11'337'728;
 inline constexpr std::uint64_t kIq2xsLayer[40] = {
@@ -66,7 +66,7 @@ inline constexpr std::uint64_t kIq2xsLayer[40] = {
     kE, kC, kC, kA, kB, kA, kA, kA, kE, kC,  // 30-39
 };
 
-// The IQ2_XS Host Pack's slot bytes per (layer, expert), layer-major.
+// The 7-class slot bytes per (layer, expert), layer-major.
 inline std::vector<std::uint64_t> iq2xs_slots() {
     std::vector<std::uint64_t> s;
     for (const std::uint64_t b : kIq2xsLayer) {

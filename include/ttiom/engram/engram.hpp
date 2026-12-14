@@ -29,7 +29,7 @@ struct State;
 }  // namespace detail
 
 // The shared Engram hook (docs/architecture.md § 1.5): the host lookup of each step's rows and their device staging
-// before the Engram layers; each Model's recipe computes its Engram term from rows() (DeepSeek's: § 3.5).
+// before the Engram layers; the model's recipe computes its Engram term from rows().
 class EngramStage final : public ttiom::dense::EngramHook {
 public:
     // `width`: the values per token and layer of the source's rows (the staging width). The source is not owned

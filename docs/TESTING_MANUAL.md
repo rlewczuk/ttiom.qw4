@@ -79,11 +79,10 @@ set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long pyth
 
 `scripts/fullcheck full` runs every test, opt-in ones included; its other steps leave out `model` and `long`. With systemd-oomd active, a long run can be killed with its whole session; turn it off first (`docs/SETUP.md` § systemd-oomd).
 
-Cases kept out of the Quickcheck by `007-QWEN4-35B/QUICKCHECK-OPTIMIZE` (each a `long` entry of the same binary, `LOCKS device`, run with `scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^<entry>$'`):
+Cases kept out of the Quickcheck (a `long` entry of `test_dense_runtime`, `LOCKS device`, run with `scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^<entry>$'`):
 
 | Entry | Case | Why | Fast default check |
 |---|---|---|---|
-| `dense_blocks_times` | `dense_blocks`' "HEAD: row sampling times, printed" | prints architecture.md § 3.6's numbers and checks nothing (2.2 s) | none needed: no check moved |
 | `device_dense_runtime_pages` | "open uploads exactly the dense tensors of the chosen layers, every page unchanged" | reads back all 2.7 GB of the uploaded weights (2.4 s over the default case) | `device_dense_runtime`'s "...; one tensor's pages of each kind unchanged": every tensor's name, dtype, shape, split or chunks and placement, and the pages of the first tensor of each upload kind and of Engram's upload and upload_sharded |
 
 ### Keeping the coverage when a test is opt-in
@@ -123,11 +122,9 @@ Entries over a rule, each with its reason. One is not "too slow" while a quiet r
 
 | Entry | Over | Recorded time | Why, and its fast default check |
 |---|---|---|---|
-| `dense_blocks` | the ×2 rule (two parts' cases, ≤ 90 s) | 71.6 s (× 2 = 143 s) | each case is one path the parts' Specs keep (chunks after open, the indexer's real top-512, golden and synthetic candidates, the HEAD cases). More recent runs: 23.2–24.2 s at load 2–9 (2026-12-10) |
-| `dense_stack` | the ×2 rule | 107 s (× 2 = 214 s) | every eager step of the 40 layers takes ~3 s and the open uploads all layers; `forced` and `per-layer` at 0 and 20 run only in `dense_stack_full`. It also runs the sessions cases (4 and 32 Sessions, SESSIONS-TEST) on the same upload. Quiet runs: 37.9 s (load 5-8), 40.1 s (load 7.1-5.8, 2026-12-12) |
 | `batch_repro` | device hold | 1820 s | three engines in sequence, one Epic criterion per entry. Opt-in, run with `scripts/device-run --device --ram --timeout 21600`. Fast check: `host_engine_batch`'s repro body |
 | `batch_repro_capped` | device hold | 1355 s | four engines at a 64 GB cap, 32 Sessions and streamed chunks at minimum shape. Opt-in, same command. Fast check: `host_engine_batch`'s "batch_repro_capped's body on the fake" |
-| `batch_bench`, `batch_quality` | device hold | 2206 s, 1702 s | three engines each, one report per entry, pinned to IQ2_XS (in the table's MXFP4 they run over 3,600 s). Opt-in, ctest TIMEOUT 3600. Fast check: `python/tests/eval/test_batch.py` |
+| `batch_bench`, `batch_quality` | device hold | 2206 s, 1702 s | three engines each, one report per entry. Opt-in, ctest TIMEOUT 3600. Fast check: `python/tests/eval/test_batch.py` |
 | `engine_128k` | device hold | 1718 s | one request's ≥ 130,000-token prefill in one process; it cannot be split. Opt-in, run alone with `scripts/device-run --device --ram --timeout 21600`, only when no other device work is in flight. Fast checks: `host_engine_passkey`, `host_engine_requests`' 131,056-token case |
 
 A Quickcheck started while a bulk write or copy saturates a test disk (I/O `full avg60` ≥ 25) is outside the 10-minute limit and the entry budgets: it is repeated on a quiet machine.
@@ -225,8 +222,6 @@ The slower checks below are run by hand: from time to time, before a release, af
 | `full` | ~2.5 h; up to ~9 h when other Workers hold the locks long | every test, including labels `model` and `long`, each with its own locks | before a release; model-path changes; new tt-metal packages |
 
 Don't commit or rebase in a tree while its `scripts/fullcheck` runs: the build records HEAD when it starts, and `host_engine_config` "the config event" then fails ("HEAD moved after the build; rebuild").
-
-**REF against the golden sets** (`python/tests/ref/test_golden_real.py`, `docs/REFDATA.md` § Accuracy assessment) is in no ctest entry, so `full` leaves it out: ~6.2 h of REF on the CPU, which publishes a report per commit. Run one group at a time, from a clean commit: `scripts/device-run --ram --timeout 129600 -- uv run --project python pytest -m model -s python/tests/ref/test_golden_real.py -k <per_layer|chain|forced|free>`.
 
 ### Reading the results
 

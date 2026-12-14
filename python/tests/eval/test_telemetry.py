@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom.eval.telemetry on fixture finals: the recorded 64 GiB run of docs/PERF.md § Offline miss path, the same with
+"""ttiom.eval.telemetry on fixture finals: a recorded 64 GiB offline-miss run (docs/PERF.md § Telemetry), the same with
 hand-set PHASE-COUNTERS fields, a final from before OFFLINE-MISS, and zero divisors."""
 
 import copy

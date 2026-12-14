@@ -187,7 +187,7 @@ struct Metrics {
     double wasted_per_token() const {
         return tokens > 0 ? static_cast<double>(wasted_prefetch_bytes) / static_cast<double>(tokens) : 0.0;
     }
-    // Lossless gate-mass share over decode and score rows: IQ2_XS the device picks' share of the gate weight, MXFP4
+    // Lossless gate-mass share over decode and score rows: lossy host form uses device picks' share, MXFP4
     // 1 - the skipped picks' share.
     double gate_mass_share() const {
         if (decode_weight <= 0) {

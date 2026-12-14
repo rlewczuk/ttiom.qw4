@@ -12,7 +12,7 @@ struct RouterParams {
     float route_scale;
 };
 
-// The router's host top-k (model.py 819-829, docs/architecture.md § 3.4). staging: rows × width fp32 rows whose
+// The router's host top-k (model.py 819-829, docs/architecture.md § 3.3). staging: rows × width fp32 rows whose
 // last bias.size() columns are the scores (width = staging.size() / rows); picks, weights: rows × k. Per row: the k
 // ids of the largest score + bias, in descending order, ties to the lower id; the weights are the picks' unbiased
 // scores over their fp32 sum in pick order (+ 1e-20f), times route_scale. std::invalid_argument for sizes that do

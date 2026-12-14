@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# The shared dense Runtime's tests; DeepSeek's dense tests are in test/models/deepseek/. Device tests open the device
+# The shared dense Runtime's tests; Qwen4's model tests are in test/model/. Device tests open the device
 # through ttiom_dense_test_support's fixture (device_fixture.hpp), except dense_device_threads, which opens its own.
 
 add_subdirectory(support)

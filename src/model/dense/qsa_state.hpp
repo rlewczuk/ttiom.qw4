@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's QSA state (docs/MODELS.md § 6.5): the 10 QSA layers' K, V, pooled index keys and raw index-key tails over N
+// Qwen's QSA state: the 10 QSA layers' K, V, pooled index keys and raw index-key tails over N
 // sets, the layout QSA's stage writes and reads and KV-POLICY copies. The qsa part of Qwen's SessionState; Step
 // Thread only. Allocated, never filled: K/V rows past a set's position, pooled rows past ⌊P/4⌋, tail slots past
 // P mod 4 and the 32 pooled pad rows past the last set are never written here and may hold any bits, non-finite

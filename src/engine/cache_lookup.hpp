@@ -17,7 +17,7 @@
 #include "ttiom/protocol/event.hpp"
 
 // The Prompt Cache's lookup at admission and for `count` (006-CACHE/ENGINE-RESTORE spec §§ Lookup, Session choice;
-// docs/architecture.md § 8.2.5 rule 3): pure host functions over a prompt, the store and the Sessions' resident
+// docs/architecture.md § 8.1.3 rule 3): pure host functions over a prompt, the store and the Sessions' resident
 // chains, with no Backend.
 namespace ttiom::engine::detail {
 

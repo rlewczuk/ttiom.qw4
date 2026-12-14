@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's layer program (docs/MODELS.md § 6.3): one shape's buffers, step tables and stage slots, and its segments
+// Qwen's layer program: one shape's buffers, step tables and stage slots, and its segments
 // (GR's spec § Recipe and program).
 
 #pragma once

@@ -100,7 +100,7 @@ struct Counters {  // totals since construction
 // Called at every chunk boundary of the v1 prefill; false cancels.
 using Progress = std::function<bool()>;
 
-// A window part's rows (docs/architecture.md § 8.2.5): a decode row, a Score Window, or a short prompt's tail.
+// A window part's rows (docs/architecture.md § 8.1.3): a decode row, a Score Window, or a short prompt's tail.
 enum class PartKind : std::uint8_t { decode, score, prompt };
 
 // One session's rows of a 32-row step: ids consecutive at that session's position. `logits` is ids × vocab fp32
@@ -176,7 +176,7 @@ public:
     // request's tick (DEVICE plan decision 2).
     virtual void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) = 0;
     // One 32-row step: parts of distinct sessions, Σ ids <= 32; decode and score parts 1-16 ids, prompt parts
-    // 1-32. One tick at its end iff it has a decode or score part (docs/architecture.md § 8.2.6).
+    // 1-32. One tick at its end iff it has a decode or score part (docs/architecture.md § 8.1.4).
     virtual void window(std::span<const Part> parts) = 0;
     // One id per row into out (out.size() == rows.size()), rows of distinct sessions, each from its session's last
     // fed row. Temperature 0: argmax, ties to the lower id. A row's `allowed` masks its draw as dense::sample_logits
@@ -194,7 +194,7 @@ public:
     // The expert reader, which also reads the Prompt Cache's SSD files (any thread); nullptr without one (FakeBackend).
     virtual reader::Reader* reader() { return nullptr; }
 
-    // KV I/O (006-CACHE/KV-IO spec § Interfaces, docs/architecture.md § 8.2.10): Step Thread, between steps, on a
+    // KV I/O (006-CACHE/KV-IO spec § Interfaces, docs/architecture.md § 8.1.7): Step Thread, between steps, on a
     // Session not inside a call; a broken precondition is std::invalid_argument before any change. The defaults are
     // a backend without KV I/O: no policy, reach position(s), and the four copies throw std::logic_error. Sizes and
     // alignment are the policy's (P below), the Model's for this run, valid while the backend lives.

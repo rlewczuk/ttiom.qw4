@@ -1,8 +1,8 @@
 # ttiom
 
-ttiom is an inference engine for two Mixture-of-Experts Models, DeepSeek-V4.1-Flash-1017 and Qwen4-35B-A3B, on a PC with one 32 GB Tenstorrent Blackhole card (p150a) and a Zen 5 CPU. It runs one Model at a time, the one its Model Directory holds, and serves one user at a time, or up to 32 concurrent requests.
+ttiom is an inference engine for Qwen4-35B-A3B on a PC with one 32 GB Tenstorrent Blackhole card (p150a) and a Zen 5 CPU. It loads its Model Directory and serves one user at a time, or up to 32 concurrent requests.
 
-A Model's Routed Experts don't fit on the card: an Expert Cache in device memory holds the Hot Experts, the CPU computes the rest from copies in RAM, and those that don't fit in RAM are read from the SSD on demand.
+When Routed Experts exceed device memory (e.g. in `bfp8_b` or at long context lengths), an Expert Cache in device memory holds the Hot Experts, the CPU computes the rest from copies in RAM, and those that don't fit in RAM are read from the SSD on demand. With MXFP4 and BFP8_b KV up to 512k context, all 10,240 Routed Experts fit in the Expert Cache on the card.
 
 - `build/ttiom` is the engine process: requests as JSON lines on stdin, tokens on stdout (`docs/ENGINE-JSONL.md`).
 - `build/ttiom-server` runs the engine and serves it through the OpenAI Chat Completions, Responses and Models APIs (`docs/SERVER.md`).
@@ -13,8 +13,8 @@ Status: early development. Terms are in `GLOSSARY.md`.
 
 - Linux (developed on Ubuntu 24.04) with one Tenstorrent Blackhole card and its driver and firmware.
 - A CPU with AVX-512 (F, BW, DQ, VL, VNNI, BF16), e.g. Zen 5.
-- RAM: 128 GB or more. 64 GB is slow and no target configuration (§ Sizing).
-- Disk: ≈ 820 GB on an NVMe SSD for the Model Directory, plus ≈ 665 GB for the downloads, which can be on another drive and are not needed after the conversion.
+- RAM: 64 GB or more (128 GB+ recommended for `host.form=bfp8_b` or large Host Cache / Prompt Cache workloads; § Sizing).
+- Disk: ≈ 78 GB on an NVMe SSD for the Model Directory (both Coded Packs), plus ≈ 106 GB for the checkpoint download during conversion.
 - CMake ≥ 3.22, Ninja, a C++20 compiler, and the development packages of nlohmann-json (≥ 3.11), OpenSSL (≥ 3.0), zlib and doctest (Ubuntu: `sudo apt install nlohmann-json3-dev libssl-dev zlib1g-dev doctest-dev`).
 - [uv](https://docs.astral.sh/uv/), for the conversion tool.
 - The tt-metal packages (below).
@@ -50,12 +50,13 @@ ttiom builds against the installed packages, never against a source tree; CMake 
    cmake --build --preset default --target ttiom ttiom-server
    ```
 
-2. Prepare the model files of DeepSeek or Qwen (§ Preparing the model files).
+2. Prepare the Qwen4-35B-A3B model files (§ Preparing the model files).
 3. Raise the locked-memory limit to the size of your RAM (`docs/SETUP.md` § Locked-memory limit). The engine locks its expert copies in RAM, and a distribution's default limit of a few MiB makes it fail at startup.
 4. Calibrate the SSD, once, on an idle machine (≈ 80 s per drive):
 
    ```sh
-   export TTIOM_MODEL_DIR=<model-dir>
+   export TTIOM_QWEN4_MODEL_DIR=<qwen-model-dir>
+   export TTIOM_MODEL_DIR=$TTIOM_QWEN4_MODEL_DIR
    build/ttiom --calibrate-reader
    ```
 
@@ -64,10 +65,10 @@ ttiom builds against the installed packages, never against a source tree; CMake 
    ```sh
    build/ttiom-server                      # 127.0.0.1:8080
    curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
-     -d '{"model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": "Hello"}]}'
+     -d '{"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "Hello"}]}'
    ```
 
-   The `model` is the served name of the Model in `TTIOM_MODEL_DIR`: `deepseek-v4.1-flash` or `qwen4-35b-a3b` (`curl http://127.0.0.1:8080/v1/models` lists it). `docs/SERVER.md` § Clients has the opencode, omp and openai SDK configs for each.
+   `curl http://127.0.0.1:8080/v1/models` lists `qwen4-35b-a3b`. `docs/SERVER.md` § Clients has the opencode, omp and openai SDK configs.
 
 The engine is ready in ≈ 17 s (longer when tt-metal compiles its kernels for the first time) and then loads the expert copies in the background, so it is slower at first.
 
@@ -75,36 +76,7 @@ Only one engine process may use the card. If other programs or people share it, 
 
 ## Preparing the model files
 
-Each Model has its own Model Directory, built by `ttiom-convert build` from the original checkpoint; the Model is the one the checkpoint's `config.json` names. The engine reads the directory given by `TTIOM_MODEL_DIR` (or `--model-dir`).
-
-### DeepSeek-V4.1-Flash-1017
-
-1. **Download** two Hugging Face repositories:
-   - [`deepseek-ai/DeepSeek-V4.1-Flash-1017`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), the original checkpoint (≈ 510 GB, everything);
-   - [`ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF`](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF), only its four IQ2_XS shards (≈ 155 GB).
-
-   ```sh
-   hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir <checkpoint-dir>
-   hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF --include "*IQ2_XS*" --local-dir <ista-dir>
-   ```
-
-2. **Convert** them into the Model Directory:
-
-   ```sh
-   uv run --project python ttiom-convert build \
-     --checkpoint-dir <checkpoint-dir> --ista-dir <ista-dir> --model-dir <model-dir>
-   uv run --project python ttiom-convert verify --model-dir <model-dir>    # optional, ≈ 11 min
-   ```
-
-   - **Time:** plan for several hours; it is mostly disk I/O. `--jobs N` sets the worker processes (default 8, ≈ 5 GB of RAM in all).
-   - **Disk:** 820 GB; the build checks for room before it writes anything.
-   - **Resuming:** after a crash or a kill, run the same command again. It refuses if a source or the converter changed since it started; `--restart` deletes the outputs and starts afresh.
-   - **Done:** `manifest.json` is written last, after the build's own check. A directory without it is incomplete. A rerun of a complete directory prints `up to date`.
-   - A directory made before the Host Pack existed gets it with `ttiom-convert host-pack`.
-
-The Model Directory holds the device weights, the expert packs for both Host Forms, the Engram tables, the tokenizer's source and a Usage Profile (`docs/formats.md`). The engine adds `usage-profile.learned`, the expert usage it learns from your requests.
-
-### Qwen4-35B-A3B
+The Qwen4-35B-A3B Model Directory is built by `ttiom-convert build` from the original checkpoint. The engine reads the directory given by `TTIOM_QWEN4_MODEL_DIR` / `TTIOM_MODEL_DIR` (or `--model-dir`).
 
 1. **Download** the bf16 checkpoint [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) (33 shards, ≈ 106 GB, with its tokenizer files `tiktoken.model`, `tokenizer_config.json` and `tokenization_qwen4.py`):
 
@@ -121,7 +93,9 @@ The Model Directory holds the device weights, the expert packs for both Host For
    uv run --project python ttiom-convert coded-pack-bfp8 --model-dir <qwen-model-dir> --checkpoint-dir <qwen-checkpoint-dir>
    ```
 
-   The directory is ≈ 78 GB with both Coded Packs; the build took 35 min at 16 jobs here, reading 337 GB and writing 44 GB. Resuming and `--restart` work as for DeepSeek (`docs/formats.md` § Model Directory, § Manifest).
+   The directory is ≈ 78 GB with both Coded Packs; the build took 35 min at 16 jobs here, reading 337 GB and writing 44 GB.
+   - **Resuming:** after a crash or a kill, run the same command again. It refuses if a source or the converter changed since it started; `--restart` deletes the outputs and starts afresh.
+   - **Done:** `manifest.json` is written last, after the build's own check. A directory without it is incomplete. A rerun of a complete directory prints `up to date` (`docs/formats.md` § Model Directory, § Manifest).
 
 ## Configuration
 
@@ -132,8 +106,8 @@ Both programs take `--config FILE` (one JSON object, prefixes as nested objects)
 ```
 
 ```sh
-build/ttiom --model-dir <model-dir> --config engine.json --set host.form=iq2_xs < requests.jsonl
-build/ttiom-server --config server.json --set 'engine.set=["host.form=iq2_xs","sessions=2"]'
+build/ttiom --model-dir <qwen-model-dir> --config engine.json --set host.form=bfp8_b < requests.jsonl
+build/ttiom-server --config server.json --set 'engine.set=["host.form=bfp8_b","sessions=2"]'
 ```
 
 The engine's flags: `--model-dir DIR`, `--config FILE`, `--set KEY=VALUE`, `--print-config`, `--calibrate-reader`, `--fake-backend`, `--version`, `--help`. The server's engine takes its keys from `engine.set` and `engine.config`.
@@ -142,19 +116,21 @@ The engine keys to know:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `host.form` | by hardware | form of the expert copies in RAM: `mxfp4` (lossless, 289 GB in all) or `iq2_xs` (smaller and faster, lossy, 149 GB) |
+| `host.form` | `mxfp4` | form of the Routed Experts on device and in RAM: `mxfp4` (17.11 GB total) or `bfp8_b` (34.23 GB total, requires `coded-pack-bfp8.gguf`) |
+| `qwen4.kv_format` | `bfp8_b` | QSA K/V and pooled index-key dtype: `bfp8_b` or `bf16` |
+| `qwen4.fp32` | `hc,qsa,indexer,router` | stage parts running with fp32 activations (subset of `hc,qsa,indexer,router`) |
 | `memory.cap_mib` | `"auto"` | all host RAM the engine uses; auto = min(locked-memory limit, available RAM − 8 GiB) |
 | `memory.lock_host_variants` | `true` | lock the expert copies in RAM; `false` allows a cap above the locked-memory limit |
 | `cache.budget_mib` | `"auto"` | device memory of the Expert Cache; auto = what the weights and the KV leave; 0 = all experts on the CPU |
-| `context_length` | 131072 | tokens per Session (also the maximum) |
-| `sessions` | 1 | concurrent requests, up to 32 |
-| `prefill.sweep_tokens` | by hardware | prompt tokens processed per SSD pass (§ Sizing) |
+| `context_length` | `131072` | tokens per Session (maximum `1048576`) |
+| `sessions` | `1` | concurrent requests, up to 32 |
+| `prefill.sweep_tokens` | `"auto"` | prompt tokens processed per SSD pass |
 | `prompt_cache.host.mib` | `"auto"` | RAM of the Prompt Cache; 0 turns the cache off |
 | `prompt_cache.ssd.dirs` | `[]` | SSD directories of the Prompt Cache, with limits (`docs/PROMPT-CACHE.md`) |
 | `reader.replica_dirs` | `[]` | copies of the expert packs on other drives, read in parallel |
 | `reproducible` | `false` | greedy and repeatable: the same request gives the same tokens |
 
-The defaults marked "by hardware" depend on the CPU cores and the memory cap (`docs/engine.md` § Hardware defaults). The sizes above are DeepSeek's. Qwen's Host Forms are `mxfp4` (the default) and `bfp8_b`, and it has keys of its own, `qwen4.kv_format` and `qwen4.fp32` (`docs/engine.md` § Configuration keys); a key of one Model set under the other is a config error.
+The defaults marked "by hardware" depend on the CPU cores and the memory cap (`docs/engine.md` § Hardware defaults).
 
 ### Path options
 
@@ -162,10 +138,10 @@ Machine paths are environment variables, which the tools and scripts read:
 
 | Variable | Holds |
 |---|---|
-| `TTIOM_MODEL_DIR` | the Model Directory: DeepSeek's or Qwen's, which picks the Model |
-| `TTIOM_CHECKPOINT_DIR` | the original checkpoint (the conversion only) |
-| `TTIOM_ISTA_DIR` | the ISTA IQ2_XS shards (the conversion only) |
-| `TTIOM_QWEN4_EXPERT_STATS_DIR` | Qwen4-35B-A3B's expert statistics, the input of its MXFP4 Coded Pack (the conversion only; `ttiom-convert build --expert-stats-dir`) |
+| `TTIOM_QWEN4_MODEL_DIR` | Qwen4-35B-A3B's Model Directory (dev/test scripts; runtime also accepts `TTIOM_MODEL_DIR`) |
+| `TTIOM_MODEL_DIR` | generic runtime Model Directory fallback (`--model-dir` wins) |
+| `TTIOM_QWEN4_CHECKPOINT_DIR` | the original Qwen4-35B-A3B bf16 checkpoint (conversion & tokenizer/test fixtures) |
+| `TTIOM_QWEN4_EXPERT_STATS_DIR` | Qwen4-35B-A3B's expert statistics, the input of its MXFP4 Coded Pack (`ttiom-convert build --expert-stats-dir`) |
 | `TTIOM_LOCK_DIR` | the lock files of `scripts/device-run` |
 | `TTIOM_DEVICE_RESET` | the device reset command of `scripts/device-run` |
 
@@ -173,29 +149,20 @@ tt-metal's variable `TT_METAL_RUNTIME_ROOT` overrides the runtime root, which is
 
 ## Sizing
 
-**RAM.** The engine takes one cap (`memory.cap_mib`), sets aside ≈ 6–8 GB of fixed buffers (Engram's page cache, prompt buffers, 1 GiB for the Prompt Cache) and gives the rest to the Host Cache, the expert copies. Experts that don't fit are read from the SSD for each use, so RAM buys decode speed. All of them need a cap of ≈ 276 GiB in MXFP4 and ≈ 150 GiB in IQ2_XS.
+**RAM.** The engine takes one cap (`memory.cap_mib`), sets aside fixed host buffers (Engram's page cache, prompt buffers, the Prompt Cache host Tier) and gives the rest to the Host Cache for Cold Experts when experts do not fit in device memory.
 
-| RAM | auto cap (idle machine) | experts in RAM, MXFP4 | experts in RAM, IQ2_XS | suggested |
-|--:|--:|--:|--:|:--|
-| 64 GB | ≈ 50 GiB | ≈ 16 % | ≈ 31 % | not a target: `host.form=iq2_xs`; keep the default `sessions` and a small `context_length` |
-| 128 GB | ≈ 110 GiB | ≈ 38 % | ≈ 74 % | the default (MXFP4); for speed over quality `host.form=iq2_xs`. Add Replicas |
-| 192 GB | ≈ 170 GiB | ≈ 61 % | 100 % | the defaults; `host.form=iq2_xs` gives ≈ 2.6× the decode speed |
-| 256 GB | ≈ 234 GiB | ≈ 84 % | 100 % | `host.form=mxfp4`, raise the locked-memory limit to match |
-
-The residency figures and the 64, 128 and 256 GB caps are calculated; only 64, 128, 160 and 173 GiB caps were measured, on one 186 GiB machine (`docs/BENCHMARKS.md`). A machine's RAM size is larger than its cap, so 128 GB and 64 GB machines perform below the figures for those caps.
-
-- **Locked-memory limit:** the cap can't exceed it under "auto". Set it to your RAM size (`docs/SETUP.md`), or set `memory.cap_mib` and `memory.lock_host_variants=false`. Leave RAM for the rest of the system: "auto" keeps 8 GiB free.
-- **Host Form:** MXFP4 keeps the model lossless, IQ2_XS costs quality (KL ≈ 0.08–0.09 against ≈ 0.025) and decodes ≈ 2.6–3× faster. `docs/EXPERT-PLACEMENT.md` § 2 explains the trade.
-- **SSD:** use a fast NVMe for the Model Directory. Copying `coded-pack.gguf` (MXFP4) or `host-pack.gguf` (IQ2_XS) to other drives and naming them in `reader.replica_dirs` raised MXFP4 from 2.9 to 4.9 tok/s at a 128 GiB cap with three Replicas. Calibrate again after changing drives.
-- **Prompt length:** for long prompts with MXFP4, `prefill.sweep_tokens=auto` (32,768 rows) raises prefill from ≈ 81 to ≈ 201 tok/s, at up to 8 % of decode speed.
-- **Prompt Cache:** the host Tier is RAM: 1 GiB holds ≈ 3 entries of 100,000 tokens, and each GiB taken from the Host Cache costs ≈ 1 % of decode speed (at a 150 GiB cap; more at smaller ones). Where IQ2_XS leaves RAM over, "auto" uses that. Give it an SSD directory too, on a drive that holds no expert pack (`docs/PROMPT-CACHE.md`).
-- **Device memory:** the KV of `sessions` × `context_length` is taken from the Expert Cache. One Session of 131,072 tokens costs ≈ 0.5 GB of it. 8 Sessions × 16,384 and 32 × 4,096 are tested. With several Sessions, `prefill.shared_chunk_tokens=512` keeps a running request's wait for another's prompt short.
+- **Device memory & Expert Cache:** At `host.form=mxfp4` with `qwen4.kv_format=bfp8_b`, all 10,240 Routed Experts (17.11 GB) fit in the 32 GB Blackhole card's Expert Cache up to 512k context (`131072` leaves ≈ 9.27 GB spare). At `host.form=bfp8_b` (34.23 GB total), ≈ 7,894 experts fit Hot at `131072` context and the remaining ≈ 2,346 stay Cold in the Host Cache (≈ 7.8 GB).
+- **Locked-memory limit:** the cap can't exceed `RLIMIT_MEMLOCK` under `"auto"`. Set it to your RAM size (`docs/SETUP.md`), or set `memory.cap_mib` and `memory.lock_host_variants=false`. Leave RAM for the rest of the system: `"auto"` keeps 8 GiB free.
+- **Host Form:** `mxfp4` keeps every expert on the card up to 512k; `bfp8_b` improves quality (KL +0.0098 vs ceiling against `mxfp4`'s +0.0631) while keeping ≈ 23 % of experts Cold on CPU at 128k context (`docs/BENCHMARKS.md` § Qwen quality).
+- **SSD & Replicas:** use a fast NVMe for the Model Directory; when Cold Experts are Offline, copying the Coded Pack to other drives and naming them in `reader.replica_dirs` spreads reads. Calibrate again after changing drives.
+- **Prompt Cache:** the host Tier is RAM: 1 GiB holds multiple long-prefix Cache Entries. Give it an SSD directory too, on a drive that holds no expert pack (`docs/PROMPT-CACHE.md`).
+- **Device memory per Session:** each Session at `131072` context costs ≈ 1.54 GB of KV and Recurrent State with `qwen4.kv_format=bfp8_b` (≈ 2.83 GB with `bf16`). With several Sessions, `prefill.shared_chunk_tokens=512` keeps a running request's wait for another's prompt short.
 
 `docs/EXPERT-PLACEMENT.md` explains how the experts move between the card, RAM and SSD.
 
 ## Benchmarks
 
-On a Ryzen 9 9950X with 186 GiB of RAM and one SSD, a 16-core run at a 160 GiB cap decodes at ≈ 3.7 tok/s in MXFP4 (lossless) and ≈ 9.9 tok/s in IQ2_XS. The results for other caps, long prompts, concurrent requests and the Prompt Cache, and how to measure, are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+On a Ryzen 9 9950X with `host.form=mxfp4`, `qwen4.kv_format=bfp8_b`, `qwen4.fp32=hc,qsa,indexer,router` at a 128 GiB cap (`docs/BENCHMARKS.md` § Qwen quality), Qwen4-35B-A3B prefilled at ≈ 330 tok/s and decoded at ≈ 7.9 tok/s on the 8,192-token prompt (initial measurement; server overhead 1.002×). Full speed, quality, concurrency, and Prompt Cache measurements and commands are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Documentation
 

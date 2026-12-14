@@ -66,7 +66,7 @@ def test_run_figures_takes_the_models_markers():
     qwen = [Token(1, "</think>", 1.0, True), Token(2, "\ufffd<tool_call>", 1.0, True)]
     f = run_figures(_final(completion=64), qwen, QWEN)
     assert (f["think_end"], f["calls"]) == (True, True)
-    f = run_figures(_final(completion=64), [Token(3, "｜DSML｜", 1.0, True)], QWEN)  # another Model's marker
+    f = run_figures(_final(completion=64), [Token(3, "<|other_call|>", 1.0, True)], QWEN)  # another marker
     assert f["calls"] is False
 
 

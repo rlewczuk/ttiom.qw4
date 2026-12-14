@@ -12,7 +12,7 @@
 // Sessions' positions after it.
 namespace ttiom::dense {
 
-// The Sessions run() resets before the step's writes (docs/architecture.md § 8.2.2), in row order: each whose first
+// The Sessions run() resets before the step's writes (docs/architecture.md § 8.1.2), in row order: each whose first
 // row is at position 0; with empty per-row fields {0} iff start_pos is 0.
 std::vector<int> restarted_sessions(const Step&);
 
@@ -38,7 +38,7 @@ inline int step_shape(std::int64_t rows, int chunk_tokens) { return rows <= 32 ?
 
 // Returns step_shape(rows, config.chunk_tokens). positions[s] is Session s's next position; its size must be
 // config.sessions. Throws std::invalid_argument for a step DENSE does not run: v1's checks with empty per-row
-// fields (at Session 0's position), else the per-row rules of docs/architecture.md § 8.2.4.
+// fields (at Session 0's position), else the per-row rules of docs/architecture.md § 8.1.2.
 int check_step(const Step&, std::span<const std::int64_t> positions, const Config&, int vocab_size);
 
 // One Session at `position`.

@@ -7,16 +7,16 @@
 // Hand-written test grammars (not GRAMMAR-BUILD's output).
 namespace ttiom::test::grammar {
 
-// The DSML tool-call block after free text (research § DSML tokenization).
-inline const std::string dsml_rules =
-    "calls ::= \"\\n\\n<\" <\"｜DSML｜\"> \" calls>\\n\" call+ \"</\" <\"｜DSML｜\"> \" calls>\"\n"
-    "call  ::= \"<\" <\"｜DSML｜\"> \"invoke name=\\\"\" [a-z_]+ \"\\\">\" [^<]* \"</\" <\"｜DSML｜\"> "
+// The tool-call block after free text.
+inline const std::string call_rules =
+    "calls ::= \"\\n\\n<\" <\"｜CALL｜\"> \" calls>\\n\" call+ \"</\" <\"｜CALL｜\"> \" calls>\"\n"
+    "call  ::= \"<\" <\"｜CALL｜\"> \"invoke name=\\\"\" [a-z_]+ \"\\\">\" [^<]* \"</\" <\"｜CALL｜\"> "
     "\"invoke>\\n\"\n";
 
-// Free text, then optionally the DSML block, then the end.
-inline const std::string dsml_grammar = "root ::= .* calls?\n" + dsml_rules;
+// Free text, then optionally the tool-call block, then the end.
+inline const std::string call_grammar = "root ::= .* calls?\n" + call_rules;
 // The same after reasoning up to </think>.
-inline const std::string reasoning_dsml_grammar = "root ::= .* <\"</think>\"> .* calls?\n" + dsml_rules;
+inline const std::string reasoning_call_grammar = "root ::= .* <\"</think>\"> .* calls?\n" + call_rules;
 
 // JSON with nested objects, arrays, strings with escapes and numbers.
 inline const std::string json_grammar =
@@ -31,6 +31,6 @@ inline const std::string json_grammar =
     "ws     ::= [ \\t\\n]+\n";
 
 // Specials between bytes.
-inline const std::string specials_grammar = "root ::= ( <\"</think>\"> | \"x\" [0-9]* )+ ( <\"｜DSML｜\"> [a-c]* )?\n";
+inline const std::string specials_grammar = "root ::= ( <\"</think>\"> | \"x\" [0-9]* )+ ( <\"｜CALL｜\"> [a-c]* )?\n";
 
 }  // namespace ttiom::test::grammar

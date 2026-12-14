@@ -12,7 +12,7 @@
 #include "ttiom/dense/layer_stack.hpp"
 
 // The LayerStack's internals for DENSE's tests and test-only modes, defined in layer_stack.cpp; a Model's own
-// accessors are in its testing.hpp (DeepSeek's: src/models/deepseek/dense/testing.hpp).
+// accessors are in its testing.hpp.
 namespace ttiom::dense::testing {
 
 const MemoryReport& memory_report(const LayerStack&);

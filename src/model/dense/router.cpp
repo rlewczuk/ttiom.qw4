@@ -3,7 +3,7 @@
 // Qwen's router (HF's Qwen4MoeTextTopKRouter; docs/architecture.md § 11.1 row 27): logits = ffn_x · mlp.gate.weight,
 // an fp32 softmax over the 256 experts, and the staging copy x ‖ probabilities for the host pick. The router reads
 // the bf16 ffn_x at both precisions (HF's router sees the bf16 stream); Precision::router changes only the logits'
-// dtype and fidelity. Calibrated on DeepSeek's router.cpp, not shared with it (docs/MODELS.md § 6.3 item 9).
+// dtype and fidelity.
 //
 // At R 32 under Precision::router the Shared Expert's gate rides along (NARROW-OPS): one matmul on a load-time
 // [2,048, 288] bf16 weight, mlp.gate.weight's 256 columns then mlp.shared_expert_gate.weight's 1 (zeros to 288), both

@@ -17,7 +17,7 @@ class Config;
 namespace ttiom::models::qwen4 {
 
 // qwen4.kv_format (docs/engine.md § Configuration keys): the dtype of QSA's K/V and pooled keys, and the Prompt Cache
-// format that goes with it (docs/MODELS.md § 6.6 item 6), so the stage and the Prompt Cache never disagree.
+// format that goes with it, so the stage and the Prompt Cache never disagree.
 struct KvFormat {
     ttnn::DataType dtype;  // BFLOAT8_B (bfp8_b) or BFLOAT16 (bf16)
     std::uint32_t format;  // the Prompt Cache format: 2 (bfp8_b) or 3 (bf16)

@@ -1,5 +1,7 @@
 # On-device dequantization of Hot Experts
 
+> **Status:** Superseded by `008-REMOVE-DS41` (IQ2_XS and ISTA removed in `ttiom.qw4`; DeepSeek-V4.1-Flash lives in `ttiom.ds41`).
+
 ## A Routed Expert's Device Variant also exists in Coded Form
 _Superseded by: docs/adr/retire-native.md, "Routed Experts' Device Variants exist only in Coded Form"_
 

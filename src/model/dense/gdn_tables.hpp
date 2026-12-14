@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// GDN's host tables (docs/MODELS.md § 6.5): the Backbone layer → GDN index mapping, the 32-row step's parts and the
+// GDN's host tables: the Backbone layer → GDN index mapping, the 32-row step's parts and the
 // chunk shape's valid mask and history rows tables, as ops::gdn_step_table and ops::write_rows read them. Host only.
 
 #pragma once

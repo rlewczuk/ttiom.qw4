@@ -90,7 +90,7 @@ LedgerInputs ledger_inputs(
 // DeviceError "host_form…" when it fails.
 std::unique_ptr<host::HostForm> open_host_form(const ModelDir&, host::FormKind, const moe::MoeShape&);
 
-inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.2.1
+inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.1.1
 
 // The slot floor's verdict on a Placement's slots per layer: std::nullopt when it may start, else the startup_failed
 // message. Only the "auto" budget (nullopt) is checked: an explicit one, 0 included, is the user's choice. The KV is

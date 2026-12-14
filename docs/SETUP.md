@@ -4,7 +4,7 @@ One-time settings on the machine that runs the engine and the tests. Each needs 
 
 ## Locked-memory limit (memlock)
 
-The engine locks its Host Cache region in RAM (`memory.lock_host_variants`, on by default): at a 160 GiB cap about 150 GB with the IQ2_XS Host Form (every Host Variant) and about 166 GB with MXFP4 (the records that fit), which `memory.cap_mib` "auto" keeps at or below `RLIMIT_MEMLOCK` (`docs/architecture.md` § 10.8). A limit too small for every Host Variant gives a smaller Host Cache, whose missing Host Variants are read from the SSD on demand (slower), and one below the Host Cache's reserve floors fails the start at step `memory`; an explicit `memory.cap_mib` above the limit fails the lock, `startup_failed` `layer_stack: host_cache: …` naming the region's bytes and `RLIMIT_MEMLOCK`, unless `memory.lock_host_variants=false` (nothing locked; without swap, as here, the region still stays in RAM). Set the limit to at least the largest cap you will lock: the MXFP4 186 GB cell runs at `memory.cap_mib` 177,152 (173 GiB). This machine uses 188 GiB, `197132288` KiB, the value in the steps below.
+The engine locks its Host Cache region in RAM (`memory.lock_host_variants`, on by default): Qwen4's 10,240 experts take ~16 GiB (17.11 GB) in `mxfp4` and ~32 GiB (34.23 GB) in `bfp8_b`, which `memory.cap_mib` `"auto"` keeps at or below `RLIMIT_MEMLOCK` (`docs/architecture.md` § 10.8). A limit too small for every Host Variant gives a smaller Host Cache, whose missing Host Variants are read from the SSD on demand (slower), and one below the Host Cache's reserve floors fails the start at step `memory`; an explicit `memory.cap_mib` above the limit fails the lock, `startup_failed` `layer_stack: host_cache: …` naming the region's bytes and `RLIMIT_MEMLOCK`, unless `memory.lock_host_variants=false` (nothing locked; without swap, as here, the region still stays in RAM). Set the limit to at least the largest cap you will lock (`ttb1` uses 56 GiB; 188 GiB / `197132288` KiB is shown in the steps below for a 192 GiB host).
 
 Check the current limit, in KiB:
 
@@ -52,7 +52,7 @@ To undo, remove the files above, run `sudo systemctl daemon-reexec` and log in a
 
 ## systemd-oomd
 
-systemd-oomd kills a whole user scope (the terminal or tmux session, with everything in it) when memory pressure stays over its limit. The `model` tests map ~150 GB, the engine locks a Host Cache of up to ~166 GB, and both fill the page cache, so under reclaim oomd can kill a long test run (`scripts/fullcheck full`) even though the kernel has memory to reclaim; the kernel's own OOM killer does not act. Turn it off:
+systemd-oomd kills a whole user scope (the terminal or tmux session, with everything in it) when memory pressure stays over its limit. The `model` tests and engine read the ~41 GB Engram table and lock up to ~32 GiB of Host Cache (`bfp8_b`), both filling the page cache, so under reclaim oomd can kill a long test run (`scripts/fullcheck full`) even though the kernel has memory to reclaim; the kernel's own OOM killer does not act. Turn it off:
 
 ```
 sudo systemctl stop systemd-oomd.service systemd-oomd.socket

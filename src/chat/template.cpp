@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// A C++ port of Qwen4ChatEncoder.encode (the vendored python/src/ttiom/qwen4/encoding_qwen4.py; THIRD_PARTY_NOTICES.md
+// A C++ port of Qwen4ChatEncoder.encode (the vendored python/src/ttiom/client/encoding_qwen4.py; THIRD_PARTY_NOTICES.md
 // § Qwen) with add_generation_prompt and preserve_thinking true, rendering parts instead of segments, plus render()'s
 // server additions (007-QWEN4-35B/QWEN-CHAT-FORMAT spec § Render).
 
@@ -337,7 +337,7 @@ Rendered render(const Chat& chat) {
         std::none_of(tools.begin(), tools.end(), [&](const Tool& t) { return t.name == choice.name; })) {
         throw RenderError("tool_choice", "tool_choice names an undeclared tool: " + choice.name);
     }
-    // Forced calls without the call constraint: chat mode (off) and the calls opener, as DeepSeek's render.
+    // Forced calls without the call constraint: chat mode (off) and the calls opener.
     const bool forced = choice.kind == ToolChoice::Kind::required || choice.kind == ToolChoice::Kind::named;
     const bool opener = forced && !chat.constrain_calls;
     const std::string_view effort = effort_line(chat, opener);

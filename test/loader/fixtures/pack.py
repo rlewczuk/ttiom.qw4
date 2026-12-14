@@ -137,7 +137,7 @@ def make_kvs(build: Build) -> list[tuple]:
         "vocab_size": VOCAB,
     }
     kvs = {
-        "general.name": (V.STRING, "DeepSeek-V4.1-Flash-1017"),
+        "general.name": (V.STRING, "Synthetic-Test-Model"),
         f"{ARCH}.version_major": (V.UINT32, 2),
         f"{ARCH}.version_minor": (V.UINT32, 0),
         f"{ARCH}.converter": (V.STRING, "ttiom-convert 0.0.0+gsynthetic"),

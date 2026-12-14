@@ -82,7 +82,7 @@ class Sources:
     categories: dict[str, int]  # category -> target tokens, in category order
     datasets: tuple[Dataset, ...]
     sha256: str  # of the file's bytes
-    model: str | None = None  # None: DeepSeek's; QWEN4
+    model: str | None = None  # optional model tag (e.g. QWEN4)
     stoplist: Stoplist | None = None  # Qwen's only
 
 

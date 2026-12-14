@@ -15,7 +15,7 @@ The cache is on by default. Its engine keys go in the server's `engine.set`, for
 }
 ```
 
-- **Host Tier** (`prompt_cache.host.mib`, `"auto"`): RAM that holds the KV of recent Requests. Under `"auto"` on this machine it is 1 GiB, taken from the Host Cache. That holds about 3 DeepSeek Entries of 100K tokens, or 0.9 of a Qwen one (`qwen4.kv_format` `bfp8_b`; § Sizes). A larger N holds more Entries, and each GiB costs ≈ 1 % of decode speed (`docs/engine.md`, the key's row).
+- **Host Tier** (`prompt_cache.host.mib`, `"auto"`): RAM that holds the KV of recent Requests. Under `"auto"` when the Host Cache has no slack it is 1 GiB taken from the Host Cache (and when the ledger has ≥ 2 GiB slack, it takes slack − 1 GiB). That holds ≈ 0.9 of a 100K-token Qwen4 Entry (`qwen4.kv_format` `bfp8_b`; § Sizes). A larger N holds more Entries (`docs/engine.md`, the key's row).
 - **SSD Tier** (`prompt_cache.ssd.dirs`): directories with a size limit each. KV that leaves the host Tier stays restorable from there. With `prompt_cache.ssd.persist` (default true) it also survives an engine restart. Give it a dir: only the SSD Tier keeps a Conversation over a long pause or a restart (§ Tested). Choose its drive as § Recommended SSD drive says. It leaves `prompt_cache.ssd.min_free_pct` (5) percent of each dir's disk free: when the disk fills up, new KV replaces the oldest on SSD, and with nothing to replace it stays in RAM only.
 - **TTLs:**
   - `prompt_cache.ttl` (259,200 s, 3 days) is an Entry's sliding lifetime;
@@ -32,15 +32,14 @@ A Request needs no cache field. It reuses any stored KV whose tokens are a prefi
 
 ## Sizes
 
-What the Tiers hold per Model and KV form (`docs/MODELS.md` § 6.6). An Entry of 100K tokens is its rows plus one point; forks share Blocks, so a fork costs its own Blocks and point only.
+What the Tiers hold per KV form (`src/model/kv_layout.hpp`). An Entry of 100K tokens is its rows plus one point; forks share Blocks, so a fork costs its own Blocks and point only.
 
-| Model, KV form | Cache Block (512 positions) | Point | Entry of 100K tokens | Entries per GiB |
+| KV form | Cache Block (512 positions) | Point | Entry of 100K tokens | Entries per GiB |
 |---|---|---|---|---|
-| DeepSeek | 1,638,400 B | 5,201,920 B (+ 12,288 at odd R) | ≈ 325 MB | ≈ 3.3 |
-| Qwen, `qwen4.kv_format` `bfp8_b` | 5,744,640 B | 66,173,952 B | 1,188,173,952 B | 0.90 |
-| Qwen, `bf16` | 10,813,440 B | 66,173,952 B | 2,178,173,952 B | 0.49 |
+| `qwen4.kv_format` `bfp8_b` | 5,744,640 B | 66,173,952 B | 1,188,173,952 B | 0.90 |
+| `qwen4.kv_format` `bf16` | 10,813,440 B | 66,173,952 B | 2,178,173,952 B | 0.49 |
 
-Qwen's point is fixed (Recurrent State, conv states, the Engram history and the indexer's tail) and ≈ 13 DeepSeek points; its rows are whole 32-position groups.
+Qwen's point is fixed (Recurrent State, conv states, the Engram history and the indexer's tail); its rows are whole 32-position groups.
 
 ## Harness settings
 
@@ -127,7 +126,7 @@ How to read it:
   ```
   -⟦generation_prompt @16975⟧
   +⟦reasoning m=46 @16975⟧
-   <｜Assistant｜><think>
+   <|im_start|>assistant\n<think>
   -⟦generated @16977⟧
    ⟦break @16977⟧
   -</think>
@@ -144,17 +143,7 @@ The tested runs used `$TTIOM_TMP_DIR` (`/v/data2`, nvme2n1, an Intel 660p). It s
 
 ## Tested
 
-2026-11-29/30, the device runs of `tools/server-acceptance/cache_e2e.py` (Issue 006-CACHE/E2E, its `runs-log.md` has the per-Request tables), engine and server built at ttiom `bbaa377a`. 20 scripted coding prompts per run, omp at its default tool-result pruning (§ Harness settings), at `sessions` 1, host Tier `"auto"` (1 GiB), a 32 GiB SSD Tier, the engine in a 150 GiB scope with `memory.cap_mib` 153600. Hit ratio = Σ `cached_tokens` / Σ `prompt_tokens` over the Conversation's main Requests after its first.
-
-| Run | Harness | Hit ratio | Also measured |
-|:--|:--|:--|:--|
-| omp-chat | omp 19.0.1, Chat Completions | 0.970 (44 Requests) | a 2-hour pause: the next Request had 16,926 tokens cached, from the device (the idle Session still held them); a fork at prompt 16 (fork's first Request cached its parent's 19,143 tokens) |
-| omp-responses | omp 19.0.1, Responses | 0.979 (44 Requests) | a clean server restart: the next Request restored 17,185 tokens from the SSD Tier in 87 ms; a forced `compact` (post-compaction 0.30) |
-| opencode | opencode 2.3.2, Chat Completions | 0.977 (40 Requests) | a `run --fork` at the session's end (fork's first Request cached all 23,944 of its parent's tokens), no breaks |
-
-In each fork the new Entry shared its parent's Blocks, and the store grew only by the fork's own new KV.
-
-**Qwen4-35B-A3B** (`qwen4-35b-a3b`): 2026-12-12, the same script at SERVING's branch commit `3ee30e6c`, squashed into its merge (Issue 007-QWEN4-35B/QWEN-RUNS/SERVING, its `runs-log.md` has the per-Run records). The harnesses used Qwen's settings of § Harness settings. Other settings: `sessions` 1, host Tier `"auto"`, a 32 GiB SSD Tier, the engine in a 128 GiB scope with `memory.cap_mib` 131072.
+**Qwen4-35B-A3B** (`qwen4-35b-a3b`): 2026-12-12, device runs of `tools/server-acceptance/cache_e2e.py` (Issue `007-QWEN4-35B/QWEN-RUNS/SERVING`). 20 scripted coding prompts per run, omp at its default tool-result pruning (§ Harness settings), `sessions` 1, host Tier `"auto"`, a 32 GiB SSD Tier, the engine in a 128 GiB scope with `memory.cap_mib` 131072. Hit ratio = Σ `cached_tokens` / Σ `prompt_tokens` over the Conversation's main Requests after its first.
 
 The opencode and omp-chat runs add two parts:
 - `side`: one Request on another key between prompts 10 and 11, which takes the Session;
@@ -166,7 +155,7 @@ So the next main Request after each restores from the host Tier and from the SSD
 |:--|:--|:--|:--|:--|
 | opencode | opencode 2.3.2, Chat Completions | 0.982 (44 Requests) | device 37 (0.29 ms), host 6 (11 ms), ssd 1 (435 ms) | after `side`, 19,560 tokens from the host Tier; after the restart, 23,234 from the SSD Tier; a `run --fork` at the end (the fork's first Request cached all 32,230 of its parent's tokens, from the device: the parent's KV was still in the Session) |
 | omp-chat | omp 19.0.1, Chat Completions | 0.983 (46 Requests) | device 44 (0.27 ms), host 1 (38 ms), ssd 1 (482 ms) | after `side`, 23,884 from the host Tier; after the restart, 29,707 from the SSD Tier; a fork at prompt 16 (the fork's first Request cached 30,064 ≥ its parent's 29,980, from the host Tier) |
-| omp-responses | omp 19.0.1, Responses | 0.980 (48 Requests) | device 47 (0.22 ms), ssd 1 (432 ms) | a clean server restart: the next Request restored 22,397 tokens from the SSD Tier in 432 ms; a forced `compact` (post-compaction 0.00, as for DeepSeek) |
+| omp-responses | omp 19.0.1, Responses | 0.980 (48 Requests) | device 47 (0.22 ms), ssd 1 (432 ms) | a clean server restart: the next Request restored 22,397 tokens from the SSD Tier in 432 ms; a forced `compact` (post-compaction 0.00) |
 
 - **Breaks.** Every `cache_break` was on the harness side: omp's forced compaction (`system_edited`) and the omp-chat fork, which branches before its parent's later turns (`reasoning_dropped`). The `render_mismatch` lines were `eos`, with a Restore Point there, except 5 in the opencode run: a generated tool call whose next render tokenizes differently (`tool_call`, `other`, `out_of_reach`), 39–257 tokens recomputed each. `cache_report.py` tags these `ttiom`; their cause, the grammar, the chat format or the model's own token split, is open (Issue 007-QWEN4-35B/QWEN-RUNS/TOOL-CALL-RETOKENIZE).
 - **Restore Points are large.** A Qwen Restore Point carries the recurrent state, ≈ 66 MB plus the KV past the last whole Block. So each fork's own new data was mostly its points, not KV Blocks.

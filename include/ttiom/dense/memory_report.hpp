@@ -12,7 +12,7 @@ namespace ttiom::dense {
 
 // What LayerStack::open allocated, by class: DRAM + L1 allocated bytes taken around each step of the open.
 // kv: every KV byte but the index keys' TILE copies, kv_tile; kv_session: one Session's bytes, computed from the
-// layout (docs/architecture.md § 8.2.1); kv_shared: the rest of kv_all() (the chunk ring, the step and copy buffers,
+// layout (docs/architecture.md § 8.1.1); kv_shared: the rest of kv_all() (the chunk ring, the step and copy buffers,
 // the TILE copies' zero rows, the bank rounding). sweep_store: the Prefill Sweep's extra per-chunk tensor sets
 // (docs/architecture.md § 4.4), 0 without sweeps.
 struct MemoryReport {

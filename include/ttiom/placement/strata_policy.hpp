@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// StrataPolicy, the copy of Strata's DeepSeek-V4.1 Expert Cache policy, and
+// StrataPolicy, the Expert Cache placement policy, and
 // StaticPolicy, its initial placement without swaps (002-ENGINE/POLICY/spec.md); both
 // fill the Host Cache in profile rank and release every transient at each tick
 // (005-SSD-STREAMING/POLICY-IFACE).

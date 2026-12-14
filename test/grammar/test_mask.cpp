@@ -26,7 +26,7 @@ using tg::Piece;
 namespace {
 
 using Text = std::vector<Piece>;
-const Piece dsml{"｜DSML｜", true};
+const Piece call_tok{"｜CALL｜", true};
 const Piece think{"</think>", true};
 
 void check_texts(const std::string& grammar, const std::vector<Text>& texts) {
@@ -56,33 +56,33 @@ void check_texts(const std::string& grammar, const std::vector<Text>& texts) {
 
 }  // namespace
 
-TEST_CASE("mask: equals brute force, free text with a DSML opener") {
+TEST_CASE("mask: equals brute force, free text with a tool-call opener") {
     check_texts(
-        tg::dsml_grammar,
+        tg::call_grammar,
         {
             {{"Done"}},
             {{"Done.\n\n<"},
-             dsml,
+             call_tok,
              {" calls>\n<"},
-             dsml,
+             call_tok,
              {"invoke name=\"get_weather\">city=Paris</"},
-             dsml,
+             call_tok,
              {"invoke>\n</"},
-             dsml,
+             call_tok,
              {" calls>"}},
             {{"中文 a<b\n\n"}},
             {{"\n\n<"},
-             dsml,
+             call_tok,
              {" calls>\n<"},
-             dsml,
+             call_tok,
              {"invoke name=\"x\"></"},
-             dsml,
+             call_tok,
              {"invoke>\n<"},
-             dsml,
+             call_tok,
              {"invoke name=\"y_z\">\n\n</"},
-             dsml,
+             call_tok,
              {"invoke>\n</"},
-             dsml,
+             call_tok,
              {" calls>"}},
             {{"emoji \xF0\x9F\x98\x80 and a\xE4\xB8\xAD."}},
             // The leads E0 and F1-F3 (pending classes 3 and 5): U+0905, U+40000 and U+E0000.
@@ -116,28 +116,28 @@ TEST_CASE("mask: equals brute force, specials") {
         tg::specials_grammar,
         {
             {think, {"x12"}, think},
-            {{"x"}, dsml, {"abc"}},
+            {{"x"}, call_tok, {"abc"}},
             {think},
-            {{"x0x1"}, think, dsml},
-            {think, {"x"}, dsml, {"cab"}},
+            {{"x0x1"}, think, call_tok},
+            {think, {"x"}, call_tok, {"cab"}},
         });
 }
 
 TEST_CASE("mask: equals brute force, free text after reasoning") {
     check_texts(
-        tg::reasoning_dsml_grammar,
+        tg::reasoning_call_grammar,
         {
             {think},
             {{"I think."},
              think,
              {"Done.\n\n<"},
-             dsml,
+             call_tok,
              {" calls>\n<"},
-             dsml,
+             call_tok,
              {"invoke name=\"f\">a=1</"},
-             dsml,
+             call_tok,
              {"invoke>\n</"},
-             dsml,
+             call_tok,
              {" calls>"}},
             {{"</think> as text"}, think, {"ok"}},
             {{"a\xE4\xB8\xAD"}, think},

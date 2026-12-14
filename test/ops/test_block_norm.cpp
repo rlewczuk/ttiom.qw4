@@ -826,7 +826,7 @@ TEST_CASE("device: invalid calls throw std::invalid_argument naming the tensor")
     }
 }
 
-// Row independence (docs/architecture.md § 8.2.7 row 4): a row's bits must not depend on where it sits in its tile.
+// Row independence (docs/architecture.md § 8.1.5 row 4): a row's bits must not depend on where it sits in its tile.
 // tt-metal's SFPU row SUM adds rows 0-3 and 4-7 of each 8-row group in different trees, which changed the last bit of
 // Σ x² for some real rows. Each W = 5120 stream of the golden s2 rows (layers 0 and 1, `in` and the post-attention
 // streams: the HC stages' block_norm reads their hc_pre mix) is copied into all 32 rows at R = 32, and into all 64 at

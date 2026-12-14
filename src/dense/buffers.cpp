@@ -19,7 +19,7 @@ namespace ttiom::dense {
 
 namespace {
 
-// tt-metal does not clear DRAM, and the first steps read rows no write touched (docs/architecture.md § 3.7).
+// tt-metal does not clear DRAM, and the first steps read rows no write touched (docs/architecture.md § 3.5).
 ttnn::Tensor zeros(ttnn::MeshDevice& device, int R, int width, ttnn::DataType dtype, ttnn::Layout layout) {
     return ttnn::zeros(
         ttnn::Shape({1, 1, static_cast<std::uint32_t>(R), static_cast<std::uint32_t>(width)}),

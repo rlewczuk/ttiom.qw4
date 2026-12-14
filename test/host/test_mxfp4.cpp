@@ -280,7 +280,7 @@ TEST_SUITE("mxfp4") {
 
     // Regression (007-QWEN4-35B/QWEN-STACK/MOE/MINI): a record's matrices sit at the Coded Pack's 4 KiB tensor
     // alignment; the form refused the mini Qwen's 64 × 64 experts (2,176 B of pages each, 4,096 apart).
-    TEST_CASE("mxfp4_matrix_stride: the pages padded to 4 KiB, unchanged at DeepSeek's and Qwen's dims") {
+    TEST_CASE("mxfp4_matrix_stride: the pages padded to 4 KiB, unchanged at 5120x2304 and Qwen's dims") {
         CHECK(hd::mxfp4_matrix_stride(2304, 5120) == hd::mxfp4_matrix_bytes(2304, 5120));
         CHECK(hd::mxfp4_matrix_stride(512, 2048) == hd::mxfp4_matrix_bytes(512, 2048));
         CHECK(hd::mxfp4_matrix_bytes(64, 64) == 2176);

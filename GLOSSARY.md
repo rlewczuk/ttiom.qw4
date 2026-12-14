@@ -7,7 +7,7 @@ ttiom runs large Mixture-of-Experts language models on a Tenstorrent Blackhole c
 ### Models
 
 **Model**:
-A language model the engine can run, today DeepSeek-V4.1-Flash or Qwen4-35B-A3B; one engine process runs exactly one, given by its Model Directory.
+The language model the engine runs (`Qwen4-35B-A3B`), loaded from its Model Directory.
 _Avoid_: architecture, family (alone)
 
 ### Experts
@@ -62,7 +62,7 @@ The one configured limit on all host RAM the engine uses, Engram's page cache in
 The static split of the Host Memory Cap printed at startup, whose remainder is the Host Cache.
 
 **Size Class**:
-The Host Cache slots of one slot size, one per distinct record size of the run's Host Form: one for MXFP4, seven for IQ2_XS.
+The Host Cache slots of one slot size, one per distinct record size of the run's Host Form (one for MXFP4 or BFP8_b).
 
 **Reserve**:
 The free Host Cache slots of a Size Class that Demand Reads and Stream Slots take, kept between its floor (reader lanes + CPU workers) and 2 % of the class.
@@ -101,14 +101,14 @@ The model's hashed n-gram lookup tables.
 _Avoid_: PLE, n-gram embedding
 
 **Drafter**:
-The Model's speculative-decoding module: DeepSeek's DSpark, Qwen's MTP layer.
+The Model's speculative-decoding module (Qwen's MTP layer).
 
 **Host Variant**:
-A Routed Expert's copy that the CPU computes, in IQ2_XS or MXFP4; held in host RAM unless the expert is Offline.
+A Routed Expert's copy that the CPU computes, in MXFP4 or BFP8_b; held in host RAM unless the expert is Offline.
 _Avoid_: CPU expert
 
 **Host Form**:
-The number format of every Host Variant in a run: IQ2_XS, MXFP4 or BFP8_b.
+The number format of every Host Variant in a run: MXFP4 or BFP8_b.
 
 **Device Variant**:
 A weight in the form the device stores, frozen in the Device Pack or the Coded Pack.
@@ -125,10 +125,7 @@ _Avoid_: quantized weights (the FP8 dense weights are quantized too), instant de
 The frozen file holding every weight but the Routed Experts, in Native Form.
 
 **Coded Pack**:
-The frozen file holding the Routed Experts' Device Variants in Coded Form.
-
-**Host Pack**:
-The Model Directory file holding one aligned IQ2_XS record per Routed Expert.
+The frozen file holding the Routed Experts' variants in Coded Form (`coded-pack.gguf` for MXFP4, `coded-pack-bfp8.gguf` for BFP8_b).
 
 **Replica**:
 A fingerprint-checked copy of expert packs on another drive, used to spread reads.
@@ -149,9 +146,6 @@ A part of a step's device work captured once as a Metal trace and replayed every
 
 **Hook Phase**:
 One part of a hook's per-layer work: a host phase runs between Traced Segments, a device phase only enqueues device work and is captured inside one.
-
-**KV Group**:
-A KV source layer together with the later layers that read its compressed KV; layers 0 and 1, which read none, form their own.
 
 **Recurrent State**:
 The fixed-size state that a Model's linear-attention layers carry from token to token; it cannot be cut back to an earlier position, only replaced by a saved copy.

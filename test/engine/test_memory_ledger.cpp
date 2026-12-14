@@ -26,7 +26,7 @@ namespace {
 constexpr std::uint64_t kCap = 171'798'691'840;  // § 10.8: this machine's RLIMIT_MEMLOCK
 constexpr std::uint64_t kGiB = 1ULL << 30;
 
-// docs/formats.md § Records: pad(rec(L)) per layer of the IQ2_XS Host Pack.
+// Synthetic 7-class per-layer record sizes, 4 KiB-rounded.
 constexpr std::uint64_t kA = 9'125'888, kB = 9'494'528, kC = 9'863'168, kD = 10'231'808, kE = 10'600'448,
                         kF = 10'969'088, kG = 11'337'728;
 constexpr std::uint64_t kIq2xsLayer[40] = {
@@ -199,7 +199,7 @@ TEST_SUITE("memory") {
         CHECK(total(l) == kCap);
     }
 
-    TEST_CASE("IQ2_XS classes: the region and anonymous()") {
+    TEST_CASE("7-class host sizes: the region and anonymous()") {
         LedgerInputs in = column_a();
         in.slot_bytes = iq2xs_slots();
         in.reserve_floor = 17;
@@ -268,7 +268,7 @@ TEST_SUITE("memory") {
             CHECK(j.at("sweep_tokens") == 2'048);
             CHECK(j.size() == 6);
         }
-        SUBCASE("with the IQ2_XS classes") {
+        SUBCASE("with the 7-class host sizes") {
             LedgerInputs in = column_a();
             in.slot_bytes = iq2xs_slots();
             in.reserve_floor = 17;
@@ -369,7 +369,7 @@ TEST_SUITE("memory") {
     TEST_CASE("prefill_sweep: (sweep_tokens - R) × (76,485 B + the per-row scratch) at A's inputs, both forms") {
         LedgerInputs in = column_a();
         in.sweep_tokens = 32'768;
-        in.sweep_row_scratch = 21'912;  // IQ2_XS
+        in.sweep_row_scratch = 21'912;  // non-zero kernel scratch per row
         MemoryLedger l = split_memory(in, shipped());
         CHECK(by_name(l).at("prefill_sweep") == 3'022'755'840);  // 30,720 × 98,397: § 10.8's 3.02 GB
         CHECK(l.sweep_tokens == 32'768);
@@ -386,7 +386,7 @@ TEST_SUITE("memory") {
 
     TEST_CASE("resolve_sweep: \"auto\" is the chunk while every record fits, 32,768 while some is Offline") {
         const auto iq2xs_scratch = [](int) { return std::uint64_t{0}; };
-        SUBCASE("IQ2_XS at this machine's cap: every record fits") {
+        SUBCASE("7-class sizes at this machine's cap: every record fits") {
             LedgerInputs in = column_a();
             in.slot_bytes = iq2xs_slots();
             in.reserve_floor = 17;
@@ -444,7 +444,7 @@ TEST_SUITE("memory") {
     TEST_CASE("resolve_prompt_cache: \"auto\" takes the slack less 1 GiB, else the fallback from the Host Cache") {
         constexpr std::uint64_t kMiB = 1ULL << 20;
         const auto entry_of = [](const MemoryLedger& l) { return by_name(l).at("prompt_cache_host"); };
-        SUBCASE("case A, IQ2_XS: 14,368 MiB of slack, the region unchanged") {
+        SUBCASE("case A, 7-class sizes: 14,368 MiB of slack, the region unchanged") {
             LedgerInputs in = column_a();
             in.slot_bytes = iq2xs_slots();
             in.reserve_floor = 17;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen4's Engram hashing and stored row layout (docs/MODELS.md § 6.12; HF's Qwen4MoeTextNGramEmbedding):
+// Qwen4's Engram hashing and stored row layout (HF's Qwen4MoeTextNGramEmbedding):
 // raw token ids, heads 0–7 the bigram (t0·m0 ⊕ t1·m1), 8–15 the trigram (⊕ t2·m2), each mod prime + offset;
 // an EOS among a token's predecessors replaces it and every older one by the EOS, the token's own EOS never cuts.
 // Rows are 128 values stored as 4 GGUF Q8_0 blocks (136 B: fp16 scale + 32 int8 per block).

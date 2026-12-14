@@ -132,7 +132,7 @@ bool same_decisions(const Decisions& a, const Decisions& b) {
            a.tail_clear == b.tail_clear;
 }
 
-// Whether a step ticks: it has a decode or score row (docs/architecture.md § 8.2.6).
+// Whether a step ticks: it has a decode or score row (docs/architecture.md § 8.1.4).
 bool ticks(const TraceStep& s) {
     if (s.layers.empty()) {
         return false;

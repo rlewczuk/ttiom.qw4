@@ -129,7 +129,7 @@ public:
         // The gate per (row, stream): d = Σ_2048 key·query / √2048, sigmoid(sign(d) · √max(|d|, 1e-6)). Viewed as
         // [R/32, 4, 32, 2048] (tile row, stream), the streams are dim 1. The sums are the column sums of the
         // transpose: tt-metal's fp32 SFPU row SUM adds a tile's row groups in different trees, so a row's bits would
-        // depend on its row in the tile; the column SUM runs one sequence in every lane (DeepSeek's EngramAdd).
+        // depend on its row in the tile; the column SUM runs one sequence in every lane.
         mul(A_, X_, A_);
         const ttnn::Shape four({R / 32, kStreams, 32, kGroup});
         {

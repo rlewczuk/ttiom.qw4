@@ -149,7 +149,7 @@ Layer make_layer(int S, int seed, std::vector<int> order = {}, const Base& (*bas
     return layer;
 }
 
-// A Qwen-like MoeShape (docs/MODELS.md § 6.11): dims 2,048 / 512, k 8, no clamp.
+// A Qwen-like MoeShape: dims 2,048 / 512, k 8, no clamp.
 constexpr ttiom::moe::MoeShape kQwenLike{
     .layers = 1, .experts = 64, .k = 8, .dim = 2048, .inter = 512, .swiglu_limit = 0.0F};
 
@@ -771,7 +771,7 @@ TEST_SUITE("device") {
 
 TEST_SUITE("device") {
     // Not a bound: the trace bytes and device time of the 32-row scan's slot-sum add ([1, 1, 32, dim] fp32, out += y)
-    // by core grid, at DeepSeek's and Qwen's dim (docs/architecture.md § 5.2, RUNTIME/MOE-TRACE-SIZE). Each grid
+    // by core grid, at 5,120 and Qwen's 2,048 dim (docs/architecture.md § 5.2, RUNTIME/MOE-TRACE-SIZE). Each grid
     // captures 32 adds in one trace and replays it 20 times.
     TEST_CASE("scan slot sum, printed: trace bytes and device time per add by core grid") {
         auto& d = device();
@@ -883,7 +883,7 @@ TEST_SUITE("device") {
 }
 
 TEST_SUITE("device") {
-    // A Qwen-like shape (docs/MODELS.md § 6.11): dims 2,048 / 512, k 8, no clamp, h not FP8-rounded, x bf16 as the
+    // A Qwen-like shape: dims 2,048 / 512, k 8, no clamp, h not FP8-rounded, x bf16 as the
     // recipe gives it. Its own HotExpertFfn over 10 synthetic slots (one layer), released before the device closes.
     TEST_CASE("a Qwen-like shape at 32 rows and at the chunk shape: 8 picks a row, a row without picks is 0") {
         const ttiom::moe::MoeShape& qwen = kQwenLike;
@@ -975,7 +975,7 @@ TEST_SUITE("device") {
     }
 
     // Regression (007-QWEN4-35B/QWEN-STACK/MOE/MINI): the scan buffers' per-slot views and the fp32 copies of gate and
-    // up assumed DeepSeek-sized dims (whole multiples of the DRAM banks in pages, 2 · inter ≤ dim); allocate_scan threw
+    // up assumed large dims (whole multiples of the DRAM banks in pages, 2 · inter ≤ dim); allocate_scan threw
     // at the mini's 64 / 64. 3 and 4 slots (6 and 8 pages), at 32 rows and the chunk shape, against the emulation.
     TEST_CASE("the mini shape (64 / 64, k 2) at 3 and 4 slots, 32 rows and the chunk shape") {
         const ttiom::moe::MoeShape& mini = kMiniShape;
@@ -1111,11 +1111,11 @@ void check_blocks(
 TEST_SUITE("device") {
     // The prefill combine's claim (007-QWEN4-35B/QWEN-PERF/FIXES/PREFILL-MOE-COMBINE): each row's picks are added in
     // ascending slot order from +0, as the 32-row path adds them, however the passes group them. Several passes at
-    // both shapes (DeepSeek's layer 0: 8 slots, ~72 rows a slot; Qwen-like: 16 slots, ~52 rows a slot), rows with k
+    // both shapes (k=6: 8 slots, ~72 rows a slot; Qwen-like: 16 slots, ~52 rows a slot), rows with k
     // down to k − 3 picks, so every rank plane is used; then skewed Qwen-like routings with every piece size class
     // (devexp::prefill_passes), with and without every row at k picks (the combine buffer's zero fill skipped).
     TEST_CASE("prefill: a 128-row call equals the 32-row path block by block, bit for bit") {
-        SUBCASE("mini DeepSeek shape, k 6") {
+        SUBCASE("mini shape, k 6") {
             const Layer& layer = model().layers[0];
             check_blocks(
                 *model().ffn, 0, layer, synthetic_x(0, kMaxRows), uneven_picks(layer, kMaxRows, 6, 6000 + kDim), kDim);

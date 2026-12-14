@@ -99,10 +99,10 @@ const std::vector<KeyDef>& engine_keys() {
         {"prefill.stream_slots", Kind::budget, "auto", 2},
         {"prefill.sweep_tokens", Kind::budget, "auto", 32},
         // QSA's K/V dtype and the Prompt Cache format (models::qwen4::kv_format); the default from QUANT-FORMATS (KV
-        // stays BFP8_b), docs/MODELS.md § 6.9.
+        // stays BFP8_b).
         {"qwen4.kv_format", Kind::enumeration, "bfp8_b", 0, 0, {"bfp8_b", "bf16"}},
         // The stage parts run in fp32 (models::qwen4::fp32); the default is 007-QWEN4-35B/CEILING/findings.md § Ceiling
-        // precision, docs/MODELS.md § 6.9.
+        // precision.
         {"qwen4.fp32", Kind::subset, "hc,qsa,indexer,router", 0, 0, {"hc", "qsa", "indexer", "router"}},
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
@@ -810,7 +810,7 @@ std::optional<std::string> sweep_error(
     if (n > context) {
         return std::format("{} is above context_length {}", n, context);
     }
-    // Every chunk there has the shared size (docs/architecture.md § 8.2.5), so a sweep's store would serve no call.
+    // Every chunk there has the shared size (docs/architecture.md § 8.1.3), so a sweep's store would serve no call.
     if (n > chunk && reproducible && sessions > 1) {
         return std::format("{}: no Prefill Sweep runs in Reproducible Mode at sessions > 1", n);
     }

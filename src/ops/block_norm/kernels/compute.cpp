@@ -54,7 +54,7 @@ using sfpi::vFloat;
 // in different trees (its merged butterfly), so a row's last bits would depend on where it sits in the tile. A
 // dst_reg row loads 4 Dest rows' even (or odd) columns of one face, one Dest row per 8 lanes: the 4 loads of a 4-row
 // group give each lane the 4 values of its columns 2c, 2c + 1, 16 + 2c, 17 + 2c, added in pairs, then an 8-lane
-// butterfly. The other columns keep partial sums, finite and unread. Twin: src/ops/hc_mixes/kernels/compute.cpp.
+// butterfly. The other columns keep partial sums, finite and unread.
 // Unrolled: dst_reg's row is an immediate of the load.
 inline void row_sum() {
 #pragma GCC unroll 2

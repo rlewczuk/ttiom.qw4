@@ -42,7 +42,7 @@ std::int32_t sample_logits(
     std::span<const std::uint64_t> allowed = {},
     const Penalties& penalties = {});
 
-// What LayerStack::sample(span) reads back for a list of rows (docs/architecture.md § 3.6): at most one span of ids and
+// What LayerStack::sample(span) reads back for a list of rows (docs/architecture.md § 3.4): at most one span of ids and
 // one span of logits rows, each [min, max] of its entries' rows. Rows are the step's; the head's device row of
 // logits_rm is row - device_offset (0 at R = 32; rows - 1 after a chunk, whose head row is device row 0).
 struct SampleReads {

@@ -1160,7 +1160,7 @@ TEST_SUITE("sweep") {
             CHECK(r2.upload_ms == doctest::Approx(4.0));
         }
         {
-            // IQ2_XS: both read: 0 at 14-16, uploads 16-20; 3 at 16-18, uploads 20-24. Ticks 3 and 4 again.
+            // 7-class: both read: 0 at 14-16, uploads 16-20; 3 at 16-18, uploads 20-24. Ticks 3 and 4 again.
             const auto [m, seen] = run(false, hand_reader());
             CHECK(m.ssd_bytes[static_cast<std::size_t>(sw::ByteClass::promotion)] == 2 * 4096);
             const auto [t1, r1] = at(seen, 1);
@@ -1681,9 +1681,9 @@ TEST_SUITE("sweep") {
         CHECK(b.tier_picks == std::array<std::uint64_t, 4>{});
     }
 
-    TEST_CASE("three tiers: the lossless gate-mass share, IQ2_XS and MXFP4, emulated and recorded") {
+    TEST_CASE("three tiers: the lossless gate-mass share, 7-class and MXFP4, emulated and recorded") {
         // Two layers, one decode row each step, recorded tiers: layer 0 device 0.6 + host 0.4, layer 1 offline 0.3 +
-        // device 0.7; a prefill step with other weights does not count. IQ2_XS: (0.6 + 0.7) / 2 = 0.65.
+        // device 0.7; a prefill step with other weights does not count. 7-class: (0.6 + 0.7) / 2 = 0.65.
         const UsageProfile profile = small_profile("gate", 2, 8);
         const std::vector<HandStep> steps = {
             {Phase::prefill,

@@ -86,7 +86,7 @@ def test_only_processes_in_the_clone_count(harness, tmp_path):
 
 
 def test_omp_config_compacts_without_speculative_summaries():
-    harness = agent_task.make_harness("omp", "local", "http://127.0.0.1:1/v1", "deepseek-v4.1-flash")
+    harness = agent_task.make_harness("omp", "local", "http://127.0.0.1:1/v1", "qwen4-35b-a3b")
     config = harness.home_files[".omp/agent/config.yml"]
     assert config.count("\ncompaction:\n") == 1
     assert "\ncompaction:\n  asyncEnabled: false\n" in config
@@ -94,7 +94,7 @@ def test_omp_config_compacts_without_speculative_summaries():
 
 
 def test_opencode_config_compacts_without_background_summaries():
-    harness = agent_task.make_harness("opencode", "local", "http://127.0.0.1:1/v1", "deepseek-v4.1-flash")
+    harness = agent_task.make_harness("opencode", "local", "http://127.0.0.1:1/v1", "qwen4-35b-a3b")
     config = json.loads(harness.home_files[".config/opencode/opencode.json"])
     assert config["compaction"] == {"background": False}
     assert any("compaction.background: false" in s for s in harness.settings)
@@ -211,12 +211,12 @@ def test_long_prefill_fails_on_a_short_prompt_or_a_retry(tmp_path):
             (".cswtmp", "ttiom", "SERVER-ACCEPTANCE-CHECKOUT-NAME", "ttiom.qw4"),
             "SERVER-ACCEPTANCE-CHECKOUT-NAME--ttiom.qw4",
         ),
-        ((".cswtmp", "ttiom", "007-QWEN4-35B", "SUB", "ttiom.ds41"), "007-QWEN4-35B--SUB--ttiom.ds41"),
+        ((".cswtmp", "ttiom", "007-QWEN4-35B", "SUB", "ttiom.qw4"), "007-QWEN4-35B--SUB--ttiom.qw4"),
         (
             (".cswd", "work", "SERVER-ACCEPTANCE-CHECKOUT-NAME", "ttiom.qw4"),
             "SERVER-ACCEPTANCE-CHECKOUT-NAME--ttiom.qw4",
         ),
-        ((".cswd", "work", "007-QWEN4-35B", "SUB", "ttiom.ds41"), "007-QWEN4-35B--SUB--ttiom.ds41"),
+        ((".cswd", "work", "007-QWEN4-35B", "SUB", "ttiom.qw4"), "007-QWEN4-35B--SUB--ttiom.qw4"),
         (("src", "ttiom.qw4"), "ttiom.qw4"),
     ],
 )

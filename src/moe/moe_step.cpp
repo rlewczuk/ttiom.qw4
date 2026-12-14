@@ -32,7 +32,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr int kMaxPasses = 8;
-constexpr int kSessions = 32;  // docs/architecture.md § 8.2: Session indices 0..31
+constexpr int kSessions = 32;  // docs/architecture.md § 8.1: Session indices 0..31
 // A wave read the Host Cache or the Reader refused: settled as failed, no byte read.
 constexpr reader::ReadResult kRefusedRead{
     .ticket = 0, .status = reader::ReadResult::Status::failed, .bytes = 0, .queue_ms = 0.0, .read_ms = 0.0};
@@ -528,7 +528,7 @@ struct MoeStep::Impl {
     }
 
     // Checks the Step's per-row fields, then resolves its rows, applies the implicit resets (a Session whose first
-    // row is at position 0, docs/architecture.md § 8.2.2) and gives each reset Session the next request number, in
+    // row is at position 0, docs/architecture.md § 8.1.2) and gives each reset Session the next request number, in
     // row order.
     void resolve_rows(const dense::Step& s) {
         const std::size_t rows = s.tokens.size();
@@ -1791,7 +1791,7 @@ struct MoeStep::Impl {
         host->set_heat(heat);
     }
 
-    // docs/architecture.md § 8.2.6: prompt rows wait for their Session's end_prompt(); a step with decode or score
+    // docs/architecture.md § 8.1.4: prompt rows wait for their Session's end_prompt(); a step with decode or score
     // rows ticks once over them, as decode if any is a decode row, for the first of them's request.
     void end(const dense::Step& s) {
         close_layer();

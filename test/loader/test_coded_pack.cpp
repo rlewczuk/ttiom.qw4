@@ -184,7 +184,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("coded: variants throw LoadError naming the file and the item") {
-        // DeepSeek's mini Device Pack's 10 version 1 and 4 version 2 cases, and the Qwen Pack's one.
+        // The synthetic mini Device Pack's 10 version 1 and 4 version 2 cases, and the Qwen Pack's one.
         REQUIRE(coded_record()["variants"].size() == 14);
         REQUIRE(record()["qwen4_coded"]["variants"].size() == 1);
         for (const json* variants : {&coded_record()["variants"], &record()["qwen4_coded"]["variants"]}) {

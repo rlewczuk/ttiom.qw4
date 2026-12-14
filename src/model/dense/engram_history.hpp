@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's Engram conv history (docs/MODELS.md § 6.12 item 3): per set the last 9 normed rows n (norm_conv's output, as
+// Qwen's Engram conv history: per set the last 9 normed rows n (norm_conv's output, as
 // HF caches it) of the Engram layer, the conv's taps before the step's rows. The engram part of Qwen's SessionState.
 
 #pragma once

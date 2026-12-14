@@ -144,7 +144,7 @@ TEST_CASE("compile: refusal 6, a special text not in the vocabulary, or an end t
         {"a plain token's bytes", "root ::= <\"Done\">", "<"},
         {"unused rule", "root ::= \"a\"\nx ::= <\"</thinK>\">", "<\""},
     });
-    CHECK(refusal("root ::= <\"<｜User｜>\"> <\"\\uFF5CDSML\\uFF5C\">") == std::string::npos);  // escapes apply
+    CHECK(refusal("root ::= <\"<｜User｜>\"> <\"\\uFF5CCALL\\uFF5C\">") == std::string::npos);  // escapes apply
 }
 
 TEST_CASE("compile: refusal 6 for every end token of a set, with its message") {

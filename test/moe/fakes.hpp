@@ -40,7 +40,7 @@ inline constexpr int kChunk = 64;
 inline constexpr int kLayers = 40;
 inline constexpr int kK = 6;
 inline constexpr std::size_t kDim = 5120;
-// The fake Backend's MoeShape: its dims() layers and experts, k, and DeepSeek's dims.
+// The fake Backend's MoeShape: its dims() layers, experts, and k.
 inline constexpr ttiom::moe::MoeShape kShape{
     .layers = kLayers, .experts = 384, .k = kK, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F};
 inline constexpr std::uint64_t kScanPerSlot = 1000;  // the fake scan_bytes per slot
@@ -262,7 +262,7 @@ float pick_weight(int j);
 // The fake Cold FFN's y value of a row: Σ weight × (expert + 1) over the row's Cold picks.
 float cold_value(const std::vector<std::pair<int, float>>& picks);
 
-// One row of a step with per-row fields (docs/architecture.md § 8.2.4).
+// One row of a step with per-row fields (docs/architecture.md § 8.1.2).
 struct Row {
     std::int32_t session;
     std::int64_t pos;

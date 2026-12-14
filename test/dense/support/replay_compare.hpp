@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// TRACE's replay = eager check, Model-free: what a Model reads after a step comes from its ReplayProbe (DeepSeek's
-// wrappers are test/models/deepseek/support/replay_check.hpp).
+// TRACE's replay = eager check, Model-free: what a model reads after a step comes from its ReplayProbe.
 
 #pragma once
 

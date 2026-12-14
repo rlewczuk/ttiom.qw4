@@ -70,7 +70,7 @@ UsageProfile perf_profile() {
     return UsageProfile::load({.shipped = path, .learned = path.string() + ".learned", .shipped_only = true});
 }
 
-// docs/architecture.md § 5.1's example budget (strata_oracle.py's CACHE_5_1), with the IQ2_XS Host Pack's seven
+// docs/architecture.md § 5.1's example budget (strata_oracle.py's CACHE_5_1), with the 7-class sizes' seven
 // classes at half its records' bytes.
 Budgets perf_budgets(const UsageProfile& profile) {
     Budgets budgets = one_card(15'163'661'312, std::vector<std::uint64_t>(40, 18'800'640));

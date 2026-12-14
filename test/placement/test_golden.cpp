@@ -423,7 +423,7 @@ TEST_SUITE("golden") {
     }
 
     TEST_CASE("every strata scenario replays the same under a capped seven-class Host budget") {
-        // The IQ2_XS Host Pack's classes at about half its records' bytes: Offline Experts exist, the Expert Cache's
+        // The 7-class sizes at about half their records' bytes: Offline Experts exist, the Expert Cache's
         // decisions must not change (Promotion ids stay below kFirstPrefetchId).
         const std::vector<std::uint64_t> slots = ttiom::test::placement::iq2xs_slots();
         const std::uint64_t half = std::accumulate(slots.begin(), slots.end(), std::uint64_t{0}) / 2;

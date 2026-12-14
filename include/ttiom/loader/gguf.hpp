@@ -42,7 +42,7 @@ struct TypeTraits {
 
 // Throw std::invalid_argument for a value outside Type.
 TypeTraits traits(Type type);
-std::string_view type_name(Type type);  // ggml's spelling, e.g. "IQ2_XS"
+std::string_view type_name(Type type);  // ggml's spelling, e.g. "Q8_0"
 
 struct TensorInfo {
     std::string name;

@@ -1,6 +1,6 @@
 # The ttiom server
 
-`build/ttiom-server` serves one Model, DeepSeek-V4.1-Flash (`deepseek-v4.1-flash`) or Qwen4-35B-A3B (`qwen4-35b-a3b`), whichever its engine's Model Directory holds, to agent harnesses over HTTP/1.1 and HTTPS, through the OpenAI Chat Completions, Models and Responses APIs (Responses in the OpenAI and the Open Responses dialect). It is one of two processes (`docs/adr/003-server.md`): the server starts `build/ttiom` as a supervised child and drives it over the engine's JSONL protocol 6 (`docs/ENGINE-JSONL.md`); it never links the engine. The server renders each chat into a `parts` prompt, queues Requests, runs at most the engine's `sessions` of them at once, parses the engine's tokens back into reasoning, content and tool calls, and restarts the engine when it fails. The engine's own command line, keys and lifecycle are in `docs/engine.md`.
+`build/ttiom-server` serves Qwen4-35B-A3B (`qwen4-35b-a3b`) to agent harnesses over HTTP/1.1 and HTTPS, through the OpenAI Chat Completions, Models and Responses APIs (Responses in the OpenAI and the Open Responses dialect). It is one of two processes (`docs/adr/003-server.md`): the server starts `build/ttiom` as a supervised child and drives it over the engine's JSONL protocol 6 (`docs/ENGINE-JSONL.md`); it never links the engine. The server renders each chat into a `parts` prompt, queues Requests, runs at most the engine's `sessions` of them at once, parses the engine's tokens back into reasoning, content and tool calls, and restarts the engine when it fails. The engine's own command line, keys and lifecycle are in `docs/engine.md`.
 
 The code: `app/server_main.cpp` (command line, exit codes), `src/server/` (`ttiom_server`: HTTP and TLS, config and log, supervisor, scheduler, the API-neutral generation core, the Chat Completions, Responses and Models endpoints), `src/protocol/` (`ttiom_protocol`, the protocol's types, shared with the engine), `src/chat/` (`ttiom_chat`: the chat template and the output parser). Tests: `test/server/`.
 
@@ -46,7 +46,7 @@ The engine runs on the card under `scripts/device-run` (AGENTS.md § Build and t
 - `engine.command`: the engine under device-run, for up to a week (`--timeout 604800`); `--ram`: the engine locks more than 16 GB of RAM (as `ttiom.client.build_command` does).
 - `engine.reset_command` empty: device-run holds the lock and resets the device itself after a failed job; the server takes no lock.
 - `engine.stop_timeout_s` 360: covers device-run's kill grace (`TTIOM_KILL_GRACE`, 30 s) plus its reset (up to 300 s). The server sends SIGTERM to the wrapper's process group, and SIGKILL only after this timeout (§ Health and supervision); a SIGKILL of device-run would skip its reset.
-- The Model Directory, which picks the Model: `TTIOM_MODEL_DIR` (DeepSeek's here), which device-run exports from `.cswd/machine.env`, or an `engine.set` entry `model_dir=DIR`; for Qwen, `"set": ["model_dir=/v/data1/models/qwen4-35b-a3b/", "memory.cap_mib=131072"]` (`TTIOM_QWEN4_MODEL_DIR`; the cap keeps the engine within the machine's job slice). The served name, which clients give as `model`, is the Model's (`/v1/models`); the client configs of § Clients have an entry for each. Other engine keys go the same way (`"set": ["sessions=2"]`, `docs/engine.md` § Configuration keys).
+- The Model Directory: `TTIOM_MODEL_DIR` (or `TTIOM_QWEN4_MODEL_DIR`), which device-run exports from `.cswd/machine.env`, or an `engine.set` entry `"set": ["model_dir=/v/data1/models/qwen4-35b-a3b/", "memory.cap_mib=131072"]` (the cap keeps the engine within the machine's job slice). The served name, which clients give as `model`, is `qwen4-35b-a3b` (`/v1/models`). Other engine keys go the same way (`"set": ["sessions=2"]`, `docs/engine.md` § Configuration keys).
 
 The full start command:
 
@@ -89,17 +89,17 @@ Every key, from `--print-config`. Seconds are numbers (fractions allowed). A lis
 |:--|:--|:--|
 | `auth.keys` | list of non-empty strings, `[]` | bearer API keys (§ TLS and API keys); with none here and none in `auth.keys_file`, auth is off. The `config` line shows each as `[redacted]` |
 | `auth.keys_file` | path, `""` | a file of more keys, read once at startup (§ TLS and API keys) |
-| `constraints.response_format` | bool, true | the JSON constraint: a `json_object`/`json_schema` Request's content is constrained to the JSON value (§ Generation). False: best effort; DeepSeek's prompt gets the JSON-only instruction, Qwen's nothing |
-| `constraints.tool_calls` | bool, true | the tool-call constraint: with tools declared, the calls block (DeepSeek's DSML, Qwen's `<tool_call>` blocks) is constrained to them (§ Generation). False: forced calls in chat mode with the calls opening; `tool_choice` `none` by an instruction on DeepSeek, unenforced on Qwen |
+| `constraints.response_format` | bool, true | the JSON constraint: a `json_object`/`json_schema` Request's content is constrained to the JSON value (§ Generation). False: best effort |
+| `constraints.tool_calls` | bool, true | the tool-call constraint: with tools declared, the calls block (`<tool_call>` blocks) is constrained to them (§ Generation). False: forced calls in chat mode with the calls opening; `tool_choice` `none` is unenforced |
 | `defaults.effort` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`; `high` | the effort of a thinking-mode Request that names none (§ Generation) |
 | `defaults.max_tokens.chat` | int ≥ 1, 8192 | `max_tokens` of a chat-mode Request that gives none |
 | `defaults.max_tokens.max` | int ≥ 1, 131072 | the same, thinking mode at effort `max` or `ultra` |
 | `defaults.max_tokens.thinking` | int ≥ 1, 65536 | the same, thinking mode at the other efforts |
-| `defaults.temperature` | number 0–2, unset: the format's chat default (DeepSeek's 1.0, Qwen's 0.7) | `temperature` when the client gives none (in thinking mode with `sampling.thinking_overrides`, `sampling.thinking.temperature` instead) |
-| `defaults.presence_penalty.chat` | number −2–2, unset: the format's chat default (DeepSeek's 0, Qwen's 1.5) | `presence_penalty` of a chat-mode Request that gives none |
-| `defaults.presence_penalty.thinking` | number −2–2, unset: the format's thinking default (DeepSeek's 0, Qwen's 0) | the same, thinking mode |
+| `defaults.temperature` | number 0–2, unset: the format's chat default (0.7) | `temperature` when the client gives none (in thinking mode with `sampling.thinking_overrides`, `sampling.thinking.temperature` instead) |
+| `defaults.presence_penalty.chat` | number −2–2, unset: the format's chat default (1.5) | `presence_penalty` of a chat-mode Request that gives none |
+| `defaults.presence_penalty.thinking` | number −2–2, unset: the format's thinking default (0) | the same, thinking mode |
 | `defaults.thinking` | bool, true | thinking mode for a Request that asks for neither mode nor effort |
-| `defaults.top_p` | number in (0, 1], unset: the format's chat default (DeepSeek's 1.0, Qwen's 0.8) | `top_p` when the client gives none |
+| `defaults.top_p` | number in (0, 1], unset: the format's chat default (0.8) | `top_p` when the client gives none |
 | `engine.command` | list, non-empty; `ttiom` beside `ttiom-server` | the engine's argv. A bare name is looked up in `PATH`, a relative path is relative to the server's working directory. `--print-config` shows the absolute path of the default |
 | `engine.config` | path, `""` | when set, `--config FILE` is appended to the engine's argv |
 | `engine.reset_command` | list, `[]` | run after an engine end by a non-zero exit, a signal or a kill, before the restart; stdin `/dev/null`, output to the server's stderr; killed after 300 s. A failure is a `warning` `reset_failed`, and the restart goes on. Empty: no reset |
@@ -119,15 +119,15 @@ Every key, from `--print-config`. Seconds are numbers (fractions allowed). A lis
 | `log.level` | `warning`, `info`, `debug`; `info` | which server lines are written (§ Logs) |
 | `log.traffic` | `off`, `http`, `all`; `off` | `http`: request and response bodies and SSE data; `all` adds every engine protocol line (§ Logs) |
 | `model.aliases` | list of non-empty strings, `[]` | more model names the server answers to; distinct, none equal to `model.id` (one equal to the engine's `ready.model` is listed once) |
-| `model.id` | string, `""` | the model name; `""`: the engine's `ready.model`, the served name of the Model its Model Directory holds (`deepseek-v4.1-flash`, `qwen4-35b-a3b`; `docs/MODELS.md` § 6.1). Any name not this or an alias is 404 `model_not_found`. While unset, an engine whose `ready` has no `model` fails its start as a protocol mismatch (`engine_protocol_mismatch`); while set, as an unknown Model (`engine_unknown_model`, § Health and supervision) |
+| `model.id` | string, `""` | the model name; `""`: the engine's `ready.model`, the served name `qwen4-35b-a3b`. Any name not this or an alias is 404 `model_not_found`. While unset, an engine whose `ready` has no `model` fails its start as a protocol mismatch (`engine_protocol_mismatch`); while set, as an unknown Model (`engine_unknown_model`, § Health and supervision) |
 | `nonstream.keepalive_s` | seconds > 0, 60 | non-streaming: the headers after this long without a result, then one whitespace byte each such interval (§ Scheduling and timing) |
 | `prompt_cache.api` | bool, true | the `/v1/ttiom/cache` endpoints (§ Prompt cache API); false: unknown paths. The `ttiom:cache` field and the dry run work either way |
 | `queue.max` | int 0–100000, 64 | the Requests that may wait (not yet sent to the engine); one more gets 429. 0 refuses every Request |
 | `queue.timeout_s` | seconds ≥ 0, 0 (off) | a Request still waiting this long after its arrival gets 503 `server_is_overloaded` |
 | `responses.compress_reasoning` | bool, false | `encrypted_content` of reasoning items is written as tag 1 (zlib) instead of tag 0 (§ Generation) |
 | `responses.dialect` | `openai`, `openresponses`; `openai` | the reasoning event names of `/v1/responses` streams (§ Endpoints) |
-| `sampling.thinking.min_top_p` | number in (0, 1], unset: the format's thinking default (DeepSeek's 0.95, Qwen's 0.95) | in thinking mode with `sampling.thinking_overrides`, the floor of `top_p` |
-| `sampling.thinking.temperature` | number 0–2, unset: the format's thinking default (DeepSeek's 1.0, Qwen's 1.0) | in thinking mode with `sampling.thinking_overrides`, the `temperature` sent, whatever the client gives |
+| `sampling.thinking.min_top_p` | number in (0, 1], unset: the format's thinking default (0.95) | in thinking mode with `sampling.thinking_overrides`, the floor of `top_p` |
+| `sampling.thinking.temperature` | number 0–2, unset: the format's thinking default (1.0) | in thinking mode with `sampling.thinking_overrides`, the `temperature` sent, whatever the client gives |
 | `sampling.thinking_overrides` | bool, true | in thinking mode, the client's `temperature` is replaced by `sampling.thinking.temperature` and `top_p` is raised to at least `sampling.thinking.min_top_p` (the served Model's recommended thinking sampling) |
 | `server.shutdown_grace_s` | seconds ≥ 0, 30 | how long running Requests may finish after the first SIGTERM or SIGINT |
 | `stream.keepalive_s` | seconds > 0, 15 | streaming: the headers after this long without the count, and a keep-alive each such interval until the first output |
@@ -159,9 +159,9 @@ Request fields are marked **honoured** (used as the API defines it), **mapped** 
 | Field | Class | Note |
 |:--|:--|:--|
 | `model` | honoured | required; the served name or an alias, else 404 `model_not_found`; a Request before the first `ready` with `model.id` unset waits and is checked once the name is known (404 then, in-stream if its headers went) |
-| `messages` | mapped | roles `system`, `developer` (as `system`), `user`, `assistant` (`content`, `tool_calls`, `reasoning_content` or `reasoning`, `prefix`), `tool` (`tool_call_id`); `content` a string or `text` parts (and `refusal` parts in assistant content), joined; non-empty. `prefix: true` on the final assistant message continues it as an open prefix (DeepSeek's prefix completion); without it a trailing assistant message is a closed turn and a new one is generated; elsewhere `prefix` has no effect |
+| `messages` | mapped | roles `system`, `developer` (as `system`), `user`, `assistant` (`content`, `tool_calls`, `reasoning_content` or `reasoning`, `prefix`), `tool` (`tool_call_id`); `content` a string or `text` parts (and `refusal` parts in assistant content), joined; non-empty. `prefix: true` on the final assistant message continues it as an open prefix; without it a trailing assistant message is a closed turn and a new one is generated; elsewhere `prefix` has no effect |
 | `messages[].content` parts `image_url`, `input_audio`, `file` | rejected | 400 `unsupported_value` |
-| `tools` | mapped | `function` tools; a `custom` tool becomes a function with one string parameter `input` (the description only on the function), except `apply_patch`, which on DeepSeek gets deepseek-recipe's fixed definition (Qwen keeps the client's); other types are dropped (debug `tool_dropped`) |
+| `tools` | mapped | `function` tools; a `custom` tool becomes a function with one string parameter `input` (the description only on the function); other types are dropped (debug `tool_dropped`) |
 | `tool_choice` | mapped | `auto`, `none`, `required`, `{type: function|custom, …: {name}}`, `{type: allowed_tools, allowed_tools: {mode, tools}}`; another object type: 400 `unsupported_tool` |
 | `parallel_tool_calls` | mapped | default true |
 | `reasoning_effort` | mapped | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
@@ -186,7 +186,7 @@ Request fields are marked **honoured** (used as the API defines it), **mapped** 
 
 - `content` is `null` when the answer is only tool calls; `reasoning_content` is present in thinking mode only; `tool_calls` lists the complete calls (`{id: "call_…", type: "function", function: {name, arguments}}`, or `{id, type: "custom", custom: {name, input}}`); a call cut off by `length` is left out.
 - `finish_reason`: `stop`, `length`, or `tool_calls` when a call completed.
-- `usage`: `prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_cache_hit_tokens` (C, the prompt tokens the engine took from its Prompt Cache: its `final.cached_tokens`), `prompt_cache_miss_tokens` (`prompt_tokens` − C), `prompt_tokens_details.cached_tokens` (C), `completion_tokens_details.reasoning_tokens` (the tokens before `</think>`). `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` are DeepSeek's names, which omp reads.
+- `usage`: `prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_cache_hit_tokens` (C, the prompt tokens the engine took from its Prompt Cache: its `final.cached_tokens`), `prompt_cache_miss_tokens` (`prompt_tokens` − C), `prompt_tokens_details.cached_tokens` (C), `completion_tokens_details.reasoning_tokens` (the tokens before `</think>`). `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` are retained wire-compatibility field names read by OpenAI-compatible clients such as omp.
 
 **Output, streaming** (`text/event-stream`, `data:` lines):
 
@@ -228,7 +228,7 @@ Request fields are marked **honoured** (used as the API defines it), **mapped** 
 
 **Output, non-streaming:** the full response object, every key present: `id` (`resp_…`), `object: "response"`, `created_at`, `completed_at`, `status` (`completed`, `incomplete`), `incomplete_details` (`{"reason": "max_output_tokens"}` on the token limit, which is not an error), `model`, `previous_response_id: null`, `instructions`, `output`, `error`, the echoed `tools`, `tool_choice`, `truncation`, `parallel_tool_calls`, `text`, `top_p`, `presence_penalty`, `frequency_penalty`, `top_logprobs`, `temperature`, `reasoning`, `max_output_tokens`, `max_tool_calls`, `metadata`, `safety_identifier`, `prompt_cache_key`, then `store: false`, `background: false`, `service_tier: "default"`, and `usage` (`input_tokens`, `output_tokens`, `total_tokens`, `input_tokens_details.cached_tokens` (C, as in Chat Completions; also in `response.completed`, `response.incomplete` and the compact endpoint's `usage`), `output_tokens_details.reasoning_tokens`).
 
-Output items, each with `id`, `type` and `status`: `reasoning` (`rs_…`, `summary: []`, `content: [{type: "reasoning_text", text}]`, `encrypted_content` with the include), `message` (`msg_…`, `role: "assistant"`, `content: [{type: "output_text", text, annotations: [], logprobs: []}]`), `function_call` (`fc_…`, `call_id`, `name`, `arguments`), `custom_tool_call` (`ctc_…`, `call_id`, `name`, `input`). In thinking mode a turn whose reasoning is empty still gets its `reasoning` item first, with `content: []` (and `encrypted_content` of the empty text with the include), so a client that sends it back renders the turn as generated (`<think></think>…`) instead of inserting its own placeholder reasoning. The item cut off by the token limit is last, with status `incomplete`. A call the parser ends incomplete (malformed DSML or a malformed `<tool_call>` block, or the token limit inside a calls block) keeps its `arguments` (or `input`) so far with status `incomplete`, in `response.output_item.done` too, and its raw text follows as a `message`; the response's `status` still follows the finish.
+Output items, each with `id`, `type` and `status`: `reasoning` (`rs_…`, `summary: []`, `content: [{type: "reasoning_text", text}]`, `encrypted_content` with the include), `message` (`msg_…`, `role: "assistant"`, `content: [{type: "output_text", text, annotations: [], logprobs: []}]`), `function_call` (`fc_…`, `call_id`, `name`, `arguments`), `custom_tool_call` (`ctc_…`, `call_id`, `name`, `input`). In thinking mode a turn whose reasoning is empty still gets its `reasoning` item first, with `content: []` (and `encrypted_content` of the empty text with the include), so a client that sends it back renders the turn as generated (`<think></think>…`) instead of inserting its own placeholder reasoning. The item cut off by the token limit is last, with status `incomplete`. A call the parser ends incomplete (a malformed `<tool_call>` block, or the token limit inside a calls block) keeps its `arguments` (or `input`) so far with status `incomplete`, in `response.output_item.done` too, and its raw text follows as a `message`; the response's `status` still follows the finish.
 
 **Output, streaming** (`event:` = `type`, monotonic `sequence_number`, no `[DONE]`):
 
@@ -292,45 +292,43 @@ A harness (an agent that knows where its Conversations fork and end) can manage 
 
 ## Generation
 
-The rules both APIs share (`src/server/generation.cpp`).
+The rules both APIs share (`src/server/generation.cpp`, using `ttiom_chat` in `src/chat/`).
 
-- **Mode and effort.** `thinking.type` (Chat Completions) sets the mode; else `reasoning_effort` / `reasoning.effort` (`none` is chat mode, any other value thinking); else `defaults.thinking`. Effort in thinking mode: the given effort (other than `none`), else `defaults.effort`. Each Model's chat format renders the effort its own way (`docs/MODELS.md` § 6.8); DeepSeek's effort lines (`research/deepseek-api.md`): `minimal`, `low` → 50; `medium`, `high`, `xhigh` → 75; `max`, `ultra` → 100. Qwen's line `Reasoning effort is set to E.` (its own levels, one step up from the server's): chat mode, `minimal` → `off`; `low` → `low`; `medium` → `high`; `high`, `xhigh`, `max`, `ultra` → `xhigh`; so the default `defaults.effort` `high` is Qwen's `xhigh`, and Qwen's own default `high` is the server's `medium`.
-- **Output Constraints.** Each Request's output is constrained by a grammar sent with its `generate` (`docs/ENGINE-JSONL.md` § Grammars), built from what the Request allows (the chat format's `output_grammar`): free reasoning up to `</think>` in thinking mode, the content (free text, or the JSON value of `response_format`), and a calls block of the declared tools with their typed arguments (DeepSeek's DSML block, Qwen's `<tool_call>` blocks). With tools declared (after the `allowed_tools` filter) and `constraints.tool_calls`, the calls block is constrained: optional for `auto`, required for `required` and named (the named tool's invoke first and the only one), none for `none`; invoke names are the tools the output parser accepts. With `response_format` `json_object`/`json_schema` and `constraints.response_format`, the content is the JSON value, when no unconstrained call can occur (no tools, `tool_choice` `none`, or the calls constrained too). A chat ending with an open assistant prefix, or a Request with neither, sends no grammar. A constrained JSON number (in the content and in DeepSeek's `string="false"` and Qwen's non-string parameters) has at most 19 integer digits and a 1–2 digit exponent, so that every one parses (a longer one would overflow a double); likewise a constrained JSON string's `\u` escapes are code points or surrogate pairs, never a lone surrogate.
-- **Forced tool calls**: `tool_choice` `required`, a named tool, or `allowed_tools` with mode `required`. Under the tool-call constraint they keep the requested mode (thinking, its effort and its `max_tokens` default), and the grammar forces the calls after `</think>`. Without it (`constraints.tool_calls` false, or an open prefix) they run in chat mode (debug `forced_chat_mode`), and the prompt ends with the calls opening: DeepSeek's DSML opening (and the named tool's invoke), Qwen's `<tool_call>` and a newline (and `<function=NAME>` and a newline for a named tool).
+- **Mode and effort.** `thinking.type` (Chat Completions) sets the mode; else `reasoning_effort` / `reasoning.effort` (`none` is chat mode, any other value thinking); else `defaults.thinking`. Effort in thinking mode: the given effort (other than `none`), else `defaults.effort`. Qwen's format (`src/chat/template.cpp`) renders `Reasoning effort is set to E.` (`minimal` → `off`; `low` → `low`; `medium` → `high`; `high`, `xhigh`, `max`, `ultra` → `xhigh`; so the default `defaults.effort` `high` is Qwen's `xhigh`).
+- **Output Constraints.** Each Request's output is constrained by a grammar sent with its `generate` (`docs/ENGINE-JSONL.md` § Grammars), built from what the Request allows (`src/chat/output_grammar.cpp`): free reasoning up to `</think>` in thinking mode, the content (free text, or the JSON value of `response_format`), and a calls block of the declared tools with their typed arguments (`<tool_call>` blocks). With tools declared (after the `allowed_tools` filter) and `constraints.tool_calls`, the calls block is constrained: optional for `auto`, required for `required` and named (the named tool's invoke first and the only one), none for `none`; invoke names are the tools the output parser accepts. With `response_format` `json_object`/`json_schema` and `constraints.response_format`, the content is the JSON value, when no unconstrained call can occur (no tools, `tool_choice` `none`, or the calls constrained too). A chat ending with an open assistant prefix, or a Request with neither, sends no grammar. A constrained JSON number (in the content and in non-string tool parameters) has at most 19 integer digits and a 1–2 digit exponent, so that every one parses (a longer one would overflow a double); likewise a constrained JSON string's `\u` escapes are code points or surrogate pairs, never a lone surrogate.
+- **Forced tool calls**: `tool_choice` `required`, a named tool, or `allowed_tools` with mode `required`. Under the tool-call constraint they keep the requested mode (thinking, its effort and its `max_tokens` default), and the grammar forces the calls after `</think>`. Without it (`constraints.tool_calls` false, or an open prefix) they run in chat mode (debug `forced_chat_mode`), and the prompt ends with the calls opening (`<tool_call>` and a newline, plus `<function=NAME>` and a newline for a named tool).
 - **Grammar fallback.** An engine that refuses a grammar (`final` error `unsupported_grammar`, before admission) gets the same prompt again without it, best effort; so does a `generate` line over `input.max_line_bytes` only because of its grammar (`warning` `grammar_fallback`). The client never sees the refusal.
-- **Sampling.** The client's `temperature` and `top_p`, else `defaults.*`. A sampling key the config leaves unset (`defaults.temperature`, `defaults.top_p`, `sampling.thinking.temperature`, `sampling.thinking.min_top_p`, `defaults.presence_penalty.*`) takes the served Model's chat-format default for its mode; one set by the file or `--set` keeps its value. The format's `top_k` for the mode, if any, is sent (DeepSeek's none, Qwen's 20 in both modes) unless the Request is greedy (temperature 0 after all of the above), where it would change nothing; it has no key and no client field. In thinking mode with `sampling.thinking_overrides`, `temperature` is `sampling.thinking.temperature` and `top_p` at least `sampling.thinking.min_top_p`. `top_p` 0 is greedy (temperature 0). `presence_penalty` is the client's, else `defaults.presence_penalty.chat` or `.thinking` by mode; `frequency_penalty` the client's, else 0; `sampling.thinking_overrides` leaves both as given. A nonzero penalty is sent to the engine, which counts the Request's own generated tokens (`docs/ENGINE-JSONL.md` § Requests) and samples a penalized row on the host. The formats' defaults: DeepSeek's temperature 1.0 and `top_p` 1.0 (chat) or 0.95 (thinking floor), presence 0; Qwen's (its model card) temperature 0.7, `top_p` 0.8, presence 1.5 in chat mode and temperature 1.0, `top_p` 0.95, presence 0 in thinking mode. `seed` (Chat Completions) passes through; without one the engine draws its own.
+- **Sampling.** The client's `temperature` and `top_p`, else `defaults.*`. A sampling key the config leaves unset (`defaults.temperature`, `defaults.top_p`, `sampling.thinking.temperature`, `sampling.thinking.min_top_p`, `defaults.presence_penalty.*`) takes Qwen4's chat-format default for its mode; one set by the file or `--set` keeps its value. Qwen's `top_k` (`20` in both modes) is sent unless the Request is greedy (temperature 0 after all of the above), where it would change nothing; it has no key and no client field. In thinking mode with `sampling.thinking_overrides`, `temperature` is `sampling.thinking.temperature` and `top_p` at least `sampling.thinking.min_top_p`. `top_p` 0 is greedy (temperature 0). `presence_penalty` is the client's, else `defaults.presence_penalty.chat` or `.thinking` by mode; `frequency_penalty` the client's, else 0; `sampling.thinking_overrides` leaves both as given. A nonzero penalty is sent to the engine, which counts the Request's own generated tokens (`docs/ENGINE-JSONL.md` § Requests) and samples a penalized row on the host. Qwen4's defaults (per its model card): temperature 0.7, `top_p` 0.8, presence 1.5 in chat mode, and temperature 1.0, `top_p` 0.95, presence 0 in thinking mode. `seed` (Chat Completions) passes through; without one the engine draws its own.
 - **`max_tokens`.** The client's value, else `defaults.max_tokens.chat` (chat mode), `.max` (effort `max` or `ultra`) or `.thinking`. It is sent as is: the engine ends with `length` when prompt plus output reach `context_length`, which caps every value at the context left.
 - **`stop`**: up to 16 strings, matched by the engine in reasoning and content, the match not sent (`docs/ENGINE-JSONL.md` § Stop strings and held text).
-- **`tool_choice`.** `auto`: the default. `none`: the tools are still rendered, so the prompt prefix stays the same; the grammar allows content only (without the tool-call constraint, DeepSeek's prompt gets an instruction not to call them and Qwen's nothing, and a call then becomes text). `allowed_tools`: only the allowed tools are rendered; a call outside the set becomes text (`warning` `tool_not_allowed`); mode `required` with an empty set is 400 `invalid_value`. A name in `tool_choice` or `allowed_tools` that no tool declares is 400 `invalid_value`.
+- **`tool_choice`.** `auto`: the default. `none`: the tools are still rendered, so the prompt prefix stays the same; the grammar allows content only (without the tool-call constraint, the prompt has no `none` instruction, and a call becomes text). `allowed_tools`: only the allowed tools are rendered; a call outside the set becomes text (`warning` `tool_not_allowed`); mode `required` with an empty set is 400 `invalid_value`. A name in `tool_choice` or `allowed_tools` that no tool declares is 400 `invalid_value`.
 - **`parallel_tool_calls: false`**: under the tool-call constraint the grammar allows one invoke; calls after the first are dropped in any case (`warning` `extra_tool_call_dropped`). No instruction goes into the prompt. True or absent: every call is returned.
-- **`response_format` / `text.format`** `json_object`, `json_schema`: on DeepSeek the schema goes into the prompt's `## Response Format` block (for `json_object`, `{"type": "json_object"}`, under the JSON constraint only), and without the JSON constraint (best effort) a JSON-only instruction too; Qwen's prompt gets nothing (its template has no such text). Under the JSON constraint the content is decoded to the JSON value. Either way a code fence around the output is stripped, and output that does not parse is returned as it is (`warning` `response_format_invalid`); the server does not validate against the schema.
-- **Tool calls out.** DeepSeek's DSML is parsed from flagged markers only, as the tokens arrive. A `string="true"` parameter streams as JSON-escaped argument fragments token by token (`{"k": "` with the first fragment, `"` at the close); a `string="false"` one is sent whole at its close. A repeated parameter name is kept: its pair is appended in order (`{"k": 1, "k": 2}`), and JSON readers keep the last. Call ids are `call_` plus 24 letters and digits. Malformed DSML becomes its raw text as content, `finish_reason` `stop` (`warning` `dsml_malformed`); a call it had started ends incomplete (Chat Completions leaves it out, Responses marks its item `incomplete`). Qwen's calls are `<tool_call>` blocks, parsed from the flagged `<tool_call>` and `</tool_call>` tokens: each `<parameter=KEY>` value is typed by the tool's schema (a string-typed value stays raw text and streams token by token; others parse as JSON of their type, else stay a string, and are sent whole), a repeated key is kept twice as DeepSeek's (under the tool-call constraint the keys come in the order of the tool's `properties`, each at most once, the `required` ones present, and a string enum takes only its literals), the text before the first block is content and the text between and after blocks is dropped; a malformed block is dropped, a call it had started ends incomplete, and later blocks are parsed (`warning` `tool_call_malformed`).
+- **`response_format` / `text.format`** `json_object`, `json_schema`: under the JSON constraint the content is decoded to the JSON value (the prompt template itself adds no schema text). Either way a code fence around the output is stripped, and output that does not parse is returned as it is (`warning` `response_format_invalid`); the server does not validate against the schema.
+- **Tool calls out.** Parsed from the flagged `<tool_call>` and `</tool_call>` tokens (`src/chat/output_parser.cpp`): each `<parameter=KEY>` value is typed by the tool's schema (a string-typed value stays raw text and streams token by token; others parse as JSON of their type, else stay a string, and are sent whole), a repeated key is appended in order (`{"k": 1, "k": 2}`, under the tool-call constraint the keys come in the order of the tool's `properties`, each at most once, the `required` ones present, and a string enum takes only its literals). Call ids are `call_` plus 24 letters and digits. Text before the first block is content and text between and after blocks is dropped; a malformed block is dropped, a call it had started ends incomplete (Chat Completions leaves it out, Responses marks its item `incomplete`), and later blocks are parsed (`warning` `tool_call_malformed`).
 - **Reasoning out.** Chat Completions: `reasoning_content`. Responses: a `reasoning` item. `reasoning_tokens` counts the tokens before `</think>`.
-- **Tools in the prompt.** DeepSeek: rendered as its toolkit (deepseek-recipe) renders them: on the first system message, or with none on an empty system message of their own (`<｜System｜>`, the effort line in thinking mode, then `\n\n## Tools…`). Qwen: in the encoder's first system turn, after the effort line, as its `# Tools` block (each tool's JSON in `<tools>`, then the call format).
-- **Reasoning and tool calls back in.** Prior turns are rendered by the Model's encoder rules (`ttiom_chat`; DeepSeek's `encoding.py`, Qwen's `encoding_qwen4.py`): assistant `tool_calls` and the tool results that follow, reasoning from `reasoning_content`, `reasoning` or Responses reasoning items. DeepSeek drops reasoning before the last user turn unless tools are declared; Qwen keeps every turn's reasoning. Missing or empty reasoning is never an error.
+- **Tools in the prompt.** Rendered in the first system turn, after the effort line, as `# Tools` (`src/chat/template.cpp`, each tool's JSON in `<tools>`, then the call format).
+- **Reasoning and tool calls back in.** Prior turns are rendered by `ttiom_chat` (`src/chat/template.cpp`, `src/chat/format.cpp`): assistant `tool_calls` and the tool results that follow, reasoning from `reasoning_content`, `reasoning` or Responses reasoning items, keeping every turn's reasoning. Missing or empty reasoning is never an error.
 - **Render check.** A bound turn (a Request with a Cache Entry, named or `sid:`, not ending in an open assistant prefix) that ends with `stop` or `length` while the engine's Prompt Cache is on is followed, once its response has ended, by a `cache.check_render` of the turn rendered as the next prompt will hold it (the chat plus the produced message plus a user message, with no turn instruction), from its `history_end` to the turn's end; a mismatch is logged as `render_mismatch` (§ Logs). It is skipped when the client left before the response's end.
 - **`encrypted_content`** (Responses, with `include: ["reasoning.encrypted_content"]`): base64 of a 1-byte tag plus the reasoning text: tag 0 (raw UTF-8) by default, tag 1 (zlib) with `responses.compress_reasoning`. Reading takes both, whatever the key. An undecodable one is skipped (debug `reasoning_undecodable`).
 
-The effort each Request gets, per served name (`/v1/models`' id): the effort line its prompt holds and whether it reasons (`tools/server-acceptance/sdk_check.py`'s `chat-efforts` and `responses-efforts` read this table). DeepSeek's line goes on with ` (range 1-100, …)` and is there only in thinking mode; Qwen's is always there, and `off` puts `</think>` in the generation prompt. "none given" is a Request with no mode and no effort: `defaults.thinking` and `defaults.effort` (`true`, `high`).
+The effort each Request gets, per served name (`/v1/models`' id): the effort line its prompt holds and whether it reasons (`tools/server-acceptance/sdk_check.py`'s `chat-efforts` and `responses-efforts` read this table). The line is always present, and `off` puts `</think>` in the generation prompt. "none given" is a Request with no mode and no effort: `defaults.thinking` and `defaults.effort` (`true`, `high`).
 
-| Effort | `deepseek-v4.1-flash` | `qwen4-35b-a3b` |
-|:--|:--|:--|
-| `none` | (no line); no reasoning | `Reasoning effort is set to off.`; no reasoning |
-| `minimal` | `Reasoning Effort: 50`; reasoning | `Reasoning effort is set to off.`; no reasoning |
-| `low` | `Reasoning Effort: 50`; reasoning | `Reasoning effort is set to low.`; reasoning |
-| `medium` | `Reasoning Effort: 75`; reasoning | `Reasoning effort is set to high.`; reasoning |
-| `high` | `Reasoning Effort: 75`; reasoning | `Reasoning effort is set to xhigh.`; reasoning |
-| `xhigh` | `Reasoning Effort: 75`; reasoning | `Reasoning effort is set to xhigh.`; reasoning |
-| `max` | `Reasoning Effort: 100`; reasoning | `Reasoning effort is set to xhigh.`; reasoning |
-| `ultra` | `Reasoning Effort: 100`; reasoning | `Reasoning effort is set to xhigh.`; reasoning |
-| none given | `Reasoning Effort: 75`; reasoning | `Reasoning effort is set to xhigh.`; reasoning |
+| Effort | `qwen4-35b-a3b` |
+|:--|:--|
+| `none` | `Reasoning effort is set to off.`; no reasoning |
+| `minimal` | `Reasoning effort is set to off.`; no reasoning |
+| `low` | `Reasoning effort is set to low.`; reasoning |
+| `medium` | `Reasoning effort is set to high.`; reasoning |
+| `high` | `Reasoning effort is set to xhigh.`; reasoning |
+| `xhigh` | `Reasoning effort is set to xhigh.`; reasoning |
+| `max` | `Reasoning effort is set to xhigh.`; reasoning |
+| `ultra` | `Reasoning effort is set to xhigh.`; reasoning |
+| none given | `Reasoning effort is set to xhigh.`; reasoning |
 
 The sampling a Request with no sampling fields is sent, per served name and mode, with the sample config (no `defaults.*` or `sampling.*` key set; `–`: the field is not sent). `tools/server-acceptance/penalty_check.py`'s `defaults` check reads this table.
 
 | Served name | Mode | temperature | top_p | top_k | presence_penalty |
 |:--|:--|:--|:--|:--|:--|
-| `deepseek-v4.1-flash` | chat | 1.0 | 1.0 | – | – |
-| `deepseek-v4.1-flash` | thinking | 1.0 | 1.0 | – | – |
 | `qwen4-35b-a3b` | chat | 0.7 | 0.8 | 20 | 1.5 |
 | `qwen4-35b-a3b` | thinking | 1.0 | 0.95 | 20 | – |
 
@@ -417,7 +415,7 @@ One JSON object per line on stdout, flushed, each `{"t": <Unix seconds, ms resol
 | `render_mismatch` | always, with `log.cache` `breaks` or `all` | a bound turn's render check (§ Generation) found the next-shaped render differing from the tokens the Entry holds (the engine's `cache.check_render` answer, `docs/ENGINE-JSONL.md` § Prompt Cache): `id` (the turn's engine request id), `entry`, `position` (D, the first differing position), `offset` (D − the turn's `prompt_tokens`; negative inside the prompt's trailer), `segment` (`kind`, plus `message`, `tool`, `argument` when set: where D lies in the next render, `chat::classify_render`), `cause` (`eos`, `reasoning_dropped`, `args_reserialized`, `whitespace`, `other`), `render_tokens` (the check's tokens), `generated_tokens` (the turn's `completion_tokens`), `point` (the answer's `point_status`), `files` (`old`, `new`, `diff`: the engine's dump files, with `prompt_cache.log.dir`); `context`, `old_text`, `new_text` (the excerpts around D) only with `log.traffic` `http` or `all` |
 | `render_check_stale` | debug | `id`: the render check found the Entry gone or changed (`stale`, `unknown_entry`) |
 | `request_error` | info | `code`, `status`, `message`, `id` (the response id, `chatcmpl-…` or `resp_…`): a Request answered with a 4xx |
-| `warning` | warning | `code`, `message`, and per code: `id` (the response id) for a Request's warnings; 5xx answers (`engine_restarting`, `server_is_overloaded`, `internal_error`, `empty_summary`) with `status`; `requeued` (`id`, `new_id`: engine ids), `grammar_fallback` (`reason` `unsupported_grammar` with `id`, `new_id`: engine ids, and the engine's `message`; or `line_too_long` with `line_bytes`, `max_line_bytes`), `dsml_malformed`, `tool_call_malformed`, `tool_not_allowed`, `extra_tool_call_dropped`, `bad_json_parameter`, `response_format_invalid` (`output`, with `log.traffic` `http` or `all`), `compact_tool_calls_dropped` (`count`), `compact_summary_truncated`, `render_check_failed` (`id`: the turn's engine id, `reason`: the answer's error code, `cancel`, a scheduler failure such as `engine_restarting`, `render_error` or `malformed`; written whatever `log.cache` says); the engine's `engine_bad_line` (`stream`, `text`: its first 256 bytes), `engine_desync`, `engine_spawn_failed`, `engine_pipe_size`, `engine_poll`, `reset_failed`; HTTP's `transport_failed`, `accept_failed`, `tls_failed` (`conn` where known) |
+| `warning` | warning | `code`, `message`, and per code: `id` (the response id) for a Request's warnings; 5xx answers (`engine_restarting`, `server_is_overloaded`, `internal_error`, `empty_summary`) with `status`; `requeued` (`id`, `new_id`: engine ids), `grammar_fallback` (`reason` `unsupported_grammar` with `id`, `new_id`: engine ids, and the engine's `message`; or `line_too_long` with `line_bytes`, `max_line_bytes`), `tool_call_malformed`, `tool_not_allowed`, `extra_tool_call_dropped`, `bad_json_parameter`, `response_format_invalid` (`output`, with `log.traffic` `http` or `all`), `compact_tool_calls_dropped` (`count`), `compact_summary_truncated`, `render_check_failed` (`id`: the turn's engine id, `reason`: the answer's error code, `cancel`, a scheduler failure such as `engine_restarting`, `render_error` or `malformed`; written whatever `log.cache` says); the engine's `engine_bad_line` (`stream`, `text`: its first 256 bytes), `engine_desync`, `engine_spawn_failed`, `engine_pipe_size`, `engine_poll`, `reset_failed`; HTTP's `transport_failed`, `accept_failed`, `tls_failed` (`conn` where known) |
 | `error` | always | `code`, `message`: `bad_config` (`key`), `bind_failed` (`address`), `startup_failed`, `engine_not_executable`, `engine_bad_config`, `engine_protocol_mismatch`, `engine_unknown_model`, `handler_failed` (`conn`, `method`, `path`), `connection_failed` (`conn`), `accept_failed` (`scheme`) |
 | `engine` | always, by `log.engine` | `event`: an engine stderr event as the engine wrote it; or `text`: a stderr line that is not JSON (a wrapper's, such as `device-run: …`) |
 | `traffic` | always, with `log.traffic` `http` or `all` | `conn`, `dir`; in: `method`, `path`, `headers` (`[name, value]` pairs), `body`; out: `status`, `headers`, `body` (not for streams), then `data` per written piece (SSE events, keep-alives) and `end` (`finished`, `aborted`) |
@@ -443,24 +441,24 @@ One JSON object per line on stdout, flushed, each `{"t": <Unix seconds, ms resol
 | `restarting` | after an engine end, until the next `ready` |
 | `failed` | the engine failed for good, or it was stopped by the shutdown |
 
-- **Spawn.** `engine.command`, then `--config <engine.config>`, then one `--set` per `engine.set` entry. The child gets its own process group and dies with the server (`PR_SET_PDEATHSIG` SIGTERM). The server scans its stderr for the `config` event (a wrapper may print first) and is ready on `ready`, whose protocol must be this build's (`ttiom::protocol::version`, 4).
+- **Spawn.** `engine.command`, then `--config <engine.config>`, then one `--set` per `engine.set` entry. The child gets its own process group and dies with the server (`PR_SET_PDEATHSIG` SIGTERM). The server scans its stderr for the `config` event (a wrapper may print first) and is ready on `ready`, whose protocol must be this build's (`ttiom::protocol::version`, 6).
 - **Startup timeout.** An engine not `ready` within `engine.startup_timeout_s` is killed (`cause` `startup_timeout`) and restarted: a transient failure.
 - **Liveness.** While any Request or count is in flight, the engine must write a stdout line within its `step_timeout_ms` (from its `config`, default 120000) plus 30 s; else it is killed (`cause` `liveness`).
 - **Desync.** An engine `error` without an id: the server stops trusting its output, kills it (`cause` `desync`) and restarts it. Lines that are not JSON objects, or have no `type`, are logged (`engine_bad_line`) and never fatal; stdout and stderr lines are capped at 1 MiB.
 - **Kills** go to the engine's process group: SIGTERM, then SIGKILL after `engine.stop_timeout_s`.
 - **The failure path:** read both pipes to EOF (at most 1 s after the exit) and log `engine_exit`; requeue Requests never admitted, once, and fail the other running ones with 503 `engine_restarting`; run `engine.reset_command` after a non-zero exit, a signal or a kill (an unrequested exit 0 restarts without a reset); restart after 1 s × 2ⁿ (n: the ends since the engine was last ready for 10 min), at most 60 s.
-- **Failures that stop the server** (state `failed`, exit 1): the engine's protocol is not 2; its `ready` names a Model with no chat format, no Model while `model.id` is set, or another Model than the first `ready`'s (`engine_unknown_model`, naming the Model(s)); the engine exits 2 (bad config) before `ready`; the command cannot be executed, or exits 64, 126 or 127 before its `config` event (device-run's usage and command-not-found codes). Every other failure is logged and retried, never stopping the server.
+- **Failures that stop the server** (state `failed`, exit 1): the engine's protocol is not `6`; its `ready` names an unknown Model, no Model while `model.id` is set, or another Model than the first `ready`'s (`engine_unknown_model`, naming the Model(s)); the engine exits 2 (bad config) before `ready`; the command cannot be executed, or exits 64, 126 or 127 before its `config` event (device-run's usage and command-not-found codes). Every other failure is logged and retried, never stopping the server.
 - **Shutdown** on SIGTERM or SIGINT (`shutdown` lines): stop accepting connections, and answer new Requests with 503 `engine_restarting`; let running and waiting Requests finish for `server.shutdown_grace_s`; fail the rest (one `cancel` each for those running); close the engine's stdin and wait `engine.stop_timeout_s` for it to exit; then SIGTERM, and SIGKILL after another `engine.stop_timeout_s`, followed by the reset when the engine was killed or exited non-zero; read its pipes to EOF; let the handlers still writing a response finish, for up to 1 s after the grace; close the connections; exit 0. A second signal skips the rest of the grace; later ones are only logged.
 
 ## Clients
 
-The configs were read from omp 19.0.1, opencode 1.19.6 and the openai Python SDK 3.57.0 (`research/clients.md` of the 003-SERVER Epic). They assume the server on `127.0.0.1:8080` and the API key, if any, in `TTIOM_API_KEY`.
+The configs were tested against omp 19.0.1, opencode 2.3.2, and the openai Python SDK 3.57.0. They assume the server on `127.0.0.1:8080` and the API key, if any, in `TTIOM_API_KEY`.
 
-**Local clients need no timeout settings.** Headers come as soon as the count is done (within `stream.keepalive_s` when the engine is not ready), and keep-alives flow every `stream.keepalive_s` until the first token; after that the engine writes ≈ 10 tokens/s, reasoning included.
+**Local clients need no timeout settings.** Headers come as soon as the count is done (within `stream.keepalive_s` when the engine is not ready), and keep-alives flow every `stream.keepalive_s` until the first token.
 
 ### opencode
 
-Tested 2026-11-22 at ttiom 43a346c with opencode 1.19.6: the agent task, the long write (a 4,586-token write call, 479 s of decode) and the long prefill (103,549 tokens, 740 s of prefill) of `tools/server-acceptance/agent_task.py` passed on the device with this config and no timeout set. Qwen: tested 2026-12-12 at SERVING's branch commits 32020e1 and cf57cf4 (Issue 007-QWEN4-35B/QWEN-RUNS/SERVING, squashed into its merge) with opencode 2.3.2 and Qwen's entry: the agent task, the long write (a 5,617-token write call, 489 s of decode) and the long prefill (`docs/formats.md` attached by `--file`, 60,230 tokens, 91 s of prefill with keep-alives from 15 s on) passed, with no timeout set. opencode 2.3.2 does not read a file piped to stdin when the message is an argument; attach it with `--file`.
+Tested 2026-12-12 (Issue `007-QWEN4-35B/QWEN-RUNS/SERVING`) with opencode 2.3.2 and `qwen4-35b-a3b`: the agent task, the long write (a 5,617-token write call, 489 s of decode) and the long prefill (`docs/formats.md` attached by `--file`, 60,230 tokens, 91 s of prefill with keep-alives from 15 s on) of `tools/server-acceptance/agent_task.py` passed on the device with this config and no timeout set. opencode 2.3.2 does not read a file piped to stdin when the message is an argument; attach it with `--file`.
 
 `~/.config/opencode/opencode.json` (Chat Completions through `@ai-sdk/openai-compatible`):
 
@@ -472,7 +470,6 @@ Tested 2026-11-22 at ttiom 43a346c with opencode 1.19.6: the agent task, the lon
       "name": "ttiom",
       "options": {"baseURL": "http://127.0.0.1:8080/v1", "apiKey": "{env:TTIOM_API_KEY}"},
       "models": {
-        "deepseek-v4.1-flash": {"reasoning": true, "tool_call": true, "limit": {"context": 131072, "output": 32768}},
         "qwen4-35b-a3b": {
           "reasoning": true,
           "tool_call": true,
@@ -486,11 +483,11 @@ Tested 2026-11-22 at ttiom 43a346c with opencode 1.19.6: the agent task, the lon
 ```
 
 - No timeout is needed: opencode's `headerTimeout` (300 s to headers) is met by the header rule, and its `chunkTimeout` (300 s between chunks) is reset by any byte, so the SSE comments and the usage keep-alive chunks reset it every `stream.keepalive_s`. opencode always sends `stream_options.include_usage`, and its keep-alive chunks carry the stream's own id and model, as opencode needs.
-- Each served name has its entry; keep the one the server serves (`/v1/models`). With an id containing "deepseek" opencode resends prior reasoning as `reasoning_content`, which the server renders by DeepSeek's rules. For another id, opencode 2.3.2 resends a turn's reasoning only when it has some; Qwen's entry sets `"interleaved": {"field": "reasoning_content"}`, which makes it send `reasoning_content` on every assistant turn, an empty one included, since Qwen's history keeps every turn's reasoning (a dropped one is a `reasoning_dropped` break of the Prompt Cache). Checked on the wire 2026-12-11 with opencode 2.3.2 on `--fake-backend` with `fake.model=qwen4` (`cache_e2e.py run opencode --fake`): with the setting every assistant turn of every Request carried `reasoning_content` (`""` for an empty one); without it the turns with empty reasoning had none.
-- A turn over the context less `limit.output` (131,072 − 32,768 = 98,304 tokens) makes opencode compact the session after its answer: one more Request that prefills the whole history again (≈ 10 min at 100k tokens).
-- **Prompt cache:** add `"setCacheKey": true` to the provider's `options`. opencode then sends `prompt_cache_key`, one key for a session and its subagents (the Cache Group). Its session headers need no setting: `x-opencode-session-id` binds each session's own Entry (§ Prompt cache identities). Checked on the wire with opencode 2.3.2 (below); opencode 1.19.6, as tested above, is unverified for this. Tested 2026-11-29 at ttiom bbaa377a with opencode 2.3.2 (`tools/server-acceptance/cache_e2e.py run opencode`, 20 prompts and a `run --fork`): hit ratio 0.977, and the fork reused all of its parent's tokens (`docs/PROMPT-CACHE.md` § Tested).
+- opencode 2.3.2 otherwise resends a turn's reasoning only when non-empty; Qwen's entry sets `"interleaved": {"field": "reasoning_content"}`, which makes it send `reasoning_content` on every assistant turn, an empty one included, since Qwen's history keeps every turn's reasoning (a dropped one is a `reasoning_dropped` break of the Prompt Cache). Checked on the wire 2026-12-11 with opencode 2.3.2 on `--fake-backend` (`cache_e2e.py run opencode --fake`): with the setting every assistant turn of every Request carried `reasoning_content` (`""` for an empty one); without it the turns with empty reasoning had none.
+- A turn over the context less `limit.output` (131,072 − 32,768 = 98,304 tokens) makes opencode compact the session after its answer: one more Request that prefills the whole history again.
+- **Prompt cache:** add `"setCacheKey": true` to the provider's `options`. opencode then sends `prompt_cache_key`, one key for a session and its subagents (the Cache Group). Its session headers need no setting: `x-opencode-session-id` binds each session's own Entry (§ Prompt cache identities). Tested with opencode 2.3.2 (`tools/server-acceptance/cache_e2e.py run opencode`): the fork reused all of its parent's tokens (`docs/PROMPT-CACHE.md` § Tested).
 
-  One captured request (opencode 2.3.2 with `setCacheKey: true`, the server's `log.traffic` `http` `traffic` lines; `research/opencode-request-capture.md` of the 006-CACHE/SERVER-CACHE Issue), headers without `authorization`, `b3`, `traceparent` and `Content-Length`, the body's keys with `messages` and `tools` trimmed:
+  One captured request shape (opencode 2.3.2 with `setCacheKey: true`), headers without `authorization`, `b3`, `traceparent` and `Content-Length`, the body's keys with `messages` and `tools` trimmed:
 
   ```
   POST /v1/chat/completions
@@ -503,15 +500,15 @@ Tested 2026-11-22 at ttiom 43a346c with opencode 1.19.6: the agent task, the lon
   x-session-affinity: ses_dded7a0adffeC7cbIPdXzezXb9
   x-session-id: ses_dded7a0adffeC7cbIPdXzezXb9
 
-  {"model": "deepseek-v4.1-flash", "messages": [2 messages], "tools": [13 tools], "stream": true, "stream_options": {"include_usage": true}, "max_completion_tokens": 32768, "prompt_cache_key": "ses_dded7a0adffeC7cbIPdXzezXb9"}
+  {"model": "qwen4-35b-a3b", "messages": [2 messages], "tools": [13 tools], "stream": true, "stream_options": {"include_usage": true}, "max_completion_tokens": 32768, "prompt_cache_key": "ses_dded7a0adffeC7cbIPdXzezXb9"}
   ```
 
   In a top-level session all four session headers and the key carry the session id; it resolves to the Entry `sid:ses_dded7a0adffeC7cbIPdXzezXb9` in the Cache Group `ses_dded7a0adffeC7cbIPdXzezXb9`. Its title requests (to `small_model`) carry the same key and headers. Without `setCacheKey` the headers are the same and the body has no `prompt_cache_key`.
-- **Compaction:** against a local ttiom, add `"compaction": {"background": false}` at the top level of `opencode.json`. By default opencode writes the summary in the background as the session nears automatic compaction, and again as it grows; each one is a full decode at the local rate and moves the Conversation's Cache Entry. With the setting opencode summarizes only at the compaction itself. Checked 2026-11-30 with opencode 2.3.2 on `--fake-backend` (`limit.context` 45,000): by default, summary Requests from 24.6 K tokens on, with the session going on after them; with the setting, none before the compaction.
+- **Compaction:** against a local ttiom, add `"compaction": {"background": false}` at the top level of `opencode.json`. By default opencode writes the summary in the background as the session nears automatic compaction, and again as it grows; each one is a full decode at the local rate and moves the Conversation's Cache Entry. With the setting opencode summarizes only at the compaction itself. Checked on `--fake-backend` (`limit.context` 45,000): by default, summary Requests from 24.6 K tokens on; with the setting, none before the compaction.
 
 ### omp
 
-Tested 2026-11-22 at ttiom 43a346c with omp 19.0.1: the agent task, the long write (a 4,560-token write call, 488 s of decode) and the long prefill (103,012 tokens, 733 s of prefill) of `tools/server-acceptance/agent_task.py` passed on the device with this config and no timeout set; so did the long prefill of both non-local cases below, at the machine's host name with their `compat` settings (768 s of prefill each). Qwen: tested 2026-12-12 at SERVING's branch commit cf57cf4 (Issue 007-QWEN4-35B/QWEN-RUNS/SERVING, squashed into its merge) with omp 19.0.1 and Qwen's entry: the agent task, the long write (a 5,620-token write call, 496 s of decode) and the long prefill (`@docs/formats.md`, 62,624 tokens, 55 s of prefill with keep-alives from 15 s on) passed, with no timeout set; the non-local cases were not rerun.
+Tested 2026-12-12 (Issue `007-QWEN4-35B/QWEN-RUNS/SERVING`) with omp 19.0.1 and `qwen4-35b-a3b`: the agent task, the long write (a 5,620-token write call, 496 s of decode) and the long prefill (`@docs/formats.md`, 62,624 tokens, 55 s of prefill with keep-alives from 15 s on) of `tools/server-acceptance/agent_task.py` passed on the device with this config and no timeout set.
 
 `~/.omp/agent/models.yml`, Chat Completions mode:
 
@@ -522,11 +519,6 @@ providers:
     apiKey: TTIOM_API_KEY        # an environment variable's name, else the key itself
     api: openai-completions
     models:
-      - id: deepseek-v4.1-flash
-        reasoning: true
-        input: [text]
-        contextWindow: 131072
-        maxTokens: 32768
       - id: qwen4-35b-a3b
         reasoning: true
         input: [text]
@@ -535,34 +527,34 @@ providers:
         compat: { thinkingFormat: openai }
 ```
 
-- Each served name has its entry; keep the one the server serves (`/v1/models`), and merge any other `compat` keys below into its `compat`. Qwen's entry sets `compat: { thinkingFormat: openai }`: omp 19.0.1 resolves the thinking format `qwen` for an id containing "qwen" and then sends `enable_thinking` and `chat_template_kwargs`, which the server ignores as unknown fields, and no `reasoning_effort`, so every Request would get the server's default mode and effort. With `openai` omp sends `reasoning_effort` (it still adds `chat_template_kwargs: {preserve_thinking: true}`, ignored). Checked on the wire 2026-12-11 with omp 19.0.1 on `--fake-backend` with `fake.model=qwen4` (`agent_task.py run omp --fake`): with the setting each Request had `reasoning_effort: "high"`; without it `enable_thinking: true`, `preserve_thinking`, `chat_template_kwargs` and no `reasoning_effort`.
+- Qwen's entry sets `compat: { thinkingFormat: openai }`: omp 19.0.1 resolves the thinking format `qwen` for an id containing "qwen" and then sends `enable_thinking` and `chat_template_kwargs`, which the server ignores as unknown fields, and no `reasoning_effort`, so every Request would get the server's default mode and effort. With `openai` omp sends `reasoning_effort` (it still adds `chat_template_kwargs: {preserve_thinking: true}`, ignored). Checked on the wire 2026-12-11 with omp 19.0.1 on `--fake-backend` (`agent_task.py run omp --fake`): with the setting each Request had `reasoning_effort: "high"`; without it `enable_thinking: true`, `preserve_thinking`, `chat_template_kwargs` and no `reasoning_effort`.
 
 - No timeout is needed on a local host (localhost, 127.0.0.1, 0.0.0.0, `::1`, 10.x, 192.168.x, 172.16–31.x, `*.local`), in Chat Completions or Responses mode: omp then has no timeout on headers or before its first progress event, and a 300 s idle timeout after it that only progress events reset. omp sends `stream_options.include_usage`, and it counts a chunk with a top-level `usage` as progress, so the usage keep-alive chunk resets its idle timer every `stream.keepalive_s` until the first token; SSE comments do not count.
-- omp resends prior reasoning as `reasoning_content` on every assistant turn, and parses DSML leaking into content back into tool calls.
-- **Prompt cache:** in the model entry, `compat: { supportsPromptCacheKey: true, promptCacheSessionHeader: x-session-id }` (merged into any other `compat` keys). `supportsPromptCacheKey` makes Chat Completions mode send `prompt_cache_key` (Responses mode always sends it); `promptCacheSessionHeader` names the header that carries the same value, omp's session id (a UUIDv7; with `--no-session` a fresh one per process), which then binds the Entry `sid:<id>` (§ Prompt cache identities). `compat.sessionHeader` is not sent at all: omp 19.0.1 copies only `compat` keys its resolved compat already has and drops it without a warning. Checked on the wire with omp 19.0.1 in both modes. Tested 2026-11-29/30 at ttiom bbaa377a with omp 19.0.1 (`tools/server-acceptance/cache_e2e.py`, 20 prompts each): hit ratio 0.970 in Chat Completions mode (with a 2-hour pause and a fork) and 0.979 in Responses mode (with a server restart and a forced `compact`), both with omp's default tool-result pruning; the settings these runs used, and what pruning cost, are in `docs/PROMPT-CACHE.md` § Harness settings.
-- **Compaction:** against a local ttiom, set `compaction: { asyncEnabled: false }` in `~/.omp/agent/config.yml`. By default omp summarizes speculatively in the background as the context nears its compaction threshold, and again as the session grows; each summary is a full decode at the local rate and moves the Conversation's Cache Entry. With the setting omp compacts once, synchronously, when the threshold is crossed. Checked 2026-11-30 with omp 19.0.1 on `--fake-backend` (`contextWindow` 61,000): by default, 3 handoff Requests (`tool_choice: "none"`) before the compaction, 2 of them with the session going on after them; with the setting, 1, at the compaction.
+- omp resends prior reasoning as `reasoning_content` on every assistant turn.
+- **Prompt cache:** in the model entry, merge `supportsPromptCacheKey: true, promptCacheSessionHeader: x-session-id` into `compat` (`compat: { thinkingFormat: openai, supportsPromptCacheKey: true, promptCacheSessionHeader: x-session-id }`). `supportsPromptCacheKey` makes Chat Completions mode send `prompt_cache_key` (Responses mode always sends it); `promptCacheSessionHeader` names the header that carries the same value, omp's session id (a UUIDv7; with `--no-session` a fresh one per process), which then binds the Entry `sid:<id>` (§ Prompt cache identities). `compat.sessionHeader` is not sent at all: omp 19.0.1 copies only `compat` keys its resolved compat already has and drops it without a warning. Checked on the wire with omp 19.0.1 in both modes and verified in `tools/server-acceptance/cache_e2e.py` (`docs/PROMPT-CACHE.md` § Tested).
+- **Compaction:** against a local ttiom, set `compaction: { asyncEnabled: false }` in `~/.omp/agent/config.yml`. By default omp summarizes speculatively in the background as the context nears its compaction threshold, and again as the session grows; each summary is a full decode at the local rate and moves the Conversation's Cache Entry. With the setting omp compacts once, synchronously, when the threshold is crossed. Checked on `--fake-backend` (`contextWindow` 61,000): by default, 3 handoff Requests (`tool_choice: "none"`) before the compaction; with the setting, 1, at the compaction.
 - omp's built-in `llama.cpp` provider probes `127.0.0.1:8080` at startup with `GET /models` and `GET /props`, without a key; with `auth.keys` set these get 401 (`invalid_api_key` in the `access` lines), which is harmless. `disabledProviders: [llama.cpp]` in `~/.omp/agent/config.yml` stops the probes.
 
-**Two non-local cases need settings.** Both use values that cover the longest prefill at the full context: 131,072 tokens at ≈ 128 tokens/s ≈ 17 min, so 1,800,000 ms. Each is set in the model's `compat` (it wins), or with the environment variables `PI_STREAM_FIRST_EVENT_TIMEOUT_MS=1800000` and `PI_STREAM_IDLE_TIMEOUT_MS=1800000` in omp's environment.
+**Two non-local cases need settings.** Both use values that cover the longest prefill at 131,072 tokens, so `1,800,000` ms. Each is set in the model's `compat` (it wins), or with the environment variables `PI_STREAM_FIRST_EVENT_TIMEOUT_MS=1800000` and `PI_STREAM_IDLE_TIMEOUT_MS=1800000` in omp's environment.
 
 1. **Responses mode off the local host** (`api: openai-responses`, a non-local `baseUrl` as in case 2). Why: off the local host omp waits at most 300 s for its first progress event, and in Responses mode none comes during the queue wait and prefill: the server's Responses keep-alives are SSE comments, which omp drops, `response.created` is held until the first output, and Responses has no usage keep-alive chunk. A queue wait plus prefill over 300 s ends the Request. On a local host omp's local-host rule turns this timeout off in Responses mode too, so a local Responses-mode omp needs no setting. omp also always sends `include: ["reasoning.encrypted_content"]`, which the server honours. Setting, in the model entry:
 
    ```yaml
        api: openai-responses
        models:
-         - id: deepseek-v4.1-flash
+         - id: qwen4-35b-a3b
            reasoning: true
            input: [text]
            contextWindow: 131072
            maxTokens: 32768
-           compat: { streamFirstEventTimeoutMs: 1800000, streamIdleTimeoutMs: 1800000 }
+           compat: { thinkingFormat: openai, streamFirstEventTimeoutMs: 1800000, streamIdleTimeoutMs: 1800000 }
    ```
 
-2. **A DNS name or a Tailscale address** (`baseUrl: http://<host>:8080/v1`, with `listen.http` on that interface). Why: off the local host omp waits at most 300 s for headers and for its first progress event, and its idle timeout of 300 s goes on. Headers come at once and the usage keep-alive chunk counts as progress, but only while omp sends `include_usage`; without it the keep-alives are SSE comments, which omp drops, and a queue wait plus prefill over 300 s ends the Request, whose retry then prefills again. Setting: the same `compat: { streamFirstEventTimeoutMs: 1800000, streamIdleTimeoutMs: 1800000 }` on the model (or the two `PI_*` variables).
+2. **A DNS name or a Tailscale address** (`baseUrl: http://<host>:8080/v1`, with `listen.http` on that interface). Why: off the local host omp waits at most 300 s for headers and for its first progress event, and its idle timeout of 300 s goes on. Headers come at once and the usage keep-alive chunk counts as progress, but only while omp sends `include_usage`; without it the keep-alives are SSE comments, which omp drops, and a queue wait plus prefill over 300 s ends the Request, whose retry then prefills again. Setting: `compat: { streamFirstEventTimeoutMs: 1800000, streamIdleTimeoutMs: 1800000 }` merged into the model's `compat` (or the two `PI_*` variables).
 
 ### openai Python SDK
 
-DeepSeek: tested 2026-11-22 at ttiom 8ae6661 with openai 3.57.0: every check of `tools/server-acceptance/sdk_check.py` passed on the device. Qwen: tested 2026-12-11 at SERVING's branch commit 9a5ecf6 (Issue 007-QWEN4-35B/QWEN-RUNS/SERVING, squashed into its merge) with openai 3.57.0: every check passed on the device (67), the effort rows of § Generation's table included on both endpoints; the same day `constrained_check.py` (JSON Schema output and required tool calls in both modes) and `penalty_check.py` (presence and frequency penalties, the sampling defaults table) passed. `or_suite.py` passed in full on 2026-12-12 at that Issue's branch commit 32020e1 (squashed into its merge), `compact-response` in 20.9 s at ≈ 16 tok/s; that check's fixed 30 s limit makes it depend on decode speed.
+Tested 2026-12-11 (Issue `007-QWEN4-35B/QWEN-RUNS/SERVING`) with openai 3.57.0 on `qwen4-35b-a3b`: every check of `tools/server-acceptance/sdk_check.py` (67, the effort rows of § Generation's table on both endpoints), `constrained_check.py` (JSON Schema output and required tool calls in both modes), `penalty_check.py` (presence and frequency penalties, the sampling defaults table), and `or_suite.py` passed on the device (`compact-response` in 20.9 s at ≈ 16 tok/s; its fixed 30 s limit depends on decode speed).
 
 The defaults suffice: the SDK's read timeout (600 s, connect 5 s) also bounds the time to headers, and every byte resets it, the SSE comments and the non-streaming whitespace bytes included. Two retries on 408, 409, 429, 5xx and connection errors, honouring `Retry-After`. A timeout before the headers is retried, and the retry prefills the prompt again.
 
@@ -573,7 +565,7 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key=os.environ.get("TTIOM_API_KEY", "none"))
 
 stream = client.chat.completions.create(
-    model="deepseek-v4.1-flash",
+    model="qwen4-35b-a3b",
     messages=[{"role": "user", "content": "Name three prime numbers."}],
     reasoning_effort="high",
     stream=True,
@@ -587,7 +579,7 @@ for chunk in stream:
         print("\n", chunk.usage)
 
 response = client.responses.create(
-    model="deepseek-v4.1-flash",
+    model="qwen4-35b-a3b",
     input="Name three prime numbers.",
     reasoning={"effort": "low"},
 )
@@ -596,9 +588,9 @@ print(response.output_text, response.usage)
 
 ### curl
 
-DeepSeek: tested 2026-11-22 at ttiom 8ae6661 with curl 8.5.0: each example below, run as written against the device server (`sdk_check.py`'s `curl` stage), got the status in its comment and the shape shown. Qwen: tested 2026-12-11 at SERVING's branch commit 9a5ecf6 (Issue 007-QWEN4-35B/QWEN-RUNS/SERVING, squashed into its merge) with curl 8.5.0, with `qwen4-35b-a3b` in place of the examples' `deepseek-v4.1-flash`: the same.
+Tested 2026-12-11 (Issue `007-QWEN4-35B/QWEN-RUNS/SERVING`) with curl 8.5.0 on `qwen4-35b-a3b` (`sdk_check.py`'s `curl` stage): each example below, run as written against the device server, got the status in its comment and the shape shown.
 
-With `--fake-backend` as the engine the text is random bytes; the shapes are as shown. Each example's comment gives the status it gets. The examples name DeepSeek's served name as `model`; for another Model put its served name (`/v1/models`) there (`sdk_check.py`'s `curl` stage does).
+With `--fake-backend` as the engine the text is random bytes; the shapes are as shown. Each example's comment gives the status it gets.
 
 ```sh
 curl -s http://127.0.0.1:8080/health   # 200 when ready, 503 otherwise
@@ -613,35 +605,35 @@ curl -s http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $TTIOM_API_KEY
 ```
 
 ```json
-{"object":"list","data":[{"id":"deepseek-v4.1-flash","object":"model","created":1795345628,"owned_by":"ttiom"}]}
+{"object":"list","data":[{"id":"qwen4-35b-a3b","object":"model","created":1795345628,"owned_by":"ttiom"}]}
 ```
 
 Non-streaming Chat Completions, in chat mode:
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $TTIOM_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Hello"}],"thinking":{"type":"disabled"},"max_tokens":64}'   # 200
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"thinking":{"type":"disabled"},"max_tokens":64}'   # 200
 ```
 
 ```json
-{"id":"chatcmpl-…","object":"chat.completion","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help?","refusal":null},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":8,"total_tokens":17,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":9,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+{"id":"chatcmpl-…","object":"chat.completion","created":1795345634,"model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help?","refusal":null},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":8,"total_tokens":17,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":9,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
 ```
 
 Streaming Chat Completions, in thinking mode, with usage:
 
 ```sh
 curl -sN http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $TTIOM_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Hello"}],"reasoning_effort":"low","max_tokens":64,"stream":true,"stream_options":{"include_usage":true}}'   # 200
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"reasoning_effort":"low","max_tokens":64,"stream":true,"stream_options":{"include_usage":true}}'   # 200
 ```
 
 ```
-data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"The user"},"logprobs":null,"finish_reason":null}],"usage":null}
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"The user"},"logprobs":null,"finish_reason":null}],"usage":null}
 
-data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"Hello!"},"logprobs":null,"finish_reason":null}],"usage":null}
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{"content":"Hello!"},"logprobs":null,"finish_reason":null}],"usage":null}
 
-data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}],"usage":null}
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"qwen4-35b-a3b","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}],"usage":null}
 
-data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12,"total_tokens":72,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":60,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":5}}}
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"qwen4-35b-a3b","choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12,"total_tokens":72,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":60,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":5}}}
 
 data: [DONE]
 ```
@@ -650,7 +642,7 @@ Streaming Responses:
 
 ```sh
 curl -sN http://127.0.0.1:8080/v1/responses -H "Authorization: Bearer $TTIOM_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash","input":"Hello","reasoning":{"effort":"none"},"max_output_tokens":64,"stream":true}'   # 200
+  -d '{"model":"qwen4-35b-a3b","input":"Hello","reasoning":{"effort":"none"},"max_output_tokens":64,"stream":true}'   # 200
 ```
 
 ```
@@ -683,7 +675,7 @@ Counting a Responses input:
 
 ```sh
 curl -s http://127.0.0.1:8080/v1/responses/input_tokens -H "Authorization: Bearer $TTIOM_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"model":"deepseek-v4.1-flash","input":"Hello"}'   # 200
+  -d '{"model":"qwen4-35b-a3b","input":"Hello"}'   # 200
 ```
 
 ```json
@@ -710,13 +702,13 @@ curl -s --cacert server.crt https://127.0.0.1:8443/health   # 200 when ready
 ## Troubleshooting
 
 - **Client timeouts.** A local Chat Completions client needs none (§ Clients). A client that gives up before the output starts usually has a timeout on headers or between events shorter than the queue wait plus prefill; omp off the local host needs the settings of § omp, in either mode. A client timeout before headers makes the SDKs retry, and the retry prefills again.
-- **Long prefill.** The engine prefills ≈ 128 tokens/s at 1 Session (decode ≈ 10 tokens/s), so a 45k-token prompt takes ≈ 350 s before the first token, and a full 131,072-token context ≈ 17 min. The `access` line's `prefill_ms` and `prompt_tokens` show it.
+- **Long prefill.** A large prompt prefills before the first token arrives (up to `131,072` tokens at default `context_length`). The `access` line's `prefill_ms` and `prompt_tokens` show it.
 - **Requests prefill their whole prompt again** (`cached_tokens` 0). A Request reuses earlier KV only through the engine's Prompt Cache; `cached_tokens` (in `usage` and the `access` line) shows how much of its prompt was reused, and the rest is prefilled. 0 on every Request: the Prompt Cache is off (the engine's `prompt_cache.*` keys), or the client sends no identity (§ Prompt cache identities: the settings of § opencode and § omp; `log.level=debug` shows ignored values as `cache_identity_ignored`). The prefill still grows with the part not reused, so compact the Conversation (`/v1/responses/compact`, or the harness's own compaction) when it gets too long.
 - **429 `rate_limit_exceeded`** with `Retry-After: 10`: `queue.max` Requests already wait. Raise `queue.max`, or run more Sessions (`engine.set` `sessions=N`, within the device's memory).
 - **503 `engine_restarting`:** the engine is restarting after a failure (see `engine_exit` and its `cause`, and the `engine` lines before it), the server is shutting down, or the engine failed for good (`/health` `failed`, an `error` line). Clients retry after `Retry-After`.
 - **503 `server_is_overloaded`:** a Request waited longer than `queue.timeout_s`, or an HTTP connection came over `limits.connections` (`Retry-After: 1`). On the HTTPS listener a connection over `limits.connections` is closed before the TLS handshake, with no 503: clients see a connection error, which they retry. The `access` line still says 503.
 - **A busy device lock:** device-run exits 75 and the server restarts the engine with backoff (`engine_exit` with `exit` 75, `restart`); `/health` stays `restarting` while another device job holds the lock. The lock is `$TTIOM_LOCK_DIR/device.lock`; the server's own engine holds it as long as it runs, so a second server on the same card never gets ready.
-- **400 `context_length_exceeded`:** the rendered prompt has `context_length` tokens or more (the message gives L and N). Shorten or compact the Conversation, or start the engine with a larger `context_length` (at most 131072). In a stream whose headers were already sent (a parked Request), it arrives in-stream.
+- **400 `context_length_exceeded`:** the rendered prompt has `context_length` tokens or more (the message gives L and N). Shorten or compact the Conversation, or start the engine with a larger `context_length` (at most 1048576). In a stream whose headers were already sent (a parked Request), it arrives in-stream.
 - **No log line for a Request:** `log.access` off, or the client disconnected before its headers were complete. `log.level=debug` and `log.traffic=http` show more; `log.traffic=all` shows every engine line.
 
 ## Limits

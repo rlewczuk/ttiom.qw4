@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's Prompt Cache byte layout (docs/MODELS.md § 6.6): the one owner of every Qwen KV byte size, used by the
+// Qwen's Prompt Cache byte layout: the one owner of every Qwen KV byte size, used by the
 // policy (kv_policy.cpp) and the device copies (dense/kv_io.cpp). Host only. Keyed by the Prompt Cache format:
 // 2 (qwen4.kv_format bfp8_b), 3 (bf16).
 

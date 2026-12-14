@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's layer recipe (docs/MODELS.md § 6.3): its hyperparameters, dense weights, precision and Session state under
+// Qwen's layer recipe: its hyperparameters, dense weights, precision and Session state under
 // the shared LayerStack Runtime.
 
 #pragma once

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The Model's MoE shape (docs/MODELS.md § 6.11): what the shared expert machinery (MoeStep, HotExpertFfn,
+// The model's MoE shape: what the shared expert machinery (MoeStep, HotExpertFfn,
 // the Host Forms) takes from the Model.
 
 #pragma once

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's KV I/O (docs/MODELS.md § 6.6): a Session's rows and point as raw device bytes in kv_layout.hpp's layout,
+// Qwen's KV I/O: a Session's rows and point as raw device bytes in kv_layout.hpp's layout,
 // over the state parts GDN, ENGRAM and QSA own. Every copy is ttnn::copy_to_host / copy_to_device on CQ0 with
 // BufferRegions of whole pages, ended by Finish; nothing is allocated on the device and no program is compiled.
 // Step Thread only, between steps.

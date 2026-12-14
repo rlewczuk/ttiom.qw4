@@ -6,7 +6,7 @@
 
 namespace ttiom::dense {
 
-// docs/architecture.md § 3.9: every matmul accumulates in fp32 (fp32_dest_acc_en; false loses the partial sums to
+// docs/architecture.md § 11.3: every matmul accumulates in fp32 (fp32_dest_acc_en; false loses the partial sums to
 // bf16), without approximate math; the fidelity is the matmul class's (LoFi for FP8 dense, HiFi4 for BF16 dense).
 inline ttnn::ComputeKernelConfig matmul_config(tt::tt_metal::MathFidelity fidelity) {
     return ttnn::ComputeKernelConfig{

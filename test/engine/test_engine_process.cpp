@@ -1022,7 +1022,7 @@ TEST_SUITE("process") {
         CHECK(o.err[1].value("code", "") == "startup_failed");
     }
 
-    TEST_CASE("--fake-backend: ready names Qwen with 263 ids; 40 perf layers; DeepSeek's special refused; stop at 1") {
+    TEST_CASE("--fake-backend: ready names Qwen with 263 ids; 40 perf layers; unknown special refused; stop at 1") {
         const Outcome& o = run("fake_qwen");
         CHECK(o.f.exit_code == 0);
         const auto ready = of_type(o.err, "ready");

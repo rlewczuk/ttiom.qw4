@@ -351,7 +351,7 @@ TEST_SUITE("tiered") {
             const std::vector<std::uint8_t> cpu(80, 0);
             rig.policy.observe({1, Phase::prefill, 0, 40, 0, experts, w, cpu});
             const Decisions d = rig.tick({});
-            // IQ2_XS: no G1, expert 2. MXFP4: 2 has no copy, so 3, the hottest hit that has one.
+            // 7-class: no G1, expert 2. MXFP4: 2 has no copy, so 3, the hottest hit that has one.
             CHECK(d.promote == Promotions{{5, 0, static_cast<Expert>(feed ? 3 : 2), 1}});
         }
         // MXFP4: a transient copy passes G1.
@@ -372,7 +372,7 @@ TEST_SUITE("tiered") {
             rig.picks(0, 2, 1);  // 81, 82, 83: eligible from tick 3
             const Decisions d = rig.tick({});
             CAPTURE(t);
-            // IQ2_XS: 10,000 B; credit 9,000 at tick 3, 12,000 at 4. The new tail (0, 2) has a copy.
+            // 7-class: 10,000 B; credit 9,000 at tick 3, 12,000 at 4. The new tail (0, 2) has a copy.
             CHECK(d.promote == (t < 4 ? Promotions{} : Promotions{{5, 0, 2, 1}}));
         }
     }

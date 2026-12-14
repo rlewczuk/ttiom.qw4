@@ -3,7 +3,7 @@
 // Qwen's Engram term (HF's Qwen4MoeTextPLELayer): streams += gated value + its dilated conv, from the rows
 // EngramHook::rows staged ([1,1,R,2048] bf16 ROW_MAJOR) and the Session's EngramHistory (engram_history.hpp), which
 // the stage updates. Math, precision, scratch and taps: docs/architecture.md § 11.1 rows 3–5; the state:
-// docs/MODELS.md § 6.12 item 3.
+// docs/architecture.md § 11.
 
 #pragma once
 

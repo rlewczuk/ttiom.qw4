@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's Engram conv history between EngramHistory's slot order and HF's cache order (docs/MODELS.md § 6.12 item 3):
+// Qwen's Engram conv history between EngramHistory's slot order and HF's cache order:
 // a set's 9 rows hold position p at slot p mod 9; HF's conv state at R is [width, 9], column i the position
 // R − 9 + i (oldest first), zeros before position 0. Also GDN's conv state from HF's order into GdnState's. Host only.
 

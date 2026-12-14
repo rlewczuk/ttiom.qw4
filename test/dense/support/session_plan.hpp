@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Plans of steps over several Sessions and their runs "alone" (docs/architecture.md § 8.2.4, 8.2.7 row 4), Model-free:
+// Plans of steps over several Sessions and their runs "alone" (docs/architecture.md § 8.1.2, 8.1.5 row 4), Model-free:
 // a Plan of mixed steps and resets, the same plan restricted to one Session in another slot, and a run recording each
-// Session's logits rows. Each Model reads its own Session state (DeepSeek: test/models/deepseek/support/sessions.hpp;
-// Qwen: session_bytes in test/model/support/full_stack.hpp).
+// Session's logits rows. The model reads its own Session state (session_bytes in test/model/support/full_stack.hpp,
+// used by test/model/test_sessions.cpp).
 
 #pragma once
 

@@ -133,7 +133,7 @@ TEST_CASE("engine") {
     MESSAGE("decode perf_writes: ", w.dump());
     CHECK(w.at("p").get<double>() <= 16);
     // E0 and E: one region a step, and one more on the first decode step: the zero region over the prompt tail's
-    // rows of the same 32-row shape that turned into padding (dense::e0_regions, docs/architecture.md § 3.7).
+    // rows of the same 32-row shape that turned into padding (dense::e0_regions, docs/architecture.md § 3.5).
     const auto total = [&](const char* c) { return std::llround(w.at(c).get<double>() * static_cast<double>(steps)); };
     CHECK(total("e0") == static_cast<long long>(steps) + 1);
     CHECK(total("e") == static_cast<long long>(steps) + 1);

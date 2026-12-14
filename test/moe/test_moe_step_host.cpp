@@ -1263,7 +1263,7 @@ TEST_CASE("MOE: a MoeShape whose layers or experts differ from the Coded Pack's 
 }
 
 TEST_CASE("MOE: ticks of a frozen Policy promote nothing") {
-    // docs/architecture.md § 8.2.7 row 8: Reproducible Mode's StaticPolicy, over steps of several Sessions.
+    // docs/architecture.md § 8.1.5 row 8: Reproducible Mode's StaticPolicy, over steps of several Sessions.
     World world;
     world.commit_results = false;  // no load Results: the fake cache's ids are not the Placement's
     placement::UsageProfile profile = load_profile();

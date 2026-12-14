@@ -48,7 +48,7 @@ inline constexpr std::array<std::string_view, kParts> kPartNames{
     "routing_ms",
     "sampling_ms"};
 
-// The classes of host → device writes (docs/architecture.md § 3.7), counted beside the total for the perf_writes diag.
+// The classes of host → device writes (docs/architecture.md § 3.5), counted beside the total for the perf_writes diag.
 enum class Write : std::uint8_t { p, l2, l3, e0, e };
 inline constexpr std::size_t kWrites = 5;
 inline constexpr std::array<std::string_view, kWrites> kWriteNames{"p", "l2", "l3", "e0", "e"};

@@ -24,8 +24,7 @@ struct LookupAccess {
 }  // namespace detail
 
 namespace testing {
-// The steady_clock time the last begin queued the reads of each Engram layer index (reader slot); DeepSeek: index 0
-// layer 1, index 1 layer 14.
+// The steady_clock time the last begin queued the reads of each Engram layer index (reader slot).
 inline std::array<std::chrono::steady_clock::time_point, RowReader::kSlots> issued(const Lookup& l) {
     return detail::LookupAccess::issued(l);
 }

@@ -18,7 +18,7 @@ namespace ttiom::ops {
 // | pre_mix | [1, 1, R, 128], element columns 32s read | FLOAT32 | TILE   | interleaved, DRAM or L1 |
 // | out     | [1, 1, R, W], preallocated               | FLOAT32 | TILE   | interleaved, DRAM or L1 |
 //
-// R >= 32 and W are multiples of 32; the mix is at split_sinkhorn's column pitch, its other elements ignored. The
+// R >= 32 and W are multiples of 32; the mix is at the 4-way column pitch, its other elements ignored. The
 // three tensors are distinct buffers on one device. NaN and Inf are outside the contract. Invalid calls throw, naming
 // the tensor.
 void hc_pre(const ttnn::Tensor& streams, const ttnn::Tensor& pre_mix, const ttnn::Tensor& out);

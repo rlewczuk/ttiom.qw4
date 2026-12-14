@@ -57,7 +57,7 @@ void HotTier::observe(const char* who, const LayerStep& step) {
         (rows > 0 && step.experts.size() % rows != 0)) {
         throw std::invalid_argument(w + ": the per-row spans need one entry per token");
     }
-    // docs/architecture.md § 8.2.6: decode and score rows one by one; a maximal run of prefill rows of one request
+    // docs/architecture.md § 8.1.4: decode and score rows one by one; a maximal run of prefill rows of one request
     // number is one chunk.
     const std::size_t k = rows == 0 ? 0 : step.experts.size() / rows;
     for (std::size_t a = 0; a < rows;) {

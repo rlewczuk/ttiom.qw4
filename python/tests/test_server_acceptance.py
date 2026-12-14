@@ -24,9 +24,8 @@ import cache_report as cr  # noqa: E402
 import penalty_check  # noqa: E402
 import serverrun  # noqa: E402
 
-DEEPSEEK = "deepseek-v4.1-flash"
 QWEN = "qwen4-35b-a3b"
-SERVED = (DEEPSEEK, QWEN)
+SERVED = (QWEN,)
 EFFORT_ROWS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "none given"]
 
 
@@ -82,14 +81,11 @@ def test_the_tool_project_does_not_depend_on_ttiom():
 
 
 # -- docs/SERVER.md's tables and entries -----------------------------------------------------------------------------
-def test_effort_table_has_every_row_for_both_models():
+def test_effort_table_has_every_row_for_qwen():
     table = serverrun.effort_table()
     assert list(table) == EFFORT_ROWS
     for cells in table.values():
         assert set(cells) == set(SERVED)
-    assert table["none"][DEEPSEEK] == (None, False)
-    assert table["low"][DEEPSEEK] == ("Reasoning Effort: 50", True)
-    assert table["none given"][DEEPSEEK] == ("Reasoning Effort: 75", True)
     qwen = {row: cells[QWEN] for row, cells in table.items()}
     assert qwen["none"] == qwen["minimal"] == ("Reasoning effort is set to off.", False)
     assert qwen["low"] == ("Reasoning effort is set to low.", True)
@@ -98,25 +94,24 @@ def test_effort_table_has_every_row_for_both_models():
         assert qwen[row] == ("Reasoning effort is set to xhigh.", True)
 
 
-def test_sampling_table_has_both_modes_for_both_models():
+def test_sampling_table_has_both_modes_for_qwen():
     table = serverrun.sampling_table()
     assert set(table) == set(SERVED)
     for modes in table.values():
         assert set(modes) == {"chat", "thinking"}
     assert table[QWEN]["chat"] == {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}
     assert table[QWEN]["thinking"] == {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": None}
-    assert table[DEEPSEEK]["chat"]["top_k"] is None
 
 
 @pytest.mark.parametrize("served", SERVED)
-def test_client_entries_for_both_models(served):
+def test_client_entries_for_qwen(served):
     opencode = json.loads(serverrun.client_entry("### opencode", served))
     assert opencode["limit"] == {"context": 131072, "output": 32768}
     omp = serverrun.client_entry("### omp", served)
     assert omp.lstrip().startswith(f"- id: {served}\n")
     assert omp.count("- id:") == 1
-    assert ("interleaved" in opencode) == (served == QWEN)
-    assert ("thinkingFormat: openai" in omp) == (served == QWEN)
+    assert "interleaved" in opencode
+    assert "thinkingFormat: openai" in omp
 
 
 # -- harness configs per served name ------------------------------------------------------------------------------
@@ -189,29 +184,19 @@ QWEN_GENERATE = {
     "top_p": 0.95,
     "top_k": 20,
 }
-DEEPSEEK_CHAT_GENERATE = {
-    "type": "generate",
-    "id": "b-8",
-    "parts": [{"special": "<｜begin▁of▁sentence｜>"}, {"special": "<｜User｜>"}, "What is 17 * 23?"],
-    "temperature": 1.0,
-    "top_p": 1.0,
-}
 
 
-def test_generate_line_and_effort_line_check_per_model():
+def test_generate_line_and_effort_line_check():
     lines = [traffic("in", {"type": "count", "id": "b-7", "parts": []}), traffic("in", QWEN_GENERATE)]
-    lines += [traffic("in", DEEPSEEK_CHAT_GENERATE), {"type": "access", "id": "b-7"}]
+    lines += [{"type": "access", "id": "b-7"}]
     table = serverrun.effort_table()
     qwen = serverrun.prompt_text(serverrun.generate_line(lines, "b-7"))
     qwen_prefix = serverrun.effort_prefix([c[QWEN][0] for c in table.values()])
     assert qwen_prefix == "Reasoning effort is set to "
     assert serverrun.effort_line_check(qwen, table["low"][QWEN][0], qwen_prefix)
     assert not serverrun.effort_line_check(qwen, table["medium"][QWEN][0], qwen_prefix)
-    deepseek = serverrun.prompt_text(serverrun.generate_line(lines, "b-8"))
-    ds_prefix = serverrun.effort_prefix([c[DEEPSEEK][0] for c in table.values() if c[DEEPSEEK][0]])
-    assert ds_prefix == "Reasoning Effort: "
-    assert serverrun.effort_line_check(deepseek, table["none"][DEEPSEEK][0], ds_prefix)
-    assert not serverrun.effort_line_check(deepseek + "Reasoning Effort: 75 (range", None, ds_prefix)
+    assert not serverrun.effort_line_check(qwen, None, qwen_prefix)
+    assert serverrun.effort_line_check("hello without effort", None, qwen_prefix)
     assert serverrun.generate_line(lines, "b-9") is None
 
 
@@ -246,9 +231,8 @@ def test_defaults_against_the_sampling_table():
     assert penalty_check.defaults_diff(qwen_chat, table[QWEN]["chat"]) == []
     assert penalty_check.defaults_diff({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, table[QWEN]["thinking"]) == []
     assert penalty_check.defaults_diff(qwen_chat, table[QWEN]["thinking"]) != []
-    assert penalty_check.defaults_diff({"temperature": 1.0, "top_p": 1.0}, table[DEEPSEEK]["chat"]) == []
-    assert penalty_check.defaults_diff({"temperature": 1.0, "top_p": 1.0, "top_k": 20}, table[DEEPSEEK]["chat"]) == [
-        "top_k 20 (table –)"
+    assert penalty_check.defaults_diff({"temperature": 1.0, "top_p": 0.95}, table[QWEN]["thinking"]) == [
+        "top_k absent (table 20.0)"
     ]
 
 
@@ -324,12 +308,12 @@ def _init_repo(repo: Path) -> str:
             "/home/u/.cswtmp/ttiom/SERVER-ACCEPTANCE-CHECKOUT-NAME/ttiom.qw4",
             "SERVER-ACCEPTANCE-CHECKOUT-NAME--ttiom.qw4",
         ),
-        ("/home/u/.cswtmp/ttiom/007-QWEN4-35B/SUB/ttiom.ds41", "007-QWEN4-35B--SUB--ttiom.ds41"),
+        ("/home/u/.cswtmp/ttiom/007-QWEN4-35B/SUB/ttiom.qw4", "007-QWEN4-35B--SUB--ttiom.qw4"),
         (
             "/home/u/proj/.cswd/work/SERVER-ACCEPTANCE-CHECKOUT-NAME/ttiom.qw4",
             "SERVER-ACCEPTANCE-CHECKOUT-NAME--ttiom.qw4",
         ),
-        ("/home/u/proj/.cswd/work/007-QWEN4-35B/SUB/ttiom.ds41", "007-QWEN4-35B--SUB--ttiom.ds41"),
+        ("/home/u/proj/.cswd/work/007-QWEN4-35B/SUB/ttiom.qw4", "007-QWEN4-35B--SUB--ttiom.qw4"),
         ("/home/u/proj/src/ttiom.qw4", "ttiom.qw4"),
         ("/home/u/.cswtmp/ttiom", "ttiom"),
         ("/home/u/.cswd/work", "work"),

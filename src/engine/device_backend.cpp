@@ -584,7 +584,7 @@ public:
         stack_->read_point(s, R, out, source);
     }
 
-    // docs/architecture.md § 8.2.10 Restore: every check before any change; EngramStage::seed first among the effects,
+    // docs/architecture.md § 8.1.7 Restore: every check before any change; EngramStage::seed first among the effects,
     // as the only one that can throw (std::out_of_range), then the Epic's steps 1, 2 and 4.
     void restore(
         std::int32_t s, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point) override {
@@ -894,7 +894,7 @@ private:
     }
 
     // sessions > 1: one 32-row step of the parts' rows in their order (SCHEDULER's: score, prompt, decode), each row
-    // at its Session's position (docs/architecture.md § 8.2.4); the score parts' logits copied from one readback.
+    // at its Session's position (docs/architecture.md § 8.1.2); the score parts' logits copied from one readback.
     void window_rows(std::span<const Part> parts) {
         if (parts.empty()) {
             throw std::invalid_argument("window: no parts");
@@ -1004,7 +1004,7 @@ private:
     }
 
     // A part's limits: score 1-16 ids with ids × vocab logits, decode and prompt parts without; a decode part 1 id
-    // and a prompt part 1-32 at sessions > 1 (docs/architecture.md § 8.2.4 rule 4), 1-16 ids at sessions = 1 (v1).
+    // and a prompt part 1-32 at sessions > 1 (docs/architecture.md § 8.1.2 rule 4), 1-16 ids at sessions = 1 (v1).
     void check_part(const Part& part) const {
         check_feed(part.session, part.ids, "window");
         const std::size_t limit = !rows_                          ? 16

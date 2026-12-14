@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's GDN state (docs/MODELS.md § 6.5): the 30 GDN layers' Recurrent State and conv state over N sets, in
+// Qwen's GDN state: the 30 GDN layers' Recurrent State and conv state over N sets, in
 // ops::gdn_step's `state` / `conv_state` layouts. The gdn part of Qwen's SessionState; Step Thread only.
 
 #pragma once
@@ -38,7 +38,7 @@ public:
     void read(int set, int layer, std::span<float> recurrent, std::span<float> conv) const;
     void write(int set, int layer, std::span<const float> recurrent, std::span<const float> conv);
 
-    static constexpr std::size_t kBytesPerSet = 65'863'680;  // 30 × (2,097,152 + 98,304), MODELS.md § 6.5
+    static constexpr std::size_t kBytesPerSet = 65'863'680;  // 30 × (2,097,152 + 98,304)
 
 private:
     int index(int layer) const;

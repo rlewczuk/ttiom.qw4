@@ -41,7 +41,7 @@ constexpr std::uint16_t kLayers = 8, kExperts = 64, kPicks = 6;
 constexpr std::size_t kRecords = std::size_t{kLayers} * kExperts;
 constexpr std::uint32_t kTicks = 2000, kSeeds = 5, kSessions = 4, kFloor = 2;
 constexpr std::uint64_t kCodedRecord = 18'800'640;  // docs/architecture.md § 5.1; MXFP4's Host record too
-// docs/formats.md § Host Pack: the IQ2_XS record sizes, 4 KiB-rounded; class by layer mod 7.
+// Synthetic 7-class record sizes, 4 KiB-rounded; class by layer mod 7.
 constexpr std::array<std::uint64_t, 7> kIq2xs = {
     9'125'888, 9'494'528, 9'863'168, 10'231'808, 10'600'448, 10'969'088, 11'337'728};
 
@@ -218,7 +218,7 @@ UsageProfile profile_of(const std::vector<std::uint64_t>& counts, const MemFile&
 }
 
 // About 8 Hot slots per layer at the real slot bytes; a Host budget of about half the records above the floors:
-// IQ2_XS with its seven record sizes (seven classes), MXFP4 with one, copies_feed_promotions.
+// 7-class with its seven record sizes (seven classes), MXFP4 with one, copies_feed_promotions.
 Budgets budgets_of(bool mxfp4, const UsageProfile& profile) {
     const std::vector<std::uint64_t> slots(kLayers, kCodedRecord);  // table_5_1()'s first 8
     Budgets b{
@@ -648,7 +648,7 @@ Exercised run_form(bool mxfp4) {
         ex.replay_evictions += r.host_evictions;
     }
     MESSAGE(
-        std::string(mxfp4 ? "MXFP4" : "IQ2_XS")
+        std::string(mxfp4 ? "MXFP4" : "7-class")
         << ": " << ex.ticks << " ticks, " << ex.admissions << " admissions, " << ex.unique_evictions
         << " unique evictions (" << ex.by_admission << " matched by an admission, " << ex.by_prefetch
         << " by a prefetch), " << ex.chunk_only << " chunk-only ticks with transients, " << ex.restores
@@ -671,7 +671,7 @@ void check_exercised(const Exercised& ex) {
 }  // namespace
 
 TEST_SUITE("properties") {
-    TEST_CASE("tiered's properties, IQ2_XS: seven classes, five seeds of 2,000 ticks") {
+    TEST_CASE("tiered's properties, 7-class: seven classes, five seeds of 2,000 ticks") {
         check_exercised(run_form(false));
     }
 

@@ -384,7 +384,7 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS(moe::write_uniform_profile(tmp.path("MINI-bad.profile"), 4, 4, 5), std::invalid_argument);
     }
 
-    // Regression: pack_dims read k from the Coded Pack's ttiom-coded.config.inference, which only DeepSeek's has.
+    // Regression: pack_dims read k from the Coded Pack's ttiom-coded.config.inference, which Qwen's pack omits.
     TEST_CASE("pack_dims: the mini Coded Pack's layers and experts, k from the MoeShape") {
         check_shape();
         const ttiom::placement::TraceDims d = ttiom::moe::pack_dims(mini_dir().coded_pack(), mini_shape());

@@ -30,7 +30,7 @@ namespace {
 //           else:
 //               keys.append(xxhash.xxh3_128(keys[r - 1] + struct.pack('<i', toks[r - 1])).digest())
 //       return keys
-//   ns = ns_key([("model.ista", "00112233445566778899AABBCCDDEEFF"),
+//   ns = ns_key([("model.gguf", "00112233445566778899AABBCCDDEEFF"),
 //                ("tokenizer.json", "ffeeddccbbaa99887766554433221100")], "mxfp4-186", 3, 8, "s")
 //   keys = chain(ns, [1, 2, 3, -4, 100000, 6, 7, 8, 9])
 //   print(ns.hex(), [keys[r].hex() for r in (0, 1, 2, 3, 8, 9)])
@@ -39,7 +39,7 @@ NamespaceInputs inputs() {
     return {
         .files =
             {{"tokenizer.json", "ffeeddccbbaa99887766554433221100"},
-             {"model.ista", "00112233445566778899AABBCCDDEEFF"}},
+             {"model.gguf", "00112233445566778899AABBCCDDEEFF"}},
         .host_form = "mxfp4-186",
         .kv_format = 3,
         .block_tokens = 8,
@@ -52,7 +52,7 @@ const std::vector<std::int32_t> nine{1, 2, 3, -4, 100000, 6, 7, 8, 9};
 }  // namespace
 
 TEST_CASE("keys: namespace_key equals the independent golden") {
-    CHECK(namespace_key(inputs()).hex() == "7096020d16ecd965ba043329e23217e0");
+    CHECK(namespace_key(inputs()).hex() == "2853313880955acf22154195677ed383");
 }
 
 TEST_CASE("keys: every namespace input changes the key, the file order does not") {
@@ -78,12 +78,12 @@ TEST_CASE("keys: every namespace input changes the key, the file order does not"
 TEST_CASE("keys: Chain::at equals the independent goldens") {
     const Chain chain(namespace_key(inputs()), nine);
     CHECK(chain.size() == 9);
-    CHECK(chain.at(0).hex() == "7096020d16ecd965ba043329e23217e0");
-    CHECK(chain.at(1).hex() == "863965662470021538e4c89117a5afe2");
-    CHECK(chain.at(2).hex() == "32ce027001d8c930b523596d88a50307");
-    CHECK(chain.at(3).hex() == "2ee7d0f1c5efbbf762218d63ff5faec4");
-    CHECK(chain.at(8).hex() == "21f839071081386352b24db4cbc71cc3");
-    CHECK(chain.at(9).hex() == "f04af00338611cab730b96482e9bf78d");
+    CHECK(chain.at(0).hex() == "2853313880955acf22154195677ed383");
+    CHECK(chain.at(1).hex() == "18a89899308efe8c0dc51ef5e054cf25");
+    CHECK(chain.at(2).hex() == "9bfbdb42e60bc86c4be0be198c42298e");
+    CHECK(chain.at(3).hex() == "c5f150382ff1b548f22e6760b5a9d62e");
+    CHECK(chain.at(8).hex() == "5f0f5972b342b6ad8e09e470a695a1b9");
+    CHECK(chain.at(9).hex() == "c116c0b409585c1c24fad2ffb72e2711");
     CHECK_THROWS_AS((void)chain.at(10), std::out_of_range);
     CHECK_THROWS_AS((void)chain.at(-1), std::out_of_range);
 }

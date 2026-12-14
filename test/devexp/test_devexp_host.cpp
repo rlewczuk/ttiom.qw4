@@ -790,14 +790,13 @@ TEST_SUITE("host") {
             const char* model;
             int slots, k;
             // Padded / valid grouped rows at most (uniform, skewed). Qwen: Spec § Tests' bound, set from the real
-            // chunk (runs-log.md step 1: 2.30 before). DeepSeek: today's ratio on the same seeded routings, computed
+            // chunk (runs-log.md step 1: 2.30 before). 26-slot k=6 shape on the same seeded routings, computed
             // once with the base's (c30cd186) prefill_passes: uniform 1.0859 / 1.0365, skewed 1.1667 / 1.0365 at
             // R 2,048 / 8,192 (Qwen's then: 2.0 / 1.25, 1.5 / 1.25).
             double uniform_2k, skewed_2k, uniform_8k, skewed_8k;
         };
         for (const Shape& m :
-             {Shape{"qwen4", 256, 8, 1.35, 1.35, 1.35, 1.35},
-              Shape{"deepseek", 26, 6, 1.0859, 1.1667, 1.0365, 1.0365}}) {
+             {Shape{"qwen4", 256, 8, 1.35, 1.35, 1.35, 1.35}, Shape{"e26-k6", 26, 6, 1.0859, 1.1667, 1.0365, 1.0365}}) {
             for (const int R : {2048, 8192}) {
                 for (const char* routing : {"uniform", "skewed", "one pick"}) {
                     CAPTURE(m.model);
@@ -996,7 +995,7 @@ TEST_SUITE("host") {
             int slots, k;
             std::vector<int> rows;
         };
-        for (const Shape& m : {Shape{"qwen4", 256, 8, {2048, 512}}, Shape{"deepseek", 26, 6, {8192, 2048, 64}}}) {
+        for (const Shape& m : {Shape{"qwen4", 256, 8, {2048, 512}}, Shape{"e26-k6", 26, 6, {8192, 2048, 64}}}) {
             for (const int R : m.rows) {
                 for (const char* routing : {"uniform", "skewed", "one pick"}) {
                     CAPTURE(m.model);

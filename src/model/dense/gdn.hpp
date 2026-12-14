@@ -2,7 +2,7 @@
 
 // Qwen's GDN stage (HF's Qwen4MoeTextGatedDeltaNet; docs/architecture.md § 11.1 rows 9–14) in the `gdn` slot: attn_x
 // → attn_y for each linear_attention layer, on the Recurrent State and conv state of the Session's set in GdnState
-// (gdn_state.hpp). Math, precision and scratch: arch § 11.1; the state: docs/MODELS.md § 6.5.
+// (gdn_state.hpp). Math, precision and scratch: arch § 11.1.
 
 #pragma once
 

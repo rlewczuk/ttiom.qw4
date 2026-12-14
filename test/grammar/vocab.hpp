@@ -18,7 +18,7 @@ using ttiom::grammar::Token;
 
 inline constexpr std::string_view eos_text = "<｜end▁of▁sentence｜>";
 
-// The ByteCodec-shaped vocabulary of DeepSeek's fake description (docs/engine.md's table): ids 0-2 and 259-265
+// The ByteCodec-shaped vocabulary of the fake description: ids 0-2 and 259-265
 // special, 3 + b the byte b; EOS 1.
 inline std::vector<Token> byte_tokens() {
     std::vector<Token> t;
@@ -35,7 +35,7 @@ inline std::vector<Token> byte_tokens() {
           "<｜latest_reminder｜>",
           "<think>",
           "</think>",
-          "｜DSML｜"}) {
+          "｜CALL｜"}) {
         t.push_back({s, true});
     }
     return t;
@@ -61,7 +61,7 @@ inline const std::vector<std::int32_t> qwen_end_ids = {1, 0};
 
 // A small hand vocabulary: every single byte (ids 0-255, id = byte), fused tokens as the real vocabulary has them
 // (`.\n\n`, `\n\n`, `</`, `>\n`, ` calls`), a token ending in half a character (`a` + the first two bytes of 中),
-// two ids with the same bytes, an empty plain token, and the specials </think>, ｜DSML｜, <｜User｜> (named by no
+// two ids with the same bytes, an empty plain token, and the specials </think>, ｜CALL｜, <｜User｜> (named by no
 // test grammar) and EOS.
 inline std::vector<Token> hand_tokens() {
     std::vector<Token> t;
@@ -75,7 +75,7 @@ inline std::vector<Token> hand_tokens() {
     }
     t.push_back({"", false});
     for (std::string_view s :
-         {std::string_view("</think>"), std::string_view("｜DSML｜"), std::string_view("<｜User｜>"), eos_text}) {
+         {std::string_view("</think>"), std::string_view("｜CALL｜"), std::string_view("<｜User｜>"), eos_text}) {
         t.push_back({std::string(s), true});
     }
     return t;

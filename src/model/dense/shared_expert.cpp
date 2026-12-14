@@ -3,10 +3,10 @@
 // Qwen's sigmoid-gated Shared Expert (HF's Qwen4MoeTextMLP and the shared half of Qwen4MoeTextSparseMoeBlock;
 // docs/architecture.md § 11.1 row 28): out = down(silu(gate(x)) · up(x)) in bf16, no clamp and no rounding but bf16;
 // g = x · shared_expert_gate in fp32; shared_y = sigmoid(g) ⊙ out in fp32. gate_proj and up_proj are separate in the
-// Pack (as in the checkpoint), so two matmuls. Calibrated on DeepSeek's shared_expert.cpp, not shared with it.
+// Pack (as in the checkpoint), so two matmuls.
 //
 // Math fidelity by the Pack's dtype of each weight, so the full-16-bit dense option keeps working: bf16 HiFi4 (the BF16
-// dense class, docs/architecture.md § 3.9); bfp8_b (the default Pack's) HiFi2. shared.out's rel L2 against golden on
+// dense class, docs/architecture.md § 11.3); bfp8_b (the default Pack's) HiFi2. shared.out's rel L2 against golden on
 // qwen4_moe_stages_full's runs (s1 at layers 0–3, 39; l1 at 3, 39), bound max(5e-2, 4c): LoFi 3.0e-2 at layer 0 and up
 // to 4.8e-2 at the others, within 4 % of the bound, too close to keep for 40 layers; HiFi2 9.5e-3 – 1.8e-2; HiFi4
 // 6.0e-3 at layer 0.

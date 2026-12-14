@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Engram's host tests; its device add tests (engram_device, engram_full, engram_model, engram_bench) are DeepSeek's,
-# in test/models/deepseek/engram/.
+# Engram's host tests.
 
 # test/CMakeLists.txt finds uv only after this directory; the loader fixtures need it.
 find_program(UV_EXECUTABLE uv)

@@ -49,7 +49,7 @@ def test_write_refuses_a_layer_off_k_times_tokens_and_writes_no_file(tmp_path, d
 
 
 def test_write_accepts_a_later_layer_short_by_whole_tokens_and_refuses_layer_0(tmp_path):
-    # A prompt under prefill.layer_skip counts no picks past the skip source for its skipped rows: a later layer sums
+    # A prompt with skipped rows counts no picks past the skip source for those rows: a later layer sums
     # to k times fewer tokens; layer 0 counts every token (docs/formats.md § Usage Profile).
     counts = np.array(EXAMPLE["counts"])
     counts[1, 3] -= 2  # one token fewer, k = 2
@@ -97,7 +97,7 @@ def test_read_of_the_doc_example_bytes(tmp_path):
 def _random_profile(layers, experts=384, k=6, tokens=1000, seed=0):
     rng = np.random.default_rng(seed)
     counts = rng.multinomial(k * tokens, np.full(experts, 1 / experts), size=layers)
-    return UsageProfile(counts, k, tokens, "test", "DeepSeek-V4.1-Flash-1017")
+    return UsageProfile(counts, k, tokens, "test", "Synthetic-Model-384E")
 
 
 def test_a_40x384_profile_round_trips_through_write_read_and_check(tmp_path):

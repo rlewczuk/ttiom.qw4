@@ -33,7 +33,7 @@ struct ExpertRef {
 };
 
 // The scalars are row 0's. The per-row spans are set together (T entries each) or all empty; empty means every
-// row has `session` and `phase` and sits at pos + i (a uniform step, docs/architecture.md § 8.2.6).
+// row has `session` and `phase` and sits at pos + i (a uniform step, docs/architecture.md § 8.1.4).
 struct LayerStep {          // MOE -> observe(): one per step and layer, after routing
     std::uint32_t session;  // request sequence number
     Phase phase;

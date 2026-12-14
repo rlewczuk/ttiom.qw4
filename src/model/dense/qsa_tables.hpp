@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// QSA's host tables (docs/MODELS.md § 6.5): the Backbone layer → QSA index mapping, S, and one step's tables, as
+// QSA's host tables: the Backbone layer → QSA index mapping, S, and one step's tables, as
 // QSA's ops read them (ops::write_tile_rows, ops::write_rows, indexer_score_dsa, topk_large_indices,
 // ops::qsa_index_list). They hold all of QSA's indexing into QsaState's layout. Host only.
 

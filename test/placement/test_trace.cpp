@@ -311,7 +311,7 @@ void record_hand_built(const fs::path& path) {
     rec->tick(t.view(), t.decisions, 8);
 }
 
-// A 32-row mixed step (docs/architecture.md § 8.2.4): 16 score rows of request 4, 14 prefill rows of request 5,
+// A 32-row mixed step (docs/architecture.md § 8.1.2): 16 score rows of request 4, 14 prefill rows of request 5,
 // 2 decode rows of requests 6 and 7.
 StepInput mixed_step(bool with_on_device) {
     StepInput s{4, Phase::score, 300, 32, 17, {}, {}, {}, {0.5f, 1.5f, 2.5f}};

@@ -28,7 +28,7 @@ COUNT = 32
 CUT = 512  # the prompts' first ids in both reports
 SPEED_TOKENS = 1024  # --tokens' default
 MIN_WINDOW_TOKENS = 128  # at SPEED_TOKENS; min_window_tokens scales it
-# (sessions, per-session context_length): docs/architecture.md § 8.2's TESTS row, 591, 591 and 584 slots.
+# (sessions, per-session context_length): docs/architecture.md § 8.1's TESTS row, 591, 591 and 584 slots.
 SPEED_CONFIGS = ((1, 131072), (8, 16384), (32, 4096))
 QUALITY_CONFIGS = {
     "one-session": (),
@@ -108,7 +108,7 @@ def min_window_tokens(tokens: int) -> int:
 
 def chunk_stall_ms(timelines: list[Timeline], w: tuple[float, float]) -> list[float]:
     """The `ms` of every session's tokens after its first that arrive at or before W's start: while later sessions
-    still prefill, each such interval holds another session's prefill call (docs/architecture.md § 8.2.5 rule 1)."""
+    still prefill, each such interval holds another session's prefill call (docs/architecture.md § 8.1.3 rule 1)."""
     return [m for t in timelines for a, m in zip(t.arrivals[1:], t.ms[1:], strict=True) if a <= w[0]]
 
 

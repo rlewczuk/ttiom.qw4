@@ -35,13 +35,13 @@ PACK_D, ENGRAM_D = 1 << 24, 1 << 16
 
 @pytest.fixture(autouse=True)
 def _fixture_model_in_registry(monkeypatch):
-    # test/loader/make_fixtures.py's synthetic out/model uses general.name "DeepSeek-V4.1-Flash-1017" and v1 coded-pack.
+    # test/loader/make_fixtures.py's synthetic out/model uses general.name "Synthetic-Test-Model" and v1 coded-pack.
     files = tuple(
         dataclasses.replace(f, major=1) if f.role == "coded-pack" else f for f in RULES.files if not f.optional
     )
     synthetic = types.SimpleNamespace(
         model_type="synthetic_loader_fixture",
-        manifest_name="DeepSeek-V4.1-Flash-1017",
+        manifest_name="Synthetic-Test-Model",
         files=files,
         config_keys={"config.hf": "config.json", "config.inference": "inference/config.json"},
         shape=RULES.shape,
@@ -435,7 +435,7 @@ def test_quick_check_names_a_model_no_rules_know(copy, shape):
 
 
 def test_quick_check_holds_another_model_to_its_own_files_and_shape(shared, shape, tmp_path, monkeypatch):
-    """A stub Model of a Device Pack and a Usage Profile only (no Engram File, ISTA, Coded or Host Pack): its directory
+    """A stub Model of a Device Pack and a Usage Profile only (no Engram File or Coded Pack): its directory
     passes on its rules' files and shape alone. The two files are links to the shared ones; the test writes only the
     manifest. Its config_keys are read only with a Coded or Host Pack (the next test)."""
     roles = {f.role: f for f in RULES.files}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's RoPE (docs/MODELS.md § 6.4): the first 64 of a head's 256 dims (head_dim · partial_rotary_factor) at θ
+// Qwen's RoPE: the first 64 of a head's 256 dims (head_dim · partial_rotary_factor) at θ
 // rope_theta, no YaRN, no inverse rotation; after the converter's per-head permutation they are the last 64 dims in
 // adjacent pairs, which the shared dense::rope rotates.
 

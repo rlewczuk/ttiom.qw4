@@ -152,7 +152,7 @@ public:
     bool breakdown_timed() const;       // perf.breakdown
     std::int64_t sweep_tokens() const;  // a prompt call's limit: info.sweep_tokens
     std::int32_t sessions() const;      // the sessions key
-    // A generate's Restore Point targets for its prompt `ids` from its restored R (docs/architecture.md § 8.2.5
+    // A generate's Restore Point targets for its prompt `ids` from its restored R (docs/architecture.md § 8.1.3
     // rule 7); {} while the Prompt Cache is off.
     CacheTargets cache_targets(std::span<const std::int32_t> ids, std::int64_t R) const;
 

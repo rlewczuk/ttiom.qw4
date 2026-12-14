@@ -6,7 +6,7 @@
 // initial load every (layer, expert) has an Expert Cache slot, and s1's chunk-schedule calls (the 96-row Chunk at R
 // 512, 8 Decode steps) with golden ffn.x, router.picks and router.weights at all 40 layers give hot_picks =
 // routed_picks, host_picks = offline_picks = 0. Prints the largest S_l, the scan bytes, the initial load time and, per
-// decode step, the Hot pick table (L2) writes and bytes (docs/architecture.md § 3.7 row L2: mask 2·S_l B, weights
+// decode step, the Hot pick table (L2) writes and bytes (docs/architecture.md § 3.5 row L2: mask 2·S_l B, weights
 // 4,096·S_l B).
 
 #include <doctest/doctest.h>

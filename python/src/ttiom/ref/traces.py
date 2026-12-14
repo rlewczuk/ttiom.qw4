@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Write REF routing traces and read any routing trace, as docs/formats.md § Routing trace defines them.
 
-Imports numpy and the standard library only: tools/golden uses it without the rest of ttiom.
+Imports numpy and the standard library only: standalone tools use it without the rest of ttiom.
 """
 
 import dataclasses

@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 
 project(ttiom
     VERSION 0.0.1
-    DESCRIPTION "Inference engine for DeepSeek-V4.1-Flash on a Tenstorrent Blackhole card and a Zen 5 CPU"
+    DESCRIPTION "Inference engine for Qwen4-35B-A3B on a Tenstorrent Blackhole card and a Zen 5 CPU"
     LANGUAGES CXX C
 )
 

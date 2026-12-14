@@ -47,7 +47,7 @@ struct LedgerInputs {  // all plain numbers; the last three keep their defaults 
     std::vector<std::uint64_t> slot_bytes{};  // per (layer, expert), layer-major; empty: no classes
     std::uint64_t host_form_scratch = 0;      // HostForm::scratch_bytes(max(R, sweep_tokens))
     int sweep_tokens = 0;                     // prefill.sweep_tokens resolved; <= R: no sweep
-    // The Host Form's kernel scratch a row that the prefill-window slope holds at R (IQ2_XS 21,912 B; MXFP4 0, whose
+    // The Host Form's kernel scratch a row that the prefill-window slope holds at R (MXFP4/BFP8_b 0, whose
     // scratch is in host_form_scratch): the prefill-sweep entry counts it for the sweep's rows past R.
     std::uint64_t sweep_row_scratch = 0;
     std::uint32_t reserve_floor = 0;       // reader lanes + CPU workers

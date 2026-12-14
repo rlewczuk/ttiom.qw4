@@ -6,7 +6,7 @@ golden sets' fp32 logits on the report's positions (007-QWEN4-35B/QWEN-STACK/FRE
 Run in the Teacher's venv, with the ram and gpu locks (docs/REFDATA.md § Qwen Teacher):
   scripts/qwen4-teacher run python test/model/free_mxfp4_ref.py --checkpoint DIR [--quant SPEC]... --out F.json
 Each --quant is one configuration on the same load (`none` for none); the default is `none` only. On a checkpoint
-decoded from the Coded Pack (python/tests/qwen4/convert/decoded_checkpoint.py) with the device's quant spec it gives h,
+decoded from the Coded Pack (python/tests/convert/decoded_checkpoint.py) with the device's quant spec it gives h,
 the constants of layer_drivers.cpp's free KL bound.
 
 No automated test: the only check is that `--quant none` on the original checkpoint reproduces the ceiling report's
@@ -27,7 +27,7 @@ from ttiom_qwen4_teacher.precision import Precision
 from ttiom_qwen4_teacher.teacher import Teacher
 
 PRECISION = "bf16+fp32:hc,qsa,indexer,router"  # the ceiling's (ceiling report manifests)
-# REAL-BUILD's mx-set-ceil spec: the Device Pack's dense, KV and Engram mix (docs/MODELS.md § the Device Pack)
+# REAL-BUILD's mx-set-ceil spec: the Device Pack's dense, KV and Engram mix (docs/formats.md § Device Pack)
 DEVICE_QUANT = "dense=bfp8,qsa_o=bf16,gdn_qkv=bf16,gdn_out=bf16,hc_mix_down=bf16,kv=bfp8tc,index_keys=bfp8tc,engram=q8_0"
 _REPO = Path(__file__).resolve().parents[2]
 

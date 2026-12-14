@@ -39,7 +39,7 @@ public:
 
     // Bytes allocate_scan() takes for a largest layer of `slots` slots at the shape, at the p150a's 8 DRAM banks, each
     // buffer in whole bank rows (32 rows × (6 inter + 4 dim) B per slot where its pages are whole bank rows: 1,097,728
-    // B at DeepSeek's; more where they are not or 2 · inter > dim: 144 KiB at the mini Qwen's 64 / 64 with 1 to 4
+    // B at larger shapes; more where they are not or 2 · inter > dim: 144 KiB at the mini Qwen's 64 / 64 with 1 to 4
     // slots), plus, under a Hot kernel other than mxfp4_matmul (whose grouped mode reads one shared x), the compact
     // variant's 8 copies of x where a layer of `slots` has it (8 × 32 rows × 2 dim B: 1 MiB at Qwen's); MOE sizes the
     // Expert Cache budget with it before Policy::initial() settles (ARCH § 4.3).

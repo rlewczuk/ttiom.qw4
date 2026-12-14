@@ -62,7 +62,7 @@ TEST_SUITE("host_classes") {
         CHECK(b.record_class == std::vector<std::uint8_t>(std::size_t{40} * 384, 0));
     }
 
-    TEST_CASE("IQ2_XS at the default cap: § 10.3's seven classes") {
+    TEST_CASE("7-class sizes at the default cap: § 10.3's seven classes") {
         const HostBudget b = host_classes(kDefaultHostCache, iq2xs_slots(), kFloor, shipped());
         const std::vector<std::uint64_t> bytes = {kA, kB, kC, kD, kE, kF, kG};
         const std::vector<std::uint32_t> counts = {6'161, 2'321, 3'089, 1'553, 1'169, 401, 785};

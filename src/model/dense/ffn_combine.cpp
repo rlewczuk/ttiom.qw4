@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Qwen's combine (HF's Qwen4MoeTextSparseMoeBlock: experts + shared, in bf16; docs/architecture.md § 11.1 row 32), the
-// FFN tail of layer L after hooks.moe_combine(L, routed). Calibrated on DeepSeek's ffn_add.cpp, not shared with it.
+// FFN tail of layer L after hooks.moe_combine(L, routed).
 
 #include <cstdint>
 #include <optional>
@@ -16,7 +16,7 @@ namespace ttiom::models::qwen4 {
 namespace {
 
 // ffn_y = bf16(routed + shared_y): one program; fast_and_approximate_mode = false takes binary_ng's SFPU add, every
-// operand unpacked to fp32 DST, the packer rounding to bf16 RNE (DeepSeek's ffn_add.cpp, FFN-ADD-TF32); then widened
+// operand unpacked to fp32 DST, the packer rounding to bf16 RNE; then widened
 // exactly into GR's fp32 ffn_y.
 class FfnCombine final : public Stage {
 public:

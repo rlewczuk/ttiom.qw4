@@ -49,7 +49,7 @@ public:
     virtual bool joins_strings() const = 0;
 };
 
-// The fake Model's description (Model::fake_codec, docs/MODELS.md § 6.1): its ByteCodec's special tokens and the
+// The fake model's description (fake_codec): its ByteCodec's special tokens and the
 // ids of the fake's logit rows. Byte b is id 3 + b, so the specials are exactly ids 0-2 and 259 .. vocab − 1.
 struct FakeCodec {
     std::vector<std::pair<std::string, std::int32_t>> specials;  // text, id

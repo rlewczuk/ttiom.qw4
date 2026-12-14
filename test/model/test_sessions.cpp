@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // SESSIONS for Qwen: its whole 40-layer program (dense stages real, the production EngramStage, Routed Experts zeroed)
-// on LayerStack at 4 and 32 Sessions, on the support's FullStack (test/models/deepseek/test_stack_sessions.cpp's form).
+// on LayerStack at 4 and 32 Sessions, on the support's FullStack.
 // Suite case1 (4 Sessions): a plan of mixed steps traced = eager (role buffers, logits, every Session's rows and
-// point), each Session the same bits as its run alone in slot 3 − s (docs/architecture.md § 8.2.7 row 4, § 11.4), and
+// point), each Session the same bits as its run alone in slot 3 − s (docs/architecture.md § 8.1.5 row 4, § 11.4), and
 // a Session that holds state unchanged by a 32-row step and a chunk of other Sessions. Suite case2 (32 Sessions): the
 // 81 captures within the trace region and no allocation inside a step (§ 4.3). Expected values come from the same
 // Session run alone, never from the multi-Session run. Each suite shares one FullStack (context 4,096, chunk 2,048).
@@ -57,7 +57,7 @@ Config config(int sessions) {
     return Config{.context_length = kContext, .chunk_tokens = kChunkTokens, .sessions = sessions};
 }
 
-// DeepSeek's case 1 plan (test_stack_sessions.cpp) M1-M5 with reset(0), plus M6: a 32-row step of Sessions 0, 1 and
+// Case 1 plan: M1-M5 with reset(0), plus M6: a 32-row step of Sessions 0, 1 and
 // 3 while Session 2 holds 1,118 positions.
 Plan case1_plan(TokenFn tokens) {
     Plan p(std::move(tokens));
@@ -92,7 +92,7 @@ constexpr std::int64_t kCase1Logits[4] = {40, 47, 4, 46};   // each Session's lo
 // The idle checks by step (C: Sessions 0 and 1; M6: Session 2), in each of the two runs.
 const std::map<std::size_t, int> kCase1Idle{{2, 2}, {6, 1}};
 
-// DeepSeek's case 2 plan: B1, the mixed step B2, the chunk B3.
+// Case 2 plan: B1, the mixed step B2, the chunk B3.
 Plan case2_plan(TokenFn tokens) {
     Plan p(std::move(tokens));
     p.step({{0, Mode::Prefill, 0, 8}, {7, Mode::Prefill, 0, 8}, {19, Mode::Prefill, 0, 12}}, Logits::All);
@@ -192,7 +192,7 @@ TEST_SUITE("case1") {
         CHECK(full.traces().total_bytes <= full.traces().region_bytes);
     }
 
-    // Spec (a), (b) and (c), DeepSeek's case 1 shape. Replay = eager over the plan, every Session's rows and point in
+    // Spec (a), (b) and (c), case 1 shape. Replay = eager over the plan, every Session's rows and point in
     // the probe, the resets before their step; before and after each step, every Session that holds state and has no
     // row in it read and compared. Then Session s alone in slot 3 - s, from zeroed state (zero_session: both slots
     // start as the multi run's clear_sessions left them), its resets through FullStack::reset; its logits rows and its
@@ -285,7 +285,7 @@ TEST_SUITE("case1") {
 }
 
 TEST_SUITE("case2") {
-    // The 40-layer open at 32 Sessions: its 81 captures within the trace region, printed; then DeepSeek's case 2 plan
+    // The 40-layer open at 32 Sessions: its 81 captures within the trace region, printed; then case 2 plan
     // once as a warm-up, its four Sessions reset (FullStack::reset: the Engram Lookup's tail too), B1, and B2 and B3
     // under the allocation check and graph_peak.
     TEST_CASE("32 Sessions: the 81 captures fit the trace region, and a step allocates nothing") {

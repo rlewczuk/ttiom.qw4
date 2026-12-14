@@ -27,8 +27,8 @@
 
 namespace ttiom::test::qwen4 {
 
-// Routed Experts zeroed: combine writes [1, 1, R, 2048] fp32 TILE zeros (Qwen's width; DeepSeek's ZeroMoeHook is
-// 5,120 wide); cold_sum does nothing, so a Prefill Sweep runs.
+// Routed Experts zeroed: combine writes [1, 1, R, 2048] fp32 TILE zeros (Qwen4's width); cold_sum does nothing, so a
+// Prefill Sweep runs.
 class ZeroMoe final : public ttiom::dense::MoeHook {
 public:
     void prepare(const ttiom::dense::Context&) override;
@@ -136,7 +136,7 @@ ttiom::test::dense::ReplayProbe replay_probe(FullStack&);
 // Token of `stream` at `position`: a hash into [1,000, 101,000), the same at every call.
 std::int32_t token(int stream, std::int64_t position);
 
-// "1-min load L, io full avg60 P" from /proc (test/models/deepseek/support/model_stack.cpp's helper, a copy).
+// "1-min load L, io full avg60 P" from /proc.
 std::string machine_state();
 
 }  // namespace ttiom::test::qwen4

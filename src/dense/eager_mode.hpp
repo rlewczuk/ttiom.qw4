@@ -20,8 +20,8 @@
 #include "dense/points.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 
-// The test-only eager mode: probes and overrides at the points RUNTIME and the stages publish (DeepSeek's cache.*
-// state access: src/models/deepseek/dense/eager_state.hpp). Values are a step's valid rows, row-major; a width
+// The test-only eager mode: probes and overrides at the points RUNTIME and the stages publish. Values are a step's
+// valid rows, row-major; a width
 // flattens the point's trailing dims. All device traffic is on CQ0 and finishes before the call returns. In a Prefill
 // Sweep a point fires once per chunk: a probe holds each chunk's first read in chunk order, so the step's rows, and an
 // override of the step's rows gives each chunk its own (one of a point's own rows, e.g. the head's last row, as it is).

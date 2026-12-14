@@ -797,7 +797,7 @@ void add_head_tail(Table& t) {
 // ---- tile_row_read: ttiom::ops::read_tile_rows of Qwen's fp32 TILE logits [32, 248,320] (OP-TILE-ROW-READ) -------
 // row1: H's head row into [1, vocab]; rows<n>: rows [0, n) into [n, vocab] (row by row below
 // tile_row_read_dense_rows, else dense); against today's untilize + copy and an
-// untilize transient + write_rows of one row, at the same vocabulary (head_tail/* is at DeepSeek's).
+// untilize transient + write_rows of one row, at the same vocabulary (head_tail/* is at 129,280).
 
 void add_tile_row_read(Table& t) {
     constexpr std::uint32_t vocab = 248'320;  // Qwen's
@@ -1639,7 +1639,7 @@ struct MxWeights {
 };
 
 // The slots' pages of a matrix in a form and their decode, made once per run, in parallel (~0.2 s a slot at
-// DeepSeek's shapes).
+// larger synthetic shapes).
 const std::vector<MxWeights>& mx_weights(
     const MxShape& m, MxForm form = MxForm::mxfp4, std::uint32_t count = kMxSlots) {
     static std::map<std::string, std::vector<MxWeights>> cache;
@@ -1931,7 +1931,7 @@ void add_mxfp4_matmul(Table& t) {
                     {std::format("mxfp4_matmul/{}-grouped-mg{}-g{}", m.name, mg, n), 20, bytes(m, n), make, n * mg});
             }
         }
-        // The compact path (DECODE-MOE-COMPACT): 8 groups on 6 distinct slots (DeepSeek's k) and 2 repeats of the
+        // The compact path (DECODE-MOE-COMPACT): 8 groups on 6 distinct slots and 2 repeats of the
         // last, x copied into each group (before OP-MXFP4-MATMUL-COMPACT) or shared; -g6: the 6 alone; -g8-pad: the
         // 6 and 2 padding groups (kMxfp4Pad, the compact path since). Down reads per-group h, never a shared x: its
         // groups are copied, the 6 alone or with 2 padding groups.
@@ -2561,7 +2561,7 @@ void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
 }
 
 // "1-min load <l>, io full avg60 <p>", as the model benchmarks' machine_state()
-// (test/models/deepseek/support/model_stack.hpp), whose library brings doctest's main.
+// (test/model/support/), whose library brings doctest's main.
 std::string machine_state() {
     std::string load, io;
     std::ifstream("/proc/loadavg") >> load;

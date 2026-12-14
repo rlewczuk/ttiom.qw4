@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's stage interfaces and what a stage sees (docs/MODELS.md § 6.3; GR's spec § How a sibling adds its stage). A
+// Qwen's stage interfaces and what a stage sees (docs/architecture.md § 11). A
 // stage is made from StageEnv& by its owner's factory, allocates its own scratch, and fills one slot of Program
 // (program.cpp's constructor). Below, the helpers the stages share.
 

@@ -13,7 +13,7 @@ set(generate ${UV_EXECUTABLE} run --project python --frozen python -B test/loade
 # OUTPUT: ~618 MiB (the next test ~41 MiB, its _full variant the same 618), a generated input in the machine-wide cache,
 # written again only when the generator or ttiom's Python change. That large because the loader reads every format it
 # must handle: the Pack and Coded Pack variants of at least D (16 MiB, fixed by the format) each (~325 and ~84 MiB), the
-# ISTA shards and the Model Directory (its Coded Pack 22 MiB, its Host Pack 20 MiB), the two mini Qwen directories
+# synthetic Model Directory (its Coded Pack 22 MiB), the two mini Qwen directories
 # (51 MiB with the converter's BFP8_b pack, 34 MiB without), and the mini Qwen directory's two hand-built version 2
 # Coded Packs (~33 MiB; its other directories are hard links). The 19 Host Pack variants are hollow (their filler and
 # records file holes): 156 KiB on disk. pytest_host_convert reads it too (python/tests/convert/test_verify.py,
@@ -87,7 +87,7 @@ set_tests_properties(host_loader PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 
 # Qwen's real Model Directory with model_by_id("qwen4").files(): open, both Coded Packs' forms and versions, and 64
 # random tensors of the Pack and 64 matrices of each Coded Pack verified, ≤ 10 s, writes nothing; exits 77 while it has
-# no manifest.json (built by python/tests/qwen4/convert/test_model.py's commands).
+# no manifest.json (built by python/tests/convert/test_model.py's commands).
 ttiom_add_test(NAME model_loader_qwen4dir
                COMMAND test_loader --test-suite=model --test-case=qwen4dir:*
                LABEL model NEEDS TTIOM_QWEN4_MODEL_DIR)

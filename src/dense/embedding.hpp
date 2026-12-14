@@ -41,7 +41,7 @@ struct E0Region {
 };
 
 // The writes of a step of `rows` valid rows after one of `prev_rows` on the same shape: the data rows, then
-// the rows that turned into padding (docs/architecture.md § 3.7).
+// the rows that turned into padding (docs/architecture.md § 3.5).
 std::vector<E0Region> e0_regions(int prev_rows, int rows);
 
 // The head of segment A_0: embed_rows [1,1,R,W] bf16 ROW_MAJOR, tilized, in fp32, as the 4 streams of

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's description against 007-QWEN4-35B/QWEN-CODEC's Spec (§ Model description, § Codec and end tokens, § Fake
-// Qwen) and docs/MODELS.md § 6.1.
+// Qwen4 model descriptor and invariants against 007-QWEN4-35B/QWEN-CODEC's Spec (§ Model description, § Codec and
+// end tokens).
 
 #include <doctest/doctest.h>
 

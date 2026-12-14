@@ -60,7 +60,7 @@ class Entry:
     ne: tuple[int, ...]  # GGUF order
     bytes: int  # the payload, exactly the GGUF size of ne
     offset: int  # absolute, in the file
-    sources: tuple[str, ...]  # weight then scale, or the ISTA tensor
+    sources: tuple[str, ...]  # weight then scale, or single tensor
     source_file: int  # index into the file's source.files
     format: Format | None = None  # Pack only
     orientation: Orientation | None = None
@@ -447,7 +447,7 @@ def _jsonable(x):
 
 def plan_hash(plan: Plan, src: "Sources") -> str:
     """The cs_hex over the plan, the converter, the sources' names, sizes and mtimes and the Model's other hashed
-    sources (src.hashed(): DeepSeek's ISTA headers): what a resumed build must find unchanged."""
+    sources (src.hashed()): what a resumed build must find unchanged."""
     sources: dict = {"checkpoint": src.checkpoint.stat()}
     profile = next((Path(c.path) for c in plan.copies if c.name == PROFILE_FILE), None)
     if profile is not None:

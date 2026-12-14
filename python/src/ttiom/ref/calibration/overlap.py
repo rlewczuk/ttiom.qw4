@@ -125,7 +125,7 @@ class Shared:
 
 
 class Overlap:
-    """A reference Grams and the stoplist its shared grams are exempt by (empty for DeepSeek)."""
+    """A reference Grams and the stoplist its shared grams are exempt by."""
 
     def __init__(self, grams: Grams, stop: frozenset[bytes] = frozenset()):
         self.grams, self.stop = grams, stop

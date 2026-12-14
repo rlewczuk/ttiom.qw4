@@ -452,7 +452,7 @@ struct Run {
 
 Run run_setup;
 
-// The runner's MoE hook over the target's (DeepSeek's zero hook, Qwen's MoeStep). It reads the profiler after every
+// The runner's MoE hook over the target's (Qwen's MoeStep). It reads the profiler after every
 // second B_L that runs eagerly while `reading` (open's warm-ups and the prefill warm-up chunk; a fill chunk is drained
 // once after it instead), so their thousands of eager programs never fill the profiler's buffers; never inside a
 // capture, and never in a replay, which calls no hook. While recording a profiled prefill chunk it notes the next

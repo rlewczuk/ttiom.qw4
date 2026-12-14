@@ -73,7 +73,7 @@ private:
     std::int64_t next_pos_ = 0;
 };
 
-inline constexpr int kSessions = 32;  // Sessions a step's rows may name (docs/architecture.md § 8.2.4)
+inline constexpr int kSessions = 32;  // Sessions a step's rows may name (docs/architecture.md § 8.1.2)
 
 // One Hasher per Session over the same policy, for steps whose rows belong to several Sessions. Borrows the policy.
 class SessionHashers {

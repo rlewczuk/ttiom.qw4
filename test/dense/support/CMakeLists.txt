@@ -4,8 +4,7 @@
 # fixture (device_fixture.hpp), TRACE's allocation check and the Sessions tests' step checks
 # (alloc_check.hpp), its replay = eager check over a Model's probe (replay_compare.hpp),
 # CAPTURE-ALLOC-GUARD's transients check (transients.hpp) and ROWS' plans over several Sessions
-# with their runs alone (session_plan.hpp; each Model reads its own Session state). DeepSeek's dense test
-# support is ttiom_deepseek_test_support (test/models/deepseek/support/).
+# with their runs alone (session_plan.hpp; the model reads its own Session state).
 
 add_library(ttiom_dense_test_support STATIC
         alloc_check.cpp

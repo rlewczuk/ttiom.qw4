@@ -351,7 +351,7 @@ std::vector<float> seeded_staging(int rows, int width, int n, int kind, std::uin
 
 }  // namespace
 
-TEST_CASE("route_rows equals the partial_sort reference bit for bit at Qwen's and DeepSeek's shapes") {
+TEST_CASE("route_rows equals the partial_sort reference bit for bit at Qwen's and 384-expert shapes") {
     struct Shape {
         const char* name;
         int n, k, width;
@@ -362,8 +362,8 @@ TEST_CASE("route_rows equals the partial_sort reference bit for bit at Qwen's an
     const Shape shapes[] = {
         {"qwen", 256, 8, 1280, 1.0f, false, 0},
         {"qwen+alt", 256, 8, 1280, 1.0f, false, 4},
-        {"deepseek", 384, 6, 2944, 1.5f, true, 0},
-        {"deepseek+alt", 384, 6, 2944, 1.5f, true, 6},
+        {"e384-k6", 384, 6, 2944, 1.5f, true, 0},
+        {"e384-k6+alt", 384, 6, 2944, 1.5f, true, 6},
     };
     std::uint32_t seed = 20261213;
     for (const Shape& sh : shapes) {

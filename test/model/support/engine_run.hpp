@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The in-process engine harness on Qwen (RUNTIME/ENGINE § Harness; reused by QWEN-STACK/ASSEMBLY): Engine over
-// make_device_backend on $TTIOM_QWEN4_MODEL_DIR, requests from a driver thread, score logits after run(), as
-// test/engine/test_engine_cache_ssd_model.cpp's run_engine does on DeepSeek.
+// The in-process engine harness on Qwen4 (RUNTIME/ENGINE § Harness; reused by QWEN-STACK/ASSEMBLY): runs Engine over
+// make_device_backend on $TTIOM_QWEN4_MODEL_DIR with requests from a driver thread and score logits after run().
 
 #pragma once
 

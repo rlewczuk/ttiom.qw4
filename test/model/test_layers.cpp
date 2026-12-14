@@ -155,7 +155,7 @@ void fast_entry(const std::string& entry, t::LayersStack& stack, const std::stri
 }  // namespace
 
 TEST_SUITE("host") {
-    TEST_CASE("to_steps: DeepSeek's rule over qwen4-fast's schedules") {
+    TEST_CASE("to_steps: step mapping over qwen4-fast's schedules") {
         const std::vector<std::int32_t> s1 = ids(104), l1 = ids(2'568);
         const t::Run& fs1 = t::qwen4_fast().runs.at(0);
         const t::Run& fl1 = t::qwen4_fast().runs.at(1);

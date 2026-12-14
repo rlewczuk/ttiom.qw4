@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's per-Session device state (docs/MODELS.md § 6.5): one slot per state part, in the Restore Point's order
-// (§ 6.6), each filled by its owner in Recipe::load, and the KV I/O over them (kv_io.hpp).
+// Qwen4's per-Session device state: one slot per state part, in the Restore Point's order
+// (docs/architecture.md § 8.1.7), each filled by its owner in Recipe::load, and the KV I/O over them (kv_io.hpp).
 
 #pragma once
 

@@ -68,7 +68,7 @@ constexpr double kEmuBound = 0.03;      // all Hot and mixed against the emulati
 constexpr double kEmuColdBound = 0.01;  // all Cold against the emulation (the host's MXFP4 kernel)
 constexpr double kEmuPcc = 0.9995;
 constexpr double kGoldenMargin = 0.02;  // all Hot: device error to golden ≤ the emulation's + this
-constexpr double kShareMin = 0.35, kShareMax = 0.65, kBothMin = 0.80;  // mixed (DeepSeek's moe_direct)
+constexpr double kShareMin = 0.35, kShareMax = 0.65, kBothMin = 0.80;  // mixed (moe_direct)
 constexpr float kSentinel = 7.25F;  // out before each direct call: padding rows must read back 0
 const std::vector<std::string> kPoints = {"routed.out", "ffn.y"};
 
@@ -230,7 +230,7 @@ std::vector<int> all_hot(int layer) {
     return u;
 }
 
-// U by pick count, descending, ties to the lower id; every second one from the first (DeepSeek's rule).
+// U by pick count, descending, ties to the lower id; every second one from the first.
 std::vector<int> mixed(int layer) {
     const std::map<int, int> count = pick_counts(layer);
     std::vector<int> u = all_hot(layer);

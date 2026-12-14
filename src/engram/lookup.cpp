@@ -141,7 +141,7 @@ void Lookup::begin(const dense::Step& step) {
     s.timings.rows = n * layers * s.columns;
     s.rows = n;
 
-    // A shared step whose row 0 is a decode row is still a batch of rows (docs/architecture.md § 8.2.4).
+    // A shared step whose row 0 is a decode row is still a batch of rows (docs/architecture.md § 8.1.2).
     const Path path = n == 1 && step.mode == dense::Mode::Decode ? Path::Decode : Path::Batch;
     s.path = path;
     for (std::size_t t = 0; t < layers; ++t) {

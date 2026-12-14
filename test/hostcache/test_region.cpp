@@ -235,7 +235,7 @@ TEST_SUITE("host_cache") {
         }
     }
 
-    TEST_CASE("host_cache: metadata: the IQ2_XS default fits § 10.8's 983,040 B") {
+    TEST_CASE("host_cache: metadata: the 7-class default fits § 10.8's 983,040 B") {
         const std::uint64_t bytes = HostCache::metadata_bytes(40, 384, 15'377);
         MESSAGE("metadata at 40 × 384 and 15,377 slots: " << bytes << " B");
         CHECK(bytes <= 983'040);

@@ -16,7 +16,7 @@ namespace ttiom::models::qwen4 {
 
 namespace {
 
-// tt-metal does not clear DRAM, and the first steps read rows no write touched (docs/architecture.md § 3.7).
+// tt-metal does not clear DRAM, and the first steps read rows no write touched (docs/architecture.md § 3.5).
 ttnn::Tensor zeros(
     ttnn::MeshDevice& device,
     int R,

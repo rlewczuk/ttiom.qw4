@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's step tables (docs/MODELS.md § 6.3 item 7): named u32 ROW_MAJOR device tables, each added by its owner at
+// Qwen's step tables: named u32 ROW_MAJOR device tables, each added by its owner at
 // stage construction (GR's positions and head_row by the program), with host values per chunk of a step that the
 // owners fill in the host phase. A table is written only when its bytes changed.
 

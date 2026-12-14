@@ -115,7 +115,7 @@ TEST_SUITE("host") {
     TEST_CASE("tokenizer: only gpt2 with the qwen4 pre-tokenizer is accepted") {
         auto g = tiny_vocab();
         CHECK_NOTHROW(g.tokenizer());
-        for (const char* bad_pre : {"deepseek-v3", "llama3"}) {
+        for (const char* bad_pre : {"gpt2", "llama3"}) {
             CAPTURE(bad_pre);
             g = tiny_vocab();
             g.values["tokenizer.ggml.pre"] = std::string(bad_pre);

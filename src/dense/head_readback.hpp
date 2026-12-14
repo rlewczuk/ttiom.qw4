@@ -13,7 +13,7 @@
 #include "dense/sampling.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 
-// The host part of a Model's head (dense::HeadStage's logits, sample and warm; docs/architecture.md § 3.6), over the
+// The host part of a Model's head (dense::HeadStage's logits, sample and warm; docs/architecture.md § 3.4), over the
 // head's device buffers: logits_rm [1,1,32,vocab] fp32 ROW_MAJOR (32 rows at R = 32, row 0 the head row after a
 // chunk), argmax_out [1,1,1,1] u32 ROW_MAJOR (the head row's argmax) and, at R = 32 only, argmax_rows [1,1,32,1] u32
 // ROW_MAJOR. It reads rows back (no device allocation) and samples on the host (sampling.hpp) except an unconstrained

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The host memory ledger (docs/architecture.md § 10.8). The Model's measured constants come in LedgerInputs::model
-// (DeepSeek's in src/models/deepseek/model.cpp); the others' sources are
+// (in src/model/model.cpp); the others' sources are
 // .cswd/issues/005-SSD-STREAMING/RSS-BASELINE/findings.md § Ledger table (not committed).
 
 #include "memory_ledger.hpp"

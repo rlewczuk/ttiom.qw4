@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's Prompt Cache through the engine on the device (QWEN-STACK/ASSEMBLY; DeepSeek's test/engine/
-// test_engine_cache_exact.cpp and test_engine_cache_ssd_model.cpp on Qwen), in process on RUNTIME's harness
+// Qwen4's Prompt Cache through the engine on the device (QWEN-STACK/ASSEMBLY), in process on RUNTIME's harness
 // (support/engine_run.hpp), Reproducible Mode with prompt_cache.reproducible. A ForwardBackend over the device backend
 // reads a Session's state as the engine saves each point and right after each restore, and records the prompt calls.
 //
@@ -109,7 +108,7 @@ State read_state(ttiom::engine::Backend& b, std::int32_t s, std::int64_t R) {
 }
 
 // The first difference between rows [0, R) of two read_rows payloads from row 0 (any lengths covering R), as "QSA
-// layer l, <part> group g, row r"; empty: none. The payload is layer-major (docs/MODELS.md § 6.6): per QSA layer K
+// layer l, <part> group g, row r"; empty: none. The payload is layer-major (src/model/kv_layout.hpp): per QSA layer K
 // head 0, K head 1, V head 0, V head 1, each its groups' tiles, then its pooled key rows. A row's bytes in a tile are
 // kv_layout::slice_runs'; a pooled key k counts once whole (4k + 4 <= R; the unfinished one is the point's). The last
 // group's rows at and past R are left out: they are not part of the state at R.

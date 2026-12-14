@@ -316,7 +316,7 @@ public:
         ix_dt_(ix32_ ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16),
         eps_(static_cast<float>(env.args.rms_norm_eps)),
         hifi4_(dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4)),
-        // The scorer at DeepSeek's score_block config (bf16 Dest).
+        // The scorer config (bf16 Dest).
         score_{
             .math_fidelity = tt::tt_metal::MathFidelity::HiFi2,
             .math_approx_mode = false,

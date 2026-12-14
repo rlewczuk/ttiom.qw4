@@ -197,7 +197,7 @@ inline EngineRun spawn_engine(
     return run;
 }
 
-// DeepSeek's model runs: spawn_engine with kPreTableDefaults and kSmallCapNoFill before args.
+// Model runs: spawn_engine with kPreTableDefaults and kSmallCapNoFill before args.
 inline EngineRun run_engine(
     const std::vector<std::string>& args,
     const std::vector<nlohmann::json>& requests,

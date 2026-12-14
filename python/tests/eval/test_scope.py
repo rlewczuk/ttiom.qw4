@@ -121,7 +121,7 @@ def _pool_ledger(anonymous: int, pool: int) -> dict:
 
 
 def test_verdict_leaves_the_prompt_cache_host_pool_out():
-    # deepseek-bench-speed-8c-160-iq2_xs: the auto pool takes the slack and stays untouched (old ratio 1.107)
+    # bench-speed-8c-160: the auto pool takes the slack and stays untouched (old ratio 1.107)
     cap, anonymous, pool = 171_798_691_840, 168_084_263_824, 15_782_117_376
     samples = [{"VmRSS": rss, "anon": rss, "after_fill": True} for rss in (151.8e9, 151.9e9, 152.0e9)]
     v = scope.verdict(samples, cap, _pool_ledger(anonymous, pool), False)

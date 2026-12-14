@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The layer recipe (docs/MODELS.md § 6.3): what a Model gives the shared LayerStack Runtime. The Runtime keeps the
+// The layer recipe (docs/architecture.md § 11): what the model gives the shared LayerStack Runtime. The Runtime keeps
 // run and sweep loops, the traces, the readbacks and the hook phases; a Model's recipe and its per-shape program
 // say what each segment enqueues.
 

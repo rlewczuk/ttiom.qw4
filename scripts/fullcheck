@@ -148,7 +148,7 @@ step_clang() {
 # 11,506 s of 2026-11-08 (002-ENGINE/EVAL/FULL-TESTS) plus what it did not run then:
 # pytest_model_ram's 4,501 s, segment_profile 97 s, opbench 21 s, engine_sessions4 204 s,
 # dense_sessions_model 232 s and the batch_* entries' 7,081 s (their registrations; batch_repro
-# 1,846 s; batch_bench and batch_quality at IQ2_XS, 2026-12-10) and moe_overlap_miss 334 s (2026-12-10). The JUnit file keeps every test's output and time, the skipped ones' too.
+# 1,846 s; batch_bench and batch_quality, 2026-12-10) and moe_overlap_miss 334 s (2026-12-10). The JUnit file keeps every test's output and time, the skipped ones' too.
 step_full() {
     local log=$1 b=$out/full
     configure_build "$b" "$log" -DTTIOM_TEST_TAKE_LOCKS=ON || return 2

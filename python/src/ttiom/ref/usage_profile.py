@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read and write the Usage Profile of docs/formats.md § Usage Profile.
 
-Imports numpy and the standard library only: tools/golden and CONVERT use it without the rest of ttiom.
+Imports numpy and the standard library only: standalone tools and CONVERT use it without the rest of ttiom.
 """
 
 import struct
@@ -42,7 +42,7 @@ def _encode(text: str, width: int, name: str) -> bytes:
 
 
 def _check_sums(profile: UsageProfile, layers: int) -> None:
-    """Layer 0 sums to k * tokens, every later layer to a multiple of k of at most that: prefill.layer_skip's
+    """Layer 0 sums to k * tokens, every later layer to a multiple of k of at most that: skipped rows'
     skipped rows count no picks past the skip source (docs/formats.md § Usage Profile)."""
     want = profile.k * profile.tokens
     sums = profile.counts[:layers].sum(axis=1, dtype=np.uint64)

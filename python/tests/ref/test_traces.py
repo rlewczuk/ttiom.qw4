@@ -28,7 +28,7 @@ def _reading_example():
 
 doc_read_trace = _reading_example()
 QUIET_NAN = 0x7FC00000
-DEEPSEEK = {"writer": "ttiom.ref calibration", "experts": 384, "model": "DeepSeek-V4.1-Flash-1017"}
+SYNTHETIC = {"writer": "ttiom.ref calibration", "experts": 384, "model": "Synthetic-Model-384E"}
 
 
 def _routing(layers, tokens, k=6, seed=0):
@@ -40,7 +40,7 @@ def _routing(layers, tokens, k=6, seed=0):
 
 
 def _write(path, documents, layers=2, **kw):
-    with TraceWriter(path, layers, **(DEEPSEEK | kw)) as w:
+    with TraceWriter(path, layers, **(SYNTHETIC | kw)) as w:
         for doc in documents:
             w.document(*doc)
 
@@ -83,7 +83,7 @@ def test_writer_header(tmp_path):
     assert len(data) == 128
     assert data[:8] == b"TTIOM-RT"
     assert struct.unpack_from("<HHIQHHI", data, 8) == (1, 0, 128, 0, 40, 384, 0)
-    assert data[32:64] == b"DeepSeek-V4.1-Flash-1017".ljust(32, b"\0")
+    assert data[32:64] == b"Synthetic-Model-384E".ljust(32, b"\0")
     assert data[64:128] == b"ttiom.ref calibration".ljust(64, b"\0")
     assert traces.read_header(path) == {
         "version": (1, 0),
@@ -91,7 +91,7 @@ def test_writer_header(tmp_path):
         "start_unix_ns": 0,
         "layers": 40,
         "experts": 384,
-        "model": "DeepSeek-V4.1-Flash-1017",
+        "model": "Synthetic-Model-384E",
         "writer": "ttiom.ref calibration",
     }
 
@@ -116,9 +116,9 @@ def test_writer_strings_fill_their_field_and_no_more(tmp_path):
     assert traces.read_header(tmp_path / "t.rt")["model"] == "m" * 32
     assert traces.read_header(tmp_path / "t.rt")["writer"] == "w" * 64
     with pytest.raises(ValueError, match="model"):
-        TraceWriter(tmp_path / "m.rt", 2, **(DEEPSEEK | {"model": "m" * 31 + "é"}))
+        TraceWriter(tmp_path / "m.rt", 2, **(SYNTHETIC | {"model": "m" * 31 + "é"}))
     with pytest.raises(ValueError, match="writer"):
-        TraceWriter(tmp_path / "w.rt", 2, **(DEEPSEEK | {"writer": "w" * 65}))
+        TraceWriter(tmp_path / "w.rt", 2, **(SYNTHETIC | {"writer": "w" * 65}))
 
 
 def _bad_documents():
@@ -137,7 +137,7 @@ def _bad_documents():
 
 @pytest.mark.parametrize(("case", "doc"), list(_bad_documents()), ids=[c for c, _ in _bad_documents()])
 def test_document_refuses(tmp_path, case, doc):
-    with TraceWriter(tmp_path / "t.rt", 2, **DEEPSEEK) as w, pytest.raises(ValueError):
+    with TraceWriter(tmp_path / "t.rt", 2, **SYNTHETIC) as w, pytest.raises(ValueError):
         w.document(*doc)
 
 
@@ -406,7 +406,7 @@ def test_read_trace_reads_a_2_1_file_as_its_2_0_file(tmp_path):
 
 @pytest.mark.parametrize("module", [traces, usage_profile], ids=lambda m: m.__name__)
 def test_codecs_import_only_numpy_and_the_standard_library(module):
-    """tools/golden and CONVERT import them without torch or the rest of ttiom."""
+    """Standalone tools and CONVERT import them without torch or the rest of ttiom."""
     allowed = sys.stdlib_module_names | {"numpy", "__future__"}
     tree = ast.parse(open(module.__file__, encoding="utf-8").read())
     imported = []

@@ -339,7 +339,7 @@ TEST_SUITE("device") {
              "prompt_cache.device.sessions=1"}));
     }
 
-    // docs/architecture.md § 8.2.1: under "auto", a smallest layer below 2 slots fails startup.
+    // docs/architecture.md § 8.1.1: under "auto", a smallest layer below 2 slots fails startup.
     TEST_CASE("slot_floor_failure: the floor of 2 slots in every layer, under the \"auto\" budget only") {
         const std::optional<std::uint64_t> automatic;
         std::vector<std::uint32_t> layers(40, 2);

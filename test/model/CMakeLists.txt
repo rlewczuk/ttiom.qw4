@@ -152,7 +152,7 @@ if(UV_EXECUTABLE)
   ttiom_add_test(NAME host_qwen4_recipe_config COMMAND test_qwen4_recipe --test-suite=config
                  LABEL host NEEDS TTIOM_QWEN4_CHECKPOINT_DIR)
 
-  # The real engram.gguf in $TTIOM_QWEN4_MODEL_DIR (built by python/tests/qwen4/convert/test_model.py's command):
+  # The real engram.gguf in $TTIOM_QWEN4_MODEL_DIR (built by python/tests/convert/test_model.py's command):
   # 4,096 rows (the first, the last, each shard's last, random) read by RowReader with Qwen's RowFormat equal
   # engram_sample.py's rtn decode of the checkpoint rows. The sample reads 4,096 rows of the checkpoint and writes
   # 1 MiB; the model case exits 77 without engram.gguf. Both a few seconds.
@@ -504,14 +504,14 @@ ttiom_add_test(NAME qwen4_trace_long COMMAND test_qwen4_trace --test-suite=long
 # qwen4_qsa's "padded rows" and "set independence", qwen4_engram_device's "a padded 32-row step changes only its own
 # Session's slot" and "two Sessions in one 32-row step", and qwen4_trace. Over 10 s: the 40-layer open (5 s quiet,
 # 9-12 s at load 13) and the plan runs.
-# qwen4_sessions (suite case1): a host check of the plan (DeepSeek's case 1 plus M6, a 32-row step with Session 2
+# qwen4_sessions (suite case1): a host check of the plan (M1-M5 plus M6, a 32-row step with Session 2
 # idle); traced = eager over it (role buffers, logits, every Session's rows and point) with every idle Session that
 # holds state compared before and after its step (C: 2, M6: 1, in each run), then, in the same case, each Session
 # alone in slot 3 - s, its logits rows, rows and point bitwise equal. 12.6 s entry: open 4.9 s, passes 5.2 s, alone
 # runs 1.9 s (2026-12-11, warm kernel cache, 1-min load 2.2 -> 2.0, io full avg60 2.6); peak RSS 5.4 GB; writes
 # 0.3 MiB besides tt-metal's cache (15.3 MiB) and logs (2.8 MiB). Captures 24.8 MiB at 4 Sessions.
 # qwen4_sessions32 (suite case2): the open at 32 Sessions, 81 captures within the region, printed (24.9 MiB, largest
-# A_3 1.09 MiB); DeepSeek's case 2 plan: B2 allocates nothing (0 buffer allocations), B3's 500-row chunk dram peak
+# A_3 1.09 MiB); case 2 plan: B2 allocates nothing (0 buffer allocations), B3's 500-row chunk dram peak
 # 128 MiB < 600 MiB. 7.4 s entry: open 5.0 s, plan runs 1.8 s (2026-12-11, warm kernel cache, 1-min load 2.0 -> 1.9,
 # io full avg60 2.6 -> 2.8); peak RSS 1.9 GB; writes 0.4 MiB besides tt-metal's cache (15.0 MiB) and logs (2.8 MiB).
 # The binary unfiltered runs both suites (the second closes the first's stack), 19.6 s. Run each alone:
@@ -662,7 +662,7 @@ ttiom_add_test(NAME qwen4_engine_repro COMMAND test_qwen4_engine --test-case=eng
 # 360 s after the case starts (TIMEOUT 400). 137.0 s warm (2026-12-11, QWEN-RUNS/REPRO, run alone, load 16.6 -> 7.5,
 # io full avg60 15.6 -> 21.8; cache_slots 10,240 / 2,549, runs 57.6 / 36.7 / 20.9 s); peak RSS 19.6 GB; writes
 # 6.3 MiB besides tt-metal's logs (4.2 MiB). Host decode 129.5 ms a token at "auto", 89.9 at 4,096 (frozen at "auto"
-# 121.2; docs/MODELS.md § 6.11 item 6). Run alone, >= 16 GB RAM free:
+# 121.2). Run alone, >= 16 GB RAM free:
 #   scripts/device-run --device --ram --wait 1800 --timeout 1200 -- ctest --preset model -R '^qwen4_engine_repro_tier$'
 ttiom_add_test(NAME qwen4_engine_repro_tier COMMAND test_qwen4_engine --test-case=engine_repro_tier
                LABEL model TIMEOUT 400 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)

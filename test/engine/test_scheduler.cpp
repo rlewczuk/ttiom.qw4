@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The step choice (002-ENGINE/BATCH/SCHEDULER) against docs/architecture.md § 8.2.5's scheduling rules, one case
+// The step choice (002-ENGINE/BATCH/SCHEDULER) against docs/architecture.md § 8.1.3's scheduling rules, one case
 // per rule, on hand-made lanes. Expected choices are worked out from the rules' text.
 
 #include <doctest/doctest.h>
@@ -516,7 +516,7 @@ TEST_SUITE("sessions") {
     }
 }
 
-// Restore Points and the cuts (006-CACHE/POINTS, docs/architecture.md § 8.2.5 rule 7).
+// Restore Points and the cuts (006-CACHE/POINTS, docs/architecture.md § 8.1.3 rule 7).
 TEST_SUITE("sessions") {
     using Calls = std::vector<std::pair<std::int64_t, std::int64_t>>;  // [first, end)
 

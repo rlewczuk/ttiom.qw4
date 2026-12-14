@@ -50,7 +50,7 @@ struct PlanStep {
     ttiom::dense::Step step;
 };
 
-// DeepSeek's rule (test/models/deepseek/support/drivers.cpp to_steps): Chunk and Rows32 → Prefill, Score16 → Score
+// Step mapping rule: Chunk and Rows32 → Prefill, Score16 → Score
 // with Logits::All, Decode → Decode; outside Score, Logits::Last on a step reaching n_tokens − 1 or later, else None.
 // std::out_of_range for positions past the ids.
 std::vector<PlanStep> to_steps(

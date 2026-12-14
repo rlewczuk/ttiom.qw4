@@ -200,7 +200,7 @@ def test_sources_load_a_qwen_file(tmp_path):
     ("change", "message"),
     [
         (lambda d: d.pop("model"), "model"),
-        (lambda d: d.update(model="deepseek"), "model"),
+        (lambda d: d.update(model="other-model"), "model"),
         (lambda d: d["categories"].pop(sources.CODING_SESSION), "coding-session"),
         (
             lambda d: d.update(categories={sources.CODING_SESSION: 5} | d["categories"]),
@@ -640,7 +640,7 @@ def test_the_built_qwen_set_passes_check():
 
 
 # Run: uv run --project python pytest -m long python/tests/ref/test_calibration_qwen.py. CPU only, warm cache: Qwen
-# ~27 s / peak RSS 6.3 GB, DeepSeek ~22 s / 5.8 GB (2026-12-06); writes <= 20 MB to $TTIOM_DATA_DIR/staging/ besides
+# ~27 s / peak RSS 6.3 GB (2026-12-06); writes <= 20 MB to $TTIOM_DATA_DIR/staging/ besides
 # hard links.
 @pytest.mark.long
 @pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_QWEN4_CHECKPOINT_DIR")

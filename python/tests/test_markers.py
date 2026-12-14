@@ -70,35 +70,6 @@ def test_needs_errors_on_a_name_that_is_not_a_path_option(inner):
     result.stdout.fnmatch_lines(["*ValueError: TTIOM_MODELDIR is not a path option*"])
 
 
-REQUIRE_REFDATA_TEST = """
-def test_uses_refdata(require_refdata):
-    assert require_refdata.is_dir()
-"""
-
-
-def test_require_refdata_skips_while_ttiom_data_dir_is_unset(inner, monkeypatch):
-    monkeypatch.delenv("TTIOM_DATA_DIR", raising=False)
-    inner.makepyfile(test_ref=REQUIRE_REFDATA_TEST)
-    result = inner.runpytest("-rs", "test_ref.py")
-    result.assert_outcomes(skipped=1)
-    result.stdout.fnmatch_lines(["SKIPPED * needs TTIOM_DATA_DIR"])
-
-
-def test_require_refdata_skips_when_refdata_dir_is_missing(inner, monkeypatch, tmp_path):
-    monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path))
-    inner.makepyfile(test_ref=REQUIRE_REFDATA_TEST)
-    result = inner.runpytest("-rs", "test_ref.py")
-    result.assert_outcomes(skipped=1)
-    result.stdout.fnmatch_lines(["SKIPPED * refdata*"])
-
-
-def test_require_refdata_runs_when_refdata_dir_is_present(inner, monkeypatch, tmp_path):
-    (tmp_path / "refdata").mkdir()
-    monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path))
-    inner.makepyfile(test_ref=REQUIRE_REFDATA_TEST)
-    inner.runpytest("test_ref.py").assert_outcomes(passed=1)
-
-
 LOCK_TESTS = """
 import pytest
 

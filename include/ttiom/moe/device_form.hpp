@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The run's device form (docs/MODELS.md § 6.11 item 5): the Coded Pack whose pages are the Device Variants and the
+// The run's device form: the Coded Pack whose pages are the Device Variants and the
 // Hot kernel over them, made once at startup from host.form beside the Host Form (docs/architecture.md § 5).
 
 #pragma once

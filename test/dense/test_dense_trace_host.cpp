@@ -26,7 +26,7 @@ using ttiom::dense::TraceStats;
 
 namespace {
 
-constexpr int kLayers = 40;  // DeepSeek's
+constexpr int kLayers = 40;
 constexpr int kVocab = 129'280;
 const Config kConfig{.context_length = 4'096, .chunk_tokens = 2'048};
 

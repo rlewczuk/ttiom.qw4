@@ -31,7 +31,7 @@ dev = ["pytest>=9.2.0"]
 [tool.uv]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
-# torch comes from the PyTorch CUDA 13.0 index (sm_120 kernels), as tools/golden.
+# torch comes from the PyTorch CUDA 13.0 index (sm_120 kernels).
 [[tool.uv.index]]
 name = "pytorch-cu130"
 url = "https://download.pytorch.org/whl/cu130"

@@ -210,7 +210,7 @@ def test_summary_common_keys(run, summary):
     assert argv[-3:] == ["--set", "placement.profile.shipped_only=true", "--fake-backend"]
     assert summary["started"] <= summary["finished"]
     md = (out / "summary.md").read_text()
-    assert "default" in md and "cpu-repro" in md and "Strata" not in md  # Strata's KL is DeepSeek's (docs/PERF.md)
+    assert "default" in md and "cpu-repro" in md and "Strata" not in md
 
 
 def test_history_line(run, summary):

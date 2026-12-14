@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// A port of Strata's DeepSeek-V4.1 Expert Cache policy (MIT; THIRD_PARTY_NOTICES.md
+// A port of Strata's Expert Cache policy (MIT; THIRD_PARTY_NOTICES.md
 // § Strata): https://github.com/Niko1221/Strata at commit
 // 46c152a1310f77cd2f0ce2c7cd213962df14fe83, src/dsv41/ds4_model.cu:
 // - the constants, L1108-1114;

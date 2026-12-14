@@ -236,9 +236,9 @@ def test_build_fails_on_an_uncovered_position(tmp_path):
 
 
 def test_build_refuses_traces_of_another_models_header(tmp_path):
-    other = {"writer": "ttiom-golden trace", "experts": 384, "model": "DeepSeek-V4.1-Flash-1017"}
+    other = {"writer": "ttiom-teacher trace", "experts": 384, "model": "Other-Model-384E"}
     traces = _traced(tmp_path, layers=2, shape=other)
-    with pytest.raises(build.BuildError, match="header model 'DeepSeek-V4.1-Flash-1017' with 384 experts"):
+    with pytest.raises(build.BuildError, match="header model 'Other-Model-384E' with 384 experts"):
         build.build(traces, tmp_path / "out", tmp_path / "cal")
 
 

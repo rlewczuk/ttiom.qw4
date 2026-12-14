@@ -77,7 +77,7 @@ struct MoeInput {  // host phases: one layer of one step
 
 struct MoeDeviceInput {  // device phases: device tensors only
     int layer;
-    // [1,1,R,dim] bf16 TILE: the MoE input as the recipe made it (DeepSeek's: the ffn_norm output after FP8 rounding)
+    // [1,1,R,dim] bf16 TILE: the MoE input as the recipe made it
     const ttnn::Tensor& x;
     int chunk = 0;  // a Prefill Sweep's chunk (MoeInput::chunk); 0 in a chunk step
     // The variant of segment B_L being run or captured (MoeHook::route's; docs/architecture.md § 6.1); 0 at the chunk
@@ -180,7 +180,7 @@ public:
     // host fp32, 1 or rows × 129280, as Step::logits asked; with Logits::All and logit_rows the marked rows only, in
     // row order
     std::span<const float> logits();
-    // One id per entry, in order, each as if sampled alone (docs/architecture.md § 3.6). std::logic_error before any
+    // One id per entry, in order, each as if sampled alone (docs/architecture.md § 3.4). std::logic_error before any
     // step; std::invalid_argument, before any readback, for a mask of other than ⌈vocab / 64⌉ words, a row outside
     // [0, rows), a chunk's row other than rows-1, or invalid settings or penalties (dense::check_penalties).
     std::vector<int32_t> sample(std::span<const RowSample>);
@@ -193,8 +193,9 @@ public:
     int64_t position(int session) const;  // the Session's next start_pos; std::invalid_argument as reset
     int64_t position() const;             // position(0)
 
-    // A Session's KV as raw host bytes in the Model's KvPolicy layout (docs/MODELS.md § 6.6), between steps,
-    // through the recipe's SessionState (§ 6.5). Each throws std::invalid_argument for a session outside
+    // A Session's KV as raw host bytes in the model's KvPolicy layout, between steps,
+    // through the recipe's SessionState (docs/architecture.md § 8.1.7). Each throws std::invalid_argument for a session
+    // outside
     // [0, sessions), rows or R past context_length, or a buffer of another size, before any copy. The caller checks
     // reach (KvReachRule): which rows and points are exact. Rows [first, end) of the Session's KV; std::logic_error
     // while the state is stale (write_rows since the Session's last restore or reset).

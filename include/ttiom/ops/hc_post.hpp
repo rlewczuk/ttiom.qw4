@@ -20,7 +20,7 @@ namespace ttiom::ops {
 // | comb     | [1, 1, R, 512], element columns 32k read | FLOAT32             | TILE   | interleaved, DRAM or L1 |
 // | out      | [1, 1, R, 4·W], preallocated             | FLOAT32             | TILE   | interleaved, DRAM or L1 |
 //
-// R >= 32 and W are multiples of 32; the mixes are at split_sinkhorn's column pitch (comb column k = 4i + j), their
+// R >= 32 and W are multiples of 32; the mixes are at the 4x4 column pitch (comb column k = 4i + j), their
 // other elements ignored. The five tensors are distinct buffers on one device (out never aliases residual). NaN and
 // Inf are outside the contract. Invalid calls throw, naming the tensor.
 void hc_post(

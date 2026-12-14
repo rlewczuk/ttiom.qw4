@@ -26,7 +26,7 @@ struct ModelShape {  // the dimensions every file must have; each Model gives it
     std::uint32_t hidden, intermediate;
 };
 
-// A Model's file set (docs/MODELS.md § 6.4): the roles its directory must and may list, and their shape.
+// A model's file set (docs/formats.md): the roles its directory must and may list, and their shape.
 struct ModelFiles {
     std::vector<FileRole> required, optional;  // each role at most once over both lists
     ModelShape shape;                          // what ModelDir::open checks the files against

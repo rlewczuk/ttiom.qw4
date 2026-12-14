@@ -54,7 +54,7 @@ void check_uniform_step(const Step& step, std::int64_t position, const Config& c
     }
 }
 
-// The per-row rules 1-7 of docs/architecture.md § 8.2.4, in one pass over the rows and without allocation.
+// The per-row rules 1-7 of docs/architecture.md § 8.1.2, in one pass over the rows and without allocation.
 void check_row_step(const Step& step, std::span<const std::int64_t> session_positions, const Config& config) {
     const std::size_t rows = step.tokens.size();
     // Rule 1.

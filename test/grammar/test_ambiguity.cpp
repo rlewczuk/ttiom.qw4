@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Ambiguity (acceptance 5): free text then an optional DSML opener, on the hand vocabulary, where `.\n\n` and
+// Ambiguity (acceptance 5): free text then an optional tool-call opener, on the hand vocabulary, where `.\n\n` and
 // `\n\n` either end the text or start the opener.
 
 #include <doctest/doctest.h>
@@ -41,12 +41,12 @@ std::string doubling_chain(int n) {
 
 }  // namespace
 
-TEST_CASE("ambiguity: text or opener, then only the opener after ｜DSML｜") {
+TEST_CASE("ambiguity: text or opener, then only the opener after ｜CALL｜") {
     const auto tokens = tg::hand_tokens();
     const Vocabulary v(tokens, {tg::hand_eos});
     const auto id = [&](const char* bytes) { return tg::id_of(tokens, bytes); };
-    const std::int32_t dsml = tg::id_of(tokens, "｜DSML｜", true);
-    Matcher m(compile(tg::dsml_grammar, v));
+    const std::int32_t call_tok = tg::id_of(tokens, "｜CALL｜", true);
+    Matcher m(compile(tg::call_grammar, v));
 
     REQUIRE(m.accept(id("Done")));
     auto bits = tg::mask_of(m, v);
@@ -57,13 +57,13 @@ TEST_CASE("ambiguity: text or opener, then only the opener after ｜DSML｜") {
     REQUIRE(m.accept(id(".\n\n")));
     REQUIRE(m.accept('<'));
     bits = tg::mask_of(m, v);
-    CHECK(tg::has(bits, dsml));
+    CHECK(tg::has(bits, call_tok));
     CHECK(tg::has(bits, '<'));  // a plain < in the text
     CHECK(tg::has(bits, id("Done")));
     CHECK(tg::has(bits, id("</")));
     CHECK(m.accepting());
 
-    REQUIRE(m.accept(dsml));
+    REQUIRE(m.accept(call_tok));
     bits = tg::mask_of(m, v);
     CHECK(!m.accepting());
     CHECK(tg::count(bits) == 2);  // " calls>\n" goes on: the byte " " and the token " calls"
