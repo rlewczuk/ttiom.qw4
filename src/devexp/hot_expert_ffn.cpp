@@ -91,19 +91,6 @@ ttnn::Tensor view(const ttnn::Tensor& base, const mt::TensorSpec& spec, std::uin
     return at_address(base, spec, first_page / banks * page);
 }
 
-// base's memory seen as another tensor with other pages, from its start: a scratch alias of a buffer that is idle
-// meanwhile. It must fit base's footprint in every bank.
-ttnn::Tensor alias(const ttnn::Tensor& base, const mt::TensorSpec& spec) {
-    const auto& buffer = base.device_storage().get_mesh_buffer();
-    const std::uint32_t banks = dram_banks(base);
-    const auto base_size = std::get<mt::distributed::ReplicatedBufferConfig>(buffer.global_config()).size;
-    if (bank_bytes(spec.compute_packed_buffer_size_bytes(), spec.compute_page_size_bytes(), banks) >
-        bank_bytes(base_size, buffer.device_local_config().page_size, banks)) {
-        throw std::logic_error(std::string(kWho) + ": an alias larger than its buffer");
-    }
-    return at_address(base, spec, 0);
-}
-
 // A one-page row-major tensor of `spec` inside base's single page, at a byte offset (DRAM-aligned): the per-pass
 // pieces of the flat prefill tables.
 ttnn::Tensor in_page(const ttnn::Tensor& base, const mt::TensorSpec& spec, std::uint64_t offset) {
@@ -253,21 +240,16 @@ struct HotExpertFfn::State {
             pre_up = zeros(tile_spec(DataType::BFLOAT16, {1, 1, T, inter}));
             pre_h = zeros(tile_spec(DataType::BFLOAT16, {1, 1, T, inter}));
             pre_y = zeros(y_spec(1, T));
-            yall = ttnn::create_device_tensor(row_major_spec(DataType::FLOAT32, yall_shape()), &device);
+            yall = ttnn::create_device_tensor(
+                row_major_spec(
+                    DataType::FLOAT32,
+                    {1, 1, static_cast<std::uint32_t>(shape.k) * static_cast<std::uint32_t>(max_rows), dim}),
+                &device);
             zero_yall();
         }
     }
 
-    std::vector<std::uint32_t> yall_shape() const {
-        return {1, 1, static_cast<std::uint32_t>(shape.k) * static_cast<std::uint32_t>(max_rows), dim};
-    }
-
-    // A ROW_MAJOR zeros_like is ttnn's host path (the zeros built on the host and written over PCIe): zero a TILE
-    // alias of the same pages instead, ttnn's device fill (zero bits are zero in either layout).
-    void zero_yall() {
-        ttnn::Tensor z = alias(yall, tile_spec(DataType::FLOAT32, yall_shape()));
-        ttnn::zeros_like(z, std::nullopt, std::nullopt, std::nullopt, std::nullopt, z);
-    }
+    void zero_yall() { ttnn::zeros_like(yall, std::nullopt, std::nullopt, std::nullopt, std::nullopt, yall); }
 
     // A y buffer of rows rows also holds gate's fp32 copy from page 0 and up's from up32_page(rows), the first page a
     // view can start at after gate's (Qwen's: right after it).
