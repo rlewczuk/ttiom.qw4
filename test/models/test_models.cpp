@@ -42,6 +42,6 @@ TEST_CASE("registry: an unknown name or id throws naming it and the known ones")
 }
 
 // docs/MODELS.md § 6.1 item 3. Here, not in test_server: the server never links libttiom.
-TEST_CASE("registry: every Model's served name has a chat format") {
-    CHECK(ttiom::chat::format_for(model_by_id("qwen4").served_name()) != nullptr);
+TEST_CASE("registry: Qwen4's served name matches chat::kServedModel") {
+    CHECK(model_by_id("qwen4").served_name() == ttiom::chat::kServedModel);
 }

@@ -5,14 +5,18 @@
 #include <doctest/doctest.h>
 
 #include <string>
+#include <utility>
 #include <variant>
 
+#include "cases.hpp"
 #include "grammar/vocab.hpp"
+#include "ttiom/chat/format.hpp"
 
 namespace ttiom::test::chat {
 
-const ttiom::grammar::Vocabulary& byte_vocabulary() {
-    static const ttiom::grammar::Vocabulary v(ttiom::test::grammar::byte_tokens(), {ttiom::test::grammar::byte_eos});
+const ttiom::grammar::Vocabulary& vocabulary() {
+    static const ttiom::grammar::Vocabulary v(
+        ttiom::test::grammar::qwen_byte_tokens(), ttiom::test::grammar::qwen_end_ids);
     return v;
 }
 
@@ -37,20 +41,17 @@ ttiom::chat::OutputConstraint constraint_of(const ttiom::chat::ordered_json& j) 
     return c;
 }
 
-ttiom::grammar::Matcher matcher_for_text(const std::string& grammar, const ttiom::grammar::Vocabulary& vocabulary) {
+ttiom::grammar::Matcher matcher_for_text(const std::string& grammar, const ttiom::grammar::Vocabulary& vocab) {
     try {
-        return ttiom::grammar::Matcher(ttiom::grammar::compile(grammar, vocabulary));
+        return ttiom::grammar::Matcher(ttiom::grammar::compile(grammar, vocab));
     } catch (const ttiom::grammar::GrammarError& e) {
         FAIL("grammar refused at offset " << e.offset() << ": " << e.what() << "\n" << grammar);
         throw;
     }
 }
 
-ttiom::grammar::Matcher matcher_for(
-    std::string (*output_grammar)(const ttiom::chat::OutputConstraint&),
-    const ttiom::chat::OutputConstraint& constraint,
-    const ttiom::grammar::Vocabulary& vocabulary) {
-    return matcher_for_text(output_grammar(constraint), vocabulary);
+ttiom::grammar::Matcher matcher_for(const ttiom::chat::OutputConstraint& constraint) {
+    return matcher_for_text(ttiom::chat::output_grammar(constraint), vocabulary());
 }
 
 std::string refusal(ttiom::grammar::Matcher m, const protocol::Parts& output) {
@@ -71,6 +72,10 @@ std::string refusal(ttiom::grammar::Matcher m, const protocol::Parts& output) {
     }
     CHECK(!m.pruned());  // the output grammars stay under the parse-stack cap
     return m.accepting() ? "" : "not accepting";
+}
+
+std::string refusal(ttiom::grammar::Matcher m, const std::string& output) {
+    return refusal(std::move(m), split(output));
 }
 
 }  // namespace ttiom::test::chat

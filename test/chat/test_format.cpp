@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The Model-free side of the chat format (007-QWEN4-35B/SEAMS/CHAT-FORMAT): format_for's table and PartsBuilder's
-// split on the special texts it is given.
+// Qwen4's chat format basics: PartsBuilder's split on special texts, sampling defaults (model card &
+// generation_config.json), and tool texts.
 
 #include <doctest/doctest.h>
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,22 +25,6 @@ using ttiom::protocol::Special;
 
 // The suites stand outside the anonymous namespace: cppcheck 2.13 fails to parse a TEST_SUITE inside one.
 TEST_SUITE("chat_format") {
-    TEST_CASE("format_for: DeepSeek's served name has a format, an unknown name none") {
-        const ttiom::chat::ChatFormat* f = ttiom::chat::format_for("deepseek-v4.1-flash");
-        REQUIRE(f != nullptr);
-        CHECK(f == ttiom::chat::format_for("deepseek-v4.1-flash"));
-        CHECK(ttiom::chat::format_for("other-name") == nullptr);
-        CHECK(ttiom::chat::format_for("") == nullptr);
-    }
-
-    TEST_CASE("format_for: Qwen's served name has its own format") {
-        const ttiom::chat::ChatFormat* f = ttiom::chat::format_for("qwen4-35b-a3b");
-        REQUIRE(f != nullptr);
-        CHECK(f == ttiom::chat::format_for("qwen4-35b-a3b"));
-        CHECK(f != ttiom::chat::format_for("deepseek-v4.1-flash"));
-        CHECK(f->defaults().chat.presence_penalty == 1.5);  // Qwen's model card; DeepSeek's is 0
-    }
-
     TEST_CASE("PartsBuilder splits template text on the specials it is given, the longest at a position") {
         const std::vector<std::string_view> specials{"<|a|>", "<|a|>x", "[S]"};
         PartsBuilder out(specials);
@@ -51,5 +37,24 @@ TEST_SUITE("chat_format") {
             out.parts() ==
             Parts{std::vector<Part>{
                 "one", Special{"<|a|>"}, "two", Special{"<|a|>x"}, Special{"[S]"}, "<|a|>client[S]<|im_end|>", "cut"}});
+    }
+
+    TEST_CASE("defaults: the model card's thinking and non-thinking sampling") {
+        const ttiom::chat::FormatDefaults& d = ttiom::chat::defaults();
+        CHECK(d.thinking.temperature == 1.0);
+        CHECK(d.thinking.top_p == 0.95);
+        CHECK(d.thinking.top_k == std::optional<std::int32_t>(20));
+        CHECK(d.thinking.presence_penalty == 0.0);
+        CHECK(d.chat.temperature == 0.7);
+        CHECK(d.chat.top_p == 0.8);
+        CHECK(d.chat.top_k == std::optional<std::int32_t>(20));
+        CHECK(d.chat.presence_penalty == 1.5);
+    }
+
+    TEST_CASE("tool: every tool stays as given, custom or not") {
+        using ttiom::chat::ordered_json;
+        const ordered_json f{{"name", "apply_patch"}, {"description", "d"}, {"parameters", {{"type", "object"}}}};
+        CHECK(ttiom::chat::tool(f, true) == f);
+        CHECK(ttiom::chat::tool(f, false) == f);
     }
 }

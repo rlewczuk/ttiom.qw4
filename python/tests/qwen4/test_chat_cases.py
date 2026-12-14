@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen's chat-format oracles (test/chat/qwen4/*_oracle.py) and what they build on: ttiom.qwen4.encoding(),
+"""Qwen's chat-format oracles (test/chat/*_oracle.py) and what they build on: ttiom.qwen4.encoding(),
 SPECIALS and segment_parts(). The committed case files are current with the vendored encoder and detector."""
 
 import importlib
@@ -11,7 +11,7 @@ import pytest
 import ttiom.qwen4
 
 encoder_module = importlib.import_module("ttiom.qwen4.encoder")  # ttiom.qwen4.encoder is the function
-ORACLES = Path(__file__).resolve().parents[3] / "test" / "chat" / "qwen4"
+ORACLES = Path(__file__).resolve().parents[3] / "test" / "chat"
 
 
 def test_encoding_is_the_pinned_module():

@@ -4,7 +4,7 @@
 // generate() and count() through a real Supervisor and Scheduler on the fake engine with a recording Sink. What the
 // engine got comes from the fake's transcript; warnings from the captured Log.
 
-#include "chat/qwen4/format.hpp"
+#include "ttiom/chat/format.hpp"
 #include "server/generation.hpp"
 
 #include <doctest/doctest.h>
@@ -96,35 +96,13 @@ srv::SchedulerOptions with_names(srv::SchedulerOptions o, const srv::Config& c) 
     return o;
 }
 
-// Qwen4's format under other sampling defaults, for the fill.
-struct TestFormat final : ttiom::chat::ChatFormat {
-    const ttiom::chat::ChatFormat& base = ttiom::chat::qwen4::format();
-    ttiom::chat::Rendered render(const ttiom::chat::Chat& c) const override { return base.render(c); }
-    std::string output_grammar(const ttiom::chat::OutputConstraint& c) const override { return base.output_grammar(c); }
-    std::unique_ptr<ttiom::chat::OutputParser> parser(ttiom::chat::ParserOptions o) const override {
-        return base.parser(std::move(o));
-    }
-    ttiom::chat::BreakCause classify_break(const p::CacheBreakEvent& e, const ttiom::chat::Rendered& r) const override {
-        return base.classify_break(e, r);
-    }
-    ttiom::chat::RenderCause classify_render(
-        const ttiom::chat::RenderCheck& check,
-        const ttiom::chat::Rendered& next,
-        std::int64_t sent_from,
-        std::int64_t P,
-        const ttiom::chat::Message& turn) const override {
-        return base.classify_render(check, next, sent_from, P, turn);
-    }
-    const ttiom::chat::FormatDefaults& defaults() const override {
-        static const ttiom::chat::FormatDefaults d{
-            .thinking = {.temperature = 0.6, .top_p = 0.9, .top_k = 30, .presence_penalty = 0.5},
-            .chat = {.temperature = 0.7, .top_p = 0.8, .top_k = 20, .presence_penalty = 1.5}};
-        return d;
-    }
-    ordered_json tool(ordered_json function, bool custom) const override {
-        return base.tool(std::move(function), custom);
-    }
-};
+// Non-default sampling defaults, for testing the config fill.
+const ttiom::chat::FormatDefaults& test_defaults() {
+    static const ttiom::chat::FormatDefaults d{
+        .thinking = {.temperature = 0.6, .top_p = 0.9, .top_k = 30, .presence_penalty = 0.5},
+        .chat = {.temperature = 0.7, .top_p = 0.8, .top_k = 20, .presence_penalty = 1.5}};
+    return d;
+}
 
 // prepare() without an engine: a Scheduler on a Supervisor that is never started.
 struct Unit {
@@ -143,15 +121,15 @@ struct Unit {
     srv::Scheduler sched;
     gen::Generation g;
 
-    gen::Prepared ok(const gen::Request& r, const ttiom::chat::ChatFormat& f = ttiom::chat::qwen4::format()) const {
-        auto x = g.prepare(r, f);
+    gen::Prepared ok(const gen::Request& r, const ttiom::chat::FormatDefaults& d = ttiom::chat::defaults()) const {
+        auto x = g.prepare(r, d);
         if (const auto* e = std::get_if<gen::ApiError>(&x)) {
             FAIL("prepare failed: " << e->code << " " << e->param.value_or("") << ": " << e->message);
         }
         return std::get<gen::Prepared>(std::move(x));
     }
     gen::ApiError error(const gen::Request& r) const {
-        auto x = g.prepare(r, ttiom::chat::qwen4::format());
+        auto x = g.prepare(r);
         REQUIRE(std::holds_alternative<gen::ApiError>(x));
         return std::get<gen::ApiError>(x);
     }
@@ -700,7 +678,7 @@ TEST_SUITE("generation") {
     }
 
     TEST_CASE("sampling: unset keys take the format's defaults by mode, set keys keep theirs, top_k by mode") {
-        const TestFormat f;
+        const ttiom::chat::FormatDefaults& f = test_defaults();
         gen::Request r = req();
         SUBCASE("every key unset") {
             const Unit u;
@@ -768,7 +746,7 @@ TEST_SUITE("generation") {
     }
 
     TEST_CASE("Qwen4's format defaults") {
-        const ttiom::chat::FormatDefaults& d = ttiom::chat::qwen4::format().defaults();
+        const ttiom::chat::FormatDefaults& d = ttiom::chat::defaults();
         CHECK(d.chat.temperature == 0.7);
         CHECK(d.chat.top_p == 0.8);
         CHECK(d.chat.top_k == 20);
@@ -975,7 +953,7 @@ TEST_SUITE("generation") {
             }
             CHECK(got.first_tool == want.first_tool);
             CHECK(got.single_invoke == want.single_invoke);
-            CHECK(pr.generate.grammar == ttiom::chat::qwen4::format().output_grammar(want));
+            CHECK(pr.generate.grammar == ttiom::chat::output_grammar(want));
         };
 
         SUBCASE("no tools, no format: no grammar, thinking and chat") {
@@ -1135,7 +1113,7 @@ TEST_SUITE("generation") {
         c::Message ct{c::Role::tool, {c::Block{c::Block::Kind::text, "done"}}};
         ct.tool_call_id = "call_1";
         chat.messages.push_back(ct);
-        CHECK(pr.generate.prompt == c::qwen4::format().render(chat).prompt);
+        CHECK(pr.generate.prompt == c::render(chat).prompt);
         CHECK(prompt_text(pr).find("<|im_start|>system\nBe brief.") != std::string::npos);
         // The description once, on the function; the input parameter has none.
         const std::string text = prompt_text(pr);

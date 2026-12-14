@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Qwen's chat protocol end to end (007-QWEN4-35B/QWEN-CHAT-FORMAT/SERVE): ttiom-server on build/ttiom --fake-backend
-// with fake.model qwen4, so the server picks Qwen's ChatFormat by the engine's ready.model. Each case checks its
+// with fake.model qwen4, so the server accepts the engine's ready.model. Each case checks its
 // generate line (check_generate: the prompt's end, the effort line, the sampling the server filled in from Qwen's
 // defaults; no Request sends a sampling field) and what the client gets back.
 //

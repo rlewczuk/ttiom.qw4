@@ -3,7 +3,6 @@
 #pragma once
 
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,9 +15,11 @@
 #include "ttiom/chat/output_parser.hpp"
 #include "ttiom/protocol/event.hpp"
 
-// A Model's chat format (docs/MODELS.md § 6.8): everything of the chat side that names its prompt texts, chosen by the
-// engine's ready.model through format_for. The rest of ttiom_chat and the server are Model-free.
+// Qwen4-35B-A3B's chat format: template rendering (port of encoding_qwen4.py), output grammar, incremental
+// output parser, cache-cause classifiers, sampling defaults, and served model identity.
 namespace ttiom::chat {
+
+inline constexpr std::string_view kServedModel = "qwen4-35b-a3b";
 
 // A mode's sampling defaults, for the server keys a config leaves unset.
 struct Sampling {
@@ -31,26 +32,18 @@ struct FormatDefaults {
     Sampling thinking, chat;
 };
 
-class ChatFormat {  // one per Model, stateless, thread-safe
-public:
-    virtual ~ChatFormat() = default;
-    virtual Rendered render(const Chat&) const = 0;                         // throws RenderError
-    virtual std::string output_grammar(const OutputConstraint&) const = 0;  // throws std::invalid_argument
-    virtual std::unique_ptr<OutputParser> parser(ParserOptions) const = 0;
-    virtual BreakCause classify_break(const protocol::CacheBreakEvent&, const Rendered& new_render) const = 0;
-    virtual RenderCause classify_render(
-        const RenderCheck&,
-        const Rendered& next,
-        std::int64_t sent_from,
-        std::int64_t P,
-        const Message& turn) const = 0;
-    virtual const FormatDefaults& defaults() const = 0;
-    // The function object the server built from a client tool ({name, description?, parameters?}); custom: a
-    // Responses custom tool. Returns the object the template renders.
-    virtual ordered_json tool(ordered_json function, bool custom) const = 0;
-};
+Rendered render(const Chat& chat);  // throws RenderError
 
-// The format of a served Model name; nullptr: none. The only chat code naming a Model.
-const ChatFormat* format_for(std::string_view served_model);
+// The constraint's output grammar (protocol 3, docs/ENGINE-JSONL.md § Grammars) with Qwen's <tool_call> blocks: every
+// call reads back through qwen4_detector.py's _CALL_RE and _ARG_RE. Throws std::invalid_argument for an inconsistent
+// constraint or a client string that is not valid UTF-8. A grammar over the protocol's limits is loosened (every
+// schema becomes any JSON value); one still over them is returned as built, for the engine to refuse.
+std::string output_grammar(const OutputConstraint& constraint);
+
+const FormatDefaults& defaults();
+
+// The function object the server built from a client tool ({name, description?, parameters?}); custom: a
+// Responses custom tool. Returns the object the template renders (function unchanged for Qwen4).
+ordered_json tool(ordered_json function, bool custom);
 
 }  // namespace ttiom::chat
