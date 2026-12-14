@@ -31,6 +31,7 @@
 #include "engine/events.hpp"
 #include "ttiom/engine/kv_policy.hpp"
 #include "memory_ledger.hpp"
+#include "models/qwen4/model.hpp"
 #include "moe/adapters.hpp"
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
@@ -38,7 +39,6 @@
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/engram/engram.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/placement/trace.hpp"
@@ -59,13 +59,13 @@ std::string_view form_name(host::FormKind form) {
 
 DeviceParams device_params(const Config& c) {
     DeviceParams p;
-    p.model = &c.model();
     p.model_dir = c.get_string("model_dir");
     p.sessions = static_cast<int>(c.get_int("sessions"));
     p.dense.sessions = kv_sets(c);
     p.dense.context_length = c.get_int("context_length");
     p.dense.chunk_tokens = static_cast<int>(c.get_int("prefill.chunk_tokens"));
-    p.dense.model_keys = c.model_keys();
+    p.dense.fp32 = c.get_string("qwen4.fp32");
+    p.dense.kv_format = c.get_string("qwen4.kv_format");
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
     p.device.command_queues = 2;
@@ -116,7 +116,7 @@ DeviceParams device_params(const Config& c) {
     skip.candidates = candidates == "cold"      ? SkipCandidates::cold
                       : candidates == "offline" ? SkipCandidates::offline
                                                 : SkipCandidates::off;
-    const ModelConstants& constants = c.model().constants();
+    const models::qwen4::ModelConstants& constants = models::qwen4::constants();
     skip.threshold.assign(
         static_cast<std::size_t>(constants.layers), static_cast<float>(c.get_number("moe.skip.threshold")));
     for (const auto& [layer, v] : parse_layer_thresholds(c.get_string("moe.skip.layer_thresholds"), constants.layers)) {
@@ -193,7 +193,7 @@ LedgerInputs ledger_inputs(
         .promotion_staging_bytes = ExpertCache::staging_bytes(p.cache),
         .layers = static_cast<std::uint16_t>(layers),
         .experts = static_cast<std::uint16_t>(experts),
-        .model = p.model->ledger(),
+        .model = models::qwen4::ledger(),
         .slot_bytes = std::move(slot_bytes),
         .host_form_scratch = form.scratch_bytes(p.dense.chunk_tokens),
         .sweep_row_scratch = 0,
@@ -330,7 +330,7 @@ public:
             .timed = p_.breakdown,
             .sync_segments = p_.sync_segments,
             .layer_events = p_.layer_events,
-            .layers = p_.model->constants().layers}) {
+            .layers = models::qwen4::constants().layers}) {
         p_.dense.breakdown = &breakdown_;
         p_.engram.breakdown = &breakdown_;
         p_.moe.breakdown = &breakdown_;
@@ -550,7 +550,7 @@ public:
             .drives = std::move(drives)};
     }
 
-    const KvPolicy* kv_policy() const override { return kv_policy_.get(); }
+    const KvPolicy* kv_policy() const override { return kv_policy_ ? &*kv_policy_ : nullptr; }
 
     std::int64_t point_reach(std::int32_t s) const override {
         check_session(s);
@@ -631,9 +631,9 @@ public:
 private:
     // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1); docs/engine.md § Startup gives the order.
     void open(const Config& config) {
-        dir_ = at_step("model_dir", [&] { return ModelDir::open(p_.model_dir, p_.model->files()); });
+        dir_ = at_step("model_dir", [&] { return ModelDir::open(p_.model_dir, models::qwen4::files()); });
         // Before the device opens: a Device Pack unlike the Model's description refuses.
-        recipe_ = at_step("recipe", [&] { return p_.model->open_recipe(*dir_, p_.dense); });
+        recipe_ = at_step("recipe", [&] { return models::qwen4::open_recipe(*dir_, p_.dense); });
         const dense::RecipeShape& shape = recipe_->shape();
         logit_columns_ = shape.vocab;  // the head's width is the Device Pack's
         moe_shape_ = shape.moe;
@@ -656,7 +656,7 @@ private:
             }
         });
         open_memory();
-        at_step("tokenizer", [&] { codec_ = p_.model->open_codec(*dir_); });
+        at_step("tokenizer", [&] { codec_ = models::qwen4::open_codec(*dir_); });
         at_step("thread pool", [&] { pool_ = make_cold_pool(p_.pool); });
         at_step("trace", [&] {
             trace_ = placement::open_trace(p_.placement, moe::pack_dims(dir_->coded_pack(), moe_shape_));
@@ -702,8 +702,8 @@ private:
                 p_.moe);
         });
         at_step("engram", [&] {
-            engram_policy_ = p_.model->engram_policy(*dir_);
-            check_engram_policy(*p_.model, engram_policy_.get());
+            engram_policy_ = models::qwen4::engram_policy(*dir_);
+            models::qwen4::check_engram_policy(engram_policy_.get());
             if (engram_policy_) {
                 engram_ = std::make_unique<engram::EngramStage>(dir_->engram(), *engram_policy_, p_.engram);
             }
@@ -720,11 +720,11 @@ private:
             stack_ = dense::LayerStack::open(*device_, *dir_, p_.dense, std::move(recipe_), *moe_, engram_.get());
         });
         at_step("kv_io", [&] {
-            kv_policy_ = p_.model->kv_policy(config);
-            reach_ = p_.model->reach_rule(config, p_.dense.sessions);
+            kv_policy_ = models::qwen4::kv_policy(config);
+            reach_ = models::qwen4::reach_rule(p_.dense.sessions);
         });
         const double kv_mib = static_cast<double>(stack_->memory().kv_all()) / static_cast<double>(1 << 20);
-        std::vector<std::uint32_t> slots(static_cast<std::size_t>(p_.model->constants().layers));
+        std::vector<std::uint32_t> slots(static_cast<std::size_t>(models::qwen4::constants().layers));
         for (std::size_t l = 0; l < slots.size(); ++l) {
             slots[l] = moe_->cache().slots(static_cast<int>(l)).count;
         }
@@ -761,15 +761,15 @@ private:
             }
             info_ = ModelInfo{
                 .vocab = logit_columns_,
-                .end_ids = p_.model->end_ids(*codec_),
+                .end_ids = models::qwen4::end_ids(*codec_),
                 .max_context = p_.dense.context_length,
                 .kv_mib = kv_mib,
                 .cache_slots = total,
                 .sessions = p_.sessions,
                 .chunk_tokens = p_.dense.chunk_tokens,
                 .sweep_tokens = dense::sweep_rows(p_.dense),
-                .kv_identity =
-                    kv_identity(dir_->manifest(), p_.model->kv_files(form_name(p_.host_form)), form_name(p_.host_form)),
+                .kv_identity = kv_identity(
+                    dir_->manifest(), models::qwen4::kv_files(form_name(p_.host_form)), form_name(p_.host_form)),
                 .prompt_cache_host_bytes = prompt_cache_host_.bytes,
                 .prompt_cache_host_source =
                     prompt_cache_host_.bytes == 0 ? "" : prompt_cache_source_name(prompt_cache_host_.source),
@@ -781,8 +781,8 @@ private:
                         : static_cast<std::uint64_t>(p_.dense.sessions - p_.sessions) * stack_->memory().kv_session,
                 .prompt_cache_ssd_dirs =
                     prompt_cache_host_.bytes == 0 ? std::vector<PromptCacheDir>{} : prompt_cache_dirs_,
-                .model = std::string(p_.model->served_name()),
-                .restore_ids = p_.model->constants().restore_ids};
+                .model = std::string(models::qwen4::kServedName),
+                .restore_ids = models::qwen4::constants().restore_ids};
         });
     }
 
@@ -1092,8 +1092,8 @@ private:
     std::vector<dense::RowSample> samples_;
     std::vector<std::vector<dense::TokenCount>> sample_counts_;  // samples_[i]'s penalty counts
     std::array<int, dense::kMaxSessions> last_row_{};            // each Session's row in the last step, -1 if none
-    std::unique_ptr<KvPolicy> kv_policy_;                        // the Model's, from step kv_io
-    std::unique_ptr<KvReachRule> reach_;                         // fed by every reset, prefill, window and restore
+    std::optional<KvPolicy> kv_policy_;                          // the Model's, from step kv_io
+    std::optional<KvReachRule> reach_;                           // fed by every reset, prefill, window and restore
     std::array<bool, dense::kMaxSessions> written_{};            // write_rows since the Session's last restore or reset
 };
 

@@ -35,7 +35,6 @@
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/fake_backend.hpp"
-#include "ttiom/engine/model.hpp"
 #include "support/thread_masks.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 
@@ -212,8 +211,8 @@ TEST_SUITE("seam") {
         const auto info = Fake({})->info();
         CHECK(info.prompt_cache_host_bytes == 4'294'967'296);
         CHECK(info.prompt_cache_host_source == "host_cache");
-        CHECK(info.kv_identity == "fake\nfake.model=qwen4\nfake.salt=0");
-        CHECK(Fake({"fake.salt=7"})->info().kv_identity == "fake\nfake.model=qwen4\nfake.salt=7");
+        CHECK(info.kv_identity == "fake\nmodel=qwen4\nfake.salt=0");
+        CHECK(Fake({"fake.salt=7"})->info().kv_identity == "fake\nmodel=qwen4\nfake.salt=7");
         const auto set = Fake({"prompt_cache.host.mib=64"})->info();
         CHECK(set.prompt_cache_host_bytes == 64ULL << 20);
         CHECK(set.prompt_cache_host_source == "set");
@@ -224,10 +223,9 @@ TEST_SUITE("seam") {
             4'294'967'296);
     }
 
-    // R2-5: the fake Models never share a Prompt Cache namespace: kv_identity names fake.model.
-    TEST_CASE("fake info: kv_identity names fake.model") {
-        const std::string identity = Fake({"fake.model=qwen4"})->info().kv_identity;
-        CHECK(identity.find("\nfake.model=qwen4\n") != std::string::npos);
+    TEST_CASE("fake info: kv_identity names qwen4") {
+        const std::string identity = Fake({})->info().kv_identity;
+        CHECK(identity.find("\nmodel=qwen4\n") != std::string::npos);
     }
 
     TEST_CASE("FakeRecord::kv_reads counts read_rows and read_point calls") {
@@ -310,17 +308,17 @@ TEST_SUITE("seam") {
     }
 
     TEST_CASE("fake Qwen: 263 ids, end ids {1, 0}, its kv_identity, layout and logit rule") {
-        const Fake f({"fake.model=qwen4", "fake.special_logit=5", "fake.markup_logit=7", "fake.eos_after=-1"});
+        const Fake f({"fake.special_logit=5", "fake.markup_logit=7", "fake.eos_after=-1"});
         const auto info = f->info();
         CHECK(info.vocab == 263);
         CHECK(info.end_ids == std::vector<std::int32_t>{1, 0});
         CHECK(info.restore_ids == 2);
         CHECK(info.model == "qwen4-35b-a3b");
-        CHECK(info.kv_identity.find("\nfake.model=qwen4\n") != std::string::npos);
+        CHECK(info.kv_identity.find("\nmodel=qwen4\n") != std::string::npos);
         CHECK_FALSE(f->codec().joins_strings());
         CHECK(f->codec().special("<|im_start|>") == 2);
         CHECK_FALSE(f->codec().special("<｜User｜>"));
-        const ttiom::engine::FakeLogitLayout l = ttiom::engine::fake_logit_layout(ttiom::engine::model_by_id("qwen4"));
+        const ttiom::engine::FakeLogitLayout l = ttiom::engine::fake_logit_layout();
         CHECK(l.vocab == 263);
         CHECK(l.end == 1);
         CHECK(l.held_ids == std::vector<std::int32_t>{0});
@@ -338,7 +336,7 @@ TEST_SUITE("seam") {
             CAPTURE(id);
             CHECK(row[id] == 7.0f);
         }
-        const Fake eos({"fake.model=qwen4", "fake.eos_after=0"});
+        const Fake eos({"fake.eos_after=0"});
         CHECK(generate(*eos, prompt(5), 1) == Ids{1});
     }
 

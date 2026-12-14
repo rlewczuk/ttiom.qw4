@@ -119,8 +119,7 @@ class Chain {
 public:
     Chain() :
         s_({"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.cache=all", "log.traffic=all"},
-           {"fake.model=qwen4",
-            "prompt_cache.min_tokens=64",
+           {"prompt_cache.min_tokens=64",
             "prompt_cache.host.mib=64",
             "prompt_cache.log.break_tokens=0",
             "prompt_cache.log.dir=" + dir_.path("dumps"),

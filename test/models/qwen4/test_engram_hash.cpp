@@ -28,7 +28,6 @@
 #include "qwen4/golden.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/step.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/engram/lookup.hpp"
 #include "ttiom/engram/policy.hpp"
 #include "ttiom/loader/model_dir.hpp"
@@ -70,14 +69,13 @@ const ttiom::ModelDir& model_dir() {
             std::cerr << "skipped: " << p.string() << " has no manifest.json\n";
             std::exit(77);
         }
-        return ttiom::ModelDir::open(p, ttiom::models::qwen4::model().files());
+        return ttiom::ModelDir::open(p, ttiom::models::qwen4::files());
     }();
     return dir;
 }
 
 const ttiom::engram::HashPolicy& policy() {
-    static const std::unique_ptr<ttiom::engram::HashPolicy> p =
-        ttiom::models::qwen4::model().engram_policy(model_dir());
+    static const std::unique_ptr<ttiom::engram::HashPolicy> p = ttiom::models::qwen4::engram_policy(model_dir());
     return *p;
 }
 
@@ -142,7 +140,7 @@ void check_named(const std::vector<std::uint32_t>& ids) {
 TEST_CASE("engram_policy: Qwen's policy from the real Model Directory") {
     const auto& p = policy();
     CHECK(p.history() == 2);
-    CHECK_NOTHROW(ttiom::engine::check_engram_policy(ttiom::models::qwen4::model(), &p));
+    CHECK_NOTHROW(ttiom::models::qwen4::check_engram_policy(&p));
     CHECK(p.layers() == 1);
     CHECK(p.columns() == kColumns);
     CHECK(p.vocab() == 248'320);

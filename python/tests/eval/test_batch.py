@@ -236,8 +236,6 @@ def speed(engine_bin, tmp_path_factory):
         "--out",
         str(out),
         "--set",
-        "fake.model=qwen4",
-        "--set",
         "fake.step_ms=1",
     ]
     assert _cli(tmp, argv) == 0
@@ -283,8 +281,6 @@ def test_batch_speed_sessions_selects_configurations(engine_bin, tmp_path):
         "--out",
         str(out),
         "--set",
-        "fake.model=qwen4",
-        "--set",
         "fake.step_ms=1",
     ]
     assert _cli(tmp_path, [*argv, "--sessions", "1"]) == 0
@@ -303,8 +299,6 @@ def test_batch_speed_tokens(engine_bin, tmp_path):
         str(engine_bin),
         "--out",
         str(out),
-        "--set",
-        "fake.model=qwen4",
         "--set",
         "fake.step_ms=1",
     ]
@@ -358,8 +352,6 @@ def test_batch_speed_window_ignores_client_thread_lag(engine_bin, tmp_path, monk
         str(engine_bin),
         "--out",
         str(out),
-        "--set",
-        "fake.model=qwen4",
         "--set",
         "fake.step_ms=1",
     ]
@@ -418,7 +410,7 @@ def quality(engine_bin, tmp_path_factory):
     ids = _ids_file(tmp / "ids.json")
     teacher = tmp / "teacher.tsv"
     segments = {s["name"]: fake_ids(s["ids"]) for s in json.loads(ids.read_text())["segments"]}
-    with Engine(engine=engine_bin, fake=True, sets=["fake.model=qwen4"]) as engine:
+    with Engine(engine=engine_bin, fake=True) as engine:
         engine.wait_ready(T)
         write_rows(teacher, score_segments(engine, segments, timeout=T))
     out = tmp / "out"
@@ -431,8 +423,6 @@ def quality(engine_bin, tmp_path_factory):
         str(ids),
         "--teacher",
         str(teacher),
-        "--set",
-        "fake.model=qwen4",
     ]
     # 16-token generators at 1 ms a step, so that some end `length` and are replaced while the scores run; whether
     # any is still live for stop() to cancel is timing, so the Generators tests below check replacement and cancel
@@ -485,9 +475,7 @@ def generators(engine_bin):
     from .conftest import T
 
     started = []
-    with Engine(
-        engine=engine_bin, fake=True, sets=[("fake.model", "qwen4"), ("sessions", 32), ("fake.step_ms", 1)]
-    ) as engine:
+    with Engine(engine=engine_bin, fake=True, sets=[("sessions", 32), ("fake.step_ms", 1)]) as engine:
         engine.wait_ready(T)
         run = Run("loaded", engine, time.monotonic() + T)
 

@@ -185,13 +185,12 @@ q::Precision ceiling_precision(const CeilingReport& report) { return ceiling_pre
 
 Fixture::Fixture(const FixtureOptions& o) {
     const q::Precision precision = o.precision ? *o.precision : ceiling_precision(CeilingReport::open("s1"));
-    dir_ = std::make_unique<ModelDir>(
-        ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), q::model().files()));
+    dir_ = std::make_unique<ModelDir>(ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), q::files()));
     config_.chunk_tokens = kChunkR;
     config_.sessions = o.sessions;
     config_.context_length = o.context_length;
     if (!o.kv_format.empty()) {
-        config_.model_keys.emplace("qwen4.kv_format", o.kv_format);
+        config_.kv_format = o.kv_format;
     }
     recipe_ =
         std::make_unique<q::Recipe>(*dir_, config_, precision, q::RecipeOptions{.layers = o.layers, .top = o.top});

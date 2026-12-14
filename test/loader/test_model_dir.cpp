@@ -35,7 +35,7 @@
 #include "ttiom/loader/error.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/io.hpp"
-#include "ttiom/engine/model.hpp"
+#include "models/qwen4/model.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
 using ttiom::FileRole;
@@ -1142,7 +1142,7 @@ TEST_SUITE("host") {
 
     TEST_CASE("modeldir: qwen4 Qwen's files require the Usage Profile: none, or one of another shape, is refused") {
         // Qwen's own roles (models::qwen4's files()) at the mini shape; symlinks to the fixture's files.
-        ModelFiles files = ttiom::engine::model_by_id("qwen4").files();
+        ModelFiles files = ttiom::models::qwen4::files();
         files.shape = qwen4_coded_shape();
         const auto from = fixture(record()["qwen4_coded"]["dir"].get<std::string>());
         const auto dir = scratch_dir() / "qwen4-profile";
@@ -1225,7 +1225,7 @@ TEST_SUITE("model") {
                       << "; ttiom-convert build writes it (python/tests/qwen4/convert/test_model.py)\n";
             std::exit(77);
         }
-        const ModelDir model = ModelDir::open(dir, ttiom::engine::model_by_id("qwen4").files());
+        const ModelDir model = ModelDir::open(dir, ttiom::models::qwen4::files());
         CHECK(model.engram().version() == 2);
         const auto& pack = model.device_pack();
         CHECK(pack.version_major() == 3);

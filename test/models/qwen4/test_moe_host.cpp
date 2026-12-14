@@ -38,7 +38,7 @@ json copy() { return json::parse(ttiom::test::qwen4::kConfigJson); }
 std::string refusal(const json& j) {
     try {
         const Qwen4Args args = Qwen4Args::parse(j.dump());
-        ttiom::models::qwen4::check_args(args, ttiom::dense::Config{}, ttiom::models::qwen4::model());
+        ttiom::models::qwen4::check_args(args, ttiom::dense::Config{});
     } catch (const std::invalid_argument& e) {
         return e.what();
     }

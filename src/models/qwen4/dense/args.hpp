@@ -16,9 +16,6 @@ namespace ttiom::dense {
 struct Config;
 struct RecipeShape;
 }  // namespace ttiom::dense
-namespace ttiom::engine {
-class Model;
-}
 
 namespace ttiom::models::qwen4 {
 
@@ -84,7 +81,7 @@ struct Qwen4Args {
 // The checks at open, before any device work: layers, experts and k against model.constants(), the dims GR's stages
 // are written for, layer_types, untied embeddings, hidden_act silu and norm_topk_prob true (MOE's stages),
 // config.context_length against model.limits(). A mismatch: std::invalid_argument naming the field and its value.
-void check_args(const Qwen4Args& args, const dense::Config& config, const engine::Model& model);
+void check_args(const Qwen4Args& args, const dense::Config& config);
 
 // The recipe's shape: moe (no clamp, no FP8 rounding), vocab, no layer skip. Call after check_args.
 dense::RecipeShape shape(const Qwen4Args& args);

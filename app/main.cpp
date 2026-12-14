@@ -34,6 +34,7 @@
 #include "dense/cpu_mask.hpp"
 #include "engine/build_info.hpp"
 #include "engine/foreign_output.hpp"
+#include "models/qwen4/model.hpp"
 #include "reader/calibration.hpp"
 #include "ttiom/reader/replicas.hpp"
 #include "ttiom/dense/device.hpp"
@@ -41,7 +42,6 @@
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/engine/engine.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/engine/watchdog.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/moe/device_form.hpp"
@@ -203,7 +203,7 @@ int calibrate_reader(const Config& cfg, double seconds, Clock::time_point start)
     namespace cal = ttiom::reader::calibration;
     std::optional<ttiom::ModelDir> dir;
     try {
-        dir.emplace(ttiom::ModelDir::open(cfg.get_string("model_dir"), cfg.model().files()));
+        dir.emplace(ttiom::ModelDir::open(cfg.get_string("model_dir"), ttiom::models::qwen4::files()));
     } catch (const std::exception& e) {
         return fatal(start, 3, "startup_failed", std::string("model_dir: ") + e.what());
     }

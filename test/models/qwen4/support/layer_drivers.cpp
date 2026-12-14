@@ -23,7 +23,7 @@
 #include "models/qwen4/dense/qsa.hpp"
 #include "models/qwen4/dense/qsa_state.hpp"
 #include "models/qwen4/dense/recipe.hpp"
-#include "models/qwen4/kv_policy.hpp"
+#include "ttiom/engine/kv_policy.hpp"
 #include "moe_step_kit.hpp"
 #include "qsa_picks.hpp"
 #include "rope_permutation.hpp"
@@ -458,7 +458,7 @@ void LayersStack::start_at(const Golden& g, std::int64_t R) {
     q::SessionState& st = recipe().session_state();
     load_golden_state(st, recipe().args(), g, R, 0, gdn, qsa, true);
     // Qwen's point is the whole non-row state, so the round trip rewrites the same bytes and sets the position to R.
-    std::vector<std::byte> point(q::Qwen4KvPolicy(st.kv_io().format()).point_bytes(R));
+    std::vector<std::byte> point(ttiom::engine::KvPolicy::device(st.kv_io().format()).point_bytes(R));
     stack().read_point(0, R, point, 0);
     stack().restore(0, R, point, 0);
     const HostTensor<std::int64_t> history = g.state_index(R, kEngramLayer, "engram.history");

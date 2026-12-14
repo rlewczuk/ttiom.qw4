@@ -29,7 +29,7 @@ namespace p = ttiom::protocol;
 namespace {
 
 const Engine& ttiom_engine() {
-    static const Engine e{.name = "ttiom", .argv = {TTIOM_BIN, "--fake-backend", "--set", "fake.model=qwen4"}};
+    static const Engine e{.name = "ttiom", .argv = {TTIOM_BIN, "--fake-backend"}};
     return e;
 }
 const Engine& fake_engine() {

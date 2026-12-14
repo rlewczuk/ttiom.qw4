@@ -62,7 +62,6 @@
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/dense/session_state.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/loader/model_dir.hpp"
@@ -105,7 +104,7 @@ const ModelDir& model_dir() {
             std::cerr << "skipped: no " << (path / "manifest.json").string() << "\n";
             std::exit(77);
         }
-        return ModelDir::open(path, ttiom::engine::model_by_id("qwen4").files());
+        return ModelDir::open(path, ttiom::models::qwen4::files());
     }();
     return dir;
 }
@@ -304,7 +303,7 @@ public:
         args_(qwen4::Qwen4Args::read(dir.device_pack())),
         weight_layers_(std::move(weight_layers)),
         top_weights_(top_weights) {
-        qwen4::check_args(args_, config, qwen4::model());
+        qwen4::check_args(args_, config);
         shape_ = qwen4::shape(args_);
     }
 

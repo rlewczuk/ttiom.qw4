@@ -3,8 +3,6 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
-#include <map>
 #include <span>
 #include <string>
 
@@ -40,9 +38,9 @@ struct Config {
     // A prefill Step of one Session may have up to this many rows, run as a Prefill Sweep of chunks of chunk_tokens
     // (docs/architecture.md § 3.2): a multiple of chunk_tokens, at least chunk_tokens. 0 or chunk_tokens: no sweep.
     int sweep_tokens = 0;
-    // The run's Model's own config keys (engine::Config::model_keys, filled by device_params), which its recipe reads
-    // (docs/MODELS.md § 6.9); empty when a test builds the Config.
-    std::map<std::string, std::string, std::less<>> model_keys;
+    // Qwen4 stage precision (qwen4.fp32) and QSA KV format (qwen4.kv_format), populated from engine::Config.
+    std::string fp32 = "hc,qsa,indexer,router";
+    std::string kv_format = "bfp8_b";
 };
 
 // Config::sweep_tokens resolved: chunk_tokens when 0.

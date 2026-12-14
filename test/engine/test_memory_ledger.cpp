@@ -16,7 +16,6 @@
 #include <vector>
 
 #include "engine/memory_ledger.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
 using namespace ttiom::engine;

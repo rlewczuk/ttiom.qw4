@@ -4,7 +4,6 @@
 # ttiom::models::<model>.
 target_sources(libttiom
     PRIVATE
-        registry.cpp
         qwen4/dense/args.cpp
         qwen4/dense/args.hpp
         qwen4/dense/buffers.cpp
@@ -54,19 +53,14 @@ target_sources(libttiom
         qwen4/dense/testing.hpp
         qwen4/dense/upload_rule.cpp
         qwen4/dense/upload_rule.hpp
-        qwen4/fake_kv.cpp
-        qwen4/fake_kv.hpp
         qwen4/fp32.cpp
         qwen4/fp32.hpp
         qwen4/kv_format.cpp
         qwen4/kv_format.hpp
         qwen4/kv_layout.hpp
         qwen4/kv_policy.cpp
-        qwen4/kv_policy.hpp
         qwen4/kv_reach.cpp
-        qwen4/kv_reach.hpp
         qwen4/model.cpp
         qwen4/model.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/engine/kv_policy.hpp
-        ${PROJECT_SOURCE_DIR}/include/ttiom/engine/model.hpp
 )

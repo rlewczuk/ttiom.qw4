@@ -1322,7 +1322,7 @@ TEST_SUITE("responses_e2e") {
     TEST_CASE("penalties on build/ttiom --fake-backend: frequency_penalty 2 changes the greedy text; the echo") {
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"fake.model=qwen4", "fake.eos_after=-1"},
+            {"fake.eos_after=-1"},
             false);
         wait_healthy(s.port());
         json b = resp(

@@ -38,7 +38,6 @@
 #include "models/qwen4/dense/program.hpp"
 #include "models/qwen4/model.hpp"
 #include "stage_calls.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/engram/engram.hpp"
 
 namespace {
@@ -421,7 +420,7 @@ TEST_CASE("engram: a chunk step and a 32-row step allocate nothing after the war
 TEST_CASE("engram: the production hook over engram.gguf and engram_policy, s1 Chunk [0, 64)") {
     t::Fixture& f = engram_fixture();
     t::Driver d(f, "s1", kLayer);
-    const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::model().engram_policy(f.dir());
+    const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f.dir());
     REQUIRE(policy != nullptr);
     t::EngramHook hook(
         f, std::make_unique<ttiom::engram::EngramStage>(f.dir().engram(), *policy, ttiom::engram::Config{}));

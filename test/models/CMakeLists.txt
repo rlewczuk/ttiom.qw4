@@ -2,7 +2,6 @@
 
 # The Models' descriptions and registry (007-QWEN4-35B/SEAMS/MODEL-IDENTITY); writes nothing.
 add_executable(test_models
-        test_models.cpp
         qwen4/test_fake_kv.cpp
         qwen4/test_kv_format.cpp
         qwen4/test_kv_policy.cpp

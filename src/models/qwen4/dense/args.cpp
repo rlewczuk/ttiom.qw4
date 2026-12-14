@@ -15,8 +15,8 @@
 #include <nlohmann/json.hpp>
 
 #include "ttiom/dense/layer_recipe.hpp"
+#include "models/qwen4/model.hpp"
 #include "ttiom/dense/step.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/gguf.hpp"
 
@@ -164,8 +164,8 @@ Qwen4Args Qwen4Args::read(const DevicePack& pack) {
     return parse(pack.metadata().get<std::string>("ttiom-pack.config.hf"));
 }
 
-void check_args(const Qwen4Args& args, const dense::Config& config, const engine::Model& model) {
-    const engine::ModelConstants& constants = model.constants();
+void check_args(const Qwen4Args& args, const dense::Config& config) {
+    const ModelConstants& constants = qwen4::constants();
     const auto against_model = [](std::string_view field, int pack, int fixed) {
         if (pack != fixed) {
             refuse(std::format("the Device Pack's {} is {}, the Model's {}", field, pack, fixed));
@@ -203,7 +203,7 @@ void check_args(const Qwen4Args& args, const dense::Config& config, const engine
     if (!args.norm_topk_prob) {
         refuse("the Device Pack's norm_topk_prob is false, MOE's router needs true");
     }
-    if (const std::int64_t max_context = model.limits().max_context; config.context_length > max_context) {
+    if (const std::int64_t max_context = qwen4::limits().max_context; config.context_length > max_context) {
         refuse(std::format("context_length {} is over the Model's max_context {}", config.context_length, max_context));
     }
 }

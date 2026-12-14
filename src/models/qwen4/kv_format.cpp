@@ -14,8 +14,6 @@ namespace ttiom::models::qwen4 {
 namespace {
 
 constexpr std::string_view kKey = "qwen4.kv_format";
-// The registry's default (src/engine/config.cpp), for a dense::Config without the entry; a host test ties the two.
-constexpr std::string_view kDefault = "bfp8_b";
 
 KvFormat parse(std::string_view value) {
     if (value == "bfp8_b") {
@@ -29,10 +27,7 @@ KvFormat parse(std::string_view value) {
 
 }  // namespace
 
-KvFormat kv_format(const dense::Config& config) {
-    const auto it = config.model_keys.find(kKey);
-    return parse(it == config.model_keys.end() ? kDefault : std::string_view(it->second));
-}
+KvFormat kv_format(const dense::Config& config) { return parse(config.kv_format); }
 
 KvFormat kv_format(const engine::Config& config) { return parse(config.get_string(kKey)); }
 

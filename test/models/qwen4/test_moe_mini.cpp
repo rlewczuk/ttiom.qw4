@@ -46,7 +46,7 @@
 #include "temp_dir.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
-#include "ttiom/engine/model.hpp"
+#include "models/qwen4/model.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/moe/device_form.hpp"
@@ -87,7 +87,7 @@ const ttiom::ModelDir& mini_dir() {
         }
         const json record = json::parse(f);
         const json& shape = record["qwen4"]["shape"];
-        ttiom::ModelFiles files = ttiom::engine::model_by_id("qwen4").files();
+        ttiom::ModelFiles files = ttiom::models::qwen4::files();
         files.shape.layers = shape["layers"].get<int>();
         files.shape.experts = shape["experts"].get<int>();
         files.shape.hidden = shape["hidden"].get<std::uint32_t>();

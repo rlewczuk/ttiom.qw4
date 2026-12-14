@@ -61,12 +61,12 @@ def test_served_model_reads_the_first_models_id():
 def test_set_is_repeatable_and_appended_to_the_engine_set(tmp_path, monkeypatch):
     parser = argparse.ArgumentParser()
     serverrun.add_run_args(parser)
-    args = parser.parse_args(["--set", "fake.model=qwen4", "--set", "sessions=1"])
-    assert args.engine_set == ["fake.model=qwen4", "sessions=1"]
+    args = parser.parse_args(["--set", "fake.salt=1", "--set", "sessions=1"])
+    assert args.engine_set == ["fake.salt=1", "sessions=1"]
     assert parser.parse_args([]).engine_set == []
     monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path))
     run = serverrun.Run("set-test", fake=True, fake_keys={"step_ms": 20}, engine_set=args.engine_set)
-    assert run.build_config()["engine"]["set"] == ["fake.step_ms=20", "fake.model=qwen4", "sessions=1"]
+    assert run.build_config()["engine"]["set"] == ["fake.step_ms=20", "fake.salt=1", "sessions=1"]
 
 
 def test_no_served_name_in_the_tools():

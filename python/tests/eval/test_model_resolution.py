@@ -20,7 +20,7 @@ from .conftest import ROOT, SPEED, STUB_HEAD, T, write_stub
 from .test_quality import _ids_file
 
 QWEN = by_id("qwen4")
-QWEN_FAKE = ("--set", "fake.model=qwen4")
+QWEN_FAKE: tuple[str, ...] = ()
 
 
 class _Stop(Exception):
@@ -61,7 +61,7 @@ def test_qwen_speed_sends_its_prompt(tokens, sent, engine_bin, tmp_path, monkeyp
     assert _main(tmp_path, monkeypatch, engine_bin, "speed", "--prompt-tokens", str(tokens), *QWEN_FAKE) == 0
     assert sent == [["generate", fake_ids(_qwen_prompt(tokens))]]
     [c] = json.loads((tmp_path / "out" / "summary.json").read_text())["configs"]
-    assert c["config"]["fake.model"] == "qwen4" and c["results"]["prompt_tokens"] == tokens
+    assert c["results"]["prompt_tokens"] == tokens
 
 
 def test_qwen_repro_sends_its_prompts_first_1024_ids(sent, engine_bin, tmp_path, monkeypatch):
@@ -90,7 +90,7 @@ def _qwen_teacher(engine_bin, data: Path, ids_path: Path) -> None:
     rows = data / QWEN.teacher_rows["set"]
     rows.mkdir(parents=True)
     segments = {name: fake_ids(s) for name, s in ids.read_ids(ids_path).items()}
-    with Engine(engine=engine_bin, fake=True, sets=["fake.model=qwen4"]) as engine:
+    with Engine(engine=engine_bin, fake=True) as engine:
         engine.wait_ready(T)
         write_rows(rows / "teacher.tsv", score_segments(engine, segments, timeout=T), eos=QWEN.eos)
 
@@ -151,7 +151,7 @@ def test_chat_requests_name_the_served_model(kind, model, posted, tmp_path, monk
     if not (ROOT / "build" / "ttiom-server").is_file():
         pytest.skip("build/ttiom-server is missing: cmake --build build --target ttiom ttiom-server")
     monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
-    argv = [kind, "--fake", "--runs", "1", "--out", str(tmp_path / "out"), "--set", f"fake.model={model}"]
+    argv = [kind, "--fake", "--runs", "1", "--out", str(tmp_path / "out")]
     assert cli.main(argv) == 0
     assert posted and set(posted) == {by_id(model).served_name}
 

@@ -45,9 +45,7 @@ def _speed(engine_bin, tmp, *extra) -> tuple[int, dict]:
     out = tmp / "out"
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("TTIOM_DATA_DIR", str(tmp / "data"))
-        code = cli.main(
-            ["speed", "--fake", "--engine", str(engine_bin), "--out", str(out), "--set", "fake.model=qwen4", *extra]
-        )
+        code = cli.main(["speed", "--fake", "--engine", str(engine_bin), "--out", str(out), *extra])
     return code, out
 
 

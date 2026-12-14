@@ -46,7 +46,7 @@ constexpr const char* kParts[] = {"hc", "qsa", "indexer", "router"};
 // A finished fake Qwen Config after the given --set values, without hardware rows (the machine's do not apply).
 Config qwen_config(const std::vector<std::string>& sets) {
     static const std::vector<ttiom::engine::HardwareRow> no_rows;
-    Config c(ttiom::engine::ConfigOptions{.fake = true, .hardware_rows = &no_rows, .model = &qwen4::model()});
+    Config c(ttiom::engine::ConfigOptions{.fake = true, .hardware_rows = &no_rows});
     for (const auto& s : sets) {
         c.apply_set(s);
     }
@@ -74,7 +74,8 @@ ConfigError error_of(F f) {
 // The recipe's view of c: device_params' copy of its Model's keys.
 ttiom::dense::Config dense_of(const Config& c) {
     ttiom::dense::Config d;
-    d.model_keys = c.model_keys();
+    d.fp32 = c.get_string("qwen4.fp32");
+    d.kv_format = c.get_string("qwen4.kv_format");
     return d;
 }
 
@@ -167,7 +168,6 @@ TEST_SUITE("qwen4-config") {
         const Config c = qwen_config({});
         CHECK(c.get_string("qwen4.fp32") == "hc,qsa,indexer,router");
         CHECK(c.source("qwen4.fp32") == Source::default_value);
-        CHECK(c.model_keys().at("qwen4.fp32") == "hc,qsa,indexer,router");
         const json e = event_of(c);
         CHECK(e["config"]["qwen4.fp32"] == "hc,qsa,indexer,router");
         CHECK(e["source"]["qwen4.fp32"] == "default");
@@ -183,7 +183,6 @@ TEST_SUITE("qwen4-config") {
                 const Config c = qwen_config({"qwen4.fp32=" + given});
                 CHECK(c.get_string("qwen4.fp32") == canonical);
                 CHECK(c.source("qwen4.fp32") == Source::set);
-                CHECK(c.model_keys().at("qwen4.fp32") == canonical);
                 const json e = event_of(c);
                 CHECK(e["config"]["qwen4.fp32"] == canonical);
                 CHECK(e["source"]["qwen4.fp32"] == "set");
@@ -197,7 +196,6 @@ TEST_SUITE("qwen4-config") {
             const Config c = qwen_config({set});
             CHECK(c.get_string("qwen4.fp32").empty());
             CHECK(c.source("qwen4.fp32") == Source::set);
-            CHECK(c.model_keys().at("qwen4.fp32").empty());
         }
     }
 
@@ -231,7 +229,7 @@ TEST_SUITE("qwen4-config") {
             CHECK(qwen4::fp32(dense_of(qwen_config({"qwen4.fp32=" + v}))) == qwen4::Precision::parse(v));
         }
         ttiom::dense::Config none;
-        none.model_keys.emplace("qwen4.fp32", "");
+        none.fp32.clear();
         CHECK(qwen4::fp32(none) == qwen4::Precision{});
     }
 
@@ -239,7 +237,7 @@ TEST_SUITE("qwen4-config") {
         for (const char* value : {"hc,hc", "fp8"}) {
             CAPTURE(value);
             ttiom::dense::Config d;
-            d.model_keys.emplace("qwen4.fp32", value);
+            d.fp32 = value;
             try {
                 (void)qwen4::fp32(d);
                 FAIL("no invalid_argument");
@@ -262,9 +260,9 @@ TEST_SUITE("qwen4-config") {
         "bad_config, exit 2") {
         // The last set names the key the message names.
         const std::vector<std::vector<std::string>> cases{
-            {"fake.model=qwen4", "qwen4.fp32=gdn"},
-            {"fake.model=qwen4", "qwen4.fp32=hc,hc"},
-            {"fake.model=qwen4", "host.form=q4"},
+            {"qwen4.fp32=gdn"},
+            {"qwen4.fp32=hc,hc"},
+            {"host.form=q4"},
         };
         std::vector<std::unique_ptr<Subprocess>> runs;  // started together, then collected
         for (const auto& sets : cases) {

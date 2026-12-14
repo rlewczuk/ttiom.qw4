@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen4-35B-A3B's Model (docs/MODELS.md § 6.1).
+// Qwen4-35B-A3B model constants, limits, and entry points.
 
 #pragma once
 
@@ -10,8 +10,28 @@
 #include <string_view>
 #include <vector>
 
+#include "engine/memory_ledger.hpp"
 #include "ttiom/engine/codec.hpp"
-#include "ttiom/engine/model.hpp"
+#include "ttiom/engine/hardware_defaults.hpp"
+#include "ttiom/engine/kv_policy.hpp"
+
+namespace ttiom {
+class ModelDir;
+struct ModelFiles;
+}  // namespace ttiom
+
+namespace ttiom::dense {
+class LayerRecipe;
+struct Config;
+}  // namespace ttiom::dense
+
+namespace ttiom::engram {
+class HashPolicy;
+}
+
+namespace ttiom::engine {
+class Config;
+}
 
 namespace ttiom::gguf {
 class Reader;
@@ -19,35 +39,63 @@ class Reader;
 
 namespace ttiom::models::qwen4 {
 
-class Model final : public engine::Model {
-public:
-    Model();
-    std::string_view id() const override;
-    std::string_view served_name() const override;
-    std::string_view manifest_name() const override;
-    const engine::ModelLimits& limits() const override { return limits_; }
-    const engine::ModelConstants& constants() const override { return constants_; }
-    const std::vector<engine::HardwareRow>& hardware_rows() const override { return rows_; }
-    ModelFiles files() const override;
-    std::vector<std::string> kv_files(std::string_view host_form) const override;
-    engine::LedgerModel ledger() const override;
-    std::unique_ptr<engine::Codec> open_codec(const ModelDir& dir) const override;
-    std::vector<std::int32_t> end_ids(const engine::Codec& codec) const override;
-    const engine::FakeCodec& fake_codec() const override { return fake_; }
-    std::unique_ptr<dense::LayerRecipe> open_recipe(const ModelDir& dir, const dense::Config& config) const override;
-    std::unique_ptr<ttiom::engram::HashPolicy> engram_policy(const ModelDir& dir) const override;
-    std::unique_ptr<engine::KvPolicy> kv_policy(const engine::Config& config) const override;
-    std::unique_ptr<engine::KvReachRule> reach_rule(const engine::Config& config, std::int32_t sets) const override;
-    std::unique_ptr<engine::FakeKvPolicy> fake_kv_policy() const override;
-
-private:
-    engine::ModelLimits limits_;
-    engine::ModelConstants constants_;
-    std::vector<engine::HardwareRow> rows_;
-    engine::FakeCodec fake_;
+struct ModelLimits {                      // a shared key's range under Qwen4
+    std::int64_t max_context;             // context_length's maximum
+    std::int64_t chunk_granule;           // prefill.chunk_tokens, .shared_chunk_tokens: a multiple of it
+    std::int64_t chunk_granule_above;     // above it, also a multiple of it (0: no such step)
+    std::vector<std::string> host_forms;  // host.form's values; the first is the built-in default
 };
 
-const Model& model();
+struct ModelConstants {  // the fixed values: read where no pack is open; each recipe checks its pack against them
+    int layers;          // Backbone layers
+    int experts;         // Routed Experts per layer
+    int k;               // Routed Experts per token
+    int restore_ids;     // the Engram hash history, ModelInfo::restore_ids and restore()'s tail
+};
+
+inline constexpr std::string_view kId = "qwen4";
+inline constexpr std::string_view kServedName = "qwen4-35b-a3b";
+inline constexpr std::string_view kManifestName = "Qwen4-35B-A3B";
+
+// Rejects any manifest.json "model" value other than kManifestName with std::invalid_argument naming it and Qwen4.
+void check_manifest_name(std::string_view name);
+
+const ModelLimits& limits();
+const ModelConstants& constants();
+const std::vector<engine::HardwareRow>& hardware_rows();
+
+// The Model Directory's file roles and shape, which ModelDir::open checks.
+ModelFiles files();
+
+// The manifest roles whose entries the Prompt Cache namespace hashes under this host.form (kv_identity);
+// std::invalid_argument naming an unsupported form.
+std::vector<std::string> kv_files(std::string_view host_form);
+
+// The memory ledger's measured constants.
+engine::LedgerModel ledger();
+
+// The device's codec, from the Model Directory's files.
+std::unique_ptr<engine::Codec> open_codec(const ModelDir&);
+
+// The end tokens (ModelInfo::end_ids, the primary first). std::runtime_error naming a text the codec lacks.
+std::vector<std::int32_t> end_ids(const engine::Codec&);
+
+// The fake backend's description: its ByteCodec and logit ids.
+const engine::FakeCodec& fake_codec();
+
+// The layer recipe of the Model Directory's Device Pack.
+std::unique_ptr<dense::LayerRecipe> open_recipe(const ModelDir&, const dense::Config&);
+
+// The Engram hashing of the Model Directory's Engram File.
+std::unique_ptr<engram::HashPolicy> engram_policy(const ModelDir&);
+
+// The policy's history (0 for none) against constants().restore_ids; std::invalid_argument when they differ.
+void check_engram_policy(const engram::HashPolicy*);
+
+// The Prompt Cache's layout and reach rule.
+engine::KvPolicy kv_policy(const engine::Config&);
+engine::KvReachRule reach_rule(std::int32_t sets);
+engine::KvPolicy fake_kv_policy();
 
 // Qwen's codec over a Device Pack header's tokenizer.ggml.* keys (each string encoded alone, joins_strings false);
 // std::runtime_error unless its tokenizer.ggml.pre is qwen4.

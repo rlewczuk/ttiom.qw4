@@ -25,7 +25,7 @@ using ttiom::engine::Source;
 // A finished fake Qwen Config after the given --set values, without hardware rows (the machine's do not apply).
 Config qwen_config(std::initializer_list<const char*> sets) {
     static const std::vector<ttiom::engine::HardwareRow> no_rows;
-    Config c(ttiom::engine::ConfigOptions{.fake = true, .hardware_rows = &no_rows, .model = &qwen4::model()});
+    Config c(ttiom::engine::ConfigOptions{.fake = true, .hardware_rows = &no_rows});
     for (const char* s : sets) {
         c.apply_set(s);
     }
@@ -36,7 +36,7 @@ Config qwen_config(std::initializer_list<const char*> sets) {
 // The recipe's view of c: device_params' copy of its Model's keys.
 ttiom::dense::Config dense_of(const Config& c) {
     ttiom::dense::Config d;
-    d.model_keys = c.model_keys();
+    d.kv_format = c.get_string("qwen4.kv_format");
     return d;
 }
 
@@ -54,7 +54,7 @@ TEST_CASE("Qwen kv_format: bfp8_b is BFLOAT8_B and format 2; bf16 is BFLOAT16 an
     }
 }
 
-TEST_CASE("Qwen kv_format: an empty model_keys gives the registry's default") {
+TEST_CASE("Qwen kv_format: default dense::Config gives the registry's default") {
     const Config c = qwen_config({});
     REQUIRE(c.source("qwen4.kv_format") == Source::default_value);
     CHECK(qwen4::kv_format(ttiom::dense::Config{}) == qwen4::kv_format(c));
@@ -63,7 +63,7 @@ TEST_CASE("Qwen kv_format: an empty model_keys gives the registry's default") {
 
 TEST_CASE("Qwen kv_format: a bad value throws invalid_argument naming the key and the value") {
     ttiom::dense::Config d;
-    d.model_keys.emplace("qwen4.kv_format", "fp8");
+    d.kv_format = "fp8";
     try {
         (void)qwen4::kv_format(d);
         FAIL("no invalid_argument");

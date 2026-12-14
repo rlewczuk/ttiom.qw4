@@ -37,7 +37,7 @@
 
 #include "../host/alloc_hook.hpp"
 #include "engram/testing_lookup.hpp"
-#include "ttiom/engine/model.hpp"
+#include "models/qwen4/model.hpp"
 #include "ttiom/engram/engram.hpp"
 #include "ttiom/engram/lookup.hpp"
 
@@ -903,9 +903,8 @@ TEST_CASE("POLICY: dequantize_q8_0 accepts any multiple of 32 values and refuses
 }
 
 TEST_CASE("POLICY: check_engram_policy accepts Qwen4's policy and refuses nullptr") {
-    const auto& model = ttiom::engine::model_by_id("qwen4");
-    CHECK_THROWS_AS(ttiom::engine::check_engram_policy(model, nullptr), std::invalid_argument);
-    CHECK_NOTHROW(ttiom::engine::check_engram_policy(model, &synthetic_policy()));
+    CHECK_THROWS_AS(ttiom::models::qwen4::check_engram_policy(nullptr), std::invalid_argument);
+    CHECK_NOTHROW(ttiom::models::qwen4::check_engram_policy(&synthetic_policy()));
 }
 
 TEST_CASE("POLICY: a policy's rows and Hasher::hash agree for every token of a step") {

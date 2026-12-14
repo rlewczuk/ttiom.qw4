@@ -8,20 +8,16 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <set>
 #include <stdexcept>
 #include <vector>
 
-#include "models/qwen4/fake_kv.hpp"
-#include "models/qwen4/model.hpp"
-#include "ttiom/engine/config.hpp"
 #include "ttiom/engine/kv_policy.hpp"
 
 namespace {
 
-namespace qwen4 = ttiom::models::qwen4;
 using ttiom::engine::FakeCell;
+using ttiom::engine::KvPolicy;
 
 std::uint64_t kind_of(const FakeCell& c) { return c.tag >> 32; }
 std::uint64_t layer_of(const FakeCell& c) { return c.tag & 0xFFFFFFFFULL; }
@@ -29,44 +25,44 @@ std::uint64_t layer_of(const FakeCell& c) { return c.tag & 0xFFFFFFFFULL; }
 }  // namespace
 
 TEST_CASE("Qwen fake KV: format 2, rows in whole 32-position groups of 6,400 B") {
-    const auto p = qwen4::model().fake_kv_policy();
-    CHECK(p->format() == 2);
-    CHECK(p->row_align() == 32);
-    CHECK(p->rows_bytes(0, 0) == 0);
-    CHECK(p->rows_bytes(0, 1) == 6400);
-    CHECK(p->rows_bytes(0, 32) == 6400);
-    CHECK(p->rows_bytes(0, 33) == 12800);
-    CHECK(p->rows_bytes(512, 1024) == 16 * 6400);
-    CHECK(p->rows_bytes(512, 1000) == 16 * 6400);  // ⌈1000/32⌉ − 16 = 16
-    CHECK_THROWS_AS((void)p->rows_bytes(-32, 0), std::invalid_argument);
-    CHECK_THROWS_AS((void)p->rows_bytes(64, 32), std::invalid_argument);
+    const KvPolicy p = KvPolicy::fake();
+    CHECK(p.format() == 2);
+    CHECK(p.row_align() == 32);
+    CHECK(p.rows_bytes(0, 0) == 0);
+    CHECK(p.rows_bytes(0, 1) == 6400);
+    CHECK(p.rows_bytes(0, 32) == 6400);
+    CHECK(p.rows_bytes(0, 33) == 12800);
+    CHECK(p.rows_bytes(512, 1024) == 16 * 6400);
+    CHECK(p.rows_bytes(512, 1000) == 16 * 6400);  // ⌈1000/32⌉ − 16 = 16
+    CHECK_THROWS_AS((void)p.rows_bytes(-32, 0), std::invalid_argument);
+    CHECK_THROWS_AS((void)p.rows_bytes(64, 32), std::invalid_argument);
 }
 
 TEST_CASE("Qwen fake KV: a point is 41 rows, 656 B, at every R") {
-    const auto p = qwen4::model().fake_kv_policy();
+    const KvPolicy p = KvPolicy::fake();
     for (const std::int64_t R : {0, 1, 31, 32, 1000}) {
         CAPTURE(R);
-        CHECK(p->point_bytes(R) == 656);
-        CHECK(p->point_cells(R).size() == 41);
+        CHECK(p.point_bytes(R) == 656);
+        CHECK(KvPolicy::fake_point_cells(R).size() == 41);
     }
-    CHECK_THROWS_AS((void)p->point_bytes(-1), std::invalid_argument);
+    CHECK_THROWS_AS((void)p.point_bytes(-1), std::invalid_argument);
 }
 
 TEST_CASE("Qwen fake KV: readable only at the position") {
-    const auto p = qwen4::model().fake_kv_policy();
-    CHECK(p->readable(0, 0));
-    CHECK(p->readable(37, 37));
-    CHECK(p->readable(64, 64));
-    CHECK_FALSE(p->readable(36, 37));
-    CHECK_FALSE(p->readable(64, 65));
-    CHECK_FALSE(p->readable(38, 37));
+    const KvPolicy p = KvPolicy::fake();
+    CHECK(p.readable(0, 0));
+    CHECK(p.readable(37, 37));
+    CHECK(p.readable(64, 64));
+    CHECK_FALSE(p.readable(36, 37));
+    CHECK_FALSE(p.readable(64, 65));
+    CHECK_FALSE(p.readable(38, 37));
 }
 
 TEST_CASE("Qwen fake KV: the row cells, zeros past end in the last group") {
-    const auto p = qwen4::model().fake_kv_policy();
-    const std::vector<FakeCell> cells = p->row_cells(32, 37);
+    const KvPolicy p = KvPolicy::fake();
+    const std::vector<FakeCell> cells = KvPolicy::fake_row_cells(32, 37);
     REQUIRE(cells.size() == 400);
-    REQUIRE(cells.size() * 16 == p->rows_bytes(32, 37));
+    REQUIRE(cells.size() * 16 == p.rows_bytes(32, 37));
     // Layer 3's 32 KV rows: positions 32 .. 36, then zeros; its 8 pooled keys at 35, then zeros.
     for (std::size_t j = 0; j < 32; ++j) {
         CAPTURE(j);
@@ -85,7 +81,7 @@ TEST_CASE("Qwen fake KV: the row cells, zeros past end in the last group") {
     }
     CHECK(layers == std::set<std::uint64_t>{3, 7, 11, 15, 19, 23, 27, 31, 35, 39});
     // Every position of [0, 64) named by the KV rows, none twice per layer.
-    const std::vector<FakeCell> full = p->row_cells(0, 64);
+    const std::vector<FakeCell> full = KvPolicy::fake_row_cells(0, 64);
     std::set<std::int64_t> positions;
     for (const FakeCell& c : full) {
         if (kind_of(c) == 1 && layer_of(c) == 39) {
@@ -96,21 +92,20 @@ TEST_CASE("Qwen fake KV: the row cells, zeros past end in the last group") {
 }
 
 TEST_CASE("Qwen fake KV: slice_rows drops leading groups") {
-    const auto p = qwen4::model().fake_kv_policy();
-    std::vector<std::byte> rows(p->rows_bytes(0, 70));
+    const KvPolicy p = KvPolicy::fake();
+    std::vector<std::byte> rows(p.rows_bytes(0, 70));
     for (std::size_t i = 0; i < rows.size(); ++i) {
         rows[i] = static_cast<std::byte>(i / 6400);  // each group's bytes its index
     }
-    const std::vector<std::byte> tail = p->slice_rows(0, 70, 64, rows);
-    REQUIRE(tail.size() == p->rows_bytes(64, 70));
+    const std::vector<std::byte> tail = p.slice_rows(0, 70, 64, rows);
+    REQUIRE(tail.size() == p.rows_bytes(64, 70));
     CHECK(tail.front() == std::byte{2});
-    CHECK_THROWS_AS((void)p->slice_rows(0, 70, 48, rows), std::invalid_argument);
-    CHECK_THROWS_AS((void)p->slice_rows(0, 70, 32, std::span(rows).first(6400)), std::invalid_argument);
+    CHECK_THROWS_AS((void)p.slice_rows(0, 70, 48, rows), std::invalid_argument);
+    CHECK_THROWS_AS((void)p.slice_rows(0, 70, 32, std::span(rows).first(6400)), std::invalid_argument);
 }
 
 TEST_CASE("Qwen fake KV: the point's cells, 30 GDN states, 10 index-key tails, the Engram conv history") {
-    const auto p = qwen4::model().fake_kv_policy();
-    const std::vector<FakeCell> cells = p->point_cells(100);
+    const std::vector<FakeCell> cells = KvPolicy::fake_point_cells(100);
     std::size_t gdn = 0, tails = 0, conv = 0;
     for (const FakeCell& c : cells) {
         CHECK(c.position == 99);
@@ -134,7 +129,7 @@ TEST_CASE("Qwen fake KV: the point's cells, 30 GDN states, 10 index-key tails, t
     CHECK(gdn == 30);
     CHECK(tails == 10);
     CHECK(conv == 1);
-    for (const FakeCell& c : p->point_cells(0)) {
+    for (const FakeCell& c : KvPolicy::fake_point_cells(0)) {
         CHECK(c.position == -1);
     }
 }

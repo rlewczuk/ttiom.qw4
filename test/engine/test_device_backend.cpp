@@ -28,7 +28,7 @@
 #include "moe/adapters.hpp"
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/engine/config.hpp"
-#include "ttiom/engine/model.hpp"
+#include "models/qwen4/model.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/host/thread_pool.hpp"
@@ -72,7 +72,7 @@ Config with_sets(std::initializer_list<const char*> sets) {
     ConfigOptions o;
     o.topology = smt16();
     o.model_dir_env = "/env/model";
-    o.model = &ttiom::engine::model_by_id("qwen4");  // model_dir is a placeholder: no manifest to read
+    o.check_manifest = false;  // model_dir is a placeholder: no manifest to read
     o.hardware_rows = &no_rows;
     Config c(o);
     for (const char* s : sets) {
@@ -631,9 +631,8 @@ TEST_SUITE("device") {
 
     TEST_CASE("kv_identity: Qwen's at mxfp4 and at bfp8_b differ, each naming its Coded Pack; device_params' form") {
         const ModelDir dir = open_qwen_fixture("qwen4-model");
-        const ttiom::engine::Model& qwen = ttiom::engine::model_by_id("qwen4");
         const auto identity = [&](const std::string& form) {
-            return ttiom::engine::kv_identity(dir.manifest(), qwen.kv_files(form), form);
+            return ttiom::engine::kv_identity(dir.manifest(), ttiom::models::qwen4::kv_files(form), form);
         };
         const std::string mx = identity("mxfp4"), b8 = identity("bfp8_b");
         CAPTURE(mx);
@@ -647,7 +646,7 @@ TEST_SUITE("device") {
         ConfigOptions o;
         o.topology = smt16();
         o.model_dir_env = "/env/model";
-        o.model = &qwen;
+        o.check_manifest = false;
         o.hardware_rows = &no_rows;
         Config c(o);
         c.apply_set("host.form=bfp8_b");

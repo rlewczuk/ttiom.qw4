@@ -70,9 +70,7 @@ struct FakeRecord {
     std::uint64_t kv_reads = 0;            // read_rows and read_point calls
 };
 
-class Model;
-
-// The ids of the fake's logit rows: the Model's fake description (Model::fake_codec) on its ByteCodec.
+// The ids of the fake's logit rows: Qwen4's fake description (models::qwen4::fake_codec) on its ByteCodec.
 struct FakeLogitLayout {
     std::int32_t vocab;                    // ByteCodec's: bytes at 3 + b, every other id a special
     std::int32_t end;                      // the primary end id, ±30 by eos_after
@@ -80,8 +78,8 @@ struct FakeLogitLayout {
     std::vector<std::int32_t> markup_ids;  // at markup_logit when it is set
 };
 
-// The Model's layout; std::invalid_argument for a held or markup id outside its vocabulary.
-FakeLogitLayout fake_logit_layout(const Model&);
+// Qwen4's fake logit layout; std::invalid_argument for a held or markup id outside its vocabulary.
+FakeLogitLayout fake_logit_layout();
 
 // The device-free model of the engine's host tests (002-ENGINE/ENGINE/SEAM spec § FakeBackend), configured by
 // the fake.* keys, with one sequence per KV set (kv_sets(Config)). Each prefill chunk and each window is one step,
@@ -89,15 +87,14 @@ FakeLogitLayout fake_logit_layout(const Model&);
 // with fake.kv_logits also on its whole prefix (the row's digest). Its breakdown (perf.*): the fake.step_ms sleep is
 // device_a_ms, the row computation dispatch_ms, sample() sampling_ms; per step 1 write, per sample 1 readback, no
 // replays. Under perf.sync_segments each step's record splits the sleep evenly over its 81 segments. Its KV I/O
-// (006-CACHE/KV-IO spec § FakeBackend, docs/MODELS.md § 6.6) follows the fake Model's FakeKvPolicy
-// (Model::fake_kv_policy): every payload a run of 16-B FakeCells [d, splitmix64(d ⊕ tag)], d the Session's digest at
-// the cell's position; write_rows checks each row's form and restore their agreement (std::logic_error
-// "FakeBackend::write_rows: …" / "FakeBackend::restore: …"); the Model's reach rule (Model::reach_rule, no layer skip)
+// (006-CACHE/KV-IO spec § FakeBackend, docs/MODELS.md § 6.6) follows KvPolicy::fake(): every payload a run of 16-B
+// FakeCells [d, splitmix64(d ⊕ tag)], d the Session's digest at the cell's position; write_rows checks each row's form
+// and restore their agreement (std::logic_error "FakeBackend::write_rows: …" / "FakeBackend::restore: …"); KvReachRule
 // limits read_point and an in-place restore as the device's ring would, and restore's tail holds restore_ids ids. Its
 // Prompt Cache host Tier is prompt_cache.host.mib, "auto" the fallback of 4 GiB (source host_cache), 0 when
-// prompt_cache_wanted is false; kv_identity "fake\nfake.model=<id>\nfake.salt=<n>", so the fake Models never share a
-// namespace. While prompt_cache_wanted, it prepares prompt_cache.ssd.dirs at construction
-// (prepare_cache_dirs) for info().prompt_cache_ssd_dirs; it has no reader.
+// prompt_cache_wanted is false; kv_identity "fake\nmodel=qwen4\nfake.salt=<n>". While prompt_cache_wanted, it
+// prepares prompt_cache.ssd.dirs at construction (prepare_cache_dirs) for info().prompt_cache_ssd_dirs; it has no
+// reader.
 class FakeBackend final : public Backend {
 public:
     FakeBackend(const Config&, Notices&);
@@ -189,10 +186,9 @@ private:
     ByteCodec codec_;
     std::vector<std::int32_t> end_ids_;  // the Model's on codec_: ModelInfo::end_ids
     FakeLogitLayout layout_;
-    std::string model_;                        // fake.model's served name: ModelInfo::model
-    std::string model_id_;                     // fake.model: kv_identity's
-    std::int32_t restore_ids_;                 // the Model's: ModelInfo::restore_ids
-    std::unique_ptr<FakeKvPolicy> kv_policy_;  // the Model's fake_kv_policy
+    std::string model_;         // ModelInfo::model
+    std::int32_t restore_ids_;  // the Model's: ModelInfo::restore_ids
+    KvPolicy kv_policy_;        // KvPolicy::fake()
     std::uint64_t salt_;
     std::int64_t eos_after_;
     bool tie_;
@@ -216,7 +212,7 @@ private:
 
     // Step Thread state.
     std::vector<Sequence> seqs_;
-    std::unique_ptr<KvReachRule> reach_;
+    KvReachRule reach_;
     std::uint64_t next_step_ = 0;
     perf::Breakdown breakdown_;
 

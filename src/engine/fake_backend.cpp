@@ -21,9 +21,9 @@
 #include "dense/cpu_mask.hpp"
 #include "dense/sampling.hpp"
 #include "engine/cache_reads.hpp"
+#include "models/qwen4/model.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/kv_policy.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 
 namespace ttiom::engine {
@@ -70,7 +70,7 @@ std::optional<float> read_markup_logit(const Config& config) {
     return static_cast<float>(v.get<double>());
 }
 
-constexpr std::size_t kRow = FakeKvPolicy::kCellBytes;
+constexpr std::size_t kRow = KvPolicy::kFakeCellBytes;
 
 // A row [d, splitmix64(d ⊕ tag)].
 void put_row(std::span<std::byte> out, std::uint64_t d, std::uint64_t t) {
@@ -100,13 +100,12 @@ std::size_t read_sweep_tokens(const Config& config, std::size_t chunk) {
 
 FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     notices_(notices),
-    codec_(config.model().fake_codec()),
-    end_ids_(config.model().end_ids(codec_)),
-    layout_(fake_logit_layout(config.model())),
-    model_(config.model().served_name()),
-    model_id_(config.model().id()),
-    restore_ids_(config.model().constants().restore_ids),
-    kv_policy_(config.model().fake_kv_policy()),
+    codec_(models::qwen4::fake_codec()),
+    end_ids_(models::qwen4::end_ids(codec_)),
+    layout_(fake_logit_layout()),
+    model_(models::qwen4::kServedName),
+    restore_ids_(models::qwen4::constants().restore_ids),
+    kv_policy_(KvPolicy::fake()),
     salt_(static_cast<std::uint64_t>(config.get_int("fake.salt"))),
     eos_after_(config.get_int("fake.eos_after")),
     tie_(config.get_bool("fake.tie_logits")),
@@ -137,16 +136,16 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
             : std::vector<PromptCacheDir>{}),
     aux_cpus_(config.get_cpus("threads.aux_cpus")),
     seqs_(static_cast<std::size_t>(sessions_)),
+    reach_(sessions_),
     breakdown_(perf::Breakdown::Options{
         .timed = config.get_bool("perf.breakdown"),
         .sync_segments = config.get_bool("perf.sync_segments"),
         .layer_events = config.get_bool("perf.layer_events"),
-        .layers = config.model().constants().layers}),
+        .layers = models::qwen4::constants().layers}),
     picks_(static_cast<std::size_t>(sessions_)) {
     for (Sequence& s : seqs_) {
         s.last_row.resize(static_cast<std::size_t>(layout_.vocab));
     }
-    reach_ = config.model().reach_rule(config, sessions_);
 }
 
 FakeBackend::~FakeBackend() {
@@ -160,12 +159,12 @@ FakeBackend::~FakeBackend() {
     }
 }
 
-FakeLogitLayout fake_logit_layout(const Model& model) {
-    const FakeCodec& fake = model.fake_codec();
+FakeLogitLayout fake_logit_layout() {
+    const FakeCodec& fake = models::qwen4::fake_codec();
     const ByteCodec codec(fake);
     FakeLogitLayout l{
         .vocab = codec.vocab(),
-        .end = model.end_ids(codec).front(),
+        .end = models::qwen4::end_ids(codec).front(),
         .held_ids = fake.held_ids,
         .markup_ids = fake.markup_ids};
     check_layout(l);
@@ -223,7 +222,7 @@ ModelInfo FakeBackend::info() const {
         .sessions = running_,
         .chunk_tokens = static_cast<std::int64_t>(chunk_),
         .sweep_tokens = static_cast<std::int64_t>(sweep_),
-        .kv_identity = "fake\nfake.model=" + model_id_ + "\nfake.salt=" + std::to_string(salt_),
+        .kv_identity = "fake\nmodel=qwen4\nfake.salt=" + std::to_string(salt_),
         .prompt_cache_host_bytes = prompt_cache_bytes_,
         .prompt_cache_host_source = prompt_cache_bytes_ == 0 ? "" : prompt_cache_source_,
         .kv_sets = sessions_,
@@ -272,7 +271,7 @@ void FakeBackend::reset(std::int32_t session) {
     s.digests.clear();
     s.write_pending = false;
     s.written.clear();
-    reach_->reset(session);
+    reach_.reset(session);
     const std::lock_guard lock(mutex_);
     ++record_.resets;
     record_.reset_log.push_back({.session = session, .after_step = next_step_});
@@ -407,7 +406,7 @@ void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> id
     feed_prompt(s, step);
     ++s.prompt_chunks;
     extend(s, ids);
-    reach_->fed(session, static_cast<std::int64_t>(ids.size()));
+    reach_.fed(session, static_cast<std::int64_t>(ids.size()));
     s.position += static_cast<std::int64_t>(ids.size());
     count_rows(session, ids.size());
     // Only the last fed row is ever read (by sample): the inner rows are not computed.
@@ -493,7 +492,7 @@ void FakeBackend::window(std::span<const Part> parts) {
                 feed_prompt(s, step);
             }
             s.has_row = true;
-            reach_->fed(p.session, static_cast<std::int64_t>(p.ids.size()));
+            reach_.fed(p.session, static_cast<std::int64_t>(p.ids.size()));
             s.position += static_cast<std::int64_t>(p.ids.size());
             count_rows(p.session, p.ids.size());
             records.push_back(
@@ -564,11 +563,11 @@ void FakeBackend::check_not_written(const Sequence& s, const char* call) const {
     }
 }
 
-const KvPolicy* FakeBackend::kv_policy() const { return kv_policy_.get(); }
+const KvPolicy* FakeBackend::kv_policy() const { return &kv_policy_; }
 
 std::int64_t FakeBackend::point_reach(std::int32_t session) const {
     (void)seq(session);
-    return reach_->point_reach(session);
+    return reach_.point_reach(session);
 }
 
 namespace {
@@ -618,15 +617,15 @@ void FakeBackend::read_rows(std::int32_t session, std::int64_t first, std::int64
         first,
         end,
         s.position,
-        kv_policy_->row_align(),
+        kv_policy_.row_align(),
         out.size(),
-        first < end ? kv_policy_->rows_bytes(first, end) : 0);
+        first < end ? kv_policy_.rows_bytes(first, end) : 0);
     check_not_written(s, "read_rows");
     {
         const std::lock_guard lock(mutex_);
         ++record_.kv_reads;
     }
-    put_cells(s, kv_policy_->row_cells(first, end), out);
+    put_cells(s, KvPolicy::fake_row_cells(first, end), out);
 }
 
 void FakeBackend::write_rows(
@@ -637,11 +636,11 @@ void FakeBackend::write_rows(
         first,
         end,
         max_context_,
-        kv_policy_->row_align(),
+        kv_policy_.row_align(),
         in.size(),
-        first < end && first >= 0 ? kv_policy_->rows_bytes(first, end) : 0);
+        first < end && first >= 0 ? kv_policy_.rows_bytes(first, end) : 0);
     // Every row's form before any change; a zero cell (past `end` in its row group) holds zeros and is not stored.
-    const std::vector<FakeCell> cells = kv_policy_->row_cells(first, end);
+    const std::vector<FakeCell> cells = KvPolicy::fake_row_cells(first, end);
     std::vector<std::uint64_t> ds;
     ds.reserve(cells.size());
     for (std::size_t i = 0; i < cells.size(); ++i) {
@@ -672,8 +671,8 @@ void FakeBackend::write_rows(
 
 void FakeBackend::read_point(std::int32_t session, std::int64_t R, std::span<std::byte> out) {
     const Sequence& s = seq(session);
-    (void)reach_->source(session, R);
-    const std::size_t want = kv_policy_->point_bytes(R);
+    (void)reach_.source(session, R);
+    const std::size_t want = kv_policy_.point_bytes(R);
     if (out.size() != want) {
         throw std::invalid_argument(
             "FakeBackend::read_point: " + std::to_string(out.size()) + " bytes, not " + std::to_string(want));
@@ -683,7 +682,7 @@ void FakeBackend::read_point(std::int32_t session, std::int64_t R, std::span<std
         const std::lock_guard lock(mutex_);
         ++record_.kv_reads;
     }
-    put_cells(s, kv_policy_->point_cells(R), out);
+    put_cells(s, KvPolicy::fake_point_cells(R), out);
 }
 
 void FakeBackend::restore(
@@ -697,18 +696,18 @@ void FakeBackend::restore(
         throw std::invalid_argument(
             "FakeBackend::restore: " + std::to_string(tail.size()) + " tail ids at R " + std::to_string(R));
     }
-    if (!point.empty() && point.size() != kv_policy_->point_bytes(R)) {
+    if (!point.empty() && point.size() != kv_policy_.point_bytes(R)) {
         throw std::invalid_argument(
             "FakeBackend::restore: a point of " + std::to_string(point.size()) + " bytes, not " +
-            std::to_string(kv_policy_->point_bytes(R)));
+            std::to_string(kv_policy_.point_bytes(R)));
     }
     if (point.empty() && R != 0) {
-        (void)reach_->source(session, R);
+        (void)reach_.source(session, R);
     }
     const auto fail = [](const std::string& what) { throw std::logic_error("FakeBackend::restore: " + what); };
     // The rows [0, R): each cell the written one, else the Session's own; every position named, its cells agreeing.
     std::vector<std::optional<std::uint64_t>> found(static_cast<std::size_t>(R));
-    for (const FakeCell& c : kv_policy_->row_cells(0, R)) {
+    for (const FakeCell& c : KvPolicy::fake_row_cells(0, R)) {
         if (c.position < 0) {
             continue;  // a zero cell past R in its row group
         }
@@ -737,7 +736,7 @@ void FakeBackend::restore(
         digests[static_cast<std::size_t>(q)] = *d;
     }
     // The point's cells, or (in place) the Session's own digests, agree with the rows.
-    const std::vector<FakeCell> cells = kv_policy_->point_cells(R);
+    const std::vector<FakeCell> cells = KvPolicy::fake_point_cells(R);
     for (std::size_t i = 0; i < cells.size(); ++i) {
         const FakeCell& c = cells[i];
         if (point.empty()) {
@@ -774,7 +773,7 @@ void FakeBackend::restore(
         s.prompt_chunks = 0;
         s.write_pending = false;
         s.written.clear();
-        reach_->restored(session, R, !point.empty());
+        reach_.restored(session, R, !point.empty());
     }
     const std::lock_guard lock(mutex_);
     picks_[static_cast<std::size_t>(session)] = {};

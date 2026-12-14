@@ -24,9 +24,8 @@ struct KvFormat {
     bool operator==(const KvFormat&) const = default;
 };
 
-// The run's value: from the recipe's dense::Config (its model_keys entry; absent, as in a test fixture's Config: the
-// registry's default bfp8_b), or from the engine's Config. Both parse the one value string; a value other than bfp8_b
-// or bf16 throws std::invalid_argument naming the key.
+// The run's value: from dense::Config::kv_format (default bfp8_b) or from engine::Config. Both parse the one value
+// string; a value other than bfp8_b or bf16 throws std::invalid_argument naming the key.
 KvFormat kv_format(const dense::Config&);
 KvFormat kv_format(const engine::Config&);
 

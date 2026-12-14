@@ -12,7 +12,7 @@ from ttiom.models import model_data
 
 from .conftest import T
 
-SETS = ["fake.model=qwen4", "fake.eos_after=8"]
+SETS = ["fake.eos_after=8"]
 END = "<|im_end|>"
 
 
@@ -83,7 +83,7 @@ def test_thinking_turn_with_effort_is_not_kept(engine, sent):
 
 
 def test_effort_qwen_refuses_is_a_usage_error(engine_bin, capsys):
-    argv = ["--fake", "--engine", str(engine_bin), "--set", "fake.model=qwen4", "--thinking", "--effort", "max"]
+    argv = ["--fake", "--engine", str(engine_bin), "--thinking", "--effort", "max"]
     with pytest.raises(SystemExit) as exit_:
         main(argv)
     assert exit_.value.code == 2

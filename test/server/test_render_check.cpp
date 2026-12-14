@@ -704,8 +704,7 @@ TEST_SUITE("render_check_e2e") {
         ttiom::test::TempDir dir;
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.cache=all"},
-            {"fake.model=qwen4",
-             "prompt_cache.min_tokens=64",
+            {"prompt_cache.min_tokens=64",
              "prompt_cache.host.mib=64",
              "prompt_cache.log.dir=" + dir.path("dumps"),
              "fake.eos_after=8"},

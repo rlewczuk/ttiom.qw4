@@ -69,7 +69,7 @@ def test_first_difference():
 
 
 ARGS = ["--first", "600", "--start", "100", "--depths", "3", "--tokens", "16"]
-SETS = ["fake.model=qwen4", "prompt_cache.min_tokens=16"]
+SETS = ["prompt_cache.min_tokens=16"]
 
 
 def _drift(tmp: Path, ids: Path, out: Path, *extra: str) -> int:
@@ -165,7 +165,7 @@ def test_two_depths_closer_than_t_keep_their_own_rows(first, tmp_path):
 @pytest.mark.parametrize(
     ("sets", "message"),
     [
-        (["fake.model=qwen4", "prompt_cache.host.mib=0"], "Prompt Cache is off"),
+        (["prompt_cache.host.mib=0"], "Prompt Cache is off"),
     ],
 )
 def test_refused_without_a_generation_prompt_or_the_prompt_cache(first, tmp_path, capsys, sets, message):

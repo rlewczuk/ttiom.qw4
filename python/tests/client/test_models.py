@@ -32,7 +32,7 @@ def test_registry_imports_no_client_or_eval():
 
 @pytest.mark.parametrize("model", ["qwen4"])
 def test_served_name_is_ready_model(model, engine_bin):
-    with Engine(engine=engine_bin, fake=True, sets=[f"fake.model={model}"]) as engine:
+    with Engine(engine=engine_bin, fake=True) as engine:
         served = engine.wait_ready(timeout=T)["model"]
         assert engine.close(timeout=T) == 0
     data = model_data(served)

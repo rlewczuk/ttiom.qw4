@@ -23,7 +23,6 @@
 #include "models/qwen4/dense/args.hpp"
 #include "models/qwen4/model.hpp"
 #include "real_config.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/engram/policy.hpp"
 #include "ttiom/loader/engram_file.hpp"
 #include "ttiom/loader/model_dir.hpp"
@@ -150,7 +149,7 @@ TEST_SUITE("host") {
         CHECK(p.layers() == 1);
         CHECK(p.columns() == 16);
         CHECK(p.vocab() == 248'320);
-        CHECK_NOTHROW(ttiom::engine::check_engram_policy(ttiom::models::qwen4::model(), &p));
+        CHECK_NOTHROW(ttiom::models::qwen4::check_engram_policy(&p));
     }
 
     TEST_CASE("HashPolicy refuses the Engram File's identity") {
@@ -265,13 +264,13 @@ TEST_SUITE("host") {
 
     TEST_CASE("engram_policy on the mini Qwen directory refuses its mini config") {
         const json& shape = record()["qwen4"]["shape"];
-        ttiom::ModelFiles files = ttiom::models::qwen4::model().files();
+        ttiom::ModelFiles files = ttiom::models::qwen4::files();
         files.shape.layers = shape["layers"].get<int>();
         files.shape.experts = shape["experts"].get<int>();
         files.shape.hidden = shape["hidden"].get<std::uint32_t>();
         files.shape.intermediate = shape["intermediate"].get<std::uint32_t>();
         const ttiom::ModelDir dir = ttiom::ModelDir::open(mini_dir(), files);
-        check_names(refusal([&] { (void)ttiom::models::qwen4::model().engram_policy(dir); }), {"config.hf"});
+        check_names(refusal([&] { (void)ttiom::models::qwen4::engram_policy(dir); }), {"config.hf"});
     }
 
     TEST_CASE("conv history: slot order to HF's order and back at R < 9 and R >= 9") {

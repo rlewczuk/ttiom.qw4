@@ -61,7 +61,7 @@ struct Gr {
 Gr& gr() {
     static Gr* g = [] {
         auto* s = new Gr{
-            .dir = ttiom::ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), qwen4::model().files()),
+            .dir = ttiom::ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), qwen4::files()),
             .config = {},
             .recipe = nullptr,
             .report = {}};

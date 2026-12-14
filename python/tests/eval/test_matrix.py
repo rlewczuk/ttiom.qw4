@@ -287,7 +287,7 @@ def data(engine_bin, data_dir, tmp_path):
     rows_dir.mkdir(parents=True)
     ids = tmp_path / "texts" / "qwen4.ids.json"
     segments = {s["name"]: fake_ids(s["ids"]) for s in json.loads(ids.read_text())["segments"]}
-    with Engine(engine=engine_bin, fake=True, sets=["fake.model=qwen4"]) as engine:
+    with Engine(engine=engine_bin, fake=True) as engine:
         engine.wait_ready(T)
         write_rows(rows_dir / "teacher.tsv", score_segments(engine, segments, timeout=T), eos=by_id("qwen4").eos)
     return data_dir
@@ -304,8 +304,6 @@ def _matrix(engine_bin, tmp_path, *argv) -> tuple[int, object]:
         str(out),
         "--timeout",
         "30",
-        "--set",
-        "fake.model=qwen4",
         *argv,
     ]
     return cli.main(cmd), out

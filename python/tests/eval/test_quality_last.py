@@ -65,8 +65,6 @@ def _run(files, tmp: Path, *extra: str) -> tuple[Path, list, list, dict]:
         str(teacher),
         "--out",
         str(out),
-        "--set",
-        "fake.model=qwen4",
         "--configs",
     ]
     with pytest.MonkeyPatch.context() as mp:
@@ -139,8 +137,6 @@ def test_prefix_prefill_with_the_prompt_cache_off_fails_before_any_request(files
         str(teacher),
         "--out",
         str(tmp_path / "o"),
-        "--set",
-        "fake.model=qwen4",
     ]
     argv += ["--configs", "default", "--last", "8", "--prefix-prefill", "--set", "prompt_cache.host.mib=0"]
     assert cli.main(argv) == 1

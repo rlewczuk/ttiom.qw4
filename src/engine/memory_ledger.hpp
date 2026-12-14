@@ -15,12 +15,19 @@
 #include <vector>
 
 #include "ttiom/engine/config.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/placement/policy.hpp"
 
 namespace ttiom::engine {
 
 enum class CapSource : std::uint8_t { rlimit_memlock, mem_available, set };
+
+struct LedgerModel {                 // the memory ledger's measured constants (docs/architecture.md § 10.8), in bytes
+    std::uint64_t engram_allowance;  // the Engram File's page-cache allowance
+    std::uint64_t fixed_buffers;     // the dense and scratch buffers
+    std::uint64_t prefill_per_row;   // the prefill window's buffers per chunk row
+    std::uint64_t sweep_per_row;     // a sweep's buffers per row past the chunk
+    std::uint64_t session_token_bytes;  // per Session and context token
+};
 
 // MemoryLimits and read_memory_limits: ttiom/engine/config.hpp (the config's hardware row reads them too).
 

@@ -15,10 +15,9 @@
 #include <tuple>
 #include <vector>
 
-#include "models/qwen4/kv_policy.hpp"
-#include "models/qwen4/kv_reach.hpp"
 #include "models/qwen4/model.hpp"
 #include "ttiom/engine/config.hpp"
+#include "ttiom/engine/kv_policy.hpp"
 
 namespace {
 
@@ -63,7 +62,7 @@ TEST_SUITE("qwen4-kv-policy") {
     TEST_CASE("Qwen KvPolicy: format, row_align, rows_bytes at both formats") {
         for (const Sizes& z : kSizes) {
             CAPTURE(z.format);
-            const qwen4::Qwen4KvPolicy p(z.format);
+            const auto p = ttiom::engine::KvPolicy::device(z.format);
             CHECK(p.format() == z.format);
             CHECK(p.row_align() == 32);
             CHECK(p.rows_bytes(0, 512) == z.block);
@@ -75,14 +74,14 @@ TEST_SUITE("qwen4-kv-policy") {
             CHECK_THROWS_AS((void)p.rows_bytes(-32, 64), std::invalid_argument);
             CHECK_THROWS_AS((void)p.rows_bytes(64, 32), std::invalid_argument);
         }
-        CHECK_THROWS_AS(qwen4::Qwen4KvPolicy(1), std::invalid_argument);
-        CHECK_THROWS_AS(qwen4::Qwen4KvPolicy(4), std::invalid_argument);
+        CHECK_THROWS_AS((void)ttiom::engine::KvPolicy::device(1), std::invalid_argument);
+        CHECK_THROWS_AS((void)ttiom::engine::KvPolicy::device(4), std::invalid_argument);
     }
 
     TEST_CASE("Qwen KvPolicy: the point is 66,173,952 B at every R; readable exactly at the position") {
         for (const Sizes& z : kSizes) {
             CAPTURE(z.format);
-            const qwen4::Qwen4KvPolicy p(z.format);
+            const auto p = ttiom::engine::KvPolicy::device(z.format);
             for (const std::int64_t R : {0, 1, 3, 4, 31, 32, 4'095, 131'071, 1'048'575}) {
                 CAPTURE(R);
                 CHECK(p.point_bytes(R) == 66'173'952);
@@ -99,7 +98,7 @@ TEST_SUITE("qwen4-kv-policy") {
     TEST_CASE("Qwen KvPolicy: slice_rows is the payload built for [first, end)") {
         for (const Sizes& z : kSizes) {
             CAPTURE(z.format);
-            const qwen4::Qwen4KvPolicy p(z.format);
+            const auto p = ttiom::engine::KvPolicy::device(z.format);
             for (const auto& [begin, end, first] : std::vector<std::array<std::int64_t, 3>>{
                      {0, 100, 0}, {0, 100, 32}, {0, 100, 96}, {0, 96, 96}, {64, 1000, 512}, {0, 0, 0}, {32, 33, 32}}) {
                 CAPTURE(begin);
@@ -122,7 +121,7 @@ TEST_SUITE("qwen4-kv-policy") {
     }
 
     TEST_CASE("Qwen reach: point_reach is the position, source 0 there only, in place only at the position") {
-        qwen4::QwenReach r(2);
+        ttiom::engine::KvReachRule r(2);
         CHECK(r.point_reach(0) == 0);
         r.fed(0, 37);
         r.fed(0, 1);
@@ -140,47 +139,38 @@ TEST_SUITE("qwen4-kv-policy") {
         CHECK(r.point_reach(0) == 0);
         CHECK_THROWS_AS(r.reset(2), std::invalid_argument);
         CHECK_THROWS_AS(r.fed(-1, 1), std::invalid_argument);
-        CHECK_THROWS_AS(qwen4::QwenReach(0), std::invalid_argument);
+        CHECK_THROWS_AS(ttiom::engine::KvReachRule(0), std::invalid_argument);
         CHECK(r.point_reach(0) == 0);
     }
 
-    TEST_CASE("Qwen: reach_rule is QwenReach for the fake and the device") {
-        static const std::vector<ttiom::engine::HardwareRow> no_rows;
-        for (const bool fake : {true, false}) {
-            CAPTURE(fake);
-            ttiom::engine::Config c(
-                ttiom::engine::ConfigOptions{.fake = fake, .hardware_rows = &no_rows, .model = &qwen4::model()});
-            c.apply_set("model_dir=/m");
-            c.finish();
-            const auto r = qwen4::model().reach_rule(c, 1);
-            CHECK(dynamic_cast<const qwen4::QwenReach*>(r.get()) != nullptr);
-            r->fed(0, 5);
-            CHECK(r->point_reach(0) == 5);
-        }
+    TEST_CASE("Qwen: reach_rule is KvReachRule for the fake and the device") {
+        auto r = qwen4::reach_rule(1);
+        r.fed(0, 5);
+        CHECK(r.point_reach(0) == 5);
     }
 
     TEST_CASE("Qwen: the device kv_policy follows qwen4.kv_format, 2 by default, 3 at bf16") {
-        const ttiom::engine::Model& m = qwen4::model();
         static const std::vector<ttiom::engine::HardwareRow> no_rows;
         for (const auto& [set, format, G] : std::vector<std::tuple<const char*, std::uint32_t, std::size_t>>{
                  {nullptr, 2, 359'040}, {"qwen4.kv_format=bf16", 3, 675'840}}) {
             CAPTURE(format);
-            ttiom::engine::Config device(ttiom::engine::ConfigOptions{.hardware_rows = &no_rows, .model = &m});
+            ttiom::engine::Config device(
+                ttiom::engine::ConfigOptions{.hardware_rows = &no_rows, .check_manifest = false});
             device.apply_set("model_dir=/m");
             if (set != nullptr) {
                 device.apply_set(set);
             }
             device.finish();
-            const auto p = m.kv_policy(device);
-            CHECK(p->format() == format);
-            CHECK(p->rows_bytes(0, 32) == G);
-            CHECK(p->point_bytes(77) == 66'173'952);
+            const ttiom::engine::KvPolicy p = qwen4::kv_policy(device);
+            CHECK(p.format() == format);
+            CHECK(p.rows_bytes(0, 32) == G);
+            CHECK(p.point_bytes(77) == 66'173'952);
             // The device and the fake agree on the cut rule's inputs, so the fake's cut tests hold for the device.
-            const auto fake = m.fake_kv_policy();
-            CHECK(p->row_align() == fake->row_align());
+            const ttiom::engine::KvPolicy fake = qwen4::fake_kv_policy();
+            CHECK(p.row_align() == fake.row_align());
             for (std::int64_t R = 0; R <= 40; ++R) {
                 for (std::int64_t pos = 0; pos <= 40; ++pos) {
-                    CHECK(p->readable(R, pos) == fake->readable(R, pos));
+                    CHECK(p.readable(R, pos) == fake.readable(R, pos));
                 }
             }
         }

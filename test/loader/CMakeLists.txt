@@ -65,6 +65,8 @@ add_executable(test_loader
         test_model_dir.cpp
 )
 
+target_include_directories(test_loader PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 target_link_libraries(test_loader
     PRIVATE
         ttiom_test_main

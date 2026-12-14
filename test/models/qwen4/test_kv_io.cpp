@@ -53,7 +53,7 @@
 #include "models/qwen4/dense/kv_io.hpp"
 #include "models/qwen4/dense/qsa_state.hpp"
 #include "models/qwen4/dense/session_state.hpp"
-#include "models/qwen4/kv_policy.hpp"
+#include "ttiom/engine/kv_policy.hpp"
 #include "qsa_state_io.hpp"
 #include "rope_permutation.hpp"
 #include "stage_calls.hpp"
@@ -81,7 +81,7 @@ Fixture& copy_fixture(int sessions, const std::string& kv_format = {}) {
 
 q::SessionState& state(Fixture& f) { return f.recipe().session_state(); }
 
-q::Qwen4KvPolicy policy(Fixture& f) { return q::Qwen4KvPolicy(state(f).kv_io().format()); }
+ttiom::engine::KvPolicy policy(Fixture& f) { return ttiom::engine::KvPolicy::device(state(f).kv_io().format()); }
 
 Bytes random_bytes(std::size_t n, std::uint32_t seed) {
     std::mt19937_64 gen(seed);

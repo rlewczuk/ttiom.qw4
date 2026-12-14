@@ -865,7 +865,7 @@ TEST_SUITE("chat_completions_e2e") {
         "penalties on build/ttiom --fake-backend: frequency_penalty 2 changes the greedy text; the generate line") {
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"fake.model=qwen4", "fake.eos_after=-1"},
+            {"fake.eos_after=-1"},
             false);
         wait_healthy(s.port());
         json body = chat("hello", chat_mode);
@@ -1308,7 +1308,7 @@ TEST_SUITE("chat_completions_e2e") {
     TEST_CASE("build/ttiom --fake-backend: streaming chat mode, non-streaming thinking, context_length_exceeded") {
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"fake.model=qwen4", "context_length=256"},
+            {"context_length=256"},
             false);
         wait_healthy(s.port());
         {

@@ -22,7 +22,7 @@
 #include "models/qwen4/dense/kv_io.hpp"
 #include "models/qwen4/dense/program.hpp"
 #include "models/qwen4/kv_layout.hpp"
-#include "models/qwen4/kv_policy.hpp"
+#include "ttiom/engine/kv_policy.hpp"
 #include "models/qwen4/model.hpp"
 #include "qwen4/golden.hpp"
 #include "test_paths.hpp"
@@ -152,9 +152,8 @@ private:
 
 FullStack::FullStack(const FullStackOptions& o) {
     const auto t0 = std::chrono::steady_clock::now();
-    dir_ = std::make_unique<ModelDir>(
-        ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), q::model().files()));
-    policy_ = q::model().engram_policy(*dir_);
+    dir_ = std::make_unique<ModelDir>(ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), q::files()));
+    policy_ = q::engram_policy(*dir_);
     engram_ = std::make_unique<ttiom::engram::EngramStage>(dir_->engram(), *policy_, ttiom::engram::Config{});
     config_ = ttiom::dense::Config{
         .context_length = o.context_length,
@@ -162,15 +161,15 @@ FullStack::FullStack(const FullStackOptions& o) {
         .sessions = o.sessions,
         .sweep_tokens = o.sweep_tokens};
     if (o.fp32) {
-        config_.model_keys.emplace("qwen4.fp32", *o.fp32);
+        config_.fp32 = *o.fp32;
     }
     if (o.kv_format) {
-        config_.model_keys.emplace("qwen4.kv_format", *o.kv_format);
+        config_.kv_format = *o.kv_format;
     }
     ttiom::dense::MoeHook& moe = o.moe ? o.moe(*dir_) : zero_;
     moe_log_ = std::make_unique<LoggingMoe>(moe, calls_, o.chunk_tokens);
     engram_log_ = std::make_unique<LoggingEngram>(*engram_, calls_, o.chunk_tokens);
-    std::unique_ptr<ttiom::dense::LayerRecipe> recipe = q::model().open_recipe(*dir_, config_);
+    std::unique_ptr<ttiom::dense::LayerRecipe> recipe = q::open_recipe(*dir_, config_);
     recipe_ = dynamic_cast<q::Recipe*>(recipe.get());
     if (recipe_ == nullptr) {
         throw std::logic_error("FullStack: Qwen's open_recipe made no models::qwen4::Recipe");
@@ -201,7 +200,7 @@ void FullStack::reset(int session) {
 
 SessionBytes session_bytes(ttiom::dense::LayerStack& stack, int session) {
     auto& recipe = dynamic_cast<q::Recipe&>(ttiom::dense::detail::recipe(stack));
-    const q::Qwen4KvPolicy policy(recipe.session_state().kv_io().format());
+    const auto policy = ttiom::engine::KvPolicy::device(recipe.session_state().kv_io().format());
     SessionBytes b{.R = stack.position(session)};
     b.rows.resize(policy.rows_bytes(0, b.R));
     stack.read_rows(session, 0, b.R, b.rows);
@@ -289,7 +288,7 @@ std::optional<std::string> first_difference(const SessionBytes& a, const Session
 }
 
 void zero_session(FullStack& full, int session) {
-    const q::Qwen4KvPolicy policy(full.recipe().session_state().kv_io().format());
+    const auto policy = ttiom::engine::KvPolicy::device(full.recipe().session_state().kv_io().format());
     const std::int64_t end = full.config().context_length;
     full.reset(session);
     full.stack().write_rows(session, 0, end, std::vector<std::byte>(policy.rows_bytes(0, end)));

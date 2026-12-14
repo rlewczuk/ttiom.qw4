@@ -23,7 +23,7 @@ Recipe::Recipe(const ModelDir& dir, const dense::Config& config, Precision preci
     qsa_{config.context_length, kv_format(config)},
     precision_(precision),
     options_(std::move(options)) {
-    check_args(args_, config, model());
+    check_args(args_, config);
     shape_ = qwen4::shape(args_);
 }
 

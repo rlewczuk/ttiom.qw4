@@ -26,8 +26,6 @@ def _run(engine_bin, tmp, *extra) -> tuple[int, object, object]:
             str(out),
             "--cache-dir",
             str(d),
-            "--set",
-            "fake.model=qwen4",
         ]
         code = cli.main([*argv, "--prompt-tokens", str(N), *extra])
     return code, out, d

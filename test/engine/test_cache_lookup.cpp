@@ -18,7 +18,6 @@
 #include "engine/cache_lookup.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/kv_policy.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/prompt_cache/key.hpp"
 #include "ttiom/prompt_cache/store.hpp"
 #include "ttiom/protocol/event.hpp"
@@ -61,40 +60,10 @@ Resident resident(const Ids& tokens, std::int64_t reach, std::int64_t last_used 
 
 Resident never_used() { return {}; }
 
-// A cut rule with row_align 2 (R even or R = position), for testing in-place cuts alongside PositionOnly below.
-class EvenCutPolicy final : public ttiom::engine::KvPolicy {
-public:
-    std::uint32_t format() const override { return 1; }
-    std::int64_t row_align() const override { return 2; }
-    std::size_t rows_bytes(std::int64_t, std::int64_t) const override { return 0; }
-    std::vector<std::byte> slice_rows(
-        std::int64_t, std::int64_t, std::int64_t, std::span<const std::byte>) const override {
-        return {};
-    }
-    std::size_t point_bytes(std::int64_t) const override { return 0; }
-    bool readable(std::int64_t R, std::int64_t position) const override {
-        return R >= 0 && (R % 2 == 0 || R == position);
-    }
-};
-
 const ttiom::engine::KvPolicy& policy() {
-    static const EvenCutPolicy p;
+    static const ttiom::engine::KvPolicy p = ttiom::engine::KvPolicy::fake();
     return p;
 }
-
-// A Model whose state cannot be cut back (Qwen's rule, docs/MODELS.md § 6.6): R readable only at the position.
-class PositionOnly final : public ttiom::engine::KvPolicy {
-public:
-    std::uint32_t format() const override { return 99; }
-    std::int64_t row_align() const override { return 32; }
-    std::size_t rows_bytes(std::int64_t, std::int64_t) const override { return 0; }
-    std::vector<std::byte> slice_rows(
-        std::int64_t, std::int64_t, std::int64_t, std::span<const std::byte>) const override {
-        return {};
-    }
-    std::size_t point_bytes(std::int64_t) const override { return 0; }
-    bool readable(std::int64_t R, std::int64_t position) const override { return R >= 0 && R == position; }
-};
 
 struct Fixture {
     double now = 1;
@@ -186,13 +155,15 @@ TEST_SUITE("cache_restore") {
         CHECK(m.tier == ttiom::protocol::Tier::host);
         CHECK(m.upload.from == 0);
         CHECK(positions(m.upload.hold) == std::vector<std::int32_t>{512, 1024, 1100});
-        // A Session holding the whole prompt cuts at most at n - 1 (even: 1,198), never n.
+        // A Session holding the whole prompt cannot cut below n under Qwen4's position-only rule; it falls back to
+        // the stored snapshot at 1,100.
         const CacheMatch own = lookup(T, f.store, policy(), std::vector<Resident>{resident(T, 0)}, LookupMode::count);
-        CHECK(own.in_place[0].R == 1198);
-        CHECK(own.cached_tokens == 1198);
+        CHECK(own.in_place[0].R == 1100);
+        CHECK(own.in_place[0].source == MatchSource::snapshot);
+        CHECK(own.cached_tokens == 1100);
     }
 
-    TEST_CASE("lookup: I_s (a) an odd exact continuation, (b) an even cut inside the reach, (c) a snapshot") {
+    TEST_CASE("lookup: I_s (a) an exact continuation, (b) no cut below position, (c) a snapshot") {
         Fixture f;
         const Ids T = seq(1500, 11);
         SUBCASE("(a)") {
@@ -208,22 +179,15 @@ TEST_SUITE("cache_restore") {
         }
         SUBCASE("(b)") {
             const Ids tokens = cat(head(T, 801), seq(199, 4));  // m = 801, position 1,000
-            for (const auto& [reach, want] :
-                 std::vector<std::pair<std::int64_t, std::int64_t>>{{700, 800}, {800, 800}, {801, 0}, {900, 0}}) {
+            for (const std::int64_t reach : {0, 700, 800, 801, 900}) {
                 CAPTURE(reach);
                 const CacheMatch m =
                     lookup(T, f.store, policy(), std::vector<Resident>{resident(tokens, reach)}, LookupMode::admission);
-                CHECK(m.in_place[0].R == want);
-                CHECK(m.cached_tokens == want);
+                CHECK(m.in_place[0].R == 0);
+                CHECK(m.cached_tokens == 0);
                 CHECK(m.matched_tokens == 801);
-                if (want > 0) {
-                    CHECK(m.source == MatchSource::in_place);
-                    CHECK(m.tier == ttiom::protocol::Tier::device);
-                    CHECK(m.point.live);
-                } else {
-                    CHECK(m.source == MatchSource::none);
-                    CHECK_FALSE(m.tier);
-                }
+                CHECK(m.source == MatchSource::none);
+                CHECK_FALSE(m.tier);
             }
         }
         SUBCASE("(c)") {
@@ -243,11 +207,11 @@ TEST_SUITE("cache_restore") {
         }
     }
 
-    TEST_CASE("lookup: U_s uploads rows from e = m_s rounded down to even, only the Blocks past it") {
+    TEST_CASE("lookup: U_s uploads rows from e = m_s rounded down to row_align (32), only the Blocks past it") {
         Fixture f;
         const Ids T = seq(2200, 13);
         f.commit("a", T, {512, 1024, 1536, 2048}, {2100});
-        const Ids tokens = cat(head(T, 1301), seq(100, 6));  // m = 1,301, e = 1,300
+        const Ids tokens = cat(head(T, 1301), seq(100, 6));  // m = 1,301, e = 1,280 at row_align 32
         const CacheMatch m =
             lookup(T, f.store, policy(), std::vector<Resident>{resident(tokens, 5000)}, LookupMode::admission);
         CHECK(m.in_place[0].R == 0);
@@ -255,7 +219,7 @@ TEST_SUITE("cache_restore") {
         CHECK(m.source == MatchSource::rows);
         CHECK(m.cached_tokens == 2100);
         CHECK(m.matched_tokens == 2100);
-        CHECK(m.upload.from == 1300);
+        CHECK(m.upload.from == 1280);
         CHECK(positions(m.upload.hold) == std::vector<std::int32_t>{1536, 2048, 2100});
         CHECK(m.tier == ttiom::protocol::Tier::host);
     }
@@ -306,32 +270,5 @@ TEST_SUITE("cache_restore") {
             r.busy = true;
         }
         CHECK(choose_session(m, rs) == -1);
-    }
-
-    TEST_CASE("lookup: a position-only policy cuts in place only at the position, uploads from its alignment") {
-        Fixture f;
-        const PositionOnly position_only;
-        const Ids T = seq(2200, 13);
-        // (a) the exact continuation stays; (b) no cut below the position.
-        CHECK(
-            lookup(T, f.store, position_only, std::vector<Resident>{resident(head(T, 1001), 900)}, LookupMode::count)
-                .in_place[0]
-                .R == 1001);
-        const Ids diverging = cat(head(T, 801), seq(199, 4));  // m = 801, position 1,000
-        CHECK(
-            lookup(T, f.store, position_only, std::vector<Resident>{resident(diverging, 0)}, LookupMode::count)
-                .in_place[0]
-                .R == 0);
-        CHECK(
-            lookup(T, f.store, policy(), std::vector<Resident>{resident(diverging, 0)}, LookupMode::count)
-                .in_place[0]
-                .R == 800);
-        f.commit("a", T, {512, 1024, 1536, 2048}, {2100});
-        const Ids tokens = cat(head(T, 1301), seq(100, 6));  // m = 1,301: e = 1,280 at row_align 32
-        const CacheMatch m =
-            lookup(T, f.store, position_only, std::vector<Resident>{resident(tokens, 5000)}, LookupMode::admission);
-        CHECK(m.source == MatchSource::rows);
-        CHECK(m.upload.from == 1280);
-        CHECK(positions(m.upload.hold) == std::vector<std::int32_t>{1536, 2048, 2100});
     }
 }

@@ -203,7 +203,7 @@ TEST_SUITE("qwen4_e2e") {
         // special 8: </think> comes after some reasoning (with 5 and 7 the reasoning runs past eos_after and the
         // reply ends with no content). eos_after 200: <|im_end|> is wanted once the reasoning is over, after some
         // content. seed 3.
-        const Keys k{.special = 8, .eos_after = 200, .model = "qwen4"};
+        const Keys k{.special = 8, .eos_after = 200};
         const auto outs = run(k, {cc(3, std::nullopt, 4096), cc(3, std::nullopt, 4096, streamed)});
         for (const Out& o : outs) {
             CAPTURE(o.body.dump());
@@ -223,7 +223,7 @@ TEST_SUITE("qwen4_e2e") {
 
     TEST_CASE("Q2: chat mode, effort off: content only, streamed and not") {
         // eos_after 16: a short reply. seed 3.
-        const Keys k{.eos_after = 16, .model = "qwen4"};
+        const Keys k{.eos_after = 16};
         const auto outs = run(k, {cc(3, false, 1024), cc(3, false, 1024, streamed)});
         for (const Out& o : outs) {
             CAPTURE(o.body.dump());
@@ -244,7 +244,7 @@ TEST_SUITE("qwen4_e2e") {
         // (measured over salts 0-15): both tools are chosen, set_level in 7 of the 20 seeds; most salts give one
         // tool in every seed. eos_after 1: <|im_end|> as soon as the block may close. Largest completion_tokens
         // 329 (of 8,192).
-        const Keys k{.markup = 11.5, .eos_after = 1, .salt = 13, .model = "qwen4"};
+        const Keys k{.markup = 11.5, .eos_after = 1, .salt = 13};
         std::vector<Req> reqs;
         for (int seed = 1; seed <= 20; ++seed) {
             reqs.push_back(cc(seed, false, 8192, {{"tools", cc_tools()}, {"tool_choice", "required"}}));
@@ -273,7 +273,7 @@ TEST_SUITE("qwen4_e2e") {
 
     TEST_CASE("Q4: json_schema content validates") {
         // markup 10: `"` ends strings and keys, so the object closes. eos_after 1.
-        const Keys k{.markup = 10, .eos_after = 1, .model = "qwen4"};
+        const Keys k{.markup = 10, .eos_after = 1};
         const json rf = {
             {"response_format", {{"type", "json_schema"}, {"json_schema", {{"name", "q"}, {"schema", schema_q}}}}}};
         std::vector<Req> reqs;
@@ -302,7 +302,7 @@ TEST_SUITE("qwen4_e2e") {
         // - special 7.5: </think> ends the reasoning after some hundred tokens, and never as its first token (with
         //   8 and some salts, ~1 in 200 had empty reasoning; with 5, top_p cuts </think> and the reasoning never ends).
         // - eos_after 1: <|im_end|> as soon as the block may close.
-        const Keys k{.markup = 11.5, .special = 7.5, .eos_after = 1, .model = "qwen4"};
+        const Keys k{.markup = 11.5, .special = 7.5, .eos_after = 1};
         std::vector<Req> reqs;
         for (int i = 0; i < 5; ++i) {
             reqs.push_back(
@@ -338,7 +338,7 @@ TEST_SUITE("qwen4_e2e") {
         // The Prompt Cache keys of test_cache_api_e2e.cpp; eos_after 8: short replies. seed 7.
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"fake.model=qwen4", "prompt_cache.min_tokens=256", "prompt_cache.host.mib=64", "fake.eos_after=8"},
+            {"prompt_cache.min_tokens=256", "prompt_cache.host.mib=64", "fake.eos_after=8"},
             false);
         wait_healthy(s.port());
         json messages = {

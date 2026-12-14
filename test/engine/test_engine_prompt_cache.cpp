@@ -39,7 +39,6 @@
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/fake_backend.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/prompt_cache/key.hpp"
 #include "ttiom/prompt_cache/store.hpp"
@@ -208,10 +207,10 @@ std::string kind_name(pc::PointKind k) {
 
 using Points = std::vector<std::pair<std::int64_t, std::string>>;
 
-// The FakeBackend's cut rule under fake.model qwen4: the fake Qwen4's policy.
+// The FakeBackend's cut rule: Qwen4's fake policy.
 const ttiom::engine::KvPolicy& qwen4_policy() {
-    static const std::unique_ptr<ttiom::engine::FakeKvPolicy> p = ttiom::engine::model_by_id("qwen4").fake_kv_policy();
-    return *p;
+    static const ttiom::engine::KvPolicy p = ttiom::engine::KvPolicy::fake();
+    return p;
 }
 
 // prompt_plan's points for the prompt (sessions 1, chunk and sweep 2,048), then the end of generation at F.
@@ -611,7 +610,7 @@ TEST_SUITE("prompt_cache") {
     }
 
     TEST_CASE("Cuts, fake Qwen: an odd mark and an even history_end end their calls; points there, reach at the end") {
-        EngineHarness h({"fake.model=qwen4", "fake.eos_after=-1"});
+        EngineHarness h({"fake.eos_after=-1"});
         h.start();
         REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
         const json cache{{"history_end", 1500}, {"marks", {701}}};

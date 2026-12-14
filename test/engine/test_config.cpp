@@ -28,7 +28,6 @@
 #include "ttiom/engine/hardware_defaults.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/kv_policy.hpp"
-#include "ttiom/engine/model.hpp"
 #include "ttiom/engram/policy.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "support/strict.hpp"
@@ -88,7 +87,7 @@ ConfigOptions options(bool fake = false) {
     o.model_dir_env = "/env/model";
     o.memory_limits = limits160();
     o.hardware_rows = &no_rows;
-    o.model = &ttiom::engine::model_by_id("qwen4");  // model_dir is a placeholder: no manifest to read
+    o.check_manifest = false;  // model_dir is a placeholder: no manifest to read
     return o;
 }
 
@@ -316,7 +315,6 @@ const std::set<std::string> fake_keys = {
     "fake.cache_read_ms",
     "fake.ssd_disk_gib",
     "fake.cache_arrival_first",
-    "fake.model",
 };
 
 std::set<std::string> keys_of(const json& object) {
@@ -325,53 +323,6 @@ std::set<std::string> keys_of(const json& object) {
         keys.insert(item.key());
     }
     return keys;
-}
-
-// A Model other than DeepSeek, for the per-Model key rules: id other, small limits, MXFP4 only, no hardware rows.
-class OtherModel final : public ttiom::engine::Model {
-public:
-    std::string_view id() const override { return "other"; }
-    std::string_view served_name() const override { return "other-model"; }
-    std::string_view manifest_name() const override { return "Other-Model"; }
-    const ttiom::engine::ModelLimits& limits() const override { return limits_; }
-    const ttiom::engine::ModelConstants& constants() const override { return constants_; }
-    const std::vector<HardwareRow>& hardware_rows() const override { return rows_; }
-    // Never opened: these tests only finish a Config.
-    ttiom::ModelFiles files() const override { never(); }
-    std::vector<std::string> kv_files(std::string_view) const override { never(); }
-    ttiom::engine::LedgerModel ledger() const override { never(); }
-    std::unique_ptr<ttiom::engine::Codec> open_codec(const ttiom::ModelDir&) const override { never(); }
-    std::vector<std::int32_t> end_ids(const ttiom::engine::Codec&) const override { never(); }
-    const ttiom::engine::FakeCodec& fake_codec() const override { never(); }
-    std::unique_ptr<ttiom::dense::LayerRecipe> open_recipe(
-        const ttiom::ModelDir&, const ttiom::dense::Config&) const override {
-        never();
-    }
-    std::unique_ptr<ttiom::engram::HashPolicy> engram_policy(const ttiom::ModelDir&) const override { never(); }
-    std::unique_ptr<ttiom::engine::KvPolicy> kv_policy(const Config&) const override { never(); }
-    std::unique_ptr<ttiom::engine::KvReachRule> reach_rule(const Config&, std::int32_t) const override { never(); }
-    std::unique_ptr<ttiom::engine::FakeKvPolicy> fake_kv_policy() const override { never(); }
-
-private:
-    [[noreturn]] static void never() { throw std::logic_error("OtherModel: never opened"); }
-    ttiom::engine::ModelLimits limits_{
-        .max_context = 4096, .chunk_granule = 64, .chunk_granule_above = 512, .host_forms = {"mxfp4"}};
-    ttiom::engine::ModelConstants constants_{.layers = 2, .experts = 16, .k = 2, .restore_ids = 0};
-    std::vector<HardwareRow> rows_;
-};
-
-// A finished Config under OtherModel after the given --set values.
-Config other_with_sets(std::initializer_list<const char*> sets, bool fake = false) {
-    static const OtherModel other;
-    ConfigOptions o = options(fake);
-    o.model = &other;
-    o.hardware_rows = nullptr;  // the Model's: none
-    Config c(o);
-    for (const char* s : sets) {
-        c.apply_set(s);
-    }
-    c.finish();
-    return c;
 }
 
 }  // namespace
@@ -793,17 +744,16 @@ TEST_SUITE("config") {
         CHECK(ttiom::engine::parse_layer_thresholds("", 40).empty());
     }
 
-    TEST_CASE("moe.skip.*: check_skip_bounds takes the bounds from the Model's layers, experts and k") {
-        const ttiom::engine::ModelConstants m{.layers = 40, .experts = 256, .k = 8, .restore_ids = 0};
+    TEST_CASE("moe.skip.*: check_skip_bounds enforces Qwen4's layers, experts and k") {
         using ttiom::engine::check_skip_bounds;
-        CHECK_NOTHROW(check_skip_bounds(m, 8, 9, "39:0.1"));
-        CHECK_NOTHROW(check_skip_bounds(m, 1, 256, ""));
+        CHECK_NOTHROW(check_skip_bounds(8, 9, "39:0.1"));
+        CHECK_NOTHROW(check_skip_bounds(1, 256, ""));
         const auto refused =
             [&](std::int64_t min_keep, std::int64_t top, const char* thresholds, const char* key, const char* range) {
                 CAPTURE(min_keep);
                 CAPTURE(top);
                 CAPTURE(thresholds);
-                const ConfigError e = error_of([&] { check_skip_bounds(m, min_keep, top, thresholds); });
+                const ConfigError e = error_of([&] { check_skip_bounds(min_keep, top, thresholds); });
                 check_names(e, key);
                 CHECK(std::string(e.what()).find(range) != std::string::npos);
             };
@@ -848,23 +798,24 @@ TEST_SUITE("config") {
         CHECK_FALSE(reproducible_tier_inactive(d));
     }
 
-    TEST_CASE("model_keys reach the dense config: the run's Model's own keys only") {
+    TEST_CASE("qwen4.fp32 and qwen4.kv_format reach the dense config directly") {
         const TempDir dir;
         dir.write("manifest.json", R"({"model": "Qwen4-35B-A3B"})");
-        const auto qwen_keys = [&](std::initializer_list<const char*> sets) {
+        const auto qwen_dense = [&](std::initializer_list<const char*> sets) {
             ConfigOptions o = options();
-            o.model = nullptr;  // from the manifest
+            o.check_manifest = true;  // from the manifest
             Config c(o);
             c.apply_model_dir(dir.path);
             for (const char* s : sets) {
                 c.apply_set(s);
             }
             c.finish();
-            return ttiom::engine::device_params(c).dense.model_keys;
+            return ttiom::engine::device_params(c).dense;
         };
-        CHECK(qwen_keys({}).at("qwen4.kv_format") == "bfp8_b");
-        CHECK(qwen_keys({"qwen4.kv_format=bf16"}).at("qwen4.kv_format") == "bf16");
-        CHECK(ttiom::engine::device_params(other_with_sets({"model_dir=/m"})).dense.model_keys.empty());
+        CHECK(qwen_dense({}).kv_format == "bfp8_b");
+        CHECK(qwen_dense({"qwen4.kv_format=bf16"}).kv_format == "bf16");
+        CHECK(qwen_dense({}).fp32 == "hc,qsa,indexer,router");
+        CHECK(qwen_dense({"qwen4.fp32=qsa"}).fp32 == "qsa");
     }
 
     TEST_CASE("prefill.stream_slots: \"auto\" or an integer >= 2") {
@@ -1129,12 +1080,12 @@ TEST_SUITE("config") {
         CHECK(e.key().empty());
     }
 
-    TEST_CASE("Qwen from a manifest-only Model Directory: its context, Host Forms, owners, k and hardware.model") {
+    TEST_CASE("Qwen from a manifest-only Model Directory: its context, Host Forms, k and hardware.model") {
         const TempDir dir;
         dir.write("manifest.json", R"({"model": "Qwen4-35B-A3B"})");
         const auto qwen = [&](std::initializer_list<const char*> sets) {
             ConfigOptions o = options();
-            o.model = nullptr;  // from the manifest
+            o.check_manifest = true;  // from the manifest
             Config c(o);
             c.apply_model_dir(dir.path);
             for (const char* s : sets) {
@@ -1144,7 +1095,6 @@ TEST_SUITE("config") {
             return c;
         };
         const Config q = qwen({});
-        CHECK(q.model().id() == "qwen4");
         CHECK(q.get_string("host.form") == "mxfp4");
         CHECK(event_of(q)["hardware"]["model"] == "qwen4");
         CHECK(qwen({"context_length=1048576"}).get_int("context_length") == 1'048'576);
@@ -1155,42 +1105,12 @@ TEST_SUITE("config") {
         check_names(error_of([&] { (void)qwen({"moe.skip.substitute_top=257"}); }), "moe.skip.substitute_top");
     }
 
-    TEST_CASE("another Model: its key owners, ranges and Host Forms; Qwen4's keys left out of its event") {
-        const Config d = other_with_sets({});
-        CHECK(d.model().id() == "other");
-        CHECK(d.get_string("host.form") == "mxfp4");  // the Model's first form
-        CHECK(d.source("host.form") == Source::default_value);
-        CHECK(d.get_int("context_length") == 4096);  // min(131,072, max_context)
-        const json e = event_of(d);
-        CHECK_FALSE(e["config"].contains("qwen4.kv_format"));
-        CHECK_FALSE(e["source"].contains("qwen4.kv_format"));
-        CHECK(e["hardware"] == json{{"cores", 16}, {"cap", 163840}, {"model", "other"}, {"row", nullptr}});
-        CHECK(event_of(with_sets({}))["config"].contains("qwen4.kv_format"));
-
-        const ConfigError owned = error_of([] { (void)other_with_sets({"qwen4.kv_format=bf16"}); });
-        check_names(owned, "qwen4.kv_format");
-        CHECK(std::string(owned.what()) == "qwen4.kv_format: a qwen4 key; the Model Directory holds other");
-        const ConfigError fake_owned = error_of([] { (void)other_with_sets({"qwen4.kv_format=bf16"}, true); });
-        CHECK(std::string(fake_owned.what()) == "qwen4.kv_format: a qwen4 key; fake.model is other");
-
-        check_names(error_of([] { (void)other_with_sets({"context_length=4097"}); }), "context_length");
-        CHECK(other_with_sets({"context_length=4096"}).get_int("context_length") == 4096);
-        const ConfigError chunk = error_of([] { (void)other_with_sets({"prefill.chunk_tokens=96"}); });
-        CHECK(std::string(chunk.what()) == "prefill.chunk_tokens: must be a multiple of 64");
-        const ConfigError above = error_of([] { (void)other_with_sets({"prefill.shared_chunk_tokens=576"}); });
-        CHECK(std::string(above.what()) == "prefill.shared_chunk_tokens: must be a multiple of 512 above 512");
-        CHECK(other_with_sets({"prefill.chunk_tokens=448"}).get_int("prefill.chunk_tokens") == 448);
-        const ConfigError form = error_of([] { (void)other_with_sets({"host.form=bfp8_b"}); });
-        CHECK(std::string(form.what()) == "host.form: bfp8_b is not a Host Form of other");
-    }
-
-    TEST_CASE(
-        "qwen4.kv_format: Qwen's key; bfp8_b by default or bf16; an error under another Model; in Qwen's event only") {
+    TEST_CASE("qwen4.kv_format: bfp8_b by default or bf16") {
         const TempDir dir;
         dir.write("manifest.json", R"({"model": "Qwen4-35B-A3B"})");
         const auto qwen = [&](std::initializer_list<const char*> sets) {
             ConfigOptions o = options();
-            o.model = nullptr;  // from the manifest
+            o.check_manifest = true;  // from the manifest
             Config c(o);
             c.apply_model_dir(dir.path);
             for (const char* s : sets) {
@@ -1201,9 +1121,7 @@ TEST_SUITE("config") {
         };
         const auto fake_qwen = [](std::initializer_list<const char*> sets) {
             ConfigOptions o = options(true);
-            o.model = nullptr;  // from fake.model
             Config c(o);
-            c.apply_set("fake.model=qwen4");
             for (const char* s : sets) {
                 c.apply_set(s);
             }
@@ -1213,7 +1131,6 @@ TEST_SUITE("config") {
         using Make = std::function<Config(std::initializer_list<const char*>)>;
         for (const Make& make : {Make(qwen), Make(fake_qwen)}) {
             const Config d = make({});
-            CHECK(d.model().id() == "qwen4");
             CHECK(d.get_string("qwen4.kv_format") == "bfp8_b");
             CHECK(d.source("qwen4.kv_format") == Source::default_value);
             const Config b = make({"qwen4.kv_format=bf16"});
@@ -1229,16 +1146,6 @@ TEST_SUITE("config") {
             CHECK(be["config"]["qwen4.kv_format"] == "bf16");
             CHECK(be["source"]["qwen4.kv_format"] == "set");
         }
-
-        // Another Model: the owner check's texts, a ConfigError (bad_config, exit 2); left out of its event.
-        const ConfigError dir_owned = error_of([] { (void)other_with_sets({"qwen4.kv_format=bf16"}); });
-        check_names(dir_owned, "qwen4.kv_format");
-        CHECK(std::string(dir_owned.what()) == "qwen4.kv_format: a qwen4 key; the Model Directory holds other");
-        const ConfigError fake_owned = error_of([] { (void)other_with_sets({"qwen4.kv_format=bf16"}, true); });
-        CHECK(std::string(fake_owned.what()) == "qwen4.kv_format: a qwen4 key; fake.model is other");
-        const json e = event_of(other_with_sets({}));
-        CHECK_FALSE(e["config"].contains("qwen4.kv_format"));
-        CHECK_FALSE(e["source"].contains("qwen4.kv_format"));
     }
 
     TEST_CASE("Qwen4's range errors keep their texts") {
@@ -1256,7 +1163,7 @@ TEST_SUITE("config") {
         TempDir dir;
         const auto finish_in = [&] {
             ConfigOptions o = options();
-            o.model = nullptr;  // read the manifest
+            o.check_manifest = true;  // read the manifest
             o.model_dir_env = dir.path.string();
             Config c(o);
             c.finish();
@@ -1281,25 +1188,20 @@ TEST_SUITE("config") {
         check_manifest_error("Llama-9");
         dir.write("manifest.json", R"({"model": "Qwen4-35B-A3B", "files": {}})");
         const Config c = finish_in();
-        CHECK(c.model().id() == "qwen4");
         CHECK(event_of(c)["hardware"]["model"] == "qwen4");
     }
 
-    TEST_CASE("fake.model: qwen4 by default, a Model id, read only under --fake-backend") {
-        ConfigOptions o = options(true);
-        o.model = nullptr;  // from fake.model
-        Config d(o);
-        d.finish();
-        CHECK(d.get_string("fake.model") == "qwen4");
-        CHECK(d.source("fake.model") == Source::default_value);
-        CHECK(d.model().id() == "qwen4");
-        CHECK(event_of(d)["hardware"]["model"] == "qwen4");
-        Config bad(o);
-        bad.apply_set("fake.model=llama");
-        const ConfigError e = error_of([&] { bad.finish(); });
-        check_names(e, "fake.model");
-        CHECK(std::string(e.what()).find("llama") != std::string::npos);
-        check_names(set_error("fake.model=qwen4"), "fake.model");  // only with --fake-backend
+    TEST_CASE("fake.model is rejected as an unknown key") {
+        for (const bool fake : {false, true}) {
+            CAPTURE(fake);
+            ConfigOptions o = options(fake);
+            Config c(o);
+            const ConfigError e = error_of([&] { c.apply_set("fake.model=qwen4"); });
+            check_names(e, "fake.model");
+            if (fake) {
+                CHECK(std::string(e.what()).find("unknown key") != std::string::npos);
+            }
+        }
     }
 
     TEST_CASE("Reproducible Mode forces placement.profile.shipped_only") {

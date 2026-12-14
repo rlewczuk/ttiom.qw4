@@ -18,7 +18,7 @@
 #include "models/qwen4/dense/args.hpp"
 #include "models/qwen4/dense/kv_io.hpp"
 #include "models/qwen4/dense/recipe.hpp"
-#include "models/qwen4/kv_policy.hpp"
+#include "ttiom/engine/kv_policy.hpp"
 #include "models/qwen4/model.hpp"
 #include "moe_step_kit.hpp"
 #include "profile_target.hpp"
@@ -36,7 +36,7 @@ class Qwen4Target final : public ProfileTarget {
 public:
     Qwen4Target(const std::filesystem::path& dir, const TargetOptions&) {
         ::setenv("TTIOM_QWEN4_MODEL_DIR", dir.c_str(), 1);  // FullStack's
-        const ModelDir model_dir = ModelDir::open(dir, q::model().files());
+        const ModelDir model_dir = ModelDir::open(dir, q::files());
         args_ = q::Qwen4Args::read(model_dir.device_pack());
     }
     ~Qwen4Target() override {
@@ -112,7 +112,7 @@ public:
                 "qwen4: " + std::to_string(missing) + " (layer, expert) without an Expert Cache slot: not all Hot");
         }
         before_ = kit_->step().counters();
-        history_ = q::model().engram_policy(full_->dir())->history();
+        history_ = q::engram_policy(full_->dir())->history();
         return full_->stack();
     }
 
@@ -128,7 +128,7 @@ public:
         if (P == 0) {
             return;
         }
-        const q::Qwen4KvPolicy policy(full_->recipe().session_state().kv_io().format());
+        const auto policy = ttiom::engine::KvPolicy::device(full_->recipe().session_state().kv_io().format());
         full_->stack().restore(session, P, std::vector<std::byte>(policy.point_bytes(P)));
         const std::int64_t h = std::min<std::int64_t>(history_, P);
         full_->engram().seed(session, P, ids.subspan(static_cast<std::size_t>(P - h), static_cast<std::size_t>(h)));
@@ -139,7 +139,7 @@ public:
     bool hands_over() const override { return true; }
 
     std::uint64_t save(int session, std::int64_t P, const std::filesystem::path& file) override {
-        const q::Qwen4KvPolicy policy = kv_policy(P);
+        const ttiom::engine::KvPolicy policy = kv_policy(P);
         std::vector<std::byte> rows(policy.rows_bytes(0, P)), point(policy.point_bytes(P));
         full_->stack().read_rows(session, 0, P, rows);
         full_->stack().read_point(session, P, point, 0);
@@ -157,7 +157,7 @@ public:
     // MoE hook reset, the rows written (the Session stale), the point restored, the Engram history seeded.
     void load(
         int session, std::int64_t P, const std::filesystem::path& file, std::span<const std::int32_t> ids) override {
-        const q::Qwen4KvPolicy policy = kv_policy(P);
+        const ttiom::engine::KvPolicy policy = kv_policy(P);
         std::vector<std::byte> rows(policy.rows_bytes(0, P)), point(policy.point_bytes(P));
         if (std::filesystem::file_size(file) != rows.size() + point.size()) {
             throw std::runtime_error(
@@ -197,12 +197,12 @@ public:
     }
 
 private:
-    q::Qwen4KvPolicy kv_policy(std::int64_t P) const {
+    ttiom::engine::KvPolicy kv_policy(std::int64_t P) const {
         if (P <= 0 || P % 32 != 0) {
             throw std::invalid_argument(
                 "qwen4: a Session is handed over at a position in whole 32-row groups, not " + std::to_string(P));
         }
-        return q::Qwen4KvPolicy(full_->recipe().session_state().kv_io().format());
+        return ttiom::engine::KvPolicy::device(full_->recipe().session_state().kv_io().format());
     }
 
     q::Qwen4Args args_;

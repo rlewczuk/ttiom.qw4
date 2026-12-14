@@ -330,7 +330,7 @@ TEST_SUITE("cache_restore") {
     }
 
     TEST_CASE("Fake Qwen: a hit at an odd mark restores from host and gives the miss's tokens; no in-place cut") {
-        const std::vector<std::string> sets = with({"fake.model=qwen4", "fake.kv_logits=true"});
+        const std::vector<std::string> sets = with({"fake.kv_logits=true"});
         Live live(sets);
         live.run(gen("a", A, 16, {{"cache", {{"history_end", 1500}, {"marks", {701}}}}}));
         // B shares A's first 1,400 ids: Session 0 is at 1,515, and the cut 1,400 below it is not readable there.

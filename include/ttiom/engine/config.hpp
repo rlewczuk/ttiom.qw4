@@ -40,8 +40,6 @@ struct MemoryLimits {
 MemoryLimits read_memory_limits();  // getrlimit, /proc/meminfo; std::runtime_error on failure
 
 struct HardwareRow;  // ttiom/engine/hardware_defaults.hpp
-class Model;         // ttiom/engine/model.hpp
-struct ModelConstants;
 
 struct CpuTopology {
     std::vector<std::vector<int>> cores;  // each core's logical CPUs ascending; cores by first CPU
@@ -64,8 +62,8 @@ struct ConfigOptions {
     std::optional<CpuTopology> topology;        // unset: read_cpu_topology()
     std::optional<std::string> model_dir_env;   // unset: getenv("TTIOM_MODEL_DIR")
     std::optional<MemoryLimits> memory_limits;  // memory.cap_mib "auto"'s inputs; unset: read_memory_limits()
-    const std::vector<HardwareRow>* hardware_rows = nullptr;  // unset: the Model's rows, the measured table
-    const Model* model = nullptr;  // set: this Model, no manifest read, fake.model ignored (tests)
+    const std::vector<HardwareRow>* hardware_rows = nullptr;  // unset: Qwen4's rows, the measured table
+    bool check_manifest = true;  // false: skip reading model_dir's manifest.json (tests with placeholder model_dir)
 };
 
 // The registry of every engine config key: type, default, range, value and where the value came from.
@@ -79,11 +77,9 @@ public:
     void load_file(const std::filesystem::path&);        // source file
     void apply_set(std::string_view key_equals_value);   // "KEY=VALUE" split at the first '='; source set
     void apply_model_dir(const std::filesystem::path&);  // model_dir, source set
-    // The Model (model_dir's manifest.json, or fake.model), the hardware row's values, the owner and range checks,
+    // Manifest validation (unless fake or !check_manifest), hardware row values, range checks,
     // Reproducible Mode's forced values, then the cross-key checks.
     void finish();
-
-    const Model& model() const;  // after finish()
 
     bool fake() const { return fake_; }
     bool get_bool(std::string_view key) const;
@@ -98,10 +94,7 @@ public:
     std::vector<SsdDirKey> prompt_cache_ssd_dirs() const;
     const nlohmann::json& value(std::string_view key) const;
     Source source(std::string_view key) const;
-    const placement::Config& placement() const;  // parse_config of the placement.* keys, nested
-    // The keys the run's Model owns (KeyDef::owner == model().id()): a string as written, any other value as its
-    // JSON text. device_params passes them to the Model's recipe (dense::Config::model_keys, docs/MODELS.md § 6.9).
-    std::map<std::string, std::string, std::less<>> model_keys() const;
+    const placement::Config& placement() const;              // parse_config of the placement.* keys, nested
     void write_config_event(std::ostream&, double t) const;  // one line, flushed
 
     struct KeyDef;
@@ -123,15 +116,15 @@ private:
     bool is_prefix(const std::string& path) const;
 
     void resolve_model();
-    void check_model_keys() const;
+    void check_limits() const;
     void apply_hardware_row();
 
     bool fake_;
     int cores_;  // the topology's cores: the hardware key's
     std::optional<MemoryLimits> memory_limits_;
-    const std::vector<HardwareRow>* hardware_rows_;  // ConfigOptions::hardware_rows: nullptr for the Model's
-    const Model* model_;                             // ConfigOptions::model until finish(), then the Model
-    nlohmann::json hardware_;                        // the config event's hardware {cores, cap (MiB), model, row}
+    const std::vector<HardwareRow>* hardware_rows_;  // ConfigOptions::hardware_rows: nullptr for Qwen4's
+    bool check_manifest_;
+    nlohmann::json hardware_;  // the config event's hardware {cores, cap (MiB), model, row}
     State state_ = State::open;
     std::map<std::string, Entry, std::less<>> entries_;
     placement::Config placement_;
@@ -149,10 +142,9 @@ std::int32_t kv_sets(const Config&);
 // ConfigError naming the key otherwise. layers 0 leaves L's upper bound unchecked (--set, before the Model is known).
 std::vector<std::pair<int, double>> parse_layer_thresholds(std::string_view, int layers);
 
-// The Model's moe.skip.* bounds (Config::finish): min_keep 1..k, substitute_top k + 1..experts, layer_thresholds' L
+// Qwen4's moe.skip.* bounds (Config::finish): min_keep 1..k, substitute_top k + 1..experts, layer_thresholds' L
 // 0..layers − 1. ConfigError naming the key otherwise.
-void check_skip_bounds(
-    const ModelConstants&, std::int64_t min_keep, std::int64_t substitute_top, std::string_view layer_thresholds);
+void check_skip_bounds(std::int64_t min_keep, std::int64_t substitute_top, std::string_view layer_thresholds);
 
 // The moe.skip.* keys other than candidates that are not at their default while candidates is off: the
 // skip_inactive warning's (docs/engine.md). Empty when candidates is on.

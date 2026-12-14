@@ -11,11 +11,8 @@
 
 #include "models/qwen4/dense/args.hpp"
 #include "models/qwen4/dense/recipe.hpp"
-#include "models/qwen4/fake_kv.hpp"
 #include "models/qwen4/fp32.hpp"
 #include "models/qwen4/kv_format.hpp"
-#include "models/qwen4/kv_policy.hpp"
-#include "models/qwen4/kv_reach.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engram/policy.hpp"
 #include "ttiom/loader/gguf.hpp"
@@ -34,7 +31,7 @@ constexpr std::string_view end_of_text = "<|endoftext|>";
 
 // The fake's codec: the ChatML, reasoning and tool-call texts of the chat template; <|endoftext|> is held down, the
 // markup bytes `<`, `/`, `"` (id 3 + b) and the tool-call tags are the ids fake.markup_logit lifts.
-engine::FakeCodec fake_codec_of_qwen() {
+engine::FakeCodec make_fake_codec() {
     return engine::FakeCodec{
         .specials =
             {{std::string(end_of_text), 0},
@@ -62,7 +59,6 @@ HardwareRow row(int cores, std::uint64_t gib, std::string name) {
         .forms = {{.form = "mxfp4", .values = values}, {.form = "bfp8_b", .values = values}}};
 }
 
-// DeepSeek's four (cores, cap) rows.
 std::vector<HardwareRow> hardware_table() {
     return {// Not measured yet (QWEN-RUNS/BENCH).
             row(8, 128, "8c-128"),
@@ -76,28 +72,39 @@ std::vector<HardwareRow> hardware_table() {
 
 }  // namespace
 
-Model::Model() :
-    limits_{
-        .max_context = 1'048'576, .chunk_granule = 32, .chunk_granule_above = 256, .host_forms = {"mxfp4", "bfp8_b"}},
-    constants_{.layers = 40, .experts = 256, .k = 8, .restore_ids = 2},
-    rows_(hardware_table()),
-    fake_(fake_codec_of_qwen()) {}
+void check_manifest_name(std::string_view name) {
+    if (name != kManifestName) {
+        throw std::invalid_argument(
+            "manifest name " + std::string(name) + " is not supported (expected: " + std::string(kManifestName) + ")");
+    }
+}
 
-std::string_view Model::id() const { return "qwen4"; }
+const ModelLimits& limits() {
+    static const ModelLimits l{
+        .max_context = 1'048'576, .chunk_granule = 32, .chunk_granule_above = 256, .host_forms = {"mxfp4", "bfp8_b"}};
+    return l;
+}
 
-std::string_view Model::served_name() const { return "qwen4-35b-a3b"; }
+const ModelConstants& constants() {
+    static const ModelConstants c{.layers = 40, .experts = 256, .k = 8, .restore_ids = 2};
+    return c;
+}
 
-std::string_view Model::manifest_name() const { return "Qwen4-35B-A3B"; }
+const std::vector<engine::HardwareRow>& hardware_rows() {
+    static const std::vector<engine::HardwareRow> rows = hardware_table();
+    return rows;
+}
 
-ModelFiles Model::files() const {
+ModelFiles files() {
+    const ModelConstants& c = constants();
     return {
         .required = {FileRole::device_pack, FileRole::coded_pack, FileRole::engram, FileRole::usage_profile},
         .optional = {FileRole::coded_pack_bfp8},
-        .shape = {.layers = constants_.layers, .experts = constants_.experts, .hidden = 2048, .intermediate = 512}};
+        .shape = {.layers = c.layers, .experts = c.experts, .hidden = 2048, .intermediate = 512}};
 }
 
 // Each Host Form's source: MXFP4's the Coded Pack, BFP8_b's the BFP8_b Coded Pack.
-std::vector<std::string> Model::kv_files(std::string_view host_form) const {
+std::vector<std::string> kv_files(std::string_view host_form) {
     if (host_form == "mxfp4") {
         return {"device-pack", "coded-pack", "engram"};
     }
@@ -108,10 +115,10 @@ std::vector<std::string> Model::kv_files(std::string_view host_form) const {
 }
 
 // First measured: QWEN-STACK/ASSEMBLY (2026-12-11; method in docs/architecture.md § 10.8); final: QWEN-RUNS/PLACEMENT.
-engine::LedgerModel Model::ledger() const {
+engine::LedgerModel ledger() {
     return {
         // The page-cache allowance, not a measurement (the Engram File is read buffered and reclaimed under the cap):
-        // DeepSeek's 1 GB, kept.
+        // 1 GB.
         .engram_allowance = 1'000'000'000,
         // The intercept of the least-squares fit over ASSEMBLY's runs 1-3 (ttiom-eval speed --cap-gib 128, chunk
         // 2,048, 512, 1,024): the median VmRSS from host_cache_loaded on, less the memory_ledger event's other
@@ -123,7 +130,7 @@ engine::LedgerModel Model::ledger() const {
         .prefill_per_row = 62'025,
         // The host bytes a row of a sweep past R that span its chunks, from the code (docs/architecture.md § 10.8):
         // MOE's x and y at width 2,048, 2 x 8,192 (src/moe/moe_step.cpp:312-313); its per-pick and per-row vectors,
-        // DeepSeek's 413 at k 6 x 8/6 = 551 (moe_step.cpp:94-118); the LayerStep copies, 40 layers x 8 picks x 8 B =
+        // 413 at k 6 x 8/6 = 551 (moe_step.cpp:94-118); the LayerStep copies, 40 layers x 8 picks x 8 B =
         // 2,560; ENGRAM's Lookup buffers, one Engram layer x 16 columns x 4 B x 2 ids plus 2,048 bf16 values = 4,224
         // (src/engram/lookup.cpp:32-34, 77-80); the step tables' per-chunk host values, 51 u32 a row = 204
         // (src/models/qwen4/dense/step_tables.hpp:50: program.cpp:42-43, engram_add.cpp:93-97, qsa.cpp:393-404,
@@ -137,11 +144,9 @@ engine::LedgerModel Model::ledger() const {
         .session_token_bytes = 20};
 }
 
-std::unique_ptr<engine::Codec> Model::open_codec(const ModelDir& dir) const {
-    return codec_of(dir.device_pack().metadata());
-}
+std::unique_ptr<engine::Codec> open_codec(const ModelDir& dir) { return codec_of(dir.device_pack().metadata()); }
 
-std::vector<std::int32_t> Model::end_ids(const engine::Codec& codec) const {
+std::vector<std::int32_t> end_ids(const engine::Codec& codec) {
     std::vector<std::int32_t> ids;
     for (const std::string_view text : {im_end, end_of_text}) {
         const auto id = codec.special(text);
@@ -153,11 +158,16 @@ std::vector<std::int32_t> Model::end_ids(const engine::Codec& codec) const {
     return ids;
 }
 
-std::unique_ptr<dense::LayerRecipe> Model::open_recipe(const ModelDir& dir, const dense::Config& config) const {
+const engine::FakeCodec& fake_codec() {
+    static const engine::FakeCodec fake = make_fake_codec();
+    return fake;
+}
+
+std::unique_ptr<dense::LayerRecipe> open_recipe(const ModelDir& dir, const dense::Config& config) {
     return std::make_unique<Recipe>(dir, config, fp32(config));
 }
 
-std::unique_ptr<ttiom::engram::HashPolicy> Model::engram_policy(const ModelDir& dir) const {
+std::unique_ptr<engram::HashPolicy> engram_policy(const ModelDir& dir) {
     const Qwen4Args args = Qwen4Args::read(dir.device_pack());
     const ttiom::engram::HashConfig cfg{
         .eos_token_id = args.eos_token_id,
@@ -170,20 +180,21 @@ std::unique_ptr<ttiom::engram::HashPolicy> Model::engram_policy(const ModelDir& 
     return std::make_unique<ttiom::engram::HashPolicy>(ttiom::engram::HashConstants::from(dir.engram()), cfg);
 }
 
-std::unique_ptr<engine::KvPolicy> Model::kv_policy(const engine::Config& config) const {
-    return std::make_unique<Qwen4KvPolicy>(kv_format(config).format);
+void check_engram_policy(const engram::HashPolicy* policy) {
+    const int history = policy != nullptr ? policy->history() : 0;
+    const int expected = constants().restore_ids;
+    if (history != expected) {
+        throw std::invalid_argument(
+            "Model " + std::string(kId) + ": the Engram policy keeps " + std::to_string(history) +
+            " ids, the description " + std::to_string(expected));
+    }
 }
 
-std::unique_ptr<engine::KvReachRule> Model::reach_rule(const engine::Config&, std::int32_t sets) const {
-    return std::make_unique<QwenReach>(sets);
-}
+engine::KvPolicy kv_policy(const engine::Config& config) { return engine::KvPolicy::device(kv_format(config).format); }
 
-std::unique_ptr<engine::FakeKvPolicy> Model::fake_kv_policy() const { return std::make_unique<FakeQwenPolicy>(); }
+engine::KvReachRule reach_rule(std::int32_t sets) { return engine::KvReachRule(sets); }
 
-const Model& model() {
-    static const Model m;
-    return m;
-}
+engine::KvPolicy fake_kv_policy() { return engine::KvPolicy::fake(); }
 
 std::unique_ptr<engine::TokenizerCodec> codec_of(const gguf::Reader& header) {
     constexpr std::string_view key = "tokenizer.ggml.pre";

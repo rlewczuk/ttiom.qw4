@@ -35,10 +35,7 @@ struct Engine : InProcess {
     Engine() :
         InProcess(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"fake.model=qwen4",
-             "prompt_cache.min_tokens=256",
-             "prompt_cache.orphan_ttl=1",
-             "prompt_cache.host.mib=256"},
+            {"prompt_cache.min_tokens=256", "prompt_cache.orphan_ttl=1", "prompt_cache.host.mib=256"},
             false) {
         wait_healthy(port());
     }

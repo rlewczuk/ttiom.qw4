@@ -351,7 +351,7 @@ def capture_line(server: Path, engine: Path | None, request: dict, out: Path, mo
     """The engine generate line the server renders for the Request (without its id) to the Model, from a fake host
     server with log.traffic all (plan Decision 2) whose fake engine serves the Model."""
     key = secrets.token_hex(16)
-    engine_command = build_command(fake=True, engine=engine, sets=[("fake.model", model.id)])
+    engine_command = build_command(fake=True, engine=engine)
     deadline = time.monotonic() + 60
     with _server(server, server_config(engine_command, key, "all"), out) as srv:
         port = srv.wait("listening", lambda: srv.port, deadline)

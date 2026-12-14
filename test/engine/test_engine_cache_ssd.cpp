@@ -31,7 +31,6 @@
 #include "../prompt_cache/ssd_support.hpp"
 #include "engine/prompt_cache.hpp"
 #include "ttiom/engine/kv_policy.hpp"
-#include "ttiom/engine/model.hpp"
 #include "support/engine_harness.hpp"
 
 using nlohmann::json;
@@ -654,9 +653,9 @@ TEST_SUITE("cache_ssd") {
             s.commit(std::move(t));
         };
         const Ids chain = prompt_of(512);
-        const auto policy = ttiom::engine::model_by_id("qwen4").fake_kv_policy();
+        const ttiom::engine::KvPolicy policy = ttiom::engine::KvPolicy::fake();
         {
-            PromptCache first(options(), *policy);
+            PromptCache first(options(), policy);
             first.open_ssd(ssd, std::make_unique<pc::PreadReader>());
             REQUIRE(first.ssd_open());
             commit(*first.store(), chain);
@@ -669,7 +668,7 @@ TEST_SUITE("cache_ssd") {
         closing.open();  // enter() only marks: it runs under the Link
         PromptCache::SsdSettings ssd2 = ssd;
         ssd2.closing = [&] { closing.enter(); };
-        PromptCache second(options(), *policy);
+        PromptCache second(options(), policy);
         second.open_ssd(ssd2, std::make_unique<ForwardReader>(reads));
         REQUIRE(second.ssd_open());
         std::shared_ptr<Prefetch> p = second.prefetch(cat(chain, more));  // a prompt past the stored point

@@ -64,7 +64,7 @@
 #include "test_paths.hpp"
 #include "test_times.hpp"
 #include "ttiom/dense/layer_stack.hpp"
-#include "ttiom/engine/model.hpp"
+#include "models/qwen4/model.hpp"
 #include "ttiom/perf/breakdown.hpp"
 
 extern char** environ;  // NOLINT(readability-redundant-declaration): posix_spawn's envp
@@ -324,7 +324,8 @@ std::unique_ptr<tp::ProfileTarget> make_target(const std::filesystem::path& dir)
         std::exit(77);
     }
     const std::string name = json::parse(std::ifstream(dir / "manifest.json")).at("model").get<std::string>();
-    const std::string_view id = ttiom::engine::model_for_manifest(name).id();
+    ttiom::models::qwen4::check_manifest_name(name);
+    const std::string_view id = ttiom::models::qwen4::kId;
     using Factory = std::unique_ptr<tp::ProfileTarget> (*)(const std::filesystem::path&, const tp::TargetOptions&);
     constexpr std::array<std::pair<std::string_view, Factory>, 1> kTargets = {{
         {"qwen4", &tp::make_qwen4_target},

@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "support/byte_codec.hpp"
-#include "models/qwen4/fake_kv.hpp"
+#include "ttiom/engine/kv_policy.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
@@ -32,10 +32,10 @@
 #include "ttiom/hostcache/host_cache.hpp"
 
 using ttiom::engine::FakeBackend;
+using ttiom::engine::KvPolicy;
 using ttiom::engine::Part;
 using ttiom::engine::PartKind;
 using ttiom::engine::SampleRow;
-using ttiom::models::qwen4::FakeQwenPolicy;
 using Bytes = std::vector<std::byte>;
 
 namespace {
@@ -260,13 +260,14 @@ TEST_SUITE("kv") {
 
     TEST_CASE("KV: FakeBackend's layout") {
         const auto b = make_fake(kv_sets(1));
-        const auto* policy = dynamic_cast<const FakeQwenPolicy*>(b->kv_policy());
+        const KvPolicy* policy = b->kv_policy();
         REQUIRE(policy != nullptr);
+        CHECK(policy->is_fake());
         CHECK(policy->format() == 2);
         CHECK(policy->row_align() == 32);
-        CHECK(policy->rows_bytes(0, 32) == FakeQwenPolicy::kGroupBytes);
-        CHECK(policy->point_bytes(0) == FakeQwenPolicy::kPointCells * ttiom::engine::FakeKvPolicy::kCellBytes);
-        CHECK(policy->point_bytes(300) == FakeQwenPolicy::kPointCells * ttiom::engine::FakeKvPolicy::kCellBytes);
+        CHECK(policy->rows_bytes(0, 32) == KvPolicy::kFakeGroupBytes);
+        CHECK(policy->point_bytes(0) == KvPolicy::kFakePointCells * KvPolicy::kFakeCellBytes);
+        CHECK(policy->point_bytes(300) == KvPolicy::kFakePointCells * KvPolicy::kFakeCellBytes);
     }
 
     TEST_CASE("KV: FakeBackend round trip at odd and even R") {
@@ -321,8 +322,7 @@ TEST_SUITE("kv") {
 
     TEST_CASE("KV: fake Qwen round trip at an odd and an even R; 2 tail ids, no in-place restore below the position") {
         const Ids prompt = ids_of(5000, 11);
-        std::vector<std::string> sets = kv_sets(1);
-        sets.emplace_back("fake.model=qwen4");
+        const std::vector<std::string> sets = kv_sets(1);
         const auto three = [&](std::int64_t R) {
             const auto from = static_cast<std::size_t>(std::max<std::int64_t>(0, R - 3));
             return std::span(prompt).subspan(from, static_cast<std::size_t>(R) - from);
@@ -550,8 +550,9 @@ TEST_SUITE("kv") {
             feed(*b, 0, prompt, 0, 300);
         }
         CHECK(timed.kv_policy() == inner->kv_policy());
-        const auto* policy = dynamic_cast<const FakeQwenPolicy*>(timed.kv_policy());
+        const KvPolicy* policy = timed.kv_policy();
         REQUIRE(policy != nullptr);
+        CHECK(policy->is_fake());
         CHECK(policy->format() == 2);
         CHECK(policy->row_align() == 32);
         CHECK(timed.point_reach(0) == direct->point_reach(0));

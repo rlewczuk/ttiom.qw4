@@ -42,40 +42,10 @@ using Sizes = std::vector<std::int64_t>;
 
 namespace {
 
-// A Model whose state can be cut back to any even row (or the current position): exercises non-position-only policies.
-class EvenReadable final : public ttiom::engine::KvPolicy {
-public:
-    std::uint32_t format() const override { return 98; }
-    std::int64_t row_align() const override { return 64; }
-    std::size_t rows_bytes(std::int64_t, std::int64_t) const override { return 0; }
-    std::vector<std::byte> slice_rows(
-        std::int64_t, std::int64_t, std::int64_t, std::span<const std::byte>) const override {
-        return {};
-    }
-    std::size_t point_bytes(std::int64_t) const override { return 0; }
-    bool readable(std::int64_t R, std::int64_t position) const override {
-        return R >= 0 && R <= position && (R == position || R % 2 == 0);
-    }
-};
-
 const ttiom::engine::KvPolicy& policy() {
-    static const EvenReadable p;
+    static const ttiom::engine::KvPolicy p = ttiom::engine::KvPolicy::fake();
     return p;
 }
-
-// A Model whose state cannot be cut back (Qwen's rule, docs/MODELS.md § 6.6): R readable only at the position.
-class PositionOnly final : public ttiom::engine::KvPolicy {
-public:
-    std::uint32_t format() const override { return 99; }
-    std::int64_t row_align() const override { return 32; }
-    std::size_t rows_bytes(std::int64_t, std::int64_t) const override { return 0; }
-    std::vector<std::byte> slice_rows(
-        std::int64_t, std::int64_t, std::int64_t, std::span<const std::byte>) const override {
-        return {};
-    }
-    std::size_t point_bytes(std::int64_t) const override { return 0; }
-    bool readable(std::int64_t R, std::int64_t position) const override { return R >= 0 && R == position; }
-};
 
 }  // namespace
 
@@ -651,7 +621,7 @@ TEST_SUITE("sessions") {
                 {.first = 20, .rows = 80, .chunk = true}});
     }
 
-    TEST_CASE("points, end of prompt: an odd H ends its call, an even one is read inside it") {
+    TEST_CASE("points, end of prompt: H ends its call unless already at prompt end") {
         const auto with_h = [](std::int64_t h) {
             return CacheTargets{.on = true, .policy = &policy(), .prompt_end = h};
         };
@@ -660,27 +630,23 @@ TEST_SUITE("sessions") {
         CHECK(plan[1].points == std::vector<PlannedPoint>{{2995, PointKind::prompt_end}});
         CHECK(points_of(plan) == std::vector<PlannedPoint>{{2995, PointKind::prompt_end}});
         plan = prompt_plan(3000, 2048, 2048, 1, with_h(2996));
-        CHECK(calls_of(plan) == Calls{{0, 2048}, {2048, 3000}});
+        CHECK(calls_of(plan) == Calls{{0, 2048}, {2048, 2996}, {2996, 3000}});
         CHECK(plan[1].points == std::vector<PlannedPoint>{{2996, PointKind::prompt_end}});
         plan = prompt_plan(3000, 2048, 2048, 1, with_h(3000));
         CHECK(calls_of(plan) == Calls{{0, 2048}, {2048, 3000}});
         CHECK(points_of(plan) == std::vector<PlannedPoint>{{3000, PointKind::prompt_end}});
         // Out of the ring's reach.
-        CHECK(call_points(with_h(2996), 2048, 3000, 3000, 2997, 0).empty());
+        CHECK(call_points(with_h(2996), 2048, 2996, 3000, 2997, 0).empty());
         CHECK(
-            call_points(with_h(2996), 2048, 3000, 3000, 2996, 0) ==
+            call_points(with_h(2996), 2048, 2996, 3000, 2996, 0) ==
             std::vector<PlannedPoint>{{2996, PointKind::prompt_end}});
     }
 
-    TEST_CASE("points, lowest and parity: segment ends out of reach drop, odd ones move one back") {
-        CacheTargets t{.on = true, .policy = &policy(), .prompt_end = 19990, .segments = {8500, 9601}};
-        CHECK(
-            call_points(t, 8192, 12288, 20000, 8192, 7000) ==
-            std::vector<PlannedPoint>{{8500, PointKind::segment}, {9600, PointKind::segment}});
-        CHECK(call_points(t, 8192, 12288, 20000, 9000, 7000) == std::vector<PlannedPoint>{{9600, PointKind::segment}});
-        t.segments = {8500, 9000};
-        CHECK(call_points(t, 8192, 12288, 20000, 8192, 7000) == std::vector<PlannedPoint>{{8500, PointKind::segment}});
-        // An odd segment end at the call's end stays; an odd mark or H inside a call (never planned) is no point.
+    TEST_CASE("points, lowest and position-only: only targets at the call's end and in reach are readable") {
+        CacheTargets t{.on = true, .policy = &policy(), .prompt_end = 19990, .segments = {8500, 12288}};
+        CHECK(call_points(t, 8192, 12288, 20000, 8192, 7000) == std::vector<PlannedPoint>{{12288, PointKind::segment}});
+        CHECK(call_points(t, 8192, 12288, 20000, 12289, 7000).empty());
+        // A segment end at an odd call end stays; a mark or H inside a call (never planned) is no point.
         t.segments = {12287};
         CHECK(call_points(t, 8192, 12287, 20000, 8192, 7000) == std::vector<PlannedPoint>{{12287, PointKind::segment}});
         CHECK(call_points(
@@ -713,7 +679,7 @@ TEST_SUITE("sessions") {
 
     TEST_CASE("points, segment thinning: segment_gap from the previous point and before H, none after H") {
         CacheTargets t{.on = true, .policy = &policy(), .prompt_end = 9990};
-        for (std::int64_t s = 100; s <= 9900; s += 100) {
+        for (std::int64_t s = 1024; s <= 9216; s += 1024) {
             t.segments.push_back(s);
         }
         const std::vector<PlannedChunk> plan = prompt_plan(10000, 2048, 2048, 1, t);
@@ -727,11 +693,13 @@ TEST_SUITE("sessions") {
             CHECK(p.position <= 9990);
             previous = p.position;
         }
-        std::vector<PlannedPoint> expected;
-        for (const std::int64_t s : {1100, 2200, 3300, 4400, 5500, 6600, 7700, 8800}) {
-            expected.push_back({s, PointKind::segment});
-        }
-        expected.push_back({9990, PointKind::prompt_end});
+        // Only segment ends landing on a call end (2048, 4096, 6144, 8192) are readable.
+        const std::vector<PlannedPoint> expected{
+            {2048, PointKind::segment},
+            {4096, PointKind::segment},
+            {6144, PointKind::segment},
+            {8192, PointKind::segment},
+            {9990, PointKind::prompt_end}};
         CHECK(points == expected);
         // None after H; with no H, none within segment_gap of P.
         t.prompt_end = 5000;
@@ -739,24 +707,21 @@ TEST_SUITE("sessions") {
             CHECK(p.position <= 5000);
         }
         t.prompt_end.reset();
-        CHECK(points_of(prompt_plan(10000, 2048, 2048, 1, t)).back() == PlannedPoint{8800, PointKind::segment});
+        CHECK(points_of(prompt_plan(10000, 2048, 2048, 1, t)).back() == PlannedPoint{8192, PointKind::segment});
     }
 
     TEST_CASE("points, kept: the Anchor 200 before H is a point, the gap rule still drops other segment ends") {
-        // Cold: segment ends every 300 up to the Anchor A = 3000, H = A + 200; 1700 lies 500 after the point at 1200.
-        CacheTargets t{.on = true, .policy = &policy(), .prompt_end = 3200, .keep = {3000}};
-        for (std::int64_t s = 300; s <= 3000; s += 300) {
-            t.segments.push_back(s);
-        }
-        t.segments.insert(std::upper_bound(t.segments.begin(), t.segments.end(), 1700), 1700);
+        // Cold: segment end at chunk boundary 2048 and Anchor A = 3000, H = A + 200; 2500 lies inside a call.
+        CacheTargets t{
+            .on = true, .policy = &policy(), .prompt_end = 3200, .segments = {2048, 2500, 3000}, .keep = {3000}};
         CHECK(
             points_of(prompt_plan(3210, 2048, 2048, 1, t)) ==
             std::vector<PlannedPoint>{
-                {1200, PointKind::segment}, {3000, PointKind::segment}, {3200, PointKind::prompt_end}});
+                {2048, PointKind::segment}, {3000, PointKind::segment}, {3200, PointKind::prompt_end}});
         t.keep.clear();
         CHECK(
             points_of(prompt_plan(3210, 2048, 2048, 1, t)) ==
-            std::vector<PlannedPoint>{{1200, PointKind::segment}, {3200, PointKind::prompt_end}});
+            std::vector<PlannedPoint>{{2048, PointKind::segment}, {3200, PointKind::prompt_end}});
     }
 
     TEST_CASE("points, kept: the last message's start 400 before H is a point") {
@@ -765,47 +730,42 @@ TEST_SUITE("sessions") {
             .policy = &policy(),
             .start = 8000,
             .prompt_end = 12000,
-            .segments = {9000, 10000, 11000, 11600, 11900},
+            .segments = {10048, 11000, 11600, 11900},
             .keep = {11600}};
         const std::vector<PlannedPoint> expected{
-            {10000, PointKind::segment}, {11600, PointKind::segment}, {12000, PointKind::prompt_end}};
+            {10048, PointKind::segment}, {11600, PointKind::segment}, {12000, PointKind::prompt_end}};
         CHECK(points_of(prompt_plan(12010, 2048, 2048, 1, t)) == expected);
         // Kept less than segment_gap after the previous point as well.
         t.keep = {10400};
         CHECK(
-            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
-            std::vector<PlannedPoint>{{10400, PointKind::segment}, {12000, PointKind::prompt_end}});
+            call_points(t, 10240, 10400, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{10400, PointKind::segment}});
     }
 
-    TEST_CASE("points, kept: parity, start, reach and H as for a segment end") {
+    TEST_CASE("points, kept: start, reach and H as for a segment end") {
         CacheTargets t{.on = true, .policy = &policy(), .start = 8000, .prompt_end = 12000, .keep = {11601}};
-        CHECK(
-            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
-            std::vector<PlannedPoint>{{11600, PointKind::segment}, {12000, PointKind::prompt_end}});
-        t.keep = {11601};  // odd at the call's end: read there
+        // Inside a call: not readable under Qwen4's position-only rule.
+        CHECK(call_points(t, 10240, 12010, 12010, 10240, 10000).empty());
+        // At the call's end: read there.
         CHECK(
             call_points(t, 10240, 11601, 12010, 10240, 10000) ==
             std::vector<PlannedPoint>{{11601, PointKind::segment}});
         t.keep = {11600};  // out of reach
-        CHECK(
-            call_points(t, 10240, 12010, 12010, 11700, 10000) ==
-            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        CHECK(call_points(t, 10240, 11600, 12010, 11700, 10000).empty());
         t.keep = {8000};  // not after start
-        CHECK(call_points(t, 7000, 9000, 12010, 7000, 7000).empty());
+        CHECK(call_points(t, 7000, 8000, 12010, 7000, 7000).empty());
         t.keep = {12004};  // after H
-        CHECK(
-            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
-            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        CHECK(call_points(t, 10240, 12004, 12010, 10240, 10000).empty());
         // On a segment end of its own: one point.
         t.keep = {11600};
         t.segments = {11600};
         CHECK(
-            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
-            std::vector<PlannedPoint>{{11600, PointKind::segment}, {12000, PointKind::prompt_end}});
+            call_points(t, 10240, 11600, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{11600, PointKind::segment}});
     }
 
     TEST_CASE("points, pre-token: Q a few tokens before H is read exactly, whatever segment_gap says") {
-        // The previous point lies 100 before Q, H 4 after it; an even and an odd Q are each read at Q, never Q − 1.
+        // The previous point lies 100 before Q, H 4 after it; an even and an odd Q are each read at Q.
         CacheTargets t{
             .on = true,
             .policy = &policy(),
@@ -814,22 +774,20 @@ TEST_SUITE("sessions") {
             .segments = {9000, 10000, 11000},
             .pre_token = 11996};
         CHECK(
-            call_points(t, 10240, 12010, 12010, 10240, 11896) ==
-            std::vector<PlannedPoint>{{11996, PointKind::segment}, {12000, PointKind::prompt_end}});
+            call_points(t, 10240, 11996, 12010, 10240, 11896) ==
+            std::vector<PlannedPoint>{{11996, PointKind::segment}});
         t.pre_token = 11997;  // odd: the call cut there reads it
         CHECK(
             call_points(t, 10240, 11997, 12010, 10240, 11896) ==
             std::vector<PlannedPoint>{{11997, PointKind::segment}});
-        CHECK(
-            call_points(t, 10240, 12010, 12010, 10240, 11896) ==
-            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        CHECK(call_points(t, 10240, 12010, 12010, 10240, 11896).empty());
         t.keep = {11997};  // a kept point at the same position: Q's exact reading wins, one point
         CHECK(
             call_points(t, 10240, 11997, 12010, 10240, 11896) ==
             std::vector<PlannedPoint>{{11997, PointKind::segment}});
     }
 
-    TEST_CASE("points, pre-token: an odd Q ends a call, a part at sessions > 1, a chunk at 1") {
+    TEST_CASE("points, pre-token: Q ends a call, a part at sessions > 1, a chunk at 1") {
         CacheTargets t{.on = true, .policy = &policy(), .start = 8000, .prompt_end = 12000, .pre_token = 11997};
         for (const std::int32_t sessions : {1, 2}) {
             CAPTURE(sessions);
@@ -838,31 +796,29 @@ TEST_SUITE("sessions") {
                 plan == std::vector<PlannedChunk>{
                             {8000, 2048, true, {}},
                             {10048, 1949, true, {{11997, PointKind::segment}}},
-                            {11997, 13, sessions == 1, {{12000, PointKind::prompt_end}}}});
+                            {11997, 3, sessions == 1, {{12000, PointKind::prompt_end}}},
+                            {12000, 10, sessions == 1, {}}});
         }
-        t.pre_token = 11996;  // even: read inside the call
+        t.pre_token = 11996;  // even: also cuts its call under Qwen4's position-only rule
         CHECK(
-            prompt_plan(12010, 2048, 2048, 2, t) ==
-            std::vector<PlannedChunk>{
-                {8000, 2048, true, {}},
-                {10048, 1962, true, {{11996, PointKind::segment}, {12000, PointKind::prompt_end}}}});
+            prompt_plan(12010, 2048, 2048, 2, t) == std::vector<PlannedChunk>{
+                                                        {8000, 2048, true, {}},
+                                                        {10048, 1948, true, {{11996, PointKind::segment}}},
+                                                        {11996, 4, false, {{12000, PointKind::prompt_end}}},
+                                                        {12000, 10, false, {}}});
     }
 
     TEST_CASE("points, pre-token: start, reach and H bound Q") {
         CacheTargets t{
             .on = true, .policy = &policy(), .start = 8000, .prompt_end = 12000, .pre_token = 8000};  // not after start
-        CHECK(call_points(t, 7000, 9000, 12010, 7000, 7000).empty());
+        CHECK(call_points(t, 7000, 8000, 12010, 7000, 7000).empty());
         t.pre_token = 11996;  // out of reach
-        CHECK(
-            call_points(t, 10240, 12010, 12010, 11998, 10000) ==
-            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        CHECK(call_points(t, 10240, 11996, 12010, 11998, 10000).empty());
         t.pre_token = 12004;  // after H
-        CHECK(
-            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
-            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        CHECK(call_points(t, 10240, 12004, 12010, 10240, 10000).empty());
         t.pre_token = 12000;  // at H: one point
         CHECK(
-            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
+            call_points(t, 10240, 12000, 12010, 10240, 10000) ==
             std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
         t.prompt_end.reset();  // no H: Q up to P
         t.pre_token = 12009;
@@ -918,15 +874,13 @@ TEST_SUITE("sessions") {
                 REQUIRE(c.rows > 0);
                 const std::int64_t end = c.first + c.rows;
                 const bool at_mark = std::binary_search(t.marks.begin(), t.marks.end(), end);
-                const bool at_odd_h = t.prompt_end == end && end % 2 == 1;
-                const bool at_odd_q = t.pre_token == end && end % 2 == 1;
+                const bool at_keep = std::binary_search(t.keep.begin(), t.keep.end(), end);
+                const bool at_h = t.prompt_end == end;
+                const bool at_q = t.pre_token == end;
                 CHECK(
-                    (end == p || end == at + prompt_feed(p - at, cap, sessions).rows || at_mark || at_odd_h ||
-                     at_odd_q));
-                for (std::int64_t k : t.keep) {  // every kept end the call reaches, at or before H, is a point
-                    if (k % 2 == 1 && k < end) {
-                        --k;
-                    }
+                    (end == p || end == at + prompt_feed(p - at, cap, sessions).rows || at_mark || at_keep || at_h ||
+                     at_q));
+                for (const std::int64_t k : t.keep) {  // every kept end the call reaches, at or before H, is a point
                     if (k > c.first && k <= end && k > t.start && (!t.prompt_end || k <= *t.prompt_end)) {
                         CAPTURE(k);
                         CHECK(std::any_of(
@@ -934,9 +888,7 @@ TEST_SUITE("sessions") {
                     }
                 }
                 for (const PlannedPoint& q : c.points) {
-                    CHECK(q.position > c.first);
-                    CHECK(q.position <= end);
-                    CHECK((q.position % 2 == 0 || q.position == end));
+                    CHECK(q.position == end);
                     point_positions.push_back(q.position);
                 }
                 at = end;
@@ -955,7 +907,7 @@ TEST_SUITE("sessions") {
                 CAPTURE(r);
                 CHECK(std::binary_search(point_positions.begin(), point_positions.end(), r));
             }
-            if (t.marks.empty() && !t.prompt_end && !t.pre_token) {
+            if (t.marks.empty() && t.keep.empty() && !t.prompt_end && !t.pre_token) {
                 std::vector<PlannedChunk> bare = plan;
                 const std::vector<PlannedChunk> off =
                     prompt_plan(p, 2048, sweep, sessions, CacheTargets{.start = t.start});
@@ -976,33 +928,16 @@ TEST_SUITE("sessions") {
         CHECK_FALSE(final_point(CacheTargets{}, 9000, 8557));
     }
 
-    // The cut rule asks only the policy (spec § The cut rule through readable): under a position-only policy H, Q and
-    // a kept segment end at even R cut their call, and a plain segment end inside a call gives no point.
     TEST_CASE("points, a position-only policy: every exact target cuts, a segment end inside a call is none") {
-        static const PositionOnly position_only;
-        const auto with = [](const ttiom::engine::KvPolicy& p) {
-            return CacheTargets{.on = true, .policy = &p, .prompt_end = 3000, .segments = {1500}};
-        };
-        CHECK(cache_feed(with(policy()), 0, 5000, 4096, 1).rows == 4096);  // DeepSeek: the even H is read inside
-        CHECK(cache_feed(with(position_only), 0, 5000, 4096, 1).rows == 3000);
-        CHECK(
-            call_points(with(policy()), 0, 4096, 5000, 0, 0) ==
-            std::vector<PlannedPoint>{{1500, PointKind::segment}, {3000, PointKind::prompt_end}});
-        CHECK(
-            call_points(with(position_only), 0, 3000, 5000, 0, 0) ==
-            std::vector<PlannedPoint>{{3000, PointKind::prompt_end}});
-        CacheTargets q{.on = true, .policy = &position_only, .pre_token = 2000};
+        const CacheTargets h{.on = true, .policy = &policy(), .prompt_end = 3000, .segments = {1500}};
+        CHECK(cache_feed(h, 0, 5000, 4096, 1).rows == 3000);
+        CHECK(call_points(h, 0, 3000, 5000, 0, 0) == std::vector<PlannedPoint>{{3000, PointKind::prompt_end}});
+        const CacheTargets q{.on = true, .policy = &policy(), .pre_token = 2000};
         CHECK(cache_feed(q, 0, 5000, 4096, 1).rows == 2000);
-        q.policy = &policy();
-        CHECK(cache_feed(q, 0, 5000, 4096, 1).rows == 4096);
-        CacheTargets keep{.on = true, .policy = &position_only, .keep = {2500}};
+        const CacheTargets keep{.on = true, .policy = &policy(), .keep = {2500}};
         CHECK(cache_feed(keep, 0, 5000, 4096, 1).rows == 2500);
         CHECK(call_points(keep, 0, 2500, 5000, 0, 0) == std::vector<PlannedPoint>{{2500, PointKind::segment}});
-        keep.policy = &policy();
-        CHECK(cache_feed(keep, 0, 5000, 4096, 1).rows == 4096);
         // A segment end at the call's end is readable there.
-        CHECK(
-            call_points(with(position_only), 0, 1500, 5000, 0, 0) ==
-            std::vector<PlannedPoint>{{1500, PointKind::segment}});
+        CHECK(call_points(h, 0, 1500, 5000, 0, 0) == std::vector<PlannedPoint>{{1500, PointKind::segment}});
     }
 }

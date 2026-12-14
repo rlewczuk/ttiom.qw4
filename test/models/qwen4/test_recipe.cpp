@@ -120,7 +120,7 @@ std::string check_refusal(const json& j, std::int64_t context_length = 131072) {
     ttiom::dense::Config config;
     config.context_length = context_length;
     const Qwen4Args args = parse(j);
-    return refusal([&] { check_args(args, config, ttiom::models::qwen4::model()); });
+    return refusal([&] { check_args(args, config); });
 }
 
 }  // namespace
@@ -255,14 +255,14 @@ TEST_SUITE("host") {
         REQUIRE(f);
         const json record = json::parse(f);
         const json& shape = record["qwen4"]["shape"];
-        ttiom::ModelFiles files = ttiom::models::qwen4::model().files();
+        ttiom::ModelFiles files = ttiom::models::qwen4::files();
         files.shape.layers = shape["layers"].get<int>();
         files.shape.experts = shape["experts"].get<int>();
         files.shape.hidden = shape["hidden"].get<std::uint32_t>();
         files.shape.intermediate = shape["intermediate"].get<std::uint32_t>();
         const ttiom::ModelDir dir = ttiom::ModelDir::open(fixtures / record["qwen4"]["dir"].get<std::string>(), files);
         CHECK(refusal([&] {
-                  (void)ttiom::models::qwen4::model().open_recipe(dir, ttiom::dense::Config{});
+                  (void)ttiom::models::qwen4::open_recipe(dir, ttiom::dense::Config{});
               }) == "qwen4: the Device Pack's num_hidden_layers is 4, the Model's 40");
     }
 
@@ -371,6 +371,6 @@ TEST_SUITE("config") {
         check_real_values(real);
         check_real_shape(real);
         ttiom::dense::Config config;
-        CHECK_NOTHROW(check_args(real, config, ttiom::models::qwen4::model()));
+        CHECK_NOTHROW(check_args(real, config));
     }
 }

@@ -35,9 +35,9 @@
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
 #include "dense/weights.hpp"
+#include "models/qwen4/model.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/session_state.hpp"
-#include "ttiom/engine/model.hpp"
 
 namespace ttiom::dense {
 
@@ -721,11 +721,11 @@ std::unique_ptr<LayerStack> LayerStack::open(
     return detail::open(device, model_dir, config, std::move(recipe), moe, engram, nullptr);
 }
 
-// The recipe of the Model the Model Directory's manifest names.
+// The Qwen4 recipe after validating model_dir's manifest.json "model".
 std::unique_ptr<LayerStack> LayerStack::open(
     ttnn::MeshDevice& device, const ModelDir& model_dir, const Config& config, MoeHook& moe, EngramHook* engram) {
-    const engine::Model& model = engine::model_for_manifest(model_dir.manifest().at("model").get<std::string>());
-    return open(device, model_dir, config, model.open_recipe(model_dir, config), moe, engram);
+    models::qwen4::check_manifest_name(model_dir.manifest().at("model").get<std::string>());
+    return open(device, model_dir, config, models::qwen4::open_recipe(model_dir, config), moe, engram);
 }
 
 void LayerStack::run(const Step& step) { runtime_->run(step); }

@@ -16,7 +16,7 @@ from ttiom.models import model_data
 
 from .conftest import T
 
-SETS = ["fake.model=qwen4", "fake.eos_after=8"]
+SETS = ["fake.eos_after=8"]
 ENCODER = model_data("qwen4-35b-a3b").encoder()
 EOS = ENCODER.ends[0]
 
@@ -170,8 +170,8 @@ def test_request_error_is_reported_and_the_session_goes_on(engine, sent):
 @pytest.mark.parametrize(
     "argv",
     [
-        ["--fake", "--set", "fake.model=qwen4", "--effort", "high"],
-        ["--fake", "--set", "fake.model=qwen4", "--thinking", "--effort", "0"],
+        ["--fake", "--effort", "high"],
+        ["--fake", "--thinking", "--effort", "0"],
     ],
 )
 def test_bad_effort_is_a_usage_error(argv, capsys, engine_bin):  # AC 4: without --thinking before the engine starts;

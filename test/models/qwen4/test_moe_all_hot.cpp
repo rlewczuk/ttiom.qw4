@@ -51,7 +51,7 @@ double seconds_since(Clock::time_point t0) { return std::chrono::duration<double
 
 const ttiom::ModelDir& model_dir() {
     static const ttiom::ModelDir dir =
-        ttiom::ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), q::model().files());
+        ttiom::ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), q::files());
     return dir;
 }
 

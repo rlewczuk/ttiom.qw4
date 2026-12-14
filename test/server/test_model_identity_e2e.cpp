@@ -64,7 +64,7 @@ TEST_SUITE("model_identity_e2e") {
     TEST_CASE("build/ttiom --fake-backend, model.id unset: /v1/models lists ready.model; a chat under it is 200") {
         InProcess s(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), R"(model.aliases=["short"])"},
-            {"fake.model=qwen4"},
+            {},
             false);
         wait_healthy(s.port());
         const ClientResponse list = roundtrip(s.port(), request("GET", "/v1/models", ""));

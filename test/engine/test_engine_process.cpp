@@ -384,16 +384,10 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
                  generate("a", 4))},
             {"tier_frozen", plain({"--fake-backend", "--set", "moe.reproducible_tier=frozen"}, generate("a", 4))},
             {"skip_out_of_range", plain({"--fake-backend", "--set", "moe.skip.threshold=1.5"})},
-            {"fake_model_unknown", plain({"--fake-backend", "--set", "fake.model=llama"})},
+            {"fake_model_unknown", plain({"--fake-backend", "--set", "fake.model=qwen4"})},
             {"fake_qwen",
              plain(
-                 {"--fake-backend",
-                  "--set",
-                  "fake.model=qwen4",
-                  "--set",
-                  "fake.eos_after=2",
-                  "--set",
-                  "perf.sync_segments=true"},
+                 {"--fake-backend", "--set", "fake.eos_after=2", "--set", "perf.sync_segments=true"},
                  json{
                      {"type", "generate"},
                      {"id", "user"},
@@ -981,7 +975,7 @@ TEST_SUITE("process") {
         CHECK(o.out[0].at("config").at("input.max_line_bytes") == 8388608);
     }
 
-    TEST_CASE("ready.model: fake.model's served name, qwen4-35b-a3b by default") {
+    TEST_CASE("ready.model: qwen4-35b-a3b") {
         const Outcome& o = run("eof");
         const auto ready = of_type(o.err, "ready");
         REQUIRE(ready.size() == 1);
@@ -1028,8 +1022,7 @@ TEST_SUITE("process") {
         CHECK(o.err[1].value("code", "") == "startup_failed");
     }
 
-    TEST_CASE(
-        "fake.model=qwen4: ready names Qwen with 263 ids; 40 perf layers; DeepSeek's special refused; stop at 1") {
+    TEST_CASE("--fake-backend: ready names Qwen with 263 ids; 40 perf layers; DeepSeek's special refused; stop at 1") {
         const Outcome& o = run("fake_qwen");
         CHECK(o.f.exit_code == 0);
         const auto ready = of_type(o.err, "ready");
