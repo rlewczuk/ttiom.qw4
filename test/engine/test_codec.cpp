@@ -188,7 +188,7 @@ TEST_SUITE("seam") {
 
     TEST_CASE("ByteCodec: another description sets its specials and vocabulary") {
         const ttiom::engine::FakeCodec fake{
-            .specials = {{"<a>", 0}, {"<b>", 1}, {"<c>", 2}, {"<d>", 259}}, .pre = "joyai-llm", .joins_strings = true};
+            .specials = {{"<a>", 0}, {"<b>", 1}, {"<c>", 2}, {"<d>", 259}}, .pre = "qwen4", .joins_strings = true};
         const ByteCodec codec(fake);
         CHECK(codec.vocab() == 260);
         CHECK(codec.encode("x<d><a>") == Ids{3 + 'x', 259, 0});
@@ -201,11 +201,11 @@ TEST_SUITE("seam") {
         const auto refused = [](Specials specials) {
             CAPTURE(specials.size());
             CHECK_THROWS_AS(
-                ByteCodec(ttiom::engine::FakeCodec{.specials = std::move(specials), .pre = "joyai-llm"}),
+                ByteCodec(ttiom::engine::FakeCodec{.specials = std::move(specials), .pre = "qwen4"}),
                 std::invalid_argument);
         };
-        CHECK_NOTHROW(ByteCodec(ttiom::engine::FakeCodec{
-            .specials = {{"<a>", 0}, {"<b>", 1}, {"<c>", 2}, {"<d>", 259}}, .pre = "joyai-llm"}));
+        CHECK_NOTHROW(ByteCodec(
+            ttiom::engine::FakeCodec{.specials = {{"<a>", 0}, {"<b>", 1}, {"<c>", 2}, {"<d>", 259}}, .pre = "qwen4"}));
         refused({{"<a>", 0}, {"<b>", 1}, {"<c>", 2}, {"<d>", 260}});   // a gap at 259
         refused({{"<a>", 0}, {"<b>", 1}, {"<d>", 259}});               // a gap at 2
         refused({{"<a>", 0}, {"<b>", 1}, {"<c>", 2}, {"<d>", 100}});   // a byte's id
@@ -221,11 +221,9 @@ TEST_SUITE("seam") {
         const ByteCodec qwen(fake);
         CHECK(qwen.join_start("x 12345") == 6);  // qwen4: each digit a pre-token
         CHECK_FALSE(qwen.joins_strings());
-        fake.pre = "joyai-llm";
         fake.joins_strings = true;
-        const ByteCodec joyai(fake);
-        CHECK(joyai.join_start("x 12345") == 5);  // JoyAI: digits in threes, "123" "45"
-        CHECK(joyai.joins_strings());
+        const ByteCodec qwen_joined(fake);
+        CHECK(qwen_joined.joins_strings());
         fake.pre = "llama3";
         try {
             (void)ByteCodec(fake);
@@ -233,7 +231,6 @@ TEST_SUITE("seam") {
         } catch (const std::invalid_argument& e) {
             const std::string what = e.what();
             CHECK(what.find("llama3") != std::string::npos);
-            CHECK(what.find("joyai-llm") != std::string::npos);
             CHECK(what.find("qwen4") != std::string::npos);
         }
     }

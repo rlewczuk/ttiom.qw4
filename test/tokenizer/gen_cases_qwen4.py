@@ -22,7 +22,6 @@ Every content minimum of the Acceptance Criteria is asserted here.
 """
 
 import argparse
-import importlib.util
 import json
 import os
 import random
@@ -47,14 +46,6 @@ PROBE_STRIDE = 256
 PROBES_PER_CASE = 32
 
 
-def load_gen_cases():
-    """DeepSeek's generator, for its byte map and fuzz alphabet (it imports tokenizers only when run)."""
-    spec = importlib.util.spec_from_file_location("gen_cases", Path(__file__).with_name("gen_cases.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def check(condition: bool, what: str) -> None:
     if not condition:
         raise SystemExit(f"gen_cases_qwen4: content minimum missed: {what}")
@@ -72,7 +63,6 @@ class Generator:
         self.tok = tokenizer(checkpoint)
         self.pins = PINS
         self.specials = list(self.tok.special_tokens)
-        self.gen_cases = load_gen_cases()
         self.rng = random.Random(SEED)
         self.lines: list[str] = []
         self.texts: dict[str, str] = {}
@@ -164,8 +154,65 @@ class Generator:
         for what, ch in [("letter", "a"), ("space", " "), ("newline", "\n"), ("digit", "7")]:
             self.encode_case(f"run/{what}", ch * RUN)
 
+    def fuzz_alphabet(self) -> list[tuple[int, object]]:
+        def rng_range(lo: int, hi: int):
+            return lambda r: chr(r.randint(lo, hi))
+
+        def pick(items):
+            return lambda r: r.choice(items)
+
+        spaces = [" ", "  ", "\t", "\n", "\r", "\r\n", "\n\n", "\u00a0", "\u3000", "\u2028", "\u2029", "\u0085"]
+        spaces += ["\u000b", "\u000c", "\u180e", "\u200b", "\ufeff", "\u1680", "\u202f", "\u205f"]
+        spaces += [chr(c) for c in range(0x2000, 0x200B)]
+        digits = [chr(c) for base in [0x30, 0x660, 0x6F0, 0x966, 0x9E6, 0xE50, 0xFF10] for c in range(base, base + 10)]
+        digits += ["½", "²", "①", "Ⅳ", "〇", "𝟘", "𑁦"]
+        emoji = ["😀", "👍🏽", "👨\u200d👩\u200d👧", "❤️", "🏳️\u200d🌈", "🇵🇱", "🧑\u200d💻", "⃣", "#️⃣"]
+        marks = [chr(c) for c in [*range(0x300, 0x370), 0x483, 0x591, 0x5B4, 0x64B, 0x93C, 0x94D, 0xE31, 0xE48]]
+        marks += [chr(c) for c in [0x1AB0, 0x1DC0, 0x20D0, 0x302A, 0x3099, 0x309A, 0xFE20, 0x1D167, 0xE0100]]
+        letters = [rng_range(0x391, 0x3C9), rng_range(0x410, 0x44F), rng_range(0x621, 0x64A), rng_range(0x5D0, 0x5EA)]
+        letters += [rng_range(0x905, 0x939), rng_range(0xE01, 0xE2E), rng_range(0xC0, 0x17F), rng_range(0x10A0, 0x10FF)]
+        added = self.specials
+
+        def added_fragment(r):
+            t = r.choice(added)
+            if r.random() < 0.5:
+                return t
+            a = r.randrange(len(t))
+            return t[a : r.randint(a + 1, len(t))]
+
+        def any_scalar(r):
+            while True:
+                c = r.randrange(0x110000)
+                if not 0xD800 <= c <= 0xDFFF:
+                    return chr(c)
+
+        return [
+            (20, rng_range(0x61, 0x7A)),
+            (6, rng_range(0x41, 0x5A)),
+            (10, pick(list("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"))),
+            (6, rng_range(0x30, 0x39)),
+            (4, pick(digits)),
+            (6, rng_range(0x4E00, 0x9FA5)),
+            (1, pick([chr(c) for c in [0x4DFF, 0x3400, 0x9FA6, 0x9FFF, 0xF900, 0x20000, 0x3007, 0x3005]])),
+            (4, rng_range(0x3040, 0x309F)),
+            (4, rng_range(0x30A0, 0x30FF)),
+            (2, rng_range(0xFF61, 0xFF9F)),
+            (3, rng_range(0xAC00, 0xD7A3)),
+            (1, rng_range(0x1100, 0x11FF)),
+            (4, pick(marks)),
+            (12, pick(spaces)),
+            (3, pick(emoji)),
+            (4, added_fragment),
+            (6, lambda r: r.choice(letters)(r)),
+            (3, rng_range(0x2000, 0x2BFF)),
+            (2, rng_range(0xFF01, 0xFF5E)),
+            (2, rng_range(0x3000, 0x303F)),
+            (1, pick([chr(c) for c in [*range(0x00, 0x20), *range(0x7F, 0xA0)]])),
+            (2, any_scalar),
+        ]
+
     def fuzz(self) -> None:
-        alphabet = self.gen_cases.Generator.fuzz_alphabet(types.SimpleNamespace(added=self.specials))
+        alphabet = self.fuzz_alphabet()
         alphabet.append((4, lambda r: r.choice(["'s", "'S", "'ſ", "'re", "'LL", "’s", "'", "ſ"])))
         weights = [w for w, _ in alphabet]
         makers = [m for _, m in alphabet]

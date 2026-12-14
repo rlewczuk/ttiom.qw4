@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Encode speed on one thread, and the stack the corpus needs (suite speed; suite
-// qwen4-speed the same on Qwen4's tokenizer and cases).
+// Encode speed on one thread, and the stack the corpus needs (suite qwen4-speed
+// on Qwen4's tokenizer and cases).
 // The limits hold only where timing_enforced() says so; elsewhere the times are
 // only printed. A 64 KiB single-character run must scale linearly at any load
 // (its time against 16 encodes of its 1/16 prefix), and encode in 0.1 s on a
@@ -29,8 +29,6 @@
 
 namespace {
 
-using ttiom::test::tokenizer::cases;
-using ttiom::test::tokenizer::ista_tokenizer;
 using ttiom::test::tokenizer::qwen4_cases;
 using ttiom::test::tokenizer::qwen4_tokenizer;
 using ttiom::test::tokenizer::timing_enforced;
@@ -229,9 +227,9 @@ void stack_check(const ttiom::Tokenizer& t, const ttiom::test::tokenizer::Cases&
 
 }  // namespace
 
-TEST_SUITE("speed") {
-    TEST_CASE("speed: the corpus repeated to 131,072 tokens encodes in 1 s") {
-        corpus_speed(ista_tokenizer().tokenizer, cases());
+TEST_SUITE("qwen4-speed") {
+    TEST_CASE("qwen4 speed: the corpus repeated to 131,072 tokens encodes in 1 s") {
+        corpus_speed(qwen4_tokenizer(), qwen4_cases());
     }
 
     TEST_CASE("speed: the run guard catches a quadratic encode") {
@@ -245,19 +243,6 @@ TEST_SUITE("speed") {
         CHECK(q.full > 0);
         CHECK(q.ratio() > kMaxRatio);
         CHECK(l.ratio() <= kMaxRatio);
-    }
-
-    // The 0.1 s holds on a quiet machine; the linear scaling at any load.
-    TEST_CASE("speed: each 64 KiB single-character run encodes in 0.1 s") {
-        run_speed(ista_tokenizer().tokenizer, cases());
-    }
-
-    TEST_CASE("speed: every case encodes on a 256 KiB stack") { stack_check(ista_tokenizer().tokenizer, cases()); }
-}
-
-TEST_SUITE("qwen4-speed") {
-    TEST_CASE("qwen4 speed: the corpus repeated to 131,072 tokens encodes in 1 s") {
-        corpus_speed(qwen4_tokenizer(), qwen4_cases());
     }
 
     TEST_CASE("qwen4 speed: each 64 KiB single-character run encodes in 0.1 s") {

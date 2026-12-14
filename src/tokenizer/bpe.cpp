@@ -3,8 +3,8 @@
 // From llama.cpp src/llama-vocab.cpp at commit
 // 8642541b255bfb5dc39cd351a178be09013a55d6, Copyright (c) 2023-2026 The ggml
 // authors: llm_tokenizer_bpe_session::tokenize and add_new_bigram (L603-853),
-// tokenizer_st_partition (L3632-3749), find_bpe_rank (L4602). Changed: see
-// bpe.hpp; the pre-tokenizer table is new; also the partition tracks the fragment before the current one
+// tokenizer_st_partition (L3632-3749). Changed: see bpe.hpp; the pre-tokenizer
+// table is new; also the partition tracks the fragment before the current one
 // instead of std::next(buffer.begin(), source - 1), which was quadratic in the
 // number of matches, and an unknown symbol throws instead of falling back to
 // bytes. See THIRD_PARTY_NOTICES.md.
@@ -27,8 +27,7 @@ namespace ttiom::tokenizer_detail {
 namespace {
 
 constexpr PreTokenizer pre_tokenizers[] = {
-    {"joyai-llm", split_joyai, joyai_join_start, BpeRule::merges},
-    {"qwen4", split_qwen4, qwen4_join_start, BpeRule::token_ids},
+    {"qwen4", split_qwen4, qwen4_join_start},
 };
 
 }  // namespace
@@ -60,14 +59,6 @@ token_id Vocab::text_to_base_token(std::string_view text) const {
     return id != TOKEN_NULL && is_base[static_cast<size_t>(id)] ? id : TOKEN_NULL;
 }
 
-int Vocab::find_bpe_rank(std::string_view left, std::string_view right) const {
-    std::string key;
-    key.reserve(left.size() + 1 + right.size());
-    key.append(left).append(1, ' ').append(right);
-    const auto it = bpe_ranks.find(key);
-    return it == bpe_ranks.end() ? -1 : it->second;
-}
-
 // NOLINTBEGIN: copied from llama.cpp
 
 void llm_tokenizer_bpe_session::tokenize(std::string_view text, std::vector<token_id>& output) {
@@ -80,12 +71,10 @@ void llm_tokenizer_bpe_session::tokenize(std::string_view text, std::vector<toke
         unicode_byte_encode(text.substr(start, length), word);
         start += length;
 
-        if (pre.rule == BpeRule::token_ids) {  // ignore_merges: a piece that is a token stays whole
-            const token_id whole = vocab.text_to_base_token(word);
-            if (whole != TOKEN_NULL) {
-                output.push_back(whole);
-                continue;
-            }
+        const token_id whole = vocab.text_to_base_token(word);
+        if (whole != TOKEN_NULL) {
+            output.push_back(whole);
+            continue;
         }
 
         work_queue = llm_bigram_bpe::queue();
@@ -159,13 +148,7 @@ void llm_tokenizer_bpe_session::add_new_bigram(int left, int right) {
     std::string left_token = std::string(symbols[left].text, symbols[left].n);
     std::string right_token = std::string(symbols[right].text, symbols[right].n);
 
-    int rank_found = -1;
-
-    if (pre.rule == BpeRule::merges) {
-        rank_found = vocab.find_bpe_rank(left_token, right_token);
-    } else {
-        rank_found = vocab.text_to_base_token(left_token + right_token);
-    }
+    const int rank_found = vocab.text_to_base_token(left_token + right_token);
 
     if (rank_found < 0) {
         return;

@@ -130,10 +130,9 @@ inline TinyGguf tiny_vocab() {
     }
     TinyGguf g;
     g.values["tokenizer.ggml.model"] = std::string("gpt2");
-    g.values["tokenizer.ggml.pre"] = std::string("joyai-llm");
+    g.values["tokenizer.ggml.pre"] = std::string("qwen4");
     g.values["tokenizer.ggml.tokens"] = tokens;
     g.values["tokenizer.ggml.token_type"] = types;
-    g.values["tokenizer.ggml.merges"] = std::vector<std::string>{"a b", "ab c", "Ġ t", "h e", "Ġt he"};
     g.values["tokenizer.ggml.bos_token_id"] = std::uint32_t{tiny::bos};
     g.values["tokenizer.ggml.eos_token_id"] = std::uint32_t{tiny::eos};
     return g;

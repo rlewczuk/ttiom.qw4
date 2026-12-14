@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // ttiom::Tokenizer: construction, encode and decode, on a tiny vocabulary
-// (suite host) and on the ISTA shard against HF's ids and text (suite vocab).
+// (suite host) and on Qwen4's tokenizer against tiktoken's ids and text (suite qwen4).
 
 #include <doctest/doctest.h>
 
@@ -23,9 +23,7 @@
 namespace {
 
 using ttiom::TokenId;
-using ttiom::test::tokenizer::cases;
 using ttiom::test::tokenizer::escape;
-using ttiom::test::tokenizer::ista_tokenizer;
 using ttiom::test::tokenizer::tiny_vocab;
 namespace tiny = ttiom::test::tokenizer::tiny;
 
@@ -111,20 +109,21 @@ TEST_SUITE("host") {
 
     TEST_CASE("tokenizer: join_start follows the pre-tokenizer") {
         CHECK(ttiom::test::tokenizer::tiny_qwen4_vocab().tokenizer().join_start("12345") == 4);
-        CHECK(tiny_vocab().tokenizer().join_start("12345") == 3);
+        CHECK(tiny_vocab().tokenizer().join_start("12345") == 4);
     }
 
-    TEST_CASE("tokenizer: only gpt2 with the joyai-llm pre-tokenizer is accepted") {
+    TEST_CASE("tokenizer: only gpt2 with the qwen4 pre-tokenizer is accepted") {
         auto g = tiny_vocab();
         CHECK_NOTHROW(g.tokenizer());
-        g.values["tokenizer.ggml.pre"] = std::string("deepseek-v3");
-        CHECK_THROWS_WITH_AS(
-            g.tokenizer(), doctest::Contains("only gpt2 with joyai-llm or qwen4 is supported"), std::runtime_error);
+        for (const char* bad_pre : {"deepseek-v3", "llama3"}) {
+            CAPTURE(bad_pre);
+            g = tiny_vocab();
+            g.values["tokenizer.ggml.pre"] = std::string(bad_pre);
+            CHECK_THROWS_WITH_AS(
+                g.tokenizer(), doctest::Contains("only gpt2 with qwen4 is supported"), std::runtime_error);
+        }
         g = tiny_vocab();
         g.values["tokenizer.ggml.model"] = std::string("llama");
-        CHECK_THROWS_AS(g.tokenizer(), std::runtime_error);
-        g = tiny_vocab();
-        g.values.erase("tokenizer.ggml.merges");
         CHECK_THROWS_AS(g.tokenizer(), std::runtime_error);
     }
 
@@ -134,14 +133,6 @@ TEST_SUITE("host") {
         types.pop_back();
         g.values["tokenizer.ggml.token_type"] = types;
         CHECK_THROWS_AS(g.tokenizer(), std::runtime_error);
-        for (const char* merge : {"ab", "a  b", "x y", "a b"}) {  // no space, two spaces, not a token, a repeat
-            CAPTURE(merge);
-            g = tiny_vocab();
-            auto merges = std::get<std::vector<std::string>>(g.values["tokenizer.ggml.merges"]);
-            merges.emplace_back(merge);
-            g.values["tokenizer.ggml.merges"] = merges;
-            CHECK_THROWS_AS(g.tokenizer(), std::runtime_error);
-        }
         g = tiny_vocab();
         g.values["tokenizer.ggml.eos_token_id"] = std::uint32_t{tiny::size};
         CHECK_THROWS_AS(g.tokenizer(), std::runtime_error);
@@ -313,175 +304,6 @@ TEST_SUITE("host") {
     }
 }
 
-TEST_SUITE("vocab") {
-    TEST_CASE("load: the IQ2_XS shard's vocabulary") {
-        const auto& [t, seconds] = ista_tokenizer();
-        MESSAGE("construction took " << seconds << " s");
-        if (ttiom::test::tokenizer::timing_enforced()) {
-            CHECK(seconds <= 1.0);
-        }
-        CHECK(t.vocab_size() == 129'280);
-        CHECK(t.bos() == 0);
-        CHECK(t.eos() == 1);
-        std::size_t added = 0;
-        std::size_t found = 0;
-        for (TokenId id = 0; id < static_cast<TokenId>(t.vocab_size()); ++id) {
-            added += t.is_added(id) ? 1 : 0;
-            found += t.find(t.token_text(id)) == id ? 1 : 0;
-        }
-        CHECK(added == 1'283);
-        CHECK(found == t.vocab_size());
-        CHECK(t.token_text(0) == "<｜begin▁of▁sentence｜>");
-
-        using Type = ttiom::Tokenizer::TokenType;
-        std::size_t normal = 0;
-        std::size_t control = 0;
-        std::vector<TokenId> user_defined;
-        for (TokenId id = 0; id < static_cast<TokenId>(t.vocab_size()); ++id) {
-            switch (t.token_type(id)) {
-                case Type::normal: ++normal; break;
-                case Type::control: ++control; break;
-                case Type::user_defined: user_defined.push_back(id); break;
-            }
-        }
-        CHECK(normal == 127'997);
-        CHECK(control == 1'278);
-        CHECK(user_defined == std::vector<TokenId>{128'821, 128'822, 128'825, 128'840, 128'841});
-        for (const TokenId id : {0, 1, 128'803}) {
-            CAPTURE(id);
-            CHECK(t.token_type(id) == Type::control);
-        }
-    }
-
-    TEST_CASE("encode: every case equals HF's ids") {
-        const auto& t = ista_tokenizer().tokenizer;
-        int failed = 0;
-        for (const auto& c : cases().encode) {
-            const auto got = t.encode(c.text);
-            if (got == c.ids) {
-                continue;
-            }
-            std::size_t i = 0;
-            while (i < got.size() && i < c.ids.size() && got[i] == c.ids[i]) {
-                ++i;
-            }
-            FAIL_CHECK(
-                c.name << ": " << got.size() << " ids, HF " << c.ids.size() << "; first difference at " << i << ": "
-                       << (i < got.size() ? std::to_string(got[i]) : "none") << " vs HF "
-                       << (i < c.ids.size() ? std::to_string(c.ids[i]) : "none"));
-            if (++failed == 20) {
-                break;
-            }
-        }
-    }
-
-    // A case whose HF ids hold no added id holds no added token's text (the partition
-    // turns every one into its id), and the encode case pins those ids equal to encode.
-    TEST_CASE("encode_plain: equals encode on every case without an added token's text") {
-        const auto& t = ista_tokenizer().tokenizer;
-        int compared = 0;
-        int failed = 0;
-        for (const auto& c : cases().encode) {
-            if (std::any_of(c.ids.begin(), c.ids.end(), [&](TokenId id) { return t.is_added(id); })) {
-                continue;
-            }
-            ++compared;
-            if (t.encode_plain(c.text) != c.ids) {
-                FAIL_CHECK(c.name);
-                if (++failed == 20) {
-                    break;
-                }
-            }
-        }
-        MESSAGE(compared << " cases compared");
-        CHECK(compared > 0);
-    }
-
-    TEST_CASE("encode_plain: special texts stay plain and decode back") {
-        const auto& t = ista_tokenizer().tokenizer;
-        const std::string text = "x<｜User｜>y</think>z<｜end▁of▁sentence｜>";
-        const auto ids = t.encode_plain(text);
-        for (const TokenId id : ids) {
-            CAPTURE(id);
-            CHECK_FALSE(t.is_added(id));
-        }
-        CHECK(t.decode(ids) == text);
-        CHECK(t.encode(text).size() < ids.size());  // encode does match them
-    }
-
-    TEST_CASE("encode: invalid UTF-8 throws") {
-        const auto& t = ista_tokenizer().tokenizer;
-        for (const auto& bad : invalid_utf8) {
-            CAPTURE(escape(bad));
-            CHECK_THROWS_AS(t.encode(bad), std::invalid_argument);
-        }
-    }
-
-    TEST_CASE("decode: every case and decode-only sequence equals HF's text, streamed too") {
-        const auto& t = ista_tokenizer().tokenizer;
-        int failed = 0;
-        auto check_one = [&](const std::string& name, const std::vector<TokenId>& ids, const std::string& expected) {
-            const auto whole = t.decode(ids);
-            bool ok = false;
-            const auto streamed = stream(t, ids, ok);
-            if (whole == expected && streamed == expected && ok) {
-                return;
-            }
-            FAIL_CHECK(
-                name << ": decode " << (whole == expected ? "matches" : "differs: \"" + escape(whole) + '"')
-                     << ", streamed " << (streamed == expected ? "matches" : "differs") << ", pieces "
-                     << (ok ? "valid" : "invalid or held back too long") << "; HF \"" << escape(expected) << '"');
-            ++failed;
-        };
-        for (const auto& c : cases().encode) {
-            if (failed < 20) {
-                check_one(c.name, c.ids, c.decoded);
-            }
-        }
-        REQUIRE(cases().decode.size() >= 2000);
-        for (const auto& c : cases().decode) {
-            if (failed < 20) {
-                check_one(c.name, c.ids, c.decoded);
-            }
-        }
-    }
-
-    TEST_CASE("decode: an ID outside the vocabulary throws") {
-        const auto& t = ista_tokenizer().tokenizer;
-        ttiom::Tokenizer::Decoder d(t);
-        for (const TokenId bad : {-1, 129'280}) {
-            CAPTURE(bad);
-            CHECK_THROWS_AS(t.decode(std::vector<TokenId>{0, bad}), std::out_of_range);
-            CHECK_THROWS_AS(d.push(bad), std::out_of_range);
-        }
-        CHECK_NOTHROW(d.push(129'279));
-    }
-
-    TEST_CASE("concurrency: 8 threads share one Tokenizer and agree with one thread") {
-        const auto& t = ista_tokenizer().tokenizer;
-        const auto& all = cases().encode;
-        std::vector<std::vector<TokenId>> single;
-        single.reserve(all.size());
-        for (const auto& c : all) {
-            single.push_back(t.encode(c.text));
-        }
-        std::vector<std::size_t> mismatches(8);
-        std::vector<std::thread> threads;
-        threads.reserve(mismatches.size());
-        for (std::size_t k = 0; k < mismatches.size(); ++k) {
-            threads.emplace_back([&, k] {
-                for (std::size_t i = 0; i < all.size(); ++i) {
-                    mismatches[k] += t.encode(all[i].text) == single[i] ? 0 : 1;
-                }
-            });
-        }
-        for (auto& th : threads) {
-            th.join();
-        }
-        CHECK(mismatches == std::vector<std::size_t>(8, 0));
-    }
-}
-
 TEST_SUITE("qwen4") {
     using ttiom::test::tokenizer::qwen4_cases;
     using ttiom::test::tokenizer::qwen4_tokenizer;
@@ -614,5 +436,29 @@ TEST_SUITE("qwen4") {
         CHECK(t.join_start("x 12345") == 6);
         CHECK(t.join_start("Read what it stores.") == 19);
         CHECK(t.join_start("word.\n\n") == 4);
+    }
+
+    TEST_CASE("qwen4: concurrency: 8 threads share one Tokenizer and agree with one thread") {
+        const auto& t = qwen4_tokenizer();
+        const auto& all = qwen4_cases().encode;
+        std::vector<std::vector<TokenId>> single;
+        single.reserve(all.size());
+        for (const auto& c : all) {
+            single.push_back(t.encode(c.text));
+        }
+        std::vector<std::size_t> mismatches(8);
+        std::vector<std::thread> threads;
+        threads.reserve(mismatches.size());
+        for (std::size_t k = 0; k < mismatches.size(); ++k) {
+            threads.emplace_back([&, k] {
+                for (std::size_t i = 0; i < all.size(); ++i) {
+                    mismatches[k] += t.encode(all[i].text) == single[i] ? 0 : 1;
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        CHECK(mismatches == std::vector<std::size_t>(8, 0));
     }
 }

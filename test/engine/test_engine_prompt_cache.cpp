@@ -504,7 +504,7 @@ TEST_SUITE("prompt_cache") {
             pre_token_point(ttiom::protocol::Tokens{some}, some, std::vector<std::int64_t>{0, 1, 2, 3}, codec, 3));
         CHECK_FALSE(pre_token_point(ttiom::protocol::Text{"ab"}, some, {}, codec, 0));
 
-        // Qwen4's codec: a digit is a pre-token, so Q is at the last digit ("12345", JoyAI: "45").
+        // Qwen4's codec: a digit is a pre-token, so Q is at the last digit ("12345").
         const ttiom::engine::TokenizerCodec qwen(ttiom::test::tokenizer::tiny_qwen4_vocab().tokenizer(), false);
         const Parts digits{{Special{"<|im_end|>"}, std::string("x 12345")}};
         const Ids qwen_ids = [&] {
@@ -516,8 +516,6 @@ TEST_SUITE("prompt_cache") {
         REQUIRE(qwen_ids.size() == 8);
         const std::vector<std::int64_t> qwen_pos = boundary_positions(digits, qwen_ids, qwen);
         CHECK(pre_token_point(digits, qwen_ids, qwen_pos, qwen, 2) == 7);
-        const Parts joyai_digits{{Special{"<think>"}, std::string("x 12345")}};
-        CHECK(q_of(joyai_digits, 2) == 6);
     }
 
     TEST_CASE("Parts runs: under joins_strings false each string is encoded alone; boundaries and Q follow") {

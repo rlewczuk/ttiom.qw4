@@ -7,9 +7,8 @@
 // longer sets the case and NFD flags; unicode_cpt_to_byte_map has a fixed size. Removed: every custom splitter,
 // unicode_regex_split, the UTF-16 helpers, NFD/NFC, unicode_tolower,
 // unicode_cpt_is_han, unicode_cpts_from_utf8 and unicode_utf8_to_byte. New:
-// split_joyai and split_qwen4 (in the style of
-// unicode_regex_split_custom_qwen35), their join_start, and
-// unicode_byte_encode. See THIRD_PARTY_NOTICES.md.
+// split_qwen4 (in the style of unicode_regex_split_custom_qwen35),
+// qwen4_join_start, and unicode_byte_encode. See THIRD_PARTY_NOTICES.md.
 
 #include "tokenizer/unicode.h"
 
@@ -201,97 +200,6 @@ void unicode_byte_encode(std::string_view text, std::string& out) {
 
 namespace {
 
-// What the JoyAI patterns ask of a codepoint, with Oniguruma's (HF's) answers.
-enum JoyaiClass : uint8_t {
-    NUMBER = 1 << 0,        // \p{N}
-    CJK = 1 << 1,           // [一-龥぀-ゟ゠-ヿ]
-    LETTER_MARK = 1 << 2,   // [\p{L}\p{M}]
-    LETTER = 1 << 3,        // \p{L}
-    PUNCT_SYMBOL = 1 << 4,  // [\p{P}\p{S}]
-    SPACE = 1 << 5,         // \s
-    CR_LF = 1 << 6,         // [\r\n]
-    ASCII_PUNCT = 1 << 7,   // [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~]
-};
-
-// Where Oniguruma's classes differ from llama.cpp's tables, HF wins: these
-// ranges replace the tables' flags (generated; mostly Unicode 16.0 additions).
-struct ClassOverride {
-    uint32_t first;
-    uint32_t last;
-    uint16_t flags;  // unicode_cpt_flags bits
-};
-constexpr ClassOverride class_overrides[] = {
-#include "tokenizer/unicode-overrides.inc"
-};
-
-uint8_t joyai_class(const unicode_cpt_flags& flags) {
-    uint8_t c = 0;
-    c |= flags.is_number ? NUMBER : 0;
-    c |= flags.is_letter ? LETTER | LETTER_MARK : 0;
-    c |= flags.is_accent_mark ? LETTER_MARK : 0;
-    c |= (flags.is_punctuation || flags.is_symbol) ? PUNCT_SYMBOL : 0;
-    c |= flags.is_whitespace ? SPACE : 0;
-    return c;
-}
-
-std::vector<uint8_t> joyai_class_table() {
-    std::vector<uint8_t> table(MAX_CODEPOINTS);
-    for (uint32_t cpt = 0; cpt < MAX_CODEPOINTS; ++cpt) {
-        table[cpt] = joyai_class(unicode_cpt_flags_from_cpt(cpt));
-    }
-    for (const auto& o : class_overrides) {
-        for (uint32_t cpt = o.first; cpt <= o.last; ++cpt) {
-            table[cpt] = joyai_class(unicode_cpt_flags(o.flags));
-        }
-    }
-    for (uint32_t cpt = 0x4E00; cpt <= 0x9FA5; ++cpt) {
-        table[cpt] |= CJK;
-    }
-    for (uint32_t cpt = 0x3040; cpt <= 0x30FF; ++cpt) {
-        table[cpt] |= CJK;
-    }
-    table['\r'] |= CR_LF;
-    table['\n'] |= CR_LF;
-    for (const char ch : std::string_view("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")) {
-        table[static_cast<uint8_t>(ch)] |= ASCII_PUNCT;
-    }
-    return table;
-}
-
-bool is_ascii_letter(uint32_t cpt) { return (cpt | 0x20) >= 'a' && (cpt | 0x20) <= 'z'; }
-
-// One Isolated Split: each piece of `pieces` (codepoint lengths) is cut at the
-// matches of `match(pos, end)`, which returns the end of the match starting at
-// pos or pos when none does. Matches and the gaps between them stay whole.
-template <class Match>
-std::vector<size_t> split_isolated(const std::vector<size_t>& pieces, Match match) {
-    std::vector<size_t> out;
-    out.reserve(pieces.size());
-    size_t start = 0;
-    for (const size_t length : pieces) {
-        const size_t end = start + length;
-        size_t gap = start;
-        size_t pos = start;
-        while (pos < end) {
-            const size_t match_end = match(pos, end);
-            if (match_end == pos) {
-                ++pos;
-                continue;
-            }
-            if (gap < pos) {
-                out.push_back(pos - gap);
-            }
-            out.push_back(match_end - pos);
-            pos = gap = match_end;
-        }
-        if (gap < end) {
-            out.push_back(end - gap);
-        }
-        start = end;
-    }
-    return out;
-}
-
 // The join bound of `text` cut into `pieces` (byte lengths): the start of the last piece, or of the first of the
 // whitespace-only pieces that end the text. Only a match that reads to the text's end can change when text is
 // appended: the last piece, and every piece of a trailing whitespace run (\s*[\r\n]+ backtracks over it,
@@ -336,6 +244,12 @@ enum Qwen4Class : uint8_t {
     Q_CR_LF = 1 << 4,   // [\r\n]
 };
 
+struct ClassOverride {
+    uint32_t first;
+    uint32_t last;
+    uint16_t flags;  // unicode_cpt_flags bits
+};
+
 struct Fold {
     char letter;
     uint32_t cpt;
@@ -374,118 +288,6 @@ const Qwen4Tables& qwen4_tables() {
 }
 
 }  // namespace
-
-std::vector<size_t> split_joyai(std::string_view text) {
-    static const std::vector<uint8_t> classes = joyai_class_table();
-
-    std::vector<uint32_t> cpts;
-    std::vector<size_t> starts;  // byte offset of each codepoint, then text.size()
-    decode_cpts(text, cpts, starts);
-    if (cpts.empty()) {
-        return {};
-    }
-
-    // The class of codepoint i of the piece ending at end; none past the end, as
-    // each Split sees only its piece.
-    auto cls = [&](size_t i, size_t end) -> uint8_t { return i < end ? classes[cpts[i]] : 0; };
-
-    // \p{N}{1,3}
-    auto pieces = split_isolated({cpts.size()}, [&](size_t pos, size_t end) {
-        size_t i = pos;
-        while (i < end && i - pos < 3 && (cls(i, end) & NUMBER)) {
-            ++i;
-        }
-        return i;
-    });
-
-    // [一-龥぀-ゟ゠-ヿ]+
-    pieces = split_isolated(pieces, [&](size_t pos, size_t end) {
-        size_t i = pos;
-        while (cls(i, end) & CJK) {
-            ++i;
-        }
-        return i;
-    });
-
-    pieces = split_isolated(pieces, [&](size_t pos, size_t end) {
-        auto c = [&](size_t i) { return cls(i, end); };
-        const uint8_t first = c(pos);
-
-        // [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
-        if ((first & ASCII_PUNCT) && pos + 1 < end && is_ascii_letter(cpts[pos + 1])) {
-            size_t i = pos + 1;
-            while (i < end && is_ascii_letter(cpts[i])) {
-                ++i;
-            }
-            return i;
-        }
-
-        // [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+: a mark as the optional first
-        // codepoint ends at the same place as one taken by the run.
-        if ((c(pos + 1) & LETTER_MARK) && !(first & (CR_LF | LETTER | PUNCT_SYMBOL))) {
-            size_t i = pos + 1;
-            while (c(i) & LETTER_MARK) {
-                ++i;
-            }
-            return i;
-        }
-        if (first & LETTER_MARK) {
-            size_t i = pos;
-            while (c(i) & LETTER_MARK) {
-                ++i;
-            }
-            return i;
-        }
-
-        //  ?[\p{P}\p{S}]+[\r\n]*
-        size_t i = pos + ((cpts[pos] == ' ' && (c(pos + 1) & PUNCT_SYMBOL)) ? 1 : 0);
-        if (c(i) & PUNCT_SYMBOL) {
-            while (c(i) & PUNCT_SYMBOL) {
-                ++i;
-            }
-            while (c(i) & CR_LF) {
-                ++i;
-            }
-            return i;
-        }
-
-        if (!(first & SPACE)) {
-            return pos;
-        }
-        size_t run_end = pos;
-        size_t last_cr_lf_end = 0;
-        while (c(run_end) & SPACE) {
-            if (c(run_end) & CR_LF) {
-                last_cr_lf_end = run_end + 1;
-            }
-            ++run_end;
-        }
-        // \s*[\r\n]+: \s* backtracks to the last \r or \n of the run.
-        if (last_cr_lf_end > 0) {
-            return last_cr_lf_end;
-        }
-        // \s+(?!\S): the whole run at the piece end, else all but its last
-        // codepoint; \s+ takes a single space before a non-space.
-        if (run_end == end || run_end - pos == 1) {
-            return run_end;
-        }
-        return run_end - 1;
-    });
-
-    std::vector<size_t> bytes;
-    bytes.reserve(pieces.size());
-    size_t start = 0;
-    for (const size_t length : pieces) {
-        bytes.push_back(starts[start + length] - starts[start]);
-        start += length;
-    }
-    return bytes;
-}
-
-size_t joyai_join_start(std::string_view text) {
-    static const std::vector<uint8_t> classes = joyai_class_table();
-    return join_start_of(text, split_joyai(text), [&](uint32_t cpt) { return (classes[cpt] & SPACE) != 0; });
-}
 
 std::vector<size_t> split_qwen4(std::string_view text) {
     const Qwen4Tables& tables = qwen4_tables();

@@ -149,9 +149,10 @@ TEST_CASE("Qwen: a codec without an end text is a runtime_error naming it") {
 }
 
 TEST_CASE("Qwen: codec_of refuses a header whose pre-tokenizer is not qwen4") {
-    const std::string what =
-        runtime_error_of([] { (void)qwen4::codec_of(ttiom::test::tokenizer::tiny_vocab().read()); });
-    CHECK(what.find("joyai-llm") != std::string::npos);
+    auto g = ttiom::test::tokenizer::tiny_qwen4_vocab();
+    g.values["tokenizer.ggml.pre"] = std::string("llama3");
+    const std::string what = runtime_error_of([&] { (void)qwen4::codec_of(g.read()); });
+    CHECK(what.find("llama3") != std::string::npos);
     CHECK(what.find("qwen4") != std::string::npos);
 }
 

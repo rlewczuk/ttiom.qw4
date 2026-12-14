@@ -6,9 +6,9 @@
 // the flags constructor sets each field on every host (its big-endian branch);
 // NFD/NFC, the case maps, unicode_cpt_is_han, unicode_cpts_from_utf8 and
 // unicode_utf8_to_byte removed (the flags is_lowercase, is_uppercase and is_nfd
-// are never set); unicode_regex_split removed; the splitters split_joyai and
-// split_qwen4 (returning byte lengths), their join_start and
-// unicode_byte_encode added. See THIRD_PARTY_NOTICES.md.
+// are never set); unicode_regex_split removed; the splitter split_qwen4
+// (returning byte lengths), qwen4_join_start, and unicode_byte_encode added.
+// See THIRD_PARTY_NOTICES.md.
 
 #pragma once
 
@@ -106,19 +106,6 @@ uint8_t unicode_cpt_to_byte(uint32_t cpt);  // throws std::out_of_range for a no
 // GPT-2's byte-to-unicode mapping of every byte of `text`, appended to `out`.
 void unicode_byte_encode(std::string_view text, std::string& out);
 
-// JoyAI's (DeepSeek-V4.1's) pre-tokenizer, HF's three Isolated Splits
-//   \p{N}{1,3}
-//   [一-龥぀-ゟ゠-ヿ]+
-//   [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+|
-//       ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-// applied in order, each within the pieces of the one before, with the classes
-// as Oniguruma means them. Returns the UTF-8 byte lengths of the pieces.
-std::vector<size_t> split_joyai(std::string_view text);
-
-// Tokenizer::join_start under joyai-llm: the byte offset of split_joyai's last
-// piece, or of the first of the whitespace-only pieces that end the text.
-size_t joyai_join_start(std::string_view text);
-
 // Qwen4's pre-tokenizer, tiktoken's pattern
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|
 //       ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
@@ -128,7 +115,8 @@ size_t joyai_join_start(std::string_view text);
 // invalid UTF-8.
 std::vector<size_t> split_qwen4(std::string_view text);
 
-// Tokenizer::join_start under qwen4: joyai_join_start's rule over split_qwen4.
+// Tokenizer::join_start under qwen4: the byte offset of split_qwen4's last
+// piece, or of the first of the whitespace-only pieces that end the text.
 size_t qwen4_join_start(std::string_view text);
 
 }  // namespace ttiom::tokenizer_detail

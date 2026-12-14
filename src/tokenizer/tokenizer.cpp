@@ -65,14 +65,11 @@ Tokenizer::Tokenizer(const gguf::Reader& shard) {
             "model '" + model + "' with pre '" + pre + "'; only gpt2 with " + tokenizer_detail::pre_tokenizer_names() +
                 " is supported");
     }
-    const bool by_merges = pre_tokenizer->rule == tokenizer_detail::BpeRule::merges;
     auto impl = std::make_unique<Impl>();
     impl->pre = pre_tokenizer;
     Vocab& vocab = impl->vocab;
     vocab.id_to_text = shard.get_array<std::string>("tokenizer.ggml.tokens");
     const auto types = shard.get_array<std::int32_t>("tokenizer.ggml.token_type");
-    // Under BpeRule::token_ids the rank is the token id: merges are neither needed nor read.
-    const auto merges = by_merges ? shard.get_array<std::string>("tokenizer.ggml.merges") : std::vector<std::string>{};
     const std::size_t n = vocab.id_to_text.size();
     if (types.size() != n) {
         throw bad_vocab(shard, std::to_string(types.size()) + " token types for " + std::to_string(n) + " tokens");
@@ -102,27 +99,10 @@ Tokenizer::Tokenizer(const gguf::Reader& shard) {
         return vocab.id_to_text[a].size() > vocab.id_to_text[b].size();
     });
 
-    // Every byte and every merge result must be a token, so BPE never meets an unknown symbol.
+    // Every byte must be a token, so BPE never meets an unknown symbol.
     for (int b = 0; b < 256; ++b) {
         if (vocab.text_to_token(tokenizer_detail::unicode_byte_to_utf8(static_cast<std::uint8_t>(b))) < 0) {
             throw bad_vocab(shard, "byte " + std::to_string(b) + " has no token");
-        }
-    }
-    vocab.bpe_ranks.reserve(merges.size());
-    std::string merged;
-    for (std::size_t rank = 0; rank < merges.size(); ++rank) {
-        const std::string& merge = merges[rank];
-        const auto space = merge.find(' ');
-        if (space == std::string::npos || space == 0 || space + 1 == merge.size() ||
-            merge.find(' ', space + 1) != std::string::npos) {
-            throw bad_vocab(shard, "merge " + std::to_string(rank) + " is not two tokens separated by a space");
-        }
-        merged.assign(merge, 0, space).append(merge, space + 1);
-        if (vocab.text_to_token(merged) < 0) {
-            throw bad_vocab(shard, "merge " + std::to_string(rank) + " makes a string that is not a token");
-        }
-        if (!vocab.bpe_ranks.emplace(merge, static_cast<int>(rank)).second) {
-            throw bad_vocab(shard, "merge " + std::to_string(rank) + " repeats an earlier merge");
         }
     }
 
