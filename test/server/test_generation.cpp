@@ -524,8 +524,8 @@ TEST_SUITE("generation") {
                  Row{"medium", true, "high", 65536},
                  Row{"high", true, "xhigh", 65536},
                  Row{"xhigh", true, "xhigh", 65536},
-                 Row{"max", true, "xhigh", 131072},
-                 Row{"ultra", true, "xhigh", 131072},
+                 Row{"max", true, "xhigh", 1048576},
+                 Row{"ultra", true, "xhigh", 1048576},
              }) {
             CAPTURE(row.name);
             gen::Request r = req();
@@ -551,7 +551,7 @@ TEST_SUITE("generation") {
         CHECK(effort_line(u.ok(r)) == "xhigh");
         r.effort = gen::Effort::max;
         CHECK(effort_line(u.ok(r)) == "xhigh");
-        CHECK(u.ok(r).generate.max_tokens == 131072);
+        CHECK(u.ok(r).generate.max_tokens == 1048576);
         r.thinking = false;
         CHECK(!u.ok(r).thinking);
         CHECK(effort_line(u.ok(r)) == "off");

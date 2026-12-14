@@ -342,7 +342,7 @@ The p150a has 8 DRAM banks of 4,278,190,080 B (34,225,520,640 B raw). After open
 
 ### 4.2 Budget
 
-Qwen4's measured and derived device memory budget is given in § 11.2; § 4.1's total and § 4.3's allocation rules are the baseline.
+Qwen4's measured device memory budget is given in § 11.2; § 4.1's total and § 4.3's allocation rules are the baseline.
 
 ### 4.3 Allocation order, owners, and "no allocation inside a step"
 
@@ -1408,39 +1408,36 @@ The custom ops, each an Issue of its own: `OP-GDN-STEP` (on `fused_recurrent_gat
 
 ### 11.2 Device memory budget
 
-*Measured* by `QWEN-STACK/ASSEMBLY`'s run 1′ (2026-12-11, `ttiom-eval speed --cap-gib 128`: one Session, `context_length` 131,072, chunk 2,048, MXFP4, BFP8_b KV; the `diag` lines of `LayerStack::memory()`, which sum to § 4.2's allocatable DRAM).
+*Measured* by `QWEN-RUNS/LONG-CONTEXT` (2026-12-14 on `ttb1`: one Session, chunk 2,048, MXFP4, BFP8_b KV in F1–F4 / P1–P4 and bf16 KV in M1–M4; the `diag` lines of `LayerStack::memory()`, which sum to § 4.2's allocatable DRAM). Baseline at `context_length` 131,072 (BFP8_b KV):
 
 | Item | Bytes | Notes |
 |---|---|---|
 | **Allocatable DRAM after open** | **34,178,731,008** | § 4.2 |
-| Dense weights (`weights`) | 3,661,365,248 | 2-D weights BFP8_b, the rest bf16 or fp32 as § 11.3, tile and page padding included; the embedding stays on the CPU. Since `QWEN-PERF/FIXES/DENSE-DS-CONFIGS` 3,837,493,248 (measured): the DRAM-sharded table's padding adds 176,128,000 B (GR `down_inject` 384 → 512 columns, 167,772,160 B over its 80 weights; `index_qk_proj` 640 → 1,024, 8,355,840 B over 10), out of the spare below |
-| KV (`kv`) | 1,544,992,768 | the Session's 1,536,801,792 (11,220 B × C of QSA K, V and pooled keys + the 66,173,952 B point state, § 11.1) and 8,190,976 shared |
-| Activations and scratch, both shapes (`activations`) | 1,495,453,184 | RoPE tables (256 B × C) and step tables included |
+| Dense weights (`weights`) | 3,837,493,248 | 2-D weights BFP8_b, the rest bf16 or fp32 as § 11.3, tile, page and DRAM-sharded table padding included (`down_inject` 384 → 512, `index_qk_proj` 640 → 1,024); the embedding stays on the CPU |
+| KV (`kv`) | 1,545,009,152 | the Session's 1,536,801,792 (11,220 B × C of QSA K, V and pooled keys + the 66,173,952 B point state, § 11.1) and 8,207,360 shared |
+| Activations and scratch, both shapes (`activations`) | 1,621,528,064 | RoPE hi/lo cos/sin tables (512 B × C), step tables, persistent fp32 logits, and chunk L1 readback scores copy included |
 | Engram hook (`hook engram`) | 8,519,680 | |
-| MoE hook (`hook moe`) | 17,399,328,768 | the Expert Cache, `cache_slots` 10,240 × 1,671,168 B = 17,112,760,320 (every Routed Expert Hot), and the hook's other buffers, 286,568,448 |
+| MoE hook (`hook moe`) | 17,512,747,008 | the Expert Cache, `cache_slots` 10,240 × 1,671,168 B = 17,112,760,320 (every Routed Expert Hot), and the hook's other buffers (including `yall` combine buffer), 399,986,688 |
 | Trace region (`trace_region`) | 167,772,160 | 160 MiB (§ 6.3) |
-| Free (`free_dram`) | 9,901,299,200 | the reserve's 629,145,600 (`cache.reserve_mib` 600; a chunk's transients peak at 128 MiB, `qwen4_trace_long`) and 9,272,153,600 spare: the Expert Cache is capped at the 10,240 experts |
+| Free (`free_dram`) | 9,485,661,696 | the reserve's 629,145,600 (`cache.reserve_mib` 600; a chunk's transients peak at 128 MiB, `qwen4_trace_long`) and 8,856,516,096 spare: the Expert Cache is capped at the 10,240 experts |
 
-One Routed Expert's Device Variant: MXFP4 1,671,168 B (1,536 pages of 1,088 B), 17.11 GB for all 10,240; BFP8_b 3,342,336 B, 34.23 GB for all. Other contexts are *derived* from the measured items (`QWEN-RUNS/LONG-CONTEXT` measures them): KV = 11,220 B (BFP8_b) or 21,120 B (bf16) × C + 66,173,952; the Expert Cache's room = 17,112,760,320 + the free DRAM − the reserve, the free DRAM falling by (that KV per position + 256 B of RoPE tables) per position above the measured row. "Held" is that room ÷ the Device Variant, capped at 10,240 (slot granularity per layer, § 5.1, ignored).
+One Routed Expert's Device Variant: MXFP4 1,671,168 B (1,536 pages of 1,088 B), 17.11 GB for all 10,240; BFP8_b 3,342,336 B, 34.23 GB for all. Every row below is *measured* (`QWEN-RUNS/LONG-CONTEXT`: BFP8_b from F1–F4 / P1–P4, bf16 from M1–M4; MXFP4 `cache_slots` from `ready`, KV = `dense memory: kv`, Expert Cache bytes = `cache_slots` × 1,671,168 B, spare = `free_dram` − 629,145,600 B reserve; BFP8_b expert counts are `⌊Expert Cache room / 3,342,336⌋`):
 
-| `context_length` C | KV form | KV | Expert Cache room | MXFP4 experts held | BFP8_b experts held |
+| `context_length` C | KV form | KV (measured) | Expert Cache (measured) | MXFP4 experts held (measured) | BFP8_b experts held |
 |---|---|---|---|---|---|
-| 131,072 (128k) | BFP8_b | 1.54 GB (measured) | 26.38 GB | all 10,240 (9.27 GB spare; measured) | 7,894 (77%) |
-| | bf16 | 2.83 GB | 25.09 GB | all (7.97 GB spare) | 7,505 (73%) |
-| 262,144 (256k) | BFP8_b | 3.01 GB | 24.88 GB | all (7.77 GB spare) | 7,444 (72%) |
-| | bf16 | 5.60 GB | 22.29 GB | all (5.17 GB spare) | 6,667 (65%) |
-| 524,288 (512k) | BFP8_b | 5.95 GB | 21.87 GB | all (4.76 GB spare) | 6,544 (63%) |
-| | bf16 | 11.14 GB | 16.68 GB | 9,982 (97%) | 4,991 (48%) |
-| 1,048,576 (1M) | BFP8_b | 11.83 GB | 15.86 GB | 9,487 (92%) | 4,743 (46%) |
-| | bf16 | 22.21 GB | 5.47 GB | 3,275 (31%) | 1,637 (15%) |
+| 131,072 (128k) | BFP8_b | 1.55 GB (1,545,009,152 B) | 17.11 GB (+8.86 GB spare) | all 10,240 (100%) | 7,770 (76%) |
+| | bf16 | 2.84 GB (2,842,698,752 B) | 17.11 GB (+7.56 GB spare) | all 10,240 (100%) | 7,381 (72%) |
+| 262,144 (256k) | BFP8_b | 3.02 GB (3,015,636,992 B) | 17.11 GB (+7.32 GB spare) | all 10,240 (100%) | 7,310 (71%) |
+| | bf16 | 5.61 GB (5,610,939,392 B) | 17.11 GB (+4.72 GB spare) | all 10,240 (100%) | 6,533 (64%) |
+| 524,288 (512k) | BFP8_b | 5.96 GB (5,956,892,672 B) | 17.11 GB (+4.24 GB spare) | all 10,240 (100%) | 6,389 (62%) |
+| | bf16 | 11.15 GB (11,147,420,672 B) | 16.24 GB (0 spare) | 9,718 (95%, 522 Cold) | 4,859 (47%) |
+| 1,048,576 (1M) | BFP8_b | 11.84 GB (11,839,404,032 B) | 15.28 GB (0 spare) | 9,144 (89%, 1,096 Cold) | 4,572 (45%) |
+| | bf16 | 22.22 GB (22,220,383,232 B) | 4.96 GB (0 spare) | 2,965 (29%, 7,275 Cold) | 1,482 (14%) |
 
-- At MXFP4 with BFP8_b KV every Routed Expert is Hot up to 512k; the Placement Policy places all of them and the Cold Expert pool idles. At 1M the derived room is 1.25 GB short of all 10,240 (≈ 1.44 GB since the DRAM-sharded padding above: the measured free DRAM fell 185,597,952 B): `QWEN-RUNS/LONG-CONTEXT` measures it.
+- At MXFP4 with BFP8_b KV every Routed Expert is Hot up to 512k (and up to 256k with bf16 KV); the Placement Policy places all 10,240 on the device and the Cold Expert pool idles.
+- **1M margin (measured at F4 / P4, MXFP4, BFP8_b KV, 1 Session):** `9,144 × 1,671,168 − 10,240 × 1,671,168 = −1,831,600,128 B` (**−1.83 GB / −1,746.7 MiB**; **1,096 Routed Experts / 10.7 % Cold**). All 1,096 Cold experts stay in the Host Cache (0 Offline picks in F4; 96.11 % Hot picks, 3.89 % Host picks across the 1M fill run).
 - In the 8-bit run, at 1M, and at 512k with bf16 KV, experts are Cold or Offline, through the three expert tiers (§ 10.1).
-- Each further Session costs 66.2 MB + 11,220 B × C (BFP8_b KV); `sessions` 4 at 256k take 12.0 GB.
-- Not in the measured rows: the 32-row shape's merged constants of `QWEN-PERF/FIXES/NARROW-OPS` (rows 9 and 27; gdn a ‖ b 30 × 1,179,648 B, router ‖ SE gate 40 × 1,179,648 B: 82.6 MB), taken from the spare.
-- Not in the measured rows: the head's persistent fp32 TILE logits of `QWEN-PERF/FIXES/HEAD-ROW-READ` (§ 11.1 row 34), 31,784,960 B in each program, and its 32 row tables, while the chunk program's `logits_rm` (31,784,960 B) is gone: `activations` 1,587,613,184 → 1,619,430,912 B (+31,817,728, measured A-B by `ttiom-eval speed`), taken from the spare. H's capture transients (the padded logits and the untilize's output, 2 × 31.8 MB a shape) are gone with it.
-- Not in the measured rows: the chunk shape's scores copy of the L1 readback (§ 3.2 step 2, `QWEN-PERF/FIXES/ROUTE-OVERLAP`), `[2,048, 256]` fp32: `activations` 1,619,430,912 → 1,621,528,064 B (+2,097,152, measured A-B by `ttiom-eval speed`), `cache_slots` 10,240 in both.
-- The current code's `hook moe` is 112,140,288 B larger than run 1′ measured (the combine buffer `yall` +134,217,728, the one-target prefill table −22,077,440; measured A-B in `PREFILL-MOE-COMBINE`), and `free_dram` is as much smaller; the rows above are run 1′'s and still sum to allocatable DRAM.
+- Each further Session costs 66.2 MB + 11,220 B × C (BFP8_b KV) or 21,120 B × C (bf16 KV); `sessions` 4 at 256k take 12.0 GB.
 
 ### 11.3 Precision
 

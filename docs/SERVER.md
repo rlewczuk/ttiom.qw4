@@ -93,7 +93,7 @@ Every key, from `--print-config`. Seconds are numbers (fractions allowed). A lis
 | `constraints.tool_calls` | bool, true | the tool-call constraint: with tools declared, the calls block (`<tool_call>` blocks) is constrained to them (§ Generation). False: forced calls in chat mode with the calls opening; `tool_choice` `none` is unenforced |
 | `defaults.effort` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`; `high` | the effort of a thinking-mode Request that names none (§ Generation) |
 | `defaults.max_tokens.chat` | int ≥ 1, 8192 | `max_tokens` of a chat-mode Request that gives none |
-| `defaults.max_tokens.max` | int ≥ 1, 131072 | the same, thinking mode at effort `max` or `ultra` |
+| `defaults.max_tokens.max` | int ≥ 1, 1048576 | the same, thinking mode at effort `max` or `ultra` (the largest `max_context`; the engine clamps to L − n) |
 | `defaults.max_tokens.thinking` | int ≥ 1, 65536 | the same, thinking mode at the other efforts |
 | `defaults.temperature` | number 0–2, unset: the format's chat default (0.7) | `temperature` when the client gives none (in thinking mode with `sampling.thinking_overrides`, `sampling.thinking.temperature` instead) |
 | `defaults.presence_penalty.chat` | number −2–2, unset: the format's chat default (1.5) | `presence_penalty` of a chat-mode Request that gives none |

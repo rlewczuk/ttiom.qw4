@@ -183,6 +183,7 @@ class _Request:
         self.id = id_
         self.queue = queue.Queue()
         self.abandoned = False  # its caller gave up; the engine still holds it until its final
+        self.seen_event = False  # True once any stdout event with this id has arrived
 
 
 class Engine:
@@ -273,6 +274,7 @@ class Engine:
                 self._log.write(line if line.endswith("\n") else line + "\n")
                 self._log.flush()
             event = self._parse(line)
+            failed_request = None
             with self._cond:
                 self.events.append(event)
                 self._stderr.append(event)
@@ -285,7 +287,23 @@ class Engine:
                     self.cache_loaded_event = event
                 elif kind == "host_cache_loaded":
                     self.host_cache_loaded_event = event
+                elif kind == "error" and event.get("id") is None and event.get("code") == "line_too_long":
+                    # The engine reads stdin lines in order and emits no id when a line is truncated; fail the
+                    # oldest request that has received no stdout event yet instead of leaving its caller waiting.
+                    for req in self._requests.values():
+                        if not req.seen_event:
+                            failed_request = req
+                            del self._requests[req.id]
+                            break
                 self._cond.notify_all()
+            if failed_request is not None and not failed_request.abandoned:
+                final = {
+                    "type": "final",
+                    "id": failed_request.id,
+                    "finish_reason": "error",
+                    "error": {"code": event["code"], "message": event.get("message", "")},
+                }
+                failed_request.queue.put((time.monotonic(), final))
         if self._log is not None:
             self._log.close()
 
@@ -295,8 +313,10 @@ class Engine:
             event = self._parse(line)
             with self._cond:
                 request = self._requests.get(event.get("id")) if isinstance(event.get("id"), str) else None
-                if request is not None and event.get("type") == "final":
-                    del self._requests[request.id]
+                if request is not None:
+                    request.seen_event = True
+                    if event.get("type") == "final":
+                        del self._requests[request.id]
                 if request is None or request.abandoned:
                     self.events.append(event)
                     continue
@@ -373,9 +393,13 @@ class Engine:
             if self._requests.get(request.id) is request:
                 del self._requests[request.id]
 
+    @staticmethod
+    def _encode(message: dict) -> str:
+        return json.dumps(message, separators=(",", ":")) + "\n"
+
     def _write(self, message: dict) -> None:
         with self._write_lock:
-            self._proc.stdin.write(json.dumps(message) + "\n")
+            self._proc.stdin.write(self._encode(message))
             self._proc.stdin.flush()
 
     def _send(self, request: _Request, message: dict) -> None:

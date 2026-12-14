@@ -15,19 +15,24 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/host_buffer.hpp>
+#include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
 #include <ttnn/tensor/host_buffer/functions.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
+#include "alloc_check.hpp"
 #include "device_fixture.hpp"
 #include "model/dense/args.hpp"
+#include "model/dense/qsa.hpp"
 #include "model/dense/qsa_state.hpp"
 #include "model/dense/qsa_tables.hpp"
 #include "qsa_state_io.hpp"
@@ -389,5 +394,320 @@ TEST_SUITE("device") {
         }
         CHECK_THROWS_AS((void)t::tile_row_bytes(ttnn::DataType::BFLOAT16, 32), std::invalid_argument);
         CHECK_THROWS_AS((void)t::tile_row_bytes(ttnn::DataType::FLOAT32, 0), std::invalid_argument);
+    }
+}
+
+TEST_SUITE("indexer_long") {
+    // 007-QWEN4-35B/QWEN-RUNS/LONG-CONTEXT: Qwen's indexer_score_dsa + topk_large_indices at 1M context
+    // (N 1, S 1,048,576, T = S/4 + 32 = 262,176 pooled keys), decode rows at positions 1,048,544..1,048,575
+    // and one prefill block at B = qsa_score_rows(2048, T), against a host fp32 reference; checks peak device
+    // transient <= cache.reserve_mib (600 MiB).
+    TEST_CASE("indexer_score_dsa and topk_large_indices at T=262,176 (1M context)") {
+        constexpr std::int64_t kS = 1'048'576;
+        constexpr std::uint32_t kKeyPad = 32;
+        constexpr std::uint32_t kT = static_cast<std::uint32_t>(kS / 4) + kKeyPad;  // 262,176
+        constexpr std::uint32_t kIxHeads = 4, kIxDim = 128, kTop = 512;
+        constexpr std::uint32_t kDecodeR = 32;
+        const std::uint32_t kPrefillB = q::qsa_score_rows(2048, kT);
+        REQUIRE(kPrefillB == 64);
+
+        // Synthetic pooled keys [1, 1, T, 128] bf16: small random background + 520 planted columns across
+        // < 2^16, around 2^17, and near 262,143 (including 262,136..262,143 for window-boundary masking).
+        std::vector<bfloat16> k_bf(std::size_t{kT} * kIxDim);
+        std::mt19937 rng(0x51A1'0001U);
+        std::uniform_real_distribution<float> bg(-0.02F, 0.02F);
+        for (bfloat16& v : k_bf) {
+            v = bfloat16(bg(rng));
+        }
+
+        std::vector<std::uint32_t> planted;
+        planted.reserve(520);
+        // 170 columns < 2^16
+        for (std::uint32_t j = 0; j < 170; ++j) {
+            planted.push_back(17U + (j * 380U));  // 17 .. 64,237
+        }
+        // 170 columns around 2^17 (131,072)
+        for (std::uint32_t j = 0; j < 170; ++j) {
+            planted.push_back(131'000U + j);  // 131,000 .. 131,169
+        }
+        // 172 columns in [261,964 .. 262,135] (visible to all 32 decode rows)
+        for (std::uint32_t j = 0; j < 172; ++j) {
+            planted.push_back(261'964U + j);
+        }
+        // 8 high-priority columns in [262,136 .. 262,143] (progressively enter decode rows' windows)
+        for (std::uint32_t j = 0; j < 8; ++j) {
+            planted.push_back(262'136U + j);
+        }
+        REQUIRE(planted.size() == 520);
+
+        // Set planted key amplitudes in dims 0..31 so scores are well separated and unique under bf16 rounding:
+        // lowest 8 of the first 512 have amplitudes spaced by 0.25 (scores ~2.0..5.5), next 504 have 0.70..3.22,
+        // and the 8 tail columns [262,136..262,143] have 5.0..6.4 (dominate whenever inside the row's window).
+        for (std::size_t j = 0; j < planted.size(); ++j) {
+            float amp = 0.0F;
+            if (j < 8) {
+                amp = 0.20F + (0.06F * static_cast<float>(j));
+            } else if (j < 512) {
+                amp = 0.80F + (0.005F * static_cast<float>(j - 8));
+            } else {
+                amp = 5.0F + (0.2F * static_cast<float>(j - 512));
+            }
+            const std::size_t base = std::size_t{planted[j]} * kIxDim;
+            for (std::uint32_t d = 0; d < 32; ++d) {
+                k_bf[base + d] = bfloat16(amp);
+            }
+        }
+
+        const ttnn::Tensor keys = ttnn::Tensor::from_vector(
+            k_bf, spec(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::Shape({1, 1, kT, kIxDim})), &device());
+
+        const auto make_q = [&](std::uint32_t R) {
+            std::vector<bfloat16> q_bf(std::size_t{kIxHeads} * R * kIxDim);
+            for (std::uint32_t h = 0; h < kIxHeads; ++h) {
+                for (std::uint32_t r = 0; r < R; ++r) {
+                    const float scale = 0.9F + (0.005F * static_cast<float>(r % 32)) + (0.02F * static_cast<float>(h));
+                    const std::size_t base = ((std::size_t{h} * R) + r) * kIxDim;
+                    for (std::uint32_t d = 0; d < 32; ++d) {
+                        q_bf[base + d] = bfloat16(scale);
+                    }
+                    for (std::uint32_t d = 32; d < kIxDim; ++d) {
+                        q_bf[base + d] = bfloat16(0.01F * static_cast<float>(static_cast<int>((d + h + r) % 5U) - 2));
+                    }
+                }
+            }
+            return q_bf;
+        };
+
+        const bfloat16 w_bf(1.0F / std::sqrt(static_cast<float>(kIxDim)));
+        const float w_f = static_cast<float>(w_bf);
+
+        const ttnn::WormholeComputeKernelConfig score_cfg{
+            .math_fidelity = tt::tt_metal::MathFidelity::HiFi2,
+            .math_approx_mode = false,
+            .fp32_dest_acc_en = false,
+            .packer_l1_acc = false,
+            .dst_full_sync_en = false};
+
+        // ---- 1. Decode shape: R = 32 at positions 1,048,544 .. 1,048,575
+        std::vector<std::int32_t> tokens(kDecodeR, 7), sessions(kDecodeR, 0);
+        std::vector<std::int64_t> positions(kDecodeR);
+        std::vector<ttiom::dense::Mode> modes(kDecodeR, ttiom::dense::Mode::Decode);
+        for (std::uint32_t r = 0; r < kDecodeR; ++r) {
+            positions[r] = kS - kDecodeR + r;
+        }
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = tokens,
+            .start_pos = positions[0],
+            .logits = ttiom::dense::Logits::None,
+            .sessions = sessions,
+            .positions = positions,
+            .modes = modes};
+        const q::QsaTables tbl = q::qsa_tables(step, static_cast<int>(kDecodeR), 1, kS);
+        REQUIRE(tbl.kv_start == 0);
+        REQUIRE(tbl.kv_len == static_cast<std::uint32_t>(kS / 4));
+
+        const std::vector<bfloat16> q_dec_bf = make_q(kDecodeR);
+        const ttnn::Tensor q_dec = ttnn::Tensor::from_vector(
+            q_dec_bf,
+            spec(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::Shape({1, kIxHeads, kDecodeR, kIxDim})),
+            &device());
+        const ttnn::Tensor w_dec = ttnn::Tensor::from_vector(
+            std::vector<bfloat16>(std::size_t{kDecodeR} * kIxHeads, w_bf),
+            spec(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::Shape({1, 1, kDecodeR, kIxHeads})),
+            &device());
+        const ttnn::Tensor kv_len_t = ttnn::Tensor::from_vector(
+            std::vector<std::uint32_t>{tbl.kv_len},
+            spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1})),
+            &device());
+        const ttnn::Tensor kv_start_t = ttnn::Tensor::from_vector(
+            std::vector<std::uint32_t>{tbl.kv_start},
+            spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1})),
+            &device());
+        const ttnn::Tensor row_kv_len_dec = ttnn::Tensor::from_vector(
+            tbl.row_kv_len, spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kDecodeR})), &device());
+        const ttnn::Tensor win_dec = ttnn::Tensor::from_vector(
+            tbl.windows, spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kDecodeR, 2})), &device());
+
+        const ttnn::Tensor scores_dec = ttnn::experimental::indexer_score_dsa(
+            q_dec,
+            keys,
+            w_dec,
+            kT - kKeyPad,
+            1,
+            {},
+            score_cfg,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            false,
+            kv_len_t,
+            row_kv_len_dec,
+            kv_start_t);
+        const std::vector<std::uint32_t> picks_dec = ttnn::experimental::topk_large_indices(
+                                                         scores_dec,
+                                                         kTop,
+                                                         std::nullopt,
+                                                         std::nullopt,
+                                                         0,
+                                                         std::nullopt,
+                                                         std::nullopt,
+                                                         std::nullopt,
+                                                         std::nullopt,
+                                                         win_dec)
+                                                         .to_vector<std::uint32_t>();
+        const std::vector<bfloat16> scores_dec_host = scores_dec.to_vector<bfloat16>();
+        REQUIRE(picks_dec.size() == std::size_t{kDecodeR} * kTop);
+        REQUIRE(scores_dec_host.size() == std::size_t{kDecodeR} * kT);
+
+        // Host fp32 reference over all T columns for the 32 decode rows, parallelized over threads.
+        std::vector<float> k_f(k_bf.size());
+        for (std::size_t i = 0; i < k_bf.size(); ++i) {
+            k_f[i] = static_cast<float>(k_bf[i]);
+        }
+        std::vector<float> q_f(q_dec_bf.size());
+        for (std::size_t i = 0; i < q_dec_bf.size(); ++i) {
+            q_f[i] = static_cast<float>(q_dec_bf[i]);
+        }
+
+        std::vector<std::vector<std::uint32_t>> ref_top(kDecodeR);
+        std::vector<std::vector<float>> ref_planted(kDecodeR, std::vector<float>(planted.size(), 0.0F));
+        const unsigned nthreads = std::min<unsigned>(8U, std::max<unsigned>(1U, std::thread::hardware_concurrency()));
+        std::vector<std::thread> workers;
+        workers.reserve(nthreads);
+        for (unsigned tid = 0; tid < nthreads; ++tid) {
+            workers.emplace_back([&, tid] {
+                for (std::uint32_t r = tid; r < kDecodeR; r += nthreads) {
+                    const std::uint32_t w_len = tbl.windows[(2 * r) + 1];
+                    std::vector<std::pair<float, std::uint32_t>> row_scores(w_len);
+                    const float* qh[kIxHeads];
+                    for (std::uint32_t h = 0; h < kIxHeads; ++h) {
+                        qh[h] = &q_f[((std::size_t{h} * kDecodeR) + r) * kIxDim];
+                    }
+                    for (std::uint32_t t = 0; t < w_len; ++t) {
+                        const float* kt = &k_f[std::size_t{t} * kIxDim];
+                        float s = 0.0F;
+                        for (std::uint32_t h = 0; h < kIxHeads; ++h) {
+                            float dot = 0.0F;
+                            for (std::uint32_t d = 0; d < kIxDim; ++d) {
+                                dot += qh[h][d] * kt[d];
+                            }
+                            if (dot > 0.0F) {
+                                s += w_f * dot;
+                            }
+                        }
+                        row_scores[t] = {s, t};
+                    }
+                    for (std::size_t j = 0; j < planted.size(); ++j) {
+                        if (planted[j] < w_len) {
+                            ref_planted[r][j] = row_scores[planted[j]].first;
+                        }
+                    }
+                    std::nth_element(
+                        row_scores.begin(),
+                        row_scores.begin() + kTop,
+                        row_scores.end(),
+                        [](const auto& a, const auto& b) { return a.first > b.first; });
+                    ref_top[r].resize(kTop);
+                    for (std::uint32_t i = 0; i < kTop; ++i) {
+                        ref_top[r][i] = row_scores[i].second;
+                    }
+                    std::sort(ref_top[r].begin(), ref_top[r].end());
+                }
+            });
+        }
+        for (std::thread& th : workers) {
+            th.join();
+        }
+
+        for (std::uint32_t r = 0; r < kDecodeR; ++r) {
+            CAPTURE(r);
+            std::vector<std::uint32_t> got_set(
+                picks_dec.begin() + static_cast<std::ptrdiff_t>(std::size_t{r} * kTop),
+                picks_dec.begin() + static_cast<std::ptrdiff_t>(std::size_t{r + 1} * kTop));
+            std::sort(got_set.begin(), got_set.end());
+            CHECK(got_set == ref_top[r]);
+
+            const std::uint32_t w_len = tbl.windows[(2 * r) + 1];
+            for (std::size_t j = 0; j < planted.size(); ++j) {
+                const std::uint32_t col = planted[j];
+                if (col >= w_len) {
+                    continue;
+                }
+                const float got_s = static_cast<float>(scores_dec_host[(std::size_t{r} * kT) + col]);
+                const float want_s = ref_planted[r][j];
+                const float tol = std::max(0.05F, 0.025F * std::abs(want_s));
+                CHECK(std::abs(got_s - want_s) <= tol);
+            }
+        }
+
+        // ---- 2. Prefill block shape: B = qsa_score_rows(2048, T) = 64; measure peak device transient
+        const std::vector<bfloat16> q_pre_bf = make_q(kPrefillB);
+        const ttnn::Tensor q_pre = ttnn::Tensor::from_vector(
+            q_pre_bf,
+            spec(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::Shape({1, kIxHeads, kPrefillB, kIxDim})),
+            &device());
+        const ttnn::Tensor w_pre = ttnn::Tensor::from_vector(
+            std::vector<bfloat16>(std::size_t{kPrefillB} * kIxHeads, w_bf),
+            spec(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::Shape({1, 1, kPrefillB, kIxHeads})),
+            &device());
+        std::vector<std::uint32_t> pre_row_kv_len(kPrefillB, static_cast<std::uint32_t>(kS / 4));
+        std::vector<std::uint32_t> pre_windows(2 * kPrefillB, 0);
+        for (std::uint32_t r = 0; r < kPrefillB; ++r) {
+            pre_windows[(2 * r) + 1] = static_cast<std::uint32_t>(kS / 4);
+        }
+        const ttnn::Tensor row_kv_len_pre = ttnn::Tensor::from_vector(
+            pre_row_kv_len, spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kPrefillB})), &device());
+        const ttnn::Tensor win_pre = ttnn::Tensor::from_vector(
+            pre_windows, spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kPrefillB, 2})), &device());
+
+        const auto run_prefill_block = [&] {
+            ttnn::Tensor sc = ttnn::experimental::indexer_score_dsa(
+                q_pre,
+                keys,
+                w_pre,
+                kT - kKeyPad,
+                1,
+                {},
+                score_cfg,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                false,
+                kv_len_t,
+                row_kv_len_pre,
+                kv_start_t);
+            return ttnn::experimental::topk_large_indices(
+                sc,
+                kTop,
+                std::nullopt,
+                std::nullopt,
+                0,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                win_pre);
+        };
+
+        // Warm up once, then capture peak transient DRAM allocation.
+        const std::vector<std::uint32_t> picks_pre = run_prefill_block().to_vector<std::uint32_t>();
+        const ttiom::test::dense::GraphPeak peak =
+            ttiom::test::dense::graph_peak(device(), [&] { (void)run_prefill_block(); });
+        std::cout << "qwen4_indexer_long: B=" << kPrefillB << " T=" << kT << " dram_peak_bytes=" << peak.dram_peak_bytes
+                  << " (" << (static_cast<double>(peak.dram_peak_bytes) / (1024.0 * 1024.0)) << " MiB)"
+                  << " l1_peak_bytes=" << peak.l1_peak_bytes << "\n";
+        CHECK(peak.dram_peak_bytes <= static_cast<long long>(ttiom::test::dense::transient_reserve_bytes));
+
+        // Verify prefill block row 31 matches decode row 31 (identical q and full 1M window).
+        std::vector<std::uint32_t> got_pre_31(
+            picks_pre.begin() + static_cast<std::ptrdiff_t>(std::size_t{31} * kTop),
+            picks_pre.begin() + static_cast<std::ptrdiff_t>(std::size_t{32} * kTop));
+        std::sort(got_pre_31.begin(), got_pre_31.end());
+        CHECK(got_pre_31 == ref_top[31]);
     }
 }

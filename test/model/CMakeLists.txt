@@ -277,6 +277,11 @@ target_link_libraries(test_qwen4_qsa
 )
 ttiom_add_test(NAME qwen4_qsa_host COMMAND test_qwen4_qsa --test-suite=host LABEL host)
 ttiom_add_test(NAME qwen4_qsa_state COMMAND test_qwen4_qsa --test-suite=device LABEL device NEEDS TTIOM_DATA_DIR)
+# LONG-CONTEXT: indexer_score_dsa + topk_large_indices at 1M context (N 1, S 1,048,576, T 262,176 pooled keys),
+# decode R 32 at positions 1,048,544..1,048,575 against host fp32 ref and prefill B = qsa_score_rows(2048, T) = 64
+# transient check (32.1 MiB <= 600 MiB reserve). 0.9 s (2026-12-14, ttb1, warm kernel cache); writes nothing besides
+# tt-metal logs.
+ttiom_add_test(NAME qwen4_indexer_long COMMAND test_qwen4_qsa --test-suite=indexer_long LABEL device)
 ttiom_add_test(NAME qwen4_qsa_golden_host COMMAND test_qwen4_qsa --test-suite=host_golden
                LABEL host NEEDS TTIOM_DATA_DIR)
 ttiom_add_test(NAME qwen4_qsa COMMAND test_qwen4_qsa --test-suite=stage

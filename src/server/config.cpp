@@ -96,7 +96,7 @@ const std::vector<KeyDef>& server_keys() {
         enumeration("defaults.effort", "high", {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}),
         integer("defaults.max_tokens.chat", 8192, 1),
         integer("defaults.max_tokens.thinking", 65536, 1),
-        integer("defaults.max_tokens.max", 131072, 1),
+        integer("defaults.max_tokens.max", 1048576, 1),  // the largest max_context; the engine clamps to L - n
         number("defaults.temperature", 1.0, 0, false, 2),
         number("defaults.top_p", 1.0, 0, true, 1),
         number("defaults.presence_penalty.chat", 0.0, -2, false, 2),

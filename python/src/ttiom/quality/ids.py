@@ -33,3 +33,26 @@ def write_ids(path: Path, data: dict) -> None:
 def read_ids(path: Path) -> dict[str, list[int]]:
     """An ids file -> {segment: ids}, in its order."""
     return {s["name"]: s["ids"] for s in json.loads(path.read_text())["segments"]}
+
+
+def fill_ids(sources: list[dict], n: int, *, labels: list[str] | None = None) -> dict:
+    """Concatenate the sources' segments in order, cycle until n ids, and cut at n into one 'fill' segment.
+    Refuses n < 1, empty sources, empty combined ids, or mismatched source tokenizers."""
+    if n < 1:
+        raise ValueError(f"tokens must be >= 1, not {n}")
+    if not sources:
+        raise ValueError("at least one source ids file is required")
+    names = labels if labels is not None else [f"source[{i}]" for i in range(len(sources))]
+    tokenizer = sources[0].get("tokenizer")
+    pool: list[int] = []
+    for i, src in enumerate(sources):
+        tok = src.get("tokenizer")
+        if tok != tokenizer:
+            raise ValueError(f"tokenizer mismatch: {names[0]} ({tokenizer!r}) vs {names[i]} ({tok!r})")
+        for seg in src["segments"]:
+            pool.extend(seg["ids"])
+    if not pool:
+        raise ValueError("sources contain an empty id sequence")
+    reps, rem = divmod(n, len(pool))
+    filled = pool * reps + pool[:rem]
+    return {"version": "v1", "seg_tokens": n, "tokenizer": tokenizer, "segments": [{"name": "fill", "ids": filled}]}

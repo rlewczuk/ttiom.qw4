@@ -188,6 +188,24 @@ def _long_sample(args: argparse.Namespace) -> int:
     return 0
 
 
+# fill-ids
+
+
+def _fill_ids_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--tokens", metavar="N", type=_count(1), required=True, help="number of ids to write")
+    parser.add_argument("--out", metavar="FILE", type=Path, required=True, help="output ids file")
+    parser.add_argument("sources", metavar="SOURCE.ids.json", type=Path, nargs="+", help="input ids files in order")
+
+
+def _fill_ids(args: argparse.Namespace) -> int:
+    loaded = [json.loads(p.read_text(encoding="utf-8")) for p in args.sources]
+    data = ids.fill_ids(loaded, args.tokens, labels=[str(p) for p in args.sources])
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    ids.write_ids(args.out, data)
+    print(f"wrote {args.out}: {args.tokens} ids from {len(args.sources)} source(s)")
+    return 0
+
+
 COMMANDS: dict[str, Command] = {
     "ids": Command("tokenize the Teacher's texts into qwen4.ids.json", _ids_arguments, _ids),
     "speed-ids": Command(
@@ -199,6 +217,11 @@ COMMANDS: dict[str, Command] = {
         "build the Qwen Teacher's long coding-session sample from its recipe (data/teacher/qwen4-long.json)",
         _long_sample_arguments,
         _long_sample,
+    ),
+    "fill-ids": Command(
+        "concatenate and cycle source ids files to N tokens in the ttiom.quality.ids format",
+        _fill_ids_arguments,
+        _fill_ids,
     ),
     "compare": Command(
         "top-1, KL over the Teacher's top 64 and perplexity of each RUN against TEACHER", _compare_arguments, _compare

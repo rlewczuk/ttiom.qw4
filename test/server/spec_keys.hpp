@@ -31,7 +31,7 @@ inline std::vector<std::pair<std::string, nlohmann::json>> spec_defaults(const s
         {"defaults.effort", "high"},
         {"defaults.max_tokens.chat", 8192},
         {"defaults.max_tokens.thinking", 65536},
-        {"defaults.max_tokens.max", 131072},
+        {"defaults.max_tokens.max", 1048576},
         {"defaults.temperature", 1.0},
         {"defaults.top_p", 1.0},
         {"defaults.presence_penalty.chat", 0.0},
