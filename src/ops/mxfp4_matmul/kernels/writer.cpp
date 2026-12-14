@@ -21,7 +21,8 @@ constexpr uint32_t grouped = get_compile_time_arg_val(6);       // 0 scan, 1 gro
 constexpr uint32_t select_bytes = get_compile_time_arg_val(7);  // select's aligned page
 constexpr uint32_t num_cores = get_compile_time_arg_val(8);
 constexpr uint32_t out_tile = get_compile_time_arg_val(9);  // bytes of an out tile
-constexpr auto out_args = TensorAccessorArgs<10>();
+constexpr uint32_t group_parallel = get_compile_time_arg_val(10);
+constexpr auto out_args = TensorAccessorArgs<11>();
 constexpr auto sel_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
 constexpr uint16_t kPad = 0xFFFF;  // grouped: a padding group's index
@@ -93,6 +94,28 @@ void kernel_main() {
             ++q;
         }
         noc_async_writes_flushed();
+    }
+
+    if constexpr (group_parallel != 0) {
+        const uint32_t total = units * nt;
+        const uint32_t base = total / num_cores;
+        const uint32_t rem = total % num_cores;
+        const uint32_t start = (core * base) + (core < rem ? core : rem);
+        const uint32_t end = start + base + (core < rem ? 1U : 0U);
+        for (uint32_t g = start; g < end; ++g) {
+            const uint32_t u = g / nt;
+            const uint32_t c = g % nt;
+            const uint32_t out_row = grouped != 0 ? group_of[u] * mt : slot_of[u];
+            out.wait_front(mt);
+            const uint32_t src = out.get_read_ptr();
+            for (uint32_t m = 0; m < mt; ++m) {
+                noc_async_write_page(((out_row + m) * nt) + c, dst, src + (m * out_tile));
+            }
+            noc_async_writes_flushed();
+            out.pop_front(mt);
+        }
+        noc_async_write_barrier();
+        return;
     }
 
     for (uint32_t u = 0; u < units; ++u) {

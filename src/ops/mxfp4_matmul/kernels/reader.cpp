@@ -44,12 +44,15 @@ constexpr uint32_t num_cores = get_compile_time_arg_val(14);
 constexpr uint32_t sem_ready = get_compile_time_arg_val(15);
 constexpr uint32_t sem_valid = get_compile_time_arg_val(16);
 constexpr uint32_t sem_one = get_compile_time_arg_val(17);
-constexpr auto w_args = TensorAccessorArgs<18>();
+constexpr uint32_t max_part_cols = get_compile_time_arg_val(18);
+constexpr auto w_args = TensorAccessorArgs<19>();
 constexpr auto x_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
 constexpr auto sel_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 
 constexpr uint32_t page_bytes = 1088;
 constexpr uint32_t pair_bytes = 1152;
+constexpr uint32_t in_tile_bytes = 576;
+constexpr uint32_t in_ring_tiles = 32;  // matches kInTiles in mxfp4_matmul.cpp
 constexpr uint32_t x_tile = 2048;
 constexpr uint32_t group_pages = (kb / 2) % 4 == 0 ? 4 : ((kb / 2) % 2 == 0 ? 2 : 1);  // pages per read barrier
 constexpr bool shared = x_shared != 0 && nb == 1;
@@ -111,21 +114,39 @@ inline void exponent_sections(uint32_t a) {
     }
 }
 
-// One item's kb tiles of one K block, from page first_page on.
+// One item's kb tiles of one K block, from page first_page on, double-buffered so the next group's DRAM reads
+// overlap this group's exponent_sections().
 template <typename A>
-inline void read_w(const A& w, CircularBuffer& in, uint32_t first_page) {
-    for (uint32_t p = 0; p < kb / 2; p += group_pages) {
-        in.reserve_back(2 * group_pages);
-        const uint32_t base = in.get_write_ptr();
-        for (uint32_t j = 0; j < group_pages; ++j) {
-            noc_async_read(w.get_noc_addr(first_page + p + j), base + (j * pair_bytes) + 64, page_bytes);
+inline void read_w(const A& w, CircularBuffer& in, uint32_t first_page, uint32_t in_start, uint32_t in_end) {
+    constexpr uint32_t step_tiles = 2 * group_pages;
+    constexpr uint32_t step_bytes = group_pages * pair_bytes;
+    constexpr uint32_t total_pages = kb / 2;
+    in.reserve_back(step_tiles);
+    uint32_t cur = in.get_write_ptr();
+    for (uint32_t j = 0; j < group_pages; ++j) {
+        noc_async_read(w.get_noc_addr(first_page + j), cur + (j * pair_bytes) + 64, page_bytes);
+    }
+    for (uint32_t p = group_pages; p < total_pages; p += group_pages) {
+        in.reserve_back(2 * step_tiles);
+        uint32_t nxt = cur + step_bytes;
+        if (nxt == in_end) {
+            nxt = in_start;
         }
         noc_async_read_barrier();
         for (uint32_t j = 0; j < group_pages; ++j) {
-            exponent_sections(base + (j * pair_bytes));
+            noc_async_read(w.get_noc_addr(first_page + p + j), nxt + (j * pair_bytes) + 64, page_bytes);
         }
-        in.push_back(2 * group_pages);
+        for (uint32_t j = 0; j < group_pages; ++j) {
+            exponent_sections(cur + (j * pair_bytes));
+        }
+        in.push_back(step_tiles);
+        cur = nxt;
     }
+    noc_async_read_barrier();
+    for (uint32_t j = 0; j < group_pages; ++j) {
+        exponent_sections(cur + (j * pair_bytes));
+    }
+    in.push_back(step_tiles);
 }
 
 void kernel_main() {
@@ -165,29 +186,120 @@ void kernel_main() {
     *one = 1;
     const uint64_t sender_ready = get_noc_addr(sender_x, sender_y, ready_addr);
     const uint64_t mc_valid = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr);
+    const uint32_t in_start = in.get_write_ptr();
+    const uint32_t in_end = in_start + (in_ring_tiles * in_tile_bytes);
     constexpr uint32_t block_tiles = mt * kb;
+
+    if constexpr (x_shared == 0) {
+        // Group-parallel schedule for per-unit x (copied-x grouped and per-slot scan): contiguous item range per core,
+        // direct DRAM read of x_u reused across contiguous columns of unit u, zero multicast barriers.
+        const uint32_t total = units * nt;
+        const uint32_t base = total / num_cores;
+        const uint32_t rem = total % num_cores;
+        const uint32_t start = (core * base) + (core < rem ? core : rem);
+        const uint32_t end = start + base + (core < rem ? 1U : 0U);
+        uint32_t g = start;
+        while (g < end) {
+            const uint32_t u = g / nt;
+            const uint32_t c0 = g % nt;
+            uint32_t span = nt - c0;
+            if (span > end - g) {
+                span = end - g;
+            }
+            if constexpr (nb > 1) {
+                if (span > max_part_cols) {
+                    span = max_part_cols;
+                }
+            }
+            const uint32_t grp = grouped != 0 ? group_of[u] : 0;
+            const uint32_t slot = grouped != 0 ? slot_of[grp] : slot_of[u];
+            const uint32_t xr = grouped != 0 ? grp * mt : slot;
+            const uint32_t slot_base = slot * slot_pages;
+            for (uint32_t b = 0; b < nb; ++b) {
+                xb.reserve_back(block_tiles);
+                const uint32_t dst = xb.get_write_ptr();
+                for (uint32_t m = 0; m < mt; ++m) {
+                    for (uint32_t k = 0; k < kb; ++k) {
+                        noc_async_read(
+                            x.get_noc_addr(((xr + m) * kt) + (b * kb) + k), dst + (((m * kb) + k) * x_tile), x_tile);
+                    }
+                }
+                noc_async_read_barrier();
+                xb.push_back(block_tiles);
+                const uint32_t block_off = b * (kb / 2);
+                for (uint32_t i = 0; i < span; ++i) {
+                    read_w(w, in, slot_base + ((c0 + i) * (kt / 2)) + block_off, in_start, in_end);
+                }
+            }
+            g += span;
+        }
+        return;
+    }
+
+    if constexpr (shared) {
+        if (units > 0) {
+            // Start the single shared-x multicast immediately: non-sender cores signal ready and begin reading their
+            // first item's W in parallel with the sender's DRAM read and multicast of x.
+            xb.reserve_back(block_tiles);
+            const uint32_t dst = xb.get_write_ptr();
+            noc_semaphore_set(valid, 0);
+            noc_semaphore_inc(sender_ready, 1);
+            bool x_pushed = false;
+            if (sender != 0) {
+                noc_semaphore_wait(ready, num_cores);
+                noc_semaphore_set(ready, 0);
+                for (uint32_t m = 0; m < mt; ++m) {
+                    for (uint32_t k = 0; k < kb; ++k) {
+                        noc_async_read(x.get_noc_addr((m * kt) + k), dst + (((m * kb) + k) * x_tile), x_tile);
+                    }
+                }
+                noc_async_read_barrier();
+                const uint64_t mc_dst = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, dst);
+                noc_async_write_multicast_loopback_src(dst, mc_dst, block_tiles * x_tile, num_cores, true);
+                noc_semaphore_set_multicast_loopback_src(one_addr, mc_valid, num_cores);
+                noc_async_write_barrier();
+                noc_semaphore_wait(valid, 1);
+                xb.push_back(block_tiles);
+                x_pushed = true;
+            }
+            constexpr uint32_t item_step = num_cores * (kt / 2);
+            for (uint32_t u = 0; u < units; ++u) {
+                const uint32_t g = grouped != 0 ? group_of[u] : 0;
+                const uint32_t slot = grouped != 0 ? slot_of[g] : slot_of[u];
+                const uint32_t first = first_item(u, core);
+                const uint32_t n_items = item_count(first);
+                const uint32_t page0 = (slot * slot_pages) + (first * (kt / 2));
+                for (uint32_t i = 0; i < n_items; ++i) {
+                    read_w(w, in, page0 + (i * item_step), in_start, in_end);
+                    if (!x_pushed) {
+                        noc_semaphore_wait(valid, 1);
+                        xb.push_back(block_tiles);
+                        x_pushed = true;
+                    }
+                }
+            }
+            if (!x_pushed) {
+                noc_semaphore_wait(valid, 1);
+                xb.push_back(block_tiles);
+            }
+        }
+        return;
+    }
 
     for (uint32_t u = 0; u < units; ++u) {
         const uint32_t g = grouped != 0 ? group_of[u] : 0;
         const uint32_t slot = grouped != 0 ? slot_of[g] : slot_of[u];
         // first x tile row: 0 when shared, the group's row block (grouped) or the slot (scan) when not
         const uint32_t xr = x_shared != 0 ? 0 : (grouped != 0 ? g * mt : slot);
-        const bool new_x = !shared || u == 0;
         const uint32_t first = first_item(u, core);
         const uint32_t n_items = item_count(first);
         const uint32_t page0 = (slot * slot_pages) + (first * (kt / 2));  // the first item's first page
         constexpr uint32_t item_step = num_cores * (kt / 2);              // pages between this core's items
         for (uint32_t b = 0; b < nb; ++b) {
             const uint32_t block_page = page0 + (b * (kb / 2));
-            if (!new_x) {  // the x block of the previous unit
-                for (uint32_t i = 0; i < n_items; ++i) {
-                    read_w(w, in, block_page + (i * item_step));
-                }
-                continue;
-            }
             uint32_t i0 = 0;
             if (n_items > 0) {
-                read_w(w, in, block_page);
+                read_w(w, in, block_page, in_start, in_end);
                 i0 = 1;
             }
             // the x block: every core frees a cb_x half and says so; the sender fills it everywhere
@@ -213,7 +325,7 @@ void kernel_main() {
             noc_semaphore_wait(valid, 1);
             xb.push_back(block_tiles);
             for (uint32_t i = i0; i < n_items; ++i) {
-                read_w(w, in, block_page + (i * item_step));
+                read_w(w, in, block_page + (i * item_step), in_start, in_end);
             }
         }
     }

@@ -51,6 +51,7 @@ struct Plan {
     bool out_fp32 = false;
     std::uint32_t cores = 0;
     std::uint32_t max_items = 0;
+    std::uint32_t part_cols = 1;
 };
 
 std::uint32_t tile_bytes(tt::DataFormat f) { return tt::tile_size(f); }
@@ -61,11 +62,12 @@ struct Cbs {
 
 Cbs cb_bytes(const Plan& p) {
     const tt::DataFormat out = p.out_fp32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const std::uint32_t part_items = p.x_shared ? p.max_items : p.part_cols;
     return Cbs{
         .in = kInTiles * tile_bytes(tt::DataFormat::Bfp4_b),
         .w = p.kb * tile_bytes(tt::DataFormat::Bfp8_b),
         .x = 2 * p.mt * p.kb * tile_bytes(tt::DataFormat::Float16_b),
-        .part = (p.nb > 1 ? p.max_items * p.mt : 1) * tile_bytes(tt::DataFormat::Float32),
+        .part = (p.nb > 1 ? part_items * p.mt : 1) * tile_bytes(tt::DataFormat::Float32),
         .count = kAlign,
         .sel = (2 * p.select_bytes) + kAlign,  // select, and grouped mode's unit list after it
         .zero = tile_bytes(out),
@@ -92,6 +94,7 @@ Plan plan_of(Mxfp4Mode mode, const Tensor& x, const Tensor& w, const Tensor& sel
     const CoreCoord grid = x.device()->compute_with_storage_grid_size();
     p.cores = static_cast<std::uint32_t>(grid.x * grid.y);
     p.max_items = detail::mxfp4_max_items(p.nt, p.cores);
+    p.part_cols = detail::mxfp4_part_cols(p.select_len, p.nt, p.cores);
     return p;
 }
 
@@ -167,6 +170,7 @@ struct Mxfp4MatmulDeviceOperation {
                 return k;
             };
             const bool shared = p.x_shared && p.nb == 1;
+            const std::uint32_t group_parallel = p.x_shared ? 0U : 1U;
             KernelDescriptor reader = kernel(mxfp4_matmul_kernels::reader);
             reader.compile_time_args = {
                 cb_in,
@@ -186,7 +190,8 @@ struct Mxfp4MatmulDeviceOperation {
                 p.cores,
                 sem_ready,
                 sem_valid,
-                sem_one};
+                sem_one,
+                p.part_cols};
             TensorAccessorArgs(*args.w.buffer()).append_to(reader.compile_time_args);
             TensorAccessorArgs(*args.x.buffer()).append_to(reader.compile_time_args);
             TensorAccessorArgs(*args.select.buffer()).append_to(reader.compile_time_args);
@@ -203,14 +208,28 @@ struct Mxfp4MatmulDeviceOperation {
                 p.grouped ? 1U : 0U,
                 p.select_bytes,
                 p.cores,
-                tile_bytes(out_fmt)};
+                tile_bytes(out_fmt),
+                group_parallel};
             TensorAccessorArgs(*out.buffer()).append_to(writer.compile_time_args);
             TensorAccessorArgs(*args.select.buffer()).append_to(writer.compile_time_args);
             writer.config = WriterConfigDescriptor{};
 
             KernelDescriptor compute = kernel(mxfp4_matmul_kernels::compute);
             compute.compile_time_args = {
-                cb_in, cb_w, cb_x, cb_part, cb_out, cb_count, p.kb, p.nb, p.mt, p.nt, p.cores, shared ? 1U : 0U};
+                cb_in,
+                cb_w,
+                cb_x,
+                cb_part,
+                cb_out,
+                cb_count,
+                p.kb,
+                p.nb,
+                p.mt,
+                p.nt,
+                p.cores,
+                shared ? 1U : 0U,
+                group_parallel,
+                p.part_cols};
             ComputeConfigDescriptor cc{
                 .math_fidelity = MathFidelity::LoFi,
                 .fp32_dest_acc_en = true,
@@ -220,7 +239,11 @@ struct Mxfp4MatmulDeviceOperation {
             cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
             compute.config = cc;
 
-            const CoreCoord sender = dev->worker_core_from_logical_core(core_at(0, grid));
+            // Put the multicast sender on the last core (p.cores - 1): when total items do not divide p.cores (e.g.
+            // Qwen decode gate/up G = 8: 128 items on 110 cores), cores 0..17 take 2 items while core p.cores - 1
+            // takes 1, so x's DRAM read and multicast hide behind the 2-item cores.
+            const std::uint32_t sender_id = p.cores - 1;
+            const CoreCoord sender = dev->worker_core_from_logical_core(core_at(sender_id, grid));
             for (std::uint32_t i = 0; i < p.cores; ++i) {
                 const CoreCoord c = core_at(i, grid);
                 reader.emplace_runtime_args(
@@ -229,7 +252,7 @@ struct Mxfp4MatmulDeviceOperation {
                      args.x.buffer(),
                      args.select.buffer(),
                      i,
-                     i == 0 ? 1U : 0U,
+                     i == sender_id ? 1U : 0U,
                      static_cast<std::uint32_t>(sender.x),
                      static_cast<std::uint32_t>(sender.y),
                      rect.x0,

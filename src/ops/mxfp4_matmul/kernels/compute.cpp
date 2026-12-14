@@ -58,8 +58,10 @@ constexpr uint32_t nb = get_compile_time_arg_val(7);
 constexpr uint32_t mt = get_compile_time_arg_val(8);
 constexpr uint32_t nt = get_compile_time_arg_val(9);
 constexpr uint32_t num_cores = get_compile_time_arg_val(10);
-constexpr uint32_t shared = get_compile_time_arg_val(11);  // one x block for all units
-constexpr uint32_t batch = kb % 4 == 0 ? 4 : 2;            // decoded tiles per acquire
+constexpr uint32_t shared = get_compile_time_arg_val(11);          // one x block for all units
+constexpr uint32_t group_parallel = get_compile_time_arg_val(12);  // per-unit x: contiguous item range per core
+constexpr uint32_t max_part_cols = get_compile_time_arg_val(13);   // chunk cap when nb > 1 in group-parallel mode
+constexpr uint32_t batch = kb % 4 == 0 ? 4 : 2;                    // decoded tiles per acquire
 
 inline uint32_t first_item(uint32_t u, uint32_t core) {
     return (core + num_cores - ((u * nt) % num_cores)) % num_cores;
@@ -92,6 +94,38 @@ inline void decode_block() {
     }
 }
 
+inline void matmul_item(uint32_t b) {
+    cb_wait_front(cb_w, kb);
+    tile_regs_acquire();
+    if (b > 0) {
+        reconfig_data_format_srca(cb_part);
+        copy_init(cb_part);
+        cb_wait_front(cb_part, mt);
+        for (uint32_t m = 0; m < mt; ++m) {
+            copy_tile(cb_part, m, m);
+        }
+        cb_pop_front(cb_part, mt);
+    }
+    reconfig_data_format<SrcOrder::Reverse>(cb_x, cb_w);
+    matmul_init(cb_x, cb_w, 1);
+    for (uint32_t k = 0; k < kb; ++k) {
+        for (uint32_t m = 0; m < mt; ++m) {
+            matmul_tiles(cb_x, cb_w, (m * kb) + k, k, m);
+        }
+    }
+    tile_regs_commit();
+    cb_pop_front(cb_w, kb);
+    const uint32_t out = b + 1 == nb ? cb_out : cb_part;
+    cb_reserve_back(out, mt);
+    tile_regs_wait();
+    pack_reconfig_data_format(out);
+    for (uint32_t m = 0; m < mt; ++m) {
+        pack_tile(m, out);
+    }
+    tile_regs_release();
+    cb_push_back(out, mt);
+}
+
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     cb_wait_front(cb_count, 1);
@@ -99,6 +133,38 @@ void kernel_main() {
     cb_pop_front(cb_count, 1);
     constexpr uint32_t block_tiles = mt * kb;
     compute_kernel_hw_startup(cb_in, cb_w);
+
+    if constexpr (group_parallel != 0) {
+        const uint32_t total = units * nt;
+        const uint32_t base = total / num_cores;
+        const uint32_t rem = total % num_cores;
+        const uint32_t start = (core * base) + (core < rem ? core : rem);
+        const uint32_t end = start + base + (core < rem ? 1U : 0U);
+        uint32_t g = start;
+        while (g < end) {
+            const uint32_t c0 = g % nt;
+            uint32_t span = nt - c0;
+            if (span > end - g) {
+                span = end - g;
+            }
+            if constexpr (nb > 1) {
+                if (span > max_part_cols) {
+                    span = max_part_cols;
+                }
+            }
+            for (uint32_t b = 0; b < nb; ++b) {
+                cb_wait_front(cb_x, block_tiles);
+                for (uint32_t i = 0; i < span; ++i) {
+                    decode_block();
+                    matmul_item(b);
+                }
+                cb_pop_front(cb_x, block_tiles);
+            }
+            g += span;
+        }
+        return;
+    }
+
     bool need_x = false;  // the current x block not yet waited for (carried over units that share it)
     for (uint32_t u = 0; u < units; ++u) {
         const uint32_t n_items = item_count(first_item(u, core));
@@ -114,35 +180,7 @@ void kernel_main() {
                     cb_wait_front(cb_x, block_tiles);
                     need_x = false;
                 }
-                cb_wait_front(cb_w, kb);
-                tile_regs_acquire();
-                if (b > 0) {
-                    reconfig_data_format_srca(cb_part);
-                    copy_init(cb_part);
-                    cb_wait_front(cb_part, mt);
-                    for (uint32_t m = 0; m < mt; ++m) {
-                        copy_tile(cb_part, m, m);
-                    }
-                    cb_pop_front(cb_part, mt);
-                }
-                reconfig_data_format<SrcOrder::Reverse>(cb_x, cb_w);
-                matmul_init(cb_x, cb_w, 1);
-                for (uint32_t k = 0; k < kb; ++k) {
-                    for (uint32_t m = 0; m < mt; ++m) {
-                        matmul_tiles(cb_x, cb_w, (m * kb) + k, k, m);
-                    }
-                }
-                tile_regs_commit();
-                cb_pop_front(cb_w, kb);
-                const uint32_t out = b + 1 == nb ? cb_out : cb_part;
-                cb_reserve_back(out, mt);
-                tile_regs_wait();
-                pack_reconfig_data_format(out);
-                for (uint32_t m = 0; m < mt; ++m) {
-                    pack_tile(m, out);
-                }
-                tile_regs_release();
-                cb_push_back(out, mt);
+                matmul_item(b);
             }
             if (nb > 1 || last_x) {
                 if (need_x) {

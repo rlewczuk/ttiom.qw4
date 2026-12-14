@@ -691,6 +691,52 @@ Qwen's decode shapes, S = 64 (`qwen-<m>-…`), groups on slots i · 64 / G:
 - Down keeps per-group h (52 µs in the compact path's profile, ≈ 85 GB/s); its speed is OP-MXFP4-MATMUL-SPEED's.
 - Padding index (`kMxfp4Pad`, `docs/architecture.md` § 5.4): Qwen gate with shared x drops from 43.4 µs (6 distinct + 2 repeats) to 32.1 µs (6 + 2 padding groups, matching 6 groups at 32.0 µs); Qwen's one Session always fills its 8 groups.
 
+#### Kernel throughput: reader pipelining, early shared-x multicast, and group-parallel per-unit x (`007-QWEN4-35B/QWEN-PERF/FIXES/OP-MXFP4-MATMUL-SPEED`)
+
+2026-12-14 on `ttb1` (Blackhole p150a, 11×10 grid, tt-metal `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`), `build/test/perf/opbench 'mxfp4_matmul/qwen-*'` (35 benches, 5 replays × 20 calls; every bench passes rel L2 `0.00474–0.00478` vs `0.006` bf16 and `0.00404–0.00407` vs `0.005` fp32, and bitwise scan equality). Class: **bit-exact** (ascending K-tile fp32 Dest reduction preserved in every mode).
+
+- **Step 1 roofline study & profiler attribution** (J1, load 8.67 → 5.74, io full avg60 0.02 → 0.14):
+  - Decode `gate` shared-x (`G = 8`, 44.0 µs, 101.3 GB/s, 12.20 TFLOP/s): 128 items on 110 cores (18 cores take 2 items, 92 take 1); cores 0..15 read W before signaling `x_mcast` (13.3 µs barrier) and `w_read` (0.66 µs) was serialized with `exp_write` (0.54 µs).
+  - Decode `down` copied-x (`G = 8`, 54.0 µs, 82.5 GB/s, 9.94 TFLOP/s): 8 serial `x_mcast` barriers (33.6 µs) with 46/110 cores idle per wave.
+  - Prefill grouped copied-x (`[32, 128]` gate 878.6 µs / 20.3 GB/s / 9.78 TFLOP/s; `[64, 64]` 1,137.1 µs / 31.4 GB/s / 7.55 TFLOP/s; `[128, 32]` 1,762.5 µs / 40.5 GB/s / 4.87 TFLOP/s; `[32, 128]` down 338.8 µs / 52.6 GB/s / 25.35 TFLOP/s): 32–128 serial `x_mcast` barriers (76–97 % of call time) with 94/110 (gate, 85.5 %) or 46/110 (down, 41.8 %) cores idle per wave.
+- **Step 2 (kept, bit-exact; J3, load 3.19 → 3.71, io 6.34 → 4.39):** double-buffered `read_w` (next `group_pages` DRAM reads overlapped with `exponent_sections`) + immediate shared-x multicast on sender core `cores - 1` (a 1-item core at `G = 8`, hiding `x_mcast` behind the 2-item cores).
+- **Step 3 (kept, bit-exact; J4, load 0.72 → 1.94, io 0.45 → 0.25):** group-parallel contiguous-item schedule (`mxfp4_item_range`, `mxfp4_part_cols`) for per-unit x (`!x_shared`: copied-x grouped and per-slot scan), eliminating all serial `x_mcast` barriers and lifting core utilization to 100 % while reusing one direct DRAM read of `x_u` across contiguous columns of unit `u`.
+- **Step 4 (dropped per stop rule):** K-split for decode `gate`/`up` `G = 8` (128 items on 110 cores) has max theoretical gain ~0.3–0.4 ms/step (< 1 ms/step) and 0 ms/chunk on prefill (< 50 ms/chunk), and is numerics-changing; dropped.
+
+Qwen decode shapes (`S = 64`, `Mg = 32`), base → Step 2 → Step 3 (µs/call, Coded W GB/s):
+
+| Shape | Base (J1) | After Step 2 (J3) | After Step 3 (J4) | Final TFLOP/s |
+|---|---|---|---|---|
+| `qwen-gate-grouped-shared-g8` | 44.0 (101.3) | 35.6 (125.2) | **35.6** (125.2) | 15.08 |
+| `qwen-gate-grouped-shared-g6` | 32.0 (104.4) | 21.9 (152.5) | **22.5** (148.4) | 17.90 |
+| `qwen-gate-grouped-shared-g16` | 56.3 (158.2) | 48.0 (185.7) | **48.0** (185.7) | 22.37 |
+| `qwen-gate-grouped-shared-g32` | 82.1 (217.1) | 72.1 (247.3) | **72.1** (247.3) | 29.78 |
+| `qwen-gate-grouped-shared-g64` | 142.7 (249.9) | 133.6 (266.8) | **133.6** (266.8) | 32.15 |
+| `qwen-down-grouped-copied-g8` | 54.0 (82.5) | 49.6 (89.9) | **36.2** (122.9) | 14.83 |
+| `qwen-down-grouped-copied-g16` | 104.5 (85.3) | 93.4 (95.4) | **54.7** (163.0) | 19.63 |
+| `qwen-down-grouped-copied-g32` | 206.2 (86.4) | 183.3 (97.3) | **85.9** (207.6) | 25.00 |
+| `qwen-down-grouped-copied-g64` | 408.6 (87.2) | 363.0 (98.2) | **148.7** (239.8) | 28.88 |
+
+Qwen prefill grouped shapes (copied x, PASSES `[n, Mg]`), base → Step 2 → Step 3 (µs/call, Coded W GB/s):
+
+| Shape | Rows | Base (J1) | After Step 2 (J3) | After Step 3 (J4) | Speedup | Final TFLOP/s |
+|---|---|---|---|---|---|---|
+| `qwen-gate-prefill-mg128-g32` | 4,096 | 878.6 (20.3) | 799.2 (22.3) | **275.7** (64.7) | 3.19× | 31.16 |
+| `qwen-gate-prefill-mg64-g64` | 4,096 | 1,137.1 (31.4) | 1,045.5 (34.1) | **288.6** (123.5) | 3.94× | 29.76 |
+| `qwen-gate-prefill-mg32-g128` | 4,096 | 1,762.5 (40.5) | 1,580.4 (45.1) | **305.1** (233.7) | 5.78× | 28.15 |
+| `qwen-gate-prefill-mg128-g16` | 2,048 | 443.3 (20.1) | 404.1 (22.1) | **214.8** (41.5) | 2.06× | 20.00 |
+| `qwen-gate-prefill-mg64-g32` | 2,048 | 586.1 (30.4) | 526.8 (33.8) | **184.0** (96.9) | 3.19× | 23.34 |
+| `qwen-gate-prefill-mg32-g32` | 1,024 | 441.4 (40.4) | 399.8 (44.6) | **128.8** (138.4) | 3.43× | 16.67 |
+| `qwen-down-prefill-mg128-g32` | 4,096 | 338.8 (52.6) | 300.1 (59.4) | **212.8** (83.8) | 1.59× | 40.37 |
+| `qwen-down-prefill-mg64-g64` | 4,096 | 494.4 (72.1) | 460.8 (77.4) | **218.1** (163.5) | 2.27× | 39.39 |
+| `qwen-down-prefill-mg32-g128` | 4,096 | 813.6 (87.6) | 722.2 (98.7) | **284.9** (250.3) | 2.86× | 30.15 |
+| `qwen-down-prefill-mg128-g16` | 2,048 | 173.3 (51.4) | 153.6 (58.0) | **118.7** (75.1) | 1.46× | 36.18 |
+| `qwen-down-prefill-mg64-g32` | 2,048 | 248.7 (71.7) | 232.3 (76.7) | **122.5** (145.5) | 2.03× | 35.06 |
+| `qwen-down-prefill-mg32-g32` | 1,024 | 205.7 (86.7) | 183.8 (97.0) | **85.9** (207.6) | 2.39× | 25.00 |
+
+- **Per-Mg cost (PREFILL-MOE-PASSES R1-2):** Per 4,096-row pass (gate + up + down), `mxfp4_matmul` now takes 764 µs (`[32, 128]`), 795 µs (`[64, 64]`), and 895 µs (`[128, 32]`) — 0.186 / 0.194 / 0.219 µs/row (was 0.51 / 0.68 / 1.06 µs/row), nearly eliminating the small-Mg penalty.
+- **End-to-end Qwen (`ttiom-eval speed` 8k, `--cap-gib 48`, warm):** prefill 1,291.7 → **1,681.7 tok/s** (+30.2 %, −367.7 ms/chunk), decode 22.70 → **23.43 tok/s** (p50 44.05 → **42.68 ms**, −1.37 ms/step; 3.18 ms above PROFILE's 39.5 ms projection). `segment_profile_qwen4`: decode `B_Lv1` 244.4 → **212.1 µs** (`gate` 42.1 → 33.8, `up` 41.9 → 33.4, `down` 52.5 → 35.6 µs); prefill `Mxfp4Matmul` 571.62 → **200.13 ms/chunk** (−371.49 ms/chunk). Teacher quality byte-identical to main (`cmp`).
+
 ### bfp8_slot_matmul (`007-QWEN4-35B/OP-BFP8-SLOT-MATMUL`)
 
 2026-12-05, ttiom `ca436908` (the Issue branch's opbench commit), tt-metal `0.81.0~dev20261013+1143.670c211f1e` RelWithDebInfo; `bfp8_slot_matmul/*` (36 benches) in 4.1 s, warm kernel cache; load 5.97 → 5.97, io full avg60 4.36 → 4.08. µs per call (median), GB/s of the active slots' pages (BFP8_b: N·K / 1024 pages, MXFP4: N·K / 2048, 1,088 B each), and the ratio of the two page rates. Every check within its bound: rel L2 ≈ 9.5e-4 bf16 out, ≈ 2.5e-4 fp32 out (bfp8; random bf16 x), ≈ 5.0e-4 and 7.1e-5 (mx twins; FP8 x).

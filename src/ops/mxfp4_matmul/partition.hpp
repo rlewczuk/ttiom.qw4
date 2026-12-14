@@ -33,6 +33,16 @@ Mxfp4Items mxfp4_items(std::uint32_t unit, std::uint32_t nt, std::uint32_t cores
 // The most items of one unit on one core: ceil(nt / cores).
 std::uint32_t mxfp4_max_items(std::uint32_t nt, std::uint32_t cores);
 
+// Contiguous item range [first, first + count) of core `core` in group-parallel mode (per-unit x: !x_shared).
+// Total items = units * nt; cores 0..rem-1 get base + 1 items, the rest get base, so every core stays balanced
+// and contiguous columns of the same unit share one DRAM read of x_u with zero multicast barriers.
+Mxfp4Items mxfp4_item_range(std::uint32_t units, std::uint32_t nt, std::uint32_t cores, std::uint32_t core);
+
+// Max columns processed per x-block chunk in group-parallel mode when nb > 1 (caps cb_part to part_cols * mt
+// fp32 tiles). Equal to max(1, min(nt, ceil(select_len * nt / cores), kMxfp4MaxPartCols)).
+inline constexpr std::uint32_t kMxfp4MaxPartCols = 8;
+std::uint32_t mxfp4_part_cols(std::uint32_t select_len, std::uint32_t nt, std::uint32_t cores);
+
 // The x multicast rectangle: the bounding box of the cores' virtual NoC coordinates (x, y), logical core i at
 // coords[i]. Throws std::invalid_argument when two cores share coordinates or the box is not grid_y rows high.
 struct Mxfp4Rect {

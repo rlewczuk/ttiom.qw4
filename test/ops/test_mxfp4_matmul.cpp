@@ -155,6 +155,32 @@ TEST_SUITE("host") {
         CHECK(mxfp4_items(0, 160, kCores, 49).count == 2);
     }
 
+    TEST_CASE("partition: group-parallel item range covers every item contiguously and balanced") {
+        const auto check_range = [](std::uint32_t units, std::uint32_t nt, std::uint32_t cores) {
+            const std::uint32_t total = units * nt;
+            std::uint32_t pos = 0;
+            std::uint32_t lo = total, hi = 0;
+            for (std::uint32_t c = 0; c < cores; ++c) {
+                const Mxfp4Items r = mxfp4_item_range(units, nt, cores, c);
+                CHECK(r.first == pos);
+                pos += r.count;
+                lo = std::min(lo, r.count);
+                hi = std::max(hi, r.count);
+            }
+            CHECK(pos == total);
+            CHECK(hi - lo <= 1);
+        };
+        for (const std::uint32_t nt : {1U, 16U, 64U, 72U, 160U}) {
+            for (const std::uint32_t units : {0U, 1U, 3U, 8U, 32U, 64U, 128U}) {
+                check_range(units, nt, kCores);
+            }
+        }
+        CHECK(mxfp4_part_cols(32, 16, kCores) == 5);
+        CHECK(mxfp4_part_cols(128, 16, kCores) == kMxfp4MaxPartCols);
+        CHECK(mxfp4_part_cols(1, 4, kCores) == 1);
+        CHECK(mxfp4_part_cols(8, 72, kCores) == 6);
+    }
+
     TEST_CASE("partition: the multicast rectangle of a Blackhole-like grid") {
         // Logical core i = (i / 10, i % 10) of an 11 x 10 grid; virtual x 1-7 and 10-13 (8 and 9 are not Tensix),
         // y 2-11.
@@ -913,6 +939,133 @@ TEST_SUITE("device") {
             CHECK(differing_bits(replayed, eager.to_vector<float>()) == 0);
             CHECK(cache.num_entries() == entries);
         }
+        ttnn::operations::trace::release_trace(mesh, id);
+    }
+
+    TEST_CASE("device: grouped copied x across Mg and n<cores / n>cores: bitwise scan, repro, replay") {
+        // Fixture-sized (K = 192, N = 64 -> kt = 6, nt = 2, nb = 1) so n = 8 (n < cores) and n = 128 (n > cores)
+        // across Mg = 32, 64, 128 run in < 1 s while exercising single-K-block group-parallel paths.
+        constexpr std::uint32_t kK = 192, kN = 64;
+        const auto p0 = make_coded_pages(kN, kK, 101);
+        const auto p1 = make_coded_pages(kN, kK, 102);
+        const ttnn::Tensor w = slot_tensor({p0, p1});
+        const auto x32 = fp8_rows(32, kK, 103, 1.0F);
+        const ttnn::Tensor scan_x = tile_tensor(x32, DataType::BFLOAT16, {1, 1, 32, kK});
+        const ttnn::Tensor scan_out = filled(DataType::FLOAT32, {1, 2, 32, kN});
+        ttiom::ops::mxfp4_matmul(Mxfp4Mode::scan, scan_x, w, mask_tensor({1.0F, 1.0F}), scan_out);
+        const auto scan = scan_out.to_vector<float>();
+        for (const auto& [n, mg] :
+             std::vector<std::pair<std::uint32_t, std::uint32_t>>{{8U, 32U}, {8U, 64U}, {8U, 128U}, {128U, 32U}}) {
+            CAPTURE(n);
+            CAPTURE(mg);
+            std::vector<std::uint16_t> idx(n);
+            for (std::uint32_t g = 0; g < n; ++g) {
+                idx[g] = (g % 7 == 0) ? kMxfp4Pad : static_cast<std::uint16_t>(g & 1U);
+            }
+            std::vector<float> x(std::size_t{n} * mg * kK, 0.0F);
+            for (std::uint32_t g = 0; g < n; ++g) {
+                std::copy(x32.begin(), x32.end(), x.begin() + (std::ptrdiff_t{g} * mg * kK));
+            }
+            const ttnn::Tensor xt = tile_tensor(x, DataType::BFLOAT16, {1, n, mg, kK});
+            ttnn::Tensor sel = index_tensor(idx);
+            const ttnn::Tensor out1 = filled(DataType::FLOAT32, {1, n, mg, kN});
+            const ttnn::Tensor out2 = filled(DataType::FLOAT32, {1, n, mg, kN});
+            ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, sel, out1);
+            ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, sel, out2);
+            const auto g1 = out1.to_vector<float>();
+            const auto g2 = out2.to_vector<float>();
+            CHECK(differing_bits(g1, g2) == 0);  // run-to-run identical
+            for (std::uint32_t g = 0; g < n; ++g) {
+                const auto rows = rows_of(g1, std::size_t{g} * mg, 32, kN);
+                if (idx[g] == kMxfp4Pad) {
+                    CHECK(all_pos_zero(rows_of(g1, std::size_t{g} * mg, mg, kN)));
+                } else {
+                    CHECK(differing_bits(rows, rows_of(scan, std::size_t{32} * idx[g], 32, kN)) == 0);
+                }
+            }
+            if (n == 8 && mg == 32) {
+                // Eager == trace replay for copied-x grouped mode (decode down compact path).
+                ttnn::MeshDevice* mesh = &device();
+                const ttnn::Tensor traced = filled(DataType::FLOAT32, {1, n, mg, kN});
+                const auto id = ttnn::operations::trace::begin_trace_capture(mesh, ttnn::QueueId(0));
+                ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, sel, traced);
+                ttnn::operations::trace::end_trace_capture(mesh, id, ttnn::QueueId(0));
+                const std::vector<std::uint16_t> idx2 = {1, 0, kMxfp4Pad, 1, 0, 1, kMxfp4Pad, 0};
+                ttnn::copy_to_device(ttnn::Tensor::from_vector(idx2, sel.tensor_spec()), sel, ttnn::QueueId(0));
+                ttnn::operations::trace::execute_trace(mesh, id, ttnn::QueueId(0), true);
+                const auto replayed = traced.to_vector<float>();
+                ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, sel, out2);
+                CHECK(differing_bits(replayed, out2.to_vector<float>()) == 0);
+                ttnn::operations::trace::release_trace(mesh, id);
+            }
+        }
+    }
+
+    TEST_CASE("device: grouped copied x nb>1 with column chunking: bitwise scan, repro, replay") {
+        // Fixture-sized (K = 1536, N = 512, Mg = 128, n = 64 -> kt = 48, nt = 16, mt = 4, kb = 24, nb = 2;
+        // 62 active units -> core 0 span = 10 > kMxfp4MaxPartCols = 8) so the nb > 1 column-chunking
+        // (8 + 2 re-read of x_u and cb_part reuse) path is exercised on device.
+        constexpr std::uint32_t kK = 1536, kN = 512, kMg = 128, kGroups = 64;
+        constexpr std::uint32_t kKt = kK / 32, kNt = kN / 32, kMt = kMg / 32;
+        const auto grid = device().compute_with_storage_grid_size();
+        const auto cores = static_cast<std::uint32_t>(grid.x * grid.y);
+        CHECK(kKt / mxfp4_block_k(kKt, kMt) > 1);
+        CHECK(mxfp4_part_cols(kGroups, kNt, cores) == kMxfp4MaxPartCols);
+
+        std::vector<std::uint16_t> idx(kGroups);
+        for (std::uint32_t g = 0; g < kGroups; ++g) {
+            idx[g] = (g == 0 || g == kGroups - 1) ? kMxfp4Pad : static_cast<std::uint16_t>(g & 1U);
+        }
+        const auto units = static_cast<std::uint32_t>(mxfp4_grouped_units(idx).size());
+        const Mxfp4Items core0 = mxfp4_item_range(units, kNt, cores, 0);
+        CHECK(std::min(kNt - (core0.first % kNt), core0.count) > kMxfp4MaxPartCols);
+
+        const auto p0 = make_coded_pages(kN, kK, 201);
+        const auto p1 = make_coded_pages(kN, kK, 202);
+        const ttnn::Tensor w = slot_tensor({p0, p1});
+        const auto x32 = fp8_rows(32, kK, 203, 1.0F);
+        const ttnn::Tensor scan_x = tile_tensor(x32, DataType::BFLOAT16, {1, 1, 32, kK});
+        const ttnn::Tensor scan_out = filled(DataType::FLOAT32, {1, 2, 32, kN});
+        ttiom::ops::mxfp4_matmul(Mxfp4Mode::scan, scan_x, w, mask_tensor({1.0F, 1.0F}), scan_out);
+        const auto scan = scan_out.to_vector<float>();
+
+        std::vector<float> x(std::size_t{kGroups} * kMg * kK, 0.0F);
+        for (std::uint32_t g = 0; g < kGroups; ++g) {
+            std::copy(x32.begin(), x32.end(), x.begin() + (std::ptrdiff_t{g} * kMg * kK));
+        }
+        const ttnn::Tensor xt = tile_tensor(x, DataType::BFLOAT16, {1, kGroups, kMg, kK});
+        ttnn::Tensor sel = index_tensor(idx);
+        const ttnn::Tensor out1 = filled(DataType::FLOAT32, {1, kGroups, kMg, kN});
+        const ttnn::Tensor out2 = filled(DataType::FLOAT32, {1, kGroups, kMg, kN});
+        ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, sel, out1);
+        ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, sel, out2);
+        const auto g1 = out1.to_vector<float>();
+        const auto g2 = out2.to_vector<float>();
+        CHECK(differing_bits(g1, g2) == 0);  // run-to-run identical
+        for (std::uint32_t g = 0; g < kGroups; ++g) {
+            const auto rows = rows_of(g1, std::size_t{g} * kMg, 32, kN);
+            if (idx[g] == kMxfp4Pad) {
+                CHECK(all_pos_zero(rows_of(g1, std::size_t{g} * kMg, kMg, kN)));
+            } else {
+                CHECK(differing_bits(rows, rows_of(scan, std::size_t{32} * idx[g], 32, kN)) == 0);
+            }
+        }
+
+        // Eager == trace replay for nb > 1 column-chunking group-parallel path.
+        ttnn::MeshDevice* mesh = &device();
+        const ttnn::Tensor traced = filled(DataType::FLOAT32, {1, kGroups, kMg, kN});
+        const auto id = ttnn::operations::trace::begin_trace_capture(mesh, ttnn::QueueId(0));
+        ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, sel, traced);
+        ttnn::operations::trace::end_trace_capture(mesh, id, ttnn::QueueId(0));
+        std::vector<std::uint16_t> idx2(kGroups);
+        for (std::uint32_t g = 0; g < kGroups; ++g) {
+            idx2[g] = (g == 1 || g == kGroups - 2) ? kMxfp4Pad : static_cast<std::uint16_t>((g + 1U) & 1U);
+        }
+        ttnn::copy_to_device(ttnn::Tensor::from_vector(idx2, sel.tensor_spec()), sel, ttnn::QueueId(0));
+        ttnn::operations::trace::execute_trace(mesh, id, ttnn::QueueId(0), true);
+        const auto replayed = traced.to_vector<float>();
+        ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, sel, out2);
+        CHECK(differing_bits(replayed, out2.to_vector<float>()) == 0);
         ttnn::operations::trace::release_trace(mesh, id);
     }
 

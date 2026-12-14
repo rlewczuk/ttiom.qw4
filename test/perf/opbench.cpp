@@ -2055,6 +2055,37 @@ void add_mxfp4_matmul(Table& t) {
             grouped("grouped-shared-g8-pad6", mx_padded(6, 8, kQwenSlots, true), true);
             grouped("grouped-shared-g6", mx_spread(6, kQwenSlots), true);
         }
+        // Qwen's prefill grouped shapes (PREFILL-MOE-PASSES): [n, Mg] pairs covering the main passes
+        // ([32, 128], [64, 64], [128, 32]) and the common smaller buckets ([16, 128], [32, 64], [32, 32]).
+        struct PrefillShape {
+            std::uint32_t n, mg;
+        };
+        for (const PrefillShape ps : {PrefillShape{32, 128}, {64, 64}, {128, 32}, {16, 128}, {32, 64}, {32, 32}}) {
+            const std::uint32_t count = std::max(kQwenSlots, ps.n);
+            const auto make = [=](ttnn::MeshDevice& d) {
+                const Tensor w = mx_slots(d, m, MxForm::mxfp4, count);
+                const std::vector<std::uint32_t> slots = mx_spread(ps.n, count);
+                const std::vector<std::uint16_t> idx(slots.begin(), slots.end());
+                const Tensor it =
+                    Tensor::from_vector(idx, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1, 1, 1, ps.n}), &d);
+                const std::vector<float> x = mx_fp8_rows(std::size_t{ps.n} * ps.mg, m.k, 19 + ps.mg + ps.n, sigma);
+                const Tensor xt = mx_x(d, x, {1, ps.n, ps.mg, m.k});
+                const Tensor out = zeros(d, {1, ps.n, ps.mg, m.n}, odt);
+                std::vector<std::uint32_t> groups(ps.n);
+                std::iota(groups.begin(), groups.end(), 0U);
+                return Case{
+                    .run = [=] { ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, it, out); },
+                    .check = [=] { return mx_check(out, x, m, ps.mg, groups, groups, slots, MxForm::mxfp4, count); },
+                    .against = "fp64 host",
+                    .bound = mx_bound(odt)};
+            };
+            t.push_back(
+                {std::format("mxfp4_matmul/qwen-{}-prefill-mg{}-g{}", m.name, ps.mg, ps.n),
+                 20,
+                 bytes(m, ps.n),
+                 make,
+                 ps.n * ps.mg});
+        }
     }
 }
 

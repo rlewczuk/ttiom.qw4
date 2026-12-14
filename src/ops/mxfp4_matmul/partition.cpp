@@ -39,6 +39,21 @@ Mxfp4Items mxfp4_items(std::uint32_t unit, std::uint32_t nt, std::uint32_t cores
 
 std::uint32_t mxfp4_max_items(std::uint32_t nt, std::uint32_t cores) { return (nt + cores - 1) / cores; }
 
+Mxfp4Items mxfp4_item_range(std::uint32_t units, std::uint32_t nt, std::uint32_t cores, std::uint32_t core) {
+    const std::uint32_t total = units * nt;
+    const std::uint32_t base = total / cores;
+    const std::uint32_t rem = total % cores;
+    const std::uint32_t first = (core * base) + (core < rem ? core : rem);
+    const std::uint32_t count = base + (core < rem ? 1U : 0U);
+    return {first, count};
+}
+
+std::uint32_t mxfp4_part_cols(std::uint32_t select_len, std::uint32_t nt, std::uint32_t cores) {
+    const std::uint64_t total = std::uint64_t{select_len} * nt;
+    const auto max_per_core = static_cast<std::uint32_t>((total + cores - 1) / cores);
+    return std::max<std::uint32_t>(1U, std::min({nt, max_per_core, kMxfp4MaxPartCols}));
+}
+
 Mxfp4Rect mxfp4_mcast_rect(std::span<const std::pair<std::uint32_t, std::uint32_t>> coords, std::uint32_t grid_y) {
     if (coords.empty()) {
         throw std::invalid_argument("mxfp4_matmul: no cores");
