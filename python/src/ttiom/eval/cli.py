@@ -21,6 +21,7 @@ from ttiom.eval import (
     matrix,
     quality,
     repro,
+    retrieval,
     scope,
     server_speed,
     speed,
@@ -178,6 +179,12 @@ COMMANDS: dict[str, Command] = {
         batch.add_quality_arguments,
         batch.run_quality,
         7200,
+    ),
+    "retrieval": Command(
+        "planted-fact retrieval at long context in Reproducible Mode",
+        retrieval.add_arguments,
+        retrieval.run,
+        5400,
     ),
 }
 

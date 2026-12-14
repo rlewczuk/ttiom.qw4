@@ -188,6 +188,62 @@ def _long_sample(args: argparse.Namespace) -> int:
     return 0
 
 
+# retrieval-sample
+
+
+def _retrieval_sample_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--context-length", metavar="L", type=_count(2), required=True, help="context length L")
+    parser.add_argument("--out", metavar="DIR", type=Path, help="default: $TTIOM_DATA_DIR/teacher-qwen4/retrieval/<L>")
+    parser.add_argument("--record", action="store_true", help="write the result into the manifest (first build only)")
+
+
+def _retrieval_sample(args: argparse.Namespace) -> int:
+    manifest = json.loads(sessions.RETRIEVAL_MANIFEST.read_text())
+    recipe = manifest["recipe"]
+    entry = sources.FileEntry(recipe["dataset"], recipe["path"], recipe["size"], recipe["sha256"], recipe["url"])
+    root = paths.data_dir() / "teacher-qwen4"
+    parquet, _ = sources.fetch_file(entry, root / "sources")
+    sample = sessions.retrieval_sample(
+        parquet,
+        recipe["seed"],
+        args.context_length,
+        recipe["effort"],
+        recipe["filters"],
+        reserve=recipe.get("reserve", 8192),
+    )
+    out = args.out or root / "retrieval" / str(args.context_length)
+    out.mkdir(parents=True, exist_ok=True)
+    data = {"version": "v1", "seg_tokens": len(sample.ids), "tokenizer": PINS["tiktoken.model"]}
+    ids.write_ids(out / "prompt.ids.json", {**data, "segments": [{"name": "prompt", "ids": sample.ids}]})
+    result = sessions.retrieval_manifest_result(sample)
+    (out / "sample.json").write_text(json.dumps(result, indent=1) + "\n")
+    print(
+        f"wrote {out}: L={args.context_length}, {len(sample.ids)} ids "
+        f"({result['fill_share']:.1%}), {len(sample.repositories)} repos, {len(sample.trajectory_ids)} trajectories"
+    )
+    key = str(args.context_length)
+    if args.record:
+        manifest.setdefault("results", {})[key] = result
+        sessions.RETRIEVAL_MANIFEST.write_text(json.dumps(manifest, indent=1) + "\n")
+        print(f"recorded L={args.context_length} in {sessions.RETRIEVAL_MANIFEST}")
+        return 0
+    expected = manifest.get("results", {}).get(key)
+    if expected is None:
+        print(
+            f"ttiom-quality: error: no entry for L={args.context_length} in {sessions.RETRIEVAL_MANIFEST}",
+            file=sys.stderr,
+        )
+        return 1
+    difference = _first_difference(result, expected)
+    if difference is not None:
+        print(
+            f"ttiom-quality: error: {difference} differs from {sessions.RETRIEVAL_MANIFEST} (L={args.context_length})",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 # fill-ids
 
 
@@ -217,6 +273,11 @@ COMMANDS: dict[str, Command] = {
         "build the Qwen Teacher's long coding-session sample from its recipe (data/teacher/qwen4-long.json)",
         _long_sample_arguments,
         _long_sample,
+    ),
+    "retrieval-sample": Command(
+        "build a planted-fact retrieval prompt at context length L from its recipe (data/teacher/qwen4-retrieval.json)",
+        _retrieval_sample_arguments,
+        _retrieval_sample,
     ),
     "fill-ids": Command(
         "concatenate and cycle source ids files to N tokens in the ttiom.quality.ids format",

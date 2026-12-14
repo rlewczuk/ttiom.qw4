@@ -323,8 +323,9 @@ END_KEYS = {"time", "load1", "io_full_avg10", "io_full_avg60", "cached", "nvme_t
 
 
 def test_every_command_accepts_cold():
+    required_args = {"abba": ["--kind", "speed"], "retrieval": ["--sample", "s"]}
     for name in cli.COMMANDS:
-        required = ["--kind", "speed"] if name == "abba" else []
+        required = required_args.get(name, [])
         assert cli.parser().parse_args([name, *required, "--fake", "--cold"]).cold is True, name
         assert cli.parser().parse_args([name, *required, "--fake"]).cold is False, name
 

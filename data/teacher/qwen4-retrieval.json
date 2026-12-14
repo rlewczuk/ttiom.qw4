@@ -1,0 +1,182 @@
+{
+ "recipe": {
+  "dataset": "nvidia/Open-SWE-Traces",
+  "license": "CC-BY-4.0",
+  "revision": "4fa4c2ae9afc6b397bc50391d43450c79993c138",
+  "path": "data/opencode/qwen38_flash_next/swe-rebench-v2/train-00000-of-00009.parquet",
+  "size": 193890071,
+  "sha256": "c8415d9b041ae1f712dadea4ad02b2be20eda1aa85a68a0c0ada7fa71cb510b9",
+  "url": "https://huggingface.co/datasets/nvidia/Open-SWE-Traces/resolve/4fa4c2ae9afc6b397bc50391d43450c79993c138/data/opencode/qwen38_flash_next/swe-rebench-v2/train-00000-of-00009.parquet",
+  "filters": {
+   "resolved": 1,
+   "licenses": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause"
+   ]
+  },
+  "seed": "ttiom-qwen4-retrieval-1",
+  "effort": "xhigh",
+  "depths": [
+   0.02,
+   0.1,
+   0.25
+  ],
+  "reserve": 8192
+ },
+ "results": {
+  "524288": {
+   "context_length": 524288,
+   "prompt_tokens": 498226,
+   "fill_share": 0.950291,
+   "facts": [
+    {
+     "key": "build_id",
+     "value": "242-REJ-P7EQ",
+     "token_position": 10128,
+     "depth": 0.020328
+    },
+    {
+     "key": "metrics_port",
+     "value": "42317",
+     "token_position": 49917,
+     "depth": 0.100189
+    },
+    {
+     "key": "archive_bucket",
+     "value": "ops-archive-25561220",
+     "token_position": 124583,
+     "depth": 0.250053
+    }
+   ],
+   "question": "From the session notes above, report the exact value for each key, one per line as `key: value`:\n- build_id (build id)\n- metrics_port (metrics port)\n- archive_bucket (archive bucket)",
+   "repositories": [
+    "QCoDeS/Qcodes",
+    "openfaas/faas-cli",
+    "skeletonlabs/floating-ui-svelte",
+    "pydata/sparse",
+    "jhipster/generator-jhipster",
+    "electron-userland/electron-forge",
+    "keon/algorithms",
+    "knative/client",
+    "i18next/i18next-parser",
+    "digitalocean/pynetbox",
+    "MoOx/phenomic"
+   ],
+   "trajectory_ids": [
+    "bbb23de4-68b8-47f5-a9f5-ff8961c9810d",
+    "ca81f356-8059-44f8-afd9-329cb4563c7b",
+    "146f77b6-b2e0-4023-9bf2-48914aeb7ce9",
+    "0a730a20-7b8a-4cdd-8b42-7db623b4384d",
+    "34cb3c6a-6048-496f-9d39-911ceaf5188e",
+    "17936fd9-3e35-4c2c-a2bd-31a5ed045c27",
+    "8a3f20f0-266e-4663-89c0-9cfe31ecf3d3",
+    "a3f2b23c-4959-4f95-8e60-b12cfe22211e",
+    "f6af2bd2-4561-4f6c-8616-5e903e81300b",
+    "41b084f8-bfbe-426d-827a-24ab6adb8054",
+    "1118ef1e-53ec-4e1d-bfe1-9325c95cc418",
+    "c3d54f70-c087-4fe2-865a-e558c47ca460",
+    "e9bffc95-7989-4599-8188-0c84d745e748",
+    "65bb5011-2391-4870-873a-4d9d34dd07ff"
+   ],
+   "messages": 988,
+   "sha256": {
+    "ids_u32le": "d0b5f2f530e7d4c8f62d54f479b90e49e44ef484548413e8165c521929397f39"
+   },
+   "pins": {
+    "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+    "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+    "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+    "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18"
+   }
+  },
+  "1048576": {
+   "context_length": 1048576,
+   "prompt_tokens": 998410,
+   "fill_share": 0.952158,
+   "facts": [
+    {
+     "key": "build_id",
+     "value": "242-REJ-P7EQ",
+     "token_position": 23911,
+     "depth": 0.023949
+    },
+    {
+     "key": "metrics_port",
+     "value": "42317",
+     "token_position": 101876,
+     "depth": 0.102038
+    },
+    {
+     "key": "archive_bucket",
+     "value": "ops-archive-25561220",
+     "token_position": 252219,
+     "depth": 0.252621
+    }
+   ],
+   "question": "From the session notes above, report the exact value for each key, one per line as `key: value`:\n- build_id (build id)\n- metrics_port (metrics port)\n- archive_bucket (archive bucket)",
+   "repositories": [
+    "QCoDeS/Qcodes",
+    "openfaas/faas-cli",
+    "skeletonlabs/floating-ui-svelte",
+    "pydata/sparse",
+    "jhipster/generator-jhipster",
+    "electron-userland/electron-forge",
+    "keon/algorithms",
+    "knative/client",
+    "i18next/i18next-parser",
+    "digitalocean/pynetbox",
+    "MoOx/phenomic",
+    "palantir/policy-bot",
+    "aliyun/fun",
+    "neet/masto.js",
+    "badgateway/oauth2-client",
+    "wntrblm/nox",
+    "brettcannon/gidgethub",
+    "github/issue-metrics",
+    "bytedance/sonic",
+    "timothycrosley/isort"
+   ],
+   "trajectory_ids": [
+    "bbb23de4-68b8-47f5-a9f5-ff8961c9810d",
+    "ca81f356-8059-44f8-afd9-329cb4563c7b",
+    "146f77b6-b2e0-4023-9bf2-48914aeb7ce9",
+    "0a730a20-7b8a-4cdd-8b42-7db623b4384d",
+    "34cb3c6a-6048-496f-9d39-911ceaf5188e",
+    "17936fd9-3e35-4c2c-a2bd-31a5ed045c27",
+    "8a3f20f0-266e-4663-89c0-9cfe31ecf3d3",
+    "a3f2b23c-4959-4f95-8e60-b12cfe22211e",
+    "f6af2bd2-4561-4f6c-8616-5e903e81300b",
+    "41b084f8-bfbe-426d-827a-24ab6adb8054",
+    "1118ef1e-53ec-4e1d-bfe1-9325c95cc418",
+    "c3d54f70-c087-4fe2-865a-e558c47ca460",
+    "e9bffc95-7989-4599-8188-0c84d745e748",
+    "65bb5011-2391-4870-873a-4d9d34dd07ff",
+    "6a98aec9-5477-4dcf-9280-0b94d93594af",
+    "baedd266-f9ca-4aff-9309-d115df763995",
+    "be32e32e-92a7-48d6-aaed-37aaa7f0081b",
+    "58d020f5-f0c0-44c7-ac53-395193578016",
+    "23c1bcd1-6fb5-450e-932d-0ce0d3d95227",
+    "306dbc30-40a6-4e33-adc8-abd52c4434d6",
+    "c1309fcc-d8fa-45c1-8d8c-a6c9e5caa242",
+    "8573c56a-a0b3-49e1-bb7f-b68512a3624b",
+    "f585eeac-1aa3-4bca-9926-9a65b379ee36",
+    "311817f0-f5e8-47af-ba35-bf296e3a3fdd",
+    "cf4650a5-77ae-4a7a-b484-636c61292103",
+    "f2ca8eb4-4dbd-4b1f-a1bc-815280c00b71",
+    "edfba806-0483-4772-9a89-5cd7faa92a3f"
+   ],
+   "messages": 1833,
+   "sha256": {
+    "ids_u32le": "14dce1e4739bcf1c6dee2dd1f0e666aa84dbe0610de096f568794dcd93c1718f"
+   },
+   "pins": {
+    "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+    "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
+    "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+    "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18"
+   }
+  }
+ }
+}

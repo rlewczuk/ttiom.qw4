@@ -440,8 +440,9 @@ def test_real_scope_oom_is_detected(tmp_path):
 
 
 def test_every_command_takes_cap_and_cores():
+    required_args = {"abba": ["--kind", "speed"], "retrieval": ["--sample", "s"]}
     for name, command in cli.COMMANDS.items():
-        cmd = [name, "--kind", "speed"] if name == "abba" else [name]
+        cmd = [name, *required_args.get(name, [])]
         if not command.cell:  # matrix: its own --cores list and --caps
             assert cli.main([*cmd, "--fake", "--dry-run", "--cap-gib", "64"]) == 2, name
             continue

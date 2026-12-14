@@ -82,6 +82,8 @@ What Qwen's quality is measured on (CEILING, QUANT-*, CALIB, QWEN-RUNS read it):
 | `data/teacher/qwen4-long.json` | the long sample's recipe (Open-SWE-Traces' opencode shard 0 pinned by revision, size and sha256; filters `resolved` 1 and MIT/Apache-2.0/BSD; seed, target 262,144, effort xhigh) and its recorded result (repository, trajectory ids, tokens, shares by category and segment tag for the whole and the last 2,048 positions, sha256 of `long.txt` and of the ids as u32 LE, the four tokenizer and encoder pins) |
 | `$TTIOM_DATA_DIR/teacher-qwen4/sources/` | the pinned parquet (194 MB) |
 | `$TTIOM_DATA_DIR/teacher-qwen4/long/` | `long.ids.json` (one segment `long`), `long.txt` (for reading only: never re-tokenize it), and their Teacher rows |
+| `data/teacher/qwen4-retrieval.json` | the planted-fact retrieval samples' recipe (same pinned parquet and filters, seed `ttiom-qwen4-retrieval-1`, effort `xhigh`, depths 2/10/25 %, reserve 8,192) and recorded results for 524,288 and 1,048,576 (prompt tokens, fill share, facts with key/value/position/depth, question, repositories and trajectory ids in order, ids u32 LE sha256, pins) |
+| `$TTIOM_DATA_DIR/teacher-qwen4/retrieval/<L>/` | `prompt.ids.json` (one segment `prompt`) and `sample.json` for `ttiom-eval retrieval --sample DIR` |
 | `$TTIOM_DATA_DIR/teacher-qwen4/set/` | the Teacher rows of `qwen4.ids.json` |
 | `$TTIOM_DATA_DIR/teacher-qwen4/ceiling/{set,long}/` | CEILING's four-part ceiling rows, copied unchanged from its runs `set-r3-four` and `long-r3-four`: precision `bf16+fp32:hc,qsa,indexer,router` (bf16 compute, fp32 for hc, qsa, indexer and router); long with `--last 2048`. The quantized target is paired against them (`ttiom-eval quality --baseline`, `docs/PERF.md` § Quality fields) |
 | `$TTIOM_DATA_DIR/expert-packs-qwen4/` | REAL-BUILD's records of the real Coded Packs: `fixture-m2d1/` (QUANT-METHODS' GPU fixture of M2, four `L{ll}.E{eee}.npz` and `README.json`; `python/tests/convert/test_expert_packs_model.py`'s fixture check), `expert-stats.manifest.json` (the statistics' manifest; its sha256 is `coded-pack.gguf`'s `ttiom-coded.quant`), `rows/<run>/` (Teacher rows of the checkpoint with each pack's decoded experts, `decoded_checkpoint.py`: `mx-*` `coded-pack.gguf`, `b8-*` `coded-pack-bfp8.gguf`; `-set-fp32`, `-set-ceil`, `-long-ceil`; `decoded.json` beside each) and the `batch` plans |
@@ -92,6 +94,9 @@ The long sample (`ttiom.quality.sessions`) chains the kept trajectories of one r
 ```sh
 uv run --project python ttiom-quality long-sample [--out DIR]   # fetch, build, write long.ids.json and long.txt (~10 s);
                                                                # exit 1 naming the first field that differs from the manifest
+uv run --project python ttiom-quality retrieval-sample --context-length L [--out DIR] [--record]
+                                                               # build prompt.ids.json and sample.json for L (524288, 1048576);
+                                                               # verifies against data/teacher/qwen4-retrieval.json
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 1200 \
     scripts/qwen4-teacher rows --ids data/teacher/qwen4.ids.json --out $TTIOM_DATA_DIR/teacher-qwen4/set
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 3600 \

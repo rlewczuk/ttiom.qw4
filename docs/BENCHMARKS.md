@@ -28,6 +28,39 @@ Per segment (`default`; conf. top-1 / top-1 / KL, ceiling in brackets): code 99.
 - **The miss is the expert quantization's, not the device's.** Paired against the same MXFP4 pack run in HF at ceiling precision (`expert-packs-qwen4/rows/mx-set-ceil`: 97.87 % / 89.69 % / 0.0923), `default` is +0.09 pp [−0.15, +0.33] confident top-1 and +0.0089 [+0.0019, +0.0176] KL.
 - Reproducible Mode repeats exactly on Qwen (`ttiom-eval repro`: 3 × 256 tokens, two engines, identical). Speed on this build, not final: prefill 330 tok/s, decode 7.9 tok/s on the 8,192-id prompt (`ttiom-eval speed`; subsequent speed fixes such as `DECODE-MOE-COMPACT` are recorded in `docs/PERF.md` § Decode Hot Experts compact).
 
+## Qwen long-context quality and retrieval
+
+### Long-sample quality
+
+Last 2,048 positions (1,398 confident, Teacher margin > 1 nat) of `long.ids.json` (263,604 tokens; `data/teacher/qwen4-long.json` tail composition: reasoning 95.07 %, tool calls 3.56 %, content 1.27 %, frame 0.10 %) against the fp32 Teacher, paired against CEILING's four-part long-sample ceiling (`$TTIOM_DATA_DIR/teacher-qwen4/ceiling/long`, 64-position blocks, 4,000 resamples, 95 % CI). Run on `ttb1` (2026-12-14, 16 cores, `--cap-gib default` = 46.8 GiB, peak RSS 20.5 GiB, 1 Session, `context_length` 524,288, `host.form` mxfp4, `qwen4.kv_format` bfp8_b, `qwen4.fp32` hc,qsa,indexer,router, `--prefix-prefill`):
+
+```sh
+uv run --project python ttiom-eval quality --model-dir "$TTIOM_QWEN4_MODEL_DIR" --teacher-set long --last 2048 \
+    --configs default --set context_length=524288 --cap-gib default \
+    --baseline "$TTIOM_DATA_DIR/teacher-qwen4/ceiling/long" --prefix-prefill --timeout 7200
+```
+
+| configuration | L | positions | conf. top-1 | top-1 | KL | KL p99 | Δconf. top-1 vs ceiling | ΔKL vs ceiling |
+|:--|--:|--:|--:|--:|--:|--:|:--|:--|
+| ceiling (CEILING, `bf16+fp32:hc,qsa,indexer,router`) | — | 2,048 | 100.00 % | 97.51 % | 0.0041 | 0.040 | | |
+| `default` (MXFP4, BFP8_b KV, `--prefix-prefill`) | 524,288 | 2,048 | 99.79 % | 93.65 % | 0.02398 | 0.1669 | −0.21 pp [−0.49, +0.00] | +0.0199 [+0.0178, +0.0219] |
+
+- Δtop-1 vs ceiling: −3.86 pp [−5.03, −2.69]; PPL 2.637 (Teacher 2.653). The KL gate (`≤ ceiling + 0.015 = 0.0191`) is missed by +0.0049 on the point estimate; accepted by user decision (2026-12-14) as consistent with MXFP4 expert quantization.
+
+### Planted-fact retrieval
+
+Three unique facts (`build_id`, `metrics_port`, `archive_bucket`) planted in tool results at 2 %, 10 %, and 25 % of the fill target inside chained Open-SWE-Traces coding sessions (`data/teacher/qwen4-retrieval.json`, `ttiom-quality retrieval-sample`), evaluated in Reproducible Mode (`reproducible=true`, greedy, `max_tokens` 8,192) on `ttb1` (`--cap-gib default`, peak RSS 17.7 GiB):
+
+```sh
+uv run --project python ttiom-eval retrieval --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+    --sample "$TTIOM_DATA_DIR/teacher-qwen4/retrieval/<L>" --cap-gib default --timeout 9000
+```
+
+| L | prompt tokens | fill share | facts retrieved (depths) | completion tokens | TTFT (info) |
+|--:|--:|--:|:--|--:|--:|
+| 524,288 | 498,226 | 95.03 % | 3/3 (2.03 %, 10.02 %, 25.01 %) | 358 | 351.6 s |
+| 1,048,576 | 998,410 | 95.22 % | 3/3 (2.39 %, 10.20 %, 25.26 %) | 273 | 915.3 s |
+
 ## Prompt Cache
 
 Agent harness hit ratios: `docs/PROMPT-CACHE.md` § Tested.
@@ -69,6 +102,6 @@ Each engine run is its own `scripts/device-run --device --ram` job, which the to
 
 The speed prompts are committed in `python/src/ttiom/eval/data/qwen4/`; `uv run --project python ttiom-quality speed-ids --model qwen4 [--prompt-tokens 32768]` rewrites an ids file from its text.
 
-More commands: `matrix` (cores × cap × Host Form, resumable, `--dry-run`), `abba` (paired comparison of two settings or builds), `cache-restore`, `server-speed`, `constrained-speed`, `drift`; `ttiom-eval <command> --help`, and `docs/PERF.md` for the method. Exit 0: the tool completed, whatever the numbers; 1: a tool or engine failure; 2: a usage error.
+More commands: `matrix` (cores × cap × Host Form, resumable, `--dry-run`), `abba` (paired comparison of two settings or builds), `retrieval` (planted-fact retrieval at 512k/1M in Reproducible Mode), `cache-restore`, `server-speed`, `constrained-speed`, `drift`; `ttiom-eval <command> --help`, and `docs/PERF.md` for the method. Exit 0: the tool completed, whatever the numbers; 1: a tool or engine failure; 2: a usage error.
 
 Every report goes to `$TTIOM_DATA_DIR/eval/<YYYYMMDD-HHMMSS>-<kind>/` (or `--out`): `summary.json` and `summary.md`, each configuration's engine events, and a line in `$TTIOM_DATA_DIR/eval/history.jsonl`. `host.memlock_ok` is false when a run had `memory.lock_host_variants` off; where the machine has swap that can change its speed. For a long run turn off systemd-oomd (`docs/SETUP.md`).

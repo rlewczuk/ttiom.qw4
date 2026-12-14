@@ -242,3 +242,86 @@ def test_manifest_result(tmp_path, enc):
     whole, tail = r["shares"]["whole"], r["shares"]["last_2048"]
     assert sum(whole["categories"].values()) == pytest.approx(1.0, abs=1e-5)
     assert tail == whole  # shorter than 2,048 ids: the tail is the whole
+
+
+# retrieval_sample
+
+
+def retrieval_corpus() -> list[dict]:
+    """Multiple repositories, each too short alone for L=4000, so retrieval_sample must chain across repos."""
+    rows = []
+    for r in ("o/alpha", "o/beta", "o/gamma"):
+        for n in range(4):
+            rows.append(row(f"{r.split('/')[1]}-{n}", r, think="t" * 15, result="r" * 50, steps=4))
+    rows.append(row("bad", "o/alpha", resolved=0, think="t", result="r" * 50, steps=2))
+    rows.append(row("gpl", "o/gpl", license="GPL-3.0", think="t", result="r" * 50, steps=2))
+    return rows
+
+
+def test_retrieval_sample_window_facts_prompt_and_determinism(tmp_path, enc):
+    path = write_parquet(tmp_path / "r.parquet", retrieval_corpus())
+    L, reserve = 4000, 64
+    a = sessions.retrieval_sample(path, sessions.RETRIEVAL_SEED, L, "xhigh", FILTERS, encoder=enc, reserve=reserve)
+    b = sessions.retrieval_sample(path, sessions.RETRIEVAL_SEED, L, "xhigh", FILTERS, encoder=enc, reserve=reserve)
+    assert sessions.retrieval_manifest_result(a) == sessions.retrieval_manifest_result(b)
+    # Length window: [ceil(0.95 * L), L - reserve]
+    target = 3800
+    assert target <= len(a.ids) <= L - reserve
+    # Chained across repositories, first system/tools kept, later trajectories from user
+    assert len(a.repositories) >= 2
+    assert len(a.trajectory_ids) >= 3
+    systems = [m for m in a.messages if m["role"] == "system"]
+    assert len(systems) == 1
+    # Three facts at 2%, 10%, 25% of target, each value once in rendered text
+    assert len(a.facts) == 3
+    assert [f.key for f in a.facts] == ["build_id", "metrics_port", "archive_bucket"]
+    for fact in a.facts:
+        assert a.text.count(fact.value) == 1
+        assert fact.token_position >= 0
+        assert fact.depth == pytest.approx(fact.token_position / len(a.ids))
+        assert fact.token_position < len(a.ids)
+    assert a.facts[0].token_position < a.facts[1].token_position < a.facts[2].token_position
+    # Question is the last message and generation prompt ends the ids
+    assert a.messages[-1]["role"] == "user"
+    assert a.messages[-1]["content"] == a.question
+    for fact in a.facts:
+        assert fact.key in a.question
+        assert fact.value not in a.question
+    gen_prompt = enc.tok.tokenize_segment("<|im_start|>assistant\n<think>", allow_special=True)
+    assert a.ids[-len(gen_prompt) :] == gen_prompt
+    assert enc.tok.decode(a.ids) == a.text
+    # Cut is minimal: previous assistant message + question + gen_prompt is < target
+    body = a.messages[:-1]
+    assert body[-1]["role"] == "assistant"
+    prev_asst = max(i for i, m in enumerate(body[:-1]) if m["role"] == "assistant")
+    prev_render = sessions.render_tagged(
+        [*body[: prev_asst + 1], a.messages[-1]], "xhigh", encoder=enc, add_generation_prompt=True
+    )
+    assert len(prev_render.ids) < target
+
+
+def test_retrieval_sample_avoids_colliding_fact_value(tmp_path, enc):
+    rows = retrieval_corpus()
+    base = write_parquet(tmp_path / "base.parquet", rows)
+    first_val = (
+        sessions.retrieval_sample(base, sessions.RETRIEVAL_SEED, 4000, "xhigh", FILTERS, encoder=enc, reserve=64)
+        .facts[0]
+        .value
+    )
+    rows[0]["messages"][3]["content"] += f" {first_val}"
+    path = write_parquet(tmp_path / "coll.parquet", rows)
+    s = sessions.retrieval_sample(path, sessions.RETRIEVAL_SEED, 4000, "xhigh", FILTERS, encoder=enc, reserve=64)
+    tok_fact = next(f for f in s.facts if f.key == "build_id")
+    assert tok_fact.value != first_val
+    assert s.text.count(tok_fact.value) == 1
+
+
+def test_retrieval_sample_fails_naming_overshooting_message(tmp_path, enc):
+    """When the assistant message that crosses 0.95*L pushes the prompt past L - reserve, fail naming the message."""
+    rows = [
+        row("t0", "o/a", think="t" * 10, result="r" * 80, steps=4),
+        row("t1", "o/b", think="z" * 1500, result="r" * 80, steps=2),
+    ]
+    path = write_parquet(tmp_path / "over.parquet", rows)
+    with pytest.raises(ValueError, match=r"message \d+"):
+        sessions.retrieval_sample(path, "seed-over", 2500, "xhigh", FILTERS, encoder=enc, reserve=64)

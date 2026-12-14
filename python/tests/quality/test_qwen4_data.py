@@ -4,6 +4,7 @@ $TTIOM_DATA_DIR/teacher-qwen4/ (each test skips while its directory is absent)."
 
 import hashlib
 import json
+import math
 
 import pytest
 
@@ -142,3 +143,42 @@ def test_pair_reproduces_quant_methods_set_ceil():
     level = {k: [round(100 * (1 + p[k][x]), 2) for x in ("delta", "lo", "hi")] for k in ("top1", "top1_confident")}
     assert level == {"top1": [94.23, 93.24, 95.20], "top1_confident": [99.49, 99.10, 99.80]}
     assert [round(p["kl"][x], 4) for x in ("delta", "lo", "hi")] == [0.0381, 0.0244, 0.0545]
+
+
+def test_the_committed_retrieval_manifest():
+    m = json.loads(sessions.RETRIEVAL_MANIFEST.read_text())
+    recipe, results = m["recipe"], m["results"]
+    assert recipe["seed"] == sessions.RETRIEVAL_SEED
+    assert recipe["effort"] == "xhigh"
+    assert recipe["filters"] == sessions.FILTERS
+    for length in (524_288, 1_048_576):
+        r = results[str(length)]
+        assert math.ceil(0.95 * length) <= r["prompt_tokens"] <= length - 8192
+        assert len(r["facts"]) == 3
+        assert len(r["repositories"]) >= 2
+
+
+@pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_QWEN4_CHECKPOINT_DIR")
+@pytest.mark.parametrize("length", [524_288, 1_048_576])
+def test_retrieval_sample_reproduces_manifest(length):
+    # Reason (>10 s under load): builds and tokenizes up to ~1M tokens of real Open-SWE-Traces sessions (~4-9 s quiet).
+    m = json.loads(sessions.RETRIEVAL_MANIFEST.read_text())
+    recipe = m["recipe"]
+    expected = m["results"][str(length)]
+    parquet = paths.data_dir() / "teacher-qwen4" / "sources" / recipe["dataset"] / recipe["path"]
+    if not parquet.exists():
+        pytest.skip(f"{parquet} not fetched")
+    sample = sessions.retrieval_sample(
+        parquet, recipe["seed"], length, recipe["effort"], recipe["filters"], reserve=recipe.get("reserve", 8192)
+    )
+    assert sessions.retrieval_manifest_result(sample) == expected
+    assert math.ceil(0.95 * length) <= len(sample.ids) <= length - 8192
+    for fact in sample.facts:
+        assert sample.text.count(fact.value) == 1
+    g = list(by_id("qwen4").generation_prompt)
+    assert sample.ids[-len(g) :] == g
+    built = paths.data_dir() / "teacher-qwen4" / "retrieval" / str(length)
+    if built.is_dir():
+        assert json.loads((built / "sample.json").read_text()) == expected
+        built_ids = ids.read_ids(built / "prompt.ids.json")["prompt"]
+        assert hashlib.sha256(sessions.ids_bytes(built_ids)).hexdigest() == expected["sha256"]["ids_u32le"]
