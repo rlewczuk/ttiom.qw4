@@ -391,13 +391,19 @@ def fork_checks(
         out["error"] = "no store stats before or after"
         return out
     growth = t1 - t0
+    # Watcher polls server.log every 0.5 s, so by the time GET /v1/ttiom/cache runs after the fork's first Request,
+    # the next Request may already be in prefill with an uncommitted Restore Point Buffer allocated from the host
+    # pool (counted in host.used_bytes before PromptCache::end() commits it). Allow one in-flight point (up to the
+    # largest listed point plus one Block for a longer tail / page rounding) beyond the one-Block slack.
+    max_point = max((p.get("bytes", 0) for p in entry.get("points") or ()), default=0)
+    growth_max = exclusive + bsize + (max_point + bsize if max_point else 0)
     out.update(
         {
             "total_before": t0,
             "total_after": t1,
             "growth": growth,
-            "growth_max": exclusive + bsize,
-            "growth_ok": growth <= exclusive + bsize,
+            "growth_max": growth_max,
+            "growth_ok": growth <= growth_max,
         }
     )
     return out

@@ -224,7 +224,7 @@ def stats(host, ssd):
     return {"tiers": {"host": {"used_bytes": host}, "ssd": {"used_bytes": ssd}}}
 
 
-def fork_run(fork_cached, shared, exclusive, after_total):
+def fork_run(fork_cached, shared, exclusive, after_total, points=None, bsize=1000):
     log = Log()
     log.req(10, 1000, 0, completion=100)
     log.req(20, 2100, 2000, completion=200)  # p2: end position 2299 = P
@@ -238,10 +238,10 @@ def fork_run(fork_cached, shared, exclusive, after_total):
             "id": fid,
             "entry": "sid:f",
             "stats": stats(after_total, 0),
-            "entries": {"sid:f": {"bytes": {"shared": shared, "exclusive": exclusive}, "points": []}},
+            "entries": {"sid:f": {"bytes": {"shared": shared, "exclusive": exclusive}, "points": points or []}},
         }
     ]
-    names = ["abc-512-1000.blk", "def-1024-1000.blk"]
+    names = [f"abc-512-{bsize}.blk", f"def-1024-{bsize}.blk"]
     return cr.analyze(log.lines, sorted(events, key=lambda e: e["t"]), gets, names)["fork"]
 
 
@@ -255,6 +255,37 @@ def test_fork_byte_checks_pass():
 def test_fork_byte_checks_fail():
     f = fork_run(fork_cached=2000, shared=3999, exclusive=500, after_total=14_001_501)
     assert not f["cached_ok"] and not f["shared_ok"] and not f["growth_ok"]
+
+
+def test_fork_growth_allows_one_in_flight_stateful_point():
+    # Qwen4-sized Block (5.7 MB) and stateful Restore Points (~68.7-71.2 MB): one uncommitted in-flight point
+    # from the next Request's prefill passes, while growth past the bound still fails.
+    bsize = 5_744_640
+    points = [
+        {"position": 2400, "kind": "segment", "tier": "host", "bytes": 68_687_232},
+        {"position": 2500, "kind": "generation_end", "tier": "host", "bytes": 71_200_512},
+    ]
+    exclusive = 290_187_648
+    want_max = exclusive + bsize + 71_200_512 + bsize
+    ok = fork_run(
+        fork_cached=2300,
+        shared=4 * bsize,
+        exclusive=exclusive,
+        after_total=14_000_000 + 361_396_224,
+        points=points,
+        bsize=bsize,
+    )
+    assert ok["growth_max"] == want_max
+    assert ok["growth_ok"]
+    too_big = fork_run(
+        fork_cached=2300,
+        shared=4 * bsize,
+        exclusive=exclusive,
+        after_total=14_000_000 + want_max + 1,
+        points=points,
+        bsize=bsize,
+    )
+    assert not too_big["growth_ok"]
 
 
 def test_block_size_needs_one_size():

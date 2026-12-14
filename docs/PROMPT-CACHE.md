@@ -41,6 +41,8 @@ What the Tiers hold per KV form (`src/model/kv_layout.hpp`). An Entry of 100K to
 
 Qwen's point is fixed (Recurrent State, conv states, the Engram history and the indexer's tail); its rows are whole 32-position groups.
 
+`GET /v1/ttiom/cache`'s `tiers.host.used_bytes` reports live 4 KiB-page-aligned allocations in the host pool, including uncommitted Restore Point buffers held by an in-flight Request during prefill before the Request ends and commits them. While a Request is in flight, `tiers.host.used_bytes` can therefore exceed the sum of committed host Blocks and points by its pending prefill points; once idle, it matches the page-rounded sum of committed host objects.
+
 ## Harness settings
 
 Set the identity headers and keys of `docs/SERVER.md` § Clients:
@@ -159,4 +161,4 @@ So the next main Request after each restores from the host Tier and from the SSD
 
 - **Breaks.** Every `cache_break` was on the harness side: omp's forced compaction (`system_edited`) and the omp-chat fork, which branches before its parent's later turns (`reasoning_dropped`). The `render_mismatch` lines were `eos`, with a Restore Point there, except 5 in the opencode run: a generated tool call whose next render tokenizes differently (`tool_call`, `other`, `out_of_reach`), 39–257 tokens recomputed each. `cache_report.py` tags these `ttiom`; their cause, the grammar, the chat format or the model's own token split, is open (Issue 007-QWEN4-35B/QWEN-RUNS/TOOL-CALL-RETOKENIZE).
 - **Restore Points are large.** A Qwen Restore Point carries the recurrent state, ≈ 66 MB plus the KV past the last whole Block. So each fork's own new data was mostly its points, not KV Blocks.
-- **Fork growth.** In both forks the store grew by about one Restore Point (64–71 MB) more than the fork Entry's own bytes. This is an open accounting question (Issue 007-QWEN4-35B/QWEN-RUNS/HOST-TIER-FORK-GROWTH-71MB).
+- **Fork growth.** In both forks, `GET /v1/ttiom/cache` after the fork's first Request showed one Restore Point (71.2 MB in opencode, 70.1 MB in omp-chat) more in `tiers.host.used_bytes` than the fork Entry's exclusive bytes. That is expected: `cache_e2e.py`'s watcher polls `server.log` every 0.5 s, so the harness had already sent the fork's next Request and its prefill had allocated its first Restore Point in the host pool before the GET ran (once idle, `tiers.host.used_bytes` matched the page-rounded committed objects with 0 B residual). `cache_report.py`'s `growth_max` allows one in-flight Restore Point (the Entry's largest listed point plus one Block) beyond its one-Block slack.
