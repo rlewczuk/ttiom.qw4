@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "engine/memory_ledger.hpp"
+#include "model/model.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
 using namespace ttiom::engine;
@@ -523,5 +524,105 @@ TEST_SUITE("memory") {
         CHECK(std::string(prompt_cache_source_name(PromptCacheSource::host_cache)) == "host_cache");
         CHECK(std::string(prompt_cache_source_name(PromptCacheSource::slack)) == "slack");
         CHECK(std::string(prompt_cache_source_name(PromptCacheSource::set)) == "set");
+    }
+
+    TEST_CASE("qwen4 ledger split at 160 GiB cap (S=1 and S=4, C=262,144)") {
+        // docs/architecture.md § 10.8 Qwen4 columns: R = 2,048, MXFP4 (10,240 experts x 1,671,168 B),
+        // host_form_scratch = 25,459,072 B, reserve_floor = 17, 160 GiB cap (171,798,691,840 B).
+        constexpr std::uint64_t kQwenMxfp4Slot = 1'671'168;
+        constexpr std::uint64_t kQwenScratch = 25'459'072;
+        const UsageProfile profile = UsageProfile::load(
+            {.learned = "/nonexistent/usage-profile.learned",
+             .read_only = true,
+             .shipped_only = true,
+             .layers = 40,
+             .experts = 256,
+             .k = 8});
+        auto make_inputs = [&](int sessions) {
+            return LedgerInputs{
+                .cap = kCap,
+                .cap_source = CapSource::set,
+                .sessions = sessions,
+                .context_length = 262'144,
+                .chunk_tokens = 2'048,
+                .promotion_staging_bytes = 16'711'680,
+                .layers = 40,
+                .experts = 256,
+                .model = ttiom::models::qwen4::ledger(),
+                .slot_bytes = std::vector<std::uint64_t>(std::size_t{40} * 256, kQwenMxfp4Slot),
+                .host_form_scratch = kQwenScratch,
+                .reserve_floor = 17,
+                .copies_feed_promotions = true};
+        };
+
+        SUBCASE("S=1, C=262,144") {
+            const MemoryLedger l = split_memory(make_inputs(1), profile);
+            const std::vector<std::pair<std::string, std::uint64_t>> want = {
+                {"engram_allowance", 1'000'000'000},
+                {"fixed_buffers", 1'208'929'552},
+                {"prefill_window", 127'027'200},
+                {"prefill_sweep", 0},
+                {"promotion_staging", 16'711'680},
+                {"startup_transient", 0},
+                {"session_state", 1'780'720},
+                {"ttmetal_sysmem", 1'073'741'824},
+                {"ttmetal_libraries", 81'000'000},
+                {"page_tables", 326'617'024},
+                {"page_cache_slab", 160'000'000},
+                {"malloc_slack", 550'000'000},
+                {"host_cache_metadata", 655'360},
+                {"host_form_scratch", kQwenScratch},
+            };
+            REQUIRE(l.entries.size() == want.size());
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                CAPTURE(i);
+                CHECK(l.entries[i].name == want[i].first);
+                CHECK(l.entries[i].bytes == want[i].second);
+            }
+            CHECK(l.host.bytes == 167'226'769'408);
+            REQUIRE(l.host.classes.size() == 1);
+            CHECK(l.host.classes[0].slot_bytes == kQwenMxfp4Slot);
+            CHECK(l.host.classes[0].slots == 10'257);
+            CHECK(l.host.classes[0].reserve_floor == 17);
+            CHECK(l.host.copies_feed_promotions);
+            CHECK(l.region == 17'141'170'176);
+            CHECK(l.anonymous() == 19'071'733'760);
+            CHECK(total(l) == kCap);
+        }
+
+        SUBCASE("S=4, C=262,144") {
+            const MemoryLedger l = split_memory(make_inputs(4), profile);
+            const std::vector<std::pair<std::string, std::uint64_t>> want = {
+                {"engram_allowance", 1'000'000'000},
+                {"fixed_buffers", 1'208'929'552},
+                {"prefill_window", 127'027'200},
+                {"prefill_sweep", 0},
+                {"promotion_staging", 16'711'680},
+                {"startup_transient", 0},
+                {"session_state", 7'122'880},
+                {"ttmetal_sysmem", 1'073'741'824},
+                {"ttmetal_libraries", 81'000'000},
+                {"page_tables", 326'607'856},
+                {"page_cache_slab", 160'000'000},
+                {"malloc_slack", 550'000'000},
+                {"host_cache_metadata", 655'360},
+                {"host_form_scratch", kQwenScratch},
+            };
+            REQUIRE(l.entries.size() == want.size());
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                CAPTURE(i);
+                CHECK(l.entries[i].name == want[i].first);
+                CHECK(l.entries[i].bytes == want[i].second);
+            }
+            CHECK(l.host.bytes == 167'221'436'416);
+            REQUIRE(l.host.classes.size() == 1);
+            CHECK(l.host.classes[0].slot_bytes == kQwenMxfp4Slot);
+            CHECK(l.host.classes[0].slots == 10'257);
+            CHECK(l.host.classes[0].reserve_floor == 17);
+            CHECK(l.host.copies_feed_promotions);
+            CHECK(l.region == 17'141'170'176);
+            CHECK(l.anonymous() == 19'077'075'920);
+            CHECK(total(l) == kCap);
+        }
     }
 }

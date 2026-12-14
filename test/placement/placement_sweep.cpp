@@ -5,7 +5,7 @@
 // Cache budgets and reader keys, with an emulated Expert Cache and, with host.bytes, an emulated Host Cache,
 // MOE route and reader (felt wait). Host only, no device. How to run and read it: docs/PERF.md § Placement sweep.
 //
-//   placement_sweep --trace [CAT:]T ... --slots N [--profile P] --summarize
+//   placement_sweep --trace [CAT:]T ... [--slots N] [--profile P] [--model-dir D] --summarize
 //   placement_sweep --trace [CAT:]T ... --slots N [--profile P] [--model-dir D] [--set K=V ...] [--grid G.json]
 //                   [--mode emulated|recorded] [--io LOADS_START,LATENCY,MS_PER_MIB] [--cold A,B] [--threads 8]
 //                   [--out F.tsv]
@@ -34,8 +34,10 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -44,7 +46,11 @@
 #include <utility>
 #include <vector>
 
+#include "model/dense/args.hpp"
+#include "model/model.hpp"
 #include "sweep.hpp"
+#include "ttiom/host/host_form.hpp"
+#include "ttiom/loader/model_dir.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -55,20 +61,18 @@ namespace sw = ttiom::placement::sweep;
 
 namespace {
 
-constexpr std::uint64_t kScanBytesPerSlot = 1'097'728;       // § 4.3 item 4
-constexpr std::uint64_t kActivations2048 = 1'346'768'896;    // `dense memory: activations` at R = 2,048
-constexpr std::uint64_t kRingBytesPerRow = 40ull * 512 * 2;  // KV window rings: 40 layers x 512 bf16 per slot
+constexpr std::uint64_t kScanBytesPerSlot = 360'448;         // Qwen4 HotExpertFfn scan bytes per slot
+constexpr std::uint64_t kActivations2048 = 1'621'528'064;    // Qwen4 `dense memory: activations` at R = 2,048
+constexpr std::uint64_t kRingBytesPerRow = 40ull * 512 * 2;  // KV window rings upper bound
 constexpr double kDefaultChunk = 2048;                       // prefill.chunk_tokens's default
 constexpr double kDefaultReserve = 600;                      // cache.reserve_mib's default
-constexpr std::uint64_t kMxfp4Slot = 18'800'640;             // the MXFP4 Host Form's slot bytes
 constexpr double kDefaultFloor = 18;                         // host.reserve_floor's default
 
 [[noreturn]] void usage(const std::string& why) {
-    std::cerr
-        << "placement_sweep: " << why
-        << "\nusage: placement_sweep --trace [CAT:]T ... --slots N [--profile P] (--summarize | [--set K=V ...]"
-           " [--grid G.json] [--mode emulated|recorded] [--io START,LATENCY,MS_PER_MIB] [--cold A,B] [--threads N]"
-           " [--out F.tsv])\n";
+    std::cerr << "placement_sweep: " << why
+              << "\nusage: placement_sweep --trace [CAT:]T ... [--slots N] [--profile P] [--model-dir D]"
+                 " (--summarize | [--set K=V ...] [--grid G.json] [--mode emulated|recorded]"
+                 " [--io START,LATENCY,MS_PER_MIB] [--cold A,B] [--threads N] [--out F.tsv])\n";
     std::exit(2);
 }
 
@@ -149,18 +153,26 @@ Args parse(int argc, char** argv) {
             usage("unknown argument " + k);
         }
     }
-    if (a.traces.empty() || a.slots == 0) {
-        usage("--trace and --slots are required");
+    if (a.traces.empty() || (!a.summarize && a.slots == 0)) {
+        usage("--trace and --slots are required (omit --slots only with --summarize)");
     }
     const char* dir = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): before any thread
-    if (a.model_dir.empty() && dir != nullptr) {
+    if (dir == nullptr || *dir == '\0') {
+        dir = std::getenv("TTIOM_QWEN4_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): before any thread
+    }
+    if (a.model_dir.empty() && dir != nullptr && *dir != '\0') {
         a.model_dir = dir;
     }
-    if (a.profile.empty()) {
-        if (a.model_dir.empty()) {
-            usage("--profile, --model-dir or TTIOM_MODEL_DIR is required");
-        }
+    if (a.profile.empty() && !a.model_dir.empty()) {
         a.profile = a.model_dir / "usage-profile.shipped";
+    }
+    if (!a.summarize || a.slots > 0) {
+        if (a.model_dir.empty()) {
+            usage("--model-dir, TTIOM_MODEL_DIR or TTIOM_QWEN4_MODEL_DIR is required");
+        }
+        if (a.profile.empty()) {
+            usage("--profile, --model-dir or TTIOM_QWEN4_MODEL_DIR is required");
+        }
     }
     return a;
 }
@@ -259,13 +271,41 @@ struct TraceSetup {  // one --trace
 };
 
 struct Setup {
-    UsageProfile profile;
+    std::optional<UsageProfile> profile;
     std::vector<TraceSetup> traces;
-    std::vector<std::uint64_t> slot_bytes = sw::table_5_1();
+    std::optional<ttiom::ModelDir> model_dir;
+    ttiom::moe::MoeShape shape{};
+    std::map<ttiom::host::FormKind, std::unique_ptr<ttiom::host::HostForm>> forms;
+    std::vector<std::uint64_t> slot_bytes;
     std::uint64_t cache_bytes = 0;  // the trace's Placement
     std::uint64_t raw_budget = 0;   // before MOE's sizing loop, at the trace's chunk and reserve
     double chunk = kDefaultChunk, reserve_mib = kDefaultReserve;  // the trace's (--set)
 };
+
+ttiom::host::FormKind form_kind_of(const sw::Settings& keys) {
+    const auto it = keys.find("host.form");
+    if (it != keys.end() && it->second.get<std::string>() == "bfp8_b") {
+        return ttiom::host::FormKind::bfp8_b;
+    }
+    return ttiom::host::FormKind::mxfp4;
+}
+
+const ttiom::host::HostForm& host_form(Setup& s, ttiom::host::FormKind kind) {
+    auto& ptr = s.forms[kind];
+    if (!ptr) {
+        ptr = ttiom::host::make_host_form(kind, *s.model_dir, s.shape);
+    }
+    return *ptr;
+}
+
+std::vector<std::uint64_t> slot_bytes_of(Setup& s, ttiom::host::FormKind kind, std::uint16_t layers) {
+    const ttiom::host::HostForm& form = host_form(s, kind);
+    std::vector<std::uint64_t> out(layers);
+    for (std::uint16_t l = 0; l < layers; ++l) {
+        out[l] = form.slot_bytes(l, 0);
+    }
+    return out;
+}
 
 std::uint32_t total(const std::vector<std::uint16_t>& s) { return std::accumulate(s.begin(), s.end(), 0u); }
 
@@ -273,7 +313,7 @@ std::uint32_t total(const std::vector<std::uint16_t>& s) { return std::accumulat
 std::uint64_t raw_budget_of(const Setup& s, std::uint32_t slots) {
     auto settled = [&](std::uint64_t b) {
         return total(
-            sw::slot_counts(sw::settle(b, kScanBytesPerSlot, s.slot_bytes, s.profile), s.slot_bytes, s.profile));
+            sw::slot_counts(sw::settle(b, kScanBytesPerSlot, s.slot_bytes, *s.profile), s.slot_bytes, *s.profile));
     };
     std::uint64_t lo = s.cache_bytes, hi = s.cache_bytes + 100 * kScanBytesPerSlot;
     while (lo < hi) {
@@ -301,7 +341,7 @@ std::uint64_t budget_for(const Setup& s, double chunk, double reserve_mib) {
                          static_cast<double>(kRingBytesPerRow) * (s.chunk - chunk) +
                          (s.reserve_mib - reserve_mib) * 1048576.0;
     const auto raw = static_cast<std::uint64_t>(std::max(0.0, static_cast<double>(s.raw_budget) + delta));
-    return sw::settle(raw, kScanBytesPerSlot, s.slot_bytes, s.profile);
+    return sw::settle(raw, kScanBytesPerSlot, s.slot_bytes, *s.profile);
 }
 
 // A row's Host budget from host.bytes, host.form and host.reserve_floor; none without host.bytes.
@@ -312,14 +352,20 @@ HostBudget host_of(Setup& s, const sw::Settings& keys) {
     }
     const auto floor = keys.find("host.reserve_floor");
     const TraceHeader& th = s.traces[0].trace.header;
-    const std::size_t records = std::size_t{th.layers} * th.experts;
-    const std::vector<std::uint64_t> mx(records, kMxfp4Slot);
+    const ttiom::host::HostForm& form = host_form(s, form_kind_of(keys));
+    std::vector<std::uint64_t> records;
+    records.reserve(std::size_t{th.layers} * th.experts);
+    for (std::uint16_t l = 0; l < th.layers; ++l) {
+        for (std::uint16_t e = 0; e < th.experts; ++e) {
+            records.push_back(form.slot_bytes(l, e));
+        }
+    }
     HostBudget h = host_classes(
         it->second.get<std::uint64_t>(),
-        mx,
+        records,
         static_cast<std::uint32_t>(floor == keys.end() ? kDefaultFloor : floor->second.get<double>()),
-        s.profile);
-    h.copies_feed_promotions = true;  // HostForm::slots_hold_coded_form()
+        *s.profile);
+    h.copies_feed_promotions = form.slots_hold_coded_form();
     return h;
 }
 
@@ -333,19 +379,21 @@ std::vector<Row> rows_of(Setup& s, const sw::Settings& base, const fs::path& gri
         }
         grid = json::parse(f);
     }
+    const std::uint16_t layers = s.traces[0].trace.header.layers;
     std::vector<Row> rows;
     for (const sw::Settings& keys : sw::grid_rows(base, grid)) {
         auto get = [&](const char* k, double fallback) {
             const auto it = keys.find(k);
             return it == keys.end() ? fallback : it->second.get<double>();
         };
+        const std::vector<std::uint64_t> sb = slot_bytes_of(s, form_kind_of(keys), layers);
         rows.push_back(Row{
             keys,
             sw::config_of(keys),
             sw::budgets_of(
                 s.traces[0].trace,
                 budget_for(s, get("prefill.chunk_tokens", kDefaultChunk), get("cache.reserve_mib", kDefaultReserve)),
-                s.slot_bytes)});
+                sb)});
         Row& row = rows.back();
         row.budgets.host = host_of(s, keys);
         if (!row.budgets.host.classes.empty()) {  // the reader only with host.bytes; Budgets.drives follows io.drives
@@ -402,13 +450,25 @@ void print_summary(const Setup& s, const TraceSetup& t) {
     const TraceFacts& f = t.facts;
     std::printf(
         "trace: %s (%s, category %s)\n", t.trace.header.writer.c_str(), t.arg.path.c_str(), t.arg.category.c_str());
-    std::printf(
-        "tokens %llu (decode %llu), slots %u (layer 0 %u), cache_bytes %llu\n",
-        static_cast<unsigned long long>(f.tokens),
-        static_cast<unsigned long long>(f.decode_tokens),
-        total(sw::slot_counts(s.cache_bytes, s.slot_bytes, s.profile)),
-        sw::slot_counts(s.cache_bytes, s.slot_bytes, s.profile)[0],
-        static_cast<unsigned long long>(s.cache_bytes));
+    if (s.cache_bytes > 0) {
+        const std::vector<std::uint16_t> counts = sw::slot_counts(s.cache_bytes, s.slot_bytes, *s.profile);
+        std::printf(
+            "tokens %llu (decode %llu), slots %u (layer 0 %u), cache_bytes %llu\n",
+            static_cast<unsigned long long>(f.tokens),
+            static_cast<unsigned long long>(f.decode_tokens),
+            total(counts),
+            counts[0],
+            static_cast<unsigned long long>(s.cache_bytes));
+    } else {
+        const Budgets b = sw::budgets_of(t.trace, 0, {});
+        std::printf(
+            "tokens %llu (decode %llu), dims %ux%u (k %u)\n",
+            static_cast<unsigned long long>(f.tokens),
+            static_cast<unsigned long long>(f.decode_tokens),
+            b.layers,
+            b.experts,
+            b.picks);
+    }
     std::printf(
         "hot_share %.5f, decode %.5f\n",
         static_cast<double>(f.hot) / static_cast<double>(f.picks),
@@ -457,7 +517,7 @@ double per(std::uint64_t n, std::uint64_t d) { return d > 0 ? static_cast<double
 
 static int run(int argc, char** argv) {
     const Args args = parse(argc, argv);
-    Setup s{UsageProfile::load({.shipped = args.profile, .learned = "unused.learned", .shipped_only = true}), {}};
+    Setup s;
     for (const sw::TraceArg& a : args.traces) {
         TraceSetup t{a, sw::load_trace(a.path)};
         t.cold = sw::fit_cold(t.trace);
@@ -473,8 +533,14 @@ static int run(int argc, char** argv) {
                 "'s");
         }
     }
-    s.cache_bytes = sw::cache_bytes_for_total(args.slots, s.slot_bytes, s.profile);
-    s.raw_budget = raw_budget_of(s, args.slots);
+    if (!args.summarize || args.slots > 0) {
+        s.profile = UsageProfile::load({.shipped = args.profile, .learned = "unused.learned", .shipped_only = true});
+        s.model_dir = ttiom::ModelDir::open(args.model_dir, ttiom::models::qwen4::files());
+        s.shape = ttiom::models::qwen4::moe_shape(ttiom::models::qwen4::Qwen4Args::read(s.model_dir->device_pack()));
+        s.slot_bytes = slot_bytes_of(s, form_kind_of(args.base), first.header.layers);
+        s.cache_bytes = sw::cache_bytes_for_total(args.slots, s.slot_bytes, *s.profile);
+        s.raw_budget = raw_budget_of(s, args.slots);
+    }
     if (const auto it = args.base.find("prefill.chunk_tokens"); it != args.base.end()) {
         s.chunk = it->second.get<double>();
     }
@@ -514,7 +580,7 @@ static int run(int argc, char** argv) {
                     sw::Options o{.model = args.model, .io = ts.io, .keep_promotions = i == 0};
                     o.reader = rows[i].reader;
                     o.cold = args.cold ? *args.cold : ts.cold;
-                    out[w] = sw::replay(ts.trace, s.profile, rows[i].budgets, rows[i].config, o);
+                    out[w] = sw::replay(ts.trace, *s.profile, rows[i].budgets, rows[i].config, o);
                 }
             });
         }

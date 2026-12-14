@@ -8,6 +8,7 @@ target_link_libraries(ttiom_placement_sweep PUBLIC ttiom_placement)
 # placement_sweep: a manual tool (host only, no device), not a test. It alone links libttiom, for the Host Pack's
 # record sizes (gguf::Reader); ttiom_placement_sweep and test_placement stay free of it.
 add_executable(placement_sweep placement_sweep.cpp)
+target_include_directories(placement_sweep PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(placement_sweep PRIVATE ttiom_placement_sweep libttiom)
 
 # The placement tests (002-ENGINE/POLICY). host_placement needs no generated data.

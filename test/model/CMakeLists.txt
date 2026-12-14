@@ -671,6 +671,15 @@ ttiom_add_test(NAME qwen4_engine_repro COMMAND test_qwen4_engine --test-case=eng
 #   scripts/device-run --device --ram --wait 1800 --timeout 1200 -- ctest --preset model -R '^qwen4_engine_repro_tier$'
 ttiom_add_test(NAME qwen4_engine_repro_tier COMMAND test_qwen4_engine --test-case=engine_repro_tier
                LABEL model TIMEOUT 400 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
+# qwen4_all_hot_256k (case all_hot_256k, QWEN-RUNS/PLACEMENT): build/ttiom at context_length 262,144, 1 Session,
+# MXFP4, BFP8_b KV, every placement.* key and shipped Usage Profile at its default; 8,192-token speed prompt and 64
+# decode steps (max_tokens 65) after cache_loaded: cache_slots == 10,240, hot_picks == routed_picks (2,641,920),
+# host_picks == offline_picks == 0, cold_ms == 0 in every phase. Measured on ttb1 (2026-12-14, warm kernel cache, alone):
+# 18.48 s entry (18.07 s engine; budget <= 10 min), 0.34 MiB (354,735 B) written by the case besides tt-metal's logs
+# (6.01 MiB, 6.35 MiB total; budget <= 16 MiB). TIMEOUT 600 (in-test deadline 540 s). Run alone, >= 16 GB RAM free:
+#   scripts/device-run --device --ram --wait 1800 --timeout 600 -- ctest --preset model -R '^qwen4_all_hot_256k$'
+ttiom_add_test(NAME qwen4_all_hot_256k COMMAND test_qwen4_engine --test-case=all_hot_256k
+               LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
 
 # ASSEMBLY (test_engine_cache.cpp): Qwen's Prompt Cache through the engine, in process on RUNTIME's harness with a
 # ForwardBackend (test/engine/support/forward_backend.hpp) watching the engine's saves and restores. Their fast default

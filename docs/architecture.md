@@ -1271,26 +1271,28 @@ A **chunk step** is a step of more than 32 rows (DENSE's chunk shape, § 3.1); a
 
 MEM-LEDGER (`engine::MemoryLedger`, `src/engine/memory_ledger.{hpp,cpp}`; Qwen4's measured constants come from `LedgerModel` in `src/model/model.cpp` via `LedgerInputs::model`) splits the cap once at startup, before the device opens. Its inputs are the cap, the config (`R = prefill.chunk_tokens`, `S = sessions`, `C = context_length`, `prefill.sweep_tokens`), the slot bytes per `(layer, expert)`, the Host Form's scratch bytes and the reserve floor, all plain numbers: ENGINE takes them from the `HostForm` it made right after `ModelDir::open` (`slot_bytes`, `scratch_bytes`, § 10.5) and from the `Reader` (`lanes`), so MEM-LEDGER includes no HOSTEXP or READER header. It calls `placement::host_classes` (§ 10.2) for the classes.
 
-| Entry | Kind | Formula (Qwen4 `LedgerModel` in `src/model/model.cpp`) |
-|---|---|---|
-| Engram allowance | page cache (printed apart) | `LedgerModel::engram_allowance`: `1,000,000,000` B |
-| Dense and scratch buffers, fixed | anonymous | `LedgerModel::fixed_buffers`: `1,208,929,552` B |
-| Prefill window buffers | anonymous | `LedgerModel::prefill_per_row` (`62,025` B) × R |
-| Prefill sweep buffers | anonymous | (`prefill.sweep_tokens` − R) × (`LedgerModel::sweep_per_row` `23,923` B + per-row kernel scratch); 0 without sweeps |
-| Promotion staging | anonymous | 4 parts in flight × one Promotion part |
-| Startup transient (dense upload, before `ready`) | anonymous | 0: freed before the Host Cache region is mapped (decision 7) |
-| Per-Session host state | anonymous | `470,000` B × S + `LedgerModel::session_token_bytes` (`20` B) × S × C |
-| Prompt Cache host Tier (`prompt_cache_host`) | anonymous | `prompt_cache.host.mib`: N MiB; `"auto"` below; omitted when the Prompt Cache is off |
-| tt-metal: host sysmem | hugetlb (printed apart) | one 1 GiB page (`1,073,741,824` B) |
-| tt-metal: binary and libraries | page cache, file-mapped | `81,000,000` B |
-| Kernel: page tables | kernel | Host Cache / 512 (8 B per 4 KiB page) |
-| Kernel: slab for page cache | kernel | `160,000,000` B |
-| glibc malloc arena slack | anonymous | `550,000,000` B |
-| Host Cache metadata (map, slot states, heat copy) | anonymous | `layers × experts × 64` B (`655,360` B for Qwen4's 40 × 256) |
-| Host Form scratch | anonymous | `HostForm::scratch_bytes(max(R, prefill.sweep_tokens))` |
-| **Host Cache** | anonymous, locked | `⌊(cap − the entries above except page tables) · 512 / 513⌋`, rounded down to 4 KiB |
+| Entry | Kind | Formula (Qwen4 `LedgerModel` in `src/model/model.cpp`) | Qwen4 `S=1, C=262,144` (160 GiB, MXFP4) | Qwen4 `S=4, C=262,144` (160 GiB, MXFP4) |
+|---|---|---|---|---|
+| Engram allowance | page cache (printed apart) | `LedgerModel::engram_allowance`: `1,000,000,000` B | `1,000,000,000` | `1,000,000,000` |
+| Dense and scratch buffers, fixed | anonymous | `LedgerModel::fixed_buffers`: `1,208,929,552` B | `1,208,929,552` | `1,208,929,552` |
+| Prefill window buffers | anonymous | `LedgerModel::prefill_per_row` (`62,025` B) × R | `127,027,200` | `127,027,200` |
+| Prefill sweep buffers | anonymous | (`prefill.sweep_tokens` − R) × (`LedgerModel::sweep_per_row` `24,700` B + per-row kernel scratch); 0 without sweeps | `0` | `0` |
+| Promotion staging | anonymous | 4 parts in flight × one Promotion part | `16,711,680` | `16,711,680` |
+| Startup transient (dense upload, before `ready`) | anonymous | 0: freed before the Host Cache region is mapped (decision 7) | `0` | `0` |
+| Per-Session host state | anonymous | `470,000` B × S + `LedgerModel::session_token_bytes` (`5` B) × S × C | `1,780,720` | `7,122,880` |
+| Prompt Cache host Tier (`prompt_cache_host`) | anonymous | `prompt_cache.host.mib`: N MiB; `"auto"` below; omitted when the Prompt Cache is off | — | — |
+| tt-metal: host sysmem | hugetlb (printed apart) | one 1 GiB page (`1,073,741,824` B) | `1,073,741,824` | `1,073,741,824` |
+| tt-metal: binary and libraries | page cache, file-mapped | `81,000,000` B | `81,000,000` | `81,000,000` |
+| Kernel: page tables | kernel | Host Cache / 512 (8 B per 4 KiB page) | `326,617,024` | `326,607,856` |
+| Kernel: slab for page cache | kernel | `160,000,000` B | `160,000,000` | `160,000,000` |
+| glibc malloc arena slack | anonymous | `550,000,000` B | `550,000,000` | `550,000,000` |
+| Host Cache metadata (map, slot states, heat copy) | anonymous | `layers × experts × 64` B (`655,360` B for Qwen4's 40 × 256) | `655,360` | `655,360` |
+| Host Form scratch | anonymous | `HostForm::scratch_bytes(max(R, prefill.sweep_tokens))` | `25,459,072` | `25,459,072` |
+| **Host Cache** | anonymous, locked | `⌊(cap − the entries above except page tables) · 512 / 513⌋`, rounded down to 4 KiB | `167,226,769,408` | `167,221,436,416` |
+| Host Cache region (MXFP4, 10,257 × 1,671,168 B) | anonymous, locked | 10,240 experts + 17 reserve floor | `17,141,170,176` | `17,141,170,176` |
+| Total anonymous (`anonymous()`) | anonymous | Σ anonymous entries + region | `19,071,733,760` | `19,077,075,920` |
 
-- **Qwen4 constants and measurement (`src/model/model.cpp`):** `fixed_buffers` (`1,208,929,552` B) and `prefill_per_row` (`62,025` B) are the least-squares fit over three `ttiom-eval speed --cap-gib 128` runs at chunk 2,048, 512 and 1,024 of the median `VmRSS` from `host_cache_loaded` on less the event's other anonymous entries (residuals within 0.03 % of RSS). `sweep_per_row` (`23,923` B) sums from the code at width 2,048 and `k = 8`: MOE's `x` and `y` (`16,384` B), its per-pick/per-row vectors (`551` B), the `LayerStep` copies (`40 × 8 × 8 = 2,560` B), ENGRAM's `Lookup` buffers (`4,224` B), and the step tables' per-chunk host values (`204` B, `src/model/dense/step_tables.hpp`); unused at `mxfp4` where `"auto"` is the chunk (all 10,240 experts resident at 60–186 GiB caps). `session_token_bytes` (`20` B) holds the engine's per-token copies (Resident ids 4 B, request prompt ids 4 B, Prompt Cache Chain ids 4 B and keys 16 B every 2 positions): Qwen4's device state keeps no host bytes per token. With these constants, `ledger_ratio` is `1.000`.
+- **Qwen4 constants and measurement (`src/model/model.cpp`, final: `QWEN-RUNS/PLACEMENT`, 2026-12-14):** `engram_allowance` (`1,000,000,000` B) stays a 1 GB allowance (no run in PLACEMENT runs 1–10 passed its cap). `fixed_buffers` (`1,208,929,552` B) and `prefill_per_row` (`62,025` B) are kept from ASSEMBLY's least-squares fit over three `ttiom-eval speed --cap-gib 128` runs at chunk 2,048, 512 and 1,024 (residuals within 0.03 % of RSS), because all ten PLACEMENT runs (128k–1M context, 1 and 4 Sessions, MXFP4 and BFP8_b, BFP8_b and bf16 KV, sweep 8,192, filled 256k) stayed within `|ledger_ratio − 1| ≤ 0.013` (bound 0.03). `session_token_bytes` (`5` B/token) is the least-squares slope of `median VmRSS − other anonymous − 470,000 × S` against `S × C` over PLACEMENT runs 1–5 (`5.09` B/token → `5` B/token; shared `kSessionBytes` `470,000` B verified by run 5 at `S = 4`). `sweep_per_row` (`24,700` B/row) is measured from PLACEMENT run 6 (`prefill.sweep_tokens = 8,192`, `R = 2,048`) against run 1 (`sweep = 2,048`): `(Δ median VmRSS 227,893,248 B − Δ host_form_scratch 76,136,448 B) / 6,144 = 24,700` B/row, larger than ASSEMBLY's code-derived `23,923` B/row (+777 B/row from allocator growth and page rounding). With these final constants, every run of the 10-run matrix (2′, 5′, 7′, 10′ measured; 1, 3, 4, 6, 8, 9 recomputed) has no OOM kill, `peak_rss ≤ cap`, and `ledger_ratio` in `1.003–1.012` (`|ratio − 1| ≤ 0.0122`). The two Qwen4 columns above (160 GiB cap = `171,798,691,840` B, `R = 2,048`, MXFP4, no Prompt Cache entry) are checked to the byte by `host_engine_memory` (`test/engine/test_memory_ledger.cpp`).
 - The page-table entry is solved with the Host Cache: the Host Cache gets 512/513 of what the other entries leave, and the page tables the remainder (8 B per 4 KiB page).
 - The region is Σ slots × slot bytes of `host_classes` (§ 10.2), at most the Host Cache entry.
 - **Prompt Cache host Tier** (`resolve_prompt_cache`, after `resolve_sweep`, only while the Prompt Cache is on): a set N is N MiB (`set`); `"auto"` takes the slack, the Host Cache entry less the region of the split without it, less 1 GiB (`slack`), when that leaves at least the fallback, else the fallback (1 GiB, `host_cache`), with or without SSD directories (`docs/adr/006-cache.md`). Then the cap is split again with it; under `"auto"` a split that fails (the Host Cache below its floors) keeps the split without the entry and the Prompt Cache is off for the run (a set N's failed split fails startup). The sweep's `"auto"` decision is made without this entry. `ready.prompt_cache.host` reports the bytes and the source.

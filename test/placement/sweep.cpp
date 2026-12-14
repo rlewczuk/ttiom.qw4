@@ -779,8 +779,8 @@ void check(const std::string& k, const nlohmann::json& v) {
         return;
     }
     if (k == "host.form") {
-        if (!v.is_string() || v != "mxfp4") {
-            throw std::invalid_argument("sweep: host.form is mxfp4, not " + v.dump());
+        if (!v.is_string() || (v != "mxfp4" && v != "bfp8_b")) {
+            throw std::invalid_argument("sweep: host.form is mxfp4 or bfp8_b, not " + v.dump());
         }
         return;
     }

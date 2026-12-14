@@ -114,34 +114,29 @@ std::vector<std::string> kv_files(std::string_view host_form) {
     throw std::invalid_argument("qwen4: no host.form " + std::string(host_form) + "; it has mxfp4 and bfp8_b");
 }
 
-// First measured: QWEN-STACK/ASSEMBLY (2026-12-11; method in docs/architecture.md § 10.8); final: QWEN-RUNS/PLACEMENT.
+// Final measured: QWEN-RUNS/PLACEMENT (2026-12-14; method in docs/architecture.md § 10.8).
 engine::LedgerModel ledger() {
     return {
-        // The page-cache allowance, not a measurement (the Engram File is read buffered and reclaimed under the cap):
-        // 1 GB.
+        // Allowance (not measured; Engram File is read buffered and reclaimed under the cap): 1 GB. Verified across
+        // PLACEMENT runs 1-10 (2026-12-14): no run's scope passed its cap. final: QWEN-RUNS/PLACEMENT.
         .engram_allowance = 1'000'000'000,
-        // The intercept of the least-squares fit over ASSEMBLY's runs 1-3 (ttiom-eval speed --cap-gib 128, chunk
-        // 2,048, 512, 1,024): the median VmRSS from host_cache_loaded on, less the memory_ledger event's other
-        // anonymous entries (the Prompt Cache's untouched pool left out), against R: 1,180,224,784 B with the
-        // session_state of 239 B a token the runs printed, plus the 28,704,768 B that the 20 B below take off it
-        // at C 131,072. Residuals within 0.03 % of the RSS.
+        // Intercept of ASSEMBLY's least-squares fit (runs 1-3, 2026-12-11, chunk 2,048 / 512 / 1,024, residuals
+        // within 0.03 % of RSS), kept because all PLACEMENT runs 1-10 (2026-12-14) stayed within |ledger_ratio - 1|
+        // <= 0.013 (bound 0.03). final: QWEN-RUNS/PLACEMENT.
         .fixed_buffers = 1'208'929'552,
-        // The same fit's slope, B per chunk row.
+        // Slope of ASSEMBLY's least-squares fit (runs 1-3, 2026-12-11), B per chunk row; kept because all PLACEMENT
+        // runs 1-10 (2026-12-14) stayed within |ledger_ratio - 1| <= 0.013 (bound 0.03). final: QWEN-RUNS/PLACEMENT.
         .prefill_per_row = 62'025,
-        // The host bytes a row of a sweep past R that span its chunks, from the code (docs/architecture.md § 10.8):
-        // MOE's x and y at width 2,048, 2 x 8,192 (src/moe/moe_step.cpp:312-313); its per-pick and per-row vectors,
-        // 413 at k 6 x 8/6 = 551 (moe_step.cpp:94-118); the LayerStep copies, 40 layers x 8 picks x 8 B =
-        // 2,560; ENGRAM's Lookup buffers, one Engram layer x 16 columns x 4 B x 2 ids plus 2,048 bf16 values = 4,224
-        // (src/engram/lookup.cpp:32-34, 77-80); the step tables' per-chunk host values, 51 u32 a row = 204
-        // (src/model/dense/step_tables.hpp:50: program.cpp:42-43, engram_add.cpp:93-97, qsa.cpp:393-404,
-        // gdn.cpp:317-319, GDN's mask 32 a row). Unused at MXFP4, where "auto" is the chunk (every record resident).
-        .sweep_per_row = 23'923,
-        // Per Session and context token, from the code: Qwen's device code keeps no host bytes per token (QSA's K, V
-        // and pooled keys are device DRAM, src/model/dense/qsa_state.cpp:91-100; the point is fixed-size), so
-        // the engine's own per-token copies: the Resident ids 4 B (src/engine/cache_lookup.hpp:26), the request's
-        // prompt ids 4 B (src/engine/generate.cpp:38), the Prompt Cache Chain's ids 4 B and its keys 16 B every 2
-        // positions (include/ttiom/prompt_cache/key.hpp:55-56).
-        .session_token_bytes = 20};
+        // Measured from PLACEMENT run 6 (prefill.sweep_tokens=8,192, R=2,048) against run 1 (sweep=2,048, R=2,048)
+        // on 2026-12-14: (delta median VmRSS 227,893,248 B - delta host_form_scratch 76,136,448 B) / 6,144 rows =
+        // 24,700 B/row; larger than ASSEMBLY's code-derived 23,923 B/row (+777 B/row allocator growth and page
+        // rounding). final: QWEN-RUNS/PLACEMENT.
+        .sweep_per_row = 24'700,
+        // Least-squares slope of (median VmRSS from host_cache_loaded on - other anonymous entries - 470,000 * S)
+        // against S * C over PLACEMENT runs 1-5 (C = 128k..1M at S = 1, and C = 256k at S = 4, 2026-12-14): 5.09
+        // B/token -> 5 B/token; shared kSessionBytes (470,000 B) checked by run 5 (ledger_ratio within 0.03).
+        // final: QWEN-RUNS/PLACEMENT.
+        .session_token_bytes = 5};
 }
 
 std::unique_ptr<engine::Codec> open_codec(const ModelDir& dir) { return codec_of(dir.device_pack().metadata()); }

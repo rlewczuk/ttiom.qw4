@@ -1283,7 +1283,7 @@ TEST_SUITE("startup") {
         CHECK(ledger["sweep_tokens"] == 2048);
         CHECK(entries["promotion_staging"] == 16'711'680);
         CHECK(entries["host_cache_metadata"] == 655'360);
-        CHECK(entries["session_state"] == 3'091'440);
+        CHECK(entries["session_state"] == 1'125'360);
         CHECK(ledger.at("host_cache").at("classes").empty());
         const json& fatal = err[3];
         CHECK(fatal["type"] == "fatal");

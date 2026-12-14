@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -429,4 +430,99 @@ TEST_CASE("engine_repro_tier") {
     }
     std::cout << "engine_repro_tier: frozen decode " << 1000.0 / ff.at("timings").at("decode_tok_s").get<double>()
               << " ms/token\n";
+}
+
+// QWEN-RUNS/PLACEMENT: all-Hot regression at 256k context, 1 Session, MXFP4, BFP8_b KV, every placement.* key and
+// Usage Profile at its default; 8,192-token prompt and 64 decode steps (max_tokens 65) with zero Cold picks and
+// cold_ms == 0 in every phase.
+TEST_CASE("all_hot_256k") {
+    const std::filesystem::path model = eng::model_dir_or_skip("TTIOM_QWEN4_MODEL_DIR");
+    const std::filesystem::path ids_path =
+        std::filesystem::path(TTIOM_SOURCE_DIR) / "python/src/ttiom/eval/data/qwen4/speed-prompt.ids.json";
+    std::ifstream ids_file(ids_path);
+    REQUIRE_MESSAGE(ids_file.is_open(), "cannot open " << ids_path);
+    const json ids_doc = json::parse(ids_file);
+    const json& ids = ids_doc.at("ids");
+    REQUIRE(ids.is_array());
+    REQUIRE(ids.size() == 8192);
+
+    const auto t0 = std::filesystem::file_time_type::clock::now();
+    const eng::KeptRunDir kept("qwen4-all-hot-256k");
+    const json request = {
+        {"type", "generate"},
+        {"id", "p"},
+        {"tokens", ids},
+        {"max_tokens", 65},
+        {"temperature", 0},
+        {"ignore_eos", true}};
+    constexpr auto kAllHotDeadline = std::chrono::seconds(540);
+    eng::RunHooks hooks;
+    hooks.before_requests = [](ttiom::test::Subprocess& p) {
+        const auto deadline = ttiom::test::Subprocess::Clock::now() + std::chrono::seconds(180);
+        const auto line = p.wait_line(
+            ttiom::test::Subprocess::Stream::err,
+            [](const std::string& t) {
+                const auto j = json::parse(t, nullptr, false);
+                return j.is_object() && j.value("type", "") == "cache_loaded";
+            },
+            deadline);
+        REQUIRE_MESSAGE(line.has_value(), "no cache_loaded before request");
+    };
+    const eng::EngineRun r = eng::spawn_engine(
+        {"--model-dir", model.string(), "--set", "context_length=262144"}, {request}, kept.dir, kAllHotDeadline, hooks);
+    CHECK(r.exit_code == 0);
+    check_no_failure(r);
+    for (const std::string& p : r.strict_problems) {
+        FAIL_CHECK(p);
+    }
+
+    const auto configs = r.of("config");
+    REQUIRE(configs.size() == 1);
+    CHECK(configs[0].at("hardware").at("model") == "qwen4");
+    CHECK(configs[0].at("config").at("host.form") == "mxfp4");
+    CHECK(configs[0].at("config").at("qwen4.kv_format") == "bfp8_b");
+    for (const auto& [k, src] : configs[0].at("source").items()) {
+        // spawn_engine redirects placement.profile.learned to a temp file so tests never touch the model dir.
+        if (k.starts_with("placement.") && k != "placement.profile.learned") {
+            CAPTURE(k);
+            CHECK(src == "default");
+        }
+    }
+    CHECK(diags(r, "usage_profile").empty());
+
+    const auto ready = r.of("ready");
+    REQUIRE(ready.size() == 1);
+    CHECK(ready[0].at("context_length") == 262144);
+    CHECK(ready[0].at("cache_slots") == 10240);
+
+    const json f = r.final_of("p");
+    REQUIRE(f.is_object());
+    CHECK(f.at("completion_tokens") == 65);
+    const json& stats = f.at("stats");
+    CHECK(stats.at("routed_picks").get<std::uint64_t>() > 0);
+    CHECK(stats.at("hot_picks") == stats.at("routed_picks"));
+    CHECK(stats.at("host_picks") == 0);
+    CHECK(stats.at("offline_picks") == 0);
+
+    const json& bd = f.at("timings").at("breakdown");
+    for (const char* phase : {"prefill", "decode", "score"}) {
+        if (bd.contains(phase)) {
+            CAPTURE(phase);
+            CHECK(bd.at(phase).at("cold_ms").get<double>() == 0.0);
+        }
+    }
+    MESSAGE(
+        "all_hot_256k: cache_slots ",
+        ready[0].at("cache_slots"),
+        ", routed ",
+        stats.at("routed_picks"),
+        ", host ",
+        stats.at("host_picks"),
+        ", offline ",
+        stats.at("offline_picks"),
+        " in ",
+        r.seconds,
+        " s");
+
+    eng::check_unchanged_since(model, t0);
 }
