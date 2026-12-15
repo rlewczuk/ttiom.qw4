@@ -89,7 +89,8 @@ def test_verify_fails_on_bad_tensor_type_or_shape(built_models, tmp_path):
         if k.startswith("GGUF.") or k == "general.alignment":
             continue
         if f.types[0] == VT.ARRAY:
-            kvs.append((k, VT.ARRAY, f.contents(), f.types[1]))
+            sub = f.types[1] if len(f.types) > 1 else VT(int(f.parts[3][0]))
+            kvs.append((k, VT.ARRAY, f.contents(), sub))
         else:
             kvs.append((k, f.types[0], f.contents()))
     tensors = [(t.name, t.tensor_type, [int(x) for x in t.shape], int(t.n_bytes)) for t in r.tensors]

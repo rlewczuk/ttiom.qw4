@@ -4,17 +4,19 @@
     python -m ttiom.convert.qwen4_tokenizer <checkpoint-dir> <out.gguf>
 
 writes them as a header-only GGUF (no tensors), which ttiom::Tokenizer reads. Base tokens are GPT-2's
-byte-to-unicode form of their tiktoken bytes (as Qwen4Tokenizer.decoder), specials their raw text; there is no
-merges list (the rank is the token id). The checkpoint is refused when it is not the tokenizer ttiom implements.
+byte-to-unicode form of their tiktoken bytes (as Qwen4Tokenizer.decoder), specials their raw text, and
+tokenizer.ggml.merges is populated from tokenizer-compat/merges.txt (or root merges.txt, empty if absent) for
+llama.cpp compatibility (ttiom::Tokenizer ignores merges and uses the tiktoken rank-by-ID rule). The checkpoint
+is refused when it is not the tokenizer ttiom implements.
 """
 
 import argparse
 import sys
 from pathlib import Path
 
-import gguf
 from gguf import GGUFValueType as V
 
+from ttiom.convert.gguf import Writer as GGUFWriter
 from ttiom.tokenizer import PAT_STR
 from ttiom.tokenizer import tokenizer as qwen4_tokenizer
 
@@ -49,6 +51,30 @@ def _check_specials(texts: list[str]) -> None:
                 raise ValueError(f"special {t!r} overlaps another special at {t[k:]!r}")
 
 
+def _load_merges(checkpoint_dir: Path) -> list[str]:
+    """Load BPE merges from tokenizer-compat/merges.txt (or root merges.txt); empty if absent."""
+    for candidate in (checkpoint_dir / "tokenizer-compat" / "merges.txt", checkpoint_dir / "merges.txt"):
+        if candidate.is_file():
+            path = candidate
+            break
+    else:
+        return []
+
+    merges: list[str] = []
+    with path.open("r", encoding="utf-8") as f:
+        for lineno, raw_line in enumerate(f, start=1):
+            if lineno == 1 and raw_line.startswith("#"):
+                continue
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split()
+            if len(parts) != 2:
+                raise ValueError(f"{path}: line {lineno} must have 2 tokens, got {len(parts)}: {raw_line!r}")
+            merges.append(f"{parts[0]} {parts[1]}")
+    return merges
+
+
 def metadata(checkpoint_dir: Path | str) -> list[tuple]:
     """The tokenizer.ggml.* keys as (key, GGUF type, value[, item type]) tuples."""
     tok = qwen4_tokenizer(checkpoint_dir)
@@ -79,11 +105,14 @@ def metadata(checkpoint_dir: Path | str) -> list[tuple]:
         seen[text] = token_id
     _check_specials(list(tok.special_tokens))
 
+    merges = _load_merges(Path(checkpoint_dir))
+
     return [
         ("tokenizer.ggml.model", V.STRING, "gpt2"),
         ("tokenizer.ggml.pre", V.STRING, "qwen4"),
         ("tokenizer.ggml.tokens", V.ARRAY, tokens, V.STRING),
         ("tokenizer.ggml.token_type", V.ARRAY, types, V.INT32),
+        ("tokenizer.ggml.merges", V.ARRAY, merges, V.STRING),
         ("tokenizer.ggml.bos_token_id", V.UINT32, tok.special_tokens[BOS_TEXT]),
         ("tokenizer.ggml.eos_token_id", V.UINT32, tok.special_tokens[EOS_TEXT]),
     ]
@@ -91,7 +120,7 @@ def metadata(checkpoint_dir: Path | str) -> list[tuple]:
 
 def write(checkpoint_dir: Path | str, out: Path | str) -> None:
     """metadata(checkpoint_dir) as a header-only GGUF at `out`."""
-    writer = gguf.GGUFWriter(Path(out), "qwen4")
+    writer = GGUFWriter(Path(out), "qwen4")
     for key, vtype, value, *sub in metadata(checkpoint_dir):
         writer.add_key_value(key, value, vtype, sub[0] if sub else None)
     writer.write_header_to_file()

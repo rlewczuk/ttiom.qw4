@@ -67,7 +67,7 @@ def test_metadata_kvs_emits_required_qwen4exp_ple_and_tokenizer_keys(mini_checkp
     # Tokenizer keys
     assert kv["tokenizer.ggml.model"][:2] == (VT.STRING, "gpt2")
     assert kv["tokenizer.ggml.pre"][:2] == (VT.STRING, "qwen4")
-    assert "tokenizer.ggml.merges" not in kv
+    assert kv["tokenizer.ggml.merges"] == (VT.ARRAY, [], VT.STRING)
     assert not any(k.startswith(("ttiom-", "ttiom.")) or "header_pad" in k for k in kv)
 
 

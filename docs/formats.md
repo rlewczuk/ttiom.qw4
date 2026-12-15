@@ -166,11 +166,12 @@ Present whenever `qwen4exp.ple.layers` is non-empty:
 | `tokenizer.ggml.pre` | `STRING` | `"qwen4"` |
 | `tokenizer.ggml.tokens` | `ARRAY[STRING]` | `vocab_size` (`248320`) token strings: base IDs `0..248043` in GPT-2 byte-to-unicode form, 276 specials as raw text, unnamed slots as `<|reserved_token_<id>|>` |
 | `tokenizer.ggml.token_type` | `ARRAY[INT32]` | `vocab_size` token type codes (`1` base, `3` special/reserved, `4` control/FIM) |
+| `tokenizer.ggml.merges` | `ARRAY[STRING]` | BPE merge pairs (`"<left> <right>"`) loaded from `tokenizer-compat/merges.txt` (falling back to root `merges.txt`, or `[]` when absent; 247,587 entries for Qwen4-35B-A3B), emitted for `llama.cpp` compatibility |
 | `tokenizer.ggml.bos_token_id` | `UINT32` | `248044` (`<|endoftext|>`; nothing prepends it) |
 | `tokenizer.ggml.eos_token_id` | `UINT32` | `248046` (`<|im_end|>`) |
 | `tokenizer.chat_template` | `STRING` | Optional Jinja chat template from `tokenizer_config.json` |
 
-No `tokenizer.ggml.merges` key is written: Qwen4 is tiktoken-encoded (`ignore_merges = true`), where a pair's merge rank is the token ID of its concatenation.
+`tokenizer.ggml.merges` is emitted for `llama.cpp` compatibility (`llama_vocab` requires it when `tokenizer.ggml.model == "gpt2"`). `ttiom::Tokenizer` ignores `tokenizer.ggml.merges`: Qwen4 is tiktoken-encoded (`ignore_merges = true`), where a pair's merge rank is the token ID of its concatenation.
 
 ### Tensors
 

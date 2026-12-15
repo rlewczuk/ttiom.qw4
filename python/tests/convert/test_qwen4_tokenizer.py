@@ -35,7 +35,7 @@ def test_the_keys_of_a_synthetic_checkpoint(tmp_path, monkeypatch):
     kv = keys(builder.metadata(checkpoint(tmp_path, monkeypatch)))
     assert kv["tokenizer.ggml.model"] == "gpt2"
     assert kv["tokenizer.ggml.pre"] == "qwen4"
-    assert "tokenizer.ggml.merges" not in kv
+    assert kv["tokenizer.ggml.merges"] == []
     tokens = kv["tokenizer.ggml.tokens"]
     assert len(tokens) == N + testing.RESERVED
     assert tokens[255 - ord(" ")] == "Ġ"  # byte-level form
@@ -52,6 +52,42 @@ def test_the_cli_writes_a_header_only_gguf(tmp_path, monkeypatch):
     reader = gguf.GGUFReader(out)
     assert len(reader.tensors) == 0
     assert reader.fields["tokenizer.ggml.pre"].contents() == "qwen4"
+    merges_field = reader.fields["tokenizer.ggml.merges"]
+    assert merges_field.types[0] == gguf.GGUFValueType.ARRAY
+    assert gguf.GGUFValueType(int(merges_field.parts[3][0])) == gguf.GGUFValueType.STRING
+    assert int(merges_field.parts[4][0]) == 0
+
+
+def test_loads_merges_from_tokenizer_compat_over_root(tmp_path, monkeypatch):
+    directory = checkpoint(tmp_path, monkeypatch)
+    compat = directory / "tokenizer-compat"
+    compat.mkdir()
+    (compat / "merges.txt").write_text("a b\nc d\n", encoding="utf-8")
+    (directory / "merges.txt").write_text("x y\n", encoding="utf-8")
+    kv = keys(builder.metadata(directory))
+    assert kv["tokenizer.ggml.merges"] == ["a b", "c d"]
+
+
+def test_loads_merges_from_root_when_tokenizer_compat_absent(tmp_path, monkeypatch):
+    directory = checkpoint(tmp_path, monkeypatch)
+    (directory / "merges.txt").write_text("x y\nz w\n", encoding="utf-8")
+    kv = keys(builder.metadata(directory))
+    assert kv["tokenizer.ggml.merges"] == ["x y", "z w"]
+
+
+def test_merges_skips_leading_header_and_blank_lines_but_keeps_hash_tokens(tmp_path, monkeypatch):
+    directory = checkpoint(tmp_path, monkeypatch)
+    (directory / "merges.txt").write_text("#version: 0.2\n\n  \na b\n# c\n  d   e  \n\n", encoding="utf-8")
+    kv = keys(builder.metadata(directory))
+    assert kv["tokenizer.ggml.merges"] == ["a b", "# c", "d e"]
+
+
+@pytest.mark.parametrize("bad_line", ["onlyone", "a b c"], ids=["one_token", "three_tokens"])
+def test_refuses_malformed_merge_lines(tmp_path, monkeypatch, bad_line):
+    directory = checkpoint(tmp_path, monkeypatch)
+    (directory / "merges.txt").write_text(f"a b\n{bad_line}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="line 2"):
+        builder.metadata(directory)
 
 
 def test_refuses_a_regex_other_than_ttioms(tmp_path, monkeypatch):
@@ -92,6 +128,7 @@ def test_refuses_a_special_that_contains_or_overlaps_another(tmp_path, monkeypat
 
 @pytest.fixture(scope="module")
 def real(tmp_path_factory):
+    # Writes the real 248,320-token + 247,587-merge tokenizer.gguf (~11 MiB > 8 MiB norm) to check GGUF output.
     root = Path(os.environ["TTIOM_QWEN4_CHECKPOINT_DIR"])
     out = tmp_path_factory.mktemp("qwen4") / "tokenizer.gguf"
     builder.write(root, out)
@@ -113,5 +150,11 @@ def test_the_real_checkpoint(real):
     assert [i for i, t in enumerate(types) if t == 4] == list(range(248_060, 248_066))
     assert kv["tokenizer.ggml.bos_token_id"] == 248_044
     assert kv["tokenizer.ggml.eos_token_id"] == 248_046
-    assert "tokenizer.ggml.merges" not in kv
-    assert out.stat().st_size <= 8 << 20
+    merges = kv["tokenizer.ggml.merges"]
+    assert len(merges) == 247_587
+    assert all(len(m.split(" ")) == 2 for m in merges)
+    reader = gguf.GGUFReader(out)
+    merges_field = reader.fields["tokenizer.ggml.merges"]
+    assert merges_field.types == [gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.STRING]
+    assert int(merges_field.parts[4][0]) == 247_587
+    assert out.stat().st_size <= 16 << 20
