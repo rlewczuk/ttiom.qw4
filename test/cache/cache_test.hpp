@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// What the test_cache sources share: the synthetic Coded Packs that cache_fixtures and
-// cache_fixtures_wide wrote, their matrices' pages read straight from the file by record.json's
-// coded offsets, a recording SlotWriter, the real ExpertReader over a Reader with a part hook
-// that logs, holds and injects faults, a fake ExpertReader that serves from memory, and the
-// cache configuration of the host tests.
+// What the test_cache sources share: the synthetic portable qwen4exp MXFP4 GGUFs that
+// cache_fixtures and cache_fixtures_wide wrote, their matrices' raw bytes and Coded Form pages,
+// a recording SlotWriter, the real ExpertReader over a Reader with a part hook that logs, holds
+// and injects faults, a fake ExpertReader that serves from memory, and the cache configuration
+// of the host tests.
 
 #pragma once
 
@@ -21,7 +21,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
 #include <span>
@@ -31,10 +30,11 @@
 #include <tuple>
 #include <vector>
 
+#include "cache/expert_table.hpp"
+#include "cache/mxfp4_coded.hpp"
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/cache/slot_writer.hpp"
-#include "ttiom/loader/coded_pack.hpp"
-#include "ttiom/loader/device_pack.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/reader/reader.hpp"
@@ -63,71 +63,79 @@ inline std::filesystem::path wide_fixture(const std::filesystem::path& relative)
     return std::filesystem::path(TTIOM_CACHE_FIXTURES_WIDE) / relative;
 }
 
-inline nlohmann::json read_record(const std::filesystem::path& path, const char* test) {
-    std::ifstream f(path);
-    if (!f) {
-        throw std::runtime_error(path.string() + ": cannot open; run the " + test + " test");
-    }
-    return nlohmann::json::parse(f);
-}
-
-inline const nlohmann::json& record() {
-    static const nlohmann::json parsed = read_record(fixture("record.json"), "cache_fixtures");
-    return parsed;
-}
-
 inline constexpr int kLayers = 4, kExperts = 32;
-
-inline const char* const kCodedPackFile = "model/coded-pack.gguf";
-
-// The synthetic Coded Pack (fixtures/coded.py), opened against the Device Pack beside it,
-// which is only its base.
-inline const CodedPack& coded_pack() {
-    static const DevicePack base = DevicePack::open(fixture("model/device-pack.gguf"));
-    static const CodedPack opened = CodedPack::open(fixture(kCodedPackFile), base);
-    return opened;
-}
-
 inline constexpr int kWideLayers = 3, kWideExperts = 4;
 
-inline const CodedPack& wide_coded_pack() {
-    static const DevicePack base = DevicePack::open(wide_fixture("model/device-pack.gguf"));
-    static const CodedPack opened = CodedPack::open(wide_fixture(kCodedPackFile), base);
+inline const char* const kGgufFile = "model.gguf";
+
+inline const GgufSet& gguf_set() {
+    static const GgufSet opened(fixture(kGgufFile));
     return opened;
 }
 
-inline const nlohmann::json& wide_record() {
-    static const nlohmann::json parsed = read_record(wide_fixture("record.json"), "cache_fixtures_wide");
-    return parsed;
+inline const GgufSet& wide_gguf_set() {
+    static const GgufSet opened(wide_fixture(kGgufFile));
+    return opened;
 }
 
-// The record's entry of a matrix (0 gate w1, 1 up w3, 2 down w2) in record["coded"].
-inline const nlohmann::json& coded_record(int layer, int expert, int matrix, const nlohmann::json& in = record()) {
-    static const char* const names[3] = {"w1", "w3", "w2"};
-    const std::string name =
-        "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + names[matrix] + ".weight";
-    for (const auto& t : in["coded"]["tensors"]) {
-        if (t["name"] == name) {
-            return t;
-        }
+inline const ttiom::cache::detail::ExpertTable& expert_table() {
+    static const auto table = ttiom::cache::detail::make_table(gguf_set());
+    return table;
+}
+
+inline const ttiom::cache::detail::ExpertTable& wide_expert_table() {
+    static const auto table = ttiom::cache::detail::make_table(wide_gguf_set());
+    return table;
+}
+
+// Raw GGML_TYPE_MXFP4 bytes of one expert matrix (0 gate, 1 up, 2 down) from the fixture GGUF.
+inline std::vector<std::byte> raw_matrix_bytes(int layer, int expert, int matrix, bool wide = false) {
+    const auto& table = wide ? wide_expert_table() : expert_table();
+    const FileRange range = table.expert(layer, expert).matrices[static_cast<std::size_t>(matrix)].bytes;
+    std::vector<std::byte> bytes(range.size);
+    const auto path = wide ? wide_fixture(kGgufFile) : fixture(kGgufFile);
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        throw std::runtime_error(path.string() + ": cannot open; run the cache_fixtures test");
     }
-    throw std::runtime_error(name + ": not in record.json");
-}
-
-// The Coded Pack's pages of the matrix, read from the file by the record's offset and size.
-inline std::vector<std::byte> coded_bytes(int layer, int expert, int matrix, bool wide = false) {
-    const auto& t = coded_record(layer, expert, matrix, wide ? wide_record() : record());
-    std::vector<std::byte> bytes(t["size"].get<std::size_t>());
-    std::ifstream f(wide ? wide_fixture(kCodedPackFile) : fixture(kCodedPackFile), std::ios::binary);
-    f.seekg(t["offset"].get<std::streamoff>());
+    f.seekg(static_cast<std::streamoff>(range.offset));
     f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    if (!f) {
+        throw std::runtime_error(path.string() + ": short read of matrix slice");
+    }
     return bytes;
 }
 
-inline std::uint64_t expert_payload(int layer, int expert) {
+// Expected Coded Form pages of the matrix, converted from raw MXFP4 via the independent scalar reference.
+inline std::vector<std::byte> coded_bytes(int layer, int expert, int matrix, bool wide = false) {
+    const auto& table = wide ? wide_expert_table() : expert_table();
+    const std::vector<std::byte> raw = raw_matrix_bytes(layer, expert, matrix, wide);
+    std::vector<std::byte> out(raw.size());
+    const std::uint32_t cols = table.kinds[static_cast<std::size_t>(layer)][static_cast<std::size_t>(matrix)].cols;
+    if (const auto err = ttiom::cache::detail::mxfp4_strips_to_coded_scalar(raw, out, cols)) {
+        throw std::runtime_error("coded_bytes: unexpected MXFP4 scale " + std::to_string(err->scale));
+    }
+    return out;
+}
+
+// Raw HostCopy payload for one expert: gate || up || down.
+inline std::vector<std::byte> expert_copy_bytes(int layer, int expert, bool wide = false) {
+    const auto& table = wide ? wide_expert_table() : expert_table();
+    std::vector<std::byte> out;
+    out.reserve(table.expert(layer, expert).copy_bytes);
+    for (int m = 0; m < 3; ++m) {
+        const auto slice = raw_matrix_bytes(layer, expert, m, wide);
+        out.insert(out.end(), slice.begin(), slice.end());
+    }
+    return out;
+}
+
+inline std::uint64_t expert_payload(int layer, int expert, bool wide = false) {
+    (void)expert;
+    const auto& table = wide ? wide_expert_table() : expert_table();
     std::uint64_t total = 0;
     for (int m = 0; m < 3; ++m) {
-        total += coded_record(layer, expert, m)["size"].get<std::uint64_t>();
+        total += table.kinds[static_cast<std::size_t>(layer)][static_cast<std::size_t>(m)].bytes();
     }
     return total;
 }
@@ -273,11 +281,11 @@ private:
     std::map<std::tuple<int, int, int>, std::vector<std::byte>> slots_;
 };
 
-enum class Fault : std::uint8_t { none, error, short_read, flip };
+enum class Fault : std::uint8_t { none, error, short_read, bad_scale };
 
 // A Reader's part_io hook: logs every part's (offset, size), holds the parts at given offsets
-// until released, and injects an error (throws) or a flipped byte (after the read) into the parts
-// inside a range. Its reads go to the file like the Reader's own.
+// until released, and injects an error (throws) or an out-of-range MXFP4 scale (after the read)
+// into the parts inside target ranges. Its reads go to the file like the Reader's own.
 class PartHook {
 public:
     struct Seen {
@@ -287,10 +295,24 @@ public:
     void fault(Fault f, const FileRange& range) {
         std::lock_guard lock(mu_);
         fault_ = f;
-        target_ = range;
+        targets_ = {range};
     }
-    void fault(Fault f, int layer, int expert) { fault(f, coded_pack().expert(layer, expert).bytes); }
-    void clear_fault() { fault(Fault::none, FileRange{0, 0, 0}); }
+    void fault(Fault f, int layer, int expert, bool wide = false) {
+        const auto& src = (wide ? wide_expert_table() : expert_table()).expert(layer, expert);
+        std::vector<FileRange> ranges;
+        ranges.reserve(src.matrices.size());
+        for (const auto& m : src.matrices) {
+            ranges.push_back(m.bytes);
+        }
+        std::lock_guard lock(mu_);
+        fault_ = f;
+        targets_ = std::move(ranges);
+    }
+    void clear_fault() {
+        std::lock_guard lock(mu_);
+        fault_ = Fault::none;
+        targets_.clear();
+    }
     // The part at offset waits until release(offset).
     void hold(std::uint64_t offset) {
         std::lock_guard lock(mu_);
@@ -329,16 +351,19 @@ public:
                 if (!cv_.wait_for(lock, kHoldLimit, [&] { return held_.count(p.offset) == 0; })) {
                     throw std::runtime_error("PartHook: held for over 30 s");
                 }
-                if (p.offset >= target_.offset && p.offset < target_.offset + target_.size) {
-                    fault = fault_;
+                for (const FileRange& target : targets_) {
+                    if (p.offset >= target.offset && p.offset < target.offset + target.size) {
+                        fault = fault_;
+                        break;
+                    }
                 }
             }
             if (fault == Fault::error) {
                 throw std::runtime_error("injected read error");
             }
             p.file.read(p.offset, p.dst);
-            if (fault == Fault::flip) {
-                p.dst[0] ^= std::byte{0x01};
+            if (fault == Fault::bad_scale) {
+                p.dst[0] = std::byte{254};
             }
         };
     }
@@ -347,7 +372,7 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
     Fault fault_ = Fault::none;
-    FileRange target_{0, 0, 0};
+    std::vector<FileRange> targets_;
     std::set<std::uint64_t> held_;
     std::vector<Seen> seen_;
 };
@@ -358,6 +383,9 @@ public:
     explicit CancelCount(std::unique_ptr<ttiom::cache::ExpertReader> inner) : inner_(std::move(inner)) {}
     ttiom::cache::Ticket submit(std::uint64_t offset, std::span<std::byte> dst) override {
         return inner_->submit(offset, dst);
+    }
+    ttiom::cache::Ticket submit(FileRange range, std::span<std::byte> dst) override {
+        return inner_->submit(range, dst);
     }
     ttiom::cache::PartRead wait(ttiom::cache::Ticket t) override { return inner_->wait(t); }
     void cancel(ttiom::cache::Ticket t) override {
@@ -380,16 +408,16 @@ private:
     std::size_t cancels_ = 0;
 };
 
-// CACHE's default ExpertReader over a Reader of one Coded Pack file, through a PartHook, its cancels counted;
+// CACHE's default ExpertReader over a Reader of one portable GGUF shard, through a PartHook, its cancels counted;
 // depth > 0 sets the file's drive to that many reads at once. Releases the hook before the Reader goes.
 struct RealReader {
     PartHook hook;
     std::optional<reader::Reader> reader;
     std::unique_ptr<CancelCount> expert;
 
-    explicit RealReader(int depth = 0, const std::filesystem::path& file = fixture(kCodedPackFile)) {
+    explicit RealReader(int depth = 0, const std::filesystem::path& file = fixture(kGgufFile)) {
         reader::ReaderFiles files;
-        files.coded = {file};
+        files.coded_shards = {{file}};
         files.part_io = hook.fn();
         reader::ReaderConfig config;
         if (depth > 0) {
@@ -430,7 +458,7 @@ public:
         Clock::time_point at;
     };
 
-    explicit FakeReader(const std::filesystem::path& path = fixture(kCodedPackFile)) {
+    explicit FakeReader(const std::filesystem::path& path = fixture(kGgufFile)) {
         const io::DirectReader file(path, false);
         bytes_.resize(file.size());
         file.read(0, bytes_);
@@ -440,10 +468,24 @@ public:
     void fault(Fault f, const FileRange& range) {
         std::lock_guard lock(mu_);
         fault_ = f;
-        target_ = range;
+        targets_ = {range};
     }
-    void fault(Fault f, int layer, int expert) { fault(f, coded_pack().expert(layer, expert).bytes); }
-    void clear_fault() { fault(Fault::none, FileRange{0, 0, 0}); }
+    void fault(Fault f, int layer, int expert, bool wide = false) {
+        const auto& src = (wide ? wide_expert_table() : expert_table()).expert(layer, expert);
+        std::vector<FileRange> ranges;
+        ranges.reserve(src.matrices.size());
+        for (const auto& m : src.matrices) {
+            ranges.push_back(m.bytes);
+        }
+        std::lock_guard lock(mu_);
+        fault_ = f;
+        targets_ = std::move(ranges);
+    }
+    void clear_fault() {
+        std::lock_guard lock(mu_);
+        fault_ = Fault::none;
+        targets_.clear();
+    }
     void hold() {
         std::lock_guard lock(mu_);
         held_ = true;
@@ -529,8 +571,11 @@ public:
                 events_.push_back({Event::wait, t, part.offset, 0, Clock::now()});
                 return {0, 0};
             }
-            if (part.offset >= target_.offset && part.offset < target_.offset + target_.size) {
-                fault = fault_;
+            for (const FileRange& target : targets_) {
+                if (part.offset >= target.offset && part.offset < target.offset + target.size) {
+                    fault = fault_;
+                    break;
+                }
             }
         }
         const auto start = Clock::now();
@@ -545,8 +590,8 @@ public:
         if (fault == Fault::short_read) {
             n /= 2;
         }
-        if (fault == Fault::flip) {
-            part.dst[0] ^= std::byte{0x01};
+        if (fault == Fault::bad_scale) {
+            part.dst[0] = std::byte{254};
         }
         const auto end = Clock::now();
         std::lock_guard lock(mu_);
@@ -578,7 +623,7 @@ private:
     mutable std::mutex mu_;
     std::condition_variable cv_;
     Fault fault_ = Fault::none;
-    FileRange target_{0, 0, 0};
+    std::vector<FileRange> targets_;
     bool held_ = false;
     bool submits_held_ = false;
     std::size_t held_submits_ = 0;
