@@ -105,7 +105,7 @@ Every field of `Qwen4Args` is mapped below. Fields marked **fixed/derived** have
 | `hc_lowrank` | `qwen4exp.hyper_connection.low_rank` | `UINT32` | `256` |
 | `rms_norm_eps` | `qwen4exp.attention.layer_norm_rms_epsilon` | `FLOAT32` | `1e-6` |
 | `vocab_size` | `qwen4exp.vocab_size` (optional) | `UINT32` | `248320`; falls back to `len(tokenizer.ggml.tokens)` or `token_embd.weight` `ne[1]` |
-| `num_hidden_layers` | `qwen4exp.block_count` (minus `qwen4exp.nextn_predict_layers`) | `UINT32` | `40` (`qwen4exp.nextn_predict_layers` is optional `UINT32`, default `0`; when an upstream GGUF includes an MTP block, `block_count = 41` and `nextn_predict_layers = 1`, giving `40` trunk layers) |
+| `num_hidden_layers` | `qwen4exp.block_count` (minus `qwen4exp.nextn_predict_layers`) | `UINT32` | `40` (`qwen4exp.nextn_predict_layers` is optional `UINT32`, default `0`; when a GGUF includes an MTP block, `block_count = 41` and `nextn_predict_layers = 1`, giving `40` trunk layers; `ttiom-convert` writes exactly that when the checkpoint has `mtp.*` tensors, § Drafter (MTP) tensors, and `block_count = 40` without `nextn_predict_layers` otherwise) |
 | `layer_types` | `qwen4exp.attention.recurrent_layers` (or `qwen4exp.full_attention_interval`) | `ARRAY[BOOL]` / `UINT32` | First `num_hidden_layers` entries: `true` → `"linear_attention"` (GDN), `false` → `"full_attention"` (QSA). If absent, falls back to `qwen4exp.full_attention_interval` (default `4`: `(i + 1) % interval != 0` is linear) |
 | `tie_word_embeddings` | _(derived from tensors)_ | — | `false` when `output.weight` is present; `true` when absent (tied to `token_embd.weight`) |
 | `linear_num_key_heads` | `qwen4exp.ssm.group_count` | `UINT32` | `16` |
@@ -139,7 +139,7 @@ Every field of `Qwen4Args` is mapped below. Fields marked **fixed/derived** have
 | `qsa_layers` | _(derived)_ | — | Indices `i` where `layer_types[i] == "full_attention"` (`[3, 7, ..., 39]`) |
 | `ngram_vocab_size_base`, `make_ngram_vocab_size_divisible_by`, `split_ngram_parts` | _(superseded by `qwen4exp.ple.*` hash arrays)_ | — | HF-only checkpoint build parameters; runtime reads exact `head_offsets` and `head_vocab_sizes` below |
 
-Additional `qwen4exp.*` metadata keys written by `ttiom-convert` for `llama.cpp` compatibility: `qwen4exp.context_length` (`UINT32`, `262144`), `qwen4exp.attention.value_length` (`UINT32`, `256`), `qwen4exp.full_attention_interval` (`UINT32`, `4`), and `qwen4exp.rope.dimension_sections` (`ARRAY[INT32]`, `[11, 11, 10, 0]`).
+Additional `qwen4exp.*` metadata keys written by `ttiom-convert` for `llama.cpp` compatibility: `qwen4exp.context_length` (`UINT32`, `262144`), `qwen4exp.attention.value_length` (`UINT32`, `256`), `qwen4exp.full_attention_interval` (`UINT32`, `4`), and `qwen4exp.rope.dimension_sections` (`ARRAY[INT32]`, `[11, 11, 10, 0]`). With an MTP layer (`mtp.*` in the checkpoint, `text_config.mtp_num_hidden_layers` = 1) it also writes `qwen4exp.nextn_predict_layers` (`UINT32`, `1`, right after `qwen4exp.block_count`) and gives `qwen4exp.attention.recurrent_layers` and `qwen4exp.attention.compress_ratios` `41` entries, the last `false` and `4` (the MTP layer is QSA), as `src.ref/llama.cpp`'s converter does.
 
 #### PLE (`qwen4exp.ple.*`) hash-constant keys
 
@@ -228,6 +228,21 @@ All tensor names match `src.ref/llama.cpp`'s `qwen4exp` model definition. Loader
 - **Optional tied `output.weight`**: if `output.weight` is absent, `DENSE` loads `token_embd.weight` as the LM head weight.
 - **Ignored MTP tensors**: optional `blk.<L>.nextn.*` tensors and any block `L >= num_hidden_layers` (when `qwen4exp.nextn_predict_layers > 0`) are ignored at load time. Vision tensors (`model.visual.*`) are excluded by `ttiom-convert`.
 
+#### Drafter (MTP) tensors
+
+When the checkpoint has `mtp.*` tensors, `ttiom-convert` writes the Drafter as layer `blk.40` (`L` = `num_hidden_layers`), with llama.cpp's names and shapes (`src.ref/llama.cpp/conversion/qwen4exp.py`, `src/models/qwen4exp.cpp`), after layer 39's tensors and before `per_layer_token_embd.weight`: 30 tensors, the 24 a trunk QSA layer has (no PLE) from `mtp.layers.0.*`, converted exactly as the trunk's (`blk.40.<t>` from `mtp.layers.0.<s>` wherever `blk.L.<t>` comes from `layers.L.<s>`; its Routed Experts in the Backbone's type, `MXFP4` by RTN even with `--hessians`, whose expert statistics cover layers 0–39 only), plus six of its own:
+
+| GGUF tensor name | HF checkpoint source | `ttiom-convert` type | GGUF `ne` (Qwen4-35B-A3B) | Transform |
+|---|---|---|---|---|
+| `blk.40.nextn.eh_proj.weight` | `mtp.fc_embedding.weight`, `mtp.fc_hidden.weight` (`[2048, 2048]` each) | `BF16` | `[4096, 2048]` | `cat([fc_embedding, fc_hidden], dim=1)`: input columns `0..2047` the embedding, `2048..4095` the hidden state |
+| `blk.40.nextn.enorm.weight` | `mtp.pre_fc_norm_embedding.weight` | `F32` | `[2048]` | `+1` |
+| `blk.40.nextn.hnorm.weight` | `mtp.pre_fc_norm_hidden.weight` | `F32` | `[8192]` | `+1` |
+| `blk.40.nextn.hc_head_norm.weight` | `mtp.hyper_connection_mixer.hc_norm.weight` | `F32` | `[8192]` | `+1` |
+| `blk.40.nextn.hc_head_down.weight` | `mtp.hyper_connection_mixer.input_mix_weight_down.weight` | `BF16` | `[8192, 256]` | verbatim |
+| `blk.40.nextn.hc_head_up.weight` | `mtp.hyper_connection_mixer.input_mix_weight_up.weight` | `BF16` | `[256, 8192]` | verbatim |
+
+Every `mtp.*` checkpoint tensor maps to exactly one output tensor: `ttiom-convert` rejects an unmapped one, a missing one, or an MTP layer count other than `1`.
+
 #### Stacked Routed Expert tensors
 
 Each trunk layer `L ∈ 0..39` stores stacked 3-D expert tensors packing experts `E = 0..255` back to back:
@@ -302,7 +317,7 @@ Upstream GGUFs commonly use `general.alignment = 32` (GGUF's default), so stacke
 
 To remain byte-compatible with `src.ref/llama.cpp` (`conversion/qwen4exp.py`, `conversion/qwen.py`), `qwen4exp` GGUFs apply four weight conventions on disk relative to the HF BF16 checkpoint:
 
-1. **Norm gammas (`+1` folded)**: Gemma-style zero-centred gammas are stored with `+1` already applied on disk for every norm (`output_hc_norm`, `blk.L.hc_{attn,ffn}_norm`, `blk.L.attn_{q,k}_norm`, `blk.L.indexer.{q,k}_norm`, `blk.L.ple_norm_{key,query,conv}`) **except** `blk.L.ssm_norm.weight` (`linear_attn.norm.weight`), which is stored verbatim (it is already centred on 1 in HF). `DENSE` therefore uses GGUF norm gammas directly without adding `+1`.
+1. **Norm gammas (`+1` folded)**: Gemma-style zero-centred gammas are stored with `+1` already applied on disk for every norm (`output_hc_norm`, `blk.L.hc_{attn,ffn}_norm`, `blk.L.attn_{q,k}_norm`, `blk.L.indexer.{q,k}_norm`, `blk.L.ple_norm_{key,query,conv}`, `blk.40.nextn.{enorm,hnorm,hc_head_norm}`) **except** `blk.L.ssm_norm.weight` (`linear_attn.norm.weight`), which is stored verbatim (it is already centred on 1 in HF). `DENSE` therefore uses GGUF norm gammas directly without adding `+1`.
 2. **`ssm_a` stored as `-exp(A_log)`**: `blk.L.ssm_a` holds `-exp(linear_attn.A_log)` (already negative decay rate). `DENSE` loads `ssm_a` directly (or converts if a stage expects `A_log`, preserving the exact math).
 3. **Linear-attention V-head tiled broadcast reorder**: when `linear_num_key_heads != linear_num_value_heads` (`16` vs `32`, `r = num_v / num_k = 2`), HF stores V heads grouped by K head `[G0_v0..v{r-1}, G1_v0..v{r-1}, ...]` while `qwen4exp` GGUF stores them in tiled broadcast order `[G0_v0, G1_v0, ..., G0_v1, G1_v1, ...]` (permuting axes `(num_k_heads, num_v_per_k, head_dim) -> (num_v_per_k, num_k_heads, head_dim)`) across all GDN tensors:
    - V output rows of `blk.L.attn_qkv.weight` (or the V slice of `blk.L.attn_qkv_gate.weight`);

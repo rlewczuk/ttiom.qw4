@@ -278,18 +278,23 @@ def verify(path: Path | str, *, check_values: bool = True) -> VerifySummary:
     if ssm_v_heads <= 0 or ssm_inner % ssm_v_heads != 0:
         raise VerifyError(f"{p0.name}: ssm.inner_size {ssm_inner} not divisible by ssm.time_step_rank {ssm_v_heads}")
     ssm_v_dim = ssm_inner // ssm_v_heads
-    if len(compress_ratios) < n_layers:
-        raise VerifyError(f"{p0.name}: attention.compress_ratios length {len(compress_ratios)} < n_layers {n_layers}")
+    if len(compress_ratios) < block_count:
+        raise VerifyError(
+            f"{p0.name}: attention.compress_ratios length {len(compress_ratios)} < block_count {block_count}"
+        )
 
     rec_field = r0.get_field("qwen4exp.attention.recurrent_layers")
     if rec_field is not None:
-        is_rec = [bool(x) for x in rec_field.contents()[:n_layers]]
-        if len(is_rec) < n_layers:
-            raise VerifyError(f"{p0.name}: attention.recurrent_layers length {len(is_rec)} < n_layers {n_layers}")
+        is_rec = [bool(x) for x in rec_field.contents()[:block_count]]
+        if len(is_rec) < block_count:
+            raise VerifyError(f"{p0.name}: attention.recurrent_layers length {len(is_rec)} < block_count {block_count}")
     else:
         fa_field = r0.get_field("qwen4exp.full_attention_interval")
         interval = int(fa_field.contents()) if fa_field is not None else 4
-        is_rec = [(i + 1) % interval != 0 for i in range(n_layers)]
+        is_rec = [(i + 1) % interval != 0 for i in range(n_layers)] + [False] * (block_count - n_layers)
+    for layer in range(n_layers, block_count):
+        if is_rec[layer] or compress_ratios[layer] <= 0:
+            raise VerifyError(f"{p0.name}: MTP layer {layer} must be a QSA layer in recurrent_layers/compress_ratios")
 
     tokens = _get(r0, "tokenizer.ggml.tokens", p0)
     token_types = _get(r0, "tokenizer.ggml.token_type", p0)
@@ -343,7 +348,7 @@ def verify(path: Path | str, *, check_values: bool = True) -> VerifySummary:
     expect_tensor("output_hc_down.weight", (QT.BF16,), ([hc_dim, hc_lr],))
     expect_tensor("output_hc_up.weight", (QT.BF16,), ([hc_lr, hc_dim],))
 
-    for layer in range(n_layers):
+    def check_layer(layer: int, recurrent: bool, ple: bool) -> None:
         p = f"blk.{layer}."
         for part in ("attn", "ffn"):
             expect_tensor(f"{p}hc_{part}_norm.weight", (QT.F32,), ([hc_dim], [dim, hc]))
@@ -354,7 +359,7 @@ def verify(path: Path | str, *, check_values: bool = True) -> VerifySummary:
                 expect_tensor(f"{p}hc_{part}_inject.weight", (QT.BF16,), ([hc_dim, hc],))
             expect_tensor(f"{p}hc_{part}_up.weight", (QT.BF16,), ([hc_lr, hc_dim],))
 
-        if is_rec[layer]:
+        if recurrent:
             if f"{p}attn_qkv_gate.weight" in tensors_by_name:
                 expect_tensor(f"{p}attn_qkv_gate.weight", (QT.BF16,), ([dim, conv_dim + val_dim],))
             else:
@@ -387,7 +392,7 @@ def verify(path: Path | str, *, check_values: bool = True) -> VerifySummary:
             expect_tensor(f"{p}indexer.q_norm.weight", (QT.F32,), ([idx_dim],))
             expect_tensor(f"{p}indexer.k_norm.weight", (QT.F32,), ([idx_dim],))
 
-        if layer in ple_layers:
+        if ple:
             ple_conv = int(_get(r0, "qwen4exp.ple.conv_kernel", p0))
             expect_tensor(f"{p}ple_key.weight", (QT.BF16,), ([dim, hc_dim],))
             expect_tensor(f"{p}ple_value.weight", (QT.BF16,), ([dim, dim],))
@@ -408,6 +413,18 @@ def verify(path: Path | str, *, check_values: bool = True) -> VerifySummary:
             expect_tensor(f"{p}ffn_gate_exps.weight", _ALLOWED_ROUTED_TYPES, ([dim, inter, n_experts],))
             expect_tensor(f"{p}ffn_up_exps.weight", _ALLOWED_ROUTED_TYPES, ([dim, inter, n_experts],))
         expect_tensor(f"{p}ffn_down_exps.weight", _ALLOWED_ROUTED_TYPES, ([inter, dim, n_experts],))
+
+    for layer in range(n_layers):
+        check_layer(layer, is_rec[layer], layer in ple_layers)
+    for layer in range(n_layers, block_count):  # the MTP layers: a QSA layer without PLE, plus nextn.*
+        check_layer(layer, False, False)
+        p = f"blk.{layer}.nextn."
+        expect_tensor(f"{p}eh_proj.weight", (QT.BF16,), ([2 * dim, dim],))
+        expect_tensor(f"{p}enorm.weight", (QT.F32,), ([dim],))
+        expect_tensor(f"{p}hnorm.weight", (QT.F32,), ([hc_dim], [dim, hc]))
+        expect_tensor(f"{p}hc_head_norm.weight", (QT.F32,), ([hc_dim], [dim, hc]))
+        expect_tensor(f"{p}hc_head_down.weight", (QT.BF16,), ([hc_dim, hc_lr],))
+        expect_tensor(f"{p}hc_head_up.weight", (QT.BF16,), ([hc_lr, hc_dim],))
 
     if ple_layers:
         ple_head_dim = int(_get(r0, "qwen4exp.embedding_length_per_layer_input", p0))

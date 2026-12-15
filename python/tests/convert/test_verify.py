@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for portable qwen4exp GGUF verifier (single-file, sharded, and failure diagnostics)."""
 
+import math
+import re
 import shutil
 
 import gguf
@@ -81,8 +83,8 @@ def test_verify_fails_on_missing_metadata_or_forbidden_key(tmp_path):
         verify.verify(p2)
 
 
-def test_verify_fails_on_bad_tensor_type_or_shape(built_models, tmp_path):
-    src = built_models["mxfp4"]
+def _header(src) -> tuple[list[tuple], list[tuple]]:
+    """The KVs and (name, type, ne, nbytes) tensors of `src`, for write_portable_header."""
     r = gguf.GGUFReader(src)
     kvs = []
     for k, f in r.fields.items():
@@ -94,6 +96,11 @@ def test_verify_fails_on_bad_tensor_type_or_shape(built_models, tmp_path):
         else:
             kvs.append((k, f.types[0], f.contents()))
     tensors = [(t.name, t.tensor_type, [int(x) for x in t.shape], int(t.n_bytes)) for t in r.tensors]
+    return kvs, tensors
+
+
+def test_verify_fails_on_bad_tensor_type_or_shape(built_models, tmp_path):
+    kvs, tensors = _header(built_models["mxfp4"])
     # Corrupt token_embd.weight type to F32 with matching nbytes
     bad_tensors = [
         (name, QT.F32, ne, ne[0] * ne[1] * 4) if name == "token_embd.weight" else (name, tt, ne, nb)
@@ -102,6 +109,49 @@ def test_verify_fails_on_bad_tensor_type_or_shape(built_models, tmp_path):
     bad = tmp_path / "bad_type.gguf"
     tg.write_portable_header(bad, kvs, bad_tensors)
     with pytest.raises(VerifyError, match="token_embd.weight.*type"):
+        verify.verify(bad, check_values=False)
+
+
+MTP = f"blk.{testing.DEFAULT_SHAPE.layers}."  # the mini's MTP layer
+
+
+@pytest.mark.parametrize("mode", ["mxfp4", "q8_0", "bf16"])
+def test_verify_checks_the_mtp_layer(built_models, mode):
+    r = gguf.GGUFReader(built_models[mode])
+    assert int(r.get_field("qwen4exp.nextn_predict_layers").contents()) == 1
+    assert sum(t.name.startswith(MTP) for t in r.tensors) == 30
+    verify.verify(built_models[mode], check_values=False)
+
+
+def _drop(tensors, name):
+    return [t for t in tensors if t[0] != name]
+
+
+def _retype(tensors, name, ttype, nbytes_per):
+    return [(n, ttype, ne, math.prod(ne) * nbytes_per) if n == name else (n, tt, ne, nb) for n, tt, ne, nb in tensors]
+
+
+def _reshape(tensors, name):
+    return [(n, tt, [ne[0], ne[1] // 2], nb // 2) if n == name else (n, tt, ne, nb) for n, tt, ne, nb in tensors]
+
+
+@pytest.mark.parametrize(
+    ("change", "name", "match"),
+    [
+        (_drop, f"{MTP}nextn.eh_proj.weight", "missing required tensor"),
+        (_drop, f"{MTP}ffn_down_exps.weight", "missing required tensor"),
+        (_reshape, f"{MTP}attn_q.weight", "ne"),
+        (_reshape, f"{MTP}nextn.hc_head_up.weight", "ne"),
+        (lambda t, n: _retype(t, n, QT.BF16, 2), f"{MTP}nextn.enorm.weight", "type BF16"),
+        (lambda t, n: _retype(t, n, QT.F32, 4), f"{MTP}nextn.eh_proj.weight", "type F32"),
+    ],
+    ids=["no-eh_proj", "no-experts", "attn_q-ne", "hc_head_up-ne", "enorm-type", "eh_proj-type"],
+)
+def test_verify_fails_on_a_bad_mtp_tensor_naming_it(built_models, tmp_path, change, name, match):
+    kvs, tensors = _header(built_models["q8_0"])
+    bad = tmp_path / "bad_mtp.gguf"
+    tg.write_portable_header(bad, kvs, change(tensors, name))
+    with pytest.raises(VerifyError, match=f"(?=.*{re.escape(name)})(?=.*{match})"):
         verify.verify(bad, check_values=False)
 
 

@@ -195,6 +195,10 @@ def write_dense_tensor(checkpoint: Checkpoint, cfg: Qwen4Config, spec: TensorSpe
         a = _read_bf16_u16(checkpoint, spec.sources[0])
         b = _read_bf16_u16(checkpoint, spec.sources[1])
         buf = canonicalize_bf16(np.ascontiguousarray(np.concatenate([a, b], axis=0)), name=spec.name)
+    elif tr == "concat_dim1":
+        a = _read_bf16_u16(checkpoint, spec.sources[0])
+        b = _read_bf16_u16(checkpoint, spec.sources[1])
+        buf = canonicalize_bf16(np.ascontiguousarray(np.concatenate([a, b], axis=1)), name=spec.name)
     elif tr == "gdn_qkv_gate":
         qkv = _read_bf16_u16(checkpoint, spec.sources[0])
         z = _read_bf16_u16(checkpoint, spec.sources[1])
@@ -348,7 +352,9 @@ def write_tensor_to_file(
         if spec.kind == "dense":
             return write_dense_tensor(checkpoint, cfg, spec, fd, offset)
         if spec.kind == "routed_exps":
-            return write_routed_exps(checkpoint, spec, fd, offset, expert_stats=expert_stats)
+            # The expert statistics cover the trunk's layers only: the MTP layer's experts are RTN.
+            trunk = spec.layer is not None and spec.layer < cfg.num_hidden_layers
+            return write_routed_exps(checkpoint, spec, fd, offset, expert_stats=expert_stats if trunk else None)
         if spec.kind == "ple_embed":
             return write_ple_embed(checkpoint, spec, fd, offset)
         raise ValueError(f"{spec.name}: unexpected tensor kind {spec.kind!r}")

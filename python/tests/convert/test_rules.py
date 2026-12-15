@@ -33,11 +33,12 @@ def test_metadata_kvs_emits_required_qwen4exp_ple_and_tokenizer_keys(mini_checkp
 
     s = testing.DEFAULT_SHAPE
     assert kv["qwen4exp.embedding_length"][:2] == (VT.UINT32, s.hidden)
-    assert kv["qwen4exp.block_count"][:2] == (VT.UINT32, s.layers)
+    assert kv["qwen4exp.block_count"][:2] == (VT.UINT32, s.layers + 1)  # + the MTP layer
+    assert kv["qwen4exp.nextn_predict_layers"][:2] == (VT.UINT32, 1)
     assert kv["qwen4exp.hyper_connection.count"][:2] == (VT.UINT32, s.hc_count)
     assert kv["qwen4exp.hyper_connection.low_rank"][:2] == (VT.UINT32, s.hc_lowrank)
-    assert kv["qwen4exp.attention.recurrent_layers"] == (VT.ARRAY, [True, True, True, False], VT.BOOL)
-    assert kv["qwen4exp.attention.compress_ratios"] == (VT.ARRAY, [0, 0, 0, 4], VT.INT32)
+    assert kv["qwen4exp.attention.recurrent_layers"] == (VT.ARRAY, [True, True, True, False, False], VT.BOOL)
+    assert kv["qwen4exp.attention.compress_ratios"] == (VT.ARRAY, [0, 0, 0, 4, 4], VT.INT32)
     assert kv["qwen4exp.attention.head_count"][:2] == (VT.UINT32, s.heads)
     assert kv["qwen4exp.attention.head_count_kv"][:2] == (VT.UINT32, s.kv_heads)
     assert kv["qwen4exp.attention.key_length"][:2] == (VT.UINT32, s.head_dim)
@@ -122,8 +123,8 @@ def test_tensor_specs_quant_modes_shapes_and_exclusions(mini_checkpoint, quant_m
     specs = rules.tensor_specs(ckpt, cfg, quant_mode)
     by_name = {s.name: s for s in specs}
 
-    # No MTP or vision tensors
-    assert not any("nextn" in n or "mtp" in n or "visual" in n for n in by_name)
+    # No vision tensors (the MTP layer: test_mtp.py)
+    assert not any("visual" in n for n in by_name)
 
     s = testing.DEFAULT_SHAPE
     wide = s.hc_count * s.hidden

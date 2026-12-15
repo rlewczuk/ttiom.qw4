@@ -577,6 +577,14 @@ def mini_checkpoint(cached_dir):
 
 
 @pytest.fixture(scope="session")
+def mini_checkpoint_no_mtp(cached_dir):
+    """The mini checkpoint without its mtp.* tensors (config.json the same)."""
+    from ttiom.convert import testing
+
+    return cached_dir("mini_checkpoint_no_mtp_qwen4", lambda out: testing.write_mini_checkpoint(out, mtp=False))
+
+
+@pytest.fixture(scope="session")
 def mini_expert_stats(cached_dir):
     from ttiom.convert import testing
 

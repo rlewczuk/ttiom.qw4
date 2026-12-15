@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Converter test helpers: sparse/hard-linked copies of a Model Directory, hollow fixed-D GGUFs, and the mini Qwen4
-checkpoint (4 layers, 3 GDN + 1 QSA, small tile-legal dims, synthetic tokenizer, expert statistics, and Usage
-Profile)."""
+checkpoint (4 layers, 3 GDN + 1 QSA, one MTP layer, small tile-legal dims, synthetic tokenizer, expert statistics,
+and Usage Profile)."""
 
 import contextlib
 import dataclasses
@@ -142,6 +142,7 @@ def text_config(s: MiniShape, vocab: int) -> dict:
         "rms_norm_eps": 1e-6,
         "vocab_size": vocab,
         "tie_word_embeddings": False,
+        "mtp_num_hidden_layers": 1,
     }
 
 
@@ -161,14 +162,14 @@ def tensors(s: MiniShape, vocab: int, seed: int = 0) -> dict[str, torch.Tensor]:
         w(p + "input_mix_weight_down.weight", s.hc_lowrank, wide)
         w(p + "input_mix_weight_up.weight", wide, s.hc_lowrank)
     key_dim, value_dim = s.key_heads * s.linear_head_dim, s.value_heads * s.linear_head_dim
-    for layer in range(s.layers):
-        p = f"{PREFIX}layers.{layer}."
+
+    def layer_tensors(p: str, qsa: bool, engram: bool) -> None:
         for hc in ("attn_hyper_connection", "mlp_hyper_connection"):
             w(f"{p}{hc}.hc_norm.weight", wide)
             w(f"{p}{hc}.input_mix_weight_down.weight", s.hc_lowrank, wide)
             w(f"{p}{hc}.input_mix_weight_up.weight", wide, s.hc_lowrank)
             w(f"{p}{hc}.block_inject_weight.weight", s.hc_count, wide)
-        if layer % 4 == 3:
+        if qsa:
             a = f"{p}self_attn."
             w(a + "q_proj.weight", 2 * s.heads * s.head_dim, h)
             w(a + "k_proj.weight", s.kv_heads * s.head_dim, h)
@@ -198,7 +199,7 @@ def tensors(s: MiniShape, vocab: int, seed: int = 0) -> dict[str, torch.Tensor]:
         w(m + "shared_expert.up_proj.weight", s.intermediate, h)
         w(m + "shared_expert.down_proj.weight", h, s.intermediate)
         w(m + "shared_expert_gate.weight", 1, h)
-        if layer == s.engram_layer:
+        if engram:
             e = f"{p}ple."
             w(e + "key_proj.weight", wide, h)
             w(e + "value_proj.weight", h, h)
@@ -211,9 +212,16 @@ def tensors(s: MiniShape, vocab: int, seed: int = 0) -> dict[str, torch.Tensor]:
             out[e + "ple_embedding.layer_multipliers"] = torch.tensor([3, 5, 7], dtype=torch.int64)
             out[e + "ple_embedding.ngram_heads_offsets"] = torch.arange(16, dtype=torch.int64) * s.engram_prime
             out[e + "ple_embedding.ngram_heads_vocab_sizes"] = torch.full((16,), s.engram_prime, dtype=torch.int64)
-    # stubs of the excluded parts
+
+    for layer in range(s.layers):
+        layer_tensors(f"{PREFIX}layers.{layer}.", layer % 4 == 3, layer == s.engram_layer)
+    # The Drafter (MTP): one QSA layer without Engram, after the trunk's draws (trunk values stay the same).
     w("mtp.fc_hidden.weight", h, h)
-    w("mtp.layers.0.mlp.experts.down_proj", s.experts, h, s.intermediate)
+    w("mtp.fc_embedding.weight", h, h)
+    w("mtp.pre_fc_norm_embedding.weight", h)
+    w("mtp.pre_fc_norm_hidden.weight", wide)
+    layer_tensors("mtp.layers.0.", True, False)
+    # a stub of the excluded vision tower
     w("model.visual.blocks.0.attn.qkv.weight", 3 * h, h)
     out["model.visual.blocks.0.attn.qkv.bias"] = torch.zeros(3 * h).bfloat16()
     return out
@@ -241,15 +249,26 @@ def _routed_experts_of_layer_1_on(name: str) -> bool:
 
 
 def write_mini_checkpoint(
-    dir: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed: int = 0, expert_shard: bool = False
+    dir: Path | str,
+    shape: MiniShape = DEFAULT_SHAPE,
+    seed: int = 0,
+    expert_shard: bool = False,
+    mtp: bool = True,
+    edit=None,
 ) -> tuple[dict, int]:
     """The mini checkpoint in `dir`, in 2 shards (the layers in the second); returns the tokenizer's sha256 pins and
     vocabulary size (pinned() takes them). expert_shard: 3 shards as Qwen's real layout has them: the non-layer
     tensors, a mixed shard (every layer tensor but the Routed Experts of layers >= 1; layer 0's and MTP's stay), and
-    an expert-only shard the Device Pack never reads (those Routed Experts alone)."""
+    an expert-only shard the Device Pack never reads (those Routed Experts alone). mtp=False: without its `mtp.*`
+    tensors (config.json unchanged). edit(tensors, text_config): changes both in place before they are written."""
     root = Path(dir)
     pins, vocab = tok_testing.write_checkpoint(root, added=ADDED)
     t = tensors(shape, vocab, seed)
+    tc = text_config(shape, vocab)
+    if not mtp:
+        t = {k: v for k, v in t.items() if not k.startswith("mtp.")}
+    if edit is not None:
+        edit(t, tc)
     if expert_shard:
         shards = tuple(f"model-0000{i}-of-00003.safetensors" for i in (1, 2, 3))
 
@@ -265,7 +284,7 @@ def write_mini_checkpoint(
         save_file(part, root / name)
         weight_map |= dict.fromkeys(part, name)
     (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict(sorted(weight_map.items()))}))
-    config = {"model_type": "qwen4_moe", "text_config": text_config(shape, vocab), "tie_word_embeddings": False}
+    config = {"model_type": "qwen4_moe", "text_config": tc, "tie_word_embeddings": False}
     (root / "config.json").write_text(json.dumps(config, indent=2))
     (root / "pins.json").write_text(json.dumps({"pins": pins, "vocab": vocab}))
     return pins, vocab

@@ -74,6 +74,7 @@ class Qwen4Config:
     split_ngram_parts: int
     eos_token_id: int
     image_token_id: int | None
+    mtp_num_hidden_layers: int | None = None  # text_config's; mtp_layer_count() checks it against the checkpoint
 
     def shape_dict(self) -> dict[str, int]:
         return {
@@ -195,7 +196,23 @@ def load_config(checkpoint_dir: Path | str) -> Qwen4Config:
         split_ngram_parts=int(tc.get("split_ngram_parts", 0)),
         eos_token_id=eos_id,
         image_token_id=image_token_id,
+        mtp_num_hidden_layers=None if tc.get("mtp_num_hidden_layers") is None else int(tc["mtp_num_hidden_layers"]),
     )
+
+
+def mtp_layer_count(checkpoint: Checkpoint, cfg: Qwen4Config) -> int:
+    """The number of MTP (Drafter) layers the output carries: 0 when the checkpoint has no mtp.* tensor (whatever the
+    config says), else the config's mtp_num_hidden_layers, else the number of distinct mtp.layers.<i>; only 1 is
+    supported."""
+    names = [n for n in checkpoint.tensors if n.startswith("mtp.")]
+    if not names:
+        return 0
+    n = cfg.mtp_num_hidden_layers
+    if n is None:
+        n = len({name.split(".")[2] for name in names if name.startswith("mtp.layers.")})
+    if n != 1:
+        raise ValueError(f"MTP layer count {n} is not supported (expected 1)")
+    return n
 
 
 def _read_exact_int64(checkpoint: Checkpoint, name: str) -> list[int]:
@@ -241,19 +258,23 @@ def metadata_kvs(checkpoint_dir: Path | str, checkpoint: Checkpoint, cfg: Qwen4C
     """Build shard-0 GGUF metadata KVs for qwen4exp (general.*, qwen4exp.*, qwen4exp.ple.*, tokenizer.*)."""
     ckpt_dir = Path(checkpoint_dir)
     rope_dim = int(round(cfg.head_dim * cfg.partial_rotary_factor))
+    n_mtp = mtp_layer_count(checkpoint, cfg)
+    # The MTP layers follow the trunk's: QSA, so not recurrent and with the indexer's compress ratio.
+    layer_types = cfg.layer_types + ("full_attention",) * n_mtp
     kvs: list[tuple] = [
         ("general.architecture", VT.STRING, ARCH),
         ("general.type", VT.STRING, "model"),
         ("general.name", VT.STRING, MODEL_NAME),
         ("qwen4exp.context_length", VT.UINT32, cfg.max_position_embeddings),
         ("qwen4exp.embedding_length", VT.UINT32, cfg.hidden_size),
-        ("qwen4exp.block_count", VT.UINT32, cfg.num_hidden_layers),
+        ("qwen4exp.block_count", VT.UINT32, cfg.num_hidden_layers + n_mtp),
+        *([("qwen4exp.nextn_predict_layers", VT.UINT32, n_mtp)] if n_mtp else []),
         ("qwen4exp.vocab_size", VT.UINT32, cfg.vocab_size),
         ("qwen4exp.full_attention_interval", VT.UINT32, cfg.full_attention_interval),
         (
             "qwen4exp.attention.recurrent_layers",
             VT.ARRAY,
-            [lt == "linear_attention" for lt in cfg.layer_types],
+            [lt == "linear_attention" for lt in layer_types],
             VT.BOOL,
         ),
         ("qwen4exp.hyper_connection.count", VT.UINT32, cfg.hc_count),
@@ -272,7 +293,7 @@ def metadata_kvs(checkpoint_dir: Path | str, checkpoint: Checkpoint, cfg: Qwen4C
         (
             "qwen4exp.attention.compress_ratios",
             VT.ARRAY,
-            [0 if lt == "linear_attention" else cfg.indexer_compress_ratio for lt in cfg.layer_types],
+            [0 if lt == "linear_attention" else cfg.indexer_compress_ratio for lt in layer_types],
             VT.INT32,
         ),
         ("qwen4exp.ssm.group_count", VT.UINT32, cfg.linear_num_key_heads),
@@ -359,16 +380,18 @@ def _dense(
     )
 
 
-def tensor_specs(checkpoint: Checkpoint, cfg: Qwen4Config, quant_mode: str = "mxfp4") -> list[TensorSpec]:
-    """Build deterministic TensorSpecs for all qwen4exp tensors (excluding mtp.* and model.visual.*)."""
-    if quant_mode not in QUANT_MODES:
-        raise ValueError(f"unknown quant mode {quant_mode!r}, expected one of {', '.join(QUANT_MODES)}")
-
-    exp_type = QT.MXFP4 if quant_mode == "mxfp4" else QT.Q8_0 if quant_mode == "q8_0" else QT.BF16
-    ple_type = QT.BF16 if quant_mode == "bf16" else QT.Q8_0
-
+def _layer_specs(
+    checkpoint: Checkpoint,
+    cfg: Qwen4Config,
+    lp: str,
+    layer: int,
+    qsa: bool,
+    ple: bool,
+    exp_type: GGMLQuantizationType,
+) -> list[TensorSpec]:
+    """The specs of output layer `layer` (blk.<layer>.*) from the checkpoint layer whose tensors start with `lp`: a
+    trunk layer, or an MTP layer (QSA without PLE)."""
     h = cfg.hidden_size
-    v = cfg.vocab_size
     hc = cfg.hc_count
     hc_dim = hc * h
     hc_lr = cfg.hc_lowrank
@@ -379,6 +402,428 @@ def tensor_specs(checkpoint: Checkpoint, cfg: Qwen4Config, quant_mode: str = "mx
     n_exp = cfg.num_experts
     inter = cfg.moe_intermediate_size
     sh_inter = cfg.shared_expert_intermediate_size
+    gp = f"blk.{layer}."
+    specs: list[TensorSpec] = []
+    gp = f"blk.{layer}."
+    for part, hf_part in (("attn", "attn_hyper_connection"), ("ffn", "mlp_hyper_connection")):
+        hp = f"{lp}{hf_part}."
+        specs.append(
+            _dense(
+                f"{gp}hc_{part}_norm.weight",
+                QT.F32,
+                (hc_dim,),
+                (_require(checkpoint, hp + "hc_norm.weight", (hc_dim,)),),
+                "norm_plus_one",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}hc_{part}_down_inject.weight",
+                QT.BF16,
+                (hc_dim, hc_lr + hc),
+                (
+                    _require(checkpoint, hp + "input_mix_weight_down.weight", (hc_lr, hc_dim)),
+                    _require(checkpoint, hp + "block_inject_weight.weight", (hc, hc_dim)),
+                ),
+                "concat_dim0",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}hc_{part}_up.weight",
+                QT.BF16,
+                (hc_lr, hc_dim),
+                (_require(checkpoint, hp + "input_mix_weight_up.weight", (hc_dim, hc_lr)),),
+                "verbatim",
+                layer,
+            )
+        )
+
+    if not qsa:
+        la = f"{lp}linear_attn."
+        specs.append(
+            _dense(
+                f"{gp}attn_qkv_gate.weight",
+                QT.BF16,
+                (h, conv_dim + value_dim),
+                (
+                    _require(checkpoint, la + "in_proj_qkv.weight", (conv_dim, h)),
+                    _require(checkpoint, la + "in_proj_z.weight", (value_dim, h)),
+                ),
+                "gdn_qkv_gate",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ssm_conv1d.weight",
+                QT.F32,
+                (k_conv, conv_dim),
+                (_require(checkpoint, la + "conv1d.weight", (conv_dim, 1, k_conv)),),
+                "gdn_conv1d",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ssm_dt.bias",
+                QT.F32,
+                (cfg.linear_num_value_heads,),
+                (_require(checkpoint, la + "dt_bias", (cfg.linear_num_value_heads,)),),
+                "gdn_vec",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ssm_a",
+                QT.F32,
+                (cfg.linear_num_value_heads,),
+                (_require(checkpoint, la + "A_log", (cfg.linear_num_value_heads,)),),
+                "gdn_ssm_a",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ssm_beta_alpha.weight",
+                QT.BF16,
+                (h, 2 * cfg.linear_num_value_heads),
+                (
+                    _require(checkpoint, la + "in_proj_b.weight", (cfg.linear_num_value_heads, h)),
+                    _require(checkpoint, la + "in_proj_a.weight", (cfg.linear_num_value_heads, h)),
+                ),
+                "gdn_beta_alpha",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ssm_norm.weight",
+                QT.F32,
+                (cfg.linear_value_head_dim,),
+                (_require(checkpoint, la + "norm.weight", (cfg.linear_value_head_dim,)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ssm_out.weight",
+                QT.BF16,
+                (value_dim, h),
+                (_require(checkpoint, la + "out_proj.weight", (h, value_dim)),),
+                "gdn_out",
+                layer,
+            )
+        )
+    else:
+        sa = f"{lp}self_attn."
+        q_out = 2 * cfg.num_attention_heads * cfg.head_dim
+        kv_out = cfg.num_key_value_heads * cfg.head_dim
+        o_in = cfg.num_attention_heads * cfg.head_dim
+        idx_q = cfg.indexer_n_heads * cfg.indexer_head_dim
+        idx_k = cfg.indexer_head_dim
+        specs.append(
+            _dense(
+                f"{gp}attn_q.weight",
+                QT.BF16,
+                (h, q_out),
+                (_require(checkpoint, sa + "q_proj.weight", (q_out, h)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}attn_k.weight",
+                QT.BF16,
+                (h, kv_out),
+                (_require(checkpoint, sa + "k_proj.weight", (kv_out, h)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}attn_v.weight",
+                QT.BF16,
+                (h, kv_out),
+                (_require(checkpoint, sa + "v_proj.weight", (kv_out, h)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}attn_output.weight",
+                QT.BF16,
+                (o_in, h),
+                (_require(checkpoint, sa + "o_proj.weight", (h, o_in)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}attn_q_norm.weight",
+                QT.F32,
+                (cfg.head_dim,),
+                (_require(checkpoint, sa + "q_norm.weight", (cfg.head_dim,)),),
+                "norm_plus_one",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}attn_k_norm.weight",
+                QT.F32,
+                (cfg.head_dim,),
+                (_require(checkpoint, sa + "k_norm.weight", (cfg.head_dim,)),),
+                "norm_plus_one",
+                layer,
+            )
+        )
+        qk_src = _require(checkpoint, sa + "indexer.index_qk_proj.weight", (idx_q + idx_k, h))
+        specs.append(_dense(f"{gp}indexer.q_proj.weight", QT.BF16, (h, idx_q), (qk_src,), "indexer_q", layer))
+        specs.append(_dense(f"{gp}indexer.k_proj.weight", QT.BF16, (h, idx_k), (qk_src,), "indexer_k", layer))
+        specs.append(
+            _dense(
+                f"{gp}indexer.q_norm.weight",
+                QT.F32,
+                (idx_k,),
+                (_require(checkpoint, sa + "indexer.q_layernorm.weight", (idx_k,)),),
+                "norm_plus_one",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}indexer.k_norm.weight",
+                QT.F32,
+                (idx_k,),
+                (_require(checkpoint, sa + "indexer.k_layernorm.weight", (idx_k,)),),
+                "norm_plus_one",
+                layer,
+            )
+        )
+
+    if ple:
+        ple = f"{lp}ple."
+        pk = cfg.ple_conv_kernel_size
+        specs.append(
+            _dense(
+                f"{gp}ple_key.weight",
+                QT.BF16,
+                (h, hc_dim),
+                (_require(checkpoint, ple + "key_proj.weight", (hc_dim, h)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ple_value.weight",
+                QT.BF16,
+                (h, h),
+                (_require(checkpoint, ple + "value_proj.weight", (h, h)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ple_norm_key.weight",
+                QT.F32,
+                (hc_dim,),
+                (_require(checkpoint, ple + "norm_key.weight", (hc_dim,)),),
+                "norm_plus_one",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ple_norm_query.weight",
+                QT.F32,
+                (hc_dim,),
+                (_require(checkpoint, ple + "norm_query.weight", (hc_dim,)),),
+                "norm_plus_one",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ple_norm_conv.weight",
+                QT.F32,
+                (hc_dim,),
+                (_require(checkpoint, ple + "norm_conv.weight", (hc_dim,)),),
+                "norm_plus_one",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ple_conv1d.weight",
+                QT.F32,
+                (pk, hc_dim),
+                (_require(checkpoint, ple + "conv1d.weight", (hc_dim, 1, pk)),),
+                "squeeze",
+                layer,
+            )
+        )
+
+    mp = f"{lp}mlp."
+    specs.append(
+        _dense(
+            f"{gp}ffn_gate_inp.weight",
+            QT.BF16,
+            (h, n_exp),
+            (_require(checkpoint, mp + "gate.weight", (n_exp, h)),),
+            "verbatim",
+            layer,
+        )
+    )
+    specs.append(
+        _dense(
+            f"{gp}ffn_gate_inp_shexp.weight",
+            QT.F32,
+            (h,),
+            (_require(checkpoint, mp + "shared_expert_gate.weight", (1, h)),),
+            "squeeze",
+            layer,
+        )
+    )
+    specs.append(
+        _dense(
+            f"{gp}ffn_gate_shexp.weight",
+            QT.BF16,
+            (h, sh_inter),
+            (_require(checkpoint, mp + "shared_expert.gate_proj.weight", (sh_inter, h)),),
+            "verbatim",
+            layer,
+        )
+    )
+    specs.append(
+        _dense(
+            f"{gp}ffn_up_shexp.weight",
+            QT.BF16,
+            (h, sh_inter),
+            (_require(checkpoint, mp + "shared_expert.up_proj.weight", (sh_inter, h)),),
+            "verbatim",
+            layer,
+        )
+    )
+    specs.append(
+        _dense(
+            f"{gp}ffn_down_shexp.weight",
+            QT.BF16,
+            (sh_inter, h),
+            (_require(checkpoint, mp + "shared_expert.down_proj.weight", (h, sh_inter)),),
+            "verbatim",
+            layer,
+        )
+    )
+
+    gu_src = _require(checkpoint, mp + "experts.gate_up_proj", (n_exp, 2 * inter, h))
+    dn_src = _require(checkpoint, mp + "experts.down_proj", (n_exp, h, inter))
+    for m_name, src, ne, mat in (
+        ("ffn_gate_exps.weight", gu_src, (h, inter, n_exp), "gate"),
+        ("ffn_up_exps.weight", gu_src, (h, inter, n_exp), "up"),
+        ("ffn_down_exps.weight", dn_src, (inter, h, n_exp), "down"),
+    ):
+        specs.append(
+            TensorSpec(
+                name=f"{gp}{m_name}",
+                ggml_type=exp_type,
+                ne=ne,
+                nbytes=nbytes_for(exp_type, ne),
+                kind="routed_exps",
+                sources=(src,),
+                layer=layer,
+                matrix=mat,
+            )
+        )
+    return specs
+
+
+def _nextn_specs(checkpoint: Checkpoint, cfg: Qwen4Config, layer: int) -> list[TensorSpec]:
+    """The MTP layer's own tensors, blk.<layer>.nextn.*, as llama.cpp's qwen4exp converter writes them."""
+    h = cfg.hidden_size
+    hc_dim = cfg.hc_count * h
+    hc_lr = cfg.hc_lowrank
+    gp = f"blk.{layer}.nextn."
+    hm = "mtp.hyper_connection_mixer."
+    return [
+        # [fc_embedding | fc_hidden]: input columns 0..h-1 take the embedding, h..2h-1 the hidden state.
+        _dense(
+            f"{gp}eh_proj.weight",
+            QT.BF16,
+            (2 * h, h),
+            (
+                _require(checkpoint, "mtp.fc_embedding.weight", (h, h)),
+                _require(checkpoint, "mtp.fc_hidden.weight", (h, h)),
+            ),
+            "concat_dim1",
+            layer,
+        ),
+        _dense(
+            f"{gp}enorm.weight",
+            QT.F32,
+            (h,),
+            (_require(checkpoint, "mtp.pre_fc_norm_embedding.weight", (h,)),),
+            "norm_plus_one",
+            layer,
+        ),
+        _dense(
+            f"{gp}hnorm.weight",
+            QT.F32,
+            (hc_dim,),
+            (_require(checkpoint, "mtp.pre_fc_norm_hidden.weight", (hc_dim,)),),
+            "norm_plus_one",
+            layer,
+        ),
+        _dense(
+            f"{gp}hc_head_norm.weight",
+            QT.F32,
+            (hc_dim,),
+            (_require(checkpoint, hm + "hc_norm.weight", (hc_dim,)),),
+            "norm_plus_one",
+            layer,
+        ),
+        _dense(
+            f"{gp}hc_head_down.weight",
+            QT.BF16,
+            (hc_dim, hc_lr),
+            (_require(checkpoint, hm + "input_mix_weight_down.weight", (hc_lr, hc_dim)),),
+            "verbatim",
+            layer,
+        ),
+        _dense(
+            f"{gp}hc_head_up.weight",
+            QT.BF16,
+            (hc_lr, hc_dim),
+            (_require(checkpoint, hm + "input_mix_weight_up.weight", (hc_dim, hc_lr)),),
+            "verbatim",
+            layer,
+        ),
+    ]
+
+
+def tensor_specs(checkpoint: Checkpoint, cfg: Qwen4Config, quant_mode: str = "mxfp4") -> list[TensorSpec]:
+    """Build deterministic TensorSpecs for all qwen4exp tensors: the trunk, then the MTP layer (blk.<layers>.*) when the
+    checkpoint has one, then the PLE table; model.visual.* is left out."""
+    if quant_mode not in QUANT_MODES:
+        raise ValueError(f"unknown quant mode {quant_mode!r}, expected one of {', '.join(QUANT_MODES)}")
+
+    exp_type = QT.MXFP4 if quant_mode == "mxfp4" else QT.Q8_0 if quant_mode == "q8_0" else QT.BF16
+    ple_type = QT.BF16 if quant_mode == "bf16" else QT.Q8_0
+
+    h = cfg.hidden_size
+    v = cfg.vocab_size
+    hc_dim = cfg.hc_count * h
+    hc_lr = cfg.hc_lowrank
 
     specs: list[TensorSpec] = []
     specs.append(
@@ -415,348 +860,25 @@ def tensor_specs(checkpoint: Checkpoint, cfg: Qwen4Config, quant_mode: str = "mx
     )
 
     for layer in range(cfg.num_hidden_layers):
-        lp = f"{PREFIX}layers.{layer}."
-        gp = f"blk.{layer}."
-        for part, hf_part in (("attn", "attn_hyper_connection"), ("ffn", "mlp_hyper_connection")):
-            hp = f"{lp}{hf_part}."
-            specs.append(
-                _dense(
-                    f"{gp}hc_{part}_norm.weight",
-                    QT.F32,
-                    (hc_dim,),
-                    (_require(checkpoint, hp + "hc_norm.weight", (hc_dim,)),),
-                    "norm_plus_one",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}hc_{part}_down_inject.weight",
-                    QT.BF16,
-                    (hc_dim, hc_lr + hc),
-                    (
-                        _require(checkpoint, hp + "input_mix_weight_down.weight", (hc_lr, hc_dim)),
-                        _require(checkpoint, hp + "block_inject_weight.weight", (hc, hc_dim)),
-                    ),
-                    "concat_dim0",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}hc_{part}_up.weight",
-                    QT.BF16,
-                    (hc_lr, hc_dim),
-                    (_require(checkpoint, hp + "input_mix_weight_up.weight", (hc_dim, hc_lr)),),
-                    "verbatim",
-                    layer,
-                )
-            )
-
-        if cfg.layer_types[layer] == "linear_attention":
-            la = f"{lp}linear_attn."
-            specs.append(
-                _dense(
-                    f"{gp}attn_qkv_gate.weight",
-                    QT.BF16,
-                    (h, conv_dim + value_dim),
-                    (
-                        _require(checkpoint, la + "in_proj_qkv.weight", (conv_dim, h)),
-                        _require(checkpoint, la + "in_proj_z.weight", (value_dim, h)),
-                    ),
-                    "gdn_qkv_gate",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ssm_conv1d.weight",
-                    QT.F32,
-                    (k_conv, conv_dim),
-                    (_require(checkpoint, la + "conv1d.weight", (conv_dim, 1, k_conv)),),
-                    "gdn_conv1d",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ssm_dt.bias",
-                    QT.F32,
-                    (cfg.linear_num_value_heads,),
-                    (_require(checkpoint, la + "dt_bias", (cfg.linear_num_value_heads,)),),
-                    "gdn_vec",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ssm_a",
-                    QT.F32,
-                    (cfg.linear_num_value_heads,),
-                    (_require(checkpoint, la + "A_log", (cfg.linear_num_value_heads,)),),
-                    "gdn_ssm_a",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ssm_beta_alpha.weight",
-                    QT.BF16,
-                    (h, 2 * cfg.linear_num_value_heads),
-                    (
-                        _require(checkpoint, la + "in_proj_b.weight", (cfg.linear_num_value_heads, h)),
-                        _require(checkpoint, la + "in_proj_a.weight", (cfg.linear_num_value_heads, h)),
-                    ),
-                    "gdn_beta_alpha",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ssm_norm.weight",
-                    QT.F32,
-                    (cfg.linear_value_head_dim,),
-                    (_require(checkpoint, la + "norm.weight", (cfg.linear_value_head_dim,)),),
-                    "verbatim",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ssm_out.weight",
-                    QT.BF16,
-                    (value_dim, h),
-                    (_require(checkpoint, la + "out_proj.weight", (h, value_dim)),),
-                    "gdn_out",
-                    layer,
-                )
-            )
-        else:
-            sa = f"{lp}self_attn."
-            q_out = 2 * cfg.num_attention_heads * cfg.head_dim
-            kv_out = cfg.num_key_value_heads * cfg.head_dim
-            o_in = cfg.num_attention_heads * cfg.head_dim
-            idx_q = cfg.indexer_n_heads * cfg.indexer_head_dim
-            idx_k = cfg.indexer_head_dim
-            specs.append(
-                _dense(
-                    f"{gp}attn_q.weight",
-                    QT.BF16,
-                    (h, q_out),
-                    (_require(checkpoint, sa + "q_proj.weight", (q_out, h)),),
-                    "verbatim",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}attn_k.weight",
-                    QT.BF16,
-                    (h, kv_out),
-                    (_require(checkpoint, sa + "k_proj.weight", (kv_out, h)),),
-                    "verbatim",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}attn_v.weight",
-                    QT.BF16,
-                    (h, kv_out),
-                    (_require(checkpoint, sa + "v_proj.weight", (kv_out, h)),),
-                    "verbatim",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}attn_output.weight",
-                    QT.BF16,
-                    (o_in, h),
-                    (_require(checkpoint, sa + "o_proj.weight", (h, o_in)),),
-                    "verbatim",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}attn_q_norm.weight",
-                    QT.F32,
-                    (cfg.head_dim,),
-                    (_require(checkpoint, sa + "q_norm.weight", (cfg.head_dim,)),),
-                    "norm_plus_one",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}attn_k_norm.weight",
-                    QT.F32,
-                    (cfg.head_dim,),
-                    (_require(checkpoint, sa + "k_norm.weight", (cfg.head_dim,)),),
-                    "norm_plus_one",
-                    layer,
-                )
-            )
-            qk_src = _require(checkpoint, sa + "indexer.index_qk_proj.weight", (idx_q + idx_k, h))
-            specs.append(_dense(f"{gp}indexer.q_proj.weight", QT.BF16, (h, idx_q), (qk_src,), "indexer_q", layer))
-            specs.append(_dense(f"{gp}indexer.k_proj.weight", QT.BF16, (h, idx_k), (qk_src,), "indexer_k", layer))
-            specs.append(
-                _dense(
-                    f"{gp}indexer.q_norm.weight",
-                    QT.F32,
-                    (idx_k,),
-                    (_require(checkpoint, sa + "indexer.q_layernorm.weight", (idx_k,)),),
-                    "norm_plus_one",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}indexer.k_norm.weight",
-                    QT.F32,
-                    (idx_k,),
-                    (_require(checkpoint, sa + "indexer.k_layernorm.weight", (idx_k,)),),
-                    "norm_plus_one",
-                    layer,
-                )
-            )
-
-        if layer in cfg.ple_layers:
-            ple = f"{lp}ple."
-            pk = cfg.ple_conv_kernel_size
-            specs.append(
-                _dense(
-                    f"{gp}ple_key.weight",
-                    QT.BF16,
-                    (h, hc_dim),
-                    (_require(checkpoint, ple + "key_proj.weight", (hc_dim, h)),),
-                    "verbatim",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ple_value.weight",
-                    QT.BF16,
-                    (h, h),
-                    (_require(checkpoint, ple + "value_proj.weight", (h, h)),),
-                    "verbatim",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ple_norm_key.weight",
-                    QT.F32,
-                    (hc_dim,),
-                    (_require(checkpoint, ple + "norm_key.weight", (hc_dim,)),),
-                    "norm_plus_one",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ple_norm_query.weight",
-                    QT.F32,
-                    (hc_dim,),
-                    (_require(checkpoint, ple + "norm_query.weight", (hc_dim,)),),
-                    "norm_plus_one",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ple_norm_conv.weight",
-                    QT.F32,
-                    (hc_dim,),
-                    (_require(checkpoint, ple + "norm_conv.weight", (hc_dim,)),),
-                    "norm_plus_one",
-                    layer,
-                )
-            )
-            specs.append(
-                _dense(
-                    f"{gp}ple_conv1d.weight",
-                    QT.F32,
-                    (pk, hc_dim),
-                    (_require(checkpoint, ple + "conv1d.weight", (hc_dim, 1, pk)),),
-                    "squeeze",
-                    layer,
-                )
-            )
-
-        mp = f"{lp}mlp."
-        specs.append(
-            _dense(
-                f"{gp}ffn_gate_inp.weight",
-                QT.BF16,
-                (h, n_exp),
-                (_require(checkpoint, mp + "gate.weight", (n_exp, h)),),
-                "verbatim",
+        specs.extend(
+            _layer_specs(
+                checkpoint,
+                cfg,
+                f"{PREFIX}layers.{layer}.",
                 layer,
+                cfg.layer_types[layer] != "linear_attention",
+                layer in cfg.ple_layers,
+                exp_type,
             )
         )
-        specs.append(
-            _dense(
-                f"{gp}ffn_gate_inp_shexp.weight",
-                QT.F32,
-                (h,),
-                (_require(checkpoint, mp + "shared_expert_gate.weight", (1, h)),),
-                "squeeze",
-                layer,
-            )
-        )
-        specs.append(
-            _dense(
-                f"{gp}ffn_gate_shexp.weight",
-                QT.BF16,
-                (h, sh_inter),
-                (_require(checkpoint, mp + "shared_expert.gate_proj.weight", (sh_inter, h)),),
-                "verbatim",
-                layer,
-            )
-        )
-        specs.append(
-            _dense(
-                f"{gp}ffn_up_shexp.weight",
-                QT.BF16,
-                (h, sh_inter),
-                (_require(checkpoint, mp + "shared_expert.up_proj.weight", (sh_inter, h)),),
-                "verbatim",
-                layer,
-            )
-        )
-        specs.append(
-            _dense(
-                f"{gp}ffn_down_shexp.weight",
-                QT.BF16,
-                (sh_inter, h),
-                (_require(checkpoint, mp + "shared_expert.down_proj.weight", (h, sh_inter)),),
-                "verbatim",
-                layer,
-            )
-        )
-
-        gu_src = _require(checkpoint, mp + "experts.gate_up_proj", (n_exp, 2 * inter, h))
-        dn_src = _require(checkpoint, mp + "experts.down_proj", (n_exp, h, inter))
-        for m_name, src, ne, mat in (
-            ("ffn_gate_exps.weight", gu_src, (h, inter, n_exp), "gate"),
-            ("ffn_up_exps.weight", gu_src, (h, inter, n_exp), "up"),
-            ("ffn_down_exps.weight", dn_src, (inter, h, n_exp), "down"),
-        ):
-            specs.append(
-                TensorSpec(
-                    name=f"{gp}{m_name}",
-                    ggml_type=exp_type,
-                    ne=ne,
-                    nbytes=nbytes_for(exp_type, ne),
-                    kind="routed_exps",
-                    sources=(src,),
-                    layer=layer,
-                    matrix=mat,
-                )
-            )
+    if mtp_layer_count(checkpoint, cfg):
+        n_layers = cfg.num_hidden_layers
+        specs.extend(_layer_specs(checkpoint, cfg, "mtp.layers.0.", n_layers, True, False, exp_type))
+        specs.extend(_nextn_specs(checkpoint, cfg, n_layers))
+        used = {src for spec in specs for src in spec.sources}
+        unmapped = sorted(n for n in checkpoint.tensors if n.startswith("mtp.") and n not in used)
+        if unmapped:
+            raise ValueError(f"unmapped MTP checkpoint tensors: {', '.join(unmapped)}")
 
     if cfg.ple_layers:
         shards, head_dim, total_rows = _ple_shard_names(checkpoint, cfg)
