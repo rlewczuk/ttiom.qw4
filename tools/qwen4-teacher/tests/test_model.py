@@ -15,7 +15,7 @@ import pytest
 import torch
 from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 
-from ttiom_qwen4_teacher import Precision, Teacher, load
+from ttiom_qwen4_teacher import Precision, Teacher, load, mtp
 
 from ttiom.quality.metrics import compare  # isort: skip
 from ttiom.quality.rows import read_rows  # isort: skip
@@ -39,6 +39,25 @@ def test_load_checks(real):
     assert torch.equal(real._pristine["lm_head.weight"], load.checkpoint_tensor(real.checkpoint, "lm_head.weight"))
     assert all(load.resolved_gdn_kernels().values())
     load.check_gdn(real.model)
+
+
+def test_mtp_load_checks(real):
+    have = mtp.checkpoint_shapes(real.checkpoint)
+    need = {f"mtp.{n}": tuple(p.shape) for n, p in real.mtp.named_parameters()}
+    missing = sorted(need.keys() - have.keys())
+    unused = sorted(have.keys() - need.keys() - mtp.IGNORE.keys())
+    wrong = [k for k in sorted(need.keys() & have.keys()) if have[k] != need[k]]
+    print(
+        f"\nMTP load: {len(need)} keys loaded, {len(mtp.IGNORE)} ignored, "
+        f"load {real.load_info['seconds']} s, peak host {real.load_info['peak_host_bytes'] / 2**30:.1f} GiB"
+    )
+    assert have
+    assert missing == []
+    assert unused == []
+    assert wrong == []
+    for n, _ in real.mtp.named_parameters():
+        key = f"mtp.{n}"
+        assert torch.equal(real._pristine[key], load.checkpoint_tensor(real.checkpoint, key)), key
 
 
 def _digest(indices: torch.Tensor) -> torch.Tensor:

@@ -31,6 +31,9 @@ flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 3600
 systemd-run --user --scope --quiet --slice=ttiom-jobs.slice -p MemoryMax=150G -- \
     flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 3900 \
     scripts/qwen4-teacher expert-stats [--out DIR] [--calibration DIR] [--tokens 240000] [--checkpoint DIR]
+systemd-run --user --scope --quiet --slice=ttiom-jobs.slice -p MemoryMax=150G -- \
+    flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 1800 \
+    scripts/qwen4-teacher mtp-agree --ids FILE --out DIR [--hnorm flat|per_stream|both] [--checkpoint DIR] [--source-commit SHA]
 ```
 
 - Model commands take the `ram`, then the `gpu` lock, never beside builds or other full-model jobs. Exit codes 0 / 1 failure / 2 usage (also a missing checkpoint).
@@ -74,6 +77,19 @@ Measured (2026-12-05, RTX 5090, warm page cache; ids from the repository's track
 | One-shot 8,192 against 4 × 2,048, fp32 | top-1 99.50 %, KL 6.1e-4 (fixed revision; working tree: 99.48 %, 7.4e-4) |
 | Pack check (2026-12-06, QWEN-PACKS): Qwen's Device Pack (QUANT-FORMATS' mix, BFP8_b along N) against `--quant dense=bfp8,qsa_o=bf16,gdn_qkv=bf16,gdn_out=bf16,hc_mix_down=bf16` (along K), Teacher set, 4,995 positions, one load | Pack top-1 93.75 %, KL 0.0364; mix 93.89 %, KL 0.0451; Pack − mix Δtop-1 −0.14 pp [−0.75, +0.45], ΔKL −0.0086 [−0.0163, −0.0007] (95 % block bootstrap): not worse, KL lower; 891 transformed tensors; wall 218 s |
 | `--quant experts=mxfp4s,dense=bfp8,kv=bfp8tc,index_keys=bfp8tc,engram=e4m3` against fp32 rows, 2,048 positions (fixed revision), one load | top-1 91.74 %, KL 0.0299; wall 123 s with a 92 s load; configure 1.2 s; rows 20.8 s against fp32's 7.1 s, so the stream-in quantization (`mxfp4s` of every Routed Expert, every chunk) is 66 % of the quantized rows' time |
+| Real MTP load check (2026-12-15, `MTP-GOLDENS`, commit `1ad2d04a`): `pytest -m model tools/qwen4-teacher/tests/test_model.py::test_mtp_load_checks -v -s` | 31 `mtp.*` keys loaded (0 missing, 0 unused, 0 ignored), all pristine tensors bit-equal to checkpoint; load 123.6 s, peak host 102.9 GiB |
+| `mtp-agree` (2026-12-15, `MTP-GOLDENS`, commit `1ad2d04a`): `scripts/qwen4-teacher mtp-agree --ids data/teacher/qwen4.ids.json --out $TTIOM_DATA_DIR/teacher-qwen4/mtp-agree --source-commit 1ad2d04a3b346ea86ecdb6a579855810d41523f7` | wall 145.0 s (load 110.9 s, eval 34.1 s for both variants), peak GPU 13.5 GiB, peak host 105.0 GiB; `flat` all 71.91 %, confident 83.08 % (≥ 60 % bound); `per_stream` all 73.13 %, confident 84.10 % |
+
+`mtp-agree` per segment on `data/teacher/qwen4.ids.json` (teacher-forced Draft 1 at row `p` vs Backbone argmax at `p + 1`; confident = Backbone float64 top-1 − top-2 margin at `p + 1` > 1 nat; saved in `$TTIOM_DATA_DIR/teacher-qwen4/mtp-agree/agree.json`):
+
+| Segment | `flat` all | `flat` confident | `per_stream` all | `per_stream` confident |
+|---|---|---|---|---|
+| `code` | 878 / 999 (87.89 %) | 811 / 853 (95.08 %) | 898 / 999 (89.89 %) | 821 / 853 (96.25 %) |
+| `docs` | 697 / 999 (69.77 %) | 448 / 520 (86.15 %) | 711 / 999 (71.17 %) | 455 / 520 (87.50 %) |
+| `english` | 643 / 999 (64.36 %) | 455 / 566 (80.39 %) | 662 / 999 (66.27 %) | 470 / 566 (83.04 %) |
+| `multilingual` | 816 / 999 (81.68 %) | 718 / 794 (90.43 %) | 823 / 999 (82.38 %) | 723 / 794 (91.06 %) |
+| `agent` | 558 / 999 (55.86 %) | 495 / 790 (62.66 %) | 559 / 999 (55.96 %) | 494 / 790 (62.53 %) |
+| `all` | 3,592 / 4,995 (71.91 %) | 2,927 / 3,523 (83.08 %) | 3,653 / 4,995 (73.13 %) | 2,963 / 3,523 (84.10 %) |
 
 **Noise floor.** The QSA patch and one-shot rows are the fp32 Teacher's own reduction-order noise on non-memorised text, not a patch error: about 0.5–1.3 % top-1 (KL 6e-4–1.9e-3) at 8k–64k positions. In the first QSA layer (layer 3) the patched and HF attention select identical entries at every position and their outputs differ by ≤ 1.9e-6 (relative; the opt-in test bounds it at 1e-5). Deeper layers' indexers then flip near-tie top-k choices on such differences, and the flips compound with depth (at 8,192 positions: 2 positions in layer 7, 1,522 in layer 39); chunking alone does the same from layer 3 on, through the GDN layers' chunked recurrence. fp32 GEMM, SDPA and grouped expert GEMM are IEEE fp32 (no TF32; relative error ≤ 7e-7 against float64). The feasibility study's 99.94 % was a memorised text with far larger margins. CEILING and QUANT-* read their long-sample numbers against this floor; the Epic's targets are unchanged. The opt-in tests bound it: QSA end to end top-1 ≥ 98.5 %, KL ≤ 2e-3; chunking top-1 ≥ 99.0 %, KL ≤ 1.5e-3.
 
@@ -90,6 +106,7 @@ What Qwen's quality is measured on (CEILING, QUANT-*, CALIB, QWEN-RUNS read it):
 | `data/teacher/qwen4-retrieval.json` | the planted-fact retrieval samples' recipe (same pinned parquet and filters, seed `ttiom-qwen4-retrieval-1`, effort `xhigh`, depths 2/10/25 %, reserve 8,192) and recorded results for 524,288 and 1,048,576 (prompt tokens, fill share, facts with key/value/position/depth, question, repositories and trajectory ids in order, ids u32 LE sha256, pins) |
 | `$TTIOM_DATA_DIR/teacher-qwen4/retrieval/<L>/` | `prompt.ids.json` (one segment `prompt`) and `sample.json` for `ttiom-eval retrieval --sample DIR` |
 | `$TTIOM_DATA_DIR/teacher-qwen4/set/` | the Teacher rows of `qwen4.ids.json` |
+| `$TTIOM_DATA_DIR/teacher-qwen4/mtp-agree/` | `agree.json`: Teacher-forced MTP Draft-1 agreement on `qwen4.ids.json` for `flat` and `per_stream` (`scripts/qwen4-teacher mtp-agree`) |
 | `$TTIOM_DATA_DIR/teacher-qwen4/ceiling/{set,long}/` | CEILING's four-part ceiling rows, copied unchanged from its runs `set-r3-four` and `long-r3-four`: precision `bf16+fp32:hc,qsa,indexer,router` (bf16 compute, fp32 for hc, qsa, indexer and router); long with `--last 2048`. The quantized target is paired against them (`ttiom-eval quality --baseline`, `docs/PERF.md` § Quality fields) |
 | `$TTIOM_DATA_DIR/expert-packs-qwen4/` | REAL-BUILD's records of the real Coded Packs: `fixture-m2d1/` (QUANT-METHODS' GPU fixture of M2, four `L{ll}.E{eee}.npz` and `README.json`; `python/tests/convert/test_expert_packs_model.py`'s fixture check), `expert-stats.manifest.json` (the statistics' manifest; its sha256 is `coded-pack.gguf`'s `ttiom-coded.quant`), `rows/<run>/` (Teacher rows of the checkpoint with each pack's decoded experts, `decoded_checkpoint.py`: `mx-*` `coded-pack.gguf`, `b8-*` `coded-pack-bfp8.gguf`; `-set-fp32`, `-set-ceil`, `-long-ceil`; `decoded.json` beside each) and the `batch` plans |
 | `data/teacher/qwen4-ceiling.json` | per `set` and `long`: the source run, `precision`, `ids_sha256` and `last` from its manifest, and `teacher_tsv_sha256` |
@@ -336,6 +353,54 @@ At the QSA layers every point of the attention side (`attn.x`, `attn.y`, the `qs
 - Per-layer bounds: every float point's c stays under its floor's quarter, so every `per-layer` bound is its floor (8.8e-2 for `out`, `mid`; 5e-2 for the rest). `routed.out` and `ffn.y` are reported only.
 - Untied bounds: `router.picks` prefill at its worst layer 8.3 % (`s1` L30) and 18.8 % (`l1` L36), above the 1 % floor at the layers with an untied row; in decode a step holds one row, so a layer whose worst step has an untied row gets 200 %, i.e. no check. `indexer.topk`: 1 %.
 - Chained: `l1`'s decode has 2 confident positions, one of them disagreeing, so its top-1 bound is 100 % (no check); its KL bound still applies.
+
+The MTP capture run that added `mtp-s1`, `mtp-s1-ps`, and `mtp-l1` to `refdata-qwen4/` (2026-12-15, `MTP-GOLDENS`, commit `1ad2d04a`, RTX 5090 on `beha`; one attempt, exit 0, no resume):
+
+```sh
+systemd-run --user --scope --quiet --slice=ttiom-jobs.slice -p MemoryMax=150G -- \
+    scripts/qwen4-teacher golden model --ceiling bf16+fp32:hc,qsa,indexer,router \
+    --sets mtp-s1,mtp-s1-ps,mtp-l1 --source-commit 1ad2d04a3b346ea86ecdb6a579855810d41523f7
+scripts/qwen4-teacher golden verify              # 1113 files verified
+scripts/qwen4-teacher run python -m pytest tools/qwen4-teacher/tests/test_golden.py -k mtp_h_equals_base -v  # PASS
+```
+
+| Part | Wall | Peak host | Peak GPU | Size (`du -sb`) |
+|---|---|---|---|---|
+| load | 97.3 s | 102.3 GiB | | |
+| `mtp-s1` capture + ceiling report | 47.7 s + 88.5 s | 105.8 GiB (report run; capture 103.4) | 13.5 GiB | 460,110,394 B |
+| `mtp-s1-ps` capture + ceiling report | 44.5 s + 87.3 s | 105.6 GiB (report run; capture 103.7) | 13.5 GiB | 460,110,587 B |
+| `mtp-l1` capture + ceiling report | 42.6 s + 85.8 s | 106.2 GiB (report run; capture 103.9) | 15.0 GiB | 449,572,112 B |
+| `reports/ceiling/` (all 5 sets) | | | | 3,600,989 B |
+| MTP run in all | 493.7 s (8 min 36 s end to end) | 106.2 GiB | 15.0 GiB | 1,369,793,093 B (3 MTP sets) |
+
+MTP ceiling reports' headline numbers. `per-layer` at L40 / top, worst rel L2 over phases (phase):
+
+| Point | `mtp-s1` | `mtp-s1-ps` | `mtp-l1` |
+|---|---|---|---|
+| `out` | 4.62e-3 (decode/00) | 4.10e-3 (decode/01) | 4.19e-3 (decode/00) |
+| `mtp.hnorm`, `mtp.enorm`, `mtp.emb`, `in`, `attn.x`, `attn.y`, `mid`, `ffn.x` | 0 | 0 | 0 |
+| `routed.out` | 5.70e-3 (decode/05) | 5.46e-3 (chain/3) | 5.66e-3 (decode/01) |
+| `ffn.y` | 6.64e-3 (decode/00) | 6.39e-3 (decode/01) | 6.35e-3 (decode/04) |
+| `final.x` | 5.64e-3 (decode/00) | 4.58e-3 (prefill) | 5.98e-3 (decode/04) |
+| `router.picks` untied (prefill / decode / `chain/2` / `chain/3`) | 0/96 / 1/8 / 2/104 / 1/104 | 1/96 / 0/8 / 3/104 / 6/104 | 8/512 / 0/8 / 1/72 / 0/72 |
+| `indexer.topk` untied | 0 / 312 | 0 / 312 | 0 / 664 |
+
+MTP `free` logits (prefill, decode, `chain/2`, `chain/3`):
+
+| Set | Phase | Positions | Mean KL | Top-1 | Confident | Confident top-1 | KL bound | Device confident top-1 floor |
+|---|---|---|---|---|---|---|---|---|
+| `mtp-s1` | prefill | 96 | 0.149 | 85.4 % | 40 | 95.0 % | 0.299 | 85 % |
+| `mtp-s1` | decode | 8 | 0.0632 | 87.5 % | 3 | 100 % | 0.126 | 85 % |
+| `mtp-s1` | `chain/2` | 104 | 0.191 | 76.9 % | 35 | 94.3 % | 0.383 | 85 % |
+| `mtp-s1` | `chain/3` | 104 | 0.243 | 71.2 % | 35 | 97.1 % | 0.485 | 85 % |
+| `mtp-s1-ps` | prefill | 96 | 0.182 | 83.3 % | 46 | 89.1 % | 0.364 | 78.3 % |
+| `mtp-s1-ps` | decode | 8 | 0.154 | 87.5 % | 2 | 50.0 % | 0.308 | 0 % |
+| `mtp-s1-ps` | `chain/2` | 104 | 0.292 | 68.3 % | 32 | 93.8 % | 0.584 | 85 % |
+| `mtp-s1-ps` | `chain/3` | 104 | 0.465 | 58.7 % | 32 | 78.1 % | 0.930 | 56.2 % |
+| `mtp-l1` | prefill | 64 | 0.359 | 64.1 % | 27 | 96.3 % | 0.718 | 85 % |
+| `mtp-l1` | decode | 8 | 0.224 | 62.5 % | 3 | 100 % | 0.449 | 85 % |
+| `mtp-l1` | `chain/2` | 72 | 0.468 | 59.7 % | 32 | 87.5 % | 0.937 | 75.0 % |
+| `mtp-l1` | `chain/3` | 72 | 0.510 | 66.7 % | 30 | 80.0 % | 1.02 | 60.0 % |
 
 ## Calibration Sets
 

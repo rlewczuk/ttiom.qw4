@@ -1708,3 +1708,39 @@ def test_the_committed_golden_tiny_is_current(captured_all):
             assert _without_provenance(want) == _without_provenance(got), rel
         else:
             assert rel == "SHA256SUMS"  # not compared: the files carry the commit
+
+
+def test_real_mtp_h_equals_base_layer39_out_bitwise():
+    """On $TTIOM_DATA_DIR/refdata-qwen4/, every fill and decode row's mtp.h of mtp-s1, mtp-s1-ps (from 0) and
+    mtp-l1 (from 2048) equals the base set's layer-39 out at the same positions bitwise."""
+    from safetensors import safe_open
+    from ttiom import paths
+
+    try:
+        root = paths.data_dir() / "refdata-qwen4"
+    except LookupError:
+        pytest.skip("no TTIOM_DATA_DIR")
+    pairs = (("mtp-s1", "s1", 0), ("mtp-s1-ps", "s1", 0), ("mtp-l1", "l1", 2048))
+    missing = [name for name, _, _ in pairs if not (root / "model" / name / "manifest.json").is_file()]
+    if missing:
+        pytest.skip(f"{root}: missing {', '.join(missing)}")
+
+    def read_point(path, point):
+        with safe_open(path, "pt") as f:
+            meta = f.metadata()
+            first = int(meta.get(f"first_pos.{point}", meta["first_pos"]))
+            return first, f.get_tensor(point)
+
+    for mtp_set, base_set, want_first in pairs:
+        mdir, bdir = root / "model" / mtp_set, root / "model" / base_set
+        mf, mh = read_point(mdir / "prefill" / "L40.safetensors", "mtp.h")
+        bf, bo = read_point(bdir / "prefill" / "L39.safetensors", "out")
+        assert mf == want_first and bf <= want_first, (mtp_set, mf, bf)
+        assert torch.equal(mh, bo[want_first - bf :]), (mtp_set, "prefill")
+        m_steps = sorted(p.name for p in (mdir / "decode").iterdir() if p.is_dir())
+        b_steps = sorted(p.name for p in (bdir / "decode").iterdir() if p.is_dir())
+        assert m_steps == b_steps and m_steps, (mtp_set, m_steps, b_steps)
+        for step in m_steps:
+            mf, mh = read_point(mdir / "decode" / step / "L40.safetensors", "mtp.h")
+            bf, bo = read_point(bdir / "decode" / step / "L39.safetensors", "out")
+            assert mf == bf and torch.equal(mh, bo), (mtp_set, f"decode/{step}")

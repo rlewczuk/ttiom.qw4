@@ -10,6 +10,8 @@
                             then the ram and gpu locks)
   trace --batch FILE --out OUT.trace  the routing trace of a profile batch (model: the ram, then the gpu lock;
                             ttiom-ref profile trace runs it)
+  mtp-agree --ids FILE --out DIR  teacher-forced MTP Draft-1 agreement against the Backbone (model: memory slice,
+                            then the ram and gpu locks)
 
 Exit codes: 0 success, 1 failure, 2 usage error (also a missing checkpoint).
 """
@@ -169,6 +171,24 @@ def _parser() -> argparse.ArgumentParser:
     trace.add_argument("--layers", type=_count, metavar="L", help="record layers 0..L-1 (default all)")
     trace.add_argument("--chunk", type=_count, default=2048, metavar="N", help="positions per call (default 2048)")
     _checkpoint_option(trace)
+    mtp_agree = sub.add_parser(
+        "mtp-agree",
+        help="teacher-forced MTP Draft-1 agreement against the Backbone",
+        description="measure teacher-forced MTP Draft-1 agreement against the Backbone argmax "
+        "(docs/REFDATA.md § Qwen Teacher)",
+    )
+    mtp_agree.add_argument(
+        "--ids", type=Path, required=True, metavar="FILE", help="ids file (ttiom.quality.ids format)"
+    )
+    mtp_agree.add_argument("--out", type=Path, required=True, metavar="DIR", help="output directory for agree.json")
+    mtp_agree.add_argument(
+        "--hnorm",
+        choices=("flat", "per_stream", "both"),
+        default="both",
+        help="MTP hidden norm variant: flat, per_stream, or both (default both)",
+    )
+    _checkpoint_option(mtp_agree)
+    _source_commit_option(mtp_agree)
     return parser
 
 
@@ -448,7 +468,55 @@ def _trace(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mtp_agree(args: argparse.Namespace) -> int:
+    from ttiom_qwen4_teacher import agree, golden, mtp
+    from ttiom_qwen4_teacher.teacher import TOOL, versions
+
+    from ttiom.quality import manifest as _manifest  # isort: skip
+
+    try:
+        commit = golden.source_commit(args.source_commit, require=False)
+    except ValueError as e:
+        raise Usage(str(e)) from e
+    segments = _read_ids(args.ids)
+    teacher = _load(args.checkpoint)
+    variants = mtp.HNORM if args.hnorm == "both" else (args.hnorm,)
+    res = agree.evaluate(teacher, segments, variants=variants)
+    report = {
+        "tool": TOOL,
+        "ids_sha256": _manifest.sha256(args.ids),
+        "checkpoint": teacher.checkpoint_info(),
+        "precision": str(teacher.precision),
+        "qsa": teacher.qsa,
+        "chunk": res["chunk"],
+        "confident_margin": res["confident_margin"],
+        "versions": versions(commit=commit),
+        "load": teacher.load_info,
+        "argv": sys.argv,
+        "wall_seconds": res["wall_seconds"],
+        "peak_gpu_bytes": res["peak_gpu_bytes"],
+        "peak_host_bytes": res["peak_host_bytes"],
+        "variants": res["variants"],
+    }
+    path = agree.write(args.out, report)
+    parts = []
+    for name, v in res["variants"].items():
+        all_r = v["all"]["all"]["rate"]
+        conf_r = v["all"]["confident"]["rate"]
+        all_s = f"{100 * all_r:.2f}%" if all_r is not None else "n/a"
+        conf_s = f"{100 * conf_r:.2f}%" if conf_r is not None else "n/a"
+        parts.append(f"{name}: all {all_s}, confident {conf_s}")
+    print(
+        f"wrote {path}: {'; '.join(parts)} ({res['wall_seconds']} s, peak GPU {res['peak_gpu_bytes'] / 2**30:.1f} GiB,"
+        f" peak host {res['peak_host_bytes'] / 2**30:.1f} GiB)",
+        flush=True,
+    )
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
+    if args.command == "mtp-agree":
+        return _mtp_agree(args)
     if args.command == "trace":
         return _trace(args)
     if args.command == "golden":
