@@ -310,4 +310,41 @@ TEST_SUITE("host") {
         CHECK(wrong.load() == 0);
         CHECK(reader.direct());
     }
+
+    TEST_CASE("io: unaligned read_into and read near EOF fall back to buffered pread without clearing direct()") {
+        const auto path = ttiom::test::loader::scratch_dir() / "io-eof-tail.bin";
+        const std::size_t file_size = 2 * 4096 + 777;
+        std::vector<std::byte> expected(file_size);
+        for (std::size_t i = 0; i < file_size; ++i) {
+            expected[i] = static_cast<std::byte>((i * 73U + 19U) & 0xFFU);
+        }
+        {
+            std::ofstream f(path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(expected.data()), static_cast<std::streamsize>(expected.size()));
+            REQUIRE(f);
+        }
+
+        const DirectReader reader(path);
+        const bool was_direct = reader.direct();
+        AlignedBuffer buf;
+
+        // Slice whose widened end ceil_4k(offset + size) > file_size
+        for (const auto [off, len] : std::vector<std::pair<std::uint64_t, std::size_t>>{
+                 {2 * 4096, 777},
+                 {2 * 4096 + 13, 764},
+                 {4096 + 4000, 873},
+                 {file_size - 1, 1},
+             }) {
+            CAPTURE(off);
+            CAPTURE(len);
+            const auto got = reader.read_into(off, len, buf);
+            REQUIRE(got.size() == len);
+            CHECK(std::equal(got.begin(), got.end(), expected.begin() + static_cast<std::ptrdiff_t>(off)));
+
+            std::vector<std::byte> dst(len);
+            reader.read(off, dst);
+            CHECK(std::equal(dst.begin(), dst.end(), expected.begin() + static_cast<std::ptrdiff_t>(off)));
+        }
+        CHECK(reader.direct() == was_direct);
+    }
 }

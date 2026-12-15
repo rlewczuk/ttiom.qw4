@@ -27,12 +27,15 @@
 #include <thread>
 #include <vector>
 
+#include "engine/cache_reads.hpp"
+#include "gguf_writer.hpp"
 #include "reader/calibration.hpp"
 #include "reader/disks.hpp"
-#include "engine/cache_reads.hpp"
 #include "reader_test.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/reader/reader.hpp"
+#include "ttiom/reader/replicas.hpp"
 
 namespace fs = std::filesystem;
 using namespace ttiom::reader;
@@ -380,12 +383,8 @@ TEST_SUITE("reader") {
             return rig.r().submit({.range = range, .dst = dst, .priority = p, .cls = c, .done = {}});
         };
         const auto d = buf.span().first(4096);
-        CHECK_THROWS_AS(submit({0, 100, 4096}, d, Priority::demand, ByteClass::demand), std::invalid_argument);
         CHECK_THROWS_AS(
-            submit({0, 0, 100}, buf.span().first(100), Priority::demand, ByteClass::demand), std::invalid_argument);
-        CHECK_THROWS_AS(
-            submit({0, 0, 4096}, buf.span().subspan(8, 4096), Priority::demand, ByteClass::demand),
-            std::invalid_argument);
+            submit({0, 0, 0}, buf.span().first(0), Priority::demand, ByteClass::demand), std::invalid_argument);
         CHECK_THROWS_AS(
             submit({0, 0, 4096}, buf.span().first(8192), Priority::demand, ByteClass::demand), std::invalid_argument);
         CHECK_THROWS_AS(
@@ -1513,5 +1512,233 @@ TEST_SUITE("reader") {
         };
         CHECK(cache_bytes(0) == size);
         CHECK(cache_bytes(1) == size - 4096);
+    }
+
+    TEST_CASE("reader: GgufSet single-file and multi-shard reads with unaligned O_DIRECT widening and EOF tail") {
+        TempDir tmp;
+        const auto round_up_4k = [](std::uint64_t n) { return (n + 4095U) & ~std::uint64_t{4095U}; };
+
+        // 1. Multi-shard qwen4exp GGUF with alignment 32 and shards > 8 KiB so interior unaligned reads satisfy
+        //    ceil_4k(offset + size) <= file_size (exercising the widened O_DIRECT path), while a tail read
+        //    past the last 4 KiB boundary exercises the buffered pread EOF fallback.
+        const fs::path s0 = tmp.path / "model-00001-of-00002.gguf";
+        const fs::path s1 = tmp.path / "model-00002-of-00002.gguf";
+        const std::size_t gate_up_sz = (64 / 32) * 17 * 256 * 2;  // 17,408 B (4,352 B per gate/up expert slice)
+        const std::size_t down_sz = (128 / 32) * 17 * 64 * 2;     // 8,704 B (4,352 B per down expert slice)
+        std::vector<std::byte> gate_up_bytes(gate_up_sz);
+        std::vector<std::byte> down_bytes(down_sz);
+        for (std::size_t i = 0; i < gate_up_sz; ++i) {
+            gate_up_bytes[i] = static_cast<std::byte>((i * 53U + 7U) & 0xFFU);
+        }
+        for (std::size_t i = 0; i < down_sz; ++i) {
+            down_bytes[i] = static_cast<std::byte>((i * 97U + 11U) & 0xFFU);
+        }
+        {
+            ttiom::test::GgufWriter w;
+            w.set_alignment(32);
+            w.add_string("general.architecture", "qwen4exp");
+            w.add_u32("qwen4exp.block_count", 1);
+            w.add_u32("qwen4exp.expert_count", 2);
+            w.add_u32("qwen4exp.embedding_length", 64);
+            w.add_u32("qwen4exp.expert_feed_forward_length", 128);
+            w.add_u16("split.no", 0);
+            w.add_u16("split.count", 2);
+            w.add_i32("split.tensors.count", 4);
+            w.add_tensor("blk.0.ffn_gate_up_exps.weight", ttiom::gguf::Type::MXFP4, {64, 256, 2}, gate_up_bytes);
+            w.add_tensor("token_embd.weight", ttiom::gguf::Type::Q8_0, {32, 160});  // 5,440 B trailing padding
+            w.write(s0);
+        }
+        {
+            ttiom::test::GgufWriter w;
+            w.set_alignment(32);
+            w.add_u16("split.no", 1);
+            w.add_u16("split.count", 2);
+            w.add_i32("split.tensors.count", 4);
+            w.add_tensor("blk.0.ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, {128, 64, 2}, down_bytes);
+            // 5,440 B trailing tensor keeps d1 interior (ceil_4k <= file_size) and leaves file_size unaligned
+            w.add_tensor("per_layer_token_embd.weight", ttiom::gguf::Type::Q8_0, {32, 160});
+            w.write(s1);
+        }
+
+        const ttiom::GgufSet model(s0);
+        ReaderConfig cfg;
+        Reader reader(model, cfg);
+
+        CHECK(reader.holds(0, 0U));
+        CHECK(reader.holds(0, 1U));
+        CHECK_FALSE(reader.holds(0, 2U));
+        CHECK(reader.lanes(Pack::coded, 0) > 0);
+        CHECK(reader.lanes(Pack::coded, 1) > 0);
+        CHECK(reader.lanes(Pack::coded, 2) == 0);
+        CHECK(reader.engram_drive() == 0);
+
+        const FileRange g1 = model.expert_slice(0, ttiom::Matrix::gate, 1);
+        const FileRange d1 = model.expert_slice(0, ttiom::Matrix::down, 1);
+        REQUIRE(g1.file == 0);
+        REQUIRE(d1.file == 1);
+        const std::uint64_t s0_size = model.shard_header(0).file_size();
+        const std::uint64_t s1_size = model.shard_header(1).file_size();
+        REQUIRE(g1.offset % 4096 != 0);
+        REQUIRE(g1.size % 4096 != 0);
+        REQUIRE(round_up_4k(g1.offset + g1.size) <= s0_size);
+        REQUIRE(d1.offset % 4096 != 0);
+        REQUIRE(d1.size % 4096 != 0);
+        REQUIRE(round_up_4k(d1.offset + d1.size) <= s1_size);
+        REQUIRE(s1_size % 4096 != 0);
+
+        std::vector<std::byte> got_g1(g1.size);
+        std::vector<std::byte> got_d1(d1.size);
+        std::vector<std::byte> got_tail(17);
+
+        Results results;
+        (void)reader.submit(
+            {.range = {file_id(Pack::coded, g1.file), g1.offset, g1.size},
+             .dst = got_g1,
+             .priority = Priority::demand,
+             .cls = ByteClass::demand,
+             .done = results.fn()});
+        (void)reader.submit(
+            {.range = {file_id(Pack::coded, d1.file), d1.offset, d1.size},
+             .dst = got_d1,
+             .priority = Priority::demand,
+             .cls = ByteClass::demand,
+             .done = results.fn()});
+        (void)reader.submit(
+            {.range = {file_id(Pack::coded, 1), s1_size - 17, 17},
+             .dst = got_tail,
+             .priority = Priority::prefetch,
+             .cls = ByteClass::prefetch,
+             .done = results.fn()});
+
+        const auto res = results.wait(3);
+        for (const auto& r : res) {
+            CHECK(r.status == Status::done);
+        }
+        const std::size_t half = gate_up_sz / 4;
+        CHECK(std::equal(got_g1.begin(), got_g1.end(), gate_up_bytes.begin() + static_cast<std::ptrdiff_t>(2 * half)));
+        CHECK(std::equal(got_d1.begin(), got_d1.end(), down_bytes.begin() + static_cast<std::ptrdiff_t>(down_sz / 2)));
+
+        std::vector<std::byte> want_tail(17);
+        model.reader(1).read(s1_size - 17, want_tail);
+        CHECK(got_tail == want_tail);
+
+        // 2. Single-file GgufSet (no split.* keys, alignment = 4096) with both a 4 KiB-aligned zero-copy read
+        //    and an interior unaligned read.
+        const fs::path single_path = tmp.path / "single.gguf";
+        const std::size_t single_gu_sz = 64 * 64 * 2 * 2;  // BF16 {64, 64, 2}: 4,096 B per gate/up expert slice
+        const std::size_t single_dn_sz = 32 * 64 * 2 * 2;  // BF16 {32, 64, 2}: 4,096 B per down expert slice
+        std::vector<std::byte> single_gu(single_gu_sz);
+        std::vector<std::byte> single_dn(single_dn_sz);
+        for (std::size_t i = 0; i < single_gu_sz; ++i) {
+            single_gu[i] = static_cast<std::byte>((i * 29U + 3U) & 0xFFU);
+        }
+        for (std::size_t i = 0; i < single_dn_sz; ++i) {
+            single_dn[i] = static_cast<std::byte>((i * 41U + 5U) & 0xFFU);
+        }
+        {
+            ttiom::test::GgufWriter w;
+            w.set_alignment(4096);
+            w.add_string("general.architecture", "qwen4exp");
+            w.add_u32("qwen4exp.block_count", 1);
+            w.add_u32("qwen4exp.expert_count", 2);
+            w.add_u32("qwen4exp.embedding_length", 64);
+            w.add_u32("qwen4exp.expert_feed_forward_length", 32);
+            w.add_tensor("blk.0.ffn_gate_up_exps.weight", ttiom::gguf::Type::BF16, {64, 64, 2}, single_gu);
+            w.add_tensor("blk.0.ffn_down_exps.weight", ttiom::gguf::Type::BF16, {32, 64, 2}, single_dn);
+            w.write(single_path, /*pad_end=*/true);
+        }
+
+        const ttiom::GgufSet single_model(single_path);
+        REQUIRE(single_model.shard_count() == 1);
+        Reader single_reader(single_model, cfg);
+        CHECK(single_reader.holds(0, 0U));
+        CHECK_FALSE(single_reader.holds(0, 1U));
+
+        const FileRange sg0 = single_model.expert_slice(0, ttiom::Matrix::gate, 0);
+        REQUIRE(sg0.file == 0);
+        REQUIRE(sg0.offset % 4096 == 0);
+        REQUIRE(sg0.size == 4096);
+
+        AlignedBuffer got_aligned(sg0.size);
+        std::vector<std::byte> got_unaligned(137);
+        Results single_results;
+        (void)single_reader.submit(
+            {.range = {file_id(Pack::coded, 0), sg0.offset, sg0.size},
+             .dst = got_aligned.span(),
+             .priority = Priority::demand,
+             .cls = ByteClass::demand,
+             .done = single_results.fn()});
+        (void)single_reader.submit(
+            {.range = {file_id(Pack::coded, 0), sg0.offset + 19, got_unaligned.size()},
+             .dst = got_unaligned,
+             .priority = Priority::demand,
+             .cls = ByteClass::demand,
+             .done = single_results.fn()});
+
+        const auto sres = single_results.wait(2);
+        for (const auto& r : sres) {
+            CHECK(r.status == Status::done);
+        }
+        const auto aligned_span = got_aligned.span();
+        CHECK(std::equal(aligned_span.begin(), aligned_span.end(), single_gu.begin()));
+        CHECK(std::equal(got_unaligned.begin(), got_unaligned.end(), single_gu.begin() + 19));
+    }
+
+    TEST_CASE("reader: calibration_file loads drive-keyed entries and warns reader_uncalibrated for missing drives") {
+        TempDir tmp;
+        const fs::path d0 = tmp.path / "d0";
+        const fs::path d1 = tmp.path / "d1";
+        fs::create_directories(d0);
+        fs::create_directories(d1);
+        const fs::path f0 = sparse_file(d0, "s0.gguf", 64 * 1024);
+        const fs::path f1 = sparse_file(d1, "s0.gguf", 64 * 1024);
+
+        const fs::path sysfs = tmp.path / "sys";
+        const auto fake_id = [&](const std::string& disk, const std::string& model, const std::string& serial) {
+            const fs::path dev = sysfs / "block" / disk / "device";
+            fs::create_directories(dev);
+            std::ofstream(dev / "model") << model << "\n";
+            std::ofstream(dev / "serial") << serial << "\n";
+        };
+        fake_id("fake0n1", "MODEL-A", "SER-0");
+        fake_id("fake1n1", "MODEL-B", "SER-1");
+
+        const fs::path cal = tmp.path / "cache" / "reader-calibration.json";
+        calibration::Entry e0{
+            .model = "MODEL-A",
+            .serial = "SER-0",
+            .disk = "fake0n1",
+            .depth = 6,
+            .rate_bps = 4.5e9,
+            .latency = {{4096, 0.2}, {1'048'576, 1.2}},
+            .points = {{4096, 1, 1e9, 0.2, 0.4}},
+            .seconds = 0.5,
+            .time = "2026-12-14T00:00:00Z",
+            .ttiom = "test"};
+        calibration::write_calibration_entry(cal, e0);
+
+        ReaderFiles rf;
+        rf.coded_shards = {{f0, f1}};
+        rf.sysfs = sysfs;
+        rf.disk_of = [&](const fs::path& p) { return p.parent_path() == d0 ? "fake0n1" : "fake1n1"; };
+
+        std::vector<std::pair<std::string, std::string>> warns;
+        ReaderConfig cfg;
+        cfg.calibration_file = cal;
+        cfg.warn = [&](std::string_view code, std::string_view msg) {
+            warns.emplace_back(std::string(code), std::string(msg));
+        };
+
+        Reader reader(rf, cfg);
+        REQUIRE(reader.drives().size() == 2);
+        CHECK(reader.drives()[0].depth == 6);
+        CHECK(reader.calibrated_rate_bps(0) == doctest::Approx(4.5e9));
+        CHECK(reader.drives()[1].depth == 2);  // default uncalibrated
+        CHECK(reader.calibrated_rate_bps(1) == 0.0);
+
+        REQUIRE(warns.size() == 1);
+        CHECK(warns[0].first == "reader_uncalibrated");
+        CHECK(warns[0].second.find("fake1n1") != std::string::npos);
+        CHECK(warns[0].second.find("fake0n1") == std::string::npos);
     }
 }

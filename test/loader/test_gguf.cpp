@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "gguf_writer.hpp"
 #include "loader_test.hpp"
 #include "ttiom/loader/gguf.hpp"
 
@@ -30,20 +31,11 @@ using json = nlohmann::json;
 namespace {
 
 const std::vector<Type> all_types{
-    Type::F32,
-    Type::F16,
-    Type::Q8_0,
-    Type::Q5_K,
-    Type::Q6_K,
-    Type::IQ2_XXS,
-    Type::IQ2_XS,
-    Type::IQ3_XXS,
-    Type::IQ4_NL,
-    Type::IQ2_S,
-    Type::I8,
-    Type::I32,
-    Type::I64,
-    Type::BF16};
+    Type::F32,     Type::F16,   Type::Q4_0,   Type::Q4_1,  Type::Q5_0,  Type::Q5_1,    Type::Q8_0,
+    Type::Q2_K,    Type::Q3_K,  Type::Q4_K,   Type::Q5_K,  Type::Q6_K,  Type::IQ2_XXS, Type::IQ2_XS,
+    Type::IQ3_XXS, Type::IQ1_S, Type::IQ4_NL, Type::IQ3_S, Type::IQ2_S, Type::IQ4_XS,  Type::I8,
+    Type::I32,     Type::I64,   Type::IQ1_M,  Type::BF16,  Type::MXFP4, Type::F8_E4M3,
+};
 
 // gguf-py's GGUFValueType names, as the record spells them.
 const std::map<std::string, ValueType> value_types{
@@ -353,7 +345,7 @@ std::string break_one_rule(
 TEST_SUITE("host") {
     TEST_CASE("gguf: traits and type names equal gguf-py's GGML_QUANT_SIZES") {
         const json& types = record()["gguf"]["types"];
-        CHECK(types.size() == all_types.size());
+        CHECK(types.size() <= all_types.size());
         for (const auto& [name, expected] : types.items()) {
             CAPTURE(name);
             const auto type = static_cast<Type>(expected["id"].get<std::uint32_t>());
@@ -362,9 +354,74 @@ TEST_SUITE("host") {
             CHECK(ttiom::gguf::traits(type).block_bytes == expected["block_bytes"].get<std::uint32_t>());
             CHECK(ttiom::gguf::type_name(type) == name);
         }
-        for (std::uint32_t id : {2U, 7U, 15U, 31U, 1000U}) {
+        for (std::uint32_t id : {4U, 5U, 9U, 15U, 31U, 42U, 44U, 1000U}) {
             CHECK_THROWS_AS(ttiom::gguf::traits(static_cast<Type>(id)), std::invalid_argument);
             CHECK_THROWS_AS(ttiom::gguf::type_name(static_cast<Type>(id)), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("gguf: all 20 GGML quant types and F8_E4M3 traits, names, and header parsing") {
+        struct Expected {
+            Type type;
+            std::uint32_t id;
+            const char* name;
+            std::uint32_t block_elems;
+            std::uint32_t block_bytes;
+        };
+        const std::vector<Expected> expected{
+            {Type::F32, 0, "F32", 1, 4},
+            {Type::F16, 1, "F16", 1, 2},
+            {Type::Q4_0, 2, "Q4_0", 32, 18},
+            {Type::Q4_1, 3, "Q4_1", 32, 20},
+            {Type::Q5_0, 6, "Q5_0", 32, 22},
+            {Type::Q5_1, 7, "Q5_1", 32, 24},
+            {Type::Q8_0, 8, "Q8_0", 32, 34},
+            {Type::Q2_K, 10, "Q2_K", 256, 84},
+            {Type::Q3_K, 11, "Q3_K", 256, 110},
+            {Type::Q4_K, 12, "Q4_K", 256, 144},
+            {Type::Q5_K, 13, "Q5_K", 256, 176},
+            {Type::Q6_K, 14, "Q6_K", 256, 210},
+            {Type::IQ2_XXS, 16, "IQ2_XXS", 256, 66},
+            {Type::IQ2_XS, 17, "IQ2_XS", 256, 74},
+            {Type::IQ3_XXS, 18, "IQ3_XXS", 256, 98},
+            {Type::IQ1_S, 19, "IQ1_S", 256, 50},
+            {Type::IQ4_NL, 20, "IQ4_NL", 32, 18},
+            {Type::IQ3_S, 21, "IQ3_S", 256, 110},
+            {Type::IQ2_S, 22, "IQ2_S", 256, 82},
+            {Type::IQ4_XS, 23, "IQ4_XS", 256, 136},
+            {Type::I8, 24, "I8", 1, 1},
+            {Type::I32, 26, "I32", 1, 4},
+            {Type::I64, 27, "I64", 1, 8},
+            {Type::IQ1_M, 29, "IQ1_M", 256, 56},
+            {Type::BF16, 30, "BF16", 1, 2},
+            {Type::MXFP4, 39, "MXFP4", 32, 17},
+            {Type::F8_E4M3, 43, "F8_E4M3", 1, 1},
+        };
+        REQUIRE(expected.size() == all_types.size());
+
+        ttiom::test::GgufWriter writer;
+        writer.set_alignment(32);
+        for (const auto& e : expected) {
+            CAPTURE(e.name);
+            CHECK(static_cast<std::uint32_t>(e.type) == e.id);
+            CHECK(ttiom::gguf::type_name(e.type) == e.name);
+            const auto tr = ttiom::gguf::traits(e.type);
+            CHECK(tr.block_elems == e.block_elems);
+            CHECK(tr.block_bytes == e.block_bytes);
+            writer.add_tensor(std::string("t.") + e.name, e.type, {e.block_elems, 2});
+        }
+        const auto path = ttiom::test::loader::scratch_dir() / "all-types.gguf";
+        writer.write(path);
+
+        const Reader reader(path);
+        REQUIRE(reader.tensors().size() == expected.size());
+        for (const auto& e : expected) {
+            CAPTURE(e.name);
+            const auto* t = reader.find(std::string("t.") + e.name);
+            REQUIRE(t != nullptr);
+            CHECK(t->type == e.type);
+            CHECK(t->ne == std::vector<std::uint64_t>{e.block_elems, 2});
+            CHECK(t->size == 2U * e.block_bytes);
         }
     }
 

@@ -58,6 +58,8 @@ add_executable(test_loader
         loader_test.hpp
         test_engram_file.cpp
         test_gguf.cpp
+        test_gguf_dequant.cpp
+        test_gguf_set.cpp
         test_io.cpp
         test_checksum.cpp
         test_coded_pack.cpp
@@ -66,6 +68,7 @@ add_executable(test_loader
 )
 
 target_include_directories(test_loader PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(test_loader SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/ggml)
 
 target_link_libraries(test_loader
     PRIVATE

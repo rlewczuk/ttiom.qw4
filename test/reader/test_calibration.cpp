@@ -466,4 +466,29 @@ TEST_SUITE("reader") {
             CHECK(es[0].disk == runs[i].disk);
         }
     }
+
+    TEST_CASE(
+        "calibration: calibration_file single-file helpers create parent dirs, replace by drive key, and validate") {
+        TempDir tmp;
+        CHECK(read_calibration_file({}).empty());
+        const fs::path cal = tmp.path / "nested" / "cache" / "reader-calibration.json";
+        CHECK(read_calibration_file(cal).empty());
+
+        write_calibration_entry(cal, entry("S0", 4));
+        REQUIRE(fs::exists(cal));
+        write_calibration_entry(cal, entry("S1", 8));
+        write_calibration_entry(cal, entry("S0", 2));
+
+        const std::vector<Entry> es = read_calibration_file(cal);
+        REQUIRE(es.size() == 2);
+        CHECK(es[0].serial == "S0");
+        CHECK(es[0].depth == 2);
+        CHECK(es[1].serial == "S1");
+        CHECK(es[1].depth == 8);
+
+        CHECK_THROWS_AS(write_calibration_entry({}, entry("S0", 2)), std::runtime_error);
+
+        std::ofstream(cal) << "{not json";
+        CHECK_THROWS_AS(read_calibration_file(cal), std::runtime_error);
+    }
 }

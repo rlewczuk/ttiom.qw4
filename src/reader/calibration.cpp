@@ -317,8 +317,10 @@ const Entry* find(std::span<const Entry> entries, const Key& k) {
     return nullptr;
 }
 
-std::vector<Entry> read_file(const fs::path& dir) {
-    const fs::path p = file_of(dir);
+std::vector<Entry> read_calibration_file(const fs::path& p) {
+    if (p.empty()) {
+        return {};
+    }
     std::error_code ec;
     if (!fs::exists(p, ec)) {
         return {};
@@ -348,8 +350,11 @@ std::vector<Entry> read_file(const fs::path& dir) {
     }
 }
 
-void write_entry(const fs::path& dir, const Entry& entry) {
-    std::vector<Entry> entries = read_file(dir);
+void write_calibration_entry(const fs::path& p, const Entry& entry) {
+    if (p.empty()) {
+        throw std::runtime_error("reader.calibration_file is empty");
+    }
+    std::vector<Entry> entries = read_calibration_file(p);
     bool replaced = false;
     for (auto& e : entries) {
         if (e.model == entry.model && e.serial == entry.serial) {
@@ -368,7 +373,14 @@ void write_entry(const fs::path& dir, const Entry& entry) {
     doc["drives"] = std::move(drives);
     const std::string text = doc.dump(2) + "\n";
 
-    const fs::path p = file_of(dir);
+    const fs::path dir = p.parent_path();
+    if (!dir.empty()) {
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        if (ec) {
+            fail(p, "cannot create parent directory: " + ec.message());
+        }
+    }
     fs::path tmp = p;
     tmp += ".tmp";
     const int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
@@ -391,12 +403,17 @@ void write_entry(const fs::path& dir, const Entry& entry) {
         ::unlink(tmp.c_str());
         fail(p, std::string("cannot rename the .tmp: ") + std::strerror(err));
     }
-    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const fs::path sync_dir = dir.empty() ? fs::path(".") : dir;
+    const int dfd = ::open(sync_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd >= 0) {
         (void)::fsync(dfd);
         ::close(dfd);
     }
 }
+
+std::vector<Entry> read_file(const fs::path& dir) { return read_calibration_file(file_of(dir)); }
+
+void write_entry(const fs::path& dir, const Entry& entry) { write_calibration_entry(file_of(dir), entry); }
 
 std::vector<DriveRun> run(
     const ReaderFiles& files,

@@ -27,10 +27,12 @@
 #include <utility>
 #include <vector>
 
+#include "gguf_writer.hpp"
 #include "mini_model_dir.hpp"
 #include "reader/replica_check.hpp"
 #include "reader_test.hpp"
 #include "ttiom/loader/checksum.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/reader/reader.hpp"
@@ -277,5 +279,148 @@ TEST_SUITE("replicas") {
                       (void)l.open(dir);
                   }) == "replica " + d.string() + ": holds no pack the manifest lists (coded-pack.gguf)");
         }
+    }
+}
+
+TEST_SUITE("reader") {
+    TEST_CASE("replicas: gguf multi-shard matching, deduplication, mismatch rejection, and PLE shard detection") {
+        TempDir tmp;
+        const fs::path primary_dir = tmp.path / "primary";
+        const fs::path r1_dir = tmp.path / "r1";
+        const fs::path r2_dir = tmp.path / "r2";
+        const fs::path empty_dir = tmp.path / "empty";
+        fs::create_directories(primary_dir);
+        fs::create_directories(r1_dir);
+        fs::create_directories(r2_dir);
+        fs::create_directories(empty_dir);
+
+        // Write a 2-shard qwen4exp GGUF where shard 1 holds per_layer_token_embd.weight
+        const fs::path s0 = primary_dir / "qwen4-00001-of-00002.gguf";
+        const fs::path s1 = primary_dir / "qwen4-00002-of-00002.gguf";
+        {
+            ttiom::test::GgufWriter w;
+            w.set_alignment(4096);
+            w.add_string("general.architecture", "qwen4exp");
+            w.add_u32("qwen4exp.block_count", 1);
+            w.add_u32("qwen4exp.expert_count", 2);
+            w.add_u32("qwen4exp.embedding_length", 32);
+            w.add_u32("qwen4exp.expert_feed_forward_length", 32);
+            w.add_u16("split.no", 0);
+            w.add_u16("split.count", 2);
+            w.add_i32("split.tensors.count", 3);
+            w.add_tensor("blk.0.ffn_gate_up_exps.weight", ttiom::gguf::Type::MXFP4, {32, 64, 2});
+            w.write(s0);
+        }
+        {
+            ttiom::test::GgufWriter w;
+            w.set_alignment(4096);
+            w.add_u16("split.no", 1);
+            w.add_u16("split.count", 2);
+            w.add_i32("split.tensors.count", 3);
+            w.add_tensor("blk.0.ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, {32, 32, 2});
+            w.add_tensor("per_layer_token_embd.weight", ttiom::gguf::Type::Q8_0, {32, 4});
+            w.write(s1);
+        }
+
+        const ttiom::GgufSet model(s0);
+
+        // Replicate shard 0 into r1 (new disk fake1n1) and r2 (same disk fake0n1 as primary -> deduplicated)
+        fs::copy_file(s0, r1_dir / s0.filename());
+        fs::copy_file(s0, r2_dir / s0.filename());
+        fs::copy_file(s1, r1_dir / s1.filename());
+
+        const auto disk_of = [&](const fs::path& p) -> std::string {
+            if (p.parent_path() == r1_dir) {
+                return "fake1n1";
+            }
+            return "fake0n1";
+        };
+
+        const std::vector<fs::path> dirs{r1_dir, r2_dir};
+        const Replicas reps = Replicas::open(model, dirs, "/sys", disk_of);
+        const ReaderFiles f = reps.files();
+
+        REQUIRE(f.coded_shards.size() == 2);
+        CHECK(f.coded_shards[0] == std::vector<fs::path>{s0, r1_dir / s0.filename()});
+        CHECK(f.coded_shards[1] == std::vector<fs::path>{s1, r1_dir / s1.filename()});
+        CHECK(f.engram_shards == std::vector<fs::path>{s1});
+
+        // Empty replica dir fails
+        const std::vector<fs::path> empty_dirs{empty_dir};
+        CHECK_THROWS_AS(Replicas::open(model, empty_dirs, "/sys", disk_of), std::runtime_error);
+
+        // Corrupted header byte (same size, wrong header checksum) fails
+        const fs::path bad_hdr_dir = tmp.path / "bad_hdr";
+        fs::create_directories(bad_hdr_dir);
+        fs::copy_file(s0, bad_hdr_dir / s0.filename());
+        {
+            std::fstream bf(bad_hdr_dir / s0.filename(), std::ios::binary | std::ios::in | std::ios::out);
+            bf.seekp(0);
+            char bad = 'X';
+            bf.write(&bad, 1);
+            REQUIRE(bf);
+        }
+        const std::vector<fs::path> bad_hdr_dirs{bad_hdr_dir};
+        CHECK_THROWS_AS(Replicas::open(model, bad_hdr_dirs, "/sys", disk_of), std::runtime_error);
+
+        // Wrong size fails
+        const fs::path bad_sz_dir = tmp.path / "bad_sz";
+        fs::create_directories(bad_sz_dir);
+        fs::copy_file(s0, bad_sz_dir / s0.filename());
+        fs::resize_file(bad_sz_dir / s0.filename(), fs::file_size(s0) - 16);
+        const std::vector<fs::path> bad_sz_dirs{bad_sz_dir};
+        CHECK_THROWS_AS(Replicas::open(model, bad_sz_dirs, "/sys", disk_of), std::runtime_error);
+    }
+
+    TEST_CASE("replicas: gguf handles unpadded 0-tensor metadata-only shard 0") {
+        TempDir tmp;
+        const fs::path primary_dir = tmp.path / "primary";
+        const fs::path replica_dir = tmp.path / "r1";
+        fs::create_directories(primary_dir);
+        fs::create_directories(replica_dir);
+
+        // Shard 0 has 0 tensors and is unpadded (file_size() < data_offset()),
+        // matching llama-gguf-split --split-no-tensor-first-split.
+        const fs::path s0 = primary_dir / "qwen4-00001-of-00002.gguf";
+        const fs::path s1 = primary_dir / "qwen4-00002-of-00002.gguf";
+        {
+            ttiom::test::GgufWriter w;
+            w.set_alignment(4096);
+            w.add_string("general.architecture", "qwen4exp");
+            w.add_u32("qwen4exp.block_count", 1);
+            w.add_u32("qwen4exp.expert_count", 2);
+            w.add_u32("qwen4exp.embedding_length", 32);
+            w.add_u32("qwen4exp.expert_feed_forward_length", 32);
+            w.add_u16("split.no", 0);
+            w.add_u16("split.count", 2);
+            w.add_i32("split.tensors.count", 2);
+            w.write(s0, /*pad_end=*/false, /*pad_empty_header=*/false);
+        }
+        {
+            ttiom::test::GgufWriter w;
+            w.set_alignment(4096);
+            w.add_u16("split.no", 1);
+            w.add_u16("split.count", 2);
+            w.add_i32("split.tensors.count", 2);
+            w.add_tensor("blk.0.ffn_gate_up_exps.weight", ttiom::gguf::Type::MXFP4, {32, 64, 2});
+            w.add_tensor("blk.0.ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, {32, 32, 2});
+            w.write(s1);
+        }
+
+        const ttiom::GgufSet model(s0);
+        REQUIRE(model.shard_header(0).tensors().empty());
+        REQUIRE(model.shard_header(0).file_size() < model.shard_header(0).data_offset());
+
+        fs::copy_file(s0, replica_dir / s0.filename());
+        fs::copy_file(s1, replica_dir / s1.filename());
+        const auto disk_of = [&](const fs::path& p) -> std::string {
+            return p.parent_path() == replica_dir ? "fake1n1" : "fake0n1";
+        };
+        const std::vector<fs::path> dirs{replica_dir};
+        const Replicas reps = Replicas::open(model, dirs, "/sys", disk_of);
+        const ReaderFiles f = reps.files();
+        REQUIRE(f.coded_shards.size() == 2);
+        CHECK(f.coded_shards[0] == std::vector<fs::path>{s0, replica_dir / s0.filename()});
+        CHECK(f.coded_shards[1] == std::vector<fs::path>{s1, replica_dir / s1.filename()});
     }
 }

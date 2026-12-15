@@ -21,8 +21,9 @@
 #include "ttiom/placement/policy.hpp"
 
 namespace ttiom {
+class GgufSet;
 class ModelDir;
-}
+}  // namespace ttiom
 
 namespace ttiom::reader {
 
@@ -31,8 +32,15 @@ enum class Priority : std::uint8_t { demand, cache, promotion, prefetch };  // s
 enum class ByteClass : std::uint8_t { demand, promotion, prefetch, fill, cache };
 inline constexpr std::size_t kPriorities = 4, kByteClasses = 5;
 // NOLINTNEXTLINE(performance-enum-size): the FileRange::file value, cast to Pack unchecked (reader.cpp)
-enum class Pack : std::uint32_t { coded };  // FileRange::file
+enum class Pack : std::uint32_t { coded };  // low bit of FileRange::file
 using Ticket = std::uint64_t;
+
+// Bit-packed FileRange::file encoding: shard 0 matches legacy Pack::coded (0).
+constexpr std::uint32_t file_id(Pack pack, std::uint32_t shard) {
+    return (shard << 1U) | static_cast<std::uint32_t>(pack);
+}
+constexpr Pack file_pack(std::uint32_t id) { return static_cast<Pack>(id & 1U); }
+constexpr std::uint32_t file_shard(std::uint32_t id) { return id >> 1U; }
 
 struct ReadResult {
     Ticket ticket;
@@ -43,8 +51,8 @@ struct ReadResult {
 };
 
 struct ReadRequest {
-    FileRange range;           // offset and size 4 KiB-aligned
-    std::span<std::byte> dst;  // 4 KiB-aligned, range.size bytes
+    FileRange range;           // file = file_id(Pack::coded, shard); offset and size need not be 4 KiB-aligned
+    std::span<std::byte> dst;  // range.size bytes; 4 KiB-aligned for zero-copy O_DIRECT
     Priority priority;
     ByteClass cls;
     std::function<void(const ReadResult&)> done;  // on a pool thread, once, when no part is in flight; must not block
@@ -69,6 +77,8 @@ struct ReaderConfig {                                   // the reader.* keys (§
     std::vector<std::filesystem::path> replica_dirs{};  // reader.replica_dirs (REPLICAS)
     bool round_robin = false;                           // reader.replica_choice (REPLICAS)
     std::vector<int> cards{};  // card index c's device.id, at most 32; empty: every Drive::card_links 0 (SHARED-LINK)
+    // Per-host JSON drive calibration file (reader.calibration_file); empty: fall back to legacy per-dir files.
+    std::filesystem::path calibration_file{};
     // prompt_cache.ssd.dirs, existing: each is read on its whole disk's drive; a disk with no pack copy gets a drive of
     // its own after the pack drives, hidden from drives() and snapshot() (the Policy plans expert reads only).
     std::vector<std::filesystem::path> cache_dirs{};
@@ -88,12 +98,16 @@ struct PartRead {
     const io::DirectReader& file;  // the pack's copy on this drive, or the cache read's file
     std::uint64_t offset;
     std::span<std::byte> dst;
+    std::uint32_t shard = 0;
 };
 
 struct ReaderFiles {
     // The copies of the Coded Pack, all of one size; a drive reads its first copy.
     std::vector<std::filesystem::path> coded{};
-    std::filesystem::path engram{};  // engram.gguf; empty: no Engram cap
+    // Multi-shard GGUF copies: coded_shards[shard] lists copies of that shard (primary first).
+    std::vector<std::vector<std::filesystem::path>> coded_shards{};
+    std::filesystem::path engram{};                      // engram.gguf; empty: no Engram cap
+    std::vector<std::filesystem::path> engram_shards{};  // GGUF shards holding per_layer_token_embd.weight
     std::filesystem::path sysfs = "/sys";
     // Test seams: the part's I/O on its pool thread (empty: file.read(offset, dst)), and a monotonic clock in seconds
     // (empty: steady_clock) for the latencies and the measured rate.
@@ -115,6 +129,8 @@ class Reader {
 public:
     // Reads Replicas::open(dir, cfg.replica_dirs).files(): throws its check failures.
     Reader(const ModelDir&, const ReaderConfig&);
+    // Reads Replicas::open(main, cfg.replica_dirs).files(): throws its check failures.
+    Reader(const GgufSet& main, const ReaderConfig&);
     // Opens each drive's first copy of each pack, groups them in one pool per whole disk, reads the calibration file
     // beside each copy (docs/engine.md § Reader calibration) and starts the pools. Throws std::runtime_error (a
     // reader.depth disk that matches no drive, a malformed calibration file, naming it) or LoadError.
@@ -138,11 +154,12 @@ public:
     std::span<const placement::Drive> drives() const;
     std::span<const placement::Drive> all_drives() const;  // drives(), then the cache-only drives
     int cache_drive(std::size_t dir) const;                // cache_dirs[dir]'s drive; throws std::out_of_range
-    int lanes(Pack) const;                                 // Σ depth over the drives holding a copy of the pack
+    int lanes(Pack, std::uint32_t shard = 0) const;        // Σ depth over the drives holding a copy of (pack, shard)
     const std::string& disk(int drive) const;              // the whole-disk name
     const std::string& model(int drive) const;             // sysfs device/model, trimmed; "" without
     double calibrated_rate_bps(int drive) const;           // the calibration entry's rate; 0 without one
     bool holds(int drive, Pack) const;
+    bool holds(int drive, std::uint32_t shard) const;
     int engram_drive() const;  // -1: none
     // The calibrated queue-depth-1 p50 latency of one read of `bytes`: linear between the two nearest calibrated sizes,
     // extrapolated past the ends; 0 for an uncalibrated drive.

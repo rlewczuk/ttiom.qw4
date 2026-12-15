@@ -93,6 +93,13 @@ std::vector<Entry> read_file(const std::filesystem::path& dir);
 // Throws std::runtime_error naming the file; the old file is then unchanged.
 void write_entry(const std::filesystem::path& dir, const Entry&);
 
+// Single-file per-host calibration cache helpers (reader.calibration_file).
+// read_calibration_file returns empty when `file` is empty or does not exist.
+// write_calibration_entry creates parent directories as needed and atomically replaces the file via .tmp + fsync +
+// rename.
+std::vector<Entry> read_calibration_file(const std::filesystem::path& file);
+void write_calibration_entry(const std::filesystem::path& file, const Entry&);
+
 struct DriveRun {
     std::string disk;
     std::optional<Entry> entry;                // nullopt: skipped, the drive has no model or serial in sysfs

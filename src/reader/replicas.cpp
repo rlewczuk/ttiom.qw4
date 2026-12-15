@@ -14,6 +14,8 @@
 
 #include "reader/disks.hpp"
 #include "reader/replica_check.hpp"
+#include "ttiom/loader/gguf.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
@@ -78,6 +80,45 @@ void check_directory(const fs::path& dir) {
     ::closedir(d);
 }
 
+struct ShardCheckEntry {
+    std::uint32_t shard;
+    std::string name;
+    std::uint64_t size;
+    std::uint64_t header_bytes;
+    Checksum header_checksum;
+};
+
+void check_gguf_shard_copy(const fs::path& file, const ShardCheckEntry& e, io::AlignedBuffer& buf) {
+    const auto fail = [&](const std::string& why) {
+        return std::runtime_error("replica " + file.string() + ": " + why);
+    };
+    std::error_code ec;
+    const std::uint64_t size = fs::file_size(file, ec);
+    if (ec) {
+        throw fail("cannot open: " + ec.message());
+    }
+    if (size != e.size) {
+        throw fail("size " + std::to_string(size) + " B, primary " + std::to_string(e.size) + " B");
+    }
+    Checksum found;
+    try {
+        const io::DirectReader reader(file);
+        found = checksum(reader, 0, e.header_bytes, buf);
+    } catch (const std::exception& x) {
+        throw fail(std::string("cannot open: ") + x.what());
+    }
+    if (found != e.header_checksum) {
+        try {
+            (void)gguf::Reader(file);
+        } catch (const gguf::Error& ge) {
+            throw fail(std::string("invalid GGUF header: ") + ge.what());
+        }
+        throw fail(
+            "header [0, " + std::to_string(e.header_bytes) + ") checksum " + found.hex() +
+            " does not match primary's " + e.header_checksum.hex());
+    }
+}
+
 }  // namespace
 
 Replicas Replicas::open(
@@ -118,14 +159,86 @@ Replicas Replicas::open(
     return r;
 }
 
+Replicas Replicas::open(
+    const GgufSet& main,
+    std::span<const fs::path> dirs,
+    const fs::path& sysfs,
+    std::function<std::string(const fs::path&)> disk_of) {
+    Replicas r;
+    r.sysfs_ = sysfs;
+    r.disk_of_ = std::move(disk_of);
+    r.sharded_ = true;
+    r.shard_count_ = main.shard_count();
+
+    const auto add = [&](std::uint32_t shard, const fs::path& path) {
+        std::string disk = detail::disk_for(path, r.sysfs_, r.disk_of_).name;
+        auto& list = r.copies_[0];
+        const bool dup =
+            std::any_of(list.begin(), list.end(), [&](const Copy& c) { return c.shard == shard && c.disk == disk; });
+        if (!dup) {
+            list.push_back({.pack = Pack::coded, .path = path, .disk = std::move(disk), .shard = shard});
+        }
+    };
+
+    io::AlignedBuffer buf;
+    std::vector<ShardCheckEntry> entries;
+    const auto paths = main.shard_paths();
+    for (std::uint32_t s = 0; s < main.shard_count(); ++s) {
+        const gguf::Reader& hdr = main.shard_header(s);
+        add(s, paths[s]);
+        if (hdr.find("per_layer_token_embd.weight") != nullptr) {
+            r.engram_shards_.push_back(paths[s]);
+        }
+        if (!dirs.empty()) {
+            const std::uint64_t header_bytes = std::min(hdr.data_offset(), hdr.file_size());
+            entries.push_back(
+                {.shard = s,
+                 .name = paths[s].filename().string(),
+                 .size = hdr.file_size(),
+                 .header_bytes = header_bytes,
+                 .header_checksum = checksum(main.reader(s), 0, header_bytes, buf)});
+        }
+    }
+
+    for (const fs::path& d : dirs) {
+        check_directory(d);
+        std::string listed;
+        bool any = false;
+        for (const auto& entry : entries) {
+            listed += listed.empty() ? "" : ", ";
+            listed += entry.name;
+            const fs::path file = d / entry.name;
+            std::error_code ec;
+            if (!fs::exists(fs::symlink_status(file, ec))) {
+                continue;
+            }
+            any = true;
+            check_gguf_shard_copy(file, entry, buf);
+            add(entry.shard, file);
+        }
+        if (!any) {
+            throw std::runtime_error("replica " + d.string() + ": holds no shard of the model (" + listed + ")");
+        }
+    }
+    return r;
+}
+
 std::span<const Copy> Replicas::copies(Pack p) const { return copies_[static_cast<std::size_t>(p)]; }
 
 ReaderFiles Replicas::files() const {
     ReaderFiles f;
-    for (const Copy& c : copies_[0]) {
-        f.coded.push_back(c.path);
+    if (sharded_) {
+        f.coded_shards.resize(shard_count_);
+        for (const Copy& c : copies_[0]) {
+            f.coded_shards[c.shard].push_back(c.path);
+        }
+        f.engram_shards = engram_shards_;
+    } else {
+        for (const Copy& c : copies_[0]) {
+            f.coded.push_back(c.path);
+        }
+        f.engram = engram_;
     }
-    f.engram = engram_;
     f.sysfs = sysfs_;
     f.disk_of = disk_of_;
     return f;

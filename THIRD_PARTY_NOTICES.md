@@ -157,6 +157,16 @@ https://github.com/ggml-org/llama.cpp
   `ggml-impl.h` (the fp32 to fp16 and E8M0 conversions) and `quants.c`; only the
   includes differ, and its header names the source lines. `ref_mxfp4.h`
   declares them with C linkage and void pointers for the blocks.
+- `third_party/ggml/ggml-common.h` is copied from `ggml/src/ggml-common.h` at
+  commit `8642541b255bfb5dc39cd351a178be09013a55d6`, unchanged but for its
+  header comment and `NOLINTBEGIN`/`NOLINTEND` markers.
+- `third_party/ggml/ggml-shim.h` provides `GGML_RESTRICT`, `GGML_UNUSED`,
+  `GGML_ASSERT`, `MIN`, and FP16-to-FP32 conversion (`ggml.h`, `ggml-impl.h`,
+  `ggml-cpu/simd-mappings.h`), rewritten for standalone builds.
+- `src/loader/gguf_dequant.cpp` ports `dequantize_row_*` for all 20 GGML quant
+  types from `ggml/src/ggml-quants.c` and `ggml_e8m0_to_fp32_half` /
+  `ggml_f8_e4m3_to_fp32` from `ggml/src/ggml-impl.h` into a single C++ entry
+  point `ttiom::gguf::dequantize_row`.
 - gguf-py at the same commit (`gguf-py/`, package `gguf` 0.19.0) is a Python
   dependency pinned in `python/pyproject.toml`, not vendored.
 
