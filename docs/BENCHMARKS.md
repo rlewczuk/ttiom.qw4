@@ -125,19 +125,52 @@ Qwen4-35B-A3B (2026-12-11, at SERVING's branch commit `6d1b5d8`, squashed into i
 - **Server overhead:** decode through `ttiom-server` 7.856 tok/s against 7.843 direct (1.002×); TTFT + 9 ms on a 1,021-token prompt (≈ 5.0 s).
 - **Grammar-constrained decoding:** 0.986× for JSON Schema output, 0.959× for tool calls (reasoning, then the calls block, 6 of 6); mask 2.9 ms per row with one Session, 3.9–4.1 ms at 8 and 32. Aggregate decode, unconstrained → constrained: 44.0 → 33.6 tok/s at 8 Sessions, 94.7 → 64.3 at 32.
 
+## Portable GGUF (`012-QW4-PORTABLE-GGUF`)
+
+Single-file `ttiom-convert` `qwen4exp` GGUFs (`mxfp4` M2 GPTQ with Hessians, `q8_0`) and unmodified 2-shard Unsloth `Qwen4-35B-A3B-GGUF` recipes (`UD-Q4_K_XL`, `UD-Q6_K_XL`, `UD-Q8_K_XL`) measured on `ttb1` (`ttiom.qw4` `7a25b4cc`, `tt-metal` `e2c005851b`, `2026-12-15`). Conversion times, startup timings, AVX-512 Promotion throughput, `hostexp_bench` across 16 quant families, and `reader.replica_dirs`: `docs/PERF.md` § Portable GGUF conversion, startup, Promotion, and quant kernels.
+
+### Speed, batch-speed, and quality on `ttb1`
+
+`speed`: 16 cores, 1 Session, `context_length=131,072`, 8,192-token prompt, 256 decode steps, `--cold --runs 3` (`--cap-gib 160` for `mxfp4`, `--cap-gib default` ≈ 46.8 GiB for `q8_0` and Unsloth; Unsloth `--cold` speed/batch-speed staged unmodified on local NVMe to avoid NFS refill overhead). `batch-speed`: `--cold --cap-gib default`, 1 / 8 / 32 Sessions. `quality`: against fp32 Teacher over 4,995 positions (`data/teacher/qwen4.ids.json`), `--cap-gib default` (Unsloth loaded directly from `/nfs/s01`). `repro`: 100 % token-for-token identical on all 5 GGUFs.
+
+| GGUF | `device_form` | decode tok/s (range) | prefill tok/s | batch 1 / 8 / 32 agg. tok/s | `default` KL | `default` conf. top-1 | `cpu-repro` KL | `cpu-repro` conf. top-1 | peak RSS |
+|:--|:--|:--|--:|:--|--:|--:|--:|--:|--:|
+| `qwen4-35b-a3b-mxfp4.gguf` | `mxfp4` | 22.65 (22.64–22.65) | 1,854.0 | 22.80 / 59.99 / 193.66 | 0.10095 | 97.98 % | 0.09804 | 97.93 % | 17.6 GiB |
+| `qwen4-35b-a3b-q8_0.gguf` | `bfp8_b` | 19.64 (19.63–19.64) | 1,048.0 | 19.83 / 66.14 / 192.55 | 0.04230 | 99.40 % | 0.04210 | 99.29 % | 33.5 GiB |
+| Unsloth `UD-Q4_K_XL` | `bfp8_b` | 19.43 (19.37–19.44) | 894.7 | 19.75 / 65.76 / 189.23 | 0.06320 | 98.61 % | 0.07132 | 98.72 % | 21.8 GiB |
+| Unsloth `UD-Q6_K_XL` | `bfp8_b` | 19.43 (19.42–19.47) | 1,039.6 | 19.76 / 65.84 / 188.31 | 0.04974 | 99.12 % | 0.04862 | 99.06 % | 26.2 GiB |
+| Unsloth `UD-Q8_K_XL` | `bfp8_b` | 19.66 (19.61–19.66) | 1,036.8 | 19.81 / 66.30 / 193.75 | 0.04305 | 99.06 % | 0.04321 | 99.03 % | 33.5 GiB |
+
+- **Regression gates (`mxfp4` vs baseline above):** `default` KL `0.10095 ≤ 0.103` and conf. top-1 `97.98 % ≥ 97.7 %` (baseline `0.1012` / `97.96 %`); `repro` 100 % identical; `speed` prefill `1,854.0` (`0.999×`) and decode `22.65` (`0.966× ≥ 0.95×`); `batch-speed` 32 Sessions `193.66` (`1.16×` vs `166.5`). `cap_honoured` true and 0 OOM kills on every run; `mxfp4` Hot share 100.0 % (10,240 slots), `bfp8_b` auto-dispatch Hot share 72.5 % over 8k prefill + decode (91.0–93.8 % decode Hot, 7,432 slots, 0 Offline picks).
+- **`q8_0` vs fp32 Teacher:** `0.04230` KL / `99.40 %` conf. top-1 (`ΔKL +0.0042`, `Δconf. top-1 −0.09 pp` vs CEILING), outperforming the legacy `host.form=bfp8_b` baseline (`0.0479` / `98.95 %`).
+
+### `llama.cpp` parity (`beha`, `src.ref/llama.cpp` `1c67757a4`)
+
+Reference logits scored on the exact same GGUF files over `data/teacher/qwen4.ids.json` (`eos=248046`) using an out-of-tree `libllama` driver built from `src.ref/llama.cpp` `1c67757a4` on `beha` (RTX 5090 CUDA `sm_120a`, `-ngl 99 --cpu-moe` for `q8_0` and Unsloth; pure CPU `CUDA_VISIBLE_DEVICES=""` for `mxfp4`, see note below). `ΔKL` is `ttiom KL − llama.cpp KL` (both against fp32 Teacher); `direct conf. top-1` is `ttiom-quality compare` directly against `llama.cpp`'s rows. All 10 configurations pass `|ΔKL| ≤ 0.015` and `direct conf. top-1 ≥ 98.5 %`.
+
+| GGUF | `llama.cpp` KL (vs Teacher) | `llama.cpp` conf. top-1 | `default` ΔKL | `default` direct conf. top-1 | `cpu-repro` ΔKL | `cpu-repro` direct conf. top-1 |
+|:--|--:|--:|--:|--:|--:|--:|
+| `qwen4-35b-a3b-mxfp4.gguf` (CPU ref) | 0.09531 | 97.87 % | +0.0056 | 98.98 % | +0.0027 | 99.24 % |
+| `qwen4-35b-a3b-q8_0.gguf` (CUDA ref) | 0.04158 | 99.35 % | +0.0007 | 99.38 % | +0.0005 | 99.12 % |
+| Unsloth `UD-Q4_K_XL` (CUDA ref) | 0.06774 | 98.67 % | −0.0045 | 98.98 % | +0.0036 | 98.92 % |
+| Unsloth `UD-Q6_K_XL` (CUDA ref) | 0.05343 | 98.78 % | −0.0037 | 98.71 % | −0.0048 | 98.99 % |
+| Unsloth `UD-Q8_K_XL` (CUDA ref) | 0.04584 | 98.98 % | −0.0028 | 98.92 % | −0.0026 | 98.89 % |
+
+- **Note on `llama.cpp` CUDA `MXFP4` (`sm_120a`):** On `qwen4-35b-a3b-mxfp4.gguf`, `src.ref/llama.cpp` `1c67757a4` on RTX 5090 CUDA (`-ngl 99` and `-ngl 99 --cpu-moe`, which places experts in `CUDA_Host` executed by CUDA0) scored KL `0.16305` / conf. top-1 `96.28 %` vs Teacher, whereas pure CPU (`CUDA_VISIBLE_DEVICES=""`, `-ngl 0`, 44 s) on the exact same file scored KL `0.09531` / conf. top-1 `97.87 %`, matching `ttiom.qw4` (`default` `0.10095`, `cpu-repro` `0.09804`).
+
 ## Running benchmarks
 
-`ttiom-eval` runs the engine on the Model Directory and writes a report, selecting the speed prompts, Teacher sets, and chat prompts from Qwen4's model data (`python/src/ttiom/models.py`). Build the engine from a clean tree first, so the report's `ttiom_dirty` is false; pass `--model-dir $TTIOM_QWEN4_MODEL_DIR` when `TTIOM_MODEL_DIR` points elsewhere, and run on a quiet machine:
+`ttiom-eval` runs the engine on a portable `qwen4exp` GGUF (`--model <path.gguf>`) and writes a report, selecting the speed prompts, Teacher sets, and chat prompts from Qwen4's model data (`python/src/ttiom/models.py`). Build the engine from a clean tree first, so the report's `ttiom_dirty` is false; pass `--model "$TTIOM_MODEL"` when `TTIOM_MODEL` points elsewhere, and run on a quiet machine:
 
 ```sh
 set -a; . .cswd/machine.env; set +a
 cmake --build build --target ttiom
-uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" --cold --runs 3 --cores 16 --cap-gib 160 --timeout 1800
-uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" --cold --runs 3 --cores 16 --cap-gib 160 --set context_length=262144 --ids fill-260096.prompt.json --timeout 1800
-uv run --project python ttiom-eval quality --model-dir "$TTIOM_QWEN4_MODEL_DIR" --timeout 3600            # KL, top-1 and perplexity against the Teacher
-uv run --project python ttiom-eval repro --model-dir "$TTIOM_QWEN4_MODEL_DIR" --timeout 1350              # Reproducible Mode gives the same tokens
-uv run --project python ttiom-eval batch-speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" --timeout 3600        # 1, 8 and 32 concurrent requests
-uv run --project python ttiom-eval batch-quality --model-dir "$TTIOM_QWEN4_MODEL_DIR" --timeout 3600      # quality at sessions=1 and at 32, idle and loaded
+uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --cold --runs 3 --cores 16 --cap-gib 160 --timeout 1800
+uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --cold --runs 3 --cores 16 --cap-gib 160 --set context_length=262144 --ids fill-260096.prompt.json --timeout 1800
+uv run --project python ttiom-eval quality --model "$TTIOM_MODEL" --timeout 3600            # KL, top-1 and perplexity against the Teacher
+uv run --project python ttiom-eval repro --model "$TTIOM_MODEL" --timeout 1350              # Reproducible Mode gives the same tokens
+uv run --project python ttiom-eval batch-speed --model "$TTIOM_MODEL" --timeout 3600        # 1, 8 and 32 concurrent requests
+uv run --project python ttiom-eval batch-quality --model "$TTIOM_MODEL" --timeout 3600      # quality at sessions=1 and at 32, idle and loaded
 ```
 
 Each engine run is its own `scripts/device-run --device --ram` job, which the tool starts. `quality` and `repro` run two engines each. The ctest entries `batch_bench` and `batch_quality` (label `model`) run the batch commands under `scripts/device-run`.

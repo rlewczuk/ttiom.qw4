@@ -1215,3 +1215,67 @@ By stage (step mode device + gaps = `43.943 ms`):
   - **P3** (MoE decode intermediates in bf16): est. `−0.8 ms/step`; small KL risk.
   - **P4** (fp32 residual / hyper-connection stream `[32,8192]` → bf16): est. `−2 ms/step`; highest long-horizon risk.
 
+## Portable GGUF conversion, startup, Promotion, and quant kernels (`012-QW4-PORTABLE-GGUF`)
+
+Measured on `2026-12-15` at `ttiom.qw4` `7a25b4cc` (`tt-metal` `e2c005851b`, RelWithDebInfo `default` preset) on `ttb1` (Ryzen 9 9950X, 60.4 GiB RAM, Blackhole p150a, `/v/d01` WD_BLACK SN850X 8 TB NVMe); `mxfp4` conversion ran on `beha` (same 9950X CPU, local M2 Hessians `/v/data2/tmp/expert-stats-qwen4`, 240,409 tokens across 40 layers).
+
+### Conversion (`ttiom-convert`) and bitwise MXFP4 Promotion
+
+Single-file (`--split-max-size 0 --jobs 8`) conversion from the Qwen4-35B-A3B BF16 HF checkpoint, verified with `ttiom-convert verify` (standard `llama.cpp` names, `qwen4exp.*`/`qwen4exp.ple.*`/`tokenizer.ggml.*` including 247,587 BPE merges, folded `per_layer_token_embd.weight`):
+
+| Mode | Output file | Shards | Tensors | Size | Wall time |
+|:--|:--|--:|--:|--:|--:|
+| `--quant mxfp4 --hessians …` (M2 GPTQ) | `qwen4-35b-a3b-mxfp4.gguf` | 1 | 882 | 44,539,027,456 B (41.48 GiB) | 2,475 s (41 m 15 s) |
+| `--quant q8_0` | `qwen4-35b-a3b-q8_0.gguf` | 1 | 882 | 61,651,787,776 B (57.42 GiB) | 301 s (5 m 01 s) |
+
+- **Bitwise MXFP4 fidelity:** `build/test/cache/test_cache --test-case='*mxfp4_coded*'` passed (5/5 test cases, 129,323 assertions). Full-model check on `qwen4-35b-a3b-mxfp4.gguf` (layers 0, 19, 39 × experts 0, 64, 128, 192, 255 × `gate`/`up`/`down` = 45 expert matrices, 47,185,920 weights): `mxfp4_strips_to_coded` → `decode_coded` matched decoded GGUF `block_mxfp4` values bitwise (`-0` canonicalized to `+0`, 0 mismatches).
+
+### Cold startup and `reader.replica_dirs`
+
+Cold-start timings on `ttb1` (`ttiom-eval speed --cold --runs 3`, local NVMe): `ready.startup_ms` covers GGUF header/metadata load, dense BF16/quant dequant + tilization + CQ0 upload, and trace capture; `cache_loaded` covers initial Expert Cache Promotion; `host_cache_loaded` covers mlocked Host Cache fill.
+
+| GGUF | `device_form` | `ready.startup_ms` (median of 3) | `cache_loaded` (experts / ms) | `host_cache_loaded` (bytes / ms) |
+|:--|:--|--:|--:|--:|
+| `qwen4-35b-a3b-mxfp4.gguf` | `mxfp4` | 8,468 ms | 10,240 / 5,781 ms | 17.11 GB / 13,131 ms |
+| `qwen4-35b-a3b-q8_0.gguf` | `bfp8_b` | 8,538 ms | 7,392 / 6,218 ms | 34.23 GB / 17,747 ms |
+| Unsloth `UD-Q4_K_XL` | `bfp8_b` | 11,032 ms | 7,392 / 9,957 ms | 21.39 GB / 20,434 ms |
+| Unsloth `UD-Q6_K_XL` | `bfp8_b` | 11,358 ms | 7,392 / 20,531 ms | 26.42 GB / 26,569 ms |
+| Unsloth `UD-Q8_K_XL` | `bfp8_b` | 9,754 ms | 7,392 / 6,813 ms | 34.23 GB / 20,028 ms |
+
+- **`reader.replica_dirs`:** Verified with a replicated copy of `qwen4-35b-a3b-mxfp4.gguf` in `$TTIOM_TMP_DIR/replica-test` (`ttiom-eval speed --runs 1 --set 'reader.replica_dirs=["$TTIOM_TMP_DIR/replica-test"]'`): accepted cleanly (`prefill 1,849.4 tok/s`, `decode 22.64 tok/s`, single physical drive `nvme2n1` deduplicated in `reader` diag).
+
+### Promotion AVX-512 SIMD throughput (`cache_promote_bench`)
+
+`scripts/device-run --device --ram --timeout 600 -- build/test/cache/cache_promote_bench` on `ttb1` (`7a25b4cc`, `2026-12-15`):
+
+| Conversion | Scalar ms/expert | Scalar GB/s | AVX-512 ms/expert | AVX-512 GB/s | Speedup |
+|:--|--:|--:|--:|--:|--:|
+| `MXFP4 -> bfp4_b` (1,671,168 B) | 0.559 | 2.99 | **0.052** | **32.23** | **10.79×** |
+| `Q8_0 -> bfp8_b` (3,342,336 B out) | 4.809 | 0.69 | **0.547** | **6.11** | **8.80×** |
+| `Q4_K -> bfp8_b` (1.77 → 3.34 MB) | 4.830 | 0.69 | **0.702** | **4.76** | **6.88×** |
+| `BF16 -> bfp8_b` (6.29 → 3.34 MB) | 12.959 | 0.26 | **0.473** | **7.07** | **27.40×** |
+
+### Cold-expert CPU kernels across quant families (`hostexp_bench`)
+
+`scripts/device-run --device --ram --timeout 900 -- build/test/host/hostexp_bench --cpus 2-15 --stream` on `ttb1` (`7a25b4cc`, `2026-12-15`, quiet machine: `load1 0.32 → 9.51`, `io full avg60 0.08 → 0.01`, 14 workers on `L3 0+1 (6+8)`, stream ceiling `57.8–57.9 GB/s`). Real `mxfp4` read O_DIRECT from `qwen4-35b-a3b-mxfp4.gguf` (6.66–6.80 GB/s); synthetic rows use `--synthetic --dim 2048 --inter 512 --k 8 --experts 256 --seconds 1`.
+
+| Form | decode ms (GB/s, % stream) | G=8 spread ms (GB/s) | G=32 spread ms (GB/s) | chunk 2048 ms (rows/s) |
+|:--|--:|--:|--:|--:|
+| `mxfp4` (real GGUF) | 0.126 (105.8, 183 % L3) | 1.742 (55.6) | 5.268 (52.7) | 42.980 (47,650) |
+| `mxfp4` (synthetic) | 0.246 (54.4, 94 %) | 1.631 (59.9) | 4.972 (55.7) | 42.588 (48,089) |
+| `q8_0` | 0.475 (56.3, 97 %) | 3.175 (61.6) | 9.395 (59.0) | 102.879 (19,907) |
+| `q4_0` | 0.243 (58.4, 101 %) | 1.567 (66.0) | 4.938 (59.4) | 127.069 (16,117) |
+| `q5_0` | 0.309 (56.0, 97 %) | 2.033 (62.2) | 6.251 (57.3) | 147.746 (13,862) |
+| `q6_k` | 0.364 (56.7, 98 %) | 2.432 (62.1) | 7.271 (58.8) | 85.854 (23,854) |
+| `q5_k` | 0.317 (54.6, 94 %) | 1.991 (63.5) | 6.114 (58.6) | 132.866 (15,414) |
+| `q4_k` | 0.248 (57.0, 98 %) | 1.554 (66.6) | 4.759 (61.6) | 85.600 (23,925) |
+| `q3_k` | 0.183 (59.1, 102 %) | 1.158 (68.3) | 3.810 (58.8) | 122.583 (16,707) |
+| `q2_k` | 0.138 (60.1, 104 %) | 0.823 (73.4) | 2.691 (63.6) | 76.242 (26,862) |
+| `iq4_xs` | 0.240 (55.8, 96 %) | 1.457 (67.1) | 4.686 (59.1) | 123.650 (16,563) |
+| `iq4_nl` | 0.250 (56.5, 98 %) | 1.575 (65.7) | 4.995 (58.7) | 146.105 (14,017) |
+| `iq3_s` | 0.194 (55.9, 97 %) | 1.299 (60.9) | 5.067 (44.2) | 297.911 (6,875) |
+| `iq2_s` | 0.143 (56.3, 97 %) | 0.932 (63.2) | 2.949 (56.6) | 61.348 (33,383) |
+| `iq1_m` | 0.151 (36.4, 63 %) | 1.130 (35.6) | 4.436 (25.7) | 278.193 (7,362) |
+| `bf16` | 0.941 (53.5, 92 %) | 6.861 (53.6) | 19.496 (53.5) | 45.566 (44,946) |
+| `f16` | 0.939 (53.6, 93 %) | 6.866 (53.6) | 19.526 (53.4) | 95.241 (21,503) |
+
