@@ -50,45 +50,55 @@ private:
     std::vector<float> tiles_;
 };
 
-// The 32-row shape's compact variant (ARCH § 5.4): the Hot kernel's grouped mode over G = kCompactGroups groups, group
-// g on the g-th picked slot in ascending order, padding groups at weight 0 (mxfp4_matmul: the padding index, which
-// reads no W and gives +0; bfp8_slot_matmul: the last picked slot repeated), so the slot sum adds the scan's non-zero
-// terms in the scan's order: the same bits. One G: a larger G's B_L captures overflow
-// Qwen's trace region (ARCH § 6.3), and more distinct slots take the scan.
-inline constexpr int kCompactGroups = 8;
+// The 32-row shape's compact variants (ARCH § 5.4): the Hot kernel's grouped mode over G ∈ kCompactBuckets groups,
+// group g on the g-th picked slot in ascending order, padding groups at weight 0 (mxfp4_matmul: the padding index,
+// which reads no W and gives +0; bfp8_slot_matmul: the last picked slot repeated), so the slot sum adds the scan's
+// non-zero terms in the scan's order: the same bits. A layer has every bucket G with slots > G when dim / 32 pages are
+// whole DRAM bank rows; more than kMaxCompactGroups distinct slots (or 0) take the scan.
+inline constexpr std::array<int, 5> kCompactBuckets = {8, 16, 32, 64, 128};
+inline constexpr int kMaxCompactGroups = kCompactBuckets.back();
 inline constexpr std::uint16_t kCompactPad = 0xFFFF;  // mxfp4_matmul's padding index (ops::kMxfp4Pad)
 
-// The groups of the compact variant for a 32-row call that picks `distinct` slots of a layer with `slots`:
-// kCompactGroups when the layer has the variant (more than kCompactGroups slots, and dim / 32 pages whole DRAM bank
-// rows, dim_pages_aligned: the x and y group views) and 1 <= distinct <= kCompactGroups (a padding group repeats a
-// picked slot: with none, there is no loaded slot to read); else 0, the scan. The layer has the variant iff
-// compact_groups(kCompactGroups, slots, aligned) > 0.
-int compact_groups(int distinct, int slots, bool dim_pages_aligned);
-int distinct_slots(std::span<const HotPick> picks);  // the distinct pick slots, counted up to kCompactGroups + 1
+// Number of compact buckets a layer with `slots` exposes (0 when !dim_pages_aligned, else count of G ∈ kCompactBuckets
+// with slots > G), and the largest such bucket (0 when none).
+int compact_bucket_count(int slots, bool dim_pages_aligned);
+int max_compact_groups(int slots, bool dim_pages_aligned);
 
-// One layer's compact tables as the device holds them, as ScanStage: the kCompactGroups slot indices (u16, [1, 1, 1,
-// G] ROW_MAJOR) and the bytes of the [1, G, 32, 1] fp32 TILE weights (per group the rows' weights in its slot, 0 for
-// rows without a pick there and in padding groups). Padding groups take kCompactPad when pad_index, else the last
-// picked slot. They start as the allocation: weights 0, idx kCompactPad (pad_index) or 0, so before any pick the
-// variant reads no W under pad_index. update() stages picks
-// of 1 to kCompactGroups distinct slots and says which of the two differ, bit for bit, from what was staged before.
+// The compact variant (1 .. compact_bucket_count, or 0 for the scan) and bucket size G (or 0 for the scan) for a
+// 32-row call that picks `distinct` slots of a layer with `slots`: the smallest bucket G ∈ kCompactBuckets with
+// G >= distinct and slots > G when dim_pages_aligned and distinct >= 1; else 0, the scan.
+int compact_variant(int distinct, int slots, bool dim_pages_aligned);
+int compact_groups(int distinct, int slots, bool dim_pages_aligned);
+int distinct_slots(std::span<const HotPick> picks);  // distinct pick slots, counted up to kMaxCompactGroups + 1
+
+// One layer's compact tables for one bucket G as the device holds them, as ScanStage: the G slot indices (u16,
+// [1, 1, 1, G] ROW_MAJOR) and the bytes of the [1, G, 32, 1] fp32 TILE weights (per group the rows' weights in its
+// slot, 0 for rows without a pick there and in padding groups). Padding groups take kCompactPad when pad_index, else
+// the last picked slot. They start as the allocation: weights 0, idx kCompactPad (pad_index) or 0, so before any pick
+// the variant reads no W under pad_index. update() stages picks of 1 to G distinct slots without heap allocation and
+// says which of the two differ, bit for bit, from what was staged before.
 class CompactStage {
 public:
     struct Changed {
         bool idx = false, weights = false;
         bool operator==(const Changed&) const = default;
     };
-    explicit CompactStage(int slots, bool pad_index = false);
-    // Checks the picks (check_picks) and their distinct slots (1 to kCompactGroups; std::invalid_argument) first.
+    CompactStage(int slots, int groups, bool pad_index = false);
+    // Checks the picks (check_picks) and their distinct slots (1 to groups; std::invalid_argument) first.
     Changed update(std::span<const HotPick> picks);
+    int groups() const { return groups_; }
     const std::vector<std::uint16_t>& idx() const { return idx_; }
     const std::vector<float>& weight_tiles() const { return tiles_; }
 
 private:
     int slots_;
+    int groups_;
     bool pad_index_;
     std::vector<std::uint16_t> idx_;
     std::vector<float> tiles_;
+    std::vector<std::uint16_t> used_;
+    std::vector<std::uint16_t> next_idx_;
+    std::vector<float> next_tiles_;
 };
 
 // The prefill shape's grouped rows (ARCH § 5.2), in groups of Mg ∈ {32, 64, 128} rows:

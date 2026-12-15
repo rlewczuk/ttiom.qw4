@@ -19,6 +19,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -36,11 +37,14 @@
 
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
+#include "devexp/testing.hpp"
 #include "device_fixture.hpp"
 #include "layer_drivers.hpp"
 #include "model/dense/kv_io.hpp"
 #include "model/dense/session_state.hpp"
 #include "model/fp32.hpp"
+#include "moe_step_kit.hpp"
+#include "temp_dir.hpp"
 #include "transients.hpp"
 #include "ttiom/dense/device.hpp"
 
@@ -470,5 +474,167 @@ TEST_SUITE("full") {
             }
         }
         report("qwen4_layers_full", misses, worst);
+    }
+}
+
+namespace {
+
+class VariantRecorder final : public ttiom::dense::MoeHook {
+public:
+    explicit VariantRecorder(ttiom::dense::MoeHook& inner) : inner_(inner) {}
+
+    struct LayerRecord {
+        int distinct = 0;
+        int variant = 0;
+    };
+
+    void clear() { records_.clear(); }
+    const std::map<int, LayerRecord>& records() const { return records_; }
+
+    void prepare(const ttiom::dense::Context& c) override { inner_.prepare(c); }
+    void begin(const ttiom::dense::Step& s) override { inner_.begin(s); }
+    void end(const ttiom::dense::Step& s) override { inner_.end(s); }
+    int variants(int layer) const override { return inner_.variants(layer); }
+    int route(const ttiom::dense::MoeInput& in) override {
+        std::set<std::int32_t> uniq(in.picks.begin(), in.picks.end());
+        const int v = inner_.route(in);
+        records_[in.layer] = LayerRecord{.distinct = static_cast<int>(uniq.size()), .variant = v};
+        return v;
+    }
+    void hot(const ttiom::dense::MoeDeviceInput& in) override { inner_.hot(in); }
+    void cold(const ttiom::dense::MoeInput& in) override { inner_.cold(in); }
+    void cold_sum(const ttiom::dense::MoeInput& in) override { inner_.cold_sum(in); }
+    void combine(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) override { inner_.combine(in, out); }
+
+private:
+    ttiom::dense::MoeHook& inner_;
+    std::map<int, LayerRecord> records_;
+};
+
+}  // namespace
+
+TEST_SUITE("wide_compact") {
+    TEST_CASE("qwen4_moe_wide_compact: 1x4 Score Window and 4x4 step use compact buckets and equal scan bitwise") {
+        // Real Qwen4 weights, all 10,240 experts Hot, traced replay on, 4 Sessions at DeviceConfig's 256 MiB trace
+        // region: 1x4 Score Window and 4x4 step report bucket variants (> 1 where distinct > 8) and produce logits
+        // bitwise equal to the same step forced onto the scan.
+        std::unique_ptr<ttiom::test::TempDir> tmp;
+        std::unique_ptr<ttiom::test::moe::MoeStepKit> kit;
+        std::unique_ptr<VariantRecorder> recorder;
+        t::FullStackOptions fo{
+            .sessions = 4,
+            .context_length = 4'096,
+            .chunk_tokens = 2'048,
+            .replay = true,
+        };
+        fo.moe = [&](const ttiom::GgufSet& model) -> ttiom::dense::MoeHook& {
+            const ttiom::moe::MoeShape shape =
+                ttiom::models::qwen4::Recipe(model, ttiom::dense::Config{}, ttiom::models::qwen4::Precision{})
+                    .moe_shape();
+            tmp = std::make_unique<ttiom::test::TempDir>();
+            ttiom::test::moe::MoeStepOptions mo;
+            mo.placement.profile.shipped = ttiom::test::moe::write_uniform_profile(
+                tmp->path("WIDE-COMPACT-uniform.profile"), shape.layers, shape.experts, shape.k);
+            kit = ttiom::test::moe::kit_or_skip(model, shape, mo);
+            recorder = std::make_unique<VariantRecorder>(kit->step());
+            return *recorder;
+        };
+        t::FullStack fs(fo);
+        kit->step().load_initial_experts(true);
+
+        const ttiom::dense::TraceStats& traces = fs.traces();
+        traces.print_summary(std::cout);
+        CHECK(traces.bytes.size() == 281);
+        CHECK(traces.region_bytes == ttiom::dense::DeviceConfig{}.trace_region_bytes);
+        CHECK(3 * traces.total_bytes <= 2 * traces.region_bytes);
+
+        const auto check_step = [&](const char* label, const ttiom::dense::Step& step) {
+            CAPTURE(label);
+            t::clear_sessions(fs);
+            recorder->clear();
+            fs.stack().run(step);
+            const std::map<int, VariantRecorder::LayerRecord> bucket_rec = recorder->records();
+            const std::vector<float> bucket_logits(fs.stack().logits().begin(), fs.stack().logits().end());
+
+            REQUIRE(bucket_rec.size() == 40);
+            int min_distinct = 1000, max_distinct = 0, gt1 = 0;
+            std::map<int, int> variant_hist;
+            for (const auto& [layer, rec] : bucket_rec) {
+                CAPTURE(layer);
+                CAPTURE(rec.distinct);
+                CAPTURE(rec.variant);
+                min_distinct = std::min(min_distinct, rec.distinct);
+                max_distinct = std::max(max_distinct, rec.distinct);
+                ++variant_hist[rec.variant];
+                CHECK(rec.variant >= 1);
+                if (rec.distinct > 8) {
+                    CHECK(rec.variant > 1);
+                    ++gt1;
+                }
+            }
+            CHECK(gt1 > 0);
+            std::cout << "wide_compact " << label << ": distinct [" << min_distinct << ", " << max_distinct
+                      << "], variants:";
+            for (const auto& [v, c] : variant_hist) {
+                std::cout << " v" << v << "=" << c;
+            }
+            std::cout << "\n";
+
+            t::clear_sessions(fs);
+            recorder->clear();
+            {
+                ttiom::devexp::testing::ScopedForceScan force;
+                fs.stack().run(step);
+            }
+            const std::map<int, VariantRecorder::LayerRecord> scan_rec = recorder->records();
+            const std::vector<float> scan_logits(fs.stack().logits().begin(), fs.stack().logits().end());
+            REQUIRE(scan_rec.size() == 40);
+            for (const auto& [layer, rec] : scan_rec) {
+                CAPTURE(layer);
+                CHECK(rec.variant == 0);
+            }
+            REQUIRE(bucket_logits.size() == scan_logits.size());
+            // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact logits wanted
+            CHECK(std::memcmp(bucket_logits.data(), scan_logits.data(), bucket_logits.size() * sizeof(float)) == 0);
+        };
+
+        // 1. Score Window of 1 Session x 4 rows.
+        {
+            std::vector<std::int32_t> toks;
+            for (int i = 0; i < 4; ++i) {
+                toks.push_back(t::token(1, i));
+            }
+            ttiom::dense::Step s{};
+            s.mode = ttiom::dense::Mode::Score;
+            s.tokens = toks;
+            s.start_pos = 0;
+            s.logits = ttiom::dense::Logits::All;
+            check_step("1x4 Score Window", s);
+        }
+
+        // 2. 32-row step of 4 Sessions x 4 rows.
+        {
+            std::vector<std::int32_t> toks;
+            std::vector<std::int32_t> sessions;
+            std::vector<std::int64_t> positions;
+            std::vector<ttiom::dense::Mode> modes;
+            for (int sess = 0; sess < 4; ++sess) {
+                for (int i = 0; i < 4; ++i) {
+                    toks.push_back(t::token(sess + 1, i));
+                    sessions.push_back(sess);
+                    positions.push_back(i);
+                    modes.push_back(ttiom::dense::Mode::Score);
+                }
+            }
+            ttiom::dense::Step s{};
+            s.mode = ttiom::dense::Mode::Score;
+            s.tokens = toks;
+            s.start_pos = 0;
+            s.logits = ttiom::dense::Logits::All;
+            s.sessions = sessions;
+            s.positions = positions;
+            s.modes = modes;
+            check_step("4x4 multi-Session", s);
+        }
     }
 }

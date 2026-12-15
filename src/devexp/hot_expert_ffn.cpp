@@ -26,6 +26,7 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "devexp/tables.hpp"
+#include "devexp/testing.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/untilize_row_scatter.hpp"
@@ -132,17 +133,23 @@ ttnn::CoreRangeSet slot_sum_cores(ttnn::MeshDevice& device) {
     return ttnn::CoreRangeSet(ttnn::CoreRange({0, 0}, {cols - 1, rows - 1}));
 }
 
+struct BucketTable {
+    int groups = 0;
+    ttnn::Tensor idx;            // [1, 1, 1, G] u16 ROW_MAJOR
+    ttnn::Tensor group_weights;  // [1, G, 32, 1] fp32 TILE
+    devexp::CompactStage stage;  // what idx and group_weights hold; write_compact() is their only writer
+};
+
 struct LayerTables {
     int slots = 0;
     ttnn::Tensor mask;           // [1, 1, 1, S] bf16 ROW_MAJOR
     ttnn::Tensor weights;        // [1, S, 32, 1] fp32 TILE
     devexp::ScanStage stage{0};  // what mask and weights hold; write_scan() is their only writer
-    // The compact variant's (devexp::kCompactGroups groups), where the layer has it: variants 2, else 1.
+    // The compact variants (buckets G ∈ devexp::kCompactBuckets with slots > G, when aligned): variants = 1 +
+    // buckets.size().
     int variants = 1;
-    int variant = 0;                  // the last 32-row write's choice: 0 the scan, 1 the compact variant
-    ttnn::Tensor idx;                 // [1, 1, 1, G] u16 ROW_MAJOR
-    ttnn::Tensor group_weights;       // [1, G, 32, 1] fp32 TILE
-    devexp::CompactStage compact{0};  // what idx and group_weights hold; write_compact() is their only writer
+    int variant = 0;  // the last 32-row write's choice: 0 the scan, 1..buckets.size() a compact bucket
+    std::vector<BucketTable> buckets;
 };
 
 // The prefill buffers seen at one pass shape [n', Mg]: they depend on the shape only (each view starts at a fixed
@@ -182,12 +189,13 @@ struct HotExpertFfn::State {
     std::map<int, FfnViews> views;     // per distinct slot count
     std::vector<ttnn::Tensor> y_slot;  // [1, 1, 32, dim] views of y, per slot, when dim / 32 pages are whole bank rows
     ttnn::Tensor y_one;                // else: [1, 1, 32, dim], each slot's y copied there in turn
-    // The compact variant's x, copied into each of its G groups ([1, G, 32, dim] bf16), and its per-group views, under
-    // a Hot kernel without a shared-x grouped mode (bfp8_slot_matmul); mxfp4_matmul's gate and up read the layer's x
-    // [1, 1, 32, dim] itself (mxfp4_hot). The variant's other buffers are make_views(G) of the scan's. Allocated where
-    // a layer has the variant.
+    // The compact variants' x, copied into each of its G groups ([1, G, 32, dim] bf16) from a single buffer sized for
+    // the largest bucket, and its per-group / per-bucket views, under a Hot kernel without a shared-x grouped mode
+    // (bfp8_slot_matmul); mxfp4_matmul's gate and up read the layer's x [1, 1, 32, dim] itself (mxfp4_hot). The
+    // variants' other buffers are make_views(G) of the scan's. Allocated where a layer has at least one bucket.
     ttnn::Tensor group_x_buf;
     std::vector<ttnn::Tensor> group_x;
+    std::map<int, ttnn::Tensor> group_x_views;
     std::vector<LayerTables> layers;
     // The cores of the 32-row scan's slot-sum adds (S + 1 a layer, in every traced MoE segment): binary_ng puts its
     // kernels and runtime args on every core of its grid, so a traced add's bytes grow with the grid (18.9 KB on the
@@ -534,29 +542,33 @@ struct HotExpertFfn::State {
         return t;
     }
 
-    // The 32-row write: the compact variant where devexp::compact_groups() takes it, else the scan. Only the chosen
-    // variant's tables are written; the other's keep what the device holds, so their stage still compares right.
+    // The 32-row write: the smallest compact bucket >= distinct picked slots where the layer has it, else the scan.
+    // Only the chosen variant's tables are written; the others keep what the device holds, so their stages still
+    // compare right.
     int write_32(int layer, std::span<const HotPick> picks) {
         tables(layer);  // the checks
         LayerTables& t = layers[layer];
-        const bool compact = t.variants > 1 && devexp::compact_groups(devexp::distinct_slots(picks), t.slots, true) > 0;
-        const int writes = compact ? write_compact(t, picks) : write_scan(t, picks);
-        t.variant = compact ? 1 : 0;
+        const int v = (t.variants > 1 && !devexp::testing::force_scan_enabled())
+                          ? devexp::compact_variant(devexp::distinct_slots(picks), t.slots, true)
+                          : 0;
+        const int writes =
+            v > 0 ? write_compact(t.buckets[static_cast<std::size_t>(v - 1)], picks) : write_scan(t, picks);
+        t.variant = v;
         return writes;
     }
 
     // Writes only the tables whose bytes changed; a non-blocking write copies its payload at the call.
-    int write_compact(LayerTables& t, std::span<const HotPick> picks) {
-        const devexp::CompactStage::Changed changed = t.compact.update(picks);
+    int write_compact(BucketTable& b, std::span<const HotPick> picks) {
+        const devexp::CompactStage::Changed changed = b.stage.update(picks);
         auto& queue = device.mesh_command_queue(0);
         int writes = 0;
         if (changed.idx) {
-            ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(t.compact.idx().data()), t.idx);
+            ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(b.stage.idx().data()), b.idx);
             ++writes;
         }
         if (changed.weights) {
             ttnn::copy_to_device(
-                queue, reinterpret_cast<const std::byte*>(t.compact.weight_tiles().data()), t.group_weights);
+                queue, reinterpret_cast<const std::byte*>(b.stage.weight_tiles().data()), b.group_weights);
             ++writes;
         }
         return writes;
@@ -603,9 +615,9 @@ struct HotExpertFfn::State {
         }
     }
 
-    // The 32-row shape, both variants: every op on the same buffers whatever the picks. Variant 0, ARCH § 5.2's scan
-    // mode over all S slots (inactive slots add exactly 0); variant 1, the compact one over its G groups (ARCH § 5.4):
-    // the scan's non-zero terms in the scan's order, so the same bits.
+    // The 32-row shape, all variants: every op on the same buffers whatever the picks. Variant 0, ARCH § 5.2's scan
+    // mode over all S slots (inactive slots add exactly 0); variants 1 .. n, the compact buckets over their G groups
+    // (ARCH § 5.4): the scan's non-zero terms in the scan's order, so the same bits.
     void enqueue_32(const LayerTables& t, const SlotTensors& slots, const ttnn::Tensor& x, ttnn::Tensor& out, int v) {
         if (v < 0 || v >= t.variants) {
             throw std::out_of_range(
@@ -622,16 +634,17 @@ struct HotExpertFfn::State {
             slot_sum(f, t.slots, out);
             return;
         }
-        const FfnViews& f = views.at(devexp::kCompactGroups);
+        const BucketTable& b = t.buckets[static_cast<std::size_t>(v - 1)];
+        const FfnViews& f = views.at(b.groups);
         if (mxfp4_hot(hot)) {
-            ffn(f, slots, t.mask, x, t.group_weights, t.idx);
+            ffn(f, slots, t.mask, x, b.group_weights, b.idx);
         } else {
-            for (const ttnn::Tensor& g : group_x) {
-                ttnn::copy(x, g);
+            for (int g = 0; g < b.groups; ++g) {
+                ttnn::copy(x, group_x[static_cast<std::size_t>(g)]);
             }
-            ffn(f, slots, t.mask, group_x_buf, t.group_weights, t.idx);
+            ffn(f, slots, t.mask, group_x_views.at(b.groups), b.group_weights, b.idx);
         }
-        slot_sum(f, devexp::kCompactGroups, out);
+        slot_sum(f, b.groups, out);
     }
 };
 
@@ -676,9 +689,9 @@ std::uint64_t HotExpertFfn::scan_bytes(const moe::MoeShape& shape, int slots, mo
     if (dim_pages % kBanks != 0) {
         bytes += whole_rows(dim_pages) * kFp32Page;
     }
-    constexpr int G = devexp::kCompactGroups;
-    if (!mxfp4_hot(hot) && devexp::compact_groups(G, slots, dim_pages % kBanks == 0) > 0) {
-        bytes += std::uint64_t{G} * dim_pages * kBf16Page;
+    const int max_g = devexp::max_compact_groups(slots, dim_pages % kBanks == 0);
+    if (!mxfp4_hot(hot) && max_g > 0) {
+        bytes += static_cast<std::uint64_t>(max_g) * dim_pages * kBf16Page;
     }
     return bytes;
 }
@@ -716,21 +729,33 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
             s.y_one = s.zeros(tile_spec(DataType::FLOAT32, {1, 1, kTile, s.dim}));
         }
     }
-    constexpr int G = devexp::kCompactGroups;
     const bool aligned = (s.dim / kTile) % s.banks == 0;
-    const auto has_compact = [&](int count) { return devexp::compact_groups(G, count, aligned) > 0; };
-    if (has_compact(largest)) {
+    const int largest_buckets = devexp::compact_bucket_count(largest, aligned);
+    if (largest_buckets > 0) {
+        const int max_g = devexp::kCompactBuckets[static_cast<std::size_t>(largest_buckets - 1)];
         if (!mxfp4_hot(s.hot)) {
-            s.group_x_buf = s.zeros(tile_spec(DataType::BFLOAT16, {1, G, kTile, s.dim}));
-            for (std::uint32_t g = 0; g < G; ++g) {
+            s.group_x_buf =
+                s.zeros(tile_spec(DataType::BFLOAT16, {1, static_cast<std::uint32_t>(max_g), kTile, s.dim}));
+            for (std::uint32_t g = 0; g < static_cast<std::uint32_t>(max_g); ++g) {
                 s.group_x.push_back(view(
                     s.group_x_buf,
                     tile_spec(DataType::BFLOAT16, {1, 1, kTile, s.dim}),
                     std::uint64_t{g} * (s.dim / kTile)));
             }
         }
-        if (!s.views.contains(G)) {
-            s.views.emplace(G, s.make_views(G));
+        for (int bi = 0; bi < largest_buckets; ++bi) {
+            const int G = devexp::kCompactBuckets[static_cast<std::size_t>(bi)];
+            if (!mxfp4_hot(s.hot)) {
+                s.group_x_views.emplace(
+                    G,
+                    view(
+                        s.group_x_buf,
+                        tile_spec(DataType::BFLOAT16, {1, static_cast<std::uint32_t>(G), kTile, s.dim}),
+                        0));
+            }
+            if (!s.views.contains(G)) {
+                s.views.emplace(G, s.make_views(G));
+            }
         }
     }
     for (const std::uint16_t count : slots) {
@@ -745,12 +770,21 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
                 s.views.emplace(count, s.make_views(count));
             }
         }
-        if (has_compact(count)) {
-            t.variants = 2;
-            t.compact = devexp::CompactStage(count, mxfp4_hot(s.hot));
-            t.idx =
-                ttnn::Tensor::from_vector(t.compact.idx(), row_major_spec(DataType::UINT16, {1, 1, 1, G}), &s.device);
-            t.group_weights = s.zeros(tile_spec(DataType::FLOAT32, {1, G, kTile, 1}));
+        const int n_buckets = devexp::compact_bucket_count(count, aligned);
+        t.variants = 1 + n_buckets;
+        t.buckets.reserve(static_cast<std::size_t>(n_buckets));
+        for (int bi = 0; bi < n_buckets; ++bi) {
+            const int G = devexp::kCompactBuckets[static_cast<std::size_t>(bi)];
+            devexp::CompactStage stage(count, G, mxfp4_hot(s.hot));
+            ttnn::Tensor idx = ttnn::Tensor::from_vector(
+                stage.idx(), row_major_spec(DataType::UINT16, {1, 1, 1, static_cast<std::uint32_t>(G)}), &s.device);
+            ttnn::Tensor group_weights =
+                s.zeros(tile_spec(DataType::FLOAT32, {1, static_cast<std::uint32_t>(G), kTile, 1}));
+            t.buckets.push_back(BucketTable{
+                .groups = G,
+                .idx = std::move(idx),
+                .group_weights = std::move(group_weights),
+                .stage = std::move(stage)});
         }
         s.layers.push_back(std::move(t));
     }
@@ -810,3 +844,15 @@ void HotExpertFfn::run(
 }
 
 }  // namespace ttiom
+
+namespace ttiom::devexp::testing {
+
+namespace {
+thread_local int g_force_scan_depth = 0;
+}  // namespace
+
+ScopedForceScan::ScopedForceScan() { ++g_force_scan_depth; }
+ScopedForceScan::~ScopedForceScan() { --g_force_scan_depth; }
+bool force_scan_enabled() { return g_force_scan_depth > 0; }
+
+}  // namespace ttiom::devexp::testing

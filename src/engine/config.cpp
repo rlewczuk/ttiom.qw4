@@ -93,7 +93,7 @@ const std::vector<KeyDef>& engine_keys() {
          static_cast<std::int64_t>(protocol::default_max_line_bytes),
          4096},  // the doc's bound (docs/ENGINE-JSONL.md § Requests)
         {"device.id", Kind::integer, 0},
-        {"device.trace_region_mib", Kind::integer, 160, 16},
+        {"device.trace_region_mib", Kind::integer, 256, 16},
         // Both a multiple of the Model's chunk granule (Config::finish).
         {"prefill.chunk_tokens", Kind::integer, 2048, 32, 131072},
         {"prefill.shared_chunk_tokens", Kind::integer, 2048, 32, 131072},

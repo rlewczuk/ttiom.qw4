@@ -13,9 +13,9 @@ namespace ttiom::dense {
 
 struct DeviceConfig {
     int device_id = 0;
-    // device.trace_region_mib: the smallest 16 MiB multiple >= 1.5 x the model's 121 captures (~98.8 MiB; 86.4 MiB
-    // with MoeStep at every expert Hot, RUNTIME/MOE-TRACE-SIZE).
-    std::size_t trace_region_bytes = std::size_t{160} << 20;
+    // device.trace_region_mib: the smallest 16 MiB multiple >= 1.5 x the model's 281 captures (~167.1 MiB with
+    // MOE-WIDE-COMPACT's five compact buckets {8, 16, 32, 64, 128}).
+    std::size_t trace_region_bytes = std::size_t{256} << 20;
     int command_queues = 2;  // CQ0 compute, CQ1 Promotions
     std::size_t l1_small_bytes = 0;
     std::vector<int> metal_thread_cpus;  // threads.aux_cpus, "18-31"

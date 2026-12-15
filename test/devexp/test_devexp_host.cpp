@@ -425,122 +425,217 @@ TEST_SUITE("host") {
         CHECK(std::equal(bytes.begin(), bytes.end(), stage.weight_tiles().begin()));
     }
 
-    TEST_CASE("compact groups: G = 8 for 1 to 8 distinct slots where the layer has the variant, else the scan") {
+    TEST_CASE("compact groups: smallest bucket >= distinct where the layer has it, else the scan") {
+        using ttiom::devexp::compact_bucket_count;
         using ttiom::devexp::compact_groups;
-        using ttiom::devexp::kCompactGroups;
-        CHECK(kCompactGroups == 8);
-        for (int distinct = 1; distinct <= 8; ++distinct) {
-            CHECK(compact_groups(distinct, 256, true) == 8);
-            CHECK(compact_groups(distinct, 9, true) == 8);
+        using ttiom::devexp::compact_variant;
+        using ttiom::devexp::kCompactBuckets;
+        using ttiom::devexp::kMaxCompactGroups;
+        using ttiom::devexp::max_compact_groups;
+        CHECK(kCompactBuckets == std::array<int, 5>{8, 16, 32, 64, 128});
+        CHECK(kMaxCompactGroups == 128);
+
+        // Bucket count and largest bucket by layer slot count.
+        CHECK(compact_bucket_count(0, true) == 0);
+        CHECK(compact_bucket_count(8, true) == 0);
+        CHECK(compact_bucket_count(9, true) == 1);
+        CHECK(compact_bucket_count(16, true) == 1);
+        CHECK(compact_bucket_count(17, true) == 2);
+        CHECK(compact_bucket_count(32, true) == 2);
+        CHECK(compact_bucket_count(33, true) == 3);
+        CHECK(compact_bucket_count(64, true) == 3);
+        CHECK(compact_bucket_count(65, true) == 4);
+        CHECK(compact_bucket_count(128, true) == 4);
+        CHECK(compact_bucket_count(129, true) == 5);
+        CHECK(compact_bucket_count(256, true) == 5);
+        CHECK(compact_bucket_count(256, false) == 0);
+
+        CHECK(max_compact_groups(8, true) == 0);
+        CHECK(max_compact_groups(9, true) == 8);
+        CHECK(max_compact_groups(17, true) == 16);
+        CHECK(max_compact_groups(33, true) == 32);
+        CHECK(max_compact_groups(65, true) == 64);
+        CHECK(max_compact_groups(129, true) == 128);
+        CHECK(max_compact_groups(256, true) == 128);
+        CHECK(max_compact_groups(256, false) == 0);
+
+        // Smallest bucket >= distinct for 1 .. 128 on a 256-slot layer.
+        int prev = 0;
+        for (std::size_t i = 0; i < kCompactBuckets.size(); ++i) {
+            const int G = kCompactBuckets[i];
+            for (int distinct = prev + 1; distinct <= G; ++distinct) {
+                CAPTURE(G);
+                CAPTURE(distinct);
+                CHECK(compact_groups(distinct, 256, true) == G);
+                CHECK(compact_variant(distinct, 256, true) == static_cast<int>(i) + 1);
+                CHECK(compact_groups(distinct, G + 1, true) == G);
+                CHECK(compact_variant(distinct, G + 1, true) == static_cast<int>(i) + 1);
+                // slots <= G: this bucket does not exist for the layer, and no larger bucket fits either.
+                CHECK(compact_groups(distinct, G, true) == 0);
+                CHECK(compact_variant(distinct, G, true) == 0);
+                CHECK(compact_groups(distinct, 256, false) == 0);
+                CHECK(compact_variant(distinct, 256, false) == 0);
+            }
+            prev = G;
         }
         CHECK(compact_groups(0, 256, true) == 0);  // no Hot pick: no picked slot to pad with
-        CHECK(compact_groups(9, 256, true) == 0);  // more than G distinct slots
-        CHECK(compact_groups(32, 256, true) == 0);
-        CHECK(compact_groups(4, 8, true) == 0);  // G slots or fewer: no variant
+        CHECK(compact_variant(0, 256, true) == 0);
+        CHECK(compact_groups(129, 256, true) == 0);  // more than kMaxCompactGroups distinct slots
+        CHECK(compact_variant(129, 256, true) == 0);
+        CHECK(compact_groups(256, 256, true) == 0);
         CHECK(compact_groups(4, 0, true) == 0);
-        CHECK(compact_groups(4, 256, false) == 0);  // dim / 32 pages not whole bank rows: no x and y views per group
+
+        // distinct_slots: exact up to kMaxCompactGroups, capped at kMaxCompactGroups + 1.
         CHECK(ttiom::devexp::distinct_slots({}) == 0);
         CHECK(
             ttiom::devexp::distinct_slots(
                 std::vector<ttiom::HotPick>{{0, 1, 5, 1.0F}, {3, 1, 5, 1.0F}, {3, 2, 2, 1.0F}}) == 2);
-        // Counted up to kCompactGroups + 1 only: the choice needs no more, and route's host path stays short.
-        std::vector<ttiom::HotPick> twelve;
-        for (int s = 0; s < 12; ++s) {
-            twelve.push_back({0, static_cast<std::int16_t>(s), static_cast<std::int16_t>(11 - s), 1.0F});
+        std::vector<ttiom::HotPick> many;
+        for (int s = 0; s < 200; ++s) {
+            many.push_back({s % 32, static_cast<std::int16_t>(s), static_cast<std::int16_t>(199 - s), 1.0F});
+            many.push_back({(s + 1) % 32, static_cast<std::int16_t>(s), static_cast<std::int16_t>(199 - s), 0.5F});
         }
-        CHECK(ttiom::devexp::distinct_slots(twelve) == ttiom::devexp::kCompactGroups + 1);
-        twelve.resize(8);
-        CHECK(ttiom::devexp::distinct_slots(twelve) == 8);
+        CHECK(ttiom::devexp::distinct_slots(many) == kMaxCompactGroups + 1);
+        for (const int n : {1, 8, 9, 16, 32, 64, 128, 129}) {
+            std::vector<ttiom::HotPick> exact;
+            for (int s = 0; s < n; ++s) {
+                exact.push_back({s % 32, 1, static_cast<std::int16_t>(s * 2), 1.0F});
+                exact.push_back({(s + 1) % 32, 1, static_cast<std::int16_t>(s * 2), 0.5F});
+            }
+            CHECK(ttiom::devexp::distinct_slots(exact) == std::min(n, kMaxCompactGroups + 1));
+        }
+        // Fallback path for slots >= 512.
+        std::vector<ttiom::HotPick> high_slots;
+        for (int s = 0; s < 140; ++s) {
+            high_slots.push_back({s % 32, 1, static_cast<std::int16_t>(600 + s), 1.0F});
+        }
+        CHECK(ttiom::devexp::distinct_slots(high_slots) == kMaxCompactGroups + 1);
+        high_slots.resize(20);
+        high_slots.push_back({0, 1, 605, 0.5F});  // duplicate
+        CHECK(ttiom::devexp::distinct_slots(high_slots) == 20);
     }
 
     TEST_CASE("compact stage: idx are the picked slots ascending, padded with the last; weights per (group, row)") {
         using ttiom::HotPick;
         using ttiom::devexp::CompactStage;
-        CompactStage stage(16);
-        CHECK(stage.idx() == std::vector<std::uint16_t>(8, 0));  // as allocated
-        REQUIRE(stage.weight_tiles().size() == std::size_t{8} * 32 * 32);
-        const std::vector<HotPick> picks{{0, 40, 11, 0.25F}, {5, 7, 3, 0.5F}, {0, 7, 3, 1.5F}, {17, 9, 6, 2.0F}};
-        CHECK(stage.update(picks) == CompactStage::Changed{.idx = true, .weights = true});
-        CHECK(stage.idx() == std::vector<std::uint16_t>{3, 6, 11, 11, 11, 11, 11, 11});
-        const auto at = [&](std::size_t g, std::size_t r) {
-            return stage.weight_tiles()[(g * 32 * 32) + (r < 16 ? r * 16 : 512 + ((r - 16) * 16))];
-        };
-        CHECK(at(0, 5) == 0.5F);
-        CHECK(at(0, 0) == 1.5F);
-        CHECK(at(1, 17) == 2.0F);
-        CHECK(at(2, 0) == 0.25F);
-        CHECK(
-            std::count(stage.weight_tiles().begin(), stage.weight_tiles().end(), 0.0F) ==
-            static_cast<std::ptrdiff_t>(stage.weight_tiles().size()) - 4);
-        CHECK(stage.update(picks) == CompactStage::Changed{.idx = false, .weights = false});
-        // The same slots, another row: the weights only.
-        const std::vector<HotPick> moved{{1, 40, 11, 0.25F}, {5, 7, 3, 0.5F}, {0, 7, 3, 1.5F}, {17, 9, 6, 2.0F}};
-        CHECK(stage.update(moved) == CompactStage::Changed{.idx = false, .weights = true});
-        CHECK(at(2, 0) == 0.0F);
-        CHECK(at(2, 1) == 0.25F);
-        // Exactly 8 slots: no padding.
-        std::vector<HotPick> eight;
-        for (int s = 0; s < 8; ++s) {
-            eight.push_back({0, 1, static_cast<std::int16_t>(15 - s), 1.0F});
+        for (const int G : ttiom::devexp::kCompactBuckets) {
+            CAPTURE(G);
+            const int slots = G + 8;
+            CompactStage stage(slots, G);
+            CHECK(stage.groups() == G);
+            CHECK(stage.idx() == std::vector<std::uint16_t>(static_cast<std::size_t>(G), 0));  // as allocated
+            REQUIRE(stage.weight_tiles().size() == static_cast<std::size_t>(G) * 32 * 32);
+            const std::vector<HotPick> picks{{0, 40, 11, 0.25F}, {5, 7, 3, 0.5F}, {0, 7, 3, 1.5F}, {17, 9, 6, 2.0F}};
+            CHECK(stage.update(picks) == CompactStage::Changed{.idx = true, .weights = true});
+            std::vector<std::uint16_t> want_idx(static_cast<std::size_t>(G), 11);
+            want_idx[0] = 3;
+            want_idx[1] = 6;
+            want_idx[2] = 11;
+            CHECK(stage.idx() == want_idx);
+            const auto at = [&](std::size_t g, std::size_t r) {
+                return stage.weight_tiles()[(g * 32 * 32) + (r < 16 ? r * 16 : 512 + ((r - 16) * 16))];
+            };
+            CHECK(at(0, 5) == 0.5F);
+            CHECK(at(0, 0) == 1.5F);
+            CHECK(at(1, 17) == 2.0F);
+            CHECK(at(2, 0) == 0.25F);
+            CHECK(
+                std::count(stage.weight_tiles().begin(), stage.weight_tiles().end(), 0.0F) ==
+                static_cast<std::ptrdiff_t>(stage.weight_tiles().size()) - 4);
+            CHECK(stage.update(picks) == CompactStage::Changed{.idx = false, .weights = false});
+            // The same slots, another row: the weights only.
+            const std::vector<HotPick> moved{{1, 40, 11, 0.25F}, {5, 7, 3, 0.5F}, {0, 7, 3, 1.5F}, {17, 9, 6, 2.0F}};
+            CHECK(stage.update(moved) == CompactStage::Changed{.idx = false, .weights = true});
+            CHECK(at(2, 0) == 0.0F);
+            CHECK(at(2, 1) == 0.25F);
+            // Exactly G slots: no padding.
+            std::vector<HotPick> full;
+            std::vector<std::uint16_t> full_idx;
+            for (int s = 0; s < G; ++s) {
+                full.push_back({s % 32, 1, static_cast<std::int16_t>(slots - 1 - s), 1.0F});
+                full_idx.push_back(static_cast<std::uint16_t>(slots - G + s));
+            }
+            CHECK(stage.update(full).idx);
+            CHECK(stage.idx() == full_idx);
         }
-        CHECK(stage.update(eight).idx);
-        CHECK(stage.idx() == std::vector<std::uint16_t>{8, 9, 10, 11, 12, 13, 14, 15});
     }
 
     TEST_CASE("compact stage with the padding index: padding groups and the allocation take 0xFFFF") {
         using ttiom::HotPick;
         using ttiom::devexp::CompactStage;
         constexpr std::uint16_t kPad = ttiom::devexp::kCompactPad;
-        CompactStage stage(16, true);
-        CHECK(stage.idx() == std::vector<std::uint16_t>(8, kPad));  // as allocated: no W read before any pick
-        const std::vector<HotPick> picks{{0, 40, 11, 0.25F}, {5, 7, 3, 0.5F}, {17, 9, 6, 2.0F}};
-        CHECK(stage.update(picks) == CompactStage::Changed{.idx = true, .weights = true});
-        CHECK(stage.idx() == std::vector<std::uint16_t>{3, 6, 11, kPad, kPad, kPad, kPad, kPad});
-        std::vector<HotPick> eight;
-        for (int s = 0; s < 8; ++s) {
-            eight.push_back({0, 1, static_cast<std::int16_t>(s), 1.0F});
+        for (const int G : ttiom::devexp::kCompactBuckets) {
+            CAPTURE(G);
+            const int slots = G + 8;
+            CompactStage stage(slots, G, true);
+            CHECK(stage.idx() == std::vector<std::uint16_t>(static_cast<std::size_t>(G), kPad));
+            const std::vector<HotPick> picks{{0, 40, 11, 0.25F}, {5, 7, 3, 0.5F}, {17, 9, 6, 2.0F}};
+            CHECK(stage.update(picks) == CompactStage::Changed{.idx = true, .weights = true});
+            std::vector<std::uint16_t> want_idx(static_cast<std::size_t>(G), kPad);
+            want_idx[0] = 3;
+            want_idx[1] = 6;
+            want_idx[2] = 11;
+            CHECK(stage.idx() == want_idx);
+            std::vector<HotPick> full;
+            std::vector<std::uint16_t> full_idx;
+            for (int s = 0; s < G; ++s) {
+                full.push_back({s % 32, 1, static_cast<std::int16_t>(s), 1.0F});
+                full_idx.push_back(static_cast<std::uint16_t>(s));
+            }
+            CHECK(stage.update(full).idx);
+            CHECK(stage.idx() == full_idx);
         }
-        CHECK(stage.update(eight).idx);
-        CHECK(stage.idx() == std::vector<std::uint16_t>{0, 1, 2, 3, 4, 5, 6, 7});
     }
 
-    TEST_CASE("compact stage refuses 0 or more than 8 distinct slots and bad picks, before any change") {
+    TEST_CASE("compact stage refuses 0 or more than G distinct slots and bad picks, before any change") {
         using ttiom::HotPick;
         using ttiom::devexp::CompactStage;
-        CompactStage stage(16);
-        const std::vector<HotPick> one{{2, 1, 4, 1.0F}};
-        stage.update(one);
-        std::vector<HotPick> nine;
-        for (int s = 0; s < 9; ++s) {
-            nine.push_back({s, 1, static_cast<std::int16_t>(s), 1.0F});
+        CHECK_THROWS_AS(CompactStage(16, 0), std::invalid_argument);
+        for (const int G : ttiom::devexp::kCompactBuckets) {
+            CAPTURE(G);
+            const int slots = G + 8;
+            CompactStage stage(slots, G);
+            const std::vector<HotPick> one{{2, 1, 4, 1.0F}};
+            stage.update(one);
+            std::vector<HotPick> too_many;
+            for (int s = 0; s < G + 1; ++s) {
+                too_many.push_back({s % 32, 1, static_cast<std::int16_t>(s), 1.0F});
+            }
+            CHECK_THROWS_AS(stage.update(too_many), std::invalid_argument);
+            CHECK_THROWS_AS(stage.update({}), std::invalid_argument);
+            CHECK_THROWS_AS(
+                stage.update(std::vector<HotPick>{{0, 1, static_cast<std::int16_t>(slots), 1.0F}}),
+                std::invalid_argument);
+            CHECK_THROWS_AS(stage.update(std::vector<HotPick>{{32, 1, 1, 1.0F}}), std::invalid_argument);
+            CHECK(stage.idx() == std::vector<std::uint16_t>(static_cast<std::size_t>(G), 4));
+            CHECK(stage.update(one) == CompactStage::Changed{.idx = false, .weights = false});
         }
-        CHECK_THROWS_AS(stage.update(nine), std::invalid_argument);
-        CHECK_THROWS_AS(stage.update({}), std::invalid_argument);
-        CHECK_THROWS_AS(stage.update(std::vector<HotPick>{{0, 1, 16, 1.0F}}), std::invalid_argument);
-        CHECK_THROWS_AS(stage.update(std::vector<HotPick>{{32, 1, 1, 1.0F}}), std::invalid_argument);
-        CHECK(stage.idx() == std::vector<std::uint16_t>(8, 4));
-        CHECK(stage.update(one) == CompactStage::Changed{.idx = false, .weights = false});
     }
 
-    TEST_CASE("compact stage: the weight tiles are the bytes TTNN's [1, 8, 32, 1] fp32 TILE tensor holds") {
+    TEST_CASE("compact stage: the weight tiles are the bytes TTNN's [1, G, 32, 1] fp32 TILE tensor holds") {
         using ttiom::HotPick;
         namespace mt = tt::tt_metal;
-        std::vector<HotPick> picks;
-        std::vector<float> want(std::size_t{8} * 32, 0.0F);  // [group, row]
-        for (int r = 0; r < 32; ++r) {
-            const int g = r % 5;
-            picks.push_back({r, 1, static_cast<std::int16_t>(2 * g + 1), 0.5F + static_cast<float>(r)});
-            want[(static_cast<std::size_t>(g) * 32) + r] = 0.5F + static_cast<float>(r);
+        for (const int G : ttiom::devexp::kCompactBuckets) {
+            CAPTURE(G);
+            const int used_count = std::max(1, G - 3);
+            std::vector<HotPick> picks;
+            std::vector<float> want(static_cast<std::size_t>(G) * 32, 0.0F);  // [group, row]
+            for (int g = 0; g < used_count; ++g) {
+                const int r = g % 32;
+                const float w = 0.5F + static_cast<float>(g);
+                picks.push_back({r, 1, static_cast<std::int16_t>(2 * g + 1), w});
+                want[(static_cast<std::size_t>(g) * 32) + static_cast<std::size_t>(r)] = w;
+            }
+            ttiom::devexp::CompactStage stage(2 * used_count + 4, G);
+            stage.update(picks);
+            const mt::TensorSpec spec(
+                ttnn::Shape({1, static_cast<std::uint32_t>(G), 32, 1}),
+                mt::TensorLayout(ttnn::DataType::FLOAT32, mt::PageConfig(ttnn::Layout::TILE), mt::MemoryConfig{}));
+            const ttnn::Tensor host = ttnn::Tensor::from_vector(want, spec);
+            const auto bytes = mt::host_buffer::get_as<float>(host);
+            REQUIRE(bytes.size() == stage.weight_tiles().size());
+            CHECK(std::equal(bytes.begin(), bytes.end(), stage.weight_tiles().begin()));
         }
-        ttiom::devexp::CompactStage stage(12);
-        stage.update(picks);
-        const mt::TensorSpec spec(
-            ttnn::Shape({1, 8, 32, 1}),
-            mt::TensorLayout(ttnn::DataType::FLOAT32, mt::PageConfig(ttnn::Layout::TILE), mt::MemoryConfig{}));
-        const ttnn::Tensor host = ttnn::Tensor::from_vector(want, spec);
-        const auto bytes = mt::host_buffer::get_as<float>(host);
-        REQUIRE(bytes.size() == stage.weight_tiles().size());
-        CHECK(std::equal(bytes.begin(), bytes.end(), stage.weight_tiles().begin()));
     }
 
     TEST_CASE("picks outside the contract are refused") {

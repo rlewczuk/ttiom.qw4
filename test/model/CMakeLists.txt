@@ -586,6 +586,12 @@ ttiom_add_test(NAME qwen4_layers_fast_fp32_none COMMAND test_qwen4_layers --test
 ttiom_add_test(NAME qwen4_layers_full COMMAND test_qwen4_layers --test-suite=full
                LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 set_property(TEST qwen4_layers_full APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_TRACE_ALLOC_TRACKING=set:1)
+# MOE-WIDE-COMPACT: 1x4 Score Window and 4x4 multi-Session step on real Qwen4 weights (MXFP4 MoeStep, all 10,240
+# experts Hot, 281 captures in 256 MiB trace region): every layer picks a compact bucket (> 1 where distinct > 8) and
+# logits are bitwise equal to the same step forced onto the scan. Run alone:
+#   scripts/device-run --device --ram --wait 1800 --timeout 1800 -- ctest --test-dir build -R '^qwen4_moe_wide_compact$'
+ttiom_add_test(NAME qwen4_moe_wide_compact COMMAND test_qwen4_layers --test-suite=wide_compact
+               LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL)
 
 # RUNTIME/ENGINE (test_engine.cpp): the engine on $TTIOM_MODEL. Their fast default coverage: fake.model
 # qwen4's engine cases (test/engine) and qwen4_trace's fast part.

@@ -111,20 +111,65 @@ ScanStage::Changed ScanStage::update(std::span<const HotPick> picks) {
     return c;
 }
 
+int compact_bucket_count(int slots, bool dim_pages_aligned) {
+    if (!dim_pages_aligned) {
+        return 0;
+    }
+    int count = 0;
+    for (const int g : kCompactBuckets) {
+        if (slots > g) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+int max_compact_groups(int slots, bool dim_pages_aligned) {
+    const int count = compact_bucket_count(slots, dim_pages_aligned);
+    return count > 0 ? kCompactBuckets[static_cast<std::size_t>(count - 1)] : 0;
+}
+
+int compact_variant(int distinct, int slots, bool dim_pages_aligned) {
+    if (!dim_pages_aligned || distinct < 1) {
+        return 0;
+    }
+    for (std::size_t i = 0; i < kCompactBuckets.size(); ++i) {
+        const int g = kCompactBuckets[i];
+        if (slots <= g) {
+            return 0;
+        }
+        if (distinct <= g) {
+            return static_cast<int>(i) + 1;
+        }
+    }
+    return 0;
+}
+
 int compact_groups(int distinct, int slots, bool dim_pages_aligned) {
-    return dim_pages_aligned && slots > kCompactGroups && distinct >= 1 && distinct <= kCompactGroups ? kCompactGroups
-                                                                                                      : 0;
+    const int v = compact_variant(distinct, slots, dim_pages_aligned);
+    return v > 0 ? kCompactBuckets[static_cast<std::size_t>(v - 1)] : 0;
 }
 
 int distinct_slots(std::span<const HotPick> picks) {
-    // No allocation and an early exit: it runs in route's host phase for every layer of every 32-row step, where
-    // 32 Sessions' 256 picks through a std::set cost ~12 us a layer.
-    std::array<std::int16_t, kCompactGroups + 1> seen{};
+    // O(picks), zero allocation, early exit at kMaxCompactGroups + 1: runs in route's host phase for every layer of
+    // every 32-row step, where 32 Sessions' 256 picks through a std::set cost ~12 us a layer.
+    std::array<std::uint64_t, 8> bits{};
+    std::array<std::int16_t, kMaxCompactGroups + 1> extra{};
     int n = 0;
+    int extra_n = 0;
     for (const HotPick& p : picks) {
-        if (std::find(seen.begin(), seen.begin() + n, p.slot) == seen.begin() + n) {
-            seen[static_cast<std::size_t>(n++)] = p.slot;
-            if (n > kCompactGroups) {
+        const auto u = static_cast<unsigned>(static_cast<int>(p.slot));
+        if (u < 512U) {
+            const std::uint64_t bit = std::uint64_t{1} << (u & 63U);
+            if ((bits[u >> 6] & bit) == 0) {
+                bits[u >> 6] |= bit;
+                if (++n > kMaxCompactGroups) {
+                    return n;
+                }
+            }
+        } else if (std::find(extra.begin(), extra.begin() + extra_n, p.slot) == extra.begin() + extra_n) {
+            extra[static_cast<std::size_t>(extra_n++)] = p.slot;
+            if (++n > kMaxCompactGroups) {
                 return n;
             }
         }
@@ -132,37 +177,63 @@ int distinct_slots(std::span<const HotPick> picks) {
     return n;
 }
 
-CompactStage::CompactStage(int slots, bool pad_index) :
+CompactStage::CompactStage(int slots, int groups, bool pad_index) :
     slots_(slots),
+    groups_(groups),
     pad_index_(pad_index),
-    idx_(kCompactGroups, pad_index ? kCompactPad : 0),
-    tiles_(std::size_t{kCompactGroups} * kTileElems, 0.0F) {}
+    idx_(groups > 0 ? static_cast<std::size_t>(groups) : 0, pad_index ? kCompactPad : 0),
+    tiles_(groups > 0 ? static_cast<std::size_t>(groups) * kTileElems : 0, 0.0F),
+    next_idx_(idx_.size(), 0),
+    next_tiles_(tiles_.size(), 0.0F) {
+    if (groups < 1) {
+        throw std::invalid_argument("HotExpertFfn: CompactStage groups must be at least 1");
+    }
+    used_.reserve(static_cast<std::size_t>(groups) + 1);
+}
 
 CompactStage::Changed CompactStage::update(std::span<const HotPick> picks) {
     check_picks(slots_, kScanRows, picks);
-    std::vector<std::uint16_t> used;
+    used_.clear();
+    std::array<std::uint64_t, 8> seen_bits{};
     for (const HotPick& p : picks) {
-        used.push_back(static_cast<std::uint16_t>(p.slot));
+        const auto s = static_cast<std::uint16_t>(p.slot);
+        bool fresh = false;
+        if (s < 512U) {
+            const std::uint64_t bit = std::uint64_t{1} << (s & 63U);
+            if ((seen_bits[s >> 6] & bit) == 0) {
+                seen_bits[s >> 6] |= bit;
+                fresh = true;
+            }
+        } else if (std::find(used_.begin(), used_.end(), s) == used_.end()) {
+            fresh = true;
+        }
+        if (fresh) {
+            if (used_.size() == static_cast<std::size_t>(groups_)) {
+                throw std::invalid_argument(
+                    "HotExpertFfn: the compact tables take 1 to " + std::to_string(groups_) +
+                    " picked slots, not more");
+            }
+            used_.push_back(s);
+        }
     }
-    std::sort(used.begin(), used.end());
-    used.erase(std::unique(used.begin(), used.end()), used.end());
-    if (used.empty() || used.size() > std::size_t{kCompactGroups}) {
+    if (used_.empty()) {
         throw std::invalid_argument(
-            "HotExpertFfn: the compact tables take 1 to " + std::to_string(kCompactGroups) + " picked slots, not " +
-            std::to_string(used.size()));
+            "HotExpertFfn: the compact tables take 1 to " + std::to_string(groups_) + " picked slots, not 0");
     }
-    std::vector<std::uint16_t> idx(kCompactGroups, pad_index_ ? kCompactPad : used.back());
-    std::copy(used.begin(), used.end(), idx.begin());
-    std::vector<float> tiles(tiles_.size(), 0.0F);
+    std::sort(used_.begin(), used_.end());
+    std::fill(next_idx_.begin(), next_idx_.end(), pad_index_ ? kCompactPad : used_.back());
+    std::copy(used_.begin(), used_.end(), next_idx_.begin());
+    std::fill(next_tiles_.begin(), next_tiles_.end(), 0.0F);
     for (const HotPick& p : picks) {
-        const auto g = static_cast<std::size_t>(std::lower_bound(used.begin(), used.end(), p.slot) - used.begin());
+        const auto g = static_cast<std::size_t>(
+            std::lower_bound(used_.begin(), used_.end(), static_cast<std::uint16_t>(p.slot)) - used_.begin());
         const auto r = static_cast<std::size_t>(p.row);
         // Rows 0-15 in face 0, 16-31 in face 2 (below it), 16 entries per face row.
-        tiles[(g * kTileElems) + (r < 16 ? 0 : 512) + ((r % 16) * 16)] = p.weight;
+        next_tiles_[(g * kTileElems) + (r < 16 ? 0 : 512) + ((r % 16) * 16)] = p.weight;
     }
-    const Changed c{.idx = idx != idx_, .weights = !same_bits(tiles, tiles_)};
-    idx_ = std::move(idx);
-    tiles_ = std::move(tiles);
+    const Changed c{.idx = next_idx_ != idx_, .weights = !same_bits(next_tiles_, tiles_)};
+    idx_.swap(next_idx_);
+    tiles_.swap(next_tiles_);
     return c;
 }
 

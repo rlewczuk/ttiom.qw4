@@ -9,6 +9,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cstddef>
@@ -16,6 +17,7 @@
 #include <future>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <span>
@@ -36,6 +38,7 @@
 #include "coded.hpp"
 #include "device_fixture.hpp"
 #include "devexp/tables.hpp"
+#include "devexp/testing.hpp"
 #include "devexp_test.hpp"
 #include "emulation.hpp"
 #include "ttiom/dense/step.hpp"
@@ -592,6 +595,9 @@ std::uint64_t scan_taken(
     }
     std::size_t tables = 0;
     {
+        const std::size_t banks = d.allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        const bool aligned = (static_cast<std::size_t>(shape.dim) / 32) % banks == 0;
+        const int n_buckets = ttiom::devexp::compact_bucket_count(static_cast<int>(slots), aligned);
         std::vector<ttnn::Tensor> held;
         const auto [b, a] = test::dense::allocation_around(
             d,
@@ -612,6 +618,26 @@ std::uint64_t scan_taken(
                             tt::tt_metal::PageConfig(ttnn::Layout::TILE),
                             tt::tt_metal::MemoryConfig{})),
                     &d));
+                for (int bi = 0; bi < n_buckets; ++bi) {
+                    const auto g =
+                        static_cast<std::uint32_t>(ttiom::devexp::kCompactBuckets[static_cast<std::size_t>(bi)]);
+                    held.push_back(ttnn::create_device_tensor(
+                        tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1, 1, 1, g}),
+                            tt::tt_metal::TensorLayout(
+                                ttnn::DataType::UINT16,
+                                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                                tt::tt_metal::MemoryConfig{})),
+                        &d));
+                    held.push_back(ttnn::create_device_tensor(
+                        tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1, g, 32, 1}),
+                            tt::tt_metal::TensorLayout(
+                                ttnn::DataType::FLOAT32,
+                                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                                tt::tt_metal::MemoryConfig{})),
+                        &d));
+                }
             },
             "the tables");
         tables = a.dram - b.dram;
@@ -847,8 +873,11 @@ TEST_SUITE("device") {
         double bytes[2] = {}, us[2] = {};
         for (const int layer : {0, 1}) {
             const Layer& l = layers[static_cast<std::size_t>(layer)];
-            // 2 rows of 8 picks: 9 distinct slots, so the scan (variant 0, the one captured below) compiles first.
-            ffn->run(layer, l.slots, x, picks_for(l, 2, kQwenLike.k, 0), out);
+            // Warm up the scan (variant 0, the one captured below).
+            {
+                ttiom::devexp::testing::ScopedForceScan force;
+                ffn->run(layer, l.slots, x, picks_for(l, 2, kQwenLike.k, 0), out);
+            }
             const std::size_t before = d.get_trace_buffers_size();
             const auto trace = ttnn::operations::trace::begin_trace_capture(&d, ttnn::QueueId(0));
             ffn->enqueue(layer, l.slots, x, out);
@@ -1247,21 +1276,189 @@ std::vector<HotPick> row_picks(int row, std::initializer_list<int> slots, float 
     return picks;
 }
 
+const Base& compact_bfp8_base(int matrix) {
+    static const std::vector<Base> bases = [] {
+        std::vector<Base> out;
+        for (int m = 0; m < 3; ++m) {
+            const int rows = m == 2 ? kCompactShape.dim : kCompactShape.inter;
+            const int cols = m == 2 ? kCompactShape.inter : kCompactShape.dim;
+            std::vector<std::byte> pages = make_bfp8_pages(rows, cols, 0xC8F00ULL + static_cast<std::uint64_t>(m));
+            Matrix w = decode_bfp8_pages(pages, rows, cols);
+            out.push_back(Base{std::move(pages), std::move(w), rows / 32});
+        }
+        return out;
+    }();
+    return bases[static_cast<std::size_t>(matrix)];
+}
+
+constexpr int kWideSlots = 132;
+
+struct WideCompactFixture {
+    std::unique_ptr<HotExpertFfn> ffn;
+    Layer layer, none;
+    std::vector<float> x;
+};
+
+WideCompactFixture& wide_compact(bool mxfp4) {
+    static std::unique_ptr<WideCompactFixture> f_mx, f_b8;
+    auto& slot = mxfp4 ? f_mx : f_b8;
+    if (!slot) {
+        slot = std::make_unique<WideCompactFixture>();
+        slot->ffn = std::make_unique<HotExpertFfn>(
+            device(), kCompactShape, mxfp4 ? &ttiom::ops::mxfp4_matmul : &ttiom::ops::bfp8_slot_matmul, 32);
+        slot->layer = make_layer(kWideSlots, mxfp4 ? 17 : 23, {}, mxfp4 ? compact_base : compact_bfp8_base);
+        slot->ffn->allocate_scan(std::vector<std::uint16_t>{kWideSlots, 0});
+        std::mt19937 rng(mxfp4 ? 19U : 29U);
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        slot->x.resize(std::size_t{32} * kCompactShape.dim);
+        for (float& v : slot->x) {
+            v = round_bf16(normal(rng));
+        }
+        test::dense::before_device_close([&slot] { slot.reset(); });
+    }
+    return *slot;
+}
+
+// Seeded 32-row picks using exactly `distinct` distinct slots out of `layer`, with multiple rows sharing slots and
+// routing-weight ties included.
+std::vector<HotPick> seeded_distinct_picks(const Layer& layer, int distinct, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::vector<int> pool(static_cast<std::size_t>(layer.slots.count));
+    std::iota(pool.begin(), pool.end(), 0);
+    std::shuffle(pool.begin(), pool.end(), rng);
+    pool.resize(static_cast<std::size_t>(distinct));
+    std::vector<HotPick> picks;
+    // Track per-row used slots to avoid duplicates within a row.
+    std::array<std::vector<int>, 32> per_row;
+    const auto add = [&](int row, int s, float w) {
+        auto& used = per_row[static_cast<std::size_t>(row)];
+        if (std::find(used.begin(), used.end(), s) != used.end()) {
+            return;
+        }
+        used.push_back(s);
+        picks.push_back({row, layer.ids[static_cast<std::size_t>(s)], static_cast<std::int16_t>(s), w});
+    };
+    // Assign every slot in pool to at least one row, and share slots across rows with ties.
+    for (int i = 0; i < distinct; ++i) {
+        const int r = i % 32;
+        const float w = (i % 4 == 0) ? 0.25F : (0.1F + 0.01F * static_cast<float>(i % 7));
+        add(r, pool[static_cast<std::size_t>(i)], w);
+        // Share this slot with another row (with an equal weight tie on every 3rd slot).
+        const int r2 = (r + 5) % 32;
+        const float w2 = (i % 3 == 0) ? w : (0.15F + 0.02F * static_cast<float>(i % 5));
+        add(r2, pool[static_cast<std::size_t>(i)], w2);
+    }
+    return picks;
+}
+
 }  // namespace
 
-// The compact variant against the scan, bitwise, on the small fixture: ~1 s in all.
+// The compact variants against the scan, bitwise, on the small fixture.
 TEST_SUITE("device") {
-    TEST_CASE("scan_bytes equals what allocate_scan takes where a layer has the compact variant, both Hot kernels") {
-        // 12 slots at kCompactShape: the variant's 8 copies of x (8 dim / 32 pages each) only under bfp8_slot_matmul;
-        // mxfp4_matmul's gate and up read the layer's x. scan_taken leaves out only the scan's tables, so it also
-        // counts the variant's own (idx and weights, from the reserve, not in scan_bytes) under both kernels alike:
-        // the two kernels' takes differ by the copies, as their scan_bytes do.
-        constexpr std::uint64_t kCopies =
-            std::uint64_t{ttiom::devexp::kCompactGroups} * (kCompactShape.dim / 32) * 2048;
-        const std::uint64_t mx = HotExpertFfn::scan_bytes(kCompactShape, 12, &ttiom::ops::mxfp4_matmul);
-        const std::uint64_t b8 = HotExpertFfn::scan_bytes(kCompactShape, 12, &ttiom::ops::bfp8_slot_matmul);
-        CHECK(b8 == mx + kCopies);
-        CHECK(scan_taken(kCompactShape, 12, &ttiom::ops::bfp8_slot_matmul) - scan_taken(kCompactShape, 12) == b8 - mx);
+    TEST_CASE("scan_bytes equals what allocate_scan takes for every bucket set, both Hot kernels") {
+        // 0..5 buckets at kCompactShape: 8 (0 buckets), 12 (G=8), 20 (8,16), 36 (8..32), 70 (8..64), 132 (8..128).
+        for (const std::uint32_t S : {8U, 12U, 20U, 36U, 70U, 132U}) {
+            CAPTURE(S);
+            const int max_g = ttiom::devexp::max_compact_groups(static_cast<int>(S), true);
+            const std::uint64_t copies = static_cast<std::uint64_t>(max_g) * (kCompactShape.dim / 32) * 2048;
+            const std::uint64_t mx =
+                HotExpertFfn::scan_bytes(kCompactShape, static_cast<int>(S), &ttiom::ops::mxfp4_matmul);
+            const std::uint64_t b8 =
+                HotExpertFfn::scan_bytes(kCompactShape, static_cast<int>(S), &ttiom::ops::bfp8_slot_matmul);
+            CHECK(b8 == mx + copies);
+            CHECK(scan_taken(kCompactShape, S, &ttiom::ops::mxfp4_matmul) == mx);
+            CHECK(scan_taken(kCompactShape, S, &ttiom::ops::bfp8_slot_matmul) == b8);
+        }
+    }
+
+    TEST_CASE("compact: all buckets {8..128} at {prev+1, G} and > 128 on seeded 32-row picks, both Hot kernels") {
+        for (const bool mxfp4 : {true, false}) {
+            CAPTURE(mxfp4);
+            WideCompactFixture& f = wide_compact(mxfp4);
+            CHECK(f.ffn->variants(0) == 1 + static_cast<int>(ttiom::devexp::kCompactBuckets.size()));
+            CHECK(f.ffn->variants(1) == 1);
+            const ttnn::Tensor x = device_x(f.x, 32, kCompactShape.dim);
+            ttnn::Tensor out_bucket = device_out(32, kCompactShape.dim);
+            ttnn::Tensor out_scan = device_out(32, kCompactShape.dim);
+
+            int prev = 0;
+            for (std::size_t bi = 0; bi < ttiom::devexp::kCompactBuckets.size(); ++bi) {
+                const int G = ttiom::devexp::kCompactBuckets[bi];
+                for (const int distinct : {prev + 1, G}) {
+                    CAPTURE(G);
+                    CAPTURE(distinct);
+                    const std::vector<HotPick> picks = seeded_distinct_picks(
+                        f.layer, distinct, static_cast<unsigned>(100 + distinct + (mxfp4 ? 0 : 1000)));
+                    f.ffn->run(0, f.layer.slots, x, picks, out_bucket);
+                    CHECK(f.ffn->variant(0) == static_cast<int>(bi) + 1);
+                    const std::vector<float> got_bucket = to_host(out_bucket);
+                    {
+                        ttiom::devexp::testing::ScopedForceScan force;
+                        f.ffn->run(0, f.layer.slots, x, picks, out_scan);
+                        CHECK(f.ffn->variant(0) == 0);
+                    }
+                    const std::vector<float> got_scan = to_host(out_scan);
+                    CHECK(same_rows(got_bucket, got_scan, 32));
+                }
+                prev = G;
+            }
+            // Above the largest bucket (129 distinct slots): takes the scan.
+            const std::vector<HotPick> over = seeded_distinct_picks(f.layer, 129, mxfp4 ? 901U : 902U);
+            f.ffn->run(0, f.layer.slots, x, over, out_bucket);
+            CHECK(f.ffn->variant(0) == 0);
+        }
+    }
+
+    TEST_CASE("compact: trace replays of every variant (0..5), alternating, equal eager calls, both Hot kernels") {
+        for (const bool mxfp4 : {true, false}) {
+            CAPTURE(mxfp4);
+            WideCompactFixture& f = wide_compact(mxfp4);
+            auto& d = device();
+            const ttnn::Tensor x = device_x(f.x, 32, kCompactShape.dim);
+            ttnn::Tensor out = device_out(32, kCompactShape.dim);
+            ttnn::Tensor eager_out = device_out(32, kCompactShape.dim);
+            const int n_variants = f.ffn->variants(0);
+            REQUIRE(n_variants == 6);
+            // Warm up every variant before trace capture.
+            f.ffn->run(0, f.layer.slots, x, seeded_distinct_picks(f.layer, 129, 1U), out);
+            for (const int G : ttiom::devexp::kCompactBuckets) {
+                f.ffn->run(0, f.layer.slots, x, seeded_distinct_picks(f.layer, G, static_cast<unsigned>(G)), out);
+            }
+            std::vector<ttnn::MeshTraceId> traces(static_cast<std::size_t>(n_variants));
+            for (int v = 0; v < n_variants; ++v) {
+                traces[static_cast<std::size_t>(v)] =
+                    ttnn::operations::trace::begin_trace_capture(&d, ttnn::QueueId(0));
+                f.ffn->enqueue(0, f.layer.slots, x, out, 0, v);
+                ttnn::operations::trace::end_trace_capture(&d, traces[static_cast<std::size_t>(v)], ttnn::QueueId(0));
+            }
+            const std::vector<std::vector<HotPick>> steps{
+                seeded_distinct_picks(f.layer, 5, 11U),    // v1 (G=8)
+                seeded_distinct_picks(f.layer, 130, 12U),  // v0 (scan)
+                seeded_distinct_picks(f.layer, 12, 13U),   // v2 (G=16)
+                seeded_distinct_picks(f.layer, 100, 14U),  // v5 (G=128)
+                seeded_distinct_picks(f.layer, 25, 15U),   // v3 (G=32)
+                seeded_distinct_picks(f.layer, 60, 16U),   // v4 (G=64)
+                {},                                        // v0 (scan, 0 picks)
+                seeded_distinct_picks(f.layer, 8, 17U),    // v1 (G=8)
+            };
+            int last = -1;
+            for (std::size_t i = 0; i < steps.size(); ++i) {
+                CAPTURE(i);
+                f.ffn->run(0, f.layer.slots, x, steps[i], eager_out);
+                const int eager_v = f.ffn->variant(0);
+                const std::vector<float> want = to_host(eager_out);
+                f.ffn->write_picks(0, 32, steps[i]);
+                const int v = f.ffn->variant(0);
+                CHECK(v == eager_v);
+                ttnn::operations::trace::execute_trace(&d, traces[static_cast<std::size_t>(v)], ttnn::QueueId(0), true);
+                CHECK(same_rows(to_host(out), want, 32));
+                CHECK(v != last);
+                last = v;
+            }
+            for (const auto t : traces) {
+                ttnn::operations::trace::release_trace(&d, t);
+            }
+        }
     }
 
     TEST_CASE("compact: variants per layer, and 1 row with 8 then 1 to 7 picks (padding groups)") {

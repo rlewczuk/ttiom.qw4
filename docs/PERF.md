@@ -559,7 +559,7 @@ For the decode modes the printout adds the replay host overhead (median, range) 
 
 `opbench` (`test/perf/opbench.cpp`) times alternative configurations of one TTNN or ttiom op at the decode segments' shapes (R = 32), without the device profiler and without a model: a before/after of one op in under a minute, where `segment_profile` needs a whole profiled run.
 
-- **How it times.** Each bench builds its tensors (random inputs; weights and outputs zeros: a matmul's time does not depend on the values; `mxfp4_matmul/*` use real Coded Form pages, so their checks mean something), runs the call eagerly twice (compile, validate), captures `reps` calls in one trace and replays it 6 times, timing each replay on the host clock around `execute_trace` + `Finish`. The first replay is dropped; the median and the best of the other 5, ÷ reps, are the time per call. So a call's time includes the in-trace dispatch gap before it, as an op's share of a segment does; the one fixed overhead per replay (≈ 33 µs, § Segment profiles' `host_us`) is spread over the reps. The device is opened as the engine opens it (`dense::open_device(DeviceConfig{})`: its L1 layout, 160 MiB trace region, 2 CQs).
+- **How it times.** Each bench builds its tensors (random inputs; weights and outputs zeros: a matmul's time does not depend on the values; `mxfp4_matmul/*` use real Coded Form pages, so their checks mean something), runs the call eagerly twice (compile, validate), captures `reps` calls in one trace and replays it 6 times, timing each replay on the host clock around `execute_trace` + `Finish`. The first replay is dropped; the median and the best of the other 5, ÷ reps, are the time per call. So a call's time includes the in-trace dispatch gap before it, as an op's share of a segment does; the one fixed overhead per replay (≈ 33 µs, § Segment profiles' `host_us`) is spread over the reps. The device is opened as the engine opens it (`dense::open_device(DeviceConfig{})`: its L1 layout, 256 MiB trace region, 2 CQs).
 - **Build and run.** `cmake --build build --target opbench`, then on a quiet machine, `set -a; . .cswd/machine.env; set +a` and:
 
 ```sh
@@ -1297,4 +1297,45 @@ Cold-start timings on `ttb1` (`ttiom-eval speed --cold --runs 3`, local NVMe): `
 | `iq1_m` | 0.151 (36.4, 63 %) | 1.130 (35.6) | 4.436 (25.7) | 278.193 (7,362) |
 | `bf16` | 0.941 (53.5, 92 %) | 6.861 (53.6) | 19.496 (53.5) | 45.566 (44,946) |
 | `f16` | 0.939 (53.6, 93 %) | 6.866 (53.6) | 19.526 (53.4) | 95.241 (21,503) |
+
+## Decode Hot Experts buckets (`014-QW4-MTP/MOE-WIDE-COMPACT`)
+
+Measured 2026-12-15 on `ttb1` (Ryzen 9 9950X, 60 GiB RAM, Blackhole p150a, `tt-metalium` `e2c005851b`, portable MXFP4 GGUF `/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf`, all 10,240 experts Hot, `device.trace_region_mib = 256`), against `main` `d1b58819`.
+
+Buckets: `kCompactBuckets = {8, 16, 32, 64, 128}` (variants `B_Lv1` … `B_Lv5`). All five buckets met the `≤ 1.15 ×` bound from `.cswd/issues/014-QW4-MTP/VERIFY-COST/findings.md` § Buckets; none were dropped and no `OP-<NAME>` issue was needed.
+
+### Per-bucket `B_Lv` device time (`segment_profile` at 8k, 5 profiled steps × 40 layers)
+
+Quiet machine: `load1 1.07 → 2.26`, `io full avg60 3.44 → 0.58`.
+
+| Bucket `G` (variant) | Shape | `n` | Measured `B_Lv` median (µs) | `VERIFY-COST` ref (µs) | Ratio (bound ≤ 1.15×) |
+|---|---|---:|---:|---:|---:|
+| 8 (`B_Lv1`) | 1×1 | 200 | **222.6** | 222 | 1.003× |
+| 16 (`B_Lv2`) | 1×2 / 1×4 | 200 / 18 | **290.1 / 316.7** | 290 / 317 | 1.000× / 0.999× |
+| 32 (`B_Lv3`) | 1×4 | 182 | **450.1** | 450 | 1.000× |
+| 64 (`B_Lv4`) | 2×4 / 4×4 | 200 / 24 | **755.4 / 848.8** | 753 / 846 | 1.003× / 1.003× |
+| 128 (`B_Lv5`) | 4×4 | 176 | **1,325.0** | 1,322 | 1.002× |
+
+### Multi-row step walls at 8k (`segment_profile --mode step --profiler off`, median of 8 steps)
+
+Quiet machine: `load1 0.58 → 1.08`, `io full avg60 0.38 → 3.56`.
+
+| Shape (Sessions × rows) | `main` (`VERIFY-COST`, ms) | `MOE-WIDE-COMPACT` (ms) | Saving (ms) | `VERIFY-COST` projected saving |
+|---|---:|---:|---:|---:|
+| 1×1 | 44.33 | **44.18** | +0.15 | 0.00 |
+| 1×2 | 118.97 | **48.90** | **70.07** | 69.20 |
+| 1×4 | 123.50 | **58.61** | **64.89** (97.2 % of ref; bound ≥ 80 %) | 66.77 |
+| 2×4 | 132.20 | **74.67** | **57.53** | 56.93 |
+| 4×4 | 144.57 | **103.71** | **40.86** | 41.04 |
+
+### Regression, trace region, and open time
+
+| Check | `main` (`d1b58819`) | `MOE-WIDE-COMPACT` | Verdict |
+|---|---:|---:|---|
+| `ttiom-eval speed` (8k, 1 Session, `--cap-gib 48`) decode tok/s | 22.64 | **22.65** (+0.04 %) | Pass (within 2 %) |
+| `ttiom-eval speed` prefill tok/s | 1,862.1 | **1,863.9** (+0.10 %) | Pass (within 2 %) |
+| `ttiom-eval speed` greedy tokens | 257 | **257 / 257 identical** | Pass |
+| `ttiom-eval abba --kind batch-speed` (32 Sessions, 2 rounds, `--cap-gib 48`, `load1 0.83 → 2.11`) | 192.86–194.31 tok/s | **247.23–248.88 tok/s** (**+28.07 %**, noise 0.37 %) | Pass (bound ≥ −0.5 %; layers with ≤ 128 distinct slots hit `G = 128`) |
+| Trace captures (`qwen4_layers_full`, 1 Session / `qwen4_moe_wide_compact`, 4 Sessions) | 121 (`97.9 MB` / `93.4 MiB`, region `160 MiB`) | **281 (`175,243,264 B` / `167.1 MiB`; 4 Sessions `175,251,456 B`)**, region **`256 MiB`** (`1.5 × = 250.7 MiB`, room left `88.9 MiB`) | Pass |
+| Open time (`ttiom-eval speed`, engine start to `dense traces` done) | 8.65 s (capture 1.14 s) | **9.01 s** (capture 1.43 s; **+0.36 s** for 160 extra captures) | Recorded |
 

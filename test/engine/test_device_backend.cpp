@@ -108,7 +108,7 @@ TEST_SUITE("device") {
         CHECK(p.dense.context_length == 131072);
         CHECK(p.dense.chunk_tokens == 2048);
         CHECK(p.device.device_id == 0);
-        CHECK(p.device.trace_region_bytes == 160 * kMiB);
+        CHECK(p.device.trace_region_bytes == 256 * kMiB);
         CHECK(p.device.command_queues == 2);
         CHECK(p.device.metal_thread_cpus == c.get_cpus("threads.aux_cpus"));
         CHECK(p.step_cpu == c.get_int("threads.step_cpu"));

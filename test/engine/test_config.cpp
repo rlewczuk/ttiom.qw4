@@ -401,7 +401,7 @@ TEST_SUITE("config") {
         CHECK(c.get_int("context_length") == 131072);
         CHECK(c.get_int("step_timeout_ms") == 120000);
         CHECK(c.get_int("input.max_line_bytes") == 8388608);
-        CHECK(c.get_int("device.trace_region_mib") == 160);
+        CHECK(c.get_int("device.trace_region_mib") == 256);
         CHECK(c.get_int("prefill.chunk_tokens") == 2048);
         CHECK(c.get_int("prefill.shared_chunk_tokens") == 2048);
         CHECK(c.get_int("cache.reserve_mib") == 600);

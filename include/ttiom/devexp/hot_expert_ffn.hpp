@@ -40,9 +40,9 @@ public:
     // Bytes allocate_scan() takes for a largest layer of `slots` slots at the shape, at the p150a's 8 DRAM banks, each
     // buffer in whole bank rows (32 rows × (6 inter + 4 dim) B per slot where its pages are whole bank rows: 1,097,728
     // B at larger shapes; more where they are not or 2 · inter > dim: 144 KiB at the mini Qwen's 64 / 64 with 1 to 4
-    // slots), plus, under a Hot kernel other than mxfp4_matmul (whose grouped mode reads one shared x), the compact
-    // variant's 8 copies of x where a layer of `slots` has it (8 × 32 rows × 2 dim B: 1 MiB at Qwen's); MOE sizes the
-    // Expert Cache budget with it before Policy::initial() settles (ARCH § 4.3).
+    // slots), plus, under a Hot kernel other than mxfp4_matmul (whose grouped mode reads one shared x), the largest
+    // compact bucket's G copies of x where a layer of `slots` has it (G × 32 rows × 2 dim B: up to 16 MiB at Qwen's
+    // G = 128); MOE sizes the Expert Cache budget with it before Policy::initial() settles (ARCH § 4.3).
     static std::uint64_t scan_bytes(const moe::MoeShape& shape, int slots, moe::HotKernel hot);
     // The DRAM one set of the prefill shape's flat pick tables takes for a largest layer of `slots` slots, in the
     // Expert Cache budget's unit (free bytes per bank × banks); 0 at max_rows 32 or 0 slots. A Prefill Sweep's
@@ -54,8 +54,8 @@ public:
     void allocate_scan(std::span<const std::uint16_t> slots, int prefill_sets = 1);
 
     // Host part (MoE route): writes layer's pick tables on CQ0; R = 32 or max_rows. At R = 32 it also chooses the
-    // layer's variant for the next enqueue (variant()): the compact one where the layer has it and the picks use 1 to
-    // 8 distinct slots, else the scan, and writes only the chosen variant's tables. Each pick's slot is below the
+    // layer's variant for the next enqueue (variant()): the smallest compact bucket >= distinct picked slots where
+    // the layer has it, else the scan, and writes only the chosen variant's tables. Each pick's slot is below the
     // layer's slots, each (row, slot) at most once, rows below R, and at R = max_rows at most k picks per row;
     // otherwise std::invalid_argument, before any table changes. At max_rows the picks go into table set `set`, and
     // its prefill groups are also kept on the host for the next enqueue() of the layer from that set; at R = 32 only
@@ -63,9 +63,9 @@ public:
     // it made (at R = 32 one per table of the chosen variant, mask and weights or slot indices and weights, whose
     // bytes differ from that variant's last write, 0 to 2; 4 or 0 at max_rows; 0 for a layer without slots).
     int write_picks(int layer, int R, std::span<const HotPick> picks, int set = 0);
-    // The 32-row shape's variants of the layer (docs/architecture.md § 5.4), after allocate_scan(): 2 where it has
-    // more than 8 slots and dim / 32 pages are whole DRAM bank rows (0, the scan; 1, the compact one over 8 groups),
-    // else 1 (the scan). Each is its own B_L capture.
+    // The 32-row shape's variants of the layer (docs/architecture.md § 5.4), after allocate_scan(): 1 + the number of
+    // compact buckets G ∈ {8, 16, 32, 64, 128} with slots > G when dim / 32 pages are whole DRAM bank rows (0, the
+    // scan; 1..n, the compact buckets in ascending order), else 1 (the scan). Each is its own B_L capture.
     int variants(int layer) const;
     // The variant the layer's last 32-row write_picks() chose (0 before any); enqueue() at R = 32 takes it.
     int variant(int layer) const;
