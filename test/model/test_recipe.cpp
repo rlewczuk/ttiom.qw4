@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Qwen's Qwen4Args, check_args, shape and Precision (src/model/dense/), host only. Suite `host`: a committed
-// copy of the real config.json's text_config fields, mutated one field per case, and the mini Qwen directory's Device
-// Pack (loader_fixtures). Suite `config`: $TTIOM_QWEN4_CHECKPOINT_DIR/config.json (read only).
+// copy of the real config.json's text_config fields, mutated one field per case, and in-process qwen4exp GGUFs.
+// Suite `config`: $TTIOM_QWEN4_CHECKPOINT_DIR/config.json (read only).
 
 #include <doctest/doctest.h>
 
@@ -28,10 +28,8 @@
 #include "support/gguf_writer.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/step.hpp"
-#include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/gguf_set.hpp"
-#include "ttiom/loader/model_dir.hpp"
 #include "ttiom/moe/moe_shape.hpp"
 
 namespace {
@@ -238,37 +236,72 @@ TEST_SUITE("host") {
 
     TEST_CASE("moe_shape: the copy's MoeShape") { check_real_shape(parse(copy())); }
 
-    TEST_CASE("Qwen4Args::read: the mini Qwen directory's Device Pack") {
-        const std::filesystem::path fixtures = TTIOM_LOADER_FIXTURES;
-        std::ifstream f(fixtures / "record.json");
-        REQUIRE(f);
-        const json record = json::parse(f);
-        const auto pack =
-            ttiom::DevicePack::open(fixtures / record["qwen4"]["dir"].get<std::string>() / "device-pack.gguf");
-        const Qwen4Args a = Qwen4Args::read(pack);
+    TEST_CASE("Qwen4Args::from_gguf & open_recipe: a 4-layer GgufSet parses and is refused before device work") {
+        const std::filesystem::path base = [] {
+            if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
+                return std::filesystem::path(d);
+            }
+            return std::filesystem::temp_directory_path();
+        }();
+        const std::filesystem::path path = base / "test_qwen4_recipe_mini.gguf";
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() { std::filesystem::remove(p); }
+        } cleanup{path};
+
+        ttiom::test::GgufWriter w;
+        w.add_string("general.architecture", "qwen4exp");
+        w.add_u32("qwen4exp.embedding_length", 64);
+        w.add_u32("qwen4exp.hyper_connection.count", 4);
+        w.add_u32("qwen4exp.hyper_connection.low_rank", 16);
+        w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        w.add_u32("qwen4exp.vocab_size", 128);
+        w.add_u32("qwen4exp.block_count", 4);
+        w.add_u32("qwen4exp.full_attention_interval", 4);
+        w.add_u32("qwen4exp.ssm.group_count", 2);
+        w.add_u32("qwen4exp.ssm.time_step_rank", 4);
+        w.add_u32("qwen4exp.ssm.state_size", 16);
+        w.add_u32("qwen4exp.ssm.inner_size", 64);
+        w.add_u32("qwen4exp.ssm.conv_kernel", 4);
+        w.add_u32("qwen4exp.attention.head_count", 4);
+        w.add_u32("qwen4exp.attention.head_count_kv", 2);
+        w.add_u32("qwen4exp.attention.key_length", 32);
+        w.add_f32("qwen4exp.rope.freq_base", 1e6f);
+        w.add_u32("qwen4exp.rope.dimension_count", 8);
+        w.add_u32("qwen4exp.attention.indexer.head_count", 2);
+        w.add_u32("qwen4exp.attention.indexer.key_length", 16);
+        w.add_array_i32("qwen4exp.attention.compress_ratios", {0, 0, 0, 4});
+        w.add_u32("qwen4exp.attention.indexer.top_k", 32);
+        w.add_u32("qwen4exp.expert_count", 4);
+        w.add_u32("qwen4exp.expert_used_count", 2);
+        w.add_u32("qwen4exp.expert_feed_forward_length", 64);
+        w.add_u32("qwen4exp.expert_shared_feed_forward_length", 64);
+        w.add_array_i32("qwen4exp.ple.layers", {1});
+        w.add_u32("qwen4exp.embedding_length_per_layer_input", 128);
+        w.add_u32("qwen4exp.ple.conv_kernel", 4);
+        w.add_u32("qwen4exp.ple.ngram_size", 3);
+        w.add_u32("qwen4exp.ple.heads_per_ngram", 8);
+        w.add_u32("qwen4exp.ple.eos_token_id", 248044);
+        w.add_tensor("token_embd.weight", ttiom::gguf::Type::BF16, {64, 128});
+        for (int l = 0; l < 4; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            w.add_tensor(pfx + "ffn_gate_exps.weight", ttiom::gguf::Type::MXFP4, {64, 64, 4});
+            w.add_tensor(pfx + "ffn_up_exps.weight", ttiom::gguf::Type::MXFP4, {64, 64, 4});
+            w.add_tensor(pfx + "ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, {64, 64, 4});
+        }
+        w.write(path);
+
+        const ttiom::GgufSet gguf(path);
+        const Qwen4Args a = Qwen4Args::from_gguf(gguf);
         CHECK(a.num_hidden_layers == 4);
         CHECK(a.layer_types.size() == 4);
         CHECK(a.qsa_layers == std::vector<int>{3});
         CHECK(a.engram_layers == std::vector<int>{1});
         CHECK(a.hidden_act == "silu");
         CHECK(a.norm_topk_prob);
-    }
 
-    TEST_CASE("open_recipe: the mini Qwen directory is refused for its 4 layers, before any device work") {
-        const std::filesystem::path fixtures = TTIOM_LOADER_FIXTURES;
-        std::ifstream f(fixtures / "record.json");
-        REQUIRE(f);
-        const json record = json::parse(f);
-        const json& shape = record["qwen4"]["shape"];
-        ttiom::ModelFiles files = ttiom::models::qwen4::files();
-        files.shape.layers = shape["layers"].get<int>();
-        files.shape.experts = shape["experts"].get<int>();
-        files.shape.hidden = shape["hidden"].get<std::uint32_t>();
-        files.shape.intermediate = shape["intermediate"].get<std::uint32_t>();
-        const ttiom::ModelDir dir = ttiom::ModelDir::open(fixtures / record["qwen4"]["dir"].get<std::string>(), files);
-        CHECK(refusal([&] {
-                  (void)ttiom::models::qwen4::open_recipe(dir, ttiom::dense::Config{});
-              }) == "qwen4: the Device Pack's num_hidden_layers is 4, the Model's 40");
+        const std::string msg = refusal([&] { (void)ttiom::models::qwen4::open_recipe(gguf, ttiom::dense::Config{}); });
+        CHECK(msg.find("num_hidden_layers is 4") != std::string::npos);
     }
 
     TEST_CASE("dram_sharded_table: lm_head's chunks fit its dtype, bfp8_b and bf16 (the full-16-bit dense option)") {

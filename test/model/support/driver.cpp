@@ -185,7 +185,7 @@ q::Precision ceiling_precision(const CeilingReport& report) { return ceiling_pre
 
 Fixture::Fixture(const FixtureOptions& o) {
     const q::Precision precision = o.precision ? *o.precision : ceiling_precision(CeilingReport::open("s1"));
-    dir_ = std::make_unique<ModelDir>(ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), q::files()));
+    gguf_ = std::make_unique<GgufSet>(ttiom::test::require_path("TTIOM_MODEL"));
     config_.chunk_tokens = kChunkR;
     config_.sessions = o.sessions;
     config_.context_length = o.context_length;
@@ -193,15 +193,15 @@ Fixture::Fixture(const FixtureOptions& o) {
         config_.kv_format = o.kv_format;
     }
     recipe_ =
-        std::make_unique<q::Recipe>(*dir_, config_, precision, q::RecipeOptions{.layers = o.layers, .top = o.top});
+        std::make_unique<q::Recipe>(*gguf_, config_, precision, q::RecipeOptions{.layers = o.layers, .top = o.top});
     const ttiom::dense::Context ctx{
         .device = device(),
-        .model_dir = dir_.get(),
         .decode_rows = kDecodeR,
         .chunk_tokens = kChunkR,
         .upload = {},
         .upload_sharded = {},
-        .engram_layers = o.engram ? recipe_->engram_layers() : std::vector<int>{}};
+        .engram_layers = o.engram ? recipe_->engram_layers() : std::vector<int>{},
+        .gguf = gguf_.get()};
     recipe_->load(ctx, load_report_);
     engram_layers_ = recipe_->engram_layers();
 }
@@ -228,7 +228,7 @@ Fixture& Fixture::get(const FixtureOptions& o) {
 
 const ttiom::dense::EmbeddingTable& Fixture::embedding() {
     if (!embedding_) {
-        embedding_ = std::make_unique<ttiom::dense::EmbeddingTable>(dir_->device_pack(), dir_->embedding());
+        embedding_ = std::make_unique<ttiom::dense::EmbeddingTable>(*gguf_);
     }
     return *embedding_;
 }

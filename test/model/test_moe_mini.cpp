@@ -1,38 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// MoeStep at Qwen's form on LOADER's mini Qwen Model Directory (007-QWEN4-35B/QWEN-STACK/MOE/MINI): the MoE test
-// kit at the mini's own MoeShape (4 layers, 4 experts, dims 64 / 64, k 2, no clamp, no FP8 rounding) with the MXFP4
-// Host Form on its coded-pack.gguf, and a uniform synthetic Usage Profile. MoeStep's hook phases are called directly
-// (route, hot, cold, combine; no LayerStack) with moe_direct's harness (test/moe/support/direct_call.hpp), on
-// synthetic seeded x and picks: per layer a decode row (R 32), a Score Window of 16 rows (R 32) and a 100-row prefill
-// chunk (R 128), all 4 layers in one MoeStep per placement. Checked: the output against separate HotExpertFfn + MXFP4
-// kernel sums on the same split, against DEVEXP's fp32 emulation on the Coded Pack's pages, padding rows exactly 0;
-// budget 0 bit for bit equal to all Cold. The same at host.form bfp8_b (QWEN-RUNS/8BIT): coded-pack-bfp8.gguf on
-// bfp8_slot_matmul and the BFP8_b CPU kernel. Suite `host`: the uniform profile writer and the kit loading it.
+// MoeStep at Qwen's form on an in-process synthetic 4-layer x 4-expert MXFP4 qwen4exp GGUF: the MoE test kit at the
+// mini's own MoeShape (4 layers, 4 experts, dims 64 / 64, k 2, no clamp, no FP8 rounding) with a uniform synthetic
+// Usage Profile. MoeStep's hook phases are called directly (route, hot, cold, combine; no LayerStack) with
+// moe_direct's harness (test/moe/support/direct_call.hpp), on synthetic seeded x and picks: per layer a decode row
+// (R 32), a Score Window of 16 rows (R 32) and a 100-row prefill chunk (R 128), all 4 layers in one MoeStep per
+// placement. Checked: the output against separate HotExpertFfn + MXFP4 kernel sums on the same split, against
+// DEVEXP's fp32 emulation on the GGUF's weights, padding rows exactly 0; budget 0 bit for bit equal to all Cold.
+// Suite `host`: the uniform profile writer, pack_dims, and the kit loading it.
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <map>
 #include <memory>
 #include <random>
-#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
 #include <tt-metalium/bfloat16.hpp>
 
 #include "act_quant.hpp"
@@ -40,20 +35,21 @@
 #include "direct_call.hpp"
 #include "metrics.hpp"
 #include "model/dense/args.hpp"
+#include "model/model.hpp"
 #include "moe/adapters.hpp"
 #include "moe_step_kit.hpp"
 #include "open_device_listener.hpp"
+#include "support/gguf_writer.hpp"
 #include "temp_dir.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
-#include "model/model.hpp"
-#include "ttiom/host/host_form.hpp"
-#include "ttiom/loader/model_dir.hpp"
-#include "ttiom/moe/device_form.hpp"
+#include "ttiom/loader/gguf.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 namespace moe = ttiom::test::moe;
 namespace devexp = ttiom::test::devexp;
 namespace placement = ttiom::placement;
+using ttiom::GgufSet;
 using ttiom::HotExpertFfn;
 using ttiom::MoeStep;
 using ttiom::dense::Mode;
@@ -62,8 +58,6 @@ using ttiom::test::dense::rel_l2;
 using Call = ttiom::test::moe::DirectCall;
 
 namespace {
-
-using json = nlohmann::json;
 
 constexpr int kDecodeRows = 32;
 constexpr int kChunk = 128;
@@ -76,31 +70,77 @@ constexpr double kEmuColdBound = 0.01;  // all Cold against the emulation (the h
 constexpr double kEmuPcc = 0.9995;
 constexpr float kSentinel = 7.25F;  // out before each call: padding rows must read back 0
 
-// ---- The mini directory
+// ---- The in-process synthetic 4x4 MXFP4 qwen4exp GGUF
 
-const ttiom::ModelDir& mini_dir() {
-    static const ttiom::ModelDir dir = [] {
-        const std::filesystem::path fixtures = TTIOM_LOADER_FIXTURES;
-        std::ifstream f(fixtures / "record.json");
-        if (!f) {
-            throw std::runtime_error("no " + (fixtures / "record.json").string() + ": run the loader_fixtures fixture");
+std::vector<std::byte> random_mxfp4_payload(std::mt19937_64& rng, const std::vector<std::uint64_t>& ne) {
+    std::uint64_t elems = 1;
+    for (const std::uint64_t n : ne) {
+        elems *= n;
+    }
+    const std::uint64_t blocks = elems / 32;
+    std::vector<std::byte> out(blocks * 17);
+    for (std::uint64_t b = 0; b < blocks; ++b) {
+        // E8M0 scale in 117..127 (2^-10 .. 2^0) and varied E2M1 nibbles so outputs are non-degenerate.
+        out[b * 17] = static_cast<std::byte>(117U + (rng() % 11U));
+        for (std::size_t j = 1; j < 17; ++j) {
+            out[b * 17 + j] = static_cast<std::byte>(rng() & 0xFFU);
         }
-        const json record = json::parse(f);
-        const json& shape = record["qwen4"]["shape"];
-        ttiom::ModelFiles files = ttiom::models::qwen4::files();
-        files.shape.layers = shape["layers"].get<int>();
-        files.shape.experts = shape["experts"].get<int>();
-        files.shape.hidden = shape["hidden"].get<std::uint32_t>();
-        files.shape.intermediate = shape["intermediate"].get<std::uint32_t>();
-        return ttiom::ModelDir::open(fixtures / record["qwen4"]["dir"].get<std::string>(), files);
+    }
+    return out;
+}
+
+const GgufSet& mini_gguf() {
+    static const ttiom::test::TempDir tmp;
+    static const GgufSet gguf = [] {
+        ttiom::test::GgufWriter w;
+        w.set_alignment(4096);
+        w.add_string("general.architecture", "qwen4exp");
+        w.add_u32("qwen4exp.embedding_length", 64);
+        w.add_u32("qwen4exp.hyper_connection.count", 4);
+        w.add_u32("qwen4exp.hyper_connection.low_rank", 16);
+        w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        w.add_u32("qwen4exp.vocab_size", 128);
+        w.add_u32("qwen4exp.block_count", 4);
+        w.add_u32("qwen4exp.full_attention_interval", 4);
+        w.add_u32("qwen4exp.ssm.group_count", 2);
+        w.add_u32("qwen4exp.ssm.time_step_rank", 4);
+        w.add_u32("qwen4exp.ssm.state_size", 16);
+        w.add_u32("qwen4exp.ssm.inner_size", 64);
+        w.add_u32("qwen4exp.ssm.conv_kernel", 4);
+        w.add_u32("qwen4exp.attention.head_count", 4);
+        w.add_u32("qwen4exp.attention.head_count_kv", 2);
+        w.add_u32("qwen4exp.attention.key_length", 32);
+        w.add_f32("qwen4exp.rope.freq_base", 1e6f);
+        w.add_u32("qwen4exp.rope.dimension_count", 8);
+        w.add_u32("qwen4exp.attention.indexer.head_count", 2);
+        w.add_u32("qwen4exp.attention.indexer.key_length", 16);
+        w.add_array_i32("qwen4exp.attention.compress_ratios", {0, 0, 0, 4});
+        w.add_u32("qwen4exp.attention.indexer.top_k", 32);
+        w.add_u32("qwen4exp.expert_count", 4);
+        w.add_u32("qwen4exp.expert_used_count", 2);
+        w.add_u32("qwen4exp.expert_feed_forward_length", 64);
+        w.add_u32("qwen4exp.expert_shared_feed_forward_length", 64);
+        w.add_array_u32("qwen4exp.ple.layers", {});
+
+        std::mt19937_64 rng(0x5157344d4f45ULL);
+        const std::vector<std::uint64_t> ne{64, 64, 4};
+        for (int l = 0; l < 4; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            w.add_tensor(pfx + "ffn_gate_exps.weight", ttiom::gguf::Type::MXFP4, ne, random_mxfp4_payload(rng, ne));
+            w.add_tensor(pfx + "ffn_up_exps.weight", ttiom::gguf::Type::MXFP4, ne, random_mxfp4_payload(rng, ne));
+            w.add_tensor(pfx + "ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, ne, random_mxfp4_payload(rng, ne));
+        }
+        const std::filesystem::path path = tmp.path("mini-qwen4-moe.gguf");
+        w.write(path);
+        return GgufSet(path);
     }();
-    return dir;
+    return gguf;
 }
 
 // The mini's own MoeShape: shape() reads the fields only; check_args would refuse the mini's 4 layers.
 const ttiom::moe::MoeShape& mini_shape() {
     static const ttiom::moe::MoeShape s =
-        ttiom::models::qwen4::moe_shape(ttiom::models::qwen4::Qwen4Args::read(mini_dir().device_pack()));
+        ttiom::models::qwen4::moe_shape(ttiom::models::qwen4::Qwen4Args::from_gguf(mini_gguf()));
     return s;
 }
 
@@ -108,16 +148,6 @@ int dim() { return mini_shape().dim; }
 int top_k() { return mini_shape().k; }
 int n_layers() { return mini_shape().layers; }
 int n_experts() { return mini_shape().experts; }
-
-using ttiom::host::FormKind;
-
-// The run's form: mxfp4 (coded-pack.gguf, QWEN-STACK/MOE/MINI) or bfp8_b (coded-pack-bfp8.gguf, QWEN-RUNS/8BIT), on
-// both the Hot and the Cold side.
-moe::KitForm mini_kit(FormKind kind) { return {.shape = mini_shape(), .kind = kind}; }
-
-const ttiom::CodedPack& mini_pack(FormKind kind) {
-    return kind == FormKind::bfp8_b ? mini_dir().coded_pack_bfp8() : mini_dir().coded_pack();
-}
 
 // The uniform profile of the mini's dims, written once into the run's temp directory.
 const std::filesystem::path& mini_profile() {
@@ -189,15 +219,10 @@ std::size_t n_calls() { return calls().front().size(); }
 
 moe::DirectCalls& direct_calls() { return moe::direct_calls(dim(), top_k(), {kDecodeRows, kChunk}); }
 
-std::unique_ptr<moe::MoeStepKit> kit(moe::MoeStepOptions o, FormKind kind = FormKind::mxfp4) {
+std::unique_ptr<moe::MoeStepKit> kit(moe::MoeStepOptions o) {
     o.placement.profile.shipped = mini_profile();
     o.pool_size = kPool;
-    return moe::kit_or_skip(mini_dir(), mini_kit(kind), o);
-}
-
-// The HotExpertFfn of the separate sums, on the form's Hot kernel.
-std::unique_ptr<HotExpertFfn> hot_ffn_for(const std::vector<std::vector<int>>& hot, FormKind kind) {
-    return moe::scan_ffn(mini_shape(), kChunk, hot, ttiom::moe::make_device_form(kind, mini_dir()).hot);
+    return moe::kit_or_skip(mini_gguf(), mini_shape(), o);
 }
 
 // ---- Placements (the same experts Hot at every layer)
@@ -224,13 +249,12 @@ struct Run {
     double worst_host = 0;
 };
 
-Run run_placement(
-    const char* name, moe::MoeStepOptions options, HotExpertFfn* hot_ffn, FormKind kind = FormKind::mxfp4) {
+Run run_placement(const char* name, moe::MoeStepOptions options, HotExpertFfn* hot_ffn) {
     Run run;
     run.out.resize(static_cast<std::size_t>(n_layers()));
-    auto k = kit(std::move(options), kind);
+    auto k = kit(std::move(options));
     MoeStep& m = k->step();
-    m.prepare(moe::direct_context(mini_dir(), kDecodeRows, kChunk, "qwen4_moe_mini"));
+    m.prepare(moe::direct_context(mini_gguf(), kDecodeRows, kChunk, "qwen4_moe_mini"));
     m.load_initial_experts(true);
     const std::unique_ptr<ttiom::host::HostKernel> cold = k->form().make_kernel(k->pool(), kChunk);
     const ttiom::MoeCounters before = m.counters();
@@ -279,12 +303,12 @@ Run run_placement(
     return run;
 }
 
-// The emulation's routed output per layer and call: every pick, on the form's Coded Pack's exact weights.
-void check_emulation(const char* name, const Run& run, double bound, bool check_pcc, FormKind kind = FormKind::mxfp4) {
+// The emulation's routed output per layer and call: every pick, on the GGUF's exact weights.
+void check_emulation(const char* name, const Run& run, double bound, bool check_pcc) {
     double worst = 0, least = 1;
     for (int l = 0; l < n_layers(); ++l) {
         const std::vector<Call>& cs = calls()[static_cast<std::size_t>(l)];
-        const std::vector<std::vector<float>> emu = moe::emulate(mini_pack(kind), mini_shape(), l, cs, n_experts());
+        const std::vector<std::vector<float>> emu = moe::emulate(mini_gguf(), mini_shape(), l, cs, n_experts());
         for (std::size_t ci = 0; ci < n_calls(); ++ci) {
             const Call& c = cs[ci];
             CAPTURE(l);
@@ -308,7 +332,7 @@ void check_emulation(const char* name, const Run& run, double bound, bool check_
     std::clog << "\n";
 }
 
-// The mini's shape, from its Device Pack, as the Spec states it.
+// The mini's shape, from its GGUF metadata, as the Spec states it.
 void check_shape() {
     const ttiom::moe::MoeShape& s = mini_shape();
     REQUIRE(s.layers == 4);
@@ -319,17 +343,16 @@ void check_shape() {
     REQUIRE(s.swiglu_limit == 0.0F);
 }
 
-Run run_all_cold(FormKind kind = FormKind::mxfp4) {
+Run run_all_cold() {
     const std::vector<std::vector<int>> none(static_cast<std::size_t>(n_layers()));
-    Run r = run_placement("all Cold", {.moe = {.forced = moe::forced_placement(mini_shape(), none)}}, nullptr, kind);
+    Run r = run_placement("all Cold", {.moe = {.forced = moe::forced_placement(mini_shape(), none)}}, nullptr);
     CHECK(r.hot_picks == 0);
     return r;
 }
 
 // Budget 0 (Reproducible Mode, no slot) against an all-Cold run, bit for bit.
-void check_budget_zero(const Run& cold, FormKind kind) {
-    const Run zero =
-        run_placement("budget 0", {.moe = {.reproducible = true}, .cache = {.budget_mib = 0}}, nullptr, kind);
+void check_budget_zero(const Run& cold) {
+    const Run zero = run_placement("budget 0", {.moe = {.reproducible = true}, .cache = {.budget_mib = 0}}, nullptr);
     CHECK(zero.hot_picks == 0);
     std::size_t compared = 0, differing = 0;
     for (int l = 0; l < n_layers(); ++l) {
@@ -384,16 +407,15 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS(moe::write_uniform_profile(tmp.path("MINI-bad.profile"), 4, 4, 5), std::invalid_argument);
     }
 
-    // Regression: pack_dims read k from the Coded Pack's ttiom-coded.config.inference, which Qwen's pack omits.
-    TEST_CASE("pack_dims: the mini Coded Pack's layers and experts, k from the MoeShape") {
+    TEST_CASE("pack_dims: the mini GGUF's layers and experts, k from the MoeShape") {
         check_shape();
-        const ttiom::placement::TraceDims d = ttiom::moe::pack_dims(mini_dir().coded_pack(), mini_shape());
+        const ttiom::placement::TraceDims d = ttiom::moe::pack_dims(mini_gguf(), mini_shape());
         CHECK(d.layers == 4);
         CHECK(d.experts == 4);
         CHECK(d.picks == 2);
     }
 
-    TEST_CASE("the kit on the mini directory loads the uniform profile as profile.shipped") {
+    TEST_CASE("the kit on the mini GGUF loads the uniform profile as profile.shipped") {
         check_shape();
         auto k = kit({});
         CHECK(k->profile().layers() == 4);
@@ -403,23 +425,15 @@ TEST_SUITE("host") {
             const auto counts = k->profile().counts(static_cast<std::uint16_t>(l));
             CHECK(std::all_of(counts.begin(), counts.end(), [](std::uint64_t c) { return c == 1; }));
         }
-        CHECK(k->form().kind() == ttiom::host::FormKind::mxfp4);
         CHECK(k->form().slots_hold_coded_form());
-        CHECK(k->device_form().pack == &mini_dir().coded_pack());
-        auto b = kit({}, FormKind::bfp8_b);
-        CHECK(b->form().kind() == FormKind::bfp8_b);
-        CHECK(b->form().slots_hold_coded_form());
-        CHECK(b->device_form().pack == &mini_dir().coded_pack_bfp8());
     }
 
-    TEST_CASE("the kit refuses a shape other than the Coded Pack's, and forced_placement other dims") {
+    TEST_CASE("the kit refuses a shape other than the GGUF's, and forced_placement other dims") {
         ttiom::moe::MoeShape wrong = mini_shape();
         wrong.experts = 8;
         moe::MoeStepOptions o;
         o.placement.profile.shipped = mini_profile();
-        CHECK_THROWS_AS(
-            (void)moe::make_moe_step(mini_dir(), {.shape = wrong, .kind = ttiom::host::FormKind::mxfp4}, o),
-            std::logic_error);
+        CHECK_THROWS_AS((void)moe::make_moe_step(mini_gguf(), wrong, o), std::logic_error);
         CHECK_THROWS_AS(moe::forced_placement(mini_shape(), std::vector<std::vector<int>>(5)), std::invalid_argument);
         CHECK_THROWS_AS(moe::forced_placement(mini_shape(), every_layer({4})), std::invalid_argument);
         const placement::CardPlacement p = moe::forced_placement(mini_shape(), every_layer({3, 0}));
@@ -430,9 +444,7 @@ TEST_SUITE("host") {
 
 TEST_SUITE("device") {
     // The file's first device case: it pays the first runs of the Hot and Cold kernels and the emulation, not the
-    // device open (OpenDeviceBeforeFirstDeviceCase). 0.33-0.34 s, the open 0.53-0.55 s beside it (load 0.9-1.0, io
-    // full avg60 6-7, 2026-12-12); with the open inside 0.86-1.04 s there, and 10.7 s at load 10-14, io full avg60
-    // 8-23 (007-QWEN4-35B/QWEN-RUNS/QWEN4-MOE-MINI-ALL-HOT-11S-AT-LOAD-14).
+    // device open (OpenDeviceBeforeFirstDeviceCase).
     TEST_CASE("all Hot: every expert of every layer Hot; MoeStep against the host sum and the emulation") {
         check_shape();
         (void)direct_calls();
@@ -447,7 +459,7 @@ TEST_SUITE("device") {
     TEST_CASE("budget 0: no slot; bit for bit equal to all Cold") {
         check_shape();
         (void)direct_calls();
-        check_budget_zero(run_all_cold(), FormKind::mxfp4);
+        check_budget_zero(run_all_cold());
     }
 }
 
@@ -476,43 +488,5 @@ TEST_SUITE("device") {
         (void)direct_calls();
         const Run r = run_all_cold();
         check_emulation("all Cold", r, kEmuColdBound, false);
-    }
-}
-
-// 007-QWEN4-35B/QWEN-RUNS/8BIT: the same placements at host.form bfp8_b: Hot picks on bfp8_slot_matmul and Cold picks
-// on the BFP8_b CPU kernel, both over coded-pack-bfp8.gguf's bytes, against the emulation on that pack's exact decode.
-TEST_SUITE("device") {
-    TEST_CASE("bfp8_b: all Hot and mixed, against the host sum and the emulation") {
-        check_shape();
-        (void)direct_calls();
-        {
-            const std::vector<std::vector<int>> hot = every_layer(all_experts());
-            auto hot_ffn = hot_ffn_for(hot, FormKind::bfp8_b);  // before the placement's prepare()
-            const Run r = run_placement(
-                "bfp8_b all Hot",
-                {.moe = {.forced = moe::forced_placement(mini_shape(), hot)}},
-                hot_ffn.get(),
-                FormKind::bfp8_b);
-            CHECK(r.hot_picks == r.picks);
-            check_emulation("bfp8_b all Hot", r, kEmuBound, true, FormKind::bfp8_b);
-        }
-        const std::vector<std::vector<int>> hot = every_layer({0, 2});
-        auto hot_ffn = hot_ffn_for(hot, FormKind::bfp8_b);
-        const Run r = run_placement(
-            "bfp8_b mixed",
-            {.moe = {.forced = moe::forced_placement(mini_shape(), hot)}},
-            hot_ffn.get(),
-            FormKind::bfp8_b);
-        CHECK(r.hot_picks > 0);
-        CHECK(r.hot_picks < r.picks);
-        check_emulation("bfp8_b mixed", r, kEmuBound, true, FormKind::bfp8_b);
-    }
-
-    TEST_CASE("bfp8_b: all Cold against the emulation; budget 0 bit for bit equal to all Cold") {
-        check_shape();
-        (void)direct_calls();
-        const Run cold = run_all_cold(FormKind::bfp8_b);
-        check_emulation("bfp8_b all Cold", cold, kEmuColdBound, false, FormKind::bfp8_b);
-        check_budget_zero(cold, FormKind::bfp8_b);
     }
 }

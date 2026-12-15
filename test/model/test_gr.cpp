@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's recipe and program skeleton (GR/SKELETON; src/model/dense/) on $TTIOM_QWEN4_MODEL_DIR: a Recipe of
+// Qwen's recipe and program skeleton (GR/SKELETON; src/model/dense/) on $TTIOM_MODEL: a Recipe of
 // layers {0, 3} (one GDN, one QSA layer) and the top, loaded once; its weights and memory report, the empty
 // SessionState, every slot's placeholder, GR's step tables at R 32 and 512, the chunk sets and StageEnv's weight
 // check. GR's stages: test_gr_stages.cpp; the final mix and head: test_gr_head.cpp.
@@ -30,14 +30,14 @@
 #include "device_fixture.hpp"
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/gdn_state.hpp"
+#include "model/dense/gguf_weights.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/recipe.hpp"
 #include "model/dense/testing.hpp"
 #include "model/model.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/memory_report.hpp"
-#include "ttiom/loader/device_pack.hpp"
-#include "ttiom/loader/model_dir.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/ops/row_write.hpp"
 
 namespace {
@@ -52,7 +52,7 @@ constexpr int kMissingLayer = 1;
 // The recipe of layers {0, 3} and the top, loaded once with no Engram layers, 3 state sets (the R 32 tables case's
 // Sessions); released before the device closes.
 struct Gr {
-    ttiom::ModelDir dir;
+    ttiom::GgufSet gguf;
     dense::Config config;
     std::unique_ptr<qwen4::Recipe> recipe;
     dense::MemoryReport report;
@@ -61,20 +61,23 @@ struct Gr {
 Gr& gr() {
     static Gr* g = [] {
         auto* s = new Gr{
-            .dir = ttiom::ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), qwen4::files()),
+            .gguf = ttiom::GgufSet(ttiom::test::require_path("TTIOM_MODEL")),
             .config = {},
             .recipe = nullptr,
             .report = {}};
         s->config.sessions = 3;
         s->recipe = std::make_unique<qwen4::Recipe>(
-            s->dir, s->config, qwen4::Precision{}, qwen4::RecipeOptions{.layers = std::vector<int>{0, 3}, .top = true});
+            s->gguf,
+            s->config,
+            qwen4::Precision{},
+            qwen4::RecipeOptions{.layers = std::vector<int>{0, 3}, .top = true});
         const dense::Context ctx{
             .device = device(),
-            .model_dir = &s->dir,
             .decode_rows = 32,
             .chunk_tokens = s->config.chunk_tokens,
             .upload = {},
-            .upload_sharded = {}};
+            .upload_sharded = {},
+            .gguf = &s->gguf};
         s->recipe->load(ctx, s->report);
         before_device_close([s] { delete s; });
         return s;
@@ -123,64 +126,70 @@ std::vector<std::uint32_t> iota(std::uint32_t first, std::uint32_t n) {
 
 }  // namespace
 
-TEST_CASE("load: layers {0, 3} but their Engram projections, the mixer and lm_head in chunks; no embed.weight") {
+TEST_CASE("load: layers {0, 3} but their Engram projections, the mixer and lm_head in chunks; no token_embd.weight") {
     const Gr& g = gr();
     const dense::Weights& w = g.recipe->weights();
-    const ttiom::DevicePack& pack = g.dir.device_pack();
+    const dense::GgufUploadPlan plan = qwen4::qwen4_gguf_plan(g.gguf, g.recipe->args(), false);
     const dense::ds::Device facts = dense::ds::device_facts(device());
     std::size_t uploaded = 0, bytes = 0;
-    const auto table = qwen4::dram_sharded_table(ttnn::DataType::BFLOAT8_B);
+    const auto table = qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16);
+    const auto tile_bytes = [](ttnn::DataType dtype) -> std::size_t {
+        return dtype == ttnn::DataType::FLOAT32 ? 4096U : 2048U;
+    };
     // A table weight's bytes as loaded: N padded to the plan's (one chunk); it is width-sharded in DRAM.
-    const auto loaded_bytes = [&](const ttiom::PackTensor& t, std::string_view key, const ttnn::Tensor& d) {
+    const auto loaded_bytes = [&](const dense::GgufTensorSpec& spec, std::string_view key, const ttnn::Tensor& d) {
+        const std::size_t r_tiles = (spec.rows + 31U) / 32U;
+        const std::size_t c_tiles = (spec.cols + 31U) / 32U;
         const dense::ds::Entry* e = dense::ds::entry(table, key);
         if (e == nullptr) {
             CHECK_FALSE(d.memory_config().is_sharded());
-            return std::size_t{t.bytes.size};
+            return r_tiles * c_tiles * tile_bytes(spec.dtype);
         }
-        const dense::ds::Plan p = dense::ds::plan(*e, t.shape[1], t.shape[2], facts, ttiom::to_data_type(t.format));
+        const dense::ds::Plan p = dense::ds::plan(*e, spec.rows, spec.cols, facts, spec.dtype);
         CHECK(d.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED);
         CHECK(d.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM);
         CHECK(d.logical_shape()[-1] == p.chunk_tiles * 32);
-        return std::size_t{t.bytes.size} / p.n_tiles * (std::size_t{p.chunk_tiles} * p.chunks);
+        return r_tiles * (std::size_t{p.chunk_tiles} * p.chunks) * tile_bytes(spec.dtype);
     };
     std::size_t sharded = 0;
-    for (const ttiom::PackTensor& t : pack.tensors()) {
-        CAPTURE(t.name);
-        if (const auto layer = dense::pack_layer(t.name)) {
-            const bool want = (layer->first == 0 || layer->first == 3) && !layer->second.starts_with("ple.");
+    for (const dense::GgufTensorSpec& spec : plan.tensors) {
+        CAPTURE(spec.internal_name);
+        if (const auto layer = dense::pack_layer(spec.internal_name)) {
+            const bool want = (layer->first == 0 || layer->first == 3);
             if (want) {
                 REQUIRE_NOTHROW((void)w.at(layer->first, layer->second));
                 ++uploaded;
-                bytes += loaded_bytes(t, layer->second, w.at(layer->first, layer->second));
+                bytes += loaded_bytes(spec, layer->second, w.at(layer->first, layer->second));
                 sharded += dense::ds::entry(table, layer->second) != nullptr ? 1 : 0;
             } else {
                 CHECK_THROWS_AS((void)w.at(layer->first, layer->second), std::out_of_range);
             }
-        } else if (t.name.starts_with("hyper_connection_mixer.")) {
-            REQUIRE_NOTHROW((void)w.top(t.name));
+        } else if (spec.internal_name.starts_with("hyper_connection_mixer.")) {
+            REQUIRE_NOTHROW((void)w.top(spec.internal_name));
             ++uploaded;
-            bytes += loaded_bytes(t, t.name, w.top(t.name));
-            sharded += dense::ds::entry(table, t.name) != nullptr ? 1 : 0;
-        } else if (t.name == "lm_head.weight") {
-            const auto head = qwen4::dram_sharded_table(ttiom::to_data_type(t.format));
-            const dense::ds::Entry* e = dense::ds::entry(head, t.name);
+            bytes += loaded_bytes(spec, spec.internal_name, w.top(spec.internal_name));
+            sharded += dense::ds::entry(table, spec.internal_name) != nullptr ? 1 : 0;
+        } else if (spec.internal_name == "lm_head.weight") {
+            const dense::ds::Entry* e = dense::ds::entry(table, spec.internal_name);
             REQUIRE(e != nullptr);
-            const dense::ds::Plan p = dense::ds::plan(*e, t.shape[1], t.shape[2], facts, ttiom::to_data_type(t.format));
-            const auto chunks = w.top_chunks(t.name);
+            const dense::ds::Plan p = dense::ds::plan(*e, spec.rows, spec.cols, facts, spec.dtype);
+            const auto chunks = w.top_chunks(spec.internal_name);
             REQUIRE(chunks.size() == e->chunks);
+            CHECK(chunks.size() == qwen4::head_chunks(ttnn::DataType::BFLOAT16));
             for (const ttnn::Tensor& c : chunks) {
-                CHECK(c.dtype() == ttiom::to_data_type(t.format));
+                CHECK(c.dtype() == spec.dtype);
                 CHECK(c.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED);
                 CHECK(c.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM);
                 CHECK(c.logical_shape()[-1] == p.chunk_tiles * 32);
             }
             ++uploaded;
-            bytes += t.bytes.size / p.n_tiles * (std::size_t{p.chunk_tiles} * p.chunks);  // ds pads N
+            bytes += ((spec.rows + 31U) / 32U) * (std::size_t{p.chunk_tiles} * p.chunks) * tile_bytes(spec.dtype);
         } else {
-            CHECK(t.name == "embed.weight");
-            CHECK_THROWS_AS((void)w.top(t.name), std::out_of_range);
+            FAIL("unexpected plan tensor: " << spec.internal_name);
         }
     }
+    CHECK_THROWS_AS((void)w.top("token_embd.weight"), std::out_of_range);
+    CHECK_THROWS_AS((void)w.top("embed.weight"), std::out_of_range);
     CHECK(w.size() == uploaded);
     // Layer 0 (GDN): GR down ×2, out_proj, in_proj_z, the Shared Expert's 3; layer 3 (QSA): GR down ×2, o, k, v, the
     // indexer, the Shared Expert's 3; the mixer's down. Every table Entry but lm_head.
@@ -366,7 +375,5 @@ TEST_CASE("StageEnv: a weight of a layer RecipeOptions left out is a logic_error
     CHECK_NOTHROW((void)env.weight(3, name));
     CHECK(logic_error_of([&] { (void)env.weight(kMissingLayer, name); }).find("layer 1") != std::string::npos);
     CHECK_NOTHROW((void)env.top("hyper_connection_mixer.hc_norm.weight"));
-    const ttiom::PackTensor* head = gr().dir.device_pack().find("lm_head.weight");
-    REQUIRE(head != nullptr);
-    CHECK(env.top_chunks("lm_head.weight").size() == qwen4::head_chunks(ttiom::to_data_type(head->format)));
+    CHECK(env.top_chunks("lm_head.weight").size() == qwen4::head_chunks(ttnn::DataType::BFLOAT16));
 }

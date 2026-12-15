@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's MoeStep on the real Coded Pack (007-QWEN4-35B/QWEN-STACK/MOE/MODEL): the MoE test kit at GR's
-// shape().moe with the MXFP4 Host Form on $TTIOM_QWEN4_MODEL_DIR's coded-pack.gguf, fed refdata-qwen4's golden
-// ffn.x, router.picks and router.weights at qwen4-fast's layers and calls (the distinct steps of its schedules: s1 at
-// {0, 1, 2, 3, 39}, l1 from 2,048 at {3, 39}). One MoeStep per placement over all selected layers (all Hot: every
-// expert the layer's calls pick; mixed: every second of them by pick count; all Cold: no slot; budget 0: the default
-// policy with no cache), in two phases:
+// Qwen's MoeStep on the portable GGUF ($TTIOM_MODEL): the MoE test kit at GR's shape().moe with MXFP4 on
+// $TTIOM_MODEL, fed refdata-qwen4's golden ffn.x, router.picks and router.weights at qwen4-fast's layers and calls
+// (the distinct steps of its schedules: s1 at {0, 1, 2, 3, 39}, l1 from 2,048 at {3, 39}). One MoeStep per placement
+// over all selected layers (all Hot: every expert the layer's calls pick; mixed: every second of them by pick count;
+// all Cold: no slot; budget 0: the default policy with no cache), in two phases:
 // - direct: MoeStep's hook phases called directly (test/moe/support/direct_call.hpp), each call against the separate
 //   Hot + Cold sums of its split, DEVEXP's fp32 emulation on the Coded Pack's pages, and (all Hot) golden routed.out;
 //   budget 0 bit for bit against all Cold;
@@ -47,7 +46,6 @@
 #include "moe_step_kit.hpp"
 #include "temp_dir.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
-#include "ttiom/host/host_form.hpp"
 
 namespace {
 
@@ -266,7 +264,7 @@ moe::DirectCalls& direct_calls() { return moe::direct_calls(dim(), top_k(), {t::
 
 std::unique_ptr<moe::MoeStepKit> kit(moe::MoeStepOptions o) {
     o.placement.profile.shipped = uniform_profile();
-    return moe::kit_or_skip(fixture().dir(), moe::KitForm{.shape = shape(), .kind = ttiom::host::FormKind::mxfp4}, o);
+    return moe::kit_or_skip(fixture().gguf(), shape(), o);
 }
 
 moe::MoeStepOptions forced(std::vector<int> (*placement)(int)) {
@@ -300,10 +298,8 @@ const std::vector<float>& emulated(std::size_t si, int layer, std::size_t ci) {
     auto it = cache.find(key);
     if (it == cache.end()) {
         const auto t0 = Clock::now();
-        it = cache
-                 .emplace(
-                     key, moe::emulate(fixture().dir().coded_pack(), shape(), layer, calls(si, layer), kEmulationGroup))
-                 .first;
+        auto emu = moe::emulate(fixture().gguf(), shape(), layer, calls(si, layer), kEmulationGroup);
+        it = cache.emplace(key, std::move(emu)).first;
         std::clog << "qwen4_moe_direct emulation " << sets()[si].set << " L" << layer << ": " << seconds_since(t0)
                   << " s\n";
     }
@@ -537,7 +533,7 @@ Run run_placement(const char* name, const moe::MoeStepOptions& options, HotExper
     Run run;
     auto k = kit(options);
     MoeStep& m = k->step();
-    m.prepare(moe::direct_context(fixture().dir(), t::kDecodeR, t::kChunkR, "qwen4_moe_direct"));
+    m.prepare(moe::direct_context(fixture().gguf(), t::kDecodeR, t::kChunkR, "qwen4_moe_direct"));
     m.load_initial_experts(true);
     const double prepared = seconds_since(t0);
     direct_phase(name, m, *k, hot_ffn, run);

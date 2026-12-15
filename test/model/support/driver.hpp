@@ -32,7 +32,7 @@
 #include "model/selection.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/memory_report.hpp"
-#include "ttiom/loader/model_dir.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::test::qwen4 {
 
@@ -56,18 +56,18 @@ struct FixtureOptions {
     std::string kv_format{};                // model_keys["qwen4.kv_format"]; empty: the default (bfp8_b)
 };
 
-// The device, $TTIOM_QWEN4_MODEL_DIR and a loaded Recipe of the chosen layers: one per distinct options per binary,
+// The device, $TTIOM_MODEL and a loaded Recipe of the chosen layers: one per distinct options per binary,
 // opened on first use and released before the device closes.
 class Fixture {
 public:
     static Fixture& get(const FixtureOptions&);
 
-    const ModelDir& dir() const { return *dir_; }
+    const GgufSet& gguf() const { return *gguf_; }
     const ttiom::dense::Config& config() const { return config_; }
     q::Recipe& recipe() { return *recipe_; }
     const std::vector<int>& engram_layers() const { return engram_layers_; }
     const ttiom::dense::MemoryReport& load_report() const { return load_report_; }  // Recipe::load's
-    const ttiom::dense::EmbeddingTable& embedding();  // embed.weight in RAM (1 GB), read on first use
+    const ttiom::dense::EmbeddingTable& embedding();  // token_embd.weight in RAM (1 GB), read on first use
 
     Fixture(const Fixture&) = delete;
     Fixture& operator=(const Fixture&) = delete;
@@ -76,7 +76,7 @@ public:
 private:
     explicit Fixture(const FixtureOptions&);
 
-    std::unique_ptr<ModelDir> dir_;
+    std::unique_ptr<GgufSet> gguf_;
     ttiom::dense::Config config_;
     std::unique_ptr<q::Recipe> recipe_;
     std::vector<int> engram_layers_;

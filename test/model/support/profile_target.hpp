@@ -73,7 +73,7 @@ struct TargetOptions {
 
 class Qwen4Target {
 public:
-    Qwen4Target(const std::filesystem::path& model_dir, const TargetOptions&);
+    Qwen4Target(const std::filesystem::path& model_path, const TargetOptions&);
     ~Qwen4Target();
     Qwen4Target(const Qwen4Target&) = delete;
     Qwen4Target& operator=(const Qwen4Target&) = delete;

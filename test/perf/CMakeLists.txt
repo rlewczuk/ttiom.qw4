@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# segment_profile (docs/PERF.md § Segment profiles): the Traced Segments and eager prefill chunks of the Model
-# Directory's stack (--model-dir) under tt-metal's device profiler, opt-in.
+# segment_profile (docs/PERF.md § Segment profiles): the Traced Segments and eager prefill chunks of the portable
+# GGUF's stack (--model) under tt-metal's device profiler, opt-in.
 add_executable(test_segment_profile
         segment_profile.cpp
 )
@@ -38,9 +38,9 @@ target_compile_definitions(test_segment_profile
 #   TTIOM_SEGMENT_PROFILE_ARGS='--mode prefill --position 126976 --position-fill jump' (the deep position, a jump)
 # The path option reaches the test in its environment, so a shell names it.
 ttiom_add_test(NAME segment_profile_qwen4
-               COMMAND sh -c "exec \"\$0\" --tracy --model-dir \"\$TTIOM_QWEN4_MODEL_DIR\" --mode all \"\$@\""
+               COMMAND sh -c "exec \"\$0\" --tracy --model \"\$TTIOM_MODEL\" --mode all \"\$@\""
                        $<TARGET_FILE:test_segment_profile>
-               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL)
 set_property(TEST segment_profile_qwen4 APPEND PROPERTY ENVIRONMENT_MODIFICATION
              TRACY_PORT=set:8786 TRACY_SYMBOL_OFFLINE_RESOLVE=set:1)
 set_tests_properties(segment_profile_qwen4 PROPERTIES FAIL_REGULAR_EXPRESSION "markers were dropped")

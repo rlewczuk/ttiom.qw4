@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// RUNTIME/ENGINE: the engine on Qwen's Model Directory. engine: build/ttiom through Subprocess (test/engine's
-// spawn_engine), one 32-token greedy request at Qwen's defaults; the protocol, the startup lines and a decode step's
-// transfer counts. engine_repro: ttiom-eval repro's method in process (support/engine_run.hpp; build/ttiom emits no
-// logits): Reproducible Mode, two generates on engine A and one on a fresh engine B, the ids and the 16 fixed ids'
-// score logits bitwise equal. engine_bfp8: build/ttiom at host.form bfp8_b (QWEN-RUNS/8BIT). Run: see the entries'
-// registrations (CMakeLists.txt).
+// RUNTIME/ENGINE: the engine on Qwen's portable GGUF ($TTIOM_MODEL). engine: build/ttiom through Subprocess
+// (test/engine's spawn_engine), one 32-token greedy request at Qwen's defaults; the protocol, the startup lines and
+// a decode step's transfer counts. engine_repro: ttiom-eval repro's method in process (support/engine_run.hpp;
+// build/ttiom emits no logits): Reproducible Mode, two generates on engine A and one on a fresh engine B, the ids
+// and the 16 fixed ids' score logits bitwise equal. Run: see the entries' registrations (CMakeLists.txt).
 
 #include <doctest/doctest.h>
 
@@ -60,7 +59,7 @@ constexpr auto kEngineDeadline = std::chrono::seconds(120);
 }  // namespace
 
 TEST_CASE("engine") {
-    const std::filesystem::path model = eng::model_dir_or_skip("TTIOM_QWEN4_MODEL_DIR");
+    const std::filesystem::path model = eng::model_or_skip("TTIOM_MODEL");
     const auto t0 = std::filesystem::file_time_type::clock::now();
     const eng::KeptRunDir kept("qwen4-engine");
     const json request{
@@ -71,7 +70,7 @@ TEST_CASE("engine") {
         {"temperature", 0},
         {"ignore_eos", true}};
     const eng::EngineRun r = eng::spawn_engine(
-        {"--model-dir", model.string(), "--set", "memory.cap_mib=131072", "--set", "moe.host_fill=false"},
+        {"--model", model.string(), "--set", "memory.cap_mib=131072", "--set", "moe.host_fill=false"},
         {request},
         kept.dir,
         kEngineDeadline);
@@ -144,91 +143,7 @@ TEST_CASE("engine") {
     // layer has Cold picks at nearly every step, so the extra region shows.
     CHECK(total("l3") <= (40 * static_cast<long long>(steps)) + 1);
 
-    eng::check_unchanged_since(model, t0);
-}
-
-namespace {
-
-// qwen4_engine_bfp8's run, below its ctest TIMEOUT (180 s), so a hang reports its own message and keeps the run dir.
-constexpr auto kBfp8Deadline = std::chrono::seconds(165);
-
-}  // namespace
-
-// QWEN-RUNS/8BIT: host.form bfp8_b, Qwen's defaults otherwise (memory.cap_mib 131,072): to ready on
-// coded-pack-bfp8.gguf, one Host Cache class of the BFP8_b record's slot (3,342,336 B), and both Hot and Cold picks in
-// a 32-token greedy.
-TEST_CASE("engine_bfp8") {
-    const std::filesystem::path model = eng::model_dir_or_skip("TTIOM_QWEN4_MODEL_DIR");
-    const auto t0 = std::filesystem::file_time_type::clock::now();
-    const eng::KeptRunDir kept("qwen4-engine-bfp8");
-    const json request{
-        {"type", "generate"},
-        {"id", "p"},
-        {"text", "The capital of France is"},
-        {"max_tokens", 32},
-        {"temperature", 0},
-        {"ignore_eos", true}};
-    const auto started = std::chrono::steady_clock::now();
-    const eng::EngineRun r = eng::spawn_engine(
-        {"--model-dir", model.string(), "--set", "memory.cap_mib=131072", "--set", "host.form=bfp8_b"},
-        {request},
-        kept.dir,
-        kBfp8Deadline);
-    CHECK(r.exit_code == 0);
-    check_no_failure(r);
-    for (const std::string& p : r.strict_problems) {
-        FAIL_CHECK(p);
-    }
-    const auto configs = r.of("config");
-    REQUIRE(configs.size() == 1);
-    CHECK(configs[0].at("config").at("host.form") == "bfp8_b");
-
-    const auto ledger = r.of("memory_ledger");
-    REQUIRE(ledger.size() == 1);
-    const json& host_cache = ledger[0].at("host_cache");
-    MESSAGE("memory_ledger host_cache: ", host_cache.dump(), ", anonymous ", ledger[0].at("anonymous"));
-    for (const json& e : ledger[0].at("entries")) {
-        MESSAGE("memory_ledger ", e.at("name").get<std::string>(), ": ", e.at("bytes").get<std::uint64_t>(), " B");
-    }
-    REQUIRE(host_cache.at("classes").size() == 1);
-    CHECK(host_cache.at("classes")[0].at("slot_bytes") == 3342336);
-
-    const auto ready = r.of("ready");
-    REQUIRE(ready.size() == 1);
-    CHECK(ready[0].at("context_length") == 131072);
-    MESSAGE(
-        "ready: cache_slots ",
-        ready[0].at("cache_slots"),
-        ", kv_mib ",
-        ready[0].at("kv_mib"),
-        "; cache_loaded ",
-        r.of("cache_loaded").empty() ? json() : r.of("cache_loaded")[0]);
-
-    const json f = r.final_of("p");
-    REQUIRE(f.is_object());
-    CHECK(f.at("completion_tokens") == 32);
-    const json& stats = f.at("stats");
-    const auto hot = stats.at("hot_picks").get<std::uint64_t>();
-    const auto cold = stats.at("host_picks").get<std::uint64_t>() + stats.at("offline_picks").get<std::uint64_t>();
-    MESSAGE(
-        "\"",
-        r.text("p"),
-        "\" in ",
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(),
-        " s; hot_picks ",
-        hot,
-        ", host_picks ",
-        stats.at("host_picks"),
-        ", offline_picks ",
-        stats.at("offline_picks"),
-        ", decode_tok_s ",
-        f.at("timings").at("decode_tok_s"),
-        ", prefill_tok_s ",
-        f.at("timings").value("prefill_tok_s", json()));
-    CHECK(hot > 0);
-    CHECK(cold > 0);
-
-    eng::check_unchanged_since(model, t0);
+    eng::check_unchanged_since(model.parent_path(), t0);
 }
 
 namespace {
@@ -436,7 +351,7 @@ TEST_CASE("engine_repro_tier") {
 // Usage Profile at its default; 8,192-token prompt and 64 decode steps (max_tokens 65) with zero Cold picks and
 // cold_ms == 0 in every phase.
 TEST_CASE("all_hot_256k") {
-    const std::filesystem::path model = eng::model_dir_or_skip("TTIOM_QWEN4_MODEL_DIR");
+    const std::filesystem::path model = eng::model_or_skip("TTIOM_MODEL");
     const std::filesystem::path ids_path =
         std::filesystem::path(TTIOM_SOURCE_DIR) / "python/src/ttiom/eval/data/qwen4/speed-prompt.ids.json";
     std::ifstream ids_file(ids_path);
@@ -469,7 +384,7 @@ TEST_CASE("all_hot_256k") {
         REQUIRE_MESSAGE(line.has_value(), "no cache_loaded before request");
     };
     const eng::EngineRun r = eng::spawn_engine(
-        {"--model-dir", model.string(), "--set", "context_length=262144"}, {request}, kept.dir, kAllHotDeadline, hooks);
+        {"--model", model.string(), "--set", "context_length=262144"}, {request}, kept.dir, kAllHotDeadline, hooks);
     CHECK(r.exit_code == 0);
     check_no_failure(r);
     for (const std::string& p : r.strict_problems) {
@@ -479,7 +394,6 @@ TEST_CASE("all_hot_256k") {
     const auto configs = r.of("config");
     REQUIRE(configs.size() == 1);
     CHECK(configs[0].at("hardware").at("model") == "qwen4");
-    CHECK(configs[0].at("config").at("host.form") == "mxfp4");
     CHECK(configs[0].at("config").at("qwen4.kv_format") == "bfp8_b");
     for (const auto& [k, src] : configs[0].at("source").items()) {
         // spawn_engine redirects placement.profile.learned to a temp file so tests never touch the model dir.
@@ -524,5 +438,5 @@ TEST_CASE("all_hot_256k") {
         r.seconds,
         " s");
 
-    eng::check_unchanged_since(model, t0);
+    eng::check_unchanged_since(model.parent_path(), t0);
 }

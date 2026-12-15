@@ -152,9 +152,9 @@ private:
 
 FullStack::FullStack(const FullStackOptions& o) {
     const auto t0 = std::chrono::steady_clock::now();
-    dir_ = std::make_unique<ModelDir>(ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), q::files()));
-    policy_ = q::engram_policy(*dir_);
-    engram_ = std::make_unique<ttiom::engram::EngramStage>(dir_->engram(), *policy_, ttiom::engram::Config{});
+    gguf_ = std::make_unique<GgufSet>(ttiom::test::require_path("TTIOM_MODEL"));
+    policy_ = q::engram_policy(*gguf_);
+    engram_ = std::make_unique<ttiom::engram::EngramStage>(*gguf_, *policy_, ttiom::engram::Config{});
     config_ = ttiom::dense::Config{
         .context_length = o.context_length,
         .chunk_tokens = o.chunk_tokens,
@@ -166,15 +166,15 @@ FullStack::FullStack(const FullStackOptions& o) {
     if (o.kv_format) {
         config_.kv_format = *o.kv_format;
     }
-    ttiom::dense::MoeHook& moe = o.moe ? o.moe(*dir_) : zero_;
+    ttiom::dense::MoeHook& moe = o.moe ? o.moe(*gguf_) : zero_;
     if (o.pool) {
         config_.pool = o.pool();
     }
     moe_log_ = std::make_unique<LoggingMoe>(moe, calls_, o.chunk_tokens);
     engram_log_ = std::make_unique<LoggingEngram>(*engram_, calls_, o.chunk_tokens);
-    std::unique_ptr<q::Recipe> recipe = q::open_recipe(*dir_, config_);
+    std::unique_ptr<q::Recipe> recipe = q::open_recipe(*gguf_, config_);
     recipe_ = recipe.get();
-    stack_ = ttiom::dense::LayerStack::open(device(), *dir_, config_, std::move(recipe), *moe_log_, engram_log_.get());
+    stack_ = ttiom::dense::LayerStack::open(device(), *gguf_, config_, std::move(recipe), *moe_log_, engram_log_.get());
     ttiom::dense::testing::set_replay(*stack_, o.replay);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::ostringstream line;

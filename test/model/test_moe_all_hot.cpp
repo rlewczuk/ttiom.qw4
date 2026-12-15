@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // All of Qwen's 10,240 Routed Experts Hot under the default policy (007-QWEN4-35B/QWEN-STACK/MOE/MODEL): the MoE test
-// kit at GR's shape().moe (a host-only Recipe of $TTIOM_QWEN4_MODEL_DIR, no dense weights loaded) with the MXFP4 Host
-// Form, MoeOptions{} (not forced), cache.budget_mib "auto" and the uniform Usage Profile (40 × 256 at k 8). After the
+// kit at GR's shape().moe (a host-only Recipe of $TTIOM_MODEL, no dense weights loaded) with MXFP4, MoeOptions{}
+// (not forced), cache.budget_mib "auto" and the uniform Usage Profile (40 × 256 at k 8). After the
 // initial load every (layer, expert) has an Expert Cache slot, and s1's chunk-schedule calls (the 96-row Chunk at R
 // 512, 8 Decode steps) with golden ffn.x, router.picks and router.weights at all 40 layers give hot_picks =
 // routed_picks, host_picks = offline_picks = 0. Prints the largest S_l, the scan bytes, the initial load time and, per
@@ -30,7 +30,7 @@
 #include "temp_dir.hpp"
 #include "test_paths.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
-#include "ttiom/host/host_form.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/perf/breakdown.hpp"
 
@@ -49,15 +49,14 @@ constexpr int kChunkR = 512;
 
 double seconds_since(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
 
-const ttiom::ModelDir& model_dir() {
-    static const ttiom::ModelDir dir =
-        ttiom::ModelDir::open(ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR"), q::files());
-    return dir;
+const ttiom::GgufSet& model_gguf() {
+    static const ttiom::GgufSet gguf(ttiom::test::require_path("TTIOM_MODEL"));
+    return gguf;
 }
 
 // GR's shape().moe from a Recipe made on the host only (check_args included; no load).
 const ttiom::moe::MoeShape& shape() {
-    static const ttiom::moe::MoeShape s = q::Recipe(model_dir(), ttiom::dense::Config{}, q::Precision{}).moe_shape();
+    static const ttiom::moe::MoeShape s = q::Recipe(model_gguf(), ttiom::dense::Config{}, q::Precision{}).moe_shape();
     return s;
 }
 
@@ -101,9 +100,9 @@ TEST_SUITE("model") {
             moe::write_uniform_profile(tmp.path("MOE-MODEL-uniform.profile"), s.layers, s.experts, s.k);
         ttiom::perf::Breakdown breakdown;
         o.moe.breakdown = &breakdown;
-        auto k = moe::kit_or_skip(model_dir(), {.shape = s, .kind = ttiom::host::FormKind::mxfp4}, o);
+        auto k = moe::kit_or_skip(model_gguf(), s, o);
         MoeStep& m = k->step();
-        m.prepare(moe::direct_context(model_dir(), kDecodeR, kChunkR, "qwen4_moe_all_hot"));
+        m.prepare(moe::direct_context(model_gguf(), kDecodeR, kChunkR, "qwen4_moe_all_hot"));
         const auto t1 = Clock::now();
         m.load_initial_experts(true);
         const double load = seconds_since(t1);

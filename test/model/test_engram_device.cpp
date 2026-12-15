@@ -417,13 +417,12 @@ TEST_CASE("engram: a chunk step and a 32-row step allocate nothing after the war
     CHECK(without.recipe().session_state().engram == nullptr);
 }
 
-TEST_CASE("engram: the production hook over engram.gguf and engram_policy, s1 Chunk [0, 64)") {
+TEST_CASE("engram: the production hook over GgufSet and engram_policy, s1 Chunk [0, 64)") {
     t::Fixture& f = engram_fixture();
     t::Driver d(f, "s1", kLayer);
-    const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f.dir());
+    const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f.gguf());
     REQUIRE(policy != nullptr);
-    t::EngramHook hook(
-        f, std::make_unique<ttiom::engram::EngramStage>(f.dir().engram(), *policy, ttiom::engram::Config{}));
+    t::EngramHook hook(f, std::make_unique<ttiom::engram::EngramStage>(f.gguf(), *policy, ttiom::engram::Config{}));
     hook.stage().reset(0);
     history(f).reset(0);
     const t::Schedule s{0, {{t::Shape::Chunk, 0, 64}}};

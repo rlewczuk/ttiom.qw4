@@ -39,7 +39,6 @@
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/engram/engram.hpp"
 #include "ttiom/engram/lookup.hpp"
-#include "ttiom/loader/model_dir.hpp"
 #include "test_paths.hpp"
 #include "model/dense/recipe.hpp"
 #include "model/model.hpp"

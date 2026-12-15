@@ -28,7 +28,6 @@
 #include "qsa_picks.hpp"
 #include "rope_permutation.hpp"
 #include "temp_dir.hpp"
-#include "ttiom/host/host_form.hpp"
 
 namespace ttiom::test::qwen4 {
 
@@ -402,16 +401,16 @@ std::unique_ptr<LayersStack> LayersStack::open(const LayersOptions& o) {
 LayersStack::LayersStack(const LayersOptions& o) : options_(o) {
     const auto t0 = std::chrono::steady_clock::now();
     FullStackOptions fo{.fp32 = o.fp32, .kv_format = o.kv_format, .replay = false};
-    fo.moe = [this](const ModelDir& dir) -> ttiom::dense::MoeHook& {
+    fo.moe = [this](const GgufSet& model) -> ttiom::dense::MoeHook& {
         ttiom::dense::MoeHook* inner = &zero_;
         if (options_.routed == Routed::real) {
             // GR's shape().moe from a host-only Recipe (no load), as test_moe_all_hot.cpp.
-            const ttiom::moe::MoeShape shape = q::Recipe(dir, ttiom::dense::Config{}, q::Precision{}).moe_shape();
+            const ttiom::moe::MoeShape shape = q::Recipe(model, ttiom::dense::Config{}, q::Precision{}).moe_shape();
             tmp_ = std::make_unique<TempDir>();
             moe::MoeStepOptions mo;
             mo.placement.profile.shipped =
                 moe::write_uniform_profile(tmp_->path("LAYERS-uniform.profile"), shape.layers, shape.experts, shape.k);
-            kit_ = moe::kit_or_skip(dir, {.shape = shape, .kind = ttiom::host::FormKind::mxfp4}, mo);
+            kit_ = moe::kit_or_skip(model, shape, mo);
             inner = &kit_->step();
         }
         picks_ = std::make_unique<PicksHook>(*inner, eager_);
@@ -745,16 +744,8 @@ FreeResult free(LayersStack& ls, const Run& run) {
         throw std::runtime_error("free: " + g.set() + "'s ceiling report has no free prefill logits");
     }
     const std::int64_t first_report = *std::min_element(prefill->positions.begin(), prefill->positions.end());
-    // The mean KL's host reference h is of one Coded Pack; with Routed Experts zeroed there is none (c alone).
+    // The mean KL's host reference h is of one MXFP4 quant; with Routed Experts zeroed there is none (c alone).
     const bool real = ls.routed() == Routed::real;
-    if (real) {
-        if (const std::optional<std::string> miss =
-                free_ref_pack_miss(ls.full().dir().coded_pack().metadata().get<std::string>("ttiom-coded.quant"))) {
-            const std::string line = *miss + "  MISS";
-            std::cout << line << "\n";
-            res.misses.push_back(line);
-        }
-    }
     for (const Schedule& s : run.schedules) {
         const auto t0 = std::chrono::steady_clock::now();
         ls.start_at(g, s.from_state);

@@ -24,7 +24,7 @@
 #include "moe_step_kit.hpp"
 #include "model/layer_kind.hpp"
 #include "ttiom/engine/kv_policy.hpp"
-#include "ttiom/host/host_form.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::test::perf {
 
@@ -33,10 +33,10 @@ namespace q = ttiom::models::qwen4;
 namespace moe = ttiom::test::moe;
 }  // namespace
 
-Qwen4Target::Qwen4Target(const std::filesystem::path& dir, const TargetOptions&) {
-    ::setenv("TTIOM_QWEN4_MODEL_DIR", dir.c_str(), 1);  // FullStack's
-    const ModelDir model_dir = ModelDir::open(dir, q::files());
-    args_ = q::Qwen4Args::read(model_dir.device_pack());
+Qwen4Target::Qwen4Target(const std::filesystem::path& model_path, const TargetOptions&) {
+    ::setenv("TTIOM_MODEL", model_path.c_str(), 1);  // FullStack's
+    const GgufSet gguf(model_path);
+    args_ = q::Qwen4Args::from_gguf(gguf);
 }
 
 Qwen4Target::~Qwen4Target() {
@@ -81,14 +81,14 @@ void Qwen4Target::check(const TargetOptions& o) const {
 
 ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMoe& hook) {
     qwen4::FullStackOptions fo{.sessions = o.sessions, .context_length = o.context};
-    fo.moe = [&](const ModelDir& dir) -> ttiom::dense::MoeHook& {
+    fo.moe = [&](const GgufSet& model) -> ttiom::dense::MoeHook& {
         // GR's moe_shape() from a host-only Recipe (no load), as qwen4_moe_all_hot.
-        const ttiom::moe::MoeShape shape = q::Recipe(dir, ttiom::dense::Config{}, q::Precision{}).moe_shape();
+        const ttiom::moe::MoeShape shape = q::Recipe(model, ttiom::dense::Config{}, q::Precision{}).moe_shape();
         moe::MoeStepOptions mo;
         mo.placement.profile.shipped =
             moe::write_uniform_profile(o.out / "qwen4-uniform.profile", shape.layers, shape.experts, shape.k);
         mo.moe.breakdown = o.breakdown;
-        kit_ = moe::kit_or_skip(dir, {.shape = shape, .kind = ttiom::host::FormKind::mxfp4}, mo);
+        kit_ = moe::kit_or_skip(model, shape, mo);
         experts_ = shape.experts;
         hook.wrap(kit_->step());
         return hook;
@@ -110,7 +110,7 @@ ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMo
             "qwen4: " + std::to_string(missing) + " (layer, expert) without an Expert Cache slot: not all Hot");
     }
     before_ = kit_->step().counters();
-    history_ = q::engram_policy(full_->dir())->history();
+    history_ = q::engram_policy(full_->gguf())->history();
     return full_->stack();
 }
 

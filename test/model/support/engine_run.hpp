@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The in-process engine harness on Qwen4 (RUNTIME/ENGINE § Harness; reused by QWEN-STACK/ASSEMBLY): runs Engine over
-// make_device_backend on $TTIOM_QWEN4_MODEL_DIR with requests from a driver thread and score logits after run().
+// make_device_backend on $TTIOM_MODEL with requests from a driver thread and score logits after run().
 
 #pragma once
 
@@ -30,11 +30,8 @@ namespace ttiom::test::qwen4 {
 using Ids = std::vector<std::int32_t>;
 using Lines = std::vector<nlohmann::json>;
 
-// $TTIOM_QWEN4_MODEL_DIR; std::exit(77) (ctest's skip) without its manifest.json.
-std::filesystem::path qwen4_model_dir_or_skip();
-
-// A finished Config on this machine's hardware table and topology (ConfigOptions{}), model_dir from
-// $TTIOM_QWEN4_MODEL_DIR, then `sets` in order.
+// A finished Config on this machine's hardware table and topology (ConfigOptions{}), model from
+// $TTIOM_MODEL, then `sets` in order.
 ttiom::engine::Config qwen4_engine_config(const std::vector<std::string>& sets);
 
 // qwen4_engine_repro's sets, and ASSEMBLY's base for its Prompt Cache runs.

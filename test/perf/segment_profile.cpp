@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// segment_profile (docs/PERF.md § Segment profiles): runs the Traced Segments of the Model Directory's 40-layer stack
+// segment_profile (docs/PERF.md § Segment profiles): runs the Traced Segments of the portable GGUF's 40-layer stack
 // (Config{} or the options' sessions and context; Qwen4Target in profile_target.hpp with every Routed Expert Hot), one
 // Session decoding alone at a chosen slot and position, or prefilling eager chunks, under tt-metal's device profiler
 // and writes a run directory for python -m ttiom.perf.segment_report.
@@ -64,6 +64,7 @@
 #include "test_paths.hpp"
 #include "test_times.hpp"
 #include "ttiom/dense/layer_stack.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "model/model.hpp"
 #include "ttiom/perf/breakdown.hpp"
 
@@ -85,7 +86,7 @@ struct Options {
     int replays = 5, steps = 8, warmup = 3, chunks = 1;
     std::optional<std::string> segments;  // nullopt: the target's default
     bool profiler = true, tracy = false, list = false;
-    std::optional<std::filesystem::path> out, model_dir;
+    std::optional<std::filesystem::path> out, model_path;
     int program_support =
         20000;  // TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT: programs per core between reads (a step: 13,143)
     int sessions = 1, slot = 0, position = 0;  // the measured Session: its slot and its first Decode position
@@ -154,8 +155,8 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
                 throw std::invalid_argument("--position-fill is prefill or jump, not '" + v + "'");
             }
             options.jump = v == "jump";
-        } else if (a == "--model-dir") {
-            options.model_dir = value();
+        } else if (a == "--model") {
+            options.model_path = value();
         } else if (a == "--segments") {
             options.segments = value();
         } else if (a == "--profiler") {
@@ -316,16 +317,20 @@ void check_session_options() {
     target->check(target_options());
 }
 
-// The Model Directory's Qwen4 target after checking its manifest. Exit 77 (ctest's skip) while the directory holds no
-// manifest.json, as dense::model_dir().
-std::unique_ptr<tp::Qwen4Target> make_target(const std::filesystem::path& dir) {
-    if (!std::filesystem::exists(dir / "manifest.json")) {
-        std::cerr << "skipped: no " << (dir / "manifest.json").string() << "\n";
+// The portable GGUF's Qwen4 target after checking its architecture. Exit 77 (ctest's skip) while no regular file
+// exists at `path`.
+std::unique_ptr<tp::Qwen4Target> make_target(const std::filesystem::path& path) {
+    if (!std::filesystem::is_regular_file(path)) {
+        std::cerr << "skipped: no regular file at " << path.string() << "\n";
         std::exit(77);
     }
-    const std::string name = json::parse(std::ifstream(dir / "manifest.json")).at("model").get<std::string>();
-    ttiom::models::qwen4::check_manifest_name(name);
-    return std::make_unique<tp::Qwen4Target>(dir, target_options());
+    const ttiom::GgufSet gguf(path);
+    const std::string arch = gguf.metadata().get<std::string>("general.architecture");
+    if (arch != "qwen4exp") {
+        throw std::invalid_argument(
+            "segment_profile: " + path.string() + ": general.architecture is \"" + arch + "\"; expected \"qwen4exp\"");
+    }
+    return std::make_unique<tp::Qwen4Target>(path, target_options());
 }
 
 // The profiler's environment: set (on) or unset (off), before the first tt-metal call.
@@ -1058,10 +1063,10 @@ int main(int argc, char** argv) {
     std::vector<std::string> rest;
     try {
         rest = parse_options(args);
-        if (!options.model_dir) {
-            options.model_dir = ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR");
+        if (!options.model_path) {
+            options.model_path = ttiom::test::require_path("TTIOM_MODEL");
         }
-        target = make_target(*options.model_dir);
+        target = make_target(*options.model_path);
         n_layers = target->layers();
         if (!options.segments) {
             options.segments = target->default_segments();
@@ -1102,7 +1107,7 @@ int main(int argc, char** argv) {
             {"build_type", TTIOM_BUILD_TYPE},
             {"args", args_seen},
             {"model", target->model()},
-            {"model_dir", options.model_dir->string()},
+            {"model_path", options.model_path->string()},
             {"mode", kModeNames[static_cast<std::size_t>(options.mode)]},
             {"replays", options.replays},
             {"steps", options.steps},

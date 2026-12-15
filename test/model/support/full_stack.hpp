@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's 40-layer LayerStack on the device fixture: $TTIOM_QWEN4_MODEL_DIR, the production EngramStage over its Engram
-// File, the recipe from models::qwen4::model().open_recipe, so qwen4.fp32 and qwen4.kv_format reach the stages through
+// Qwen's 40-layer LayerStack on the device fixture: $TTIOM_MODEL, the production EngramStage over its GgufSet,
+// the recipe from models::qwen4::open_recipe, so qwen4.fp32 and qwen4.kv_format reach the stages through
 // Config::model_keys. Routed Experts zeroed (ZeroMoe) unless the caller gives its own hook. The one 40-layer open of
 // the support library. Both hooks reach the stack through forwarders that log every call (calls()).
 
@@ -23,7 +23,7 @@
 #include "replay_compare.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/engram/engram.hpp"
-#include "ttiom/loader/model_dir.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::host {
 class ThreadPool;
@@ -74,9 +74,9 @@ struct FullStackOptions {
     std::optional<std::string> fp32{};       // qwen4.fp32 in Config::model_keys; nullopt: the registry default
     std::optional<std::string> kv_format{};  // qwen4.kv_format likewise
     bool replay = true;                      // dense::testing::set_replay after open
-    // The stack's MoE hook, made after the directory opens and before LayerStack::open (it outlives the stack); empty:
+    // The stack's MoE hook, made after the GgufSet opens and before LayerStack::open (it outlives the stack); empty:
     // the stack's own ZeroMoe.
-    std::function<ttiom::dense::MoeHook&(const ModelDir&)> moe{};
+    std::function<ttiom::dense::MoeHook&(const GgufSet&)> moe{};
     // Optional worker pool for dense::Config::pool, resolved after `moe` runs (it outlives the stack).
     std::function<ttiom::host::ThreadPool*()> pool{};
 };
@@ -91,14 +91,14 @@ public:
     ttiom::dense::LayerStack& stack() { return *stack_; }
     ttiom::engram::EngramStage& engram() { return *engram_; }
     const ttiom::dense::TraceStats& traces() const;
-    const ModelDir& dir() const { return *dir_; }
+    const GgufSet& gguf() const { return *gguf_; }
     models::qwen4::Recipe& recipe() { return *recipe_; }  // owned by the stack
     const ttiom::dense::Config& config() const { return config_; }
     std::vector<HookCall>& calls() { return calls_; }  // every hook call since open began; the test clears it
     void reset(int session);                           // stack().reset(s) and the Engram's per-Session reset
 
 private:
-    std::unique_ptr<ModelDir> dir_;
+    std::unique_ptr<GgufSet> gguf_;
     std::unique_ptr<ttiom::engram::HashPolicy> policy_;
     std::unique_ptr<ttiom::engram::EngramStage> engram_;
     ZeroMoe zero_;

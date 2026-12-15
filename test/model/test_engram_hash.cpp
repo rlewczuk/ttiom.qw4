@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's Engram HashPolicy on the real Model Directory ($TTIOM_QWEN4_MODEL_DIR) against HF's golden s1
-// ($TTIOM_DATA_DIR/refdata-qwen4): engram_policy(dir), SessionHashers' row ids against engram.ids over s1's calls and
-// after a seed from state/64, and Lookup's rows against engram.rows. Reads the Engram File's header and 1,536 of its
-// rows, s1's ids, engram.ids and engram.rows; writes nothing. Exits 77 ("skipped: ...") while refdata-qwen4 lists no
-// s1 or the Model Directory has no manifest.json.
+// Qwen's Engram HashPolicy on $TTIOM_MODEL against HF's golden s1 ($TTIOM_DATA_DIR/refdata-qwen4):
+// engram_policy(gguf), SessionHashers' row ids against engram.ids over s1's calls and after a seed from state/64,
+// and Lookup's rows against engram.rows. Reads the GGUF header and 1,536 PLE rows, s1's ids, engram.ids and
+// engram.rows; writes nothing. Exits 77 ("skipped: ...") while refdata-qwen4 lists no s1 or $TTIOM_MODEL is absent.
 
 #include <doctest/doctest.h>
 
@@ -30,7 +29,8 @@
 #include "ttiom/dense/step.hpp"
 #include "ttiom/engram/lookup.hpp"
 #include "ttiom/engram/policy.hpp"
-#include "ttiom/loader/model_dir.hpp"
+#include "ttiom/loader/gguf.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 using ttiom::dense::Logits;
 using ttiom::dense::Step;
@@ -62,20 +62,20 @@ const Golden& s1() {
     return g;
 }
 
-const ttiom::ModelDir& model_dir() {
-    static const ttiom::ModelDir dir = [] {
-        const auto p = ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR");
-        if (!std::filesystem::is_regular_file(p / "manifest.json")) {
-            std::cerr << "skipped: " << p.string() << " has no manifest.json\n";
+const ttiom::GgufSet& model_gguf() {
+    static const ttiom::GgufSet gguf = [] {
+        const auto p = ttiom::test::require_path("TTIOM_MODEL");
+        if (!std::filesystem::is_regular_file(p)) {
+            std::cerr << "skipped: no regular file at " << p.string() << "\n";
             std::exit(77);
         }
-        return ttiom::ModelDir::open(p, ttiom::models::qwen4::files());
+        return ttiom::GgufSet(p);
     }();
-    return dir;
+    return gguf;
 }
 
 const ttiom::engram::HashPolicy& policy() {
-    static const std::unique_ptr<ttiom::engram::HashPolicy> p = ttiom::models::qwen4::engram_policy(model_dir());
+    static const std::unique_ptr<ttiom::engram::HashPolicy> p = ttiom::models::qwen4::engram_policy(model_gguf());
     return *p;
 }
 
@@ -137,14 +137,16 @@ void check_named(const std::vector<std::uint32_t>& ids) {
 
 }  // namespace
 
-TEST_CASE("engram_policy: Qwen's policy from the real Model Directory") {
+TEST_CASE("engram_policy: Qwen's policy from $TTIOM_MODEL") {
     const auto& p = policy();
     CHECK(p.history() == 2);
     CHECK_NOTHROW(ttiom::models::qwen4::check_engram_policy(&p));
     CHECK(p.layers() == 1);
     CHECK(p.columns() == kColumns);
     CHECK(p.vocab() == 248'320);
-    CHECK(model_dir().engram().row_format() == ttiom::engram::kRowFormat);
+    const auto ple = model_gguf().find("per_layer_token_embd.weight");
+    REQUIRE(ple.has_value());
+    CHECK(ple->info->type == ttiom::gguf::Type::Q8_0);
     CHECK(ttiom::engram::kRowFormat == "q8_0");
 }
 
@@ -172,7 +174,7 @@ TEST_CASE("SessionHashers seeded from state/64's engram.history: positions 64-10
 }
 
 TEST_CASE("Lookup: s1's rows [0, 96) within the bound of golden engram.rows") {
-    ttiom::engram::Lookup lookup(model_dir().engram(), policy(), ttiom::engram::Config{});
+    ttiom::engram::Lookup lookup(model_gguf(), policy(), ttiom::engram::Config{});
     const int width = kColumns * ttiom::engram::kRowValues;
     std::vector<float> rows;
     for (const Step& s : steps(0)) {

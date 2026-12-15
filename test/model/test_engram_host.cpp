@@ -1,63 +1,135 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Qwen's Engram HashPolicy on the host: its checks and rows on plain constants (the mini Engram File's, from
-// qwen4-model/engram.gguf of loader_fixtures, with the real config), real-file refusals,
-// and engram_policy on the mini Qwen directory; ENGRAM/STAGE's conv history rotation between slot order and HF's order
-// (support/conv_history.hpp).
+// Qwen's Engram HashPolicy on the host: its checks and rows on plain constants (from an in-process synthetic
+// qwen4exp GGUF, with the real config), GGUF refusal tests, and qwen4::engram_policy(GgufSet); ENGRAM/STAGE's
+// conv history rotation between slot order and HF's order (support/conv_history.hpp).
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
-
-#include <nlohmann/json.hpp>
 
 #include "conv_history.hpp"
 #include "model/dense/args.hpp"
 #include "model/model.hpp"
 #include "real_config.hpp"
+#include "support/gguf_writer.hpp"
 #include "ttiom/engram/policy.hpp"
-#include "ttiom/loader/engram_file.hpp"
-#include "ttiom/loader/model_dir.hpp"
+#include "ttiom/loader/gguf.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 namespace {
 
-using json = nlohmann::json;
-using ttiom::EngramFile;
+using ttiom::GgufSet;
 using ttiom::engram::HashConfig;
 using ttiom::engram::HashConstants;
 using ttiom::engram::HashPolicy;
 using ttiom::engram::kColumns;
 using ttiom::engram::kEos;
 using ttiom::engram::kMaxMultiplier;
+using ttiom::engram::kRowValues;
 using ttiom::models::qwen4::Qwen4Args;
 
-const std::filesystem::path& fixtures() {
-    static const std::filesystem::path dir = TTIOM_LOADER_FIXTURES;
-    return dir;
+struct SyntheticGgufs {
+    std::filesystem::path dir;
+    std::filesystem::path valid_path;
+    std::filesystem::path bad_type_path;
+    std::filesystem::path bad_ple_path;
+    std::unique_ptr<GgufSet> valid;
+    std::unique_ptr<GgufSet> bad_type;
+    std::unique_ptr<GgufSet> bad_ple;
+
+    static void add_base(ttiom::test::GgufWriter& w, std::uint32_t ngram_size) {
+        w.add_string("general.architecture", "qwen4exp");
+        w.add_u32("qwen4exp.block_count", 2);
+        w.add_u32("qwen4exp.expert_count", 2);
+        w.add_u32("qwen4exp.embedding_length", 32);
+        w.add_u32("qwen4exp.expert_feed_forward_length", 32);
+        for (int l = 0; l < 2; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            w.add_tensor(pfx + "ffn_gate_exps.weight", ttiom::gguf::Type::MXFP4, {32, 32, 2});
+            w.add_tensor(pfx + "ffn_up_exps.weight", ttiom::gguf::Type::MXFP4, {32, 32, 2});
+            w.add_tensor(pfx + "ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, {32, 32, 2});
+        }
+        w.add_array_i32("qwen4exp.ple.layers", {1});
+        w.add_array_u64("qwen4exp.ple.layer_multipliers", {3, 5, 7});
+        const std::vector<std::uint64_t> primes{3, 5, 7, 3, 5, 7, 3, 5, 3, 5, 7, 3, 5, 7, 3, 5};
+        std::vector<std::uint64_t> offsets;
+        std::uint64_t off = 0;
+        for (const std::uint64_t p : primes) {
+            offsets.push_back(off);
+            off += p;
+        }
+        w.add_array_u64("qwen4exp.ple.head_vocab_sizes", primes);
+        w.add_array_u64("qwen4exp.ple.head_offsets", offsets);
+        w.add_u32("qwen4exp.ple.ngram_size", ngram_size);
+        w.add_u32("qwen4exp.ple.heads_per_ngram", 8);
+        w.add_u32("qwen4exp.ple.conv_kernel", 4);
+        w.add_u32("qwen4exp.ple.eos_token_id", static_cast<std::uint32_t>(kEos));
+        w.add_u32("qwen4exp.embedding_length_per_layer_input", kRowValues);
+    }
+
+    SyntheticGgufs() {
+        const std::filesystem::path base = [] {
+            if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
+                return std::filesystem::path(d);
+            }
+            return std::filesystem::temp_directory_path();
+        }();
+        dir = base / "test_qwen4_engram_host_synth";
+        std::filesystem::create_directories(dir);
+
+        valid_path = dir / "valid.gguf";
+        {
+            ttiom::test::GgufWriter w;
+            add_base(w, 3);
+            w.add_tensor("per_layer_token_embd.weight", ttiom::gguf::Type::Q8_0, {kRowValues, 80});
+            w.write(valid_path);
+            valid = std::make_unique<GgufSet>(valid_path);
+        }
+        bad_type_path = dir / "bad_type.gguf";
+        {
+            ttiom::test::GgufWriter w;
+            add_base(w, 3);
+            w.add_tensor("per_layer_token_embd.weight", ttiom::gguf::Type::I32, {kRowValues, 80});
+            w.write(bad_type_path);
+            bad_type = std::make_unique<GgufSet>(bad_type_path);
+        }
+        bad_ple_path = dir / "bad_ple.gguf";
+        {
+            ttiom::test::GgufWriter w;
+            add_base(w, 4);
+            w.add_tensor("per_layer_token_embd.weight", ttiom::gguf::Type::Q8_0, {kRowValues, 80});
+            w.write(bad_ple_path);
+            bad_ple = std::make_unique<GgufSet>(bad_ple_path);
+        }
+    }
+
+    ~SyntheticGgufs() {
+        valid.reset();
+        bad_type.reset();
+        bad_ple.reset();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+const SyntheticGgufs& synth() {
+    static const SyntheticGgufs s;
+    return s;
 }
 
-const json& record() {
-    static const json r = [] {
-        std::ifstream f(fixtures() / "record.json");
-        REQUIRE(f);
-        return json::parse(f);
-    }();
-    return r;
-}
-
-std::filesystem::path mini_dir() { return fixtures() / record()["qwen4"]["dir"].get<std::string>(); }
-
-// The mini Engram File's constants: every file check passes.
+// The synthetic GGUF's constants: every file check passes.
 const HashConstants& mini() {
-    static const HashConstants c = HashConstants::from(EngramFile::open(mini_dir() / "engram.gguf"));
+    static const HashConstants c = HashConstants::from(*synth().valid);
     return c;
 }
 
@@ -142,7 +214,7 @@ Ids expected(const HashConstants& c, std::uint64_t t0, std::uint64_t t1, std::ui
 }  // namespace
 
 TEST_SUITE("host") {
-    TEST_CASE("HashPolicy: the mini file's constants with the real config") {
+    TEST_CASE("HashPolicy: the synthetic GGUF's constants with the real config") {
         REQUIRE(mini().multipliers == std::vector<std::int64_t>{3, 5, 7});
         const HashPolicy p(mini(), real_config());
         CHECK(p.history() == 2);
@@ -152,7 +224,7 @@ TEST_SUITE("host") {
         CHECK_NOTHROW(ttiom::models::qwen4::check_engram_policy(&p));
     }
 
-    TEST_CASE("HashPolicy refuses the Engram File's identity") {
+    TEST_CASE("HashPolicy refuses the Engram identity") {
         check_file_refusal([](HashConstants& c) { c.version = 1; }, {"version", "1", "2"});
         check_file_refusal([](HashConstants& c) { c.hash_family = "other"; }, {"hash_family", "other"});
         check_file_refusal([](HashConstants& c) { c.row_format = "other"; }, {"row_format", "other", "q8_0"});
@@ -255,22 +327,19 @@ TEST_SUITE("host") {
         CHECK(rows_of(p, {x, y}, kEos) == expected(mini(), kEos, y, x));
     }
 
-    TEST_CASE("HashPolicy on real fixture files: other row_format is refused") {
-        const auto other = fixtures() / record()["engram"]["other_format"].get<std::string>();
-        check_names(
-            refusal([&] { HashPolicy(HashConstants::from(EngramFile::open(other)), real_config()); }),
-            {other.string(), "row_format", "other", "q8_0"});
-    }
+    TEST_CASE("HashPolicy::open and engram_policy on synthetic GGUFs") {
+        const auto policy = ttiom::models::qwen4::engram_policy(*synth().valid);
+        REQUIRE(policy != nullptr);
+        CHECK(policy->history() == 2);
+        CHECK(policy->columns() == kColumns);
 
-    TEST_CASE("engram_policy on the mini Qwen directory refuses its mini config") {
-        const json& shape = record()["qwen4"]["shape"];
-        ttiom::ModelFiles files = ttiom::models::qwen4::files();
-        files.shape.layers = shape["layers"].get<int>();
-        files.shape.experts = shape["experts"].get<int>();
-        files.shape.hidden = shape["hidden"].get<std::uint32_t>();
-        files.shape.intermediate = shape["intermediate"].get<std::uint32_t>();
-        const ttiom::ModelDir dir = ttiom::ModelDir::open(mini_dir(), files);
-        check_names(refusal([&] { (void)ttiom::models::qwen4::engram_policy(dir); }), {"config.hf"});
+        const std::string bad_type_msg = refusal([&] { (void)HashPolicy::open(*synth().bad_type); });
+        CHECK(bad_type_msg.find("per_layer_token_embd.weight") != std::string::npos);
+        CHECK(bad_type_msg.find("I32") != std::string::npos);
+
+        check_names(
+            refusal([&] { (void)ttiom::models::qwen4::engram_policy(*synth().bad_ple); }),
+            {synth().bad_ple_path.string(), "qwen4exp.ple.ngram_size", "4", "3"});
     }
 
     TEST_CASE("conv history: slot order to HF's order and back at R < 9 and R >= 9") {

@@ -23,7 +23,6 @@
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/kv_policy.hpp"
 #include "ttiom/loader/gguf.hpp"
-#include "ttiom/loader/model_dir.hpp"
 
 namespace {
 
@@ -70,31 +69,6 @@ TEST_CASE("Qwen: names, limits and constants") {
     CHECK(qwen4::constants().experts == 256);
     CHECK(qwen4::constants().k == 8);
     CHECK(qwen4::constants().restore_ids == 2);
-}
-
-TEST_CASE("Qwen: the Model Directory's roles and shape") {
-    using ttiom::FileRole;
-    const ttiom::ModelFiles f = qwen4::files();
-    CHECK(
-        f.required ==
-        std::vector<FileRole>{FileRole::device_pack, FileRole::coded_pack, FileRole::engram, FileRole::usage_profile});
-    CHECK(f.optional == std::vector<FileRole>{FileRole::coded_pack_bfp8});
-    CHECK(f.shape.layers == 40);
-    CHECK(f.shape.experts == 256);
-    CHECK(f.shape.hidden == 2048);
-    CHECK(f.shape.intermediate == 512);
-}
-
-TEST_CASE("Qwen: the Prompt Cache's files per host.form") {
-    CHECK(qwen4::kv_files("mxfp4") == std::vector<std::string>{"device-pack", "coded-pack", "engram"});
-    CHECK(qwen4::kv_files("bfp8_b") == std::vector<std::string>{"device-pack", "coded-pack-bfp8", "engram"});
-    try {
-        (void)qwen4::kv_files("q4");
-        FAIL("no throw");
-    } catch (const std::invalid_argument& e) {
-        CHECK(std::string(e.what()).find("q4") != std::string::npos);
-        CHECK(std::string(e.what()).find("qwen4") != std::string::npos);
-    }
 }
 
 TEST_CASE("Qwen: the four hardware rows, MXFP4, chunk 2,048 and sweep auto in both forms") {

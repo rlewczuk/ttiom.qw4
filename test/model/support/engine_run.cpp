@@ -42,15 +42,6 @@ Lines of(const Lines& lines, std::string_view type, std::string_view id) {
 
 }  // namespace
 
-std::filesystem::path qwen4_model_dir_or_skip() {
-    const char* dir = std::getenv("TTIOM_QWEN4_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): before any thread
-    if (dir == nullptr || !std::filesystem::exists(std::filesystem::path(dir) / "manifest.json")) {
-        std::cerr << "skipped: no TTIOM_QWEN4_MODEL_DIR with a manifest.json\n";
-        std::exit(77);  // NOLINT(concurrency-mt-unsafe): before any thread
-    }
-    return dir;
-}
-
 ttiom::engine::Config qwen4_engine_config(const std::vector<std::string>& sets) {
     ttiom::engine::ConfigOptions o;
     const char* env = std::getenv("TTIOM_MODEL");  // NOLINT(concurrency-mt-unsafe): before any thread

@@ -64,7 +64,7 @@ target_compile_definitions(test_qwen4_testkit
 ttiom_add_test(NAME host_qwen4_testkit COMMAND test_qwen4_testkit LABEL host)
 ttiom_add_test(NAME host_qwen4_testkit_golden COMMAND test_qwen4_testkit_golden LABEL host NEEDS TTIOM_DATA_DIR)
 
-# ENGRAM/POLICY: Qwen's HashPolicy on $TTIOM_QWEN4_MODEL_DIR against refdata-qwen4's s1: engram_policy(dir), the
+# ENGRAM/POLICY: Qwen's HashPolicy on $TTIOM_MODEL against refdata-qwen4's s1: engram_policy(dir), the
 # row ids of s1's calls and of a seeded run against engram.ids, Lookup's rows against engram.rows. Reads the Engram
 # File's header and 1,536 rows (~6 MB), ~1 MB of golden; writes nothing; exits 77 without s1 or the directory's
 # manifest.json.
@@ -81,82 +81,66 @@ target_link_libraries(test_qwen4_engram_hash
         libttiom
 )
 ttiom_add_test(NAME qwen4_engram_hash_host COMMAND test_qwen4_engram_hash
-               LABEL host NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL host NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
-# QWEN-ENGRAM-FILE: Qwen's RowFormat, RowReader and Lookup on the converter-built mini engram.gguf (version 2) of
-# loader_fixtures, against the generator's rtn rows (< 1 s, writes nothing).
+# GR/ARGS: Qwen4Args, check_args, shape and Precision on a committed copy of the real config.json and in-process
+# qwen4exp GGUFs (< 1 s); the config entry reads the real config.json only.
+add_executable(test_qwen4_recipe
+        test_recipe.cpp
+)
+target_include_directories(test_qwen4_recipe
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+)
+target_link_libraries(test_qwen4_recipe
+    PRIVATE
+        ttiom_test_main
+        libttiom
+)
+ttiom_add_test(NAME host_qwen4_recipe COMMAND test_qwen4_recipe --test-suite=host LABEL host)
+ttiom_add_test(NAME host_qwen4_recipe_config COMMAND test_qwen4_recipe --test-suite=config
+               LABEL host NEEDS TTIOM_QWEN4_CHECKPOINT_DIR)
+
+# QWEN-ENGRAM-FILE: Qwen's q8_0 decode, RowReader and Lookup on in-process synthetic qwen4exp GGUFs (< 1 s).
+add_executable(test_qwen4_engram
+        test_engram.cpp
+)
+target_include_directories(test_qwen4_engram
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+)
+target_link_libraries(test_qwen4_engram
+    PRIVATE
+        ttiom_test_main
+        libttiom
+)
+ttiom_add_test(NAME host_qwen4_engram COMMAND test_qwen4_engram --test-suite=host LABEL host)
+
+# ENGRAM/POLICY: Qwen's HashPolicy on synthetic qwen4exp GGUFs and real_config.hpp, GGUF refusals,
+# qwen4::engram_policy(GgufSet), and ENGRAM/STAGE's conv history rotation (< 1 s).
+add_executable(test_qwen4_engram_host
+        test_engram_host.cpp
+        support/conv_history.cpp
+)
+target_include_directories(test_qwen4_engram_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+        ${CMAKE_CURRENT_SOURCE_DIR}/support
+)
+target_link_libraries(test_qwen4_engram_host
+    PRIVATE
+        ttiom_test_main
+        libttiom
+)
+ttiom_add_test(NAME qwen4_engram_host COMMAND test_qwen4_engram_host LABEL host)
+
 if(UV_EXECUTABLE)
-  add_executable(test_qwen4_engram
-          test_engram.cpp
-  )
-  target_include_directories(test_qwen4_engram
-      PRIVATE
-          ${PROJECT_SOURCE_DIR}/src
-  )
-  target_link_libraries(test_qwen4_engram
-      PRIVATE
-          ttiom_test_main
-          libttiom
-  )
-  target_compile_definitions(test_qwen4_engram
-      PRIVATE
-          TTIOM_LOADER_FIXTURES="${PROJECT_BINARY_DIR}/test/loader/fixtures"
-  )
-  ttiom_add_test(NAME host_qwen4_engram COMMAND test_qwen4_engram --test-suite=host LABEL host)
-  set_tests_properties(host_qwen4_engram PROPERTIES FIXTURES_REQUIRED loader_fixtures)
-
-  # ENGRAM/POLICY: Qwen's HashPolicy on plain constants (the mini engram.gguf's, the real config of
-  # real_config.hpp), the real-file refusals and engram_policy on the mini Qwen directory (< 1 s, writes nothing).
-  # ENGRAM/STAGE adds its rotation helper's cases to this executable.
-  add_executable(test_qwen4_engram_host
-          test_engram_host.cpp
-          support/conv_history.cpp
-  )
-  target_include_directories(test_qwen4_engram_host
-      PRIVATE
-          ${PROJECT_SOURCE_DIR}/src
-          ${CMAKE_CURRENT_SOURCE_DIR}/support
-  )
-  target_link_libraries(test_qwen4_engram_host
-      PRIVATE
-          ttiom_test_main
-          libttiom
-  )
-  target_compile_definitions(test_qwen4_engram_host
-      PRIVATE
-          TTIOM_LOADER_FIXTURES="${PROJECT_BINARY_DIR}/test/loader/fixtures"
-  )
-  ttiom_add_test(NAME qwen4_engram_host COMMAND test_qwen4_engram_host LABEL host)
-  set_tests_properties(qwen4_engram_host PROPERTIES FIXTURES_REQUIRED loader_fixtures)
-
-  # GR/ARGS: Qwen4Args, check_args, shape and Precision on a committed copy of the real config.json and on the mini
-  # Qwen directory's Device Pack (< 1 s, writes nothing); the config entry reads the real config.json only.
-  add_executable(test_qwen4_recipe
-          test_recipe.cpp
-  )
-  target_include_directories(test_qwen4_recipe
-      PRIVATE
-          ${PROJECT_SOURCE_DIR}/src
-          ${PROJECT_SOURCE_DIR}/test
-  )
-  target_link_libraries(test_qwen4_recipe
-      PRIVATE
-          ttiom_test_main
-          libttiom
-  )
-  target_compile_definitions(test_qwen4_recipe
-      PRIVATE
-          TTIOM_LOADER_FIXTURES="${PROJECT_BINARY_DIR}/test/loader/fixtures"
-  )
-  ttiom_add_test(NAME host_qwen4_recipe COMMAND test_qwen4_recipe --test-suite=host LABEL host)
-  set_tests_properties(host_qwen4_recipe PROPERTIES FIXTURES_REQUIRED loader_fixtures)
-  ttiom_add_test(NAME host_qwen4_recipe_config COMMAND test_qwen4_recipe --test-suite=config
-                 LABEL host NEEDS TTIOM_QWEN4_CHECKPOINT_DIR)
-
-  # The real engram.gguf in $TTIOM_QWEN4_MODEL_DIR (built by python/tests/convert/test_model.py's command):
-  # 4,096 rows (the first, the last, each shard's last, random) read by RowReader with Qwen's RowFormat equal
-  # engram_sample.py's rtn decode of the checkpoint rows. The sample reads 4,096 rows of the checkpoint and writes
-  # 1 MiB; the model case exits 77 without engram.gguf. Both a few seconds.
+  # The real per_layer_token_embd.weight in $TTIOM_MODEL: 4,096 rows (the first, the last, each shard's last, random)
+  # read by RowReader equal engram_sample.py's rtn decode of the checkpoint rows. The sample reads 4,096 rows of the
+  # checkpoint and writes 1 MiB; the model case exits 77 without $TTIOM_MODEL. Both a few seconds.
   #   ctest --test-dir build -R 'model_qwen4_engram'
   set(engram_sample ${CMAKE_CURRENT_BINARY_DIR}/engram-sample)
   ttiom_add_test(NAME model_qwen4_engram_sample
@@ -165,39 +149,32 @@ if(UV_EXECUTABLE)
                  LABEL model WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} NEEDS TTIOM_QWEN4_CHECKPOINT_DIR)
   set_tests_properties(model_qwen4_engram_sample PROPERTIES FIXTURES_SETUP qwen4_engram_sample)
   ttiom_add_test(NAME model_qwen4_engram COMMAND test_qwen4_engram --test-suite=model
-                 LABEL model NEEDS TTIOM_QWEN4_MODEL_DIR TTIOM_QWEN4_CHECKPOINT_DIR)
+                 LABEL model NEEDS TTIOM_MODEL TTIOM_QWEN4_CHECKPOINT_DIR)
   set_tests_properties(model_qwen4_engram PROPERTIES FIXTURES_REQUIRED qwen4_engram_sample)
   target_compile_definitions(test_qwen4_engram PRIVATE TTIOM_QWEN4_ENGRAM_SAMPLE="${engram_sample}")
-
-  # MOE/MINI: MoeStep at Qwen's form (the MoE test kit at the mini's own MoeShape, 4 layers × 4 experts of 64 × 64,
-  # k 2, the MXFP4 Host Form on its coded-pack.gguf, a uniform synthetic Usage Profile) on the mini Qwen directory,
-  # hook phases called directly on seeded synthetic x and picks: all Hot, mixed, all Cold and budget 0, against the
-  # separate HotExpertFfn + MXFP4 kernel sums and DEVEXP's emulation, padding rows 0. 3.5 s
-  # (2026-12-09, warm kernel cache), peak RSS 205 MB; writes ≈ 0.6 MiB besides tt-metal's kernel cache and logs
-  # (622,592 B in the 2026-12-09 Quickcheck; bound 8 MiB).
-  # host_qwen4_moe_profile: the uniform profile writer (4 × 4 and 40 × 256) and the kit loading it (< 1 s, writes
-  # < 100 KiB into test temp, removed).
-  add_executable(test_qwen4_moe_mini
-          test_moe_mini.cpp
-  )
-  target_include_directories(test_qwen4_moe_mini
-      PRIVATE
-          ${PROJECT_SOURCE_DIR}/src
-  )
-  target_link_libraries(test_qwen4_moe_mini
-      PRIVATE
-          ttiom_moe_direct
-          ttiom_dense_testkit
-          ttiom_devexp_testkit
-  )
-  target_compile_definitions(test_qwen4_moe_mini
-      PRIVATE
-          TTIOM_LOADER_FIXTURES="${PROJECT_BINARY_DIR}/test/loader/fixtures"
-  )
-  ttiom_add_test(NAME qwen4_moe_mini COMMAND test_qwen4_moe_mini --test-suite=device LABEL device)
-  ttiom_add_test(NAME host_qwen4_moe_profile COMMAND test_qwen4_moe_mini --test-suite=host LABEL host)
-  set_tests_properties(qwen4_moe_mini host_qwen4_moe_profile PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 endif()
+
+# MOE/MINI: MoeStep at Qwen's form (the MoE test kit at the mini's own MoeShape, 4 layers × 4 experts of 64 × 64,
+# k 2, on an in-process synthetic MXFP4 qwen4exp GGUF and a uniform synthetic Usage Profile), hook phases called
+# directly on seeded synthetic x and picks: all Hot, mixed, all Cold and budget 0, against the separate HotExpertFfn +
+# MXFP4 kernel sums and DEVEXP's emulation, padding rows 0.
+# host_qwen4_moe_profile: the uniform profile writer (4 × 4 and 40 × 256), pack_dims, and the kit loading it (< 1 s).
+add_executable(test_qwen4_moe_mini
+        test_moe_mini.cpp
+)
+target_include_directories(test_qwen4_moe_mini
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+)
+target_link_libraries(test_qwen4_moe_mini
+    PRIVATE
+        ttiom_moe_direct
+        ttiom_dense_testkit
+        ttiom_devexp_testkit
+)
+ttiom_add_test(NAME qwen4_moe_mini COMMAND test_qwen4_moe_mini --test-suite=device LABEL device)
+ttiom_add_test(NAME host_qwen4_moe_profile COMMAND test_qwen4_moe_mini --test-suite=host LABEL host)
 
 add_subdirectory(support)
 
@@ -238,9 +215,9 @@ target_link_libraries(test_qwen4_gdn
 ttiom_add_test(NAME qwen4_gdn_host COMMAND test_qwen4_gdn --test-suite=host LABEL host)
 ttiom_add_test(NAME qwen4_gdn_state COMMAND test_qwen4_gdn --test-suite=device LABEL device)
 ttiom_add_test(NAME qwen4_gdn_stage COMMAND test_qwen4_gdn --test-suite=stage
-               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 ttiom_add_test(NAME qwen4_gdn_full COMMAND test_qwen4_gdn --test-suite=full
-               LABEL long LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL long LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
 # QSA/STATE: QsaState and QSA's host tables (src/model/dense/qsa_{state,tables}.*). qwen4_qsa_host: the layer
 # mapping on real_config.hpp's copy, S, the host bytes form, qsa_tables' hand-written cases and rope_permutation
@@ -286,11 +263,11 @@ ttiom_add_test(NAME qwen4_indexer_long COMMAND test_qwen4_qsa --test-suite=index
 ttiom_add_test(NAME qwen4_qsa_golden_host COMMAND test_qwen4_qsa --test-suite=host_golden
                LABEL host NEEDS TTIOM_DATA_DIR)
 ttiom_add_test(NAME qwen4_qsa COMMAND test_qwen4_qsa --test-suite=stage
-               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 ttiom_add_test(NAME qwen4_qsa_long COMMAND test_qwen4_qsa --test-suite=full
-               LABEL long LOCKS device TIMEOUT 1200 NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL long LOCKS device TIMEOUT 1200 NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
-# GR/SKELETON: Qwen's recipe and program skeleton on $TTIOM_QWEN4_MODEL_DIR (layers {0, 3} and the top: ≈ 0.8 GB read
+# GR/SKELETON: Qwen's recipe and program skeleton on $TTIOM_MODEL (layers {0, 3} and the top: ≈ 0.8 GB read
 # and uploaded once), placeholders, GR's step tables at R 32 and 512, chunk sets; writes nothing.
 # GR/STAGES (test_gr_stages.cpp): GR's reads and writes on the stage-test driver (support/), fed golden inputs of
 # refdata-qwen4's s1 and l1 at qwen4-fast's layers {0, 1, 2, 3, 39} (≈ 1.5 GB of weights read and uploaded once, and
@@ -310,20 +287,20 @@ target_link_libraries(test_qwen4_gr
         ttiom_qwen4_test_support
 )
 ttiom_add_test(NAME qwen4_gr COMMAND test_qwen4_gr --test-suite-exclude=full
-               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 # GR/HEAD: qwen4_gr_full, the GR reads and writes, the final mix and the head at qwen4-full's per-layer schedules
 # (s1 every layer, both schedules; l1's QSA layers from 2,048 and every layer from 2,496), hc set and unset: two
 # fixtures of all 40 layers and the top. Budget ≤ 15 min, ≤ 8 MiB written, ≤ 16 GB RAM; measured 2026-12-09 (load
 # 4.9, io full avg60 12): 36 s, 0.57 MB written (0.46 MB of them tt-metal's logs), max RSS 1.1 GB.
 #   scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^qwen4_gr_full$'
 ttiom_add_test(NAME qwen4_gr_full COMMAND test_qwen4_gr --test-suite=full
-               LABEL long LOCKS device TIMEOUT 900 NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL long LOCKS device TIMEOUT 900 NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
 # ENGRAM/STAGE (test_engram_device.cpp): Qwen's Engram stage and conv history at layer 1 on the stage-test driver,
-# fed refdata-qwen4's s1 golden in and engram.rows (and once the production Lookup over engram.gguf's rows): both
+# fed refdata-qwen4's s1 golden in and engram.rows (and once the production Lookup over $TTIOM_MODEL's PLE rows): both
 # qwen4-fast s1 schedules, the history against state/{64,96,104}, a restore from state/64, padding, two Sessions,
 # allocation and the stage without the Engram. Reads layer 1's weights with and without the Engram (≈ 150 MB) and
-# ≈ 140 KB of engram.gguf rows; ≈ 30 s warm; writes nothing.
+# ≈ 140 KB of PLE rows; ≈ 30 s warm; writes nothing.
 add_executable(test_qwen4_engram_device
         test_engram_device.cpp
 )
@@ -333,7 +310,7 @@ target_link_libraries(test_qwen4_engram_device
         libttiom
 )
 ttiom_add_test(NAME qwen4_engram_device COMMAND test_qwen4_engram_device
-               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
 # MOE/STAGES: the open refusals of hidden_act and norm_topk_prob on real_config.hpp's copy, and the router's host
 # pick on golden-tiny's router_probs (< 1 s, writes nothing).
@@ -373,9 +350,9 @@ target_link_libraries(test_qwen4_moe_stages
         libttiom
 )
 ttiom_add_test(NAME qwen4_moe_stages COMMAND test_qwen4_moe_stages --test-suite=device
-               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 ttiom_add_test(NAME qwen4_moe_stages_full COMMAND test_qwen4_moe_stages
-               LABEL long LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL long LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
 # MOE/MODEL (test_moe_direct.cpp): MoeStep at GR's shape().moe on the real MXFP4 Coded Pack, fed refdata-qwen4's
 # golden ffn.x, router.picks and router.weights at qwen4-fast's layers and calls, all Hot, mixed, all Cold and
@@ -399,7 +376,7 @@ target_link_libraries(test_qwen4_moe_direct
         ttiom_moe_direct
 )
 ttiom_add_test(NAME qwen4_moe_direct COMMAND test_qwen4_moe_direct
-               LABEL model TIMEOUT 900 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL model TIMEOUT 900 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
 # MOE/MODEL (test_moe_all_hot.cpp): all 10,240 Routed Experts Hot under the default policy and the auto budget (no
 # dense weights), s1's chunk schedule at all 40 layers all Hot: S_l 256 at every layer, scan outputs 92,274,688 B,
@@ -424,7 +401,7 @@ target_link_libraries(test_qwen4_moe_all_hot
         ttiom_moe_direct
 )
 ttiom_add_test(NAME qwen4_moe_all_hot COMMAND test_qwen4_moe_all_hot
-               LABEL model TIMEOUT 900 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_QWEN4_MODEL_DIR)
+               LABEL model TIMEOUT 900 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
 # KV-POLICY: Qwen's Session state KV I/O (src/model/dense/kv_io.*, session_state.cpp) on a loaded Recipe of
 # layers {1, 3} with the Engram (all three state parts, ≈ 200 MB of weights), C 8,192 (plan Decisions 1, 2).
@@ -439,14 +416,14 @@ target_link_libraries(test_qwen4_kv_io
         ttiom_qwen4_test_support
 )
 ttiom_add_test(NAME qwen4_kv_io COMMAND test_qwen4_kv_io --test-suite=copy
-               LABEL device NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL device NEEDS TTIOM_MODEL)
 # qwen4_kv_io_golden (suite golden): s1's state/64 loaded into Session 0 by the owners' loaders, its rows and point
 # restored into Session 1; Engram and GDN at layer 1, QSA at layer 3, over Chunk and Score16 [64, 96) + Decode, both
 # Sessions within the per-layer bounds, Session 1 bitwise equal to Session 0. qwen4_kv_io + qwen4_kv_io_golden: 5.1 s
 # and 2.9 s entries with the fixture loads (2026-12-10 Quickcheck, warm kernel cache, load 1.6–2.0); write nothing
 # besides tt-metal's logs.
 ttiom_add_test(NAME qwen4_kv_io_golden COMMAND test_qwen4_kv_io --test-suite=golden
-               LABEL device NEEDS TTIOM_QWEN4_MODEL_DIR TTIOM_DATA_DIR)
+               LABEL device NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 # qwen4_kv_io_golden_l1 (long, suite golden_l1): l1's state/2048 at layers 3 and 39 (QSA's K, V and tails past 2,048
 # positions), Chunk [2,048, 2,560) + Decode; layer 1 loaded only so the GDN part exists. The picks are golden's
 # (index_overrides), so the restored pooled keys reach no compared point here: slice_order_case (copy) and
@@ -454,7 +431,7 @@ ttiom_add_test(NAME qwen4_kv_io_golden COMMAND test_qwen4_kv_io --test-suite=gol
 # (2026-12-10, warm kernel cache, load 2.9–3.2, io full avg60 20–50).
 #   scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^qwen4_kv_io_golden_l1$'
 ttiom_add_test(NAME qwen4_kv_io_golden_l1 COMMAND test_qwen4_kv_io --test-suite=golden_l1
-               LABEL long LOCKS device TIMEOUT 900 NEEDS TTIOM_QWEN4_MODEL_DIR TTIOM_DATA_DIR)
+               LABEL long LOCKS device TIMEOUT 900 NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 # qwen4_kv_io_full (long, suite full): restore exactness on the support's FullStack (all 40 layers: dense stages real,
 # qwen4.fp32 at its registry default, the production EngramStage over the Engram File, Routed Experts zeroed, chunk
 # 1,024, C 8,192) at 1 and 4 Sessions: Session 0's reference [0, 1,024) (E), [1,024, 2,047) (O), in place at 2,047, 4
@@ -467,14 +444,14 @@ ttiom_add_test(NAME qwen4_kv_io_golden_l1 COMMAND test_qwen4_kv_io --test-suite=
 # (load 1.55, io full avg60 3.8), open 4.7 s and 4.5 s.
 #   scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^qwen4_kv_io_full$'
 ttiom_add_test(NAME qwen4_kv_io_full COMMAND test_qwen4_kv_io --test-suite=full
-               LABEL long LOCKS device TIMEOUT 900 NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL long LOCKS device TIMEOUT 900 NEEDS TTIOM_MODEL)
 # qwen4_kv_io_rates (long, suite rates): 1 Session, C 131,072, no stage runs: write and read of rows [0, 131,072)
 # (1.47 GB) and of a point (66 MB), bytes, ms and GB/s printed. 2026-12-10 (load 2.7–3.2, io full avg60 50–55): rows
 # written 243 ms (6.05 GB/s), read 245 ms (6.00 GB/s); point written 10.3 ms (6.41 GB/s), read 10.4 ms (6.37 GB/s);
 # 3.4 s entry.
 #   scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^qwen4_kv_io_rates$'
 ttiom_add_test(NAME qwen4_kv_io_rates COMMAND test_qwen4_kv_io --test-suite=rates
-               LABEL long LOCKS device TIMEOUT 900 NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL long LOCKS device TIMEOUT 900 NEEDS TTIOM_MODEL)
 
 # RUNTIME/TRACE (test_trace.cpp): Qwen's whole program traced on LayerStack at 1 Session, on the support's FullStack
 # (context 8,192, chunk 2,048, dense stages and the production EngramStage real, Routed Experts zeroed), one shared
@@ -492,7 +469,7 @@ target_link_libraries(test_qwen4_trace
         ttiom_qwen4_test_support
 )
 ttiom_add_test(NAME qwen4_trace COMMAND test_qwen4_trace --test-suite=fast
-               LABEL device NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL device NEEDS TTIOM_MODEL)
 # qwen4_trace_long (long, suite long; user: RUNTIME adds at most 30 s to the Quickcheck's device phase): replay = eager
 # over a 2,048-row chunk, a 100-row chunk at R 2,048, 3 decodes and Score 16; no allocation in a Score Window; the
 # graph peaks of a 2,048-row and a 100-row chunk, dram_peak_bytes < 600 MiB (docs/architecture.md § 4.4), printed:
@@ -501,7 +478,7 @@ ttiom_add_test(NAME qwen4_trace COMMAND test_qwen4_trace --test-suite=fast
 # tt-metal's logs (2.8 MiB). Run alone:
 #   scripts/device-run --device --ram --wait 1800 --timeout 900 -- ctest --test-dir build -R '^qwen4_trace_long$'
 ttiom_add_test(NAME qwen4_trace_long COMMAND test_qwen4_trace --test-suite=long
-               LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_MODEL)
 
 # RUNTIME/SESSIONS (test_sessions.cpp): Qwen's whole program on LayerStack at 4 and 32 Sessions, on the support's
 # FullStack (context 4,096, chunk 2,048, dense stages and the production EngramStage real, Routed Experts zeroed), one
@@ -531,9 +508,9 @@ target_link_libraries(test_qwen4_sessions
         ttiom_qwen4_test_support
 )
 ttiom_add_test(NAME qwen4_sessions COMMAND test_qwen4_sessions --test-suite=case1
-               LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_MODEL)
 ttiom_add_test(NAME qwen4_sessions32 COMMAND test_qwen4_sessions --test-suite=case2
-               LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_MODEL)
 
 # RUNTIME/SWEEP (test_sweep.cpp): Qwen's whole program on LayerStack, the first 8,192 ids of TEXTS' long prompt
 # prefilled as one Prefill Sweep (W = 4 at chunk 2,048) and as four chunk steps, each from a cleared Session 0, on the
@@ -557,7 +534,7 @@ ttiom_add_test(NAME host_qwen4_sweep COMMAND test_qwen4_sweep --test-suite=host 
 # writes 0.1 MiB besides tt-metal's logs (2.8 MiB). Run alone:
 #   scripts/device-run --device --ram --wait 1800 --timeout 900 -- ctest --test-dir build -R '^qwen4_sweep$'
 ttiom_add_test(NAME qwen4_sweep COMMAND test_qwen4_sweep --test-suite=sweep
-               LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_QWEN4_MODEL_DIR TTIOM_DATA_DIR)
+               LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 
 # RUNTIME/LAYERS (test_layers.cpp): Qwen's per-layer and free drivers over the 40-layer LayerStack
 # (support/layer_drivers.hpp: FullStack with replay off and an EagerMode), QWEN-GOLDEN's qwen4-fast and qwen4-full run
@@ -601,16 +578,16 @@ ttiom_add_test(NAME host_qwen4_layers COMMAND test_qwen4_layers --test-suite=hos
 # L39 Decode, 0.25 against 0.01). Alone, ≥ 16 GB RAM free, no build running:
 #   scripts/device-run --device --ram --wait 1800 --timeout 1800 -- ctest --test-dir build -R '^qwen4_layers_full$'
 ttiom_add_test(NAME qwen4_layers_fast COMMAND test_qwen4_layers --test-suite=fast
-               LABEL long TIMEOUT 900 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR TTIOM_DATA_DIR)
+               LABEL long TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 ttiom_add_test(NAME qwen4_layers_fast_kv_bf16 COMMAND test_qwen4_layers --test-suite=fast_kv_bf16
-               LABEL long TIMEOUT 900 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR TTIOM_DATA_DIR)
+               LABEL long TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 ttiom_add_test(NAME qwen4_layers_fast_fp32_none COMMAND test_qwen4_layers --test-suite=fast_fp32_none
-               LABEL long TIMEOUT 900 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR TTIOM_DATA_DIR)
+               LABEL long TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 ttiom_add_test(NAME qwen4_layers_full COMMAND test_qwen4_layers --test-suite=full
-               LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR TTIOM_DATA_DIR)
+               LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 set_property(TEST qwen4_layers_full APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_TRACE_ALLOC_TRACKING=set:1)
 
-# RUNTIME/ENGINE (test_engine.cpp): the engine on $TTIOM_QWEN4_MODEL_DIR. Their fast default coverage: fake.model
+# RUNTIME/ENGINE (test_engine.cpp): the engine on $TTIOM_MODEL. Their fast default coverage: fake.model
 # qwen4's engine cases (test/engine) and qwen4_trace's fast part.
 add_executable(test_qwen4_engine
         test_engine.cpp
@@ -641,17 +618,7 @@ add_dependencies(test_qwen4_engine ttiom)
 # 1.0 GB of tt-metal's cache). Run alone, >= 16 GB RAM free:
 #   scripts/device-run --device --ram --wait 1800 --timeout 900 -- ctest --preset model -R '^qwen4_engine$'
 ttiom_add_test(NAME qwen4_engine COMMAND test_qwen4_engine --test-case=engine
-               LABEL model TIMEOUT 130 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
-# qwen4_engine_bfp8 (case engine_bfp8, QWEN-RUNS/8BIT): build/ttiom at host.form bfp8_b, Qwen's defaults otherwise
-# (context_length 131,072) but memory.cap_mib 131,072; one 32-token greedy "The capital of France is": ready, one Host
-# Cache class of 3,342,336 B in memory_ledger, Hot and Cold picks both > 0. TIMEOUT 180 (the in-test deadline 165 s: a cold kernel cache compiles Qwen's program, 75.6 s).
-# 19.2 s (2026-12-11, QWEN-RUNS/8BIT, warm kernel cache, load 16.1 -> 14.7, io full avg60 76.7 -> 59.3: another job's
-# reads; open 6.8 s, cache_slots 7,926 of 10,240 experts, the initial load cancelled at the end: 701 loaded); peak RSS
-# 13.2 GB (ru_maxrss); writes 20 KiB (the kept run lines) besides tt-metal's (cache 7.7 MiB, logs 3.3 MiB, a kernel compile 10.8 MiB). Run
-# alone, >= 16 GB RAM free:
-#   scripts/device-run --device --ram --wait 1800 --timeout 900 -- ctest --preset model -R '^qwen4_engine_bfp8$'
-ttiom_add_test(NAME qwen4_engine_bfp8 COMMAND test_qwen4_engine --test-case=engine_bfp8
-               LABEL model TIMEOUT 180 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL model TIMEOUT 130 LOCKS device ram NEEDS TTIOM_MODEL)
 # qwen4_engine_repro (case engine_repro): ttiom-eval repro's method in process (support/engine_run.hpp), kReproSets
 # (Reproducible Mode, context 8,192, memory.cap_mib 32,768, no fill): two 256-token greedy generates of passage.txt
 # on engine A, one on a fresh engine B; the three id lists, Session 0's position (1,335) and the 16 fixed ids' 16 x
@@ -661,7 +628,7 @@ ttiom_add_test(NAME qwen4_engine_bfp8 COMMAND test_qwen4_engine --test-case=engi
 # (4.2 MiB). Run alone, >= 16 GB RAM free:
 #   scripts/device-run --device --ram --wait 1800 --timeout 1500 -- ctest --preset model -R '^qwen4_engine_repro$'
 ttiom_add_test(NAME qwen4_engine_repro COMMAND test_qwen4_engine --test-case=engine_repro
-               LABEL model TIMEOUT 450 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL model TIMEOUT 450 LOCKS device ram NEEDS TTIOM_MODEL)
 # qwen4_engine_repro_tier (case engine_repro_tier, QWEN-RUNS/REPRO): kReproSets + moe.reproducible_tier host at
 # cache.budget_mib "auto" and 4,096 (different cache_slots): the 256 greedy ids of passage.txt and the 16 fixed ids'
 # score logits bitwise equal, 0 Hot picks; a frozen engine's 16-token generate has Hot picks; the finals' waits end
@@ -671,7 +638,7 @@ ttiom_add_test(NAME qwen4_engine_repro COMMAND test_qwen4_engine --test-case=eng
 # 121.2). Run alone, >= 16 GB RAM free:
 #   scripts/device-run --device --ram --wait 1800 --timeout 1200 -- ctest --preset model -R '^qwen4_engine_repro_tier$'
 ttiom_add_test(NAME qwen4_engine_repro_tier COMMAND test_qwen4_engine --test-case=engine_repro_tier
-               LABEL model TIMEOUT 400 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL model TIMEOUT 400 LOCKS device ram NEEDS TTIOM_MODEL)
 # qwen4_all_hot_256k (case all_hot_256k, QWEN-RUNS/PLACEMENT): build/ttiom at context_length 262,144, 1 Session,
 # MXFP4, BFP8_b KV, every placement.* key and shipped Usage Profile at its default; 8,192-token speed prompt and 64
 # decode steps (max_tokens 65) after cache_loaded: cache_slots == 10,240, hot_picks == routed_picks (2,641,920),
@@ -680,7 +647,7 @@ ttiom_add_test(NAME qwen4_engine_repro_tier COMMAND test_qwen4_engine --test-cas
 # (6.01 MiB, 6.35 MiB total; budget <= 16 MiB). TIMEOUT 600 (in-test deadline 540 s). Run alone, >= 16 GB RAM free:
 #   scripts/device-run --device --ram --wait 1800 --timeout 600 -- ctest --preset model -R '^qwen4_all_hot_256k$'
 ttiom_add_test(NAME qwen4_all_hot_256k COMMAND test_qwen4_engine --test-case=all_hot_256k
-               LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL)
 
 # ASSEMBLY (test_engine_cache.cpp): Qwen's Prompt Cache through the engine, in process on RUNTIME's harness with a
 # ForwardBackend (test/engine/support/forward_backend.hpp) watching the engine's saves and restores. Their fast default
@@ -712,7 +679,7 @@ target_compile_definitions(test_qwen4_engine_cache PRIVATE TTIOM_SOURCE_DIR="${P
 # run: + 60 s). Run alone, >= 16 GB RAM free:
 #   scripts/device-run --device --ram --wait 1800 --timeout 900 -- ctest --preset model -R '^qwen4_engine_cache_exact$'
 ttiom_add_test(NAME qwen4_engine_cache_exact COMMAND test_qwen4_engine_cache --test-case=cache_exact
-               LABEL model TIMEOUT 300 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL model TIMEOUT 300 LOCKS device ram NEEDS TTIOM_MODEL)
 # qwen4_engine_cache_ssd (case cache_ssd): kReproSets with prompt_cache.reproducible, sessions 1,
 # prompt_cache.host.mib 1,024, a temp SSD dir under TMPDIR (max_gib 1). Engine 1: A (passage.txt, 32 ids), then B (A +
 # its ids + 16 ids) in place (no side Request: the write budget, ASSEMBLY round 1 Q3); engine 2: B queued before ready,
@@ -726,7 +693,7 @@ ttiom_add_test(NAME qwen4_engine_cache_exact COMMAND test_qwen4_engine_cache --t
 # measured time, room for a cold first open. Run alone, >= 16 GB RAM free:
 #   scripts/device-run --device --ram --wait 1800 --timeout 900 -- ctest --preset model -R '^qwen4_engine_cache_ssd$'
 ttiom_add_test(NAME qwen4_engine_cache_ssd COMMAND test_qwen4_engine_cache --test-case=cache_ssd
-               LABEL model TIMEOUT 180 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
+               LABEL model TIMEOUT 180 LOCKS device ram NEEDS TTIOM_MODEL)
 
 # Portable GGUF Qwen4 dense weight mapping & on-the-fly host transforms (< 1 s).
 add_executable(test_qwen4_gguf_dense_host
