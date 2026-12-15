@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The tiny checkpoint: a random-config Qwen4MoeForConditionalGeneration with every layer kind (GDN, QSA, the Engram
 layer), hc 4, an n-gram table in shards, indexer budget 16 with compress ratio 4 (selection sparse past 19
-positions), a tiny vision tower and an `mtp.*` tensor, in the real checkpoint's key layout (< 1 MiB). Seeded, so
+positions), a tiny vision tower and the full `mtp.*` set (MTP layer, fusion and mixer: 31 tensors, as the real
+checkpoint has), in the real checkpoint's key layout (< 1 MiB). Seeded, so
 every build writes the same bytes: the tests' `tiny` fixture and test/data/qwen4/golden-tiny/ are made from it
 (docs/REFDATA.md § Qwen golden data).
 
@@ -15,6 +16,8 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file, save_file
 from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
+
+from ttiom_qwen4_teacher import mtp
 
 VOCAB = 320
 TEXT = dict(
@@ -85,6 +88,17 @@ def _scale_up(model) -> None:
             p.copy_((torch.randn(p.shape, generator=g) * (0.5 / max(1, p.shape[-1]) ** 0.5) * 4).to(p.dtype))
 
 
+def _mtp_tensors(text_config) -> dict[str, torch.Tensor]:
+    """The `mtp.*` set of the text config: random weights at _scale_up's scale from their own generator, so that the
+    Backbone's tensors stay as they were; the norm weights random too, so that per_stream's slices differ."""
+    g = torch.Generator().manual_seed(2)
+    out = {}
+    for name, p in mtp.Mtp(text_config).state_dict().items():
+        scale = 0.1 if "norm" in name else 0.5 / max(1, p.shape[-1]) ** 0.5 * 4
+        out[f"mtp.{name}"] = (torch.randn(p.shape, generator=g) * scale).to(torch.bfloat16)
+    return out
+
+
 def _write(model, out: Path, extra: dict[str, torch.Tensor]) -> None:
     """save_pretrained (it writes the real layout: model.language_model.*, n-gram shard_<i>), then the extra tensors
     added to the file, sharded with an index as the real checkpoint."""
@@ -92,23 +106,26 @@ def _write(model, out: Path, extra: dict[str, torch.Tensor]) -> None:
     index = json.loads((out / "model.safetensors.index.json").read_text())
     last = sorted(set(index["weight_map"].values()))[-1]
     tensors = load_file(out / last)
-    tensors.update(extra)
+    for key, tensor in extra.items():
+        if tensor is None:
+            tensors.pop(key, None)
+            index["weight_map"].pop(key, None)
+        else:
+            tensors[key] = tensor
+            index["weight_map"][key] = last
     save_file(tensors, out / last, metadata={"format": "pt"})
-    index["weight_map"].update({k: last for k in extra})
     (out / "model.safetensors.index.json").write_text(json.dumps(index))
 
 
 def build(out: Path | str, text: dict = TEXT, extra: dict[str, torch.Tensor] | None = None) -> Path:
     """The checkpoint of the text config `text` in `out` (created if needed); `extra` tensors are added to its
-    last shard (None: one `mtp.*` tensor, as the real checkpoint has). Returns `out`."""
+    last shard: an added or replaced key, or None to drop a key (the full `mtp.*` set is the default). Returns `out`."""
     out = Path(out)
-    if extra is None:
-        extra = {"mtp.fc_hidden.weight": torch.ones(4, 4, dtype=torch.bfloat16)}
     torch.manual_seed(0)
-    model = Qwen4MoeForConditionalGeneration(
-        Qwen4MoeConfig(text_config=text, vision_config=VISION, tie_word_embeddings=False)
-    )
+    config = Qwen4MoeConfig(text_config=text, vision_config=VISION, tie_word_embeddings=False)
+    model = Qwen4MoeForConditionalGeneration(config)
     _scale_up(model)
+    extra = _mtp_tensors(config.get_text_config()) | (extra or {})
     _write(model.to(torch.bfloat16), out, extra)
     return out
 

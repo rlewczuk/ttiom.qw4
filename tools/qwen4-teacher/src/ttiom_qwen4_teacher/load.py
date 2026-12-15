@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Loading the checkpoint text-only and the checks that make the Teacher trustworthy: every text key loaded, lm_head
-untied and equal to the checkpoint's tensor, the GDN kernels on transformers' torch path."""
+untied and equal to the checkpoint's tensor, the GDN kernels on transformers' torch path, the MTP layer loaded
+(mtp.py)."""
 
 import inspect
 import json
@@ -15,7 +16,7 @@ from transformers import AutoModelForCausalLM
 from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 
 ENV = "TTIOM_QWEN4_CHECKPOINT_DIR"
-IGNORED = re.compile(r"^(mtp\.|model\.visual\.)")
+IGNORED = re.compile(r"^model\.visual\.")  # mtp.* is checked by mtp.load: from_pretrained drops it unreported
 # the module-level kernels transformers resolves at import between fla / causal_conv1d and its torch fallback
 GDN_KERNELS = (
     "torch_chunk_gated_delta_rule",
@@ -49,7 +50,8 @@ def checkpoint_tensor(checkpoint: Path, key: str) -> torch.Tensor:
 
 
 def load_model(checkpoint: Path) -> torch.nn.Module:
-    """Qwen4MoeForCausalLM in bf16 on the CPU, after check_keys, check_lm_head and check_gdn."""
+    """Qwen4MoeForCausalLM in bf16 on the CPU, after check_keys, check_lm_head and check_gdn, with the checkpoint's
+    MTP layer attached as `model.mtp`."""
     model, info = AutoModelForCausalLM.from_pretrained(
         checkpoint, dtype=torch.bfloat16, device_map="cpu", output_loading_info=True
     )
@@ -58,6 +60,9 @@ def load_model(checkpoint: Path) -> torch.nn.Module:
     check_keys(info)
     check_lm_head(model, checkpoint)
     check_gdn(model)
+    from ttiom_qwen4_teacher import mtp  # here: mtp imports this module
+
+    model.mtp = mtp.load(model, checkpoint)
     return model
 
 

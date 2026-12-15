@@ -86,7 +86,7 @@ def test_batch_loads_once_writes_both_and_skips_them_on_a_rerun(tiny, ids_file, 
     "plan",
     [
         {"ids": "x", "runs": [{"out": "r", "quant": "mxfp4"}]},
-        {"ids": "x", "runs": [{"out": "r", "quant": "dense=bfp4"}]},
+        {"ids": "x", "runs": [{"out": "r", "quant": "dense=bfp2"}]},
         {"ids": "x", "runs": [{"out": "r", "quant": ["kv=bfp8"]}]},
         {"ids": "x", "runs": [{"chunk": 4}]},
         {"ids": "x", "runs": [{"out": "r", "chunk": 0}]},

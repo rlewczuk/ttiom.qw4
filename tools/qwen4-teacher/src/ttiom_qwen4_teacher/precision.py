@@ -14,6 +14,8 @@ import torch
 from torch import nn
 from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 
+from ttiom_qwen4_teacher.mtp import Mtp
+
 PARTS = ("hc", "qsa", "indexer", "router", "gdn", "moe", "engram", "head")
 
 # The module classes of each part (head is lm_head, applied by Teacher itself). A parameter belongs to the part of
@@ -76,13 +78,16 @@ class Precision:
 
 
 def param_parts(model: nn.Module) -> dict[str, str]:
-    """{parameter name: part} for every parameter of the CausalLM `model` (names as in named_parameters()). A
-    parameter in no part raises: a new module class must be given a part before it is computed in some dtype."""
+    """{parameter name: part} for every parameter of the CausalLM `model` (names as in named_parameters()), the MTP's
+    included. A parameter in no part raises: a new module class must be given a part before it is computed in some
+    dtype."""
     owner: dict[str, str] = {}
     for name, module in model.named_modules():
         for part, cls in PART_CLASSES.items():
             if isinstance(module, cls):
                 owner[name] = part
+        if isinstance(module, Mtp):
+            owner[name] = "hc"  # the MTP's own fusion parameters make the stream, as embed_tokens does
     out = {}
     for name, _ in model.named_parameters():
         if name == "lm_head.weight":

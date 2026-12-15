@@ -33,7 +33,7 @@
  "checkpoint": {
   "dir": "/v/data1/tmp/tmp.IRmHsUsrc7/tiny",
   "config_sha256": "8868df52888f8aa52a4b929d9e56ccc8ad84e73ac86ddb5da6cff8504eb7676f",
-  "index_sha256": "1bcff43351fcb1bc6af897bb2badcd5ee6cf17d4c18844ff412fa7b420766a8a"
+  "index_sha256": "0cc7fa75981a367143006a9b3663018163b40cc5e52cb5399b0783277ff775d8"
  },
  "versions": {
   "torch": "2.11.0+cu130",

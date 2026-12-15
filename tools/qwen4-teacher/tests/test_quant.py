@@ -95,8 +95,8 @@ def test_aliases_order_and_errors():
     assert set(resolved) == set(WEIGHT_CLASSES) | set(ACTIVATION_CLASSES) and resolved["engram"] == "q8_0"
     with pytest.raises(QuantError, match="unknown quant class 'expert'"):
         quant.parse("expert=bfp8")
-    with pytest.raises(QuantError, match="unknown quant format 'bfp4'"):
-        quant.parse("dense=bfp4")
+    with pytest.raises(QuantError, match="unknown quant format 'bfp2'"):
+        quant.parse("dense=bfp2")
     with pytest.raises(QuantError, match="CLASS=FORMAT"):
         quant.parse("dense")
 

@@ -32,7 +32,8 @@ if str(REPO / "python" / "src") not in sys.path:
 if "transformers.models.qwen4_moe.modeling_qwen4_moe" not in sys.modules:
     sys.modules["fla"] = None  # must precede the modeling import: the GDN kernels resolve at decoration time
 
+from ttiom_qwen4_teacher.mtp import Mtp, MtpRows  # noqa: E402
 from ttiom_qwen4_teacher.precision import PARTS, Precision  # noqa: E402
 from ttiom_qwen4_teacher.teacher import Teacher  # noqa: E402
 
-__all__ = ["PARTS", "REPO", "Precision", "Teacher"]
+__all__ = ["PARTS", "REPO", "Mtp", "MtpRows", "Precision", "Teacher"]

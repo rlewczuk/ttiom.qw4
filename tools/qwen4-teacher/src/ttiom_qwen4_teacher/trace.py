@@ -30,9 +30,9 @@ CHUNK = 2048
 
 
 def routers(model: torch.nn.Module) -> list[M.Qwen4MoeTextTopKRouter]:
-    """Every decoder layer's router, in layer order."""
+    """Every Backbone decoder layer's router, in layer order (the MTP's is not one of them)."""
     found = {}
-    for name, m in model.named_modules():
+    for name, m in model.model.named_modules(prefix="model"):
         if isinstance(m, M.Qwen4MoeTextTopKRouter):
             found[int(name.split(".layers.")[1].split(".")[0])] = m
     return [found[i] for i in sorted(found)]

@@ -8,6 +8,7 @@ bf16 host copies of every tensor but the table stay, so `configure` rebuilds the
 """
 
 import contextlib
+import copy
 import dataclasses
 import platform
 import sys
@@ -19,9 +20,10 @@ from pathlib import Path
 import torch
 import transformers
 from transformers import DynamicCache
+from transformers.masking_utils import create_compression_mask
 from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 
-from ttiom_qwen4_teacher import REPO, load
+from ttiom_qwen4_teacher import REPO, load, mtp
 from ttiom_qwen4_teacher import precision as _precision
 from ttiom_qwen4_teacher import qsa as _qsa
 from ttiom_qwen4_teacher import quant as _quant
@@ -115,6 +117,7 @@ def _compose(a: Transform | None, b: Transform | None) -> Transform | None:
 class Teacher:
     def __init__(self, model: torch.nn.Module, checkpoint: Path, device: torch.device, load_info: dict):
         self.model = model
+        self.mtp: mtp.Mtp = model.mtp
         self.checkpoint = checkpoint
         self.device = device
         self.load_info = load_info  # {seconds, peak_host_bytes}
@@ -123,6 +126,7 @@ class Teacher:
         self.transform: Transform | None = None
         self.transform_label: str | None = None
         self.quant: _quant.Spec | None = None  # resolved: every class -> format
+        self.mtp_hnorm = "flat"
         self._transform: Transform | None = None  # the quant spec's composed with `transform`
         self.run: Run | None = None
         self._handles: list = []
@@ -209,8 +213,10 @@ class Teacher:
         transform: Transform | None = None,
         transform_label: str | None = None,
         quant: str | None = None,
+        mtp_hnorm: str = "flat",
     ) -> None:
-        """Replaces every earlier configuration: dtypes, cast hooks, weight transform, QSA mode, fake quantization.
+        """Replaces every earlier configuration: dtypes, cast hooks, weight transform, QSA mode, fake quantization,
+        the MTP's `hnorm` (`flat`: one RMS over the 4 streams; `per_stream`: one per stream, its weight slice).
         `transform(name, w)` gets each pristine bf16 tensor on the device (resident ones now, Routed Experts at every
         stream-in) and returns its values (bf16 or fp32, same shape) or None (unchanged); `transform_label` names it
         in the manifest and is required with it. `quant` is a quant spec, `CLASS=FORMAT[,...]`: its weight classes
@@ -222,8 +228,10 @@ class Teacher:
             raise ValueError("a transform needs a transform_label for the manifest")
         if qsa not in _qsa.MODES:
             raise ValueError(f"qsa {qsa!r}: {' or '.join(_qsa.MODES)}")
+        if mtp_hnorm not in mtp.HNORM:
+            raise ValueError(f"mtp_hnorm {mtp_hnorm!r}: {' or '.join(mtp.HNORM)}")
         spec = None if quant is None else _quant.parse(quant)
-        previous = (self.precision, self.qsa, self.transform, self.transform_label, self.quant)
+        previous = (self.precision, self.qsa, self.transform, self.transform_label, self.quant, self.mtp_hnorm)
         try:
             self._apply(
                 precision or Precision("fp32"),
@@ -231,6 +239,7 @@ class Teacher:
                 transform,
                 transform_label,
                 None if spec is None else _quant.resolve(spec),
+                mtp_hnorm,
             )
         except BaseException:
             # a failing transform: the previous configuration again, so no half-configured model gives rows
@@ -238,12 +247,18 @@ class Teacher:
             raise
 
     def _apply(
-        self, precision: Precision, qsa: str, transform: Transform | None, label: str | None, quant: _quant.Spec | None
+        self,
+        precision: Precision,
+        qsa: str,
+        transform: Transform | None,
+        label: str | None,
+        quant: _quant.Spec | None,
+        mtp_hnorm: str,
     ) -> None:
         for h in self._handles:
             h.remove()
         self._handles = []
-        self.precision, self.qsa, self.quant = precision, qsa, quant
+        self.precision, self.qsa, self.quant, self.mtp_hnorm = precision, qsa, quant, mtp_hnorm
         self.transform, self.transform_label = transform, label if transform is not None else None
         self._transform = _compose(_quant.weight_transform(quant, self._classes) if quant else None, transform)
         for name, p in self._resident.items():
@@ -255,6 +270,10 @@ class Teacher:
         if quant:
             self._handles += _quant.engram_hooks(self.model, quant["engram"])
         _qsa.set_mode(self.model, qsa)
+        # set_attn_implementation reaches the model's configs only; the MTP's attention holds its own copy
+        self.mtp.config._attn_implementation = self.model.config._attn_implementation
+        norm = self.mtp.pre_fc_norm_hidden
+        norm.group_size = None if mtp_hnorm == "flat" else self.model.config.hidden_size
 
     # forward and rows
 
@@ -269,19 +288,21 @@ class Teacher:
         for start, _, hidden, _ in self.calls(ids, [*range(chunk, n, chunk), n]):
             yield start, hidden
 
-    def _new_cache(self):
-        """A fresh cache: QuantCache when the quant spec stores K/V or the index keys rounded."""
+    def _new_cache(self, config=None):
+        """A fresh cache of `config` (the model's): QuantCache when the quant spec stores K/V or the index keys
+        rounded."""
+        config = config or self.model.config
         q = self.quant or {}
         if q.get("kv", "bf16") != "bf16" or q.get("index_keys", "bf16") != "bf16":
-            return _quant.QuantCache(self.model.config, kv=q["kv"], index_keys=q["index_keys"])
-        return DynamicCache(config=self.model.config)
+            return _quant.QuantCache(config, kv=q["kv"], index_keys=q["index_keys"])
+        return DynamicCache(config=config)
 
-    def calls(
-        self, ids: Sequence[int], ends: Sequence[int], cache=None
-    ) -> Iterator[tuple[int, int, torch.Tensor, object]]:
+    def calls(self, ids: Sequence[int], ends: Sequence[int], cache=None, *, streams: bool = False) -> Iterator[tuple]:
         """(start, end, final hidden states [end - start, hidden] in the stream's dtype, cache) per call: the calls
         [0, ends[0]), [ends[0], ends[1]), ... of `ids` on one cache. `ends` strictly increase and the last is
-        len(ids). `cache` None is a fresh cache; a given cache is continued, positions offset by what it holds."""
+        len(ids). `cache` None is a fresh cache; a given cache is continued, positions offset by what it holds.
+        With `streams` each tuple has a 5th item: the last decoder layer's out [end - start, 4 · hidden], the MTP's
+        hidden input."""
         n = len(ids)
         ends = list(ends)
         if not ends or ends[0] < 1 or ends[-1] != n or any(b <= a for a, b in zip(ends, ends[1:], strict=False)):
@@ -291,12 +312,73 @@ class Teacher:
             cache, offset = self._new_cache(), 0
         else:
             offset = int(cache.get_seq_length())  # HF's own positions come from it
-        s = 0
-        for e in ends:
-            with torch.no_grad():
-                out = self.model.model(input_ids=x[:, s:e], cache=cache, use_cache=True)
-            yield offset + s, offset + e, out.last_hidden_state[0], cache
-            s = e
+        taken: list[torch.Tensor] = []
+        handle = (
+            self.model.model.layers[-1].register_forward_hook(lambda m, args, out: taken.append(out[0]))
+            if streams
+            else None
+        )
+        try:
+            s = 0
+            for e in ends:
+                with torch.no_grad():
+                    out = self.model.model(input_ids=x[:, s:e], cache=cache, use_cache=True)
+                item = (offset + s, offset + e, out.last_hidden_state[0], cache)
+                yield (*item, taken.pop()) if streams else item
+                s = e
+        finally:
+            if handle is not None:
+                handle.remove()
+
+    # the MTP layer
+
+    def mtp_cache(self):
+        """A fresh one-layer cache for the MTP: the Backbone's layer layout with the MTP's layer at index L, so
+        `get_seq_length(L)` is its length."""
+        return self._new_cache(self.mtp.config)
+
+    def mtp_rows(self, h: torch.Tensor, ids: torch.Tensor, cache) -> mtp.MtpRows:
+        """The MTP rows for hidden inputs `h` [T, 4·hidden] and fed tokens `ids` [T], at the positions the cache
+        continues from; writes the cache. Row input: `in = fc_hidden(hnorm(h))` per stream, `+ fc_embedding(enorm(
+        embed(ids)))` on every stream; then the layer and the mixer (docs/REFDATA.md § Qwen Teacher)."""
+        m, layer = self.mtp, self.mtp.index
+        n = h.size(0)
+        ids = torch.as_tensor(ids, dtype=torch.long).reshape(-1)
+        if ids.numel() != n:
+            raise ValueError(f"{n} hidden rows but {ids.numel()} ids")
+        start = int(cache.get_seq_length(layer))
+        stream = self.precision.stream
+        with torch.no_grad():
+            h = h.to(self.device, stream)
+            e = self.model.model.embed_tokens(ids.view(1, -1))  # [1, T, hidden], in the stream's dtype
+            hidden = m.fc_hidden(m.pre_fc_norm_hidden(h).view(n, -1, e.size(-1)))
+            fused = (hidden + m.fc_embedding(m.pre_fc_norm_embedding(e[0]))[:, None]).flatten(-2)[None]
+            position_ids = (torch.arange(n, device=self.device) + start).view(1, 1, -1).expand(3, 1, -1)
+            mask = create_compression_mask(m.config, e, None, cache, layer_idx=layer)
+            out = m.layer(
+                fused,
+                position_embeddings=self.model.model.rotary_emb(e, position_ids),
+                attention_mask=mask,
+                cache=cache,
+            )
+            final = m.hyper_connection_mixer(out)
+        return mtp.MtpRows(start, h, ids.to(self.device), out[0], final[0])
+
+    def mtp_chain(self, cache, last: mtp.MtpRows, draft: int, steps: int = 2) -> list[mtp.MtpRows]:
+        """The chain steps 2 … steps + 1 from the anchor row `last` (1 row at position A; `cache` holds the MTP rows
+        [0, A]; `draft` is Draft 1): step i is one row at A + i - 1, fed the MTP's own `out` of step i - 1 and Draft
+        i - 1 (the lowest-id argmax of the previous step's logits). Runs on a copy of `cache`, which stays as it was."""
+        if last.out.size(0) != 1:
+            raise ValueError(f"a chain starts from one row, got {last.out.size(0)}")
+        held = int(cache.get_seq_length(self.mtp.index))
+        if held != last.start + 1:
+            raise ValueError(f"the MTP cache holds {held} rows, the anchor is row {last.start}: need rows [0, A]")
+        cache, rows = copy.deepcopy(cache), []
+        for _ in range(steps):
+            prev = rows[-1] if rows else last
+            rows.append(self.mtp_rows(prev.out, torch.tensor([draft]), cache))
+            draft = int(mtp.draft(self.logits(rows[-1].final)).item())
+        return rows
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
         """lm_head on ≤ HEAD_ROWS rows, in head's dtype."""

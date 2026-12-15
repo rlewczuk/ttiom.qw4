@@ -14,6 +14,8 @@ from torch import nn
 from transformers import DynamicCache
 from transformers.models.qwen4_moe import modeling_qwen4_moe as M
 
+from ttiom_qwen4_teacher.mtp import Mtp
+
 from ttiom.convert import rtn  # isort: skip  (python/src: the package puts it on sys.path)
 
 WEIGHT_CLASSES = (
@@ -42,6 +44,7 @@ WEIGHT_CLASSES = (
     "engram_value",
     "lm_head",
     "embed",
+    "mtp_fc",
 )
 ACTIVATION_CLASSES = ("kv", "index_keys", "engram")
 CLASSES = WEIGHT_CLASSES + ACTIVATION_CLASSES
@@ -92,6 +95,8 @@ _OWNED: dict[tuple[type[nn.Module], str], str | tuple[str, str]] = {
     (M.Qwen4MoeTextNGramEmbedding, "ngram_embedding"): "engram",  # the table: an activation class, by its rows
     (M.Qwen4MoeForCausalLM, "lm_head"): "lm_head",
     (M.Qwen4MoeTextModel, "embed_tokens"): "embed",
+    (Mtp, "fc_hidden"): "mtp_fc",  # the two fusion projections (GGUF eh_proj); in no alias
+    (Mtp, "fc_embedding"): "mtp_fc",
 }
 _NORMS = (M.Qwen4MoeTextRMSNorm, M.Qwen4MoeTextRMSNormGated)
 

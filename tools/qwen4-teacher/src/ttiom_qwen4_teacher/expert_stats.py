@@ -75,9 +75,9 @@ def select(docs: Sequence[reader.Document], tokens: int, max_doc: int = MAX_DOC,
 
 
 def _experts(model: torch.nn.Module) -> list[tuple[int, torch.nn.Module]]:
-    """(decoder layer, Experts module) of every MoE layer, in order."""
+    """(decoder layer, Experts module) of every Backbone MoE layer, in order (the MTP's is not one of them)."""
     out = []
-    for name, m in model.named_modules():
+    for name, m in model.model.named_modules(prefix="model"):
         if isinstance(m, M.Qwen4MoeTextExperts):
             out.append((int(name.split(".layers.")[1].split(".")[0]), m))
     return out

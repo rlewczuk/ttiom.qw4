@@ -49,7 +49,7 @@ TEXT_Q = TEXT | dict(
 
 @pytest.fixture(scope="session")
 def tiny_q(tmp_path_factory) -> Path:
-    return tiny_builder.build(tmp_path_factory.mktemp("tiny-qwen4-q"), TEXT_Q, extra={})
+    return tiny_builder.build(tmp_path_factory.mktemp("tiny-qwen4-q"), TEXT_Q)
 
 
 @pytest.fixture(scope="session")
