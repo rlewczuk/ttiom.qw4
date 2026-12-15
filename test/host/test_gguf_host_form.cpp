@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "coded.hpp"
 #include "gguf_writer.hpp"
 #include "host/gguf_host_form.hpp"
 #include "host_test.hpp"
@@ -246,7 +247,6 @@ TEST_SUITE("gguf_hostform") {
             GgufSet gs(gguf_path);
             auto form = make_host_form(gs, shape);
             CHECK(form->copies_feed_promotions() == true);
-            CHECK(form->kind() == FormKind::mxfp4);
             CHECK(form->scratch_bytes(8) > 0);
             CHECK(form->sweep_row_scratch() > 0);
 
@@ -296,6 +296,25 @@ TEST_SUITE("gguf_hostform") {
             const auto ref =
                 ref_moe_ffn(shape, {gguf::Type::MXFP4, gguf::Type::MXFP4, gguf::Type::MXFP4}, x, n_rows, picks);
             CHECK(rel_l2(y1, ref) <= 2e-2);
+
+            const std::array<int, 2> ids = {0, 2};
+            const auto decoded = ttiom::test::devexp::decode_coded_experts(gs, 1, ids);
+            REQUIRE(decoded.size() == 2);
+            io::AlignedBuffer tmp(4096);
+            for (const int e : ids) {
+                const auto& ex = decoded.at(e);
+                CHECK(ex.gate.rows == inter);
+                CHECK(ex.gate.cols == dim);
+                CHECK(ex.up.rows == inter);
+                CHECK(ex.up.cols == dim);
+                CHECK(ex.down.rows == dim);
+                CHECK(ex.down.cols == inter);
+                const auto g_raw = gs.read(gs.expert_slice(1, Matrix::gate, e), tmp);
+                std::vector<float> row_ref(dim);
+                const std::size_t rb = static_cast<std::size_t>(dim / 32) * 17;
+                gguf::dequantize_row(gguf::Type::MXFP4, g_raw.subspan(0, rb), row_ref, dim);
+                CHECK(std::memcmp(ex.gate.row(0), row_ref.data(), row_ref.size() * sizeof(float)) == 0);
+            }
         }
     }
 
@@ -358,7 +377,6 @@ TEST_SUITE("gguf_hostform") {
         GgufSet gs(s0);
         auto form = make_host_form(gs, shape);
         CHECK(form->copies_feed_promotions() == true);
-        CHECK(form->kind() == FormKind::bfp8_b);
 
         for (int m = 0; m < 3; ++m) {
             const auto s0_file = form->locate_slices(0, 0)[static_cast<std::size_t>(m)].file;
@@ -367,6 +385,40 @@ TEST_SUITE("gguf_hostform") {
             CHECK(reader::file_shard(s0_file) == 0);
             CHECK(reader::file_pack(s1_file) == reader::Pack::coded);
             CHECK(reader::file_shard(s1_file) == 1);
+        }
+
+        // decode_coded_experts(GgufSet, ...) on mixed-quant multi-shard layers
+        {
+            const std::array<int, 2> ids = {0, 1};
+            io::AlignedBuffer tmp(4096);
+            for (int l = 0; l < layers; ++l) {
+                const auto decoded = ttiom::test::devexp::decode_coded_experts(gs, l, ids);
+                REQUIRE(decoded.size() == 2);
+                const std::array<Matrix, 3> mats = {Matrix::gate, Matrix::up, Matrix::down};
+                for (const int e : ids) {
+                    const auto& ex = decoded.at(e);
+                    const std::array<const ttiom::test::devexp::Matrix*, 3> ptrs = {&ex.gate, &ex.up, &ex.down};
+                    for (std::size_t m = 0; m < 3; ++m) {
+                        const int rows = (m == 2) ? dim : inter;
+                        const int cols = (m == 2) ? inter : dim;
+                        REQUIRE(ptrs[m]->rows == rows);
+                        REQUIRE(ptrs[m]->cols == cols);
+                        const gguf::Type t = gs.expert_type(l, mats[m]);
+                        const auto tr = gguf::traits(t);
+                        const std::size_t rb = (static_cast<std::size_t>(cols) / tr.block_elems) * tr.block_bytes;
+                        const auto raw = gs.read(gs.expert_slice(l, mats[m], e), tmp);
+                        std::vector<float> row_ref(static_cast<std::size_t>(cols));
+                        for (int r : {0, rows - 1}) {
+                            gguf::dequantize_row(
+                                t,
+                                raw.subspan(static_cast<std::size_t>(r) * rb, rb),
+                                row_ref,
+                                static_cast<std::size_t>(cols));
+                            CHECK(std::memcmp(ptrs[m]->row(r), row_ref.data(), row_ref.size() * sizeof(float)) == 0);
+                        }
+                    }
+                }
+            }
         }
 
         // Shape mismatch fails fast

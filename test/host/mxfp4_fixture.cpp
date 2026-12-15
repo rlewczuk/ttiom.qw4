@@ -9,11 +9,11 @@
 #include <stdexcept>
 #include <thread>
 
-#include "coded.hpp"
 #include "ggml/ref_mxfp4.h"
-#include "host/mxfp4_form.hpp"
 #include "host/mxfp4_kernels.hpp"
 #include "synthetic.hpp"
+#include "ttiom/host/quant_registry.hpp"
+#include "ttiom/loader/gguf_dequant.hpp"
 
 namespace ttiom::test::host {
 
@@ -21,6 +21,18 @@ namespace devexp = ttiom::test::devexp;
 namespace mx = ttiom::host::detail::mxfp4;
 
 namespace {
+
+constexpr std::size_t kMxfp4BlockBytes = 17;
+
+std::size_t matrix_bytes_of(int rows, int cols) {
+    return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32) * kMxfp4BlockBytes;
+}
+
+std::size_t record_bytes_of(int dim, int inter) {
+    return (2 * matrix_bytes_of(inter, dim)) + matrix_bytes_of(dim, inter);
+}
+
+std::size_t slot_bytes_of(std::size_t record_bytes) { return (record_bytes + 4095) / 4096 * 4096; }
 
 float bf16r(float v) {
     std::uint32_t b = 0;
@@ -30,34 +42,34 @@ float bf16r(float v) {
     return v;
 }
 
-// Stored nibble of W[n, k] from the pages (docs/formats.md § Page layout) and the block's exponent byte e = s + 1.
-int nibble(const std::byte* mat, int ct, int n, int k) {
-    const int tr = n / 32, tc = k / 32, i = n % 32, j = k % 32;
-    const int t = tr * ct + tc;
-    const auto* c = reinterpret_cast<const std::uint8_t*>(mat) + static_cast<std::size_t>(t >> 1) * mx::page_bytes +
-                    static_cast<std::ptrdiff_t>(t & 1) * 576;
-    const int f = 2 * (i / 16) + j / 16, fr = i % 16, b = (j % 16) / 2;
-    const int byte = c[128 * f + 8 * fr + b];
-    return (j & 1) != 0 ? byte >> 4 : byte & 15;
-}
-int exp_byte(const std::byte* mat, int ct, int n, int k) {
-    const int t = (n / 32) * ct + k / 32;
-    return reinterpret_cast<const std::uint8_t*>(
-        mat)[static_cast<std::size_t>(t >> 1) * mx::page_bytes + 512 + static_cast<std::size_t>(t & 1) * 32 + n % 32];
-}
-
-// Row n of the matrix as ggml block_mxfp4s: e = exp byte − 1, qs[j] = element j | element j + 16 << 4, with the
-// checkpoint's nibbles (the page's 5 ↔ 6 swap undone).
-void ggml_row(const std::byte* mat, int K, int n, std::uint8_t* out) {
-    const auto unmap = [](int q) { return (q & 7) == 5 ? q + 1 : (q & 7) == 6 ? q - 1 : q; };
-    for (int b = 0; b < K / 32; ++b) {
-        std::uint8_t* blk = out + static_cast<std::size_t>(b) * 17;
-        blk[0] = static_cast<std::uint8_t>(exp_byte(mat, K / 32, n, 32 * b) - 1);
-        for (int j = 0; j < 16; ++j) {
-            blk[1 + j] = static_cast<std::uint8_t>(
-                unmap(nibble(mat, K / 32, n, 32 * b + j)) | unmap(nibble(mat, K / 32, n, 32 * b + 16 + j)) << 4);
+std::vector<std::byte> make_mxfp4_matrix(int rows, int cols, std::uint64_t seed) {
+    Rng rng(seed);
+    const std::size_t row_bytes = static_cast<std::size_t>(cols / 32) * kMxfp4BlockBytes;
+    std::vector<std::byte> out(static_cast<std::size_t>(rows) * row_bytes);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < cols / 32; ++b) {
+            auto* blk = reinterpret_cast<std::uint8_t*>(
+                out.data() + static_cast<std::size_t>(r) * row_bytes + static_cast<std::size_t>(b) * kMxfp4BlockBytes);
+            blk[0] = static_cast<std::uint8_t>(118 + rng.below(11));  // e in [118, 128]
+            for (int j = 0; j < 16; ++j) {
+                blk[1 + j] = static_cast<std::uint8_t>(rng.below(256));
+            }
         }
     }
+    return out;
+}
+
+devexp::Matrix decode_mxfp4_matrix(std::span<const std::byte> raw, int rows, int cols) {
+    const std::size_t row_bytes = static_cast<std::size_t>(cols / 32) * kMxfp4BlockBytes;
+    auto w = std::make_shared<std::vector<float>>(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+    for (int r = 0; r < rows; ++r) {
+        gguf::dequantize_row(
+            gguf::Type::MXFP4,
+            raw.subspan(static_cast<std::size_t>(r) * row_bytes, row_bytes),
+            std::span<float>(w->data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols), cols),
+            static_cast<std::size_t>(cols));
+    }
+    return devexp::Matrix{std::move(w), rows, cols};
 }
 
 double fp16_value(std::uint16_t h) {
@@ -96,26 +108,29 @@ Mxfp4RecordSet::Mxfp4RecordSet(int layers, int experts, int dim, int inter) :
     experts_per_layer_(experts),
     dim_(dim),
     inter_(inter),
-    record_bytes_(ttiom::host::detail::mxfp4_record_bytes(dim, inter)),
-    records_(std::make_unique<AlignedBytes>(record_bytes_ * static_cast<std::size_t>(layers * experts))),
+    record_bytes_(record_bytes_of(dim, inter)),
+    slot_bytes_(slot_bytes_of(record_bytes_)),
+    records_(std::make_unique<AlignedBytes>(slot_bytes_ * static_cast<std::size_t>(layers * experts))),
     experts_(static_cast<std::size_t>(layers * experts)) {
-    const std::size_t matrix_bytes = ttiom::host::detail::mxfp4_matrix_stride(inter, dim);
+    const std::size_t gate_bytes = matrix_bytes_of(inter, dim);
+    const std::size_t offsets[3] = {0, gate_bytes, 2 * gate_bytes};
     const int dims[3][2] = {{inter, dim}, {inter, dim}, {dim, inter}};  // N, K of gate, up, down
     std::vector<std::thread> threads;
     for (int l = 0; l < layers; ++l) {
         for (int m = 0; m < 3; ++m) {
-            threads.emplace_back([this, l, m, &dims, matrix_bytes] {
+            threads.emplace_back([this, l, m, &dims, &offsets] {
                 const int N = dims[m][0], K = dims[m][1];
-                const auto pages = devexp::make_coded_pages(N, K, 0x3F40000ULL + static_cast<std::uint64_t>(l * 3 + m));
-                const devexp::Matrix w = devexp::decode_coded(pages, N, K);
+                const auto raw = make_mxfp4_matrix(N, K, 0x3F40000ULL + static_cast<std::uint64_t>(l * 3 + m));
+                const devexp::Matrix w = decode_mxfp4_matrix(raw, N, K);
                 const int rt = N / 32;
-                const std::size_t row_bytes = static_cast<std::size_t>(K / 64) * mx::page_bytes;  // one tile row
+                const std::size_t block_row_bytes =
+                    std::size_t{32} * static_cast<std::size_t>(K / 32) * kMxfp4BlockBytes;
                 for (int e = 0; e < experts_per_layer_; ++e) {
                     const int by = 3 * e % rt;
-                    auto* dst = const_cast<std::byte*>(record(l, e)) + static_cast<std::size_t>(m) * matrix_bytes;
-                    const std::size_t head = static_cast<std::size_t>(rt - by) * row_bytes;
-                    std::memcpy(dst, pages.data() + static_cast<std::size_t>(by) * row_bytes, head);
-                    std::memcpy(dst + head, pages.data(), static_cast<std::size_t>(by) * row_bytes);
+                    auto* dst = const_cast<std::byte*>(record(l, e)) + offsets[m];
+                    const std::size_t head = static_cast<std::size_t>(rt - by) * block_row_bytes;
+                    std::memcpy(dst, raw.data() + static_cast<std::size_t>(by) * block_row_bytes, head);
+                    std::memcpy(dst + head, raw.data(), static_cast<std::size_t>(by) * block_row_bytes);
                     devexp::Expert& x =
                         experts_[static_cast<std::size_t>(l) * experts_per_layer_ + static_cast<std::size_t>(e)];
                     (m == 0 ? x.gate : m == 1 ? x.up : x.down) = w.shifted(32 * by);
@@ -129,7 +144,7 @@ Mxfp4RecordSet::Mxfp4RecordSet(int layers, int experts, int dim, int inter) :
 }
 
 const std::byte* Mxfp4RecordSet::record(int layer, int expert) const {
-    return records_->data() + static_cast<std::size_t>(layer * experts_per_layer_ + expert) * record_bytes_;
+    return records_->data() + static_cast<std::size_t>(layer * experts_per_layer_ + expert) * slot_bytes_;
 }
 
 const devexp::Expert& Mxfp4RecordSet::expert(int layer, int e) const {
@@ -152,10 +167,11 @@ GgmlCheck ggml_check(
     if (x.size() < static_cast<std::size_t>(n_rows) * K) {
         throw std::invalid_argument("ggml_check: x too short");
     }
+    const std::size_t row_bytes = static_cast<std::size_t>(nb) * kMxfp4BlockBytes;
     // The kernel's activations and outputs.
     const std::size_t ab = mx::act_bytes(K);
     std::vector<std::byte> acts(ab * static_cast<std::size_t>(n_rows));
-    std::vector<const std::byte*> ap(static_cast<std::size_t>(n_rows));
+    std::vector<const void*> ap(static_cast<std::size_t>(n_rows));
     std::vector<float> y(static_cast<std::size_t>(n_rows) * N, std::nanf(""));
     std::vector<float*> yp(static_cast<std::size_t>(n_rows));
     for (int r = 0; r < n_rows; ++r) {
@@ -172,13 +188,14 @@ GgmlCheck ggml_check(
             for (int r = 0; r < n_rows; ++r) {
                 op[r] = yp[r] + std::ptrdiff_t{32} * tr;
             }
-            mx::rows_dot(mat, K / 32, tr, n_rows, ap.data(), op.data());
+            mx::block_matmul_rows(
+                {mat, row_bytes, K, 32 * tr, 32 * tr + 32, n_rows, ap.data(), op.data(), false, nullptr});
         }
     } else {
         for (int tr = 0; tr < N / 32; ++tr) {
             tile_rows.push_back(tr);
         }
-        mx::matmul_rows(mat, N, K, n_rows, ap.data(), yp.data());
+        mx::block_matmul_rows({mat, row_bytes, K, 0, N, n_rows, ap.data(), yp.data(), false, nullptr});
     }
     std::vector<int> outs;
     for (const int tr : tile_rows) {
@@ -186,12 +203,9 @@ GgmlCheck ggml_check(
             outs.push_back(32 * tr + i);
         }
     }
-    // The matrix's checked rows as ggml blocks, and their per-block ‖w_b‖₁.
-    const std::size_t gb = static_cast<std::size_t>(nb) * 17;
-    std::vector<std::uint8_t> gm(outs.size() * gb);
+    // Per-block ‖w_b‖₁ for the checked rows.
     std::vector<double> l1(outs.size() * nb);
     on_threads(static_cast<int>(outs.size()), [&](int o) {
-        ggml_row(mat, K, outs[o], gm.data() + o * gb);
         const float* wr = w.row(outs[o]);
         for (int b = 0; b < nb; ++b) {
             double s = 0;
@@ -223,7 +237,8 @@ GgmlCheck ggml_check(
         }
         for (std::size_t o = 0; o < outs.size(); ++o) {
             float yg = 0;
-            ggml_vec_dot_mxfp4_q8_0_generic(K, &yg, 0, gm.data() + o * gb, 0, q8.data(), 0, 1);
+            ggml_vec_dot_mxfp4_q8_0_generic(
+                K, &yg, 0, mat + static_cast<std::size_t>(outs[o]) * row_bytes, 0, q8.data(), 0, 1);
             const float* wr = w.row(outs[o]);
             double bound = 0, wx = 0;
             for (int k = 0; k < K; ++k) {

@@ -28,7 +28,6 @@ add_executable(test_hostexp
         main.cpp
         alloc_hook.cpp
         alloc_hook.hpp
-        test_bfp8.cpp
         test_block_mxfp4.cpp
         test_float_kernels.cpp
         test_gguf_host_form.cpp
@@ -69,7 +68,6 @@ ttiom_add_test(NAME host_isa_static_init
 ttiom_add_test(NAME host_hostexp_pool COMMAND test_hostexp --test-suite=pool LABEL host)
 ttiom_add_test(NAME host_hostexp_hostform COMMAND test_hostexp --test-suite=hostform LABEL host TIMEOUT 300)
 ttiom_add_test(NAME host_hostexp_mxfp4 COMMAND test_hostexp --test-suite=mxfp4 LABEL host TIMEOUT 300)
-ttiom_add_test(NAME host_hostexp_bfp8 COMMAND test_hostexp --test-suite=bfp8 LABEL host TIMEOUT 300)
 ttiom_add_test(NAME host_hostexp_quant_registry COMMAND test_hostexp --test-suite=quant_registry LABEL host)
 ttiom_add_test(NAME host_hostexp_block_mxfp4 COMMAND test_hostexp --test-suite=block_mxfp4 LABEL host)
 ttiom_add_test(NAME host_hostexp_float_kernels COMMAND test_hostexp --test-suite=float_kernels LABEL host)
@@ -81,7 +79,7 @@ ttiom_add_test(NAME host_hostexp_quant_ista COMMAND test_hostexp --test-suite=qu
 # Under the Quickcheck's ctest -j these run alone (RUN_SERIAL). The big pools' many short jobs (each a phase barrier and
 # a wake) beside the pytest entries slowed hostform under CPU load; the pool suite has a 10 ms bound on a return
 # without tasks.
-set_tests_properties(host_hostexp_hostform host_hostexp_mxfp4 host_hostexp_bfp8 host_hostexp_pool
+set_tests_properties(host_hostexp_hostform host_hostexp_mxfp4 host_hostexp_pool
                      PROPERTIES RUN_SERIAL TRUE)
 
 # The throughput benchmark (docs/PERF.md § Host kernels): built, not registered.
@@ -94,6 +92,5 @@ target_include_directories(hostexp_bench
 )
 target_link_libraries(hostexp_bench
     PRIVATE
-        ttiom_devexp_testkit
         libttiom
 )

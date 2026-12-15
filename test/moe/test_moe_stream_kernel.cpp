@@ -24,10 +24,12 @@
 #include <vector>
 
 #include "fakes.hpp"
-#include "host/mxfp4_form.hpp"
+#include "host/gguf_host_form.hpp"
 #include "host_test.hpp"
 #include "mxfp4_fixture.hpp"
 #include "synthetic.hpp"
+#include "ttiom/loader/gguf.hpp"
+#include "ttiom/moe/moe_shape.hpp"
 
 namespace {
 
@@ -50,14 +52,23 @@ struct Form {
 };
 
 Form mxfp4() {
-    (void)th::Mxfp4Records::get();
+    const auto& recs = th::Mxfp4Records::get();
     return {
         "mxfp4",
-        th::mxfp4_record_bytes,
-        th::mxfp4_record_bytes,
+        recs.slot_bytes(),
+        recs.record_bytes(),
         [](int e) { return th::Mxfp4Records::get().record(0, e); },
         [](ttiom::host::ThreadPool& p, int rows) {
-            return hd::make_mxfp4_kernel({th::mxfp4_layers, th::mxfp4_experts, kK, 10.0F, 5120, 2304}, p, rows);
+            return hd::make_uniform_gguf_kernel(
+                ttiom::gguf::Type::MXFP4,
+                {.layers = th::mxfp4_layers,
+                 .experts = th::mxfp4_experts,
+                 .k = kK,
+                 .dim = 5120,
+                 .inter = 2304,
+                 .swiglu_limit = 10.0F},
+                p,
+                rows);
         }};
 }
 

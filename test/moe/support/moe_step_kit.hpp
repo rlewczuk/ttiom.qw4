@@ -10,8 +10,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <future>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ttiom/cache/expert_cache.hpp"
@@ -27,6 +29,10 @@
 #include "ttiom/placement/trace.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 #include "ttiom/reader/reader.hpp"
+
+namespace ttiom {
+class GgufSet;
+}  // namespace ttiom
 
 namespace ttiom::test::moe {
 
@@ -72,13 +78,16 @@ public:
     const ttiom::moe::DeviceForm& device_form() const;
     KitHost host() const;
     void wait_host_cache_loaded();  // MoeOptions::host_cache_loaded's call, once prepare() started the fill
-    // The expert's record in the run's Coded Pack, mapped read-only on first use.
+    // The expert's record: mapped read-only from the Coded Pack, or cached contiguous [gate | up | down] from GgufSet.
     const std::byte* record(int layer, int expert);
 
 private:
     struct MappedPack;
     friend std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const KitForm&, const MoeStepOptions&);
+    friend std::unique_ptr<MoeStepKit> make_moe_step(
+        const GgufSet&, const ttiom::moe::MoeShape&, const MoeStepOptions&);
     MoeStepKit(const ModelDir&, const KitForm&, const MoeStepOptions&, std::vector<int> cpus);
+    MoeStepKit(const GgufSet&, const ttiom::moe::MoeShape&, const MoeStepOptions&, std::vector<int> cpus);
 
     ttiom::moe::MoeShape shape_;
     // MoeStep keeps references to both configs (src/moe/adapters.cpp), so the kit owns copies.
@@ -95,6 +104,8 @@ private:
     std::shared_future<void> loaded_future_ = loaded_->get_future().share();
     placement::HostBudget host_budget_;
     std::unique_ptr<MappedPack> map_;  // record()'s, made on first use
+    const GgufSet* gguf_ = nullptr;
+    std::map<std::pair<int, int>, std::vector<std::byte>> gguf_records_;
     std::unique_ptr<MoeStep> step_;
 };
 
@@ -109,8 +120,11 @@ std::vector<int> clamp_pools(const std::vector<int>& wanted, int available, std:
 // message); std::logic_error when form.shape's layers or experts are not the directory's Coded Pack's (a caller's
 // mistake, never a skip).
 std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const KitForm&, const MoeStepOptions&);
+std::unique_ptr<MoeStepKit> make_moe_step(const GgufSet&, const ttiom::moe::MoeShape&, const MoeStepOptions&);
 // make_moe_step, with std::invalid_argument (too few CPUs) turned into ctest's skip: a message and std::exit(77).
 std::unique_ptr<MoeStepKit> kit_or_skip(const ModelDir& dir, const KitForm& form, const MoeStepOptions& o);
+std::unique_ptr<MoeStepKit> kit_or_skip(
+    const GgufSet& model, const ttiom::moe::MoeShape& shape, const MoeStepOptions& o);
 
 // For MoeOptions::forced: layer l's slots hold hot[l] in load order (load i → slot i), no spare, Promotion ids from 1.
 // std::invalid_argument unless hot has shape.layers entries, each of distinct experts in 0..shape.experts-1.

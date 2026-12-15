@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// hostexp_bench: the MXFP4 and BFP8_b Host Forms' HostKernels on Coded Pack records or synthetic records.
+// hostexp_bench: the GGUF HostForm HostKernels on GgufSet records or synthetic records.
 // Prints a Markdown table: ms per run, rows/s and GB/s of expert weights read (the record
 // of each distinct picked expert), per core set, and optionally the DRAM read ceiling of the
 // same core set. Built, not registered in ctest; run it under `scripts/device-run --device --ram`
 // (timing-sensitive). How to run and read it: docs/PERF.md § Host kernels.
 //
 //   hostexp_bench [--form mxfp4] [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds S] [--stream]
-//   hostexp_bench --form bfp8_b|mxfp4 --synthetic --dim D --inter I --k K --experts E [--cases ...] [--cpus ...]...
-//                 [--seconds S] [--stream]
+//   hostexp_bench --form mxfp4|<ggml-quant> --synthetic --dim D --inter I --k K --experts E [--cases ...]
+//                 [--cpus ...]... [--seconds S] [--stream]
 //
 // Without --cpus or --unpinned: the core sets 0-15 (16 threads) and 2-15 (one worker per core from the third). --cpus:
 // one pinned worker per CPU; --unpinned N: N workers that the OS places over the process's affinity at start. Each
 // pool's placement column names the L3 groups (CCDs, from sysfs, printed first) its CPUs are on.
 // --stream: each worker reads its share of a 2 GiB buffer with 512-bit loads, best of 5, printed as GB/s.
-// --form mxfp4: the MXFP4 HostKernel on $TTIOM_MODEL_DIR/coded-pack.gguf's records (mxfp4_mode).
-// --synthetic: the BFP8_b or MXFP4 kernel on synthetic records in RAM at the given dims, no model (synthetic_mode).
+// Model mode: the GgufHostForm kernel on $TTIOM_MODEL's records (model_mode).
+// --synthetic: the uniform GGUF kernel on synthetic records in RAM at the given dims, no model (synthetic_mode).
 
 #include <immintrin.h>
 #include <sys/mman.h>
@@ -39,18 +39,15 @@
 #include <thread>
 #include <vector>
 
-#include "bfp8.hpp"
-#include "coded.hpp"
-#include "host/bfp8_form.hpp"
 #include "host/gguf_host_form.hpp"
-#include "host/mxfp4_form.hpp"
 #include "host_test.hpp"
+#include "model/dense/args.hpp"
 #include "quant_test_util.hpp"
 #include "synthetic.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/host/quant_registry.hpp"
 #include "ttiom/loader/gguf.hpp"
-#include "ttiom/loader/model_dir.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/moe/moe_shape.hpp"
 
 using ttiom::host::ColdPick;
@@ -58,21 +55,6 @@ using ttiom::host::ThreadPool;
 using ttiom::host::ThreadPoolOptions;
 
 namespace {
-
-constexpr int hidden = 2048;
-constexpr int qwen4_experts = 256;
-constexpr int qwen4_k = 8;
-
-ttiom::ModelFiles qwen4_files() {
-    return {
-        .required =
-            {ttiom::FileRole::device_pack,
-             ttiom::FileRole::coded_pack,
-             ttiom::FileRole::engram,
-             ttiom::FileRole::usage_profile},
-        .optional = {ttiom::FileRole::coded_pack_bfp8},
-        .shape = {.layers = 40, .experts = 256, .hidden = 2048, .intermediate = 512}};
-}
 
 struct Case {
     std::string name;
@@ -226,12 +208,12 @@ std::uint64_t fnv1a(std::uint64_t h, const float* y, std::size_t n) {
     return h;
 }
 
-// The form's records of the cases' experts, read by O_DIRECT from the form's pack file (reader) into one anonymous
+// The form's records of the cases' experts, read by O_DIRECT from the GgufSet into one anonymous
 // region at their slot sizes, if they fit max_bytes.
 class Records {
 public:
     Records(
-        const ttiom::io::DirectReader& reader,
+        const ttiom::GgufSet& gguf,
         const ttiom::host::HostForm& form,
         const std::vector<Case>& cases,
         std::uint64_t max_bytes) :
@@ -267,10 +249,16 @@ public:
         threads.reserve(8);
         for (int t = 0; t < 8; ++t) {
             threads.emplace_back([&] {
+                ttiom::io::AlignedBuffer tmp(4096);
                 for (std::size_t i; (i = next++) < list.size();) {
                     const auto [l, e] = list[i];
-                    const ttiom::FileRange r = form.locate(l, e);
-                    reader.read(r.offset, {base_ + at[i], r.size});
+                    std::byte* dst = base_ + at[i];
+                    for (const ttiom::Matrix m : {ttiom::Matrix::gate, ttiom::Matrix::up, ttiom::Matrix::down}) {
+                        const ttiom::FileRange r = gguf.expert_slice(l, m, e);
+                        const auto bytes = gguf.read(r, tmp);
+                        std::memcpy(dst, bytes.data(), bytes.size());
+                        dst += bytes.size();
+                    }
                 }
             });
         }
@@ -334,61 +322,63 @@ int distinct_of(const std::vector<ColdPick>& p, int experts) {
     return static_cast<int>(std::count(u.begin(), u.end(), true));
 }
 
-// --form mxfp4: the MXFP4 HostKernel on Qwen4's Coded Pack records (40 layers, 256 experts, k = 8, dim = 2048,
-// inter = 512). decode: 1 row, experts 17 + 31i (i = 0..7); G=8 / G=32 spread: 32 rows of 8 distinct experts
-// uniform over 256 (seed 132), G=8 their first 8 rows; these rotate over layers 0, 17, 23, 25. chunk: 2,048 rows,
-// 8 distinct uniform experts each (seed 2048), layer 0; R=r: 64 experts (every 4th) × r rows, layer 0.
+// Model mode: the GgufHostForm kernel on $TTIOM_MODEL's records.
+// decode: 1 row, experts 17 + 31i (i = 0..k-1) mod E; G=8 / G=32 spread: 32 rows of k distinct experts uniform over E
+// (seed 132), G=8 their first 8 rows; these rotate over layers 0, 17, 23, 25. chunk: 2,048 rows, k distinct uniform
+// experts each (seed 2048), layer 0; R=r: 64 experts (every E/64-th) × r rows, layer 0.
 // The branch's FNV-1a offset basis (a digit short of the standard one): with it, the y hashes compare with
 // MXFP4-KERNEL-BENCH's K-BF16 tables.
 constexpr std::uint64_t branch_basis = 1469598103934665603ULL;
 
-int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, double seconds, bool stream) {
-    const char* model = std::getenv("TTIOM_MODEL_DIR");
+int model_mode(const std::vector<Pool>& pools, const std::string& cases_arg, double seconds, bool stream) {
+    const char* model = std::getenv("TTIOM_MODEL");
     if (model == nullptr || *model == '\0') {
-        std::fprintf(stderr, "hostexp_bench: --form mxfp4 needs TTIOM_MODEL_DIR\n");
+        std::fprintf(stderr, "hostexp_bench: model mode needs TTIOM_MODEL\n");
         return 64;
     }
     const auto want = [&](const char* c) {
         return ("," + cases_arg + ",").find(std::string(",") + c + ",") != std::string::npos;
     };
+    const ttiom::GgufSet gguf(model);
+    const auto args = ttiom::models::qwen4::Qwen4Args::from_gguf(gguf);
+    const ttiom::moe::MoeShape shape = ttiom::models::qwen4::moe_shape(args);
+    const auto form = ttiom::host::make_host_form(gguf, shape);
+    const auto slices0 = form->locate_slices(0, 0);
+    const std::uint64_t record_bytes = slices0[0].size + slices0[1].size + slices0[2].size;
+
     const std::vector<int> rot = {0, 17, 23, 25};
     std::vector<std::vector<Case>> groups(2);  // records read per group
     if (want("decode")) {
-        Case c{"decode", 1, {}, qwen4_k, 1, rot};
-        for (int i = 0; i < qwen4_k; ++i) {
-            c.picks.push_back({0, 17 + 31 * i, 0.25F});
+        Case c{"decode", 1, {}, shape.k, 1, rot};
+        for (int i = 0; i < shape.k; ++i) {
+            c.picks.push_back({0, (17 + 31 * i) % shape.experts, 0.25F});
         }
         groups[0].push_back(c);
     }
     if (want("G")) {
-        const auto g32 = spread_of(32, qwen4_k, qwen4_experts, 132);
-        const std::vector<ColdPick> g8(g32.begin(), g32.begin() + 8 * qwen4_k);
-        groups[0].push_back({"G=8 spread", 8, g8, distinct_of(g8, qwen4_experts), 1, rot});
-        groups[0].push_back({"G=32 spread", 32, g32, distinct_of(g32, qwen4_experts), 1, rot});
+        const auto g32 = spread_of(32, shape.k, shape.experts, 132);
+        const std::vector<ColdPick> g8(g32.begin(), g32.begin() + static_cast<std::ptrdiff_t>(8 * shape.k));
+        groups[0].push_back({"G=8 spread", 8, g8, distinct_of(g8, shape.experts), 1, rot});
+        groups[0].push_back({"G=32 spread", 32, g32, distinct_of(g32, shape.experts), 1, rot});
     }
     if (want("chunk")) {
-        const auto p = spread_of(2048, qwen4_k, qwen4_experts, 2048);
-        groups[1].push_back({"chunk", 2048, p, distinct_of(p, qwen4_experts), 32, {0}});
+        const auto p = spread_of(2048, shape.k, shape.experts, 2048);
+        groups[1].push_back({"chunk", 2048, p, distinct_of(p, shape.experts), 32, {0}});
     }
     if (want("R")) {
-        constexpr int every = qwen4_experts / 64;
+        const int every = shape.experts / 64;
         for (const int r : {1, 2, 4, 8, 16, 32, 64, 128, 256}) {
-            Case c{"R=" + std::to_string(r), (64 * r + qwen4_k - 1) / qwen4_k, {}, 64, r, {0}};
+            Case c{"R=" + std::to_string(r), (64 * r + shape.k - 1) / shape.k, {}, 64, r, {0}};
             for (int q = 0; q < 64 * r; ++q) {
-                c.picks.push_back({q / qwen4_k, every * (q % 64), 0.25F});
+                c.picks.push_back({q / shape.k, every * (q % 64), 0.25F});
             }
             groups[1].push_back(c);
         }
     }
     if (groups[0].empty() && groups[1].empty()) {
-        std::fprintf(stderr, "hostexp_bench: --form mxfp4 needs --cases of decode,G,chunk,R\n");
+        std::fprintf(stderr, "hostexp_bench: model mode needs --cases of decode,G,chunk,R\n");
         return 64;
     }
-    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, qwen4_files());
-    const auto form = ttiom::host::make_host_form(
-        ttiom::host::FormKind::mxfp4,
-        dir,
-        ttiom::moe::MoeShape{.layers = 40, .experts = 256, .k = 8, .dim = 2048, .inter = 512, .swiglu_limit = 0.0F});
     int max_rows = 1;
     for (const auto& g : groups) {
         for (const auto& c : g) {
@@ -396,7 +386,7 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
         }
     }
     ttiom::test::host::Rng rng(7);
-    std::vector<float> x(static_cast<std::size_t>(max_rows) * hidden);
+    std::vector<float> x(static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(shape.dim));
     for (auto& v : x) {
         v = static_cast<float>(0.4 * rng.normal());  // the kernel rounds it to bf16, as the branch's bench did
     }
@@ -409,16 +399,17 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
         if (cases.empty()) {
             continue;
         }
-        const Records rec(dir.coded_pack().reader(0), *form, cases, 12'000'000'000ULL);
+        const Records rec(gguf, *form, cases, 12'000'000'000ULL);
         if (!rec.loaded()) {
             std::printf(
                 "records: %.2f GB over the budget of 12 GB, not read\n", static_cast<double>(rec.bytes()) / 1e9);
             return 2;
         }
         std::printf(
-            "\nrecords: %zu, %.2f GB read by O_DIRECT from coded-pack.gguf in %.1f s (%.2f GB/s), %s\n\n",
+            "\nrecords: %zu, %.2f GB read by O_DIRECT from %s in %.1f s (%.2f GB/s), %s\n\n",
             rec.count(),
             static_cast<double>(rec.bytes()) / 1e9,
+            model,
             rec.load_s(),
             static_cast<double>(rec.bytes()) / 1e9 / rec.load_s(),
             rec.locked() ? "mlocked" : "not mlocked");
@@ -455,8 +446,8 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
                     elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 } while (elapsed < seconds);
                 run(c.layers[0]);
-                const double gbs = static_cast<double>(c.experts) * static_cast<double>(form->locate(0, 0).size) *
-                                   runs / elapsed / 1e9;
+                const double gbs =
+                    static_cast<double>(c.experts) * static_cast<double>(record_bytes) * runs / elapsed / 1e9;
                 char pct[16] = "-";
                 if (stream) {
                     std::snprintf(pct, sizeof pct, "%ld %%", std::lround(100 * gbs / ceiling[p.set]));
@@ -473,8 +464,10 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
                     c.n_rows * runs / elapsed,
                     gbs,
                     pct,
-                    static_cast<unsigned long long>(
-                        fnv1a(branch_basis, y.data(), static_cast<std::size_t>(c.n_rows) * hidden)));
+                    static_cast<unsigned long long>(fnv1a(
+                        branch_basis,
+                        y.data(),
+                        static_cast<std::size_t>(c.n_rows) * static_cast<std::size_t>(shape.dim))));
                 std::fflush(stdout);
             }
         }
@@ -486,12 +479,11 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
     std::printf("end: %s\n", machine_load().c_str());
     return 0;
 }
-// --synthetic: the BFP8_b (--form bfp8_b) or MXFP4 (--form mxfp4) kernel on one layer of E synthetic records in RAM
-// at the given dims: gate, up and down pages from make_bfp8_pages or make_coded_pages, expert e's rotated by e tile
-// rows, each record at a 4 KiB-aligned stride. The MXFP4 mode's cases at k picks a row: decode, 1 row of k experts
-// spread over E (E / k pick sets rotated per run, so the runs read every record and not one L3's worth); G=8 / G=32
-// spread, rows of k distinct uniform experts (4 seeds rotated); chunk, 2,048 such rows; R=r, 64 experts (every
-// E/64-th) × r rows.
+// --synthetic: the uniform GGUF kernel on one layer of E synthetic records in RAM at the given dims: contiguous
+// [gate | up | down] blocks from fill_synthetic_gguf_blocks, rotated per expert, each record at a 4 KiB-aligned
+// stride. Cases at k picks a row: decode, 1 row of k experts spread over E (E / k pick sets rotated per run, so the
+// runs read every record and not one L3's worth); G=8 / G=32 spread, rows of k distinct uniform experts (4 seeds
+// rotated); chunk, 2,048 such rows; R=r, 64 experts (every E/64-th) × r rows.
 struct SynthCase {
     std::string name;
     int n_rows;
@@ -499,12 +491,15 @@ struct SynthCase {
 };
 
 struct SynthShape {
-    std::string form;  // bfp8_b, mxfp4, or a registered GGML quant type name
+    std::string form;  // mxfp4 or a registered GGML quant type name
     int dim = 0, inter = 0, k = 0, experts = 0;
 };
 
 std::optional<ttiom::gguf::Type> parse_synthetic_gguf_type(std::string_view form) {
     using ttiom::gguf::Type;
+    if (form == "mxfp4") {
+        return Type::MXFP4;
+    }
     if (form == "q4_0") {
         return Type::Q4_0;
     }
@@ -573,38 +568,29 @@ std::optional<ttiom::gguf::Type> parse_synthetic_gguf_type(std::string_view form
 
 int synthetic_mode(
     const std::vector<Pool>& pools, const SynthShape& s, const std::string& cases_arg, double seconds, bool stream) {
-    namespace devexp = ttiom::test::devexp;
     namespace hd = ttiom::host::detail;
-    const bool bfp8 = s.form == "bfp8_b";
     const auto gguf_type = parse_synthetic_gguf_type(s.form);
-    if (gguf_type.has_value()) {
-        if (s.dim <= 0 || s.inter <= 0 || s.k <= 0 || s.experts < 64 || s.k > s.experts) {
-            std::fprintf(
-                stderr,
-                "hostexp_bench: --synthetic needs positive --dim, --inter, --k and --experts (at least 64 and k)\n");
-            return 64;
-        }
-        const auto& kern = ttiom::host::QuantRegistry::instance().require(*gguf_type);
-        const auto tr = ttiom::gguf::traits(*gguf_type);
-        const int k_req = std::lcm(
-            std::lcm(kern.min_k_multiple, ttiom::host::act_block_elems(kern.act_format)),
-            static_cast<int>(tr.block_elems));
-        const int gu_cols = std::lcm(kern.col_block, ttiom::host::act_block_elems(kern.act_format));
-        if (s.dim % k_req != 0 || s.inter % k_req != 0 || s.inter % gu_cols != 0 || s.dim % kern.col_block != 0) {
-            std::fprintf(
-                stderr,
-                "hostexp_bench: --form %s --synthetic needs --dim and --inter divisible by %d\n",
-                s.form.c_str(),
-                std::lcm(k_req, gu_cols));
-            return 64;
-        }
-    } else if (
-        s.dim <= 0 || s.inter <= 0 || s.k <= 0 || s.experts < 64 || s.k > s.experts || s.dim % 32 != 0 ||
-        s.inter % (bfp8 ? 32 : 64) != 0) {
+    if (!gguf_type.has_value()) {
+        std::fprintf(stderr, "hostexp_bench: unknown --form %s\n", s.form.c_str());
+        return 64;
+    }
+    if (s.dim <= 0 || s.inter <= 0 || s.k <= 0 || s.experts < 64 || s.k > s.experts) {
         std::fprintf(
             stderr,
-            "hostexp_bench: --synthetic needs --dim (a multiple of 32), --inter (of 32; mxfp4: 64), --k and --experts "
-            "(at least 64 and k)\n");
+            "hostexp_bench: --synthetic needs positive --dim, --inter, --k and --experts (at least 64 and k)\n");
+        return 64;
+    }
+    const auto& kern = ttiom::host::QuantRegistry::instance().require(*gguf_type);
+    const auto tr = ttiom::gguf::traits(*gguf_type);
+    const int k_req = std::lcm(
+        std::lcm(kern.min_k_multiple, ttiom::host::act_block_elems(kern.act_format)), static_cast<int>(tr.block_elems));
+    const int gu_cols = std::lcm(kern.col_block, ttiom::host::act_block_elems(kern.act_format));
+    if (s.dim % k_req != 0 || s.inter % k_req != 0 || s.inter % gu_cols != 0 || s.dim % kern.col_block != 0) {
+        std::fprintf(
+            stderr,
+            "hostexp_bench: --form %s --synthetic needs --dim and --inter divisible by %d\n",
+            s.form.c_str(),
+            std::lcm(k_req, gu_cols));
         return 64;
     }
     const auto want = [&](const char* c) {
@@ -650,22 +636,12 @@ int synthetic_mode(
         return 64;
     }
 
-    // The records: one page/block set per matrix, rotated per expert.
-    std::size_t record_bytes = 0;
-    std::size_t matrix_bytes = 0;
-    std::size_t matrix_stride = 0;
-    if (gguf_type.has_value()) {
-        const auto tr = ttiom::gguf::traits(*gguf_type);
-        const std::size_t g_bytes =
-            static_cast<std::size_t>(s.inter) * (static_cast<std::size_t>(s.dim) / tr.block_elems * tr.block_bytes);
-        const std::size_t d_bytes =
-            static_cast<std::size_t>(s.dim) * (static_cast<std::size_t>(s.inter) / tr.block_elems * tr.block_bytes);
-        record_bytes = 2 * g_bytes + d_bytes;
-    } else {
-        matrix_bytes = bfp8 ? hd::bfp8_matrix_bytes(s.inter, s.dim) : hd::mxfp4_matrix_bytes(s.inter, s.dim);
-        matrix_stride = bfp8 ? hd::bfp8_matrix_stride(s.inter, s.dim) : hd::mxfp4_matrix_stride(s.inter, s.dim);
-        record_bytes = 3 * matrix_stride;
-    }
+    // The records: one block template per expert, rotated per expert.
+    const std::size_t g_bytes =
+        static_cast<std::size_t>(s.inter) * (static_cast<std::size_t>(s.dim) / tr.block_elems * tr.block_bytes);
+    const std::size_t d_bytes =
+        static_cast<std::size_t>(s.dim) * (static_cast<std::size_t>(s.inter) / tr.block_elems * tr.block_bytes);
+    const std::size_t record_bytes = 2 * g_bytes + d_bytes;
     const std::size_t stride = (record_bytes + 4095) / 4096 * 4096;
     const std::size_t total = stride * static_cast<std::size_t>(s.experts);
     auto* region = static_cast<std::byte*>(std::aligned_alloc(4096, total));
@@ -674,35 +650,15 @@ int synthetic_mode(
         return 1;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    if (gguf_type.has_value()) {
-        const auto tr = ttiom::gguf::traits(*gguf_type);
-        const std::size_t n_blocks = record_bytes / tr.block_bytes;
-        std::vector<std::byte> tmpl(record_bytes);
-        ttiom::test::host::fill_synthetic_gguf_blocks(*gguf_type, tmpl.data(), n_blocks, 0x5EED10ULL);
-        for (int e = 0; e < s.experts; ++e) {
-            const std::size_t rot = (static_cast<std::size_t>(e) * 17U % n_blocks) * tr.block_bytes;
-            std::byte* dst = region + stride * static_cast<std::size_t>(e);
-            const std::size_t head = record_bytes - rot;
-            std::memcpy(dst, tmpl.data() + rot, head);
-            std::memcpy(dst + head, tmpl.data(), rot);
-        }
-    } else {
-        const int dims[3][2] = {{s.inter, s.dim}, {s.inter, s.dim}, {s.dim, s.inter}};  // N, K
-        for (int m = 0; m < 3; ++m) {
-            const int N = dims[m][0], K = dims[m][1];
-            const auto pages = bfp8 ? devexp::make_bfp8_pages(N, K, 0x5EED00ULL + static_cast<std::uint64_t>(m))
-                                    : devexp::make_coded_pages(N, K, 0x5EED00ULL + static_cast<std::uint64_t>(m));
-            const int rt = N / 32;
-            const std::size_t row_bytes = matrix_bytes / static_cast<std::size_t>(rt);
-            for (int e = 0; e < s.experts; ++e) {
-                const auto by = static_cast<std::size_t>(e % rt);
-                std::byte* dst =
-                    region + stride * static_cast<std::size_t>(e) + matrix_stride * static_cast<std::size_t>(m);
-                const std::size_t head = (static_cast<std::size_t>(rt) - by) * row_bytes;
-                std::memcpy(dst, pages.data() + by * row_bytes, head);
-                std::memcpy(dst + head, pages.data(), by * row_bytes);
-            }
-        }
+    const std::size_t n_blocks = record_bytes / tr.block_bytes;
+    std::vector<std::byte> tmpl(record_bytes);
+    ttiom::test::host::fill_synthetic_gguf_blocks(*gguf_type, tmpl.data(), n_blocks, 0x5EED10ULL);
+    for (int e = 0; e < s.experts; ++e) {
+        const std::size_t rot = (static_cast<std::size_t>(e) * 17U % n_blocks) * tr.block_bytes;
+        std::byte* dst = region + stride * static_cast<std::size_t>(e);
+        const std::size_t head = record_bytes - rot;
+        std::memcpy(dst, tmpl.data() + rot, head);
+        std::memcpy(dst + head, tmpl.data(), rot);
     }
     std::printf(
         "records: %d synthetic %s records of %zu B (dim %d, inter %d), %.2f GB in RAM, built in %.1f s; k %d\n\n",
@@ -736,12 +692,7 @@ int synthetic_mode(
             ceiling[p.set] = stream_gbps(pool);
         }
         const ttiom::moe::MoeShape shape{1, s.experts, s.k, s.dim, s.inter, 0.0F};
-        const auto kernel =
-            gguf_type.has_value()
-                ? hd::make_uniform_gguf_kernel(*gguf_type, shape, pool, max_rows)
-                : (bfp8 ? hd::make_bfp8_kernel(shape, pool, max_rows)
-                        : hd::make_mxfp4_kernel(
-                              hd::Mxfp4Layout{1, s.experts, s.k, 0.0F, s.dim, s.inter}, pool, max_rows));
+        const auto kernel = hd::make_uniform_gguf_kernel(*gguf_type, shape, pool, max_rows);
         for (auto c : cases) {
             std::vector<int> experts_of;  // distinct experts per set
             for (auto& set : c.sets) {
@@ -838,13 +789,12 @@ int run(int argc, char** argv) {
             break;
         }
     }
-    if (bad_arg ||
-        (form != "mxfp4" && !(synthetic && (form == "bfp8_b" || parse_synthetic_gguf_type(form).has_value())))) {
+    if (bad_arg || (form != "mxfp4" && !(synthetic && parse_synthetic_gguf_type(form).has_value()))) {
         std::fprintf(
             stderr,
             "usage: hostexp_bench [--form mxfp4] [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds "
             "S] [--stream]\n"
-            "       hostexp_bench --form bfp8_b|mxfp4|<ggml-quant> --synthetic --dim D --inter I --k K --experts E\n"
+            "       hostexp_bench --form mxfp4|<ggml-quant> --synthetic --dim D --inter I --k K --experts E\n"
             "                     [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds S] "
             "[--stream]\n");
         return 64;
@@ -891,7 +841,7 @@ int run(int argc, char** argv) {
         synth.form = form;
         return synthetic_mode(pools, synth, mx_cases, seconds, stream);
     }
-    return mxfp4_mode(pools, mx_cases, seconds, stream);
+    return model_mode(pools, mx_cases, seconds, stream);
 }
 
 }  // namespace

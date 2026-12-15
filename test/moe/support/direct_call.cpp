@@ -18,6 +18,7 @@
 #include "coded.hpp"
 #include "device_fixture.hpp"
 #include "emulation.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::test::moe {
 
@@ -210,6 +211,19 @@ ttiom::dense::Context direct_context(const ModelDir& dir, int decode_rows, int c
         .upload_sharded = {}};
 }
 
+ttiom::dense::Context direct_context(const GgufSet& model, int decode_rows, int chunk_tokens, const std::string& who) {
+    return {
+        .device = device(),
+        .model_dir = nullptr,
+        .decode_rows = decode_rows,
+        .chunk_tokens = chunk_tokens,
+        .upload = [who](std::string_view name) -> ttnn::Tensor {
+            throw std::logic_error(who + ": MoeStep asked for tensor " + std::string(name));
+        },
+        .upload_sharded = {},
+        .gguf = &model};
+}
+
 std::unique_ptr<HotExpertFfn> scan_ffn(
     const ttiom::moe::MoeShape& shape, int max_rows, std::span<const std::uint16_t> slots, ttiom::moe::HotKernel hot) {
     auto f = std::make_unique<HotExpertFfn>(device(), shape, hot, max_rows);
@@ -230,8 +244,11 @@ std::unique_ptr<HotExpertFfn> scan_ffn(
     return scan_ffn(shape, max_rows, slots, kernel);
 }
 
-std::vector<std::vector<float>> emulate(
-    const CodedPack& pack, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group) {
+namespace {
+
+template <class DecodeFn>
+std::vector<std::vector<float>> emulate_impl(
+    const ttiom::moe::MoeShape& shape, std::span<const DirectCall> calls, int group, DecodeFn&& decode_fn) {
     if (group <= 0) {
         throw std::invalid_argument("emulate: group " + std::to_string(group));
     }
@@ -245,8 +262,7 @@ std::vector<std::vector<float>> emulate(
     std::vector<std::vector<float>> outputs(calls.size());
     for (std::size_t g0 = 0; g0 < u.size(); g0 += static_cast<std::size_t>(group)) {
         const std::size_t n = std::min<std::size_t>(static_cast<std::size_t>(group), u.size() - g0);
-        const std::map<int, test::devexp::Expert> experts =
-            test::devexp::decode_coded_experts(pack, layer, std::span(u).subspan(g0, n));
+        const std::map<int, test::devexp::Expert> experts = decode_fn(std::span(u).subspan(g0, n));
         for (std::size_t ci = 0; ci < calls.size(); ++ci) {
             const DirectCall& c = calls[ci];
             std::vector<test::devexp::Pick> here;
@@ -277,6 +293,22 @@ std::vector<std::vector<float>> emulate(
         sums.push_back(test::devexp::row_sums(calls[ci].rows, picks[ci], outputs[ci], shape.dim));
     }
     return sums;
+}
+
+}  // namespace
+
+std::vector<std::vector<float>> emulate(
+    const CodedPack& pack, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group) {
+    return emulate_impl(shape, calls, group, [&](std::span<const int> ids) {
+        return test::devexp::decode_coded_experts(pack, layer, ids);
+    });
+}
+
+std::vector<std::vector<float>> emulate(
+    const GgufSet& model, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group) {
+    return emulate_impl(shape, calls, group, [&](std::span<const int> ids) {
+        return test::devexp::decode_coded_experts(model, layer, ids);
+    });
 }
 
 }  // namespace ttiom::test::moe

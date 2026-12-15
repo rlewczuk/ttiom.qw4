@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // test_hostexp's main: the kernel suites exit 77 (ctest's skip) when the CPU lacks
-// an instruction set the kernels need, e.g. under valgrind: the mxfp4/bfp8/float/gguf_hostform
+// an instruction set the kernels need, e.g. under valgrind: the mxfp4/float/gguf_hostform
 // suites check the MXFP4/BF16 set, and the quant_* suites check the AVX512_VNNI + VPOPCNTDQ set.
 // The check runs here, in baseline code, before doctest runs a case that could raise SIGILL.
 
@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
         baseline_only = baseline_only || std::strcmp(argv[i], "--test-suite=pool") == 0 ||
                         std::strcmp(argv[i], "--test-suite=quant_registry") == 0;
         mxfp4 = mxfp4 || std::strncmp(argv[i], "--test-suite=mxfp4", 18) == 0 ||
-                std::strcmp(argv[i], "--test-suite=bfp8") == 0 || std::strcmp(argv[i], "--test-suite=hostform") == 0 ||
+                std::strcmp(argv[i], "--test-suite=hostform") == 0 ||
                 std::strcmp(argv[i], "--test-suite=block_mxfp4") == 0 ||
                 std::strcmp(argv[i], "--test-suite=float_kernels") == 0 ||
                 std::strcmp(argv[i], "--test-suite=gguf_hostform") == 0;

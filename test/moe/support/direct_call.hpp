@@ -26,6 +26,10 @@
 #include "ttiom/moe/moe_shape.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 
+namespace ttiom {
+class GgufSet;
+}  // namespace ttiom
+
 namespace ttiom::test::moe {
 
 // One layer's call: `rows` rows of x with their picks, in a step of R rows (padding rows..R-1).
@@ -100,6 +104,7 @@ DirectCalls& direct_calls(int dim, int k, const std::vector<int>& Rs);
 // A Context for MoeStep::prepare without a LayerStack: no Device Pack tensor may be asked for (std::logic_error
 // naming `who`).
 ttiom::dense::Context direct_context(const ModelDir& dir, int decode_rows, int chunk_tokens, const std::string& who);
+ttiom::dense::Context direct_context(const GgufSet& model, int decode_rows, int chunk_tokens, const std::string& who);
 
 // A HotExpertFfn at the shape for max_rows rows on `hot` (the kit's DeviceForm's kernel) with its scan outputs
 // allocated for `slots` per layer (allocate_scan needs each layer's exact count); made before the placement's first
@@ -121,5 +126,7 @@ std::unique_ptr<HotExpertFfn> scan_ffn(
 // `group` at a time (bounding the RAM), ascending. Each result is [rows, shape.dim].
 std::vector<std::vector<float>> emulate(
     const CodedPack& pack, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group);
+std::vector<std::vector<float>> emulate(
+    const GgufSet& model, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group);
 
 }  // namespace ttiom::test::moe

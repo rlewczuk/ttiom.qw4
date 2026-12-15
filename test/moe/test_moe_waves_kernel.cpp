@@ -23,10 +23,12 @@
 #include <vector>
 
 #include "fakes.hpp"
-#include "host/mxfp4_form.hpp"
+#include "host/gguf_host_form.hpp"
 #include "host_test.hpp"
 #include "mxfp4_fixture.hpp"
 #include "synthetic.hpp"
+#include "ttiom/loader/gguf.hpp"
+#include "ttiom/moe/moe_shape.hpp"
 
 namespace {
 
@@ -130,8 +132,11 @@ ttiom::host::ThreadPool& pool() {
     return p;
 }
 
-// Mxfp4Layout with kAliased experts a layer: the kernel's pick range (its picks carry their records).
-hd::Mxfp4Layout wide_layout() { return {th::mxfp4_layers, kAliased, kK, 10.0F, 5120, 2304}; }
+// MoeShape with kAliased experts a layer: the kernel's pick range (its picks carry their records).
+ttiom::moe::MoeShape wide_shape() {
+    return {
+        .layers = th::mxfp4_layers, .experts = kAliased, .k = kK, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F};
+}
 
 // A HostRig over the records, the reads and the real kernel; only layer 0 has Cold picks.
 struct KernelRig {
@@ -145,7 +150,8 @@ struct KernelRig {
             .reads = &reads,
             .cold =
                 [](int max_rows) {
-                    return ttiom::moe::make_cold_seam(hd::make_mxfp4_kernel(wide_layout(), pool(), max_rows));
+                    return ttiom::moe::make_cold_seam(
+                        hd::make_uniform_gguf_kernel(ttiom::gguf::Type::MXFP4, wide_shape(), pool(), max_rows));
                 },
             .options = {}}) {
         rig.world.slot = [](int layer, int) { return layer == 0 ? -1 : 0; };

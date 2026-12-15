@@ -3,6 +3,8 @@
 #include "coded.hpp"
 
 #include "bfp8.hpp"
+#include "ttiom/loader/gguf_dequant.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 #include <algorithm>
 #include <array>
@@ -184,6 +186,54 @@ std::map<int, Expert> decode_coded_experts(const CodedPack& pack, int layer, std
                     Matrix w =
                         pack.form() == CodedForm::bfp8_b ? decode_bfp8_pages(pages, n, k) : decode_coded(pages, n, k);
                     (m == 0 ? decoded[i].gate : m == 1 ? decoded[i].up : decoded[i].down) = std::move(w);
+                }
+            }
+        });
+    }
+    for (std::thread& t : threads) {
+        t.join();
+    }
+    std::map<int, Expert> out;
+    for (std::size_t i = 0; i < experts.size(); ++i) {
+        out.emplace(experts[i], std::move(decoded[i]));
+    }
+    return out;
+}
+
+std::map<int, Expert> decode_coded_experts(const GgufSet& model, int layer, std::span<const int> experts) {
+    const int dim = static_cast<int>(model.hidden_size());
+    const int inter = static_cast<int>(model.intermediate_size());
+    constexpr std::array<::ttiom::Matrix, 3> kMats = {
+        ::ttiom::Matrix::gate, ::ttiom::Matrix::up, ::ttiom::Matrix::down};
+    std::vector<Expert> decoded(experts.size());
+    std::atomic<std::size_t> next{0};
+    std::vector<std::thread> threads;
+    for (std::size_t t = 0; t < std::min<std::size_t>(16, experts.size()); ++t) {
+        threads.emplace_back([&] {
+            io::AlignedBuffer buf;
+            for (std::size_t i = next++; i < experts.size(); i = next++) {
+                for (int m = 0; m < 3; ++m) {
+                    const ::ttiom::Matrix mat = kMats[static_cast<std::size_t>(m)];
+                    const gguf::Type type = model.expert_type(layer, mat);
+                    const auto tr = gguf::traits(type);
+                    const int rows = (m == 2) ? dim : inter;
+                    const int cols = (m == 2) ? inter : dim;
+                    const FileRange range = model.expert_slice(layer, mat, experts[i]);
+                    const auto raw = model.read(range, buf);
+                    const std::size_t row_bytes = (static_cast<std::size_t>(cols) / tr.block_elems) * tr.block_bytes;
+                    auto w = std::make_shared<std::vector<float>>(
+                        static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+                    for (int r = 0; r < rows; ++r) {
+                        gguf::dequantize_row(
+                            type,
+                            raw.subspan(static_cast<std::size_t>(r) * row_bytes, row_bytes),
+                            std::span<float>(
+                                w->data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(cols),
+                                static_cast<std::size_t>(cols)),
+                            static_cast<std::size_t>(cols));
+                    }
+                    Matrix& dst = m == 0 ? decoded[i].gate : m == 1 ? decoded[i].up : decoded[i].down;
+                    dst = Matrix{std::move(w), rows, cols};
                 }
             }
         });

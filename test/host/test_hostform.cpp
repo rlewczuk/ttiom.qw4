@@ -21,13 +21,15 @@
 #include <vector>
 
 #include "alloc_hook.hpp"
-#include "host/mxfp4_form.hpp"
+#include "host/gguf_host_form.hpp"
 #include "host/sweep.hpp"
 #include "host_test.hpp"
 #include "mxfp4_fixture.hpp"
 #include "sweep_harness.hpp"
 #include "synthetic.hpp"
 #include "ttiom/host/host_form.hpp"
+#include "ttiom/loader/gguf.hpp"
+#include "ttiom/moe/moe_shape.hpp"
 
 using ttiom::host::ColdPick;
 using ttiom::host::HostKernel;
@@ -53,7 +55,15 @@ struct Batch {
     std::vector<ColdPick> picks;
 };
 
-hd::Mxfp4Layout layout() { return {th::mxfp4_layers, th::mxfp4_experts, 6, 10.0F, kDim, kInter}; }
+ttiom::moe::MoeShape shape() {
+    return {
+        .layers = th::mxfp4_layers,
+        .experts = th::mxfp4_experts,
+        .k = 6,
+        .dim = kDim,
+        .inter = kInter,
+        .swiglu_limit = 10.0F};
+}
 
 ThreadPool& pool_of(int workers) {
     static ThreadPool one(th::pool_options(1));
@@ -62,7 +72,7 @@ ThreadPool& pool_of(int workers) {
 }
 
 std::unique_ptr<HostKernel> kernel_on(ThreadPool& pool, int max_rows = kMaxRows) {
-    return hd::make_mxfp4_kernel(layout(), pool, max_rows);
+    return hd::make_uniform_gguf_kernel(ttiom::gguf::Type::MXFP4, shape(), pool, max_rows);
 }
 
 std::vector<ColdPick> with_records(std::vector<ColdPick> picks, int layer) {
