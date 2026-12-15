@@ -105,7 +105,7 @@ struct ReaderFiles {
     std::vector<std::filesystem::path> coded{};
     // Multi-shard GGUF copies: coded_shards[shard] lists copies of that shard (primary first).
     std::vector<std::vector<std::filesystem::path>> coded_shards{};
-    std::filesystem::path engram{};                      // engram.gguf; empty: no Engram cap
+    std::filesystem::path engram{};                      // PLE/Engram file; empty: no Engram cap
     std::vector<std::filesystem::path> engram_shards{};  // GGUF shards holding per_layer_token_embd.weight
     std::filesystem::path sysfs = "/sys";
     // Test seams: the part's I/O on its pool thread (empty: file.read(offset, dst)), and a monotonic clock in seconds

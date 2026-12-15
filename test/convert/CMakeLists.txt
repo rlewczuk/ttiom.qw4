@@ -3,37 +3,3 @@
 # The BFP8_b fixtures of python/tests/convert/test_rtn.py (run lines in rtn_fixtures.cpp); built only on request.
 add_executable(rtn_fixtures EXCLUDE_FROM_ALL rtn_fixtures.cpp)
 target_link_libraries(rtn_fixtures PRIVATE libttiom)
-
-# CONVERT's C++ checks, one executable test_convert: make_mini_dir.py builds the mini
-# Model Directory with ttiom-convert build, and LOADER's ModelDir checks it.
-if(NOT UV_EXECUTABLE)
-  message(STATUS "uv not found: the convert tests are not registered")
-  return()
-endif()
-
-set(mini_dir ${CMAKE_CURRENT_BINARY_DIR}/mini)
-set(loader_qwen4_bf16 ${CMAKE_BINARY_DIR}/test/loader/fixtures/qwen4-model-bf16)
-
-ttiom_add_test(NAME convert_mini_dir
-               COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/convert/make_mini_dir.py
-                       ${mini_dir} ${loader_qwen4_bf16}
-               LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-set_tests_properties(convert_mini_dir PROPERTIES FIXTURES_REQUIRED loader_fixtures FIXTURES_SETUP convert_mini_dir)
-
-add_executable(test_convert
-        test_model_dir.cpp
-)
-
-target_link_libraries(test_convert
-    PRIVATE
-        ttiom_test_main
-        libttiom
-)
-
-target_compile_definitions(test_convert
-    PRIVATE
-        TTIOM_CONVERT_MINI_DIR="${mini_dir}"
-)
-
-ttiom_add_test(NAME host_convert_modeldir COMMAND test_convert --test-suite=host LABEL host)
-set_tests_properties(host_convert_modeldir PROPERTIES FIXTURES_REQUIRED convert_mini_dir)

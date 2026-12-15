@@ -27,30 +27,7 @@ MARKER = ".ttiom-fixtures"
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Write the loader's synthetic test files and their record.json.")
     parser.add_argument("out", type=Path, help="output directory (emptied first)")
-    parser.add_argument("--layers", type=int, default=4)
-    parser.add_argument("--experts", type=int, default=8)
-    parser.add_argument("--hidden", type=int, default=512)
-    parser.add_argument("--intermediate", type=int, default=256)
-    parser.add_argument(
-        "--only-pack", action="store_true", help="write only model/device-pack.gguf and record['pack'], no variants"
-    )
-    parser.add_argument(
-        "--coded",
-        action="store_true",
-        help="with --only-pack: also write model/coded-pack.gguf (record['coded']), without its variants",
-    )
-    args = parser.parse_args(argv)
-    if args.coded and not args.only_pack:
-        parser.error("--coded needs --only-pack (the full set always holds the Coded Pack)")
-    if args.layers < 1:
-        parser.error("--layers must be at least 1")
-    if args.experts < 1:
-        parser.error("--experts must be at least 1")
-    for name in ("hidden", "intermediate"):
-        value = getattr(args, name)
-        if value < 64 or value % 64:
-            parser.error(f"--{name} must be a positive multiple of 64, got {value}")
-    return args
+    return parser.parse_args(argv)
 
 
 def prepare_out(out: Path) -> None:
