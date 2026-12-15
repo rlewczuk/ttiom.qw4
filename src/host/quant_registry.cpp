@@ -13,16 +13,19 @@
 
 #include "host/cpu_features.hpp"
 #include "host/float_kernels.hpp"
+#include "host/kernels.hpp"
 #include "host/mxfp4_kernels.hpp"
+#include "host/quant_i.hpp"
+#include "host/quant_ista.hpp"
+#include "host/quant_k.hpp"
+#include "host/quant_legacy.hpp"
 
 namespace ttiom::host {
 
 namespace {
 
-constexpr int kQ8_KBlockElems = 256;
-constexpr std::size_t kQ8_KBlockBytes = 292;  // 4 B float d + 256 B int8 qs + 32 B int16 bsums[16]
-constexpr std::size_t kQ8_0BlockBytes = 34;   // 2 B fp16 d + 32 B int8 qs
-constexpr std::size_t kQ8_1BlockBytes = 36;   // 2 B fp16 d + 2 B fp16 s + 32 B int8 qs
+constexpr std::size_t kQ8_0BlockBytes = 34;  // 2 B fp16 d + 32 B int8 qs
+constexpr std::size_t kQ8_1BlockBytes = 36;  // 2 B fp16 d + 2 B fp16 s + 32 B int8 qs
 
 std::unordered_map<gguf::Type, QuantKernel>& kernel_map() {
     static std::unordered_map<gguf::Type, QuantKernel> map;
@@ -72,44 +75,6 @@ void check_k(ActFormat fmt, int k, const char* who) {
         throw std::invalid_argument(
             std::string(who) + ": k=" + std::to_string(k) + " must be a non-negative multiple of " +
             std::to_string(blk));
-    }
-}
-
-void quantize_q8_k(const float* x, int k, std::byte* out) {
-    const int nb = k / kQ8_KBlockElems;
-    for (int i = 0; i < nb; ++i) {
-        const float* src = x + std::ptrdiff_t{kQ8_KBlockElems} * i;
-        std::byte* dst = out + static_cast<std::size_t>(i) * kQ8_KBlockBytes;
-        float max_val = 0.0F;
-        float amax = 0.0F;
-        for (int j = 0; j < kQ8_KBlockElems; ++j) {
-            const float ax = std::fabs(src[j]);
-            if (ax > amax) {
-                amax = ax;
-                max_val = src[j];
-            }
-        }
-        if (amax == 0.0F) {
-            std::memset(dst, 0, kQ8_KBlockBytes);
-            continue;
-        }
-        const float iscale = -127.0F / max_val;
-        const float d = 1.0F / iscale;
-        std::memcpy(dst, &d, sizeof(d));
-        auto* qs = reinterpret_cast<std::int8_t*>(dst + sizeof(float));
-        for (int j = 0; j < kQ8_KBlockElems; ++j) {
-            const int v = static_cast<int>(std::nearbyintf(iscale * src[j]));
-            qs[j] = static_cast<std::int8_t>(std::clamp(v, -128, 127));
-        }
-        std::byte* bsums_dst = dst + sizeof(float) + kQ8_KBlockElems;
-        for (int g = 0; g < kQ8_KBlockElems / 16; ++g) {
-            int sum = 0;
-            for (int ii = 0; ii < 16; ++ii) {
-                sum += qs[g * 16 + ii];
-            }
-            const auto bsum = static_cast<std::int16_t>(sum);
-            std::memcpy(bsums_dst + static_cast<std::size_t>(g) * sizeof(bsum), &bsum, sizeof(bsum));
-        }
     }
 }
 
@@ -165,7 +130,7 @@ std::size_t act_bytes(ActFormat fmt, int k) {
     switch (fmt) {
         case ActFormat::bf16: return detail::mxfp4::act_bytes(k);
         case ActFormat::fp32: return static_cast<std::size_t>(k) * sizeof(float);
-        case ActFormat::q8_k: return static_cast<std::size_t>(k / kQ8_KBlockElems) * kQ8_KBlockBytes;
+        case ActFormat::q8_k: return static_cast<std::size_t>(k / detail::qk_k) * detail::q8k_block_bytes;
         case ActFormat::q8_0: return static_cast<std::size_t>(k / 32) * kQ8_0BlockBytes;
         case ActFormat::q8_1: return static_cast<std::size_t>(k / 32) * kQ8_1BlockBytes;
     }
@@ -180,7 +145,7 @@ void quantize_act_row(ActFormat fmt, const float* x, int k, std::byte* out) {
     switch (fmt) {
         case ActFormat::bf16: detail::mxfp4::round_row(x, k, out); return;
         case ActFormat::fp32: std::memcpy(out, x, static_cast<std::size_t>(k) * sizeof(float)); return;
-        case ActFormat::q8_k: quantize_q8_k(x, k, out); return;
+        case ActFormat::q8_k: detail::quantize_q8k(x, out, k); return;
         case ActFormat::q8_0: quantize_q8_0(x, k, out); return;
         case ActFormat::q8_1: quantize_q8_1(x, k, out); return;
     }
@@ -215,6 +180,10 @@ QuantRegistry::QuantRegistry() {
         .missing_cpu_feature = &detail::missing_f16_cpu_feature,
         .matmul_rows = &detail::f16_matmul_rows,
     });
+    detail::register_quant_legacy_kernels(*this);
+    detail::register_k_quant_kernels(*this);
+    detail::register_quant_i_kernels(*this);
+    detail::register_ista_kernels(*this);
 }
 
 QuantRegistry& QuantRegistry::instance() {

@@ -13,6 +13,7 @@
 
 #include "ggml/ref_mxfp4.h"
 #include "host/cpu_features.hpp"
+#include "host/kernels.hpp"
 #include "ttiom/host/quant_registry.hpp"
 
 namespace {
@@ -197,12 +198,14 @@ TEST_SUITE("quant_registry") {
         for (std::size_t i = 0; i < x.size(); ++i) {
             x[i] = static_cast<float>(static_cast<int>(i) - 16) * 0.375F + 0.01F;
         }
-        std::vector<std::byte> bf16_buf(act_bytes(ActFormat::bf16, 32));
-        quantize_act_row(ActFormat::bf16, x.data(), 32, bf16_buf.data());
-        for (std::size_t i = 0; i < x.size(); ++i) {
-            std::uint16_t raw = 0;
-            std::memcpy(&raw, bf16_buf.data() + i * 2, 2);
-            CHECK(bf16_to_fp32(raw) == doctest::Approx(x[i]).epsilon(1e-2));
+        if (detail::missing_mxfp4_cpu_feature(detail::detect_cpu_features()) == nullptr) {
+            std::vector<std::byte> bf16_buf(act_bytes(ActFormat::bf16, 32));
+            quantize_act_row(ActFormat::bf16, x.data(), 32, bf16_buf.data());
+            for (std::size_t i = 0; i < x.size(); ++i) {
+                std::uint16_t raw = 0;
+                std::memcpy(&raw, bf16_buf.data() + i * 2, 2);
+                CHECK(bf16_to_fp32(raw) == doctest::Approx(x[i]).epsilon(1e-2));
+            }
         }
 
         std::vector<std::byte> fp32_buf(act_bytes(ActFormat::fp32, 32));
@@ -213,6 +216,9 @@ TEST_SUITE("quant_registry") {
     }
 
     TEST_CASE("quantize_act_row q8_k computes d, qs, and bsums accurately") {
+        if (detail::missing_cpu_feature(detail::detect_cpu_features()) != nullptr) {
+            return;
+        }
         // Worked example: 256 elements, x[i] = 1.0 for i < 255, x[255] = 2.0.
         // max = 2.0 -> iscale = -127 / 2.0 = -63.5 -> d = -2.0 / 127.0.
         // qs[0..254] = round(-63.5) = -64, qs[255] = -127.
@@ -241,12 +247,12 @@ TEST_SUITE("quant_registry") {
             CHECK(bsum == expected_sum);
         }
 
-        // All-zero block produces zero d, qs, and bsums.
+        // All-zero block produces zero d and qs (ggml's quantize_row_q8_K_ref leaves bsums untouched since d == 0).
         std::array<float, 256> zeros{};
         std::vector<std::byte> zbuf(act_bytes(ActFormat::q8_k, 256), std::byte{0xFF});
         quantize_act_row(ActFormat::q8_k, zeros.data(), 256, zbuf.data());
-        for (std::byte b : zbuf) {
-            CHECK(b == std::byte{0});
+        for (std::size_t i = 0; i < sizeof(float) + 256; ++i) {
+            CHECK(zbuf[i] == std::byte{0});
         }
     }
 
@@ -352,6 +358,98 @@ TEST_SUITE("quant_registry") {
                 const std::string msg = e.what();
                 CHECK(msg.find("F16") != std::string::npos);
                 CHECK(msg.find("F16C") != std::string::npos);
+            }
+        }
+    }
+
+    TEST_CASE("default registry registers all 19 GGML quant kernels with ISA gating") {
+        const auto& reg = QuantRegistry::instance();
+
+        struct Expected {
+            gguf::Type type;
+            ActFormat act_format;
+            int col_block;
+            int min_k_multiple;
+            std::size_t workspace_bytes;
+        };
+
+        const std::size_t ista_ws = detail::matmul_workspace_bytes();
+        CHECK(ista_ws > 0);
+
+        const std::array<Expected, 19> expected = {{
+            {gguf::Type::Q4_0, ActFormat::q8_0, 32, 32, 0},
+            {gguf::Type::Q4_1, ActFormat::q8_1, 32, 32, 0},
+            {gguf::Type::Q5_0, ActFormat::q8_0, 32, 32, 0},
+            {gguf::Type::Q5_1, ActFormat::q8_1, 32, 32, 0},
+            {gguf::Type::Q8_0, ActFormat::q8_0, 32, 32, 0},
+            {gguf::Type::Q2_K, ActFormat::q8_k, 32, 256, 0},
+            {gguf::Type::Q3_K, ActFormat::q8_k, 32, 256, 0},
+            {gguf::Type::Q4_K, ActFormat::q8_k, 32, 256, 0},
+            {gguf::Type::Q5_K, ActFormat::q8_k, 32, 256, 0},
+            {gguf::Type::Q6_K, ActFormat::q8_k, 32, 256, 0},
+            {gguf::Type::IQ1_S, ActFormat::q8_k, 32, 256, 0},
+            {gguf::Type::IQ1_M, ActFormat::q8_k, 32, 256, 0},
+            {gguf::Type::IQ3_S, ActFormat::q8_k, 32, 256, 0},
+            {gguf::Type::IQ4_XS, ActFormat::q8_k, 32, 256, 0},
+            {gguf::Type::IQ4_NL, ActFormat::q8_0, 32, 32, 0},
+            {gguf::Type::IQ2_XXS, ActFormat::q8_k, 64, 256, ista_ws},
+            {gguf::Type::IQ2_XS, ActFormat::q8_k, 64, 256, ista_ws},
+            {gguf::Type::IQ2_S, ActFormat::q8_k, 64, 256, ista_ws},
+            {gguf::Type::IQ3_XXS, ActFormat::q8_k, 64, 256, ista_ws},
+        }};
+
+        detail::CpuFeatures all_ok{};
+        all_ok.avx2 = true;
+        all_ok.fma = true;
+        all_ok.f16c = true;
+        all_ok.avx512f = true;
+        all_ok.avx512bw = true;
+        all_ok.avx512dq = true;
+        all_ok.avx512vl = true;
+        all_ok.avx512vnni = true;
+        all_ok.avx512vpopcntdq = true;
+
+        for (const Expected& e : expected) {
+            CAPTURE(gguf::type_name(e.type));
+            const QuantKernel* k = reg.find(e.type);
+            REQUIRE(k != nullptr);
+            CHECK(k->type == e.type);
+            CHECK(k->act_format == e.act_format);
+            CHECK(k->col_block == e.col_block);
+            CHECK(k->min_k_multiple == e.min_k_multiple);
+            CHECK(k->workspace_bytes == e.workspace_bytes);
+            CHECK(k->missing_cpu_feature != nullptr);
+            CHECK(k->matmul_rows != nullptr);
+
+            {
+                detail::ScopedCpuFeatures fake(all_ok);
+                CHECK(reg.require(e.type).type == e.type);
+            }
+            {
+                detail::CpuFeatures no_vnni = all_ok;
+                no_vnni.avx512vnni = false;
+                detail::ScopedCpuFeatures fake(no_vnni);
+                try {
+                    (void)reg.require(e.type);
+                    FAIL("expected std::runtime_error for missing AVX512_VNNI");
+                } catch (const std::runtime_error& ex) {
+                    const std::string msg = ex.what();
+                    CHECK(msg.find(gguf::type_name(e.type)) != std::string::npos);
+                    CHECK(msg.find("AVX512_VNNI") != std::string::npos);
+                }
+            }
+            {
+                detail::CpuFeatures no_vpopcnt = all_ok;
+                no_vpopcnt.avx512vpopcntdq = false;
+                detail::ScopedCpuFeatures fake(no_vpopcnt);
+                try {
+                    (void)reg.require(e.type);
+                    FAIL("expected std::runtime_error for missing AVX512_VPOPCNTDQ");
+                } catch (const std::runtime_error& ex) {
+                    const std::string msg = ex.what();
+                    CHECK(msg.find(gguf::type_name(e.type)) != std::string::npos);
+                    CHECK(msg.find("AVX512_VPOPCNTDQ") != std::string::npos);
+                }
             }
         }
     }

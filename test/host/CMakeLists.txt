@@ -35,6 +35,11 @@ add_executable(test_hostexp
         test_hostform.cpp
         host_test.hpp
         test_mxfp4.cpp
+        quant_test_util.hpp
+        test_quant_i.cpp
+        test_quant_ista.cpp
+        test_quant_k.cpp
+        test_quant_legacy.cpp
         test_quant_registry.cpp
         test_thread_pool.cpp
 )
@@ -69,6 +74,10 @@ ttiom_add_test(NAME host_hostexp_quant_registry COMMAND test_hostexp --test-suit
 ttiom_add_test(NAME host_hostexp_block_mxfp4 COMMAND test_hostexp --test-suite=block_mxfp4 LABEL host)
 ttiom_add_test(NAME host_hostexp_float_kernels COMMAND test_hostexp --test-suite=float_kernels LABEL host)
 ttiom_add_test(NAME host_hostexp_gguf_host_form COMMAND test_hostexp --test-suite=gguf_hostform LABEL host)
+ttiom_add_test(NAME host_hostexp_quant_legacy COMMAND test_hostexp --test-suite=quant_legacy LABEL host)
+ttiom_add_test(NAME host_hostexp_quant_k COMMAND test_hostexp --test-suite=quant_k LABEL host)
+ttiom_add_test(NAME host_hostexp_quant_i COMMAND test_hostexp --test-suite=quant_i LABEL host)
+ttiom_add_test(NAME host_hostexp_quant_ista COMMAND test_hostexp --test-suite=quant_ista LABEL host)
 # Under the Quickcheck's ctest -j these run alone (RUN_SERIAL). The big pools' many short jobs (each a phase barrier and
 # a wake) beside the pytest entries slowed hostform under CPU load; the pool suite has a 10 ms bound on a return
 # without tasks.

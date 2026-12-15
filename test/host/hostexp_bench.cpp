@@ -30,20 +30,26 @@
 #include <cstring>
 #include <fstream>
 #include <map>
-#include <exception>
-#include <stdexcept>
+#include <numeric>
+#include <optional>
 #include <sched.h>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "bfp8.hpp"
 #include "coded.hpp"
 #include "host/bfp8_form.hpp"
+#include "host/gguf_host_form.hpp"
 #include "host/mxfp4_form.hpp"
 #include "host_test.hpp"
+#include "quant_test_util.hpp"
 #include "synthetic.hpp"
 #include "ttiom/host/host_form.hpp"
+#include "ttiom/host/quant_registry.hpp"
+#include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/moe/moe_shape.hpp"
 
@@ -493,16 +499,107 @@ struct SynthCase {
 };
 
 struct SynthShape {
-    std::string form;  // bfp8_b or mxfp4
+    std::string form;  // bfp8_b, mxfp4, or a registered GGML quant type name
     int dim = 0, inter = 0, k = 0, experts = 0;
 };
+
+std::optional<ttiom::gguf::Type> parse_synthetic_gguf_type(std::string_view form) {
+    using ttiom::gguf::Type;
+    if (form == "q4_0") {
+        return Type::Q4_0;
+    }
+    if (form == "q4_1") {
+        return Type::Q4_1;
+    }
+    if (form == "q5_0") {
+        return Type::Q5_0;
+    }
+    if (form == "q5_1") {
+        return Type::Q5_1;
+    }
+    if (form == "q8_0") {
+        return Type::Q8_0;
+    }
+    if (form == "q2_k") {
+        return Type::Q2_K;
+    }
+    if (form == "q3_k") {
+        return Type::Q3_K;
+    }
+    if (form == "q4_k") {
+        return Type::Q4_K;
+    }
+    if (form == "q5_k") {
+        return Type::Q5_K;
+    }
+    if (form == "q6_k") {
+        return Type::Q6_K;
+    }
+    if (form == "iq1_s") {
+        return Type::IQ1_S;
+    }
+    if (form == "iq1_m") {
+        return Type::IQ1_M;
+    }
+    if (form == "iq3_s") {
+        return Type::IQ3_S;
+    }
+    if (form == "iq4_xs") {
+        return Type::IQ4_XS;
+    }
+    if (form == "iq4_nl") {
+        return Type::IQ4_NL;
+    }
+    if (form == "iq2_xxs") {
+        return Type::IQ2_XXS;
+    }
+    if (form == "iq2_xs") {
+        return Type::IQ2_XS;
+    }
+    if (form == "iq2_s") {
+        return Type::IQ2_S;
+    }
+    if (form == "iq3_xxs") {
+        return Type::IQ3_XXS;
+    }
+    if (form == "bf16") {
+        return Type::BF16;
+    }
+    if (form == "f16") {
+        return Type::F16;
+    }
+    return std::nullopt;
+}
 
 int synthetic_mode(
     const std::vector<Pool>& pools, const SynthShape& s, const std::string& cases_arg, double seconds, bool stream) {
     namespace devexp = ttiom::test::devexp;
     namespace hd = ttiom::host::detail;
     const bool bfp8 = s.form == "bfp8_b";
-    if (s.dim <= 0 || s.inter <= 0 || s.k <= 0 || s.experts < 64 || s.k > s.experts || s.dim % 32 != 0 ||
+    const auto gguf_type = parse_synthetic_gguf_type(s.form);
+    if (gguf_type.has_value()) {
+        if (s.dim <= 0 || s.inter <= 0 || s.k <= 0 || s.experts < 64 || s.k > s.experts) {
+            std::fprintf(
+                stderr,
+                "hostexp_bench: --synthetic needs positive --dim, --inter, --k and --experts (at least 64 and k)\n");
+            return 64;
+        }
+        const auto& kern = ttiom::host::QuantRegistry::instance().require(*gguf_type);
+        const auto tr = ttiom::gguf::traits(*gguf_type);
+        const int k_req = std::lcm(
+            std::lcm(kern.min_k_multiple, ttiom::host::act_block_elems(kern.act_format)),
+            static_cast<int>(tr.block_elems));
+        const int gu_cols = std::lcm(kern.col_block, ttiom::host::act_block_elems(kern.act_format));
+        if (s.dim % k_req != 0 || s.inter % k_req != 0 || s.inter % gu_cols != 0 || s.dim % kern.col_block != 0) {
+            std::fprintf(
+                stderr,
+                "hostexp_bench: --form %s --synthetic needs --dim and --inter divisible by %d\n",
+                s.form.c_str(),
+                std::lcm(k_req, gu_cols));
+            return 64;
+        }
+    } else if (
+        s.dim <= 0 || s.inter <= 0 || s.k <= 0 || s.experts < 64 || s.k > s.experts || s.dim % 32 != 0 ||
         s.inter % (bfp8 ? 32 : 64) != 0) {
         std::fprintf(
             stderr,
@@ -553,13 +650,22 @@ int synthetic_mode(
         return 64;
     }
 
-    // The records: one page set per matrix, rotated by e tile rows for expert e.
-    const int dims[3][2] = {{s.inter, s.dim}, {s.inter, s.dim}, {s.dim, s.inter}};  // N, K
-    const std::size_t matrix_bytes =
-        bfp8 ? hd::bfp8_matrix_bytes(s.inter, s.dim) : hd::mxfp4_matrix_bytes(s.inter, s.dim);
-    const std::size_t matrix_stride =
-        bfp8 ? hd::bfp8_matrix_stride(s.inter, s.dim) : hd::mxfp4_matrix_stride(s.inter, s.dim);
-    const std::size_t record_bytes = 3 * matrix_stride;
+    // The records: one page/block set per matrix, rotated per expert.
+    std::size_t record_bytes = 0;
+    std::size_t matrix_bytes = 0;
+    std::size_t matrix_stride = 0;
+    if (gguf_type.has_value()) {
+        const auto tr = ttiom::gguf::traits(*gguf_type);
+        const std::size_t g_bytes =
+            static_cast<std::size_t>(s.inter) * (static_cast<std::size_t>(s.dim) / tr.block_elems * tr.block_bytes);
+        const std::size_t d_bytes =
+            static_cast<std::size_t>(s.dim) * (static_cast<std::size_t>(s.inter) / tr.block_elems * tr.block_bytes);
+        record_bytes = 2 * g_bytes + d_bytes;
+    } else {
+        matrix_bytes = bfp8 ? hd::bfp8_matrix_bytes(s.inter, s.dim) : hd::mxfp4_matrix_bytes(s.inter, s.dim);
+        matrix_stride = bfp8 ? hd::bfp8_matrix_stride(s.inter, s.dim) : hd::mxfp4_matrix_stride(s.inter, s.dim);
+        record_bytes = 3 * matrix_stride;
+    }
     const std::size_t stride = (record_bytes + 4095) / 4096 * 4096;
     const std::size_t total = stride * static_cast<std::size_t>(s.experts);
     auto* region = static_cast<std::byte*>(std::aligned_alloc(4096, total));
@@ -568,19 +674,34 @@ int synthetic_mode(
         return 1;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    for (int m = 0; m < 3; ++m) {
-        const int N = dims[m][0], K = dims[m][1];
-        const auto pages = bfp8 ? devexp::make_bfp8_pages(N, K, 0x5EED00ULL + static_cast<std::uint64_t>(m))
-                                : devexp::make_coded_pages(N, K, 0x5EED00ULL + static_cast<std::uint64_t>(m));
-        const int rt = N / 32;
-        const std::size_t row_bytes = matrix_bytes / static_cast<std::size_t>(rt);
+    if (gguf_type.has_value()) {
+        const auto tr = ttiom::gguf::traits(*gguf_type);
+        const std::size_t n_blocks = record_bytes / tr.block_bytes;
+        std::vector<std::byte> tmpl(record_bytes);
+        ttiom::test::host::fill_synthetic_gguf_blocks(*gguf_type, tmpl.data(), n_blocks, 0x5EED10ULL);
         for (int e = 0; e < s.experts; ++e) {
-            const auto by = static_cast<std::size_t>(e % rt);
-            std::byte* dst =
-                region + stride * static_cast<std::size_t>(e) + matrix_stride * static_cast<std::size_t>(m);
-            const std::size_t head = (static_cast<std::size_t>(rt) - by) * row_bytes;
-            std::memcpy(dst, pages.data() + by * row_bytes, head);
-            std::memcpy(dst + head, pages.data(), by * row_bytes);
+            const std::size_t rot = (static_cast<std::size_t>(e) * 17U % n_blocks) * tr.block_bytes;
+            std::byte* dst = region + stride * static_cast<std::size_t>(e);
+            const std::size_t head = record_bytes - rot;
+            std::memcpy(dst, tmpl.data() + rot, head);
+            std::memcpy(dst + head, tmpl.data(), rot);
+        }
+    } else {
+        const int dims[3][2] = {{s.inter, s.dim}, {s.inter, s.dim}, {s.dim, s.inter}};  // N, K
+        for (int m = 0; m < 3; ++m) {
+            const int N = dims[m][0], K = dims[m][1];
+            const auto pages = bfp8 ? devexp::make_bfp8_pages(N, K, 0x5EED00ULL + static_cast<std::uint64_t>(m))
+                                    : devexp::make_coded_pages(N, K, 0x5EED00ULL + static_cast<std::uint64_t>(m));
+            const int rt = N / 32;
+            const std::size_t row_bytes = matrix_bytes / static_cast<std::size_t>(rt);
+            for (int e = 0; e < s.experts; ++e) {
+                const auto by = static_cast<std::size_t>(e % rt);
+                std::byte* dst =
+                    region + stride * static_cast<std::size_t>(e) + matrix_stride * static_cast<std::size_t>(m);
+                const std::size_t head = (static_cast<std::size_t>(rt) - by) * row_bytes;
+                std::memcpy(dst, pages.data() + by * row_bytes, head);
+                std::memcpy(dst + head, pages.data(), by * row_bytes);
+            }
         }
     }
     std::printf(
@@ -616,8 +737,11 @@ int synthetic_mode(
         }
         const ttiom::moe::MoeShape shape{1, s.experts, s.k, s.dim, s.inter, 0.0F};
         const auto kernel =
-            bfp8 ? hd::make_bfp8_kernel(shape, pool, max_rows)
-                 : hd::make_mxfp4_kernel(hd::Mxfp4Layout{1, s.experts, s.k, 0.0F, s.dim, s.inter}, pool, max_rows);
+            gguf_type.has_value()
+                ? hd::make_uniform_gguf_kernel(*gguf_type, shape, pool, max_rows)
+                : (bfp8 ? hd::make_bfp8_kernel(shape, pool, max_rows)
+                        : hd::make_mxfp4_kernel(
+                              hd::Mxfp4Layout{1, s.experts, s.k, 0.0F, s.dim, s.inter}, pool, max_rows));
         for (auto c : cases) {
             std::vector<int> experts_of;  // distinct experts per set
             for (auto& set : c.sets) {
@@ -714,12 +838,13 @@ int run(int argc, char** argv) {
             break;
         }
     }
-    if (bad_arg || (form != "mxfp4" && !(synthetic && form == "bfp8_b"))) {
+    if (bad_arg ||
+        (form != "mxfp4" && !(synthetic && (form == "bfp8_b" || parse_synthetic_gguf_type(form).has_value())))) {
         std::fprintf(
             stderr,
             "usage: hostexp_bench [--form mxfp4] [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds "
             "S] [--stream]\n"
-            "       hostexp_bench --form bfp8_b|mxfp4 --synthetic --dim D --inter I --k K --experts E\n"
+            "       hostexp_bench --form bfp8_b|mxfp4|<ggml-quant> --synthetic --dim D --inter I --k K --experts E\n"
             "                     [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds S] "
             "[--stream]\n");
         return 64;

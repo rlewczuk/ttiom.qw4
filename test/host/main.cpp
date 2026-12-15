@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // test_hostexp's main: the kernel suites exit 77 (ctest's skip) when the CPU lacks
-// an instruction set the MXFP4 and BFP8_b kernels need, e.g. under valgrind.
+// an instruction set the kernels need, e.g. under valgrind: the mxfp4/bfp8/float/gguf_hostform
+// suites check the MXFP4/BF16 set, and the quant_* suites check the AVX512_VNNI + VPOPCNTDQ set.
 // The check runs here, in baseline code, before doctest runs a case that could raise SIGILL.
 
 #define DOCTEST_CONFIG_IMPLEMENT
@@ -15,13 +16,20 @@
 
 int main(int argc, char** argv) {
     namespace hd = ttiom::host::detail;
-    bool pool_only = false;
+    bool baseline_only = false;
+    bool mxfp4 = false;
     for (int i = 1; i < argc; ++i) {
-        pool_only = pool_only || std::strcmp(argv[i], "--test-suite=pool") == 0;
+        baseline_only = baseline_only || std::strcmp(argv[i], "--test-suite=pool") == 0 ||
+                        std::strcmp(argv[i], "--test-suite=quant_registry") == 0;
+        mxfp4 = mxfp4 || std::strncmp(argv[i], "--test-suite=mxfp4", 18) == 0 ||
+                std::strcmp(argv[i], "--test-suite=bfp8") == 0 || std::strcmp(argv[i], "--test-suite=hostform") == 0 ||
+                std::strcmp(argv[i], "--test-suite=block_mxfp4") == 0 ||
+                std::strcmp(argv[i], "--test-suite=float_kernels") == 0 ||
+                std::strcmp(argv[i], "--test-suite=gguf_hostform") == 0;
     }
-    if (!pool_only) {
+    if (!baseline_only) {
         const hd::CpuFeatures f = hd::detect_cpu_features();
-        if (const char* missing = hd::missing_mxfp4_cpu_feature(f)) {
+        if (const char* missing = mxfp4 ? hd::missing_mxfp4_cpu_feature(f) : hd::missing_cpu_feature(f)) {
             std::cerr << "skipped: the CPU lacks " << missing << ", which the Host Variant kernels need\n";
             return 77;
         }

@@ -385,9 +385,9 @@ TEST_SUITE("gguf_hostform") {
         add_qwen4_meta(wb, 1, 1, dim, inter);
         wb.add_tensor(
             "blk.0.ffn_gate_exps.weight",
-            gguf::Type::Q4_0,
+            gguf::Type::F32,
             {dim, inter, 1},
-            make_tensor_bytes(gguf::Type::Q4_0, 1, inter, dim, 9));
+            make_tensor_bytes(gguf::Type::F32, 1, inter, dim, 9));
         wb.add_tensor(
             "blk.0.ffn_up_exps.weight",
             gguf::Type::MXFP4,
