@@ -125,7 +125,6 @@ void run_gguf_device_pipeline(
 
     ttiom::dense::Context ctx{
         .device = device,
-        .model_dir = nullptr,
         .decode_rows = kDecodeRows,
         .chunk_tokens = kChunkRows,
         .upload = {},

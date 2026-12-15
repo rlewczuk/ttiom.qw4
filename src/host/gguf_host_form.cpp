@@ -433,8 +433,6 @@ public:
         layout_ = build_gguf_layout(shape, layer_types, &source);
     }
 
-    FormKind kind() const override { return source_.all_experts_mxfp4() ? FormKind::mxfp4 : FormKind::bfp8_b; }
-
     FileRange locate(int layer, int expert) const override {
         const auto slices = locate_slices(layer, expert);
         return slices[0];

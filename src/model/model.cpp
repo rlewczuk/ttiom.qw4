@@ -17,7 +17,6 @@
 #include "ttiom/engram/policy.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/gguf_set.hpp"
-#include "ttiom/loader/model_dir.hpp"
 #include "ttiom/tokenizer.hpp"
 
 namespace ttiom::models::qwen4 {
@@ -67,16 +66,8 @@ std::vector<HardwareRow> hardware_table() {
 
 }  // namespace
 
-void check_manifest_name(std::string_view name) {
-    if (name != kManifestName) {
-        throw std::invalid_argument(
-            "manifest name " + std::string(name) + " is not supported (expected: " + std::string(kManifestName) + ")");
-    }
-}
-
 const ModelLimits& limits() {
-    static const ModelLimits l{
-        .max_context = 1'048'576, .chunk_granule = 32, .chunk_granule_above = 256, .host_forms = {"mxfp4", "bfp8_b"}};
+    static const ModelLimits l{.max_context = 1'048'576, .chunk_granule = 32, .chunk_granule_above = 256};
     return l;
 }
 
@@ -88,25 +79,6 @@ const ModelConstants& constants() {
 const std::vector<engine::HardwareRow>& hardware_rows() {
     static const std::vector<engine::HardwareRow> rows = hardware_table();
     return rows;
-}
-
-ModelFiles files() {
-    const ModelConstants& c = constants();
-    return {
-        .required = {FileRole::device_pack, FileRole::coded_pack, FileRole::engram, FileRole::usage_profile},
-        .optional = {FileRole::coded_pack_bfp8},
-        .shape = {.layers = c.layers, .experts = c.experts, .hidden = 2048, .intermediate = 512}};
-}
-
-// Each Host Form's source: MXFP4's the Coded Pack, BFP8_b's the BFP8_b Coded Pack.
-std::vector<std::string> kv_files(std::string_view host_form) {
-    if (host_form == "mxfp4") {
-        return {"device-pack", "coded-pack", "engram"};
-    }
-    if (host_form == "bfp8_b") {
-        return {"device-pack", "coded-pack-bfp8", "engram"};
-    }
-    throw std::invalid_argument("qwen4: no host.form " + std::string(host_form) + "; it has mxfp4 and bfp8_b");
 }
 
 // Final measured: QWEN-RUNS/PLACEMENT (2026-12-14; method in docs/architecture.md § 10.8).
@@ -134,8 +106,6 @@ engine::LedgerModel ledger() {
         .session_token_bytes = 5};
 }
 
-std::unique_ptr<engine::Codec> open_codec(const ModelDir& dir) { return codec_of(dir.device_pack().metadata()); }
-
 std::unique_ptr<engine::Codec> open_codec(const GgufSet& set) { return codec_of(set.metadata()); }
 
 std::vector<std::int32_t> end_ids(const engine::Codec& codec) {
@@ -155,25 +125,8 @@ const engine::FakeCodec& fake_codec() {
     return fake;
 }
 
-std::unique_ptr<Recipe> open_recipe(const ModelDir& dir, const dense::Config& config) {
-    return std::make_unique<Recipe>(dir, config, fp32(config));
-}
-
 std::unique_ptr<Recipe> open_recipe(const GgufSet& set, const dense::Config& config) {
     return std::make_unique<Recipe>(set, config, fp32(config));
-}
-
-std::unique_ptr<engram::HashPolicy> engram_policy(const ModelDir& dir) {
-    const Qwen4Args args = Qwen4Args::read(dir.device_pack());
-    const ttiom::engram::HashConfig cfg{
-        .eos_token_id = args.eos_token_id,
-        .vocab_size = args.vocab_size,
-        .ngram_size = args.ngram_size,
-        .heads_per_ngram = args.heads_per_ngram,
-        .ple_layer_ids = args.ple_layer_ids,
-        .ple_embed_dim = args.ple_embed_dim,
-        .ple_conv_kernel_size = args.ple_conv_kernel_size};
-    return std::make_unique<ttiom::engram::HashPolicy>(ttiom::engram::HashConstants::from(dir.engram()), cfg);
 }
 
 std::unique_ptr<engram::HashPolicy> engram_policy(const GgufSet& set) {

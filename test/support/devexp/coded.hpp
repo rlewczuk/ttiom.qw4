@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The host decode, packer and random writer of Coded Form pages (docs/formats.md § Coded Pack, Page layout): the
-// reference values of mxfp4_matmul's tests, the synthetic Coded Form slots of HotExpertFfn's, and the Coded
-// Pack's experts for DEVEXP's and MOE's emulations. Host code that reads a CodedPack; no tt-metal packer, no cluster.
+// reference values of mxfp4_matmul's tests, the synthetic Coded Form slots of HotExpertFfn's, and the GgufSet
+// experts for DEVEXP's and MOE's emulations. Host code; no tt-metal packer, no cluster.
 
 #pragma once
 
@@ -13,7 +13,6 @@
 #include <vector>
 
 #include "emulation.hpp"
-#include "ttiom/loader/coded_pack.hpp"
 
 namespace ttiom {
 class GgufSet;
@@ -25,10 +24,8 @@ namespace ttiom::test::devexp {
 // std::invalid_argument unless rows % 32 == 0, cols % 64 == 0 (both > 0) and pages.size() == rows · cols / 2048 · 1088.
 Matrix decode_coded(std::span<const std::byte> pages, int rows, int cols);
 
-// The listed experts of one layer, each matrix decoded from its pages in `pack` (decode_coded, or decode_bfp8_pages
-// for a BFP8_b pack), keyed by expert id. On up to 16
-// threads: one-threaded, decode_coded held devexp_full_a at one core (199 s).
-std::map<int, Expert> decode_coded_experts(const CodedPack& pack, int layer, std::span<const int> experts);
+// The listed experts of one layer, each matrix dequantized from `model`, keyed by expert id. On up to 16
+// threads: one-threaded, decoding held devexp_full_a at one core (199 s).
 std::map<int, Expert> decode_coded_experts(const GgufSet& model, int layer, std::span<const int> experts);
 
 // Deterministic random Coded Form pages of W [rows, cols]: stored codes uniform over the 15 nibbles other than 8,

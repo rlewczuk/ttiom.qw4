@@ -1,15 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# The Host Variant kernels (ttiom::host), part of libttiom: the MXFP4 and BFP8_b kernels, ttiom's thread pool, the
-# ordered sweep and the Host Forms.
+# The Host Variant kernels (ttiom::host), part of libttiom: the quant kernels, ttiom's thread pool, the
+# ordered sweep and the GGUF Host Form.
 target_sources(libttiom
     PRIVATE
-        bfp8_form.cpp
-        bfp8_form.hpp
-        bfp8_kernels.cpp
-        bfp8_kernels.hpp
-        coded_pack_form.cpp
-        coded_pack_form.hpp
         cpu_features.cpp
         cpu_features.hpp
         f16_kernels.cpp
@@ -22,8 +16,6 @@ target_sources(libttiom
         iq_avx512.hpp
         kernels.cpp
         kernels.hpp
-        mxfp4_form.cpp
-        mxfp4_form.hpp
         mxfp4_kernels.cpp
         mxfp4_kernels.hpp
         quant_i.cpp
@@ -83,11 +75,10 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/iq_avx512.cpp
     PROPERTIES COMPILE_OPTIONS "${ttiom_host_isa};-mavx512vpopcntdq"
 )
 
-# The MXFP4 and BFP8_b kernels (K-BF16) need AVX512_BF16 and no VNNI; cpu_features.cpp checks their set.
+# The MXFP4 and float kernels (K-BF16) need AVX512_BF16 and no VNNI; cpu_features.cpp checks their set.
 set(ttiom_host_mxfp4_isa -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512bf16 -ffp-contract=off)
 set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_kernels.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/bfp8_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/float_kernels.cpp
     TARGET_DIRECTORY libttiom
     PROPERTIES COMPILE_OPTIONS "${ttiom_host_mxfp4_isa}"
@@ -106,7 +97,6 @@ set_property(GLOBAL APPEND PROPERTY ttiom_host_isa_sources
     ${ttiom_host_kernel_sources}
     ${CMAKE_CURRENT_SOURCE_DIR}/iq_avx512.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_kernels.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/bfp8_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/float_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/f16_kernels.cpp
 )

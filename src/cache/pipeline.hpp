@@ -25,7 +25,6 @@
 
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/cache/slot_writer.hpp"
-#include "ttiom/loader/checksum.hpp"
 #include "ttiom/loader/io.hpp"
 #include "cache/expert_table.hpp"
 #include "ttiom/placement/policy.hpp"
@@ -39,7 +38,7 @@ struct Job {
     std::uint16_t layer;
     std::uint16_t slot;
     bool load;
-    SourceMode mode = SourceMode::coded_pack;
+    SourceMode mode = SourceMode::raw_gguf_mxfp4;
     Clock::time_point applied;
     const ExpertSource* pack;
     // A HostCopy's bytes (pack->copy_bytes): its parts are cut like read ones but skip the reader; empty: read.
@@ -57,9 +56,6 @@ struct Job {
     bool stopped = false;  // cancelled or failed: no more parts submitted or written
     placement::Result::Status status = placement::Result::Status::done;
     std::string cause;
-    // Of the current matrix's parts arrived so far; emplaced at a matrix's first part, with
-    // cache.verify_checksums only (legacy CodedPack mode).
-    std::optional<ChecksumStream> hash;
 };
 
 struct Finished {
@@ -154,7 +150,6 @@ private:
     ExpertReader& reader_;
     std::uint64_t unit_;
     std::size_t write_bytes_;
-    bool verify_;
     std::vector<int> cpus_;
     std::function<void(bool)> upload_;
 

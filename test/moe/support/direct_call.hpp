@@ -22,7 +22,6 @@
 #include "moe_step_kit.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
-#include "ttiom/loader/coded_pack.hpp"
 #include "ttiom/moe/moe_shape.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 
@@ -101,9 +100,7 @@ private:
 // std::logic_error.
 DirectCalls& direct_calls(int dim, int k, const std::vector<int>& Rs);
 
-// A Context for MoeStep::prepare without a LayerStack: no Device Pack tensor may be asked for (std::logic_error
-// naming `who`).
-ttiom::dense::Context direct_context(const ModelDir& dir, int decode_rows, int chunk_tokens, const std::string& who);
+// A Context for MoeStep::prepare without a LayerStack: no tensor may be asked for (std::logic_error naming `who`).
 ttiom::dense::Context direct_context(const GgufSet& model, int decode_rows, int chunk_tokens, const std::string& who);
 
 // A HotExpertFfn at the shape for max_rows rows on `hot` (the kit's DeviceForm's kernel) with its scan outputs
@@ -122,10 +119,8 @@ std::unique_ptr<HotExpertFfn> scan_ffn(
     ttiom::moe::HotKernel kernel = &ttiom::ops::mxfp4_matmul);
 
 // Per call: DEVEXP's fp32 emulation of the routed output of all its picks at `layer` (on x_device, else x), on the
-// Coded Pack's exact FP4 weights at the shape's dims and clamp; the experts the calls pick decoded
+// GgufSet's weights at the shape's dims and clamp; the experts the calls pick decoded
 // `group` at a time (bounding the RAM), ascending. Each result is [rows, shape.dim].
-std::vector<std::vector<float>> emulate(
-    const CodedPack& pack, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group);
 std::vector<std::vector<float>> emulate(
     const GgufSet& model, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group);
 

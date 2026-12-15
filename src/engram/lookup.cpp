@@ -26,7 +26,7 @@ double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std
 
 struct Lookup::State {
     const HashPolicy& policy;
-    std::vector<int> layer_ids_of;      // model layer id of each Engram layer index, EngramFile::layers()' order
+    std::vector<int> layer_ids_of;      // model layer id of each Engram layer index
     std::size_t columns, token_values;  // per token and layer: row ids, values
     SessionHashers hashers;
     RowReader reader;
@@ -41,21 +41,6 @@ struct Lookup::State {
     Path path = Path::Decode;  // of the last begin's reads
     Timings timings{};
     perf::Breakdown* breakdown = nullptr;
-
-    State(const EngramFile& f, const HashPolicy& p, const Config& config) :
-        policy(p),
-        layer_ids_of(checked_layers(f.layers(), p)),
-        columns(static_cast<std::size_t>(p.columns())),
-        token_values(columns * static_cast<std::size_t>(kRowValues)),
-        hashers(p),
-        reader(f, config),
-        layer_ids(layer_ids_of.size()),
-        out(layer_ids_of.size()),
-        in_flight(layer_ids_of.size(), 0),
-        error(layer_ids_of.size()),
-        breakdown(config.breakdown) {
-        init_buffers();
-    }
 
     State(const GgufSet& gguf, const HashPolicy& p, const Config& config) :
         policy(p),
@@ -111,9 +96,6 @@ struct Lookup::State {
         throw std::out_of_range("Lookup::wait: layer " + std::to_string(layer) + " has no Engram table");
     }
 };
-
-Lookup::Lookup(const EngramFile& file, const HashPolicy& policy, const Config& config) :
-    state_(std::make_unique<State>(file, policy, config)) {}
 
 Lookup::Lookup(const GgufSet& gguf, const HashPolicy& policy, const Config& config) :
     state_(std::make_unique<State>(gguf, policy, config)) {}

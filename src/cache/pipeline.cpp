@@ -25,8 +25,6 @@ double ms_between(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
-std::size_t round_up(std::size_t n, std::size_t to) { return (n + to - 1) / to * to; }
-
 // Strip-aligned part step for raw GGUF matrices: chooses a whole number of 32-row strips so both
 // input bytes (strips * in_strip) and output bytes (strips * out_strip) fit within `unit`,
 // preferring 4 KiB-aligned input spans when they fit.
@@ -91,7 +89,6 @@ Pipeline::Pipeline(const ExpertCacheConfig& config, SlotWriter& writer, ExpertRe
     reader_(reader),
     unit_(part_unit(config.part_bytes)),
     write_bytes_(config.write_bytes),
-    verify_(config.verify_checksums),
     cpus_(config.cpus),
     upload_(config.upload),
     convert_buf_(unit_) {
@@ -320,24 +317,15 @@ void Pipeline::queue_copy(const std::shared_ptr<Job>& job) {
     for (int m = 0; m < 3; ++m) {
         const MatrixSource& matrix = job->pack->matrices[m];
         const std::uint64_t matrix_size = matrix.bytes.size;
-        if (job->mode == SourceMode::coded_pack) {
-            for (std::uint64_t offset = 0; offset < matrix_size; offset += unit_) {
-                const std::uint64_t size = std::min(unit_, matrix_size - offset);
-                parts_.push_back(Part{job, -1, m, offset, size, offset, size, size, 0});
-                ++job->outstanding;
-            }
-        } else {
-            const std::uint64_t strips_step =
-                gguf_strips_per_part(unit_, matrix.in_strip_bytes, matrix.out_strip_bytes);
-            const std::uint64_t in_step = strips_step * matrix.in_strip_bytes;
-            std::uint64_t out_offset = 0;
-            for (std::uint64_t in_offset = 0; in_offset < matrix_size; in_offset += in_step) {
-                const std::uint64_t in_size = std::min(in_step, matrix_size - in_offset);
-                const std::uint64_t out_size = (in_size / matrix.in_strip_bytes) * matrix.out_strip_bytes;
-                parts_.push_back(Part{job, -1, m, in_offset, in_size, out_offset, out_size, in_size, 0});
-                ++job->outstanding;
-                out_offset += out_size;
-            }
+        const std::uint64_t strips_step = gguf_strips_per_part(unit_, matrix.in_strip_bytes, matrix.out_strip_bytes);
+        const std::uint64_t in_step = strips_step * matrix.in_strip_bytes;
+        std::uint64_t out_offset = 0;
+        for (std::uint64_t in_offset = 0; in_offset < matrix_size; in_offset += in_step) {
+            const std::uint64_t in_size = std::min(in_step, matrix_size - in_offset);
+            const std::uint64_t out_size = (in_size / matrix.in_strip_bytes) * matrix.out_strip_bytes;
+            parts_.push_back(Part{job, -1, m, in_offset, in_size, out_offset, out_size, in_size, 0});
+            ++job->outstanding;
+            out_offset += out_size;
         }
     }
     job->matrix = 3;
@@ -347,32 +335,19 @@ void Pipeline::queue_copy(const std::shared_ptr<Job>& job) {
 
 void Pipeline::submit_part(const std::shared_ptr<Job>& job) {
     const MatrixSource& matrix = job->pack->matrices[job->matrix];
-    std::uint64_t in_size = 0;
-    std::uint64_t out_size = 0;
-    std::uint64_t read_size = 0;
-    if (job->mode == SourceMode::coded_pack) {
-        in_size = std::min(unit_, matrix.bytes.size - job->in_offset);
-        out_size = in_size;
-        read_size = round_up(in_size, io::AlignedBuffer::alignment);
-    } else {
-        const std::uint64_t strips_step = gguf_strips_per_part(unit_, matrix.in_strip_bytes, matrix.out_strip_bytes);
-        const std::uint64_t in_step = strips_step * matrix.in_strip_bytes;
-        in_size = std::min(in_step, matrix.bytes.size - job->in_offset);
-        out_size = (in_size / matrix.in_strip_bytes) * matrix.out_strip_bytes;
-        read_size = in_size;
-    }
+    const std::uint64_t strips_step = gguf_strips_per_part(unit_, matrix.in_strip_bytes, matrix.out_strip_bytes);
+    const std::uint64_t in_step = strips_step * matrix.in_strip_bytes;
+    const std::uint64_t in_size = std::min(in_step, matrix.bytes.size - job->in_offset);
+    const std::uint64_t out_size = (in_size / matrix.in_strip_bytes) * matrix.out_strip_bytes;
+    const std::uint64_t read_size = in_size;
     const int buffer = free_.back();
     if (job->first_submit == Clock::time_point{}) {
         job->first_submit = Clock::now();
     }
     Ticket ticket = 0;
     try {
-        if (job->mode != SourceMode::coded_pack) {
-            const FileRange range{matrix.bytes.file, matrix.bytes.offset + job->in_offset, read_size};
-            ticket = reader_.submit(range, buffers_[buffer].span().first(read_size));
-        } else {
-            ticket = reader_.submit(matrix.bytes.offset + job->in_offset, buffers_[buffer].span().first(read_size));
-        }
+        const FileRange range{matrix.bytes.file, matrix.bytes.offset + job->in_offset, read_size};
+        ticket = reader_.submit(range, buffers_[buffer].span().first(read_size));
     } catch (const std::exception& e) {
         stop(*job, placement::Result::Status::failed, std::string("read error in ") + matrix.name + ": " + e.what());
         end_if_settled(*job);
@@ -429,17 +404,6 @@ void Pipeline::arrive(Part& part) {
     std::span<const std::byte> bytes =
         copy ? job.copy.subspan(matrix.copy_offset + part.in_offset, part.in_size)
              : std::span<const std::byte>(buffers_[part.buffer].span().first(part.in_size));
-    if (error.empty() && verify_ && job.mode == SourceMode::coded_pack) {
-        if (part.in_offset == 0) {
-            job.hash.emplace();
-        }
-        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): emplaced at the matrix's part 0, which comes first
-        auto& hash = *job.hash;
-        hash.update(bytes);
-        if (part.in_offset + part.in_size == matrix.bytes.size && hash.digest() != matrix.checksum) {
-            error = "checksum mismatch in " + matrix.name;
-        }
-    }
     if (error.empty() && job.mode == SourceMode::raw_gguf_mxfp4) {
         const auto out = convert_buf_.span().first(part.out_size);
         if (const auto err = mxfp4_strips_to_coded(bytes, out, matrix.cols)) {

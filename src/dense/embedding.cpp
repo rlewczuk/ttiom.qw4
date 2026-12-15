@@ -39,18 +39,6 @@ std::uint16_t float_to_bf16_finite(float v) {
 
 }  // namespace
 
-EmbeddingTable::EmbeddingTable(const DevicePack& pack, const PackTensor& t) {
-    if (t.format != TensixFormat::bf16 || !t.layout.row_major() || t.shape.size() != 3 || t.shape[0] != 1) {
-        throw std::invalid_argument("embedding: " + t.name + " is not a bf16 row-major [1, vocab, width] tensor");
-    }
-    vocab_ = static_cast<int>(t.shape[1]);
-    width_ = static_cast<int>(t.shape[2]);
-    if (t.bytes.size != static_cast<std::uint64_t>(vocab_) * row_bytes()) {
-        throw std::invalid_argument("embedding: " + t.name + " has a payload of another size than its shape");
-    }
-    rows_ = pack.read(t.bytes, buf_);
-}
-
 EmbeddingTable::EmbeddingTable(const GgufSet& set) {
     const auto found = set.find("token_embd.weight");
     if (!found) {

@@ -17,7 +17,6 @@
 
 #include "model/model.hpp"
 #include "ttiom/dense/step.hpp"
-#include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/moe/moe_shape.hpp"
@@ -402,10 +401,6 @@ Qwen4Args Qwen4Args::parse(std::string_view text) {
         a.engram_layers.push_back(id - 1);
     }
     return a;
-}
-
-Qwen4Args Qwen4Args::read(const DevicePack& pack) {
-    return parse(pack.metadata().get<std::string>("ttiom-pack.config.hf"));
 }
 
 Qwen4Args Qwen4Args::from_gguf(const gguf::Reader& reader) {

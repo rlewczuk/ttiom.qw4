@@ -52,8 +52,6 @@ target_sources(libttiom
         dense/step_tables.hpp
         dense/testing.cpp
         dense/testing.hpp
-        dense/upload_rule.cpp
-        dense/upload_rule.hpp
         fp32.cpp
         fp32.hpp
         kv_format.cpp

@@ -12,7 +12,6 @@
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/engram/lookup.hpp"
-#include "ttiom/loader/engram_file.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::engram {
@@ -36,9 +35,6 @@ public:
     // `width`: the values per token and layer of the source's rows (the staging width). The source is not owned
     // and outlives the stage.
     EngramStage(RowSource&, int width);
-    // Over its own Lookup of the file and policy (borrowed: both must outlive the stage), at the width
-    // columns() · kRowValues; ENGINE's constructor.
-    EngramStage(const EngramFile&, const HashPolicy&, const Config&);
     // Over its own Lookup of a portable GgufSet and policy (borrowed: both must outlive the stage).
     EngramStage(const GgufSet&, const HashPolicy&, const Config&);
     ~EngramStage() override;

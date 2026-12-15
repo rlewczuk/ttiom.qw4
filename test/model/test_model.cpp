@@ -37,34 +37,16 @@ std::string runtime_error_of(auto f) {
     return "";
 }
 
-std::string invalid_arg_of(auto f) {
-    try {
-        f();
-    } catch (const std::invalid_argument& e) {
-        return e.what();
-    }
-    return "";
-}
-
 }  // namespace
-
-TEST_CASE("Qwen: check_manifest_name accepts Qwen4-35B-A3B and refuses others") {
-    CHECK_NOTHROW(qwen4::check_manifest_name("Qwen4-35B-A3B"));
-    const std::string what = invalid_arg_of([] { qwen4::check_manifest_name("Llama-9"); });
-    CHECK(what.find("Llama-9") != std::string::npos);
-    CHECK(what.find("Qwen4-35B-A3B") != std::string::npos);
-}
 
 TEST_CASE("Qwen: served name matches chat::kServedModel") { CHECK(qwen4::kServedName == ttiom::chat::kServedModel); }
 
 TEST_CASE("Qwen: names, limits and constants") {
     CHECK(qwen4::kId == "qwen4");
     CHECK(qwen4::kServedName == "qwen4-35b-a3b");
-    CHECK(qwen4::kManifestName == "Qwen4-35B-A3B");
     CHECK(qwen4::limits().max_context == 1'048'576);
     CHECK(qwen4::limits().chunk_granule == 32);
     CHECK(qwen4::limits().chunk_granule_above == 256);
-    CHECK(qwen4::limits().host_forms == std::vector<std::string>{"mxfp4", "bfp8_b"});
     CHECK(qwen4::constants().layers == 40);
     CHECK(qwen4::constants().experts == 256);
     CHECK(qwen4::constants().k == 8);

@@ -81,22 +81,6 @@ std::vector<std::int64_t> to_i64_vec(
 
 }  // namespace
 
-HashConstants HashConstants::from(const EngramFile& file) {
-    HashConstants c{
-        .file = file.path(),
-        .version = file.version(),
-        .hash_family = std::string(file.hash_family()),
-        .row_format = std::string(file.row_format()),
-        .layer_ids = {file.layers().begin(), file.layers().end()}};
-    if (!c.layer_ids.empty()) {
-        const int layer = c.layer_ids.front();
-        c.multipliers.assign(file.multipliers(layer).begin(), file.multipliers(layer).end());
-        c.primes.assign(file.primes(layer).begin(), file.primes(layer).end());
-        c.offsets.assign(file.offsets(layer).begin(), file.offsets(layer).end());
-    }
-    return c;
-}
-
 HashConstants HashConstants::from(const GgufSet& gguf) {
     const gguf::Reader& meta = gguf.metadata();
     return HashConstants{

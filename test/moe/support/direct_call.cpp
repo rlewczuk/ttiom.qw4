@@ -199,22 +199,9 @@ DirectCalls& direct_calls(int dim, int k, const std::vector<int>& Rs) {
     return *d;
 }
 
-ttiom::dense::Context direct_context(const ModelDir& dir, int decode_rows, int chunk_tokens, const std::string& who) {
-    return {
-        .device = device(),
-        .model_dir = &dir,
-        .decode_rows = decode_rows,
-        .chunk_tokens = chunk_tokens,
-        .upload = [who](std::string_view name) -> ttnn::Tensor {
-            throw std::logic_error(who + ": MoeStep asked for Device Pack tensor " + std::string(name));
-        },
-        .upload_sharded = {}};
-}
-
 ttiom::dense::Context direct_context(const GgufSet& model, int decode_rows, int chunk_tokens, const std::string& who) {
     return {
         .device = device(),
-        .model_dir = nullptr,
         .decode_rows = decode_rows,
         .chunk_tokens = chunk_tokens,
         .upload = [who](std::string_view name) -> ttnn::Tensor {
@@ -296,13 +283,6 @@ std::vector<std::vector<float>> emulate_impl(
 }
 
 }  // namespace
-
-std::vector<std::vector<float>> emulate(
-    const CodedPack& pack, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group) {
-    return emulate_impl(shape, calls, group, [&](std::span<const int> ids) {
-        return test::devexp::decode_coded_experts(pack, layer, ids);
-    });
-}
 
 std::vector<std::vector<float>> emulate(
     const GgufSet& model, const ttiom::moe::MoeShape& shape, int layer, std::span<const DirectCall> calls, int group) {

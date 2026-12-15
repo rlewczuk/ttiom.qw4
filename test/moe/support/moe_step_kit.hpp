@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Model-free MOE test kit (002-ENGINE/MOE/DEVICE): a MoeStep built from a Model Directory at the caller's MoeShape and
-// Host Form kind, plus pool clamping, forced placements, and the uniform Usage Profile writer. Everything runs on the
+// Model-free MOE test kit (002-ENGINE/MOE/DEVICE): a MoeStep built from a GgufSet at the caller's MoeShape,
+// plus pool clamping, forced placements, and the uniform Usage Profile writer. Everything runs on the
 // thread that opened the device.
 
 #pragma once
@@ -20,7 +20,6 @@
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
-#include "ttiom/loader/model_dir.hpp"
 #include "ttiom/moe/device_form.hpp"
 #include "ttiom/moe/moe_shape.hpp"
 #include "ttiom/moe/moe_step.hpp"
@@ -43,13 +42,6 @@ namespace placement = ::ttiom::placement;  // not ttiom::test::placement
 // host_cache_loaded before its initial load.
 enum class KitHost : std::uint8_t { small, full };
 
-// The Model-specific part of a kit: the Model's MoeShape (its layers and experts those of the directory's Coded
-// Pack) and the Host Form kind its Cold Experts run in.
-struct KitForm {
-    ttiom::moe::MoeShape shape;
-    host::FormKind kind;
-};
-
 struct MoeStepOptions {
     placement::Config
         placement{};   // profile.shipped_only and read_only are forced on; empty shipped: the Model Directory's
@@ -60,11 +52,10 @@ struct MoeStepOptions {
     KitHost host = KitHost::small;
 };
 
-// A MoeStep and what it refers to (members in this order): the pool, the shipped Usage Profile, the KitForm's
-// DeviceForm, the Reader of the Expert Cache's Promotions and the Host Cache's reads (on CPU 1, ENGINE's service CPU;
-// its Pack::coded the DeviceForm's pack), the KitForm's Host Form and a
-// real Host Cache of 8 GiB (unlocked, fill thread on CPU 1) with no fill (MoeOptions::host_fill forced false), so
-// every non-Hot expert is Offline until a step reads it. Not opened on a stack.
+// A MoeStep and what it refers to (members in this order): the pool, the shipped Usage Profile, the DeviceForm,
+// the Reader of the Expert Cache's Promotions and the Host Cache's reads (on CPU 1, ENGINE's service CPU), the
+// Host Form and a real Host Cache of 8 GiB (unlocked, fill thread on CPU 1) with no fill (MoeOptions::host_fill
+// forced false), so every non-Hot expert is Offline until a step reads it. Not opened on a stack.
 class MoeStepKit {
 public:
     MoeStepKit(const MoeStepKit&) = delete;
@@ -78,15 +69,12 @@ public:
     const ttiom::moe::DeviceForm& device_form() const;
     KitHost host() const;
     void wait_host_cache_loaded();  // MoeOptions::host_cache_loaded's call, once prepare() started the fill
-    // The expert's record: mapped read-only from the Coded Pack, or cached contiguous [gate | up | down] from GgufSet.
+    // The expert's record: cached contiguous [gate | up | down] from GgufSet.
     const std::byte* record(int layer, int expert);
 
 private:
-    struct MappedPack;
-    friend std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const KitForm&, const MoeStepOptions&);
     friend std::unique_ptr<MoeStepKit> make_moe_step(
         const GgufSet&, const ttiom::moe::MoeShape&, const MoeStepOptions&);
-    MoeStepKit(const ModelDir&, const KitForm&, const MoeStepOptions&, std::vector<int> cpus);
     MoeStepKit(const GgufSet&, const ttiom::moe::MoeShape&, const MoeStepOptions&, std::vector<int> cpus);
 
     ttiom::moe::MoeShape shape_;
@@ -95,7 +83,7 @@ private:
     placement::Config placement_;
     std::unique_ptr<host::ThreadPool> pool_;
     placement::UsageProfile profile_;
-    ttiom::moe::DeviceForm device_form_;  // the KitForm's kind's: the Hot kernel and the reader's Pack::coded
+    ttiom::moe::DeviceForm device_form_;
     reader::Reader reader_;
     HostCacheConfig host_config_;
     std::unique_ptr<host::HostForm> form_;
@@ -103,7 +91,6 @@ private:
     std::shared_ptr<std::promise<void>> loaded_ = std::make_shared<std::promise<void>>();
     std::shared_future<void> loaded_future_ = loaded_->get_future().share();
     placement::HostBudget host_budget_;
-    std::unique_ptr<MappedPack> map_;  // record()'s, made on first use
     const GgufSet* gguf_ = nullptr;
     std::map<std::pair<int, int>, std::vector<std::byte>> gguf_records_;
     std::unique_ptr<MoeStep> step_;
@@ -117,12 +104,9 @@ int pool_cpus_available();
 std::vector<int> clamp_pools(const std::vector<int>& wanted, int available, std::vector<std::string>* notes);
 
 // std::invalid_argument when the affinity, without CPUs 0 and 1, has fewer than pool_size CPUs (callers skip with a
-// message); std::logic_error when form.shape's layers or experts are not the directory's Coded Pack's (a caller's
-// mistake, never a skip).
-std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const KitForm&, const MoeStepOptions&);
+// message); std::logic_error when shape's layers or experts are not the GgufSet's (a caller's mistake, never a skip).
 std::unique_ptr<MoeStepKit> make_moe_step(const GgufSet&, const ttiom::moe::MoeShape&, const MoeStepOptions&);
 // make_moe_step, with std::invalid_argument (too few CPUs) turned into ctest's skip: a message and std::exit(77).
-std::unique_ptr<MoeStepKit> kit_or_skip(const ModelDir& dir, const KitForm& form, const MoeStepOptions& o);
 std::unique_ptr<MoeStepKit> kit_or_skip(
     const GgufSet& model, const ttiom::moe::MoeShape& shape, const MoeStepOptions& o);
 

@@ -10,7 +10,6 @@
 #include <vector>
 
 namespace ttiom {
-class DevicePack;
 class GgufSet;
 }  // namespace ttiom
 namespace ttiom::gguf {
@@ -78,8 +77,6 @@ struct Qwen4Args {
     // The whole config.json; reads its text_config. A missing or mistyped field: std::invalid_argument naming
     // text_config.<field>.
     static Qwen4Args parse(std::string_view json);
-    // parse of the Pack's ttiom-pack.config.hf.
-    static Qwen4Args read(const DevicePack& pack);
     // Portable qwen4exp GGUF metadata (shard 0 header, docs/formats.md § Qwen4Args hyperparameter keys).
     // Throws std::invalid_argument naming the GGUF key on missing or mistyped required fields.
     static Qwen4Args from_gguf(const gguf::Reader& reader);

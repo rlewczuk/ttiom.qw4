@@ -18,7 +18,6 @@
 
 #include <tt-metalium/bfloat16.hpp>
 
-#include "ttiom/loader/engram_file.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::engram {
@@ -27,7 +26,7 @@ inline constexpr std::string_view kRowFormat = "q8_0";
 inline constexpr int kRowValues = 128;
 inline constexpr std::size_t kRowBytes = 136;  // kRowValues / 32 · 34
 inline constexpr int kHistory = 2;             // lookbacks: n-grams of up to 3 ids
-inline constexpr int kLayers = 1;              // Engram layers (tables), in EngramFile::layers()' order
+inline constexpr int kLayers = 1;              // Engram layers (tables)
 inline constexpr int kColumns = 16;            // row ids per token: 2 n-gram sizes × 8 heads
 inline constexpr int kMultipliers = 3;         // one per n-gram position
 inline constexpr std::int32_t kVocab = 248'320;
@@ -40,11 +39,9 @@ struct HashConstants {
     std::filesystem::path file{};  // named in every file-side refusal
     std::uint32_t version = 0;
     std::string hash_family{}, row_format{};
-    std::vector<int> layer_ids{};                                  // every table's (EngramFile::layers())
+    std::vector<int> layer_ids{};                                  // every table's layer id
     std::vector<std::int64_t> multipliers{}, primes{}, offsets{};  // layer_ids[0]'s, at their stored lengths
 
-    // Copies only; never throws on content.
-    static HashConstants from(const EngramFile& file);
     // Reads qwen4exp.ple.* metadata from shard 0 of a portable GGUF set.
     static HashConstants from(const GgufSet& gguf);
 };

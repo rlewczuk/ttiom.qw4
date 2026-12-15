@@ -136,8 +136,7 @@ struct Shape {
 struct Runtime {
     Runtime(
         ttnn::MeshDevice& device,
-        const ModelDir* model_dir,
-        const GgufSet* gguf,
+        const GgufSet& gguf,
         const Config& config,
         std::unique_ptr<models::qwen4::Recipe> recipe,
         MoeHook& moe,
@@ -145,8 +144,7 @@ struct Runtime {
         std::shared_ptr<const EmbeddingTable> embedding);
 
     ttnn::MeshDevice& device;
-    const ModelDir* model_dir;
-    const GgufSet* gguf;
+    const GgufSet& gguf;
     Config config;
     MoeHook& moe;
     EngramHook* engram;
@@ -212,15 +210,13 @@ struct Access {
 
 Runtime::Runtime(
     ttnn::MeshDevice& device_,
-    const ModelDir* model_dir_,
-    const GgufSet* gguf_,
+    const GgufSet& gguf_,
     const Config& config_,
     std::unique_ptr<models::qwen4::Recipe> recipe_,
     MoeHook& moe_,
     EngramHook* engram_,
     std::shared_ptr<const EmbeddingTable> embedding_) :
     device(device_),
-    model_dir(model_dir_),
     gguf(gguf_),
     config(config_),
     moe(moe_),
@@ -230,51 +226,20 @@ Runtime::Runtime(
     vocab(recipe->args().vocab_size),
     engram_layers(recipe->engram_layers()) {
     check_config(config, moe_shape.experts, moe_shape.k);
-    if (gguf != nullptr) {
-        embedding = embedding_ ? std::move(embedding_) : std::make_shared<const EmbeddingTable>(*gguf);
-        context.emplace(Context{
-            .device = device,
-            .model_dir = nullptr,
-            .decode_rows = kDecodeRows,
-            .chunk_tokens = config.chunk_tokens,
-            .upload = [](std::string_view name) -> ttnn::Tensor {
-                throw std::logic_error("upload: not supported for GgufSet (" + std::string(name) + ")");
-            },
-            .upload_sharded = [](std::span<const ds::Entry>, std::string_view name) -> std::vector<ttnn::Tensor> {
-                throw std::logic_error("upload_sharded: not supported for GgufSet (" + std::string(name) + ")");
-            },
-            .sweep_tokens = sweep_rows(config),
-            .engram_layers = engram != nullptr ? engram_layers : std::vector<int>{},
-            .gguf = gguf});
-    } else {
-        const DevicePack& pack = model_dir->device_pack();
-        embedding =
-            embedding_ ? std::move(embedding_) : std::make_shared<const EmbeddingTable>(pack, model_dir->embedding());
-        context.emplace(Context{
-            .device = device,
-            .model_dir = model_dir,
-            .decode_rows = kDecodeRows,
-            .chunk_tokens = config.chunk_tokens,
-            .upload =
-                [&device = device, &pack](std::string_view name) {
-                    const PackTensor* t = pack.find(name);
-                    if (t == nullptr) {
-                        throw std::out_of_range("upload: the Device Pack has no tensor " + std::string(name));
-                    }
-                    return upload_pack_tensor(device, pack, *t);
-                },
-            .upload_sharded =
-                [&device = device, &pack](std::span<const ds::Entry> table, std::string_view name) {
-                    const PackTensor* t = pack.find(name);
-                    if (t == nullptr) {
-                        throw std::out_of_range("upload_sharded: the Device Pack has no tensor " + std::string(name));
-                    }
-                    return upload_sharded(device, pack, table, *t);
-                },
-            .sweep_tokens = sweep_rows(config),
-            .engram_layers = engram != nullptr ? engram_layers : std::vector<int>{},
-            .gguf = nullptr});
-    }
+    embedding = embedding_ ? std::move(embedding_) : std::make_shared<const EmbeddingTable>(gguf);
+    context.emplace(Context{
+        .device = device,
+        .decode_rows = kDecodeRows,
+        .chunk_tokens = config.chunk_tokens,
+        .upload = [](std::string_view name) -> ttnn::Tensor {
+            throw std::logic_error("upload: not supported for GgufSet (" + std::string(name) + ")");
+        },
+        .upload_sharded = [](std::span<const ds::Entry>, std::string_view name) -> std::vector<ttnn::Tensor> {
+            throw std::logic_error("upload_sharded: not supported for GgufSet (" + std::string(name) + ")");
+        },
+        .sweep_tokens = sweep_rows(config),
+        .engram_layers = engram != nullptr ? engram_layers : std::vector<int>{},
+        .gguf = &gguf});
 
     recipe->load(*context, report);  // the weights, then the Session state
     report.kv_session = state().bytes_per_session();
@@ -788,29 +753,12 @@ LayerStack::~LayerStack() {
 
 std::unique_ptr<LayerStack> LayerStack::open(
     ttnn::MeshDevice& device,
-    const ModelDir& model_dir,
-    const Config& config,
-    std::unique_ptr<models::qwen4::Recipe> recipe,
-    MoeHook& moe,
-    EngramHook* engram) {
-    return detail::open(device, model_dir, config, std::move(recipe), moe, engram, nullptr);
-}
-
-std::unique_ptr<LayerStack> LayerStack::open(
-    ttnn::MeshDevice& device,
     const GgufSet& gguf,
     const Config& config,
     std::unique_ptr<models::qwen4::Recipe> recipe,
     MoeHook& moe,
     EngramHook* engram) {
     return detail::open(device, gguf, config, std::move(recipe), moe, engram, nullptr);
-}
-
-// The Qwen4 recipe after validating model_dir's manifest.json "model".
-std::unique_ptr<LayerStack> LayerStack::open(
-    ttnn::MeshDevice& device, const ModelDir& model_dir, const Config& config, MoeHook& moe, EngramHook* engram) {
-    models::qwen4::check_manifest_name(model_dir.manifest().at("model").get<std::string>());
-    return open(device, model_dir, config, models::qwen4::open_recipe(model_dir, config), moe, engram);
 }
 
 std::unique_ptr<LayerStack> LayerStack::open(
@@ -977,26 +925,14 @@ void check_config(const Config& config, int experts, int k) {
 
 std::unique_ptr<LayerStack> open(
     ttnn::MeshDevice& device,
-    const ModelDir& model_dir,
-    const Config& config,
-    std::unique_ptr<models::qwen4::Recipe> recipe,
-    MoeHook& moe,
-    EngramHook* engram,
-    std::shared_ptr<const EmbeddingTable> embedding) {
-    return Access::make(std::make_unique<Runtime>(
-        device, &model_dir, nullptr, config, std::move(recipe), moe, engram, std::move(embedding)));
-}
-
-std::unique_ptr<LayerStack> open(
-    ttnn::MeshDevice& device,
     const GgufSet& gguf,
     const Config& config,
     std::unique_ptr<models::qwen4::Recipe> recipe,
     MoeHook& moe,
     EngramHook* engram,
     std::shared_ptr<const EmbeddingTable> embedding) {
-    return Access::make(std::make_unique<Runtime>(
-        device, nullptr, &gguf, config, std::move(recipe), moe, engram, std::move(embedding)));
+    return Access::make(
+        std::make_unique<Runtime>(device, gguf, config, std::move(recipe), moe, engram, std::move(embedding)));
 }
 
 models::qwen4::Recipe& recipe(LayerStack& stack) { return *Access::runtime(stack).recipe; }

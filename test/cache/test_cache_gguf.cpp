@@ -300,7 +300,6 @@ TEST_SUITE("host") {
                 {{gguf::Type::MXFP4, gguf::Type::MXFP4, gguf::Type::MXFP4},
                  {gguf::Type::MXFP4, gguf::Type::MXFP4, gguf::Type::MXFP4}}));
             const auto form = moe::make_device_form(set);
-            CHECK(form.pack == nullptr);
             CHECK(form.hot == &ops::mxfp4_matmul);
             CHECK(form.mode == moe::DeviceMode::bfp4_b);
         }
@@ -316,7 +315,6 @@ TEST_SUITE("host") {
                 {{gguf::Type::Q8_0, gguf::Type::Q8_0, gguf::Type::Q8_0},
                  {gguf::Type::Q8_0, gguf::Type::Q8_0, gguf::Type::Q8_0}}));
             const auto form = moe::make_device_form(set);
-            CHECK(form.pack == nullptr);
             CHECK(form.hot == &ops::bfp8_slot_matmul);
             CHECK(form.mode == moe::DeviceMode::bfp8_b);
         }
@@ -332,7 +330,6 @@ TEST_SUITE("host") {
                 {{gguf::Type::MXFP4, gguf::Type::MXFP4, gguf::Type::MXFP4},
                  {gguf::Type::MXFP4, gguf::Type::MXFP4, gguf::Type::Q6_K}}));
             const auto form = moe::make_device_form(set);
-            CHECK(form.pack == nullptr);
             CHECK(form.hot == &ops::bfp8_slot_matmul);
             CHECK(form.mode == moe::DeviceMode::bfp8_b);
         }
@@ -348,7 +345,6 @@ TEST_SUITE("host") {
                 {{gguf::Type::Q4_K, gguf::Type::Q4_K, gguf::Type::Q8_0},
                  {gguf::Type::Q4_K, gguf::Type::Q8_0, gguf::Type::Q8_0}}));
             const auto form = moe::make_device_form(set);
-            CHECK(form.pack == nullptr);
             CHECK(form.hot == &ops::bfp8_slot_matmul);
             CHECK(form.mode == moe::DeviceMode::bfp8_b);
         }

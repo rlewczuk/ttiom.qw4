@@ -2,16 +2,10 @@
 
 #include "moe_step_kit.hpp"
 
-#include <fcntl.h>
 #include <sched.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <future>
 #include <iostream>
@@ -49,18 +43,6 @@ std::vector<int> pool_cpus(int n) {
             std::to_string(n));
     }
     return cpus;
-}
-
-placement::Config forced_profile(const ModelDir& dir, placement::Config c) {
-    c.profile.shipped_only = true;
-    c.profile.read_only = true;
-    if (c.profile.shipped.empty()) {
-        c.profile.shipped = dir.shipped_profile();
-    }
-    if (c.profile.learned.empty()) {
-        c.profile.learned = dir.learned_profile();
-    }
-    return c;
 }
 
 placement::Config forced_profile(const GgufSet& model, placement::Config c) {
@@ -140,18 +122,7 @@ MoeOptions kit_moe(MoeOptions o, KitHost host, const std::shared_ptr<std::promis
     return o;
 }
 
-// The caller's shape, checked against the Coded Pack or GgufSet the backend and the Host Cache are sized from.
-const ttiom::moe::MoeShape& checked_shape(const ModelDir& dir, const KitForm& form) {
-    const ttiom::moe::MoeShape& s = form.shape;
-    if (s.layers != dir.coded_pack().layers() || s.experts != dir.coded_pack().experts()) {
-        throw std::logic_error(
-            "make_moe_step: the shape has " + std::to_string(s.layers) + " layers × " + std::to_string(s.experts) +
-            " experts, the Coded Pack " + std::to_string(dir.coded_pack().layers()) + " × " +
-            std::to_string(dir.coded_pack().experts()));
-    }
-    return s;
-}
-
+// The caller's shape, checked against the GgufSet the backend and the Host Cache are sized from.
 const ttiom::moe::MoeShape& checked_shape(const GgufSet& model, const ttiom::moe::MoeShape& s) {
     if (s.layers != model.layers() || s.experts != model.experts()) {
         throw std::logic_error(
@@ -162,38 +133,6 @@ const ttiom::moe::MoeShape& checked_shape(const GgufSet& model, const ttiom::moe
 }
 
 }  // namespace
-
-MoeStepKit::MoeStepKit(const ModelDir& dir, const KitForm& kf, const MoeStepOptions& o, std::vector<int> cpus) :
-    shape_(checked_shape(dir, kf)),
-    cache_(kit_cache(o.cache)),
-    placement_(forced_profile(dir, o.placement)),
-    pool_(std::make_unique<host::ThreadPool>(host::ThreadPoolOptions{.cpus = std::move(cpus)})),
-    profile_(placement::UsageProfile::load(
-        {.shipped = placement_.profile.shipped,
-         .learned = placement_.profile.learned,
-         .read_only = true,
-         .shipped_only = true})),
-    device_form_(ttiom::moe::make_device_form(kf.kind, dir)),
-    reader_(reader::Replicas::open(dir, *device_form_.pack, {}).files(), reader::ReaderConfig{.cpus = {1}}),
-    host_config_(kit_host_config(dir.coded_pack().layers(), dir.coded_pack().experts())),
-    form_(host::make_host_form(kf.kind, dir, shape_)),
-    host_(o.host),
-    host_budget_(kit_budget(
-        o.host,
-        dir.coded_pack().layers(),
-        dir.coded_pack().experts(),
-        *form_,
-        reader_,
-        static_cast<std::size_t>(pool_->size()),
-        profile_)),
-    step_(ttiom::moe::testing::make(
-        ttiom::moe::make_backend(shape_, *form_, device_form_, *pool_, cache_, reader_, host_config_),
-        shape_,
-        ttiom::moe::make_policy(placement_, o.moe),
-        profile_,
-        o.trace,
-        kit_moe(o.moe, o.host, loaded_),
-        host_budget_)) {}
 
 MoeStepKit::MoeStepKit(
     const GgufSet& model, const ttiom::moe::MoeShape& shape, const MoeStepOptions& o, std::vector<int> cpus) :
@@ -223,43 +162,6 @@ MoeStepKit::MoeStepKit(
         kit_moe(o.moe, o.host, loaded_),
         host_budget_)) {}
 
-struct MoeStepKit::MappedPack {
-    std::filesystem::path path;
-    std::byte* base = nullptr;
-    std::size_t bytes = 0;
-
-    explicit MappedPack(std::filesystem::path p) : path(std::move(p)) {
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            throw std::runtime_error(path.string() + ": open: " + std::strerror(errno));
-        }
-        struct stat st{};
-        if (::fstat(fd, &st) != 0) {
-            const int e = errno;
-            ::close(fd);
-            throw std::runtime_error(path.string() + ": fstat: " + std::strerror(e));
-        }
-        bytes = static_cast<std::size_t>(st.st_size);
-        void* m = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
-        const int e = errno;
-        ::close(fd);
-        if (m == MAP_FAILED) {
-            throw std::runtime_error(path.string() + ": mmap: " + std::strerror(e));
-        }
-        base = static_cast<std::byte*>(m);
-    }
-    ~MappedPack() { ::munmap(base, bytes); }
-    MappedPack(const MappedPack&) = delete;
-    MappedPack& operator=(const MappedPack&) = delete;
-
-    const std::byte* at(std::uint64_t offset) const {
-        if (offset >= bytes) {
-            throw std::out_of_range(path.string() + ": offset " + std::to_string(offset) + " past the end");
-        }
-        return base + offset;
-    }
-};
-
 MoeStepKit::~MoeStepKit() = default;
 
 MoeStep& MoeStepKit::step() { return *step_; }
@@ -270,25 +172,18 @@ const ttiom::moe::DeviceForm& MoeStepKit::device_form() const { return device_fo
 KitHost MoeStepKit::host() const { return host_; }
 void MoeStepKit::wait_host_cache_loaded() { loaded_future_.wait(); }
 const std::byte* MoeStepKit::record(int layer, int expert) {
-    if (gguf_ != nullptr) {
-        const auto key = std::make_pair(layer, expert);
-        if (const auto it = gguf_records_.find(key); it != gguf_records_.end()) {
-            return it->second.data();
-        }
-        std::vector<std::byte> buf;
-        io::AlignedBuffer tmp(4096);
-        for (const Matrix m : {Matrix::gate, Matrix::up, Matrix::down}) {
-            const FileRange r = gguf_->expert_slice(layer, m, expert);
-            const auto bytes = gguf_->read(r, tmp);
-            buf.insert(buf.end(), bytes.begin(), bytes.end());
-        }
-        return gguf_records_.emplace(key, std::move(buf)).first->second.data();
+    const auto key = std::make_pair(layer, expert);
+    if (const auto it = gguf_records_.find(key); it != gguf_records_.end()) {
+        return it->second.data();
     }
-    const FileRange r = form_->locate(layer, expert);
-    if (!map_) {
-        map_ = std::make_unique<MappedPack>(device_form_.pack->reader(0).path());
+    std::vector<std::byte> buf;
+    io::AlignedBuffer tmp(4096);
+    for (const Matrix m : {Matrix::gate, Matrix::up, Matrix::down}) {
+        const FileRange r = gguf_->expert_slice(layer, m, expert);
+        const auto bytes = gguf_->read(r, tmp);
+        buf.insert(buf.end(), bytes.begin(), bytes.end());
     }
-    return map_->at(r.offset);
+    return gguf_records_.emplace(key, std::move(buf)).first->second.data();
 }
 
 int pool_cpus_available() {
@@ -323,24 +218,10 @@ std::vector<int> clamp_pools(const std::vector<int>& wanted, int available, std:
     return out;
 }
 
-std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir& dir, const KitForm& form, const MoeStepOptions& options) {
-    (void)checked_shape(dir, form);  // the logic_error before the pool's invalid_argument
-    return std::unique_ptr<MoeStepKit>(new MoeStepKit(dir, form, options, pool_cpus(options.pool_size)));
-}
-
 std::unique_ptr<MoeStepKit> make_moe_step(
     const GgufSet& model, const ttiom::moe::MoeShape& shape, const MoeStepOptions& options) {
     (void)checked_shape(model, shape);  // the logic_error before the pool's invalid_argument
     return std::unique_ptr<MoeStepKit>(new MoeStepKit(model, shape, options, pool_cpus(options.pool_size)));
-}
-
-std::unique_ptr<MoeStepKit> kit_or_skip(const ModelDir& dir, const KitForm& form, const MoeStepOptions& o) {
-    try {
-        return make_moe_step(dir, form, o);
-    } catch (const std::invalid_argument& e) {
-        std::cerr << "skipped: " << e.what() << "\n";
-        std::exit(77);
-    }
 }
 
 std::unique_ptr<MoeStepKit> kit_or_skip(

@@ -18,12 +18,9 @@
 
 namespace ttiom {
 class GgufSet;
-class ModelDir;
 }  // namespace ttiom
 
 namespace ttiom::host {
-
-enum class FormKind : std::uint8_t { mxfp4, bfp8_b };  // host.form
 
 struct ColdPick {
     std::int32_t row;        // row of x
@@ -78,12 +75,8 @@ public:
 class HostForm {
 public:
     virtual ~HostForm() = default;
-    virtual FormKind kind() const = 0;
     virtual FileRange locate(int layer, int expert) const = 0;          // file: the form's reader::Pack
     virtual std::uint64_t slot_bytes(int layer, int expert) const = 0;  // locate().size rounded up to 4 KiB
-    bool slots_hold_coded_form() const {  // a slot holds the expert's Coded Pack region as it is: follows from locate
-        return locate(0, 0).file == static_cast<std::uint32_t>(reader::Pack::coded);
-    }
     // True iff Host Cache slots hold raw GGUF bytes from --model and can feed device Promotions.
     virtual bool copies_feed_promotions() const { return false; }
     // The 3 stacked-tensor slices (gate, up, down) for (layer, expert), with file = reader::file_id(pack, shard).
@@ -95,13 +88,6 @@ public:
     virtual std::uint64_t scratch_bytes(int max_rows) const = 0;  // host RAM beyond the ledger's prefill-window entry
     virtual std::unique_ptr<HostKernel> make_kernel(ThreadPool& pool, int max_rows) const = 0;
 };
-
-// The one choice point: host.form, once at startup, right after ModelDir::open, at the Model's MoeShape. The form
-// refers into dir, which must outlive it. mxfp4: coded-pack.gguf; bfp8_b: coded-pack-bfp8.gguf (the Coded Pack the
-// device reads, so a slot holds the expert's region as the Expert Cache does). Throws ModelDir's LoadError for bfp8_b
-// without the BFP8_b pack, and on a CPU without the kernels' set (AVX-512 F, BW, DQ, VL and AVX512_BF16), naming the
-// first missing one.
-std::unique_ptr<HostForm> make_host_form(FormKind kind, const ModelDir& dir, const moe::MoeShape& shape);
 
 // Generic GGUF Host Form: inspects per-layer/per-matrix GGML types in `source`, resolves each through QuantRegistry
 // (failing fast on unregistered types, missing CPU features, or shape mismatches), and reads stacked (gate, up, down)

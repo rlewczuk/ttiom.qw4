@@ -17,8 +17,6 @@
 
 namespace ttiom {
 class GgufSet;
-class ModelDir;
-struct ModelFiles;
 }  // namespace ttiom
 
 namespace ttiom::dense {
@@ -39,11 +37,10 @@ class Reader;
 
 namespace ttiom::models::qwen4 {
 
-struct ModelLimits {                      // a shared key's range under Qwen4
-    std::int64_t max_context;             // context_length's maximum
-    std::int64_t chunk_granule;           // prefill.chunk_tokens, .shared_chunk_tokens: a multiple of it
-    std::int64_t chunk_granule_above;     // above it, also a multiple of it (0: no such step)
-    std::vector<std::string> host_forms;  // host.form's values; the first is the built-in default
+struct ModelLimits {                   // a shared key's range under Qwen4
+    std::int64_t max_context;          // context_length's maximum
+    std::int64_t chunk_granule;        // prefill.chunk_tokens, .shared_chunk_tokens: a multiple of it
+    std::int64_t chunk_granule_above;  // above it, also a multiple of it (0: no such step)
 };
 
 struct ModelConstants {  // the fixed values: read where no pack is open; each recipe checks its pack against them
@@ -55,27 +52,15 @@ struct ModelConstants {  // the fixed values: read where no pack is open; each r
 
 inline constexpr std::string_view kId = "qwen4";
 inline constexpr std::string_view kServedName = "qwen4-35b-a3b";
-inline constexpr std::string_view kManifestName = "Qwen4-35B-A3B";
-
-// Rejects any manifest.json "model" value other than kManifestName with std::invalid_argument naming it and Qwen4.
-void check_manifest_name(std::string_view name);
 
 const ModelLimits& limits();
 const ModelConstants& constants();
 const std::vector<engine::HardwareRow>& hardware_rows();
 
-// The Model Directory's file roles and shape, which ModelDir::open checks.
-ModelFiles files();
-
-// The manifest roles whose entries the Prompt Cache namespace hashes under this host.form (kv_identity);
-// std::invalid_argument naming an unsupported form.
-std::vector<std::string> kv_files(std::string_view host_form);
-
 // The memory ledger's measured constants.
 engine::LedgerModel ledger();
 
-// The device's codec, from the Model Directory's files or portable GgufSet.
-std::unique_ptr<engine::Codec> open_codec(const ModelDir&);
+// The device's codec, from the portable GgufSet.
 std::unique_ptr<engine::Codec> open_codec(const GgufSet&);
 
 // The end tokens (ModelInfo::end_ids, the primary first). std::runtime_error naming a text the codec lacks.
@@ -86,12 +71,10 @@ const engine::FakeCodec& fake_codec();
 
 class Recipe;
 
-// The layer recipe of the Model Directory's Device Pack or portable GgufSet.
-std::unique_ptr<Recipe> open_recipe(const ModelDir&, const dense::Config&);
+// The layer recipe of the portable GgufSet.
 std::unique_ptr<Recipe> open_recipe(const GgufSet&, const dense::Config&);
 
-// The Engram hashing of the Model Directory's Engram File or portable GgufSet.
-std::unique_ptr<engram::HashPolicy> engram_policy(const ModelDir&);
+// The Engram hashing of the portable GgufSet.
 std::unique_ptr<engram::HashPolicy> engram_policy(const GgufSet&);
 
 // The policy's history (0 for none) against constants().restore_ids; std::invalid_argument when they differ.

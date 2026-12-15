@@ -77,16 +77,14 @@ struct ExpertCache::State {
             throw std::invalid_argument(
                 "Expert Cache: reader.part_kib holds less than " + std::to_string(unit) + " bytes");
         }
-        if (table.mode != cache::detail::SourceMode::coded_pack) {
-            const std::uint64_t part_unit = cache::detail::Pipeline::part_unit(config.part_bytes);
-            for (const auto& layer : table.kinds) {
-                for (const auto& k : layer) {
-                    const std::uint64_t need = std::max(k.in_strip_bytes, k.out_strip_bytes);
-                    if (part_unit < need) {
-                        throw std::invalid_argument(
-                            "Expert Cache: reader.part_kib (" + std::to_string(part_unit) +
-                            " B) is smaller than one 32-row strip (" + std::to_string(need) + " B)");
-                    }
+        const std::uint64_t part_unit = cache::detail::Pipeline::part_unit(config.part_bytes);
+        for (const auto& layer : table.kinds) {
+            for (const auto& k : layer) {
+                const std::uint64_t need = std::max(k.in_strip_bytes, k.out_strip_bytes);
+                if (part_unit < need) {
+                    throw std::invalid_argument(
+                        "Expert Cache: reader.part_kib (" + std::to_string(part_unit) +
+                        " B) is smaller than one 32-row strip (" + std::to_string(need) + " B)");
                 }
             }
         }
@@ -342,8 +340,6 @@ struct ExpertCache::State {
     std::unique_ptr<cache::detail::Pipeline> pipeline;  // declared last: its thread stops first
 };
 
-std::vector<std::uint64_t> ExpertCache::slot_bytes(const CodedPack& pack) { return slot_bytes_of(make_table(pack)); }
-
 std::vector<std::uint64_t> ExpertCache::slot_bytes(const GgufSet& set) { return slot_bytes_of(make_table(set)); }
 
 std::uint64_t ExpertCache::staging_bytes(const ExpertCacheConfig& config) {
@@ -374,23 +370,8 @@ placement::CardBudget budgets_for(
 }  // namespace
 
 placement::CardBudget ExpertCache::budgets(
-    ttnn::MeshDevice& device, const CodedPack& pack, const ExpertCacheConfig& config) {
-    return budgets_for(device, slot_bytes(pack), config);
-}
-
-placement::CardBudget ExpertCache::budgets(
     ttnn::MeshDevice& device, const GgufSet& set, const ExpertCacheConfig& config) {
     return budgets_for(device, slot_bytes(set), config);
-}
-
-ExpertCache::ExpertCache(
-    ttnn::MeshDevice& device,
-    const CodedPack& pack,
-    const placement::CardPlacement& placement,
-    const ExpertCacheConfig& config,
-    cache::ExpertReader& reader) :
-    state_(std::make_unique<State>(make_table(pack), placement, config)) {
-    state_->init_device(device, placement, reader);
 }
 
 ExpertCache::ExpertCache(
@@ -401,16 +382,6 @@ ExpertCache::ExpertCache(
     cache::ExpertReader& reader) :
     state_(std::make_unique<State>(make_table(set), placement, config)) {
     state_->init_device(device, placement, reader);
-}
-
-ExpertCache::ExpertCache(
-    const CodedPack& pack,
-    const placement::CardPlacement& placement,
-    const ExpertCacheConfig& config,
-    cache::SlotWriter& writer,
-    cache::ExpertReader& reader) :
-    state_(std::make_unique<State>(make_table(pack), placement, config)) {
-    state_->init_host(placement, writer, reader);
 }
 
 ExpertCache::ExpertCache(

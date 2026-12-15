@@ -78,7 +78,6 @@ struct Pool {
 };
 
 struct TableSource {
-    const EngramFile* engram = nullptr;
     int gguf_layer_id = 0;
     std::filesystem::path path;
     std::uint64_t data_offset = 0;
@@ -89,9 +88,6 @@ struct TableSource {
     bool has_scale = false;
 
     std::uint64_t layer_rows(int layer) const {
-        if (engram != nullptr) {
-            return engram->rows(layer);
-        }
         if (layer != gguf_layer_id) {
             throw std::out_of_range(
                 "RowReader: layer " + std::to_string(layer) + " has no PLE table (only layer " +
@@ -100,10 +96,7 @@ struct TableSource {
         return rows;
     }
 
-    std::uint64_t row_offset(int layer, std::uint32_t id) const {
-        if (engram != nullptr) {
-            return engram->row_offset(layer, id);
-        }
+    std::uint64_t row_offset(int /*layer*/, std::uint32_t id) const {
         return data_offset + static_cast<std::uint64_t>(id) * static_cast<std::uint64_t>(row_bytes);
     }
 };
@@ -281,29 +274,9 @@ void RowReader::State::init(const Config& config) {
     }
 }
 
-RowReader::RowReader(const EngramFile& file, const Config& config) {
-    if (file.row_format() != kRowFormat || file.row_values() != static_cast<std::uint32_t>(kRowValues) ||
-        file.row_bytes() != kRowBytes) {
-        throw std::invalid_argument(
-            "RowReader: " + file.path().string() + " has rows " + std::string(file.row_format()) + " of " +
-            std::to_string(file.row_values()) + " values in " + std::to_string(file.row_bytes()) +
-            " B; RowReader expects " + std::string(kRowFormat) + " of " + std::to_string(kRowValues) + " values in " +
-            std::to_string(kRowBytes) + " B");
-    }
-    TableSource src{
-        .engram = &file,
-        .path = file.path(),
-        .row_bytes = kRowBytes,
-        .type = gguf::Type::Q8_0,
-    };
-    state_ = std::make_unique<State>(std::move(src));
-    state_->init(config);
-}
-
 RowReader::RowReader(const GgufSet& gguf, const Config& config) {
     const detail::PleTableInfo table = detail::gguf_ple_table(gguf);
     TableSource src{
-        .engram = nullptr,
         .gguf_layer_id = table.layer_id,
         .path = table.shard_path,
         .data_offset = table.data_offset,

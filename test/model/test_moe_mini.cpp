@@ -425,7 +425,7 @@ TEST_SUITE("host") {
             const auto counts = k->profile().counts(static_cast<std::uint16_t>(l));
             CHECK(std::all_of(counts.begin(), counts.end(), [](std::uint64_t c) { return c == 1; }));
         }
-        CHECK(k->form().slots_hold_coded_form());
+        CHECK(k->form().copies_feed_promotions());
     }
 
     TEST_CASE("the kit refuses a shape other than the GGUF's, and forced_placement other dims") {

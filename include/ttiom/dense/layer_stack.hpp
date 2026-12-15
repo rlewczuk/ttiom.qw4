@@ -17,7 +17,6 @@
 #include "ttiom/dense/device.hpp"
 #include "ttiom/dense/memory_report.hpp"
 #include "ttiom/dense/step.hpp"
-#include "ttiom/loader/model_dir.hpp"
 
 namespace ttiom {
 class GgufSet;
@@ -35,12 +34,9 @@ struct Entry;  // src/dense/dram_sharded.hpp
 
 struct Context {  // given to hooks once, after the dense weights are uploaded
     ttnn::MeshDevice& device;
-    const ttiom::ModelDir* model_dir = nullptr;
     int decode_rows;                                            // 32
     int chunk_tokens;                                           // Config::chunk_tokens
-    std::function<ttnn::Tensor(std::string_view name)> upload;  // a Device Pack tensor, pages unchanged
-    // A Device Pack tensor of the given width-sharded table (src/dense/dram_sharded.hpp), as Weights loads one: its
-    // chunk tensors. std::invalid_argument for any other tensor.
+    std::function<ttnn::Tensor(std::string_view name)> upload;  // legacy callback (unused under GgufSet)
     std::function<std::vector<ttnn::Tensor>(std::span<const ds::Entry> table, std::string_view name)> upload_sharded;
     // The most rows of a run(): Config::sweep_tokens resolved, chunk_tokens without sweeps (docs/architecture.md
     // § 3.2 Prefill Sweep). A sweep has up to sweep_tokens / chunk_tokens chunks.
@@ -48,7 +44,7 @@ struct Context {  // given to hooks once, after the dense weights are uploaded
     // The recipe's engram_layers() when the stack has an Engram hook, else empty: where the hook stages rows and the
     // recipe adds its Engram term.
     std::vector<int> engram_layers = {};
-    // Set when opened from a portable GgufSet instead of a legacy ModelDir.
+    // Set when opened from a portable GgufSet.
     const ttiom::GgufSet* gguf = nullptr;
 };
 
@@ -169,21 +165,12 @@ public:
     // the recipe; its traces go first at close, its recipe last.
     static std::unique_ptr<LayerStack> open(
         ttnn::MeshDevice&,
-        const ttiom::ModelDir&,
-        const Config&,
-        std::unique_ptr<models::qwen4::Recipe>,
-        MoeHook&,
-        EngramHook*);
-    static std::unique_ptr<LayerStack> open(
-        ttnn::MeshDevice&,
         const ttiom::GgufSet&,
         const Config&,
         std::unique_ptr<models::qwen4::Recipe>,
         MoeHook&,
         EngramHook*);
-    // The recipe of the Model that the Model Directory's manifest or GgufSet names.
-    static std::unique_ptr<LayerStack> open(
-        ttnn::MeshDevice&, const ttiom::ModelDir&, const Config&, MoeHook&, EngramHook*);
+    // The recipe of the Model that the GgufSet names.
     static std::unique_ptr<LayerStack> open(
         ttnn::MeshDevice&, const ttiom::GgufSet&, const Config&, MoeHook&, EngramHook*);
     ~LayerStack();  // clears the device's program cache: no other LayerStack or trace may be alive on the device
