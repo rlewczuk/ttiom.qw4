@@ -496,4 +496,90 @@ std::vector<DriveRun> run(
     return out;
 }
 
+std::vector<DriveRun> run(
+    const ReaderFiles& files,
+    const fs::path& calibration_file,
+    double seconds,
+    const std::string& version,
+    const std::function<void(const std::string& disk, const Point&)>& on_point) {
+    if (calibration_file.empty()) {
+        throw std::runtime_error("reader.calibration_file is empty");
+    }
+    struct Group {
+        detail::WholeDisk disk;
+        std::vector<fs::path> copies;
+    };
+    std::vector<Group> groups;
+    const auto add_path = [&](const fs::path& path) {
+        detail::WholeDisk d = detail::disk_for(path, files.sysfs, files.disk_of);
+        auto g = std::find_if(groups.begin(), groups.end(), [&](const Group& x) { return x.disk.name == d.name; });
+        if (g == groups.end()) {
+            groups.push_back({std::move(d), {}});
+            g = groups.end() - 1;
+        }
+        g->copies.push_back(path);
+    };
+    if (!files.coded_shards.empty()) {
+        for (const auto& replicas : files.coded_shards) {
+            for (const auto& path : replicas) {
+                add_path(path);
+            }
+        }
+    } else {
+        for (const auto& path : files.coded) {
+            add_path(path);
+        }
+    }
+    (void)read_calibration_file(calibration_file);  // a malformed file fails before any sweep
+    std::vector<DriveRun> out;
+    for (const auto& g : groups) {
+        DriveRun r{.disk = g.disk.name, .entry = std::nullopt, .files = {}};
+        const std::optional<Key> key = drive_key(g.disk.sysfs_dir);
+        if (!key) {
+            out.push_back(std::move(r));
+            continue;
+        }
+        fs::path largest = g.copies[0];
+        std::uint64_t largest_size = 0;
+        for (const auto& c : g.copies) {
+            const std::uint64_t n = fs::file_size(c);
+            if (n > largest_size) {
+                largest = c;
+                largest_size = n;
+            }
+        }
+        const io::DirectReader reader(largest);
+        const std::vector<Point> points = sweep(reader, kSizes, kDepths, seconds, [&](const Point& p) {
+            if (p.rate_bps == 0) {
+                throw std::runtime_error(
+                    g.disk.name + ": no read of " + std::to_string(p.bytes) + " B at depth " + std::to_string(p.depth) +
+                    " ended within " + std::to_string(seconds) + " s; give a longer --calibrate-seconds");
+            }
+            if (on_point) {
+                on_point(g.disk.name, p);
+            }
+        });
+        if (points.empty()) {
+            fail(largest, "smaller than every calibration read size");
+        }
+        const Choice c = choose(points);
+        Entry e{
+            .model = key->model,
+            .serial = key->serial,
+            .disk = g.disk.name,
+            .depth = c.depth,
+            .rate_bps = c.rate_bps,
+            .latency = c.latency,
+            .points = points,
+            .seconds = seconds,
+            .time = utc_now(),
+            .ttiom = version};
+        write_calibration_entry(calibration_file, e);
+        r.files.push_back(calibration_file);
+        r.entry = std::move(e);
+        out.push_back(std::move(r));
+    }
+    return out;
+}
+
 }  // namespace ttiom::reader::calibration

@@ -70,7 +70,7 @@ Gr& gr() {
             s->dir, s->config, qwen4::Precision{}, qwen4::RecipeOptions{.layers = std::vector<int>{0, 3}, .top = true});
         const dense::Context ctx{
             .device = device(),
-            .model_dir = s->dir,
+            .model_dir = &s->dir,
             .decode_rows = 32,
             .chunk_tokens = s->config.chunk_tokens,
             .upload = {},

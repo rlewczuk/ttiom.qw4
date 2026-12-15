@@ -22,7 +22,7 @@ def test_device_run_argv_with_timeout():
         "900",
         "--",
         str(ENGINE),
-        "--model-dir",
+        "--model",
         "/models/d",
         "--config",
         "/c.json",
@@ -37,24 +37,24 @@ def test_device_run_argv_with_timeout():
 
 def test_device_run_argv_without_timeout_and_own_engine():
     argv = build_command("/m", engine="/x/ttiom", sets=[("placement.policy", "static")])
-    assert argv == [DEVICE_RUN, "--device", "--ram", "--", "/x/ttiom", "--model-dir", "/m"] + [
+    assert argv == [DEVICE_RUN, "--device", "--ram", "--", "/x/ttiom", "--model", "/m"] + [
         "--set",
         "placement.policy=static",
     ]
     assert "--timeout" not in argv
 
 
-def test_model_dir_defaults_to_paths(monkeypatch):
-    monkeypatch.setenv("TTIOM_MODEL_DIR", "/env/model")
-    assert build_command()[-2:] == ["--model-dir", "/env/model"]
+def test_model_defaults_to_paths(monkeypatch):
+    monkeypatch.setenv("TTIOM_MODEL", "/env/model.gguf")
+    assert build_command()[-2:] == ["--model", "/env/model.gguf"]
 
 
 def test_no_device_run():
-    assert build_command("/m", device_run=False, timeout_s=5) == [str(ENGINE), "--model-dir", "/m"]
+    assert build_command("/m", device_run=False, timeout_s=5) == [str(ENGINE), "--model", "/m"]
 
 
-def test_fake_argv_ignores_device_run_and_model_dir(monkeypatch):
-    monkeypatch.delenv("TTIOM_MODEL_DIR", raising=False)
+def test_fake_argv_ignores_device_run_and_model(monkeypatch):
+    monkeypatch.delenv("TTIOM_MODEL", raising=False)
     argv = build_command("/m", fake=True, timeout_s=5, sets=["fake.step_ms=3"])
     assert argv == [str(ENGINE), "--set", "fake.step_ms=3", "--fake-backend"]
 

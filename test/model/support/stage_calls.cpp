@@ -28,7 +28,7 @@ EngramHook::EngramHook(Fixture& f, std::unique_ptr<ttiom::engram::EngramStage> s
     stage_(std::move(stage)), chunk_R_(chunk_R) {
     stage_->prepare(ttiom::dense::Context{
         .device = device(),
-        .model_dir = f.dir(),
+        .model_dir = &f.dir(),
         .decode_rows = kDecodeR,
         .chunk_tokens = chunk_R,
         .upload = {},

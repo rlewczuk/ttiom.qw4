@@ -15,6 +15,7 @@
 #include "model/dense/session_state.hpp"
 #include "model/dense/stage.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/moe/moe_shape.hpp"
 
@@ -24,9 +25,10 @@ class Program;
 
 class Recipe {
 public:
-    // Qwen4Args::read of the Device Pack, then check_args against model(): std::invalid_argument before any device
-    // work. Host only.
+    // Qwen4Args::read of the Device Pack (or from_gguf of a GgufSet), then check_args against model():
+    // std::invalid_argument before any device work. Host only.
     Recipe(const ModelDir&, const dense::Config&, Precision, RecipeOptions = {});
+    Recipe(const GgufSet&, const dense::Config&, Precision, RecipeOptions = {});
 
     const moe::MoeShape& moe_shape() const { return moe_shape_; }
     std::vector<int> engram_layers() const { return args_.engram_layers; }

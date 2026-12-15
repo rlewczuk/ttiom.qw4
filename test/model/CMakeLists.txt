@@ -38,7 +38,7 @@ ttiom_add_test(NAME host_qwen4_config COMMAND test_model --test-suite=qwen4-conf
 # Suite qwen4-startup: build/ttiom with an explicit missing shipped Usage Profile, or one whose k is not the Model's,
 # fails at step usage profile (no device; ≈ 1 s).
 ttiom_add_test(NAME host_qwen4_startup COMMAND test_model --test-suite=qwen4-startup LABEL host
-               NEEDS TTIOM_QWEN4_MODEL_DIR)
+               NEEDS TTIOM_MODEL)
 # Suite qwen4-codec: Qwen's codec on qwen4_tokenizer_fixture's header-only GGUF (no device, < 1 s).
 ttiom_add_test(NAME host_model_qwen4 COMMAND test_model --test-suite=qwen4-codec LABEL host
                NEEDS TTIOM_QWEN4_CHECKPOINT_DIR)

@@ -293,7 +293,7 @@ def test_prepare_waits_until_quiet_then_drops(tmp_path, monkeypatch, capsys):
 
     dropped = []
     monkeypatch.setattr(hygiene, "check", turns_quiet)
-    monkeypatch.setattr(hygiene, "fadvise_dirs", lambda dirs: dropped.append(list(dirs)) or (3, 1234))
+    monkeypatch.setattr(hygiene, "fadvise_files", lambda dirs: dropped.append(list(dirs)) or (3, 1234))
     start = hygiene.prepare([tmp_path / "m"], limit_s=5, poll_s=0.1, proc=proc, sys=tmp_path / "sys")
     assert len(calls) == 3 and dropped == [[tmp_path / "m"]]
     assert start["cold"] is True
@@ -387,3 +387,27 @@ def test_cold_runs_record_the_machine(tmp_path, monkeypatch, quiet_machine):
     md = (tmp_path / "out" / "summary.md").read_text()
     [line] = [x for x in md.splitlines() if x.startswith("- machine default:")]
     assert ", cold true, gate wait 0.0 s" in line and "load1 " in line and "Cached " in line and "NVMe max " in line
+
+
+def test_gguf_shards_and_fadvise_files(tmp_path):
+    single = tmp_path / "qwen4.gguf"
+    single.write_bytes(b"a" * 123)
+    assert hygiene.gguf_shards(single) == [single]
+    assert hygiene.fadvise_files(hygiene.gguf_shards(single)) == (1, 123)
+
+    s1 = tmp_path / "qwen4-00001-of-00003.gguf"
+    s2 = tmp_path / "qwen4-00002-of-00003.gguf"
+    s3 = tmp_path / "qwen4-00003-of-00003.gguf"
+    unrelated = tmp_path / "other.gguf"
+    s1.write_bytes(b"1" * 100)
+    s2.write_bytes(b"2" * 200)
+    s3.write_bytes(b"3" * 300)
+    unrelated.write_bytes(b"x" * 50)
+    assert hygiene.gguf_shards(s1) == [s1, s2, s3]
+    assert hygiene.gguf_shards(s2) == [s1, s2, s3]
+    assert hygiene.fadvise_files(hygiene.gguf_shards(s1)) == (3, 600)
+
+    from ttiom.eval.runs import Session
+
+    session = Session("speed", cli.parser().parse_args(["speed", "--model", str(s1), "--out", str(tmp_path / "out")]))
+    assert session.hygiene_files() == [s1.resolve(), s2.resolve(), s3.resolve()]

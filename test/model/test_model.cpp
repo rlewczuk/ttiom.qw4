@@ -110,7 +110,6 @@ TEST_CASE("Qwen: the four hardware rows, MXFP4, chunk 2,048 and sweep auto in bo
         CHECK(rows[i].cores == cores);
         CHECK(rows[i].cap_mib == static_cast<std::uint64_t>(gib) * 1024);
         CHECK(rows[i].name == name);
-        CHECK(rows[i].form == "mxfp4");
         REQUIRE(rows[i].forms.size() == 2);
         CHECK(rows[i].forms[0].form == "mxfp4");
         CHECK(rows[i].forms[1].form == "bfp8_b");

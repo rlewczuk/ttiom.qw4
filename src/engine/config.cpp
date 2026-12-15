@@ -23,6 +23,7 @@
 #include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/version.hpp"
 #include "ttiom/host/thread_pool.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/reader/reader.hpp"
 
@@ -82,7 +83,7 @@ const char* mib_bytes_rule(std::int64_t mib) {
 // Every key but placement.* (POLICY's, from to_json) and fake.*; ../spec.md § Configuration keys, CONFIG spec § Keys.
 const std::vector<KeyDef>& engine_keys() {
     static const std::vector<KeyDef> keys = {
-        {"model_dir", Kind::path, nullptr},
+        {"model", Kind::path, nullptr},
         {"context_length", Kind::integer, 131072, 1},  // at most ModelLimits::max_context (Config::finish)
         {"sessions", Kind::integer, 1, 1, 32},
         {"reproducible", Kind::boolean, false},
@@ -109,9 +110,6 @@ const std::vector<KeyDef>& engine_keys() {
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.spin_us", Kind::integer, 2000},
         {"host.decode_spin_us", Kind::integer, 10000},
-        // Every Host Form the shared code knows; the Model's ModelLimits::host_forms, its first the default, and the
-        // hardware table narrow it (Config::finish).
-        {"host.form", Kind::enumeration, nullptr, 0, 0, {"mxfp4", "bfp8_b"}},
         {"engram.decode_readers", Kind::integer, 4, 1},
         {"engram.batch_readers", Kind::integer, 16, 1},
         {"engram.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
@@ -131,8 +129,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"moe.reproducible_tier", Kind::enumeration, "frozen", 0, 0, {"frozen", "host"}},
         {"cache.budget_mib", Kind::budget, "auto"},
         {"cache.reserve_mib", Kind::integer, 600},
-        {"cache.verify_checksums", Kind::boolean, false},
         {"cache.write_kib", Kind::integer, 256, 1},
+        {"reader.calibration_file", Kind::path, nullptr},
         {"reader.cpus", Kind::cpulist, nullptr},
         {"reader.depth", Kind::depth_list, "auto"},
         {"reader.part_kib", Kind::integer, 4096, 68, 4096},
@@ -484,6 +482,16 @@ std::string check_value(const KeyDef& def, json& raw) {
     return "unknown kind";
 }
 
+std::string expand_home(std::string path) {
+    if (path.size() >= 2 && path[0] == '~' && path[1] == '/') {
+        if (const char* home = std::getenv("HOME");
+            home != nullptr && home[0] != '\0') {  // NOLINT(concurrency-mt-unsafe): at startup
+            return std::string(home) + path.substr(1);
+        }
+    }
+    return path;
+}
+
 }  // namespace
 
 ConfigError::ConfigError(std::string key, const std::string& reason) :
@@ -641,7 +649,7 @@ Config::Config(const ConfigOptions& options) :
     fake_(options.fake),
     memory_limits_(options.memory_limits),
     hardware_rows_(options.hardware_rows),
-    check_manifest_(options.check_manifest) {
+    check_gguf_(options.check_gguf) {
     const auto add = [&](const KeyDef& def) {
         entries_[std::string(def.key)] = {&def, def.def, Source::default_value};
     };
@@ -672,13 +680,14 @@ Config::Config(const ConfigOptions& options) :
     entries_.at("engram.cpus").value = cpus.engram_cpus;
     entries_.at("reader.cpus").value = cpus.service_cpus;
 
-    std::string model_dir;
-    if (options.model_dir_env) {
-        model_dir = *options.model_dir_env;
-    } else if (const char* env = std::getenv("TTIOM_MODEL_DIR")) {  // NOLINT(concurrency-mt-unsafe): at startup
-        model_dir = env;
+    std::string model;
+    if (options.model_env) {
+        model = *options.model_env;
+    } else if (const char* env = std::getenv("TTIOM_MODEL")) {  // NOLINT(concurrency-mt-unsafe): at startup
+        model = env;
     }
-    entries_.at("model_dir").value = model_dir;
+    entries_.at("model").value = model;
+    entries_.at("reader.calibration_file").value = expand_home("~/.cache/ttiom/reader-calibration.json");
 }
 
 void Config::check_mutable(const char* what) {
@@ -688,6 +697,18 @@ void Config::check_mutable(const char* what) {
 }
 
 void Config::assign(const std::string& key, json raw, Source source) {
+    if (key == "model_dir") {
+        throw ConfigError(key, "retired; use model (--model or $TTIOM_MODEL)");
+    }
+    if (key == "host.form") {
+        throw ConfigError(key, "retired; expert form is detected automatically from --model GGUF");
+    }
+    if (key == "host_model") {
+        throw ConfigError(key, "retired; CPU Cold Experts always use --model");
+    }
+    if (key == "cache.verify_checksums") {
+        throw ConfigError(key, "retired; portable GGUFs have no pack checksums");
+    }
     if (key.rfind("fake.", 0) == 0 && !fake_) {
         throw ConfigError(key, "only with --fake-backend");
     }
@@ -697,6 +718,9 @@ void Config::assign(const std::string& key, json raw, Source source) {
     }
     if (const std::string why = check_value(*it->second.def, raw); !why.empty()) {
         throw ConfigError(key, why);
+    }
+    if (key == "reader.calibration_file") {
+        raw = expand_home(raw.get<std::string>());
     }
     it->second.value = std::move(raw);
     it->second.source = source;
@@ -754,7 +778,7 @@ void Config::apply_file_object(const json& object, const std::string& prefix) {
 void Config::load_file(const std::filesystem::path& file) {
     check_mutable("load_file");
     if (state_ != State::open) {
-        throw std::logic_error("Config::load_file: at most once, before any --set or --model-dir");
+        throw std::logic_error("Config::load_file: at most once, before any --set or --model");
     }
     state_ = State::broken;  // until it succeeds
     json j;
@@ -788,10 +812,10 @@ void Config::apply_set(std::string_view key_equals_value) {
     state_ = State::setting;
 }
 
-void Config::apply_model_dir(const std::filesystem::path& dir) {
-    check_mutable("apply_model_dir");
+void Config::apply_model(const std::filesystem::path& path) {
+    check_mutable("apply_model");
     state_ = State::broken;
-    assign("model_dir", dir.string(), Source::set);
+    assign("model", path.string(), Source::set);
     state_ = State::setting;
 }
 
@@ -819,7 +843,7 @@ std::optional<std::string> sweep_error(
 
 }  // namespace
 
-// The row of (cores, the resolved cap) gives host.form and the effective form's values to keys still at their
+// The row of (cores, the resolved cap) gives the auto-detected device_form's values to keys still at their
 // built-in default (docs/engine.md § Hardware defaults).
 void Config::apply_hardware_row() {
     const json& cap_key = entries_.at("memory.cap_mib").value;
@@ -840,14 +864,12 @@ void Config::apply_hardware_row() {
         {"cores", cores_},
         {"cap", cap_mib},
         {"model", models::qwen4::kId},
+        {"device_form", device_form_},
         {"row", row ? json(row->name) : json(nullptr)}};
     if (row == nullptr) {
         return;
     }
-    if (entries_.at("host.form").source == Source::default_value) {
-        assign("host.form", row->form, Source::hardware);
-    }
-    if (const HardwareForm* form = hardware_form(*row, entries_.at("host.form").value.get<std::string>())) {
+    if (const HardwareForm* form = hardware_form(*row, device_form_)) {
         for (const auto& [key, value] : form->values) {
             if (entries_.at(key).source == Source::default_value) {
                 assign(key, value, Source::hardware);
@@ -856,31 +878,22 @@ void Config::apply_hardware_row() {
     }
 }
 
-// Validate model_dir's manifest.json "model" == "Qwen4-35B-A3B" unless fake or !check_manifest_.
+// Validate model's GGUF header (general.architecture == "qwen4exp") and classify device_form unless fake or
+// !check_gguf_.
 void Config::resolve_model() {
-    const std::string dir = entries_.at("model_dir").value.get<std::string>();
-    if (!fake_ && dir.empty()) {
-        throw ConfigError("model_dir", "empty: give --model-dir, --set model_dir=DIR or TTIOM_MODEL_DIR");
+    const std::string model = entries_.at("model").value.get<std::string>();
+    if (!fake_ && model.empty()) {
+        throw ConfigError("model", "empty: give --model, --set model=FILE or TTIOM_MODEL");
     }
-    if (fake_ || !check_manifest_) {
+    if (fake_ || !check_gguf_) {
+        device_form_ = "mxfp4";
         return;
     }
-    const std::string file = (std::filesystem::path(dir) / "manifest.json").string();
-    json manifest;
     try {
-        manifest = json::parse(read_text(file));
-    } catch (const json::exception& e) {
-        throw ConfigError("model_dir", file + ": not JSON: " + e.what());
-    } catch (const std::runtime_error& e) {
-        throw ConfigError("model_dir", file + ": " + e.what());
-    }
-    if (!manifest.is_object() || !manifest.contains("model") || !manifest["model"].is_string()) {
-        throw ConfigError("model_dir", file + ": no string \"model\" naming the Model");
-    }
-    try {
-        models::qwen4::check_manifest_name(manifest["model"].get<std::string>());
-    } catch (const std::invalid_argument& e) {
-        throw ConfigError("model_dir", file + ": " + e.what());
+        const GgufSet set(model);
+        device_form_ = set.all_experts_mxfp4() ? "mxfp4" : "bfp8_b";
+    } catch (const std::exception& e) {
+        throw ConfigError("model", e.what());
     }
 }
 
@@ -899,10 +912,6 @@ void Config::check_limits() const {
             throw ConfigError(key, std::format("must be a multiple of {} above {}", above, above));
         }
     }
-    const std::string form = entries_.at("host.form").value.get<std::string>();
-    if (std::find(limits.host_forms.begin(), limits.host_forms.end(), form) == limits.host_forms.end()) {
-        throw ConfigError("host.form", std::format("{} is not a Host Form of {}", form, models::qwen4::kId));
-    }
 }
 
 void Config::finish() {
@@ -911,9 +920,6 @@ void Config::finish() {
     resolve_model();
     // Qwen4's built-in defaults, before the hardware row (which replaces only built-in defaults).
     const models::qwen4::ModelLimits& limits = models::qwen4::limits();
-    if (Entry& form = entries_.at("host.form"); form.source == Source::default_value) {
-        form.value = limits.host_forms.at(0);
-    }
     if (Entry& context = entries_.at("context_length"); context.source == Source::default_value) {
         context.value = std::min<std::int64_t>(context.def->def.get<std::int64_t>(), limits.max_context);
     }

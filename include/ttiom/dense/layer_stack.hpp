@@ -19,6 +19,10 @@
 #include "ttiom/dense/step.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
+namespace ttiom {
+class GgufSet;
+}  // namespace ttiom
+
 namespace ttiom::models::qwen4 {
 class Recipe;
 }  // namespace ttiom::models::qwen4
@@ -31,7 +35,7 @@ struct Entry;  // src/dense/dram_sharded.hpp
 
 struct Context {  // given to hooks once, after the dense weights are uploaded
     ttnn::MeshDevice& device;
-    const ttiom::ModelDir& model_dir;
+    const ttiom::ModelDir* model_dir = nullptr;
     int decode_rows;                                            // 32
     int chunk_tokens;                                           // Config::chunk_tokens
     std::function<ttnn::Tensor(std::string_view name)> upload;  // a Device Pack tensor, pages unchanged
@@ -44,6 +48,8 @@ struct Context {  // given to hooks once, after the dense weights are uploaded
     // The recipe's engram_layers() when the stack has an Engram hook, else empty: where the hook stages rows and the
     // recipe adds its Engram term.
     std::vector<int> engram_layers = {};
+    // Set when opened from a portable GgufSet instead of a legacy ModelDir.
+    const ttiom::GgufSet* gguf = nullptr;
 };
 
 class Hook {
@@ -168,9 +174,18 @@ public:
         std::unique_ptr<models::qwen4::Recipe>,
         MoeHook&,
         EngramHook*);
-    // The recipe of the Model that the Model Directory's manifest names.
+    static std::unique_ptr<LayerStack> open(
+        ttnn::MeshDevice&,
+        const ttiom::GgufSet&,
+        const Config&,
+        std::unique_ptr<models::qwen4::Recipe>,
+        MoeHook&,
+        EngramHook*);
+    // The recipe of the Model that the Model Directory's manifest or GgufSet names.
     static std::unique_ptr<LayerStack> open(
         ttnn::MeshDevice&, const ttiom::ModelDir&, const Config&, MoeHook&, EngramHook*);
+    static std::unique_ptr<LayerStack> open(
+        ttnn::MeshDevice&, const ttiom::GgufSet&, const Config&, MoeHook&, EngramHook*);
     ~LayerStack();  // clears the device's program cache: no other LayerStack or trace may be alive on the device
     LayerStack(const LayerStack&) = delete;
     LayerStack& operator=(const LayerStack&) = delete;

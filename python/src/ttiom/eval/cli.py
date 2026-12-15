@@ -65,7 +65,7 @@ def _key_value(text: str) -> str:
 
 def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int | None, cell: bool = True) -> None:
     """The options of every subcommand (Epic spec § ttiom-eval); without `cell`, no --cap-gib and --cores."""
-    parser.add_argument("--model-dir", metavar="DIR", type=Path, help="default: $TTIOM_MODEL_DIR")
+    parser.add_argument("--model", metavar="FILE", type=Path, help="default: $TTIOM_MODEL")
     parser.add_argument("--engine", metavar="FILE", type=Path, help="default: build/ttiom")
     parser.add_argument(
         "--out",

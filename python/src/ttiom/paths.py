@@ -7,12 +7,11 @@ import time
 from pathlib import Path
 
 NAMES = (
-    "TTIOM_MODEL_DIR",
+    "TTIOM_MODEL",
     "TTIOM_DATA_DIR",
     "TTIOM_LOCK_DIR",
     "TTIOM_DEVICE_RESET",
     "TTIOM_QWEN4_CHECKPOINT_DIR",
-    "TTIOM_QWEN4_MODEL_DIR",
     "TTIOM_QWEN4_EXPERT_STATS_DIR",
 )
 
@@ -37,8 +36,8 @@ def require(name: str) -> Path:
     return path
 
 
-def model_dir() -> Path:
-    return require("TTIOM_MODEL_DIR")
+def model() -> Path:
+    return require("TTIOM_MODEL")
 
 
 def data_dir() -> Path:

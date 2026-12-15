@@ -15,7 +15,7 @@
 namespace ttiom::engine {
 
 struct HardwareForm {
-    std::string form;                                            // a host.form value
+    std::string form;                                            // device expert form: "mxfp4" or "bfp8_b"
     std::vector<std::pair<std::string, nlohmann::json>> values;  // key, value
 };
 
@@ -23,7 +23,6 @@ struct HardwareRow {
     int cores;              // physical cores of the affinity mask
     std::uint64_t cap_mib;  // the resolved memory.cap_mib
     std::string name;       // the config event's hardware.row
-    std::string form;       // the default host.form
     std::vector<HardwareForm> forms;
 };
 

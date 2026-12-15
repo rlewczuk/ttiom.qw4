@@ -16,6 +16,7 @@
 #include "ttiom/engine/kv_policy.hpp"
 
 namespace ttiom {
+class GgufSet;
 class ModelDir;
 struct ModelFiles;
 }  // namespace ttiom
@@ -73,8 +74,9 @@ std::vector<std::string> kv_files(std::string_view host_form);
 // The memory ledger's measured constants.
 engine::LedgerModel ledger();
 
-// The device's codec, from the Model Directory's files.
+// The device's codec, from the Model Directory's files or portable GgufSet.
 std::unique_ptr<engine::Codec> open_codec(const ModelDir&);
+std::unique_ptr<engine::Codec> open_codec(const GgufSet&);
 
 // The end tokens (ModelInfo::end_ids, the primary first). std::runtime_error naming a text the codec lacks.
 std::vector<std::int32_t> end_ids(const engine::Codec&);
@@ -84,11 +86,13 @@ const engine::FakeCodec& fake_codec();
 
 class Recipe;
 
-// The layer recipe of the Model Directory's Device Pack.
+// The layer recipe of the Model Directory's Device Pack or portable GgufSet.
 std::unique_ptr<Recipe> open_recipe(const ModelDir&, const dense::Config&);
+std::unique_ptr<Recipe> open_recipe(const GgufSet&, const dense::Config&);
 
-// The Engram hashing of the Model Directory's Engram File.
+// The Engram hashing of the Model Directory's Engram File or portable GgufSet.
 std::unique_ptr<engram::HashPolicy> engram_policy(const ModelDir&);
+std::unique_ptr<engram::HashPolicy> engram_policy(const GgufSet&);
 
 // The policy's history (0 for none) against constants().restore_ids; std::invalid_argument when they differ.
 void check_engram_policy(const engram::HashPolicy*);

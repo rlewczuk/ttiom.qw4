@@ -491,4 +491,29 @@ TEST_SUITE("reader") {
         std::ofstream(cal) << "{not json";
         CHECK_THROWS_AS(read_calibration_file(cal), std::runtime_error);
     }
+
+    TEST_CASE(
+        "calibration: run with calibration_file sweeps coded_shards and never writes .ttiom-reader-calibration.json") {
+        TempDir tmp;
+        ReaderFiles f;
+        const fs::path shard0 = sparse_copy(tmp.path, "model", 20 * MiB);
+        const fs::path shard1 = sparse_copy(tmp.path, "replica", 20 * MiB);
+        f.coded_shards = {{shard0, shard1}};
+        f.sysfs = tmp.path / "sys";
+        fake_disk(f.sysfs / "block/fake0n1", "FAKE SSD", "S0");
+        fake_disk(f.sysfs / "block/fake1n1", "FAKE SSD", "S1");
+        f.disk_of = [shard0](const fs::path& p) { return std::string(p == shard0 ? "fake0n1" : "fake1n1"); };
+        const fs::path cal = tmp.path / "cache" / "reader-calibration.json";
+        const std::vector<DriveRun> runs = with_window([&](double s) { return run(f, cal, s, "ttiom test"); });
+        REQUIRE(runs.size() == 2);
+        CHECK(runs[0].files == std::vector<fs::path>{cal});
+        CHECK(runs[1].files == std::vector<fs::path>{cal});
+        CHECK(fs::exists(cal));
+        CHECK_FALSE(fs::exists(tmp.path / "model" / kFileName));
+        CHECK_FALSE(fs::exists(tmp.path / "replica" / kFileName));
+        const std::vector<Entry> es = read_calibration_file(cal);
+        REQUIRE(es.size() == 2);
+        CHECK(es[0].serial == "S0");
+        CHECK(es[1].serial == "S1");
+    }
 }

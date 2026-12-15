@@ -31,6 +31,14 @@ std::unique_ptr<LayerStack> open(
     MoeHook&,
     EngramHook*,
     std::shared_ptr<const EmbeddingTable> embedding);
+std::unique_ptr<LayerStack> open(
+    ttnn::MeshDevice&,
+    const GgufSet&,
+    const Config&,
+    std::unique_ptr<models::qwen4::Recipe> recipe,
+    MoeHook&,
+    EngramHook*,
+    std::shared_ptr<const EmbeddingTable> embedding);
 
 models::qwen4::Recipe& recipe(LayerStack&);
 const models::qwen4::Recipe& recipe(const LayerStack&);

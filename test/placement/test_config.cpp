@@ -3,12 +3,14 @@
 // parse_config() and to_json() against the Config table of 002-ENGINE/POLICY/spec.md.
 
 #include <doctest/doctest.h>
+#include <unistd.h>
 
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 
 #include "ttiom/placement/config.hpp"
+#include "ttiom/placement/usage_profile.hpp"
 
 using nlohmann::json;
 using ttiom::placement::Config;
@@ -176,10 +178,38 @@ TEST_SUITE("config") {
         CHECK(to_json(Config{})["strata"]["margin"].dump() == "1.25");
     }
 
-    TEST_CASE("the learned profile defaults to usage-profile.learned in the Model Directory") {
-        CHECK(learned_profile_path(Config{}, "/models/ds") == "/models/ds/usage-profile.learned");
+    TEST_CASE("the learned profile defaults to ~/.cache/ttiom/<model-stem>.usage-profile.learned") {
+        const char* home = std::getenv("HOME");
+        const std::filesystem::path base = (home != nullptr && home[0] != '\0')
+                                               ? std::filesystem::path(home) / ".cache/ttiom"
+                                               : std::filesystem::path("~/.cache/ttiom");
+        CHECK(
+            learned_profile_path(Config{}, "/models/qwen4-35b-a3b.gguf") ==
+            base / "qwen4-35b-a3b.usage-profile.learned");
+        CHECK(
+            learned_profile_path(Config{}, "/models/qwen4-35b-a3b-00001-of-00004.gguf") ==
+            base / "qwen4-35b-a3b.usage-profile.learned");
         Config moved;
         moved.profile.learned = "/elsewhere/counts";
-        CHECK(learned_profile_path(moved, "/models/ds") == "/elsewhere/counts");
+        CHECK(learned_profile_path(moved, "/models/qwen4-35b-a3b.gguf") == "/elsewhere/counts");
+    }
+
+    TEST_CASE("UsageProfile::save creates missing parent directories") {
+        const std::filesystem::path dir =
+            std::filesystem::temp_directory_path() / ("ttiom-profile-save-" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        const std::filesystem::path learned = dir / "nested" / "cache" / "m.usage-profile.learned";
+        const auto profile = ttiom::placement::UsageProfile::load({
+            .shipped = {},
+            .learned = learned,
+            .read_only = false,
+            .shipped_only = false,
+            .layers = 2,
+            .experts = 4,
+            .k = 2,
+        });
+        CHECK(profile.save());
+        CHECK(std::filesystem::exists(learned));
+        std::filesystem::remove_all(dir);
     }
 }

@@ -149,10 +149,10 @@ def engines(kind: str, speed_runs: int) -> int:
 
 def plan(args: argparse.Namespace, out: Path | None) -> list[Planned]:
     """Every cell x kind in order with its argv (plan decision 3): --cold, the kind option, the cell's cap and cores,
-    the common options, every --set, then the cell's host.form (last, so it wins over a --set and the hardware row)."""
+    the common options, and every --set."""
     out = Path("<out>") if out is None else out
     common = []
-    for option, value in (("--model-dir", args.model_dir), ("--engine", args.engine), ("--config", args.config)):
+    for option, value in (("--model", args.model), ("--engine", args.engine), ("--config", args.config)):
         if value is not None:
             common += [option, str(value)]
     if args.timeout is not None:
@@ -168,7 +168,6 @@ def plan(args: argparse.Namespace, out: Path | None) -> list[Planned]:
             argv += ["--cores", str(cell.cores), *common]
             for kv in args.set:
                 argv += ["--set", kv]
-            argv += ["--set", f"host.form={cell.form}"]
             planned.append(Planned(cell, kind, d, argv, engines(kind, args.speed_runs)))
     return planned
 

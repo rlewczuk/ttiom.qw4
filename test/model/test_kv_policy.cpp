@@ -154,9 +154,8 @@ TEST_SUITE("qwen4-kv-policy") {
         for (const auto& [set, format, G] : std::vector<std::tuple<const char*, std::uint32_t, std::size_t>>{
                  {nullptr, 2, 359'040}, {"qwen4.kv_format=bf16", 3, 675'840}}) {
             CAPTURE(format);
-            ttiom::engine::Config device(
-                ttiom::engine::ConfigOptions{.hardware_rows = &no_rows, .check_manifest = false});
-            device.apply_set("model_dir=/m");
+            ttiom::engine::Config device(ttiom::engine::ConfigOptions{.hardware_rows = &no_rows, .check_gguf = false});
+            device.apply_set("model=/m.gguf");
             if (set != nullptr) {
                 device.apply_set(set);
             }

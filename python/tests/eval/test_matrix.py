@@ -62,30 +62,28 @@ def test_cells_and_kinds_keep_their_order(tmp_path):
 
 def test_argvs(tmp_path):
     common = ["--cells", "8:64:mxfp4,16:default:mxfp4", "--speed-runs", "2", "--set", "a.b=1", "--set", "c.d=2"]
-    common += ["--model-dir", "/m", "--engine", "/e", "--config", "/c.json", "--timeout", "99", "--fake"]
+    common += ["--model", "/m.gguf", "--engine", "/e", "--config", "/c.json", "--timeout", "99", "--fake"]
     p = _plan(tmp_path, *common)
     by = {(x.cell.name, x.kind): x.argv for x in p}
-    rest = ["--model-dir", "/m", "--engine", "/e", "--config", "/c.json", "--timeout", "99", "--fake"]
+    rest = ["--model", "/m.gguf", "--engine", "/e", "--config", "/c.json", "--timeout", "99", "--fake"]
     sets = ["--set", "a.b=1", "--set", "c.d=2"]
     d = tmp_path / "8c-64-mxfp4"
     assert by["8c-64-mxfp4", "speed"] == [
         "speed", "--out", str(d / "speed"), "--cold", "--runs", "2", "--cap-gib", "64", "--cores", "8", *rest, *sets,
-        "--set", "host.form=mxfp4",
     ]  # fmt: skip
     assert by["8c-64-mxfp4", "batch-speed"][:8] == ["batch-speed", "--out", str(d / "batch-speed"), "--cold",
                                                      "--cap-gib", "64", "--cores", "8"]  # fmt: skip
     assert by["8c-64-mxfp4", "quality"][4:6] == ["--configs", "default"]
     for (cell, _), argv in by.items():
         assert "--cold" in argv
-        form = cell.rsplit("-", 1)[1]  # every cell names its form last, so the hardware table's row does not pick it
-        assert argv[-6:] == [*sets, "--set", f"host.form={form}"]
-        assert sum(a.startswith("host.form") for a in argv) == 1
+        assert argv[-4:] == sets
+        assert not any(a.startswith("host.form") for a in argv)
         args = cli.parser().parse_args(argv)  # a valid argv of its kind
         assert args.cold and args.cap_gib == (64 if cell.startswith("8c") else "default")
         assert args.cores == (8 if cell.startswith("8c") else 16) and args.timeout == 99
     # without the options, none is passed; each kind keeps its own --timeout
     [x] = _plan(tmp_path, "--cells", "16:128:mxfp4", "--kinds", "quality")
-    assert x.argv[4:] == ["--configs", "default", "--cap-gib", "128", "--cores", "16", "--set", "host.form=mxfp4"]
+    assert x.argv[4:] == ["--configs", "default", "--cap-gib", "128", "--cores", "16"]
     assert cli.parser().parse_args(x.argv).timeout == cli.COMMANDS["quality"].timeout_s
 
 
@@ -340,7 +338,6 @@ def test_matrix_end_to_end(engine_bin, tmp_path, data_dir, quiet_machine, fake_s
     for name in names:
         s = json.loads((out / name / "speed" / "summary.json").read_text())
         assert s["kind"] == "speed" and s["configs"][0]["machine"]["start"]["cold"] is True
-        assert s["configs"][0]["config"]["host.form"] == "mxfp4"
     summary = json.loads((out / "summary.json").read_text())
     assert summary["kind"] == "matrix" and summary["ttiom_commit"] is not None and summary["host"] is not None
     assert summary["plan"] == {"cells": names, "kinds": ["speed"], "speed_runs": 1, "engines": 2}

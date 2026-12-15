@@ -20,6 +20,7 @@
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
+#include "ttiom/moe/device_form.hpp"
 #include "ttiom/moe/moe_step.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/usage_profile.hpp"
@@ -27,7 +28,7 @@
 #include "ttiom/reader/replicas.hpp"
 
 namespace ttiom {
-class ModelDir;
+class GgufSet;
 }
 
 // The device backend's parameters (002-ENGINE/ENGINE/DEVICE spec § Key mapping): every component's, from the
@@ -41,7 +42,7 @@ struct MemoryLedger;                  // src/engine/memory_ledger.hpp
 enum class CapSource : std::uint8_t;  // src/engine/memory_ledger.hpp
 
 struct DeviceParams {
-    std::filesystem::path model_dir;
+    std::filesystem::path model;
     int sessions = 1;              // the sessions key: Requests run at once
     dense::Config dense;           // sessions: the KV sets (kv_sets); context_length (per set), prefill.chunk_tokens
     dense::DeviceConfig device;    // device.*, threads.aux_cpus; command_queues 2
@@ -56,13 +57,11 @@ struct DeviceParams {
     reader::ReaderConfig reader;           // reader.*; warn left empty
     placement::Config placement;           // profile paths resolved
     placement::ProfileOptions profile;
-    MoeOptions moe;              // reproducible; overlap
-    bool debug = false;          // log.level debug: the close and DRAM diag events
-    bool breakdown = true;       // perf.breakdown
-    bool sync_segments = false;  // perf.sync_segments
-    bool layer_events = false;   // perf.layer_events
-    // host.form: the form of step host_form (open_host_form)
-    host::FormKind host_form = host::FormKind::mxfp4;
+    MoeOptions moe;                                 // reproducible; overlap
+    bool debug = false;                             // log.level debug: the close and DRAM diag events
+    bool breakdown = true;                          // perf.breakdown
+    bool sync_segments = false;                     // perf.sync_segments
+    bool layer_events = false;                      // perf.layer_events
     bool prompt_cache = false;                      // prompt_cache_wanted: step memory adds the host Tier's entry
     std::optional<std::uint64_t> prompt_cache_mib;  // prompt_cache.host.mib; nullopt: "auto"
     std::vector<SsdDirKey> prompt_cache_ssd_dirs;   // prompt_cache.ssd.dirs while prompt_cache; prepared at step reader
@@ -80,15 +79,23 @@ bool sweeps_run(const DeviceParams&);
 // Host Form's pack) + Cold Expert workers (host.cpus), at least 2. Pure.
 int resolve_stream_slots(std::optional<int> explicit_slots, int lanes, int workers);
 
-// The host memory ledger's inputs (docs/architecture.md § 10.8) from the params, the Coded Pack, the Host Form (slot
-// bytes, scratch at prefill.chunk_tokens, the per-row sweep scratch of its kind) and the reader: reserve floor =
-// max(the lanes of the form's pack + host.cpus, the resolved prefill.stream_slots). No sweep: resolve_sweep sets it.
+// The host memory ledger's inputs (docs/architecture.md § 10.8) from the params, the GgufSet, the Host Form (slot
+// bytes, scratch at prefill.chunk_tokens, sweep row scratch, copies_feed_promotions) and the reader: reserve floor =
+// max(the lanes of Pack::coded + host.cpus, the resolved prefill.stream_slots). No sweep: resolve_sweep sets it.
 LedgerInputs ledger_inputs(
-    const DeviceParams&, std::uint64_t cap, CapSource, const ModelDir&, const host::HostForm&, const reader::Reader&);
+    const DeviceParams&, std::uint64_t cap, CapSource, const GgufSet&, const host::HostForm&, const reader::Reader&);
 
-// Step host_form: host.form's form (host::make_host_form) at the Model's MoeShape, with the MXFP4 CPU check;
-// DeviceError "host_form…" when it fails.
-std::unique_ptr<host::HostForm> open_host_form(const ModelDir&, host::FormKind, const moe::MoeShape&);
+// Step host_form: GgufHostForm (host::make_host_form) at the Model's MoeShape, validating all per-layer quant types
+// and CPU ISA features; DeviceError "host_form: …" when it fails.
+std::unique_ptr<host::HostForm> open_host_form(const GgufSet&, const moe::MoeShape&);
+
+// Step usage profile: resolves default <dir-of-model>/usage-profile.shipped when opts.shipped is empty, emitting a
+// usage_profile diag and falling back to uniform heat when absent; an explicit missing path throws DeviceError.
+std::unique_ptr<placement::UsageProfile> open_usage_profile(
+    placement::ProfileOptions opts,
+    const GgufSet& main,
+    const moe::MoeShape& shape,
+    const std::function<void(const nlohmann::json&)>& on_diag = {});
 
 inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.1.1
 
@@ -116,9 +123,8 @@ nlohmann::json reader_diag(
     bool round_robin,
     std::span<const std::filesystem::path> cache_dirs = {});
 
-// What the KV depends on (006-CACHE/ENGINE-SAVE spec § Namespace): `name:checksum` of each manifest file whose role
-// is in roles (the Model's kv_files(host_form)), in manifest order, then `host.form=<host_form>`, joined by '\n'.
-// Pure.
-std::string kv_identity(const nlohmann::json& manifest, std::span<const std::string> roles, std::string_view host_form);
+// What the KV depends on (006-CACHE/ENGINE-SAVE spec § Namespace): sorted `shard:<filename>:<size>:<header_xxh3_128>`
+// lines over all shards of the GgufSet, plus `device_form=<bfp4_b|bfp8_b>`, joined by '\n'.
+std::string kv_identity(const GgufSet& main, moe::DeviceMode mode);
 
 }  // namespace ttiom::engine

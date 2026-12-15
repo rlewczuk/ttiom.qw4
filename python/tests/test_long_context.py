@@ -48,7 +48,7 @@ def _run_fill(
     fake: bool,
     timeout_s: int,
     out_dir: Path | None = None,
-    model_dir: Path | None = None,
+    model: Path | None = None,
 ) -> tuple[dict, dict, list[dict]]:
     if not ENGINE.is_file():
         pytest.skip("build/ttiom not built (cmake --build build)")
@@ -81,10 +81,10 @@ def _run_fill(
     if fake:
         argv.append("--fake")
     else:
-        assert model_dir is not None
+        assert model is not None
         argv += [
-            "--model-dir",
-            str(model_dir),
+            "--model",
+            str(model),
             "--set",
             "qwen4.kv_format=bfp8_b",
             "--cap-gib",
@@ -134,7 +134,7 @@ def test_fill_glue_fake(tmp_path):
 
 
 @pytest.mark.model
-@pytest.mark.needs("TTIOM_QWEN4_MODEL_DIR", "TTIOM_DATA_DIR")
+@pytest.mark.needs("TTIOM_MODEL", "TTIOM_DATA_DIR")
 @pytest.mark.parametrize(("context_length", "timeout_s"), FILL_CASES)
 def test_fill(tmp_path, context_length, timeout_s):
     """Fill run F1-F4 at context_length C (MXFP4, BFP8_b KV, 1 Session).
@@ -147,7 +147,7 @@ def test_fill(tmp_path, context_length, timeout_s):
       - F3 (524,288):  17m19s (1,039 s incl. ~9m lock wait; 497 s engine), 11.3 MiB written (report 176 KiB)
       - F4 (1,048,576): 22m45s (1,365 s; 1,237 s engine), 18.7 MiB written (report 265 KiB)
     """
-    model_dir = Path(os.environ["TTIOM_QWEN4_MODEL_DIR"])
+    model = Path(os.environ["TTIOM_MODEL"])
     data_dir = Path(os.environ["TTIOM_DATA_DIR"])
     sources = [
         data_dir / "teacher-qwen4" / "long" / "long.ids.json",
@@ -161,5 +161,5 @@ def test_fill(tmp_path, context_length, timeout_s):
         fake=False,
         timeout_s=timeout_s,
         out_dir=out_dir,
-        model_dir=model_dir,
+        model=model,
     )

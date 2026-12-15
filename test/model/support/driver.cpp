@@ -196,7 +196,7 @@ Fixture::Fixture(const FixtureOptions& o) {
         std::make_unique<q::Recipe>(*dir_, config_, precision, q::RecipeOptions{.layers = o.layers, .top = o.top});
     const ttiom::dense::Context ctx{
         .device = device(),
-        .model_dir = *dir_,
+        .model_dir = dir_.get(),
         .decode_rows = kDecodeR,
         .chunk_tokens = kChunkR,
         .upload = {},

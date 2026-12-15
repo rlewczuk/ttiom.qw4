@@ -2,8 +2,8 @@
 
 // ttiom-fake-engine: the script format reference.
 //
-// Command line: ttiom-fake-engine [--fake-backend] [--model-dir DIR] [--config FILE] [--set KEY=VALUE]...
-// The syntax is ttiom's; --fake-backend and --model-dir are accepted and ignored. Every key is accepted and listed in
+// Command line: ttiom-fake-engine [--fake-backend] [--model FILE] [--config FILE] [--set KEY=VALUE]...
+// The syntax is ttiom's; --fake-backend and --model are accepted and ignored. Every key is accepted and listed in
 // the config event; these have an effect:
 //   sessions (1), context_length (131072)   the ready values, admission and the length checks
 //   step_timeout_ms (120000)                the watchdog of a hung step (exit 5); any value >= 1

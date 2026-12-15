@@ -16,6 +16,7 @@
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engram/policy.hpp"
 #include "ttiom/loader/gguf.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/tokenizer.hpp"
 
@@ -55,7 +56,6 @@ HardwareRow row(int cores, std::uint64_t gib, std::string name) {
         .cores = cores,
         .cap_mib = gib * 1024,
         .name = std::move(name),
-        .form = "mxfp4",
         .forms = {{.form = "mxfp4", .values = values}, {.form = "bfp8_b", .values = values}}};
 }
 
@@ -136,6 +136,8 @@ engine::LedgerModel ledger() {
 
 std::unique_ptr<engine::Codec> open_codec(const ModelDir& dir) { return codec_of(dir.device_pack().metadata()); }
 
+std::unique_ptr<engine::Codec> open_codec(const GgufSet& set) { return codec_of(set.metadata()); }
+
 std::vector<std::int32_t> end_ids(const engine::Codec& codec) {
     std::vector<std::int32_t> ids;
     for (const std::string_view text : {im_end, end_of_text}) {
@@ -157,6 +159,10 @@ std::unique_ptr<Recipe> open_recipe(const ModelDir& dir, const dense::Config& co
     return std::make_unique<Recipe>(dir, config, fp32(config));
 }
 
+std::unique_ptr<Recipe> open_recipe(const GgufSet& set, const dense::Config& config) {
+    return std::make_unique<Recipe>(set, config, fp32(config));
+}
+
 std::unique_ptr<engram::HashPolicy> engram_policy(const ModelDir& dir) {
     const Qwen4Args args = Qwen4Args::read(dir.device_pack());
     const ttiom::engram::HashConfig cfg{
@@ -168,6 +174,10 @@ std::unique_ptr<engram::HashPolicy> engram_policy(const ModelDir& dir) {
         .ple_embed_dim = args.ple_embed_dim,
         .ple_conv_kernel_size = args.ple_conv_kernel_size};
     return std::make_unique<ttiom::engram::HashPolicy>(ttiom::engram::HashConstants::from(dir.engram()), cfg);
+}
+
+std::unique_ptr<engram::HashPolicy> engram_policy(const GgufSet& set) {
+    return std::make_unique<ttiom::engram::HashPolicy>(ttiom::engram::HashPolicy::open(set));
 }
 
 void check_engram_policy(const engram::HashPolicy* policy) {

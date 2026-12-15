@@ -35,8 +35,8 @@ struct TieredConfig {
 };
 
 struct ProfileConfig {              // placement.profile.*
-    std::filesystem::path shipped;  // empty: the Model Directory manifest's (ENGINE resolves it)
-    std::filesystem::path learned;  // empty: <model-dir>/usage-profile.learned (learned_profile_path)
+    std::filesystem::path shipped;  // empty: <dir-of-model>/usage-profile.shipped if present, else uniform heat
+    std::filesystem::path learned;  // empty: ~/.cache/ttiom/<model-stem>.usage-profile.learned (learned_profile_path)
     bool read_only = false;
     bool shipped_only = false;
     bool operator==(const ProfileConfig&) const = default;
@@ -59,7 +59,7 @@ Config parse_config(const nlohmann::json& placement);
 // The same shape parse_config reads; parse_config(to_json(c)) == c.
 nlohmann::json to_json(const Config&);
 
-// placement.profile.learned, or <model_dir>/usage-profile.learned when it is empty.
-std::filesystem::path learned_profile_path(const Config&, const std::filesystem::path& model_dir);
+// placement.profile.learned (with ~/ expanded), or ~/.cache/ttiom/<model-stem>.usage-profile.learned when empty.
+std::filesystem::path learned_profile_path(const Config&, const std::filesystem::path& model_path);
 
 }  // namespace ttiom::placement

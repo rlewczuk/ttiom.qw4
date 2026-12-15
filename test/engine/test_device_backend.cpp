@@ -23,9 +23,8 @@
 #include "ttiom/engine/hardware_defaults.hpp"
 #include "engine/memory_ledger.hpp"
 #include "engine/prompt_cache.hpp"
-#include "loader_test.hpp"
-#include "host/bfp8_form.hpp"
 #include "moe/adapters.hpp"
+#include "support/mini_gguf.hpp"
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/engine/config.hpp"
 #include "model/model.hpp"
@@ -33,7 +32,7 @@
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
-#include "ttiom/loader/model_dir.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/moe/device_form.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
@@ -43,8 +42,7 @@
 #include "ttiom/reader/replicas.hpp"
 
 using ttiom::ExpertCacheConfig;
-using ttiom::ModelDir;
-using ttiom::ModelFiles;
+using ttiom::GgufSet;
 using ttiom::engine::Config;
 using ttiom::engine::ConfigOptions;
 using ttiom::engine::CpuTopology;
@@ -53,8 +51,6 @@ using ttiom::engine::DeviceParams;
 using ttiom::engine::make_cold_pool;
 using ttiom::engine::slot_floor_failure;
 using ttiom::engine::sweeps_run;
-using ttiom::test::loader::fixture;
-using ttiom::test::loader::record;
 
 namespace {
 
@@ -71,8 +67,8 @@ Config with_sets(std::initializer_list<const char*> sets) {
     static const std::vector<ttiom::engine::HardwareRow> no_rows;
     ConfigOptions o;
     o.topology = smt16();
-    o.model_dir_env = "/env/model";
-    o.check_manifest = false;  // model_dir is a placeholder: no manifest to read
+    o.model_env = "/env/model.gguf";
+    o.check_gguf = false;  // model is a placeholder: no GGUF to read
     o.hardware_rows = &no_rows;
     Config c(o);
     for (const char* s : sets) {
@@ -84,33 +80,8 @@ Config with_sets(std::initializer_list<const char*> sets) {
 
 constexpr std::size_t kMiB = std::size_t{1} << 20;
 
-// The loader fixtures' Model Directories (loader_fixtures), for make_backend: nothing is bound, so no device opens.
-ModelDir open_fixture(const char* name) {
-    const auto& s = record()["modeldir"]["shape"];
-    return ModelDir::open(
-        fixture(name),
-        ttiom::test::loader::qwen4_files(
-            {.layers = s["layers"].get<int>(),
-             .experts = s["experts"].get<int>(),
-             .hidden = s["hidden"].get<std::uint32_t>(),
-             .intermediate = s["intermediate"].get<std::uint32_t>()}));
-}
-
-// The converter's mini Qwen Model Directories (record.json's qwen4): "qwen4-model" with both Coded Packs,
-// "qwen4-model-bf16" without the BFP8_b pack.
-ModelDir open_qwen_fixture(const char* name) {
-    const auto& s = record()["qwen4"]["shape"];
-    return ModelDir::open(
-        fixture(name),
-        ttiom::test::loader::qwen4_files(
-            {.layers = s["layers"].get<int>(),
-             .experts = s["experts"].get<int>(),
-             .hidden = s["hidden"].get<std::uint32_t>(),
-             .intermediate = s["intermediate"].get<std::uint32_t>()}));
-}
-
-// The mini Qwen's MoeShape: 4 layers of 4 experts, k 2, dim and inter 64.
-constexpr ttiom::moe::MoeShape kMiniQwen{4, 4, 2, 64, 64, 0.0F};
+// The mini Qwen's MoeShape: 2 layers of 4 experts, k 2, dim and inter 64.
+constexpr ttiom::moe::MoeShape kMiniQwen{2, 4, 2, 64, 64, 0.0F};
 
 // One unpinned worker on the process's first CPU: the Backend only keeps the pool.
 ttiom::host::ThreadPool& fixture_pool() {
@@ -131,9 +102,9 @@ ttiom::host::ThreadPool& fixture_pool() {
 
 TEST_SUITE("device") {
     TEST_CASE("device_params: CONFIG's defaults") {
-        const Config c = with_sets({"model_dir=/nonexistent/m"});
+        const Config c = with_sets({"model=/nonexistent/qwen4.gguf"});
         const DeviceParams p = device_params(c);
-        CHECK(p.model_dir == std::filesystem::path("/nonexistent/m"));
+        CHECK(p.model == std::filesystem::path("/nonexistent/qwen4.gguf"));
         CHECK(p.dense.context_length == 131072);
         CHECK(p.dense.chunk_tokens == 2048);
         CHECK(p.device.device_id == 0);
@@ -144,7 +115,6 @@ TEST_SUITE("device") {
         CHECK(p.pool.cpus == c.get_cpus("host.cpus"));
         CHECK(p.pool.spin_us == 2000);
         CHECK(p.moe.decode_spin_us == 10000);
-        CHECK(p.host_form == ttiom::host::FormKind::mxfp4);
         CHECK(p.pool.test_jitter_us == 0);
         CHECK(p.engram.decode_readers == 4);
         CHECK(p.engram.batch_readers == 16);
@@ -156,7 +126,6 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.cache.budget_mib.has_value());
         CHECK(p.cache.reserve_mib == 600);
         CHECK(p.cache.part_bytes == 4 * kMiB);
-        CHECK_FALSE(p.cache.verify_checksums);
         CHECK(p.cache.write_bytes == 256 * 1024);
         CHECK(p.cache.cpus == c.get_cpus("reader.cpus"));
         CHECK_FALSE(p.cache.warn);
@@ -167,10 +136,11 @@ TEST_SUITE("device") {
         CHECK(p.reader.replica_dirs.empty());
         CHECK_FALSE(p.reader.round_robin);
         CHECK(p.reader.cards == std::vector<int>{0});
+        CHECK(p.reader.calibration_file.filename() == "reader-calibration.json");
         CHECK_FALSE(p.reader.warn);
         CHECK(p.placement.policy == "tiered");
-        CHECK(p.placement.profile.shipped.empty());  // step usage profile resolves it from the manifest
-        CHECK(p.placement.profile.learned == std::filesystem::path("/nonexistent/m/usage-profile.learned"));
+        CHECK(p.placement.profile.shipped.empty());
+        CHECK(p.placement.profile.learned.filename() == "qwen4.usage-profile.learned");
         CHECK(p.placement.trace.empty());
         CHECK(p.profile.shipped == p.placement.profile.shipped);
         CHECK(p.profile.learned == p.placement.profile.learned);
@@ -190,7 +160,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("device_params: every key set") {
         const Config c = with_sets({
-            "model_dir=/m",
+            "model=/m.gguf",
             "context_length=4096",
             "prefill.chunk_tokens=512",
             "reproducible=true",
@@ -209,8 +179,8 @@ TEST_SUITE("device") {
             "moe.host_fill=false",
             "cache.budget_mib=0",
             "cache.reserve_mib=100",
-            "cache.verify_checksums=true",
             "cache.write_kib=128",
+            "reader.calibration_file=/tmp/cal.json",
             "reader.cpus=9",
             "reader.depth=nvme0n1=3,nvme2n1=8",
             "reader.part_kib=68",
@@ -224,17 +194,16 @@ TEST_SUITE("device") {
             "placement.profile.read_only=true",
             "placement.trace=/tmp/t",
             "log.level=debug",
-            "host.form=mxfp4",
             "perf.breakdown=false",
             "perf.sync_segments=true",
         });
         const DeviceParams p = device_params(c);
-        CHECK(p.host_form == ttiom::host::FormKind::mxfp4);
-        CHECK(p.model_dir == std::filesystem::path("/m"));
+        CHECK(p.model == std::filesystem::path("/m.gguf"));
         CHECK(p.dense.context_length == 4096);
         CHECK(p.dense.chunk_tokens == 512);
         CHECK(p.device.device_id == 1);
         CHECK(p.reader.cards == std::vector<int>{1});
+        CHECK(p.reader.calibration_file == std::filesystem::path("/tmp/cal.json"));
         CHECK(p.device.trace_region_bytes == 176 * kMiB);
         CHECK(p.device.command_queues == 2);
         CHECK(p.device.metal_thread_cpus == std::vector<int>{20, 21, 22, 23});
@@ -251,7 +220,6 @@ TEST_SUITE("device") {
         CHECK(p.cache.budget_mib == std::optional<std::uint64_t>(0));
         CHECK(p.cache.reserve_mib == 100);
         CHECK(p.cache.part_bytes == 69632);
-        CHECK(p.cache.verify_checksums);
         CHECK(p.cache.write_bytes == 131072);
         CHECK(p.cache.cpus == std::vector<int>{9});
         CHECK(p.reader.cpus == std::vector<int>{9});
@@ -278,22 +246,22 @@ TEST_SUITE("device") {
     }
 
     TEST_CASE("device_params: a budget in MiB and a shipped profile path") {
-        const Config c = with_sets({"model_dir=/m", "cache.budget_mib=5000", "placement.profile.shipped=/s/p"});
+        const Config c = with_sets({"model=/m.gguf", "cache.budget_mib=5000", "placement.profile.shipped=/s/p"});
         const DeviceParams p = device_params(c);
         CHECK(p.cache.budget_mib == std::optional<std::uint64_t>(5000));
         CHECK(p.profile.shipped == std::filesystem::path("/s/p"));
         CHECK(p.placement.profile.shipped == std::filesystem::path("/s/p"));
-        CHECK(!device_params(with_sets({"model_dir=/m", "cache.budget_mib=5000", "cache.budget_mib=auto"}))
+        CHECK(!device_params(with_sets({"model=/m.gguf", "cache.budget_mib=5000", "cache.budget_mib=auto"}))
                    .cache.budget_mib.has_value());
     }
 
     TEST_CASE("device_params: sessions and the per-session context_length") {
-        const DeviceParams p = device_params(with_sets({"model_dir=/m", "sessions=4", "context_length=16384"}));
+        const DeviceParams p = device_params(with_sets({"model=/m.gguf", "sessions=4", "context_length=16384"}));
         CHECK(p.dense.sessions == 4);
         CHECK(p.dense.context_length == 16384);
-        CHECK(device_params(with_sets({"model_dir=/m"})).dense.sessions == 1);
+        CHECK(device_params(with_sets({"model=/m.gguf"})).dense.sessions == 1);
         CHECK(p.sessions == 4);
-        CHECK(device_params(with_sets({"model_dir=/m"})).sessions == 1);
+        CHECK(device_params(with_sets({"model=/m.gguf"})).sessions == 1);
     }
 
     TEST_CASE("device_params: the KV sets are sessions + prompt_cache.device.sessions while the cache is on") {
@@ -301,19 +269,19 @@ TEST_SUITE("device") {
             CHECK(p.sessions == running);
             CHECK(p.dense.sessions == kv);
         };
-        check(device_params(with_sets({"model_dir=/m"})), 1, 1);
-        check(device_params(with_sets({"model_dir=/m", "prompt_cache.device.sessions=2"})), 1, 3);
-        check(device_params(with_sets({"model_dir=/m", "sessions=4", "prompt_cache.device.sessions=2"})), 4, 6);
+        check(device_params(with_sets({"model=/m.gguf"})), 1, 1);
+        check(device_params(with_sets({"model=/m.gguf", "prompt_cache.device.sessions=2"})), 1, 3);
+        check(device_params(with_sets({"model=/m.gguf", "sessions=4", "prompt_cache.device.sessions=2"})), 4, 6);
         // The cache off: Reproducible Mode without prompt_cache.reproducible, or no host Tier.
-        check(device_params(with_sets({"model_dir=/m", "prompt_cache.device.sessions=2", "reproducible=true"})), 1, 1);
+        check(device_params(with_sets({"model=/m.gguf", "prompt_cache.device.sessions=2", "reproducible=true"})), 1, 1);
         check(
-            device_params(
-                with_sets({"model_dir=/m", "sessions=2", "prompt_cache.device.sessions=2", "prompt_cache.host.mib=0"})),
+            device_params(with_sets(
+                {"model=/m.gguf", "sessions=2", "prompt_cache.device.sessions=2", "prompt_cache.host.mib=0"})),
             2,
             2);
         check(
             device_params(with_sets(
-                {"model_dir=/m",
+                {"model=/m.gguf",
                  "prompt_cache.device.sessions=2",
                  "reproducible=true",
                  "prompt_cache.reproducible=true"})),
@@ -325,14 +293,17 @@ TEST_SUITE("device") {
         const auto run = [](std::initializer_list<const char*> sets) {
             return sweeps_run(device_params(with_sets(sets)));
         };
-        CHECK(run({"model_dir=/m"}));
-        CHECK(run({"model_dir=/m", "sessions=2"}));
-        CHECK(run({"model_dir=/m", "reproducible=true"}));
+        CHECK(run({"model=/m.gguf"}));
+        CHECK(run({"model=/m.gguf", "sessions=2"}));
+        CHECK(run({"model=/m.gguf", "reproducible=true"}));
         CHECK(run(
-            {"model_dir=/m", "reproducible=true", "prompt_cache.reproducible=true", "prompt_cache.device.sessions=1"}));
-        CHECK_FALSE(run({"model_dir=/m", "reproducible=true", "sessions=2"}));
+            {"model=/m.gguf",
+             "reproducible=true",
+             "prompt_cache.reproducible=true",
+             "prompt_cache.device.sessions=1"}));
+        CHECK_FALSE(run({"model=/m.gguf", "reproducible=true", "sessions=2"}));
         CHECK_FALSE(run(
-            {"model_dir=/m",
+            {"model=/m.gguf",
              "reproducible=true",
              "prompt_cache.reproducible=true",
              "sessions=2",
@@ -418,28 +389,32 @@ TEST_SUITE("device") {
     }
 
     TEST_CASE("ledger_inputs: the Promotion staging is CACHE's ExpertCache::staging_bytes") {
-        const ModelDir dir = open_qwen_fixture("qwen4-model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
-        const ttiom::reader::Reader reader(dir, {});
+        const ttiom::test::TempDir tmp;
+        const GgufSet gguf(ttiom::test::engine::write_mini_gguf(tmp.path("mini.gguf")));
+        const auto form = ttiom::engine::open_host_form(gguf, kMiniQwen);
+        const auto reps = ttiom::reader::Replicas::open(gguf, {});
+        const ttiom::reader::Reader reader(reps.files(), {});
         for (const char* part : {"reader.part_kib=4096", "reader.part_kib=68", "reader.part_kib=204"}) {
             CAPTURE(part);
-            const DeviceParams p = device_params(with_sets({"model_dir=/m", part}));
+            const DeviceParams p = device_params(with_sets({"model=/m.gguf", part}));
             CHECK(
-                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader)
+                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, gguf, *form, reader)
                     .promotion_staging_bytes == ttiom::ExpertCache::staging_bytes(p.cache));
         }
     }
 
-    TEST_CASE("ledger_inputs: the Host Form's slot bytes and scratch, floor = the Coded Pack's lanes + host.cpus") {
-        const ModelDir dir = open_qwen_fixture("qwen4-model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
-        const ttiom::reader::Reader reader(dir, {});
+    TEST_CASE("ledger_inputs: the Host Form's slot bytes and scratch, floor = Pack::coded lanes + host.cpus") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet gguf(ttiom::test::engine::write_mini_gguf(tmp.path("mini.gguf")));
+        const auto form = ttiom::engine::open_host_form(gguf, kMiniQwen);
+        const auto reps = ttiom::reader::Replicas::open(gguf, {});
+        const ttiom::reader::Reader reader(reps.files(), {});
         for (const char* cpus : {"host.cpus=4-6", "host.cpus=4-11"}) {
             CAPTURE(cpus);
-            const DeviceParams p = device_params(with_sets({"model_dir=/m", cpus, "prefill.chunk_tokens=512"}));
+            const DeviceParams p = device_params(with_sets({"model=/m.gguf", cpus, "prefill.chunk_tokens=512"}));
             const ttiom::engine::LedgerInputs in =
-                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader);
-            const int layers = dir.coded_pack().layers(), experts = dir.coded_pack().experts();
+                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, gguf, *form, reader);
+            const int layers = gguf.layers(), experts = gguf.experts();
             REQUIRE(in.slot_bytes.size() == static_cast<std::size_t>(layers) * static_cast<std::size_t>(experts));
             for (int l = 0; l < layers; ++l) {
                 for (int e = 0; e < experts; ++e) {
@@ -449,47 +424,47 @@ TEST_SUITE("device") {
             CHECK(in.host_form_scratch == form->scratch_bytes(512));
             CHECK(reader.lanes(ttiom::reader::Pack::coded) > 0);
             CHECK(in.reserve_floor == reader.lanes(ttiom::reader::Pack::coded) + p.pool.cpus.size());
-            CHECK(in.copies_feed_promotions);  // MXFP4 slots hold the Coded Form
+            CHECK(in.copies_feed_promotions);  // raw GGUF slots always feed Promotions
         }
         // An explicit prefill.stream_slots above lanes + workers raises the floor; one below leaves it.
         for (const auto& [slots, raised] :
              {std::pair{"prefill.stream_slots=40", true}, {"prefill.stream_slots=2", false}}) {
             CAPTURE(slots);
-            const DeviceParams p = device_params(with_sets({"model_dir=/m", "host.cpus=4-6", slots}));
+            const DeviceParams p = device_params(with_sets({"model=/m.gguf", "host.cpus=4-6", slots}));
             const ttiom::engine::LedgerInputs in =
-                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader);
+                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, gguf, *form, reader);
             CHECK(in.reserve_floor == (raised ? 40u : reader.lanes(ttiom::reader::Pack::coded) + 3u));
         }
     }
 
     TEST_CASE("ledger_inputs: S is the KV sets, sessions + prompt_cache.device.sessions") {
-        const ModelDir dir = open_qwen_fixture("qwen4-model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
-        const ttiom::reader::Reader reader(dir, {});
+        const ttiom::test::TempDir tmp;
+        const GgufSet gguf(ttiom::test::engine::write_mini_gguf(tmp.path("mini.gguf")));
+        const auto form = ttiom::engine::open_host_form(gguf, kMiniQwen);
+        const auto reps = ttiom::reader::Replicas::open(gguf, {});
+        const ttiom::reader::Reader reader(reps.files(), {});
         const auto S = [&](std::initializer_list<const char*> sets) {
             return ttiom::engine::ledger_inputs(
-                       device_params(with_sets(sets)), 0, ttiom::engine::CapSource::set, dir, *form, reader)
+                       device_params(with_sets(sets)), 0, ttiom::engine::CapSource::set, gguf, *form, reader)
                 .sessions;
         };
-        CHECK(S({"model_dir=/m"}) == 1);
-        CHECK(S({"model_dir=/m", "prompt_cache.device.sessions=2"}) == 3);
-        CHECK(S({"model_dir=/m", "prompt_cache.device.sessions=2", "reproducible=true"}) == 1);
+        CHECK(S({"model=/m.gguf"}) == 1);
+        CHECK(S({"model=/m.gguf", "prompt_cache.device.sessions=2"}) == 3);
+        CHECK(S({"model=/m.gguf", "prompt_cache.device.sessions=2", "reproducible=true"}) == 1);
     }
 
-    TEST_CASE("ledger_inputs: the per-row sweep scratch by host.form, MXFP4 and BFP8_b 0 (in scratch_bytes)") {
-        const ModelDir dir = open_qwen_fixture("qwen4-model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
-        const ttiom::reader::Reader reader(dir, {});
-        for (const auto& [form_key, row] :
-             {std::pair{"host.form=mxfp4", std::uint64_t{0}}, std::pair{"host.form=bfp8_b", std::uint64_t{0}}}) {
-            CAPTURE(form_key);
-            const DeviceParams p = device_params(with_sets({"model_dir=/m", form_key}));
-            CHECK(
-                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader)
-                    .sweep_row_scratch == row);
-        }
-        CHECK_FALSE(device_params(with_sets({"model_dir=/m"})).sweep_tokens.has_value());
-        CHECK(device_params(with_sets({"model_dir=/m", "prefill.sweep_tokens=8192"})).sweep_tokens == 8192);
+    TEST_CASE("ledger_inputs: sweep_row_scratch comes from HostForm and sweep_tokens parses") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet gguf(ttiom::test::engine::write_mini_gguf(tmp.path("mini.gguf")));
+        const auto form = ttiom::engine::open_host_form(gguf, kMiniQwen);
+        const auto reps = ttiom::reader::Replicas::open(gguf, {});
+        const ttiom::reader::Reader reader(reps.files(), {});
+        const DeviceParams p = device_params(with_sets({"model=/m.gguf"}));
+        CHECK(
+            ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, gguf, *form, reader).sweep_row_scratch ==
+            form->sweep_row_scratch());
+        CHECK_FALSE(device_params(with_sets({"model=/m.gguf"})).sweep_tokens.has_value());
+        CHECK(device_params(with_sets({"model=/m.gguf", "prefill.sweep_tokens=8192"})).sweep_tokens == 8192);
     }
 
     TEST_CASE("resolve_stream_slots: \"auto\" is reader lanes + Cold Expert workers; an explicit value as it is") {
@@ -500,30 +475,26 @@ TEST_SUITE("device") {
         CHECK(resolve_stream_slots(std::nullopt, 9, 14) == 23);
         CHECK(resolve_stream_slots(std::nullopt, 1, 0) == 2);  // never below 2
         CHECK(resolve_stream_slots(5, 9, 14) == 5);
-        // PREFILL-MEASURE findings § E: "auto" covers the largest need, 23 (MXFP4, three Replicas, 8 cores, chunk
-        // 3,328), as 12 lanes + 12 workers.
         CHECK(resolve_stream_slots(std::nullopt, 12, 12) == 24);
         CHECK(resolve_stream_slots(std::nullopt, 12, 12) >= 23);
     }
 
-    // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: a Replica of symlinks on a fake, calibrated disk (disk_of).
     TEST_CASE(
         "reader_diag: the choice and each drive's disk, model, depth, rate_bps, card_links, packs, engram, copies") {
         namespace fs = std::filesystem;
         using nlohmann::json;
-        const ModelDir dir = open_qwen_fixture("qwen4-model");
-        std::string tmpl = (fs::temp_directory_path() / "ttiom-reader-diag-XXXXXX").string();
-        REQUIRE(mkdtemp(tmpl.data()) != nullptr);
-        const fs::path tmp = tmpl;
-        const fs::path rep = tmp / "replica", sysfs = tmp / "sys";
+        const ttiom::test::TempDir tmp;
+        const fs::path model_path = ttiom::test::engine::write_mini_gguf(tmp.path("model/mini.gguf"));
+        const GgufSet gguf(model_path);
+        const fs::path rep = tmp.path("replica"), sysfs = tmp.path("sys");
         fs::create_directories(rep);
-        const fs::path coded = dir.coded_pack().reader(0).path();
-        fs::create_symlink(fs::absolute(coded), rep / "coded-pack.gguf");
+        fs::create_symlink(fs::absolute(model_path), rep / model_path.filename());
         fs::create_directories(sysfs / "block/fake1n1/device");
         std::ofstream(sysfs / "block/fake1n1/device/model") << "FAKE SSD\n";
         std::ofstream(sysfs / "block/fake1n1/device/serial") << "S1\n";
-        ttiom::reader::calibration::write_entry(
-            rep,
+        const fs::path cal = tmp.path("cache/reader-calibration.json");
+        ttiom::reader::calibration::write_calibration_entry(
+            cal,
             {.model = "FAKE SSD",
              .serial = "S1",
              .disk = "fake1n1",
@@ -534,209 +505,127 @@ TEST_SUITE("device") {
              .seconds = 5,
              .time = "2026-11-22T12:00:00Z",
              .ttiom = "ttiom test"});
-        {
-            const std::vector<fs::path> dirs{rep};
-            const auto reps = ttiom::reader::Replicas::open(dir, dir.coded_pack(), dirs, sysfs, [&](const fs::path& p) {
-                return p.parent_path() == rep ? "fake1n1" : "fake0n1";
+        const std::vector<fs::path> dirs{rep};
+        const auto reps = ttiom::reader::Replicas::open(
+            gguf, dirs, sysfs, [&](const fs::path& p) { return p.parent_path() == rep ? "fake1n1" : "fake0n1"; });
+        ttiom::reader::ReaderConfig rcfg;
+        rcfg.calibration_file = cal;
+        const ttiom::reader::Reader r(reps.files(), rcfg);
+        const json d = ttiom::engine::reader_diag(r, reps, false);
+        REQUIRE(d.size() == 1);
+        CHECK(d["reader"]["choice"] == "expected");
+        const json want = json::array(
+            {{{"disk", "fake0n1"},
+              {"model", nullptr},
+              {"depth", 1},  // the Engram drive: 2 - 1
+              {"rate_bps", nullptr},
+              {"card_links", 0},
+              {"packs", {"coded"}},
+              {"engram", true},
+              {"copies", {{{"pack", "coded"}, {"path", model_path.string()}}}},
+              {"cache", json::array()}},
+             {{"disk", "fake1n1"},
+              {"model", "FAKE SSD"},
+              {"depth", 3},
+              {"rate_bps", 2.5e9},
+              {"card_links", 0},
+              {"packs", {"coded"}},
+              {"engram", false},
+              {"copies", {{{"pack", "coded"}, {"path", (rep / model_path.filename()).string()}}}},
+              {"cache", json::array()}}});
+        CHECK(d["reader"]["drives"] == want);
+        CHECK(ttiom::engine::reader_diag(r, reps, true)["reader"]["choice"] == "round_robin");
+    }
+
+    TEST_CASE("open_usage_profile: absent default emits diag and falls back to uniform; explicit missing fails fast") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet gguf(ttiom::test::engine::write_mini_gguf(tmp.path("model/mini.gguf")));
+        nlohmann::json seen;
+        const auto profile = ttiom::engine::open_usage_profile(
+            {.learned = tmp.path("cache/learned"), .read_only = true}, gguf, kMiniQwen, [&](const nlohmann::json& j) {
+                seen = j;
             });
-            const ttiom::reader::Reader r(reps.files(), {});
-            const json d = ttiom::engine::reader_diag(r, reps, false);
-            REQUIRE(d.size() == 1);
-            CHECK(d["reader"]["choice"] == "expected");
-            const json want = json::array(
-                {{{"disk", "fake0n1"},
-                  {"model", nullptr},
-                  {"depth", 1},  // the Engram drive: 2 - 1
-                  {"rate_bps", nullptr},
-                  {"card_links", 0},
-                  {"packs", {"coded"}},
-                  {"engram", true},
-                  {"copies", {{{"pack", "coded"}, {"path", coded.string()}}}},
-                  {"cache", json::array()}},
-                 {{"disk", "fake1n1"},
-                  {"model", "FAKE SSD"},
-                  {"depth", 3},
-                  {"rate_bps", 2.5e9},
-                  {"card_links", 0},
-                  {"packs", {"coded"}},
-                  {"engram", false},
-                  {"copies", {{{"pack", "coded"}, {"path", (rep / "coded-pack.gguf").string()}}}},
-                  {"cache", json::array()}}});
-            CHECK(d["reader"]["drives"] == want);
-            CHECK(ttiom::engine::reader_diag(r, reps, true)["reader"]["choice"] == "round_robin");
+        REQUIRE(profile != nullptr);
+        CHECK(profile->k() == static_cast<std::uint32_t>(kMiniQwen.k));
+        CHECK(seen.at("usage_profile").at("shipped") == "uniform");
+        CHECK(seen.at("usage_profile").at("missing") == tmp.path("model/usage-profile.shipped"));
 
-            // SSD-READS: a cache dir on a pack drive is listed there; one on a disk with no pack gets its own drive.
-            const fs::path own = tmp / "pc-own", shared = tmp / "pc-shared";
-            fs::create_directories(own);
-            fs::create_directories(shared);
-            ttiom::reader::ReaderFiles files = reps.files();
-            files.disk_of = [&](const fs::path& p) {
-                return p == own ? "fake2n1" : p.parent_path() == rep ? "fake1n1" : "fake0n1";
-            };
-            ttiom::reader::ReaderConfig cfg;
-            cfg.cache_dirs = {own, shared};
-            const ttiom::reader::Reader rc(files, cfg);
-            json with = want;
-            with[0]["cache"] = {shared.string()};
-            with.push_back(
-                {{"disk", "fake2n1"},
-                 {"model", nullptr},
-                 {"depth", 2},
-                 {"rate_bps", nullptr},
-                 {"card_links", 0},
-                 {"packs", json::array()},
-                 {"engram", false},
-                 {"copies", json::array()},
-                 {"cache", {own.string()}}});
-            CHECK(ttiom::engine::reader_diag(rc, reps, false, cfg.cache_dirs)["reader"]["drives"] == with);
-        }
-        fs::remove_all(tmp);
-    }
-
-    TEST_CASE("kv_identity: the KV's files' checksums in manifest order, then host.form; ns from it and the salt") {
-        const ModelDir dir = open_fixture("model");
-        const auto line_of = [&](const char* role) {
-            for (const auto& f : dir.manifest()["files"]) {
-                if (f["role"] == role) {
-                    return f["name"].get<std::string>() + ":" + f["checksum"].get<std::string>();
-                }
-            }
-            FAIL("no ", role, " in the fixture's manifest");
-            return std::string();
-        };
-        const auto identity = [&](const std::string& form) {
-            const std::vector<std::string> files =
-                form == "bfp8_b" ? std::vector<std::string>{"device-pack", "coded-pack-bfp8", "engram"}
-                                 : std::vector<std::string>{"device-pack", "coded-pack", "engram"};
-            return ttiom::engine::kv_identity(dir.manifest(), files, form);
-        };
-        const std::string mx = identity("mxfp4");
-        CHECK(
-            mx ==
-            line_of("device-pack") + "\n" + line_of("engram") + "\n" + line_of("coded-pack") + "\nhost.form=mxfp4");
-        const auto ns = [&](const char* set, const char* salt) {
-            const DeviceParams p = device_params(with_sets({"model_dir=/m", set}));
-            return ttiom::engine::detail::prompt_cache_ns(
-                identity(p.host_form == ttiom::host::FormKind::bfp8_b ? "bfp8_b" : "mxfp4"), salt, 2);
-        };
-        const auto base = ns("sessions=1", "");
-        CHECK(base.hex().size() == 32);
-        CHECK(ns("sessions=4", "") == base);
-        CHECK(ns("context_length=4096", "") == base);
-        CHECK(ns("prefill.chunk_tokens=1024", "") == base);
-        CHECK(ns("sessions=1", "x") != base);
-        CHECK(ns("host.form=bfp8_b", "") != base);
-        CHECK(ttiom::engine::detail::prompt_cache_ns(mx, "", 3) != base);  // kv_format
-    }
-
-    TEST_CASE("kv_identity: Qwen's at mxfp4 and at bfp8_b differ, each naming its Coded Pack; device_params' form") {
-        const ModelDir dir = open_qwen_fixture("qwen4-model");
-        const auto identity = [&](const std::string& form) {
-            return ttiom::engine::kv_identity(dir.manifest(), ttiom::models::qwen4::kv_files(form), form);
-        };
-        const std::string mx = identity("mxfp4"), b8 = identity("bfp8_b");
-        CAPTURE(mx);
-        CAPTURE(b8);
-        CHECK(mx != b8);
-        CHECK(mx.find("coded-pack.gguf:") != std::string::npos);
-        CHECK(mx.find("coded-pack-bfp8.gguf:") == std::string::npos);
-        CHECK(b8.find("coded-pack-bfp8.gguf:") != std::string::npos);
-        CHECK(b8.ends_with("host.form=bfp8_b"));
-        static const std::vector<ttiom::engine::HardwareRow> no_rows;
-        ConfigOptions o;
-        o.topology = smt16();
-        o.model_dir_env = "/env/model";
-        o.check_manifest = false;
-        o.hardware_rows = &no_rows;
-        Config c(o);
-        c.apply_set("host.form=bfp8_b");
-        c.finish();
-        CHECK(device_params(c).host_form == ttiom::host::FormKind::bfp8_b);
-    }
-
-    TEST_CASE("make_host_form bfp8_b: the BFP8_b pack's regions, one 24,576-B slot size, coded slots, its scratch") {
-        const ModelDir dir = open_qwen_fixture("qwen4-model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::bfp8_b, kMiniQwen);
-        CHECK(form->kind() == ttiom::host::FormKind::bfp8_b);
-        CHECK(form->slots_hold_coded_form());
-        const ttiom::CodedPack& pack = dir.coded_pack_bfp8();
-        for (int l = 0; l < pack.layers(); ++l) {
-            for (int e = 0; e < pack.experts(); ++e) {
-                const ttiom::FileRange r = form->locate(l, e);
-                CHECK(r.file == static_cast<std::uint32_t>(ttiom::reader::Pack::coded));
-                CHECK(r.offset == pack.expert(l, e).bytes.offset);
-                CHECK(r.size == pack.expert(l, e).bytes.size);
-                CHECK(r.size == 2 * 8192 + 4352);  // gate and up at the 4 KiB stride, then down's pages
-                CHECK(form->slot_bytes(l, e) == 24576);
-            }
-        }
-        CHECK(form->scratch_bytes(32) == ttiom::host::detail::bfp8_scratch_bytes(kMiniQwen, 32));
-        CHECK(form->make_kernel(fixture_pool(), 32) != nullptr);
-        // A MoeShape of other dims than the pack's matrices.
-        ttiom::moe::MoeShape wide = kMiniQwen;
-        wide.inter = 128;
-        const auto other = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::bfp8_b, wide);
         CHECK_THROWS_WITH_AS(
-            (void)other->make_kernel(fixture_pool(), 32),
-            doctest::Contains("layer 0 expert 0's gate is [64, 64]"),
-            std::invalid_argument);
-    }
-
-    TEST_CASE("make_host_form bfp8_b: a Model Directory without coded-pack-bfp8.gguf names the converter step") {
-        const ModelDir dir = open_qwen_fixture("qwen4-model-bf16");
-        CHECK_THROWS_WITH_AS(
-            (void)ttiom::engine::open_host_form(dir, ttiom::host::FormKind::bfp8_b, kMiniQwen),
-            doctest::Contains("ttiom-convert coded-pack-bfp8"),
+            (void)ttiom::engine::open_usage_profile(
+                {.shipped = tmp.path("does-not-exist.shipped"), .read_only = true}, gguf, kMiniQwen),
+            doctest::Contains("usage profile:"),
             ttiom::engine::DeviceError);
     }
 
-    TEST_CASE("make_device_form: the pack and Hot kernel of each host.form on the mini Qwen") {
-        using ttiom::host::FormKind;
-        const ModelDir qwen = open_qwen_fixture("qwen4-model");
-        const ttiom::moe::DeviceForm mx = ttiom::moe::make_device_form(FormKind::mxfp4, qwen);
-        CHECK(mx.pack == &qwen.coded_pack());
-        CHECK(mx.hot == &ttiom::ops::mxfp4_matmul);
-        const ttiom::moe::DeviceForm f = ttiom::moe::make_device_form(FormKind::bfp8_b, qwen);
-        CHECK(f.pack == &qwen.coded_pack_bfp8());
-        CHECK(f.hot == &ttiom::ops::bfp8_slot_matmul);
-        CHECK_THROWS_WITH(
-            (void)ttiom::moe::make_device_form(FormKind::bfp8_b, open_qwen_fixture("qwen4-model-bf16")),
-            doctest::Contains("ttiom-convert coded-pack-bfp8"));
-    }
-
-    TEST_CASE("Replicas::open at bfp8_b: Pack::coded is coded-pack-bfp8.gguf, in the directory and in a Replica") {
-        namespace fs = std::filesystem;
-        const ModelDir dir = open_qwen_fixture("qwen4-model");
-        const ttiom::CodedPack& bfp8 = dir.coded_pack_bfp8();
+    TEST_CASE(
+        "kv_identity: sorted shard identities + device_form; distinct ns on shard, form, format, or salt change") {
         const ttiom::test::TempDir tmp;
-        const fs::path with = tmp.path("with"), without = tmp.path("without"), sys = tmp.path("sys");
-        fs::create_directories(with);
-        fs::create_directories(without);
-        fs::create_symlink(fs::absolute(bfp8.reader(0).path()), with / "coded-pack-bfp8.gguf");
-        fs::create_symlink(fs::absolute(dir.coded_pack().reader(0).path()), without / "coded-pack.gguf");
-        const auto disk_of = [&](const fs::path& p) { return p.parent_path() == with ? "fake1n1" : "fake0n1"; };
-        {
-            const std::vector<fs::path> dirs{with};
-            const auto reps = ttiom::reader::Replicas::open(dir, bfp8, dirs, sys, disk_of);
-            const auto copies = reps.copies(ttiom::reader::Pack::coded);
-            REQUIRE(copies.size() == 2);
-            CHECK(copies[0].path == bfp8.reader(0).path());
-            CHECK(copies[1].path == with / "coded-pack-bfp8.gguf");
-        }
-        const std::vector<fs::path> dirs{without};
-        CHECK_THROWS_WITH(
-            (void)ttiom::reader::Replicas::open(dir, bfp8, dirs, sys, disk_of),
-            ("replica " + without.string() + ": holds no pack the manifest lists (coded-pack-bfp8.gguf)").c_str());
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+        const auto shard_paths = ttiom::test::engine::write_mini_sharded_gguf(tmp.path("shards"), "m");
+        const GgufSet sharded(shard_paths[0]);
+
+        const std::string id_bfp4 = ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b);
+        const std::string id_bfp8 = ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp8_b);
+        const std::string id_sharded = ttiom::engine::kv_identity(sharded, ttiom::moe::DeviceMode::bfp4_b);
+
+        CHECK(id_bfp4.starts_with("shard:single.gguf:"));
+        CHECK(id_bfp4.ends_with("\ndevice_form=bfp4_b"));
+        CHECK(id_bfp8.ends_with("\ndevice_form=bfp8_b"));
+        CHECK(id_bfp4 != id_bfp8);
+        CHECK(id_sharded.find("shard:m-00001-of-00002.gguf:") != std::string::npos);
+        CHECK(id_sharded.find("shard:m-00002-of-00002.gguf:") != std::string::npos);
+        CHECK(id_sharded.find("shard:m-00001-of-00002.gguf:") < id_sharded.find("shard:m-00002-of-00002.gguf:"));
+
+        const auto ns_base = ttiom::engine::detail::prompt_cache_ns(id_bfp4, "", 2);
+        CHECK(ns_base.hex().size() == 32);
+        CHECK(ttiom::engine::detail::prompt_cache_ns(id_bfp8, "", 2) != ns_base);
+        CHECK(ttiom::engine::detail::prompt_cache_ns(id_sharded, "", 2) != ns_base);
+        CHECK(ttiom::engine::detail::prompt_cache_ns(id_bfp4, "salt1", 2) != ns_base);
+        CHECK(ttiom::engine::detail::prompt_cache_ns(id_bfp4, "", 3) != ns_base);
     }
 
-    TEST_CASE("make_backend: constructs") {
-        const ModelDir dir = open_qwen_fixture("qwen4-model");
-        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::mxfp4, kMiniQwen);
-        const ttiom::moe::DeviceForm device_form = ttiom::moe::make_device_form(ttiom::host::FormKind::mxfp4, dir);
-        ttiom::reader::Reader reader(dir, {});
+    TEST_CASE(
+        "open_host_form & make_device_form: auto-dispatch MXFP4 vs non-MXFP4/mixed; fail fast on unregistered quant") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet mxfp4(ttiom::test::engine::write_mini_gguf(tmp.path("mxfp4.gguf")));
+        const GgufSet mixed(ttiom::test::engine::write_mini_gguf(
+            tmp.path("mixed.gguf"), {.gate_type = ttiom::gguf::Type::Q8_0, .up_type = ttiom::gguf::Type::BF16}));
+        const GgufSet bad_quant(
+            ttiom::test::engine::write_mini_gguf(tmp.path("bad_quant.gguf"), {.gate_type = ttiom::gguf::Type::F32}));
+
+        const auto f_mx = ttiom::engine::open_host_form(mxfp4, kMiniQwen);
+        CHECK(f_mx->copies_feed_promotions());
+        CHECK(f_mx->make_kernel(fixture_pool(), 32) != nullptr);
+
+        const auto f_mix = ttiom::engine::open_host_form(mixed, kMiniQwen);
+        CHECK(f_mix->copies_feed_promotions());
+        CHECK(f_mix->make_kernel(fixture_pool(), 32) != nullptr);
+
+        CHECK_THROWS_WITH_AS(
+            (void)ttiom::engine::open_host_form(bad_quant, kMiniQwen),
+            doctest::Contains("host_form:"),
+            ttiom::engine::DeviceError);
+
+        const ttiom::moe::DeviceForm d_mx = ttiom::moe::make_device_form(mxfp4);
+        CHECK(d_mx.mode == ttiom::moe::DeviceMode::bfp4_b);
+        CHECK(d_mx.hot == &ttiom::ops::mxfp4_matmul);
+
+        const ttiom::moe::DeviceForm d_mix = ttiom::moe::make_device_form(mixed);
+        CHECK(d_mix.mode == ttiom::moe::DeviceMode::bfp8_b);
+        CHECK(d_mix.hot == &ttiom::ops::bfp8_slot_matmul);
+    }
+
+    TEST_CASE("make_backend: constructs over GgufSet") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet gguf(ttiom::test::engine::write_mini_gguf(tmp.path("mini.gguf")));
+        const auto form = ttiom::engine::open_host_form(gguf, kMiniQwen);
+        const ttiom::moe::DeviceForm device_form = ttiom::moe::make_device_form(gguf);
+        const auto reps = ttiom::reader::Replicas::open(gguf, {});
+        ttiom::reader::Reader reader(reps.files(), {});
         const ttiom::HostCacheConfig host_config;
         CHECK(
             ttiom::moe::make_backend(
-                kMiniQwen, *form, device_form, fixture_pool(), ExpertCacheConfig{}, reader, host_config) != nullptr);
+                kMiniQwen, *form, gguf, device_form, fixture_pool(), ExpertCacheConfig{}, reader, host_config) !=
+            nullptr);
     }
 }

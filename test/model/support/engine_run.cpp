@@ -53,7 +53,8 @@ std::filesystem::path qwen4_model_dir_or_skip() {
 
 ttiom::engine::Config qwen4_engine_config(const std::vector<std::string>& sets) {
     ttiom::engine::ConfigOptions o;
-    o.model_dir_env = qwen4_model_dir_or_skip().string();
+    const char* env = std::getenv("TTIOM_MODEL");  // NOLINT(concurrency-mt-unsafe): before any thread
+    o.model_env = env != nullptr ? std::string(env) : std::string();
     ttiom::engine::Config c(o);
     for (const std::string& s : sets) {
         c.apply_set(s);

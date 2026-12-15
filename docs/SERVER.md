@@ -46,7 +46,7 @@ The engine runs on the card under `scripts/device-run` (AGENTS.md § Build and t
 - `engine.command`: the engine under device-run, for up to a week (`--timeout 604800`); `--ram`: the engine locks more than 16 GB of RAM (as `ttiom.client.build_command` does).
 - `engine.reset_command` empty: device-run holds the lock and resets the device itself after a failed job; the server takes no lock.
 - `engine.stop_timeout_s` 360: covers device-run's kill grace (`TTIOM_KILL_GRACE`, 30 s) plus its reset (up to 300 s). The server sends SIGTERM to the wrapper's process group, and SIGKILL only after this timeout (§ Health and supervision); a SIGKILL of device-run would skip its reset.
-- The Model Directory: `TTIOM_MODEL_DIR` (or `TTIOM_QWEN4_MODEL_DIR`), which device-run exports from `.cswd/machine.env`, or an `engine.set` entry `"set": ["model_dir=/v/data1/models/qwen4-35b-a3b/", "memory.cap_mib=131072"]` (the cap keeps the engine within the machine's job slice). The served name, which clients give as `model`, is `qwen4-35b-a3b` (`/v1/models`). Other engine keys go the same way (`"set": ["sessions=2"]`, `docs/engine.md` § Configuration keys).
+- The model GGUF: `TTIOM_MODEL`, which device-run exports from `.cswd/machine.env`, or an `engine.set` entry `"set": ["model=/v/data1/models/qwen4-35b-a3b/qwen4-35b-a3b.gguf", "memory.cap_mib=131072"]` (the cap keeps the engine within the machine's job slice). The served name, which clients give as `model`, is `qwen4-35b-a3b` (`/v1/models`). Other engine keys go the same way (`"set": ["sessions=2"]`, `docs/engine.md` § Configuration keys).
 
 The full start command:
 
@@ -71,7 +71,7 @@ build/ttiom-server --config ttiom-server.json
   "auth": {"keys_file": "/etc/ttiom/keys"},
   "engine": {
     "command": ["ttiom"],
-    "set": ["model_dir=/srv/ttiom/model"],
+    "set": ["model=/srv/ttiom/qwen4-35b-a3b.gguf"],
     "reset_command": ["/usr/local/sbin/reset-tt-device"]
   }
 }

@@ -14,6 +14,7 @@
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/loader/coded_pack.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/moe/device_form.hpp"
 #include "ttiom/reader/reader.hpp"
 
@@ -25,7 +26,7 @@ namespace ttiom::moe {
 // the job's wave reads bypass it (ReaderSeam), and MOE records their results itself.
 class DemandReads final : public HostReads {
 public:
-    explicit DemandReads(HostReads& inner) : inner_(inner) {}
+    explicit DemandReads(HostReads& inner, int slices = 1);
     reader::Ticket submit(reader::ReadRequest) override;
     void raise(reader::Ticket t, reader::Priority p) override { inner_.raise(t, p); }
     bool cancel(reader::Ticket t) override { return inner_.cancel(t); }
@@ -34,22 +35,36 @@ public:
     std::optional<reader::ReadResult> take(const std::byte* dst);
 
 private:
+    struct Group;
+
     HostReads& inner_;
+    int slices_;
+    std::shared_ptr<Group> batch_;
+    int batch_count_ = 0;
     std::mutex m_;
     std::map<const std::byte*, reader::ReadResult> done_;
 };
 
-// The Coded Pack's layers and experts, and the Model's k (MoeShape::k; a Coded Pack's config is the Model's own, so
-// its key for k is not read here): the real Backend's dims(), and the engine's routing trace's.
+// The Coded Pack's (or GgufSet's) layers and experts, and the Model's k (MoeShape::k): the real Backend's dims(),
+// and the engine's routing trace's.
 placement::TraceDims pack_dims(const CodedPack&, const MoeShape&);
+placement::TraceDims pack_dims(const GgufSet&, const MoeShape&);
 
 // The real Backend: HotExpertFfn at the MoeShape on the DeviceForm's Hot kernel and the ExpertCache on its Coded Pack
-// (docs/architecture.md § 5), the Host Form's kernel over the HostCache's slots (records: HostForm::locate) and MOE's
-// TTNN buffers ([R, dim]) on the device that bind() gives; both caches read through the Reader, whose Pack::coded is
-// the DeviceForm's pack. References outlive it.
+// or GgufSet (docs/architecture.md § 5), the Host Form's kernel over the HostCache's slots and MOE's TTNN buffers
+// ([R, dim]) on the device that bind() gives; both caches read through the Reader. References outlive it.
 std::unique_ptr<Backend> make_backend(
     const MoeShape&,
     const host::HostForm&,
+    const DeviceForm&,
+    host::ThreadPool&,
+    const ExpertCacheConfig&,
+    reader::Reader&,
+    const HostCacheConfig&);
+std::unique_ptr<Backend> make_backend(
+    const MoeShape&,
+    const host::HostForm&,
+    const GgufSet&,
     const DeviceForm&,
     host::ThreadPool&,
     const ExpertCacheConfig&,

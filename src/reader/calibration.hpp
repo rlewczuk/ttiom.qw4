@@ -116,4 +116,13 @@ std::vector<DriveRun> run(
     const std::string& version,
     const std::function<void(const std::string& disk, const Point&)>& on_point = {});
 
+// Per-host calibration_file overload (portable GGUF): sweeps each whole disk holding any shard or replica in `files`
+// and updates `calibration_file` only (never writing .ttiom-reader-calibration.json).
+std::vector<DriveRun> run(
+    const ReaderFiles& files,
+    const std::filesystem::path& calibration_file,
+    double seconds,
+    const std::string& version,
+    const std::function<void(const std::string& disk, const Point&)>& on_point = {});
+
 }  // namespace ttiom::reader::calibration

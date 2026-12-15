@@ -80,14 +80,14 @@ Config parse_command_line(const std::vector<std::string>& args) {
         if (a == "--fake-backend") {
             continue;
         }
-        if (a != "--set" && a != "--config" && a != "--model-dir") {
+        if (a != "--set" && a != "--config" && a != "--model") {
             throw ConfigError("unknown option " + a);
         }
         if (i + 1 >= args.size()) {
             throw ConfigError(a + ": missing value");
         }
         const std::string& value = args[++i];
-        if (a == "--model-dir") {
+        if (a == "--model") {
             continue;
         }
         if (a == "--set") {

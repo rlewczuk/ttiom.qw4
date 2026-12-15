@@ -34,6 +34,7 @@
 
 #include "support/byte_codec.hpp"
 #include "support/engine_harness.hpp"
+#include "support/mini_gguf.hpp"
 #include "support/thread_masks.hpp"
 #include "subprocess.hpp"
 #include "ttiom/engine/backend.hpp"
@@ -281,47 +282,66 @@ std::string temp_dir() {
     return templ;
 }
 
-// A Model Directory holding only a manifest that names Qwen4: the Config's Model step passes, ModelDir::open
-// fails at step model_dir.
-std::string manifest_only_dir() {
+// A minimal qwen4exp GGUF: passes Config::finish() (header check), then fails at DeviceBackend's recipe step.
+std::string mini_gguf_dir(std::string& gguf_path) {
     const std::string dir = temp_dir();
-    std::ofstream(dir + "/manifest.json") << R"({"model": "Qwen4-35B-A3B"})";
+    gguf_path = ttiom::test::engine::write_mini_gguf(std::filesystem::path(dir) / "mini.gguf").string();
     return dir;
 }
 
-// --model-dir on a directory whose manifest.json is `text` (nullptr: none): the Config's Model step.
-Outcome manifest_scenario(const char* text) {
+Outcome gguf_missing_scenario() {
     const std::string dir = temp_dir();
-    if (text != nullptr) {
-        std::ofstream(dir + "/manifest.json") << text;
-    }
-    Outcome o = plain({"--model-dir", dir})();
+    Outcome o = plain({"--model", dir + "/missing.gguf"})();
+    std::filesystem::remove_all(dir);
+    return o;
+}
+
+Outcome gguf_invalid_scenario() {
+    const std::string dir = temp_dir();
+    const std::string p = dir + "/bad.gguf";
+    std::ofstream(p) << "not a gguf";
+    Outcome o = plain({"--model", p})();
+    std::filesystem::remove_all(dir);
+    return o;
+}
+
+Outcome gguf_wrong_arch_scenario() {
+    const std::string dir = temp_dir();
+    const std::string p =
+        ttiom::test::engine::write_mini_gguf(std::filesystem::path(dir) / "llama.gguf", {.arch = "llama"}).string();
+    Outcome o = plain({"--model", p})();
     std::filesystem::remove_all(dir);
     return o;
 }
 
 Outcome exit3_scenario() {
-    const std::string dir = manifest_only_dir();
-    Outcome o = plain({"--model-dir", dir}, "", false)();
+    std::string p;
+    const std::string dir = mini_gguf_dir(p);
+    Outcome o = plain({"--model", p}, "", false)();
     std::filesystem::remove_all(dir);
     return o;
 }
 
 Outcome calibrate_exit3_scenario() {
-    const std::string dir = manifest_only_dir();
-    Outcome o = plain({"--calibrate-reader", "--model-dir", dir})();
+    std::string p;
+    const std::string dir = mini_gguf_dir(p);
+    Outcome o = plain({"--calibrate-reader", "--model", p, "--set", "reader.replica_dirs=[\"" + dir + "/no-such\"]"})();
     std::filesystem::remove_all(dir);
     return o;
 }
 
-// --calibrate-reader with the test's environment less TTIOM_MODEL_DIR: no model_dir at all.
-Outcome calibrate_no_model_dir_scenario() {
+// --calibrate-reader with the test's environment less TTIOM_MODEL (and legacy env vars set to verify they are ignored).
+Outcome calibrate_no_model_scenario() {
     std::vector<std::string> env;
     for (char** e = ::environ; *e != nullptr; ++e) {
-        if (!std::string_view(*e).starts_with("TTIOM_MODEL_DIR=")) {
+        const std::string_view entry(*e);
+        if (!entry.starts_with("TTIOM_MODEL=") && !entry.starts_with("TTIOM_MODEL_DIR=") &&
+            !entry.starts_with("TTIOM_QWEN4_MODEL_DIR=")) {
             env.emplace_back(*e);
         }
     }
+    env.emplace_back("TTIOM_MODEL_DIR=/ignored/legacy");
+    env.emplace_back("TTIOM_QWEN4_MODEL_DIR=/ignored/legacy");
     Subprocess p(ttiom({"--calibrate-reader"}), env);
     const auto deadline = Clock::now() + Subprocess::default_timeout();
     p.close_stdin();
@@ -395,9 +415,12 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
                      {"max_tokens", 4}}
                          .dump() +
                      "\n" + generate("a", 8))},
-            {"manifest_missing", [] { return manifest_scenario(nullptr); }},
-            {"manifest_no_model", [] { return manifest_scenario(R"({"format": "ttiom-manifest"})"); }},
-            {"manifest_unknown_model", [] { return manifest_scenario(R"({"model": "Llama-9"})"); }},
+            {"gguf_missing", gguf_missing_scenario},
+            {"gguf_invalid", gguf_invalid_scenario},
+            {"gguf_wrong_arch", gguf_wrong_arch_scenario},
+            {"retired_model_dir_flag", plain({"--model-dir", "/m"})},
+            {"retired_model_dir_set", plain({"--fake-backend", "--set", "model_dir=/m"})},
+            {"retired_host_form_set", plain({"--fake-backend", "--set", "host.form=bfp8_b"})},
             {"bogus", plain({"--fake-backend", "--bogus"})},
             {"set_without_eq", plain({"--fake-backend", "--set", "context_length"})},
             {"config_without_value", plain({"--fake-backend", "--config"})},
@@ -406,7 +429,7 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
             {"help", plain({"--help"})},
             {"exit3", exit3_scenario},
             {"calibrate_exit3", calibrate_exit3_scenario},
-            {"calibrate_no_model_dir", calibrate_no_model_dir_scenario},
+            {"calibrate_no_model", calibrate_no_model_scenario},
             {"calibrate_seconds_zero", plain({"--calibrate-reader", "--calibrate-seconds", "0"})},
             {"calibrate_seconds_alone", plain({"--calibrate-seconds", "5"})},
         };
@@ -553,45 +576,11 @@ private:
 
 const std::vector<std::int32_t> one_token{3};
 
-const char* qwen4_model_dir() {
-    const char* model = std::getenv("TTIOM_QWEN4_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
+const char* qwen4_model_path() {
+    const char* model = std::getenv("TTIOM_MODEL");  // NOLINT(concurrency-mt-unsafe): read only
     REQUIRE(model != nullptr);
     return model;
 }
-
-// $TTIOM_QWEN4_MODEL_DIR's manifest without the Coded Pack, and symlinks to the other files it lists: nothing unlisted
-// (usage-profile.learned, the journal) is linked, so the engine cannot write into the real Model Directory.
-struct NoCodedPackCopy {
-    std::filesystem::path dir;
-    NoCodedPackCopy() {
-        const std::filesystem::path source(qwen4_model_dir());
-        const char* tmp = std::getenv("TMPDIR");  // NOLINT(concurrency-mt-unsafe): read only
-        std::string templ = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/ttiom-nocoded-XXXXXX";
-        REQUIRE(mkdtemp(templ.data()) != nullptr);
-        dir = templ;
-        std::ifstream in(source / "manifest.json");
-        REQUIRE(in.good());
-        nlohmann::json manifest = nlohmann::json::parse(in);
-        nlohmann::json files = nlohmann::json::array();
-        bool had_coded = false;
-        for (const auto& f : manifest.at("files")) {
-            const std::string name = f.at("name");
-            if (name == "coded-pack.gguf") {
-                had_coded = true;
-                continue;
-            }
-            std::filesystem::create_symlink(source / name, dir / name);
-            files.push_back(f);
-        }
-        CHECK(had_coded);  // else the case would not test a Coded Pack removed from the manifest
-        manifest["files"] = files;
-        std::ofstream(dir / "manifest.json") << manifest.dump();
-    }
-    ~NoCodedPackCopy() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);  // the symlinks only, never their targets
-    }
-};
 
 // The deadline of the startup cases on the real Model Directory: steps model_dir and reader O_DIRECT-read ~49 MiB of
 // its pack headers, which wait behind other jobs' disk I/O (20 s killed one at io full avg10 59; < 1 s quiet).
@@ -956,10 +945,13 @@ TEST_SUITE("process") {
         check_bad_config("out_of_range", "context_length");
         check_bad_config("skip_out_of_range", "moe.skip.threshold");
         check_bad_config("fake_model_unknown", "fake.model");
-        // The Model Directory's manifest names no known Model: exit 2 on model_dir, before the config event.
-        check_bad_config("manifest_missing", "model_dir");
-        check_bad_config("manifest_no_model", "model_dir");
-        check_bad_config("manifest_unknown_model", "model_dir");
+        // Missing, invalid, or wrong-architecture GGUF: exit 2 on model, before the config event.
+        check_bad_config("gguf_missing", "model");
+        check_bad_config("gguf_invalid", "model");
+        check_bad_config("gguf_wrong_arch", "model");
+        check_bad_config("retired_model_dir_flag", "--model-dir");
+        check_bad_config("retired_model_dir_set", "model_dir");
+        check_bad_config("retired_host_form_set", "host.form");
         check_bad_config("bogus", "--bogus");
         check_bad_config("set_without_eq", "--set");
         check_bad_config("config_without_value", "--config");
@@ -1012,7 +1004,7 @@ TEST_SUITE("process") {
         }
     }
 
-    TEST_CASE("exit 3: a Model Directory holding only its manifest, without --fake-backend, after the config event") {
+    TEST_CASE("exit 3: a mini GGUF that fails recipe validation, without --fake-backend, after the config event") {
         const Outcome& o = run("exit3");
         CHECK(o.f.exit_code == 3);
         CHECK(o.out.empty());
@@ -1050,10 +1042,8 @@ TEST_SUITE("process") {
         CHECK(layers > 0);
     }
 
-    TEST_CASE(
-        "--calibrate-reader: no model_dir or a bad --calibrate-seconds exits 2; a directory holding only its manifest "
-        "exits 3") {
-        check_bad_config("calibrate_no_model_dir", "model_dir");
+    TEST_CASE("--calibrate-reader: no model or a bad --calibrate-seconds exits 2; a missing replica dir exits 3") {
+        check_bad_config("calibrate_no_model", "model");
         check_bad_config("calibrate_seconds_zero", "--calibrate-seconds");
         check_bad_config("calibrate_seconds_alone", "--calibrate-seconds");
         const Outcome& o = run("calibrate_exit3");
@@ -1062,7 +1052,7 @@ TEST_SUITE("process") {
         REQUIRE(o.err.size() == 1);  // no config event: the mode serves nothing
         CHECK(o.err[0].value("type", "") == "fatal");
         CHECK(o.err[0].value("code", "") == "startup_failed");
-        CHECK(o.err[0].value("message", "").starts_with("model_dir: "));
+        CHECK(o.err[0].value("message", "").starts_with("reader: "));
     }
 
     TEST_CASE("watchdog: steps under the timeout never fire") {
@@ -1198,48 +1188,14 @@ TEST_SUITE("process") {
     }
 }
 
-// build/ttiom on symlinks to $TTIOM_QWEN4_MODEL_DIR's files without the Coded Pack (host_engine_startup):
-// ModelDir::open refuses its manifest, so it fails at step model_dir, before the device opens. With memory.cap_mib=1024
-// on the real directory it fails at step memory, also before the device.
+// build/ttiom on $TTIOM_MODEL (host_engine_startup): with memory.cap_mib=1024 it fails at step memory, before the
+// device.
 TEST_SUITE("startup") {
-    TEST_CASE(
-        "build/ttiom: a Model Directory without the Coded Pack is startup_failed at step model_dir, exit 3, naming "
-        "the file") {
-        const NoCodedPackCopy copy;
-        Subprocess p(
-            {TTIOM_BIN,
-             "--model-dir",
-             copy.dir.string(),
-             "--set",
-             "memory.lock_host_variants=false",
-             "--set",
-             "placement.profile.read_only=true"});
-        p.close_stdin();
-        const Subprocess::Finished f = p.finish(Clock::now() + Subprocess::default_timeout());
-        CHECK_FALSE(f.killed);
-        CHECK(f.exit_code == 3);
-        CHECK(f.out.empty());
-        REQUIRE(f.err.size() == 2);
-        for (const auto& l : f.err) {
-            ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
-        }
-        CHECK(json::parse(f.err[0].text)["type"] == "config");
-        const auto fatal = json::parse(f.err[1].text);
-        CHECK(fatal["type"] == "fatal");
-        CHECK(fatal["code"] == "startup_failed");
-        const std::string message = fatal.value("message", "");
-        CAPTURE(message);
-        CHECK(message.rfind("model_dir: ", 0) == 0);
-        // The refusal of every fixed file missing from the manifest: it names the manifest's path and the file.
-        CHECK(message.find((copy.dir / "manifest.json").string()) != std::string::npos);
-        CHECK(message.find("no entry for coded-pack.gguf") != std::string::npos);
-    }
-
     TEST_CASE("build/ttiom: memory.cap_mib=1024 writes memory_ledger, then startup_failed at step memory, exit 3") {
-        const char* model = qwen4_model_dir();
+        const char* model = qwen4_model_path();
         Subprocess p(
             {TTIOM_BIN,
-             "--model-dir",
+             "--model",
              model,
              "--set",
              "memory.cap_mib=1024",
@@ -1296,12 +1252,12 @@ TEST_SUITE("startup") {
     // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: the mini Model Directory stops at step model_dir (its shape is not
     // the model's), so the case reads the real directory, read-only, and stops at step reader before the device.
     TEST_CASE("build/ttiom: a missing reader.replica_dirs directory is startup_failed at step reader, exit 3") {
-        const char* model = qwen4_model_dir();
+        const char* model = qwen4_model_path();
         const std::string missing =
             (std::filesystem::temp_directory_path() / ("ttiom-no-replica-" + std::to_string(::getpid()))).string();
         Subprocess p(
             {TTIOM_BIN,
-             "--model-dir",
+             "--model",
              model,
              "--set",
              "reader.replica_dirs=[\"" + missing + "\"]",
@@ -1329,16 +1285,11 @@ TEST_SUITE("startup") {
 
     TEST_CASE(
         "--calibrate-reader: a missing reader.replica_dirs directory is startup_failed before any sweep, exit 3") {
-        const char* model = qwen4_model_dir();
+        const char* model = qwen4_model_path();
         const std::string missing =
             (std::filesystem::temp_directory_path() / ("ttiom-no-replica-" + std::to_string(::getpid()))).string();
         Subprocess p(
-            {TTIOM_BIN,
-             "--calibrate-reader",
-             "--model-dir",
-             model,
-             "--set",
-             "reader.replica_dirs=[\"" + missing + "\"]"});
+            {TTIOM_BIN, "--calibrate-reader", "--model", model, "--set", "reader.replica_dirs=[\"" + missing + "\"]"});
         p.close_stdin();
         const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
         CHECK_FALSE(f.killed);

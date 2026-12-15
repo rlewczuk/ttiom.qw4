@@ -9,6 +9,7 @@
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/engram_history.hpp"
 #include "model/dense/gdn_state.hpp"
+#include "model/dense/gguf_weights.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/qsa_state.hpp"
 #include "model/dense/upload_rule.hpp"
@@ -27,15 +28,37 @@ Recipe::Recipe(const ModelDir& dir, const dense::Config& config, Precision preci
     moe_shape_ = qwen4::moe_shape(args_);
 }
 
+Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precision, RecipeOptions options) :
+    args_(Qwen4Args::from_gguf(set)),
+    sets_(config.sessions),
+    qsa_{config.context_length, kv_format(config)},
+    precision_(precision),
+    options_(std::move(options)) {
+    check_args(args_, config);
+    moe_shape_ = qwen4::moe_shape(args_);
+}
+
 void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
     ttnn::MeshDevice& device = ctx.device;
-    const DevicePack& pack = ctx.model_dir.device_pack();
-    const PackTensor* head = pack.find("lm_head.weight");
-    const auto table = dram_sharded_table(head != nullptr ? to_data_type(head->format) : ttnn::DataType::BFLOAT8_B);
-    report.weights = dense::detail::measure(device, [&] {
-        weights_ = std::make_unique<const dense::Weights>(
-            device, pack, table, upload_rule(!ctx.engram_layers.empty()), options_.layers, options_.top);
-    });
+    if (ctx.gguf != nullptr) {
+        const dense::GgufUploadPlan plan = qwen4_gguf_plan(*ctx.gguf, args_, !ctx.engram_layers.empty());
+        const auto table = dram_sharded_table(ttnn::DataType::BFLOAT16);
+        report.weights = dense::detail::measure(device, [&] {
+            weights_ =
+                std::make_unique<const dense::Weights>(device, *ctx.gguf, table, plan, options_.layers, options_.top);
+        });
+    } else {
+        if (ctx.model_dir == nullptr) {
+            throw std::logic_error("qwen4::Recipe::load: neither gguf nor model_dir is set");
+        }
+        const DevicePack& pack = ctx.model_dir->device_pack();
+        const PackTensor* head = pack.find("lm_head.weight");
+        const auto table = dram_sharded_table(head != nullptr ? to_data_type(head->format) : ttnn::DataType::BFLOAT8_B);
+        report.weights = dense::detail::measure(device, [&] {
+            weights_ = std::make_unique<const dense::Weights>(
+                device, pack, table, upload_rule(!ctx.engram_layers.empty()), options_.layers, options_.top);
+        });
+    }
     report.kv = dense::detail::measure(device, [&] {
         state_ = std::make_unique<SessionState>();
         if (options_.allocate_state) {

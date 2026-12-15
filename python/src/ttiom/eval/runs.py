@@ -99,7 +99,7 @@ class Session:
         self.args = args
         self.started = datetime.datetime.now().astimezone().replace(microsecond=0)
         self.fake = args.fake
-        self.model_dir = None if args.fake else Path(args.model_dir or paths.model_dir()).resolve()
+        self.model_path = None if args.fake else Path(args.model or paths.model()).resolve()
         # An explicit --out is used as is (an existing DIR is reused); the default is claimed, unique per invocation.
         self.out = args.out or claim_dir(paths.data_dir() / "eval", f"{self.started:%Y%m%d-%H%M%S}-{kind}")
         self.overrides = list(args.set)
@@ -133,7 +133,7 @@ class Session:
         # The cap key after the configuration's, so it wins over a --set of the same key.
         cap_key = [("memory.cap_mib", self.cap_gib * 1024)] if isinstance(self.cap_gib, int) else []
         return {
-            "model_dir": self.model_dir,
+            "model": self.model_path,
             "engine": self.args.engine,
             "config": self.args.config,
             "sets": [*self.overrides, *keys, *cap_key, FIXED],
@@ -154,9 +154,11 @@ class Session:
             return self.cap_gib
         return self.cap_gib * scope.GIB
 
-    def hygiene_dirs(self) -> list[Path]:
-        """The directories whose pages --cold drops before each engine: none under --fake."""
-        return [] if self.fake else [self.model_dir]
+    def hygiene_files(self) -> list[Path]:
+        """The shard files whose pages --cold drops before each engine: none under --fake."""
+        if self.fake or self.model_path is None:
+            return []
+        return hygiene.gguf_shards(self.model_path)
 
     def budget_s(self) -> int:
         """The client-side deadline of one engine run: --timeout, plus device-run's lock waits outside --fake."""
@@ -172,7 +174,7 @@ class Session:
         Host Cache filled (when its config event lists moe.host_fill; an older build has no fill); closed at the end,
         where a non-zero exit is an EngineError. One deadline of budget_s() covers the run; under --cold the quiet gate
         and the page drop come before it (hygiene.prepare)."""
-        start = hygiene.prepare(self.hygiene_dirs()) if self.cold else hygiene.machine_state() | NOT_COLD
+        start = hygiene.prepare(self.hygiene_files()) if self.cold else hygiene.machine_state() | NOT_COLD
         self._runs += 1
         self._runs_of[name] += 1
         unit = self._unit(self._runs)

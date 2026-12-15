@@ -98,11 +98,11 @@ std::string join(const std::vector<std::string>& parts) {
     return out;
 }
 
-// A finished Config of the Model named by the manifest-only directory `dir` (manifest.json alone), after `sets`.
-Config dir_config(const TempDir& dir, std::initializer_list<const char*> sets) {
+// A finished non-fake Config with a placeholder model path (check_gguf=false), after `sets`.
+Config model_config(std::initializer_list<const char*> sets) {
     static const std::vector<ttiom::engine::HardwareRow> no_rows;
-    Config c(ttiom::engine::ConfigOptions{.hardware_rows = &no_rows});  // .model unset: from the manifest
-    c.apply_model_dir(dir.path(""));
+    Config c(ttiom::engine::ConfigOptions{.hardware_rows = &no_rows, .check_gguf = false});
+    c.apply_model("/tmp/placeholder.gguf");
     for (const char* s : sets) {
         c.apply_set(s);
     }
@@ -110,20 +110,19 @@ Config dir_config(const TempDir& dir, std::initializer_list<const char*> sets) {
     return c;
 }
 
-// build/ttiom on `model_dir` at memory.cap_mib=1024 (no case reaches the device), host_engine_startup's form, plus
-// `sets`; its stderr lines parsed, each strict, warnings reader_uncalibrated dropped (the machine's reader
-// calibration need not cover Qwen's drive), and its exit code.
+// build/ttiom on `model` at memory.cap_mib=1024 (no case reaches the device), host_engine_startup's form, plus
+// `sets`; its stderr lines parsed, each strict, warnings reader_uncalibrated dropped, and its exit code.
 struct Startup {
     int exit_code = 0;
     std::vector<json> err{};
 };
 
 // The argv of one start; started together (each start costs ~0.3 s, most of it waiting), then collected.
-std::vector<std::string> start_argv(const std::string& model_dir, const std::vector<std::string>& sets) {
+std::vector<std::string> start_argv(const std::string& model, const std::vector<std::string>& sets) {
     std::vector<std::string> argv{
         TTIOM_BIN,
-        "--model-dir",
-        model_dir,
+        "--model",
+        model,
         "--set",
         "memory.cap_mib=1024",
         "--set",
@@ -249,14 +248,12 @@ TEST_SUITE("qwen4-config") {
         }
     }
 
-    TEST_CASE("manifest: Qwen4 Model Directory defaults qwen4.fp32") {
-        TempDir qwen;
-        qwen.write("manifest.json", R"({"model": "Qwen4-35B-A3B"})");
-        CHECK(event_of(dir_config(qwen, {}))["config"]["qwen4.fp32"] == "hc,qsa,indexer,router");
+    TEST_CASE("non-fake config defaults qwen4.fp32") {
+        CHECK(event_of(model_config({}))["config"]["qwen4.fp32"] == "hc,qsa,indexer,router");
     }
 
     TEST_CASE(
-        "build/ttiom --print-config --fake-backend: a bad qwen4.fp32 or unsupported host.form is one fatal "
+        "build/ttiom --print-config --fake-backend: a bad qwen4.fp32 or retired host.form is one fatal "
         "bad_config, exit 2") {
         // The last set names the key the message names.
         const std::vector<std::vector<std::string>> cases{
@@ -295,7 +292,7 @@ TEST_SUITE("qwen4-startup") {
     TEST_CASE("build/ttiom: an explicit missing shipped profile is startup_failed at step usage profile") {
         const TempDir tmp;
         const std::string missing = tmp.path("missing.shipped");
-        const std::vector<const char*> envs{"TTIOM_QWEN4_MODEL_DIR"};
+        const std::vector<const char*> envs{"TTIOM_MODEL"};
         std::vector<std::unique_ptr<Subprocess>> runs;
         for (const char* env : envs) {
             runs.push_back(
@@ -324,13 +321,14 @@ TEST_SUITE("qwen4-startup") {
     TEST_CASE("build/ttiom: a shipped profile whose k is not the Model's is startup_failed naming both") {
         // The Model Directory's own profile with its k (header offset 28, docs/formats.md § Usage Profile) one more.
         const TempDir tmp;
-        const std::vector<const char*> envs{"TTIOM_QWEN4_MODEL_DIR"};
+        const std::vector<const char*> envs{"TTIOM_MODEL"};
         std::vector<std::string> paths;
         std::vector<std::uint32_t> ks;
         std::vector<std::unique_ptr<Subprocess>> runs;
         for (const char* env : envs) {
             const std::string path = tmp.path(std::string(env) + ".shipped");
-            std::filesystem::copy_file(std::filesystem::path(env_dir(env)) / "usage-profile.shipped", path);
+            const std::filesystem::path model_path = env_dir(env);
+            std::filesystem::copy_file(model_path.parent_path() / "usage-profile.shipped", path);
             std::filesystem::permissions(  // the Model Directory's file may be read-only
                 path,
                 std::filesystem::perms::owner_write,

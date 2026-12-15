@@ -95,19 +95,23 @@ set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixt
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
 # Alone under ctest -j: wall-clock bounds (exit within 2-3 s, cancel within 100-150 ms).
 set_tests_properties(host_engine_process host_engine_protocol host_engine_requests PROPERTIES RUN_SERIAL TRUE)
-# build/ttiom on symlinks to $TTIOM_QWEN4_MODEL_DIR's files without the Coded Pack: it reads only the real model's
-# manifest and fails at step model_dir, before the device; and on the real directory with memory.cap_mib=1024, which
-# fails at step memory, also before the device (no lock, ≈ 1 s). A suite of its own, because host_engine_process runs
-# without the model.
-ttiom_add_test(NAME host_engine_startup COMMAND test_engine --test-suite=startup LABEL host NEEDS TTIOM_QWEN4_MODEL_DIR)
+# build/ttiom on $TTIOM_MODEL with memory.cap_mib=1024, which fails at step memory before the device (no lock, ≈ 1 s).
+# A suite of its own, because host_engine_process runs without the model.
+ttiom_add_test(NAME host_engine_startup COMMAND test_engine --test-suite=startup LABEL host NEEDS TTIOM_MODEL)
 # The host memory ledger (docs/architecture.md § 10.8): pure, but read_memory_limits' one smoke case.
 ttiom_add_test(NAME host_engine_memory COMMAND test_engine --test-suite=memory LABEL host)
 ttiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)
 # The batch_* model entries' default check (BATCH/TESTS): their four bodies on --fake-backend at sessions=8.
 ttiom_add_test(NAME host_engine_batch COMMAND test_engine --test-suite=batch LABEL host)
-# The engine reads only its own model_dir (ENGINE plan decision 4).
+# The engine reads only its own model (ENGINE plan decision 4).
 ttiom_add_test(NAME host_engine_grep COMMAND sh -c "! grep -rE 'TTIOM_(CHECKPOINT|ISTA)_DIR' app src include"
                WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABEL host)
+
+# End-to-end device test of the GgufSet engine pipeline (MXFP4 bfp4_b + mixed Q8_0/BF16 bfp8_b; < 1 MiB written).
+add_executable(test_device_gguf test_device_gguf.cpp)
+target_include_directories(test_device_gguf PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(test_device_gguf PRIVATE ttiom_test_main ttiom_dense_test_support libttiom)
+ttiom_add_test(NAME device_engine_gguf COMMAND test_device_gguf --test-suite=device_gguf LABEL device)
 
 # BATCH/TESTS' reports (ttiom-eval batch-speed and batch-quality, python/src/ttiom/eval/batch.py; default check
 # python/tests/eval/test_batch.py): each engine a nested scripts/device-run job, which inherits TTIOM_LOCKS_HELD.
@@ -119,12 +123,12 @@ if(UV_EXECUTABLE)
                  COMMAND ${UV_EXECUTABLE} run --project python --frozen ttiom-eval batch-speed
                          --engine $<TARGET_FILE:ttiom> --timeout 3600
                  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-                 LABEL model TIMEOUT 3600 LOCKS device ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
+                 LABEL model TIMEOUT 3600 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
   # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
   #   scripts/device-run --device --ram -- ctest --preset model -R '^batch_quality$'
   ttiom_add_test(NAME batch_quality
                  COMMAND ${UV_EXECUTABLE} run --project python --frozen ttiom-eval batch-quality
                          --engine $<TARGET_FILE:ttiom> --timeout 3600
                  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-                 LABEL model TIMEOUT 3600 LOCKS device ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
+                 LABEL model TIMEOUT 3600 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 endif()

@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -102,6 +103,9 @@ public:
     virtual HostCache::Digest resident_digest() const = 0;
     virtual void end_stream(std::span<const HostSlot> slots) = 0;
     virtual reader::ReadRequest wave_read(const HostSlot&, int layer, int expert) const = 0;
+    virtual std::array<reader::ReadRequest, 3> wave_reads(const HostSlot& s, int layer, int expert) const {
+        return {wave_read(s, layer, expert), {}, {}};
+    }
     virtual void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last) = 0;
     virtual std::span<const placement::ExpertRef> transients() const = 0;
     virtual void check(const placement::Decisions&) const = 0;

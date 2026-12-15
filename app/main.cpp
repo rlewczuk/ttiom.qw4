@@ -43,8 +43,7 @@
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/engine/engine.hpp"
 #include "ttiom/engine/watchdog.hpp"
-#include "ttiom/loader/model_dir.hpp"
-#include "ttiom/moe/device_form.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/protocol/event.hpp"
 
 namespace {
@@ -67,7 +66,7 @@ struct Args {
     std::optional<double> calibrate_seconds;
     std::optional<std::string> config_file;
     struct Setting {
-        bool model_dir;  // --model-dir DIR, else --set KEY=VALUE
+        bool model;  // --model FILE, else --set KEY=VALUE
         std::string value;
     };
     std::vector<Setting> settings;  // in command-line order
@@ -107,8 +106,12 @@ Args parse_args(int argc, char** argv) {
                 throw BadCommandLine("--config: given twice");
             }
             a.config_file = value();
-        } else if (opt == "--model-dir") {
+        } else if (opt == "--model") {
             a.settings.push_back({true, value()});
+        } else if (opt == "--model-dir") {
+            throw BadCommandLine("--model-dir: retired; use --model FILE (or $TTIOM_MODEL)");
+        } else if (opt == "--host-model") {
+            throw BadCommandLine("--host-model: retired; CPU Cold Experts always use --model");
         } else if (opt == "--set") {
             std::string kv = value();
             if (kv.find('=') == std::string::npos) {
@@ -125,12 +128,12 @@ Args parse_args(int argc, char** argv) {
         throw BadCommandLine("--calibrate-seconds: only with --calibrate-reader");
     }
     if (a.calibrate && a.fake) {
-        throw BadCommandLine("--calibrate-reader: not with --fake-backend (it has no Model Directory)");
+        throw BadCommandLine("--calibrate-reader: not with --fake-backend (it has no model)");
     }
     return a;
 }
 
-// CONFIG's call order: the file, then --model-dir and --set in command-line order, then finish().
+// CONFIG's call order: the file, then --model and --set in command-line order, then finish().
 Config build_config(const Args& a) {
     ttiom::engine::ConfigOptions options;
     options.fake = a.fake;
@@ -139,8 +142,8 @@ Config build_config(const Args& a) {
         c.load_file(*a.config_file);
     }
     for (const auto& s : a.settings) {
-        if (s.model_dir) {
-            c.apply_model_dir(s.value);
+        if (s.model) {
+            c.apply_model(s.value);
         } else {
             c.apply_set(s.value);
         }
@@ -169,19 +172,19 @@ int bad_config(Clock::time_point start, std::string_view message) { return fatal
 
 void print_help() {
     std::cout
-        << "Usage: ttiom [--model-dir DIR] [--config FILE] [--set KEY=VALUE]... [--print-config]\n"
+        << "Usage: ttiom [--model FILE] [--config FILE] [--set KEY=VALUE]... [--print-config]\n"
            "             [--fake-backend] [--version] [--help]\n"
-           "       ttiom --calibrate-reader [--calibrate-seconds S] [--model-dir DIR] [--config FILE] [--set ...]\n"
+           "       ttiom --calibrate-reader [--calibrate-seconds S] [--model FILE] [--config FILE] [--set ...]\n"
            "\n"
            "The ttiom engine: generate and score requests as JSON lines on stdin, tokens and results on\n"
            "stdout, events on stderr.\n"
            "\n"
-           "  --model-dir DIR    the Model Directory (default: $TTIOM_MODEL_DIR)\n"
+           "  --model FILE       portable qwen4exp GGUF file or shard (default: $TTIOM_MODEL)\n"
            "  --config FILE      a JSON object of config keys (prefixes as nested objects)\n"
            "  --set KEY=VALUE    one config key; VALUE is JSON, else a string; applied in order\n"
            "  --print-config     write the config event to stdout and exit\n"
-           "  --fake-backend     FakeBackend and ByteCodec: no device, no Model Directory\n"
-           "  --calibrate-reader sweep each drive holding a pack, write .ttiom-reader-calibration.json, exit\n"
+           "  --fake-backend     FakeBackend and ByteCodec: no device, no --model\n"
+           "  --calibrate-reader sweep each drive holding a GGUF shard/replica, update reader.calibration_file, exit\n"
            "  --calibrate-seconds S  seconds per sweep point (default 5)\n"
            "  --version          the version and build commits\n"
            "  --help             this text\n"
@@ -201,19 +204,16 @@ void print_version() { std::cout << version_line() << "\n"; }
 // sweep point, stdout one JSON line per drive. Returns the exit code.
 int calibrate_reader(const Config& cfg, double seconds, Clock::time_point start) {
     namespace cal = ttiom::reader::calibration;
-    std::optional<ttiom::ModelDir> dir;
+    std::optional<ttiom::GgufSet> gguf;
     try {
-        dir.emplace(ttiom::ModelDir::open(cfg.get_string("model_dir"), ttiom::models::qwen4::files()));
+        gguf.emplace(cfg.get_string("model"));
     } catch (const std::exception& e) {
-        return fatal(start, 3, "startup_failed", std::string("model_dir: ") + e.what());
+        return fatal(start, 3, "startup_failed", std::string("model: ") + e.what());
     }
     // The Replicas' check first: a failure sweeps nothing (docs/engine.md § Reader calibration).
     std::optional<ttiom::reader::Replicas> replicas;
     try {
-        // The run's Coded Pack (host.form's), as step `reader` opens it.
-        const ttiom::moe::DeviceForm form =
-            ttiom::moe::make_device_form(ttiom::engine::device_params(cfg).host_form, *dir);
-        replicas.emplace(ttiom::reader::Replicas::open(*dir, *form.pack, cfg.get_paths("reader.replica_dirs")));
+        replicas.emplace(ttiom::reader::Replicas::open(*gguf, cfg.get_paths("reader.replica_dirs")));
     } catch (const std::exception& e) {
         return fatal(start, 3, "startup_failed", std::string("reader: ") + e.what());
     }
@@ -223,8 +223,12 @@ int calibrate_reader(const Config& cfg, double seconds, Clock::time_point start)
                              ttiom::protocol::DiagEvent{.t = seconds_since(start), .body = std::move(fields)})
                       << std::flush;
         };
-        const auto runs =
-            cal::run(replicas->files(), seconds, version_line(), [&](const std::string& disk, const cal::Point& p) {
+        const auto runs = cal::run(
+            replicas->files(),
+            cfg.get_string("reader.calibration_file"),
+            seconds,
+            version_line(),
+            [&](const std::string& disk, const cal::Point& p) {
                 diag(
                     {{"calibrate",
                       {{"disk", disk},

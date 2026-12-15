@@ -31,6 +31,8 @@
 
 namespace ttiom {
 
+class GgufSet;
+
 namespace moe::detail {
 struct Access;  // src/moe/testing.hpp
 }
@@ -108,6 +110,20 @@ public:
         const moe::MoeShape&,
         const host::HostForm&,   // the Cold Experts' records and kernel
         const moe::DeviceForm&,  // the Hot Experts' Coded Pack and kernel
+        host::ThreadPool&,
+        const placement::Config&,
+        placement::UsageProfile&,
+        placement::TraceRecorder*,
+        const ExpertCacheConfig&,
+        reader::Reader&,  // the Expert Cache's Promotion reads and the Host Cache's reads
+        const placement::HostBudget&,
+        const HostCacheConfig&,
+        MoeOptions);
+    MoeStep(
+        const moe::MoeShape&,
+        const host::HostForm&,   // the Cold Experts' GGUF records and kernel
+        const GgufSet&,          // the portable GGUF weight set
+        const moe::DeviceForm&,  // the Hot Experts' auto-dispatched kernel and mode
         host::ThreadPool&,
         const placement::Config&,
         placement::UsageProfile&,

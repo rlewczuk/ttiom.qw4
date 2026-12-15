@@ -58,26 +58,26 @@ struct SsdDirKey {  // one prompt_cache.ssd.dirs entry, as given
 };
 
 struct ConfigOptions {
-    bool fake = false;                            // --fake-backend: the fake.* keys exist, model_dir may be empty
+    bool fake = false;                            // --fake-backend: the fake.* keys exist, model may be empty
     std::optional<CpuTopology> topology{};        // unset: read_cpu_topology()
-    std::optional<std::string> model_dir_env{};   // unset: getenv("TTIOM_MODEL_DIR")
+    std::optional<std::string> model_env{};       // unset: getenv("TTIOM_MODEL")
     std::optional<MemoryLimits> memory_limits{};  // memory.cap_mib "auto"'s inputs; unset: read_memory_limits()
     const std::vector<HardwareRow>* hardware_rows = nullptr;  // unset: Qwen4's rows, the measured table
-    bool check_manifest = true;  // false: skip reading model_dir's manifest.json (tests with placeholder model_dir)
+    bool check_gguf = true;  // false: skip reading model's GGUF header (tests with placeholder model path)
 };
 
 // The registry of every engine config key: type, default, range, value and where the value came from.
-// Calls in this order: the constructor, load_file at most once, apply_model_dir / apply_set in command-line
+// Calls in this order: the constructor, load_file at most once, apply_model / apply_set in command-line
 // order, finish() once; then only the const members, from any thread. A mutator that throws ConfigError
 // leaves the object unusable. Another order, a getter before finish(), an unknown key or the wrong getter
 // for a key's type throws std::logic_error.
 class Config {
 public:
     explicit Config(const ConfigOptions& = {});
-    void load_file(const std::filesystem::path&);        // source file
-    void apply_set(std::string_view key_equals_value);   // "KEY=VALUE" split at the first '='; source set
-    void apply_model_dir(const std::filesystem::path&);  // model_dir, source set
-    // Manifest validation (unless fake or !check_manifest), hardware row values, range checks,
+    void load_file(const std::filesystem::path&);       // source file
+    void apply_set(std::string_view key_equals_value);  // "KEY=VALUE" split at the first '='; source set
+    void apply_model(const std::filesystem::path&);     // model, source set
+    // GGUF header validation (unless fake or !check_gguf), hardware row values, range checks,
     // Reproducible Mode's forced values, then the cross-key checks.
     void finish();
 
@@ -123,8 +123,9 @@ private:
     int cores_;  // the topology's cores: the hardware key's
     std::optional<MemoryLimits> memory_limits_;
     const std::vector<HardwareRow>* hardware_rows_;  // ConfigOptions::hardware_rows: nullptr for Qwen4's
-    bool check_manifest_;
-    nlohmann::json hardware_;  // the config event's hardware {cores, cap (MiB), model, row}
+    bool check_gguf_;
+    std::string device_form_ = "mxfp4";  // auto-detected from GGUF routed experts ("mxfp4" or "bfp8_b")
+    nlohmann::json hardware_;            // the config event's hardware {cores, cap (MiB), model, device_form, row}
     State state_ = State::open;
     std::map<std::string, Entry, std::less<>> entries_;
     placement::Config placement_;

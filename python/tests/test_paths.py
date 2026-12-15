@@ -15,12 +15,12 @@ def env(monkeypatch):
 
 
 def test_get_gives_none_for_an_unset_option(env):
-    assert paths.get("TTIOM_MODEL_DIR") is None
+    assert paths.get("TTIOM_MODEL") is None
 
 
 def test_get_gives_none_for_an_empty_option(env):
-    env.setenv("TTIOM_MODEL_DIR", "")
-    assert paths.get("TTIOM_MODEL_DIR") is None
+    env.setenv("TTIOM_MODEL", "")
+    assert paths.get("TTIOM_MODEL") is None
 
 
 def test_get_gives_the_value_as_a_path_without_checking_it_exists(env):
@@ -54,7 +54,7 @@ def test_require_gives_the_path_when_set(env):
 
 
 ACCESSORS = [
-    ("model_dir", "TTIOM_MODEL_DIR"),
+    ("model", "TTIOM_MODEL"),
     ("data_dir", "TTIOM_DATA_DIR"),
     ("lock_dir", "TTIOM_LOCK_DIR"),
     ("device_reset", "TTIOM_DEVICE_RESET"),
@@ -78,11 +78,10 @@ def test_accessor_requires_its_option(env, accessor, name):
 
 def test_names_are_the_path_options_in_readme_order():
     assert paths.NAMES == (
-        "TTIOM_MODEL_DIR",
+        "TTIOM_MODEL",
         "TTIOM_DATA_DIR",
         "TTIOM_LOCK_DIR",
         "TTIOM_DEVICE_RESET",
         "TTIOM_QWEN4_CHECKPOINT_DIR",
-        "TTIOM_QWEN4_MODEL_DIR",
         "TTIOM_QWEN4_EXPERT_STATS_DIR",
     )
