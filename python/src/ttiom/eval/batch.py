@@ -13,7 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ttiom.eval import prompt, telemetry
+from ttiom.eval import prompt, spec, telemetry
+from ttiom.eval.errors import UsageError
 from ttiom.eval.quality import _compare_text, _results, add_teacher_arguments, teacher_defaults
 from ttiom.eval.report import write_report
 from ttiom.eval.runs import RunError, Session, fake_ids
@@ -28,8 +29,8 @@ COUNT = 32
 CUT = 512  # the prompts' first ids in both reports
 SPEED_TOKENS = 1024  # --tokens' default
 MIN_WINDOW_TOKENS = 128  # at SPEED_TOKENS; min_window_tokens scales it
-# (sessions, per-session context_length): docs/architecture.md § 8.1's TESTS row, 591, 591 and 584 slots.
-SPEED_CONFIGS = ((1, 131072), (8, 16384), (32, 4096))
+# (sessions, per-session context_length): docs/architecture.md § 8.1's TESTS row, plus 2 and 4 for speculation.
+SPEED_CONFIGS = ((1, 131072), (2, 65536), (4, 32768), (8, 16384), (32, 4096))
 QUALITY_CONFIGS = {
     "one-session": (),
     "idle": (("sessions", 32), ("context_length", 4096)),
@@ -124,10 +125,11 @@ def speed_figures(timelines: list[Timeline], min_tokens: int = MIN_WINDOW_TOKENS
     all_ms = np.concatenate([np.asarray(ms, np.float64) for ms in per])
     p10, p50, p90, p99 = (float(x) for x in np.percentile(all_ms, [10, 50, 90, 99]))
     stall = chunk_stall_ms(timelines, w)
-    session_tok_s = [1000 / float(np.median(ms)) for ms in per]
+    window_s = w[1] - w[0]
+    session_tok_s = [len(ms) / window_s for ms in per]
     ttft_ms = [1000 * (t.arrivals[0] - t.written) for t in timelines]
     return {
-        "aggregate_tok_s": len(all_ms) / (w[1] - w[0]),
+        "aggregate_tok_s": len(all_ms) / window_s,
         "session_tok_s_median": float(np.median(session_tok_s)),
         "decode_ms_p10": p10,
         "decode_ms_p50": p50,
@@ -268,11 +270,27 @@ def _speed_table(configs: list[dict]) -> list[str]:
     return lines
 
 
+def resolve_sessions(sessions: tuple[int, ...] | None, spec_k: int | None) -> tuple[int, ...]:
+    """Effective --sessions list for batch-speed, enforcing the <= floor(32 / (spec + 1)) cap when --spec > 0."""
+    known = tuple(n for n, _ in SPEED_CONFIGS)
+    if spec_k is None or spec_k <= 0:
+        return known if sessions is None else sessions
+    cap = 32 // (spec_k + 1)
+    if sessions is None:
+        return tuple(n for n in known if n <= cap)
+    over = [n for n in sessions if n > cap]
+    if over:
+        bad = ", ".join(map(str, over))
+        raise UsageError(f"--sessions {bad} exceeds the cap {cap} for --spec {spec_k} (floor(32 / ({spec_k} + 1)))")
+    return sessions
+
+
 def run_speed(args: argparse.Namespace) -> int:
+    selected = resolve_sessions(args.sessions, getattr(args, "spec", None))
     session = Session("batch-speed", args)
     prompts = None  # the Model's, once its first engine is ready
     configs = []
-    for n, context in (c for c in SPEED_CONFIGS if c[0] in args.sessions):
+    for n, context in (c for c in SPEED_CONFIGS if c[0] in selected):
         name = f"sessions-{n}"
         with session.engine(name, (("sessions", n), ("context_length", context))) as r:
             prompts = prompts or _cut_prompts(session.model, args.fake)
@@ -287,18 +305,20 @@ def run_speed(args: argparse.Namespace) -> int:
             if t.final["finish_reason"] != "length" or len(t.arrivals) != args.tokens:
                 raise RunError(f"{name}: s{k} ended {t.final['finish_reason']} after {len(t.arrivals)} tokens")
         figures = speed_figures(timelines, min_window_tokens(args.tokens))
+        finals = [t.final for t in timelines]
         results = {
             "sessions": n,
             "context_length": context,
             "kv_mib": ready["kv_mib"],
             "cache_slots": ready["cache_slots"],
             **{k: v for k, v in figures.items() if k != "per_session"},
-            "hot_share": hot_share([t.final for t in timelines]),
-            **stream_figures([t.final for t in timelines], rate),
+            "hot_share": hot_share(finals),
+            **stream_figures(finals, rate),
         }
         results = {k: results[k] for k in SPEED_KEYS}
         results["per_session"] = figures["per_session"]
-        results["telemetry"] = telemetry.pooled([t.final for t in timelines])
+        results["telemetry"] = telemetry.pooled(finals)
+        results["spec"] = spec.pool(finals)
         configs.append({"name": name, "config": config, "results": results})
     headline = {c["name"]: {k: c["results"][k] for k in ("aggregate_tok_s", "session_tok_s_median")} for c in configs}
     columns = [(c["name"], c["results"]["telemetry"]) for c in configs]
@@ -512,8 +532,9 @@ def add_speed_arguments(parser: argparse.ArgumentParser) -> None:
         "--sessions",
         metavar="N,...",
         type=sessions_arg,
-        default=tuple(known),
-        help=f"the configurations to run, in this order: {','.join(map(str, known))} (default all)",
+        default=None,
+        help=f"the configurations to run, in this order: {','.join(map(str, known))} "
+        "(default all, or <= floor(32/(K+1)) with --spec K)",
     )
     parser.add_argument(
         "--tokens",

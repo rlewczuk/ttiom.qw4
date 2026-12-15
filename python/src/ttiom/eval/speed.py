@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ttiom.eval import prompt, telemetry
+from ttiom.eval import prompt, spec, telemetry
 from ttiom.eval.report import write_report
 from ttiom.eval.runs import RunError, Session, fake_ids
 from ttiom.models import ModelData
@@ -18,6 +18,7 @@ KEYS = (
     "prompt_tokens",
     "prefill_tok_s",
     "decode_tok_s_median",
+    "decode_tok_s_rate",
     "decode_ms_p10",
     "decode_ms_p50",
     "decode_ms_p90",
@@ -69,8 +70,10 @@ def decode_stats(ms: list[float]) -> dict:
     if len(steps) != DECODE_STEPS:
         raise RunError(f"{len(ms)} tokens, expected {MAX_TOKENS}")
     p10, p50, p90 = (float(x) for x in np.percentile(steps, [10, 50, 90]))
+    total_ms = float(steps.sum())
     return {
-        "decode_tok_s_median": 1000 / p50,
+        "decode_tok_s_median": 1000 / p50 if p50 > 0 else None,
+        "decode_tok_s_rate": DECODE_STEPS / (total_ms / 1000.0) if total_ms > 0 else None,
         "decode_ms_p10": p10,
         "decode_ms_p50": p50,
         "decode_ms_p90": p90,
@@ -89,12 +92,17 @@ def _median(values: list) -> float | None:
 
 def _table(r: dict) -> list[str]:
     hot = "n/a" if r["hot_share"] is None else f"{100 * r['hot_share']:.1f}%"
-    return [
-        "| prefill tok/s | decode tok/s (median) | decode ms p10 | p50 | p90 | Hot share |",
-        "|---|---|---|---|---|---|",
-        f"| {r['prefill_tok_s']:.1f} | {r['decode_tok_s_median']:.2f} | {r['decode_ms_p10']:.2f} | "
+    med = "n/a" if r["decode_tok_s_median"] is None else f"{r['decode_tok_s_median']:.2f}"
+    rate = "n/a" if r["decode_tok_s_rate"] is None else f"{r['decode_tok_s_rate']:.2f}"
+    lines = [
+        "| prefill tok/s | decode tok/s (rate) | decode tok/s (median) | decode ms p10 | p50 | p90 | Hot share |",
+        "|---|---|---|---|---|---|---|",
+        f"| {r['prefill_tok_s']:.1f} | {rate} | {med} | {r['decode_ms_p10']:.2f} | "
         f"{r['decode_ms_p50']:.2f} | {r['decode_ms_p90']:.2f} | {hot} |",
     ]
+    if r.get("spec") and r["spec"].get("k") is not None:
+        lines += ["", f"- spec: {spec.format_summary(r['spec'])}"]
+    return lines
 
 
 _NOT_SUMMED = ("steps", "demand_ms_p50", "demand_ms_p50_uploading")
@@ -152,7 +160,7 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError(f"--cache-mark {mark}: not in 1..{n_ids - 1}")
     cache = None if mark is None else {"marks": [mark]}  # a tokens prompt: boundary b is position b
     out = session.out / "default"
-    per_run, config = [], None
+    per_run, finals, config = [], [], None
     for n in range(1, args.runs + 1):
         with session.engine("default") as r:
             if tokens is None:
@@ -172,6 +180,7 @@ def run(args: argparse.Namespace) -> int:
                     raise TimeoutError(f"run {n}: the deadline passed while decoding")
             config = config or r.engine.config["config"]
         final = gen.final
+        finals.append(final)
         lines = [
             {"type": "token", "id": gen.id, "token": t.token, "text": t.text, "ms": t.ms, "run": n} for t in gen.tokens
         ]
@@ -185,6 +194,7 @@ def run(args: argparse.Namespace) -> int:
                 "hot_share": _hot_share(final["stats"]),
                 "breakdown": run_breakdown(final),
                 "telemetry": telemetry.telemetry(final),
+                "spec": spec.pool([final]),
             }
         )
     results = {k: _median([p[k] for p in per_run]) for k in KEYS}
@@ -192,17 +202,19 @@ def run(args: argparse.Namespace) -> int:
     results["decode_steps"] = DECODE_STEPS
     results["breakdown"] = _breakdown_median([p["breakdown"] for p in per_run])
     results["telemetry"] = telemetry.median([p["telemetry"] for p in per_run])
+    results["spec"] = spec.pool(finals)
     results["per_run"] = per_run
     results["cache_mark"] = mark
     configs = [{"name": "default", "config": config, "results": results}]
-    headline = {k: results[k] for k in ("prefill_tok_s", "decode_tok_s_median")}
+    headline = {k: results[k] for k in ("prefill_tok_s", "decode_tok_s_median", "decode_tok_s_rate")}
     columns = [(f"run {n}", p["telemetry"]) for n, p in enumerate(per_run, 1)] + [("median", results["telemetry"])]
     lines = [*_table(results), *_breakdown_table(results["breakdown"])]
     lines += ["", "Telemetry (per run and median):", "", *telemetry.table(columns)]
     write_report(session, configs, headline, lines)
+    rate = "n/a" if results["decode_tok_s_rate"] is None else f"{results['decode_tok_s_rate']:.2f}"
+    med = "n/a" if results["decode_tok_s_median"] is None else f"{results['decode_tok_s_median']:.2f}"
     print(
-        f"prefill {results['prefill_tok_s']:.1f} tok/s  decode {results['decode_tok_s_median']:.2f} tok/s "
-        f"(median of {args.runs})"
+        f"prefill {results['prefill_tok_s']:.1f} tok/s  decode {rate} tok/s (median gap {med}, median of {args.runs})"
     )
     print(f"wrote {session.out}")
     return 0

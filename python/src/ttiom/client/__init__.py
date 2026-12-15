@@ -118,6 +118,7 @@ def build_command(
     model=None,
     *,
     engine=None,
+    drafter=None,
     config=None,
     sets=(),
     fake=False,
@@ -129,8 +130,8 @@ def build_command(
     cpus=None,
 ) -> list[str]:
     """The argv Engine runs: [device-run --device --ram [--timeout S] --] [SCOPE] [taskset -c CPUS] ENGINE
-    [--model F] [--config F] [--set K=V]... [--fake-backend]. With fake, neither device-run nor a GGUF model.
-    With scope_unit, SCOPE is scope_argv(scope_unit, memory_max): the engine alone in a memory-capped user scope
+    [--model F] [--drafter F] [--config F] [--set K=V]... [--fake-backend]. With fake, neither device-run nor a GGUF
+    model. With scope_unit, SCOPE is scope_argv(scope_unit, memory_max): the engine alone in a memory-capped user scope
     (systemd-run and taskset exec in place, so the engine keeps the PID device-run started). memory_max "default"
     (ttiom-eval --cap-gib default) makes SCOPE `<python> -P -m ttiom.eval.default_cap --unit=<scope_unit> --`, which
     reads the cap inside device-run's job, after its locks are held, and execs scope_argv with it. log_dir is
@@ -153,6 +154,8 @@ def build_command(
     argv.append(str(engine if engine is not None else root / "build" / "ttiom"))
     if not fake:
         argv += ["--model", str(model if model is not None else paths.model())]
+    if drafter is not None:
+        argv += ["--drafter", str(drafter)]
     if config is not None:
         argv += ["--config", str(config)]
     argv += _set_args(sets)
@@ -195,6 +198,7 @@ class Engine:
         model=None,
         *,
         engine=None,
+        drafter=None,
         config=None,
         sets=(),
         fake=False,
@@ -208,6 +212,7 @@ class Engine:
         self.cmd = build_command(
             model,
             engine=engine,
+            drafter=drafter,
             config=config,
             sets=sets,
             fake=fake,

@@ -7,15 +7,16 @@ import json
 import numpy as np
 import pytest
 
-from ttiom.eval import cli, telemetry
+from ttiom.eval import cli, spec, telemetry
 from ttiom.eval.runs import RunError
 from ttiom.eval.speed import decode_stats, run_breakdown
 
+from .conftest import SPEED, write_stub
 from .test_quality import COMMON
 
 RESULTS = (
-    "prompt_tokens prefill_tok_s decode_tok_s_median decode_ms_p10 decode_ms_p50 decode_ms_p90 decode_ms_mean "
-    "decode_steps hot_share"
+    "prompt_tokens prefill_tok_s decode_tok_s_median decode_tok_s_rate decode_ms_p10 decode_ms_p50 decode_ms_p90 "
+    "decode_ms_mean decode_steps hot_share"
 ).split()
 # final.timings.breakdown's fields per phase (docs/ENGINE-JSONL.md § stdout), as per_run[i].breakdown carries them.
 COMPONENTS = (
@@ -76,13 +77,13 @@ def test_report_tree_and_history(one):
     assert set(COMMON) <= set(summary) and summary["kind"] == "speed"
     [c] = summary["configs"]
     assert c["name"] == "default" and c["config"]["placement.profile.shipped_only"] is True
-    assert list(c["results"]) == [*RESULTS, "breakdown", "telemetry", "per_run", "cache_mark"]
+    assert list(c["results"]) == [*RESULTS, "breakdown", "telemetry", "spec", "per_run", "cache_mark"]
     [line] = (tmp / "data" / "eval" / "history.jsonl").read_text().splitlines()
     h = json.loads(line)
     assert h["kind"] == "speed"
     assert (h["engines"], h["fake"]) == (1, True) and isinstance(h["wall_s"], int) and h["wall_s"] >= 0
     assert summary["out"] == str(out) == h["out"]
-    assert h["headline"] == {k: c["results"][k] for k in ("prefill_tok_s", "decode_tok_s_median")}
+    assert h["headline"] == {k: c["results"][k] for k in ("prefill_tok_s", "decode_tok_s_median", "decode_tok_s_rate")}
     md = (out / "summary.md").read_text()
     assert "prefill tok/s" in md and "Hot share" in md and "PCIe" in md
     assert "| component | prefill ms | % | decode ms/step | % |" in md
@@ -114,13 +115,16 @@ def test_results_recomputed_from_events(one):
         "decode_ms_p90": np.percentile(steps, 90),
         "decode_ms_mean": steps.mean(),
         "decode_tok_s_median": 1000 / np.median(steps),
+        "decode_tok_s_rate": 256 / (steps.sum() / 1000),
     }
     for k, v in want.items():
         assert r[k] == pytest.approx(v, rel=0, abs=1e-9), k
     assert r["prefill_tok_s"] == final["timings"]["prefill_tok_s"]
     assert final["stats"]["routed_picks"] > 0
     assert r["hot_share"] == final["stats"]["hot_picks"] / final["stats"]["routed_picks"]
-    assert r["per_run"] == [{**{k: r[k] for k in RESULTS}, "breakdown": r["breakdown"], "telemetry": r["telemetry"]}]
+    assert r["per_run"] == [
+        {**{k: r[k] for k in RESULTS}, "breakdown": r["breakdown"], "telemetry": r["telemetry"], "spec": r["spec"]}
+    ]
 
 
 def test_breakdown_from_the_final(one):
@@ -227,3 +231,31 @@ def test_cache_mark_is_sent_and_cuts_the_prefill(engine_bin, tmp_path, one):
 def test_cache_mark_outside_the_prompt_is_exit_1(engine_bin, tmp_path, mark):
     code, _ = _speed(engine_bin, tmp_path, "--cache-mark", mark)
     assert code == 1
+
+
+def test_decode_stats_rate_uniform_and_bursts():
+    uniform = decode_stats([500.0, *([100.0] * 256)])
+    assert uniform["decode_tok_s_rate"] == pytest.approx(10.0)
+    assert uniform["decode_tok_s_rate"] == pytest.approx(uniform["decode_tok_s_median"])
+
+    bursts = decode_stats([500.0, *([120.0, 0.0, 0.0, 0.0] * 64)])
+    assert bursts["decode_tok_s_rate"] == pytest.approx(33.3, abs=0.1)
+    assert bursts["decode_tok_s_median"] is None
+
+
+def test_speed_spec_3_fake(engine_bin, tmp_path):
+    code, out = _speed(engine_bin, tmp_path, "--spec", "3")
+    assert code == 0
+    r = json.loads((out / "summary.json").read_text())["configs"][0]["results"]
+    assert list(r["spec"]) == list(spec.FIELDS)
+    assert r["spec"]["k"] == 3 and r["spec"]["drafted"] > 0 and r["spec"]["verify_windows"] > 0
+    assert r["per_run"][0]["spec"] == r["spec"]
+    assert r["decode_tok_s_rate"] > 0
+
+
+def test_speed_stub_without_spec_gives_null_spec(tmp_path):
+    stub = write_stub(tmp_path / "stub", SPEED)
+    code, out = _speed(stub, tmp_path)
+    assert code == 0
+    r = json.loads((out / "summary.json").read_text())["configs"][0]["results"]
+    assert r["spec"] == spec.NULL_SPEC and r["per_run"][0]["spec"] == spec.NULL_SPEC

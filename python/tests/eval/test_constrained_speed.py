@@ -7,7 +7,7 @@ import json
 import pytest
 
 from ttiom.client import Token
-from ttiom.eval import cli
+from ttiom.eval import cli, spec
 from ttiom.eval.constrained_speed import criterion, mask_table, run_figures
 from ttiom.models import by_id
 
@@ -52,6 +52,7 @@ def test_run_figures_reads_the_final_and_the_special_tokens():
         "counted": True,
         "think_end": True,
         "calls": True,
+        "spec": spec.NULL_SPEC,
     }
 
 
@@ -152,3 +153,12 @@ def test_fake_run_summary_md(fake_run):
     assert "| tool | C | 1 |" in md and "| json | U | 2 |" in md
     assert "| K | Requests | mask ms/row median | p90 | per step (K x median) |" in md
     assert "| 32 | 32 |" in md and "GRAMMAR" in md
+
+
+def test_mask_configs_filtered_by_spec_cap():
+    from ttiom.eval import constrained_speed
+
+    assert constrained_speed.mask_configs(None) == ((1, 131072), (8, 16384), (32, 4096))
+    assert constrained_speed.mask_configs(0) == ((1, 131072), (8, 16384), (32, 4096))
+    assert constrained_speed.mask_configs(3) == ((1, 131072), (8, 16384))
+    assert constrained_speed.mask_configs(7) == ((1, 131072),)

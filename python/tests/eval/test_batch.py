@@ -11,8 +11,9 @@ from collections import Counter
 
 import pytest
 
-from ttiom.eval import batch, prompt, telemetry
+from ttiom.eval import batch, prompt, spec, telemetry
 from ttiom.eval.batch import Timeline
+from ttiom.eval.errors import UsageError
 from ttiom.eval.runs import RunError
 from ttiom.models import by_id
 
@@ -95,8 +96,8 @@ def test_speed_figures_by_hand():
     f = batch.speed_figures([A, B], min_tokens=2)
     assert f["aggregate_tok_s"] == pytest.approx(5 / 3)
     assert f["per_session"]["window_tokens"] == [3, 2]
-    assert f["per_session"]["tok_s"] == pytest.approx([1000 / 30, 1000 / 10])
-    assert f["session_tok_s_median"] == pytest.approx((1000 / 30 + 100) / 2)
+    assert f["per_session"]["tok_s"] == pytest.approx([3 / 3.0, 2 / 3.0])
+    assert f["session_tok_s_median"] == pytest.approx((1.0 + 2 / 3) / 2)
     # pooled ms 5, 15, 20, 30, 40: p10 = 5 + 0.4 · 10, p90 = 30 + 0.6 · 10
     assert (f["decode_ms_p10"], f["decode_ms_p50"], f["decode_ms_p90"]) == pytest.approx((9, 20, 36))
     assert f["per_session"]["ttft_ms"] == pytest.approx([1000, 2000])
@@ -211,7 +212,7 @@ def test_reader_rate():
 
 # --- the reports --fake
 
-SPEED_RESULTS = [*batch.SPEED_KEYS, "per_session", "telemetry"]
+SPEED_RESULTS = [*batch.SPEED_KEYS, "per_session", "telemetry", "spec"]
 QUALITY_RESULTS = {*batch.QUALITY_KEYS, "segments"}
 
 
@@ -245,7 +246,13 @@ def speed(engine_bin, tmp_path_factory):
 def test_batch_speed_report(speed):
     tmp, out, summary = speed
     assert summary["kind"] == "batch-speed"
-    assert [c["name"] for c in summary["configs"]] == ["sessions-1", "sessions-8", "sessions-32"]
+    assert [c["name"] for c in summary["configs"]] == [
+        "sessions-1",
+        "sessions-2",
+        "sessions-4",
+        "sessions-8",
+        "sessions-32",
+    ]
     for c, (n, context) in zip(summary["configs"], batch.SPEED_CONFIGS, strict=True):
         r = c["results"]
         assert list(r) == SPEED_RESULTS
@@ -265,7 +272,7 @@ def test_batch_speed_report(speed):
     assert json.loads(line)["kind"] == "batch-speed"
     md = (out / "summary.md").read_text().splitlines()
     assert "| 32 | 4096 |" in "\n".join(md)
-    head = md.index("| field | sessions-1 | sessions-8 | sessions-32 |")
+    head = md.index("| field | sessions-1 | sessions-2 | sessions-4 | sessions-8 | sessions-32 |")
     assert md[head - 2] == "Telemetry (each configuration's requests pooled):"
     columns = [(c["name"], c["results"]["telemetry"]) for c in summary["configs"]]
     assert md[head : head + 23] == telemetry.table(columns)
@@ -380,12 +387,12 @@ def test_batch_speed_on_a_protocol_1_build(tmp_path):
 def test_batch_speed_sessions_argument():
     assert batch.sessions_arg("32,1") == (1, 32)  # in SPEED_CONFIGS order
     assert batch.sessions_arg("8") == (8,)
-    for bad in ("4", "1,1", "", "x", "1,"):
+    for bad in ("3", "1,1", "", "x", "1,"):
         with pytest.raises(argparse.ArgumentTypeError):
             batch.sessions_arg(bad)
     from ttiom.eval import cli
 
-    for bad in ("4", "1,1"):
+    for bad in ("3", "1,1"):
         assert cli.main(["batch-speed", "--fake", "--sessions", bad]) == 2
 
 
@@ -527,3 +534,68 @@ def test_generators_stop_cancels_every_live_generation(generators, monkeypatch):
     assert not stopper.is_alive(), "stop() did not end the live generations"
     assert gens.generations == gens.count
     assert [f["finish_reason"] for f in gens.finals] == ["cancel"] * gens.count
+
+
+def test_resolve_sessions_and_spec_cap(tmp_path, capsys):
+    assert batch.SPEED_CONFIGS == ((1, 131072), (2, 65536), (4, 32768), (8, 16384), (32, 4096))
+    assert batch.resolve_sessions(None, None) == (1, 2, 4, 8, 32)
+    assert batch.resolve_sessions(None, 0) == (1, 2, 4, 8, 32)
+    assert batch.resolve_sessions(None, 3) == (1, 2, 4, 8)
+    with pytest.raises(UsageError, match="32.*8"):
+        batch.resolve_sessions((8, 32), 3)
+    code = _cli(tmp_path, ["batch-speed", "--fake", "--spec", "3", "--sessions", "8,32", "--out", str(tmp_path / "o")])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "32" in err and "8" in err
+
+
+def test_batch_speed_spec_3_fake(engine_bin, tmp_path):
+    out = tmp_path / "out"
+    argv = [
+        "batch-speed",
+        "--fake",
+        "--engine",
+        str(engine_bin),
+        "--out",
+        str(out),
+        "--spec",
+        "3",
+        "--sessions",
+        "1,2,4",
+        "--tokens",
+        "64",
+        "--set",
+        "fake.step_ms=1",
+    ]
+    assert _cli(tmp_path, argv) == 0
+    summary = json.loads((out / "summary.json").read_text())
+    assert [(c["results"]["sessions"], c["results"]["context_length"]) for c in summary["configs"]] == [
+        (1, 131072),
+        (2, 65536),
+        (4, 32768),
+    ]
+    for c in summary["configs"]:
+        s = c["results"]["spec"]
+        assert list(s) == list(spec.FIELDS)
+        assert s["k"] == 3 and s["drafted"] > 0 and s["verify_windows"] > 0
+
+
+def test_batch_speed_spec_3_default_sessions_runs_1_2_4_8(engine_bin, tmp_path):
+    out = tmp_path / "out"
+    argv = [
+        "batch-speed",
+        "--fake",
+        "--engine",
+        str(engine_bin),
+        "--out",
+        str(out),
+        "--spec",
+        "3",
+        "--tokens",
+        "64",
+        "--set",
+        "fake.step_ms=1",
+    ]
+    assert _cli(tmp_path, argv) == 0
+    summary = json.loads((out / "summary.json").read_text())
+    assert [c["name"] for c in summary["configs"]] == ["sessions-1", "sessions-2", "sessions-4", "sessions-8"]

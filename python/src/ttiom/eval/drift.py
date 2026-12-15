@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from ttiom import paths
+from ttiom.eval import spec
 from ttiom.eval.quality import _positive
 from ttiom.eval.report import write_report, write_text
 from ttiom.eval.runs import RunError, Session, fake_ids
@@ -239,6 +240,7 @@ def run(args: argparse.Namespace) -> int:
                 "finish_reason": done.final.get("finish_reason"),
                 "decode_tok_s": timings.get("decode_tok_s"),
                 "rows": [b - 1, b - 2 + t],
+                "spec": spec.pool([done.final]),
             }
             if base_summary is not None:
                 d_base = base_depths[k - 1]["tokens"]

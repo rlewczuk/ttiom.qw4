@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from ttiom.eval import cli
+from ttiom.eval import cli, spec
 from ttiom.eval.drift import boundaries, depths, first_difference, forced_metrics
 from ttiom.eval.runs import RunError
 from ttiom.models import by_id
@@ -175,3 +175,15 @@ def test_refused_without_a_generation_prompt_or_the_prompt_cache(first, tmp_path
         mp.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
         assert cli.main(argv + [x for s in sets for x in ("--set", s)]) == 1
     assert message in capsys.readouterr().err
+
+
+def test_drift_spec_3_records_spec_per_depth(first, tmp_path):
+    _, ids, _ = first
+    out = tmp_path / "spec3"
+    assert _drift(tmp_path, ids, out, "--spec", "3") == 0
+    s = json.loads((out / "summary.json").read_text())
+    depths_ = s["configs"][0]["results"]["depths"]
+    assert len(depths_) == 3
+    for d in depths_:
+        assert list(d["spec"]) == list(spec.FIELDS)
+        assert d["spec"]["k"] == 3 and d["spec"]["drafted"] > 0 and d["spec"]["verify_windows"] > 0

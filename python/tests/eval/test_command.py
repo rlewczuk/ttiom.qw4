@@ -41,6 +41,99 @@ def test_usage_errors():
     assert cli.main([]) == 2
     assert cli.main(["quality", "--set", "no-equals"]) == 2
     assert cli.main(["quality", "--timeout", "0"]) == 2
+    assert cli.main(["quality", "--spec", "-1"]) == 2
+    assert cli.main(["quality", "--spec", "abc"]) == 2
+
+
+def test_spec_and_drafter_command(tmp_path):
+    # Every command accepts --spec and --drafter; absent leaves argv unchanged.
+    extra = {"abba": ["--kind", "speed"], "retrieval": ["--sample", "/s"]}
+    for kind in cli.COMMANDS:
+        args = cli.parser().parse_args([kind, *extra.get(kind, ()), "--spec", "3", "--drafter", "/m/mtp.gguf"])
+        assert args.spec == 3 and str(args.drafter) == "/m/mtp.gguf", kind
+    # With --spec and --drafter: --drafter FILE in argv, --set spec=K after every --set entry.
+    args = cli.parser().parse_args(
+        [
+            "speed",
+            "--model",
+            "/m/d.gguf",
+            "--drafter",
+            "/m/mtp.gguf",
+            "--set",
+            "a=1",
+            "--set",
+            "spec=1",
+            "--spec",
+            "3",
+            "--out",
+            str(tmp_path),
+        ]
+    )
+    session = Session("speed", args)
+    argv = session.command([("k.v", 2)])
+    assert argv[6:] == [
+        str(ENGINE),
+        "--model",
+        "/m/d.gguf",
+        "--drafter",
+        "/m/mtp.gguf",
+        "--set",
+        "a=1",
+        "--set",
+        "spec=1",
+        "--set",
+        "spec=3",
+        "--set",
+        "k.v=2",
+        "--set",
+        "placement.profile.shipped_only=true",
+    ]
+    # When keys explicitly sets spec (e.g. spec-identity's spec0), --spec is not duplicated.
+    argv0 = session.command([("spec", 0)])
+    assert argv0[6:] == [
+        str(ENGINE),
+        "--model",
+        "/m/d.gguf",
+        "--drafter",
+        "/m/mtp.gguf",
+        "--set",
+        "a=1",
+        "--set",
+        "spec=1",
+        "--set",
+        "spec=0",
+        "--set",
+        "placement.profile.shipped_only=true",
+    ]
+
+
+def test_usage_error_exits_2(monkeypatch, capsys):
+    from ttiom.eval.errors import UsageError
+
+    def boom(_args):
+        raise UsageError("bad combination")
+
+    monkeypatch.setitem(cli.COMMANDS, "speed", cli.Command("h", cli.COMMANDS["speed"].add_arguments, boom, 60))
+    assert cli.main(["speed"]) == 2
+    assert "bad combination" in capsys.readouterr().err
+
+
+def test_write_report_records_spec_and_drafter_options(tmp_path, monkeypatch):
+    from ttiom.eval.runs import Record
+
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
+    out = tmp_path / "out"
+    out.mkdir()
+    args = cli.parser().parse_args(["speed", "--fake", "--spec", "3", "--drafter", "/m/mtp.gguf", "--out", str(out)])
+    session = Session("speed", args)
+    build = {"ttiom_commit": "abc", "ttiom_dirty": False, "tt_metal_commit": "def"}
+    session.records.append(Record("default", ["ttiom"], {"build": build, "config": {}}, []))
+    summary = report.write_report(
+        session, [{"name": "default", "config": {}, "results": {}}], {}, [], {"options": {"last": 10}}
+    )
+    assert summary["options"] == {"last": 10, "spec": 3, "drafter": "/m/mtp.gguf"}
+    on_disk = json.loads((out / "summary.json").read_text())
+    assert on_disk["options"] == {"last": 10, "spec": 3, "drafter": "/m/mtp.gguf"}
 
 
 def test_write_json_leaves_no_tmp(tmp_path):

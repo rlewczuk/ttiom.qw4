@@ -46,8 +46,8 @@ def test_default_plan_is_6_cells_by_3_kinds_in_order(tmp_path):
     assert [x.kind for x in p[:3]] == ["speed", "batch-speed", "quality"]
     assert [(x.cell.name, x.kind) for x in p] == [(c, k) for c in cells for k in ("speed", "batch-speed", "quality")]
     assert all(x.dir == tmp_path / x.cell.name / x.kind for x in p)
-    assert sum(x.engines for x in p) == 42
-    assert sum(x.engines for x in _plan(tmp_path, "--speed-runs", "1")) == 30
+    assert sum(x.engines for x in p) == 54
+    assert sum(x.engines for x in _plan(tmp_path, "--speed-runs", "1")) == 42
 
 
 def test_cells_and_kinds_keep_their_order(tmp_path):
@@ -85,6 +85,10 @@ def test_argvs(tmp_path):
     [x] = _plan(tmp_path, "--cells", "16:128:mxfp4", "--kinds", "quality")
     assert x.argv[4:] == ["--configs", "default", "--cap-gib", "128", "--cores", "16"]
     assert cli.parser().parse_args(x.argv).timeout == cli.COMMANDS["quality"].timeout_s
+    # --spec and --drafter are forwarded to each child kind
+    [x] = _plan(tmp_path, "--cells", "16:128:mxfp4", "--kinds", "speed", "--spec", "3", "--drafter", "/m/mtp.gguf")
+    assert "--spec" in x.argv and x.argv[x.argv.index("--spec") + 1] == "3"
+    assert "--drafter" in x.argv and x.argv[x.argv.index("--drafter") + 1] == "/m/mtp.gguf"
 
 
 @pytest.mark.parametrize(
@@ -148,7 +152,7 @@ def test_dry_run_prints_the_plan_and_writes_nothing(tmp_path, monkeypatch, capsy
     assert sum(1 for line in lines if line.startswith(("8c-", "16c-"))) == 18
     assert lines[0].startswith("8c-64-mxfp4/speed ") and lines[1].startswith("8c-64-mxfp4/batch-speed ")
     assert lines[17].startswith("16c-default-mxfp4/quality ")
-    assert "engines: 42" in text and "speed: no estimate" in text
+    assert "engines: 54" in text and "speed: no estimate" in text
     assert not (tmp_path / "data").exists()
     # with --out, the directories are its; --cells narrows; --speed-runs 1
     out = tmp_path / "out"
@@ -160,7 +164,7 @@ def test_dry_run_prints_the_plan_and_writes_nothing(tmp_path, monkeypatch, capsy
         ["16c-default-mxfp4/batch-speed", str(out / "16c-default-mxfp4" / "batch-speed")],
         ["16c-default-mxfp4/quality", str(out / "16c-default-mxfp4" / "quality")],
     ]
-    assert "engines: 5" in lines
+    assert "engines: 7" in lines
     assert not out.exists() and not (tmp_path / "data").exists()
 
 

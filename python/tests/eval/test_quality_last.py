@@ -87,7 +87,7 @@ def test_last_keeps_the_last_n_positions_and_holds_no_dropped_event(files, tmp_p
     assert s.dropped == 2935 and len(s.events) == 64
     assert [m["type"] for m in sent] == ["score"] and "start" not in sent[0]
     summary = json.loads((out / "summary.json").read_text())
-    assert summary["options"] == {"last": 64, "first": None, "prefix_prefill": False}
+    assert summary["options"] == {"last": 64, "first": None, "prefix_prefill": False, "spec": None, "drafter": None}
     assert summary["configs"][0]["results"]["positions"] == 64
     assert reads[files[1]] == list(range(2935, 2999))
     assert "long" in (out / "default" / "compare.txt").read_text()

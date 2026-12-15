@@ -193,10 +193,10 @@ def test_statistic_none_metric_is_null():
 def test_statistics_only_over_complete_rounds():
     from ttiom.eval import abba
 
-    full = {s: {"decode_tok_s_median": 10.0, "prefill_tok_s": 100.0} for s in (1, 2, 3, 4)}
+    full = {s: {"decode_tok_s_median": 10.0, "decode_tok_s_rate": 10.0, "prefill_tok_s": 100.0} for s in (1, 2, 3, 4)}
     part = {1: full[1], 2: full[2]}
     stats = abba.statistics("speed", [full, part])
-    assert list(stats) == ["decode_tok_s_median", "prefill_tok_s"]
+    assert list(stats) == ["decode_tok_s_median", "decode_tok_s_rate", "prefill_tok_s"]
     assert stats["prefill_tok_s"]["ratios"] == [1.0] and stats["prefill_tok_s"]["gain"] == 0.0
     none = abba.statistics("speed", [part])["prefill_tok_s"]
     assert (none["ratios"], none["gain"], none["noise"], none["beyond_noise"]) == ([], None, None, None)
@@ -209,7 +209,11 @@ def test_metrics_from_a_kind_summary():
     assert abba.metrics("batch-speed", batch) == {"aggregate_tok_s": 7.5}
     quality = {"configs": [{"name": "default", "results": {"kl": 0.08, "top1": 0.9}}]}
     assert abba.metrics("quality", quality) == {"kl": 0.08, "top1": 0.9}
-    assert abba.metrics("speed", {"configs": []}) == {"decode_tok_s_median": None, "prefill_tok_s": None}
+    assert abba.metrics("speed", {"configs": []}) == {
+        "decode_tok_s_median": None,
+        "decode_tok_s_rate": None,
+        "prefill_tok_s": None,
+    }
 
 
 # --- end to end --fake
@@ -261,29 +265,33 @@ def test_abba_speed_end_to_end(engine_bin, tmp_path, monkeypatch, quiet_machine,
     ]  # fmt: skip
     for r in runs:
         assert r["reason"] is None and r["out"] == str(out / f"r{r['round']}-{r['slot']}-{r['arm']}")
-        assert set(r["metrics"]) == {"decode_tok_s_median", "prefill_tok_s"}
+        assert set(r["metrics"]) == {"decode_tok_s_median", "decode_tok_s_rate", "prefill_tok_s"}
         assert all(v > 0 for v in r["metrics"].values())
         assert list(r["telemetry"]) == list(telemetry.FIELDS)
         assert r["memory"]["cap_bytes"] == 2**30 and r["memory"]["oom_killed"] is False
         assert {"start", "end"} <= set(r["machine"])
     st = summary["statistics"]
-    assert list(st) == ["decode_tok_s_median", "prefill_tok_s"]
+    assert list(st) == ["decode_tok_s_median", "decode_tok_s_rate", "prefill_tok_s"]
     for s in st.values():
         assert len(s["ratios"]) == 1 and s["gain"] == pytest.approx(s["ratios"][0] - 1)
         assert s["noise"] >= 0 and s["beyond_noise"] == (abs(s["gain"]) > s["noise"])
     md = (out / "summary.md").read_text().splitlines()
     head = next(i for i, line in enumerate(md) if line.startswith("| round | slot | arm |"))
     assert [line.split(" | ")[3] for line in md[head + 2 : head + 6]] == names
-    assert "| decode_tok_s_median | prefill_tok_s | Hot | Host Cache | Offline |" in md[head]
+    assert "| decode_tok_s_median | decode_tok_s_rate | prefill_tok_s | Hot | Host Cache | Offline |" in md[head]
     assert md[head + 2 : head + 6] == abba._runs_table("speed", runs)[2:]
     stat = next(i for i, line in enumerate(md) if line.startswith("| metric | direction |"))
-    assert [line.split(" | ")[0] for line in md[stat + 2 : stat + 4]] == ["| decode_tok_s_median", "| prefill_tok_s"]
+    assert [line.split(" | ")[0] for line in md[stat + 2 : stat + 5]] == [
+        "| decode_tok_s_median",
+        "| decode_tok_s_rate",
+        "| prefill_tok_s",
+    ]
     assert any(line.startswith("- arm B: ") and "host.decode_spin_us=5000" in line for line in md)
     history = _history(tmp_path)
     assert [h["kind"] for h in history] == ["speed"] * 4 + ["abba"]
     assert [(h["engines"], h["fake"]) for h in history] == [(1, True)] * 4 + [(4, True)]
     assert all(isinstance(h["wall_s"], int) and h["wall_s"] >= 0 for h in history)
-    assert set(history[-1]["headline"]) == {"decode_tok_s_median", "prefill_tok_s"}
+    assert set(history[-1]["headline"]) == {"decode_tok_s_median", "decode_tok_s_rate", "prefill_tok_s"}
     assert set(history[-1]["headline"]["prefill_tok_s"]) == {"gain", "noise", "beyond_noise"}
 
 
@@ -332,3 +340,26 @@ def test_abba_stops_at_a_failed_run(engine_bin, tmp_path, monkeypatch, capsys, q
     md = (out / "summary.md").read_text()
     assert "| oom_killed: engine run default: OOM-killed in u.scope |" in md
     assert [h["kind"] for h in _history(tmp_path)] == ["speed", "speed"]  # no abba line
+
+
+def test_abba_batch_speed_sessions_4_and_spec_forwarding(tmp_path):
+    from ttiom.eval import abba
+
+    [a, *_] = _plan(
+        tmp_path,
+        "--kind",
+        "batch-speed",
+        "--rounds",
+        "1",
+        "--sessions",
+        "4",
+        "--spec",
+        "3",
+        "--drafter",
+        "/m/mtp.gguf",
+    )
+    assert a.argv[4:6] == ["--sessions", "4"]
+    assert "--spec" in a.argv and a.argv[a.argv.index("--spec") + 1] == "3"
+    assert "--drafter" in a.argv and a.argv[a.argv.index("--drafter") + 1] == "/m/mtp.gguf"
+    summary = {"configs": [{"name": "sessions-4", "results": {"aggregate_tok_s": 12.5}}]}
+    assert abba.metrics("batch-speed", summary, sessions=4) == {"aggregate_tok_s": 12.5}

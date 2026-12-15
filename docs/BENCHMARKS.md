@@ -169,8 +169,9 @@ uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --cold --runs 3 
 uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --cold --runs 3 --cores 16 --cap-gib 160 --set context_length=262144 --ids fill-260096.prompt.json --timeout 1800
 uv run --project python ttiom-eval quality --model "$TTIOM_MODEL" --timeout 3600            # KL, top-1 and perplexity against the Teacher
 uv run --project python ttiom-eval repro --model "$TTIOM_MODEL" --timeout 1350              # Reproducible Mode gives the same tokens
-uv run --project python ttiom-eval batch-speed --model "$TTIOM_MODEL" --timeout 3600        # 1, 8 and 32 concurrent requests
+uv run --project python ttiom-eval batch-speed --model "$TTIOM_MODEL" --timeout 3600        # 1, 2, 4, 8 and 32 concurrent requests
 uv run --project python ttiom-eval batch-quality --model "$TTIOM_MODEL" --timeout 3600      # quality at sessions=1 and at 32, idle and loaded
+uv run --project python ttiom-eval spec-identity --model "$TTIOM_MODEL" --spec 3 --timeout 7200  # token-for-token check of --spec K vs 0
 ```
 
 Each engine run is its own `scripts/device-run --device --ram` job, which the tool starts. `quality` and `repro` run two engines each. The ctest entries `batch_bench` and `batch_quality` (label `model`) run the batch commands under `scripts/device-run`.
@@ -179,16 +180,18 @@ Each engine run is its own `scripts/device-run --device --ram` job, which the to
 |:--|:--|
 | `--out DIR` | the report directory |
 | `--set K=V` | an engine key for every run, repeatable |
+| `--spec K` | Draft Length (`--set spec=K`, after every `--set`; default 3 on `spec-identity`) |
+| `--drafter FILE` | the Drafter layer's GGUF passed as `--drafter FILE` to every engine |
 | `--runs N` | `speed`: N fresh engines, the results their median |
 | `--timeout S` | per engine job; lock waits come on top |
 | `--cold` | wait for a quiet machine and drop the Model Directory from the page cache before each engine |
 | `--cap-gib N\|default` | run each engine under that memory cap, in a cgroup |
 | `--cores 8\|16` | 8 pins the engine to the first 8 cores of CPU 0's L3 |
-| `--configs`, `--sessions` | `quality`: the configurations (`default`, `cpu-repro`); `batch-speed`: a subset of 1, 8, 32 |
-| `--teacher-set NAME` | `quality`, `batch-quality`: the Teacher set (default `set`; also `long`) |
+| `--configs`, `--sessions` | `quality`: the configurations (`default`, `cpu-repro`); `batch-speed`: a subset of 1, 2, 4, 8, 32 (capped at ⌊32/(K+1)⌋ under `--spec K`) |
+| `--teacher-set NAME` | `quality`, `batch-quality`, `spec-identity`: the Teacher set (default `set`, or `long` for `spec-identity`) |
 
 The speed prompts are committed in `python/src/ttiom/eval/data/qwen4/`; `uv run --project python ttiom-quality speed-ids --model qwen4 [--prompt-tokens 32768]` rewrites an ids file from its text.
 
-More commands: `matrix` (cores × cap × Host Form, resumable, `--dry-run`), `abba` (paired comparison of two settings or builds), `retrieval` (planted-fact retrieval at 512k/1M in Reproducible Mode), `cache-restore`, `server-speed`, `constrained-speed`, `drift`; `ttiom-eval <command> --help`, and `docs/PERF.md` for the method. Exit 0: the tool completed, whatever the numbers; 1: a tool or engine failure; 2: a usage error.
+More commands: `matrix` (cores × cap × Host Form, resumable, `--dry-run`), `abba` (paired comparison of two settings or builds), `retrieval` (planted-fact retrieval at 512k/1M in Reproducible Mode), `cache-restore`, `server-speed`, `constrained-speed`, `drift`, `spec-identity` (token-for-token speculation check with top-2 margins on divergences); `ttiom-eval <command> --help`, and `docs/PERF.md` for the method. Exit 0: the tool completed, whatever the numbers; 1: a tool or engine failure; 2: a usage error.
 
 Every report goes to `$TTIOM_DATA_DIR/eval/<YYYYMMDD-HHMMSS>-<kind>/` (or `--out`): `summary.json` and `summary.md`, each configuration's engine events, and a line in `$TTIOM_DATA_DIR/eval/history.jsonl`. `host.memlock_ok` is false when a run had `memory.lock_host_variants` off; where the machine has swap that can change its speed. For a long run turn off systemd-oomd (`docs/SETUP.md`).

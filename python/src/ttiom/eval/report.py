@@ -108,6 +108,12 @@ def write_report(
     event. Returns the summary."""
     build = session.records[0].config["build"]
     configs = [{**c, "machine": machine(session, c["name"]), "memory": memory(session, c["name"])} for c in configs]
+    extra_copy = dict(extra or {})
+    options = {
+        **extra_copy.pop("options", {}),
+        "spec": session.spec,
+        "drafter": None if session.drafter is None else str(session.drafter),
+    }
     summary = {
         "kind": session.kind,
         "started": session.started.isoformat(),
@@ -117,9 +123,10 @@ def write_report(
         "model": None if session.model_path is None else str(session.model_path),
         "host": host_facts(session.memlock_ok()),
         "overrides": session.overrides,
+        "options": options,
         "out": str(session.out),
         "configs": configs,
-        **(extra or {}),
+        **extra_copy,
     }
     write_text(session.out / "summary.json", json.dumps(summary, indent=1) + "\n")
     md = [

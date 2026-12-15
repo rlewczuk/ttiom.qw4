@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ttiom.eval import batch, hygiene, server_speed
+from ttiom.eval import batch, hygiene, server_speed, spec
 from ttiom.eval.report import write_report, write_text
 from ttiom.eval.runs import RunError, Session
 from ttiom.models import ModelData
@@ -25,7 +25,17 @@ MIN_TOKENS = 64  # a run counts with at least this many completion tokens
 MIN_COUNTED = 2  # counted runs per side for a verdict
 WARMUP_TOKENS = 32  # the uncounted U before each Request's phases: a fresh engine has no Engram rows cached
 MASK_REQUEST = "json"
+MASK_CONFIGS = ((1, 131072), (8, 16384), (32, 4096))
 FIELDS = (*server_speed.GENERATE_FIELDS, "grammar")
+
+
+def mask_configs(spec_k: int | None) -> tuple[tuple[int, int], ...]:
+    if spec_k is None or spec_k <= 0:
+        return MASK_CONFIGS
+    cap = 32 // (spec_k + 1)
+    return tuple((k, ctx) for k, ctx in MASK_CONFIGS if k <= cap)
+
+
 # GRAMMAR's host figure (its findings.md): one mask on the 129,280-id vocabulary, one thread.
 GRAMMAR_FIGURE = (
     "GRAMMAR's host mask on 129,280 ids: 10.3 ms inside a JSON string (trie walk), ~0.0001 ms on the fast path"
@@ -65,6 +75,7 @@ def run_figures(final: dict, tokens: list, model: ModelData) -> dict:
         "counted": completion >= MIN_TOKENS,
         "think_end": any(tok.special and model.think_end in tok.text for tok in tokens),
         "calls": any(tok.special and any(m in tok.text for m in model.call_markers) for tok in tokens),
+        "spec": spec.pool([final]),
     }
 
 
@@ -269,7 +280,7 @@ def run(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     lines = {}
     configs = []
-    for k, context in batch.SPEED_CONFIGS:
+    for k, context in mask_configs(session.spec):
         keys = [*fake, ("sessions", k), ("context_length", context)]
         if k == 1:
             results, lines = one_session(

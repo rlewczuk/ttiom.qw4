@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from ttiom.client import Engine
-from ttiom.eval import cli, quality
+from ttiom.eval import cli, quality, spec
 from ttiom.eval.runs import fake_ids
 from ttiom.eval.scoring import score_segments
 from ttiom.quality import cli as quality_cli
@@ -113,6 +113,15 @@ def test_compare_txt_and_results(run, summary):
                 "kl_p99": a["kl_p99"],
                 "skipped_share": 0.0,  # the fake backend skips nothing
                 "substituted_share": 0.0,
+                "spec": {
+                    "k": 0,
+                    "drafted": 0,
+                    "accepted": 0,
+                    "acceptance": None,
+                    "acceptance_per_position": [],
+                    "mean_accepted_length": None,
+                    "verify_windows": 0,
+                },
                 "segments": {
                     s: {
                         "positions": v["positions"],
@@ -324,9 +333,39 @@ def test_shares_over_the_finals_routed_picks():
     r = quality._results(c, finals)
     assert r["skipped_share"] == 0.05 and r["substituted_share"] == 0.01
     assert r["nll"] == math.log(2.0)
+    assert r["spec"] == spec.NULL_SPEC
     zero = [{"stats": {"routed_picks": 0, "skipped_picks": 0, "substituted_picks": 0}}]
     assert quality._results(c, zero)["skipped_share"] == 0.0 and quality._results(c, [])["substituted_share"] == 0.0
     # Protocol 1's stats have no skip counters: a build without the skip rule skips nothing.
     v1 = [{"stats": {"routed_picks": 600, "hot_picks": 1, "promotions": 0, "promotion_failures": 0, "evictions": 0}}]
     r = quality._results(c, v1)
-    assert r["skipped_share"] == 0.0 and r["substituted_share"] == 0.0
+    assert r["skipped_share"] == 0.0 and r["substituted_share"] == 0.0 and r["spec"] == spec.NULL_SPEC
+
+
+def test_quality_spec_3_fake_has_zero_drafted(engine_bin, run, tmp_path):
+    _, _, ids, teacher, _ = run
+    out = tmp_path / "qspec"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
+        code = cli.main(
+            [
+                "quality",
+                "--fake",
+                "--engine",
+                str(engine_bin),
+                "--configs",
+                "default",
+                "--spec",
+                "3",
+                "--ids",
+                str(ids),
+                "--teacher",
+                str(teacher),
+                "--out",
+                str(out),
+            ]
+        )
+    assert code == 0
+    r = json.loads((out / "summary.json").read_text())["configs"][0]["results"]
+    assert list(r["spec"]) == list(spec.FIELDS)
+    assert r["spec"]["drafted"] == 0 and r["spec"]["verify_windows"] == 0

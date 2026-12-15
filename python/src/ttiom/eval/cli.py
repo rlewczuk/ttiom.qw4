@@ -24,8 +24,10 @@ from ttiom.eval import (
     retrieval,
     scope,
     server_speed,
+    spec_identity,
     speed,
 )
+from ttiom.eval.errors import UsageError
 from ttiom.eval.runs import RunError
 
 
@@ -36,6 +38,8 @@ class Command:
     run: Callable[[argparse.Namespace], int]  # the exit code
     timeout_s: int | None  # --timeout's default; None: not passed on (abba, matrix: each kind's own)
     cell: bool = True  # whether it takes --cap-gib and --cores (matrix has its own lists)
+    spec_default: int | None = None  # --spec default (spec-identity uses 3)
+    spec_min: int = 0  # minimum allowed --spec (spec-identity requires >= 1)
 
 
 def _seconds(text: str) -> int:
@@ -63,9 +67,31 @@ def _key_value(text: str) -> str:
     return text
 
 
-def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int | None, cell: bool = True) -> None:
+def _spec_type(minimum: int):
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+        if value < minimum:
+            raise argparse.ArgumentTypeError(f"must be >= {minimum}, not {value}")
+        return value
+
+    return parse
+
+
+def add_common(
+    parser: argparse.ArgumentParser,
+    kind: str,
+    timeout_s: int | None,
+    cell: bool = True,
+    *,
+    spec_default: int | None = None,
+    spec_min: int = 0,
+) -> None:
     """The options of every subcommand (Epic spec § ttiom-eval); without `cell`, no --cap-gib and --cores."""
     parser.add_argument("--model", metavar="FILE", type=Path, help="default: $TTIOM_MODEL")
+    parser.add_argument("--drafter", metavar="FILE", type=Path, help="the Drafter layer's GGUF (--drafter)")
     parser.add_argument("--engine", metavar="FILE", type=Path, help="default: build/ttiom")
     parser.add_argument(
         "--out",
@@ -82,6 +108,14 @@ def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int | None
         action="append",
         default=[],
         help="an engine key for every run, before the configuration's own (repeatable)",
+    )
+    parser.add_argument(
+        "--spec",
+        metavar="K",
+        type=_spec_type(spec_min),
+        default=spec_default,
+        help="Draft Length (--set spec=K, after every --set)"
+        + (f"; default {spec_default}" if spec_default is not None else ""),
     )
     parser.add_argument(
         "--timeout",
@@ -186,6 +220,14 @@ COMMANDS: dict[str, Command] = {
         retrieval.run,
         5400,
     ),
+    "spec-identity": Command(
+        "token-for-token identity check of --spec K against --spec 0 with top-2 margins on divergences",
+        spec_identity.add_arguments,
+        spec_identity.run,
+        7200,
+        spec_default=3,
+        spec_min=1,
+    ),
 }
 
 
@@ -195,7 +237,14 @@ def parser() -> argparse.ArgumentParser:
     for name, command in COMMANDS.items():
         s = sub.add_parser(name, help=command.help, description=command.help)
         command.add_arguments(s)
-        add_common(s, name, command.timeout_s, command.cell)
+        add_common(
+            s,
+            name,
+            command.timeout_s,
+            command.cell,
+            spec_default=command.spec_default,
+            spec_min=command.spec_min,
+        )
     return p
 
 
@@ -211,6 +260,9 @@ def main(argv: list[str] | None = None) -> int:
         return e.code if isinstance(e.code, int) else 2
     try:
         return COMMANDS[args.command].run(args)
+    except UsageError as e:
+        print(f"ttiom-eval: error: {e}", file=sys.stderr)
+        return 2
     except ERRORS as e:
         print(f"ttiom-eval: error: {e}", file=sys.stderr)
         return 1
@@ -248,6 +300,8 @@ def run_kind(argv: list[str], out: Path) -> Outcome:
             status = "ok"
     except SystemExit as e:
         reason = f"usage error (exit {e.code})"
+    except UsageError as e:
+        reason = f"usage error: {e}"
     except scope.OomKilled as e:  # before ERRORS: an EngineError
         status, reason = "oom_killed", str(e)
     except hygiene.GateTimeout as e:

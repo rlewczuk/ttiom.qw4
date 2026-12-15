@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ttiom import paths
+from ttiom.eval import spec
 from ttiom.eval.report import write_report
 from ttiom.eval.runs import RunError, Session, fake_ids
 from ttiom.eval.scoring import score_segments
@@ -160,6 +161,7 @@ def _results(c: dict, finals: list[dict] | None = None) -> dict:
         for field in ("skipped", "substituted"):
             n = sum(f["stats"].get(f"{field}_picks", 0) for f in finals)  # none before the skip rule (protocol 1)
             out[f"{field}_share"] = n / routed if routed else 0.0
+        out["spec"] = spec.pool(finals)
     out["segments"] = {name: keys(v) for name, v in c.items() if name != "all"}
     return out
 

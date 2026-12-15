@@ -103,6 +103,9 @@ class Session:
         # An explicit --out is used as is (an existing DIR is reused); the default is claimed, unique per invocation.
         self.out = args.out or claim_dir(paths.data_dir() / "eval", f"{self.started:%Y%m%d-%H%M%S}-{kind}")
         self.overrides = list(args.set)
+        self.spec: int | None = getattr(args, "spec", None)
+        drafter = getattr(args, "drafter", None)
+        self.drafter: Path | None = None if drafter is None else Path(drafter).resolve()
         self.timeout_s = args.timeout
         self.cold = args.cold
         self.cap_gib = args.cap_gib  # int, "default" or None (no scope)
@@ -130,13 +133,17 @@ class Session:
         return data
 
     def _options(self, keys: Iterable, unit: str | None = None, cap_bytes: int | str | None = None) -> dict:
+        keys = list(keys)
+        has_spec = any((k.split("=", 1)[0] if isinstance(k, str) else k[0]) == "spec" for k in keys)
+        spec_key = [("spec", self.spec)] if self.spec is not None and not has_spec else []
         # The cap key after the configuration's, so it wins over a --set of the same key.
         cap_key = [("memory.cap_mib", self.cap_gib * 1024)] if isinstance(self.cap_gib, int) else []
         return {
             "model": self.model_path,
+            "drafter": self.drafter,
             "engine": self.args.engine,
             "config": self.args.config,
-            "sets": [*self.overrides, *keys, *cap_key, FIXED],
+            "sets": [*self.overrides, *spec_key, *keys, *cap_key, FIXED],
             "fake": self.fake,
             "timeout_s": self.timeout_s,
             "scope_unit": unit,

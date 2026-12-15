@@ -152,9 +152,16 @@ def plan(args: argparse.Namespace, out: Path | None) -> list[Planned]:
     the common options, and every --set."""
     out = Path("<out>") if out is None else out
     common = []
-    for option, value in (("--model", args.model), ("--engine", args.engine), ("--config", args.config)):
+    for option, value in (
+        ("--model", args.model),
+        ("--drafter", args.drafter),
+        ("--engine", args.engine),
+        ("--config", args.config),
+    ):
         if value is not None:
             common += [option, str(value)]
+    if args.spec is not None:
+        common += ["--spec", str(args.spec)]
     if args.timeout is not None:
         common += ["--timeout", str(args.timeout)]
     if args.fake:
@@ -460,6 +467,10 @@ def _report(args, out: Path, planned: list[Planned], started: datetime.datetime)
         "finished": _now().isoformat(),
         **header_from(oks),
         "overrides": list(args.set),
+        "options": {
+            "spec": args.spec,
+            "drafter": None if args.drafter is None else str(Path(args.drafter).resolve()),
+        },
         "out": str(out),
         "plan": {
             "cells": names,

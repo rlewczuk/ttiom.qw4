@@ -10,7 +10,7 @@ import statistics as stats
 from pathlib import Path
 
 from ttiom import paths
-from ttiom.eval import telemetry
+from ttiom.eval import batch, telemetry
 from ttiom.eval.report import append_history, header_from, header_lines, history_line, write_text
 from ttiom.eval.runs import claim_dir
 
@@ -26,7 +26,7 @@ KIND_OPTIONS = {
 }
 # Per kind: the configuration the metrics come from, and its metrics with their direction (+1: higher is better).
 METRICS = {
-    "speed": ("default", (("decode_tok_s_median", 1), ("prefill_tok_s", 1))),
+    "speed": ("default", (("decode_tok_s_median", 1), ("decode_tok_s_rate", 1), ("prefill_tok_s", 1))),
     "batch-speed": ("sessions-32", (("aggregate_tok_s", 1),)),
     "quality": ("default", (("kl", -1), ("top1", 1))),
 }
@@ -59,6 +59,14 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
     parser.add_argument("--kind", required=True, choices=KINDS, help="the kind each run runs")
     parser.add_argument("--rounds", metavar="N", type=_rounds, default=2, help="rounds of A, B, B, A (default 2)")
+    parser.add_argument(
+        "--sessions",
+        metavar="N",
+        type=int,
+        choices=[n for n, _ in batch.SPEED_CONFIGS],
+        default=32,
+        help="batch-speed's single Session count and sessions-N configuration (default 32)",
+    )
     for arm in ("a", "b"):
         up = arm.upper()
         parser.add_argument(
@@ -117,17 +125,22 @@ def plan(args: argparse.Namespace, out: Path) -> list[Planned]:
     common += ["--cores", str(args.cores)]
     if args.config is not None:
         common += ["--config", str(args.config)]
+    if args.drafter is not None:
+        common += ["--drafter", str(args.drafter)]
+    if args.spec is not None:
+        common += ["--spec", str(args.spec)]
     if args.timeout is not None:
         common += ["--timeout", str(args.timeout)]
     if args.fake:
         common.append("--fake")
+    kind_options = ("--sessions", str(args.sessions)) if args.kind == "batch-speed" else KIND_OPTIONS[args.kind]
     out_arms = arms(args)
     runs = []
     for k in range(1, args.rounds + 1):
         for slot, arm in SLOTS:
             a = out_arms[arm]
             name = f"r{k}-{slot}-{arm}"
-            argv = [args.kind, "--out", str(out / name), "--cold", *KIND_OPTIONS[args.kind], *common]
+            argv = [args.kind, "--out", str(out / name), "--cold", *kind_options, *common]
             if a["engine"] is not None:
                 argv += ["--engine", a["engine"]]
             if a["model"] is not None:
@@ -142,14 +155,14 @@ def plan(args: argparse.Namespace, out: Path) -> list[Planned]:
 # --- the statistics
 
 
-def _config(kind: str, summary: dict) -> dict | None:
-    name = METRICS[kind][0]
+def _config(kind: str, summary: dict, sessions: int = 32) -> dict | None:
+    name = f"sessions-{sessions}" if kind == "batch-speed" else METRICS[kind][0]
     return next((c for c in summary.get("configs", []) if c.get("name") == name), None)
 
 
-def metrics(kind: str, summary: dict) -> dict:
+def metrics(kind: str, summary: dict, sessions: int = 32) -> dict:
     """The kind's metrics from a run's summary.json; None when missing."""
-    results = (_config(kind, summary) or {}).get("results") or {}
+    results = (_config(kind, summary, sessions) or {}).get("results") or {}
     return {m: results.get(m) for m, _ in METRICS[kind][1]}
 
 
@@ -189,7 +202,7 @@ def _now() -> datetime.datetime:
     return datetime.datetime.now().astimezone().replace(microsecond=0)
 
 
-def _entry(kind: str, p: Planned, out: Path, outcome) -> tuple[dict, dict | None]:
+def _entry(kind: str, p: Planned, out: Path, outcome, sessions: int = 32) -> tuple[dict, dict | None]:
     """A run's summary.json entry, and its kind summary (None when the run failed)."""
     entry = {
         "round": p.round,
@@ -208,8 +221,8 @@ def _entry(kind: str, p: Planned, out: Path, outcome) -> tuple[dict, dict | None
     if outcome.status != "ok":
         return entry, None
     summary = json.loads((out / p.name / "summary.json").read_text())
-    config = _config(kind, summary) or {}
-    entry["metrics"] = metrics(kind, summary)
+    config = _config(kind, summary, sessions) or {}
+    entry["metrics"] = metrics(kind, summary, sessions)
     if kind != "quality":
         entry["telemetry"] = (config.get("results") or {}).get("telemetry")
     entry["memory"] = config.get("memory")
@@ -271,7 +284,7 @@ def run(args: argparse.Namespace) -> int:
     entries, kinds, rounds = [], [], {}
     for p in plan(args, out):
         outcome = cli.run_kind(p.argv, out / p.name)
-        entry, summary = _entry(args.kind, p, out, outcome)
+        entry, summary = _entry(args.kind, p, out, outcome, args.sessions)
         entries.append(entry)
         if summary is None:
             break  # a run that is not ok ends the invocation
@@ -285,6 +298,11 @@ def run(args: argparse.Namespace) -> int:
         "finished": _now().isoformat(),
         **header_from(kinds),
         "overrides": list(args.set),
+        "options": {
+            "spec": args.spec,
+            "drafter": None if args.drafter is None else str(Path(args.drafter).resolve()),
+            "sessions": args.sessions,
+        },
         "out": str(out),
         "abba": {"kind": args.kind, "rounds": args.rounds, "arms": arms(args), "cell": cell},
         "runs": entries,

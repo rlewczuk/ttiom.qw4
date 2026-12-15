@@ -4,3 +4,7 @@
 
 class RunError(Exception):
     """A run the tool cannot report: a wrong number of rows, a bad position."""
+
+
+class UsageError(Exception):
+    """A cross-option or input usage error (exit 2)."""
