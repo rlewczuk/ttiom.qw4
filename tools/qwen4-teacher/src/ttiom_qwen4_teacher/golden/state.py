@@ -53,7 +53,7 @@ def restore(set_dir: Path | str, R: int, model) -> DynamicCache:
         raise ValueError(f"{set_dir}: no state at {R}; state_at {manifest['state_at']}")
     layout = manifest["cache_layout"]
     ratio = model.config.get_text_config().indexer_compress_ratio
-    cache = DynamicCache(config=model.config)
+    cache = DynamicCache(config=model.mtp.config if "base" in manifest else model.config)
     for layer in layout["kv"]["layers"]:
         cache.update(*_kv_rows(set_dir, layer, R), layer)
     for path in sorted((set_dir / "state" / f"{R:05d}").glob("L*.safetensors")):
@@ -62,6 +62,6 @@ def restore(set_dir: Path | str, R: int, model) -> DynamicCache:
         for name, sp in STATE.items():
             if name in s and sp.write is not None:
                 sp.write(cache, layer, s, R, ratio)
-    for layer in layout["gdn.conv"]["layers"]:  # update_conv_state added w: the counter must hold R
+    for layer in layout.get("gdn.conv", {}).get("layers", []):  # update_conv_state added w: the counter must hold R
         cache.layers[layer].cumulative_length_linear.fill_(R)
     return cache

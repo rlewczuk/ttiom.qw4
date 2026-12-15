@@ -2,7 +2,6 @@
 """Qwen golden capture on the tiny checkpoint on the CPU: the sites, the plans, the capture and the golden command."""
 
 import dataclasses
-import functools
 import json
 import math
 import os
@@ -325,6 +324,368 @@ def test_l1_resolves_against_the_real_config():
     assert r.select("prefill", "top") == {"ids": 0, **dict.fromkeys(TOP - {"ids"}, 2496)}
 
 
+MTP_POINTS = {"mtp.h", "mtp.hnorm", "mtp.enorm", "mtp.emb"}
+
+
+def test_mtp_sites_attach_on_mtp_layer_and_top(teacher, make_ids, text):
+    teacher.configure()
+    before = _originals()
+    L = teacher.mtp.index
+    assert L == 4
+    with pytest.raises(ValueError):
+        sites.attach(teacher, 0, "mtp.h", lambda v: None)
+    with pytest.raises(ValueError):
+        sites.attach(teacher, L, "engram.out", lambda v: None)
+    with pytest.raises(ValueError):
+        sites.attach(teacher, L, "gdn.q", lambda v: None)
+
+    seen: dict = {}
+    handles = []
+    try:
+        for name in sorted(MTP_POINTS | CORE | GR | QSA | INDEXER):
+            handles.append(sites.attach(teacher, L, name, lambda v, n=name: seen.__setitem__(n, v.shape)))
+        for name in ("embed", "final.x"):
+            handles.append(sites.attach(teacher, None, name, lambda v, n=name: seen.__setitem__(n, v.shape), mtp=True))
+        ids = make_ids(8)
+        h = torch.randn(8, text["hc_count"] * text["hidden_size"])
+        teacher.mtp_rows(h, torch.tensor(ids), teacher.mtp_cache())
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert all(a is b for a, b in zip(_originals(), before, strict=True))
+    s, hd = text["hc_count"] * text["hidden_size"], text["hidden_size"]
+    assert seen["mtp.h"] == (8, s)
+    assert seen["mtp.hnorm"] == (8, s)
+    assert seen["mtp.enorm"] == (8, hd)
+    assert seen["mtp.emb"] == (8, hd)
+    assert seen["in"] == (1, 8, s)
+    assert seen["out"] == (1, 8, s)
+    assert seen["embed"] == (1, 8, hd)
+    assert seen["final.x"] == (1, 8, hd)
+    assert seen["indexer.topk"][:2] == (1, 8)
+
+
+def test_mtp_tiny_plans_resolve_with_narrowed_selection_and_budget(cfg):
+    rs = {name: plans.resolve(plans.PLANS[name], cfg) for name in ("mtp-tiny", "mtp-tiny-ps")}
+    assert rs["mtp-tiny"].plan.hnorm == "flat" and rs["mtp-tiny-ps"].plan.hnorm == "per_stream"
+    for name, r in rs.items():
+        assert r.is_mtp and r.plan.base == "tiny" and r.mtp_layer == 4
+        assert r.anchors == list(range(44, 51))
+        assert r.keys() == [4, "top"]
+        prefill_l4 = r.select("prefill", 4)
+        want_l4 = {
+            **dict.fromkeys(CORE | MTP_POINTS | GR | QSA | INDEXER, plans.TINY_ALL_FROM),
+            "qsa.k": 0,
+            "qsa.v": 0,
+        }
+        assert prefill_l4 == {p: want_l4[p] for p in sites.POINTS if p in want_l4}, name
+        assert r.select("prefill", "top") == dict.fromkeys(TOP, plans.TINY_ALL_FROM)
+        assert r.logits_rows == (plans.TINY_ALL_FROM, 51)
+        by_rel = {f.relpath: f for f in r.files()}
+        assert by_rel["chain/2/L04.safetensors"].start_pos == 45
+        assert by_rel["chain/2/L04.safetensors"].end == 52
+        assert by_rel["chain/3/top.safetensors"].start_pos == 46
+        assert by_rel["chain/3/top.safetensors"].end == 53
+        assert [f.relpath for f in r.state_files()] == [f"state/{R:05d}/L04.safetensors" for R in (16, 48, 51)]
+        assert all(f.points == ("indexer.keys", "indexer.tail") for f in r.state_files())
+        assert r.held_points(4) == ("mtp.h", "router.picks", "indexer.topk")
+        assert r.estimate_bytes() <= r.plan.budget
+    assert sum(r.estimate_bytes() for r in rs.values()) <= 2**20
+
+
+def test_mtp_resolve_rejects_anchors_before_logits_rows(cfg):
+    bad = dataclasses.replace(plans.PLANS["mtp-tiny"], anchors_from=plans.TINY_ALL_FROM - 1)
+    with pytest.raises(ValueError, match="anchors_from"):
+        plans.resolve(bad, cfg)
+
+
+def test_mtp_real_plans_resolve_within_budget():
+    from ttiom_qwen4_teacher.golden import ceiling
+
+    config = _real_config()
+    for name, hnorm in (("mtp-s1", "flat"), ("mtp-s1-ps", "per_stream")):
+        r = plans.resolve(plans.PLANS[name], config)
+        assert r.is_mtp and r.plan.base == "s1" and r.plan.hnorm == hnorm and r.mtp_layer == 40
+        assert len(r.ids) == 96 and r.anchors == list(range(104))
+        assert r.select("prefill", 40).keys() == CORE | MTP_POINTS | {"qsa.k", "qsa.v"} | GR | QSA | INDEXER
+        assert r.state_at == [64, 96, 104]
+        assert r.estimate_bytes() <= 10**9 and r.held_bytes() <= ceiling.HELD_LIMIT
+
+    try:
+        long = plans.long_ids_file()
+    except LookupError:
+        pytest.skip("no TTIOM_DATA_DIR")
+    if not long.exists():
+        pytest.skip(f"no {long}")
+    r = plans.resolve(plans.PLANS["mtp-l1"], config)
+    assert r.is_mtp and r.plan.base == "l1" and r.plan.hnorm == "flat" and r.mtp_layer == 40
+    assert len(r.ids) == 2560 and r.anchors == list(range(2496, 2568))
+    assert r.select("prefill", 40) == {
+        **dict.fromkeys(CORE | MTP_POINTS | QSA | INDEXER, 2048),
+        "qsa.k": 0,
+        "qsa.v": 0,
+    }
+    assert r.select("prefill", "top") == dict.fromkeys(TOP, 2496)
+    assert r.state_at == [2048, 2496, 2560, 2568]
+    assert r.estimate_bytes() <= 10**9 and r.held_bytes() <= ceiling.HELD_LIMIT
+
+
+def test_mtp_capture_chains_leave_fill_untouched_and_mtp_h_matches_base_and_anchors(captured, teacher, cfg, tmp_path):
+    from ttiom import refdata
+
+    from ttiom_qwen4_teacher.golden import capture
+
+    r_with = plans.resolve(plans.PLANS["mtp-tiny"], cfg)
+    r_without = plans.resolve(dataclasses.replace(plans.PLANS["mtp-tiny"], chain_steps=()), cfg)
+
+    root_with, root_without = tmp_path / "with", tmp_path / "without"
+    for root, r in ((root_with, r_with), (root_without, r_without)):
+        writer = refdata.SetWriter("model/mtp-tiny", root=root, source="teacher")
+        try:
+            manifest = capture.capture_set(teacher, r, writer, ceiling="bf16", base_manifest_sha256="0" * 64)
+            writer.finish(manifest)
+        except BaseException:
+            writer.abort()
+            raise
+
+    dir_with, dir_without = root_with / "model" / "mtp-tiny", root_without / "model" / "mtp-tiny"
+    files_with, files_without = _files(dir_with), _files(dir_without)
+    # 1. Fill untouched: prefill and decode files are bitwise equal with chains on and off.
+    fill_keys = [k for k in files_with if not k.startswith("chain/")]
+    assert sorted(fill_keys) == sorted(files_without)
+    for rel in fill_keys:
+        ta, tb = files_with[rel][0], files_without[rel][0]
+        assert ta.keys() == tb.keys(), rel
+        for k in ta:
+            assert torch.equal(ta[k], tb[k]), (rel, k)
+
+    # 2. Estimate equals written bytes.
+    manifest = json.loads((dir_with / "manifest.json").read_text())
+    all_files = [*files_with.values(), *_files(dir_with, state=True).values()]
+    written = sum(t.numel() * t.element_size() for ts, _ in all_files for t in ts.values())
+    assert r_with.estimate_bytes() == written == manifest["estimate_bytes"] == manifest["bytes"]
+    assert manifest["base"] == "tiny" and manifest["hnorm"] == "flat" and manifest["anchors"] == list(range(44, 51))
+
+    # 3. Fill/decode mtp.h equals tiny's layer-3 out bitwise.
+    tiny_files = _files(captured / "model" / "tiny")
+    tiny_l3_out = torch.cat([t for _, t in _series(tiny_files, "L03", "out")])
+    mtp_fill_h = torch.cat([t for _, t in _series({k: files_with[k] for k in fill_keys}, "L04", "mtp.h")])
+    assert torch.equal(mtp_fill_h, tiny_l3_out[plans.TINY_ALL_FROM :])
+
+    # 4. Chain step 2 mtp.h equals anchor out bitwise; chain step 3 mtp.h equals chain step 2 out bitwise.
+    mtp_fill_out = torch.cat([t for _, t in _series({k: files_with[k] for k in fill_keys}, "L04", "out")])
+    chain2_l4 = files_with["chain/2/L04.safetensors"][0]
+    chain3_l4 = files_with["chain/3/L04.safetensors"][0]
+    anchor_offset = plans.MTP_TINY_ANCHORS_FROM - plans.TINY_ALL_FROM
+    assert torch.equal(chain2_l4["mtp.h"], mtp_fill_out[anchor_offset:])
+    assert torch.equal(chain3_l4["mtp.h"], chain2_l4["out"])
+
+    # 5. drafts.json matches argmax and float64 top1-top2 margin of fill/decode, chain/2, chain/3.
+    drafts = json.loads((dir_with / "drafts.json").read_text())
+    assert drafts["anchors"] == list(range(44, 51))
+    fill_logits = torch.cat([t for _, t in _series({k: files_with[k] for k in fill_keys}, "top", "logits")])[
+        anchor_offset:
+    ]
+    c2_logits = files_with["chain/2/top.safetensors"][0]["logits"]
+    c3_logits = files_with["chain/3/top.safetensors"][0]["logits"]
+    fill_argmax = torch.cat([t for _, t in _series({k: files_with[k] for k in fill_keys}, "top", "argmax")])[
+        anchor_offset:
+    ]
+    c2_argmax = files_with["chain/2/top.safetensors"][0]["argmax"]
+    c3_argmax = files_with["chain/3/top.safetensors"][0]["argmax"]
+    for idx in range(len(drafts["anchors"])):
+        assert drafts["drafts"][idx] == [int(fill_argmax[idx]), int(c2_argmax[idx]), int(c3_argmax[idx])]
+        for step_idx, lg in enumerate((fill_logits[idx], c2_logits[idx], c3_logits[idx])):
+            two = lg.double().topk(2).values
+            assert drafts["margins"][idx][step_idx] == pytest.approx(float(two[0] - two[1]), rel=0, abs=1e-12)
+
+
+def test_mtp_state_restore_reproduces_following_rows_bitwise(captured, teacher, cfg, tmp_path):
+    from ttiom import refdata
+
+    from ttiom_qwen4_teacher import golden
+    from ttiom_qwen4_teacher.golden import capture
+
+    r = plans.resolve(plans.PLANS["mtp-tiny"], cfg)
+    writer = refdata.SetWriter("model/mtp-tiny", root=tmp_path, source="teacher")
+    try:
+        manifest = capture.capture_set(teacher, r, writer, ceiling="bf16", base_manifest_sha256="0" * 64)
+        writer.finish(manifest)
+    except BaseException:
+        writer.abort()
+        raise
+
+    set_dir = tmp_path / "model" / "mtp-tiny"
+    files = _files(set_dir)
+    fill_files = {k: v for k, v in files.items() if not k.startswith("chain/")}
+    tiny_files = _files(captured / "model" / "tiny")
+    tiny_l3_out = torch.cat([t for _, t in _series(tiny_files, "L03", "out")])
+    ids_json = json.loads((set_dir / "ids.json").read_text())
+    mtp_ids = torch.tensor(ids_json["prompt"][1:] + ids_json["decode"], dtype=torch.long)
+    want_out = torch.cat([t for _, t in _series(fill_files, "L04", "out")])
+    want_final = torch.cat([t for _, t in _series(fill_files, "top", "final.x")])
+    want_k = torch.cat([t for _, t in _series(fill_files, "L04", "qsa.k")])
+    want_v = torch.cat([t for _, t in _series(fill_files, "L04", "qsa.v")])
+    L = teacher.mtp.index
+
+    teacher.configure(mtp_hnorm=r.plan.hnorm)
+    for R in manifest["state_at"]:
+        cache = golden.restore(set_dir, R, teacher.model)
+        assert cache.get_seq_length(L) == R
+        assert torch.equal(cache.layers[L].keys[0, :, :R].transpose(0, 1), want_k[:R])
+        assert torch.equal(cache.layers[L].values[0, :, :R].transpose(0, 1), want_v[:R])
+        if R == 51:
+            continue
+        # Run remaining calls from R: for R=16, prefill [16, 48) then decode 48, 49, 50; for R=48, decode 48, 49, 50.
+        ranges = ([(16, 48)] if R == 16 else []) + [(48, 49), (49, 50), (50, 51)]
+        outs, finals = [], []
+        for s, e in ranges:
+            rows = teacher.mtp_rows(tiny_l3_out[s:e], mtp_ids[s:e], cache)
+            outs.append(rows.out.cpu())
+            finals.append(rows.final.cpu())
+        got_out = torch.cat(outs)
+        got_final = torch.cat(finals)
+        lo = max(R, plans.TINY_ALL_FROM)
+        assert torch.equal(got_out[lo - R :], want_out[lo - plans.TINY_ALL_FROM :]), R
+        assert torch.equal(got_final[lo - R :], want_final[lo - plans.TINY_ALL_FROM :]), R
+
+
+def test_mtp_base_validation_missing_manifest_mismatch_and_greedy_mismatch(
+    captured, teacher, tiny, tmp_path, monkeypatch, capsys
+):
+    from ttiom_qwen4_teacher import cli
+
+    # 1. Missing base set -> exit 1, nothing written.
+    empty_root = tmp_path / "empty"
+    monkeypatch.setattr(cli, "_load", _no_load)
+    argv = [
+        "golden",
+        "model",
+        "--sets",
+        "mtp-tiny",
+        "--ceiling",
+        "bf16",
+        "--root",
+        str(empty_root),
+        "--checkpoint",
+        str(tiny),
+    ]
+    assert cli.main(argv) == 1
+    assert "tiny" in capsys.readouterr().err and not empty_root.exists()
+
+    # 2. Base manifest mismatch -> exit 1, nothing written.
+    bad_manifest_root = _writable_copy(captured, tmp_path / "bad-manifest")
+    mpath = bad_manifest_root / "model" / "tiny" / "manifest.json"
+    m = json.loads(mpath.read_text())
+    m["calls"] = [[0, 48]]
+    mpath.write_text(json.dumps(m) + "\n")
+    argv = [
+        "golden",
+        "model",
+        "--sets",
+        "mtp-tiny",
+        "--ceiling",
+        "bf16",
+        "--root",
+        str(bad_manifest_root),
+        "--checkpoint",
+        str(tiny),
+    ]
+    assert cli.main(argv) == 1
+    assert "manifest" in capsys.readouterr().err.lower()
+    assert not (bad_manifest_root / "model" / "mtp-tiny").exists()
+
+    # 3. Greedy-id mismatch -> exit 1, nothing written.
+    bad_ids_root = _writable_copy(captured, tmp_path / "bad-ids")
+    ipath = bad_ids_root / "model" / "tiny" / "ids.json"
+    ids = json.loads(ipath.read_text())
+    ids["decode"][0] = (ids["decode"][0] + 1) % 320
+    ipath.write_text(json.dumps(ids) + "\n")
+    monkeypatch.setattr(cli, "_load", lambda checkpoint: teacher)
+    argv = [
+        "golden",
+        "model",
+        "--sets",
+        "mtp-tiny",
+        "--ceiling",
+        "bf16",
+        "--root",
+        str(bad_ids_root),
+        "--checkpoint",
+        str(tiny),
+    ]
+    assert cli.main(argv) == 1
+    assert "greedy" in capsys.readouterr().err.lower() or "decode" in capsys.readouterr().err.lower()
+    assert not (bad_ids_root / "model" / "mtp-tiny").exists()
+    assert not (bad_ids_root / "model" / "mtp-tiny.tmp").exists()
+
+
+@pytest.mark.parametrize("mode", ["per-layer", "free"])
+def test_mtp_ceiling_at_fp32_reproduces_capture_bitwise(teacher, cfg, tmp_path, mode):
+    from ttiom import refdata
+
+    from ttiom_qwen4_teacher import Precision
+    from ttiom_qwen4_teacher.golden import capture, ceiling
+
+    r = plans.resolve(plans.PLANS["mtp-tiny"], cfg)
+    held = ceiling.Held(r)
+    writer = refdata.SetWriter("model/mtp-tiny", root=tmp_path, source="teacher")
+    try:
+        manifest = capture.capture_set(teacher, r, writer, ceiling="bf16", held=held, base_manifest_sha256="0" * 64)
+        writer.finish(manifest)
+    except BaseException:
+        writer.abort()
+        raise
+    assert held.bytes() == r.held_bytes()
+
+    set_dir = tmp_path / "model" / "mtp-tiny"
+    try:
+        rep = ceiling.run_mode(teacher, r, set_dir, held, mode, Precision("fp32"))
+    finally:
+        teacher.configure()
+
+    assert rep["forced"] == (["mtp.h", "router.picks", "indexer.topk"] if mode == "per-layer" else [])
+    assert rep["points"].keys() == {"prefill", "decode/00", "decode/01", "decode/02", "chain/2", "chain/3"}
+    assert ("mtp.h" in rep["points"]["prefill"]["4"]) == (mode == "free")
+    assert ("mtp.h" in rep["points"]["chain/2"]["4"]) == (mode == "free")
+    assert "in" in rep["points"]["prefill"]["4"] and "in" in rep["points"]["chain/2"]["4"]
+    for phase, layer, name, m in _float_points(rep):
+        assert m["rows"] > 0, (phase, layer, name)
+        if "unequal" in m:
+            assert m["unequal"] == 0 and m["untied"] == 0 and m["gap"] == 0, (phase, layer, name, m)
+        else:
+            assert m["rel_l2"] == 0 and m["max_abs"] == 0, (phase, layer, name, m)
+    assert rep["logits"].keys() == {"prefill", "decode/00", "decode/01", "decode/02", "decode", "chain/2", "chain/3"}
+    for key, e in rep["logits"].items():
+        assert set(e["kl"]) == {0.0} and set(e["top1"]) == {1}, key
+    assert rep["logits"]["chain/2"]["positions"] == list(range(45, 52))
+    assert rep["logits"]["chain/3"]["positions"] == list(range(46, 53))
+
+
+def test_mtp_ceiling_at_bf16_via_cli_writes_verified_reports(captured_all):
+    from ttiom_qwen4_teacher import cli
+
+    assert cli.main(["golden", "verify", "--root", str(captured_all)]) == 0
+    for name, hnorm in (("mtp-tiny", "flat"), ("mtp-tiny-ps", "per_stream")):
+        rep = json.loads((captured_all / "reports" / "ceiling" / f"{name}.json").read_text())
+        assert rep["base"] == "tiny" and rep["hnorm"] == hnorm and rep["anchors"] == list(range(44, 51))
+        for mode in ("per-layer", "free"):
+            m = rep["modes"][mode]
+            assert m["points"].keys() == {"prefill", "decode/00", "decode/01", "decode/02", "chain/2", "chain/3"}
+            assert m["logits"].keys() == {
+                "prefill",
+                "decode/00",
+                "decode/01",
+                "decode/02",
+                "decode",
+                "chain/2",
+                "chain/3",
+            }
+            for phase in ("prefill", "decode", "chain/2", "chain/3"):
+                assert math.isfinite(m["logits"][phase]["mean_kl"]), (name, mode, phase)
+
+
 # capture
 
 
@@ -372,7 +733,7 @@ def _no_load(*a, **k):
 @pytest.mark.parametrize(
     "command, options",
     [
-        (["golden", "model"], ["--ceiling", "--sets", "--force", "--root", "--checkpoint"]),
+        (["golden", "model"], ["--ceiling", "--sets", "--force", "--root", "--checkpoint", "--source-commit"]),
         (["golden", "verify"], ["--root"]),
     ],
 )
@@ -418,7 +779,7 @@ def default_root(tmp_path, monkeypatch):
 def test_a_plan_over_its_budget_is_refused(default_root, tiny, monkeypatch, capsys):
     from ttiom_qwen4_teacher import cli, golden
 
-    monkeypatch.setattr(golden, "tree_dirty", lambda: [])
+    monkeypatch.setattr(golden, "source_commit", lambda *a, **k: "0" * 40)
     monkeypatch.setitem(plans.PLANS, "tiny", dataclasses.replace(plans.PLANS["tiny"], budget=1))
     assert cli.main(["golden", "model", "--sets", "tiny", "--ceiling", "bf16", "--checkpoint", str(tiny)]) == 1
     assert "model/tiny" in capsys.readouterr().err and not default_root.exists()
@@ -442,12 +803,80 @@ def test_uncommitted_sources_are_refused(default_root, tiny, tmp_path, monkeypat
     _git(repo, "add", ".")
     _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
     (repo / where / "a.py").write_text("b\n")
-    monkeypatch.setattr(golden, "tree_dirty", functools.partial(golden.tree_dirty, repo=repo))
+    monkeypatch.setattr(golden, "REPO", repo)
     monkeypatch.setitem(plans.PLANS, "tiny", dataclasses.replace(plans.PLANS["tiny"], budget=1))
     assert cli.main(["golden", "model", "--sets", "tiny", "--ceiling", "bf16", "--checkpoint", str(tiny)]) == 1
     err = capsys.readouterr().err
     # a clean tree gets to the budget refusal (monkeypatched to 1), a dirty one stops before it, naming the file
     assert (f"{where}/a.py" in err) == refused and ("budget" in err) != refused
+    assert not default_root.exists()
+
+
+def test_source_commit_on_gitless_mirror_with_outer_repo(default_root, teacher, tiny, tmp_path, monkeypatch, capsys):
+    from ttiom_qwen4_teacher import cli, golden
+
+    # Outer git repo must not hijack a git-less Mirror inside it.
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    (outer / "outer.txt").write_text("outer\n")
+    _git(outer, "init", "-q")
+    _git(outer, "add", "outer.txt")
+    _git(outer, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "outer")
+    mirror = outer / "mirror"
+    mirror.mkdir()
+    monkeypatch.setattr(golden, "REPO", mirror)
+
+    def no_git(*args, **kwargs):
+        raise AssertionError(f"git must not run on a git-less Mirror: {args}")
+
+    monkeypatch.setattr(subprocess, "run", no_git)
+    base = ["golden", "model", "--sets", "tiny", "--ceiling", "bf16", "--checkpoint", str(tiny)]
+    # Default root without --source-commit -> exit 2 naming the flag.
+    assert cli.main(base) == 2
+    assert "--source-commit" in capsys.readouterr().err
+    assert not default_root.exists()
+
+    # Non-40-hex SHA -> exit 2.
+    assert cli.main([*base, "--source-commit", "deadbeef"]) == 2
+    assert not default_root.exists()
+
+    # Valid 40-hex SHA -> records SHA in safetensors metadata and manifests without running git.
+    sha = "a" * 40
+    monkeypatch.setattr(cli, "_load", lambda checkpoint: teacher)
+    assert cli.main([*base, "--source-commit", sha]) == 0
+    set_dir = default_root / "model" / "tiny"
+    manifest = json.loads((set_dir / "manifest.json").read_text())
+    assert manifest["versions"]["ttiom_commit"] == sha
+    rep_manifest = json.loads((default_root / "reports" / "ceiling" / "manifest.json").read_text())
+    assert rep_manifest["versions"]["ttiom_commit"] == sha
+    for _, (_, meta) in _files(set_dir).items():
+        assert meta["commit"] == sha
+    for _, (_, meta) in _files(set_dir, state=True).items():
+        assert meta["commit"] == sha
+
+
+def test_source_commit_in_git_checkout_must_match_head(default_root, tiny, tmp_path, monkeypatch, capsys):
+    from ttiom_qwen4_teacher import cli, golden
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "f.txt").write_text("clean\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "f.txt")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    other = ("0" if head[0] != "0" else "1") + head[1:]
+    monkeypatch.setattr(golden, "REPO", repo)
+
+    assert golden.source_commit(head, require=True, repo=repo) == head
+    with pytest.raises(ValueError, match="HEAD"):
+        golden.source_commit(other, require=True, repo=repo)
+
+    base = ["golden", "model", "--sets", "tiny", "--ceiling", "bf16", "--checkpoint", str(tiny)]
+    assert cli.main([*base, "--source-commit", other]) == 2
+    assert "HEAD" in capsys.readouterr().err
     assert not default_root.exists()
 
 
@@ -1224,9 +1653,34 @@ def _without_provenance(x):
     return x
 
 
-def test_the_committed_golden_tiny_is_current(captured):
-    """test/data/qwen4/golden-tiny/ against `captured` (the same command on the session's tiny checkpoint, 1 thread).
-    Regenerate it with docs/REFDATA.md § Qwen golden data › Ceiling report's command."""
+@pytest.fixture(scope="module")
+def captured_all(one_thread, tiny, tmp_path_factory):
+    """`golden model --sets tiny,mtp-tiny,mtp-tiny-ps --ceiling bf16` on the CPU into its own root, through
+    cli.main (one load), with 1 torch thread."""
+    from ttiom_qwen4_teacher import cli
+
+    root = tmp_path_factory.mktemp("golden-all") / "refdata-qwen4"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(cli.DEVICE_ENV, "cpu")
+        argv = [
+            "golden",
+            "model",
+            "--sets",
+            "tiny,mtp-tiny,mtp-tiny-ps",
+            "--ceiling",
+            "bf16",
+            "--root",
+            str(root),
+            "--checkpoint",
+            str(tiny),
+        ]
+        assert cli.main(argv) == 0
+    return root
+
+
+def test_the_committed_golden_tiny_is_current(captured_all):
+    """test/data/qwen4/golden-tiny/ against `captured_all` (the same command on the session's tiny checkpoint, 1
+    thread). Regenerate it with docs/REFDATA.md § Qwen golden data › Ceiling report's command."""
     from safetensors import safe_open
 
     from ttiom_qwen4_teacher import REPO
@@ -1236,9 +1690,9 @@ def test_the_committed_golden_tiny_is_current(captured):
     def listing(root):
         return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
 
-    assert listing(committed) == listing(captured)
-    for rel in listing(captured):
-        a, b = committed / rel, captured / rel
+    assert listing(committed) == listing(captured_all)
+    for rel in listing(captured_all):
+        a, b = committed / rel, captured_all / rel
         if rel.endswith(".safetensors"):
             with safe_open(a, "pt") as fa, safe_open(b, "pt") as fb:
                 assert sorted(fa.keys()) == sorted(fb.keys()), rel
@@ -1247,6 +1701,10 @@ def test_the_committed_golden_tiny_is_current(captured):
                 assert ma.pop("commit") and mb.pop("commit") and ma == mb, rel
         elif rel.endswith(".json"):
             got, want = json.loads(b.read_text()), json.loads(a.read_text())
+            if rel.endswith("manifest.json") and "base_manifest_sha256" in want:
+                # base manifest carries its own run's provenance, so its sha256 differs between runs
+                want = {**want, "base_manifest_sha256": None}
+                got = {**got, "base_manifest_sha256": None}
             assert _without_provenance(want) == _without_provenance(got), rel
         else:
             assert rel == "SHA256SUMS"  # not compared: the files carry the commit

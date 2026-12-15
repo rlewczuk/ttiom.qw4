@@ -29,8 +29,8 @@ from ttiom_qwen4_teacher import qsa
 
 # a text config dict (config.json's text_config) -> one row's shape
 Shape = Callable[[dict], tuple[int, ...]]
-TIERS = ("core", "kv", "top", "all")
-WHERE = ("every", "gdn", "qsa", "engram", "top")
+TIERS = ("core", "kv", "top", "all", "mtp")
+WHERE = ("every", "gdn", "qsa", "engram", "top", "mtp")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -123,6 +123,10 @@ SELECT = ("select_compression_indices",)
 
 
 POINTS: dict[str, Point] = {
+    "mtp.h": Point("mtp", "mtp", F32, _stream, ("in", "mtp.pre_fc_norm_hidden", 0)),
+    "mtp.hnorm": Point("mtp", "mtp", F32, _stream, ("out", "mtp.pre_fc_norm_hidden", 0)),
+    "mtp.enorm": Point("mtp", "mtp", F32, _hidden, ("out", "mtp.pre_fc_norm_embedding", 0)),
+    "mtp.emb": Point("mtp", "mtp", F32, _hidden, ("out", "mtp.fc_embedding", 0)),
     "in": _core("every", _stream, ("in", "", 0)),
     "attn.x": _core("every", _hidden, ("out", "attn_hyper_connection", 0)),
     "attn.post": _core("every", _hc, ("out", "attn_hyper_connection", 2)),
@@ -325,9 +329,17 @@ DERIVED = {
 }
 
 
-def _module(teacher, layer: int | None, path: str) -> torch.nn.Module:
+def _module(teacher, layer: int | None, path: str, *, mtp: bool = False) -> torch.nn.Module:
     text = teacher.model.model
-    module = text if layer is None else text.layers[layer]
+    if layer is None:
+        module = teacher.mtp if mtp and path == "hyper_connection_mixer" else text
+    elif layer == teacher.mtp.index:
+        if path.startswith("mtp."):
+            module, path = teacher.mtp, path.removeprefix("mtp.")
+        else:
+            module = teacher.mtp.layer
+    else:
+        module = text.layers[layer]
     for part in path.split(".") if path else ():
         if part == "mixer":
             part = "linear_attn" if hasattr(module, "linear_attn") else "self_attn"
@@ -466,7 +478,9 @@ def _attach_fn(teacher, layer: int, point: Point, fn) -> _Handle:
     return _Handle([undo])
 
 
-def attach(teacher, layer: int | None, name: str, fn: Callable[[torch.Tensor], torch.Tensor | None]):
+def attach(
+    teacher, layer: int | None, name: str, fn: Callable[[torch.Tensor], torch.Tensor | None], *, mtp: bool = False
+):
     """Installs fn(value) at the point's site in `layer` (None for a top point): None observes, a tensor replaces
     the value (not for a point with a view: ValueError when it returns one). Returns the handle (`remove()` undoes
     it; the last handle of a function site puts the original function back). A point read from the cache or made by
@@ -480,12 +494,14 @@ def attach(teacher, layer: int | None, name: str, fn: Callable[[torch.Tensor], t
         raise ValueError(f"{name}: not a hook (its site is the {kind})")
     if (layer is None) != (point.where == "top"):
         raise ValueError(f"{name}: " + ("a top point takes no layer" if point.where == "top" else "needs a layer"))
+    if point.where == "mtp" and layer != teacher.mtp.index:
+        raise ValueError(f"{name}: layer {layer} is not the MTP layer {teacher.mtp.index}")
     if point.where in ("gdn", "qsa") and hasattr(_module(teacher, layer, ""), "linear_attn") != (point.where == "gdn"):
         raise ValueError(f"{name}: layer {layer} is not a {point.where} layer")
     if kind == "fn":
         return _attach_fn(teacher, layer, point, fn)
     _, path, index = point.site
-    module = _module(teacher, layer, path)
+    module = _module(teacher, layer, path, mtp=mtp)
     config = teacher.model.model.config
     if kind == "out":
 

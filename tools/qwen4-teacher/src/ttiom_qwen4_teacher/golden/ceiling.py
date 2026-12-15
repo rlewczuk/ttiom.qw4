@@ -11,6 +11,7 @@ calls rerun at the ceiling precision in `per-layer` and `free` mode, measured ag
   `reports/ceiling/<set>.json` and `manifest.json`; `verify_reports` is `golden verify`'s extra check.
 """
 
+import copy
 import json
 import math
 import time
@@ -30,6 +31,7 @@ from ttiom.ref.golden import TIE_TOL, _finite_diff, _membership, _set_rows, kl, 
 
 MODES = ("per-layer", "free")
 FORCED = ("in", "router.picks", "indexer.topk")
+FORCED_MTP = ("mtp.h", "router.picks", "indexer.topk")
 HELD_LIMIT = 4 * 2**30  # the held values' host bytes (../spec.md § Commands' host budget)
 CONFIDENT_MARGIN = 1.0  # nats: a position whose Teacher top-1/top-2 margin is over it is confident
 REPORTS = "reports/ceiling"
@@ -45,25 +47,39 @@ class Held:
 
     def __init__(self, resolved: Resolved):
         self.resolved = resolved
+        self.active = not resolved.is_mtp
+        self.group: str | None = None
         self.handles: list = []
-        self._parts: dict[tuple[int, str], list[torch.Tensor]] = {}
-        self.tensors: dict[tuple[int, str], torch.Tensor] = {}
+        self._parts: dict[tuple, list[torch.Tensor]] = {}
+        self.tensors: dict[tuple, torch.Tensor] = {}
+
+    def begin(self, group: str) -> None:
+        self.group = group
+        self.active = True
+
+    def end(self) -> None:
+        self.active = False
+        self.group = None
 
     def attach(self, teacher) -> None:
-        for layer in range(len(self.resolved.kinds)):
+        layers = [self.resolved.mtp_layer] if self.resolved.is_mtp else list(range(len(self.resolved.kinds)))
+        for layer in layers:
             for name in self.resolved.held_points(layer):
-                self.handles.append(sites.attach(teacher, layer, name, self._keep(layer, name)))
+                self.handles.append(
+                    sites.attach(teacher, layer, name, self._keep(layer, name), mtp=self.resolved.is_mtp)
+                )
 
     def _keep(self, layer: int, name: str):
         def fn(value):
-            self._parts.setdefault((layer, name), []).append(
-                value.detach().reshape(-1, value.size(-1)).to("cpu", copy=True)
-            )
+            if not self.active:
+                return
+            key = (self.group, layer, name) if self.resolved.is_mtp else (layer, name)
+            self._parts.setdefault(key, []).append(value.detach().reshape(-1, value.size(-1)).to("cpu", copy=True))
 
         return fn
 
     def remove(self) -> None:
-        """Removes the hooks; the values kept so far become one tensor per (layer, point)."""
+        """Removes the hooks; the values kept so far become one tensor per key."""
         for h in self.handles:
             h.remove()
         self.handles = []
@@ -71,8 +87,9 @@ class Held:
             self.tensors[key] = torch.cat(parts)
         self._parts = {}
 
-    def rows(self, layer: int, name: str, start: int, end: int) -> torch.Tensor:
-        t = self.tensors[(layer, name)]
+    def rows(self, layer: int, name: str, start: int, end: int, *, group: str | None = None) -> torch.Tensor:
+        key = (group, layer, name) if self.resolved.is_mtp else (layer, name)
+        t = self.tensors[key]
         if t.size(0) < end:
             raise AssertionError(f"held {name} at {layer}: {t.size(0)} positions, need {end}")
         return t[start:end]
@@ -82,12 +99,52 @@ class Held:
 
 
 class _Calls:
-    """The call the text model runs: (phase, step, start, end), from a pre-hook on its input ids."""
+    """The call the model runs: (phase, step, start, end). For Backbone sets, tracked by a pre-hook on the text
+    model's input ids; for MTP sets, set explicitly around each `mtp_rows` call (with `compare` and `force` flags
+    so Backbone calls and partial-call cache replays are gated)."""
 
     def __init__(self, teacher, resolved: Resolved):
         self.n = resolved.n
+        self.is_mtp = resolved.is_mtp
         self.call: tuple[str, int | None, int, int] | None = None
-        self.handle = teacher.model.model.register_forward_pre_hook(self._start, with_kwargs=True)
+        self.compare = not resolved.is_mtp
+        self.force = not resolved.is_mtp
+        self.group: str | None = None
+        self._held_slice: tuple[int, int] | None = None
+        self.handle = (
+            None if resolved.is_mtp else teacher.model.model.register_forward_pre_hook(self._start, with_kwargs=True)
+        )
+
+    @property
+    def held_slice(self) -> tuple[int, int]:
+        if self._held_slice is not None:
+            return self._held_slice
+        _, _, start, end = self.call
+        return start, end
+
+    def begin(
+        self,
+        phase: str,
+        step: int | None,
+        start: int,
+        end: int,
+        *,
+        group: str,
+        held_slice: tuple[int, int],
+        compare: bool,
+        force: bool,
+    ) -> None:
+        self.call = (phase, step, start, end)
+        self.group = group
+        self._held_slice = held_slice
+        self.compare = compare
+        self.force = force
+
+    def end(self) -> None:
+        self.compare = False
+        self.force = False
+        self.group = None
+        self._held_slice = None
 
     def _start(self, module, args, kwargs):
         start = self.call[3] if self.call else 0
@@ -95,7 +152,9 @@ class _Calls:
         self.call = ("prefill", None, start, end) if end <= self.n else ("decode", start - self.n, start, end)
 
     def remove(self):
-        self.handle.remove()
+        if self.handle is not None:
+            self.handle.remove()
+            self.handle = None
 
 
 class _Float:
@@ -152,20 +211,23 @@ class Comparer:
         self._open: tuple[Path, object] | None = None
         self.handles: list = []
         try:
+            forced_in = "mtp.h" if resolved.is_mtp else "in"
             for key in resolved.keys():
-                held = resolved.select("prefill", key).keys() | resolved.select("decode", key).keys()
+                held = set().union(*(resolved.select(ph, key).keys() for ph in ("prefill", "decode", "chain")))
                 layer = None if key == "top" else key
                 for name in sorted(held - UNCOMPARED, key=list(sites.POINTS).index):
-                    if (name == "in" and mode == "per-layer") or sites.POINTS[name].site[0] == "cache":
+                    if (name == forced_in and mode == "per-layer") or sites.POINTS[name].site[0] == "cache":
                         continue
                     if name == "router.picks":  # judged in `gate`, on the router's own picks and probs
                         continue
                     if name == "indexer.topk":
                         if "indexer.scores" not in held:
-                            self.handles.append(sites.attach(teacher, layer, "indexer.scores", self._keep(key)))
-                        self.handles.append(sites.attach(teacher, layer, name, self._topk(key)))
+                            self.handles.append(
+                                sites.attach(teacher, layer, "indexer.scores", self._keep(key), mtp=resolved.is_mtp)
+                            )
+                        self.handles.append(sites.attach(teacher, layer, name, self._topk(key), mtp=resolved.is_mtp))
                         continue
-                    self.handles.append(sites.attach(teacher, layer, name, self._hook(key, name)))
+                    self.handles.append(sites.attach(teacher, layer, name, self._hook(key, name), mtp=resolved.is_mtp))
         except BaseException:
             self.remove()
             raise
@@ -196,12 +258,15 @@ class Comparer:
 
     def _own(self, key, name: str, value: torch.Tensor) -> torch.Tensor:
         """value as [end - start, *row shape] on the host (scores: [end - start, width at this call])."""
-        phase, _, start, end = self.calls.call
+        phase, step, start, end = self.calls.call
         point = sites.POINTS[name]
         v = value.detach()
         if point.by_end:
             return v.reshape(end - start, -1).to("cpu")
-        return v.reshape(end - start, *point.dims(self.config, self.resolved.n)).to("cpu")
+        file_end = (
+            self.resolved.n if phase == "prefill" else (self.resolved.anchors[-1] + step if phase == "chain" else end)
+        )
+        return v.reshape(end - start, *point.dims(self.config, file_end)).to("cpu")
 
     def _entry(self, key, name: str, cls):
         phase, step, _, _ = self.calls.call
@@ -221,6 +286,8 @@ class Comparer:
 
     def _hook(self, key, name: str):
         def fn(value):
+            if not self.calls.compare:
+                return
             own = self._own(key, name, value)
             _, _, start, end = self.calls.call
             if name == "indexer.scores":
@@ -239,12 +306,16 @@ class Comparer:
 
     def _keep(self, key):
         def fn(value):
+            if not self.calls.compare:
+                return
             self.scores[key] = self._own(key, "indexer.scores", value)
 
         return fn
 
     def _topk(self, key):
         def fn(value):
+            if not self.calls.compare:
+                return
             _, _, start, end = self.calls.call
             got = self._golden(key, "indexer.topk", start, end)
             if got is None:
@@ -267,6 +338,8 @@ class Comparer:
 
     def gate(self, layer: int, picks: torch.Tensor, probs: torch.Tensor):
         """The router's own picks [T, k] and fp32 probs [T, E] of the current call, from the gate's wrapper."""
+        if not self.calls.compare:
+            return
         _, _, start, end = self.calls.call
         got = self._golden(layer, "router.picks", start, end)
         if got is None:
@@ -283,7 +356,8 @@ class Comparer:
         """The points no hook gives: qsa.k / qsa.v from the cache, and the logits on HEAD_ROWS slices from the call's
         start (as the capture)."""
         phase, step, start, end = self.calls.call
-        for layer in range(len(self.resolved.kinds)):
+        layers = [self.resolved.mtp_layer] if self.resolved.is_mtp else list(range(len(self.resolved.kinds)))
+        for layer in layers:
             for name, attr in (("qsa.k", "keys"), ("qsa.v", "values")):
                 got = self._golden(layer, name, start, end)
                 if got is not None:
@@ -338,8 +412,9 @@ def _wrap_gates(teacher, resolved: Resolved, calls: _Calls, comparer: Comparer, 
     the own probs gathered at them, renormalized and cast in HF's order (`Qwen4MoeTextTopKRouter.forward`).
     Returns the gates (unwrapped by `del gate.forward`)."""
     gates = []
+    layers = [resolved.mtp_layer] if resolved.is_mtp else list(range(len(resolved.kinds)))
     try:
-        for layer in range(len(resolved.kinds)):
+        for layer in layers:
             gate = sites._module(teacher, layer, "mlp.gate")
             original = gate.forward
 
@@ -347,10 +422,14 @@ def _wrap_gates(teacher, resolved: Resolved, calls: _Calls, comparer: Comparer, 
                 logits, weights, picks = original(hidden_states)
                 probs = torch.nn.functional.softmax(logits, dtype=torch.float, dim=-1)
                 comparer.gate(layer, picks, probs)
-                if held is None:
+                if held is None or not calls.force:
                     return logits, weights, picks
-                _, _, start, end = calls.call
-                forced = held.rows(layer, "router.picks", start, end).to(picks.device).reshape(picks.shape)
+                h_lo, h_hi = calls.held_slice
+                forced = (
+                    held.rows(layer, "router.picks", h_lo, h_hi, group=calls.group)
+                    .to(picks.device)
+                    .reshape(picks.shape)
+                )
                 w = probs.gather(-1, forced)
                 if gate.norm_topk_prob:
                     w /= w.sum(dim=-1, keepdim=True)
@@ -370,26 +449,105 @@ def _unwrap(gates: list) -> None:
 
 
 def _force(teacher, resolved: Resolved, held: Held, calls: _Calls, precision: Precision) -> list:
-    """`per-layer`'s replacers of `in` and `indexer.topk` (attached after the comparer's observers)."""
+    """`per-layer`'s replacers of `in` (or `mtp.h` for MTP) and `indexer.topk` (attached after the comparer's
+    observers)."""
 
     def rows(layer, name, dtype=None):
         def fn(value):
-            _, _, start, end = calls.call
-            return held.rows(layer, name, start, end).reshape(value.shape).to(value.device, dtype or value.dtype)
+            if not calls.force:
+                return None
+            h_lo, h_hi = calls.held_slice
+            return (
+                held.rows(layer, name, h_lo, h_hi, group=calls.group)
+                .reshape(value.shape)
+                .to(value.device, dtype or value.dtype)
+            )
 
         return fn
 
     handles = []
     try:
-        for layer in range(len(resolved.kinds)):
-            handles.append(sites.attach(teacher, layer, "in", rows(layer, "in", precision.stream)))
-            if "indexer.topk" in resolved.held_points(layer):
-                handles.append(sites.attach(teacher, layer, "indexer.topk", rows(layer, "indexer.topk")))
+        if resolved.is_mtp:
+            layer = resolved.mtp_layer
+            handles.append(sites.attach(teacher, layer, "mtp.h", rows(layer, "mtp.h", precision.stream), mtp=True))
+            handles.append(sites.attach(teacher, layer, "indexer.topk", rows(layer, "indexer.topk"), mtp=True))
+        else:
+            for layer in range(len(resolved.kinds)):
+                handles.append(sites.attach(teacher, layer, "in", rows(layer, "in", precision.stream)))
+                if "indexer.topk" in resolved.held_points(layer):
+                    handles.append(sites.attach(teacher, layer, "indexer.topk", rows(layer, "indexer.topk")))
     except BaseException:
         for h in handles:
             h.remove()
         raise
     return handles
+
+
+def _run_mtp_calls(teacher, resolved: Resolved, set_dir: Path, calls: _Calls, comparer: Comparer, mode: str) -> None:
+    n = resolved.n
+    decode = json.loads((Path(set_dir) / "ids.json").read_text())["decode"]
+    drafts_path = Path(set_dir) / "drafts.json"
+    drafts_data = json.loads(drafts_path.read_text()) if drafts_path.is_file() else {"anchors": [], "drafts": []}
+    anchor_to_idx = {a: i for i, a in enumerate(drafts_data["anchors"])}
+    golden_drafts = drafts_data["drafts"]
+    m_cache = teacher.mtp_cache()
+    do_force = mode == "per-layer"
+    for phase, step, start, end, hidden, _, h_streams in run_calls(teacher, resolved, decode=decode, streams=True):
+        if phase == "prefill" and end < n:
+            mtp_ids = torch.tensor(resolved.ids[start + 1 : end + 1], dtype=torch.long)
+        elif phase == "prefill":
+            mtp_ids = torch.tensor([*resolved.ids[start + 1 : n], decode[0]], dtype=torch.long)
+        else:
+            mtp_ids = torch.tensor([decode[step + 1]], dtype=torch.long)
+
+        call_anchors = sorted(a for a in anchor_to_idx if start <= a < end)
+        pre_cache = (
+            copy.deepcopy(m_cache) if resolved.plan.chain_steps and any(a < end - 1 for a in call_anchors) else None
+        )
+
+        calls.begin(phase, step, start, end, group="fill", held_slice=(start, end), compare=True, force=do_force)
+        fill_rows = teacher.mtp_rows(h_streams, mtp_ids, m_cache)
+        comparer.after_call(teacher, fill_rows.final, m_cache)
+        calls.end()
+
+        if resolved.plan.chain_steps:
+            for a in call_anchors:
+                idx = anchor_to_idx[a]
+                if a == end - 1:
+                    a_cache = copy.deepcopy(m_cache)
+                else:
+                    a_cache = copy.deepcopy(pre_cache)
+                    calls.begin(
+                        phase,
+                        step,
+                        start,
+                        a + 1,
+                        group="fill",
+                        held_slice=(start, a + 1),
+                        compare=False,
+                        force=do_force,
+                    )
+                    teacher.mtp_rows(h_streams[: a - start + 1], mtp_ids[: a - start + 1], a_cache)
+                    calls.end()
+                prev_out = fill_rows.at(a).out
+                for c_step in resolved.plan.chain_steps:
+                    c_pos = a + c_step - 1
+                    c_ids = torch.tensor([golden_drafts[idx][c_step - 2]], dtype=torch.long)
+                    calls.begin(
+                        "chain",
+                        c_step,
+                        c_pos,
+                        c_pos + 1,
+                        group=f"chain/{c_step}",
+                        held_slice=(idx, idx + 1),
+                        compare=True,
+                        force=do_force,
+                    )
+                    c_rows = teacher.mtp_rows(prev_out, c_ids, a_cache)
+                    comparer.after_call(teacher, c_rows.final, a_cache)
+                    calls.end()
+                    prev_out = c_rows.out
+        del hidden, h_streams
 
 
 def run_mode(teacher, resolved: Resolved, set_dir: Path, held: Held, mode: str, precision: Precision) -> dict:
@@ -399,8 +557,15 @@ def run_mode(teacher, resolved: Resolved, set_dir: Path, held: Held, mode: str, 
     if mode not in MODES:
         raise ValueError(f"mode {mode!r}: {' or '.join(MODES)}")
     decode = json.loads((Path(set_dir) / "ids.json").read_text())["decode"]
-    if teacher.precision != precision or teacher.qsa != "sparse" or teacher.quant or teacher.transform:
-        teacher.configure(precision=precision)
+    want_hnorm = resolved.plan.hnorm if resolved.is_mtp else "flat"
+    if (
+        teacher.precision != precision
+        or teacher.qsa != "sparse"
+        or teacher.quant
+        or teacher.transform
+        or teacher.mtp_hnorm != want_hnorm
+    ):
+        teacher.configure(precision=precision, mtp_hnorm=want_hnorm)
     calls = _Calls(teacher, resolved)
     comparer, gates, handles = None, [], []
     try:
@@ -409,11 +574,14 @@ def run_mode(teacher, resolved: Resolved, set_dir: Path, held: Held, mode: str, 
         if mode == "per-layer":
             handles = _force(teacher, resolved, held, calls, precision)
         t0 = time.monotonic()
-        for phase, step, start, end, hidden, cache in run_calls(teacher, resolved, decode=decode):
-            if calls.call != (phase, step, start, end):
-                raise AssertionError(f"call {(phase, step, start, end)}, the tracker saw {calls.call}")
-            comparer.after_call(teacher, hidden, cache)
-            del hidden
+        if resolved.is_mtp:
+            _run_mtp_calls(teacher, resolved, set_dir, calls, comparer, mode)
+        else:
+            for phase, step, start, end, hidden, cache in run_calls(teacher, resolved, decode=decode):
+                if calls.call != (phase, step, start, end):
+                    raise AssertionError(f"call {(phase, step, start, end)}, the tracker saw {calls.call}")
+                comparer.after_call(teacher, hidden, cache)
+                del hidden
         wall = time.monotonic() - t0
     finally:
         for h in handles:
@@ -422,8 +590,9 @@ def run_mode(teacher, resolved: Resolved, set_dir: Path, held: Held, mode: str, 
         if comparer is not None:
             comparer.remove()
         calls.remove()
+    forced = FORCED_MTP if resolved.is_mtp else FORCED
     return {
-        "forced": list(FORCED) if mode == "per-layer" else [],
+        "forced": list(forced) if mode == "per-layer" else [],
         "wall_seconds": round(wall, 1),
         "points": comparer.points(),
         "logits": comparer.logits_summary(),
@@ -433,7 +602,7 @@ def run_mode(teacher, resolved: Resolved, set_dir: Path, held: Held, mode: str, 
 def run_modes(teacher, resolved: Resolved, set_dir: Path, held: Held, precision: Precision) -> dict:
     """Both modes at `precision`, `per-layer` first; the Teacher configured back to fp32 afterwards."""
     try:
-        teacher.configure(precision=precision)
+        teacher.configure(precision=precision, mtp_hnorm=resolved.plan.hnorm if resolved.is_mtp else "flat")
         return {mode: run_mode(teacher, resolved, set_dir, held, mode, precision) for mode in MODES}
     finally:
         teacher.configure()
@@ -441,7 +610,7 @@ def run_modes(teacher, resolved: Resolved, set_dir: Path, held: Held, precision:
 
 def report(resolved: Resolved, set_manifest: dict, ceiling: str, modes: dict) -> dict:
     """`reports/ceiling/<set>.json` (docs/REFDATA.md § Qwen golden data › Ceiling report)."""
-    return {
+    out = {
         "format": 1,
         "set": resolved.plan.name,
         "ceiling": ceiling,
@@ -455,6 +624,11 @@ def report(resolved: Resolved, set_manifest: dict, ceiling: str, modes: dict) ->
         "confident_margin": CONFIDENT_MARGIN,
         "modes": modes,
     }
+    if resolved.is_mtp:
+        out["base"] = resolved.plan.base
+        out["hnorm"] = resolved.plan.hnorm
+        out["anchors"] = resolved.anchors
+    return out
 
 
 def _plain(x):

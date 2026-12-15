@@ -326,3 +326,37 @@ def test_adopt_makes_a_read_only_set_and_an_interrupted_one_resumes(root, tmp_pa
     assert not (root / "README.md").exists()
     with pytest.raises(FileNotFoundError):
         refdata.adopt(src, "traces/other", root=root)
+
+
+def test_phase_key_formats_prefill_decode_and_chain_and_rejects_unknown():
+    assert golden.phase_key("prefill", None) == "prefill"
+    assert golden.phase_key("decode", 0) == "decode/00"
+    assert golden.phase_key("decode", 7) == "decode/07"
+    assert golden.phase_key("chain", 2) == "chain/2"
+    assert golden.phase_key("chain", 3) == "chain/3"
+    with pytest.raises(ValueError, match="phase"):
+        golden.phase_key("other", 0)
+
+
+def test_verify_handles_mtp_tree_with_chain_phases_drafts_and_ceiling_reports(root):
+    writer = refdata.SetWriter("model/mtp-tiny", root=root, source="teacher")
+    writer.add("prefill/L04.safetensors", *_case(0))
+    writer.add("decode/00/L04.safetensors", *_case(1))
+    writer.add("chain/2/L04.safetensors", *_case(2))
+    writer.add("chain/2/top.safetensors", *_case(3))
+    writer.add("chain/3/L04.safetensors", *_case(4))
+    writer.add("chain/3/top.safetensors", *_case(5))
+    writer.add_json(
+        "drafts.json",
+        {"anchors": [44, 45], "drafts": [[1, 2, 3], [4, 5, 6]], "margins": [[1.0, 2.0, 3.0], [1.5, 2.5, 3.5]]},
+    )
+    writer.add_json("ids.json", {"prompt": [1, 2], "decode": [3]})
+    writer.finish({"set": "model/mtp-tiny", "base": "tiny", "hnorm": "flat", "anchors": [44, 45]})
+    refdata.write_file("reports/ceiling/mtp-tiny.json", b'{"format": 1, "set": "mtp-tiny"}\n', root=root)
+    refdata.write_file("reports/ceiling/manifest.json", b'{"format": 1, "sets": {"mtp-tiny": {}}}\n', root=root)
+    os.chmod(root / "reports" / "ceiling", 0o555)
+
+    assert refdata.verify(root) == 11
+    os.chmod(root / "model" / "mtp-tiny" / "chain" / "2", 0o755)
+    with pytest.raises(refdata.IntegrityError, match="model/mtp-tiny/chain/2: writable"):
+        refdata.verify(root)

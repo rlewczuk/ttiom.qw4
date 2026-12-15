@@ -2,6 +2,16 @@
  "format": 1,
  "ceiling": "bf16",
  "sets": {
+  "mtp-tiny": {
+   "file": "mtp-tiny.json",
+   "wall_seconds": 0.2,
+   "held_bytes": 72540
+  },
+  "mtp-tiny-ps": {
+   "file": "mtp-tiny-ps.json",
+   "wall_seconds": 0.2,
+   "held_bytes": 72540
+  },
   "tiny": {
    "file": "tiny.json",
    "wall_seconds": 0.2,
@@ -15,23 +25,25 @@
  },
  "matches_findings": false,
  "peak_gpu_bytes": 0,
- "peak_host_bytes": 450478080,
+ "peak_host_bytes": 492793856,
  "argv": [
-  "/home/rlew/tt/src/ttiom/.cswd/venv/qwen4-teacher/bin/ttiom-qwen4-teacher",
+  "/v/data1/tmp/014-QW4-MTP--TEACHER-MTP--MTP-GOLDEN-CODE--ttiom.qw4/qwen4-teacher-venv/bin/ttiom-qwen4-teacher",
   "golden",
   "model",
   "--sets",
-  "tiny",
+  "mtp-tiny,mtp-tiny-ps",
   "--ceiling",
   "bf16",
   "--root",
   "test/data/qwen4/golden-tiny",
   "--checkpoint",
-  "/v/data1/tmp/tmp.IRmHsUsrc7/tiny"
+  "/v/data1/tmp/tmp.VMVRULPdS4/tiny",
+  "--source-commit",
+  "8eb088e6495658f99b1c0ad5cb74b140b3950181"
  ],
  "tool": "ttiom-qwen4-teacher",
  "checkpoint": {
-  "dir": "/v/data1/tmp/tmp.IRmHsUsrc7/tiny",
+  "dir": "/v/data1/tmp/tmp.VMVRULPdS4/tiny",
   "config_sha256": "8868df52888f8aa52a4b929d9e56ccc8ad84e73ac86ddb5da6cff8504eb7676f",
   "index_sha256": "0cc7fa75981a367143006a9b3663018163b40cc5e52cb5399b0783277ff775d8"
  },
@@ -40,12 +52,12 @@
   "transformers": "5.26.0",
   "cuda": "13.0",
   "python": "3.12.12",
-  "uv_lock_sha256": "a5bc14e779849faa79a40001215857b919f4e870124762419f35edd1482c2e79",
-  "ttiom_commit": "37be882175756370253e930ad3b99fa0e48b2da6",
+  "uv_lock_sha256": "cf8227a256194a426c2199bca4fc7860964d81457e6126a1d2c6d6788ef4c801",
+  "ttiom_commit": "8eb088e6495658f99b1c0ad5cb74b140b3950181",
   "gpu": "NVIDIA GeForce RTX 5090"
  },
  "load": {
   "seconds": 0.1,
-  "peak_host_bytes": 394452992
+  "peak_host_bytes": 394276864
  }
 }

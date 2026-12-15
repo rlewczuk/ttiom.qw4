@@ -41,7 +41,7 @@ UV_LOCK = REPO / "tools" / "qwen4-teacher" / "uv.lock"
 Transform = Callable[[str, torch.Tensor], torch.Tensor | None]
 
 
-def versions() -> dict:
+def versions(commit: str | None = None) -> dict:
     """The provenance of a run: library versions, uv.lock sha256, ttiom commit (with -dirty), GPU."""
     return {
         "torch": torch.__version__,
@@ -49,7 +49,7 @@ def versions() -> dict:
         "cuda": torch.version.cuda,
         "python": platform.python_version(),
         "uv_lock_sha256": _manifest.sha256(UV_LOCK),
-        "ttiom_commit": dump.commit(),
+        "ttiom_commit": dump.commit() if commit is None else commit,
         "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
     }
 

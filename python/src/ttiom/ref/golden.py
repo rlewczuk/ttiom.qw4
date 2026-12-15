@@ -23,8 +23,14 @@ def read(path: Path | str) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
 
 
 def phase_key(phase: str, step: int | None) -> str:
-    """A report's key of a model call: `prefill` or `decode/<kk>`."""
-    return "prefill" if phase == "prefill" else f"decode/{step:02d}"
+    """A report's key of a model call: `prefill`, `decode/<kk>` or `chain/<i>`."""
+    if phase == "prefill":
+        return "prefill"
+    if phase == "decode":
+        return f"decode/{step:02d}"
+    if phase == "chain":
+        return f"chain/{step}"
+    raise ValueError(f"unknown phase {phase!r}")
 
 
 def _check(a: torch.Tensor, b: torch.Tensor):

@@ -105,6 +105,14 @@ def _checkpoint_option(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--checkpoint", type=Path, metavar="DIR", help=f"default: ${load.ENV}")
 
 
+def _source_commit_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--source-commit",
+        metavar="SHA",
+        help="40-hex source commit SHA (required on the default root without .git; must match HEAD in a git checkout)",
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ttiom-qwen4-teacher", description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
@@ -137,6 +145,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     _root_option(model)
     _checkpoint_option(model)
+    _source_commit_option(model)
     verify = gsub.add_parser("verify", help="check the sets against SHA256SUMS")
     _root_option(verify)
     stats = sub.add_parser(
@@ -250,6 +259,35 @@ def _load(checkpoint: Path | None):
     return teacher
 
 
+def _check_base_set(root: Path, base: str, base_r, checkpoint: Path, set_name: str) -> None:
+    """Verify `root/model/<base>` exists and its manifest.json and prompt ids match `base_r`."""
+    from ttiom.quality import manifest as _manifest
+
+    base_dir = root / "model" / base
+    mpath, ipath = base_dir / "manifest.json", base_dir / "ids.json"
+    if not mpath.is_file() or not ipath.is_file():
+        raise ValueError(f"model/{set_name}: base set model/{base} is missing from {root}")
+    m = json.loads(mpath.read_text())
+    expected = {
+        "set": f"model/{base}",
+        "calls": [list(c) for c in base_r.calls],
+        "state_at": base_r.state_at,
+        "plan": [r.plain() for r in base_r.plan.rules],
+        "logits_rows": list(base_r.logits_rows),
+    }
+    bad = [k for k, v in expected.items() if m.get(k) != v]
+    if m.get("prompt", {}).get("n_tokens") != base_r.n or m.get("prompt", {}).get("n_decode") != base_r.plan.n_decode:
+        bad.append("prompt")
+    if m.get("checkpoint", {}).get("config_sha256") != _manifest.sha256(checkpoint / "config.json"):
+        bad.append("checkpoint.config_sha256")
+    if json.loads(ipath.read_text()).get("prompt") != base_r.ids:
+        bad.append("ids.prompt")
+    if bad:
+        raise ValueError(
+            f"model/{set_name}: base set model/{base} manifest differs from plan {base} ({', '.join(bad)})"
+        )
+
+
 def _golden(args: argparse.Namespace) -> int:
     from ttiom_qwen4_teacher import golden
     from ttiom_qwen4_teacher.golden import capture, ceiling, plans
@@ -263,10 +301,10 @@ def _golden(args: argparse.Namespace) -> int:
         ceiling.verify_reports(root)
         print(f"{root}: {count} files verified")
         return 0
-    if args.root is None:
-        dirty = golden.tree_dirty()
-        if dirty:
-            raise RuntimeError("uncommitted changes in the capture's sources:\n  " + "\n  ".join(dirty))
+    try:
+        commit = golden.source_commit(args.source_commit, require=args.root is None)
+    except ValueError as e:
+        raise Usage(str(e)) from e
     try:
         checkpoint = load.checkpoint_dir(args.checkpoint)
     except LookupError as e:
@@ -297,15 +335,35 @@ def _golden(args: argparse.Namespace) -> int:
     ]
     if over:
         raise ValueError("nothing captured:\n  " + "\n  ".join(over))
+    seen_before: set[str] = set()
+    for name, r in resolved.items():
+        if r.is_mtp and r.plan.base not in seen_before:
+            base_r = plans.resolve(plans.PLANS[r.plan.base], config)
+            _check_base_set(root, r.plan.base, base_r, checkpoint, name)
+        seen_before.add(name)
     teacher = _load(checkpoint)
     precision = Precision.parse(args.ceiling)
     for name, r in resolved.items():
+        base_sha = base_decode = None
+        if r.is_mtp:
+            base_dir = root / "model" / r.plan.base
+            base_sha = refdata.sha256(base_dir / "manifest.json")
+            base_decode = json.loads((base_dir / "ids.json").read_text())["decode"]
         force = args.force or (root / "model" / name).exists()
         writer = refdata.SetWriter(f"model/{name}", root=root, source="teacher", force=force)
         held = ceiling.Held(r)
         try:
             with usage() as used:
-                manifest = capture.capture_set(teacher, r, writer, ceiling=args.ceiling, held=held)
+                manifest = capture.capture_set(
+                    teacher,
+                    r,
+                    writer,
+                    ceiling=args.ceiling,
+                    held=held,
+                    commit=commit,
+                    base_manifest_sha256=base_sha,
+                    base_decode=base_decode,
+                )
                 modes = ceiling.run_modes(teacher, r, writer.dir, held, precision)
             cuda = teacher.device.type == "cuda"
             run = {
@@ -314,7 +372,7 @@ def _golden(args: argparse.Namespace) -> int:
                 "argv": sys.argv,
                 "tool": TOOL,
                 "checkpoint": teacher.checkpoint_info(),
-                "versions": versions(),
+                "versions": versions(commit=commit),
                 "load": teacher.load_info,
             }
             report = ceiling.report(r, manifest, args.ceiling, modes)
