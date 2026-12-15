@@ -81,6 +81,8 @@ add_library(libttiom STATIC
         include/ttiom/engram/policy.hpp
         include/ttiom/perf/breakdown.hpp
         src/engram/dequant.cpp
+        src/engram/gguf_table.cpp
+        src/engram/gguf_table.hpp
         src/engram/hash_policy.cpp
         src/engram/hasher.cpp
         src/engram/lookup.cpp

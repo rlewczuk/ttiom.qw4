@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -9,6 +10,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "engram/gguf_table.hpp"
 #include "ttiom/engram/policy.hpp"
 
 namespace ttiom::engram {
@@ -63,6 +65,20 @@ void check_count(const HashConstants& c, const char* name, const std::vector<std
         std::to_string(expected));
 }
 
+std::vector<std::int64_t> to_i64_vec(
+    const std::filesystem::path& file, std::string_view key, const std::vector<std::uint64_t>& src) {
+    std::vector<std::int64_t> out;
+    out.reserve(src.size());
+    for (const std::uint64_t v : src) {
+        if (v > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            throw std::runtime_error(
+                file.string() + ": " + std::string(key) + " value " + std::to_string(v) + " exceeds INT64_MAX");
+        }
+        out.push_back(static_cast<std::int64_t>(v));
+    }
+    return out;
+}
+
 }  // namespace
 
 HashConstants HashConstants::from(const EngramFile& file) {
@@ -79,6 +95,70 @@ HashConstants HashConstants::from(const EngramFile& file) {
         c.offsets.assign(file.offsets(layer).begin(), file.offsets(layer).end());
     }
     return c;
+}
+
+HashConstants HashConstants::from(const GgufSet& gguf) {
+    const gguf::Reader& meta = gguf.metadata();
+    return HashConstants{
+        .file = meta.path(),
+        .version = 2,
+        .hash_family = std::string(kHashFamily),
+        .row_format = std::string(kRowFormat),
+        .layer_ids = detail::gguf_ple_layers(gguf),
+        .multipliers = to_i64_vec(
+            meta.path(),
+            "qwen4exp.ple.layer_multipliers",
+            meta.get_array<std::uint64_t>("qwen4exp.ple.layer_multipliers")),
+        .primes = to_i64_vec(
+            meta.path(),
+            "qwen4exp.ple.head_vocab_sizes",
+            meta.get_array<std::uint64_t>("qwen4exp.ple.head_vocab_sizes")),
+        .offsets = to_i64_vec(
+            meta.path(), "qwen4exp.ple.head_offsets", meta.get_array<std::uint64_t>("qwen4exp.ple.head_offsets")),
+    };
+}
+
+HashPolicy HashPolicy::open(const GgufSet& gguf) {
+    const gguf::Reader& meta = gguf.metadata();
+    const detail::PleTableInfo table = detail::gguf_ple_table(gguf);
+    const HashConstants c = HashConstants::from(gguf);
+
+    const auto check_u32 = [&](std::string_view key, int expected) {
+        const std::uint32_t v = meta.get<std::uint32_t>(key);
+        if (v != static_cast<std::uint32_t>(expected)) {
+            throw std::runtime_error(
+                meta.path().string() + ": " + std::string(key) + " is " + std::to_string(v) + "; qwen4 expects " +
+                std::to_string(expected));
+        }
+    };
+    check_u32("qwen4exp.ple.ngram_size", kNgram);
+    check_u32("qwen4exp.ple.heads_per_ngram", kHeads);
+    check_u32("qwen4exp.ple.conv_kernel", kConvKernel);
+    check_u32("qwen4exp.ple.eos_token_id", static_cast<int>(kEos));
+    if (meta.has("qwen4exp.ple.image_token_id")) {
+        (void)meta.get<std::uint32_t>("qwen4exp.ple.image_token_id");
+    }
+    if (meta.has("qwen4exp.embedding_length_per_layer_input")) {
+        const std::uint32_t head_dim = meta.get<std::uint32_t>("qwen4exp.embedding_length_per_layer_input");
+        if (head_dim != static_cast<std::uint32_t>(kRowValues)) {
+            throw std::runtime_error(
+                meta.path().string() + ": qwen4exp.embedding_length_per_layer_input is " + std::to_string(head_dim) +
+                "; expected " + std::to_string(kRowValues));
+        }
+    }
+
+    HashPolicy policy(c, HashConfig::qwen4());
+    for (int h = 0; h < kColumns; ++h) {
+        const auto offset = static_cast<std::uint64_t>(c.offsets[h]);
+        const auto vocab = static_cast<std::uint64_t>(c.primes[h]);
+        if (offset > table.rows || vocab > table.rows - offset) {
+            throw std::runtime_error(
+                table.shard_path.string() + ": per_layer_token_embd.weight head " + std::to_string(h) + " range [" +
+                std::to_string(offset) + ", " + std::to_string(offset) + " + " + std::to_string(vocab) +
+                ") exceeds ple_rows " + std::to_string(table.rows));
+        }
+    }
+    return policy;
 }
 
 HashPolicy::HashPolicy(const HashConstants& c, const HashConfig& config) {

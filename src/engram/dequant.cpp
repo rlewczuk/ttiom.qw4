@@ -4,10 +4,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
+#include "engram/gguf_table.hpp"
 #include "ttiom/engram/policy.hpp"
+#include "ttiom/loader/gguf_dequant.hpp"
 
 namespace ttiom::engram {
 
@@ -58,5 +61,46 @@ void dequantize_q8_0(std::span<const std::byte> row, std::span<bfloat16> out) {
         }
     }
 }
+
+namespace detail {
+
+void decode_row(
+    gguf::Type type,
+    float scale,
+    bool has_scale,
+    std::span<const std::byte> raw,
+    std::span<float, static_cast<std::size_t>(kRowValues)> scratch,
+    std::span<bfloat16> out) {
+    constexpr std::size_t n = static_cast<std::size_t>(kRowValues);
+    if (out.size() != n) {
+        throw std::invalid_argument(
+            "decode_row: output has " + std::to_string(out.size()) + " values, expected " + std::to_string(n));
+    }
+    if (type == gguf::Type::Q8_0) {
+        dequantize_q8_0(raw, out);
+        return;
+    }
+    if (type == gguf::Type::BF16) {
+        if (raw.size() != n * sizeof(bfloat16)) {
+            throw std::invalid_argument(
+                "decode_row: BF16 row has " + std::to_string(raw.size()) + " B, expected " +
+                std::to_string(n * sizeof(bfloat16)));
+        }
+        std::memcpy(out.data(), raw.data(), raw.size());
+        return;
+    }
+    gguf::dequantize_row(type, raw, scratch, n);
+    if (type == gguf::Type::F8_E4M3 && has_scale) {
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = bf16_rne(scratch[i] * scale);
+        }
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = bf16_rne(scratch[i]);
+        }
+    }
+}
+
+}  // namespace detail
 
 }  // namespace ttiom::engram

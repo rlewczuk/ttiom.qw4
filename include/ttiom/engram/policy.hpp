@@ -19,6 +19,7 @@
 #include <tt-metalium/bfloat16.hpp>
 
 #include "ttiom/loader/engram_file.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::engram {
 
@@ -44,6 +45,8 @@ struct HashConstants {
 
     // Copies only; never throws on content.
     static HashConstants from(const EngramFile& file);
+    // Reads qwen4exp.ple.* metadata from shard 0 of a portable GGUF set.
+    static HashConstants from(const GgufSet& gguf);
 };
 
 // The config.hf fields HashPolicy checks against Qwen4's compiled-in Engram layout.
@@ -68,6 +71,10 @@ public:
     // ple_layer_ids, ple_embed_dim, ple_conv_kernel_size). The first failing one throws std::runtime_error naming the
     // file or config.hf key, the value found, the value expected and qwen4.
     explicit HashPolicy(const HashConstants& constants, const HashConfig& config = HashConfig::qwen4());
+
+    // Reads qwen4exp.ple.* metadata from shard 0, validates per_layer_token_embd.{weight,scale} and head ranges,
+    // and returns the validated HashPolicy. Throws std::runtime_error naming shard/key/tensor on any mismatch.
+    static HashPolicy open(const GgufSet& gguf);
 
     static constexpr int history() { return kHistory; }
     static constexpr int layers() { return kLayers; }

@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "dense/cpu_mask.hpp"
+#include "engram/gguf_table.hpp"
 #include "ttiom/engram/lookup.hpp"
 
 namespace ttiom::engram {
@@ -75,21 +77,59 @@ struct Pool {
     }
 };
 
+struct TableSource {
+    const EngramFile* engram = nullptr;
+    int gguf_layer_id = 0;
+    std::filesystem::path path;
+    std::uint64_t data_offset = 0;
+    std::uint64_t rows = 0;
+    std::size_t row_bytes = kRowBytes;
+    gguf::Type type = gguf::Type::Q8_0;
+    float scale = 1.0f;
+    bool has_scale = false;
+
+    std::uint64_t layer_rows(int layer) const {
+        if (engram != nullptr) {
+            return engram->rows(layer);
+        }
+        if (layer != gguf_layer_id) {
+            throw std::out_of_range(
+                "RowReader: layer " + std::to_string(layer) + " has no PLE table (only layer " +
+                std::to_string(gguf_layer_id) + ")");
+        }
+        return rows;
+    }
+
+    std::uint64_t row_offset(int layer, std::uint32_t id) const {
+        if (engram != nullptr) {
+            return engram->row_offset(layer, id);
+        }
+        return data_offset + static_cast<std::uint64_t>(id) * static_cast<std::uint64_t>(row_bytes);
+    }
+};
+
 struct RowReader::State {
-    const EngramFile& file;
+    TableSource source;
     int fd = -1;
     Pool pools[2];  // Path::Decode, Path::Batch
     std::array<Job, kSlots> jobs;
 
-    explicit State(const EngramFile& f) : file(f) {}
+    explicit State(TableSource src) : source(std::move(src)) {}
 
-    // `row`: the running thread's buffer of row_bytes.
-    void run(const Task& task, std::span<std::byte> row) noexcept;
+    void init(const Config& config);
+    // `row`: the running thread's buffer of source.row_bytes; `scratch`: fp32 decode buffer.
+    void run(
+        const Task& task,
+        std::span<std::byte> row,
+        std::span<float, static_cast<std::size_t>(kRowValues)> scratch) noexcept;
     void worker(Pool& pool, std::size_t index, const cpu_set_t* pin) noexcept;
     void stop_all() noexcept;
 };
 
-void RowReader::State::run(const Task& task, std::span<std::byte> row) noexcept {
+void RowReader::State::run(
+    const Task& task,
+    std::span<std::byte> row,
+    std::span<float, static_cast<std::size_t>(kRowValues)> scratch) noexcept {
     Job& job = *task.job;
     try {
         // Start every row's read before the first pread, so a task's uncached rows come from the SSD at once rather
@@ -100,14 +140,14 @@ void RowReader::State::run(const Task& task, std::span<std::byte> row) noexcept 
                 const auto id = static_cast<std::uint32_t>(job.pairs[i] >> 32);
                 ::posix_fadvise(
                     fd,
-                    static_cast<off_t>(file.row_offset(job.layer, id)),
-                    static_cast<off_t>(kRowBytes),
+                    static_cast<off_t>(source.row_offset(job.layer, id)),
+                    static_cast<off_t>(source.row_bytes),
                     POSIX_FADV_WILLNEED);
             }
         }
         for (std::size_t i = task.begin; i < task.end;) {
             const auto id = static_cast<std::uint32_t>(job.pairs[i] >> 32);
-            const auto offset = static_cast<off_t>(file.row_offset(job.layer, id));
+            const auto offset = static_cast<off_t>(source.row_offset(job.layer, id));
             std::size_t got = 0;
             while (got < row.size()) {
                 const ssize_t n = ::pread(fd, row.data() + got, row.size() - got, offset + static_cast<off_t>(got));
@@ -116,7 +156,7 @@ void RowReader::State::run(const Task& task, std::span<std::byte> row) noexcept 
                     continue;
                 }
                 if (n <= 0) {
-                    const std::string where = file.path().string() + ": layer " + std::to_string(job.layer) + " row " +
+                    const std::string where = source.path.string() + ": layer " + std::to_string(job.layer) + " row " +
                                               std::to_string(id) + ": ";
                     throw std::runtime_error(
                         n < 0 ? where + std::generic_category().message(err)
@@ -130,12 +170,12 @@ void RowReader::State::run(const Task& task, std::span<std::byte> row) noexcept 
             if (auto* raw = std::get_if<std::span<std::byte>>(&job.sink)) {
                 for (; i < task.end && (job.pairs[i] >> 32) == id; ++i) {
                     const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
-                    std::copy(row.begin(), row.end(), raw->subspan(slot * kRowBytes).begin());
+                    std::copy(row.begin(), row.end(), raw->subspan(slot * source.row_bytes).begin());
                 }
             } else {
                 auto& rows = std::get<std::span<bfloat16>>(job.sink);
                 const auto first = rows.subspan(first_slot * kRowValues, kRowValues);
-                dequantize_q8_0(row, first);
+                detail::decode_row(source.type, source.scale, source.has_scale, row, scratch, first);
                 for (++i; i < task.end && (job.pairs[i] >> 32) == id; ++i) {
                     const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
                     std::copy(first.begin(), first.end(), rows.subspan(slot * kRowValues).begin());
@@ -161,6 +201,8 @@ void RowReader::State::worker(Pool& pool, std::size_t index, const cpu_set_t* pi
     if (pin != nullptr) {
         rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), pin);
     }
+    std::vector<std::byte> row(source.row_bytes);  // allocated before signaling startup: zero allocs after init()
+    std::array<float, static_cast<std::size_t>(kRowValues)> scratch{};
     {
         const std::lock_guard lock(pool.m);
         CPU_ZERO(&pool.masks[index]);
@@ -171,7 +213,6 @@ void RowReader::State::worker(Pool& pool, std::size_t index, const cpu_set_t* pi
         ++pool.started;
     }
     pool.cv.notify_all();
-    std::vector<std::byte> row(kRowBytes);  // this thread's row buffer: no allocation per task
     for (;;) {
         Task task{};
         {
@@ -184,7 +225,7 @@ void RowReader::State::worker(Pool& pool, std::size_t index, const cpu_set_t* pi
             pool.head = (pool.head + 1) % pool.ring.size();
             --pool.count;
         }
-        run(task, row);
+        run(task, row, scratch);
     }
 }
 
@@ -206,36 +247,27 @@ void RowReader::State::stop_all() noexcept {
     }
 }
 
-RowReader::RowReader(const EngramFile& file, const Config& config) : state_(std::make_unique<State>(file)) {
-    if (file.row_format() != kRowFormat || file.row_values() != static_cast<std::uint32_t>(kRowValues) ||
-        file.row_bytes() != kRowBytes) {
-        throw std::invalid_argument(
-            "RowReader: " + file.path().string() + " has rows " + std::string(file.row_format()) + " of " +
-            std::to_string(file.row_values()) + " values in " + std::to_string(file.row_bytes()) +
-            " B; RowReader expects " + std::string(kRowFormat) + " of " + std::to_string(kRowValues) + " values in " +
-            std::to_string(kRowBytes) + " B");
-    }
+void RowReader::State::init(const Config& config) {
     if (config.decode_readers < 1 || config.batch_readers < 1) {
         throw std::invalid_argument("RowReader: decode_readers and batch_readers must be at least 1");
     }
     const cpu_set_t pin = dense::detail::cpu_set_from(config.cpus, true);
     const cpu_set_t* pin_ptr = config.cpus.empty() ? nullptr : &pin;
 
-    State& s = *state_;
-    s.fd = ::open(file.path().c_str(), O_RDONLY | O_CLOEXEC);
-    if (s.fd < 0) {
-        throw std::system_error(errno, std::generic_category(), "RowReader: open " + file.path().string());
+    fd = ::open(source.path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(), "RowReader: open " + source.path.string());
     }
-    ::posix_fadvise(s.fd, 0, 0, POSIX_FADV_RANDOM);
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
 
     const int sizes[2] = {config.decode_readers, config.batch_readers};
     try {
         for (int p = 0; p < 2; ++p) {
-            Pool& pool = s.pools[p];
+            Pool& pool = pools[p];
             pool.masks.resize(static_cast<std::size_t>(sizes[p]));
             pool.ring.resize(2 * pool.masks.size());
             for (std::size_t i = 0; i < pool.masks.size(); ++i) {
-                pool.threads.emplace_back([&s, &pool, i, pin_ptr] { s.worker(pool, i, pin_ptr); });
+                pool.threads.emplace_back([this, &pool, i, pin_ptr] { worker(pool, i, pin_ptr); });
             }
             std::unique_lock lock(pool.m);
             pool.cv.wait(lock, [&] { return pool.started == static_cast<int>(pool.threads.size()); });
@@ -244,9 +276,45 @@ RowReader::RowReader(const EngramFile& file, const Config& config) : state_(std:
             }
         }
     } catch (...) {
-        s.stop_all();
+        stop_all();
         throw;
     }
+}
+
+RowReader::RowReader(const EngramFile& file, const Config& config) {
+    if (file.row_format() != kRowFormat || file.row_values() != static_cast<std::uint32_t>(kRowValues) ||
+        file.row_bytes() != kRowBytes) {
+        throw std::invalid_argument(
+            "RowReader: " + file.path().string() + " has rows " + std::string(file.row_format()) + " of " +
+            std::to_string(file.row_values()) + " values in " + std::to_string(file.row_bytes()) +
+            " B; RowReader expects " + std::string(kRowFormat) + " of " + std::to_string(kRowValues) + " values in " +
+            std::to_string(kRowBytes) + " B");
+    }
+    TableSource src{
+        .engram = &file,
+        .path = file.path(),
+        .row_bytes = kRowBytes,
+        .type = gguf::Type::Q8_0,
+    };
+    state_ = std::make_unique<State>(std::move(src));
+    state_->init(config);
+}
+
+RowReader::RowReader(const GgufSet& gguf, const Config& config) {
+    const detail::PleTableInfo table = detail::gguf_ple_table(gguf);
+    TableSource src{
+        .engram = nullptr,
+        .gguf_layer_id = table.layer_id,
+        .path = table.shard_path,
+        .data_offset = table.data_offset,
+        .rows = table.rows,
+        .row_bytes = table.row_bytes,
+        .type = table.type,
+        .scale = table.scale,
+        .has_scale = table.has_scale,
+    };
+    state_ = std::make_unique<State>(std::move(src));
+    state_->init(config);
 }
 
 RowReader::~RowReader() {
@@ -258,8 +326,9 @@ std::size_t RowReader::issue(int slot, int layer, std::span<const std::uint32_t>
     if (slot < 0 || slot >= kSlots) {
         throw std::out_of_range("RowReader::issue: slot " + std::to_string(slot));
     }
-    const std::size_t per_id =
-        std::holds_alternative<std::span<std::byte>>(sink) ? kRowBytes : static_cast<std::size_t>(kRowValues);
+    const std::size_t per_id = std::holds_alternative<std::span<std::byte>>(sink)
+                                   ? state_->source.row_bytes
+                                   : static_cast<std::size_t>(kRowValues);
     const std::size_t sink_size = std::visit([](auto s) { return s.size(); }, sink);
     if (sink_size != ids.size() * per_id) {
         throw std::invalid_argument("RowReader::issue: the sink does not hold one row per id");
@@ -271,7 +340,7 @@ std::size_t RowReader::issue(int slot, int layer, std::span<const std::uint32_t>
             throw std::logic_error("RowReader::issue: slot " + std::to_string(slot) + " is still in flight");
         }
     }
-    const std::uint64_t rows = state_->file.rows(layer);  // throws std::out_of_range for a layer it lacks
+    const std::uint64_t rows = state_->source.layer_rows(layer);  // throws std::out_of_range for a layer it lacks
 
     job.pairs.resize(ids.size());
     for (std::size_t i = 0; i < ids.size(); ++i) {

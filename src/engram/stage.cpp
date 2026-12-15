@@ -51,10 +51,24 @@ std::unique_ptr<detail::LookupSource> lookup_source(
     const EngramFile& file, const HashPolicy& policy, const Config& config) {
     return std::make_unique<detail::LookupSource>(file, policy, config);
 }
+
+std::unique_ptr<detail::LookupSource> lookup_source(
+    const GgufSet& gguf, const HashPolicy& policy, const Config& config) {
+    return std::make_unique<detail::LookupSource>(gguf, policy, config);
+}
 }  // namespace
 
 EngramStage::EngramStage(const EngramFile& file, const HashPolicy& policy, const Config& config) :
     owned_(lookup_source(file, policy, config)),
+    source_(*owned_),
+    lookup_(&static_cast<detail::LookupSource&>(*owned_).lookup()),
+    state_(std::make_unique<detail::State>()) {
+    state_->width = static_cast<std::uint32_t>(policy.columns() * kRowValues);
+    state_->breakdown = config.breakdown;
+}
+
+EngramStage::EngramStage(const GgufSet& gguf, const HashPolicy& policy, const Config& config) :
+    owned_(lookup_source(gguf, policy, config)),
     source_(*owned_),
     lookup_(&static_cast<detail::LookupSource&>(*owned_).lookup()),
     state_(std::make_unique<detail::State>()) {

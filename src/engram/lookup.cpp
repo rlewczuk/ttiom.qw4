@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "engram/gguf_table.hpp"
 #include "engram/testing_lookup.hpp"
 #include "ttiom/engram/lookup.hpp"
 
@@ -43,7 +44,7 @@ struct Lookup::State {
 
     State(const EngramFile& f, const HashPolicy& p, const Config& config) :
         policy(p),
-        layer_ids_of(checked_layers(f, p)),
+        layer_ids_of(checked_layers(f.layers(), p)),
         columns(static_cast<std::size_t>(p.columns())),
         token_values(columns * static_cast<std::size_t>(kRowValues)),
         hashers(p),
@@ -53,14 +54,32 @@ struct Lookup::State {
         in_flight(layer_ids_of.size(), 0),
         error(layer_ids_of.size()),
         breakdown(config.breakdown) {
+        init_buffers();
+    }
+
+    State(const GgufSet& gguf, const HashPolicy& p, const Config& config) :
+        policy(p),
+        layer_ids_of(checked_layers(detail::gguf_ple_layers(gguf), p)),
+        columns(static_cast<std::size_t>(p.columns())),
+        token_values(columns * static_cast<std::size_t>(kRowValues)),
+        hashers(p),
+        reader(gguf, config),
+        layer_ids(layer_ids_of.size()),
+        out(layer_ids_of.size()),
+        in_flight(layer_ids_of.size(), 0),
+        error(layer_ids_of.size()),
+        breakdown(config.breakdown) {
+        init_buffers();
+    }
+
+    void init_buffers() {
         timings.read_ms.assign(layer_ids_of.size(), 0.0);
         timings.wait_ms.assign(layer_ids_of.size(), 0.0);
         reader.reserve(std::size_t{kChunkRows} * columns);  // no allocation in a step of up to kChunkRows rows
         reserve(kChunkRows);
     }
 
-    static std::vector<int> checked_layers(const EngramFile& f, const HashPolicy& p) {
-        const auto layers = f.layers();
+    static std::vector<int> checked_layers(std::span<const int> layers, const HashPolicy& p) {
         if (p.layers() != static_cast<int>(layers.size()) || p.layers() > RowReader::kSlots) {
             throw std::invalid_argument(
                 "Lookup: the Engram policy has " + std::to_string(p.layers()) + " layers, the Engram File " +
@@ -95,6 +114,9 @@ struct Lookup::State {
 
 Lookup::Lookup(const EngramFile& file, const HashPolicy& policy, const Config& config) :
     state_(std::make_unique<State>(file, policy, config)) {}
+
+Lookup::Lookup(const GgufSet& gguf, const HashPolicy& policy, const Config& config) :
+    state_(std::make_unique<State>(gguf, policy, config)) {}
 
 Lookup::~Lookup() {
     // Jobs still in flight write into out: finish them before the buffers go.
