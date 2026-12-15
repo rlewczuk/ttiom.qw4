@@ -512,6 +512,24 @@ ttiom_add_test(NAME qwen4_sessions COMMAND test_qwen4_sessions --test-suite=case
 ttiom_add_test(NAME qwen4_sessions32 COMMAND test_qwen4_sessions --test-suite=case2
                LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_MODEL)
 
+# VERIFY-WINDOW (test_verify_window.cpp): 40-layer LayerStack Verify Window + commit vs sequential decode bitwise
+# (verify_rows 4 and 16, 4 Sessions side by side, idle untouched, 8x4 open memory/trace check; real MoE all-Hot and
+# all-Cold). Opt-in (long / model; writes < 1 MiB besides tt-metal logs):
+#   scripts/device-run --device --ram --timeout 900 -- build/test/model/test_qwen4_verify_window --test-suite=long
+#   scripts/device-run --device --ram --timeout 1200 -- build/test/model/test_qwen4_verify_window --test-suite=model
+add_executable(test_qwen4_verify_window
+        test_verify_window.cpp
+)
+target_link_libraries(test_qwen4_verify_window
+    PRIVATE
+        ttiom_qwen4_test_support
+        ttiom_moe_direct
+)
+ttiom_add_test(NAME qwen4_verify_window COMMAND test_qwen4_verify_window --test-suite=long
+               LABEL long LOCKS device ram TIMEOUT 900 NEEDS TTIOM_MODEL)
+ttiom_add_test(NAME qwen4_verify_window_moe COMMAND test_qwen4_verify_window --test-suite=model
+               LABEL model LOCKS device ram TIMEOUT 1200 NEEDS TTIOM_MODEL)
+
 # RUNTIME/SWEEP (test_sweep.cpp): Qwen's whole program on LayerStack, the first 8,192 ids of TEXTS' long prompt
 # prefilled as one Prefill Sweep (W = 4 at chunk 2,048) and as four chunk steps, each from a cleared Session 0, on the
 # support's FullStack (context 8,192, sweep_tokens 8,192). host_qwen4_sweep (suite host): the byte locator naming a

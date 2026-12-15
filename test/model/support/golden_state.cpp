@@ -33,22 +33,40 @@ void load_golden_state(
     bool engram) {
     st.reset(session);
     for (const int L : gdn) {
-        dynamic_cast<q::GdnState&>(*st.gdn).write(
-            session, L, g.state(R, L, "gdn.state").data, gdn_hf_history(g.state(R, L, "gdn.conv").data));
+        auto& gdn_st = dynamic_cast<q::GdnState&>(*st.gdn);
+        gdn_st.write(
+            gdn_st.live_set(session),
+            L,
+            g.state(R, L, "gdn.state").data,
+            gdn_hf_history(g.state(R, L, "gdn.conv").data));
     }
     if (engram) {
         auto& h = dynamic_cast<q::EngramHistory&>(*st.engram);
         const std::vector<float> slots =
             hf_to_slots(g.state(R, kEngramLayer, "engram.conv").data, R, q::EngramHistory::kWidth);
         auto& queue = dense::device().mesh_command_queue(0);
-        ttnn::copy_to_device(
-            queue,
-            reinterpret_cast<const std::byte*>(slots.data()),
-            h.tensor(),
-            tt::tt_metal::BufferRegion{
-                static_cast<std::size_t>(q::EngramHistory::first_row(session)) * q::EngramHistory::kWidth *
-                    sizeof(float),
-                slots.size() * sizeof(float)});
+        constexpr std::size_t kRowBytes = std::size_t{q::EngramHistory::kWidth} * sizeof(float);
+        const std::int64_t H = h.slots();
+        if (H == q::EngramHistory::kSlots) {
+            ttnn::copy_to_device(
+                queue,
+                reinterpret_cast<const std::byte*>(slots.data()),
+                h.tensor(),
+                tt::tt_metal::BufferRegion{
+                    static_cast<std::size_t>(h.first_row(session)) * kRowBytes, slots.size() * sizeof(float)});
+        } else {
+            for (std::int64_t k = 0; k < q::EngramHistory::kSlots; ++k) {
+                const std::int64_t q_pos = R - q::EngramHistory::kSlots + k;
+                const std::int64_t rp_slot = ((q_pos % 9) + 9) % 9;
+                const std::int64_t ring_slot = ((q_pos % H) + H) % H;
+                ttnn::copy_to_device(
+                    queue,
+                    reinterpret_cast<const std::byte*>(slots.data()) + (static_cast<std::size_t>(rp_slot) * kRowBytes),
+                    h.tensor(),
+                    tt::tt_metal::BufferRegion{
+                        static_cast<std::size_t>(h.first_row(session) + ring_slot) * kRowBytes, kRowBytes});
+            }
+        }
         tt::tt_metal::distributed::Finish(queue);
     }
     for (const int L : qsa) {

@@ -192,4 +192,29 @@ TEST_SUITE("device") {
         CHECK_THROWS_AS(q::GdnState(other, device(), 1), std::invalid_argument);
     }
 
+    TEST_CASE("GdnState with State Slots: stride, bytes_per_session, live_set, commit_verify and reset") {
+        q::GdnState st(args(), device(), 2, 4);
+        CHECK(st.sessions() == 2);
+        CHECK(st.stride() == 4);
+        CHECK(st.sets() == 8);
+        CHECK(st.bytes_per_session() == 4 * q::GdnState::kBytesPerSet);
+        CHECK(st.slot_base(0) == 0);
+        CHECK(st.slot_base(1) == 4);
+        CHECK(st.live_set(0) == 0);
+        CHECK(st.live_set(1) == 4);
+
+        st.commit_verify(0, 3);
+        CHECK(st.live_set(0) == 2);
+        st.commit_verify(1, 2);
+        CHECK(st.live_set(1) == 5);
+        st.reset(0);
+        CHECK(st.live_set(0) == 0);
+        CHECK(st.live_set(1) == 5);
+
+        CHECK_THROWS_AS(st.commit_verify(0, 0), std::invalid_argument);
+        CHECK_THROWS_AS(st.commit_verify(0, 5), std::invalid_argument);
+        CHECK_THROWS_AS(st.set_live(0, 4), std::invalid_argument);
+        CHECK_THROWS_AS(q::GdnState(args(), device(), 1, 1), std::invalid_argument);
+    }
+
 }  // TEST_SUITE

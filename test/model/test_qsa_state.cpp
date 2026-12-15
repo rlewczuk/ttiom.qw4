@@ -181,8 +181,10 @@ TEST_SUITE("device") {
                 check_tensor(s.k(i), ttnn::Shape({2, 2, 256, 256}), f.dtype, ttnn::Layout::TILE);
                 check_tensor(s.v(i), ttnn::Shape({2, 2, 256, 256}), f.dtype, ttnn::Layout::TILE);
                 check_tensor(s.pooled(i), ttnn::Shape({1, 1, 2 * 64 + 32, 128}), f.dtype, ttnn::Layout::TILE);
-                check_tensor(s.tail(i), ttnn::Shape({1, 1, 6, 128}), ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR);
+                check_tensor(s.tail(i), ttnn::Shape({1, 1, 8, 128}), ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR);
             }
+            CHECK(s.tail_slots() == 4);
+            CHECK(s.layers() == q::kQsaLayers);
             CHECK_NOTHROW(s.reset(1));
             CHECK_THROWS_AS(s.reset(2), std::invalid_argument);
             CHECK_THROWS_AS(s.reset(-1), std::invalid_argument);

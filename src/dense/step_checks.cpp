@@ -20,6 +20,7 @@ const char* mode_name(Mode mode) {
         case Mode::Decode: return "decode";
         case Mode::Prefill: return "prefill";
         case Mode::Score: return "score";
+        case Mode::Verify: return "verify";
     }
     return "?";
 }
@@ -43,6 +44,19 @@ void check_uniform_step(const Step& step, std::int64_t position, const Config& c
                 step_fail(
                     std::to_string(rows) + " rows exceed " +
                     (sweep_rows(config) > config.chunk_tokens ? "sweep_tokens" : "chunk_tokens"));
+            }
+            break;
+        case Mode::Verify:
+            if (config.verify_rows == 0) {
+                step_fail("verify windows disabled (verify_rows is 0)");
+            }
+            if (rows < 2 || rows > config.verify_rows) {
+                step_fail(
+                    "a verify window has 2 .. " + std::to_string(config.verify_rows) + " rows, not " +
+                    std::to_string(rows));
+            }
+            if (step.start_pos == 0) {
+                step_fail("a verify window starts past position 0");
             }
             break;
     }
@@ -94,7 +108,16 @@ void check_row_step(const Step& step, std::span<const std::int64_t> session_posi
         // Rules 3 and 4 (the mode).
         if (count[u] == 0) {
             ++sessions;
-            if (p != session_positions[u] && p != 0) {
+            if (m == Mode::Verify) {
+                if (config.verify_rows == 0) {
+                    step_fail("session " + std::to_string(s) + ": verify windows disabled (verify_rows is 0)");
+                }
+                if (p == 0 || p != session_positions[u]) {
+                    step_fail(
+                        "session " + std::to_string(s) + ": a verify window starts at its position " +
+                        std::to_string(session_positions[u]) + " (> 0), not " + std::to_string(p));
+                }
+            } else if (p != session_positions[u] && p != 0) {
                 step_fail(
                     "session " + std::to_string(s) + " starts at " + std::to_string(p) + ", neither its position " +
                     std::to_string(session_positions[u]) + " nor 0");
@@ -137,6 +160,11 @@ void check_row_step(const Step& step, std::span<const std::int64_t> session_posi
             step_fail(
                 session() + ": a prefill of " + std::to_string(count[s]) + " rows exceeds " +
                 std::to_string(prefill_max));
+        }
+        if (mode[s] == Mode::Verify && (count[s] < 2 || count[s] > config.verify_rows)) {
+            step_fail(
+                session() + ": a verify window has 2 .. " + std::to_string(config.verify_rows) + " rows, not " +
+                std::to_string(count[s]));
         }
     }
     // Rule 5.
@@ -243,12 +271,130 @@ std::vector<int> restarted_sessions(const Step& step) {
 
 void advance_positions(const Step& step, std::span<std::int64_t> positions) {
     if (step.sessions.empty()) {
-        positions[0] = step.start_pos + static_cast<std::int64_t>(step.tokens.size());
+        if (step.mode != Mode::Verify) {
+            positions[0] = step.start_pos + static_cast<std::int64_t>(step.tokens.size());
+        }
         return;
     }
     for (std::size_t i = 0; i < step.tokens.size(); ++i) {
-        positions[static_cast<std::size_t>(step.sessions[i])] = step.positions[i] + 1;
+        if (step.modes[i] != Mode::Verify) {
+            positions[static_cast<std::size_t>(step.sessions[i])] = step.positions[i] + 1;
+        }
     }
+}
+
+void VerifyTracker::Tail::push(std::int32_t id) {
+    if (len < 2) {
+        ids[static_cast<std::size_t>(len++)] = id;
+    } else {
+        ids[0] = ids[1];
+        ids[1] = id;
+    }
+}
+
+VerifyTracker::VerifyTracker(int sessions) :
+    pending_(static_cast<std::size_t>(sessions)), tails_(static_cast<std::size_t>(sessions)) {}
+
+void VerifyTracker::check_session(int session, const char* what) const {
+    if (session < 0 || static_cast<std::size_t>(session) >= pending_.size()) {
+        throw std::invalid_argument(
+            std::string("LayerStack::") + what + ": session " + std::to_string(session) + " is outside [0, " +
+            std::to_string(pending_.size()) + ")");
+    }
+}
+
+void VerifyTracker::reset(int session) {
+    check_session(session, "reset");
+    const auto u = static_cast<std::size_t>(session);
+    tails_[u] = {};
+    pending_[u] = {};
+}
+
+void VerifyTracker::restore(int session, std::int64_t /*R*/) {
+    check_session(session, "restore");
+    const auto u = static_cast<std::size_t>(session);
+    tails_[u] = {};
+    pending_[u] = {};
+}
+
+void VerifyTracker::check_can_run() const {
+    for (std::size_t s = 0; s < pending_.size(); ++s) {
+        if (pending_[s].active) {
+            throw std::logic_error(
+                "LayerStack::run: session " + std::to_string(s) + " has an uncommitted Verify Window");
+        }
+    }
+}
+
+void VerifyTracker::check_committed(int session, const char* what) const {
+    check_session(session, what);
+    if (pending_[static_cast<std::size_t>(session)].active) {
+        throw std::logic_error(
+            std::string("LayerStack::") + what + ": session " + std::to_string(session) +
+            " has an uncommitted Verify Window");
+    }
+}
+
+void VerifyTracker::record_step(const Step& step) {
+    if (step.sessions.empty()) {
+        if (step.mode == Mode::Verify) {
+            pending_[0] = Pending{
+                .active = true,
+                .first_pos = step.start_pos,
+                .rows = static_cast<int>(step.tokens.size()),
+                .first_row = 0};
+        } else {
+            for (const std::int32_t tok : step.tokens) {
+                tails_[0].push(tok);
+            }
+        }
+        return;
+    }
+    for (std::size_t i = 0; i < step.tokens.size(); ++i) {
+        const auto s = static_cast<std::size_t>(step.sessions[i]);
+        if (step.modes[i] == Mode::Verify) {
+            if (!pending_[s].active) {
+                pending_[s] = Pending{
+                    .active = true, .first_pos = step.positions[i], .rows = 1, .first_row = static_cast<int>(i)};
+            } else {
+                ++pending_[s].rows;
+            }
+        } else {
+            tails_[s].push(step.tokens[i]);
+        }
+    }
+}
+
+VerifyTracker::CommitResult VerifyTracker::commit(int session, int rows, std::span<const std::int32_t> last_tokens) {
+    check_session(session, "commit");
+    const auto u = static_cast<std::size_t>(session);
+    const Pending p = pending_[u];
+    if (!p.active) {
+        throw std::logic_error(
+            "LayerStack::commit: session " + std::to_string(session) + " has no uncommitted Verify Window");
+    }
+    if (rows < 1 || rows > p.rows) {
+        throw std::invalid_argument(
+            "LayerStack::commit: rows " + std::to_string(rows) + " is outside [1, " + std::to_string(p.rows) + "]");
+    }
+    for (int r = 0; r < rows; ++r) {
+        tails_[u].push(last_tokens[static_cast<std::size_t>(p.first_row + r)]);
+    }
+    pending_[u] = {};
+    return CommitResult{.new_pos = p.first_pos + rows, .tail = tails_[u].ids, .tail_len = tails_[u].len};
+}
+
+bool VerifyTracker::pending(int session) const {
+    check_session(session, "pending");
+    return pending_[static_cast<std::size_t>(session)].active;
+}
+
+bool VerifyTracker::discard(int session) {
+    check_session(session, "discard");
+    const auto u = static_cast<std::size_t>(session);
+    const bool was = pending_[u].active;
+    pending_[u] = {};
+    return was;
 }
 
 }  // namespace ttiom::dense

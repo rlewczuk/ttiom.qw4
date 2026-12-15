@@ -71,6 +71,7 @@ struct FullStackOptions {
     std::int64_t context_length = 8'192;
     int chunk_tokens = 2'048;
     int sweep_tokens = 0;                    // dense::Config::sweep_tokens; 0: the chunk (no sweep)
+    int verify_rows = 0;                     // dense::Config::verify_rows; 0: no Verify Windows
     std::optional<std::string> fp32{};       // qwen4.fp32 in Config::model_keys; nullopt: the registry default
     std::optional<std::string> kv_format{};  // qwen4.kv_format likewise
     bool replay = true;                      // dense::testing::set_replay after open

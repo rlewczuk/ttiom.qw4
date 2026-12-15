@@ -837,6 +837,69 @@ TEST_SUITE("stage") {
         CHECK(v_equal);
         CHECK(pooled_equal);
     }
+
+    TEST_CASE("qsa: Verify Window + partial commit + next window equals sequential decode bitwise") {
+        t::Fixture& f = t::Fixture::get(
+            {.layers = {kLayer},
+             .precision = std::nullopt,
+             .top = false,
+             .sessions = 2,
+             .context_length = kSmallC,
+             .verify_rows = 4});
+        q::QsaState& st = state(f);
+        REQUIRE(st.tail_slots() == 8);
+        const int i = q::qsa_index(f.recipe().args(), kLayer);
+        t::Driver d(f, "s1", kLayer);
+        const t::Golden& g = d.golden();
+
+        // Sequential reference on set 0: 1-row Decode steps at 64, 65, 66, 67, 68, 69.
+        load_golden(f, g, 0, 64);
+        std::vector<std::vector<float>> ref_y(6);
+        for (int k = 0; k < 6; ++k) {
+            StepRows r;
+            r.add(g, 0, 64 + k, ttiom::dense::Mode::Decode);
+            ref_y[static_cast<std::size_t>(k)] = qsa_step(d, r).got.at("attn.y").values;
+        }
+        const t::QsaRows ref_rows = t::read_qsa_rows(st, i, 0, 70);
+
+        // Verify on set 1: Window 1 [64, 65, 66, 67] (commits 2: 64, 65; exercises p0 = 4 mod 8, k = 3, rows = 2),
+        // then Window 2 [66, 67, 68, 69] (commits 4: completes block 16 from ring slots 0, 1 + rows 0, 1).
+        load_golden(f, g, 1, 64);
+        StepRows w1;
+        for (int k = 0; k < 4; ++k) {
+            w1.add(g, 1, 64 + k, ttiom::dense::Mode::Verify);
+        }
+        const StepOut o1 = qsa_step(d, w1);
+        const auto width = static_cast<std::size_t>(o1.got.at("attn.y").width);
+        const auto& y1 = o1.got.at("attn.y").values;
+        for (int k = 0; k < 2; ++k) {
+            CAPTURE(k);
+            CHECK(
+                std::memcmp(
+                    y1.data() + (static_cast<std::size_t>(k) * width),
+                    ref_y[static_cast<std::size_t>(k)].data(),
+                    width * sizeof(float)) == 0);
+        }
+
+        StepRows w2;
+        for (int k = 0; k < 4; ++k) {
+            w2.add(g, 1, 66 + k, ttiom::dense::Mode::Verify);
+        }
+        const StepOut o2 = qsa_step(d, w2);
+        const auto& y2 = o2.got.at("attn.y").values;
+        for (int k = 0; k < 4; ++k) {
+            CAPTURE(k);
+            CHECK(
+                std::memcmp(
+                    y2.data() + (static_cast<std::size_t>(k) * width),
+                    ref_y[static_cast<std::size_t>(2 + k)].data(),
+                    width * sizeof(float)) == 0);
+        }
+        const t::QsaRows got_rows = t::read_qsa_rows(st, i, 1, 70);
+        CHECK(std::memcmp(got_rows.k.data(), ref_rows.k.data(), ref_rows.k.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(got_rows.v.data(), ref_rows.v.data(), ref_rows.v.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(got_rows.pooled.data(), ref_rows.pooled.data(), ref_rows.pooled.size() * sizeof(float)) == 0);
+    }
 }  // TEST_SUITE
 
 TEST_SUITE("full") {

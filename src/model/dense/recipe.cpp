@@ -12,6 +12,7 @@
 #include "model/dense/gguf_weights.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/qsa_state.hpp"
+#include "model/dense/qsa_tables.hpp"
 #include "model/model.hpp"
 
 namespace ttiom::models::qwen4 {
@@ -19,7 +20,8 @@ namespace ttiom::models::qwen4 {
 Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precision, RecipeOptions options) :
     args_(Qwen4Args::from_gguf(set)),
     sets_(config.sessions),
-    qsa_{config.context_length, kv_format(config)},
+    verify_rows_(config.verify_rows),
+    qsa_{config.context_length, kv_format(config), qsa_tail_slots(config.verify_rows)},
     precision_(precision),
     options_(std::move(options)) {
     check_args(args_, config);
@@ -42,9 +44,9 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
         if (options_.allocate_state) {
             // The state parts, one line each under their owner: a sibling replaces its line with its part's factory.
             // 007-QWEN4-35B/QWEN-STACK/GDN
-            state_->gdn = make_gdn_state(args_, device, sets_, options_.layers);
+            state_->gdn = make_gdn_state(args_, device, sets_, options_.layers, verify_rows_);
             // 007-QWEN4-35B/QWEN-STACK/ENGRAM
-            state_->engram = make_engram_history(ctx, sets_);
+            state_->engram = make_engram_history(ctx, sets_, verify_rows_);
             // 007-QWEN4-35B/QWEN-STACK/QSA
             state_->qsa = make_qsa_state(args_, device, qsa_, sets_, options_.layers);
         }

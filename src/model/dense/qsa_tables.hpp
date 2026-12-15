@@ -24,6 +24,10 @@ int qsa_index(const Qwen4Args&, int layer);
 // S = ⌈C / 128⌉ · 128, a set's K/V rows; std::invalid_argument for C < 1.
 std::int64_t qsa_rows(std::int64_t context_length);
 
+// Ring size T = next_pow2(max(4, verify_rows + 3)): 4 at verify_rows = 0, 8 at 4, 32 at 16.
+// std::invalid_argument for verify_rows not 0 or in [2, 32].
+int qsa_tail_slots(int verify_rows);
+
 // One step's QSA tables at R rows, UINT32 as the ops read them. Valid rows: step.tokens.size() (≤ R), per-row
 // fields as dense::Step defines them (empty: Session 0 at start_pos + i); rows from there to R are padding. Set u is
 // the row's Session, P_u the position of its first row in the step, P_end its last row's position + 1. Padded rows:
@@ -32,11 +36,11 @@ struct QsaTables {
     std::vector<std::uint32_t> positions;       // [R]     p
     std::vector<std::uint32_t> kv_rows;         // [2R]    g·R + r → (2u + g)·S + p, K's [1,1,2NS,256] view
     std::vector<std::uint32_t> pool_sources;    // [R, 4]  p mod 4 = 3: ids of positions 4b … 4b + 3 in
-                                                //         [the step's raw keys (R rows) ‖ the tails (3N rows)]:
-                                                //         q < P_u → R + 3u + q mod 4, else the row of q
+                                                //         [the step's raw keys (R rows) ‖ the tails (T·N rows)]:
+                                                //         q < P_u → R + T·u + q mod T, else the row of q
     std::vector<std::uint32_t> pool_positions;  // [R]     p mod 4 = 3: 4b, else 0
     std::vector<std::uint32_t> pooled_rows;     // [R]     p mod 4 = 3: u·S/4 + b, else skip_row
-    std::vector<std::uint32_t> tail_rows;       // [R]     3u + p mod 4 for p ≥ 4⌊P_end/4⌋, else skip_row
+    std::vector<std::uint32_t> tail_rows;       // [R]     T·u + p mod T for p ≥ P_end − T, else skip_row
     std::vector<std::uint32_t> row_kv_len;      // [R]     u·S/4 + ⌊(p + 1)/4⌋
     std::uint32_t kv_len = 1;                   //         max(row_kv_len of valid rows, 1)
     std::uint32_t kv_start = 0;                 //         lowest valid set's u·S/4 (none: 0)
@@ -45,7 +49,7 @@ struct QsaTables {
 };
 
 // std::invalid_argument: more rows than R; a set outside [0, sets); a set's rows not one run of consecutive rows at
-// consecutive positions; p < 0 or p ≥ S; S not a positive multiple of 128.
-QsaTables qsa_tables(const dense::Step&, int R, int sets, std::int64_t S);
+// consecutive positions; p < 0 or p ≥ S; S not a positive multiple of 128; tail_slots < 4.
+QsaTables qsa_tables(const dense::Step&, int R, int sets, std::int64_t S, int tail_slots = 4);
 
 }  // namespace ttiom::models::qwen4

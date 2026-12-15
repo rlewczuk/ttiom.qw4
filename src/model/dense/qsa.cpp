@@ -410,12 +410,13 @@ public:
                 .hi = heads(d, h, R_, kRot, bf16)};
         }
         const auto N = static_cast<std::uint32_t>(state.sets());
+        const auto tail_slots = static_cast<std::uint32_t>(state.tail_slots());
         for (const auto& [name, shape] : std::vector<std::pair<const char*, std::vector<std::uint32_t>>>{
                  {kPositions, {1, R_}},
                  {kPoolPositions, {1, R_}},
                  {kKvRows, {2 * R_}},
                  {kPoolFromKeys, {R_}},
-                 {kPoolFromTails, {3 * N}},
+                 {kPoolFromTails, {tail_slots * N}},
                  {kPooledRows, {R_}},
                  {kTailRows, {R_}},
                  {kRowKvLen, {R_}},
@@ -531,7 +532,7 @@ public:
     }
 
     void tables(const dense::Step& step, int chunk, StepTables& t) override {
-        const QsaTables q = qsa_tables(step, static_cast<int>(R_), state_.sets(), state_.S());
+        const QsaTables q = qsa_tables(step, static_cast<int>(R_), state_.sets(), state_.S(), state_.tail_slots());
         const auto put = [&](const char* name, const std::vector<std::uint32_t>& v) {
             std::vector<std::uint32_t>& host = t.host(name, chunk);
             std::copy(v.begin(), v.end(), host.begin());

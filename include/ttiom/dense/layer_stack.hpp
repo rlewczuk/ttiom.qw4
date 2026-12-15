@@ -106,6 +106,8 @@ public:
     virtual void cold_sum(const MoeInput&);
     // device: out = Hot + Cold ([1,1,R,5120] fp32 TILE, DENSE's buffer); padding rows ignored
     virtual void combine(const MoeDeviceInput&, ttnn::Tensor& out) = 0;
+    // host: keeps rows 0 .. rows - 1 of Session `session`'s uncommitted Verify Window (0 on discard).
+    virtual void commit(int /*session*/, int /*rows*/) {}
 };
 
 class EngramHook : public Hook {
@@ -119,6 +121,8 @@ public:
     // the tensor upload last wrote ([1,1,R,width] bf16 ROW_MAJOR for EngramStage), which the recipe's Engram term
     // reads. The same tensor at every call for a (layer, R): traces bake its address.
     virtual const ttnn::Tensor& rows(int layer, int R) = 0;
+    // host: seeds the Session's hash history at position R with its last min(2, R) tokens (e.g. at Verify commit).
+    virtual void seed(int /*session*/, std::int64_t /*R*/, std::span<const std::int32_t> /*tail*/) {}
 
 protected:
     // The default: upload(step, layer) for the whole Step, std::logic_error for any other range.
@@ -179,6 +183,11 @@ public:
 
     // embedding, blocks 0..39, head.
     void run(const Step&);
+    // Keeps rows 0 .. rows - 1 of the Session's uncommitted Verify Window (1 <= rows <= its part's rows = Accepted
+    // Length of the window that fed them, row 0 the previous sample): position(session) = first position + rows; the
+    // rest of the window leaves no trace in any state. std::logic_error without an uncommitted window;
+    // std::invalid_argument for session or rows.
+    void commit(int session, int rows);
     // host fp32, 1 or rows × 129280, as Step::logits asked; with Logits::All and logit_rows the marked rows only, in
     // row order
     std::span<const float> logits();

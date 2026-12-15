@@ -19,7 +19,9 @@
 
 #include "conv_history.hpp"
 #include "model/dense/args.hpp"
+#include "model/dense/engram_history.hpp"
 #include "model/model.hpp"
+#include "ttiom/ops/row_write.hpp"
 #include "real_config.hpp"
 #include "support/gguf_writer.hpp"
 #include "ttiom/engram/policy.hpp"
@@ -380,5 +382,59 @@ TEST_SUITE("host") {
             CHECK(t::slots_to_hf(s, R, kWidth) == h);
         }
         CHECK_THROWS_AS(t::slots_to_hf(std::vector<float>(8), 5, 1), std::invalid_argument);
+    }
+
+    TEST_CASE("engram_history_slots and engram_tables ring indexing") {
+        namespace q = ttiom::models::qwen4;
+        CHECK(q::engram_history_slots(0) == 9);
+        CHECK(q::engram_history_slots(2) == 10);
+        CHECK(q::engram_history_slots(4) == 12);
+        CHECK(q::engram_history_slots(16) == 24);
+        CHECK(q::engram_history_slots(32) == 40);
+        CHECK_THROWS_AS((void)q::engram_history_slots(-1), std::invalid_argument);
+        CHECK_THROWS_AS((void)q::engram_history_slots(1), std::invalid_argument);
+        CHECK_THROWS_AS((void)q::engram_history_slots(33), std::invalid_argument);
+
+        // Ring H = 12 (verify_rows = 4), 2 sets: Verify Window of 4 rows on set 1 at positions 10..13.
+        // P_end = 14, writes positions >= 2 -> all 4 rows write slots 12 + (p % 12) = 22, 23, 12, 13.
+        // Tap 3 (9 back) of row 0 (p = 10) reads q = 1 -> slot 12 + 1 = 13 (NOT overwritten by rejected row 2/3,
+        // Wait: after commit rows = 1 -> P' = 11; next window at 11..14 needs q >= 11 - 9 = 2; row 3 at p = 13
+        // overwrote slot 13 = pos 1 (< 2), leaving slots for positions 2..10 intact!).
+        const std::vector<std::int32_t> toks{1, 2, 3, 4};
+        const std::vector<std::int32_t> sess{1, 1, 1, 1};
+        const std::vector<std::int64_t> pos{10, 11, 12, 13};
+        const std::vector<ttiom::dense::Mode> modes(4, ttiom::dense::Mode::Verify);
+        const ttiom::dense::Step w1{
+            .mode = ttiom::dense::Mode::Verify,
+            .tokens = toks,
+            .start_pos = 10,
+            .logits = ttiom::dense::Logits::All,
+            .sessions = sess,
+            .positions = pos,
+            .modes = modes};
+        const q::EngramTables t1 = q::engram_tables(w1, 32, 2, 12);
+        CHECK(t1.write[0] == 22);
+        CHECK(t1.write[1] == 23);
+        CHECK(t1.write[2] == 12);
+        CHECK(t1.write[3] == 13);
+        // Row 3 (p = 13) reads tap 1 (p - 3 = 10 >= first_pos 10) from step row 0, not history.
+        CHECK(t1.tap[0][0] == 3);
+        // Row 0 (p = 10) reads tap 1 (q = 7), tap 2 (q = 4), tap 3 (q = 1) from history slots 19, 16, 13.
+        CHECK(t1.hist[0][19] == 0);
+        CHECK(t1.hist[1][16] == 0);
+        CHECK(t1.hist[2][13] == 0);
+
+        // Window of 16 rows at H = 24 (verify_rows = 16): all 16 rows write to ring, none overwrite p0 - 8 .. p0 - 1.
+        const std::vector<std::int32_t> toks16(16, 7);
+        const ttiom::dense::Step w16{
+            .mode = ttiom::dense::Mode::Verify, .tokens = toks16, .start_pos = 20, .logits = ttiom::dense::Logits::All};
+        const q::EngramTables t16 = q::engram_tables(w16, 32, 1, 24);
+        for (std::size_t r = 0; r < 16; ++r) {
+            CHECK(t16.write[r] == static_cast<std::uint32_t>((20 + r) % 24));
+        }
+        // Positions 12..19 occupy slots 12..19; written slots are 20..23 and 0..11 — completely disjoint!
+        for (std::size_t r = 0; r < 16; ++r) {
+            CHECK((t16.write[r] < 12 || t16.write[r] > 19));
+        }
     }
 }

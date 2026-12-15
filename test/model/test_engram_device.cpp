@@ -219,7 +219,7 @@ TEST_CASE("engram: the history's sets, rows and reset") {
     t::Fixture& f = engram_fixture();
     q::EngramHistory& h = history(f);
     CHECK(h.sets() == 2);
-    CHECK(q::EngramHistory::first_row(1) == 9);
+    CHECK(h.first_row(1) == 9);
     CHECK(h.bytes_per_session() == 294912);
     CHECK(f.load_report().kv >= 2 * h.bytes_per_session());
     CHECK(h.tensor().logical_shape() == ttnn::Shape({1, 1, 18, 8192}));
@@ -428,4 +428,105 @@ TEST_CASE("engram: the production hook over GgufSet and engram_policy, s1 Chunk 
     const t::Schedule s{0, {{t::Shape::Chunk, 0, 64}}};
     const auto got = d.run(s, {"engram.out"}, [&](t::StepContext& c) { t::engram_call(hook, c); });
     t::expect_compared(d, got, s, {"engram.out"});
+}
+
+TEST_CASE("engram: Verify Window + commit + hash seed + next step equals sequential decode bitwise") {
+    t::Fixture& f = t::Fixture::get(
+        {.layers = {kLayer}, .precision = std::nullopt, .top = false, .engram = true, .sessions = 2, .verify_rows = 4});
+    REQUIRE(history(f).slots() == 12);
+    t::Driver d(f, "s1", kLayer);
+    const t::Golden& g = d.golden();
+    const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f.gguf());
+    REQUIRE(policy != nullptr);
+    t::EngramHook hook(f, std::make_unique<ttiom::engram::EngramStage>(f.gguf(), *policy, ttiom::engram::Config{}));
+
+    // Warm up both Sessions through [0, 12) sequentially on Session 0 and Session 1.
+    const std::span<const std::int32_t> all = g.tokens();
+    for (int s = 0; s < 2; ++s) {
+        hook.stage().reset(s);
+        history(f).reset(s);
+        const std::vector<std::int32_t> sess(12, s);
+        std::vector<std::int64_t> pos(12);
+        std::vector<ttiom::dense::Mode> modes(12, ttiom::dense::Mode::Prefill);
+        for (int i = 0; i < 12; ++i) {
+            pos[static_cast<std::size_t>(i)] = i;
+        }
+        const ttiom::dense::Step pre{
+            .mode = ttiom::dense::Mode::Prefill,
+            .tokens = all.subspan(0, 12),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::Last,
+            .sessions = sess,
+            .positions = pos,
+            .modes = modes};
+        (void)d.run_step(pre, t::kDecodeR, {}, [&](t::StepContext& c) { t::engram_call(hook, c); });
+    }
+
+    // Sequential reference on Session 0: 1-row Decode at positions 12, 13, 14, 15, 16.
+    std::vector<std::vector<float>> ref_out(5);
+    for (int k = 0; k < 5; ++k) {
+        const std::int64_t p = 12 + k;
+        const std::vector<std::int32_t> id{all[static_cast<std::size_t>(p)]};
+        const std::vector<std::int32_t> sess{0};
+        const std::vector<std::int64_t> pos{p};
+        const std::vector<ttiom::dense::Mode> modes{ttiom::dense::Mode::Decode};
+        const ttiom::dense::Step dec{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = id,
+            .start_pos = p,
+            .logits = ttiom::dense::Logits::Last,
+            .sessions = sess,
+            .positions = pos,
+            .modes = modes};
+        ref_out[static_cast<std::size_t>(k)] =
+            d.run_step(dec, t::kDecodeR, {"engram.out"}, [&](t::StepContext& c) { t::engram_call(hook, c); })
+                .at("engram.out")
+                .values;
+    }
+
+    // Session 1: Verify Window [12, 13, 14, 15] with wrong drafts at 14, 15; commit 2 (12, 13 kept) + seed hash
+    // history; then Verify Window [14, 15, 16, 17] with wrong draft at 17; commit 3 (14, 15, 16 kept).
+    {
+        const std::vector<std::int32_t> toks{all[12], all[13], 999, 888};
+        const std::vector<std::int32_t> sess{1, 1, 1, 1};
+        const std::vector<std::int64_t> pos{12, 13, 14, 15};
+        const std::vector<ttiom::dense::Mode> modes(4, ttiom::dense::Mode::Verify);
+        const ttiom::dense::Step v1{
+            .mode = ttiom::dense::Mode::Verify,
+            .tokens = toks,
+            .start_pos = 12,
+            .logits = ttiom::dense::Logits::All,
+            .sessions = sess,
+            .positions = pos,
+            .modes = modes};
+        const t::Captured out = d.run_step(v1, t::kDecodeR, {"engram.out"}, [&](t::StepContext& c) {
+                                     t::engram_call(hook, c);
+                                 }).at("engram.out");
+        const auto w = static_cast<std::size_t>(out.width);
+        CHECK(bitwise_equal(std::span<const float>(out.values).subspan(0, w), ref_out[0]));
+        CHECK(bitwise_equal(std::span<const float>(out.values).subspan(w, w), ref_out[1]));
+        const std::array<std::int32_t, 2> tail{all[12], all[13]};
+        hook.stage().seed(1, 14, tail);
+    }
+    {
+        const std::vector<std::int32_t> toks{all[14], all[15], all[16], 777};
+        const std::vector<std::int32_t> sess{1, 1, 1, 1};
+        const std::vector<std::int64_t> pos{14, 15, 16, 17};
+        const std::vector<ttiom::dense::Mode> modes(4, ttiom::dense::Mode::Verify);
+        const ttiom::dense::Step v2{
+            .mode = ttiom::dense::Mode::Verify,
+            .tokens = toks,
+            .start_pos = 14,
+            .logits = ttiom::dense::Logits::All,
+            .sessions = sess,
+            .positions = pos,
+            .modes = modes};
+        const t::Captured out = d.run_step(v2, t::kDecodeR, {"engram.out"}, [&](t::StepContext& c) {
+                                     t::engram_call(hook, c);
+                                 }).at("engram.out");
+        const auto w = static_cast<std::size_t>(out.width);
+        CHECK(bitwise_equal(std::span<const float>(out.values).subspan(0, w), ref_out[2]));
+        CHECK(bitwise_equal(std::span<const float>(out.values).subspan(w, w), ref_out[3]));
+        CHECK(bitwise_equal(std::span<const float>(out.values).subspan(2 * w, w), ref_out[4]));
+    }
 }

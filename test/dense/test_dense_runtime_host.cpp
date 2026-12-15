@@ -17,6 +17,7 @@
 
 #include "dense/embedding.hpp"
 #include "dense/runtime.hpp"
+#include "dense/step_checks.hpp"
 #include "support/gguf_writer.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/gguf_set.hpp"
@@ -220,4 +221,168 @@ TEST_CASE("check_config: sessions outside [1, 32] throw, 2 to 32 pass") {
         CAPTURE(sessions);
         CHECK_THROWS_AS(check_config(Config{.sessions = sessions}, kExperts, kTopK), std::invalid_argument);
     }
+}
+
+TEST_CASE("check_config: verify_rows 0 or [2, 32] pass; others throw") {
+    CHECK(Config{}.verify_rows == 0);
+    for (const int v : {0, 2, 4, 16, 32}) {
+        CAPTURE(v);
+        CHECK_NOTHROW(check_config(Config{.verify_rows = v}, kExperts, kTopK));
+    }
+    for (const int v : {-1, 1, 33}) {
+        CAPTURE(v);
+        CHECK_THROWS_AS(check_config(Config{.verify_rows = v}, kExperts, kTopK), std::invalid_argument);
+    }
+}
+
+TEST_CASE("check_step: Verify rules (uniform and per-row) and advance_positions") {
+    using ttiom::dense::advance_positions;
+    using ttiom::dense::check_step;
+    using ttiom::dense::Logits;
+    using ttiom::dense::Mode;
+    using ttiom::dense::Step;
+
+    constexpr int kVocab = 100;
+    const Config disabled{.context_length = 64, .sessions = 2, .verify_rows = 0};
+    const Config cfg{.context_length = 64, .sessions = 2, .verify_rows = 4};
+    const std::vector<std::int32_t> toks4{1, 2, 3, 4};
+    const std::vector<std::int32_t> toks1{1};
+    const std::vector<std::int32_t> toks5{1, 2, 3, 4, 5};
+
+    // Uniform Verify step
+    CHECK_THROWS_AS(
+        check_step(
+            Step{.mode = Mode::Verify, .tokens = toks4, .start_pos = 5, .logits = Logits::All},
+            std::array<std::int64_t, 2>{5, 0},
+            disabled,
+            kVocab),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        check_step(
+            Step{.mode = Mode::Verify, .tokens = toks1, .start_pos = 5, .logits = Logits::All},
+            std::array<std::int64_t, 2>{5, 0},
+            cfg,
+            kVocab),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        check_step(
+            Step{.mode = Mode::Verify, .tokens = toks5, .start_pos = 5, .logits = Logits::All},
+            std::array<std::int64_t, 2>{5, 0},
+            cfg,
+            kVocab),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        check_step(
+            Step{.mode = Mode::Verify, .tokens = toks4, .start_pos = 0, .logits = Logits::All},
+            std::array<std::int64_t, 2>{0, 0},
+            cfg,
+            kVocab),
+        std::invalid_argument);
+    CHECK_THROWS_AS(
+        check_step(
+            Step{.mode = Mode::Verify, .tokens = toks4, .start_pos = 4, .logits = Logits::All},
+            std::array<std::int64_t, 2>{5, 0},
+            cfg,
+            kVocab),
+        std::invalid_argument);
+
+    const Step valid_uniform{.mode = Mode::Verify, .tokens = toks4, .start_pos = 5, .logits = Logits::All};
+    CHECK(check_step(valid_uniform, std::array<std::int64_t, 2>{5, 0}, cfg, kVocab) == 32);
+    std::array<std::int64_t, 2> pos{5, 10};
+    advance_positions(valid_uniform, pos);
+    CHECK(pos[0] == 5);
+    CHECK(pos[1] == 10);
+
+    // Per-row Verify beside Decode
+    const std::vector<std::int32_t> mix_toks{10, 11, 12, 13, 14};
+    const std::vector<std::int32_t> mix_sess{0, 1, 1, 1, 1};
+    const std::vector<std::int64_t> mix_pos{3, 7, 8, 9, 10};
+    const std::vector<Mode> mix_modes{Mode::Decode, Mode::Verify, Mode::Verify, Mode::Verify, Mode::Verify};
+    const std::vector<std::uint8_t> mix_logits{1, 1, 1, 1, 1};
+    const Step mixed{
+        .mode = Mode::Decode,
+        .tokens = mix_toks,
+        .start_pos = 3,
+        .logits = Logits::All,
+        .sessions = mix_sess,
+        .positions = mix_pos,
+        .modes = mix_modes,
+        .logit_rows = mix_logits};
+    CHECK(check_step(mixed, std::array<std::int64_t, 2>{3, 7}, cfg, kVocab) == 32);
+    pos = {3, 7};
+    advance_positions(mixed, pos);
+    CHECK(pos[0] == 4);
+    CHECK(pos[1] == 7);
+
+    // Per-row Verify at position 0 or mismatched position throws
+    const std::vector<std::int64_t> zero_pos{3, 0, 1, 2, 3};
+    Step bad_zero = mixed;
+    bad_zero.positions = zero_pos;
+    CHECK_THROWS_AS(check_step(bad_zero, std::array<std::int64_t, 2>{3, 0}, cfg, kVocab), std::invalid_argument);
+    CHECK_THROWS_AS(check_step(mixed, std::array<std::int64_t, 2>{3, 6}, cfg, kVocab), std::invalid_argument);
+    CHECK_THROWS_AS(check_step(mixed, std::array<std::int64_t, 2>{3, 7}, disabled, kVocab), std::invalid_argument);
+}
+
+TEST_CASE("VerifyTracker: commit lifecycle, guards, discard, and 2-token tail") {
+    using ttiom::dense::Logits;
+    using ttiom::dense::Mode;
+    using ttiom::dense::Step;
+    using ttiom::dense::VerifyTracker;
+
+    VerifyTracker tracker(2);
+    CHECK_NOTHROW(tracker.check_can_run());
+    CHECK_NOTHROW(tracker.check_committed(0, "read_rows"));
+    CHECK_THROWS_AS(tracker.commit(0, 1, {}), std::logic_error);
+    CHECK_THROWS_AS(tracker.commit(-1, 1, {}), std::invalid_argument);
+    CHECK_THROWS_AS(tracker.commit(2, 1, {}), std::invalid_argument);
+
+    // Prefill session 0 with 3 tokens [10, 20, 30]
+    const std::vector<std::int32_t> p0{10, 20, 30};
+    tracker.record_step(Step{.mode = Mode::Prefill, .tokens = p0, .start_pos = 0, .logits = Logits::Last});
+    CHECK_NOTHROW(tracker.check_can_run());
+
+    // Verify 4 rows on session 0 at pos 3: [31, 32, 33, 34]
+    const std::vector<std::int32_t> v0{31, 32, 33, 34};
+    tracker.record_step(Step{.mode = Mode::Verify, .tokens = v0, .start_pos = 3, .logits = Logits::All});
+    CHECK(tracker.pending(0));
+    CHECK_FALSE(tracker.pending(1));
+    CHECK_THROWS_AS(tracker.check_can_run(), std::logic_error);
+    CHECK_THROWS_AS(tracker.check_committed(0, "read_point"), std::logic_error);
+    CHECK_NOTHROW(tracker.check_committed(1, "read_point"));
+    CHECK_THROWS_AS(tracker.commit(1, 1, v0), std::logic_error);
+    CHECK_THROWS_AS(tracker.commit(0, 0, v0), std::invalid_argument);
+    CHECK_THROWS_AS(tracker.commit(0, 5, v0), std::invalid_argument);
+
+    // Commit 1 row (31): new_pos = 4, tail = [30, 31]
+    const auto c1 = tracker.commit(0, 1, v0);
+    CHECK(c1.new_pos == 4);
+    CHECK(c1.tail_len == 2);
+    CHECK(c1.tail[0] == 30);
+    CHECK(c1.tail[1] == 31);
+    CHECK_FALSE(tracker.pending(0));
+    CHECK_NOTHROW(tracker.check_can_run());
+    CHECK_THROWS_AS(tracker.commit(0, 1, v0), std::logic_error);
+
+    // Another Verify 4 rows [40, 41, 42, 43], commit 3 rows: tail = [41, 42]
+    const std::vector<std::int32_t> v1{40, 41, 42, 43};
+    tracker.record_step(Step{.mode = Mode::Verify, .tokens = v1, .start_pos = 4, .logits = Logits::All});
+    const auto c2 = tracker.commit(0, 3, v1);
+    CHECK(c2.new_pos == 7);
+    CHECK(c2.tail_len == 2);
+    CHECK(c2.tail[0] == 41);
+    CHECK(c2.tail[1] == 42);
+
+    // Discard on reset
+    tracker.record_step(Step{.mode = Mode::Verify, .tokens = v1, .start_pos = 7, .logits = Logits::All});
+    CHECK(tracker.discard(0));
+    CHECK_FALSE(tracker.discard(0));
+    CHECK_NOTHROW(tracker.check_can_run());
+}
+
+TEST_CASE("Hook defaults: MoeHook::commit and EngramHook::seed are no-ops") {
+    PlainMoe moe;
+    CHECK_NOTHROW(moe.commit(0, 2));
+    PlainEngram engram;
+    const std::array<std::int32_t, 2> tail{1, 2};
+    CHECK_NOTHROW(engram.seed(0, 2, tail));
 }

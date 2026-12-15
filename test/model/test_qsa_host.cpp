@@ -174,24 +174,38 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS((void)q::qsa_rows(0), std::invalid_argument);
     }
 
-    TEST_CASE("QsaState::bytes_for: 10 · (4·S·256·b + S/4·128·b + 1,536), no N") {
-        CHECK(q::QsaState::bytes_for({131072, {ttnn::DataType::BFLOAT8_B, 2}}) == 1'470'643'200U);
-        CHECK(q::QsaState::bytes_for({131072, {ttnn::DataType::BFLOAT16, 3}}) == 2'768'256'000U);
-        // C = 4,000: S = 4,096 → 10 · (4,096 · 1,122 + 1,536) bfp8_b, 10 · (4,096 · 2,112 + 1,536) bf16.
-        CHECK(q::QsaState::bytes_for({4000, {ttnn::DataType::BFLOAT8_B, 2}}) == 45'972'480U);
-        CHECK(q::QsaState::bytes_for({4000, {ttnn::DataType::BFLOAT16, 3}}) == 86'522'880U);
+    TEST_CASE("QsaState::bytes_for: 10 · (4·S·256·b + S/4·128·b + T·512), no N") {
+        CHECK(q::QsaState::bytes_for({131072, {ttnn::DataType::BFLOAT8_B, 2}}) == 1'470'648'320U);
+        CHECK(q::QsaState::bytes_for({131072, {ttnn::DataType::BFLOAT16, 3}}) == 2'768'261'120U);
+        // C = 4,000: S = 4,096 → 10 · (4,096 · 1,122 + 2,048) bfp8_b, 10 · (4,096 · 2,112 + 2,048) bf16.
+        CHECK(q::QsaState::bytes_for({4000, {ttnn::DataType::BFLOAT8_B, 2}}) == 45'977'600U);
+        CHECK(q::QsaState::bytes_for({4000, {ttnn::DataType::BFLOAT16, 3}}) == 86'528'000U);
+        CHECK(q::QsaState::bytes_for({4000, {ttnn::DataType::BFLOAT8_B, 2}, 8}) == 45'998'080U);
+    }
+
+    TEST_CASE("qsa_tail_slots: next_pow2(max(4, verify_rows + 3))") {
+        CHECK(q::qsa_tail_slots(0) == 4);
+        CHECK(q::qsa_tail_slots(2) == 8);
+        CHECK(q::qsa_tail_slots(4) == 8);
+        CHECK(q::qsa_tail_slots(5) == 8);
+        CHECK(q::qsa_tail_slots(6) == 16);
+        CHECK(q::qsa_tail_slots(16) == 32);
+        CHECK(q::qsa_tail_slots(32) == 64);
+        CHECK_THROWS_AS((void)q::qsa_tail_slots(-1), std::invalid_argument);
+        CHECK_THROWS_AS((void)q::qsa_tail_slots(1), std::invalid_argument);
+        CHECK_THROWS_AS((void)q::qsa_tail_slots(33), std::invalid_argument);
     }
 
     TEST_CASE("qsa_tables: decode rows at sets 0 and 3, P mod 4 = 0 … 3") {
         // One row each at set 0 (K rows 0 + p, V 256 + p) and set 3 (K 1,536 + p, V 1,792 + p; pooled from 192,
-        // tails at 9).
+        // tails at 12 = 4·3).
         SUBCASE("P = 4: the block's first row; tail slot 0") {
             StepOf s;
             s.add(0, 4, 1);
             s.add(3, 4, 1);
             Want w(kR);
             w.row(0, 4, 4, 260, 0, 1, 0, 1, 1, 1);
-            w.row(1, 4, 1540, 1796, 9, 193, 192, 1, 193, 1);
+            w.row(1, 4, 1540, 1796, 12, 193, 192, 1, 193, 1);
             check_tables(q::qsa_tables(s.step(), kR, kSets, kS), w, 193, 0);
         }
         SUBCASE("P = 5: tail slot 1") {
@@ -200,7 +214,7 @@ TEST_SUITE("host") {
             s.add(3, 5, 1);
             Want w(kR);
             w.row(0, 5, 5, 261, 1, 1, 0, 1, 1, 2);
-            w.row(1, 5, 1541, 1797, 10, 193, 192, 1, 193, 2);
+            w.row(1, 5, 1541, 1797, 13, 193, 192, 1, 193, 2);
             check_tables(q::qsa_tables(s.step(), kR, kSets, kS), w, 193, 0);
         }
         SUBCASE("P = 6: tail slot 2") {
@@ -209,18 +223,18 @@ TEST_SUITE("host") {
             s.add(3, 6, 1);
             Want w(kR);
             w.row(0, 6, 6, 262, 2, 1, 0, 1, 1, 3);
-            w.row(1, 6, 1542, 1798, 11, 193, 192, 1, 193, 3);
+            w.row(1, 6, 1542, 1798, 14, 193, 192, 1, 193, 3);
             check_tables(q::qsa_tables(s.step(), kR, kSets, kS), w, 193, 0);
         }
-        SUBCASE("P = 7: closes block 1 from the 3 tail slots and the row; no tail write") {
+        SUBCASE("P = 7: closes block 1 from tail slots 0..2 and the row; writes ring slot 3") {
             StepOf s;
             s.add(0, 7, 1);
             s.add(3, 7, 1);
             Want w(kR);
-            w.row(0, 7, 7, 263, kSkip, 2, 0, 2, 2, 0);
+            w.row(0, 7, 7, 263, 3, 2, 0, 2, 2, 0);
             w.pool(0, {32, 33, 34, 0}, 4, 1);
-            w.row(1, 7, 1543, 1799, kSkip, 194, 192, 2, 194, 0);
-            w.pool(1, {41, 42, 43, 1}, 4, 193);
+            w.row(1, 7, 1543, 1799, 15, 194, 192, 2, 194, 0);
+            w.pool(1, {44, 45, 46, 1}, 4, 193);
             check_tables(q::qsa_tables(s.step(), kR, kSets, kS), w, 194, 0);
         }
     }
@@ -232,7 +246,7 @@ TEST_SUITE("host") {
         Want w(kR);
         for (int r = 0; r < 32; ++r) {
             const auto p = static_cast<std::uint32_t>(66 + r);
-            const std::uint32_t tail = p >= 96 ? 9 + (p - 96) : kSkip;  // the last unfinished block: 96, 97
+            const std::uint32_t tail = p >= 94 ? 12 + (p % 4) : kSkip;  // P_end 98, T = 4: 94..97
             w.row(
                 r,
                 p,
@@ -245,7 +259,7 @@ TEST_SUITE("host") {
                 192 + (p + 1) / 4,
                 (p + 1) % 4);
         }
-        w.pool(1, {41, 42, 0, 1}, 64, 208);  // block 16: positions 64, 65 from tail slots 0, 1; 66, 67 rows 0, 1
+        w.pool(1, {44, 45, 0, 1}, 64, 208);  // block 16: positions 64, 65 from tail slots 0, 1; 66, 67 rows 0, 1
         for (int b = 17; b <= 23; ++b) {
             const auto r = static_cast<std::uint32_t>(4 * b + 3 - 66);
             w.pool(
@@ -254,14 +268,14 @@ TEST_SUITE("host") {
                 static_cast<std::uint32_t>(4 * b),
                 static_cast<std::uint32_t>(192 + b));
         }
-        CHECK(w.t.tail_rows[30] == 9);
-        CHECK(w.t.tail_rows[31] == 10);
+        CHECK(w.t.tail_rows[30] == 12);
+        CHECK(w.t.tail_rows[31] == 13);
         check_tables(q::qsa_tables(s.step(), kR, kSets, kS), w, 216, 192);
     }
 
     TEST_CASE("qsa_tables: 8 rows of set 3 from P = 7 (mod 3) and from P = 8 (mod 0)") {
-        // Set 3: K 1,536 + p, V 1,792 + p, pooled from 192, tail slots 9 … 11 (sources R + 9 … R + 11 = 41 … 43).
-        SUBCASE("P = 7: block 1 from all 3 tail slots and row 0, block 2 from rows 1 … 4; tails 12 … 14") {
+        // Set 3: K 1,536 + p, V 1,792 + p, pooled from 192, tail slots 12 … 15 (sources R + 12 … R + 15 = 44 … 47).
+        SUBCASE("P = 7: block 1 from tail slots 0..2 and row 0, block 2 from rows 1 … 4; tails 11..14") {
             StepOf s;
             s.add(3, 7, 8);
             Want w(kR);
@@ -269,15 +283,15 @@ TEST_SUITE("host") {
             w.row(1, 8, 1544, 1800, kSkip, 194, 192, 2, 194, 1);
             w.row(2, 9, 1545, 1801, kSkip, 194, 192, 2, 194, 2);
             w.row(3, 10, 1546, 1802, kSkip, 194, 192, 2, 194, 3);
-            w.row(4, 11, 1547, 1803, kSkip, 195, 192, 3, 195, 0);
-            w.row(5, 12, 1548, 1804, 9, 195, 192, 3, 195, 1);
-            w.row(6, 13, 1549, 1805, 10, 195, 192, 3, 195, 2);
-            w.row(7, 14, 1550, 1806, 11, 195, 192, 3, 195, 3);
-            w.pool(0, {41, 42, 43, 0}, 4, 193);
+            w.row(4, 11, 1547, 1803, 15, 195, 192, 3, 195, 0);
+            w.row(5, 12, 1548, 1804, 12, 195, 192, 3, 195, 1);
+            w.row(6, 13, 1549, 1805, 13, 195, 192, 3, 195, 2);
+            w.row(7, 14, 1550, 1806, 14, 195, 192, 3, 195, 3);
+            w.pool(0, {44, 45, 46, 0}, 4, 193);
             w.pool(4, {1, 2, 3, 4}, 8, 194);
             check_tables(q::qsa_tables(s.step(), kR, kSets, kS), w, 195, 192);
         }
-        SUBCASE("P = 8: no tail sources, blocks 2 and 3 from rows; no tail write") {
+        SUBCASE("P = 8: no tail sources, blocks 2 and 3 from rows; tails 12..15") {
             StepOf s;
             s.add(3, 8, 8);
             Want w(kR);
@@ -285,10 +299,10 @@ TEST_SUITE("host") {
             w.row(1, 9, 1545, 1801, kSkip, 194, 192, 2, 194, 2);
             w.row(2, 10, 1546, 1802, kSkip, 194, 192, 2, 194, 3);
             w.row(3, 11, 1547, 1803, kSkip, 195, 192, 3, 195, 0);
-            w.row(4, 12, 1548, 1804, kSkip, 195, 192, 3, 195, 1);
-            w.row(5, 13, 1549, 1805, kSkip, 195, 192, 3, 195, 2);
-            w.row(6, 14, 1550, 1806, kSkip, 195, 192, 3, 195, 3);
-            w.row(7, 15, 1551, 1807, kSkip, 196, 192, 4, 196, 0);
+            w.row(4, 12, 1548, 1804, 12, 195, 192, 3, 195, 1);
+            w.row(5, 13, 1549, 1805, 13, 195, 192, 3, 195, 2);
+            w.row(6, 14, 1550, 1806, 14, 195, 192, 3, 195, 3);
+            w.row(7, 15, 1551, 1807, 15, 196, 192, 4, 196, 0);
             w.pool(3, {0, 1, 2, 3}, 8, 194);
             w.pool(7, {4, 5, 6, 7}, 12, 195);
             check_tables(q::qsa_tables(s.step(), kR, kSets, kS), w, 196, 192);
@@ -302,7 +316,7 @@ TEST_SUITE("host") {
         Want w(512);
         for (int r = 0; r < 96; ++r) {
             const auto p = static_cast<std::uint32_t>(5 + r);
-            const std::uint32_t tail = p >= 100 ? p - 100 : kSkip;  // P_end 101: the block from 100
+            const std::uint32_t tail = p >= 97 ? p % 4 : kSkip;  // P_end 101, T = 4: 97..100
             w.row(r, p, p, 256 + p, tail, (p + 1) / 4, 0, (p + 1) / 4, (p + 1) / 4, (p + 1) % 4);
         }
         w.pool(2, {512, 0, 1, 2}, 4, 1);  // block 1: position 4 from tail slot 0 (source R + 0)
@@ -316,21 +330,21 @@ TEST_SUITE("host") {
 
     TEST_CASE("qsa_tables: Score16, 16 rows of set 1 from P = 61 beside decode rows of sets 0 and 3") {
         StepOf s;
-        s.add(1, 61, 16);  // rows 0 … 15, positions 61 … 76: K 512 + p, V 768 + p, pooled from 64, tails at 3
+        s.add(1, 61, 16);  // rows 0 … 15, positions 61 … 76: K 512 + p, V 768 + p, pooled from 64, tails at 4
         s.add(0, 10, 1);   // row 16
         s.add(3, 200, 1);  // row 17
         Want w(kR);
         for (int r = 0; r < 16; ++r) {
             const auto p = static_cast<std::uint32_t>(61 + r);
-            const std::uint32_t tail = p == 76 ? 3 : kSkip;  // P_end 77: the block from 76
+            const std::uint32_t tail = p >= 73 ? 4 + (p % 4) : kSkip;  // P_end 77, T = 4: 73..76
             w.row(r, p, 512 + p, 768 + p, tail, 64 + (p + 1) / 4, 64, (p + 1) / 4, 64 + (p + 1) / 4, (p + 1) % 4);
         }
-        w.pool(2, {35, 0, 1, 2}, 60, 79);  // block 15: position 60 from set 1's tail slot 0 (32 + 3)
+        w.pool(2, {36, 0, 1, 2}, 60, 79);  // block 15: position 60 from set 1's tail slot 0 (32 + 4)
         w.pool(6, {3, 4, 5, 6}, 64, 80);
         w.pool(10, {7, 8, 9, 10}, 68, 81);
         w.pool(14, {11, 12, 13, 14}, 72, 82);
         w.row(16, 10, 10, 266, 2, 2, 0, 2, 2, 3);
-        w.row(17, 200, 1736, 1992, 9, 242, 192, 50, 242, 1);
+        w.row(17, 200, 1736, 1992, 12, 242, 192, 50, 242, 1);
         check_tables(q::qsa_tables(s.step(), kR, kSets, kS), w, 3 * 64 + 50, 0);
     }
 
@@ -338,9 +352,33 @@ TEST_SUITE("host") {
         StepOf s;
         s.add(2, 1, 2);
         Want w(kR);
-        w.row(0, 1, 1025, 1281, 7, 128, 128, 0, 128, 2);
-        w.row(1, 2, 1026, 1282, 8, 128, 128, 0, 128, 3);
+        w.row(0, 1, 1025, 1281, 9, 128, 128, 0, 128, 2);
+        w.row(1, 2, 1026, 1282, 10, 128, 128, 0, 128, 3);
         check_tables(q::qsa_tables(s.step(), kR, kSets, kS), w, 128, 128);
+    }
+
+    TEST_CASE("qsa_tables: ring T = 8 preserves p0 = 4, k = 3, rows = 2 across partial commit") {
+        // Window 1: positions 4, 5, 6, 7 (set 1 -> ring slots 8..15); writes slots 12, 13, 14, 15.
+        StepOf w1;
+        w1.add(1, 4, 4);
+        const q::QsaTables t1 = q::qsa_tables(w1.step(), kR, kSets, kS, 8);
+        CHECK(t1.tail_rows[0] == 12);
+        CHECK(t1.tail_rows[1] == 13);
+        CHECK(t1.tail_rows[2] == 14);
+        CHECK(t1.tail_rows[3] == 15);
+        // After commit rows = 2, P' = 6. Window 2: positions 6, 7, 8, 9; row 1 (p = 7) closes block 1 reading
+        // positions 4, 5 from ring slots 12, 13 (sources R + 12 = 44, R + 13 = 45) and 6, 7 from rows 0, 1.
+        StepOf w2;
+        w2.add(1, 6, 4);
+        const q::QsaTables t2 = q::qsa_tables(w2.step(), kR, kSets, kS, 8);
+        CHECK(t2.pool_sources[4] == 44);
+        CHECK(t2.pool_sources[5] == 45);
+        CHECK(t2.pool_sources[6] == 0);
+        CHECK(t2.pool_sources[7] == 1);
+        CHECK(t2.tail_rows[0] == 14);
+        CHECK(t2.tail_rows[1] == 15);
+        CHECK(t2.tail_rows[2] == 8);
+        CHECK(t2.tail_rows[3] == 9);
     }
 
     TEST_CASE("qsa_tables: an empty step is all padding, kv_len 1, kv_start 0") {

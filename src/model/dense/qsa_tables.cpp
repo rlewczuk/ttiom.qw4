@@ -3,6 +3,7 @@
 #include "model/dense/qsa_tables.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -38,7 +39,15 @@ std::int64_t qsa_rows(std::int64_t context_length) {
     return (context_length + 127) / 128 * 128;
 }
 
-QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S) {
+int qsa_tail_slots(int verify_rows) {
+    if (verify_rows != 0 && (verify_rows < 2 || verify_rows > 32)) {
+        throw std::invalid_argument(
+            "qwen4 qsa_tail_slots: verify_rows " + std::to_string(verify_rows) + " is not 0 or in [2, 32]");
+    }
+    return static_cast<int>(std::bit_ceil(static_cast<unsigned>(std::max(4, verify_rows + 3))));
+}
+
+QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S, int tail_slots) {
     const std::size_t rows = step.tokens.size();
     if (R < 1 || rows > static_cast<std::size_t>(R)) {
         refuse(std::to_string(rows) + " rows for R " + std::to_string(R));
@@ -46,6 +55,10 @@ QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S) {
     if (S < 128 || S % 128 != 0) {
         refuse("S " + std::to_string(S) + " is not a positive multiple of 128");
     }
+    if (tail_slots < 4) {
+        refuse("tail_slots " + std::to_string(tail_slots) + " < 4");
+    }
+    const auto T = static_cast<std::int64_t>(tail_slots);
     const auto set_of = [&](std::size_t r) { return step.sessions.empty() ? 0 : step.sessions[r]; };
     const auto pos_of = [&](std::size_t r) {
         return step.positions.empty() ? step.start_pos + static_cast<std::int64_t>(r) : step.positions[r];
@@ -95,7 +108,7 @@ QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S) {
                 "set " + std::to_string(u) + "'s positions [" + std::to_string(P) + ", " + std::to_string(P_end) +
                 ") outside [0, S = " + std::to_string(S) + ")");
         }
-        const std::int64_t tail_from = P_end / kBlock * kBlock;
+        const std::int64_t tail_from = P_end - T;
         const std::int64_t base = u * quarter;
         for (std::size_t r = first; r < end; ++r) {
             const std::int64_t p = pos_of(r);
@@ -109,13 +122,13 @@ QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S) {
                 for (std::int64_t j = 0; j < kBlock; ++j) {
                     const std::int64_t q = (b * kBlock) + j;
                     t.pool_sources[(4 * r) + static_cast<std::size_t>(j)] =
-                        q < P ? u32(R + (kTail * u) + (q % kBlock)) : u32(static_cast<std::int64_t>(r) - (p - q));
+                        q < P ? u32(R + (T * u) + (q % T)) : u32(static_cast<std::int64_t>(r) - (p - q));
                 }
                 t.pool_positions[r] = u32(b * kBlock);
                 t.pooled_rows[r] = u32(base + b);
             }
             if (p >= tail_from) {
-                t.tail_rows[r] = u32((kTail * u) + (p % kBlock));
+                t.tail_rows[r] = u32((T * u) + (p % T));
             }
             t.row_kv_len[r] = u32(base + visible);
             t.windows[2 * r] = u32(base);

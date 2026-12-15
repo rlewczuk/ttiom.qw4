@@ -339,7 +339,7 @@ public:
     }
 
     void tables(const dense::Step& step, int chunk, StepTables& t) override {
-        const std::vector<ops::GdnPart> parts = gdn_parts(step, state_.sets());
+        const std::vector<ops::GdnPart> parts = gdn_parts(step, state_.live_sets(), state_.stride());
         const auto table = ops::gdn_step_table(parts, state_.sets());
         std::vector<std::uint32_t>& host = t.host(kParts, chunk);
         std::copy(table.begin(), table.end(), host.begin());
@@ -492,10 +492,11 @@ public:
 
     void tables(const dense::Step& step, int chunk, StepTables& t) override {
         const int n = static_cast<int>(step.tokens.size());
-        const int set = step.sessions.empty() ? 0 : step.sessions.front();
-        if (std::any_of(step.sessions.begin(), step.sessions.end(), [&](int s) { return s != set; })) {
+        const int session = step.sessions.empty() ? 0 : step.sessions.front();
+        if (std::any_of(step.sessions.begin(), step.sessions.end(), [&](int s) { return s != session; })) {
             throw std::invalid_argument("qwen4 gdn: a chunk step holds rows of more than one Session");
         }
+        const int set = state_.live_set(session);
         history_read_rows(set, t.host(kHistoryIn, chunk));
         chunk_mask(n, t.host(kMask, chunk));
         history_handover_rows(n, t.host(kHistoryOut, chunk));

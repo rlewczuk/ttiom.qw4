@@ -90,6 +90,7 @@ struct Options {
     int program_support =
         20000;  // TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT: programs per core between reads (a step: 13,143)
     int sessions = 1, slot = 0, position = 0;  // the measured Session: its slot and its first Decode position
+    int verify_rows = 0;
     std::int64_t context = ttiom::dense::Config{}.context_length;
     bool zero_engram = false, jump = false;  // jump: --position-fill jump
 };
@@ -175,6 +176,8 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
             options.slot = to_int(a, value(), 0);
         } else if (a == "--position") {
             options.position = to_int(a, value(), 0);
+        } else if (a == "--verify-rows") {
+            options.verify_rows = to_int(a, value(), 0);
         } else if (a == "--engram") {
             const std::string v = value();
             if (v != "real" && v != "zero") {
@@ -270,7 +273,9 @@ std::vector<SegmentId> parse_segments(std::string_view text) {
 // The target's kind; "head" for H.
 std::string layer_kind(SegmentId id) { return id.kind == SegmentId::Kind::H ? "head" : target->layer_kind(id.layer); }
 
-ttiom::dense::Config stack_config() { return {.context_length = options.context, .sessions = options.sessions}; }
+ttiom::dense::Config stack_config() {
+    return {.context_length = options.context, .sessions = options.sessions, .verify_rows = options.verify_rows};
+}
 
 int n_steps() { return options.mode == RunMode::replay || !decodes() ? 0 : options.steps; }
 int n_replays() { return options.mode == RunMode::step || !decodes() ? 0 : options.replays; }
@@ -292,6 +297,7 @@ tp::TargetOptions target_options() {
     return {
         .sessions = options.sessions,
         .context = options.context,
+        .verify_rows = options.verify_rows,
         .zero_engram = options.zero_engram,
         .jump = options.jump};
 }
@@ -313,6 +319,9 @@ void check_session_options() {
         throw std::invalid_argument(
             "--position " + std::to_string(options.position) + " + " + std::to_string(prefill_positions()) +
             " prefill positions exceed --context " + std::to_string(options.context));
+    }
+    if (options.verify_rows != 0 && (options.verify_rows < 2 || options.verify_rows > 32)) {
+        throw std::invalid_argument("--verify-rows is 0 or in 2..32, not " + std::to_string(options.verify_rows));
     }
     target->check(target_options());
 }
@@ -1116,6 +1125,7 @@ int main(int argc, char** argv) {
             {"segments", *options.segments},
             {"sessions", options.sessions},
             {"context_length", options.context},
+            {"verify_rows", options.verify_rows},
             {"slot", options.slot},
             {"position", options.position},
             {"position_fill", options.jump ? "jump" : "prefill"},

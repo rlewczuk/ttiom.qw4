@@ -34,9 +34,12 @@ public:
     // Changes exactly the payload's groups of set s: the pooled keys' partial head and tail tile rows are read
     // first and written back merged.
     void write_rows(int s, std::int64_t first, std::int64_t end, std::span<const std::byte> in);
-    // Set s's point (kv_layout::kPointBytes); std::invalid_argument for s outside the sets or another size.
-    void read_point(int s, std::span<std::byte> out) const;
-    void write_point(int s, std::span<const std::byte> in);
+    // Set s's point at position R (kv_layout::kPointBytes); std::invalid_argument for s outside the sets or another
+    // size. Gathers/scatters Engram [R - 9, R) and QSA tail [4*floor(R/4), R) from the rings; uses GDN live_set(s).
+    void read_point(int s, std::int64_t R, std::span<std::byte> out) const;
+    void write_point(int s, std::int64_t R, std::span<const std::byte> in);
+    void read_point(int s, std::span<std::byte> out) const { read_point(s, 0, out); }
+    void write_point(int s, std::span<const std::byte> in) { write_point(s, 0, in); }
 
 private:
     void check_rows(int s, std::int64_t first, std::int64_t end, std::size_t bytes, const char* what) const;

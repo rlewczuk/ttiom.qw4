@@ -92,7 +92,7 @@ public:
         }
         for (int j = 1; j < kTaps; ++j) {
             env.tables.add(tap_name(j), {R});
-            env.tables.add(tap_history_name(j), {static_cast<std::uint32_t>(EngramHistory::kSlots * history.sets())});
+            env.tables.add(tap_history_name(j), {static_cast<std::uint32_t>(history.slots() * history.sets())});
         }
         env.tables.add(kHistoryWrite, {R});
     }
@@ -174,72 +174,22 @@ public:
         add(streams, C_, streams);
     }
 
-    // Per row i: Session s, position p; f_s and r_s the Session's first position and row in the step. Tap j of row r'
-    // at p': p' − 3j >= f_s reads row r' − 3j (tap<j>[r' − 3j] = r'), else history row 9s + ((p' − 3j) mod 9)
-    // (tap<j>.history[that] = r'). The history takes each Session's last ≤ 9 rows (engram.history[r] = 9s + p mod 9).
-    // Every other entry skip_row.
     void tables(const dense::Step& step, int chunk, StepTables& t) override {
-        const int rows = static_cast<int>(step.tokens.size());
-        const int sets = history_.sets();
-        std::array<std::vector<std::uint32_t>*, kTaps> tap{}, hist{};
+        const EngramTables et = engram_tables(step, env_.R, history_.sets(), history_.slots());
         for (int j = 1; j < kTaps; ++j) {
-            tap[j] = &t.host(tap_name(j), chunk);
-            hist[j] = &t.host(tap_history_name(j), chunk);
-            std::fill(tap[j]->begin(), tap[j]->end(), ops::skip_row);
-            std::fill(hist[j]->begin(), hist[j]->end(), ops::skip_row);
+            std::vector<std::uint32_t>& tap = t.host(tap_name(j), chunk);
+            std::vector<std::uint32_t>& hist = t.host(tap_history_name(j), chunk);
+            std::copy(
+                et.tap[static_cast<std::size_t>(j - 1)].begin(),
+                et.tap[static_cast<std::size_t>(j - 1)].end(),
+                tap.begin());
+            std::copy(
+                et.hist[static_cast<std::size_t>(j - 1)].begin(),
+                et.hist[static_cast<std::size_t>(j - 1)].end(),
+                hist.begin());
         }
         std::vector<std::uint32_t>& write = t.host(kHistoryWrite, chunk);
-        std::fill(write.begin(), write.end(), ops::skip_row);
-
-        struct Run {
-            int first_row = -1, last_row = -1;
-            std::int64_t first_pos = 0;
-        };
-        std::vector<Run> runs(static_cast<std::size_t>(sets));
-        std::vector<int> session(static_cast<std::size_t>(rows));
-        std::vector<std::int64_t> pos(static_cast<std::size_t>(rows));
-        for (int i = 0; i < rows; ++i) {
-            const auto u = static_cast<std::size_t>(i);
-            const int s = step.sessions.empty() ? 0 : step.sessions[u];
-            const std::int64_t p = step.positions.empty() ? step.start_pos + i : step.positions[u];
-            if (s < 0 || s >= sets) {
-                throw std::invalid_argument(
-                    "qwen4 engram: row " + std::to_string(i) + "'s Session " + std::to_string(s) + " outside [0, " +
-                    std::to_string(sets) + ")");
-            }
-            Run& run = runs[static_cast<std::size_t>(s)];
-            if (run.first_row < 0) {
-                run = {.first_row = i, .last_row = i, .first_pos = p};
-            } else if (run.last_row != i - 1 || pos[u - 1] != p - 1) {
-                throw std::invalid_argument(
-                    "qwen4 engram: Session " + std::to_string(s) + "'s rows are not contiguous at consecutive " +
-                    "positions (row " + std::to_string(i) + ", position " + std::to_string(p) + ")");
-            } else {
-                run.last_row = i;
-            }
-            session[u] = s;
-            pos[u] = p;
-        }
-        const auto slot = [](int s, std::int64_t p) {
-            return static_cast<std::uint32_t>(
-                (std::int64_t{EngramHistory::kSlots} * s) +
-                (((p % EngramHistory::kSlots) + EngramHistory::kSlots) % EngramHistory::kSlots));
-        };
-        for (int i = 0; i < rows; ++i) {
-            const auto u = static_cast<std::size_t>(i);
-            const Run& run = runs[static_cast<std::size_t>(session[u])];
-            for (int j = 1; j < kTaps; ++j) {
-                const std::int64_t q = pos[u] - (std::int64_t{kDilation} * j);
-                if (q >= run.first_pos) {
-                    (*tap[j])[u - static_cast<std::size_t>(kDilation * j)] = static_cast<std::uint32_t>(i);
-                } else {
-                    (*hist[j])[slot(session[u], q)] = static_cast<std::uint32_t>(i);
-                }
-            }
-            if (i > run.last_row - EngramHistory::kSlots) {
-                write[u] = slot(session[u], pos[u]);
-            }
-        }
+        std::copy(et.write.begin(), et.write.end(), write.begin());
     }
 
 private:

@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -45,5 +46,44 @@ int check_step(const Step&, std::span<const std::int64_t> positions, const Confi
 inline int check_step(const Step& step, std::int64_t position, const Config& config, int vocab_size) {
     return check_step(step, std::span<const std::int64_t>(&position, 1), config, vocab_size);
 }
+
+// Per-Session uncommitted Verify Window and 2-token Engram hash tail tracked by Runtime.
+class VerifyTracker {
+public:
+    struct CommitResult {
+        std::int64_t new_pos = 0;
+        std::array<std::int32_t, 2> tail{};
+        int tail_len = 0;
+    };
+
+    explicit VerifyTracker(int sessions = 1);
+
+    void reset(int session);
+    void restore(int session, std::int64_t R);
+    void check_can_run() const;
+    void check_committed(int session, const char* what) const;
+    void record_step(const Step& step);
+    CommitResult commit(int session, int rows, std::span<const std::int32_t> last_tokens);
+    bool pending(int session) const;
+    bool discard(int session);
+
+private:
+    struct Pending {
+        bool active = false;
+        std::int64_t first_pos = 0;
+        int rows = 0;
+        int first_row = 0;
+    };
+    struct Tail {
+        std::array<std::int32_t, 2> ids{};
+        int len = 0;
+        void push(std::int32_t id);
+    };
+
+    void check_session(int session, const char* what) const;
+
+    std::vector<Pending> pending_;
+    std::vector<Tail> tails_;
+};
 
 }  // namespace ttiom::dense

@@ -54,7 +54,7 @@ public:
     // no hashing state.
     void reset(int session);
     // Lookup::seed(session, R, tail) over its own Lookup (between steps only); nothing over a plain RowSource.
-    void seed(int session, std::int64_t R, std::span<const std::int32_t> tail);
+    void seed(int session, std::int64_t R, std::span<const std::int32_t> tail) override;
 
 private:
     std::unique_ptr<RowSource> owned_;  // before source_, which may refer to it

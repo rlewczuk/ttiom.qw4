@@ -655,6 +655,94 @@ TEST_SUITE("stage") {
         CHECK(bitwise(got.at("gdn.b").values, want_b));
     }
 
+    TEST_CASE("gdn: Verify Window + commit + next step equals sequential decode bitwise") {
+        t::Fixture& f = t::Fixture::get(
+            {.layers = {kLayer}, .precision = std::nullopt, .top = false, .sessions = 2, .verify_rows = 4});
+        t::Driver d(f, "s1", kLayer);
+        const t::Golden& g = d.golden();
+        q::GdnState& st = state(f);
+
+        // Sequential reference on Session 0: 1-row Decode steps at positions 64, 65, 66, 67.
+        st.reset(0);
+        restore(f, g, st.live_set(0), 64);
+        std::vector<std::vector<float>> ref_y(4);
+        std::vector<States> ref_s(4);
+        for (int i = 0; i < 4; ++i) {
+            const std::int64_t p = 64 + i;
+            const std::vector<std::int32_t> id{g.tokens().at(static_cast<std::size_t>(p))};
+            const ttiom::dense::Step dec{
+                .mode = ttiom::dense::Mode::Decode, .tokens = id, .start_pos = p, .logits = ttiom::dense::Logits::Last};
+            const auto cap =
+                d.run_step(dec, t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+            ref_y[static_cast<std::size_t>(i)] = cap.at("attn.y").values;
+            ref_s[static_cast<std::size_t>(i)] = read_states(f, st.live_set(0));
+        }
+
+        // Verify Window 1: 4 rows [64..67], commit 2 (live_set -> slot 1).
+        st.reset(0);
+        restore(f, g, st.live_set(0), 64);
+        auto make_verify = [&](std::int64_t p0) {
+            StepRows r;
+            for (int i = 0; i < 4; ++i) {
+                const std::int64_t p = p0 + i;
+                r.ids.push_back(g.tokens().at(static_cast<std::size_t>(p)));
+                r.sessions.push_back(0);
+                r.positions.push_back(p);
+                r.modes.push_back(ttiom::dense::Mode::Verify);
+            }
+            return r;
+        };
+        {
+            const StepRows w1 = make_verify(64);
+            ttiom::dense::Step s1 = w1.step();
+            s1.mode = ttiom::dense::Mode::Verify;
+            const auto cap =
+                d.run_step(s1, t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+            st.commit_verify(0, 2);
+            CHECK(st.live_set(0) == 1);
+            const auto w = static_cast<std::size_t>(cap.at("attn.y").width);
+            const auto& y = cap.at("attn.y").values;
+            CHECK(bitwise(std::vector<float>(y.begin(), y.begin() + w), ref_y[0]));
+            CHECK(bitwise(std::vector<float>(y.begin() + w, y.begin() + (2 * w)), ref_y[1]));
+            const States got_s = read_states(f, st.live_set(0));
+            CHECK(bitwise(got_s.recurrent, ref_s[1].recurrent));
+            CHECK(bitwise(got_s.conv, ref_s[1].conv));
+        }
+
+        // Verify Window 2: 4 rows [66..69] reading live_set 1 in place, commit 1 (live_set -> slot 0).
+        {
+            const StepRows w2 = make_verify(66);
+            ttiom::dense::Step s2 = w2.step();
+            s2.mode = ttiom::dense::Mode::Verify;
+            const auto cap =
+                d.run_step(s2, t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+            st.commit_verify(0, 1);
+            CHECK(st.live_set(0) == 0);
+            const auto w = static_cast<std::size_t>(cap.at("attn.y").width);
+            const auto& y = cap.at("attn.y").values;
+            CHECK(bitwise(std::vector<float>(y.begin(), y.begin() + w), ref_y[2]));
+            const States got_s = read_states(f, st.live_set(0));
+            CHECK(bitwise(got_s.recurrent, ref_s[2].recurrent));
+            CHECK(bitwise(got_s.conv, ref_s[2].conv));
+        }
+
+        // Follow-up Decode at 67 reads live_set 0 and matches sequential 67 bitwise.
+        {
+            const std::vector<std::int32_t> id{g.tokens().at(67)};
+            const ttiom::dense::Step dec{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = id,
+                .start_pos = 67,
+                .logits = ttiom::dense::Logits::Last};
+            const auto cap =
+                d.run_step(dec, t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+            CHECK(bitwise(cap.at("attn.y").values, ref_y[3]));
+            const States got_s = read_states(f, st.live_set(0));
+            CHECK(bitwise(got_s.recurrent, ref_s[3].recurrent));
+            CHECK(bitwise(got_s.conv, ref_s[3].conv));
+        }
+    }
+
     TEST_CASE("gdn: replay equals eager bitwise, no allocation") {
         namespace trace = ttnn::operations::trace;
         t::Fixture& f = fixture();

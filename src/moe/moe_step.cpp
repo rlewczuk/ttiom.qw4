@@ -52,6 +52,7 @@ placement::Phase phase_of(dense::Mode mode) {
         case dense::Mode::Prefill: return placement::Phase::prefill;
         case dense::Mode::Decode: return placement::Phase::decode;
         case dense::Mode::Score: return placement::Phase::score;
+        case dense::Mode::Verify: return placement::Phase::decode;
     }
     throw std::invalid_argument("MoeStep: unknown step mode");
 }
@@ -200,7 +201,75 @@ struct MoeStep::Impl {
     std::vector<std::uint32_t> row_number;
     std::vector<std::uint64_t> row_pos;
     std::vector<placement::Phase> row_phase;
+    std::vector<std::uint8_t> row_verify;
     std::size_t step_rows = 0;
+
+    // Buffered Verify Window picks/counters for the current step (observed, counted and ticked on commit).
+    struct VerifySession {
+        bool active = false;
+        int first_row = 0;
+        int rows = 0;
+        std::uint32_t number = 0;
+        std::uint64_t first_pos = 0;
+        std::vector<MoeCounters> row_counters;
+
+        void reset() {
+            active = false;
+            first_row = 0;
+            rows = 0;
+            number = 0;
+            first_pos = 0;
+            row_counters.clear();
+        }
+    };
+    struct VerifyBuffer {
+        bool active = false;
+        std::array<VerifySession, kSessions> sessions{};
+        int remaining = 0;
+        std::uint32_t decode_score_rows = 0;
+        std::uint32_t kept_verify_rows = 0;
+        std::uint32_t first_req = 0;
+        bool has_first_req = false;
+        bool has_decode = false;
+        std::vector<std::uint8_t> routed_layer;
+        std::vector<placement::Expert> experts;
+        std::vector<float> weights;
+        std::vector<std::uint8_t> on_device;
+        std::vector<placement::Tier> tiers;
+        // Packed non-Verify rows of the layer in progress (pending views these when verify.active).
+        std::vector<std::uint32_t> nv_number;
+        std::vector<std::uint64_t> nv_pos;
+        std::vector<placement::Phase> nv_phase;
+        std::vector<placement::Expert> nv_experts;
+        std::vector<float> nv_weights;
+        std::vector<std::uint8_t> nv_on_device;
+        std::vector<placement::Tier> nv_tiers;
+
+        void reset() {
+            active = false;
+            for (VerifySession& vs : sessions) {
+                vs.reset();
+            }
+            remaining = 0;
+            decode_score_rows = 0;
+            kept_verify_rows = 0;
+            first_req = 0;
+            has_first_req = false;
+            has_decode = false;
+            routed_layer.clear();
+            experts.clear();
+            weights.clear();
+            on_device.clear();
+            tiers.clear();
+            nv_number.clear();
+            nv_pos.clear();
+            nv_phase.clear();
+            nv_experts.clear();
+            nv_weights.clear();
+            nv_on_device.clear();
+            nv_tiers.clear();
+        }
+    } verify;
 
     // The LayerStep spans route() writes: the working arrays above, or in a Prefill Sweep the layer's slice of the
     // deferred store.
@@ -467,7 +536,7 @@ struct MoeStep::Impl {
         }
         placement::LayerTiming& t = timings[pending->layer];
         t.layer_ms = ms_since(layer_start);
-        if (trace != nullptr && !sweeping()) {
+        if (trace != nullptr && !sweeping() && pending->tokens > 0) {
             const perf::Scope tr(bd(), perf::Part::routing, perf::SubPart::routing_trace);
             trace->step(*pending, t);
         }
@@ -522,6 +591,9 @@ struct MoeStep::Impl {
     }
 
     void reset_session(int s) {
+        if (verify.active && verify.sessions[static_cast<std::size_t>(s)].active) {
+            commit_verify(s, 0);
+        }
         Session& x = sessions[static_cast<std::size_t>(s)];
         x.reset = true;
         x.prompt_rows = 0;
@@ -549,13 +621,20 @@ struct MoeStep::Impl {
             row_number.resize(rows);
             row_pos.resize(rows);
             row_phase.resize(rows);
+            row_verify.resize(rows);
+        } else if (row_verify.size() < rows) {
+            row_verify.resize(rows);
         }
         step_rows = rows;
+        bool has_verify = false;
         for (std::size_t i = 0; i < rows; ++i) {
+            const dense::Mode m = per_row ? s.modes[i] : s.mode;
             row_session[i] = per_row ? s.sessions[i] : 0;
             row_pos[i] =
                 static_cast<std::uint64_t>(per_row ? s.positions[i] : s.start_pos + static_cast<std::int64_t>(i));
-            row_phase[i] = phase_of(per_row ? s.modes[i] : s.mode);
+            row_phase[i] = phase_of(m);
+            row_verify[i] = m == dense::Mode::Verify ? 1 : 0;
+            has_verify = has_verify || (m == dense::Mode::Verify);
         }
         std::uint32_t seen = 0;  // bit s: Session s had a row before this one
         for (std::size_t i = 0; i < rows; ++i) {
@@ -572,6 +651,37 @@ struct MoeStep::Impl {
                 }
             }
             row_number[i] = sessions[static_cast<std::size_t>(row_session[i])].number;
+        }
+        verify.reset();
+        if (has_verify) {
+            verify.active = true;
+            verify.routed_layer.assign(dims.layers, 0);
+            const std::size_t total = static_cast<std::size_t>(dims.layers) * rows * dims.picks;
+            verify.experts.resize(total);
+            verify.weights.resize(total);
+            verify.on_device.resize(total);
+            verify.tiers.resize(total);
+            for (std::size_t i = 0; i < rows; ++i) {
+                if (row_verify[i] == 0) {
+                    continue;
+                }
+                VerifySession& vs = verify.sessions[static_cast<std::size_t>(row_session[i])];
+                if (!vs.active) {
+                    vs.active = true;
+                    vs.first_row = static_cast<int>(i);
+                    vs.rows = 1;
+                    vs.number = row_number[i];
+                    vs.first_pos = row_pos[i];
+                    ++verify.remaining;
+                } else {
+                    ++vs.rows;
+                }
+            }
+            for (VerifySession& vs : verify.sessions) {
+                if (vs.active) {
+                    vs.row_counters.assign(static_cast<std::size_t>(vs.rows), MoeCounters{});
+                }
+            }
         }
     }
 
@@ -1370,12 +1480,75 @@ struct MoeStep::Impl {
                     ++row_n.substituted_picks;
                 }
             }
-            add_counters(mine, row_n);
-            add_counters(layer_n, row_n);
+            if (verify.active && row_verify[static_cast<std::size_t>(r)] != 0) {
+                VerifySession& vs = verify.sessions[session];
+                add_counters(vs.row_counters[static_cast<std::size_t>(r - vs.first_row)], row_n);
+                const std::size_t dst_off =
+                    ((static_cast<std::size_t>(in.layer) * step_rows) + static_cast<std::size_t>(r)) * dims.picks;
+                const std::size_t src_off = static_cast<std::size_t>(r) * dims.picks;
+                std::copy_n(l_experts.begin() + src_off, dims.picks, verify.experts.begin() + dst_off);
+                std::copy_n(l_weights.begin() + src_off, dims.picks, verify.weights.begin() + dst_off);
+                std::copy_n(l_on_device.begin() + src_off, dims.picks, verify.on_device.begin() + dst_off);
+                std::copy_n(l_tiers.begin() + src_off, dims.picks, verify.tiers.begin() + dst_off);
+            } else {
+                add_counters(mine, row_n);
+                add_counters(layer_n, row_n);
+            }
         }
         add_counters(counters, layer_n);
         perf::mark(bd(), in.layer, perf::Event::split);
-        pending = layer_step(in.layer, 0, static_cast<std::size_t>(in.rows), in.step);
+        if (verify.active) {
+            verify.routed_layer[static_cast<std::size_t>(in.layer)] = 1;
+            verify.nv_number.clear();
+            verify.nv_pos.clear();
+            verify.nv_phase.clear();
+            verify.nv_experts.clear();
+            verify.nv_weights.clear();
+            verify.nv_on_device.clear();
+            verify.nv_tiers.clear();
+            for (int r = 0; r < in.rows; ++r) {
+                if (row_verify[static_cast<std::size_t>(r)] != 0) {
+                    continue;
+                }
+                const auto u = static_cast<std::size_t>(r);
+                verify.nv_number.push_back(row_number[u]);
+                verify.nv_pos.push_back(row_pos[u]);
+                verify.nv_phase.push_back(row_phase[u]);
+                const std::size_t off = u * dims.picks;
+                verify.nv_experts.insert(
+                    verify.nv_experts.end(), l_experts.begin() + off, l_experts.begin() + off + dims.picks);
+                verify.nv_weights.insert(
+                    verify.nv_weights.end(), l_weights.begin() + off, l_weights.begin() + off + dims.picks);
+                verify.nv_on_device.insert(
+                    verify.nv_on_device.end(), l_on_device.begin() + off, l_on_device.begin() + off + dims.picks);
+                verify.nv_tiers.insert(
+                    verify.nv_tiers.end(), l_tiers.begin() + off, l_tiers.begin() + off + dims.picks);
+            }
+            const std::size_t nv = verify.nv_number.size();
+            placement::LayerStep s{
+                .session = nv > 0 ? verify.nv_number[0] : 0,
+                .phase = nv > 0 ? verify.nv_phase[0] : placement::Phase::decode,
+                .pos = nv > 0 ? verify.nv_pos[0] : 0,
+                .tokens = static_cast<std::uint32_t>(nv),
+                .layer = static_cast<std::uint16_t>(in.layer),
+                .experts = verify.nv_experts,
+                .weights = verify.nv_weights,
+                .on_device = verify.nv_on_device,
+                .tiers = verify.nv_tiers};
+            bool uniform = true;
+            for (std::size_t i = 1; i < nv && uniform; ++i) {
+                uniform = verify.nv_number[i] == verify.nv_number[0] && verify.nv_phase[i] == verify.nv_phase[0] &&
+                          verify.nv_pos[i] == verify.nv_pos[0] + i;
+            }
+            if (!uniform) {
+                s.sessions = verify.nv_number;
+                s.positions = verify.nv_pos;
+                s.phases = verify.nv_phase;
+            }
+            pending = s;
+        } else {
+            pending = layer_step(in.layer, 0, static_cast<std::size_t>(in.rows), in.step);
+        }
         if (options.overlap) {
             start_cold(in, !sweep);
         }
@@ -1549,7 +1722,7 @@ struct MoeStep::Impl {
                 c.resume_writes();
             }
             try {
-                if (!sweep) {
+                if (!sweep && step.tokens > 0) {
                     observe(step);
                 }
             } catch (...) {
@@ -1581,7 +1754,7 @@ struct MoeStep::Impl {
             if (streaming) {
                 count_stream(job);
             }
-        } else if (!sweep) {
+        } else if (!sweep && step.tokens > 0) {
             observe(step);
         }
         host->end_waves(wave_last);  // after every layer's wait: the step's transients become computed (§ 10.3)
@@ -1873,6 +2046,9 @@ struct MoeStep::Impl {
         std::uint32_t ticked = 0, first = 0;
         bool decode = false;
         for (std::size_t i = 0; i < step_rows; ++i) {
+            if (verify.active && row_verify[i] != 0) {
+                continue;
+            }
             if (row_phase[i] == placement::Phase::prefill) {
                 ++sessions[static_cast<std::size_t>(row_session[i])].prompt_rows;
             } else {
@@ -1881,7 +2057,12 @@ struct MoeStep::Impl {
                 decode = decode || row_phase[i] == placement::Phase::decode;
             }
         }
-        if (ticked > 0) {
+        if (verify.active && verify.remaining > 0) {
+            verify.decode_score_rows = ticked;
+            verify.first_req = first;
+            verify.has_first_req = ticked > 0;
+            verify.has_decode = decode;
+        } else if (ticked > 0) {
             tick(decode ? placement::Phase::decode : placement::Phase::score, ticked, first);
         } else {
             // A step that does not tick (a chunk, or prompt rows only) releases its transients all the same.
@@ -1893,6 +2074,74 @@ struct MoeStep::Impl {
         }
         const perf::Scope gate(bd(), perf::Part::promotion);
         the_cache().resume_writes();
+    }
+
+    void commit_verify(int s, int rows) {
+        check_session(s, "commit");
+        VerifySession& vs = verify.sessions[static_cast<std::size_t>(s)];
+        if (!verify.active || !vs.active) {
+            if (rows == 0) {
+                return;
+            }
+            throw std::logic_error(
+                "MoeStep::commit: session " + std::to_string(s) + " has no uncommitted Verify Window");
+        }
+        if (rows < 0 || rows > vs.rows) {
+            throw std::invalid_argument(
+                "MoeStep::commit: rows " + std::to_string(rows) + " outside [0, " + std::to_string(vs.rows) + "]");
+        }
+        if (rows > 0) {
+            for (int r = 0; r < rows; ++r) {
+                add_counters(
+                    sessions[static_cast<std::size_t>(s)].counters, vs.row_counters[static_cast<std::size_t>(r)]);
+                add_counters(counters, vs.row_counters[static_cast<std::size_t>(r)]);
+            }
+            const auto k = static_cast<std::size_t>(dims.picks);
+            const std::size_t n = static_cast<std::size_t>(rows) * k;
+            for (int layer = 0; layer < dims.layers; ++layer) {
+                if (verify.routed_layer[static_cast<std::size_t>(layer)] == 0) {
+                    continue;
+                }
+                const std::size_t at =
+                    ((static_cast<std::size_t>(layer) * step_rows) + static_cast<std::size_t>(vs.first_row)) * k;
+                const placement::LayerStep ls{
+                    .session = vs.number,
+                    .phase = placement::Phase::decode,
+                    .pos = vs.first_pos,
+                    .tokens = static_cast<std::uint32_t>(rows),
+                    .layer = static_cast<std::uint16_t>(layer),
+                    .experts = std::span<const placement::Expert>(verify.experts).subspan(at, n),
+                    .weights = std::span<const float>(verify.weights).subspan(at, n),
+                    .on_device = std::span<const std::uint8_t>(verify.on_device).subspan(at, n),
+                    .tiers = std::span<const placement::Tier>(verify.tiers).subspan(at, n)};
+                observe(ls);
+                if (trace != nullptr) {
+                    const perf::Scope tr(bd(), perf::Part::routing, perf::SubPart::routing_trace);
+                    trace->step(ls, placement::LayerTiming{});
+                }
+            }
+            if (!verify.has_first_req) {
+                verify.first_req = vs.number;
+                verify.has_first_req = true;
+            }
+            verify.kept_verify_rows += static_cast<std::uint32_t>(rows);
+            verify.has_decode = true;
+        }
+        vs.active = false;
+        --verify.remaining;
+        if (verify.remaining == 0) {
+            const std::uint32_t total = verify.decode_score_rows + verify.kept_verify_rows;
+            if (total > 0) {
+                tick(verify.has_decode ? placement::Phase::decode : placement::Phase::score, total, verify.first_req);
+            } else {
+                const perf::Scope routing(bd(), perf::Part::routing, perf::SubPart::routing_tick);
+                placement::Decisions d;
+                release(d);
+                const perf::Scope apply(bd(), perf::Part::promotion);
+                host->apply(d);
+            }
+            verify.active = false;
+        }
     }
 
     // A sweep's records as W chunk steps' (§ 10.7, decision 24): chunk by chunk, each over its layers, observe and the
@@ -1987,6 +2236,7 @@ void MoeStep::combine(const dense::MoeDeviceInput& in, ttnn::Tensor& out) {
 }
 
 void MoeStep::end(const dense::Step& step) { impl_->end(step); }
+void MoeStep::commit(int session, int rows) { impl_->commit_verify(session, rows); }
 void MoeStep::end_prompt(int session) { impl_->end_prompt(session); }
 
 void MoeStep::reset(int session) {

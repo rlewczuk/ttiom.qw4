@@ -22,9 +22,12 @@ inline constexpr int kGdnLayers = 30;
 // QSA layer or a layer outside [0, layer_types.size()).
 int gdn_index(const Qwen4Args&, int layer);
 
-// The 32-row step's parts: each run of consecutive rows of one Session is one part {set = Session, first_row, rows,
-// commit = rows}. Rows: step.tokens.size(); empty step.sessions = every row Session 0; no rows = no parts.
-// std::invalid_argument if a Session's rows are not one run, or a Session is < 0 or >= sets.
+// The 32-row step's parts: each run of consecutive rows of one Session s is one part reading live_sets[s]; Verify
+// parts write row r to slot = s * stride + r with commit = 0, other parts commit = rows with kGdnNoSlot.
+// std::invalid_argument if stride < 1, a Session's rows are not one run, a Session is outside [0, sessions),
+// live_sets[s] is outside [s * stride, (s + 1) * stride), or a Verify part exceeds stride (or stride < 2).
+std::vector<ops::GdnPart> gdn_parts(const dense::Step&, std::span<const int> live_sets, int stride);
+// Identity live_sets [0 .. sets - 1] with stride = 1 (no State Slots).
 std::vector<ops::GdnPart> gdn_parts(const dense::Step&, int sets);
 
 // The chunk shape, one Session's chunk at set s with n valid rows of R. [history ‖ qkv] is [1,1,R + 3,8192] fp32

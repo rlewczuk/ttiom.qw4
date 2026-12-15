@@ -32,8 +32,9 @@ public:
     std::unique_ptr<StatePart> engram;  // 007-QWEN4-35B/QWEN-STACK/ENGRAM: the conv history
     std::unique_ptr<StatePart> qsa;     // 007-QWEN4-35B/QWEN-STACK/QSA: K/V, pooled keys, index-key tails
 
-    void reset(int session);                // each filled part's
-    std::size_t bytes_per_session() const;  // the filled parts' sum
+    void reset(int session);                    // each filled part's
+    void commit_verify(int session, int rows);  // switches GDN's live set to slot_base(session) + rows - 1
+    std::size_t bytes_per_session() const;      // the filled parts' sum
     // Builds the KV I/O when all three parts are filled, so its form check runs at open; nothing to compile.
     void warm();
 

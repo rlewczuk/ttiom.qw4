@@ -100,6 +100,55 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS((void)q::gdn_parts(rows_of({-1}).step(), 3), std::invalid_argument);
     }
 
+    TEST_CASE("gdn_parts with State Slots: Verify parts use slot_base and commit 0, others use live_set and commit n") {
+        using ttiom::dense::Logits;
+        using ttiom::dense::Mode;
+        using ttiom::dense::Step;
+        constexpr int kStride = 4;
+        // 3 sessions, stride 4 (12 total sets): live sets at slots 2, 5, 8
+        const std::vector<int> live{2, 5, 8};
+        const std::vector<std::int32_t> tokens(6, 7);
+        const std::vector<std::int32_t> sessions{0, 0, 0, 0, 1, 2};
+        const std::vector<Mode> modes{
+            Mode::Verify, Mode::Verify, Mode::Verify, Mode::Verify, Mode::Decode, Mode::Decode};
+        const Step step{
+            .mode = Mode::Verify,
+            .tokens = tokens,
+            .start_pos = 1,
+            .logits = Logits::All,
+            .sessions = sessions,
+            .modes = modes};
+        const std::vector<GdnPart> got = q::gdn_parts(step, live, kStride);
+        REQUIRE(got.size() == 3);
+        // Session 0 Verify: reads live set 2 (in place inside [0, 4)), writes slots 0..3, commit = 0
+        CHECK(got[0].set == 2);
+        CHECK(got[0].first_row == 0);
+        CHECK(got[0].rows == 4);
+        CHECK(got[0].commit == 0);
+        CHECK(got[0].slot == 0);
+        // Session 1 Decode: reads & commits live set 5, no slot
+        CHECK(got[1].set == 5);
+        CHECK(got[1].first_row == 4);
+        CHECK(got[1].rows == 1);
+        CHECK(got[1].commit == 1);
+        CHECK(got[1].slot == ttiom::ops::kGdnNoSlot);
+        // Session 2 Decode: reads & commits live set 8, no slot
+        CHECK(got[2].set == 8);
+        CHECK(got[2].first_row == 5);
+        CHECK(got[2].rows == 1);
+        CHECK(got[2].commit == 1);
+        CHECK(got[2].slot == ttiom::ops::kGdnNoSlot);
+        CHECK_NOTHROW((void)ttiom::ops::gdn_step_table(got, 3 * kStride));
+
+        // Refusals: Verify when stride == 1, Verify rows > stride, live_set outside slot range
+        CHECK_THROWS_AS((void)q::gdn_parts(step, 3), std::invalid_argument);
+        const std::vector<std::int32_t> tok5(5, 7);
+        const Step too_wide{.mode = Mode::Verify, .tokens = tok5, .start_pos = 1, .logits = Logits::All};
+        CHECK_THROWS_AS((void)q::gdn_parts(too_wide, live, kStride), std::invalid_argument);
+        const std::vector<int> bad_live{4, 5, 8};
+        CHECK_THROWS_AS((void)q::gdn_parts(step, bad_live, kStride), std::invalid_argument);
+    }
+
     TEST_CASE("chunk tables: mask by n, read-in by set, handover by n") {
         constexpr int R = 512, N = 3;
         for (const int n : {0, 1, 2, 33, R}) {

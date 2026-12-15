@@ -14,8 +14,9 @@ class ThreadPool;
 
 namespace ttiom::dense {
 
-enum class Mode { Decode, Prefill, Score };  // NOLINT(performance-enum-size): the declaration of the Epic's Spec
-enum class Logits { None, Last, All };       // NOLINT(performance-enum-size): the declaration of the Epic's Spec
+// NOLINTNEXTLINE(performance-enum-size): the declaration of the Epic's Spec
+enum class Mode { Decode, Prefill, Score, Verify };
+enum class Logits { None, Last, All };  // NOLINT(performance-enum-size): the declaration of the Epic's Spec
 
 // Empty per-row fields: every row is Session 0 at start_pos + i with the step's mode (v1's step). sessions,
 // positions and modes are set together or not at all (docs/architecture.md § 8.1.2).
@@ -26,7 +27,7 @@ struct Step {
     Logits logits;                               // what run() reads back; sampling needs none
     std::span<const int32_t> sessions{};         // per row: the row's Session, 0 .. sessions-1
     std::span<const int64_t> positions{};        // per row: the row's position in its Session
-    std::span<const Mode> modes{};               // per row: Decode, Score or Prefill
+    std::span<const Mode> modes{};               // per row: Decode, Score, Prefill or Verify
     std::span<const std::uint8_t> logit_rows{};  // per row, with Logits::All: 1 = logits() returns the row
 };
 
@@ -48,6 +49,8 @@ struct Config {
     // Optional worker pool for host routing on chunk shapes (>= 128 rows); must outlive the stack and be idle during
     // route_rows (between A_L's readback and moe.route).
     host::ThreadPool* pool = nullptr;
+    // Most rows of a Verify part (k + 1), 2 .. 32; 0: no Verify Windows.
+    int verify_rows = 0;
 };
 
 // Config::sweep_tokens resolved: chunk_tokens when 0.

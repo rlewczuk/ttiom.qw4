@@ -152,10 +152,15 @@ void move_slices(std::uint32_t format, const LayerRows& lr, std::byte* rows, std
 
 KvIo::KvIo(GdnState& gdn, EngramHistory& engram, QsaState& qsa) :
     gdn_(&gdn), engram_(&engram), qsa_(&qsa), sets_(qsa.sets()), format_(qsa.format().format) {
-    if (gdn.sets() != sets_ || engram.sets() != sets_) {
+    if (gdn.sessions() != sets_ || engram.sets() != sets_) {
         throw std::logic_error(
-            "qwen4 KvIo: the parts' sets differ: GDN " + std::to_string(gdn.sets()) + ", Engram " +
+            "qwen4 KvIo: the parts' sets differ: GDN " + std::to_string(gdn.sessions()) + ", Engram " +
             std::to_string(engram.sets()) + ", QSA " + std::to_string(sets_));
+    }
+    if (engram.slots() < static_cast<int>(L::kEngramRows) || qsa.tail_slots() < 4) {
+        throw std::logic_error(
+            "qwen4 KvIo: ring sizes too small: Engram " + std::to_string(engram.slots()) + ", QSA tail " +
+            std::to_string(qsa.tail_slots()));
     }
     try {
         L::check_format(format_);
@@ -163,12 +168,13 @@ KvIo::KvIo(GdnState& gdn, EngramHistory& engram, QsaState& qsa) :
         throw std::logic_error(std::string("qwen4 KvIo: the QSA part's ") + e.what());
     }
     const auto n = sz(sets_);
+    const auto gdn_n = sz(gdn.sets());
     const auto f32 = ttnn::DataType::FLOAT32;
     for (const int l : gdn_layers()) {
-        check_tensor("GDN recurrent", gdn.recurrent(l), f32, L::kRecurrentPageBytes, n * L::kRecurrentPages);
-        check_tensor("GDN conv", gdn.conv(l), f32, L::kConvRowBytes, n * L::kConvRows);
+        check_tensor("GDN recurrent", gdn.recurrent(l), f32, L::kRecurrentPageBytes, gdn_n * L::kRecurrentPages);
+        check_tensor("GDN conv", gdn.conv(l), f32, L::kConvRowBytes, gdn_n * L::kConvRows);
     }
-    check_tensor("Engram history", engram.tensor(), f32, L::kEngramRowBytes, n * L::kEngramRows);
+    check_tensor("Engram history", engram.tensor(), f32, L::kEngramRowBytes, n * sz(engram.slots()));
     const auto S = qsa.S();
     if (S % (L::kPool * 32) != 0 || S < qsa.context_length()) {
         throw std::logic_error(
@@ -177,12 +183,12 @@ KvIo::KvIo(GdnState& gdn, EngramHistory& engram, QsaState& qsa) :
     }
     const ttnn::DataType kv = format_ == L::kBfp8 ? ttnn::DataType::BFLOAT8_B : ttnn::DataType::BFLOAT16;
     const std::size_t tile = L::tile_bytes(format_);
-    for (int i = 0; i < L::kQsaLayers; ++i) {
+    for (int i = 0; i < qsa.layers(); ++i) {
         const std::size_t kv_pages = n * L::kKvHeads * sz(S / L::kGroup) * sz(L::kGroupTiles);
         check_tensor("QSA K", qsa.k(i), kv, tile, kv_pages);
         check_tensor("QSA V", qsa.v(i), kv, tile, kv_pages);
         check_tensor("QSA pooled", qsa.pooled(i), kv, tile, n * sz(S / L::kPool / 32) * sz(L::kPooledTiles), true);
-        check_tensor("QSA tail", qsa.tail(i), f32, L::kTailRowBytes, n * L::kTailRows);
+        check_tensor("QSA tail", qsa.tail(i), f32, L::kTailRowBytes, n * sz(qsa.tail_slots()));
     }
 }
 
@@ -293,22 +299,54 @@ void KvIo::write_rows(int s, std::int64_t first, std::int64_t end, std::span<con
 
 namespace {
 
-std::vector<Run> point_runs(GdnState& gdn, EngramHistory& engram, QsaState& qsa, int s, std::byte* at) {
+std::vector<Run> point_runs(
+    GdnState& gdn, EngramHistory& engram, QsaState& qsa, int s, std::int64_t R, bool reading, std::byte* at) {
     std::vector<Run> runs;
-    const auto u = sz(s);
+    const auto gdn_u = sz(gdn.live_set(s));
     const std::vector<int> layers = gdn_layers();
     for (const int l : layers) {
-        runs.push_back({&gdn.recurrent(l), u * L::kRecurrentPages, L::kRecurrentPages, L::kRecurrentPageBytes, at});
+        runs.push_back({&gdn.recurrent(l), gdn_u * L::kRecurrentPages, L::kRecurrentPages, L::kRecurrentPageBytes, at});
         at += L::kRecurrentBytes;
     }
     for (const int l : layers) {
-        runs.push_back({&gdn.conv(l), u * L::kConvRows, L::kConvRows, L::kConvRowBytes, at});
+        runs.push_back({&gdn.conv(l), gdn_u * L::kConvRows, L::kConvRows, L::kConvRowBytes, at});
         at += L::kConvBytes;
     }
-    runs.push_back({&engram.tensor(), sz(EngramHistory::first_row(s)), L::kEngramRows, L::kEngramRowBytes, at});
+    const std::int64_t H = engram.slots();
+    if (H == static_cast<std::int64_t>(L::kEngramRows)) {
+        runs.push_back({&engram.tensor(), sz(engram.first_row(s)), L::kEngramRows, L::kEngramRowBytes, at});
+    } else {
+        const std::int64_t base = engram.first_row(s);
+        for (std::int64_t k = 0; k < static_cast<std::int64_t>(L::kEngramRows); ++k) {
+            const std::int64_t q = R - static_cast<std::int64_t>(L::kEngramRows) + k;
+            const std::int64_t rp_slot = ((q % 9) + 9) % 9;
+            const std::int64_t ring_slot = ((q % H) + H) % H;
+            runs.push_back(
+                {&engram.tensor(),
+                 sz(base + ring_slot),
+                 1,
+                 L::kEngramRowBytes,
+                 at + (sz(rp_slot) * L::kEngramRowBytes)});
+        }
+    }
     at += L::kEngramBytes;
+    const std::int64_t T = qsa.tail_slots();
+    const std::int64_t qsa_base = std::int64_t{s} * T;
     for (int i = 0; i < L::kQsaLayers; ++i) {
-        runs.push_back({&qsa.tail(i), u * L::kTailRows, L::kTailRows, L::kTailRowBytes, at});
+        if (T == 4) {
+            runs.push_back({&qsa.tail(i), sz(qsa_base), L::kTailRows, L::kTailRowBytes, at});
+        } else {
+            if (reading) {
+                std::memset(at, 0, L::kTailBytes);
+            }
+            const std::int64_t valid = R % L::kPool;
+            const std::int64_t block_pos = (R / L::kPool) * L::kPool;
+            for (std::int64_t j = 0; j < valid; ++j) {
+                const std::int64_t ring_slot = (block_pos + j) % T;
+                runs.push_back(
+                    {&qsa.tail(i), sz(qsa_base + ring_slot), 1, L::kTailRowBytes, at + (sz(j) * L::kTailRowBytes)});
+            }
+        }
         at += L::kTailBytes;
     }
     return runs;
@@ -316,14 +354,17 @@ std::vector<Run> point_runs(GdnState& gdn, EngramHistory& engram, QsaState& qsa,
 
 }  // namespace
 
-void KvIo::read_point(int s, std::span<std::byte> out) const {
+void KvIo::read_point(int s, std::int64_t R, std::span<std::byte> out) const {
     check_point(s, out.size(), "read_point");
-    read(point_runs(*gdn_, *engram_, *qsa_, s, out.data()));
+    read(point_runs(*gdn_, *engram_, *qsa_, s, R, true, out.data()));
 }
 
-void KvIo::write_point(int s, std::span<const std::byte> in) {
+void KvIo::write_point(int s, std::int64_t R, std::span<const std::byte> in) {
     check_point(s, in.size(), "restore");
-    write(point_runs(*gdn_, *engram_, *qsa_, s, const_cast<std::byte*>(in.data())));
+    if (engram_->slots() > static_cast<int>(L::kEngramRows)) {
+        engram_->reset(s);
+    }
+    write(point_runs(*gdn_, *engram_, *qsa_, s, R, false, const_cast<std::byte*>(in.data())));
 }
 
 }  // namespace ttiom::models::qwen4

@@ -45,6 +45,7 @@ private:
     Qwen4Args args_;
     // The Runtime's KV sets (dense::Config::sessions: the sessions plus the device Tier's): the Session state's.
     int sets_;
+    int verify_rows_ = 0;
     QsaShape qsa_;  // the Config's C and kv_format, which size the QSA state (dense::Context carries neither)
     moe::MoeShape moe_shape_;
     Precision precision_;

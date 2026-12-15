@@ -36,7 +36,8 @@ constexpr std::string_view kMixed = "bf16+fp32:";
 
 std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     std::string key = p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") + "sessions " +
-                      std::to_string(o.sessions) + "|C " + std::to_string(o.context_length) + "|" + o.kv_format + "|";
+                      std::to_string(o.sessions) + "|C " + std::to_string(o.context_length) + "|" + o.kv_format +
+                      "|v " + std::to_string(o.verify_rows) + "|";
     for (const int l : o.layers) {
         key += std::to_string(l) + ",";
     }
@@ -188,6 +189,7 @@ Fixture::Fixture(const FixtureOptions& o) {
     gguf_ = std::make_unique<GgufSet>(ttiom::test::require_path("TTIOM_MODEL"));
     config_.chunk_tokens = kChunkR;
     config_.sessions = o.sessions;
+    config_.verify_rows = o.verify_rows;
     config_.context_length = o.context_length;
     if (!o.kv_format.empty()) {
         config_.kv_format = o.kv_format;

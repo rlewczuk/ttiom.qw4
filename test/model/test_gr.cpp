@@ -205,8 +205,8 @@ TEST_CASE("load: layers {0, 3} but their Engram projections, the mixer and lm_he
 TEST_CASE("SessionState: the GDN and QSA parts; without the Engram, KV I/O throws naming it") {
     qwen4::SessionState& s = gr().recipe->session_state();
     // Layer 0 is GDN: GdnState of all 30 layers; layer 3 is QSA: QsaState of all 10 at the fixture's C 131,072 and the
-    // key's default bfp8_b (QSA/STATE's host bytes form); no Engram.
-    constexpr std::size_t kQsaBytes = 1'470'643'200;
+    // key's default bfp8_b (QSA/STATE's host bytes form, T = 4 tail slots); no Engram.
+    constexpr std::size_t kQsaBytes = 1'470'648'320;
     CHECK(s.gdn != nullptr);
     CHECK(s.engram == nullptr);
     REQUIRE(s.qsa != nullptr);
@@ -326,17 +326,17 @@ TEST_CASE("tables at R 512: a 300-row chunk and a 2-chunk sweep") {
          .logits = dense::Logits::Last}};
     s.program->tables(sweep);
     CHECK(s.program->head_row() == 99);
-    // Each chunk: positions, head_row, gdn.mask and gdn.history_out (by n); gdn.history_in stays set 0's. And 9 of the
-    // 12 qsa.* tables: qsa.kv_start stays 0, and no chunk ending at 300, 512 or 612 reads or leaves a tail
-    // (qsa.pool_from_tails and qsa.tail_rows stay all skip_row).
-    CHECK(s.program->write_tables(0) == 4 + 9);
+    // Each chunk: positions, head_row, gdn.mask and gdn.history_out (by n); gdn.history_in stays set 0's. And 10 of
+    // the 12 qsa.* tables: qsa.kv_start stays 0 and qsa.pool_from_tails stays all skip_row, while qsa.tail_rows writes
+    // the last 4 rows of each chunk into the raw-key ring.
+    CHECK(s.program->write_tables(0) == 4 + 10);
     check_tables(s, 0, iota(0, 512));
-    CHECK(s.program->write_tables(1) == 4 + 9);
+    CHECK(s.program->write_tables(1) == 4 + 10);
     check_tables(s, 1, iota(512, 100));
     ttiom::test::dense::expect_no_allocation(device(), [&] {
         s.program->tables(sweep);
-        CHECK(s.program->write_tables(0) == 4 + 9);  // the tables hold chunk 1's
-        CHECK(s.program->write_tables(1) == 4 + 9);
+        CHECK(s.program->write_tables(0) == 4 + 10);  // the tables hold chunk 1's
+        CHECK(s.program->write_tables(1) == 4 + 10);
         CHECK(s.program->write_tables(1) == 0);
     });
 }

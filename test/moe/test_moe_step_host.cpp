@@ -2141,3 +2141,62 @@ TEST_CASE("MOE: Reproducible Mode waits for the fill before the first step; stat
     }
     CHECK(world.count("tick") == 0);  // not RecordingPolicy's
 }
+
+TEST_CASE("MOE: Verify Window observes, counts and ticks only kept rows, and discards on reset") {
+    TickRig rig;
+    Driver d = rig.driver();
+    // Session 0: 4 Verify rows at pos 1..4; Session 1: 1 Decode row at pos 5; Session 2: 2 Score rows at pos 2..3.
+    const std::vector<Row> rows =
+        concat({rows_of(0, 1, 4, Mode::Verify), rows_of(1, 5, 1, Mode::Decode), rows_of(2, 2, 2, Mode::Score)});
+    d.run_rows(rows);
+
+    const auto profile_sum = [&](std::uint16_t layer) {
+        const auto c = rig.profile.counts(layer);
+        std::uint64_t total = 0;
+        for (const std::uint64_t x : c) {
+            total += x;
+        }
+        return total;
+    };
+
+    // Before commit: only non-Verify rows (Session 1 + Session 2 = 3 rows) were observed & counted; no tick yet!
+    CHECK(rig.policy->ticks.empty());
+    CHECK(rig.step->counters(0).routed_picks == 0);
+    CHECK(rig.step->counters(1).routed_picks == static_cast<std::uint64_t>(kLayers) * kShape.k);
+    CHECK(rig.step->counters(2).routed_picks == static_cast<std::uint64_t>(2 * kLayers) * kShape.k);
+    CHECK(rig.step->counters().routed_picks == static_cast<std::uint64_t>(3 * kLayers) * kShape.k);
+    CHECK(profile_sum(0) == static_cast<std::uint64_t>(3 * kShape.k));
+    CHECK(rig.policy->observed.size() == static_cast<std::size_t>(kLayers));
+    for (const auto& obs : rig.policy->observed) {
+        CHECK(obs.tokens == 3);
+    }
+
+    // Commit Session 0 with 2 kept rows: adds 2 rows to Policy::observe, UsageProfile, Session 0 counters, and runs
+    // the step's one tick with phase decode and tokens = 2 + 1 + 2 = 5!
+    rig.step->commit(0, 2);
+    CHECK(rig.step->counters(0).routed_picks == static_cast<std::uint64_t>(2 * kLayers) * kShape.k);
+    CHECK(rig.step->counters().routed_picks == static_cast<std::uint64_t>(5 * kLayers) * kShape.k);
+    CHECK(profile_sum(0) == static_cast<std::uint64_t>(5 * kShape.k));
+    CHECK(rig.policy->observed.size() == static_cast<std::size_t>(2 * kLayers));
+    for (std::size_t i = static_cast<std::size_t>(kLayers); i < rig.policy->observed.size(); ++i) {
+        CHECK(rig.policy->observed[i].tokens == 2);
+        CHECK(rig.policy->observed[i].phase == placement::Phase::decode);
+    }
+    REQUIRE(rig.policy->ticks.size() == 1);
+    CHECK(rig.policy->ticks[0].phase == placement::Phase::decode);
+    CHECK(rig.policy->ticks[0].tokens == 5);
+
+    // Discard on reset: Verify-only step on Session 0, then reset(0) discards it (no observe, no tick, transients
+    // released).
+    const std::size_t obs_before = rig.policy->observed.size();
+    const std::size_t ticks_before = rig.policy->ticks.size();
+    rig.world.host_transients = {{0, 10}};
+    d.run_rows(rows_of(0, 3, 4, Mode::Verify));
+    CHECK(rig.policy->observed.size() == obs_before);
+    CHECK(rig.policy->ticks.size() == ticks_before);
+    rig.step->reset(0);
+    CHECK(rig.policy->observed.size() == obs_before);
+    CHECK(rig.policy->ticks.size() == ticks_before);
+    CHECK(rig.step->counters(0).routed_picks == 0);
+    CHECK(rig.world.host_applied.back().release == std::vector<placement::ExpertRef>{{0, 10}});
+}

@@ -136,6 +136,7 @@ public:
     void cold_sum(const dense::MoeInput&) override;
     void combine(const dense::MoeDeviceInput&, ttnn::Tensor& out) override;
     void end(const dense::Step&) override;
+    void commit(int session, int rows) override;
     // Sessions are 0..31 (docs/architecture.md § 8.1); one outside throws std::out_of_range, as in begin().
     // The Session starts a new request: its next row takes the next request number; its prompt rows and
     // counters(session) are dropped, without a tick. A Session whose first row in a step is at position 0 is reset too.

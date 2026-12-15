@@ -27,6 +27,7 @@ namespace ttiom::models::qwen4 {
 struct QsaShape {                 // what sizes a QsaState besides its sets
     std::int64_t context_length;  // dense::Config::context_length (C)
     KvFormat format;              // kv_format(config)
+    int tail_slots = 4;           // raw-key ring slots T per set and QSA layer (>= 4; qsa_tail_slots)
 };
 
 class QsaState final : public StatePart {
@@ -43,15 +44,17 @@ public:
     const ttnn::Tensor& v(int i) const;  // [N, 2, S, 256] TILE, as k
     // [1, 1, N·S/4 + 32, 128] TILE, the format's dtype; set u's block b at row u·S/4 + b; 32 pad rows past the last set
     const ttnn::Tensor& pooled(int i) const;
-    const ttnn::Tensor& tail(int i) const;  // [1, 1, 3N, 128] FLOAT32 ROW_MAJOR; set u's slot j at row 3u + j
+    const ttnn::Tensor& tail(int i) const;  // [1, 1, T·N, 128] FLOAT32 ROW_MAJOR; set u's slot j at row T·u + j
     std::int64_t S() const { return S_; }
     std::int64_t context_length() const { return shape_.context_length; }  // C
     int sets() const { return sets_; }
+    int tail_slots() const { return shape_.tail_slots; }
+    int layers() const { return static_cast<int>(k_.size()); }
     const KvFormat& format() const { return shape_.format; }
 
     void reset(int set) override;  // std::invalid_argument outside [0, sets); clears nothing
     std::size_t bytes_per_session() const override { return bytes_for(shape_); }
-    // Host: 10 · (4·S·256·b + S/4·128·b + 1,536), b = 17/16 (bfp8_b) or 2. No N: the 32 pad rows of each pooled
+    // Host: layers · (4·S·256·b + S/4·128·b + T·512), b = 17/16 (bfp8_b) or 2. No N: the 32 pad rows of each pooled
     // tensor are shared, not per set.
     static std::size_t bytes_for(const QsaShape&);
 

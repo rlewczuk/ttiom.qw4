@@ -57,6 +57,12 @@ void SessionState::reset(int session) {
     each([&](StatePart& p) { p.reset(session); });
 }
 
+void SessionState::commit_verify(int session, int rows) {
+    if (auto* g = dynamic_cast<GdnState*>(gdn.get()); g != nullptr) {
+        g->commit_verify(session, rows);
+    }
+}
+
 std::size_t SessionState::bytes_per_session() const {
     std::size_t bytes = 0;
     each([&](const StatePart& p) { bytes += p.bytes_per_session(); });
@@ -91,7 +97,7 @@ void SessionState::read_point(int session, std::int64_t R, std::span<std::byte> 
     KvIo& io = kv_io();
     check_source(source, "read_point");
     check_R(io, R, "read_point");
-    io.read_point(session, out);
+    io.read_point(session, R, out);
 }
 
 void SessionState::restore(
@@ -119,7 +125,7 @@ void SessionState::restore(
         }
         return;
     }
-    io.write_point(session, point);
+    io.write_point(session, R, point);
 }
 
 }  // namespace ttiom::models::qwen4

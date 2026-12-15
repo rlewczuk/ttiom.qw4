@@ -54,6 +54,7 @@ struct FixtureOptions {
     int sessions = 1;     // dense::Config::sessions: the Session state's sets
     std::int64_t context_length = 131'072;  // dense::Config::context_length (C): 4,096 for small multi-set fixtures
     std::string kv_format{};                // model_keys["qwen4.kv_format"]; empty: the default (bfp8_b)
+    int verify_rows = 0;                    // dense::Config::verify_rows: 0 or [2, 32]
 };
 
 // The device, $TTIOM_MODEL and a loaded Recipe of the chosen layers: one per distinct options per binary,

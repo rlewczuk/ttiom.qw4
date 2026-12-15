@@ -99,6 +99,10 @@ public:
         log(calls_, "moe.combine", in.layer, rows_of(out));
         inner_.combine(in, out);
     }
+    void commit(int session, int rows) override {
+        log(calls_, "moe.commit", -1, rows);
+        inner_.commit(session, rows);
+    }
 
 private:
     int R(const ttiom::dense::Step& s) const { return s.tokens.size() <= 32 ? 32 : chunk_; }
@@ -135,6 +139,10 @@ public:
         log(calls_, "engram.rows", layer, R);
         return inner_.rows(layer, R);
     }
+    void seed(int session, std::int64_t R, std::span<const std::int32_t> tail) override {
+        log(calls_, "engram.seed", -1, static_cast<int>(tail.size()));
+        inner_.seed(session, R, tail);
+    }
 
 protected:
     void upload_rows(const ttiom::dense::Step& s, int layer, int first_row, int rows) override {
@@ -159,7 +167,8 @@ FullStack::FullStack(const FullStackOptions& o) {
         .context_length = o.context_length,
         .chunk_tokens = o.chunk_tokens,
         .sessions = o.sessions,
-        .sweep_tokens = o.sweep_tokens};
+        .sweep_tokens = o.sweep_tokens,
+        .verify_rows = o.verify_rows};
     if (o.fp32) {
         config_.fp32 = *o.fp32;
     }

@@ -214,22 +214,25 @@ void load_qsa_rows(q::QsaState& s, int i, int set, const QsaRows& rows) {
         tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
     }
     if (slots > 0) {
+        const std::int64_t T = s.tail_slots();
         std::vector<float> tail = rows.tail;
         permute_rows(tail, static_cast<int>(kIndexDim), static_cast<int>(kRot));
         std::vector<std::uint32_t> targets(sz(slots));
-        std::iota(targets.begin(), targets.end(), 0U);
+        for (std::int64_t j = 0; j < slots; ++j) {
+            targets[sz(j)] = u32(((kPool * blocks) + j) % T);
+        }
         const ttnn::Tensor src = ttnn::Tensor::from_vector(
             std::move(tail),
             spec(ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, u32(slots), u32(kIndexDim)})),
             &device);
-        ops::write_rows(src, ids(device, targets), s.tail(i), u32(kSlots * u));
+        ops::write_rows(src, ids(device, targets), s.tail(i), u32(T * u));
         tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
     }
 }
 
 QsaBytes read_qsa_bytes(const q::QsaState& s, int i, int set, std::int64_t R) {
     check(s, i, set, R, "read_qsa_bytes");
-    const std::int64_t S = s.S(), u = set;
+    const std::int64_t S = s.S(), u = set, T = s.tail_slots();
     const std::int64_t kv_tiles = kHeadDim / 32, index_tiles = kIndexDim / 32;
     QsaBytes b;
     const std::int64_t tr = tile_rows(R);
@@ -242,9 +245,9 @@ QsaBytes read_qsa_bytes(const q::QsaState& s, int i, int set, std::int64_t R) {
     }
     b.pooled = pages(s.pooled(i), u * S / kPool / 32 * index_tiles, tile_rows(R / kPool) * index_tiles);
     constexpr std::size_t kRowBytes = kIndexDim * sizeof(float);
-    b.tail.resize(kSlots * kRowBytes);
+    b.tail.resize(sz(T) * kRowBytes);
     auto& queue = s.tail(i).device()->mesh_command_queue(0);
-    ttnn::copy_to_host(queue, s.tail(i), b.tail.data(), BufferRegion{sz(kSlots * u) * kRowBytes, b.tail.size()}, false);
+    ttnn::copy_to_host(queue, s.tail(i), b.tail.data(), BufferRegion{sz(T * u) * kRowBytes, b.tail.size()}, false);
     tt::tt_metal::distributed::Finish(queue);
     return b;
 }
@@ -277,8 +280,13 @@ QsaRows read_qsa_rows(const q::QsaState& s, int i, int set, std::int64_t R) {
     const std::vector<float> pooled = decode(b.pooled, dtype, kIndexDim);
     rows.pooled.assign(pooled.begin(), pooled.begin() + static_cast<std::ptrdiff_t>(R / kPool * kIndexDim));
     unpermute_rows(rows.pooled, static_cast<int>(kIndexDim), static_cast<int>(kRot));
-    rows.tail.resize(b.tail.size() / sizeof(float));
-    std::memcpy(rows.tail.data(), b.tail.data(), b.tail.size());
+    const std::int64_t T = s.tail_slots();
+    constexpr std::size_t kRowBytes = kIndexDim * sizeof(float);
+    rows.tail.resize(sz(kSlots * kIndexDim));
+    for (std::int64_t j = 0; j < kSlots; ++j) {
+        const std::int64_t slot = ((kPool * (R / kPool)) + j) % T;
+        std::memcpy(rows.tail.data() + sz(j * kIndexDim), b.tail.data() + (sz(slot) * kRowBytes), kRowBytes);
+    }
     unpermute_rows(rows.tail, static_cast<int>(kIndexDim), static_cast<int>(kRot));
     return rows;
 }

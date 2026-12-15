@@ -51,6 +51,7 @@ public:
     void cold(const ttiom::dense::MoeInput& in) override { inner().cold(in); }
     void cold_sum(const ttiom::dense::MoeInput& in) override { inner().cold_sum(in); }
     void combine(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) override { inner().combine(in, out); }
+    void commit(int session, int rows) override { inner().commit(session, rows); }
 
 private:
     ttiom::dense::MoeHook& inner() const {
@@ -65,6 +66,7 @@ private:
 struct TargetOptions {
     int sessions = 1;
     std::int64_t context = 0;
+    int verify_rows = 0;
     bool zero_engram = false;
     bool jump = false;                            // --position-fill jump
     std::filesystem::path out{};                  // the run directory, for a target's own files

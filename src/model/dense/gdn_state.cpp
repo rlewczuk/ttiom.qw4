@@ -65,28 +65,39 @@ ttnn::Tensor ids(ttnn::MeshDevice& device, std::uint32_t n) {
         v, spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({n})), &device);
 }
 
-void check_layout(const Qwen4Args& a, int sets) {
+void check_layout(const Qwen4Args& a, int sessions, int verify_rows) {
     const auto gdn = std::count(a.layer_types.begin(), a.layer_types.end(), "linear_attention");
-    if (sets < 1 || a.linear_num_key_heads != 16 || a.linear_num_value_heads != static_cast<int>(kHeads) ||
+    if (sessions < 1 || (verify_rows != 0 && (verify_rows < 2 || verify_rows > ops::kGdnRows)) ||
+        a.linear_num_key_heads != 16 || a.linear_num_value_heads != static_cast<int>(kHeads) ||
         a.linear_key_head_dim != ops::kGdnHeadDim || a.linear_value_head_dim != ops::kGdnHeadDim ||
         a.linear_conv_kernel_dim != 4 || gdn != kGdnLayers) {
         throw std::invalid_argument(
-            "qwen4 GdnState: " + std::to_string(sets) + " sets, " + std::to_string(gdn) +
-            " linear_attention layers, key heads " + std::to_string(a.linear_num_key_heads) + ", value heads " +
-            std::to_string(a.linear_num_value_heads) + ", head dims " + std::to_string(a.linear_key_head_dim) + "/" +
-            std::to_string(a.linear_value_head_dim) + ", conv kernel " + std::to_string(a.linear_conv_kernel_dim) +
-            ": the state is laid out for >= 1 set, 30 layers, 16/32 heads of 128, kernel 4");
+            "qwen4 GdnState: " + std::to_string(sessions) + " sessions, verify_rows " + std::to_string(verify_rows) +
+            ", " + std::to_string(gdn) + " linear_attention layers, key heads " +
+            std::to_string(a.linear_num_key_heads) + ", value heads " + std::to_string(a.linear_num_value_heads) +
+            ", head dims " + std::to_string(a.linear_key_head_dim) + "/" + std::to_string(a.linear_value_head_dim) +
+            ", conv kernel " + std::to_string(a.linear_conv_kernel_dim) +
+            ": the state is laid out for >= 1 session, verify_rows 0 or [2, 32], 30 layers, 16/32 heads of 128, "
+            "kernel 4");
     }
 }
 
 }  // namespace
 
-GdnState::GdnState(const Qwen4Args& args, ttnn::MeshDevice& device, int sets) : device_(&device), sets_(sets) {
-    check_layout(args, sets);
+GdnState::GdnState(const Qwen4Args& args, ttnn::MeshDevice& device, int sessions, int verify_rows) :
+    device_(&device),
+    sessions_(sessions),
+    stride_(std::max(1, verify_rows)),
+    sets_(sessions * stride_),
+    live_(static_cast<std::size_t>(std::max(0, sessions))) {
+    check_layout(args, sessions, verify_rows);
+    for (int s = 0; s < sessions_; ++s) {
+        live_[static_cast<std::size_t>(s)] = s * stride_;
+    }
     for (std::size_t L = 0; L < args.layer_types.size(); ++L) {
         index_.push_back(args.layer_types[L] == "linear_attention" ? gdn_index(args, static_cast<int>(L)) : -1);
     }
-    const auto n = static_cast<std::uint32_t>(sets);
+    const auto n = static_cast<std::uint32_t>(sets_);
     for (int i = 0; i < kGdnLayers; ++i) {
         recurrent_.push_back(ttnn::create_device_tensor(
             spec(
@@ -106,9 +117,47 @@ GdnState::GdnState(const Qwen4Args& args, ttnn::MeshDevice& device, int sets) : 
     zero3_ = zeros(device, ops::kGdnHistory, kChannels);
     ids3_ = ids(device, ops::kGdnHistory);
     // Zero-filled on the device: ttnn::zeros of the states would build host buffers of their size.
-    for (int s = 0; s < sets; ++s) {
+    for (int s = 0; s < sessions_; ++s) {
         reset(s);
     }
+}
+
+void GdnState::check_session(int session, const char* what) const {
+    if (session < 0 || session >= sessions_) {
+        throw std::invalid_argument(
+            std::string("qwen4 GdnState::") + what + ": session " + std::to_string(session) + " outside [0, " +
+            std::to_string(sessions_) + ")");
+    }
+}
+
+int GdnState::slot_base(int session) const {
+    check_session(session, "slot_base");
+    return session * stride_;
+}
+
+int GdnState::live_set(int session) const {
+    check_session(session, "live_set");
+    return live_[static_cast<std::size_t>(session)];
+}
+
+void GdnState::set_live(int session, int set) {
+    const int base = slot_base(session);
+    if (set < base || set >= base + stride_) {
+        throw std::invalid_argument(
+            "qwen4 GdnState::set_live: set " + std::to_string(set) + " outside [" + std::to_string(base) + ", " +
+            std::to_string(base + stride_) + ")");
+    }
+    live_[static_cast<std::size_t>(session)] = set;
+}
+
+void GdnState::commit_verify(int session, int rows) {
+    const int base = slot_base(session);
+    if (rows < 1 || rows > stride_) {
+        throw std::invalid_argument(
+            "qwen4 GdnState::commit_verify: rows " + std::to_string(rows) + " outside [1, " + std::to_string(stride_) +
+            "]");
+    }
+    live_[static_cast<std::size_t>(session)] = base + rows - 1;
 }
 
 int GdnState::index(int layer) const {
@@ -122,12 +171,10 @@ const ttnn::Tensor& GdnState::recurrent(int layer) const { return recurrent_[sta
 
 const ttnn::Tensor& GdnState::conv(int layer) const { return conv_[static_cast<std::size_t>(index(layer))]; }
 
-void GdnState::reset(int set) {
-    if (set < 0 || set >= sets_) {
-        throw std::invalid_argument(
-            "qwen4 GdnState::reset: set " + std::to_string(set) + " outside [0, " + std::to_string(sets_) + ")");
-    }
-    const auto s = static_cast<std::uint32_t>(set);
+void GdnState::reset(int session) {
+    const int base = slot_base(session);
+    live_[static_cast<std::size_t>(session)] = base;
+    const auto s = static_cast<std::uint32_t>(base);
     for (int i = 0; i < kGdnLayers; ++i) {
         ops::write_rows(zero512_, ids512_, recurrent_rows_[static_cast<std::size_t>(i)], kSetPages * s);
         ops::write_rows(zero3_, ids3_, conv_[static_cast<std::size_t>(i)], ops::kGdnHistory * s);
@@ -188,14 +235,18 @@ void GdnState::write(int set, int layer, std::span<const float> recurrent, std::
 }
 
 std::unique_ptr<GdnState> make_gdn_state(
-    const Qwen4Args& args, ttnn::MeshDevice& device, int sets, const std::optional<std::vector<int>>& layers) {
+    const Qwen4Args& args,
+    ttnn::MeshDevice& device,
+    int sessions,
+    const std::optional<std::vector<int>>& layers,
+    int verify_rows) {
     if (layers && std::none_of(layers->begin(), layers->end(), [&](int L) {
             return L >= 0 && static_cast<std::size_t>(L) < args.layer_types.size() &&
                    args.layer_types[static_cast<std::size_t>(L)] == "linear_attention";
         })) {
         return nullptr;
     }
-    return std::make_unique<GdnState>(args, device, sets);
+    return std::make_unique<GdnState>(args, device, sessions, verify_rows);
 }
 
 }  // namespace ttiom::models::qwen4

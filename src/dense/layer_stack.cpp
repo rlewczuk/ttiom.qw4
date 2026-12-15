@@ -158,6 +158,7 @@ struct Runtime {
     MemoryReport report;
     PointSink* sink = nullptr;
     std::vector<std::int64_t> positions;  // per Session
+    VerifyTracker verify;
     // last_step's owned spans
     std::vector<std::int32_t> last_tokens, last_sessions;
     std::vector<std::int64_t> last_positions;
@@ -178,6 +179,7 @@ struct Runtime {
     }
 
     void run(const Step&);
+    void commit(int session, int rows);
     // A Step of more than R rows (docs/architecture.md § 3.2 Prefill Sweep), after run's begins.
     void sweep(const Step&, Shape&);
     void run_segment(Shape&, SegmentId, bool replay);
@@ -245,6 +247,7 @@ Runtime::Runtime(
     report.kv_session = state().bytes_per_session();
     report.kv_shared = report.kv_all() - (static_cast<std::size_t>(config.sessions) * report.kv_session);
     positions.assign(static_cast<std::size_t>(config.sessions), 0);
+    verify = VerifyTracker(config.sessions);
     report.activations = measure(device, [&] {
         for (int R : {kDecodeRows, config.chunk_tokens}) {
             if (shapes.empty() || shapes.back()->R != R) {
@@ -325,6 +328,11 @@ Shape& Runtime::shape(int R) {
 void Runtime::reset(int s) {
     state().reset(s);
     positions[static_cast<std::size_t>(s)] = 0;
+    const bool discarded = verify.discard(s);
+    verify.reset(s);
+    if (discarded) {
+        moe.commit(s, 0);
+    }
 }
 
 // The caller has checked s and R; the state checks the point before any change, so a refused restore changes nothing.
@@ -336,6 +344,24 @@ void Runtime::restore(int s, std::int64_t R, std::span<const std::byte> point, s
         tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
     }
     positions[at] = R;
+    const bool discarded = verify.discard(s);
+    verify.restore(s, R);
+    if (discarded) {
+        moe.commit(s, 0);
+    }
+}
+
+void Runtime::commit(int session, int rows) {
+    const VerifyTracker::CommitResult res = verify.commit(session, rows, last_tokens);
+    state().commit_verify(session, rows);
+    positions[static_cast<std::size_t>(session)] = res.new_pos;
+    if (engram != nullptr && res.tail_len == std::min<std::int64_t>(2, res.new_pos)) {
+        engram->seed(
+            session,
+            res.new_pos,
+            std::span<const std::int32_t>(res.tail).first(static_cast<std::size_t>(res.tail_len)));
+    }
+    moe.commit(session, rows);
 }
 
 void Runtime::write_e0(Shape& s, std::span<const std::int32_t> tokens) {
@@ -420,6 +446,7 @@ void Runtime::segment(Shape& s, SegmentId id) {
 }
 
 void Runtime::run(const Step& step) {
+    verify.check_can_run();
     const int R = check_step(step, positions, config, vocab);
     const std::vector<int> restarted = restarted_sessions(step);
     for (const int session : restarted) {
@@ -546,6 +573,7 @@ void Runtime::run(const Step& step) {
         sink->step_end();
     }
     advance_positions(step, positions);
+    verify.record_step(step);
     last_tokens.assign(step.tokens.begin(), step.tokens.end());
     last_sessions.assign(step.sessions.begin(), step.sessions.end());
     last_positions.assign(step.positions.begin(), step.positions.end());
@@ -768,6 +796,8 @@ std::unique_ptr<LayerStack> LayerStack::open(
 
 void LayerStack::run(const Step& step) { runtime_->run(step); }
 
+void LayerStack::commit(int session, int rows) { runtime_->commit(session, rows); }
+
 std::span<const float> LayerStack::logits() {
     {
         const perf::Scope wait(runtime_->config.breakdown, perf::Part::device_h);
@@ -854,16 +884,19 @@ int64_t LayerStack::position() const { return position(0); }
 
 void LayerStack::read_rows(int session, int64_t first, int64_t end, std::span<std::byte> out) {
     check_session(session, runtime_->config.sessions, "read_rows");
+    runtime_->verify.check_committed(session, "read_rows");
     runtime_->state().read_rows(session, first, end, out);
 }
 
 void LayerStack::write_rows(int session, int64_t first, int64_t end, std::span<const std::byte> in) {
     check_session(session, runtime_->config.sessions, "write_rows");
+    runtime_->verify.check_committed(session, "write_rows");
     runtime_->state().write_rows(session, first, end, in);
 }
 
 void LayerStack::read_point(int session, int64_t R, std::span<std::byte> out, std::uint32_t source) {
     check_session(session, runtime_->config.sessions, "read_point");
+    runtime_->verify.check_committed(session, "read_point");
     runtime_->state().read_point(session, R, out, source);
 }
 
@@ -920,6 +953,11 @@ void check_config(const Config& config, int experts, int k) {
         throw std::invalid_argument(
             "LayerStack: alternates " + std::to_string(config.alternates) + " is outside [0, " +
             std::to_string(experts - k) + "]");
+    }
+    if (config.verify_rows != 0 && (config.verify_rows < 2 || config.verify_rows > kDecodeRows)) {
+        throw std::invalid_argument(
+            "LayerStack: verify_rows " + std::to_string(config.verify_rows) + " is not 0 or in [2, " +
+            std::to_string(kDecodeRows) + "]");
     }
 }
 

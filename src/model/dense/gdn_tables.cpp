@@ -35,33 +35,75 @@ int gdn_index(const Qwen4Args& args, int layer) {
     return static_cast<int>(std::count(args.layer_types.begin(), args.layer_types.begin() + layer, "linear_attention"));
 }
 
-std::vector<ops::GdnPart> gdn_parts(const dense::Step& step, int sets) {
+std::vector<ops::GdnPart> gdn_parts(const dense::Step& step, std::span<const int> live_sets, int stride) {
+    if (stride < 1) {
+        throw std::invalid_argument("qwen4 gdn_parts: stride " + std::to_string(stride) + " < 1");
+    }
+    const auto sessions = static_cast<int>(live_sets.size());
     const std::size_t rows = step.tokens.size();
     const auto session = [&](std::size_t r) { return step.sessions.empty() ? 0 : step.sessions[r]; };
+    const auto mode = [&](std::size_t r) { return step.modes.empty() ? step.mode : step.modes[r]; };
+    std::vector<bool> seen(static_cast<std::size_t>(sessions), false);
     std::vector<ops::GdnPart> parts;
     for (std::size_t r = 0; r < rows;) {
         const int s = session(r);
-        if (s < 0 || s >= sets) {
+        if (s < 0 || s >= sessions) {
             throw std::invalid_argument(
                 "qwen4 gdn_parts: row " + std::to_string(r) + "'s Session " + std::to_string(s) + " outside [0, " +
-                std::to_string(sets) + ")");
+                std::to_string(sessions) + ")");
         }
-        for (const ops::GdnPart& p : parts) {
-            if (p.set == u32(s)) {
-                throw std::invalid_argument(
-                    "qwen4 gdn_parts: Session " + std::to_string(s) + "'s rows are not consecutive (row " +
-                    std::to_string(r) + ")");
-            }
+        if (seen[static_cast<std::size_t>(s)]) {
+            throw std::invalid_argument(
+                "qwen4 gdn_parts: Session " + std::to_string(s) + "'s rows are not consecutive (row " +
+                std::to_string(r) + ")");
+        }
+        seen[static_cast<std::size_t>(s)] = true;
+        const int base = s * stride;
+        const int live = live_sets[static_cast<std::size_t>(s)];
+        if (live < base || live >= base + stride) {
+            throw std::invalid_argument(
+                "qwen4 gdn_parts: Session " + std::to_string(s) + "'s live set " + std::to_string(live) + " outside [" +
+                std::to_string(base) + ", " + std::to_string(base + stride) + ")");
         }
         std::size_t end = r + 1;
         while (end < rows && session(end) == s) {
             ++end;
         }
         const auto n = static_cast<std::uint32_t>(end - r);
-        parts.push_back({.set = u32(s), .first_row = static_cast<std::uint32_t>(r), .rows = n, .commit = n});
+        if (mode(r) == dense::Mode::Verify) {
+            if (stride < 2 || static_cast<int>(n) > stride) {
+                throw std::invalid_argument(
+                    "qwen4 gdn_parts: Verify part of " + std::to_string(n) + " rows exceeds stride " +
+                    std::to_string(stride));
+            }
+            parts.push_back(
+                {.set = u32(live),
+                 .first_row = static_cast<std::uint32_t>(r),
+                 .rows = n,
+                 .commit = 0,
+                 .slot = u32(base)});
+        } else {
+            parts.push_back(
+                {.set = u32(live),
+                 .first_row = static_cast<std::uint32_t>(r),
+                 .rows = n,
+                 .commit = n,
+                 .slot = ops::kGdnNoSlot});
+        }
         r = end;
     }
     return parts;
+}
+
+std::vector<ops::GdnPart> gdn_parts(const dense::Step& step, int sets) {
+    if (sets < 0) {
+        throw std::invalid_argument("qwen4 gdn_parts: sets " + std::to_string(sets) + " < 0");
+    }
+    std::vector<int> live(static_cast<std::size_t>(sets));
+    for (int s = 0; s < sets; ++s) {
+        live[static_cast<std::size_t>(s)] = s;
+    }
+    return gdn_parts(step, live, 1);
 }
 
 void chunk_mask(int n, std::span<std::uint32_t> mask) {

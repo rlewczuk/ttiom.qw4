@@ -23,6 +23,7 @@ const char* name(Mode m) {
         case Mode::Decode: return "Decode";
         case Mode::Score: return "Score";
         case Mode::Prefill: return "Prefill";
+        case Mode::Verify: return "Verify";
     }
     return "?";
 }
