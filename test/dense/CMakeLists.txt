@@ -236,3 +236,40 @@ target_compile_definitions(test_dense_bfp8_upload
 
 ttiom_add_test(NAME device_dense_bfp8_upload COMMAND test_dense_bfp8_upload LABEL device)
 set_tests_properties(device_dense_bfp8_upload PROPERTIES FIXTURES_REQUIRED loader_fixtures)
+
+# Portable GGUF EmbeddingTable and host TILED_NFACES tilizer tests.
+add_executable(test_dense_gguf_host
+        test_dense_gguf_host.cpp
+)
+
+target_include_directories(test_dense_gguf_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+)
+
+target_link_libraries(test_dense_gguf_host
+    PRIVATE
+        libttiom
+        ttiom_test_main
+)
+
+ttiom_add_test(NAME host_dense_gguf COMMAND test_dense_gguf_host LABEL host)
+
+# On-the-fly GGUF dense::Weights and dense::upload_sharded device upload test.
+add_executable(test_dense_gguf_upload
+        test_dense_gguf_upload.cpp
+)
+
+target_include_directories(test_dense_gguf_upload
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+)
+
+target_link_libraries(test_dense_gguf_upload
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME device_dense_gguf_upload COMMAND test_dense_gguf_upload LABEL device)

@@ -137,6 +137,7 @@ if(UV_EXECUTABLE)
   target_include_directories(test_qwen4_recipe
       PRIVATE
           ${PROJECT_SOURCE_DIR}/src
+          ${PROJECT_SOURCE_DIR}/test
   )
   target_link_libraries(test_qwen4_recipe
       PRIVATE
@@ -726,3 +727,19 @@ ttiom_add_test(NAME qwen4_engine_cache_exact COMMAND test_qwen4_engine_cache --t
 #   scripts/device-run --device --ram --wait 1800 --timeout 900 -- ctest --preset model -R '^qwen4_engine_cache_ssd$'
 ttiom_add_test(NAME qwen4_engine_cache_ssd COMMAND test_qwen4_engine_cache --test-case=cache_ssd
                LABEL model TIMEOUT 180 LOCKS device ram NEEDS TTIOM_QWEN4_MODEL_DIR)
+
+# Portable GGUF Qwen4 dense weight mapping & on-the-fly host transforms (< 1 s).
+add_executable(test_qwen4_gguf_dense_host
+        test_qwen4_gguf_dense_host.cpp
+)
+target_include_directories(test_qwen4_gguf_dense_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+)
+target_link_libraries(test_qwen4_gguf_dense_host
+    PRIVATE
+        ttiom_test_main
+        libttiom
+)
+ttiom_add_test(NAME host_qwen4_gguf_dense COMMAND test_qwen4_gguf_dense_host LABEL host)

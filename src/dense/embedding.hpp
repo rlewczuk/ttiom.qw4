@@ -10,6 +10,7 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/loader/device_pack.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/io.hpp"
 
 namespace ttiom::dense {
@@ -19,6 +20,11 @@ class EmbeddingTable {
 public:
     // Throws std::invalid_argument unless the tensor is bf16 and row-major.
     EmbeddingTable(const DevicePack&, const PackTensor&);
+    // Loads token_embd.weight from a portable GgufSet (BF16, F32, F16, or any supported GGML quant type),
+    // dequantizing losslessly to row-major bf16 (-0 canonicalized to +0; non-finite values rejected).
+    // Throws std::invalid_argument on missing tensor, invalid rank/shape/type/size, or non-finite values.
+    explicit EmbeddingTable(const GgufSet&);
+    static EmbeddingTable load(const GgufSet& set) { return EmbeddingTable(set); }
 
     int vocab() const { return vocab_; }
     int width() const { return width_; }
@@ -29,6 +35,7 @@ public:
 
 private:
     io::AlignedBuffer buf_;
+    std::vector<std::byte> dequant_;
     std::span<const std::byte> rows_;
     int vocab_ = 0, width_ = 0;
 };

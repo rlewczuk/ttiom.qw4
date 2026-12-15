@@ -20,6 +20,8 @@ target_sources(libttiom
         dense/gdn_state.hpp
         dense/gdn_tables.cpp
         dense/gdn_tables.hpp
+        dense/gguf_weights.cpp
+        dense/gguf_weights.hpp
         dense/gr.cpp
         dense/gr.hpp
         dense/head.cpp

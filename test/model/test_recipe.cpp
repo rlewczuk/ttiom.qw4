@@ -6,6 +6,7 @@
 
 #include <doctest/doctest.h>
 
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -24,9 +25,12 @@
 #include "model/dense/recipe.hpp"
 #include "model/model.hpp"
 #include "real_config.hpp"
+#include "support/gguf_writer.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/loader/device_pack.hpp"
+#include "ttiom/loader/gguf.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/moe/moe_shape.hpp"
 
@@ -358,6 +362,216 @@ TEST_SUITE("host") {
         CHECK(refusal([] { Precision::parse("hc,bogus"); }) == "qwen4 precision: unknown part \"bogus\"");
         CHECK(refusal([] { Precision::parse("hc,"); }) == "qwen4 precision: unknown part \"\"");
         CHECK(refusal([] { Precision::parse("HC"); }) == "qwen4 precision: unknown part \"HC\"");
+    }
+
+    TEST_CASE("Qwen4Args::from_gguf: matches Qwen4Args::parse(kConfigJson) on a qwen4exp header") {
+        const std::filesystem::path base = [] {
+            if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
+                return std::filesystem::path(d);
+            }
+            return std::filesystem::temp_directory_path();
+        }();
+        const std::filesystem::path path = base / "test_qwen4_args_from_gguf.gguf";
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() { std::filesystem::remove(p); }
+        } cleanup{path};
+
+        const auto make_full_writer = [](std::uint32_t nextn = 0) {
+            ttiom::test::GgufWriter w;
+            const std::uint32_t total_layers = 40U + nextn;
+            w.add_string("general.architecture", "qwen4exp");
+            w.add_u32("qwen4exp.embedding_length", 2048);
+            w.add_u32("qwen4exp.hyper_connection.count", 4);
+            w.add_u32("qwen4exp.hyper_connection.low_rank", 256);
+            w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            w.add_u32("qwen4exp.vocab_size", 248320);
+            w.add_u32("qwen4exp.block_count", total_layers);
+            if (nextn > 0) {
+                w.add_u32("qwen4exp.nextn_predict_layers", nextn);
+            }
+            std::vector<bool> recurrent(total_layers, true);
+            std::vector<std::int32_t> compress(total_layers, 0);
+            for (std::uint32_t i = 3; i < 40; i += 4) {
+                recurrent[i] = false;
+                compress[i] = 4;
+            }
+            w.add_array_bool("qwen4exp.attention.recurrent_layers", recurrent);
+            w.add_u32("qwen4exp.ssm.group_count", 16);
+            w.add_u32("qwen4exp.ssm.time_step_rank", 32);
+            w.add_u32("qwen4exp.ssm.state_size", 128);
+            w.add_u32("qwen4exp.ssm.inner_size", 4096);
+            w.add_u32("qwen4exp.ssm.conv_kernel", 4);
+            w.add_u32("qwen4exp.attention.head_count", 16);
+            w.add_u32("qwen4exp.attention.head_count_kv", 2);
+            w.add_u32("qwen4exp.attention.key_length", 256);
+            w.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+            w.add_u32("qwen4exp.rope.dimension_count", 64);
+            w.add_u32("qwen4exp.attention.indexer.head_count", 4);
+            w.add_u32("qwen4exp.attention.indexer.key_length", 128);
+            w.add_array_i32("qwen4exp.attention.compress_ratios", compress);
+            w.add_u32("qwen4exp.attention.indexer.top_k", 2048);
+            w.add_u32("qwen4exp.expert_count", 256);
+            w.add_u32("qwen4exp.expert_used_count", 8);
+            w.add_u32("qwen4exp.expert_feed_forward_length", 512);
+            w.add_u32("qwen4exp.expert_shared_feed_forward_length", 512);
+            w.add_array_i32("qwen4exp.ple.layers", {1});
+            w.add_u32("qwen4exp.embedding_length_per_layer_input", 128);
+            w.add_u32("qwen4exp.ple.conv_kernel", 4);
+            w.add_u32("qwen4exp.ple.ngram_size", 3);
+            w.add_u32("qwen4exp.ple.heads_per_ngram", 8);
+            w.add_u32("qwen4exp.ple.eos_token_id", 248044);
+            return w;
+        };
+
+        // Compare against Qwen4Args::parse(kConfigJson) (clearing HF-only PLE build fields & float32 rms_norm_eps).
+        Qwen4Args expected = parse(copy());
+        expected.ngram_vocab_size_base = 0;
+        expected.make_ngram_vocab_size_divisible_by = 0;
+        expected.split_ngram_parts = 0;
+        expected.rms_norm_eps = static_cast<double>(1e-6f);
+
+        make_full_writer(0).write(path);
+        const Qwen4Args got = Qwen4Args::from_gguf(ttiom::gguf::Reader(path));
+        CHECK(got == expected);
+        CHECK_NOTHROW(check_args(got, ttiom::dense::Config{}));
+
+        // Extra MTP block via nextn_predict_layers = 1 is ignored in num_hidden_layers.
+        make_full_writer(1).write(path);
+        const Qwen4Args got_mtp = Qwen4Args::from_gguf(ttiom::gguf::Reader(path));
+        CHECK(got_mtp == expected);
+        CHECK(got_mtp.num_hidden_layers == 40);
+        CHECK(got_mtp.layer_types.size() == 40);
+    }
+
+    TEST_CASE("Qwen4Args::from_gguf: fallbacks, tie_word_embeddings, and missing/mistyped refusals") {
+        const std::filesystem::path base = [] {
+            if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
+                return std::filesystem::path(d);
+            }
+            return std::filesystem::temp_directory_path();
+        }();
+        const std::filesystem::path path = base / "test_qwen4_args_fallbacks.gguf";
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() { std::filesystem::remove(p); }
+        } cleanup{path};
+
+        const auto write_minimal = [&](std::string_view skip_key, std::string_view wrong_type_key, bool add_output) {
+            ttiom::test::GgufWriter w;
+            auto add_u32 = [&](const char* k, std::uint32_t v) {
+                if (skip_key == k) {
+                    return;
+                }
+                if (wrong_type_key == k) {
+                    w.add_string(k, "bad");
+                    return;
+                }
+                w.add_u32(k, v);
+            };
+            auto add_f32 = [&](const char* k, float v) {
+                if (skip_key == k) {
+                    return;
+                }
+                if (wrong_type_key == k) {
+                    w.add_string(k, "bad");
+                    return;
+                }
+                w.add_f32(k, v);
+            };
+            w.add_string("general.architecture", "qwen4exp");
+            add_u32("qwen4exp.embedding_length", 64);
+            add_u32("qwen4exp.hyper_connection.count", 4);
+            add_u32("qwen4exp.hyper_connection.low_rank", 16);
+            add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            add_u32("qwen4exp.block_count", 4);
+            add_u32("qwen4exp.full_attention_interval", 4);
+            add_u32("qwen4exp.ssm.group_count", 2);
+            add_u32("qwen4exp.ssm.time_step_rank", 4);
+            add_u32("qwen4exp.ssm.state_size", 16);
+            add_u32("qwen4exp.ssm.inner_size", 64);
+            add_u32("qwen4exp.ssm.conv_kernel", 4);
+            add_u32("qwen4exp.attention.head_count", 4);
+            add_u32("qwen4exp.attention.head_count_kv", 2);
+            add_u32("qwen4exp.attention.key_length", 32);
+            add_f32("qwen4exp.rope.freq_base", 1e6f);
+            add_u32("qwen4exp.rope.dimension_count", 8);
+            add_u32("qwen4exp.attention.indexer.head_count", 2);
+            add_u32("qwen4exp.attention.indexer.key_length", 16);
+            if (skip_key != "qwen4exp.attention.compress_ratios") {
+                if (wrong_type_key == "qwen4exp.attention.compress_ratios") {
+                    w.add_u32("qwen4exp.attention.compress_ratios", 4);
+                } else {
+                    w.add_array_i32("qwen4exp.attention.compress_ratios", {0, 0, 0, 4});
+                }
+            }
+            add_u32("qwen4exp.attention.indexer.top_k", 32);
+            add_u32("qwen4exp.expert_count", 4);
+            add_u32("qwen4exp.expert_used_count", 2);
+            if (skip_key != "qwen4exp.expert_feed_forward_length") {
+                if (wrong_type_key == "qwen4exp.expert_feed_forward_length") {
+                    w.add_string("qwen4exp.expert_feed_forward_length", "bad");
+                } else {
+                    w.add_array_u32("qwen4exp.expert_feed_forward_length", {32, 32, 32, 32});
+                }
+            }
+            add_u32("qwen4exp.expert_shared_feed_forward_length", 32);
+            w.add_array_u32("qwen4exp.ple.layers", {});
+            // token_embd.weight provides vocab_size fallback (ne[1] = 128) and tied detection.
+            if (skip_key != "qwen4exp.vocab_size") {
+                w.add_tensor("token_embd.weight", ttiom::gguf::Type::BF16, {64, 128});
+            }
+            if (add_output) {
+                w.add_tensor("output.weight", ttiom::gguf::Type::BF16, {64, 128});
+            }
+            w.write(path);
+        };
+
+        // Fallbacks: full_attention_interval, array expert_feed_forward_length, vocab_size from token_embd, tied=true.
+        write_minimal("", "", false);
+        const Qwen4Args tied = Qwen4Args::from_gguf(ttiom::gguf::Reader(path));
+        CHECK(tied.vocab_size == 128);
+        CHECK(tied.tie_word_embeddings);
+        CHECK(tied.qsa_layers == std::vector<int>{3});
+        CHECK(tied.moe_intermediate_size == 32);
+        CHECK(tied.engram_layers.empty());
+
+        write_minimal("", "", true);
+        const Qwen4Args untied = Qwen4Args::from_gguf(ttiom::gguf::Reader(path));
+        CHECK_FALSE(untied.tie_word_embeddings);
+
+        // Missing required keys throw std::invalid_argument naming the GGUF key.
+        for (const char* key :
+             {"qwen4exp.embedding_length",
+              "qwen4exp.hyper_connection.count",
+              "qwen4exp.attention.layer_norm_rms_epsilon",
+              "qwen4exp.vocab_size",
+              "qwen4exp.block_count",
+              "qwen4exp.ssm.inner_size",
+              "qwen4exp.attention.key_length",
+              "qwen4exp.rope.freq_base",
+              "qwen4exp.attention.compress_ratios",
+              "qwen4exp.expert_count",
+              "qwen4exp.expert_feed_forward_length"}) {
+            CAPTURE(key);
+            write_minimal(key, "", false);
+            const std::string msg = refusal([&] { (void)Qwen4Args::from_gguf(ttiom::gguf::Reader(path)); });
+            CHECK_FALSE(msg.empty());
+            CHECK(msg.find(key) != std::string::npos);
+        }
+
+        // Mistyped required keys throw std::invalid_argument naming the GGUF key.
+        for (const char* key :
+             {"qwen4exp.embedding_length",
+              "qwen4exp.attention.layer_norm_rms_epsilon",
+              "qwen4exp.attention.compress_ratios",
+              "qwen4exp.expert_feed_forward_length"}) {
+            CAPTURE(key);
+            write_minimal("", key, false);
+            const std::string msg = refusal([&] { (void)Qwen4Args::from_gguf(ttiom::gguf::Reader(path)); });
+            CHECK_FALSE(msg.empty());
+            CHECK(msg.find(key) != std::string::npos);
+        }
     }
 }
 

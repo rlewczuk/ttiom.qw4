@@ -57,6 +57,29 @@ public:
         add_array(std::move(key), gguf::ValueType::FLOAT32, values);
     }
 
+    void add_array_bool(std::string key, const std::vector<bool>& values) {
+        std::vector<std::uint8_t> raw_vals;
+        raw_vals.reserve(values.size());
+        for (const bool v : values) {
+            raw_vals.push_back(static_cast<std::uint8_t>(v ? 1U : 0U));
+        }
+        add_array(std::move(key), gguf::ValueType::BOOL, raw_vals);
+    }
+
+    void add_array_u64(std::string key, const std::vector<std::uint64_t>& values) {
+        add_array(std::move(key), gguf::ValueType::UINT64, values);
+    }
+
+    void add_array_string(std::string key, const std::vector<std::string>& values) {
+        std::vector<std::byte> raw;
+        append_val<std::uint32_t>(raw, static_cast<std::uint32_t>(gguf::ValueType::STRING));
+        append_val<std::uint64_t>(raw, values.size());
+        for (const std::string& s : values) {
+            append_string(raw, s);
+        }
+        kvs_.push_back({std::move(key), gguf::ValueType::ARRAY, std::move(raw)});
+    }
+
     void add_tensor(
         std::string name, gguf::Type type, std::vector<std::uint64_t> ne, std::vector<std::byte> payload = {}) {
         const auto tr = gguf::traits(type);

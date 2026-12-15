@@ -14,8 +14,10 @@
 
 #include <ttnn/device.hpp>
 #include <ttnn/tensor/tensor.hpp>
+#include <ttnn/types.hpp>
 
 #include "ttiom/loader/device_pack.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::dense {
 
@@ -41,6 +43,16 @@ std::pair<ttnn::Tensor, ttnn::Tensor> upload_pack_tensor_split(ttnn::MeshDevice&
 std::vector<ttnn::Tensor> upload_sharded(
     ttnn::MeshDevice&, const DevicePack&, std::span<const ds::Entry> table, const PackTensor&);
 
+// Forward-declared below.
+struct GgufTensorSpec;
+struct GgufUploadPlan;
+
+// Uploads a width-sharded GGUF tensor (by its internal table key) as its chunk tensors, [K, chunk_tiles·32] each,
+// width-sharded over the DRAM banks with double-buffered async prep overlapped with CQ0 upload.
+// Throws std::invalid_argument for any tensor not in the width-sharded table or with an invalid spec.
+std::vector<ttnn::Tensor> upload_sharded(
+    ttnn::MeshDevice&, const GgufSet&, std::span<const ds::Entry> table, const GgufTensorSpec&);
+
 // Which Pack tensors a Model's recipe uploads (its own, beside its DRAM-sharded table).
 struct UploadRule {
     // The layer of an uploaded name, -1 for a top one (outside the layers), nullopt: not uploaded.
@@ -53,6 +65,25 @@ struct UploadRule {
 
 // "layers.L.<rest>": L and rest; nullopt for any other name.
 std::optional<std::pair<int, std::string_view>> pack_layer(std::string_view name);
+
+// One dense device tensor to be produced on the fly from a GgufSet and uploaded over CQ0.
+struct GgufTensorSpec {
+    std::string internal_name;  // e.g. "layers.0.linear_attn.in_proj_qkv.weight", "lm_head.weight"
+    int layer = -1;             // >= 0 for per-layer tensors, -1 for top tensors
+    std::uint32_t rows = 0;     // logical device rows (R for nk, K for kn)
+    std::uint32_t cols = 0;     // logical device cols (C for nk, N for kn)
+    ttnn::DataType dtype = ttnn::DataType::BFLOAT16;  // BFLOAT16 or FLOAT32
+    // Produces TILED_NFACES pages for columns [first_col, first_col + padded_cols), zero-padding past `cols`
+    // and to whole 32x32 tiles. For unchunked/unpadded tensors, first_col == 0 and padded_cols == cols.
+    std::function<void(const GgufSet&, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out)>
+        produce_pages;
+};
+
+// Model-specific dense upload plan emitted from a GgufSet (e.g. qwen4_gguf_plan).
+struct GgufUploadPlan {
+    std::vector<GgufTensorSpec> tensors;
+    std::vector<std::string> top;  // internal top names has_top() requires, whole or in chunks
+};
 
 // Dense device tensors by Pack name: the tensors the rule uploads, of the chosen layers, and the top ones when asked.
 // The weights of the given table are loaded DRAM-sharded (src/dense/dram_sharded.hpp), the Pack's pages in logical
@@ -67,6 +98,16 @@ public:
         const DevicePack&,
         std::span<const ds::Entry> table,
         const UploadRule& rule,
+        const std::optional<std::vector<int>>& layers,
+        bool top);
+
+    // On-the-fly GGUF dense weight loader: runs plan's host page producers with double-buffered async prep
+    // overlapped with CQ0 upload, indexing tensors under their internal keys.
+    Weights(
+        ttnn::MeshDevice&,
+        const GgufSet&,
+        std::span<const ds::Entry> table,
+        const GgufUploadPlan& plan,
         const std::optional<std::vector<int>>& layers,
         bool top);
 

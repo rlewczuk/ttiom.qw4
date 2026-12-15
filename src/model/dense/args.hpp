@@ -11,7 +11,11 @@
 
 namespace ttiom {
 class DevicePack;
-}
+class GgufSet;
+}  // namespace ttiom
+namespace ttiom::gguf {
+class Reader;
+}  // namespace ttiom::gguf
 namespace ttiom::dense {
 struct Config;
 }  // namespace ttiom::dense
@@ -76,6 +80,11 @@ struct Qwen4Args {
     static Qwen4Args parse(std::string_view json);
     // parse of the Pack's ttiom-pack.config.hf.
     static Qwen4Args read(const DevicePack& pack);
+    // Portable qwen4exp GGUF metadata (shard 0 header, docs/formats.md § Qwen4Args hyperparameter keys).
+    // Throws std::invalid_argument naming the GGUF key on missing or mistyped required fields.
+    static Qwen4Args from_gguf(const gguf::Reader& reader);
+    // Same, resolving tie_word_embeddings and token_embd.weight fallback across all shards of the set.
+    static Qwen4Args from_gguf(const GgufSet& set);
 
     bool operator==(const Qwen4Args&) const = default;
 };
