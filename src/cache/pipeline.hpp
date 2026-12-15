@@ -39,24 +39,26 @@ struct Job {
     std::uint16_t layer;
     std::uint16_t slot;
     bool load;
+    SourceMode mode = SourceMode::coded_pack;
     Clock::time_point applied;
     const ExpertSource* pack;
-    // A HostCopy's bytes (pack->region): its parts are cut like read ones but skip the reader; empty: read.
+    // A HostCopy's bytes (pack->copy_bytes): its parts are cut like read ones but skip the reader; empty: read.
     std::span<const std::byte> copy;
     std::atomic<bool> cancel{false};
     // CACHE's thread only.
     Clock::time_point first_submit{}, upload_start{}, upload_end{};
     double read_ms = 0;
     std::uint64_t written = 0;
-    int matrix = 0;            // the next part to submit: its matrix and offset inside it
-    std::uint64_t offset = 0;  // past the last matrix (matrix 3): every part submitted
-    int outstanding = 0;       // parts submitted and not yet waited for
+    int matrix = 0;                // the next part to submit: its matrix and offsets inside it
+    std::uint64_t in_offset = 0;   // raw input byte offset inside matrix; matrix == 3: every part submitted
+    std::uint64_t out_offset = 0;  // device slot byte offset inside matrix
+    int outstanding = 0;           // parts submitted and not yet waited for
     bool fenced = false, uploading = false;
     bool stopped = false;  // cancelled or failed: no more parts submitted or written
     placement::Result::Status status = placement::Result::Status::done;
     std::string cause;
     // Of the current matrix's parts arrived so far; emplaced at a matrix's first part, with
-    // cache.verify_checksums only.
+    // cache.verify_checksums only (legacy CodedPack mode).
     std::optional<ChecksumStream> hash;
 };
 
@@ -124,9 +126,11 @@ private:
         std::shared_ptr<Job> job;
         int buffer;  // -1: a copy's part, no buffer and no ticket
         int matrix;
-        std::uint64_t offset;     // inside the matrix
-        std::uint64_t size;       // the matrix's bytes in it
-        std::uint64_t read_size;  // size rounded up to 4 KiB
+        std::uint64_t in_offset;   // inside the raw input matrix
+        std::uint64_t in_size;     // raw input bytes in this part
+        std::uint64_t out_offset;  // inside the device slot matrix
+        std::uint64_t out_size;    // converted output bytes in this part
+        std::uint64_t read_size;   // bytes requested from ExpertReader
         Ticket ticket;
     };
 
@@ -156,6 +160,7 @@ private:
 
     // CACHE's thread only.
     std::vector<io::AlignedBuffer> buffers_;
+    io::AlignedBuffer convert_buf_;  // output buffer for on-the-fly MXFP4 -> bfp4_b / GGUF -> bfp8_b conversion
     std::vector<int> free_;
     std::deque<Part> parts_;  // submitted, in submission order
 

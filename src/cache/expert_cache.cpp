@@ -72,12 +72,25 @@ struct ExpertCache::State {
     }
 
     void check_config() const {
-        const std::size_t unit = std::lcm<std::size_t>(CodedPack::page_bytes, io::AlignedBuffer::alignment);
+        const std::size_t unit = std::lcm<std::size_t>(cache::detail::kCodedPageBytes, io::AlignedBuffer::alignment);
         if (config.part_bytes < unit) {
             throw std::invalid_argument(
                 "Expert Cache: reader.part_kib holds less than " + std::to_string(unit) + " bytes");
         }
-        if (config.write_bytes < CodedPack::page_bytes) {
+        if (table.mode != cache::detail::SourceMode::coded_pack) {
+            const std::uint64_t part_unit = cache::detail::Pipeline::part_unit(config.part_bytes);
+            for (const auto& layer : table.kinds) {
+                for (const auto& k : layer) {
+                    const std::uint64_t need = std::max(k.in_strip_bytes, k.out_strip_bytes);
+                    if (part_unit < need) {
+                        throw std::invalid_argument(
+                            "Expert Cache: reader.part_kib (" + std::to_string(part_unit) +
+                            " B) is smaller than one 32-row strip (" + std::to_string(need) + " B)");
+                    }
+                }
+            }
+        }
+        if (config.write_bytes < cache::detail::kCodedPageBytes) {
             throw std::invalid_argument("Expert Cache: cache.write_kib is smaller than one page");
         }
     }
@@ -121,6 +134,7 @@ struct ExpertCache::State {
         j->layer = p.layer;
         j->slot = p.slot;
         j->load = load;
+        j->mode = table.mode;
         j->applied = Clock::now();
         j->pack = &table.expert(p.layer, p.expert);
         j->copy = copy;
@@ -159,7 +173,7 @@ struct ExpertCache::State {
                     throw std::invalid_argument(what + " is given twice");
                 }
             }
-            const std::uint64_t size = table.expert(p->layer, p->expert).region.size;
+            const std::uint64_t size = table.expert(p->layer, p->expert).copy_bytes;
             if (c.bytes.size() != size) {
                 throw std::invalid_argument(
                     what + " has " + std::to_string(c.bytes.size()) + " bytes, its region " + std::to_string(size));
@@ -268,6 +282,49 @@ struct ExpertCache::State {
         }
     }
 
+    void init_device(ttnn::MeshDevice& device, const placement::CardPlacement& placement, cache::ExpertReader& reader) {
+        const int layers = table.layers;
+        tensors.resize(layers);
+        std::vector<std::array<std::uint64_t, 3>> bytes(layers);
+        // [1, S_l, P, 272] UINT32 ROW_MAJOR: one page per row.
+        constexpr std::uint32_t words = cache::detail::kCodedPageBytes / 4;
+        const tt::tt_metal::TensorLayout layout(
+            tt::tt_metal::DataType::UINT32,
+            tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+            tt::tt_metal::MemoryConfig{});
+        for (int l = 0; l < layers; ++l) {
+            SlotTensors& t = tensors[l];
+            t.count = placement.slots[l];
+            for (int m = 0; m < 3; ++m) {
+                const MatrixKind& k = table.kinds[l][m];
+                bytes[l][m] = k.bytes();
+                if (t.count == 0) {
+                    continue;
+                }
+                const tt::tt_metal::TensorSpec spec(ttnn::Shape({1, t.count, k.pages, words}), layout);
+                try {
+                    (m == 0 ? t.gate : m == 1 ? t.up : t.down) = ttnn::create_device_tensor(spec, &device);
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(
+                        "Expert Cache: layer " + std::to_string(l) + ": cannot allocate " + std::to_string(t.count) +
+                        " " + matrix_names[m] + " slots: " + e.what());
+                }
+            }
+        }
+        owned_writer = std::make_unique<cache::detail::DeviceSlotWriter>(device, tensors, std::move(bytes));
+        take_loads(placement);
+        start(*owned_writer, reader);
+    }
+
+    void init_host(const placement::CardPlacement& placement, cache::SlotWriter& w, cache::ExpertReader& reader) {
+        tensors.resize(table.layers);
+        for (int l = 0; l < table.layers; ++l) {
+            tensors[l].count = placement.slots[l];
+        }
+        take_loads(placement);
+        start(w, reader);
+    }
+
     ExpertTable table;
     ExpertCacheConfig config;
     cache::detail::Residency residency;
@@ -287,14 +344,19 @@ struct ExpertCache::State {
 
 std::vector<std::uint64_t> ExpertCache::slot_bytes(const CodedPack& pack) { return slot_bytes_of(make_table(pack)); }
 
+std::vector<std::uint64_t> ExpertCache::slot_bytes(const GgufSet& set) { return slot_bytes_of(make_table(set)); }
+
 std::uint64_t ExpertCache::staging_bytes(const ExpertCacheConfig& config) {
-    return std::uint64_t{cache::detail::Pipeline::staging_buffers} *
+    // 4 read staging buffers + 1 conversion output buffer.
+    return std::uint64_t{cache::detail::Pipeline::staging_buffers + 1} *
            cache::detail::Pipeline::part_unit(config.part_bytes);
 }
 
-placement::CardBudget ExpertCache::budgets(
-    ttnn::MeshDevice& device, const CodedPack& pack, const ExpertCacheConfig& config) {
-    placement::CardBudget budgets{0, slot_bytes(pack)};
+namespace {
+
+placement::CardBudget budgets_for(
+    ttnn::MeshDevice& device, std::vector<std::uint64_t> slots, const ExpertCacheConfig& config) {
+    placement::CardBudget budgets{0, std::move(slots)};
     if (config.budget_mib) {
         budgets.cache_bytes = *config.budget_mib << 20;
         return budgets;
@@ -309,6 +371,18 @@ placement::CardBudget ExpertCache::budgets(
     return budgets;
 }
 
+}  // namespace
+
+placement::CardBudget ExpertCache::budgets(
+    ttnn::MeshDevice& device, const CodedPack& pack, const ExpertCacheConfig& config) {
+    return budgets_for(device, slot_bytes(pack), config);
+}
+
+placement::CardBudget ExpertCache::budgets(
+    ttnn::MeshDevice& device, const GgufSet& set, const ExpertCacheConfig& config) {
+    return budgets_for(device, slot_bytes(set), config);
+}
+
 ExpertCache::ExpertCache(
     ttnn::MeshDevice& device,
     const CodedPack& pack,
@@ -316,38 +390,17 @@ ExpertCache::ExpertCache(
     const ExpertCacheConfig& config,
     cache::ExpertReader& reader) :
     state_(std::make_unique<State>(make_table(pack), placement, config)) {
-    State& s = *state_;
-    const int layers = s.table.layers;
-    s.tensors.resize(layers);
-    std::vector<std::array<std::uint64_t, 3>> bytes(layers);
-    // [1, S_l, P, 272] UINT32 ROW_MAJOR: one page per row.
-    constexpr std::uint32_t words = CodedPack::page_bytes / 4;
-    const tt::tt_metal::TensorLayout layout(
-        tt::tt_metal::DataType::UINT32,
-        tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
-        tt::tt_metal::MemoryConfig{});
-    for (int l = 0; l < layers; ++l) {
-        SlotTensors& t = s.tensors[l];
-        t.count = placement.slots[l];
-        for (int m = 0; m < 3; ++m) {
-            const MatrixKind& k = s.table.kinds[l][m];
-            bytes[l][m] = k.bytes();
-            if (t.count == 0) {
-                continue;
-            }
-            const tt::tt_metal::TensorSpec spec(ttnn::Shape({1, t.count, k.pages, words}), layout);
-            try {
-                (m == 0 ? t.gate : m == 1 ? t.up : t.down) = ttnn::create_device_tensor(spec, &device);
-            } catch (const std::exception& e) {
-                throw std::runtime_error(
-                    "Expert Cache: layer " + std::to_string(l) + ": cannot allocate " + std::to_string(t.count) + " " +
-                    matrix_names[m] + " slots: " + e.what());
-            }
-        }
-    }
-    s.owned_writer = std::make_unique<cache::detail::DeviceSlotWriter>(device, s.tensors, std::move(bytes));
-    s.take_loads(placement);
-    s.start(*s.owned_writer, reader);
+    state_->init_device(device, placement, reader);
+}
+
+ExpertCache::ExpertCache(
+    ttnn::MeshDevice& device,
+    const GgufSet& set,
+    const placement::CardPlacement& placement,
+    const ExpertCacheConfig& config,
+    cache::ExpertReader& reader) :
+    state_(std::make_unique<State>(make_table(set), placement, config)) {
+    state_->init_device(device, placement, reader);
 }
 
 ExpertCache::ExpertCache(
@@ -357,13 +410,17 @@ ExpertCache::ExpertCache(
     cache::SlotWriter& writer,
     cache::ExpertReader& reader) :
     state_(std::make_unique<State>(make_table(pack), placement, config)) {
-    State& s = *state_;
-    s.tensors.resize(s.table.layers);
-    for (int l = 0; l < s.table.layers; ++l) {
-        s.tensors[l].count = placement.slots[l];
-    }
-    s.take_loads(placement);
-    s.start(writer, reader);
+    state_->init_host(placement, writer, reader);
+}
+
+ExpertCache::ExpertCache(
+    const GgufSet& set,
+    const placement::CardPlacement& placement,
+    const ExpertCacheConfig& config,
+    cache::SlotWriter& writer,
+    cache::ExpertReader& reader) :
+    state_(std::make_unique<State>(make_table(set), placement, config)) {
+    state_->init_host(placement, writer, reader);
 }
 
 ExpertCache::~ExpertCache() {

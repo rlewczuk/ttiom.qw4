@@ -1281,7 +1281,7 @@ TEST_SUITE("startup") {
         CHECK(entries.size() == 14);
         CHECK(entries["prefill_sweep"] == 0);  // "auto" fails at its first split, without the sweep
         CHECK(ledger["sweep_tokens"] == 2048);
-        CHECK(entries["promotion_staging"] == 16'711'680);
+        CHECK(entries["promotion_staging"] == 20'889'600);
         CHECK(entries["host_cache_metadata"] == 655'360);
         CHECK(entries["session_state"] == 1'125'360);
         CHECK(ledger.at("host_cache").at("classes").empty());

@@ -30,12 +30,15 @@ set_tests_properties(cache_fixtures_wide PROPERTIES FIXTURES_SETUP cache_fixture
 
 add_executable(test_cache
         cache_test.hpp
+        test_bfp8_coded.cpp
         test_cache.cpp
         test_cache_copy.cpp
         test_cache_device.cpp
+        test_cache_gguf.cpp
         test_cache_parts.cpp
         test_cache_perf.cpp
         test_cache_upload.cpp
+        test_mxfp4_coded.cpp
 )
 
 target_link_libraries(test_cache
@@ -44,6 +47,7 @@ target_link_libraries(test_cache
         libttiom
         ttiom_placement
         ttiom_dense_test_support
+        ttiom_devexp_testkit
 )
 
 # placement_test.hpp: the Usage Profile writer; src/: cache/pipeline.hpp, for the staging ring's allocated bytes.
@@ -54,6 +58,7 @@ target_compile_definitions(test_cache
         TTIOM_CACHE_FIXTURES="${fixtures}"
         TTIOM_CACHE_FIXTURES_WIDE="${fixtures_wide}"
         TTIOM_PLACEMENT_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/scratch"
+        TTIOM_RTN_DATA_DIR="${PROJECT_SOURCE_DIR}/test/data/rtn"
         TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}
 )
 
@@ -67,3 +72,8 @@ set_tests_properties(device_cache PROPERTIES FIXTURES_REQUIRED cache_fixtures)
 # Two processes, one after the other, each open the device once (~1 s each).
 ttiom_add_test(NAME device_cache_repeat COMMAND test_cache --test-suite=repeat LABEL device)
 set_tests_properties(device_cache_repeat PROPERTIES FIXTURES_REQUIRED cache_fixtures)
+
+# Micro-benchmark for Promotion staging converters (built, not registered as a ctest).
+add_executable(cache_promote_bench promote_bench.cpp)
+target_link_libraries(cache_promote_bench PRIVATE libttiom)
+target_include_directories(cache_promote_bench PRIVATE ${PROJECT_SOURCE_DIR}/src)

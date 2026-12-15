@@ -12,6 +12,8 @@
 #include <memory>
 #include <span>
 
+#include "ttiom/loader/io.hpp"
+
 namespace ttiom::reader {
 class Reader;
 }
@@ -54,13 +56,16 @@ struct PartRead {
     double read_ms;       // the pread's time
 };
 
-// Asynchronous reads of the Coded Pack's file 0, one per Promotion part. Called on CACHE's
-// thread only.
+// Asynchronous reads of the Coded Pack's file 0 or a GgufSet shard, one per Promotion part.
+// Called on CACHE's thread only.
 class ExpertReader {
 public:
     virtual ~ExpertReader() = default;
-    // Starts reading [offset, offset + dst.size()) into dst; offset, dst and its size 4 KiB-aligned.
+    // Starts reading [offset, offset + dst.size()) from file 0 into dst; offset, dst and its size 4 KiB-aligned.
     virtual Ticket submit(std::uint64_t offset, std::span<std::byte> dst) = 0;
+    // Multi-shard overload (GgufSet): reads range from shard range.file into dst.
+    // Default forwards to submit(range.offset, dst) for legacy single-file fakes.
+    virtual Ticket submit(FileRange range, std::span<std::byte> dst) { return submit(range.offset, dst); }
     // Once per ticket: blocks until it settled. A read error throws.
     virtual PartRead wait(Ticket) = 0;
     // Drops the read if it has not started; wait() is still called for it.

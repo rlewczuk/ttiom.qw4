@@ -14,6 +14,9 @@
 #include <numeric>
 #include <utility>
 
+#include "cache/bfp8_coded.hpp"
+#include "cache/mxfp4_coded.hpp"
+
 namespace ttiom::cache::detail {
 
 namespace {
@@ -23,6 +26,21 @@ double ms_between(Clock::time_point a, Clock::time_point b) {
 }
 
 std::size_t round_up(std::size_t n, std::size_t to) { return (n + to - 1) / to * to; }
+
+// Strip-aligned part step for raw GGUF matrices: chooses a whole number of 32-row strips so both
+// input bytes (strips * in_strip) and output bytes (strips * out_strip) fit within `unit`,
+// preferring 4 KiB-aligned input spans when they fit.
+std::uint64_t gguf_strips_per_part(std::uint64_t unit, std::uint64_t in_strip, std::uint64_t out_strip) {
+    const std::uint64_t max_in = unit / in_strip;
+    const std::uint64_t max_out = unit / out_strip;
+    const std::uint64_t max_strips = std::max<std::uint64_t>(1, std::min(max_in, max_out));
+    const std::uint64_t aligned_in = std::lcm<std::uint64_t>(in_strip, io::AlignedBuffer::alignment);
+    const std::uint64_t aligned_strips = aligned_in / in_strip;
+    if (max_strips >= aligned_strips) {
+        return (max_strips / aligned_strips) * aligned_strips;
+    }
+    return max_strips;
+}
 
 }  // namespace
 
@@ -64,7 +82,7 @@ void WriteGate::stop() {
 }
 
 std::uint64_t Pipeline::part_unit(std::uint64_t part_bytes) {
-    const std::uint64_t unit = std::lcm<std::uint64_t>(CodedPack::page_bytes, io::AlignedBuffer::alignment);
+    const std::uint64_t unit = std::lcm<std::uint64_t>(kCodedPageBytes, io::AlignedBuffer::alignment);
     return std::max(unit, part_bytes / unit * unit);
 }
 
@@ -75,7 +93,8 @@ Pipeline::Pipeline(const ExpertCacheConfig& config, SlotWriter& writer, ExpertRe
     write_bytes_(config.write_bytes),
     verify_(config.verify_checksums),
     cpus_(config.cpus),
-    upload_(config.upload) {
+    upload_(config.upload),
+    convert_buf_(unit_) {
     for (int b = 0; b < staging_buffers; ++b) {
         buffers_.emplace_back(unit_);
         free_.push_back(b);
@@ -84,7 +103,7 @@ Pipeline::Pipeline(const ExpertCacheConfig& config, SlotWriter& writer, ExpertRe
 }
 
 std::uint64_t Pipeline::allocated_staging_bytes() const {
-    std::uint64_t total = 0;
+    std::uint64_t total = convert_buf_.size();
     for (const io::AlignedBuffer& b : buffers_) {
         total += b.size();
     }
@@ -299,45 +318,81 @@ void Pipeline::top_up(std::shared_ptr<Job>& current) {
 void Pipeline::queue_copy(const std::shared_ptr<Job>& job) {
     job->first_submit = Clock::now();
     for (int m = 0; m < 3; ++m) {
-        const std::uint64_t matrix_size = job->pack->matrices[m].bytes.size;
-        for (std::uint64_t offset = 0; offset < matrix_size; offset += unit_) {
-            const std::uint64_t size = std::min(unit_, matrix_size - offset);
-            parts_.push_back(Part{job, -1, m, offset, size, size, 0});
-            ++job->outstanding;
+        const MatrixSource& matrix = job->pack->matrices[m];
+        const std::uint64_t matrix_size = matrix.bytes.size;
+        if (job->mode == SourceMode::coded_pack) {
+            for (std::uint64_t offset = 0; offset < matrix_size; offset += unit_) {
+                const std::uint64_t size = std::min(unit_, matrix_size - offset);
+                parts_.push_back(Part{job, -1, m, offset, size, offset, size, size, 0});
+                ++job->outstanding;
+            }
+        } else {
+            const std::uint64_t strips_step =
+                gguf_strips_per_part(unit_, matrix.in_strip_bytes, matrix.out_strip_bytes);
+            const std::uint64_t in_step = strips_step * matrix.in_strip_bytes;
+            std::uint64_t out_offset = 0;
+            for (std::uint64_t in_offset = 0; in_offset < matrix_size; in_offset += in_step) {
+                const std::uint64_t in_size = std::min(in_step, matrix_size - in_offset);
+                const std::uint64_t out_size = (in_size / matrix.in_strip_bytes) * matrix.out_strip_bytes;
+                parts_.push_back(Part{job, -1, m, in_offset, in_size, out_offset, out_size, in_size, 0});
+                ++job->outstanding;
+                out_offset += out_size;
+            }
         }
     }
     job->matrix = 3;
-    job->offset = 0;
+    job->in_offset = 0;
+    job->out_offset = 0;
 }
 
 void Pipeline::submit_part(const std::shared_ptr<Job>& job) {
     const MatrixSource& matrix = job->pack->matrices[job->matrix];
-    const std::uint64_t size = std::min(unit_, matrix.bytes.size - job->offset);
-    const std::uint64_t read_size = round_up(size, io::AlignedBuffer::alignment);
+    std::uint64_t in_size = 0;
+    std::uint64_t out_size = 0;
+    std::uint64_t read_size = 0;
+    if (job->mode == SourceMode::coded_pack) {
+        in_size = std::min(unit_, matrix.bytes.size - job->in_offset);
+        out_size = in_size;
+        read_size = round_up(in_size, io::AlignedBuffer::alignment);
+    } else {
+        const std::uint64_t strips_step = gguf_strips_per_part(unit_, matrix.in_strip_bytes, matrix.out_strip_bytes);
+        const std::uint64_t in_step = strips_step * matrix.in_strip_bytes;
+        in_size = std::min(in_step, matrix.bytes.size - job->in_offset);
+        out_size = (in_size / matrix.in_strip_bytes) * matrix.out_strip_bytes;
+        read_size = in_size;
+    }
     const int buffer = free_.back();
     if (job->first_submit == Clock::time_point{}) {
         job->first_submit = Clock::now();
     }
     Ticket ticket = 0;
     try {
-        ticket = reader_.submit(matrix.bytes.offset + job->offset, buffers_[buffer].span().first(read_size));
+        if (job->mode != SourceMode::coded_pack) {
+            const FileRange range{matrix.bytes.file, matrix.bytes.offset + job->in_offset, read_size};
+            ticket = reader_.submit(range, buffers_[buffer].span().first(read_size));
+        } else {
+            ticket = reader_.submit(matrix.bytes.offset + job->in_offset, buffers_[buffer].span().first(read_size));
+        }
     } catch (const std::exception& e) {
         stop(*job, placement::Result::Status::failed, std::string("read error in ") + matrix.name + ": " + e.what());
         end_if_settled(*job);
         return;
     }
     free_.pop_back();
-    parts_.push_back(Part{job, buffer, job->matrix, job->offset, size, read_size, ticket});
+    parts_.push_back(
+        Part{job, buffer, job->matrix, job->in_offset, in_size, job->out_offset, out_size, read_size, ticket});
     ++job->outstanding;
-    job->offset += size;
-    if (job->offset == matrix.bytes.size) {
+    job->in_offset += in_size;
+    job->out_offset += out_size;
+    if (job->in_offset == matrix.bytes.size) {
         ++job->matrix;
-        job->offset = 0;
+        job->in_offset = 0;
+        job->out_offset = 0;
     }
 }
 
-// The front part: waits for its read, checks it, then writes it. A part boundary, before the wait (so a cancel
-// drops the job's unstarted parts at once) and after it.
+// The front part: waits for its read, checks it, converts if needed, then writes it. A part boundary,
+// before the wait (so a cancel drops the job's unstarted parts at once) and after it.
 void Pipeline::arrive(Part& part) {
     Job& job = *part.job;
     const MatrixSource& matrix = job.pack->matrices[part.matrix];
@@ -369,20 +424,46 @@ void Pipeline::arrive(Part& part) {
     }
     if (error.empty() && read.bytes < part.read_size) {
         error = "short read in " + matrix.name + ": " + std::to_string(read.bytes) + " of " +
-                std::to_string(part.read_size) + " bytes at offset " + std::to_string(part.offset);
+                std::to_string(part.read_size) + " bytes at offset " + std::to_string(part.in_offset);
     }
-    const std::span<const std::byte> bytes =
-        copy ? job.copy.subspan(matrix.bytes.offset - job.pack->region.offset + part.offset, part.size)
-             : std::span<const std::byte>(buffers_[part.buffer].span().first(part.size));
-    if (error.empty() && verify_) {
-        if (part.offset == 0) {
+    std::span<const std::byte> bytes =
+        copy ? job.copy.subspan(matrix.copy_offset + part.in_offset, part.in_size)
+             : std::span<const std::byte>(buffers_[part.buffer].span().first(part.in_size));
+    if (error.empty() && verify_ && job.mode == SourceMode::coded_pack) {
+        if (part.in_offset == 0) {
             job.hash.emplace();
         }
         // NOLINTNEXTLINE(bugprone-unchecked-optional-access): emplaced at the matrix's part 0, which comes first
         auto& hash = *job.hash;
         hash.update(bytes);
-        if (part.offset + part.size == matrix.bytes.size && hash.digest() != matrix.checksum) {
+        if (part.in_offset + part.in_size == matrix.bytes.size && hash.digest() != matrix.checksum) {
             error = "checksum mismatch in " + matrix.name;
+        }
+    }
+    if (error.empty() && job.mode == SourceMode::raw_gguf_mxfp4) {
+        const auto out = convert_buf_.span().first(part.out_size);
+        if (const auto err = mxfp4_strips_to_coded(bytes, out, matrix.cols)) {
+            const std::size_t row_base = static_cast<std::size_t>(part.in_offset / matrix.in_strip_bytes) * kStripRows;
+            error = "out-of-range MXFP4 scale " + std::to_string(err->scale) + " in " + matrix.name + " at row " +
+                    std::to_string(row_base + err->row) + " block " + std::to_string(err->block) +
+                    " (valid range 3..252)";
+        } else {
+            bytes = out;
+        }
+    } else if (error.empty() && job.mode == SourceMode::raw_gguf_bfp8) {
+        const auto out = convert_buf_.span().first(part.out_size);
+        if (const auto err = bfp8_strips_from_gguf(matrix.type, bytes, out, matrix.cols)) {
+            const std::size_t row_base = static_cast<std::size_t>(part.in_offset / matrix.in_strip_bytes) * kStripRows;
+            if (err->exp == 255) {
+                error = "non-finite value in " + matrix.name + " at row " + std::to_string(row_base + err->row) +
+                        " col " + std::to_string(err->face_col);
+            } else {
+                error = "out-of-range bfp8_b exponent " + std::to_string(err->exp) + " in " + matrix.name + " at row " +
+                        std::to_string(row_base + err->row) + " col " + std::to_string(err->face_col) +
+                        " (valid nonzero range 7..254)";
+            }
+        } else {
+            bytes = out;
         }
     }
     if (!error.empty()) {
@@ -453,7 +534,7 @@ void Pipeline::write_part(const Part& part, std::span<const std::byte> bytes) {
             }
             job.fenced = true;
         }
-        const std::size_t page = CodedPack::page_bytes;
+        const std::size_t page = kCodedPageBytes;
         const std::size_t call = std::max(page, write_bytes_ / page * page);
         for (std::size_t pos = 0; pos < bytes.size(); pos += call) {
             const auto chunk = bytes.subspan(pos, std::min(call, bytes.size() - pos));
@@ -470,7 +551,7 @@ void Pipeline::write_part(const Part& part, std::span<const std::byte> bytes) {
                         upload_(true);
                     }
                 }
-                writer_.write(job.layer, part.matrix, job.slot, part.offset + pos, chunk);
+                writer_.write(job.layer, part.matrix, job.slot, part.out_offset + pos, chunk);
                 job.upload_end = Clock::now();
             });
             if (!ran) {
