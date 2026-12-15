@@ -1,84 +1,105 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// RUNTIME on the host: the embedding gather on the synthetic Device Pack, the E0 region plan, Config validation
-// (dense::detail::check_config) and the hook defaults. Expected bytes come from record.json's offsets, never from
-// the PackTensor under test.
+// RUNTIME on the host: the embedding gather on an in-process synthetic GGUF, the E0 region plan, Config validation
+// (dense::detail::check_config) and the hook defaults.
 
 #include <doctest/doctest.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <span>
 #include <stdexcept>
-#include <string>
 #include <utility>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
 #include "dense/embedding.hpp"
 #include "dense/runtime.hpp"
-#include "loader_test.hpp"
-#include "ttiom/loader/device_pack.hpp"
-#include "ttiom/loader/io.hpp"
+#include "support/gguf_writer.hpp"
+#include "ttiom/loader/gguf.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 
-using ttiom::DevicePack;
+using ttiom::GgufSet;
 using ttiom::dense::Config;
 using ttiom::dense::e0_regions;
 using ttiom::dense::E0Region;
 using ttiom::dense::EmbeddingTable;
 using ttiom::dense::detail::check_config;
-using ttiom::test::loader::fixture;
-using ttiom::test::loader::record;
+using ttiom::gguf::Type;
+using ttiom::test::GgufWriter;
 
 namespace {
+
+namespace fs = std::filesystem;
 
 constexpr int kExperts = 256;
 constexpr int kTopK = 8;
 
-const DevicePack& synthetic_pack() {
-    static const DevicePack pack = DevicePack::open(fixture("model/device-pack.gguf"));
-    return pack;
+fs::path temp_dir() {
+    if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
+        return fs::path(d);
+    }
+    return fs::temp_directory_path();
 }
 
-const nlohmann::json& record_tensor(const std::string& name) {
-    for (const auto& t : record()["pack"]["tensors"]) {
-        if (t["name"] == name) {
-            return t;
-        }
-    }
-    throw std::runtime_error("no tensor " + name + " in record.json");
+struct ScopedFile {
+    fs::path path;
+    ~ScopedFile() { fs::remove(path); }
+};
+
+void add_min_qwen4_header(GgufWriter& w, std::uint32_t hidden = 256, std::uint32_t inter = 256) {
+    w.set_alignment(4096);
+    w.add_string("general.architecture", "qwen4exp");
+    w.add_u32("qwen4exp.block_count", 1);
+    w.add_u32("qwen4exp.expert_count", 1);
+    w.add_u32("qwen4exp.embedding_length", hidden);
+    w.add_u32("qwen4exp.expert_feed_forward_length", inter);
+    w.add_tensor("blk.0.ffn_gate_exps.weight", Type::MXFP4, {hidden, inter, 1});
+    w.add_tensor("blk.0.ffn_up_exps.weight", Type::MXFP4, {hidden, inter, 1});
+    w.add_tensor("blk.0.ffn_down_exps.weight", Type::MXFP4, {inter, hidden, 1});
 }
 
 }  // namespace
 
-TEST_CASE("EmbeddingTable::gather returns each token's row of the Pack") {
-    const DevicePack& pack = synthetic_pack();
-    const auto& rec = record_tensor("embed.weight");
-    const auto vocab = record()["pack"]["vocab"].get<int>();
-    const auto width = rec["shape"][2].get<std::size_t>();
-    const std::size_t row = width * 2;
-    REQUIRE(rec["size"].get<std::size_t>() == static_cast<std::size_t>(vocab) * row);
-
-    const EmbeddingTable table(pack, *pack.find("embed.weight"));
-    CHECK(table.vocab() == vocab);
-    CHECK(table.width() == static_cast<int>(width));
-
-    const std::vector<std::int32_t> tokens{0, 7, vocab - 1, 7, 513};
-    std::vector<std::byte> out(tokens.size() * row);
-    table.gather(tokens, out);
-    ttiom::io::AlignedBuffer buf;
-    for (std::size_t i = 0; i < tokens.size(); ++i) {
-        CAPTURE(i);
-        const ttiom::FileRange range{
-            .file = 0, .offset = rec["offset"].get<std::uint64_t>() + (tokens[i] * row), .size = row};
-        const auto expected = pack.read(range, buf);
-        CHECK(std::memcmp(out.data() + (i * row), expected.data(), row) == 0);
+TEST_CASE("EmbeddingTable::gather returns each token's row of the GGUF") {
+    constexpr std::uint32_t kWidth = 32;
+    constexpr std::uint32_t kVocab = 64;
+    constexpr std::size_t kRow = std::size_t{kWidth} * 2;
+    std::vector<std::byte> payload(std::size_t{kVocab} * kRow);
+    for (std::size_t i = 0; i < std::size_t{kVocab} * kWidth; ++i) {
+        // Distinct finite positive normal BF16 values (never -0.0 or NaN/Inf).
+        const std::uint16_t h = static_cast<std::uint16_t>(0x3C00U + ((i * 7U) % 0x0700U));
+        std::memcpy(payload.data() + (i * 2), &h, 2);
     }
 
-    CHECK_THROWS_AS(table.gather(std::vector<std::int32_t>{vocab}, std::span(out).first(row)), std::out_of_range);
-    CHECK_THROWS_AS(table.gather(std::vector<std::int32_t>{-1}, std::span(out).first(row)), std::out_of_range);
-    CHECK_THROWS_AS(table.gather(tokens, std::span(out).first(row)), std::out_of_range);
+    const ScopedFile file{temp_dir() / "test_dense_runtime_host_emb.gguf"};
+    {
+        GgufWriter w;
+        add_min_qwen4_header(w);
+        w.add_tensor("token_embd.weight", Type::BF16, {kWidth, kVocab}, payload);
+        w.write(file.path);
+    }
+
+    const GgufSet set(file.path);
+    const EmbeddingTable table = EmbeddingTable::load(set);
+    CHECK(table.vocab() == static_cast<int>(kVocab));
+    CHECK(table.width() == static_cast<int>(kWidth));
+
+    const int vocab = static_cast<int>(kVocab);
+    const std::vector<std::int32_t> tokens{0, 7, vocab - 1, 7, 33};
+    std::vector<std::byte> out(tokens.size() * kRow);
+    table.gather(tokens, out);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        CAPTURE(i);
+        const std::byte* expected = payload.data() + (static_cast<std::size_t>(tokens[i]) * kRow);
+        CHECK(std::memcmp(out.data() + (i * kRow), expected, kRow) == 0);
+    }
+
+    CHECK_THROWS_AS(table.gather(std::vector<std::int32_t>{vocab}, std::span(out).first(kRow)), std::out_of_range);
+    CHECK_THROWS_AS(table.gather(std::vector<std::int32_t>{-1}, std::span(out).first(kRow)), std::out_of_range);
+    CHECK_THROWS_AS(table.gather(tokens, std::span(out).first(kRow)), std::out_of_range);
 }
 
 TEST_CASE("The E0 region plan zeroes the rows that turned into padding") {

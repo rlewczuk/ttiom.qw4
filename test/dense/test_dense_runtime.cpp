@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// RUNTIME on the device, on the Qwen4 Model Directory, with local identity stages: the uploads, the memory report,
+// RUNTIME on the device, on the Qwen4 GGUF, with local identity stages: the uploads, the memory report,
 // the hook contract, padding, rejected steps and reset, the point sink and no allocation inside a step.
-// Expected values come from the Pack (bytes, checksums, sizes) and the Runtime's call order, never from the code
+// Expected values come from qwen4_gguf_plan (pages, sizes) and the Runtime's call order, never from the code
 // under test. The cases share one LayerStack (context 4,096, chunk 2,048, the weights of layers 0, 1 and 3 and top);
 // the last case replaces it with a 131,072 one.
 
@@ -25,7 +25,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -51,32 +50,30 @@
 #include "dense/runtime.hpp"
 #include "dense/tensor_helpers.hpp"
 #include "dense/testing.hpp"
+#include "dense/tilize.hpp"
 #include "dense/weights.hpp"
 #include "device_fixture.hpp"
 #include "model/dense/args.hpp"
 #include "model/dense/buffers.hpp"
 #include "model/dense/dram_sharded_table.hpp"
+#include "model/dense/gguf_weights.hpp"
 #include "model/dense/precision.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/recipe.hpp"
 #include "model/dense/session_state.hpp"
 #include "model/dense/stage.hpp"
-#include "model/dense/upload_rule.hpp"
-#include "model/model.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/layer_stack.hpp"
-#include "ttiom/loader/device_pack.hpp"
-#include "ttiom/loader/io.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/perf/breakdown.hpp"
-#include "ttiom/loader/model_dir.hpp"
 
-using ttiom::DevicePack;
-using ttiom::ModelDir;
-using ttiom::PackTensor;
+using ttiom::GgufSet;
 using ttiom::dense::Config;
 using ttiom::dense::Context;
 using ttiom::dense::EngramHook;
+using ttiom::dense::GgufTensorSpec;
+using ttiom::dense::GgufUploadPlan;
 using ttiom::dense::LayerStack;
 using ttiom::dense::Logits;
 using ttiom::dense::Mode;
@@ -101,31 +98,36 @@ constexpr int kVocab = 248'320;
 const std::vector<int> kWeightLayers{0, 1, 3};  // GDN, Engram+GDN, QSA
 const std::set<int> kEngramLayers{1};           // ple_layer_ids = [2] → layer 1
 
-// $TTIOM_QWEN4_MODEL_DIR, opened once, or exit 77 (ctest's skip) while it holds no manifest.json.
-const ModelDir& model_dir() {
-    static const ModelDir dir = [] {
-        const auto path = ttiom::test::require_path("TTIOM_QWEN4_MODEL_DIR");
-        if (!std::filesystem::exists(path / "manifest.json")) {
-            std::cerr << "skipped: no " << (path / "manifest.json").string() << "\n";
+// $TTIOM_MODEL, opened once, or exit 77 (ctest's skip) while it is not a regular file.
+const GgufSet& model() {
+    static const GgufSet set = [] {
+        const auto path = ttiom::test::require_path("TTIOM_MODEL");
+        if (!std::filesystem::is_regular_file(path)) {
+            std::cerr << "skipped: not a regular file " << path.string() << "\n";
             std::exit(77);
         }
-        return ModelDir::open(path, ttiom::models::qwen4::files());
+        return GgufSet(path);
     }();
-    return dir;
+    return set;
 }
 
-const DevicePack& pack() { return model_dir().device_pack(); }
-
-const PackTensor& pack_tensor(const std::string& name) {
-    const PackTensor* t = pack().find(name);
-    REQUIRE_MESSAGE(t != nullptr, name);
-    return *t;
+const GgufUploadPlan& qwen4_plan() {
+    static const GgufUploadPlan plan =
+        qwen4::qwen4_gguf_plan(model(), qwen4::Qwen4Args::from_gguf(model()), /*engram=*/true);
+    return plan;
 }
 
-auto qwen4_table() {
-    const PackTensor* head = pack().find("lm_head.weight");
-    return qwen4::dram_sharded_table(head != nullptr ? ttiom::to_data_type(head->format) : ttnn::DataType::BFLOAT8_B);
+const GgufTensorSpec& plan_spec(std::string_view name) {
+    for (const GgufTensorSpec& spec : qwen4_plan().tensors) {
+        if (spec.internal_name == name) {
+            return spec;
+        }
+    }
+    FAIL_CHECK("missing spec in qwen4_gguf_plan: " << name);
+    throw std::out_of_range(std::string(name));
 }
+
+auto qwen4_table() { return qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16); }
 
 // Local stub StatePart: records resets without allocating device KV buffers.
 class RecordingStatePart : public qwen4::StatePart {
@@ -257,7 +259,7 @@ private:
 
 std::unique_ptr<LayerStack> open_identity(
     ttnn::MeshDevice& dev,
-    const ModelDir& dir,
+    const GgufSet& set,
     const Config& config,
     MoeHook& moe,
     EngramHook* engram,
@@ -282,8 +284,8 @@ std::unique_ptr<LayerStack> open_identity(
         slots.final_mix = std::make_unique<NoopStage>();
         slots.head = std::make_unique<IdentityHead>(env.R);
     };
-    auto recipe = std::make_unique<qwen4::Recipe>(dir, config, qwen4::Precision{}, std::move(opts));
-    return ttiom::dense::detail::open(dev, dir, config, std::move(recipe), moe, engram, nullptr);
+    auto recipe = std::make_unique<qwen4::Recipe>(set, config, qwen4::Precision{}, std::move(opts));
+    return ttiom::dense::detail::open(dev, set, config, std::move(recipe), moe, engram, nullptr);
 }
 
 qwen4::Recipe& identity_recipe(LayerStack& stack) { return ttiom::dense::detail::recipe(stack); }
@@ -297,20 +299,25 @@ std::vector<std::byte> raw(const ttnn::Tensor& t) {
     return bytes;
 }
 
-// The logical shape a stored {B, R, C} uploads as: [R, C], or [B, R, C] when B > 1 (spec § Open).
-ttnn::Shape stored_shape(const PackTensor& t) {
-    return t.shape[0] == 1 ? ttnn::Shape({t.shape[1], t.shape[2]}) : ttnn::Shape({t.shape[0], t.shape[1], t.shape[2]});
+std::uint32_t div_up(std::uint32_t a, std::uint32_t b) { return (a + b - 1U) / b; }
+
+std::size_t tile_bytes(ttnn::DataType dtype) {
+    return dtype == ttnn::DataType::FLOAT32 ? ttiom::dense::kFp32TileBytes : ttiom::dense::kBf16TileBytes;
 }
 
-void check_upload(const PackTensor& t, const ttnn::Tensor& d, bool pages = true) {
-    CAPTURE(t.name);
-    CHECK(d.dtype() == ttiom::to_data_type(t.format));
+void check_upload(const GgufTensorSpec& spec, const ttnn::Tensor& d, bool pages = true) {
+    CAPTURE(spec.internal_name);
+    CHECK(d.dtype() == spec.dtype);
     CHECK(d.layout() == ttnn::Layout::TILE);
-    CHECK(d.logical_shape() == stored_shape(t));
+    CHECK(d.logical_shape() == ttnn::Shape({spec.rows, spec.cols}));
     CHECK(d.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM);
     CHECK(d.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED);
     if (pages) {
-        CHECK(pack().verify(t, raw(d)));
+        std::vector<std::byte> expected;
+        spec.produce_pages(model(), 0U, spec.cols, expected);
+        const auto got = raw(d);
+        REQUIRE(got.size() == expected.size());
+        CHECK(std::memcmp(got.data(), expected.data(), expected.size()) == 0);
     }
 }
 
@@ -318,54 +325,55 @@ std::string_view table_name(std::string_view name) {
     return name.starts_with("layers.") ? name.substr(name.find('.', 7) + 1) : name;
 }
 
-std::optional<ttiom::dense::ds::Plan> ds_plan(const PackTensor& t) {
+std::optional<ttiom::dense::ds::Plan> ds_plan(const GgufTensorSpec& spec) {
     const auto table = qwen4_table();
-    const ttiom::dense::ds::Entry* e = ttiom::dense::ds::entry(table, table_name(t.name));
-    if (e == nullptr || e->readers == 0) {
+    const ttiom::dense::ds::Entry* e = ttiom::dense::ds::entry(table, table_name(spec.internal_name));
+    if (e == nullptr || e->readers == 0U) {
         return std::nullopt;
     }
-    return ttiom::dense::ds::plan(
-        *e, t.shape[1], t.shape[2], ttiom::dense::ds::device_facts(device()), ttiom::to_data_type(t.format));
+    return ttiom::dense::ds::plan(*e, spec.rows, spec.cols, ttiom::dense::ds::device_facts(device()), spec.dtype);
 }
 
-std::size_t padding_bytes(const PackTensor& t) {
-    const auto p = ds_plan(t);
-    return p ? t.bytes.size / p->n_tiles * (std::size_t{p->chunk_tiles} * p->chunks - p->n_tiles) : 0;
+std::size_t spec_bytes(const GgufTensorSpec& spec) {
+    const std::size_t tb = tile_bytes(spec.dtype);
+    if (const auto p = ds_plan(spec)) {
+        return std::size_t{p->chunks} * p->k_tiles * p->chunk_tiles * tb;
+    }
+    return std::size_t{div_up(spec.rows, 32U)} * div_up(spec.cols, 32U) * tb;
 }
 
-void check_weight(const PackTensor& t, std::span<const ttnn::Tensor> chunks, bool pages = true) {
-    CAPTURE(t.name);
-    const auto table = qwen4_table();
-    const ttiom::dense::ds::Entry* e = ttiom::dense::ds::entry(table, table_name(t.name));
-    if (e == nullptr) {
-        REQUIRE(chunks.size() == 1);
-        check_upload(t, chunks.front(), pages);
+void check_weight(const GgufTensorSpec& spec, std::span<const ttnn::Tensor> chunks, bool pages = true) {
+    CAPTURE(spec.internal_name);
+    const auto plan = ds_plan(spec);
+    if (!plan) {
+        REQUIRE(chunks.size() == 1U);
+        check_upload(spec, chunks.front(), pages);
         return;
     }
-    const auto plan = ds_plan(t);
-    REQUIRE(plan.has_value());
-    const ttiom::dense::ds::Plan p = *plan;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+    const ttiom::dense::ds::Plan p = *plan;
     REQUIRE(chunks.size() == p.chunks);
-    const std::size_t page = t.bytes.size / (std::size_t{p.k_tiles} * p.n_tiles);
-    std::vector<std::byte> payload(t.bytes.size);
+    const std::size_t page = tile_bytes(spec.dtype);
+    const std::uint32_t chunk_cols = p.chunk_tiles * 32U;
+    std::vector<std::byte> expected;
     for (std::uint32_t c = 0; c < p.chunks; ++c) {
         CAPTURE(c);
         const ttnn::Tensor& d = chunks[c];
-        CHECK(d.dtype() == ttiom::to_data_type(t.format));
-        CHECK(d.logical_shape() == ttnn::Shape({t.shape[1], p.chunk_tiles * 32}));
+        CHECK(d.dtype() == spec.dtype);
+        CHECK(d.logical_shape() == ttnn::Shape({spec.rows, chunk_cols}));
         CHECK(d.memory_config() == ttiom::dense::ds::weight_memory_config(p, device()));
         if (!pages) {
             continue;
         }
         const auto got = raw(d);
         REQUIRE(got.size() == std::size_t{p.k_tiles} * p.chunk_tiles * page);
+        spec.produce_pages(model(), c * chunk_cols, chunk_cols, expected);
+        REQUIRE(expected.size() == got.size());
+        CHECK(std::memcmp(got.data(), expected.data(), expected.size()) == 0);
         const std::uint32_t first = c * p.chunk_tiles;
-        const std::uint32_t copied = first >= p.n_tiles ? 0 : std::min(p.chunk_tiles, p.n_tiles - first);
+        const std::uint32_t copied = first >= p.n_tiles ? 0U : std::min(p.chunk_tiles, p.n_tiles - first);
         bool padding_zero = true;
         for (std::uint32_t r = 0; r < p.k_tiles; ++r) {
             const std::byte* row = got.data() + (std::size_t{r} * p.chunk_tiles * page);
-            std::memcpy(
-                payload.data() + ((std::size_t{r} * p.n_tiles + first) * page), row, std::size_t{copied} * page);
             padding_zero = padding_zero && std::all_of(
                                                row + (std::size_t{copied} * page),
                                                row + (std::size_t{p.chunk_tiles} * page),
@@ -373,38 +381,19 @@ void check_weight(const PackTensor& t, std::span<const ttnn::Tensor> chunks, boo
         }
         CHECK(padding_zero);
     }
-    if (pages) {
-        CHECK(pack().verify(t, payload));
-    }
 }
 
-// The Pack tensors open uploads under qwen4::upload_rule(engram) for `layers` (empty: every layer).
-bool uploaded(const std::string& name, const std::vector<int>& layers, bool engram = true) {
-    const auto layer = qwen4::upload_rule(engram).layer(name);
-    if (!layer) {
-        return false;
-    }
-    if (*layer < 0 || layers.empty()) {
+bool spec_uploaded(const GgufTensorSpec& spec, const std::vector<int>& layers) {
+    if (spec.layer < 0 || layers.empty()) {
         return true;
     }
-    return std::find(layers.begin(), layers.end(), *layer) != layers.end();
+    return std::find(layers.begin(), layers.end(), spec.layer) != layers.end();
 }
 
 std::vector<std::byte> embedding_rows(std::span<const std::int32_t> tokens) {
-    static std::unordered_map<std::int32_t, std::vector<std::byte>> read_rows;
-    const PackTensor& embed = model_dir().embedding();
-    const std::size_t row = std::size_t{kDim} * 2;
-    std::vector<std::byte> out(tokens.size() * row);
-    ttiom::io::AlignedBuffer buf;
-    for (std::size_t i = 0; i < tokens.size(); ++i) {
-        auto [it, missed] = read_rows.try_emplace(tokens[i]);
-        if (missed) {
-            const auto bytes = pack().read(
-                {.file = embed.bytes.file, .offset = embed.bytes.offset + (tokens[i] * row), .size = row}, buf);
-            it->second.assign(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(row));
-        }
-        std::memcpy(out.data() + (i * row), it->second.data(), row);
-    }
+    static const ttiom::dense::EmbeddingTable table(model());
+    std::vector<std::byte> out(tokens.size() * table.row_bytes());
+    table.gather(tokens, out);
     return out;
 }
 
@@ -591,15 +580,14 @@ std::unique_ptr<Shared> shared_state;
 
 Shared& shared() {
     if (!shared_state) {
-        const DevicePack& p = pack();  // opens the Model Directory (or skips) before the device
-        (void)p;
+        (void)model();  // opens the GGUF (or skips) before the device
         auto s = std::make_unique<Shared>();
         std::ostringstream log;
         std::streambuf* old = std::clog.rdbuf(log.rdbuf());
         try {
             s->stack = open_identity(
                 device(),
-                model_dir(),
+                model(),
                 Config{.context_length = 4'096, .chunk_tokens = 2'048},
                 s->moe,
                 &s->engram,
@@ -646,13 +634,22 @@ void check_embed_rows(Shared& s, int R, std::span<const std::int32_t> first, int
 
 }  // namespace
 
-TEST_CASE("upload_pack_tensor writes the payload's pages unchanged: bfp8_b 2-D, bf16 2-D, fp32 row") {
-    for (const char* name :
-         {"layers.0.linear_attn.in_proj_z.weight",
-          "layers.0.linear_attn.out_proj.weight",
-          "layers.0.linear_attn.A_log"}) {
-        const PackTensor& t = pack_tensor(name);
-        check_upload(t, ttiom::dense::upload_pack_tensor(device(), pack(), t));
+TEST_CASE("dense::Weights(GgufSet) uploads representative qwen4_gguf_plan tensors unchanged") {
+    GgufUploadPlan subset;
+    const std::vector<std::string_view> names{
+        "layers.0.linear_attn.in_proj_z.weight",
+        "layers.0.linear_attn.out_proj.weight",
+        "layers.0.linear_attn.A_log",
+    };
+    for (const std::string_view name : names) {
+        subset.tensors.push_back(plan_spec(name));
+    }
+    const ttiom::dense::Weights weights(
+        device(), model(), qwen4_table(), subset, std::optional<std::vector<int>>{{0}}, /*top=*/false);
+    CHECK(weights.size() == names.size());
+    for (const std::string_view name : names) {
+        const GgufTensorSpec& spec = plan_spec(name);
+        check_weight(spec, std::span(&weights.at(0, table_name(name)), 1));
     }
 }
 
@@ -661,7 +658,7 @@ TEST_CASE("open refuses a Config DENSE does not run") {
     RecordingMoeHook moe(recorder);
     for (const Config& c : {Config{.context_length = 4'096, .chunk_tokens = 48}, Config{.context_length = 0}}) {
         CHECK_THROWS_AS(
-            open_identity(device(), model_dir(), c, moe, nullptr, std::vector<int>{}, false), std::invalid_argument);
+            open_identity(device(), model(), c, moe, nullptr, std::vector<int>{}, false), std::invalid_argument);
     }
 }
 
@@ -673,43 +670,40 @@ void check_open_uploads(bool every_page) {
     const auto table = qwen4_table();
     std::set<std::string> read_back;
     const auto pages = [&](const std::string& kind) { return read_back.insert(kind).second || every_page; };
-    const auto kind = [&](const PackTensor& t) -> std::string {
-        const ttiom::dense::ds::Entry* e = ttiom::dense::ds::entry(table, table_name(t.name));
-        return e == nullptr ? "plain" : "chunked";
+    const auto kind = [&](const GgufTensorSpec& spec) -> std::string {
+        const ttiom::dense::ds::Entry* e = ttiom::dense::ds::entry(table, table_name(spec.internal_name));
+        return (e == nullptr || e->readers == 0U) ? "plain" : "chunked";
     };
     std::size_t expected = 0;
-    for (const PackTensor& t : pack().tensors()) {
-        if (!uploaded(t.name, kWeightLayers)) {
+    for (const GgufTensorSpec& spec : qwen4_plan().tensors) {
+        if (!spec_uploaded(spec, kWeightLayers)) {
             continue;
         }
         ++expected;
-        const bool top = !t.name.starts_with("layers.");
-        if (top) {
-            if (t.name == "lm_head.weight") {
-                check_weight(t, weights.top_chunks(t.name), every_page);
-                CHECK_THROWS_AS(weights.top(t.name), std::out_of_range);
+        if (spec.layer < 0) {
+            if (spec.internal_name == "lm_head.weight") {
+                check_weight(spec, weights.top_chunks(spec.internal_name), every_page);
+                CHECK_THROWS_AS(weights.top(spec.internal_name), std::out_of_range);
             } else {
-                check_weight(t, std::span(&weights.top(t.name), 1), pages("top"));
+                check_weight(spec, std::span(&weights.top(spec.internal_name), 1), pages("top"));
             }
             continue;
         }
-        const auto dot = t.name.find('.', 7);
-        const int layer = std::stoi(t.name.substr(7, dot - 7));
-        const std::string name = t.name.substr(dot + 1);
-        check_weight(t, std::span(&weights.at(layer, name), 1), pages(kind(t)));
+        check_weight(spec, std::span(&weights.at(spec.layer, table_name(spec.internal_name)), 1), pages(kind(spec)));
     }
     CHECK(weights.size() == expected);
     CHECK(read_back == std::set<std::string>{"chunked", "plain", "top"});
     CHECK_THROWS_AS(weights.at(2, "linear_attn.in_proj_z.weight"), std::out_of_range);
 
-    // Context::upload and Context::upload_sharded, saved by the Engram hook, after open, on unloaded layer 2 tensors.
+    // Context::gguf and direct dense::upload_sharded(GgufSet) on unloaded layer 2 tensors.
     REQUIRE(s.engram.context != nullptr);
-    const PackTensor& plain = pack_tensor("layers.2.mlp.gate.weight");
-    check_upload(plain, s.engram.context->upload(plain.name));
-    CHECK_THROWS_AS(s.engram.context->upload("layers.2.no_such_tensor"), std::out_of_range);
-    const PackTensor& sharded = pack_tensor("layers.2.linear_attn.in_proj_z.weight");
-    check_weight(sharded, s.engram.context->upload_sharded(table, sharded.name));
-    CHECK_THROWS_AS(s.engram.context->upload_sharded(table, plain.name), std::invalid_argument);
+    CHECK(s.engram.context->gguf == &model());
+    const GgufTensorSpec& plain = plan_spec("layers.2.mlp.gate.weight");
+    const GgufTensorSpec& sharded = plan_spec("layers.2.linear_attn.in_proj_z.weight");
+    CHECK_THROWS_AS(s.engram.context->upload(plain.internal_name), std::logic_error);
+    CHECK_THROWS_AS(s.engram.context->upload_sharded(table, sharded.internal_name), std::logic_error);
+    check_weight(sharded, ttiom::dense::upload_sharded(device(), model(), table, sharded));
+    CHECK_THROWS_AS(ttiom::dense::upload_sharded(device(), model(), table, plain), std::invalid_argument);
 }
 
 }  // namespace
@@ -830,8 +824,8 @@ TEST_CASE("The memory report at open: every class, weights, the hook lines") {
         CHECK(s.open_log.find(std::string("dense memory: ") + line + " ") != std::string::npos);
     }
     std::size_t chosen = 0;
-    for (const PackTensor& t : pack().tensors()) {
-        chosen += uploaded(t.name, kWeightLayers) ? t.bytes.size + padding_bytes(t) : 0;  // ds pads N
+    for (const GgufTensorSpec& spec : qwen4_plan().tensors) {
+        chosen += spec_uploaded(spec, kWeightLayers) ? spec_bytes(spec) : 0U;
     }
     CHECK(std::abs(static_cast<double>(report.weights) - static_cast<double>(chosen)) <= chosen * 0.001);
     REQUIRE(report.hooks.size() == 2);
@@ -1103,7 +1097,7 @@ TEST_CASE("Open at 131,072 with no weights and no Engram hook: activation bounds
     try {
         stack = open_identity(
             device(),
-            model_dir(),
+            model(),
             Config{.context_length = 131'072, .chunk_tokens = 2'048},
             moe,
             nullptr,
