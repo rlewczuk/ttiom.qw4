@@ -36,6 +36,20 @@ inline constexpr int kTopLayer = -1;
 struct StageEnv;
 struct Slots;
 
+// qwen4.drafter.hnorm: flat (one RMS over 4*hidden) or per_stream (one RMS per 2048-wide stream).
+enum class DrafterHnorm : std::uint8_t { flat, per_stream };
+
+inline DrafterHnorm parse_drafter_hnorm(std::string_view value) {
+    if (value == "flat") {
+        return DrafterHnorm::flat;
+    }
+    if (value == "per_stream") {
+        return DrafterHnorm::per_stream;
+    }
+    throw std::invalid_argument(
+        "qwen4.drafter.hnorm: unknown value \"" + std::string(value) + "\" (must be flat or per_stream)");
+}
+
 // Which dense weights a Recipe loads (tests load fewer), plus test hooks for synthetic state/slots.
 struct RecipeOptions {
     std::optional<std::vector<int>> layers{};  // only these layers' weights; default all
@@ -46,6 +60,7 @@ struct RecipeOptions {
     // The Drafter's source set (--model's own or the --drafter file), whose drafter_layer() is the Backbone's layer
     // count; null: no Drafter. Its dense weights load after the Backbone's (Recipe::drafter_weights).
     const GgufSet* drafter = nullptr;
+    DrafterHnorm drafter_hnorm = DrafterHnorm::flat;
 };
 
 // run only enqueues (no host I/O, no allocation); tables, in the host phase, fills the stage's own step tables for

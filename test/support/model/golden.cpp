@@ -149,6 +149,16 @@ Golden Golden::open(std::string_view set, const std::filesystem::path& root) {
                 }
             }
         }
+        if (manifest.contains("base")) {
+            g.is_mtp_ = true;
+            g.base_ = manifest.at("base").get<std::string>();
+            g.hnorm_ = manifest.at("hnorm").get<std::string>();
+            g.anchors_ = manifest.at("anchors").get<std::vector<std::int64_t>>();
+            const auto djson = detail::read_json(g.dir_ / "drafts.json");
+            g.drafts_.anchors = djson.at("anchors").get<std::vector<std::int64_t>>();
+            g.drafts_.drafts = djson.at("drafts").get<std::vector<std::vector<std::int32_t>>>();
+            g.drafts_.margins = djson.at("margins").get<std::vector<std::vector<double>>>();
+        }
     } catch (const std::exception& e) {
         throw std::runtime_error("golden set " + g.set_ + ": " + e.what());
     }
@@ -162,6 +172,91 @@ std::vector<std::string> Golden::points(int layer, bool decode) const {
     }
     const auto it = phase->second.find(layer_key(layer));
     return it == phase->second.end() ? std::vector<std::string>{} : it->second;
+}
+
+const MtpDrafts& Golden::drafts() const {
+    if (!is_mtp_) {
+        throw std::runtime_error("golden set " + set_ + ": not an MTP set (no drafts.json)");
+    }
+    return drafts_;
+}
+
+std::vector<std::string> Golden::chain_points(int chain_step, int layer) const {
+    const auto phase = select_.find("chain/" + std::to_string(chain_step));
+    if (phase == select_.end()) {
+        return {};
+    }
+    const auto it = phase->second.find(layer_key(layer));
+    return it == phase->second.end() ? std::vector<std::string>{} : it->second;
+}
+
+std::filesystem::path Golden::chain_path(int chain_step, int layer) const {
+    return dir_ / "chain" / std::to_string(chain_step) / layer_file(layer);
+}
+
+const RefDump* Golden::chain_file(int chain_step, int layer) const {
+    const auto key = std::pair{chain_step, layer};
+    if (const auto it = chain_files_.find(key); it != chain_files_.end()) {
+        return &it->second;
+    }
+    const auto p = chain_path(chain_step, layer);
+    if (!std::filesystem::is_regular_file(p)) {
+        return nullptr;
+    }
+    return &chain_files_.emplace(key, RefDump::open(p)).first->second;
+}
+
+bool Golden::holds_chain(int chain_step, int layer, std::string_view point) const {
+    const RefDump* f = chain_file(chain_step, layer);
+    return f != nullptr && has(*f, std::string(point));
+}
+
+HostTensor<float> Golden::chain_rows(int chain_step, int layer, std::string_view point) const {
+    const std::string phase = "chain/" + std::to_string(chain_step);
+    const RefDump* f = chain_file(chain_step, layer);
+    const std::string name(point);
+    if (f == nullptr || !has(*f, name)) {
+        throw std::runtime_error(
+            where(phase, layer, point) + ": not held (" + chain_path(chain_step, layer).string() + ")");
+    }
+    HostTensor<float> out{f->shape(name), {}};
+    append_float(*f, name, 0, rows_of(out.shape), out.data);
+    return out;
+}
+
+HostTensor<std::int64_t> Golden::chain_index_rows(int chain_step, int layer, std::string_view point) const {
+    const std::string phase = "chain/" + std::to_string(chain_step);
+    const RefDump* f = chain_file(chain_step, layer);
+    const std::string name(point);
+    if (f == nullptr || !has(*f, name)) {
+        throw std::runtime_error(
+            where(phase, layer, point) + ": not held (" + chain_path(chain_step, layer).string() + ")");
+    }
+    HostTensor<std::int64_t> out{f->shape(name), {}};
+    append_index(*f, name, 0, rows_of(out.shape), out.data);
+    return out;
+}
+
+HostTensor<float> Golden::chain_router_probs(int chain_step, int layer) const {
+    HostTensor<float> logits = chain_rows(chain_step, layer, "router.logits");
+    std::vector<double> e(static_cast<std::size_t>(logits.row_size()));
+    for (std::int64_t r = 0; r < logits.rows(); ++r) {
+        const auto row = logits.row(r);
+        double top = -INFINITY;
+        for (float x : row) {
+            top = std::max(top, static_cast<double>(x));
+        }
+        double sum = 0;
+        for (std::size_t i = 0; i < row.size(); ++i) {
+            e[i] = std::exp(static_cast<double>(row[i]) - top);
+            sum += e[i];
+        }
+        float* out = logits.data.data() + (r * logits.row_size());
+        for (std::size_t i = 0; i < row.size(); ++i) {
+            out[i] = static_cast<float>(e[i] / sum);
+        }
+    }
+    return logits;
 }
 
 std::string Golden::where(const std::string& phase, int layer, std::string_view point) const {

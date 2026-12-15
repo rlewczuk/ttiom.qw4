@@ -135,4 +135,24 @@ TEST_SUITE("golden") {
             checks::check_sparse_topk(golden("l1"), layer, 2051, kBudget, kBlock);
         }
     }
+
+    TEST_CASE("MTP golden sets mtp-s1, mtp-s1-ps, mtp-l1 have finite bounds across all four phases") {
+        for (const char* set_name : {"mtp-s1", "mtp-s1-ps", "mtp-l1"}) {
+            CAPTURE(set_name);
+            const Golden g = Golden::open(set_name);
+            const CeilingReport r = CeilingReport::open(set_name);
+            CHECK(g.is_mtp());
+            CHECK_FALSE(g.drafts().anchors.empty());
+            for (const Phase ph : {Phase::Prefill, Phase::Decode, Phase::Chain2, Phase::Chain3}) {
+                CAPTURE(name(ph));
+                const auto b_out = point_bound(r, ph, kDrafterLayer, "out");
+                REQUIRE(b_out.has_value());
+                CHECK(std::isfinite(*b_out));
+                CHECK(std::isfinite(untied_bound(r, ph, kDrafterLayer, "router.picks")));
+                CHECK(std::isfinite(untied_bound(r, ph, kDrafterLayer, "indexer.topk")));
+                CHECK(std::isfinite(chained_bound(r, ph, Mode::PerLayer).mean_kl));
+                CHECK(std::isfinite(chained_bound(r, ph, Mode::Free).mean_kl));
+            }
+        }
+    }
 }

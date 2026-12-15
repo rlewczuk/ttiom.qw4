@@ -272,10 +272,11 @@ A device bound is set by the ceiling report's number for the same set, mode, pha
 
 | Check | Bound |
 |---|---|
-| `per-layer` (golden `in`, picks and `indexer.topk` fed): `mid`, `out` rel L2 | ≤ max(8.8e-2, 4c) (`point_bound`) |
+| `per-layer` (golden `in` / `mtp.h`, picks and `indexer.topk` fed): `mtp.h`, `in`, `mid`, `out` rel L2 | ≤ max(8.8e-2, 4c) (`point_bound`) |
 | `per-layer`: every other float point | ≤ max(5e-2, 4c) |
 | `routed.out`, `ffn.y` | reported only (MXFP4 is not in the ceiling; QWEN-STACK/MOE bounds them against `ttiom_devexp_testkit`) |
-| own `router.picks`, `indexer.topk` before feeding | untied rows ≤ max(1 %, 2 × c's untied fraction) (`untied_bound`; 0 rows: 1 %) |
+| own `router.picks`, `indexer.topk` before feeding | untied rows ≤ max(1 %, 2 × c's untied fraction) (`untied_bound`; 0 rows: 1 %; stage-level on golden `ffn.x` / `attn.x`, whole-layer own `router.picks` reported only per LAYERS rounds 1–3) |
+| Drafter `per-layer` logits per phase (`prefill`, `decode`, `chain/2`, `chain/3`) | `chained_bound` on the MTP report's `per-layer` entry (`mean_kl ≤ max(0.05, 2c)`, confident top-1 disagreement `≤ max(15 %, 2(1 − c))`) |
 | chained (`free`), per set and phase (decode: every step's positions) | mean KL over all positions ≤ max(0.05, 2 × c's mean KL); top-1 disagreement on the confident positions (report `margin` > 1 nat, `ChainedBound::top1_positions`) ≤ max(15 %, 2 × (1 − c's `confident_top1`)), the 15 % floor alone where the report has no confident position (`chained_bound`; user decision of 2026-12-06) |
 | chained (`free`) with real MXFP4 Routed Experts (`qwen4_layers_full`) | mean KL ≤ max(0.05, 2 × max(c, h)), h the same Coded Pack's host reference: the ceiling's free mode on the pack's decoded checkpoint with the device's dense, KV and Engram mix (`test/model/free_mxfp4_ref.py`; `free_kl_bound`; h with the pack identity and the c it was measured beside in `test/model/support/layer_drivers.cpp`, and another pack or c is a miss; 007-QWEN4-35B/QWEN-STACK/FREE-KL-GAP); top-1 as above, on c |
 
@@ -285,8 +286,25 @@ The selections (`model/selection.hpp`; a schedule may start at a state R: restor
 
 | Selection | Label | Runs |
 |---|---|---|
-| `qwen4-fast` | `device` | `s1` per-layer at layers 0, 1, 2, 3, 39: Chunk [0, 96) + Decode, and Rows32 [0, 64) + Score16 [64, 96) + Decode; `l1` per-layer at 3, 39 from state 2,048: Chunk [2048, 2560) + Decode |
-| `qwen4-full` | `model` | `s1` per-layer at every layer (both schedules); `l1` per-layer at the QSA layers from 2,048 and at every layer from 2,496 (Chunk [2496, 2560) + Decode); `s1` and `l1` free, Chunk [0, n) + Decode |
+| `qwen4-fast` | `device` | `s1` per-layer at layers 0, 1, 2, 3, 39: Chunk [0, 96) + Decode, and Rows32 [0, 64) + Score16 [64, 96) + Decode; `l1` per-layer at 3, 39 from state 2,048: Chunk [2048, 2560) + Decode; Drafter (`Selection::drafter_runs`): `mtp-s1` per-layer (prefill [0, 96), decode, `chain/2`, `chain/3`, `qwen4_drafter_stage`) |
+| `qwen4-full` | `model` | `s1` per-layer at every layer (both schedules); `l1` per-layer at the QSA layers from 2,048 and at every layer from 2,496 (Chunk [2496, 2560) + Decode); `s1` and `l1` free, Chunk [0, n) + Decode; Drafter (`Selection::drafter_runs`): `mtp-s1-ps` per-layer (`per_stream`), `mtp-l1` per-layer from state 2,048, `mtp-s1` free on `qwen4-35b-a3b-q8_0.gguf` (matching the bf16 ceiling without MXFP4 `FREE-KL-GAP`; user decision `DRAFTER` Round 1 Q1), and `mtp-l1` free on `qwen4-35b-a3b-mxfp4.gguf` (`qwen4_drafter_stage_full`) |
+
+Measured Drafter free-run numbers on `beha` (`014-QW4-MTP/DRAFTER`, 2026-12-15, golden Drafts fed on `chain/2` and `chain/3` matching the ceiling report's `free` mode):
+
+| Set / Backbone | Phase | Mean KL | Bound (`2c`) | Conf. top-1 disagree | Bound | Result |
+|---|---|---:|---:|---:|---:|---|
+| `mtp-s1` / `q8_0` | `prefill` | 0.166 | 0.299 | 1/40 (2.5 %) | 15 % | PASS |
+| `mtp-s1` / `q8_0` | `decode` | 0.085 | 0.126 | 0/3 (0.0 %) | 15 % | PASS |
+| `mtp-s1` / `q8_0` | `chain/2` | 0.266 | 0.383 | 4/35 (11.4 %) | 15 % | PASS |
+| `mtp-s1` / `q8_0` | `chain/3` | 0.291 | 0.485 | 2/35 (5.7 %) | 15 % | PASS |
+| `mtp-s1` / `mxfp4` *(info, `FREE-KL-GAP`)* | `prefill` | 0.435 | 0.299 | 4/40 (10.0 %) | 15 % | MXFP4 Backbone gap (`s1` `h = 0.457`) |
+| `mtp-s1` / `mxfp4` *(info, `FREE-KL-GAP`)* | `decode` | 0.113 | 0.126 | 0/3 (0.0 %) | 15 % | PASS |
+| `mtp-s1` / `mxfp4` *(info, `FREE-KL-GAP`)* | `chain/2` | 0.592 | 0.383 | 9/35 (25.7 %) | 15 % | MXFP4 Backbone gap |
+| `mtp-s1` / `mxfp4` *(info, `FREE-KL-GAP`)* | `chain/3` | 0.614 | 0.485 | 6/35 (17.1 %) | 15 % | MXFP4 Backbone gap |
+| `mtp-l1` / `mxfp4` | `prefill` | 0.499 | 0.718 | 3/27 (11.1 %) | 15 % | PASS |
+| `mtp-l1` / `mxfp4` | `decode` | 0.305 | 0.449 | 0/3 (0.0 %) | 15 % | PASS |
+| `mtp-l1` / `mxfp4` | `chain/2` | 0.578 | 0.937 | 7/32 (21.9 %) | 25 % | PASS |
+| `mtp-l1` / `mxfp4` | `chain/3` | 0.596 | 1.021 | 5/30 (16.7 %) | 40 % | PASS |
 
 #### Device points (Qwen's program)
 
@@ -304,6 +322,12 @@ The top points, at layer `kTop` (−1):
 - `final.x`: the final mix's `x32` [R, 2,048] fp32, every row in both shapes.
 - `logits`: the head's fp32 TILE logits [rows, 248,320] (their vocabulary page view) at R 32 (the step's rows); at a chunk (R > 32) one row, the chunk's last valid row. An override feeds H's head-row read and the fill of `logits_rm` outside H.
 - `argmax`: [1] u32, the head row's argmax.
+
+The MTP Drafter points, at layer 40 (`kDrafterLayer` = 40; top points `final.x`, `logits`, `argmax` at `kTop`):
+
+- `mtp.h` [R, 8,192] fp32 TILE (the Backbone or previous Drafter streams copied into `h_in_rm_` and tilized; overridden in per-layer tests); `mtp.enorm` [R, 2,048] (`enorm(e)`); `mtp.hnorm` [R, 8,192] (`hnorm(h)` in `flat` or `per_stream`); `mtp.emb` [R, 2,048] (`fc_embedding(enorm(e))`);
+- layer-40 core points: `in`, `attn.x`, `attn.post`, `attn.y`, `mid`, `ffn.x`, `ffn.post`, `router.logits`, `router.probs`, `shared.out`, `shared.gate`, `routed.out`, `ffn.y`, `out`, plus `indexer.own_picks` and `indexer.own_scores` (layer-10 QSA);
+- top points: `final.x` (`hc_head_` output), `logits`, `argmax` (via `HeadStage::run_drafter`).
 
 #### Measured
 

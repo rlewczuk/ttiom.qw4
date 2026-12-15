@@ -50,8 +50,9 @@ public:
     std::uint64_t prefill_table_bytes(int slots) const;
     // After Policy::initial(), before the ExpertCache constructor, once: the scan outputs for the largest slots[l],
     // the per-layer pick tables and `prefill_sets` sets of the prefill shape's flat tables (one per Prefill Sweep
-    // chunk), zero-filled.
-    void allocate_scan(std::span<const std::uint16_t> slots, int prefill_sets = 1);
+    // chunk), zero-filled. max_compact_buckets >= 0 caps the number of compact buckets kept per layer (e.g. 1 for
+    // Drafter: G = 8 + scan); < 0 keeps all compact buckets.
+    void allocate_scan(std::span<const std::uint16_t> slots, int prefill_sets = 1, int max_compact_buckets = -1);
 
     // Host part (MoE route): writes layer's pick tables on CQ0; R = 32 or max_rows. At R = 32 it also chooses the
     // layer's variant for the next enqueue (variant()): the smallest compact bucket >= distinct picked slots where

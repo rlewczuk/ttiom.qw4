@@ -126,7 +126,11 @@ const engine::FakeCodec& fake_codec() {
 }
 
 std::unique_ptr<Recipe> open_recipe(const GgufSet& set, const dense::Config& config, const GgufSet* drafter) {
-    return std::make_unique<Recipe>(set, config, fp32(config), RecipeOptions{.drafter = drafter});
+    return std::make_unique<Recipe>(
+        set,
+        config,
+        fp32(config),
+        RecipeOptions{.drafter = drafter, .drafter_hnorm = parse_drafter_hnorm(config.drafter_hnorm)});
 }
 
 std::unique_ptr<engram::HashPolicy> engram_policy(const GgufSet& set) {

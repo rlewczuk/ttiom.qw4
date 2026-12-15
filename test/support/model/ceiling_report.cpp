@@ -69,7 +69,15 @@ double untied_fraction(const dense::SetStats& s) {
 
 std::string_view name(Mode mode) { return mode == Mode::PerLayer ? "per-layer" : "free"; }
 
-std::string_view name(Phase phase) { return phase == Phase::Prefill ? "prefill" : "decode"; }
+std::string_view name(Phase phase) {
+    switch (phase) {
+        case Phase::Prefill: return "prefill";
+        case Phase::Decode: return "decode";
+        case Phase::Chain2: return "chain/2";
+        case Phase::Chain3: return "chain/3";
+    }
+    return "prefill";
+}
 
 CeilingReport CeilingReport::open(std::string_view set, const std::filesystem::path& root) {
     CeilingReport r;
@@ -119,6 +127,13 @@ std::optional<CeilingPoint> CeilingReport::point(
     return float_point(entry(mode, phase_key(decode_step), layer, point));
 }
 
+std::optional<CeilingPoint> CeilingReport::point(Mode mode, Phase phase, int layer, std::string_view point) const {
+    if (phase == Phase::Decode) {
+        return decode_max(mode, layer, point);
+    }
+    return float_point(entry(mode, std::string(name(phase)), layer, point));
+}
+
 std::optional<CeilingPoint> CeilingReport::decode_max(Mode mode, int layer, std::string_view point) const {
     std::optional<CeilingPoint> worst;
     for (const std::string& phase : decode_phases(mode)) {
@@ -133,6 +148,13 @@ std::optional<CeilingPoint> CeilingReport::decode_max(Mode mode, int layer, std:
 std::optional<dense::SetStats> CeilingReport::sets(
     Mode mode, std::optional<int> decode_step, int layer, std::string_view point) const {
     return set_point(entry(mode, phase_key(decode_step), layer, point));
+}
+
+std::optional<dense::SetStats> CeilingReport::sets(Mode mode, Phase phase, int layer, std::string_view point) const {
+    if (phase == Phase::Decode) {
+        return sets_decode_max(mode, layer, point);
+    }
+    return set_point(entry(mode, std::string(name(phase)), layer, point));
 }
 
 std::optional<dense::SetStats> CeilingReport::sets_decode_max(Mode mode, int layer, std::string_view point) const {

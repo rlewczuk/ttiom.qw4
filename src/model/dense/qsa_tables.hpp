@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "ttiom/dense/step.hpp"
@@ -48,8 +49,19 @@ struct QsaTables {
     std::vector<std::uint32_t> list_tails;      // [R, 2]  (u·S/4 + ⌊(p + 1)/4⌋, (p + 1) mod 4)
 };
 
+// One active row placed at device row `row` in [0, R), for sparse Drafter steps (catch_up / draft).
+struct QsaRow {
+    int row;
+    int session;
+    std::int64_t pos;
+};
+
 // std::invalid_argument: more rows than R; a set outside [0, sets); a set's rows not one run of consecutive rows at
 // consecutive positions; p < 0 or p ≥ S; S not a positive multiple of 128; tail_slots < 4.
 QsaTables qsa_tables(const dense::Step&, int R, int sets, std::int64_t S, int tail_slots = 4);
+
+// Same as qsa_tables, with each active row placed at QsaRow::row in [0, R) (unused rows are padding).
+// Also refuses a row outside [0, R) or a duplicate row.
+QsaTables qsa_tables_rows(std::span<const QsaRow> rows, int R, int sets, std::int64_t S, int tail_slots = 4);
 
 }  // namespace ttiom::models::qwen4

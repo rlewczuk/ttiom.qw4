@@ -16,6 +16,7 @@
 namespace ttiom::models::qwen4 {
 
 struct Qwen4Args;
+struct QsaTables;
 
 // The stage's own points between top-k and ops::qsa_index_list (golden holds neither): its picks, absolute block ids
 // u·S/4 + b, [R, 512] u32 (0xFFFF'FFFF past a row's blocks; an override there is what the list reads); and, eager
@@ -42,5 +43,11 @@ std::uint32_t qsa_score_rows(std::uint32_t R, std::uint64_t T);
 // Qwen's cos/sin tables are shared by every stage of the device, S and θ (one copy serves both Programs). run(layer)
 // of a GDN layer: std::logic_error naming it; tables throws qsa_tables' std::invalid_argument.
 std::unique_ptr<Stage> make_qsa(StageEnv&);
+
+// QSA stage for the Drafter layer (`drafter_layer`, e.g. 40 → QsaState index kDrafterQsa).
+std::unique_ptr<Stage> make_drafter_qsa(StageEnv&, int drafter_layer);
+
+// Packs precomputed QsaTables into a QSA stage's StepTables and updates its probe span.
+void fill_qsa_tables(Stage& qsa, const QsaTables&, int chunk, StepTables&);
 
 }  // namespace ttiom::models::qwen4

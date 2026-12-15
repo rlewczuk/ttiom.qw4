@@ -61,6 +61,25 @@ Buffers::Buffers(ttnn::MeshDevice& device, int R) :
     carry(shared_y);
 }
 
+Buffers::Buffers(const Buffers& share, ttnn::MeshDevice& device) :
+    e0(zeros(device, share.R(), kWidth, ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR)),
+    streams(zeros(device, share.R(), kStreams * kWidth)),
+    attn_x(share.attn_x),
+    attn_x32(share.attn_x32),
+    attn_post(share.attn_post),
+    ffn_post(share.ffn_post),
+    attn_y(share.attn_y),
+    mid(zeros(device, share.R(), kStreams * kWidth)),
+    ffn_x(share.ffn_x),
+    ffn_x32(share.ffn_x32),
+    routed(share.routed),
+    ffn_y(share.ffn_y),
+    shared_y(share.shared_y),
+    staging(share.staging),
+    R_(share.R()) {
+    sets_.emplace_back();
+}
+
 void Buffers::carry(ttnn::Tensor& t) {
     if (added_) {
         throw std::logic_error("qwen4 buffers: a carried tensor after add_chunk_sets");

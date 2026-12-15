@@ -24,7 +24,7 @@ namespace ttiom::test::qwen4 {
 enum class Mode : std::uint8_t { PerLayer, Free };
 // The report's names: "per-layer", "free".
 std::string_view name(Mode mode);
-enum class Phase : std::uint8_t { Prefill, Decode };
+enum class Phase : std::uint8_t { Prefill, Decode, Chain2, Chain3 };
 std::string_view name(Phase phase);
 
 struct CeilingPoint {
@@ -54,11 +54,15 @@ public:
     // A float point at the prefill (decode_step nullopt) or a decode step; layer kTop for "top".
     std::optional<CeilingPoint> point(
         Mode mode, std::optional<int> decode_step, int layer, std::string_view point) const;
+    // A float point by Phase (Decode returns decode_max; Chain2/Chain3 read chain/2, chain/3).
+    std::optional<CeilingPoint> point(Mode mode, Phase phase, int layer, std::string_view point) const;
     // The decode step with the largest rel_l2 (NaN counts as the largest; the first on ties).
     std::optional<CeilingPoint> decode_max(Mode mode, int layer, std::string_view point) const;
     // A set point (router.picks, indexer.topk).
     std::optional<dense::SetStats> sets(
         Mode mode, std::optional<int> decode_step, int layer, std::string_view point) const;
+    // A set point by Phase (Decode returns sets_decode_max; Chain2/Chain3 read chain/2, chain/3).
+    std::optional<dense::SetStats> sets(Mode mode, Phase phase, int layer, std::string_view point) const;
     // The decode step with the largest untied / rows (0 rows: 0; the first on ties).
     std::optional<dense::SetStats> sets_decode_max(Mode mode, int layer, std::string_view point) const;
     // The prefill's logits, or Decode: the `decode` entry over every decode step's position.

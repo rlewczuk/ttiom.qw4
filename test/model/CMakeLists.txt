@@ -64,6 +64,62 @@ target_compile_definitions(test_qwen4_testkit
 ttiom_add_test(NAME host_qwen4_testkit COMMAND test_qwen4_testkit LABEL host)
 ttiom_add_test(NAME host_qwen4_testkit_golden COMMAND test_qwen4_testkit_golden LABEL host NEEDS TTIOM_DATA_DIR)
 
+add_executable(test_drafter_host
+        test_drafter_host.cpp
+)
+target_include_directories(test_drafter_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_drafter_host
+    PRIVATE
+        ttiom_test_main
+        libttiom
+)
+ttiom_add_test(NAME host_drafter COMMAND test_drafter_host LABEL host)
+
+# DRAFTER device tests: bitwise (a)-(d), no-alloc/transients at 1 & 4 Sessions, Usage Profile row 40 & zero Placement
+# heat change, and no-Drafter recipe isolation.
+add_executable(test_drafter_device
+        test_drafter_device.cpp
+)
+target_include_directories(test_drafter_device
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_drafter_device
+    PRIVATE
+        ttiom_qwen4_test_support
+        ttiom_dense_test_support
+        ttiom_test_main
+)
+ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device LABEL device NEEDS TTIOM_MODEL)
+
+# DRAFTER stage tests: fast (mtp-s1 per-layer, device, <= 60 s) and full (mtp-s1-ps, mtp-l1, free runs, model).
+# qwen4_drafter_stage stays in the default device set at 29.7 s (entry 30.3 s on beha, load 0.37, io full avg60 0.01):
+# it uploads layer-40 Drafter dense + 256 routed experts + lm_head and checks all 4 mtp-s1 per-layer phases (prefill,
+# decode, chain/2, chain/3), and is the sole default-set numerical accuracy gate for the Drafter forward
+# (014-QW4-MTP/DRAFTER); uses the default 180 s device TIMEOUT (~6x quiet runtime).
+# Full run: TTIOM_MODEL=... scripts/device-run --device --timeout 1800 -- ctest --test-dir build -R '^qwen4_drafter_stage_full$'
+add_executable(test_drafter_stage
+        test_drafter_stage.cpp
+)
+target_include_directories(test_drafter_stage
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_drafter_stage
+    PRIVATE
+        ttiom_qwen4_test_support
+        ttiom_dense_test_support
+        ttiom_moe_direct
+        ttiom_test_main
+)
+ttiom_add_test(NAME qwen4_drafter_stage COMMAND test_drafter_stage --test-suite=fast
+               LABEL device NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
+ttiom_add_test(NAME qwen4_drafter_stage_full COMMAND test_drafter_stage --test-suite=full
+               LABEL model LOCKS device NEEDS TTIOM_MODEL TTIOM_DATA_DIR TIMEOUT 1800)
+
 # ENGRAM/POLICY: Qwen's HashPolicy on $TTIOM_MODEL against refdata-qwen4's s1: engram_policy(dir), the
 # row ids of s1's calls and of a seeded run against engram.ids, Lookup's rows against engram.rows. Reads the Engram
 # File's header and 1,536 rows (~6 MB), ~1 MB of golden; writes nothing; exits 77 without s1 or the directory's

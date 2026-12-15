@@ -58,6 +58,20 @@ public:
     virtual void sample(std::span<const RowSample> entries, const SampleReads& reads, std::span<std::int32_t> out) = 0;
     // Once at open, after the captures: compiles the eager ops sample may enqueue, so no step compiles one.
     virtual void warm() {}
+    // Traced Drafter head: lm_head on x ([1,1,32,hidden] bf16 TILE), read_tile_rows selected by `rows` ([32] u32,
+    // skip_row for inactive rows) into logits_rm, and per-row argmax into argmax_rows.
+    virtual void run_drafter(int /*layer*/, const ttnn::Tensor& /*x*/, const ttnn::Tensor& /*rows*/, int /*slots*/) {
+        throw std::logic_error("HeadStage::run_drafter: not supported");
+    }
+    // Host, after run_drafter: read back the `slots` argmax entries written by the last run_drafter into out
+    // (size >= slots).
+    virtual void read_drafter_argmax(std::span<std::uint32_t> /*out*/) {
+        throw std::logic_error("HeadStage::read_drafter_argmax: not supported");
+    }
+    // Host, after run_drafter: read back one row (0..31) of logits_rm into out (size >= vocab).
+    virtual void read_drafter_logits(int /*row*/, std::span<float> /*out*/) {
+        throw std::logic_error("HeadStage::read_drafter_logits: not supported");
+    }
 };
 
 // One per shape, the Runtime's; the program's stages read the per-step fields.

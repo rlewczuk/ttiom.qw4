@@ -306,9 +306,10 @@ public:
 
 class Qsa final : public Stage {
 public:
-    Qsa(StageEnv& env, QsaState& state) :
+    Qsa(StageEnv& env, QsaState& state, std::optional<int> drafter_layer = std::nullopt) :
         env_(env),
         state_(state),
+        drafter_layer_(drafter_layer),
         R_(static_cast<std::uint32_t>(env.R)),
         qsa32_(env.precision.qsa),
         ix32_(env.precision.indexer),
@@ -326,10 +327,10 @@ public:
         rope_(rope_holder(env.device, env.args, state.S(), qsa32_ || ix32_)),
         angles_(env.device, R_, qsa32_ || ix32_),
         pool_angles_(env.device, R_, ix32_),
-        k_mm_(weight_matmul(env, "self_attn.k_proj.weight", ttnn::DataType::FLOAT32, att_in())),
-        v_mm_(weight_matmul(env, "self_attn.v_proj.weight", ttnn::DataType::BFLOAT16, att_in())),
-        o_mm_(weight_matmul(env, "self_attn.o_proj.weight", ttnn::DataType::FLOAT32, att_dt_)),
-        qk_mm_(weight_matmul(env, "self_attn.indexer.index_qk_proj.weight", ix_dt_, ix_dt_)) {
+        k_mm_(weight_matmul(env, drafter_layer, "self_attn.k_proj.weight", ttnn::DataType::FLOAT32, att_in())),
+        v_mm_(weight_matmul(env, drafter_layer, "self_attn.v_proj.weight", ttnn::DataType::BFLOAT16, att_in())),
+        o_mm_(weight_matmul(env, drafter_layer, "self_attn.o_proj.weight", ttnn::DataType::FLOAT32, att_dt_)),
+        qk_mm_(weight_matmul(env, drafter_layer, "self_attn.indexer.index_qk_proj.weight", ix_dt_, ix_dt_)) {
         if (env.R % 32 != 0 || env.R < 32) {
             throw std::invalid_argument("qwen4 qsa: R " + std::to_string(env.R) + " is not a multiple of 32");
         }
@@ -428,18 +429,23 @@ public:
                 env.tables.add(name, shape);
             }
         }
-        const Qwen4Args& a = env.args;
-        for (const int layer : a.qsa_layers) {
-            if (env.options.layers &&
-                std::find(env.options.layers->begin(), env.options.layers->end(), layer) == env.options.layers->end()) {
-                continue;  // not loaded: run's weight lookup names the layer
+        if (drafter_layer_) {
+            consts_.emplace(*drafter_layer_, load(*drafter_layer_));
+        } else {
+            const Qwen4Args& a = env.args;
+            for (const int layer : a.qsa_layers) {
+                const auto& opt = env.options.layers;
+                if (opt && std::find(opt->begin(), opt->end(), layer) == opt->end()) {
+                    continue;  // not loaded: run's weight lookup names the layer
+                }
+                consts_.emplace(layer, load(layer));
             }
-            consts_.emplace(layer, load(layer));
         }
     }
 
     void run(int layer) override {
-        if (!qsa_layer(env_.args, layer)) {
+        const bool is_drafter = drafter_layer_.has_value() && layer == *drafter_layer_;
+        if (!is_drafter && !qsa_layer(env_.args, layer)) {
             throw std::logic_error("qwen4 qsa: layer " + std::to_string(layer) + " is not a QSA layer");
         }
         const auto it = consts_.find(layer);
@@ -448,7 +454,7 @@ public:
             throw std::logic_error("qwen4 qsa: layer " + std::to_string(layer) + " is not loaded");
         }
         const LayerConsts& c = it->second;
-        const int i = qsa_index(env_.args, layer);
+        const int i = is_drafter ? kDrafterQsa : qsa_index(env_.args, layer);
         const StepTables& t = env_.tables;
         const std::string w = "self_attn.";
         Buffers& b = env_.buffers;
@@ -532,7 +538,10 @@ public:
     }
 
     void tables(const dense::Step& step, int chunk, StepTables& t) override {
-        const QsaTables q = qsa_tables(step, static_cast<int>(R_), state_.sets(), state_.S(), state_.tail_slots());
+        fill(qsa_tables(step, static_cast<int>(R_), state_.sets(), state_.S(), state_.tail_slots()), chunk, t);
+    }
+
+    void fill(const QsaTables& q, int chunk, StepTables& t) {
         const auto put = [&](const char* name, const std::vector<std::uint32_t>& v) {
             std::vector<std::uint32_t>& host = t.host(name, chunk);
             std::copy(v.begin(), v.end(), host.begin());
@@ -594,9 +603,16 @@ private:
     // x's dtype for q, k and v.
     ttnn::DataType att_in() const { return qsa32_ ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16; }
 
-    // A HiFi4 weight matmul planned on the first loaded QSA layer's weight.
-    static WeightMatmul weight_matmul(StageEnv& env, std::string_view name, ttnn::DataType out, ttnn::DataType in0) {
-        return {env, name, env.first_loaded(name, env.args.qsa_layers), tt::tt_metal::MathFidelity::HiFi4, out, in0};
+    // A HiFi4 weight matmul planned on the first loaded QSA layer's weight (or the Drafter layer's).
+    static WeightMatmul weight_matmul(
+        StageEnv& env,
+        std::optional<int> drafter_layer,
+        std::string_view name,
+        ttnn::DataType out,
+        ttnn::DataType in0) {
+        const ttnn::Tensor* w =
+            drafter_layer ? &env.weight(*drafter_layer, name) : env.first_loaded(name, env.args.qsa_layers);
+        return {env, name, w, tt::tt_metal::MathFidelity::HiFi4, out, in0};
     }
 
     // HiFi4, fp32 accumulation, for either Pack dtype of the weight; the output's dtype is out's.
@@ -765,6 +781,7 @@ private:
 
     StageEnv& env_;
     QsaState& state_;
+    std::optional<int> drafter_layer_;
     std::uint32_t R_;
     bool qsa32_, ix32_;
     ttnn::DataType att_dt_, ix_dt_;
@@ -844,6 +861,26 @@ std::unique_ptr<Stage> make_qsa(StageEnv& env) {
         return std::make_unique<UnloadedQsa>();
     }
     return std::make_unique<Qsa>(env, *state);
+}
+
+std::unique_ptr<Stage> make_drafter_qsa(StageEnv& env, int drafter_layer) {
+    check_qsa_args(env.args);
+    auto* state = dynamic_cast<QsaState*>(env.state.qsa.get());
+    if (state == nullptr) {
+        throw std::logic_error("qwen4 drafter qsa: QsaState is not allocated");
+    }
+    if (state->layers() <= kDrafterQsa) {
+        throw std::logic_error("qwen4 drafter qsa: QsaState has no Drafter layer");
+    }
+    return std::make_unique<Qsa>(env, *state, drafter_layer);
+}
+
+void fill_qsa_tables(Stage& stage, const QsaTables& q, int chunk, StepTables& t) {
+    auto* qsa = dynamic_cast<Qsa*>(&stage);
+    if (qsa == nullptr) {
+        throw std::logic_error("qwen4 fill_qsa_tables: stage is not Qsa");
+    }
+    qsa->fill(q, chunk, t);
 }
 
 }  // namespace ttiom::models::qwen4

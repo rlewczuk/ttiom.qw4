@@ -133,7 +133,8 @@ public:
     // host: staging rows [first_row, first_row + rows) = rows × dim values of src; an empty src writes zeros.
     virtual void write_cold(int R, int first_row, int rows, std::span<const float> src) = 0;
     virtual void combine(int R, int chunk, ttnn::Tensor& out) = 0;  // device: out = Hot sum + tilized staging, one add
-    virtual void wait_device() = 0;                                 // host: CQ0's work so far has finished
+    virtual void copy_hot(int R, int chunk, ttnn::Tensor& out) { combine(R, chunk, out); }  // device: out = Hot sum
+    virtual void wait_device() = 0;  // host: CQ0's work so far has finished
 };
 
 // Made once; prepare() asks it for the rest in the order of docs/architecture.md § 4.3 item 4.
@@ -154,6 +155,8 @@ public:
     virtual std::unique_ptr<CacheSeam> make_cache(const placement::CardPlacement&) = 0;  // the last device allocation
     // The Drafter's experts from source's Drafter layer, on the device, filled (before budgets()); nullptr on fakes.
     virtual std::unique_ptr<DrafterExperts> make_drafter(const GgufSet& source) = 0;
+    // 1-layer 32-row HotSeam for the Drafter in its own DeviceForm's HotKernel; nullptr without a Drafter.
+    virtual std::unique_ptr<HotSeam> make_drafter_hot(int /*decode_rows*/, const DrafterExperts*) { return nullptr; }
     virtual std::unique_ptr<ReaderSeam> make_reader() = 0;
     virtual std::unique_ptr<HostSeam> make_host(const placement::HostBudget&) = 0;  // the region, locked
 };

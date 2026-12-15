@@ -77,12 +77,14 @@ public:
             return;
         }
         env.buffers.shared_gate = view(kExperts / kTile, 1);
-        for (int layer = 0; layer < env.args.num_hidden_layers; ++layer) {
-            if (env.options.layers &&
-                std::find(env.options.layers->begin(), env.options.layers->end(), layer) == env.options.layers->end()) {
-                continue;
+        if (env.options.layers) {
+            for (const int layer : *env.options.layers) {
+                merged_w_.emplace(layer, merged_weight(layer));
             }
-            merged_w_.emplace(layer, merged_weight(layer));
+        } else {
+            for (int layer = 0; layer < env.args.num_hidden_layers; ++layer) {
+                merged_w_.emplace(layer, merged_weight(layer));
+            }
         }
     }
 

@@ -20,6 +20,9 @@ struct SetSize {
 };
 constexpr SetSize kS1{"s1", 96, 8};
 constexpr SetSize kL1{"l1", 2560, 8};
+constexpr SetSize kMtpS1{"mtp-s1", 96, 8};
+constexpr SetSize kMtpS1Ps{"mtp-s1-ps", 96, 8};
+constexpr SetSize kMtpL1{"mtp-l1", 2560, 8};
 // s1's second shape: Rows32 over the first call, Score16 over the second.
 constexpr std::int64_t kS1Score16From = 64;
 // l1's states: the default chunk's boundary (QSA's layers hold every point from it) and the last call's start.
@@ -50,6 +53,11 @@ Schedule s1_parts() {
          {Shape::Decode, kS1.n_tokens, kS1.end()}}};
 }
 
+// Rows32 [from, n) + Decode [n, end), for Drafter catch-up in steps of <= 32 rows.
+Schedule drafter_rows32_decode(const SetSize& s, std::int64_t from = 0) {
+    return {from, {{Shape::Rows32, from, s.n_tokens}, {Shape::Decode, s.n_tokens, s.end()}}};
+}
+
 Selection make_fast() {
     return {
         "qwen4-fast",
@@ -57,6 +65,9 @@ Selection make_fast() {
         {
             {kS1.name, Mode::PerLayer, {0, 1, 2, 3, 39}, {chunk_decode(kS1), s1_parts()}},
             {kL1.name, Mode::PerLayer, {3, 39}, {chunk_decode(kL1, kL1Qsa)}},
+        },
+        {
+            {kMtpS1.name, Mode::PerLayer, {kDrafterLayer}, {drafter_rows32_decode(kMtpS1)}},
         },
     };
 }
@@ -71,6 +82,12 @@ Selection make_full() {
             {kL1.name, Mode::PerLayer, every_layer(), {chunk_decode(kL1, kL1Every)}},
             {kS1.name, Mode::Free, every_layer(), {chunk_decode(kS1)}},
             {kL1.name, Mode::Free, every_layer(), {chunk_decode(kL1)}},
+        },
+        {
+            {kMtpS1Ps.name, Mode::PerLayer, {kDrafterLayer}, {drafter_rows32_decode(kMtpS1Ps)}},
+            {kMtpL1.name, Mode::PerLayer, {kDrafterLayer}, {drafter_rows32_decode(kMtpL1, kL1Qsa)}},
+            {kMtpS1.name, Mode::Free, {kDrafterLayer}, {drafter_rows32_decode(kMtpS1)}},
+            {kMtpL1.name, Mode::Free, {kDrafterLayer}, {drafter_rows32_decode(kMtpL1, kL1Qsa)}},
         },
     };
 }

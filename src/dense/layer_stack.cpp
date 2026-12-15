@@ -35,6 +35,7 @@
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
 #include "dense/weights.hpp"
+#include "model/dense/drafter.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/recipe.hpp"
 #include "model/dense/session_state.hpp"
@@ -170,6 +171,20 @@ struct Runtime {
     bool replay_on = true;
     std::function<void(int)> segment_b_hook;  // test-only: before segment_b_shared on overlapped chunk steps
     std::vector<Step> chunk_steps;  // a sweep's chunk steps for its program's tables: views of its Step, that call only
+    class DrafterImpl;
+    std::unique_ptr<models::qwen4::DrafterProgram> drafter_program;
+    std::unique_ptr<Drafter> drafter_iface;
+    std::unique_ptr<Drafter> make_drafter_iface();
+    models::qwen4::LastStepInfo last_step_info;
+    std::vector<models::qwen4::DrafterSessionState> drafter_sessions;
+    std::vector<models::qwen4::QsaRow> drafter_qsa_rows;
+    std::vector<int> drafter_head_rows;
+    std::vector<int> drafter_tail_restore;
+    std::vector<int> drafter_tail_save;
+    std::vector<std::int32_t> drafter_chain_tokens;  // test-only override for free MTP golden runs
+    std::vector<std::byte> drafter_e0_host;
+    std::vector<float> drafter_staging_packed;
+    std::array<std::uint32_t, kDecodeRows> drafter_argmax_host{};
     Traces traces{
         device, moe_shape.backbone_layers};  // last: its destructor releases the traces before any buffer goes
 
@@ -256,7 +271,22 @@ Runtime::Runtime(
                     std::make_unique<Shape>(device, config, *recipe, moe, engram, engram_layers, R, config.alternates));
             }
         }
+        if (recipe->drafter_weights() != nullptr) {
+            Shape& dec = shape(kDecodeRows);
+            drafter_program = std::make_unique<models::qwen4::DrafterProgram>(
+                dec.env, *recipe, *dec.program, std::clamp(config.sessions, 1, kDecodeRows));
+            drafter_sessions.resize(static_cast<std::size_t>(config.sessions));
+            drafter_qsa_rows.reserve(kDecodeRows);
+            drafter_head_rows.reserve(kDecodeRows);
+            drafter_tail_restore.reserve(static_cast<std::size_t>(config.sessions));
+            drafter_tail_save.reserve(static_cast<std::size_t>(config.sessions));
+            drafter_e0_host.assign(static_cast<std::size_t>(kDecodeRows) * embedding->row_bytes(), std::byte{0});
+            drafter_staging_packed.assign(static_cast<std::size_t>(kDecodeRows) * dec.staging_width, 0.0f);
+        }
     });
+    if (drafter_program != nullptr) {
+        drafter_iface = make_drafter_iface();
+    }
     // The Prefill Sweep's store (docs/architecture.md § 4.4): W_max − 1 more chunk sets, before the hooks' prepare so
     // that MOE's "auto" budget sees them.
     report.sweep_store = measure(device, [&] {
@@ -307,7 +337,14 @@ void Runtime::capture() {
     s.env.points = nullptr;
     s.program->tables(std::span(&zero, 1));
     s.program->write_tables(0);
-    traces.capture([&](SegmentId id) { segment(s, id); }, [&](int layer) { return moe.variants(layer); });
+    int drafter_variants = 0;
+    if (drafter_program != nullptr) {
+        drafter_program->set_zero_tables();
+        drafter_program->write_tables();
+        drafter_variants = moe.variants(drafter_program->layer());
+    }
+    traces.capture(
+        [&](SegmentId id) { segment(s, id); }, [&](int layer) { return moe.variants(layer); }, drafter_variants);
     // The rows argmax's compile, on the zero logits: sample enqueues it eagerly after a step.
     s.program->head().warm();
     tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
@@ -329,6 +366,9 @@ Shape& Runtime::shape(int R) {
 void Runtime::reset(int s) {
     state().reset(s);
     positions[static_cast<std::size_t>(s)] = 0;
+    if (static_cast<std::size_t>(s) < drafter_sessions.size()) {
+        drafter_sessions[static_cast<std::size_t>(s)] = {};
+    }
     const bool discarded = verify.discard(s);
     verify.reset(s);
     if (discarded) {
@@ -345,6 +385,10 @@ void Runtime::restore(int s, std::int64_t R, std::span<const std::byte> point, s
         tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
     }
     positions[at] = R;
+    last_step_info.has_step = false;
+    if (at < drafter_sessions.size()) {
+        drafter_sessions[at] = {};
+    }
     const bool discarded = verify.discard(s);
     verify.restore(s, R);
     if (discarded) {
@@ -443,6 +487,9 @@ void Runtime::segment(Shape& s, SegmentId id) {
         case SegmentId::Kind::A: s.program->segment_a(id.layer, s.hooks); break;
         case SegmentId::Kind::B: s.program->segment_b(id.layer, s.hooks); break;
         case SegmentId::Kind::H: s.program->segment_h(s.hooks); break;
+        case SegmentId::Kind::D_A: drafter_program->segment_a(); break;
+        case SegmentId::Kind::D_B: drafter_program->segment_b(s.hooks); break;
+        case SegmentId::Kind::D_H: drafter_program->segment_h(s.hooks); break;
     }
 }
 
@@ -590,6 +637,24 @@ void Runtime::run(const Step& step) {
         .modes = last_modes,
         .logit_rows = last_logit_rows};
     last_shape = &s;
+    for (auto& ds : drafter_sessions) {
+        ds.pending_draft = false;
+    }
+    last_step_info.has_step = true;
+    last_step_info.is_chunk = (R > kDecodeRows);
+    last_step_info.valid_rows = rows;
+    if (R == kDecodeRows) {
+        last_step_info.row_session.resize(static_cast<std::size_t>(rows));
+        last_step_info.row_pos.resize(static_cast<std::size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            const auto ur = static_cast<std::size_t>(r);
+            last_step_info.row_session[ur] = step.sessions.empty() ? 0 : step.sessions[ur];
+            last_step_info.row_pos[ur] = step.positions.empty() ? step.start_pos + r : step.positions[ur];
+        }
+    } else {
+        last_step_info.row_session.clear();
+        last_step_info.row_pos.clear();
+    }
 }
 
 // Under sync_segments a Finish after every segment, its device time per kind and per layer.
@@ -609,9 +674,9 @@ void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
     if (!sync_segments) {
         return;
     }
-    const perf::Part kind = id.kind == SegmentId::Kind::A   ? perf::Part::device_a
-                            : id.kind == SegmentId::Kind::B ? perf::Part::device_b
-                                                            : perf::Part::device_h;
+    const perf::Part kind = (id.kind == SegmentId::Kind::A || id.kind == SegmentId::Kind::D_A)   ? perf::Part::device_a
+                            : (id.kind == SegmentId::Kind::B || id.kind == SegmentId::Kind::D_B) ? perf::Part::device_b
+                                                                                                 : perf::Part::device_h;
     {
         const perf::Scope wait(bd, kind);
         tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
@@ -764,6 +829,198 @@ void Runtime::sweep(const Step& step, Shape& s) {
     last_first_row = cut.back().first_row;
 }
 
+class Runtime::DrafterImpl final : public Drafter {
+public:
+    explicit DrafterImpl(Runtime& rt) : rt_(rt) {}
+
+    void catch_up(std::span<const CatchUp> parts) override {
+        models::qwen4::validate_catch_up(parts, rt_.last_step_info, rt_.config.sessions);
+        if (parts.empty()) {
+            return;
+        }
+        rt_.drafter_qsa_rows.clear();
+        rt_.drafter_head_rows.clear();
+        rt_.drafter_tail_restore.clear();
+        rt_.drafter_tail_save.clear();
+
+        int min_row = kDecodeRows;
+        int max_row = -1;
+        const std::size_t row_bytes = rt_.embedding->row_bytes();
+        for (const CatchUp& p : parts) {
+            if (rt_.drafter_sessions[static_cast<std::size_t>(p.session)].tail_saved) {
+                rt_.drafter_tail_restore.push_back(p.session);
+            }
+            for (int i = 0; i < p.rows; ++i) {
+                const int dev_row = p.first_row + i;
+                min_row = std::min(min_row, dev_row);
+                max_row = std::max(max_row, dev_row);
+                rt_.drafter_qsa_rows.push_back(models::qwen4::QsaRow{
+                    .row = dev_row,
+                    .session = p.session,
+                    .pos = rt_.last_step_info.row_pos[static_cast<std::size_t>(dev_row)]});
+                const std::int32_t tok = p.next_tokens[static_cast<std::size_t>(i)];
+                rt_.embedding->gather(
+                    std::span(&tok, 1),
+                    std::span(rt_.drafter_e0_host).subspan(static_cast<std::size_t>(dev_row) * row_bytes, row_bytes));
+            }
+            if (p.draft) {
+                rt_.drafter_head_rows.push_back(p.first_row + p.rows - 1);
+            }
+        }
+
+        const models::qwen4::DrafterStepPlan plan{
+            .h_source = models::qwen4::DrafterStepPlan::Source::backbone,
+            .qsa_rows = rt_.drafter_qsa_rows,
+            .head_rows = rt_.drafter_head_rows,
+            .save_out = true,
+            .tail_restore = rt_.drafter_tail_restore,
+            .tail_save = {}};
+        run_drafter_step(plan, min_row, max_row);
+
+        std::size_t head_idx = 0;
+        for (const CatchUp& p : parts) {
+            auto& st = rt_.drafter_sessions[static_cast<std::size_t>(p.session)];
+            const int last_r = p.first_row + p.rows - 1;
+            st.tail_saved = false;
+            st.last_row = last_r;
+            st.last_pos = rt_.last_step_info.row_pos[static_cast<std::size_t>(last_r)];
+            st.pending_draft = p.draft;
+            if (p.draft) {
+                st.draft1 = static_cast<std::int32_t>(rt_.drafter_argmax_host[head_idx++]);
+            }
+        }
+    }
+
+    void draft(std::span<const int> sessions, int k, std::span<int32_t> out) override {
+        models::qwen4::validate_draft(sessions, k, out.size(), rt_.drafter_sessions);
+        if (sessions.empty()) {
+            return;
+        }
+        const auto ku = static_cast<std::size_t>(k);
+        for (std::size_t i = 0; i < sessions.size(); ++i) {
+            out[i * ku] = rt_.drafter_sessions[static_cast<std::size_t>(sessions[i])].draft1;
+        }
+        if (k == 1) {
+            return;
+        }
+        const std::size_t row_bytes = rt_.embedding->row_bytes();
+        for (int step_i = 2; step_i <= k; ++step_i) {
+            rt_.drafter_qsa_rows.clear();
+            rt_.drafter_head_rows.clear();
+            rt_.drafter_tail_restore.clear();
+            rt_.drafter_tail_save.clear();
+            int min_row = kDecodeRows;
+            int max_row = -1;
+            for (std::size_t i = 0; i < sessions.size(); ++i) {
+                const int s = sessions[i];
+                const auto& st = rt_.drafter_sessions[static_cast<std::size_t>(s)];
+                const int dev_row = st.last_row;
+                min_row = std::min(min_row, dev_row);
+                max_row = std::max(max_row, dev_row);
+                rt_.drafter_qsa_rows.push_back(
+                    models::qwen4::QsaRow{.row = dev_row, .session = s, .pos = st.last_pos + (step_i - 1)});
+                rt_.drafter_head_rows.push_back(dev_row);
+                const std::size_t ci = static_cast<std::size_t>(step_i - 2);
+                const std::int32_t tok =
+                    (ci < rt_.drafter_chain_tokens.size()) ? rt_.drafter_chain_tokens[ci] : out[(i * ku) + ci];
+                rt_.embedding->gather(
+                    std::span(&tok, 1),
+                    std::span(rt_.drafter_e0_host).subspan(static_cast<std::size_t>(dev_row) * row_bytes, row_bytes));
+                if (step_i == 2) {
+                    if (st.tail_saved) {
+                        rt_.drafter_tail_restore.push_back(s);
+                    } else {
+                        rt_.drafter_tail_save.push_back(s);
+                    }
+                }
+            }
+            const models::qwen4::DrafterStepPlan plan{
+                .h_source = step_i == 2 ? models::qwen4::DrafterStepPlan::Source::pending
+                                        : models::qwen4::DrafterStepPlan::Source::streams,
+                .qsa_rows = rt_.drafter_qsa_rows,
+                .head_rows = rt_.drafter_head_rows,
+                .save_out = false,
+                .tail_restore = rt_.drafter_tail_restore,
+                .tail_save = rt_.drafter_tail_save};
+            run_drafter_step(plan, min_row, max_row);
+            if (step_i == 2) {
+                for (const int s : sessions) {
+                    rt_.drafter_sessions[static_cast<std::size_t>(s)].tail_saved = true;
+                }
+            }
+            for (std::size_t i = 0; i < sessions.size(); ++i) {
+                out[(i * ku) + static_cast<std::size_t>(step_i - 1)] =
+                    static_cast<std::int32_t>(rt_.drafter_argmax_host[i]);
+            }
+        }
+    }
+
+private:
+    void run_drafter_step(const models::qwen4::DrafterStepPlan& plan, int min_row, int max_row) {
+        Shape& dec = rt_.shape(kDecodeRows);
+        auto& dp = *rt_.drafter_program;
+        const int dlayer = dp.layer();
+        const bool replay = replays(kDecodeRows, rt_.replay_on, rt_.sink != nullptr);
+        dec.env.points = rt_.sink;
+        dec.env.rows = max_row + 1;
+
+        dp.set_tables(plan);
+        dp.write_tables();
+        const std::size_t row_bytes = rt_.embedding->row_bytes();
+        ttnn::copy_to_device(
+            rt_.device.mesh_command_queue(0),
+            rt_.drafter_e0_host.data() + (static_cast<std::size_t>(min_row) * row_bytes),
+            dp.e0(),
+            tt::tt_metal::BufferRegion(
+                static_cast<std::size_t>(min_row) * row_bytes,
+                static_cast<std::size_t>(max_row - min_row + 1) * row_bytes));
+
+        rt_.run_segment(dec, {.kind = SegmentId::Kind::D_A, .layer = dlayer}, replay);
+        if (rt_.drafter_head_rows.empty()) {
+            return;
+        }
+        const int max_head = *std::max_element(rt_.drafter_head_rows.begin(), rt_.drafter_head_rows.end());
+        rt_.read_staging_rows(dec, max_head + 1);
+        const int m = static_cast<int>(rt_.drafter_head_rows.size());
+        const std::size_t sw = dec.staging_width;
+        for (int i = 0; i < m; ++i) {
+            const int r = rt_.drafter_head_rows[static_cast<std::size_t>(i)];
+            std::memcpy(
+                rt_.drafter_staging_packed.data() + (static_cast<std::size_t>(i) * sw),
+                dec.staging_host.data() + (static_cast<std::size_t>(r) * sw),
+                sw * sizeof(float));
+        }
+        const std::size_t k = static_cast<std::size_t>(rt_.moe_shape.k);
+        const std::size_t total_picks = static_cast<std::size_t>(m) * k;
+        dp.router().pick(
+            dlayer,
+            std::span<const float>(rt_.drafter_staging_packed).first(static_cast<std::size_t>(m) * sw),
+            m,
+            std::span(dec.picks).first(total_picks),
+            std::span(dec.weights).first(total_picks),
+            {},
+            {});
+        const Step dummy{.mode = Mode::Decode, .tokens = {}, .start_pos = 0, .logits = Logits::None};
+        const MoeInput moe_in{
+            .step = dummy,
+            .layer = dlayer,
+            .rows = m,
+            .k = rt_.moe_shape.k,
+            .picks = std::span<const std::int32_t>(dec.picks).first(total_picks),
+            .weights = std::span<const float>(dec.weights).first(total_picks),
+            .active_rows = rt_.drafter_head_rows};
+        const int variant = rt_.moe.route(moe_in);
+        rt_.run_segment(dec, {.kind = SegmentId::Kind::D_B, .layer = dlayer, .variant = variant}, replay);
+        rt_.run_segment(dec, {.kind = SegmentId::Kind::D_H, .layer = dlayer}, replay);
+        dp.head().read_drafter_argmax(
+            std::span(rt_.drafter_argmax_host).first(static_cast<std::size_t>(dp.head_slots())));
+    }
+
+    Runtime& rt_;
+};
+
+std::unique_ptr<Drafter> Runtime::make_drafter_iface() { return std::make_unique<DrafterImpl>(*this); }
+
 }  // namespace detail
 
 LayerStack::LayerStack(std::unique_ptr<detail::Runtime> runtime) : runtime_(std::move(runtime)) {}
@@ -908,6 +1165,13 @@ void LayerStack::restore(int session, int64_t R, std::span<const std::byte> poin
 
 const MemoryReport& LayerStack::memory() const { return runtime_->report; }
 
+Drafter& LayerStack::drafter() {
+    if (!runtime_->drafter_iface) {
+        throw std::logic_error("LayerStack::drafter: the recipe has no Drafter layer");
+    }
+    return *runtime_->drafter_iface;
+}
+
 ttnn::MeshDevice& LayerStack::device() { return runtime_->device; }
 
 namespace detail {
@@ -1017,6 +1281,18 @@ void set_replay(LayerStack& stack, bool on) { Access::runtime(stack).replay_on =
 
 void set_segment_b_hook(LayerStack& stack, std::function<void(int)> fn) {
     Access::runtime(stack).segment_b_hook = std::move(fn);
+}
+
+void read_drafter_logits(LayerStack& stack, int row, std::span<float> out) {
+    detail::Runtime& rt = Access::runtime(stack);
+    if (!rt.drafter_program) {
+        throw std::logic_error("dense::testing::read_drafter_logits: no Drafter");
+    }
+    rt.drafter_program->head().read_drafter_logits(row, out);
+}
+
+void set_drafter_chain_tokens(LayerStack& stack, std::span<const std::int32_t> tokens) {
+    Access::runtime(stack).drafter_chain_tokens.assign(tokens.begin(), tokens.end());
 }
 
 void warm_kv_io(LayerStack& stack) { Access::runtime(stack).state().warm(); }

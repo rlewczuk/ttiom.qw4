@@ -35,8 +35,16 @@ inline constexpr int kVocab = 248320;
 inline constexpr int kBudget = 2048;
 inline constexpr int kBlock = 4;
 
-// The layer of top.safetensors.
+// The layer of top.safetensors and the real model's Drafter layer.
 inline constexpr int kTop = -1;
+inline constexpr int kDrafterLayer = kLayers;  // 40
+
+// drafts.json of an MTP golden set (docs/REFDATA.md § Qwen golden data).
+struct MtpDrafts {
+    std::vector<std::int64_t> anchors;
+    std::vector<std::vector<std::int32_t>> drafts;
+    std::vector<std::vector<double>> margins;
+};
 
 // require_path("TTIOM_DATA_DIR") / "refdata-qwen4"; throws std::runtime_error naming it unless it is a directory.
 std::filesystem::path refdata_qwen4_dir();
@@ -74,6 +82,19 @@ public:
     // the set has no such file.
     std::vector<std::string> points(int layer, bool decode) const;
 
+    // MTP metadata (manifest.json + drafts.json); is_mtp() is true iff manifest has "base".
+    bool is_mtp() const { return is_mtp_; }
+    const std::string& base() const { return base_; }
+    const std::string& hnorm() const { return hnorm_; }
+    const std::vector<std::int64_t>& anchors() const { return anchors_; }
+    const MtpDrafts& drafts() const;
+    // MTP chain/{chain_step} (chain_step = 2, 3) points and tensors (rows in anchors() order).
+    std::vector<std::string> chain_points(int chain_step, int layer) const;
+    bool holds_chain(int chain_step, int layer, std::string_view point) const;
+    HostTensor<float> chain_rows(int chain_step, int layer, std::string_view point) const;
+    HostTensor<std::int64_t> chain_index_rows(int chain_step, int layer, std::string_view point) const;
+    HostTensor<float> chain_router_probs(int chain_step, int layer) const;
+
     // Whether positions [first, first + count) of a point are held; never throws.
     bool holds(int layer, std::string_view point, std::int64_t first, std::int64_t count) const;
     // [count, ...] rows of an F32 point (rows) or an I32 or I64 point (index_rows).
@@ -98,6 +119,8 @@ private:
     };
     std::filesystem::path path(int step, int layer) const;  // step -1: prefill
     const RefDump* file(int step, int layer) const;         // nullptr where there is no such file
+    std::filesystem::path chain_path(int chain_step, int layer) const;
+    const RefDump* chain_file(int chain_step, int layer) const;
     // The file and row of position p, or nullptr where not held; throws when `required`.
     Place place(int layer, std::string_view point, std::int64_t p, bool required) const;
     const RefDump& state_file(std::int64_t R, int layer, std::string_view point) const;
@@ -112,9 +135,14 @@ private:
     std::vector<std::int32_t> tokens_;
     std::vector<std::pair<std::int64_t, std::int64_t>> calls_;
     std::vector<std::int64_t> state_at_;
-    // select: {"prefill" | "decode": {"L00" | "top": [points]}}
+    // select: {"prefill" | "decode" | "chain/2" | "chain/3": {"L00" | "top": [points]}}
     std::map<std::string, std::map<std::string, std::vector<std::string>>> select_;
+    bool is_mtp_ = false;
+    std::string base_, hnorm_;
+    std::vector<std::int64_t> anchors_;
+    MtpDrafts drafts_;
     mutable std::map<std::pair<int, int>, RefDump> files_;
+    mutable std::map<std::pair<int, int>, RefDump> chain_files_;
     mutable std::map<std::pair<std::int64_t, int>, RefDump> state_files_;
 };
 

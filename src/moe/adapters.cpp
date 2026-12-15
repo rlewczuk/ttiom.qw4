@@ -18,6 +18,7 @@
 
 #include <tt-metalium/distributed.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/tensor/tensor.hpp>
@@ -32,11 +33,14 @@ namespace {
 
 class RealHot final : public HotSeam {
 public:
-    RealHot(ttnn::MeshDevice& device, const MoeShape& shape, HotKernel hot, int max_rows) :
-        shape_(shape), hot_(hot), ffn_(device, shape, hot, max_rows) {}
+    RealHot(
+        ttnn::MeshDevice& device, const MoeShape& shape, HotKernel hot, int max_rows, int max_compact_buckets = -1) :
+        shape_(shape), hot_(hot), max_compact_buckets_(max_compact_buckets), ffn_(device, shape, hot, max_rows) {}
     std::uint64_t scan_bytes(int slots) const override { return HotExpertFfn::scan_bytes(shape_, slots, hot_); }
     std::uint64_t table_bytes(int slots) const override { return ffn_.prefill_table_bytes(slots); }
-    void allocate_scan(std::span<const std::uint16_t> slots, int sets) override { ffn_.allocate_scan(slots, sets); }
+    void allocate_scan(std::span<const std::uint16_t> slots, int sets) override {
+        ffn_.allocate_scan(slots, sets, max_compact_buckets_);
+    }
     int write_picks(int layer, int R, std::span<const HotPick> picks, int set) override {
         return ffn_.write_picks(layer, R, picks, set);
     }
@@ -50,6 +54,7 @@ public:
 private:
     MoeShape shape_;
     HotKernel hot_;
+    int max_compact_buckets_;
     HotExpertFfn ffn_;
 };
 
@@ -243,6 +248,7 @@ public:
         // One add at every shape, so budget 0 and an all-Cold placement go through the same op (0 + c, not a copy).
         ttnn::add(hot(R, chunk), ttnn::tilize_with_zero_padding(shape(R).cold), std::nullopt, std::nullopt, out);
     }
+    void copy_hot(int R, int chunk, ttnn::Tensor& out) override { ttnn::copy(hot(R, chunk), out); }
     void wait_device() override { tt::tt_metal::distributed::Finish(device_.mesh_command_queue(0)); }
 
 private:
@@ -312,6 +318,16 @@ public:
     }
     std::unique_ptr<DrafterExperts> make_drafter(const GgufSet& source) override {
         return std::make_unique<DrafterExperts>(device(), source, shape_);
+    }
+    std::unique_ptr<HotSeam> make_drafter_hot(int decode_rows, const DrafterExperts* drafter) override {
+        if (drafter == nullptr) {
+            return nullptr;
+        }
+        MoeShape dshape = shape_;
+        dshape.backbone_layers = 1;
+        dshape.drafter_layers = 0;
+        // Layer 40 keeps scan (variant 0) + G=8 compact (variant 1) to stay within the 1.5x 256 MiB trace headroom.
+        return std::make_unique<RealHot>(device(), dshape, drafter->form().hot, decode_rows, 1);
     }
     std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens, int chunk_sets) override {
         return std::make_unique<RealDeviceWork>(device(), shape_.dim, decode_rows, chunk_tokens, chunk_sets);

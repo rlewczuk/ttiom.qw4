@@ -47,10 +47,9 @@ int qsa_tail_slots(int verify_rows) {
     return static_cast<int>(std::bit_ceil(static_cast<unsigned>(std::max(4, verify_rows + 3))));
 }
 
-QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S, int tail_slots) {
-    const std::size_t rows = step.tokens.size();
-    if (R < 1 || rows > static_cast<std::size_t>(R)) {
-        refuse(std::to_string(rows) + " rows for R " + std::to_string(R));
+QsaTables qsa_tables_rows(std::span<const QsaRow> rows, int R, int sets, std::int64_t S, int tail_slots) {
+    if (R < 1 || rows.size() > static_cast<std::size_t>(R)) {
+        refuse(std::to_string(rows.size()) + " rows for R " + std::to_string(R));
     }
     if (S < 128 || S % 128 != 0) {
         refuse("S " + std::to_string(S) + " is not a positive multiple of 128");
@@ -59,10 +58,6 @@ QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S, i
         refuse("tail_slots " + std::to_string(tail_slots) + " < 4");
     }
     const auto T = static_cast<std::int64_t>(tail_slots);
-    const auto set_of = [&](std::size_t r) { return step.sessions.empty() ? 0 : step.sessions[r]; };
-    const auto pos_of = [&](std::size_t r) {
-        return step.positions.empty() ? step.start_pos + static_cast<std::int64_t>(r) : step.positions[r];
-    };
     const auto n = static_cast<std::size_t>(R);
     const std::int64_t quarter = S / kBlock;
 
@@ -78,10 +73,11 @@ QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S, i
     t.list_tails.assign(2 * n, 0);
 
     std::vector<bool> seen(static_cast<std::size_t>(std::max(sets, 0)), false);
+    std::vector<bool> used_row(n, false);
     int lowest = -1;
-    for (std::size_t first = 0; first < rows;) {
+    for (std::size_t first = 0; first < rows.size();) {
         // One set's run [first, end) at positions P_u … P_end − 1.
-        const int u = set_of(first);
+        const int u = rows[first].session;
         if (u < 0 || u >= sets) {
             refuse(
                 "row " + std::to_string(first) + "'s set " + std::to_string(u) + " outside [0, " +
@@ -92,13 +88,13 @@ QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S, i
         }
         seen[static_cast<std::size_t>(u)] = true;
         lowest = lowest < 0 ? u : std::min(lowest, u);
-        const std::int64_t P = pos_of(first);
+        const std::int64_t P = rows[first].pos;
         std::size_t end = first + 1;
-        while (end < rows && set_of(end) == u) {
-            if (pos_of(end) != P + static_cast<std::int64_t>(end - first)) {
+        while (end < rows.size() && rows[end].session == u) {
+            if (rows[end].pos != P + static_cast<std::int64_t>(end - first)) {
                 refuse(
                     "set " + std::to_string(u) + "'s row " + std::to_string(end) + " at position " +
-                    std::to_string(pos_of(end)) + " after " + std::to_string(pos_of(end - 1)));
+                    std::to_string(rows[end].pos) + " after " + std::to_string(rows[end - 1].pos));
             }
             ++end;
         }
@@ -110,37 +106,58 @@ QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S, i
         }
         const std::int64_t tail_from = P_end - T;
         const std::int64_t base = u * quarter;
-        for (std::size_t r = first; r < end; ++r) {
-            const std::int64_t p = pos_of(r);
+        for (std::size_t k = first; k < end; ++k) {
+            const int dr_i = rows[k].row;
+            if (dr_i < 0 || dr_i >= R) {
+                refuse("device row " + std::to_string(dr_i) + " outside [0, " + std::to_string(R) + ")");
+            }
+            const auto dr = static_cast<std::size_t>(dr_i);
+            if (used_row[dr]) {
+                refuse("duplicate device row " + std::to_string(dr_i));
+            }
+            used_row[dr] = true;
+            const std::int64_t p = rows[k].pos;
             const std::int64_t visible = (p + 1) / kBlock;
-            t.positions[r] = u32(p);
+            t.positions[dr] = u32(p);
             for (std::int64_t g = 0; g < 2; ++g) {
-                t.kv_rows[(static_cast<std::size_t>(g) * n) + r] = u32(((2 * u + g) * S) + p);
+                t.kv_rows[(static_cast<std::size_t>(g) * n) + dr] = u32(((2 * u + g) * S) + p);
             }
             if (p % kBlock == kTail) {
                 const std::int64_t b = p / kBlock;
                 for (std::int64_t j = 0; j < kBlock; ++j) {
                     const std::int64_t q = (b * kBlock) + j;
-                    t.pool_sources[(4 * r) + static_cast<std::size_t>(j)] =
-                        q < P ? u32(R + (T * u) + (q % T)) : u32(static_cast<std::int64_t>(r) - (p - q));
+                    t.pool_sources[(4 * dr) + static_cast<std::size_t>(j)] =
+                        q < P ? u32(R + (T * u) + (q % T)) : u32(rows[k - static_cast<std::size_t>(p - q)].row);
                 }
-                t.pool_positions[r] = u32(b * kBlock);
-                t.pooled_rows[r] = u32(base + b);
+                t.pool_positions[dr] = u32(b * kBlock);
+                t.pooled_rows[dr] = u32(base + b);
             }
             if (p >= tail_from) {
-                t.tail_rows[r] = u32((T * u) + (p % T));
+                t.tail_rows[dr] = u32((T * u) + (p % T));
             }
-            t.row_kv_len[r] = u32(base + visible);
-            t.windows[2 * r] = u32(base);
-            t.windows[(2 * r) + 1] = u32(visible);
-            t.list_tails[2 * r] = u32(base + visible);
-            t.list_tails[(2 * r) + 1] = u32((p + 1) % kBlock);
-            t.kv_len = std::max(t.kv_len, t.row_kv_len[r]);
+            t.row_kv_len[dr] = u32(base + visible);
+            t.windows[2 * dr] = u32(base);
+            t.windows[(2 * dr) + 1] = u32(visible);
+            t.list_tails[2 * dr] = u32(base + visible);
+            t.list_tails[(2 * dr) + 1] = u32((p + 1) % kBlock);
+            t.kv_len = std::max(t.kv_len, t.row_kv_len[dr]);
         }
         first = end;
     }
     t.kv_start = lowest < 0 ? 0 : u32(lowest * quarter);
     return t;
+}
+
+QsaTables qsa_tables(const dense::Step& step, int R, int sets, std::int64_t S, int tail_slots) {
+    const std::size_t n = step.tokens.size();
+    std::vector<QsaRow> rows(n);
+    for (std::size_t r = 0; r < n; ++r) {
+        rows[r] = QsaRow{
+            .row = static_cast<int>(r),
+            .session = step.sessions.empty() ? 0 : step.sessions[r],
+            .pos = step.positions.empty() ? step.start_pos + static_cast<std::int64_t>(r) : step.positions[r]};
+    }
+    return qsa_tables_rows(rows, R, sets, S, tail_slots);
 }
 
 }  // namespace ttiom::models::qwen4

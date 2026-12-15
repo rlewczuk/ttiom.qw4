@@ -548,9 +548,12 @@ struct HotExpertFfn::State {
     int write_32(int layer, std::span<const HotPick> picks) {
         tables(layer);  // the checks
         LayerTables& t = layers[layer];
-        const int v = (t.variants > 1 && !devexp::testing::force_scan_enabled())
-                          ? devexp::compact_variant(devexp::distinct_slots(picks), t.slots, true)
-                          : 0;
+        int v = (t.variants > 1 && !devexp::testing::force_scan_enabled())
+                    ? devexp::compact_variant(devexp::distinct_slots(picks), t.slots, true)
+                    : 0;
+        if (v >= t.variants) {
+            v = 0;
+        }
         const int writes =
             v > 0 ? write_compact(t.buckets[static_cast<std::size_t>(v - 1)], picks) : write_scan(t, picks);
         t.variant = v;
@@ -703,7 +706,7 @@ std::uint64_t HotExpertFfn::prefill_table_bytes(int slots) const {
     return state_->set_bytes(slots);
 }
 
-void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefill_sets) {
+void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefill_sets, int max_compact_buckets) {
     State& s = *state_;
     if (s.scan_allocated) {
         throw std::logic_error(std::string(kWho) + ": allocate_scan() runs once");
@@ -730,7 +733,11 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
         }
     }
     const bool aligned = (s.dim / kTile) % s.banks == 0;
-    const int largest_buckets = devexp::compact_bucket_count(largest, aligned);
+    const auto cap_buckets = [&](int n) {
+        const int bc = devexp::compact_bucket_count(n, aligned);
+        return max_compact_buckets >= 0 ? std::min(bc, max_compact_buckets) : bc;
+    };
+    const int largest_buckets = cap_buckets(largest);
     if (largest_buckets > 0) {
         const int max_g = devexp::kCompactBuckets[static_cast<std::size_t>(largest_buckets - 1)];
         if (!mxfp4_hot(s.hot)) {
@@ -770,7 +777,7 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
                 s.views.emplace(count, s.make_views(count));
             }
         }
-        const int n_buckets = devexp::compact_bucket_count(count, aligned);
+        const int n_buckets = cap_buckets(count);
         t.variants = 1 + n_buckets;
         t.buckets.reserve(static_cast<std::size_t>(n_buckets));
         for (int bi = 0; bi < n_buckets; ++bi) {

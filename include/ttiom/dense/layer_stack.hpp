@@ -15,6 +15,7 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/dense/device.hpp"
+#include "ttiom/dense/drafter.hpp"
 #include "ttiom/dense/memory_report.hpp"
 #include "ttiom/dense/step.hpp"
 
@@ -75,6 +76,9 @@ struct MoeInput {  // host phases: one layer of one step
     int chunk = 0;
     int chunks = 1;
     int first_row = 0;
+    // Optional device row index (0..31) for each of the `rows` entries in picks/weights (Drafter sparse rows).
+    // Empty: rows 0..rows − 1.
+    std::span<const std::int32_t> active_rows{};
 };
 
 struct MoeDeviceInput {  // device phases: device tensors only
@@ -224,6 +228,8 @@ public:
     // a row is fed). A non-empty point (point_bytes(R)) is the Session's state at R; an empty one restores in place,
     // from where `source` says. R = 0 is reset(session).
     void restore(int session, int64_t R, std::span<const std::byte> point, std::uint32_t source = 0);
+    // The Drafter (blk.40.*); std::logic_error when the recipe has no Drafter layer.
+    Drafter& drafter();
     const MemoryReport& memory() const;  // what open allocated; the KV per Session and in all
     ttnn::MeshDevice& device();
 

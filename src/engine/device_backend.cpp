@@ -70,6 +70,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.chunk_tokens = static_cast<int>(c.get_int("prefill.chunk_tokens"));
     p.dense.fp32 = c.get_string("qwen4.fp32");
     p.dense.kv_format = c.get_string("qwen4.kv_format");
+    p.dense.drafter_hnorm = c.get_string("qwen4.drafter.hnorm");
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
     p.device.command_queues = 2;

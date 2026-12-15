@@ -110,6 +110,8 @@ struct World {
     int throw_write_picks_at = -1;  // FakeHot's write_picks throws at this layer
     int hot_variants = 1;           // FakeHot's variants, every layer
     int hot_variant = 0;            // FakeHot's variant of a layer after a 32-row write_picks of it (0 before)
+    int drafter_hot_variants = 2;   // FakeDrafterHot's variants
+    int drafter_hot_variant = 1;    // FakeDrafterHot's variant after write_picks
     int throw_observe_at = -1;      // RecordingPolicy's observe throws at this layer
     bool throw_apply = false;       // FakeCache's apply throws std::invalid_argument, after it logged "apply"
     int throw_cold_start_at = -1;   // FakeCold's start throws std::invalid_argument at this layer, before y is written
@@ -185,10 +187,12 @@ struct World {
     int cold_max_rows = 0;  // make_cold's
     std::optional<placement::CardPlacement> cache_placement;
     std::vector<WritePicks> write_picks;
+    std::vector<WritePicks> drafter_write_picks;
     // FakeDeviceWork's Hot sums by address, as (R, chunk); FakeHot's enqueues with the Hot sum each wrote ((-1, -1):
     // another tensor).
     std::map<const ttnn::Tensor*, std::pair<int, int>> hot_sum_of;
     std::vector<Enqueue> enqueues;
+    std::vector<Enqueue> drafter_enqueues;
     std::vector<ColdRun> cold_runs;
     std::vector<ColdWrite> cold_writes;
     std::map<int, std::vector<float>> staging;  // per R: the Cold staging's host mirror

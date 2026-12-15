@@ -47,6 +47,7 @@ struct Run {
 struct Selection {
     std::string name, label;
     std::vector<Run> runs;
+    std::vector<Run> drafter_runs{};
 };
 
 const Selection& qwen4_fast();

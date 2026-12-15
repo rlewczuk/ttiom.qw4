@@ -109,6 +109,8 @@ const std::vector<KeyDef>& engine_keys() {
         // The stage parts run in fp32 (models::qwen4::fp32); the default is 007-QWEN4-35B/CEILING/findings.md § Ceiling
         // precision.
         {"qwen4.fp32", Kind::subset, "hc,qsa,indexer,router", 0, 0, {"hc", "qsa", "indexer", "router"}},
+        // Drafter pre-fc hidden norm layout (models::qwen4::parse_drafter_hnorm): measurement knob for QUALITY-BENCH.
+        {"qwen4.drafter.hnorm", Kind::enumeration, "flat", 0, 0, {"flat", "per_stream"}},
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},

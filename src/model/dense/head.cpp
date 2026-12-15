@@ -14,6 +14,7 @@
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/reduction/argmax/argmax.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
 #include "dense/dram_sharded.hpp"
 #include "dense/head_readback.hpp"
@@ -135,6 +136,61 @@ public:
         }
         readback_.warm();
     }
+    void run_drafter(int layer, const ttnn::Tensor& x, const ttnn::Tensor& rows, int slots) override {
+        if (chunked_) {
+            throw std::logic_error("qwen4 head: run_drafter requires R == 32");
+        }
+        filled_step_.reset();
+        const auto T = static_cast<std::uint32_t>(slots);
+        if (slots < 1 || slots > kHeadRows) {
+            throw std::invalid_argument("qwen4 head: run_drafter slots out of range");
+        }
+        drafter_slots_ = slots;
+        matmul_.run(x, chunks_, outs_);
+        point("logits", layer, vocab_view_, env_.shape.rows);
+        ttnn::Tensor rm_view = (T == 1) ? head_logits_
+                                        : dense::page_view(
+                                              logits_rm_,
+                                              ttnn::Shape({1, 1, T, static_cast<std::uint32_t>(vocab_)}),
+                                              0,
+                                              ttnn::Layout::ROW_MAJOR);
+        ttnn::Tensor am_view =
+            (T == 1) ? argmax_out_
+                     : dense::page_view(argmax_rows_, ttnn::Shape({1, 1, T, 1}), 0, ttnn::Layout::ROW_MAJOR);
+        ops::read_tile_rows(vocab_view_, rows, rm_view);
+        ttnn::argmax(rm_view, -1, true, std::nullopt, std::nullopt, am_view);
+        point("argmax", layer, am_view, slots);
+    }
+    void read_drafter_argmax(std::span<std::uint32_t> out) override {
+        if (chunked_) {
+            throw std::logic_error("qwen4 head: read_drafter_argmax requires R == 32");
+        }
+        const auto slots = static_cast<std::size_t>(drafter_slots_);
+        if (out.size() < slots) {
+            throw std::invalid_argument("qwen4 head: argmax buffer smaller than drafter slots");
+        }
+        const ttnn::Tensor& src = (drafter_slots_ == 1) ? argmax_out_ : argmax_rows_;
+        ttnn::copy_to_host(
+            env_.device.mesh_command_queue(0),
+            src,
+            reinterpret_cast<std::byte*>(out.data()),
+            tt::tt_metal::BufferRegion(0, slots * sizeof(std::uint32_t)));
+    }
+    void read_drafter_logits(int row, std::span<float> out) override {
+        if (chunked_) {
+            throw std::logic_error("qwen4 head: read_drafter_logits requires R == 32");
+        }
+        if (row < 0 || row >= drafter_slots_ || out.size() < vocab_) {
+            throw std::invalid_argument("qwen4 head: read_drafter_logits row or buffer out of range");
+        }
+        const std::size_t row_bytes = vocab_ * sizeof(float);
+        const ttnn::Tensor& src = (drafter_slots_ == 1) ? head_logits_ : logits_rm_;
+        ttnn::copy_to_host(
+            env_.device.mesh_command_queue(0),
+            src,
+            reinterpret_cast<std::byte*>(out.data()),
+            tt::tt_metal::BufferRegion(static_cast<std::size_t>(row) * row_bytes, row_bytes));
+    }
 
 private:
     static ttnn::Tensor logits_tensor(StageEnv& env, std::uint32_t chunk_tiles, std::size_t chunks) {
@@ -184,6 +240,7 @@ private:
     ttnn::Tensor argmax_rows_;        // [1,1,32,1] u32 ROW_MAJOR: HeadReadback's rows argmax; empty at a chunk
     std::vector<ttnn::Tensor> rows_;  // [32] u32 row_table(n) for n = 1..32 (R 32), n = 1 (a chunk)
     std::optional<std::uint64_t> filled_step_;  // the step fill() last ran at; reset by run()
+    int drafter_slots_ = kHeadRows;
     dense::HeadReadback readback_;
 };
 

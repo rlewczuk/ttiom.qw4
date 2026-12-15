@@ -31,7 +31,8 @@ std::optional<double> point_bound(std::string_view point, double c) {
     if (std::find(kReportedOnly.begin(), kReportedOnly.end(), point) != kReportedOnly.end()) {
         return std::nullopt;
     }
-    return floor_max(point == "out" || point == "mid" ? kOutFloor : kPointFloor, kPointFactor, c);
+    const bool out_floor = point == "out" || point == "mid" || point == "in" || point == "mtp.h";
+    return floor_max(out_floor ? kOutFloor : kPointFloor, kPointFactor, c);
 }
 
 double untied_bound(const dense::SetStats& c) {
@@ -62,8 +63,7 @@ std::optional<double> point_bound(const CeilingReport& report, Phase phase, int 
     if (std::find(kReportedOnly.begin(), kReportedOnly.end(), point) != kReportedOnly.end()) {
         return std::nullopt;
     }
-    const auto c = phase == Phase::Prefill ? report.point(Mode::PerLayer, std::nullopt, layer, point)
-                                           : report.decode_max(Mode::PerLayer, layer, point);
+    const auto c = report.point(Mode::PerLayer, phase, layer, point);
     if (!c) {
         no_c(report, Mode::PerLayer, phase, layer, point);
     }
@@ -71,18 +71,17 @@ std::optional<double> point_bound(const CeilingReport& report, Phase phase, int 
 }
 
 double untied_bound(const CeilingReport& report, Phase phase, int layer, std::string_view point) {
-    const auto c = phase == Phase::Prefill ? report.sets(Mode::PerLayer, std::nullopt, layer, point)
-                                           : report.sets_decode_max(Mode::PerLayer, layer, point);
+    const auto c = report.sets(Mode::PerLayer, phase, layer, point);
     if (!c) {
         no_c(report, Mode::PerLayer, phase, layer, point);
     }
     return untied_bound(*c);
 }
 
-ChainedBound chained_bound(const CeilingReport& report, Phase phase) {
-    const auto c = report.logits(Mode::Free, phase);
+ChainedBound chained_bound(const CeilingReport& report, Phase phase, Mode mode) {
+    const auto c = report.logits(mode, phase);
     if (!c) {
-        no_c(report, Mode::Free, phase, kTop, "logits");
+        no_c(report, mode, phase, kTop, "logits");
     }
     return chained_bound(*c);
 }

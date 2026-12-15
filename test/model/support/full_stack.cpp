@@ -160,7 +160,8 @@ private:
 
 FullStack::FullStack(const FullStackOptions& o) {
     const auto t0 = std::chrono::steady_clock::now();
-    gguf_ = std::make_unique<GgufSet>(ttiom::test::require_path("TTIOM_MODEL"));
+    const std::filesystem::path model = o.model_path.empty() ? ttiom::test::require_path("TTIOM_MODEL") : o.model_path;
+    gguf_ = std::make_unique<GgufSet>(model);
     policy_ = q::engram_policy(*gguf_);
     engram_ = std::make_unique<ttiom::engram::EngramStage>(*gguf_, *policy_, ttiom::engram::Config{});
     config_ = ttiom::dense::Config{
@@ -175,13 +176,16 @@ FullStack::FullStack(const FullStackOptions& o) {
     if (o.kv_format) {
         config_.kv_format = *o.kv_format;
     }
+    if (o.drafter_hnorm) {
+        config_.drafter_hnorm = *o.drafter_hnorm;
+    }
     ttiom::dense::MoeHook& moe = o.moe ? o.moe(*gguf_) : zero_;
     if (o.pool) {
         config_.pool = o.pool();
     }
     moe_log_ = std::make_unique<LoggingMoe>(moe, calls_, o.chunk_tokens);
     engram_log_ = std::make_unique<LoggingEngram>(*engram_, calls_, o.chunk_tokens);
-    std::unique_ptr<q::Recipe> recipe = q::open_recipe(*gguf_, config_);
+    std::unique_ptr<q::Recipe> recipe = q::open_recipe(*gguf_, config_, o.drafter);
     recipe_ = recipe.get();
     stack_ = ttiom::dense::LayerStack::open(device(), *gguf_, config_, std::move(recipe), *moe_log_, engram_log_.get());
     ttiom::dense::testing::set_replay(*stack_, o.replay);

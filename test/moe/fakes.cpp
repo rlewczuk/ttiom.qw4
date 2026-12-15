@@ -662,6 +662,32 @@ private:
     std::vector<int> streams_;  // per class: stream slots handed out and not ended
 };
 
+class FakeDrafterHot final : public ttiom::moe::HotSeam {
+public:
+    FakeDrafterHot(World& w, int max_rows) : w_(w), max_rows_(max_rows) {}
+    std::uint64_t scan_bytes(int slots) const override { return kScanPerSlot * static_cast<std::uint64_t>(slots); }
+    std::uint64_t table_bytes(int slots) const override { return kTablePerSlot * static_cast<std::uint64_t>(slots); }
+    void allocate_scan(std::span<const std::uint16_t>, int) override {}
+    int write_picks(int layer, int R, std::span<const HotPick> hot, int set) override {
+        w_.drafter_write_picks.push_back({.layer = layer, .R = R, .picks = {hot.begin(), hot.end()}, .set = set});
+        written_ = true;
+        return kPickWrites;
+    }
+    int variants(int) const override { return w_.drafter_hot_variants; }
+    int variant(int) const override { return written_ ? w_.drafter_hot_variant : 0; }
+    void enqueue(int layer, const SlotTensors&, const ttnn::Tensor&, ttnn::Tensor& out, int set, int variant) override {
+        const auto sum = w_.hot_sum_of.find(&out);
+        const auto [sum_R, sum_chunk] = sum == w_.hot_sum_of.end() ? std::pair{-1, -1} : sum->second;
+        w_.drafter_enqueues.push_back(
+            {.layer = layer, .set = set, .sum_R = sum_R, .sum_chunk = sum_chunk, .variant = variant});
+    }
+
+private:
+    World& w_;
+    int max_rows_;
+    bool written_ = false;
+};
+
 class FakeBackend final : public ttiom::moe::Backend {
 public:
     explicit FakeBackend(World& w, HostRig* rig = nullptr) : w_(w), rig_(rig) {}
@@ -698,6 +724,9 @@ public:
     std::unique_ptr<ttiom::DrafterExperts> make_drafter(const ttiom::GgufSet&) override {
         w_.add("make_drafter");
         return nullptr;
+    }
+    std::unique_ptr<ttiom::moe::HotSeam> make_drafter_hot(int decode_rows, const ttiom::DrafterExperts*) override {
+        return std::make_unique<FakeDrafterHot>(w_, decode_rows);
     }
     std::unique_ptr<ttiom::moe::ReaderSeam> make_reader() override {
         w_.add("make_reader");

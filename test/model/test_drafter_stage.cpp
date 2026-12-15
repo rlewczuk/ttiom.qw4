@@ -1,0 +1,1085 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// 014-QW4-MTP/DRAFTER stage and model tests:
+//   - Suite "fast" (qwen4_drafter_stage, label device, <= 60 s): mtp-s1 per-layer (prefill, decode, chain/2, chain/3);
+//   - Suite "full" (qwen4_drafter_stage_full, label model): mtp-s1-ps per-layer (per_stream), mtp-l1 per-layer from
+//     state 2048, and free runs from the device's own Backbone streams on mtp-s1 and mtp-l1.
+// Run opt-in full suite on beha:
+//   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+//     scripts/device-run --device --timeout 1800 -- ctest --test-dir build -R '^qwen4_drafter_stage_full$'
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ttnn/operations/copy/typecast/typecast.hpp>
+#include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
+
+#include "dense/eager_mode.hpp"
+#include "dense/embedding.hpp"
+#include "dense/metrics.hpp"
+#include "dense/testing.hpp"
+#include "device_fixture.hpp"
+#include "driver.hpp"
+#include "full_stack.hpp"
+#include "model/bounds.hpp"
+#include "model/ceiling_report.hpp"
+#include "model/dense/drafter.hpp"
+#include "model/dense/program.hpp"
+#include "model/dense/qsa.hpp"
+#include "model/dense/qsa_state.hpp"
+#include "model/dense/recipe.hpp"
+#include "model/golden.hpp"
+#include "moe_step_kit.hpp"
+#include "qsa_picks.hpp"
+#include "qsa_state_io.hpp"
+#include "test_paths.hpp"
+#include "ttiom/devexp/hot_expert_ffn.hpp"
+#include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/moe/drafter_experts.hpp"
+
+namespace {
+
+namespace q = ttiom::models::qwen4;
+namespace dt = ttiom::dense::testing;
+namespace td = ttiom::test::dense;
+namespace tq = ttiom::test::qwen4;
+using tq::CeilingReport;
+using tq::Golden;
+using tq::HostTensor;
+using tq::Phase;
+using ttiom::DrafterExperts;
+using ttiom::GgufSet;
+using ttiom::HotExpertFfn;
+using ttiom::HotPick;
+using ttiom::dense::CatchUp;
+using ttiom::dense::EagerMode;
+using ttiom::dense::EmbeddingTable;
+using ttiom::dense::Logits;
+using ttiom::dense::Mode;
+using ttiom::dense::MoeDeviceInput;
+using ttiom::dense::MoeHook;
+using ttiom::dense::MoeInput;
+using ttiom::dense::SegmentHooks;
+using ttiom::dense::ShapeEnv;
+using ttiom::dense::Step;
+
+constexpr const char* kDefaultDrafterGguf =
+    "/nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF/BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf";
+
+std::filesystem::path drafter_gguf_path() {
+    if (const char* env = std::getenv("TTIOM_DRAFTER");
+        env != nullptr && env[0] != '\0') {  // NOLINT(concurrency-mt-unsafe)
+        return env;
+    }
+    return kDefaultDrafterGguf;
+}
+
+const GgufSet& shared_drafter_gguf() {
+    static std::unique_ptr<GgufSet> g;
+    if (!g) {
+        const auto p = drafter_gguf_path();
+        if (!std::filesystem::is_regular_file(p)) {
+            std::cerr << "skipped: no drafter GGUF at " << p.string() << "\n";
+            std::exit(77);
+        }
+        g = std::make_unique<GgufSet>(p);
+    }
+    return *g;
+}
+
+const GgufSet& shared_model_gguf() {
+    static std::unique_ptr<GgufSet> g;
+    if (!g) {
+        g = std::make_unique<GgufSet>(ttiom::test::require_path("TTIOM_MODEL"));
+    }
+    return *g;
+}
+
+const EmbeddingTable& shared_embedding() {
+    static std::unique_ptr<EmbeddingTable> e;
+    if (!e) {
+        e = std::make_unique<EmbeddingTable>(shared_model_gguf());
+    }
+    return *e;
+}
+
+// Single-layer real Drafter MoE hook (all 256 experts on device via DrafterExperts + HotExpertFfn).
+class DrafterOnlyMoe final : public MoeHook {
+public:
+    DrafterOnlyMoe(ttnn::MeshDevice& device, const GgufSet& drafter_gguf, const ttiom::moe::MoeShape& shape) :
+        shape_(shape),
+        experts_(device, drafter_gguf, shape),
+        hot_(device, single_layer_shape(shape), experts_.form().hot, 32),
+        hot_sum_(ttnn::zeros(
+            ttnn::Shape({1, 1, 32, static_cast<std::uint32_t>(shape.dim)}),
+            ttnn::DataType::FLOAT32,
+            ttnn::Layout::TILE,
+            std::ref(device),
+            tt::tt_metal::MemoryConfig{})) {
+        const auto slots = static_cast<std::uint16_t>(shape.experts);
+        hot_.allocate_scan(std::span(&slots, 1), 1);
+    }
+
+    int variants(int) const override { return hot_.variants(0); }
+
+    int route(const MoeInput& in) override {
+        picks_.clear();
+        for (int r = 0; r < in.rows; ++r) {
+            const int dev_row = in.active_rows.empty() ? r : in.active_rows[static_cast<std::size_t>(r)];
+            for (int j = 0; j < in.k; ++j) {
+                const std::size_t idx =
+                    (static_cast<std::size_t>(r) * static_cast<std::size_t>(in.k)) + static_cast<std::size_t>(j);
+                const std::int32_t e = in.picks[idx];
+                picks_.push_back(HotPick{
+                    .row = dev_row,
+                    .expert = static_cast<std::int16_t>(e),
+                    .slot = static_cast<std::int16_t>(e),
+                    .weight = in.weights[idx]});
+            }
+        }
+        hot_.write_picks(0, 32, picks_, 0);
+        return hot_.variant(0);
+    }
+
+    void hot(const MoeDeviceInput& in) override { hot_.enqueue(0, experts_.slots(), in.x, hot_sum_, 0, in.variant); }
+    void cold(const MoeInput&) override {}
+    void combine(const MoeDeviceInput&, ttnn::Tensor& out) override { ttnn::copy(hot_sum_, out); }
+
+private:
+    static ttiom::moe::MoeShape single_layer_shape(ttiom::moe::MoeShape s) {
+        s.backbone_layers = 1;
+        s.drafter_layers = 0;
+        return s;
+    }
+
+    ttiom::moe::MoeShape shape_;
+    DrafterExperts experts_;
+    HotExpertFfn hot_;
+    ttnn::Tensor hot_sum_;
+    std::vector<HotPick> picks_;
+};
+
+// Accumulates float point errors across steps of a phase.
+struct FloatAcc {
+    std::vector<float> got;
+    std::vector<float> ref;
+};
+
+struct PhaseResults {
+    std::map<std::string, FloatAcc> points;
+    td::SetStats router_picks{};
+    td::SetStats stage_router_picks{};
+    td::SetStats indexer_topk{};
+    std::vector<double> kl;
+    std::vector<std::int64_t> positions;
+    std::vector<std::int64_t> got_argmax;
+    std::vector<std::int64_t> ref_argmax;
+};
+
+void merge_sets(td::SetStats& acc, const td::SetStats& s) {
+    acc.rows += s.rows;
+    acc.unequal += s.unequal;
+    acc.untied += s.untied;
+    acc.gap = std::max(acc.gap, s.gap);
+}
+
+// Per-layer Drafter stage test on an MTP golden set (prefill, decode, chain/2, chain/3).
+void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std::int64_t from_state) {
+    const Golden g = Golden::open(set_name);
+    const CeilingReport report = CeilingReport::open(set_name);
+    const auto precision = tq::ceiling_precision(report);
+    const int L = tq::kDrafterLayer;
+    const auto& emb = shared_embedding();
+
+    ttiom::dense::Config cfg{
+        .context_length = std::max<std::int64_t>(4096, g.end() + 64),
+        .chunk_tokens = 32,
+        .sessions = 1,
+        .fp32 = "hc,qsa,indexer,router",
+        .kv_format = "bfp8_b",
+        .drafter_hnorm = hnorm == q::DrafterHnorm::per_stream ? "per_stream" : "flat"};
+
+    q::RecipeOptions ropt{
+        .layers = std::vector<int>{39},
+        .top = true,
+        .allocate_state = true,
+        .drafter = &shared_drafter_gguf(),
+        .drafter_hnorm = hnorm};
+    q::Recipe recipe(shared_model_gguf(), cfg, precision, std::move(ropt));
+    ttiom::dense::Context ctx{
+        .device = td::device(),
+        .decode_rows = 32,
+        .chunk_tokens = 32,
+        .upload = {},
+        .upload_sharded = {},
+        .sweep_tokens = 32,
+        .engram_layers = {},
+        .gguf = &shared_model_gguf()};
+    ttiom::dense::MemoryReport mem;
+    recipe.load(ctx, mem);
+
+    DrafterOnlyMoe moe(td::device(), shared_drafter_gguf(), recipe.moe_shape());
+    ShapeEnv env{.device = td::device(), .R = 32, .config = cfg, .rows = 0, .step = 0};
+    q::Program backbone(env, recipe);
+    q::DrafterProgram drafter(env, recipe, backbone);
+    const std::vector<int> no_engram;
+    SegmentHooks hooks(moe, nullptr, env, backbone, no_engram);
+
+    // Points to capture and check (all core + mtp + top float points).
+    const std::vector<std::string> check_pts = {
+        "mtp.enorm",
+        "mtp.hnorm",
+        "mtp.emb",
+        "in",
+        "attn.x",
+        "attn.post",
+        "attn.y",
+        "mid",
+        "ffn.x",
+        "ffn.post",
+        "router.logits",
+        "shared.out",
+        "shared.gate",
+        "routed.out",
+        "ffn.y",
+        "out"};
+
+    const std::size_t row_bytes = emb.row_bytes();
+    std::vector<std::byte> e0_host(32 * row_bytes, std::byte{0});
+    const std::size_t sw = (q::kWidth / 2) + q::kExperts;
+    std::vector<float> staging_host(32 * sw, 0.0f);
+    std::vector<std::int32_t> own_picks(32 * tq::kPicks);
+    std::vector<float> own_weights(32 * tq::kPicks);
+    std::vector<std::int32_t> forced_picks(32 * tq::kPicks);
+    std::vector<float> forced_weights(32 * tq::kPicks);
+    std::vector<float> logits_row(static_cast<std::size_t>(tq::kVocab));
+
+    // Runs one Drafter step of `rows` rows (0..rows-1) with golden mtp.h, next_tokens, router.picks, indexer.topk.
+    auto run_step = [&](Phase phase,
+                        std::span<const std::int64_t> positions,
+                        std::span<const std::int32_t> next_tokens,
+                        const HostTensor<float>& golden_h,
+                        const HostTensor<std::int64_t>& golden_picks_t,
+                        const HostTensor<std::int64_t>& golden_topk_t,
+                        const std::function<HostTensor<float>(int, std::string_view)>& golden_pt,
+                        PhaseResults* acc,
+                        std::span<const int> tail_restore = {},
+                        std::span<const int> tail_save = {}) {
+        const int rows = static_cast<int>(positions.size());
+        REQUIRE(rows >= 1);
+        REQUIRE(rows <= 32);
+
+        // Prepare QsaRows and head_rows (all rows 0..rows-1).
+        std::vector<q::QsaRow> qsa_rows(static_cast<std::size_t>(rows));
+        std::vector<int> head_rows(static_cast<std::size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            qsa_rows[static_cast<std::size_t>(r)] = {
+                .row = r, .session = 0, .pos = positions[static_cast<std::size_t>(r)]};
+            head_rows[static_cast<std::size_t>(r)] = r;
+        }
+        // Upload E0.
+        std::fill(e0_host.begin(), e0_host.end(), std::byte{0});
+        emb.gather(next_tokens, std::span(e0_host).first(static_cast<std::size_t>(rows) * row_bytes));
+        ttnn::copy_to_device(
+            td::device().mesh_command_queue(0),
+            e0_host.data(),
+            drafter.e0(),
+            tt::tt_metal::BufferRegion(0, static_cast<std::size_t>(rows) * row_bytes));
+
+        drafter.set_tables(q::DrafterStepPlan{
+            .h_source = q::DrafterStepPlan::Source::none,
+            .qsa_rows = qsa_rows,
+            .head_rows = head_rows,
+            .save_out = false,
+            .tail_restore = tail_restore,
+            .tail_save = tail_save});
+        drafter.write_tables();
+
+        // Set up EagerMode overrides (mtp.h and indexer.own_picks) and probes.
+        EagerMode eager;
+        eager.override("mtp.h", L, golden_h.data);
+        // Convert golden indexer.topk to block picks [rows, 512].
+        std::vector<std::int32_t> block_picks;
+        block_picks.reserve(static_cast<std::size_t>(rows) * tq::kQsaPicks);
+        for (int r = 0; r < rows; ++r) {
+            const auto bp = tq::golden_block_picks(golden_topk_t.row(r), 0);
+            block_picks.insert(block_picks.end(), bp.begin(), bp.end());
+        }
+        eager.override(q::kQsaOwnPicks, L, std::move(block_picks));
+        if (acc != nullptr) {
+            for (const auto& pt : check_pts) {
+                eager.probe(pt, L);
+            }
+            eager.probe("router.probs", L);
+            eager.probe(q::kQsaOwnPicks, L);
+            eager.probe(q::kQsaOwnScores, L);
+            eager.probe("final.x", q::kTopLayer);
+        }
+        const Step eager_step{
+            .mode = Mode::Decode, .tokens = next_tokens, .start_pos = positions[0], .logits = Logits::None};
+        eager.step_begin(eager_step);
+
+        env.points = &eager;
+        env.rows = rows;
+        ++env.step;
+        drafter.segment_a();
+
+        // Read staging, compute own picks, compare against golden router.picks, then force golden picks.
+        ttnn::copy_to_host(
+            td::device().mesh_command_queue(0),
+            drafter.staging(),
+            reinterpret_cast<std::byte*>(staging_host.data()),
+            tt::tt_metal::BufferRegion(0, static_cast<std::size_t>(rows) * sw * sizeof(float)));
+        drafter.router().pick(
+            L,
+            std::span<const float>(staging_host).first(static_cast<std::size_t>(rows) * sw),
+            rows,
+            std::span(own_picks).first(static_cast<std::size_t>(rows) * tq::kPicks),
+            std::span(own_weights).first(static_cast<std::size_t>(rows) * tq::kPicks),
+            {},
+            {});
+
+        // Compute forced weights from device's own router.probs gathered at golden picks.
+        HostTensor<float> own_probs{{rows, tq::kExperts}, {}};
+        own_probs.data.resize(static_cast<std::size_t>(rows) * tq::kExperts);
+        for (int r = 0; r < rows; ++r) {
+            const float* probs = staging_host.data() + (static_cast<std::size_t>(r) * sw) + (q::kWidth / 2);
+            std::memcpy(
+                own_probs.data.data() + (static_cast<std::size_t>(r) * tq::kExperts),
+                probs,
+                tq::kExperts * sizeof(float));
+            double sum = 0.0;
+            const auto gp = golden_picks_t.row(r);
+            for (int j = 0; j < tq::kPicks; ++j) {
+                const std::int32_t e = static_cast<std::int32_t>(gp[static_cast<std::size_t>(j)]);
+                forced_picks[static_cast<std::size_t>(r * tq::kPicks + j)] = e;
+                sum += static_cast<double>(probs[e]);
+            }
+            for (int j = 0; j < tq::kPicks; ++j) {
+                const std::int32_t e = forced_picks[static_cast<std::size_t>(r * tq::kPicks + j)];
+                forced_weights[static_cast<std::size_t>(r * tq::kPicks + j)] =
+                    sum > 0.0 ? static_cast<float>(static_cast<double>(probs[e]) / sum) : 0.0f;
+            }
+        }
+
+        const Step dummy{.mode = Mode::Decode, .tokens = {}, .start_pos = 0, .logits = Logits::None};
+        const int variant = moe.route(MoeInput{
+            .step = dummy,
+            .layer = L,
+            .rows = rows,
+            .k = tq::kPicks,
+            .picks = std::span<const std::int32_t>(forced_picks).first(static_cast<std::size_t>(rows) * tq::kPicks),
+            .weights = std::span<const float>(forced_weights).first(static_cast<std::size_t>(rows) * tq::kPicks)});
+        env.variant = variant;
+        drafter.segment_b(hooks);
+        drafter.segment_h(hooks);
+        tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+        eager.step_end();
+        env.points = nullptr;
+
+        if (acc == nullptr) {
+            return;
+        }
+        // Record float points.
+        for (const auto& pt : check_pts) {
+            const auto got = eager.probed(pt, L);
+            const HostTensor<float> ref = golden_pt(L, pt);
+            auto& fa = acc->points[pt];
+            fa.got.insert(fa.got.end(), got.begin(), got.end());
+            fa.ref.insert(fa.ref.end(), ref.data.begin(), ref.data.end());
+        }
+        // Record final.x only where golden holds it (mtp-l1 holds top from 2496).
+        if (g.holds(tq::kTop, "final.x", positions[0], rows) || phase == Phase::Chain2 || phase == Phase::Chain3) {
+            const auto got = eager.probed("final.x", q::kTopLayer);
+            const HostTensor<float> ref = golden_pt(tq::kTop, "final.x");
+            if (ref.rows() == rows) {
+                auto& fa = acc->points["final.x"];
+                fa.got.insert(fa.got.end(), got.begin(), got.end());
+                fa.ref.insert(fa.ref.end(), ref.data.begin(), ref.data.end());
+            }
+        }
+        // Record own router.picks set stats (whole-layer: sees device's own ffn.x after BFP8_b QSA).
+        HostTensor<std::int64_t> own_picks_i64{{rows, tq::kPicks}, {}};
+        own_picks_i64.data.reserve(static_cast<std::size_t>(rows) * tq::kPicks);
+        for (int i = 0; i < rows * tq::kPicks; ++i) {
+            own_picks_i64.data.push_back(own_picks[static_cast<std::size_t>(i)]);
+        }
+        merge_sets(acc->router_picks, td::compare_topk_sets(golden_picks_t, own_picks_i64, own_probs, 0.0).stats());
+
+        // Also check router.picks on golden ffn.x (stage-level, matching test_moe_stages.cpp).
+        {
+            const HostTensor<float> ref_ffn_x = golden_pt(L, "ffn.x");
+            EagerMode r_eager;
+            r_eager.override("ffn.x", L, ref_ffn_x.data);
+            r_eager.step_begin(eager_step);
+            env.points = &r_eager;
+            env.rows = rows;
+            ++env.step;
+            env.point("ffn.x", L, drafter.buffers().ffn_x32);
+            ttnn::typecast(drafter.buffers().ffn_x32, ttnn::DataType::BFLOAT16, std::nullopt, drafter.buffers().ffn_x);
+            drafter.router().run(L);
+            tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+            r_eager.step_end();
+            env.points = nullptr;
+
+            ttnn::copy_to_host(
+                td::device().mesh_command_queue(0),
+                drafter.staging(),
+                reinterpret_cast<std::byte*>(staging_host.data()),
+                tt::tt_metal::BufferRegion(0, static_cast<std::size_t>(rows) * sw * sizeof(float)));
+            drafter.router().pick(
+                L,
+                std::span<const float>(staging_host).first(static_cast<std::size_t>(rows) * sw),
+                rows,
+                std::span(own_picks).first(static_cast<std::size_t>(rows) * tq::kPicks),
+                std::span(own_weights).first(static_cast<std::size_t>(rows) * tq::kPicks),
+                {},
+                {});
+            HostTensor<float> stage_probs{{rows, tq::kExperts}, {}};
+            stage_probs.data.resize(static_cast<std::size_t>(rows) * tq::kExperts);
+            HostTensor<std::int64_t> stage_picks{{rows, tq::kPicks}, {}};
+            stage_picks.data.resize(static_cast<std::size_t>(rows) * tq::kPicks);
+            for (int r = 0; r < rows; ++r) {
+                const float* probs = staging_host.data() + (static_cast<std::size_t>(r) * sw) + (q::kWidth / 2);
+                std::memcpy(
+                    stage_probs.data.data() + (static_cast<std::size_t>(r) * tq::kExperts),
+                    probs,
+                    tq::kExperts * sizeof(float));
+            }
+            for (int i = 0; i < rows * tq::kPicks; ++i) {
+                stage_picks.data[static_cast<std::size_t>(i)] = own_picks[static_cast<std::size_t>(i)];
+            }
+            merge_sets(
+                acc->stage_router_picks, td::compare_topk_sets(golden_picks_t, stage_picks, stage_probs, 0.0).stats());
+        }
+
+        // Record own indexer.topk set stats (block ids modulo ties of own scores).
+        {
+            const auto dev_picks = eager.probed_indices(q::kQsaOwnPicks, L);
+            const auto dev_scores_span = eager.probed(q::kQsaOwnScores, L);
+            const auto W = static_cast<std::int64_t>(eager.probed_width(q::kQsaOwnScores, L));
+            HostTensor<float> dev_scores{{rows, W}, {dev_scores_span.begin(), dev_scores_span.end()}};
+            HostTensor<std::int64_t> ref_blocks{{rows, tq::kQsaPicks}, {}};
+            HostTensor<std::int64_t> dev_blocks{{rows, tq::kQsaPicks}, {}};
+            ref_blocks.data.resize(static_cast<std::size_t>(rows) * tq::kQsaPicks, -1);
+            dev_blocks.data.resize(static_cast<std::size_t>(rows) * tq::kQsaPicks, -1);
+            for (int r = 0; r < rows; ++r) {
+                const auto gp = tq::golden_block_picks(golden_topk_t.row(r), 0);
+                const std::int64_t visible = (positions[static_cast<std::size_t>(r)] + 1) / tq::kBlock;
+                for (int j = 0; j < tq::kQsaPicks; ++j) {
+                    const auto u = static_cast<std::size_t>(r * tq::kQsaPicks + j);
+                    ref_blocks.data[u] = gp[static_cast<std::size_t>(j)];
+                    const std::int64_t v = dev_picks[u];
+                    dev_blocks.data[u] = (v >= 0 && v < visible && v < W) ? v : -1;
+                }
+            }
+            merge_sets(
+                acc->indexer_topk, td::compare_topk_sets(ref_blocks, dev_blocks, dev_scores, td::kTieTol).stats());
+        }
+
+        // Record logits KL and argmax (only for positions where golden holds logits).
+        const HostTensor<float> ref_logits = golden_pt(tq::kTop, "logits");
+        if (ref_logits.rows() == rows) {
+            for (int r = 0; r < rows; ++r) {
+                drafter.head().read_drafter_logits(r, logits_row);
+                const auto ref_r = ref_logits.row(r);
+                const auto kls = td::kl_full_vocab(ref_r, logits_row, tq::kVocab);
+                acc->kl.push_back(kls[0]);
+                acc->positions.push_back(positions[static_cast<std::size_t>(r)]);
+                acc->got_argmax.push_back(td::argmax(logits_row));
+                acc->ref_argmax.push_back(td::argmax(ref_r));
+            }
+        }
+        (void)phase;
+    };
+
+    // Helper to check a completed PhaseResults against CeilingReport bounds and print report_line.
+    auto check_phase = [&](Phase phase, const PhaseResults& res) {
+        std::cout << "=== drafter per-layer " << set_name << " " << tq::name(phase) << " ===\n";
+        for (const auto& [pt, fa] : res.points) {
+            const int layer = (pt == "final.x") ? tq::kTop : L;
+            const auto m = td::compare(fa.got, fa.ref);
+            const auto c = report.point(tq::Mode::PerLayer, phase, layer, pt);
+            const auto b = tq::point_bound(report, phase, layer, pt);
+            std::cout << tq::report_line(pt, m, c, b) << "\n";
+            CHECK(m.nonfinite_equal);
+            if (b) {
+                CAPTURE(set_name);
+                CAPTURE(tq::name(phase));
+                CAPTURE(pt);
+                CHECK(m.rel_l2 <= *b);
+            }
+        }
+        // router.picks: stage-level on golden ffn.x is bounded against untied_bound; whole-layer own router.picks
+        // (after BFP8_b QSA, whose KV noise is not in the fp32-QSA ceiling) is reported only, matching
+        // layer_drivers.cpp (user decision LAYERS rounds 1-3).
+        const double rp_bound = tq::untied_bound(report, phase, L, "router.picks");
+        const double rp_frac = res.router_picks.rows > 0 ? static_cast<double>(res.router_picks.untied) /
+                                                               static_cast<double>(res.router_picks.rows)
+                                                         : 0.0;
+        const double srp_frac = res.stage_router_picks.rows > 0 ? static_cast<double>(res.stage_router_picks.untied) /
+                                                                      static_cast<double>(res.stage_router_picks.rows)
+                                                                : 0.0;
+        std::cout << "router.picks (own whole-layer, reported only): untied " << res.router_picks.untied << "/"
+                  << res.router_picks.rows << " (" << rp_frac << ", gap " << res.router_picks.gap << ")\n";
+        std::cout << "router.picks (stage golden ffn.x): untied " << res.stage_router_picks.untied << "/"
+                  << res.stage_router_picks.rows << " (" << srp_frac << ", gap " << res.stage_router_picks.gap
+                  << ") | bound " << rp_bound << "\n";
+        CHECK(srp_frac <= rp_bound);
+
+        const double ix_bound = tq::untied_bound(report, phase, L, "indexer.topk");
+        const double ix_frac = res.indexer_topk.rows > 0 ? static_cast<double>(res.indexer_topk.untied) /
+                                                               static_cast<double>(res.indexer_topk.rows)
+                                                         : 0.0;
+        std::cout << "indexer.topk: untied " << res.indexer_topk.untied << "/" << res.indexer_topk.rows << " ("
+                  << ix_frac << ") | bound " << ix_bound << "\n";
+        CHECK(ix_frac <= ix_bound);
+
+        // Logits KL and confident top-1 against per-layer chained_bound.
+        const auto cb = tq::chained_bound(report, phase, tq::Mode::PerLayer);
+        double mean_kl = 0.0;
+        for (double v : res.kl) {
+            mean_kl += v;
+        }
+        mean_kl = res.kl.empty() ? 0.0 : mean_kl / static_cast<double>(res.kl.size());
+        std::int64_t conf_total = 0, conf_disagree = 0;
+        for (std::size_t i = 0; i < res.positions.size(); ++i) {
+            if (std::find(cb.top1_positions.begin(), cb.top1_positions.end(), res.positions[i]) !=
+                cb.top1_positions.end()) {
+                ++conf_total;
+                if (res.got_argmax[i] != res.ref_argmax[i]) {
+                    ++conf_disagree;
+                }
+            }
+        }
+        const double dis_frac =
+            conf_total > 0 ? static_cast<double>(conf_disagree) / static_cast<double>(conf_total) : 0.0;
+        std::cout << "logits: mean_kl " << mean_kl << " (bound " << cb.mean_kl << "), conf_disagree " << conf_disagree
+                  << "/" << conf_total << " (" << dis_frac << ", bound " << cb.top1_disagreement << ")\n";
+        CHECK(mean_kl <= cb.mean_kl);
+        CHECK(dis_frac <= cb.top1_disagreement);
+    };
+
+    // Helper: golden MTP next_tokens for positions [first, first + count).
+    // Uses g.tokens()[p + 1] (held for every position, including mtp-l1 before 2496 where top.safetensors is absent).
+    const auto& all_tokens = g.tokens();
+    auto golden_next_tokens = [&](std::int64_t first, int count) {
+        std::vector<std::int32_t> out(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const std::int64_t p = first + i;
+            if (p + 1 < static_cast<std::int64_t>(all_tokens.size())) {
+                out[static_cast<std::size_t>(i)] = all_tokens[static_cast<std::size_t>(p + 1)];
+            } else {
+                const auto ids = g.index_rows(tq::kTop, "ids", p, 1);
+                out[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(ids.data[0]);
+            }
+        }
+        return out;
+    };
+
+    // 1. Prefill [from_state, n_tokens) in steps of <= 32 rows.
+    if (from_state > 0) {
+        tq::load_qsa_rows(drafter.qsa_state(), q::kDrafterQsa, 0, tq::golden_qsa_rows(g, L, from_state));
+    }
+    PhaseResults prefill_res;
+    for (std::int64_t p = from_state; p < g.n_tokens(); p += 32) {
+        const int rows = static_cast<int>(std::min<std::int64_t>(32, g.n_tokens() - p));
+        std::vector<std::int64_t> pos(static_cast<std::size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            pos[static_cast<std::size_t>(r)] = p + r;
+        }
+        const auto toks = golden_next_tokens(p, rows);
+        const auto gh = g.rows(L, "mtp.h", p, rows);
+        const auto gp = g.index_rows(L, "router.picks", p, rows);
+        const auto gt = g.index_rows(L, "indexer.topk", p, rows);
+        run_step(
+            Phase::Prefill,
+            pos,
+            toks,
+            gh,
+            gp,
+            gt,
+            [&](int layer, std::string_view pt) {
+                if ((pt == "logits" || pt == "final.x") && !g.holds(tq::kTop, pt, p, rows)) {
+                    return HostTensor<float>{{0, pt == "logits" ? tq::kVocab : q::kWidth}, {}};
+                }
+                return g.rows(layer, pt, p, rows);
+            },
+            &prefill_res);
+    }
+    check_phase(Phase::Prefill, prefill_res);
+
+    // 2. Decode [n_tokens, end()) in steps of 1 row.
+    PhaseResults decode_res;
+    for (std::int64_t p = g.n_tokens(); p < g.end(); ++p) {
+        const std::int64_t pos[1] = {p};
+        const auto toks = golden_next_tokens(p, 1);
+        const auto gh = g.rows(L, "mtp.h", p, 1);
+        const auto gp = g.index_rows(L, "router.picks", p, 1);
+        const auto gt = g.index_rows(L, "indexer.topk", p, 1);
+        run_step(
+            Phase::Decode,
+            pos,
+            toks,
+            gh,
+            gp,
+            gt,
+            [&](int layer, std::string_view pt) { return g.rows(layer, pt, p, 1); },
+            &decode_res);
+    }
+    check_phase(Phase::Decode, decode_res);
+
+    // 3. Chains (chain/2 and chain/3) at all anchors.
+    const auto& anchors = g.anchors();
+    const auto& drafts = g.drafts().drafts;
+    const auto c2_h = g.chain_rows(2, L, "mtp.h");
+    const auto c2_picks = g.chain_index_rows(2, L, "router.picks");
+    const auto c2_topk = g.chain_index_rows(2, L, "indexer.topk");
+    const auto c3_h = g.chain_rows(3, L, "mtp.h");
+    const auto c3_picks = g.chain_index_rows(3, L, "router.picks");
+    const auto c3_topk = g.chain_index_rows(3, L, "indexer.topk");
+
+    // Preload chain float points once so per-anchor slice is zero-I/O.
+    std::map<std::string, HostTensor<float>> c2_pts, c3_pts;
+    for (const auto& pt : check_pts) {
+        if (g.holds_chain(2, L, pt)) {
+            c2_pts[pt] = g.chain_rows(2, L, pt);
+            c3_pts[pt] = g.chain_rows(3, L, pt);
+        }
+    }
+    c2_pts["final.x"] = g.chain_rows(2, tq::kTop, "final.x");
+    c3_pts["final.x"] = g.chain_rows(3, tq::kTop, "final.x");
+    const auto c2_logits = g.chain_rows(2, tq::kTop, "logits");
+    const auto c3_logits = g.chain_rows(3, tq::kTop, "logits");
+
+    auto slice_row_f = [](const HostTensor<float>& t, std::int64_t r) {
+        auto s = t.shape;
+        s[0] = 1;
+        const auto row = t.row(r);
+        return HostTensor<float>{std::move(s), {row.begin(), row.end()}};
+    };
+    auto slice_row_i = [](const HostTensor<std::int64_t>& t, std::int64_t r) {
+        auto s = t.shape;
+        s[0] = 1;
+        const auto row = t.row(r);
+        return HostTensor<std::int64_t>{std::move(s), {row.begin(), row.end()}};
+    };
+
+    // Rebuild L40 QSA state up to anchors[0].
+    if (from_state > 0) {
+        tq::load_qsa_rows(drafter.qsa_state(), q::kDrafterQsa, 0, tq::golden_qsa_rows(g, L, from_state));
+    }
+    for (std::int64_t p = from_state; p < anchors.front(); p += 32) {
+        const int rows = static_cast<int>(std::min<std::int64_t>(32, anchors.front() - p));
+        std::vector<std::int64_t> pos(static_cast<std::size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            pos[static_cast<std::size_t>(r)] = p + r;
+        }
+        run_step(
+            Phase::Prefill,
+            pos,
+            golden_next_tokens(p, rows),
+            g.rows(L, "mtp.h", p, rows),
+            g.index_rows(L, "router.picks", p, rows),
+            g.index_rows(L, "indexer.topk", p, rows),
+            {},
+            nullptr);
+    }
+
+    PhaseResults c2_res, c3_res;
+    const int sess0[1] = {0};
+    bool need_restore = false;
+    for (std::size_t ai = 0; ai < anchors.size(); ++ai) {
+        const std::int64_t A = anchors[ai];
+        // Fill row A (restoring tail if previous anchor drafted).
+        const std::int64_t pos_a[1] = {A};
+        run_step(
+            Phase::Prefill,
+            pos_a,
+            golden_next_tokens(A, 1),
+            g.rows(L, "mtp.h", A, 1),
+            g.index_rows(L, "router.picks", A, 1),
+            g.index_rows(L, "indexer.topk", A, 1),
+            {},
+            nullptr,
+            need_restore ? std::span<const int>(sess0, 1) : std::span<const int>{},
+            {});
+        // Chain step 2 at A + 1 (saves tail before writing!).
+        const std::int64_t pos_c2[1] = {A + 1};
+        const std::int32_t d1[1] = {drafts[ai][0]};
+        run_step(
+            Phase::Chain2,
+            pos_c2,
+            d1,
+            slice_row_f(c2_h, static_cast<std::int64_t>(ai)),
+            slice_row_i(c2_picks, static_cast<std::int64_t>(ai)),
+            slice_row_i(c2_topk, static_cast<std::int64_t>(ai)),
+            [&](int, std::string_view pt) {
+                return pt == "logits" ? slice_row_f(c2_logits, static_cast<std::int64_t>(ai))
+                                      : slice_row_f(c2_pts.at(std::string(pt)), static_cast<std::int64_t>(ai));
+            },
+            &c2_res,
+            {},
+            std::span<const int>(sess0, 1));
+        need_restore = true;
+        // Chain step 3 at A + 2.
+        const std::int64_t pos_c3[1] = {A + 2};
+        const std::int32_t d2[1] = {drafts[ai][1]};
+        run_step(
+            Phase::Chain3,
+            pos_c3,
+            d2,
+            slice_row_f(c3_h, static_cast<std::int64_t>(ai)),
+            slice_row_i(c3_picks, static_cast<std::int64_t>(ai)),
+            slice_row_i(c3_topk, static_cast<std::int64_t>(ai)),
+            [&](int, std::string_view pt) {
+                return pt == "logits" ? slice_row_f(c3_logits, static_cast<std::int64_t>(ai))
+                                      : slice_row_f(c3_pts.at(std::string(pt)), static_cast<std::int64_t>(ai));
+            },
+            &c3_res);
+    }
+    check_phase(Phase::Chain2, c2_res);
+    check_phase(Phase::Chain3, c3_res);
+}
+
+std::filesystem::path q8_model_path() {
+    if (const char* env = std::getenv("TTIOM_MODEL_Q8");
+        env != nullptr && env[0] != '\0') {  // NOLINT(concurrency-mt-unsafe)
+        const std::filesystem::path p(env);
+        if (!std::filesystem::is_regular_file(p)) {
+            std::cerr << "skipped: TTIOM_MODEL_Q8 not found at " << p.string() << "\n";
+            std::exit(77);
+        }
+        return p;
+    }
+    const std::filesystem::path m = ttiom::test::require_path("TTIOM_MODEL");
+    const std::filesystem::path sib = m.parent_path() / "qwen4-35b-a3b-q8_0.gguf";
+    if (std::filesystem::is_regular_file(sib)) {
+        return sib;
+    }
+    std::cerr << "skipped: qwen4-35b-a3b-q8_0.gguf not found at " << sib.string()
+              << " (set TTIOM_MODEL_Q8 to override)\n";
+    std::exit(77);
+}
+
+// Free run from the device's own Backbone streams on an MTP set (s1 or l1), checking chained_bound(Free).
+// Per Round 1 Q1 option 1, mtp-s1 free runs against qwen4-35b-a3b-q8_0.gguf (matching the bf16 ceiling assumptions
+// without MXFP4 FREE-KL-GAP); mtp-l1 free runs against TTIOM_MODEL (mxfp4).
+void run_drafter_free(std::string_view set_name, const std::filesystem::path& model_path = {}) {
+    const Golden g = Golden::open(set_name);
+    const CeilingReport report = CeilingReport::open(set_name);
+    const int L = tq::kDrafterLayer;
+    const auto& drafter_gguf = shared_drafter_gguf();
+
+    std::unique_ptr<ttiom::test::moe::MoeStepKit> kit;
+    tq::FullStack fs(tq::FullStackOptions{
+        .sessions = 1,
+        .context_length = std::max<std::int64_t>(4096, g.end() + 64),
+        .chunk_tokens = 32,
+        .model_path = model_path,
+        .drafter = &drafter_gguf,
+        .replay = true,
+        .moe = [&](const GgufSet& gguf) -> MoeHook& {
+            ttiom::test::moe::MoeStepOptions opt;
+            opt.moe.reproducible = true;
+            opt.moe.drafter = &drafter_gguf;
+            const ttiom::moe::MoeShape shape = q::moe_shape(q::Qwen4Args::from_gguf(gguf), 1);
+            kit = ttiom::test::moe::make_moe_step(gguf, shape, opt);
+            return kit->step();
+        }});
+    kit->step().load_initial_experts(true);
+    fs.reset(0);
+
+    const auto& tokens = g.tokens();
+    const auto& anchors = g.anchors();
+    const auto& drafts_ref = g.drafts().drafts;
+    const auto c2_logits = g.chain_rows(2, tq::kTop, "logits");
+    const auto c3_logits = g.chain_rows(3, tq::kTop, "logits");
+    std::vector<float> got_logits(static_cast<std::size_t>(tq::kVocab));
+
+    struct FreeAcc {
+        std::vector<double> kl;
+        std::vector<std::int64_t> positions, got_argmax, ref_argmax;
+    };
+    FreeAcc pre_acc, dec_acc, c2_acc, c3_acc;
+
+    auto record = [&](FreeAcc& a, std::int64_t pos, std::span<const float> ref_l) {
+        const auto kls = td::kl_full_vocab(ref_l, got_logits, tq::kVocab);
+        a.kl.push_back(kls[0]);
+        a.positions.push_back(pos);
+        a.got_argmax.push_back(td::argmax(got_logits));
+        a.ref_argmax.push_back(td::argmax(ref_l));
+    };
+
+    // Verify UsageProfile exposes row 40 (MoeStepKit uses shipped_only=true, so counts stay 0 here;
+    // host_moe_step_drafter verifies +1 per pick into row 40 with shipped_only=false).
+    CHECK(kit->profile().counts(static_cast<std::size_t>(L)).size() == static_cast<std::size_t>(tq::kExperts));
+
+    // Walk every position p = 0 .. end() - 1 through the Backbone (1-row steps on anchors, 32-row steps before
+    // anchors).
+    const std::int64_t first_anchor = anchors.front();
+    for (std::int64_t p = 0; p < first_anchor; p += 32) {
+        const int rows = static_cast<int>(std::min<std::int64_t>(32, first_anchor - p));
+        const std::span<const std::int32_t> tok_span(tokens.data() + p, static_cast<std::size_t>(rows));
+        fs.stack().run(Step{.mode = Mode::Prefill, .tokens = tok_span, .start_pos = p, .logits = Logits::None});
+        std::vector<std::int32_t> nxt(static_cast<std::size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            nxt[static_cast<std::size_t>(r)] = tokens[static_cast<std::size_t>(p + r + 1)];
+        }
+        const CatchUp cu{.session = 0, .first_row = 0, .rows = rows, .next_tokens = nxt, .draft = false};
+        fs.stack().drafter().catch_up(std::span(&cu, 1));
+    }
+
+    const int s0[1] = {0};
+    for (std::size_t ai = 0; ai < anchors.size(); ++ai) {
+        const std::int64_t A = anchors[ai];
+        const std::int32_t tok[1] = {tokens[static_cast<std::size_t>(A)]};
+        const Mode m = A < g.n_tokens() ? Mode::Prefill : Mode::Decode;
+        fs.stack().run(Step{.mode = m, .tokens = tok, .start_pos = A, .logits = Logits::None});
+        const auto ids = g.index_rows(tq::kTop, "ids", A, 1);
+        const std::int32_t nxt[1] = {static_cast<std::int32_t>(ids.data[0])};
+        const CatchUp cu{.session = 0, .first_row = 0, .rows = 1, .next_tokens = nxt, .draft = true};
+        fs.stack().drafter().catch_up(std::span(&cu, 1));
+        dt::read_drafter_logits(fs.stack(), 0, got_logits);
+        const auto ref_l = g.rows(tq::kTop, "logits", A, 1);
+        record(A < g.n_tokens() ? pre_acc : dec_acc, A, ref_l.row(0));
+
+        // Feed golden Drafts from drafts.json on chain rows (matching ceiling report's free mode, REFDATA.md).
+        const std::int32_t chain_toks[2] = {drafts_ref[ai][0], drafts_ref[ai][1]};
+        dt::set_drafter_chain_tokens(fs.stack(), chain_toks);
+        std::vector<std::int32_t> d2(2);
+        fs.stack().drafter().draft(s0, 2, d2);
+        dt::read_drafter_logits(fs.stack(), 0, got_logits);
+        record(c2_acc, A + 1, c2_logits.row(static_cast<std::int64_t>(ai)));
+
+        std::vector<std::int32_t> d3(3);
+        fs.stack().drafter().draft(s0, 3, d3);
+        dt::read_drafter_logits(fs.stack(), 0, got_logits);
+        record(c3_acc, A + 2, c3_logits.row(static_cast<std::int64_t>(ai)));
+        dt::set_drafter_chain_tokens(fs.stack(), {});
+    }
+
+    auto check_free = [&](Phase ph, const FreeAcc& a) {
+        const auto cb = tq::chained_bound(report, ph, tq::Mode::Free);
+        double mean_kl = 0.0;
+        for (double v : a.kl) {
+            mean_kl += v;
+        }
+        mean_kl = a.kl.empty() ? 0.0 : mean_kl / static_cast<double>(a.kl.size());
+        std::int64_t conf_total = 0, conf_disagree = 0;
+        for (std::size_t i = 0; i < a.positions.size(); ++i) {
+            if (std::find(cb.top1_positions.begin(), cb.top1_positions.end(), a.positions[i]) !=
+                cb.top1_positions.end()) {
+                ++conf_total;
+                if (a.got_argmax[i] != a.ref_argmax[i]) {
+                    ++conf_disagree;
+                }
+            }
+        }
+        const double dis = conf_total > 0 ? static_cast<double>(conf_disagree) / static_cast<double>(conf_total) : 0.0;
+        std::cout << "drafter free " << set_name << " " << tq::name(ph) << ": mean_kl " << mean_kl << " (bound "
+                  << cb.mean_kl << "), conf_disagree " << conf_disagree << "/" << conf_total << " (" << dis
+                  << ", bound " << cb.top1_disagreement << ")\n";
+        CHECK(mean_kl <= cb.mean_kl);
+        CHECK(dis <= cb.top1_disagreement);
+    };
+    check_free(Phase::Prefill, pre_acc);
+    check_free(Phase::Decode, dec_acc);
+    check_free(Phase::Chain2, c2_acc);
+    check_free(Phase::Chain3, c3_acc);
+    (void)L;
+}
+
+}  // namespace
+
+TEST_SUITE("fast") {
+    TEST_CASE("drafter stage: mtp-s1 per-layer (prefill, decode, chain/2, chain/3)") {
+        run_drafter_per_layer("mtp-s1", q::DrafterHnorm::flat, 0);
+    }
+}
+
+TEST_SUITE("full") {
+    TEST_CASE("drafter stage full: mtp-s1-ps per-layer (per_stream)") {
+        run_drafter_per_layer("mtp-s1-ps", q::DrafterHnorm::per_stream, 0);
+    }
+    TEST_CASE("drafter stage full: mtp-l1 per-layer from state 2048") {
+        run_drafter_per_layer("mtp-l1", q::DrafterHnorm::flat, 2048);
+    }
+    TEST_CASE("drafter stage full: mtp-s1 free from device Backbone streams (q8_0)") {
+        run_drafter_free("mtp-s1", q8_model_path());
+    }
+    TEST_CASE("drafter stage full: mtp-l1 free from device Backbone streams") { run_drafter_free("mtp-l1"); }
+}
+
+TEST_SUITE("bench" * doctest::skip()) {
+    TEST_CASE(
+        "drafter bench: 1-session 128k trace, speed (catch_up(4)+draft(3) <= 15 ms), plain decode, 8-session trace") {
+        const auto& drafter_gguf = shared_drafter_gguf();
+        auto pct = [](std::vector<double> v, double p) {
+            std::sort(v.begin(), v.end());
+            const std::size_t idx = std::min(v.size() - 1, static_cast<std::size_t>(p * static_cast<double>(v.size())));
+            return v[idx];
+        };
+
+        // 1. Plain decode baseline WITHOUT Drafter (1 Session, 128k, MXFP4, traced, 250 reps).
+        double base_decode_ms = 0.0;
+        {
+            std::unique_ptr<ttiom::test::moe::MoeStepKit> kit;
+            tq::FullStack fs(tq::FullStackOptions{
+                .sessions = 1,
+                .context_length = 131072,
+                .chunk_tokens = 2048,
+                .drafter = nullptr,
+                .replay = true,
+                .moe = [&](const GgufSet& gguf) -> MoeHook& {
+                    ttiom::test::moe::MoeStepOptions opt;
+                    opt.moe.reproducible = true;
+                    const ttiom::moe::MoeShape shape = q::moe_shape(q::Qwen4Args::from_gguf(gguf), 0);
+                    kit = ttiom::test::moe::make_moe_step(gguf, shape, opt);
+                    return kit->step();
+                }});
+            kit->step().load_initial_experts(true);
+            fs.reset(0);
+            std::int32_t tok = 100;
+            for (int i = 0; i < 20; ++i) {
+                fs.stack().run(
+                    Step{.mode = Mode::Decode, .tokens = std::span(&tok, 1), .start_pos = i, .logits = Logits::Last});
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 20; i < 270; ++i) {
+                fs.stack().run(
+                    Step{.mode = Mode::Decode, .tokens = std::span(&tok, 1), .start_pos = i, .logits = Logits::Last});
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            base_decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 250.0;
+            std::cout << "BENCH plain decode (no drafter, 1s 128k): " << base_decode_ms << " ms/tok ("
+                      << (1000.0 / base_decode_ms) << " tok/s), traces " << fs.traces().total_bytes << " B\n"
+                      << std::flush;
+        }
+
+        // 2. With Drafter (1 Session, 128k, MXFP4, traced): trace region, plain decode, and Drafter speed (250 reps).
+        {
+            std::unique_ptr<ttiom::test::moe::MoeStepKit> kit;
+            tq::FullStack fs(tq::FullStackOptions{
+                .sessions = 1,
+                .context_length = 131072,
+                .chunk_tokens = 2048,
+                .drafter = &drafter_gguf,
+                .replay = true,
+                .moe = [&](const GgufSet& gguf) -> MoeHook& {
+                    ttiom::test::moe::MoeStepOptions opt;
+                    opt.moe.reproducible = true;
+                    opt.moe.drafter = &drafter_gguf;
+                    const ttiom::moe::MoeShape shape = q::moe_shape(q::Qwen4Args::from_gguf(gguf), 1);
+                    kit = ttiom::test::moe::make_moe_step(gguf, shape, opt);
+                    return kit->step();
+                }});
+            kit->step().load_initial_experts(true);
+            const std::uint64_t tr1 = fs.traces().total_bytes;
+            std::cout << "BENCH 1-session 128k traces: " << tr1 << " B ("
+                      << (static_cast<double>(tr1) / (1024.0 * 1024.0))
+                      << " MiB), 1.5x = " << (1.5 * static_cast<double>(tr1) / (1024.0 * 1024.0)) << " MiB\n"
+                      << std::flush;
+            CHECK(static_cast<double>(tr1) * 1.5 <= 256.0 * 1024.0 * 1024.0);
+
+            // Plain decode WITH Drafter open (250 reps).
+            fs.reset(0);
+            std::int32_t tok = 100;
+            for (int i = 0; i < 20; ++i) {
+                fs.stack().run(
+                    Step{.mode = Mode::Decode, .tokens = std::span(&tok, 1), .start_pos = i, .logits = Logits::Last});
+            }
+            const auto dt0 = std::chrono::steady_clock::now();
+            for (int i = 20; i < 270; ++i) {
+                fs.stack().run(
+                    Step{.mode = Mode::Decode, .tokens = std::span(&tok, 1), .start_pos = i, .logits = Logits::Last});
+            }
+            const auto dt1 = std::chrono::steady_clock::now();
+            const double with_decode_ms = std::chrono::duration<double, std::milli>(dt1 - dt0).count() / 250.0;
+            const double diff_pct = 100.0 * (with_decode_ms - base_decode_ms) / base_decode_ms;
+            std::cout << "BENCH plain decode (with drafter, 1s 128k): " << with_decode_ms << " ms/tok ("
+                      << (1000.0 / with_decode_ms) << " tok/s), delta " << diff_pct << "%\n"
+                      << std::flush;
+
+            // Drafter catch_up(4 rows, draft=true) + draft(k=3) speed (20 warm-up + 250 reps).
+            fs.reset(0);
+            const std::vector<std::int32_t> tok4{100, 101, 102, 103};
+            const std::vector<std::int32_t> nxt4{101, 102, 103, 104};
+            const int s0[1] = {0};
+            std::vector<std::int32_t> out3(3);
+            std::vector<double> cu_ms, dr_ms, tot_ms;
+            cu_ms.reserve(250);
+            dr_ms.reserve(250);
+            tot_ms.reserve(250);
+            for (int rep = 0; rep < 270; ++rep) {
+                const std::int64_t pos = static_cast<std::int64_t>(rep) * 4;
+                fs.stack().run(Step{.mode = Mode::Prefill, .tokens = tok4, .start_pos = pos, .logits = Logits::None});
+                tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+                const CatchUp cu{.session = 0, .first_row = 0, .rows = 4, .next_tokens = nxt4, .draft = true};
+                const auto t0 = std::chrono::steady_clock::now();
+                fs.stack().drafter().catch_up(std::span(&cu, 1));
+                const auto t1 = std::chrono::steady_clock::now();
+                fs.stack().drafter().draft(s0, 3, out3);
+                const auto t2 = std::chrono::steady_clock::now();
+                if (rep >= 20) {
+                    cu_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                    dr_ms.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
+                    tot_ms.push_back(std::chrono::duration<double, std::milli>(t2 - t0).count());
+                }
+            }
+            const double p50_cu = pct(cu_ms, 0.50), p90_cu = pct(cu_ms, 0.90);
+            const double p50_dr = pct(dr_ms, 0.50), p90_dr = pct(dr_ms, 0.90);
+            const double p50_tot = pct(tot_ms, 0.50), p90_tot = pct(tot_ms, 0.90);
+            std::cout << "BENCH drafter (1s 128k MXFP4, 250 reps):\n"
+                      << "  catch_up(4, draft=true): p50 " << p50_cu << " ms, p90 " << p90_cu << " ms\n"
+                      << "  draft(k=3) [2 fwds]:     p50 " << p50_dr << " ms, p90 " << p90_dr << " ms (per fwd p50 "
+                      << (p50_dr / 2.0) << " ms, p90 " << (p90_dr / 2.0) << " ms)\n"
+                      << "  total catch_up+draft:    p50 " << p50_tot << " ms, p90 " << p90_tot
+                      << " ms (bound <= 15 ms)\n"
+                      << std::flush;
+            CHECK(p50_tot <= 15.0);
+        }
+
+        // 3. 8 Sessions, 128k, MXFP4: trace region check.
+        {
+            std::unique_ptr<ttiom::test::moe::MoeStepKit> kit;
+            tq::FullStack fs(tq::FullStackOptions{
+                .sessions = 8,
+                .context_length = 131072,
+                .chunk_tokens = 2048,
+                .drafter = &drafter_gguf,
+                .replay = true,
+                .moe = [&](const GgufSet& gguf) -> MoeHook& {
+                    ttiom::test::moe::MoeStepOptions opt;
+                    opt.moe.reproducible = true;
+                    opt.moe.drafter = &drafter_gguf;
+                    const ttiom::moe::MoeShape shape = q::moe_shape(q::Qwen4Args::from_gguf(gguf), 1);
+                    kit = ttiom::test::moe::make_moe_step(gguf, shape, opt);
+                    return kit->step();
+                }});
+            const std::uint64_t tr8 = fs.traces().total_bytes;
+            std::cout << "BENCH 8-session 128k traces: " << tr8 << " B ("
+                      << (static_cast<double>(tr8) / (1024.0 * 1024.0))
+                      << " MiB), 1.5x = " << (1.5 * static_cast<double>(tr8) / (1024.0 * 1024.0)) << " MiB\n"
+                      << std::flush;
+            CHECK(static_cast<double>(tr8) * 1.5 <= 256.0 * 1024.0 * 1024.0);
+        }
+    }
+}

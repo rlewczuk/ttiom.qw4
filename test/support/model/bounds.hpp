@@ -59,7 +59,7 @@ double free_kl_bound(double c, double h);
 // layer and point; point_bound returns nullopt for a reported-only point before it looks.
 std::optional<double> point_bound(const CeilingReport& report, Phase phase, int layer, std::string_view point);
 double untied_bound(const CeilingReport& report, Phase phase, int layer, std::string_view point);
-ChainedBound chained_bound(const CeilingReport& report, Phase phase);
+ChainedBound chained_bound(const CeilingReport& report, Phase phase, Mode mode = Mode::Free);
 
 // "<what>: rel_l2 %.3e max_abs %.3e pcc %.6f | ceiling rel_l2 %.3e max_abs %.3e | bound %.3e", with "ceiling —"
 // without c and "reported only" without a bound: a device test prints it for every point it compares.

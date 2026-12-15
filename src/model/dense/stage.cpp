@@ -138,6 +138,12 @@ const ttnn::Tensor* StageEnv::first_loaded(std::string_view name, std::span<cons
         }
         return nullptr;
     }
+    if (options.layers) {
+        for (const int L : *options.layers) {
+            return &weights.at(L, name);
+        }
+        return nullptr;
+    }
     for (int L = 0; L < args.num_hidden_layers; ++L) {
         if (loaded(L)) {
             return &weights.at(L, name);

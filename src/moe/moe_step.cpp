@@ -77,6 +77,8 @@ struct MoeStep::Impl {
     std::unique_ptr<moe::ColdSeam> cold;
     std::unique_ptr<moe::DeviceWork> work;
     std::unique_ptr<DrafterExperts> drafter;  // before the Expert Cache's budget; device-resident, outside the tiers
+    std::unique_ptr<moe::HotSeam> drafter_hot;
+    std::vector<placement::Expert> drafter_experts_buf;
     std::unique_ptr<moe::CacheSeam> cache;
     std::unique_ptr<moe::ReaderSeam> wave_reader;  // the job's wave reads (WAVES)
     std::unique_ptr<moe::HostSeam> host;
@@ -363,6 +365,7 @@ struct MoeStep::Impl {
     Impl& operator=(const Impl&) = delete;
 
     bool fixed() const { return options.reproducible || options.forced.has_value(); }
+    bool is_drafter_layer(int layer) const { return shape.drafter_layers == 1 && layer == shape.backbone_layers; }
     perf::Breakdown* bd() const { return options.breakdown; }
     int shape_rows(int rows) const { return rows <= decode_rows ? decode_rows : chunk_tokens; }
 
@@ -397,6 +400,12 @@ struct MoeStep::Impl {
         work = backend->make_device_work(decode_rows, chunk_tokens, w_max);
         if (options.drafter != nullptr) {  // also before the budget: the Expert Cache's "auto" is what remains
             drafter = backend->make_drafter(*options.drafter);
+            drafter_hot = backend->make_drafter_hot(decode_rows, drafter.get());
+            if (drafter_hot) {
+                const auto slots = static_cast<std::uint16_t>(shape.experts);
+                drafter_hot->allocate_scan(std::span(&slots, 1), 1);
+            }
+            drafter_experts_buf.reserve(static_cast<std::size_t>(decode_rows) * dims.picks);
         }
         const placement::CardBudget budgets = backend->budgets();
         placement = options.forced ? check_forced(*options.forced, budgets) : settle(budgets);
@@ -1321,10 +1330,63 @@ struct MoeStep::Impl {
         }
     }
 
+    int route_drafter(const dense::MoeInput& in) {
+        if (in.k != dims.picks || in.chunks != 1 || in.rows < 0 || in.rows > decode_rows) {
+            throw std::invalid_argument(
+                "MoeStep::route: drafter layer " + std::to_string(in.layer) + " invalid k=" + std::to_string(in.k) +
+                " rows=" + std::to_string(in.rows) + " chunks=" + std::to_string(in.chunks));
+        }
+        if (!in.active_rows.empty() && static_cast<int>(in.active_rows.size()) != in.rows) {
+            throw std::invalid_argument("MoeStep::route: drafter active_rows size mismatch");
+        }
+        const auto n = static_cast<std::size_t>(in.rows) * static_cast<std::size_t>(in.k);
+        if (in.picks.size() < n || in.weights.size() < n) {
+            throw std::invalid_argument("MoeStep::route: drafter picks/weights too small");
+        }
+        hot_picks.clear();
+        drafter_experts_buf.clear();
+        for (int r = 0; r < in.rows; ++r) {
+            const int dev_row = in.active_rows.empty() ? r : in.active_rows[static_cast<std::size_t>(r)];
+            if (dev_row < 0 || dev_row >= decode_rows) {
+                throw std::invalid_argument("MoeStep::route: drafter row " + std::to_string(dev_row) + " out of range");
+            }
+            for (int j = 0; j < in.k; ++j) {
+                const std::size_t idx =
+                    (static_cast<std::size_t>(r) * static_cast<std::size_t>(in.k)) + static_cast<std::size_t>(j);
+                const std::int32_t e = in.picks[idx];
+                if (e < 0 || e >= dims.experts) {
+                    throw std::invalid_argument(
+                        "MoeStep::route: drafter expert " + std::to_string(e) + " out of range");
+                }
+                hot_picks.push_back(HotPick{
+                    .row = dev_row,
+                    .expert = static_cast<std::int16_t>(e),
+                    .slot = static_cast<std::int16_t>(e),
+                    .weight = in.weights[idx]});
+                drafter_experts_buf.push_back(static_cast<placement::Expert>(e));
+            }
+        }
+        if (in.rows > 0) {
+            placement::LayerStep ls{};
+            ls.layer = static_cast<std::uint16_t>(in.layer);
+            ls.tokens = static_cast<std::uint32_t>(in.rows);
+            ls.experts = drafter_experts_buf;
+            profile.count(ls);
+        }
+        if (!drafter_hot) {
+            return 0;
+        }
+        drafter_hot->write_picks(0, decode_rows, hot_picks, 0);
+        return drafter_hot->variant(0);
+    }
+
     // Cold first (docs/architecture.md § 3.2): with overlap on, the Cold job starts here, before the L2 write and
     // B_L's enqueue, with the write gate still closed; cold() opens the gate, waits for it and closes the gate.
     // Returns segment B_L's variant: the Hot tables' (HotExpertFfn::variant) after a 32-row write, else 0.
     int route(const dense::MoeInput& in) {
+        if (is_drafter_layer(in.layer)) {
+            return route_drafter(in);
+        }
         // The buffers are sized from Backend::dims(); DENSE's k and layer come from the Device Pack.
         if (in.k != dims.picks || in.layer < 0 || in.layer >= dims.layers) {
             throw std::invalid_argument(
@@ -1348,6 +1410,9 @@ struct MoeStep::Impl {
     int variants(int layer) const {
         if (!hot) {
             throw std::logic_error("MoeStep::variants: before prepare()");
+        }
+        if (is_drafter_layer(layer)) {
+            return drafter_hot ? drafter_hot->variants(0) : 1;
         }
         return hot->variants(layer);
     }
@@ -1695,6 +1760,14 @@ struct MoeStep::Impl {
 
     void hot_phase(const dense::MoeDeviceInput& in) {
         const int R = static_cast<int>(in.x.logical_shape()[-2]);
+        if (is_drafter_layer(in.layer)) {
+            if (drafter_hot) {
+                const SlotTensors empty_slots;
+                const SlotTensors& s = drafter ? drafter->slots() : empty_slots;
+                drafter_hot->enqueue(0, s, in.x, work->hot_sum(R, 0), 0, in.variant);
+            }
+            return;
+        }
         if (placement.slots[in.layer] > 0) {
             if (R > decode_rows && (!pending || pending->layer != in.layer)) {
                 // Open's warm-up (docs/architecture.md § 6.3) runs the chunk shape with no route: one pick of weight
@@ -2252,7 +2325,12 @@ void MoeStep::cold(const dense::MoeInput& in) { impl_->cold_phase(in); }
 void MoeStep::cold_sum(const dense::MoeInput& in) { impl_->cold_sum(in); }
 
 void MoeStep::combine(const dense::MoeDeviceInput& in, ttnn::Tensor& out) {
-    impl_->work->combine(static_cast<int>(in.x.logical_shape()[-2]), in.chunk, out);
+    const int R = static_cast<int>(in.x.logical_shape()[-2]);
+    if (impl_->is_drafter_layer(in.layer)) {
+        impl_->work->copy_hot(R, in.chunk, out);
+        return;
+    }
+    impl_->work->combine(R, in.chunk, out);
 }
 
 void MoeStep::end(const dense::Step& step) { impl_->end(step); }

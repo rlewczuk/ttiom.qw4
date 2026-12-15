@@ -19,6 +19,8 @@ inline constexpr int kPostWidth = 128;  // the posts: stream s's at column 32s
 class Buffers {
 public:
     Buffers(ttnn::MeshDevice&, int R);
+    // Drafter buffers at R = 32: own e0, streams, mid; shares all other scratch with `share`.
+    Buffers(const Buffers& share, ttnn::MeshDevice&);
     Buffers(const Buffers&) = delete;
     Buffers& operator=(const Buffers&) = delete;
 

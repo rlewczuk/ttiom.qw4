@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -15,12 +16,12 @@
 
 namespace ttiom::dense {
 
-// One Traced Segment of the 32-row step (docs/architecture.md § 6.1): A_L and B_L per layer, then H. B_L has
-// variants, one capture each (MoeHook::variants): 0 in the step order, the others beside it.
+// One Traced Segment of the 32-row step (docs/architecture.md § 6.1): A_L and B_L per layer, then H, plus optional
+// Drafter segments D_A, D_B (variants 0..n-1) and D_H.
 struct SegmentId {
-    enum class Kind : std::uint8_t { A, B, H } kind;
-    int layer;        // H: the layer count
-    int variant = 0;  // B only
+    enum class Kind : std::uint8_t { A, B, H, D_A, D_B, D_H } kind;
+    int layer;        // H / D_*: the backbone layer count
+    int variant = 0;  // B and D_B only
 };
 
 inline constexpr int kDecodeRows = 32;  // the step shape the segments are traced and replayed at
@@ -51,11 +52,13 @@ public:
     Traces& operator=(const Traces&) = delete;
     ~Traces();  // waits for CQ0, then releases each capture
 
-    // run(id) eagerly for every segment in segment_order(layers) and for B_L's variants 1 .. variants(L) − 1 (none
-    // without `variants`), then again for each inside a capture on CQ0, the variants after the step order (all
-    // warm-ups before the first capture: docs/architecture.md § 4.3 item 5). A capture past the trace region throws
-    // std::runtime_error naming the segment, the sizes and device.trace_region_mib, after releasing every capture made.
-    void capture(const std::function<void(SegmentId)>& run, const std::function<int(int layer)>& variants = {});
+    // run(id) eagerly for every segment in segment_order(layers), B_L's variants 1 .. variants(L) − 1, and (when
+    // drafter_b_variants > 0) D_A, D_B variants 0 .. drafter_b_variants − 1, D_H; then again for each inside a capture
+    // on CQ0 (all warm-ups before the first capture: docs/architecture.md § 4.3 item 5).
+    void capture(
+        const std::function<void(SegmentId)>& run,
+        const std::function<int(int layer)>& variants = {},
+        int drafter_b_variants = 0);
     // execute_trace on CQ0, non-blocking; throws std::out_of_range before capture() and for a variant not captured
     void replay(SegmentId);
     const TraceStats& stats() const { return stats_; }
@@ -71,6 +74,9 @@ private:
     int layers_;
     std::vector<ttnn::MeshTraceId> ids_;  // segment_order(layers_) index: A_L 2L, B_L 2L + 1, H 2 · layers
     std::vector<std::vector<ttnn::MeshTraceId>> variant_ids_;  // per layer, B_L's variants 1, 2, …
+    std::optional<ttnn::MeshTraceId> drafter_a_;
+    std::vector<ttnn::MeshTraceId> drafter_b_;  // D_B variants 0, 1, …
+    std::optional<ttnn::MeshTraceId> drafter_h_;
     TraceStats stats_;
 };
 

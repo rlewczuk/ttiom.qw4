@@ -394,6 +394,35 @@ TEST_SUITE("host") {
         check_tables(q::qsa_tables(s.step(), kR, kSets, kS), Want(kR), 1, 0);
     }
 
+    TEST_CASE("qsa_tables_rows: sparse device rows map pool_sources and kv_rows to their device row") {
+        const std::vector<q::QsaRow> rows{
+            {.row = 4, .session = 1, .pos = 2}, {.row = 5, .session = 1, .pos = 3}, {.row = 9, .session = 3, .pos = 7}};
+        const q::QsaTables t = q::qsa_tables_rows(rows, kR, kSets, kS, 4);
+        CHECK(t.kv_start == 64);
+        CHECK(t.kv_len == 3 * 64 + 2);
+        // Inactive row 0 is padding.
+        CHECK(t.kv_rows[0] == ttiom::ops::skip_row);
+        CHECK(t.tail_rows[0] == ttiom::ops::skip_row);
+        // Session 1 row 5 (pos 3) closes block 0 using tails 0,1 and sparse rows 4,5.
+        CHECK(t.positions[4] == 2);
+        CHECK(t.positions[5] == 3);
+        CHECK(t.pooled_rows[5] == 64);
+        CHECK(t.pool_sources[5 * 4 + 0] == kR + 4 * 1 + 0);
+        CHECK(t.pool_sources[5 * 4 + 1] == kR + 4 * 1 + 1);
+        CHECK(t.pool_sources[5 * 4 + 2] == 4);
+        CHECK(t.pool_sources[5 * 4 + 3] == 5);
+        // Session 3 row 9 (pos 7) closes block 1 using tails 0,1,2 and sparse row 9.
+        CHECK(t.pooled_rows[9] == 3 * 64 + 1);
+        CHECK(t.pool_sources[9 * 4 + 3] == 9);
+        CHECK(t.list_tails[9 * 2 + 0] == 3 * 64 + 2);
+        CHECK(t.list_tails[9 * 2 + 1] == 0);
+        // Refuses duplicate or out-of-range device rows.
+        const std::vector<q::QsaRow> dup{{.row = 4, .session = 0, .pos = 0}, {.row = 4, .session = 0, .pos = 1}};
+        CHECK_THROWS_AS((void)q::qsa_tables_rows(dup, kR, kSets, kS, 4), std::invalid_argument);
+        const std::vector<q::QsaRow> oob{{.row = kR, .session = 0, .pos = 0}};
+        CHECK_THROWS_AS((void)q::qsa_tables_rows(oob, kR, kSets, kS, 4), std::invalid_argument);
+    }
+
     TEST_CASE("qsa_tables: refusals") {
         const auto refused = [](const StepOf& s, int R = kR, std::int64_t S = kS) {
             CHECK_THROWS_AS((void)q::qsa_tables(s.step(), R, kSets, S), std::invalid_argument);

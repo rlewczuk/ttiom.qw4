@@ -74,7 +74,10 @@ struct FullStackOptions {
     int verify_rows = 0;                     // dense::Config::verify_rows; 0: no Verify Windows
     std::optional<std::string> fp32{};       // qwen4.fp32 in Config::model_keys; nullopt: the registry default
     std::optional<std::string> kv_format{};  // qwen4.kv_format likewise
-    bool replay = true;                      // dense::testing::set_replay after open
+    std::optional<std::string> drafter_hnorm{};
+    std::filesystem::path model_path{};  // empty: TTIOM_MODEL
+    const GgufSet* drafter = nullptr;    // optional Drafter GgufSet (outlives FullStack)
+    bool replay = true;                  // dense::testing::set_replay after open
     // The stack's MoE hook, made after the GgufSet opens and before LayerStack::open (it outlives the stack); empty:
     // the stack's own ZeroMoe.
     std::function<ttiom::dense::MoeHook&(const GgufSet&)> moe{};

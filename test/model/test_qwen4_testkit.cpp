@@ -430,13 +430,13 @@ CeilingLogits logits_c(int n, double mean_kl, std::int64_t confident, double con
 }  // namespace
 
 TEST_SUITE("bounds") {
-    TEST_CASE("per-layer float points: max(8.8e-2, 4c) for out and mid, max(5e-2, 4c) otherwise") {
-        for (const char* point : {"out", "mid"}) {
+    TEST_CASE("per-layer float points: max(8.8e-2, 4c) for mtp.h, in, mid, out; max(5e-2, 4c) otherwise") {
+        for (const char* point : {"out", "mid", "in", "mtp.h"}) {
             CHECK(*point_bound(point, 1e-2) == 8.8e-2);
             CHECK(*point_bound(point, 3e-2) == doctest::Approx(1.2e-1));
             CHECK(*point_bound(point, 0) == 8.8e-2);
         }
-        for (const char* point : {"attn.y", "gdn.core", "qsa.k", "router.logits", "final.x", "in"}) {
+        for (const char* point : {"attn.y", "gdn.core", "qsa.k", "router.logits", "final.x"}) {
             CHECK(*point_bound(point, 1e-2) == 5e-2);
             CHECK(*point_bound(point, 2e-2) == doctest::Approx(8e-2));
         }
@@ -677,6 +677,76 @@ TEST_SUITE("checks") {
         checks::check_run(tiny(), report(), free);
         // the tiny config's budget 16 (4 blocks of 4): sparse past position 19; the set holds L3's rows from 40
         checks::check_sparse_topk(tiny(), 3, 40, 16, 4);
+    }
+
+    TEST_CASE("MTP reader, ceiling report, bounds and selections on committed mtp-tiny and mtp-tiny-ps") {
+        for (const char* set_name : {"mtp-tiny", "mtp-tiny-ps"}) {
+            CAPTURE(set_name);
+            const Golden g = Golden::open(set_name, TTIOM_QWEN4_GOLDEN_TINY);
+            CHECK(g.is_mtp());
+            CHECK(g.base() == "tiny");
+            CHECK(g.hnorm() == (std::string(set_name) == "mtp-tiny" ? "flat" : "per_stream"));
+            REQUIRE(g.anchors().size() == 7);
+            CHECK(g.anchors().front() == 44);
+            CHECK(g.anchors().back() == 50);
+            const MtpDrafts& d = g.drafts();
+            CHECK(d.anchors == g.anchors());
+            REQUIRE(d.drafts.size() == 7);
+            REQUIRE(d.margins.size() == 7);
+            for (std::size_t i = 0; i < 7; ++i) {
+                CHECK(d.drafts[i].size() == 3);
+                CHECK(d.margins[i].size() == 3);
+            }
+            // Prefill + decode L04 and top points.
+            CHECK(g.holds(4, "mtp.h", 40, 11));
+            CHECK(g.holds(4, "in", 40, 11));
+            CHECK(g.holds(4, "out", 40, 11));
+            CHECK(g.holds(kTop, "final.x", 40, 11));
+            CHECK(g.holds(kTop, "logits", 40, 11));
+            // Chain 2 and 3 points.
+            for (const int step : {2, 3}) {
+                CHECK(g.holds_chain(step, 4, "mtp.h"));
+                CHECK(g.holds_chain(step, 4, "in"));
+                CHECK(g.holds_chain(step, 4, "out"));
+                CHECK(g.holds_chain(step, kTop, "final.x"));
+                CHECK(g.holds_chain(step, kTop, "logits"));
+                const auto h = g.chain_rows(step, 4, "mtp.h");
+                CHECK(h.rows() == 7);
+                const auto picks = g.chain_index_rows(step, 4, "router.picks");
+                CHECK(picks.rows() == 7);
+                const auto probs = g.chain_router_probs(step, 4);
+                CHECK(probs.rows() == 7);
+            }
+            // Ceiling report and bounds on all 4 phases.
+            const CeilingReport r = CeilingReport::open(set_name, TTIOM_QWEN4_GOLDEN_TINY);
+            for (const Phase ph : {Phase::Prefill, Phase::Decode, Phase::Chain2, Phase::Chain3}) {
+                CAPTURE(name(ph));
+                CHECK(point_bound(r, ph, 4, "in").has_value());
+                CHECK(point_bound(r, ph, 4, "out").has_value());
+                CHECK(point_bound(r, ph, 4, "mtp.hnorm").has_value());
+                CHECK_FALSE(point_bound(r, ph, 4, "routed.out").has_value());
+                CHECK_FALSE(point_bound(r, ph, 4, "ffn.y").has_value());
+                CHECK(untied_bound(r, ph, 4, "router.picks") >= kUntiedFloor);
+                CHECK(untied_bound(r, ph, 4, "indexer.topk") >= kUntiedFloor);
+                const ChainedBound pl = chained_bound(r, ph, Mode::PerLayer);
+                CHECK(pl.mean_kl >= kKlFloor);
+                const ChainedBound fr = chained_bound(r, ph, Mode::Free);
+                CHECK(fr.mean_kl >= kKlFloor);
+            }
+        }
+        // Floor check: mtp.h, in, mid, out take 8.8e-2 floor; other float points take 5e-2.
+        CHECK(point_bound("mtp.h", 0.0) == doctest::Approx(kOutFloor));
+        CHECK(point_bound("in", 0.0) == doctest::Approx(kOutFloor));
+        CHECK(point_bound("mid", 0.0) == doctest::Approx(kOutFloor));
+        CHECK(point_bound("out", 0.0) == doctest::Approx(kOutFloor));
+        CHECK(point_bound("mtp.hnorm", 0.0) == doctest::Approx(kPointFloor));
+        CHECK(point_bound("mtp.enorm", 0.0) == doctest::Approx(kPointFloor));
+        CHECK(point_bound("mtp.emb", 0.0) == doctest::Approx(kPointFloor));
+        // Selections include Drafter runs.
+        REQUIRE(qwen4_fast().drafter_runs.size() == 1);
+        CHECK(qwen4_fast().drafter_runs[0].set == "mtp-s1");
+        CHECK(qwen4_fast().drafter_runs[0].mode == Mode::PerLayer);
+        REQUIRE(qwen4_full().drafter_runs.size() == 4);
     }
 
     TEST_CASE("compared_points leaves out the fed in and engram.ids") {

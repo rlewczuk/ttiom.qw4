@@ -7,6 +7,8 @@ target_sources(libttiom
         dense/args.hpp
         dense/buffers.cpp
         dense/buffers.hpp
+        dense/drafter.cpp
+        dense/drafter.hpp
         dense/dram_sharded_table.hpp
         dense/engram_add.cpp
         dense/engram_add.hpp

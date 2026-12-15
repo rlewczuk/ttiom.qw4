@@ -107,6 +107,17 @@ Baseline on `main` `f13c8ee5` + `perf_subterms` (`bca9fc00`, `ttb1`, 2026-12-14,
 
 Component Δ sum: `−21.9 ms` vs measured gap `−22.1 ms` (within 0.2 ms). **`H` (host-removable + host-overlappable engine-level extras) = `121.4 ms` per 8k** (`< 300 ms` gate; Orchestrator decision 2026-12-14: finish with Deliverable 1 only, no prefill host path changes).
 
+## MTP Drafter (`014-QW4-MTP/DRAFTER`)
+
+Measured on `beha` (2026-12-15, `RelWithDebInfo`, 1 Session, 128k context, `qwen4-35b-a3b-mxfp4.gguf` + Unsloth BF16 Drafter, traced, 250 repetitions after 20 warm-up repetitions, `build/test/model/test_drafter_stage --no-skip --test-suite=bench`):
+
+| Measurement | p50 | p90 | Notes |
+|---|---:|---:|---|
+| `catch_up(4 rows, draft = true)` | 4.63 ms | 4.70 ms | 1 Drafter forward (4 KV rows, 1 MoE/head row) |
+| `draft(k = 3)` (2 chain forwards) | 9.02 ms | 9.05 ms | **4.51 ms p50 / 4.52 ms p90** per single Drafter forward |
+| Combined `catch_up(4, draft = true) + draft(k = 3)` | **13.65 ms** | 13.75 ms | `≤ 15 ms` bound |
+| Plain decode (1 Session, 128k, MXFP4, 250 reps) | 43.71 ms/tok | — | `22.88 tok/s` vs `22.84 tok/s` (`43.78 ms/tok`) without Drafter (`−0.16 %`, within 2 %) |
+
 ## Benchmark harness (`ttiom-eval matrix`, `abba`)
 
 ### Telemetry
