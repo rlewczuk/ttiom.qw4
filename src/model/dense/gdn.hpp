@@ -30,7 +30,7 @@ struct GdnChunkOptions {
 
 // The stage of env's program; its scratch and per-layer constants (the loaded GDN layers') are allocated here, and
 // its step tables added unless env's tables hold them already. At R 32 the 32-row shape on ops::gdn_step, with the
-// part table `gdn.parts` ([1,1,1,128] u32); tables writes gdn_step_table(gdn_parts(step, sets)) and throws
+// part table `gdn.parts` ([1,1,1,160] u32); tables writes gdn_step_table(gdn_parts(step, sets)) and throws
 // gdn_parts' std::invalid_argument. At any other R (a multiple of 32) the chunk shape on chunk_gated_delta_rule: one
 // Session's chunk per call, with the valid mask `gdn.mask` ([1,1,R/32,1024] u32, chunk_mask) and the history rows
 // tables `gdn.history_in` ([3N]) and `gdn.history_out` ([R + 3]); tables throws std::invalid_argument for a step of

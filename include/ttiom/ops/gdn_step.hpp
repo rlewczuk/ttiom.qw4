@@ -13,12 +13,16 @@ namespace ttiom::ops {
 // gdn_step: one Gated DeltaNet layer's causal conv, q/k L2 norm and gated delta rule for the rows of a 32-row step,
 // part by part. A part is the consecutive rows of one Session, read and written in that Session's state set.
 inline constexpr int kGdnHeadDim = 128, kGdnTaps = 4, kGdnHistory = 3, kGdnRows = 32, kGdnMaxParts = 32;
+inline constexpr int kGdnTableWords = 5 * kGdnMaxParts;  // 160: the parts tensor is [1, 1, 1, 160] u32
+inline constexpr std::uint32_t kGdnNoSlot = 0xFFFF'FFFFU;
 
 struct GdnPart {
-    std::uint32_t set;        // state set: Recurrent State block and conv history rows
+    std::uint32_t set;        // state set: read at the part's start (state + conv history); written after row `commit`
     std::uint32_t first_row;  // first step row of the part
     std::uint32_t rows;       // 1 .. 32, consecutive positions of one Session
-    std::uint32_t commit;     // 0 .. rows: state and history are written as they stand after this many rows (0: none)
+    std::uint32_t
+        commit;  // 0 .. rows: state and history are written to `set` as they stand after this many rows (0: none)
+    std::uint32_t slot = kGdnNoSlot;  // State Slots: after row r (0 .. rows - 1) state and history go to set `slot + r`
 };
 
 // The state layouts, shared by gdn_step, the prefill path and the state's tiers (N state sets, H_k key heads, H_v
@@ -33,23 +37,31 @@ struct GdnPart {
 // |            |                       |         |           | first; DRAM interleaved, in place                          |
 // clang-format on
 //
-// A set named in no part keeps its state and history bit for bit.
+// A set named in no part (as `set` or in any part's slot range) keeps its state and history bit for bit.
 
-// The part table tensor's 128 u32: entry i = u32 [4i, 4i + 4) = set, first_row, rows, commit of parts[i]; unused
-// entries all 0. An empty span is valid (no row computed, no set touched). Throws std::invalid_argument, naming the
-// part, for > 32 parts, rows 0 or > 32, a row range past row 32, overlapping parts, a repeated set, set >= sets
-// (or sets <= 0), or commit > rows. The device reads the table as written: its values are not checked there, so
-// only tables from this function are in contract.
-std::array<std::uint32_t, 4 * kGdnMaxParts> gdn_step_table(std::span<const GdnPart> parts, int sets);
+// The part table tensor's 160 u32: entry i = u32 [4i, 4i + 4) = set, first_row, rows, commit of parts[i]; word
+// 128 + i = slot + 1 of parts[i] (0 when slot == kGdnNoSlot); unused entries all 0. A table without slots is the
+// 128 part words followed by 32 zeros. An empty span is valid (no row computed, no set touched). Throws
+// std::invalid_argument, naming the part, for > 32 parts, rows 0 or > 32, a row range past row 32, overlapping parts,
+// a repeated set, set >= sets (or sets <= 0), commit > rows, a slot with commit > 0, a slot range [slot, slot + rows)
+// past sets, a slot range holding another part's set, or overlapping slot ranges. A part's own `set` inside its own
+// slot range is allowed (in place). The device reads the table as written: its values are not checked there, so only
+// tables from this function are in contract.
+std::array<std::uint32_t, kGdnTableWords> gdn_step_table(std::span<const GdnPart> parts, int sets);
 
 // One gdn_step call: for each part of the table, row by row in order (x_t: row t's qkv; positions t − 3 … t − 1 come
 // from the set's conv_state rows, or from the part's earlier rows):
 //   1. conv: c_t = SiLU(Σ_j conv_w[j] · x_{t−3+j}) per channel (HF causal_conv1d_update, activation silu);
 //   2. per key head i: q̂ = q · rsqrt(Σq² + 1e-6) · 128^(−1/2), k̂ = k · rsqrt(Σk² + 1e-6) (HF l2norm);
 //   3. per value head h (key head h / (H_v / H_k)): S ← exp(g)·S; u = β·(v − Sᵀk̂); S ← S + k̂ uᵀ; o = Sᵀq̂;
-//   4. out's row t, value head h ← o. After row `commit` of the part, its set's S blocks go to state and its last 3
-//      conv inputs (the fp32 values of the inputs, unchanged) to conv_state; commit 0 writes neither.
-// Rows in no part get out = +0 and their inputs are never read; a set in no part keeps its state and history.
+//   4. out's row t, value head h ← o. When slot == kGdnNoSlot: after row `commit` of the part, its set's S blocks go
+//      to state[set] and its last 3 conv inputs (the fp32 values of the inputs, unchanged) to conv_state[3·set .. +2];
+//      commit 0 writes neither. When slot != kGdnNoSlot (State Slots; commit must be 0): after every row r
+//      (0 .. rows − 1), S goes to state[slot + r] and the last 3 conv inputs to conv_state[3·(slot + r) .. +2], bit
+//      for bit what r + 1 one-row commit-1 calls from `set` leave in their set; `out` is bit for bit the no-slot
+//      call's.
+// Rows in no part get out = +0 and their inputs are never read; a set in no part (and no slot range) keeps its state
+// and history.
 //
 // clang-format off
 // | Tensor     | Shape                        | Dtype              | Layout    | Memory                        |
@@ -57,7 +69,7 @@ std::array<std::uint32_t, 4 * kGdnMaxParts> gdn_step_table(std::span<const GdnPa
 // | qkv        | [1, 1, 32, C]                | BFLOAT16 / FLOAT32 | TILE      | DRAM or L1                    |
 // | g, beta    | [1, 1, 32, H_v]              | FLOAT32            | TILE      | DRAM or L1                    |
 // | conv_w     | [1, 1, 4, C]                 | BFLOAT16 / FLOAT32 | ROW_MAJOR | DRAM or L1                    |
-// | parts      | [1, 1, 1, 128]               | UINT32             | ROW_MAJOR | DRAM or L1                    |
+// | parts      | [1, 1, 1, 160]               | UINT32             | ROW_MAJOR | DRAM or L1                    |
 // | state      | [N, H_v, 128, 128]           | FLOAT32            | TILE      | DRAM, in place                |
 // | conv_state | [1, 1, 3N, C]                | FLOAT32            | ROW_MAJOR | DRAM, in place                |
 // | out        | [1, 1, 32, H_v · 128]        | BFLOAT16 / FLOAT32 | TILE      | DRAM or L1, preallocated      |

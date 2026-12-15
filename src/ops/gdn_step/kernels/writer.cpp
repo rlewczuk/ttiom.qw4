@@ -167,7 +167,7 @@ void kernel_main() {
     uint32_t built = 0;  // unit 0 always starts a key head
     const auto build_next = [&](uint32_t from) {
         for (uint32_t m = from; m < count; ++m) {
-            if (rec[4 + (8 * m) + 6] != 0) {
+            if ((rec[4 + (8 * m) + 6] & 1U) != 0) {
                 qk_weights(conv_w, rec[4 + (8 * m) + 4] / ratio, staging);
                 built = m;
                 return;
@@ -208,16 +208,19 @@ void kernel_main() {
     for (uint32_t n = 0; n < count; ++n) {
         volatile tt_l1_ptr uint32_t* u = rec + 4 + (8 * n);
         const uint32_t set = u[0], first_row = u[1], rows = u[2], commit = u[3], head = u[4], strip = u[5];
-        const uint32_t block = ((set * hv) + head) * 4;
+        const uint32_t slot_plus1 = u[7];
         if (n > 0 && n == built) {
             build_next(n + 1);  // after compute's pop of the set before unit n's
         }
         for (uint32_t r = 0; r < rows; ++r) {
             DeviceZoneScopedN("wr-row");
             const uint32_t row = first_row + r;
+            const bool write_state = slot_plus1 != 0 || r + 1 == commit;
+            const uint32_t dst_set = slot_plus1 != 0 ? (slot_plus1 - 1 + r) : set;
+            const uint32_t block = ((dst_set * hv) + head) * 4;
             for (uint32_t j = 0; j < nv; ++j) {
                 const uint32_t col = (strip * nv) + j;
-                if (r + 1 == commit) {
+                if (write_state) {
                     cb_wait_front(cb_state_out, 4);
                     const uint32_t src = get_read_ptr(cb_state_out);
                     for (uint32_t b = 0; b < 4; ++b) {

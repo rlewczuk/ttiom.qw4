@@ -316,7 +316,7 @@ public:
         heads_(ttnn::experimental::view(
             dense::page_view(core_, ttnn::Shape({1, kHeads, 32, kDim})), ttnn::Shape({kHeads, 32, kDim}))) {
         if (!env.tables.contains(kParts)) {
-            env.tables.add(kParts, {1, 1, 1, 4 * ops::kGdnMaxParts});
+            env.tables.add(kParts, {1, 1, 1, ops::kGdnTableWords});
         }
     }
 

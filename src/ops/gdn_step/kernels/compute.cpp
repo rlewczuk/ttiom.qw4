@@ -403,9 +403,12 @@ void kernel_main() {
     for (uint32_t n = 0; n < count; ++n) {
         const uint32_t rows = field(n, 2);
         const uint32_t commit = field(n, 3);
-        const bool shared = field(n, 7) != 0;                     // q̂, k̂ of the unit before (one row)
-        const bool keep = n + 1 < count && field(n + 1, 7) != 0;  // q̂, k̂ for the unit after
-        if (field(n, 6) != 0) {                                   // a new key head: its q, k weights
+        const uint32_t flags = field(n, 6);
+        const bool new_key = (flags & 1U) != 0;
+        const bool shared = (flags & 2U) != 0;                           // q̂, k̂ of the unit before (one row)
+        const bool has_slot = (flags & 4U) != 0;                         // State Slots: store S' after every row
+        const bool keep = n + 1 < count && (field(n + 1, 6) & 2U) != 0;  // q̂, k̂ for the unit after
+        if (new_key) {                                                   // a new key head: its q, k weights
             if (n > 0) {
                 cb_pop_front(cb_wqk, 2);
             }
@@ -424,8 +427,9 @@ void kernel_main() {
             cb_wait_front(cb_qk, 2);
             cb_wait_front(cb_vrep, 1);
             const uint32_t src = r == 0 ? cb_s0 : cb_ring;
+            const bool store = has_slot || r + 1 == commit;
             for (uint32_t j = 0; j < nv; ++j) {
-                column(j, src, r + 1 < rows, r + 1 == commit);
+                column(j, src, r + 1 < rows, store);
             }
             cb_pop_front(cb_vrep, 1);
             if (!keep) {

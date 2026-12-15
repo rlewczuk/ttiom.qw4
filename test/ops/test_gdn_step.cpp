@@ -39,7 +39,7 @@ using ttiom::ops::GdnPart;
 
 namespace {
 
-using Table = std::array<std::uint32_t, 128>;
+using Table = std::array<std::uint32_t, ttiom::ops::kGdnTableWords>;
 using ttiom::test::GdnCase;
 
 const std::filesystem::path kInputs = TTIOM_GDN_INPUTS;
@@ -184,6 +184,87 @@ TEST_SUITE("host") {
     TEST_CASE("gdn_step_table names the offending part") {
         const std::vector<GdnPart> parts{{0, 0, 1, 1}, {1, 1, 1, 1}, {2, 2, 2, 3}};
         CHECK_THROWS_WITH_AS(gdn_step_table(parts, 3), doctest::Contains("part 2"), std::invalid_argument);
+    }
+
+    TEST_CASE("gdn_step_table packs State Slots at word 128 + i and validates slot rules") {
+        using ttiom::ops::kGdnNoSlot;
+        SUBCASE("packs slot + 1 at 128 + i, 0 for no slot, and 32 trailing zeros without slots") {
+            const std::vector<GdnPart> no_slots{{2, 0, 1, 1}, {0, 3, 5, 3}};
+            const Table plain = gdn_step_table(no_slots, 6);
+            for (std::size_t i = 128; i < plain.size(); ++i) {
+                CHECK(plain[i] == 0U);
+            }
+
+            const std::vector<GdnPart> mixed{
+                {3, 0, 4, 0, 4},   // out-of-place slots [4, 8)
+                {12, 4, 2, 2},     // no slot
+                {10, 6, 4, 0, 8},  // in-place: own set 10 inside [8, 12)
+                {0, 10, 3, 0, 0},  // in-place: own set 0 at slot 0, [0, 3) -> word 128+3 = 1
+            };
+            Table want{};
+            const std::uint32_t entries[] = {3, 0, 4, 0, 12, 4, 2, 2, 10, 6, 4, 0, 0, 10, 3, 0};
+            for (int i = 0; i < 16; ++i) {
+                want[i] = entries[i];
+            }
+            want[128 + 0] = 5;
+            want[128 + 1] = 0;
+            want[128 + 2] = 9;
+            want[128 + 3] = 1;
+            CHECK(gdn_step_table(mixed, 13) == want);
+        }
+        SUBCASE("rejects slot with commit > 0, naming the part") {
+            const std::vector<GdnPart> parts{{0, 0, 1, 1}, {1, 1, 4, 1, 2}};
+            CHECK_THROWS_WITH_AS(gdn_step_table(parts, 8), doctest::Contains("part 1"), std::invalid_argument);
+        }
+        SUBCASE("rejects slot range past sets (including u32 wrap), naming the part") {
+            CHECK_THROWS_WITH_AS(
+                gdn_step_table(std::vector<GdnPart>{{0, 0, 4, 0, 5}}, 8),
+                doctest::Contains("part 0"),
+                std::invalid_argument);
+            CHECK_THROWS_WITH_AS(
+                gdn_step_table(std::vector<GdnPart>{{0, 0, 4, 0, 0}}, 3),
+                doctest::Contains("part 0"),
+                std::invalid_argument);
+            CHECK_THROWS_WITH_AS(
+                gdn_step_table(std::vector<GdnPart>{{0, 0, 2, 0, 0xFFFFFFFEU}}, 8),
+                doctest::Contains("part 0"),
+                std::invalid_argument);
+        }
+        SUBCASE("rejects slot range holding another part's set in either order, naming the part") {
+            // Earlier part's set inside later part's slot range
+            CHECK_THROWS_WITH_AS(
+                gdn_step_table(std::vector<GdnPart>{{5, 0, 1, 1}, {0, 1, 4, 0, 4}}, 10),
+                doctest::Contains("part 1"),
+                std::invalid_argument);
+            // Later part's set inside earlier part's slot range
+            CHECK_THROWS_WITH_AS(
+                gdn_step_table(std::vector<GdnPart>{{0, 0, 4, 0, 4}, {6, 4, 1, 1}}, 10),
+                doctest::Contains("part 1"),
+                std::invalid_argument);
+            // Later slot part's set inside earlier slot part's slot range
+            CHECK_THROWS_WITH_AS(
+                gdn_step_table(std::vector<GdnPart>{{0, 0, 4, 0, 4}, {7, 4, 2, 0, 8}}, 12),
+                doctest::Contains("part 1"),
+                std::invalid_argument);
+        }
+        SUBCASE("rejects overlapping slot ranges, naming the part") {
+            CHECK_THROWS_WITH_AS(
+                gdn_step_table(std::vector<GdnPart>{{0, 0, 4, 0, 2}, {1, 4, 4, 0, 5}}, 12),
+                doctest::Contains("part 1"),
+                std::invalid_argument);
+            CHECK_THROWS_WITH_AS(
+                gdn_step_table(std::vector<GdnPart>{{0, 0, 4, 0, 4}, {1, 4, 4, 0, 1}}, 12),
+                doctest::Contains("part 1"),
+                std::invalid_argument);
+            // Adjacent slot ranges are accepted
+            CHECK_NOTHROW(gdn_step_table(std::vector<GdnPart>{{0, 0, 4, 0, 2}, {1, 4, 4, 0, 6}}, 12));
+        }
+        SUBCASE("accepts slot range holding the part's own set") {
+            CHECK_NOTHROW(gdn_step_table(std::vector<GdnPart>{{4, 0, 4, 0, 4}}, 8));
+            CHECK_NOTHROW(gdn_step_table(std::vector<GdnPart>{{6, 0, 4, 0, 4}}, 8));
+            CHECK_NOTHROW(gdn_step_table(std::vector<GdnPart>{{7, 0, 4, 0, 4}}, 8));
+            CHECK(GdnPart{0, 0, 1, 1}.slot == kGdnNoSlot);
+        }
     }
 
     TEST_CASE("gdn_reference matches HF's float64 values on the fixture") {
@@ -343,6 +424,77 @@ TEST_SUITE("host") {
         CHECK(bitwise_equal(none.conv_state, before.conv_state));
         CHECK(bitwise_equal(none.out, committed.out));
     }
+
+    TEST_CASE("gdn_reference slots match r + 1 one-row commit-1 calls bit for bit in fp64") {
+        const auto cases = ttiom::test::read_gdn_cases(kInputs);
+        REQUIRE(!cases.empty());
+        const GdnCase& c = cases.front();
+        const auto hv = static_cast<std::size_t>(c.dims.value_heads);
+        const std::size_t channels = c.qkv.size() / 32;
+        // Pick the first part with >= 4 rows (or the longest part in the fixture).
+        const GdnPart base_part = *std::max_element(
+            c.parts.begin(), c.parts.end(), [](const GdnPart& a, const GdnPart& b) { return a.rows < b.rows; });
+        const std::uint32_t rows = std::min<std::uint32_t>(base_part.rows, 4);
+        const int total_sets = c.dims.sets + static_cast<int>(rows) + 2;
+
+        const auto init_call = [&] {
+            Call call = make_call(c);
+            call.dims.sets = total_sets;
+            call.state.resize(static_cast<std::size_t>(total_sets) * hv * kHeadBlock, kSentinel);
+            call.conv_state.resize(3 * static_cast<std::size_t>(total_sets) * channels, kSentinel);
+            return call;
+        };
+
+        // Reference: r + 1 one-row commit-1 calls from base_part.set.
+        std::vector<std::vector<double>> step_states(rows), step_histories(rows);
+        Call unrolled = init_call();
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            const GdnPart one{base_part.set, base_part.first_row + r, 1, 1};
+            run(unrolled, c, std::span<const GdnPart>(&one, 1));
+            step_states[r].assign(
+                unrolled.state.begin() + static_cast<std::ptrdiff_t>(base_part.set * hv * kHeadBlock),
+                unrolled.state.begin() + static_cast<std::ptrdiff_t>((base_part.set + 1) * hv * kHeadBlock));
+            step_histories[r].assign(
+                unrolled.conv_state.begin() + static_cast<std::ptrdiff_t>(3 * base_part.set * channels),
+                unrolled.conv_state.begin() + static_cast<std::ptrdiff_t>(3 * (base_part.set + 1) * channels));
+        }
+
+        // No-slot call for out comparison.
+        Call noslot = init_call();
+        const GdnPart noslot_part{base_part.set, base_part.first_row, rows, rows};
+        run(noslot, c, std::span<const GdnPart>(&noslot_part, 1));
+
+        for (const std::uint32_t slot : {static_cast<std::uint32_t>(c.dims.sets), base_part.set}) {
+            CAPTURE(slot);
+            Call slotted = init_call();
+            const Call before = slotted;
+            const GdnPart slot_part{base_part.set, base_part.first_row, rows, 0, slot};
+            run(slotted, c, std::span<const GdnPart>(&slot_part, 1));
+            CHECK(bitwise_equal(slotted.out, noslot.out));
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                CAPTURE(r);
+                const std::size_t dst = slot + r;
+                const std::vector<double> got_s(
+                    slotted.state.begin() + static_cast<std::ptrdiff_t>(dst * hv * kHeadBlock),
+                    slotted.state.begin() + static_cast<std::ptrdiff_t>((dst + 1) * hv * kHeadBlock));
+                const std::vector<double> got_h(
+                    slotted.conv_state.begin() + static_cast<std::ptrdiff_t>(3 * dst * channels),
+                    slotted.conv_state.begin() + static_cast<std::ptrdiff_t>(3 * (dst + 1) * channels));
+                CHECK(bitwise_equal(got_s, step_states[r]));
+                CHECK(bitwise_equal(got_h, step_histories[r]));
+            }
+            // Untouched set at the end stays bit-identical.
+            const std::size_t last = static_cast<std::size_t>(total_sets - 1);
+            CHECK(std::equal(
+                slotted.state.begin() + static_cast<std::ptrdiff_t>(last * hv * kHeadBlock),
+                slotted.state.end(),
+                before.state.begin() + static_cast<std::ptrdiff_t>(last * hv * kHeadBlock)));
+            CHECK(std::equal(
+                slotted.conv_state.begin() + static_cast<std::ptrdiff_t>(3 * last * channels),
+                slotted.conv_state.end(),
+                before.conv_state.begin() + static_cast<std::ptrdiff_t>(3 * last * channels)));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -366,6 +518,18 @@ constexpr float kSentinelF = -1234.5F;
 
 std::uint32_t bits(float f) { return std::bit_cast<std::uint32_t>(f); }
 
+std::uint64_t fnv1a64(std::span<const float> v) {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    for (const float f : v) {
+        const std::uint32_t b = bits(f);
+        for (int shift = 0; shift < 32; shift += 8) {
+            h ^= (b >> shift) & 0xFFU;
+            h *= 0x100000001b3ULL;
+        }
+    }
+    return h;
+}
+
 float bf16_round(float x) { return std::bit_cast<float>(bits(x) & 0xFFFF0000U); }
 
 // One call's host inputs, fp32, in the tensors' logical layouts (N = 32 sets, Qwen's dims).
@@ -384,7 +548,7 @@ std::vector<bool> rows_in_parts(std::span<const GdnPart> parts) {
 
 // Seeded inputs: qkv and conv_w bf16-exact, β in (0, 1), g by decay class of the head (h % 3: 0, [−1e-3, 0),
 // [−5, −1e-3)), NaN in the rows of no part; the named sets' state and history random, the others a sentinel.
-Inputs make_inputs(std::vector<GdnPart> parts, std::uint32_t seed) {
+Inputs make_inputs(std::vector<GdnPart> parts, std::uint32_t seed, int sets = kSets) {
     Inputs in{std::move(parts), {}, {}, {}, {}, {}, {}};
     std::mt19937 gen(seed);
     std::normal_distribution<float> nd(0.0F, 1.0F);
@@ -411,8 +575,9 @@ Inputs make_inputs(std::vector<GdnPart> parts, std::uint32_t seed) {
     for (auto& w : in.conv_w) {
         w = bf16_round(0.5F * nd(gen));
     }
-    in.state.assign(kSets * kStateSet, kSentinelF);
-    in.conv_state.assign(3 * kSets * kChannels, kSentinelF);
+    const auto n_sets = static_cast<std::size_t>(sets);
+    in.state.assign(n_sets * kStateSet, kSentinelF);
+    in.conv_state.assign(3 * n_sets * kChannels, kSentinelF);
     for (const auto& p : in.parts) {
         for (std::size_t i = 0; i < kStateSet; ++i) {
             in.state[p.set * kStateSet + i] = 0.1F * nd(gen);
@@ -462,20 +627,22 @@ constexpr Combo kBitwise{DataType::BFLOAT16, DataType::FLOAT32};
 // One call's device tensors.
 struct DeviceCall {
     Combo combo;
+    int sets;
     ttnn::Tensor qkv, g, beta, conv_w, parts, state, conv_state, out;
 
-    explicit DeviceCall(Combo c) : combo(c) {
+    explicit DeviceCall(Combo c, int n_sets = kSets) : combo(c), sets(n_sets) {
         const bool l1 = c.l1();
+        const auto s = static_cast<std::uint32_t>(n_sets);
         qkv = filled(spec(c.qkv, Layout::TILE, {1, 1, 32, kChannels}, l1));
         g = filled(spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}, l1));
         beta = filled(spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}, l1));
         conv_w = filled(spec(c.qkv, Layout::ROW_MAJOR, {1, 1, 4, kChannels}, l1));
         parts = ttnn::Tensor::from_vector(
-            std::vector<std::uint32_t>(128, 0),
-            spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, 1, 128}, l1),
+            std::vector<std::uint32_t>(ttiom::ops::kGdnTableWords, 0),
+            spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, 1, ttiom::ops::kGdnTableWords}, l1),
             &device());
-        state = filled(spec(DataType::FLOAT32, Layout::TILE, {kSets, kHv, 128, 128}));
-        conv_state = filled(spec(DataType::FLOAT32, Layout::ROW_MAJOR, {1, 1, 3 * kSets, kChannels}));
+        state = filled(spec(DataType::FLOAT32, Layout::TILE, {s, kHv, 128, 128}));
+        conv_state = filled(spec(DataType::FLOAT32, Layout::ROW_MAJOR, {1, 1, 3 * s, kChannels}));
         out = filled(spec(c.out, Layout::TILE, {1, 1, 32, kOutWidth}, l1));
     }
 
@@ -493,7 +660,7 @@ struct DeviceCall {
         write(in.qkv, qkv);
         write(in.g, g);
         write(in.beta, beta);
-        const auto table = gdn_step_table(in.parts, kSets);
+        const auto table = gdn_step_table(in.parts, sets);
         ttnn::copy_to_device(
             ttnn::Tensor::from_vector(std::vector<std::uint32_t>(table.begin(), table.end()), parts.tensor_spec()),
             parts,
@@ -766,6 +933,23 @@ TEST_SUITE("device") {
         check_accuracy(got, reference(in), in, kBitwise.out);
     }
 
+    TEST_CASE("device: no-slot main digests") {
+        // Bit-exact FNV-1a 64-bit digests recorded from unmodified main on kThreeParts (seed 11) and s32 (seed 13).
+        DeviceCall& call = call_of(kBitwise);
+        const Got three = run_call(call, make_inputs(kThreeParts, 11));
+        std::vector<GdnPart> s32;
+        for (std::uint32_t i = 0; i < 32; ++i) {
+            s32.push_back({i, i, 1, 1});
+        }
+        const Got s32_got = run_call(call, make_inputs(s32, 13));
+        CHECK(fnv1a64(three.out) == 10631405285896926176ULL);
+        CHECK(fnv1a64(three.state) == 16960097157688810183ULL);
+        CHECK(fnv1a64(three.conv_state) == 15964659400701490476ULL);
+        CHECK(fnv1a64(s32_got.out) == 16964562902221619880ULL);
+        CHECK(fnv1a64(s32_got.state) == 11870721477857533734ULL);
+        CHECK(fnv1a64(s32_got.conv_state) == 1606561766473660293ULL);
+    }
+
     TEST_CASE("device: accuracy on the fixture and a seeded 3-part step, each dtype combination") {
         const auto cases = ttiom::test::read_gdn_cases(kInputs);
         REQUIRE(!cases.empty());
@@ -922,6 +1106,261 @@ TEST_SUITE("device") {
         tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
         CHECK(allocator->get_statistics(BufferType::DRAM).total_allocated_bytes == dram);
         CHECK(allocator->get_statistics(BufferType::L1).total_allocated_bytes == l1);
+    }
+
+    TEST_CASE("device: State Slots for n in {1, 2, 4, 5, 8, 32} across dtype combos") {
+        const auto state_of = [](const std::vector<float>& s, std::uint32_t set) {
+            return std::span<const float>(s).subspan(set * kStateSet, kStateSet);
+        };
+        const auto hist_of = [](const std::vector<float>& h, std::uint32_t set) {
+            return std::span<const float>(h).subspan(3 * set * kChannels, 3 * kChannels);
+        };
+        const Inputs base = make_inputs({{0, 0, 32, 32}}, 71);
+        // base.qkv and base.conv_w are bf16-exact and state/history are fp32 in every combo, so the 32 one-row
+        // commit-1 reference states and histories are bit-identical across all 4 combos.
+        std::vector<std::vector<float>> ref_state(32), ref_hist(32);
+        {
+            DeviceCall& ref_call = call_of(kBitwise);
+            Inputs one = base;
+            for (std::uint32_t r = 0; r < 32; ++r) {
+                one.parts = {{0, r, 1, 1}};
+                if (r == 0) {
+                    ref_call.load(one);
+                } else {
+                    const auto table = gdn_step_table(one.parts, ref_call.sets);
+                    ttnn::copy_to_device(
+                        ttnn::Tensor::from_vector(
+                            std::vector<std::uint32_t>(table.begin(), table.end()), ref_call.parts.tensor_spec()),
+                        ref_call.parts,
+                        ttnn::QueueId(0));
+                }
+                ref_call.run();
+                const auto s = ref_call.state.to_vector<float>();
+                const auto h = ref_call.conv_state.to_vector<float>();
+                ref_state[r].assign(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(kStateSet));
+                ref_hist[r].assign(h.begin(), h.begin() + static_cast<std::ptrdiff_t>(3 * kChannels));
+            }
+        }
+        for (const Combo& combo : kCombos) {
+            CAPTURE(combo.qkv == DataType::FLOAT32);
+            CAPTURE(combo.out == DataType::FLOAT32);
+            DeviceCall& call = call_of(combo);
+            for (const std::uint32_t n : {1U, 2U, 4U, 5U, 8U, 32U}) {
+                CAPTURE(n);
+                // n == 32 is in-place (set 0, slot 0); smaller n use out-of-place (set 3, slot 10).
+                const std::uint32_t set = n == 32 ? 0U : 3U;
+                const std::uint32_t slot = n == 32 ? 0U : 10U;
+                Inputs in = base;
+                if (set != 0) {
+                    std::copy_n(in.state.begin(), kStateSet, in.state.begin() + set * kStateSet);
+                    std::copy_n(in.conv_state.begin(), 3 * kChannels, in.conv_state.begin() + 3 * set * kChannels);
+                }
+                in.parts = {{set, 0, n, n}};
+                const Got noslot = run_call(call, in);
+                in.parts = {{set, 0, n, 0, slot}};
+                const Got slotted = run_call(call, in);
+                CHECK(differing_bits(slotted.out, noslot.out) == 0);
+                for (std::uint32_t r = 0; r < n; ++r) {
+                    CAPTURE(r);
+                    CHECK(differing_bits(state_of(slotted.state, slot + r), ref_state[r]) == 0);
+                    CHECK(differing_bits(hist_of(slotted.conv_state, slot + r), ref_hist[r]) == 0);
+                }
+                // For out-of-place, the source set itself must be unchanged.
+                if (set != slot) {
+                    CHECK(differing_bits(state_of(slotted.state, set), state_of(in.state, set)) == 0);
+                    CHECK(differing_bits(hist_of(slotted.conv_state, set), hist_of(in.conv_state, set)) == 0);
+                }
+            }
+        }
+    }
+
+    TEST_CASE("device: chaining from slot + a - 1 (a = 1..4), including in place") {
+        const auto state_of = [](const std::vector<float>& s, std::uint32_t set) {
+            return std::span<const float>(s).subspan(set * kStateSet, kStateSet);
+        };
+        const auto hist_of = [](const std::vector<float>& h, std::uint32_t set) {
+            return std::span<const float>(h).subspan(3 * set * kChannels, 3 * kChannels);
+        };
+        DeviceCall& call = call_of(kBitwise);
+        const Inputs step1_in = make_inputs({{4, 0, 4, 0, 4}}, 81);
+        const Inputs step2_base = make_inputs({{4, 8, 4, 0, 4}}, 82);
+        // Step 1: 4-row in-place slot call into [4, 8).
+        const Got after1 = run_call(call, step1_in);
+        for (const std::uint32_t a : {1U, 2U, 3U, 4U}) {
+            CAPTURE(a);
+            const std::uint32_t read_set = 4U + a - 1U;
+            // Reference: a one-row calls from step1_in, followed by 4 one-row calls from step2_base.
+            Inputs ref = step1_in;
+            for (std::uint32_t r = 0; r < a; ++r) {
+                ref.parts = {{4, r, 1, 1}};
+                if (r == 0) {
+                    call.load(ref);
+                } else {
+                    call.load_step(ref);
+                }
+                call.run();
+            }
+            std::vector<float> ref_out;
+            std::vector<std::vector<float>> ref_s(4), ref_h(4);
+            Inputs ref2 = step2_base;
+            ref2.conv_w = step1_in.conv_w;
+            for (std::uint32_t r = 0; r < 4; ++r) {
+                ref2.parts = {{4, 8 + r, 1, 1}};
+                call.load_step(ref2);
+                call.run();
+                const auto o = call.out.to_vector<float>();
+                ref_out.insert(
+                    ref_out.end(),
+                    o.begin() + static_cast<std::ptrdiff_t>((8 + r) * kOutWidth),
+                    o.begin() + static_cast<std::ptrdiff_t>((8 + r + 1) * kOutWidth));
+                const auto s = call.state.to_vector<float>();
+                const auto h = call.conv_state.to_vector<float>();
+                ref_s[r].assign(state_of(s, 4).begin(), state_of(s, 4).end());
+                ref_h[r].assign(hist_of(h, 4).begin(), hist_of(h, 4).end());
+            }
+            // Test both in-place reuse of [4, 8) and out-of-place [16, 20).
+            for (const std::uint32_t next_slot : {4U, 16U}) {
+                CAPTURE(next_slot);
+                Inputs chained = step2_base;
+                chained.conv_w = step1_in.conv_w;
+                chained.state = after1.state;
+                chained.conv_state = after1.conv_state;
+                chained.parts = {{read_set, 8, 4, 0, next_slot}};
+                const Got got = run_call(call, chained);
+                CHECK(
+                    differing_bits(std::span<const float>(got.out).subspan(8 * kOutWidth, 4 * kOutWidth), ref_out) ==
+                    0);
+                for (std::uint32_t r = 0; r < 4; ++r) {
+                    CAPTURE(r);
+                    CHECK(differing_bits(state_of(got.state, next_slot + r), ref_s[r]) == 0);
+                    CHECK(differing_bits(hist_of(got.conv_state, next_slot + r), ref_h[r]) == 0);
+                }
+            }
+        }
+    }
+
+    TEST_CASE("device: 8 slot parts x 4 rows and mixed slot + no-slot parts keep unnamed sets untouched") {
+        constexpr int kBigSets = 40;
+        const auto state_of = [](const std::vector<float>& s, std::uint32_t set) {
+            return std::span<const float>(s).subspan(set * kStateSet, kStateSet);
+        };
+        const auto hist_of = [](const std::vector<float>& h, std::uint32_t set) {
+            return std::span<const float>(h).subspan(3 * set * kChannels, 3 * kChannels);
+        };
+        DeviceCall call(kBitwise, kBigSets);
+
+        SUBCASE("8 slot parts x 4 rows on 40 sets") {
+            std::vector<GdnPart> parts;
+            for (std::uint32_t i = 0; i < 8; ++i) {
+                parts.push_back({4 * i, 4 * i, 4, 0, 4 * i});
+            }
+            const Inputs in = make_inputs(parts, 91, kBigSets);
+            const Got got = run_call(call, in);
+            // Check each part against running that part alone, and sets 32..39 untouched.
+            for (const GdnPart& p : parts) {
+                CAPTURE(p.set);
+                Inputs alone = in;
+                alone.parts = {p};
+                const Got want = run_call(call, alone);
+                CHECK(
+                    differing_bits(
+                        std::span<const float>(got.out).subspan(p.first_row * kOutWidth, p.rows * kOutWidth),
+                        std::span<const float>(want.out).subspan(p.first_row * kOutWidth, p.rows * kOutWidth)) == 0);
+                for (std::uint32_t r = 0; r < p.rows; ++r) {
+                    CHECK(differing_bits(state_of(got.state, p.slot + r), state_of(want.state, p.slot + r)) == 0);
+                    CHECK(
+                        differing_bits(hist_of(got.conv_state, p.slot + r), hist_of(want.conv_state, p.slot + r)) == 0);
+                }
+            }
+            for (std::uint32_t s = 32; s < kBigSets; ++s) {
+                CHECK(differing_bits(state_of(got.state, s), state_of(in.state, s)) == 0);
+                CHECK(differing_bits(hist_of(got.conv_state, s), hist_of(in.conv_state, s)) == 0);
+            }
+        }
+
+        SUBCASE("6 slot parts x 4 rows beside commit-0 and commit=rows no-slot parts") {
+            std::vector<GdnPart> parts;
+            for (std::uint32_t i = 0; i < 6; ++i) {
+                parts.push_back({4 * i + (i % 4), 4 * i, 4, 0, 4 * i});
+            }
+            parts.push_back({28, 24, 4, 0});  // no-slot, commit 0
+            parts.push_back({29, 28, 4, 4});  // no-slot, commit = rows
+            const Inputs in = make_inputs(parts, 92, kBigSets);
+            const Got got = run_call(call, in);
+            for (const GdnPart& p : parts) {
+                CAPTURE(p.set);
+                Inputs alone = in;
+                alone.parts = {p};
+                const Got want = run_call(call, alone);
+                CHECK(
+                    differing_bits(
+                        std::span<const float>(got.out).subspan(p.first_row * kOutWidth, p.rows * kOutWidth),
+                        std::span<const float>(want.out).subspan(p.first_row * kOutWidth, p.rows * kOutWidth)) == 0);
+                if (p.slot != ttiom::ops::kGdnNoSlot) {
+                    for (std::uint32_t r = 0; r < p.rows; ++r) {
+                        CHECK(differing_bits(state_of(got.state, p.slot + r), state_of(want.state, p.slot + r)) == 0);
+                        CHECK(
+                            differing_bits(hist_of(got.conv_state, p.slot + r), hist_of(want.conv_state, p.slot + r)) ==
+                            0);
+                    }
+                } else {
+                    CHECK(differing_bits(state_of(got.state, p.set), state_of(want.state, p.set)) == 0);
+                    CHECK(differing_bits(hist_of(got.conv_state, p.set), hist_of(want.conv_state, p.set)) == 0);
+                }
+            }
+            // Unnamed sets: 24..27 and 30..39 must be bit-identical to initial input.
+            for (const std::uint32_t s : {24U, 25U, 26U, 27U, 30U, 31U, 35U, 39U}) {
+                CHECK(differing_bits(state_of(got.state, s), state_of(in.state, s)) == 0);
+                CHECK(differing_bits(hist_of(got.conv_state, s), hist_of(in.conv_state, s)) == 0);
+            }
+        }
+    }
+
+    TEST_CASE("device: trace replay alternating slot and no-slot tables, one program, zero allocation") {
+        DeviceCall& call = call_of(kBitwise);
+        ttnn::MeshDevice* mesh = &device();
+        auto& cache = device().get_program_cache();
+        const Inputs warmup = make_inputs({{0, 0, 4, 0, 0}}, 101);
+        call.load(warmup);
+        call.run();
+        const std::size_t entries = cache.num_entries();
+
+        const auto id = ttnn::operations::trace::begin_trace_capture(mesh, ttnn::QueueId(0));
+        call.run();
+        ttnn::operations::trace::end_trace_capture(mesh, id, ttnn::QueueId(0));
+
+        tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
+        const auto& allocator = device().allocator();
+        const std::size_t dram = allocator->get_statistics(BufferType::DRAM).total_allocated_bytes;
+        const std::size_t l1 = allocator->get_statistics(BufferType::L1).total_allocated_bytes;
+
+        std::vector<GdnPart> v4x8;
+        for (std::uint32_t i = 0; i < 8; ++i) {
+            v4x8.push_back({4 * i, 4 * i, 4, 0, 4 * i});
+        }
+        const std::vector<std::vector<GdnPart>> tables{
+            {{4, 0, 4, 0, 4}, {10, 4, 4, 0, 12}},
+            kThreeParts,
+            v4x8,
+            {{2, 0, 4, 0, 0}, {20, 4, 4, 0}, {21, 8, 4, 4}},
+        };
+        for (std::size_t t = 0; t < tables.size(); ++t) {
+            CAPTURE(t);
+            const Inputs in = make_inputs(tables[t], 102 + static_cast<std::uint32_t>(t));
+            call.load(in);
+            ttnn::operations::trace::execute_trace(mesh, id, ttnn::QueueId(0), true);
+            const Got replayed{
+                call.out.to_vector<float>(), call.state.to_vector<float>(), call.conv_state.to_vector<float>()};
+            const Got eager = run_call(call, in);
+            CHECK(differing_bits(replayed.out, eager.out) == 0);
+            CHECK(differing_bits(replayed.state, eager.state) == 0);
+            CHECK(differing_bits(replayed.conv_state, eager.conv_state) == 0);
+        }
+        tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
+        CHECK(cache.num_entries() == entries);
+        CHECK(allocator->get_statistics(BufferType::DRAM).total_allocated_bytes == dram);
+        CHECK(allocator->get_statistics(BufferType::L1).total_allocated_bytes == l1);
+        ttnn::operations::trace::release_trace(mesh, id);
     }
 
     TEST_CASE("device: invalid calls throw std::invalid_argument naming the tensor") {

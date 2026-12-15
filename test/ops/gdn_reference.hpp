@@ -20,7 +20,8 @@ struct GdnDims {
 // One gdn_step call in fp64. Host arrays in the logical (row-major, untiled) layouts of gdn_step's tensors:
 // qkv [32, C], g and beta [32, H_v], conv_w [4, C], state [N, H_v, 128, 128] and conv_state [3N, C] (in/out, fp64,
 // so a long run carries fp64 across calls), out [32, H_v·128]. Rows in no part get +0 and their inputs are not read;
-// sets in no part are untouched; a part writes its state and history as they stand after `commit` rows (none for 0).
+// sets in no part (and no slot range) are untouched; a no-slot part writes its state and history as they stand after
+// `commit` rows (none for 0); a slot part writes them after every row r into set `slot + r`.
 // The parts must pass gdn_step_table (std::invalid_argument otherwise), and the spans must have the sizes above.
 void gdn_reference(
     const GdnDims& dims,

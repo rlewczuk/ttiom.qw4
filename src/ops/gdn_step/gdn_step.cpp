@@ -74,7 +74,7 @@ constexpr std::uint32_t kComputeInputs = cb_vrep + 1;  // cb_tqk … cb_vrep: re
 // channels, then one 3-row history slot a unit), with 64 B for the alignment.
 std::uint32_t scratch_bytes(std::uint32_t max_units) {
     constexpr std::uint32_t row = 384 * 4;
-    return 512 + (14 * kTile) + (4 * row) + (35 * row) + (max_units * 3 * row) + 64;
+    return 640 + (14 * kTile) + (4 * row) + (35 * row) + (max_units * 3 * row) + 64;
 }
 std::uint32_t units_bytes(std::uint32_t max_units) { return ((16 + (32 * max_units) + 63) / 64) * 64; }
 
@@ -400,7 +400,7 @@ void validate(
     check("g", g, {1, 1, 32, hv});
     check("beta", beta, {1, 1, 32, hv});
     check("conv_w", conv_w, {1, 1, 4, c});
-    check("parts", parts, {1, 1, 1, 128});
+    check("parts", parts, {1, 1, 1, kGdnTableWords});
     const std::uint32_t sets = state.logical_shape()[0];
     require(sets >= 1, "state " + shape_str(state.logical_shape()) + " has no set");
     check("state", state, {sets, hv, 128, 128});

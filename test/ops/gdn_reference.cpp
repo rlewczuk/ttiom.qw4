@@ -138,8 +138,15 @@ void gdn_reference(
                     o[col] = acc;
                 }
             }
-            // 4. commit
-            if (t + 1 == p.commit) {
+            // 4. commit or State Slots
+            if (p.slot != ttiom::ops::kGdnNoSlot) {
+                const std::size_t dst = static_cast<std::size_t>(p.slot) + t;
+                std::copy(s.begin(), s.end(), state.begin() + static_cast<std::ptrdiff_t>(dst * hv * kHead * kHead));
+                std::copy(
+                    window.begin(),
+                    window.end(),
+                    conv_state.begin() + static_cast<std::ptrdiff_t>(kHistory * dst * channels));
+            } else if (t + 1 == p.commit) {
                 std::copy(s.begin(), s.end(), state.begin() + static_cast<std::ptrdiff_t>(p.set * hv * kHead * kHead));
                 std::copy(
                     window.begin(),

@@ -8,9 +8,8 @@
 // Every core reads the part table and derives its units (partition.hpp mirrors the formulas on the host): strips S
 // per value head, units (part, head, strip) of weight rows dealt to core floor(P_u · cores / T). It hands them to
 // compute (cb_units_c) and the writer (cb_units_w): count, S, the mask of rows in a part, then per unit set,
-// first_row, rows, commit, head, strip, 1 where the unit's key head differs from the unit before's (new q, k
-// weights), and 1 where a one-row unit has the part and key head of the unit before (its q̂, k̂ are reused: no q, k
-// reads or taps).
+// first_row, rows, commit, head, strip, flags (bit 0: new key head; bit 1: one-row unit sharing q̂, k̂ with the unit
+// before; bit 2: has State Slots), and slot_plus1 (slot + 1, or 0 for no slot).
 //
 // Per unit (key head i = head / (H_v / H_k), nv = 4 / S tiles of V, strip columns s · 32nv … ):
 //   window   the conv inputs of its channels, fp32 bits as given (bf16 widened by << 16, exact): rows 0-2 the set's
@@ -81,7 +80,7 @@ constexpr uint32_t header_words = 4;
 // The scratch CB's layout, 64-B aligned: table, g and β tiles, qkv tiles, conv_w rows as given, window, history
 // slots.
 constexpr uint32_t off_table = 0;
-constexpr uint32_t off_gb = 512;
+constexpr uint32_t off_gb = 640;
 constexpr uint32_t off_tiles = off_gb + (2 * f32_tile);
 constexpr uint32_t off_weights = off_tiles + (12 * f32_tile);
 constexpr uint32_t off_window = off_weights + (4 * row_bytes);
@@ -170,6 +169,26 @@ inline void read_rows(const Accessor& qkv, uint32_t page, uint32_t dst, uint32_t
     }
 }
 
+// Write 3 conv-history rows of a unit's owned channels from L1 `src_base` to `conv_state` set `dst_set`.
+template <typename Accessor>
+__attribute__((noinline)) void write_history(
+    const Accessor& conv_state, uint32_t src_base, uint32_t dst_set, uint32_t head, uint32_t strip, uint32_t width) {
+    constexpr uint32_t ratio = hv / hk;
+    constexpr uint32_t v_base = 2 * hk * 128;
+    const uint32_t key = head / ratio;
+    const bool owns_qk = strip == 0 && head % ratio == 0;
+    for (uint32_t j = 0; j < 3; ++j) {
+        const uint32_t page = (3 * dst_set) + j;
+        const uint32_t src = src_base + (j * row_bytes);
+        if (owns_qk) {
+            noc_async_write(src, conv_state.get_noc_addr(page, 128 * key * 4), 512);
+            noc_async_write(src + 512, conv_state.get_noc_addr(page, ((hk * 128) + (128 * key)) * 4), 512);
+        }
+        noc_async_write(
+            src + 1024, conv_state.get_noc_addr(page, (v_base + (128 * head) + (strip * width)) * 4), width * 4);
+    }
+}
+
 void kernel_main() {
     uint32_t arg = 0;
     const uint32_t qkv_addr = get_arg_val<uint32_t>(arg++);
@@ -204,7 +223,7 @@ void kernel_main() {
     const uint32_t slots_l1 = scratch + off_slots;
 
     // The table, the strips and this core's units (partition.hpp).
-    noc_async_read(parts.get_noc_addr(0), table_l1, 512);
+    noc_async_read(parts.get_noc_addr(0), table_l1, 640);
     noc_async_read_barrier();
     constexpr uint32_t ratio = hv / hk;
     volatile tt_l1_ptr uint32_t* table = words(table_l1);
@@ -252,8 +271,12 @@ void kernel_main() {
                 u[3] = table[(4 * p) + 3];
                 u[4] = head;
                 u[5] = k % strips;
-                u[6] = head / ratio != last_key ? 1 : 0;
-                u[7] = rows == 1 && p == last_part && head / ratio == last_key ? 1 : 0;
+                const uint32_t slot_plus1 = table[128 + p];
+                const uint32_t new_key = head / ratio != last_key ? 1U : 0U;
+                const uint32_t shared = rows == 1 && p == last_part && head / ratio == last_key ? 1U : 0U;
+                const uint32_t has_slot = slot_plus1 != 0 ? 1U : 0U;
+                u[6] = new_key | (shared << 1) | (has_slot << 2);
+                u[7] = slot_plus1;
                 last_key = head / ratio;
                 last_part = p;
                 ++count;
@@ -278,7 +301,8 @@ void kernel_main() {
     for (uint32_t n = 0; n < count; ++n) {
         volatile tt_l1_ptr uint32_t* u = rec + header_words + (n * record_words);
         const uint32_t set = u[0], first_row = u[1], rows = u[2], commit = u[3], head = u[4], strip = u[5];
-        const bool shared = u[7] != 0;  // one row, q̂ and k̂ of the unit before: no q, k inputs
+        const bool shared = (u[6] & 2U) != 0;  // one row, q̂ and k̂ of the unit before: no q, k inputs
+        const uint32_t slot_plus1 = u[7];
         const uint32_t key = head / ratio;
         const uint32_t q_ch = 128 * key, k_ch = (hk * 128) + (128 * key),
                        v_ch = v_base + (128 * head) + (strip * width);
@@ -347,9 +371,21 @@ void kernel_main() {
             cb_push_back(cb_wv, 1);
         }
 
-        // the history slot: window rows commit … commit + 2 (the owned channels are written from it), by one local
-        // NoC read: the next unit's history reads overwrite the window
-        if (commit > 0) {
+        // History: for State Slots, sets != set are read by no unit and go straight from window_l1 to conv_state;
+        // slot + r == set (in place) or a no-slot commit > 0 is saved into slots_l1 and written after the barrier.
+        if (slot_plus1 != 0) {
+            const uint32_t slot = slot_plus1 - 1;
+            for (uint32_t r = 0; r < rows; ++r) {
+                const uint32_t dst_set = slot + r;
+                const uint32_t src_base = window_l1 + ((r + 1) * row_bytes);
+                if (dst_set == set) {
+                    noc_async_read(get_noc_addr(src_base), slots_l1 + (n * slot_bytes), slot_bytes);
+                    noc_async_read_barrier();
+                } else {
+                    write_history(conv_state, src_base, dst_set, head, strip, width);
+                }
+            }
+        } else if (commit > 0) {
             noc_async_read(get_noc_addr(window_l1 + (commit * row_bytes)), slots_l1 + (n * slot_bytes), slot_bytes);
             noc_async_read_barrier();
         }
@@ -386,6 +422,10 @@ void kernel_main() {
             compiler_fence();
             cb_push_back(cb_tv, 1);
         }
+        if (slot_plus1 != 0) {
+            noc_async_writes_flushed();  // direct conv_state writes read window_l1; flush before next unit overwrites
+                                         // it
+        }
     }
 
     // The barrier: every core's history reads are done; then the owned slots go to conv_state.
@@ -408,23 +448,12 @@ void kernel_main() {
     noc_semaphore_set(go, 0);
     for (uint32_t n = 0; n < count; ++n) {
         volatile tt_l1_ptr uint32_t* u = rec + header_words + (n * record_words);
-        const uint32_t set = u[0], commit = u[3], head = u[4], strip = u[5];
-        if (commit == 0) {
+        const uint32_t set = u[0], rows = u[2], commit = u[3], head = u[4], strip = u[5], slot_plus1 = u[7];
+        const bool deferred = commit > 0 || (slot_plus1 != 0 && set >= slot_plus1 - 1 && set < (slot_plus1 - 1) + rows);
+        if (!deferred) {
             continue;
         }
-        const uint32_t key = head / ratio;
-        const uint32_t slot = slots_l1 + (n * slot_bytes);
-        const bool owns_qk = strip == 0 && head % ratio == 0;
-        for (uint32_t j = 0; j < 3; ++j) {
-            const uint32_t page = (3 * set) + j;
-            const uint32_t src = slot + (j * row_bytes);
-            if (owns_qk) {
-                noc_async_write(src, conv_state.get_noc_addr(page, 128 * key * 4), 512);
-                noc_async_write(src + 512, conv_state.get_noc_addr(page, ((hk * 128) + (128 * key)) * 4), 512);
-            }
-            noc_async_write(
-                src + 1024, conv_state.get_noc_addr(page, (v_base + (128 * head) + (strip * width)) * 4), width * 4);
-        }
+        write_history(conv_state, slots_l1 + (n * slot_bytes), set, head, strip, width);
     }
     noc_async_write_barrier();
 }

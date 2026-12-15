@@ -2493,7 +2493,7 @@ void add_gdn_step(Table& t) {
             const auto table = ttiom::ops::gdn_step_table(parts, kSets);
             const Tensor pt = Tensor::from_vector(
                 std::vector<std::uint32_t>(table.begin(), table.end()),
-                spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 128}),
+                spec(DataType::UINT32, Layout::ROW_MAJOR, {1, ttiom::ops::kGdnTableWords}),
                 &d);
             const Tensor state = put(host->state, DataType::FLOAT32, Layout::TILE, {kSets, kHv, 128, 128});
             const Tensor conv_state = put(host->conv_state, DataType::FLOAT32, Layout::ROW_MAJOR, {3 * kSets, kC});
@@ -2529,20 +2529,26 @@ void add_gdn_step(Table& t) {
             return Case{.run = run, .check = check, .against = "gdn_reference", .bound = 4e-3};
         };
     };
-    std::vector<GdnPart> s32, mix;
+    std::vector<GdnPart> s32, mix, m4x8, v4x8;
     for (std::uint32_t i = 0; i < 32; ++i) {
         s32.push_back({i, i, 1, 1});
     }
     for (std::uint32_t i = 0; i < 8; ++i) {
         mix.push_back({i, i, 1, 1});
+        m4x8.push_back({4 * i, 4 * i, 4, 4});
+        v4x8.push_back({4 * i, 4 * i, 4, 0, 4 * i});
     }
     mix.push_back({8, 8, 16, 16});
     mix.push_back({9, 24, 8, 8});
     t.push_back({"gdn_step/d1", 20, 0, bench({{0, 0, 1, 1}})});
+    t.push_back({"gdn_step/w4", 20, 0, bench({{0, 0, 4, 4}})});
+    t.push_back({"gdn_step/v4", 20, 0, bench({{0, 0, 4, 0, 0}})});
     t.push_back({"gdn_step/w16", 20, 0, bench({{0, 0, 16, 16}})});
     t.push_back({"gdn_step/p32", 20, 0, bench({{0, 0, 32, 32}})});
     t.push_back({"gdn_step/s32", 20, 2.0 * kSets * kSetElems * 4, bench(s32)});
     t.push_back({"gdn_step/mix", 20, 0, bench(mix)});
+    t.push_back({"gdn_step/m4x8", 20, 0, bench(m4x8)});
+    t.push_back({"gdn_step/v4x8", 20, 0, bench(v4x8)});
 }
 
 // ---- bfp4_hot: stock ttnn ops on BFLOAT4_B tiles at Qwen4-35B-A3B Routed Expert shapes (gate/up K 2048 N 512,
