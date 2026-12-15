@@ -101,7 +101,7 @@ The model's hashed n-gram lookup tables.
 _Avoid_: PLE, n-gram embedding, Engram File
 
 **Drafter**:
-The Model's speculative-decoding module (Qwen's MTP layer).
+The Model's speculative-decoding module (Qwen's MTP layer, `blk.40.*` in a `qwen4exp` GGUF).
 
 **Host Variant**:
 A Routed Expert's exact raw GGUF bytes that the CPU computes and that also feed Promotions; held in the Host Cache unless the expert is Offline.
@@ -155,6 +155,25 @@ _Avoid_: window (alone; the attention window is another thing)
 **Prefill Sweep**:
 One prefill call that runs several chunks of a prompt layer by layer, so each layer's Cold Experts run in one job over all its rows, and each Offline Expert is read once per sweep. The Hot Experts still run chunk by chunk.
 _Avoid_: window (alone), prefill window (the host memory entry), layer-major chunk
+
+**Draft**:
+A token the Drafter proposes for the next position of a Session, before the Backbone has checked it.
+_Avoid_: speculative token, guess
+
+**Draft Length**:
+How many Drafts the Drafter proposes per Verify Window (`k`); fixed per run (`--spec k`).
+
+**Verify Window**:
+One Session's last accepted token plus its `k` Drafts, run as `k + 1` rows of one decode-shaped step with logits for every row, after which only the accepted rows stay in the Session.
+_Avoid_: verify batch, spec step, Score Window (teacher-forced rows that all stay)
+
+**State Slot**:
+One of the `k + 1` per-row copies of a Session's Recurrent State (and conv history) that a Verify Window writes; the next step reads the slot of the last accepted row.
+_Avoid_: snapshot, checkpoint
+
+**Accepted Length**:
+How many tokens one Verify Window adds to a Session: the accepted Drafts plus the Backbone's own token at the first rejected row (or after the last Draft).
+_Avoid_: commit length (Commit is the Promotion point)
 
 ### Serving
 
