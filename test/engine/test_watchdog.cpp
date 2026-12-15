@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "support/thread_masks.hpp"
+#include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/watchdog.hpp"
 
 using namespace std::chrono_literals;
@@ -132,5 +133,57 @@ TEST_SUITE("watchdog") {
             }
         }
         CHECK(named == 1);
+    }
+
+    TEST_CASE("TimedBackend: forwards has_drafter and times verify, commit, draft") {
+        struct StubBackend final : ttiom::engine::Backend {
+            bool drafter = true;
+            int verifies = 0, commits = 0, drafts = 0;
+            ttiom::engine::ModelInfo info() const override { return {}; }
+            const ttiom::engine::Codec& codec() const override { throw std::logic_error("unused"); }
+            void load_initial_experts(bool) override {}
+            void reset(std::int32_t) override {}
+            std::int64_t position(std::int32_t) const override { return 0; }
+            void prefill(std::int32_t, std::span<const std::int32_t>) override {}
+            void end_prompt(std::int32_t, bool, std::int64_t) override {}
+            void window(std::span<const ttiom::engine::Part>) override {}
+            void sample(std::span<const ttiom::engine::SampleRow>, std::span<std::int32_t>) override {}
+            bool has_drafter() const override { return drafter; }
+            void verify(std::span<const ttiom::engine::VerifyRow>, std::span<ttiom::engine::Verdict> out) override {
+                ++verifies;
+                for (auto& v : out) {
+                    v = {.accepted = 1, .next = 42};
+                }
+            }
+            void commit(std::int32_t, std::int32_t) override { ++commits; }
+            void draft(std::span<const ttiom::engine::DraftWant>, std::span<std::int32_t> out) override {
+                ++drafts;
+                for (auto& id : out) {
+                    id = 7;
+                }
+            }
+            ttiom::engine::Counters counters() const override { return {}; }
+            ttiom::engine::Picks session_picks(std::int32_t) const override { return {}; }
+            bool save_profile() override { return false; }
+        };
+        StubBackend stub;
+        Fired fired;
+        Watchdog wd(10s, fired.callback());
+        ttiom::engine::TimedBackend timed(stub, wd);
+        CHECK(timed.has_drafter());
+        const ttiom::engine::VerifyRow vr{};
+        ttiom::engine::Verdict v{};
+        timed.verify(std::span(&vr, 1), std::span(&v, 1));
+        CHECK(v.accepted == 1);
+        CHECK(v.next == 42);
+        timed.commit(0, 2);
+        const ttiom::engine::DraftWant dw{.session = 0, .next = 42, .count = 2};
+        std::vector<std::int32_t> ids(2);
+        timed.draft(std::span(&dw, 1), ids);
+        CHECK(ids == std::vector<std::int32_t>{7, 7});
+        CHECK(stub.verifies == 1);
+        CHECK(stub.commits == 1);
+        CHECK(stub.drafts == 1);
+        CHECK(fired.count == 0);
     }
 }

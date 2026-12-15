@@ -137,6 +137,14 @@ public:
     void sample(std::span<const ttiom::engine::SampleRow> rows, std::span<std::int32_t> out) override {
         fake_.sample(rows, out);
     }
+    bool has_drafter() const override { return fake_.has_drafter(); }
+    void verify(std::span<const ttiom::engine::VerifyRow> rows, std::span<ttiom::engine::Verdict> out) override {
+        fake_.verify(rows, out);
+    }
+    void commit(std::int32_t session, std::int32_t rows) override { fake_.commit(session, rows); }
+    void draft(std::span<const ttiom::engine::DraftWant> wants, std::span<std::int32_t> out) override {
+        fake_.draft(wants, out);
+    }
     ttiom::engine::Counters counters() const override { return fake_.counters(); }
     ttiom::engine::Picks session_picks(std::int32_t session) const override { return fake_.session_picks(session); }
     bool save_profile() override { return fake_.save_profile(); }

@@ -59,6 +59,7 @@ struct Request {
     bool ignore_eos = false;
     std::optional<std::string> grammar{};
     std::optional<protocol::GenerateCache> cache{};  // a generate's generate.cache
+    std::optional<std::int32_t> spec{};              // a generate's generate.spec (0..31)
     // Set by the reader from the Codec's hand-off on; admission checks and compiles only without it (a line read
     // before the hand-off).
     std::optional<Compiled> compiled{};
@@ -82,6 +83,17 @@ struct Timings {  // ms
     perf::Totals prefill, decode, score;
     // The picks and bytes charged to each phase; the three sum to stats' fields of the same names.
     PhaseCounts prefill_counts, decode_counts, score_counts;
+};
+
+// A Request's speculative decoding counts (final.stats.spec).
+struct SpecStats {
+    std::int32_t draft_length = 0;  // k_r
+    std::uint64_t windows = 0;
+    std::uint64_t drafted = 0;
+    std::uint64_t accepted = 0;
+    std::uint64_t emitted = 0;  // tokens emitted by Verify Windows (mean_accepted_length = emitted / windows)
+    std::vector<std::uint64_t> drafted_at{};
+    std::vector<std::uint64_t> accepted_at{};
 };
 
 struct EngineState;
@@ -108,6 +120,7 @@ public:
     std::optional<std::int64_t> cached_tokens;
     double restore_ms = 0;
     Timings timings;
+    SpecStats spec_stats;
 
     bool cancelled() const;     // its cancel, request_stop() or fail()
     bool cancel_asked() const;  // its cancel or fail(), not request_stop()
@@ -149,9 +162,12 @@ public:
     std::int64_t context_limit() const;  // L = min(context_length, info.max_context)
     bool reproducible() const;
     void warning(std::string_view code, std::string_view message);
-    bool breakdown_timed() const;       // perf.breakdown
-    std::int64_t sweep_tokens() const;  // a prompt call's limit: info.sweep_tokens
-    std::int32_t sessions() const;      // the sessions key
+    bool breakdown_timed() const;                             // perf.breakdown
+    std::int64_t sweep_tokens() const;                        // a prompt call's limit: info.sweep_tokens
+    std::int32_t sessions() const;                            // the sessions key
+    bool spec_plain_grammar() const;                          // spec_grammar_spans == "plain"
+    std::span<const std::uint64_t> non_special_mask() const;  // bit id set iff !codec.is_special(id)
+    std::span<const int> aux_cpus() const;                    // threads.aux_cpus
     // A generate's Restore Point targets for its prompt `ids` from its restored R (docs/architecture.md § 8.1.3
     // rule 7); {} while the Prompt Cache is off.
     CacheTargets cache_targets(std::span<const std::int32_t> ids, std::int64_t R) const;
@@ -178,7 +194,7 @@ inline Phase phase_of(const Feed& f) {
     if (f.chunk || f.kind == PartKind::prompt) {
         return Phase::prefill;
     }
-    return f.kind == PartKind::decode ? Phase::decode : Phase::score;
+    return (f.kind == PartKind::decode || f.kind == PartKind::verify) ? Phase::decode : Phase::score;
 }
 
 // A request kind's steps (002-ENGINE/BATCH/SCHEDULER plan § Approach): the loop asks what it feeds next, runs the
@@ -221,6 +237,23 @@ public:
     virtual std::optional<SampleWant> sample() { return std::nullopt; }
     // The step it took part in is done: its events, and its final if it ends; `id` the sample it asked for.
     virtual void after_step(std::optional<std::int32_t> id) = 0;
+    // Verify Window seam (014-QW4-MTP/ENGINE-SPEC § Engine loop): verify -> after_verify -> commit -> publish_verify
+    // -> draft_want -> drafted.
+    struct VerifyWant {
+        Sampling sampling;
+        std::uint64_t step;
+        std::span<const std::int32_t> drafts;
+        std::span<const std::uint64_t> allowed = {};
+        std::span<const Penalties> penalties = {};
+    };
+    virtual std::optional<VerifyWant> verify() { return std::nullopt; }
+    virtual std::int32_t after_verify(Verdict) { return 0; }
+    virtual void publish_verify() {}
+    struct NextDraft {
+        std::int32_t next, count;
+    };
+    virtual std::optional<NextDraft> draft_want() { return std::nullopt; }
+    virtual void drafted(std::span<const std::int32_t>) {}
 
 protected:
     Running& r_;

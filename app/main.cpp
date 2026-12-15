@@ -110,6 +110,8 @@ Args parse_args(int argc, char** argv) {
             a.settings.push_back({true, value()});
         } else if (opt == "--drafter") {
             a.settings.push_back({false, "drafter=" + nlohmann::json(value()).dump()});
+        } else if (opt == "--spec") {
+            a.settings.push_back({false, "spec=" + value()});
         } else if (opt == "--model-dir") {
             throw BadCommandLine("--model-dir: retired; use --model FILE (or $TTIOM_MODEL)");
         } else if (opt == "--host-model") {
@@ -174,8 +176,8 @@ int bad_config(Clock::time_point start, std::string_view message) { return fatal
 
 void print_help() {
     std::cout
-        << "Usage: ttiom [--model FILE] [--drafter FILE] [--config FILE] [--set KEY=VALUE]... [--print-config]\n"
-           "             [--fake-backend] [--version] [--help]\n"
+        << "Usage: ttiom [--model FILE] [--drafter FILE] [--config FILE] [--spec K]\n"
+           "             [--set KEY=VALUE]... [--print-config] [--fake-backend] [--version] [--help]\n"
            "       ttiom --calibrate-reader [--calibrate-seconds S] [--model FILE] [--config FILE] [--set ...]\n"
            "\n"
            "The ttiom engine: generate and score requests as JSON lines on stdin, tokens and results on\n"
@@ -184,6 +186,7 @@ void print_help() {
            "  --model FILE       portable qwen4exp GGUF file or shard (default: $TTIOM_MODEL)\n"
            "  --drafter FILE     the Drafter layer's GGUF (MTP-only or full; default: --model's blk.40.*)\n"
            "  --config FILE      a JSON object of config keys (prefixes as nested objects)\n"
+           "  --spec K           Draft Length k for speculative decoding (0..31; shorthand for --set spec=K)\n"
            "  --set KEY=VALUE    one config key; VALUE is JSON, else a string; applied in order\n"
            "  --print-config     write the config event to stdout and exit\n"
            "  --fake-backend     FakeBackend and ByteCodec: no device, no --model\n"

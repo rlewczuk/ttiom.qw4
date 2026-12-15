@@ -940,4 +940,55 @@ TEST_SUITE("sessions") {
         // A segment end at the call's end is readable there.
         CHECK(call_points(h, 0, 1500, 5000, 0, 0) == std::vector<PlannedPoint>{{1500, PointKind::segment}});
     }
+
+    TEST_CASE("verify parts: packed by rule 2 with decode parts, non-fitting waits, alternates with chunks") {
+        // Row order: score (0), prompt (1), decode/verify (2) in admission order.
+        {
+            StepChooser chooser;
+            const std::vector<Lane> lanes{
+                ready(10, PartKind::verify, 4, 0),
+                ready(5, PartKind::decode, 1, 0),
+                ready(2, PartKind::verify, 4, 0),
+                ready(20, PartKind::prompt, 8, 0),
+                ready(30, PartKind::score, 4, 0),
+            };
+            const StepChoice c = chooser.next(lanes);
+            CHECK_FALSE(c.chunk.has_value());
+            CHECK(admissions(lanes, c) == std::vector<std::uint64_t>{30, 20, 2, 5, 10});
+        }
+        // A verify part that does not fit in 32 rows stops packing and waits.
+        {
+            StepChooser chooser;
+            const std::vector<Lane> lanes{
+                ready(0, PartKind::verify, 16, 0),
+                ready(1, PartKind::verify, 12, 1),
+                ready(2, PartKind::verify, 8, 2),  // 16 + 12 + 8 = 36 > 32: waits
+                ready(3, PartKind::decode, 1, 3),  // behind lane 2: also waits (stop at first non-fitting)
+            };
+            const StepChoice c = chooser.next(lanes);
+            CHECK(admissions(lanes, c) == std::vector<std::uint64_t>{0, 1});
+        }
+        // A 32-row verify part fills one step on its own.
+        {
+            StepChooser chooser;
+            const std::vector<Lane> lanes{ready(0, PartKind::verify, 32, 0), ready(1, PartKind::decode, 1, 1)};
+            const StepChoice c = chooser.next(lanes);
+            CHECK(admissions(lanes, c) == std::vector<std::uint64_t>{0});
+        }
+        // Chunks alternate with 32-row steps carrying verify parts (window first, then chunk, then window).
+        {
+            StepChooser chooser({.chunk = 2048, .shared = 512, .always_shared = false});
+            const std::vector<Lane> lanes{prefilling(0, 1024), ready(1, PartKind::verify, 4, 0)};
+            const StepChoice s0 = chooser.next(lanes);
+            CHECK_FALSE(s0.chunk.has_value());
+            CHECK(admissions(lanes, s0) == std::vector<std::uint64_t>{1});
+            const StepChoice s1 = chooser.next(lanes);
+            REQUIRE(s1.chunk.has_value());
+            CHECK(*s1.chunk == 0);
+            CHECK(s1.rows == 512);
+            const StepChoice s2 = chooser.next(lanes);
+            CHECK_FALSE(s2.chunk.has_value());
+            CHECK(admissions(lanes, s2) == std::vector<std::uint64_t>{1});
+        }
+    }
 }

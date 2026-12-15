@@ -137,6 +137,7 @@ Request from_generate(protocol::Generate g, Clock::time_point now) {
     r.ignore_eos = g.ignore_eos.value_or(false);
     r.grammar = std::move(g.grammar);
     r.cache = std::move(g.cache);
+    r.spec = g.spec;
     return r;
 }
 
@@ -204,6 +205,7 @@ struct EngineState {
         chunk_tokens(config.get_int("prefill.chunk_tokens")),
         shared_chunk_tokens(config.get_int("prefill.shared_chunk_tokens")),
         reproducible(config.get_bool("reproducible")),
+        spec_plain_grammar(config.get_string("spec_grammar_spans") == "plain"),
         writable(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
         request_diag(config.get_string("log.level") != "warning"),
         breakdown(config.get_bool("perf.breakdown")),
@@ -238,6 +240,7 @@ struct EngineState {
         std::optional<std::int64_t> positions;  // a score request's
         std::int64_t cached_tokens = 0;         // a generate's R
         Timings timings;
+        SpecStats spec_stats;
     };
 
     const std::int64_t context_length;  // the config's; L is min(context_length, info.max_context)
@@ -247,8 +250,9 @@ struct EngineState {
     // silent for at most beat + step_timeout_ms, under the Liveness guarantee's step_timeout_ms + 30 s.
     const std::chrono::milliseconds beat;
     const std::int64_t chunk_tokens, shared_chunk_tokens;  // the shared size clamped to the chunk (Config::finish)
-    const bool reproducible, writable, request_diag, breakdown, sync_segments, layer_events;
+    const bool reproducible, spec_plain_grammar, writable, request_diag, breakdown, sync_segments, layer_events;
     const std::vector<int> aux_cpus;
+    std::vector<std::uint64_t> non_special_mask;    // bit id set iff !codec.is_special(id), set once in Engine::run()
     const prompt_cache::RetentionConfig retention;  // prompt_cache.ttl, orphan_ttl, min_tokens
     const std::string salt;                         // prompt_cache.salt
     const std::int64_t break_tokens;                // prompt_cache.log.break_tokens
@@ -444,7 +448,8 @@ struct EngineState {
                 running.timings,
                 {},
                 0,
-                running.cached_tokens);
+                running.cached_tokens,
+                running.spec_stats);
             f.positions = running.positions;
             f.error = error;
             protocol::Event e = std::move(f);
@@ -1012,6 +1017,7 @@ void Running::publish(std::vector<protocol::Event> events) {
             r->positions = positions;
             r->cached_tokens = cached_tokens.value_or(0);
             r->timings = timings;
+            r->spec_stats = spec_stats;
         }
         for (protocol::Event& e : events) {
             state_.emit(state_.out, std::move(e));
@@ -1065,7 +1071,8 @@ void Running::final(
         timings,
         stats,
         own_stall_ms,
-        cached_tokens.value_or(0));
+        cached_tokens.value_or(0),
+        spec_stats);
     f.positions = positions;
     f.stop_text = std::move(stop_text);
     f.error = std::move(error);
@@ -1160,6 +1167,12 @@ bool Running::breakdown_timed() const { return state_.breakdown; }
 std::int64_t Running::sweep_tokens() const { return sweep_rows(info); }
 
 std::int32_t Running::sessions() const { return state_.sessions; }
+
+bool Running::spec_plain_grammar() const { return state_.spec_plain_grammar; }
+
+std::span<const std::uint64_t> Running::non_special_mask() const { return state_.non_special_mask; }
+
+std::span<const int> Running::aux_cpus() const { return state_.aux_cpus; }
 
 CacheTargets Running::cache_targets(std::span<const std::int32_t> ids, std::int64_t R) const {
     return state_.prompt_cache ? state_.prompt_cache->targets(*this, ids, R) : CacheTargets{};
@@ -1590,6 +1603,30 @@ int serve(
                 return s.fail_exit();
             }
         }
+        std::vector<VerifyRow> vrows;
+        std::vector<Active*> verified;
+        if (info.draft_length > 0) {
+            for (Active* a : who) {
+                if (const auto want = a->r->ended() ? std::nullopt : a->runner->verify()) {
+                    vrows.push_back(
+                        {.session = a->r->session,
+                         .sampling = want->sampling,
+                         .step = want->step,
+                         .drafts = want->drafts,
+                         .allowed = want->allowed,
+                         .penalties = want->penalties});
+                    verified.push_back(a);
+                }
+            }
+        }
+        std::vector<Verdict> verdicts(vrows.size());
+        if (!vrows.empty()) {
+            const std::vector<Phase> decode(verified.size(), Phase::decode);
+            call([&] { backend.verify(vrows, verdicts); }, verified, decode);
+            if (s.failed) {
+                return s.fail_exit();
+            }
+        }
         for (Active* a : who) {
             if (a->r->ended()) {
                 continue;
@@ -1598,12 +1635,56 @@ int serve(
                 finish(*a, protocol::FinishReason::cancel);
                 continue;
             }
+            if (const auto vit = std::find(verified.begin(), verified.end(), a); vit != verified.end()) {
+                const std::int32_t committed =
+                    a->runner->after_verify(verdicts[static_cast<std::size_t>(vit - verified.begin())]);
+                const std::vector<Active*> one{a};
+                const std::vector<Phase> decode{Phase::decode};
+                call([&] { backend.commit(a->r->session, committed); }, one, decode);
+                if (s.failed) {
+                    return s.fail_exit();
+                }
+                a->runner->publish_verify();
+                if (s.failed) {
+                    return s.fail_exit();
+                }
+                continue;
+            }
             const auto it = std::find(sampled.begin(), sampled.end(), a);
             a->runner->after_step(
                 it == sampled.end() ? std::nullopt
                                     : std::optional<std::int32_t>(ids[static_cast<std::size_t>(it - sampled.begin())]));
             if (s.failed) {
                 return s.fail_exit();
+            }
+        }
+        if (info.draft_length > 0) {
+            std::vector<DraftWant> draft_wants;
+            std::vector<Active*> drafters;
+            std::size_t total_drafts = 0;
+            for (Active* a : who) {
+                if (a->r->ended()) {
+                    continue;
+                }
+                if (const auto want = a->runner->draft_want()) {
+                    draft_wants.push_back({.session = a->r->session, .next = want->next, .count = want->count});
+                    drafters.push_back(a);
+                    total_drafts += static_cast<std::size_t>(want->count);
+                }
+            }
+            if (!draft_wants.empty()) {
+                std::vector<std::int32_t> draft_out(total_drafts);
+                const std::vector<Phase> decode(drafters.size(), Phase::decode);
+                call([&] { backend.draft(draft_wants, draft_out); }, drafters, decode);
+                if (s.failed) {
+                    return s.fail_exit();
+                }
+                std::size_t at = 0;
+                for (std::size_t i = 0; i < drafters.size(); ++i) {
+                    const auto count = static_cast<std::size_t>(draft_wants[i].count);
+                    drafters[i]->runner->drafted(std::span<const std::int32_t>(draft_out).subspan(at, count));
+                    at += count;
+                }
             }
         }
     }
@@ -1761,6 +1842,15 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 s.warning("prompt_cache_reproducible", "outputs are reproducible for a given Prompt Cache state");
             }
         }
+        // Precompute the free-text non-special token bitmask once per run (for spec_grammar_spans = "plain"):
+        // ttiom_grammar's `.*` clears invalid UTF-8 / lone continuation byte tokens, so use `root ::= .*`'s mask.
+        s.non_special_mask.assign(vocabulary.words(), 0);
+        grammar::Matcher(grammar::compile("root ::= .*", vocabulary)).mask(s.non_special_mask);
+        for (std::int32_t id = 0; id < info.vocab; ++id) {
+            if (codec.is_special(id)) {
+                s.non_special_mask[static_cast<std::size_t>(id) / 64] &= ~(std::uint64_t{1} << (id % 64));
+            }
+        }
         // The hand-off to the reader's count, as `ready` is written: a count before it is a bad_request, also during
         // Reproducible Mode's blocking load.
         const auto ready = [&] {
@@ -1783,6 +1873,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
                     .vocab = info.vocab,
                     .sessions = std::min<std::int64_t>(s.sessions, info.sessions),
                     .context_length = context_length,
+                    .spec = info.draft_length,
                     .prompt_cache = prompt_cache_ready,
                     .model = info.model.empty() ? std::nullopt : std::optional<std::string>(info.model)});
         };

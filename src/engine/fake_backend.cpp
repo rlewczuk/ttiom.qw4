@@ -21,6 +21,7 @@
 #include "dense/cpu_mask.hpp"
 #include "dense/sampling.hpp"
 #include "engine/cache_reads.hpp"
+#include "engine/draft_path.hpp"
 #include "model/model.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/kv_policy.hpp"
@@ -96,6 +97,23 @@ std::size_t read_sweep_tokens(const Config& config, std::size_t chunk) {
     return v.is_string() ? chunk : v.get<std::size_t>();
 }
 
+std::vector<std::int32_t> read_draft_hits(const Config& config) {
+    std::vector<std::int32_t> out;
+    for (const auto& v : config.value("fake.draft_hits")) {
+        out.push_back(static_cast<std::int32_t>(v.get<std::int64_t>()));
+    }
+    return out;
+}
+
+std::int32_t replace_draft(std::int32_t id) {
+    constexpr std::int32_t first_byte = 3;
+    constexpr std::int32_t end_byte = first_byte + 256;
+    if (id >= first_byte && id < end_byte) {
+        return first_byte + ((id - first_byte + 1) % 256);
+    }
+    return first_byte;
+}
+
 }  // namespace
 
 FakeBackend::FakeBackend(const Config& config, Notices& notices) :
@@ -125,6 +143,9 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     max_context_(config.get_int("context_length")),
     sessions_(kv_sets(config)),
     running_(static_cast<std::int32_t>(config.get_int("sessions"))),
+    drafter_(config.get_bool("fake.drafter")),
+    draft_length_(drafter_ ? static_cast<std::int32_t>(config.get_int("spec")) : 0),
+    draft_hits_(read_draft_hits(config)),
     profile_writes_(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
     prompt_cache_bytes_(!prompt_cache_wanted(config) ? 0 : config.prompt_cache_host_mib().value_or(4096) << 20),
     prompt_cache_source_(config.prompt_cache_host_mib() ? "set" : "host_cache"),
@@ -145,6 +166,9 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     picks_(static_cast<std::size_t>(sessions_)) {
     for (Sequence& s : seqs_) {
         s.last_row.resize(static_cast<std::size_t>(layout_.vocab));
+    }
+    if (config.get_int("spec") > 0 && !drafter_) {
+        notices_.warning("no_drafter", "no Drafter: fake.drafter is false; speculation off");
     }
 }
 
@@ -228,7 +252,8 @@ ModelInfo FakeBackend::info() const {
         .kv_sets = sessions_,
         .prompt_cache_ssd_dirs = prompt_cache_dirs_,
         .model = model_,
-        .restore_ids = restore_ids_};
+        .restore_ids = restore_ids_,
+        .draft_length = draft_length_};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {
@@ -271,6 +296,12 @@ void FakeBackend::reset(std::int32_t session) {
     s.digests.clear();
     s.write_pending = false;
     s.written.clear();
+    s.verify_pending = false;
+    s.verified = false;
+    s.verify_accepted = 0;
+    s.verify_ids.clear();
+    s.verify_digests.clear();
+    s.draft_window = 0;
     reach_.reset(session);
     const std::lock_guard lock(mutex_);
     ++record_.resets;
@@ -402,6 +433,7 @@ void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> id
             std::to_string(sweep_));
     }
     check_not_written(s, "prefill");
+    check_not_uncommitted(s, "prefill");
     const std::uint64_t step = begin_step();
     feed_prompt(s, step);
     ++s.prompt_chunks;
@@ -421,6 +453,7 @@ void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> id
 
 void FakeBackend::end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) {
     Sequence& s = seq(session);
+    check_not_uncommitted(s, "end_prompt");
     if (completed) {
         tick();
     }
@@ -453,11 +486,24 @@ void FakeBackend::window(std::span<const Part> parts) {
         seen[static_cast<std::size_t>(p.session)] = true;
         check_feed(s, p.ids);
         check_not_written(s, "window");
-        const std::size_t limit = p.kind == PartKind::prompt ? max_prompt : max_part;
-        if (p.ids.size() > limit) {
-            throw std::invalid_argument(
-                "FakeBackend::window: a part of " + std::to_string(p.ids.size()) + " ids, more than " +
-                std::to_string(limit));
+        check_not_uncommitted(s, "window");
+        if (p.kind == PartKind::verify) {
+            if (draft_length_ == 0) {
+                throw std::logic_error("FakeBackend::window: verify part with draft_length 0");
+            }
+            if (p.ids.size() < 2 || p.ids.size() > static_cast<std::size_t>(draft_length_) + 1 ||
+                p.ids.size() > max_rows) {
+                throw std::invalid_argument(
+                    "FakeBackend::window: a verify part of " + std::to_string(p.ids.size()) + " ids, outside 2.." +
+                    std::to_string(std::min<std::size_t>(max_rows, static_cast<std::size_t>(draft_length_) + 1)));
+            }
+        } else {
+            const std::size_t limit = p.kind == PartKind::prompt ? max_prompt : max_part;
+            if (p.ids.size() > limit) {
+                throw std::invalid_argument(
+                    "FakeBackend::window: a part of " + std::to_string(p.ids.size()) + " ids, more than " +
+                    std::to_string(limit));
+            }
         }
         const std::size_t want = p.kind == PartKind::score ? p.ids.size() * v : 0;
         if (p.logits.size() != want) {
@@ -478,6 +524,31 @@ void FakeBackend::window(std::span<const Part> parts) {
         for (const Part& p : parts) {
             Sequence& s = seq(p.session);
             const std::int64_t start = s.position;
+            if (p.kind == PartKind::verify) {
+                s.verify_ids.assign(p.ids.begin(), p.ids.end());
+                s.verify_digests.clear();
+                s.verify_digests.reserve(p.ids.size());
+                std::uint64_t d = s.digests.empty() ? splitmix64(salt_) : s.digests.back();
+                auto q = static_cast<std::uint64_t>(s.digests.size());
+                for (const std::int32_t x : p.ids) {
+                    d = splitmix64(d + static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ULL + q++);
+                    s.verify_digests.push_back(d);
+                }
+                s.verify_pending = true;
+                s.verified = false;
+                s.verify_accepted = 0;
+                s.verify_step = step;
+                s.has_row = false;
+                count_rows(p.session, p.ids.size());
+                records.push_back(
+                    {.start = start,
+                     .length = p.ids.size(),
+                     .all_logits = false,
+                     .session = p.session,
+                     .step = step,
+                     .kind = p.kind});
+                continue;
+            }
             extend(s, p.ids);
             if (p.kind == PartKind::score) {
                 for (std::size_t i = 0; i < p.ids.size(); ++i) {
@@ -500,7 +571,8 @@ void FakeBackend::window(std::span<const Part> parts) {
                  .length = p.ids.size(),
                  .all_logits = p.kind == PartKind::score,
                  .session = p.session,
-                 .step = step});
+                 .step = step,
+                 .kind = p.kind});
         }
     }
     if (ticks) {
@@ -524,6 +596,7 @@ void FakeBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_t
         }
         seen[static_cast<std::size_t>(r.session)] = true;
         check_not_written(s, "sample");
+        check_not_uncommitted(s, "sample");
         if (!s.has_row) {
             throw std::logic_error("FakeBackend::sample: no row fed since the last reset or restore");
         }
@@ -552,6 +625,200 @@ void FakeBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_t
     const std::lock_guard lock(mutex_);
     for (const SampleRow& r : rows) {
         record_.samples.push_back({.session = r.session, .step = last_step});
+    }
+}
+
+void FakeBackend::verify(std::span<const VerifyRow> rows, std::span<Verdict> out) {
+    if (draft_length_ == 0) {
+        throw std::logic_error("FakeBackend::verify: speculation is off");
+    }
+    if (out.size() != rows.size()) {
+        throw std::invalid_argument(
+            "FakeBackend::verify: " + std::to_string(out.size()) + " verdicts for " + std::to_string(rows.size()) +
+            " rows");
+    }
+    const std::size_t words = (static_cast<std::size_t>(layout_.vocab) + 63) / 64;
+    std::vector<bool> seen(static_cast<std::size_t>(sessions_));
+    for (const VerifyRow& r : rows) {
+        const Sequence& s = seq(r.session);
+        if (seen[static_cast<std::size_t>(r.session)]) {
+            throw std::invalid_argument("FakeBackend::verify: two rows of session " + std::to_string(r.session));
+        }
+        seen[static_cast<std::size_t>(r.session)] = true;
+        check_not_written(s, "verify");
+        if (!s.verify_pending || s.verified) {
+            throw std::logic_error(
+                "FakeBackend::verify: session " + std::to_string(r.session) + " has no unverified window");
+        }
+        const std::size_t n = s.verify_ids.size();
+        if (r.drafts.size() != n - 1 || !std::equal(r.drafts.begin(), r.drafts.end(), s.verify_ids.begin() + 1)) {
+            throw std::invalid_argument("FakeBackend::verify: drafts do not match the verify window");
+        }
+        if (!r.allowed.empty() && r.allowed.size() != n * words) {
+            throw std::invalid_argument(
+                "FakeBackend::verify: " + std::to_string(r.allowed.size()) + " mask words, not " +
+                std::to_string(n * words));
+        }
+        if (!r.penalties.empty() && r.penalties.size() != n) {
+            throw std::invalid_argument(
+                "FakeBackend::verify: " + std::to_string(r.penalties.size()) + " penalties, not " + std::to_string(n));
+        }
+    }
+    const perf::Scope sampling(&breakdown_, perf::Part::sampling);
+    breakdown_.readback();
+    std::vector<float> row_buf(static_cast<std::size_t>(layout_.vocab));
+    std::vector<dense::TokenCount> counts;
+    std::vector<FakeVerify> records;
+    records.reserve(rows.size());
+    for (std::size_t idx = 0; idx < rows.size(); ++idx) {
+        const VerifyRow& r = rows[idx];
+        Sequence& s = seq(r.session);
+        const dense::Sampling d{
+            .temperature = r.sampling.temperature,
+            .top_p = r.sampling.top_p,
+            .top_k = r.sampling.top_k,
+            .seed = r.sampling.seed};
+        const detail::Acceptance acc = detail::accept(r.drafts, [&](int i) -> std::int32_t {
+            const auto ui = static_cast<std::size_t>(i);
+            const std::uint64_t salt = kv_logits_ ? salt_ ^ s.verify_digests[ui] : salt_;
+            logits(
+                layout_,
+                salt,
+                eos_after_,
+                tie_,
+                s.position + i,
+                s.verify_ids[ui],
+                s.generated + static_cast<std::uint64_t>(i),
+                row_buf,
+                special_logit_,
+                markup_logit_);
+            const std::span<const std::uint64_t> allowed_i =
+                r.allowed.empty() ? std::span<const std::uint64_t>{} : r.allowed.subspan(ui * words, words);
+            dense::Penalties pen{};
+            if (!r.penalties.empty()) {
+                counts.clear();
+                for (const TokenCount& c : r.penalties[ui].counts) {
+                    counts.push_back({.id = c.id, .count = c.count});
+                }
+                pen = {.presence = r.penalties[ui].presence, .frequency = r.penalties[ui].frequency, .counts = counts};
+            }
+            return dense::sample_logits(
+                row_buf, d, static_cast<std::int64_t>(r.step + static_cast<std::uint64_t>(i)), allowed_i, pen);
+        });
+        s.verified = true;
+        s.verify_accepted = acc.accepted;
+        out[idx] = {.accepted = acc.accepted, .next = acc.next};
+        records.push_back(
+            {.session = r.session,
+             .step = s.verify_step,
+             .drafts = r.drafts.size(),
+             .accepted = acc.accepted,
+             .next = acc.next});
+    }
+    const std::lock_guard lock(mutex_);
+    record_.verifies.insert(record_.verifies.end(), records.begin(), records.end());
+}
+
+void FakeBackend::commit(std::int32_t session, std::int32_t rows) {
+    if (draft_length_ == 0) {
+        throw std::logic_error("FakeBackend::commit: speculation is off");
+    }
+    Sequence& s = seq(session);
+    check_not_written(s, "commit");
+    if (!s.verify_pending || !s.verified) {
+        throw std::logic_error(
+            "FakeBackend::commit: session " + std::to_string(session) + " has no verified window to commit");
+    }
+    if (rows < 1 || rows > s.verify_accepted + 1) {
+        throw std::invalid_argument(
+            "FakeBackend::commit: " + std::to_string(rows) + " rows outside 1.." +
+            std::to_string(s.verify_accepted + 1));
+    }
+    s.digests.insert(s.digests.end(), s.verify_digests.begin(), s.verify_digests.begin() + rows);
+    reach_.fed(session, rows);
+    s.position += rows;
+    s.generated += static_cast<std::uint64_t>(rows);
+    s.has_row = false;
+    s.verify_pending = false;
+    s.verified = false;
+    const std::uint64_t step = s.verify_step;
+    const std::lock_guard lock(mutex_);
+    record_.commits.push_back({.session = session, .step = step, .rows = rows});
+}
+
+void FakeBackend::draft(std::span<const DraftWant> wants, std::span<std::int32_t> out) {
+    if (draft_length_ == 0) {
+        throw std::logic_error("FakeBackend::draft: speculation is off");
+    }
+    std::vector<bool> seen(static_cast<std::size_t>(sessions_));
+    std::size_t total = 0;
+    for (const DraftWant& w : wants) {
+        const Sequence& s = seq(w.session);
+        if (seen[static_cast<std::size_t>(w.session)]) {
+            throw std::invalid_argument("FakeBackend::draft: two wants of session " + std::to_string(w.session));
+        }
+        seen[static_cast<std::size_t>(w.session)] = true;
+        check_not_written(s, "draft");
+        check_not_uncommitted(s, "draft");
+        if (w.count < 0 || w.count > draft_length_) {
+            throw std::invalid_argument(
+                "FakeBackend::draft: count " + std::to_string(w.count) + " outside 0.." +
+                std::to_string(draft_length_));
+        }
+        if (w.next < 0 || w.next >= layout_.vocab) {
+            throw std::invalid_argument(
+                "FakeBackend::draft: next id " + std::to_string(w.next) + " outside vocabulary " +
+                std::to_string(layout_.vocab));
+        }
+        total += static_cast<std::size_t>(w.count);
+    }
+    if (out.size() != total) {
+        throw std::invalid_argument(
+            "FakeBackend::draft: " + std::to_string(out.size()) + " outputs for " + std::to_string(total) + " drafts");
+    }
+    std::vector<float> row_buf(static_cast<std::size_t>(layout_.vocab));
+    std::vector<FakeDraft> records;
+    records.reserve(wants.size());
+    std::size_t at = 0;
+    const dense::Sampling greedy{.temperature = 0.0f};
+    for (const DraftWant& w : wants) {
+        Sequence& s = seq(w.session);
+        if (w.count > 0) {
+            std::uint64_t d = s.digests.empty() ? splitmix64(salt_) : s.digests.back();
+            std::int64_t p = s.position;
+            std::int32_t x = w.next;
+            std::uint64_t g = s.generated;
+            for (std::int32_t i = 0; i < w.count; ++i) {
+                d = splitmix64(
+                    d + static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ULL + static_cast<std::uint64_t>(p));
+                const std::uint64_t salt = kv_logits_ ? salt_ ^ d : salt_;
+                logits(layout_, salt, eos_after_, tie_, p, x, g, row_buf, special_logit_, markup_logit_);
+                const std::int32_t id = dense::sample_logits(row_buf, greedy, 0);
+                out[at + static_cast<std::size_t>(i)] = id;
+                x = id;
+                ++p;
+                ++g;
+            }
+            if (!draft_hits_.empty()) {
+                const std::int32_t keep = draft_hits_[static_cast<std::size_t>(s.draft_window % draft_hits_.size())];
+                for (std::int32_t i = keep; i < w.count; ++i) {
+                    out[at + static_cast<std::size_t>(i)] = replace_draft(out[at + static_cast<std::size_t>(i)]);
+                }
+            }
+            ++s.draft_window;
+            at += static_cast<std::size_t>(w.count);
+        }
+        records.push_back({.session = w.session, .next = w.next, .count = w.count, .after_step = next_step_});
+    }
+    const std::lock_guard lock(mutex_);
+    record_.drafts.insert(record_.drafts.end(), records.begin(), records.end());
+}
+
+void FakeBackend::check_not_uncommitted(const Sequence& s, const char* call) const {
+    if (s.verify_pending) {
+        throw std::logic_error(
+            std::string("FakeBackend::") + call + ": session " + std::to_string(&s - seqs_.data()) +
+            " has an uncommitted verify window");
     }
 }
 
@@ -621,6 +888,7 @@ void FakeBackend::read_rows(std::int32_t session, std::int64_t first, std::int64
         out.size(),
         first < end ? kv_policy_.rows_bytes(first, end) : 0);
     check_not_written(s, "read_rows");
+    check_not_uncommitted(s, "read_rows");
     {
         const std::lock_guard lock(mutex_);
         ++record_.kv_reads;
@@ -631,6 +899,7 @@ void FakeBackend::read_rows(std::int32_t session, std::int64_t first, std::int64
 void FakeBackend::write_rows(
     std::int32_t session, std::int64_t first, std::int64_t end, std::span<const std::byte> in) {
     Sequence& s = seq(session);
+    check_not_uncommitted(s, "write_rows");
     check_rows(
         "write_rows",
         first,
@@ -678,6 +947,7 @@ void FakeBackend::read_point(std::int32_t session, std::int64_t R, std::span<std
             "FakeBackend::read_point: " + std::to_string(out.size()) + " bytes, not " + std::to_string(want));
     }
     check_not_written(s, "read_point");
+    check_not_uncommitted(s, "read_point");
     {
         const std::lock_guard lock(mutex_);
         ++record_.kv_reads;
@@ -688,6 +958,7 @@ void FakeBackend::read_point(std::int32_t session, std::int64_t R, std::span<std
 void FakeBackend::restore(
     std::int32_t session, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point) {
     Sequence& s = seq(session);
+    check_not_uncommitted(s, "restore");
     if (R < 0 || R >= max_context_) {
         throw std::invalid_argument(
             "FakeBackend::restore: R " + std::to_string(R) + " outside [0, " + std::to_string(max_context_) + ")");
@@ -773,6 +1044,12 @@ void FakeBackend::restore(
         s.prompt_chunks = 0;
         s.write_pending = false;
         s.written.clear();
+        s.verify_pending = false;
+        s.verified = false;
+        s.verify_accepted = 0;
+        s.verify_ids.clear();
+        s.verify_digests.clear();
+        s.draft_window = 0;
         reach_.restored(session, R, !point.empty());
     }
     const std::lock_guard lock(mutex_);

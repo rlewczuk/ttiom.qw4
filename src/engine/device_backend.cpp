@@ -1156,6 +1156,9 @@ private:
     // A part's limits: score 1-16 ids with ids × vocab logits, decode and prompt parts without; a decode part 1 id
     // and a prompt part 1-32 at sessions > 1 (docs/architecture.md § 8.1.2 rule 4), 1-16 ids at sessions = 1 (v1).
     void check_part(const Part& part) const {
+        if (part.kind == PartKind::verify) {
+            throw std::logic_error("window: verify parts require a Drafter");
+        }
         check_feed(part.session, part.ids, "window");
         const std::size_t limit = !rows_                          ? 16
                                   : part.kind == PartKind::decode ? 1

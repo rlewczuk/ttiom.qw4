@@ -216,6 +216,8 @@ const std::set<std::string> engine_keys = {
     "drafter",
     "context_length",
     "sessions",
+    "spec",
+    "spec_grammar_spans",
     "reproducible",
     "step_timeout_ms",
     "input.max_line_bytes",
@@ -297,23 +299,10 @@ const std::set<std::string> engine_keys = {
 };
 
 const std::set<std::string> fake_keys = {
-    "fake.salt",
-    "fake.eos_after",
-    "fake.step_ms",
-    "fake.hang_at_step",
-    "fake.join_at_step",
-    "fake.join_marks",
-    "fake.join_every_ms",
-    "fake.join_stall",
-    "fake.throw_at_step",
-    "fake.warn_at_step",
-    "fake.tie_logits",
-    "fake.kv_logits",
-    "fake.special_logit",
-    "fake.markup_logit",
-    "fake.cache_read_ms",
-    "fake.ssd_disk_gib",
-    "fake.cache_arrival_first",
+    "fake.salt",         "fake.eos_after",           "fake.step_ms",       "fake.hang_at_step",  "fake.join_at_step",
+    "fake.join_marks",   "fake.join_every_ms",       "fake.join_stall",    "fake.throw_at_step", "fake.warn_at_step",
+    "fake.tie_logits",   "fake.kv_logits",           "fake.special_logit", "fake.markup_logit",  "fake.cache_read_ms",
+    "fake.ssd_disk_gib", "fake.cache_arrival_first", "fake.drafter",       "fake.draft_hits",
 };
 
 std::set<std::string> keys_of(const json& object) {
@@ -1517,7 +1506,7 @@ TEST_SUITE("config") {
         ttiom::test::engine::check_strict(line.substr(0, line.size() - 1), ttiom::protocol::Stream::err);
         const json e = json::parse(line);
         CHECK(e["type"] == "config");
-        CHECK(e["protocol"] == 6);
+        CHECK(e["protocol"] == 7);
         CHECK(e["version"] == TTIOM_VERSION);
         CHECK(e["t"] == 1.25);
         REQUIRE(e["build"]["ttiom_commit"].is_string());
@@ -1543,5 +1532,39 @@ TEST_SUITE("config") {
             CHECK(e["build"]["ttiom_commit"] == "unknown");
             CHECK(e["build"]["ttiom_dirty"] == false);
         }
+    }
+
+    TEST_CASE("spec, spec_grammar_spans, fake.drafter, fake.draft_hits and the Session cap") {
+        const Config c = with_sets({}, true);
+        CHECK(c.get_int("spec") == 0);
+        CHECK(c.get_string("spec_grammar_spans") == "draft");
+        CHECK(c.get_bool("fake.drafter"));
+        CHECK(c.value("fake.draft_hits") == json::array());
+
+        CHECK(with_sets({"spec=3", "sessions=8"}, true).get_int("spec") == 3);
+        CHECK(with_sets({"spec=1", "sessions=16"}, true).get_int("sessions") == 16);
+        CHECK(with_sets({"spec=0", "sessions=32"}, true).get_int("sessions") == 32);
+        CHECK(with_sets({"spec_grammar_spans=plain"}, true).get_string("spec_grammar_spans") == "plain");
+        CHECK_FALSE(with_sets({"fake.drafter=false"}, true).get_bool("fake.drafter"));
+        CHECK(with_sets({"fake.draft_hits=[1,0,2,3]"}, true).value("fake.draft_hits") == json::array({1, 0, 2, 3}));
+
+        for (const char* bad : {"spec=-1", "spec=32", "spec=1.5", "spec=true"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "spec");
+        }
+        check_names(set_error("spec_grammar_spans=off"), "spec_grammar_spans");
+        check_names(set_error("fake.drafter=1", true), "fake.drafter");
+        for (const char* bad : {"fake.draft_hits=1", "fake.draft_hits=[-1]", "fake.draft_hits=[1.5]"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad, true), "fake.draft_hits");
+        }
+
+        // Session cap: sessions > floor(32 / (spec + 1)) names both sessions and spec.
+        const ConfigError cap3 = error_of([] { (void)with_sets({"spec=3", "sessions=9"}); });
+        CHECK(std::string(cap3.what()).find("sessions") != std::string::npos);
+        CHECK(std::string(cap3.what()).find("spec") != std::string::npos);
+        const ConfigError cap1 = error_of([] { (void)with_sets({"spec=1", "sessions=17"}); });
+        CHECK(std::string(cap1.what()).find("sessions") != std::string::npos);
+        CHECK(std::string(cap1.what()).find("spec") != std::string::npos);
     }
 }

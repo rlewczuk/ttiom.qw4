@@ -44,6 +44,7 @@ enum class Kind : std::uint8_t {
     string,
     path,
     path_list,
+    int_list,
     enumeration,
     cpulist,
     budget,
@@ -87,6 +88,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"drafter", Kind::path, ""},                   // the Drafter layer's GGUF; empty: --model's own, if any
         {"context_length", Kind::integer, 131072, 1},  // at most ModelLimits::max_context (Config::finish)
         {"sessions", Kind::integer, 1, 1, 32},
+        {"spec", Kind::integer, 0, 0, 31},
+        {"spec_grammar_spans", Kind::enumeration, "draft", 0, 0, {"draft", "plain"}},
         {"reproducible", Kind::boolean, false},
         {"step_timeout_ms", Kind::integer, 120000, 1000},
         {"input.max_line_bytes",
@@ -181,6 +184,8 @@ const std::vector<KeyDef>& fake_keys() {
         {"fake.cache_read_ms", Kind::integer, 0},
         {"fake.ssd_disk_gib", Kind::integer, 0},
         {"fake.cache_arrival_first", Kind::boolean, false},
+        {"fake.drafter", Kind::boolean, true},
+        {"fake.draft_hits", Kind::int_list, json::array(), 0},
     };
     return keys;
 }
@@ -358,6 +363,24 @@ std::string check_value(const KeyDef& def, json& raw) {
             }
             for (const auto& item : raw) {
                 if (!item.is_string() || item.get<std::string>().empty()) {
+                    return why;
+                }
+            }
+            return "";
+        }
+        case Kind::int_list: {
+            const std::string why = "must be a JSON array of integers >= " + std::to_string(def.min);
+            if (!raw.is_array()) {
+                return why;
+            }
+            for (const auto& item : raw) {
+                if (!item.is_number_integer()) {
+                    return why;
+                }
+                const bool too_big =
+                    item.is_number_unsigned() && item.get<std::uint64_t>() > static_cast<std::uint64_t>(def.max);
+                const std::int64_t v = too_big ? def.max : item.get<std::int64_t>();
+                if (too_big || v < def.min || v > def.max) {
                     return why;
                 }
             }
@@ -966,6 +989,15 @@ void Config::finish() {
             "prompt_cache.device.sessions",
             std::to_string(extra) + " with sessions " + std::to_string(sessions) +
                 ": sessions + prompt_cache.device.sessions must be at most 32");
+    }
+    if (const std::int64_t spec = entries_.at("spec").value.get<std::int64_t>(); spec > 0) {
+        const std::int64_t cap = 32 / (spec + 1);
+        if (sessions > cap) {
+            throw ConfigError(
+                "sessions",
+                std::to_string(sessions) + " with spec " + std::to_string(spec) +
+                    ": sessions must be at most 32 / (spec + 1) = " + std::to_string(cap));
+        }
     }
     const auto error_of = [&](std::int64_t n) { return sweep_error(n, chunk, context, reproducible, sessions); };
     if (sweep_entry.source == Source::hardware && !sweep_entry.value.is_string() &&

@@ -127,13 +127,14 @@ TEST_CASE("every event type round-trips strictly through its stream") {
          Stream::err},
         {ReadyEvent{
              .t = 36.18,
-             .protocol = 2,
+             .protocol = 7,
              .startup_ms = 36180.4,
              .kv_mib = 728.6455078125,
              .cache_slots = 589,
              .vocab = 129280,
              .sessions = 1,
-             .context_length = 131072},
+             .context_length = 131072,
+             .spec = 3},
          Stream::err},
         {CacheLoadedEvent{.t = 2, .ms = 10.5, .experts = 589, .failed = 1}, Stream::err},
         {HostCacheLoadedEvent{.t = 162.2, .ms = 146362.2, .experts = 15360, .bytes = 149091778560, .failed = 0},
@@ -301,7 +302,7 @@ TEST_CASE("tolerant accepts what strict rejects") {
     SUBCASE("an event of the other stream, with a Stream given") {
         const std::string token = R"({"type":"token","id":"r","token":3,"text":"a","ms":1})";
         const std::string ready =
-            R"({"type":"ready","t":1,"protocol":2,"startup_ms":1,"kv_mib":0,"cache_slots":0,"vocab":259,"sessions":1,"context_length":4096})";
+            R"({"type":"ready","t":1,"protocol":7,"startup_ms":1,"kv_mib":0,"cache_slots":0,"vocab":259,"sessions":1,"context_length":4096,"spec":0})";
         CHECK(std::holds_alternative<Event>(parse_event(token, Mode::strict, Stream::out)));
         CHECK(std::holds_alternative<Event>(parse_event(ready, Mode::strict, Stream::err)));
         CHECK(std::holds_alternative<Event>(parse_event(token, Mode::strict)));
@@ -534,7 +535,7 @@ TEST_CASE("strict against tolerant for the Prompt Cache fields") {
     }
     SUBCASE("ready with and without model") {
         const std::string head =
-            R"({"type":"ready","t":1,"protocol":6,"startup_ms":1,"kv_mib":0,"cache_slots":0,"vocab":259,"sessions":1,"context_length":4096)";
+            R"({"type":"ready","t":1,"protocol":7,"startup_ms":1,"kv_mib":0,"cache_slots":0,"vocab":259,"sessions":1,"context_length":4096,"spec":0)";
         CHECK(as<ReadyEvent>(head + "}", Mode::strict).model == std::nullopt);
         CHECK(as<ReadyEvent>(head + R"(,"model":"qwen4-35b-a3b"})", Mode::strict).model == "qwen4-35b-a3b");
         CHECK(!json::parse(serialize(ReadyEvent{})).contains("model"));
@@ -543,9 +544,15 @@ TEST_CASE("strict against tolerant for the Prompt Cache fields") {
     SUBCASE("ready without prompt_cache is the cache off") {
         CHECK(
             as<ReadyEvent>(
-                R"({"type":"ready","t":1,"protocol":6,"startup_ms":1,"kv_mib":0,"cache_slots":0,"vocab":259,"sessions":1,"context_length":4096})",
+                R"({"type":"ready","t":1,"protocol":7,"startup_ms":1,"kv_mib":0,"cache_slots":0,"vocab":259,"sessions":1,"context_length":4096,"spec":3})",
+                Mode::strict)
+                .spec == 3);
+        CHECK(
+            as<ReadyEvent>(
+                R"({"type":"ready","t":1,"protocol":7,"startup_ms":1,"kv_mib":0,"cache_slots":0,"vocab":259,"sessions":1,"context_length":4096,"spec":0})",
                 Mode::strict)
                 .prompt_cache == std::nullopt);
         rejected(R"({"type":"ready","prompt_cache":true})", "prompt_cache");
+        rejected(R"({"type":"ready","spec":"3"})", "spec");
     }
 }

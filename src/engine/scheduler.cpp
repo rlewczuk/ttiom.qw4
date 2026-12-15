@@ -188,7 +188,8 @@ int row_rank(PartKind k) {
     switch (k) {
         case PartKind::score: return 0;
         case PartKind::prompt: return 1;
-        case PartKind::decode: return 2;
+        case PartKind::decode:
+        case PartKind::verify: return 2;
     }
     return 3;
 }

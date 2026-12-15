@@ -109,6 +109,21 @@ void TimedBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_
     inner_.sample(rows, out);
 }
 
+void TimedBackend::verify(std::span<const VerifyRow> rows, std::span<Verdict> out) {
+    const Step step(watchdog_, "verify");
+    inner_.verify(rows, out);
+}
+
+void TimedBackend::commit(std::int32_t session, std::int32_t rows) {
+    const Step step(watchdog_, "commit");
+    inner_.commit(session, rows);
+}
+
+void TimedBackend::draft(std::span<const DraftWant> wants, std::span<std::int32_t> out) {
+    const Step step(watchdog_, "draft");
+    inner_.draft(wants, out);
+}
+
 void TimedBackend::read_rows(std::int32_t session, std::int64_t first, std::int64_t end, std::span<std::byte> out) {
     const Step step(watchdog_, "read_rows");
     inner_.read_rows(session, first, end, out);

@@ -151,7 +151,10 @@ protocol::FinalEvent final_event(
     const Timings& t,
     const Counters& stats,
     double own_stall_ms,
-    std::int64_t cached_tokens) {
+    std::int64_t cached_tokens,
+    const SpecStats& spec) {
+    const double mean_accepted =
+        spec.windows > 0 ? static_cast<double>(spec.emitted) / static_cast<double>(spec.windows) : 0.0;
     return {
         .id = id,
         .finish_reason = reason,
@@ -195,7 +198,15 @@ protocol::FinalEvent final_event(
             {"drives", drives_json(stats.drives, true)},
             // The steps that carried the request's rows (Timings: each step's delta charged to every request in it).
             {"stall_ms", t.prefill.stall_ms + t.decode.stall_ms + t.score.stall_ms},
-            {"own_stall_ms", own_stall_ms}}};
+            {"own_stall_ms", own_stall_ms},
+            {"spec",
+             {{"draft_length", spec.draft_length},
+              {"windows", spec.windows},
+              {"drafted", spec.drafted},
+              {"accepted", spec.accepted},
+              {"drafted_at", spec.drafted_at},
+              {"accepted_at", spec.accepted_at},
+              {"mean_accepted_length", mean_accepted}}}}};
 }
 
 }  // namespace ttiom::engine::detail

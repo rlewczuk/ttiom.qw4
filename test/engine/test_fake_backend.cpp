@@ -760,4 +760,90 @@ TEST_SUITE("seam") {
         CHECK(r.steps == 2);  // the prefill's one chunk and the window that fit
         CHECK(r.windows.size() == 1);
     }
+
+    TEST_CASE("FakeBackend speculation: draft, verify, commit match plain decode and enforce state rules") {
+        const Ids p = prompt(5);
+        const Fake plain({"fake.kv_logits=true", "fake.eos_after=-1"});
+        const Ids plain_out = generate(*plain, p, 12);
+
+        const Fake spec({"spec=3", "fake.kv_logits=true", "fake.eos_after=-1", "fake.draft_hits=[1,0,3]"});
+        CHECK(spec->has_drafter());
+        CHECK(spec->info().draft_length == 3);
+        REQUIRE(spec->prefill(p, {}));
+        Ids spec_out;
+        std::int32_t last = spec->sample(greedy, 0);
+        spec_out.push_back(last);
+
+        // Catch-up draft (count 0) does not advance window counter w or step count.
+        const auto steps_before_draft = spec.fake().record().steps;
+        const ttiom::engine::DraftWant catchup{.session = 0, .next = last, .count = 0};
+        spec->draft(std::span(&catchup, 1), {});
+        CHECK(spec.fake().record().steps == steps_before_draft);
+
+        std::vector<std::int32_t> expected_accepted;
+        while (spec_out.size() < plain_out.size()) {
+            const auto rem = static_cast<std::int32_t>(plain_out.size() - spec_out.size());
+            const std::int32_t k = std::min<std::int32_t>(3, rem - 1);
+            if (k == 0) {
+                spec->window(std::span(&last, 1), {});
+                last = spec->sample(greedy, spec_out.size());
+                spec_out.push_back(last);
+                break;
+            }
+            const ttiom::engine::DraftWant want{.session = 0, .next = last, .count = k};
+            Ids drafts(static_cast<std::size_t>(k));
+            spec->draft(std::span(&want, 1), drafts);
+            Ids win_ids{last};
+            win_ids.insert(win_ids.end(), drafts.begin(), drafts.end());
+            const ttiom::engine::Part part{
+                .session = 0, .kind = ttiom::engine::PartKind::verify, .ids = win_ids, .logits = {}};
+            const std::int64_t pos_before = spec->position(0);
+            spec->window(std::span(&part, 1));
+            // Position unchanged until commit; other ops refused while uncommitted.
+            CHECK(spec->position(0) == pos_before);
+            CHECK_THROWS_AS(spec->commit(0, 1), std::logic_error);
+            CHECK_THROWS_AS(spec->sample(greedy, spec_out.size()), std::logic_error);
+            CHECK_THROWS_AS(spec->draft(std::span(&want, 1), drafts), std::logic_error);
+
+            const ttiom::engine::VerifyRow vr{
+                .session = 0, .sampling = greedy, .step = spec_out.size(), .drafts = drafts};
+            ttiom::engine::Verdict v{};
+            spec->verify(std::span(&vr, 1), std::span(&v, 1));
+            CHECK_THROWS_AS(spec->verify(std::span(&vr, 1), std::span(&v, 1)), std::logic_error);
+            CHECK_THROWS_AS(spec->commit(0, 0), std::invalid_argument);
+            CHECK_THROWS_AS(spec->commit(0, v.accepted + 2), std::invalid_argument);
+
+            expected_accepted.push_back(v.accepted);
+            for (std::int32_t i = 0; i < v.accepted; ++i) {
+                spec_out.push_back(drafts[static_cast<std::size_t>(i)]);
+            }
+            spec_out.push_back(v.next);
+            last = v.next;
+            spec->commit(0, v.accepted + 1);
+            CHECK(spec->position(0) == pos_before + v.accepted + 1);
+        }
+        CHECK(spec_out == plain_out);
+        // Hits [1, 0, 3]: window 0 accepts 1 (+1=2), window 1 accepts 0 (+1=1), window 2 accepts 3 (+1=4), window 3
+        // accepts 1 (+1=2), window 4 accepts 0 (+1=1), then 1 remaining plain token.
+        CHECK(expected_accepted == std::vector<std::int32_t>{1, 0, 3, 1, 0});
+        const auto rec = spec.fake().record();
+        CHECK(rec.verifies.size() == 5);
+        CHECK(rec.commits.size() == 5);
+        CHECK(rec.drafts.size() == 6);  // 1 catch-up + 5 windows
+        CHECK(rec.windows.front().kind == ttiom::engine::PartKind::verify);
+    }
+
+    TEST_CASE("FakeBackend speculation: fake.drafter=false warns no_drafter once and turns speculation off") {
+        const Fake f({"spec=3", "fake.drafter=false"});
+        CHECK(!f->has_drafter());
+        CHECK(f->info().draft_length == 0);
+        REQUIRE(f.notices.warnings.size() == 1);
+        CHECK(f.notices.warnings[0].first == "no_drafter");
+        const std::vector<std::int32_t> two{5, 6};
+        const ttiom::engine::Part part{.session = 0, .kind = ttiom::engine::PartKind::verify, .ids = two, .logits = {}};
+        CHECK_THROWS_AS(f->window(std::span(&part, 1)), std::logic_error);
+        CHECK_THROWS_AS(f->verify({}, {}), std::logic_error);
+        CHECK_THROWS_AS(f->commit(0, 1), std::logic_error);
+        CHECK_THROWS_AS(f->draft({}, {}), std::logic_error);
+    }
 }

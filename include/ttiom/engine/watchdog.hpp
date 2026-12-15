@@ -74,6 +74,10 @@ public:
     void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override;
     void window(std::span<const Part> parts) override;
     void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) override;
+    bool has_drafter() const override { return inner_.has_drafter(); }
+    void verify(std::span<const VerifyRow> rows, std::span<Verdict> out) override;
+    void commit(std::int32_t session, std::int32_t rows) override;
+    void draft(std::span<const DraftWant> wants, std::span<std::int32_t> out) override;
     Counters counters() const override { return inner_.counters(); }
     Picks session_picks(std::int32_t session) const override { return inner_.session_picks(session); }
     bool save_profile() override { return inner_.save_profile(); }

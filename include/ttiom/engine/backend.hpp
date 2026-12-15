@@ -63,6 +63,7 @@ struct ModelInfo {
     std::string model{};  // the Model's served name, ready.model; empty: not written (test backends)
     // restore()'s tail: the Engram hash history (ModelConstants::restore_ids); 0 for a backend without KV I/O.
     std::int32_t restore_ids = 0;
+    std::int32_t draft_length = 0;  // the run's Draft Length k; 0: speculation off
 };
 
 // A one-session prefill call's limit: max(chunk_tokens, sweep_tokens).
@@ -100,8 +101,10 @@ struct Counters {  // totals since construction
 // Called at every chunk boundary of the v1 prefill; false cancels.
 using Progress = std::function<bool()>;
 
-// A window part's rows (docs/architecture.md § 8.1.3): a decode row, a Score Window, or a short prompt's tail.
-enum class PartKind : std::uint8_t { decode, score, prompt };
+// A window part's rows (docs/architecture.md § 8.1.3): a decode row, a Score Window, a short prompt's tail, or a
+// Verify Window (ids = last sampled id, then 1..draft_length Drafts, 2..32 rows; logits empty; leaves the Session
+// uncommitted: position() unchanged, and only verify() then commit() may follow on it, std::logic_error otherwise).
+enum class PartKind : std::uint8_t { decode, score, prompt, verify };
 
 // One session's rows of a 32-row step: ids consecutive at that session's position. `logits` is ids × vocab fp32
 // for a score part, else empty (the part's last row is kept for sample).
@@ -130,6 +133,28 @@ struct SampleRow {
     std::uint64_t step;
     std::span<const std::uint64_t> allowed = {};
     Penalties penalties = {};  // valid during the sample call only
+};
+
+// One verify part of the last step (014-QW4-MTP/ENGINE-SPEC § Interfaces).
+struct VerifyRow {
+    std::int32_t session;
+    Sampling sampling;
+    std::uint64_t step;                           // row i draws with key step + i (its generated-token index)
+    std::span<const std::int32_t> drafts;         // the part's ids[1..]
+    std::span<const std::uint64_t> allowed = {};  // empty, or (drafts.size()+1) · ⌈vocab/64⌉ words, row i at i · words
+    std::span<const Penalties> penalties = {};    // empty, or drafts.size()+1: row i counts the ids up to Draft i
+};
+
+// Drafts accepted j; the Backbone's sample at row j. A window's tokens are drafts[0..accepted) then next; its Accepted
+// Length is accepted + 1.
+struct Verdict {
+    std::int32_t accepted;
+    std::int32_t next;
+};
+
+// One Session's Drafter request after a step (count 0 catches up the Drafter's KV without chaining Drafts).
+struct DraftWant {
+    std::int32_t session, next, count;  // next: sampled, not yet fed; count 0..draft_length
 };
 
 struct Picks {  // one session's, since its reset
@@ -183,6 +208,16 @@ public:
     // does (masked ids count as −∞ before temperature, top_k and top_p); its `penalties` lower its listed ids' logits
     // first, as dense::sample_logits does.
     virtual void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) = 0;
+    // Speculative decoding seam (014-QW4-MTP/ENGINE-SPEC § Interfaces): defaults report no Drafter (draft_length 0)
+    // and throw std::logic_error.
+    virtual bool has_drafter() const { return false; }
+    // Distinct sessions; rows past the first rejected Draft are never read.
+    virtual void verify(std::span<const VerifyRow> rows, std::span<Verdict> out);
+    // 1 .. accepted+1: keeps rows 0..rows−1, position += rows.
+    virtual void commit(std::int32_t session, std::int32_t rows);
+    // Runs the Drafter over the Session's rows fed since its last draft, then `next`'s embedding, and chains `count`
+    // Drafts (Σ count ids into `out`, in want order). count 0 only catches up.
+    virtual void draft(std::span<const DraftWant> wants, std::span<std::int32_t> out);
     virtual Counters counters() const = 0;
     virtual Picks session_picks(std::int32_t session) const = 0;
     virtual bool save_profile() = 0;  // UsageProfile::save()'s result; also flushes the trace
@@ -193,8 +228,6 @@ public:
     virtual std::vector<perf::SegmentTimes> take_segments() { return {}; }
     // The expert reader, which also reads the Prompt Cache's SSD files (any thread); nullptr without one (FakeBackend).
     virtual reader::Reader* reader() { return nullptr; }
-    // Whether the Drafter's weights are loaded (from --model's Drafter layer or --drafter); FakeBackend: false.
-    virtual bool has_drafter() const { return false; }
 
     // KV I/O (006-CACHE/KV-IO spec § Interfaces, docs/architecture.md § 8.1.7): Step Thread, between steps, on a
     // Session not inside a call; a broken precondition is std::invalid_argument before any change. The defaults are

@@ -126,6 +126,7 @@ struct ReadyEvent {
     std::int64_t vocab = 0;
     std::int64_t sessions = 0;
     std::int64_t context_length = 0;
+    std::int64_t spec = 0;               // the run's Draft Length k (0 = speculation off)
     std::optional<json> prompt_cache{};  // absent: the Prompt Cache is off
     std::optional<std::string> model{};  // the Model's served name; absent when not written
     bool operator==(const ReadyEvent&) const = default;

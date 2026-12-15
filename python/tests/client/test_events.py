@@ -21,16 +21,18 @@ def test_cache_loaded_before_ready_stub(stub_engine):
     assert engine.events[0]["type"] == "config"
 
 
-def test_protocol_6_against_the_fake_backend(engine_bin):
-    assert PROTOCOL == 6
+def test_protocol_7_against_the_fake_backend(engine_bin):
+    assert PROTOCOL == 7
     with Engine(engine=engine_bin, fake=True) as engine:
-        assert engine.wait_ready(timeout=T)["protocol"] == 6
+        ready = engine.wait_ready(timeout=T)
+        assert ready["protocol"] == 7
+        assert ready["spec"] == 0
         assert engine.close(timeout=T) == 0
 
 
 def test_wait_ready_raises_on_another_protocol_stub(stub_engine_v1):
     with Engine(engine=stub_engine_v1, fake=True) as engine:
-        with pytest.raises(EngineError, match="protocol 1, expected 6"):
+        with pytest.raises(EngineError, match="protocol 1, expected 7"):
             engine.wait_ready(timeout=T)
         assert engine.close(timeout=T) == 0
 
@@ -42,8 +44,8 @@ def test_wait_ready_accepts_an_older_protocol_from_oldest_stub(stub_engine_v1):
 
 
 def test_wait_ready_refuses_a_newer_protocol_with_oldest_stub(tmp_path):
-    with Engine(engine=write_stub(tmp_path / "stub-engine-v7", 7), fake=True) as engine:
-        with pytest.raises(EngineError, match="protocol 7, expected 1–6"):
+    with Engine(engine=write_stub(tmp_path / "stub-engine-v8", 8), fake=True) as engine:
+        with pytest.raises(EngineError, match="protocol 8, expected 1–7"):
             engine.wait_ready(timeout=T, oldest=1)
         assert engine.close(timeout=T) == 0
 

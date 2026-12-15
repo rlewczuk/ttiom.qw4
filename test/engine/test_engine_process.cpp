@@ -1407,4 +1407,26 @@ TEST_SUITE("startup") {
         REQUIRE(finals.size() == 1);
         CHECK(finals[0].at("cached_tokens") == end_point);
     }
+
+    TEST_CASE("--spec shorthand and Session cap bad_config (exit 2)") {
+        {
+            const Outcome o = plain({"--fake-backend", "--spec", "3", "--set", "sessions=9"})();
+            CHECK(o.f.exit_code == 2);
+            CHECK(o.out.empty());
+            REQUIRE(o.err.size() == 1);
+            CHECK(o.err[0]["type"] == "fatal");
+            CHECK(o.err[0]["code"] == "bad_config");
+            const std::string msg = o.err[0].value("message", "");
+            CHECK(msg.find("sessions") != std::string::npos);
+            CHECK(msg.find("spec") != std::string::npos);
+        }
+        {
+            const Outcome o = plain({"--fake-backend", "--spec", "3", "--set", "sessions=8", "--print-config"})();
+            CHECK(o.f.exit_code == 0);
+            REQUIRE(o.out.size() == 1);
+            CHECK(o.out[0]["config"]["spec"] == 3);
+            CHECK(o.out[0]["source"]["spec"] == "set");
+            CHECK(o.out[0]["config"]["sessions"] == 8);
+        }
+    }
 }

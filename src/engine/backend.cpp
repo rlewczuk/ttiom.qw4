@@ -13,6 +13,14 @@
 
 namespace ttiom::engine {
 
+void Backend::verify(std::span<const VerifyRow>, std::span<Verdict>) { throw std::logic_error("verify: no Drafter"); }
+
+void Backend::commit(std::int32_t, std::int32_t) { throw std::logic_error("commit: no Drafter"); }
+
+void Backend::draft(std::span<const DraftWant>, std::span<std::int32_t>) {
+    throw std::logic_error("draft: no Drafter");
+}
+
 void Backend::read_rows(std::int32_t, std::int64_t, std::int64_t, std::span<std::byte>) {
     throw std::logic_error("read_rows: no KV I/O");
 }

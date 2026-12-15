@@ -89,7 +89,7 @@ std::int32_t lowest_free(const std::vector<bool>& used);
 
 struct ReadyPart {
     PartKind kind;
-    std::size_t rows;     // decode 1, score <= 16, prompt <= 32
+    std::size_t rows;     // decode 1, verify 2..32, score <= 16, prompt <= 32
     std::uint64_t since;  // the step count at which the part became ready
 };
 
@@ -123,7 +123,7 @@ struct ChunkRule {
 // and 32-row steps alternate (a 32-row step first); chunk turns go round-robin in admission order, one chunk a
 // turn; the chunk's rows are min(the lane's chunk, the rule's size for what is ready at this choice). Rule 2: parts
 // oldest-ready first (ties in admission order) while their rows fit in 32, stopping at the first that does not fit;
-// rows placed score, then prompt, then decode parts, each in admission order.
+// rows placed score, then prompt, then decode/verify parts, each in admission order.
 class StepChooser {
     static constexpr std::int64_t no_cut = std::numeric_limits<std::int64_t>::max();
 

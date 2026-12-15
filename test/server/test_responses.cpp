@@ -793,11 +793,35 @@ TEST_SUITE("responses") {
             CHECK(done["created_at"] == 100);
             CHECK(done["output"].size() == 4);
             CHECK(done["usage"] == json::parse(R"({"input_tokens":10,"output_tokens":7,"total_tokens":17,
-                "input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":2}})"));
+                "input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":2,
+                "accepted_prediction_tokens":0,"rejected_prediction_tokens":0}})"));
             for (const json& e : {created, json::parse(all[1].data.dump())}) {
                 check_response(e["response"]);
             }
         }
+    }
+
+    TEST_CASE("responses usage_json: accepted/rejected prediction tokens and ttiom:spec iff windows > 0") {
+        gen::Usage u{10, 7, 2, 0};
+        const json off = json::parse(rs::usage_json(u).dump());
+        CHECK(off["output_tokens_details"]["accepted_prediction_tokens"] == 0);
+        CHECK(off["output_tokens_details"]["rejected_prediction_tokens"] == 0);
+        CHECK_FALSE(off.contains("ttiom:spec"));
+
+        u.accepted_prediction = 5;
+        u.rejected_prediction = 4;
+        u.spec = nlohmann::ordered_json{
+            {"draft_length", 3},
+            {"windows", 3},
+            {"drafted", 9},
+            {"accepted", 5},
+            {"drafted_at", nlohmann::ordered_json::array({3, 3, 3})},
+            {"accepted_at", nlohmann::ordered_json::array({3, 2, 0})},
+            {"mean_accepted_length", 8.0 / 3.0}};
+        const json on = json::parse(rs::usage_json(u).dump());
+        CHECK(on["output_tokens_details"]["accepted_prediction_tokens"] == 5);
+        CHECK(on["output_tokens_details"]["rejected_prediction_tokens"] == 4);
+        CHECK(on.at("ttiom:spec") == json::parse(u.spec.dump()));
     }
 
     TEST_CASE("render: defaults and echoes of the response object") {

@@ -67,6 +67,7 @@ struct Generate {
     std::optional<bool> ignore_eos{};
     std::optional<std::string> grammar{};  // the grammar text (§ Grammars)
     std::optional<GenerateCache> cache{};
+    std::optional<std::int32_t> spec{};  // per-request Draft Length cap 0..31 (0 = speculation off)
     bool operator==(const Generate&) const = default;
 };
 struct Score {

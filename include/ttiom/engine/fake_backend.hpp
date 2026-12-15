@@ -25,6 +25,7 @@ struct FakeWindow {  // one per window part
     bool all_logits;
     std::int32_t session;
     std::uint64_t step;
+    PartKind kind = PartKind::decode;
 };
 
 struct FakePrefill {  // one per end_prompt; a cancelled prefill: completed false, the chunks it ran
@@ -58,6 +59,27 @@ struct FakeRestore {
     std::uint64_t after_step;  // the steps begun before it
 };
 
+struct FakeVerify {
+    std::int32_t session;
+    std::uint64_t step;  // the verify window's step
+    std::size_t drafts;
+    std::int32_t accepted;
+    std::int32_t next;
+};
+
+struct FakeCommit {
+    std::int32_t session;
+    std::uint64_t step;  // the verify window's step
+    std::int32_t rows;
+};
+
+struct FakeDraft {
+    std::int32_t session;
+    std::int32_t next;
+    std::int32_t count;
+    std::uint64_t after_step;  // the steps begun before it
+};
+
 struct FakeRecord {
     std::vector<FakeWindow> windows;
     std::vector<FakePrefill> prefills;
@@ -68,6 +90,9 @@ struct FakeRecord {
     std::vector<FakeReset> reset_log;
     std::vector<FakeRestore> restore_log;  // a restore at 0 is also a reset
     std::uint64_t kv_reads = 0;            // read_rows and read_point calls
+    std::vector<FakeVerify> verifies;
+    std::vector<FakeCommit> commits;
+    std::vector<FakeDraft> drafts;
 };
 
 // The ids of the fake's logit rows: Qwen4's fake description (models::qwen4::fake_codec) on its ByteCodec.
@@ -115,6 +140,10 @@ public:
     void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override;
     void window(std::span<const Part> parts) override;
     void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) override;
+    bool has_drafter() const override { return drafter_; }
+    void verify(std::span<const VerifyRow> rows, std::span<Verdict> out) override;
+    void commit(std::int32_t session, std::int32_t rows) override;
+    void draft(std::span<const DraftWant> wants, std::span<std::int32_t> out) override;
     Counters counters() const override;
     Picks session_picks(std::int32_t session) const override;
     bool save_profile() override;
@@ -167,6 +196,14 @@ private:
         // Rows written since the last restore or reset: per cell tag, a digest by position.
         bool write_pending = false;
         std::unordered_map<std::uint64_t, std::vector<std::optional<std::uint64_t>>> written;
+        // Uncommitted Verify Window state: set by window(verify), cleared by commit/reset/restore.
+        bool verify_pending = false;
+        bool verified = false;
+        std::int32_t verify_accepted = 0;
+        std::uint64_t verify_step = 0;
+        std::vector<std::int32_t> verify_ids;
+        std::vector<std::uint64_t> verify_digests;
+        std::uint64_t draft_window = 0;  // window counter w for fake.draft_hits; reset on reset/restore
     };
 
     std::uint64_t begin_step();
@@ -176,6 +213,7 @@ private:
     void feed_prompt(Sequence&, std::uint64_t step);
     void extend(Sequence&, std::span<const std::int32_t> ids) const;  // the digests of ids fed at its position
     void check_not_written(const Sequence&, const char* call) const;  // the write-then-restore rule
+    void check_not_uncommitted(const Sequence&, const char* call) const;
     // Each cell's 16-B row [d, splitmix64(d ⊕ tag)] from the Session's digests, zeros for a position < 0.
     void put_cells(const Sequence&, std::span<const FakeCell> cells, std::span<std::byte> out) const;
     void row(const Sequence&, std::int64_t p, std::int32_t x, std::span<float> out) const;
@@ -203,6 +241,9 @@ private:
     std::int64_t max_context_;
     std::int32_t sessions_;  // the KV sets (kv_sets(Config)); running_ is the sessions key
     std::int32_t running_;
+    bool drafter_;
+    std::int32_t draft_length_;
+    std::vector<std::int32_t> draft_hits_;
     bool profile_writes_;
     // The Prompt Cache's host Tier (no ledger): prompt_cache.host.mib, "auto" 4 GiB from the "Host Cache"; 0 when off.
     std::uint64_t prompt_cache_bytes_;

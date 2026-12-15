@@ -29,7 +29,7 @@ __all__ = [
     "scope_argv",
 ]
 
-PROTOCOL = 6  # the engine protocol this client speaks: config.protocol must match it (or lie in wait_ready's range)
+PROTOCOL = 7  # the engine protocol this client speaks: config.protocol must match it (or lie in wait_ready's range)
 # A final with one of these error codes means the engine is going down (docs/ENGINE-JSONL.md § Exit codes).
 FATAL_CODES = frozenset({"backend_error", "step_timeout", "startup_failed"})
 _EXIT = object()  # put in every outstanding request's queue when the process has ended

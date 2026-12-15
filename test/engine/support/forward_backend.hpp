@@ -46,6 +46,13 @@ public:
     std::vector<ttiom::perf::SegmentTimes> take_segments() override { return inner_.take_segments(); }
     ttiom::reader::Reader* reader() override { return inner_.reader(); }
     bool has_drafter() const override { return inner_.has_drafter(); }
+    void verify(std::span<const ttiom::engine::VerifyRow> rows, std::span<ttiom::engine::Verdict> out) override {
+        inner_.verify(rows, out);
+    }
+    void commit(std::int32_t session, std::int32_t rows) override { inner_.commit(session, rows); }
+    void draft(std::span<const ttiom::engine::DraftWant> wants, std::span<std::int32_t> out) override {
+        inner_.draft(wants, out);
+    }
 
     const ttiom::engine::KvPolicy* kv_policy() const override { return inner_.kv_policy(); }
     std::int64_t point_reach(std::int32_t s) const override { return inner_.point_reach(s); }

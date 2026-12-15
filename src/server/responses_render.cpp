@@ -13,12 +13,19 @@ namespace gen = ttiom::server::generation;
 using nlohmann::ordered_json;
 
 ordered_json usage_json(const gen::Usage& u) {
-    return {
+    ordered_json j{
         {"input_tokens", u.prompt},
         {"output_tokens", u.completion},
         {"total_tokens", u.prompt + u.completion},
         {"input_tokens_details", {{"cached_tokens", u.cached}}},
-        {"output_tokens_details", {{"reasoning_tokens", u.reasoning}}}};
+        {"output_tokens_details",
+         {{"reasoning_tokens", u.reasoning},
+          {"accepted_prediction_tokens", u.accepted_prediction},
+          {"rejected_prediction_tokens", u.rejected_prediction}}}};
+    if (!u.spec.is_null()) {
+        j["ttiom:spec"] = u.spec;
+    }
+    return j;
 }
 
 namespace {

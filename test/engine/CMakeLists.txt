@@ -22,6 +22,7 @@ add_executable(test_engine
         test_engine_requests.cpp
         test_engine_score.cpp
         test_engine_sessions.cpp
+        test_engine_spec.cpp
         test_memory_ledger.cpp
         test_scheduler.cpp
         test_fake_backend.cpp
@@ -102,6 +103,7 @@ ttiom_add_test(NAME host_engine_startup COMMAND test_engine --test-suite=startup
 # The host memory ledger (docs/architecture.md § 10.8): pure, but read_memory_limits' one smoke case.
 ttiom_add_test(NAME host_engine_memory COMMAND test_engine --test-suite=memory LABEL host)
 ttiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)
+ttiom_add_test(NAME host_engine_spec COMMAND test_engine --test-suite=spec LABEL host)
 # The batch_* model entries' default check (BATCH/TESTS): their four bodies on --fake-backend at sessions=8.
 ttiom_add_test(NAME host_engine_batch COMMAND test_engine --test-suite=batch LABEL host)
 # The engine reads only its own model (ENGINE plan decision 4).

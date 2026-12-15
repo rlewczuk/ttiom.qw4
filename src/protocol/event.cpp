@@ -146,6 +146,7 @@ void fields(V& v, ReadyEvent& e) {
     v("vocab", e.vocab);
     v("sessions", e.sessions);
     v("context_length", e.context_length);
+    v("spec", e.spec);
     v("prompt_cache", e.prompt_cache);
     v("model", e.model);
 }

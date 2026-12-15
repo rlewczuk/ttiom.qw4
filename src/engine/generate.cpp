@@ -71,6 +71,19 @@ public:
             bits_.assign(r_.vocabulary.words(), 0);
         }
 
+        k_r_ = r_.info.draft_length;
+        if (q.spec) {
+            k_r_ = std::min(k_r_, *q.spec);
+        }
+        if (k_r_ > 0) {
+            r_.spec_stats.draft_length = k_r_;
+            r_.spec_stats.drafted_at.assign(static_cast<std::size_t>(k_r_), 0);
+            r_.spec_stats.accepted_at.assign(static_cast<std::size_t>(k_r_), 0);
+            if (matcher_) {
+                draft_masks_ = std::make_unique<DraftMasks>(k_r_ + 1, r_.aux_cpus(), r_.vocabulary.words());
+            }
+        }
+
         sampling_ = q.sampling;
         if (r_.reproducible()) {
             sampling_ = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0};
@@ -120,6 +133,8 @@ public:
             }
             case State::decode:
                 return Feed{.chunk = false, .kind = PartKind::decode, .ids = std::span(&previous_, 1), .logits = {}};
+            case State::verify_ready:
+                return Feed{.chunk = false, .kind = PartKind::verify, .ids = window_ids_, .logits = {}};
             default: return std::nullopt;
         }
     }
@@ -127,6 +142,11 @@ public:
     void fed(std::size_t rows) override {
         if (state_ == State::decode) {
             state_ = State::sample;
+            due_ = false;
+            return;
+        }
+        if (state_ == State::verify_ready) {
+            state_ = State::verify_done;
             due_ = false;
             return;
         }
@@ -186,9 +206,13 @@ public:
         }
         // The end-token rule (§ Grammars): the engine owns the end tokens' bits, all set in an accepting state or
         // when nothing else is allowed (forced).
-        const auto t0 = Clock::now();
-        row_mask(*matcher_, r_.info.end_ids, bits_);
-        r_.timings.mask_ms += ms_between(t0, Clock::now());
+        if (mask_cached_) {
+            mask_cached_ = false;
+        } else {
+            const auto t0 = Clock::now();
+            row_mask(*matcher_, r_.info.end_ids, bits_);
+            r_.timings.mask_ms += ms_between(t0, Clock::now());
+        }
         return SampleWant{.sampling = want.sampling, .step = want.step, .allowed = bits_, .penalties = want.penalties};
     }
 
@@ -197,10 +221,153 @@ public:
             r_.publish();
             return;
         }
-        const Request& q = r_.request;
-        const std::int32_t id = *sampled;
+        const auto now = Clock::now();
+        Emitted e = emit_token(*sampled, bits_, ms_between(last_event_, now));
+        r_.timings.decode_ms = ms_between(decode_start_, now);
+        r_.publish({std::move(e.event)});
+        last_event_ = now;
+        state_ = State::decode;
+        if (e.reason) {
+            r_.final(*e.reason, std::move(e.stop_text));
+        }
+    }
+
+    std::optional<VerifyWant> verify() override {
+        if (state_ != State::verify_done) {
+            return std::nullopt;
+        }
+        const std::span<const std::int32_t> drafts = std::span<const std::int32_t>(window_ids_).subspan(1);
+        const std::size_t n = window_ids_.size();
+        verify_allowed_ = {};
         if (matcher_) {
-            advance(*matcher_, id);
+            const auto t0 = Clock::now();
+            verify_allowed_ = draft_masks_->join();
+            r_.timings.mask_ms += ms_between(t0, Clock::now());
+        }
+        verify_penalties_.clear();
+        if (penalties_.presence != 0 || penalties_.frequency != 0) {
+            verify_counts_.resize(n);
+            path_counts(counts_, drafts, verify_counts_);
+            verify_penalties_.resize(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                verify_penalties_[i] = {
+                    .presence = penalties_.presence,
+                    .frequency = penalties_.frequency,
+                    .counts = verify_counts_[i].counts()};
+            }
+        }
+        return VerifyWant{
+            .sampling = sampling_,
+            .step = static_cast<std::uint64_t>(r_.completion_tokens),
+            .drafts = drafts,
+            .allowed = verify_allowed_,
+            .penalties = verify_penalties_};
+    }
+
+    std::int32_t after_verify(Verdict v) override {
+        const std::size_t k_prime = window_ids_.size() - 1;
+        if (v.accepted < 0 || static_cast<std::size_t>(v.accepted) > k_prime) {
+            throw std::logic_error(
+                "generate " + r_.request.id + ": verify accepted " + std::to_string(v.accepted) + " of " +
+                std::to_string(k_prime) + " drafts");
+        }
+        staged_events_.clear();
+        staged_reason_.reset();
+        staged_stop_text_.reset();
+        const auto now = Clock::now();
+        const std::size_t words = r_.vocabulary.words();
+        std::int32_t emitted = 0;
+        for (std::int32_t i = 0; i <= v.accepted; ++i) {
+            const std::int32_t id = i < v.accepted ? window_ids_[static_cast<std::size_t>(i + 1)] : v.next;
+            const std::span<const std::uint64_t> mask_row =
+                matcher_ ? verify_allowed_.subspan(static_cast<std::size_t>(i) * words, words)
+                         : std::span<const std::uint64_t>{};
+            const double token_ms = emitted == 0 ? ms_between(last_event_, now) : 0.0;
+            Emitted e = emit_token(id, mask_row, token_ms);
+            ++emitted;
+            staged_events_.push_back(std::move(e.event));
+            if (e.reason) {
+                staged_reason_ = e.reason;
+                staged_stop_text_ = std::move(e.stop_text);
+                break;
+            }
+        }
+        last_event_ = now;
+        r_.timings.decode_ms = ms_between(decode_start_, now);
+        ++r_.spec_stats.windows;
+        r_.spec_stats.drafted += k_prime;
+        for (std::size_t i = 0; i < k_prime; ++i) {
+            ++r_.spec_stats.drafted_at[i];
+        }
+        const std::int32_t emitted_drafts = std::min(emitted, v.accepted);
+        r_.spec_stats.accepted += static_cast<std::uint64_t>(emitted_drafts);
+        for (std::int32_t i = 0; i < emitted_drafts; ++i) {
+            ++r_.spec_stats.accepted_at[static_cast<std::size_t>(i)];
+        }
+        r_.spec_stats.emitted += static_cast<std::uint64_t>(emitted);
+        state_ = State::decode;
+        return emitted;
+    }
+
+    void publish_verify() override {
+        r_.publish(std::move(staged_events_));
+        staged_events_.clear();
+        if (staged_reason_) {
+            r_.final(*staged_reason_, std::move(staged_stop_text_));
+        }
+    }
+
+    std::optional<NextDraft> draft_want() override {
+        if (state_ != State::decode) {
+            return std::nullopt;
+        }
+        const std::int64_t rem =
+            std::min(max_tokens_ - r_.completion_tokens, limit_ - r_.prompt_tokens - r_.completion_tokens);
+        std::int32_t k = static_cast<std::int32_t>(std::min<std::int64_t>(k_r_, std::max<std::int64_t>(0, rem - 1)));
+        if (k > 0 && matcher_ && r_.spec_plain_grammar()) {
+            const auto t0 = Clock::now();
+            row_mask(*matcher_, r_.info.end_ids, bits_);
+            r_.timings.mask_ms += ms_between(t0, Clock::now());
+            mask_cached_ = true;
+            const std::span<const std::uint64_t> non_special = r_.non_special_mask();
+            for (std::size_t w = 0; w < non_special.size(); ++w) {
+                if ((bits_[w] & non_special[w]) != non_special[w]) {
+                    k = 0;
+                    break;
+                }
+            }
+        }
+        return NextDraft{.next = previous_, .count = k};
+    }
+
+    void drafted(std::span<const std::int32_t> drafts) override {
+        if (drafts.empty()) {
+            return;
+        }
+        mask_cached_ = false;
+        window_ids_.clear();
+        window_ids_.reserve(drafts.size() + 1);
+        window_ids_.push_back(previous_);
+        window_ids_.insert(window_ids_.end(), drafts.begin(), drafts.end());
+        state_ = State::verify_ready;
+        if (matcher_) {
+            const auto t0 = Clock::now();
+            draft_masks_->start(*matcher_, std::span<const std::int32_t>(window_ids_).subspan(1), r_.info.end_ids);
+            r_.timings.mask_ms += ms_between(t0, Clock::now());
+        }
+    }
+
+private:
+    struct Emitted {
+        protocol::TokenEvent event;
+        std::optional<protocol::FinishReason> reason;
+        std::optional<std::string> stop_text;
+    };
+
+    Emitted emit_token(std::int32_t id, std::span<const std::uint64_t> mask_row, double token_ms) {
+        const Request& q = r_.request;
+        if (matcher_) {
+            advance(*matcher_, id, mask_row);
         }
         previous_ = id;
         count(id);
@@ -229,18 +396,13 @@ public:
                 text += stop.release() + decoder_->flush();
             }
         }
-        const auto now = Clock::now();
-        r_.timings.decode_ms = ms_between(decode_start_, now);
-        r_.publish({protocol::TokenEvent{
-            .id = q.id, .token = id, .text = std::move(text), .ms = ms_between(last_event_, now), .special = special}});
-        last_event_ = now;
-        state_ = State::decode;
-        if (reason) {
-            r_.final(*reason, std::move(stop_text));
-        }
+        return {
+            .event =
+                protocol::TokenEvent{
+                    .id = q.id, .token = id, .text = std::move(text), .ms = token_ms, .special = special},
+            .reason = reason,
+            .stop_text = std::move(stop_text)};
     }
-
-private:
     bool is_end(std::int32_t id) const {
         return std::find(r_.info.end_ids.begin(), r_.info.end_ids.end(), id) != r_.info.end_ids.end();
     }
@@ -256,10 +418,10 @@ private:
     }
 
     // The matcher past the sampled id; a masked or unaccepted id is the backend's fault (the failure path).
-    void advance(grammar::Matcher& matcher, std::int32_t id) {
+    void advance(grammar::Matcher& matcher, std::int32_t id, std::span<const std::uint64_t> mask_row) {
         const auto t0 = Clock::now();
         const auto i = static_cast<std::size_t>(id);
-        if (id < 0 || i / 64 >= bits_.size() || (bits_[i / 64] >> (i % 64) & 1U) == 0) {
+        if (id < 0 || i / 64 >= mask_row.size() || (mask_row[i / 64] >> (i % 64) & 1U) == 0) {
             throw std::logic_error(
                 "generate " + r_.request.id + ": the backend sampled masked id " + std::to_string(id));
         }
@@ -286,10 +448,11 @@ private:
     }
 
     // prompt: chunks or the short part to feed; prompt_due: all fed, end_prompt next; sample: a row to sample;
-    // decode: the last id to feed.
-    enum class State : std::uint8_t { prompt, prompt_due, sample, decode };
+    // decode: the last id to feed; verify_ready: a Verify Window to feed; verify_done: ready for verify().
+    enum class State : std::uint8_t { prompt, prompt_due, sample, decode, verify_ready, verify_done };
 
     State state_ = State::prompt;
+    std::int32_t k_r_ = 0;  // min(request.spec, info.draft_length)
     std::int64_t limit_ = 0, max_tokens_ = 0;
     std::vector<std::int32_t> prompt_;
     std::size_t fed_ = 0, start_ = 0;             // start_: R, the rows restored at admission
@@ -306,7 +469,16 @@ private:
     Clock::time_point decode_start_, last_event_;
     std::optional<grammar::Matcher> matcher_;  // with a grammar
     std::vector<std::uint64_t> bits_;          // its mask, then the end-token rule
+    bool mask_cached_ = false;                 // bits_ already computed by draft_want() for a plain grammar span
     bool pruned_warned_ = false;
+    std::unique_ptr<DraftMasks> draft_masks_;  // parallel masks for Verify Windows; joined before destroy
+    std::vector<std::int32_t> window_ids_;     // {previous_, drafts...}
+    std::span<const std::uint64_t> verify_allowed_{};
+    std::vector<TokenCounts> verify_counts_;
+    std::vector<Penalties> verify_penalties_;
+    std::vector<protocol::Event> staged_events_;
+    std::optional<protocol::FinishReason> staged_reason_;
+    std::optional<std::string> staged_stop_text_;
 };
 
 }  // namespace

@@ -105,6 +105,7 @@ json to_json(const Generate& g) {
     if (g.cache) {
         o["cache"] = to_json(*g.cache);
     }
+    write_optional(o, "spec", g.spec);
     return o;
 }
 
@@ -216,6 +217,12 @@ void check_top_k(std::int64_t k) {
 void check_max_tokens(std::int64_t n) {
     if (n < 1) {
         bad("max_tokens", range(1, int64_max));
+    }
+}
+
+void check_spec(std::int64_t k) {
+    if (k < 0 || k > 31) {
+        bad("spec", range(0, 31));
     }
 }
 
@@ -690,6 +697,11 @@ Generate read_generate(const json& o, std::string id, const Limits& limits) {
     if (const auto it = o.find("cache"); it != o.end()) {
         g.cache = read_cache(*it, g.prompt);
     }
+    if (const auto it = o.find("spec"); it != o.end()) {
+        const std::int64_t k = read_integer(*it, "spec");
+        check_spec(k);
+        g.spec = static_cast<std::int32_t>(k);
+    }
     check_length(g.prompt, limits);
     return g;
 }
@@ -770,7 +782,8 @@ const std::array<Kind, 8> kinds{
          "stop",
          "ignore_eos",
          "grammar",
-         "cache"}},
+         "cache",
+         "spec"}},
     Kind{"score", {"tokens", "start"}},
     Kind{"count", {"text", "tokens", "parts"}},
     Kind{"cache.stats", {}},
@@ -952,6 +965,9 @@ std::optional<Rejection> check(const Request& request, const Limits& limits) {
                     check_grammar_with(x);
                     if (x.cache) {
                         check_cache(*x.cache, x.prompt);
+                    }
+                    if (x.spec) {
+                        check_spec(*x.spec);
                     }
                     check_length(x.prompt, limits);
                 },

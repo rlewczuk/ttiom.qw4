@@ -733,7 +733,7 @@ TEST_SUITE("chat_completions") {
         CHECK(
             out[1] ==
             head +
-                R"("choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":3}}})");
+                R"("choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":3,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}})");
 
         gen::ApiError e{
             503, "server_error", "engine_restarting", std::nullopt, "The engine is restarting; retry later.", 10};
@@ -751,11 +751,79 @@ TEST_SUITE("chat_completions") {
             R"({"id":"chatcmpl-X","object":"chat.completion.chunk","created":5,"model":"m","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"length"}]})");
     }
 
+    TEST_CASE("usage_json: accepted/rejected prediction tokens and ttiom:spec iff windows > 0") {
+        gen::Usage u{10, 7, 2, 0};
+        const json off = json::parse(cc::usage_json(u).dump());
+        CHECK(off["completion_tokens_details"]["accepted_prediction_tokens"] == 0);
+        CHECK(off["completion_tokens_details"]["rejected_prediction_tokens"] == 0);
+        CHECK_FALSE(off.contains("ttiom:spec"));
+
+        u.accepted_prediction = 5;
+        u.rejected_prediction = 4;
+        u.spec = nlohmann::ordered_json{
+            {"draft_length", 3},
+            {"windows", 3},
+            {"drafted", 9},
+            {"accepted", 5},
+            {"drafted_at", nlohmann::ordered_json::array({3, 3, 3})},
+            {"accepted_at", nlohmann::ordered_json::array({3, 2, 0})},
+            {"mean_accepted_length", 8.0 / 3.0}};
+        const json on = json::parse(cc::usage_json(u).dump());
+        CHECK(on["completion_tokens_details"]["accepted_prediction_tokens"] == 5);
+        CHECK(on["completion_tokens_details"]["rejected_prediction_tokens"] == 4);
+        CHECK(on.at("ttiom:spec") == json::parse(u.spec.dump()));
+    }
+
+    TEST_CASE("end-to-end: final.stats.spec flows into chat/completions and responses usage") {
+        const json spec_obj{
+            {"draft_length", 3},
+            {"windows", 2},
+            {"drafted", 6},
+            {"accepted", 4},
+            {"drafted_at", json::array({2, 2, 2})},
+            {"accepted_at", json::array({2, 2, 0})},
+            {"mean_accepted_length", 3.0}};
+        InProcess s(
+            {},
+            {script(
+                {{"rules",
+                  {{{"when", {{"contains", "spec_on"}}},
+                    {"tokens", {"Hi", EOS}},
+                    {"final", {{"stats", {{"spec", spec_obj}}}}}},
+                   {{"when", {{"contains", "spec_off"}}}, {"tokens", {"Hi", EOS}}}}}})});
+        wait_healthy(s.port());
+        {
+            const auto r = post_chat(s.port(), chat("spec_on"));
+            REQUIRE(r.status == 200);
+            const json u = json::parse(r.body).at("usage");
+            CHECK(u["completion_tokens_details"]["accepted_prediction_tokens"] == 4);
+            CHECK(u["completion_tokens_details"]["rejected_prediction_tokens"] == 2);
+            CHECK(u.at("ttiom:spec") == spec_obj);
+        }
+        {
+            const auto r = post_chat(s.port(), chat("spec_off"));
+            REQUIRE(r.status == 200);
+            const json u = json::parse(r.body).at("usage");
+            CHECK(u["completion_tokens_details"]["accepted_prediction_tokens"] == 0);
+            CHECK(u["completion_tokens_details"]["rejected_prediction_tokens"] == 0);
+            CHECK_FALSE(u.contains("ttiom:spec"));
+        }
+        {
+            const json req{{"model", model_id}, {"input", "spec_on"}};
+            const auto r = roundtrip(s.port(), request("POST", "/v1/responses", req.dump()));
+            REQUIRE(r.status == 200);
+            const json u = json::parse(r.body).at("usage");
+            CHECK(u["output_tokens_details"]["accepted_prediction_tokens"] == 4);
+            CHECK(u["output_tokens_details"]["rejected_prediction_tokens"] == 2);
+            CHECK(u.at("ttiom:spec") == spec_obj);
+        }
+    }
+
     // ---- golden chat.completion ----
 
     TEST_CASE("completion: reasoning, content and two calls; the mode; content null; no arguments; custom") {
         const std::string usage =
-            R"("usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":10,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":4}}})";
+            R"("usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":10,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":4,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}})";
         const std::string head = R"({"id":"chatcmpl-X","object":"chat.completion","created":5,"model":"m",)";
         const gen::Usage u{10, 20, 4, 0};
         {
@@ -940,6 +1008,9 @@ TEST_SUITE("chat_completions_e2e") {
             CHECK(b["choices"][0]["message"]["content"] == "Yes indeed");
             CHECK(b["choices"][0]["finish_reason"] == "stop");
             CHECK(b["usage"]["completion_tokens_details"]["reasoning_tokens"] == 2);
+            CHECK(b["usage"]["completion_tokens_details"]["accepted_prediction_tokens"] == 0);
+            CHECK(b["usage"]["completion_tokens_details"]["rejected_prediction_tokens"] == 0);
+            CHECK_FALSE(b["usage"].contains("ttiom:spec"));
             CHECK(b["usage"]["prompt_tokens_details"]["cached_tokens"] == 0);
         }
         SUBCASE("two calls") {

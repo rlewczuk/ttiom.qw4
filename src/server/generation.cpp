@@ -737,6 +737,19 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
         out.usage.completion = f.completion_tokens;
         out.usage.reasoning = parser.summary().reasoning_tokens;
         out.usage.cached = f.cached_tokens;
+        out.usage.accepted_prediction = 0;
+        out.usage.rejected_prediction = 0;
+        out.usage.spec = ordered_json(nullptr);
+        if (const auto it = f.stats.find("spec"); it != f.stats.end() && it->is_object()) {
+            const auto drafted = it->value("drafted", std::int64_t{0});
+            const auto accepted = it->value("accepted", std::int64_t{0});
+            const auto windows = it->value("windows", std::int64_t{0});
+            out.usage.accepted_prediction = accepted;
+            out.usage.rejected_prediction = std::max<std::int64_t>(0, drafted - accepted);
+            if (windows > 0) {
+                out.usage.spec = ordered_json::parse(it->dump());
+            }
+        }
         out.usage.cache.final = f.cache ? final_cache_json(*f.cache) : ordered_json(nullptr);
         out.queue_ms = f.timings.queue_ms;
         out.prefill_ms = f.timings.prefill_ms;

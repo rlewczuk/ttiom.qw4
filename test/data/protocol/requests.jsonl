@@ -182,3 +182,14 @@
 {"line": "{\"type\":\"generate\",\"id\":\"x\",\"text\":\"a\",\"frequency_penalty\":true}", "code": "bad_request", "field": "frequency_penalty"}
 {"line": "{\"type\":\"score\",\"id\":\"x\",\"tokens\":[1,2],\"frequency_penalty\":0}", "code": "bad_request", "field": "frequency_penalty"}
 {"line": "{\"type\":\"count\",\"id\":\"x\",\"text\":\"a\",\"frequency_penalty\":0}", "code": "bad_request", "field": "frequency_penalty"}
+{"line": "{\"type\":\"generate\",\"id\":\"sp0\",\"text\":\"x\",\"spec\":0}", "code": null, "field": ""}
+{"line": "{\"type\":\"generate\",\"id\":\"sp3\",\"text\":\"x\",\"spec\":3}", "code": null, "field": ""}
+{"line": "{\"type\":\"generate\",\"id\":\"sp31\",\"text\":\"x\",\"spec\":31}", "code": null, "field": ""}
+{"line": "{\"type\":\"generate\",\"id\":\"x\",\"text\":\"a\",\"spec\":-1}", "code": "bad_request", "field": "spec"}
+{"line": "{\"type\":\"generate\",\"id\":\"x\",\"text\":\"a\",\"spec\":32}", "code": "bad_request", "field": "spec"}
+{"line": "{\"type\":\"generate\",\"id\":\"x\",\"text\":\"a\",\"spec\":1.5}", "code": "bad_request", "field": "spec"}
+{"line": "{\"type\":\"generate\",\"id\":\"x\",\"text\":\"a\",\"spec\":\"3\"}", "code": "bad_request", "field": "spec"}
+{"line": "{\"type\":\"generate\",\"id\":\"x\",\"text\":\"a\",\"spec\":true}", "code": "bad_request", "field": "spec"}
+{"line": "{\"type\":\"generate\",\"id\":\"x\",\"text\":\"a\",\"spec\":null}", "code": "bad_request", "field": "spec"}
+{"line": "{\"type\":\"score\",\"id\":\"x\",\"tokens\":[1,2],\"spec\":3}", "code": "bad_request", "field": "spec"}
+{"line": "{\"type\":\"count\",\"id\":\"x\",\"text\":\"a\",\"spec\":3}", "code": "bad_request", "field": "spec"}

@@ -1005,6 +1005,8 @@ TEST_SUITE("supervisor") {
         std::vector<Case> cases;
         cases.push_back(
             {"protocol 1", options({script({{"startup", {{"protocol", 1}}}})}), "engine_protocol_mismatch"});
+        cases.push_back(
+            {"protocol 6", options({script({{"startup", {{"protocol", 6}}}})}), "engine_protocol_mismatch"});
         cases.push_back({"exit 2", options({script({{"startup", {{"exit", {{"code", 2}}}}}})}), "engine_bad_config"});
         // model.id unset: the served name is ready.model, so a ready without it fails like another protocol.
         SupervisorOptions no_model = options({script({{"startup", {{"ready", {{"model", nullptr}}}}}})});

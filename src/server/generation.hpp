@@ -100,6 +100,8 @@ struct UsageCache {
 // total = prompt + completion; cached = the final's cached_tokens.
 struct Usage {
     std::int64_t prompt = 0, completion = 0, reasoning = 0, cached = 0;
+    std::int64_t accepted_prediction = 0, rejected_prediction = 0;
+    nlohmann::ordered_json spec{};  // final.stats.spec when windows > 0, else null
     UsageCache cache{};
     bool thinking = false;  // the resolved mode
 };
