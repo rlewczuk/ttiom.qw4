@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The model entries' harness (002-ENGINE/ENGINE/DEVICE; reused by MODEL and LONG-CONTEXT): one build/ttiom on the
-// real Model Directory through Subprocess, with the protocol rules every run must keep checked here.
+// real model through Subprocess, with the protocol rules every run must keep checked here.
 
 #pragma once
 
@@ -31,6 +31,16 @@
 #include "ttiom/protocol/event.hpp"
 
 namespace ttiom::test::engine {
+
+// $<var> (TTIOM_MODEL); std::exit(77) (ctest's skip) when the file is missing.
+inline std::filesystem::path model_or_skip(const char* var = "TTIOM_MODEL") {
+    const std::filesystem::path path = ttiom::test::require_path(var);
+    if (!std::filesystem::is_regular_file(path)) {
+        std::cerr << "skipped: no " << path.string() << '\n';
+        std::exit(77);  // NOLINT(concurrency-mt-unsafe): before any thread
+    }
+    return path;
+}
 
 // $<var> (TTIOM_MODEL_DIR, or Qwen's TTIOM_QWEN4_MODEL_DIR); std::exit(77) (ctest's skip) without its manifest.json.
 inline std::filesystem::path model_dir_or_skip(const char* var = "TTIOM_MODEL_DIR") {
@@ -99,7 +109,7 @@ struct RunHooks {
     std::function<void(Subprocess&)> after_finals{};
 };
 
-// The warnings a model run may give: CACHE's two and reader_uncalibrated (a Model Directory never swept by
+// The warnings a model run may give: CACHE's two and reader_uncalibrated (a model never swept by
 // ttiom --calibrate-reader).
 inline bool allowed_warning(std::string_view code) {
     return code == "promotion_failed" || code == "reader_cpus_ignored" || code == "reader_uncalibrated";

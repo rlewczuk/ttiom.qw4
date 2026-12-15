@@ -3,7 +3,7 @@
 // build/ttiom as a process against 002-ENGINE/ENGINE/PROCESS's Spec: the command line, exit codes, signals, EOF,
 // a closed stdout and the step watchdog, each through a subprocess (test/support/subprocess.hpp); then Watchdog and
 // TimedBackend in-process. Expected codes and orders come from the Spec's tables. Suite startup: the startup failures
-// before the device on $TTIOM_QWEN4_MODEL_DIR: a manifest without the Coded Pack (on a copy), a cap below the ledger.
+// before the device on $TTIOM_MODEL: a cap below the ledger and a missing replica directory.
 
 #include <doctest/doctest.h>
 
@@ -582,8 +582,8 @@ const char* qwen4_model_path() {
     return model;
 }
 
-// The deadline of the startup cases on the real Model Directory: steps model_dir and reader O_DIRECT-read ~49 MiB of
-// its pack headers, which wait behind other jobs' disk I/O (20 s killed one at io full avg10 59; < 1 s quiet).
+// The deadline of the startup cases on the real model: startup steps O_DIRECT-read the GGUF shard headers,
+// which wait behind other jobs' disk I/O (20 s killed one at io full avg10 59; < 1 s quiet).
 Clock::duration startup_deadline() { return 3 * Subprocess::default_timeout(); }
 
 // Removes a test's temp directory tree on scope exit.
@@ -1249,8 +1249,8 @@ TEST_SUITE("startup") {
         CHECK(message.starts_with("memory: cap 1073741824 B (set): "));
     }
 
-    // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: the mini Model Directory stops at step model_dir (its shape is not
-    // the model's), so the case reads the real directory, read-only, and stops at step reader before the device.
+    // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: reads the real model read-only and stops at step reader before the
+    // device.
     TEST_CASE("build/ttiom: a missing reader.replica_dirs directory is startup_failed at step reader, exit 3") {
         const char* model = qwen4_model_path();
         const std::string missing =

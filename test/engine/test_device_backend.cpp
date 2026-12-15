@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // device_params against 002-ENGINE/ENGINE/DEVICE spec § Key mapping and acceptance.md (host items), and
-// moe::make_backend on the loader fixtures' Model Directory.
+// moe::make_backend on synthetic portable GGUFs.
 
 #include <doctest/doctest.h>
 #include <pthread.h>

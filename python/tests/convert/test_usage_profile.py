@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for standalone ttiom-convert usage-profile (no manifest.json)."""
+"""Tests for standalone ttiom-convert usage-profile."""
 
 import pytest
 
@@ -7,13 +7,12 @@ from ttiom.convert import cli, usage_profile
 from ttiom.ref import usage_profile as ref_up
 
 
-def test_usage_profile_install_validates_and_writes_without_manifest(mini_profile, tmp_path):
+def test_usage_profile_install_validates_and_writes(mini_profile, tmp_path):
     dst = tmp_path / "out" / "usage-profile.shipped"
     prof = usage_profile.install(mini_profile, dst, layers=4, experts=4)
 
     assert dst.is_file()
     assert dst.read_bytes() == mini_profile.read_bytes()
-    assert not (dst.parent / "manifest.json").exists()
     assert prof.counts.shape == (4, 4)
     assert ref_up.read(dst).counts.tolist() == prof.counts.tolist()
 
@@ -32,4 +31,3 @@ def test_cli_usage_profile(mini_profile, tmp_path):
     )
     assert rc == 0
     assert dst.read_bytes() == mini_profile.read_bytes()
-    assert not (tmp_path / "manifest.json").exists()

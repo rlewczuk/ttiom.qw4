@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // reader::Replicas and its copy check (005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES acceptance "Any Replica layout",
-// "Check failures"). Suite reader: the detail check over synthetic files of ≈ 1 MiB. Suite replicas: Replicas::open on
-// the mini Model Directory (ctest fixture convert_mini_dir) with Replicas of symlinks on fake disks (disk_of), and a
-// Reader over its files().
+// "Check failures"). Suite reader: the detail check over synthetic files of ≈ 1 MiB and multi-shard GGUF checks.
+// Suite replicas: Replicas::open on an in-process synthetic portable qwen4exp GGUF with Replicas of symlinks on fake
+// disks (disk_of), and a Reader over its files().
 
 #include <doctest/doctest.h>
 #include <fcntl.h>
@@ -28,13 +28,11 @@
 #include <vector>
 
 #include "gguf_writer.hpp"
-#include "mini_model_dir.hpp"
 #include "reader/replica_check.hpp"
 #include "reader_test.hpp"
 #include "ttiom/loader/checksum.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/io.hpp"
-#include "ttiom/loader/model_dir.hpp"
 #include "ttiom/reader/reader.hpp"
 #include "ttiom/reader/replicas.hpp"
 
@@ -63,7 +61,7 @@ bool starts(const std::string& s, const std::string& prefix) { return s.rfind(pr
 // A file of 1 MiB + 64 KiB of a byte pattern and its entry: the checksum covers the first MiB.
 struct Synthetic {
     TempDir tmp;
-    fs::path file = tmp.path / "coded-pack.gguf";
+    fs::path file = tmp.path / "model.gguf";
     std::vector<std::byte> bytes;
     detail::CopyEntry entry;
     Synthetic() : bytes(MiB + 64 * KiB) {
@@ -72,7 +70,7 @@ struct Synthetic {
         }
         write();
         entry = {
-            .name = "coded-pack.gguf",
+            .name = "model.gguf",
             .size = bytes.size(),
             .checksum = ttiom::checksum(std::span(bytes).first(MiB)),
             .header_bytes = MiB};
@@ -120,24 +118,57 @@ TEST_SUITE("reader") {
 
 namespace {
 
-const fs::path mini_dir{TTIOM_CONVERT_MINI_DIR};
-constexpr const char* kCodedPack = "coded-pack.gguf";
+constexpr const char* kModelFile = "model.gguf";
 
-// Replica directories under TMPDIR of symlinks to the mini Model Directory's pack; disk_of maps a file's directory to
-// its fake disk (the Model Directory's: fake0n1).
+// Shared synthetic single-file qwen4exp GGUF for TEST_SUITE("replicas").
+// Writes ~8.05 MiB once (> 8 MiB default threshold) so read_through exercises 8 x 1 MiB round-robin parts.
+struct SyntheticModel {
+    TempDir tmp;
+    fs::path path = tmp.path / kModelFile;
+    ttiom::GgufSet gguf;
+
+    static fs::path write_model(const fs::path& dst) {
+        ttiom::test::GgufWriter w;
+        w.set_alignment(4096);
+        w.add_string("general.architecture", "qwen4exp");
+        w.add_u32("qwen4exp.block_count", 1);
+        w.add_u32("qwen4exp.expert_count", 32);
+        w.add_u32("qwen4exp.embedding_length", 32);
+        w.add_u32("qwen4exp.expert_feed_forward_length", 1024);
+        std::vector<std::byte> payload(8 * MiB);
+        for (std::size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<std::byte>((i * 131 + i / 4096) & 0xFF);
+        }
+        w.add_tensor("blk.0.ffn_gate_up_exps.weight", ttiom::gguf::Type::F32, {32, 2048, 32}, std::move(payload));
+        w.add_tensor("blk.0.ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, {1024, 32, 32});
+        w.add_tensor("per_layer_token_embd.weight", ttiom::gguf::Type::Q8_0, {32, 4});
+        w.write(dst);
+        return dst;
+    }
+
+    SyntheticModel() : gguf(write_model(path)) {}
+};
+
+const SyntheticModel& synthetic_model() {
+    static const SyntheticModel m;
+    return m;
+}
+
+// Replica directories under TMPDIR of symlinks to the synthetic GGUF; disk_of maps a file's directory to its fake
+// disk (the primary's: fake0n1).
 struct Layout {
     TempDir tmp;
-    fs::path model;
+    fs::path primary;
     std::map<fs::path, std::string> disk{};
     std::vector<fs::path> dirs{};
 
-    explicit Layout(fs::path model_dir = mini_dir / "model") : model(std::move(model_dir)) {}
-    // A Replica directory <tmp>/<name> on `on`, with a link to coded-pack.gguf when with_coded is true.
-    fs::path add(const std::string& name, const std::string& on, bool with_coded = true) {
+    explicit Layout(fs::path model_path = synthetic_model().path) : primary(std::move(model_path)) {}
+    // A Replica directory <tmp>/<name> on `on`, with a link to model.gguf when with_shard is true.
+    fs::path add(const std::string& name, const std::string& on, bool with_shard = true) {
         const fs::path d = tmp.path / name;
         fs::create_directories(d);
-        if (with_coded) {
-            fs::create_symlink(fs::absolute(mini_dir / "model" / kCodedPack), d / kCodedPack);
+        if (with_shard) {
+            fs::create_symlink(fs::absolute(primary), d / kModelFile);
         }
         disk[d] = on;
         dirs.push_back(d);
@@ -149,9 +180,7 @@ struct Layout {
             return it == m.end() ? std::string("fake0n1") : it->second;
         };
     }
-    Replicas open(const ttiom::ModelDir& dir) const {
-        return Replicas::open(dir, dir.coded_pack(), dirs, tmp.path / "sys", disk_of());
-    }
+    Replicas open(const ttiom::GgufSet& gguf) const { return Replicas::open(gguf, dirs, tmp.path / "sys", disk_of()); }
 };
 
 std::vector<fs::path> paths(std::span<const Copy> copies) {
@@ -162,10 +191,10 @@ std::vector<fs::path> paths(std::span<const Copy> copies) {
     return out;
 }
 
-// A Reader over the Replicas' files, round robin: a prefetch of the first 8 MiB of the pack in 1 MiB parts, every part
-// read through the hook, which records its copy's path. The pack's bytes must equal the Model Directory's, every used
-// copy must serve a part, and lanes(Pack::coded) is Σ depth over the drives holding a used copy.
-void read_through(const Replicas& reps, const fs::path& model) {
+// A Reader over the Replicas' files, round robin: a prefetch of the first 8 MiB of shard 0 in 1 MiB parts, every part
+// read through the hook, which records its copy's path. The bytes must equal the primary GGUF's, every used copy must
+// serve a part, and lanes(Pack::coded) is Σ depth over the drives holding a used copy.
+void read_through(const Replicas& reps, const fs::path& model_path) {
     std::mutex mu;
     std::set<fs::path> served;
     ReaderFiles f = reps.files();
@@ -195,7 +224,7 @@ void read_through(const Replicas& reps, const fs::path& model) {
         std::condition_variable cv;
         int done = 0;
         (void)r.submit(
-            {.range = {static_cast<std::uint32_t>(Pack::coded), 0, 8 * MiB},
+            {.range = {file_id(Pack::coded, 0), 0, 8 * MiB},
              .dst = got.span(),
              .priority = Priority::prefetch,
              .cls = ByteClass::prefetch,
@@ -211,38 +240,37 @@ void read_through(const Replicas& reps, const fs::path& model) {
     const std::vector<fs::path> used = paths(reps.copies(Pack::coded));
     CHECK(served == std::set<fs::path>(used.begin(), used.end()));
     ttiom::io::AlignedBuffer want(8 * MiB);
-    ttiom::io::DirectReader(model / kCodedPack).read(0, want.span());
+    ttiom::io::DirectReader(model_path).read(0, want.span());
     CHECK(std::equal(want.span().begin(), want.span().end(), got.span().begin()));
 }
 
 }  // namespace
 
 TEST_SUITE("replicas") {
-    TEST_CASE("replicas: every layout lists the used copies, the Model Directory's first, and serves reads from each") {
-        const ttiom::ModelDir dir = ttiom::ModelDir::open(mini_dir / "model", ttiom::test::mini::files(mini_dir));
-        const fs::path model = dir.coded_pack().reader(0).path().parent_path();
-        Layout l(model);
-        std::vector<fs::path> coded{model / kCodedPack};
+    TEST_CASE("replicas: every layout lists the used copies, the primary first, and serves reads from each") {
+        const SyntheticModel& sm = synthetic_model();
+        Layout l(sm.path);
+        std::vector<fs::path> coded{sm.path};
         SUBCASE("no Replica") {}
-        SUBCASE("one Replica") { coded.push_back(l.add("r1", "fake1n1") / kCodedPack); }
+        SUBCASE("one Replica") { coded.push_back(l.add("r1", "fake1n1") / kModelFile); }
         SUBCASE("two Replicas") {
-            coded.push_back(l.add("r1", "fake1n1") / kCodedPack);
-            coded.push_back(l.add("r2", "fake2n1") / kCodedPack);
+            coded.push_back(l.add("r1", "fake1n1") / kModelFile);
+            coded.push_back(l.add("r2", "fake2n1") / kModelFile);
         }
-        SUBCASE("a directory on the Model Directory's disk: checked, not used") { (void)l.add("same", "fake0n1"); }
-        const Replicas reps = l.open(dir);
+        SUBCASE("a directory on the primary's disk: checked, not used") { (void)l.add("same", "fake0n1"); }
+        const Replicas reps = l.open(sm.gguf);
         CHECK(paths(reps.copies(Pack::coded)) == coded);
         CHECK(reps.copies(Pack::coded)[0].disk == "fake0n1");
         const ReaderFiles f = reps.files();
-        CHECK(f.coded == coded);
-        CHECK(f.engram == dir.engram().path());
-        read_through(reps, model);
+        REQUIRE(f.coded_shards.size() == 1);
+        CHECK(f.coded_shards[0] == coded);
+        CHECK(f.engram_shards == std::vector<fs::path>{sm.path});
+        read_through(reps, sm.path);
     }
 
     TEST_CASE("replicas: a check failure names the file or directory; the first in list order throws") {
-        const ttiom::ModelDir dir = ttiom::ModelDir::open(mini_dir / "model", ttiom::test::mini::files(mini_dir));
-        const fs::path model = dir.coded_pack().reader(0).path().parent_path();
-        Layout l(model);
+        const SyntheticModel& sm = synthetic_model();
+        Layout l(sm.path);
         // A symlink to a sparse file of another size.
         const auto wrong_size = [&](const fs::path& d) {
             const fs::path other = l.tmp.path / ("other-" + d.filename().string() + ".bin");
@@ -250,34 +278,54 @@ TEST_SUITE("replicas") {
             REQUIRE(fd >= 0);
             REQUIRE(::ftruncate(fd, 4 * MiB) == 0);
             ::close(fd);
-            fs::remove(d / kCodedPack);
-            fs::create_symlink(other, d / kCodedPack);
+            fs::remove(d / kModelFile);
+            fs::create_symlink(other, d / kModelFile);
         };
         SUBCASE("a wrong-size copy") {
             const fs::path d = l.add("r1", "fake1n1");
             wrong_size(d);
-            const std::string what = thrown([&] { (void)l.open(dir); });
-            CHECK(starts(what, "replica " + (d / kCodedPack).string() + ": size 4194304 B, manifest "));
+            const std::string what = thrown([&] { (void)l.open(sm.gguf); });
+            CHECK(starts(what, "replica " + (d / kModelFile).string() + ": size 4194304 B, primary "));
         }
-        SUBCASE("a wrong-size copy on the Model Directory's disk") {
+        SUBCASE("a wrong-size copy on the primary's disk") {
             const fs::path d = l.add("same", "fake0n1");
             wrong_size(d);
-            CHECK(starts(thrown([&] { (void)l.open(dir); }), "replica " + (d / kCodedPack).string() + ": size "));
+            CHECK(starts(thrown([&] { (void)l.open(sm.gguf); }), "replica " + (d / kModelFile).string() + ": size "));
         }
         SUBCASE("a missing directory, listed before a bad one") {
             const fs::path missing = l.tmp.path / "missing";
             l.dirs.push_back(missing);
             wrong_size(l.add("r1", "fake1n1"));
             CHECK(thrown([&] {
-                      (void)l.open(dir);
+                      (void)l.open(sm.gguf);
                   }) == "replica " + missing.string() + ": cannot open the directory: No such file or directory");
         }
-        SUBCASE("a directory holding no listed pack") {
+        SUBCASE("a directory holding no listed shard") {
             const fs::path d = l.add("r1", "fake1n1", false);
             std::ofstream(d / "notes.txt") << "x";
             CHECK(thrown([&] {
-                      (void)l.open(dir);
-                  }) == "replica " + d.string() + ": holds no pack the manifest lists (coded-pack.gguf)");
+                      (void)l.open(sm.gguf);
+                  }) == "replica " + d.string() + ": holds no shard of the model (model.gguf)");
+        }
+        SUBCASE("a wrong header checksum") {
+            // Copies the ~8.05 MiB synthetic GGUF (> 8 MiB default threshold) to test same-size header corruption.
+            const fs::path d = l.add("r1", "fake1n1", false);
+            const fs::path copy = d / kModelFile;
+            fs::copy_file(sm.path, copy);
+            const std::uint64_t pad_at = sm.gguf.shard_header(0).data_offset() - 1;
+            {
+                std::fstream bf(copy, std::ios::binary | std::ios::in | std::ios::out);
+                bf.seekg(static_cast<std::streamoff>(pad_at));
+                char byte = 0;
+                bf.read(&byte, 1);
+                byte ^= 0x01;
+                bf.seekp(static_cast<std::streamoff>(pad_at));
+                bf.write(&byte, 1);
+                REQUIRE(bf);
+            }
+            const std::string what = thrown([&] { (void)l.open(sm.gguf); });
+            CHECK(starts(what, "replica " + copy.string() + ": header [0, "));
+            CHECK(what.find("does not match primary's ") != std::string::npos);
         }
     }
 }

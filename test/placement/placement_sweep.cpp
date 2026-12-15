@@ -5,8 +5,8 @@
 // Cache budgets and reader keys, with an emulated Expert Cache and, with host.bytes, an emulated Host Cache,
 // MOE route and reader (felt wait). Host only, no device. How to run and read it: docs/PERF.md § Placement sweep.
 //
-//   placement_sweep --trace [CAT:]T ... [--slots N] [--profile P] [--model-dir D] --summarize
-//   placement_sweep --trace [CAT:]T ... --slots N [--profile P] [--model-dir D] [--set K=V ...] [--grid G.json]
+//   placement_sweep --trace [CAT:]T ... [--slots N] [--profile P] [--model M] --summarize
+//   placement_sweep --trace [CAT:]T ... --slots N [--profile P] [--model M] [--set K=V ...] [--grid G.json]
 //                   [--mode emulated|recorded] [--io LOADS_START,LATENCY,MS_PER_MIB] [--cold A,B] [--threads 8]
 //                   [--out F.tsv]
 //
@@ -14,14 +14,15 @@
 // (every trace pooled) first. --cold: the felt wait's Cold fit instead of each trace's own.
 // --slots: the run's ready.cache_slots; the Placement's per-layer counts and cache_bytes
 // follow from it (docs/architecture.md § 5.1's slot bytes, Strata's rule). --profile:
-// default $TTIOM_MODEL_DIR/usage-profile.shipped (speed runs read the shipped profile
+// default <model dir>/usage-profile.shipped (speed runs read the shipped profile
 // only). --set: the traced run's own overrides of the keys below, as ttiom-eval took them;
 // they are the base row (first) and what the grid's rows override. --io: the emulated queue;
 // without it, fitted to the trace's Results (fit_io). --grid: a JSON object of lists per key
 // (Cartesian product): every parse_config key (placement.policy, placement.strata.*, ...),
-// prefill.chunk_tokens, cache.reserve_mib, host.bytes, host.form, host.reserve_floor and io.drives, io.link_gbps,
+// prefill.chunk_tokens, cache.reserve_mib, host.bytes, host.reserve_floor and io.drives, io.link_gbps,
 // io.free_swaps, io.fill.
-// --model-dir (default $TTIOM_MODEL_DIR): where usage-profile.shipped lives when --profile is omitted.
+// --model (default $TTIOM_MODEL): portable GGUF model; its parent directory is also where usage-profile.shipped lives
+// when --profile is omitted.
 
 #include <algorithm>
 #include <array>
@@ -50,7 +51,7 @@
 #include "model/model.hpp"
 #include "sweep.hpp"
 #include "ttiom/host/host_form.hpp"
-#include "ttiom/loader/model_dir.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -70,7 +71,7 @@ constexpr double kDefaultFloor = 18;                         // host.reserve_flo
 
 [[noreturn]] void usage(const std::string& why) {
     std::cerr << "placement_sweep: " << why
-              << "\nusage: placement_sweep --trace [CAT:]T ... [--slots N] [--profile P] [--model-dir D]"
+              << "\nusage: placement_sweep --trace [CAT:]T ... [--slots N] [--profile P] [--model M]"
                  " (--summarize | [--set K=V ...] [--grid G.json] [--mode emulated|recorded]"
                  " [--io START,LATENCY,MS_PER_MIB] [--cold A,B] [--threads N] [--out F.tsv])\n";
     std::exit(2);
@@ -78,7 +79,7 @@ constexpr double kDefaultFloor = 18;                         // host.reserve_flo
 
 struct Args {
     std::vector<sw::TraceArg> traces;
-    fs::path profile, model_dir, grid, out;
+    fs::path profile, model_path, grid, out;
     std::uint32_t slots = 0;
     sw::Settings base;  // --set
     bool summarize = false;
@@ -112,8 +113,8 @@ Args parse(int argc, char** argv) {
             a.traces.push_back(sw::parse_trace_arg(value()));
         } else if (k == "--profile") {
             a.profile = value();
-        } else if (k == "--model-dir") {
-            a.model_dir = value();
+        } else if (k == "--model") {
+            a.model_path = value();
         } else if (k == "--grid") {
             a.grid = value();
         } else if (k == "--out") {
@@ -156,22 +157,19 @@ Args parse(int argc, char** argv) {
     if (a.traces.empty() || (!a.summarize && a.slots == 0)) {
         usage("--trace and --slots are required (omit --slots only with --summarize)");
     }
-    const char* dir = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): before any thread
-    if (dir == nullptr || *dir == '\0') {
-        dir = std::getenv("TTIOM_QWEN4_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): before any thread
+    const char* env_model = std::getenv("TTIOM_MODEL");  // NOLINT(concurrency-mt-unsafe): before any thread
+    if (a.model_path.empty() && env_model != nullptr && *env_model != '\0') {
+        a.model_path = env_model;
     }
-    if (a.model_dir.empty() && dir != nullptr && *dir != '\0') {
-        a.model_dir = dir;
-    }
-    if (a.profile.empty() && !a.model_dir.empty()) {
-        a.profile = a.model_dir / "usage-profile.shipped";
+    if (a.profile.empty() && !a.model_path.empty()) {
+        a.profile = a.model_path.parent_path() / "usage-profile.shipped";
     }
     if (!a.summarize || a.slots > 0) {
-        if (a.model_dir.empty()) {
-            usage("--model-dir, TTIOM_MODEL_DIR or TTIOM_QWEN4_MODEL_DIR is required");
+        if (a.model_path.empty()) {
+            usage("--model or TTIOM_MODEL is required");
         }
         if (a.profile.empty()) {
-            usage("--profile, --model-dir or TTIOM_QWEN4_MODEL_DIR is required");
+            usage("--profile, --model or TTIOM_MODEL is required");
         }
     }
     return a;
@@ -273,33 +271,16 @@ struct TraceSetup {  // one --trace
 struct Setup {
     std::optional<UsageProfile> profile;
     std::vector<TraceSetup> traces;
-    std::optional<ttiom::ModelDir> model_dir;
+    std::optional<ttiom::GgufSet> gguf;
     ttiom::moe::MoeShape shape{};
-    std::map<ttiom::host::FormKind, std::unique_ptr<ttiom::host::HostForm>> forms;
+    std::unique_ptr<ttiom::host::HostForm> form;
     std::vector<std::uint64_t> slot_bytes;
     std::uint64_t cache_bytes = 0;  // the trace's Placement
     std::uint64_t raw_budget = 0;   // before MOE's sizing loop, at the trace's chunk and reserve
     double chunk = kDefaultChunk, reserve_mib = kDefaultReserve;  // the trace's (--set)
 };
 
-ttiom::host::FormKind form_kind_of(const sw::Settings& keys) {
-    const auto it = keys.find("host.form");
-    if (it != keys.end() && it->second.get<std::string>() == "bfp8_b") {
-        return ttiom::host::FormKind::bfp8_b;
-    }
-    return ttiom::host::FormKind::mxfp4;
-}
-
-const ttiom::host::HostForm& host_form(Setup& s, ttiom::host::FormKind kind) {
-    auto& ptr = s.forms[kind];
-    if (!ptr) {
-        ptr = ttiom::host::make_host_form(kind, *s.model_dir, s.shape);
-    }
-    return *ptr;
-}
-
-std::vector<std::uint64_t> slot_bytes_of(Setup& s, ttiom::host::FormKind kind, std::uint16_t layers) {
-    const ttiom::host::HostForm& form = host_form(s, kind);
+std::vector<std::uint64_t> slot_bytes_of(const ttiom::host::HostForm& form, std::uint16_t layers) {
     std::vector<std::uint64_t> out(layers);
     for (std::uint16_t l = 0; l < layers; ++l) {
         out[l] = form.slot_bytes(l, 0);
@@ -344,15 +325,15 @@ std::uint64_t budget_for(const Setup& s, double chunk, double reserve_mib) {
     return sw::settle(raw, kScanBytesPerSlot, s.slot_bytes, *s.profile);
 }
 
-// A row's Host budget from host.bytes, host.form and host.reserve_floor; none without host.bytes.
-HostBudget host_of(Setup& s, const sw::Settings& keys) {
+// A row's Host budget from host.bytes and host.reserve_floor; none without host.bytes.
+HostBudget host_of(const Setup& s, const sw::Settings& keys) {
     const auto it = keys.find("host.bytes");
     if (it == keys.end()) {
         return {};
     }
     const auto floor = keys.find("host.reserve_floor");
     const TraceHeader& th = s.traces[0].trace.header;
-    const ttiom::host::HostForm& form = host_form(s, form_kind_of(keys));
+    const ttiom::host::HostForm& form = *s.form;
     std::vector<std::uint64_t> records;
     records.reserve(std::size_t{th.layers} * th.experts);
     for (std::uint16_t l = 0; l < th.layers; ++l) {
@@ -365,12 +346,12 @@ HostBudget host_of(Setup& s, const sw::Settings& keys) {
         records,
         static_cast<std::uint32_t>(floor == keys.end() ? kDefaultFloor : floor->second.get<double>()),
         *s.profile);
-    h.copies_feed_promotions = form.slots_hold_coded_form();
+    h.copies_feed_promotions = form.copies_feed_promotions();
     return h;
 }
 
 // Row 0 is the base (the trace's own configuration, --set); the grid's rows override it.
-std::vector<Row> rows_of(Setup& s, const sw::Settings& base, const fs::path& grid_path) {
+std::vector<Row> rows_of(const Setup& s, const sw::Settings& base, const fs::path& grid_path) {
     json grid;
     if (!grid_path.empty()) {
         std::ifstream f(grid_path);
@@ -379,21 +360,19 @@ std::vector<Row> rows_of(Setup& s, const sw::Settings& base, const fs::path& gri
         }
         grid = json::parse(f);
     }
-    const std::uint16_t layers = s.traces[0].trace.header.layers;
     std::vector<Row> rows;
     for (const sw::Settings& keys : sw::grid_rows(base, grid)) {
         auto get = [&](const char* k, double fallback) {
             const auto it = keys.find(k);
             return it == keys.end() ? fallback : it->second.get<double>();
         };
-        const std::vector<std::uint64_t> sb = slot_bytes_of(s, form_kind_of(keys), layers);
         rows.push_back(Row{
             keys,
             sw::config_of(keys),
             sw::budgets_of(
                 s.traces[0].trace,
                 budget_for(s, get("prefill.chunk_tokens", kDefaultChunk), get("cache.reserve_mib", kDefaultReserve)),
-                sb)});
+                s.slot_bytes)});
         Row& row = rows.back();
         row.budgets.host = host_of(s, keys);
         if (!row.budgets.host.classes.empty()) {  // the reader only with host.bytes; Budgets.drives follows io.drives
@@ -535,9 +514,10 @@ static int run(int argc, char** argv) {
     }
     if (!args.summarize || args.slots > 0) {
         s.profile = UsageProfile::load({.shipped = args.profile, .learned = "unused.learned", .shipped_only = true});
-        s.model_dir = ttiom::ModelDir::open(args.model_dir, ttiom::models::qwen4::files());
-        s.shape = ttiom::models::qwen4::moe_shape(ttiom::models::qwen4::Qwen4Args::read(s.model_dir->device_pack()));
-        s.slot_bytes = slot_bytes_of(s, form_kind_of(args.base), first.header.layers);
+        s.gguf.emplace(args.model_path);
+        s.shape = ttiom::models::qwen4::moe_shape(ttiom::models::qwen4::Qwen4Args::from_gguf(*s.gguf));
+        s.form = ttiom::host::make_host_form(*s.gguf, s.shape);
+        s.slot_bytes = slot_bytes_of(*s.form, first.header.layers);
         s.cache_bytes = sw::cache_bytes_for_total(args.slots, s.slot_bytes, *s.profile);
         s.raw_budget = raw_budget_of(s, args.slots);
     }

@@ -37,12 +37,11 @@ add_executable(test_engine
 )
 
 # The codec tests use TOKENIZER's tiny vocabulary (test/tokenizer/tiny_gguf.hpp includes tokenizer/unicode.h);
-# test_device_backend.cpp's make_backend cases moe/adapters.hpp and the loader fixtures (loader_test.hpp).
+# test_device_backend.cpp's make_backend cases use moe/adapters.hpp.
 target_include_directories(test_engine
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
         ${PROJECT_SOURCE_DIR}/test/dense
-        ${PROJECT_SOURCE_DIR}/test/loader
 )
 
 target_link_libraries(test_engine
@@ -62,7 +61,6 @@ target_compile_definitions(test_engine
         TTIOM_VERSION="${PROJECT_VERSION}"
         TTIOM_BIN="$<TARGET_FILE:ttiom>"
         TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}
-        TTIOM_LOADER_FIXTURES="${PROJECT_BINARY_DIR}/test/loader/fixtures"
 )
 add_dependencies(test_engine ttiom)
 
@@ -90,8 +88,6 @@ ttiom_add_test(NAME host_engine_render_check COMMAND test_engine --test-suite=re
 # 006-CACHE/BREAK-LOG/BREAK-DUMPS: CacheDump's names, marked texts, files, queue and bounded diff.
 ttiom_add_test(NAME host_engine_cache_dump COMMAND test_engine --test-suite=cache_dump LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
-# Its make_backend cases open the loader fixtures' Model Directories.
-set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
 # Alone under ctest -j: wall-clock bounds (exit within 2-3 s, cancel within 100-150 ms).
 set_tests_properties(host_engine_process host_engine_protocol host_engine_requests PROPERTIES RUN_SERIAL TRUE)
