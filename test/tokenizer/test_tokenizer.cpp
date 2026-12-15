@@ -134,8 +134,55 @@ TEST_SUITE("host") {
         g.values["tokenizer.ggml.token_type"] = types;
         CHECK_THROWS_AS(g.tokenizer(), std::runtime_error);
         g = tiny_vocab();
+        g.values["tokenizer.ggml.bos_token_id"] = std::uint32_t{tiny::size};
+        CHECK_THROWS_AS(g.tokenizer(), std::runtime_error);
+        g = tiny_vocab();
         g.values["tokenizer.ggml.eos_token_id"] = std::uint32_t{tiny::size};
         CHECK_THROWS_AS(g.tokenizer(), std::runtime_error);
+        g = tiny_vocab();
+        types = std::get<std::vector<std::int32_t>>(g.values["tokenizer.ggml.token_type"]);
+        types[0] = 99;
+        g.values["tokenizer.ggml.token_type"] = types;
+        CHECK_THROWS_AS(g.tokenizer(), std::runtime_error);
+    }
+
+    TEST_CASE("tokenizer: bos_token_id is optional and defaults to -1") {
+        auto g = tiny_vocab();
+        g.values.erase("tokenizer.ggml.bos_token_id");
+        const auto t = g.tokenizer();
+        CHECK(t.bos() == -1);
+        CHECK(t.eos() == tiny::eos);
+    }
+
+    TEST_CASE("tokenizer: unused tokens (type 5) are accepted, not base, not added, and decodable") {
+        using Type = ttiom::Tokenizer::TokenType;
+        auto g = tiny_vocab();
+        auto tokens = std::get<std::vector<std::string>>(g.values["tokenizer.ggml.tokens"]);
+        auto types = std::get<std::vector<std::int32_t>>(g.values["tokenizer.ggml.token_type"]);
+        const TokenId pad_id = static_cast<TokenId>(tokens.size());
+        tokens.emplace_back("[PAD248077]");
+        types.push_back(5);
+        const TokenId xy_id = static_cast<TokenId>(tokens.size());
+        tokens.emplace_back("xy");
+        types.push_back(5);
+        g.values["tokenizer.ggml.tokens"] = tokens;
+        g.values["tokenizer.ggml.token_type"] = types;
+
+        const auto t = g.tokenizer();
+        CHECK(t.token_type(pad_id) == Type::unused);
+        CHECK_FALSE(t.is_added(pad_id));
+        CHECK(t.token_bytes(pad_id) == "[PAD248077]");
+        CHECK(t.decode(std::vector<TokenId>{pad_id}) == "[PAD248077]");
+        const auto pad_encoded = t.encode("[PAD248077]");
+        CHECK(std::find(pad_encoded.begin(), pad_encoded.end(), pad_id) == pad_encoded.end());
+        CHECK(t.encode_plain("[PAD248077]") == pad_encoded);
+        CHECK(t.decode(pad_encoded) == "[PAD248077]");
+
+        // An unused token whose text is a single pre-token must not be emitted by BPE either.
+        CHECK(t.token_type(xy_id) == Type::unused);
+        CHECK_FALSE(t.is_added(xy_id));
+        CHECK(t.encode("xy") == std::vector<TokenId>{tiny::byte('x'), tiny::byte('y')});
+        CHECK(t.encode_plain("xy") == std::vector<TokenId>{tiny::byte('x'), tiny::byte('y')});
     }
 
     TEST_CASE("tokenizer: a tiny vocabulary encodes by hand") {
@@ -322,6 +369,7 @@ TEST_SUITE("qwen4") {
                 case Type::normal: ++normal; break;
                 case Type::control: break;
                 case Type::user_defined: user_defined.push_back(id); break;
+                case Type::unused: break;
             }
         }
         CHECK(normal == 248'044);

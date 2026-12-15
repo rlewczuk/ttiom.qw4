@@ -33,6 +33,7 @@ using tokenizer_detail::Vocab;
 constexpr std::int32_t TYPE_NORMAL = 1;
 constexpr std::int32_t TYPE_CONTROL = 3;
 constexpr std::int32_t TYPE_USER_DEFINED = 4;
+constexpr std::int32_t TYPE_UNUSED = 5;
 
 std::runtime_error bad_vocab(const gguf::Reader& shard, const std::string& reason) {
     return std::runtime_error(shard.path().string() + ": tokenizer: " + reason);
@@ -45,7 +46,7 @@ struct Tokenizer::Impl {
     Vocab vocab;
     std::vector<TokenType> types;
     std::vector<std::string> bytes;  // what each token stands for
-    TokenId bos = 0;
+    TokenId bos = tokenizer_detail::TOKEN_NULL;
     TokenId eos = 0;
 
     void check_id(TokenId id) const {
@@ -90,6 +91,8 @@ Tokenizer::Tokenizer(const gguf::Reader& shard) {
             vocab.special_ids.push_back(static_cast<TokenId>(id));
         } else if (types[id] == TYPE_NORMAL) {
             vocab.is_base[id] = true;
+        } else if (types[id] == TYPE_UNUSED) {
+            impl->types[id] = TokenType::unused;
         } else {
             throw bad_vocab(shard, "token " + std::to_string(id) + " has type " + std::to_string(types[id]));
         }
@@ -127,12 +130,17 @@ Tokenizer::Tokenizer(const gguf::Reader& shard) {
         out = text;
     }
 
-    const auto bos = shard.get<std::uint32_t>("tokenizer.ggml.bos_token_id");
-    const auto eos = shard.get<std::uint32_t>("tokenizer.ggml.eos_token_id");
-    if (bos >= n || eos >= n) {
-        throw bad_vocab(shard, "bos_token_id or eos_token_id is outside the vocabulary");
+    if (shard.has("tokenizer.ggml.bos_token_id")) {
+        const auto bos = shard.get<std::uint32_t>("tokenizer.ggml.bos_token_id");
+        if (bos >= n) {
+            throw bad_vocab(shard, "bos_token_id is outside the vocabulary");
+        }
+        impl->bos = static_cast<TokenId>(bos);
     }
-    impl->bos = static_cast<TokenId>(bos);
+    const auto eos = shard.get<std::uint32_t>("tokenizer.ggml.eos_token_id");
+    if (eos >= n) {
+        throw bad_vocab(shard, "eos_token_id is outside the vocabulary");
+    }
     impl->eos = static_cast<TokenId>(eos);
     impl_ = std::move(impl);
 }
@@ -215,7 +223,10 @@ Tokenizer::TokenType Tokenizer::token_type(TokenId id) const {
     return impl_->types[static_cast<std::size_t>(id)];
 }
 
-bool Tokenizer::is_added(TokenId id) const { return token_type(id) != TokenType::normal; }
+bool Tokenizer::is_added(TokenId id) const {
+    const TokenType type = token_type(id);
+    return type == TokenType::control || type == TokenType::user_defined;
+}
 
 std::optional<TokenId> Tokenizer::find(std::string_view text) const {
     const TokenId id = impl_->vocab.text_to_token(text);

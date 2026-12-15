@@ -25,10 +25,10 @@ using TokenId = std::int32_t;
 // from several threads at once. Movable, not copyable.
 class Tokenizer {
 public:
-    // GGUF token types 1, 3 and 4; added tokens are the last two.
-    enum class TokenType : std::uint8_t { normal, control, user_defined };
+    // GGUF token types 1, 3, 4 and 5; added tokens are control and user_defined.
+    enum class TokenType : std::uint8_t { normal, control, user_defined, unused };
 
-    // Reads tokenizer.ggml.{model,pre,tokens,token_type,bos_token_id,eos_token_id}.
+    // Reads tokenizer.ggml.{model,pre,tokens,token_type,eos_token_id} and optional bos_token_id.
     // Throws std::runtime_error unless model == "gpt2" and pre == "qwen4", and
     // for inconsistent tables.
     explicit Tokenizer(const gguf::Reader& shard);
@@ -54,7 +54,7 @@ public:
     TokenType token_type(TokenId id) const;
     bool is_added(TokenId id) const;                           // CONTROL or USER_DEFINED
     std::optional<TokenId> find(std::string_view text) const;  // exact vocabulary lookup
-    TokenId bos() const;
+    TokenId bos() const;                                       // -1 when tokenizer.ggml.bos_token_id is absent
     TokenId eos() const;
 
     // The byte offset in `text` from which appending text can change its pre-tokens: the start of the last
