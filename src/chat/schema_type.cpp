@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 #include "chat/python_json.hpp"
 
@@ -38,66 +39,92 @@ bool is_int(const ordered_json& v) { return v.is_number_integer(); }  // nlohman
 
 }  // namespace
 
-std::optional<std::string> schema_type(const ordered_json& schema) {
-    if (!schema.is_object()) {
-        return std::nullopt;
-    }
-    if (const auto t = schema.find("type"); t != schema.end()) {
-        if (t->is_string()) {
-            return lower(t->get<std::string>());
+std::optional<std::string> schema_type(const ordered_json& root) {
+    // Iterative DFS over anyOf/oneOf so deeply nested unions do not overflow the stack (e.g. under ASan).
+    // At the root, "" and "null" are returned as-is; inside anyOf/oneOf they are skipped.
+    std::vector<const ordered_json*> stack{&root};
+    bool in_union = false;
+    while (!stack.empty()) {
+        const ordered_json& schema = *stack.back();
+        stack.pop_back();
+        if (!schema.is_object()) {
+            continue;
         }
-        if (t->is_array()) {
-            for (const auto& item : *t) {
-                if (!(item.is_string() && item.get<std::string>() == "null")) {
-                    return lower(py_str(item));
-                }
-            }
-            return "null";
-        }
-    }
-    for (const char* union_key : {"anyOf", "oneOf"}) {
-        const auto choices = schema.find(union_key);
-        if (choices != schema.end() && choices->is_array()) {
-            for (const auto& choice : *choices) {
-                if (auto t = schema_type(choice); t && !t->empty() && *t != "null") {
-                    return t;
-                }
+        auto accept = [&](std::optional<std::string> t) -> std::optional<std::string> {
+            if (!in_union || (t && !t->empty() && *t != "null")) {
+                return t;
             }
             return std::nullopt;
-        }
-    }
-    if (schema.contains("properties")) {
-        return "object";
-    }
-    if (schema.contains("items")) {
-        return "array";
-    }
-    if (const auto e = schema.find("enum"); e != schema.end() && e->is_array()) {
-        bool any = false, all_str = true, all_bool = true, all_int = true, all_num = true;
-        for (const auto& item : *e) {
-            if (item.is_null()) {
+        };
+        if (const auto t = schema.find("type"); t != schema.end()) {
+            if (t->is_string()) {
+                if (auto r = accept(lower(t->get<std::string>()))) {
+                    return r;
+                }
                 continue;
             }
-            any = true;
-            all_str = all_str && item.is_string();
-            all_bool = all_bool && item.is_boolean();
-            all_int = all_int && is_int(item);
-            all_num = all_num && item.is_number();
+            if (t->is_array()) {
+                std::string result = "null";
+                for (const auto& item : *t) {
+                    if (!(item.is_string() && item.get<std::string>() == "null")) {
+                        result = lower(py_str(item));
+                        break;
+                    }
+                }
+                if (auto r = accept(std::move(result))) {
+                    return r;
+                }
+                continue;
+            }
         }
-        if (!any) {
-            return "null";
+        bool pushed_union = false;
+        for (const char* union_key : {"anyOf", "oneOf"}) {
+            const auto choices = schema.find(union_key);
+            if (choices != schema.end() && choices->is_array()) {
+                in_union = true;
+                for (std::size_t i = choices->size(); i > 0; --i) {
+                    stack.push_back(&(*choices)[i - 1]);
+                }
+                pushed_union = true;
+                break;
+            }
         }
-        if (all_str) {
-            return "string";
+        if (pushed_union) {
+            continue;
         }
-        if (all_bool) {
-            return "boolean";
+        if (schema.contains("properties")) {
+            return "object";
         }
-        if (all_int) {
-            return "integer";
+        if (schema.contains("items")) {
+            return "array";
         }
-        if (all_num) {
-            return "number";
+        if (const auto e = schema.find("enum"); e != schema.end() && e->is_array()) {
+            bool any = false, all_str = true, all_bool = true, all_int = true, all_num = true;
+            for (const auto& item : *e) {
+                if (item.is_null()) {
+                    continue;
+                }
+                any = true;
+                all_str = all_str && item.is_string();
+                all_bool = all_bool && item.is_boolean();
+                all_int = all_int && is_int(item);
+                all_num = all_num && item.is_number();
+            }
+            std::optional<std::string> result;
+            if (!any) {
+                result = "null";
+            } else if (all_str) {
+                result = "string";
+            } else if (all_bool) {
+                result = "boolean";
+            } else if (all_int) {
+                result = "integer";
+            } else if (all_num) {
+                result = "number";
+            }
+            if (auto r = accept(std::move(result))) {
+                return r;
+            }
         }
     }
     return std::nullopt;

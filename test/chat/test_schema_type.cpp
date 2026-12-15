@@ -42,6 +42,24 @@ TEST_SUITE("qwen4_schema_type") {
         CHECK(kind(R"({"anyOf": [{"type": "null"}], "items": {}})") == "None");
         CHECK(kind(R"({"anyOf": "x", "items": {}})") == "array");
         CHECK(kind(R"({"oneOf": [{}, {"enum": [1, 2]}]})") == "integer");
+        CHECK(kind(R"({"anyOf": [{"anyOf": [{"type": "null"}], "properties": {}}, {"type": "string"}]})") == "string");
+    }
+
+    TEST_CASE("anyOf and oneOf: deeply nested unions do not overflow the stack") {
+        auto nest = [](int depth, const char* leaf) {
+            std::string open, close;
+            open.reserve(static_cast<std::size_t>(depth) * 10);
+            close.reserve(static_cast<std::size_t>(depth) * 2);
+            for (int i = 0; i < depth; ++i) {
+                open += (i % 2 == 0) ? R"({"anyOf":[)" : R"({"oneOf":[)";
+                close += "]}";
+            }
+            return open + leaf + close;
+        };
+        const ordered_json deep_str = ordered_json::parse(nest(10'000, R"({"type":"string"})"));
+        CHECK(schema_type(deep_str) == "string");
+        const ordered_json deep_null = ordered_json::parse(nest(10'000, R"({"type":"null"})"));
+        CHECK_FALSE(schema_type(deep_null).has_value());
     }
 
     TEST_CASE("properties, items") {
