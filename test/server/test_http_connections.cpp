@@ -37,8 +37,8 @@ TEST_SUITE("http") {
                 c.close();
             }
             REQUIRE(probe.wait_result());
-            CHECK(probe.result == srv::Wake::gone);
-            CHECK(duration<double>(probe.returned - t0).count() <= slack_s(0.2));
+            CHECK(probe.result() == srv::Wake::gone);
+            CHECK(duration<double>(probe.returned() - t0).count() <= slack_s(0.2));
         }
         {
             probe.reset();
@@ -47,7 +47,7 @@ TEST_SUITE("http") {
             REQUIRE(probe.wait_entered());
             c.shutdown_write();
             REQUIRE(probe.wait_result());
-            CHECK(probe.result == srv::Wake::gone);
+            CHECK(probe.result() == srv::Wake::gone);
         }
         {
             probe.reset();
@@ -56,23 +56,23 @@ TEST_SUITE("http") {
             REQUIRE(probe.wait_entered());
             std::this_thread::sleep_for(milliseconds(20));
             const auto t0 = Clock::now();
-            std::thread([w = probe.waker] { w->wake(); }).join();
+            std::thread([w = probe.waker()] { w->wake(); }).join();
             REQUIRE(probe.wait_result());
-            CHECK(probe.result == srv::Wake::woken);
-            CHECK(duration<double>(probe.returned - t0).count() <= slack_s(0.05));
+            CHECK(probe.result() == srv::Wake::woken);
+            CHECK(duration<double>(probe.returned() - t0).count() <= slack_s(0.05));
             CHECK(c.read_response().body == "woken");
-            const auto stale = probe.waker;
+            const auto stale = probe.waker();
             stale->wake();  // after the response ended: a no-op
 
             probe.reset();  // the same connection: the old Waker must not wake this request
             const auto t1 = Clock::now();
             REQUIRE(c.send("GET /wait?0.15 HTTP/1.1\r\n\r\n"));
             REQUIRE(probe.wait_entered());
-            CHECK(probe.waker != stale);
+            CHECK(probe.waker() != stale);
             stale->wake();
             REQUIRE(probe.wait_result());
-            CHECK(probe.result == srv::Wake::deadline);
-            const double took = duration<double>(probe.returned - t1).count();
+            CHECK(probe.result() == srv::Wake::deadline);
+            const double took = duration<double>(probe.returned() - t1).count();
             CHECK(took >= 0.14);
             CHECK(took <= 0.15 + slack_s(0.1));
             CHECK(c.read_response().body == "deadline");
@@ -82,7 +82,7 @@ TEST_SUITE("http") {
             TestClient c(f.port());  // pipelined bytes are not a disconnect
             REQUIRE(c.send("GET /wait?0.1 HTTP/1.1\r\n\r\nGET /echo HTTP/1.1\r\n\r\n"));
             REQUIRE(probe.wait_result());
-            CHECK(probe.result == srv::Wake::deadline);
+            CHECK(probe.result() == srv::Wake::deadline);
             CHECK(c.read_response().body == "deadline");
             CHECK(c.read_response().status == 200);
         }
@@ -94,9 +94,9 @@ TEST_SUITE("http") {
         TestClient c(f.port(), 4096);
         REQUIRE(c.send("GET /flood HTTP/1.1\r\n\r\n"));
         REQUIRE(probe.wait_result());
-        CHECK(probe.wrote_false);
-        CHECK(probe.failing_write_s >= 0.29);
-        CHECK(probe.failing_write_s <= 0.3 + slack_s(0.2));
+        CHECK(probe.wrote_false());
+        CHECK(probe.failing_write_s() >= 0.29);
+        CHECK(probe.failing_write_s() <= 0.3 + slack_s(0.2));
     }
 
     TEST_CASE("http: disconnect: close_all() makes a waiting handler see gone") {
@@ -108,8 +108,8 @@ TEST_SUITE("http") {
         const auto t0 = Clock::now();
         f.server().close_all();
         CHECK(seconds_since(t0) < slack_s(1.0));
-        REQUIRE(probe.result.has_value());  // close_all joined the handler's thread
-        CHECK(probe.result == srv::Wake::gone);
+        REQUIRE(probe.result().has_value());  // close_all joined the handler's thread
+        CHECK(probe.result() == srv::Wake::gone);
     }
 
     TEST_CASE("http: connection cap: a connection over the cap gets 503 and closes; then one is served again") {
@@ -180,7 +180,7 @@ TEST_SUITE("http") {
         f.server().stop_accepting();
         CHECK_FALSE(TestClient(f.port()).connected());
         CHECK(idle.wait_closed(slack(seconds(1))) == Closed::eof);
-        probe.waker->wake();
+        probe.waker()->wake();
         const auto r = running.read_response();
         CHECK(r.status == 200);
         CHECK(r.complete);
@@ -228,11 +228,11 @@ TEST_SUITE("http") {
             const double waited = seconds_since(t0);
             CHECK(waited >= 0.19);
             CHECK(waited < slack_s(1.0));
-            CHECK_FALSE(probe.result.has_value());
+            CHECK_FALSE(probe.result().has_value());
             const auto t1 = Clock::now();
             f.server().close_all();
             CHECK(seconds_since(t1) < slack_s(1.0));
-            CHECK(probe.result == srv::Wake::gone);
+            CHECK(probe.result() == srv::Wake::gone);
         }
     }
 }

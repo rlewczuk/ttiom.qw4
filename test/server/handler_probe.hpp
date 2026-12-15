@@ -17,44 +17,71 @@
 
 namespace ttiom::test::server {
 
-struct Probe {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool entered = false;
-    std::shared_ptr<ttiom::server::Waker> waker;
-    std::optional<ttiom::server::Wake> result;
-    Clock::time_point returned;
-    double failing_write_s = -1;  // /flood: how long the failing write took
-    bool wrote_false = false;
-
+class Probe {
+public:
     void enter(ttiom::server::Response& w) {
-        const std::lock_guard<std::mutex> lock(mutex);
-        entered = true;
-        waker = w.waker();
-        cv.notify_all();
+        const std::lock_guard<std::mutex> lock(mutex_);
+        entered_ = true;
+        waker_ = w.waker();
+        cv_.notify_all();
     }
     void done(ttiom::server::Wake w) {
-        const std::lock_guard<std::mutex> lock(mutex);
-        result = w;
-        returned = Clock::now();
-        cv.notify_all();
+        const std::lock_guard<std::mutex> lock(mutex_);
+        result_ = w;
+        returned_ = Clock::now();
+        cv_.notify_all();
+    }
+    void record_flood_failure(double seconds) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        failing_write_s_ = seconds;
+        wrote_false_ = true;
     }
     bool wait_entered() {
-        std::unique_lock<std::mutex> lock(mutex);
-        return cv.wait_for(lock, slack(std::chrono::seconds(3)), [&] { return entered; });
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, slack(std::chrono::seconds(3)), [&] { return entered_; });
     }
     bool wait_result() {
-        std::unique_lock<std::mutex> lock(mutex);
-        return cv.wait_for(lock, slack(std::chrono::seconds(12)), [&] { return result.has_value(); });
+        std::unique_lock<std::mutex> lock(mutex_);
+        return cv_.wait_for(lock, slack(std::chrono::seconds(12)), [&] { return result_.has_value(); });
     }
     void reset() {
-        const std::lock_guard<std::mutex> lock(mutex);
-        entered = false;
-        waker.reset();
-        result.reset();
-        failing_write_s = -1;
-        wrote_false = false;
+        const std::lock_guard<std::mutex> lock(mutex_);
+        entered_ = false;
+        waker_.reset();
+        result_.reset();
+        failing_write_s_ = -1;
+        wrote_false_ = false;
     }
+    std::shared_ptr<ttiom::server::Waker> waker() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return waker_;
+    }
+    std::optional<ttiom::server::Wake> result() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return result_;
+    }
+    Clock::time_point returned() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return returned_;
+    }
+    double failing_write_s() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return failing_write_s_;
+    }
+    bool wrote_false() const {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        return wrote_false_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    bool entered_ = false;
+    std::shared_ptr<ttiom::server::Waker> waker_;
+    std::optional<ttiom::server::Wake> result_;
+    Clock::time_point returned_;
+    double failing_write_s_ = -1;  // /flood: how long the failing write took
+    bool wrote_false_ = false;
 };
 
 // GET /wait?<seconds> (default 10): wait(now + seconds), then a short reply unless gone.
@@ -73,7 +100,7 @@ inline void add_wait_route(ttiom::server::Router& r, Probe& probe) {
 }
 
 // GET /flood: a chunked body of 64 KiB pieces (bounded at 64 MiB) until a write fails; the failing write's
-// time goes into probe.failing_write_s, then probe.done(gone).
+// time goes into probe.failing_write_s(), then probe.done(gone).
 inline void add_flood_route(ttiom::server::Router& r, Probe& probe) {
     namespace srv = ttiom::server;
     r.add("GET", "/flood", [&probe](const srv::Request&, srv::Response& w) {
@@ -82,9 +109,7 @@ inline void add_flood_route(ttiom::server::Router& r, Probe& probe) {
         for (int i = 0; i < 1024; ++i) {
             const auto t0 = Clock::now();
             if (!w.write(piece)) {
-                const std::lock_guard<std::mutex> lock(probe.mutex);
-                probe.failing_write_s = seconds_since(t0);
-                probe.wrote_false = true;
+                probe.record_flood_failure(seconds_since(t0));
                 break;
             }
         }

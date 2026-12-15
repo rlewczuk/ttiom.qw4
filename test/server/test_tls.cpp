@@ -314,8 +314,8 @@ TEST_SUITE("tls") {
                 const auto t0 = Clock::now();
                 c.close();
                 REQUIRE(waiting.wait_result());
-                CHECK(waiting.result == srv::Wake::gone);
-                const double took = duration<double>(waiting.returned - t0).count();
+                CHECK(waiting.result() == srv::Wake::gone);
+                const double took = duration<double>(waiting.returned() - t0).count();
                 wait_tooks += std::to_string(took) + " ";
                 in_bound = took <= slack_s(0.2);
             }
@@ -331,10 +331,10 @@ TEST_SUITE("tls") {
                 REQUIRE_MESSAGE(c.connected(), c.tls_error());
                 REQUIRE(c.send("GET /flood HTTP/1.1\r\n\r\n"));
                 REQUIRE(flood.wait_result());
-                CHECK(flood.wrote_false);
-                CHECK(flood.failing_write_s >= 0.29);
-                flood_tooks += std::to_string(flood.failing_write_s) + " ";
-                in_bound = flood.failing_write_s <= 0.3 + slack_s(0.2);
+                CHECK(flood.wrote_false());
+                CHECK(flood.failing_write_s() >= 0.29);
+                flood_tooks += std::to_string(flood.failing_write_s()) + " ";
+                in_bound = flood.failing_write_s() <= 0.3 + slack_s(0.2);
             }
             CAPTURE(flood_tooks);
             CHECK(in_bound);
@@ -573,8 +573,8 @@ TEST_SUITE("tls") {
                 const auto t0 = Clock::now();
                 f.server().close_all();
                 const double took = seconds_since(t0);
-                REQUIRE(probe.result.has_value());  // close_all joined the handler's thread
-                tooks << ' ' << took << " (" << std::chrono::duration<double>(probe.returned - t0).count() << ')';
+                REQUIRE(probe.result().has_value());  // close_all joined the handler's thread
+                tooks << ' ' << took << " (" << std::chrono::duration<double>(probe.returned() - t0).count() << ')';
                 in_bound = took < slack_s(1.0);
             }
             CAPTURE(tooks.str());
