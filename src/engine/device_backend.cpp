@@ -223,6 +223,21 @@ std::unique_ptr<host::HostForm> open_host_form(const GgufSet& main, const moe::M
 
 bool sweeps_run(const DeviceParams& p) { return !(p.moe.reproducible && p.sessions > 1); }
 
+dense::RowSample dense_row_sample(const SampleRow& r, int row, std::vector<dense::TokenCount>& store) {
+    // The two TokenCount types are kept apart, as the two Sampling types.
+    store.clear();
+    for (const TokenCount& c : r.penalties.counts) {
+        store.push_back({.id = c.id, .count = c.count});
+    }
+    const Sampling& s = r.sampling;
+    return {
+        .row = row,
+        .sampling = {.temperature = s.temperature, .top_p = s.top_p, .top_k = s.top_k, .seed = s.seed},
+        .index = static_cast<std::int64_t>(r.step),
+        .allowed = r.allowed,
+        .penalties = {.presence = r.penalties.presence, .frequency = r.penalties.frequency, .counts = store}};
+}
+
 std::optional<std::string> slot_floor_failure(
     const std::optional<std::uint64_t>& budget_mib,
     int sessions,
@@ -487,7 +502,7 @@ public:
         std::copy(rows.begin(), rows.end(), logits.begin());
     }
 
-    // The seed passes unchanged: DENSE keys each draw on (seed, position), and position = prompt + step.
+    // Every entry through dense_row_sample: the draw's key is (seed, SampleRow::step).
     void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) override {
         if (rows.size() != out.size()) {
             throw std::invalid_argument(
@@ -499,10 +514,8 @@ public:
             }
             check_session(rows[0].session);
             check_written(rows[0].session, "sample");
-            out[0] = stack_->sample(
-                dense_sampling(rows[0].sampling),
-                rows[0].allowed,
-                dense_penalties(rows[0].penalties, sample_counts_[0]));
+            const dense::RowSample e = dense_row_sample(rows[0], 0, sample_counts_[0]);
+            out[0] = stack_->sample(e.sampling, e.index, e.allowed, e.penalties);
             return;
         }
         if (rows.empty() || rows.size() > samples_.size()) {
@@ -521,12 +534,7 @@ public:
             if (row < 0) {
                 throw std::logic_error("sample: session " + std::to_string(s) + " has no row in the last step");
             }
-            samples_[i] = dense::RowSample{
-                .row = row,
-                .sampling = dense_sampling(rows[i].sampling),
-                .position = stack_->position(s),
-                .allowed = rows[i].allowed,
-                .penalties = dense_penalties(rows[i].penalties, sample_counts_[i])};
+            samples_[i] = dense_row_sample(rows[i], row, sample_counts_[i]);
         }
         const std::vector<std::int32_t> ids =
             stack_->sample(std::span<const dense::RowSample>(samples_).first(rows.size()));
@@ -1052,19 +1060,6 @@ private:
                 std::string(what) + ": position " + std::to_string(at) + " + " + std::to_string(ids.size()) +
                 " ids exceeds context_length " + std::to_string(p_.dense.context_length));
         }
-    }
-
-    static dense::Sampling dense_sampling(const Sampling& s) {
-        return {.temperature = s.temperature, .top_p = s.top_p, .top_k = s.top_k, .seed = s.seed};
-    }
-
-    // The counts copied into `store` (the two TokenCount types are kept apart, as the two Sampling types).
-    static dense::Penalties dense_penalties(const Penalties& p, std::vector<dense::TokenCount>& store) {
-        store.clear();
-        for (const TokenCount& c : p.counts) {
-            store.push_back({.id = c.id, .count = c.count});
-        }
-        return {.presence = p.presence, .frequency = p.frequency, .counts = store};
     }
 
     DeviceParams p_;  // MoeStep refers to its placement and cache members

@@ -81,7 +81,7 @@ void read_head(t::StepContext& c, HeadReads& out) {
     const int R = c.program.env().R;
     const std::int64_t last = c.step.positions.empty() ? c.first + c.rows - 1 : c.step.positions.back();
     const std::vector<dense::RowSample> entries{
-        {.row = c.rows - 1, .sampling = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0}, .position = last}};
+        {.row = c.rows - 1, .sampling = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0}, .index = last}};
     const dense::SampleReads reads = dense::plan_sample_reads(entries, c.rows, c.program.head_row(), R > t::kDecodeR);
     std::int32_t id = -1;
     head.sample(entries, reads, std::span(&id, 1));
@@ -318,10 +318,10 @@ TEST_CASE("head: greedy ties go to the lower id, beside a decoy maximum in the o
         d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
             final_and_head(c, nullptr);
             const std::vector<std::vector<dense::RowSample>> lists{
-                {{.row = 1, .sampling = greedy, .position = 65}},  // H's argmax
-                {{.row = 0, .sampling = greedy, .position = 64},
-                 {.row = 1, .sampling = greedy, .position = 65}},                        // the rows argmax
-                {{.row = 0, .sampling = greedy, .position = 64, .allowed = all_ones}}};  // row 0's logits read
+                {{.row = 1, .sampling = greedy, .index = 65}},  // H's argmax
+                {{.row = 0, .sampling = greedy, .index = 64},
+                 {.row = 1, .sampling = greedy, .index = 65}},                        // the rows argmax
+                {{.row = 0, .sampling = greedy, .index = 64, .allowed = all_ones}}};  // row 0's logits read
             for (const std::vector<dense::RowSample>& entries : lists) {
                 const dense::SampleReads reads = dense::plan_sample_reads(entries, c.rows, c.program.head_row(), false);
                 std::vector<std::int32_t> out(entries.size(), -1);
@@ -353,7 +353,7 @@ TEST_CASE("final mix and head: a second run allocates nothing (R 32 and 512), no
         .mode = dense::Mode::Score, .tokens = ids.subspan(64, 32), .start_pos = 64, .logits = dense::Logits::All};
     const dense::Sampling greedy{.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0};
     const std::vector<dense::RowSample> entries{
-        {.row = 0, .sampling = greedy, .position = 64}, {.row = 31, .sampling = greedy, .position = 95}};
+        {.row = 0, .sampling = greedy, .index = 64}, {.row = 31, .sampling = greedy, .index = 95}};
     const dense::SampleReads reads = dense::plan_sample_reads(entries, 32, 31, false);
     REQUIRE(reads.rows_argmax);
     std::vector<std::int32_t> out(entries.size());

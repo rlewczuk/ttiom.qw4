@@ -191,7 +191,7 @@ std::vector<std::int32_t> parallel_ids(std::int64_t n, F f) {
     return ids;
 }
 
-// Counts by id of sample_logits at positions [0, draws), masked by `allowed` (empty: unconstrained).
+// Counts by id of sample_logits at indices [0, draws), masked by `allowed` (empty: unconstrained).
 std::vector<std::int64_t> draw_counts(
     std::span<const float> logits, const Sampling& s, std::int64_t draws, std::span<const std::uint64_t> allowed = {}) {
     const std::vector<std::int32_t> ids =
@@ -332,7 +332,7 @@ std::vector<float> penalized(std::span<const float> logits, const Penalties& p) 
 }  // namespace
 
 TEST_SUITE("head sampling") {
-    TEST_CASE("sample_key: splitmix64 of the seed and splitmix64 of the position") {
+    TEST_CASE("sample_key: splitmix64 of the seed and splitmix64 of the index") {
         // Values from a Python splitmix64 (head-plan-facts.md); splitmix64(0) = 0xE220A8397B1DCDAF is the published
         // first output for seed 0.
         CHECK(sample_key(0, 0) == 0xA706DD2F4D197E6FULL);
@@ -359,7 +359,7 @@ TEST_SUITE("head sampling") {
         CHECK(sample_logits(tie(kVocab, 70'000, 70'001), greedy, 5) == 70'000);
     }
 
-    TEST_CASE("sample_logits: the same logits, settings, seed and position repeat") {
+    TEST_CASE("sample_logits: the same logits, settings, seed and index repeat") {
         // Multi-bin logits, where the drawn id depends on u. A call on other logits between the two
         // leaves the sampler's scratch in another state.
         const std::vector<float>& logits = multi_bin_logits();
@@ -488,7 +488,7 @@ TEST_SUITE("head sampling") {
     }
 
     TEST_CASE("sample_logits mask: empty and all-ones masks give today's ids") {
-        // 3 settings × 1,000 (seed, position) pairs × 2 full-vocabulary draws, on threads. The empty mask is the
+        // 3 settings × 1,000 (seed, index) pairs × 2 full-vocabulary draws, on threads. The empty mask is the
         // parameter's default, so the unmasked call is it.
         const std::vector<float> logits = synthetic_logits(11);
         const std::vector<std::uint64_t> ones(kVocab / 64, ~std::uint64_t{0});
@@ -640,7 +640,7 @@ TEST_SUITE("head sampling") {
         std::vector<RowSample> list;
         list.reserve(32);
         for (int row = 0; row < 32; ++row) {
-            list.push_back(RowSample{.row = row, .sampling = cycle_settings(row), .position = 1'000 + row});
+            list.push_back(RowSample{.row = row, .sampling = cycle_settings(row), .index = 1'000 + row});
         }
         std::vector<std::int32_t> want;
         want.reserve(list.size());
@@ -648,7 +648,7 @@ TEST_SUITE("head sampling") {
             want.push_back(sample_logits(
                 std::span<const float>(logits).subspan(static_cast<std::size_t>(e.row) * kVocab, kVocab),
                 e.sampling,
-                e.position));
+                e.index));
         }
         CHECK(want[4] == 3);
         CHECK(want[8] == 70'000);
@@ -816,14 +816,14 @@ TEST_SUITE("head sampling") {
             list.push_back(RowSample{
                 .row = row,
                 .sampling = s,
-                .position = 1'000 + row,
+                .index = 1'000 + row,
                 .allowed = masked ? std::span<const std::uint64_t>(masks[static_cast<std::size_t>(row)])
                                   : std::span<const std::uint64_t>{}});
         }
         std::vector<std::int32_t> want;
         want.reserve(list.size());
         for (const RowSample& e : list) {
-            want.push_back(sample_logits(row_of(e.row), e.sampling, e.position, e.allowed));
+            want.push_back(sample_logits(row_of(e.row), e.sampling, e.index, e.allowed));
         }
         for (const int row : {2, 6, 10}) {  // constrained greedy: the masked argmax, not the row's argmax
             CAPTURE(row);
@@ -1005,7 +1005,7 @@ TEST_SUITE("head sampling") {
             list.push_back(RowSample{
                 .row = row,
                 .sampling = cycle_settings(row),
-                .position = 500 + row,
+                .index = 500 + row,
                 .penalties =
                     penal
                         ? Penalties{.presence = 0.5f, .frequency = 2.0f, .counts = counts[static_cast<std::size_t>(row)]}
@@ -1013,7 +1013,7 @@ TEST_SUITE("head sampling") {
         }
         std::vector<std::int32_t> want;
         for (const RowSample& e : list) {
-            want.push_back(sample_logits(row_of(e.row), e.sampling, e.position, e.allowed, e.penalties));
+            want.push_back(sample_logits(row_of(e.row), e.sampling, e.index, e.allowed, e.penalties));
         }
         for (const int row : {4, 8, 16}) {  // greedy, penalized: no longer the row's argmax
             CAPTURE(row);

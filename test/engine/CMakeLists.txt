@@ -8,6 +8,7 @@ add_executable(test_engine
         test_codec.cpp
         test_config.cpp
         test_device_backend.cpp
+        test_draft_path.cpp
         test_engine_process.cpp
         test_engine_protocol.cpp
         test_engine_grammar.cpp
@@ -42,6 +43,7 @@ target_include_directories(test_engine
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
         ${PROJECT_SOURCE_DIR}/test/dense
+        ${PROJECT_SOURCE_DIR}/test/grammar
 )
 
 target_link_libraries(test_engine
@@ -61,6 +63,7 @@ target_compile_definitions(test_engine
         TTIOM_VERSION="${PROJECT_VERSION}"
         TTIOM_BIN="$<TARGET_FILE:ttiom>"
         TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}
+        TTIOM_QWEN4_TOKENIZER_GGUF="${TTIOM_QWEN4_TOKENIZER_GGUF}"
 )
 add_dependencies(test_engine ttiom)
 
@@ -88,6 +91,8 @@ ttiom_add_test(NAME host_engine_render_check COMMAND test_engine --test-suite=re
 # 006-CACHE/BREAK-LOG/BREAK-DUMPS: CacheDump's names, marked texts, files, queue and bounded diff.
 ttiom_add_test(NAME host_engine_cache_dump COMMAND test_engine --test-suite=cache_dump LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
+# 014-QW4-MTP/SPEC-SAMPLING: the Verify Window's masks, penalty counts and acceptance rule (src/engine/draft_path.hpp).
+ttiom_add_test(NAME host_engine_draft_path COMMAND test_engine --test-suite=draft_path LABEL host)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
 # Alone under ctest -j: wall-clock bounds (exit within 2-3 s, cancel within 100-150 ms).
 set_tests_properties(host_engine_process host_engine_protocol host_engine_requests PROPERTIES RUN_SERIAL TRUE)
@@ -108,6 +113,15 @@ add_executable(test_device_gguf test_device_gguf.cpp)
 target_include_directories(test_device_gguf PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(test_device_gguf PRIVATE ttiom_test_main ttiom_dense_test_support libttiom)
 ttiom_add_test(NAME device_engine_gguf COMMAND test_device_gguf --test-suite=device_gguf LABEL device)
+
+# 014-QW4-MTP/SPEC-SAMPLING on Qwen4's Vocabulary (qwen4_tokenizer_fixture's GGUF): the draft path's masks against a
+# serial row_mask, and their cost on the pool. Alone under ctest -j: a wall-clock bound.
+if(UV_EXECUTABLE)
+  ttiom_add_test(NAME host_engine_draft_path_tokenizer COMMAND test_engine --test-suite=draft_path_tokenizer
+                 LABEL host NEEDS TTIOM_QWEN4_CHECKPOINT_DIR)
+  set_tests_properties(host_engine_draft_path_tokenizer PROPERTIES
+                       FIXTURES_REQUIRED qwen4_tokenizer_fixture RUN_SERIAL TRUE)
+endif()
 
 # BATCH/TESTS' reports (ttiom-eval batch-speed and batch-quality, python/src/ttiom/eval/batch.py; default check
 # python/tests/eval/test_batch.py): each engine a nested scripts/device-run job, which inherits TTIOM_LOCKS_HELD.

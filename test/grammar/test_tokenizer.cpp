@@ -13,6 +13,7 @@
 
 #include "check.hpp"
 #include "grammars.hpp"
+#include "qwen4_vocab.hpp"
 #include "ttiom/grammar/grammar.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/tokenizer.hpp"
@@ -23,57 +24,15 @@ using ttiom::grammar::Matcher;
 using ttiom::grammar::Token;
 using ttiom::grammar::Vocabulary;
 namespace tg = ttiom::test::grammar;
+using tg::qwen4_tool_grammar;
+using tg::real;
+using tg::Real;
 using Clock = std::chrono::steady_clock;
 
 namespace {
 
 double ms_since(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-}
-
-const std::string qwen4_tool_grammar =
-    "root  ::= .* <\"</think>\"> .* calls?\n"
-    "calls ::= ( <\"<tool_call>\"> \"\\n<function=\" [a-z_]+ \">\\n\" [^<]* \"</function>\\n\" <\"</tool_call>\"> )+\n";
-
-struct Real {
-    ttiom::Tokenizer tok;
-    std::vector<Token> tokens;
-    double build_ms = 0;
-    Vocabulary vocab;
-    std::int32_t think_end = -1;
-    std::int32_t tool_open = -1;
-    std::int32_t tool_close = -1;
-};
-
-Real load() {
-    const ttiom::gguf::Reader gguf(TTIOM_QWEN4_TOKENIZER_GGUF);
-    ttiom::Tokenizer tok(gguf);
-    std::vector<Token> tokens;
-    tokens.reserve(tok.vocab_size());
-    std::int32_t think_end = -1, tool_open = -1, tool_close = -1;
-    for (std::int32_t id = 0; id < static_cast<std::int32_t>(tok.vocab_size()); ++id) {
-        std::string bytes = tok.token_bytes(id);
-        const bool added = tok.is_added(id);
-        if (added) {
-            if (bytes == "</think>") {
-                think_end = id;
-            } else if (bytes == "<tool_call>") {
-                tool_open = id;
-            } else if (bytes == "</tool_call>") {
-                tool_close = id;
-            }
-        }
-        tokens.push_back({std::move(bytes), added});
-    }
-    const auto start = Clock::now();
-    Vocabulary vocab(tokens, {tok.eos()});
-    const double build_ms = ms_since(start);
-    return Real{std::move(tok), std::move(tokens), build_ms, std::move(vocab), think_end, tool_open, tool_close};
-}
-
-const Real& real() {
-    static const Real r = load();
-    return r;
 }
 
 bool accept_all(Matcher& m, const std::vector<std::int32_t>& ids) {

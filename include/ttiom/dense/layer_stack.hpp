@@ -150,7 +150,9 @@ struct Penalties {
 struct RowSample {  // one row of the last step to sample
     int row;        // 0 .. rows-1 of that step; after a prefill chunk (> 32 rows) only rows-1
     Sampling sampling;
-    int64_t position;  // the sampled token's position: the draw's key with sampling.seed
+    // The Request's generated-token index of the sampled token (0 first): the draw's key with sampling.seed
+    // (docs/adr/014-qw4-mtp.md decision 2), not its position.
+    int64_t index;
     // Vocab bits as engine::SampleRow::allowed (id i allowed iff bit i % 64 of word i / 64), empty = unconstrained;
     // valid during sample. A masked row reads its logits back and is sampled (or argmaxed) on the host.
     std::span<const uint64_t> allowed = {};
@@ -195,8 +197,9 @@ public:
     // step; std::invalid_argument, before any readback, for a mask of other than ⌈vocab / 64⌉ words, a row outside
     // [0, rows), a chunk's row other than rows-1, or invalid settings or penalties (dense::check_penalties).
     std::vector<int32_t> sample(std::span<const RowSample>);
-    // sample({{rows-1, s, position(the last row's Session), allowed, penalties}})[0]
-    int32_t sample(const Sampling&, std::span<const uint64_t> allowed = {}, const Penalties& penalties = {});
+    // sample({{rows-1, s, index, allowed, penalties}})[0]; index as RowSample::index.
+    int32_t sample(
+        const Sampling&, int64_t index, std::span<const uint64_t> allowed = {}, const Penalties& penalties = {});
     // Session `session`'s empty sequence: its compressor state and position (its KV rows are hidden by the counts).
     // std::invalid_argument for a session outside [0, sessions).
     void reset(int session);

@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/draft_path.hpp"
 #include "engine/prompt_check.hpp"
 #include "engine/request.hpp"
 #include "engine/scheduler.hpp"
@@ -186,18 +187,7 @@ public:
         // The end-token rule (§ Grammars): the engine owns the end tokens' bits, all set in an accepting state or
         // when nothing else is allowed (forced).
         const auto t0 = Clock::now();
-        matcher_->mask(bits_);
-        for (const std::int32_t end : r_.info.end_ids) {
-            const auto e = static_cast<std::size_t>(end);
-            bits_[e / 64] &= ~(std::uint64_t{1} << (e % 64));
-        }
-        const bool other = std::any_of(bits_.begin(), bits_.end(), [](std::uint64_t w) { return w != 0; });
-        if (!other || matcher_->accepting()) {
-            for (const std::int32_t end : r_.info.end_ids) {
-                const auto e = static_cast<std::size_t>(end);
-                bits_[e / 64] |= std::uint64_t{1} << (e % 64);
-            }
-        }
+        row_mask(*matcher_, r_.info.end_ids, bits_);
         r_.timings.mask_ms += ms_between(t0, Clock::now());
         return SampleWant{.sampling = want.sampling, .step = want.step, .allowed = bits_, .penalties = want.penalties};
     }
@@ -261,14 +251,8 @@ private:
         if (penalties_.presence == 0 && penalties_.frequency == 0) {
             return;
         }
-        const auto it = std::lower_bound(
-            counts_.begin(), counts_.end(), id, [](const TokenCount& c, std::int32_t v) { return c.id < v; });
-        if (it != counts_.end() && it->id == id) {
-            ++it->count;
-        } else {
-            counts_.insert(it, {.id = id, .count = 1});
-        }
-        penalties_.counts = counts_;
+        counts_.add(id);
+        penalties_.counts = counts_.counts();
     }
 
     // The matcher past the sampled id; a masked or unaccepted id is the backend's fault (the failure path).
@@ -314,8 +298,8 @@ private:
     bool due_ = false;                            // its points not yet asked for
     std::int64_t last_point_ = 0;                 // the position of the previous point, else targets_.start
     Sampling sampling_;
-    Penalties penalties_;             // its counts span counts_
-    std::vector<TokenCount> counts_;  // ascending by id
+    Penalties penalties_;  // its counts span counts_
+    TokenCounts counts_;
     std::unique_ptr<PieceDecoder> decoder_;
     std::optional<protocol::StopMatcher> stop_;  // built in start()
     std::int32_t previous_ = 0;

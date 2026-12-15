@@ -53,8 +53,8 @@ void allowed_ids(std::span<const std::uint64_t> allowed, std::size_t n, std::vec
 
 }  // namespace
 
-std::uint64_t sample_key(std::uint64_t seed, std::int64_t position) {
-    return splitmix64(seed ^ splitmix64(static_cast<std::uint64_t>(position)));
+std::uint64_t sample_key(std::uint64_t seed, std::int64_t index) {
+    return splitmix64(seed ^ splitmix64(static_cast<std::uint64_t>(index)));
 }
 
 void check_sampling(const Sampling& s) {
@@ -96,7 +96,7 @@ void check_penalties(const Penalties& p, std::size_t n) {
 std::int32_t sample_logits(
     std::span<const float> raw,
     const Sampling& s,
-    std::int64_t position,
+    std::int64_t index,
     std::span<const std::uint64_t> allowed,
     const Penalties& penalties) {
     check_sampling(s);
@@ -224,7 +224,7 @@ std::int32_t sample_logits(
         }
     }
 
-    const double u = static_cast<double>(splitmix64(sample_key(s.seed, position)) >> 11) * 0x1p-53;
+    const double u = static_cast<double>(splitmix64(sample_key(s.seed, index)) >> 11) * 0x1p-53;
     const double target = u * sum;
     double cum = 0;
     for (std::size_t j = 0; j < keep; ++j) {
@@ -289,7 +289,7 @@ void sample_rows(
             out[i] = sample_logits(
                 logits.subspan(static_cast<std::size_t>(e.row - logit_first) * vocab, vocab),
                 e.sampling,
-                e.position,
+                e.index,
                 e.allowed,
                 e.penalties);
         }

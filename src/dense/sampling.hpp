@@ -9,11 +9,12 @@
 #include "ttiom/dense/layer_stack.hpp"
 
 // Host sampling (HEAD spec § Sampling; DENSE spec § Sampling): ttnn::sampling takes top_k <= 32 and bf16 values only,
-// so every non-greedy draw happens here, in double over the full vocabulary, repeatable from (seed, position).
+// so every non-greedy draw happens here, in double over the full vocabulary, repeatable from (seed, index), index = the
+// Request's generated-token index of the sampled token (0 first; docs/adr/014-qw4-mtp.md decision 2).
 namespace ttiom::dense {
 
-// splitmix64(seed ^ splitmix64(position)), splitmix64(x) the first output of the standard generator seeded with x.
-std::uint64_t sample_key(std::uint64_t seed, std::int64_t position);
+// splitmix64(seed ^ splitmix64(index)), splitmix64(x) the first output of the standard generator seeded with x.
+std::uint64_t sample_key(std::uint64_t seed, std::int64_t index);
 
 // std::invalid_argument for temperature < 0, top_k < 0 or top_p outside (0, 1] (NaN included).
 void check_sampling(const Sampling&);
@@ -27,7 +28,7 @@ void check_penalties(const Penalties&, std::size_t n);
 
 // One id from `logits`: temperature 0 the argmax; otherwise l = logit / T, the top_k ids by (l desc, id asc), their
 // softmax (max subtracted, summed in id order), the shortest (p desc, id asc) prefix reaching top_p, and the first id
-// in that order whose cumulative p exceeds u · Σp, u = (splitmix64(sample_key(seed, position)) >> 11) · 2^-53.
+// in that order whose cumulative p exceeds u · Σp, u = (splitmix64(sample_key(seed, index)) >> 11) · 2^-53.
 // Ties go to the lower id. check_sampling's errors; std::runtime_error for a non-finite logit or no logits.
 // `allowed` (empty: every id) masks the draw: ⌈logits.size() / 64⌉ words, id i allowed iff bit i % 64 of word i / 64
 // is set; masked ids count as l = −∞ before temperature, top_k and top_p, bits past the logits are ignored, and the
@@ -38,7 +39,7 @@ void check_penalties(const Penalties&, std::size_t n);
 std::int32_t sample_logits(
     std::span<const float> logits,
     const Sampling&,
-    std::int64_t position,
+    std::int64_t index,
     std::span<const std::uint64_t> allowed = {},
     const Penalties& penalties = {});
 
@@ -67,7 +68,7 @@ struct SampleReads {
 SampleReads plan_sample_reads(std::span<const RowSample>, int rows, int h_row, bool chunk);
 
 // out[i] for entries[i]: an unconstrained greedy entry ids[row - id_first], any other sample_logits of logits row
-// row - logit_first (logits: rows of `vocab`, vocab = logits.size() / the read count) at its position, with its mask
+// row - logit_first (logits: rows of `vocab`, vocab = logits.size() / the read count) at its index, with its mask
 // and penalties.
 // Row after row, in list order.
 void sample_rows(

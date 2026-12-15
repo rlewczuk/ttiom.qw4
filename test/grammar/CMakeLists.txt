@@ -5,6 +5,7 @@
 add_executable(test_grammar
         check.hpp
         grammars.hpp
+        qwen4_vocab.hpp
         test_ambiguity.cpp
         test_compile.cpp
         test_language.cpp

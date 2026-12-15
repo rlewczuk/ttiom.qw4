@@ -223,6 +223,9 @@ private:
     ttnn::Tensor staging_x_;
 };
 
+// Every entry IdentityHead::sample was given, in order (their spans are not kept valid).
+std::vector<ttiom::dense::RowSample> head_entries;
+
 class IdentityHead : public ttiom::dense::HeadStage {
 public:
     explicit IdentityHead(int R) : zeros_(static_cast<std::size_t>(R == 32 ? R : 1) * kVocab, 0.0f) {}
@@ -247,9 +250,10 @@ public:
     }
 
     void sample(
-        std::span<const ttiom::dense::RowSample> /*entries*/,
+        std::span<const ttiom::dense::RowSample> entries,
         const ttiom::dense::SampleReads& /*reads*/,
         std::span<std::int32_t> out) override {
+        head_entries.insert(head_entries.end(), entries.begin(), entries.end());
         std::fill(out.begin(), out.end(), 0);
     }
 
@@ -909,10 +913,34 @@ TEST_CASE("Padding rows of embed_rows read back zero; logits() as Step::logits a
     logits = s.stack->logits();
     CHECK(logits.size() == std::size_t{kVocab});
     CHECK(std::all_of(logits.begin(), logits.end(), [](float v) { return v == 0.0f; }));
-    CHECK(s.stack->sample(ttiom::dense::Sampling{}) == 0);
+    CHECK(s.stack->sample(ttiom::dense::Sampling{}, 0) == 0);
 
     run_step(s, Mode::Decode, 1, s.stack->position(), Logits::None, 202);
     CHECK(s.stack->logits().empty());
+}
+
+// docs/adr/014-qw4-mtp.md decision 2: the draw's key is the Request's generated-token index the caller gives, never the
+// Session's position.
+TEST_CASE("sample keys each entry on the index it is given, not the Session's position") {
+    Shared& s = shared();
+    run_step(s, Mode::Prefill, 20, 0, Logits::Last, 210);
+    run_step(s, Mode::Decode, 1, s.stack->position(), Logits::Last, 211);
+    REQUIRE(s.stack->position() == 21);
+    head_entries.clear();
+    CHECK(s.stack->sample(ttiom::dense::Sampling{.seed = 5}, 7) == 0);
+    REQUIRE(head_entries.size() == 1);
+    CHECK(head_entries[0].index == 7);
+    CHECK(head_entries[0].row == 0);
+    CHECK(head_entries[0].sampling.seed == 5);
+
+    head_entries.clear();
+    const std::vector<ttiom::dense::RowSample> list{
+        {.row = 0, .sampling = {.temperature = 0.0f}, .index = 0},
+        {.row = 0, .sampling = {.temperature = 0.0f}, .index = 3'000}};
+    CHECK(s.stack->sample(list) == std::vector<std::int32_t>{0, 0});
+    REQUIRE(head_entries.size() == 2);
+    CHECK(head_entries[0].index == 0);
+    CHECK(head_entries[1].index == 3'000);
 }
 
 TEST_CASE("A rejected step makes no hook call; start_pos 0 resets SessionState and position()") {

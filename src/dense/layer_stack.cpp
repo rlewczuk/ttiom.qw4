@@ -840,19 +840,13 @@ std::vector<int32_t> LayerStack::sample(std::span<const RowSample> entries) {
 }
 
 int32_t LayerStack::sample(
-    const Sampling& sampling, std::span<const std::uint64_t> allowed, const Penalties& penalties) {
+    const Sampling& sampling, int64_t index, std::span<const std::uint64_t> allowed, const Penalties& penalties) {
     if (runtime_->last_shape == nullptr) {
         throw std::logic_error("LayerStack::sample: no step has run");
     }
-    const Step& last = runtime_->last_step;
-    const auto rows = static_cast<int>(last.tokens.size());
-    const auto session = static_cast<std::size_t>(last.sessions.empty() ? 0 : last.sessions.back());
+    const auto rows = static_cast<int>(runtime_->last_step.tokens.size());
     const RowSample entry{
-        .row = rows - 1,
-        .sampling = sampling,
-        .position = runtime_->positions[session],
-        .allowed = allowed,
-        .penalties = penalties};
+        .row = rows - 1, .sampling = sampling, .index = index, .allowed = allowed, .penalties = penalties};
     return sample(std::span(&entry, 1))[0];
 }
 

@@ -13,6 +13,7 @@
 
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/device.hpp"
+#include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/config.hpp"
@@ -74,6 +75,12 @@ DeviceParams device_params(const Config&);
 // Whether a Prefill Sweep may run: not in Reproducible Mode at more than one running session (the KV sets beyond
 // sessions do not count). Pure.
 bool sweeps_run(const DeviceParams&);
+
+// DeviceBackend::sample's entry for `r` at step row `row`, at every sessions count: the draw's index is r.step, the
+// Request's generated-token index (docs/adr/014-qw4-mtp.md decision 2), never the Session's position; the settings
+// and mask pass unchanged; the penalty counts are copied into `store` (cleared first), which the entry's counts view.
+// Pure.
+dense::RowSample dense_row_sample(const SampleRow& r, int row, std::vector<dense::TokenCount>& store);
 
 // prefill.stream_slots (docs/architecture.md § 10.7): the explicit value, or "auto" (nullopt) = reader lanes (of the
 // Host Form's pack) + Cold Expert workers (host.cpus), at least 2. Pure.

@@ -19,6 +19,8 @@ target_sources(libttiom
         codec.cpp
         config.cpp
         device_backend.cpp
+        draft_path.cpp
+        draft_path.hpp
         engine.cpp
         fake_backend.cpp
         hardware_defaults.cpp

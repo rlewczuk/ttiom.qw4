@@ -310,6 +310,41 @@ TEST_SUITE("device") {
              "prompt_cache.device.sessions=1"}));
     }
 
+    // docs/adr/014-qw4-mtp.md decision 2: the draw is keyed on the Request's generated-token index, never the
+    // Session's position, so a token gets the same draw with speculation on and off.
+    TEST_CASE("dense_row_sample: the draw's index is SampleRow::step") {
+        const std::vector<std::uint64_t> bits{0b1011, 0};
+        const std::vector<ttiom::engine::TokenCount> counts{{.id = 2, .count = 3}, {.id = 7, .count = 1}};
+        const ttiom::engine::SampleRow r{
+            .session = 3,
+            .sampling = {.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1234},
+            .step = 17,
+            .allowed = bits,
+            .penalties = {.presence = 1.5f, .frequency = -0.5f, .counts = counts}};
+        std::vector<ttiom::dense::TokenCount> store{{.id = 99, .count = 9}};  // cleared, then refilled
+        const ttiom::dense::RowSample e = ttiom::engine::dense_row_sample(r, 5, store);
+        CHECK(e.row == 5);
+        CHECK(e.index == 17);
+        CHECK(e.sampling.temperature == 0.7f);
+        CHECK(e.sampling.top_p == 0.9f);
+        CHECK(e.sampling.top_k == 40);
+        CHECK(e.sampling.seed == 1234);
+        CHECK(e.allowed.data() == bits.data());
+        CHECK(e.allowed.size() == 2);
+        CHECK(e.penalties.presence == 1.5f);
+        CHECK(e.penalties.frequency == -0.5f);
+        REQUIRE(e.penalties.counts.size() == 2);
+        CHECK(e.penalties.counts.data() == store.data());
+        CHECK(e.penalties.counts[0].id == 2);
+        CHECK(e.penalties.counts[0].count == 3);
+        CHECK(e.penalties.counts[1].id == 7);
+        CHECK(e.penalties.counts[1].count == 1);
+
+        const ttiom::engine::SampleRow first{.session = 0, .sampling = {}, .step = 0};
+        CHECK(ttiom::engine::dense_row_sample(first, 31, store).index == 0);
+        CHECK(store.empty());
+    }
+
     // docs/architecture.md § 8.1.1: under "auto", a smallest layer below 2 slots fails startup.
     TEST_CASE("slot_floor_failure: the floor of 2 slots in every layer, under the \"auto\" budget only") {
         const std::optional<std::uint64_t> automatic;
