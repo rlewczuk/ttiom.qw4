@@ -7,14 +7,19 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <iostream>
 #include <iterator>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "placement_test.hpp"
+#include "ttiom/placement/strata_policy.hpp"
+#include "ttiom/placement/tiered_policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
 namespace fs = std::filesystem;
@@ -425,5 +430,89 @@ TEST_SUITE("usage_profile") {
         }
         REQUIRE(u.save());
         CHECK(u64_at(read_file(dir / "l"), 32) == 32);  // learned tokens: layer 0's rows, not 40 x 32
+    }
+
+    TEST_CASE("with the Drafter: layer 40 picks count in row 40 only, and save writes 41 rows") {
+        const fs::path dir = case_dir("drafter");
+        write_file(dir / "s", shipped_file().bytes());
+        UsageProfile with = UsageProfile::load(
+            {.shipped = dir / "s", .learned = dir / "with", .layers = 40, .experts = 384, .drafter_layers = 1});
+        UsageProfile without =
+            UsageProfile::load({.shipped = dir / "s", .learned = dir / "without", .layers = 40, .experts = 384});
+        CHECK(with.layers() == 40);
+        REQUIRE(with.counts(40).size() == 384);
+        CHECK(std::all_of(with.counts(40).begin(), with.counts(40).end(), [](std::uint64_t c) { return c == 0; }));
+        CHECK_THROWS_AS((void)with.counts(41), std::invalid_argument);
+        CHECK_THROWS_AS((void)without.counts(40), std::invalid_argument);
+
+        const Step step;
+        for (std::uint16_t layer : {0, 7, 39}) {
+            with.count(step.view(layer));
+            without.count(step.view(layer));
+        }
+        with.count(step.view(40));
+        with.count(step.view(40));
+        CHECK_THROWS_AS(with.count(step.view(41)), std::invalid_argument);
+        CHECK_THROWS_AS(without.count(step.view(40)), std::invalid_argument);
+        for (std::uint16_t e = 0; e < 384; ++e) {
+            CHECK(with.counts(40)[e] == (e < 6 ? 2U : 0U));
+        }
+        for (std::uint16_t l = 0; l < 40; ++l) {
+            CHECK(std::equal(with.counts(l).begin(), with.counts(l).end(), without.counts(l).begin()));
+        }
+
+        REQUIRE(with.save());
+        REQUIRE(without.save());
+        const std::vector<std::uint8_t> b41 = read_file(dir / "with");
+        const std::vector<std::uint8_t> b40 = read_file(dir / "without");
+        CHECK(b41.size() == 128 + std::size_t{8} * 41 * 384);
+        CHECK(b40.size() == 128 + std::size_t{8} * 40 * 384);
+        CHECK(u64_at(b41, 16) % (1ULL << 32) == 41);  // the layers field (u32 at 16)
+        // Rows 0..39 equal the save without the Drafter, byte for byte; row 40 holds the Drafter's picks.
+        CHECK(std::equal(b40.begin() + 128, b40.end(), b41.begin() + 128));
+        CHECK(u64_at(b41, 128 + (std::size_t{40} * 384 + 5) * 8) == 2);
+        CHECK(u64_at(b41, 128 + (std::size_t{40} * 384 + 6) * 8) == 0);
+
+        // Reloaded with the Drafter, row 40 comes back.
+        const UsageProfile again = UsageProfile::load(
+            {.shipped = dir / "s", .learned = dir / "with", .layers = 40, .experts = 384, .drafter_layers = 1});
+        CHECK(again.counts(40)[5] == 2);
+    }
+
+    TEST_CASE("with the Drafter: a 40-row learned or shipped file loads with row 40 zero and no warning") {
+        const fs::path dir = case_dir("drafter-40-rows");
+        const Files f = write_both(dir);
+        std::ostringstream err;
+        std::streambuf* old = std::cerr.rdbuf(err.rdbuf());
+        const UsageProfile u = UsageProfile::load(
+            {.shipped = f.shipped, .learned = f.learned, .layers = 40, .experts = 384, .drafter_layers = 1});
+        std::cerr.rdbuf(old);
+        CHECK(err.str().empty());
+        CHECK(u.layers() == 40);
+        CHECK(std::all_of(u.counts(40).begin(), u.counts(40).end(), [](std::uint64_t c) { return c == 0; }));
+        CHECK(u.counts(39)[3] == 1000U * 39 + 3 + (3 % 7) + 39);
+    }
+
+    TEST_CASE("with the Drafter: the uniform profile has 41 rows of 1") {
+        const fs::path dir = case_dir("drafter-uniform");
+        const UsageProfile u =
+            UsageProfile::load({.learned = dir / "l", .layers = 40, .experts = 384, .k = 6, .drafter_layers = 1});
+        CHECK(u.layers() == 40);
+        CHECK(std::all_of(u.counts(40).begin(), u.counts(40).end(), [](std::uint64_t c) { return c == 1; }));
+    }
+
+    TEST_CASE("with the Drafter: StrataPolicy and TieredPolicy read the Backbone's 40 layers") {
+        const fs::path dir = case_dir("drafter-policies");
+        write_file(dir / "s", shipped_file().bytes());
+        const UsageProfile u = UsageProfile::load(
+            {.shipped = dir / "s", .learned = dir / "l", .layers = 40, .experts = 384, .drafter_layers = 1});
+        const Budgets budgets = one_card(1ULL << 34, std::vector<std::uint64_t>(40, 1'671'168));
+        StrataPolicy strata;
+        const Placement ps = strata.initial(budgets, u);
+        CHECK(strata.heat().size() == std::size_t{40} * 384);
+        REQUIRE(ps.cards.size() == 1);
+        TieredPolicy tiered;
+        (void)tiered.initial(budgets, u);
+        CHECK(tiered.heat().size() == std::size_t{40} * 384);
     }
 }

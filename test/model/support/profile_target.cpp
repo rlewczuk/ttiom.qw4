@@ -86,7 +86,7 @@ ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMo
         const ttiom::moe::MoeShape shape = q::Recipe(model, ttiom::dense::Config{}, q::Precision{}).moe_shape();
         moe::MoeStepOptions mo;
         mo.placement.profile.shipped =
-            moe::write_uniform_profile(o.out / "qwen4-uniform.profile", shape.layers, shape.experts, shape.k);
+            moe::write_uniform_profile(o.out / "qwen4-uniform.profile", shape.backbone_layers, shape.experts, shape.k);
         mo.moe.breakdown = o.breakdown;
         kit_ = moe::kit_or_skip(model, shape, mo);
         experts_ = shape.experts;

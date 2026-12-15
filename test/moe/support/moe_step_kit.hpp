@@ -111,7 +111,7 @@ std::unique_ptr<MoeStepKit> kit_or_skip(
     const GgufSet& model, const ttiom::moe::MoeShape& shape, const MoeStepOptions& o);
 
 // For MoeOptions::forced: layer l's slots hold hot[l] in load order (load i → slot i), no spare, Promotion ids from 1.
-// std::invalid_argument unless hot has shape.layers entries, each of distinct experts in 0..shape.experts-1.
+// std::invalid_argument unless hot has shape.backbone_layers entries, each of distinct experts in 0..shape.experts-1.
 placement::CardPlacement forced_placement(const ttiom::moe::MoeShape& shape, const std::vector<std::vector<int>>& hot);
 
 // A uniform Usage Profile (every count 1) of layers × experts at k written to `path` (source "uniform", model

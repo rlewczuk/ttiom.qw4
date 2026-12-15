@@ -81,7 +81,8 @@ Config with_sets(std::initializer_list<const char*> sets) {
 constexpr std::size_t kMiB = std::size_t{1} << 20;
 
 // The mini Qwen's MoeShape: 2 layers of 4 experts, k 2, dim and inter 64.
-constexpr ttiom::moe::MoeShape kMiniQwen{2, 4, 2, 64, 64, 0.0F};
+constexpr ttiom::moe::MoeShape kMiniQwen{
+    .backbone_layers = 2, .experts = 4, .k = 2, .dim = 64, .inter = 64, .swiglu_limit = 0.0F};
 
 // One unpinned worker on the process's first CPU: the Backend only keeps the pool.
 ttiom::host::ThreadPool& fixture_pool() {
@@ -98,9 +99,92 @@ ttiom::host::ThreadPool& fixture_pool() {
     return p;
 }
 
+// Notices that keep the warnings; the rest is dropped.
+struct WarningNotices final : ttiom::engine::Notices {
+    std::vector<std::pair<std::string, std::string>> warnings;
+    void warning(std::string_view code, std::string_view message) override { warnings.emplace_back(code, message); }
+    void cache_loaded(double, std::uint32_t, std::uint32_t) override {}
+    void host_cache_loaded(const ttiom::HostCacheLoadReport&) override {}
+    void diag(const nlohmann::json&) override {}
+    void memory_ledger(const nlohmann::json&) override {}
+};
+
+// make_device_backend's DeviceError message over the model and drafter keys (the mini GGUFs fail before the device).
+std::string open_error(const std::string& model, const std::string& drafter, WarningNotices& notices) {
+    static const std::vector<ttiom::engine::HardwareRow> no_rows;
+    ConfigOptions o;
+    o.topology = smt16();
+    o.model_env = model;
+    o.hardware_rows = &no_rows;
+    Config c(o);
+    c.apply_set("drafter=" + nlohmann::json(drafter).dump());
+    c.finish();
+    try {
+        (void)ttiom::engine::make_device_backend(c, notices);
+    } catch (const ttiom::engine::DeviceError& e) {
+        return e.what();
+    }
+    FAIL("no DeviceError");
+    return {};
+}
+
 }  // namespace
 
 TEST_SUITE("device") {
+    TEST_CASE("check_drafter_keys: equal keys pass; a differing key or Drafter layer names both values") {
+        using ttiom::test::engine::MiniGgufSpec;
+        using ttiom::test::engine::write_mini_gguf;
+        const ttiom::test::TempDir tmp;
+        const GgufSet model(
+            write_mini_gguf(tmp.path("model.gguf"), {.head_count = 16, .recurrent_layers = {true, false}}));
+        const auto drafter = [&](const char* name, MiniGgufSpec spec) {
+            spec.drafter = true;
+            return GgufSet(write_mini_gguf(tmp.path(name), spec), GgufSet::Contents::drafter);
+        };
+        const auto error = [&](const GgufSet& d) -> std::string {
+            try {
+                ttiom::engine::check_drafter_keys(model, d);
+            } catch (const std::runtime_error& e) {
+                return e.what();
+            }
+            return "";
+        };
+        // The per-layer array is compared over the Backbone's 2 layers; the Drafter's own element may differ.
+        CHECK(error(drafter("same.gguf", {.head_count = 16, .recurrent_layers = {true, false, true}})).empty());
+        // Keys the Drafter file lacks are not compared (the MTP-only layout has fewer).
+        CHECK(error(drafter("fewer.gguf", {})).empty());
+        CHECK(error(drafter("heads.gguf", {.head_count = 8})) == "qwen4exp.attention.head_count: 8, model has 16");
+        CHECK(
+            error(drafter("recurrent.gguf", {.recurrent_layers = {false, false, false}})) ==
+            "qwen4exp.attention.recurrent_layers: [false, false], model has [true, false]");
+        CHECK(error(drafter("wide.gguf", {.hidden = 128})) == "qwen4exp.embedding_length: 128, model has 64");
+        CHECK(
+            error(drafter("inter.gguf", {.intermediate = 128})) ==
+            "qwen4exp.expert_feed_forward_length: 128, model has 64");
+        CHECK(error(drafter("deep.gguf", {.layers = 3})) == "Drafter layer: 3, model has 2 Backbone layers");
+    }
+
+    TEST_CASE("DeviceBackend: step drafter fails before the device opens; without a Drafter one no_drafter warning") {
+        using ttiom::test::engine::write_mini_gguf;
+        const ttiom::test::TempDir tmp;
+        const std::string model = write_mini_gguf(tmp.path("model.gguf")).string();
+        {
+            WarningNotices notices;
+            const std::string wide = write_mini_gguf(tmp.path("wide.gguf"), {.hidden = 128, .drafter = true}).string();
+            CHECK(open_error(model, wide, notices) == "drafter: qwen4exp.embedding_length: 128, model has 64");
+            CHECK(notices.warnings.empty());
+        }
+        {
+            // No --drafter and no Drafter layer in --model: the warning, then the next step (recipe) refuses the mini.
+            WarningNotices notices;
+            const std::string e = open_error(model, "", notices);
+            CHECK(e.rfind("recipe: ", 0) == 0);
+            REQUIRE(notices.warnings.size() == 1);
+            CHECK(notices.warnings[0].first == "no_drafter");
+            CHECK(notices.warnings[0].second == "no Drafter: no blk.40.* in --model and no --drafter; speculation off");
+        }
+    }
+
     TEST_CASE("device_params: CONFIG's defaults") {
         const Config c = with_sets({"model=/nonexistent/qwen4.gguf"});
         const DeviceParams p = device_params(c);

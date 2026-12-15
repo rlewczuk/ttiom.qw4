@@ -30,8 +30,9 @@ public:
 
     const moe::MoeShape& moe_shape() const { return moe_shape_; }
     std::vector<int> engram_layers() const { return args_.engram_layers; }
-    // The dense weights (the Engram projections only for a non-empty Context::engram_layers) into
-    // MemoryReport::weights, then the Session state's parts into MemoryReport::kv.
+    // The dense weights (the Engram projections only for a non-empty Context::engram_layers), then the Drafter's
+    // (MemoryReport::drafter_weights), into MemoryReport::weights, then the Session state's parts into
+    // MemoryReport::kv.
     void load(const dense::Context&, dense::MemoryReport&);
     std::unique_ptr<Program> program(dense::ShapeEnv&);
 
@@ -39,7 +40,10 @@ public:
     const Precision& precision() const { return precision_; }
     const RecipeOptions& options() const { return options_; }
     const dense::Weights& weights() const;  // std::logic_error before load
-    SessionState& session_state();          // std::logic_error before load
+    // The Drafter's dense weights (RecipeOptions::drafter): at(D, name) as a Backbone QSA layer's and the mtp.* tops
+    // (qwen4_drafter_plan); nullptr without a Drafter or before load.
+    const dense::Weights* drafter_weights() const { return drafter_weights_.get(); }
+    SessionState& session_state();  // std::logic_error before load
 
 private:
     Qwen4Args args_;
@@ -51,6 +55,7 @@ private:
     Precision precision_;
     RecipeOptions options_;
     std::unique_ptr<const dense::Weights> weights_;
+    std::unique_ptr<const dense::Weights> drafter_weights_;
     std::unique_ptr<SessionState> state_;
 };
 

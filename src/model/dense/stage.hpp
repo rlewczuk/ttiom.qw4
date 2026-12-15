@@ -43,6 +43,9 @@ struct RecipeOptions {
     bool allocate_state = true;                // false: skip GDN/Engram/QSA state allocation (tests)
     std::function<void(SessionState&)> configure_state{};
     std::function<void(StageEnv&, Slots&)> make_slots{};
+    // The Drafter's source set (--model's own or the --drafter file), whose drafter_layer() is the Backbone's layer
+    // count; null: no Drafter. Its dense weights load after the Backbone's (Recipe::drafter_weights).
+    const GgufSet* drafter = nullptr;
 };
 
 // run only enqueues (no host I/O, no allocation); tables, in the host phase, fills the stage's own step tables for

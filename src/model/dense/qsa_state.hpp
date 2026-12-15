@@ -28,18 +28,23 @@ struct QsaShape {                 // what sizes a QsaState besides its sets
     std::int64_t context_length;  // dense::Config::context_length (C)
     KvFormat format;              // kv_format(config)
     int tail_slots = 4;           // raw-key ring slots T per set and QSA layer (>= 4; qsa_tail_slots)
+    bool drafter = false;         // the Drafter's QSA layer as index kDrafterQsa
 };
+
+// The Drafter's QSA index: its K, V, pooled keys and tail, as a Backbone QSA layer's. KvIo and the Prompt Cache keep
+// indices 0..kQsaLayers-1 only.
+inline constexpr int kDrafterQsa = 10;
 
 class QsaState final : public StatePart {
 public:
-    // Allocates the 40 tensors (DRAM interleaved), no upload, no fill. std::invalid_argument, before any allocation,
-    // for sets < 1, C < 1, a dtype other than BFLOAT8_B/BFLOAT16, or args other than 10 QSA layers, 2 KV heads of
-    // 256, indexer head dim 128, ratio 4.
+    // Allocates the 40 tensors (44 with the Drafter; DRAM interleaved), no upload, no fill. std::invalid_argument,
+    // before any allocation, for sets < 1, C < 1, a dtype other than BFLOAT8_B/BFLOAT16, or args other than 10 QSA
+    // layers, 2 KV heads of 256, indexer head dim 128, ratio 4.
     QsaState(const Qwen4Args&, ttnn::MeshDevice&, const QsaShape&, int sets);
 
-    // By QSA index i in [0, 10) (qsa_index), std::invalid_argument outside. S = ⌈C/128⌉·128, N = sets().
-    // The ops write the state in place through these (ops::write_tile_rows, ops::write_rows take const&).
-    // [N, 2, S, 256] TILE, the format's dtype; set u, head g, position p at row p of [u, g]
+    // By QSA index i in [0, 10) (qsa_index), or kDrafterQsa with the Drafter; std::invalid_argument outside. S =
+    // ⌈C/128⌉·128, N = sets(). The ops write the state in place through these (ops::write_tile_rows, ops::write_rows
+    // take const&). [N, 2, S, 256] TILE, the format's dtype; set u, head g, position p at row p of [u, g]
     const ttnn::Tensor& k(int i) const;
     const ttnn::Tensor& v(int i) const;  // [N, 2, S, 256] TILE, as k
     // [1, 1, N·S/4 + 32, 128] TILE, the format's dtype; set u's block b at row u·S/4 + b; 32 pad rows past the last set
@@ -54,8 +59,8 @@ public:
 
     void reset(int set) override;  // std::invalid_argument outside [0, sets); clears nothing
     std::size_t bytes_per_session() const override { return bytes_for(shape_); }
-    // Host: layers · (4·S·256·b + S/4·128·b + T·512), b = 17/16 (bfp8_b) or 2. No N: the 32 pad rows of each pooled
-    // tensor are shared, not per set.
+    // Host: L · (4·S·256·b + S/4·128·b + T·512), b = 17/16 (bfp8_b) or 2, L = 10 (11 with the Drafter). No N: the 32
+    // pad rows of each pooled tensor are shared, not per set.
     static std::size_t bytes_for(const QsaShape&);
 
 private:

@@ -25,6 +25,7 @@
 #include "support/engine_run.hpp"
 #include "support/model_run.hpp"
 #include "support/passage.hpp"
+#include "test_paths.hpp"
 #include "ttiom/engine/backend.hpp"
 
 using nlohmann::json;
@@ -439,4 +440,128 @@ TEST_CASE("all_hot_256k") {
         " s");
 
     eng::check_unchanged_since(model.parent_path(), t0);
+}
+
+namespace {
+
+// The finals' waits of the drafter case, below qwen4_engine_drafter's ctest TIMEOUT.
+constexpr auto kDrafterDeadline = std::chrono::seconds(240);
+constexpr int kDrafterTokens = 64;
+// 256 bfp8_b slots of the Drafter's gate, up and down (each 1,024 pages of 1,088 B: 512 x 2,048 / 1,024).
+constexpr std::uint64_t kDrafterExpertBytes = 256ULL * 3 * 1024 * 1088;
+
+std::size_t warnings(const q::Lines& err, const char* code) {
+    return static_cast<std::size_t>(std::count_if(err.begin(), err.end(), [&](const json& j) {
+        return j.value("type", "") == "warning" && j.value("code", "") == code;
+    }));
+}
+
+std::vector<json> drafter_diags(const q::Lines& err) {
+    std::vector<json> d;
+    for (const json& j : err) {
+        if (j.value("type", "") == "diag" && j.contains("drafter")) {
+            d.push_back(j.at("drafter"));
+        }
+    }
+    return d;
+}
+
+}  // namespace
+
+// MTP-LOAD: --drafter loads Unsloth's MTP-only Drafter beside --model's Backbone without changing it: one no_drafter
+// warning without it and one drafter diag with it; in Reproducible Mode at the same cache.budget_mib, the 64 greedy
+// ids of passage.txt and the score logits of its ids [496, 512) after a 496-token prefill are bitwise equal with
+// and without; with it at "auto" and the default context_length all 10,240 Backbone experts are still Hot.
+TEST_CASE("drafter") {
+    std::cout << std::unitbuf;
+    const std::filesystem::path mtp =
+        ttiom::test::require_path("TTIOM_QWEN4_UNSLOTH_DIR") / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf";
+    const std::string drafter_set = "drafter=" + json(mtp.string()).dump();
+    std::vector<std::string> base = q::kReproSets;
+    base.emplace_back("cache.budget_mib=4096");
+    std::vector<std::string> with = base;
+    with.push_back(drafter_set);
+    // Every config before the pin: it narrows the process's CPU mask, from which a config's CPU defaults come.
+    const ttiom::engine::Config without_config = q::qwen4_engine_config(base);
+    const ttiom::engine::Config with_config = q::qwen4_engine_config(with);
+    const ttiom::engine::Config auto_config =
+        q::qwen4_engine_config({"reproducible=true", "memory.cap_mib=32768", "moe.host_fill=false", drafter_set});
+    q::pin_step_thread(without_config);
+    const auto deadline = std::chrono::steady_clock::now() + kDrafterDeadline;
+
+    struct Run {
+        q::EngineRun run;
+        bool has_drafter = false;
+        std::vector<float> logits;
+    };
+    const auto run = [&](const ttiom::engine::Config& config, const char* name) {
+        Run r;
+        r.run = q::run_engine(
+            config,
+            name,
+            [&](q::Driver& d) {
+                d.send(
+                    {{"type", "generate"},
+                     {"id", "g"},
+                     {"text", eng::passage_text(TTIOM_SOURCE_DIR)},
+                     {"max_tokens", kDrafterTokens},
+                     {"temperature", 0},
+                     {"ignore_eos", true}});
+                const auto left =
+                    std::chrono::duration_cast<std::chrono::seconds>(deadline - std::chrono::steady_clock::now());
+                CHECK_MESSAGE(d.wait_final("g", std::max(left, std::chrono::seconds(1))), name << ": no final");
+            },
+            [&](ttiom::engine::Backend& b) {
+                r.has_drafter = b.has_drafter();
+                const q::Ids body = b.codec().encode_plain(eng::passage_text(TTIOM_SOURCE_DIR));
+                REQUIRE(body.size() >= 512);
+                b.reset(0);
+                b.prefill(0, std::span(body).first(496));
+                r.logits = q::score_logits(b, 0, std::span(body).subspan(496, 16));
+            });
+        return r;
+    };
+
+    const Run without = run(without_config, "without --drafter");
+    REQUIRE(without.run.code == 0);
+    CHECK_FALSE(without.has_drafter);
+    CHECK(warnings(without.run.err, "no_drafter") == 1);
+    CHECK(drafter_diags(without.run.err).empty());
+
+    const Run drafter = run(with_config, "with --drafter");
+    REQUIRE(drafter.run.code == 0);
+    CHECK(drafter.has_drafter);
+    CHECK(warnings(drafter.run.err, "no_drafter") == 0);
+    const std::vector<json> d = drafter_diags(drafter.run.err);
+    REQUIRE(d.size() == 1);
+    MESSAGE("drafter diag: ", d[0].dump());
+    CHECK(d[0].at("source") == mtp.string());
+    CHECK(d[0].at("layer") == 40);
+    CHECK(d[0].at("form") == "bfp8_b");
+    CHECK(d[0].at("expert_bytes") == kDrafterExpertBytes);
+    CHECK(d[0].at("dense_bytes").get<std::uint64_t>() > 0);
+
+    const q::Ids a = q::token_ids(without.run.out, "g");
+    const q::Ids b = q::token_ids(drafter.run.out, "g");
+    CHECK(a.size() == static_cast<std::size_t>(kDrafterTokens));
+    CHECK(a == b);
+    REQUIRE(without.logits.size() == 16 * static_cast<std::size_t>(248320));
+    REQUIRE(drafter.logits.size() == without.logits.size());
+    CHECK(std::memcmp(without.logits.data(), drafter.logits.data(), without.logits.size() * sizeof(float)) == 0);
+
+    // "auto" at the default context_length: the Drafter's slots leave the 10,240 Backbone experts Hot.
+    const q::EngineRun all_hot = q::run_engine(auto_config, "with --drafter, auto", [](q::Driver&) {});
+    REQUIRE(all_hot.code == 0);
+    std::vector<json> loaded;
+    for (const json& j : all_hot.err) {
+        if (j.value("type", "") == "cache_loaded") {
+            loaded.push_back(j);
+        }
+    }
+    REQUIRE(loaded.size() == 1);
+    MESSAGE("cache_loaded: ", loaded[0].dump());
+    CHECK(loaded[0].at("experts") == 10240);
+    CHECK(loaded[0].at("failed") == 0);
+    std::cout << "drafter: opens " << without.run.open_s << " / " << drafter.run.open_s << " / " << all_hot.open_s
+              << " s, runs " << without.run.run_s << " / " << drafter.run.run_s << " / " << all_hot.run_s << " s\n";
 }

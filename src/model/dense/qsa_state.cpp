@@ -62,7 +62,7 @@ QsaState::QsaState(const Qwen4Args& args, ttnn::MeshDevice& device, const QsaSha
     const auto slots = static_cast<std::uint32_t>(shape.tail_slots);
     const TensorSpec tail =
         spec(ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, slots * n, kIndexDim}));
-    for (int i = 0; i < kQsaLayers; ++i) {
+    for (int i = 0; i < kQsaLayers + (shape.drafter ? 1 : 0); ++i) {
         k_.push_back(ttnn::create_device_tensor(kv, &device));
         v_.push_back(ttnn::create_device_tensor(kv, &device));
         pooled_.push_back(ttnn::create_device_tensor(pooled, &device));
@@ -104,7 +104,7 @@ std::size_t QsaState::bytes_for(const QsaShape& shape) {
     const std::size_t values = (std::size_t{2} * kHeads * S * kDim) + (S / kRatio * kIndexDim);
     const std::size_t bytes = shape.format.dtype == ttnn::DataType::BFLOAT8_B ? values / 16 * 17 : values * 2;
     const std::size_t tail_bytes = static_cast<std::size_t>(shape.tail_slots) * kTailRowBytes;
-    return static_cast<std::size_t>(kQsaLayers) * (bytes + tail_bytes);
+    return static_cast<std::size_t>(kQsaLayers + (shape.drafter ? 1 : 0)) * (bytes + tail_bytes);
 }
 
 std::unique_ptr<QsaState> make_qsa_state(

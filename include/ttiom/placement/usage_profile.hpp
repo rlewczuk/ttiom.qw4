@@ -23,6 +23,9 @@ struct ProfileOptions {
     // refuses a file with fewer rows or other experts (docs/formats.md § Usage Profile).
     std::uint16_t layers = 0, experts = 0;
     std::uint32_t k = 0;  // used only for the uniform profile; a file's k wins
+    // 1: row `layers` is the Drafter's (statistics only; the Placement Policy reads rows 0…layers−1): counts and
+    // count() take it, save() writes layers + 1 rows, and a file without it gives zeros there. Needs `layers`.
+    std::uint16_t drafter_layers = 0;
 };
 
 // The Usage Profile (docs/formats.md § Usage Profile): shipped counts plus the
@@ -38,7 +41,8 @@ public:
     std::uint16_t experts() const { return experts_; }
     std::uint32_t k() const { return k_; }
 
-    // shipped + learned, or shipped alone with shipped_only; experts() values.
+    // shipped + learned, or shipped alone with shipped_only; experts() values. Layers 0…layers()−1, and the
+    // Drafter's layers() with ProfileOptions::drafter_layers.
     std::span<const std::uint64_t> counts(std::uint16_t layer) const;
 
     // Adds 1 per pick to the learned counts (nothing with shipped_only).
@@ -53,6 +57,7 @@ private:
     UsageProfile() = default;
     ProfileOptions options_;
     std::uint16_t layers_ = 0, experts_ = 0;
+    std::uint16_t rows_ = 0;  // layers_ plus the Drafter's
     std::uint32_t k_ = 0;
     std::string model_;
     std::vector<std::uint64_t> learned_;   // layer-major

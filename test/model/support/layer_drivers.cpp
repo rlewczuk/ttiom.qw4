@@ -408,8 +408,8 @@ LayersStack::LayersStack(const LayersOptions& o) : options_(o) {
             const ttiom::moe::MoeShape shape = q::Recipe(model, ttiom::dense::Config{}, q::Precision{}).moe_shape();
             tmp_ = std::make_unique<TempDir>();
             moe::MoeStepOptions mo;
-            mo.placement.profile.shipped =
-                moe::write_uniform_profile(tmp_->path("LAYERS-uniform.profile"), shape.layers, shape.experts, shape.k);
+            mo.placement.profile.shipped = moe::write_uniform_profile(
+                tmp_->path("LAYERS-uniform.profile"), shape.backbone_layers, shape.experts, shape.k);
             kit_ = moe::kit_or_skip(model, shape, mo);
             inner = &kit_->step();
         }

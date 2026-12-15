@@ -23,9 +23,12 @@
 #include <variant>
 #include <vector>
 
+#include "../engine/support/mini_gguf.hpp"
 #include "fakes.hpp"
 #include "moe/host_fill.hpp"
 #include "moe/testing.hpp"
+#include "temp_dir.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/placement/trace.hpp"
 #include "ttiom/engine/watchdog.hpp"
 #include "ttiom/placement/strata_policy.hpp"
@@ -1248,7 +1251,7 @@ TEST_CASE("MOE: a MoeShape whose layers or experts differ from the Coded Pack's 
         placement::UsageProfile profile = load_profile();
         placement::Config config;
         ttiom::moe::MoeShape shape = kShape;
-        shape.layers = layers;
+        shape.backbone_layers = layers;
         shape.experts = experts;
         try {
             (void)ttiom::moe::testing::make(
@@ -1258,6 +1261,72 @@ TEST_CASE("MOE: a MoeShape whose layers or experts differ from the Coded Pack's 
             const std::string what = e.what();
             CHECK(what.find("40 layers / 384 experts") != std::string::npos);
             CHECK(what.find(std::to_string(layers) + " / " + std::to_string(experts)) != std::string::npos);
+        }
+    }
+}
+
+// MTP-LOAD: the Drafter's experts are device-resident outside the tiers (ADR 3). Over the fakes make_drafter returns
+// nullptr; what is checked is when it is asked for and that everything else keeps the Backbone's 40 layers.
+TEST_CASE("MOE: a Drafter (drafter_layers 1) is made before the budget; placement, Host Cache and timings keep 40") {
+    ttiom::test::TempDir tmp;
+    const ttiom::GgufSet drafter(ttiom::test::engine::write_mini_gguf(
+        tmp.path("drafter.gguf"), {.layers = 40, .experts = 4, .hidden = 64, .intermediate = 64, .drafter = true}));
+    REQUIRE(drafter.drafter_layer() == 40);
+    World world;
+    placement::UsageProfile profile = load_profile();
+    ttiom::moe::MoeShape shape = kShape;
+    shape.drafter_layers = 1;
+    MoeOptions options;
+    options.drafter = &drafter;
+    auto policy = std::make_unique<RecordingPolicy>(world, std::vector<CardPlacement>{uniform(4)});
+    const auto step =
+        ttiom::moe::testing::make(make_backend(world), shape, std::move(policy), profile, nullptr, std::move(options));
+    CHECK(step->drafter_experts() == nullptr);  // before prepare()
+    ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+    const std::vector<std::string> head(world.log.begin(), world.log.begin() + 5);
+    CHECK(head == std::vector<std::string>{"make_hot", "make_cold", "make_device_work", "make_drafter", "budgets"});
+    CHECK(world.count("make_drafter") == 1);
+    CHECK(step->drafter_experts() == nullptr);  // the fakes'
+    CHECK(world.scan_slots.size() == 40);
+    CHECK(world.cache_placement.value_or(CardPlacement{}).slots.size() == 40);
+    REQUIRE(world.host_budget.has_value());
+    Driver{.step = *step, .world = &world}.run(Mode::Decode, 0, 1);
+    CHECK(step->last_step().size() == 40);
+}
+
+TEST_CASE("MOE: a Drafter source that does not match MoeShape::drafter_layers is refused") {
+    ttiom::test::TempDir tmp;
+    const ttiom::GgufSet at40(ttiom::test::engine::write_mini_gguf(
+        tmp.path("at40.gguf"), {.layers = 40, .experts = 4, .hidden = 64, .intermediate = 64, .drafter = true}));
+    const ttiom::GgufSet at2(ttiom::test::engine::write_mini_gguf(
+        tmp.path("at2.gguf"), {.layers = 2, .experts = 4, .hidden = 64, .intermediate = 64, .drafter = true}));
+    const ttiom::GgufSet plain(ttiom::test::engine::write_mini_gguf(tmp.path("plain.gguf"), {.layers = 40}));
+    struct Case {
+        int drafter_layers;
+        const ttiom::GgufSet* source;
+        const char* names;
+    };
+    for (const Case& c : {
+             Case{1, nullptr, "drafter_layers 1 but no Drafter source"},
+             Case{0, &at40, "drafter_layers 0 but a Drafter source"},
+             Case{2, &at40, "drafter_layers is 2, not 0 or 1"},
+             Case{1, &at2, "Drafter layer is 2, not the MoeShape's backbone_layers 40"},
+             Case{1, &plain, "Drafter layer is none"},
+         }) {
+        CAPTURE(c.names);
+        World world;
+        placement::UsageProfile profile = load_profile();
+        placement::Config config;
+        ttiom::moe::MoeShape shape = kShape;
+        shape.drafter_layers = c.drafter_layers;
+        MoeOptions options;
+        options.drafter = c.source;
+        try {
+            (void)ttiom::moe::testing::make(
+                make_backend(world), shape, ttiom::moe::make_policy(config, {}), profile, nullptr, std::move(options));
+            FAIL("no throw");
+        } catch (const std::invalid_argument& e) {
+            CHECK(std::string(e.what()).find(c.names) != std::string::npos);
         }
     }
 }

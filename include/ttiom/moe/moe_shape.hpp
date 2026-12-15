@@ -8,7 +8,11 @@
 namespace ttiom::moe {
 
 struct MoeShape {
-    int layers, experts, k;  // Qwen 40, 256, 8
+    // The Backbone's MoE layers (Qwen 40): the layer loop, traces, Host Form, Host Cache, Expert Cache and
+    // Placement. The Drafter's layer (index backbone_layers) is never one of them.
+    int backbone_layers;
+    int drafter_layers = 0;  // 0 or 1: the Drafter's MoE layer, device-resident outside the tiers (DrafterExperts)
+    int experts, k;          // 256, 8
     int dim, inter;          // 2,048, 512
     float swiglu_limit;      // 0: none
 };

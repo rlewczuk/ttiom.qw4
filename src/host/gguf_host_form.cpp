@@ -74,25 +74,25 @@ std::uint64_t gguf_scratch_bytes(const GgufLayout& layout, int max_rows) {
 
 GgufLayout build_gguf_layout(
     const moe::MoeShape& shape, std::span<const std::array<gguf::Type, 3>> layer_types, const GgufSet* source) {
-    if (shape.layers < 1 || shape.experts < 1 || shape.k < 1 || shape.dim < 1 || shape.inter < 1 ||
+    if (shape.backbone_layers < 1 || shape.experts < 1 || shape.k < 1 || shape.dim < 1 || shape.inter < 1 ||
         !(shape.swiglu_limit >= 0.0F)) {
         invalid("invalid MoeShape");
     }
-    if (static_cast<int>(layer_types.size()) != shape.layers) {
+    if (static_cast<int>(layer_types.size()) != shape.backbone_layers) {
         invalid(
             "layer_types has " + std::to_string(layer_types.size()) + " entries, expected " +
-            std::to_string(shape.layers));
+            std::to_string(shape.backbone_layers));
     }
 
     GgufLayout layout;
     layout.shape = shape;
-    layout.layers.resize(static_cast<std::size_t>(shape.layers));
+    layout.layers.resize(static_cast<std::size_t>(shape.backbone_layers));
     int gu_lcm = 1;
     int down_lcm = 1;
     const auto& reg = QuantRegistry::instance();
     constexpr std::array<Matrix, 3> kMats = {Matrix::gate, Matrix::up, Matrix::down};
 
-    for (int l = 0; l < shape.layers; ++l) {
+    for (int l = 0; l < shape.backbone_layers; ++l) {
         LayerMeta& lm = layout.layers[static_cast<std::size_t>(l)];
         for (std::size_t m = 0; m < 3; ++m) {
             const gguf::Type type = layer_types[static_cast<std::size_t>(l)][m];
@@ -196,7 +196,7 @@ public:
         }
         const auto t0 = std::chrono::steady_clock::now();
         times_ = {t0, t0, t0, t0};
-        const int n_picks = table_.prepare(layer, layout_.shape.layers, x, rows, picks, y, hidden_);
+        const int n_picks = table_.prepare(layer, layout_.shape.backbone_layers, x, rows, picks, y, hidden_);
         const int n_waves = table_.prepare_waves(waves);
         if (n_picks == 0) {
             std::fill(y.begin(), y.begin() + static_cast<std::ptrdiff_t>(rows) * hidden_, 0.0F);
@@ -405,14 +405,15 @@ private:
 class GgufHostForm final : public HostForm {
 public:
     GgufHostForm(const GgufSet& source, const moe::MoeShape& shape) : source_(source) {
-        if (shape.layers < 1 || shape.experts < 1 || shape.k < 1 || shape.dim < 1 || shape.inter < 1 ||
+        if (shape.backbone_layers < 1 || shape.experts < 1 || shape.k < 1 || shape.dim < 1 || shape.inter < 1 ||
             !(shape.swiglu_limit >= 0.0F)) {
             invalid("invalid MoeShape");
         }
-        if (source.layers() != shape.layers || source.experts() != shape.experts) {
+        if (source.layers() != shape.backbone_layers || source.experts() != shape.experts) {
             invalid(
                 "GgufSet has " + std::to_string(source.layers()) + " layers and " + std::to_string(source.experts()) +
-                " experts, expected " + std::to_string(shape.layers) + " and " + std::to_string(shape.experts));
+                " experts, expected " + std::to_string(shape.backbone_layers) + " and " +
+                std::to_string(shape.experts));
         }
         if (source.hidden_size() != static_cast<std::uint64_t>(shape.dim) ||
             source.intermediate_size() != static_cast<std::uint64_t>(shape.inter)) {
@@ -422,8 +423,8 @@ public:
                 ", " + std::to_string(shape.inter) + "]");
         }
 
-        std::vector<std::array<gguf::Type, 3>> layer_types(static_cast<std::size_t>(shape.layers));
-        for (int l = 0; l < shape.layers; ++l) {
+        std::vector<std::array<gguf::Type, 3>> layer_types(static_cast<std::size_t>(shape.backbone_layers));
+        for (int l = 0; l < shape.backbone_layers; ++l) {
             layer_types[static_cast<std::size_t>(l)] = {
                 source.expert_type(l, Matrix::gate),
                 source.expert_type(l, Matrix::up),
@@ -450,7 +451,7 @@ public:
     }
 
     std::uint64_t slot_bytes(int layer, int /*expert*/) const override {
-        if (layer < 0 || layer >= layout_.shape.layers) {
+        if (layer < 0 || layer >= layout_.shape.backbone_layers) {
             throw std::out_of_range("GgufHostForm::slot_bytes: layer out of range");
         }
         return layout_.layers[static_cast<std::size_t>(layer)].slot_bytes;
@@ -497,13 +498,13 @@ std::unique_ptr<HostKernel> make_gguf_kernel(
 std::unique_ptr<HostKernel> make_uniform_gguf_kernel(
     gguf::Type type, const moe::MoeShape& shape, ThreadPool& pool, int max_rows) {
     const std::vector<std::array<gguf::Type, 3>> layer_types(
-        static_cast<std::size_t>(std::max(shape.layers, 0)), {type, type, type});
+        static_cast<std::size_t>(std::max(shape.backbone_layers, 0)), {type, type, type});
     return make_gguf_kernel(layer_types, shape, pool, max_rows);
 }
 
 std::uint64_t gguf_uniform_scratch_bytes(gguf::Type type, const moe::MoeShape& shape, int max_rows) {
     const std::vector<std::array<gguf::Type, 3>> layer_types(
-        static_cast<std::size_t>(std::max(shape.layers, 0)), {type, type, type});
+        static_cast<std::size_t>(std::max(shape.backbone_layers, 0)), {type, type, type});
     const GgufLayout layout = build_gguf_layout(shape, layer_types, nullptr);
     return gguf_scratch_bytes(layout, max_rows);
 }

@@ -66,7 +66,7 @@ TEST_SUITE("model") {
     TEST_CASE("all Hot: every (layer, expert) in the Expert Cache under the default policy; s1 all Hot at 40 layers") {
         const auto t0 = Clock::now();
         const ttiom::moe::MoeShape& s = shape();
-        REQUIRE(s.layers == 40);
+        REQUIRE(s.backbone_layers == 40);
         REQUIRE(s.experts == 256);
         REQUIRE(s.k == 8);
 
@@ -80,7 +80,7 @@ TEST_SUITE("model") {
         for (std::size_t i = 0; i < steps.size(); ++i) {
             const t::PlannedStep& p = steps[i];
             const bool chunk = p.shape == t::Shape::Chunk;
-            for (int l = 0; l < s.layers; ++l) {
+            for (int l = 0; l < s.backbone_layers; ++l) {
                 calls[i].push_back(t::golden_call(
                     g,
                     s,
@@ -97,7 +97,7 @@ TEST_SUITE("model") {
         const ttiom::test::TempDir tmp;
         moe::MoeStepOptions o;
         o.placement.profile.shipped =
-            moe::write_uniform_profile(tmp.path("MOE-MODEL-uniform.profile"), s.layers, s.experts, s.k);
+            moe::write_uniform_profile(tmp.path("MOE-MODEL-uniform.profile"), s.backbone_layers, s.experts, s.k);
         ttiom::perf::Breakdown breakdown;
         o.moe.breakdown = &breakdown;
         auto k = moe::kit_or_skip(model_gguf(), s, o);
@@ -109,8 +109,8 @@ TEST_SUITE("model") {
 
         int s_max = 0;
         std::size_t missing = 0;
-        std::vector<int> slots(static_cast<std::size_t>(s.layers));
-        for (int l = 0; l < s.layers; ++l) {
+        std::vector<int> slots(static_cast<std::size_t>(s.backbone_layers));
+        for (int l = 0; l < s.backbone_layers; ++l) {
             slots[static_cast<std::size_t>(l)] = m.cache().slots(l).count;
             s_max = std::max(s_max, slots[static_cast<std::size_t>(l)]);
             for (int e = 0; e < s.experts; ++e) {
@@ -129,7 +129,7 @@ TEST_SUITE("model") {
             const ttiom::dense::Step step = calls[i].front().step();
             std::uint64_t writes = 0, full = 0, bytes_max = 0;
             m.begin(step);
-            for (int l = 0; l < s.layers; ++l) {
+            for (int l = 0; l < s.backbone_layers; ++l) {
                 const Call& c = calls[i][static_cast<std::size_t>(l)];
                 const auto w0 = breakdown.totals().class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)];
                 (void)direct.run_layer(m, l, c, step);

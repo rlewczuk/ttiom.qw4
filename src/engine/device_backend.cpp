@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <format>
 #include <memory>
 #include <optional>
 #include <span>
@@ -20,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #include <tt-metalium/allocator.hpp>
@@ -61,6 +63,7 @@ std::string_view device_mode_name(moe::DeviceMode mode) {
 DeviceParams device_params(const Config& c) {
     DeviceParams p;
     p.model = c.get_string("model");
+    p.drafter = c.get_string("drafter");
     p.sessions = static_cast<int>(c.get_int("sessions"));
     p.dense.sessions = kv_sets(c);
     p.dense.context_length = c.get_int("context_length");
@@ -142,6 +145,108 @@ DeviceParams device_params(const Config& c) {
         p.prompt_cache_ssd_dirs = c.prompt_cache_ssd_dirs();
     }
     return p;
+}
+
+namespace {
+
+// A GGUF value as text: the scalar, or the array's first n elements "[a, b, c]".
+template <class T>
+std::string value_text_as(const gguf::Reader& r, const std::string& key, bool array, std::uint64_t n) {
+    const auto one = [](const T& v) {
+        if constexpr (std::is_same_v<T, std::string>) {
+            return v;
+        } else if constexpr (std::is_same_v<T, bool>) {
+            return std::string(v ? "true" : "false");
+        } else if constexpr (std::is_floating_point_v<T>) {
+            return std::format("{}", v);
+        } else {
+            return std::to_string(v);
+        }
+    };
+    if (!array) {
+        return one(r.get<T>(key));
+    }
+    const std::vector<T> values = r.get_array<T>(key);
+    std::string out = "[";
+    for (std::size_t i = 0; i < std::min<std::size_t>(values.size(), n); ++i) {
+        out += (i == 0 ? "" : ", ") + one(values[i]);
+    }
+    return out + "]";
+}
+
+std::string value_text(const gguf::Reader& r, const std::string& key, std::uint64_t n) {
+    const gguf::ValueInfo info = *r.value_info(key);
+    switch (info.type) {
+        case gguf::ValueType::UINT8: return value_text_as<std::uint8_t>(r, key, info.array, n);
+        case gguf::ValueType::INT8: return value_text_as<std::int8_t>(r, key, info.array, n);
+        case gguf::ValueType::UINT16: return value_text_as<std::uint16_t>(r, key, info.array, n);
+        case gguf::ValueType::INT16: return value_text_as<std::int16_t>(r, key, info.array, n);
+        case gguf::ValueType::UINT32: return value_text_as<std::uint32_t>(r, key, info.array, n);
+        case gguf::ValueType::INT32: return value_text_as<std::int32_t>(r, key, info.array, n);
+        case gguf::ValueType::UINT64: return value_text_as<std::uint64_t>(r, key, info.array, n);
+        case gguf::ValueType::INT64: return value_text_as<std::int64_t>(r, key, info.array, n);
+        case gguf::ValueType::FLOAT32: return value_text_as<float>(r, key, info.array, n);
+        case gguf::ValueType::FLOAT64: return value_text_as<double>(r, key, info.array, n);
+        case gguf::ValueType::BOOL: return value_text_as<bool>(r, key, info.array, n);
+        case gguf::ValueType::STRING: return value_text_as<std::string>(r, key, info.array, n);
+        case gguf::ValueType::ARRAY: break;
+    }
+    return "?";
+}
+
+// The vocabulary size: qwen4exp.vocab_size, else the tokenizer's token count; nullopt without either.
+std::optional<std::uint64_t> vocab_size(const gguf::Reader& r) {
+    if (r.has("qwen4exp.vocab_size")) {
+        return r.get<std::uint32_t>("qwen4exp.vocab_size");
+    }
+    if (const auto info = r.value_info("tokenizer.ggml.tokens"); info && info->array) {
+        return info->count;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+void check_drafter_keys(const GgufSet& model, const GgufSet& drafter) {
+    const auto differ = [](const std::string& key, const std::string& d, const std::string& m) {
+        throw std::runtime_error(key + ": " + d + ", model has " + m);
+    };
+    const int backbone = model.layers();
+    if (const int layer = drafter.drafter_layer().value_or(-1); layer != backbone) {
+        differ("Drafter layer", std::to_string(layer), std::to_string(backbone) + " Backbone layers");
+    }
+    const gguf::Reader& d = drafter.metadata();
+    const gguf::Reader& m = model.metadata();
+    if (const auto dv = vocab_size(d), mv = vocab_size(m); dv && mv && *dv != *mv) {
+        differ("vocabulary size", std::to_string(*dv), std::to_string(*mv));
+    }
+    static constexpr std::array<std::string_view, 6> kCompared = {
+        "qwen4exp.embedding_length",
+        "qwen4exp.vocab_size",
+        "qwen4exp.attention.",
+        "qwen4exp.rope.",
+        "qwen4exp.hyper_connection.",
+        "qwen4exp.expert_"};
+    const auto d_blocks = d.get<std::uint32_t>("qwen4exp.block_count");
+    const auto m_blocks = m.get<std::uint32_t>("qwen4exp.block_count");
+    for (const std::string& key : d.keys()) {
+        const bool compared = std::any_of(kCompared.begin(), kCompared.end(), [&](std::string_view p) {
+            return p.back() == '.' || p.back() == '_' ? key.starts_with(p) : key == p;
+        });
+        if (!compared || !m.has(key)) {
+            continue;
+        }
+        const gguf::ValueInfo di = *d.value_info(key);
+        const gguf::ValueInfo mi = *m.value_info(key);
+        // A per-layer array (one element per block) is compared over the Backbone's layers.
+        const bool per_layer = di.array && mi.array && di.count == d_blocks && mi.count == m_blocks;
+        const std::uint64_t n = per_layer ? static_cast<std::uint64_t>(backbone) : std::max(di.count, mi.count);
+        const std::string dt = value_text(d, key, n);
+        const std::string mt = value_text(m, key, n);
+        if (di.type != mi.type || di.array != mi.array || (!per_layer && di.count != mi.count) || dt != mt) {
+            differ(key, dt, mt);
+        }
+    }
 }
 
 std::string kv_identity(const GgufSet& main, moe::DeviceMode mode) {
@@ -346,6 +451,7 @@ std::unique_ptr<placement::UsageProfile> open_usage_profile(
         opts.layers = static_cast<std::uint16_t>(main.layers());
         opts.experts = static_cast<std::uint16_t>(main.experts());
         opts.k = static_cast<std::uint32_t>(shape.k);
+        opts.drafter_layers = static_cast<std::uint16_t>(shape.drafter_layers);
         // placement.profile.shipped empty: optional <dir-of-model>/usage-profile.shipped, else uniform heat.
         if (opts.shipped.empty()) {
             const std::filesystem::path candidate = main.shard_paths()[0].parent_path() / "usage-profile.shipped";
@@ -669,13 +775,28 @@ public:
     perf::Totals breakdown() const override { return breakdown_.totals(); }
     std::vector<perf::SegmentTimes> take_segments() override { return breakdown_.take_segments(); }
     reader::Reader* reader() override { return reader_.get(); }
+    bool has_drafter() const override { return drafter_ != nullptr; }
 
 private:
     // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1); docs/engine.md § Startup gives the order.
     void open(const Config& config) {
         main_ = at_step("model", [&] { return GgufSet(p_.model); });
+        // The Drafter (MTP-LOAD): --drafter's Drafter layer, else --model's, else none.
+        at_step("drafter", [&] {
+            if (!p_.drafter.empty()) {
+                drafter_set_.emplace(p_.drafter, GgufSet::Contents::drafter);
+                check_drafter_keys(*main_, *drafter_set_);
+                drafter_ = &*drafter_set_;
+            } else if (main_->drafter_layer()) {
+                drafter_ = &*main_;
+            }
+        });
+        if (drafter_ == nullptr) {
+            notices_.warning("no_drafter", "no Drafter: no blk.40.* in --model and no --drafter; speculation off");
+        }
+        p_.moe.drafter = drafter_;
         // Before the device opens: a GGUF unlike the Model's description refuses.
-        recipe_ = at_step("recipe", [&] { return models::qwen4::open_recipe(*main_, p_.dense); });
+        recipe_ = at_step("recipe", [&] { return models::qwen4::open_recipe(*main_, p_.dense, drafter_); });
         logit_columns_ = recipe_->args().vocab_size;  // the head's width is the GGUF's
         moe_shape_ = recipe_->moe_shape();
         form_ = open_host_form(*main_, moe_shape_);
@@ -811,6 +932,15 @@ private:
                 .model = std::string(models::qwen4::kServedName),
                 .restore_ids = models::qwen4::constants().restore_ids};
         });
+        if (const DrafterExperts* experts = moe_->drafter_experts()) {
+            notices_.diag(
+                {{"drafter",
+                  {{"source", (p_.drafter.empty() ? p_.model : p_.drafter).string()},
+                   {"layer", experts->layer()},
+                   {"dense_bytes", stack_->memory().drafter_weights},
+                   {"expert_bytes", experts->bytes()},
+                   {"form", device_mode_name(experts->form().mode)}}}});
+        }
     }
 
     // Step reader (docs/architecture.md § 10.4): the drive pools, before the device opens; one diag of the drives.
@@ -1066,6 +1196,8 @@ private:
     Notices& notices_;
     perf::Breakdown breakdown_;  // the stages' timers; before them, so it outlives them
     std::optional<GgufSet> main_;
+    std::optional<GgufSet> drafter_set_;  // --drafter's, opened Drafter-only
+    const GgufSet* drafter_ = nullptr;    // the Drafter's source: drafter_set_, main_ or none; MoeStep refers to it
     std::unique_ptr<models::qwen4::Recipe> recipe_;  // from step recipe until step layer_stack takes it
     moe::MoeShape moe_shape_{};                      // the recipe's, at step recipe
     std::unique_ptr<host::HostForm> form_;           // refers into main_

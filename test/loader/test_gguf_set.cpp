@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -37,6 +38,12 @@ struct MiniModelSpec {
     bool array_intermediate = false;
     std::uint32_t alignment = 4096;
     bool emit_alignment = true;
+    // With nextn_layers 1: the Drafter layer `layers` gets nextn.eh_proj and its own expert tensors.
+    bool drafter_fused_gate_up = false;
+    Type drafter_type = Type::Q8_0;
+    std::string drafter_omit;               // a Drafter expert tensor name suffix to leave out
+    std::uint32_t drafter_wrong_inter = 0;  // nonzero: the Drafter's down tensor gets this ne0
+    bool drafter_only = false;              // llama.cpp's MTP-only layout: no trunk layers, no PLE table
 };
 
 void add_arch_metadata(GgufWriter& w, const MiniModelSpec& spec, const std::string& arch = "qwen4exp") {
@@ -72,6 +79,31 @@ std::uint64_t tensor_bytes(Type type, std::uint64_t ne0, std::uint64_t ne1, std:
     return (ne0 / tr.block_elems) * tr.block_bytes * ne1 * ne2;
 }
 
+// The Drafter layer's expert tensors, with payload seeds 80 (gate or fused gate_up), 90 (up), 100 (down).
+void add_drafter_layer(GgufWriter& w, const MiniModelSpec& spec) {
+    const auto pfx = "blk." + std::to_string(spec.layers) + ".";
+    const Type t = spec.drafter_type;
+    const auto add = [&](const std::string& suffix, std::vector<std::uint64_t> ne, std::uint8_t seed) {
+        if (suffix == spec.drafter_omit) {
+            return;
+        }
+        const auto sz = tensor_bytes(t, ne[0], ne[1], ne[2]);
+        w.add_tensor(pfx + suffix, t, ne, pattern_bytes(sz, seed));
+    };
+    if (spec.drafter_fused_gate_up) {
+        add("ffn_gate_up_exps.weight", {spec.hidden, 2 * spec.intermediate, spec.experts}, 80);
+    } else {
+        add("ffn_gate_exps.weight", {spec.hidden, spec.intermediate, spec.experts}, 80);
+        add("ffn_up_exps.weight", {spec.hidden, spec.intermediate, spec.experts}, 90);
+    }
+    const std::uint64_t down_inter = spec.drafter_wrong_inter ? spec.drafter_wrong_inter : spec.intermediate;
+    add("ffn_down_exps.weight", {down_inter, spec.hidden, spec.experts}, 100);
+    if (spec.drafter_omit != "nextn.eh_proj.weight") {
+        w.add_tensor(pfx + "nextn.eh_proj.weight", Type::BF16, {2 * spec.hidden, spec.hidden});
+    }
+    w.add_tensor(pfx + "nextn.enorm.weight", Type::F32, {spec.hidden});
+}
+
 fs::path write_single(const fs::path& path, const MiniModelSpec& spec, bool with_split_one = false) {
     GgufWriter w;
     add_arch_metadata(w, spec);
@@ -80,6 +112,12 @@ fs::path write_single(const fs::path& path, const MiniModelSpec& spec, bool with
         w.add_u16("split.count", 1);
     }
     w.add_tensor("token_embd.weight", Type::BF16, {spec.hidden, 8});
+    if (spec.drafter_only) {
+        w.add_tensor("output.weight", Type::BF16, {spec.hidden, 8});
+        add_drafter_layer(w, spec);
+        w.write(path);
+        return path;
+    }
     w.add_tensor("per_layer_token_embd.weight", Type::Q8_0, {128, 4});
     for (std::uint32_t l = 0; l < spec.layers; ++l) {
         const auto pfx = "blk." + std::to_string(l) + ".";
@@ -111,9 +149,8 @@ fs::path write_single(const fs::path& path, const MiniModelSpec& spec, bool with
             {spec.intermediate, spec.hidden, spec.experts},
             pattern_bytes(dsz, static_cast<std::uint8_t>(60 + l)));
     }
-    // Optional MTP tensor on layer >= layers (ignored by GgufSet)
     if (spec.nextn_layers > 0) {
-        w.add_tensor("blk." + std::to_string(spec.layers) + ".nextn.eh_proj.weight", Type::BF16, {spec.hidden, 4});
+        add_drafter_layer(w, spec);
     }
     w.write(path);
     return path;
@@ -212,10 +249,11 @@ TEST_SUITE("host") {
             CHECK(set.shard_paths()[0] == path);
             CHECK(set.metadata().alignment() == align);
             CHECK(set.layers() == 2);
+            CHECK(set.drafter_layer() == 2);
             CHECK(set.experts() == 3);
             CHECK(set.hidden_size() == 256);
             CHECK(set.intermediate_size() == 256);
-            CHECK(set.all_experts_mxfp4());
+            CHECK(set.all_experts_mxfp4());  // the Backbone's experts only; the Drafter's are Q8_0
 
             const auto emb = set.find("token_embd.weight");
             REQUIRE(emb.has_value());
@@ -318,7 +356,115 @@ TEST_SUITE("host") {
             CHECK_THROWS_AS(set.expert_slice(0, Matrix::gate, -1), std::out_of_range);
             CHECK_THROWS_AS(set.expert_slice(0, Matrix::gate, 3), std::out_of_range);
             CHECK_THROWS_AS(set.expert_type(0, static_cast<Matrix>(9)), std::out_of_range);
+            CHECK(set.drafter_layer() == std::nullopt);
         }
+    }
+
+    TEST_CASE("gguf_set: the Drafter layer's expert slices, split and fused, and nullopt without a Drafter") {
+        const fs::path dir = tmp_case_dir("drafter");
+        for (const bool fused : {false, true}) {
+            CAPTURE(fused);
+            MiniModelSpec spec;
+            spec.nextn_layers = 1;
+            spec.drafter_fused_gate_up = fused;
+            const GgufSet set(write_single(dir / (fused ? "fused.gguf" : "split.gguf"), spec));
+            CHECK(set.layers() == 2);
+            REQUIRE(set.drafter_layer() == 2);
+            CHECK(set.expert_type(2, Matrix::gate) == Type::Q8_0);
+            CHECK(set.expert_type(2, Matrix::down) == Type::Q8_0);
+            CHECK_THROWS_AS(set.expert_slice(3, Matrix::gate, 0), std::out_of_range);
+
+            // Q8_0 rows of 256: 8 blocks of 34 B; gate/up slices are 256 rows, down slices 256 rows.
+            const std::uint64_t slice = 8ULL * 34ULL * 256ULL;
+            ttiom::io::AlignedBuffer buf(slice + 8192);
+            const auto gate_up = pattern_bytes(slice * 3 * (fused ? 2 : 1), 80);
+            const auto up_split = pattern_bytes(slice * 3, 90);
+            const auto down = pattern_bytes(slice * 3, 100);
+            for (int e = 0; e < 3; ++e) {
+                CAPTURE(e);
+                const auto at = [&](const std::vector<std::byte>& v, std::uint64_t off) {
+                    return v.begin() + static_cast<std::ptrdiff_t>(off);
+                };
+                const auto g = set.read(set.expert_slice(2, Matrix::gate, e), buf);
+                REQUIRE(g.size() == slice);
+                CHECK(std::equal(g.begin(), g.end(), at(gate_up, (fused ? 2 * e : e) * slice)));
+                const auto u = set.read(set.expert_slice(2, Matrix::up, e), buf);
+                REQUIRE(u.size() == slice);
+                CHECK(
+                    std::equal(u.begin(), u.end(), fused ? at(gate_up, (2 * e + 1) * slice) : at(up_split, e * slice)));
+                const auto d = set.read(set.expert_slice(2, Matrix::down, e), buf);
+                REQUIRE(d.size() == slice);
+                CHECK(std::equal(d.begin(), d.end(), at(down, e * slice)));
+            }
+        }
+
+        // nextn_predict_layers 1 without nextn.eh_proj: no Drafter, and layer 2 is out of range.
+        {
+            MiniModelSpec spec;
+            spec.nextn_layers = 1;
+            spec.drafter_omit = "nextn.eh_proj.weight";
+            const GgufSet plain(write_single(dir / "no-eh-proj.gguf", spec));
+            CHECK(plain.drafter_layer() == std::nullopt);
+            CHECK_THROWS_AS(plain.expert_slice(2, Matrix::gate, 0), std::out_of_range);
+        }
+    }
+
+    TEST_CASE("gguf_set: Drafter layer refusals name the key or tensor") {
+        const fs::path dir = tmp_case_dir("drafter-errors");
+        {
+            MiniModelSpec spec;
+            spec.layers = 1;
+            spec.nextn_layers = 2;
+            const auto p = write_single(dir / "nextn2.gguf", spec);
+            CHECK_THROWS_WITH_AS(GgufSet{p}, doctest::Contains("qwen4exp.nextn_predict_layers"), LoadError);
+        }
+        for (const char* omit : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+            CAPTURE(omit);
+            MiniModelSpec spec;
+            spec.nextn_layers = 1;
+            spec.drafter_omit = omit;
+            const auto p = write_single(dir / "missing.gguf", spec);
+            CHECK_THROWS_WITH_AS(GgufSet{p}, doctest::Contains(("blk.2." + std::string(omit)).c_str()), LoadError);
+        }
+        {
+            MiniModelSpec spec;
+            spec.nextn_layers = 1;
+            spec.drafter_wrong_inter = 512;
+            const auto p = write_single(dir / "wrong-ne.gguf", spec);
+            CHECK_THROWS_WITH_AS(GgufSet{p}, doctest::Contains("blk.2.ffn_down_exps.weight: ne"), LoadError);
+        }
+    }
+
+    TEST_CASE("gguf_set: Drafter-only open of an MTP-only file and of a full file") {
+        const fs::path dir = tmp_case_dir("drafter-only");
+        MiniModelSpec spec;
+        spec.layers = 40;
+        spec.nextn_layers = 1;
+        spec.experts = 2;
+        spec.drafter_only = true;
+        const auto mtp = write_single(dir / "mtp.gguf", spec);
+        {
+            const GgufSet set(mtp, GgufSet::Contents::drafter);
+            CHECK(set.contents() == GgufSet::Contents::drafter);
+            CHECK(set.layers() == 40);
+            CHECK(set.drafter_layer() == 40);
+            CHECK_FALSE(set.all_experts_mxfp4());
+            CHECK(set.expert_type(40, Matrix::up) == Type::Q8_0);
+            CHECK(set.expert_slice(40, Matrix::down, 1).size == 8ULL * 34ULL * 256ULL);
+            CHECK_THROWS_AS(set.expert_slice(0, Matrix::gate, 0), std::out_of_range);
+        }
+        CHECK_THROWS_AS(GgufSet{mtp}, LoadError);
+
+        MiniModelSpec full;
+        full.nextn_layers = 1;
+        const auto full_path = write_single(dir / "full.gguf", full);
+        const GgufSet from_full(full_path, GgufSet::Contents::drafter);
+        CHECK(from_full.drafter_layer() == 2);
+        CHECK_THROWS_AS(from_full.expert_slice(0, Matrix::gate, 0), std::out_of_range);
+
+        const auto plain = write_single(dir / "plain.gguf", MiniModelSpec{});
+        CHECK_THROWS_WITH_AS(
+            GgufSet(plain, GgufSet::Contents::drafter), doctest::Contains("no Drafter layer"), LoadError);
     }
 
     TEST_CASE("gguf_set: rejects invalid architecture, sharding, duplicates, and expert layouts with LoadError") {

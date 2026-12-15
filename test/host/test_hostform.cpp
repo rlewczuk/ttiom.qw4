@@ -57,7 +57,7 @@ struct Batch {
 
 ttiom::moe::MoeShape shape() {
     return {
-        .layers = th::mxfp4_layers,
+        .backbone_layers = th::mxfp4_layers,
         .experts = th::mxfp4_experts,
         .k = 6,
         .dim = kDim,

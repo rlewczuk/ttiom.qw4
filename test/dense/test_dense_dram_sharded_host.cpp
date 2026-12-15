@@ -43,6 +43,7 @@ TEST_CASE("plan: every Qwen4 table row as opbench ran it") {
         {"attn_hyper_connection.down_inject.weight", 8192, 384, fp32, bf16, 16, 2, 8, 2, 8, 1},  // N 12 → 16 tiles
         {"mlp_hyper_connection.down_inject.weight", 8192, 384, fp32, bf16, 16, 2, 8, 2, 8, 1},   // N 12 → 16 tiles
         {"hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256, fp32, bf16, 8, 1, 8, 1, 8, 1},
+        {"mtp.hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256, fp32, bf16, 8, 1, 8, 1, 8, 1},
         {"linear_attn.out_proj.weight", 4096, 2048, fp32, bf16, 64, 8, 8, 8, 4, 1},
         {"linear_attn.in_proj_z.weight", 2048, 4096, bf16, bfp8, 128, 16, 8, 16, 2, 1},
         {"self_attn.o_proj.weight", 4096, 2048, fp32, bf16, 64, 8, 8, 8, 4, 1},
@@ -193,6 +194,7 @@ TEST_CASE("plan: Qwen4's table plans at both bf16 and bfp8_b weights") {
         {"attn_hyper_connection.down_inject.weight", 8192, 384},
         {"mlp_hyper_connection.down_inject.weight", 8192, 384},
         {"hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256},
+        {"mtp.hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256},
         {"linear_attn.out_proj.weight", 4096, 2048},
         {"linear_attn.in_proj_z.weight", 2048, 4096},
         {"self_attn.o_proj.weight", 4096, 2048},

@@ -21,6 +21,7 @@
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/moe/device_form.hpp"
+#include "ttiom/moe/drafter_experts.hpp"
 #include "ttiom/moe/moe_shape.hpp"
 #include "ttiom/perf/breakdown.hpp"
 #include "ttiom/placement/config.hpp"
@@ -88,6 +89,10 @@ struct MoeOptions {
     // prefill.stream_slots, resolved (ENGINE): a chunk step's stream slots per Host Cache class, ≥ 2
     // (docs/architecture.md § 10.7). prepare() throws std::runtime_error when a class has fewer slots.
     int stream_slots = 2;
+    // The Drafter layer's source (GgufSet::drafter_layer() set; may be the Backbone's GgufSet): its experts go on the
+    // device in prepare(), before the Expert Cache's budget (DrafterExperts). Set iff MoeShape::drafter_layers is 1
+    // (else the constructor throws std::invalid_argument); outlives prepare().
+    const GgufSet* drafter = nullptr;
 };
 
 struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; counters(session): since its reset
@@ -105,7 +110,8 @@ struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; co
 class MoeStep final : public dense::MoeHook {
 public:
     // All references outlive it. prepare() builds the Host Cache over the HostBudget's classes and starts its fill.
-    // std::invalid_argument when the GgufSet's layers or experts differ from the MoeShape's.
+    // std::invalid_argument when the GgufSet's layers or experts differ from the MoeShape's, or MoeOptions::drafter
+    // does not match MoeShape::drafter_layers or its Drafter layer is not the MoeShape's backbone_layers.
     MoeStep(
         const moe::MoeShape&,
         const host::HostForm&,   // the Cold Experts' GGUF records and kernel
@@ -145,6 +151,8 @@ public:
     void end_prompt(int session);
     void load_initial_experts(bool wait, std::function<void(const InitialLoadReport&)> done = {});
     ExpertCache& cache();  // after prepare(); std::logic_error before, and on the fakes
+    // The Drafter's experts after prepare() with MoeOptions::drafter; nullptr before, without one, and on the fakes.
+    const DrafterExperts* drafter_experts() const;
     MoeCounters counters() const;
     MoeCounters counters(int session) const;
     std::span<const placement::LayerTiming> last_step() const;  // per layer, of the last step that reached end()

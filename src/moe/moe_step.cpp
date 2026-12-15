@@ -22,6 +22,7 @@
 #include "moe/adapters.hpp"
 #include "moe/host_fill.hpp"
 #include "moe/seams.hpp"
+#include "ttiom/loader/gguf_set.hpp"
 #include "moe/skip.hpp"
 #include "moe/testing.hpp"
 #include "moe/waves.hpp"
@@ -75,6 +76,7 @@ struct MoeStep::Impl {
     std::unique_ptr<moe::HotSeam> hot;
     std::unique_ptr<moe::ColdSeam> cold;
     std::unique_ptr<moe::DeviceWork> work;
+    std::unique_ptr<DrafterExperts> drafter;  // before the Expert Cache's budget; device-resident, outside the tiers
     std::unique_ptr<moe::CacheSeam> cache;
     std::unique_ptr<moe::ReaderSeam> wave_reader;  // the job's wave reads (WAVES)
     std::unique_ptr<moe::HostSeam> host;
@@ -324,11 +326,26 @@ struct MoeStep::Impl {
         shape(sh),
         dim(static_cast<std::size_t>(sh.dim)) {
         const placement::TraceDims pack = backend->dims();
-        if (pack.layers != shape.layers || pack.experts != shape.experts) {
+        if (pack.layers != shape.backbone_layers || pack.experts != shape.experts) {
             throw std::invalid_argument(
                 "MoeStep: the Coded Pack has " + std::to_string(pack.layers) + " layers / " +
-                std::to_string(pack.experts) + " experts, the MoeShape " + std::to_string(shape.layers) + " / " +
-                std::to_string(shape.experts));
+                std::to_string(pack.experts) + " experts, the MoeShape " + std::to_string(shape.backbone_layers) +
+                " / " + std::to_string(shape.experts));
+        }
+        if (shape.drafter_layers != 0 && shape.drafter_layers != 1) {
+            throw std::invalid_argument(
+                "MoeStep: the MoeShape's drafter_layers is " + std::to_string(shape.drafter_layers) + ", not 0 or 1");
+        }
+        if ((shape.drafter_layers == 1) != (options.drafter != nullptr)) {
+            throw std::invalid_argument(
+                std::string("MoeStep: the MoeShape has drafter_layers ") + std::to_string(shape.drafter_layers) +
+                (options.drafter != nullptr ? " but a Drafter source is set" : " but no Drafter source is set"));
+        }
+        if (options.drafter != nullptr && options.drafter->drafter_layer() != shape.backbone_layers) {
+            const std::optional<int> d = options.drafter->drafter_layer();
+            throw std::invalid_argument(
+                "MoeStep: the Drafter source's Drafter layer is " + (d ? std::to_string(*d) : std::string("none")) +
+                ", not the MoeShape's backbone_layers " + std::to_string(shape.backbone_layers));
         }
         if (options.all_cold && !fixed()) {
             throw std::invalid_argument("MoeStep: all_cold needs reproducible or forced");
@@ -378,6 +395,9 @@ struct MoeStep::Impl {
         cold = backend->make_cold(sweep_tokens);
         // Before the budget: the extra Hot sums come out of the free DRAM it measures (§ 4.4).
         work = backend->make_device_work(decode_rows, chunk_tokens, w_max);
+        if (options.drafter != nullptr) {  // also before the budget: the Expert Cache's "auto" is what remains
+            drafter = backend->make_drafter(*options.drafter);
+        }
         const placement::CardBudget budgets = backend->budgets();
         placement = options.forced ? check_forced(*options.forced, budgets) : settle(budgets);
         any_slots = largest(placement) > 0;
@@ -2255,6 +2275,8 @@ ExpertCache& MoeStep::cache() {
     }
     return *real;
 }
+
+const DrafterExperts* MoeStep::drafter_experts() const { return impl_->drafter.get(); }
 
 MoeCounters MoeStep::counters() const { return impl_->counters; }
 

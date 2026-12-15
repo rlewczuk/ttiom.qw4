@@ -146,7 +146,7 @@ void run_moe_verify_case(bool all_cold) {
     fo.moe = [&](const ttiom::GgufSet& model) -> dense::MoeHook& {
         const ttiom::moe::MoeShape shape = q::Recipe(model, dense::Config{}, q::Precision{}).moe_shape();
         moe::MoeStepOptions mo;
-        mo.placement.profile.shipped = moe::write_uniform_profile(tmp, shape.layers, shape.experts, shape.k);
+        mo.placement.profile.shipped = moe::write_uniform_profile(tmp, shape.backbone_layers, shape.experts, shape.k);
         mo.moe.reproducible = true;
         mo.moe.all_cold = all_cold;
         kit = moe::kit_or_skip(model, shape, mo);

@@ -213,6 +213,7 @@ RunResult run(const std::string& cmd) {
 // ../spec.md § Configuration keys, placement.* expanded to POLICY's to_json keys, and ARCH's six.
 const std::set<std::string> engine_keys = {
     "model",
+    "drafter",
     "context_length",
     "sessions",
     "reproducible",
@@ -1181,6 +1182,39 @@ TEST_SUITE("config") {
         const Config c = finish_on(good);
         CHECK(event_of(c)["hardware"]["model"] == "qwen4");
         CHECK(event_of(c)["hardware"]["device_form"] == "mxfp4");
+    }
+
+    TEST_CASE("drafter: a path, empty by default; unreadable, not qwen4exp or no Drafter layer is bad_config") {
+        TempDir dir;
+        const auto model = ttiom::test::engine::write_mini_gguf(dir.path / "m.gguf");
+        const auto finish_with = [&](const std::string& drafter) {
+            ConfigOptions o = options();
+            o.check_gguf = true;
+            o.model_env = model.string();
+            Config c(o);
+            c.apply_set("drafter=" + drafter);
+            c.finish();
+            return c;
+        };
+        const Config none = with_sets({});
+        CHECK(none.get_string("drafter").empty());
+        CHECK(none.source("drafter") == Source::default_value);
+        CHECK(event_of(none)["config"]["drafter"] == "");
+        const auto drafter = ttiom::test::engine::write_mini_gguf(dir.path / "d.gguf", {.drafter = true});
+        const Config c = finish_with(drafter.string());
+        CHECK(c.get_string("drafter") == drafter.string());
+        CHECK(c.source("drafter") == Source::set);
+        CHECK(event_of(c)["config"]["drafter"] == drafter.string());
+        check_names(error_of([&] { (void)finish_with((dir.path / "missing.gguf").string()); }), "drafter");
+        const auto llama = ttiom::test::engine::write_mini_gguf(dir.path / "llama.gguf", {.arch = "llama"});
+        const ConfigError arch = error_of([&] { (void)finish_with(llama.string()); });
+        check_names(arch, "drafter");
+        CHECK(std::string(arch.what()).find("llama") != std::string::npos);
+        const ConfigError plain = error_of([&] { (void)finish_with(model.string()); });
+        check_names(plain, "drafter");
+        CHECK(std::string(plain.what()).find("no Drafter layer") != std::string::npos);
+        // --fake-backend never reads it.
+        CHECK(with_sets({"drafter=/no/such.gguf"}, true).get_string("drafter") == "/no/such.gguf");
     }
 
     TEST_CASE("fake.model is rejected as an unknown key") {

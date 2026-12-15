@@ -55,7 +55,7 @@ namespace {
 constexpr int kMaxRows = 128;
 
 constexpr ttiom::moe::MoeShape kSyntheticShape{
-    .layers = 40, .experts = 384, .k = 6, .dim = kDim, .inter = kInter, .swiglu_limit = 10.0F};
+    .backbone_layers = 40, .experts = 384, .k = 6, .dim = kDim, .inter = kInter, .swiglu_limit = 10.0F};
 
 // One packing of an FP4-valued N(0, 0.02) matrix, gate and up [2304, 5120], down [5120, 2304]: its Coded Form pages
 // and their host decode.
@@ -154,7 +154,7 @@ Layer make_layer(int S, int seed, std::vector<int> order = {}, const Base& (*bas
 
 // A Qwen-like MoeShape: dims 2,048 / 512, k 8, no clamp.
 constexpr ttiom::moe::MoeShape kQwenLike{
-    .layers = 1, .experts = 64, .k = 8, .dim = 2048, .inter = 512, .swiglu_limit = 0.0F};
+    .backbone_layers = 1, .experts = 64, .k = 8, .dim = 2048, .inter = 512, .swiglu_limit = 0.0F};
 
 // The three packings at kQwenLike's dims, built once.
 const Base& qwen_base(int matrix) {
@@ -188,7 +188,7 @@ const Base& qwen_bfp8_base(int matrix) {
 // buffers' pages per slot (2) are not a multiple of the DRAM banks, and gate's and up's fp32 copies (2 × 64 columns)
 // do not fit in y's 64.
 constexpr ttiom::moe::MoeShape kMiniShape{
-    .layers = 1, .experts = 4, .k = 2, .dim = 64, .inter = 64, .swiglu_limit = 0.0F};
+    .backbone_layers = 1, .experts = 4, .k = 2, .dim = 64, .inter = 64, .swiglu_limit = 0.0F};
 
 const Base& mini_base(int matrix) {
     static const std::vector<Base> bases = [] {
@@ -1187,7 +1187,7 @@ namespace {
 // against the scan's bitwise through row independence: the same rows among a filler row that picks every slot (12
 // distinct, so the scan), and against the emulation.
 constexpr ttiom::moe::MoeShape kCompactShape{
-    .layers = 2, .experts = 64, .k = 8, .dim = 256, .inter = 128, .swiglu_limit = 0.0F};
+    .backbone_layers = 2, .experts = 64, .k = 8, .dim = 256, .inter = 128, .swiglu_limit = 0.0F};
 constexpr int kFillerRow = 31;
 
 const Base& compact_base(int matrix) {

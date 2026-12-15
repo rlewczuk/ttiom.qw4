@@ -84,6 +84,7 @@ const char* mib_bytes_rule(std::int64_t mib) {
 const std::vector<KeyDef>& engine_keys() {
     static const std::vector<KeyDef> keys = {
         {"model", Kind::path, nullptr},
+        {"drafter", Kind::path, ""},                   // the Drafter layer's GGUF; empty: --model's own, if any
         {"context_length", Kind::integer, 131072, 1},  // at most ModelLimits::max_context (Config::finish)
         {"sessions", Kind::integer, 1, 1, 32},
         {"reproducible", Kind::boolean, false},
@@ -894,6 +895,13 @@ void Config::resolve_model() {
         device_form_ = set.all_experts_mxfp4() ? "mxfp4" : "bfp8_b";
     } catch (const std::exception& e) {
         throw ConfigError("model", e.what());
+    }
+    if (const std::string drafter = entries_.at("drafter").value.get<std::string>(); !drafter.empty()) {
+        try {
+            const GgufSet set(drafter, GgufSet::Contents::drafter);  // unreadable, not qwen4exp, no Drafter layer
+        } catch (const std::exception& e) {
+            throw ConfigError("drafter", e.what());
+        }
     }
 }
 

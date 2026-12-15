@@ -193,6 +193,8 @@ public:
     virtual std::vector<perf::SegmentTimes> take_segments() { return {}; }
     // The expert reader, which also reads the Prompt Cache's SSD files (any thread); nullptr without one (FakeBackend).
     virtual reader::Reader* reader() { return nullptr; }
+    // Whether the Drafter's weights are loaded (from --model's Drafter layer or --drafter); FakeBackend: false.
+    virtual bool has_drafter() const { return false; }
 
     // KV I/O (006-CACHE/KV-IO spec § Interfaces, docs/architecture.md § 8.1.7): Step Thread, between steps, on a
     // Session not inside a call; a broken precondition is std::invalid_argument before any change. The defaults are

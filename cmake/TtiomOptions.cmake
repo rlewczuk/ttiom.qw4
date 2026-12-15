@@ -13,6 +13,7 @@ set(TTIOM_LOCK_DIR "" CACHE PATH "The directory of device.lock and ram.lock")
 set(TTIOM_DEVICE_RESET "" CACHE FILEPATH "The device reset command")
 set(TTIOM_QWEN4_CHECKPOINT_DIR "" CACHE PATH "Qwen4-35B-A3B's bf16 checkpoint (development only)")
 set(TTIOM_BUN "" CACHE FILEPATH "bun, for the OR compliance test")
+set(TTIOM_QWEN4_UNSLOTH_DIR "" CACHE PATH "Unsloth's Qwen4-35B-A3B-GGUF directory (UD-Q4_K_XL/, MTP/)")
 
 set(TTIOM_TEST_TIMEOUT_FACTOR 1 CACHE STRING "Every test TIMEOUT is multiplied by this positive integer")
 if(NOT TTIOM_TEST_TIMEOUT_FACTOR MATCHES "^[1-9][0-9]*$")
@@ -25,4 +26,4 @@ option(TTIOM_TEST_TAKE_LOCKS "Each test with locks takes them through scripts/de
 # The path options in the order above, for ttiom_add_test().
 set_property(GLOBAL PROPERTY _ttiom_path_options
     TTIOM_MODEL TTIOM_DATA_DIR TTIOM_LOCK_DIR TTIOM_DEVICE_RESET
-    TTIOM_QWEN4_CHECKPOINT_DIR TTIOM_BUN)
+    TTIOM_QWEN4_CHECKPOINT_DIR TTIOM_BUN TTIOM_QWEN4_UNSLOTH_DIR)

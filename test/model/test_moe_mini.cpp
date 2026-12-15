@@ -146,7 +146,7 @@ const ttiom::moe::MoeShape& mini_shape() {
 
 int dim() { return mini_shape().dim; }
 int top_k() { return mini_shape().k; }
-int n_layers() { return mini_shape().layers; }
+int n_layers() { return mini_shape().backbone_layers; }
 int n_experts() { return mini_shape().experts; }
 
 // The uniform profile of the mini's dims, written once into the run's temp directory.
@@ -335,7 +335,7 @@ void check_emulation(const char* name, const Run& run, double bound, bool check_
 // The mini's shape, from its GGUF metadata, as the Spec states it.
 void check_shape() {
     const ttiom::moe::MoeShape& s = mini_shape();
-    REQUIRE(s.layers == 4);
+    REQUIRE(s.backbone_layers == 4);
     REQUIRE(s.experts == 4);
     REQUIRE(s.dim == 64);
     REQUIRE(s.inter == 64);

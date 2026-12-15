@@ -99,10 +99,11 @@ struct RunHooks {
     std::function<void(Subprocess&)> after_finals{};
 };
 
-// The warnings a model run may give: CACHE's two and reader_uncalibrated (a model never swept by
-// ttiom --calibrate-reader).
+// The warnings a model run may give: CACHE's two, reader_uncalibrated (a model never swept by
+// ttiom --calibrate-reader) and no_drafter (a --model without the Drafter layer, and no --drafter).
 inline bool allowed_warning(std::string_view code) {
-    return code == "promotion_failed" || code == "reader_cpus_ignored" || code == "reader_uncalibrated";
+    return code == "promotion_failed" || code == "reader_cpus_ignored" || code == "reader_uncalibrated" ||
+           code == "no_drafter";
 }
 
 inline nlohmann::json parse_line(const std::string& text, const char* stream) {

@@ -534,7 +534,7 @@ TEST_SUITE("wide_compact") {
             tmp = std::make_unique<ttiom::test::TempDir>();
             ttiom::test::moe::MoeStepOptions mo;
             mo.placement.profile.shipped = ttiom::test::moe::write_uniform_profile(
-                tmp->path("WIDE-COMPACT-uniform.profile"), shape.layers, shape.experts, shape.k);
+                tmp->path("WIDE-COMPACT-uniform.profile"), shape.backbone_layers, shape.experts, shape.k);
             kit = ttiom::test::moe::kit_or_skip(model, shape, mo);
             recorder = std::make_unique<VariantRecorder>(kit->step());
             return *recorder;

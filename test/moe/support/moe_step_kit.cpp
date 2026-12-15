@@ -124,10 +124,11 @@ MoeOptions kit_moe(MoeOptions o, KitHost host, const std::shared_ptr<std::promis
 
 // The caller's shape, checked against the GgufSet the backend and the Host Cache are sized from.
 const ttiom::moe::MoeShape& checked_shape(const GgufSet& model, const ttiom::moe::MoeShape& s) {
-    if (s.layers != model.layers() || s.experts != model.experts()) {
+    if (s.backbone_layers != model.layers() || s.experts != model.experts()) {
         throw std::logic_error(
-            "make_moe_step: the shape has " + std::to_string(s.layers) + " layers × " + std::to_string(s.experts) +
-            " experts, the GgufSet " + std::to_string(model.layers()) + " × " + std::to_string(model.experts()));
+            "make_moe_step: the shape has " + std::to_string(s.backbone_layers) + " layers × " +
+            std::to_string(s.experts) + " experts, the GgufSet " + std::to_string(model.layers()) + " × " +
+            std::to_string(model.experts()));
     }
     return s;
 }
@@ -235,7 +236,7 @@ std::unique_ptr<MoeStepKit> kit_or_skip(
 }
 
 placement::CardPlacement forced_placement(const ttiom::moe::MoeShape& shape, const std::vector<std::vector<int>>& hot) {
-    const int layers = shape.layers;
+    const int layers = shape.backbone_layers;
     if (std::cmp_not_equal(hot.size(), layers)) {
         throw std::invalid_argument(
             "forced_placement: " + std::to_string(hot.size()) + " layers, not " + std::to_string(layers));

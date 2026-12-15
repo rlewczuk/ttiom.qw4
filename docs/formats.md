@@ -78,8 +78,8 @@ One self-contained, standard `llama.cpp`-compatible `qwen4exp` GGUF v3 file (sin
   2. The sum of per-shard tensor counts equals `split.tensors.count` (for multi-shard sets).
   3. No tensor name is duplicated across shards.
   4. Shard 0 has `general.architecture == "qwen4exp"`; shards `> 0` have neither `general.architecture` nor any `qwen4exp.*` key.
-  5. `qwen4exp.block_count`, `qwen4exp.expert_count`, `qwen4exp.embedding_length`, and `qwen4exp.expert_feed_forward_length` are positive; trunk layer count `n_layer = block_count - nextn_predict_layers > 0`.
-  6. Every trunk layer `L ∈ 0 .. n_layer - 1` has `blk.<L>.ffn_down_exps.weight` (`ne = [moe_inter, hidden, experts]`) and either fused `blk.<L>.ffn_gate_up_exps.weight` (`ne = [hidden, 2 * moe_inter, experts]`) or split `blk.<L>.ffn_gate_exps.weight` + `blk.<L>.ffn_up_exps.weight` (`ne = [hidden, moe_inter, experts]` each).
+  5. `qwen4exp.block_count`, `qwen4exp.expert_count`, `qwen4exp.embedding_length`, and `qwen4exp.expert_feed_forward_length` are positive; trunk layer count `n_layer = block_count - nextn_predict_layers > 0`; `nextn_predict_layers` above 1 is refused (one MTP layer only). With `nextn_predict_layers` 1, layer `D = n_layer` is the **Drafter layer** when `blk.<D>.nextn.eh_proj.weight` exists (`GgufSet::drafter_layer()`); `layers()` stays `n_layer`.
+  6. Every trunk layer `L ∈ 0 .. n_layer - 1`, and the Drafter layer when there is one, has `blk.<L>.ffn_down_exps.weight` (`ne = [moe_inter, hidden, experts]`) and either fused `blk.<L>.ffn_gate_up_exps.weight` (`ne = [hidden, 2 * moe_inter, experts]`) or split `blk.<L>.ffn_gate_exps.weight` + `blk.<L>.ffn_up_exps.weight` (`ne = [hidden, moe_inter, experts]` each).
 
 ### Metadata keys
 
@@ -226,7 +226,7 @@ All tensor names match `src.ref/llama.cpp`'s `qwen4exp` model definition. Loader
   4. `blk.L.attn_qkv.weight` vs `blk.L.attn_q.weight` + `blk.L.attn_k.weight` + `blk.L.attn_v.weight` (QSA layers).
   5. `blk.L.ffn_gate_up_exps.weight` vs `blk.L.ffn_gate_exps.weight` + `blk.L.ffn_up_exps.weight` (routed experts, below).
 - **Optional tied `output.weight`**: if `output.weight` is absent, `DENSE` loads `token_embd.weight` as the LM head weight.
-- **Ignored MTP tensors**: optional `blk.<L>.nextn.*` tensors and any block `L >= num_hidden_layers` (when `qwen4exp.nextn_predict_layers > 0`) are ignored at load time. Vision tensors (`model.visual.*`) are excluded by `ttiom-convert`.
+- **The Drafter layer** (Qwen4's MTP layer, `blk.40.*`) is loaded from `--drafter`'s file when set, else from `--model`'s own Drafter layer, else not at all (`docs/engine.md` § Command line `--drafter`). A `--drafter` file opens **Drafter-only** (`GgufSet::Contents::drafter`): llama.cpp's MTP-only layout (Unsloth's `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`: `block_count` 41, `nextn_predict_layers` 1, only `blk.40.*`, `token_embd` and `output`) or a full GGUF, with the trunk checks of 6 skipped and the Drafter layer's experts checked; a file without a Drafter layer is refused. Its QSA layer tensors load as a Backbone QSA layer's (`layers.40.*`, the same transforms); `nextn.eh_proj` [2h, h] splits into `mtp.fc_embedding` (input columns 0 … h−1) and `mtp.fc_hidden` (h … 2h−1); `nextn.enorm` → `mtp.pre_fc_norm_embedding`, `nextn.hnorm` → `mtp.pre_fc_norm_hidden`, `nextn.hc_head_*` → `mtp.hyper_connection_mixer.*` (norms − 1 as the Backbone's); its routed experts go on the device as `DrafterExperts` (`docs/EXPERT-PLACEMENT.md` § 1). The Drafter's `token_embd`, `output` and any `nextn.embed_tokens` / `nextn.shared_head_*` are never loaded: it uses the Backbone's. Vision tensors (`model.visual.*`) are excluded by `ttiom-convert`.
 
 #### Drafter (MTP) tensors
 
@@ -389,7 +389,7 @@ The shipped profile (`usage-profile.shipped`) and the engine's `usage-profile.le
 
 - The count of expert e in layer l is the u64 at `header_bytes + 8 · (l · experts + e)`.
 - The file size is exactly `header_bytes + 8 · layers · experts`: 82,048 B.
-- Rows 0–39 are the Backbone layers. The layer count leaves room for the Drafter: rows 40 and up would be its layers. v1 files have 40 rows. A reader takes the layers and experts from `MoeShape` (Python's `usage_profile.check(path, layers, experts)`), uses rows 0 … layers − 1 and rejects files with fewer rows or other experts.
+- Rows 0–39 are the Backbone layers; row 40 is the Drafter's statistics. Files have 40 rows, and learned files written with a Drafter loaded (`ProfileOptions::drafter_layers` 1) have 41; a 40-row file loads with row 40 zero when there is a Drafter, and a 41-row one without a Drafter keeps rows 0–39 (its next save drops row 40). The Placement Policy reads rows 0–39 only. A reader takes the layers and experts from `MoeShape` (Python's `usage_profile.check(path, layers, experts)`), uses rows 0 … layers − 1 and rejects files with fewer rows or other experts.
 - Source: from the fp32 Teacher's router over Qwen's Calibration Set (`data/usage-profile-qwen4/`, source `ttiom-calibration-qwen4-1`; `docs/REFDATA.md` § Routing traces).
 - Every layer sums to k · tokens.
 - A newer minor version may enlarge the header; readers find the counts through `header_bytes`.

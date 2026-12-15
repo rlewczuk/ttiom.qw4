@@ -9,10 +9,17 @@
 namespace ttiom::models::qwen4 {
 
 // Builds the dense::GgufUploadPlan for a portable qwen4exp GgufSet: resolves all fused/split variants and tied
-// output.weight, ignores nextn MTP blocks (L >= args.num_hidden_layers), and wires per-tensor host page producers
-// applying Qwen4's on-the-fly transforms (norm -1, ssm_a -> A_log, V-head un-reorder, TT RoPE permutation,
-// down_inject fusion/tile-pad, conv1d transpose, and row-sliced chunking for lm_head.weight).
-// Throws std::invalid_argument if any required GGUF tensor is missing or has an incompatible shape.
+// output.weight, leaves out the Drafter's layer (L >= args.num_hidden_layers: qwen4_drafter_plan), and wires per-tensor
+// host page producers applying Qwen4's on-the-fly transforms (norm -1, ssm_a -> A_log, V-head un-reorder, TT RoPE
+// permutation, down_inject fusion/tile-pad, conv1d transpose, and row-sliced chunking for lm_head.weight). Throws
+// std::invalid_argument if any required GGUF tensor is missing or has an incompatible shape.
 dense::GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool engram);
+
+// The Drafter's dense plan from its source set (--model's own or a --drafter file), at the Backbone's shapes (`args`):
+// layer `drafter_layer`'s QSA layer tensors as a Backbone QSA layer's ("layers.D.*", the same transforms), and the
+// tops mtp.fc_embedding / mtp.fc_hidden (eh_proj's input columns 0..h-1 and h..2h-1, kn [h, h]),
+// mtp.pre_fc_norm_embedding (enorm), mtp.pre_fc_norm_hidden (hnorm) and mtp.hyper_connection_mixer.* (nextn.hc_head_*),
+// norms -1. Never token_embd or output: the Drafter uses the Backbone's.
+dense::GgufUploadPlan qwen4_drafter_plan(const GgufSet& source, const Qwen4Args& args, int drafter_layer);
 
 }  // namespace ttiom::models::qwen4

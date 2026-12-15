@@ -464,9 +464,10 @@ void check_args(const Qwen4Args& args, const dense::Config& config) {
     }
 }
 
-moe::MoeShape moe_shape(const Qwen4Args& args) {
+moe::MoeShape moe_shape(const Qwen4Args& args, int drafter_layers) {
     return moe::MoeShape{
-        .layers = args.num_hidden_layers,
+        .backbone_layers = args.num_hidden_layers,
+        .drafter_layers = drafter_layers,
         .experts = args.num_experts,
         .k = args.num_experts_per_tok,
         .dim = args.hidden_size,

@@ -20,7 +20,7 @@ namespace ttiom::test::host {
 
 // The dims, k and clamp of the fixtures' records, whatever their layers and experts.
 inline constexpr ttiom::moe::MoeShape large_shape{
-    .layers = 40, .experts = 384, .k = 6, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F};
+    .backbone_layers = 40, .experts = 384, .k = 6, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F};
 
 // The CPUs of the process's affinity, in ascending order.
 inline std::vector<int> allowed_cpus() {

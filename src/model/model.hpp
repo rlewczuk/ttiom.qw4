@@ -71,8 +71,8 @@ const engine::FakeCodec& fake_codec();
 
 class Recipe;
 
-// The layer recipe of the portable GgufSet.
-std::unique_ptr<Recipe> open_recipe(const GgufSet&, const dense::Config&);
+// The layer recipe of the portable GgufSet, with the Drafter of `drafter` (RecipeOptions::drafter) when not null.
+std::unique_ptr<Recipe> open_recipe(const GgufSet&, const dense::Config&, const GgufSet* drafter = nullptr);
 
 // The Engram hashing of the portable GgufSet.
 std::unique_ptr<engram::HashPolicy> engram_policy(const GgufSet&);

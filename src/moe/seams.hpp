@@ -22,6 +22,7 @@
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
+#include "ttiom/moe/drafter_experts.hpp"
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/trace.hpp"
 #include "ttiom/reader/reader.hpp"
@@ -151,6 +152,8 @@ public:
     // Tick.io: the reader's snapshot, on the Step Thread only; drive_rate_bps is valid until the next call.
     virtual placement::IoSnapshot io() = 0;
     virtual std::unique_ptr<CacheSeam> make_cache(const placement::CardPlacement&) = 0;  // the last device allocation
+    // The Drafter's experts from source's Drafter layer, on the device, filled (before budgets()); nullptr on fakes.
+    virtual std::unique_ptr<DrafterExperts> make_drafter(const GgufSet& source) = 0;
     virtual std::unique_ptr<ReaderSeam> make_reader() = 0;
     virtual std::unique_ptr<HostSeam> make_host(const placement::HostBudget&) = 0;  // the region, locked
 };

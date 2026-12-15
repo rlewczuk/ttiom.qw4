@@ -251,6 +251,43 @@ GgufTensorSpec make_plain_kn_spec(
             }};
 }
 
+// kn [K, N] from input columns [col_begin, col_begin + K) of a [K_total, N] tensor (rows are outputs): one half of
+// the Drafter's eh_proj ([embedding | hidden] inputs).
+GgufTensorSpec make_input_cols_kn_spec(
+    std::string internal_name,
+    std::string gguf_name,
+    std::uint32_t K_total,
+    std::uint32_t col_begin,
+    std::uint32_t K,
+    std::uint32_t N) {
+    return GgufTensorSpec{
+        .internal_name = std::move(internal_name),
+        .layer = -1,
+        .rows = K,
+        .cols = N,
+        .dtype = ttnn::DataType::BFLOAT16,
+        .produce_pages =
+            [gguf_name = std::move(gguf_name), K_total, col_begin, K, N](
+                const GgufSet& set, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                if (first_col >= N) {
+                    zero_tiles_bf16(K, padded_cols, out);
+                    return;
+                }
+                const std::uint32_t valid_n = std::min(N - first_col, padded_cols);
+                std::vector<std::byte> all_rows;
+                read_rows_bf16(set, require_tensor(set, gguf_name), K_total, first_col, valid_n, all_rows);
+                const std::size_t row_bytes = std::size_t{K} * sizeof(std::uint16_t);
+                std::vector<std::byte> rows(std::size_t{valid_n} * row_bytes);
+                for (std::uint32_t r = 0; r < valid_n; ++r) {
+                    std::memcpy(
+                        rows.data() + (std::size_t{r} * row_bytes),
+                        all_rows.data() + ((std::size_t{r} * K_total) + col_begin) * sizeof(std::uint16_t),
+                        row_bytes);
+                }
+                dense::tilize_kn_bf16(rows, K, valid_n, padded_cols, out);
+            }};
+}
+
 GgufTensorSpec make_norm_spec(
     std::string internal_name,
     int layer,
@@ -350,9 +387,13 @@ GgufTensorSpec make_down_inject_spec(
             }};
 }
 
-}  // namespace
+struct PlanDims {
+    std::uint32_t hidden, hc_count, hc_lowrank, K_hc, vocab, n_exp, shared_inter;
+    std::uint32_t nk, nv, kd, vd, conv_t, k_dim, v_dim, qkv_dim;
+    std::uint32_t nh, nkv, hd, rope_r, ix_nh, ix_nkv, ix_hd;
+};
 
-GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool engram) {
+PlanDims plan_dims(const Qwen4Args& args) {
     if (args.num_hidden_layers <= 0 || args.layer_types.size() != static_cast<std::size_t>(args.num_hidden_layers)) {
         throw std::invalid_argument("qwen4 gguf: invalid Qwen4Args layer_types");
     }
@@ -388,6 +429,461 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
     if (rope_r == 0U || rope_r % 2U != 0U || rope_r > hd || rope_r > ix_hd) {
         throw std::invalid_argument("qwen4 gguf: invalid rotary width");
     }
+    return {hidden, hc_count, hc_lowrank, K_hc,    vocab, n_exp, shared_inter, nk,     nv,    kd,     vd,
+            conv_t, k_dim,    v_dim,      qkv_dim, nh,    nkv,   hd,           rope_r, ix_nh, ix_nkv, ix_hd};
+}
+
+// One layer's dense tensors under "layers.L.": its hyper-connections, router and shared expert, GDN (`linear`) or
+// QSA attention, and its Engram projections (`engram`). The Backbone's layers and the Drafter's share it.
+void add_layer_specs(
+    GgufUploadPlan& plan,
+    const GgufSet& set,
+    const Qwen4Args& args,
+    const PlanDims& dims,
+    int L,
+    bool linear,
+    bool engram) {
+    const std::uint32_t hidden = dims.hidden;
+    const std::uint32_t hc_count = dims.hc_count;
+    const std::uint32_t hc_lowrank = dims.hc_lowrank;
+    const std::uint32_t K_hc = dims.K_hc;
+    const std::uint32_t n_exp = dims.n_exp;
+    const std::uint32_t shared_inter = dims.shared_inter;
+    const std::uint32_t nk = dims.nk;
+    const std::uint32_t nv = dims.nv;
+    const std::uint32_t vd = dims.vd;
+    const std::uint32_t conv_t = dims.conv_t;
+    const std::uint32_t k_dim = dims.k_dim;
+    const std::uint32_t v_dim = dims.v_dim;
+    const std::uint32_t qkv_dim = dims.qkv_dim;
+    const std::uint32_t nh = dims.nh;
+    const std::uint32_t nkv = dims.nkv;
+    const std::uint32_t hd = dims.hd;
+    const std::uint32_t rope_r = dims.rope_r;
+    const std::uint32_t ix_nh = dims.ix_nh;
+    const std::uint32_t ix_nkv = dims.ix_nkv;
+    const std::uint32_t ix_hd = dims.ix_hd;
+    const std::string blk = "blk." + std::to_string(L) + ".";
+    const std::string lp = "layers." + std::to_string(L) + ".";
+
+    // Hyper-connections (attn & mlp).
+    for (const auto& [hc_int, hc_gguf] :
+         {std::pair{"attn_hyper_connection.", "hc_attn"}, std::pair{"mlp_hyper_connection.", "hc_ffn"}}) {
+        const std::string norm_name = blk + hc_gguf + "_norm.weight";
+        check_norm_shape(*require_tensor(set, norm_name).info, K_hc, hidden, hc_count);
+        plan.tensors.push_back(
+            make_norm_spec(lp + hc_int + "hc_norm.weight", L, norm_name, K_hc, hidden, hc_count, true));
+
+        plan.tensors.push_back(make_down_inject_spec(
+            set, lp + hc_int + "down_inject.weight", L, blk + hc_gguf, K_hc, hc_lowrank, hc_count));
+
+        const std::string up_name = blk + hc_gguf + "_up.weight";
+        check_2d_shape(*require_tensor(set, up_name).info, hc_lowrank, K_hc);
+        plan.tensors.push_back(
+            make_plain_kn_spec(lp + hc_int + "input_mix_weight_up.weight", L, up_name, hc_lowrank, K_hc));
+    }
+
+    // Router & shared expert.
+    check_2d_shape(*require_tensor(set, blk + "ffn_gate_inp.weight").info, hidden, n_exp);
+    plan.tensors.push_back(make_plain_kn_spec(lp + "mlp.gate.weight", L, blk + "ffn_gate_inp.weight", hidden, n_exp));
+
+    check_2d_shape(*require_tensor(set, blk + "ffn_gate_inp_shexp.weight").info, hidden, 1U, /*allow_1d=*/true);
+    plan.tensors.push_back(
+        make_plain_kn_spec(lp + "mlp.shared_expert_gate.weight", L, blk + "ffn_gate_inp_shexp.weight", hidden, 1U));
+
+    check_2d_shape(*require_tensor(set, blk + "ffn_gate_shexp.weight").info, hidden, shared_inter);
+    plan.tensors.push_back(make_plain_kn_spec(
+        lp + "mlp.shared_expert.gate_proj.weight", L, blk + "ffn_gate_shexp.weight", hidden, shared_inter));
+
+    check_2d_shape(*require_tensor(set, blk + "ffn_up_shexp.weight").info, hidden, shared_inter);
+    plan.tensors.push_back(make_plain_kn_spec(
+        lp + "mlp.shared_expert.up_proj.weight", L, blk + "ffn_up_shexp.weight", hidden, shared_inter));
+
+    check_2d_shape(*require_tensor(set, blk + "ffn_down_shexp.weight").info, shared_inter, hidden);
+    plan.tensors.push_back(make_plain_kn_spec(
+        lp + "mlp.shared_expert.down_proj.weight", L, blk + "ffn_down_shexp.weight", shared_inter, hidden));
+
+    if (linear) {
+        // GDN: attn_qkv_gate (fused) vs attn_qkv + attn_gate (split).
+        const bool fused_qkvz = set.find(blk + "attn_qkv_gate.weight").has_value();
+        const std::string qkv_src = fused_qkvz ? (blk + "attn_qkv_gate.weight") : (blk + "attn_qkv.weight");
+        const std::string z_src = fused_qkvz ? (blk + "attn_qkv_gate.weight") : (blk + "attn_gate.weight");
+        if (fused_qkvz) {
+            check_2d_shape(*require_tensor(set, qkv_src).info, hidden, qkv_dim + v_dim);
+        } else {
+            check_2d_shape(*require_tensor(set, qkv_src).info, hidden, qkv_dim);
+            check_2d_shape(*require_tensor(set, z_src).info, hidden, v_dim);
+        }
+
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "linear_attn.in_proj_qkv.weight",
+            .layer = L,
+            .rows = hidden,
+            .cols = qkv_dim,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [qkv_src, hidden, k_dim, v_dim, qkv_dim, nk, nv, vd](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    std::vector<std::byte> raw;
+                    read_rows_bf16(s, require_tensor(s, qkv_src), hidden, 0, qkv_dim, raw);
+                    const std::size_t row_bytes = std::size_t{hidden} * sizeof(std::uint16_t);
+                    std::vector<std::byte> reordered = raw;
+                    unreorder_v_heads_blocks(
+                        reordered.data() + (std::size_t{2U * k_dim} * row_bytes),
+                        raw.data() + (std::size_t{2U * k_dim} * row_bytes),
+                        nk,
+                        nv,
+                        std::size_t{vd} * row_bytes);
+                    slice_kn_bf16(reordered, hidden, qkv_dim, first_col, padded_cols, out);
+                }});
+
+        const std::uint32_t z_row_off = fused_qkvz ? qkv_dim : 0U;
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "linear_attn.in_proj_z.weight",
+            .layer = L,
+            .rows = hidden,
+            .cols = v_dim,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [z_src, z_row_off, hidden, v_dim, nk, nv, vd](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    std::vector<std::byte> raw;
+                    read_rows_bf16(s, require_tensor(s, z_src), hidden, z_row_off, v_dim, raw);
+                    const std::size_t row_bytes = std::size_t{hidden} * sizeof(std::uint16_t);
+                    std::vector<std::byte> reordered(raw.size());
+                    unreorder_v_heads_blocks(reordered.data(), raw.data(), nk, nv, std::size_t{vd} * row_bytes);
+                    slice_kn_bf16(reordered, hidden, v_dim, first_col, padded_cols, out);
+                }});
+
+        // GDN conv1d: channel-major [qkv_dim, T] -> un-reorder V channels -> tap-major [T, qkv_dim] nk.
+        const std::string conv_name = blk + "ssm_conv1d.weight";
+        check_conv1d_shape(*require_tensor(set, conv_name).info, conv_t, qkv_dim);
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "linear_attn.conv1d.weight",
+            .layer = L,
+            .rows = conv_t,
+            .cols = qkv_dim,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [conv_name, conv_t, k_dim, qkv_dim, nk, nv, vd](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    if (first_col != 0U || padded_cols != qkv_dim) {
+                        throw std::invalid_argument("qwen4 gguf: conv1d does not support column slicing");
+                    }
+                    std::vector<float> chan_major;
+                    read_rows_f32(s, require_tensor(s, conv_name), conv_t, 0, qkv_dim, chan_major);
+                    std::vector<float> reordered = chan_major;
+                    unreorder_v_heads_blocks(
+                        reordered.data() + (std::size_t{2U * k_dim} * conv_t),
+                        chan_major.data() + (std::size_t{2U * k_dim} * conv_t),
+                        nk,
+                        nv,
+                        std::size_t{vd} * conv_t);
+                    std::vector<float> tap_major(std::size_t{conv_t} * qkv_dim);
+                    for (std::uint32_t c = 0; c < qkv_dim; ++c) {
+                        for (std::uint32_t t = 0; t < conv_t; ++t) {
+                            tap_major[(std::size_t{t} * qkv_dim) + c] = reordered[(std::size_t{c} * conv_t) + t];
+                        }
+                    }
+                    dense::tilize_nk_f32_to_bf16(tap_major, conv_t, qkv_dim, out);
+                }});
+
+        // GDN dt_bias: [nv] -> un-reorder V heads -> nk [1, nv].
+        const std::string dt_name = blk + "ssm_dt.bias";
+        check_norm_shape(*require_tensor(set, dt_name).info, nv, nv, 1U);
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "linear_attn.dt_bias",
+            .layer = L,
+            .rows = 1,
+            .cols = nv,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [dt_name, nk, nv](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    if (first_col != 0U || padded_cols != nv) {
+                        throw std::invalid_argument("qwen4 gguf: dt_bias does not support column slicing");
+                    }
+                    std::vector<float> raw;
+                    read_rows_f32(s, require_tensor(s, dt_name), nv, 0, 1, raw);
+                    std::vector<float> reordered(nv);
+                    unreorder_v_heads_blocks(reordered.data(), raw.data(), nk, nv, 1U);
+                    dense::tilize_nk_f32_to_bf16(reordered, 1U, nv, out);
+                }});
+
+        // GDN ssm_a (-exp(A_log)) -> log(-v) -> un-reorder V heads -> nk [1, nv].
+        const std::string a_name = blk + "ssm_a";
+        check_norm_shape(*require_tensor(set, a_name).info, nv, nv, 1U);
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "linear_attn.A_log",
+            .layer = L,
+            .rows = 1,
+            .cols = nv,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [a_name, nk, nv](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    if (first_col != 0U || padded_cols != nv) {
+                        throw std::invalid_argument("qwen4 gguf: ssm_a does not support column slicing");
+                    }
+                    std::vector<float> raw;
+                    read_rows_f32(s, require_tensor(s, a_name), nv, 0, 1, raw);
+                    for (float& v : raw) {
+                        if (!(v < 0.0f)) {
+                            throw std::invalid_argument("qwen4 gguf: " + a_name + " must be strictly negative");
+                        }
+                        v = dense::canonicalize_f32_finite(std::log(-v));
+                    }
+                    std::vector<float> reordered(nv);
+                    unreorder_v_heads_blocks(reordered.data(), raw.data(), nk, nv, 1U);
+                    dense::tilize_nk_f32_to_bf16(reordered, 1U, nv, out);
+                }});
+
+        // GDN ssm_beta_alpha (fused) vs ssm_beta + ssm_alpha (split).
+        const bool fused_ba = set.find(blk + "ssm_beta_alpha.weight").has_value();
+        const std::string b_src = fused_ba ? (blk + "ssm_beta_alpha.weight") : (blk + "ssm_beta.weight");
+        const std::string a_src = fused_ba ? (blk + "ssm_beta_alpha.weight") : (blk + "ssm_alpha.weight");
+        if (fused_ba) {
+            check_2d_shape(*require_tensor(set, b_src).info, hidden, 2U * nv);
+        } else {
+            check_2d_shape(*require_tensor(set, b_src).info, hidden, nv);
+            check_2d_shape(*require_tensor(set, a_src).info, hidden, nv);
+        }
+        const auto add_ba = [&](std::string int_name, std::string src_name, std::uint32_t row_off) {
+            plan.tensors.push_back(GgufTensorSpec{
+                .internal_name = std::move(int_name),
+                .layer = L,
+                .rows = hidden,
+                .cols = nv,
+                .dtype = ttnn::DataType::BFLOAT16,
+                .produce_pages = [src_name = std::move(src_name), row_off, hidden, nk, nv](
+                                     const GgufSet& s,
+                                     std::uint32_t first_col,
+                                     std::uint32_t padded_cols,
+                                     std::vector<std::byte>& out) {
+                    std::vector<std::byte> raw;
+                    read_rows_bf16(s, require_tensor(s, src_name), hidden, row_off, nv, raw);
+                    const std::size_t row_bytes = std::size_t{hidden} * sizeof(std::uint16_t);
+                    std::vector<std::byte> reordered(raw.size());
+                    unreorder_v_heads_blocks(reordered.data(), raw.data(), nk, nv, row_bytes);
+                    slice_kn_bf16(reordered, hidden, nv, first_col, padded_cols, out);
+                }});
+        };
+        add_ba(lp + "linear_attn.in_proj_b.weight", b_src, 0U);
+        add_ba(lp + "linear_attn.in_proj_a.weight", a_src, fused_ba ? nv : 0U);
+
+        // GDN ssm_norm.weight: verbatim (no -1).
+        check_norm_shape(*require_tensor(set, blk + "ssm_norm.weight").info, vd, vd, 1U);
+        plan.tensors.push_back(
+            make_norm_spec(lp + "linear_attn.norm.weight", L, blk + "ssm_norm.weight", vd, vd, 1U, false));
+
+        // GDN ssm_out.weight: [v_dim, hidden] -> un-reorder V heads along K (input) dim -> kn [v_dim, hidden].
+        const std::string out_name = blk + "ssm_out.weight";
+        check_2d_shape(*require_tensor(set, out_name).info, v_dim, hidden);
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "linear_attn.out_proj.weight",
+            .layer = L,
+            .rows = v_dim,
+            .cols = hidden,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [out_name, v_dim, hidden, nk, nv, vd](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    if (first_col >= hidden) {
+                        zero_tiles_bf16(v_dim, padded_cols, out);
+                        return;
+                    }
+                    const std::uint32_t valid_n = std::min(hidden - first_col, padded_cols);
+                    std::vector<std::byte> raw;
+                    read_rows_bf16(s, require_tensor(s, out_name), v_dim, first_col, valid_n, raw);
+                    const std::size_t row_bytes = std::size_t{v_dim} * sizeof(std::uint16_t);
+                    const std::size_t head_bytes = std::size_t{vd} * sizeof(std::uint16_t);
+                    std::vector<std::byte> reordered(raw.size());
+                    for (std::uint32_t row = 0; row < valid_n; ++row) {
+                        unreorder_v_heads_blocks(
+                            reordered.data() + (std::size_t{row} * row_bytes),
+                            raw.data() + (std::size_t{row} * row_bytes),
+                            nk,
+                            nv,
+                            head_bytes);
+                    }
+                    dense::tilize_kn_bf16(reordered, v_dim, valid_n, padded_cols, out);
+                }});
+    } else {
+        // QSA: attn_qkv (fused) vs attn_q + attn_k + attn_v (split).
+        const std::uint32_t q_rows = 2U * nh * hd;
+        const std::uint32_t kv_rows = nkv * hd;
+        const bool fused_qkv = set.find(blk + "attn_qkv.weight").has_value();
+        const std::string q_src = fused_qkv ? (blk + "attn_qkv.weight") : (blk + "attn_q.weight");
+        const std::string k_src = fused_qkv ? (blk + "attn_qkv.weight") : (blk + "attn_k.weight");
+        const std::string v_src = fused_qkv ? (blk + "attn_qkv.weight") : (blk + "attn_v.weight");
+        if (fused_qkv) {
+            check_2d_shape(*require_tensor(set, q_src).info, hidden, q_rows + (2U * kv_rows));
+        } else {
+            check_2d_shape(*require_tensor(set, q_src).info, hidden, q_rows);
+            check_2d_shape(*require_tensor(set, k_src).info, hidden, kv_rows);
+            check_2d_shape(*require_tensor(set, v_src).info, hidden, kv_rows);
+        }
+
+        // q_proj: per-head TT RoPE on q-half only, gate-half untouched.
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "self_attn.q_proj.weight",
+            .layer = L,
+            .rows = hidden,
+            .cols = q_rows,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [q_src, hidden, q_rows, nh, hd, rope_r](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    std::vector<float> rows;
+                    read_rows_f32(s, require_tensor(s, q_src), hidden, 0, q_rows, rows);
+                    rope_permute_rows(rows, nh, hd, 2U * hd, rope_r, hidden);
+                    slice_kn_f32_to_bf16(rows, hidden, q_rows, first_col, padded_cols, out);
+                }});
+
+        // k_proj: per-head TT RoPE on all nkv heads.
+        const std::uint32_t k_off = fused_qkv ? q_rows : 0U;
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "self_attn.k_proj.weight",
+            .layer = L,
+            .rows = hidden,
+            .cols = kv_rows,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [k_src, k_off, hidden, kv_rows, nkv, hd, rope_r](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    std::vector<float> rows;
+                    read_rows_f32(s, require_tensor(s, k_src), hidden, k_off, kv_rows, rows);
+                    rope_permute_rows(rows, nkv, hd, hd, rope_r, hidden);
+                    slice_kn_f32_to_bf16(rows, hidden, kv_rows, first_col, padded_cols, out);
+                }});
+
+        // v_proj: no RoPE.
+        const std::uint32_t v_off = fused_qkv ? (q_rows + kv_rows) : 0U;
+        plan.tensors.push_back(make_plain_kn_spec(lp + "self_attn.v_proj.weight", L, v_src, hidden, kv_rows, v_off));
+
+        // o_proj.
+        check_2d_shape(*require_tensor(set, blk + "attn_output.weight").info, nh * hd, hidden);
+        plan.tensors.push_back(
+            make_plain_kn_spec(lp + "self_attn.o_proj.weight", L, blk + "attn_output.weight", nh * hd, hidden));
+
+        // q_norm & k_norm: -1 + TT RoPE.
+        check_norm_shape(*require_tensor(set, blk + "attn_q_norm.weight").info, hd, hd, 1U);
+        plan.tensors.push_back(
+            make_norm_spec(lp + "self_attn.q_norm.weight", L, blk + "attn_q_norm.weight", hd, hd, 1U, true, rope_r));
+
+        check_norm_shape(*require_tensor(set, blk + "attn_k_norm.weight").info, hd, hd, 1U);
+        plan.tensors.push_back(
+            make_norm_spec(lp + "self_attn.k_norm.weight", L, blk + "attn_k_norm.weight", hd, hd, 1U, true, rope_r));
+
+        // indexer.index_qk_proj: concat(indexer.q_proj, indexer.k_proj) + per-head TT RoPE.
+        const std::string ix_q_src = blk + "indexer.q_proj.weight";
+        const std::string ix_k_src = blk + "indexer.k_proj.weight";
+        const std::uint32_t ix_q_rows = ix_nh * ix_hd;
+        const std::uint32_t ix_k_rows = ix_nkv * ix_hd;
+        const std::uint32_t ix_qk_rows = ix_q_rows + ix_k_rows;
+        check_2d_shape(*require_tensor(set, ix_q_src).info, hidden, ix_q_rows);
+        check_2d_shape(*require_tensor(set, ix_k_src).info, hidden, ix_k_rows);
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "self_attn.indexer.index_qk_proj.weight",
+            .layer = L,
+            .rows = hidden,
+            .cols = ix_qk_rows,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [ix_q_src, ix_k_src, hidden, ix_q_rows, ix_k_rows, ix_qk_rows, ix_nh, ix_nkv, ix_hd, rope_r](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    std::vector<float> q_part;
+                    std::vector<float> k_part;
+                    read_rows_f32(s, require_tensor(s, ix_q_src), hidden, 0, ix_q_rows, q_part);
+                    read_rows_f32(s, require_tensor(s, ix_k_src), hidden, 0, ix_k_rows, k_part);
+                    std::vector<float> combined;
+                    combined.reserve(q_part.size() + k_part.size());
+                    combined.insert(combined.end(), q_part.begin(), q_part.end());
+                    combined.insert(combined.end(), k_part.begin(), k_part.end());
+                    rope_permute_rows(combined, ix_nh + ix_nkv, ix_hd, ix_hd, rope_r, hidden);
+                    slice_kn_f32_to_bf16(combined, hidden, ix_qk_rows, first_col, padded_cols, out);
+                }});
+
+        // indexer.q_layernorm & k_layernorm: -1 + TT RoPE.
+        check_norm_shape(*require_tensor(set, blk + "indexer.q_norm.weight").info, ix_hd, ix_hd, 1U);
+        plan.tensors.push_back(make_norm_spec(
+            lp + "self_attn.indexer.q_layernorm.weight",
+            L,
+            blk + "indexer.q_norm.weight",
+            ix_hd,
+            ix_hd,
+            1U,
+            true,
+            rope_r));
+
+        check_norm_shape(*require_tensor(set, blk + "indexer.k_norm.weight").info, ix_hd, ix_hd, 1U);
+        plan.tensors.push_back(make_norm_spec(
+            lp + "self_attn.indexer.k_layernorm.weight",
+            L,
+            blk + "indexer.k_norm.weight",
+            ix_hd,
+            ix_hd,
+            1U,
+            true,
+            rope_r));
+    }
+
+    // PLE / Engram dense tensors on engram_layers when enabled.
+    if (engram) {
+        const auto ple_d = static_cast<std::uint32_t>(args.ple_embed_dim);
+        const auto ple_t = static_cast<std::uint32_t>(args.ple_conv_kernel_size);
+
+        check_2d_shape(*require_tensor(set, blk + "ple_key.weight").info, ple_d, K_hc);
+        plan.tensors.push_back(make_plain_kn_spec(lp + "ple.key_proj.weight", L, blk + "ple_key.weight", ple_d, K_hc));
+
+        check_2d_shape(*require_tensor(set, blk + "ple_value.weight").info, ple_d, hidden);
+        plan.tensors.push_back(
+            make_plain_kn_spec(lp + "ple.value_proj.weight", L, blk + "ple_value.weight", ple_d, hidden));
+
+        for (const auto& [int_n, gguf_n] :
+             {std::pair{"ple.norm_key.weight", "ple_norm_key.weight"},
+              std::pair{"ple.norm_query.weight", "ple_norm_query.weight"},
+              std::pair{"ple.norm_conv.weight", "ple_norm_conv.weight"}}) {
+            check_norm_shape(*require_tensor(set, blk + gguf_n).info, K_hc, hidden, hc_count);
+            plan.tensors.push_back(make_norm_spec(lp + int_n, L, blk + gguf_n, K_hc, hidden, hc_count, true));
+        }
+
+        const std::string pconv = blk + "ple_conv1d.weight";
+        check_conv1d_shape(*require_tensor(set, pconv).info, ple_t, K_hc);
+        plan.tensors.push_back(GgufTensorSpec{
+            .internal_name = lp + "ple.conv1d.weight",
+            .layer = L,
+            .rows = ple_t,
+            .cols = K_hc,
+            .dtype = ttnn::DataType::BFLOAT16,
+            .produce_pages =
+                [pconv, ple_t, K_hc](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    if (first_col != 0U || padded_cols != K_hc) {
+                        throw std::invalid_argument("qwen4 gguf: ple_conv1d does not support column slicing");
+                    }
+                    std::vector<float> chan_major;
+                    read_rows_f32(s, require_tensor(s, pconv), ple_t, 0, K_hc, chan_major);
+                    std::vector<float> tap_major(std::size_t{ple_t} * K_hc);
+                    for (std::uint32_t c = 0; c < K_hc; ++c) {
+                        for (std::uint32_t t = 0; t < ple_t; ++t) {
+                            tap_major[(std::size_t{t} * K_hc) + c] = chan_major[(std::size_t{c} * ple_t) + t];
+                        }
+                    }
+                    dense::tilize_nk_f32_to_bf16(tap_major, ple_t, K_hc, out);
+                }});
+    }
+}
+
+}  // namespace
+
+GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool engram) {
+    const PlanDims dims = plan_dims(args);
+    const std::uint32_t hidden = dims.hidden;
+    const std::uint32_t hc_count = dims.hc_count;
+    const std::uint32_t hc_lowrank = dims.hc_lowrank;
+    const std::uint32_t K_hc = dims.K_hc;
+    const std::uint32_t vocab = dims.vocab;
 
     GgufUploadPlan plan;
     plan.top = {
@@ -415,444 +911,61 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
             "hyper_connection_mixer.input_mix_weight_up.weight", -1, "output_hc_up.weight", hc_lowrank, K_hc));
     }
 
-    // ---- Per-layer trunk tensors (0 .. num_hidden_layers - 1; MTP blocks L >= num_hidden_layers ignored) ----
+    // ---- Per-layer trunk tensors (0 .. num_hidden_layers - 1; the Drafter's layer is qwen4_drafter_plan's) ----
     for (int L = 0; L < args.num_hidden_layers; ++L) {
-        const std::string blk = "blk." + std::to_string(L) + ".";
-        const std::string lp = "layers." + std::to_string(L) + ".";
-
-        // Hyper-connections (attn & mlp).
-        for (const auto& [hc_int, hc_gguf] :
-             {std::pair{"attn_hyper_connection.", "hc_attn"}, std::pair{"mlp_hyper_connection.", "hc_ffn"}}) {
-            const std::string norm_name = blk + hc_gguf + "_norm.weight";
-            check_norm_shape(*require_tensor(set, norm_name).info, K_hc, hidden, hc_count);
-            plan.tensors.push_back(
-                make_norm_spec(lp + hc_int + "hc_norm.weight", L, norm_name, K_hc, hidden, hc_count, true));
-
-            plan.tensors.push_back(make_down_inject_spec(
-                set, lp + hc_int + "down_inject.weight", L, blk + hc_gguf, K_hc, hc_lowrank, hc_count));
-
-            const std::string up_name = blk + hc_gguf + "_up.weight";
-            check_2d_shape(*require_tensor(set, up_name).info, hc_lowrank, K_hc);
-            plan.tensors.push_back(
-                make_plain_kn_spec(lp + hc_int + "input_mix_weight_up.weight", L, up_name, hc_lowrank, K_hc));
-        }
-
-        // Router & shared expert.
-        check_2d_shape(*require_tensor(set, blk + "ffn_gate_inp.weight").info, hidden, n_exp);
-        plan.tensors.push_back(
-            make_plain_kn_spec(lp + "mlp.gate.weight", L, blk + "ffn_gate_inp.weight", hidden, n_exp));
-
-        check_2d_shape(*require_tensor(set, blk + "ffn_gate_inp_shexp.weight").info, hidden, 1U, /*allow_1d=*/true);
-        plan.tensors.push_back(
-            make_plain_kn_spec(lp + "mlp.shared_expert_gate.weight", L, blk + "ffn_gate_inp_shexp.weight", hidden, 1U));
-
-        check_2d_shape(*require_tensor(set, blk + "ffn_gate_shexp.weight").info, hidden, shared_inter);
-        plan.tensors.push_back(make_plain_kn_spec(
-            lp + "mlp.shared_expert.gate_proj.weight", L, blk + "ffn_gate_shexp.weight", hidden, shared_inter));
-
-        check_2d_shape(*require_tensor(set, blk + "ffn_up_shexp.weight").info, hidden, shared_inter);
-        plan.tensors.push_back(make_plain_kn_spec(
-            lp + "mlp.shared_expert.up_proj.weight", L, blk + "ffn_up_shexp.weight", hidden, shared_inter));
-
-        check_2d_shape(*require_tensor(set, blk + "ffn_down_shexp.weight").info, shared_inter, hidden);
-        plan.tensors.push_back(make_plain_kn_spec(
-            lp + "mlp.shared_expert.down_proj.weight", L, blk + "ffn_down_shexp.weight", shared_inter, hidden));
-
-        if (args.layer_types[static_cast<std::size_t>(L)] == "linear_attention") {
-            // GDN: attn_qkv_gate (fused) vs attn_qkv + attn_gate (split).
-            const bool fused_qkvz = set.find(blk + "attn_qkv_gate.weight").has_value();
-            const std::string qkv_src = fused_qkvz ? (blk + "attn_qkv_gate.weight") : (blk + "attn_qkv.weight");
-            const std::string z_src = fused_qkvz ? (blk + "attn_qkv_gate.weight") : (blk + "attn_gate.weight");
-            if (fused_qkvz) {
-                check_2d_shape(*require_tensor(set, qkv_src).info, hidden, qkv_dim + v_dim);
-            } else {
-                check_2d_shape(*require_tensor(set, qkv_src).info, hidden, qkv_dim);
-                check_2d_shape(*require_tensor(set, z_src).info, hidden, v_dim);
-            }
-
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "linear_attn.in_proj_qkv.weight",
-                .layer = L,
-                .rows = hidden,
-                .cols = qkv_dim,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages = [qkv_src, hidden, k_dim, v_dim, qkv_dim, nk, nv, vd](
-                                     const GgufSet& s,
-                                     std::uint32_t first_col,
-                                     std::uint32_t padded_cols,
-                                     std::vector<std::byte>& out) {
-                    std::vector<std::byte> raw;
-                    read_rows_bf16(s, require_tensor(s, qkv_src), hidden, 0, qkv_dim, raw);
-                    const std::size_t row_bytes = std::size_t{hidden} * sizeof(std::uint16_t);
-                    std::vector<std::byte> reordered = raw;
-                    unreorder_v_heads_blocks(
-                        reordered.data() + (std::size_t{2U * k_dim} * row_bytes),
-                        raw.data() + (std::size_t{2U * k_dim} * row_bytes),
-                        nk,
-                        nv,
-                        std::size_t{vd} * row_bytes);
-                    slice_kn_bf16(reordered, hidden, qkv_dim, first_col, padded_cols, out);
-                }});
-
-            const std::uint32_t z_row_off = fused_qkvz ? qkv_dim : 0U;
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "linear_attn.in_proj_z.weight",
-                .layer = L,
-                .rows = hidden,
-                .cols = v_dim,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages = [z_src, z_row_off, hidden, v_dim, nk, nv, vd](
-                                     const GgufSet& s,
-                                     std::uint32_t first_col,
-                                     std::uint32_t padded_cols,
-                                     std::vector<std::byte>& out) {
-                    std::vector<std::byte> raw;
-                    read_rows_bf16(s, require_tensor(s, z_src), hidden, z_row_off, v_dim, raw);
-                    const std::size_t row_bytes = std::size_t{hidden} * sizeof(std::uint16_t);
-                    std::vector<std::byte> reordered(raw.size());
-                    unreorder_v_heads_blocks(reordered.data(), raw.data(), nk, nv, std::size_t{vd} * row_bytes);
-                    slice_kn_bf16(reordered, hidden, v_dim, first_col, padded_cols, out);
-                }});
-
-            // GDN conv1d: channel-major [qkv_dim, T] -> un-reorder V channels -> tap-major [T, qkv_dim] nk.
-            const std::string conv_name = blk + "ssm_conv1d.weight";
-            check_conv1d_shape(*require_tensor(set, conv_name).info, conv_t, qkv_dim);
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "linear_attn.conv1d.weight",
-                .layer = L,
-                .rows = conv_t,
-                .cols = qkv_dim,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages = [conv_name, conv_t, k_dim, qkv_dim, nk, nv, vd](
-                                     const GgufSet& s,
-                                     std::uint32_t first_col,
-                                     std::uint32_t padded_cols,
-                                     std::vector<std::byte>& out) {
-                    if (first_col != 0U || padded_cols != qkv_dim) {
-                        throw std::invalid_argument("qwen4 gguf: conv1d does not support column slicing");
-                    }
-                    std::vector<float> chan_major;
-                    read_rows_f32(s, require_tensor(s, conv_name), conv_t, 0, qkv_dim, chan_major);
-                    std::vector<float> reordered = chan_major;
-                    unreorder_v_heads_blocks(
-                        reordered.data() + (std::size_t{2U * k_dim} * conv_t),
-                        chan_major.data() + (std::size_t{2U * k_dim} * conv_t),
-                        nk,
-                        nv,
-                        std::size_t{vd} * conv_t);
-                    std::vector<float> tap_major(std::size_t{conv_t} * qkv_dim);
-                    for (std::uint32_t c = 0; c < qkv_dim; ++c) {
-                        for (std::uint32_t t = 0; t < conv_t; ++t) {
-                            tap_major[(std::size_t{t} * qkv_dim) + c] = reordered[(std::size_t{c} * conv_t) + t];
-                        }
-                    }
-                    dense::tilize_nk_f32_to_bf16(tap_major, conv_t, qkv_dim, out);
-                }});
-
-            // GDN dt_bias: [nv] -> un-reorder V heads -> nk [1, nv].
-            const std::string dt_name = blk + "ssm_dt.bias";
-            check_norm_shape(*require_tensor(set, dt_name).info, nv, nv, 1U);
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "linear_attn.dt_bias",
-                .layer = L,
-                .rows = 1,
-                .cols = nv,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages = [dt_name, nk, nv](
-                                     const GgufSet& s,
-                                     std::uint32_t first_col,
-                                     std::uint32_t padded_cols,
-                                     std::vector<std::byte>& out) {
-                    if (first_col != 0U || padded_cols != nv) {
-                        throw std::invalid_argument("qwen4 gguf: dt_bias does not support column slicing");
-                    }
-                    std::vector<float> raw;
-                    read_rows_f32(s, require_tensor(s, dt_name), nv, 0, 1, raw);
-                    std::vector<float> reordered(nv);
-                    unreorder_v_heads_blocks(reordered.data(), raw.data(), nk, nv, 1U);
-                    dense::tilize_nk_f32_to_bf16(reordered, 1U, nv, out);
-                }});
-
-            // GDN ssm_a (-exp(A_log)) -> log(-v) -> un-reorder V heads -> nk [1, nv].
-            const std::string a_name = blk + "ssm_a";
-            check_norm_shape(*require_tensor(set, a_name).info, nv, nv, 1U);
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "linear_attn.A_log",
-                .layer = L,
-                .rows = 1,
-                .cols = nv,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages = [a_name, nk, nv](
-                                     const GgufSet& s,
-                                     std::uint32_t first_col,
-                                     std::uint32_t padded_cols,
-                                     std::vector<std::byte>& out) {
-                    if (first_col != 0U || padded_cols != nv) {
-                        throw std::invalid_argument("qwen4 gguf: ssm_a does not support column slicing");
-                    }
-                    std::vector<float> raw;
-                    read_rows_f32(s, require_tensor(s, a_name), nv, 0, 1, raw);
-                    for (float& v : raw) {
-                        if (!(v < 0.0f)) {
-                            throw std::invalid_argument("qwen4 gguf: " + a_name + " must be strictly negative");
-                        }
-                        v = dense::canonicalize_f32_finite(std::log(-v));
-                    }
-                    std::vector<float> reordered(nv);
-                    unreorder_v_heads_blocks(reordered.data(), raw.data(), nk, nv, 1U);
-                    dense::tilize_nk_f32_to_bf16(reordered, 1U, nv, out);
-                }});
-
-            // GDN ssm_beta_alpha (fused) vs ssm_beta + ssm_alpha (split).
-            const bool fused_ba = set.find(blk + "ssm_beta_alpha.weight").has_value();
-            const std::string b_src = fused_ba ? (blk + "ssm_beta_alpha.weight") : (blk + "ssm_beta.weight");
-            const std::string a_src = fused_ba ? (blk + "ssm_beta_alpha.weight") : (blk + "ssm_alpha.weight");
-            if (fused_ba) {
-                check_2d_shape(*require_tensor(set, b_src).info, hidden, 2U * nv);
-            } else {
-                check_2d_shape(*require_tensor(set, b_src).info, hidden, nv);
-                check_2d_shape(*require_tensor(set, a_src).info, hidden, nv);
-            }
-            const auto add_ba = [&](std::string int_name, std::string src_name, std::uint32_t row_off) {
-                plan.tensors.push_back(GgufTensorSpec{
-                    .internal_name = std::move(int_name),
-                    .layer = L,
-                    .rows = hidden,
-                    .cols = nv,
-                    .dtype = ttnn::DataType::BFLOAT16,
-                    .produce_pages = [src_name = std::move(src_name), row_off, hidden, nk, nv](
-                                         const GgufSet& s,
-                                         std::uint32_t first_col,
-                                         std::uint32_t padded_cols,
-                                         std::vector<std::byte>& out) {
-                        std::vector<std::byte> raw;
-                        read_rows_bf16(s, require_tensor(s, src_name), hidden, row_off, nv, raw);
-                        const std::size_t row_bytes = std::size_t{hidden} * sizeof(std::uint16_t);
-                        std::vector<std::byte> reordered(raw.size());
-                        unreorder_v_heads_blocks(reordered.data(), raw.data(), nk, nv, row_bytes);
-                        slice_kn_bf16(reordered, hidden, nv, first_col, padded_cols, out);
-                    }});
-            };
-            add_ba(lp + "linear_attn.in_proj_b.weight", b_src, 0U);
-            add_ba(lp + "linear_attn.in_proj_a.weight", a_src, fused_ba ? nv : 0U);
-
-            // GDN ssm_norm.weight: verbatim (no -1).
-            check_norm_shape(*require_tensor(set, blk + "ssm_norm.weight").info, vd, vd, 1U);
-            plan.tensors.push_back(
-                make_norm_spec(lp + "linear_attn.norm.weight", L, blk + "ssm_norm.weight", vd, vd, 1U, false));
-
-            // GDN ssm_out.weight: [v_dim, hidden] -> un-reorder V heads along K (input) dim -> kn [v_dim, hidden].
-            const std::string out_name = blk + "ssm_out.weight";
-            check_2d_shape(*require_tensor(set, out_name).info, v_dim, hidden);
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "linear_attn.out_proj.weight",
-                .layer = L,
-                .rows = v_dim,
-                .cols = hidden,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages = [out_name, v_dim, hidden, nk, nv, vd](
-                                     const GgufSet& s,
-                                     std::uint32_t first_col,
-                                     std::uint32_t padded_cols,
-                                     std::vector<std::byte>& out) {
-                    if (first_col >= hidden) {
-                        zero_tiles_bf16(v_dim, padded_cols, out);
-                        return;
-                    }
-                    const std::uint32_t valid_n = std::min(hidden - first_col, padded_cols);
-                    std::vector<std::byte> raw;
-                    read_rows_bf16(s, require_tensor(s, out_name), v_dim, first_col, valid_n, raw);
-                    const std::size_t row_bytes = std::size_t{v_dim} * sizeof(std::uint16_t);
-                    const std::size_t head_bytes = std::size_t{vd} * sizeof(std::uint16_t);
-                    std::vector<std::byte> reordered(raw.size());
-                    for (std::uint32_t row = 0; row < valid_n; ++row) {
-                        unreorder_v_heads_blocks(
-                            reordered.data() + (std::size_t{row} * row_bytes),
-                            raw.data() + (std::size_t{row} * row_bytes),
-                            nk,
-                            nv,
-                            head_bytes);
-                    }
-                    dense::tilize_kn_bf16(reordered, v_dim, valid_n, padded_cols, out);
-                }});
-        } else {
-            // QSA: attn_qkv (fused) vs attn_q + attn_k + attn_v (split).
-            const std::uint32_t q_rows = 2U * nh * hd;
-            const std::uint32_t kv_rows = nkv * hd;
-            const bool fused_qkv = set.find(blk + "attn_qkv.weight").has_value();
-            const std::string q_src = fused_qkv ? (blk + "attn_qkv.weight") : (blk + "attn_q.weight");
-            const std::string k_src = fused_qkv ? (blk + "attn_qkv.weight") : (blk + "attn_k.weight");
-            const std::string v_src = fused_qkv ? (blk + "attn_qkv.weight") : (blk + "attn_v.weight");
-            if (fused_qkv) {
-                check_2d_shape(*require_tensor(set, q_src).info, hidden, q_rows + (2U * kv_rows));
-            } else {
-                check_2d_shape(*require_tensor(set, q_src).info, hidden, q_rows);
-                check_2d_shape(*require_tensor(set, k_src).info, hidden, kv_rows);
-                check_2d_shape(*require_tensor(set, v_src).info, hidden, kv_rows);
-            }
-
-            // q_proj: per-head TT RoPE on q-half only, gate-half untouched.
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "self_attn.q_proj.weight",
-                .layer = L,
-                .rows = hidden,
-                .cols = q_rows,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages = [q_src, hidden, q_rows, nh, hd, rope_r](
-                                     const GgufSet& s,
-                                     std::uint32_t first_col,
-                                     std::uint32_t padded_cols,
-                                     std::vector<std::byte>& out) {
-                    std::vector<float> rows;
-                    read_rows_f32(s, require_tensor(s, q_src), hidden, 0, q_rows, rows);
-                    rope_permute_rows(rows, nh, hd, 2U * hd, rope_r, hidden);
-                    slice_kn_f32_to_bf16(rows, hidden, q_rows, first_col, padded_cols, out);
-                }});
-
-            // k_proj: per-head TT RoPE on all nkv heads.
-            const std::uint32_t k_off = fused_qkv ? q_rows : 0U;
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "self_attn.k_proj.weight",
-                .layer = L,
-                .rows = hidden,
-                .cols = kv_rows,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages = [k_src, k_off, hidden, kv_rows, nkv, hd, rope_r](
-                                     const GgufSet& s,
-                                     std::uint32_t first_col,
-                                     std::uint32_t padded_cols,
-                                     std::vector<std::byte>& out) {
-                    std::vector<float> rows;
-                    read_rows_f32(s, require_tensor(s, k_src), hidden, k_off, kv_rows, rows);
-                    rope_permute_rows(rows, nkv, hd, hd, rope_r, hidden);
-                    slice_kn_f32_to_bf16(rows, hidden, kv_rows, first_col, padded_cols, out);
-                }});
-
-            // v_proj: no RoPE.
-            const std::uint32_t v_off = fused_qkv ? (q_rows + kv_rows) : 0U;
-            plan.tensors.push_back(
-                make_plain_kn_spec(lp + "self_attn.v_proj.weight", L, v_src, hidden, kv_rows, v_off));
-
-            // o_proj.
-            check_2d_shape(*require_tensor(set, blk + "attn_output.weight").info, nh * hd, hidden);
-            plan.tensors.push_back(
-                make_plain_kn_spec(lp + "self_attn.o_proj.weight", L, blk + "attn_output.weight", nh * hd, hidden));
-
-            // q_norm & k_norm: -1 + TT RoPE.
-            check_norm_shape(*require_tensor(set, blk + "attn_q_norm.weight").info, hd, hd, 1U);
-            plan.tensors.push_back(make_norm_spec(
-                lp + "self_attn.q_norm.weight", L, blk + "attn_q_norm.weight", hd, hd, 1U, true, rope_r));
-
-            check_norm_shape(*require_tensor(set, blk + "attn_k_norm.weight").info, hd, hd, 1U);
-            plan.tensors.push_back(make_norm_spec(
-                lp + "self_attn.k_norm.weight", L, blk + "attn_k_norm.weight", hd, hd, 1U, true, rope_r));
-
-            // indexer.index_qk_proj: concat(indexer.q_proj, indexer.k_proj) + per-head TT RoPE.
-            const std::string ix_q_src = blk + "indexer.q_proj.weight";
-            const std::string ix_k_src = blk + "indexer.k_proj.weight";
-            const std::uint32_t ix_q_rows = ix_nh * ix_hd;
-            const std::uint32_t ix_k_rows = ix_nkv * ix_hd;
-            const std::uint32_t ix_qk_rows = ix_q_rows + ix_k_rows;
-            check_2d_shape(*require_tensor(set, ix_q_src).info, hidden, ix_q_rows);
-            check_2d_shape(*require_tensor(set, ix_k_src).info, hidden, ix_k_rows);
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "self_attn.indexer.index_qk_proj.weight",
-                .layer = L,
-                .rows = hidden,
-                .cols = ix_qk_rows,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages =
-                    [ix_q_src, ix_k_src, hidden, ix_q_rows, ix_k_rows, ix_qk_rows, ix_nh, ix_nkv, ix_hd, rope_r](
-                        const GgufSet& s,
-                        std::uint32_t first_col,
-                        std::uint32_t padded_cols,
-                        std::vector<std::byte>& out) {
-                        std::vector<float> q_part;
-                        std::vector<float> k_part;
-                        read_rows_f32(s, require_tensor(s, ix_q_src), hidden, 0, ix_q_rows, q_part);
-                        read_rows_f32(s, require_tensor(s, ix_k_src), hidden, 0, ix_k_rows, k_part);
-                        std::vector<float> combined;
-                        combined.reserve(q_part.size() + k_part.size());
-                        combined.insert(combined.end(), q_part.begin(), q_part.end());
-                        combined.insert(combined.end(), k_part.begin(), k_part.end());
-                        rope_permute_rows(combined, ix_nh + ix_nkv, ix_hd, ix_hd, rope_r, hidden);
-                        slice_kn_f32_to_bf16(combined, hidden, ix_qk_rows, first_col, padded_cols, out);
-                    }});
-
-            // indexer.q_layernorm & k_layernorm: -1 + TT RoPE.
-            check_norm_shape(*require_tensor(set, blk + "indexer.q_norm.weight").info, ix_hd, ix_hd, 1U);
-            plan.tensors.push_back(make_norm_spec(
-                lp + "self_attn.indexer.q_layernorm.weight",
-                L,
-                blk + "indexer.q_norm.weight",
-                ix_hd,
-                ix_hd,
-                1U,
-                true,
-                rope_r));
-
-            check_norm_shape(*require_tensor(set, blk + "indexer.k_norm.weight").info, ix_hd, ix_hd, 1U);
-            plan.tensors.push_back(make_norm_spec(
-                lp + "self_attn.indexer.k_layernorm.weight",
-                L,
-                blk + "indexer.k_norm.weight",
-                ix_hd,
-                ix_hd,
-                1U,
-                true,
-                rope_r));
-        }
-
-        // PLE / Engram dense tensors on engram_layers when enabled.
-        if (engram && std::find(args.engram_layers.begin(), args.engram_layers.end(), L) != args.engram_layers.end()) {
-            const auto ple_d = static_cast<std::uint32_t>(args.ple_embed_dim);
-            const auto ple_t = static_cast<std::uint32_t>(args.ple_conv_kernel_size);
-
-            check_2d_shape(*require_tensor(set, blk + "ple_key.weight").info, ple_d, K_hc);
-            plan.tensors.push_back(
-                make_plain_kn_spec(lp + "ple.key_proj.weight", L, blk + "ple_key.weight", ple_d, K_hc));
-
-            check_2d_shape(*require_tensor(set, blk + "ple_value.weight").info, ple_d, hidden);
-            plan.tensors.push_back(
-                make_plain_kn_spec(lp + "ple.value_proj.weight", L, blk + "ple_value.weight", ple_d, hidden));
-
-            for (const auto& [int_n, gguf_n] :
-                 {std::pair{"ple.norm_key.weight", "ple_norm_key.weight"},
-                  std::pair{"ple.norm_query.weight", "ple_norm_query.weight"},
-                  std::pair{"ple.norm_conv.weight", "ple_norm_conv.weight"}}) {
-                check_norm_shape(*require_tensor(set, blk + gguf_n).info, K_hc, hidden, hc_count);
-                plan.tensors.push_back(make_norm_spec(lp + int_n, L, blk + gguf_n, K_hc, hidden, hc_count, true));
-            }
-
-            const std::string pconv = blk + "ple_conv1d.weight";
-            check_conv1d_shape(*require_tensor(set, pconv).info, ple_t, K_hc);
-            plan.tensors.push_back(GgufTensorSpec{
-                .internal_name = lp + "ple.conv1d.weight",
-                .layer = L,
-                .rows = ple_t,
-                .cols = K_hc,
-                .dtype = ttnn::DataType::BFLOAT16,
-                .produce_pages = [pconv, ple_t, K_hc](
-                                     const GgufSet& s,
-                                     std::uint32_t first_col,
-                                     std::uint32_t padded_cols,
-                                     std::vector<std::byte>& out) {
-                    if (first_col != 0U || padded_cols != K_hc) {
-                        throw std::invalid_argument("qwen4 gguf: ple_conv1d does not support column slicing");
-                    }
-                    std::vector<float> chan_major;
-                    read_rows_f32(s, require_tensor(s, pconv), ple_t, 0, K_hc, chan_major);
-                    std::vector<float> tap_major(std::size_t{ple_t} * K_hc);
-                    for (std::uint32_t c = 0; c < K_hc; ++c) {
-                        for (std::uint32_t t = 0; t < ple_t; ++t) {
-                            tap_major[(std::size_t{t} * K_hc) + c] = chan_major[(std::size_t{c} * ple_t) + t];
-                        }
-                    }
-                    dense::tilize_nk_f32_to_bf16(tap_major, ple_t, K_hc, out);
-                }});
-        }
+        const bool linear = args.layer_types[static_cast<std::size_t>(L)] == "linear_attention";
+        const bool engram_layer =
+            engram && std::find(args.engram_layers.begin(), args.engram_layers.end(), L) != args.engram_layers.end();
+        add_layer_specs(plan, set, args, dims, L, linear, engram_layer);
     }
 
+    return plan;
+}
+
+GgufUploadPlan qwen4_drafter_plan(const GgufSet& source, const Qwen4Args& args, int drafter_layer) {
+    const PlanDims dims = plan_dims(args);
+    const std::uint32_t hidden = dims.hidden;
+    const std::uint32_t hc_count = dims.hc_count;
+    const std::uint32_t hc_lowrank = dims.hc_lowrank;
+    const std::uint32_t K_hc = dims.K_hc;
+
+    GgufUploadPlan plan;
+    add_layer_specs(plan, source, args, dims, drafter_layer, /*linear=*/false, /*engram=*/false);
+
+    const std::string nextn = "blk." + std::to_string(drafter_layer) + ".nextn.";
+    const std::string eh_proj = nextn + "eh_proj.weight";
+    check_2d_shape(*require_tensor(source, eh_proj).info, 2U * hidden, hidden);
+    plan.tensors.push_back(
+        make_input_cols_kn_spec("mtp.fc_embedding.weight", eh_proj, 2U * hidden, 0U, hidden, hidden));
+    plan.tensors.push_back(
+        make_input_cols_kn_spec("mtp.fc_hidden.weight", eh_proj, 2U * hidden, hidden, hidden, hidden));
+
+    check_norm_shape(*require_tensor(source, nextn + "enorm.weight").info, hidden, hidden, 1U);
+    plan.tensors.push_back(
+        make_norm_spec("mtp.pre_fc_norm_embedding.weight", -1, nextn + "enorm.weight", hidden, hidden, 1U, true));
+    check_norm_shape(*require_tensor(source, nextn + "hnorm.weight").info, K_hc, hidden, hc_count);
+    plan.tensors.push_back(
+        make_norm_spec("mtp.pre_fc_norm_hidden.weight", -1, nextn + "hnorm.weight", K_hc, hidden, hc_count, true));
+
+    check_norm_shape(*require_tensor(source, nextn + "hc_head_norm.weight").info, K_hc, hidden, hc_count);
+    plan.tensors.push_back(make_norm_spec(
+        "mtp.hyper_connection_mixer.hc_norm.weight", -1, nextn + "hc_head_norm.weight", K_hc, hidden, hc_count, true));
+    check_2d_shape(*require_tensor(source, nextn + "hc_head_down.weight").info, K_hc, hc_lowrank);
+    plan.tensors.push_back(make_plain_kn_spec(
+        "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+        -1,
+        nextn + "hc_head_down.weight",
+        K_hc,
+        hc_lowrank));
+    check_2d_shape(*require_tensor(source, nextn + "hc_head_up.weight").info, hc_lowrank, K_hc);
+    plan.tensors.push_back(make_plain_kn_spec(
+        "mtp.hyper_connection_mixer.input_mix_weight_up.weight", -1, nextn + "hc_head_up.weight", hc_lowrank, K_hc));
+
+    for (const auto& spec : plan.tensors) {
+        if (spec.layer < 0) {
+            plan.top.push_back(spec.internal_name);
+        }
+    }
     return plan;
 }
 

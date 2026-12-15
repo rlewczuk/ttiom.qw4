@@ -255,6 +255,9 @@ target_link_libraries(test_qwen4_qsa
 )
 ttiom_add_test(NAME qwen4_qsa_host COMMAND test_qwen4_qsa --test-suite=host LABEL host)
 ttiom_add_test(NAME qwen4_qsa_state COMMAND test_qwen4_qsa --test-suite=device LABEL device NEEDS TTIOM_DATA_DIR)
+# MTP-LOAD: QsaState with the Drafter's QSA index 10 (shapes and dtypes as index 9's, refused without the Drafter),
+# no golden data.
+ttiom_add_test(NAME qwen4_qsa_state_drafter COMMAND test_qwen4_qsa --test-suite=drafter LABEL device)
 # LONG-CONTEXT: indexer_score_dsa + topk_large_indices at 1M context (N 1, S 1,048,576, T 262,176 pooled keys),
 # decode R 32 at positions 1,048,544..1,048,575 against host fp32 ref and prefill B = qsa_score_rows(2048, T) = 64
 # transient check (32.1 MiB <= 600 MiB reserve). 0.9 s (2026-12-14, ttb1, warm kernel cache); writes nothing besides
@@ -672,6 +675,15 @@ ttiom_add_test(NAME qwen4_engine_repro_tier COMMAND test_qwen4_engine --test-cas
 #   scripts/device-run --device --ram --wait 1800 --timeout 600 -- ctest --preset model -R '^qwen4_all_hot_256k$'
 ttiom_add_test(NAME qwen4_all_hot_256k COMMAND test_qwen4_engine --test-case=all_hot_256k
                LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL)
+# qwen4_engine_drafter (case drafter, MTP-LOAD): Unsloth's MTP-only Q8_0 Drafter beside $TTIOM_MODEL (no blk.40.*):
+# one no_drafter warning without --drafter, one drafter diag with it (layer 40, bfp8_b, 855,638,016 expert bytes);
+# kReproSets at cache.budget_mib 4,096: the 64 greedy ids of passage.txt and the score logits of 16 ids after a
+# 496-token prefill bitwise equal with and without; with it at "auto" and the default context_length cache_loaded
+# has all 10,240 experts. 125.0 s on beha (2026-12-15, warm kernel cache: opens 20.9 / 31.8 / 31.8 s, runs 11.1 /
+# 11.0 / 8.7 s); peak RSS 19.0 GB; drafter diag dense_bytes 118,816,768. Run alone, >= 24 GB RAM free:
+#   scripts/device-run --device --ram --wait 1800 --timeout 1500 -- ctest --preset model -R '^qwen4_engine_drafter$'
+ttiom_add_test(NAME qwen4_engine_drafter COMMAND test_qwen4_engine --test-case=drafter
+               LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
 
 # ASSEMBLY (test_engine_cache.cpp): Qwen's Prompt Cache through the engine, in process on RUNTIME's harness with a
 # ForwardBackend (test/engine/support/forward_backend.hpp) watching the engine's saves and restores. Their fast default
@@ -733,4 +745,8 @@ target_link_libraries(test_qwen4_gguf_dense_host
         ttiom_test_main
         libttiom
 )
-ttiom_add_test(NAME host_qwen4_gguf_dense COMMAND test_qwen4_gguf_dense_host LABEL host)
+ttiom_add_test(NAME host_qwen4_gguf_dense COMMAND test_qwen4_gguf_dense_host --test-suite-exclude=model LABEL host)
+# MTP-LOAD: Unsloth's Drafter layers (the UD-Q4_K_XL main GGUF's blk.40.* and the MTP-only Q8_0 file): drafter_layer,
+# form and the Drafter plan's pages, through --model and Drafter-only (host only; 3.3 s on beha, 2026-12-15).
+ttiom_add_test(NAME model_qwen4_drafter_unsloth COMMAND test_qwen4_gguf_dense_host --test-suite=model LABEL model
+    NEEDS TTIOM_QWEN4_UNSLOTH_DIR)

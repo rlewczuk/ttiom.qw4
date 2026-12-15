@@ -240,6 +240,7 @@ A grammar with no `root`, and its refusal:
 - **Prompt Cache flush diag** (a clean exit with the SSD Tier open): `{"prompt_cache_flush": {"objects", "bytes", "ms"}}`, the objects and bytes the exit's flush wrote and its time, after the last `final`.
 - **Resident diags** (device backend, `log.level` `debug`): one `{"host_residents": {"count", "hash"}}` at each step's begin, after the Host Cache's commit: the number of resident Host Cache slots and a hash of their (layer, expert, class, slot) map entries (not their bytes), so two equal diags mean the same resident set.
 - **Promotion diags** (device backend, `log.level` `debug`): one `{"promotion": {"id", "layer", "expert", "copy", "source", "status", "duplicate"}}` per Result of a Promotion a tick applied (not the initial load's), at the step's begin that returns it: `copy`, a landed Host copy existed at its tick; `source` `"host"` (uploaded from that copy) or `"ssd"` (read from the Coded Pack); `status` `done`, `failed` or `cancelled` (a rejected Promotion is `cancelled`); `duplicate`, the expert's Host Cache slot is flagged a duplicate after that begin (false without a slot).
+- **Drafter diag** (device backend, after the last startup step, at any `log.level`, only with a Drafter): `{"drafter": {"source", "layer", "dense_bytes", "expert_bytes", "form"}}`: the file the Drafter layer came from (`drafter`, else `model`), its layer (40), its dense weights' and experts' device bytes, and its experts' form (`bfp4_b` or `bfp8_b`). Without one, the `warning` `no_drafter` instead.
 - **Shutdown diags** (device backend, `log.level` `debug`): `{"close": "layer_stack"|"moe"|"engram"|"reader"|"device"}` after each, in that order, and `{"dram_after_open": B0, "dram_before_close": B1}` (DRAM bytes allocated right after the device open, and once the stages are closed) before the device closes; the two are equal when the stages freed everything. When the input ends before the initial Hot Expert load does, the backend cancels the rest of it first, so `cache_loaded` still comes exactly once; a failure of that wait is a `diag` `{"initial_load_not_reported": "<what>"}` (at any `log.level`).
 
 Warning codes:
@@ -269,6 +270,7 @@ Warning codes:
 | `prompt_cache_write_failed` | an SSD Tier file could not be written (the message names it and the errno text); the object stays in the host Tier only. At most once per directory per 60 s |
 | `prompt_cache_entry_corrupt` | at startup, a Cache Entry file on SSD failed its check and was deleted; the message names it |
 | `reproducible_tier_inactive` | at startup, before `ready`: `moe.reproducible_tier` is `host` while `reproducible` is false; the run goes on as `frozen` |
+| `no_drafter` | at startup, once, before `ready`: "no Drafter: no blk.40.* in --model and no --drafter; speculation off" (`docs/engine.md` § Command line `--drafter`) |
 
 ## Error codes
 

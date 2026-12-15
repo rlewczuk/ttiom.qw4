@@ -25,6 +25,7 @@
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
+#include "ttiom/moe/drafter_experts.hpp"
 
 namespace ttiom::moe {
 namespace {
@@ -308,6 +309,9 @@ public:
     placement::IoSnapshot io() override { return reader_.snapshot(); }
     std::unique_ptr<CacheSeam> make_cache(const placement::CardPlacement& placement) override {
         return std::make_unique<RealCache>(device(), gguf_, placement, config_, reader_);
+    }
+    std::unique_ptr<DrafterExperts> make_drafter(const GgufSet& source) override {
+        return std::make_unique<DrafterExperts>(device(), source, shape_);
     }
     std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens, int chunk_sets) override {
         return std::make_unique<RealDeviceWork>(device(), shape_.dim, decode_rows, chunk_tokens, chunk_sets);

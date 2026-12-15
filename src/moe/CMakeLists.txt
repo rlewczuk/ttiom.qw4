@@ -7,6 +7,7 @@ target_sources(libttiom
         adapters.cpp
         adapters.hpp
         device_form.cpp
+        drafter_experts.cpp
         host_fill.cpp
         host_fill.hpp
         moe_step.cpp
@@ -18,6 +19,7 @@ target_sources(libttiom
         waves.cpp
         waves.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/moe/device_form.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/moe/drafter_experts.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/moe/moe_shape.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/moe/moe_step.hpp
 )

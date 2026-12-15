@@ -92,6 +92,6 @@ struct Qwen4Args {
 void check_args(const Qwen4Args& args, const dense::Config& config);
 
 // The recipe's MoE shape (no clamp, no FP8 rounding). Call after check_args.
-moe::MoeShape moe_shape(const Qwen4Args& args);
+moe::MoeShape moe_shape(const Qwen4Args& args, int drafter_layers = 0);
 
 }  // namespace ttiom::models::qwen4

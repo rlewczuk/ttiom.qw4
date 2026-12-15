@@ -713,3 +713,29 @@ TEST_SUITE("indexer_long") {
         CHECK(got_pre_31 == ref_top[31]);
     }
 }
+
+TEST_SUITE("drafter") {
+    TEST_CASE("QsaState with the Drafter: index 10 has index 9's shapes and dtypes; refused without it") {
+        for (const q::KvFormat& f : {kBfp8, kBf16}) {
+            CAPTURE(static_cast<int>(f.dtype));
+            const q::QsaShape with{.context_length = 200, .format = f, .drafter = true};
+            q::QsaState s(args(), device(), with, 2);
+            CHECK(s.bytes_per_session() == q::QsaState::bytes_for(with));
+            CHECK(q::kDrafterQsa == 10);
+            const auto same = [](const ttnn::Tensor& a, const ttnn::Tensor& b) {
+                CHECK(a.logical_shape() == b.logical_shape());
+                CHECK(a.dtype() == b.dtype());
+                CHECK(a.layout() == b.layout());
+            };
+            same(s.k(q::kDrafterQsa), s.k(9));
+            same(s.v(q::kDrafterQsa), s.v(9));
+            same(s.pooled(q::kDrafterQsa), s.pooled(9));
+            same(s.tail(q::kDrafterQsa), s.tail(9));
+            CHECK_THROWS_AS((void)s.k(11), std::invalid_argument);
+
+            q::QsaState plain(args(), device(), {200, f}, 2);
+            CHECK_THROWS_AS((void)plain.k(q::kDrafterQsa), std::invalid_argument);
+            CHECK_THROWS_AS((void)plain.tail(q::kDrafterQsa), std::invalid_argument);
+        }
+    }
+}

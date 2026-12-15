@@ -691,7 +691,8 @@ int synthetic_mode(
         if (stream && ceiling.count(p.set) == 0) {
             ceiling[p.set] = stream_gbps(pool);
         }
-        const ttiom::moe::MoeShape shape{1, s.experts, s.k, s.dim, s.inter, 0.0F};
+        const ttiom::moe::MoeShape shape{
+            .backbone_layers = 1, .experts = s.experts, .k = s.k, .dim = s.dim, .inter = s.inter, .swiglu_limit = 0.0F};
         const auto kernel = hd::make_uniform_gguf_kernel(*gguf_type, shape, pool, max_rows);
         for (auto c : cases) {
             std::vector<int> experts_of;  // distinct experts per set

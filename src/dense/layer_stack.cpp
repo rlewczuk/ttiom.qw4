@@ -170,7 +170,8 @@ struct Runtime {
     bool replay_on = true;
     std::function<void(int)> segment_b_hook;  // test-only: before segment_b_shared on overlapped chunk steps
     std::vector<Step> chunk_steps;  // a sweep's chunk steps for its program's tables: views of its Step, that call only
-    Traces traces{device, moe_shape.layers};  // last: its destructor releases the traces before any buffer goes
+    Traces traces{
+        device, moe_shape.backbone_layers};  // last: its destructor releases the traces before any buffer goes
 
     Shape& shape(int R);
     models::qwen4::SessionState& state() { return recipe->session_state(); }
@@ -291,7 +292,7 @@ void Runtime::capture() {
         chunk->env.points = nullptr;
         chunk->program->tables(std::span(&zero, 1));
         chunk->program->write_tables(0);
-        for (const SegmentId id : segment_order(moe_shape.layers)) {
+        for (const SegmentId id : segment_order(moe_shape.backbone_layers)) {
             segment(*chunk, id);
         }
         if (chunk->scores) {  // 0 rows read nothing: the scores copy of read_staging's chunks from kScoresReadRows on
@@ -493,7 +494,7 @@ void Runtime::run(const Step& step) {
         const bool sync_segments = bd != nullptr && bd->sync_segments();
         const bool overlap_b =
             !replay && R > kDecodeRows && !sync_segments && s.scores.has_value() && rows >= kScoresReadRows;
-        for (int layer = 0; layer < moe_shape.layers; ++layer) {
+        for (int layer = 0; layer < moe_shape.backbone_layers; ++layer) {
             if (engram_layer(layer)) {
                 engram->upload(step, layer);
             }
@@ -562,8 +563,8 @@ void Runtime::run(const Step& step) {
             perf::mark(bd, layer, perf::Event::b_enqueued);
             moe.cold(in);
         }
-        run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.layers}, replay);
-        perf::mark(bd, moe_shape.layers - 1, perf::Event::a_next_enqueued);
+        run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.backbone_layers}, replay);
+        perf::mark(bd, moe_shape.backbone_layers - 1, perf::Event::a_next_enqueued);
     }
     if (engram != nullptr) {
         engram->end(step);
@@ -716,7 +717,7 @@ void Runtime::sweep(const Step& step, Shape& s) {
         return moe_input(step, s, layer, ch.rows, picked, c, W, ch.first_row);
     };
 
-    for (int layer = 0; layer < moe_shape.layers; ++layer) {
+    for (int layer = 0; layer < moe_shape.backbone_layers; ++layer) {
         for (int c = 0; c < W; ++c) {
             const SweepChunk& ch = cut[static_cast<std::size_t>(c)];
             bind(c);
@@ -757,9 +758,9 @@ void Runtime::sweep(const Step& step, Shape& s) {
     }
     // The other chunks' layer-39 output reaches nothing: no logits, and attention wrote their KV rows.
     bind(W - 1);
-    moe.cold_sum(chunk_input(moe_shape.layers - 1, W - 1, false));
-    run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.layers}, false);
-    perf::mark(bd, moe_shape.layers - 1, perf::Event::a_next_enqueued);
+    moe.cold_sum(chunk_input(moe_shape.backbone_layers - 1, W - 1, false));
+    run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.backbone_layers}, false);
+    perf::mark(bd, moe_shape.backbone_layers - 1, perf::Event::a_next_enqueued);
     last_first_row = cut.back().first_row;
 }
 

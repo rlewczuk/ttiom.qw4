@@ -415,7 +415,7 @@ TEST_SUITE("hostcache_stacked_slices") {
         constexpr int dim = 128;
         constexpr int inter = 64;
         const moe::MoeShape shape{
-            .layers = layers, .experts = experts, .k = 1, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
+            .backbone_layers = layers, .experts = experts, .k = 1, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
 
         const std::size_t gate_slice_bytes = static_cast<std::size_t>(inter) * (dim / 32) * 17;  // 4352 B
         const std::size_t up_slice_bytes = gate_slice_bytes;

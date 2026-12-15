@@ -45,6 +45,7 @@ public:
     ttiom::perf::Totals breakdown() const override { return inner_.breakdown(); }
     std::vector<ttiom::perf::SegmentTimes> take_segments() override { return inner_.take_segments(); }
     ttiom::reader::Reader* reader() override { return inner_.reader(); }
+    bool has_drafter() const override { return inner_.has_drafter(); }
 
     const ttiom::engine::KvPolicy* kv_policy() const override { return inner_.kv_policy(); }
     std::int64_t point_reach(std::int32_t s) const override { return inner_.point_reach(s); }

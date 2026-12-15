@@ -44,13 +44,14 @@ enum class CapSource : std::uint8_t;  // src/engine/memory_ledger.hpp
 
 struct DeviceParams {
     std::filesystem::path model;
-    int sessions = 1;              // the sessions key: Requests run at once
-    dense::Config dense;           // sessions: the KV sets (kv_sets); context_length (per set), prefill.chunk_tokens
-    dense::DeviceConfig device;    // device.*, threads.aux_cpus; command_queues 2
-    int step_cpu = 0;              // threads.step_cpu (PROCESS pins the Step Thread)
-    host::ThreadPoolOptions pool;  // host.*
-    engram::Config engram;         // engram.*
-    HostCacheConfig host_cache;    // lock: memory.lock_host_variants; fill_cpus: reader.cpus; the rest set at open
+    std::filesystem::path drafter;  // the drafter key: the Drafter layer's GGUF; empty: --model's own, if any
+    int sessions = 1;               // the sessions key: Requests run at once
+    dense::Config dense;            // sessions: the KV sets (kv_sets); context_length (per set), prefill.chunk_tokens
+    dense::DeviceConfig device;     // device.*, threads.aux_cpus; command_queues 2
+    int step_cpu = 0;               // threads.step_cpu (PROCESS pins the Step Thread)
+    host::ThreadPoolOptions pool;   // host.*
+    engram::Config engram;          // engram.*
+    HostCacheConfig host_cache;     // lock: memory.lock_host_variants; fill_cpus: reader.cpus; the rest set at open
     std::optional<std::uint64_t> cap_mib;  // memory.cap_mib; nullopt: "auto"
     std::optional<int> stream_slots;       // prefill.stream_slots; nullopt: "auto" (moe.stream_slots set at open)
     std::optional<int> sweep_tokens;       // prefill.sweep_tokens; nullopt: "auto" (dense.sweep_tokens set at open)
@@ -103,6 +104,14 @@ std::unique_ptr<placement::UsageProfile> open_usage_profile(
     const GgufSet& main,
     const moe::MoeShape& shape,
     const std::function<void(const nlohmann::json&)>& on_diag = {});
+
+// Step drafter (MTP-LOAD): a --drafter file must describe the Model's Drafter. Its qwen4exp embedding_length,
+// vocabulary size (vocab_size, else the tokenizer's token count), attention.* (incl. indexer), rope.*,
+// hyper_connection.* and expert_* keys must equal --model's (a per-layer array over the Backbone's layers only), and
+// its Drafter layer must be --model's Backbone layer count. A key --model lacks, or the Drafter file lacks, is not
+// compared (the MTP-only layout has no vocab_size; ple.* and ssm.* are the Backbone's). std::runtime_error
+// "<key>: <value>, model has <value>" at the first difference.
+void check_drafter_keys(const GgufSet& model, const GgufSet& drafter);
 
 inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.1.1
 

@@ -418,7 +418,7 @@ inline void check_ffn_qwen4(std::span<const gguf::Type> types, std::uint64_t see
     constexpr int experts = 4;
     constexpr int n_rows = 16;
     const moe::MoeShape shape{
-        .layers = 1, .experts = experts, .k = 2, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
+        .backbone_layers = 1, .experts = experts, .k = 2, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
 
     Rng rng(seed_base);
     const float x_scale = 1.0F / std::sqrt(static_cast<float>(dim));
@@ -449,7 +449,7 @@ inline void check_ffn_qwen4(
     constexpr int experts = 4;
     constexpr int n_rows = 16;
     const moe::MoeShape shape{
-        .layers = 1, .experts = experts, .k = 2, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
+        .backbone_layers = 1, .experts = experts, .k = 2, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
 
     Rng rng(seed_base);
     const float x_scale = 1.0F / std::sqrt(static_cast<float>(dim));

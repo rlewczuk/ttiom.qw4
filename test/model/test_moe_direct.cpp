@@ -244,7 +244,7 @@ std::vector<int> mixed(int layer) {
 std::vector<int> none(int) { return {}; }
 
 std::vector<std::vector<int>> per_layer(std::vector<int> (*placement)(int)) {
-    std::vector<std::vector<int>> hot(static_cast<std::size_t>(shape().layers));
+    std::vector<std::vector<int>> hot(static_cast<std::size_t>(shape().backbone_layers));
     for (const int l : selected_layers()) {
         hot[static_cast<std::size_t>(l)] = placement(l);
     }
@@ -255,8 +255,8 @@ std::vector<std::vector<int>> per_layer(std::vector<int> (*placement)(int)) {
 
 const std::filesystem::path& uniform_profile() {
     static const ttiom::test::TempDir tmp;
-    static const std::filesystem::path p =
-        moe::write_uniform_profile(tmp.path("MOE-MODEL-uniform.profile"), shape().layers, shape().experts, shape().k);
+    static const std::filesystem::path p = moe::write_uniform_profile(
+        tmp.path("MOE-MODEL-uniform.profile"), shape().backbone_layers, shape().experts, shape().k);
     return p;
 }
 

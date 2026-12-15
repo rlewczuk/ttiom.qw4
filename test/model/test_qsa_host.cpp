@@ -196,6 +196,14 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS((void)q::qsa_tail_slots(33), std::invalid_argument);
     }
 
+    TEST_CASE("QsaState::bytes_for: with the Drafter's layer, 11/10 of the 10-layer value") {
+        constexpr q::KvFormat kBfp8{ttnn::DataType::BFLOAT8_B, 2}, kBf16{ttnn::DataType::BFLOAT16, 3};
+        CHECK(q::QsaState::bytes_for({.context_length = 131072, .format = kBfp8, .drafter = true}) == 1'617'713'152U);
+        CHECK(q::QsaState::bytes_for({.context_length = 131072, .format = kBf16, .drafter = true}) == 3'045'087'232U);
+        CHECK(q::QsaState::bytes_for({.context_length = 4000, .format = kBfp8, .drafter = true}) == 50'575'360U);
+        CHECK(q::QsaState::bytes_for({.context_length = 4000, .format = kBfp8, .drafter = false}) == 45'977'600U);
+    }
+
     TEST_CASE("qsa_tables: decode rows at sets 0 and 3, P mod 4 = 0 … 3") {
         // One row each at set 0 (K rows 0 + p, V 256 + p) and set 3 (K 1,536 + p, V 1,792 + p; pooled from 192,
         // tails at 12 = 4·3).

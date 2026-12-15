@@ -25,7 +25,20 @@ struct MiniGgufSpec {
     gguf::Type down_type = gguf::Type::MXFP4;
     std::string arch = "qwen4exp";
     std::uint32_t alignment = 4096;
+    // A Drafter layer blk.<layers> (nextn_predict_layers 1, block_count layers + 1) with its own expert types.
+    bool drafter = false;
+    gguf::Type drafter_gate_type = gguf::Type::MXFP4;
+    gguf::Type drafter_up_type = gguf::Type::MXFP4;
+    gguf::Type drafter_down_type = gguf::Type::MXFP4;
+    // Optional attention keys (the Drafter key comparison): attention.head_count when nonzero, and the per-layer
+    // attention.recurrent_layers when not empty (one element per block).
+    std::uint32_t head_count = 0;
+    std::vector<bool> recurrent_layers{};
 };
+
+// A distinct payload per tensor: the valid one with every other block's data bytes (not its scale) varied by seed,
+// so slices of different experts and layers differ.
+inline std::vector<std::byte> seeded_payload(gguf::Type type, const std::vector<std::uint64_t>& ne, unsigned seed);
 
 inline std::vector<std::byte> valid_payload(gguf::Type type, const std::vector<std::uint64_t>& ne) {
     const auto tr = gguf::traits(type);
@@ -54,16 +67,64 @@ inline std::vector<std::byte> valid_payload(gguf::Type type, const std::vector<s
     return out;
 }
 
+inline std::vector<std::byte> seeded_payload(gguf::Type type, const std::vector<std::uint64_t>& ne, unsigned seed) {
+    std::vector<std::byte> out = valid_payload(type, ne);
+    const auto tr = gguf::traits(type);
+    // Blocks vary with b / 32 too, so experts of a 64 x 64 matrix (128 blocks) differ.
+    // The bytes after a block's scale: MXFP4 1 (E8M0), Q8_0 2 (fp16); BF16 values keep their high byte (the exponent).
+    const std::size_t skip = type == gguf::Type::MXFP4 ? 1 : type == gguf::Type::Q8_0 ? 2 : 0;
+    const std::size_t step = type == gguf::Type::BF16 ? 2 : 1;
+    for (std::size_t b = 0; b * tr.block_bytes < out.size(); ++b) {
+        if (type == gguf::Type::BF16) {
+            out[b * tr.block_bytes] = static_cast<std::byte>((b * 37U + seed * 11U) & 0xFFU);
+            out[b * tr.block_bytes + 1] = std::byte{0x3f};  // ~[0.5, 1)
+            continue;
+        }
+        for (std::size_t j = skip; j < tr.block_bytes; j += step) {
+            out[b * tr.block_bytes + j] =
+                static_cast<std::byte>((b * 131U + (b >> 5U) * 17U + j * 13U + seed * 29U) & 0x77U);
+        }
+    }
+    return out;
+}
+
 inline std::filesystem::path write_mini_gguf(const std::filesystem::path& path, const MiniGgufSpec& spec = {}) {
     GgufWriter w;
     w.set_alignment(spec.alignment);
     w.add_string("general.architecture", spec.arch);
-    w.add_u32("qwen4exp.block_count", spec.layers);
+    w.add_u32("qwen4exp.block_count", spec.layers + (spec.drafter ? 1U : 0U));
+    if (spec.drafter) {
+        w.add_u32("qwen4exp.nextn_predict_layers", 1);
+    }
     w.add_u32("qwen4exp.expert_count", spec.experts);
     w.add_u32("qwen4exp.embedding_length", spec.hidden);
     w.add_u32("qwen4exp.expert_feed_forward_length", spec.intermediate);
+    if (spec.head_count != 0) {
+        w.add_u32("qwen4exp.attention.head_count", spec.head_count);
+    }
+    if (!spec.recurrent_layers.empty()) {
+        w.add_array_bool("qwen4exp.attention.recurrent_layers", spec.recurrent_layers);
+    }
     w.add_tensor("token_embd.weight", gguf::Type::BF16, {spec.hidden, 8});
     w.add_tensor("per_layer_token_embd.weight", gguf::Type::Q8_0, {128, 4});
+    if (spec.drafter) {
+        const std::string pfx = "blk." + std::to_string(spec.layers) + ".";
+        const std::vector<std::uint64_t> gu_ne{spec.hidden, spec.intermediate, spec.experts};
+        const std::vector<std::uint64_t> dn_ne{spec.intermediate, spec.hidden, spec.experts};
+        w.add_tensor(
+            pfx + "ffn_gate_exps.weight",
+            spec.drafter_gate_type,
+            gu_ne,
+            seeded_payload(spec.drafter_gate_type, gu_ne, 1));
+        w.add_tensor(
+            pfx + "ffn_up_exps.weight", spec.drafter_up_type, gu_ne, seeded_payload(spec.drafter_up_type, gu_ne, 2));
+        w.add_tensor(
+            pfx + "ffn_down_exps.weight",
+            spec.drafter_down_type,
+            dn_ne,
+            seeded_payload(spec.drafter_down_type, dn_ne, 3));
+        w.add_tensor(pfx + "nextn.eh_proj.weight", gguf::Type::BF16, {2ULL * spec.hidden, spec.hidden});
+    }
     for (std::uint32_t l = 0; l < spec.layers; ++l) {
         const std::string pfx = "blk." + std::to_string(l) + ".";
         const std::vector<std::uint64_t> gu_ne{spec.hidden, spec.intermediate, spec.experts};

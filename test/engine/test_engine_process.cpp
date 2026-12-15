@@ -305,6 +305,17 @@ Outcome gguf_invalid_scenario() {
     return o;
 }
 
+// MTP-LOAD: a valid --model and a --drafter that is not a GGUF.
+Outcome drafter_invalid_scenario() {
+    const std::string dir = temp_dir();
+    const std::string model = ttiom::test::engine::write_mini_gguf(std::filesystem::path(dir) / "m.gguf").string();
+    const std::string p = dir + "/drafter.gguf";
+    std::ofstream(p) << "not a gguf";
+    Outcome o = plain({"--model", model, "--drafter", p})();
+    std::filesystem::remove_all(dir);
+    return o;
+}
+
 Outcome gguf_wrong_arch_scenario() {
     const std::string dir = temp_dir();
     const std::string p =
@@ -418,6 +429,7 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
             {"gguf_missing", gguf_missing_scenario},
             {"gguf_invalid", gguf_invalid_scenario},
             {"gguf_wrong_arch", gguf_wrong_arch_scenario},
+            {"drafter_invalid", drafter_invalid_scenario},
             {"retired_model_dir_flag", plain({"--model-dir", "/m"})},
             {"retired_model_dir_set", plain({"--fake-backend", "--set", "model_dir=/m"})},
             {"retired_host_form_set", plain({"--fake-backend", "--set", "host.form=bfp8_b"})},
@@ -425,6 +437,7 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
             {"set_without_eq", plain({"--fake-backend", "--set", "context_length"})},
             {"config_without_value", plain({"--fake-backend", "--config"})},
             {"print_config", plain({"--fake-backend", "--print-config"})},
+            {"print_config_drafter", plain({"--fake-backend", "--drafter", "/no/such.gguf", "--print-config"})},
             {"version", plain({"--version"})},
             {"help", plain({"--help"})},
             {"exit3", exit3_scenario},
@@ -949,6 +962,7 @@ TEST_SUITE("process") {
         check_bad_config("gguf_missing", "model");
         check_bad_config("gguf_invalid", "model");
         check_bad_config("gguf_wrong_arch", "model");
+        check_bad_config("drafter_invalid", "drafter");
         check_bad_config("retired_model_dir_flag", "--model-dir");
         check_bad_config("retired_model_dir_set", "model_dir");
         check_bad_config("retired_host_form_set", "host.form");
@@ -965,6 +979,12 @@ TEST_SUITE("process") {
         CHECK(o.out[0].value("type", "") == "config");
         CHECK(o.out[0].at("config").contains("fake.salt"));
         CHECK(o.out[0].at("config").at("input.max_line_bytes") == 8388608);
+        CHECK(o.out[0].at("config").at("drafter") == "");
+        // --drafter FILE is --set drafter=FILE; --fake-backend never reads it.
+        const Outcome& d = run("print_config_drafter");
+        CHECK(d.f.exit_code == 0);
+        REQUIRE(d.out.size() == 1);
+        CHECK(d.out[0].at("config").at("drafter") == "/no/such.gguf");
     }
 
     TEST_CASE("ready.model: qwen4-35b-a3b") {
@@ -987,6 +1007,7 @@ TEST_SUITE("process") {
             text += l.text + "\n";
         }
         CHECK(text.find("--fake-backend") != std::string::npos);
+        CHECK(text.find("--drafter") != std::string::npos);
         CHECK(text.find("--calibrate-reader") != std::string::npos);
         CHECK(text.find("--calibrate-seconds") != std::string::npos);
         CHECK(text.find("docs/engine.md") != std::string::npos);
@@ -1008,10 +1029,13 @@ TEST_SUITE("process") {
         const Outcome& o = run("exit3");
         CHECK(o.f.exit_code == 3);
         CHECK(o.out.empty());
-        REQUIRE(o.err.size() == 2);
+        REQUIRE(o.err.size() == 3);
         CHECK(o.err[0].value("type", "") == "config");
-        CHECK(o.err[1].value("type", "") == "fatal");
-        CHECK(o.err[1].value("code", "") == "startup_failed");
+        // The mini GGUF has no Drafter layer and there is no --drafter (MTP-LOAD).
+        CHECK(o.err[1].value("type", "") == "warning");
+        CHECK(o.err[1].value("code", "") == "no_drafter");
+        CHECK(o.err[2].value("type", "") == "fatal");
+        CHECK(o.err[2].value("code", "") == "startup_failed");
     }
 
     TEST_CASE("--fake-backend: ready names Qwen with 263 ids; 40 perf layers; unknown special refused; stop at 1") {
@@ -1212,12 +1236,14 @@ TEST_SUITE("startup") {
         CHECK(f.exit_code == 3);
         CHECK(f.out.empty());
         // The reader's diag (step reader, before memory), then nothing between the ledger and the fatal: the device
-        // never opened. Drop reader_uncalibrated warnings (the machine's calibration need not cover Qwen4's drive).
+        // never opened. Drop reader_uncalibrated warnings (the machine's calibration need not cover Qwen4's drive) and
+        // no_drafter (a --model without the Drafter layer).
         std::vector<json> err;
         for (const auto& l : f.err) {
             ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
             json j = json::parse(l.text);
-            if (j.value("type", "") == "warning" && j.value("code", "") == "reader_uncalibrated") {
+            if (j.value("type", "") == "warning" &&
+                (j.value("code", "") == "reader_uncalibrated" || j.value("code", "") == "no_drafter")) {
                 continue;
             }
             err.push_back(std::move(j));
@@ -1270,12 +1296,18 @@ TEST_SUITE("startup") {
         CHECK_FALSE(f.killed);
         CHECK(f.exit_code == 3);
         CHECK(f.out.empty());
-        REQUIRE(f.err.size() == 2);  // no reader diag: the check runs before the Reader
+        // No reader diag: the check runs before the Reader. A --model without the Drafter layer adds no_drafter.
+        std::vector<json> err;
         for (const auto& l : f.err) {
             ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
+            json j = json::parse(l.text);
+            if (j.value("type", "") != "warning" || j.value("code", "") != "no_drafter") {
+                err.push_back(std::move(j));
+            }
         }
-        CHECK(json::parse(f.err[0].text)["type"] == "config");
-        const json fatal = json::parse(f.err[1].text);
+        REQUIRE(err.size() == 2);
+        CHECK(err[0]["type"] == "config");
+        const json fatal = err[1];
         CHECK(fatal["type"] == "fatal");
         CHECK(fatal["code"] == "startup_failed");
         const std::string message = fatal.value("message", "");

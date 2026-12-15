@@ -36,6 +36,12 @@ constexpr auto dram_sharded_table(ttnn::DataType head) {
             .chunks = 1,
             .out = kFp32,
             .pads = false},
+        Entry{
+            .name = "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+            .readers = 1,
+            .chunks = 1,
+            .out = kFp32,
+            .pads = false},
         Entry{.name = "linear_attn.out_proj.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
         Entry{.name = "linear_attn.in_proj_z.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
         Entry{.name = "self_attn.o_proj.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},

@@ -110,7 +110,7 @@ void check_real_values(const Qwen4Args& a) {
 
 void check_real_shape(const Qwen4Args& a) {
     const ttiom::moe::MoeShape s = ttiom::models::qwen4::moe_shape(a);
-    CHECK(s.layers == 40);
+    CHECK(s.backbone_layers == 40);
     CHECK(s.experts == 256);
     CHECK(s.k == 8);
     CHECK(s.dim == 2048);
@@ -337,6 +337,7 @@ TEST_SUITE("host") {
             {"attn_hyper_connection.down_inject.weight", 8192, 384, bf16, 16},
             {"mlp_hyper_connection.down_inject.weight", 8192, 384, bf16, 16},
             {"hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256, bf16, 8},
+            {"mtp.hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256, bf16, 8},
             {"linear_attn.out_proj.weight", 4096, 2048, bf16, 64},
             {"linear_attn.in_proj_z.weight", 2048, 4096, bfp8, 128},
             {"self_attn.o_proj.weight", 4096, 2048, bf16, 64},
@@ -469,12 +470,17 @@ TEST_SUITE("host") {
         CHECK(got == expected);
         CHECK_NOTHROW(check_args(got, ttiom::dense::Config{}));
 
-        // Extra MTP block via nextn_predict_layers = 1 is ignored in num_hidden_layers.
+        // The Drafter's layer (nextn_predict_layers = 1) is not a Backbone layer: the Args are unchanged, and the
+        // MoeShape with a Drafter keeps the Backbone's 40 layers beside its one Drafter layer.
         make_full_writer(1).write(path);
         const Qwen4Args got_mtp = Qwen4Args::from_gguf(ttiom::gguf::Reader(path));
         CHECK(got_mtp == expected);
         CHECK(got_mtp.num_hidden_layers == 40);
         CHECK(got_mtp.layer_types.size() == 40);
+        const ttiom::moe::MoeShape with_drafter = ttiom::models::qwen4::moe_shape(got_mtp, 1);
+        CHECK(with_drafter.backbone_layers == 40);
+        CHECK(with_drafter.drafter_layers == 1);
+        CHECK(ttiom::models::qwen4::moe_shape(got_mtp).drafter_layers == 0);
     }
 
     TEST_CASE("Qwen4Args::from_gguf: fallbacks, tie_word_embeddings, and missing/mistyped refusals") {

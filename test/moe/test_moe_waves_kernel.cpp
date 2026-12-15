@@ -135,7 +135,12 @@ ttiom::host::ThreadPool& pool() {
 // MoeShape with kAliased experts a layer: the kernel's pick range (its picks carry their records).
 ttiom::moe::MoeShape wide_shape() {
     return {
-        .layers = th::mxfp4_layers, .experts = kAliased, .k = kK, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F};
+        .backbone_layers = th::mxfp4_layers,
+        .experts = kAliased,
+        .k = kK,
+        .dim = 5120,
+        .inter = 2304,
+        .swiglu_limit = 10.0F};
 }
 
 // A HostRig over the records, the reads and the real kernel; only layer 0 has Cold picks.

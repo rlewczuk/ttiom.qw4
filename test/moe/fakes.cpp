@@ -695,6 +695,10 @@ public:
         w_.cache_placement = p;
         return std::make_unique<FakeCache>(w_);
     }
+    std::unique_ptr<ttiom::DrafterExperts> make_drafter(const ttiom::GgufSet&) override {
+        w_.add("make_drafter");
+        return nullptr;
+    }
     std::unique_ptr<ttiom::moe::ReaderSeam> make_reader() override {
         w_.add("make_reader");
         if (rig_ != nullptr) {

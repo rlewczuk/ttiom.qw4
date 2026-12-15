@@ -49,9 +49,14 @@ struct ProfileData {
 };
 
 // The file at `path`, or the reason it is not a Usage Profile of `layers` × `experts` (0: the file's).
-// nullopt with an empty reason: the file does not exist.
+// nullopt with an empty reason: the file does not exist. `extra` rows past those (the Drafter's) are read when the
+// file has them, else zeros; ProfileData::layers does not count them.
 std::optional<ProfileData> read_profile(
-    const std::filesystem::path& path, std::uint16_t want_layers, std::uint16_t want_experts, std::string& reason) {
+    const std::filesystem::path& path,
+    std::uint16_t want_layers,
+    std::uint16_t want_experts,
+    std::uint16_t extra,
+    std::string& reason) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         std::error_code ec;
@@ -105,9 +110,9 @@ std::optional<ProfileData> read_profile(
     d.model = text(b, 96, 32);
     d.layers = static_cast<std::uint16_t>(use_layers);
     d.experts = static_cast<std::uint16_t>(use_experts);
-    const std::size_t cells = std::size_t{use_layers} * use_experts;
-    d.counts.resize(cells);
-    std::memcpy(d.counts.data(), b.data() + header, cells * 8);
+    const std::size_t rows = std::min<std::size_t>(layers, std::size_t{use_layers} + extra);
+    d.counts.assign((std::size_t{use_layers} + extra) * use_experts, 0);
+    std::memcpy(d.counts.data(), b.data() + header, rows * use_experts * 8);
     return d;
 }
 
@@ -138,6 +143,12 @@ UsageProfile UsageProfile::load(const ProfileOptions& options) {
     p.options_ = options;
     std::string reason;
     std::optional<ProfileData> shipped;
+    const std::uint16_t extra = options.drafter_layers;
+    if (extra > 1 || (extra == 1 && options.layers == 0)) {
+        throw std::invalid_argument(
+            "usage profile: drafter_layers " + std::to_string(extra) + " with layers " +
+            std::to_string(options.layers) + ": 0 or 1, and 1 needs the Backbone's layers");
+    }
     if (options.shipped.empty()) {
         if (options.layers == 0 || options.experts == 0 || options.k == 0) {
             throw std::invalid_argument(
@@ -149,9 +160,9 @@ UsageProfile UsageProfile::load(const ProfileOptions& options) {
             .k = options.k,
             .layers = options.layers,
             .experts = options.experts,
-            .counts = std::vector<std::uint64_t>(std::size_t{options.layers} * options.experts, 1)};
+            .counts = std::vector<std::uint64_t>((std::size_t{options.layers} + extra) * options.experts, 1)};
     } else {
-        shipped = read_profile(options.shipped, options.layers, options.experts, reason);
+        shipped = read_profile(options.shipped, options.layers, options.experts, extra, reason);
     }
     if (!shipped) {
         throw std::runtime_error(
@@ -161,10 +172,11 @@ UsageProfile UsageProfile::load(const ProfileOptions& options) {
     p.model_ = shipped->model;
     p.layers_ = shipped->layers;
     p.experts_ = shipped->experts;
+    p.rows_ = static_cast<std::uint16_t>(p.layers_ + extra);
     p.combined_ = std::move(shipped->counts);
     p.learned_.assign(p.combined_.size(), 0);
     if (!options.shipped_only) {
-        std::optional<ProfileData> learned = read_profile(options.learned, p.layers_, p.experts_, reason);
+        std::optional<ProfileData> learned = read_profile(options.learned, p.layers_, p.experts_, extra, reason);
         if (learned) {
             p.learned_ = std::move(learned->counts);
             p.learned_tokens_ = learned->tokens;
@@ -179,7 +191,7 @@ UsageProfile UsageProfile::load(const ProfileOptions& options) {
 }
 
 std::span<const std::uint64_t> UsageProfile::counts(std::uint16_t layer) const {
-    if (layer >= layers_) {
+    if (layer >= rows_) {
         throw std::invalid_argument("usage profile: layer " + std::to_string(layer) + " out of range");
     }
     return std::span<const std::uint64_t>(combined_).subspan(std::size_t{layer} * experts_, experts_);
@@ -189,7 +201,7 @@ void UsageProfile::count(const LayerStep& step) {
     if (options_.shipped_only) {
         return;
     }
-    if (step.layer >= layers_) {
+    if (step.layer >= rows_) {
         throw std::invalid_argument("usage profile: layer " + std::to_string(step.layer) + " out of range");
     }
     const std::size_t row = std::size_t{step.layer} * experts_;
@@ -218,7 +230,7 @@ bool UsageProfile::save() const {
     put<std::uint16_t>(b, 8, 1);
     put<std::uint16_t>(b, 10, 0);
     put<std::uint32_t>(b, 12, kHeaderBytes);
-    put<std::uint32_t>(b, 16, layers_);
+    put<std::uint32_t>(b, 16, rows_);
     put<std::uint32_t>(b, 20, experts_);
     put<std::uint32_t>(b, 24, 1);
     put<std::uint32_t>(b, 28, k_);

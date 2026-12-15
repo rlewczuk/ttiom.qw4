@@ -21,9 +21,12 @@
 #include "model/dense/args.hpp"
 #include "model/dense/gguf_weights.hpp"
 #include "support/gguf_writer.hpp"
+#include "test_paths.hpp"
+#include "ttiom/engine/device_backend.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/gguf_dequant.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/moe/drafter_experts.hpp"
 
 namespace {
 
@@ -32,6 +35,7 @@ using ttiom::GgufSet;
 using ttiom::dense::GgufTensorSpec;
 using ttiom::dense::GgufUploadPlan;
 using ttiom::gguf::Type;
+using ttiom::models::qwen4::qwen4_drafter_plan;
 using ttiom::models::qwen4::qwen4_gguf_plan;
 using ttiom::models::qwen4::Qwen4Args;
 using ttiom::test::GgufWriter;
@@ -186,7 +190,8 @@ struct MiniCfg {
 
     bool fused = true;
     bool tied_head = false;
-    bool add_nextn = false;
+    bool add_nextn = false;     // a Drafter layer 2: a byte copy of QSA layer 1, its experts and nextn.*
+    bool drafter_only = false;  // with add_nextn: llama.cpp's MTP-only layout (token_embd, output, blk.2.* only)
     Type linear_type = Type::BF16;
     bool bad_ssm_a = false;
     bool inject_nan = false;
@@ -197,6 +202,24 @@ std::vector<float> seq_vals(std::size_t n, float base = 0.0f) {
     std::vector<float> v(n);
     for (std::size_t i = 0; i < n; ++i) {
         v[i] = base + (static_cast<float>((i % 97U) + 1U) * 0.125f);
+    }
+    return v;
+}
+
+// The mini Drafter's eh_proj value at output row n, input column k (k < h: embedding half, else hidden half).
+float eh_proj_val(std::uint32_t n, std::uint32_t k) {
+    if (k < MiniCfg::hidden) {
+        return 1.0f + (static_cast<float>((n + k) % 16U) * 0.125f);
+    }
+    return -1.0f - (static_cast<float>((n + (2U * k)) % 16U) * 0.25f);
+}
+
+std::vector<float> eh_proj_vals() {
+    std::vector<float> v(std::size_t{2U * MiniCfg::hidden} * MiniCfg::hidden);
+    for (std::uint32_t n = 0; n < MiniCfg::hidden; ++n) {
+        for (std::uint32_t k = 0; k < 2U * MiniCfg::hidden; ++k) {
+            v[(std::size_t{n} * 2U * MiniCfg::hidden) + k] = eh_proj_val(n, k);
+        }
     }
     return v;
 }
@@ -273,22 +296,24 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
         }
     }
 
-    // Top HC mixer.
-    std::vector<float> out_norm(MiniCfg::K_hc, 1.5f);  // +1 folded -> -1 gives 0.5f
-    out_norm[0] = 1.0f;                                // -1 gives +0.0f
-    w.add_tensor("output_hc_norm.weight", Type::F32, {MiniCfg::hidden, MiniCfg::hc_count}, pack_f32(out_norm));
-    w.add_tensor(
-        "output_hc_down.weight",
-        Type::BF16,
-        {MiniCfg::K_hc, MiniCfg::hc_lowrank},
-        pack_bf16(seq_vals(std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc)));
-    w.add_tensor(
-        "output_hc_up.weight",
-        Type::BF16,
-        {MiniCfg::hc_lowrank, MiniCfg::K_hc},
-        pack_bf16(seq_vals(std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank)));
+    // Top HC mixer (not in an MTP-only file).
+    if (!cfg.drafter_only) {
+        std::vector<float> out_norm(MiniCfg::K_hc, 1.5f);  // +1 folded -> -1 gives 0.5f
+        out_norm[0] = 1.0f;                                // -1 gives +0.0f
+        w.add_tensor("output_hc_norm.weight", Type::F32, {MiniCfg::hidden, MiniCfg::hc_count}, pack_f32(out_norm));
+        w.add_tensor(
+            "output_hc_down.weight",
+            Type::BF16,
+            {MiniCfg::K_hc, MiniCfg::hc_lowrank},
+            pack_bf16(seq_vals(std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc)));
+        w.add_tensor(
+            "output_hc_up.weight",
+            Type::BF16,
+            {MiniCfg::hc_lowrank, MiniCfg::K_hc},
+            pack_bf16(seq_vals(std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank)));
+    }
 
-    for (std::uint32_t L = 0; L < 2U; ++L) {
+    for (std::uint32_t L = cfg.drafter_only ? 2U : 0U; L < 2U + nextn; ++L) {
         const std::string blk = "blk." + std::to_string(L) + ".";
         // Stacked routed experts (required by GgufSet).
         w.add_tensor(
@@ -533,9 +558,33 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
     }
 
     if (cfg.add_nextn) {
-        // Extra MTP tensors that must be ignored by qwen4_gguf_plan.
-        w.add_tensor("blk.2.nextn.eh_proj.weight", Type::BF16, {MiniCfg::hidden, MiniCfg::hidden});
-        w.add_tensor("nextn.norm.weight", Type::F32, {MiniCfg::hidden});
+        // eh_proj [2h, h]: output row n, input column k; distinct embedding and hidden halves (multiples of 0.125).
+        w.add_tensor(
+            "blk.2.nextn.eh_proj.weight",
+            Type::BF16,
+            {2U * MiniCfg::hidden, MiniCfg::hidden},
+            pack_bf16(eh_proj_vals()));
+        std::vector<float> enorm(MiniCfg::hidden, 1.25f);
+        enorm[1] = 3.0f;
+        w.add_tensor("blk.2.nextn.enorm.weight", Type::F32, {MiniCfg::hidden}, pack_f32(enorm));
+        std::vector<float> hnorm(MiniCfg::K_hc, 1.75f);
+        hnorm[MiniCfg::K_hc - 1] = 0.5f;
+        w.add_tensor("blk.2.nextn.hnorm.weight", Type::F32, {MiniCfg::K_hc}, pack_f32(hnorm));
+        w.add_tensor(
+            "blk.2.nextn.hc_head_norm.weight",
+            Type::F32,
+            {MiniCfg::K_hc},
+            pack_f32(std::vector<float>(MiniCfg::K_hc, 2.5f)));
+        w.add_tensor(
+            "blk.2.nextn.hc_head_down.weight",
+            Type::BF16,
+            {MiniCfg::K_hc, MiniCfg::hc_lowrank},
+            pack_bf16(seq_vals(std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc, 3.0f)));
+        w.add_tensor(
+            "blk.2.nextn.hc_head_up.weight",
+            Type::BF16,
+            {MiniCfg::hc_lowrank, MiniCfg::K_hc},
+            pack_bf16(seq_vals(std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank, 4.0f)));
     }
     w.write(path);
 }
@@ -567,7 +616,7 @@ TEST_CASE("qwen4_gguf_plan: norms, conv1d, ssm_a, V-head reorder, RoPE, down_inj
     const GgufUploadPlan split_plan = qwen4_gguf_plan(split_set, split_args, false);
     CHECK(fused_plan.tensors.size() == split_plan.tensors.size());
 
-    // No MTP layer 2 tensors emitted.
+    // The Backbone's plan holds no Drafter layer 2 tensors.
     for (const auto& s : fused_plan.tensors) {
         CHECK(s.layer < 2);
         CHECK(s.internal_name.find("nextn") == std::string::npos);
@@ -777,5 +826,174 @@ TEST_CASE("qwen4_gguf_plan: quantized dense weights (MXFP4, Q8_0, Q6_K, Q4_K, F3
         std::vector<std::byte> out;
         CHECK_THROWS_AS(
             find_spec(plan, "lm_head.weight").produce_pages(set, 0, MiniCfg::vocab, out), std::invalid_argument);
+    }
+}
+
+TEST_CASE("qwen4_drafter_plan: layer D pages equal the Backbone QSA layer's, eh_proj halves, mtp norms -1") {
+    for (const bool fused : {true, false}) {
+        CAPTURE(fused);
+        const ScopedFile file{temp_dir() / "test_qwen4_dense_drafter.gguf"};
+        MiniCfg cfg;
+        cfg.fused = fused;
+        cfg.add_nextn = true;
+        write_mini_qwen4(file.path, cfg);
+        const GgufSet set(file.path);
+        REQUIRE(set.drafter_layer() == 2);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+        const GgufUploadPlan backbone = qwen4_gguf_plan(set, args, false);
+        const GgufUploadPlan drafter = qwen4_drafter_plan(set, args, 2);
+
+        // Every layer-2 tensor is a byte copy of QSA layer 1's, so its pages equal layer 1's bitwise.
+        int layer_specs = 0;
+        for (const auto& d : drafter.tensors) {
+            if (d.layer < 0) {
+                continue;
+            }
+            CAPTURE(d.internal_name);
+            CHECK(d.layer == 2);
+            REQUIRE(d.internal_name.starts_with("layers.2."));
+            const auto& b = find_spec(backbone, "layers.1." + d.internal_name.substr(9));
+            std::vector<std::byte> want, got;
+            b.produce_pages(set, 0, b.cols, want);
+            d.produce_pages(set, 0, d.cols, got);
+            CHECK(got == want);
+            ++layer_specs;
+        }
+        int qsa_layer_specs = 0;
+        for (const auto& b : backbone.tensors) {
+            qsa_layer_specs += b.layer == 1 ? 1 : 0;
+        }
+        CHECK(layer_specs == qsa_layer_specs);
+
+        // The tops: the mtp.* names only, never lm_head / token_embd / output.
+        const std::vector<std::string> tops{
+            "mtp.fc_embedding.weight",
+            "mtp.fc_hidden.weight",
+            "mtp.pre_fc_norm_embedding.weight",
+            "mtp.pre_fc_norm_hidden.weight",
+            "mtp.hyper_connection_mixer.hc_norm.weight",
+            "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+            "mtp.hyper_connection_mixer.input_mix_weight_up.weight"};
+        CHECK(drafter.top == tops);
+
+        // fc_embedding (k, n) = eh_proj[n][k], fc_hidden (k, n) = eh_proj[n][h + k], kn [h, h].
+        constexpr std::uint32_t h = MiniCfg::hidden;
+        for (const auto& [name, offset] :
+             {std::pair{"mtp.fc_embedding.weight", 0U}, std::pair{"mtp.fc_hidden.weight", h}}) {
+            CAPTURE(name);
+            const auto& s = find_spec(drafter, name);
+            CHECK(s.rows == h);
+            CHECK(s.cols == h);
+            std::vector<std::byte> out;
+            s.produce_pages(set, 0, h, out);
+            const std::uint32_t ct = h / 32U;
+            bool all = true;
+            for (std::uint32_t k = 0; k < h; ++k) {
+                for (std::uint32_t n = 0; n < h; ++n) {
+                    all = all && read_tiled_bf16(out, ct, k, n) == f32_to_bf16(eh_proj_val(n, offset + k));
+                }
+            }
+            CHECK(all);
+            // A column chunk: [first_col, first_col + 64) of the outputs.
+            s.produce_pages(set, 128U, 64U, out);
+            CHECK(read_tiled_bf16(out, 2U, 5, 3) == f32_to_bf16(eh_proj_val(131U, offset + 5U)));
+        }
+
+        // Norms -1: enorm 1.25 (3.0 at 1) -> 0.25 (2.0), hnorm 1.75 (0.5 last) -> 0.75 (-0.5), hc_head_norm 2.5 -> 1.5.
+        std::vector<std::byte> out;
+        const auto& en = find_spec(drafter, "mtp.pre_fc_norm_embedding.weight");
+        CHECK(en.cols == h);
+        en.produce_pages(set, 0, en.cols, out);
+        CHECK(read_tiled_bf16(out, h / 32U, 0, 0) == f32_to_bf16(0.25f));
+        CHECK(read_tiled_bf16(out, h / 32U, 0, 1) == f32_to_bf16(2.0f));
+        const auto& hn = find_spec(drafter, "mtp.pre_fc_norm_hidden.weight");
+        CHECK(hn.cols == MiniCfg::K_hc);
+        hn.produce_pages(set, 0, hn.cols, out);
+        CHECK(read_tiled_bf16(out, MiniCfg::K_hc / 32U, 0, 0) == f32_to_bf16(0.75f));
+        CHECK(read_tiled_bf16(out, MiniCfg::K_hc / 32U, 0, MiniCfg::K_hc - 1U) == f32_to_bf16(-0.5f));
+        const auto& hcn = find_spec(drafter, "mtp.hyper_connection_mixer.hc_norm.weight");
+        hcn.produce_pages(set, 0, hcn.cols, out);
+        CHECK(read_tiled_bf16(out, MiniCfg::K_hc / 32U, 0, 7) == f32_to_bf16(1.5f));
+        const auto& up = find_spec(drafter, "mtp.hyper_connection_mixer.input_mix_weight_up.weight");
+        CHECK(up.rows == MiniCfg::hc_lowrank);
+        CHECK(up.cols == MiniCfg::K_hc);
+    }
+}
+
+TEST_CASE("qwen4_drafter_plan: an MTP-only file opens Drafter-only and its token_embd / output are not in the plan") {
+    const ScopedFile full_file{temp_dir() / "test_qwen4_dense_drafter_full.gguf"};
+    const ScopedFile mtp_file{temp_dir() / "test_qwen4_dense_drafter_mtp.gguf"};
+    MiniCfg cfg;
+    cfg.add_nextn = true;
+    write_mini_qwen4(full_file.path, cfg);
+    cfg.drafter_only = true;
+    write_mini_qwen4(mtp_file.path, cfg);
+
+    const GgufSet model(full_file.path);
+    const GgufSet mtp(mtp_file.path, GgufSet::Contents::drafter);
+    CHECK_THROWS(GgufSet{mtp_file.path});
+    REQUIRE(mtp.drafter_layer() == 2);
+    const Qwen4Args args = Qwen4Args::from_gguf(model);
+    const GgufUploadPlan from_model = qwen4_drafter_plan(model, args, 2);
+    const GgufUploadPlan from_mtp = qwen4_drafter_plan(mtp, args, 2);
+    REQUIRE(from_mtp.tensors.size() == from_model.tensors.size());
+    for (std::size_t i = 0; i < from_mtp.tensors.size(); ++i) {
+        const auto& a = from_model.tensors[i];
+        const auto& b = from_mtp.tensors[i];
+        CAPTURE(b.internal_name);
+        CHECK(a.internal_name == b.internal_name);
+        CHECK(b.internal_name != "lm_head.weight");
+        std::vector<std::byte> want, got;
+        a.produce_pages(model, 0, a.cols, want);
+        b.produce_pages(mtp, 0, b.cols, got);
+        CHECK(got == want);
+    }
+}
+
+// MTP-LOAD on Unsloth's files (TTIOM_QWEN4_UNSLOTH_DIR): the UD-Q4_K_XL main GGUF's Drafter layer (blk.40.*, Q5_K
+// experts) and the MTP-only Q8_0 file, through --model and as a --drafter file.
+TEST_SUITE("model") {
+    TEST_CASE(
+        "Unsloth: the UD-Q4_K_XL Drafter layer and the MTP-only file open, form bfp8_b, the same plan both ways") {
+        const std::filesystem::path dir = ttiom::test::require_path("TTIOM_QWEN4_UNSLOTH_DIR");
+        const std::filesystem::path ud = dir / "UD-Q4_K_XL" / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf";
+        const std::filesystem::path mtp_path = dir / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf";
+
+        const GgufSet model(ud);
+        REQUIRE(model.drafter_layer() == 40);
+        CHECK(model.layers() == 40);
+        CHECK(ttiom::DrafterExperts::form_of(model).mode == ttiom::moe::DeviceMode::bfp8_b);
+        const Qwen4Args args = Qwen4Args::from_gguf(model);
+        const GgufUploadPlan through_model = qwen4_drafter_plan(model, args, 40);
+
+        const GgufSet as_drafter(ud, GgufSet::Contents::drafter);
+        REQUIRE(as_drafter.drafter_layer() == 40);
+        ttiom::engine::check_drafter_keys(model, as_drafter);
+        const GgufUploadPlan through_drafter = qwen4_drafter_plan(as_drafter, args, 40);
+        REQUIRE(through_drafter.tensors.size() == through_model.tensors.size());
+        CHECK(through_drafter.top == through_model.top);
+        std::vector<std::byte> want, got;
+        for (std::size_t i = 0; i < through_model.tensors.size(); ++i) {
+            const GgufTensorSpec& a = through_model.tensors[i];
+            const GgufTensorSpec& b = through_drafter.tensors[i];
+            CAPTURE(a.internal_name);
+            CHECK(b.internal_name == a.internal_name);
+            a.produce_pages(model, 0, a.cols, want);
+            b.produce_pages(as_drafter, 0, b.cols, got);
+            CHECK(got == want);
+        }
+
+        const GgufSet mtp(mtp_path, GgufSet::Contents::drafter);
+        REQUIRE(mtp.drafter_layer() == 40);
+        CHECK(ttiom::DrafterExperts::form_of(mtp).mode == ttiom::moe::DeviceMode::bfp8_b);
+        ttiom::engine::check_drafter_keys(model, mtp);  // its keys are the Model's (the MTP-only layout has no ple.*)
+        const GgufUploadPlan through_mtp = qwen4_drafter_plan(mtp, args, 40);
+        REQUIRE(through_mtp.tensors.size() == through_model.tensors.size());
+        for (const GgufTensorSpec& t : through_mtp.tensors) {
+            CAPTURE(t.internal_name);
+            CHECK(t.internal_name != "lm_head.weight");
+            t.produce_pages(mtp, 0, t.cols, got);
+            CHECK_FALSE(got.empty());
+        }
     }
 }

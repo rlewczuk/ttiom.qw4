@@ -68,6 +68,10 @@ struct ExpertTable {
     }
 };
 
+// One layer's MatrixKinds (gate, up, down) in MXFP4 (bfp4_b) or bfp8_b mode, its expert slices' sizes checked; the
+// rules and errors of make_table. Accepts the GgufSet's Drafter layer (GgufSet::drafter_layer()).
+std::array<MatrixKind, 3> layer_kinds(const GgufSet&, int layer, bool mxfp4_mode);
+
 // Auto-dispatches raw_gguf_mxfp4 (when set.all_experts_mxfp4()) or raw_gguf_bfp8 (otherwise).
 // Throws std::runtime_error on unsupported types, invalid shapes (N % 32 != 0, K % 64 != 0 in
 // MXFP4 mode, K % 32 != 0 or K % block_elems != 0 in bfp8_b mode), or mismatched slice sizes.

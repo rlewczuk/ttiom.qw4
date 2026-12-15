@@ -61,7 +61,7 @@ Form mxfp4() {
         [](ttiom::host::ThreadPool& p, int rows) {
             return hd::make_uniform_gguf_kernel(
                 ttiom::gguf::Type::MXFP4,
-                {.layers = th::mxfp4_layers,
+                {.backbone_layers = th::mxfp4_layers,
                  .experts = th::mxfp4_experts,
                  .k = kK,
                  .dim = 5120,

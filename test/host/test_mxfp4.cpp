@@ -47,7 +47,7 @@ constexpr int kMaxRows = 2048;
 
 ttiom::moe::MoeShape shape() {
     return {
-        .layers = th::mxfp4_layers,
+        .backbone_layers = th::mxfp4_layers,
         .experts = th::mxfp4_experts,
         .k = 6,
         .dim = 5120,
@@ -247,7 +247,7 @@ TEST_SUITE("mxfp4") {
         static const th::Mxfp4RecordSet recs(2, 16, 2048, 512);
         constexpr int dim = 2048, rows = 9, k = 8;
         const ttiom::moe::MoeShape qwen{
-            .layers = 2, .experts = 16, .k = k, .dim = dim, .inter = 512, .swiglu_limit = 0.0F};
+            .backbone_layers = 2, .experts = 16, .k = k, .dim = dim, .inter = 512, .swiglu_limit = 0.0F};
         const int layer = 1;
         const std::vector<float> x = th::mxfp4_rows(rows, dim, 0.004, 970);
         th::Rng rng(971);
@@ -282,7 +282,7 @@ TEST_SUITE("mxfp4") {
         std::printf("Qwen-like FFN rows, %d rows, %zu picks: worst rel L2 %.2e\n", rows, picks.size(), worst);
         // A clamped run on the same records differs from the unclamped Qwen path.
         const ttiom::moe::MoeShape clamped{
-            .layers = 2, .experts = 16, .k = k, .dim = dim, .inter = 512, .swiglu_limit = 0.001F};
+            .backbone_layers = 2, .experts = 16, .k = k, .dim = dim, .inter = 512, .swiglu_limit = 0.001F};
         auto other = hd::make_uniform_gguf_kernel(ttiom::gguf::Type::MXFP4, clamped, pool_of(14), kMaxRows);
         std::vector<float> y2(y.size());
         other->start(layer, x, rows, picks, y2, -1, {});
@@ -292,12 +292,12 @@ TEST_SUITE("mxfp4") {
 
     TEST_CASE("make_uniform_gguf_kernel refuses dims off the MXFP4 block grid") {
         ttiom::moe::MoeShape bad{
-            .layers = 2, .experts = 16, .k = 8, .dim = 2048 + 16, .inter = 512, .swiglu_limit = 0.0F};
+            .backbone_layers = 2, .experts = 16, .k = 8, .dim = 2048 + 16, .inter = 512, .swiglu_limit = 0.0F};
         CHECK_THROWS_WITH_AS(
             (void)hd::make_uniform_gguf_kernel(ttiom::gguf::Type::MXFP4, bad, pool_of(1), 32),
             doctest::Contains("2064"),
             std::invalid_argument);
-        bad = {.layers = 2, .experts = 16, .k = 8, .dim = 2048, .inter = 512 + 16, .swiglu_limit = 0.0F};
+        bad = {.backbone_layers = 2, .experts = 16, .k = 8, .dim = 2048, .inter = 512 + 16, .swiglu_limit = 0.0F};
         CHECK_THROWS_AS(
             (void)hd::make_uniform_gguf_kernel(ttiom::gguf::Type::MXFP4, bad, pool_of(1), 32), std::invalid_argument);
     }
@@ -372,7 +372,7 @@ TEST_SUITE("mxfp4") {
         // The fixture has 16 experts; docs/architecture.md § 10.5 gives the model's figure (384 experts, 6 picks).
         const std::size_t model = hd::gguf_uniform_scratch_bytes(
             ttiom::gguf::Type::MXFP4,
-            {.layers = 40, .experts = 384, .k = 6, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F},
+            {.backbone_layers = 40, .experts = 384, .k = 6, .dim = 5120, .inter = 2304, .swiglu_limit = 10.0F},
             kMaxRows);
         std::printf(
             "scratch_bytes(2,048) = %zu B (model layout: %zu B); make_kernel allocated %zu B\n", want, model, got);

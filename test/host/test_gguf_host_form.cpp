@@ -211,7 +211,12 @@ TEST_SUITE("gguf_hostform") {
             constexpr int dim = 128;
             constexpr int inter = 64;
             const moe::MoeShape shape{
-                .layers = layers, .experts = experts, .k = 2, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
+                .backbone_layers = layers,
+                .experts = experts,
+                .k = 2,
+                .dim = dim,
+                .inter = inter,
+                .swiglu_limit = 0.0F};
 
             const fs::path gguf_path = dir.path / "model.gguf";
             GgufWriter w;
@@ -325,7 +330,7 @@ TEST_SUITE("gguf_hostform") {
         constexpr int dim = 128;
         constexpr int inter = 64;
         const moe::MoeShape shape{
-            .layers = layers, .experts = experts, .k = 2, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
+            .backbone_layers = layers, .experts = experts, .k = 2, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
 
         const fs::path s0 = dir.path / "model-00001-of-00002.gguf";
         const fs::path s1 = dir.path / "model-00002-of-00002.gguf";
@@ -453,7 +458,7 @@ TEST_SUITE("gguf_hostform") {
         wb.write(bad_path);
         GgufSet bad_gs(bad_path);
         const moe::MoeShape one_shape{
-            .layers = 1, .experts = 1, .k = 1, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
+            .backbone_layers = 1, .experts = 1, .k = 1, .dim = dim, .inter = inter, .swiglu_limit = 0.0F};
         CHECK_THROWS_AS(make_host_form(bad_gs, one_shape), std::runtime_error);
     }
 
@@ -473,7 +478,7 @@ TEST_SUITE("gguf_hostform") {
 
         for (const float limit : {0.0F, 1.5F}) {
             const moe::MoeShape shape{
-                .layers = 1, .experts = experts, .k = 2, .dim = dim, .inter = inter, .swiglu_limit = limit};
+                .backbone_layers = 1, .experts = experts, .k = 2, .dim = dim, .inter = inter, .swiglu_limit = limit};
 
             th::Rng rng(555 + static_cast<std::uint64_t>(limit * 10));
             std::vector<float> x(static_cast<std::size_t>(n_rows) * dim);

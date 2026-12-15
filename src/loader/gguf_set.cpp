@@ -127,7 +127,7 @@ ParsedShardName parse_shard_filename(const std::filesystem::path& path, std::uin
 
 }  // namespace
 
-GgufSet::GgufSet(const std::filesystem::path& path) {
+GgufSet::GgufSet(const std::filesystem::path& path, Contents contents) {
     gguf::Reader initial(path);
     std::uint16_t count = 1;
     if (initial.has("split.count")) {
@@ -215,7 +215,7 @@ GgufSet::GgufSet(const std::filesystem::path& path) {
         }
     }
 
-    // Check 5: positive dimensions on shard 0; subtract optional nextn_predict_layers.
+    // Check 5: positive dimensions on shard 0; subtract optional nextn_predict_layers (the Drafter layer).
     const std::uint32_t block_count = dimension(shard0, "qwen4exp.block_count");
     const std::uint32_t nextn =
         shard0.has("qwen4exp.nextn_predict_layers") ? shard0.get<std::uint32_t>("qwen4exp.nextn_predict_layers") : 0U;
@@ -224,103 +224,123 @@ GgufSet::GgufSet(const std::filesystem::path& path) {
             shard0.path(),
             "qwen4exp.nextn_predict_layers (" + str(nextn) + ") >= qwen4exp.block_count (" + str(block_count) + ")");
     }
+    if (nextn > 1) {
+        throw LoadError(
+            shard0.path(), "qwen4exp.nextn_predict_layers is " + str(nextn) + ", only 1 MTP layer is supported");
+    }
     const std::uint32_t n_layers = block_count - nextn;
     const std::uint32_t n_experts = dimension(shard0, "qwen4exp.expert_count");
     const std::uint64_t hidden = dimension(shard0, "qwen4exp.embedding_length");
     const std::uint64_t intermediate = uniform_intermediate(shard0, n_layers);
-    if (2 * std::uint64_t{n_layers} > total_tensors) {
-        throw LoadError(
-            shard0.path(),
-            "trunk layer count is " + str(n_layers) + ", but the shards hold only " + str(total_tensors) +
-                " tensors (at least 2 expert tensors per layer)");
-    }
+    contents_ = contents;
     layers_ = static_cast<int>(n_layers);
     experts_ = static_cast<int>(n_experts);
     hidden_size_ = hidden;
     intermediate_size_ = intermediate;
+    if (nextn == 1 && find("blk." + str(n_layers) + ".nextn.eh_proj.weight")) {
+        drafter_layer_ = static_cast<int>(n_layers);
+    }
 
-    // Check 6: per-layer stacked expert tensors (split gate+up OR fused gate_up, plus down).
-    expert_tensors_.resize(3 * static_cast<std::size_t>(n_layers));
-    all_experts_mxfp4_ = true;
-    for (std::uint32_t layer = 0; layer < n_layers; ++layer) {
-        const std::string pfx = "blk." + str(layer) + ".";
-        const std::string fused_name = pfx + "ffn_gate_up_exps.weight";
-        const std::string gate_name = pfx + "ffn_gate_exps.weight";
-        const std::string up_name = pfx + "ffn_up_exps.weight";
-        const std::string down_name = pfx + "ffn_down_exps.weight";
-
-        const auto fused = find(fused_name);
-        const auto gate = find(gate_name);
-        const auto up = find(up_name);
-        if (fused && (gate || up)) {
+    // Check 6: per-layer stacked expert tensors (split gate+up OR fused gate_up, plus down), the Backbone's and the
+    // Drafter's; the Drafter's are stored after the Backbone's.
+    expert_tensors_.resize(3 * (static_cast<std::size_t>(n_layers) + 1));
+    if (contents == Contents::full) {
+        if (2 * std::uint64_t{n_layers} > total_tensors) {
             throw LoadError(
-                paths_[fused->shard],
-                "layer " + str(layer) + " has both fused " + fused_name + " and split gate/up expert tensors");
+                shard0.path(),
+                "trunk layer count is " + str(n_layers) + ", but the shards hold only " + str(total_tensors) +
+                    " tensors (at least 2 expert tensors per layer)");
         }
-        const std::size_t base_idx = 3 * static_cast<std::size_t>(layer);
-        if (fused) {
-            const gguf::TensorInfo& info = *fused->info;
-            const std::vector<std::uint64_t> expected_ne{hidden, 2 * intermediate, n_experts};
-            if (info.ne != expected_ne) {
-                throw LoadError(
-                    paths_[fused->shard],
-                    fused_name + ": ne " + ne_string(info.ne) + ", expected " + ne_string(expected_ne));
-            }
-            const auto tr = gguf::traits(info.type);
-            const std::uint64_t half_bytes = intermediate * (hidden / tr.block_elems * tr.block_bytes);
-            expert_tensors_[base_idx + 0] = {info.type, fused->shard, info.offset, 2 * half_bytes, half_bytes};
-            expert_tensors_[base_idx + 1] = {
-                info.type, fused->shard, info.offset + half_bytes, 2 * half_bytes, half_bytes};
-        } else {
-            if (!gate) {
-                throw LoadError(paths_[0], gate_name + " is in no shard");
-            }
-            if (!up) {
-                throw LoadError(paths_[0], up_name + " is in no shard");
-            }
-            const std::vector<std::uint64_t> expected_ne{hidden, intermediate, n_experts};
-            const auto check_split = [&](const ShardTensor& st, const std::string& name) -> ExpertTensor {
-                const gguf::TensorInfo& info = *st.info;
-                if (info.ne != expected_ne) {
-                    throw LoadError(
-                        paths_[st.shard], name + ": ne " + ne_string(info.ne) + ", expected " + ne_string(expected_ne));
+        all_experts_mxfp4_ = true;
+        for (std::uint32_t layer = 0; layer < n_layers; ++layer) {
+            const std::size_t base_idx = 3 * static_cast<std::size_t>(layer);
+            check_layer_experts(layer, base_idx);
+            for (std::size_t m = 0; m < 3; ++m) {
+                if (expert_tensors_[base_idx + m].type != gguf::Type::MXFP4) {
+                    all_experts_mxfp4_ = false;
                 }
-                const auto tr = gguf::traits(info.type);
-                const std::uint64_t slice = intermediate * (hidden / tr.block_elems * tr.block_bytes);
-                return {info.type, st.shard, info.offset, slice, slice};
-            };
-            expert_tensors_[base_idx + 0] = check_split(*gate, gate_name);
-            expert_tensors_[base_idx + 1] = check_split(*up, up_name);
-        }
-
-        const auto down = find(down_name);
-        if (!down) {
-            throw LoadError(paths_[0], down_name + " is in no shard");
-        }
-        {
-            const gguf::TensorInfo& info = *down->info;
-            const std::vector<std::uint64_t> expected_ne{intermediate, hidden, n_experts};
-            if (info.ne != expected_ne) {
-                throw LoadError(
-                    paths_[down->shard],
-                    down_name + ": ne " + ne_string(info.ne) + ", expected " + ne_string(expected_ne));
-            }
-            const auto tr = gguf::traits(info.type);
-            const std::uint64_t slice = hidden * (intermediate / tr.block_elems * tr.block_bytes);
-            expert_tensors_[base_idx + 2] = {info.type, down->shard, info.offset, slice, slice};
-        }
-
-        for (std::size_t m = 0; m < 3; ++m) {
-            if (expert_tensors_[base_idx + m].type != gguf::Type::MXFP4) {
-                all_experts_mxfp4_ = false;
             }
         }
+    } else if (!drafter_layer_) {
+        throw LoadError(
+            shard0.path(),
+            "no Drafter layer (blk." + str(n_layers) + ".nextn.eh_proj.weight with nextn_predict_layers 1)");
+    }
+    if (drafter_layer_) {
+        check_layer_experts(n_layers, 3 * static_cast<std::size_t>(n_layers));
     }
 
     readers_.reserve(n_shards);
     for (const auto& p : paths_) {
         readers_.emplace_back(p);
     }
+}
+
+void GgufSet::check_layer_experts(std::uint32_t layer, std::size_t base_idx) {
+    const std::uint64_t hidden = hidden_size_;
+    const std::uint64_t intermediate = intermediate_size_;
+    const auto n_experts = static_cast<std::uint64_t>(experts_);
+    const std::string pfx = "blk." + str(layer) + ".";
+    const std::string fused_name = pfx + "ffn_gate_up_exps.weight";
+    const std::string gate_name = pfx + "ffn_gate_exps.weight";
+    const std::string up_name = pfx + "ffn_up_exps.weight";
+    const std::string down_name = pfx + "ffn_down_exps.weight";
+
+    const auto fused = find(fused_name);
+    const auto gate = find(gate_name);
+    const auto up = find(up_name);
+    if (fused && (gate || up)) {
+        throw LoadError(
+            paths_[fused->shard],
+            "layer " + str(layer) + " has both fused " + fused_name + " and split gate/up expert tensors");
+    }
+    if (fused) {
+        const gguf::TensorInfo& info = *fused->info;
+        const std::vector<std::uint64_t> expected_ne{hidden, 2 * intermediate, n_experts};
+        if (info.ne != expected_ne) {
+            throw LoadError(
+                paths_[fused->shard],
+                fused_name + ": ne " + ne_string(info.ne) + ", expected " + ne_string(expected_ne));
+        }
+        const auto tr = gguf::traits(info.type);
+        const std::uint64_t half_bytes = intermediate * (hidden / tr.block_elems * tr.block_bytes);
+        expert_tensors_[base_idx + 0] = {info.type, fused->shard, info.offset, 2 * half_bytes, half_bytes};
+        expert_tensors_[base_idx + 1] = {info.type, fused->shard, info.offset + half_bytes, 2 * half_bytes, half_bytes};
+    } else {
+        if (!gate) {
+            throw LoadError(paths_[0], gate_name + " is in no shard");
+        }
+        if (!up) {
+            throw LoadError(paths_[0], up_name + " is in no shard");
+        }
+        const std::vector<std::uint64_t> expected_ne{hidden, intermediate, n_experts};
+        const auto check_split = [&](const ShardTensor& st, const std::string& name) -> ExpertTensor {
+            const gguf::TensorInfo& info = *st.info;
+            if (info.ne != expected_ne) {
+                throw LoadError(
+                    paths_[st.shard], name + ": ne " + ne_string(info.ne) + ", expected " + ne_string(expected_ne));
+            }
+            const auto tr = gguf::traits(info.type);
+            const std::uint64_t slice = intermediate * (hidden / tr.block_elems * tr.block_bytes);
+            return {info.type, st.shard, info.offset, slice, slice};
+        };
+        expert_tensors_[base_idx + 0] = check_split(*gate, gate_name);
+        expert_tensors_[base_idx + 1] = check_split(*up, up_name);
+    }
+
+    const auto down = find(down_name);
+    if (!down) {
+        throw LoadError(paths_[0], down_name + " is in no shard");
+    }
+    const gguf::TensorInfo& info = *down->info;
+    const std::vector<std::uint64_t> expected_ne{intermediate, hidden, n_experts};
+    if (info.ne != expected_ne) {
+        throw LoadError(
+            paths_[down->shard], down_name + ": ne " + ne_string(info.ne) + ", expected " + ne_string(expected_ne));
+    }
+    const auto tr = gguf::traits(info.type);
+    const std::uint64_t slice = hidden * (intermediate / tr.block_elems * tr.block_bytes);
+    expert_tensors_[base_idx + 2] = {info.type, down->shard, info.offset, slice, slice};
 }
 
 GgufSet::GgufSet(GgufSet&&) noexcept = default;
@@ -350,7 +370,8 @@ std::optional<ShardTensor> GgufSet::find(std::string_view name) const {
 
 const GgufSet::ExpertTensor& GgufSet::expert_tensor(int layer, Matrix matrix) const {
     const std::size_t m = matrix_index(matrix);
-    if (layer < 0 || layer >= layers_) {
+    const bool backbone = contents_ == Contents::full && layer >= 0 && layer < layers_;
+    if (!backbone && layer != drafter_layer_) {
         throw std::out_of_range("GgufSet: layer " + std::to_string(layer) + " out of range");
     }
     return expert_tensors_[3 * static_cast<std::size_t>(layer) + m];
