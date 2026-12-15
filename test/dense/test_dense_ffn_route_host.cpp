@@ -14,7 +14,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -324,10 +323,6 @@ void reference_route_rows(
     }
 }
 
-bool same_bits(std::span<const float> a, std::span<const float> b) {
-    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
-}
-
 // Seeded staging rows of `width` columns, the last n the scores: kind 0 continuous (a softmax's spread), 1 a few
 // grid values (many ties), 2 the grid with ±0 and negative values; the x columns junk.
 std::vector<float> seeded_staging(int rows, int width, int n, int kind, std::uint32_t seed) {
@@ -394,9 +389,9 @@ TEST_CASE("route_rows equals the partial_sort reference bit for bit at Qwen's an
                 route_rows(staging, rows, bias, params, picks, weights, alts, alt_w);
                 reference_route_rows(staging, rows, bias, params, want_picks, want_weights, want_alts, want_alt_w);
                 CHECK(picks == want_picks);
-                CHECK(same_bits(weights, want_weights));
+                CHECK(bitwise_equal(weights, want_weights));
                 CHECK(alts == want_alts);
-                CHECK(same_bits(alt_w, want_alt_w));
+                CHECK(bitwise_equal(alt_w, want_alt_w));
             }
         }
     }
@@ -534,9 +529,9 @@ TEST_CASE(
                             scalar_route_rows(
                                 staging, rows, bias, params, want_picks, want_weights, want_alts, want_alt_w);
                             CHECK(picks == want_picks);
-                            CHECK(same_bits(weights, want_weights));
+                            CHECK(bitwise_equal(weights, want_weights));
                             CHECK(alts == want_alts);
-                            CHECK(same_bits(alt_w, want_alt_w));
+                            CHECK(bitwise_equal(alt_w, want_alt_w));
                         }
                     }
                 }
