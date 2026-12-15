@@ -12,15 +12,22 @@ target_sources(libttiom
         coded_pack_form.hpp
         cpu_features.cpp
         cpu_features.hpp
+        f16_kernels.cpp
+        float_kernels.cpp
+        float_kernels.hpp
+        gguf_host_form.cpp
+        gguf_host_form.hpp
         host_form.cpp
         mxfp4_form.cpp
         mxfp4_form.hpp
         mxfp4_kernels.cpp
         mxfp4_kernels.hpp
+        quant_registry.cpp
         sweep.cpp
         sweep.hpp
         thread_pool.cpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/host/host_form.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/host/quant_registry.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/host/thread_pool.hpp
 )
 
@@ -28,9 +35,19 @@ target_sources(libttiom
 # so the CPU check throws instead of raising SIGILL (and the pool runs under valgrind).
 # The MXFP4 and BFP8_b kernels (K-BF16) need AVX512_BF16 and no VNNI; cpu_features.cpp checks their set.
 set(ttiom_host_mxfp4_isa -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512bf16 -ffp-contract=off)
-set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_kernels.cpp ${CMAKE_CURRENT_SOURCE_DIR}/bfp8_kernels.cpp
+set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_kernels.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/bfp8_kernels.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/float_kernels.cpp
     TARGET_DIRECTORY libttiom
     PROPERTIES COMPILE_OPTIONS "${ttiom_host_mxfp4_isa}"
+)
+
+# The F16 kernel needs AVX512F + F16C + FMA only (no AVX512_BF16).
+set(ttiom_host_f16_isa -mavx512f -mf16c -mfma -ffp-contract=off)
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/f16_kernels.cpp
+    TARGET_DIRECTORY libttiom
+    PROPERTIES COMPILE_OPTIONS "${ttiom_host_f16_isa}"
 )
 
 # Every TU above with ISA flags; test host_isa_static_init checks that none has a dynamic
@@ -38,4 +55,6 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_kernels.cpp ${CMAK
 set_property(GLOBAL PROPERTY ttiom_host_isa_sources
     ${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/bfp8_kernels.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/float_kernels.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/f16_kernels.cpp
 )

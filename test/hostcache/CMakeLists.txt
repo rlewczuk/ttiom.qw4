@@ -8,7 +8,13 @@ add_executable(test_hostcache
         test_reads.cpp
         test_region.cpp
         test_states.cpp
+        test_stacked_slices.cpp
         test_tick.cpp
+)
+
+target_include_directories(test_hostcache
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/test/support
 )
 
 target_link_libraries(test_hostcache

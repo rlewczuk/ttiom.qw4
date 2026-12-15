@@ -8,6 +8,7 @@
 #include <stdexcept>
 
 #include "host/bfp8_form.hpp"
+#include "host/gguf_host_form.hpp"
 #include "host/mxfp4_form.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
@@ -19,6 +20,10 @@ std::unique_ptr<HostForm> make_host_form(FormKind kind, const ModelDir& dir, con
         case FormKind::bfp8_b: return detail::make_bfp8_form(dir.coded_pack_bfp8(), shape);
     }
     throw std::invalid_argument("make_host_form: unknown form");
+}
+
+std::unique_ptr<HostForm> make_host_form(const GgufSet& source, const moe::MoeShape& shape) {
+    return detail::make_gguf_host_form(source, shape);
 }
 
 }  // namespace ttiom::host
