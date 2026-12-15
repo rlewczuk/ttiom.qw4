@@ -13,6 +13,7 @@ refdata-qwen4/
                         decode/{kk}/L{ll}.safetensors, decode/{kk}/top.safetensors,
                         state/{RRRRR}/L{ll}.safetensors (one per layer and R of state_at, R in 5 digits)
   reports/ceiling/      manifest.json, <set>.json: each set's ceiling report (§ Ceiling report)
+  reports/mtp-xcheck/   <set>.json: llama.cpp draft-mtp cross-check reports (§ MTP cross-check)
 ```
 
 `ttiom.refdata` manages the write-once tree (`SetWriter`, `write_set`, `write_file`, `verify`, `adopt`). Integrity verification (`scripts/qwen4-teacher golden verify`, or `cd $TTIOM_DATA_DIR/refdata-qwen4 && sha256sum -c SHA256SUMS`) fails on a changed, missing, or unlisted file, a leftover `*.tmp/`, or a writable set.
@@ -148,6 +149,10 @@ systemd-run --user --scope --quiet --slice=ttiom-jobs.slice -p MemoryMax=150G --
     flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 3600 \
     scripts/qwen4-teacher golden model --ceiling SPEC [--sets s1,l1] [--force] [--root DIR] [--checkpoint DIR] [--source-commit SHA]
 scripts/qwen4-teacher golden verify [--root DIR]               # SHA256SUMS, read-only modes, every set's ceiling report
+systemd-run --user --scope --quiet --slice=ttiom-jobs.slice -p MemoryMax=150G -- \
+    flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 1800 \
+    scripts/qwen4-teacher golden xcheck --llama-bin BIN --gguf FILE [--sets mtp-s1,mtp-l1] [--force] \
+        [--root DIR] [--source-commit SHA] [--llama-arg=ARG ...]
 ```
 
 - `--ceiling SPEC` (required) is CEILING's precision as the `precision` string (`bf16`, `bf16+fp32:hc,qsa,indexer,router`), parsed by `Precision.parse`; a malformed or fp32 SPEC, or an unknown set, is a usage error (exit 2). Each set written records it as `ceiling`, and is rerun at it for its ceiling report (§ Ceiling report below).
@@ -401,6 +406,49 @@ MTP `free` logits (prefill, decode, `chain/2`, `chain/3`):
 | `mtp-l1` | decode | 8 | 0.224 | 62.5 % | 3 | 100 % | 0.449 | 85 % |
 | `mtp-l1` | `chain/2` | 72 | 0.468 | 59.7 % | 32 | 87.5 % | 0.937 | 75.0 % |
 | `mtp-l1` | `chain/3` | 72 | 0.510 | 66.7 % | 30 | 80.0 % | 1.02 | 60.0 % |
+
+#### MTP cross-check (`golden xcheck`)
+
+`scripts/qwen4-teacher golden xcheck` (`ttiom_qwen4_teacher.golden.xcheck`) checks the Teacher's flat-`hnorm` MTP Drafts in `mtp-s1` and `mtp-l1` against llama.cpp's independent `draft-mtp` implementation, via the standalone C++17 harness `tools/llamacpp-mtp-drafts/` (built out-of-tree on `beha` only; excluded from ttiom's CMake, Quickcheck and CI). Reports are written read-only (`0444`, listed in `SHA256SUMS`) to `reports/mtp-xcheck/<set>.json` via `ttiom.refdata.write_file` (write-once; `--force` replaces an existing report; non-`flat` sets such as `mtp-s1-ps` are refused; `--source-commit` follows the same git-less Mirror rule as `golden model`).
+
+- **Position convention against llama.cpp:**
+  - Teacher: MTP row `p` pairs `(Backbone layer-39 out at p, token p + 1)` at RoPE position `p` (`p = 0` starts with `(h_0, x_1)`), with no row at position 0 paired with zeros. Chain steps `i = 2, 3` at anchor `A` run at RoPE `A + i - 1`.
+  - llama.cpp (`common_speculative_impl_draft_mtp`): during catch-up, position `0` in `ctx_dft` pairs `(pending_h = 0, x_0)` (a junk row), and position `p >= 1` pairs `(h_{p-1}, x_p)` at RoPE position `p`. Drafting at anchor `A` (after evaluating `[0, A + 1)` on `ctx_tgt`, so `pending_h = h_A`) runs step 0 on `(h_A, x_{A+1})` at `pos0 = A + 1`, and steps 1–2 at `A + 2`, `A + 3` using the MTP's own output residual.
+  - Because RoPE is relative within the single MTP attention layer, the constant `+1` position offset is RoPE-neutral, so Drafts 1–3 compare directly. The only structural difference is llama.cpp's extra zero-paired junk row at position `0`, which both adds one low-weight key and shifts QSA's 4-token k-pool group boundaries by 1 token relative to the Teacher (negligible on short prompts, a small source of indexer/attention drift on long contexts).
+- **llama.cpp build on `beha`:** reused `beha:/v/data1/tmp/llama-cpp-e2e/build` (`GGML_CUDA=ON`, `CMAKE_CUDA_ARCHITECTURES=120`; source `/v/data1/tmp/llama-cpp-e2e/src` verified byte-identical on `src/models/qwen4exp.cpp` and `common/speculative.cpp` to `src.ref/llama.cpp` commit `1c67757a4997c0942977c612328d8d9118549994`, which includes the flat `hnorm` fix `0a069810e`).
+- **Harness build on `beha` (`--lock ram`):**
+  ```sh
+  cmake -S tools/llamacpp-mtp-drafts -B "$TTIOM_TMP_DIR/llamacpp-mtp-drafts-build" \
+      -DLLAMA_SRC_DIR=/v/data1/tmp/llama-cpp-e2e/src \
+      -DLLAMA_BUILD_DIR=/v/data1/tmp/llama-cpp-e2e/build \
+      -DLLAMA_COMMIT_OVERRIDE=1c67757a4997c0942977c612328d8d9118549994
+  cmake --build "$TTIOM_TMP_DIR/llamacpp-mtp-drafts-build" -j
+  ```
+  CLI: `llamacpp-mtp-drafts --model GGUF --ids FILE --anchors FILE [--n-max 3] [llama.cpp options...]` → JSON on stdout (`{"llama_commit", "gguf", "anchors": [{"anchor", "drafts"}]}`; llama.cpp logs routed to stderr). Advances `ctx_tgt` + `common_speculative_process` sequentially in ascending anchor order (chunked to `n_batch`), drafts at `(pos0 = A + 1, id_last = ids[A + 1])`, and removes only the draft KV entries (`llama_memory_seq_rm(mem_dft, 0, A + 1, -1)`).
+- **Cross-checked Unsloth GGUF (named for `DRAFTER`'s host/device tests):** `/nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF/BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf` (3-shard BF16 GGUF; shard 2 holds all 30 `blk.40.*` tensors, verified bit-identical to the HF checkpoint's `mtp.*` weights; note `MTP/mtp-Qwen4-35B-A3B-BF16.gguf` in that repo is Unsloth's Dec 7 separately updated MTP and differs from the HF checkpoint):
+  - `Qwen4-35B-A3B-BF16-00001-of-00003.gguf`: `395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1`
+  - `Qwen4-35B-A3B-BF16-00002-of-00003.gguf`: `9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f`
+  - `Qwen4-35B-A3B-BF16-00003-of-00003.gguf`: `44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9`
+- **Offload options:** `--cpu-moe -ngl 99` (routed experts on host RAM, dense layers + KV on the 32 GB RTX 5090; forwarded via `--llama-arg=--cpu-moe --llama-arg=-ngl --llama-arg 99`).
+- **Bounds:** per step, evaluated on confident anchors (Teacher float64 margin > 1 nat at that step), with steps 2–3 gated on all earlier Drafts agreeing; every disagreement is listed with its Teacher margin; zero confident anchors never pass; a miss writes the report and exits 1. Bounds: Draft 1 ≥ 95 % on both sets; Drafts 2–3 ≥ 90 % on `mtp-s1` and ≥ 80 % on `mtp-l1` (user decision Q1 Option A of 2026-12-15: grounded in `mtp-l1`'s 87.5 % / 80.0 % Teacher long-context free ceiling and small gated sample sizes of 24 / 14 confident anchors, since drafter mismatches only affect decode speed, not verification or output accuracy).
+- **Measured** (2026-12-15, `MTP-XCHECK`, commit `4904d63b`, `beha` RTX 5090, warm page cache, exit 0):
+  ```sh
+  systemd-run --user --scope --quiet --slice=ttiom-jobs.slice -p MemoryMax=150G -- \
+      scripts/qwen4-teacher golden xcheck \
+      --llama-bin "$TTIOM_TMP_DIR/llamacpp-mtp-drafts-build/llamacpp-mtp-drafts" \
+      --gguf /nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF/BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf \
+      --sets mtp-s1,mtp-l1 --source-commit 4904d63bf2a67e26a3a9c54beb846a8440290876 \
+      --llama-arg=--cpu-moe --llama-arg=-ngl --llama-arg 99
+  scripts/qwen4-teacher golden verify              # 1115 files verified
+  ```
+
+| Set | Wall | Draft 1 (all / confident) | Draft 2 (all / confident) | Draft 3 (all / confident) | Confident disagreements (anchor, Teacher margin) |
+|---|---|---|---|---|---|
+| `mtp-s1` | 9.8 s | 91/104 (87.5 %) / **43/43 (100.0 %)** | 65/91 (71.4 %) / **27/29 (93.1 %)** | 44/65 (67.7 %) / **25/25 (100.0 %)** | d2: A=39 (1.76), A=103 (1.07) |
+| `mtp-l1` | 23.8 s | 52/72 (72.2 %) / **29/30 (96.7 %)** | 35/52 (67.3 %) / **20/24 (83.3 %)** | 24/35 (68.6 %) / **12/14 (85.7 %)** | d1: A=2497 (1.66); d2: A=2506 (1.06), A=2525 (1.83), A=2530 (1.56), A=2561 (1.36); d3: A=2507 (1.31), A=2544 (1.13) |
+
+  A diagnostic `mtp-l1` run with F32 KV cache and flash-attention disabled (`-ctk f32 -ctv f32 -ctkd f32 -ctvd f32 -fa off`) gave 29/30 (96.7 %) / 19/20 (95.0 %) / 12/15 (80.0 %), confirming the `mtp-l1` step 2–3 gap is long-context BF16/GDN/indexer drift + pos-0 k-pool shift rather than KV quantization.
+- **Tests:** `tools/qwen4-teacher/tests/test_xcheck.py` (default CPU tests on synthetic Drafts and a mock harness: agreement per step, strict `> 1.0` confident filter, step 2–3 earlier-Drafts gating, per-set bounds and exit code 0 vs 1, write-once / `--force`, non-`flat` rejection, `--source-commit` validation).
 
 ## Calibration Sets
 

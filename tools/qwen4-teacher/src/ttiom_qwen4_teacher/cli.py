@@ -6,6 +6,7 @@
   batch PLAN.json           several rows runs in one model load; a run whose manifest.json exists is skipped
   golden model --ceiling SPEC  the golden sets in refdata-qwen4/ (model: memory slice, then the ram and gpu locks)
   golden verify             check refdata-qwen4/ against its SHA256SUMS, and every set's ceiling report
+  golden xcheck             cross-check MTP golden Drafts against llama.cpp draft-mtp (memory slice, ram and gpu locks)
   expert-stats              per-expert Hessians of every MoE layer over the Calibration Set (model: memory slice,
                             then the ram and gpu locks)
   trace --batch FILE --out OUT.trace  the routing trace of a profile batch (model: the ram, then the gpu lock;
@@ -150,6 +151,27 @@ def _parser() -> argparse.ArgumentParser:
     _source_commit_option(model)
     verify = gsub.add_parser("verify", help="check the sets against SHA256SUMS")
     _root_option(verify)
+    xcheck = gsub.add_parser(
+        "xcheck",
+        help="cross-check MTP Drafts against llama.cpp draft-mtp",
+        description="cross-check MTP golden sets against llama.cpp's draft-mtp harness and write"
+        " reports/mtp-xcheck/<set>.json",
+    )
+    xcheck.add_argument("--llama-bin", type=Path, required=True, metavar="BIN", help="llamacpp-mtp-drafts binary")
+    xcheck.add_argument("--gguf", type=Path, required=True, metavar="FILE", help="Unsloth qwen4exp GGUF with blk.40.*")
+    xcheck.add_argument(
+        "--sets", type=_sets, default=["mtp-s1", "mtp-l1"], metavar="SET[,SET...]", help="default mtp-s1,mtp-l1"
+    )
+    xcheck.add_argument("--force", action="store_true", help="replace existing reports")
+    xcheck.add_argument(
+        "--llama-arg",
+        action="append",
+        default=[],
+        metavar="ARG",
+        help="extra argument forwarded to the harness (repeatable; use --llama-arg=FLAG for flags starting with '-')",
+    )
+    _root_option(xcheck)
+    _source_commit_option(xcheck)
     stats = sub.add_parser(
         "expert-stats",
         help="per-expert Hessians over the Calibration Set",
@@ -321,6 +343,32 @@ def _golden(args: argparse.Namespace) -> int:
         ceiling.verify_reports(root)
         print(f"{root}: {count} files verified")
         return 0
+    if args.golden == "xcheck":
+        from ttiom_qwen4_teacher.golden import xcheck
+
+        try:
+            commit = golden.source_commit(args.source_commit, require=args.root is None)
+        except ValueError as e:
+            raise Usage(str(e)) from e
+        results, all_passed = xcheck.run_xcheck(
+            root,
+            args.sets,
+            args.llama_bin,
+            args.gguf,
+            llama_args=args.llama_arg,
+            force=args.force,
+            commit=commit,
+        )
+        for _name, path, report in results:
+            parts = []
+            for s in ("1", "2", "3"):
+                st = report["steps"][s]
+                c = st["confident"]
+                rate = f"{100 * c['rate']:.2f}%" if c["rate"] is not None else "n/a"
+                mark = "PASS" if st["passed"] else "MISS"
+                parts.append(f"d{s}={c['agreed']}/{c['positions']} ({rate}, {mark})")
+            print(f"wrote {path}: {', '.join(parts)} ({report['wall_seconds']} s)", flush=True)
+        return 0 if all_passed else 1
     try:
         commit = golden.source_commit(args.source_commit, require=args.root is None)
     except ValueError as e:
