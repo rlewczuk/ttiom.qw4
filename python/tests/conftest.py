@@ -592,39 +592,6 @@ def mini_profile(cached_dir):
     )
 
 
-@pytest.fixture(scope="session")
-def mini_plan(mini_checkpoint, mini_expert_stats, mini_profile):
-    """The plan of the default mini Qwen4 sources."""
-    from ttiom.convert import testing
-    from ttiom.convert.plan import make_plan
-    from ttiom.convert.rules import RULES
-    from ttiom.convert.sources import Checkpoint
-
-    with testing.pinned(mini_checkpoint):
-        src = RULES.open(Checkpoint(mini_checkpoint, RULES.metadata), {"expert-stats": mini_expert_stats})
-        return make_plan(RULES, src, profile=mini_profile)
-
-
-@pytest.fixture(scope="session")
-def coded_base(cached_dir):
-    """Mini Qwen4 Model Directory: base/checkpoint, base/expert-stats, base/profile and base/model, the base of
-    test_coded_pack.py. Built under the fixed converter string ttiom.convert.testing.CONVERTER so a commit outside
-    python/ does not rewrite it."""
-    from ttiom.convert import build, testing
-
-    def write(out):
-        checkpoint = out / "checkpoint"
-        stats = out / "expert-stats"
-        profile = out / "profile" / "usage-profile.shipped"
-        testing.write_mini_checkpoint(checkpoint)
-        testing.write_expert_stats(stats)
-        testing.write_mini_profile(profile)
-        with testing.fixed_converter(), testing.pinned(checkpoint):
-            build.build(checkpoint, out / "model", 2, False, dirs={"expert-stats": stats}, profile=profile)
-
-    return cached_dir("coded-base-qwen4", write)
-
-
 @pytest.fixture
 def one_thread():
     """torch at one thread for the test. Many small elementwise ops: torch's threads mostly spin in their barriers (3x

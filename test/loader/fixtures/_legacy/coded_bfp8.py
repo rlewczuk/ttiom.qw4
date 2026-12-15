@@ -11,12 +11,14 @@ import os
 from pathlib import Path
 
 from ttiom import paths
-from ttiom.convert import build, coded, journal, plan, registry, step, verify
+from ttiom.convert import journal
 from ttiom.convert.gguf import cs_file
 from ttiom.convert.journal import Header, Tensor
-from ttiom.convert.rules import ModelRules
 from ttiom.convert.sources import Checkpoint
-from ttiom.convert.step import MANIFEST_TMP, BuildError, Progress, Summary
+
+from fixtures._legacy import build, coded, plan, registry, step, verify
+from fixtures._legacy.rules import ModelRules
+from fixtures._legacy.step import MANIFEST_TMP, BuildError, Progress, Summary
 
 FORM = "bfp8_b"
 FILE, ROLE = coded.FORMS[FORM]

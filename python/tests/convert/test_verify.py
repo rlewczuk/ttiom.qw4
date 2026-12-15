@@ -1,854 +1,139 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom-convert verify on LOADER's synthetic Model Directory (test/loader/make_fixtures.py).
+"""Tests for portable qwen4exp GGUF verifier (single-file, sharded, and failure diagnostics)."""
 
-Expected offsets, checksums, names and the shape come from its record.json, never from ttiom.convert.verify. The cases
-mirror test/loader/test_model_dir.cpp. Cases that change files work on a copy; the shared output is never written.
-"""
-
-import builtins
-import dataclasses
-import errno
-import json
-import os
-import re
 import shutil
-import subprocess
-import sys
-import types
-from pathlib import Path
 
 import gguf
+import numpy as np
 import pytest
 
-from ttiom.convert import cli, registry, verify
-from ttiom.convert.gguf import cs_file
-from ttiom.convert.rules import RULES
-from ttiom.convert.testing import LINKED, copy_sparse, restore_blocks
-from ttiom.convert.verify import ModelShape, VerifyError, full_check, quick_check, replica_check
-
-from . import checks
-
-ROOT = Path(__file__).resolve().parents[3]
-PACK, ENGRAM, PROFILE, CODED = "device-pack.gguf", "engram.gguf", "usage-profile.shipped", "coded-pack.gguf"
-PACK_D, ENGRAM_D = 1 << 24, 1 << 16
-
-
-@pytest.fixture(autouse=True)
-def _fixture_model_in_registry(monkeypatch):
-    # test/loader/make_fixtures.py's synthetic out/model uses general.name "Synthetic-Test-Model" and v1 coded-pack.
-    files = tuple(
-        dataclasses.replace(f, major=1) if f.role == "coded-pack" else f for f in RULES.files if not f.optional
-    )
-    synthetic = types.SimpleNamespace(
-        model_type="synthetic_loader_fixture",
-        manifest_name="Synthetic-Test-Model",
-        files=files,
-        config_keys={"config.hf": "config.json", "config.inference": "inference/config.json"},
-        shape=RULES.shape,
-        source_dirs={},
-    )
-    monkeypatch.setattr(registry, "_MODELS", {**registry._MODELS, synthetic.model_type: synthetic})
-
-
-# The loader's fixtures, ~600 MiB, a generated input (the Pack variants, the Coded Pack and its coded variants are at
-# least 16 MiB each, their fixed D). Under ctest, pytest_host_convert requires the loader_fixtures entry and reads its
-# directory, $TTIOM_LOADER_FIXTURES, so a cold run generates them once, not a second time here. Run alone, the file
-# writes the same files (the generator's default shape) once per machine while the generator and ttiom's Python stay
-# the same (cached_dir); its first item pays that, ~13 s.
-@pytest.fixture(scope="session")
-def out(cached_dir) -> Path:
-    if fixtures := os.environ.get("TTIOM_LOADER_FIXTURES"):
-        if not (Path(fixtures) / "record.json").is_file():
-            pytest.fail(f"{fixtures}/record.json: cannot open; run the loader_fixtures test")
-        return Path(fixtures)
-
-    def write(out: Path) -> None:
-        subprocess.run([sys.executable, "-B", str(ROOT / "test/loader/make_fixtures.py"), str(out)], check=True)
-
-    return cached_dir("loader-fixtures", write, [ROOT / "test/loader/make_fixtures.py", ROOT / "test/loader/fixtures"])
-
-
-@pytest.fixture(scope="session")
-def record(out) -> dict:
-    return json.loads((out / "record.json").read_text(encoding="utf-8"))
-
-
-@pytest.fixture(scope="session")
-def shape(record) -> ModelShape:
-    return ModelShape(**record["modeldir"]["shape"])
-
-
-@pytest.fixture(scope="session")
-def shared(out) -> Path:
-    """The shared Model Directory: read only (make_fixtures.py leaves its files so)."""
-    return out / "model"
-
-
-@pytest.fixture(scope="session")
-def writable(shared, tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
-    """One writable copy of the shared directory's files over LINKED but the Coded Pack and the Host Pack, and their
-    bytes: copy links them, and a test may change them in place; restore_blocks undoes it. ~19 MiB once per session
-    (the Pack is at least D, 16 MiB), on its first user, and the same in RAM. No case writes the Coded or the Host Pack
-    (another D each), so copy symlinks them to the shared read-only files."""
-    writable = tmp_path_factory.mktemp("linked")
-    original = {}
-    for path in shared.iterdir():
-        if path.stat().st_size > LINKED and path.name != CODED:
-            original[path.name] = path.read_bytes()
-            (writable / path.name).write_bytes(original[path.name])
-    return writable, original
-
-
-@pytest.fixture
-def copy(shared, writable, tmp_path):
-    """A Model Directory of the test's own: the small files copied, the others hard links to writable's, restored when
-    the test ends. A full copy wrote ~20 MB per test (docs/TESTING_MANUAL.md § Test disk writes). Tests run one at a
-    time, so they share writable's files. The restore compares every block, since an in-place change need not move
-    the mtime (a coarse timestamp)."""
-    linked, original = writable
-    copy = tmp_path / "model"
-    copy.mkdir()
-    for path in shared.iterdir():
-        if path.name in original:
-            os.link(linked / path.name, copy / path.name)
-        elif path.name == CODED:
-            os.symlink(path, copy / path.name)
-        else:
-            shutil.copyfile(path, copy / path.name)
-    yield copy
-    for name, want in original.items():
-        restore_blocks(linked / name, want)
-
-
-def listed(record) -> list[str]:
-    return [f["name"] for f in record["modeldir"]["files"]]
-
-
-# Helpers, as in test_model_dir.cpp.
-
-
-def flip(path: Path, offset: int) -> None:
-    """XOR 0x01 into the byte at offset."""
-    with open(path, "r+b") as f:
-        f.seek(offset)
-        byte = f.read(1)[0]
-        f.seek(offset)
-        f.write(bytes([byte ^ 0x01]))
-
-
-def set_byte(path: Path, offset: int, value: int) -> None:
-    with open(path, "r+b") as f:
-        f.seek(offset)
-        f.write(bytes([value]))
-
-
-def edit_manifest(dir: Path, edit) -> None:
-    path = dir / "manifest.json"
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    edit(manifest)
-    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-
-
-def entry(manifest: dict, name: str) -> dict:
-    (found,) = [e for e in manifest["files"] if e["name"] == name]
-    return found
-
-
-def refresh_entry(dir: Path, name: str) -> None:
-    """The entry's size and checksum set to the file's, so a deliberate change reaches the check behind them."""
-
-    def edit(manifest):
-        e = entry(manifest, name)
-        size = (dir / name).stat().st_size
-        e["size"] = size
-        e["checksum"] = cs_file(dir / name, 0, e["header_bytes"] if e["covers"] == "header" else size).hex()
-
-    edit_manifest(dir, edit)
-
-
-def use_instead(dir: Path, name: str, source: Path) -> None:
-    """dir/name a symbolic link to source (read only, faster than a copy), with its entry refreshed."""
-    (dir / name).unlink()
-    (dir / name).symlink_to(source)
-    refresh_entry(dir, name)
-
-
-def filler_offset(path: Path, key: str, d: int) -> int:
-    """A byte inside the <arch>.header_pad spaces: after the key, its u32 type and its u64 length."""
-    header = path.read_bytes()[:d]
-    at = header.find(key.encode())
-    assert at >= 0
-    offset = at + len(key) + 4 + 8 + 100
-    assert header[offset] == 0x20
-    return offset
-
-
-def raises(fn, file: str, *parts: str, tensor: str | None = None) -> VerifyError:
-    """fn raises VerifyError about file (and tensor, if given) whose message holds every one of parts."""
-    with checks.raised(VerifyError) as info:
-        fn()
-    e = info.value
-    assert e.file == file, str(e)
-    if tensor is not None:
-        assert e.tensor == tensor, str(e)
-    for part in parts:
-        assert part in str(e), f"{part!r} not in {str(e)!r}"
-    return e
-
-
-# quick_check: manifest and entries.
-
-
-def test_quick_check_names_manifest_json_when_it_is_missing(copy, shape):
-    (copy / "manifest.json").unlink()
-    raises(lambda: quick_check(copy, shape=shape), "manifest.json", "missing")
-
-
-def test_quick_check_names_manifest_json_when_it_is_not_json(copy, shape):
-    (copy / "manifest.json").write_text("{nope")
-    raises(lambda: quick_check(copy, shape=shape), "manifest.json")
-
-
-@pytest.mark.parametrize(
-    ("field", "value", "parts"),
-    [
-        ("format", "ttiom-other", ["format", "ttiom-other", "ttiom-manifest"]),
-        ("version", [2, 0], ["version", "2", "1"]),
-        ("checksum", {"algorithm": "sha256", "piece_bytes": 1 << 28}, ["sha256", "xxh3-128"]),
-        ("checksum", {"algorithm": "xxh3-128", "piece_bytes": 1024}, ["1024", "268435456"]),
-    ],
-)
-def test_quick_check_names_manifest_json_for_a_wrong_header_field(copy, shape, field, value, parts):
-    edit_manifest(copy, lambda m: m.update({field: value}))
-    raises(lambda: quick_check(copy, shape=shape), "manifest.json", *parts)
-
-
-# (file, the entry's major, the majors this reader knows); a Pack entry [1, 0] is an old Pack.
-@pytest.mark.parametrize(
-    ("name", "major", "known"),
-    [(PACK, 1, "2–3"), (PACK, 4, "2–3"), (ENGRAM, 1, 2), (ENGRAM, 3, 2), (PROFILE, 2, 1), (CODED, 2, 1)],
-)
-def test_quick_check_names_the_entry_of_an_unknown_major(copy, shape, name, major, known):
-    edit_manifest(copy, lambda m: entry(m, name).update(version=[major, 0]))
-    raises(
-        lambda: quick_check(copy, shape=shape),
-        name,
-        "manifest.json",
-        f"version major {major}, this reader knows {known}",
-    )
-
-
-def test_quick_check_names_an_old_pack_header_behind_a_2_0_entry_and_both_majors(copy, shape):
-    key = b"ttiom-pack.version_major"
-    at = (copy / PACK).read_bytes()[:4096].find(key)
-    assert at > 0
-    value = at + len(key) + 4  # the UINT32 after the key and its type
-    assert (copy / PACK).read_bytes()[value] == 2
-    set_byte(copy / PACK, value, 1)
-    refresh_entry(copy, PACK)  # the header checksum passes: the GGUF major check is the one reached
-    raises(lambda: quick_check(copy, shape=shape), PACK, "ttiom-pack.version_major: 1, this reader knows 2–3")
-
-
-def test_quick_check_names_each_fixed_file_missing_from_the_manifest(copy, shape, record):
-    original = (copy / "manifest.json").read_text(encoding="utf-8")
-    for name in listed(record):
-        (copy / "manifest.json").write_text(original, encoding="utf-8")
-        edit_manifest(copy, lambda m, name=name: m.update(files=[e for e in m["files"] if e["name"] != name]))
-        raises(lambda: quick_check(copy, shape=shape), name, "manifest.json")
-
-
-@pytest.mark.parametrize(
-    ("name", "edit", "parts"),
-    [
-        (ENGRAM, {"size": "12"}, ["size", "string"]),
-        (ENGRAM, {"checksum": "xyz"}, ["checksum", "xyz"]),
-        (PROFILE, {"covers": "half"}, ["covers", "half"]),
-        (ENGRAM, {"header_bytes": 4096}, ["4096", "65536"]),
-        (PACK, {"covers": "file"}, ["covers", "header"]),
-    ],
-)
-def test_quick_check_names_a_malformed_entry_its_index_and_the_key(copy, shape, name, edit, parts):
-    edit_manifest(copy, lambda m: entry(m, name).update(edit))
-    raises(lambda: quick_check(copy, shape=shape), name, "manifest.json", "files[", *parts)
-
-
-def test_quick_check_names_a_role_on_a_fixed_name_and_a_name_listed_twice(copy, shape):
-    edit_manifest(copy, lambda m: entry(m, PROFILE).update(role="engram"))
-    raises(lambda: quick_check(copy, shape=shape), PROFILE, "engram", "usage-profile")
-    edit_manifest(copy, lambda m: entry(m, PROFILE).update(role="usage-profile"))
-    edit_manifest(copy, lambda m: m["files"].append(entry(m, PROFILE)))
-    raises(lambda: quick_check(copy, shape=shape), PROFILE, "twice")
-
-
-@pytest.mark.parametrize("name", ["sub/x", "usage-profile.learned", ".ttiom-convert.journal", "manifest.json"])
-def test_quick_check_names_manifest_json_for_a_name_it_never_lists(copy, shape, name):
-    edit_manifest(copy, lambda m: m["files"].append(entry(m, PROFILE) | {"name": name, "role": "extra"}))
-    raises(lambda: quick_check(copy, shape=shape), "manifest.json", name)
-
-
-# quick_check: the files.
-
-
-def test_quick_check_names_each_listed_file_deleted(copy, shape, record):
-    for name in listed(record):
-        moved = copy / (name + ".moved")
-        (copy / name).rename(moved)
-        raises(lambda: quick_check(copy, shape=shape), name, "missing")
-        moved.rename(copy / name)
-
-
-def test_quick_check_names_a_listed_file_replaced_by_a_directory(copy, shape):
-    (copy / PROFILE).unlink()
-    (copy / PROFILE).mkdir()
-    raises(lambda: quick_check(copy, shape=shape), PROFILE, "regular")
-
-
-def test_quick_check_names_the_profile_truncated_by_one_byte_and_both_sizes(copy, shape):
-    path = copy / PROFILE
-    size = path.stat().st_size
-    path.write_bytes(path.read_bytes()[:-1])
-    raises(lambda: quick_check(copy, shape=shape), PROFILE, str(size - 1), str(size))
-
-
-def test_quick_check_names_a_covers_header_file_shorter_than_header_bytes(copy, shape):
-    with open(copy / ENGRAM, "r+b") as f:
-        f.truncate(ENGRAM_D - 1)
-    edit_manifest(copy, lambda m: entry(m, ENGRAM).update(size=ENGRAM_D - 1))
-    raises(lambda: quick_check(copy, shape=shape), ENGRAM, str(ENGRAM_D - 1), "65536")
-
-
-@pytest.mark.parametrize("index", [0, 1, 2, 3])  # the Pack, the Engram File, the profile, Coded
-def test_quick_check_names_a_listed_file_it_cannot_read(copy, shape, record, monkeypatch, index):
-    name, real_open = listed(record)[index], builtins.open
-
-    def open_(file, *args, **kwargs):
-        if Path(file).name == name:
-            raise PermissionError(errno.EACCES, "Permission denied", str(file))
-        return real_open(file, *args, **kwargs)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(builtins, "open", open_)
-        raises(lambda: quick_check(copy, shape=shape), name, "cannot read", "Permission denied")
-
-
-# quick_check: the Device Pack and the Engram File.
-
-
-@pytest.mark.parametrize(("name", "arch", "d"), [(PACK, "ttiom-pack", PACK_D), (ENGRAM, "ttiom-engram", ENGRAM_D)])
-def test_quick_check_names_a_flipped_header_filler_byte_as_a_manifest_checksum_mismatch(
-    copy, shape, record, name, arch, d
-):
-    flip(copy / name, filler_offset(copy / name, f"{arch}.header_pad", d))
-    expected = {f["name"]: f["checksum"] for f in record["modeldir"]["files"]}[name]
-    raises(lambda: quick_check(copy, shape=shape), name, expected, "checksum")
-
-
-@pytest.mark.parametrize("name", [PACK, ENGRAM])
-def test_quick_check_names_a_header_gguf_py_cannot_parse(copy, shape, name):
-    set_byte(copy / name, 0, ord("X"))  # the GGUF magic
-    refresh_entry(copy, name)
-    raises(lambda: quick_check(copy, shape=shape), name, "magic")
-
-
-def test_quick_check_names_a_pack_whose_architecture_differs(copy, shape):
-    path = copy / PACK
-    at = path.read_bytes()[:PACK_D].find(b"ttiom-pack", path.read_bytes().find(b"general.architecture"))
-    set_byte(path, at + len("ttiom-pa"), ord("x"))  # "ttiom-paxk"
-    refresh_entry(copy, PACK)
-    raises(lambda: quick_check(copy, shape=shape), PACK, "general.architecture", "ttiom-paxk", "ttiom-pack")
-
-
-# LOADER's broken Packs (test/loader/fixtures/pack.py variants()) and Engram Files (engram.py BAD), at the mini shape.
-PACK_CASES = ("minor", "arch", "major", "offset", "alignment", "length", "code", "code3", "tile", "padded")
-PACK_CASES += ("size", "source", "truncated", "major4", "major3", "bfp8", "bfp8_major2", "bfp8_row_major")
-PACK_CASES += ("code3_major3",)
-ENGRAM_BAD = (
-    "version1.gguf",
-    "major3.gguf",
-    "rows-per-block.gguf",
-    "short-table.gguf",
-    "no-row-format.gguf",
-    "bucket.gguf",
-)
-
-
-@pytest.mark.parametrize("case", PACK_CASES)
-def test_quick_check_names_the_pack_and_the_item_of_each_of_loaders_broken_packs(copy, shape, out, record, case):
-    assert sorted(record["pack"]["variants"]) == sorted(PACK_CASES)
-    variant = record["pack"]["variants"][case]
-    use_instead(copy, PACK, out / variant["file"])
-    file = PACK
-    if case in ("major3", "bfp8"):  # every item opens; then the header's 3.0 is not the directory's [2, 0] entry
-        parts = ["ttiom-pack.version_major 3, manifest 2"]
-    elif variant["opens"]:  # every item opens; then the Coded Pack, of the directory's model, is not of the variant's
-        file, parts = CODED, ["differs from the Device Pack's"]
-    elif variant["message"] == Path(variant["file"]).name:  # LOADER names the path: here device-pack.gguf
-        parts = []
-    else:
-        parts = [variant["message"]]
-    raises(lambda: quick_check(copy, shape=shape), file, *parts)
-
-
-@pytest.mark.parametrize("name", ENGRAM_BAD)
-def test_quick_check_names_the_engram_file_and_the_rule_of_each_of_loaders_broken_ones(copy, shape, out, record, name):
-    bad = record["engram"]["bad"]
-    assert sorted(bad) == sorted(f"engram-bad/{n}" for n in ENGRAM_BAD)
-    use_instead(copy, ENGRAM, out / "engram-bad" / name)
-    raises(lambda: quick_check(copy, shape=shape), ENGRAM, bad[f"engram-bad/{name}"])
-
-
-def _qwen4_copy(out: Path, record: dict, dst: Path) -> tuple[Path, ModelShape]:
-    """The mini Qwen directory: its manifest copied, the other files symbolic links."""
-    src = out / record["qwen4"]["dir"]
-    dst.mkdir()
-    for path in src.iterdir():
-        if path.name == "manifest.json":
-            shutil.copyfile(path, dst / path.name)
-        else:
-            (dst / path.name).symlink_to(path)
-    return dst, ModelShape(**record["qwen4"]["shape"])
-
-
-def test_quick_check_opens_the_synthetic_version_2_engram_file_and_names_each_broken_rule(out, record, tmp_path):
-    dir, shape = _qwen4_copy(out, record, tmp_path / "qwen4")
-    engram = record["engram"]
-    use_instead(dir, ENGRAM, out / engram["file"])
-    quick_check(dir, shape=shape)
-    assert len(engram["bad"]) == 6
-    for name, word in engram["bad"].items():
-        use_instead(dir, ENGRAM, out / name)
-        raises(lambda: quick_check(dir, shape=shape), ENGRAM, word)
-
-
-# quick_check: dimensions, the Usage Profile, and the passing directory.
-
-
-def test_quick_check_passes_on_the_synthetic_directory_and_returns_its_manifest(shared, shape, record):
-    manifest = quick_check(shared, shape=shape)
-    assert [f["name"] for f in manifest["files"]] == listed(record)
-    assert manifest["format"] == "ttiom-manifest"
-
-
-def test_quick_check_names_a_model_no_rules_know(copy, shape):
-    edit_manifest(copy, lambda m: m.update(model="Nope-1"))
-    raises(lambda: quick_check(copy, shape=shape), "manifest.json", 'model "Nope-1" is no known Model', "known: ")
-
-
-def test_quick_check_holds_another_model_to_its_own_files_and_shape(shared, shape, tmp_path, monkeypatch):
-    """A stub Model of a Device Pack and a Usage Profile only (no Engram File or Coded Pack): its directory
-    passes on its rules' files and shape alone. The two files are links to the shared ones; the test writes only the
-    manifest. Its config_keys are read only with a Coded or Host Pack (the next test)."""
-    roles = {f.role: f for f in RULES.files}
-    stub = types.SimpleNamespace(
-        model_type="stub_v1",
-        manifest_name="Stub-1",
-        files=(roles["device-pack"], roles["usage-profile"]),
-        config_keys={"config.hf": "config.json"},
-        shape=shape,
-        source_dirs={},
-    )
-    monkeypatch.setattr(registry, "_MODELS", {**registry._MODELS, stub.model_type: stub})
-    model = tmp_path / "model"
-    model.mkdir()
-    for name in (PACK, PROFILE):
-        try:
-            os.link(shared / name, model / name)
-        except OSError:  # tmp_path on another file system (tmpfs)
-            os.symlink(shared / name, model / name)
-    manifest = json.loads((shared / "manifest.json").read_text(encoding="utf-8"))
-    manifest["model"] = stub.manifest_name
-    manifest["files"] = [e for e in manifest["files"] if e["name"] in (PACK, PROFILE)]
-    (model / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    assert [f["name"] for f in quick_check(model)["files"]] == [PACK, PROFILE]
-    manifest["model"] = RULES.manifest_name  # Qwen's rules want its Engram File first
-    (model / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    raises(lambda: quick_check(model, shape=shape), ENGRAM, "manifest.json")
-
-
-def _keys_gguf(path: Path, arch: str, inference: str) -> Path:
-    """A header of only the keys the Coded Pack's same-model check compares (§ Coded Pack, Keys)."""
-    w = gguf.GGUFWriter(path, arch)
-    w.add_string("general.name", "Stub-1")
-    w.add_string(f"{arch}.config.hf", '{"model_type": "stub_v1"}')
-    w.add_string(f"{arch}.config.inference", inference)
-    w.add_uint32(f"{arch}.expert.layers", 3)
-    w.add_uint32(f"{arch}.expert.count", 2)
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.close()
-    return path
-
-
-def test_the_same_model_check_compares_only_the_models_config_keys(tmp_path):
-    """A Model whose rules name config.hf alone: a Coded Pack whose config.inference differs from the Device Pack's
-    belongs to it; rules naming both config.hf and config.inference refuse the same pair naming the key."""
-    _keys_gguf(tmp_path / PACK, "ttiom-pack", '{"n_layers": 4}')
-    _keys_gguf(tmp_path / CODED, "ttiom-coded", '{"n_layers": 3}')
-    pack, coded = verify._Gguf(tmp_path, PACK), verify._Gguf(tmp_path, CODED)
-    sources = [("model-00001-of-00001.safetensors", 1024)]
-    verify._check_same_model(coded, pack, sources, sources, {"config.hf": "config.json"}, "manifest.json")
-    both = {"config.hf": "config.json", "config.inference": "inference/config.json"}
-    raises(
-        lambda: verify._check_same_model(coded, pack, sources, sources, both, "manifest.json"),
-        CODED,
-        "ttiom-coded.config.inference differs from the Device Pack's ttiom-pack.config.inference",
-    )
-
-
-def test_quick_check_with_the_real_shape_names_the_pack_and_both_layer_counts(shared, shape):
-    raises(lambda: quick_check(shared), PACK, f"{shape.layers}, expected 40")
-
-
-@pytest.mark.parametrize(
-    ("field", "step"),
-    [("layers", 1), ("experts", 1), ("hidden", 256)],
-)
-def test_quick_check_names_both_numbers_and_the_first_file_holding_a_changed_shape_field(shared, shape, field, step):
-    good = getattr(shape, field)
-    changed = ModelShape(**(vars(shape) | {field: good + step}))
-    raises(lambda: quick_check(shared, shape=changed), PACK, str(good), str(good + step))
-
-
-# The intermediate field is checked on the Coded Pack's [N, K] only.
-def test_quick_check_names_a_coded_pack_matrix_of_another_n_k_and_both_shapes(shared, shape):
-    changed = ModelShape(**(vars(shape) | {"intermediate": shape.intermediate + 256}))
-    raises(
-        lambda: quick_check(shared, shape=changed),
-        CODED,
-        f"[{shape.intermediate}, {shape.hidden}]",
-        f"[{changed.intermediate}, {shape.hidden}]",
-        tensor="layers.0.ffn.experts.0.w1.weight",
-    )
-
-
-@pytest.mark.parametrize(
-    ("offset", "value", "parts"),
-    [
-        (7, ord("X"), ["TTIOM-UX", "TTIOM-UP"]),
-        (8, 2, ["major", "2", "1"]),
-        (12, 64, ["header_bytes", "64", "128"]),
-        (16, None, ["layers"]),
-        (20, None, ["experts"]),
-        (24, 2, ["count type", "2", "1"]),
-    ],
-)
-def test_quick_check_names_the_profile_and_both_values_for_a_wrong_header(copy, shape, offset, value, parts):
-    if value is None:  # layers or experts, one more than the shape's
-        value = {16: shape.layers, 20: shape.experts}[offset] + 1
-        parts = [*parts, str(value), str(value - 1)]
-    set_byte(copy / PROFILE, offset, value)
-    refresh_entry(copy, PROFILE)
-    raises(lambda: quick_check(copy, shape=shape), PROFILE, *parts)
-
-
-def test_quick_check_names_the_profile_with_a_count_missing(copy, shape):
-    path = copy / PROFILE
-    path.write_bytes(path.read_bytes()[:-8])
-    refresh_entry(copy, PROFILE)
-    raises(lambda: quick_check(copy, shape=shape), PROFILE, "size")
-
-
-def ignored_variants(dir: Path, record):
-    """dir with an unlisted file, then its ignored files replaced by directories, then by empty files."""
-    (dir / "notes.txt").write_text("not listed")
-    yield "as written"
-    ignored = record["modeldir"]["ignored"]
-    for name in ignored:
-        (dir / name).unlink()
-        (dir / name).mkdir()
-    yield "directories"
-    for name in ignored:
-        (dir / name).rmdir()
-        (dir / name).write_bytes(b"")
-    yield "empty files"
-
-
-def test_quick_check_never_looks_at_ignored_or_unlisted_files(copy, shape, record):
-    for variant in ignored_variants(copy, record):
-        assert len(quick_check(copy, shape=shape)["files"]) == 4, variant
-
-
-# full_check.
-
-TWO_PIECES = "ab48184653c398f724ecb9e333a6902c"  # docs/formats.md § Checksum: 2^28 + 1 zero bytes
-
-
-def progress_calls(dir: Path, threads: int, **kwargs) -> dict[str, list[float]]:
-    calls: dict[str, list[float]] = {}
-    full_check(dir, threads=threads, progress=lambda file, done: calls.setdefault(file, []).append(done), **kwargs)
-    return calls
-
-
-def check_progress(calls: dict[str, list[float]], names: list[str]) -> None:
-    """Every listed file reported, in [0, 1], never decreasing, ending with its only 1.0; no other name."""
-    assert sorted(calls) == sorted(names)
-    for file, values in calls.items():
-        assert values == sorted(values), file
-        assert 0.0 <= values[0] and values[-1] == 1.0, file
-        assert values.count(1.0) == 1, file
-
-
-def test_full_check_passes_with_1_and_8_threads_and_reports_what_it_hashed(shared, shape, record):
-    files = record["modeldir"]["files"]
-    tensors = record["pack"]["tensors"] + record["engram"]["tensors"] + record["coded"]["tensors"]
-    whole = sum(f["size"] for f in files if f["covers"] == "file")
-    for threads in (1, 8):
-        report = full_check(shared, threads=threads, shape=shape)
-        assert (report.files, report.tensors) == (4, len(tensors))
-        assert report.bytes == sum(t["size"] for t in tensors) + whole
-        assert report.seconds > 0
-
-
-def test_full_check_reports_progress_of_every_listed_file(shared, shape, record):
-    check_progress(progress_calls(shared, 8, shape=shape), listed(record))
-
-
-def tensor_flips(record) -> list[tuple[str, str | None, int, int, int, str]]:
-    """(file, tensor, offset to flip, item offset, item size, expected hex) of AC 5's flipped bytes."""
-
-    def tensor(part: str, file: str, name: str, at: int):
-        (t,) = [t for t in record[part]["tensors"] if t["name"] == name]
-        return file, name, t["offset"] + at, t["offset"], t["size"], t["checksum"]
-
-    flips = [
-        tensor("pack", PACK, record["pack"]["tensors"][0]["name"], 77),
-        tensor("pack", PACK, "embed.weight", 3),
-        tensor("engram", ENGRAM, "layers.1.engram.rows", 1000),
-        tensor("engram", ENGRAM, "engram_multipliers.weight", 5),
-    ]
-    checksums = {f["name"]: (f["size"], f["checksum"]) for f in record["modeldir"]["files"]}
-    flips.append((PROFILE, None, 128 + 8 * 3, 0, *checksums[PROFILE]))
-    return flips
-
-
-def test_full_check_names_the_file_and_tensor_of_a_flipped_payload_byte_with_both_digests(copy, shape, record):
-    for file, tensor, at, offset, size, expected in tensor_flips(record):
-        quick_check(copy, shape=shape)
-        flip(copy / file, at)
-        found = cs_file(copy / file, offset, size).hex()
-        e = raises(lambda: full_check(copy, threads=4, shape=shape), file, expected, found)
-        assert e.tensor == tensor
-        flip(copy / file, at)
-
-
-def test_full_check_stops_at_the_first_mismatch(copy, shape, record):
-    first = record["pack"]["tensors"][0]
-    flip(copy / PACK, first["offset"])
-    calls: dict[str, list[float]] = {}
-    with checks.raised(VerifyError) as info:
-        full_check(copy, threads=1, shape=shape, progress=lambda f, d: calls.setdefault(f, []).append(d))
-    assert (info.value.file, info.value.tensor) == (PACK, first["name"])
-    assert set(calls) <= {PACK}
-
-
-def test_full_check_combines_the_pieces_of_an_extra_file_of_2_28_plus_1_bytes(copy, shape, record):
-    name, size = "extra.bin", (1 << 28) + 1
-    with open(copy / name, "wb") as f:
-        f.truncate(size)  # sparse: zeros never written
-    extra = {"name": name, "role": "extra", "format": "raw", "version": [1, 0], "size": size}
-    edit_manifest(copy, lambda m: m["files"].append(extra | {"checksum": TWO_PIECES, "covers": "file"}))
-    quick_check(copy, shape=shape)
-    check_progress(progress_calls(copy, 8, shape=shape), [*listed(record), name])
-    set_byte(copy / name, size - 1, 1)
-    raises(lambda: full_check(copy, threads=8, shape=shape), name, TWO_PIECES)
-
-
-def test_full_check_never_looks_at_ignored_or_unlisted_files(copy, shape, record):
-    for variant in ignored_variants(copy, record):
-        calls = progress_calls(copy, 4, shape=shape)
-        assert sorted(calls) == sorted(listed(record)), variant
-
-
-def test_full_check_reads_the_manifest_given_in_place_of_manifest_json(copy, shape, record):
-    tmp = copy / ".ttiom-manifest.json.tmp"
-    (copy / "manifest.json").rename(tmp)
-    full_check(copy, manifest=tmp, shape=shape)
-    raises(lambda: full_check(copy, shape=shape), "manifest.json", "missing")
-    flip(copy / PACK, [t for t in record["pack"]["tensors"] if t["name"] == "embed.weight"][0]["offset"] + 3)
-    raises(lambda: full_check(copy, manifest=tmp, shape=shape), PACK, tensor="embed.weight")
-
-
-def test_full_check_reads_buffered_where_o_direct_is_refused(copy, shape, record, monkeypatch):
-    real_open, refused = os.open, []
-
-    def open_(path, flags, *args, **kwargs):
-        if flags & os.O_DIRECT:
-            refused.append(path)
-            raise OSError(errno.EINVAL, "Invalid argument")
-        return real_open(path, flags, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", open_)
-    full_check(copy, threads=2, shape=shape)
-    assert refused
-    flip(copy / PROFILE, 128)
-    raises(lambda: full_check(copy, threads=2, shape=shape), PROFILE)
-
-
-def test_full_check_names_the_file_and_tensor_of_a_read_that_ends_early(copy, shape, record, monkeypatch):
-    first, real_preadv, calls = record["pack"]["tensors"][0], os.preadv, []
-
-    def preadv(fd, buffers, offset):  # the first read gets half the tensor, as if the file had shrunk
-        got = real_preadv(fd, buffers, offset)
-        calls.append(offset)
-        return min(got, first["size"] // 2) if len(calls) == 1 else got
-
-    monkeypatch.setattr(os, "preadv", preadv)
-    end = first["offset"] + first["size"] // 2
-    raises(lambda: full_check(copy, threads=1, shape=shape), PACK, f"ended at {end}", "shrank", tensor=first["name"])
-    assert calls[0] == first["offset"]
-
-
-# The CLI, in-process.
-
-
-def shape_arg(shape: ModelShape) -> str:
-    return ",".join(str(v) for v in vars(shape).values())
-
-
-def test_cli_verify_prints_ok_lines_and_exits_0(copy, shape, record, capsys):
-    assert cli.main(["verify", "--model-dir", str(copy), "--shape", shape_arg(shape), "--threads", "4"]) == 0
-    captured = capsys.readouterr()
-    assert re.fullmatch(r"verify: ok: 4 files, \d+ tensors, [\d.]+ GB in [\d.]+ s \([\d.]+ GB/s\)\n", captured.out)
-    assert sorted(captured.err.splitlines()) == sorted(f"verify: {name} ok" for name in listed(record))
-
-
-def test_cli_verify_exits_1_naming_the_file_and_tensor_of_a_flipped_byte(copy, shape, record, capsys):
-    flip(copy / PACK, [t for t in record["pack"]["tensors"] if t["name"] == "embed.weight"][0]["offset"] + 3)
-    assert cli.main(["verify", "--model-dir", str(copy), "--shape", shape_arg(shape)]) == 1
-    err = capsys.readouterr().err
-    assert "ttiom-convert: error: device-pack.gguf: embed.weight: " in err
-
-
-def test_cli_verify_takes_the_directory_from_ttiom_model_dir(copy, shape, monkeypatch, capsys):
-    monkeypatch.setenv("TTIOM_MODEL_DIR", str(copy))
-    assert cli.main(["verify", "--shape", shape_arg(shape)]) == 0
-    monkeypatch.delenv("TTIOM_MODEL_DIR")
-    assert cli.main(["verify", "--shape", shape_arg(shape)]) == 1
-    assert "TTIOM_MODEL_DIR" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(
-    "args", [["--shape", "1,2,3"], ["--shape", "1,2,3,0"], ["--shape", "1,2,3,4,5"], ["--threads", "-1"]]
-)
-def test_cli_verify_exits_2_for_a_malformed_value(copy, args, capsys):
-    assert cli.main(["verify", "--model-dir", str(copy), *args]) == 2
-
-
-def test_the_shape_argument_takes_four_positive_integers():
-    assert verify._shape("4,4,64,64") == ModelShape(4, 4, 64, 64)
-
-
-def test_cli_help_lists_verify(capsys, monkeypatch):
-    monkeypatch.delenv("TTIOM_MODEL_DIR", raising=False)
-    assert cli.main(["--help"]) == 0
-    assert "verify" in capsys.readouterr().out
-    assert cli.main(["verify", "--help"]) == 0
-
-
-# verify --replica (005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES).
-
-
-def linked_replica(shared: Path, dir: Path, names=(CODED,)) -> Path:
-    """dir, a Replica of symlinks to the shared directory's packs."""
-    dir.mkdir()
-    for name in names:
-        (dir / name).symlink_to(shared / name)
-    return dir
-
-
-@pytest.fixture(scope="session")
-def coded_replica(shared, tmp_path_factory) -> tuple[Path, bytes]:
-    """A Replica holding a real copy of the Coded Pack, for in-place flips (restore_blocks undoes each), and its bytes.
-    copy_sparse writes its data extents once per session: ~17 MiB, over 8 MiB because the header alone is D = 16 MiB
-    of non-zero bytes and a flipped byte must be in a file of the Replica's own."""
-    dir = tmp_path_factory.mktemp("coded-replica")
-    copy_sparse(shared / CODED, dir / CODED)
-    return dir, (dir / CODED).read_bytes()
-
-
-def test_replica_check_of_symlinks_hashes_the_replicas_packs_only(shared, shape, record, tmp_path):
-    first = linked_replica(shared, tmp_path / "first")
-    second = linked_replica(shared, tmp_path / "second")
-    calls: dict[str, list[float]] = {}
-    reports = replica_check(
-        shared, [first, second], threads=4, shape=shape, progress=lambda f, d: calls.setdefault(f, []).append(d)
-    )
-    assert [(r.files, r.tensors) for r in reports] == [
-        (1, len(record["coded"]["tensors"])),
-        (1, len(record["coded"]["tensors"])),
-    ]
-    assert reports[0].bytes == sum(t["size"] for t in record["coded"]["tensors"])
-    assert set(calls) == {str(first / CODED), str(second / CODED)}  # no Model Directory file
-
-
-def test_cli_verify_replica_prints_an_ok_line_per_replica_and_exits_0(shared, shape, tmp_path, capsys):
-    a, b = linked_replica(shared, tmp_path / "a"), linked_replica(shared, tmp_path / "b")
-    argv = ["verify", "--model-dir", str(shared), "--shape", shape_arg(shape), "--replica", str(a), "--replica", str(b)]
-    assert cli.main(argv) == 0
-    lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 2
-    for line, dir in ((lines[0], a), (lines[1], b)):
-        rest = r" tensors, [\d.]+ GB in [\d.]+ s \([\d.]+ GB/s\)"
-        pattern = rf"verify: ok: replica {re.escape(str(dir))}: 1 files, \d+" + rest
-        assert re.fullmatch(pattern, line), line
-
-
-def test_replica_check_names_the_replicas_file_and_tensor_of_a_flipped_payload_byte(
-    shared, shape, record, coded_replica, capsys
-):
-    dir, original = coded_replica
-    t = record["coded"]["tensors"][len(record["coded"]["tensors"]) // 2]
-    flip(dir / CODED, t["offset"] + t["size"] // 2)
-    try:
-        found = cs_file(dir / CODED, t["offset"], t["size"]).hex()
-        raises(
-            lambda: replica_check(shared, [dir], threads=2, shape=shape),
-            str(dir / CODED),
-            t["checksum"],
-            found,
-            tensor=t["name"],
+from ttiom.convert import build, cli, testing, verify
+from ttiom.convert import gguf as tg
+from ttiom.convert.verify import VerifyError
+
+QT = gguf.GGMLQuantizationType
+VT = gguf.GGUFValueType
+
+
+@pytest.fixture(scope="module")
+def built_models(mini_checkpoint, tmp_path_factory):
+    """Build one single-file model per quant mode and one sharded model once for the module."""
+    root = tmp_path_factory.mktemp("verify_models")
+    out: dict[str, object] = {}
+    with testing.pinned(mini_checkpoint):
+        for q in ("mxfp4", "q8_0", "bf16"):
+            p = root / f"qwen4-{q}.gguf"
+            build.build(mini_checkpoint, p, quant_mode=q, jobs=1)
+            out[q] = p
+        sharded_stem = root / "sharded" / "qwen4.gguf"
+        out["sharded"] = build.build(
+            mini_checkpoint, sharded_stem, quant_mode="mxfp4", split_max_size=256 * 1024, jobs=1
         )
-        argv = ["verify", "--model-dir", str(shared), "--shape", shape_arg(shape), "--replica", str(dir)]
-        assert cli.main(argv) == 1
-        assert f"ttiom-convert: error: {dir / CODED}: {t['name']}: " in capsys.readouterr().err
-    finally:
-        restore_blocks(dir / CODED, original)
-    assert len(replica_check(shared, [dir], shape=shape)) == 1
+    return out
 
 
-def test_replica_check_names_a_wrong_size_pack_and_both_sizes(shared, shape, record, tmp_path):
-    dir = tmp_path / "r"
-    dir.mkdir()
-    (dir / CODED).symlink_to(shared / PACK)
-    sizes = {f["name"]: f["size"] for f in record["modeldir"]["files"]}
-    raises(
-        lambda: replica_check(shared, [dir], shape=shape),
-        str(dir / CODED),
-        f"size {sizes[PACK]} B, manifest {sizes[CODED]} B",
+@pytest.mark.parametrize("mode", ["mxfp4", "q8_0", "bf16"])
+def test_verify_passes_on_valid_single_file(built_models, mode):
+    path = built_models[mode]
+    summary = verify.verify(path)
+    assert summary.shard_count == 1
+    assert summary.tensor_count > 0
+    assert summary.total_bytes == path.stat().st_size
+    assert cli.main(["verify", str(path)]) == 0
+
+
+def test_verify_passes_on_valid_sharded_from_any_shard(built_models):
+    shards = built_models["sharded"]
+    assert len(shards) > 1
+    s0 = verify.verify(shards[0])
+    s_last = verify.verify(shards[-1])
+    assert s0 == s_last
+    assert s0.shard_count == len(shards)
+    assert cli.main(["verify", str(shards[-1])]) == 0
+
+
+def test_verify_fails_on_missing_shard(built_models, tmp_path):
+    shards = built_models["sharded"]
+    dst = tmp_path / "sharded"
+    dst.mkdir()
+    for s in shards[:-1]:
+        shutil.copy2(s, dst / s.name)
+    with pytest.raises(VerifyError, match="missing shard"):
+        verify.verify(dst / shards[0].name)
+    assert cli.main(["verify", str(dst / shards[0].name)]) == 1
+
+
+def test_verify_fails_on_missing_metadata_or_forbidden_key(tmp_path):
+    # Missing required qwen4exp key
+    p = tmp_path / "missing_meta.gguf"
+    tg.write_portable_header(p, [("general.architecture", VT.STRING, "qwen4exp")], [])
+    with pytest.raises(VerifyError, match="missing required metadata key"):
+        verify.verify(p)
+
+    # Forbidden ttiom-* key
+    p2 = tmp_path / "forbidden.gguf"
+    tg.write_portable_header(
+        p2,
+        [("general.architecture", VT.STRING, "qwen4exp"), ("ttiom-pack.version", VT.UINT32, 1)],
+        [],
     )
+    with pytest.raises(VerifyError, match="forbidden key"):
+        verify.verify(p2)
 
 
-def test_replica_check_names_a_missing_replica_and_one_holding_no_listed_pack(shared, shape, tmp_path):
-    missing = tmp_path / "missing"
-    raises(lambda: replica_check(shared, [missing], shape=shape), str(missing), "cannot open the directory")
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    (empty / "notes.txt").write_text("x")
-    raises(
-        lambda: replica_check(shared, [empty], shape=shape),
-        str(empty),
-        f"holds no pack the manifest lists ({CODED})",
-    )
-    good = linked_replica(shared, tmp_path / "good")
-    raises(lambda: replica_check(shared, [good, missing], shape=shape), str(missing))  # in order: the first failure
+def test_verify_fails_on_bad_tensor_type_or_shape(built_models, tmp_path):
+    src = built_models["mxfp4"]
+    r = gguf.GGUFReader(src)
+    kvs = []
+    for k, f in r.fields.items():
+        if k.startswith("GGUF.") or k == "general.alignment":
+            continue
+        if f.types[0] == VT.ARRAY:
+            kvs.append((k, VT.ARRAY, f.contents(), f.types[1]))
+        else:
+            kvs.append((k, f.types[0], f.contents()))
+    tensors = [(t.name, t.tensor_type, [int(x) for x in t.shape], int(t.n_bytes)) for t in r.tensors]
+    # Corrupt token_embd.weight type to F32 with matching nbytes
+    bad_tensors = [
+        (name, QT.F32, ne, ne[0] * ne[1] * 4) if name == "token_embd.weight" else (name, tt, ne, nb)
+        for name, tt, ne, nb in tensors
+    ]
+    bad = tmp_path / "bad_type.gguf"
+    tg.write_portable_header(bad, kvs, bad_tensors)
+    with pytest.raises(VerifyError, match="token_embd.weight.*type"):
+        verify.verify(bad, check_values=False)
 
 
-# Last case of the file: no case wrote under the shared fixture output.
+def test_verify_fails_on_non_finite_and_non_canonical_values(built_models, tmp_path):
+    # Inject NaN into BF16 token_embd.weight
+    p_bf = tmp_path / "nan_bf16.gguf"
+    shutil.copy2(built_models["mxfp4"], p_bf)
+    r = gguf.GGUFReader(p_bf)
+    t_emb = next(t for t in r.tensors if t.name == "token_embd.weight")
+    with open(p_bf, "r+b") as f:
+        f.seek(int(t_emb.data_offset))
+        f.write(np.array([0x7FC0], dtype="<u2").tobytes())
+    with pytest.raises(VerifyError, match="non-finite BF16"):
+        verify.verify(p_bf)
 
+    # Inject -0 nibble (0x8) into MXFP4 blk.0.ffn_gate_exps.weight
+    p_mx = tmp_path / "neg0_mxfp4.gguf"
+    shutil.copy2(built_models["mxfp4"], p_mx)
+    r = gguf.GGUFReader(p_mx)
+    t_exp = next(t for t in r.tensors if t.name == "blk.0.ffn_gate_exps.weight")
+    with open(p_mx, "r+b") as f:
+        f.seek(int(t_exp.data_offset) + 1)  # first packed nibble byte after E8M0 scale
+        f.write(bytes([0x08]))
+    with pytest.raises(VerifyError, match="non-canonical -0 nibble"):
+        verify.verify(p_mx)
 
-def test_the_shared_fixture_is_unchanged(shared, record):
-    for f in record["modeldir"]["files"]:
-        path = shared / f["name"]
-        assert path.stat().st_size == f["size"], f["name"]
-        covered = f["header_bytes"] if f["covers"] == "header" else f["size"]
-        assert cs_file(path, 0, covered).hex() == f["checksum"], f["name"]
+    # Inject NaN fp16 scale into Q8_0 per_layer_token_embd.weight
+    p_q8 = tmp_path / "nan_q8.gguf"
+    shutil.copy2(built_models["mxfp4"], p_q8)
+    r = gguf.GGUFReader(p_q8)
+    t_ple = next(t for t in r.tensors if t.name == "per_layer_token_embd.weight")
+    with open(p_q8, "r+b") as f:
+        f.seek(int(t_ple.data_offset))
+        f.write(np.array([0x7E00], dtype="<u2").tobytes())  # fp16 NaN
+    with pytest.raises(VerifyError, match="non-finite Q8_0 scale"):
+        verify.verify(p_q8)

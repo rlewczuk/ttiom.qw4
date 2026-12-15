@@ -5,12 +5,12 @@ import importlib
 import json
 from pathlib import Path
 
-from ttiom.convert.plan import PlanError
-from ttiom.convert.rules import ModelRules
+from fixtures._legacy.plan import PlanError
+from fixtures._legacy.rules import ModelRules
 
 # model_type -> the module whose RULES are the Model's rules (a test may put a rules object in its place)
 _MODELS: dict[str, "str | ModelRules"] = {
-    "qwen4_moe": "ttiom.convert.rules",
+    "qwen4_moe": "fixtures._legacy.rules",
 }
 
 

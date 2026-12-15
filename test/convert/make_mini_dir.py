@@ -1,35 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Writes the mini Qwen4 sources and the Model Directory ttiom-convert build makes of them into OUT (OUT/model), and
-OUT/model_shape.json, the ModelShape of the mini sources.
+"""Creates OUT/model symlinked to the legacy qwen4-model-bf16 loader fixture and OUT/model_shape.json.
 
-    uv run --project python --frozen python -B test/convert/make_mini_dir.py OUT
+    uv run --project python --frozen python -B test/convert/make_mini_dir.py OUT MODEL_SRC
 
-OUT is deleted first.
+OUT is deleted first. Temporary bridge until LEGACY-CLEANUP removes legacy ModelDir tests.
 """
 
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
 
-from ttiom.convert import build, testing
+from ttiom.convert import testing
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 1:
+    if len(argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
     out = Path(argv[0])
+    model_src = Path(argv[1]).resolve()
     shutil.rmtree(out, ignore_errors=True)
-    checkpoint = out / "checkpoint"
-    stats = out / "expert-stats"
-    profile = out / "usage-profile.shipped"
-    model = out / "model"
-    testing.write_mini_checkpoint(checkpoint)
-    testing.write_expert_stats(stats)
-    testing.write_mini_profile(profile)
-    with testing.pinned(checkpoint):
-        build.build(checkpoint, model, 2, False, dirs={"expert-stats": stats}, profile=profile)
+    out.mkdir(parents=True, exist_ok=True)
+    os.symlink(model_src, out / "model")
     s = testing.DEFAULT_SHAPE
     shape = {
         "layers": s.layers,
@@ -41,6 +35,5 @@ def main(argv: list[str]) -> int:
     return 0
 
 
-# The build's workers are spawned: they import this file as __mp_main__, which must not build again.
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

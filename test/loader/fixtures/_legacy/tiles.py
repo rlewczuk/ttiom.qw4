@@ -74,7 +74,6 @@ def to_bfp8(t: np.ndarray, name: str, check: bool = True) -> np.ndarray:
     face row's 16 values). ValueError naming `name` for a face row with a nonzero magnitude whose shared exponent is
     outside BFP8_EXPONENTS (`check` False: the packer's bytes for any finite input, as its test fixture needs)."""
     import torch
-
     from ttiom.convert import rtn
 
     n = t.shape[0]
@@ -95,7 +94,6 @@ def to_bfp8(t: np.ndarray, name: str, check: bool = True) -> np.ndarray:
 def from_bfp8(pages: np.ndarray) -> np.ndarray:
     """Inverse of to_bfp8's layout: uint8 [n, 1088] → the fp32 values [n, 32, 32]."""
     import torch
-
     from ttiom.convert import rtn
 
     pages = np.asarray(pages, np.uint8).reshape(-1, BFP8_TILE_BYTES)

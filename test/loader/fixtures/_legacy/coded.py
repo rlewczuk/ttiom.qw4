@@ -15,14 +15,14 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from gguf import GGMLQuantizationType, GGUFValueType
-
 from ttiom.convert import gguf as ttgguf
-from ttiom.convert import pack, plan, tiles
-from ttiom.convert.plan import Entry, PlanError
 from ttiom.convert.sources import Checkpoint
 
+from fixtures._legacy import pack, plan, tiles
+from fixtures._legacy.plan import Entry, PlanError
+
 if TYPE_CHECKING:
-    from ttiom.convert.rules import ModelRules, Sources
+    from fixtures._legacy.rules import ModelRules, Sources
 
 CODED_FILE = "coded-pack.gguf"
 CODED_ARCH = "ttiom-coded"

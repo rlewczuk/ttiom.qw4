@@ -4,13 +4,12 @@
 import os
 from pathlib import Path
 
+import gguf
 import pytest
 
 from ttiom import testing
 from ttiom import tokenizer as module
 from ttiom.convert import qwen4_tokenizer as builder
-
-from . import checks
 
 N = len(testing.BASE)
 ADDED = {
@@ -50,9 +49,9 @@ def test_the_keys_of_a_synthetic_checkpoint(tmp_path, monkeypatch):
 def test_the_cli_writes_a_header_only_gguf(tmp_path, monkeypatch):
     out = tmp_path / "tokenizer.gguf"
     assert builder.main([str(checkpoint(tmp_path, monkeypatch)), str(out)]) == 0
-    with checks.gguf_reader(out) as reader:
-        assert len(reader.tensors) == 0
-        assert reader.fields["tokenizer.ggml.pre"].contents() == "qwen4"
+    reader = gguf.GGUFReader(out)
+    assert len(reader.tensors) == 0
+    assert reader.fields["tokenizer.ggml.pre"].contents() == "qwen4"
 
 
 def test_refuses_a_regex_other_than_ttioms(tmp_path, monkeypatch):

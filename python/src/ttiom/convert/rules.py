@@ -1,621 +1,775 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen4-35B-A3B's converter rules: the Model Directory's files, where each checkpoint tensor goes, its stored name,
-format, orientation and transform, the Device Pack's keys, and the Routed Experts' Coded Pack and Engram File plans."""
+"""Qwen4-35B-A3B portable qwen4exp GGUF v3 metadata and tensor planning rules.
+
+Matches docs/formats.md § Portable qwen4exp GGUF and src.ref/llama.cpp/conversion/qwen4exp.py.
+"""
 
 import dataclasses
 import json
-import re
-from collections.abc import Iterable, Mapping
+import math
 from pathlib import Path
-from typing import Protocol
 
-import numpy as np
-import torch
+import gguf
 from gguf import GGMLQuantizationType, GGUFValueType
 
-from ttiom.convert import coded, quant, qwen4_tokenizer
-from ttiom.convert import stats as expert_stats
-from ttiom.convert import stored as tf
-from ttiom.convert.engram import EngramMismatch
-from ttiom.convert.plan import (
-    BLOCK_BYTES,
-    ENGRAM_ARCH,
-    ENGRAM_D,
-    PACK_D,
-    PROFILE_FILE,
-    Copy,
-    Entry,
-    Format,
-    Orientation,
-    Plan,
-    PlanError,
-    RowLayout,
-)
+from ttiom.convert import qwen4_tokenizer
 from ttiom.convert.sources import Checkpoint
-from ttiom.ref import usage_profile
 
-
-@dataclasses.dataclass(frozen=True)
-class ModelShape:
-    """LOADER's ttiom::ModelShape: the dimensions every file must have (the real model's: RULES.shape)."""
-
-    layers: int
-    experts: int
-    hidden: int
-    intermediate: int
-
-
-@dataclasses.dataclass(frozen=True)
-class FileRole:
-    """One file of the Model Directory, in manifest order: its manifest role, format and the major version this
-    reader knows."""
-
-    name: str
-    role: str  # device-pack, engram, usage-profile, coded-pack, coded-pack-bfp8
-    format: str
-    major: int  # the newest major this reader knows
-    header_bytes: int  # 0: the checksum covers the file
-    minor: int = 0  # a copy's manifest version; a GGUF's comes from its header keys
-    optional: bool = False  # a directory may lack it (coded-pack-bfp8)
-    oldest: int | None = None  # the oldest major this reader knows; None: major only
-
-    @property
-    def majors(self) -> tuple[int, int]:
-        return (self.major if self.oldest is None else self.oldest, self.major)
-
-
-@dataclasses.dataclass(frozen=True)
-class TensorClass:
-    """One checkpoint tensor's destination."""
-
-    kind: str  # pack, part, coded, engram, excluded
-    orientation: Orientation | None = None  # pack: nk or kn
-    row_major: bool = False  # pack: the embedding
-    groups: int = 1  # pack: the stored matrices B the rows split into
-    layer: int | None = None  # pack: the Device Pack orders layer tensors by (layer, name); None: rules.pack_tail
-    dtype: str | None = None  # pack, scale, part: the checkpoint dtype it must have
-    format: Format | None = None  # pack: the stored format; None: the checkpoint dtype's (bf16 or fp32)
-    name: str | None = None  # pack: the stored name; None: the checkpoint name
-    # pack: the HF-layout shape [B·N, K] (or [n]) of the values ModelRules.stored gives; None: the checkpoint's
-    shape: tuple[int, ...] | None = None
-    into: str | None = None  # part: the checkpoint name of the Pack tensor it is stored in (after its weight)
-
-
-PACK, PART, CODED, ENGRAM, EXCLUDED = "pack", "part", "coded", "engram", "excluded"
-
-
-@dataclasses.dataclass(frozen=True)
-class EngramPlan:
-    """The Model's Engram File: its entries' fields but index and offset (docs/formats.md § Engram File), in file
-    order, the source.files they index, its model keys (after the version and converter keys) and its row layout."""
-
-    specs: list[dict]
-    files: list[str]
-    model_kvs: list[tuple]
-    layout: RowLayout
-
-
-class ModelRules(Protocol):
-    model_type: str  # config.json's model_type
-    manifest_name: str  # manifest.json's model and every file's general.name
-    files: tuple[FileRole, ...]  # the Model Directory's files in manifest order, required or optional
-    config_keys: dict[str, str]  # Pack key (after the arch) -> the checkpoint file stored verbatim, in key order
-    source_dirs: dict[str, str]  # extra source directory -> its environment variable; build's --<name>-dir
-    shape: ModelShape  # the real model's dimensions, verify's default
-    profile_k: int  # Routed Experts per token: the shipped Usage Profile's k (ttiom-convert usage-profile checks it)
-    metadata: tuple[str, ...]  # the checkpoint's files besides the shards the plan hash covers, the index first
-    pack_tail: tuple[str, ...]  # the Device Pack's tensors after the layers, in file order
-    restart_files: tuple[str, ...]  # what build --restart deletes beyond build's own outputs
-
-    def open(self, checkpoint: Checkpoint, dirs: Mapping[str, Path]) -> "Sources": ...
-
-    def classify(self, src: "Sources", name: str) -> TensorClass: ...
-
-    def check_classes(self, src: "Sources", classes: Mapping[str, TensorClass]) -> None: ...
-
-    def stored(self, src: "Sources", entry: Entry) -> np.ndarray | None: ...
-
-    def tokenizer_keys(self, src: "Sources") -> list[tuple]: ...
-
-    def coded_tensors(self, src: "Sources") -> list[dict]: ...
-
-    def expert_pages(self, src: "Sources", entry: Entry, form: str, budget: int) -> Iterable[np.ndarray]: ...
-
-    def coded_quant(self, src: "Sources", form: str) -> str: ...
-
-    def engram_plan(self, src: "Sources") -> EngramPlan: ...
-
-    def engram_check(self, plan: Plan, src: "Sources") -> None: ...
-
-    def engram_tensor(self, src: "Sources", name: str) -> bytes: ...
-
-    def copies(self, src: "Sources", profile: Path | None) -> tuple[Copy, ...]: ...
-
-
+ARCH = "qwen4exp"
 MODEL_NAME = "Qwen4-35B-A3B"
 PREFIX = "model.language_model."
-NK, KN = Orientation.nk, Orientation.kn
-BF16, BFP8_B = Format.bf16, Format.bfp8_b
-
-# ../QUANT-FORMATS/findings.md § Answer: the stored format of each dense 2-D class (FAKE-QUANT's class names,
-# ttiom_qwen4_teacher.quant.WEIGHT_CLASSES). The four bf16 dense classes are the decision rule's (KL criterion);
-# hc_block_inject is a gate. --dense-bf16 stores the bfp8_b ones bf16 (QUANT-METHODS § Dense part at bf16).
-FORMATS: dict[str, Format] = {
-    **dict.fromkeys(("qsa_o", "gdn_qkv", "gdn_out", "hc_mix_down", "hc_block_inject"), BF16),
-    **dict.fromkeys(
-        (
-            *("qsa_q", "qsa_k", "qsa_v", "indexer_qk", "gdn_z"),
-            *("shared_gate", "shared_up", "shared_down", "hc_mix_up"),
-            *("engram_key", "engram_value", "lm_head"),
-        ),
-        BFP8_B,
-    ),
-}
-
-
-def finer(*classes: str) -> Format:
-    """The format of the most precise of the classes: bf16 over bfp8_b."""
-    return BF16 if any(FORMATS[c] == BF16 for c in classes) else BFP8_B
-
-
-# pattern (the name without PREFIX, layer number as L) -> (FAKE-QUANT class or kind, orientation, transform).
-# Classes not in FORMATS (gates, router, norms, A_log, dt_bias, convs) are stored bf16.
-_HC = ("attn_hyper_connection", "mlp_hyper_connection")
-_TABLE: dict[str, tuple[str, Orientation, str | None]] = {
-    "layers.L.self_attn.q_proj.weight": ("qsa_q", KN, "rope_q"),
-    "layers.L.self_attn.k_proj.weight": ("qsa_k", KN, "rope"),
-    "layers.L.self_attn.v_proj.weight": ("qsa_v", KN, None),
-    "layers.L.self_attn.o_proj.weight": ("qsa_o", KN, None),
-    "layers.L.self_attn.q_norm.weight": ("norm", NK, "rope"),
-    "layers.L.self_attn.k_norm.weight": ("norm", NK, "rope"),
-    "layers.L.self_attn.indexer.index_qk_proj.weight": ("indexer_qk", KN, "rope_index"),
-    "layers.L.self_attn.indexer.q_layernorm.weight": ("norm", NK, "rope_index"),
-    "layers.L.self_attn.indexer.k_layernorm.weight": ("norm", NK, "rope_index"),
-    "layers.L.linear_attn.in_proj_qkv.weight": ("gdn_qkv", KN, None),
-    "layers.L.linear_attn.in_proj_z.weight": ("gdn_z", KN, None),
-    "layers.L.linear_attn.in_proj_a.weight": ("gdn_a", KN, None),
-    "layers.L.linear_attn.in_proj_b.weight": ("gdn_b", KN, None),
-    "layers.L.linear_attn.out_proj.weight": ("gdn_out", KN, None),
-    "layers.L.linear_attn.A_log": ("A_log", NK, None),
-    "layers.L.linear_attn.dt_bias": ("dt_bias", NK, None),
-    "layers.L.linear_attn.conv1d.weight": ("conv1d", NK, "conv"),
-    "layers.L.linear_attn.norm.weight": ("norm", NK, None),
-    "layers.L.mlp.gate.weight": ("router", KN, None),
-    "layers.L.mlp.shared_expert.gate_proj.weight": ("shared_gate", KN, None),
-    "layers.L.mlp.shared_expert.up_proj.weight": ("shared_up", KN, None),
-    "layers.L.mlp.shared_expert.down_proj.weight": ("shared_down", KN, None),
-    "layers.L.mlp.shared_expert_gate.weight": ("shared_expert_gate", KN, None),
-    **{f"layers.L.{hc}.input_mix_weight_down.weight": ("hc_mix_down", KN, "inject") for hc in _HC},
-    **{f"layers.L.{hc}.input_mix_weight_up.weight": ("hc_mix_up", KN, None) for hc in _HC},
-    **{f"layers.L.{hc}.hc_norm.weight": ("norm", NK, None) for hc in _HC},
-    "layers.L.ple.key_proj.weight": ("engram_key", KN, None),
-    "layers.L.ple.value_proj.weight": ("engram_value", KN, None),
-    "layers.L.ple.conv1d.weight": ("conv1d", NK, "conv"),
-    **{f"layers.L.ple.norm_{n}.weight": ("norm", NK, None) for n in ("conv", "key", "query")},
-    "hyper_connection_mixer.hc_norm.weight": ("norm", NK, None),
-    "hyper_connection_mixer.input_mix_weight_down.weight": ("hc_mix_down", KN, None),
-    "hyper_connection_mixer.input_mix_weight_up.weight": ("hc_mix_up", KN, None),
-    "lm_head.weight": ("lm_head", KN, None),
-    "embed_tokens.weight": ("embed", NK, None),
-}
-_INJECT = {f"layers.L.{hc}.block_inject_weight.weight": f"layers.L.{hc}.input_mix_weight_down.weight" for hc in _HC}
-_EXPERTS = ("layers.L.mlp.experts.gate_up_proj", "layers.L.mlp.experts.down_proj")
-_ENGRAM = "layers.L.ple.ple_embedding."
-_EXCLUDED_PREFIXES = ("mtp.", "model.visual.")
-_MIXER = "hyper_connection_mixer."
-TAIL = (
-    f"{_MIXER}hc_norm.weight",
-    f"{_MIXER}input_mix_weight_down.weight",
-    f"{_MIXER}input_mix_weight_up.weight",
-    "lm_head.weight",
-    "embed.weight",
+QUANT_MODES = ("mxfp4", "q8_0", "bf16")
+CHECKPOINT_METADATA = (
+    "model.safetensors.index.json",
+    "config.json",
+    "tiktoken.model",
+    "tokenizer_config.json",
+    "tokenization_qwen4.py",
 )
-# The Engram File (QWEN-ENGRAM-FILE spec § Version 2): the row format is QUANT-FORMATS' (findings.md § Engram rows),
-# 128 values a row (Qwen's RowFormat); the hash constants are the checkpoint's buffers, stored in this order.
-ROW_LAYOUT = RowLayout("q8_0", 128)
-HASH_FAMILY = "qwen4"
-_SHARD = re.compile(r"ngram_embedding\.shard_(\d+)\.weight")
-# stored name -> the buffer after PREFIX layers.L.ple.ple_embedding.
-HASH_TENSORS = {
-    "engram_multipliers.weight": "layer_multipliers",
-    "engram_primes.weight": "ngram_heads_vocab_sizes",
-    "engram_offsets.weight": "ngram_heads_offsets",
-}
-_W = ("w1", "w3", "w2")  # gate, up, down: the Coded Pack's order and LOADER's names
-_CODED_NAME = re.compile(r"layers\.(\d+)\.ffn\.experts\.(\d+)\.(w[123])\.weight")
-_STATS_FLAG = "--expert-stats-dir ($TTIOM_QWEN4_EXPERT_STATS_DIR)"
-_LAYER = re.compile(r"layers\.(\d+)\.(.*)")
-_BFP8_FILE = coded.FORMS["bfp8_b"][0]
-_BFP8_JOURNAL = ".ttiom-coded-pack-bfp8.journal"
+
+QT = GGMLQuantizationType
+VT = GGUFValueType
+_DEFAULT_MROPE_SECTION = (11, 11, 10, 0)
 
 
-def split(name: str) -> tuple[str, int | None]:
-    """(pattern, layer) of a checkpoint name: PREFIX dropped (lm_head has none), the layer number as L."""
-    short = name.removeprefix(PREFIX)
-    m = _LAYER.fullmatch(short)
-    return (f"layers.L.{m.group(2)}", int(m.group(1))) if m else (short, None)
+@dataclasses.dataclass(frozen=True)
+class Qwen4Config:
+    hidden_size: int
+    num_hidden_layers: int
+    layer_types: tuple[str, ...]
+    full_attention_interval: int
+    hc_count: int
+    hc_lowrank: int
+    rms_norm_eps: float
+    vocab_size: int
+    tie_word_embeddings: bool
+    max_position_embeddings: int
+    # GDN (linear attention)
+    linear_num_key_heads: int
+    linear_num_value_heads: int
+    linear_key_head_dim: int
+    linear_value_head_dim: int
+    linear_conv_kernel_dim: int
+    # QSA (full attention)
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    rope_theta: float
+    partial_rotary_factor: float
+    mrope_section: tuple[int, ...]
+    indexer_n_heads: int
+    indexer_head_dim: int
+    indexer_compress_ratio: int
+    indexer_budget: int
+    # MoE
+    num_experts: int
+    num_experts_per_tok: int
+    moe_intermediate_size: int
+    shared_expert_intermediate_size: int
+    # PLE
+    ple_layers: tuple[int, ...]
+    ngram_size: int
+    heads_per_ngram: int
+    ple_conv_kernel_size: int
+    split_ngram_parts: int
+    eos_token_id: int
+    image_token_id: int | None
 
-
-def stored_name(name: str) -> str:
-    """The Device Pack name of a checkpoint tensor (spec § Stored transforms; plan Decision 4)."""
-    pattern, layer = split(name)
-    short = name.removeprefix(PREFIX)
-    if pattern == "embed_tokens.weight":
-        return "embed.weight"
-    if _TABLE.get(pattern, ("", NK, None))[2] == "inject":
-        return short.replace("input_mix_weight_down.weight", "down_inject.weight")
-    return short
-
-
-def transform_of(name: str) -> str | None:
-    """The stored transform of a Device Pack tensor's first source (rope_q, rope, rope_index, conv, inject), or None."""
-    return _TABLE[split(name)[0]][2]
-
-
-def weight_class(name: str) -> str:
-    """FAKE-QUANT's class (or norm, conv1d, A_log, dt_bias, embed) of a Device Pack source; hc_block_inject for an
-    inject; expert, engram or excluded for the others; KeyError for an unknown name."""
-    if name.startswith(_EXCLUDED_PREFIXES):
-        return "excluded"
-    pattern, _ = split(name)
-    if pattern in _INJECT:
-        return "hc_block_inject"
-    if pattern in _EXPERTS:
-        return "expert"
-    if pattern.startswith(_ENGRAM):
-        return "engram"
-    return _TABLE[pattern][0]
-
-
-@dataclasses.dataclass
-class Sources:
-    """Qwen's sources: the checkpoint, its config.json's text_config and the expert statistics (None: not given; the
-    mxfp4 Coded Pack needs them)."""
-
-    checkpoint: Checkpoint
-    text: dict
-    stats: expert_stats.ExpertStats | None = None
-
-    @property
-    def shape(self) -> dict:
-        t = self.text
+    def shape_dict(self) -> dict[str, int]:
         return {
-            "layers": t["num_hidden_layers"],
-            "experts": t["num_experts"],
-            "hidden": t["hidden_size"],
-            "intermediate": t["moe_intermediate_size"],
+            "layers": self.num_hidden_layers,
+            "experts": self.num_experts,
+            "hidden": self.hidden_size,
+            "intermediate": self.moe_intermediate_size,
         }
 
-    def hashed(self) -> dict:
-        return {}
+
+@dataclasses.dataclass(frozen=True)
+class TensorSpec:
+    """One output tensor in the portable qwen4exp GGUF."""
+
+    name: str
+    ggml_type: GGMLQuantizationType
+    ne: tuple[int, ...]  # GGUF order: innermost dimension first
+    nbytes: int
+    kind: str  # "dense", "routed_exps", "ple_embed"
+    sources: tuple[str, ...]
+    transform: str = "verbatim"
+    layer: int | None = None
+    matrix: str | None = None  # "gate", "up", "down" for routed_exps
 
 
-def _profile_role() -> FileRole:
-    return FileRole(
-        PROFILE_FILE,
-        "usage-profile",
-        "ttiom-usage-profile",
-        usage_profile.VERSION_MAJOR,
-        0,
-        minor=usage_profile.VERSION_MINOR,
+def nbytes_for(ttype: GGMLQuantizationType, ne: tuple[int, ...]) -> int:
+    block_elems, block_bytes = gguf.GGML_QUANT_SIZES[ttype]
+    if ne[0] % block_elems != 0:
+        raise ValueError(f"ne[0]={ne[0]} is not a multiple of {ttype.name} block size {block_elems}")
+    return math.prod(ne) // block_elems * block_bytes
+
+
+def load_config(checkpoint_dir: Path | str) -> Qwen4Config:
+    """Parse HF config.json (nested text_config or top-level) into Qwen4Config."""
+    path = Path(checkpoint_dir) / "config.json"
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    tc = cfg.get("text_config", cfg)
+
+    n_layers = int(tc["num_hidden_layers"])
+    interval = int(tc.get("full_attention_interval", 4))
+    raw_layer_types = tc.get("layer_types")
+    if raw_layer_types is None:
+        layer_types = tuple(
+            "linear_attention" if (i + 1) % interval != 0 else "full_attention" for i in range(n_layers)
+        )
+    else:
+        layer_types = tuple(str(x) for x in raw_layer_types[:n_layers])
+        if len(layer_types) != n_layers:
+            raise ValueError(f"config.json: layer_types length {len(layer_types)} < num_hidden_layers {n_layers}")
+
+    hidden = int(tc["hidden_size"])
+    n_heads = int(tc["num_attention_heads"])
+    head_dim = int(tc.get("head_dim", hidden // n_heads))
+    rope_params = tc.get("rope_parameters") or {}
+    rope_theta = float(rope_params.get("rope_theta", tc.get("rope_theta", 10_000_000.0)))
+    partial_rotary = float(rope_params.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25)))
+    raw_mrope = rope_params.get("mrope_section")
+    if raw_mrope is not None:
+        mrope = [int(x) for x in raw_mrope]
+        while len(mrope) < 4:
+            mrope.append(0)
+        mrope_section = tuple(mrope[:4])
+    else:
+        mrope_section = _DEFAULT_MROPE_SECTION
+
+    ple_ids = tc.get("ple_layer_ids") or []
+    ple_layers = tuple(int(i) - 1 for i in ple_ids)
+    for lid in ple_layers:
+        if not (0 <= lid < n_layers):
+            raise ValueError(f"config.json: 0-based PLE layer {lid} out of range 0..{n_layers - 1}")
+
+    eos = tc.get("eos_token_id", cfg.get("eos_token_id"))
+    if isinstance(eos, list):
+        eos_id = int(eos[-1])
+    elif eos is not None:
+        eos_id = int(eos)
+    elif ple_layers:
+        raise ValueError("config.json: eos_token_id is required when PLE is enabled")
+    else:
+        eos_id = 0
+
+    img = tc.get("image_token_id", cfg.get("image_token_id"))
+    image_token_id = None if img is None else int(img)
+
+    return Qwen4Config(
+        hidden_size=hidden,
+        num_hidden_layers=n_layers,
+        layer_types=layer_types,
+        full_attention_interval=interval,
+        hc_count=int(tc["hc_count"]),
+        hc_lowrank=int(tc["hc_lowrank"]),
+        rms_norm_eps=float(tc["rms_norm_eps"]),
+        vocab_size=int(tc["vocab_size"]),
+        tie_word_embeddings=bool(tc.get("tie_word_embeddings", cfg.get("tie_word_embeddings", False))),
+        max_position_embeddings=int(tc.get("max_position_embeddings", 262_144)),
+        linear_num_key_heads=int(tc["linear_num_key_heads"]),
+        linear_num_value_heads=int(tc["linear_num_value_heads"]),
+        linear_key_head_dim=int(tc["linear_key_head_dim"]),
+        linear_value_head_dim=int(tc["linear_value_head_dim"]),
+        linear_conv_kernel_dim=int(tc["linear_conv_kernel_dim"]),
+        num_attention_heads=n_heads,
+        num_key_value_heads=int(tc["num_key_value_heads"]),
+        head_dim=head_dim,
+        rope_theta=rope_theta,
+        partial_rotary_factor=partial_rotary,
+        mrope_section=mrope_section,
+        indexer_n_heads=int(tc["indexer_n_heads"]),
+        indexer_head_dim=int(tc["indexer_head_dim"]),
+        indexer_compress_ratio=int(tc["indexer_compress_ratio"]),
+        indexer_budget=int(tc["indexer_budget"]),
+        num_experts=int(tc["num_experts"]),
+        num_experts_per_tok=int(tc["num_experts_per_tok"]),
+        moe_intermediate_size=int(tc["moe_intermediate_size"]),
+        shared_expert_intermediate_size=int(tc["shared_expert_intermediate_size"]),
+        ple_layers=ple_layers,
+        ngram_size=int(tc.get("ngram_size", 3)),
+        heads_per_ngram=int(tc.get("heads_per_ngram", 8)),
+        ple_conv_kernel_size=int(tc.get("ple_conv_kernel_size", 4)),
+        split_ngram_parts=int(tc.get("split_ngram_parts", 0)),
+        eos_token_id=eos_id,
+        image_token_id=image_token_id,
     )
 
 
-class QwenRules:
-    model_type = "qwen4_moe"
-    manifest_name = MODEL_NAME
-    files = (
-        FileRole("device-pack.gguf", "device-pack", "ttiom-pack", 3, PACK_D, oldest=2),
-        FileRole("engram.gguf", "engram", "ttiom-engram", 2, ENGRAM_D),
-        _profile_role(),
-        FileRole(coded.CODED_FILE, "coded-pack", coded.CODED_ARCH, 2, PACK_D),
-        FileRole(_BFP8_FILE, "coded-pack-bfp8", coded.CODED_ARCH, 2, PACK_D, optional=True),
-    )
-    config_keys = {"config.hf": "config.json"}
-    source_dirs = {"expert-stats": "TTIOM_QWEN4_EXPERT_STATS_DIR"}
-    shape = ModelShape(layers=40, experts=256, hidden=2048, intermediate=512)
-    profile_k = 8
-    # the index, config.json and the tokenizer files qwen4_tokenizer.metadata reads
-    metadata = (Checkpoint.INDEX, "config.json", "tiktoken.model", "tokenizer_config.json", "tokenization_qwen4.py")
-    pack_tail = TAIL
-    # The BFP8_b Coded Pack too (ttiom-convert coded-pack-bfp8): a rebuilt checkpoint's mtimes would refuse its journal.
-    restart_files = (_BFP8_FILE, _BFP8_JOURNAL, _BFP8_JOURNAL + ".tmp")
+def _read_exact_int64(checkpoint: Checkpoint, name: str) -> list[int]:
+    """Read an int64 PLE constant directly from checkpoint bytes without float rounding."""
+    if name not in checkpoint.tensors:
+        raise ValueError(f"missing PLE constant {name!r} in checkpoint")
+    info = checkpoint.tensors[name]
+    if info.dtype != "I64":
+        raise ValueError(f"{name}: dtype {info.dtype}, expected I64")
+    vals = [int(x) for x in checkpoint.read(name).view("<i8").tolist()]
+    if any(v < 0 for v in vals):
+        raise ValueError(f"{name}: negative int64 value in PLE constant")
+    return vals
 
-    def open(self, checkpoint: Checkpoint, dirs: Mapping[str, Path]) -> Sources:
-        """The checkpoint and, when dirs has expert-stats, the statistics (their manifest checked: PlanError)."""
-        src = Sources(checkpoint, json.loads(checkpoint.text("config.json"))["text_config"])
-        if "expert-stats" in dirs:
-            src = dataclasses.replace(src, stats=expert_stats.open(dirs["expert-stats"], src.shape))
-        return src
 
-    def classify(self, src: Sources, name: str) -> TensorClass:
-        """weight_class(name) as the plan's TensorClass."""
-        try:
-            cls = weight_class(name)
-        except KeyError:
-            raise PlanError(
-                f"{name}: no Device Pack class, Coded Pack or Engram source or exclusion of Qwen's rules"
-            ) from None
-        if cls == "excluded":
-            return TensorClass(EXCLUDED)
-        pattern, layer = split(name)
-        if layer is not None and layer >= src.text["num_hidden_layers"]:
-            raise PlanError(
-                f"{name}: layer {layer}, but the config has num_hidden_layers {src.text['num_hidden_layers']}"
-            )
-        if cls == "expert":
-            return TensorClass(CODED, layer=layer)
-        if cls == "engram":
-            return TensorClass(ENGRAM, layer=layer)
-        if cls == "hc_block_inject":
-            return TensorClass(PART, dtype="BF16", into=name.replace("block_inject_weight", "input_mix_weight_down"))
-        _, orientation, transform = _TABLE[pattern]
-        shape = src.checkpoint.tensors[name].shape
-        fmt = FORMATS.get(cls)
-        stored_shape = None
-        if transform == "inject":
-            fmt = finer(cls, "hc_block_inject")
-            stored_shape = (shape[0] + tf.INJECT_PITCH * src.text["hc_count"], shape[1])
-        elif transform == "conv":
-            stored_shape = (shape[2], shape[0])
-        return TensorClass(
-            PACK,
-            orientation,
-            row_major=cls == "embed",
-            layer=layer,
-            dtype="BF16",
-            format=fmt,
-            name=stored_name(name),
-            shape=stored_shape,
+def _ple_shard_names(checkpoint: Checkpoint, cfg: Qwen4Config) -> tuple[list[str], int, int]:
+    """Return (ordered shard tensor names, ple_head_dim, total_rows) for the PLE table."""
+    if len(cfg.ple_layers) != 1:
+        raise ValueError(f"expected exactly 1 PLE layer, got {list(cfg.ple_layers)}")
+    ple_layer = cfg.ple_layers[0]
+    stem = f"{PREFIX}layers.{ple_layer}.ple.ple_embedding.ngram_embedding.shard_"
+    shards = [f"{stem}{i}.weight" for i in range(cfg.split_ngram_parts)]
+    if not shards:
+        raise ValueError("PLE is enabled but split_ngram_parts == 0")
+    head_dim: int | None = None
+    total_rows = 0
+    for name in shards:
+        if name not in checkpoint.tensors:
+            raise ValueError(f"missing PLE shard tensor {name!r}")
+        shape = checkpoint.tensors[name].shape
+        if len(shape) != 2:
+            raise ValueError(f"{name}: expected 2-D shape, got {list(shape)}")
+        if head_dim is None:
+            head_dim = int(shape[1])
+        elif int(shape[1]) != head_dim:
+            raise ValueError(f"{name}: row dim {shape[1]} != {head_dim}")
+        total_rows += int(shape[0])
+    assert head_dim is not None
+    return shards, head_dim, total_rows
+
+
+def metadata_kvs(checkpoint_dir: Path | str, checkpoint: Checkpoint, cfg: Qwen4Config) -> list[tuple]:
+    """Build shard-0 GGUF metadata KVs for qwen4exp (general.*, qwen4exp.*, qwen4exp.ple.*, tokenizer.*)."""
+    ckpt_dir = Path(checkpoint_dir)
+    rope_dim = int(round(cfg.head_dim * cfg.partial_rotary_factor))
+    kvs: list[tuple] = [
+        ("general.architecture", VT.STRING, ARCH),
+        ("general.type", VT.STRING, "model"),
+        ("general.name", VT.STRING, MODEL_NAME),
+        ("qwen4exp.context_length", VT.UINT32, cfg.max_position_embeddings),
+        ("qwen4exp.embedding_length", VT.UINT32, cfg.hidden_size),
+        ("qwen4exp.block_count", VT.UINT32, cfg.num_hidden_layers),
+        ("qwen4exp.vocab_size", VT.UINT32, cfg.vocab_size),
+        ("qwen4exp.full_attention_interval", VT.UINT32, cfg.full_attention_interval),
+        (
+            "qwen4exp.attention.recurrent_layers",
+            VT.ARRAY,
+            [lt == "linear_attention" for lt in cfg.layer_types],
+            VT.BOOL,
+        ),
+        ("qwen4exp.hyper_connection.count", VT.UINT32, cfg.hc_count),
+        ("qwen4exp.hyper_connection.low_rank", VT.UINT32, cfg.hc_lowrank),
+        ("qwen4exp.attention.layer_norm_rms_epsilon", VT.FLOAT32, cfg.rms_norm_eps),
+        ("qwen4exp.attention.head_count", VT.UINT32, cfg.num_attention_heads),
+        ("qwen4exp.attention.head_count_kv", VT.UINT32, cfg.num_key_value_heads),
+        ("qwen4exp.attention.key_length", VT.UINT32, cfg.head_dim),
+        ("qwen4exp.attention.value_length", VT.UINT32, cfg.head_dim),
+        ("qwen4exp.rope.freq_base", VT.FLOAT32, cfg.rope_theta),
+        ("qwen4exp.rope.dimension_count", VT.UINT32, rope_dim),
+        ("qwen4exp.rope.dimension_sections", VT.ARRAY, list(cfg.mrope_section), VT.INT32),
+        ("qwen4exp.attention.indexer.head_count", VT.UINT32, cfg.indexer_n_heads),
+        ("qwen4exp.attention.indexer.key_length", VT.UINT32, cfg.indexer_head_dim),
+        ("qwen4exp.attention.indexer.top_k", VT.UINT32, cfg.indexer_budget),
+        (
+            "qwen4exp.attention.compress_ratios",
+            VT.ARRAY,
+            [0 if lt == "linear_attention" else cfg.indexer_compress_ratio for lt in cfg.layer_types],
+            VT.INT32,
+        ),
+        ("qwen4exp.ssm.group_count", VT.UINT32, cfg.linear_num_key_heads),
+        ("qwen4exp.ssm.time_step_rank", VT.UINT32, cfg.linear_num_value_heads),
+        ("qwen4exp.ssm.state_size", VT.UINT32, cfg.linear_key_head_dim),
+        ("qwen4exp.ssm.inner_size", VT.UINT32, cfg.linear_num_value_heads * cfg.linear_value_head_dim),
+        ("qwen4exp.ssm.conv_kernel", VT.UINT32, cfg.linear_conv_kernel_dim),
+        ("qwen4exp.expert_count", VT.UINT32, cfg.num_experts),
+        ("qwen4exp.expert_used_count", VT.UINT32, cfg.num_experts_per_tok),
+        ("qwen4exp.expert_feed_forward_length", VT.UINT32, cfg.moe_intermediate_size),
+        ("qwen4exp.expert_shared_feed_forward_length", VT.UINT32, cfg.shared_expert_intermediate_size),
+    ]
+
+    if cfg.ple_layers:
+        ple_layer = cfg.ple_layers[0]
+        _, head_dim, total_rows = _ple_shard_names(checkpoint, cfg)
+        ple_base = f"{PREFIX}layers.{ple_layer}.ple.ple_embedding."
+        mults = _read_exact_int64(checkpoint, ple_base + "layer_multipliers")
+        offsets = _read_exact_int64(checkpoint, ple_base + "ngram_heads_offsets")
+        vocabs = _read_exact_int64(checkpoint, ple_base + "ngram_heads_vocab_sizes")
+        n_ple_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
+        if len(mults) != cfg.ngram_size:
+            raise ValueError(f"PLE layer_multipliers length {len(mults)} != ngram_size {cfg.ngram_size}")
+        if len(offsets) != n_ple_heads or len(vocabs) != n_ple_heads:
+            raise ValueError(f"PLE head arrays length ({len(offsets)}, {len(vocabs)}) != {n_ple_heads}")
+        for h, (off, vs) in enumerate(zip(offsets, vocabs, strict=True)):
+            if vs <= 0 or off + vs > total_rows:
+                raise ValueError(f"PLE head {h}: range [{off}, {off + vs}) out of table rows {total_rows}")
+        kvs.extend(
+            [
+                ("qwen4exp.ple.layers", VT.ARRAY, list(cfg.ple_layers), VT.INT32),
+                ("qwen4exp.ple.ngram_size", VT.UINT32, cfg.ngram_size),
+                ("qwen4exp.ple.heads_per_ngram", VT.UINT32, cfg.heads_per_ngram),
+                ("qwen4exp.ple.conv_kernel", VT.UINT32, cfg.ple_conv_kernel_size),
+                ("qwen4exp.ple.eos_token_id", VT.UINT32, cfg.eos_token_id),
+            ]
+        )
+        if cfg.image_token_id is not None:
+            kvs.append(("qwen4exp.ple.image_token_id", VT.UINT32, cfg.image_token_id))
+        kvs.extend(
+            [
+                ("qwen4exp.embedding_length_per_layer_input", VT.UINT32, head_dim),
+                ("qwen4exp.ple.layer_multipliers", VT.ARRAY, mults, VT.UINT64),
+                ("qwen4exp.ple.head_offsets", VT.ARRAY, offsets, VT.UINT64),
+                ("qwen4exp.ple.head_vocab_sizes", VT.ARRAY, vocabs, VT.UINT64),
+            ]
         )
 
-    def check_classes(self, src: Sources, classes: Mapping[str, TensorClass]) -> None:
-        """Both expert tensors of every layer are in the checkpoint."""
-        have = set(classes)
-        for layer in range(src.text["num_hidden_layers"]):
-            for pattern in _EXPERTS:
-                name = PREFIX + pattern.replace("L", str(layer), 1)
-                if name not in have:
-                    raise PlanError(f"{name}: missing")
+    kvs.extend(qwen4_tokenizer.metadata(ckpt_dir))
+    tc_path = ckpt_dir / "tokenizer_config.json"
+    if tc_path.is_file():
+        chat_tpl = json.loads(tc_path.read_text(encoding="utf-8")).get("chat_template")
+        if isinstance(chat_tpl, str) and chat_tpl:
+            kvs.append(("tokenizer.chat_template", VT.STRING, chat_tpl))
+    return kvs
 
-    def stored(self, src: Sources, entry: Entry) -> np.ndarray | None:
-        transform = transform_of(entry.sources[0])
-        if transform is None:
-            return None
-        w = [read(src.checkpoint, n) for n in entry.sources]
-        return tf.TRANSFORMS[transform].forward(src.text, *w)
 
-    def tokenizer_keys(self, src: Sources) -> list[tuple]:
-        return qwen4_tokenizer.metadata(src.checkpoint.dir)
+def _require(checkpoint: Checkpoint, name: str, expected_shape: tuple[int, ...]) -> str:
+    if name not in checkpoint.tensors:
+        raise ValueError(f"missing required checkpoint tensor {name!r}")
+    got = checkpoint.tensors[name].shape
+    if got != expected_shape:
+        raise ValueError(f"{name}: checkpoint shape {list(got)}, expected {list(expected_shape)}")
+    return name
 
-    def coded_tensors(self, src: Sources) -> list[dict]:
-        """Per (layer, expert): gate, up, down [N, K] as HF stores them: gate_up_proj[E]'s halves (HF chunk(2)) and
-        down_proj[E]."""
-        t, ck = src.text, src.checkpoint
-        inter, hidden = t["moe_intermediate_size"], t["hidden_size"]
-        file_index = {f: i for i, f in enumerate(ck.files)}
-        out = []
-        for layer in range(t["num_hidden_layers"]):
-            gate_up, down = (PREFIX + p.replace("L", str(layer), 1) for p in _EXPERTS)
-            for e in range(t["num_experts"]):
-                for w, shape, source in (
-                    ("w1", (inter, hidden), f"{gate_up}[{e},0:{inter}]"),
-                    ("w3", (inter, hidden), f"{gate_up}[{e},{inter}:{2 * inter}]"),
-                    ("w2", (hidden, inter), f"{down}[{e}]"),
-                ):
-                    out.append(
-                        {
-                            "name": f"layers.{layer}.ffn.experts.{e}.{w}.weight",
-                            "shape": shape,
-                            "sources": (source,),
-                            "source_file": file_index[ck.tensors[source.split("[")[0]].file],
-                        }
-                    )
-        return out
 
-    def coded_quant(self, src: Sources, form: str) -> str:
-        """mxfp4: M2 and the statistics manifest's sha256; bfp8_b: the host packer's RTN."""
-        if form == "bfp8_b":
-            return "rtn bfp8"
-        if form != "mxfp4":
-            raise ValueError(f"{form}: no Coded Pack form of Qwen's")
-        return f"{quant.METHOD} stats={_stats(src, 'the mxfp4 Coded Pack').sha256}"
+def _dense(
+    name: str,
+    ttype: GGMLQuantizationType,
+    ne: tuple[int, ...],
+    sources: tuple[str, ...],
+    transform: str = "verbatim",
+    layer: int | None = None,
+) -> TensorSpec:
+    return TensorSpec(
+        name=name,
+        ggml_type=ttype,
+        ne=ne,
+        nbytes=nbytes_for(ttype, ne),
+        kind="dense",
+        sources=sources,
+        transform=transform,
+        layer=layer,
+    )
 
-    def expert_pages(self, src: Sources, entry: Entry, form: str, budget: int = coded.CHUNK_BUDGET):
-        """W's own bf16 bytes (one read: a half of gate_up_proj[E], or down_proj[E]) as `form` pages, computed whole
-        (M2 is not band-separable; every range check runs before the first band), then yielded in bands of whole
-        tile rows of at most `budget` page bytes (one tile row at least). mxfp4: M2 with the statistics' H."""
-        m = _CODED_NAME.fullmatch(entry.name)
-        if m is None:
-            raise ValueError(f"{entry.name}: no Coded Pack matrix of Qwen's")
-        layer, e, w = int(m.group(1)), int(m.group(2)), m.group(3)
-        n, k = entry.shape
-        stacked = PREFIX + _EXPERTS[w == "w2"].replace("L", str(layer), 1)
-        if src.checkpoint.tensors[stacked].dtype != "BF16":
-            raise PlanError(f"{stacked}: stored as {src.checkpoint.tensors[stacked].dtype}, expected BF16")
-        rows = {"w1": range(0, n), "w3": range(n, 2 * n), "w2": None}[w]
-        bits = src.checkpoint.read(stacked, rows, at=(e,)).view(np.uint16).reshape(n, k)
-        if form == "bfp8_b":
-            pages = coded.bfp8_pages(bits, entry.name)
-        elif form == "mxfp4":
-            h = _stats(src, entry.name).hessian(layer, e, "down" if w == "w2" else "gate_up")
-            codes, scales = quant.m2(torch.from_numpy(bits.view(np.int16)).view(torch.bfloat16), h)
-            pages = coded.pages(codes.numpy(), scales.numpy(), entry.name)
-        else:
-            raise ValueError(f"{entry.name}: no {form} pages of Qwen's experts")
-        row = len(pages) // (n // 32)  # pages a tile row
-        step = row * max(1, budget // (row * coded.PAGE))
-        return (pages[i : i + step] for i in range(0, len(pages), step))
 
-    def engram_plan(self, src: Sources) -> EngramPlan:
-        """One version-2 row table per Engram layer (config ple_layer_ids, 1-based) from its shards, then the three
-        hash tensors, one row per table."""
-        ck = src.checkpoint
-        files: list[str] = []
+def tensor_specs(checkpoint: Checkpoint, cfg: Qwen4Config, quant_mode: str = "mxfp4") -> list[TensorSpec]:
+    """Build deterministic TensorSpecs for all qwen4exp tensors (excluding mtp.* and model.visual.*)."""
+    if quant_mode not in QUANT_MODES:
+        raise ValueError(f"unknown quant mode {quant_mode!r}, expected one of {', '.join(QUANT_MODES)}")
 
-        def file_index(name: str) -> int:
-            if ck.tensors[name].file not in files:
-                files.append(ck.tensors[name].file)
-            return files.index(ck.tensors[name].file)
+    exp_type = QT.MXFP4 if quant_mode == "mxfp4" else QT.Q8_0 if quant_mode == "q8_0" else QT.BF16
+    ple_type = QT.BF16 if quant_mode == "bf16" else QT.Q8_0
 
-        layers = _engram_layers(src)
-        rows = []
-        for layer in layers:
-            shards = _shards(ck, layer)
-            n = sum(ck.tensors[name].shape[0] for name in shards)
-            rows.append(
-                {
-                    "name": f"layers.{layer}.engram.rows",
-                    "ggml_type": GGMLQuantizationType.I8,
-                    "ne": (BLOCK_BYTES, ROW_LAYOUT.blocks(n)),
-                    "bytes": BLOCK_BYTES * ROW_LAYOUT.blocks(n),
-                    "sources": tuple(shards),
-                    "source_file": file_index(shards[0]),
-                    "rows": n,
-                }
-            )
-            for name in shards:
-                file_index(name)
-        tables = []
-        for stored, buffer in HASH_TENSORS.items():
-            names = [_buffer(layer, buffer) for layer in layers]
-            lengths = {_check_buffer(ck, name) for name in names}
-            if len(lengths) != 1:
-                raise PlanError(f"{names[0]}: lengths {sorted(lengths)} differ between the Engram layers")
-            (length,) = lengths
-            tables.append(
-                {
-                    "name": stored,
-                    "ggml_type": GGMLQuantizationType.I64,
-                    "ne": (length, len(layers)),
-                    "bytes": 8 * length * len(layers),
-                    "sources": tuple(names),
-                    "source_file": file_index(names[0]),
-                }
-            )
-        a = ENGRAM_ARCH
-        model_kvs = [
-            (f"{a}.layer_ids", GGUFValueType.ARRAY, layers, GGUFValueType.INT32),
-            (f"{a}.num_embeddings", GGUFValueType.ARRAY, [r["rows"] for r in rows], GGUFValueType.INT32),
-            (f"{a}.hash_family", GGUFValueType.STRING, HASH_FAMILY),
-        ]
-        return EngramPlan(rows + tables, files, model_kvs, ROW_LAYOUT)
+    h = cfg.hidden_size
+    v = cfg.vocab_size
+    hc = cfg.hc_count
+    hc_dim = hc * h
+    hc_lr = cfg.hc_lowrank
+    key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim
+    value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim
+    conv_dim = 2 * key_dim + value_dim
+    k_conv = cfg.linear_conv_kernel_dim
+    n_exp = cfg.num_experts
+    inter = cfg.moe_intermediate_size
+    sh_inter = cfg.shared_expert_intermediate_size
 
-    def engram_check(self, plan: Plan, src: Sources) -> None:
-        """EngramMismatch, naming the tensor and both values, for a row source that left the plan's shape, offsets
-        not as many as the primes or not their running sum, a last bucket past the table's rows, or a multiplier not
-        odd and positive."""
-        ck = src.checkpoint
-        for entry in plan.engram:
-            if entry.rows is not None:
-                for name in entry.sources:
-                    info = ck.tensors.get(name)
-                    found = None if info is None else (info.dtype, info.shape)
-                    first = ck.tensors[entry.sources[0]]
-                    if found != ("BF16", (first.shape[0], ROW_LAYOUT.row_values)):
-                        raise EngramMismatch(name, ("BF16", (first.shape[0], ROW_LAYOUT.row_values)), found)
-        for layer, entry in zip(_engram_layers(src), (e for e in plan.engram if e.rows is not None), strict=True):
-            primes, offsets, multipliers = (
-                _values(ck, _buffer(layer, b))
-                for b in ("ngram_heads_vocab_sizes", "ngram_heads_offsets", "layer_multipliers")
-            )
-            if len(offsets) != len(primes):
-                name = _buffer(layer, "ngram_heads_offsets")
-                raise EngramMismatch(f"{name} length, as ngram_heads_vocab_sizes'", len(primes), len(offsets))
-            total = 0
-            for h, (p, o) in enumerate(zip(primes, offsets, strict=True)):
-                if o != total:
-                    raise EngramMismatch(f"{_buffer(layer, 'ngram_heads_offsets')}[{h}]", total, o)
-                total += p
-            if offsets[-1] + primes[-1] > entry.rows:
-                raise EngramMismatch(
-                    f"{_buffer(layer, 'ngram_heads_offsets')}[-1] + primes[-1]",
-                    f"<= {entry.rows} rows",
-                    offsets[-1] + primes[-1],
+    specs: list[TensorSpec] = []
+    specs.append(
+        _dense("token_embd.weight", QT.BF16, (h, v), (_require(checkpoint, f"{PREFIX}embed_tokens.weight", (v, h)),))
+    )
+    if not cfg.tie_word_embeddings and "lm_head.weight" in checkpoint.tensors:
+        specs.append(_dense("output.weight", QT.BF16, (h, v), (_require(checkpoint, "lm_head.weight", (v, h)),)))
+
+    hm = f"{PREFIX}hyper_connection_mixer."
+    specs.append(
+        _dense(
+            "output_hc_norm.weight",
+            QT.F32,
+            (hc_dim,),
+            (_require(checkpoint, hm + "hc_norm.weight", (hc_dim,)),),
+            "norm_plus_one",
+        )
+    )
+    specs.append(
+        _dense(
+            "output_hc_down.weight",
+            QT.BF16,
+            (hc_dim, hc_lr),
+            (_require(checkpoint, hm + "input_mix_weight_down.weight", (hc_lr, hc_dim)),),
+        )
+    )
+    specs.append(
+        _dense(
+            "output_hc_up.weight",
+            QT.BF16,
+            (hc_lr, hc_dim),
+            (_require(checkpoint, hm + "input_mix_weight_up.weight", (hc_dim, hc_lr)),),
+        )
+    )
+
+    for layer in range(cfg.num_hidden_layers):
+        lp = f"{PREFIX}layers.{layer}."
+        gp = f"blk.{layer}."
+        for part, hf_part in (("attn", "attn_hyper_connection"), ("ffn", "mlp_hyper_connection")):
+            hp = f"{lp}{hf_part}."
+            specs.append(
+                _dense(
+                    f"{gp}hc_{part}_norm.weight",
+                    QT.F32,
+                    (hc_dim,),
+                    (_require(checkpoint, hp + "hc_norm.weight", (hc_dim,)),),
+                    "norm_plus_one",
+                    layer,
                 )
-            for s, m in enumerate(multipliers):
-                if m <= 0 or m % 2 == 0:
-                    raise EngramMismatch(f"{_buffer(layer, 'layer_multipliers')}[{s}]", "odd and > 0", m)
+            )
+            specs.append(
+                _dense(
+                    f"{gp}hc_{part}_down_inject.weight",
+                    QT.BF16,
+                    (hc_dim, hc_lr + hc),
+                    (
+                        _require(checkpoint, hp + "input_mix_weight_down.weight", (hc_lr, hc_dim)),
+                        _require(checkpoint, hp + "block_inject_weight.weight", (hc, hc_dim)),
+                    ),
+                    "concat_dim0",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}hc_{part}_up.weight",
+                    QT.BF16,
+                    (hc_lr, hc_dim),
+                    (_require(checkpoint, hp + "input_mix_weight_up.weight", (hc_dim, hc_lr)),),
+                    "verbatim",
+                    layer,
+                )
+            )
 
-    def engram_tensor(self, src: Sources, name: str) -> bytes:
-        """A hash tensor: its buffers' little-endian I64 values, one row per Engram layer."""
-        buffer = HASH_TENSORS[name]
-        return b"".join(src.checkpoint.read(_buffer(layer, buffer)).tobytes() for layer in _engram_layers(src))
+        if cfg.layer_types[layer] == "linear_attention":
+            la = f"{lp}linear_attn."
+            specs.append(
+                _dense(
+                    f"{gp}attn_qkv_gate.weight",
+                    QT.BF16,
+                    (h, conv_dim + value_dim),
+                    (
+                        _require(checkpoint, la + "in_proj_qkv.weight", (conv_dim, h)),
+                        _require(checkpoint, la + "in_proj_z.weight", (value_dim, h)),
+                    ),
+                    "gdn_qkv_gate",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ssm_conv1d.weight",
+                    QT.F32,
+                    (k_conv, conv_dim),
+                    (_require(checkpoint, la + "conv1d.weight", (conv_dim, 1, k_conv)),),
+                    "gdn_conv1d",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ssm_dt.bias",
+                    QT.F32,
+                    (cfg.linear_num_value_heads,),
+                    (_require(checkpoint, la + "dt_bias", (cfg.linear_num_value_heads,)),),
+                    "gdn_vec",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ssm_a",
+                    QT.F32,
+                    (cfg.linear_num_value_heads,),
+                    (_require(checkpoint, la + "A_log", (cfg.linear_num_value_heads,)),),
+                    "gdn_ssm_a",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ssm_beta_alpha.weight",
+                    QT.BF16,
+                    (h, 2 * cfg.linear_num_value_heads),
+                    (
+                        _require(checkpoint, la + "in_proj_b.weight", (cfg.linear_num_value_heads, h)),
+                        _require(checkpoint, la + "in_proj_a.weight", (cfg.linear_num_value_heads, h)),
+                    ),
+                    "gdn_beta_alpha",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ssm_norm.weight",
+                    QT.F32,
+                    (cfg.linear_value_head_dim,),
+                    (_require(checkpoint, la + "norm.weight", (cfg.linear_value_head_dim,)),),
+                    "verbatim",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ssm_out.weight",
+                    QT.BF16,
+                    (value_dim, h),
+                    (_require(checkpoint, la + "out_proj.weight", (h, value_dim)),),
+                    "gdn_out",
+                    layer,
+                )
+            )
+        else:
+            sa = f"{lp}self_attn."
+            q_out = 2 * cfg.num_attention_heads * cfg.head_dim
+            kv_out = cfg.num_key_value_heads * cfg.head_dim
+            o_in = cfg.num_attention_heads * cfg.head_dim
+            idx_q = cfg.indexer_n_heads * cfg.indexer_head_dim
+            idx_k = cfg.indexer_head_dim
+            specs.append(
+                _dense(
+                    f"{gp}attn_q.weight",
+                    QT.BF16,
+                    (h, q_out),
+                    (_require(checkpoint, sa + "q_proj.weight", (q_out, h)),),
+                    "verbatim",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}attn_k.weight",
+                    QT.BF16,
+                    (h, kv_out),
+                    (_require(checkpoint, sa + "k_proj.weight", (kv_out, h)),),
+                    "verbatim",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}attn_v.weight",
+                    QT.BF16,
+                    (h, kv_out),
+                    (_require(checkpoint, sa + "v_proj.weight", (kv_out, h)),),
+                    "verbatim",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}attn_output.weight",
+                    QT.BF16,
+                    (o_in, h),
+                    (_require(checkpoint, sa + "o_proj.weight", (h, o_in)),),
+                    "verbatim",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}attn_q_norm.weight",
+                    QT.F32,
+                    (cfg.head_dim,),
+                    (_require(checkpoint, sa + "q_norm.weight", (cfg.head_dim,)),),
+                    "norm_plus_one",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}attn_k_norm.weight",
+                    QT.F32,
+                    (cfg.head_dim,),
+                    (_require(checkpoint, sa + "k_norm.weight", (cfg.head_dim,)),),
+                    "norm_plus_one",
+                    layer,
+                )
+            )
+            qk_src = _require(checkpoint, sa + "indexer.index_qk_proj.weight", (idx_q + idx_k, h))
+            specs.append(_dense(f"{gp}indexer.q_proj.weight", QT.BF16, (h, idx_q), (qk_src,), "indexer_q", layer))
+            specs.append(_dense(f"{gp}indexer.k_proj.weight", QT.BF16, (h, idx_k), (qk_src,), "indexer_k", layer))
+            specs.append(
+                _dense(
+                    f"{gp}indexer.q_norm.weight",
+                    QT.F32,
+                    (idx_k,),
+                    (_require(checkpoint, sa + "indexer.q_layernorm.weight", (idx_k,)),),
+                    "norm_plus_one",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}indexer.k_norm.weight",
+                    QT.F32,
+                    (idx_k,),
+                    (_require(checkpoint, sa + "indexer.k_layernorm.weight", (idx_k,)),),
+                    "norm_plus_one",
+                    layer,
+                )
+            )
 
-    def copies(self, src: Sources, profile: Path | str | None) -> tuple[Copy, ...]:
-        """The Usage Profile (None: the committed data/usage-profile-qwen4/usage-profile.shipped)."""
-        path = Path(profile) if profile is not None else _default_profile()
-        if not path.is_file():
-            raise PlanError(f"{path}: no Usage Profile file to copy as {PROFILE_FILE}")
-        return (Copy(PROFILE_FILE, path, path.stat().st_size),)
+        if layer in cfg.ple_layers:
+            ple = f"{lp}ple."
+            pk = cfg.ple_conv_kernel_size
+            specs.append(
+                _dense(
+                    f"{gp}ple_key.weight",
+                    QT.BF16,
+                    (h, hc_dim),
+                    (_require(checkpoint, ple + "key_proj.weight", (hc_dim, h)),),
+                    "verbatim",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ple_value.weight",
+                    QT.BF16,
+                    (h, h),
+                    (_require(checkpoint, ple + "value_proj.weight", (h, h)),),
+                    "verbatim",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ple_norm_key.weight",
+                    QT.F32,
+                    (hc_dim,),
+                    (_require(checkpoint, ple + "norm_key.weight", (hc_dim,)),),
+                    "norm_plus_one",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ple_norm_query.weight",
+                    QT.F32,
+                    (hc_dim,),
+                    (_require(checkpoint, ple + "norm_query.weight", (hc_dim,)),),
+                    "norm_plus_one",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ple_norm_conv.weight",
+                    QT.F32,
+                    (hc_dim,),
+                    (_require(checkpoint, ple + "norm_conv.weight", (hc_dim,)),),
+                    "norm_plus_one",
+                    layer,
+                )
+            )
+            specs.append(
+                _dense(
+                    f"{gp}ple_conv1d.weight",
+                    QT.F32,
+                    (pk, hc_dim),
+                    (_require(checkpoint, ple + "conv1d.weight", (hc_dim, 1, pk)),),
+                    "squeeze",
+                    layer,
+                )
+            )
 
+        mp = f"{lp}mlp."
+        specs.append(
+            _dense(
+                f"{gp}ffn_gate_inp.weight",
+                QT.BF16,
+                (h, n_exp),
+                (_require(checkpoint, mp + "gate.weight", (n_exp, h)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ffn_gate_inp_shexp.weight",
+                QT.F32,
+                (h,),
+                (_require(checkpoint, mp + "shared_expert_gate.weight", (1, h)),),
+                "squeeze",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ffn_gate_shexp.weight",
+                QT.BF16,
+                (h, sh_inter),
+                (_require(checkpoint, mp + "shared_expert.gate_proj.weight", (sh_inter, h)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ffn_up_shexp.weight",
+                QT.BF16,
+                (h, sh_inter),
+                (_require(checkpoint, mp + "shared_expert.up_proj.weight", (sh_inter, h)),),
+                "verbatim",
+                layer,
+            )
+        )
+        specs.append(
+            _dense(
+                f"{gp}ffn_down_shexp.weight",
+                QT.BF16,
+                (sh_inter, h),
+                (_require(checkpoint, mp + "shared_expert.down_proj.weight", (h, sh_inter)),),
+                "verbatim",
+                layer,
+            )
+        )
 
-def _default_profile() -> Path:
-    from ttiom.ref.profile import build, models
+        gu_src = _require(checkpoint, mp + "experts.gate_up_proj", (n_exp, 2 * inter, h))
+        dn_src = _require(checkpoint, mp + "experts.down_proj", (n_exp, h, inter))
+        for m_name, src, ne, mat in (
+            ("ffn_gate_exps.weight", gu_src, (h, inter, n_exp), "gate"),
+            ("ffn_up_exps.weight", gu_src, (h, inter, n_exp), "up"),
+            ("ffn_down_exps.weight", dn_src, (inter, h, n_exp), "down"),
+        ):
+            specs.append(
+                TensorSpec(
+                    name=f"{gp}{m_name}",
+                    ggml_type=exp_type,
+                    ne=ne,
+                    nbytes=nbytes_for(exp_type, ne),
+                    kind="routed_exps",
+                    sources=(src,),
+                    layer=layer,
+                    matrix=mat,
+                )
+            )
 
-    return build.default_out(models.QWEN4) / PROFILE_FILE
+    if cfg.ple_layers:
+        shards, head_dim, total_rows = _ple_shard_names(checkpoint, cfg)
+        ple_ne = (head_dim, total_rows)
+        specs.append(
+            TensorSpec(
+                name="per_layer_token_embd.weight",
+                ggml_type=ple_type,
+                ne=ple_ne,
+                nbytes=nbytes_for(ple_type, ple_ne),
+                kind="ple_embed",
+                sources=tuple(shards),
+            )
+        )
 
-
-def _stats(src: Sources, what: str) -> expert_stats.ExpertStats:
-    if src.stats is None:
-        raise PlanError(f"{what}: Qwen's MXFP4 experts need the expert statistics: {_STATS_FLAG} not given")
-    return src.stats
-
-
-def _engram_layers(src: Sources) -> list[int]:
-    """The Engram layers' model layer ids: config ple_layer_ids is 1-based."""
-    return [i - 1 for i in src.text["ple_layer_ids"]]
-
-
-def _buffer(layer: int, buffer: str) -> str:
-    return f"{PREFIX}layers.{layer}.{_ENGRAM.removeprefix('layers.L.')}{buffer}"
-
-
-def _shards(ck: Checkpoint, layer: int) -> list[str]:
-    """The layer's row table shards in numeric order; PlanError for a gap, another dtype or another shape."""
-    stem = _buffer(layer, "")
-    found = {}
-    for name in ck.tensors:
-        if name.startswith(stem) and (m := _SHARD.fullmatch(name.removeprefix(stem))):
-            found[int(m.group(1))] = name
-    if not found:
-        raise PlanError(f"{stem}ngram_embedding.shard_0.weight: missing, but layer {layer} is in ple_layer_ids")
-    names = [found[i] if i in found else None for i in range(max(found) + 1)]
-    if None in names:
-        raise PlanError(f"{stem}ngram_embedding.shard_{names.index(None)}.weight: missing, shard {max(found)} is not")
-    shape = None
-    for name in names:
-        info = ck.tensors[name]
-        if info.dtype != "BF16":
-            raise PlanError(f"{name}: stored as {info.dtype}, expected BF16")
-        want = (shape or info.shape)[0], ROW_LAYOUT.row_values
-        if len(info.shape) != 2 or tuple(info.shape) != want:
-            raise PlanError(f"{name}: shape {list(info.shape)}, expected {list(want)}")
-        shape = shape or info.shape
-    return names
-
-
-def _check_buffer(ck: Checkpoint, name: str) -> int:
-    """A hash buffer's length; PlanError unless it is a 1-D I64 tensor."""
-    info = ck.tensors.get(name)
-    if info is None:
-        raise PlanError(f"{name}: missing")
-    if info.dtype != "I64" or len(info.shape) != 1:
-        raise PlanError(f"{name}: {info.dtype} {list(info.shape)}, expected I64 of 1 dimension")
-    return info.shape[0]
-
-
-def _values(ck: Checkpoint, name: str) -> list[int]:
-    return [int(v) for v in ck.read(name).view("<i8")]
-
-
-def read(checkpoint: Checkpoint, name: str) -> np.ndarray:
-    """A BF16 checkpoint tensor as fp32, in its shape."""
-    info = checkpoint.tensors[name]
-    if info.dtype != "BF16":
-        raise PlanError(f"{name}: stored as {info.dtype}, expected BF16")
-    bits = checkpoint.read(name).view(np.uint16).astype(np.uint32) << 16
-    return bits.view(np.float32).reshape(info.shape)
-
-
-RULES = QwenRules()
+    return specs

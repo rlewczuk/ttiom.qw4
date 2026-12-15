@@ -18,11 +18,13 @@ from multiprocessing import get_context
 from pathlib import Path
 from typing import NoReturn
 
-from ttiom.convert import journal, verify
+from ttiom.convert import journal
 from ttiom.convert.gguf import cs_file
 from ttiom.convert.journal import Copy, Header, Tensor
-from ttiom.convert.plan import Entry
 from ttiom.ref import resources
+
+from fixtures._legacy import verify
+from fixtures._legacy.plan import Entry
 
 MANIFEST = verify.MANIFEST
 MANIFEST_TMP = ".ttiom-manifest.json.tmp"

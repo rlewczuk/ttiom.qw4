@@ -11,7 +11,7 @@ import pytest
 import torch
 from safetensors import safe_open
 
-from ttiom.convert.rules import RULES
+from ttiom.convert.rules import CHECKPOINT_METADATA
 from ttiom.convert.sources import Checkpoint, SourceError
 
 from .source_files import fds_on as _fds_on
@@ -24,7 +24,7 @@ PREFIX = "model.language_model."
 
 @pytest.fixture(scope="module")
 def checkpoint(mini_checkpoint):
-    return Checkpoint(mini_checkpoint, RULES.metadata)
+    return Checkpoint(mini_checkpoint, CHECKPOINT_METADATA)
 
 
 def test_checkpoint_index_matches_safetensors(mini_checkpoint, checkpoint):
@@ -134,7 +134,7 @@ def test_checkpoint_rejects_bad_leading_indices(stacked, name, rows, at):
 
 def test_checkpoint_metadata(mini_checkpoint, checkpoint):
     assert checkpoint.text("config.json") == (mini_checkpoint / "config.json").read_text(encoding="utf-8")
-    names = [*RULES.metadata, *checkpoint.files]
+    names = [*CHECKPOINT_METADATA, *checkpoint.files]
     expected = [(n, (s := os.stat(mini_checkpoint / n)).st_size, s.st_mtime_ns) for n in names]
     assert list(checkpoint.stat()) == expected
 

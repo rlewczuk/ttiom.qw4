@@ -12,14 +12,13 @@ if(NOT UV_EXECUTABLE)
 endif()
 
 set(mini_dir ${CMAKE_CURRENT_BINARY_DIR}/mini)
+set(loader_qwen4_bf16 ${CMAKE_BINARY_DIR}/test/loader/fixtures/qwen4-model-bf16)
 
-# OUTPUT: ~50 MiB, a generated input in the machine-wide cache: the mini Qwen4 sources and the Model Directory built
-# from them, its Device Pack and Coded Pack at least D (16 MiB) each.
 ttiom_add_test(NAME convert_mini_dir
-               COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/convert/make_mini_dir.py ${mini_dir}
-               LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-               OUTPUT ${mini_dir} INPUTS ${CMAKE_CURRENT_SOURCE_DIR}/make_mini_dir.py ${TTIOM_PYTHON_INPUTS})
-set_tests_properties(convert_mini_dir PROPERTIES FIXTURES_SETUP convert_mini_dir)
+               COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/convert/make_mini_dir.py
+                       ${mini_dir} ${loader_qwen4_bf16}
+               LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(convert_mini_dir PROPERTIES FIXTURES_REQUIRED loader_fixtures FIXTURES_SETUP convert_mini_dir)
 
 add_executable(test_convert
         test_model_dir.cpp

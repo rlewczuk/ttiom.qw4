@@ -11,8 +11,6 @@ import xxhash
 
 from ttiom.convert import gguf as tg
 
-from . import checks
-
 P = 1 << 28
 
 # docs/formats.md § Checksum, test vectors.
@@ -194,30 +192,30 @@ def test_write_header_data_offset_is_d(header):
 
 def test_write_header_keys_in_order(header):
     path, _ = header
-    with checks.gguf_reader(path) as reader:
-        assert user_keys(reader) == [
-            "general.architecture",
-            "general.alignment",
-            *[kv[0] for kv in KVS],
-            "tst.header_pad",
-        ]
-        assert reader.get_field("general.architecture").contents() == ARCH
-        assert reader.get_field("general.alignment").contents() == 4096
-        assert reader.get_field("tst.name").contents() == "fixture"
-        assert reader.get_field("tst.flags").contents() == [1, 2, 3]
-        assert reader.get_field("tst.labels").contents() == ["a", "bc"]
-        assert reader.get_field("tst.empty").contents() == []
-        assert set(reader.get_field("tst.header_pad").contents()) == {" "}
+    reader = gguf.GGUFReader(path)
+    assert user_keys(reader) == [
+        "general.architecture",
+        "general.alignment",
+        *[kv[0] for kv in KVS],
+        "tst.header_pad",
+    ]
+    assert reader.get_field("general.architecture").contents() == ARCH
+    assert reader.get_field("general.alignment").contents() == 4096
+    assert reader.get_field("tst.name").contents() == "fixture"
+    assert reader.get_field("tst.flags").contents() == [1, 2, 3]
+    assert reader.get_field("tst.labels").contents() == ["a", "bc"]
+    assert reader.get_field("tst.empty").contents() == []
+    assert set(reader.get_field("tst.header_pad").contents()) == {" "}
 
 
 def test_write_header_tensors_and_offsets(header):
     path, offsets = header
-    with checks.gguf_reader(path) as reader:
-        assert [t.name for t in reader.tensors] == [t[0] for t in TENSORS]
-        assert [t.tensor_type for t in reader.tensors] == [t[1] for t in TENSORS]
-        assert [[int(n) for n in t.shape] for t in reader.tensors] == [t[2] for t in TENSORS]
-        assert [int(t.n_bytes) for t in reader.tensors] == [t[3] for t in TENSORS]
-        assert [int(t.data_offset) for t in reader.tensors] == offsets == OFFSETS
+    reader = gguf.GGUFReader(path)
+    assert [t.name for t in reader.tensors] == [t[0] for t in TENSORS]
+    assert [t.tensor_type for t in reader.tensors] == [t[1] for t in TENSORS]
+    assert [[int(n) for n in t.shape] for t in reader.tensors] == [t[2] for t in TENSORS]
+    assert [int(t.n_bytes) for t in reader.tensors] == [t[3] for t in TENSORS]
+    assert [int(t.data_offset) for t in reader.tensors] == offsets == OFFSETS
     assert path.stat().st_size == SIZE
 
 
@@ -230,8 +228,8 @@ def test_write_header_leaves_the_data_zero(header):
 
 def test_header_size_excludes_the_filler_record(header):
     path, _ = header
-    with checks.gguf_reader(path) as reader:
-        record = sum(int(part.nbytes) for part in reader.get_field("tst.header_pad").parts)
+    reader = gguf.GGUFReader(path)
+    record = sum(int(part.nbytes) for part in reader.get_field("tst.header_pad").parts)
     assert tg.header_size(ARCH, KVS, TENSORS) == D - record
 
 
@@ -264,11 +262,10 @@ def test_write_header_raises_for_a_wrong_nbytes(tmp_path):
 
 def element_span(path, key: str) -> range:
     """The element bytes of an array field, located from GGUFReader alone."""
-    with checks.gguf_reader(path) as reader:
-        field = reader.get_field(key)
-        end = field.offset + sum(int(part.nbytes) for part in field.parts)
-        elements = sum(int(field.parts[i].nbytes) for i in field.data)
-        del field
+    reader = gguf.GGUFReader(path)
+    field = reader.get_field(key)
+    end = field.offset + sum(int(part.nbytes) for part in field.parts)
+    elements = sum(int(field.parts[i].nbytes) for i in field.data)
     return range(end - elements, end)
 
 
@@ -280,9 +277,9 @@ def test_patch_array_changes_only_the_elements(header):
     tg.patch_array(path, "tst.flags", [9, 255, 0])
     after = path.read_bytes()
 
-    with checks.gguf_reader(path) as reader:
-        assert reader.get_field("tst.checksums").contents() == checksums
-        assert reader.get_field("tst.flags").contents() == [9, 255, 0]
+    reader = gguf.GGUFReader(path)
+    assert reader.get_field("tst.checksums").contents() == checksums
+    assert reader.get_field("tst.flags").contents() == [9, 255, 0]
     assert len(after) == len(before)
     allowed = set(element_span(path, "tst.checksums")) | set(element_span(path, "tst.flags"))
     changed = {i for i in range(len(before)) if before[i] != after[i]}
@@ -317,9 +314,9 @@ def test_write_fixed_d_writes_payloads_and_checksums(tmp_path):
     offsets = tg.write_fixed_d(path, ARCH, D, KVS, tensors, "tst.checksums")
 
     data = path.read_bytes()
-    with checks.gguf_reader(path) as reader:
-        assert offsets == OFFSETS == [int(t.data_offset) for t in reader.tensors]
-        checksums = reader.get_field("tst.checksums").contents()
+    reader = gguf.GGUFReader(path)
+    assert offsets == OFFSETS == [int(t.data_offset) for t in reader.tensors]
+    checksums = reader.get_field("tst.checksums").contents()
     for offset, payload in zip(offsets, payloads, strict=True):
         assert data[offset : offset + len(payload)] == payload
     expected = []
@@ -328,3 +325,76 @@ def test_write_fixed_d_writes_payloads_and_checksums(tmp_path):
         expected += [int.from_bytes(digest[8:], "big"), int.from_bytes(digest[:8], "big")]
     assert checksums == expected
     assert len(data) == SIZE
+
+
+# Portable GGUF helpers.
+
+
+def test_shard_paths_single_and_multi(tmp_path):
+    base = tmp_path / "qwen4.gguf"
+    assert tg.shard_paths(base, 1) == [base]
+    assert tg.shard_paths(base, 3) == [
+        tmp_path / "qwen4-00001-of-00003.gguf",
+        tmp_path / "qwen4-00002-of-00003.gguf",
+        tmp_path / "qwen4-00003-of-00003.gguf",
+    ]
+    assert tg.shard_paths(tmp_path / "qwen4", 2) == [
+        tmp_path / "qwen4-00001-of-00002.gguf",
+        tmp_path / "qwen4-00002-of-00002.gguf",
+    ]
+    with pytest.raises(ValueError, match="shard_count"):
+        tg.shard_paths(base, 0)
+
+
+def test_portable_header_single_shard_alignment_and_no_header_pad(tmp_path):
+    kvs = [
+        ("general.architecture", VT.STRING, "qwen4exp"),
+        ("general.name", VT.STRING, "Qwen4-35B-A3B"),
+        ("qwen4exp.block_count", VT.UINT32, 4),
+    ]
+    tensors = [
+        ("token_embd.weight", QT.BF16, [64, 32], 64 * 32 * 2),
+        ("blk.0.ffn_gate_exps.weight", QT.MXFP4, [64, 32, 2], 64 // 32 * 17 * 32 * 2),
+        ("per_layer_token_embd.weight", QT.Q8_0, [128, 16], 128 // 32 * 34 * 16),
+    ]
+    data_off, planned_offsets, file_size = tg.portable_layout(kvs, tensors)
+    path = tmp_path / "portable.gguf"
+    offsets = tg.write_portable_header(path, kvs, tensors)
+
+    assert offsets == planned_offsets
+    assert path.stat().st_size == file_size
+    assert data_off % tg.ALIGNMENT == 0
+    assert all(off % tg.ALIGNMENT == 0 for off in offsets)
+
+    reader = gguf.GGUFReader(path)
+    assert int(reader.get_field("GGUF.version").contents()) == 3
+    assert int(reader.get_field("general.alignment").contents()) == 4096
+    assert reader.get_field("general.architecture").contents() == "qwen4exp"
+    assert not any("header_pad" in k or k.startswith("ttiom") for k in user_keys(reader))
+    assert reader.data_offset == data_off
+    assert [t.name for t in reader.tensors] == [t[0] for t in tensors]
+    assert [t.tensor_type for t in reader.tensors] == [t[1] for t in tensors]
+    assert [[int(x) for x in t.shape] for t in reader.tensors] == [t[2] for t in tensors]
+    assert [int(t.data_offset) for t in reader.tensors] == offsets
+
+
+def test_portable_header_non_zero_shard_omits_architecture(tmp_path):
+    kvs = [
+        ("split.no", VT.UINT16, 1),
+        ("split.count", VT.UINT16, 2),
+        ("split.tensors.count", VT.INT32, 3),
+    ]
+    tensors = [("blk.1.ssm_a", QT.F32, [32], 128)]
+    path = tmp_path / "model-00002-of-00002.gguf"
+    offsets = tg.write_portable_header(path, kvs, tensors)
+
+    reader = gguf.GGUFReader(path)
+    assert reader.get_field("general.architecture") is None
+    assert int(reader.get_field("general.alignment").contents()) == 4096
+    assert int(reader.get_field("split.no").contents()) == 1
+    assert [int(t.data_offset) for t in reader.tensors] == offsets
+
+
+def test_portable_header_rejects_non_power_of_two_alignment(tmp_path):
+    with pytest.raises(ValueError, match="alignment"):
+        tg.portable_layout([], [], alignment=100)

@@ -15,29 +15,10 @@ import torch
 from safetensors.torch import save_file
 
 from ttiom import testing as tok_testing
-from ttiom.convert.hollow import filler_range, write_hollow_header  # noqa: F401 (the tests' hollow files)
 
 # A test's copy of a Model Directory hard-links its files over this size (the Pack, the Engram File, the shards) to one
 # shared writable copy, and copies only the smaller ones (docs/TESTING_MANUAL.md § Test disk writes).
 LINKED = 64 << 10
-
-# The converter string of the cached test bases (coded-base): fixed, so that neither their bytes nor their cache keys
-# name the commit and a commit outside python/ does not rewrite them.
-CONVERTER = "ttiom-convert 0.0.0+gfixture"
-
-
-@contextlib.contextmanager
-def fixed_converter():
-    """ttiom.convert.plan.converter() returns CONVERTER inside the block (every plan and Coded Pack header takes its
-    string from there), the live one again after it."""
-    from ttiom.convert import plan
-
-    live = plan.converter
-    plan.converter = lambda: CONVERTER
-    try:
-        yield
-    finally:
-        plan.converter = live
 
 
 def restore_blocks(path: Path | str, want: bytes, block: int = 4096) -> None:
@@ -78,11 +59,6 @@ def copy_sparse(src: Path | str, dst: Path | str, skip: tuple[int, int] = (0, 0)
             at = end
         g.truncate(size)
     return Path(dst)
-
-
-def hollow_copy(src: Path | str, dst: Path | str, arch: str) -> Path:
-    """dst, a sparse copy of the fixed-D GGUF src (copy_sparse) without its filler's value, left as a hole."""
-    return copy_sparse(src, dst, skip=filler_range(src, arch))
 
 
 PREFIX = "model.language_model."
@@ -310,6 +286,7 @@ def pinned(checkpoint_dir: Path | str):
 
 MINI_PROFILE_TOKENS = 1000
 MINI_PROFILE_SOURCE = "ttiom.convert.testing"
+MINI_PROFILE_MODEL = "Qwen4-35B-A3B"
 
 
 def write_mini_profile(path: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed: int = 0) -> Path:
@@ -317,7 +294,6 @@ def write_mini_profile(path: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed:
     uniformly over the experts (k = the mini num_experts_per_tok). Returns `path`."""
     import numpy as np
 
-    from ttiom.convert.rules import MODEL_NAME
     from ttiom.ref import usage_profile
 
     k = text_config(shape, 1)["num_experts_per_tok"]
@@ -327,7 +303,7 @@ def write_mini_profile(path: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed:
     )
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     usage_profile.write(
-        path, usage_profile.UsageProfile(counts, k, MINI_PROFILE_TOKENS, MINI_PROFILE_SOURCE, MODEL_NAME)
+        path, usage_profile.UsageProfile(counts, k, MINI_PROFILE_TOKENS, MINI_PROFILE_SOURCE, MINI_PROFILE_MODEL)
     )
     return Path(path)
 

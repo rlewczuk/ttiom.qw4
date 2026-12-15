@@ -1,255 +1,356 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Device Pack writer: the fixed-D header, each tensor's payload converted from the checkpoint in bounded memory
-and written at its planned offset, and the checksum patch. docs/formats.md § Device Pack defines the bytes; PLAN's
-entries say what goes where. BUILD calls these functions from its workers and owns their order."""
+"""Encoders for portable qwen4exp GGUF v3 tensors: dense BF16/F32 with qwen4exp weight transforms,
+stacked routed experts (MXFP4 M2/RTN, Q8_0, BF16), and streaming PLE table (Q8_0, BF16)."""
 
-import logging
 import os
-from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 
 import numpy as np
+import torch
+from gguf import GGMLQuantizationType
 
-from ttiom.convert import gguf as ttgguf
-from ttiom.convert import tiles
-from ttiom.convert.plan import PACK_ARCH, PACK_D, ROW_MAJOR, Entry, Format, Orientation, Plan
-from ttiom.convert.sources import Checkpoint
+from ttiom.convert import gguf as tg
+from ttiom.convert import quant, rtn
+from ttiom.convert.rules import Qwen4Config, TensorSpec
+from ttiom.convert.sources import ITEMSIZE, Checkpoint, SourceError
+from ttiom.convert.stats import ExpertStats
 
-CHUNK_BUDGET = 64 << 20
-CHECKSUM_KEY = f"{PACK_ARCH}.tensor.checksum"
-TILE = tiles.TILE
-
-log = logging.getLogger(__name__)
-
-
-def sync(path: Path | str) -> None:
-    fd = os.open(path, os.O_WRONLY)
-    try:
-        os.fdatasync(fd)
-    finally:
-        os.close(fd)
+QT = GGMLQuantizationType
+_CHUNK_BYTES = 16 << 20  # 16 MiB streaming chunks
+_PLE_CHUNK_ROWS = 65536
 
 
-def write_header(path: Path | str, plan: Plan) -> None:
-    """Creates `path` afresh: the header with zeroed checksums, then sparse zeros up to the planned end."""
-    Path(path).unlink(missing_ok=True)
-    tensors = [(e.name, e.ggml_type, e.ne, e.bytes) for e in plan.pack]
-    offsets = ttgguf.write_header(path, PACK_ARCH, PACK_D, plan.pack_kvs, tensors)
-    for e, offset in zip(plan.pack, offsets, strict=True):
-        if offset != e.offset:
-            raise ValueError(f"{e.name}: the header puts it at {offset}, the plan at {e.offset}")
-    last = plan.pack[-1]
-    end = last.offset + -(-last.bytes // ttgguf.ALIGNMENT) * ttgguf.ALIGNMENT
-    if end != plan.pack_bytes:
-        raise ValueError(f"{path}: the last tensor ends at {end}, the plan at {plan.pack_bytes}")
-    os.truncate(path, end)
-    sync(path)
+def _pwrite_all(fd: int, data: bytes | memoryview, offset: int) -> None:
+    view = memoryview(data).cast("B")
+    written = 0
+    while written < len(view):
+        n = os.pwrite(fd, view[written:], offset + written)
+        if n <= 0:
+            raise OSError(f"pwrite wrote {n} bytes at offset {offset + written}")
+        written += n
 
 
-def patch_checksums(path: Path | str, plan: Plan, digests: Mapping[str, bytes]) -> None:
-    """Writes each tensor's 16-B canonical digest into the checksum array, in plan order."""
-    names = [e.name for e in plan.pack]
-    missing = [n for n in names if n not in digests]
-    extra = sorted(set(digests) - set(names))
-    if missing:
-        raise ValueError(f"{missing[0]}: no digest ({len(missing)} tensors without one)")
-    if extra:
-        raise ValueError(f"{extra[0]}: a digest for no tensor of the plan ({len(extra)} in all)")
-    ttgguf.patch_array(path, CHECKSUM_KEY, [v for n in names for v in ttgguf.lohi(digests[n])])
-    sync(path)
+def _pread_all(fd: int, offset: int, n: int, what: str) -> np.ndarray:
+    buf = np.empty(n, dtype=np.uint8)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        k = os.preadv(fd, [view[got:]], offset + got)
+        if k == 0:
+            raise SourceError(f"{what}: {n - got} bytes missing at {offset + got}")
+        got += k
+    return buf
 
 
-# Payloads. A chunk is G whole tile rows of one stored matrix (docs/formats.md § Layout), or whole rows for
-# row-major; its values come from the source rows (nk) or source columns (kn) behind them.
-
-_FORMATS = {
-    "BF16": (Format.bf16, Format.bfp8_b),
-    "F32": (Format.fp32,),
-}
-_SOURCE_BITS = {"BF16": Format.bf16, "F32": Format.fp32}  # the decoded values' bits
-_BITS = {Format.bf16: np.dtype("<u2"), Format.fp32: np.dtype("<u4")}
-_EXPONENT = {Format.bf16: 0x7F80, Format.fp32: 0x7F800000}
-_NEG_ZERO = {Format.bf16: 0x8000, Format.fp32: 0x80000000}
+def _fadvise_dontneed(fd: int, offset: int, length: int) -> None:
+    if hasattr(os, "posix_fadvise") and length > 0:
+        try:
+            os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
 
 
-class _Source:
-    """An entry's weight as B source matrices of N × K values, and the decoder of its raw bytes."""
-
-    def __init__(self, entry: Entry, checkpoint: Checkpoint):
-        self.entry, self.checkpoint, self.name = entry, checkpoint, entry.name
-        weight = entry.sources[0]
-        info = checkpoint.tensors[weight]
-        self.weight, self.dtype = weight, info.dtype
-        if self.dtype not in _FORMATS:
-            raise ValueError(f"{self.name}: source {weight} is {self.dtype}, which the Pack does not convert")
-        if entry.format not in _FORMATS[self.dtype]:
-            raise ValueError(f"{self.name}: {self.dtype} source, but format {entry.format.name}")
-        if entry.tile == ROW_MAJOR and (entry.orientation != Orientation.nk or entry.format not in _BITS):
-            raise ValueError(f"{self.name}: row-major is for nk bf16 and fp32 only")
-        shape = info.shape if len(info.shape) != 1 else (1, *info.shape)
-        if len(shape) != 2:
-            raise ValueError(f"{self.name}: source shape {list(info.shape)} is neither 1-D nor 2-D")
-        rows, k = shape
-        self.one_d = len(info.shape) == 1
-        b, r, c = entry.shape
-        self.kn = entry.orientation == Orientation.kn
-        want = (b * c, r) if self.kn else (b * r, c)
-        if (rows, k) != want:
-            raise ValueError(
-                f"{self.name}: source {weight} {list(info.shape)} does not give the stored shape "
-                f"{list(entry.shape)} in {entry.orientation.name}"
-            )
-        self.n, self.k = rows // b, k
-        self.row_bytes = info.nbytes // rows
-
-    def read(self, rows: range) -> np.ndarray:
-        """Raw bytes of global source rows `rows`, uint8 [rows, row bytes]."""
-        if self.one_d:
-            return self.checkpoint.read(self.weight).reshape(1, -1)
-        return self.checkpoint.read(self.weight, rows=rows)
-
-    def decode(self, raw: np.ndarray, row0: int, col0: int) -> np.ndarray:
-        """raw: the bytes of global source rows [row0, ...) and value columns [col0, ...) → output values (bits of the
-        source's bf16 or fp32)."""
-        fmt = _SOURCE_BITS[self.dtype]
-        bits = np.ascontiguousarray(raw).view(_BITS[fmt])
-        self._check(bits & _EXPONENT[fmt] == _EXPONENT[fmt], row0, col0, "a non-finite value")
-        bits[bits == _NEG_ZERO[fmt]] = 0
-        return bits
-
-    def _check(self, bad: np.ndarray, row0: int, col0: int, what: str) -> None:
-        if not bad.any():
-            return
-        i, j = (int(x) for x in np.argwhere(bad)[0])
-        g, k = row0 + i, col0 + j
-        b, n = divmod(g, self.n)
-        r, c = (k, n) if self.kn else (n, k)
-        raise ValueError(f"{self.name}: {what} at stored (b, r, c) = ({b}, {r}, {c})")
+def canonicalize_bf16(raw: bytes | np.ndarray, name: str = "") -> bytes:
+    """Validate finite BF16 values and canonicalize -0 (0x8000) to +0 (0x0000)."""
+    u16 = np.frombuffer(raw, dtype="<u2").copy()
+    if ((u16 & 0x7F80) == 0x7F80).any():
+        raise ValueError(f"{name}: contains non-finite BF16 values (NaN/Inf)")
+    u16[u16 == 0x8000] = 0
+    return u16.tobytes()
 
 
-def _encode(entry: Entry, values: np.ndarray) -> np.ndarray:
-    """values: bf16 or fp32 bits (bf16 for bfp8_b), or fp32 values for bfp8_b."""
-    if entry.tile == ROW_MAJOR:
-        return values.astype(_BITS[entry.format], copy=False).reshape(-1).view(np.uint8)
-    t = tiles.to_tiles(values)
-    if entry.format == Format.bfp8_b:
-        return tiles.to_bfp8(t, entry.name).reshape(-1)
-    return tiles.to_faces(t).astype(_BITS[entry.format], copy=False).reshape(-1).view(np.uint8)
+def canonicalize_f32(raw: bytes | np.ndarray, name: str = "") -> bytes:
+    """Validate finite F32 values and canonicalize -0.0 (0x80000000) to +0.0."""
+    u32 = np.frombuffer(raw, dtype="<u4").copy()
+    if ((u32 & 0x7F800000) == 0x7F800000).any():
+        raise ValueError(f"{name}: contains non-finite F32 values (NaN/Inf)")
+    u32[u32 == 0x80000000] = 0
+    return u32.tobytes()
 
 
-def _stored_values(entry: Entry, values: np.ndarray) -> np.ndarray:
-    """A rules transform's fp32 values, HF layout [B·N, K] (or [n]) → the stored [B, R, C] matrices, as bits for bf16
-    and fp32 (bf16 must hold them exactly) or fp32 for bfp8_b."""
-    b, r, c = entry.shape
-    kn = entry.orientation == Orientation.kn
-    want = (b * c, r) if kn else (b * r, c)
-    v = np.asarray(values, np.float32)
-    v = v.reshape(1, -1) if v.ndim == 1 else v
-    if v.shape != want:
-        raise ValueError(f"{entry.name}: the rules' values {list(values.shape)}, the stored shape needs {list(want)}")
-    m = v.reshape(b, -1, v.shape[1])
-    m = np.ascontiguousarray(m.transpose(0, 2, 1) if kn else m)
-    bits = m.view(np.uint32)
-    if ((bits & 0x7F800000) == 0x7F800000).any():
-        i = np.argwhere((bits & 0x7F800000) == 0x7F800000)[0]
-        raise ValueError(f"{entry.name}: a non-finite value at stored (b, r, c) = {tuple(int(x) for x in i)}")
-    if entry.format == Format.bfp8_b:
-        return m
-    if entry.format == Format.fp32:
-        return np.where(bits == 0x80000000, 0, bits).astype(np.uint32)
-    if (bits & 0xFFFF).any():
-        i = np.argwhere(bits & 0xFFFF)[0]
-        raise ValueError(f"{entry.name}: a value not exact in bf16 at stored (b, r, c) = {tuple(int(x) for x in i)}")
-    out = (bits >> 16).astype(np.uint16)
-    out[out == 0x8000] = 0
-    return out
+def _bf16_raw_to_f32(raw: np.ndarray, name: str) -> np.ndarray:
+    u16 = np.frombuffer(raw, dtype="<u2")
+    if ((u16 & 0x7F80) == 0x7F80).any():
+        raise ValueError(f"{name}: contains non-finite BF16 values (NaN/Inf)")
+    return (u16.astype("<u4") << 16).view("<f4")
 
 
-def _chunks(entry: Entry, budget: int) -> Iterator[tuple[int, int, int]]:
-    """(b, first stored row, stop row) per chunk: G whole tile rows, or for row-major the rows whose fp32 fits."""
-    b_, r, _ = entry.shape
-    cp = entry.padded_shape[2]
-    if entry.tile == ROW_MAJOR:
-        step = max(1, budget // (cp * 4))
+def _read_f32(checkpoint: Checkpoint, name: str) -> np.ndarray:
+    info = checkpoint.tensors[name]
+    raw = checkpoint.read(name)
+    if info.dtype == "BF16":
+        arr = _bf16_raw_to_f32(raw, name)
+    elif info.dtype == "F32":
+        arr = np.frombuffer(raw, dtype="<f4").copy()
+        if not np.isfinite(arr).all():
+            raise ValueError(f"{name}: contains non-finite F32 values (NaN/Inf)")
     else:
-        step = max(1, budget // (TILE * cp * 4)) * TILE
-    for b in range(b_):
-        for a in range(0, r, step):
-            yield b, a, min(a + step, r)
+        raise ValueError(f"{name}: unsupported source dtype {info.dtype} for F32 conversion")
+    return arr.reshape(info.shape)
 
 
-def _columns(src: _Source, b: int, start: int, stop: int, budget: int) -> np.ndarray:
-    """Source columns [start, stop) of matrix b as [N, stop - start] values, read in bands of whole 32-row
-    multiples of at most `budget` raw bytes; only the column slice of each band is decoded."""
-    band = min(src.n, max(TILE, budget // src.row_bytes // TILE * TILE))
-    lo, hi = start * src.row_bytes // src.k, stop * src.row_bytes // src.k
-    slab = None
-    for s in range(0, src.n, band):
-        row0 = b * src.n + s
-        rows = range(row0, b * src.n + min(s + band, src.n))
-        part = src.decode(src.read(rows)[:, lo:hi], row0, start)
-        if slab is None:
-            slab = np.empty((src.n, stop - start), part.dtype)
-        slab[s : s + len(rows)] = part
-        del part
-    return slab
+def _read_bf16_u16(checkpoint: Checkpoint, name: str) -> np.ndarray:
+    info = checkpoint.tensors[name]
+    if info.dtype != "BF16":
+        raise ValueError(f"{name}: expected BF16 source, got {info.dtype}")
+    raw = checkpoint.read(name)
+    u16 = np.frombuffer(raw, dtype="<u2").copy()
+    if ((u16 & 0x7F80) == 0x7F80).any():
+        raise ValueError(f"{name}: contains non-finite BF16 values (NaN/Inf)")
+    return u16.reshape(info.shape)
 
 
-def payload(
-    entry: Entry, checkpoint: Checkpoint, budget: int = CHUNK_BUDGET, stored: np.ndarray | None = None
-) -> Iterator[np.ndarray]:
-    """The entry's payload as 1-D uint8 chunks, each whole tile rows of one matrix (or whole rows for row-major).
-    `stored`: the rules' transformed values of the entry (ModelRules.stored), encoded whole instead of the source."""
-    if stored is not None:
-        if entry.tile == ROW_MAJOR:
-            raise ValueError(f"{entry.name}: transformed values are for tiled tensors only")
-        yield _encode(entry, _stored_values(entry, stored))
-        return
-    src = _Source(entry, checkpoint)
-    chunks = list(_chunks(entry, budget))
-    for i, (b, start, stop) in enumerate(chunks, start=1):
-        if src.kn:
-            log.debug("%s: kn pass %d/%d", entry.name, i, len(chunks))
-            values = _columns(src, b, start, stop, budget).T
-        else:
-            row0 = b * src.n + start
-            values = src.decode(src.read(range(row0, b * src.n + stop)), row0, 0)
-        yield _encode(entry, values)
-        del values
+def _reorder_v_heads(arr: np.ndarray, dim: int, num_k_heads: int, num_v_per_k: int, head_dim: int) -> np.ndarray:
+    """Reorder GDN V heads from HF grouped order to llama.cpp tiled broadcast order."""
+    if num_v_per_k <= 1:
+        return arr
+    shape = list(arr.shape)
+    if dim < 0:
+        dim += len(shape)
+    new_shape = shape[:dim] + [num_k_heads, num_v_per_k, head_dim] + shape[dim + 1 :]
+    perm = list(range(len(new_shape)))
+    perm[dim], perm[dim + 1] = perm[dim + 1], perm[dim]
+    return np.ascontiguousarray(arr.reshape(new_shape).transpose(perm)).reshape(shape)
 
 
-def write_tensor(
-    path: Path | str,
-    entry: Entry,
-    checkpoint: Checkpoint,
-    budget: int = CHUNK_BUDGET,
-    stored: np.ndarray | None = None,
+def pack_mxfp4_blocks(
+    codes: np.ndarray | torch.Tensor,
+    scales: np.ndarray | torch.Tensor,
+    name: str = "",
 ) -> bytes:
-    """Writes the entry's payload (payload's `stored` as there) at its offset of the existing file and returns its 16-B
-    canonical digest."""
-    return write_chunks(path, entry, payload(entry, checkpoint, budget, stored))
+    """Pack [N, K/2] E2M1 codes ((2j, 2j+1) per byte) + [N, K/32] E8M0 scales into ggml block_mxfp4.
+
+    block_mxfp4 is 17 bytes per 32 elements along K: byte 0 = E8M0 scale in [S_MIN, S_MAX] ([3, 252]),
+    byte 1 + j = elem[j] | (elem[16 + j] << 4) for j = 0..15, with -0 nibble (0x8) canonicalized to 0x0.
+    """
+    w = (codes.detach().cpu().numpy() if isinstance(codes, torch.Tensor) else np.asarray(codes)).view(np.uint8)
+    s = (scales.detach().cpu().numpy() if isinstance(scales, torch.Tensor) else np.asarray(scales)).view(np.uint8)
+    if s.size and (int(s.min()) < rtn.S_MIN or int(s.max()) > rtn.S_MAX):
+        raise ValueError(
+            f"{name}: E8M0 scale bytes outside [{rtn.S_MIN}, {rtn.S_MAX}] (min={int(s.min())}, max={int(s.max())})"
+        )
+    if w.ndim != 2 or w.shape[1] % 16 != 0:
+        raise ValueError(f"{name}: expected 2-D codes [N, K/2] with K%32==0, got {w.shape}")
+    n, half_k = w.shape
+    nb = half_k // 16
+    if s.shape != (n, nb):
+        raise ValueError(f"{name}: incompatible MXFP4 shapes codes={w.shape}, scales={s.shape}")
+
+    w_blocks = w.reshape(n, nb, 16)
+    elems = np.empty((n, nb, 32), dtype=np.uint8)
+    elems[..., 0::2] = w_blocks & 0x0F
+    elems[..., 1::2] = (w_blocks >> 4) & 0x0F
+    elems[elems == 0x8] = 0
+
+    out = np.empty((n, nb, 17), dtype=np.uint8)
+    out[..., 0] = s
+    out[..., 1:] = elems[..., :16] | (elems[..., 16:] << 4)
+    return out.tobytes()
 
 
-def write_chunks(path: Path | str, entry: Entry, chunks: Iterable[np.ndarray]) -> bytes:
-    """Writes the chunks, in order, from the entry's offset of the existing file, checks they fill exactly its bytes,
-    syncs and returns their 16-B canonical digest (the Device Pack's and the Coded Pack's writer).
+def write_dense_tensor(checkpoint: Checkpoint, cfg: Qwen4Config, spec: TensorSpec, fd: int, offset: int) -> bytes:
+    """Convert and write one dense tensor into `fd` at `offset`, returning its pieced XXH3-128 digest."""
+    tr = spec.transform
+    nk = cfg.linear_num_key_heads
+    nv = cfg.linear_num_value_heads
+    r = nv // nk if nk > 0 else 1
+    hk = cfg.linear_key_head_dim
+    hv = cfg.linear_value_head_dim
 
-    Its own fd, never truncating: tensors of one file can be written concurrently, and a rewrite is idempotent."""
-    hasher = ttgguf.Hasher()
-    done = 0
-    fd = os.open(path, os.O_WRONLY)
+    # Streaming path for large 2-D verbatim tensors (e.g. token_embd.weight, output.weight).
+    if tr == "verbatim" and len(spec.ne) == 2 and spec.ggml_type == QT.BF16:
+        w_name = spec.sources[0]
+        w_info = checkpoint.tensors[w_name]
+        if w_info.dtype != "BF16":
+            raise ValueError(f"{spec.name}: expected BF16 source, got {w_info.dtype}")
+        n_rows, n_cols = w_info.shape
+        rows_per_chunk = max(1, _CHUNK_BYTES // max(1, n_cols * 2))
+        hasher = tg.Hasher()
+        pos = offset
+        for start in range(0, n_rows, rows_per_chunk):
+            stop = min(start + rows_per_chunk, n_rows)
+            raw = checkpoint.read(w_name, rows=range(start, stop))
+            buf = canonicalize_bf16(raw, name=spec.name)
+            _pwrite_all(fd, buf, pos)
+            hasher.update(buf)
+            pos += len(buf)
+        if pos - offset != spec.nbytes:
+            raise ValueError(f"{spec.name}: wrote {pos - offset} bytes, expected {spec.nbytes}")
+        return hasher.digest()
+
+    if tr == "verbatim":
+        if spec.ggml_type == QT.F32:
+            buf = canonicalize_f32(_read_f32(checkpoint, spec.sources[0]), name=spec.name)
+        elif spec.ggml_type == QT.BF16:
+            buf = canonicalize_bf16(_read_bf16_u16(checkpoint, spec.sources[0]), name=spec.name)
+        else:
+            raise ValueError(f"{spec.name}: unsupported verbatim type {spec.ggml_type.name}")
+    elif tr == "norm_plus_one":
+        arr = _read_f32(checkpoint, spec.sources[0]) + np.float32(1.0)
+        buf = canonicalize_f32(arr, name=spec.name)
+    elif tr == "squeeze":
+        arr = np.squeeze(_read_f32(checkpoint, spec.sources[0]))
+        buf = canonicalize_f32(np.ascontiguousarray(arr), name=spec.name)
+    elif tr == "concat_dim0":
+        a = _read_bf16_u16(checkpoint, spec.sources[0])
+        b = _read_bf16_u16(checkpoint, spec.sources[1])
+        buf = canonicalize_bf16(np.ascontiguousarray(np.concatenate([a, b], axis=0)), name=spec.name)
+    elif tr == "gdn_qkv_gate":
+        qkv = _read_bf16_u16(checkpoint, spec.sources[0])
+        z = _read_bf16_u16(checkpoint, spec.sources[1])
+        qk_dim = 2 * nk * hk
+        v = _reorder_v_heads(qkv[qk_dim:], 0, nk, r, hv)
+        qkv_r = np.concatenate([qkv[:qk_dim], v], axis=0)
+        z_r = _reorder_v_heads(z, 0, nk, r, hv)
+        buf = canonicalize_bf16(np.ascontiguousarray(np.concatenate([qkv_r, z_r], axis=0)), name=spec.name)
+    elif tr == "gdn_conv1d":
+        arr = np.squeeze(_read_f32(checkpoint, spec.sources[0]))
+        qk_dim = 2 * nk * hk
+        v = _reorder_v_heads(arr[qk_dim:], 0, nk, r, hv)
+        out = np.ascontiguousarray(np.concatenate([arr[:qk_dim], v], axis=0))
+        buf = canonicalize_f32(out, name=spec.name)
+    elif tr == "gdn_vec":
+        arr = _read_f32(checkpoint, spec.sources[0])
+        out = _reorder_v_heads(arr[:, None], 0, nk, r, 1)[:, 0]
+        buf = canonicalize_f32(np.ascontiguousarray(out), name=spec.name)
+    elif tr == "gdn_ssm_a":
+        arr = _read_f32(checkpoint, spec.sources[0])
+        reordered = _reorder_v_heads(arr[:, None], 0, nk, r, 1)[:, 0]
+        out = -np.exp(reordered.astype(np.float32))
+        buf = canonicalize_f32(np.ascontiguousarray(out), name=spec.name)
+    elif tr == "gdn_beta_alpha":
+        b = _reorder_v_heads(_read_bf16_u16(checkpoint, spec.sources[0]), 0, nk, r, 1)
+        a = _reorder_v_heads(_read_bf16_u16(checkpoint, spec.sources[1]), 0, nk, r, 1)
+        buf = canonicalize_bf16(np.ascontiguousarray(np.concatenate([b, a], axis=0)), name=spec.name)
+    elif tr == "gdn_out":
+        arr = _read_bf16_u16(checkpoint, spec.sources[0])
+        out = _reorder_v_heads(arr, 1, nk, r, hv)
+        buf = canonicalize_bf16(np.ascontiguousarray(out), name=spec.name)
+    elif tr == "indexer_q":
+        qk = _read_bf16_u16(checkpoint, spec.sources[0])
+        n_q = cfg.indexer_n_heads * cfg.indexer_head_dim
+        buf = canonicalize_bf16(np.ascontiguousarray(qk[:n_q]), name=spec.name)
+    elif tr == "indexer_k":
+        qk = _read_bf16_u16(checkpoint, spec.sources[0])
+        n_q = cfg.indexer_n_heads * cfg.indexer_head_dim
+        buf = canonicalize_bf16(np.ascontiguousarray(qk[n_q:]), name=spec.name)
+    else:
+        raise ValueError(f"{spec.name}: unknown transform {tr!r}")
+
+    if len(buf) != spec.nbytes:
+        raise ValueError(f"{spec.name}: encoded {len(buf)} bytes, expected {spec.nbytes}")
+    _pwrite_all(fd, buf, offset)
+    return tg.cs(buf)
+
+
+def write_routed_exps(
+    checkpoint: Checkpoint,
+    spec: TensorSpec,
+    fd: int,
+    offset: int,
+    expert_stats: ExpertStats | None = None,
+) -> bytes:
+    """Stack experts E = 0..n_experts-1 into `fd` at `offset` in MXFP4 (M2/RTN), Q8_0, or BF16."""
+    assert spec.layer is not None and spec.matrix is not None
+    src = spec.sources[0]
+    k, n, n_experts = spec.ne
+    slice_bytes = spec.nbytes // n_experts
+    row_range = range(0, n) if spec.matrix == "gate" else range(n, 2 * n) if spec.matrix == "up" else None
+    which = "down" if spec.matrix == "down" else "gate_up"
+
+    hasher = tg.Hasher()
+    for e in range(n_experts):
+        raw = checkpoint.read(src, rows=row_range, at=(e,))
+        u16 = np.frombuffer(raw, dtype="<u2")
+        if ((u16 & 0x7F80) == 0x7F80).any():
+            raise ValueError(f"{spec.name}[{e}]: contains non-finite BF16 values (NaN/Inf)")
+        if spec.ggml_type == QT.BF16:
+            buf = canonicalize_bf16(raw, name=f"{spec.name}[{e}]")
+        else:
+            w = torch.from_numpy(u16.copy()).view(torch.bfloat16).reshape(n, k)
+            if spec.ggml_type == QT.MXFP4:
+                if expert_stats is not None:
+                    h_mat = expert_stats.hessian(spec.layer, e, which)
+                    codes, scales = quant.m2(w, h_mat)
+                else:
+                    codes, scales = rtn.mxfp4(w)
+                buf = pack_mxfp4_blocks(codes, scales, name=f"{spec.name}[{e}]")
+            elif spec.ggml_type == QT.Q8_0:
+                buf = rtn.q8_0(w).numpy().tobytes()
+            else:
+                raise ValueError(f"{spec.name}: unsupported routed expert type {spec.ggml_type.name}")
+        if len(buf) != slice_bytes:
+            raise ValueError(f"{spec.name}[{e}]: encoded {len(buf)} bytes, expected {slice_bytes}")
+        _pwrite_all(fd, buf, offset + e * slice_bytes)
+        hasher.update(buf)
+    return hasher.digest()
+
+
+def write_ple_embed(checkpoint: Checkpoint, spec: TensorSpec, fd: int, offset: int) -> bytes:
+    """Stream PLE shards into `fd` at `offset` in Q8_0 or BF16 with POSIX_FADV_DONTNEED on src and dst."""
+    head_dim, total_rows = spec.ne
+    out_row_bytes = spec.nbytes // total_rows
+    hasher = tg.Hasher()
+    pos = offset
+
+    for shard_name in spec.sources:
+        info = checkpoint.tensors[shard_name]
+        if info.dtype != "BF16":
+            raise ValueError(f"{shard_name}: expected BF16 PLE shard, got {info.dtype}")
+        shard_rows = info.shape[0]
+        src_row_bytes = head_dim * ITEMSIZE[info.dtype]
+        src_fd = os.open(checkpoint.dir / info.file, os.O_RDONLY)
+        try:
+            for start in range(0, shard_rows, _PLE_CHUNK_ROWS):
+                stop = min(start + _PLE_CHUNK_ROWS, shard_rows)
+                n_rows = stop - start
+                src_off = info.offset + start * src_row_bytes
+                src_len = n_rows * src_row_bytes
+                raw = _pread_all(src_fd, src_off, src_len, f"{shard_name}[{start}:{stop}]")
+                _fadvise_dontneed(src_fd, src_off, src_len)
+
+                u16 = np.frombuffer(raw, dtype="<u2")
+                if ((u16 & 0x7F80) == 0x7F80).any():
+                    raise ValueError(f"{spec.name}: non-finite BF16 in {shard_name}[{start}:{stop}]")
+                if spec.ggml_type == QT.Q8_0:
+                    w = torch.from_numpy(u16.copy()).view(torch.bfloat16).reshape(n_rows, head_dim)
+                    buf = rtn.q8_0(w).numpy().tobytes()
+                elif spec.ggml_type == QT.BF16:
+                    buf = canonicalize_bf16(raw, name=spec.name)
+                else:
+                    raise ValueError(f"{spec.name}: unsupported PLE type {spec.ggml_type.name}")
+                if len(buf) != n_rows * out_row_bytes:
+                    raise ValueError(f"{spec.name}: chunk size {len(buf)} != {n_rows * out_row_bytes}")
+                _pwrite_all(fd, buf, pos)
+                _fadvise_dontneed(fd, pos, len(buf))
+                hasher.update(buf)
+                pos += len(buf)
+        finally:
+            os.close(src_fd)
+
+    if pos - offset != spec.nbytes:
+        raise ValueError(f"{spec.name}: wrote {pos - offset} bytes, expected {spec.nbytes}")
+    return hasher.digest()
+
+
+def write_tensor_to_file(
+    checkpoint: Checkpoint,
+    cfg: Qwen4Config,
+    shard_path: Path,
+    spec: TensorSpec,
+    offset: int,
+    *,
+    expert_stats: ExpertStats | None = None,
+) -> bytes:
+    """Worker entry point: open `shard_path` and write one tensor at `offset`."""
+    fd = os.open(shard_path, os.O_RDWR)
     try:
-        for chunk in chunks:
-            view = memoryview(chunk).cast("B")
-            if done + len(view) > entry.bytes:
-                raise ValueError(f"{entry.name}: the payload runs past its {entry.bytes} B")
-            hasher.update(view)
-            while len(view):
-                n = os.pwrite(fd, view, entry.offset + done)
-                view, done = view[n:], done + n
-        if done != entry.bytes:
-            raise ValueError(f"{entry.name}: the payload has {done} B, the plan {entry.bytes} B")
-        os.fdatasync(fd)
+        if spec.kind == "dense":
+            return write_dense_tensor(checkpoint, cfg, spec, fd, offset)
+        if spec.kind == "routed_exps":
+            return write_routed_exps(checkpoint, spec, fd, offset, expert_stats=expert_stats)
+        if spec.kind == "ple_embed":
+            return write_ple_embed(checkpoint, spec, fd, offset)
+        raise ValueError(f"{spec.name}: unexpected tensor kind {spec.kind!r}")
     finally:
         os.close(fd)
-    return hasher.digest()

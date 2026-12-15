@@ -12,15 +12,15 @@ from typing import TYPE_CHECKING
 import gguf
 import numpy as np
 import torch
-
 from ttiom.convert import gguf as ttgguf
 from ttiom.convert import rtn
 from ttiom.convert.gguf import PIECE, Hasher, combine_pieces, cs, lohi
-from ttiom.convert.plan import BLOCK_BYTES, ENGRAM_ARCH, ENGRAM_D, Entry, Plan, RowLayout
 from ttiom.convert.sources import Checkpoint
 
+from fixtures._legacy.plan import BLOCK_BYTES, ENGRAM_ARCH, ENGRAM_D, Entry, Plan, RowLayout
+
 if TYPE_CHECKING:
-    from ttiom.convert.rules import ModelRules, Sources
+    from fixtures._legacy.rules import ModelRules, Sources
 
 CHUNK_BLOCKS = 4096  # 16 MiB of output per inner chunk
 

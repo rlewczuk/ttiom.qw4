@@ -10,7 +10,7 @@ import pytest
 import torch
 from gguf import GGMLQuantizationType, quants
 
-from ttiom.convert import coded, quant, rtn
+from ttiom.convert import pack, quant, rtn
 
 from . import rtn_fixtures
 
@@ -116,11 +116,11 @@ def test_mxfp4s_beats_mxfp4_on_gaussian_matrices_and_pages_accept_both(one_threa
         if i % 5 == 0:
             for search in (False, True):
                 codes, scales = rtn.mxfp4(x, search=search)
-                assert coded.pages(codes.numpy(), scales.numpy()).shape == (64 * 2048 // 2048, coded.PAGE)
+                assert len(pack.pack_mxfp4_blocks(codes, scales)) == 64 * (2048 // 32) * 17
 
 
-def test_scale_range_matches_coded():
-    assert (rtn.S_MIN, rtn.S_MAX) == (coded.S_MIN, coded.S_MAX)
+def test_scale_range_matches_spec():
+    assert (rtn.S_MIN, rtn.S_MAX) == (3, 252)
 
 
 # Q8_0

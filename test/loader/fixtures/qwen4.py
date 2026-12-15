@@ -26,7 +26,9 @@ import numpy as np
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file
-from ttiom.convert import build, coded_bfp8, plan, rtn, testing, tiles
+from ttiom.convert import rtn, testing
+
+from fixtures._legacy import build, coded_bfp8, plan, tiles
 
 BFP8_TENSOR = "layers.0.mlp.shared_expert.gate_proj.weight"  # kn [64, 64] at the mini shape: 4 tiles of 1,088 B
 CODED_BFP8_TENSOR = "layers.3.ffn.experts.2.w3.weight"  # gate_up_proj[2, I:2I] of layer 3
