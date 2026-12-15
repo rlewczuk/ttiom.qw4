@@ -537,7 +537,8 @@ TEST_SUITE("host") {
         const mt::TensorSpec spec(
             ttnn::Shape({1, 8, 32, 1}),
             mt::TensorLayout(ttnn::DataType::FLOAT32, mt::PageConfig(ttnn::Layout::TILE), mt::MemoryConfig{}));
-        const auto bytes = mt::host_buffer::get_as<float>(ttnn::Tensor::from_vector(want, spec));
+        const ttnn::Tensor host = ttnn::Tensor::from_vector(want, spec);
+        const auto bytes = mt::host_buffer::get_as<float>(host);
         REQUIRE(bytes.size() == stage.weight_tiles().size());
         CHECK(std::equal(bytes.begin(), bytes.end(), stage.weight_tiles().begin()));
     }
