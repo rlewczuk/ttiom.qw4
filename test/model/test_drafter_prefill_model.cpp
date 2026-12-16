@@ -196,11 +196,7 @@ std::filesystem::path q8_model_path() {
 }
 
 void run_teacher_set(
-    std::string_view set_name,
-    std::string hnorm,
-    int chunk_tokens,
-    bool check_drafts,
-    const std::filesystem::path& model_path = {}) {
+    std::string_view set_name, int chunk_tokens, bool check_drafts, const std::filesystem::path& model_path = {}) {
     if (!tq::golden_listed(tq::refdata_qwen4_dir(), set_name)) {
         std::cerr << "skipped: golden set " << set_name << " not present\n";
         std::exit(77);
@@ -216,7 +212,6 @@ void run_teacher_set(
         .sessions = 1,
         .context_length = std::max<std::int64_t>(4096, ((n + 2047) / 2048) * 2048),
         .chunk_tokens = chunk_tokens,
-        .drafter_hnorm = std::move(hnorm),
         .model_path = model_path,
         .drafter = &drafter_gguf,
         .drafter_fill = true,
@@ -435,10 +430,9 @@ void run_teacher_set(
 
 }  // namespace
 
-TEST_CASE("drafter prefill model: Fill = Teacher + pending + Drafts (mtp-s1, mtp-s1-ps, mtp-l1)") {
-    run_teacher_set("mtp-s1", "flat", 64, /*check_drafts=*/true);
-    run_teacher_set("mtp-s1-ps", "per_stream", 64, /*check_drafts=*/false);
-    run_teacher_set("mtp-l1", "flat", 2048, /*check_drafts=*/true, q8_model_path());
+TEST_CASE("drafter prefill model: Fill = Teacher + pending + Drafts (mtp-s1, mtp-l1)") {
+    run_teacher_set("mtp-s1", 64, /*check_drafts=*/true);
+    run_teacher_set("mtp-l1", 2048, /*check_drafts=*/true, q8_model_path());
 }
 
 TEST_CASE("drafter prefill model: Fill = catch-up on TEXTS long prompt (8990 tokens, 2 odd boundaries)") {

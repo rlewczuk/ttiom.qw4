@@ -73,7 +73,6 @@ DeviceParams device_params(const Config& c) {
     p.dense.chunk_tokens = static_cast<int>(c.get_int("prefill.chunk_tokens"));
     p.dense.fp32 = c.get_string("qwen4.fp32");
     p.dense.kv_format = c.get_string("qwen4.kv_format");
-    p.dense.drafter_hnorm = c.get_string("qwen4.drafter.hnorm");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
@@ -254,8 +253,7 @@ void check_drafter_keys(const GgufSet& model, const GgufSet& drafter) {
     }
 }
 
-std::string kv_identity(
-    const GgufSet& main, moe::DeviceMode mode, const GgufSet* drafter, std::string_view drafter_hnorm) {
+std::string kv_identity(const GgufSet& main, moe::DeviceMode mode, const GgufSet* drafter) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
     lines.reserve(main.shard_count() + 3);
@@ -283,7 +281,6 @@ std::string kv_identity(
             std::sort(dlines.begin(), dlines.end());
             lines.insert(lines.end(), dlines.begin(), dlines.end());
         }
-        lines.push_back("drafter.hnorm=" + std::string(drafter_hnorm));
     }
     std::string out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
@@ -1189,8 +1186,7 @@ private:
             for (const std::uint32_t n : slots) {
                 total += n;
             }
-            const std::string kv_id =
-                kv_identity(*main_, device_form_.mode, draft_length_ > 0 ? drafter_ : nullptr, p_.dense.drafter_hnorm);
+            const std::string kv_id = kv_identity(*main_, device_form_.mode, draft_length_ > 0 ? drafter_ : nullptr);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),

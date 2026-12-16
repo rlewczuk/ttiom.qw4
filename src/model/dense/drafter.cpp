@@ -82,12 +82,12 @@ ttnn::Tensor zeros_rm(ttnn::MeshDevice& device, std::uint32_t rows, std::uint32_
 }
 
 std::array<ttnn::Tensor, kStreams> stream_views(const ttnn::Tensor& full) {
-    const std::uint32_t tiles_per_stream = static_cast<std::uint32_t>(kWidth / 32);
+    const std::uint32_t stream_tiles = static_cast<std::uint32_t>(kWidth / 32);
     return {
-        dense::page_view(full, ttnn::Shape({1, 1, kDrafterR, kWidth}), 0U * tiles_per_stream),
-        dense::page_view(full, ttnn::Shape({1, 1, kDrafterR, kWidth}), 1U * tiles_per_stream),
-        dense::page_view(full, ttnn::Shape({1, 1, kDrafterR, kWidth}), 2U * tiles_per_stream),
-        dense::page_view(full, ttnn::Shape({1, 1, kDrafterR, kWidth}), 3U * tiles_per_stream)};
+        dense::page_view(full, ttnn::Shape({1, 1, kDrafterR, kWidth}), 0U * stream_tiles),
+        dense::page_view(full, ttnn::Shape({1, 1, kDrafterR, kWidth}), 1U * stream_tiles),
+        dense::page_view(full, ttnn::Shape({1, 1, kDrafterR, kWidth}), 2U * stream_tiles),
+        dense::page_view(full, ttnn::Shape({1, 1, kDrafterR, kWidth}), 3U * stream_tiles)};
 }
 
 }  // namespace
@@ -332,7 +332,6 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
         .shape = shape,
         .state = recipe.session_state()},
     eps_(static_cast<float>(recipe.args().rms_norm_eps)),
-    hnorm_group_(recipe.options().drafter_hnorm == DrafterHnorm::per_stream ? static_cast<std::uint32_t>(kWidth) : 0U),
     h_in_rm_(zeros_rm(shape.device, kDrafterR, kStreams * kWidth)),
     pending_out_(zeros_rm(shape.device, kDrafterR, kStreams * kWidth)),
     e0_f32_(scratch(env_, kWidth, ttnn::DataType::FLOAT32)),
@@ -471,7 +470,7 @@ void DrafterProgram::segment_a() {
     ttnn::typecast(ttnn::tilize_with_zero_padding(b_.e0), ttnn::DataType::FLOAT32, std::nullopt, e0_f32_);
     ops::block_norm(e0_f32_, env_.top("mtp.pre_fc_norm_embedding.weight"), eps_, enorm_out_, 0, true);
     env_.point("mtp.enorm", drafter_layer_, enorm_out_);
-    ops::block_norm(h_in, env_.top("mtp.pre_fc_norm_hidden.weight"), eps_, hnorm_out_, hnorm_group_, true);
+    ops::block_norm(h_in, env_.top("mtp.pre_fc_norm_hidden.weight"), eps_, hnorm_out_, 0, true);
     env_.point("mtp.hnorm", drafter_layer_, hnorm_out_);
     fc_emb_mm_.run(enorm_out_, env_.top("mtp.fc_embedding.weight"), emb_proj_);
     env_.point("mtp.emb", drafter_layer_, emb_proj_);
@@ -525,7 +524,7 @@ void DrafterProgram::segment_fill() {
         ttnn::tilize_with_zero_padding(backbone_.buffers().e0), ttnn::DataType::FLOAT32, std::nullopt, e0_f32_);
     ops::block_norm(e0_f32_, env_.top("mtp.pre_fc_norm_embedding.weight"), eps_, enorm_out_, 0, true);
     env_.point("mtp.enorm", drafter_layer_, enorm_out_);
-    ops::block_norm(h_in, env_.top("mtp.pre_fc_norm_hidden.weight"), eps_, hnorm_out_, hnorm_group_, true);
+    ops::block_norm(h_in, env_.top("mtp.pre_fc_norm_hidden.weight"), eps_, hnorm_out_, 0, true);
     env_.point("mtp.hnorm", drafter_layer_, hnorm_out_);
     fc_emb_mm_.run(enorm_out_, env_.top("mtp.fc_embedding.weight"), emb_proj_);
     env_.point("mtp.emb", drafter_layer_, emb_proj_);

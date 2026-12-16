@@ -91,7 +91,6 @@ DrafterPrefill::DrafterPrefill(dense::ShapeEnv& shape, Recipe& recipe, Program& 
         .shape = shape,
         .state = recipe.session_state()},
     eps_(static_cast<float>(recipe.args().rms_norm_eps)),
-    hnorm_group_(recipe.options().drafter_hnorm == DrafterHnorm::per_stream ? static_cast<std::uint32_t>(kWidth) : 0U),
     hc32_(recipe.precision().hc),
     fc_emb_mm_(
         env_,
@@ -211,7 +210,7 @@ void DrafterPrefill::execute(const ChunkFillPlan& plan, bool force_run) {
     ttnn::Tensor mid_pages = page_rows(b.mid, kFullTiles);
     ttnn::Tensor stream_f32_pages = page_rows(stream_f32, kStreamTiles);
     if (hc32_) {
-        ops::block_norm(h_in, env_.top("mtp.pre_fc_norm_hidden.weight"), eps_, b.mid, hnorm_group_, true);
+        ops::block_norm(h_in, env_.top("mtp.pre_fc_norm_hidden.weight"), eps_, b.mid, 0, true);
         if (h_shift_tile) {
             h_shift_tile->deallocate();
             h_shift_tile.reset();
@@ -234,7 +233,7 @@ void DrafterPrefill::execute(const ChunkFillPlan& plan, bool force_run) {
         }
     } else {
         ttnn::Tensor hnorm_bf16 = scratch(env_, kStreams * kWidth, ttnn::DataType::BFLOAT16);
-        ops::block_norm(h_in, env_.top("mtp.pre_fc_norm_hidden.weight"), eps_, hnorm_bf16, hnorm_group_, true);
+        ops::block_norm(h_in, env_.top("mtp.pre_fc_norm_hidden.weight"), eps_, hnorm_bf16, 0, true);
         if (h_shift_tile) {
             h_shift_tile->deallocate();
             h_shift_tile.reset();

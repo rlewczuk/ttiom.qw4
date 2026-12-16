@@ -229,7 +229,6 @@ const std::set<std::string> engine_keys = {
     "prefill.sweep_tokens",
     "qwen4.kv_format",
     "qwen4.fp32",
-    "qwen4.drafter.hnorm",
     "qwen4.drafter.head_vocab",
     "threads.step_cpu",
     "threads.aux_cpus",

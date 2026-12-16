@@ -719,8 +719,8 @@ TEST_SUITE("device") {
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_bfp4, "salt1", 2) != ns_base);
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_bfp4, "", 3) != ns_base);
 
-        // Drafter namespace inputs: spec 0 vs 3, two --drafter files, drafter=model vs --drafter, hnorm flat vs
-        // per_stream, and spec 1 vs 3 equality.
+        // Drafter namespace inputs: spec 0 vs 3, two --drafter files, drafter=model vs --drafter, and spec 1 vs 3
+        // equality.
         const GgufSet model_with_drafter(
             ttiom::test::engine::write_mini_gguf(tmp.path("model_d.gguf"), {.drafter = true}));
         const GgufSet drafter_a(
@@ -732,31 +732,24 @@ TEST_SUITE("device") {
 
         const auto mode = ttiom::moe::DeviceMode::bfp4_b;
         const std::string id_spec0 = ttiom::engine::kv_identity(model_with_drafter, mode);
-        const std::string id_model_flat =
-            ttiom::engine::kv_identity(model_with_drafter, mode, &model_with_drafter, "flat");
-        const std::string id_model_ps =
-            ttiom::engine::kv_identity(model_with_drafter, mode, &model_with_drafter, "per_stream");
-        const std::string id_file_a = ttiom::engine::kv_identity(model_with_drafter, mode, &drafter_a, "flat");
-        const std::string id_file_b = ttiom::engine::kv_identity(model_with_drafter, mode, &drafter_b, "flat");
+        const std::string id_model = ttiom::engine::kv_identity(model_with_drafter, mode, &model_with_drafter);
+        const std::string id_file_a = ttiom::engine::kv_identity(model_with_drafter, mode, &drafter_a);
+        const std::string id_file_b = ttiom::engine::kv_identity(model_with_drafter, mode, &drafter_b);
 
-        CHECK(id_model_flat.find("\ndrafter=model\ndrafter.hnorm=flat") != std::string::npos);
-        CHECK(id_model_ps.find("\ndrafter=model\ndrafter.hnorm=per_stream") != std::string::npos);
+        CHECK(id_model.ends_with("\ndrafter=model"));
         CHECK(id_file_a.find("\ndrafter:drafter_a.gguf:") != std::string::npos);
-        CHECK(id_file_a.ends_with("\ndrafter.hnorm=flat"));
 
         // spec 0 uses format 2 and no drafter identity; spec 1 and spec 3 both use format 4 and the same identity.
         const auto ns_spec0 = ttiom::engine::detail::prompt_cache_ns(id_spec0, "", 2);
         const auto ns_spec1 = ttiom::engine::detail::prompt_cache_ns(id_file_a, "", 4);
         const auto ns_spec3 = ttiom::engine::detail::prompt_cache_ns(id_file_a, "", 4);
         const auto ns_file_b = ttiom::engine::detail::prompt_cache_ns(id_file_b, "", 4);
-        const auto ns_model_flat = ttiom::engine::detail::prompt_cache_ns(id_model_flat, "", 4);
-        const auto ns_model_ps = ttiom::engine::detail::prompt_cache_ns(id_model_ps, "", 4);
+        const auto ns_model = ttiom::engine::detail::prompt_cache_ns(id_model, "", 4);
 
         CHECK(ns_spec0 != ns_spec3);
         CHECK(ns_spec1 == ns_spec3);
         CHECK(ns_spec3 != ns_file_b);
-        CHECK(ns_model_flat != ns_spec3);
-        CHECK(ns_model_flat != ns_model_ps);
+        CHECK(ns_model != ns_spec3);
     }
 
     TEST_CASE(

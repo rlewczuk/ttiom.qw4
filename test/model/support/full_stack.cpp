@@ -177,9 +177,6 @@ FullStack::FullStack(const FullStackOptions& o) {
     if (o.kv_format) {
         config_.kv_format = *o.kv_format;
     }
-    if (o.drafter_hnorm) {
-        config_.drafter_hnorm = *o.drafter_hnorm;
-    }
     if (o.drafter_head_vocab) {
         config_.drafter_head_vocab = *o.drafter_head_vocab;
     }

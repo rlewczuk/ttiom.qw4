@@ -131,7 +131,6 @@ private:
     StepTables tables_;
     StageEnv env_;
     float eps_;
-    std::uint32_t hnorm_group_;
 
     // Drafter-owned device buffers (R = 32).
     ttnn::Tensor h_in_rm_;      // [1,1,32,8192] fp32 ROW_MAJOR

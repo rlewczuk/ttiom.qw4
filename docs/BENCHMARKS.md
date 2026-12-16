@@ -158,6 +158,31 @@ Reference logits scored on the exact same GGUF files over `data/teacher/qwen4.id
 
 - **Note on `llama.cpp` CUDA `MXFP4` (`sm_120a`):** On `qwen4-35b-a3b-mxfp4.gguf`, `src.ref/llama.cpp` `1c67757a4` on RTX 5090 CUDA (`-ngl 99` and `-ngl 99 --cpu-moe`, which places experts in `CUDA_Host` executed by CUDA0) scored KL `0.16305` / conf. top-1 `96.28 %` vs Teacher, whereas pure CPU (`CUDA_VISIBLE_DEVICES=""`, `-ngl 0`, 44 s) on the exact same file scored KL `0.09531` / conf. top-1 `97.87 %`, matching `ttiom.qw4` (`default` `0.10095`, `cpu-repro` `0.09804`).
 
+## Speculative decoding (`014-QW4-MTP`, `--spec 3`)
+
+Measured on quiet `ttb1` (2026-12-16, clean RelWithDebInfo build `37a0a007`, `tt-metal` `e2c005851b`, `--cap-gib default` ≈ 46.8 GiB, `qwen4.drafter.head_vocab=98304`, flat `hnorm`, `spec_grammar_spans=draft`; full method, quality/identity gates, A/Bs, and default decision in `docs/PERF.md` § Speculative decoding).
+
+### Speed (`--spec 3` vs `--spec 0`, Variant C `qwen4-35b-a3b-mxfp4-mtp.gguf`)
+
+Paired 3-round `ttiom-eval abba --cold --a spec=0 --b spec=3` (12 fresh engines per row, 100 % Hot, 0 ms stall):
+
+| Scenario | Metric | `--spec 0` (median) | `--spec 3` (median) | Ratio (`1 + gain`) | Noise | Target |
+|:--|:--|--:|--:|--:|--:|--:|
+| 1 Session, 8,192 prompt | `decode_tok_s_rate` | 22.65 tok/s | **37.15 tok/s** | **1.634×** (`+63.36 %`) | 1.15 % | ≥ 1.45× |
+| 1 Session, 130,048 prompt | `decode_tok_s_rate` | 21.82 tok/s | **34.30 tok/s** | **1.570×** (`+57.03 %`) | 0.19 % | ≥ 1.40× |
+| 2 Sessions, `batch-speed` | `aggregate_tok_s` | 39.30 tok/s | **68.50 tok/s** | **1.760×** (`+75.95 %`) | 1.40 % | ≥ 1.30× |
+| 4 Sessions, `batch-speed` | `aggregate_tok_s` | 65.58 tok/s | **99.30 tok/s** | **1.514×** (`+51.44 %`) | 1.38 % | ≥ 1.15× |
+
+Pre-Epic (`ef463b16`, `012-QW4-PORTABLE-GGUF/E2E-BENCH`) vs `--spec 0` on `37a0a007`: 1-Session 8k decode `+0.07 %` (22.65 vs 22.61 tok/s), prefill `+0.18 %` (1,856.4 vs 1,852.9 tok/s), 32-Session `batch-speed` `+27.78 %` (247.6 vs 193.9 tok/s, from wide compact MoE).
+
+### Acceptance by model variant (`spec-identity --spec 3 --modes greedy --contexts 8192,32768`)
+
+| Variant | Model / Drafter | Verdict (8k, 32k) | Accepted / Drafted | Acceptance per position | Mean Accepted Length |
+|:--|:--|:--|--:|:--|--:|
+| **C** | `qwen4-35b-a3b-mxfp4-mtp.gguf` (`mxfp4`) | **2/2 IDENTICAL** | 629 / 1,171 (53.7 %) | 86.5 %, 53.3 %, 21.1 % | **2.60** |
+| **D** | `qwen4-35b-a3b-mxfp4.gguf` + `mtp-Qwen4-35B-A3B-Q8_0.gguf` (`mxfp4`) | **2/2 IDENTICAL** | 623 / 1,189 (52.4 %) | 85.4 %, 53.0 %, 18.5 % | **2.57** |
+| **U** | Unsloth `UD-Q8_K_XL` (`bfp8_b`, over NFS) | 2/2 DIFFERENT (`first diff = 2`; `014-QW4-MTP/BFP8-VERIFY-DIVERGENCE`) | 612 / 1,228 (49.8 %) | 79.5 %, 48.0 %, 21.8 % | **2.49** |
+
 ## Running benchmarks
 
 `ttiom-eval` runs the engine on a portable `qwen4exp` GGUF (`--model <path.gguf>`) and writes a report, selecting the speed prompts, Teacher sets, and chat prompts from Qwen4's model data (`python/src/ttiom/models.py`). Build the engine from a clean tree first, so the report's `ttiom_dirty` is false; pass `--model "$TTIOM_MODEL"` when `TTIOM_MODEL` points elsewhere, and run on a quiet machine:

@@ -2,7 +2,7 @@
 
 // 014-QW4-MTP/DRAFTER stage and model tests:
 //   - Suite "fast" (qwen4_drafter_stage, label device, <= 60 s): mtp-s1 per-layer (prefill, decode, chain/2, chain/3);
-//   - Suite "full" (qwen4_drafter_stage_full, label model): mtp-s1-ps per-layer (per_stream), mtp-l1 per-layer from
+//   - Suite "full" (qwen4_drafter_stage_full, label model): mtp-l1 per-layer from
 //     state 2048, and free runs from the device's own Backbone streams on mtp-s1 and mtp-l1.
 // Run opt-in full suite on beha:
 //   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
@@ -210,7 +210,7 @@ std::filesystem::path require_golden_root(std::string_view set_name) {
 }
 
 // Per-layer Drafter stage test on an MTP golden set (prefill, decode, chain/2, chain/3).
-void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std::int64_t from_state) {
+void run_drafter_per_layer(std::string_view set_name, std::int64_t from_state) {
     const auto root = require_golden_root(set_name);
     const Golden g = Golden::open(set_name, root);
     const CeilingReport report = CeilingReport::open(set_name, root);
@@ -224,15 +224,10 @@ void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std
         .sessions = 1,
         .fp32 = "hc,qsa,indexer,router",
         .kv_format = "bfp8_b",
-        .drafter_hnorm = hnorm == q::DrafterHnorm::per_stream ? "per_stream" : "flat",
         .verify_rows = 4};
 
     q::RecipeOptions ropt{
-        .layers = std::vector<int>{39},
-        .top = true,
-        .allocate_state = true,
-        .drafter = &shared_drafter_gguf(),
-        .drafter_hnorm = hnorm};
+        .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &shared_drafter_gguf()};
     q::Recipe recipe(shared_model_gguf(), cfg, precision, std::move(ropt));
     ttiom::dense::Context ctx{
         .device = td::device(),
@@ -912,17 +907,12 @@ void run_drafter_free(std::string_view set_name, const std::filesystem::path& mo
 
 TEST_SUITE("fast") {
     TEST_CASE("drafter stage: mtp-s1 per-layer (prefill, decode, chain/2, chain/3)") {
-        run_drafter_per_layer("mtp-s1", q::DrafterHnorm::flat, 0);
+        run_drafter_per_layer("mtp-s1", 0);
     }
 }
 
 TEST_SUITE("full") {
-    TEST_CASE("drafter stage full: mtp-s1-ps per-layer (per_stream)") {
-        run_drafter_per_layer("mtp-s1-ps", q::DrafterHnorm::per_stream, 0);
-    }
-    TEST_CASE("drafter stage full: mtp-l1 per-layer from state 2048") {
-        run_drafter_per_layer("mtp-l1", q::DrafterHnorm::flat, 2048);
-    }
+    TEST_CASE("drafter stage full: mtp-l1 per-layer from state 2048") { run_drafter_per_layer("mtp-l1", 2048); }
     TEST_CASE("drafter stage full: mtp-s1 free from device Backbone streams (q8_0)") {
         run_drafter_free("mtp-s1", q8_model_path());
     }

@@ -144,6 +144,55 @@ Measured on quiet `ttb1` (2026-12-16, `RelWithDebInfo`, commit `7071f5d9`, `qwen
 
 **Decision: kept with default `qwen4.drafter.head_vocab = 98304`** (3 bf16 chunks = 107,520 ids): `gain > 0` and `beyond_noise` at both 8k (+6.56 %, zero acceptance loss) and 128k (+5.19 %, −0.025 mean accepted length). At 65,536 (2 chunks), the 128k acceptance drop (−0.228 mean accepted length) outweighed the smaller head (−1.93 %).
 
+## Speculative decoding (`014-QW4-MTP/QUALITY-BENCH`)
+
+Epic integration gate measured `2026-12-16` on clean RelWithDebInfo build `37a0a007` (`tt-metal` `e2c005851b`, `qwen4.drafter.head_vocab=98304`, `--cap-gib default` ≈ 46.8 GiB on `ttb1`; `agent_task.py` runs on `beha` with `memory.cap_mib=57344` per Round 1 Q1 a; all other runs on `ttb1`).
+
+Models:
+- **Variant C (production):** `/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4-mtp.gguf` (sha256 `9aa00d46a8b17541773e73200be715fc713130f17ef3dcc7f4e227a7c8256ff5`, `device_form=mxfp4`, identical sha256 on `ttb1` and `beha`).
+- **Variant D (separate `--drafter`):** `/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf` (sha256 `e64ad2bbc909b162769d85741e0a9dd1fec56d2eea714b893dbbdfa21e7f9545`) + `--drafter /nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (sha256 `397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89`).
+- **Variant U (Unsloth `qwen4exp` with `blk.40.*`, over NFS):** `/nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf` (2 shards: 40,530,169,952 + 21,760,487,616 bytes; sha256 not hashed over NFS; `device_form=bfp8_b`).
+
+### Acceptance criteria summary (`014-QW4-MTP/acceptance.md` 1–12)
+
+| # | Criterion | Report / Evidence | Result | Verdict |
+|--:|:--|:--|:--|:--|
+| 1 | Variants U, C, D (`spec-identity --spec 3 --modes greedy --contexts 8192,32768`) + D without `--drafter` | `ttb1:/v/data1/ttiom/eval/qb-variant-{C,D,U}` | C: **2/2 IDENTICAL**, 629/1,171 (53.7 %), mean len 2.60, `[86.5 %, 53.3 %, 21.1 %]`. D: **2/2 IDENTICAL**, 623/1,189 (52.4 %), mean len 2.57, `[85.4 %, 53.0 %, 18.5 %]`. D w/o `--drafter`: 1 `no_drafter` warning, `ready.spec == 0`. **U (`bfp8_b`): 2/2 DIFFERENT** at `first diff = 2` (8k margin `0.138342`, 32k margin `0.0409203`, > `1e-3`), 612/1,228 (49.8 %), mean len 2.49, `[79.5 %, 48.0 %, 21.8 %]`. | **FAIL** (Variant U; captured `014-QW4-MTP/BFP8-VERIFY-DIVERGENCE`) |
+| 2 | Session cap (`--spec 3 --set sessions=9`) | `build/ttiom --spec 3 --set sessions=9 --print-config` | Exit 2, `bad_config`: `sessions: 9 with spec 3: sessions must be at most 32 / (spec + 1) = 8` | **PASS** |
+| 3 | Greedy identity (8k/32k/128k cuts + 6 `opencode` + 6 `omp-chat` lines, normal & `reproducible=true`) | `ttb1:/v/data1/ttiom/eval/qb-id-{cuts,cuts-repro,opencode,opencode-repro,omp,omp-repro}` (logs: `beha:/v/data1/ttiom/cache-e2e/20261214T162347Z-opencode/server.log`, `20261212T131933Z-omp-chat/server.log`) | **30/30 IDENTICAL**, 0 divergences (cuts 3/3 normal & 3/3 repro, mean len 2.50 `[84.3 %, 47.6 %, 18.8 %]`; `opencode` 6/6 normal & 6/6 repro, mean len 2.69 `[87.7 %, 57.8 %, 23.3 %]`; `omp-chat` 6/6 normal & 6/6 repro, mean len 2.78 `[91.0 %, 60.9 %, 25.8 %]`). | **PASS** |
+| 4 | Seeded sampling identity (seeds 1, 2; `temperature=1.0, top_p=0.95, presence_penalty=1.5`) | `ttb1:/v/data1/ttiom/eval/qb-id-{cuts,opencode,omp}` | **30/30 IDENTICAL**, 0 divergences (cuts 6/6, `opencode` 12/12, `omp-chat` 12/12; pooled cuts+seeded 2.14 `[68.2 %, 34.1 %, 12.2 %]`, `opencode` 2.60 `[84.6 %, 54.4 %, 20.6 %]`, `omp-chat` 2.62 `[84.4 %, 55.7 %, 22.2 %]`). | **PASS** |
+| 5 | Quality (`set`, `long --last 2048 --prefix-prefill`) & `drift` (`--start 8192 --depths 3`) | `ttb1:/v/data1/ttiom/eval/qb-qual-{set,long}-spec{0,3}`, `qb-drift-spec{0,3}` | `set`: `spec=3` bit-equal to `spec=0` (KL `0.10095`, top-1 `89.97 %`, conf. top-1 `97.98 %`, PPL `6.203`). `long`: `spec=3` bit-equal to `spec=0` (KL `0.02334`, top-1 `93.95 %`, conf. top-1 `99.71 %`, PPL `2.650`). `drift`: `bitwise_equal = True`, mean KL `0.000000`, agreement `1.0000` over 1,536 positions (36.90 / 37.44 / 33.98 vs 22.70 / 22.29 / 21.87 tok/s). | **PASS** |
+| 6 | Agentic tasks (`agent_task.py` `opencode` & `omp`, 3 runs × `spec=3` & `spec=0`, `beha`, `memory.cap_mib=57344`) | `beha:/v/data1/ttiom/server-acceptance/20261216T{083204Z,084635Z,085428Z,103338Z,111008Z,112526Z}-opencode`, `20261216T{114226Z,121113Z,122428Z,123530Z,130523Z,135038Z}-omp` | `task`: 3/3 PASS (`spec=3`) vs 3/3 PASS (`spec=0`) on both `opencode` and `omp`; 0 grammar-invalid tool calls. `long-write`: 3/3 functional PASS (`write-call`, `copy-length` 27,773–27,774/27,774, `sse-gap`, `no-retry`, `access-200`, `harness-exit`) on both harnesses and settings (`spec=3` `decode_ms` 131–135 s on 5/6 runs triggers the legacy `> 300 s` `write-response` duration check from the 8 tok/s era because decode is 2.8× faster than `spec=0`'s 376–706 s). `long-prefill`: 3/3 correct answer (`Prompt Cache files`), `no-retry`, `harness-exit` on both harnesses and settings (both hit the identical legacy `> 45,000` token / `> 15 s` keep-alive thresholds on `docs/formats.md`, now 32,364–34,758 tokens / 14.2 s prefill). | **PASS** |
+| 7 | 1-Session decode speed (`abba --rounds 3 --cold --a spec=0 --b spec=3`) | `ttb1:/v/data1/ttiom/eval/qb-abba-speed-{8k,128k}` | 8k: `decode_tok_s_rate` gain **`+0.6336`** (**1.634×** ≥ 1.45×, noise 1.15 %, 37.15 vs 22.65 tok/s; prefill −0.27 %). 128k (`fill-130048.ids.json`): gain **`+0.5703`** (**1.570×** ≥ 1.40×, noise 0.19 %, 34.30 vs 21.82 tok/s; prefill −0.79 %). | **PASS** |
+| 8 | 2- and 4-Session total decode speed (`abba --kind batch-speed --rounds 3 --cold`) | `ttb1:/v/data1/ttiom/eval/qb-abba-batch-{2,4}` | 2 Sessions: `aggregate_tok_s` gain **`+0.7595`** (**1.760×** ≥ 1.30×, noise 1.40 %, 68.50 vs 39.30 tok/s). 4 Sessions: gain **`+0.5144`** (**1.514×** ≥ 1.15×, noise 1.38 %, 99.30 vs 65.58 tok/s). | **PASS** |
+| 9 | No regression at `--spec 0` vs pre-Epic `ef463b16` (`012-QW4-PORTABLE-GGUF/E2E-BENCH`) | `ttb1:/v/data1/ttiom/eval/qb-abba-preepic-{8k,batch32}`, `scripts/quickcheck` | 8k: `decode_tok_s_median` `+0.07 %` (noise 0.10 %), `prefill_tok_s` `+0.18 %` (noise 0.02 %), both \|gain\| ≤ 2 %. 32 Sessions: `aggregate_tok_s` **`+27.78 %`** (247.6 vs 193.9 tok/s, from wide compact MoE). Quickcheck passes within budgets. | **PASS** |
+| 10 | Prompt Cache restore mean Accepted Length ≥ 0.95 × uncached | `ttb1:/v/data1/ttiom/eval/qb-drift-spec3`, `qb-pc-nocache` | Depth 7,795: `2.517 / 2.50 = 1.007`. Depth 66,932: `2.634 / 2.55 = 1.033`. Depth 128,270: `2.410 / 2.28 = 1.057`. All 3 ≥ 0.95. | **PASS** |
+| 11 | Request `final.stats.spec`, `ttiom-eval` `spec` records, server `usage` | Eval `summary.json`s + `beha:/v/data1/ttiom/server-acceptance/20261216T083204Z-opencode/task.server.log` | All eval `summary.json` `spec` records non-null. Server SSE usage verified (`chatcmpl-4rmbht2TgwjsKeCafUBqExAa`): `completion_tokens_details.{accepted_prediction_tokens: 152, rejected_prediction_tokens: 139}` and `"ttiom:spec": {"draft_length": 3, "windows": 97, "drafted": 291, "accepted": 152, "drafted_at": [97, 97, 97], "accepted_at": [77, 51, 24], "mean_accepted_length": 2.567}` matching `docs/SERVER.md`. | **PASS** |
+| 12 | Drafter vs Teacher MTP goldens & Teacher vs llama.cpp `draft-mtp` | Cited (not rerun): `TEACHER-MTP/MTP-GOLDENS` (`4b28cfb4`), `TEACHER-MTP/MTP-XCHECK` (`7b803236`, `docs/REFDATA.md` § MTP cross-check), `DRAFTER` (`fc243180`, `docs/PERF.md` § MTP Drafter, `docs/REFDATA.md` § Device bounds) | All per-layer and free bounds pass (`mtp-s1` q8_0 & `mtp-l1` mxfp4); llama.cpp cross-check passes (`mtp-s1` 100.0 % / 93.1 % / 100.0 %; `mtp-l1` 96.7 % / 83.3 % / 85.7 % on confident anchors). | **PASS** |
+
+### Divergences
+
+- **Variant C (60 cases) and Variant D (2 cases):** 0 divergences (`62/62 IDENTICAL`).
+- **Variant U (Unsloth `UD-Q8_K_XL`, `device_form=bfp8_b`, 2 cases):**
+  - `cut L=8192 b=7619` (greedy): `DIFFERENT` at `first diff = 2`, Backbone top-2 logp margin `0.138342` (> `1e-3`).
+  - `cut L=32768 b=31687` (greedy): `DIFFERENT` at `first diff = 2`, Backbone top-2 logp margin `0.0409203` (> `1e-3`).
+
+### Settings A/Bs and defaults
+
+- **`hnorm` A/B (flat 8,192-wide RMS vs grouped 4 × 2,048-wide RMS):**
+  - Greedy transcript set (`qb-id-{cuts,opencode,omp}-repro` vs `qb-hnorm-ps-{cuts,opencode,omp}`):
+    - Cuts (8k/32k/128k): flat `2.503` (920/1,829, 50.3 %, `[84.3 %, 47.6 %, 18.8 %]`) vs grouped `2.413` (897/1,898, 47.3 %, `[86.8 %, 44.1 %, 10.6 %]`).
+    - `opencode` (6 lines): flat `2.688` (753/1,338, 56.3 %, `[87.7 %, 57.8 %, 23.3 %]`) vs grouped `2.540` (727/1,416, 51.3 %, `[87.7 %, 50.8 %, 15.5 %]`).
+    - `omp-chat` (6 lines): flat `2.777` (814/1,374, 59.2 %, `[91.0 %, 60.9 %, 25.8 %]`) vs grouped `2.607` (784/1,464, 53.6 %, `[90.2 %, 50.8 %, 19.7 %]`).
+    - Pooled across all 15 greedy prompts: flat **`2.641`** (2,487/4,541 = 54.77 %, 1,516 windows) vs grouped **`2.510`** (2,408/4,778 = 50.40 %, 1,595 windows, **−4.95 %**).
+  - 8k `abba` speed (`qb-hnorm-abba-8k`, 3 rounds): `decode_tok_s_rate` gain `+0.0081`, noise `0.0126`, `beyond_noise: false`.
+  - **Decision:** grouped-stream lost (−4.95 % mean Accepted Length, far below the ≥ +2 % threshold); the grouped-stream path, its tests, and the `qwen4.drafter.hnorm` key were removed.
+- **Grammar span fallback (`spec_grammar_spans`):**
+  - `qb-grammar-draft` (`draft`, fallback off): `tool` C **`38.194 tok/s`** (U `37.727`, ratio `1.0124`, PASS), `json` C **`50.922 tok/s`** (U `51.407`, ratio `0.9906`, PASS), 8-Session `json` `142.07` C vs `137.61` U.
+  - `qb-grammar-plain` (`plain`, fallback on): `tool` C **`25.191 tok/s`** (U `37.742`, ratio `0.6675`, FAIL), `json` C **`20.638 tok/s`** (U `51.411`, ratio `0.4014`, FAIL), 8-Session `json` `71.19` C vs `137.72` U.
+  - **Decision:** `draft` is `1.516×` faster than `plain` on `tool` C (≥ `1.02×`); `spec_grammar_spans` stays `"draft"`.
+- **Default `--spec`:** **stays `0`** because Criterion 1 failed on Variant U (`bfp8_b` `device_form`, `first diff = 2` divergence with margins `0.138` and `0.041`), tracked in `014-QW4-MTP/BFP8-VERIFY-DIVERGENCE`. All other criteria (2–12, including MXFP4 Variants C and D, 60/60 identity cases, quality, drift, Prompt Cache, agentic tasks, and all 4 speed targets) passed.
+
 ## Benchmark harness (`ttiom-eval matrix`, `abba`)
 
 ### Telemetry

@@ -254,41 +254,6 @@ TEST_SUITE("qwen4-config") {
         CHECK(event_of(model_config({}))["config"]["qwen4.fp32"] == "hc,qsa,indexer,router");
     }
 
-    TEST_CASE("qwen4.drafter.hnorm: default flat, accepts per_stream, rejects others") {
-        const Config d = qwen_config({});
-        CHECK(d.get_string("qwen4.drafter.hnorm") == "flat");
-        CHECK(d.source("qwen4.drafter.hnorm") == Source::default_value);
-        const json de = event_of(d);
-        CHECK(de["config"]["qwen4.drafter.hnorm"] == "flat");
-        CHECK(de["source"]["qwen4.drafter.hnorm"] == "default");
-
-        const Config ps = qwen_config({"qwen4.drafter.hnorm=per_stream"});
-        CHECK(ps.get_string("qwen4.drafter.hnorm") == "per_stream");
-        CHECK(ps.source("qwen4.drafter.hnorm") == Source::set);
-        const json pse = event_of(ps);
-        CHECK(pse["config"]["qwen4.drafter.hnorm"] == "per_stream");
-        CHECK(pse["source"]["qwen4.drafter.hnorm"] == "set");
-
-        for (const char* bad : {"", "FLAT", "stream", "bogus"}) {
-            CAPTURE(bad);
-            const ConfigError e = error_of([&] { (void)qwen_config({std::string("qwen4.drafter.hnorm=") + bad}); });
-            CHECK(e.key() == "qwen4.drafter.hnorm");
-            CHECK(std::string(e.what()).find("qwen4.drafter.hnorm") != std::string::npos);
-        }
-
-        CHECK(qwen4::parse_drafter_hnorm("flat") == qwen4::DrafterHnorm::flat);
-        CHECK(qwen4::parse_drafter_hnorm("per_stream") == qwen4::DrafterHnorm::per_stream);
-        CHECK(qwen4::parse_drafter_hnorm(ttiom::dense::Config{}.drafter_hnorm) == qwen4::DrafterHnorm::flat);
-        try {
-            (void)qwen4::parse_drafter_hnorm("bogus");
-            FAIL("no invalid_argument");
-        } catch (const std::invalid_argument& e) {
-            const std::string what = e.what();
-            CHECK(what.find("qwen4.drafter.hnorm") != std::string::npos);
-            CHECK(what.find("bogus") != std::string::npos);
-        }
-    }
-
     TEST_CASE("qwen4.drafter.head_vocab: default 98304, accepts >= 0, rejects negative/non-int, chunk rounding") {
         const Config d = qwen_config({});
         CHECK(d.get_int("qwen4.drafter.head_vocab") == 98304);
@@ -336,7 +301,6 @@ TEST_SUITE("qwen4-config") {
         const std::vector<std::vector<std::string>> cases{
             {"qwen4.fp32=gdn"},
             {"qwen4.fp32=hc,hc"},
-            {"qwen4.drafter.hnorm=bogus"},
             {"qwen4.drafter.head_vocab=-1"},
             {"host.form=q4"},
         };

@@ -43,7 +43,6 @@ private:
     StepTables tables_;
     StageEnv env_;
     float eps_;
-    std::uint32_t hnorm_group_;
     bool hc32_;
     WeightMatmul fc_emb_mm_;
     WeightMatmul fc_hid_mm_;

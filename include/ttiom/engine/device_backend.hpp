@@ -143,12 +143,7 @@ nlohmann::json reader_diag(
 // What the KV depends on (006-CACHE/ENGINE-SAVE spec § Namespace, 014-QW4-MTP/CACHE-DRAFTER § Format): sorted
 // `shard:<filename>:<size>:<header_xxh3_128>` lines over all shards of the GgufSet, plus
 // `device_form=<bfp4_b|bfp8_b>`, and when `drafter` is non-null (speculation on) either `drafter=model` (when
-// `drafter == &main`) or sorted `drafter:<filename>:<size>:<header_xxh3_128>` lines plus
-// `drafter.hnorm=<flat|per_stream>`, joined by '\n'.
-std::string kv_identity(
-    const GgufSet& main,
-    moe::DeviceMode mode,
-    const GgufSet* drafter = nullptr,
-    std::string_view drafter_hnorm = "flat");
+// `drafter == &main`) or sorted `drafter:<filename>:<size>:<header_xxh3_128>` lines, joined by '\n'.
+std::string kv_identity(const GgufSet& main, moe::DeviceMode mode, const GgufSet* drafter = nullptr);
 
 }  // namespace ttiom::engine
