@@ -6,6 +6,7 @@ description = "ttiom's Python tools: reference model, quality, conversion and ev
 requires-python = ">=3.12"
 dependencies = [
     "gguf",
+    "jsonschema>=4.23",
     "numpy",
     "pyarrow==26.0.1",
     "safetensors>=0.7",
