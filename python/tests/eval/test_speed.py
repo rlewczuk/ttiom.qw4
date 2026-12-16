@@ -33,7 +33,9 @@ BREAKDOWN_KEYS = {
     "total_ms",
     *COMPONENTS,
     "writes",
+    "write_bytes",
     "readbacks",
+    "readback_bytes",
     "replays",
     *MISS_PATH,
     "demand_offline_bytes",
@@ -77,7 +79,16 @@ def test_report_tree_and_history(one):
     assert set(COMMON) <= set(summary) and summary["kind"] == "speed"
     [c] = summary["configs"]
     assert c["name"] == "default" and c["config"]["placement.profile.shipped_only"] is True
-    assert list(c["results"]) == [*RESULTS, "breakdown", "telemetry", "spec", "per_run", "cache_mark"]
+    assert list(c["results"]) == [
+        *RESULTS,
+        "breakdown",
+        "counters",
+        "device_memory",
+        "telemetry",
+        "spec",
+        "per_run",
+        "cache_mark",
+    ]
     [line] = (tmp / "data" / "eval" / "history.jsonl").read_text().splitlines()
     h = json.loads(line)
     assert h["kind"] == "speed"
@@ -90,6 +101,8 @@ def test_report_tree_and_history(one):
     for name in [*COMPONENTS, "total_ms", "writes", "readbacks", "replays", *MISS_PATH]:
         assert f"| {name} |" in md, name
     assert "| stall_ms | 0.0 | |" in md  # no share of the total: it lies within cold_ms
+    assert "Counters (" in md and "| counter | run 1 | median |" in md
+    assert "| write_bytes |" in md and "| free_dram |" in md
 
 
 def test_prompt_tokens_32768_reaches_the_engine_whole(engine_bin, tmp_path):
@@ -126,7 +139,14 @@ def test_results_recomputed_from_events(one):
     assert final["stats"]["routed_picks"] > 0
     assert r["hot_share"] == final["stats"]["hot_picks"] / final["stats"]["routed_picks"]
     assert r["per_run"] == [
-        {**{k: r[k] for k in RESULTS}, "breakdown": r["breakdown"], "telemetry": r["telemetry"], "spec": r["spec"]}
+        {
+            **{k: r[k] for k in RESULTS},
+            "breakdown": r["breakdown"],
+            "counters": r["counters"],
+            "device_memory": r["device_memory"],
+            "telemetry": r["telemetry"],
+            "spec": r["spec"],
+        }
     ]
 
 

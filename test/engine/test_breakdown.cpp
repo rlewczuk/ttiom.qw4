@@ -543,4 +543,54 @@ TEST_SUITE("breakdown") {
         }
         CHECK(b.totals()[Part::dispatch] == doctest::Approx(2.0));
     }
+
+    TEST_CASE("transfer bytes and residency: counted untimed, carried through deltas and sums") {
+        Breakdown b(fake(false));
+        b.writes(Write::p, 2, 1024);
+        b.readback(512);
+        b.residency(10, 2500);
+        const Totals before = b.totals();
+
+        // Step 1 in phase: 30 full layers, 8000 experts
+        b.writes(Write::l2, 3, 2048);
+        b.writes(Write::e0, 1, 4096);
+        b.readback(128);
+        b.residency(30, 8000);
+        const Totals step1 = b.totals() - before;
+        CHECK(step1.write_bytes == 6144);
+        CHECK(step1.readback_bytes == 128);
+        CHECK(step1.residency_steps == 1);
+        CHECK(step1.resident_layers_sum == 30);
+        CHECK(step1.resident_layers_min == 30);
+        CHECK(step1.resident_experts == 8000);
+
+        // Step 2 in phase: 20 full layers, 7500 experts
+        const Totals mid = b.totals();
+        b.writes(Write::l3, 1, 8192);
+        b.readback(256);
+        b.residency(20, 7500);
+        const Totals step2 = b.totals() - mid;
+        CHECK(step2.resident_layers_min == 20);
+        CHECK(step2.resident_experts == 7500);
+
+        // Combining step1 + step2 (how Engine accumulates a phase)
+        const Totals phase = step1 + step2;
+        CHECK(phase.write_bytes == 6144 + 8192);
+        CHECK(phase.readback_bytes == 128 + 256);
+        CHECK(phase.residency_steps == 2);
+        CHECK(phase.resident_layers_sum == 50);
+        CHECK(phase.resident_layers_min == 20);
+        CHECK(phase.resident_experts == 7500);
+
+        // Combining with an empty Totals preserves min and last experts
+        const Totals empty{};
+        CHECK((empty + phase).resident_layers_min == 20);
+        CHECK((empty + phase).resident_experts == 7500);
+        CHECK((phase + empty).resident_layers_min == 20);
+        CHECK((phase + empty).resident_experts == 7500);
+
+        ttiom::perf::count_writes(nullptr, Write::p, 1, 64);
+        ttiom::perf::count_readback(nullptr, 64);
+        ttiom::perf::count_residency(nullptr, 1, 1);
+    }
 }

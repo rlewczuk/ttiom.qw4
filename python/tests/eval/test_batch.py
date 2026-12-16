@@ -212,7 +212,7 @@ def test_reader_rate():
 
 # --- the reports --fake
 
-SPEED_RESULTS = [*batch.SPEED_KEYS, "per_session", "telemetry", "spec"]
+SPEED_RESULTS = [*batch.SPEED_KEYS, "per_session", "counters", "device_memory", "telemetry", "spec"]
 QUALITY_RESULTS = {*batch.QUALITY_KEYS, "segments"}
 
 
@@ -276,6 +276,9 @@ def test_batch_speed_report(speed):
     assert md[head - 2] == "Telemetry (each configuration's requests pooled):"
     columns = [(c["name"], c["results"]["telemetry"]) for c in summary["configs"]]
     assert md[head : head + 23] == telemetry.table(columns)
+    assert any(line.startswith("| counter | sessions-1 |") for line in md)
+    assert any(line.startswith("| write_bytes |") for line in md)
+    assert any(line.startswith("| free_dram |") for line in md)
 
 
 def test_batch_speed_sessions_selects_configurations(engine_bin, tmp_path):

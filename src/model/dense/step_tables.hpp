@@ -38,9 +38,14 @@ public:
     std::vector<std::uint32_t>& host(std::string_view name, int chunk);
     const std::vector<std::uint32_t>& host(std::string_view name, int chunk) const;
 
+    struct WriteResult {
+        std::size_t writes = 0;
+        std::uint64_t bytes = 0;
+    };
+
     // Chunk c's tables whose host values differ from those last written to them (at first the zeros), each written
-    // whole on CQ0, non-blocking (the host values stay until the next host phase); the number of writes.
-    std::size_t write(int chunk);
+    // whole on CQ0, non-blocking (the host values stay until the next host phase); the count and bytes written.
+    WriteResult write(int chunk);
 
 private:
     struct Table {

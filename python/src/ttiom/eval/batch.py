@@ -304,6 +304,7 @@ def run_speed(args: argparse.Namespace) -> int:
             timelines = timed_generations(r, requests)
             ready, config = r.engine.ready_event, r.engine.config["config"]
             rate = reader_rate(r.engine.events)
+            dev_mem = telemetry.device_memory(r.engine.events)
         for k, t in enumerate(timelines):
             if t.final["finish_reason"] != "length" or len(t.arrivals) != args.tokens:
                 raise RunError(f"{name}: s{k} ended {t.final['finish_reason']} after {len(t.arrivals)} tokens")
@@ -320,13 +321,27 @@ def run_speed(args: argparse.Namespace) -> int:
         }
         results = {k: results[k] for k in SPEED_KEYS}
         results["per_session"] = figures["per_session"]
+        results["counters"] = telemetry.counters_pooled(finals)
+        results["device_memory"] = dev_mem
         results["telemetry"] = telemetry.pooled(finals)
         results["spec"] = spec.pool(finals)
         configs.append({"name": name, "config": config, "results": results})
     headline = {c["name"]: {k: c["results"][k] for k in ("aggregate_tok_s", "session_tok_s_median")} for c in configs}
     columns = [(c["name"], c["results"]["telemetry"]) for c in configs]
-    lines = [*_speed_table(configs), "", "Telemetry (each configuration's requests pooled):", ""]
-    write_report(session, configs, headline, [*lines, *telemetry.table(columns)])
+    ctr_cols = [(c["name"], c["results"]["counters"]) for c in configs]
+    mem_cols = [(c["name"], c["results"]["device_memory"]) for c in configs]
+    lines = [
+        *_speed_table(configs),
+        "",
+        "Counters (decode per step and device memory):",
+        "",
+        *telemetry.counters_table(ctr_cols, mem_cols),
+        "",
+        "Telemetry (each configuration's requests pooled):",
+        "",
+        *telemetry.table(columns),
+    ]
+    write_report(session, configs, headline, lines)
     for c in configs:
         r = c["results"]
         print(

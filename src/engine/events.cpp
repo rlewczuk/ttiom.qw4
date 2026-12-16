@@ -110,8 +110,15 @@ json phase_breakdown(const perf::Totals& t, const PhaseCounts& c, double total_m
     }
     j["other_ms"] = total_ms - t.sum_ms();
     j["writes"] = t.writes;
+    j["write_bytes"] = t.write_bytes;
     j["readbacks"] = t.readbacks;
+    j["readback_bytes"] = t.readback_bytes;
     j["replays"] = t.replays;
+    j["resident_layers"] = t.residency_steps > 0
+                               ? static_cast<double>(t.resident_layers_sum) / static_cast<double>(t.residency_steps)
+                               : 0.0;
+    j["resident_layers_min"] = t.residency_steps > 0 ? t.resident_layers_min : 0;
+    j["resident_experts"] = t.resident_experts;
     j["stall_ms"] = t.stall_ms;  // within cold_ms: not part of other_ms's subtraction
     j["demand_reads"] = t.demand_reads;
     j["demand_bytes"] = t.demand_bytes;

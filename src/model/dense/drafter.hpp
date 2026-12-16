@@ -102,7 +102,13 @@ public:
     void set_tables(const DrafterStepPlan& plan);
     void set_fill_tables(const DecodeFillPlan& plan);
     void set_zero_tables();
-    std::size_t write_tables() { return tables_.write(0); }
+    std::size_t write_tables(std::uint64_t* bytes = nullptr) {
+        const StepTables::WriteResult r = tables_.write(0);
+        if (bytes != nullptr) {
+            *bytes = r.bytes;
+        }
+        return r.writes;
+    }
 
     void segment_a();
     void segment_b(dense::SegmentHooks&);

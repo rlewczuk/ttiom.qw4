@@ -30,6 +30,7 @@
 #include <tt-metalium/mesh_device.hpp>
 
 #include "dense/cpu_mask.hpp"
+#include "dense/memory_report.hpp"
 #include "dense/points.hpp"
 #include "engine/cache_reads.hpp"
 #include "engine/draft_path.hpp"
@@ -273,6 +274,7 @@ DeviceParams device_params(const Config& c) {
                              ? static_cast<int>(c.get_int("moe.skip.substitute_top")) - constants.k
                              : 0;
     p.debug = c.get_string("log.level") == "debug";
+    p.info_diag = c.get_string("log.level") != "warning";
     p.breakdown = c.get_bool("perf.breakdown");
     p.sync_segments = c.get_bool("perf.sync_segments");
     p.layer_events = c.get_bool("perf.layer_events");
@@ -660,8 +662,11 @@ public:
     void load_initial_experts(bool wait) override {
         loads_started_ = true;
         moe_->load_initial_experts(wait, [this](const InitialLoadReport& r) {
-            loads_reported_ = true;
             notices_.cache_loaded(r.ms, r.experts, r.failed);
+            if (p_.info_diag && !closing_.load(std::memory_order_acquire)) {
+                notices_.diag(device_memory_diag());
+            }
+            loads_reported_.store(true, std::memory_order_release);
         });
     }
 
@@ -1441,7 +1446,7 @@ private:
         };
         // cache_loaded comes exactly once, also when the input ends before the initial load does: cancel the rest
         // and wait for the report here, so it comes before the close diags and a wait failure gives the diag.
-        if (moe_ && loads_started_ && !loads_reported_) {
+        if (moe_ && loads_started_ && !loads_reported_.load(std::memory_order_acquire)) {
             try {
                 moe_->cache().freeze();
                 moe_->cache().wait_initial_load();
@@ -1695,6 +1700,43 @@ private:
             throw std::invalid_argument(
                 "window: the stack read back " + std::to_string(got) + " values, not " + std::to_string(want));
         }
+    }
+
+    nlohmann::json device_memory_diag() const {
+        const dense::MemoryReport& m = stack_->memory();
+        nlohmann::json hooks = nlohmann::json::object();
+        for (const auto& [name, bytes] : m.hooks) {
+            hooks[name] = bytes;
+        }
+        std::uint64_t cache_bytes = 0;
+        const int layers = models::qwen4::constants().layers;
+        for (int l = 0; l < layers; ++l) {
+            const SlotTensors& s = moe_->cache().slots(l);
+            if (s.count > 0) {
+                cache_bytes += s.gate.buffer()->size() + s.up.buffer()->size() + s.down.buffer()->size();
+            }
+        }
+        const auto& alloc = device_->allocator();
+        const std::uint64_t banks = alloc->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        const tt::tt_metal::Statistics stats = alloc->get_statistics(tt::tt_metal::BufferType::DRAM);
+        return {
+            {"device_memory",
+             {{"weights", m.weights},
+              {"drafter_weights", m.drafter_weights},
+              {"kv", m.kv},
+              {"kv_tile", m.kv_tile},
+              {"kv_session", m.kv_session},
+              {"kv_shared", m.kv_shared},
+              {"activations", m.activations},
+              {"drafter_fill", m.drafter_fill},
+              {"sweep_store", m.sweep_store},
+              {"trace_region", m.trace_region},
+              {"hooks", std::move(hooks)},
+              {"cache_bytes", cache_bytes},
+              {"cache_slots", info_.cache_slots},
+              {"trace_used", dense::trace_allocated_bytes(*device_)},
+              {"free_dram", banks * stats.total_free_bytes},
+              {"largest_free_dram_block", banks * stats.largest_free_block_bytes}}}};
     }
 
     void check_feed(std::int32_t session, std::span<const std::int32_t> ids, const char* what) const {

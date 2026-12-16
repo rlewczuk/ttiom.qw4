@@ -107,3 +107,86 @@ def table(columns: list[tuple[str, dict]]) -> list[str]:
         "|---|" + "---|" * len(columns),
         *(f"| {k} | " + " | ".join(fmt(k, t[k]) for _, t in columns) + " |" for k in FIELDS),
     ]
+
+
+COUNTER_FIELDS = ("replays", "readbacks", "writes", "write_bytes", "readback_bytes", "resident_layers")
+DEVICE_MEMORY_FIELDS = (
+    "weights",
+    "drafter_weights",
+    "kv",
+    "kv_tile",
+    "kv_session",
+    "kv_shared",
+    "activations",
+    "drafter_fill",
+    "sweep_store",
+    "trace_region",
+    "trace_used",
+    "cache_bytes",
+    "cache_slots",
+    "free_dram",
+    "largest_free_dram_block",
+)
+
+
+def step_counters(final: dict, phase: str = "decode") -> dict:
+    """Per-step means of COUNTER_FIELDS from final.timings.breakdown[phase]; None when absent or steps == 0."""
+    bd = ("timings", "breakdown", phase)
+    steps = _get(final, (*bd, "steps"))
+    out: dict[str, float | None] = {}
+    for k in COUNTER_FIELDS:
+        v = _get(final, (*bd, k))
+        if k == "resident_layers":
+            out[k] = None if v is None or not steps else float(v)
+        else:
+            out[k] = _ratio(v, steps)
+    return out
+
+
+def counters_median(rows: list[dict]) -> dict:
+    """Per counter field the median over the rows; None if any row's is None."""
+    out = {}
+    for k in COUNTER_FIELDS:
+        values = [r[k] for r in rows]
+        out[k] = None if not values or any(v is None for v in values) else float(np.median(values))
+    return out
+
+
+def counters_pooled(finals: list[dict], phase: str = "decode") -> dict:
+    """Median of per-final step_counters over finals."""
+    return counters_median([step_counters(f, phase) for f in finals])
+
+
+def device_memory(events: list[dict]) -> dict | None:
+    """The last `device_memory` diag payload from an engine's stderr events; None when absent."""
+    diags = [e["device_memory"] for e in events if isinstance(e.get("device_memory"), dict)]
+    return dict(diags[-1]) if diags else None
+
+
+def fmt_counter(field: str, value: float | int | None) -> str:
+    if value is None:
+        return "n/a"
+    if field in ("write_bytes", "readback_bytes"):
+        return f"{value / 1024:.1f} KiB"
+    if field == "cache_slots":
+        return f"{int(value)}"
+    if field in DEVICE_MEMORY_FIELDS:
+        return f"{value / (1024 * 1024):.1f} MiB"
+    return f"{value:.2f}"
+
+
+def counters_table(
+    columns: list[tuple[str, dict]], mem_columns: list[tuple[str, dict | None]] | None = None
+) -> list[str]:
+    """A markdown table of per-step counters and (when present) device_memory fields."""
+    lines = [
+        "| counter | " + " | ".join(name for name, _ in columns) + " |",
+        "|---|" + "---|" * len(columns),
+        *(f"| {k} | " + " | ".join(fmt_counter(k, c.get(k)) for _, c in columns) + " |" for k in COUNTER_FIELDS),
+    ]
+    if mem_columns and any(m is not None for _, m in mem_columns):
+        keys = [k for k in DEVICE_MEMORY_FIELDS if any(m is not None and k in m for _, m in mem_columns)]
+        for k in keys:
+            vals = [fmt_counter(k, None if m is None else m.get(k)) for _, m in mem_columns]
+            lines.append(f"| {k} | " + " | ".join(vals) + " |")
+    return lines

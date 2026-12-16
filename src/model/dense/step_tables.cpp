@@ -78,11 +78,11 @@ const std::vector<std::uint32_t>& StepTables::host(std::string_view name, int ch
     return const_cast<StepTables*>(this)->host(name, chunk);  // NOLINT(cppcoreguidelines-pro-type-const-cast)
 }
 
-std::size_t StepTables::write(int chunk) {
+StepTables::WriteResult StepTables::write(int chunk) {
     if (chunk < 0 || chunk >= chunks_) {
         throw std::out_of_range("qwen4 step tables: chunk " + std::to_string(chunk) + " of " + std::to_string(chunks_));
     }
-    std::size_t writes = 0;
+    WriteResult result{};
     for (Table& t : tables_) {
         const std::vector<std::uint32_t>& host = t.hosts[static_cast<std::size_t>(chunk)];
         if (host == t.written) {
@@ -93,9 +93,10 @@ std::size_t StepTables::write(int chunk) {
         }
         ttnn::copy_to_device(device_->mesh_command_queue(0), reinterpret_cast<const std::byte*>(host.data()), t.tensor);
         std::copy(host.begin(), host.end(), t.written.begin());
-        ++writes;
+        ++result.writes;
+        result.bytes += host.size() * sizeof(std::uint32_t);
     }
-    return writes;
+    return result;
 }
 
 }  // namespace ttiom::models::qwen4

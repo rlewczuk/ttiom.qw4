@@ -362,7 +362,7 @@ struct HotExpertFfn::State {
     // The host part of the prefill shape: the layer's passes packed directly into the flat tables, and their views.
     // The kept passes change only at the end, so a refused call leaves the previous ones (and the device tables) as
     // they were.
-    int write_prefill(int layer, std::span<const HotPick> picks, int set) {
+    int write_prefill(int layer, std::span<const HotPick> picks, int set, std::uint64_t* bytes) {
         const LayerTables& t = tables(layer);
         PrefillSet& tables_of_set = prefill_set(set);
         const devexp::PackTargets dst{
@@ -393,6 +393,7 @@ struct HotExpertFfn::State {
             v.buffers = &views_at(n, m);
             scratch_passes.push_back(std::move(v));
         }
+        std::uint64_t written_bytes = 0;
         if (!scratch_passes.empty()) {
             auto& queue = device.mesh_command_queue(0);
             // Only the bytes the passes read, through a one-page alias of the used prefix (a buffer region must be
@@ -401,10 +402,11 @@ struct HotExpertFfn::State {
             const auto prefix = [&](const ttnn::Tensor& table, DataType dtype, std::size_t n) {
                 return in_page(table, row_major_spec(dtype, {1, static_cast<std::uint32_t>(n)}), 0);
             };
+            const std::size_t index_elems = packed.passes.size() * geo.index_stride;
+            const std::size_t weight_bytes = packed.weight_rows * kTile * sizeof(float);
             ttnn::Tensor gather_used = prefix(tables_of_set.gather_table, DataType::UINT32, packed.gather_rows);
             ttnn::Tensor target_used = prefix(tables_of_set.target_table, DataType::UINT32, packed.gather_rows);
-            ttnn::Tensor index_used =
-                prefix(tables_of_set.index_table, DataType::UINT16, packed.passes.size() * geo.index_stride);
+            ttnn::Tensor index_used = prefix(tables_of_set.index_table, DataType::UINT16, index_elems);
             ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(gather_host.data()), gather_used);
             ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(target_host.data()), target_used);
             ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(index_host.data()), index_used);
@@ -412,7 +414,12 @@ struct HotExpertFfn::State {
                 queue,
                 reinterpret_cast<const std::byte*>(weight_host.data()),
                 tables_of_set.weight_table,
-                mt::BufferRegion(0, packed.weight_rows * kTile * sizeof(float)));
+                mt::BufferRegion(0, weight_bytes));
+            written_bytes =
+                (2 * packed.gather_rows * sizeof(std::uint32_t)) + (index_elems * sizeof(std::uint16_t)) + weight_bytes;
+        }
+        if (bytes != nullptr) {
+            *bytes = written_bytes;
         }
         const int writes = scratch_passes.empty() ? 0 : 4;
         std::swap(tables_of_set.prefill, scratch_passes);
@@ -545,7 +552,7 @@ struct HotExpertFfn::State {
     // The 32-row write: the smallest compact bucket >= distinct picked slots where the layer has it, else the scan.
     // Only the chosen variant's tables are written; the others keep what the device holds, so their stages still
     // compare right.
-    int write_32(int layer, std::span<const HotPick> picks) {
+    int write_32(int layer, std::span<const HotPick> picks, std::uint64_t* bytes) {
         tables(layer);  // the checks
         LayerTables& t = layers[layer];
         int v = (t.variants > 1 && !devexp::testing::force_scan_enabled())
@@ -554,40 +561,52 @@ struct HotExpertFfn::State {
         if (v >= t.variants) {
             v = 0;
         }
-        const int writes =
-            v > 0 ? write_compact(t.buckets[static_cast<std::size_t>(v - 1)], picks) : write_scan(t, picks);
+        const int writes = v > 0 ? write_compact(t.buckets[static_cast<std::size_t>(v - 1)], picks, bytes)
+                                 : write_scan(t, picks, bytes);
         t.variant = v;
         return writes;
     }
 
     // Writes only the tables whose bytes changed; a non-blocking write copies its payload at the call.
-    int write_compact(BucketTable& b, std::span<const HotPick> picks) {
+    int write_compact(BucketTable& b, std::span<const HotPick> picks, std::uint64_t* bytes) {
         const devexp::CompactStage::Changed changed = b.stage.update(picks);
         auto& queue = device.mesh_command_queue(0);
         int writes = 0;
+        std::uint64_t written_bytes = 0;
         if (changed.idx) {
             ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(b.stage.idx().data()), b.idx);
             ++writes;
+            written_bytes += b.stage.idx().size() * sizeof(std::uint16_t);
         }
         if (changed.weights) {
             ttnn::copy_to_device(
                 queue, reinterpret_cast<const std::byte*>(b.stage.weight_tiles().data()), b.group_weights);
             ++writes;
+            written_bytes += b.stage.weight_tiles().size() * sizeof(float);
+        }
+        if (bytes != nullptr) {
+            *bytes = written_bytes;
         }
         return writes;
     }
 
-    int write_scan(LayerTables& t, std::span<const HotPick> picks) {
+    int write_scan(LayerTables& t, std::span<const HotPick> picks, std::uint64_t* bytes) {
         const devexp::ScanStage::Changed changed = t.stage.update(picks);
         auto& queue = device.mesh_command_queue(0);
         int writes = 0;
+        std::uint64_t written_bytes = 0;
         if (changed.mask) {
             ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(t.stage.mask_bits().data()), t.mask);
             ++writes;
+            written_bytes += t.stage.mask_bits().size() * sizeof(std::uint16_t);
         }
         if (changed.weights) {
             ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(t.stage.weight_tiles().data()), t.weights);
             ++writes;
+            written_bytes += t.stage.weight_tiles().size() * sizeof(float);
+        }
+        if (bytes != nullptr) {
+            *bytes = written_bytes;
         }
         return writes;
     }
@@ -803,15 +822,15 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
     s.scan_allocated = true;
 }
 
-int HotExpertFfn::write_picks(int layer, int R, std::span<const HotPick> picks, int set) {
+int HotExpertFfn::write_picks(int layer, int R, std::span<const HotPick> picks, int set, std::uint64_t* bytes) {
     if (R == static_cast<int>(kTile)) {
         if (set != 0) {
             throw std::out_of_range(std::string(kWho) + ": the 32-row shape has table set 0 only");
         }
-        return state_->write_32(layer, picks);
+        return state_->write_32(layer, picks, bytes);
     }
     if (R == state_->max_rows) {
-        return state_->write_prefill(layer, picks, set);
+        return state_->write_prefill(layer, picks, set, bytes);
     }
     throw std::invalid_argument(std::string(kWho) + ": R must be 32 or max_rows");
 }

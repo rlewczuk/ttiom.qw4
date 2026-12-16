@@ -259,10 +259,21 @@ json check_phase(const json& final_line, const std::string& phase) {
         sum += v;
     }
     CHECK(std::abs(p.at("other_ms").get<double>() - (p.at("total_ms").get<double>() - sum)) <= 1e-6);
-    for (const char* k : {"steps", "writes", "readbacks", "replays", "demand_reads", "demand_bytes"}) {
+    for (const char* k :
+         {"steps",
+          "writes",
+          "write_bytes",
+          "readbacks",
+          "readback_bytes",
+          "replays",
+          "resident_layers_min",
+          "resident_experts",
+          "demand_reads",
+          "demand_bytes"}) {
         CAPTURE(k);
         CHECK(p.at(k).is_number_unsigned());
     }
+    CHECK(p.at("resident_layers").is_number());
     for (const char* k : kPhaseCounts) {
         CAPTURE(k);
         REQUIRE(p.contains(k));
@@ -1460,11 +1471,12 @@ TEST_SUITE("requests") {
             CHECK(of(err, "error").size() == 1);
             Lines diags;
             std::copy_if(err.begin(), err.end(), std::back_inserter(diags), [](const json& l) {
-                return l.at("type") == "diag" && !l.contains("perf_writes") && !l.contains("perf_subterms");
+                return l.at("type") == "diag" && !l.contains("perf_writes") && !l.contains("perf_subterms") &&
+                       !l.contains("device_memory");
             });
             if (std::string_view(level) == "info") {
-                // request + perf_writes + perf_subterms per phase (prefill, decode)
-                CHECK(of(err, "diag").size() == 10);
+                // device_memory + request + perf_writes + perf_subterms per phase (prefill, decode)
+                CHECK(of(err, "diag").size() == 11);
                 REQUIRE(diags.size() == 2);
                 CHECK(diags[0].at("id") == "a");
                 CHECK(diags[0].at("prompt_tokens") == 1);
@@ -1921,7 +1933,8 @@ TEST_SUITE("requests") {
         }
         check_phase_sums(of(out, "final", "g").at(0), false);
         check_phase_sums(of(out, "final", "s").at(0), false);
-        CHECK(of(h.err().lines(), "diag").size() == 2);  // the request diags only: no perf_layers, no perf_writes
+        // device_memory + the two request diags only: no perf_layers, no perf_writes
+        CHECK(of(h.err().lines(), "diag").size() == 3);
     }
 
     TEST_CASE("breakdown: one perf_writes diag per phase that ran, the writes per step by class") {
@@ -2029,6 +2042,61 @@ TEST_SUITE("requests") {
             CHECK(picks[0].get<double>() == doctest::Approx(0.0));
             CHECK(p.at("layers").at("split")[39].get<double>() == doctest::Approx(1.39));
             CHECK(p.at("median").at("a_next_enqueued").get<double>() == doctest::Approx(10.195).epsilon(1e-4));
+        }
+    }
+
+    TEST_CASE("device_memory diag: emitted once right after cache_loaded at info, suppressed at warning") {
+        {
+            EngineHarness h;
+            h.start();
+            REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "host_cache_loaded").empty(); }));
+            h.close();
+            CHECK(h.join() == 0);
+            const Lines err = h.err().lines();
+            std::vector<std::size_t> dm_indices;
+            std::size_t cl_index = err.size();
+            for (std::size_t i = 0; i < err.size(); ++i) {
+                if (err[i].at("type") == "cache_loaded") {
+                    cl_index = i;
+                }
+                if (err[i].at("type") == "diag" && err[i].contains("device_memory")) {
+                    dm_indices.push_back(i);
+                }
+            }
+            REQUIRE(dm_indices.size() == 1);
+            CHECK(dm_indices[0] == cl_index + 1);
+            const json& dm = err[dm_indices[0]].at("device_memory");
+            for (const char* k :
+                 {"weights",
+                  "drafter_weights",
+                  "kv",
+                  "kv_tile",
+                  "kv_session",
+                  "kv_shared",
+                  "activations",
+                  "drafter_fill",
+                  "sweep_store",
+                  "trace_region",
+                  "cache_bytes",
+                  "cache_slots",
+                  "trace_used",
+                  "free_dram",
+                  "largest_free_dram_block"}) {
+                CAPTURE(k);
+                CHECK(dm.at(k).is_number_unsigned());
+            }
+            CHECK(dm.at("hooks").is_object());
+        }
+        {
+            EngineHarness h({"log.level=warning"});
+            h.start();
+            REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "host_cache_loaded").empty(); }));
+            h.close();
+            CHECK(h.join() == 0);
+            const Lines err = h.err().lines();
+            for (const json& line : err) {
+                CHECK_FALSE((line.at("type") == "diag" && line.contains("device_memory")));
+            }
         }
     }
 }

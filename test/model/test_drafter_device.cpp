@@ -487,7 +487,7 @@ public:
     std::uint64_t scan_bytes(int) const override { return 0; }
     std::uint64_t table_bytes(int) const override { return 0; }
     void allocate_scan(std::span<const std::uint16_t>, int) override {}
-    int write_picks(int, int, std::span<const ttiom::HotPick>, int) override { return 0; }
+    int write_picks(int, int, std::span<const ttiom::HotPick>, int, std::uint64_t* = nullptr) override { return 0; }
     int variants(int) const override { return 1; }
     int variant(int) const override { return 0; }
     void enqueue(int, const ttiom::SlotTensors&, const ttnn::Tensor&, ttnn::Tensor&, int, int) override {}

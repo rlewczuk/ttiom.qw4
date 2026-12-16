@@ -223,3 +223,55 @@ def test_table():
     assert lines[2] == "| hot_rate | 8.0% | 74.0% |"
     assert "| decode_demand_read_ms_mean | 7.23 ms | n/a |" in lines
     assert "| decode_hot_rate | n/a | n/a |" in lines
+
+
+def test_step_counters_and_device_memory():
+    f1 = {
+        "timings": {
+            "breakdown": {
+                "decode": {
+                    "steps": 10,
+                    "replays": 810,
+                    "readbacks": 410,
+                    "writes": 935,
+                    "write_bytes": 102400,
+                    "readback_bytes": 51200,
+                    "resident_layers": 40.0,
+                    "resident_layers_min": 40,
+                    "resident_experts": 10240,
+                }
+            }
+        }
+    }
+    c1 = telemetry.step_counters(f1)
+    assert list(c1) == list(telemetry.COUNTER_FIELDS)
+    assert c1 == {
+        "replays": 81.0,
+        "readbacks": 41.0,
+        "writes": 93.5,
+        "write_bytes": 10240.0,
+        "readback_bytes": 5120.0,
+        "resident_layers": 40.0,
+    }
+    # Older build missing new fields -> None
+    c_old = telemetry.step_counters(PRE_OFFLINE_MISS)
+    assert all(v is None for v in c_old.values())
+    assert telemetry.counters_median([c1, c_old])["write_bytes"] is None
+    assert telemetry.counters_pooled([f1, f1])["writes"] == pytest.approx(93.5)
+
+    events = [
+        {"type": "cache_loaded", "experts": 10240},
+        {
+            "type": "diag",
+            "device_memory": {"free_dram": 4 * 1024**3, "cache_slots": 10240, "trace_used": 175 * 1024**2},
+        },
+    ]
+    dm = telemetry.device_memory(events)
+    assert dm == {"free_dram": 4 * 1024**3, "cache_slots": 10240, "trace_used": 175 * 1024**2}
+    assert telemetry.device_memory([{"type": "ready"}]) is None
+
+    lines = telemetry.counters_table([("run 1", c1), ("old", c_old)], [("run 1", dm), ("old", None)])
+    assert lines[0] == "| counter | run 1 | old |"
+    assert any("write_bytes" in line and "n/a" in line for line in lines)
+    assert any("resident_layers" in line and "40.00" in line for line in lines)
+    assert any("free_dram" in line and "4096.0 MiB" in line for line in lines)

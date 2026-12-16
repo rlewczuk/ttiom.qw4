@@ -48,7 +48,7 @@ public:
         w_.scan_sets = sets;
         prefill_layer_.assign(static_cast<std::size_t>(sets), -1);
     }
-    int write_picks(int layer, int R, std::span<const HotPick> hot, int set) override {
+    int write_picks(int layer, int R, std::span<const HotPick> hot, int set, std::uint64_t* bytes = nullptr) override {
         check_set(R, set);
         if (layer == w_.throw_write_picks_at) {
             throw std::runtime_error("FakeHot: write_picks throws at layer " + std::to_string(layer));
@@ -59,6 +59,9 @@ public:
             prefill_layer_[static_cast<std::size_t>(set)] = layer;
         } else {
             written_32_.insert(layer);
+        }
+        if (bytes != nullptr) {
+            *bytes = static_cast<std::uint64_t>(kPickWrites) * 64;
         }
         return kPickWrites;
     }
@@ -668,9 +671,12 @@ public:
     std::uint64_t scan_bytes(int slots) const override { return kScanPerSlot * static_cast<std::uint64_t>(slots); }
     std::uint64_t table_bytes(int slots) const override { return kTablePerSlot * static_cast<std::uint64_t>(slots); }
     void allocate_scan(std::span<const std::uint16_t>, int) override {}
-    int write_picks(int layer, int R, std::span<const HotPick> hot, int set) override {
+    int write_picks(int layer, int R, std::span<const HotPick> hot, int set, std::uint64_t* bytes = nullptr) override {
         w_.drafter_write_picks.push_back({.layer = layer, .R = R, .picks = {hot.begin(), hot.end()}, .set = set});
         written_ = true;
+        if (bytes != nullptr) {
+            *bytes = static_cast<std::uint64_t>(kPickWrites) * 64;
+        }
         return kPickWrites;
     }
     int variants(int) const override { return w_.drafter_hot_variants; }

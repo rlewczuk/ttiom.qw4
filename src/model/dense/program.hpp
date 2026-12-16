@@ -41,7 +41,13 @@ public:
     // GR's positions [R] (each row's absolute position, padded rows 0) and head_row [R] (0 at the chunk's last valid
     // row, ops::skip_row elsewhere), then each Stage and EngramStage slot's tables, in segment order.
     void tables(std::span<const dense::Step> chunks);
-    std::size_t write_tables(int chunk) { return tables_.write(chunk); }
+    std::size_t write_tables(int chunk, std::uint64_t* bytes = nullptr) {
+        const StepTables::WriteResult r = tables_.write(chunk);
+        if (bytes != nullptr) {
+            *bytes = r.bytes;
+        }
+        return r.writes;
+    }
     int head_row() const { return head_row_; }
     void segment_a(int layer, dense::SegmentHooks&);
     void segment_b(int layer, dense::SegmentHooks&);

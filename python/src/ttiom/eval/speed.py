@@ -105,7 +105,14 @@ def _table(r: dict) -> list[str]:
     return lines
 
 
-_NOT_SUMMED = ("steps", "demand_ms_p50", "demand_ms_p50_uploading")
+_NOT_SUMMED = (
+    "steps",
+    "demand_ms_p50",
+    "demand_ms_p50_uploading",
+    "resident_layers",
+    "resident_layers_min",
+    "resident_experts",
+)
 
 
 def run_breakdown(final: dict) -> dict:
@@ -179,6 +186,7 @@ def run(args: argparse.Namespace) -> int:
                 if r.left() <= 0:
                     raise TimeoutError(f"run {n}: the deadline passed while decoding")
             config = config or r.engine.config["config"]
+            dev_mem = telemetry.device_memory(r.engine.events)
         final = gen.final
         finals.append(final)
         lines = [
@@ -193,6 +201,8 @@ def run(args: argparse.Namespace) -> int:
                 **decode_stats([t.ms for t in gen.tokens]),
                 "hot_share": _hot_share(final["stats"]),
                 "breakdown": run_breakdown(final),
+                "counters": telemetry.step_counters(final),
+                "device_memory": dev_mem,
                 "telemetry": telemetry.telemetry(final),
                 "spec": spec.pool([final]),
             }
@@ -201,6 +211,8 @@ def run(args: argparse.Namespace) -> int:
     results["prompt_tokens"] = int(results["prompt_tokens"])
     results["decode_steps"] = DECODE_STEPS
     results["breakdown"] = _breakdown_median([p["breakdown"] for p in per_run])
+    results["counters"] = telemetry.counters_median([p["counters"] for p in per_run])
+    results["device_memory"] = next((p["device_memory"] for p in per_run if p["device_memory"] is not None), None)
     results["telemetry"] = telemetry.median([p["telemetry"] for p in per_run])
     results["spec"] = spec.pool(finals)
     results["per_run"] = per_run
@@ -208,7 +220,12 @@ def run(args: argparse.Namespace) -> int:
     configs = [{"name": "default", "config": config, "results": results}]
     headline = {k: results[k] for k in ("prefill_tok_s", "decode_tok_s_median", "decode_tok_s_rate")}
     columns = [(f"run {n}", p["telemetry"]) for n, p in enumerate(per_run, 1)] + [("median", results["telemetry"])]
+    ctr_cols = [(f"run {n}", p["counters"]) for n, p in enumerate(per_run, 1)] + [("median", results["counters"])]
+    mem_cols = [(f"run {n}", p["device_memory"]) for n, p in enumerate(per_run, 1)] + [
+        ("median", results["device_memory"])
+    ]
     lines = [*_table(results), *_breakdown_table(results["breakdown"])]
+    lines += ["", "Counters (decode per step and device memory):", "", *telemetry.counters_table(ctr_cols, mem_cols)]
     lines += ["", "Telemetry (per run and median):", "", *telemetry.table(columns)]
     write_report(session, configs, headline, lines)
     rate = "n/a" if results["decode_tok_s_rate"] is None else f"{results['decode_tok_s_rate']:.2f}"

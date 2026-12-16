@@ -147,6 +147,7 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     draft_length_(drafter_ ? static_cast<std::int32_t>(config.get_int("spec")) : 0),
     draft_hits_(read_draft_hits(config)),
     profile_writes_(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
+    info_diag_(config.get_string("log.level") != "warning"),
     prompt_cache_bytes_(!prompt_cache_wanted(config) ? 0 : config.prompt_cache_host_mib().value_or(4096) << 20),
     prompt_cache_source_(config.prompt_cache_host_mib() ? "set" : "host_cache"),
     prompt_cache_dirs_(
@@ -257,12 +258,36 @@ ModelInfo FakeBackend::info() const {
 }
 
 void FakeBackend::load_initial_experts(bool wait) {
+    const auto emit_device_memory = [this] {
+        if (!info_diag_) {
+            return;
+        }
+        notices_.diag(
+            {{"device_memory",
+              {{"weights", 0},
+               {"drafter_weights", 0},
+               {"kv", 0},
+               {"kv_tile", 0},
+               {"kv_session", 0},
+               {"kv_shared", 0},
+               {"activations", 0},
+               {"drafter_fill", 0},
+               {"sweep_store", 0},
+               {"trace_region", 0},
+               {"hooks", nlohmann::json::object()},
+               {"cache_bytes", 0},
+               {"cache_slots", 0},
+               {"trace_used", 0},
+               {"free_dram", 0},
+               {"largest_free_dram_block", 0}}}});
+    };
     {
         const std::lock_guard lock(mutex_);
         record_.initial_loads.push_back(wait);
         if (!wait) {
-            loaders_.emplace_back([this] {
+            loaders_.emplace_back([this, emit_device_memory] {
                 notices_.cache_loaded(0, 0, 0);
+                emit_device_memory();
                 notices_.host_cache_loaded({.ms = 0, .experts = 0, .failed = 0, .bytes = 0});
             });
             // Started on the Step Thread (Engine::run): pinned from here, so it never runs on threads.step_cpu.
@@ -271,6 +296,7 @@ void FakeBackend::load_initial_experts(bool wait) {
         }
     }
     notices_.cache_loaded(0, 0, 0);
+    emit_device_memory();
     notices_.host_cache_loaded({.ms = 0, .experts = 0, .failed = 0, .bytes = 0});
 }
 
@@ -355,7 +381,8 @@ std::uint64_t FakeBackend::begin_step() {
         ++record_.steps;
     }
     breakdown_.step();
-    breakdown_.writes(perf::Write::p, 1);
+    breakdown_.writes(perf::Write::p, 1, 128);
+    breakdown_.residency(0, 0);
     if (step_ms_ > 0) {
         const auto t0 = breakdown_.now();
         {
@@ -602,7 +629,7 @@ void FakeBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_t
         }
     }
     const perf::Scope sampling(&breakdown_, perf::Part::sampling);
-    breakdown_.readback();
+    breakdown_.readback(rows.size() * sizeof(std::uint32_t));
     const std::uint64_t last_step = next_step_ > 0 ? next_step_ - 1 : 0;
     std::vector<dense::TokenCount> counts;
     for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -665,7 +692,7 @@ void FakeBackend::verify(std::span<const VerifyRow> rows, std::span<Verdict> out
         }
     }
     const perf::Scope sampling(&breakdown_, perf::Part::sampling);
-    breakdown_.readback();
+    breakdown_.readback(rows.size() * sizeof(std::uint32_t));
     std::vector<float> row_buf(static_cast<std::size_t>(layout_.vocab));
     std::vector<dense::TokenCount> counts;
     std::vector<FakeVerify> records;

@@ -41,8 +41,9 @@ public:
     void allocate_scan(std::span<const std::uint16_t> slots, int sets) override {
         ffn_.allocate_scan(slots, sets, max_compact_buckets_);
     }
-    int write_picks(int layer, int R, std::span<const HotPick> picks, int set) override {
-        return ffn_.write_picks(layer, R, picks, set);
+    int write_picks(
+        int layer, int R, std::span<const HotPick> picks, int set, std::uint64_t* bytes = nullptr) override {
+        return ffn_.write_picks(layer, R, picks, set, bytes);
     }
     int variants(int layer) const override { return ffn_.variants(layer); }
     int variant(int layer) const override { return ffn_.variant(layer); }

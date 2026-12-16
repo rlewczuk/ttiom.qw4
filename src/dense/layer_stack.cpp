@@ -460,7 +460,11 @@ void Runtime::write_e0(Shape& s, std::span<const std::int32_t> tokens) {
     embedding->gather(tokens, std::span(s.e0_host).first(tokens.size() * s.row_bytes));
     auto& queue = device.mesh_command_queue(0);
     const std::vector<E0Region> regions = e0_regions(s.e0_rows, rows);
-    perf::count_writes(config.breakdown, perf::Write::e0, regions.size());
+    std::uint64_t bytes = 0;
+    for (const E0Region& r : regions) {
+        bytes += static_cast<std::uint64_t>(r.rows) * s.row_bytes;
+    }
+    perf::count_writes(config.breakdown, perf::Write::e0, regions.size(), bytes);
     for (const E0Region& r : regions) {
         const std::byte* src = r.zero ? s.zero_host.data() : s.e0_host.data();
         ttnn::copy_to_device(
@@ -484,7 +488,8 @@ void Runtime::read_staging(Shape& s, int rows) {
         const perf::Scope dispatch(bd, perf::Part::dispatch);
         copy_scores(s);
     }
-    perf::count_readback(bd);
+    const std::size_t bytes = static_cast<std::size_t>(rows) * s.experts * sizeof(float);
+    perf::count_readback(bd, bytes);
     const bool sync = bd != nullptr && bd->sync_segments();
     const perf::Scope read(
         bd,
@@ -494,7 +499,7 @@ void Runtime::read_staging(Shape& s, int rows) {
         device.mesh_command_queue(0),
         *s.scores,
         reinterpret_cast<std::byte*>(s.scores_host.data()),
-        tt::tt_metal::BufferRegion(0, static_cast<std::size_t>(rows) * s.experts * sizeof(float)));
+        tt::tt_metal::BufferRegion(0, bytes));
 }
 
 // Whole rows at the Shape's R: its program does not depend on the valid-row count, and capture() compiles it at open.
@@ -513,13 +518,13 @@ void Runtime::copy_scores(Shape& s) {
 
 void Runtime::read_staging_rows(Shape& s, int rows) {
     perf::Breakdown* bd = config.breakdown;
-    perf::count_readback(bd);
+    const std::size_t bytes = static_cast<std::size_t>(rows) * s.staging_width * sizeof(float);
+    perf::count_readback(bd, bytes);
     const bool sync = bd != nullptr && bd->sync_segments();
     const perf::Scope read(
         bd,
         sync ? perf::Part::sync : perf::Part::device_a,
         sync ? std::optional(perf::SubPart::sync_l1_read) : std::nullopt);
-    const std::size_t bytes = static_cast<std::size_t>(rows) * s.staging_width * sizeof(float);
     ttnn::copy_to_host(
         device.mesh_command_queue(0),
         s.program->staging(),
@@ -575,7 +580,9 @@ void Runtime::run(const Step& step) {
         }
         {
             const perf::Scope write_p(bd, perf::Part::sync, perf::SubPart::sync_p_write);
-            perf::count_writes(bd, perf::Write::p, s.program->write_tables(0));
+            std::uint64_t p_bytes = 0;
+            const std::size_t n = s.program->write_tables(0, &p_bytes);
+            perf::count_writes(bd, perf::Write::p, n, p_bytes);
         }
         {
             const perf::Scope upload_e0(bd, perf::Part::sync, perf::SubPart::sync_e0);
@@ -607,12 +614,13 @@ void Runtime::run(const Step& step) {
                     copy_scores(s);
                 }
                 auto& cq0 = device.mesh_command_queue(0);
-                perf::count_readback(bd);
+                const std::size_t scores_bytes = static_cast<std::size_t>(rows) * s.experts * sizeof(float);
+                perf::count_readback(bd, scores_bytes);
                 ttnn::copy_to_host(
                     cq0,
                     *s.scores,
                     reinterpret_cast<std::byte*>(s.scores_host.data()),
-                    tt::tt_metal::BufferRegion(0, static_cast<std::size_t>(rows) * s.experts * sizeof(float)),
+                    tt::tt_metal::BufferRegion(0, scores_bytes),
                     false);
                 const auto scores_ready = cq0.enqueue_record_event_to_host();
                 struct SyncOnExit {
@@ -842,7 +850,9 @@ void Runtime::sweep(const Step& step, Shape& s) {
             bind(c);
             {
                 const perf::Scope write_p(bd, perf::Part::sync, perf::SubPart::sync_p_write);
-                perf::count_writes(bd, perf::Write::p, s.program->write_tables(c));
+                std::uint64_t p_bytes = 0;
+                const std::size_t n = s.program->write_tables(c, &p_bytes);
+                perf::count_writes(bd, perf::Write::p, n, p_bytes);
             }
             if (layer == 0) {
                 const perf::Scope upload_e0(bd, perf::Part::sync, perf::SubPart::sync_e0);

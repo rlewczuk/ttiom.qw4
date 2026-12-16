@@ -36,7 +36,8 @@ public:
     virtual std::uint64_t table_bytes(int slots) const = 0;  // one prefill table set's (prefill_table_bytes)
     virtual void allocate_scan(std::span<const std::uint16_t> slots, int sets) = 0;
     // `set`: a Prefill Sweep chunk's table set, 0 outside sweeps.
-    virtual int write_picks(int layer, int R, std::span<const HotPick> picks, int set) = 0;  // the writes it made
+    virtual int write_picks(
+        int layer, int R, std::span<const HotPick> picks, int set, std::uint64_t* bytes = nullptr) = 0;
     virtual int variants(int layer) const = 0;  // the 32-row shape's, after allocate_scan
     virtual int variant(int layer) const = 0;   // the last 32-row write_picks' choice
     virtual void enqueue(

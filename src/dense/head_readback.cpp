@@ -51,7 +51,7 @@ void HeadReadback::sample(std::span<const RowSample> entries, const SampleReads&
     }
     if (reads.ids_from != SampleReads::From::none) {
         const bool rows = reads.ids_from == SampleReads::From::argmax_rows;
-        perf::count_readback(shape_.breakdown);
+        perf::count_readback(shape_.breakdown, reads.id_bytes());
         const perf::Scope read(shape_.breakdown, perf::Part::sync, perf::SubPart::sync_head_read);
         ttnn::copy_to_host(
             shape_.device.mesh_command_queue(0),
@@ -125,15 +125,15 @@ int HeadReadback::last_row(int rows) const { return shape_.R == kRows ? rows - 1
 
 // Rows [first, first + n) of logits_rm into host_ from its start, remembered for this step.
 void HeadReadback::read_rows(int first, int n) {
-    perf::count_readback(shape_.breakdown);
-    const perf::Scope read(shape_.breakdown, perf::Part::sync, perf::SubPart::sync_head_read);
     const std::size_t row_bytes = vocab_ * sizeof(float);
+    const std::size_t bytes = static_cast<std::size_t>(n) * row_bytes;
+    perf::count_readback(shape_.breakdown, bytes);
+    const perf::Scope read(shape_.breakdown, perf::Part::sync, perf::SubPart::sync_head_read);
     ttnn::copy_to_host(
         shape_.device.mesh_command_queue(0),
         logits_rm_,
         reinterpret_cast<std::byte*>(host_.data()),
-        tt::tt_metal::BufferRegion(
-            static_cast<std::size_t>(first) * row_bytes, static_cast<std::size_t>(n) * row_bytes));
+        tt::tt_metal::BufferRegion(static_cast<std::size_t>(first) * row_bytes, bytes));
     read_step_ = shape_.step;
     read_first_ = first;
     read_rows_ = n;

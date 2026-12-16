@@ -62,6 +62,7 @@ struct DeviceParams {
     placement::ProfileOptions profile;
     MoeOptions moe;                                 // reproducible; overlap
     bool debug = false;                             // log.level debug: the close and DRAM diag events
+    bool info_diag = true;                          // log.level != warning: info-level diag events (device_memory)
     bool breakdown = true;                          // perf.breakdown
     bool sync_segments = false;                     // perf.sync_segments
     bool layer_events = false;                      // perf.layer_events

@@ -175,9 +175,16 @@ struct Totals {
     std::array<double, kSubParts> sub_ms{};  // by SubPart (subdivisions of engram, sync, routing)
     std::uint64_t steps = 0;                 // LayerStack::run calls (prefill chunks, decode and score windows)
     std::uint64_t writes = 0;                // host → device writes
+    std::uint64_t write_bytes = 0;           // host → device write bytes
     std::array<std::uint64_t, kWrites> class_writes{};  // the same, by Write
     std::uint64_t readbacks = 0;                        // blocking device → host reads
+    std::uint64_t readback_bytes = 0;                   // blocking device → host read bytes
     std::uint64_t replays = 0;                          // trace replays
+    // Expert Cache residency at MoeStep::begin, per step.
+    std::uint64_t resident_layers_sum = 0;  // Σ over steps of layers with all experts resident
+    std::uint64_t residency_steps = 0;      // steps that reported residency
+    std::uint64_t resident_layers_min = 0;  // min over steps (valid when residency_steps > 0)
+    std::uint64_t resident_experts = 0;     // resident experts at the last step
     // MOE's miss path. stall_ms lies within cold_ms, so it is not in ms[] nor in sum_ms().
     double stall_ms = 0;                   // Σ per layer: the Cold wait past the job's resident work
     std::uint64_t demand_reads = 0;        // demand reads of leased Host Cache slots
@@ -210,6 +217,8 @@ struct Totals {
     }
 };
 
+// Step delta a - b. resident_layers_min is exact only for single-step deltas (residency_steps <= 1);
+// multi-step ranges must be combined via operator+.
 inline Totals operator-(const Totals& a, const Totals& b) {
     Totals d;
     for (std::size_t i = 0; i < kParts; ++i) {
@@ -220,11 +229,23 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     }
     d.steps = a.steps - b.steps;
     d.writes = a.writes - b.writes;
+    d.write_bytes = a.write_bytes - b.write_bytes;
     for (std::size_t i = 0; i < kWrites; ++i) {
         d.class_writes[i] = a.class_writes[i] - b.class_writes[i];
     }
     d.readbacks = a.readbacks - b.readbacks;
+    d.readback_bytes = a.readback_bytes - b.readback_bytes;
     d.replays = a.replays - b.replays;
+    d.resident_layers_sum = a.resident_layers_sum - b.resident_layers_sum;
+    d.residency_steps = a.residency_steps - b.residency_steps;
+    if (d.residency_steps == 1) {
+        d.resident_layers_min = d.resident_layers_sum;
+    } else if (d.residency_steps > 1) {
+        d.resident_layers_min = a.resident_layers_min;
+    } else {
+        d.resident_layers_min = 0;
+    }
+    d.resident_experts = d.residency_steps > 0 ? a.resident_experts : 0;
     d.stall_ms = a.stall_ms - b.stall_ms;
     d.demand_reads = a.demand_reads - b.demand_reads;
     d.demand_bytes = a.demand_bytes - b.demand_bytes;
@@ -252,11 +273,25 @@ inline Totals operator+(const Totals& a, const Totals& b) {
     }
     s.steps = a.steps + b.steps;
     s.writes = a.writes + b.writes;
+    s.write_bytes = a.write_bytes + b.write_bytes;
     for (std::size_t i = 0; i < kWrites; ++i) {
         s.class_writes[i] = a.class_writes[i] + b.class_writes[i];
     }
     s.readbacks = a.readbacks + b.readbacks;
+    s.readback_bytes = a.readback_bytes + b.readback_bytes;
     s.replays = a.replays + b.replays;
+    s.resident_layers_sum = a.resident_layers_sum + b.resident_layers_sum;
+    s.residency_steps = a.residency_steps + b.residency_steps;
+    if (a.residency_steps > 0 && b.residency_steps > 0) {
+        s.resident_layers_min = std::min(a.resident_layers_min, b.resident_layers_min);
+    } else if (a.residency_steps > 0) {
+        s.resident_layers_min = a.resident_layers_min;
+    } else if (b.residency_steps > 0) {
+        s.resident_layers_min = b.resident_layers_min;
+    } else {
+        s.resident_layers_min = 0;
+    }
+    s.resident_experts = b.residency_steps > 0 ? b.resident_experts : a.resident_experts;
     s.stall_ms = a.stall_ms + b.stall_ms;
     s.demand_reads = a.demand_reads + b.demand_reads;
     s.demand_bytes = a.demand_bytes + b.demand_bytes;
@@ -379,12 +414,23 @@ public:
                 std::chrono::duration<float, std::milli>(t - landed_.at(l)).count();
         }
     }
-    void writes(Write w, std::uint64_t n) {
+    void writes(Write w, std::uint64_t n, std::uint64_t bytes = 0) {
         totals_.writes += n;
+        totals_.write_bytes += bytes;
         totals_.class_writes[static_cast<std::size_t>(w)] += n;
     }
-    void readback() { ++totals_.readbacks; }
+    void readback(std::uint64_t bytes = 0) {
+        ++totals_.readbacks;
+        totals_.readback_bytes += bytes;
+    }
     void replay() { ++totals_.replays; }
+    void residency(std::uint64_t full_layers, std::uint64_t total_experts) {
+        totals_.resident_layers_sum += full_layers;
+        totals_.resident_layers_min =
+            totals_.residency_steps == 0 ? full_layers : std::min(totals_.resident_layers_min, full_layers);
+        ++totals_.residency_steps;
+        totals_.resident_experts = total_experts;
+    }
     // MOE's counts, timed or not (they are counts, not scopes).
     void stall(double ms) { totals_.stall_ms += ms; }
     // during_upload: reader::ReadResult::during_upload.
@@ -532,19 +578,24 @@ using Scope = Breakdown::Scope;
 using TopScope = Breakdown::TopScope;
 
 // The counts for a module's Breakdown*, which may be null.
-inline void count_writes(Breakdown* b, Write w, std::uint64_t n) {
+inline void count_writes(Breakdown* b, Write w, std::uint64_t n, std::uint64_t bytes = 0) {
     if (b != nullptr) {
-        b->writes(w, n);
+        b->writes(w, n, bytes);
     }
 }
-inline void count_readback(Breakdown* b) {
+inline void count_readback(Breakdown* b, std::uint64_t bytes = 0) {
     if (b != nullptr) {
-        b->readback();
+        b->readback(bytes);
     }
 }
 inline void count_replay(Breakdown* b) {
     if (b != nullptr) {
         b->replay();
+    }
+}
+inline void count_residency(Breakdown* b, std::uint64_t full_layers, std::uint64_t total_experts) {
+    if (b != nullptr) {
+        b->residency(full_layers, total_experts);
     }
 }
 inline void count_stall(Breakdown* b, double ms) {

@@ -245,6 +245,7 @@ private:
     std::int32_t draft_length_;
     std::vector<std::int32_t> draft_hits_;
     bool profile_writes_;
+    bool info_diag_;
     // The Prompt Cache's host Tier (no ledger): prompt_cache.host.mib, "auto" 4 GiB from the "Host Cache"; 0 when off.
     std::uint64_t prompt_cache_bytes_;
     const char* prompt_cache_source_;

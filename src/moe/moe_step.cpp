@@ -732,6 +732,32 @@ struct MoeStep::Impl {
             follow_duplicates(r);
             results.insert(results.end(), h.begin(), h.end());  // both caches' Results reach the next tick
         }
+        if (bd() != nullptr) {
+            std::uint64_t full_layers = 0;
+            std::uint64_t total_experts = 0;
+            ExpertCache* real_cache = c.real();
+            for (int l = 0; l < dims.layers; ++l) {
+                std::uint64_t layer_res = 0;
+                if (real_cache != nullptr) {
+                    for (const int slot : real_cache->residency(l)) {
+                        if (slot >= 0) {
+                            ++layer_res;
+                        }
+                    }
+                } else {
+                    for (int e = 0; e < dims.experts; ++e) {
+                        if (c.slot(l, e) >= 0) {
+                            ++layer_res;
+                        }
+                    }
+                }
+                total_experts += layer_res;
+                if (layer_res == static_cast<std::uint64_t>(dims.experts)) {
+                    ++full_layers;
+                }
+            }
+            perf::count_residency(bd(), full_layers, total_experts);
+        }
         pending.reset();
         std::fill(timings.begin(), timings.end(), placement::LayerTiming{});
         sw = Sweep{};
@@ -1640,10 +1666,10 @@ struct MoeStep::Impl {
         try {
             if (placement.slots[in.layer] > 0) {
                 const perf::Scope write(bd(), perf::Part::sync, perf::SubPart::sync_l2);
-                perf::count_writes(
-                    bd(),
-                    perf::Write::l2,
-                    sweep ? write_sets(in.layer) : hot->write_picks(in.layer, shape_rows(in.rows), hot_picks, 0));
+                std::uint64_t l2_bytes = 0;
+                const int writes = sweep ? write_sets(in.layer, &l2_bytes)
+                                         : hot->write_picks(in.layer, shape_rows(in.rows), hot_picks, 0, &l2_bytes);
+                perf::count_writes(bd(), perf::Write::l2, writes, l2_bytes);
             }
         } catch (...) {
             cold->wait();  // the job reads x and writes y: never left running past an exception
@@ -1654,8 +1680,9 @@ struct MoeStep::Impl {
 
     // The sweep layer's Hot picks, in row order, chunk by chunk into chunk c's table set at the chunk shape, with
     // chunk-relative rows: every set is written before the layer's first segment B (§ 4.4).
-    int write_sets(int layer) {
+    int write_sets(int layer, std::uint64_t* bytes = nullptr) {
         int writes = 0;
+        std::uint64_t total_bytes = 0;
         std::size_t at = 0;
         for (std::size_t c = 0; c < sw.first_row.size(); ++c) {
             const std::size_t from = at;
@@ -1663,8 +1690,17 @@ struct MoeStep::Impl {
             for (; at < hot_picks.size() && hot_picks[at].row < end; ++at) {
                 hot_picks[at].row -= sw.first_row[c];
             }
+            std::uint64_t set_bytes = 0;
             writes += hot->write_picks(
-                layer, chunk_tokens, std::span<const HotPick>(hot_picks).subspan(from, at - from), static_cast<int>(c));
+                layer,
+                chunk_tokens,
+                std::span<const HotPick>(hot_picks).subspan(from, at - from),
+                static_cast<int>(c),
+                &set_bytes);
+            total_bytes += set_bytes;
+        }
+        if (bytes != nullptr) {
+            *bytes = total_bytes;
         }
         return writes;
     }
@@ -1888,7 +1924,11 @@ struct MoeStep::Impl {
             regions.push_back({.first_row = 0, .rows = dirty, .zero = true});
             dirty = 0;
         }
-        perf::count_writes(bd(), perf::Write::l3, regions.size());
+        std::uint64_t l3_bytes = 0;
+        for (const dense::E0Region& region : regions) {
+            l3_bytes += static_cast<std::uint64_t>(region.rows) * dim * sizeof(float);
+        }
+        perf::count_writes(bd(), perf::Write::l3, regions.size(), l3_bytes);
         for (const dense::E0Region& region : regions) {
             const std::span<const float> src = region.zero
                                                    ? std::span<const float>{}
