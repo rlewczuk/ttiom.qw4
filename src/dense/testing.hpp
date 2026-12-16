@@ -26,8 +26,10 @@ const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // theirs, 
 ttnn::MeshTraceId trace_id(const LayerStack&, SegmentId);            // any segment's, B_L's variants included
 // Called right before segment_b_shared(layer) on chunk steps that overlap shared_expert with routing; null: none.
 void set_segment_b_hook(LayerStack&, std::function<void(int)>);
-// Reads back one row (0..31) of the Drafter's last logits_rm into out (size >= vocab).
+// Reads back one row (0..31) of the Drafter's last logits_rm into out (size >= drafter_head_vocab()).
 void read_drafter_logits(LayerStack&, int row, std::span<float> out);
+// Vocabulary width scored by the Drafter's head (full vocab when prefix is off, else prefix chunks' width).
+std::size_t drafter_head_vocab(LayerStack&);
 // Test-only: when non-empty, Drafter::draft step i (i >= 2) feeds tokens[i - 2] as the chain input token (for
 // single-Session free runs comparing against MTP goldens, where the ceiling report feeds drafts.json).
 void set_drafter_chain_tokens(LayerStack&, std::span<const std::int32_t> tokens);

@@ -462,9 +462,15 @@ TEST_CASE("drafter device: bitwise (d) ring invariance across draft(k=15) + catc
 
 TEST_CASE("drafter device: recipe without Drafter throws logic_error, allocates no Drafter buffer, captures no D_*") {
     tq::FullStack fs(tq::FullStackOptions{
-        .sessions = 1, .context_length = 4096, .chunk_tokens = 32, .drafter = nullptr, .replay = true});
+        .sessions = 1,
+        .context_length = 4096,
+        .chunk_tokens = 32,
+        .drafter_head_vocab = 98304,
+        .drafter = nullptr,
+        .replay = true});
     CHECK_THROWS_AS((void)fs.stack().drafter(), std::logic_error);
     CHECK(fs.stack().memory().drafter_weights == 0);
+    CHECK(dt::drafter_head_vocab(fs.stack()) == static_cast<std::size_t>(fs.recipe().args().vocab_size));
     for (const auto& [id, bytes] : fs.traces().bytes) {
         CHECK(id.kind != SegmentId::Kind::D_A);
         CHECK(id.kind != SegmentId::Kind::D_B);
@@ -724,4 +730,93 @@ TEST_CASE(
     CHECK(sum_u64(prof.counts(drafter_layer)) - base40 == 24);
     CHECK(snapshot_backbone_counts(prof) == backbone_before);
     CHECK(bytes_equal(pol.heat(), heat_before));
+}
+
+TEST_CASE("drafter device: prefix head matches full-head argmax over prefix chunks bitwise") {
+    const auto host_argmax = [](std::span<const float> logits) -> std::int32_t {
+        std::size_t best = 0;
+        for (std::size_t i = 1; i < logits.size(); ++i) {
+            if (logits[i] > logits[best]) {
+                best = i;
+            }
+        }
+        return static_cast<std::int32_t>(best);
+    };
+
+    const std::vector<std::int32_t> prompt{100, 200, 300, 400};
+    const std::vector<std::int32_t> next_tok{200, 300, 400, 500};
+    const Step step{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::None};
+    const CatchUp cu{.session = 0, .first_row = 0, .rows = 4, .next_tokens = next_tok, .draft = true};
+    const std::vector<int> s0{0};
+    constexpr int kPrefixVocab = 98304;
+
+    std::size_t dv = 0;
+    std::vector<float> pref_logits_0;
+    std::vector<float> pref_logits_2;
+    std::vector<std::int32_t> pref_drafts(3);
+
+    {
+        tq::FullStack pf(tq::FullStackOptions{
+            .sessions = 1,
+            .context_length = 4096,
+            .chunk_tokens = 32,
+            .verify_rows = 4,
+            .drafter_head_vocab = kPrefixVocab,
+            .drafter = &shared_drafter_gguf(),
+            .replay = true});
+        const int vocab = pf.recipe().args().vocab_size;
+        dv = dt::drafter_head_vocab(pf.stack());
+        REQUIRE(dv >= static_cast<std::size_t>(kPrefixVocab));
+        REQUIRE(dv < static_cast<std::size_t>(vocab));
+
+        pf.reset(0);
+        pf.stack().run(step);
+        pf.stack().drafter().catch_up(std::span(&cu, 1));
+        pref_logits_0 = read_logits(pf.stack(), 0, static_cast<int>(dv));
+
+        pf.stack().drafter().draft(s0, 3, pref_drafts);
+        pref_logits_2 = read_logits(pf.stack(), 0, static_cast<int>(dv));
+
+        for (const std::int32_t tok : pref_drafts) {
+            CHECK(tok >= 0);
+            CHECK(static_cast<std::size_t>(tok) < dv);
+        }
+
+        // Zero step-time allocations with prefix active.
+        td::expect_no_allocation(td::device(), [&] {
+            pf.stack().drafter().catch_up(std::span(&cu, 1));
+            pf.stack().drafter().draft(s0, 3, pref_drafts);
+        });
+    }
+
+    // Reuse shared_drafter() (drafter_head_vocab = 0) as the full-head reference. Run eagerly because
+    // prior FullStack destructors (including pf above) call device.clear_program_cache(), invalidating
+    // shared_drafter()'s captured traces (bitwise (a) already verified eager == traced).
+    auto& full = *shared_drafter().fs;
+    const int vocab = full.recipe().args().vocab_size;
+    CHECK(dt::drafter_head_vocab(full.stack()) == static_cast<std::size_t>(vocab));
+    dt::set_replay(full.stack(), false);
+
+    full.reset(0);
+    full.stack().run(step);
+    full.stack().drafter().catch_up(std::span(&cu, 1));
+    const std::vector<float> full_logits_0 = read_logits(full.stack(), 0, vocab);
+
+    CHECK(bytes_equal(pref_logits_0, std::span(full_logits_0).first(dv)));
+    CHECK(pref_drafts[0] == host_argmax(std::span(full_logits_0).first(dv)));
+
+    // Feed pref_drafts[0..1] into the full-head stack to verify chained Draft 2 logits and argmax bitwise.
+    const std::vector<std::int32_t> chain{pref_drafts[0], pref_drafts[1]};
+    full.reset(0);
+    full.stack().run(step);
+    full.stack().drafter().catch_up(std::span(&cu, 1));
+    dt::set_drafter_chain_tokens(full.stack(), chain);
+    std::vector<std::int32_t> full_chained(3);
+    full.stack().drafter().draft(s0, 3, full_chained);
+    dt::set_drafter_chain_tokens(full.stack(), {});
+    const std::vector<float> full_logits_2 = read_logits(full.stack(), 0, vocab);
+    dt::set_replay(full.stack(), true);
+
+    CHECK(bytes_equal(pref_logits_2, std::span(full_logits_2).first(dv)));
+    CHECK(pref_drafts[2] == host_argmax(std::span(full_logits_2).first(dv)));
 }

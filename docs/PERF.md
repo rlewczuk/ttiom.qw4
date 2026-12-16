@@ -131,6 +131,19 @@ Measured on quiet `beha` (2026-12-16, `RelWithDebInfo`, 1 Session, 16k context, 
 | 21-row prompt part (32-row step) | 86.04 ms | 87.15 ms | **+1.12 ms** | `≤ +2.0 ms` |
 | Extra chunk-shape DRAM (`MemoryReport::drafter_fill`) | 0 B | **51,758,080 B (49.4 MiB)** | `+49.4 MiB` (`sweep_store` `+0 B`) | `≤ 64 MiB` |
 
+### Drafter head vocabulary prefix (`014-QW4-MTP/DRAFT-VOCAB`)
+
+Measured on quiet `ttb1` (2026-12-16, `RelWithDebInfo`, commit `7071f5d9`, `qwen4-35b-a3b-mxfp4.gguf` + `mtp-Qwen4-35B-A3B-Q8_0.gguf`, `--spec 3`, `--cold`, `ttiom-eval abba --kind speed --rounds 3`; 8k: committed `speed-prompt.ids.json`, 128k: `--set context_length=131072` with first 130,048 ids of `/v/data1/ttiom/teacher-qwen4/long/long.ids.json`; max end `load1` ≤ 2.77 across all 48 runs). Arm A is `qwen4.drafter.head_vocab=0` (7 bf16 `lm_head` chunks, 248,320 ids; chunk width 35,840 ids), Arm B is `qwen4.drafter.head_vocab=N`.
+
+| Context | N | Chunks (ids) | `decode_tok_s_rate` A / B (median) | `gain` | `noise` | `beyond_noise` | Mean Accepted Length A / B | Acceptance per pos A / B | Report |
+|---|---:|---|---:|---:|---:|---|---|---|---|
+| 8k | 65,536 | 2 / 7 (71,680) | 35.38 / 37.50 | +6.45 % | 1.49 % | true | 2.560 / 2.535 | 0.840, 0.550, 0.172 / 0.832, 0.535, 0.170 | `/v/data1/ttiom/eval/draft-vocab-8k-65536` |
+| 8k | **98,304** | **3 / 7 (107,520)** | **35.38 / 37.64** | **+6.56 %** | **1.42 %** | **true** | **2.560 / 2.560** | **0.840, 0.550, 0.172 / 0.840, 0.550, 0.172** | `/v/data1/ttiom/eval/draft-vocab-8k-98304` |
+| 128k | 65,536 | 2 / 7 (71,680) | 33.10 / 32.48 | −1.93 % | 1.40 % | true | 2.525 / 2.297 | 0.852, 0.475, 0.200 / 0.739, 0.405, 0.155 | `/v/data1/ttiom/eval/draft-vocab-128k-65536` |
+| 128k | **98,304** | **3 / 7 (107,520)** | **33.22 / 34.78** | **+5.19 %** | **1.40 %** | **true** | **2.525 / 2.500** | **0.852, 0.475, 0.200 / 0.833, 0.471, 0.198** | `/v/data1/ttiom/eval/draft-vocab-128k-98304` |
+
+**Decision: kept with default `qwen4.drafter.head_vocab = 98304`** (3 bf16 chunks = 107,520 ids): `gain > 0` and `beyond_noise` at both 8k (+6.56 %, zero acceptance loss) and 128k (+5.19 %, −0.025 mean accepted length). At 65,536 (2 chunks), the 128k acceptance drop (−0.228 mean accepted length) outweighed the smaller head (−1.93 %).
+
 ## Benchmark harness (`ttiom-eval matrix`, `abba`)
 
 ### Telemetry

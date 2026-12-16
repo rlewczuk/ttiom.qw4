@@ -180,6 +180,9 @@ FullStack::FullStack(const FullStackOptions& o) {
     if (o.drafter_hnorm) {
         config_.drafter_hnorm = *o.drafter_hnorm;
     }
+    if (o.drafter_head_vocab) {
+        config_.drafter_head_vocab = *o.drafter_head_vocab;
+    }
     ttiom::dense::MoeHook& moe = o.moe ? o.moe(*gguf_) : zero_;
     if (o.pool) {
         config_.pool = o.pool();

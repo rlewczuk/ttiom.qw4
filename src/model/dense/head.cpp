@@ -72,12 +72,35 @@ public:
                      : ttnn::Tensor()),
         chunks_(env.top_chunks(kHeadWeight)),
         matmul_(head_matmul(env, chunks_.front())),
+        drafter_chunks_(
+            (chunked_ || env.options.drafter == nullptr)
+                ? chunks_.size()
+                : drafter_head_chunks(
+                      env.options.drafter_head_vocab,
+                      chunks_.size(),
+                      static_cast<std::size_t>(matmul_.plan().chunk_tiles) * 32)),
+        drafter_vocab_(
+            drafter_chunks_ == chunks_.size()
+                ? vocab_
+                : std::min(vocab_, drafter_chunks_ * static_cast<std::size_t>(matmul_.plan().chunk_tiles) * 32)),
         logits_(logits_tensor(env, matmul_.plan().chunk_tiles, chunks_.size())),
         vocab_view_(
             dense::page_view(logits_, ttnn::Shape({1, 1, kHeadRows, static_cast<std::uint32_t>(env.args.vocab_size)}))),
+        drafter_vocab_view_(
+            drafter_chunks_ < chunks_.size()
+                ? dense::page_view(logits_, ttnn::Shape({1, 1, kHeadRows, static_cast<std::uint32_t>(drafter_vocab_)}))
+                : ttnn::Tensor()),
         logits_rm_(
             chunked_ ? ttnn::Tensor()
                      : zeros(env, kHeadRows, env.args.vocab_size, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR)),
+        drafter_logits_rm_(
+            drafter_chunks_ < chunks_.size() ? zeros(
+                                                   env,
+                                                   kHeadRows,
+                                                   static_cast<int>(drafter_vocab_),
+                                                   ttnn::DataType::FLOAT32,
+                                                   ttnn::Layout::ROW_MAJOR)
+                                             : ttnn::Tensor()),
         head_logits_(zeros(env, 1, env.args.vocab_size, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR)),
         argmax_out_(zeros(env, 1, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR)),
         argmax_rows_(
@@ -146,19 +169,31 @@ public:
             throw std::invalid_argument("qwen4 head: run_drafter slots out of range");
         }
         drafter_slots_ = slots;
-        matmul_.run(x, chunks_, outs_);
-        point("logits", layer, vocab_view_, env_.shape.rows);
-        ttnn::Tensor rm_view = (T == 1) ? head_logits_
-                                        : dense::page_view(
-                                              logits_rm_,
-                                              ttnn::Shape({1, 1, T, static_cast<std::uint32_t>(vocab_)}),
-                                              0,
-                                              ttnn::Layout::ROW_MAJOR);
         ttnn::Tensor am_view =
             (T == 1) ? argmax_out_
                      : dense::page_view(argmax_rows_, ttnn::Shape({1, 1, T, 1}), 0, ttnn::Layout::ROW_MAJOR);
-        ops::read_tile_rows(vocab_view_, rows, rm_view);
-        ttnn::argmax(rm_view, -1, true, std::nullopt, std::nullopt, am_view);
+        if (drafter_chunks_ < chunks_.size()) {
+            matmul_.run(x, chunks_.first(drafter_chunks_), std::span(outs_).first(drafter_chunks_));
+            point("logits", layer, drafter_vocab_view_, env_.shape.rows);
+            ttnn::Tensor rm_view = dense::page_view(
+                drafter_logits_rm_,
+                ttnn::Shape({1, 1, T, static_cast<std::uint32_t>(drafter_vocab_)}),
+                0,
+                ttnn::Layout::ROW_MAJOR);
+            ops::read_tile_rows(drafter_vocab_view_, rows, rm_view);
+            ttnn::argmax(rm_view, -1, true, std::nullopt, std::nullopt, am_view);
+        } else {
+            matmul_.run(x, chunks_, outs_);
+            point("logits", layer, vocab_view_, env_.shape.rows);
+            ttnn::Tensor rm_view = (T == 1) ? head_logits_
+                                            : dense::page_view(
+                                                  logits_rm_,
+                                                  ttnn::Shape({1, 1, T, static_cast<std::uint32_t>(vocab_)}),
+                                                  0,
+                                                  ttnn::Layout::ROW_MAJOR);
+            ops::read_tile_rows(vocab_view_, rows, rm_view);
+            ttnn::argmax(rm_view, -1, true, std::nullopt, std::nullopt, am_view);
+        }
         point("argmax", layer, am_view, slots);
     }
     void read_drafter_argmax(std::span<std::uint32_t> out) override {
@@ -180,17 +215,20 @@ public:
         if (chunked_) {
             throw std::logic_error("qwen4 head: read_drafter_logits requires R == 32");
         }
-        if (row < 0 || row >= drafter_slots_ || out.size() < vocab_) {
+        if (row < 0 || row >= drafter_slots_ || out.size() < drafter_vocab_) {
             throw std::invalid_argument("qwen4 head: read_drafter_logits row or buffer out of range");
         }
-        const std::size_t row_bytes = vocab_ * sizeof(float);
-        const ttnn::Tensor& src = (drafter_slots_ == 1) ? head_logits_ : logits_rm_;
+        const std::size_t row_bytes = drafter_vocab_ * sizeof(float);
+        const ttnn::Tensor& src = (drafter_chunks_ < chunks_.size()) ? drafter_logits_rm_
+                                  : (drafter_slots_ == 1)            ? head_logits_
+                                                                     : logits_rm_;
         ttnn::copy_to_host(
             env_.device.mesh_command_queue(0),
             src,
             reinterpret_cast<std::byte*>(out.data()),
             tt::tt_metal::BufferRegion(static_cast<std::size_t>(row) * row_bytes, row_bytes));
     }
+    std::size_t drafter_vocab() const override { return drafter_vocab_; }
 
 private:
     static ttnn::Tensor logits_tensor(StageEnv& env, std::uint32_t chunk_tiles, std::size_t chunks) {
@@ -231,14 +269,18 @@ private:
     ttnn::Tensor head_x_;                   // [1,1,32,2048] bf16 TILE: a chunk's head row in row 0; empty at R 32
     std::span<const ttnn::Tensor> chunks_;  // lm_head.weight in the Pack's chunks
     dense::ds::Linear matmul_;
-    ttnn::Tensor logits_;             // [1,1,32,chunk·chunks] fp32 TILE: the matmul's output, padding last
-    std::vector<ttnn::Tensor> outs_;  // its chunks' page views
-    ttnn::Tensor vocab_view_;         // [1,1,32,vocab]: its first pages
-    ttnn::Tensor logits_rm_;          // [1,1,32,vocab] fp32 ROW_MAJOR: fill()'s; empty at a chunk
-    ttnn::Tensor head_logits_;        // [1,1,1,vocab] fp32 ROW_MAJOR: the head row
-    ttnn::Tensor argmax_out_;         // [1,1,1,1] u32 ROW_MAJOR: its argmax
-    ttnn::Tensor argmax_rows_;        // [1,1,32,1] u32 ROW_MAJOR: HeadReadback's rows argmax; empty at a chunk
-    std::vector<ttnn::Tensor> rows_;  // [32] u32 row_table(n) for n = 1..32 (R 32), n = 1 (a chunk)
+    std::size_t drafter_chunks_;
+    std::size_t drafter_vocab_;
+    ttnn::Tensor logits_;              // [1,1,32,chunk·chunks] fp32 TILE: the matmul's output, padding last
+    std::vector<ttnn::Tensor> outs_;   // its chunks' page views
+    ttnn::Tensor vocab_view_;          // [1,1,32,vocab]: its first pages
+    ttnn::Tensor drafter_vocab_view_;  // [1,1,32,drafter_vocab]: prefix pages when drafter_chunks_ < chunks_.size()
+    ttnn::Tensor logits_rm_;           // [1,1,32,vocab] fp32 ROW_MAJOR: fill()'s; empty at a chunk
+    ttnn::Tensor drafter_logits_rm_;   // [1,1,32,drafter_vocab] fp32 ROW_MAJOR: prefix Drafter's; empty when full
+    ttnn::Tensor head_logits_;         // [1,1,1,vocab] fp32 ROW_MAJOR: the head row
+    ttnn::Tensor argmax_out_;          // [1,1,1,1] u32 ROW_MAJOR: its argmax
+    ttnn::Tensor argmax_rows_;         // [1,1,32,1] u32 ROW_MAJOR: HeadReadback's rows argmax; empty at a chunk
+    std::vector<ttnn::Tensor> rows_;   // [32] u32 row_table(n) for n = 1..32 (R 32), n = 1 (a chunk)
     std::optional<std::uint64_t> filled_step_;  // the step fill() last ran at; reset by run()
     int drafter_slots_ = kHeadRows;
     dense::HeadReadback readback_;

@@ -75,6 +75,7 @@ struct FullStackOptions {
     std::optional<std::string> fp32{};       // qwen4.fp32 in Config::model_keys; nullopt: the registry default
     std::optional<std::string> kv_format{};  // qwen4.kv_format likewise
     std::optional<std::string> drafter_hnorm{};
+    std::optional<int> drafter_head_vocab{};
     std::filesystem::path model_path{};  // empty: TTIOM_MODEL
     const GgufSet* drafter = nullptr;    // optional Drafter GgufSet (outlives FullStack)
     bool drafter_fill = false;           // dense::Config::drafter_fill

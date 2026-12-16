@@ -130,7 +130,10 @@ std::unique_ptr<Recipe> open_recipe(const GgufSet& set, const dense::Config& con
         set,
         config,
         fp32(config),
-        RecipeOptions{.drafter = drafter, .drafter_hnorm = parse_drafter_hnorm(config.drafter_hnorm)});
+        RecipeOptions{
+            .drafter = drafter,
+            .drafter_hnorm = parse_drafter_hnorm(config.drafter_hnorm),
+            .drafter_head_vocab = config.drafter_head_vocab});
 }
 
 std::unique_ptr<engram::HashPolicy> engram_policy(const GgufSet& set) {

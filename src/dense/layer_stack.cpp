@@ -1438,6 +1438,10 @@ void read_drafter_logits(LayerStack& stack, int row, std::span<float> out) {
     rt.drafter_program->head().read_drafter_logits(row, out);
 }
 
+std::size_t drafter_head_vocab(LayerStack& stack) {
+    return Access::runtime(stack).shape(kDecodeRows).program->head().drafter_vocab();
+}
+
 void set_drafter_chain_tokens(LayerStack& stack, std::span<const std::int32_t> tokens) {
     Access::runtime(stack).drafter_chain_tokens.assign(tokens.begin(), tokens.end());
 }

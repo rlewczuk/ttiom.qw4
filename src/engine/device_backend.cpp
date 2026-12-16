@@ -74,6 +74,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.fp32 = c.get_string("qwen4.fp32");
     p.dense.kv_format = c.get_string("qwen4.kv_format");
     p.dense.drafter_hnorm = c.get_string("qwen4.drafter.hnorm");
+    p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
     p.device.command_queues = 2;

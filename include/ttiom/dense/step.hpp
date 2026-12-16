@@ -43,11 +43,13 @@ struct Config {
     // A prefill Step of one Session may have up to this many rows, run as a Prefill Sweep of chunks of chunk_tokens
     // (docs/architecture.md § 3.2): a multiple of chunk_tokens, at least chunk_tokens. 0 or chunk_tokens: no sweep.
     int sweep_tokens = 0;
-    // Qwen4 stage precision (qwen4.fp32), QSA KV format (qwen4.kv_format) and Drafter hidden norm
-    // (qwen4.drafter.hnorm), populated from engine::Config.
+    // Qwen4 stage precision (qwen4.fp32), QSA KV format (qwen4.kv_format), Drafter hidden norm
+    // (qwen4.drafter.hnorm), and Drafter head vocabulary prefix (qwen4.drafter.head_vocab; 0: full vocabulary),
+    // populated from engine::Config.
     std::string fp32 = "hc,qsa,indexer,router";
     std::string kv_format = "bfp8_b";
     std::string drafter_hnorm = "flat";
+    int drafter_head_vocab = 0;
     // Optional worker pool for host routing on chunk shapes (>= 128 rows); must outlive the stack and be idle during
     // route_rows (between A_L's readback and moe.route).
     host::ThreadPool* pool = nullptr;

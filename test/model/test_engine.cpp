@@ -721,6 +721,7 @@ TEST_SUITE("spec") {
         };
         const ttiom::engine::Config cfg1_0 = make_cfg(1, 0);
         const ttiom::engine::Config cfg1_3 = make_cfg(1, 3);
+        CHECK(cfg1_3.get_int("qwen4.drafter.head_vocab") == 98304);
         const ttiom::engine::Config cfg4_0 = make_cfg(4, 0);
         const ttiom::engine::Config cfg4_3 = make_cfg(4, 3);
         q::pin_step_thread(cfg1_0);
@@ -833,6 +834,7 @@ TEST_SUITE("spec") {
         };
         const ttiom::engine::Config cfg1_0 = make_cfg(1, 0);
         const ttiom::engine::Config cfg1_3 = make_cfg(1, 3);
+        CHECK(cfg1_3.get_int("qwen4.drafter.head_vocab") == 98304);
         const ttiom::engine::Config cfg4_0 = make_cfg(4, 0);
         const ttiom::engine::Config cfg4_3 = make_cfg(4, 3);
         q::pin_step_thread(cfg1_0);

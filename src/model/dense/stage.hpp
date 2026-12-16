@@ -61,6 +61,7 @@ struct RecipeOptions {
     // count; null: no Drafter. Its dense weights load after the Backbone's (Recipe::drafter_weights).
     const GgufSet* drafter = nullptr;
     DrafterHnorm drafter_hnorm = DrafterHnorm::flat;
+    int drafter_head_vocab = 0;
 };
 
 // run only enqueues (no host I/O, no allocation); tables, in the host phase, fills the stage's own step tables for

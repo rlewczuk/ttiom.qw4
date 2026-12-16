@@ -111,6 +111,9 @@ const std::vector<KeyDef>& engine_keys() {
         {"qwen4.fp32", Kind::subset, "hc,qsa,indexer,router", 0, 0, {"hc", "qsa", "indexer", "router"}},
         // Drafter pre-fc hidden norm layout (models::qwen4::parse_drafter_hnorm): measurement knob for QUALITY-BENCH.
         {"qwen4.drafter.hnorm", Kind::enumeration, "flat", 0, 0, {"flat", "per_stream"}},
+        // Drafter head vocabulary prefix in ids (0: full vocabulary); runs ceil(N / chunk_vocab) lm_head chunks.
+        // Default 98,304 (3 bf16 chunks = 107,520 ids): wins at 8k (+6.56%) and 128k (+5.19%), docs/PERF.md.
+        {"qwen4.drafter.head_vocab", Kind::integer, 98304, 0},
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},

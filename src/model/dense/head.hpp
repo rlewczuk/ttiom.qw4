@@ -7,11 +7,29 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <memory>
+#include <stdexcept>
 
 #include "model/dense/stage.hpp"
 
 namespace ttiom::models::qwen4 {
+
+// Number of lm_head chunks the Drafter runs for qwen4.drafter.head_vocab = head_vocab (0: all total_chunks).
+inline std::size_t drafter_head_chunks(int head_vocab, std::size_t total_chunks, std::size_t chunk_vocab) {
+    if (head_vocab < 0) {
+        throw std::invalid_argument("qwen4.drafter.head_vocab: must be >= 0");
+    }
+    if (head_vocab == 0) {
+        return total_chunks;
+    }
+    if (chunk_vocab == 0) {
+        throw std::invalid_argument("qwen4.drafter.head_vocab: chunk_vocab must be > 0");
+    }
+    const std::size_t n = static_cast<std::size_t>(head_vocab);
+    return std::min(1 + (n - 1) / chunk_vocab, total_chunks);
+}
 
 // streams → attn_x32 (point final.x) and attn_x over R rows, on `share`'s scratch (a GR read of the same program).
 std::unique_ptr<Stage> make_final_mix(StageEnv&, const Stage* share);

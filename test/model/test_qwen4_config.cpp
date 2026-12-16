@@ -22,6 +22,7 @@
 #include <nlohmann/json.hpp>
 
 #include "engine/support/strict.hpp"
+#include "model/dense/head.hpp"
 #include "model/dense/precision.hpp"
 #include "model/dense/stage.hpp"
 #include "model/fp32.hpp"
@@ -288,6 +289,46 @@ TEST_SUITE("qwen4-config") {
         }
     }
 
+    TEST_CASE("qwen4.drafter.head_vocab: default 98304, accepts >= 0, rejects negative/non-int, chunk rounding") {
+        const Config d = qwen_config({});
+        CHECK(d.get_int("qwen4.drafter.head_vocab") == 98304);
+        CHECK(d.source("qwen4.drafter.head_vocab") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.drafter.head_vocab"] == 98304);
+        CHECK(de["source"]["qwen4.drafter.head_vocab"] == "default");
+
+        for (const int n : {0, 65536, 98304}) {
+            CAPTURE(n);
+            const Config s = qwen_config({"qwen4.drafter.head_vocab=" + std::to_string(n)});
+            CHECK(s.get_int("qwen4.drafter.head_vocab") == n);
+            CHECK(s.source("qwen4.drafter.head_vocab") == Source::set);
+            const json se = event_of(s);
+            CHECK(se["config"]["qwen4.drafter.head_vocab"] == n);
+            CHECK(se["source"]["qwen4.drafter.head_vocab"] == "set");
+        }
+
+        for (const char* bad : {"-1", "abc", "1.5"}) {
+            CAPTURE(bad);
+            const ConfigError e =
+                error_of([&] { (void)qwen_config({std::string("qwen4.drafter.head_vocab=") + bad}); });
+            CHECK(e.key() == "qwen4.drafter.head_vocab");
+            CHECK(std::string(e.what()).find("qwen4.drafter.head_vocab") != std::string::npos);
+        }
+
+        CHECK(ttiom::dense::Config{}.drafter_head_vocab == 0);
+        // 7 bf16 chunks of 35,840 ids each (248,320 vocab).
+        CHECK(qwen4::drafter_head_chunks(0, 7, 35840) == 7);
+        CHECK(qwen4::drafter_head_chunks(1, 7, 35840) == 1);
+        CHECK(qwen4::drafter_head_chunks(35840, 7, 35840) == 1);
+        CHECK(qwen4::drafter_head_chunks(35841, 7, 35840) == 2);
+        CHECK(qwen4::drafter_head_chunks(65536, 7, 35840) == 2);
+        CHECK(qwen4::drafter_head_chunks(98304, 7, 35840) == 3);
+        CHECK(qwen4::drafter_head_chunks(248320, 7, 35840) == 7);
+        CHECK(qwen4::drafter_head_chunks(500000, 7, 35840) == 7);
+        CHECK_THROWS_AS((void)qwen4::drafter_head_chunks(-1, 7, 35840), std::invalid_argument);
+        CHECK_THROWS_AS((void)qwen4::drafter_head_chunks(65536, 7, 0), std::invalid_argument);
+    }
+
     TEST_CASE(
         "build/ttiom --print-config --fake-backend: a bad qwen4.fp32 or retired host.form is one fatal "
         "bad_config, exit 2") {
@@ -296,6 +337,7 @@ TEST_SUITE("qwen4-config") {
             {"qwen4.fp32=gdn"},
             {"qwen4.fp32=hc,hc"},
             {"qwen4.drafter.hnorm=bogus"},
+            {"qwen4.drafter.head_vocab=-1"},
             {"host.form=q4"},
         };
         std::vector<std::unique_ptr<Subprocess>> runs;  // started together, then collected

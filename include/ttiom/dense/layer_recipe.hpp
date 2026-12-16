@@ -68,10 +68,12 @@ public:
     virtual void read_drafter_argmax(std::span<std::uint32_t> /*out*/) {
         throw std::logic_error("HeadStage::read_drafter_argmax: not supported");
     }
-    // Host, after run_drafter: read back one row (0..31) of logits_rm into out (size >= vocab).
+    // Host, after run_drafter: read back one row (0..31) of logits_rm into out (size >= drafter_vocab()).
     virtual void read_drafter_logits(int /*row*/, std::span<float> /*out*/) {
         throw std::logic_error("HeadStage::read_drafter_logits: not supported");
     }
+    // Vocabulary width scored by run_drafter (full vocab when prefix is off, else prefix chunks' width).
+    virtual std::size_t drafter_vocab() const { throw std::logic_error("HeadStage::drafter_vocab: not supported"); }
 };
 
 // One per shape, the Runtime's; the program's stages read the per-step fields.

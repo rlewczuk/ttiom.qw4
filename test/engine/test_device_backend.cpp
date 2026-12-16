@@ -203,6 +203,7 @@ TEST_SUITE("device") {
         CHECK(p.spec == 0);
         CHECK(p.dense.context_length == 131072);
         CHECK(p.dense.chunk_tokens == 2048);
+        CHECK(p.dense.drafter_head_vocab == 98304);
         CHECK(p.device.device_id == 0);
         CHECK(p.device.trace_region_bytes == 256 * kMiB);
         CHECK(p.device.command_queues == 2);
@@ -293,12 +294,14 @@ TEST_SUITE("device") {
             "log.level=debug",
             "perf.breakdown=false",
             "perf.sync_segments=true",
+            "qwen4.drafter.head_vocab=65536",
         });
         const DeviceParams p = device_params(c);
         CHECK(p.model == std::filesystem::path("/m.gguf"));
         CHECK(p.spec == 4);
         CHECK(p.dense.context_length == 4096);
         CHECK(p.dense.chunk_tokens == 512);
+        CHECK(p.dense.drafter_head_vocab == 65536);
         CHECK(p.device.device_id == 1);
         CHECK(p.reader.cards == std::vector<int>{1});
         CHECK(p.reader.calibration_file == std::filesystem::path("/tmp/cal.json"));
