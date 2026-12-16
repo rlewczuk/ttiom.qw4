@@ -30,6 +30,7 @@
 
 #include "dense/cpu_mask.hpp"
 #include "engine/cache_reads.hpp"
+#include "engine/draft_path.hpp"
 #include "engine/events.hpp"
 #include "ttiom/engine/kv_policy.hpp"
 #include "memory_ledger.hpp"
@@ -37,6 +38,7 @@
 #include "model/model.hpp"
 #include "moe/adapters.hpp"
 #include "ttiom/cache/expert_cache.hpp"
+#include "ttiom/dense/drafter.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/engine/backend.hpp"
@@ -64,6 +66,7 @@ DeviceParams device_params(const Config& c) {
     DeviceParams p;
     p.model = c.get_string("model");
     p.drafter = c.get_string("drafter");
+    p.spec = static_cast<int>(c.get_int("spec"));
     p.sessions = static_cast<int>(c.get_int("sessions"));
     p.dense.sessions = kv_sets(c);
     p.dense.context_length = c.get_int("context_length");
@@ -537,6 +540,7 @@ public:
         check_session(session);
         check_feed(session, ids, "prefill");
         check_written(session, "prefill");
+        check_uncommitted(session, "prefill");
         if (ids.size() > static_cast<std::size_t>(dense::sweep_rows(p_.dense))) {
             throw std::invalid_argument(
                 "prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than prefill.sweep_tokens " +
@@ -567,13 +571,23 @@ public:
             .positions = std::span<const std::int64_t>(row_positions_).first(n),
             .modes = std::span<const dense::Mode>(row_modes_).first(n)});
         reach_->fed(session, static_cast<std::int64_t>(n));
+        ++step_seq_;
+        last_step_is_chunk_ = true;
         last_row_.fill(-1);
-        last_row_[static_cast<std::size_t>(session)] = static_cast<int>(n) - 1;
+        const auto u = static_cast<std::size_t>(session);
+        last_row_[u] = static_cast<int>(n) - 1;
+        if (draft_length_ > 0) {
+            fed_step_seq_[u] = step_seq_;
+            fed_first_row_[u] = -1;
+            fed_rows_[u] = 1;
+            fed_successors_[u].clear();
+        }
     }
 
     // Also on a cancel: MoeStep counts the prompt's rows until it (DEVICE plan decision 2).
     void end_prompt(std::int32_t session, bool /*completed*/, std::int64_t /*prompt_tokens*/) override {
         check_session(session);
+        check_uncommitted(session, "end_prompt");
         moe_->end_prompt(session);
     }
 
@@ -637,6 +651,7 @@ public:
             }
             seen |= 1U << s;
             check_written(s, "sample");
+            check_uncommitted(s, "sample");
             const int row = last_row_[static_cast<std::size_t>(s)];
             if (row < 0) {
                 throw std::logic_error("sample: session " + std::to_string(s) + " has no row in the last step");
@@ -646,6 +661,243 @@ public:
         const std::vector<std::int32_t> ids =
             stack_->sample(std::span<const dense::RowSample>(samples_).first(rows.size()));
         std::copy(ids.begin(), ids.end(), out.begin());
+    }
+
+    void verify(std::span<const VerifyRow> rows, std::span<Verdict> out) override {
+        if (draft_length_ == 0) {
+            throw std::logic_error("DeviceBackend::verify: speculation is off");
+        }
+        if (out.size() != rows.size()) {
+            throw std::invalid_argument(
+                "DeviceBackend::verify: " + std::to_string(out.size()) + " verdicts for " +
+                std::to_string(rows.size()) + " rows");
+        }
+        const std::size_t words = (static_cast<std::size_t>(logit_columns_) + 63) / 64;
+        std::uint32_t seen = 0;
+        for (const VerifyRow& r : rows) {
+            check_session(r.session);
+            if ((seen >> r.session & 1U) != 0) {
+                throw std::invalid_argument("DeviceBackend::verify: two rows of session " + std::to_string(r.session));
+            }
+            seen |= 1U << r.session;
+            check_written(r.session, "verify");
+            const auto u = static_cast<std::size_t>(r.session);
+            if (!verify_pending_[u] || verified_[u]) {
+                throw std::logic_error(
+                    "DeviceBackend::verify: session " + std::to_string(r.session) + " has no unverified window");
+            }
+            const std::size_t n = verify_ids_[u].size();
+            if (r.drafts.size() != n - 1 || !std::equal(r.drafts.begin(), r.drafts.end(), verify_ids_[u].begin() + 1)) {
+                throw std::invalid_argument("DeviceBackend::verify: drafts do not match the verify window");
+            }
+            if (!r.allowed.empty() && r.allowed.size() != n * words) {
+                throw std::invalid_argument(
+                    "DeviceBackend::verify: " + std::to_string(r.allowed.size()) + " mask words, not " +
+                    std::to_string(n * words));
+            }
+            if (!r.penalties.empty() && r.penalties.size() != n) {
+                throw std::invalid_argument(
+                    "DeviceBackend::verify: " + std::to_string(r.penalties.size()) + " penalties, not " +
+                    std::to_string(n));
+            }
+        }
+        if (rows.empty()) {
+            return;
+        }
+        const perf::TopScope scope(
+            &breakdown_, perf::Part::verify, perf::part_bit(perf::Part::sync) | perf::part_bit(perf::Part::sampling));
+        const auto is_unconstrained_greedy = [](const VerifyRow& r) {
+            if (r.sampling.temperature != 0.0f || !r.allowed.empty()) {
+                return false;
+            }
+            for (const Penalties& p : r.penalties) {
+                if (p.presence != 0.0f || p.frequency != 0.0f) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        std::vector<std::size_t> greedy_idx;
+        std::vector<dense::RowSample> greedy_entries;
+        for (std::size_t idx = 0; idx < rows.size(); ++idx) {
+            const VerifyRow& r = rows[idx];
+            if (!is_unconstrained_greedy(r)) {
+                continue;
+            }
+            greedy_idx.push_back(idx);
+            const auto u = static_cast<std::size_t>(r.session);
+            const std::size_t n = r.drafts.size() + 1;
+            for (std::size_t i = 0; i < n; ++i) {
+                greedy_entries.push_back(dense::RowSample{
+                    .row = verify_first_row_[u] + static_cast<int>(i),
+                    .sampling = {.temperature = 0.0f},
+                    .index = static_cast<std::int64_t>(r.step + static_cast<std::uint64_t>(i))});
+            }
+        }
+        if (!greedy_entries.empty()) {
+            const std::vector<std::int32_t> ids = stack_->sample(greedy_entries);
+            std::size_t at = 0;
+            for (const std::size_t idx : greedy_idx) {
+                const VerifyRow& r = rows[idx];
+                const auto u = static_cast<std::size_t>(r.session);
+                const detail::Acceptance acc =
+                    detail::accept(r.drafts, [&](int i) { return ids[at + static_cast<std::size_t>(i)]; });
+                at += r.drafts.size() + 1;
+                verified_[u] = true;
+                verify_accepted_[u] = acc.accepted;
+                out[idx] = {.accepted = acc.accepted, .next = acc.next};
+            }
+        }
+        for (std::size_t idx = 0; idx < rows.size(); ++idx) {
+            const VerifyRow& r = rows[idx];
+            if (is_unconstrained_greedy(r)) {
+                continue;
+            }
+            const auto u = static_cast<std::size_t>(r.session);
+            const detail::Acceptance acc = detail::accept(r.drafts, [&](int i) -> std::int32_t {
+                const auto ui = static_cast<std::size_t>(i);
+                const SampleRow sr{
+                    .session = r.session,
+                    .sampling = r.sampling,
+                    .step = r.step + static_cast<std::uint64_t>(i),
+                    .allowed =
+                        r.allowed.empty() ? std::span<const std::uint64_t>{} : r.allowed.subspan(ui * words, words),
+                    .penalties = r.penalties.empty() ? Penalties{} : r.penalties[ui]};
+                const dense::RowSample e = dense_row_sample(sr, verify_first_row_[u] + i, sample_counts_[0]);
+                return stack_->sample(std::span<const dense::RowSample>(&e, 1))[0];
+            });
+            verified_[u] = true;
+            verify_accepted_[u] = acc.accepted;
+            out[idx] = {.accepted = acc.accepted, .next = acc.next};
+        }
+    }
+
+    void commit(std::int32_t session, std::int32_t rows) override {
+        if (draft_length_ == 0) {
+            throw std::logic_error("DeviceBackend::commit: speculation is off");
+        }
+        check_session(session);
+        check_written(session, "commit");
+        const auto u = static_cast<std::size_t>(session);
+        if (!verify_pending_[u] || !verified_[u]) {
+            throw std::logic_error(
+                "DeviceBackend::commit: session " + std::to_string(session) + " has no verified window to commit");
+        }
+        if (rows < 1 || rows > verify_accepted_[u] + 1) {
+            throw std::invalid_argument(
+                "DeviceBackend::commit: " + std::to_string(rows) + " rows outside 1.." +
+                std::to_string(verify_accepted_[u] + 1));
+        }
+        const perf::TopScope scope(&breakdown_, perf::Part::verify, 0);
+        stack_->commit(session, rows);
+        reach_->fed(session, rows);
+        stack_->keep_pending(session, verify_first_row_[u] + rows - 1);
+        verify_pending_[u] = false;
+        verified_[u] = false;
+        fed_step_seq_[u] = step_seq_;
+        fed_first_row_[u] = verify_first_row_[u];
+        fed_rows_[u] = rows;
+        fed_successors_[u].assign(verify_ids_[u].begin() + 1, verify_ids_[u].begin() + rows);
+    }
+
+    void draft(std::span<const DraftWant> wants, std::span<std::int32_t> out) override {
+        if (draft_length_ == 0) {
+            throw std::logic_error("DeviceBackend::draft: speculation is off");
+        }
+        std::uint32_t seen = 0;
+        std::size_t total = 0;
+        for (const DraftWant& w : wants) {
+            check_session(w.session);
+            if ((seen >> w.session & 1U) != 0) {
+                throw std::invalid_argument("DeviceBackend::draft: two wants of session " + std::to_string(w.session));
+            }
+            seen |= 1U << w.session;
+            check_written(w.session, "draft");
+            check_uncommitted(w.session, "draft");
+            if (w.count < 0 || w.count > draft_length_) {
+                throw std::invalid_argument(
+                    "DeviceBackend::draft: count " + std::to_string(w.count) + " outside 0.." +
+                    std::to_string(draft_length_));
+            }
+            if (w.next < 0 || w.next >= logit_columns_) {
+                throw std::invalid_argument(
+                    "DeviceBackend::draft: next id " + std::to_string(w.next) + " outside vocabulary " +
+                    std::to_string(logit_columns_));
+            }
+            total += static_cast<std::size_t>(w.count);
+        }
+        if (out.size() != total) {
+            throw std::invalid_argument(
+                "DeviceBackend::draft: " + std::to_string(out.size()) + " outputs for " + std::to_string(total) +
+                " drafts");
+        }
+        if (wants.empty()) {
+            return;
+        }
+        const perf::TopScope scope(&breakdown_, perf::Part::drafter, 0);
+        std::vector<std::int32_t> next_tokens_buf;
+        std::vector<std::size_t> offsets(wants.size());
+        std::vector<int> counts(wants.size());
+        std::vector<bool> from_pending(wants.size());
+        for (std::size_t i = 0; i < wants.size(); ++i) {
+            const DraftWant& w = wants[i];
+            const auto u = static_cast<std::size_t>(w.session);
+            const bool in_streams = !last_step_is_chunk_ && fed_step_seq_[u] == step_seq_ && fed_rows_[u] > 0;
+            from_pending[i] = !in_streams;
+            offsets[i] = next_tokens_buf.size();
+            if (in_streams) {
+                next_tokens_buf.insert(next_tokens_buf.end(), fed_successors_[u].begin(), fed_successors_[u].end());
+                next_tokens_buf.push_back(w.next);
+                counts[i] = fed_rows_[u];
+            } else {
+                next_tokens_buf.push_back(w.next);
+                counts[i] = 1;
+            }
+        }
+        std::vector<dense::CatchUp> catch_ups;
+        catch_ups.reserve(wants.size());
+        std::vector<int> draft_sessions;
+        int max_k = 0;
+        for (std::size_t i = 0; i < wants.size(); ++i) {
+            const DraftWant& w = wants[i];
+            const auto u = static_cast<std::size_t>(w.session);
+            catch_ups.push_back(dense::CatchUp{
+                .session = w.session,
+                .first_row = from_pending[i] ? 0 : fed_first_row_[u],
+                .rows = counts[i],
+                .next_tokens = std::span<const std::int32_t>(next_tokens_buf)
+                                   .subspan(offsets[i], static_cast<std::size_t>(counts[i])),
+                .draft = w.count > 0,
+                .from_pending = from_pending[i]});
+            if (w.count > 0) {
+                draft_sessions.push_back(w.session);
+                max_k = std::max(max_k, static_cast<int>(w.count));
+            }
+        }
+        stack_->drafter().catch_up(catch_ups);
+        if (!draft_sessions.empty()) {
+            std::vector<std::int32_t> buf(draft_sessions.size() * static_cast<std::size_t>(max_k));
+            stack_->drafter().draft(draft_sessions, max_k, buf);
+            std::size_t at = 0;
+            std::size_t di = 0;
+            for (const DraftWant& w : wants) {
+                if (w.count > 0) {
+                    const std::size_t base = di * static_cast<std::size_t>(max_k);
+                    std::copy_n(
+                        buf.begin() + static_cast<std::ptrdiff_t>(base),
+                        w.count,
+                        out.begin() + static_cast<std::ptrdiff_t>(at));
+                    at += static_cast<std::size_t>(w.count);
+                    ++di;
+                }
+            }
+        }
+        for (const DraftWant& w : wants) {
+            const auto u = static_cast<std::size_t>(w.session);
+            fed_step_seq_[u] = 0;
+            fed_rows_[u] = 0;
+            fed_successors_[u].clear();
+        }
     }
 
     Picks session_picks(std::int32_t session) const override {
@@ -710,12 +962,14 @@ public:
         check_session(s);
         check_rows("read_rows", first, end, stack_->position(s), out.size());
         check_written(s, "read_rows");
+        check_uncommitted(s, "read_rows");
         stack_->read_rows(s, first, end, out);
     }
 
     void write_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<const std::byte> in) override {
         check_session(s);
         check_rows("write_rows", first, end, p_.dense.context_length, in.size());
+        check_uncommitted(s, "write_rows");
         stack_->write_rows(s, first, end, in);
         written_[static_cast<std::size_t>(s)] = true;
     }
@@ -729,6 +983,7 @@ public:
                 "DeviceBackend::read_point: " + std::to_string(out.size()) + " bytes, not " + std::to_string(want));
         }
         check_written(s, "read_point");
+        check_uncommitted(s, "read_point");
         stack_->read_point(s, R, out, source);
     }
 
@@ -737,6 +992,7 @@ public:
     void restore(
         std::int32_t s, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point) override {
         check_session(s);
+        check_uncommitted(s, "restore");
         if (R < 0 || R >= p_.dense.context_length) {
             throw std::invalid_argument(
                 "DeviceBackend::restore: R " + std::to_string(R) + " outside [0, " +
@@ -752,6 +1008,7 @@ public:
                 std::to_string(kv_policy_->point_bytes(R)));
         }
         const std::uint32_t source = point.empty() && R != 0 ? reach_->source(s, R) : 0;
+        ++step_seq_;
         last_row_.fill(-1);  // a restore ends the last step for every Session (backend.hpp)
         if (R == 0) {
             reset(s);
@@ -792,9 +1049,12 @@ private:
                 drafter_ = &*main_;
             }
         });
-        if (drafter_ == nullptr) {
+        if (p_.spec > 0 && drafter_ == nullptr) {
             notices_.warning("no_drafter", "no Drafter: no blk.40.* in --model and no --drafter; speculation off");
         }
+        draft_length_ = drafter_ != nullptr ? p_.spec : 0;
+        p_.dense.verify_rows = draft_length_ > 0 ? draft_length_ + 1 : 0;
+        p_.dense.drafter_fill = draft_length_ > 0;
         p_.moe.drafter = drafter_;
         // Before the device opens: a GGUF unlike the Model's description refuses.
         recipe_ = at_step("recipe", [&] { return models::qwen4::open_recipe(*main_, p_.dense, drafter_); });
@@ -861,7 +1121,7 @@ private:
             device_ = dense::open_device(p_.device);
             dram_after_open_ = dram_bytes(*device_);
         });
-        rows_ = p_.dense.sessions > 1;
+        rows_ = p_.dense.sessions > 1 || draft_length_ > 0;
         const std::string stack_step = rows_ ? "layer_stack (sessions=" + std::to_string(p_.dense.sessions) +
                                                    ", context_length=" + std::to_string(p_.dense.context_length) + ")"
                                              : std::string("layer_stack");
@@ -931,7 +1191,8 @@ private:
                 .prompt_cache_ssd_dirs =
                     prompt_cache_host_.bytes == 0 ? std::vector<PromptCacheDir>{} : prompt_cache_dirs_,
                 .model = std::string(models::qwen4::kServedName),
-                .restore_ids = models::qwen4::constants().restore_ids};
+                .restore_ids = models::qwen4::constants().restore_ids,
+                .draft_length = draft_length_};
         });
         if (const DrafterExperts* experts = moe_->drafter_experts()) {
             notices_.diag(
@@ -1061,6 +1322,7 @@ private:
             seen |= 1U << part.session;
             check_part(part);
             check_written(part.session, "window");
+            check_uncommitted(part.session, "window");
             n += part.ids.size();
             score = score || part.kind == PartKind::score;
         }
@@ -1069,11 +1331,15 @@ private:
         }
         std::size_t r = 0;
         last_row_.fill(-1);
+        std::array<int, dense::kMaxSessions> part_first_row{};
+        part_first_row.fill(-1);
         for (const Part& part : parts) {
             const std::int64_t start = stack_->position(part.session);
-            const dense::Mode mode = part.kind == PartKind::decode  ? dense::Mode::Decode
-                                     : part.kind == PartKind::score ? dense::Mode::Score
-                                                                    : dense::Mode::Prefill;
+            const dense::Mode mode = part.kind == PartKind::decode   ? dense::Mode::Decode
+                                     : part.kind == PartKind::score  ? dense::Mode::Score
+                                     : part.kind == PartKind::verify ? dense::Mode::Verify
+                                                                     : dense::Mode::Prefill;
+            part_first_row[static_cast<std::size_t>(part.session)] = static_cast<int>(r);
             for (std::size_t i = 0; i < part.ids.size(); ++i, ++r) {
                 row_tokens_[r] = part.ids[i];
                 row_sessions_[r] = part.session;
@@ -1081,7 +1347,9 @@ private:
                 row_modes_[r] = mode;
                 logit_rows_[r] = part.kind == PartKind::score ? 1 : 0;
             }
-            last_row_[static_cast<std::size_t>(part.session)] = static_cast<int>(r) - 1;
+            if (part.kind != PartKind::verify) {
+                last_row_[static_cast<std::size_t>(part.session)] = static_cast<int>(r) - 1;
+            }
         }
         stack_->run(dense::Step{
             .mode = row_modes_[0],
@@ -1093,8 +1361,30 @@ private:
             .modes = std::span<const dense::Mode>(row_modes_).first(n),
             .logit_rows =
                 score ? std::span<const std::uint8_t>(logit_rows_).first(n) : std::span<const std::uint8_t>{}});
+        ++step_seq_;
+        last_step_is_chunk_ = false;
         for (const Part& part : parts) {
+            const auto u = static_cast<std::size_t>(part.session);
+            if (part.kind == PartKind::verify) {
+                verify_pending_[u] = true;
+                verified_[u] = false;
+                verify_accepted_[u] = 0;
+                verify_first_row_[u] = part_first_row[u];
+                verify_ids_[u].assign(part.ids.begin(), part.ids.end());
+                continue;
+            }
             reach_->fed(part.session, static_cast<std::int64_t>(part.ids.size()));
+            if (draft_length_ > 0) {
+                if (part.kind == PartKind::decode) {
+                    stack_->keep_pending(part.session, last_row_[u]);
+                }
+                if (part.kind == PartKind::decode || part.kind == PartKind::prompt) {
+                    fed_step_seq_[u] = step_seq_;
+                    fed_first_row_[u] = last_row_[u];
+                    fed_rows_[u] = 1;
+                    fed_successors_[u].clear();
+                }
+            }
         }
         if (!score) {
             return;
@@ -1118,7 +1408,17 @@ private:
             trace_->flush();  // REQUESTS calls no save_profile() then, which flushes it otherwise
         }
         moe_->reset(session);
-        last_row_[static_cast<std::size_t>(session)] = -1;
+        const auto u = static_cast<std::size_t>(session);
+        last_row_[u] = -1;
+        verify_pending_[u] = false;
+        verified_[u] = false;
+        verify_accepted_[u] = 0;
+        verify_first_row_[u] = -1;
+        verify_ids_[u].clear();
+        fed_step_seq_[u] = 0;
+        fed_first_row_[u] = -1;
+        fed_rows_[u] = 0;
+        fed_successors_[u].clear();
     }
 
     // The write-then-restore rule (KV-BACKEND decision 3): after write_rows only write_rows, restore and reset.
@@ -1127,6 +1427,15 @@ private:
             throw std::logic_error(
                 std::string("DeviceBackend::") + call + ": session " + std::to_string(session) +
                 " has rows written since its last restore or reset");
+        }
+    }
+
+    // Uncommitted Verify Window rule (backend.hpp): until commit() or reset(), only verify() then commit() may follow.
+    void check_uncommitted(std::int32_t session, const char* call) const {
+        if (verify_pending_[static_cast<std::size_t>(session)]) {
+            throw std::logic_error(
+                std::string("DeviceBackend::") + call + ": session " + std::to_string(session) +
+                " has an uncommitted verify window");
         }
     }
 
@@ -1155,10 +1464,26 @@ private:
     }
 
     // A part's limits: score 1-16 ids with ids × vocab logits, decode and prompt parts without; a decode part 1 id
-    // and a prompt part 1-32 at sessions > 1 (docs/architecture.md § 8.1.2 rule 4), 1-16 ids at sessions = 1 (v1).
+    // and a prompt part 1-32 at sessions > 1 (docs/architecture.md § 8.1.2 rule 4), 1-16 ids at sessions = 1 (v1);
+    // a verify part 2 .. draft_length + 1 ids (at most 32) without logits.
     void check_part(const Part& part) const {
         if (part.kind == PartKind::verify) {
-            throw std::logic_error("window: verify parts require a Drafter");
+            if (draft_length_ == 0) {
+                throw std::logic_error("window: verify parts require a Drafter");
+            }
+            check_feed(part.session, part.ids, "window");
+            const std::size_t max_verify =
+                std::min<std::size_t>(kStepRows, static_cast<std::size_t>(draft_length_) + 1);
+            if (part.ids.size() < 2 || part.ids.size() > max_verify) {
+                throw std::invalid_argument(
+                    "window: a verify part of " + std::to_string(part.ids.size()) + " ids, outside 2.." +
+                    std::to_string(max_verify));
+            }
+            if (!part.logits.empty()) {
+                throw std::invalid_argument(
+                    "window: logits hold " + std::to_string(part.logits.size()) + " values, not 0");
+            }
+            return;
         }
         check_feed(part.session, part.ids, "window");
         const std::size_t limit = !rows_                          ? 16
@@ -1226,7 +1551,8 @@ private:
     std::atomic<bool> loads_reported_{false};  // set on CACHE's thread
     ModelInfo info_{};
     std::int32_t logit_columns_ = 0;  // the recipe's vocab, set at open (recipe)
-    // sessions > 1 (picked once at open): the per-row fields of a step, allocated at open (no allocation in a step).
+    // sessions > 1 or speculation on (picked once at open): the per-row fields of a step, allocated at open.
+    std::int32_t draft_length_ = 0;
     bool rows_ = false;
     std::vector<std::int32_t> row_tokens_, row_sessions_;
     std::vector<std::int64_t> row_positions_;
@@ -1235,9 +1561,20 @@ private:
     std::vector<dense::RowSample> samples_;
     std::vector<std::vector<dense::TokenCount>> sample_counts_;  // samples_[i]'s penalty counts
     std::array<int, dense::kMaxSessions> last_row_{};            // each Session's row in the last step, -1 if none
-    std::optional<KvPolicy> kv_policy_;                          // the Model's, from step kv_io
-    std::optional<KvReachRule> reach_;                           // fed by every reset, prefill, window and restore
-    std::array<bool, dense::kMaxSessions> written_{};            // write_rows since the Session's last restore or reset
+    std::uint64_t step_seq_ = 0;                                 // incremented on every stack_->run and restore
+    bool last_step_is_chunk_ = false;
+    std::array<bool, dense::kMaxSessions> verify_pending_{};
+    std::array<bool, dense::kMaxSessions> verified_{};
+    std::array<std::int32_t, dense::kMaxSessions> verify_accepted_{};
+    std::array<int, dense::kMaxSessions> verify_first_row_{};
+    std::array<std::vector<std::int32_t>, dense::kMaxSessions> verify_ids_{};
+    std::array<std::uint64_t, dense::kMaxSessions> fed_step_seq_{};
+    std::array<int, dense::kMaxSessions> fed_first_row_{};
+    std::array<int, dense::kMaxSessions> fed_rows_{};
+    std::array<std::vector<std::int32_t>, dense::kMaxSessions> fed_successors_{};
+    std::optional<KvPolicy> kv_policy_;                // the Model's, from step kv_io
+    std::optional<KvReachRule> reach_;                 // fed by every reset, prefill, window and restore
+    std::array<bool, dense::kMaxSessions> written_{};  // write_rows since the Session's last restore or reset
 };
 
 }  // namespace

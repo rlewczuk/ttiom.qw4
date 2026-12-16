@@ -214,7 +214,8 @@ void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std
         .sessions = 1,
         .fp32 = "hc,qsa,indexer,router",
         .kv_format = "bfp8_b",
-        .drafter_hnorm = hnorm == q::DrafterHnorm::per_stream ? "per_stream" : "flat"};
+        .drafter_hnorm = hnorm == q::DrafterHnorm::per_stream ? "per_stream" : "flat",
+        .verify_rows = 4};
 
     q::RecipeOptions ropt{
         .layers = std::vector<int>{39},
@@ -279,9 +280,7 @@ void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std
                         const HostTensor<std::int64_t>& golden_picks_t,
                         const HostTensor<std::int64_t>& golden_topk_t,
                         const std::function<HostTensor<float>(int, std::string_view)>& golden_pt,
-                        PhaseResults* acc,
-                        std::span<const int> tail_restore = {},
-                        std::span<const int> tail_save = {}) {
+                        PhaseResults* acc) {
         const int rows = static_cast<int>(positions.size());
         REQUIRE(rows >= 1);
         REQUIRE(rows <= 32);
@@ -307,9 +306,7 @@ void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std
             .h_source = q::DrafterStepPlan::Source::none,
             .qsa_rows = qsa_rows,
             .head_rows = head_rows,
-            .save_out = false,
-            .tail_restore = tail_restore,
-            .tail_save = tail_save});
+            .save_out = false});
         drafter.write_tables();
 
         // Set up EagerMode overrides (mtp.h and indexer.own_picks) and probes.
@@ -704,11 +701,9 @@ void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std
     }
 
     PhaseResults c2_res, c3_res;
-    const int sess0[1] = {0};
-    bool need_restore = false;
     for (std::size_t ai = 0; ai < anchors.size(); ++ai) {
         const std::int64_t A = anchors[ai];
-        // Fill row A (restoring tail if previous anchor drafted).
+        // Fill row A.
         const std::int64_t pos_a[1] = {A};
         run_step(
             Phase::Prefill,
@@ -718,10 +713,8 @@ void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std
             g.index_rows(L, "router.picks", A, 1),
             g.index_rows(L, "indexer.topk", A, 1),
             {},
-            nullptr,
-            need_restore ? std::span<const int>(sess0, 1) : std::span<const int>{},
-            {});
-        // Chain step 2 at A + 1 (saves tail before writing!).
+            nullptr);
+        // Chain step 2 at A + 1.
         const std::int64_t pos_c2[1] = {A + 1};
         const std::int32_t d1[1] = {drafts[ai][0]};
         run_step(
@@ -735,10 +728,7 @@ void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std
                 return pt == "logits" ? slice_row_f(c2_logits, static_cast<std::int64_t>(ai))
                                       : slice_row_f(c2_pts.at(std::string(pt)), static_cast<std::int64_t>(ai));
             },
-            &c2_res,
-            {},
-            std::span<const int>(sess0, 1));
-        need_restore = true;
+            &c2_res);
         // Chain step 3 at A + 2.
         const std::int64_t pos_c3[1] = {A + 2};
         const std::int32_t d2[1] = {drafts[ai][1]};

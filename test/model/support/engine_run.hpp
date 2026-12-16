@@ -44,17 +44,23 @@ void pin_step_thread(const ttiom::engine::Config&);
 
 // The requests' side of one run, handed to drive() on its own thread.
 struct Driver {
-    Driver(const ttiom::engine::Codec& codec, ttiom::test::engine::PipeBuf& in, ttiom::test::engine::LineSink& out) :
-        codec(codec), in_(in), out_(out) {}
+    Driver(
+        const ttiom::engine::Codec& codec,
+        ttiom::test::engine::PipeBuf& in,
+        ttiom::test::engine::LineSink& out,
+        ttiom::test::engine::LineSink& err) :
+        codec(codec), in_(in), out_(out), err_(err) {}
 
     const ttiom::engine::Codec& codec;
     void send(const nlohmann::json& request);                            // one line on the engine's stdin
     bool wait_final(std::string_view id, std::chrono::seconds timeout);  // false after the timeout
+    bool wait_err(std::string_view type, std::chrono::seconds timeout);  // false after the timeout
     Lines out() const;
 
 private:
     ttiom::test::engine::PipeBuf& in_;
     ttiom::test::engine::LineSink& out_;
+    ttiom::test::engine::LineSink& err_;
 };
 
 struct EngineRun {

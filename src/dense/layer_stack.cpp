@@ -185,8 +185,6 @@ struct Runtime {
     std::vector<models::qwen4::DrafterSessionState> drafter_sessions;
     std::vector<models::qwen4::QsaRow> drafter_qsa_rows;
     std::vector<int> drafter_head_rows;
-    std::vector<int> drafter_tail_restore;
-    std::vector<int> drafter_tail_save;
     std::vector<std::pair<int, int>> drafter_from_pending;
     std::map<int, ttnn::Tensor> keep_pending_maps;
     std::vector<std::uint32_t> keep_pending_host;
@@ -293,8 +291,6 @@ Runtime::Runtime(
             drafter_sessions.resize(static_cast<std::size_t>(config.sessions));
             drafter_qsa_rows.reserve(kDecodeRows);
             drafter_head_rows.reserve(kDecodeRows);
-            drafter_tail_restore.reserve(static_cast<std::size_t>(config.sessions));
-            drafter_tail_save.reserve(static_cast<std::size_t>(config.sessions));
             drafter_from_pending.reserve(static_cast<std::size_t>(config.sessions));
             drafter_e0_host.assign(static_cast<std::size_t>(kDecodeRows) * embedding->row_bytes(), std::byte{0});
             drafter_staging_packed.assign(static_cast<std::size_t>(kDecodeRows) * dec.staging_width, 0.0f);
@@ -913,10 +909,6 @@ void Runtime::fill_chunk(const Step& step, Shape& s, bool single_chunk) {
     const int session = step.sessions.empty() ? 0 : step.sessions[0];
     const std::int64_t start_pos = step.positions.empty() ? step.start_pos : step.positions[0];
     const int rows = static_cast<int>(step.tokens.size());
-    if (drafter_sessions[static_cast<std::size_t>(session)].tail_saved) {
-        drafter_program->restore_tail(std::span(&session, 1));
-        drafter_sessions[static_cast<std::size_t>(session)].tail_saved = false;
-    }
     const models::qwen4::ChunkFillPlan plan = models::qwen4::plan_chunk_fill(session, start_pos, rows, s.R);
     if (plan.fill_rows > 0 && (!single_chunk || plan.token_offset > 0)) {
         write_e0(
@@ -931,15 +923,7 @@ void Runtime::fill_decode_step(const Step& step, Shape& s, bool replay) {
     if (!plan.has_prefill) {
         return;
     }
-    drafter_tail_restore.clear();
-    for (int r = 0; r < kDecodeRows; ++r) {
-        const std::uint32_t u = plan.save_pending[static_cast<std::size_t>(r)];
-        if (u != ops::skip_row && drafter_sessions[u].tail_saved) {
-            drafter_tail_restore.push_back(static_cast<int>(u));
-            drafter_sessions[u].tail_saved = false;
-        }
-    }
-    drafter_program->set_fill_tables(plan, drafter_tail_restore);
+    drafter_program->set_fill_tables(plan);
     drafter_program->write_tables();
     run_segment(s, {.kind = SegmentId::Kind::D_F, .layer = drafter_program->layer()}, replay);
 }
@@ -986,8 +970,6 @@ public:
         }
         rt_.drafter_qsa_rows.clear();
         rt_.drafter_head_rows.clear();
-        rt_.drafter_tail_restore.clear();
-        rt_.drafter_tail_save.clear();
         rt_.drafter_from_pending.clear();
 
         std::array<bool, kDecodeRows> used{};
@@ -1006,9 +988,6 @@ public:
         const std::size_t row_bytes = rt_.embedding->row_bytes();
         for (std::size_t pi = 0; pi < parts.size(); ++pi) {
             const CatchUp& p = parts[pi];
-            if (rt_.drafter_sessions[static_cast<std::size_t>(p.session)].tail_saved) {
-                rt_.drafter_tail_restore.push_back(p.session);
-            }
             if (p.from_pending) {
                 int dev_row = 0;
                 while (dev_row < kDecodeRows && used[static_cast<std::size_t>(dev_row)]) {
@@ -1057,8 +1036,6 @@ public:
             .qsa_rows = rt_.drafter_qsa_rows,
             .head_rows = rt_.drafter_head_rows,
             .save_out = true,
-            .tail_restore = rt_.drafter_tail_restore,
-            .tail_save = {},
             .from_session_pending = rt_.drafter_from_pending};
         run_drafter_step(plan, min_row, max_row);
 
@@ -1066,7 +1043,6 @@ public:
         for (std::size_t pi = 0; pi < parts.size(); ++pi) {
             const CatchUp& p = parts[pi];
             auto& st = rt_.drafter_sessions[static_cast<std::size_t>(p.session)];
-            st.tail_saved = false;
             st.last_row = part_last_row[pi];
             st.last_pos = part_last_pos[pi];
             st.pending_draft = p.draft;
@@ -1092,8 +1068,6 @@ public:
         for (int step_i = 2; step_i <= k; ++step_i) {
             rt_.drafter_qsa_rows.clear();
             rt_.drafter_head_rows.clear();
-            rt_.drafter_tail_restore.clear();
-            rt_.drafter_tail_save.clear();
             int min_row = kDecodeRows;
             int max_row = -1;
             for (std::size_t i = 0; i < sessions.size(); ++i) {
@@ -1111,28 +1085,14 @@ public:
                 rt_.embedding->gather(
                     std::span(&tok, 1),
                     std::span(rt_.drafter_e0_host).subspan(static_cast<std::size_t>(dev_row) * row_bytes, row_bytes));
-                if (step_i == 2) {
-                    if (st.tail_saved) {
-                        rt_.drafter_tail_restore.push_back(s);
-                    } else {
-                        rt_.drafter_tail_save.push_back(s);
-                    }
-                }
             }
             const models::qwen4::DrafterStepPlan plan{
                 .h_source = step_i == 2 ? models::qwen4::DrafterStepPlan::Source::pending
                                         : models::qwen4::DrafterStepPlan::Source::streams,
                 .qsa_rows = rt_.drafter_qsa_rows,
                 .head_rows = rt_.drafter_head_rows,
-                .save_out = false,
-                .tail_restore = rt_.drafter_tail_restore,
-                .tail_save = rt_.drafter_tail_save};
+                .save_out = false};
             run_drafter_step(plan, min_row, max_row);
-            if (step_i == 2) {
-                for (const int s : sessions) {
-                    rt_.drafter_sessions[static_cast<std::size_t>(s)].tail_saved = true;
-                }
-            }
             for (std::size_t i = 0; i < sessions.size(); ++i) {
                 out[(i * ku) + static_cast<std::size_t>(step_i - 1)] =
                     static_cast<std::int32_t>(rt_.drafter_argmax_host[i]);

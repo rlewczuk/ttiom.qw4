@@ -119,6 +119,8 @@ json zero_breakdown() {
           "sync_ms",
           "routing_ms",
           "sampling_ms",
+          "drafter_ms",
+          "verify_ms",
           "other_ms"}) {
         phase[k] = 0.0;
     }

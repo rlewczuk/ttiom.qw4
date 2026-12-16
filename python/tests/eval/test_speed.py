@@ -21,7 +21,7 @@ RESULTS = (
 # final.timings.breakdown's fields per phase (docs/ENGINE-JSONL.md § stdout), as per_run[i].breakdown carries them.
 COMPONENTS = (
     "device_a_ms device_b_ms device_h_ms dispatch_ms cold_ms promotion_ms engram_ms sync_ms routing_ms sampling_ms "
-    "other_ms"
+    "drafter_ms verify_ms other_ms"
 ).split()
 MISS_PATH = ("stall_ms", "demand_reads", "demand_bytes", "demand_queue_ms", "demand_read_ms")
 STREAM = "stream_reads stream_bytes stream_offline_bytes stream_joins stream_stall_ms stream_span_ms".split()

@@ -45,7 +45,6 @@ struct DrafterSessionState {
     int last_row = -1;
     std::int64_t last_pos = -1;
     std::int32_t draft1 = 0;
-    bool tail_saved = false;
 };
 
 // Pure host validation (throws std::invalid_argument / std::logic_error before any device work).
@@ -81,20 +80,13 @@ struct ChunkFillPlan {
 DecodeFillPlan plan_decode_fill(const dense::Step& step, int sets);
 ChunkFillPlan plan_chunk_fill(int session, std::int64_t start_pos, int rows, int R);
 
-// Fills a [tail_slots * sets] u32 row_map for ops::write_rows: maps [u*T .. u*T + T - 1] to itself
-// for every session u in `sessions`, and ops::skip_row elsewhere.
-void fill_drafter_tail_copy_table(
-    std::span<const int> sessions, int sets, int tail_slots, std::span<std::uint32_t> out);
-
 // Tables filled per Drafter step (all host vectors preallocated in the caller; no step-time allocation).
 struct DrafterStepPlan {
     enum class Source : std::uint8_t { none, backbone, pending, streams };
     Source h_source = Source::none;
     std::span<const QsaRow> qsa_rows{};
-    std::span<const int> head_rows{};     // device rows that run MoE + head + argmax
-    bool save_out = false;                // true on catch_up (saves head_rows into pending_out_)
-    std::span<const int> tail_restore{};  // sessions whose layer-10 tail is restored from tail_save_
-    std::span<const int> tail_save{};     // sessions whose layer-10 tail is saved into tail_save_
+    std::span<const int> head_rows{};  // device rows that run MoE + head + argmax
+    bool save_out = false;             // true on catch_up (saves head_rows into pending_out_)
     // Optional (session, dev_row) pairs copied from PendingRowState into h_in_rm_ (excluded from h_source).
     std::span<const std::pair<int, int>> from_session_pending{};
 };
@@ -108,7 +100,7 @@ public:
     int layer() const { return drafter_layer_; }
     int head_slots() const { return head_slots_; }
     void set_tables(const DrafterStepPlan& plan);
-    void set_fill_tables(const DecodeFillPlan& plan, std::span<const int> tail_restore = {});
+    void set_fill_tables(const DecodeFillPlan& plan);
     void set_zero_tables();
     std::size_t write_tables() { return tables_.write(0); }
 
@@ -116,7 +108,6 @@ public:
     void segment_b(dense::SegmentHooks&);
     void segment_h(dense::SegmentHooks&);
     void segment_fill();
-    void restore_tail(std::span<const int> sessions);
 
     dense::RouterStage& router() { return *router_; }
     dense::HeadStage& head() { return backbone_.head(); }
@@ -145,7 +136,6 @@ private:
     // Drafter-owned device buffers (R = 32).
     ttnn::Tensor h_in_rm_;      // [1,1,32,8192] fp32 ROW_MAJOR
     ttnn::Tensor pending_out_;  // [1,1,32,8192] fp32 ROW_MAJOR
-    ttnn::Tensor tail_save_;    // [1,1,T*N,128] fp32 ROW_MAJOR
     ttnn::Tensor e0_f32_;       // [1,1,32,2048] fp32 TILE
     ttnn::Tensor enorm_out_;    // [1,1,32,2048] hc_dt TILE
     ttnn::Tensor hnorm_out_;    // [1,1,32,8192] hc_dt TILE

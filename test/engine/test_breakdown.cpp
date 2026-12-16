@@ -476,4 +476,71 @@ TEST_SUITE("breakdown") {
         }
         CHECK(untimed.totals()[SubPart::sync_p_compute] == 0.0);
     }
+
+    TEST_CASE("TopScope: drafter absorbs all inner scopes; verify allows sync and sampling only") {
+        CHECK(ttiom::perf::kParts == 12);
+        CHECK(ttiom::perf::kPartNames[static_cast<std::size_t>(Part::drafter)] == "drafter_ms");
+        CHECK(ttiom::perf::kPartNames[static_cast<std::size_t>(Part::verify)] == "verify_ms");
+
+        Breakdown b(fake());
+        {
+            const ttiom::perf::TopScope d(&b, Part::drafter);
+            advance(2);
+            {
+                const Scope s(&b, Part::dispatch);
+                advance(3);
+            }
+            {
+                const Scope s(&b, Part::device_a);
+                advance(4);
+            }
+            {
+                const Scope s(&b, Part::sync, SubPart::sync_head_read);
+                advance(5);
+            }
+        }
+        CHECK(b.totals()[Part::drafter] == doctest::Approx(14.0));
+        CHECK(b.totals()[Part::dispatch] == 0.0);
+        CHECK(b.totals()[Part::device_a] == 0.0);
+        CHECK(b.totals()[Part::sync] == 0.0);
+        CHECK(b.totals()[SubPart::sync_head_read] == 0.0);
+        CHECK(b.totals().sum_ms() == doctest::Approx(14.0));
+
+        {
+            const ttiom::perf::TopScope v(
+                &b, Part::verify, ttiom::perf::part_bit(Part::sync) | ttiom::perf::part_bit(Part::sampling));
+            advance(1);
+            {
+                const Scope s(&b, Part::dispatch);
+                advance(2);
+            }
+            {
+                const Scope s(&b, Part::device_h);
+                advance(3);
+            }
+            {
+                const Scope s(&b, Part::sync, SubPart::sync_head_read);
+                advance(4);
+            }
+            {
+                const Scope s(&b, Part::sampling);
+                advance(5);
+            }
+            advance(1);
+        }
+        CHECK(b.totals()[Part::verify] == doctest::Approx(7.0));
+        CHECK(b.totals()[Part::dispatch] == 0.0);
+        CHECK(b.totals()[Part::device_h] == 0.0);
+        CHECK(b.totals()[Part::sync] == doctest::Approx(4.0));
+        CHECK(b.totals()[SubPart::sync_head_read] == doctest::Approx(4.0));
+        CHECK(b.totals()[Part::sampling] == doctest::Approx(5.0));
+        CHECK(b.totals().sum_ms() == doctest::Approx(30.0));
+
+        // After TopScope exits, normal scopes charge normally again.
+        {
+            const Scope s(&b, Part::dispatch);
+            advance(2);
+        }
+        CHECK(b.totals()[Part::dispatch] == doctest::Approx(2.0));
+    }
 }

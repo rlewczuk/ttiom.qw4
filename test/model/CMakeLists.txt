@@ -723,6 +723,7 @@ target_include_directories(test_qwen4_engine
 target_link_libraries(test_qwen4_engine
     PRIVATE
         ttiom_qwen4_engine_support
+        ttiom_chat
 )
 target_compile_definitions(test_qwen4_engine
     PRIVATE
@@ -781,6 +782,16 @@ ttiom_add_test(NAME qwen4_all_hot_256k COMMAND test_qwen4_engine --test-case=all
 #   scripts/device-run --device --ram --wait 1800 --timeout 1500 -- ctest --preset model -R '^qwen4_engine_drafter$'
 ttiom_add_test(NAME qwen4_engine_drafter COMMAND test_qwen4_engine --test-case=drafter
                LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
+# qwen4_engine_spec (suite spec, DEVICE-SPEC): DeviceBackend speculation on $TTIOM_MODEL + Unsloth MTP Q8_0:
+# spec_repro (Reproducible Mode greedy, sessions 1 and 4, --spec 3 vs --spec 0, bitwise score logits, stats.spec,
+# drafter_ms/verify_ms), spec_sampling (non-repro greedy and seeded sampling with presence_penalty, sessions 1 and 4),
+# spec_grammar (constrained-speed-tool.json + tool-call grammar, grammar validity and mask_ms/token overlap),
+# spec_no_drafter (--spec 3 without --drafter: 1 no_drafter warning, ready.spec == 0, ids equal --spec 0).
+# Measured on ttb1 (2026-12-16, warm kernel cache, alone): 607.4 s total (all 4 cases, <= 22.5 min each), peak RSS
+# 18.4 GiB (19,334,296 KiB), ~79 MiB FS outputs (mostly tt-metal logs). Run alone, >= 24 GB RAM free:
+#   scripts/device-run --device --ram --wait 1800 --timeout 1350 -- ctest --preset model -R '^qwen4_engine_spec$'
+ttiom_add_test(NAME qwen4_engine_spec COMMAND test_qwen4_engine --test-suite=spec
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
 
 # ASSEMBLY (test_engine_cache.cpp): Qwen's Prompt Cache through the engine, in process on RUNTIME's harness with a
 # ForwardBackend (test/engine/support/forward_backend.hpp) watching the engine's saves and restores. Their fast default

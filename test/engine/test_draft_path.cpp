@@ -457,6 +457,39 @@ TEST_SUITE("draft_path") {
         masks.start(m, std::vector<std::int32_t>{byte('a')}, kEnds);
         CHECK_THROWS_AS((void)masks.join(), std::invalid_argument);
     }
+
+    TEST_CASE("DraftMasks: constructs when caller is pinned outside the pool's CPUs and restores caller affinity") {
+        const auto cpus = allowed_cpus(2);
+        if (cpus.size() < 2) {
+            return;
+        }
+        cpu_set_t orig{};
+        CPU_ZERO(&orig);
+        REQUIRE(sched_getaffinity(0, sizeof(orig), &orig) == 0);
+
+        struct Restore {
+            cpu_set_t set;
+            ~Restore() { (void)sched_setaffinity(0, sizeof(set), &set); }
+        } restore{orig};
+
+        cpu_set_t pinned{};
+        CPU_ZERO(&pinned);
+        CPU_SET(cpus[0], &pinned);
+        REQUIRE(sched_setaffinity(0, sizeof(pinned), &pinned) == 0);
+
+        const std::vector<int> other{cpus[1]};
+        const Matcher m(grammar(R"(root ::= [a-z]+)"));
+        DraftMasks masks(2, other, vocab().words());
+        CHECK(masks.workers() == 1);
+
+        cpu_set_t after{};
+        CPU_ZERO(&after);
+        REQUIRE(sched_getaffinity(0, sizeof(after), &after) == 0);
+        CHECK(CPU_EQUAL(&after, &pinned));
+
+        masks.start(m, std::vector<std::int32_t>{byte('a')}, kEnds);
+        CHECK(masks.join().size() == 2 * vocab().words());
+    }
     TEST_CASE("window identity: Verify Windows emit the one-row-per-step loop's tokens, token for token") {
         constexpr std::size_t kTokens = 200;
         const std::array<Settings, 2> samplings{

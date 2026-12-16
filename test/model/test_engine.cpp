@@ -7,6 +7,7 @@
 // and the 16 fixed ids' score logits bitwise equal. Run: see the entries' registrations (CMakeLists.txt).
 
 #include <doctest/doctest.h>
+#include <sched.h>
 
 #include <algorithm>
 #include <chrono>
@@ -26,7 +27,10 @@
 #include "support/model_run.hpp"
 #include "support/passage.hpp"
 #include "test_paths.hpp"
+#include "ttiom/chat/chat.hpp"
+#include "ttiom/chat/format.hpp"
 #include "ttiom/engine/backend.hpp"
+#include "ttiom/grammar/grammar.hpp"
 
 using nlohmann::json;
 namespace eng = ttiom::test::engine;
@@ -525,7 +529,7 @@ TEST_CASE("drafter") {
     const Run without = run(without_config, "without --drafter");
     REQUIRE(without.run.code == 0);
     CHECK_FALSE(without.has_drafter);
-    CHECK(warnings(without.run.err, "no_drafter") == 1);
+    CHECK(warnings(without.run.err, "no_drafter") == 0);
     CHECK(drafter_diags(without.run.err).empty());
 
     const Run drafter = run(with_config, "with --drafter");
@@ -564,4 +568,491 @@ TEST_CASE("drafter") {
     CHECK(loaded[0].at("failed") == 0);
     std::cout << "drafter: opens " << without.run.open_s << " / " << drafter.run.open_s << " / " << all_hot.open_s
               << " s, runs " << without.run.run_s << " / " << drafter.run.run_s << " / " << all_hot.run_s << " s\n";
+}
+
+namespace {
+
+constexpr std::int64_t kSpecTokens = 256;
+constexpr auto kSpecDeadline = std::chrono::seconds(900);
+
+struct ScopedAffinity {
+    cpu_set_t saved{};
+    bool ok = false;
+    ScopedAffinity() {
+        CPU_ZERO(&saved);
+        ok = sched_getaffinity(0, sizeof(saved), &saved) == 0;
+    }
+    ~ScopedAffinity() {
+        if (ok) {
+            (void)sched_setaffinity(0, sizeof(saved), &saved);
+        }
+    }
+    ScopedAffinity(const ScopedAffinity&) = delete;
+    ScopedAffinity& operator=(const ScopedAffinity&) = delete;
+};
+
+std::filesystem::path mtp_drafter_path() {
+    return ttiom::test::require_path("TTIOM_QWEN4_UNSLOTH_DIR") / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf";
+}
+
+std::vector<std::string> spec_prompts() {
+    return {
+        eng::passage_text(TTIOM_SOURCE_DIR),
+        "Explain the difference between a process and a thread in an operating system, covering memory spaces, "
+        "scheduling, and synchronization.",
+        "Write a short Python function that merges two sorted lists of integers into a single sorted list without "
+        "using built-in sort, and explain its time complexity.",
+        "Summarize the causes and major milestones of the Age of Exploration in the fifteenth and sixteenth "
+        "centuries."};
+}
+
+json make_spec_request(
+    const std::string& id,
+    const std::string& text,
+    double temperature,
+    std::optional<double> top_p = std::nullopt,
+    std::optional<double> presence_penalty = std::nullopt,
+    std::optional<std::uint64_t> seed = std::nullopt) {
+    json req{
+        {"type", "generate"},
+        {"id", id},
+        {"text", text},
+        {"max_tokens", kSpecTokens},
+        {"temperature", temperature},
+        {"ignore_eos", true}};
+    if (top_p) {
+        req["top_p"] = *top_p;
+    }
+    if (presence_penalty) {
+        req["presence_penalty"] = *presence_penalty;
+    }
+    if (seed) {
+        req["seed"] = *seed;
+    }
+    return req;
+}
+
+json parts_to_json(const ttiom::protocol::Parts& parts) {
+    json arr = json::array();
+    for (const auto& item : parts.parts) {
+        if (const auto* s = std::get_if<std::string>(&item)) {
+            arr.push_back(*s);
+        } else {
+            arr.push_back({{"special", std::get<ttiom::protocol::Special>(item).name}});
+        }
+    }
+    return arr;
+}
+
+// Compute the top-2 logit margin at the divergence row using a score request on a --spec 0 engine.
+double divergence_top2_margin(
+    const ttiom::engine::Config& spec0_config, const json& orig_request, const q::Ids& spec0_ids, std::size_t div_idx) {
+    double margin = 1e9;
+    const q::EngineRun r = q::run_engine(spec0_config, "score-margin", [&](q::Driver& d) {
+        CHECK(d.wait_err("cache_loaded", std::chrono::seconds(180)));
+        q::Ids prefix;
+        if (orig_request.contains("text")) {
+            prefix = d.codec.encode_plain(orig_request.at("text").get<std::string>());
+        } else {
+            const json& parts = orig_request.at("parts");
+            for (const json& item : parts) {
+                if (item.is_string()) {
+                    const q::Ids chunk = d.codec.encode_plain(item.get<std::string>());
+                    prefix.insert(prefix.end(), chunk.begin(), chunk.end());
+                } else {
+                    const auto sp = d.codec.special(item.at("special").get<std::string>());
+                    REQUIRE(sp.has_value());
+                    prefix.push_back(*sp);
+                }
+            }
+        }
+        prefix.insert(prefix.end(), spec0_ids.begin(), spec0_ids.begin() + static_cast<std::ptrdiff_t>(div_idx));
+        const std::int64_t row_pos = static_cast<std::int64_t>(prefix.size()) - 1;
+        prefix.push_back(spec0_ids[div_idx]);
+        d.send({{"type", "score"}, {"id", "margin"}, {"tokens", prefix}, {"start", row_pos}});
+        CHECK(d.wait_final("margin", std::chrono::seconds(120)));
+    });
+    REQUIRE(r.code == 0);
+    for (const json& j : r.out) {
+        if (j.value("type", "") == "score" && j.value("id", "") == "margin") {
+            const json& top = j.at("top");
+            if (top.size() >= 2) {
+                margin = top[0][1].get<double>() - top[1][1].get<double>();
+            }
+        }
+    }
+    return margin;
+}
+
+void check_ids_or_margin(
+    const std::string& label,
+    const ttiom::engine::Config& spec0_config,
+    const json& orig_request,
+    const q::Ids& spec0_ids,
+    const q::Ids& spec3_ids) {
+    REQUIRE(spec0_ids.size() == spec3_ids.size());
+    if (spec0_ids == spec3_ids) {
+        std::cout << label << ": exact match (" << spec0_ids.size() << " tokens)\n";
+        return;
+    }
+    const auto diff = std::mismatch(spec0_ids.begin(), spec0_ids.end(), spec3_ids.begin(), spec3_ids.end());
+    const auto idx = static_cast<std::size_t>(diff.first - spec0_ids.begin());
+    const double margin = divergence_top2_margin(spec0_config, orig_request, spec0_ids, idx);
+    std::cout << label << ": first divergence at index " << idx << " (spec0=" << *diff.first
+              << " spec3=" << *diff.second << "), top-2 margin=" << margin << "\n";
+    CHECK_MESSAGE(margin < 1e-3, label << " divergence at " << idx << " margin " << margin);
+}
+
+}  // namespace
+
+TEST_SUITE("spec") {
+    TEST_CASE("spec_repro") {
+        const ScopedAffinity restore_affinity;
+        std::cout << std::unitbuf;
+        const std::string drafter_set = "drafter=" + json(mtp_drafter_path().string()).dump();
+        const auto prompts = spec_prompts();
+
+        const auto make_cfg = [&](int sessions, int spec) {
+            std::vector<std::string> sets = q::kReproSets;
+            sets.push_back(drafter_set);
+            sets.push_back("sessions=" + std::to_string(sessions));
+            sets.push_back("spec=" + std::to_string(spec));
+            return q::qwen4_engine_config(sets);
+        };
+        const ttiom::engine::Config cfg1_0 = make_cfg(1, 0);
+        const ttiom::engine::Config cfg1_3 = make_cfg(1, 3);
+        const ttiom::engine::Config cfg4_0 = make_cfg(4, 0);
+        const ttiom::engine::Config cfg4_3 = make_cfg(4, 3);
+        q::pin_step_thread(cfg1_0);
+
+        struct SessionProbe {
+            std::int64_t position = -1;
+            std::vector<float> logits;
+        };
+        const auto run_repro = [&](const ttiom::engine::Config& cfg,
+                                   const char* name,
+                                   int sessions,
+                                   std::vector<SessionProbe>& probes) {
+            probes.assign(static_cast<std::size_t>(sessions), {});
+            return q::run_engine(
+                cfg,
+                name,
+                [&](q::Driver& d) {
+                    const auto deadline = std::chrono::steady_clock::now() + kSpecDeadline;
+                    for (int s = 0; s < sessions; ++s) {
+                        d.send(make_spec_request("r" + std::to_string(s), prompts[static_cast<std::size_t>(s)], 0.0));
+                    }
+                    for (int s = 0; s < sessions; ++s) {
+                        const auto left = std::chrono::duration_cast<std::chrono::seconds>(
+                            deadline - std::chrono::steady_clock::now());
+                        CHECK(d.wait_final("r" + std::to_string(s), std::max(left, std::chrono::seconds(1))));
+                    }
+                },
+                [&](ttiom::engine::Backend& b) {
+                    const q::Ids ids = q::fixed_ids(b.codec());
+                    for (int s = 0; s < sessions; ++s) {
+                        probes[static_cast<std::size_t>(s)].position = b.position(s);
+                        probes[static_cast<std::size_t>(s)].logits = q::score_logits(b, s, ids);
+                    }
+                });
+        };
+
+        // sessions = 1
+        std::vector<SessionProbe> p1_0, p1_3;
+        const q::EngineRun r1_0 = run_repro(cfg1_0, "repro s1 spec0", 1, p1_0);
+        REQUIRE(r1_0.code == 0);
+        const q::EngineRun r1_3 = run_repro(cfg1_3, "repro s1 spec3", 1, p1_3);
+        REQUIRE(r1_3.code == 0);
+
+        const q::Ids ids1_0 = q::token_ids(r1_0.out, "r0");
+        const q::Ids ids1_3 = q::token_ids(r1_3.out, "r0");
+        CHECK(ids1_0.size() == static_cast<std::size_t>(kSpecTokens));
+        CHECK(ids1_3 == ids1_0);
+        CHECK(p1_3[0].position == p1_0[0].position);
+        REQUIRE(p1_3[0].logits.size() == p1_0[0].logits.size());
+        CHECK(std::memcmp(p1_3[0].logits.data(), p1_0[0].logits.data(), p1_0[0].logits.size() * sizeof(float)) == 0);
+
+        const json f1_0 = q::final_of(r1_0.out, "r0");
+        const json f1_3 = q::final_of(r1_3.out, "r0");
+        REQUIRE(f1_0.is_object());
+        REQUIRE(f1_3.is_object());
+        const json& sp0 = f1_0.at("stats").at("spec");
+        const json& sp3 = f1_3.at("stats").at("spec");
+        CHECK(sp0.at("windows").get<std::uint64_t>() == 0);
+        CHECK(sp3.at("windows").get<std::uint64_t>() > 0);
+        CHECK(sp3.at("drafted").get<std::uint64_t>() > 0);
+        CHECK(sp3.at("mean_accepted_length").get<double>() >= 1.5);
+        const json& dec0 = f1_0.at("timings").at("breakdown").at("decode");
+        const json& dec3 = f1_3.at("timings").at("breakdown").at("decode");
+        CHECK(dec0.at("drafter_ms").get<double>() == 0.0);
+        CHECK(dec0.at("verify_ms").get<double>() == 0.0);
+        CHECK(dec3.at("drafter_ms").get<double>() > 0.0);
+        CHECK(dec3.at("verify_ms").get<double>() > 0.0);
+        std::cout << "spec_repro s1: windows=" << sp3.at("windows") << " drafted=" << sp3.at("drafted")
+                  << " mean_accepted_length=" << sp3.at("mean_accepted_length")
+                  << " drafter_ms=" << dec3.at("drafter_ms") << " verify_ms=" << dec3.at("verify_ms") << "\n";
+
+        // sessions = 4
+        std::vector<SessionProbe> p4_0, p4_3;
+        const q::EngineRun r4_0 = run_repro(cfg4_0, "repro s4 spec0", 4, p4_0);
+        REQUIRE(r4_0.code == 0);
+        const q::EngineRun r4_3 = run_repro(cfg4_3, "repro s4 spec3", 4, p4_3);
+        REQUIRE(r4_3.code == 0);
+
+        for (int s = 0; s < 4; ++s) {
+            const std::string id = "r" + std::to_string(s);
+            CAPTURE(id);
+            const q::Ids a = q::token_ids(r4_0.out, id);
+            const q::Ids b = q::token_ids(r4_3.out, id);
+            CHECK(a.size() == static_cast<std::size_t>(kSpecTokens));
+            CHECK(b == a);
+            CHECK(p4_3[static_cast<std::size_t>(s)].position == p4_0[static_cast<std::size_t>(s)].position);
+            REQUIRE(p4_3[static_cast<std::size_t>(s)].logits.size() == p4_0[static_cast<std::size_t>(s)].logits.size());
+            CHECK(
+                std::memcmp(
+                    p4_3[static_cast<std::size_t>(s)].logits.data(),
+                    p4_0[static_cast<std::size_t>(s)].logits.data(),
+                    p4_0[static_cast<std::size_t>(s)].logits.size() * sizeof(float)) == 0);
+        }
+    }
+
+    TEST_CASE("spec_sampling") {
+        const ScopedAffinity restore_affinity;
+        std::cout << std::unitbuf;
+        const std::string drafter_set = "drafter=" + json(mtp_drafter_path().string()).dump();
+        const auto prompts = spec_prompts();
+
+        const auto make_cfg = [&](int sessions, int spec) {
+            return q::qwen4_engine_config(
+                {"context_length=8192",
+                 "memory.cap_mib=32768",
+                 "moe.host_fill=false",
+                 drafter_set,
+                 "sessions=" + std::to_string(sessions),
+                 "spec=" + std::to_string(spec)});
+        };
+        const ttiom::engine::Config cfg1_0 = make_cfg(1, 0);
+        const ttiom::engine::Config cfg1_3 = make_cfg(1, 3);
+        const ttiom::engine::Config cfg4_0 = make_cfg(4, 0);
+        const ttiom::engine::Config cfg4_3 = make_cfg(4, 3);
+        q::pin_step_thread(cfg1_0);
+
+        // sessions = 1: greedy, seed 1, seed 2
+        const std::vector<json> reqs1{
+            make_spec_request("g", prompts[0], 0.0),
+            make_spec_request("s1", prompts[0], 1.0, 0.95, 1.5, 1),
+            make_spec_request("s2", prompts[0], 1.0, 0.95, 1.5, 2)};
+        const auto run_seq = [&](const ttiom::engine::Config& cfg, const char* name, const std::vector<json>& reqs) {
+            return q::run_engine(cfg, name, [&](q::Driver& d) {
+                CHECK(d.wait_err("cache_loaded", std::chrono::seconds(180)));
+                const auto deadline = std::chrono::steady_clock::now() + kSpecDeadline;
+                for (const json& req : reqs) {
+                    d.send(req);
+                    const auto left =
+                        std::chrono::duration_cast<std::chrono::seconds>(deadline - std::chrono::steady_clock::now());
+                    CHECK(d.wait_final(req.at("id").get<std::string>(), std::max(left, std::chrono::seconds(1))));
+                }
+            });
+        };
+        const q::EngineRun r1_0 = run_seq(cfg1_0, "sampling s1 spec0", reqs1);
+        REQUIRE(r1_0.code == 0);
+        const q::EngineRun r1_3 = run_seq(cfg1_3, "sampling s1 spec3", reqs1);
+        REQUIRE(r1_3.code == 0);
+        for (const json& req : reqs1) {
+            const std::string id = req.at("id");
+            check_ids_or_margin("s1/" + id, cfg1_0, req, q::token_ids(r1_0.out, id), q::token_ids(r1_3.out, id));
+        }
+
+        // sessions = 4: 4 prompts at once for greedy, then seed 1, then seed 2
+        struct Wave {
+            std::string tag;
+            std::vector<json> reqs;
+        };
+        std::vector<Wave> waves;
+        {
+            Wave g{"g", {}}, s1{"s1", {}}, s2{"s2", {}};
+            for (int i = 0; i < 4; ++i) {
+                const auto ui = static_cast<std::size_t>(i);
+                g.reqs.push_back(make_spec_request("g_" + std::to_string(i), prompts[ui], 0.0));
+                s1.reqs.push_back(make_spec_request("s1_" + std::to_string(i), prompts[ui], 1.0, 0.95, 1.5, 1));
+                s2.reqs.push_back(make_spec_request("s2_" + std::to_string(i), prompts[ui], 1.0, 0.95, 1.5, 2));
+            }
+            waves.push_back(std::move(g));
+            waves.push_back(std::move(s1));
+            waves.push_back(std::move(s2));
+        }
+        const auto run_waves = [&](const ttiom::engine::Config& cfg, const char* name) {
+            return q::run_engine(cfg, name, [&](q::Driver& d) {
+                CHECK(d.wait_err("cache_loaded", std::chrono::seconds(180)));
+                const auto deadline = std::chrono::steady_clock::now() + kSpecDeadline;
+                for (const Wave& w : waves) {
+                    for (const json& req : w.reqs) {
+                        d.send(req);
+                    }
+                    for (const json& req : w.reqs) {
+                        const auto left = std::chrono::duration_cast<std::chrono::seconds>(
+                            deadline - std::chrono::steady_clock::now());
+                        CHECK(d.wait_final(req.at("id").get<std::string>(), std::max(left, std::chrono::seconds(1))));
+                    }
+                }
+            });
+        };
+        const q::EngineRun r4_0 = run_waves(cfg4_0, "sampling s4 spec0");
+        REQUIRE(r4_0.code == 0);
+        const q::EngineRun r4_3 = run_waves(cfg4_3, "sampling s4 spec3");
+        REQUIRE(r4_3.code == 0);
+        for (const Wave& w : waves) {
+            for (const json& req : w.reqs) {
+                const std::string id = req.at("id");
+                check_ids_or_margin("s4/" + id, cfg1_0, req, q::token_ids(r4_0.out, id), q::token_ids(r4_3.out, id));
+            }
+        }
+    }
+
+    TEST_CASE("spec_grammar") {
+        const ScopedAffinity restore_affinity;
+        std::cout << std::unitbuf;
+        const std::filesystem::path fixture_path =
+            std::filesystem::path(TTIOM_SOURCE_DIR) / "python/src/ttiom/eval/data/constrained-speed-tool.json";
+        std::ifstream f(fixture_path);
+        REQUIRE_MESSAGE(f.is_open(), "cannot open " << fixture_path);
+        const ttiom::chat::ordered_json doc = ttiom::chat::ordered_json::parse(f);
+
+        ttiom::chat::Chat chat;
+        for (const auto& m : doc.at("messages")) {
+            ttiom::chat::Message msg;
+            const std::string role = m.at("role").get<std::string>();
+            msg.role = role == "system" ? ttiom::chat::Role::system : ttiom::chat::Role::user;
+            msg.content.push_back({.text = m.at("content").get<std::string>()});
+            chat.messages.push_back(std::move(msg));
+        }
+        chat.tools = doc.at("tools");
+        chat.mode = ttiom::chat::Mode::thinking;
+        chat.effort = ttiom::chat::Effort::low;
+        chat.constrain_calls = true;
+        const ttiom::chat::Rendered rendered = ttiom::chat::render(chat);
+        ttiom::chat::OutputConstraint oc;
+        oc.reasoning = true;
+        oc.calls = ttiom::chat::OutputConstraint::Calls::optional;
+        oc.tools = rendered.tools;
+        const std::string gram = ttiom::chat::output_grammar(oc);
+
+        const json req{
+            {"type", "generate"},
+            {"id", "tool"},
+            {"parts", parts_to_json(std::get<ttiom::protocol::Parts>(rendered.prompt))},
+            {"grammar", gram},
+            {"max_tokens", kSpecTokens},
+            {"temperature", 0},
+            {"ignore_eos", false}};
+
+        const std::string drafter_set = "drafter=" + json(mtp_drafter_path().string()).dump();
+        const auto make_cfg = [&](int spec) {
+            return q::qwen4_engine_config(
+                {"context_length=8192",
+                 "memory.cap_mib=32768",
+                 "moe.host_fill=false",
+                 drafter_set,
+                 "spec=" + std::to_string(spec)});
+        };
+        const ttiom::engine::Config cfg0 = make_cfg(0);
+        const ttiom::engine::Config cfg3 = make_cfg(3);
+        q::pin_step_thread(cfg0);
+
+        const q::EngineRun r0 = q::run_engine(cfg0, "grammar spec0", [&](q::Driver& d) {
+            CHECK(d.wait_err("cache_loaded", std::chrono::seconds(180)));
+            d.send(req);
+            CHECK(d.wait_final("tool", kSpecDeadline));
+        });
+        REQUIRE(r0.code == 0);
+        const q::Ids ids0 = q::token_ids(r0.out, "tool");
+
+        q::Ids ids3_live;
+        bool grammar_valid = false;
+        const q::EngineRun r3 = q::run_engine(
+            cfg3,
+            "grammar spec3",
+            [&](q::Driver& d) {
+                CHECK(d.wait_err("cache_loaded", std::chrono::seconds(180)));
+                d.send(req);
+                CHECK(d.wait_final("tool", kSpecDeadline));
+                ids3_live = q::token_ids(d.out(), "tool");
+            },
+            [&](ttiom::engine::Backend& b) {
+                std::vector<ttiom::grammar::Token> vtoks;
+                const std::int32_t nv = b.info().vocab;
+                vtoks.reserve(static_cast<std::size_t>(nv));
+                for (std::int32_t id = 0; id < nv; ++id) {
+                    vtoks.push_back({.bytes = b.codec().token_bytes(id), .special = b.codec().is_special(id)});
+                }
+                const ttiom::grammar::Vocabulary vocab(vtoks, b.info().end_ids);
+                const ttiom::grammar::Grammar compiled = ttiom::grammar::compile(gram, vocab);
+                ttiom::grammar::Matcher matcher(compiled);
+                grammar_valid = true;
+                for (const std::int32_t id : ids3_live) {
+                    const bool is_end =
+                        std::find(b.info().end_ids.begin(), b.info().end_ids.end(), id) != b.info().end_ids.end();
+                    if (is_end) {
+                        break;
+                    }
+                    if (!matcher.accept(id)) {
+                        grammar_valid = false;
+                        break;
+                    }
+                }
+            });
+        REQUIRE(r3.code == 0);
+        const q::Ids ids3 = q::token_ids(r3.out, "tool");
+        CHECK(!ids3.empty());
+        CHECK(grammar_valid);
+
+        check_ids_or_margin("grammar", cfg0, req, ids0, ids3);
+
+        const json f0 = q::final_of(r0.out, "tool");
+        const json f3 = q::final_of(r3.out, "tool");
+        REQUIRE(f0.is_object());
+        REQUIRE(f3.is_object());
+        const double mask0_per_tok =
+            f0.at("timings").at("mask_ms").get<double>() / f0.at("completion_tokens").get<double>();
+        const double mask3_per_tok =
+            f3.at("timings").at("mask_ms").get<double>() / f3.at("completion_tokens").get<double>();
+        std::cout << "spec_grammar: mask_ms/tok spec0=" << mask0_per_tok << " spec3=" << mask3_per_tok << " (tokens "
+                  << f0.at("completion_tokens") << " / " << f3.at("completion_tokens") << ")\n";
+        CHECK(mask3_per_tok <= mask0_per_tok);
+    }
+
+    TEST_CASE("spec_no_drafter") {
+        const ScopedAffinity restore_affinity;
+        std::cout << std::unitbuf;
+        const auto prompts = spec_prompts();
+        const auto make_cfg = [&](int spec) {
+            std::vector<std::string> sets = q::kReproSets;
+            sets.push_back("spec=" + std::to_string(spec));
+            return q::qwen4_engine_config(sets);
+        };
+        const ttiom::engine::Config cfg0 = make_cfg(0);
+        const ttiom::engine::Config cfg3 = make_cfg(3);
+        q::pin_step_thread(cfg0);
+
+        const auto run_one = [&](const ttiom::engine::Config& cfg, const char* name) {
+            return q::run_engine(cfg, name, [&](q::Driver& d) {
+                d.send(make_spec_request("g", prompts[0], 0.0));
+                CHECK(d.wait_final("g", kSpecDeadline));
+            });
+        };
+        const q::EngineRun r0 = run_one(cfg0, "no_drafter spec0");
+        REQUIRE(r0.code == 0);
+        const q::EngineRun r3 = run_one(cfg3, "no_drafter spec3");
+        REQUIRE(r3.code == 0);
+
+        CHECK(warnings(r0.err, "no_drafter") == 0);
+        CHECK(warnings(r3.err, "no_drafter") == 1);
+        const json ready3 = ready_of(r3.err);
+        REQUIRE(ready3.is_object());
+        CHECK(ready3.at("spec") == 0);
+        const q::Ids ids0 = q::token_ids(r0.out, "g");
+        const q::Ids ids3 = q::token_ids(r3.out, "g");
+        CHECK(ids0.size() == static_cast<std::size_t>(kSpecTokens));
+        CHECK(ids3 == ids0);
+    }
 }

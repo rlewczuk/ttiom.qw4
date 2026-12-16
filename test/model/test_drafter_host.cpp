@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// 014-QW4-MTP/DRAFTER host tests: validate_catch_up, validate_draft, and fill_drafter_tail_copy_table
+// 014-QW4-MTP/DRAFTER host tests: validate_catch_up and validate_draft
 // (including arbitrary tail_slots T). No device required.
 
 #include <doctest/doctest.h>
@@ -128,28 +128,6 @@ TEST_CASE("drafter host: validate_draft checks k, out size, duplicates, and pend
     // session without pending draft=true catch_up -> logic_error
     const std::vector<int> no_pending{0, 1};
     CHECK_THROWS_AS(q::validate_draft(no_pending, 2, 4, state), std::logic_error);
-}
-
-TEST_CASE("drafter host: fill_drafter_tail_copy_table covers full tail_slots T for arbitrary T") {
-    for (const int T : {3, 4, 8, 16, 32}) {
-        CAPTURE(T);
-        const int sets = 4;
-        const std::vector<int> active{1, 3};
-        std::vector<std::uint32_t> map(static_cast<std::size_t>(sets * T), 0U);
-        q::fill_drafter_tail_copy_table(active, sets, T, map);
-        for (int u = 0; u < sets; ++u) {
-            const bool on = (u == 1 || u == 3);
-            for (int j = 0; j < T; ++j) {
-                const std::size_t idx = static_cast<std::size_t>(u * T + j);
-                CHECK(map[idx] == (on ? static_cast<std::uint32_t>(idx) : ttiom::ops::skip_row));
-            }
-        }
-    }
-    std::vector<std::uint32_t> buf32(32, 0U);
-    CHECK_THROWS_AS(q::fill_drafter_tail_copy_table(std::vector<int>{4}, 4, 8, buf32), std::invalid_argument);
-    CHECK_THROWS_AS(q::fill_drafter_tail_copy_table(std::vector<int>{0}, 4, 0, buf32), std::invalid_argument);
-    CHECK_THROWS_AS(
-        q::fill_drafter_tail_copy_table(std::vector<int>{0}, 4, 8, std::span(buf32).first(16)), std::invalid_argument);
 }
 
 TEST_CASE("drafter host: validate_catch_up with from_pending") {

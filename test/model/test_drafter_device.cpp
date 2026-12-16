@@ -103,6 +103,7 @@ struct SharedDrafter {
             .sessions = 4,
             .context_length = 4096,
             .chunk_tokens = 32,
+            .verify_rows = 4,
             .drafter = &shared_drafter_gguf(),
             .replay = true});
         log->mark_open_done();
@@ -262,24 +263,27 @@ TEST_CASE("drafter device: bitwise (c) split catch_up equals single catch_up inc
     CHECK(kv_split.tail == kv_whole.tail);
 }
 
-TEST_CASE("drafter device: bitwise (d) tail save/restore across draft(k=3) + catch_up equals no-draft") {
+TEST_CASE("drafter device: bitwise (d) ring invariance across draft(k=3) + catch_up at verify_rows=4") {
     auto& sd = shared_drafter();
     auto& fs = *sd.fs;
     const int vocab = fs.recipe().args().vocab_size;
+    const int T = qsa_state_of(fs).tail_slots();
+    REQUIRE(T == 8);
+    constexpr std::size_t kTailRowBytes = 128 * sizeof(float);
 
-    // 5 rows (pos 0..4, tail has pos 4), then 3 rows (pos 5..7, closes block 1 using tail pos 4!).
-    const std::vector<std::int32_t> tok1{10, 11, 12, 13, 14};
-    const std::vector<std::int32_t> nxt1{11, 12, 13, 14, 15};
-    const std::vector<std::int32_t> tok2{15, 16, 17};
-    const std::vector<std::int32_t> nxt2{16, 17, 18};
+    // 7 rows (pos 0..6, last_pos % 4 == 2 so unpooled tail holds 4, 5, 6), then 3 rows (pos 7..9, closes block 1).
+    const std::vector<std::int32_t> tok1{10, 11, 12, 13, 14, 15, 16};
+    const std::vector<std::int32_t> nxt1{11, 12, 13, 14, 15, 16, 17};
+    const std::vector<std::int32_t> tok2{17, 18, 19};
+    const std::vector<std::int32_t> nxt2{18, 19, 20};
     const Step step1{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None};
-    const Step step2{.mode = Mode::Prefill, .tokens = tok2, .start_pos = 5, .logits = Logits::None};
+    const Step step2{.mode = Mode::Prefill, .tokens = tok2, .start_pos = 7, .logits = Logits::None};
     const std::vector<int> s0{0};
 
     // Reference: never drafted.
     fs.reset(0);
     fs.stack().run(step1);
-    const CatchUp cu1_ref{.session = 0, .first_row = 0, .rows = 5, .next_tokens = nxt1, .draft = false};
+    const CatchUp cu1_ref{.session = 0, .first_row = 0, .rows = 7, .next_tokens = nxt1, .draft = false};
     fs.stack().drafter().catch_up(std::span(&cu1_ref, 1));
     fs.stack().run(step2);
     const CatchUp cu2{.session = 0, .first_row = 0, .rows = 3, .next_tokens = nxt2, .draft = true};
@@ -287,12 +291,12 @@ TEST_CASE("drafter device: bitwise (d) tail save/restore across draft(k=3) + cat
     std::vector<std::int32_t> d_ref(1);
     fs.stack().drafter().draft(s0, 1, d_ref);
     const std::vector<float> logits_ref = read_logits(fs.stack(), 0, vocab);
-    const auto kv_ref = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 8);
+    const auto kv_ref = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 10);
 
-    // With draft(k=3) in between (overwrites positions 5, 6 and tail slots!).
+    // With draft(k=3) in between (chain rows write scratch positions 7, 8 -> ring slots 7, 0; tail 4, 5, 6 untouched).
     fs.reset(0);
     fs.stack().run(step1);
-    const CatchUp cu1_dft{.session = 0, .first_row = 0, .rows = 5, .next_tokens = nxt1, .draft = true};
+    const CatchUp cu1_dft{.session = 0, .first_row = 0, .rows = 7, .next_tokens = nxt1, .draft = true};
     fs.stack().drafter().catch_up(std::span(&cu1_dft, 1));
     std::vector<std::int32_t> scratch_drafts(3);
     fs.stack().drafter().draft(s0, 3, scratch_drafts);
@@ -301,14 +305,18 @@ TEST_CASE("drafter device: bitwise (d) tail save/restore across draft(k=3) + cat
     std::vector<std::int32_t> d_after(1);
     fs.stack().drafter().draft(s0, 1, d_after);
     const std::vector<float> logits_after = read_logits(fs.stack(), 0, vocab);
-    const auto kv_after = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 8);
+    const auto kv_after = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 10);
 
     CHECK(d_after == d_ref);
     CHECK(bytes_equal(logits_after, logits_ref));
     CHECK(kv_after.k == kv_ref.k);
     CHECK(kv_after.v == kv_ref.v);
     CHECK(kv_after.pooled == kv_ref.pooled);
-    CHECK(kv_after.tail == kv_ref.tail);
+    // Every true position in the ring window [10 - T, 10) has its ring slot p % T bitwise equal.
+    for (int p = 10 - T; p < 10; ++p) {
+        const std::size_t off = static_cast<std::size_t>(p % T) * kTailRowBytes;
+        CHECK(std::memcmp(kv_after.tail.data() + off, kv_ref.tail.data() + off, kTailRowBytes) == 0);
+    }
 }
 
 TEST_CASE("drafter device: no allocation or trace-transient overlap over catch_up and draft at 1 and 4 Sessions") {
@@ -367,6 +375,89 @@ TEST_CASE("drafter device: no allocation or trace-transient overlap over catch_u
     });
     CHECK(pk4.buffer_allocations == 0);
     td::expect_no_buffer_in_transients(td::device(), *sd.log, dt::trace_ids(fs.stack()));
+}
+
+TEST_CASE("drafter device: bitwise (d) ring invariance across draft(k=15) + catch_up at verify_rows=16") {
+    tq::FullStack fs(tq::FullStackOptions{
+        .sessions = 1,
+        .context_length = 4096,
+        .chunk_tokens = 32,
+        .verify_rows = 16,
+        .drafter = &shared_drafter_gguf(),
+        .replay = true});
+    const int vocab = fs.recipe().args().vocab_size;
+    const int T = qsa_state_of(fs).tail_slots();
+    REQUIRE(T == 32);
+    constexpr std::size_t kTailRowBytes = 128 * sizeof(float);
+
+    // 7 rows (pos 0..6, last_pos % 4 == 2), draft(k=15) writes chain positions 7..20 (ring slots 7..20),
+    // then step2 (pos 7..9, closing block 1 using preserved tail 4..6) and step3 (pos 10..20, covering all scratch).
+    const std::vector<std::int32_t> tok1{10, 11, 12, 13, 14, 15, 16};
+    const std::vector<std::int32_t> nxt1{11, 12, 13, 14, 15, 16, 17};
+    const std::vector<std::int32_t> tok2{17, 18, 19};
+    const std::vector<std::int32_t> nxt2{18, 19, 20};
+    const std::vector<std::int32_t> tok3{20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30};
+    const std::vector<std::int32_t> nxt3{21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+    const Step step1{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None};
+    const Step step2{.mode = Mode::Prefill, .tokens = tok2, .start_pos = 7, .logits = Logits::None};
+    const Step step3{.mode = Mode::Prefill, .tokens = tok3, .start_pos = 10, .logits = Logits::None};
+    const std::vector<int> s0{0};
+
+    fs.reset(0);
+    fs.stack().run(step1);
+    const CatchUp cu1_ref{.session = 0, .first_row = 0, .rows = 7, .next_tokens = nxt1, .draft = false};
+    fs.stack().drafter().catch_up(std::span(&cu1_ref, 1));
+    fs.stack().run(step2);
+    const CatchUp cu2{.session = 0, .first_row = 0, .rows = 3, .next_tokens = nxt2, .draft = true};
+    fs.stack().drafter().catch_up(std::span(&cu2, 1));
+    std::vector<std::int32_t> d2_ref(1);
+    fs.stack().drafter().draft(s0, 1, d2_ref);
+    const std::vector<float> logits2_ref = read_logits(fs.stack(), 0, vocab);
+    const auto kv2_ref = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 10);
+    fs.stack().run(step3);
+    const CatchUp cu3{.session = 0, .first_row = 0, .rows = 11, .next_tokens = nxt3, .draft = true};
+    fs.stack().drafter().catch_up(std::span(&cu3, 1));
+    std::vector<std::int32_t> d3_ref(1);
+    fs.stack().drafter().draft(s0, 1, d3_ref);
+    const std::vector<float> logits3_ref = read_logits(fs.stack(), 0, vocab);
+    const auto kv3_ref = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 21);
+
+    fs.reset(0);
+    fs.stack().run(step1);
+    const CatchUp cu1_dft{.session = 0, .first_row = 0, .rows = 7, .next_tokens = nxt1, .draft = true};
+    fs.stack().drafter().catch_up(std::span(&cu1_dft, 1));
+    std::vector<std::int32_t> scratch_drafts(15);
+    fs.stack().drafter().draft(s0, 15, scratch_drafts);
+    fs.stack().run(step2);
+    fs.stack().drafter().catch_up(std::span(&cu2, 1));
+    std::vector<std::int32_t> d2_after(1);
+    fs.stack().drafter().draft(s0, 1, d2_after);
+    const std::vector<float> logits2_after = read_logits(fs.stack(), 0, vocab);
+    const auto kv2_after = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 10);
+
+    CHECK(d2_after == d2_ref);
+    CHECK(bytes_equal(logits2_after, logits2_ref));
+    for (int p = 0; p < 10; ++p) {
+        const std::size_t off = static_cast<std::size_t>(p % T) * kTailRowBytes;
+        CHECK(std::memcmp(kv2_after.tail.data() + off, kv2_ref.tail.data() + off, kTailRowBytes) == 0);
+    }
+
+    fs.stack().run(step3);
+    fs.stack().drafter().catch_up(std::span(&cu3, 1));
+    std::vector<std::int32_t> d3_after(1);
+    fs.stack().drafter().draft(s0, 1, d3_after);
+    const std::vector<float> logits3_after = read_logits(fs.stack(), 0, vocab);
+    const auto kv3_after = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 21);
+
+    CHECK(d3_after == d3_ref);
+    CHECK(bytes_equal(logits3_after, logits3_ref));
+    CHECK(kv3_after.k == kv3_ref.k);
+    CHECK(kv3_after.v == kv3_ref.v);
+    CHECK(kv3_after.pooled == kv3_ref.pooled);
+    for (int p = 0; p < 21; ++p) {
+        const std::size_t off = static_cast<std::size_t>(p % T) * kTailRowBytes;
+        CHECK(std::memcmp(kv3_after.tail.data() + off, kv3_ref.tail.data() + off, kTailRowBytes) == 0);
+    }
 }
 
 TEST_CASE("drafter device: recipe without Drafter throws logic_error, allocates no Drafter buffer, captures no D_*") {

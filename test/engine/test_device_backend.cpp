@@ -109,8 +109,9 @@ struct WarningNotices final : ttiom::engine::Notices {
     void memory_ledger(const nlohmann::json&) override {}
 };
 
-// make_device_backend's DeviceError message over the model and drafter keys (the mini GGUFs fail before the device).
-std::string open_error(const std::string& model, const std::string& drafter, WarningNotices& notices) {
+// make_device_backend's DeviceError message over the model, drafter and spec keys (the mini GGUFs fail before the
+// device).
+std::string open_error(const std::string& model, const std::string& drafter, WarningNotices& notices, int spec = 0) {
     static const std::vector<ttiom::engine::HardwareRow> no_rows;
     ConfigOptions o;
     o.topology = smt16();
@@ -118,6 +119,9 @@ std::string open_error(const std::string& model, const std::string& drafter, War
     o.hardware_rows = &no_rows;
     Config c(o);
     c.apply_set("drafter=" + nlohmann::json(drafter).dump());
+    if (spec != 0) {
+        c.apply_set("spec=" + std::to_string(spec));
+    }
     c.finish();
     try {
         (void)ttiom::engine::make_device_backend(c, notices);
@@ -164,7 +168,7 @@ TEST_SUITE("device") {
         CHECK(error(drafter("deep.gguf", {.layers = 3})) == "Drafter layer: 3, model has 2 Backbone layers");
     }
 
-    TEST_CASE("DeviceBackend: step drafter fails before the device opens; without a Drafter one no_drafter warning") {
+    TEST_CASE("DeviceBackend: step drafter fails before the device opens; no_drafter warns only when spec > 0") {
         using ttiom::test::engine::write_mini_gguf;
         const ttiom::test::TempDir tmp;
         const std::string model = write_mini_gguf(tmp.path("model.gguf")).string();
@@ -175,9 +179,16 @@ TEST_SUITE("device") {
             CHECK(notices.warnings.empty());
         }
         {
-            // No --drafter and no Drafter layer in --model: the warning, then the next step (recipe) refuses the mini.
+            // No --drafter and no Drafter layer in --model at spec=0: silent, then recipe refuses the mini.
             WarningNotices notices;
-            const std::string e = open_error(model, "", notices);
+            const std::string e = open_error(model, "", notices, 0);
+            CHECK(e.rfind("recipe: ", 0) == 0);
+            CHECK(notices.warnings.empty());
+        }
+        {
+            // No --drafter and no Drafter layer in --model at spec=3: one no_drafter warning, then recipe refuses.
+            WarningNotices notices;
+            const std::string e = open_error(model, "", notices, 3);
             CHECK(e.rfind("recipe: ", 0) == 0);
             REQUIRE(notices.warnings.size() == 1);
             CHECK(notices.warnings[0].first == "no_drafter");
@@ -189,6 +200,7 @@ TEST_SUITE("device") {
         const Config c = with_sets({"model=/nonexistent/qwen4.gguf"});
         const DeviceParams p = device_params(c);
         CHECK(p.model == std::filesystem::path("/nonexistent/qwen4.gguf"));
+        CHECK(p.spec == 0);
         CHECK(p.dense.context_length == 131072);
         CHECK(p.dense.chunk_tokens == 2048);
         CHECK(p.device.device_id == 0);
@@ -245,6 +257,7 @@ TEST_SUITE("device") {
     TEST_CASE("device_params: every key set") {
         const Config c = with_sets({
             "model=/m.gguf",
+            "spec=4",
             "context_length=4096",
             "prefill.chunk_tokens=512",
             "reproducible=true",
@@ -283,6 +296,7 @@ TEST_SUITE("device") {
         });
         const DeviceParams p = device_params(c);
         CHECK(p.model == std::filesystem::path("/m.gguf"));
+        CHECK(p.spec == 4);
         CHECK(p.dense.context_length == 4096);
         CHECK(p.dense.chunk_tokens == 512);
         CHECK(p.device.device_id == 1);

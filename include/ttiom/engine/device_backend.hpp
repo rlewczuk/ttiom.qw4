@@ -45,6 +45,7 @@ enum class CapSource : std::uint8_t;  // src/engine/memory_ledger.hpp
 struct DeviceParams {
     std::filesystem::path model;
     std::filesystem::path drafter;  // the drafter key: the Drafter layer's GGUF; empty: --model's own, if any
+    int spec = 0;                   // the spec key: Draft Length k; 0: speculation off
     int sessions = 1;               // the sessions key: Requests run at once
     dense::Config dense;            // sessions: the KV sets (kv_sets); context_length (per set), prefill.chunk_tokens
     dense::DeviceConfig device;     // device.*, threads.aux_cpus; command_queues 2

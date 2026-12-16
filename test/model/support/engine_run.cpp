@@ -4,6 +4,7 @@
 
 #include <sched.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdlib>
@@ -69,6 +70,15 @@ bool Driver::wait_final(std::string_view id, std::chrono::seconds timeout) {
     return out_.wait_for([&](const Lines& o) { return !of(o, "final", id).empty(); }, timeout);
 }
 
+bool Driver::wait_err(std::string_view type, std::chrono::seconds timeout) {
+    return err_.wait_for(
+        [&](const Lines& e) {
+            return std::any_of(
+                e.begin(), e.end(), [&](const nlohmann::json& j) { return j.value("type", "") == type; });
+        },
+        timeout);
+}
+
 Lines Driver::out() const { return out_.lines(); }
 
 EngineRun run_engine(
@@ -89,7 +99,7 @@ EngineRun run_engine(
     ttiom::engine::Backend* const backend = wrapped ? wrapped.get() : device.get();
     EngineRun r{.code = -1, .out = {}, .err = {}, .open_s = seconds_since(t_open), .run_s = 0};
     std::cout << name << ": open " << r.open_s << " s\n";
-    Driver driver(backend->codec(), pipe, out_sink);
+    Driver driver(backend->codec(), pipe, out_sink, err_sink);
     std::thread thread([&] {
         drive(driver);
         pipe.close();

@@ -32,9 +32,11 @@ enum class Part : std::uint8_t {
     engram,
     sync,
     routing,
-    sampling
+    sampling,
+    drafter,
+    verify
 };
-inline constexpr std::size_t kParts = 10;
+inline constexpr std::size_t kParts = 12;
 // The `final` event's field names, by Part; other_ms (the remainder) is the engine's.
 inline constexpr std::array<std::string_view, kParts> kPartNames{
     "device_a_ms",
@@ -46,7 +48,12 @@ inline constexpr std::array<std::string_view, kParts> kPartNames{
     "engram_ms",
     "sync_ms",
     "routing_ms",
-    "sampling_ms"};
+    "sampling_ms",
+    "drafter_ms",
+    "verify_ms"};
+
+constexpr std::uint32_t part_bit(Part p) { return std::uint32_t{1} << static_cast<unsigned>(p); }
+inline constexpr std::uint32_t kAllParts = ~std::uint32_t{0};
 
 // The classes of host → device writes (docs/architecture.md § 3.5), counted beside the total for the perf_writes diag.
 enum class Write : std::uint8_t { p, l2, l3, e0, e };
@@ -435,11 +442,12 @@ public:
     }
 
     // Charges its interval to `part`, pausing the enclosing scope's part: no interval counts twice. Time outside
-    // every scope is charged to nothing (the engine's other_ms).
+    // every scope is charged to nothing (the engine's other_ms). When inside a TopScope whose allow_mask excludes
+    // `part`, this scope is absorbed into the enclosing scope.
     class Scope {
     public:
         Scope(Breakdown* b, Part part, std::optional<SubPart> sub = std::nullopt) :
-            b_(b != nullptr && b->timed() ? b : nullptr) {
+            b_(b != nullptr && b->timed() && (b->allow_mask_ & part_bit(part)) != 0 ? b : nullptr) {
             if (b_ != nullptr) {
                 b_->charge(b_->now());
                 outer_ = b_->current_;
@@ -464,6 +472,40 @@ public:
         int outer_sub_ = -1;
     };
 
+    // Top-level absorbing scope: charges its interval to `part` and absorbs any inner Scope whose part bit is not in
+    // `allow_mask` (0 absorbs everything; e.g. Part::verify allows sync and sampling).
+    class TopScope {
+    public:
+        TopScope(Breakdown* b, Part part, std::uint32_t allow_mask = 0) :
+            b_(b != nullptr && b->timed() && (b->allow_mask_ & part_bit(part)) != 0 ? b : nullptr) {
+            if (b_ != nullptr) {
+                b_->charge(b_->now());
+                outer_ = b_->current_;
+                outer_sub_ = b_->current_sub_;
+                outer_allow_ = b_->allow_mask_;
+                b_->current_ = static_cast<int>(part);
+                b_->current_sub_ = -1;
+                b_->allow_mask_ = allow_mask;
+            }
+        }
+        ~TopScope() {
+            if (b_ != nullptr) {
+                b_->charge(b_->now());
+                b_->current_ = outer_;
+                b_->current_sub_ = outer_sub_;
+                b_->allow_mask_ = outer_allow_;
+            }
+        }
+        TopScope(const TopScope&) = delete;
+        TopScope& operator=(const TopScope&) = delete;
+
+    private:
+        Breakdown* b_;
+        int outer_ = -1;
+        int outer_sub_ = -1;
+        std::uint32_t outer_allow_ = kAllParts;
+    };
+
 private:
     void charge(Clock::time_point t) {
         const double dt = std::chrono::duration<double, std::milli>(t - since_).count();
@@ -480,12 +522,14 @@ private:
     Totals totals_;
     int current_ = -1;      // the Part being charged; -1: none
     int current_sub_ = -1;  // the SubPart being charged; -1: none
+    std::uint32_t allow_mask_ = kAllParts;
     Clock::time_point since_{};
     std::vector<SegmentTimes> segments_;
     std::vector<Clock::time_point> landed_;  // layer_events: per layer, its L1 readback's time
 };
 
 using Scope = Breakdown::Scope;
+using TopScope = Breakdown::TopScope;
 
 // The counts for a module's Breakdown*, which may be null.
 inline void count_writes(Breakdown* b, Write w, std::uint64_t n) {

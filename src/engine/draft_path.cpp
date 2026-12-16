@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "dense/cpu_mask.hpp"
+
 namespace ttiom::engine::detail {
 
 void row_mask(const grammar::Matcher& matcher, std::span<const std::int32_t> end_ids, std::span<std::uint64_t> bits) {
@@ -66,12 +68,18 @@ host::ThreadPoolOptions pool_options(int max_rows, std::span<const int> cpus) {
         .unpinned = std::min(max_rows, static_cast<int>(cpus.size()))};
 }
 
+host::ThreadPool make_mask_pool(int max_rows, std::span<const int> cpus) {
+    const host::ThreadPoolOptions options = pool_options(max_rows, cpus);
+    const dense::detail::ScopedCallerCpus caller(cpus);
+    return host::ThreadPool(options);
+}
+
 }  // namespace
 
 DraftMasks::DraftMasks(int max_rows, std::span<const int> cpus, std::size_t words) :
     max_rows_(static_cast<std::size_t>(std::max(max_rows, 0))),
     words_(words),
-    pool_(pool_options(max_rows, cpus)),
+    pool_(make_mask_pool(max_rows, cpus)),
     bits_(max_rows_ * words) {
     matchers_.reserve(max_rows_);
 }

@@ -1029,13 +1029,11 @@ TEST_SUITE("process") {
         const Outcome& o = run("exit3");
         CHECK(o.f.exit_code == 3);
         CHECK(o.out.empty());
-        REQUIRE(o.err.size() == 3);
+        REQUIRE(o.err.size() == 2);
         CHECK(o.err[0].value("type", "") == "config");
-        // The mini GGUF has no Drafter layer and there is no --drafter (MTP-LOAD).
-        CHECK(o.err[1].value("type", "") == "warning");
-        CHECK(o.err[1].value("code", "") == "no_drafter");
-        CHECK(o.err[2].value("type", "") == "fatal");
-        CHECK(o.err[2].value("code", "") == "startup_failed");
+        // At default spec=0, missing Drafter starts silently; recipe validation fails next.
+        CHECK(o.err[1].value("type", "") == "fatal");
+        CHECK(o.err[1].value("code", "") == "startup_failed");
     }
 
     TEST_CASE("--fake-backend: ready names Qwen with 263 ids; 40 perf layers; unknown special refused; stop at 1") {
