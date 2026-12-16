@@ -66,6 +66,34 @@
    "root": "data_dir",
    "sha256": "6b03d87cf93557b4398fbe52099097d47037e54f3317b7e524adff81ed355e07"
   },
+  "agent.omp.256k.teacher.seg": {
+   "host": "ttb1",
+   "path": "longgate/agent/omp-256k-teacher/teacher.tsv.seg.json",
+   "recipe": {
+    "chunk": 2048,
+    "compute": "fp32",
+    "ids_key": "agent.omp.256k.ids",
+    "ids_sha256": "6b03d87cf93557b4398fbe52099097d47037e54f3317b7e524adff81ed355e07",
+    "last": 32004,
+    "source_commit": "93bdaeeec66e2fa53a17eb6c802f2586817fd534"
+   },
+   "root": "data_dir",
+   "sha256": "a156eb5a18cab94c7cecad72baf98a6076bd163151cbb158a1143505c39f9987"
+  },
+  "agent.omp.256k.teacher.tsv": {
+   "host": "ttb1",
+   "path": "longgate/agent/omp-256k-teacher/teacher.tsv",
+   "recipe": {
+    "chunk": 2048,
+    "compute": "fp32",
+    "ids_key": "agent.omp.256k.ids",
+    "ids_sha256": "6b03d87cf93557b4398fbe52099097d47037e54f3317b7e524adff81ed355e07",
+    "last": 32004,
+    "source_commit": "93bdaeeec66e2fa53a17eb6c802f2586817fd534"
+   },
+   "root": "data_dir",
+   "sha256": "27a0a0f39bb6ed888cfccfe0793cf05715657341b4150ab2b3f392af6379eaaa"
+  },
   "agent.omp.500k.cuts": {
    "host": "ttb1",
    "path": "longgate/agent/omp-500k.cuts.json",
@@ -211,6 +239,34 @@
    },
    "root": "data_dir",
    "sha256": "c1cd2b48c34a6f920996b03b3cd033bd1eafe22e7f758bff68d9ad72e2ab3415"
+  },
+  "agent.opencode.256k.teacher.seg": {
+   "host": "ttb1",
+   "path": "longgate/agent/opencode-256k-teacher/teacher.tsv.seg.json",
+   "recipe": {
+    "chunk": 2048,
+    "compute": "fp32",
+    "ids_key": "agent.opencode.256k.ids",
+    "ids_sha256": "c1cd2b48c34a6f920996b03b3cd033bd1eafe22e7f758bff68d9ad72e2ab3415",
+    "last": 32593,
+    "source_commit": "93bdaeeec66e2fa53a17eb6c802f2586817fd534"
+   },
+   "root": "data_dir",
+   "sha256": "f5b819cf6b0d215ee87a34fe308a7285781f50d45fde2cbe5600442eafe31b2c"
+  },
+  "agent.opencode.256k.teacher.tsv": {
+   "host": "ttb1",
+   "path": "longgate/agent/opencode-256k-teacher/teacher.tsv",
+   "recipe": {
+    "chunk": 2048,
+    "compute": "fp32",
+    "ids_key": "agent.opencode.256k.ids",
+    "ids_sha256": "c1cd2b48c34a6f920996b03b3cd033bd1eafe22e7f758bff68d9ad72e2ab3415",
+    "last": 32593,
+    "source_commit": "93bdaeeec66e2fa53a17eb6c802f2586817fd534"
+   },
+   "root": "data_dir",
+   "sha256": "4b6e7d9f57e0012fe3b3039a998caeb8d804f5c471e63054fe598bb85f198b04"
   },
   "agent.opencode.500k.cuts": {
    "host": "ttb1",
