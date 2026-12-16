@@ -481,7 +481,7 @@ TEST_SUITE("grammar") {
         CHECK(u.at("grammar_ms") == 0.0);
         CHECK(u.at("mask_ms") == 0.0);
 
-        EngineHarness h({"fake.throw_at_step=3", "fake.eos_after=-1"});
+        EngineHarness h({"fake.throw_at_step=3", "fake.eos_after=-1", "spec=0"});
         REQUIRE(h.queue({gen("f", {{"text", "hi"}, {"grammar", "root ::= [a-z]+"}, {"max_tokens", 10}})}));
         h.start();
         CHECK(h.join() == 4);
