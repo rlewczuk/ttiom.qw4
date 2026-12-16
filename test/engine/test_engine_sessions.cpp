@@ -614,7 +614,7 @@ TEST_SUITE("sessions") {
 
     TEST_CASE(
         "32 concurrent: ids equal alone at sessions=32 and =1; shared windows of <= 32 rows; the path invariant") {
-        const std::vector<std::string> sets32{"sessions=32", "prefill.chunk_tokens=256", "fake.eos_after=-1"};
+        const std::vector<std::string> sets32{"sessions=32", "spec=0", "prefill.chunk_tokens=256", "fake.eos_after=-1"};
         const std::vector<std::string> sets1{"prefill.chunk_tokens=256", "fake.eos_after=-1"};
         std::vector<json> requests;
         for (std::size_t k = 0; k < 32; ++k) {
@@ -665,7 +665,11 @@ TEST_SUITE("sessions") {
     TEST_CASE("chunk growth at sessions=2: shared-size chunks while another request decodes, whole ones after") {
         // A decodes 4 tokens after its 10-token prompt part; B's 20,000-token prompt prefills beside it.
         const std::vector<std::string> sets{
-            "sessions=2", "prefill.chunk_tokens=8192", "prefill.shared_chunk_tokens=2048", "fake.eos_after=-1"};
+            "sessions=2",
+            "spec=0",
+            "prefill.chunk_tokens=8192",
+            "prefill.shared_chunk_tokens=2048",
+            "fake.eos_after=-1"};
         json a = gen("a", {{"max_tokens", 4}});
         a["tokens"] = sequence(10);
         json b = gen("b", {{"max_tokens", 1}});
@@ -703,7 +707,7 @@ TEST_SUITE("sessions") {
         // A decodes 4 tokens after its 10-token prompt part; B's 40,000-token prompt prefills beside it, with sweeps of
         // up to 16,384 rows at the 2,048 chunk.
         const std::vector<std::string> sets{
-            "sessions=2", "prefill.chunk_tokens=2048", "prefill.sweep_tokens=16384", "fake.eos_after=-1"};
+            "sessions=2", "spec=0", "prefill.chunk_tokens=2048", "prefill.sweep_tokens=16384", "fake.eos_after=-1"};
         json a = gen("a", {{"max_tokens", 4}});
         a["tokens"] = sequence(10);
         json b = gen("b", {{"max_tokens", 1}});
@@ -762,7 +766,7 @@ TEST_SUITE("sessions") {
     }
 
     TEST_CASE("the 33rd request queues until another's final, then completes as alone") {
-        const std::vector<std::string> sets{"sessions=32", "fake.eos_after=-1"};
+        const std::vector<std::string> sets{"sessions=32", "spec=0", "fake.eos_after=-1"};
         std::vector<json> requests;
         requests.reserve(33);
         for (std::size_t k = 0; k < 33; ++k) {
@@ -794,7 +798,7 @@ TEST_SUITE("sessions") {
         // The counts at the cancel are taken once the reader has handled it (the unknown cancel's warning), with
         // the backend hung at a later step, so the bound does not depend on how soon the threads run. r7 has 3
         // tokens after step 3.
-        const std::vector<std::string> sets{"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"};
+        const std::vector<std::string> sets{"sessions=32", "spec=0", "fake.eos_after=-1", "fake.step_ms=5"};
         std::vector<json> requests;
         requests.reserve(32);
         for (std::size_t k = 0; k < 32; ++k) {
@@ -819,7 +823,7 @@ TEST_SUITE("sessions") {
         CHECK(f.at("finish_reason") == "cancel");
         CHECK(of(out, "token", "r7").size() <= seen + 2);
         CHECK(f.at("completion_tokens") == of(out, "token", "r7").size());
-        const std::vector<std::string> quick{"sessions=32", "fake.eos_after=-1"};
+        const std::vector<std::string> quick{"sessions=32", "spec=0", "fake.eos_after=-1"};
         for (std::size_t k = 0; k < 32; ++k) {
             if (k == 7) {
                 continue;
@@ -864,7 +868,7 @@ TEST_SUITE("sessions") {
     }
 
     TEST_CASE("request_stop with 32 running and 4 queued: queued finals first, all cancel, the exit save, 0") {
-        EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"});
+        EngineHarness h({"sessions=32", "spec=0", "fake.eos_after=-1", "fake.step_ms=5"});
         std::vector<json> requests;
         requests.reserve(36);
         for (std::size_t k = 0; k < 36; ++k) {
@@ -923,7 +927,7 @@ TEST_SUITE("sessions") {
         private:
             mutable bool stopped_ = false, after_counters_ = false;
         };
-        EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"});
+        EngineHarness h({"sessions=32", "spec=0", "fake.eos_after=-1", "fake.step_ms=5"});
         StopOnFinal backend(h);
         std::vector<json> requests;
         requests.reserve(36);
@@ -990,7 +994,7 @@ TEST_SUITE("sessions") {
             requests.push_back(numbered(k, 2, 1000));
         }
         {
-            EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"});
+            EngineHarness h({"sessions=32", "spec=0", "fake.eos_after=-1", "fake.step_ms=5"});
             queue_all(h, requests);
             h.start();
             REQUIRE(h.out().wait_for([](const Lines& l) { return of(l, "token").size() >= 64; }));
@@ -1004,7 +1008,7 @@ TEST_SUITE("sessions") {
         }
         {
             // Step 0 is the 32 prompts' shared window, step 2 a shared decode window.
-            EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.throw_at_step=2"});
+            EngineHarness h({"sessions=32", "spec=0", "fake.eos_after=-1", "fake.throw_at_step=2"});
             queue_all(h, requests);
             h.close();
             h.start();
@@ -1016,12 +1020,12 @@ TEST_SUITE("sessions") {
 
     TEST_CASE("saves at sessions=4: one per step at which a request ended, plus the exit save") {
         {
-            EngineHarness h({"sessions=4", "fake.eos_after=-1"});
+            EngineHarness h({"sessions=4", "spec=0", "fake.eos_after=-1"});
             serve(h, {numbered(0, 1, 2), numbered(1, 1, 4), numbered(2, 1, 6), numbered(3, 1, 8)});
             CHECK(h.fake().record().saves == 5);
         }
         {
-            EngineHarness h({"sessions=4", "fake.eos_after=-1"});
+            EngineHarness h({"sessions=4", "spec=0", "fake.eos_after=-1"});
             json rejected = gen("bad", {{"tokens", Ids{9999}}});  // the start check: no backend call
             serve(h, {numbered(0, 1, 3), rejected, numbered(1, 1, 3)});
             CHECK(of(h.out().lines(), "final", "bad").at(0).at("finish_reason") == "error");
@@ -1031,7 +1035,7 @@ TEST_SUITE("sessions") {
     }
 
     TEST_CASE("stats at sessions=4: routed_picks and hot_picks of the request's own rows") {
-        EngineHarness h({"sessions=4", "fake.eos_after=-1", "prefill.chunk_tokens=32"});
+        EngineHarness h({"sessions=4", "spec=0", "fake.eos_after=-1", "prefill.chunk_tokens=32"});
         const json score{{"type", "score"}, {"id", "s"}, {"tokens", sequence(50, 4)}};
         const Lines out = serve(h, {numbered(0, 70, 5), score, numbered(2, 3, 9), numbered(3, 20, 2)});
         const std::vector<std::pair<std::string, std::uint64_t>> rows{
@@ -1122,7 +1126,10 @@ TEST_SUITE("sessions") {
         for (const bool off : {false, true}) {
             CAPTURE(off);
             std::vector<std::string> sets{
-                "prefill.chunk_tokens=256", "fake.eos_after=-1", "fake.hang_at_step=" + std::to_string(hung_step)};
+                "spec=0",
+                "prefill.chunk_tokens=256",
+                "fake.eos_after=-1",
+                "fake.hang_at_step=" + std::to_string(hung_step)};
             sets.emplace_back(
                 off ? "prompt_cache.host.mib=0" : "prompt_cache.min_tokens=0");  // on: every request saves
             EngineHarness h(sets);

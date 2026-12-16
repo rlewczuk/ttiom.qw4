@@ -99,6 +99,7 @@ std::unique_ptr<FakeBackend> make_fake(const std::vector<std::string>& sets) {
     }
     o.model_env = "";
     ttiom::engine::Config c(o);
+    c.apply_set("spec=0");
     for (const std::string& set : sets) {
         c.apply_set(set);
     }

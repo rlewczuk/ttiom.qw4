@@ -26,7 +26,7 @@ def test_protocol_7_against_the_fake_backend(engine_bin):
     with Engine(engine=engine_bin, fake=True) as engine:
         ready = engine.wait_ready(timeout=T)
         assert ready["protocol"] == 7
-        assert ready["spec"] == 0
+        assert ready["spec"] == 3
         assert engine.close(timeout=T) == 0
 
 

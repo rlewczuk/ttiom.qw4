@@ -181,7 +181,7 @@ Pre-Epic (`ef463b16`, `012-QW4-PORTABLE-GGUF/E2E-BENCH`) vs `--spec 0` on `37a0a
 |:--|:--|:--|--:|:--|--:|
 | **C** | `qwen4-35b-a3b-mxfp4-mtp.gguf` (`mxfp4`) | **2/2 IDENTICAL** | 629 / 1,171 (53.7 %) | 86.5 %, 53.3 %, 21.1 % | **2.60** |
 | **D** | `qwen4-35b-a3b-mxfp4.gguf` + `mtp-Qwen4-35B-A3B-Q8_0.gguf` (`mxfp4`) | **2/2 IDENTICAL** | 623 / 1,189 (52.4 %) | 85.4 %, 53.0 %, 18.5 % | **2.57** |
-| **U** | Unsloth `UD-Q8_K_XL` (`bfp8_b`, over NFS) | 2/2 DIFFERENT (`first diff = 2`; `014-QW4-MTP/BFP8-VERIFY-DIVERGENCE`) | 612 / 1,228 (49.8 %) | 79.5 %, 48.0 %, 21.8 % | **2.49** |
+| **U** | Unsloth `UD-Q8_K_XL` (`bfp8_b`, over NFS) | **2/2 IDENTICAL** | 612 / 1,226 (49.9 %) | 81.4 %, 51.6 %, 16.7 % | **2.50** |
 
 ## Running benchmarks
 

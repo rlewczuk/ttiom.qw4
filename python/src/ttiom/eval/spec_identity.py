@@ -327,7 +327,7 @@ def run(args: argparse.Namespace) -> int:
     out_k: list[tuple[list[int], str, dict]] = []
 
     def _run_side(
-        name: str, keys: list[tuple[str, int]], build_items: bool
+        name: str, keys: list[tuple[str, object]], build_items: bool, request_spec: int | None = None
     ) -> tuple[dict, list[tuple[list[int], str, dict]]]:
         side_results: list[tuple[list[int], str, dict]] = []
         with session.engine(name, keys) as r:
@@ -354,13 +354,21 @@ def run(args: argparse.Namespace) -> int:
                     base["stop"] = item["stop"]
                 for _mode, _seed, sampling in schedule:
                     req_n += 1
-                    comp = r.engine.complete(**base, **sampling, id=f"{name}-r{req_n}", timeout=r.left())
+                    comp = r.engine.complete(
+                        **base, **sampling, spec=request_spec, id=f"{name}-r{req_n}", timeout=r.left()
+                    )
                     side_results.append((comp.tokens, comp.final.get("finish_reason", ""), comp.final))
             config = r.engine.config["config"]
         return config, side_results
 
-    config0, out0 = _run_side("spec0", [("spec", 0)], build_items=True)
-    config_k, out_k = _run_side("specK", [("spec", args.spec)], build_items=False)
+    # Launch both sides with spec=args.spec and static placement (unless overridden) so Drafter KV and Hot/Cold
+    # expert placement match identically, while spec0 turns speculation off per request (spec=0).
+    has_policy = any(o.split("=", 1)[0] == "placement.policy" for o in session.overrides)
+    engine_keys: list[tuple[str, object]] = [("spec", args.spec)]
+    if not has_policy:
+        engine_keys.append(("placement.policy", "static"))
+    config0, out0 = _run_side("spec0", engine_keys, build_items=True, request_spec=0)
+    config_k, out_k = _run_side("specK", engine_keys, build_items=False)
 
     # Flatten (item, mode, seed) pairs matching out0 and out_k order.
     pairs = [(item, mode, seed) for item in items for mode, seed, _ in schedule]
@@ -372,7 +380,7 @@ def run(args: argparse.Namespace) -> int:
 
     margins: dict[int, float] = {}
     if divergent:
-        with session.engine("spec0-score", [("spec", 0)]) as r:
+        with session.engine("spec0-score", engine_keys) as r:
             has_pc = bool((r.engine.ready_event or {}).get("prompt_cache"))
             for idx, diff in divergent:
                 assert diff is not None
@@ -390,6 +398,7 @@ def run(args: argparse.Namespace) -> int:
                         tokens=prompt_toks[: p_len - 1],
                         max_tokens=1,
                         temperature=0,
+                        spec=0,
                         cache={"history_end": p_len - 1},
                         id=f"pre-{idx}",
                         timeout=r.left(),

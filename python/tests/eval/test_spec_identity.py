@@ -118,6 +118,12 @@ def test_spec_identity_fake_end_to_end(engine_bin, tmp_path, capsys):
         )
     assert code == 0
     s = json.loads((out / "summary.json").read_text())
+    assert s["configs"][0]["config"]["spec"] == 3
+    assert s["configs"][0]["config"]["placement.policy"] == "static"
+    assert s["configs"][0]["results"]["spec"]["drafted"] == 0
+    assert s["configs"][0]["results"]["spec"]["verify_windows"] == 0
+    assert s["configs"][1]["config"]["spec"] == 3
+    assert s["configs"][1]["config"]["placement.policy"] == "static"
     r = s["results"]
     assert r["verdict"] == "IDENTICAL"
     assert r["verdicts"] == {"greedy": "IDENTICAL", "seeded": "IDENTICAL"}
@@ -137,13 +143,21 @@ def test_spec_identity_fake_end_to_end(engine_bin, tmp_path, capsys):
 
 DIVERGE_STUB = """
 spec_k = 0
+policy = None
 for i, a in enumerate(sys.argv):
-    if a == "--set" and i + 1 < len(sys.argv) and sys.argv[i + 1].startswith("spec="):
-        spec_k = int(sys.argv[i + 1].split("=", 1)[1])
+    if a == "--set" and i + 1 < len(sys.argv):
+        kv = sys.argv[i + 1]
+        if kv.startswith("spec="):
+            spec_k = int(kv.split("=", 1)[1])
+        elif kv.startswith("placement.policy="):
+            policy = kv.split("=", 1)[1]
+assert spec_k == 3, f"expected engine launched with spec=3, got {spec_k}"
+assert policy == "static", f"expected placement.policy=static, got {policy!r}"
 for line in sys.stdin:
     req = json.loads(line)
     if req["type"] == "generate":
-        toks = [10, 11, 12, 13, 14, 15, 16, 17] if spec_k == 0 else [10, 11, 12, 13, 14, 99, 16, 17]
+        eff_spec = req.get("spec", spec_k)
+        toks = [10, 11, 12, 13, 14, 15, 16, 17] if eff_spec == 0 else [10, 11, 12, 13, 14, 99, 16, 17]
         for t in toks:
             print(json.dumps({"type": "token", "id": req["id"], "token": t, "text": "a", "ms": 1.0}), flush=True)
         print(json.dumps({"type": "final", "id": req["id"], "finish_reason": "length",
@@ -201,3 +215,37 @@ def test_spec_identity_stub_divergence_margins(tmp_path):
     assert req1["verdict"] == "DIFFERENT"
     assert req1["first_difference"] == 5 and req1["margin"] == pytest.approx(0.02)
     assert req0["spec"] == spec.NULL_SPEC and r["spec"] == spec.NULL_SPEC
+
+
+def test_spec_identity_placement_policy_override(engine_bin, tmp_path):
+    ids_path = tmp_path / "t.ids.json"
+    ids_path.write_text(json.dumps({"version": "v1", "segments": [{"name": "t", "ids": _transcript()}]}))
+    out = tmp_path / "out"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
+        code = cli.main(
+            [
+                "spec-identity",
+                "--fake",
+                "--engine",
+                str(engine_bin),
+                "--spec",
+                "3",
+                "--ids",
+                str(ids_path),
+                "--contexts",
+                "120",
+                "--tokens",
+                "8",
+                "--modes",
+                "greedy",
+                "--set",
+                "placement.policy=tiered",
+                "--out",
+                str(out),
+            ]
+        )
+    assert code == 0
+    s = json.loads((out / "summary.json").read_text())
+    assert s["configs"][0]["config"]["placement.policy"] == "tiered"
+    assert s["configs"][1]["config"]["placement.policy"] == "tiered"

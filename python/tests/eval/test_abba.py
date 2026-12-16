@@ -266,15 +266,19 @@ def test_abba_speed_end_to_end(engine_bin, tmp_path, monkeypatch, quiet_machine,
     for r in runs:
         assert r["reason"] is None and r["out"] == str(out / f"r{r['round']}-{r['slot']}-{r['arm']}")
         assert set(r["metrics"]) == {"decode_tok_s_median", "decode_tok_s_rate", "prefill_tok_s"}
-        assert all(v > 0 for v in r["metrics"].values())
+        assert r["metrics"]["decode_tok_s_rate"] > 0 and r["metrics"]["prefill_tok_s"] > 0
+        assert r["metrics"]["decode_tok_s_median"] is None or r["metrics"]["decode_tok_s_median"] > 0
         assert list(r["telemetry"]) == list(telemetry.FIELDS)
         assert r["memory"]["cap_bytes"] == 2**30 and r["memory"]["oom_killed"] is False
         assert {"start", "end"} <= set(r["machine"])
     st = summary["statistics"]
     assert list(st) == ["decode_tok_s_median", "decode_tok_s_rate", "prefill_tok_s"]
-    for s in st.values():
-        assert len(s["ratios"]) == 1 and s["gain"] == pytest.approx(s["ratios"][0] - 1)
-        assert s["noise"] >= 0 and s["beyond_noise"] == (abs(s["gain"]) > s["noise"])
+    for name, s in st.items():
+        if name == "decode_tok_s_median" and not s["ratios"]:
+            assert s["gain"] is None and s["noise"] is None and s["beyond_noise"] is None
+        else:
+            assert len(s["ratios"]) == 1 and s["gain"] == pytest.approx(s["ratios"][0] - 1)
+            assert s["noise"] >= 0 and s["beyond_noise"] == (abs(s["gain"]) > s["noise"])
     md = (out / "summary.md").read_text().splitlines()
     head = next(i for i, line in enumerate(md) if line.startswith("| round | slot | arm |"))
     assert [line.split(" | ")[3] for line in md[head + 2 : head + 6]] == names
@@ -309,9 +313,12 @@ def test_abba_speed_with_a_protocol_1_build_as_a(engine_bin, tmp_path, monkeypat
     runs = summary["runs"]
     assert [(r["arm"], r["status"]) for r in runs] == [("A", "ok"), ("B", "ok"), ("B", "ok"), ("A", "ok")]
     for r in runs:
-        assert all(v > 0 for v in r["metrics"].values())
+        assert r["metrics"]["decode_tok_s_rate"] > 0 and r["metrics"]["prefill_tok_s"] > 0
+        assert r["metrics"]["decode_tok_s_median"] is None or r["metrics"]["decode_tok_s_median"] > 0
         assert (r["telemetry"]["decode_host_rate"] is None) == (r["arm"] == "A")
-    assert all(len(s["ratios"]) == 1 for s in summary["statistics"].values())
+    assert all(
+        len(s["ratios"]) == 1 for k, s in summary["statistics"].items() if k != "decode_tok_s_median" or s["ratios"]
+    )
     first = abba._runs_table("speed", runs)[2]  # r1-1-A: its Host Cache and Offline columns n/a
     assert first.startswith("| 1 | 1 | A |") and "n/a" in first and first in (out / "summary.md").read_text()
 

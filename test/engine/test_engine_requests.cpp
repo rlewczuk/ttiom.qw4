@@ -408,7 +408,7 @@ TEST_SUITE("requests") {
         const Ids expected = expected_ids(prompt, 8, greedy, -1);
         for (const bool as_text : {true, false}) {
             CAPTURE(as_text);
-            EngineHarness h({"fake.eos_after=-1"});
+            EngineHarness h({"fake.eos_after=-1", "spec=0"});
             json fields{{"max_tokens", 8}, {"temperature", 0}};
             fields[as_text ? "text" : "tokens"] = as_text ? json("hello") : json(prompt);
             const Lines out = serve(h, {gen("a", fields)});
@@ -502,7 +502,7 @@ TEST_SUITE("requests") {
         const Ids probe = bytes("penalty counts");
         const Ids plain = expected_ids(probe, 24, greedy, -1);
         const Ids prompt = Ids(plain.begin(), plain.begin() + 4);
-        EngineHarness h({"fake.eos_after=-1"});
+        EngineHarness h({"fake.eos_after=-1", "spec=0"});
         PenaltyRecorder backend(h);
         h.send(
             gen("a",
@@ -567,7 +567,7 @@ TEST_SUITE("requests") {
         // eos_after 2: EOS (id 1, +30 against bytes within ±8) stays the argmax from the third token on under
         // frequency 2 for these 6 tokens; the counts of step 4 hold it twice.
         const Ids prompt = bytes("eos");
-        EngineHarness h({"fake.eos_after=2"});
+        EngineHarness h({"fake.eos_after=2", "spec=0"});
         PenaltyRecorder backend(h);
         h.send(
             gen("a",
@@ -633,7 +633,7 @@ TEST_SUITE("requests") {
     }
 
     TEST_CASE("cancel: the running request ends within 2 tokens of the cancel") {
-        EngineHarness h({"fake.step_ms=50", "fake.eos_after=-1"});
+        EngineHarness h({"fake.step_ms=50", "fake.eos_after=-1", "spec=0"});
         h.start();
         h.send(gen("a", {{"text", "x"}, {"max_tokens", 1000}}));
         REQUIRE(h.out().wait_for([](const Lines& l) { return count_tokens(l) >= 1; }));
@@ -1012,7 +1012,7 @@ TEST_SUITE("requests") {
         };
         const Ids prompt = bytes("ends");
         {  // id 0 at step 2
-            EngineHarness h({"fake.eos_after=-1"});
+            EngineHarness h({"fake.eos_after=-1", "spec=0"});
             TwoEnds backend(h, 2);
             h.send(gen("a", {{"tokens", prompt}, {"temperature", 0}, {"max_tokens", 10}}).dump() + "\n");
             h.close();
@@ -1038,7 +1038,7 @@ TEST_SUITE("requests") {
             CHECK(of(out, "final", "a")[0].at("finish_reason") == "stop");
         }
         {  // ignore_eos: id 0 at step 1, id 1 from step 2 on, to max_tokens
-            EngineHarness h({"fake.eos_after=2"});
+            EngineHarness h({"fake.eos_after=2", "spec=0"});
             TwoEnds backend(h, 1);
             h.send(
                 gen("a", {{"tokens", prompt}, {"temperature", 0}, {"max_tokens", 6}, {"ignore_eos", true}}).dump() +
@@ -1479,7 +1479,7 @@ TEST_SUITE("requests") {
     }
 
     TEST_CASE("breakdown: every final carries the three phases; counts per step; zeros where nothing ran") {
-        EngineHarness h({"fake.eos_after=-1", "fake.step_ms=1", "prefill.chunk_tokens=32"});
+        EngineHarness h({"fake.eos_after=-1", "fake.step_ms=1", "prefill.chunk_tokens=32", "spec=0"});
         const Ids prompt(70, 7);  // 3 chunks
         const Lines out = serve(
             h,
@@ -1625,7 +1625,7 @@ TEST_SUITE("requests") {
             ttiom::perf::Totals extra_ = prefill_step();
         };
 
-        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32"});
+        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32", "spec=0"});
         Scripted scripted(h);
         h.send(gen("g", {{"tokens", Ids(40, 5)}, {"max_tokens", 4}}));         // 2 chunks, then 3 decode windows
         h.send(json{{"type", "score"}, {"id", "s"}, {"tokens", Ids(20, 9)}});  // 2 score windows
@@ -1731,7 +1731,7 @@ TEST_SUITE("requests") {
         CHECK(phase_counts(sc, "score") == expected(19, 2, 2));
 
         // Two requests in shared steps: each its own picks per phase; each step's bytes whole in both.
-        EngineHarness h2({"sessions=2", "fake.eos_after=-1"});
+        EngineHarness h2({"sessions=2", "fake.eos_after=-1", "spec=0"});
         Scripted shared(h2);
         h2.send(gen("a", {{"tokens", Ids{5, 6, 7}}, {"max_tokens", 4}}));  // prompt parts: in a window
         h2.send(gen("b", {{"tokens", Ids{8, 9}}, {"max_tokens", 4}}));
@@ -1773,7 +1773,7 @@ TEST_SUITE("requests") {
             mutable std::uint64_t reads_ = 0;
             std::uint64_t fill_ = 5;
         };
-        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32"});
+        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32", "spec=0"});
         Drifting drifting(h);
         h.send(gen("g", {{"tokens", Ids(40, 5)}, {"max_tokens", 4}}));
         h.close();
@@ -1925,7 +1925,7 @@ TEST_SUITE("requests") {
     }
 
     TEST_CASE("breakdown: one perf_writes diag per phase that ran, the writes per step by class") {
-        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32"});
+        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32", "spec=0"});
         serve(
             h,
             {gen("g", {{"tokens", Ids(70, 7)}, {"max_tokens", 4}}),

@@ -282,6 +282,8 @@ def run(args: argparse.Namespace) -> int:
     configs = []
     for k, context in mask_configs(session.spec):
         keys = [*fake, ("sessions", k), ("context_length", context)]
+        if k > 8 and session.spec is None:
+            keys.append(("spec", 0))
         if k == 1:
             results, lines = one_session(
                 session, keys, lambda model: capture(server, args.engine, session.out / "capture", model), args.runs

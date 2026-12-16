@@ -119,9 +119,7 @@ std::string open_error(const std::string& model, const std::string& drafter, War
     o.hardware_rows = &no_rows;
     Config c(o);
     c.apply_set("drafter=" + nlohmann::json(drafter).dump());
-    if (spec != 0) {
-        c.apply_set("spec=" + std::to_string(spec));
-    }
+    c.apply_set("spec=" + std::to_string(spec));
     c.finish();
     try {
         (void)ttiom::engine::make_device_backend(c, notices);
@@ -200,7 +198,7 @@ TEST_SUITE("device") {
         const Config c = with_sets({"model=/nonexistent/qwen4.gguf"});
         const DeviceParams p = device_params(c);
         CHECK(p.model == std::filesystem::path("/nonexistent/qwen4.gguf"));
-        CHECK(p.spec == 0);
+        CHECK(p.spec == 3);
         CHECK(p.dense.context_length == 131072);
         CHECK(p.dense.chunk_tokens == 2048);
         CHECK(p.dense.drafter_head_vocab == 98304);

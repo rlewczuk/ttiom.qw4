@@ -463,6 +463,7 @@ class Engine:
         ignore_eos: bool | None = None,
         grammar: str | None = None,
         cache: dict | None = None,
+        spec: int | None = None,
         id: str | None = None,  # noqa: A002 -- the protocol's name
         timeout: float | None = None,
     ) -> "Generation":
@@ -481,6 +482,7 @@ class Engine:
             "ignore_eos": ignore_eos,
             "grammar": grammar,
             "cache": cache,  # the Prompt Cache fields (docs/ENGINE-JSONL.md § Prompt Cache), as given
+            "spec": spec,
         }
         message.update({k: v for k, v in fields.items() if v is not None})
         request = self._register(id)

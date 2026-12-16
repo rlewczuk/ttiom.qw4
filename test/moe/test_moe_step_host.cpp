@@ -2269,3 +2269,22 @@ TEST_CASE("MOE: Verify Window observes, counts and ticks only kept rows, and dis
     CHECK(rig.step->counters(0).routed_picks == 0);
     CHECK(rig.world.host_applied.back().release == std::vector<placement::ExpertRef>{{0, 10}});
 }
+
+TEST_CASE("MOE: budget 0 with a Drafter zeroes the shared Hot sum on backbone layers") {
+    ttiom::test::TempDir tmp;
+    const ttiom::GgufSet drafter(ttiom::test::engine::write_mini_gguf(
+        tmp.path("drafter.gguf"), {.layers = 40, .experts = 4, .hidden = 64, .intermediate = 64, .drafter = true}));
+    World world;
+    world.slot = [](int, int) { return -1; };
+    placement::UsageProfile profile = load_profile();
+    ttiom::moe::MoeShape shape = kShape;
+    shape.drafter_layers = 1;
+    MoeOptions options;
+    options.drafter = &drafter;
+    auto policy = std::make_unique<RecordingPolicy>(world, std::vector<CardPlacement>{uniform(0)});
+    const auto step =
+        ttiom::moe::testing::make(make_backend(world), shape, std::move(policy), profile, nullptr, std::move(options));
+    ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+    Driver{.step = *step, .world = &world}.run(Mode::Decode, 0, 1);
+    CHECK(world.count("zero_hot 32") == 40);
+}

@@ -336,7 +336,11 @@ def row(cell_dir: Path, kinds: dict) -> dict:
     s1, s32 = _results(kinds, "batch-speed", "sessions-1"), _results(kinds, "batch-speed", "sessions-32")
     quality = _results(kinds, "quality", "default")
     return {
-        "decode_tok_s": speed.get("decode_tok_s_median"),
+        "decode_tok_s": (
+            speed.get("decode_tok_s_median")
+            if speed.get("decode_tok_s_median") is not None
+            else speed.get("decode_tok_s_rate")
+        ),
         "prefill_tok_s": speed.get("prefill_tok_s"),
         "ttft_ms_p50_1": s1.get("ttft_ms_p50"),
         "ttft_ms_p50_32": s32.get("ttft_ms_p50"),

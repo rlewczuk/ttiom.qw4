@@ -533,7 +533,7 @@ TEST_SUITE("score") {
     }
 
     TEST_CASE("order: a score request between two generates; a save after each final") {
-        EngineHarness h;
+        EngineHarness h({"spec=0"});
         SaveRecorder rec(h);
         const json g{{"text", "x"}, {"max_tokens", 2}};
         const Lines out = serve(h, {gen("g1", g), score("s", sequence(40)), gen("g2", g)}, &rec);

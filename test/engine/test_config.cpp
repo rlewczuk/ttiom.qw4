@@ -961,7 +961,7 @@ TEST_SUITE("config") {
         CHECK(event_of(two)["source"]["prompt_cache.device.sessions"] == "set");
         CHECK(kv_sets(two) == 3);
         CHECK(kv_sets(with_sets({"sessions=4", "prompt_cache.device.sessions=2"})) == 6);
-        CHECK(kv_sets(with_sets({"sessions=29", "prompt_cache.device.sessions=3"})) == 32);
+        CHECK(kv_sets(with_sets({"sessions=29", "spec=0", "prompt_cache.device.sessions=3"})) == 32);
         for (const char* bad :
              {"prompt_cache.device.sessions=-1",
               "prompt_cache.device.sessions=32",
@@ -974,7 +974,7 @@ TEST_SUITE("config") {
         for (const char* also : {"sessions=30", "reproducible=true", "prompt_cache.host.mib=0"}) {
             CAPTURE(also);
             const ConfigError e =
-                error_of([&] { (void)with_sets({"sessions=30", "prompt_cache.device.sessions=3", also}); });
+                error_of([&] { (void)with_sets({"sessions=30", "spec=0", "prompt_cache.device.sessions=3", also}); });
             check_names(e, "prompt_cache.device.sessions");
             CHECK(std::string(e.what()).find("sessions 30") != std::string::npos);
             CHECK(std::string(e.what()).find("sessions + prompt_cache.device.sessions") != std::string::npos);
@@ -1010,7 +1010,7 @@ TEST_SUITE("config") {
         CHECK(d.get_int("sessions") == 1);
         CHECK(d.source("sessions") == Source::default_value);
         CHECK(with_sets({"sessions=1"}).get_int("sessions") == 1);
-        const Config c = with_sets({"sessions=32", "context_length=4096"});
+        const Config c = with_sets({"sessions=32", "spec=0", "context_length=4096"});
         CHECK(c.get_int("sessions") == 32);
         for (const char* bad : {"sessions=0", "sessions=33", "sessions=2.0"}) {
             CAPTURE(bad);
@@ -1391,12 +1391,12 @@ TEST_SUITE("config") {
             json fallback;
         };
         for (const Case& c :
-             {Case{{"prefill.chunk_tokens=3072"}, 3072},         // not whole chunks
-              Case{{"prefill.chunk_tokens=16384"}, 16384},       // below the chunk
-              Case{{"prefill.chunk_tokens=32"}, 32},             // a sweep needs a chunk over 32
-              Case{{"context_length=4096"}, 2048},               // above context_length
-              Case{{"reproducible=true", "sessions=32"}, 2048},  // no sweep in Reproducible Mode
-              Case{{"context_length=64"}, "auto"}}) {            // even the chunk: the built-in
+             {Case{{"prefill.chunk_tokens=3072"}, 3072},                   // not whole chunks
+              Case{{"prefill.chunk_tokens=16384"}, 16384},                 // below the chunk
+              Case{{"prefill.chunk_tokens=32"}, 32},                       // a sweep needs a chunk over 32
+              Case{{"context_length=4096"}, 2048},                         // above context_length
+              Case{{"reproducible=true", "sessions=32", "spec=0"}, 2048},  // no sweep in Reproducible Mode
+              Case{{"context_length=64"}, "auto"}}) {                      // even the chunk: the built-in
             std::vector<std::string> sets = c.sets;
             sets.insert(sets.begin(), "memory.cap_mib=65536");
             CAPTURE(sets.back());
@@ -1537,7 +1537,7 @@ TEST_SUITE("config") {
 
     TEST_CASE("spec, spec_grammar_spans, fake.drafter, fake.draft_hits and the Session cap") {
         const Config c = with_sets({}, true);
-        CHECK(c.get_int("spec") == 0);
+        CHECK(c.get_int("spec") == 3);
         CHECK(c.get_string("spec_grammar_spans") == "draft");
         CHECK(c.get_bool("fake.drafter"));
         CHECK(c.value("fake.draft_hits") == json::array());

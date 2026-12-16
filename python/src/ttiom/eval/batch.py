@@ -33,8 +33,8 @@ MIN_WINDOW_TOKENS = 128  # at SPEED_TOKENS; min_window_tokens scales it
 SPEED_CONFIGS = ((1, 131072), (2, 65536), (4, 32768), (8, 16384), (32, 4096))
 QUALITY_CONFIGS = {
     "one-session": (),
-    "idle": (("sessions", 32), ("context_length", 4096)),
-    "loaded": (("sessions", 32), ("context_length", 4096)),
+    "idle": (("sessions", 32), ("spec", 0), ("context_length", 4096)),
+    "loaded": (("sessions", 32), ("spec", 0), ("context_length", 4096)),
 }
 GENERATORS = 31
 GENERATOR_TOKENS = 256
@@ -292,7 +292,10 @@ def run_speed(args: argparse.Namespace) -> int:
     configs = []
     for n, context in (c for c in SPEED_CONFIGS if c[0] in selected):
         name = f"sessions-{n}"
-        with session.engine(name, (("sessions", n), ("context_length", context))) as r:
+        keys: list[tuple[str, int]] = [("sessions", n), ("context_length", context)]
+        if n > 8 and session.spec is None:
+            keys.append(("spec", 0))
+        with session.engine(name, keys) as r:
             prompts = prompts or _cut_prompts(session.model, args.fake)
             requests = [
                 {"tokens": p, "max_tokens": args.tokens, "temperature": 0, "ignore_eos": True, "id": f"s{k}"}

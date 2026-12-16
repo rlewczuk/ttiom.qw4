@@ -269,7 +269,7 @@ TEST_SUITE("grammar") {
         };
         for (const std::int32_t end : {0, 1}) {
             CAPTURE(end);
-            EngineHarness h({"fake.eos_after=-1"});
+            EngineHarness h({"fake.eos_after=-1", "spec=0"});
             Scripted backend(h);
             backend.script = {byte('a'), byte('b'), end};
             start_ready(h, &backend);

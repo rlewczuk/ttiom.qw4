@@ -370,7 +370,13 @@ constexpr std::int64_t hang_sessions_at_step = 20;
 constexpr std::int64_t throw_step_ms = 20;  // the reader's margin: 3 steps, 60 ms, to queue b and read the marker
 Outcome throw_scenario() {
     return plain(
-        {"--fake-backend", "--set", "fake.step_ms=" + std::to_string(throw_step_ms), "--set", "fake.throw_at_step=3"},
+        {"--fake-backend",
+         "--set",
+         "spec=0",
+         "--set",
+         "fake.step_ms=" + std::to_string(throw_step_ms),
+         "--set",
+         "fake.throw_at_step=3"},
         generate("a", 8) + generate("b", 8) + json{{"type", "cancel"}, {"id", "none"}}.dump() + "\n",
         false)();
 }
@@ -381,7 +387,8 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
         const std::vector<std::pair<std::string, Scenario>> scenarios = {
             {"hang",
              [] {
-                 return hang_scenario({"fake.hang_at_step=3"}, generate("a", 8) + generate("b", 8) + generate("c", 8));
+                 return hang_scenario(
+                     {"spec=0", "fake.hang_at_step=3"}, generate("a", 8) + generate("b", 8) + generate("c", 8));
              }},
             // 8 two-token prompts share step 0; at 10 ms a step all 8 decode in step 20's shared window.
             {"hang_sessions",
@@ -1029,11 +1036,13 @@ TEST_SUITE("process") {
         const Outcome& o = run("exit3");
         CHECK(o.f.exit_code == 3);
         CHECK(o.out.empty());
-        REQUIRE(o.err.size() == 2);
+        REQUIRE(o.err.size() == 3);
         CHECK(o.err[0].value("type", "") == "config");
-        // At default spec=0, missing Drafter starts silently; recipe validation fails next.
-        CHECK(o.err[1].value("type", "") == "fatal");
-        CHECK(o.err[1].value("code", "") == "startup_failed");
+        // At default spec=3, missing Drafter emits one no_drafter warning; recipe validation fails next.
+        CHECK(o.err[1].value("type", "") == "warning");
+        CHECK(o.err[1].value("code", "") == "no_drafter");
+        CHECK(o.err[2].value("type", "") == "fatal");
+        CHECK(o.err[2].value("code", "") == "startup_failed");
     }
 
     TEST_CASE("--fake-backend: ready names Qwen with 263 ids; 40 perf layers; unknown special refused; stop at 1") {

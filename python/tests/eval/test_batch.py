@@ -309,7 +309,7 @@ def test_batch_speed_tokens(engine_bin, tmp_path):
         "--set",
         "fake.step_ms=1",
     ]
-    assert _cli(tmp_path, [*argv, "--sessions", "1,8", "--tokens", "16"]) == 0
+    assert _cli(tmp_path, [*argv, "--spec", "0", "--sessions", "1,8", "--tokens", "16"]) == 0
     summary = json.loads((out / "summary.json").read_text())
     for c in summary["configs"]:
         r = c["results"]
@@ -362,7 +362,7 @@ def test_batch_speed_window_ignores_client_thread_lag(engine_bin, tmp_path, monk
         "--set",
         "fake.step_ms=1",
     ]
-    assert _cli(tmp_path, [*argv, "--sessions", "8", "--tokens", "16"]) == 0
+    assert _cli(tmp_path, [*argv, "--spec", "0", "--sessions", "8", "--tokens", "16"]) == 0
     first_next = seen.index(next(e for e in seen if e[0] == "next"))
     assert seen[:first_next] == [("write", caller)] * 8
     [c] = json.loads((out / "summary.json").read_text())["configs"]
@@ -482,7 +482,7 @@ def generators(engine_bin):
     from .conftest import T
 
     started = []
-    with Engine(engine=engine_bin, fake=True, sets=[("sessions", 32), ("fake.step_ms", 1)]) as engine:
+    with Engine(engine=engine_bin, fake=True, sets=[("sessions", 32), ("spec", 0), ("fake.step_ms", 1)]) as engine:
         engine.wait_ready(T)
         run = Run("loaded", engine, time.monotonic() + T)
 

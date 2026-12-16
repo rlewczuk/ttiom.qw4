@@ -409,7 +409,7 @@ struct MoeStep::Impl {
         }
         const placement::CardBudget budgets = backend->budgets();
         placement = options.forced ? check_forced(*options.forced, budgets) : settle(budgets);
-        any_slots = largest(placement) > 0;
+        any_slots = largest(placement) > 0 || drafter_hot != nullptr;
         hot->allocate_scan(placement.slots, w_max);
         const auto c = static_cast<std::size_t>(chunk_tokens);
         const auto n = static_cast<std::size_t>(sweep_tokens);

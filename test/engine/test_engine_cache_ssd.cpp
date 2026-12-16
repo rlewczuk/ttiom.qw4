@@ -503,7 +503,7 @@ TEST_SUITE("cache_ssd") {
         TempDir tmp;
         const fs::path dir = tmp.path / "pc";
         prime(dir);
-        Live e1(sets_for(dir, {"fake.throw_at_step=3"}));
+        Live e1(sets_for(dir, {"fake.throw_at_step=3", "spec=0"}));
         e1.h->send(gen("b", prompt_of(2000, 3), 8));
         e1.h->close();
         CHECK(e1.h->join() == 4);
@@ -530,7 +530,7 @@ TEST_SUITE("cache_ssd") {
             CHECK(c.at("restore_ms").get<double>() >= 5 * 100);  // its reads waited for
         }
         Live e(sets_for(dir, {"fake.cache_read_ms=100", "fake.step_ms=100"}));
-        e.h->send(gen("b", prompt_of(64, 9), 20));  // >= 2 s of steps: 21 at 100 ms
+        e.h->send(gen("b", prompt_of(64, 9), 80));  // >= 2 s of steps even with spec=3: >= 20 at 100 ms
         REQUIRE(e.h->out().wait_for([](const Lines& out) { return !of(out, "progress", "b").empty(); }));
         const json fin = e.run(gen("f", f, 4));
         CHECK(e.close() == 0);

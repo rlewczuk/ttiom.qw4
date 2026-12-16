@@ -88,7 +88,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"drafter", Kind::path, ""},                   // the Drafter layer's GGUF; empty: --model's own, if any
         {"context_length", Kind::integer, 131072, 1},  // at most ModelLimits::max_context (Config::finish)
         {"sessions", Kind::integer, 1, 1, 32},
-        {"spec", Kind::integer, 0, 0, 31},
+        {"spec", Kind::integer, 3, 0, 31},
         {"spec_grammar_spans", Kind::enumeration, "draft", 0, 0, {"draft", "plain"}},
         {"reproducible", Kind::boolean, false},
         {"step_timeout_ms", Kind::integer, 120000, 1000},

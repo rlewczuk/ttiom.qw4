@@ -154,7 +154,7 @@ TEST_SUITE("protocol") {
         const Lines ready = of(h.err().lines(), "ready");
         REQUIRE(ready.size() == 1);
         CHECK(ready[0].at("protocol") == 7);
-        CHECK(ready[0].at("spec") == 0);
+        CHECK(ready[0].at("spec") == 3);
         CHECK(ready[0].at("sessions") == 2);
         CHECK(ready[0].at("context_length") == 1024);
     }

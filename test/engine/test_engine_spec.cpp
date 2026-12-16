@@ -98,7 +98,9 @@ void check_identity(
     for (const int sessions : {1, 4}) {
         std::vector<std::string> base_sets{"sessions=" + std::to_string(sessions), "context_length=128"};
         base_sets.insert(base_sets.end(), extra_sets.begin(), extra_sets.end());
-        const RunOut plain = run_batch(base_sets, requests);
+        std::vector<std::string> plain_sets = base_sets;
+        plain_sets.emplace_back("spec=0");
+        const RunOut plain = run_batch(plain_sets, requests);
         CHECK(plain.record.verifies.empty());
         CHECK(plain.record.commits.empty());
         CHECK(plain.record.drafts.empty());

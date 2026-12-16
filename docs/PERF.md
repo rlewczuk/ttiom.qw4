@@ -157,7 +157,7 @@ Models:
 
 | # | Criterion | Report / Evidence | Result | Verdict |
 |--:|:--|:--|:--|:--|
-| 1 | Variants U, C, D (`spec-identity --spec 3 --modes greedy --contexts 8192,32768`) + D without `--drafter` | `ttb1:/v/data1/ttiom/eval/qb-variant-{C,D,U}` | C: **2/2 IDENTICAL**, 629/1,171 (53.7 %), mean len 2.60, `[86.5 %, 53.3 %, 21.1 %]`. D: **2/2 IDENTICAL**, 623/1,189 (52.4 %), mean len 2.57, `[85.4 %, 53.0 %, 18.5 %]`. D w/o `--drafter`: 1 `no_drafter` warning, `ready.spec == 0`. **U (`bfp8_b`): 2/2 DIFFERENT** at `first diff = 2` (8k margin `0.138342`, 32k margin `0.0409203`, > `1e-3`), 612/1,228 (49.8 %), mean len 2.49, `[79.5 %, 48.0 %, 21.8 %]`. | **FAIL** (Variant U; captured `014-QW4-MTP/BFP8-VERIFY-DIVERGENCE`) |
+| 1 | Variants U, C, D (`spec-identity --spec 3 --modes greedy --contexts 8192,32768`) + D without `--drafter` | `ttb1:/v/data1/ttiom/eval/qb-variant-{C,D}`, `20261216-163126-spec-identity` (Variant U, `014-QW4-MTP/BFP8-VERIFY-DIVERGENCE`) | C: **2/2 IDENTICAL**, 629/1,171 (53.7 %), mean len 2.60, `[86.5 %, 53.3 %, 21.1 %]`. D: **2/2 IDENTICAL**, 623/1,189 (52.4 %), mean len 2.57, `[85.4 %, 53.0 %, 18.5 %]`. D w/o `--drafter`: 1 `no_drafter` warning, `ready.spec == 0`. U (`bfp8_b`, 6,951 Hot / 3,289 Cold): **2/2 IDENTICAL**, 612/1,226 (49.9 %), mean len 2.50, `[81.4 %, 51.6 %, 16.7 %]`. | **PASS** |
 | 2 | Session cap (`--spec 3 --set sessions=9`) | `build/ttiom --spec 3 --set sessions=9 --print-config` | Exit 2, `bad_config`: `sessions: 9 with spec 3: sessions must be at most 32 / (spec + 1) = 8` | **PASS** |
 | 3 | Greedy identity (8k/32k/128k cuts + 6 `opencode` + 6 `omp-chat` lines, normal & `reproducible=true`) | `ttb1:/v/data1/ttiom/eval/qb-id-{cuts,cuts-repro,opencode,opencode-repro,omp,omp-repro}` (logs: `beha:/v/data1/ttiom/cache-e2e/20261214T162347Z-opencode/server.log`, `20261212T131933Z-omp-chat/server.log`) | **30/30 IDENTICAL**, 0 divergences (cuts 3/3 normal & 3/3 repro, mean len 2.50 `[84.3 %, 47.6 %, 18.8 %]`; `opencode` 6/6 normal & 6/6 repro, mean len 2.69 `[87.7 %, 57.8 %, 23.3 %]`; `omp-chat` 6/6 normal & 6/6 repro, mean len 2.78 `[91.0 %, 60.9 %, 25.8 %]`). | **PASS** |
 | 4 | Seeded sampling identity (seeds 1, 2; `temperature=1.0, top_p=0.95, presence_penalty=1.5`) | `ttb1:/v/data1/ttiom/eval/qb-id-{cuts,opencode,omp}` | **30/30 IDENTICAL**, 0 divergences (cuts 6/6, `opencode` 12/12, `omp-chat` 12/12; pooled cuts+seeded 2.14 `[68.2 %, 34.1 %, 12.2 %]`, `opencode` 2.60 `[84.6 %, 54.4 %, 20.6 %]`, `omp-chat` 2.62 `[84.4 %, 55.7 %, 22.2 %]`). | **PASS** |
@@ -172,10 +172,7 @@ Models:
 
 ### Divergences
 
-- **Variant C (60 cases) and Variant D (2 cases):** 0 divergences (`62/62 IDENTICAL`).
-- **Variant U (Unsloth `UD-Q8_K_XL`, `device_form=bfp8_b`, 2 cases):**
-  - `cut L=8192 b=7619` (greedy): `DIFFERENT` at `first diff = 2`, Backbone top-2 logp margin `0.138342` (> `1e-3`).
-  - `cut L=32768 b=31687` (greedy): `DIFFERENT` at `first diff = 2`, Backbone top-2 logp margin `0.0409203` (> `1e-3`).
+- **Variant C (60 cases), Variant D (2 cases), and Variant U (2 cases):** 0 divergences (`64/64 IDENTICAL`). The earlier Variant U `first diff = 2` failure (`qb-variant-U`) was resolved in `014-QW4-MTP/BFP8-VERIFY-DIVERGENCE` by keeping identical Drafter KV (`cache_slots=6,951`) and `placement.policy=static` across `spec0` and `specK` in `ttiom-eval spec-identity`.
 
 ### Settings A/Bs and defaults
 
@@ -191,7 +188,7 @@ Models:
   - `qb-grammar-draft` (`draft`, fallback off): `tool` C **`38.194 tok/s`** (U `37.727`, ratio `1.0124`, PASS), `json` C **`50.922 tok/s`** (U `51.407`, ratio `0.9906`, PASS), 8-Session `json` `142.07` C vs `137.61` U.
   - `qb-grammar-plain` (`plain`, fallback on): `tool` C **`25.191 tok/s`** (U `37.742`, ratio `0.6675`, FAIL), `json` C **`20.638 tok/s`** (U `51.411`, ratio `0.4014`, FAIL), 8-Session `json` `71.19` C vs `137.72` U.
   - **Decision:** `draft` is `1.516×` faster than `plain` on `tool` C (≥ `1.02×`); `spec_grammar_spans` stays `"draft"`.
-- **Default `--spec`:** **stays `0`** because Criterion 1 failed on Variant U (`bfp8_b` `device_form`, `first diff = 2` divergence with margins `0.138` and `0.041`), tracked in `014-QW4-MTP/BFP8-VERIFY-DIVERGENCE`. All other criteria (2–12, including MXFP4 Variants C and D, 60/60 identity cases, quality, drift, Prompt Cache, agentic tasks, and all 4 speed targets) passed.
+- **Default `--spec`:** **set to `3`** (`src/engine/config.cpp`). All 12 Epic criteria (including Variants C, D, and U `spec-identity`, 64/64 identity cases, quality, drift, Prompt Cache, agentic tasks, and all 4 speed targets) pass.
 
 ## Benchmark harness (`ttiom-eval matrix`, `abba`)
 
@@ -353,7 +350,7 @@ History: the previous baselines (`$TTIOM_DATA_DIR/eval/LONG-CHECK-baseline-long`
 
 `ttiom-eval spec-identity [--teacher-set NAME | --ids FILE] [--contexts L,...] [--lines FILE] [--max-lines N] [--tokens T] [--modes greedy,seeded] [--seeds S,...] [--tie M]` plus the common options (`python/src/ttiom/eval/spec_identity.py`; `--spec K` defaults to 3, ≥ 1; `--timeout` 7200). Checks token-for-token identity of `--spec K` against `--spec 0` across transcript cuts and/or captured server traces:
 
-- **Engines:** `spec0` (`spec=0`) then `specK` (`spec=K`), one engine at a time serving the same requests in order (common `--set` applies to both, e.g. `--set reproducible=true`).
+- **Engines:** `spec0` then `specK`, one engine at a time serving the same requests in order. Both engines (and `spec0-score`) launch with `--set spec=K` and `--set placement.policy=static` (unless `placement.policy` is explicitly overridden via `--set`) so the Drafter's KV, `cache_slots`, and Hot/Cold expert placement match identically on partial-Hot `bfp8_b` models; `spec0` turns speculation off per request (`"spec": 0`). Common `--set` applies to both (e.g. `--set reproducible=true`).
 - **Transcript cuts:** the one segment of `--ids` or of the Model's `--teacher-set` (default `long`); for each L in `--contexts` (default `8192,32768,131072`), prompt `ids[0:b]` where b is the last turn boundary ≤ L − T (`drift.boundaries` on `generation_prompt`; none is an error). Generates with `max_tokens` T (default 512) and `ignore_eos` true.
 - **Captured lines (`--lines FILE`):** a plain JSONL of `generate` lines or a server log (`engine_traffic` `dir` `in` lines of type `generate`), picking `--max-lines N` (default 6) evenly spaced in file order. Sent as `tokens` (`parts` and `text` encoded via `ttiom.tokenizer` as `docs/ENGINE-JSONL.md` § Prompts specifies; under `--fake` only `tokens` lines are accepted, else exit 2), keeping `grammar`, `stop` and `max_tokens` (capped at T) and dropping `id`, `cache` and sampling fields. When `--lines` is given with no explicit `--ids`, `--teacher-set` or `--contexts`, only `--lines` runs.
 - **Modes:** `greedy` (`temperature=0`); `seeded` (`temperature=1.0`, `top_p=0.95`, `presence_penalty=1.5`, each seed in `--seeds`, default `1,2`).

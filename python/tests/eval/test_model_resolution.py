@@ -69,7 +69,7 @@ def test_qwen_repro_sends_its_prompts_first_1024_ids(sent, engine_bin, tmp_path,
 
 
 def test_qwen_batch_speed_sends_its_batch_prompts(sent, engine_bin, tmp_path, monkeypatch):
-    argv = ("batch-speed", "--sessions", "1,8", "--tokens", "16", "--set", "fake.step_ms=1", *QWEN_FAKE)
+    argv = ("batch-speed", "--spec", "0", "--sessions", "1,8", "--tokens", "16", "--set", "fake.step_ms=1", *QWEN_FAKE)
     assert _main(tmp_path, monkeypatch, engine_bin, *argv) == 0
     ids8k = _qwen_prompt()
     want = [fake_ids(ids8k[e["offset"] : e["offset"] + e["tokens"]][: batch.CUT]) for e in batch.entries()]

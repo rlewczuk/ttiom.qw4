@@ -33,7 +33,7 @@ namespace {
 Rig host_rig() {
     Rig rig{
         .name = "host-batch",
-        .args = {"--fake-backend", "--set", "sessions=8", "--set", "fake.step_ms=100"},
+        .args = {"--fake-backend", "--set", "spec=0", "--set", "sessions=8", "--set", "fake.step_ms=100"},
         .repro_args = {"--set", "reproducible=true", "--set", "fake.step_ms=50"},
         .tokens = 8,
         .short_tokens = 8,
