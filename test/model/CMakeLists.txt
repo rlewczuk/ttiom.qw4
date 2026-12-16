@@ -95,6 +95,47 @@ target_link_libraries(test_drafter_device
 )
 ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device LABEL device NEEDS TTIOM_MODEL)
 
+# DRAFTER-PREFILL default device tests (fixture-sized chunk_tokens=64, sweep_tokens=256, sessions=2, <= 90 s):
+# config error without Drafter, sweep=chunks bitwise, boundary rows (s=0 & odd s>0), nothing written past e-1/other
+# set/padding, mixed 32-row step, Score Window untouched, keep_pending, CatchUp::from_pending + draft(k=3), no-alloc.
+add_executable(test_drafter_prefill_device
+        test_drafter_prefill_device.cpp
+)
+target_include_directories(test_drafter_prefill_device
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_drafter_prefill_device
+    PRIVATE
+        ttiom_qwen4_test_support
+        ttiom_dense_test_support
+        ttiom_test_main
+)
+ttiom_add_test(NAME qwen4_drafter_prefill_device COMMAND test_drafter_prefill_device LABEL device NEEDS TTIOM_MODEL)
+
+# DRAFTER-PREFILL opt-in model tests (label model, on beha):
+# Fill = Teacher (mtp-s1, mtp-s1-ps, mtp-l1), Drafts 1-3 via from_pending, Fill = catch-up (8,990-id TEXTS long prompt),
+# 8,192-id Prefill Sweep = 4 chunk steps bitwise & Backbone untouched, and speed/DRAM budgets. Writes < 1 MiB.
+# Run on beha:
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 1800 -- ctest --test-dir build -R '^qwen4_drafter_prefill_model$'
+add_executable(test_drafter_prefill_model
+        test_drafter_prefill_model.cpp
+)
+target_include_directories(test_drafter_prefill_model
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_drafter_prefill_model
+    PRIVATE
+        ttiom_qwen4_test_support
+        ttiom_dense_test_support
+        ttiom_moe_direct
+        ttiom_test_main
+)
+ttiom_add_test(NAME qwen4_drafter_prefill_model COMMAND test_drafter_prefill_model
+               LABEL model LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR TIMEOUT 1800)
+
 # DRAFTER stage tests: fast (mtp-s1 per-layer, device, <= 60 s) and full (mtp-s1-ps, mtp-l1, free runs, model).
 # qwen4_drafter_stage stays in the default device set at 29.7 s (entry 30.3 s on beha, load 0.37, io full avg60 0.01):
 # it uploads layer-40 Drafter dense + 256 routed experts + lm_head and checks all 4 mtp-s1 per-layer phases (prefill,

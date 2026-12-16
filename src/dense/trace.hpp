@@ -17,9 +17,9 @@
 namespace ttiom::dense {
 
 // One Traced Segment of the 32-row step (docs/architecture.md § 6.1): A_L and B_L per layer, then H, plus optional
-// Drafter segments D_A, D_B (variants 0..n-1) and D_H.
+// Drafter segments D_A, D_B (variants 0..n-1), D_H, and (with drafter_fill) D_F.
 struct SegmentId {
-    enum class Kind : std::uint8_t { A, B, H, D_A, D_B, D_H } kind;
+    enum class Kind : std::uint8_t { A, B, H, D_A, D_B, D_H, D_F } kind;
     int layer;        // H / D_*: the backbone layer count
     int variant = 0;  // B and D_B only
 };
@@ -58,7 +58,8 @@ public:
     void capture(
         const std::function<void(SegmentId)>& run,
         const std::function<int(int layer)>& variants = {},
-        int drafter_b_variants = 0);
+        int drafter_b_variants = 0,
+        bool drafter_fill = false);
     // execute_trace on CQ0, non-blocking; throws std::out_of_range before capture() and for a variant not captured
     void replay(SegmentId);
     const TraceStats& stats() const { return stats_; }
@@ -77,6 +78,7 @@ private:
     std::optional<ttnn::MeshTraceId> drafter_a_;
     std::vector<ttnn::MeshTraceId> drafter_b_;  // D_B variants 0, 1, …
     std::optional<ttnn::MeshTraceId> drafter_h_;
+    std::optional<ttnn::MeshTraceId> drafter_f_;
     TraceStats stats_;
 };
 

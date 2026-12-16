@@ -230,6 +230,9 @@ public:
     void restore(int session, int64_t R, std::span<const std::byte> point, std::uint32_t source = 0);
     // The Drafter (blk.40.*); std::logic_error when the recipe has no Drafter layer.
     Drafter& drafter();
+    // Copy row `row` of the last step's layer-39 streams into Session `session`'s pending row; std::logic_error without
+    // a Drafter or prior step, std::invalid_argument for session or row out of range.
+    void keep_pending(int session, int row);
     const MemoryReport& memory() const;  // what open allocated; the KV per Session and in all
     ttnn::MeshDevice& device();
 

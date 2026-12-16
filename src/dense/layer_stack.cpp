@@ -11,6 +11,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -36,12 +37,16 @@
 #include "dense/trace.hpp"
 #include "dense/weights.hpp"
 #include "model/dense/drafter.hpp"
+#include "model/dense/drafter_prefill.hpp"
+#include "model/dense/pending_row.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/recipe.hpp"
 #include "model/dense/session_state.hpp"
 #include "model/model.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/ops/row_write.hpp"
+#include "ttiom/ops/tile_row_read.hpp"
 
 namespace ttiom::dense {
 
@@ -173,6 +178,7 @@ struct Runtime {
     std::vector<Step> chunk_steps;  // a sweep's chunk steps for its program's tables: views of its Step, that call only
     class DrafterImpl;
     std::unique_ptr<models::qwen4::DrafterProgram> drafter_program;
+    std::unique_ptr<models::qwen4::DrafterPrefill> drafter_prefill;
     std::unique_ptr<Drafter> drafter_iface;
     std::unique_ptr<Drafter> make_drafter_iface();
     models::qwen4::LastStepInfo last_step_info;
@@ -181,6 +187,9 @@ struct Runtime {
     std::vector<int> drafter_head_rows;
     std::vector<int> drafter_tail_restore;
     std::vector<int> drafter_tail_save;
+    std::vector<std::pair<int, int>> drafter_from_pending;
+    std::map<int, ttnn::Tensor> keep_pending_maps;
+    std::vector<std::uint32_t> keep_pending_host;
     std::vector<std::int32_t> drafter_chain_tokens;  // test-only override for free MTP golden runs
     std::vector<std::byte> drafter_e0_host;
     std::vector<float> drafter_staging_packed;
@@ -196,6 +205,9 @@ struct Runtime {
 
     void run(const Step&);
     void commit(int session, int rows);
+    void keep_pending(int session, int row);
+    void fill_decode_step(const Step&, Shape&, bool replay);
+    void fill_chunk(const Step&, Shape&, bool single_chunk);
     // A Step of more than R rows (docs/architecture.md § 3.2 Prefill Sweep), after run's begins.
     void sweep(const Step&, Shape&);
     void run_segment(Shape&, SegmentId, bool replay);
@@ -260,6 +272,9 @@ Runtime::Runtime(
         .gguf = &gguf});
 
     recipe->load(*context, report);  // the weights, then the Session state
+    if (config.drafter_fill && recipe->drafter_weights() == nullptr) {
+        throw std::invalid_argument("LayerStack: Config::drafter_fill is true, but the recipe has no Drafter layer");
+    }
     report.kv_session = state().bytes_per_session();
     report.kv_shared = report.kv_all() - (static_cast<std::size_t>(config.sessions) * report.kv_session);
     positions.assign(static_cast<std::size_t>(config.sessions), 0);
@@ -280,8 +295,28 @@ Runtime::Runtime(
             drafter_head_rows.reserve(kDecodeRows);
             drafter_tail_restore.reserve(static_cast<std::size_t>(config.sessions));
             drafter_tail_save.reserve(static_cast<std::size_t>(config.sessions));
+            drafter_from_pending.reserve(static_cast<std::size_t>(config.sessions));
             drafter_e0_host.assign(static_cast<std::size_t>(kDecodeRows) * embedding->row_bytes(), std::byte{0});
             drafter_staging_packed.assign(static_cast<std::size_t>(kDecodeRows) * dec.staging_width, 0.0f);
+            for (const auto& sp : shapes) {
+                const auto r = static_cast<std::uint32_t>(sp->R);
+                const tt::tt_metal::TensorSpec map_spec(
+                    ttnn::Shape({r}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::UINT32,
+                        tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                        tt::tt_metal::MemoryConfig{}));
+                keep_pending_maps.emplace(
+                    sp->R, ttnn::Tensor::from_vector(std::vector<std::uint32_t>(r, ops::skip_row), map_spec, &device));
+            }
+            keep_pending_host.assign(static_cast<std::size_t>(config.chunk_tokens), ops::skip_row);
+            if (config.drafter_fill && config.chunk_tokens > kDecodeRows) {
+                Shape& chunk = shape(config.chunk_tokens);
+                report.drafter_fill = measure(device, [&] {
+                    drafter_prefill =
+                        std::make_unique<models::qwen4::DrafterPrefill>(chunk.env, *recipe, *chunk.program);
+                });
+            }
         }
     });
     if (drafter_program != nullptr) {
@@ -328,6 +363,9 @@ void Runtime::capture() {
         if (chunk->scores) {  // 0 rows read nothing: the scores copy of read_staging's chunks from kScoresReadRows on
             copy_scores(*chunk);
         }
+        if (drafter_prefill != nullptr) {
+            drafter_prefill->warm();
+        }
         tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
         const std::chrono::duration<double, std::milli> ms = std::chrono::steady_clock::now() - start;
         std::clog << "dense warm-up: chunk R=" << chunk->R << " " << std::lround(ms.count()) << " ms\n";
@@ -343,8 +381,18 @@ void Runtime::capture() {
         drafter_program->write_tables();
         drafter_variants = moe.variants(drafter_program->layer());
     }
+    // Warm up ops::read_tile_rows for keep_pending before traces.capture (all skip_row: writes nothing).
+    if (drafter_program != nullptr) {
+        auto& pr = drafter_program->pending_row().tensor();
+        for (const auto& sp : shapes) {
+            ops::read_tile_rows(sp->program->buffers().streams, keep_pending_maps.at(sp->R), pr, 0);
+        }
+    }
     traces.capture(
-        [&](SegmentId id) { segment(s, id); }, [&](int layer) { return moe.variants(layer); }, drafter_variants);
+        [&](SegmentId id) { segment(s, id); },
+        [&](int layer) { return moe.variants(layer); },
+        drafter_variants,
+        config.drafter_fill);
     // The rows argmax's compile, on the zero logits: sample enqueues it eagerly after a step.
     s.program->head().warm();
     tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
@@ -490,6 +538,7 @@ void Runtime::segment(Shape& s, SegmentId id) {
         case SegmentId::Kind::D_A: drafter_program->segment_a(); break;
         case SegmentId::Kind::D_B: drafter_program->segment_b(s.hooks); break;
         case SegmentId::Kind::D_H: drafter_program->segment_h(s.hooks); break;
+        case SegmentId::Kind::D_F: drafter_program->segment_fill(); break;
     }
 }
 
@@ -612,6 +661,13 @@ void Runtime::run(const Step& step) {
         }
         run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.backbone_layers}, replay);
         perf::mark(bd, moe_shape.backbone_layers - 1, perf::Event::a_next_enqueued);
+        if (config.drafter_fill) {
+            if (R == kDecodeRows) {
+                fill_decode_step(step, s, replay);
+            } else {
+                fill_chunk(step, s, /*single_chunk=*/true);
+            }
+        }
     }
     if (engram != nullptr) {
         engram->end(step);
@@ -821,12 +877,102 @@ void Runtime::sweep(const Step& step, Shape& s) {
         perf::mark(bd, layer, perf::Event::b_enqueued);
         moe.cold(chunk_input(layer, W - 1, true));
     }
-    // The other chunks' layer-39 output reaches nothing: no logits, and attention wrote their KV rows.
-    bind(W - 1);
-    moe.cold_sum(chunk_input(moe_shape.backbone_layers - 1, W - 1, false));
-    run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.backbone_layers}, false);
-    perf::mark(bd, moe_shape.backbone_layers - 1, perf::Event::a_next_enqueued);
+    if (config.drafter_fill) {
+        const int last_layer = moe_shape.backbone_layers - 1;
+        for (int c = 0; c < W; ++c) {
+            const SweepChunk& ch = cut[static_cast<std::size_t>(c)];
+            bind(c);
+            moe.cold_sum(chunk_input(last_layer, c, false));
+            {
+                const perf::Scope dispatch(bd, perf::Part::dispatch);
+                s.program->ffn_tail_last(s.hooks);
+            }
+            if (c == W - 1) {
+                {
+                    const perf::Scope dispatch(bd, perf::Part::dispatch);
+                    s.program->head_only();
+                }
+                perf::mark(bd, last_layer, perf::Event::a_next_enqueued);
+            }
+            fill_chunk(ch.step, s, /*single_chunk=*/false);
+        }
+    } else {
+        // The other chunks' layer-39 output reaches nothing: no logits, and attention wrote their KV rows.
+        bind(W - 1);
+        moe.cold_sum(chunk_input(moe_shape.backbone_layers - 1, W - 1, false));
+        run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.backbone_layers}, false);
+        perf::mark(bd, moe_shape.backbone_layers - 1, perf::Event::a_next_enqueued);
+    }
     last_first_row = cut.back().first_row;
+}
+
+void Runtime::fill_chunk(const Step& step, Shape& s, bool single_chunk) {
+    if (step.mode != Mode::Prefill || drafter_prefill == nullptr) {
+        return;
+    }
+    const int session = step.sessions.empty() ? 0 : step.sessions[0];
+    const std::int64_t start_pos = step.positions.empty() ? step.start_pos : step.positions[0];
+    const int rows = static_cast<int>(step.tokens.size());
+    if (drafter_sessions[static_cast<std::size_t>(session)].tail_saved) {
+        drafter_program->restore_tail(std::span(&session, 1));
+        drafter_sessions[static_cast<std::size_t>(session)].tail_saved = false;
+    }
+    const models::qwen4::ChunkFillPlan plan = models::qwen4::plan_chunk_fill(session, start_pos, rows, s.R);
+    if (plan.fill_rows > 0 && (!single_chunk || plan.token_offset > 0)) {
+        write_e0(
+            s,
+            step.tokens.subspan(static_cast<std::size_t>(plan.token_offset), static_cast<std::size_t>(plan.fill_rows)));
+    }
+    drafter_prefill->run(plan);
+}
+
+void Runtime::fill_decode_step(const Step& step, Shape& s, bool replay) {
+    const models::qwen4::DecodeFillPlan plan = models::qwen4::plan_decode_fill(step, config.sessions);
+    if (!plan.has_prefill) {
+        return;
+    }
+    drafter_tail_restore.clear();
+    for (int r = 0; r < kDecodeRows; ++r) {
+        const std::uint32_t u = plan.save_pending[static_cast<std::size_t>(r)];
+        if (u != ops::skip_row && drafter_sessions[u].tail_saved) {
+            drafter_tail_restore.push_back(static_cast<int>(u));
+            drafter_sessions[u].tail_saved = false;
+        }
+    }
+    drafter_program->set_fill_tables(plan, drafter_tail_restore);
+    drafter_program->write_tables();
+    run_segment(s, {.kind = SegmentId::Kind::D_F, .layer = drafter_program->layer()}, replay);
+}
+
+void Runtime::keep_pending(int session, int row) {
+    if (drafter_program == nullptr) {
+        throw std::logic_error("LayerStack::keep_pending: the recipe has no Drafter layer");
+    }
+    if (last_shape == nullptr) {
+        throw std::logic_error("LayerStack::keep_pending: no step has run");
+    }
+    if (session < 0 || session >= config.sessions) {
+        throw std::invalid_argument(
+            "LayerStack::keep_pending: session " + std::to_string(session) + " is outside [0, " +
+            std::to_string(config.sessions) + ")");
+    }
+    const int total_rows = static_cast<int>(last_step.tokens.size());
+    const int local_row = row - last_first_row;
+    if (row < last_first_row || row >= total_rows || local_row >= last_shape->R) {
+        throw std::invalid_argument(
+            "LayerStack::keep_pending: row " + std::to_string(row) + " is outside [" + std::to_string(last_first_row) +
+            ", " + std::to_string(total_rows) + ")");
+    }
+    const auto R = static_cast<std::size_t>(last_shape->R);
+    std::fill_n(keep_pending_host.begin(), R, ops::skip_row);
+    keep_pending_host[static_cast<std::size_t>(local_row)] = static_cast<std::uint32_t>(session);
+    ttnn::Tensor& map = keep_pending_maps.at(last_shape->R);
+    ttnn::copy_to_device(
+        device.mesh_command_queue(0),
+        reinterpret_cast<const std::byte*>(keep_pending_host.data()),
+        map,
+        tt::tt_metal::BufferRegion(0, R * sizeof(std::uint32_t)));
+    ops::read_tile_rows(last_shape->program->buffers().streams, map, drafter_program->pending_row().tensor(), 0);
 }
 
 class Runtime::DrafterImpl final : public Drafter {
@@ -834,7 +980,7 @@ public:
     explicit DrafterImpl(Runtime& rt) : rt_(rt) {}
 
     void catch_up(std::span<const CatchUp> parts) override {
-        models::qwen4::validate_catch_up(parts, rt_.last_step_info, rt_.config.sessions);
+        models::qwen4::validate_catch_up(parts, rt_.last_step_info, rt_.config.sessions, rt_.positions);
         if (parts.empty()) {
             return;
         }
@@ -842,13 +988,48 @@ public:
         rt_.drafter_head_rows.clear();
         rt_.drafter_tail_restore.clear();
         rt_.drafter_tail_save.clear();
+        rt_.drafter_from_pending.clear();
+
+        std::array<bool, kDecodeRows> used{};
+        for (const CatchUp& p : parts) {
+            if (!p.from_pending) {
+                for (int i = 0; i < p.rows; ++i) {
+                    used[static_cast<std::size_t>(p.first_row + i)] = true;
+                }
+            }
+        }
+        std::array<int, kDecodeRows> part_last_row{};
+        std::array<std::int64_t, kDecodeRows> part_last_pos{};
 
         int min_row = kDecodeRows;
         int max_row = -1;
         const std::size_t row_bytes = rt_.embedding->row_bytes();
-        for (const CatchUp& p : parts) {
+        for (std::size_t pi = 0; pi < parts.size(); ++pi) {
+            const CatchUp& p = parts[pi];
             if (rt_.drafter_sessions[static_cast<std::size_t>(p.session)].tail_saved) {
                 rt_.drafter_tail_restore.push_back(p.session);
+            }
+            if (p.from_pending) {
+                int dev_row = 0;
+                while (dev_row < kDecodeRows && used[static_cast<std::size_t>(dev_row)]) {
+                    ++dev_row;
+                }
+                used[static_cast<std::size_t>(dev_row)] = true;
+                const std::int64_t pos = rt_.positions[static_cast<std::size_t>(p.session)] - 1;
+                min_row = std::min(min_row, dev_row);
+                max_row = std::max(max_row, dev_row);
+                rt_.drafter_from_pending.emplace_back(p.session, dev_row);
+                rt_.drafter_qsa_rows.push_back(models::qwen4::QsaRow{.row = dev_row, .session = p.session, .pos = pos});
+                const std::int32_t tok = p.next_tokens[0];
+                rt_.embedding->gather(
+                    std::span(&tok, 1),
+                    std::span(rt_.drafter_e0_host).subspan(static_cast<std::size_t>(dev_row) * row_bytes, row_bytes));
+                if (p.draft) {
+                    rt_.drafter_head_rows.push_back(dev_row);
+                }
+                part_last_row[pi] = dev_row;
+                part_last_pos[pi] = pos;
+                continue;
             }
             for (int i = 0; i < p.rows; ++i) {
                 const int dev_row = p.first_row + i;
@@ -863,9 +1044,12 @@ public:
                     std::span(&tok, 1),
                     std::span(rt_.drafter_e0_host).subspan(static_cast<std::size_t>(dev_row) * row_bytes, row_bytes));
             }
+            const int last_r = p.first_row + p.rows - 1;
             if (p.draft) {
-                rt_.drafter_head_rows.push_back(p.first_row + p.rows - 1);
+                rt_.drafter_head_rows.push_back(last_r);
             }
+            part_last_row[pi] = last_r;
+            part_last_pos[pi] = rt_.last_step_info.row_pos[static_cast<std::size_t>(last_r)];
         }
 
         const models::qwen4::DrafterStepPlan plan{
@@ -874,16 +1058,17 @@ public:
             .head_rows = rt_.drafter_head_rows,
             .save_out = true,
             .tail_restore = rt_.drafter_tail_restore,
-            .tail_save = {}};
+            .tail_save = {},
+            .from_session_pending = rt_.drafter_from_pending};
         run_drafter_step(plan, min_row, max_row);
 
         std::size_t head_idx = 0;
-        for (const CatchUp& p : parts) {
+        for (std::size_t pi = 0; pi < parts.size(); ++pi) {
+            const CatchUp& p = parts[pi];
             auto& st = rt_.drafter_sessions[static_cast<std::size_t>(p.session)];
-            const int last_r = p.first_row + p.rows - 1;
             st.tail_saved = false;
-            st.last_row = last_r;
-            st.last_pos = rt_.last_step_info.row_pos[static_cast<std::size_t>(last_r)];
+            st.last_row = part_last_row[pi];
+            st.last_pos = part_last_pos[pi];
             st.pending_draft = p.draft;
             if (p.draft) {
                 st.draft1 = static_cast<std::int32_t>(rt_.drafter_argmax_host[head_idx++]);
@@ -1171,6 +1356,8 @@ Drafter& LayerStack::drafter() {
     }
     return *runtime_->drafter_iface;
 }
+
+void LayerStack::keep_pending(int session, int row) { runtime_->keep_pending(session, row); }
 
 ttnn::MeshDevice& LayerStack::device() { return runtime_->device; }
 

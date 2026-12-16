@@ -9,6 +9,8 @@ target_sources(libttiom
         dense/buffers.hpp
         dense/drafter.cpp
         dense/drafter.hpp
+        dense/drafter_prefill.cpp
+        dense/drafter_prefill.hpp
         dense/dram_sharded_table.hpp
         dense/engram_add.cpp
         dense/engram_add.hpp
@@ -30,6 +32,8 @@ target_sources(libttiom
         dense/head.hpp
         dense/kv_io.cpp
         dense/kv_io.hpp
+        dense/pending_row.cpp
+        dense/pending_row.hpp
         dense/precision.cpp
         dense/precision.hpp
         dense/program.cpp

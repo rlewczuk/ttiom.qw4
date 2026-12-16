@@ -45,7 +45,12 @@ std::uint32_t qsa_score_rows(std::uint32_t R, std::uint64_t T);
 std::unique_ptr<Stage> make_qsa(StageEnv&);
 
 // QSA stage for the Drafter layer (`drafter_layer`, e.g. 40 → QsaState index kDrafterQsa).
-std::unique_ptr<Stage> make_drafter_qsa(StageEnv&, int drafter_layer);
+// When `kv_only` is true, skips allocating Q/attention/scorer buffers and supports only `qsa_run_kv_only`.
+std::unique_ptr<Stage> make_drafter_qsa(StageEnv&, int drafter_layer, bool kv_only = false);
+
+// KV-only QSA forward (k_proj, k_norm, v_proj, k RoPE, K/V write, index_qk_proj -> raw key, pool, tail write);
+// works on both full and kv_only QSA stages.
+void qsa_run_kv_only(Stage& qsa, int layer);
 
 // Packs precomputed QsaTables into a QSA stage's StepTables and updates its probe span.
 void fill_qsa_tables(Stage& qsa, const QsaTables&, int chunk, StepTables&);

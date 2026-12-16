@@ -151,3 +151,197 @@ TEST_CASE("drafter host: fill_drafter_tail_copy_table covers full tail_slots T f
     CHECK_THROWS_AS(
         q::fill_drafter_tail_copy_table(std::vector<int>{0}, 4, 8, std::span(buf32).first(16)), std::invalid_argument);
 }
+
+TEST_CASE("drafter host: validate_catch_up with from_pending") {
+    const std::vector<std::int64_t> pos{10, 0, 5, 1};
+    const std::vector<std::int32_t> t1{42};
+    const std::vector<std::int32_t> t2{42, 43};
+
+    SUBCASE("valid after chunk step or with no last step, ignores first_row") {
+        const CatchUp p{
+            .session = 0, .first_row = 999, .rows = 1, .next_tokens = t1, .draft = true, .from_pending = true};
+        q::LastStepInfo none;
+        CHECK_NOTHROW(q::validate_catch_up(std::span(&p, 1), none, 4, pos));
+        q::LastStepInfo chunk{.has_step = true, .is_chunk = true, .valid_rows = 64};
+        CHECK_NOTHROW(q::validate_catch_up(std::span(&p, 1), chunk, 4, pos));
+    }
+    SUBCASE("rows != 1 throws invalid_argument") {
+        const CatchUp p{
+            .session = 0, .first_row = 0, .rows = 2, .next_tokens = t2, .draft = false, .from_pending = true};
+        q::LastStepInfo chunk{.has_step = true, .is_chunk = true, .valid_rows = 64};
+        CHECK_THROWS_AS(q::validate_catch_up(std::span(&p, 1), chunk, 4, pos), std::invalid_argument);
+    }
+    SUBCASE("position < 1 throws logic_error") {
+        const CatchUp p{
+            .session = 1, .first_row = 0, .rows = 1, .next_tokens = t1, .draft = false, .from_pending = true};
+        q::LastStepInfo chunk{.has_step = true, .is_chunk = true, .valid_rows = 64};
+        CHECK_THROWS_AS(q::validate_catch_up(std::span(&p, 1), chunk, 4, pos), std::logic_error);
+    }
+    SUBCASE("mixed from_pending and backbone parts on 32-row step") {
+        const q::LastStepInfo last = make_step({0, 0}, {9, 10});
+        const std::vector<CatchUp> parts{
+            {.session = 0, .first_row = 0, .rows = 2, .next_tokens = t2, .draft = true, .from_pending = false},
+            {.session = 2, .first_row = -5, .rows = 1, .next_tokens = t1, .draft = true, .from_pending = true}};
+        CHECK_NOTHROW(q::validate_catch_up(parts, last, 4, pos));
+    }
+    SUBCASE("mixed with chunk step still rejects non-from_pending part") {
+        q::LastStepInfo chunk{.has_step = true, .is_chunk = true, .valid_rows = 64};
+        const std::vector<CatchUp> parts{
+            {.session = 2, .first_row = 0, .rows = 1, .next_tokens = t1, .draft = false, .from_pending = true},
+            {.session = 0, .first_row = 0, .rows = 1, .next_tokens = t1, .draft = false, .from_pending = false}};
+        CHECK_THROWS_AS(q::validate_catch_up(parts, chunk, 4, pos), std::logic_error);
+    }
+}
+
+TEST_CASE("drafter host: plan_decode_fill handles s=0, s>0, 1-row, mixed decode/score, and multi-session") {
+    using ttiom::dense::Logits;
+    using ttiom::dense::Mode;
+    using ttiom::dense::Step;
+    const auto skip = ttiom::ops::skip_row;
+
+    SUBCASE("no prefill rows -> has_prefill false") {
+        const std::vector<std::int32_t> toks{1, 2};
+        const std::vector<std::int32_t> sess{0, 1};
+        const std::vector<std::int64_t> pos{5, 6};
+        const std::vector<Mode> modes{Mode::Decode, Mode::Score};
+        const Step step{
+            .mode = Mode::Decode,
+            .tokens = toks,
+            .start_pos = 5,
+            .logits = Logits::Last,
+            .sessions = sess,
+            .positions = pos,
+            .modes = modes};
+        const q::DecodeFillPlan p = q::plan_decode_fill(step, 4);
+        CHECK_FALSE(p.has_prefill);
+        CHECK(p.qsa_rows.empty());
+    }
+    SUBCASE("v1 prefill from s=0, 4 rows: writes rows 0..2 at dev rows 1..3, saves dev row 3") {
+        const std::vector<std::int32_t> toks{10, 11, 12, 13};
+        const Step step{.mode = Mode::Prefill, .tokens = toks, .start_pos = 0, .logits = Logits::Last};
+        const q::DecodeFillPlan p = q::plan_decode_fill(step, 2);
+        REQUIRE(p.has_prefill);
+        REQUIRE(p.qsa_rows.size() == 3);
+        for (int i = 0; i < 3; ++i) {
+            CHECK(p.qsa_rows[static_cast<std::size_t>(i)].row == i + 1);
+            CHECK(p.qsa_rows[static_cast<std::size_t>(i)].session == 0);
+            CHECK(p.qsa_rows[static_cast<std::size_t>(i)].pos == i);
+        }
+        CHECK(p.from_session_pending[0] == skip);
+        CHECK(p.from_session_pending[1] == skip);
+        CHECK(p.fill_from_backbone[0] == 1U);
+        CHECK(p.fill_from_backbone[1] == 2U);
+        CHECK(p.fill_from_backbone[2] == 3U);
+        CHECK(p.fill_from_backbone[3] == skip);
+        CHECK(p.save_pending[3] == 0U);
+        CHECK(p.save_pending[0] == skip);
+    }
+    SUBCASE("1-row prefill at s=0: has_prefill true, no qsa_rows, saves pending row 0") {
+        const std::vector<std::int32_t> toks{10};
+        const Step step{.mode = Mode::Prefill, .tokens = toks, .start_pos = 0, .logits = Logits::Last};
+        const q::DecodeFillPlan p = q::plan_decode_fill(step, 2);
+        REQUIRE(p.has_prefill);
+        CHECK(p.qsa_rows.empty());
+        CHECK(p.from_session_pending[0] == skip);
+        CHECK(p.save_pending[0] == 0U);
+    }
+    SUBCASE("1-row prefill at s=5: writes boundary row 4 at dev row 0, saves pending row 0") {
+        const std::vector<std::int32_t> toks{10};
+        const Step step{.mode = Mode::Prefill, .tokens = toks, .start_pos = 5, .logits = Logits::Last};
+        const q::DecodeFillPlan p = q::plan_decode_fill(step, 2);
+        REQUIRE(p.has_prefill);
+        REQUIRE(p.qsa_rows.size() == 1);
+        CHECK(p.qsa_rows[0].row == 0);
+        CHECK(p.qsa_rows[0].session == 0);
+        CHECK(p.qsa_rows[0].pos == 4);
+        CHECK(p.from_session_pending[0] == 0U);
+        CHECK(p.fill_from_backbone[0] == skip);
+        CHECK(p.save_pending[0] == 0U);
+    }
+    SUBCASE(
+        "mixed step: session 1 decode at row 0, session 0 prefill [7, 10) at rows 1..3, session 2 prefill [0, 2) at "
+        "4..5") {
+        const std::vector<std::int32_t> toks{1, 2, 3, 4, 5, 6};
+        const std::vector<std::int32_t> sess{1, 0, 0, 0, 2, 2};
+        const std::vector<std::int64_t> pos{20, 7, 8, 9, 0, 1};
+        const std::vector<Mode> modes{
+            Mode::Decode, Mode::Prefill, Mode::Prefill, Mode::Prefill, Mode::Prefill, Mode::Prefill};
+        const Step step{
+            .mode = Mode::Decode,
+            .tokens = toks,
+            .start_pos = 20,
+            .logits = Logits::All,
+            .sessions = sess,
+            .positions = pos,
+            .modes = modes};
+        const q::DecodeFillPlan p = q::plan_decode_fill(step, 3);
+        REQUIRE(p.has_prefill);
+        // Session 0: boundary at row 1 (pos 6), interior at rows 2 (pos 7), 3 (pos 8).
+        // Session 2: s=0, interior at row 5 (pos 0).
+        REQUIRE(p.qsa_rows.size() == 4);
+        CHECK(p.qsa_rows[0].row == 1);
+        CHECK(p.qsa_rows[0].session == 0);
+        CHECK(p.qsa_rows[0].pos == 6);
+        CHECK(p.qsa_rows[1].row == 2);
+        CHECK(p.qsa_rows[1].pos == 7);
+        CHECK(p.qsa_rows[2].row == 3);
+        CHECK(p.qsa_rows[2].pos == 8);
+        CHECK(p.qsa_rows[3].row == 5);
+        CHECK(p.qsa_rows[3].session == 2);
+        CHECK(p.qsa_rows[3].pos == 0);
+        CHECK(p.from_session_pending[0] == 1U);
+        CHECK(p.from_session_pending[1] == skip);
+        CHECK(p.from_session_pending[2] == skip);
+        CHECK(p.fill_from_backbone[0] == skip);
+        CHECK(p.fill_from_backbone[1] == 2U);
+        CHECK(p.fill_from_backbone[2] == 3U);
+        CHECK(p.fill_from_backbone[3] == skip);
+        CHECK(p.fill_from_backbone[4] == 5U);
+        CHECK(p.save_pending[0] == skip);
+        CHECK(p.save_pending[3] == 0U);
+        CHECK(p.save_pending[5] == 2U);
+    }
+}
+
+TEST_CASE("drafter host: plan_chunk_fill handles s=0, s>0, odd positions, and invalid inputs") {
+    SUBCASE("s=0, 64 rows") {
+        const q::ChunkFillPlan p = q::plan_chunk_fill(0, 0, 64, 64);
+        CHECK_FALSE(p.has_boundary);
+        CHECK(p.session == 0);
+        CHECK(p.token_offset == 1);
+        CHECK(p.fill_rows == 63);
+        CHECK(p.save_pending_row == 63);
+        REQUIRE(p.qsa_rows.size() == 63);
+        CHECK(p.qsa_rows.front().row == 0);
+        CHECK(p.qsa_rows.front().pos == 0);
+        CHECK(p.qsa_rows.back().row == 62);
+        CHECK(p.qsa_rows.back().pos == 62);
+    }
+    SUBCASE("s=777 (odd), 2048 rows") {
+        const q::ChunkFillPlan p = q::plan_chunk_fill(1, 777, 2048, 2048);
+        CHECK(p.has_boundary);
+        CHECK(p.session == 1);
+        CHECK(p.token_offset == 0);
+        CHECK(p.fill_rows == 2048);
+        CHECK(p.save_pending_row == 2047);
+        REQUIRE(p.qsa_rows.size() == 2048);
+        CHECK(p.qsa_rows.front().row == 0);
+        CHECK(p.qsa_rows.front().session == 1);
+        CHECK(p.qsa_rows.front().pos == 776);
+        CHECK(p.qsa_rows.back().row == 2047);
+        CHECK(p.qsa_rows.back().pos == 2823);
+    }
+    SUBCASE("s=0, 0 rows") {
+        const q::ChunkFillPlan p = q::plan_chunk_fill(0, 0, 0, 64);
+        CHECK_FALSE(p.has_boundary);
+        CHECK(p.fill_rows == 0);
+        CHECK(p.save_pending_row == -1);
+        CHECK(p.qsa_rows.empty());
+    }
+    SUBCASE("invalid arguments") {
+        CHECK_THROWS_AS(q::plan_chunk_fill(-1, 0, 64, 64), std::invalid_argument);
+        CHECK_THROWS_AS(q::plan_chunk_fill(0, -1, 64, 64), std::invalid_argument);
+        CHECK_THROWS_AS(q::plan_chunk_fill(0, 0, -1, 64), std::invalid_argument);
+        CHECK_THROWS_AS(q::plan_chunk_fill(0, 0, 65, 64), std::invalid_argument);
+    }
+}

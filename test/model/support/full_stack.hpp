@@ -77,6 +77,7 @@ struct FullStackOptions {
     std::optional<std::string> drafter_hnorm{};
     std::filesystem::path model_path{};  // empty: TTIOM_MODEL
     const GgufSet* drafter = nullptr;    // optional Drafter GgufSet (outlives FullStack)
+    bool drafter_fill = false;           // dense::Config::drafter_fill
     bool replay = true;                  // dense::testing::set_replay after open
     // The stack's MoE hook, made after the GgufSet opens and before LayerStack::open (it outlives the stack); empty:
     // the stack's own ZeroMoe.

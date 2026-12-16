@@ -50,6 +50,10 @@ public:
     void segment_b_shared(int layer);
     void segment_b_hot(int layer, dense::SegmentHooks&);
     void segment_h(dense::SegmentHooks&);
+    // Split H for Prefill Sweeps with drafter_fill: ffn_tail_last runs per chunk (forming streams for DrafterPrefill),
+    // head_only runs on the last chunk only.
+    void ffn_tail_last(dense::SegmentHooks&);
+    void head_only();
     dense::RouterStage& router(int /*layer*/) { return *slots_.router; }
     dense::HeadStage& head() { return *slots_.head; }
     const ttnn::Tensor& moe_x() const { return b_.ffn_x; }

@@ -53,6 +53,9 @@ struct Config {
     host::ThreadPool* pool = nullptr;
     // Most rows of a Verify part (k + 1), 2 .. 32; 0: no Verify Windows.
     int verify_rows = 0;
+    // Fill the Drafter's KV during every prompt call (chunk step, Prefill Sweep, <= 32-row prompt part) and keep each
+    // Session's pending layer-39 row. True without a Drafter is a config error at open.
+    bool drafter_fill = false;
 };
 
 // Config::sweep_tokens resolved: chunk_tokens when 0.

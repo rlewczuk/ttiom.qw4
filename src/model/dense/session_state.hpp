@@ -31,6 +31,8 @@ public:
     std::unique_ptr<StatePart> gdn;     // 007-QWEN4-35B/QWEN-STACK/GDN: the Recurrent State and the conv state
     std::unique_ptr<StatePart> engram;  // 007-QWEN4-35B/QWEN-STACK/ENGRAM: the conv history
     std::unique_ptr<StatePart> qsa;     // 007-QWEN4-35B/QWEN-STACK/QSA: K/V, pooled keys, index-key tails
+    // 014-QW4-MTP/DRAFTER-PREFILL: per-Session pending layer-39 row ([4, 2048] fp32), allocated when a Drafter is set.
+    std::unique_ptr<StatePart> drafter_pending;
 
     void reset(int session);                    // each filled part's
     void commit_verify(int session, int rows);  // switches GDN's live set to slot_base(session) + rows - 1

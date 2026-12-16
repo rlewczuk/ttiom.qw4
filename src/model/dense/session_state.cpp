@@ -46,7 +46,7 @@ SessionState::~SessionState() = default;
 
 template <typename F>
 void SessionState::each(F&& f) const {
-    for (StatePart* part : {gdn.get(), engram.get(), qsa.get()}) {
+    for (StatePart* part : {gdn.get(), engram.get(), qsa.get(), drafter_pending.get()}) {
         if (part != nullptr) {
             f(*part);
         }

@@ -193,8 +193,9 @@ void Program::segment_b(int layer, dense::SegmentHooks& hooks) {
     segment_b_hot(layer, hooks);
 }
 
-void Program::segment_h(dense::SegmentHooks& hooks) {
-    ffn_tail(last_, hooks);
+void Program::ffn_tail_last(dense::SegmentHooks& hooks) { ffn_tail(last_, hooks); }
+
+void Program::head_only() {
     {
         ZoneScopedN("ttiom.stage.final_mix");
         slots_.final_mix->run(kTopLayer);  // streams → attn_x32 (final.x), attn_x
@@ -203,6 +204,11 @@ void Program::segment_h(dense::SegmentHooks& hooks) {
         ZoneScopedN("ttiom.stage.head");
         slots_.head->run(kTopLayer);
     }
+}
+
+void Program::segment_h(dense::SegmentHooks& hooks) {
+    ffn_tail_last(hooks);
+    head_only();
 }
 
 }  // namespace ttiom::models::qwen4

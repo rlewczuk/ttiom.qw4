@@ -22,6 +22,7 @@
 #include "model/dense/recipe.hpp"
 #include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/row_write.hpp"
+#include "ttiom/ops/tile_row_read.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -34,6 +35,9 @@ constexpr std::uint32_t kIxDim = 128;
 constexpr const char* kFromBackbone = "drafter.h_from_backbone";
 constexpr const char* kFromPending = "drafter.h_from_pending";
 constexpr const char* kFromStreams = "drafter.h_from_streams";
+constexpr const char* kFromSessionPending = "drafter.h_from_session_pending";
+constexpr const char* kFillFromBackbone = "drafter.fill_from_backbone";
+constexpr const char* kSavePending = "drafter.save_pending";
 constexpr const char* kSaveOut = "drafter.save_out";
 constexpr const char* kHeadRows = "drafter.head_rows";
 constexpr const char* kTailRestore = "drafter.tail_restore";
@@ -52,6 +56,14 @@ QsaState& require_drafter_qsa(Recipe& recipe) {
         throw std::logic_error("qwen4::DrafterProgram: QsaState has no Drafter layer");
     }
     return *qsa;
+}
+
+PendingRowState& require_pending_row(Recipe& recipe) {
+    auto* pr = dynamic_cast<PendingRowState*>(recipe.session_state().drafter_pending.get());
+    if (pr == nullptr) {
+        throw std::logic_error("qwen4::DrafterProgram: SessionState has no PendingRowState");
+    }
+    return *pr;
 }
 
 const dense::Weights& require_drafter_weights(const Recipe& recipe) {
@@ -82,12 +94,25 @@ std::array<ttnn::Tensor, kStreams> stream_views(const ttnn::Tensor& full) {
 
 }  // namespace
 
-void validate_catch_up(std::span<const dense::CatchUp> parts, const LastStepInfo& last, int num_sessions) {
-    if (!last.has_step) {
-        throw std::logic_error("Drafter::catch_up: no preceding Step");
+void validate_catch_up(
+    std::span<const dense::CatchUp> parts,
+    const LastStepInfo& last,
+    int num_sessions,
+    std::span<const std::int64_t> positions) {
+    bool needs_last_step = false;
+    for (const dense::CatchUp& p : parts) {
+        if (!p.from_pending) {
+            needs_last_step = true;
+            break;
+        }
     }
-    if (last.is_chunk) {
-        throw std::logic_error("Drafter::catch_up: cannot follow a chunk Step (R > 32)");
+    if (needs_last_step) {
+        if (!last.has_step) {
+            throw std::logic_error("Drafter::catch_up: no preceding Step");
+        }
+        if (last.is_chunk) {
+            throw std::logic_error("Drafter::catch_up: cannot follow a chunk Step (R > 32)");
+        }
     }
     std::vector<bool> seen(static_cast<std::size_t>(std::max(num_sessions, 0)), false);
     int total_rows = 0;
@@ -101,6 +126,29 @@ void validate_catch_up(std::span<const dense::CatchUp> parts, const LastStepInfo
             throw std::invalid_argument("Drafter::catch_up: session " + std::to_string(p.session) + " listed twice");
         }
         seen[static_cast<std::size_t>(p.session)] = true;
+        if (p.from_pending) {
+            if (p.rows != 1) {
+                throw std::invalid_argument(
+                    "Drafter::catch_up: from_pending requires rows == 1, got " + std::to_string(p.rows));
+            }
+            if (p.next_tokens.size() != 1) {
+                throw std::invalid_argument(
+                    "Drafter::catch_up: from_pending next_tokens size " + std::to_string(p.next_tokens.size()) +
+                    " != 1");
+            }
+            if (total_rows >= kDrafterR) {
+                throw std::invalid_argument("Drafter::catch_up: total rows exceeds " + std::to_string(kDrafterR));
+            }
+            const std::int64_t pos = static_cast<std::size_t>(p.session) < positions.size()
+                                         ? positions[static_cast<std::size_t>(p.session)]
+                                         : 0;
+            if (pos < 1) {
+                throw std::logic_error(
+                    "Drafter::catch_up: from_pending requires position(session) >= 1, got " + std::to_string(pos));
+            }
+            total_rows += 1;
+            continue;
+        }
         if (p.rows <= 0) {
             throw std::invalid_argument("Drafter::catch_up: rows " + std::to_string(p.rows) + " must be positive");
         }
@@ -127,6 +175,111 @@ void validate_catch_up(std::span<const dense::CatchUp> parts, const LastStepInfo
             }
         }
     }
+}
+
+DecodeFillPlan plan_decode_fill(const dense::Step& step, int sets) {
+    if (sets < 1) {
+        throw std::invalid_argument("plan_decode_fill: invalid sets " + std::to_string(sets));
+    }
+    const int rows = static_cast<int>(step.tokens.size());
+    if (rows > kDrafterR) {
+        throw std::invalid_argument(
+            "plan_decode_fill: rows " + std::to_string(rows) + " exceeds " + std::to_string(kDrafterR));
+    }
+    DecodeFillPlan plan;
+    plan.from_session_pending.assign(static_cast<std::size_t>(sets), ops::skip_row);
+    plan.fill_from_backbone.assign(static_cast<std::size_t>(kDrafterR), ops::skip_row);
+    plan.save_pending.assign(static_cast<std::size_t>(kDrafterR), ops::skip_row);
+
+    struct Run {
+        int first_row = -1;
+        int last_row = -1;
+        std::int64_t first_pos = 0;
+    };
+    std::vector<Run> runs(static_cast<std::size_t>(sets));
+    for (int r = 0; r < rows; ++r) {
+        const auto ur = static_cast<std::size_t>(r);
+        const dense::Mode mode = step.modes.empty() ? step.mode : step.modes[ur];
+        if (mode != dense::Mode::Prefill) {
+            continue;
+        }
+        const int u = step.sessions.empty() ? 0 : step.sessions[ur];
+        const std::int64_t p = step.positions.empty() ? step.start_pos + r : step.positions[ur];
+        if (u < 0 || u >= sets) {
+            throw std::invalid_argument(
+                "plan_decode_fill: session " + std::to_string(u) + " outside [0, " + std::to_string(sets) + ")");
+        }
+        Run& run = runs[static_cast<std::size_t>(u)];
+        if (run.first_row < 0) {
+            run = {.first_row = r, .last_row = r, .first_pos = p};
+        } else {
+            run.last_row = r;
+        }
+    }
+
+    // Emit QSA rows in device-row order by iterating sessions in order of their first_row.
+    std::vector<int> active_sessions;
+    for (int u = 0; u < sets; ++u) {
+        if (runs[static_cast<std::size_t>(u)].first_row >= 0) {
+            active_sessions.push_back(u);
+        }
+    }
+    std::sort(active_sessions.begin(), active_sessions.end(), [&](int a, int b) {
+        return runs[static_cast<std::size_t>(a)].first_row < runs[static_cast<std::size_t>(b)].first_row;
+    });
+
+    for (const int u : active_sessions) {
+        const Run& run = runs[static_cast<std::size_t>(u)];
+        plan.has_prefill = true;
+        plan.save_pending[static_cast<std::size_t>(run.last_row)] = static_cast<std::uint32_t>(u);
+        if (run.first_pos > 0) {
+            plan.from_session_pending[static_cast<std::size_t>(u)] = static_cast<std::uint32_t>(run.first_row);
+            plan.qsa_rows.push_back(QsaRow{.row = run.first_row, .session = u, .pos = run.first_pos - 1});
+        }
+        for (int r = run.first_row + 1; r <= run.last_row; ++r) {
+            plan.fill_from_backbone[static_cast<std::size_t>(r - 1)] = static_cast<std::uint32_t>(r);
+            const std::int64_t pos = run.first_pos + (r - run.first_row) - 1;
+            plan.qsa_rows.push_back(QsaRow{.row = r, .session = u, .pos = pos});
+        }
+    }
+    return plan;
+}
+
+ChunkFillPlan plan_chunk_fill(int session, std::int64_t start_pos, int rows, int R) {
+    if (session < 0) {
+        throw std::invalid_argument("plan_chunk_fill: negative session " + std::to_string(session));
+    }
+    if (start_pos < 0) {
+        throw std::invalid_argument("plan_chunk_fill: negative start_pos " + std::to_string(start_pos));
+    }
+    if (rows < 0 || rows > R) {
+        throw std::invalid_argument(
+            "plan_chunk_fill: rows " + std::to_string(rows) + " outside [0, " + std::to_string(R) + "]");
+    }
+    ChunkFillPlan plan;
+    plan.session = session;
+    if (rows == 0) {
+        return plan;
+    }
+    plan.save_pending_row = rows - 1;
+    if (start_pos == 0) {
+        plan.has_boundary = false;
+        plan.token_offset = 1;
+        plan.fill_rows = std::max(0, rows - 1);
+        plan.qsa_rows.reserve(static_cast<std::size_t>(plan.fill_rows));
+        for (int i = 0; i < plan.fill_rows; ++i) {
+            plan.qsa_rows.push_back(QsaRow{.row = i, .session = session, .pos = i});
+        }
+    } else {
+        plan.has_boundary = true;
+        plan.token_offset = 0;
+        plan.fill_rows = rows;
+        plan.qsa_rows.reserve(static_cast<std::size_t>(rows));
+        for (int i = 0; i < rows; ++i) {
+            plan.qsa_rows.push_back(QsaRow{.row = i, .session = session, .pos = start_pos - 1 + i});
+        }
+    }
+    return plan;
 }
 
 void validate_draft(
@@ -192,6 +345,7 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
     drafter_layer_(recipe.args().num_hidden_layers),
     head_slots_(std::clamp(head_slots, 1, kDrafterR)),
     qsa_state_(require_drafter_qsa(recipe)),
+    pending_row_(require_pending_row(recipe)),
     options_(drafter_options(recipe, drafter_layer_)),
     b_(backbone.buffers(), shape.device),
     tables_(shape.device, kDrafterR),
@@ -237,10 +391,14 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
         throw std::invalid_argument("qwen4::DrafterProgram: requires R == 32, got " + std::to_string(shape.R));
     }
     const auto r = static_cast<std::uint32_t>(kDrafterR);
+    const auto sets = static_cast<std::uint32_t>(qsa_state_.sets());
     const auto tail_rows = static_cast<std::uint32_t>(qsa_state_.tail_slots() * qsa_state_.sets());
     tables_.add(kFromBackbone, {r});
     tables_.add(kFromPending, {r});
     tables_.add(kFromStreams, {r});
+    tables_.add(kFromSessionPending, {sets});
+    tables_.add(kFillFromBackbone, {r});
+    tables_.add(kSavePending, {r});
     tables_.add(kSaveOut, {r});
     tables_.add(kHeadRows, {r});
     tables_.add(kTailRestore, {tail_rows});
@@ -278,8 +436,17 @@ void DrafterProgram::set_tables(const DrafterStepPlan& plan) {
     auto* fb = fill_skip(kFromBackbone);
     auto* fp = fill_skip(kFromPending);
     auto* fs = fill_skip(kFromStreams);
+    auto* fsp = fill_skip(kFromSessionPending);
+    (void)fill_skip(kFillFromBackbone);
+    (void)fill_skip(kSavePending);
     auto* so = fill_skip(kSaveOut);
     auto* hr = fill_skip(kHeadRows);
+
+    std::array<bool, kDrafterR> row_from_pending{};
+    for (const auto& [u, dev_row] : plan.from_session_pending) {
+        (*fsp)[static_cast<std::size_t>(u)] = static_cast<std::uint32_t>(dev_row);
+        row_from_pending[static_cast<std::size_t>(dev_row)] = true;
+    }
 
     std::vector<std::uint32_t>* active_src = nullptr;
     if (plan.h_source == DrafterStepPlan::Source::backbone) {
@@ -291,7 +458,9 @@ void DrafterProgram::set_tables(const DrafterStepPlan& plan) {
     }
     if (active_src != nullptr) {
         for (const QsaRow& qr : plan.qsa_rows) {
-            (*active_src)[static_cast<std::size_t>(qr.row)] = static_cast<std::uint32_t>(qr.row);
+            if (!row_from_pending[static_cast<std::size_t>(qr.row)]) {
+                (*active_src)[static_cast<std::size_t>(qr.row)] = static_cast<std::uint32_t>(qr.row);
+            }
         }
     }
     for (std::size_t i = 0; i < plan.head_rows.size() && i < static_cast<std::size_t>(head_slots_); ++i) {
@@ -311,6 +480,21 @@ void DrafterProgram::set_tables(const DrafterStepPlan& plan) {
     fill_qsa_tables(*qsa_, q, 0, tables_);
 }
 
+void DrafterProgram::set_fill_tables(const DecodeFillPlan& plan, std::span<const int> tail_restore) {
+    auto copy_into = [&](const char* name, std::span<const std::uint32_t> src) {
+        auto& dst = tables_.host(name, 0);
+        std::copy(src.begin(), src.end(), dst.begin());
+    };
+    copy_into(kFromSessionPending, plan.from_session_pending);
+    copy_into(kFillFromBackbone, plan.fill_from_backbone);
+    copy_into(kSavePending, plan.save_pending);
+    const int sets = qsa_state_.sets();
+    const int T = qsa_state_.tail_slots();
+    fill_drafter_tail_copy_table(tail_restore, sets, T, tables_.host(kTailRestore, 0));
+    const QsaTables q = qsa_tables_rows(plan.qsa_rows, kDrafterR, sets, qsa_state_.S(), T);
+    fill_qsa_tables(*qsa_, q, 0, tables_);
+}
+
 void DrafterProgram::segment_a() {
     ZoneScopedN("ttiom.drafter.segment_a");
     ops::write_rows(tail_save_, tables_.tensor(kTailRestore), qsa_state_.tail(kDrafterQsa), 0);
@@ -319,6 +503,7 @@ void DrafterProgram::segment_a() {
     ops::write_rows(ttnn::untilize(backbone_.buffers().streams), tables_.tensor(kFromBackbone), h_in_rm_, 0);
     ops::write_rows(pending_out_, tables_.tensor(kFromPending), h_in_rm_, 0);
     ops::write_rows(ttnn::untilize(b_.streams), tables_.tensor(kFromStreams), h_in_rm_, 0);
+    ops::write_rows(pending_row_.tensor(), tables_.tensor(kFromSessionPending), h_in_rm_, 0);
     ttnn::Tensor h_in = ttnn::tilize_with_zero_padding(h_in_rm_);
     env_.point("mtp.h", drafter_layer_, h_in);
 
@@ -363,6 +548,46 @@ void DrafterProgram::segment_h(dense::SegmentHooks& hooks) {
     ops::write_rows(ttnn::untilize(b_.streams), tables_.tensor(kSaveOut), pending_out_, 0);
     hc_head_->run(kTopLayer);
     backbone_.head().run_drafter(kTopLayer, b_.attn_x, tables_.tensor(kHeadRows), head_slots_);
+}
+
+void DrafterProgram::segment_fill() {
+    ZoneScopedN("ttiom.drafter.segment_fill");
+    ops::write_rows(tail_save_, tables_.tensor(kTailRestore), qsa_state_.tail(kDrafterQsa), 0);
+    // Read boundary rows from PendingRowState before overwriting PendingRowState with this step's last rows.
+    ops::write_rows(pending_row_.tensor(), tables_.tensor(kFromSessionPending), h_in_rm_, 0);
+    ops::read_tile_rows(backbone_.buffers().streams, tables_.tensor(kFillFromBackbone), h_in_rm_, 0);
+    ops::read_tile_rows(backbone_.buffers().streams, tables_.tensor(kSavePending), pending_row_.tensor(), 0);
+    ttnn::Tensor h_in = ttnn::tilize_with_zero_padding(h_in_rm_);
+    env_.point("mtp.h", drafter_layer_, h_in);
+
+    // Fuse: in[s] = fc_embedding(enorm(e)) + fc_hidden(hnorm(h)[s]).
+    // backbone_.buffers().e0 already holds the step's tokens at rows 0..rows-1.
+    ttnn::typecast(
+        ttnn::tilize_with_zero_padding(backbone_.buffers().e0), ttnn::DataType::FLOAT32, std::nullopt, e0_f32_);
+    ops::block_norm(e0_f32_, env_.top("mtp.pre_fc_norm_embedding.weight"), eps_, enorm_out_, 0, true);
+    env_.point("mtp.enorm", drafter_layer_, enorm_out_);
+    ops::block_norm(h_in, env_.top("mtp.pre_fc_norm_hidden.weight"), eps_, hnorm_out_, hnorm_group_, true);
+    env_.point("mtp.hnorm", drafter_layer_, hnorm_out_);
+    fc_emb_mm_.run(enorm_out_, env_.top("mtp.fc_embedding.weight"), emb_proj_);
+    env_.point("mtp.emb", drafter_layer_, emb_proj_);
+    const ttnn::Tensor& fc_hid_w = env_.top("mtp.fc_hidden.weight");
+    for (int s = 0; s < kStreams; ++s) {
+        fc_hid_mm_.run(hnorm_streams_[static_cast<std::size_t>(s)], fc_hid_w, hid_proj_);
+        add(emb_proj_, hid_proj_, in_streams_[static_cast<std::size_t>(s)]);
+    }
+    env_.point("in", drafter_layer_, b_.streams);
+
+    gr_read_attn_->run(drafter_layer_);
+    qsa_run_kv_only(*qsa_, drafter_layer_);
+}
+
+void DrafterProgram::restore_tail(std::span<const int> sessions) {
+    if (sessions.empty()) {
+        return;
+    }
+    fill_drafter_tail_copy_table(sessions, qsa_state_.sets(), qsa_state_.tail_slots(), tables_.host(kTailRestore, 0));
+    tables_.write(0);
+    ops::write_rows(tail_save_, tables_.tensor(kTailRestore), qsa_state_.tail(kDrafterQsa), 0);
 }
 
 }  // namespace ttiom::models::qwen4

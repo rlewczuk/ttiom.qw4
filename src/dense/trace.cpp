@@ -41,6 +41,7 @@ std::string name(SegmentId id) {
         case SegmentId::Kind::D_A: return "D_A";
         case SegmentId::Kind::D_B: return "D_B" + (id.variant == 0 ? std::string() : "v" + std::to_string(id.variant));
         case SegmentId::Kind::D_H: return "D_H";
+        case SegmentId::Kind::D_F: return "D_F";
     }
     return {};
 }
@@ -94,6 +95,7 @@ void Traces::release_all() noexcept {
     drafter_a_.reset();
     drafter_b_.clear();
     drafter_h_.reset();
+    drafter_f_.reset();
     if (all.empty()) {
         return;
     }
@@ -112,7 +114,10 @@ void Traces::release_all() noexcept {
 }
 
 void Traces::capture(
-    const std::function<void(SegmentId)>& run, const std::function<int(int layer)>& variants, int drafter_b_variants) {
+    const std::function<void(SegmentId)>& run,
+    const std::function<int(int layer)>& variants,
+    int drafter_b_variants,
+    bool drafter_fill) {
     namespace trace = ttnn::operations::trace;
     release_all();
     stats_ = TraceStats{.bytes = {}, .total_bytes = 0, .region_bytes = trace_region_bytes(device_)};
@@ -130,6 +135,9 @@ void Traces::capture(
             order.push_back({.kind = SegmentId::Kind::D_B, .layer = layers_, .variant = v});
         }
         order.push_back({.kind = SegmentId::Kind::D_H, .layer = layers_});
+        if (drafter_fill) {
+            order.push_back({.kind = SegmentId::Kind::D_F, .layer = layers_});
+        }
     }
     // Every segment's programs are compiled before the first capture: a program first made after a capture
     // would be allocated after it, and a bottom-up buffer it owns would lie in that capture's transients.
@@ -189,6 +197,7 @@ void Traces::keep(SegmentId id, ttnn::MeshTraceId trace_id) {
         case SegmentId::Kind::D_A: drafter_a_ = trace_id; return;
         case SegmentId::Kind::D_B: drafter_b_.push_back(trace_id); return;
         case SegmentId::Kind::D_H: drafter_h_ = trace_id; return;
+        case SegmentId::Kind::D_F: drafter_f_ = trace_id; return;
         default: break;
     }
     if (id.variant == 0) {
@@ -210,6 +219,9 @@ std::vector<ttnn::MeshTraceId> Traces::all_ids() const {
     if (drafter_h_) {
         all.push_back(*drafter_h_);
     }
+    if (drafter_f_) {
+        all.push_back(*drafter_f_);
+    }
     return all;
 }
 
@@ -226,6 +238,11 @@ ttnn::MeshTraceId Traces::id(SegmentId id) const {
                 throw std::out_of_range("Traces: D_H not captured");
             }
             return *drafter_h_;
+        case SegmentId::Kind::D_F:
+            if (!drafter_f_) {
+                throw std::out_of_range("Traces: D_F not captured");
+            }
+            return *drafter_f_;
         default: break;
     }
     return id.variant == 0

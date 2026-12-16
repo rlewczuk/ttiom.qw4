@@ -306,10 +306,11 @@ public:
 
 class Qsa final : public Stage {
 public:
-    Qsa(StageEnv& env, QsaState& state, std::optional<int> drafter_layer = std::nullopt) :
+    Qsa(StageEnv& env, QsaState& state, std::optional<int> drafter_layer = std::nullopt, bool kv_only = false) :
         env_(env),
         state_(state),
         drafter_layer_(drafter_layer),
+        kv_only_(kv_only),
         R_(static_cast<std::uint32_t>(env.R)),
         qsa32_(env.precision.qsa),
         ix32_(env.precision.indexer),
@@ -329,31 +330,37 @@ public:
         pool_angles_(env.device, R_, ix32_),
         k_mm_(weight_matmul(env, drafter_layer, "self_attn.k_proj.weight", ttnn::DataType::FLOAT32, att_in())),
         v_mm_(weight_matmul(env, drafter_layer, "self_attn.v_proj.weight", ttnn::DataType::BFLOAT16, att_in())),
-        o_mm_(weight_matmul(env, drafter_layer, "self_attn.o_proj.weight", ttnn::DataType::FLOAT32, att_dt_)),
         qk_mm_(weight_matmul(env, drafter_layer, "self_attn.indexer.index_qk_proj.weight", ix_dt_, ix_dt_)) {
         if (env.R % 32 != 0 || env.R < 32) {
             throw std::invalid_argument("qwen4 qsa: R " + std::to_string(env.R) + " is not a multiple of 32");
         }
         ttnn::MeshDevice& d = env.device;
         const auto f32 = ttnn::DataType::FLOAT32, bf16 = ttnn::DataType::BFLOAT16;
-        const auto T = static_cast<std::uint64_t>(state.pooled(0).logical_shape()[2]);
-        B_ = qsa_score_rows(R_, T);
-        qp_ = scratch(env, 2 * kQ, f32);
-        q_ = scratch(env, kQ, f32);
-        gate_ = scratch(env, kQ, f32);
-        q_normed_ = scratch(env, kQ, att_dt_);
+        if (!kv_only_) {
+            o_mm_.emplace(weight_matmul(env, drafter_layer, "self_attn.o_proj.weight", f32, att_dt_));
+            const auto T = static_cast<std::uint64_t>(state.pooled(0).logical_shape()[2]);
+            B_ = qsa_score_rows(R_, T);
+            qp_ = scratch(env, 2 * kQ, f32);
+            q_ = scratch(env, kQ, f32);
+            gate_ = scratch(env, kQ, f32);
+            q_normed_ = scratch(env, kQ, att_dt_);
+            attn_ = scratch(env, kQ, att_dt_);
+            gated_ = scratch(env, kQ, att_dt_);
+        }
         k_ = scratch(env, kKv, f32);
         k_normed_ = scratch(env, kKv, att_dt_);
         v_ = scratch(env, kKv, bf16);
-        attn_ = scratch(env, kQ, att_dt_);
-        gated_ = scratch(env, kQ, att_dt_);
         // At R 32 a TILE [1,1,32,H·D] has the pages of the head-major [1,H,32,D] in order (one tile row).
         if (R_ == 32) {
-            qh_ = dense::page_view(q_normed_, ttnn::Shape({1, kHeads, R_, kDim}));
+            if (!kv_only_) {
+                qh_ = dense::page_view(q_normed_, ttnn::Shape({1, kHeads, R_, kDim}));
+            }
             kh_ = dense::page_view(k_normed_, ttnn::Shape({1, kKvHeads, R_, kDim}));
             vh_ = dense::page_view(v_, ttnn::Shape({1, kKvHeads, R_, kDim}));
         } else {
-            qh_ = heads(d, kHeads, R_, kDim, att_dt_);
+            if (!kv_only_) {
+                qh_ = heads(d, kHeads, R_, kDim, att_dt_);
+            }
             kh_ = heads(d, kKvHeads, R_, kDim, att_dt_);
             vh_ = heads(d, kKvHeads, R_, kDim, bf16);
         }
@@ -372,12 +379,14 @@ public:
         if (!ix32_) {
             qk32_ = scratch(env, kIxQK, f32);
         }
-        ix_q_ = scratch(env, kIxQ, f32);
-        ix_q_normed_ = scratch(env, kIxQ, ix_dt_);
-        ix_qh_ = R_ == 32 ? dense::page_view(ix_q_normed_, ttnn::Shape({1, kIxHeads, R_, kIxDim}))
-                          : heads(d, kIxHeads, R_, kIxDim, ix_dt_);
-        if (ix32_) {
-            ix_q16_ = heads(d, kIxHeads, R_, kIxDim, bf16);
+        if (!kv_only_) {
+            ix_q_ = scratch(env, kIxQ, f32);
+            ix_q_normed_ = scratch(env, kIxQ, ix_dt_);
+            ix_qh_ = R_ == 32 ? dense::page_view(ix_q_normed_, ttnn::Shape({1, kIxHeads, R_, kIxDim}))
+                              : heads(d, kIxHeads, R_, kIxDim, ix_dt_);
+            if (ix32_) {
+                ix_q16_ = heads(d, kIxHeads, R_, kIxDim, bf16);
+            }
         }
         raw_ = scratch(env, kIxDim, f32);
         pool_ = zeros(d, ttnn::Shape({1, 1, 4 * R_, kIxDim}), f32, ttnn::Layout::ROW_MAJOR);
@@ -389,20 +398,25 @@ public:
         if (ix32_) {
             pooled16_ = scratch(env, kIxDim, bf16);
         }
-        weights_ = ttnn::Tensor::from_vector(
-            std::vector<bfloat16>(std::size_t{B_} * kIxHeads, bfloat16(1.0f / std::sqrt(static_cast<float>(kIxDim)))),
-            spec(ttnn::Shape({1, 1, B_, kIxHeads}), bf16),
-            &d);
-        picks_ = zeros(d, ttnn::Shape({1, 1, R_, kTop}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
-        list_ = zeros(d, ttnn::Shape({1, 1, R_, kList}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
+        if (!kv_only_) {
+            weights_ = ttnn::Tensor::from_vector(
+                std::vector<bfloat16>(
+                    std::size_t{B_} * kIxHeads, bfloat16(1.0f / std::sqrt(static_cast<float>(kIxDim)))),
+                spec(ttnn::Shape({1, 1, B_, kIxHeads}), bf16),
+                &d);
+            picks_ = zeros(d, ttnn::Shape({1, 1, R_, kTop}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
+            list_ = zeros(d, ttnn::Shape({1, 1, R_, kList}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
+        }
         if (R_ != 32) {
-            q_rope_ = dense::rope_scratch(d, kHeads, R_);
+            if (!kv_only_) {
+                q_rope_ = dense::rope_scratch(d, kHeads, R_);
+                ix_rope_ = dense::rope_scratch(d, kIxHeads, R_);
+            }
             k_rope_ = dense::rope_scratch(d, kKvHeads, R_);
-            ix_rope_ = dense::rope_scratch(d, kIxHeads, R_);
             pool_rope_ = dense::rope_scratch(d, 1, R_);
         }
         if (qsa32_ || ix32_) {
-            const std::uint32_t h = qsa32_ ? kHeads : kIxHeads;
+            const std::uint32_t h = kv_only_ ? kKvHeads : (qsa32_ ? kHeads : kIxHeads);
             rope32_ = Rope32Scratch{
                 .rot = heads(d, h, R_, kRot, f32),
                 .lo = heads(d, h, R_, kRot, f32),
@@ -412,19 +426,24 @@ public:
         }
         const auto N = static_cast<std::uint32_t>(state.sets());
         const auto tail_slots = static_cast<std::uint32_t>(state.tail_slots());
-        for (const auto& [name, shape] : std::vector<std::pair<const char*, std::vector<std::uint32_t>>>{
-                 {kPositions, {1, R_}},
-                 {kPoolPositions, {1, R_}},
-                 {kKvRows, {2 * R_}},
-                 {kPoolFromKeys, {R_}},
-                 {kPoolFromTails, {tail_slots * N}},
-                 {kPooledRows, {R_}},
-                 {kTailRows, {R_}},
-                 {kRowKvLen, {R_}},
+        std::vector<std::pair<const char*, std::vector<std::uint32_t>>> table_specs{
+            {kPositions, {1, R_}},
+            {kPoolPositions, {1, R_}},
+            {kKvRows, {2 * R_}},
+            {kPoolFromKeys, {R_}},
+            {kPoolFromTails, {tail_slots * N}},
+            {kPooledRows, {R_}},
+            {kTailRows, {R_}}};
+        if (!kv_only_) {
+            table_specs.insert(
+                table_specs.end(),
+                {{kRowKvLen, {R_}},
                  {kKvLen, {1, 1}},
                  {kKvStart, {1, 1}},
                  {kWindows, {R_, 2}},
-                 {kListTails, {1, 1, R_, 2}}}) {
+                 {kListTails, {1, 1, R_, 2}}});
+        }
+        for (const auto& [name, shape] : table_specs) {
             if (!env.tables.contains(name)) {
                 env.tables.add(name, shape);
             }
@@ -444,6 +463,9 @@ public:
     }
 
     void run(int layer) override {
+        if (kv_only_) {
+            throw std::logic_error("qwen4 qsa: kv_only stage cannot run full attention; use qsa_run_kv_only");
+        }
         const bool is_drafter = drafter_layer_.has_value() && layer == *drafter_layer_;
         if (!is_drafter && !qsa_layer(env_.args, layer)) {
             throw std::logic_error("qwen4 qsa: layer " + std::to_string(layer) + " is not a QSA layer");
@@ -534,7 +556,58 @@ public:
             gate_);
         mul(attn_, gate_, gated_);
         env_.point("qsa.gated", layer, gated_);
-        o_mm_.run(gated_, env_.weight(layer, w + "o_proj.weight"), b.attn_y);
+        o_mm_->run(gated_, env_.weight(layer, w + "o_proj.weight"), b.attn_y);
+    }
+
+    void run_kv_only(int layer) {
+        const bool is_drafter = drafter_layer_.has_value() && layer == *drafter_layer_;
+        if (!is_drafter && !qsa_layer(env_.args, layer)) {
+            throw std::logic_error("qwen4 qsa: layer " + std::to_string(layer) + " is not a QSA layer");
+        }
+        const auto it = consts_.find(layer);
+        if (it == consts_.end()) {
+            (void)env_.weight(layer, "self_attn.k_norm.weight");
+            throw std::logic_error("qwen4 qsa: layer " + std::to_string(layer) + " is not loaded");
+        }
+        const LayerConsts& c = it->second;
+        const int i = is_drafter ? kDrafterQsa : qsa_index(env_.args, layer);
+        const StepTables& t = env_.tables;
+        const std::string w = "self_attn.";
+        Buffers& b = env_.buffers;
+        const ttnn::Tensor& x = qsa32_ ? b.attn_x32 : b.attn_x;
+        const ttnn::Tensor& xi = ix32_ ? b.attn_x32 : b.attn_x;
+        angles_.gather(*rope_, t.tensor(kPositions));
+
+        k_mm_.run(x, env_.weight(layer, w + "k_proj.weight"), k_);
+        ops::block_norm(k_, c.k_norm, eps_, k_normed_, kDim, true);
+        env_.point("qsa.k_normed", layer, k_normed_);
+        v_mm_.run(x, env_.weight(layer, w + "v_proj.weight"), v_);
+        if (R_ != 32) {
+            split_heads(k_normed_, kKvHeads, kh_);
+            split_heads(v_, kKvHeads, vh_);
+        }
+        rotate(kh_, qsa32_, angles_, k_rope_);
+        write_kv(kh_, state_.k(i));
+        write_kv(vh_, state_.v(i));
+
+        const ttnn::Tensor& qk_w = env_.weight(layer, w + "indexer.index_qk_proj.weight");
+        if (qk_padded_) {
+            qk_mm_.run(xi, qk_w, qk_pad_);
+            if (R_ != 32) {
+                columns(qk_pad_, 0, kIxQK, qk_);
+            }
+        } else {
+            qk_mm_.run(xi, qk_w, qk_);
+        }
+        env_.point("indexer.qk", layer, qk_);
+        const ttnn::Tensor& qk = ix32_ ? qk_ : qk32_;
+        if (!ix32_) {
+            ttnn::typecast(qk_, ttnn::DataType::FLOAT32, std::nullopt, qk32_);
+        }
+        columns(qk, kIxQ, kIxDim, raw_);
+        const ttnn::Tensor raw = ttnn::untilize(raw_);
+        pool(c, i, raw);
+        ops::write_rows(raw, t.tensor(kTailRows), state_.tail(i), 0);
     }
 
     void tables(const dense::Step& step, int chunk, StepTables& t) override {
@@ -551,11 +624,13 @@ public:
         put(kKvRows, q.kv_rows);
         put(kPooledRows, q.pooled_rows);
         put(kTailRows, q.tail_rows);
-        put(kRowKvLen, q.row_kv_len);
-        put(kWindows, q.windows);
-        put(kListTails, q.list_tails);
-        t.host(kKvLen, chunk)[0] = q.kv_len;
-        t.host(kKvStart, chunk)[0] = q.kv_start;
+        if (!kv_only_) {
+            put(kRowKvLen, q.row_kv_len);
+            put(kWindows, q.windows);
+            put(kListTails, q.list_tails);
+            t.host(kKvLen, chunk)[0] = q.kv_len;
+            t.host(kKvStart, chunk)[0] = q.kv_start;
+        }
         // pool_sources inverted: each source (a step row, or a set's tail slot) to its slot j·R + c of pool_, c the
         // row closing its block and j its place in it. A source serves at most one block.
         std::vector<std::uint32_t>& keys = t.host(kPoolFromKeys, chunk);
@@ -593,11 +668,14 @@ private:
             return ttnn::Tensor::from_vector(
                 std::move(row), spec(ttnn::Shape({1, d * h}), ttnn::DataType::BFLOAT16), &env_.device);
         };
-        return {
-            .q_norm = replicated("q_norm.weight", kDim, kHeads),
-            .k_norm = replicated("k_norm.weight", kDim, kKvHeads),
-            .ix_q = replicated("indexer.q_layernorm.weight", kIxDim, kIxHeads),
-            .ix_k = replicated("indexer.k_layernorm.weight", kIxDim, 1)};
+        LayerConsts out;
+        if (!kv_only_) {
+            out.q_norm = replicated("q_norm.weight", kDim, kHeads);
+            out.ix_q = replicated("indexer.q_layernorm.weight", kIxDim, kIxHeads);
+        }
+        out.k_norm = replicated("k_norm.weight", kDim, kKvHeads);
+        out.ix_k = replicated("indexer.k_layernorm.weight", kIxDim, 1);
+        return out;
     }
 
     // x's dtype for q, k and v.
@@ -782,6 +860,7 @@ private:
     StageEnv& env_;
     QsaState& state_;
     std::optional<int> drafter_layer_;
+    bool kv_only_ = false;
     std::uint32_t R_;
     bool qsa32_, ix32_;
     ttnn::DataType att_dt_, ix_dt_;
@@ -810,7 +889,9 @@ private:
     std::optional<Rope32Scratch> rope32_;
     std::map<int, LayerConsts> consts_;                           // by loaded QSA layer
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans_;  // by chunk: (kv_start, kv_len), the probe's
-    WeightMatmul k_mm_, v_mm_, o_mm_, qk_mm_;
+    WeightMatmul k_mm_, v_mm_;
+    std::optional<WeightMatmul> o_mm_;
+    WeightMatmul qk_mm_;
 };
 
 }  // namespace
@@ -863,7 +944,7 @@ std::unique_ptr<Stage> make_qsa(StageEnv& env) {
     return std::make_unique<Qsa>(env, *state);
 }
 
-std::unique_ptr<Stage> make_drafter_qsa(StageEnv& env, int drafter_layer) {
+std::unique_ptr<Stage> make_drafter_qsa(StageEnv& env, int drafter_layer, bool kv_only) {
     check_qsa_args(env.args);
     auto* state = dynamic_cast<QsaState*>(env.state.qsa.get());
     if (state == nullptr) {
@@ -872,7 +953,15 @@ std::unique_ptr<Stage> make_drafter_qsa(StageEnv& env, int drafter_layer) {
     if (state->layers() <= kDrafterQsa) {
         throw std::logic_error("qwen4 drafter qsa: QsaState has no Drafter layer");
     }
-    return std::make_unique<Qsa>(env, *state, drafter_layer);
+    return std::make_unique<Qsa>(env, *state, drafter_layer, kv_only);
+}
+
+void qsa_run_kv_only(Stage& stage, int layer) {
+    auto* qsa = dynamic_cast<Qsa*>(&stage);
+    if (qsa == nullptr) {
+        throw std::logic_error("qwen4 qsa_run_kv_only: stage is not Qsa");
+    }
+    qsa->run_kv_only(layer);
 }
 
 void fill_qsa_tables(Stage& stage, const QsaTables& q, int chunk, StepTables& t) {

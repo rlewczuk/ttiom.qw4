@@ -118,6 +118,17 @@ Measured on `beha` (2026-12-15, `RelWithDebInfo`, 1 Session, 128k context, `qwen
 | Combined `catch_up(4, draft = true) + draft(k = 3)` | **13.65 ms** | 13.75 ms | `≤ 15 ms` bound |
 | Plain decode (1 Session, 128k, MXFP4, 250 reps) | 43.71 ms/tok | — | `22.88 tok/s` vs `22.84 tok/s` (`43.78 ms/tok`) without Drafter (`−0.16 %`, within 2 %) |
 
+### Drafter prefill (`014-QW4-MTP/DRAFTER-PREFILL`)
+
+Measured on quiet `beha` (2026-12-16, `RelWithDebInfo`, 1 Session, 16k context, `chunk_tokens = 2,048`, `sweep_tokens = 8,192`, `qwen4-35b-a3b-mxfp4.gguf` + Unsloth BF16 Drafter, warm median of 3, `build/test/model/test_drafter_prefill_model --test-case='*speed and DRAM*'`; 1-minute load `0.77 → 1.37`, `/proc/pressure/io` `full avg60` `3.82` at start, rising to `8.01` after loading the 5 GiB model twice in-process). With `drafter_fill = false`, `Runtime::run`, `Runtime::sweep`, and `Traces::capture` take `main`'s path with 0 `drafter_fill` bytes and no `D_F` segment; the fill-off 2,048-row chunk rate (`1,863.56 tok/s`) matches `main`'s prefill baseline (`1,863.9 tok/s`, `−0.02%`, within 2%):
+
+| Measurement | Fill off | Fill on | Ratio / Delta | Budget |
+|---|---:|---:|---:|---|
+| 2,048-row chunk at `P = 0` | 1,098.97 ms (`1,863.6 tok/s`) | 1,107.94 ms (`1,848.5 tok/s`) | **0.9919×** (`+8.97 ms`) | `≥ 0.97×` |
+| 8,192-id Prefill Sweep (`W = 4`) | 4,565.24 ms (`1,794.4 tok/s`) | 4,553.68 ms (`1,799.0 tok/s`) | **1.0025×** (`−11.56 ms`) | `≥ 0.97×` |
+| 21-row prompt part (32-row step) | 86.04 ms | 87.15 ms | **+1.12 ms** | `≤ +2.0 ms` |
+| Extra chunk-shape DRAM (`MemoryReport::drafter_fill`) | 0 B | **51,758,080 B (49.4 MiB)** | `+49.4 MiB` (`sweep_store` `+0 B`) | `≤ 64 MiB` |
+
 ## Benchmark harness (`ttiom-eval matrix`, `abba`)
 
 ### Telemetry

@@ -12,6 +12,7 @@
 #include "model/dense/engram_history.hpp"
 #include "model/dense/gdn_state.hpp"
 #include "model/dense/gguf_weights.hpp"
+#include "model/dense/pending_row.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/qsa_state.hpp"
 #include "model/dense/qsa_tables.hpp"
@@ -66,6 +67,10 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
             state_->engram = make_engram_history(ctx, sets_, verify_rows_);
             // 007-QWEN4-35B/QWEN-STACK/QSA
             state_->qsa = make_qsa_state(args_, device, qsa_, sets_, options_.layers);
+            // 014-QW4-MTP/DRAFTER-PREFILL
+            if (options_.drafter != nullptr) {
+                state_->drafter_pending = make_pending_row_state(device, sets_);
+            }
         }
         if (options_.configure_state) {
             options_.configure_state(*state_);

@@ -169,7 +169,8 @@ FullStack::FullStack(const FullStackOptions& o) {
         .chunk_tokens = o.chunk_tokens,
         .sessions = o.sessions,
         .sweep_tokens = o.sweep_tokens,
-        .verify_rows = o.verify_rows};
+        .verify_rows = o.verify_rows,
+        .drafter_fill = o.drafter_fill};
     if (o.fp32) {
         config_.fp32 = *o.fp32;
     }
