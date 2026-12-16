@@ -608,6 +608,7 @@ struct EngineState {
                 .kind = Kind::score,
                 .tokens = std::move(sc->tokens),
                 .score_start = sc->start,
+                .score_probe = std::move(sc->probe),
                 .arrived = now});
         } else if (auto* count = std::get_if<protocol::Count>(request)) {
             if (codec == nullptr) {
@@ -1079,6 +1080,7 @@ void Running::final(
     if (saved) {
         f.cache = saved->cache;
     }
+    f.probe = std::move(final_probe);
     {
         const std::lock_guard lock(state_.queue_mutex);
         if (state_.failed) {  // fail() wrote this request's final
@@ -1543,7 +1545,13 @@ int serve(
             std::vector<Part> parts;
             for (const std::size_t i : choice.parts) {
                 const auto& [a, f] = feeds[i];
-                parts.push_back({.session = a->r->session, .kind = f.kind, .ids = f.ids, .logits = f.logits});
+                parts.push_back(
+                    {.session = a->r->session,
+                     .kind = f.kind,
+                     .ids = f.ids,
+                     .logits = f.logits,
+                     .probe_positions = f.probe_positions,
+                     .probe_sink = f.probe_sink});
                 who.push_back(a);
                 phases.push_back(phase_of(f));
             }

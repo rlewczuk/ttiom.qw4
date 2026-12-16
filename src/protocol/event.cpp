@@ -102,6 +102,14 @@ void fields(V& v, FinalCache& e) {
 }
 
 template <class V>
+void fields(V& v, FinalProbe& e) {
+    v("dir", e.dir);
+    v("manifest", e.manifest);
+    v("positions", e.positions);
+    v("file_count", e.file_count);
+}
+
+template <class V>
 void fields(V& v, FinalEvent& e) {
     v.id(e.id);
     v("finish_reason", e.finish_reason);
@@ -116,6 +124,7 @@ void fields(V& v, FinalEvent& e) {
     v("stop_text", e.stop_text);
     v("error", e.error);
     v("cache", e.cache);
+    v("probe", e.probe);
     v("result", e.result);
 }
 
@@ -486,11 +495,28 @@ private:
     void read(const json& v, const std::string& field, FinalError& x) { read_nested(v, field, x); }
     void read(const json& v, const std::string& field, ProgressCache& x) { read_nested(v, field, x); }
     void read(const json& v, const std::string& field, FinalCache& x) { read_nested(v, field, x); }
+    void read(const json& v, const std::string& field, FinalProbe& x) { read_nested(v, field, x); }
     void read(const json& v, const std::string& field, BreakPoint& x) { read_nested(v, field, x); }
     void read(const json& v, const std::string& field, Span& x) { read_nested(v, field, x); }
     void read(const json& v, const std::string& field, SegmentAt& x) { read_nested(v, field, x); }
     void read(const json& v, const std::string& field, BreakSide& x) { read_nested(v, field, x); }
     void read(const json& v, const std::string& field, Dumps& x) { read_nested(v, field, x); }
+
+    void read(const json& v, const std::string& field, std::vector<std::int64_t>& x) {
+        if (!v.is_array()) {
+            return fault(field, "not an array");
+        }
+        x.clear();
+        x.reserve(v.size());
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            std::int64_t val = 0;
+            read_integer(v[i], field + "[" + std::to_string(i) + "]", val, int64_min, int64_max);
+            if (error_) {
+                return;
+            }
+            x.push_back(val);
+        }
+    }
 
     void read(const json& v, const std::string& field, std::vector<SegmentAt>& x) {
         if (!v.is_array()) {
@@ -579,6 +605,7 @@ private:
     static json write(std::string_view, const FinalError& x) { return write_nested(x); }
     static json write(std::string_view, const ProgressCache& x) { return write_nested(x); }
     static json write(std::string_view, const FinalCache& x) { return write_nested(x); }
+    static json write(std::string_view, const FinalProbe& x) { return write_nested(x); }
     static json write(std::string_view, const BreakPoint& x) { return write_nested(x); }
     static json write(std::string_view, const Span& x) { return write_nested(x); }
     static json write(std::string_view, const SegmentAt& x) { return write_nested(x); }

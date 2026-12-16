@@ -106,6 +106,17 @@ using Progress = std::function<bool()>;
 // uncommitted: position() unchanged, and only verify() then commit() may follow on it, std::logic_error otherwise).
 enum class PartKind : std::uint8_t { decode, score, prompt, verify };
 
+// Read-only probe sink for score requests (015-QW4-PERF/LONG-GATE/PROBE): receives per-position QSA picks/scores
+// and router logits during probed Score Windows, and per-layer GDN state at request end.
+class ProbeSink {
+public:
+    virtual ~ProbeSink() = default;
+    virtual void on_qsa_picks(int layer, std::int64_t pos, std::span<const std::uint32_t> picks) = 0;
+    virtual void on_qsa_scores(int layer, std::int64_t pos, std::span<const std::uint16_t> scores) = 0;
+    virtual void on_router_logits(int layer, std::int64_t pos, std::span<const float> logits) = 0;
+    virtual void on_gdn(int layer, std::span<const float> recurrent, std::span<const float> conv) = 0;
+};
+
 // One session's rows of a 32-row step: ids consecutive at that session's position. `logits` is ids × vocab fp32
 // for a score part, else empty (the part's last row is kept for sample).
 struct Part {
@@ -113,6 +124,8 @@ struct Part {
     PartKind kind;
     std::span<const std::int32_t> ids;
     std::span<float> logits;
+    std::span<const std::int64_t> probe_positions = {};
+    ProbeSink* probe_sink = nullptr;
 };
 
 // One id to sample from `session`'s last fed row; `step` is its completion index (0 first). `allowed` empty:
@@ -203,6 +216,9 @@ public:
     // One 32-row step: parts of distinct sessions, Σ ids <= 32; decode and score parts 1-16 ids, prompt parts
     // 1-32. One tick at its end iff it has a decode or score part (docs/architecture.md § 8.1.4).
     virtual void window(std::span<const Part> parts) = 0;
+    // Reads all GDN layers' Recurrent State and conv state for `session` into `sink` (Step Thread, between steps).
+    // Default is a no-op (e.g. FakeBackend).
+    virtual void read_gdn_state(std::int32_t /*session*/, ProbeSink& /*sink*/) {}
     // One id per row into out (out.size() == rows.size()), rows of distinct sessions, each from its session's last
     // fed row. Temperature 0: argmax, ties to the lower id. A row's `allowed` masks its draw as dense::sample_logits
     // does (masked ids count as −∞ before temperature, top_k and top_p); its `penalties` lower its listed ids' logits

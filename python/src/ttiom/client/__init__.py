@@ -29,7 +29,7 @@ __all__ = [
     "scope_argv",
 ]
 
-PROTOCOL = 7  # the engine protocol this client speaks: config.protocol must match it (or lie in wait_ready's range)
+PROTOCOL = 8  # the engine protocol this client speaks: config.protocol must match it (or lie in wait_ready's range)
 # A final with one of these error codes means the engine is going down (docs/ENGINE-JSONL.md § Exit codes).
 FATAL_CODES = frozenset({"backend_error", "step_timeout", "startup_failed"})
 _EXIT = object()  # put in every outstanding request's queue when the process has ended
@@ -512,15 +512,19 @@ class Engine:
         *,
         start: int = 0,
         keep_from: int | None = None,
+        probe: dict | None = None,
     ) -> Score:
         """A score request: `start` > 0 is the protocol field (rows from start, the history restored through the
-        Prompt Cache; protocol 6), sent only then, so a plain score also serves older engines. With keep_from, events
-        of pos < keep_from are counted in Score.dropped as they arrive, never held."""
+        Prompt Cache; protocol 6), sent only then, so a plain score also serves older engines. `probe` (protocol 8)
+        is sent only when not None. With keep_from, events of pos < keep_from are counted in Score.dropped as they
+        arrive, never held."""
         deadline = _deadline(timeout)
         request = self._register(id)
         message = {"type": "score", "id": request.id, "tokens": list(tokens)}
         if start > 0:
             message["start"] = start
+        if probe is not None:
+            message["probe"] = probe
         self._send(request, message)
         events, dropped = [], 0
         try:

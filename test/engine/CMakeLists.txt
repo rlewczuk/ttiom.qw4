@@ -116,6 +116,15 @@ target_include_directories(test_device_gguf PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(test_device_gguf PRIVATE ttiom_test_main ttiom_dense_test_support libttiom)
 ttiom_add_test(NAME device_engine_gguf COMMAND test_device_gguf --test-suite=device_gguf LABEL device)
 
+# 015-QW4-PERF/LONG-GATE/PROBE: model-level Exactness and QSA top-512 self-consistency (~68 MiB written to TempDir).
+# Run: scripts/device-run --device --ram --timeout 600 -- build/test/engine/test_engine_probe_model
+add_executable(test_engine_probe_model test_engine_probe_model.cpp)
+target_link_libraries(test_engine_probe_model PRIVATE ttiom_test_main nlohmann_json::nlohmann_json)
+target_compile_definitions(test_engine_probe_model PRIVATE TTIOM_BIN="$<TARGET_FILE:ttiom>")
+add_dependencies(test_engine_probe_model ttiom)
+ttiom_add_test(NAME model_engine_probe COMMAND test_engine_probe_model --test-suite=model_probe
+               LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL)
+
 # 014-QW4-MTP/SPEC-SAMPLING on Qwen4's Vocabulary (qwen4_tokenizer_fixture's GGUF): the draft path's masks against a
 # serial row_mask, and their cost on the pool. Alone under ctest -j: a wall-clock bound.
 if(UV_EXECUTABLE)

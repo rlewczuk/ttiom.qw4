@@ -70,10 +70,16 @@ struct Generate {
     std::optional<std::int32_t> spec{};  // per-request Draft Length cap 0..31 (0 = speculation off)
     bool operator==(const Generate&) const = default;
 };
+struct ScoreProbe {
+    std::vector<std::int64_t> positions{};
+    std::string dir{};
+    bool operator==(const ScoreProbe&) const = default;
+};
 struct Score {
     std::string id{};
     std::vector<std::int32_t> tokens{};
     std::int64_t start = 0;  // the first position scored, 0..N-2 (§ Requests, score)
+    std::optional<ScoreProbe> probe{};
     bool operator==(const Score&) const = default;
 };
 struct Count {

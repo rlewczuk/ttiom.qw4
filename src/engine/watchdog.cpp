@@ -104,6 +104,11 @@ void TimedBackend::window(std::span<const Part> parts) {
     inner_.window(parts);
 }
 
+void TimedBackend::read_gdn_state(std::int32_t session, ProbeSink& sink) {
+    const Step step(watchdog_, "read_gdn_state");
+    inner_.read_gdn_state(session, sink);
+}
+
 void TimedBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) {
     const Step step(watchdog_, "sample");
     inner_.sample(rows, out);

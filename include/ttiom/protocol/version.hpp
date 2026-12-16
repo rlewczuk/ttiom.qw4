@@ -7,11 +7,11 @@
 #include <optional>
 #include <string_view>
 
-// Engine JSONL protocol 7 (docs/ENGINE-JSONL.md): its version, limits and codes.
+// Engine JSONL protocol 8 (docs/ENGINE-JSONL.md): its version, limits and codes.
 namespace ttiom::protocol {
 
-inline constexpr int version = 7;  // `protocol` of the config and ready events
-inline constexpr std::size_t max_id_code_points = 128, max_stop_strings = 16;
+inline constexpr int version = 8;  // `protocol` of the config and ready events
+inline constexpr std::size_t max_id_code_points = 128, max_stop_strings = 16, max_probe_positions = 16;
 inline constexpr std::size_t default_max_line_bytes = 8u << 20;  // input.max_line_bytes's default
 
 struct Limits {

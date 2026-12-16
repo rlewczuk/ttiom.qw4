@@ -266,6 +266,7 @@ TEST_CASE("every request type and prompt form round-trips: parse(serialize(x)) =
     }
     requests.push_back(Score{.id = "s", .tokens = {3, 2147483647}});
     requests.push_back(Score{.id = "s", .tokens = {3, 4, 5}, .start = 1});
+    requests.push_back(Score{.id = "sp", .tokens = {3, 4, 5, 6, 7}, .start = 1, .probe = ScoreProbe{{1, 3}, "/tmp/p"}});
     requests.push_back(Cancel{.id = "r"});
     for (const Request& r : requests) {
         const Parsed p = parse(serialize(r), limits);
@@ -323,6 +324,17 @@ TEST_CASE("check() gives the rejection of parse(serialize(r)), and nullopt for a
         Score{.id = "s", .tokens = {-1}},
         Score{.id = "s", .tokens = {1, 2, 3}, .start = 2},
         Score{.id = "s", .tokens = {1, 2, 3}, .start = -1},
+        Score{.id = "s", .tokens = {1, 2, 3, 4}, .probe = ScoreProbe{.positions = {}, .dir = "/tmp/p"}},
+        Score{
+            .id = "s",
+            .tokens = {1, 2, 3, 4},
+            .probe =
+                ScoreProbe{.positions = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, .dir = "/tmp/p"}},
+        Score{.id = "s", .tokens = {1, 2, 3, 4}, .probe = ScoreProbe{.positions = {2, 1}, .dir = "/tmp/p"}},
+        Score{.id = "s", .tokens = {1, 2, 3, 4}, .probe = ScoreProbe{.positions = {1, 1}, .dir = "/tmp/p"}},
+        Score{.id = "s", .tokens = {1, 2, 3, 4}, .start = 2, .probe = ScoreProbe{.positions = {1}, .dir = "/tmp/p"}},
+        Score{.id = "s", .tokens = {1, 2, 3, 4}, .probe = ScoreProbe{.positions = {3}, .dir = "/tmp/p"}},
+        Score{.id = "s", .tokens = {1, 2, 3, 4}, .probe = ScoreProbe{.positions = {0}, .dir = ""}},
         Count{.id = "c", .prompt = Tokens{{1, 2, 3, 4}}},
         Count{.id = "c", .prompt = Parts{}},
         Count{.id = "c", .prompt = Tokens{{-3}}},

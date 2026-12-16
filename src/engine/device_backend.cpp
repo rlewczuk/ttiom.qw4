@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,11 +30,14 @@
 #include <tt-metalium/mesh_device.hpp>
 
 #include "dense/cpu_mask.hpp"
+#include "dense/points.hpp"
 #include "engine/cache_reads.hpp"
 #include "engine/draft_path.hpp"
 #include "engine/events.hpp"
+#include "engine/probe_writer.hpp"
 #include "ttiom/engine/kv_policy.hpp"
 #include "memory_ledger.hpp"
+#include "model/dense/qsa.hpp"
 #include "model/dense/recipe.hpp"
 #include "model/model.hpp"
 #include "moe/adapters.hpp"
@@ -53,6 +57,135 @@
 namespace ttiom::engine {
 
 namespace {
+
+// Read-only PointSink attached only for Score Windows containing at least one probed position.
+class ScoreProbePointSink final : public dense::PointSink {
+public:
+    ScoreProbePointSink(
+        ProbeSink& sink,
+        std::int64_t window_start,
+        std::size_t window_rows,
+        std::span<const std::int64_t> probe_positions,
+        std::uint32_t session_block_offset) :
+        sink_(sink), session_block_offset_(session_block_offset) {
+        targets_.reserve(probe_positions.size());
+        const std::int64_t window_end = window_start + static_cast<std::int64_t>(window_rows);
+        for (const std::int64_t pos : probe_positions) {
+            if (pos < window_start || pos >= window_end) {
+                throw std::invalid_argument(
+                    "ScoreProbePointSink: position " + std::to_string(pos) + " outside window [" +
+                    std::to_string(window_start) + ", " + std::to_string(window_end) + ")");
+            }
+            targets_.emplace_back(static_cast<std::size_t>(pos - window_start), pos);
+        }
+    }
+
+    void step_begin(const dense::Step&) override {}
+    bool runs_layer(int) const override { return true; }
+    void step_end() override {}
+
+    void at_point(std::string_view name, int layer, ttnn::Tensor& t, int rows, const dense::PointMap*) override {
+        const bool is_picks = name == models::qwen4::kQsaOwnPicks;
+        const bool is_scores = name == models::qwen4::kQsaOwnScores;
+        const bool is_router = name == "router.logits";
+        if (!is_picks && !is_scores && !is_router) {
+            return;
+        }
+        const auto& shape = t.logical_shape();
+        if (rows < 0 || shape.rank() < 2 || std::cmp_greater(rows, shape[-2])) {
+            throw std::runtime_error("ScoreProbePointSink: unexpected tensor shape for " + std::string(name));
+        }
+        const auto valid_rows = static_cast<std::size_t>(rows);
+        for (const auto& [row, pos] : targets_) {
+            if (row >= valid_rows) {
+                throw std::runtime_error("ScoreProbePointSink: target row out of range for " + std::string(name));
+            }
+        }
+        const std::size_t width = shape[-1];
+        const auto check_span = [&](std::size_t row, std::size_t vec_size) {
+            if (width == 0 || row >= vec_size / width) {
+                throw std::runtime_error("ScoreProbePointSink: tensor buffer too small for " + std::string(name));
+            }
+        };
+        if (is_picks) {
+            const auto raw = t.to_vector<std::uint32_t>();
+            std::vector<std::uint32_t> norm(width);
+            for (const auto& [row, pos] : targets_) {
+                check_span(row, raw.size());
+                detail::normalize_qsa_picks(
+                    std::span<const std::uint32_t>(raw).subspan(row * width, width), session_block_offset_, norm);
+                sink_.on_qsa_picks(layer, pos, norm);
+            }
+            return;
+        }
+        if (is_scores) {
+            const auto vals = t.to_vector<bfloat16>();
+            std::vector<std::uint16_t> bits(width);
+            for (const auto& [row, pos] : targets_) {
+                check_span(row, vals.size());
+                const auto src = std::span<const bfloat16>(vals).subspan(row * width, width);
+                for (std::size_t c = 0; c < width; ++c) {
+                    bits[c] = std::bit_cast<std::uint16_t>(src[c]);
+                }
+                sink_.on_qsa_scores(layer, pos, bits);
+            }
+            return;
+        }
+        if (t.dtype() == ttnn::DataType::FLOAT32) {
+            const auto vals = t.to_vector<float>();
+            for (const auto& [row, pos] : targets_) {
+                check_span(row, vals.size());
+                sink_.on_router_logits(layer, pos, std::span<const float>(vals).subspan(row * width, width));
+            }
+        } else if (t.dtype() == ttnn::DataType::BFLOAT16) {
+            const auto vals = t.to_vector<bfloat16>();
+            std::vector<float> f32(width);
+            for (const auto& [row, pos] : targets_) {
+                check_span(row, vals.size());
+                const auto src = std::span<const bfloat16>(vals).subspan(row * width, width);
+                for (std::size_t c = 0; c < width; ++c) {
+                    f32[c] = static_cast<float>(src[c]);
+                }
+                sink_.on_router_logits(layer, pos, f32);
+            }
+        } else {
+            throw std::runtime_error("ScoreProbePointSink: unexpected router.logits dtype");
+        }
+    }
+
+private:
+    ProbeSink& sink_;
+    std::uint32_t session_block_offset_;
+    std::vector<std::pair<std::size_t, std::int64_t>> targets_;
+};
+
+class PointSinkGuard {
+public:
+    PointSinkGuard(dense::LayerStack& stack, dense::PointSink* sink) : stack_(stack) { stack_.set_point_sink(sink); }
+    ~PointSinkGuard() { stack_.set_point_sink(nullptr); }
+    PointSinkGuard(const PointSinkGuard&) = delete;
+    PointSinkGuard& operator=(const PointSinkGuard&) = delete;
+
+private:
+    dense::LayerStack& stack_;
+};
+
+void check_probe_parts(std::span<const Part> parts) {
+    for (const Part& part : parts) {
+        if ((part.probe_sink == nullptr) != part.probe_positions.empty()) {
+            throw std::invalid_argument("window: probe_sink and probe_positions must both be set or both empty");
+        }
+        if (part.probe_sink != nullptr) {
+            if (part.kind != PartKind::score) {
+                throw std::invalid_argument("window: probing is only supported for score parts");
+            }
+            if (parts.size() != 1) {
+                throw std::invalid_argument("window: probing requires a solo score part");
+            }
+        }
+    }
+}
+
 std::string_view device_mode_name(moe::DeviceMode mode) {
     switch (mode) {
         case moe::DeviceMode::bfp4_b: return "bfp4_b";
@@ -622,6 +755,7 @@ public:
         const std::span<const std::int32_t> ids = part.ids;
         const std::span<float> logits = part.logits;
         check_part(part);
+        check_probe_parts(parts);
         check_written(part.session, "window");
         if (part.kind == PartKind::decode) {
             stack_->run(dense::Step{
@@ -632,12 +766,35 @@ public:
             reach_->fed(part.session, static_cast<std::int64_t>(ids.size()));
             return;
         }
-        stack_->run(dense::Step{
-            .mode = dense::Mode::Score, .tokens = ids, .start_pos = stack_->position(), .logits = dense::Logits::All});
+        const std::int64_t start = stack_->position();
+        std::optional<ScoreProbePointSink> probe_sink;
+        std::optional<PointSinkGuard> guard;
+        if (part.probe_sink != nullptr) {
+            probe_sink.emplace(
+                *part.probe_sink,
+                start,
+                ids.size(),
+                part.probe_positions,
+                static_cast<std::uint32_t>(part.session) * stack_->qsa_block_stride());
+            guard.emplace(*stack_, &*probe_sink);
+        }
+        const dense::Step step{
+            .mode = dense::Mode::Score, .tokens = ids, .start_pos = start, .logits = dense::Logits::All};
+        stack_->run(step);
+        guard.reset();
         reach_->fed(part.session, static_cast<std::int64_t>(ids.size()));
         const std::span<const float> rows = stack_->logits();
         check_read_back(rows.size(), logits.size());
         std::copy(rows.begin(), rows.end(), logits.begin());
+    }
+
+    void read_gdn_state(std::int32_t session, ProbeSink& sink) override {
+        check_session(session);
+        check_written(session, "read_gdn_state");
+        check_uncommitted(session, "read_gdn_state");
+        stack_->read_gdn_state(session, [&](int layer, std::span<const float> rec, std::span<const float> conv) {
+            sink.on_gdn(layer, rec, conv);
+        });
     }
 
     // Every entry through dense_row_sample: the draw's key is (seed, SampleRow::step).
@@ -1347,6 +1504,7 @@ private:
         if (n > kStepRows) {
             throw std::invalid_argument("window: " + std::to_string(n) + " rows, more than 32");
         }
+        check_probe_parts(parts);
         std::size_t r = 0;
         last_row_.fill(-1);
         std::array<int, dense::kMaxSessions> part_first_row{};
@@ -1369,6 +1527,17 @@ private:
                 last_row_[static_cast<std::size_t>(part.session)] = static_cast<int>(r) - 1;
             }
         }
+        std::optional<ScoreProbePointSink> probe_sink;
+        std::optional<PointSinkGuard> guard;
+        if (parts.size() == 1 && parts[0].probe_sink != nullptr) {
+            probe_sink.emplace(
+                *parts[0].probe_sink,
+                row_positions_[0],
+                parts[0].ids.size(),
+                parts[0].probe_positions,
+                static_cast<std::uint32_t>(parts[0].session) * stack_->qsa_block_stride());
+            guard.emplace(*stack_, &*probe_sink);
+        }
         stack_->run(dense::Step{
             .mode = row_modes_[0],
             .tokens = std::span<const std::int32_t>(row_tokens_).first(n),
@@ -1379,6 +1548,7 @@ private:
             .modes = std::span<const dense::Mode>(row_modes_).first(n),
             .logit_rows =
                 score ? std::span<const std::uint8_t>(logit_rows_).first(n) : std::span<const std::uint8_t>{}});
+        guard.reset();
         ++step_seq_;
         last_step_is_chunk_ = false;
         for (const Part& part : parts) {

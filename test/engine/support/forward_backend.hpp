@@ -36,6 +36,9 @@ public:
         inner_.end_prompt(session, completed, prompt_tokens);
     }
     void window(std::span<const ttiom::engine::Part> parts) override { inner_.window(parts); }
+    void read_gdn_state(std::int32_t session, ttiom::engine::ProbeSink& sink) override {
+        inner_.read_gdn_state(session, sink);
+    }
     void sample(std::span<const ttiom::engine::SampleRow> rows, std::span<std::int32_t> out) override {
         inner_.sample(rows, out);
     }

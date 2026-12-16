@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/probe_writer.hpp"
 #include "engine/request.hpp"
 
 namespace ttiom::engine::detail {
@@ -55,6 +56,9 @@ public:
         r_.prompt_tokens = n_;
         start_ = q.score_start;
         logits_.resize(window_rows * static_cast<std::size_t>(r_.info.vocab));
+        if (q.score_probe) {
+            probe_ = std::make_unique<ProbeWriter>(q.score_probe->dir, q.score_probe->positions);
+        }
         return true;
     }
 
@@ -86,11 +90,22 @@ public:
             return std::nullopt;
         }
         const std::size_t t = rows();
+        window_probe_positions_.clear();
+        if (probe_) {
+            const std::int64_t end = at_ + static_cast<std::int64_t>(t);
+            for (const std::int64_t pos : r_.request.score_probe->positions) {
+                if (pos >= at_ && pos < end) {
+                    window_probe_positions_.push_back(pos);
+                }
+            }
+        }
         return Feed{
             .chunk = false,
             .kind = PartKind::score,
             .ids = std::span(r_.request.tokens).subspan(static_cast<std::size_t>(at_), t),
-            .logits = std::span(logits_).subspan(0, t * static_cast<std::size_t>(r_.info.vocab))};
+            .logits = std::span(logits_).subspan(0, t * static_cast<std::size_t>(r_.info.vocab)),
+            .probe_positions = window_probe_positions_,
+            .probe_sink = window_probe_positions_.empty() ? nullptr : probe_.get()};
     }
 
     void fed(std::size_t /*rows*/) override { ran_ = true; }
@@ -130,6 +145,10 @@ public:
         r_.timings.score[perf::Part::sampling] += rows_ms;
         r_.publish(std::move(events));
         if (at_ >= n_ - 1) {
+            if (probe_) {
+                r_.backend.read_gdn_state(r_.session, *probe_);
+                r_.final_probe = probe_->finish();
+            }
             r_.final(protocol::FinishReason::done);
         }
     }
@@ -140,6 +159,8 @@ private:
     std::int64_t n_ = 0, at_ = 0;  // at_: the next row to feed, from R
     std::int64_t start_ = 0;       // the first row written
     std::vector<float> logits_;
+    std::unique_ptr<ProbeWriter> probe_;
+    std::vector<std::int64_t> window_probe_positions_;
     bool ran_ = false;
 };
 

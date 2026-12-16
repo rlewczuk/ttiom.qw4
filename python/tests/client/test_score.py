@@ -36,6 +36,8 @@ def sent(engine, monkeypatch) -> list:
 def test_plain_score_sends_no_start_and_keeps_every_row(engine, sent):
     s = engine.score(IDS, timeout=T)
     assert "start" not in sent[-1]
+    assert "probe" not in sent[-1]
+    assert "probe" not in s.final
     assert [e["pos"] for e in s.events] == list(range(299))
     assert s.dropped == 0 and s.final["positions"] == 299
 
@@ -60,3 +62,24 @@ def test_start_restores_the_prefix_and_writes_from_it(engine, sent):
 def test_a_bad_start_is_the_request_s_error(engine):
     with pytest.raises(RequestError, match="start"):
         engine.score(IDS[:3], timeout=T, start=2)
+
+
+def test_probe_sends_field_and_returns_final_probe(engine, sent, tmp_path):
+    probe_dir = tmp_path / "probe"
+    req_probe = {"positions": [2, 20], "dir": str(probe_dir)}
+    s = engine.score(IDS[:30], timeout=T, probe=req_probe)
+    assert sent[-1]["probe"] == req_probe
+    assert s.final["probe"] == {
+        "dir": str(probe_dir),
+        "manifest": str(probe_dir / "manifest.json"),
+        "positions": [2, 20],
+        "file_count": 1,
+    }
+    manifest = json.loads((probe_dir / "manifest.json").read_text())
+    assert manifest["version"] == 1
+    assert manifest["positions"] == [2, 20]
+
+
+def test_bad_probe_is_request_error(engine, tmp_path):
+    with pytest.raises(RequestError, match="probe"):
+        engine.score(IDS[:10], timeout=T, probe={"positions": [], "dir": str(tmp_path / "p")})

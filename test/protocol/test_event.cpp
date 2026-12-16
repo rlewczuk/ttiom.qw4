@@ -107,6 +107,20 @@ TEST_CASE("every event type round-trips strictly through its stream") {
              .stats = stats},
          Stream::out},
         {FinalEvent{
+             .id = "s2",
+             .finish_reason = FinishReason::done,
+             .prompt_tokens = 5,
+             .positions = 4,
+             .timings = timings(),
+             .stats = stats,
+             .probe =
+                 FinalProbe{
+                     .dir = "/tmp/probe",
+                     .manifest = "/tmp/probe/manifest.json",
+                     .positions = {1, 3},
+                     .file_count = 42}},
+         Stream::out},
+        {FinalEvent{
              .id = "c2",
              .finish_reason = FinishReason::error,
              .prompt_tokens = 150000,
@@ -127,7 +141,7 @@ TEST_CASE("every event type round-trips strictly through its stream") {
          Stream::err},
         {ReadyEvent{
              .t = 36.18,
-             .protocol = 7,
+             .protocol = 8,
              .startup_ms = 36180.4,
              .kv_mib = 728.6455078125,
              .cache_slots = 589,

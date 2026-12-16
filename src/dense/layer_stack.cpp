@@ -39,7 +39,9 @@
 #include "model/dense/drafter.hpp"
 #include "model/dense/drafter_prefill.hpp"
 #include "model/dense/pending_row.hpp"
+#include "model/dense/gdn_state.hpp"
 #include "model/dense/program.hpp"
+#include "model/dense/qsa_state.hpp"
 #include "model/dense/recipe.hpp"
 #include "model/dense/session_state.hpp"
 #include "model/model.hpp"
@@ -1318,6 +1320,34 @@ Drafter& LayerStack::drafter() {
 }
 
 void LayerStack::keep_pending(int session, int row) { runtime_->keep_pending(session, row); }
+
+void LayerStack::set_point_sink(PointSink* sink) { runtime_->sink = sink; }
+
+std::uint32_t LayerStack::qsa_block_stride() const {
+    const auto* qsa = dynamic_cast<const models::qwen4::QsaState*>(runtime_->state().qsa.get());
+    return qsa != nullptr ? static_cast<std::uint32_t>(qsa->S() / 4) : 0U;
+}
+
+void LayerStack::read_gdn_state(
+    int session,
+    const std::function<void(int layer, std::span<const float> recurrent, std::span<const float> conv)>& cb) const {
+    check_session(session, runtime_->config.sessions, "read_gdn_state");
+    runtime_->verify.check_committed(session, "read_gdn_state");
+    const auto* gdn = dynamic_cast<const models::qwen4::GdnState*>(runtime_->state().gdn.get());
+    if (gdn == nullptr) {
+        return;
+    }
+    const int set = gdn->live_set(session);
+    const auto& args = runtime_->recipe->args();
+    std::vector<float> recurrent(32U * 128U * 128U);
+    std::vector<float> conv(3U * 8192U);
+    for (int layer = 0; layer < args.num_hidden_layers; ++layer) {
+        if (args.layer_types[static_cast<std::size_t>(layer)] == "linear_attention") {
+            gdn->read(set, layer, recurrent, conv);
+            cb(layer, recurrent, conv);
+        }
+    }
+}
 
 ttnn::MeshDevice& LayerStack::device() { return runtime_->device; }
 

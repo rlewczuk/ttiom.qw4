@@ -73,6 +73,7 @@ public:
     void prefill(std::int32_t session, std::span<const std::int32_t> ids) override;
     void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override;
     void window(std::span<const Part> parts) override;
+    void read_gdn_state(std::int32_t session, ProbeSink& sink) override;
     void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) override;
     bool has_drafter() const override { return inner_.has_drafter(); }
     void verify(std::span<const VerifyRow> rows, std::span<Verdict> out) override;

@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -21,10 +23,12 @@
 #include <string_view>
 #include <vector>
 
-#include "support/byte_codec.hpp"
+#include "engine/probe_writer.hpp"
 #include "engine/score.hpp"
+#include "support/byte_codec.hpp"
 #include "support/engine_harness.hpp"
 #include "support/forwarding.hpp"
+#include "temp_dir.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/fake_backend.hpp"
@@ -560,5 +564,162 @@ TEST_SUITE("score") {
         CHECK(of(out, "token", "g2").size() == 2);
         CHECK(rec.last_finals() == std::vector<std::string>{"g1", "s", "g2", "g2"});
         CHECK(h.fake().record().saves == 4);
+    }
+
+    TEST_CASE("normalize_qsa_picks subtracts session block offset and preserves pad") {
+        const std::vector<std::uint32_t> raw{1000, 1005, ttiom::engine::detail::kQsaPickPad, 1000};
+        std::vector<std::uint32_t> out(4);
+        ttiom::engine::detail::normalize_qsa_picks(raw, 1000, out);
+        CHECK(out == std::vector<std::uint32_t>{0, 5, ttiom::engine::detail::kQsaPickPad, 0});
+        CHECK_THROWS_AS(ttiom::engine::detail::normalize_qsa_picks(raw, 1001, out), std::invalid_argument);
+        std::vector<std::uint32_t> short_out(3);
+        CHECK_THROWS_AS(ttiom::engine::detail::normalize_qsa_picks(raw, 1000, short_out), std::invalid_argument);
+    }
+
+    TEST_CASE("ProbeWriter writes typed little-endian arrays, sorted manifest.json, and handles errors") {
+        const ttiom::test::TempDir tmp;
+        const std::filesystem::path dir = tmp.path("sub/probe_out");
+        ttiom::engine::detail::ProbeWriter w(dir, {10, 40});
+
+        std::vector<std::uint32_t> picks(ttiom::engine::detail::kProbeQsaPicks, ttiom::engine::detail::kQsaPickPad);
+        picks[0] = 7;
+        picks[1] = 2;
+        const std::vector<std::uint16_t> scores10(32, 0x3F80);
+        const std::vector<std::uint16_t> scores40(64, 0x4000);
+        std::vector<float> router(ttiom::engine::detail::kProbeRouterLogits, -1.5f);
+        router[3] = 4.25f;
+        std::vector<float> rec(ttiom::engine::detail::kProbeGdnRecurrent, 0.25f);
+        std::vector<float> conv(ttiom::engine::detail::kProbeGdnConv, -0.5f);
+
+        // Emit out of layer order to verify manifest sorting.
+        w.on_qsa_picks(7, 40, picks);
+        w.on_qsa_scores(7, 40, scores40);
+        w.on_qsa_picks(3, 10, picks);
+        w.on_qsa_scores(3, 10, scores10);
+        w.on_router_logits(5, 10, router);
+        w.on_router_logits(0, 40, router);
+        w.on_gdn(2, rec, conv);
+
+        const ttiom::protocol::FinalProbe summary = w.finish();
+        CHECK(summary.dir == dir.string());
+        CHECK(summary.manifest == (dir / "manifest.json").string());
+        CHECK(summary.positions == std::vector<std::int64_t>{10, 40});
+        CHECK(summary.file_count == 9);  // 8 binary files + manifest.json
+
+        std::ifstream mf(dir / "manifest.json");
+        REQUIRE(mf.good());
+        const json m = json::parse(mf);
+        CHECK(m.at("version") == 1);
+        CHECK(m.at("positions") == json::array({10, 40}));
+        CHECK(m.at("qsa_layers") == json::array({3, 7}));
+        CHECK(m.at("moe_layers") == json::array({0, 5}));
+        CHECK(m.at("gdn_layers") == json::array({2}));
+        CHECK(m.at("score_widths") == json{{"10", 32}, {"40", 64}});
+        CHECK(m.at("files").size() == 8);
+        CHECK(std::is_sorted(m.at("files").begin(), m.at("files").end()));
+
+        const auto read_bin = [](const std::filesystem::path& path, std::size_t count, auto tag) {
+            using T = decltype(tag);
+            const std::size_t bytes = count * sizeof(T);
+            REQUIRE(std::filesystem::file_size(path) == bytes);
+            std::ifstream in(path, std::ios::binary);
+            REQUIRE(in.good());
+            std::vector<T> out(count);
+            in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(bytes));
+            REQUIRE(in.gcount() == static_cast<std::streamsize>(bytes));
+            return out;
+        };
+
+        CHECK(read_bin(dir / "qsa_l3_p10.picks.u32", 512U, std::uint32_t{}) == picks);
+        CHECK(read_bin(dir / "qsa_l3_p10.scores.bf16", 32U, std::uint16_t{}) == scores10);
+        CHECK(read_bin(dir / "qsa_l7_p40.scores.bf16", 64U, std::uint16_t{}) == scores40);
+        CHECK(read_bin(dir / "router_l5_p10.logits.f32", 256U, float{}) == router);
+        CHECK(read_bin(dir / "gdn_l2.recurrent.f32", 32U * 128U * 128U, float{}) == rec);
+        CHECK(read_bin(dir / "gdn_l2.conv.f32", 3U * 8192U, float{}) == conv);
+
+        // Existing regular file as dir throws runtime_error.
+        const std::filesystem::path file_path = tmp.path("not_a_dir");
+        {
+            std::ofstream f(file_path);
+            f << "x";
+        }
+        CHECK_THROWS_AS(ttiom::engine::detail::ProbeWriter(file_path, {0}), std::runtime_error);
+    }
+
+    TEST_CASE("score.probe scopes PointSink to intersecting windows, calls read_gdn_state, and emits final.probe") {
+        struct ProbeSpy final : ttiom::test::engine::Forwarding {
+            using Forwarding::Forwarding;
+            std::vector<std::vector<std::int64_t>> window_probes;
+            int gdn_reads = 0;
+            void window(std::span<const ttiom::engine::Part> parts) override {
+                REQUIRE(parts.size() == 1);
+                if (parts[0].probe_sink != nullptr) {
+                    window_probes.emplace_back(parts[0].probe_positions.begin(), parts[0].probe_positions.end());
+                } else {
+                    CHECK(parts[0].probe_positions.empty());
+                    window_probes.emplace_back();
+                }
+                Forwarding::window(parts);
+            }
+            void read_gdn_state(std::int32_t session, ttiom::engine::ProbeSink& sink) override {
+                ++gdn_reads;
+                Forwarding::read_gdn_state(session, sink);
+            }
+        };
+
+        const ttiom::test::TempDir tmp;
+        const std::string probe_dir = tmp.path("engine_probe");
+        const Ids ids = sequence(50);  // 49 scored positions: windows [0..15], [16..31], [32..47], [48]
+        EngineHarness h;
+        ProbeSpy spy(h);
+        json probed = score("sp", ids);
+        probed["probe"] = {{"positions", {3, 15, 40}}, {"dir", probe_dir}};
+        const Lines out = serve(h, {score("plain", ids), probed}, &spy);
+
+        // Plain request: 4 windows, none probed; probed request: windows 0 ([3, 15]) and 2 ([40]) probed.
+        REQUIRE(spy.window_probes.size() == 8);
+        CHECK(spy.window_probes[0].empty());
+        CHECK(spy.window_probes[1].empty());
+        CHECK(spy.window_probes[2].empty());
+        CHECK(spy.window_probes[3].empty());
+        CHECK(spy.window_probes[4] == std::vector<std::int64_t>{3, 15});
+        CHECK(spy.window_probes[5].empty());
+        CHECK(spy.window_probes[6] == std::vector<std::int64_t>{40});
+        CHECK(spy.window_probes[7].empty());
+        CHECK(spy.gdn_reads == 1);
+
+        const Lines plain_finals = of(out, "final", "plain");
+        const Lines probed_finals = of(out, "final", "sp");
+        REQUIRE(plain_finals.size() == 1);
+        REQUIRE(probed_finals.size() == 1);
+        CHECK_FALSE(plain_finals[0].contains("probe"));
+        REQUIRE(probed_finals[0].contains("probe"));
+        const json& fp = probed_finals[0].at("probe");
+        CHECK(fp.at("dir") == probe_dir);
+        CHECK(fp.at("manifest") == (std::filesystem::path(probe_dir) / "manifest.json").string());
+        CHECK(fp.at("positions") == json::array({3, 15, 40}));
+        CHECK(fp.at("file_count") == 1);
+        CHECK(std::filesystem::exists(std::filesystem::path(probe_dir) / "manifest.json"));
+    }
+
+    TEST_CASE("score.probe filesystem failure exits with backend_error") {
+        const ttiom::test::TempDir tmp;
+        const std::string bad_dir = tmp.path("regular_file");
+        {
+            std::ofstream f(bad_dir);
+            f << "x";
+        }
+        EngineHarness h;
+        json req = score("sp_err", sequence(10));
+        req["probe"] = {{"positions", {0}}, {"dir", bad_dir}};
+        h.send(req.dump() + "\n");
+        h.close();
+        h.start();
+        CHECK(h.join() == 4);
+        const Lines finals = of(h.out().lines(), "final", "sp_err");
+        REQUIRE(finals.size() == 1);
+        CHECK(finals[0].at("finish_reason") == "error");
+        CHECK(finals[0].at("error").at("code") == "backend_error");
+        CHECK_FALSE(finals[0].contains("probe"));
     }
 }

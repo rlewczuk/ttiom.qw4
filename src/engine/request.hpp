@@ -48,9 +48,10 @@ struct Compiled {
 struct Request {
     std::string id;
     Kind kind = Kind::generate;
-    protocol::Prompt prompt{};           // a generate's
-    std::vector<std::int32_t> tokens{};  // a score's
-    std::int64_t score_start = 0;        // a score's `start`: rows below it are not written
+    protocol::Prompt prompt{};                          // a generate's
+    std::vector<std::int32_t> tokens{};                 // a score's
+    std::int64_t score_start = 0;                       // a score's `start`: rows below it are not written
+    std::optional<protocol::ScoreProbe> score_probe{};  // a score's optional `probe`
     Sampling sampling{};
     bool asks_sampling = false;  // set temperature != 0, seed != 0, top_p != 1 or top_k != 0 (sampling_overridden)
     float presence_penalty = 0, frequency_penalty = 0;  // kept in Reproducible Mode; not asks_sampling
@@ -113,8 +114,9 @@ public:
     const grammar::Vocabulary& vocabulary;  // run()'s, for a compile at admission
     std::int32_t session = -1;              // its slot, chosen after Runner::start()
     std::int64_t prompt_tokens = 0, completion_tokens = 0;
-    std::vector<std::int32_t> completion_ids;  // a generate's sampled ids, in order
-    std::optional<std::int64_t> positions;     // a score request's rows so far; every final of it carries them
+    std::vector<std::int32_t> completion_ids;         // a generate's sampled ids, in order
+    std::optional<std::int64_t> positions;            // a score request's rows so far; every final of it carries them
+    std::optional<protocol::FinalProbe> final_probe;  // a probed score request's probe summary, on done
     // A generate admitted while the Prompt Cache is on: R, the prompt tokens restored; and the lookup's start to the
     // restore's (or reset's) return.
     std::optional<std::int64_t> cached_tokens;
@@ -188,6 +190,8 @@ struct Feed {
     PartKind kind;  // prompt for a chunk
     std::span<const std::int32_t> ids;
     std::span<float> logits;  // a score part's
+    std::span<const std::int64_t> probe_positions = {};
+    ProbeSink* probe_sink = nullptr;
 };
 
 inline Phase phase_of(const Feed& f) {

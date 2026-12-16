@@ -83,6 +83,14 @@ struct FinalCache {
     std::optional<std::int64_t> expires_at{};  // Unix seconds; absent: no expiry
     bool operator==(const FinalCache&) const = default;
 };
+// Probe output summary on a probed score request's final event.
+struct FinalProbe {
+    std::string dir{};
+    std::string manifest{};
+    std::vector<std::int64_t> positions{};
+    std::int64_t file_count = 0;
+    bool operator==(const FinalProbe&) const = default;
+};
 struct FinalEvent {
     std::string id{};
     FinishReason finish_reason = FinishReason::unknown;
@@ -97,6 +105,7 @@ struct FinalEvent {
     std::optional<std::string> stop_text{};
     std::optional<FinalError> error{};
     std::optional<FinalCache> cache{};
+    std::optional<FinalProbe> probe{};
     std::optional<json> result{};  // a command's answer, an object; only with finish_reason done
     bool operator==(const FinalEvent&) const = default;
 };

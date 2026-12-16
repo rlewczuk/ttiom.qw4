@@ -29,6 +29,8 @@ class Recipe;
 
 namespace ttiom::dense {
 
+class PointSink;
+
 namespace ds {
 struct Entry;  // src/dense/dram_sharded.hpp
 }  // namespace ds
@@ -233,6 +235,14 @@ public:
     // Copy row `row` of the last step's layer-39 streams into Session `session`'s pending row; std::logic_error without
     // a Drafter or prior step, std::invalid_argument for session or row out of range.
     void keep_pending(int session, int row);
+    // Attaches or clears a read-only PointSink for the next run() (nullptr restores normal traced execution).
+    void set_point_sink(PointSink* sink);
+    // Per-Session QSA pooled-key block stride (QsaState::S() / 4); 0 when no QSA state is loaded.
+    std::uint32_t qsa_block_stride() const;
+    // Reads every GDN layer's Recurrent State [32, 128, 128] and conv state [3, 8192] for `session`.
+    void read_gdn_state(
+        int session,
+        const std::function<void(int layer, std::span<const float> recurrent, std::span<const float> conv)>& cb) const;
     const MemoryReport& memory() const;  // what open allocated; the KV per Session and in all
     ttnn::MeshDevice& device();
 

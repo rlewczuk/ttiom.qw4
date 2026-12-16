@@ -29,6 +29,8 @@ target_sources(libttiom
         generate.cpp
         memory_ledger.cpp
         memory_ledger.hpp
+        probe_writer.cpp
+        probe_writer.hpp
         prompt_cache.cpp
         prompt_cache.hpp
         prompt_check.cpp

@@ -109,10 +109,15 @@ json to_json(const Generate& g) {
     return o;
 }
 
+json to_json(const ScoreProbe& p) { return {{"positions", p.positions}, {"dir", p.dir}}; }
+
 json to_json(const Score& s) {
     json o{{"type", "score"}, {"id", s.id}, {"tokens", s.tokens}};
     if (s.start != 0) {  // 0 is the absent field's value
         o["start"] = s.start;
+    }
+    if (s.probe) {
+        o["probe"] = to_json(*s.probe);
     }
     return o;
 }
@@ -289,6 +294,41 @@ void check_score_start(std::int64_t start, std::size_t size) {
     if (start < 0 || start > last) {
         bad("start", range(0, last));
     }
+}
+
+void check_probe_positions_count(std::size_t n) {
+    if (n == 0) {
+        bad("probe.positions", "empty");
+    }
+    if (n > max_probe_positions) {
+        bad("probe.positions", std::to_string(n) + " positions, more than " + std::to_string(max_probe_positions));
+    }
+}
+
+void check_probe_position(
+    std::size_t i, std::int64_t pos, std::optional<std::int64_t> prev, std::int64_t start, std::int64_t last) {
+    const std::string field = "probe.positions[" + std::to_string(i) + "]";
+    if (pos < start || pos > last) {
+        bad(field, range(start, last));
+    }
+    if (prev && pos <= *prev) {
+        bad(field, "not after the position before it");
+    }
+}
+
+void check_probe_dir(const std::string& dir) {
+    if (dir.empty()) {
+        bad("probe.dir", "empty");
+    }
+}
+
+void check_score_probe(const ScoreProbe& p, std::int64_t start, std::size_t size) {
+    check_probe_positions_count(p.positions.size());
+    const auto last = static_cast<std::int64_t>(size) - 2;
+    for (std::size_t i = 0; i < p.positions.size(); ++i) {
+        check_probe_position(i, p.positions[i], i ? std::optional(p.positions[i - 1]) : std::nullopt, start, last);
+    }
+    check_probe_dir(p.dir);
 }
 
 // Prompt Cache names (Entries, Groups, tools): 1-256 code points of the string as serialize() writes it.
@@ -706,6 +746,41 @@ Generate read_generate(const json& o, std::string id, const Limits& limits) {
     return g;
 }
 
+ScoreProbe read_score_probe(const json& v, std::int64_t start, std::size_t size) {
+    if (!v.is_object()) {
+        bad("probe", "not an object");
+    }
+    for (const auto& item : v.items()) {
+        if (item.key() != "positions" && item.key() != "dir") {
+            bad("probe." + item.key(), "unknown field");
+        }
+    }
+    const auto pos_it = v.find("positions");
+    if (pos_it == v.end()) {
+        bad("probe.positions", "missing");
+    }
+    if (!pos_it->is_array()) {
+        bad("probe.positions", "not an array");
+    }
+    check_probe_positions_count(pos_it->size());
+    const auto last = static_cast<std::int64_t>(size) - 2;
+    ScoreProbe p;
+    p.positions.reserve(pos_it->size());
+    for (std::size_t i = 0; i < pos_it->size(); ++i) {
+        const std::int64_t pos = read_integer((*pos_it)[i], "probe.positions[" + std::to_string(i) + "]");
+        check_probe_position(
+            i, pos, p.positions.empty() ? std::nullopt : std::optional(p.positions.back()), start, last);
+        p.positions.push_back(pos);
+    }
+    const auto dir_it = v.find("dir");
+    if (dir_it == v.end()) {
+        bad("probe.dir", "missing");
+    }
+    p.dir = read_string(*dir_it, "probe.dir");
+    check_probe_dir(p.dir);
+    return p;
+}
+
 Score read_score(const json& o, std::string id, const Limits& limits) {
     const auto it = o.find("tokens");
     if (it == o.end()) {
@@ -720,6 +795,9 @@ Score read_score(const json& o, std::string id, const Limits& limits) {
     if (const auto st = o.find("start"); st != o.end()) {
         s.start = read_integer(*st, "start");
         check_score_start(s.start, s.tokens.size());
+    }
+    if (const auto pr = o.find("probe"); pr != o.end()) {
+        s.probe = read_score_probe(*pr, s.start, s.tokens.size());
     }
     return s;
 }
@@ -784,7 +862,7 @@ const std::array<Kind, 8> kinds{
          "grammar",
          "cache",
          "spec"}},
-    Kind{"score", {"tokens", "start"}},
+    Kind{"score", {"tokens", "start", "probe"}},
     Kind{"count", {"text", "tokens", "parts"}},
     Kind{"cache.stats", {}},
     Kind{"cache.get", {"entry"}},
@@ -975,6 +1053,9 @@ std::optional<Rejection> check(const Request& request, const Limits& limits) {
                     check_token_ids(x.tokens);
                     check_score_count(x.tokens.size(), limits);
                     check_score_start(x.start, x.tokens.size());
+                    if (x.probe) {
+                        check_score_probe(*x.probe, x.start, x.tokens.size());
+                    }
                 },
                 [&](const Count& x) {
                     check_prompt(x.prompt);

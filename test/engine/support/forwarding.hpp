@@ -134,6 +134,9 @@ public:
         fake_.end_prompt(session, completed, prompt_tokens);
     }
     void window(std::span<const ttiom::engine::Part> parts) override { fake_.window(parts); }
+    void read_gdn_state(std::int32_t session, ttiom::engine::ProbeSink& sink) override {
+        fake_.read_gdn_state(session, sink);
+    }
     void sample(std::span<const ttiom::engine::SampleRow> rows, std::span<std::int32_t> out) override {
         fake_.sample(rows, out);
     }
