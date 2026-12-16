@@ -254,10 +254,11 @@ void check_drafter_keys(const GgufSet& model, const GgufSet& drafter) {
     }
 }
 
-std::string kv_identity(const GgufSet& main, moe::DeviceMode mode) {
+std::string kv_identity(
+    const GgufSet& main, moe::DeviceMode mode, const GgufSet* drafter, std::string_view drafter_hnorm) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
-    lines.reserve(main.shard_count());
+    lines.reserve(main.shard_count() + 3);
     const auto paths = main.shard_paths();
     for (std::uint32_t s = 0; s < main.shard_count(); ++s) {
         const Checksum fp = checksum(main.reader(s), 0, main.shard_header(s).data_offset(), buf);
@@ -266,6 +267,24 @@ std::string kv_identity(const GgufSet& main, moe::DeviceMode mode) {
     }
     std::sort(lines.begin(), lines.end());
     lines.push_back("device_form=" + std::string(device_mode_name(mode)));
+    if (drafter != nullptr) {
+        if (drafter == &main) {
+            lines.push_back("drafter=model");
+        } else {
+            std::vector<std::string> dlines;
+            dlines.reserve(drafter->shard_count());
+            const auto dpaths = drafter->shard_paths();
+            for (std::uint32_t s = 0; s < drafter->shard_count(); ++s) {
+                const Checksum fp = checksum(drafter->reader(s), 0, drafter->shard_header(s).data_offset(), buf);
+                dlines.push_back(
+                    "drafter:" + dpaths[s].filename().string() + ":" + std::to_string(drafter->reader(s).size()) + ":" +
+                    fp.hex());
+            }
+            std::sort(dlines.begin(), dlines.end());
+            lines.insert(lines.end(), dlines.begin(), dlines.end());
+        }
+        lines.push_back("drafter.hnorm=" + std::string(drafter_hnorm));
+    }
     std::string out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (i > 0) {
@@ -1131,7 +1150,7 @@ private:
             stack_ = dense::LayerStack::open(*device_, *main_, p_.dense, std::move(recipe_), *moe_, engram_.get());
         });
         at_step("kv_io", [&] {
-            kv_policy_ = models::qwen4::kv_policy(config);
+            kv_policy_ = models::qwen4::kv_policy(config, draft_length_ > 0);
             reach_ = models::qwen4::reach_rule(p_.dense.sessions);
         });
         const double kv_mib = static_cast<double>(stack_->memory().kv_all()) / static_cast<double>(1 << 20);
@@ -1170,6 +1189,8 @@ private:
             for (const std::uint32_t n : slots) {
                 total += n;
             }
+            const std::string kv_id =
+                kv_identity(*main_, device_form_.mode, draft_length_ > 0 ? drafter_ : nullptr, p_.dense.drafter_hnorm);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),
@@ -1179,7 +1200,7 @@ private:
                 .sessions = p_.sessions,
                 .chunk_tokens = p_.dense.chunk_tokens,
                 .sweep_tokens = dense::sweep_rows(p_.dense),
-                .kv_identity = kv_identity(*main_, device_form_.mode),
+                .kv_identity = kv_id,
                 .prompt_cache_host_bytes = prompt_cache_host_.bytes,
                 .prompt_cache_host_source =
                     prompt_cache_host_.bytes == 0 ? "" : prompt_cache_source_name(prompt_cache_host_.source),

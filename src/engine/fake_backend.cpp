@@ -123,7 +123,7 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     layout_(fake_logit_layout()),
     model_(models::qwen4::kServedName),
     restore_ids_(models::qwen4::constants().restore_ids),
-    kv_policy_(KvPolicy::fake()),
+    kv_policy_(KvPolicy::fake(config.get_bool("fake.drafter") && config.get_int("spec") > 0)),
     salt_(static_cast<std::uint64_t>(config.get_int("fake.salt"))),
     eos_after_(config.get_int("fake.eos_after")),
     tie_(config.get_bool("fake.tie_logits")),
@@ -893,7 +893,7 @@ void FakeBackend::read_rows(std::int32_t session, std::int64_t first, std::int64
         const std::lock_guard lock(mutex_);
         ++record_.kv_reads;
     }
-    put_cells(s, KvPolicy::fake_row_cells(first, end), out);
+    put_cells(s, KvPolicy::fake_row_cells(first, end, draft_length_ > 0), out);
 }
 
 void FakeBackend::write_rows(
@@ -909,7 +909,7 @@ void FakeBackend::write_rows(
         in.size(),
         first < end && first >= 0 ? kv_policy_.rows_bytes(first, end) : 0);
     // Every row's form before any change; a zero cell (past `end` in its row group) holds zeros and is not stored.
-    const std::vector<FakeCell> cells = KvPolicy::fake_row_cells(first, end);
+    const std::vector<FakeCell> cells = KvPolicy::fake_row_cells(first, end, draft_length_ > 0);
     std::vector<std::uint64_t> ds;
     ds.reserve(cells.size());
     for (std::size_t i = 0; i < cells.size(); ++i) {
@@ -952,7 +952,7 @@ void FakeBackend::read_point(std::int32_t session, std::int64_t R, std::span<std
         const std::lock_guard lock(mutex_);
         ++record_.kv_reads;
     }
-    put_cells(s, KvPolicy::fake_point_cells(R), out);
+    put_cells(s, KvPolicy::fake_point_cells(R, draft_length_ > 0), out);
 }
 
 void FakeBackend::restore(
@@ -978,7 +978,7 @@ void FakeBackend::restore(
     const auto fail = [](const std::string& what) { throw std::logic_error("FakeBackend::restore: " + what); };
     // The rows [0, R): each cell the written one, else the Session's own; every position named, its cells agreeing.
     std::vector<std::optional<std::uint64_t>> found(static_cast<std::size_t>(R));
-    for (const FakeCell& c : KvPolicy::fake_row_cells(0, R)) {
+    for (const FakeCell& c : KvPolicy::fake_row_cells(0, R, draft_length_ > 0)) {
         if (c.position < 0) {
             continue;  // a zero cell past R in its row group
         }
@@ -1007,7 +1007,7 @@ void FakeBackend::restore(
         digests[static_cast<std::size_t>(q)] = *d;
     }
     // The point's cells, or (in place) the Session's own digests, agree with the rows.
-    const std::vector<FakeCell> cells = KvPolicy::fake_point_cells(R);
+    const std::vector<FakeCell> cells = KvPolicy::fake_point_cells(R, draft_length_ > 0);
     for (std::size_t i = 0; i < cells.size(); ++i) {
         const FakeCell& c = cells[i];
         if (point.empty()) {

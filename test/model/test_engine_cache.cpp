@@ -16,8 +16,9 @@
 // engine 2 runs B, queued before ready, restored from SSD: the same ids, bitwise rows, point and score logits after
 // run(), and ssd_cache_bytes the restored files' sizes. Run: see the entries' registrations (CMakeLists.txt).
 
+#include <cstdlib>  // getenv, mkdtemp
 #include <doctest/doctest.h>
-#include <stdlib.h>  // mkdtemp
+#include <sched.h>
 
 #include <algorithm>
 #include <array>
@@ -27,11 +28,14 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -40,6 +44,7 @@
 #include "support/engine_run.hpp"
 #include "support/forward_backend.hpp"
 #include "support/passage.hpp"
+#include "test_paths.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 
@@ -131,10 +136,14 @@ std::string rows_difference(std::uint32_t format, std::int64_t R, const Bytes& a
                         : base + (4 * kv * g) + (static_cast<std::size_t>(group) * pooled);
     };
     const std::array<const char*, 4> parts{"K0", "K1", "V0", "V1"};
-    for (int l = 0; l < kvl::kQsaLayers; ++l) {
+    const int layers = kvl::qsa_layers(format);
+    for (int l = 0; l < layers; ++l) {
+        // Drafter layer (l == 10) covers [0, max(0, R - 1)); row R - 1 is pending until token R arrives.
+        const std::int64_t lim = (l == kvl::kQsaLayers) ? std::max<std::int64_t>(0, R - 1) : R;
+        const std::int64_t l_need = (lim + kvl::kGroup - 1) / kvl::kGroup;
         for (int part = 0; part < 4; ++part) {
-            for (std::int64_t g = 0; g < need; ++g) {
-                const std::int64_t rows = std::min<std::int64_t>(kvl::kGroup, R - (g * kvl::kGroup));
+            for (std::int64_t g = 0; g < l_need; ++g) {
+                const std::int64_t rows = std::min<std::int64_t>(kvl::kGroup, lim - (g * kvl::kGroup));
                 const std::size_t oa = at(ga, l, part, g), ob = at(gb, l, part, g);
                 for (std::int64_t t = 0; t < kvl::kGroupTiles; ++t) {
                     for (std::int64_t j = 0; j < rows; ++j) {
@@ -149,7 +158,7 @@ std::string rows_difference(std::uint32_t format, std::int64_t R, const Bytes& a
                 }
             }
         }
-        for (std::int64_t k = 0; (4 * k) + 4 <= R; ++k) {
+        for (std::int64_t k = 0; (4 * k) + 4 <= lim; ++k) {
             if (std::memcmp(&a[at(ga, l, 4, k)], &b[at(gb, l, 4, k)], pooled) != 0) {
                 return "QSA layer " + std::to_string(l) + ", pooled key " + std::to_string(k);
             }
@@ -291,7 +300,7 @@ private:
     Clock::time_point deadline_;
 };
 
-std::vector<std::string> exact_sets() {
+std::vector<std::string> exact_sets(bool with_spec = false) {
     std::vector<std::string> sets = q::kReproSets;
     sets.insert(
         sets.end(),
@@ -299,17 +308,45 @@ std::vector<std::string> exact_sets() {
          "sessions=2",
          "prompt_cache.device.sessions=1",
          "prompt_cache.host.mib=1024"});
+    if (with_spec) {
+        const fs::path mtp =
+            ttiom::test::require_path("TTIOM_QWEN4_UNSLOTH_DIR") / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf";
+        sets.push_back("drafter=" + json(mtp.string()).dump());
+        sets.emplace_back("spec=3");
+    }
     return sets;
 }
 
-}  // namespace
+fs::path ssd_tmp_root() {
+    if (const char* env = std::getenv("TTIOM_TMP_DIR"); env != nullptr && *env != '\0') {
+        return fs::path(env);
+    }
+    return fs::temp_directory_path();
+}
 
-TEST_CASE("cache_exact") {
+struct ScopedAffinity {
+    cpu_set_t saved{};
+    bool valid = false;
+    ScopedAffinity() {
+        CPU_ZERO(&saved);
+        valid = sched_getaffinity(0, sizeof(saved), &saved) == 0;
+    }
+    ScopedAffinity(const ScopedAffinity&) = delete;
+    ScopedAffinity& operator=(const ScopedAffinity&) = delete;
+    ~ScopedAffinity() {
+        if (valid) {
+            (void)sched_setaffinity(0, sizeof(saved), &saved);
+        }
+    }
+};
+
+void run_cache_exact(bool with_spec) {
+    const ScopedAffinity restore_affinity;
     const auto t_all = Clock::now();
     std::cout << std::unitbuf;
-    const ttiom::engine::Config config = q::qwen4_engine_config(exact_sets());
+    const ttiom::engine::Config config = q::qwen4_engine_config(exact_sets(with_spec));
     q::pin_step_thread(config);
-    const Waits waits(kExactDeadline);
+    const Waits waits(with_spec ? std::chrono::seconds(480) : kExactDeadline);
 
     q::Ids A, C, fixed;
     std::int64_t n = 0;
@@ -371,6 +408,7 @@ TEST_CASE("cache_exact") {
     REQUIRE(e1.code == 0);
     const Log& r1 = w1.log;
     const std::uint32_t format = r1.format;
+    CHECK(format == (with_spec ? kvl::kBfp8Drafter : kvl::kBfp8));
     const std::int64_t R = n + kTokens - 1;  // A's end-of-generation point
     std::cout << "E1: open " << e1.open_s << " s, run " << e1.run_s << " s; A's calls end at "
               << json(r1.ends(0)).dump() << "; R " << R << "\n";
@@ -419,6 +457,7 @@ TEST_CASE("cache_exact") {
               << verdict(b_dev.state.point == b_host.state.point) << ", logits " << verdict(b_same) << "\n";
 
     // E2: A, then C, restored at M from host on a set parked above M: not in place.
+    // With spec on, pass history_end = |C| so Recorder captures the post-prompt state (after boundary refill).
     Watched w2;
     After c2;
     const q::EngineRun e2 = q::run_engine(
@@ -430,7 +469,11 @@ TEST_CASE("cache_exact") {
             }
             w2.log.phase = 1;
             const auto t = Clock::now();
-            d.send(gen("c", C, {{"marks", json::array({kMark})}}));
+            json c_cache{{"marks", json::array({kMark})}};
+            if (with_spec) {
+                c_cache["history_end"] = std::ssize(C);
+            }
+            d.send(gen("c", C, c_cache));
             waits.final(d, "c");
             std::cout << "E2: C " << std::ssize(C) << " ids, " << seconds_since(t) << " s\n";
         },
@@ -477,7 +520,11 @@ TEST_CASE("cache_exact") {
         [&](q::Driver& d) {
             make_ids(d.codec);
             const auto t = Clock::now();
-            d.send(gen("c", C, {{"marks", json::array({kMark})}}));
+            json c_cache{{"marks", json::array({kMark})}};
+            if (with_spec) {
+                c_cache["history_end"] = std::ssize(C);
+            }
+            d.send(gen("c", C, c_cache));
             waits.final(d, "c");
             std::cout << "E3: C " << seconds_since(t) << " s\n";
         },
@@ -493,20 +540,34 @@ TEST_CASE("cache_exact") {
               << json(w3.log.ends(0)).dump() << "\n";
     CHECK(w3.log.ends(0) == std::vector<std::int64_t>{kMark, std::ssize(C)});
     CHECK_FALSE(progress_cache(e3.out, "c").contains("tier"));  // a miss
+    if (with_spec) {
+        // Boundary refill: right after C's prompt (at |C|), Drafter rows [0, |C| - 1), tails and pending row match
+        // E3 bitwise.
+        const State* c2_prompt = w2.log.saved_at(std::ssize(C));
+        const State* c3_prompt = w3.log.saved_at(std::ssize(C));
+        REQUIRE(c2_prompt != nullptr);
+        REQUIRE(c3_prompt != nullptr);
+        const std::string p_diff = rows_difference(format, std::ssize(C), c2_prompt->rows, c3_prompt->rows);
+        CHECK_MESSAGE(p_diff.empty(), "post-prompt boundary-refill rows diff: " << p_diff);
+        CHECK(c2_prompt->point == c3_prompt->point);
+        std::cout << "E2 vs E3 post-prompt boundary refill: rows " << verdict(p_diff.empty()) << ", point "
+                  << verdict(c2_prompt->point == c3_prompt->point) << "\n";
+    }
     const q::Ids ids2 = q::token_ids(e2.out, "c"), ids3 = q::token_ids(e3.out, "c");
     CHECK(ids2.size() == static_cast<std::size_t>(kTokens));
     CHECK(ids2 == ids3);
     CHECK(c2.position == c3.position);
     const bool c_same = same_logits(c2.logits, c3.logits);
     CHECK(c_same);
-    std::cout << "cache_exact: C ids " << verdict(ids2 == ids3) << ", logits " << verdict(c_same) << "; total "
-              << seconds_since(t_all) << " s\n";
+    std::cout << (with_spec ? "cache_exact_spec" : "cache_exact") << ": C ids " << verdict(ids2 == ids3) << ", logits "
+              << verdict(c_same) << "; total " << seconds_since(t_all) << " s\n";
 }
 
-TEST_CASE("cache_ssd") {
+void run_cache_ssd(bool with_spec) {
+    const ScopedAffinity restore_affinity;
     const auto t_all = Clock::now();
     std::cout << std::unitbuf;
-    std::string tmpl = (fs::temp_directory_path() / "ttiom-qwen4-cache-ssd-XXXXXX").string();
+    std::string tmpl = (ssd_tmp_root() / "ttiom-qwen4-cache-ssd-XXXXXX").string();
     REQUIRE(mkdtemp(tmpl.data()) != nullptr);
     const fs::path root = tmpl, dir = root / "pc";
     // Removes the temp dir however the case ends (a failed REQUIRE or an exception included).
@@ -524,9 +585,15 @@ TEST_CASE("cache_ssd") {
          "sessions=1",
          "prompt_cache.host.mib=1024",
          "prompt_cache.ssd.dirs=" + json::array({{{"path", dir.string()}, {"max_gib", 1}}}).dump()});
+    if (with_spec) {
+        const fs::path mtp =
+            ttiom::test::require_path("TTIOM_QWEN4_UNSLOTH_DIR") / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf";
+        sets.push_back("drafter=" + json(mtp.string()).dump());
+        sets.emplace_back("spec=3");
+    }
     const ttiom::engine::Config config = q::qwen4_engine_config(sets);
     q::pin_step_thread(config);
-    const Waits waits(kSsdDeadline);
+    const Waits waits(with_spec ? std::chrono::seconds(300) : kSsdDeadline);
 
     q::Ids A, B, fixed;
     std::uint32_t format = 0;
@@ -537,6 +604,7 @@ TEST_CASE("cache_ssd") {
         };
     };
     // Engine 1: A (the passage, 32 ids), then B = A + its ids + 16 fixed ids, in place.
+    Watched w1;
     After b1, b2;
     const q::EngineRun e1 = q::run_engine(
         config,
@@ -554,13 +622,17 @@ TEST_CASE("cache_ssd") {
             const q::Ids a_ids = q::token_ids(d.out(), "a");
             B.insert(B.end(), a_ids.begin(), a_ids.end());
             B.insert(B.end(), fixed.begin(), fixed.end());
+            w1.log.phase = 1;
             const auto t_b = Clock::now();
             d.send(gen("b", B));
             waits.final(d, "b");
             std::cout << "engine 1: B " << seconds_since(t_b) << " s\n";
         },
-        probe(b1));
+        probe(b1),
+        w1.wrap());
     REQUIRE(e1.code == 0);
+    const std::uint32_t want_fmt = with_spec ? kvl::kBfp8Drafter : kvl::kBfp8;
+    CHECK(format == want_fmt);
     const std::int64_t R = std::ssize(A) + kTokens - 1;  // A's end-of-generation point
     const json p1 = progress_cache(e1.out, "b");
     std::cout << "engine 1: open " << e1.open_s << " s; b " << p1.dump() << "\n";
@@ -568,9 +640,9 @@ TEST_CASE("cache_ssd") {
     CHECK(p1.value("tier", "") == "device");
     CHECK(p1.at("cached_tokens") == R);
 
-    // The files engine 2 restores, before it writes its own: A's Blocks (at <= R) and the point at R. Their payloads
-    // are Qwen's Cache Block (5,744,640 B at bfp8_b) and point (66,173,952 B) plus the point's rows from its Block
-    // start.
+    // The files engine 2 restores, before it writes its own: A's Blocks (at <= R) and the point at R.
+    const std::uint64_t want_block = kvl::rows_bytes(want_fmt, 0, 512);
+    const std::uint64_t want_point = kvl::point_bytes(want_fmt) + kvl::rows_bytes(want_fmt, R / 512 * 512, R);
     std::uint64_t want_bytes = 0, blocks = 0, points = 0;
     for (const auto& e : fs::recursive_directory_iterator(dir)) {
         const std::string ext = e.path().extension().string(), name = e.path().stem().string();
@@ -581,11 +653,11 @@ TEST_CASE("cache_ssd") {
         const std::int64_t at = std::stoll(name.substr(a + 1, b - a - 1));
         const std::uint64_t payload = std::stoull(name.substr(b + 1));
         if (ext == ".blk" && at <= R) {
-            CHECK(payload == 5'744'640);
+            CHECK(payload == want_block);
             want_bytes += fs::file_size(e.path());
             ++blocks;
         } else if (ext == ".pt" && at == R) {
-            CHECK(payload == kvl::kPointBytes + kvl::rows_bytes(kvl::kBfp8, R / 512 * 512, R));
+            CHECK(payload == want_point);
             want_bytes += fs::file_size(e.path());
             ++points;
         }
@@ -594,6 +666,7 @@ TEST_CASE("cache_ssd") {
     CHECK(points == 1);
 
     // Engine 2 on the same dir: B queued before ready, so the whole read is at its admission.
+    Watched w2;
     const q::EngineRun e2 = q::run_engine(
         config,
         "engine 2",
@@ -603,13 +676,21 @@ TEST_CASE("cache_ssd") {
             waits.final(d, "b");
             std::cout << "engine 2: B " << seconds_since(t_b) << " s\n";
         },
-        probe(b2));
+        probe(b2),
+        w2.wrap());
     REQUIRE(e2.code == 0);
     const json p2 = progress_cache(e2.out, "b");
     std::cout << "engine 2: open " << e2.open_s << " s; b " << p2.dump() << "\n";
     REQUIRE(p2.contains("cached_tokens"));
     CHECK(p2.value("tier", "") == "ssd");
     CHECK(p2.at("cached_tokens") == R);
+    // Right after SSD restore, the restored state matches engine 1's saved state at R bitwise.
+    const State* a_saved = w1.log.saved_at(R);
+    REQUIRE(a_saved != nullptr);
+    REQUIRE(w2.log.restores.size() == 1);
+    CHECK(w2.log.restores[0].with_point);
+    CHECK(rows_difference(format, R, a_saved->rows, w2.log.restores[0].state.rows) == "");
+    CHECK(a_saved->point == w2.log.restores[0].state.point);
     const q::Ids ids1 = q::token_ids(e1.out, "b"), ids2 = q::token_ids(e2.out, "b");
     CHECK(ids1.size() == static_cast<std::size_t>(kTokens));
     CHECK(ids1 == ids2);
@@ -629,7 +710,225 @@ TEST_CASE("cache_ssd") {
               << points << " point)\n";
     CHECK(ssd_bytes > 0);
     CHECK(ssd_bytes == want_bytes);
-    std::cout << "cache_ssd: ids " << verdict(ids1 == ids2) << ", rows " << verdict(rows_same) << ", point "
-              << verdict(b1.state.point == b2.state.point) << ", logits " << verdict(same) << "; total "
-              << seconds_since(t_all) << " s\n";
+    std::cout << (with_spec ? "cache_ssd_spec" : "cache_ssd") << ": ids " << verdict(ids1 == ids2) << ", rows "
+              << verdict(rows_same) << ", point " << verdict(b1.state.point == b2.state.point) << ", logits "
+              << verdict(same) << "; total " << seconds_since(t_all) << " s\n";
+}
+
+}  // namespace
+
+TEST_CASE("cache_exact") { run_cache_exact(false); }
+TEST_CASE("cache_exact_spec") { run_cache_exact(true); }
+TEST_CASE("cache_ssd") { run_cache_ssd(false); }
+TEST_CASE("cache_ssd_spec") { run_cache_ssd(true); }
+
+namespace {
+
+// ForwardBackend wrapper that zeroes the Drafter's QSA layer (layer 10, the final 1/11 of each layer-major payload)
+// during write_rows, for the evidence-only measurement in cache_spec_accept.
+class ZeroDrafterRestore final : public eng::ForwardBackend {
+public:
+    using ForwardBackend::ForwardBackend;
+    void write_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<const std::byte> in) override {
+        Bytes mod(in.begin(), in.end());
+        const std::size_t per_layer = mod.size() / static_cast<std::size_t>(kvl::kDrafterQsaLayers);
+        std::fill(mod.begin() + static_cast<std::ptrdiff_t>(kvl::kQsaLayers * per_layer), mod.end(), std::byte{0});
+        ForwardBackend::write_rows(s, first, end, mod);
+    }
+};
+
+json gen_n(const std::string& id, const q::Ids& tokens, std::int64_t max_tokens, const json& cache = nullptr) {
+    json r{
+        {"type", "generate"},
+        {"id", id},
+        {"tokens", tokens},
+        {"max_tokens", max_tokens},
+        {"ignore_eos", true},
+        {"temperature", 0}};
+    if (!cache.is_null()) {
+        r["cache"] = cache;
+    }
+    return r;
+}
+
+double mean_accepted(const q::Lines& out, std::string_view id) {
+    const json fin = q::final_of(out, id);
+    REQUIRE(fin.is_object());
+    return fin.at("stats").at("spec").at("mean_accepted_length").get<double>();
+}
+
+}  // namespace
+
+TEST_CASE("cache_spec_accept") {
+    const ScopedAffinity restore_affinity;
+    const auto t_all = Clock::now();
+    std::cout << std::unitbuf;
+    constexpr std::int64_t kPromptLen = 8'192;
+    constexpr std::int64_t kAcceptMark = 4'097;
+    constexpr std::int64_t kGen = 256;
+    constexpr std::int64_t kExtra = 64;
+
+    std::string tmpl = (ssd_tmp_root() / "ttiom-qwen4-cache-spec-accept-XXXXXX").string();
+    REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+    const fs::path root = tmpl, dir = root / "pc";
+    struct RemoveDir {
+        fs::path path;
+        ~RemoveDir() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } const remove_root{root};
+
+    const fs::path mtp = ttiom::test::require_path("TTIOM_QWEN4_UNSLOTH_DIR") / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf";
+    const std::string drafter_set = "drafter=" + json(mtp.string()).dump();
+    const std::vector<std::string> base_sets{
+        "reproducible=true",
+        "prompt_cache.reproducible=true",
+        "context_length=16384",
+        "memory.cap_mib=32768",
+        "moe.host_fill=false",
+        drafter_set,
+        "spec=3",
+        "sessions=2",
+        "prompt_cache.device.sessions=1"};
+    std::vector<std::string> cached_sets = base_sets;
+    cached_sets.emplace_back("prompt_cache.host.mib=4096");
+    cached_sets.push_back("prompt_cache.ssd.dirs=" + json::array({{{"path", dir.string()}, {"max_gib", 32}}}).dump());
+    std::vector<std::string> cut_sets = base_sets;
+    cut_sets.emplace_back("prompt_cache.host.mib=1024");
+    std::vector<std::string> ref_sets = base_sets;
+    ref_sets.emplace_back("prompt_cache.host.mib=0");
+
+    const ttiom::engine::Config cached_cfg = q::qwen4_engine_config(cached_sets);
+    const ttiom::engine::Config cut_cfg = q::qwen4_engine_config(cut_sets);
+    const ttiom::engine::Config ref_cfg = q::qwen4_engine_config(ref_sets);
+    q::pin_step_thread(cached_cfg);
+    const Waits waits(std::chrono::seconds(1200));
+
+    // Build non-repetitive 8,192-id prompt A and two 64-id continuations from docs/architecture.md.
+    std::ifstream doc_in(fs::path(TTIOM_SOURCE_DIR) / "docs" / "architecture.md");
+    REQUIRE(doc_in.is_open());
+    std::ostringstream doc_ss;
+    doc_ss << doc_in.rdbuf();
+    const std::string doc_text = doc_ss.str();
+
+    q::Ids A, B, C, fixed64, other64;
+    q::Ids ids_dev, ids_host, ids_ssd, ids_c, ids_c_cut;
+    double al_dev = 0, al_host = 0, al_ssd = 0, al_c = 0, al_c_cut = 0, al_b_uncut = 0, al_c_uncut = 0, al_zero = 0;
+
+    // Engine 1: A (8,192 ids, M = 4,097, +256 gen), then B_dev (i, device Tier) and B_host (ii, host Tier).
+    const q::EngineRun e1 = q::run_engine(cached_cfg, "accept E1 (device+host)", [&](q::Driver& d) {
+        const q::Ids all = d.codec.encode_plain(doc_text);
+        REQUIRE(std::ssize(all) >= kPromptLen + (2 * kExtra));
+        A.assign(all.begin(), all.begin() + kPromptLen);
+        fixed64.assign(all.begin() + kPromptLen, all.begin() + kPromptLen + kExtra);
+        other64.assign(all.begin() + kPromptLen + kExtra, all.begin() + kPromptLen + (2 * kExtra));
+        C.assign(A.begin(), A.begin() + kAcceptMark);
+        C.insert(C.end(), other64.begin(), other64.end());
+
+        const json a_cache{{"entry", "a"}, {"history_end", kPromptLen}, {"marks", json::array({kAcceptMark})}};
+        d.send(gen_n("a", A, kGen, a_cache));
+        if (!waits.final(d, "a")) {
+            return;
+        }
+        const q::Ids a_ids = q::token_ids(d.out(), "a");
+        B = A;
+        B.insert(B.end(), a_ids.begin(), a_ids.end());
+        B.insert(B.end(), fixed64.begin(), fixed64.end());
+
+        d.send(gen_n("b_dev", B, kGen));
+        d.send(gen_n("b_host", B, kGen));
+        if (waits.final(d, "b_dev")) {
+            waits.final(d, "b_host");
+        }
+    });
+    REQUIRE(e1.code == 0);
+    CHECK(progress_cache(e1.out, "b_dev").value("tier", "") == "device");
+    CHECK(progress_cache(e1.out, "b_host").value("tier", "") == "host");
+    ids_dev = q::token_ids(e1.out, "b_dev");
+    ids_host = q::token_ids(e1.out, "b_host");
+    al_dev = mean_accepted(e1.out, "b_dev");
+    al_host = mean_accepted(e1.out, "b_host");
+
+    // Engine 2: restart over SSD dir: B_ssd (iii, SSD Tier) and C (iv, restored at M = 4,097).
+    const q::EngineRun e2 = q::run_engine(cached_cfg, "accept E2 (ssd+M)", [&](q::Driver& d) {
+        d.send(gen_n("b_ssd", B, kGen));
+        if (!waits.final(d, "b_ssd")) {
+            return;
+        }
+        d.send(gen_n("c_m", C, kGen));
+        waits.final(d, "c_m");
+    });
+    REQUIRE(e2.code == 0);
+    CHECK(progress_cache(e2.out, "b_ssd").value("tier", "") == "ssd");
+    CHECK(progress_cache(e2.out, "c_m").at("cached_tokens") == kAcceptMark);
+    ids_ssd = q::token_ids(e2.out, "b_ssd");
+    ids_c = q::token_ids(e2.out, "c_m");
+    al_ssd = mean_accepted(e2.out, "b_ssd");
+    al_c = mean_accepted(e2.out, "c_m");
+
+    // Engine 3: fresh engine (miss) cut at marks=[M] for C — exact reference for (iv) C@M.
+    const q::EngineRun e3 = q::run_engine(cut_cfg, "accept E3 (C cut@M)", [&](q::Driver& d) {
+        d.send(gen_n("c_cut", C, kGen, {{"marks", json::array({kAcceptMark})}}));
+        waits.final(d, "c_cut");
+    });
+    REQUIRE(e3.code == 0);
+    CHECK_FALSE(progress_cache(e3.out, "c_cut").contains("tier"));
+    ids_c_cut = q::token_ids(e3.out, "c_cut");
+    al_c_cut = mean_accepted(e3.out, "c_cut");
+
+    // Engine 4 (evidence only, no bound): uncut prompt_cache.host.mib=0 reference for B and C.
+    const q::EngineRun e4 = q::run_engine(ref_cfg, "accept E4 (uncut ref, evidence)", [&](q::Driver& d) {
+        d.send(gen_n("b_uncut", B, kGen));
+        if (!waits.final(d, "b_uncut")) {
+            return;
+        }
+        d.send(gen_n("c_uncut", C, kGen));
+        waits.final(d, "c_uncut");
+    });
+    REQUIRE(e4.code == 0);
+    al_b_uncut = mean_accepted(e4.out, "b_uncut");
+    al_c_uncut = mean_accepted(e4.out, "c_uncut");
+
+    // Engine 5 (evidence only, no bound): B restored from SSD with restored Drafter rows zeroed.
+    const q::EngineRun e5 = q::run_engine(
+        cached_cfg,
+        "accept E5 (zero-drafter evidence)",
+        [&](q::Driver& d) {
+            d.send(gen_n("b_zero", B, kGen));
+            waits.final(d, "b_zero");
+        },
+        {},
+        [](ttiom::engine::Backend& inner) {
+            return std::unique_ptr<ttiom::engine::Backend>(std::make_unique<ZeroDrafterRestore>(inner));
+        });
+    REQUIRE(e5.code == 0);
+    CHECK(progress_cache(e5.out, "b_zero").value("tier", "") == "ssd");
+    al_zero = mean_accepted(e5.out, "b_zero");
+
+    std::cout << "cache_spec_accept (total " << seconds_since(t_all) << " s):\n"
+              << "  (i) device:        mean_accepted_length = " << al_dev << "\n"
+              << "  (ii) host:         mean_accepted_length = " << al_host << " (ratio " << (al_host / al_dev) << ")\n"
+              << "  (iii) ssd:         mean_accepted_length = " << al_ssd << " (ratio " << (al_ssd / al_dev) << ")\n"
+              << "  (iv) C@M:          mean_accepted_length = " << al_c << " (ratio vs cut@M " << (al_c / al_c_cut)
+              << ")\n"
+              << "  ref C cut@M:       mean_accepted_length = " << al_c_cut << "\n"
+              << "  evidence uncut B:  mean_accepted_length = " << al_b_uncut << "\n"
+              << "  evidence uncut C:  mean_accepted_length = " << al_c_uncut << "\n"
+              << "  evidence zero-drafter (ssd): mean_accepted_length = " << al_zero << " (ratio vs device "
+              << (al_zero / al_dev) << ")\n";
+
+    // Exactness: (ii) host and (iii) ssd match (i) device bitwise; (iv) C@M matches cut@M bitwise.
+    CHECK(ids_dev.size() == static_cast<std::size_t>(kGen));
+    CHECK(ids_host == ids_dev);
+    CHECK(ids_ssd == ids_dev);
+    CHECK(al_host == al_dev);
+    CHECK(al_ssd == al_dev);
+    CHECK(al_host >= 0.95 * al_dev);
+    CHECK(al_ssd >= 0.95 * al_dev);
+
+    CHECK(ids_c.size() == static_cast<std::size_t>(kGen));
+    CHECK(ids_c == ids_c_cut);
+    CHECK(al_c == al_c_cut);
+    CHECK(al_c >= 0.95 * al_c_cut);
 }

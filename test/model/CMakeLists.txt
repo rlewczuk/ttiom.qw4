@@ -842,6 +842,18 @@ ttiom_add_test(NAME qwen4_engine_cache_exact COMMAND test_qwen4_engine_cache --t
 #   scripts/device-run --device --ram --wait 1800 --timeout 900 -- ctest --preset model -R '^qwen4_engine_cache_ssd$'
 ttiom_add_test(NAME qwen4_engine_cache_ssd COMMAND test_qwen4_engine_cache --test-case=cache_ssd
                LABEL model TIMEOUT 180 LOCKS device ram NEEDS TTIOM_MODEL)
+# CACHE-DRAFTER: cache_exact and cache_ssd with --spec 3 and --drafter (format 4: 6,319,104-B Block, 66,208,256-B
+# point, Drafter rows/tails/pending row bitwise exact, boundary refill at M=777).
+# Measured on beha (2026-12-16): cache_exact_spec 137.6 s, cache_ssd_spec 84.9 s (~150 MiB SSD dir under $TTIOM_TMP_DIR).
+ttiom_add_test(NAME qwen4_engine_cache_exact_spec COMMAND test_qwen4_engine_cache --test-case=cache_exact_spec
+               LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
+ttiom_add_test(NAME qwen4_engine_cache_ssd_spec COMMAND test_qwen4_engine_cache --test-case=cache_ssd_spec
+               LABEL model TIMEOUT 360 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
+# CACHE-DRAFTER: Accepted Length after restore (8,192-id A with M=4,097 + 256 gen; B across device/host/SSD and C@M vs
+# cut@M, plus uncut and Drafter-zeroed evidence). Measured on beha (2026-12-16): 311.7 s (~300 MiB temp SSD dir under
+# $TTIOM_TMP_DIR, removed on exit).
+ttiom_add_test(NAME qwen4_engine_cache_spec_accept COMMAND test_qwen4_engine_cache --test-case=cache_spec_accept
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
 
 # Portable GGUF Qwen4 dense weight mapping & on-the-fly host transforms (< 1 s).
 add_executable(test_qwen4_gguf_dense_host

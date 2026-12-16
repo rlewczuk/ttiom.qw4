@@ -718,4 +718,62 @@ TEST_SUITE("cache_ssd") {
         CHECK(opened_first.load());
         fs::permissions(tmp_dir, fs::perms::owner_all);
     }
+
+    TEST_CASE("cache_ssd: spec 0 and spec 3 live in separate namespaces; old files unread and evicted first") {
+        const auto dir_set = [](const fs::path& d, double max_gib) {
+            return "prompt_cache.ssd.dirs=" + json::array({{{"path", d.string()}, {"max_gib", max_gib}}}).dump();
+        };
+        for (const auto& [first_spec, second_spec] : std::vector<std::pair<int, int>>{{0, 3}, {3, 0}}) {
+            CAPTURE(first_spec);
+            CAPTURE(second_spec);
+            TempDir tmp;
+            const fs::path dir = tmp.path / "pc";
+
+            // Engine 1 writes A under first_spec.
+            Ids f;
+            {
+                Live e(sets_for(dir, {"spec=" + std::to_string(first_spec)}));
+                e.run(gen("a", A, 8));
+                f = cat(cat(A, e.ids("a")), more);
+                CHECK(e.close() == 0);
+            }
+            const std::vector<ObjectFile> old_objs = objects(dir);
+            REQUIRE_FALSE(old_objs.empty());
+            const fs::path old_ns_dir = old_objs.front().path.parent_path().parent_path();
+            std::uint64_t old_bytes = 0;
+            for (const auto& e : fs::recursive_directory_iterator(old_ns_dir)) {
+                if (e.is_regular_file()) {
+                    old_bytes += e.file_size();
+                }
+            }
+            REQUIRE(old_bytes > 0);
+
+            // Engine 2 opens the same dir under second_spec with a tight cap (~1.25x one entry) so old-namespace
+            // files must be evicted first when Engine 2 flushes its own entry.
+            const double tight_gib = static_cast<double>(old_bytes * 5 / 4) / static_cast<double>(1ull << 30);
+            Live e2(
+                {"fake.eos_after=-1",
+                 "fake.step_ms=0",
+                 big_disk,
+                 dir_set(dir, tight_gib),
+                 "spec=" + std::to_string(second_spec)});
+            const json fin = e2.run(gen("f", f, 8));
+            CHECK(fin.at("cached_tokens").get<std::int64_t>() == 0);
+            CHECK(fin.at("stats").at("ssd_cache_bytes").get<std::uint64_t>() == 0);
+            CHECK(e2.close() == 0);
+            CHECK(warnings(e2.h->err().lines(), "prompt_cache_read_failed").empty());
+
+            // Old-namespace files were deleted first; the new namespace has its own flushed objects.
+            std::size_t old_remaining = 0, new_objects = 0;
+            for (const ObjectFile& o : objects(dir)) {
+                if (o.path.parent_path().parent_path() == old_ns_dir) {
+                    ++old_remaining;
+                } else {
+                    ++new_objects;
+                }
+            }
+            CHECK(new_objects > 0);
+            CHECK(old_remaining < old_objs.size());
+        }
+    }
 }

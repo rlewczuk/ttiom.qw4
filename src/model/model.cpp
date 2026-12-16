@@ -150,11 +150,13 @@ void check_engram_policy(const engram::HashPolicy* policy) {
     }
 }
 
-engine::KvPolicy kv_policy(const engine::Config& config) { return engine::KvPolicy::device(kv_format(config).format); }
+engine::KvPolicy kv_policy(const engine::Config& config, bool drafter) {
+    return engine::KvPolicy::device(kv_format(config, drafter).format);
+}
 
 engine::KvReachRule reach_rule(std::int32_t sets) { return engine::KvReachRule(sets); }
 
-engine::KvPolicy fake_kv_policy() { return engine::KvPolicy::fake(); }
+engine::KvPolicy fake_kv_policy(bool drafter) { return engine::KvPolicy::fake(drafter); }
 
 std::unique_ptr<engine::TokenizerCodec> codec_of(const gguf::Reader& header) {
     constexpr std::string_view key = "tokenizer.ggml.pre";

@@ -32,9 +32,13 @@ struct Sizes {
 const std::vector<Sizes> kSizes{
     {.format = 2, .G = 359'040, .block = 5'744'640, .kv_group = 8'704, .pooled_row = 136},
     {.format = 3, .G = 675'840, .block = 10'813'440, .kv_group = 16'384, .pooled_row = 256}};
+const std::vector<Sizes> kDrafterSizes{
+    {.format = 4, .G = 394'944, .block = 6'319'104, .kv_group = 8'704, .pooled_row = 136},
+    {.format = 5, .G = 743'424, .block = 11'894'784, .kv_group = 16'384, .pooled_row = 256}};
 
 // The rows payload of [first, end) by the Spec's layout text, each unit marked with its (layer, part, group or row):
-// per QSA layer K0, K1, V0, V1 (their groups), then its pooled rows [first/4, ⌈end/32⌉·8).
+// per QSA layer K0, K1, V0, V1 (their groups), then its pooled rows [first/4, ⌈end/32⌉·8). With Drafter (formats
+// 4/5), layer 40 follows layer 39 in the same layout.
 std::vector<std::byte> marked(const Sizes& z, std::int64_t first, std::int64_t end) {
     std::vector<std::byte> out;
     const auto unit = [&](std::size_t bytes, std::uint32_t code) {
@@ -43,7 +47,14 @@ std::vector<std::byte> marked(const Sizes& z, std::int64_t first, std::int64_t e
         }
     };
     const std::int64_t g0 = first / 32, g1 = (end + 31) / 32;
+    std::vector<std::uint32_t> layers;
     for (std::uint32_t layer = 3; layer < 40; layer += 4) {
+        layers.push_back(layer);
+    }
+    if (z.format == 4 || z.format == 5) {
+        layers.push_back(40);
+    }
+    for (const std::uint32_t layer : layers) {
         for (std::uint32_t part = 0; part < 4; ++part) {
             for (std::int64_t g = g0; g < g1; ++g) {
                 unit(z.kv_group, (layer << 24) | (part << 20) | static_cast<std::uint32_t>(g));
@@ -75,7 +86,32 @@ TEST_SUITE("qwen4-kv-policy") {
             CHECK_THROWS_AS((void)p.rows_bytes(64, 32), std::invalid_argument);
         }
         CHECK_THROWS_AS((void)ttiom::engine::KvPolicy::device(1), std::invalid_argument);
-        CHECK_THROWS_AS((void)ttiom::engine::KvPolicy::device(4), std::invalid_argument);
+        CHECK_THROWS_AS((void)ttiom::engine::KvPolicy::device(6), std::invalid_argument);
+    }
+
+    TEST_CASE("Qwen KvPolicy: formats 4 and 5 (with Drafter) sizes, point and slice_rows") {
+        for (const Sizes& z : kDrafterSizes) {
+            CAPTURE(z.format);
+            const auto p = ttiom::engine::KvPolicy::device(z.format);
+            CHECK(p.format() == z.format);
+            CHECK(p.row_align() == 32);
+            CHECK(p.rows_bytes(0, 32) == z.G);
+            CHECK(p.rows_bytes(32, 33) == z.G);
+            CHECK(p.rows_bytes(0, 512) == z.block);
+            CHECK(p.rows_bytes(512, 1000) == z.block);
+            CHECK(p.rows_bytes(0, 0) == 0);
+            for (const std::int64_t R : {0, 1, 31, 32, 4'095, 131'071, 1'048'575}) {
+                CAPTURE(R);
+                CHECK(p.point_bytes(R) == 66'208'256);
+            }
+            CHECK_THROWS_AS((void)p.point_bytes(-1), std::invalid_argument);
+            for (const auto& [begin, end, first] : std::vector<std::array<std::int64_t, 3>>{
+                     {0, 100, 0}, {0, 100, 32}, {0, 100, 96}, {64, 1000, 512}, {0, 0, 0}}) {
+                const std::vector<std::byte> all = marked(z, begin, end);
+                REQUIRE(all.size() == p.rows_bytes(begin, end));
+                CHECK(p.slice_rows(begin, end, first, all) == marked(z, first, end));
+            }
+        }
     }
 
     TEST_CASE("Qwen KvPolicy: the point is 66,173,952 B at every R; readable exactly at the position") {
@@ -164,6 +200,10 @@ TEST_SUITE("qwen4-kv-policy") {
             CHECK(p.format() == format);
             CHECK(p.rows_bytes(0, 32) == G);
             CHECK(p.point_bytes(77) == 66'173'952);
+            const ttiom::engine::KvPolicy pd = qwen4::kv_policy(device, true);
+            CHECK(pd.format() == format + 2);
+            CHECK(pd.rows_bytes(0, 32) == (format == 2 ? 394'944 : 743'424));
+            CHECK(pd.point_bytes(77) == 66'208'256);
             // The device and the fake agree on the cut rule's inputs, so the fake's cut tests hold for the device.
             const ttiom::engine::KvPolicy fake = qwen4::fake_kv_policy();
             CHECK(p.row_align() == fake.row_align());

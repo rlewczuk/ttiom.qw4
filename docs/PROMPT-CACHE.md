@@ -36,10 +36,12 @@ What the Tiers hold per KV form (`src/model/kv_layout.hpp`). An Entry of 100K to
 
 | KV form | Cache Block (512 positions) | Point | Entry of 100K tokens | Entries per GiB |
 |---|---|---|---|---|
-| `qwen4.kv_format` `bfp8_b` | 5,744,640 B | 66,173,952 B | 1,188,173,952 B | 0.90 |
-| `qwen4.kv_format` `bf16` | 10,813,440 B | 66,173,952 B | 2,178,173,952 B | 0.49 |
+| `qwen4.kv_format` `bfp8_b` (format 2, `--spec 0`) | 5,744,640 B | 66,173,952 B | 1,188,173,952 B | 0.90 |
+| `qwen4.kv_format` `bf16` (format 3, `--spec 0`) | 10,813,440 B | 66,173,952 B | 2,178,173,952 B | 0.49 |
+| `qwen4.kv_format` `bfp8_b` (format 4, `--spec` > 0) | 6,319,104 B | 66,208,256 B | 1,300,408,256 B | 0.83 |
+| `qwen4.kv_format` `bf16` (format 5, `--spec` > 0) | 11,894,784 B | 66,208,256 B | 2,389,408,256 B | 0.45 |
 
-Qwen's point is fixed (Recurrent State, conv states, the Engram history and the indexer's tail); its rows are whole 32-position groups.
+Qwen's Restore Point is fixed (Recurrent State, conv states, the Engram history, the Backbone's indexer tails, and with speculation on the Drafter's 3 index-key tail rows and pending layer-39 row); its rows are whole 32-position groups (10 Backbone QSA layers, plus the Drafter's layer when speculation is on).
 
 `GET /v1/ttiom/cache`'s `tiers.host.used_bytes` reports live 4 KiB-page-aligned allocations in the host pool, including uncommitted Restore Point buffers held by an in-flight Request during prefill before the Request ends and commits them. While a Request is in flight, `tiers.host.used_bytes` can therefore exceed the sum of committed host Blocks and points by its pending prefill points; once idle, it matches the page-rounded sum of committed host objects.
 

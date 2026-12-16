@@ -2,7 +2,7 @@
 
 // Qwen's Prompt Cache byte layout: the one owner of every Qwen KV byte size, used by the
 // policy (kv_policy.cpp) and the device copies (dense/kv_io.cpp). Host only. Keyed by the Prompt Cache format:
-// 2 (qwen4.kv_format bfp8_b), 3 (bf16).
+// 2 (bfp8_b), 3 (bf16), 4 (bfp8_b + Drafter), 5 (bf16 + Drafter).
 
 #pragma once
 
@@ -14,10 +14,12 @@
 
 namespace ttiom::models::qwen4::kv_layout {
 
-inline constexpr std::uint32_t kBfp8 = 2, kBf16 = 3;  // the formats
+inline constexpr std::uint32_t kBfp8 = 2, kBf16 = 3, kBfp8Drafter = 4, kBf16Drafter = 5;  // the formats
 
 inline constexpr int kLayers = 40;
 inline constexpr int kQsaLayers = 10, kGdnLayers = 30;
+// 10 Backbone QSA layers + Drafter layer 40.
+inline constexpr int kDrafterQsaLayers = kQsaLayers + 1;
 inline constexpr bool is_qsa(int layer) { return layer % 4 == 3; }  // 3, 7, …, 39; the rest are Gated DeltaNet
 
 // Rows: a group is 32 positions, one tile row. K and V [N, 2, S, 256] TILE: a group of one head is 8 tiles. Pooled
@@ -29,17 +31,26 @@ inline constexpr std::int64_t kPool = 4;         // positions per pooled key
 inline constexpr std::int64_t kPooledTiles = 4;  // 128 / 32: a pooled tile row's tiles
 inline constexpr std::int64_t kPooledPerGroup = kGroup / kPool;
 
+inline constexpr bool has_drafter(std::uint32_t format) { return format == kBfp8Drafter || format == kBf16Drafter; }
+inline constexpr bool is_bfp8(std::uint32_t format) { return format == kBfp8 || format == kBfp8Drafter; }
+
 inline void check_format(std::uint32_t format) {
-    if (format != kBfp8 && format != kBf16) {
+    if (format != kBfp8 && format != kBf16 && format != kBfp8Drafter && format != kBf16Drafter) {
         throw std::invalid_argument(
-            "qwen4 kv_layout: format " + std::to_string(format) + " is not 2 (bfp8_b) or 3 (bf16)");
+            "qwen4 kv_layout: format " + std::to_string(format) +
+            " is not 2 (bfp8_b), 3 (bf16), 4 (bfp8_b + Drafter) or 5 (bf16 + Drafter)");
     }
+}
+
+inline int qsa_layers(std::uint32_t format) {
+    check_format(format);
+    return has_drafter(format) ? kDrafterQsaLayers : kQsaLayers;
 }
 
 // A tile page: bfp8_b 64 B of exponents (16 per face) then 4 faces of 256 mantissa bytes; bf16 4 faces of 512 B.
 inline std::size_t tile_bytes(std::uint32_t format) {
     check_format(format);
-    return format == kBfp8 ? 1'088 : 2'048;
+    return is_bfp8(format) ? 1'088 : 2'048;
 }
 inline std::size_t kv_group_bytes(std::uint32_t format) {  // one head's group: 8,704 / 16,384 B
     return static_cast<std::size_t>(kGroupTiles) * tile_bytes(format);
@@ -48,7 +59,7 @@ inline std::size_t kv_group_bytes(std::uint32_t format) {  // one head's group: 
 // bf16 its 64 B.
 inline std::size_t slice_bytes(std::uint32_t format) {
     check_format(format);
-    return format == kBfp8 ? 34 : 64;
+    return is_bfp8(format) ? 34 : 64;
 }
 inline std::size_t pooled_row_bytes(std::uint32_t format) {
     return static_cast<std::size_t>(kPooledTiles) * slice_bytes(format);
@@ -58,8 +69,8 @@ inline std::size_t layer_group_bytes(std::uint32_t format) {
     return (std::size_t{2} * kKvHeads * kv_group_bytes(format)) +
            (static_cast<std::size_t>(kPooledPerGroup) * pooled_row_bytes(format));
 }
-inline std::size_t group_bytes(std::uint32_t format) {  // G: 359,040 / 675,840 B
-    return static_cast<std::size_t>(kQsaLayers) * layer_group_bytes(format);
+inline std::size_t group_bytes(std::uint32_t format) {  // G: 359,040 / 675,840 B (2/3); 394,944 / 743,424 B (4/5)
+    return static_cast<std::size_t>(qsa_layers(format)) * layer_group_bytes(format);
 }
 // The rows payload of [first, end), first a multiple of 32: G per group, end rounded up to a whole group.
 inline std::size_t rows_bytes(std::uint32_t format, std::int64_t first, std::int64_t end) {
@@ -74,7 +85,7 @@ inline std::array<Run, 4> slice_runs(std::uint32_t format, std::int64_t j) {
     const auto face = static_cast<std::size_t>(2 * (j / 16));  // the left face of the row's pair
     const auto i = static_cast<std::size_t>(j % 16);
     check_format(format);
-    if (format == kBfp8) {
+    if (is_bfp8(format)) {
         return {
             {{(16 * face) + i, 1},
              {(16 * (face + 1)) + i, 1},
@@ -86,7 +97,8 @@ inline std::array<Run, 4> slice_runs(std::uint32_t format, std::int64_t j) {
 
 // The point, per set, raw device bytes in this order: per GDN layer its Recurrent State block ([32, 128, 128] fp32
 // TILE: 512 pages of 4,096 B); per GDN layer its 3 conv rows ([3, 8192] fp32); the Engram conv history's 9 rows
-// ([9, 8192] fp32, slot order); per QSA layer its 3 index-key tail rows ([3, 128] fp32).
+// ([9, 8192] fp32, slot order); per QSA layer its 3 index-key tail rows ([3, 128] fp32; 10 layers for formats 2/3, 11
+// for 4/5); and for formats 4/5 the pending layer-39 row ([4, 2048] fp32 in stream order, 32,768 B).
 inline constexpr std::size_t kRecurrentPages = 512, kRecurrentPageBytes = 4'096;
 inline constexpr std::size_t kRecurrentBytes = kRecurrentPages * kRecurrentPageBytes;  // 2,097,152
 inline constexpr std::size_t kConvRows = 3, kConvRowBytes = 8'192 * 4;
@@ -95,8 +107,16 @@ inline constexpr std::size_t kEngramRows = 9, kEngramRowBytes = 8'192 * 4;
 inline constexpr std::size_t kEngramBytes = kEngramRows * kEngramRowBytes;  // 294,912
 inline constexpr std::size_t kTailRows = 3, kTailRowBytes = 128 * 4;
 inline constexpr std::size_t kTailBytes = kTailRows * kTailRowBytes;  // 1,536
+inline constexpr std::size_t kPendingRowBytes = 8'192 * 4;            // 32,768
 inline constexpr std::size_t kPointBytes =
     (kGdnLayers * (kRecurrentBytes + kConvBytes)) + kEngramBytes + (kQsaLayers * kTailBytes);
+inline constexpr std::size_t kPointBytesDrafter = kPointBytes + kTailBytes + kPendingRowBytes;
 static_assert(kPointBytes == 66'173'952);
+static_assert(kPointBytesDrafter == 66'208'256);
+
+inline std::size_t point_bytes(std::uint32_t format) {
+    check_format(format);
+    return has_drafter(format) ? kPointBytesDrafter : kPointBytes;
+}
 
 }  // namespace ttiom::models::qwen4::kv_layout

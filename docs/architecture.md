@@ -632,9 +632,9 @@ The `Backend` copies a Session's KV and recurrent/history state to and from plai
 
 | Object | Layout | Device size |
 |---|---|---|
-| `KvPolicy` (`Qwen4KvPolicy`) | `format` 2 (`qwen4.kv_format` `bfp8_b`) or 3 (`bf16`), `row_align` 32, restore ids 2 (Engram `HashPolicy::history()`) | — |
-| rows `[first, end)` | whole 32-position groups: per QSA layer K head 0, K head 1, V head 0, V head 1 (raw tile pages), then its pooled-key rows as 4 tile-row slices each | 5,744,640 B per 512 positions (`bf16` 10,813,440) |
-| point at R | per GDN layer its Recurrent State block; per GDN layer its 3 conv rows; the Engram history's 9 rows; per QSA layer its 3 index-key tail rows; raw fp32 | 66,173,952 B at every R |
+| `KvPolicy` (`Qwen4KvPolicy`) | `format` 2 (`bfp8_b`) / 3 (`bf16`) with speculation off, or 4 (`bfp8_b`) / 5 (`bf16`) with speculation on (`draft_length > 0`), `row_align` 32, restore ids 2 (Engram `HashPolicy::history()`) | — |
+| rows `[first, end)` | whole 32-position groups: per QSA layer (10 Backbone layers in formats 2/3; + Drafter layer 40 after layer 39 in formats 4/5) K head 0, K head 1, V head 0, V head 1 (raw tile pages), then its pooled-key rows as 4 tile-row slices each | 5,744,640 B (`bf16` 10,813,440 B) in 2/3; 6,319,104 B (`bf16` 11,894,784 B) in 4/5 per 512 positions |
+| point at R | per GDN layer its Recurrent State block; per GDN layer its 3 conv rows; the Engram history's 9 rows; per QSA layer its 3 index-key tail rows (10 layers in 2/3; + Drafter's 3 rows, 1,536 B, in 4/5); and in 4/5 the pending layer-39 row (`[4, 2048]` fp32, 32,768 B); raw fp32 | 66,173,952 B (2/3) or 66,208,256 B (4/5) at every R |
 
 **Reach (`QwenReach`, `src/model/kv_reach.cpp`, `src/model/model.hpp`).** Qwen4 has no window ring: its point state exists only at the Session's current position, so `QwenReach` keeps the position, `point_reach` is it, and an in-place restore is accepted only at `R = position` (nothing changes); any other R writes the rows `[0, R)` and a point (`src/model/dense/kv_io.cpp`). `FakeBackend` drives the same rule.
 

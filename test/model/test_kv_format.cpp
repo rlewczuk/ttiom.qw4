@@ -6,9 +6,10 @@
 #include <doctest/doctest.h>
 
 #include <initializer_list>
-#include <utility>
 #include <stdexcept>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "model/kv_format.hpp"
@@ -45,12 +46,18 @@ ttiom::dense::Config dense_of(const Config& c) {
 TEST_CASE("Qwen kv_format: bfp8_b is BFLOAT8_B and format 2; bf16 is BFLOAT16 and format 3; both overloads agree") {
     const qwen4::KvFormat bfp8{.dtype = ttnn::DataType::BFLOAT8_B, .format = 2};
     const qwen4::KvFormat bf16{.dtype = ttnn::DataType::BFLOAT16, .format = 3};
-    for (const auto& [set, want] : std::vector<std::pair<const char*, qwen4::KvFormat>>{
-             {"qwen4.kv_format=bfp8_b", bfp8}, {"qwen4.kv_format=bf16", bf16}}) {
+    const qwen4::KvFormat bfp8_d{.dtype = ttnn::DataType::BFLOAT8_B, .format = 4};
+    const qwen4::KvFormat bf16_d{.dtype = ttnn::DataType::BFLOAT16, .format = 5};
+    for (const auto& [set, want, want_d] : std::vector<std::tuple<const char*, qwen4::KvFormat, qwen4::KvFormat>>{
+             {"qwen4.kv_format=bfp8_b", bfp8, bfp8_d}, {"qwen4.kv_format=bf16", bf16, bf16_d}}) {
         CAPTURE(set);
         const Config c = qwen_config({set});
         CHECK(qwen4::kv_format(c) == want);
         CHECK(qwen4::kv_format(dense_of(c)) == want);
+        CHECK(qwen4::kv_format(c, true) == want_d);
+        ttiom::dense::Config d = dense_of(c);
+        d.drafter_fill = true;
+        CHECK(qwen4::kv_format(d) == want_d);
     }
 }
 

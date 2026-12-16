@@ -8,6 +8,7 @@
 #include "model/dense/engram_history.hpp"
 #include "model/dense/gdn_state.hpp"
 #include "model/dense/kv_io.hpp"
+#include "model/dense/pending_row.hpp"
 #include "model/dense/qsa_state.hpp"
 #include "model/kv_layout.hpp"
 
@@ -80,7 +81,8 @@ KvIo& SessionState::kv_io() {
         auto& g = part<GdnState>(gdn, "the recipe loaded no GDN layer");
         auto& e = part<EngramHistory>(engram, "the recipe loaded no Engram hook");
         auto& q = part<QsaState>(qsa, "the recipe loaded no QSA layer");
-        io_ = std::make_unique<KvIo>(g, e, q);
+        auto* p = dynamic_cast<PendingRowState*>(drafter_pending.get());
+        io_ = std::make_unique<KvIo>(g, e, q, p);
     }
     return *io_;
 }
@@ -108,10 +110,11 @@ void SessionState::restore(
     if (session < 0 || session >= io.sets()) {
         throw std::invalid_argument("qwen4 restore: Session " + std::to_string(session) + " outside the sets");
     }
-    if (!point.empty() && point.size() != kv_layout::kPointBytes) {
+    const std::size_t want = io.point_bytes();
+    if (!point.empty() && point.size() != want) {
         throw std::invalid_argument(
-            "qwen4 restore: a point of " + std::to_string(point.size()) + " B, not 0 or " +
-            std::to_string(kv_layout::kPointBytes) + " B");
+            "qwen4 restore: a point of " + std::to_string(point.size()) + " B, not 0 or " + std::to_string(want) +
+            " B");
     }
     if (R == 0) {
         reset(session);

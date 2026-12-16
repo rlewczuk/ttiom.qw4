@@ -18,17 +18,20 @@ struct FakeCell {  // one 16-B row of the fake's payloads
 };
 
 // The bytes of a Session's KV as the Prompt Cache stores them: rows payloads and the point at R.
-// Device mode (format 2 or 3) uses Qwen4's kv_layout sizes; fake mode uses 16-B FakeCell payloads at format 2.
+// Device mode (format 2/3 without Drafter, 4/5 with Drafter) uses Qwen4's kv_layout sizes; fake mode uses 16-B
+// FakeCell payloads at format 2 (without Drafter) or 4 (with Drafter).
 // Both align rows to 32-position groups and are readable only at the Session's current position.
 class KvPolicy {
 public:
     static constexpr std::int64_t kRowAlign = 32;
     static constexpr std::size_t kFakeCellBytes = 16;
-    static constexpr std::size_t kFakeGroupBytes = 10 * (32 + 8) * kFakeCellBytes;  // 6,400
+    static constexpr std::size_t kFakeGroupBytes = 10 * (32 + 8) * kFakeCellBytes;         // 6,400
+    static constexpr std::size_t kFakeDrafterGroupBytes = 11 * (32 + 8) * kFakeCellBytes;  // 7,040
     static constexpr std::size_t kFakePointCells = 41;
+    static constexpr std::size_t kFakeDrafterPointCells = 43;
 
-    static KvPolicy device(std::uint32_t format);  // 2 or 3, else std::invalid_argument
-    static KvPolicy fake();
+    static KvPolicy device(std::uint32_t format);  // 2..5, else std::invalid_argument
+    static KvPolicy fake(bool drafter = false);
 
     std::uint32_t format() const { return format_; }      // kv_format, part of the namespace key
     std::int64_t row_align() const { return kRowAlign; }  // a rows payload starts at a multiple of it
@@ -45,8 +48,8 @@ public:
     bool readable(std::int64_t R, std::int64_t position) const { return R >= 0 && R == position; }
 
     // FakeBackend's 16-B FakeCell layouts (rows_bytes / 16 and point_bytes / 16).
-    static std::vector<FakeCell> fake_row_cells(std::int64_t first, std::int64_t end);
-    static std::vector<FakeCell> fake_point_cells(std::int64_t R);
+    static std::vector<FakeCell> fake_row_cells(std::int64_t first, std::int64_t end, bool drafter = false);
+    static std::vector<FakeCell> fake_point_cells(std::int64_t R, bool drafter = false);
 
 private:
     KvPolicy(std::uint32_t format, bool fake) : format_(format), fake_(fake) {}

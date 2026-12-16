@@ -661,9 +661,19 @@ TEST_CASE("drafter prefill device: fill-off isolation and mixed 32-row step") {
     const auto off_chunk_ls = off.stack().logits();
     const std::vector<float> off_chunk_logits(off_chunk_ls.begin(), off_chunk_ls.end());
     const tq::SessionBytes off_chunk_bb = tq::session_bytes(off.stack(), 0);
+    const auto backbone_only = [](const tq::SessionBytes& s) {
+        tq::SessionBytes out = s;
+        namespace L = ttiom::models::qwen4::kv_layout;
+        if (out.point.size() == L::kPointBytesDrafter) {
+            out.point.resize(L::kPointBytes);
+            out.rows.resize((out.rows.size() / L::kDrafterQsaLayers) * L::kQsaLayers);
+        }
+        return out;
+    };
+    const tq::SessionBytes on_chunk_bb_only = backbone_only(on_chunk_bb);
     CHECK(std::memcmp(on_chunk_logits.data(), off_chunk_logits.data(), on_chunk_logits.size() * sizeof(float)) == 0);
-    CHECK(on_chunk_bb.rows == off_chunk_bb.rows);
-    CHECK(on_chunk_bb.point == off_chunk_bb.point);
+    CHECK(on_chunk_bb_only.rows == off_chunk_bb.rows);
+    CHECK(on_chunk_bb_only.point == off_chunk_bb.point);
 
     // Check sweep == 4 chunks with drafter_fill = false too.
     {
@@ -677,19 +687,21 @@ TEST_CASE("drafter prefill device: fill-off isolation and mixed 32-row step") {
             off.stack().run(Step{.mode = Mode::Prefill, .tokens = sub, .start_pos = c * 64, .logits = Logits::Last});
         }
         const tq::SessionBytes ch_bb = tq::session_bytes(off.stack(), 0);
+        const tq::SessionBytes on_sw256_only = backbone_only(on_sw256_bb);
+        const tq::SessionBytes on_ch256_only = backbone_only(on_ch256_bb);
         if (const auto diff = tq::first_difference(sw_bb, ch_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
             MESSAGE("fill-off first_difference(sw_bb, ch_bb): " << *diff);
         }
-        if (const auto diff = tq::first_difference(on_sw256_bb, sw_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
+        if (const auto diff = tq::first_difference(on_sw256_only, sw_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
             MESSAGE("on_sw256 vs off_sw256: " << *diff);
         }
-        if (const auto diff = tq::first_difference(on_ch256_bb, ch_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
+        if (const auto diff = tq::first_difference(on_ch256_only, ch_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
             MESSAGE("on_ch256 vs off_ch256: " << *diff);
         }
         CHECK(sw_bb.rows == ch_bb.rows);
         CHECK(sw_bb.point == ch_bb.point);
-        CHECK(on_sw256_bb.rows == sw_bb.rows);
-        CHECK(on_ch256_bb.rows == ch_bb.rows);
+        CHECK(on_sw256_only.rows == sw_bb.rows);
+        CHECK(on_ch256_only.rows == ch_bb.rows);
     }
 
     off.reset(0);
@@ -732,7 +744,8 @@ TEST_CASE("drafter prefill device: fill-off isolation and mixed 32-row step") {
     const auto off_mls = off.stack().logits();
     const std::vector<float> off_mix_s1_logits(off_mls.begin(), off_mls.end());
     const tq::SessionBytes off_mix_s1_bb = tq::session_bytes(off.stack(), 1);
+    const tq::SessionBytes on_mix_s1_only = backbone_only(on_mix_s1_bb);
     CHECK(std::memcmp(on_mix_s1_logits.data(), off_mix_s1_logits.data(), on_mix_s1_logits.size() * sizeof(float)) == 0);
-    CHECK(on_mix_s1_bb.rows == off_mix_s1_bb.rows);
-    CHECK(on_mix_s1_bb.point == off_mix_s1_bb.point);
+    CHECK(on_mix_s1_only.rows == off_mix_s1_bb.rows);
+    CHECK(on_mix_s1_only.point == off_mix_s1_bb.point);
 }

@@ -81,9 +81,9 @@ std::unique_ptr<engram::HashPolicy> engram_policy(const GgufSet&);
 void check_engram_policy(const engram::HashPolicy*);
 
 // The Prompt Cache's layout and reach rule.
-engine::KvPolicy kv_policy(const engine::Config&);
+engine::KvPolicy kv_policy(const engine::Config&, bool drafter = false);
 engine::KvReachRule reach_rule(std::int32_t sets);
-engine::KvPolicy fake_kv_policy();
+engine::KvPolicy fake_kv_policy(bool drafter = false);
 
 // Qwen's codec over a Device Pack header's tokenizer.ggml.* keys (each string encoded alone, joins_strings false);
 // std::runtime_error unless its tokenizer.ggml.pre is qwen4.

@@ -13,6 +13,7 @@
 
 #include "model/dense/engram_history.hpp"
 #include "model/dense/gdn_state.hpp"
+#include "model/dense/pending_row.hpp"
 #include "model/dense/qsa_state.hpp"
 
 namespace ttiom::models::qwen4 {
@@ -20,13 +21,15 @@ namespace ttiom::models::qwen4 {
 class KvIo {
 public:
     // The open: the parts' sets agree, and each part's tensors (dtype, page size, pages per set) are
-    // kv_layout.hpp's; std::logic_error naming the part otherwise.
-    KvIo(GdnState&, EngramHistory&, QsaState&);
+    // kv_layout.hpp's; std::logic_error naming the part otherwise. Formats 4/5 require `pending` != nullptr and
+    // QSA with 11 layers.
+    KvIo(GdnState&, EngramHistory&, QsaState&, PendingRowState* pending = nullptr);
 
     int sets() const { return sets_; }
     std::int64_t context_length() const { return qsa_->context_length(); }
     std::uint32_t format() const { return format_; }
     std::size_t rows_bytes(std::int64_t first, std::int64_t end) const;
+    std::size_t point_bytes() const;
 
     // Rows [first, end) of set s, whole groups: std::invalid_argument before any copy for s outside [0, sets),
     // first % 32 ≠ 0, first < 0, end < first, end > context_length, or a buffer of other than rows_bytes.
@@ -48,6 +51,7 @@ private:
     GdnState* gdn_;
     EngramHistory* engram_;
     QsaState* qsa_;
+    PendingRowState* pending_;
     int sets_;
     std::uint32_t format_;
 };

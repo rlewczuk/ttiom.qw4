@@ -50,6 +50,7 @@
 #include "model/dense/engram_history.hpp"
 #include "model/dense/gdn_state.hpp"
 #include "model/dense/kv_io.hpp"
+#include "model/dense/pending_row.hpp"
 #include "model/dense/qsa_state.hpp"
 #include "model/dense/session_state.hpp"
 #include "ttiom/engine/kv_policy.hpp"
@@ -67,6 +68,8 @@ using Bytes = std::vector<std::byte>;
 
 constexpr std::int64_t kC = 8'192;
 constexpr std::size_t kPoint = 66'173'952;
+constexpr std::size_t kPointDrafter = 66'208'256;
+constexpr std::size_t kPendingRowBytes = 32'768;
 
 Fixture& copy_fixture(int sessions, const std::string& kv_format = {}) {
     return Fixture::get(FixtureOptions{
@@ -427,6 +430,109 @@ TEST_SUITE("copy") {
         bytes_case(f, 0, 21);
         neighbours_case(f, 0);
         bounds_case(f, 0);
+    }
+
+    TEST_CASE("Qwen KV I/O, 4 Sessions (format 4 + Drafter): rows, point, ring tails, pending row, bounds, no alloc") {
+        Fixture& f = copy_fixture(4);
+        const auto& args = f.recipe().args();
+        q::SessionState st;
+        st.gdn = q::make_gdn_state(args, device(), 4, std::vector<int>{1, 3}, 4);
+        st.engram = std::make_unique<q::EngramHistory>(device(), 4, 12);
+        st.qsa = q::make_qsa_state(
+            args, device(), q::QsaShape{kC, {ttnn::DataType::BFLOAT8_B, 4}, 8, true}, 4, std::vector<int>{1, 3});
+        // Missing drafter_pending with format 4 is std::logic_error.
+        CHECK_THROWS_AS((void)st.kv_io(), std::logic_error);
+        st.drafter_pending = q::make_pending_row_state(device(), 4);
+        REQUIRE(st.kv_io().format() == 4);
+
+        const auto p = ttiom::engine::KvPolicy::device(4);
+        const auto read_r = [&](int s, std::int64_t first, std::int64_t end) {
+            Bytes out(p.rows_bytes(first, end));
+            st.read_rows(s, first, end, out);
+            return out;
+        };
+        const auto read_pt = [&](int s, std::int64_t R) {
+            Bytes out(kPointDrafter);
+            st.read_point(s, R, out, 0);
+            return out;
+        };
+
+        // Snapshot all 4 sessions before modifying Session 2.
+        std::vector<Held> before;
+        for (int s = 0; s < 4; ++s) {
+            before.push_back({read_r(s, 0, kC), read_pt(s, 777)});
+        }
+
+        // Round-trip [0, 4,096) rows and point at odd R = 777 (valid tail = 1) and aligned R = 4,096 (valid tail = 0).
+        const Bytes r = random_bytes(p.rows_bytes(0, 4'096), 41);
+        for (const std::int64_t R : {std::int64_t{777}, std::int64_t{4'096}}) {
+            CAPTURE(R);
+            Bytes pt = random_bytes(kPointDrafter, static_cast<std::uint32_t>(42 + R));
+            // For ring tail_slots = 8, slots [valid, 3) of each QSA layer's tail are zeroed on read_point.
+            // Drafter layer (l == 10) has R - 1 filled rows at R > 0, so its valid tail count is (R - 1) % 4.
+            const std::size_t tail_base = (30 * (2'097'152 + 98'304)) + 294'912;
+            for (std::size_t l = 0; l < 11; ++l) {
+                const std::int64_t Rl = (l == 10 && R > 0) ? R - 1 : R;
+                const std::int64_t valid = Rl % 4;
+                for (std::int64_t j = valid; j < 3; ++j) {
+                    std::fill_n(
+                        pt.begin() + static_cast<std::ptrdiff_t>(tail_base + (l * 1'536) + (j * 512)),
+                        512,
+                        std::byte{0});
+                }
+            }
+            st.write_rows(2, 0, 4'096, r);
+            st.restore(2, R, 0, pt, 0);
+            CHECK((read_r(2, 0, 4'096) == r));
+            CHECK((read_pt(2, R) == pt));
+            // PendingRowState holds the trailing 32,768 B of the restored point.
+            Bytes pending_got(kPendingRowBytes);
+            dynamic_cast<q::PendingRowState&>(*st.drafter_pending).read(2, pending_got);
+            CHECK(std::equal(pending_got.begin(), pending_got.end(), pt.end() - kPendingRowBytes));
+        }
+
+        // Neighbouring groups [4,096, kC) and other sessions stay bitwise unchanged.
+        CHECK((read_r(2, 4'096, kC) == p.slice_rows(0, kC, 4'096, before[2].rows)));
+        for (int o = 0; o < 4; ++o) {
+            if (o != 2) {
+                CHECK((read_r(o, 0, kC) == before[static_cast<std::size_t>(o)].rows));
+                CHECK((read_pt(o, 777) == before[static_cast<std::size_t>(o)].point));
+            }
+        }
+
+        // Modifying only Drafter layer 10 in a write_rows payload leaves Backbone layers 0..9 bitwise unchanged.
+        Bytes r_mod = r;
+        const std::size_t per_layer = r.size() / 11;
+        for (std::size_t i = 10 * per_layer; i < r_mod.size(); ++i) {
+            r_mod[i] ^= std::byte{0x5A};
+        }
+        st.write_rows(2, 0, 4'096, r_mod);
+        const Bytes r_after = read_r(2, 0, 4'096);
+        CHECK(std::equal(r_after.begin(), r_after.begin() + static_cast<std::ptrdiff_t>(10 * per_layer), r.begin()));
+        CHECK(std::equal(
+            r_after.begin() + static_cast<std::ptrdiff_t>(10 * per_layer),
+            r_after.end(),
+            r_mod.begin() + static_cast<std::ptrdiff_t>(10 * per_layer)));
+
+        // Wrong point size (format-2/3 size or -1) is std::invalid_argument before any copy.
+        const Bytes pt_before = read_pt(2, 4'096);
+        Bytes old_pt(kPoint);
+        Bytes short_pt(kPointDrafter - 1);
+        CHECK_THROWS_AS(st.read_point(2, 4'096, old_pt, 0), std::invalid_argument);
+        CHECK_THROWS_AS(st.restore(2, 4'096, 0, old_pt, 0), std::invalid_argument);
+        CHECK_THROWS_AS(st.restore(2, 4'096, 0, short_pt, 0), std::invalid_argument);
+        CHECK((read_pt(2, 4'096) == pt_before));
+
+        // Zero device allocations across write_rows, restore, read_rows, read_point.
+        Bytes rr(r.size()), pp(kPointDrafter);
+        ttiom::test::dense::expect_no_allocation(device(), [&] {
+            st.write_rows(3, 0, 4'096, r);
+            st.restore(3, 4'096, 0, pt_before, 0);
+            st.read_rows(3, 0, 4'096, rr);
+            st.read_point(3, 4'096, pp, 0);
+        });
+        CHECK((rr == r));
+        CHECK((pp == pt_before));
     }
 }
 
