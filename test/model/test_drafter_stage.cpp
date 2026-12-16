@@ -200,10 +200,20 @@ void merge_sets(td::SetStats& acc, const td::SetStats& s) {
     acc.gap = std::max(acc.gap, s.gap);
 }
 
+std::filesystem::path require_golden_root(std::string_view set_name) {
+    const auto dir = ttiom::test::require_path("TTIOM_DATA_DIR") / "refdata-qwen4";
+    if (!tq::golden_listed(dir, set_name)) {
+        std::cerr << "skipped: " << dir.string() << " has no listed golden set " << set_name << "\n";
+        std::exit(77);
+    }
+    return dir;
+}
+
 // Per-layer Drafter stage test on an MTP golden set (prefill, decode, chain/2, chain/3).
 void run_drafter_per_layer(std::string_view set_name, q::DrafterHnorm hnorm, std::int64_t from_state) {
-    const Golden g = Golden::open(set_name);
-    const CeilingReport report = CeilingReport::open(set_name);
+    const auto root = require_golden_root(set_name);
+    const Golden g = Golden::open(set_name, root);
+    const CeilingReport report = CeilingReport::open(set_name, root);
     const auto precision = tq::ceiling_precision(report);
     const int L = tq::kDrafterLayer;
     const auto& emb = shared_embedding();
@@ -773,8 +783,9 @@ std::filesystem::path q8_model_path() {
 // Per Round 1 Q1 option 1, mtp-s1 free runs against qwen4-35b-a3b-q8_0.gguf (matching the bf16 ceiling assumptions
 // without MXFP4 FREE-KL-GAP); mtp-l1 free runs against TTIOM_MODEL (mxfp4).
 void run_drafter_free(std::string_view set_name, const std::filesystem::path& model_path = {}) {
-    const Golden g = Golden::open(set_name);
-    const CeilingReport report = CeilingReport::open(set_name);
+    const auto root = require_golden_root(set_name);
+    const Golden g = Golden::open(set_name, root);
+    const CeilingReport report = CeilingReport::open(set_name, root);
     const int L = tq::kDrafterLayer;
     const auto& drafter_gguf = shared_drafter_gguf();
 

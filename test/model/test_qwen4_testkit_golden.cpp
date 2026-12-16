@@ -135,12 +135,26 @@ TEST_SUITE("golden") {
             checks::check_sparse_topk(golden("l1"), layer, 2051, kBudget, kBlock);
         }
     }
+}
 
+TEST_SUITE("mtp_golden") {
     TEST_CASE("MTP golden sets mtp-s1, mtp-s1-ps, mtp-l1 have finite bounds across all four phases") {
+        const auto p = ttiom::test::require_path("TTIOM_DATA_DIR") / "refdata-qwen4";
+        if (!std::filesystem::is_directory(p)) {
+            std::cerr << "skipped: no " << p.string() << "\n";
+            std::exit(77);
+        }
+        for (const char* set_name : {"mtp-s1", "mtp-s1-ps", "mtp-l1"}) {
+            if (!golden_listed(p, set_name)) {
+                std::cerr << "skipped: " << p.string() << " is incomplete: its SHA256SUMS lists no model/" << set_name
+                          << "/manifest.json\n";
+                std::exit(77);
+            }
+        }
         for (const char* set_name : {"mtp-s1", "mtp-s1-ps", "mtp-l1"}) {
             CAPTURE(set_name);
-            const Golden g = Golden::open(set_name);
-            const CeilingReport r = CeilingReport::open(set_name);
+            const Golden g = Golden::open(set_name, p);
+            const CeilingReport r = CeilingReport::open(set_name, p);
             CHECK(g.is_mtp());
             CHECK_FALSE(g.drafts().anchors.empty());
             for (const Phase ph : {Phase::Prefill, Phase::Decode, Phase::Chain2, Phase::Chain3}) {

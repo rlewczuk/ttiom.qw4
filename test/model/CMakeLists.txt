@@ -45,8 +45,9 @@ ttiom_add_test(NAME host_model_qwen4 COMMAND test_model --test-suite=qwen4-codec
 set_tests_properties(host_model_qwen4 PROPERTIES FIXTURES_REQUIRED qwen4_tokenizer_fixture)
 
 # TESTKIT: ttiom_qwen4_testkit's own tests. host_qwen4_testkit reads the committed golden-tiny fixture; the golden
-# half reads $TTIOM_DATA_DIR/refdata-qwen4 (headers, manifests, reports and l1's indexer.topk) and exits 77 while it
-# is absent or incomplete (its SHA256SUMS lists no model/s1/ or model/l1/manifest.json yet).
+# half reads $TTIOM_DATA_DIR/refdata-qwen4 (headers, manifests, reports and l1's indexer.topk) and exits 77 while
+# s1/l1 (host_qwen4_testkit_golden) or mtp-s1/mtp-s1-ps/mtp-l1 (host_qwen4_testkit_golden_mtp) are absent or
+# incomplete in SHA256SUMS.
 foreach(area qwen4_testkit qwen4_testkit_golden)
   add_executable(test_${area}
           test_${area}.cpp
@@ -62,7 +63,10 @@ target_compile_definitions(test_qwen4_testkit
 )
 
 ttiom_add_test(NAME host_qwen4_testkit COMMAND test_qwen4_testkit LABEL host)
-ttiom_add_test(NAME host_qwen4_testkit_golden COMMAND test_qwen4_testkit_golden LABEL host NEEDS TTIOM_DATA_DIR)
+ttiom_add_test(NAME host_qwen4_testkit_golden COMMAND test_qwen4_testkit_golden --test-suite=golden
+               LABEL host NEEDS TTIOM_DATA_DIR)
+ttiom_add_test(NAME host_qwen4_testkit_golden_mtp COMMAND test_qwen4_testkit_golden --test-suite=mtp_golden
+               LABEL host NEEDS TTIOM_DATA_DIR)
 
 add_executable(test_drafter_host
         test_drafter_host.cpp
