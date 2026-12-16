@@ -370,23 +370,77 @@ def test_git_state_on_live_repo():
         assert state == {"commit": "unknown", "dirty": False}
 
 
+def test_init_scratch_git_creates_clean_repo_for_gitless_clone(tmp_path):
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    glossary = clone / "GLOSSARY.md"
+    glossary.write_text("**Cache Group**: original.\n")
+
+    cache_e2e.init_scratch_git(clone)
+    assert (clone / ".git").is_dir()
+    assert _git(clone, "status", "--short") == ""
+    log_lines = _git(clone, "log", "--oneline", "-5").splitlines()
+    assert len(log_lines) == 1
+
+    glossary.write_text("**Cache Group**: edited.\n")
+    assert "GLOSSARY.md" in _git(clone, "diff", "--stat")
+    _git(clone, "checkout", "--", "GLOSSARY.md")
+    assert glossary.read_text() == "**Cache Group**: original.\n"
+    assert _git(clone, "diff", "--stat") == ""
+
+    # Already-initialized clone is left untouched.
+    cache_e2e.init_scratch_git(clone)
+    assert len(_git(clone, "log", "--oneline", "-5").splitlines()) == 1
+
+
 @pytest.mark.parametrize("fake", [False, True])
-def test_cache_e2e_run_main_fails_cleanly_in_gitless_mirror(tmp_path, monkeypatch, fake):
+def test_cache_e2e_run_main_works_in_gitless_mirror(tmp_path, monkeypatch, fake):
     _init_repo(tmp_path)
     mirror = tmp_path / ".cswtmp" / "ttiom" / "ISS" / "ttiom.qw4"
     mirror.mkdir(parents=True)
+    (mirror / "GLOSSARY.md").write_text("**Cache Group**: original.\n")
     monkeypatch.setattr(serverrun, "REPO", mirror)
     data_dir = tmp_path / "data"
     monkeypatch.setenv("TTIOM_DATA_DIR", str(data_dir))
     monkeypatch.setenv("TTIOM_TMP_DIR", str(tmp_path / "tmp"))
 
-    def fail_if_called(*args, **kwargs):
-        raise AssertionError("must not be called outside git")
+    seen: dict[str, object] = {}
 
-    monkeypatch.setattr(cache_e2e, "quiet_gate", fail_if_called)
-    monkeypatch.setattr(cache_e2e, "Run", fail_if_called)
+    class StubRun:
+        def __init__(self, name, **kwargs):
+            seen["scope_gib"] = kwargs.get("scope_gib")
+            self.name = name
+            self.dir = data_dir / "cache-e2e" / name
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self.api_key = "test-key"
+            self.base_url = "http://127.0.0.1:1/v1"
+            self.engine_set = list(kwargs.get("engine_set") or [])
 
-    args = argparse.Namespace(run="omp-chat", parts=None, fake=fake, gate_wait=1, no_pruning=False, engine_set=[])
-    with pytest.raises(SystemExit, match="git"):
-        cache_e2e.run_main(args)
-    assert not data_dir.exists()
+        def say(self, msg):
+            pass
+
+        def engine_write_bytes(self):
+            return 0
+
+    monkeypatch.setattr(cache_e2e, "quiet_gate", lambda wait_s, say: {"mem_available_gib": 54.0, "waited_s": 0})
+    monkeypatch.setattr(cache_e2e, "Run", StubRun)
+    monkeypatch.setattr(serverrun, "run_script", lambda run, body: 0)
+    monkeypatch.setattr(
+        cache_e2e.cache_report,
+        "report",
+        lambda run_dir: {
+            "hit_ratio": {"ratio": 1.0, "cached": 100, "prompt": 100, "requests": 1},
+            "recomputed": {"sum": 0, "requests": []},
+        },
+    )
+
+    args = argparse.Namespace(
+        run="omp-chat", parts="p1-1", fake=fake, gate_wait=1, pause_s=0, no_pruning=False, engine_set=[]
+    )
+    assert cache_e2e.run_main(args) == 0
+    assert seen["scope_gib"] == (None if fake else cache_e2e.SCOPE_GIB)
+
+    clone = agent_task.scratch_root().parent / "cache-e2e" / "omp"
+    assert (clone / ".git").is_dir()
+    assert _git(clone, "status", "--short") == ""
+    assert len(_git(clone, "log", "--oneline", "-5").splitlines()) == 1

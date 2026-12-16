@@ -39,15 +39,16 @@ def _plan(tmp_path, *argv) -> list:
 # --- the plan and its argvs
 
 
-def test_default_plan_is_6_cells_by_3_kinds_in_order(tmp_path):
+def test_default_plan_is_4_cells_by_3_kinds_in_order(tmp_path):
     p = _plan(tmp_path)
     cells = list(dict.fromkeys(x.cell.name for x in p))
-    assert cells == [f"{c}c-{cap}-mxfp4" for c in (8, 16) for cap in (64, 128, "default")]
+    assert cells == [f"{c}c-{cap}-mxfp4" for c in (8, 16) for cap in (32, "default")]
+    assert all(x.cell.cap <= 56 for x in p if isinstance(x.cell.cap, int))
     assert [x.kind for x in p[:3]] == ["speed", "batch-speed", "quality"]
     assert [(x.cell.name, x.kind) for x in p] == [(c, k) for c in cells for k in ("speed", "batch-speed", "quality")]
     assert all(x.dir == tmp_path / x.cell.name / x.kind for x in p)
-    assert sum(x.engines for x in p) == 54
-    assert sum(x.engines for x in _plan(tmp_path, "--speed-runs", "1")) == 42
+    assert sum(x.engines for x in p) == 36
+    assert sum(x.engines for x in _plan(tmp_path, "--speed-runs", "1")) == 28
 
 
 def test_cells_and_kinds_keep_their_order(tmp_path):
@@ -149,10 +150,10 @@ def test_dry_run_prints_the_plan_and_writes_nothing(tmp_path, monkeypatch, capsy
     assert cli.main(["matrix", "--dry-run"]) == 0
     text = capsys.readouterr().out
     lines = text.splitlines()
-    assert sum(1 for line in lines if line.startswith(("8c-", "16c-"))) == 18
-    assert lines[0].startswith("8c-64-mxfp4/speed ") and lines[1].startswith("8c-64-mxfp4/batch-speed ")
-    assert lines[17].startswith("16c-default-mxfp4/quality ")
-    assert "engines: 54" in text and "speed: no estimate" in text
+    assert sum(1 for line in lines if line.startswith(("8c-", "16c-"))) == 12
+    assert lines[0].startswith("8c-32-mxfp4/speed ") and lines[1].startswith("8c-32-mxfp4/batch-speed ")
+    assert lines[11].startswith("16c-default-mxfp4/quality ")
+    assert "engines: 36" in text and "speed: no estimate" in text
     assert not (tmp_path / "data").exists()
     # with --out, the directories are its; --cells narrows; --speed-runs 1
     out = tmp_path / "out"

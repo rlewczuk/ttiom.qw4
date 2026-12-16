@@ -7,7 +7,7 @@ Measured results of the Qwen4-35B-A3B engine and how to reproduce them. How to r
 - Host: AMD Ryzen 9 9950X (16 cores), no swap, one Blackhole p150a on PCIe 4.0 x4, the Model Directory on NVMe SSD (`ttb1`: 60.4 GiB RAM, `ulimit -l` 56 GiB).
 - Model Directory: `$TTIOM_QWEN4_MODEL_DIR` (`Qwen4-35B-A3B`, `manifest.sha256` `b11e33336f934540`, `ttiom-convert 0.0.1+gd4ee366`).
 - Speed build & date: clean `ttiom.qw4` `adabe770` (`ttiom_dirty` false, `tt-metal` `e2c005851b`), measured `2026-12-14` (`007-QWEN4-35B/QWEN-RUNS/BENCH`).
-- Gated configuration: `host.form=mxfp4`, `qwen4.kv_format=bfp8_b`, `qwen4.fp32=hc,qsa,indexer,router` (the defaults), `context_length=131,072`, 1 Session, Qwen's committed 8,192-token speed prompt, 256 decode steps, 16 cores, `--cap-gib 160`, `--cold`, `--runs 3`.
+- Gated configuration: `host.form=mxfp4`, `qwen4.kv_format=bfp8_b`, `qwen4.fp32=hc,qsa,indexer,router` (the defaults), `context_length=131,072`, 1 Session, Qwen's committed 8,192-token speed prompt, 256 decode steps, 16 cores, `--cap-gib default` (≤ 56 GiB on `ttb1`, ≈ 46.8 GiB), `--cold`, `--runs 3`. Historical 2026-12-11/14 tables below record the caps they were measured with.
 - Memory caps (`memory.cap_mib`) are the engine's whole host-memory budget, enforced by a cgroup, **not RAM sizes**: a machine with that much RAM runs at a smaller cap (`README.md` § Sizing). `"8 cores"` pins the engine to one CCD.
 - Quality is EVAL `default`: KL and top-1 agreement against Qwen4's fp32 Teacher (HF transformers) over 4,995 teacher-forced positions of `data/teacher/qwen4.ids.json`, paired against CEILING's four-part ceiling at ceiling precision (§ Qwen quality).
 - Prompts unless noted: `qwen4` speed prompts (`python/src/ttiom/eval/data/qwen4/`), `placement.profile.shipped_only=true`, an already loaded Host Cache, the defaults of `docs/engine.md` § Hardware defaults.
@@ -190,8 +190,8 @@ Pre-Epic (`ef463b16`, `012-QW4-PORTABLE-GGUF/E2E-BENCH`) vs `--spec 0` on `37a0a
 ```sh
 set -a; . .cswd/machine.env; set +a
 cmake --build build --target ttiom
-uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --cold --runs 3 --cores 16 --cap-gib 160 --timeout 1800
-uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --cold --runs 3 --cores 16 --cap-gib 160 --set context_length=262144 --ids fill-260096.prompt.json --timeout 1800
+uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --cold --runs 3 --cores 16 --cap-gib default --timeout 1800
+uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --cold --runs 3 --cores 16 --cap-gib default --set context_length=262144 --ids fill-260096.prompt.json --timeout 1800
 uv run --project python ttiom-eval quality --model "$TTIOM_MODEL" --timeout 3600            # KL, top-1 and perplexity against the Teacher
 uv run --project python ttiom-eval repro --model "$TTIOM_MODEL" --timeout 1350              # Reproducible Mode gives the same tokens
 uv run --project python ttiom-eval batch-speed --model "$TTIOM_MODEL" --timeout 3600        # 1, 2, 4, 8 and 32 concurrent requests
@@ -210,7 +210,7 @@ Each engine run is its own `scripts/device-run --device --ram` job, which the to
 | `--runs N` | `speed`: N fresh engines, the results their median |
 | `--timeout S` | per engine job; lock waits come on top |
 | `--cold` | wait for a quiet machine and drop the Model Directory from the page cache before each engine |
-| `--cap-gib N\|default` | run each engine under that memory cap, in a cgroup |
+| `--cap-gib N\|default` | run each engine under that memory cap, in a cgroup (`default` resolves to `min(RLIMIT_MEMLOCK, MemAvailable - 8 GiB)`, ≤ 56 GiB on `ttb1`) |
 | `--cores 8\|16` | 8 pins the engine to the first 8 cores of CPU 0's L3 |
 | `--configs`, `--sessions` | `quality`: the configurations (`default`, `cpu-repro`); `batch-speed`: a subset of 1, 2, 4, 8, 32 (capped at ⌊32/(K+1)⌋ under `--spec K`) |
 | `--teacher-set NAME` | `quality`, `batch-quality`, `spec-identity`: the Teacher set (default `set`, or `long` for `spec-identity`) |

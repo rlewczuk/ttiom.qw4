@@ -149,7 +149,7 @@ The tested runs used `$TTIOM_TMP_DIR` (`/v/data2`, nvme2n1, an Intel 660p). It s
 
 ## Tested
 
-**Qwen4-35B-A3B** (`qwen4-35b-a3b`): 2026-12-12, device runs of `tools/server-acceptance/cache_e2e.py` (Issue `007-QWEN4-35B/QWEN-RUNS/SERVING`). 20 scripted coding prompts per run, omp at its default tool-result pruning (§ Harness settings), `sessions` 1, host Tier `"auto"`, a 32 GiB SSD Tier, the engine in a 128 GiB scope with `memory.cap_mib` 131072. Hit ratio = Σ `cached_tokens` / Σ `prompt_tokens` over the Conversation's main Requests after its first.
+**Qwen4-35B-A3B** (`qwen4-35b-a3b`): 2026-12-12, device runs of `tools/server-acceptance/cache_e2e.py` (Issue `007-QWEN4-35B/QWEN-RUNS/SERVING`). 20 scripted coding prompts per run, omp at its default tool-result pruning (§ Harness settings), `sessions` 1, host Tier `"auto"`, a 32 GiB SSD Tier; these 2026-12-12 runs used a 128 GiB scope (`memory.cap_mib` 131072) on the earlier host, whereas `cache_e2e.py` defaults to a 46 GiB scope (`memory.cap_mib` 47104) with a 50 GiB `MemAvailable` gate (≤ 56 GiB on `ttb1`). Hit ratio = Σ `cached_tokens` / Σ `prompt_tokens` over the Conversation's main Requests after its first.
 
 The opencode and omp-chat runs add two parts:
 - `side`: one Request on another key between prompts 10 and 11, which takes the Session;

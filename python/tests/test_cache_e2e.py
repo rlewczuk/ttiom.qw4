@@ -646,3 +646,9 @@ def test_render_mismatch_retokenized_is_inherent():
         "position": 1405,
         "usual_side": "ttiom",
     }
+
+
+def test_cache_e2e_ram_caps_fit_within_56_gib():
+    assert cache_e2e.SCOPE_GIB <= 56
+    assert cache_e2e.GATE_MEM_GIB <= 56
+    assert cache_e2e.SCOPE_GIB < cache_e2e.GATE_MEM_GIB

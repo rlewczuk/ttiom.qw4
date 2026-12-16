@@ -23,8 +23,8 @@ the harness config holds only the served name's model entry (`/v1/models`), writ
 omp runs as one `--mode rpc` process per run (every frame in `omp-rpc.jsonl`), opencode as one `--standalone run
 --format json` process per prompt. A watcher thread GETs each Request's Entry and `/v1/ttiom/cache` right after its
 `cache` log line (`cache-gets.jsonl`); `events.jsonl` has the prompt windows and the pause, restart, compact and fork
-times. A device run first waits for a quiet machine (MemAvailable ≥ 144 GiB, no build or test process; up to
-`--gate-wait`, else exit 75), and puts the engine in a 128 GiB scope in `ttiom-jobs.slice`. `report` (also run at
+times. A device run first waits for a quiet machine (MemAvailable ≥ 50 GiB, no build or test process; up to
+`--gate-wait`, else exit 75), and puts the engine in a 46 GiB scope in `ttiom-jobs.slice`. `report` (also run at
 the end of `run`) writes `report.md` and the `cache` key of `summary.json` (cache_report.py).
 """
 
@@ -56,8 +56,8 @@ from serverrun import Report, Run, RunError
 # a tool safety bound: multi-tool prompts with long reasoning at ≈ 8 tokens/s can pass 20 minutes
 PROMPT_LIMIT_S = 2400
 STOP_MARGIN_S = agent_task.STOP_MARGIN_S
-SCOPE_GIB = 128
-GATE_MEM_GIB = SCOPE_GIB + 16  # the engine's scope and the harness, the script and the OS beside it
+SCOPE_GIB = 46
+GATE_MEM_GIB = SCOPE_GIB + 4  # the engine's scope and the harness, the script and the OS beside it
 GATE_PATTERN = "cc1plus|ninja|ctest|test_"
 SSD_MAX_GIB = 32
 FORK_STABLE_S = 40
@@ -267,7 +267,7 @@ def busy_processes() -> list[str]:
 
 
 def quiet_gate(wait_s: float, say) -> dict[str, Any]:
-    """Until MemAvailable ≥ 168 GiB and no build or test process runs; RunError after `wait_s`."""
+    """Until MemAvailable ≥ GATE_MEM_GIB (50 GiB) and no build or test process runs; GateTimeout after `wait_s`."""
     t0 = time.monotonic()
     last = 0.0
     while True:
@@ -602,12 +602,25 @@ def wait_ssd_stable(run: Run, say) -> dict[str, Any] | None:
     return stats
 
 
+def init_scratch_git(clone: Path) -> None:
+    """Ensure `clone` is a clean git repo so the scripted git prompts work in a git-less Mirror."""
+    if (clone / ".git").exists():
+        return
+    subprocess.run(["git", "init", "--quiet"], cwd=clone, check=True)
+    subprocess.run(["git", "config", "user.name", "cache-e2e"], cwd=clone, check=True)
+    subprocess.run(["git", "config", "user.email", "cache-e2e@localhost"], cwd=clone, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=clone, check=True)
+    subprocess.run(
+        ["git", "commit", "--quiet", "--no-gpg-sign", "--allow-empty", "-m", "mirror snapshot"],
+        cwd=clone,
+        check=True,
+    )
+
+
 def run_main(args: argparse.Namespace) -> int:
     name = args.run
     parts = parse_parts(name, args.parts or DEFAULT_PARTS[name])
     state = serverrun.git_state()
-    if state["commit"] == "unknown":
-        raise SystemExit(f"cache_e2e requires a git checkout (its prompts run git commands): {serverrun.REPO}")
     if state["dirty"] and not args.fake:
         raise SystemExit("the tracked tree is dirty: a device run tests a commit (commit first)")
     root = agent_task.scratch_root().parent / "cache-e2e"
@@ -641,6 +654,7 @@ def run_main(args: argparse.Namespace) -> int:
     ]
     exe = agent_task.OMP if tag == "omp" else agent_task.OPENCODE
     agent_task.make_clone(clone, state["commit"])
+    init_scratch_git(clone)
     env = agent_task.env_part(run.api_key, home)
     if tag == "opencode":
         # the one variable beyond the four (spec § Harness exception): no models.opencode.ai catalog fetch
