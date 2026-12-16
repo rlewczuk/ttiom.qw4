@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.models import MODELS, by_id
-from ttiom.quality import ids, sessions, speed_ids
+from ttiom.quality import agent_fixtures, ids, sessions, speed_ids
 from ttiom.quality.metrics import compare
 from ttiom.quality.rows import read_rows
 from ttiom.ref.calibration import sources
@@ -262,6 +262,104 @@ def _fill_ids(args: argparse.Namespace) -> int:
     return 0
 
 
+# longgate-agent
+
+
+def _depths_arg(text: str) -> tuple[str, ...]:
+    depths = tuple(d.strip() for d in text.split(",") if d.strip())
+    if not depths:
+        raise argparse.ArgumentTypeError("at least one depth is required")
+    for d in depths:
+        if d not in agent_fixtures.DEPTH_LENGTHS:
+            raise argparse.ArgumentTypeError(
+                f"unknown depth {d!r}; expected one of {', '.join(agent_fixtures.DEPTH_LENGTHS)}"
+            )
+    if len(set(depths)) != len(depths):
+        raise argparse.ArgumentTypeError(f"duplicate depth in {text!r}")
+    return depths
+
+
+def _longgate_agent_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--harness",
+        choices=agent_fixtures.HARNESSES,
+        required=True,
+        help="agent harness name (opencode or omp)",
+    )
+    parser.add_argument("--log", metavar="FILE", type=Path, required=True, help="captured cache-e2e server.log")
+    parser.add_argument(
+        "--out", metavar="DIR", type=Path, required=True, help="output directory for .ids.json/.cuts.json"
+    )
+    parser.add_argument(
+        "--depths",
+        metavar="D,...",
+        type=_depths_arg,
+        default=("256k", "500k"),
+        help="comma-separated depths (default 256k,500k)",
+    )
+    parser.add_argument(
+        "--manifest",
+        metavar="PATH",
+        type=Path,
+        default=agent_fixtures.DEFAULT_MANIFEST,
+        help="fixture manifest path (default data/longgate/qwen4.json)",
+    )
+    parser.add_argument("--record", action="store_true", help="create/merge sha256 entries into --manifest")
+
+
+def _longgate_agent(args: argparse.Namespace) -> int:
+    long_manifest = json.loads(sessions.MANIFEST.read_text(encoding="utf-8"))
+    recipe = long_manifest["recipe"]
+    entry = sources.FileEntry(recipe["dataset"], recipe["path"], recipe["size"], recipe["sha256"], recipe["url"])
+    parquet, _ = sources.fetch_file(entry, paths.data_dir() / "teacher-qwen4" / "sources")
+
+    enc = agent_fixtures.qwen4_encoder()
+    requests = agent_fixtures.parse_server_log(args.log, tok=enc.tok)
+    chain, raw_ids = agent_fixtures.select_longest_chain(requests)
+    log_sha = agent_fixtures.file_sha256(args.log)
+    source_log = f"{args.log.parent.name}/{args.log.name}" if args.log.parent.name else args.log.name
+
+    produced: dict[str, dict] = {}
+    for depth in args.depths:
+        context_length = agent_fixtures.DEPTH_LENGTHS[depth]
+        fixture = agent_fixtures.build_fixture(
+            harness=args.harness,
+            depth=depth,
+            context_length=context_length,
+            chain=chain,
+            raw_ids=raw_ids,
+            parquet=parquet,
+            effort=recipe["effort"],
+            filters=recipe["filters"],
+            encoder=enc,
+        )
+        ids_path, cuts_path = agent_fixtures.write_fixture(args.out, fixture)
+        produced.update(
+            agent_fixtures.manifest_entries(
+                fixture,
+                source_log=source_log,
+                source_log_sha256=log_sha,
+                chain_length=len(chain),
+            )
+        )
+        print(
+            f"wrote {ids_path} & {cuts_path}: "
+            f"{fixture.ids_doc['seg_tokens']} ids, {len(fixture.cuts_doc['cuts'])} cuts, "
+            f"pad={fixture.cuts_doc['pad_tokens']}"
+        )
+
+    if args.record:
+        agent_fixtures.record_manifest(args.manifest, produced)
+        print(f"recorded {len(produced)} entries in {args.manifest}")
+        return 0
+
+    err = agent_fixtures.verify_manifest(args.manifest, produced)
+    if err is not None:
+        print(f"ttiom-quality: error: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
 COMMANDS: dict[str, Command] = {
     "ids": Command("tokenize the Teacher's texts into qwen4.ids.json", _ids_arguments, _ids),
     "speed-ids": Command(
@@ -283,6 +381,11 @@ COMMANDS: dict[str, Command] = {
         "concatenate and cycle source ids files to N tokens in the ttiom.quality.ids format",
         _fill_ids_arguments,
         _fill_ids,
+    ),
+    "longgate-agent": Command(
+        "build hash-locked 256K/500K agentic replay fixtures from a cache-e2e server log",
+        _longgate_agent_arguments,
+        _longgate_agent,
     ),
     "compare": Command(
         "top-1, KL over the Teacher's top 64 and perplexity of each RUN against TEACHER", _compare_arguments, _compare

@@ -1,0 +1,321 @@
+{
+ "entries": {
+  "agent.omp.256k.cuts": {
+   "host": "ttb1",
+   "path": "longgate/agent/omp-256k.cuts.json",
+   "recipe": {
+    "chain_length": 47,
+    "context_length": 262144,
+    "cut_count": 27,
+    "depth": "256k",
+    "harness": "omp",
+    "pad_tokens": 212987,
+    "padding_repositories": [
+     "abs-lang/abs",
+     "mirumee/ariadne-codegen",
+     "electron-userland/electron-forge",
+     "linode/linode-cloud-controller-manager",
+     "python-social-auth/social-core"
+    ],
+    "padding_seed": "ttiom-longgate-agent-omp-256k",
+    "padding_trajectories": [
+     "b8473d73-b1ed-4a59-aa09-423cc4ccb6d2",
+     "0d25755f-e72a-451c-999e-ef852c2d36f5",
+     "449b9a41-9376-48ae-8a1e-1eadc534457c",
+     "8a3f20f0-266e-4663-89c0-9cfe31ecf3d3",
+     "bd813674-8b8b-4e96-88c1-49960d51b787",
+     "609d11f5-297c-44e0-8865-676e44fbeb0c",
+     "c434c782-8419-475b-9864-502a742fbf75"
+    ],
+    "source_log": "20261212T131933Z-omp-chat/server.log",
+    "source_log_sha256": "564778535713a3755a774710bd1e660048e9d11d4a9370235804d26d01ca4e16"
+   },
+   "root": "data_dir",
+   "sha256": "04c1109546cdb51a947d7f54949e063b638482d3345d5e22cea71f4d31985a1c"
+  },
+  "agent.omp.256k.ids": {
+   "host": "ttb1",
+   "path": "longgate/agent/omp-256k.ids.json",
+   "recipe": {
+    "chain_length": 47,
+    "context_length": 262144,
+    "cut_count": 27,
+    "depth": "256k",
+    "harness": "omp",
+    "pad_tokens": 212987,
+    "padding_repositories": [
+     "abs-lang/abs",
+     "mirumee/ariadne-codegen",
+     "electron-userland/electron-forge",
+     "linode/linode-cloud-controller-manager",
+     "python-social-auth/social-core"
+    ],
+    "padding_seed": "ttiom-longgate-agent-omp-256k",
+    "padding_trajectories": [
+     "b8473d73-b1ed-4a59-aa09-423cc4ccb6d2",
+     "0d25755f-e72a-451c-999e-ef852c2d36f5",
+     "449b9a41-9376-48ae-8a1e-1eadc534457c",
+     "8a3f20f0-266e-4663-89c0-9cfe31ecf3d3",
+     "bd813674-8b8b-4e96-88c1-49960d51b787",
+     "609d11f5-297c-44e0-8865-676e44fbeb0c",
+     "c434c782-8419-475b-9864-502a742fbf75"
+    ],
+    "source_log": "20261212T131933Z-omp-chat/server.log",
+    "source_log_sha256": "564778535713a3755a774710bd1e660048e9d11d4a9370235804d26d01ca4e16"
+   },
+   "root": "data_dir",
+   "sha256": "6b03d87cf93557b4398fbe52099097d47037e54f3317b7e524adff81ed355e07"
+  },
+  "agent.omp.500k.cuts": {
+   "host": "ttb1",
+   "path": "longgate/agent/omp-500k.cuts.json",
+   "recipe": {
+    "chain_length": 47,
+    "context_length": 524288,
+    "cut_count": 27,
+    "depth": "500k",
+    "harness": "omp",
+    "pad_tokens": 439066,
+    "padding_repositories": [
+     "getindiekit/indiekit",
+     "shlinkio/shlink-web-client",
+     "Qiskit/qiskit",
+     "defi-wonderland/smock",
+     "vazco/uniforms",
+     "swaggest/rest",
+     "d0c-s4vage/pfp",
+     "goadesign/goa"
+    ],
+    "padding_seed": "ttiom-longgate-agent-omp-500k",
+    "padding_trajectories": [
+     "10461035-a1e5-4c90-8c20-78353d9c47b8",
+     "b479374c-8630-4737-8b00-12cea5b748ca",
+     "40741033-6a63-44d1-9d93-fbc2daabe78b",
+     "57165f4e-4a82-4724-9ef7-5e2b8733e4d2",
+     "11256fac-1980-4f02-8ad4-9b5219943232",
+     "2d649c8b-02bd-46a2-840e-366df6042a40",
+     "16f6b37e-0ea4-483c-ba7d-1656410fabe3",
+     "087e3d04-034a-4730-931e-102a6ace444c",
+     "fef475ed-f31d-4ee8-8c56-522549184608",
+     "825ea3ca-e2b4-4b55-b358-f81e104a5c12",
+     "139cc0f3-e161-4908-95b6-c6b2161ee766",
+     "a85f8bc3-83c2-4f8c-9e1c-bd8528adb0b0",
+     "924bb969-8e7f-46b7-85e9-24abffc67d6e"
+    ],
+    "source_log": "20261212T131933Z-omp-chat/server.log",
+    "source_log_sha256": "564778535713a3755a774710bd1e660048e9d11d4a9370235804d26d01ca4e16"
+   },
+   "root": "data_dir",
+   "sha256": "3b3859e57e3c4cdd155895b068cce20eb5cc6c422e7032d13827720afecae09c"
+  },
+  "agent.omp.500k.ids": {
+   "host": "ttb1",
+   "path": "longgate/agent/omp-500k.ids.json",
+   "recipe": {
+    "chain_length": 47,
+    "context_length": 524288,
+    "cut_count": 27,
+    "depth": "500k",
+    "harness": "omp",
+    "pad_tokens": 439066,
+    "padding_repositories": [
+     "getindiekit/indiekit",
+     "shlinkio/shlink-web-client",
+     "Qiskit/qiskit",
+     "defi-wonderland/smock",
+     "vazco/uniforms",
+     "swaggest/rest",
+     "d0c-s4vage/pfp",
+     "goadesign/goa"
+    ],
+    "padding_seed": "ttiom-longgate-agent-omp-500k",
+    "padding_trajectories": [
+     "10461035-a1e5-4c90-8c20-78353d9c47b8",
+     "b479374c-8630-4737-8b00-12cea5b748ca",
+     "40741033-6a63-44d1-9d93-fbc2daabe78b",
+     "57165f4e-4a82-4724-9ef7-5e2b8733e4d2",
+     "11256fac-1980-4f02-8ad4-9b5219943232",
+     "2d649c8b-02bd-46a2-840e-366df6042a40",
+     "16f6b37e-0ea4-483c-ba7d-1656410fabe3",
+     "087e3d04-034a-4730-931e-102a6ace444c",
+     "fef475ed-f31d-4ee8-8c56-522549184608",
+     "825ea3ca-e2b4-4b55-b358-f81e104a5c12",
+     "139cc0f3-e161-4908-95b6-c6b2161ee766",
+     "a85f8bc3-83c2-4f8c-9e1c-bd8528adb0b0",
+     "924bb969-8e7f-46b7-85e9-24abffc67d6e"
+    ],
+    "source_log": "20261212T131933Z-omp-chat/server.log",
+    "source_log_sha256": "564778535713a3755a774710bd1e660048e9d11d4a9370235804d26d01ca4e16"
+   },
+   "root": "data_dir",
+   "sha256": "fa10640eb81196d58ce9c85c25d235d57306e0c2a5c7dfd3f0d22191168e4c23"
+  },
+  "agent.opencode.256k.cuts": {
+   "host": "ttb1",
+   "path": "longgate/agent/opencode-256k.cuts.json",
+   "recipe": {
+    "chain_length": 58,
+    "context_length": 262144,
+    "cut_count": 35,
+    "depth": "256k",
+    "harness": "opencode",
+    "pad_tokens": 215541,
+    "padding_repositories": [
+     "ecmwf/earthkit-data",
+     "istio/fortio",
+     "tornadoweb/tornado",
+     "reduxjs/redux-toolkit"
+    ],
+    "padding_seed": "ttiom-longgate-agent-opencode-256k",
+    "padding_trajectories": [
+     "3b8a4e75-a14b-433e-994e-df281cdf4df0",
+     "2727f59a-839e-4bab-9ed2-4640d72e491c",
+     "f1abf14c-b165-4cd7-bccc-c18a98075371",
+     "0c0d689d-d101-4593-a86f-58c7c8318007",
+     "4b4f23ae-a1d8-4c2d-bf52-193a2f1cadb4",
+     "7e2b962b-ee5e-4f03-a464-e9380abdf4c9"
+    ],
+    "source_log": "20261214T162347Z-opencode/server.log",
+    "source_log_sha256": "99ae86e8d6f1306a5d7c13b8898334b60b589b0e32962103c2954c6530e93aae"
+   },
+   "root": "data_dir",
+   "sha256": "03033f737c8165c78845b65bfdd8bbe463d86eb346234aa7e0818706d48208d3"
+  },
+  "agent.opencode.256k.ids": {
+   "host": "ttb1",
+   "path": "longgate/agent/opencode-256k.ids.json",
+   "recipe": {
+    "chain_length": 58,
+    "context_length": 262144,
+    "cut_count": 35,
+    "depth": "256k",
+    "harness": "opencode",
+    "pad_tokens": 215541,
+    "padding_repositories": [
+     "ecmwf/earthkit-data",
+     "istio/fortio",
+     "tornadoweb/tornado",
+     "reduxjs/redux-toolkit"
+    ],
+    "padding_seed": "ttiom-longgate-agent-opencode-256k",
+    "padding_trajectories": [
+     "3b8a4e75-a14b-433e-994e-df281cdf4df0",
+     "2727f59a-839e-4bab-9ed2-4640d72e491c",
+     "f1abf14c-b165-4cd7-bccc-c18a98075371",
+     "0c0d689d-d101-4593-a86f-58c7c8318007",
+     "4b4f23ae-a1d8-4c2d-bf52-193a2f1cadb4",
+     "7e2b962b-ee5e-4f03-a464-e9380abdf4c9"
+    ],
+    "source_log": "20261214T162347Z-opencode/server.log",
+    "source_log_sha256": "99ae86e8d6f1306a5d7c13b8898334b60b589b0e32962103c2954c6530e93aae"
+   },
+   "root": "data_dir",
+   "sha256": "c1cd2b48c34a6f920996b03b3cd033bd1eafe22e7f758bff68d9ad72e2ab3415"
+  },
+  "agent.opencode.500k.cuts": {
+   "host": "ttb1",
+   "path": "longgate/agent/opencode-500k.cuts.json",
+   "recipe": {
+    "chain_length": 58,
+    "context_length": 524288,
+    "cut_count": 36,
+    "depth": "500k",
+    "harness": "opencode",
+    "pad_tokens": 438838,
+    "padding_repositories": [
+     "ovn-org/libovsdb",
+     "matthewwithanm/python-markdownify",
+     "tightenco/tlint",
+     "looplab/eventhorizon",
+     "Qiskit/qiskit",
+     "ubilabs/react-geosuggest",
+     "yargs/yargs",
+     "kyverno/kyverno",
+     "zegl/kube-score",
+     "nadar/quill-delta-parser",
+     "naturalcrit/homebrewery",
+     "biotite-dev/biotite",
+     "meltano/sdk",
+     "ncw/rclone",
+     "narwhals-dev/narwhals"
+    ],
+    "padding_seed": "ttiom-longgate-agent-opencode-500k",
+    "padding_trajectories": [
+     "24e7ff1a-8b79-4f8b-8f05-9c191d357c8b",
+     "e2f42f14-6834-432d-ad41-c457454f55b3",
+     "f19689b1-72ec-40c1-a086-e38cb66789ec",
+     "c34af2e3-948c-4a16-80fd-b32876ff51c8",
+     "40741033-6a63-44d1-9d93-fbc2daabe78b",
+     "57165f4e-4a82-4724-9ef7-5e2b8733e4d2",
+     "4ab1d63c-96f3-4119-9bdb-65d483770c21",
+     "40aeab43-6700-4f4e-b514-8cd2ed8afbe2",
+     "a9c51548-19dd-4964-8735-b0da6ae12a8d",
+     "6819f7da-46b4-44b5-ad07-53fc73577205",
+     "e5413368-417a-432f-8d54-da4203a731c2",
+     "f64e382d-022c-4d4e-9c06-d36100412291",
+     "ed1d6f79-5a82-4de6-b7b8-8f22fc67c084",
+     "e63569a1-9fe4-4ae6-9d49-bfdcf479672f",
+     "6ac0e4a5-9118-4d12-8659-701cb08fda20",
+     "01801056-1757-4a46-8bea-f41863932a78"
+    ],
+    "source_log": "20261214T162347Z-opencode/server.log",
+    "source_log_sha256": "99ae86e8d6f1306a5d7c13b8898334b60b589b0e32962103c2954c6530e93aae"
+   },
+   "root": "data_dir",
+   "sha256": "8d5c5e9f09f877f57914d637e48af619b171d2808e06f3b3967604bc155dab9f"
+  },
+  "agent.opencode.500k.ids": {
+   "host": "ttb1",
+   "path": "longgate/agent/opencode-500k.ids.json",
+   "recipe": {
+    "chain_length": 58,
+    "context_length": 524288,
+    "cut_count": 36,
+    "depth": "500k",
+    "harness": "opencode",
+    "pad_tokens": 438838,
+    "padding_repositories": [
+     "ovn-org/libovsdb",
+     "matthewwithanm/python-markdownify",
+     "tightenco/tlint",
+     "looplab/eventhorizon",
+     "Qiskit/qiskit",
+     "ubilabs/react-geosuggest",
+     "yargs/yargs",
+     "kyverno/kyverno",
+     "zegl/kube-score",
+     "nadar/quill-delta-parser",
+     "naturalcrit/homebrewery",
+     "biotite-dev/biotite",
+     "meltano/sdk",
+     "ncw/rclone",
+     "narwhals-dev/narwhals"
+    ],
+    "padding_seed": "ttiom-longgate-agent-opencode-500k",
+    "padding_trajectories": [
+     "24e7ff1a-8b79-4f8b-8f05-9c191d357c8b",
+     "e2f42f14-6834-432d-ad41-c457454f55b3",
+     "f19689b1-72ec-40c1-a086-e38cb66789ec",
+     "c34af2e3-948c-4a16-80fd-b32876ff51c8",
+     "40741033-6a63-44d1-9d93-fbc2daabe78b",
+     "57165f4e-4a82-4724-9ef7-5e2b8733e4d2",
+     "4ab1d63c-96f3-4119-9bdb-65d483770c21",
+     "40aeab43-6700-4f4e-b514-8cd2ed8afbe2",
+     "a9c51548-19dd-4964-8735-b0da6ae12a8d",
+     "6819f7da-46b4-44b5-ad07-53fc73577205",
+     "e5413368-417a-432f-8d54-da4203a731c2",
+     "f64e382d-022c-4d4e-9c06-d36100412291",
+     "ed1d6f79-5a82-4de6-b7b8-8f22fc67c084",
+     "e63569a1-9fe4-4ae6-9d49-bfdcf479672f",
+     "6ac0e4a5-9118-4d12-8659-701cb08fda20",
+     "01801056-1757-4a46-8bea-f41863932a78"
+    ],
+    "source_log": "20261214T162347Z-opencode/server.log",
+    "source_log_sha256": "99ae86e8d6f1306a5d7c13b8898334b60b589b0e32962103c2954c6530e93aae"
+   },
+   "root": "data_dir",
+   "sha256": "f59b96e7db91d32db0c9154c0be8e66351af3d8d0313a5edd69f04a312b17b55"
+  }
+ },
+ "version": 1
+}
