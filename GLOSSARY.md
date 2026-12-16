@@ -53,6 +53,10 @@ _Avoid_: heat profile
 **Calibration Set**:
 The texts whose routing builds the shipped Usage Profile; it never overlaps the Teacher's texts.
 
+**Fast-path Layer**:
+A layer whose 256 experts are all device-resident in a step with one decode row (or up to the multi-row limit once `MOE` supports it) and no host-reproducible tier; its routing, slot translation and expert dispatch run on the device with no host round trip.
+_Avoid_: resident layer, hot layer
+
 ### Host Cache and reads
 
 **Host Memory Cap**:
@@ -111,7 +115,7 @@ _Avoid_: CPU expert
 The per-layer, per-matrix raw GGUF tensor types of a run's Host Variants (any of the 20 GGML quant types plus `BF16` or `F16`), read directly from the model's GGUF.
 
 **Device Variant**:
-A weight in the form the device stores in DRAM, converted on the fly from the portable GGUF during startup upload or Promotion staging (never stored on disk).
+A weight in the form the device stores in DRAM, converted on the fly from the portable GGUF during startup upload or Promotion staging (never stored on disk, except in a Card File).
 _Avoid_: tensix expert, Device Pack
 
 **Native Form**:
@@ -123,6 +127,14 @@ _Avoid_: quantized weights, instant dequantization, i-quants, Coded Pack
 
 **Replica**:
 A size- and header-checksum-verified copy of the model's GGUF file or shards on another drive, used to spread reads.
+
+**Card File**:
+A GGUF that `ttiom-convert` writes for one Blackhole card, holding ttiom-private Tenstorrent-native tensor types pre-tiled in DRAM bank order, plus a layout version and its Card Profile; only ttiom reads it.
+_Avoid_: device pack, TT GGUF, cache file
+
+**Card Profile**:
+The precision plan of a Card File: weight type per layer and per projection (all experts of one layer and projection share it), matmul fidelity, intermediate precision, KV and index-cache formats.
+_Avoid_: quant recipe, quant mix
 
 ### Running a step
 
@@ -226,3 +238,14 @@ The original checkpoint's reference outputs that quality is measured against.
 
 **Reproducible Mode**:
 A run with fixed placement and sampling whose output repeats exactly.
+
+**Change Class**:
+How far a change may move the numbers; one of **Exact** (logits bitwise identical), **Reordered** (FP32 summation order differs, or a fusion keeps higher precision than today, closer to Teacher), or **Numeric** (precision, format, fidelity or rounding points differ).
+_Avoid_: lossless/lossy change
+
+**Numeric Budget**:
+The combined accuracy loss that all default-on Numeric changes may cost against the Teacher and at depth (values in `docs/PERF.md`).
+
+**Long Gate**:
+The long-context accuracy check `ttiom-eval longgate`, run at reduced or full level (depths and checks defined in `ttiom-eval longgate`).
+_Avoid_: long eval, needle test
