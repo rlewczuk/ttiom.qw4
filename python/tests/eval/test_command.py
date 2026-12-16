@@ -47,7 +47,7 @@ def test_usage_errors():
 
 def test_spec_and_drafter_command(tmp_path):
     # Every command accepts --spec and --drafter; absent leaves argv unchanged.
-    extra = {"abba": ["--kind", "speed"], "retrieval": ["--sample", "/s"]}
+    extra = {"abba": ["--kind", "speed"], "retrieval": ["--sample", "/s"], "longgate": ["--level", "reduced"]}
     for kind in cli.COMMANDS:
         args = cli.parser().parse_args([kind, *extra.get(kind, ()), "--spec", "3", "--drafter", "/m/mtp.gguf"])
         assert args.spec == 3 and str(args.drafter) == "/m/mtp.gguf", kind

@@ -18,6 +18,7 @@ from ttiom.eval import (
     constrained_speed,
     drift,
     hygiene,
+    longgate,
     matrix,
     quality,
     repro,
@@ -227,6 +228,13 @@ COMMANDS: dict[str, Command] = {
         7200,
         spec_default=3,
         spec_min=1,
+    ),
+    "longgate": Command(
+        "long-context accuracy gate at 8K-500K on hash-locked fixtures with Change Class verdicts",
+        longgate.add_arguments,
+        longgate.run,
+        1350,
+        spec_default=0,
     ),
 }
 

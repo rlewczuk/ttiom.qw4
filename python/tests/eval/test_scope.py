@@ -469,7 +469,7 @@ def test_real_scope_oom_is_detected(tmp_path):
 
 
 def test_every_command_takes_cap_and_cores():
-    required_args = {"abba": ["--kind", "speed"], "retrieval": ["--sample", "s"]}
+    required_args = {"abba": ["--kind", "speed"], "retrieval": ["--sample", "s"], "longgate": ["--level", "reduced"]}
     for name, command in cli.COMMANDS.items():
         cmd = [name, *required_args.get(name, [])]
         if not command.cell:  # matrix: its own --cores list and --caps
