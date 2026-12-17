@@ -21,7 +21,9 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include <tt-metalium/distributed.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
 #include "alloc_check.hpp"
@@ -47,6 +49,7 @@ using ttiom::test::qwen4::gr::fast;
 using ttiom::test::qwen4::gr::fast_gr_points;
 using ttiom::test::qwen4::gr::fast_run;
 using ttiom::test::qwen4::gr::gr_points;
+using ttiom::test::qwen4::gr::kBoundaryPoints;
 using ttiom::test::qwen4::gr::kGrPoints;
 
 // The four GR stages one after the other, each on golden inputs: the attention read from `in` (+ `engram.out` at the
@@ -85,14 +88,15 @@ void gr_case(
     const std::vector<t::Schedule>& schedules,
     const std::vector<std::string>& points) {
     t::Driver d(f, set, layer);
-    const std::vector<std::string> compared = points.empty() ? gr_points(d.golden(), layer) : points;
+    const std::vector<std::string> compared =
+        points.empty() ? gr_points(d.golden(), layer, f.recipe().gr_fused()) : points;
     for (const t::Schedule& s : schedules) {
         d.run(s, compared, gr_stages);
     }
 }
 
 void gr_case(t::Fixture& f, const std::string& set, int layer) {
-    gr_case(f, set, layer, fast_run(set).schedules, fast_gr_points(set));
+    gr_case(f, set, layer, fast_run(set).schedules, fast_gr_points(set, f.recipe().gr_fused()));
 }
 
 // qwen4-full's per-layer runs through gr_case.
@@ -242,6 +246,111 @@ TEST_CASE("GR read and write: s1 layer 39") { gr_case(fast(), "s1", 39); }
 TEST_CASE("GR read and write: l1 layer 3") { gr_case(fast(), "l1", 3); }
 TEST_CASE("GR read and write: l1 layer 39") { gr_case(fast(), "l1", 39); }
 
+TEST_CASE("GR fused R=32: s1 layer 0 boundary points, M_live=1..4, zero alloc, trace replay == eager") {
+    t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = true, .gr_fused = true});
+    t::Driver d(f, "s1", 0);
+    // 1. Observable boundary points on s1's R=32 schedule (Rows32 + Score16 + Decode).
+    const std::vector<std::string> boundary_points = {"attn.x", "attn.post", "mid", "ffn.x", "ffn.post", "out"};
+    d.run(fast_run("s1").schedules.at(1), boundary_points, gr_stages);
+
+    // 2. Normal (points == nullptr) fused path at M_live = 1..4: zero dynamic allocation and trace replay == eager.
+    q::Program& p = d.program(t::kDecodeR);
+    q::Buffers& b = p.buffers();
+    q::Slots& s = p.slots();
+    d.env(t::kDecodeR).points = nullptr;
+    const std::span<const std::int32_t> ids(d.golden().tokens());
+
+    const auto run_fused_chain = [&] {
+        s.gr_read_attn->run(0);
+        s.gr_write_attn->run(0);
+        s.gr_read_ffn->run(0);
+        s.final_mix->run(q::kTopLayer);
+    };
+
+    // Warm up program caches before trace capture and alloc check.
+    const ttiom::dense::Step warm_step{
+        .mode = ttiom::dense::Mode::Decode,
+        .tokens = ids.first(1),
+        .start_pos = 0,
+        .logits = ttiom::dense::Logits::Last};
+    p.tables({&warm_step, 1});
+    p.write_tables(0);
+    run_fused_chain();
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+    expect_no_allocation(device(), [&] { run_fused_chain(); });
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+    // Capture one Metal trace and replay it across M_live = 1..4 without re-capturing.
+    namespace trace = ttnn::operations::trace;
+    const ttnn::MeshTraceId tid = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+    run_fused_chain();
+    trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+
+    for (std::size_t m = 1; m <= 4; ++m) {
+        CAPTURE(m);
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = ids.subspan(10, m),
+            .start_pos = 10,
+            .logits = ttiom::dense::Logits::Last};
+        p.tables({&step, 1});
+        p.write_tables(0);
+
+        // Seed deterministic golden inputs for this step.
+        t::StepContext ctx{
+            .driver = d, .program = p, .step = step, .layer = 0, .first = 10, .rows = static_cast<int>(m)};
+        ctx.write(b.streams, "in");
+        ctx.write(b.attn_y, "attn.y");
+
+        run_fused_chain();
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> eager_mid = t::read_floats(b.mid);
+        const std::vector<float> eager_ffn_x = t::read_floats(b.ffn_x);
+        const std::vector<float> eager_ffn_x32 = t::read_floats(b.ffn_x32);
+        const std::vector<float> eager_ffn_post = t::read_floats(b.ffn_post);
+        const std::vector<float> eager_final_x = t::read_floats(b.attn_x32);
+
+        // Replay the same trace (only live_rows table changed, no host scalar in trace).
+        ctx.write(b.streams, "in");
+        ctx.write(b.attn_y, "attn.y");
+        trace::execute_trace(&device(), tid, ttnn::QueueId(0), true);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+        const auto first_m = [&](const std::vector<float>& v, std::size_t width) {
+            return std::span<const float>(v).first(m * width);
+        };
+        CHECK(bitwise_equal(first_m(t::read_floats(b.mid), t::kHc * t::kDim), first_m(eager_mid, t::kHc * t::kDim)));
+        CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_x), t::kDim), first_m(eager_ffn_x, t::kDim)));
+        CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_x32), t::kDim), first_m(eager_ffn_x32, t::kDim)));
+        CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_post), 128), first_m(eager_ffn_post, 128)));
+        CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x32), t::kDim), first_m(eager_final_x, t::kDim)));
+    }
+    trace::release_trace(&device(), tid);
+}
+
+TEST_CASE("GR fused R=512 and R=32: s1 layer 0 and l1 layer 3 boundary points, zero alloc") {
+    t::Fixture& f = t::Fixture::get({.layers = {0, 3}, .precision = std::nullopt, .top = true, .gr_fused = true});
+    gr_case(f, "s1", 0);
+    gr_case(f, "l1", 3);
+
+    t::Driver d(f, "s1", 0);
+    q::Slots& s = d.program(t::kChunkR).slots();
+    d.env(t::kChunkR).points = nullptr;
+    for (q::Stage* stage :
+         {s.gr_read_attn.get(), s.gr_write_attn.get(), s.gr_read_ffn.get(), s.gr_write_ffn.get(), s.final_mix.get()}) {
+        const int layer = (stage == s.final_mix.get()) ? q::kTopLayer : 0;
+        stage->run(layer);
+        expect_no_allocation(device(), [&] { stage->run(layer); });
+    }
+}
+
+TEST_CASE("GR unfused (gr_fused=false): internal .gr. points on s1 layer 0") {
+    t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = true, .gr_fused = false});
+    REQUIRE_FALSE(f.recipe().gr_fused());
+    gr_case(f, "s1", 0, fast_run("s1").schedules, kGrPoints);
+}
+
 TEST_CASE("GR read and write at Precision{} (hc off): s1 layer 0; the head without the top throws") {
     t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = q::Precision{}, .top = false});
     t::Driver d(f, "s1", 0);
@@ -284,9 +393,10 @@ TEST_CASE("GR: a valid row's points do not depend on the padded rows") {
             .tokens = ids.subspan(40, 5),
             .start_pos = 40,
             .logits = ttiom::dense::Logits::Last};
-        const auto zeros = d.run_step(step, t::kDecodeR, kGrPoints, gr_stages, t::Padding::zeros);
-        const auto others = d.run_step(step, t::kDecodeR, kGrPoints, gr_stages, t::Padding::golden_rows);
-        for (const std::string& p : kGrPoints) {
+        const auto& pts = fast().recipe().gr_fused() ? kBoundaryPoints : kGrPoints;
+        const auto zeros = d.run_step(step, t::kDecodeR, pts, gr_stages, t::Padding::zeros);
+        const auto others = d.run_step(step, t::kDecodeR, pts, gr_stages, t::Padding::golden_rows);
+        for (const std::string& p : pts) {
             CAPTURE(p);
             CHECK(zeros.at(p).positions == others.at(p).positions);
             CHECK(bitwise_equal(zeros.at(p).values, others.at(p).values));

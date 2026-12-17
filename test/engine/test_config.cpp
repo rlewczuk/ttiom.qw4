@@ -807,8 +807,8 @@ TEST_SUITE("config") {
         CHECK(qwen_dense({"qwen4.kv_format=bf16"}).kv_format == "bf16");
         CHECK(qwen_dense({}).fp32 == "hc,qsa,indexer,router");
         CHECK(qwen_dense({"qwen4.fp32=qsa"}).fp32 == "qsa");
-        CHECK_FALSE(qwen_dense({}).gr_fused);
-        CHECK(qwen_dense({"qwen4.gr.fused=true"}).gr_fused);
+        CHECK(qwen_dense({}).gr_fused);
+        CHECK_FALSE(qwen_dense({"qwen4.gr.fused=false"}).gr_fused);
     }
 
     TEST_CASE("prefill.stream_slots: \"auto\" or an integer >= 2") {

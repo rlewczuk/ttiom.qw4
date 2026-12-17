@@ -47,7 +47,7 @@ struct Config {
     // and Drafter head vocabulary prefix (qwen4.drafter.head_vocab; 0: full vocabulary), populated from engine::Config.
     std::string fp32 = "hc,qsa,indexer,router";
     std::string kv_format = "bfp8_b";
-    bool gr_fused = false;
+    bool gr_fused = true;
     int drafter_head_vocab = 0;
     // Optional worker pool for host routing on chunk shapes (>= 128 rows); must outlive the stack and be idle during
     // route_rows (between A_L's readback and moe.route).

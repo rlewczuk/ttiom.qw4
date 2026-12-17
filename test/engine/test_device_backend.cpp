@@ -292,7 +292,7 @@ TEST_SUITE("device") {
             "log.level=debug",
             "perf.breakdown=false",
             "perf.sync_segments=true",
-            "qwen4.gr.fused=true",
+            "qwen4.gr.fused=false",
             "qwen4.drafter.head_vocab=65536",
         });
         const DeviceParams p = device_params(c);
@@ -300,7 +300,7 @@ TEST_SUITE("device") {
         CHECK(p.spec == 4);
         CHECK(p.dense.context_length == 4096);
         CHECK(p.dense.chunk_tokens == 512);
-        CHECK(p.dense.gr_fused);
+        CHECK_FALSE(p.dense.gr_fused);
         CHECK(p.dense.drafter_head_vocab == 65536);
         CHECK(p.device.device_id == 1);
         CHECK(p.reader.cards == std::vector<int>{1});

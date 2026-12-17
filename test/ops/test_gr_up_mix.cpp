@@ -664,6 +664,16 @@ TEST_SUITE("device") {
         const Tensor act_8c = ttnn::to_memory_config(act_dram, make_width_sharded_l1(8, 1, 32));
         const Tensor xn_64c = ttnn::to_memory_config(xn_dram, make_width_sharded_l1(8, 8, 128));
 
+        // Omitted live_rows_table -> full 32 rows (reference for M_live <= 4 FP32 sigmoid parity).
+        std::vector<float> full32_x32;
+        {
+            Tensor x32 = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, mc_fp32_l1);
+            GrUpMixConfig cfg{.emit_bf16 = false, .emit_fp32 = true};
+            gr_up_mix(act_8c, xn_64c, w_packed, std::nullopt, x32, std::nullopt, cfg, std::nullopt);
+            full32_x32 = read_row_major_fp32(x32);
+            CHECK(relative_l2(full32_x32, ref_a, 32) < 1e-3);
+        }
+
         for (const std::uint32_t m : {1U, 2U, 3U, 4U, 5U, 16U, 32U}) {
             write_live(live_tbl, m);
             Tensor x16 = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, mc_bf16_l1);
@@ -671,21 +681,17 @@ TEST_SUITE("device") {
             GrUpMixConfig cfg{.emit_bf16 = true, .emit_fp32 = true};
             // Check DRAM interleaved path for M_live.
             gr_up_mix(act_dram, xn_dram, w_packed, x16, x32, std::nullopt, cfg, live_tbl);
-            CHECK(relative_l2(read_row_major_fp32(x32), ref_a, m) < 1e-3);
+            const auto got_dram_x32 = read_row_major_fp32(x32);
+            CHECK(relative_l2(got_dram_x32, ref_a, m) < 1e-3);
             CHECK(relative_l2(read_row_major_fp32(x16), ref_a, m) < 3e-3);
+            CHECK(relative_l2(got_dram_x32, full32_x32, m) < 1e-6);
 
             // Check L1-sharded path for M_live.
             gr_up_mix(act_8c, xn_64c, w_packed, x16, x32, std::nullopt, cfg, live_tbl);
-            CHECK(relative_l2(read_row_major_fp32(x32), ref_a, m) < 1e-3);
+            const auto got_l1_x32 = read_row_major_fp32(x32);
+            CHECK(relative_l2(got_l1_x32, ref_a, m) < 1e-3);
             CHECK(relative_l2(read_row_major_fp32(x16), ref_a, m) < 3e-3);
-        }
-
-        // Omitted live_rows_table -> full 32 rows.
-        {
-            Tensor x32 = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, mc_fp32_l1);
-            GrUpMixConfig cfg{.emit_bf16 = false, .emit_fp32 = true};
-            gr_up_mix(act_8c, xn_64c, w_packed, std::nullopt, x32, std::nullopt, cfg, std::nullopt);
-            CHECK(relative_l2(read_row_major_fp32(x32), ref_a, 32) < 1e-3);
+            CHECK(relative_l2(got_l1_x32, full32_x32, m) < 1e-6);
         }
 
         // 2. Metal trace replay: capture once, mutate live_rows_table + inputs in-place, replay without re-capture.

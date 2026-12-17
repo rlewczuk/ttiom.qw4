@@ -36,11 +36,13 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
         .R = shape.R,
         .precision = recipe.precision(),
         .shape = shape,
-        .state = recipe.session_state()},
+        .state = recipe.session_state(),
+        .gr_fused = recipe.gr_fused()},
     head_row_(shape.R) {
     const auto r = static_cast<std::uint32_t>(shape.R);
     tables_.add("positions", {r});
     tables_.add("head_row", {r});
+    tables_.add("live_rows", {1});
     if (recipe.options().make_slots) {
         recipe.options().make_slots(env_, slots_);
         return;
@@ -61,7 +63,7 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
     // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_read_attn
     slots_.gr_read_attn = make_gr_read(env_, Sublayer::attn);
     // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_write_attn
-    slots_.gr_write_attn = make_gr_write(env_, Sublayer::attn);
+    slots_.gr_write_attn = make_gr_write(env_, Sublayer::attn, slots_.gr_read_attn.get());
     // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_read_ffn
     slots_.gr_read_ffn = make_gr_read(env_, Sublayer::ffn, slots_.gr_read_attn.get());  // shares its scratch
     // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_write_ffn
@@ -86,8 +88,10 @@ void Program::tables(std::span<const dense::Step> chunks) {
         }
         std::vector<std::uint32_t>& positions = tables_.host("positions", chunk);
         std::vector<std::uint32_t>& head = tables_.host("head_row", chunk);
+        std::vector<std::uint32_t>& live_rows = tables_.host("live_rows", chunk);
         std::fill(positions.begin(), positions.end(), 0);
         std::fill(head.begin(), head.end(), ops::skip_row);
+        live_rows[0] = static_cast<std::uint32_t>(rows);
         for (int i = 0; i < rows; ++i) {
             const std::int64_t p = step.positions.empty() ? step.start_pos + i : step.positions[i];
             positions[static_cast<std::size_t>(i)] = static_cast<std::uint32_t>(p);

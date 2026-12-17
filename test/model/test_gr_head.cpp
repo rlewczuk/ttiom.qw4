@@ -43,6 +43,7 @@ namespace m = ttiom::test::dense;
 using t::gr::bitwise_equal;
 using t::gr::fast;
 using t::gr::fast_run;
+using t::gr::kBoundaryPoints;
 using t::gr::kGrPoints;
 
 // What the head's host methods returned in a run, by position.
@@ -373,7 +374,7 @@ TEST_CASE("segments A_1–B_3 chained with stand-ins") {
         CAPTURE(layer);
         Chain chain(fast(), "s1", layer);
         chain.d.golden_overrides = {{"in", 1}};
-        std::vector<std::string> points = kGrPoints;
+        std::vector<std::string> points = fast().recipe().gr_fused() ? kBoundaryPoints : kGrPoints;
         if (layer == 3) {
             std::erase(points, "out");  // emitted in segment A_4
         }
@@ -394,7 +395,8 @@ TEST_CASE("segments A_39, B_39 and H chained with stand-ins") {
         CAPTURE(layer);
         Chain chain(fast(), "s1", layer);
         chain.d.golden_overrides = {{"in", 39}};
-        const std::vector<std::string> points = layer == 39 ? kGrPoints : std::vector<std::string>{"final.x"};
+        const std::vector<std::string>& layer_points = fast().recipe().gr_fused() ? kBoundaryPoints : kGrPoints;
+        const std::vector<std::string> points = layer == 39 ? layer_points : std::vector<std::string>{"final.x"};
         for (const t::Schedule& s : fast_run("s1").schedules) {
             const auto got = chain.d.run(
                 s,

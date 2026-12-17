@@ -116,16 +116,19 @@ std::string logic_error_of(const std::function<void()>& f) {
 
 std::vector<std::uint32_t> read(const ttnn::Tensor& t) { return t.to_vector<std::uint32_t>(); }
 
-// positions: start + i for rows rows (or the given ones), then zeros; head_row: 0 at the last row, skip elsewhere.
+// positions: start + i for rows rows (or the given ones), then zeros; head_row: 0 at the last row, skip elsewhere;
+// live_rows: the step's valid row count.
 void check_tables(Shape& s, int chunk, const std::vector<std::uint32_t>& want_positions) {
     qwen4::StepTables& t = s.qwen().env().tables;
     std::vector<std::uint32_t> positions(static_cast<std::size_t>(s.env.R), 0);
     std::copy(want_positions.begin(), want_positions.end(), positions.begin());
     std::vector<std::uint32_t> head(static_cast<std::size_t>(s.env.R), ttiom::ops::skip_row);
     head[want_positions.size() - 1] = 0;
+    const std::vector<std::uint32_t> live{static_cast<std::uint32_t>(want_positions.size())};
     CAPTURE(chunk);
     CHECK(read(t.tensor("positions")) == positions);
     CHECK(read(t.tensor("head_row")) == head);
+    CHECK(read(t.tensor("live_rows")) == live);
 }
 
 std::vector<std::uint32_t> iota(std::uint32_t first, std::uint32_t n) {
@@ -281,9 +284,11 @@ TEST_CASE("tables at R 32: positions and the head row of a v1 step and of 3 Sess
     CHECK(s.program->head_row() == 4);
     CHECK(s.qwen().env().tables.contains("gdn.parts"));
     CHECK(s.qwen().env().tables.contains("qsa.positions"));
-    // positions, head_row, the GDN stage's gdn.parts and the QSA stage's 12 qsa.* tables but qsa.kv_start (0 at set 0,
-    // as the fresh table).
-    CHECK(s.program->write_tables(0) == 3 + 11);
+    // positions, head_row, live_rows, the GDN stage's gdn.parts and the QSA stage's 12 qsa.* tables but qsa.kv_start
+    // (0 at set 0, as the fresh table).
+    CHECK(s.qwen().env().gr_fused == gr().recipe->gr_fused());
+    CHECK(s.qwen().env().tables.contains("live_rows"));
+    CHECK(s.program->write_tables(0) == 4 + 11);
     check_tables(s, 0, iota(100, 5));
 
     const std::vector<std::int32_t> six(6, 7), sessions{0, 0, 1, 1, 2, 2};
@@ -299,7 +304,7 @@ TEST_CASE("tables at R 32: positions and the head row of a v1 step and of 3 Sess
         .modes = modes};
     s.program->tables({&rows, 1});
     CHECK(s.program->head_row() == 5);
-    CHECK(s.program->write_tables(0) == 3 + 11);
+    CHECK(s.program->write_tables(0) == 4 + 11);
     check_tables(s, 0, {10, 11, 0, 1, 500, 501});
 
     // The same step again: no table written, nothing allocated.
@@ -307,10 +312,27 @@ TEST_CASE("tables at R 32: positions and the head row of a v1 step and of 3 Sess
         s.program->tables({&rows, 1});
         CHECK(s.program->write_tables(0) == 0);
     });
-    // The capture's step of 0 rows: no head row.
+
+    // M_live = 1..4: live_rows updates when row count changes, and writes nothing when the step repeats.
+    for (std::uint32_t m = 1; m <= 4; ++m) {
+        const std::vector<std::int32_t> toks(m, 7);
+        const dense::Step step{
+            .mode = dense::Mode::Decode, .tokens = toks, .start_pos = 200, .logits = dense::Logits::Last};
+        s.program->tables({&step, 1});
+        CHECK(s.program->write_tables(0) > 0);
+        check_tables(s, 0, iota(200, m));
+
+        s.program->tables({&step, 1});
+        CHECK(s.program->write_tables(0) == 0);
+        check_tables(s, 0, iota(200, m));
+    }
+
+    // The capture's step of 0 rows: no head row, live_rows = 0.
     const dense::Step none{.mode = dense::Mode::Decode, .tokens = {}, .start_pos = 0, .logits = dense::Logits::None};
     s.program->tables({&none, 1});
     CHECK(s.program->head_row() == 32);
+    CHECK(s.program->write_tables(0) > 0);
+    CHECK(read(s.qwen().env().tables.tensor("live_rows")) == std::vector<std::uint32_t>{0});
 }
 
 TEST_CASE("tables at R 512: a 300-row chunk and a 2-chunk sweep") {
@@ -323,9 +345,9 @@ TEST_CASE("tables at R 512: a 300-row chunk and a 2-chunk sweep") {
         .logits = dense::Logits::Last};
     s.program->tables({&chunk, 1});
     CHECK(s.program->head_row() == 299);
-    // positions, head_row, the GDN stage's gdn.mask, gdn.history_in (set 0's rows) and gdn.history_out, and the QSA
-    // stage's 12 qsa.* tables but qsa.kv_start (0 at set 0).
-    CHECK(s.program->write_tables(0) == 5 + 11);
+    // positions, head_row, live_rows, the GDN stage's gdn.mask, gdn.history_in (set 0's rows) and gdn.history_out, and
+    // the QSA stage's 12 qsa.* tables but qsa.kv_start (0 at set 0).
+    CHECK(s.program->write_tables(0) == 6 + 11);
     check_tables(s, 0, iota(0, 300));
 
     const std::vector<dense::Step> sweep{
@@ -336,17 +358,17 @@ TEST_CASE("tables at R 512: a 300-row chunk and a 2-chunk sweep") {
          .logits = dense::Logits::Last}};
     s.program->tables(sweep);
     CHECK(s.program->head_row() == 99);
-    // Each chunk: positions, head_row, gdn.mask and gdn.history_out (by n); gdn.history_in stays set 0's. And 10 of
-    // the 12 qsa.* tables: qsa.kv_start stays 0 and qsa.pool_from_tails stays all skip_row, while qsa.tail_rows writes
-    // the last 4 rows of each chunk into the raw-key ring.
-    CHECK(s.program->write_tables(0) == 4 + 10);
+    // Each chunk: positions, head_row, live_rows, gdn.mask and gdn.history_out (by n); gdn.history_in stays set 0's.
+    // And 10 of the 12 qsa.* tables: qsa.kv_start stays 0 and qsa.pool_from_tails stays all skip_row, while
+    // qsa.tail_rows writes the last 4 rows of each chunk into the raw-key ring.
+    CHECK(s.program->write_tables(0) == 5 + 10);
     check_tables(s, 0, iota(0, 512));
-    CHECK(s.program->write_tables(1) == 4 + 10);
+    CHECK(s.program->write_tables(1) == 5 + 10);
     check_tables(s, 1, iota(512, 100));
     ttiom::test::dense::expect_no_allocation(device(), [&] {
         s.program->tables(sweep);
-        CHECK(s.program->write_tables(0) == 4 + 10);  // the tables hold chunk 1's
-        CHECK(s.program->write_tables(1) == 4 + 10);
+        CHECK(s.program->write_tables(0) == 5 + 10);  // the tables hold chunk 1's
+        CHECK(s.program->write_tables(1) == 5 + 10);
         CHECK(s.program->write_tables(1) == 0);
     });
 }

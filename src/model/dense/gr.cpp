@@ -15,12 +15,17 @@
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
+#include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 
 #include "dense/compute_config.hpp"
 #include "dense/eager_mode.hpp"
 #include "dense/tensor_helpers.hpp"
 #include "ttiom/ops/block_norm.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_down.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
+#include "ttiom/ops/gr_write_norm.hpp"
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
 
@@ -246,6 +251,414 @@ private:
     ttnn::Tensor comb_;
 };
 
+// Zero-initialized FP32 TILE tensor in an explicit memory config (DRAM interleaved or L1 sharded).
+ttnn::Tensor fp32_tile_zeros(
+    StageEnv& env, std::uint32_t rows, std::uint32_t cols, const tt::tt_metal::MemoryConfig& mc) {
+    const std::vector<float> v(static_cast<std::size_t>(rows) * cols, 0.0f);
+    const tt::tt_metal::TensorSpec ts(
+        ttnn::Shape({1, 1, rows, cols}),
+        tt::tt_metal::TensorLayout(ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+    return ttnn::Tensor::from_vector(v, ts, &env.device);
+}
+
+// [1, 1, 32, 128] BF16 TILE with 1.0 at (s, 32*s) for s = 0..3: scatters compact [R, 32] post to pitch-32 [R, 128].
+ttnn::Tensor make_scatter_post(StageEnv& env) {
+    constexpr std::uint32_t kRows = 32U;
+    constexpr std::uint32_t kCols = static_cast<std::uint32_t>(kInjectWidth);
+    std::vector<bfloat16> v(std::size_t{kRows} * kCols, bfloat16(0.0f));
+    for (int s = 0; s < env.args.hc_count; ++s) {
+        const auto su = static_cast<std::size_t>(s);
+        v[(su * kCols) + (su * dense::kColumnPitch)] = bfloat16(1.0f);
+    }
+    const tt::tt_metal::TensorSpec ts(
+        ttnn::Shape({1, 1, kRows, kCols}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+    return ttnn::Tensor::from_vector(v, ts, &env.device);
+}
+
+// [1, 1, 128, 32] BF16 TILE with 1.0 at (32*s, s) for s = 0..3: gathers pitch-32 [32, 128] post to compact [32, 32].
+ttnn::Tensor make_gather_post(StageEnv& env) {
+    constexpr std::uint32_t kRows = static_cast<std::uint32_t>(kInjectWidth);
+    constexpr std::uint32_t kCols = 32U;
+    std::vector<bfloat16> v(std::size_t{kRows} * kCols, bfloat16(0.0f));
+    for (int s = 0; s < env.args.hc_count; ++s) {
+        const auto su = static_cast<std::size_t>(s);
+        v[((su * dense::kColumnPitch) * kCols) + su] = bfloat16(1.0f);
+    }
+    const tt::tt_metal::TensorSpec ts(
+        ttnn::Shape({1, 1, kRows, kCols}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+    return ttnn::Tensor::from_vector(v, ts, &env.device);
+}
+
+void fp32_matmul(
+    const ttnn::Tensor& a, const ttnn::Tensor& b, ttnn::Tensor& out, const ttnn::ComputeKernelConfig& cfg) {
+    ttnn::matmul(
+        a,
+        b,
+        false,
+        false,
+        std::nullopt,
+        ttnn::DataType::FLOAT32,
+        std::nullopt,
+        std::nullopt,
+        cfg,
+        std::nullopt,
+        std::nullopt,
+        out);
+}
+
+// Exact FP32 matrix multiply by a 0/1 selection matrix `w_bf16` without FPU TF32 truncation: splits `a` into 3 BF16
+// limbs (8 + 8 + 8 = 24 bits of FP32 mantissa) and accumulates the 3 exact products in SFPU FP32.
+struct ExactSelectScratch {
+    ttnn::Tensor limb_bf16;  // same shape as input `a`, BF16 TILE
+    ttnn::Tensor limb_f32;   // same shape as input `a`, FP32 TILE
+    ttnn::Tensor rem_f32;    // same shape as input `a`, FP32 TILE
+    ttnn::Tensor tmp_out;    // same shape as output `out`, FP32 TILE
+};
+
+ExactSelectScratch make_exact_select_scratch(
+    StageEnv& env, std::uint32_t rows, std::uint32_t in_cols, std::uint32_t out_cols) {
+    const tt::tt_metal::MemoryConfig dram{};
+    const auto bf16_zeros = [&](std::uint32_t r, std::uint32_t c) {
+        return ttnn::zeros(
+            ttnn::Shape({1, 1, r, c}), ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, std::ref(env.device), dram);
+    };
+    return ExactSelectScratch{
+        .limb_bf16 = bf16_zeros(rows, in_cols),
+        .limb_f32 = fp32_tile_zeros(env, rows, in_cols, dram),
+        .rem_f32 = fp32_tile_zeros(env, rows, in_cols, dram),
+        .tmp_out = fp32_tile_zeros(env, rows, out_cols, dram)};
+}
+
+void exact_fp32_select(
+    const ttnn::Tensor& a,
+    const ttnn::Tensor& w_bf16,
+    ttnn::Tensor& out,
+    ExactSelectScratch& sc,
+    const ttnn::ComputeKernelConfig& cfg) {
+    ttnn::typecast(a, ttnn::DataType::BFLOAT16, std::nullopt, sc.limb_bf16);
+    fp32_matmul(sc.limb_bf16, w_bf16, out, cfg);
+
+    ttnn::typecast(sc.limb_bf16, ttnn::DataType::FLOAT32, std::nullopt, sc.limb_f32);
+    ttnn::subtract(a, sc.limb_f32, std::nullopt, std::nullopt, sc.rem_f32);
+    ttnn::typecast(sc.rem_f32, ttnn::DataType::BFLOAT16, std::nullopt, sc.limb_bf16);
+    fp32_matmul(sc.limb_bf16, w_bf16, sc.tmp_out, cfg);
+    add(out, sc.tmp_out, out);
+
+    ttnn::typecast(sc.limb_bf16, ttnn::DataType::FLOAT32, std::nullopt, sc.limb_f32);
+    ttnn::subtract(sc.rem_f32, sc.limb_f32, std::nullopt, std::nullopt, sc.rem_f32);
+    ttnn::typecast(sc.rem_f32, ttnn::DataType::BFLOAT16, std::nullopt, sc.limb_bf16);
+    fp32_matmul(sc.limb_bf16, w_bf16, sc.tmp_out, cfg);
+    add(out, sc.tmp_out, out);
+}
+
+// Shared intra-GR scratch at decode shape R = 32 under gr_fused (gr_read_attn, gr_write_attn, gr_read_ffn, final_mix
+// never overlap on CQ0).
+struct FusedGrScratch {
+    ttnn::Tensor xn;            // [1, 1, 32, 8192] FP32 TILE, L1 Sharded16c (zero-copy gr_write_norm -> gr_down)
+    ttnn::Tensor act;           // [1, 1, 32, 256] FP32 TILE, L1 Direct16c[0..7] (zero-copy gr_down -> gr_up_mix)
+    ttnn::Tensor attn_post_l1;  // [1, 1, 128, 32] FP32 TILE, L1 4-core replicated (zero-copy gr_down -> gr_write_norm)
+    ttnn::Tensor post_dram;     // [1, 1, 32, 32] FP32 TILE, DRAM interleaved (compact post for scatter/gather)
+    ttnn::Tensor scatter_post;  // [1, 1, 32, 128] BF16 TILE, DRAM interleaved
+    ttnn::Tensor gather_post;   // [1, 1, 128, 32] BF16 TILE, DRAM interleaved
+    ExactSelectScratch scatter_sc;
+    ExactSelectScratch gather_sc;
+};
+
+std::shared_ptr<FusedGrScratch> make_fused_gr_scratch(StageEnv& env) {
+    const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(env.device);
+    const std::uint32_t streams = static_cast<std::uint32_t>(env.args.hc_count * env.args.hidden_size);
+    const std::uint32_t lowrank = static_cast<std::uint32_t>(env.args.hc_lowrank);
+    return std::make_shared<FusedGrScratch>(FusedGrScratch{
+        .xn = fp32_tile_zeros(
+            env, 32U, streams, ops::gr_write_norm_xn_l1_memory_config(info, ops::GrWriteNormXnLayout::Sharded16c)),
+        .act = fp32_tile_zeros(env, 32U, lowrank, ops::gr_down_act_l1_memory_config(info)),
+        .attn_post_l1 = fp32_tile_zeros(env, 128U, 32U, ops::gr_down_post_l1_memory_config(info)),
+        .post_dram = fp32_tile_zeros(env, 32U, 32U, tt::tt_metal::MemoryConfig{}),
+        .scatter_post = make_scatter_post(env),
+        .gather_post = make_gather_post(env),
+        .scatter_sc = make_exact_select_scratch(env, 32U, 32U, static_cast<std::uint32_t>(kInjectWidth)),
+        .gather_sc = make_exact_select_scratch(env, 32U, static_cast<std::uint32_t>(kInjectWidth), 32U)});
+}
+
+class FusedGrRead final : public Stage {
+public:
+    FusedGrRead(StageEnv& env, GrReadSpec spec) :
+        env_(env),
+        spec_(std::move(spec)),
+        eps_(static_cast<float>(env.args.rms_norm_eps)),
+        compute_(dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4)) {
+        if (spec_.share != nullptr) {
+            const auto* other = dynamic_cast<const FusedGrRead*>(spec_.share);
+            if (other == nullptr) {
+                throw std::invalid_argument(
+                    "qwen4 gr: a fused read shares the scratch of a stage that is no fused GR read");
+            }
+            s_ = other->s_;
+        } else {
+            s_ = make_fused_gr_scratch(env);
+        }
+    }
+
+    const std::shared_ptr<FusedGrScratch>& scratch() const { return s_; }
+
+    void run(int layer) override {
+        FusedGrScratch& s = *s_;
+        const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
+        const bool points_on = env_.shape.points != nullptr;
+
+        if (!spec_.pre_normalized || points_on) {
+            const ttnn::Tensor& norm_w = weight(layer, "hc_norm.weight");
+            ops::gr_write_norm(
+                spec_.in,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                norm_w,
+                std::nullopt,
+                s.xn,
+                ops::GrWriteNormConfig{.mode = ops::GrWriteNormMode::NormOnly, .eps = eps_, .zero_centred = true},
+                live_rows);
+        }
+
+        const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
+        const bool has_post = spec_.post != nullptr;
+        const bool post_direct_l1 = has_post && spec_.post_to_l1 && !points_on;
+        std::optional<ttnn::Tensor> post_out = std::nullopt;
+        if (has_post) {
+            post_out = post_direct_l1 ? s.attn_post_l1 : s.post_dram;
+        }
+        ops::gr_down(
+            s.xn,
+            down_w,
+            s.act,
+            post_out,
+            ops::GrDownConfig{.emit_inject = has_post, .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+            live_rows);
+
+        const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
+        const bool emit_bf16 = spec_.x != nullptr;
+        ops::gr_up_mix(
+            s.act,
+            s.xn,
+            up_w,
+            emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt,
+            spec_.x32,
+            std::nullopt,
+            ops::GrUpMixConfig{
+                .emit_bf16 = emit_bf16,
+                .emit_fp32 = true,
+                .mirror_dram = false,
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+            live_rows);
+
+        if (points_on) {
+            env_.point(spec_.points + ".x", layer, spec_.x32);
+            if (spec_.x != nullptr) {
+                ttnn::typecast(spec_.x32, ttnn::DataType::BFLOAT16, std::nullopt, *spec_.x);
+            }
+        }
+        if (has_post && !post_direct_l1) {
+            exact_fp32_select(s.post_dram, s.scatter_post, *spec_.post, s.scatter_sc, compute_);
+            env_.point(spec_.points + ".post", layer, *spec_.post, post_map());
+        }
+    }
+
+private:
+    std::string down_name() const {
+        return spec_.weights + (spec_.post != nullptr ? "down_inject.weight" : "input_mix_weight_down.weight");
+    }
+
+    const ttnn::Tensor& top_or_layer(int layer, const std::string& full) const {
+        return spec_.top ? env_.top(full) : env_.weight(layer, full);
+    }
+
+    const ttnn::Tensor& weight(int layer, const char* name) const { return top_or_layer(layer, spec_.weights + name); }
+
+    StageEnv& env_;
+    GrReadSpec spec_;
+    float eps_;
+    ttnn::ComputeKernelConfig compute_;
+    std::shared_ptr<FusedGrScratch> s_;
+};
+
+class FusedGrWriteAttn final : public Stage {
+public:
+    FusedGrWriteAttn(StageEnv& env, const Stage* share) :
+        env_(env),
+        eps_(static_cast<float>(env.args.rms_norm_eps)),
+        compute_(dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4)) {
+        if (share != nullptr) {
+            const auto* other = dynamic_cast<const FusedGrRead*>(share);
+            if (other == nullptr) {
+                throw std::invalid_argument(
+                    "qwen4 gr: fused gr_write_attn shares the scratch of a stage that is no fused GR read");
+            }
+            s_ = other->scratch();
+        } else {
+            s_ = make_fused_gr_scratch(env);
+        }
+    }
+
+    void run(int layer) override {
+        Buffers& b = env_.buffers;
+        FusedGrScratch& s = *s_;
+        const ttnn::Tensor& norm_w = env_.weight(layer, "mlp_hyper_connection.hc_norm.weight");
+        const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
+        const ttnn::Tensor* post_in = &s.attn_post_l1;
+        if (env_.shape.points != nullptr) {
+            exact_fp32_select(b.attn_post, s.gather_post, s.post_dram, s.gather_sc, compute_);
+            post_in = &s.post_dram;
+        }
+        ops::gr_write_norm(
+            b.streams,
+            b.attn_y,
+            std::nullopt,
+            *post_in,
+            norm_w,
+            b.mid,
+            s.xn,
+            ops::GrWriteNormConfig{.mode = ops::GrWriteNormMode::WriteNorm, .eps = eps_, .zero_centred = true},
+            live_rows);
+    }
+
+private:
+    StageEnv& env_;
+    float eps_;
+    ttnn::ComputeKernelConfig compute_;
+    std::shared_ptr<FusedGrScratch> s_;
+};
+
+// Shared scratch at chunk shape R > 32 under gr_fused (R/32 slice loop over packed weights until
+// OP-GR-CHUNK-MULTIROW adds native multi-row support).
+struct FusedChunkGrScratch {
+    ttnn::Tensor xn;            // [1, 1, R, 8192] FP32 TILE, DRAM interleaved
+    ttnn::Tensor act;           // [1, 1, 32, 256] FP32 TILE, L1 Direct16c[0..7]
+    ttnn::Tensor post_dram;     // [1, 1, 32, 32] FP32 TILE, DRAM interleaved (1 slice of compact post)
+    ttnn::Tensor post_all;      // [1, 1, R, 32] FP32 TILE, DRAM interleaved (all slices of compact post)
+    ttnn::Tensor scatter_post;  // [1, 1, 32, 128] BF16 TILE, DRAM interleaved
+    ExactSelectScratch scatter_sc;
+};
+
+class FusedChunkGrRead final : public Stage {
+public:
+    FusedChunkGrRead(StageEnv& env, GrReadSpec spec) :
+        env_(env),
+        spec_(std::move(spec)),
+        eps_(static_cast<float>(env.args.rms_norm_eps)),
+        group_(static_cast<std::uint32_t>(env.args.hidden_size)),
+        compute_(dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4)) {
+        if (env.R <= 0 || env.R % 32 != 0) {
+            throw std::invalid_argument("qwen4 gr: fused chunk read requires R > 0 divisible by 32");
+        }
+        if (spec_.share != nullptr) {
+            const auto* other = dynamic_cast<const FusedChunkGrRead*>(spec_.share);
+            if (other == nullptr) {
+                throw std::invalid_argument(
+                    "qwen4 gr: a fused chunk read shares the scratch of a stage that is no fused chunk GR read");
+            }
+            s_ = other->s_;
+        } else {
+            const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(env.device);
+            const auto streams = static_cast<std::uint32_t>(env.args.hc_count * env.args.hidden_size);
+            const auto lowrank = static_cast<std::uint32_t>(env.args.hc_lowrank);
+            const tt::tt_metal::MemoryConfig dram{};
+            s_ = std::make_shared<FusedChunkGrScratch>(FusedChunkGrScratch{
+                .xn = zeros(env, static_cast<int>(streams), ttnn::DataType::FLOAT32),
+                .act = fp32_tile_zeros(env, 32U, lowrank, ops::gr_down_act_l1_memory_config(info)),
+                .post_dram = fp32_tile_zeros(env, 32U, 32U, dram),
+                .post_all = zeros(env, 32, ttnn::DataType::FLOAT32),
+                .scatter_post = make_scatter_post(env),
+                .scatter_sc = make_exact_select_scratch(
+                    env, static_cast<std::uint32_t>(env.R), 32U, static_cast<std::uint32_t>(kInjectWidth))});
+        }
+    }
+
+    void run(int layer) override {
+        FusedChunkGrScratch& s = *s_;
+        const ttnn::Tensor& norm_w = weight(layer, "hc_norm.weight");
+        const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
+        const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
+        const bool has_post = spec_.post != nullptr;
+
+        ops::block_norm(spec_.in, norm_w, eps_, s.xn, group_, true);
+
+        const auto R = static_cast<std::uint32_t>(env_.R);
+        const auto streams = static_cast<std::uint32_t>(env_.args.hc_count * env_.args.hidden_size);
+        const auto hidden = static_cast<std::uint32_t>(env_.args.hidden_size);
+        const std::uint64_t xn_tiles_per_slice = streams / 32U;
+        const std::uint64_t x32_tiles_per_slice = hidden / 32U;
+        const ttsl::SmallVector<std::uint32_t> step{1, 1, 1, 1};
+
+        for (std::uint32_t r0 = 0; r0 < R; r0 += 32U) {
+            const std::uint64_t slice_idx = r0 / 32U;
+            // Zero-copy page views (256 tiles and 64 tiles per slice are both multiples of 8 DRAM banks).
+            const ttnn::Tensor xn_view =
+                dense::page_view(s.xn, ttnn::Shape({1, 1, 32U, streams}), slice_idx * xn_tiles_per_slice);
+            const ttnn::Tensor x32_view =
+                dense::page_view(spec_.x32, ttnn::Shape({1, 1, 32U, hidden}), slice_idx * x32_tiles_per_slice);
+            ops::gr_down(
+                xn_view,
+                down_w,
+                s.act,
+                has_post ? std::optional<ttnn::Tensor>(s.post_dram) : std::nullopt,
+                ops::GrDownConfig{.emit_inject = has_post, .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                std::nullopt);
+            ops::gr_up_mix(
+                s.act,
+                xn_view,
+                up_w,
+                std::nullopt,
+                x32_view,
+                std::nullopt,
+                ops::GrUpMixConfig{
+                    .emit_bf16 = false,
+                    .emit_fp32 = true,
+                    .mirror_dram = false,
+                    .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                std::nullopt);
+            if (has_post) {
+                ttnn::experimental::slice_write(
+                    s.post_dram,
+                    s.post_all,
+                    ttsl::SmallVector<std::uint32_t>{0, 0, r0, 0},
+                    ttsl::SmallVector<std::uint32_t>{1, 1, r0 + 32U, 32U},
+                    step);
+            }
+        }
+
+        env_.point(spec_.points + ".x", layer, spec_.x32);
+        if (spec_.x != nullptr) {
+            ttnn::typecast(spec_.x32, ttnn::DataType::BFLOAT16, std::nullopt, *spec_.x);
+        }
+        if (has_post) {
+            exact_fp32_select(s.post_all, s.scatter_post, *spec_.post, s.scatter_sc, compute_);
+            env_.point(spec_.points + ".post", layer, *spec_.post, post_map());
+        }
+    }
+
+private:
+    std::string down_name() const {
+        return spec_.weights + (spec_.post != nullptr ? "down_inject.weight" : "input_mix_weight_down.weight");
+    }
+
+    const ttnn::Tensor& top_or_layer(int layer, const std::string& full) const {
+        return spec_.top ? env_.top(full) : env_.weight(layer, full);
+    }
+
+    const ttnn::Tensor& weight(int layer, const char* name) const { return top_or_layer(layer, spec_.weights + name); }
+
+    StageEnv& env_;
+    GrReadSpec spec_;
+    float eps_;
+    std::uint32_t group_;
+    ttnn::ComputeKernelConfig compute_;
+    std::shared_ptr<FusedChunkGrScratch> s_;
+};
+
 }  // namespace
 
 const dense::PointMap* post_map() {
@@ -255,6 +668,12 @@ const dense::PointMap* post_map() {
 }
 
 std::unique_ptr<Stage> make_gr_read(StageEnv& env, GrReadSpec spec) {
+    if (env.gr_fused) {
+        if (env.R == 32) {
+            return std::make_unique<FusedGrRead>(env, std::move(spec));
+        }
+        return std::make_unique<FusedChunkGrRead>(env, std::move(spec));
+    }
     return std::make_unique<GrRead>(env, std::move(spec));
 }
 
@@ -271,12 +690,17 @@ std::unique_ptr<Stage> make_gr_read(StageEnv& env, Sublayer sublayer, const Stag
             .x = attn ? &b.attn_x : &b.ffn_x,
             .x32 = attn ? b.attn_x32 : b.ffn_x32,
             .post = attn ? &b.attn_post : &b.ffn_post,
-            .share = share});
+            .share = share,
+            .pre_normalized = !attn,
+            .post_to_l1 = attn});
 }
 
-std::unique_ptr<Stage> make_gr_write(StageEnv& env, Sublayer sublayer) {
+std::unique_ptr<Stage> make_gr_write(StageEnv& env, Sublayer sublayer, const Stage* share) {
     Buffers& b = env.buffers;
     if (sublayer == Sublayer::attn) {
+        if (env.gr_fused && env.R == 32) {
+            return std::make_unique<FusedGrWriteAttn>(env, share);
+        }
         return std::make_unique<GrWrite>(env, b.attn_y, b.streams, b.attn_post, b.mid);
     }
     return std::make_unique<GrWrite>(env, b.ffn_y, b.mid, b.ffn_post, b.streams);

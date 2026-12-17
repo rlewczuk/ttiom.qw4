@@ -26,24 +26,24 @@ namespace ttiom_gr_up_mix {
 using sfpi::dst_reg;
 using sfpi::vFloat;
 
-// Phase 1 fast path (1 <= M_live <= 4): accurate sigmoid on DST0..DST3 for rows 0..3 of all 32 cols
+// Phase 1 fast path (1 <= M_live <= 4): accurate FP32 sigmoid on DST0..DST3 for rows 0..3 of all 32 cols
 // (Face 0 entries 0,1 and Face 1 entries 8,9; each FP32 tile occupies 32 dst_reg rows).
-// Hoists exp_21f constants out of the loop and uses vConstFloatPrgm1 (1/ln2 from sigmoid_tile_init<false>).
+// Hoists FP32 exp constants out of the loop and uses vConstFloatPrgm1 (1/ln2 from sigmoid_tile_init<false>).
 inline void sigmoid_quad_live4() {
     constexpr int idxs[4] = {0, 1, 8, 9};
-    const vFloat c0 = ckernel::sfpu::EXP_21F_C0;
-    const vFloat c1 = ckernel::sfpu::EXP_21F_C1;
-    const vFloat c2 = ckernel::sfpu::EXP_21F_C2;
+    const vFloat neg_ln2_hi = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
+    const vFloat p0 = ckernel::sfpu::EXP_FP32_P0;
+    const vFloat p1 = ckernel::sfpu::EXP_FP32_P1;
 #pragma GCC unroll 4
     for (int i = 0; i < 4; ++i) {
         const int r = idxs[i];
-        dst_reg[r] = ckernel::sfpu::_sfpu_sigmoid_prgm_<false>(vFloat(dst_reg[r]), c0, c1, c2, 0.0f, 0.0f, 0.0f);
+        dst_reg[r] = ckernel::sfpu::_sfpu_sigmoid_prgm_<true>(vFloat(dst_reg[r]), 0.0f, 0.0f, 0.0f, neg_ln2_hi, p0, p1);
         dst_reg[32 + r] =
-            ckernel::sfpu::_sfpu_sigmoid_prgm_<false>(vFloat(dst_reg[32 + r]), c0, c1, c2, 0.0f, 0.0f, 0.0f);
+            ckernel::sfpu::_sfpu_sigmoid_prgm_<true>(vFloat(dst_reg[32 + r]), 0.0f, 0.0f, 0.0f, neg_ln2_hi, p0, p1);
         dst_reg[64 + r] =
-            ckernel::sfpu::_sfpu_sigmoid_prgm_<false>(vFloat(dst_reg[64 + r]), c0, c1, c2, 0.0f, 0.0f, 0.0f);
+            ckernel::sfpu::_sfpu_sigmoid_prgm_<true>(vFloat(dst_reg[64 + r]), 0.0f, 0.0f, 0.0f, neg_ln2_hi, p0, p1);
         dst_reg[96 + r] =
-            ckernel::sfpu::_sfpu_sigmoid_prgm_<false>(vFloat(dst_reg[96 + r]), c0, c1, c2, 0.0f, 0.0f, 0.0f);
+            ckernel::sfpu::_sfpu_sigmoid_prgm_<true>(vFloat(dst_reg[96 + r]), 0.0f, 0.0f, 0.0f, neg_ln2_hi, p0, p1);
     }
 }
 

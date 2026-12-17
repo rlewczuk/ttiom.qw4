@@ -35,9 +35,11 @@ constexpr std::string_view kBf16 = "bf16";
 constexpr std::string_view kMixed = "bf16+fp32:";
 
 std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
-    std::string key = p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") + "sessions " +
-                      std::to_string(o.sessions) + "|C " + std::to_string(o.context_length) + "|" + o.kv_format +
-                      "|v " + std::to_string(o.verify_rows) + "|";
+    const bool gr_fused = o.gr_fused.value_or(ttiom::dense::Config{}.gr_fused);
+    std::string key = p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") +
+                      (gr_fused ? "gr_fused|" : "gr_unfused|") + "sessions " + std::to_string(o.sessions) + "|C " +
+                      std::to_string(o.context_length) + "|" + o.kv_format + "|v " + std::to_string(o.verify_rows) +
+                      "|";
     for (const int l : o.layers) {
         key += std::to_string(l) + ",";
     }
@@ -191,6 +193,9 @@ Fixture::Fixture(const FixtureOptions& o) {
     config_.sessions = o.sessions;
     config_.verify_rows = o.verify_rows;
     config_.context_length = o.context_length;
+    if (o.gr_fused.has_value()) {
+        config_.gr_fused = *o.gr_fused;
+    }
     if (!o.kv_format.empty()) {
         config_.kv_format = o.kv_format;
     }

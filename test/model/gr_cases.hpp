@@ -16,6 +16,8 @@
 
 namespace ttiom::test::qwen4::gr {
 
+inline const std::vector<std::string> kBoundaryPoints = {"attn.x", "attn.post", "mid", "ffn.x", "ffn.post", "out"};
+
 inline const std::vector<std::string> kGrPoints = {
     "attn.x",
     "attn.post",
@@ -33,28 +35,24 @@ inline const std::vector<std::string> kGrPoints = {
     "ffn.gr.inject"};
 
 // The GR points a fast case compares at qwen4-fast's layers, fixed so that a point the golden data dropped is refused
-// by the driver rather than skipped: every one in s1, those without `.gr.` in l1 (docs/REFDATA.md § Qwen golden data).
-inline std::vector<std::string> fast_gr_points(const std::string& set) {
-    if (set == "s1") {
+// by the driver rather than skipped: every one in s1 when unfused, boundary points when fused or in l1
+// (docs/REFDATA.md § Qwen golden data).
+inline std::vector<std::string> fast_gr_points(const std::string& set, bool gr_fused = false) {
+    if (set == "s1" && !gr_fused) {
         return kGrPoints;
     }
-    std::vector<std::string> out;
-    for (const std::string& p : kGrPoints) {
-        if (p.find(".gr.") == std::string::npos) {
-            out.push_back(p);
-        }
-    }
-    return out;
+    return kBoundaryPoints;
 }
 
 // The GR points a set selects at a layer (its manifest's prefill or decode points): l1 holds no .gr. point, s1 holds
 // them only at qwen4-fast's layers (docs/REFDATA.md § Qwen golden data). Suite `full` only, for the layers outside
 // qwen4-fast; the fast cases use fast_gr_points.
-inline std::vector<std::string> gr_points(const Golden& g, int layer) {
+inline std::vector<std::string> gr_points(const Golden& g, int layer, bool gr_fused = false) {
     std::vector<std::string> held = g.points(layer, false), decode = g.points(layer, true);
     held.insert(held.end(), decode.begin(), decode.end());
+    const std::vector<std::string>& pool = gr_fused ? kBoundaryPoints : kGrPoints;
     std::vector<std::string> out;
-    for (const std::string& p : kGrPoints) {
+    for (const std::string& p : pool) {
         if (std::find(held.begin(), held.end(), p) != held.end()) {
             out.push_back(p);
         }
