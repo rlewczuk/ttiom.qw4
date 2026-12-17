@@ -147,6 +147,7 @@ add_subdirectory(src/ops/gr_up_mix)
 add_subdirectory(src/ops/gr_write_norm)
 add_subdirectory(src/ops/gdn_proj)
 add_subdirectory(src/ops/gdn_step)
+add_subdirectory(src/ops/head_topk)
 add_subdirectory(src/ops/qsa_attention)
 
 add_executable(ttiom

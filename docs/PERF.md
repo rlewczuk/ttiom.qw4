@@ -1196,6 +1196,23 @@ The program's CBs, semaphores and kernels had a `CoreRangeSet` of one-core range
 
 - `gdn_proj/fused-exact` meets the ≥ 380 GB/s target with +67.1 GB/s margin (`447.1 GB/s`, `113.2 µs/call`, −39.5 µs/layer vs `today-3calls` = −1.19 ms/step across 30 GDN layers) while staying 100 % bit-exact (0 differing values across qkv, z, a, and b). Larger `in0_block_w` (`bw8`–`bw64`) adds no speed over Exact because the cyclic `k_start` schedule already issues 64 KiB DRAM bursts per core (`DS_PASS_W = 8`, `DS_BLK_K = 4`).
 
+### head_topk (`015-QW4-PERF/OP-HEAD-TOPK`)
+
+2026-12-17, `ttb1` (Blackhole p150a, 11×10 grid, 8 DRAM banks), `tt-metal` `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, single `device-run --device --ram` session (`TTIOM_OPBENCH_ARGS='head_topk/* qwen_head/today qwen_head/bfp8-today head_tail/qwen-row1-argmax'`), single weight copy, R 32, K 2,048, vocab 248,320, k 64, `1-min load 1.73 → 3.18`, `io full avg60 0.36 → 0.31`. GB/s is over the unpadded useful weight bytes (`1,017.1 MB` bf16; `540.3 MB` bfp8_b; `286.1 MB` bfp4_b). Exactness vs `ds::Linear` (`HiFi4`, fp32 dest): **Exact** (0 differing bits across all 32 × 250,880 bf16 and 32 × 248,320 bfp8_b logits).
+
+| bench | median µs | best µs | useful GB/s | notes |
+|---|---:|---:|---:|---|
+| `qwen_head/today` | 2,397.1 | 2,395.5 | 424.3 | baseline 7-chunk bf16 `ds::Linear` (without tail) |
+| `head_tail/qwen-row1-argmax` | 121.3 | 120.6 | — | `read_tile_rows` (1 row) + `ttnn::argmax`; today+tail = **2,518.4 µs** |
+| `qwen_head/bfp8-today` | 1,939.9 | 1,936.5 | 278.5 | baseline 5-chunk bfp8_b `ds::Linear` (without tail) |
+| `head_topk/bf16-k64-1row` | **2,068.0** | 2,067.9 | **491.8** | 7-chunk `DsKMajor` HiFi4 Exact, 1 active row; **−450.4 µs** vs today+tail |
+| `head_topk/bf16-k64-32rows` | **2,132.5** | 2,130.1 | **477.0** | 32 active rows (3-way helper scan); **+64.5 µs** (+0.065 ms) over `-1row` |
+| `head_topk/bf16-k64-logits` | **2,168.6** | 2,168.2 | **469.0** | 1 active row + full fp32 `logits` write; **−349.8 µs** vs today+tail |
+| `head_topk/bf16-nmajor-k64-1row` | 2,064.9 | 2,064.4 | 492.6 | 7-chunk `BankLocalNMajor` HiFi4, `m_live = 1` |
+| `head_topk/bfp8-k64-1row` | 1,620.9 | 1,620.1 | 333.4 | 5-chunk `DsKMajor` HiFi4 Exact; **−319.0 µs** vs `bfp8-today` alone |
+| `head_topk/bfp8-hifi2-k64-1row` | 1,135.7 | 1,134.1 | 475.8 | 5-chunk `DsKMajor` HiFi2 |
+| `head_topk/bfp4-lofi-k64-1row` | 670.2 | 666.2 | 426.9 | 5-chunk `DsKMajor` LoFi |
+
 ## Placement sweep (`placement_sweep`)
 
 `placement_sweep` (`test/placement/placement_sweep.cpp`, its replay in `sweep.{hpp,cpp}`, the Host side in `host_emu.{hpp,cpp}`, the reader in `reader_emu.{hpp,cpp}`) replays routing traces (`docs/formats.md` § Routing trace) through `make_policy()`, the engine's own Policies, over a grid of Placement keys, `cache.reserve_mib`, `prefill.chunk_tokens`, Host Cache budgets and reader keys, with an emulated Expert Cache and, with `host.bytes`, an emulated Host Cache, MOE route and reader with a felt-wait cost (§ Three tiers and § Time model below). Host only, no device: ≈ 2 ms per configuration on 8 threads without `host.bytes`, ≈ 3-4 ms with it on a COVERAGE-STUDY speed trace (Speed, below). Routing does not depend on residency, so the picks replay exactly; the replay recomputes every pick's `on_device` (and tier) and the Promotions that follow from it.

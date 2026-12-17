@@ -446,3 +446,25 @@ ttiom_add_test(NAME op_gr_site_deferred_host COMMAND test_ops_gr_site_deferred -
 # Device tests for gr_site_deferred across modes, emit_inject, formats, L1/DRAM layouts, live_rows_table, and trace.
 ttiom_add_test(NAME op_gr_site_deferred_device COMMAND test_ops_gr_site_deferred --test-suite=device LABEL device
                TIMEOUT 180)
+
+# head_topk (015-QW4-PERF/OP-HEAD-TOPK): fused LM head with local argmax and top-k merge.
+add_executable(test_ops_head_topk
+        test_head_topk.cpp
+)
+
+target_include_directories(test_ops_head_topk
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_head_topk
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_head_topk_host COMMAND test_ops_head_topk --test-suite=host LABEL host)
+# Device tests for head_topk: full [2048 x 248320] Exact parity vs ds::Linear + ttnn::argmax, planted edge cases,
+# bfp8_b/bfp4_b, BankLocalNMajor, zero-alloc, program count, and trace replay.
+ttiom_add_test(NAME dense_op_head_topk_device COMMAND test_ops_head_topk --test-suite=device LABEL device TIMEOUT 90)

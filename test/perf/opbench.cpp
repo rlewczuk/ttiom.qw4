@@ -110,6 +110,7 @@
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gdn_proj.hpp"
+#include "ttiom/ops/head_topk.hpp"
 #include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_site_deferred.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
@@ -890,6 +891,25 @@ void add_head_tail(Table& t) {
                      return Case{.run = [=] {
                          ttnn::argmax(
                              slice(rm, {0, 0, 0, 0}, {1, 1, 1, kVocab}), -1, true, std::nullopt, std::nullopt, am);
+                     }};
+                 }});
+    t.push_back({"head_tail/qwen-row1-argmax", 10, 0, [](ttnn::MeshDevice& d) {
+                     constexpr std::uint32_t qvocab = 248'320;
+                     const Tensor logits = zeros(d, {R, qvocab}, DataType::FLOAT32);
+                     std::vector<std::uint32_t> rv(R, ttiom::ops::skip_row);
+                     rv[0] = 0;
+                     const Tensor rows = Tensor::from_vector(
+                         std::move(rv),
+                         tt::tt_metal::TensorSpec(
+                             ttnn::Shape({R}),
+                             tt::tt_metal::TensorLayout(
+                                 DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                         &d);
+                     const Tensor head = zeros(d, {1, qvocab}, DataType::FLOAT32, Layout::ROW_MAJOR);
+                     const Tensor am = zeros(d, {1, 1}, DataType::UINT32, Layout::ROW_MAJOR);
+                     return Case{.run = [=] {
+                         ttiom::ops::read_tile_rows(logits, rows, head);
+                         ttnn::argmax(head, -1, true, std::nullopt, std::nullopt, am);
                      }};
                  }});
 }
@@ -4187,12 +4207,118 @@ void add_gr_site_deferred(Table& t) {
     }
 }
 
+// ---- head_topk: fused LM head with local argmax and top-k merge (OP-HEAD-TOPK) -------------------------------------
+
+void add_head_topk(Table& t) {
+    constexpr std::uint32_t K = 2048;
+    constexpr std::uint32_t qvocab = 248'320;
+    constexpr std::uint32_t topk = 64;
+    const double bf16_bytes = 2.0 * K * qvocab;
+    const double bfp8_bytes = 1.0625 * K * qvocab;
+    const double bfp4_bytes = 0.5625 * K * qvocab;
+
+    auto make_rows = [](ttnn::MeshDevice& d, std::uint32_t n_active) {
+        std::vector<std::uint32_t> rv(R, ttiom::ops::skip_row);
+        for (std::uint32_t r = 0; r < n_active; ++r) {
+            rv[r] = r;
+        }
+        return Tensor::from_vector(
+            std::move(rv),
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({R}),
+                tt::tt_metal::TensorLayout(
+                    DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+            &d);
+    };
+
+    auto make_ds_case = [=](ttnn::MeshDevice& d,
+                            std::uint32_t num_chunks,
+                            DataType w_dtype,
+                            std::uint32_t n_active,
+                            bool with_logits,
+                            MathFidelity fid,
+                            std::uint32_t m_live = 32) {
+        const DataType plan_dt = (w_dtype == DataType::BFLOAT4_B) ? DataType::BFLOAT8_B : w_dtype;
+        const ds::Plan p = ds::plan(K, qvocab, 2, num_chunks, ds::device_facts(d), DataType::FLOAT32, plan_dt);
+        const Tensor x = rnd(d, {R, K}, DataType::BFLOAT16);
+        std::vector<Tensor> ws;
+        ws.reserve(p.chunks);
+        for (std::uint32_t c = 0; c < p.chunks; ++c) {
+            ws.push_back(zeros(d, {K, p.chunk_tiles * 32U}, w_dtype, Layout::TILE, ds::weight_memory_config(p, d)));
+        }
+        const Tensor rows = make_rows(d, n_active);
+        const Tensor records = zeros(d, {R, 2U + 2U * topk}, DataType::UINT32, Layout::ROW_MAJOR);
+        std::optional<Tensor> logits;
+        if (with_logits) {
+            logits = zeros(d, {R, p.chunks * p.chunk_tiles * 32U}, DataType::FLOAT32, Layout::TILE);
+        }
+        ttiom::ops::HeadTopkConfig cfg;
+        cfg.weight_layout = ttiom::ops::HeadTopkWeightLayout::DsKMajor;
+        cfg.fidelity = fid;
+        cfg.m_live = m_live;
+        return Case{.run = [=] { ttiom::ops::head_topk(x, ws, rows, qvocab, topk, records, logits, cfg); }};
+    };
+
+    t.push_back({"head_topk/bf16-k64-1row", 4, bf16_bytes, [=](ttnn::MeshDevice& d) {
+                     return make_ds_case(d, 7, DataType::BFLOAT16, 1, false, MathFidelity::HiFi4);
+                 }});
+    t.push_back({"head_topk/bf16-k64-32rows", 4, bf16_bytes, [=](ttnn::MeshDevice& d) {
+                     return make_ds_case(d, 7, DataType::BFLOAT16, 32, false, MathFidelity::HiFi4);
+                 }});
+    t.push_back({"head_topk/bf16-k64-logits", 4, bf16_bytes, [=](ttnn::MeshDevice& d) {
+                     return make_ds_case(d, 7, DataType::BFLOAT16, 1, true, MathFidelity::HiFi4);
+                 }});
+    t.push_back(
+        {"head_topk/bf16-nmajor-k64-1row", 4, bf16_bytes, [=](ttnn::MeshDevice& d) {
+             constexpr std::uint32_t num_chunks = 7;
+             const auto info = ttiom::ops::dense_stream_device_info(d);
+             const ds::Plan dp =
+                 ds::plan(K, qvocab, 2, num_chunks, ds::device_facts(d), DataType::FLOAT32, DataType::BFLOAT16);
+             const ttiom::ops::DenseStreamConfig dscfg{
+                 .layout = ttiom::ops::DenseStreamLayout::BankLocalNMajor,
+                 .placement = ttiom::ops::DenseStreamPlacement::Direct16c,
+                 .fidelity = MathFidelity::HiFi4,
+                 .m_live = 1,
+             };
+             const auto nm_plan = ttiom::ops::plan_dense_stream(
+                 K, dp.chunk_tiles * 32U, info, dscfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+             const Tensor x = rnd(d, {R, K}, DataType::BFLOAT16);
+             std::vector<Tensor> ws;
+             ws.reserve(num_chunks);
+             for (std::uint32_t c = 0; c < num_chunks; ++c) {
+                 ws.push_back(zeros(
+                     d,
+                     {nm_plan.nt_per_bank * 32U, nm_plan.banks * K},
+                     DataType::BFLOAT16,
+                     Layout::TILE,
+                     ttiom::ops::weight_memory_config(nm_plan, d)));
+             }
+             const Tensor rows = make_rows(d, 1);
+             const Tensor records = zeros(d, {R, 2U + 2U * topk}, DataType::UINT32, Layout::ROW_MAJOR);
+             ttiom::ops::HeadTopkConfig cfg;
+             cfg.weight_layout = ttiom::ops::HeadTopkWeightLayout::BankLocalNMajor;
+             cfg.fidelity = MathFidelity::HiFi4;
+             cfg.m_live = 1;
+             return Case{.run = [=] { ttiom::ops::head_topk(x, ws, rows, qvocab, topk, records, std::nullopt, cfg); }};
+         }});
+    t.push_back({"head_topk/bfp8-k64-1row", 4, bfp8_bytes, [=](ttnn::MeshDevice& d) {
+                     return make_ds_case(d, 5, DataType::BFLOAT8_B, 1, false, MathFidelity::HiFi4);
+                 }});
+    t.push_back({"head_topk/bfp8-hifi2-k64-1row", 4, bfp8_bytes, [=](ttnn::MeshDevice& d) {
+                     return make_ds_case(d, 5, DataType::BFLOAT8_B, 1, false, MathFidelity::HiFi2);
+                 }});
+    t.push_back({"head_topk/bfp4-lofi-k64-1row", 4, bfp4_bytes, [=](ttnn::MeshDevice& d) {
+                     return make_ds_case(d, 5, DataType::BFLOAT4_B, 1, false, MathFidelity::LoFi);
+                 }});
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
     add_qwen_matmuls(t);
     add_dense_stream(t);
     add_gdn_proj(t);
+    add_head_topk(t);
     add_gr_down(t);
     add_gr_site_deferred(t);
     add_gr_up_mix(t);

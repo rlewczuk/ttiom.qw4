@@ -21,6 +21,10 @@ https://github.com/tenstorrent/tt-metal
   class that keeps the file mapped, with `fmt` and `ttsl::make_cleanup`
   replaced by the standard library and RAII, and with size, dtype, alignment
   and metadata checks added.
+- `src/ops/head_topk/plan.cpp` and `src/ops/head_topk/kernels/scan_common.cpp`
+  (prepended to `writer.cpp` and `helper_scan.cpp`) follow `argmax_float32_greater`
+  from `ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/argmax_common.hpp:120-128`
+  for exact `ttnn::argmax` NaN / ±0 / tie semantics.
 - TT-Metalium and TTNN, the libraries ttiom builds against, are linked, not
   vendored: ttiom uses the installed tt-metal packages, and no other tt-metal
   source is committed to this repository.
@@ -360,6 +364,11 @@ Adapted from `src.ref/tenstorrent/qwen4-35b-p150x1-4` (Apache License 2.0):
   and compact `M_live <= 4` live-row scatter pattern from
   `src/ops/dense_stream/kernels/nmajor_writer.cpp` for multi-block GDN input
   projections.
+- `src/ops/head_topk/kernels/{reader,compute,writer}.cpp` reuse the dual-NoC
+  (`NOC_0` bank-order DRAM weight streaming / `NOC_1` 2-level activation fanout)
+  and `Direct16c` placement from `src/ops/dense_stream/kernels/nmajor_*.cpp` and
+  `src/ops/gdn_proj/kernels/stream_*.cpp` for multi-chunk fused LM head and
+  top-k reduction.
 
 Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
 applicable Apache 2.0 text.
