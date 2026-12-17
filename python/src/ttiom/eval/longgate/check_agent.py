@@ -323,18 +323,24 @@ def run_job_part(ctx: JobContext, job_spec: JobSpec, run: Run) -> dict[str, Any]
             raise RunError(f"{ctx.resolved_paths[ids_key]}: expected 1 segment, got {len(segments)}")
         segment_name, raw_ids = next(iter(segments.items()))
         cuts_doc = json.loads(ctx.resolved_paths[cuts_key].read_text(encoding="utf-8"))
-        selected_cuts = select_cuts(cuts_doc["cuts"], ctx.level)
+        all_cuts = [dict(c) for c in sorted(cuts_doc["cuts"], key=lambda c: int(c["position"]))]
+        selected_cuts = select_cuts(all_cuts, ctx.level)
+        selected_ids = {str(c["cut_id"]) for c in selected_cuts}
+        last_selected = max((i for i, c in enumerate(all_cuts) if str(c["cut_id"]) in selected_ids), default=-1)
+        cuts_to_visit = all_cuts[: last_selected + 1] if last_selected >= 0 else []
         send_ids = _map_tokens(raw_ids, ctx.fake)
 
         score_lines: list[str] = []
         cut_entries: list[dict[str, Any]] = []
 
-        for cut in selected_cuts:
+        for cut in cuts_to_visit:
             cut_id = str(cut["cut_id"])
             pos = int(cut["position"])
+            selected = cut_id in selected_ids
+            if not selected and not (prompt_cache_enabled and ctx.level == "reduced"):
+                continue
             if pos < 2 or pos > len(send_ids):
                 raise RunError(f"{fixture_id} {cut_id}: invalid cut position {pos} for {len(send_ids)} tokens")
-            ref_send = _map_tokens(cut["ref_call_ids"], ctx.fake)
             derived_grammar = derive_post_think_grammar(str(cut["grammar"]))
 
             # 1-token prefill establishes a Prompt Cache Restore Point at pos - 1
@@ -348,7 +354,7 @@ def run_job_part(ctx: JobContext, job_spec: JobSpec, run: Run) -> dict[str, Any]
             )
             ctx.finals.append(pre.final)
 
-            # Greedy post-</think> generation with derived grammar
+            # Greedy post-</think> generation with derived grammar (also establishes prompt_end & generation_end)
             gen = run.engine.generate(
                 tokens=send_ids[:pos],
                 max_tokens=MAX_GEN_TOKENS,
@@ -363,6 +369,23 @@ def run_job_part(ctx: JobContext, job_spec: JobSpec, run: Run) -> dict[str, Any]
             if gen.final is None:
                 raise RunError(f"{fixture_id} {cut_id}: generate ended without final event")
             ctx.finals.append(gen.final)
+            if not selected:
+                # 1-token score flushes the resident Session via PromptCache::forget(session)
+                flush = run.engine.score(
+                    send_ids[:pos] + [send_ids[0]],
+                    id=f"d-{harness}-{depth}-{cut_id}-flush",
+                    timeout=run.left(),
+                    start=pos - 1,
+                )
+                ctx.finals.append(flush.final)
+                if prompt_cache_enabled and flush.final.get("cached_tokens") != pos - 1:
+                    raise RunError(
+                        f"{fixture_id} {cut_id}: flush restored {flush.final.get('cached_tokens')} tokens, "
+                        f"not {pos - 1}"
+                    )
+                continue
+
+            ref_send = _map_tokens(cut["ref_call_ids"], ctx.fake)
             gen_tokens = [t.token for t in gen.tokens]
             finish_reason = gen.final.get("finish_reason")
             scored = score_reply(gen.tokens, cut, encoder=encoder)

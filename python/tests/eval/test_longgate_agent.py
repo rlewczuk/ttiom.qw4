@@ -845,3 +845,250 @@ def test_e2e_longgate_agent_reduced_and_full(tmp_path, monkeypatch):
     assert d_red["256k"]["tool_arg_match_rate"] == 1.0
     assert d_red["256k"]["call_token_kl_vs_base"] == pytest.approx(0.0, abs=1e-12)
     assert d_red["256k"]["call_token_kl_vs_teacher"] == pytest.approx(0.0, abs=1e-6)
+
+
+_CHUNK_SENSITIVE_AGENT_STUB_BODY = """
+import os
+
+stats = {
+    "routed_picks": 4, "hot_picks": 4,
+    "promotions": 0, "promotion_failures": 0, "evictions": 0,
+}
+log_path = os.environ.get("STUB_LOG_PATH")
+rps = {}
+resident = {}
+unflushed = {}
+
+def rp_sig(stream, limit):
+    hist = sorted({h for h in rps.get(stream, []) if h <= limit})
+    stale = sorted({h for h in unflushed.get(stream, []) if h <= limit})
+    return sum(h * (i + 1) for i, h in enumerate(hist)) + sum(h * 1009 for h in stale)
+
+def make_top(target, logp):
+    top = [[target, logp], [(target + 1) % 64 + 3, -2.5]]
+    used = {top[0][0], top[1][0]}
+    tid = 3
+    while len(top) < 64:
+        if tid not in used:
+            top.append([tid, -10.0])
+            used.add(tid)
+        tid += 1
+    return top
+
+for line in sys.stdin:
+    req = json.loads(line)
+    kind = req["type"]
+    rid = req["id"]
+    stream = "-".join(rid.split("-")[:3])
+    cache = req.get("cache") or {}
+    history_end = cache.get("history_end")
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": kind,
+                "id": rid,
+                "len": len(req["tokens"]),
+                "max_tokens": req.get("max_tokens"),
+                "history_end": history_end,
+                "has_grammar": "grammar" in req,
+                "start": req.get("start"),
+            }) + "\\n")
+
+    if kind == "generate":
+        if req.get("max_tokens") == 1:
+            if resident.get(stream):
+                unflushed.setdefault(stream, []).append(int(history_end or len(req["tokens"])))
+            resident[stream] = True
+            if history_end is not None:
+                rps.setdefault(stream, []).append(int(history_end))
+            print(json.dumps({"type": "token", "id": rid, "token": 5, "text": "x", "ms": 0.1}), flush=True)
+            print(json.dumps({"type": "final", "id": rid, "finish_reason": "length",
+                              "prompt_tokens": len(req["tokens"]), "completion_tokens": 1, "stats": stats}), flush=True)
+        else:
+            resident[stream] = True
+            pos = len(req["tokens"])
+            sig = rp_sig(stream, pos - 1)
+            grammar = req.get("grammar", "")
+            assert '<"</think>">' not in grammar, f"unstripped grammar: {grammar}"
+            body_txt = "\\n<function=read_file>\\n<parameter=path>\\na.py\\n</parameter>\\n</function>\\n"
+            reply = [
+                (10, "<tool_call>", True),
+                (100 + (sig % 17), body_txt, False),
+                (12, "</tool_call>", True),
+                (13, "<|im_end|>", True),
+            ]
+            if history_end is not None:
+                rps.setdefault(stream, []).append(int(history_end))
+                rps.setdefault(stream, []).append(int(history_end) + len(reply) - 1)
+            for tid, txt, spec in reply:
+                print(json.dumps({"type": "token", "id": rid, "token": tid, "text": txt, "ms": 0.1, "special": spec}),
+                      flush=True)
+            print(json.dumps({"type": "final", "id": rid, "finish_reason": "stop",
+                              "prompt_tokens": len(req["tokens"]), "completion_tokens": len(reply), "stats": stats}),
+                  flush=True)
+    elif kind == "score":
+        resident[stream] = False
+        toks = req["tokens"]
+        start = req.get("start", 0)
+        sig = rp_sig(stream, start)
+        logp = round(-0.1 - (sig % 97) * 0.001, 6)
+        for p in range(start, len(toks) - 1):
+            tgt = toks[p + 1]
+            print(json.dumps({
+                "type": "score", "id": rid, "pos": p, "target": tgt,
+                "logp": logp, "argmax": tgt, "logp_argmax": logp, "logp_eos": -10.0,
+                "top": make_top(tgt, logp),
+            }), flush=True)
+        print(json.dumps({"type": "final", "id": rid, "finish_reason": "done",
+                          "cached_tokens": start, "positions": len(toks) - 1 - start, "stats": stats}), flush=True)
+"""
+
+
+def test_e2e_longgate_agent_prompt_cache_restore_points(tmp_path, monkeypatch):
+    import json
+
+    import pytest
+
+    from ttiom.eval import cli, longgate
+    from ttiom.eval.longgate.check_agent import MAX_GEN_TOKENS
+
+    from .conftest import STUB_HEAD, write_stub
+
+    prompt_cache_head = STUB_HEAD.replace(
+        '{"type": "ready", "startup_ms": 0.0}',
+        '{"type": "ready", "startup_ms": 0.0, "prompt_cache": {"enabled": True}}',
+    )
+    assert prompt_cache_head != STUB_HEAD
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(data_dir))
+    mpath = _build_synthetic_agent_manifest(tmp_path, data_dir)
+    cached_stub = write_stub(tmp_path / "agent-cached-stub", _CHUNK_SENSITIVE_AGENT_STUB_BODY, head=prompt_cache_head)
+    uncached_stub = write_stub(tmp_path / "agent-uncached-stub", _CHUNK_SENSITIVE_AGENT_STUB_BODY, head=STUB_HEAD)
+
+    def read_log(path):
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    monkeypatch.setattr(longgate, "_REGISTRY", {})
+
+    # 1. Record full baseline with prompt_cache enabled
+    full_log = tmp_path / "full.log.jsonl"
+    monkeypatch.setenv("STUB_LOG_PATH", str(full_log))
+    base_dir = tmp_path / "baseline"
+    rc_full = cli.main(
+        [
+            "longgate",
+            "--level",
+            "full",
+            "--checks",
+            "d",
+            "--record-baseline",
+            "--fake",
+            "--engine",
+            str(cached_stub),
+            "--manifest",
+            str(mpath),
+            "--out",
+            str(base_dir),
+        ]
+    )
+    assert rc_full == 0
+    full_reqs = read_log(full_log)
+    assert not any(r["id"].endswith("-adv") or r["id"].endswith("-flush") for r in full_reqs)
+    full_oc_256k = [r for r in full_reqs if r["id"].startswith("d-opencode-256k-")]
+    # 10 cuts * (pre + gen + score + gscore) = 40 requests
+    assert len(full_oc_256k) == 40
+
+    # 2. Reduced exact run with prompt_cache enabled must advance through skipped Restore Points (cut-004, cut-008)
+    red_cached_log = tmp_path / "red-cached.log.jsonl"
+    monkeypatch.setenv("STUB_LOG_PATH", str(red_cached_log))
+    red_dir = tmp_path / "reduced-cached"
+    rc_red = cli.main(
+        [
+            "longgate",
+            "--level",
+            "reduced",
+            "--class",
+            "exact",
+            "--checks",
+            "d",
+            "--baseline",
+            str(base_dir),
+            "--fake",
+            "--engine",
+            str(cached_stub),
+            "--manifest",
+            str(mpath),
+            "--out",
+            str(red_dir),
+        ]
+    )
+    assert rc_red == 0
+    s_red = json.loads((red_dir / "summary.json").read_text(encoding="utf-8"))
+    assert s_red["verdict"] == "pass"
+    d_red = s_red["checks"]["d"]["by_depth"]["256k"]
+    assert d_red["cuts"] == 16
+    assert d_red["by_harness"]["opencode"]["cuts"] == 8
+    assert d_red["by_harness"]["omp"]["cuts"] == 8
+    assert d_red["call_token_kl_vs_base"] == pytest.approx(0.0, abs=1e-12)
+    budget_by_rule = {row["rule"]: row for row in s_red["budget"]}
+    for harness in ("opencode", "omp"):
+        for kind in ("reply", "score"):
+            assert budget_by_rule[f"exact.d.{harness}.256k.{kind}"]["pass"] is True
+
+    red_cached_reqs = read_log(red_cached_log)
+    for harness in ("opencode", "omp"):
+        h_reqs = [r for r in red_cached_reqs if r["id"].startswith(f"d-{harness}-256k-")]
+        # 8 selected cuts * (pre + gen + score + gscore) + 2 skipped cuts * (pre + gen + flush) = 38
+        assert len(h_reqs) == 38
+        skipped = [r for r in h_reqs if "-cut-004-" in r["id"] or "-cut-008-" in r["id"]]
+        assert [
+            (r["type"], r["id"], r["len"], r["max_tokens"], r["history_end"], r["has_grammar"], r["start"])
+            for r in skipped
+        ] == [
+            ("generate", f"d-{harness}-256k-cut-004-pre", 43, 1, 43, False, None),
+            ("generate", f"d-{harness}-256k-cut-004-gen", 44, MAX_GEN_TOKENS, 44, True, None),
+            ("score", f"d-{harness}-256k-cut-004-flush", 45, None, None, False, 43),
+            ("generate", f"d-{harness}-256k-cut-008-pre", 67, 1, 67, False, None),
+            ("generate", f"d-{harness}-256k-cut-008-gen", 68, MAX_GEN_TOKENS, 68, True, None),
+            ("score", f"d-{harness}-256k-cut-008-flush", 69, None, None, False, 67),
+        ]
+        # Restore Point sequence (prompt_end + generation_end via max_tokens) for reduced matches full exactly
+        full_rps = [
+            (r["history_end"], r["max_tokens"], r["has_grammar"])
+            for r in full_reqs
+            if r["id"].startswith(f"d-{harness}-256k-") and r["history_end"] is not None
+        ]
+        red_rps = [
+            (r["history_end"], r["max_tokens"], r["has_grammar"]) for r in h_reqs if r["history_end"] is not None
+        ]
+        assert red_rps == full_rps
+
+    # 3. Reduced run with prompt_cache disabled must not issue requests for skipped cuts
+    red_uncached_log = tmp_path / "red-uncached.log.jsonl"
+    monkeypatch.setenv("STUB_LOG_PATH", str(red_uncached_log))
+    red_uncached_dir = tmp_path / "reduced-uncached"
+    rc_uncached = cli.main(
+        [
+            "longgate",
+            "--level",
+            "reduced",
+            "--class",
+            "numeric",
+            "--checks",
+            "d",
+            "--baseline",
+            str(base_dir),
+            "--fake",
+            "--engine",
+            str(uncached_stub),
+            "--manifest",
+            str(mpath),
+            "--out",
+            str(red_uncached_dir),
+        ]
+    )
+    assert rc_uncached == 0
+    red_uncached_reqs = read_log(red_uncached_log)
+    assert not any("-cut-004-" in r["id"] or "-cut-008-" in r["id"] for r in red_uncached_reqs)
+    assert not any(r["id"].endswith("-adv") or r["id"].endswith("-flush") for r in red_uncached_reqs)
