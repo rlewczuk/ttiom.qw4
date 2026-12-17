@@ -356,6 +356,10 @@ Adapted from `src.ref/tenstorrent/qwen4-35b-p150x1-4` (Apache License 2.0):
   activation fanout, BF16/FP32 I/O, balanced non-multiple-of-8 `nt` bank
   partitioning, optional TRID-ring with short-job guard, `Spread10` placement,
   and `DeviceZoneScopedN` profiler zones.
+- `src/ops/gdn_proj/kernels/writer.cpp` reuses the 2-level activation fanout
+  and compact `M_live <= 4` live-row scatter pattern from
+  `src/ops/dense_stream/kernels/nmajor_writer.cpp` for multi-block GDN input
+  projections.
 
 Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
 applicable Apache 2.0 text.

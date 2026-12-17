@@ -402,3 +402,25 @@ target_link_libraries(test_ops_gr_write_norm
 ttiom_add_test(NAME op_gr_write_norm_host COMMAND test_ops_gr_write_norm --test-suite=host LABEL host)
 # Device tests for gr_write_norm across all 5 modes, L1/DRAM layouts, live_rows_table, trace replay, and validation.
 ttiom_add_test(NAME op_gr_write_norm_device COMMAND test_ops_gr_write_norm --test-suite=device LABEL device TIMEOUT 180)
+
+# gdn_proj (015-QW4-PERF/OP-GDN-PROJ): coordinated GDN input projection (qkv, z, a, b).
+add_executable(test_ops_gdn_proj
+        test_gdn_proj.cpp
+)
+
+target_include_directories(test_ops_gdn_proj
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_gdn_proj
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_gdn_proj_host COMMAND test_ops_gdn_proj --test-suite=host LABEL host)
+# Device tests for gdn_proj: Qwen shapes Exact match vs ds::Linear & merged a||b, bfp8/bfp4, BankLocalNMajor, L1 out,
+# trace replay, and validation.
+ttiom_add_test(NAME op_gdn_proj_device COMMAND test_ops_gdn_proj --test-suite=device LABEL device TIMEOUT 90)

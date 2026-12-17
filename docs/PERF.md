@@ -1170,6 +1170,27 @@ The program's CBs, semaphores and kernels had a `CoreRangeSet` of one-core range
   - hi ‖ lo for RoPE (−2.5 µs × 10 for q, −4 µs × 10 for the indexer): it needs a stacked scratch, and its gain is under 0.07 ms a step.
   - DRAM-sharded a/b and router rows: `ds-w2` is slower than the merges, or the merges exclude it.
 
+### gdn_proj (`015-QW4-PERF/OP-GDN-PROJ`)
+
+2026-12-17, `ttb1` (Blackhole p150a, 11×10 grid, 8 DRAM banks), commit `fb16c2ab`, `tt-metal` `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, single `device-run` session (`opbench 'gdn_proj/*'`), rotating weights over 30 layers, R 32, K 2,048, qkv 8,192, z 4,096, a 32, b 32 (merged `ab_w` `[2,048, 288]`), HiFi4, `1-min load 1.11 → 1.09`, `io full avg60 0.22 → 0.29`. GB/s is over the unpadded useful weight bytes per layer (50.59 MB for bf16; 27.00 MB for `fused-exact-bfp8` with bfp8_b qkv/z and bf16 a/b). "diff vs `today-ds-qkv`" is the total count of differing bits across qkv, z, a, and b on the same inputs (0: bit-exact).
+
+| bench | median µs | best µs | useful GB/s | diff vs `today-ds-qkv` | notes |
+|---|---:|---:|---:|---:|---|
+| `gdn_proj/today-3calls` | 152.7 | 152.6 | 331.3 | — | interleaved qkv + `ds::Linear` z + merged `ab_w` |
+| `gdn_proj/today-ds-qkv` | 143.0 | 142.9 | 353.8 | 0 | `ds::Linear` qkv + `ds::Linear` z + merged `ab_w` |
+| `gdn_proj/fused-exact` | **113.2** | 113.2 | **447.1** | **0** | default Exact (`in0_block_w = 0`, `m_live = 32`); **0.74×** `today-3calls` |
+| `gdn_proj/fused-exact-m1` | 114.7 | 114.7 | 441.2 | — | `m_live = 1` compact live-face activation fanout |
+| `gdn_proj/fused-exact-bfp8` | **92.3** | 92.1 | 292.4 | — | bfp8_b qkv/z + bf16 a/b (27.0 MB/layer) |
+| `gdn_proj/fused-bw4` | 113.2 | 113.0 | 447.1 | 0 | same cyclic `k_start` as `bw2` (bit-exact) |
+| `gdn_proj/fused-bw8` | 113.2 | 113.1 | 446.9 | 60 | Reordered (`qkv`/`z` `in0_block_w = 8`, `a`/`b` Exact) |
+| `gdn_proj/fused-bw16` | 113.2 | 113.1 | 447.0 | 118 | Reordered (`qkv`/`z` `in0_block_w = 16`, `a`/`b` Exact) |
+| `gdn_proj/fused-bw32` | 113.2 | 113.2 | 447.0 | 142 | Reordered (`qkv`/`z` `in0_block_w = 32`, `a`/`b` Exact) |
+| `gdn_proj/fused-bw64` | 113.2 | 113.1 | 447.1 | 157 | Reordered (`qkv`/`z` `in0_block_w = 64`, `a`/`b` Exact) |
+| `gdn_proj/fused-l1out` | 113.1 | 113.1 | 447.2 | — | L1-interleaved output handoff (`m_live = 1`) |
+| `gdn_proj/fused-nmajor` | 113.3 | 113.3 | 446.5 | — | `BankLocalNMajor` qkv/z + merged `ab_w` (`m_live = 1`) |
+
+- `gdn_proj/fused-exact` meets the ≥ 380 GB/s target with +67.1 GB/s margin (`447.1 GB/s`, `113.2 µs/call`, −39.5 µs/layer vs `today-3calls` = −1.19 ms/step across 30 GDN layers) while staying 100 % bit-exact (0 differing values across qkv, z, a, and b). Larger `in0_block_w` (`bw8`–`bw64`) adds no speed over Exact because the cyclic `k_start` schedule already issues 64 KiB DRAM bursts per core (`DS_PASS_W = 8`, `DS_BLK_K = 4`).
+
 ## Placement sweep (`placement_sweep`)
 
 `placement_sweep` (`test/placement/placement_sweep.cpp`, its replay in `sweep.{hpp,cpp}`, the Host side in `host_emu.{hpp,cpp}`, the reader in `reader_emu.{hpp,cpp}`) replays routing traces (`docs/formats.md` § Routing trace) through `make_policy()`, the engine's own Policies, over a grid of Placement keys, `cache.reserve_mib`, `prefill.chunk_tokens`, Host Cache budgets and reader keys, with an emulated Expert Cache and, with `host.bytes`, an emulated Host Cache, MOE route and reader with a felt-wait cost (§ Three tiers and § Time model below). Host only, no device: ≈ 2 ms per configuration on 8 threads without `host.bytes`, ≈ 3-4 ms with it on a COVERAGE-STUDY speed trace (Speed, below). Routing does not depend on residency, so the picks replay exactly; the replay recomputes every pick's `on_device` (and tier) and the Promotions that follow from it.

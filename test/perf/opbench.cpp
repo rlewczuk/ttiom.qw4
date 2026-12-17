@@ -109,6 +109,7 @@
 #include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gdn_proj.hpp"
 #include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/gr_write_norm.hpp"
@@ -3702,11 +3703,346 @@ void add_gr_write_norm(Table& t) {
     }
 }
 
+void add_gdn_proj(Table& t) {
+    using ttiom::dense::ds::Linear;
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::DenseStreamConfig;
+    using ttiom::ops::DenseStreamLayout;
+    using ttiom::ops::gdn_proj;
+    using ttiom::ops::GdnProjBlock;
+    using ttiom::ops::plan_dense_stream;
+
+    constexpr std::uint32_t K = 2048;
+    constexpr std::uint32_t N_QKV = 8192;
+    constexpr std::uint32_t N_Z = 4096;
+    constexpr std::uint32_t N_HEAD = 32;
+    constexpr std::uint32_t kLayers = 30;
+    constexpr int kReps = 30;
+
+    // Useful weight bytes per layer (unpadded): qkv + z + a + b.
+    constexpr double kBf16Bytes =
+        (double(K) * N_QKV + double(K) * N_Z + 2.0 * double(K) * N_HEAD) * 2.0;  // 50,593,792 B (50.6 MB)
+    constexpr double kBfp8Bytes =
+        (double(K / 32) * (N_QKV / 32) + double(K / 32) * (N_Z / 32)) * 1088.0 + 2.0 * double(K) * N_HEAD * 2.0;
+
+    auto diff_bits_bf16 = [](const Tensor& a, const Tensor& b) -> std::size_t {
+        const auto va = ttnn::to_layout(a, Layout::ROW_MAJOR).to_vector<bfloat16>();
+        const auto vb = ttnn::to_layout(b, Layout::ROW_MAJOR).to_vector<bfloat16>();
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < va.size(); ++i) {
+            std::uint16_t ba = 0, bb = 0;
+            std::memcpy(&ba, &va[i], 2);
+            std::memcpy(&bb, &vb[i], 2);
+            if (ba != bb) {
+                ++n;
+            }
+        }
+        return n;
+    };
+    auto diff_bits_fp32 = [](const Tensor& a, const Tensor& b) -> std::size_t {
+        const auto va = ttnn::to_layout(a, Layout::ROW_MAJOR).to_vector<float>();
+        const auto vb = ttnn::to_layout(b, Layout::ROW_MAJOR).to_vector<float>();
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < va.size(); ++i) {
+            std::uint32_t ba = 0, bb = 0;
+            std::memcpy(&ba, &va[i], 4);
+            std::memcpy(&bb, &vb[i], 4);
+            if (ba != bb) {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    // 1. gdn_proj/today-3calls: interleaved qkv + ds::Linear z + merged ab_w.
+    t.push_back(Bench{
+        .name = "gdn_proj/today-3calls",
+        .reps = kReps,
+        .bytes = kBf16Bytes,
+        .make = [](ttnn::MeshDevice& dev) -> Case {
+            const std::uint32_t banks = dev.allocator()->get_num_banks(BufferType::DRAM);
+            const std::uint32_t n_ab = (banks + 1) * N_HEAD;
+            const auto df = ds::device_facts(dev);
+            const auto zp = ds::plan(K, N_Z, 2, 1, df, DataType::BFLOAT16);
+            const auto z_mc = ds::weight_memory_config(zp, dev);
+            const auto mm_cfg = ttiom::dense::matmul_config(MathFidelity::HiFi4);
+            const auto z_lin = std::make_shared<Linear>(dev, zp, R, MathFidelity::HiFi4, DataType::BFLOAT16);
+
+            const std::uint32_t copies = capped_copies(dev, kLayers, kBf16Bytes);
+            std::vector<Tensor> w_qkv, w_z, w_ab;
+            w_qkv.reserve(copies);
+            w_z.reserve(copies);
+            w_ab.reserve(copies);
+            for (std::uint32_t i = 0; i < copies; ++i) {
+                w_qkv.push_back(zeros(dev, {K, N_QKV}, DataType::BFLOAT16));
+                w_z.push_back(zeros(dev, {K, N_Z}, DataType::BFLOAT16, Layout::TILE, z_mc));
+                w_ab.push_back(zeros(dev, {K, n_ab}, DataType::BFLOAT16));
+            }
+            const Tensor x = rnd(dev, {R, K}, DataType::BFLOAT16);
+            const Tensor o_qkv = zeros(dev, {R, N_QKV}, DataType::BFLOAT16);
+            const Tensor o_z = zeros(dev, {R, N_Z}, DataType::BFLOAT16);
+            const Tensor o_ab = zeros(dev, {R, n_ab}, DataType::FLOAT32);
+            const auto cursor = std::make_shared<std::size_t>(0);
+            return {.run = [=] {
+                (void)o_ab;
+                const std::size_t idx = (*cursor)++ % copies;
+                ttnn::matmul(
+                    x,
+                    w_qkv[idx],
+                    false,
+                    false,
+                    std::nullopt,
+                    DataType::BFLOAT16,
+                    std::nullopt,
+                    std::nullopt,
+                    mm_cfg,
+                    std::nullopt,
+                    std::nullopt,
+                    o_qkv);
+                z_lin->run(x, w_z[idx], o_z);
+                ttnn::matmul(
+                    x,
+                    w_ab[idx],
+                    false,
+                    false,
+                    std::nullopt,
+                    DataType::FLOAT32,
+                    std::nullopt,
+                    std::nullopt,
+                    mm_cfg,
+                    std::nullopt,
+                    std::nullopt,
+                    o_ab);
+            }};
+        },
+    });
+
+    // 2. gdn_proj/today-ds-qkv: ds::Linear qkv + ds::Linear z + merged ab_w.
+    t.push_back(Bench{
+        .name = "gdn_proj/today-ds-qkv",
+        .reps = kReps,
+        .bytes = kBf16Bytes,
+        .make = [](ttnn::MeshDevice& dev) -> Case {
+            const std::uint32_t banks = dev.allocator()->get_num_banks(BufferType::DRAM);
+            const std::uint32_t n_ab = (banks + 1) * N_HEAD;
+            const auto df = ds::device_facts(dev);
+            const auto qp = ds::plan(K, N_QKV, 2, 1, df, DataType::BFLOAT16);
+            const auto zp = ds::plan(K, N_Z, 2, 1, df, DataType::BFLOAT16);
+            const auto q_mc = ds::weight_memory_config(qp, dev);
+            const auto z_mc = ds::weight_memory_config(zp, dev);
+            const auto mm_cfg = ttiom::dense::matmul_config(MathFidelity::HiFi4);
+            const auto q_lin = std::make_shared<Linear>(dev, qp, R, MathFidelity::HiFi4, DataType::BFLOAT16);
+            const auto z_lin = std::make_shared<Linear>(dev, zp, R, MathFidelity::HiFi4, DataType::BFLOAT16);
+
+            const std::uint32_t copies = capped_copies(dev, kLayers, kBf16Bytes);
+            std::vector<Tensor> w_qkv, w_z, w_ab;
+            w_qkv.reserve(copies);
+            w_z.reserve(copies);
+            w_ab.reserve(copies);
+            for (std::uint32_t i = 0; i < copies; ++i) {
+                w_qkv.push_back(zeros(dev, {K, N_QKV}, DataType::BFLOAT16, Layout::TILE, q_mc));
+                w_z.push_back(zeros(dev, {K, N_Z}, DataType::BFLOAT16, Layout::TILE, z_mc));
+                w_ab.push_back(zeros(dev, {K, n_ab}, DataType::BFLOAT16));
+            }
+            const Tensor x = rnd(dev, {R, K}, DataType::BFLOAT16);
+            const Tensor o_qkv = zeros(dev, {R, N_QKV}, DataType::BFLOAT16);
+            const Tensor o_z = zeros(dev, {R, N_Z}, DataType::BFLOAT16);
+            const Tensor o_ab = zeros(dev, {R, n_ab}, DataType::FLOAT32);
+            const auto cursor = std::make_shared<std::size_t>(0);
+            return {.run = [=] {
+                (void)o_ab;
+                const std::size_t idx = (*cursor)++ % copies;
+                q_lin->run(x, w_qkv[idx], o_qkv);
+                z_lin->run(x, w_z[idx], o_z);
+                ttnn::matmul(
+                    x,
+                    w_ab[idx],
+                    false,
+                    false,
+                    std::nullopt,
+                    DataType::FLOAT32,
+                    std::nullopt,
+                    std::nullopt,
+                    mm_cfg,
+                    std::nullopt,
+                    std::nullopt,
+                    o_ab);
+            }};
+        },
+    });
+
+    // 3. Fused variants: exact, exact-m1, exact-bfp8, bw4..bw64, l1out.
+    struct FusedSpec {
+        std::string name;
+        DataType qz_dt;
+        std::uint32_t qz_bw;
+        std::uint32_t m_live;
+        bool l1_out;
+        bool check_diff;
+    };
+    const std::vector<FusedSpec> fused_specs = {
+        {"gdn_proj/fused-exact", DataType::BFLOAT16, 0, 32, false, true},
+        {"gdn_proj/fused-exact-m1", DataType::BFLOAT16, 0, 1, false, false},
+        {"gdn_proj/fused-exact-bfp8", DataType::BFLOAT8_B, 0, 32, false, false},
+        {"gdn_proj/fused-bw4", DataType::BFLOAT16, 4, 32, false, true},
+        {"gdn_proj/fused-bw8", DataType::BFLOAT16, 8, 32, false, true},
+        {"gdn_proj/fused-bw16", DataType::BFLOAT16, 16, 32, false, true},
+        {"gdn_proj/fused-bw32", DataType::BFLOAT16, 32, 32, false, true},
+        {"gdn_proj/fused-bw64", DataType::BFLOAT16, 64, 32, false, true},
+        {"gdn_proj/fused-l1out", DataType::BFLOAT16, 0, 1, true, false},
+    };
+
+    for (const auto& s : fused_specs) {
+        const double bytes = (s.qz_dt == DataType::BFLOAT8_B) ? kBfp8Bytes : kBf16Bytes;
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = kReps,
+            .bytes = bytes,
+            .make = [s, bytes, diff_bits_bf16, diff_bits_fp32](ttnn::MeshDevice& dev) -> Case {
+                const std::uint32_t banks = dev.allocator()->get_num_banks(BufferType::DRAM);
+                const std::uint32_t n_ab = (banks + 1) * N_HEAD;
+                const auto df = ds::device_facts(dev);
+                const auto qp = ds::plan(K, N_QKV, 2, 1, df, DataType::BFLOAT16, s.qz_dt);
+                const auto zp = ds::plan(K, N_Z, 2, 1, df, DataType::BFLOAT16, s.qz_dt);
+                const auto q_mc = ds::weight_memory_config(qp, dev);
+                const auto z_mc = ds::weight_memory_config(zp, dev);
+                const MemoryConfig out_mc = s.l1_out ? ttnn::L1_MEMORY_CONFIG : MemoryConfig{};
+
+                const std::uint32_t copies = capped_copies(dev, kLayers, bytes);
+                std::vector<Tensor> w_qkv, w_z, w_ab;
+                w_qkv.reserve(copies);
+                w_z.reserve(copies);
+                w_ab.reserve(copies);
+                for (std::uint32_t i = 0; i < copies; ++i) {
+                    if (i == 0 && s.check_diff) {
+                        w_qkv.push_back(ttnn::to_memory_config(rnd(dev, {K, N_QKV}, s.qz_dt), q_mc));
+                        w_z.push_back(ttnn::to_memory_config(rnd(dev, {K, N_Z}, s.qz_dt), z_mc));
+                        w_ab.push_back(rnd(dev, {K, n_ab}, DataType::BFLOAT16));
+                    } else {
+                        w_qkv.push_back(zeros(dev, {K, N_QKV}, s.qz_dt, Layout::TILE, q_mc));
+                        w_z.push_back(zeros(dev, {K, N_Z}, s.qz_dt, Layout::TILE, z_mc));
+                        w_ab.push_back(zeros(dev, {K, n_ab}, DataType::BFLOAT16));
+                    }
+                }
+                const Tensor x = rnd(dev, {R, K}, DataType::BFLOAT16);
+                const Tensor o_qkv = zeros(dev, {R, N_QKV}, DataType::BFLOAT16, Layout::TILE, out_mc);
+                const Tensor o_z = zeros(dev, {R, N_Z}, DataType::BFLOAT16, Layout::TILE, out_mc);
+                const Tensor o_ab = zeros(dev, {R, n_ab}, DataType::FLOAT32, Layout::TILE, out_mc);
+                const Tensor o_a = s.l1_out ? zeros(dev, {R, N_HEAD}, DataType::FLOAT32, Layout::TILE, out_mc)
+                                            : ttiom::dense::page_view(o_ab, ttnn::Shape({1, 1, R, N_HEAD}), 0);
+                const Tensor o_b = s.l1_out ? zeros(dev, {R, N_HEAD}, DataType::FLOAT32, Layout::TILE, out_mc)
+                                            : ttiom::dense::page_view(o_ab, ttnn::Shape({1, 1, R, N_HEAD}), banks);
+
+                const auto cursor = std::make_shared<std::size_t>(0);
+                Case cs;
+                cs.run = [=] {
+                    (void)o_ab;
+                    const std::size_t idx = (*cursor)++ % copies;
+                    const std::array<GdnProjBlock, 4> blks = {{
+                        {w_qkv[idx], 0, N_QKV / 32, o_qkv, s.qz_bw},
+                        {w_z[idx], 0, N_Z / 32, o_z, s.qz_bw},
+                        {w_ab[idx], 0, 1, o_a, 0},
+                        {w_ab[idx], banks, 1, o_b, 0},
+                    }};
+                    gdn_proj(x, blks, MathFidelity::HiFi4, s.m_live);
+                };
+                if (s.check_diff) {
+                    const Tensor ref_qkv = zeros(dev, {R, N_QKV}, DataType::BFLOAT16);
+                    const Tensor ref_z = zeros(dev, {R, N_Z}, DataType::BFLOAT16);
+                    const Tensor ref_ab = zeros(dev, {R, n_ab}, DataType::FLOAT32);
+                    const Tensor ref_a = ttiom::dense::page_view(ref_ab, ttnn::Shape({1, 1, R, N_HEAD}), 0);
+                    const Tensor ref_b = ttiom::dense::page_view(ref_ab, ttnn::Shape({1, 1, R, N_HEAD}), banks);
+                    Linear(dev, qp, R, MathFidelity::HiFi4, DataType::BFLOAT16).run(x, w_qkv[0], ref_qkv);
+                    Linear(dev, zp, R, MathFidelity::HiFi4, DataType::BFLOAT16).run(x, w_z[0], ref_z);
+                    ttnn::matmul(
+                        x,
+                        w_ab[0],
+                        false,
+                        false,
+                        std::nullopt,
+                        DataType::FLOAT32,
+                        std::nullopt,
+                        std::nullopt,
+                        ttiom::dense::matmul_config(MathFidelity::HiFi4),
+                        std::nullopt,
+                        std::nullopt,
+                        ref_ab);
+                    cs.against = "today-ds-qkv";
+                    cs.differing = [=]() -> std::size_t {
+                        (void)o_ab;
+                        (void)ref_ab;
+                        const std::array<GdnProjBlock, 4> blks = {{
+                            {w_qkv[0], 0, N_QKV / 32, o_qkv, s.qz_bw},
+                            {w_z[0], 0, N_Z / 32, o_z, s.qz_bw},
+                            {w_ab[0], 0, 1, o_a, 0},
+                            {w_ab[0], banks, 1, o_b, 0},
+                        }};
+                        gdn_proj(x, blks, MathFidelity::HiFi4, s.m_live);
+                        return diff_bits_bf16(o_qkv, ref_qkv) + diff_bits_bf16(o_z, ref_z) +
+                               diff_bits_fp32(o_a, ref_a) + diff_bits_fp32(o_b, ref_b);
+                    };
+                }
+                return cs;
+            },
+        });
+    }
+
+    // 4. gdn_proj/fused-nmajor: BankLocalNMajor qkv + z + merged ab_w, m_live=1, bf16 HiFi4.
+    t.push_back(Bench{
+        .name = "gdn_proj/fused-nmajor",
+        .reps = kReps,
+        .bytes = kBf16Bytes,
+        .make = [](ttnn::MeshDevice& dev) -> Case {
+            const auto info = dense_stream_device_info(dev);
+            const std::uint32_t banks = info.banks;
+            const std::uint32_t n_ab = (banks + 1) * N_HEAD;
+            DenseStreamConfig cfg;
+            cfg.layout = DenseStreamLayout::BankLocalNMajor;
+            const auto qp =
+                plan_dense_stream(K, N_QKV, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+            const auto zp =
+                plan_dense_stream(K, N_Z, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+            const auto q_mc = ttiom::ops::weight_memory_config(qp, dev);
+            const auto z_mc = ttiom::ops::weight_memory_config(zp, dev);
+
+            const std::uint32_t copies = capped_copies(dev, kLayers, kBf16Bytes);
+            std::vector<Tensor> w_qkv, w_z, w_ab;
+            w_qkv.reserve(copies);
+            w_z.reserve(copies);
+            w_ab.reserve(copies);
+            for (std::uint32_t i = 0; i < copies; ++i) {
+                w_qkv.push_back(zeros(dev, {qp.nt_per_bank * 32U, banks * K}, DataType::BFLOAT16, Layout::TILE, q_mc));
+                w_z.push_back(zeros(dev, {zp.nt_per_bank * 32U, banks * K}, DataType::BFLOAT16, Layout::TILE, z_mc));
+                w_ab.push_back(zeros(dev, {K, n_ab}, DataType::BFLOAT16));
+            }
+            const Tensor x = rnd(dev, {R, K}, DataType::BFLOAT16);
+            const Tensor o_qkv = zeros(dev, {R, N_QKV}, DataType::BFLOAT16);
+            const Tensor o_z = zeros(dev, {R, N_Z}, DataType::BFLOAT16);
+            const Tensor o_ab = zeros(dev, {R, n_ab}, DataType::FLOAT32);
+            const Tensor o_a = ttiom::dense::page_view(o_ab, ttnn::Shape({1, 1, R, N_HEAD}), 0);
+            const Tensor o_b = ttiom::dense::page_view(o_ab, ttnn::Shape({1, 1, R, N_HEAD}), banks);
+            const auto cursor = std::make_shared<std::size_t>(0);
+            return {.run = [=] {
+                (void)o_ab;
+                const std::size_t idx = (*cursor)++ % copies;
+                const std::array<GdnProjBlock, 4> blks = {{
+                    {w_qkv[idx], 0, N_QKV / 32, o_qkv, 0},
+                    {w_z[idx], 0, N_Z / 32, o_z, 0},
+                    {w_ab[idx], 0, 1, o_a, 0},
+                    {w_ab[idx], banks, 1, o_b, 0},
+                }};
+                gdn_proj(x, blks, MathFidelity::HiFi4, 1);
+            }};
+        },
+    });
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
     add_qwen_matmuls(t);
     add_dense_stream(t);
+    add_gdn_proj(t);
     add_gr_down(t);
     add_gr_up_mix(t);
     add_gr_write_norm(t);

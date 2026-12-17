@@ -144,6 +144,7 @@ add_subdirectory(src/ops/dense_stream)
 add_subdirectory(src/ops/gr_down)
 add_subdirectory(src/ops/gr_up_mix)
 add_subdirectory(src/ops/gr_write_norm)
+add_subdirectory(src/ops/gdn_proj)
 add_subdirectory(src/ops/gdn_step)
 add_subdirectory(src/ops/qsa_attention)
 
