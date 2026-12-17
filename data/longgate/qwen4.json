@@ -371,6 +371,71 @@
    },
    "root": "data_dir",
    "sha256": "f59b96e7db91d32db0c9154c0be8e66351af3d8d0313a5edd69f04a312b17b55"
+  },
+  "teacher_long_ids": {
+   "host": "ttb1",
+   "path": "teacher-qwen4/long/long.ids.json",
+   "recipe": {
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "xhigh",
+    "ids_u32le_sha256": "9061dec0b23d7d70c3aeb87040431fed7481cecf7868a14f414db01ee09e89a2",
+    "manifest": "data/teacher/qwen4-long.json",
+    "repository": "getmoto/moto",
+    "seed": "ttiom-qwen4-long-1",
+    "target": 262144,
+    "tokens": 263604
+   },
+   "root": "data_dir",
+   "sha256": "09cde4f69507fff720a4df250e5232e6358be2d500cc78455dc07ecea731df44"
+  },
+  "teacher_long_rows": {
+   "host": "ttb1",
+   "path": "teacher-qwen4/long/teacher.tsv",
+   "recipe": {
+    "chunk": 2048,
+    "compute": "fp32",
+    "eos": 248046,
+    "ids_key": "teacher_long_ids",
+    "ids_sha256": "09cde4f69507fff720a4df250e5232e6358be2d500cc78455dc07ecea731df44",
+    "last": null,
+    "qsa": "sparse"
+   },
+   "root": "data_dir",
+   "sha256": "5b544ae23ae2b036492c0f68412f8b4c9d8bcc1b81d185921ca03f2cd68cbb63"
+  },
+  "teacher_set_ids": {
+   "host": "ttb1",
+   "path": "data/teacher/qwen4.ids.json",
+   "recipe": {
+    "command": "ttiom-quality ids --model qwen4",
+    "seg_tokens": 1000,
+    "segments": [
+     "code",
+     "docs",
+     "english",
+     "multilingual",
+     "agent"
+    ],
+    "tokenizer": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+    "version": "v1"
+   },
+   "root": "repo",
+   "sha256": "832ec5bbe7434c504a3bf7691f28be799db64ec8bfebcd74a65795b3d9e2508d"
+  },
+  "teacher_set_rows": {
+   "host": "ttb1",
+   "path": "teacher-qwen4/set/teacher.tsv",
+   "recipe": {
+    "chunk": 2048,
+    "compute": "fp32",
+    "eos": 248046,
+    "ids_key": "teacher_set_ids",
+    "ids_sha256": "832ec5bbe7434c504a3bf7691f28be799db64ec8bfebcd74a65795b3d9e2508d",
+    "last": null,
+    "qsa": "sparse"
+   },
+   "root": "data_dir",
+   "sha256": "86efe081987fdc231bb0784132ada98f284d4c47ce269e11d8f82ca48276b877"
   }
  },
  "version": 1
