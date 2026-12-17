@@ -2,11 +2,16 @@
 
 How to find out what went wrong, or what is slow, on the host and on the Tenstorrent device. Every command here was tried on this project. For the method (feedback loop first, then hypotheses), use skill `diagnosing-bugs`.
 
-Setup assumed below:
+Setup assumed below — run on `ttb1` via `cswremote` (which sources `~/.cswtmp/remote-run/env.sh` automatically; for local invocations, `set -a; . .cswd/machine.env; set +a` per `docs/DEVEL.md`):
 
 ```sh
-set -a; . .cswd/machine.env; set +a            # machine values (AGENTS.md § Environment)
-export TT_METAL_LOGS_PATH=$PWD/build/tt-logs    # otherwise tt-metal writes generated/ into the current directory
+/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 '<command>'
+```
+
+Inside `<command>` (or locally after `set -a; . .cswd/machine.env; set +a`):
+
+```sh
+export TT_METAL_LOGS_PATH=$PWD/build/tt-logs         # otherwise tt-metal writes generated/ into the current directory
 DEV="scripts/device-run --device --timeout 450 --"   # prefix for anything that opens the device
 ```
 
@@ -90,7 +95,8 @@ Rules for every device tool:
 
 ### Device profiler
 
-- The decode segments, op by op, with traces: `segment_profile` and its summarizer (`docs/PERF.md` § Segment profiles); prefill chunks too, with each op's host dispatch time.
+- Shared profiling environment setup, tool availability, and method map: `src/iom.kb/hardware/tenstorrent/prof/README.md`.
+- The decode segments, op by op, with traces: `segment_profile_qwen4` and its summarizer (`docs/PERF.md` § Segment profiles); prefill chunks too, with each op's host dispatch time.
 - `TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DIR=<dir> $DEV <program>`. Always set `TT_METAL_PROFILER_DIR`, in the environment the program starts with (tt-metal reads it in static initializers): the default is `generated/` under the package root (`TT_METAL_HOME`), which is not writable.
 - `scripts/profile-summary <dir>/.logs/profile_log_device.csv`: count, mean and max duration in µs per RISC and zone. `TT_METAL_PROFILER_CPP_POST_PROCESS=1` also prints per-op device durations.
 - Zones in our own kernels: `DeviceZoneScopedN("name")` after `#include "api/debug/kernel_profiler.hpp"` (tt-metal 0.81).

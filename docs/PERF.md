@@ -56,19 +56,19 @@ How to measure and repeat the engine-vs-runner 8,192-id prefill breakdown (`007-
 - **Commands and configuration** (on `ttb1`, `RelWithDebInfo`, `memory.cap_mib=49152`, quiet machine `load1 < 16`, `io full avg60 < 5`, inside `scripts/device-run --device --ram`):
   1. Runner baseline (4 chunks, `P = 0`, profiler off):
      ```sh
-     build/test/perf/test_segment_profile --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+     build/test/perf/test_segment_profile --model "$TTIOM_MODEL" \
        --mode prefill --chunks 4 --profiler off --out "$TTIOM_TMP_DIR/prefill-runner"
      ```
   2. Engine 8k warm (`--runs 2`) and cold (`--runs 1 --cold`):
      ```sh
-     uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+     uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" \
        --runs 2 --set memory.cap_mib=49152 --timeout 1200 --out "$TTIOM_TMP_DIR/prefill-warm"
-     uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+     uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" \
        --runs 1 --cold --set memory.cap_mib=49152 --timeout 1200 --out "$TTIOM_TMP_DIR/prefill-cold"
      ```
   3. CQ back-pressure & pure L1 transfer isolation (`perf.sync_segments=true`):
      ```sh
-     uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+     uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" \
        --runs 1 --set memory.cap_mib=49152 --set perf.sync_segments=true --timeout 1200 \
        --out "$TTIOM_TMP_DIR/prefill-sync"
      ```
@@ -299,7 +299,7 @@ Two checks every QWEN-PERF fix and REMEASURE run against main, beside the Teache
 ### Check 3: long-sample KL at depth (`quality --last`)
 
 ```sh
-ttiom-eval quality --model-dir $TTIOM_QWEN4_MODEL_DIR --teacher-set long --first 129024 --last 2048 --prefix-prefill \
+ttiom-eval quality --model "$TTIOM_MODEL" --teacher-set long --first 129024 --last 2048 --prefix-prefill \
     --configs default --cap-gib 48 --baseline $TTIOM_DATA_DIR/eval/LONG-CHECK-baseline-032fb623-long
 ```
 
@@ -385,13 +385,13 @@ The SSD columns, from the finals (`stream_figures`) and the `reader` diag:
 - `demand_ratio`, the 32-row steps' read efficiency: Σ decode (`demand_bytes` − `stream_bytes`) ÷ Σ decode `demand_offline_bytes`, 1.00 when each distinct Offline Expert is read once a step; null without Offline bytes. Both counts are per call, unlike the `ssd_*` bytes, which are engine-wide since the request's previous call and so also carry other Sessions' chunk reads.
 - `step_time_ratio`: the mean 32-row step time against the time its demand bytes take at the drives' calibrated aggregate rate (Σ `rate_bps` of the `reader` diag): the mean over the finals of decode (`total_ms` − `other_ms`) ÷ `steps`, divided by the mean of their decode (`demand_bytes` − `stream_bytes`) ÷ `steps` ÷ the rate; null without a calibrated rate (`--fake`). The step time leaves out `other_ms`: a decoding Session's `decode_ms` spans the other Sessions' prefill calls run between its steps, and they land there, so `decode_ms ÷ steps` is no 32-row step time while Sessions still prefill.
 
-Example capped run:
+Example capped run (via `cswremote`, which sources `~/.cswtmp/remote-run/env.sh`; locally, `set -a; . .cswd/machine.env; set +a` first):
 
 ```sh
-set -a; . .cswd/machine.env; set +a
-scripts/device-run --device --ram --timeout 7800 -- uv run --project python ttiom-eval batch-speed --sessions 1,32 \
-  --tokens 256 --cap-gib 64 --cores 16 --cold --set host.form=mxfp4 --set placement.policy=tiered \
-  --timeout 7200
+/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 \
+  'scripts/device-run --device --ram --timeout 7800 -- uv run --project python ttiom-eval batch-speed --sessions 1,32 \
+    --tokens 256 --cap-gib 64 --cores 16 --cold --set host.form=mxfp4 --set placement.policy=tiered \
+    --timeout 7200'
 ```
 
 ## Server overhead (`ttiom-eval server-speed`)
@@ -431,7 +431,7 @@ scripts/device-run --device --ram --timeout 3600 -- uv run --project python ttio
 How much a decode layer costs beyond its device work and its Cold Experts: per decode layer step L < 39,
 **gap = `layer_ms`(L) − (A_{L+1} + max(B_L, `cpu_ms`(L)))**, `layer_ms` and `cpu_ms` from the routing trace (`docs/architecture.md` § 1.5), A and B from `perf_layers` (§ Breakdown). A gap near 0 means the Step Thread adds nothing between the segments; the step is then bound by A + max(B, Cold).
 
-- **Two runs**, both `--set reproducible=true` so that their picks match step for step (`set -a; . .cswd/machine.env; set +a` first):
+- **Two runs**, both `--set reproducible=true` so that their picks match step for step (run via `/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 '<cmd>'`, which sources `~/.cswtmp/remote-run/env.sh`; locally, `set -a; . .cswd/machine.env; set +a` first):
   - the reference: `uv run --project python ttiom-eval speed --timeout 1350 --set reproducible=true --set perf.sync_segments=true`; OVERLAP's device times do not depend on the host order, so one reference serves later normal runs of the same device work;
   - the normal run: `… --set reproducible=true --set perf.layer_events=true --set placement.trace=$TTIOM_TMP_DIR/overlap/<name>.trace` (≈ 20 MB a trace).
 - **Run it:** `scripts/overlap-gap --reference <reference report dir> --trace <trace> --events <normal report dir> [--json]` (`python/src/ttiom/eval/gap.py`).
@@ -442,8 +442,8 @@ How much a decode layer costs beyond its device work and its Cold Experts: per d
 
 `hostexp_bench` (`test/host/hostexp_bench.cpp`) times the MXFP4 and BFP8_b Host Forms' `HostKernel` on Coded Pack records (`--form mxfp4`, the default) or on synthetic records in RAM (`--synthetic`).
 
-- **Build and run.** `cmake --build build --target hostexp_bench`, then
-  `set -a; . .cswd/machine.env; set +a; scripts/device-run --device --ram --timeout 900 -- build/test/host/hostexp_bench --cpus 2-15 --stream`.
+- **Build and run.** Run via `cswremote` (sources `~/.cswtmp/remote-run/env.sh`; locally, `set -a; . .cswd/machine.env; set +a` first):
+  `/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 'cmake --build build --target hostexp_bench && scripts/device-run --device --ram --timeout 900 -- build/test/host/hostexp_bench --cpus 2-15 --stream'`.
   It opens no device, but takes both locks so no other locked job shares the machine (unlocked processes still can: check the load lines).
 - **Options.** `--cpus LIST` (repeatable; default `0-15` and `2-15`, a worker on the first CPU of each core but the step and I/O cores): one pinned pool per core set. `--unpinned N` (repeatable, in order with `--cpus`): a pool of N workers that the OS places over the process's affinity at start, no pinning. Each row's `placement` names the L3 groups its CPUs are on (`L3 1`, `L3 0+1 (4+4)`), from `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`, printed at start (on the 9950X: L3 0 = CCD0, CPUs 0–7 and 16–23; L3 1 = CCD1, 8–15 and 24–31). `--seconds S`: time per case. `--cases decode,G,chunk,R`: subset of cases to run. `--stream`: after the cases, the DRAM read ceiling of each core set.
 - **MXFP4 form.** `--form mxfp4 [--cases decode,G,chunk,R]` (default when `--synthetic` is omitted): runs `HostKernel` on O_DIRECT-loaded records from `$TTIOM_MODEL_DIR/coded-pack.gguf` across layers 0, 17, 23 and 25 in turn.
@@ -521,7 +521,7 @@ CACHE's Promotions read through the reader in 4,177,920 B parts (`reader.part_ki
 
 ### Reader calibration (`005-SSD-STREAMING/HOST-TIER/READER-CALIBRATION`)
 
-`ttiom --calibrate-reader --model-dir "$TTIOM_MODEL_DIR"` (`docs/engine.md` § Reader calibration) on `/v/data1`'s 660p (nvme0n1, INTEL SSDPEKNW020T8), the Model Directory's only drive, over `coded-pack.gguf`; 2026-11-20, ttiom `d3d2ca6`, under `scripts/device-run --device --ram`, 5 s per point, 76 s in all. Before: load 5.06, io full avg60 0.14, nvme0n1 read nothing in the 5 s before; after: load 7.59, io full avg60 39.5, the sweep's own reads (nvme0n1 read 95.1 GB during the run, the sweep's points account for 93.8 GB of kept reads plus the dropped last ones, so nothing else read it). GB/s, p50/p99 ms:
+`ttiom --calibrate-reader` (historically run with the retired Model Directory option; current form: `--model "$TTIOM_MODEL"`, `docs/engine.md` § Reader calibration) on `/v/data1`'s 660p (nvme0n1, INTEL SSDPEKNW020T8), the Model Directory's only drive, over `coded-pack.gguf`; 2026-11-20, ttiom `d3d2ca6`, under `scripts/device-run --device --ram`, 5 s per point, 76 s in all. Before: load 5.06, io full avg60 0.14, nvme0n1 read nothing in the 5 s before; after: load 7.59, io full avg60 39.5, the sweep's own reads (nvme0n1 read 95.1 GB during the run, the sweep's points account for 93.8 GB of kept reads plus the dropped last ones, so nothing else read it). GB/s, p50/p99 ms:
 
 | size | QD 1 | QD 2 | QD 4 | QD 8 | QD 16 |
 |---|---|---|---|---|---|
@@ -535,24 +535,27 @@ CACHE's Promotions read through the reader in 4,177,920 B parts (`reader.part_ki
 
 ## Segment profiles (`segment_profile`)
 
-`segment_profile` (`test/perf/segment_profile.cpp`) runs the decode Traced Segments (A_L, B_L, H; `docs/architecture.md` § 6) of the Model Directory's 40-layer stack at `Config{}` (or the `--sessions`/`--context` below), real weights and the real Engram hook, and, in mode `prefill`, eager prefill chunks, under tt-metal's device profiler, and writes a run directory. `python -m ttiom.perf.segment_report` turns it into one row per op and per segment. The runner records what the profiler measures; all the arithmetic is the summarizer's.
+`segment_profile` (`test/perf/segment_profile.cpp`) runs the decode Traced Segments (A_L, B_L, H; `docs/architecture.md` § 6) of the portable GGUF's 40-layer stack at `Config{}` (or the `--sessions`/`--context` below), real weights and the real Engram hook, and, in mode `prefill`, eager prefill chunks, under tt-metal's device profiler, and writes a run directory. `python -m ttiom.perf.segment_report` turns it into one row per op and per segment. The runner records what the profiler measures; all the arithmetic is the summarizer's. Shared profiling environment setup, tool availability, and method map: `src/iom.kb/hardware/tenstorrent/prof/README.md`.
 
-- **The Model** is the manifest's of `--model-dir DIR` (default `$TTIOM_MODEL_DIR`). `ProfileTarget` (`test/model/support/profile_target.hpp`, implemented for Qwen4 in `test/model/support/profile_target.cpp`) wraps `FullStack` at the model defaults (`qwen4.fp32`, `qwen4.kv_format`), the real Engram, and the MoE kit's MXFP4 `MoeStep` with **every Routed Expert Hot** (uniform Usage Profile, written into the run directory, Expert Cache budget `auto`, as `qwen4_moe_all_hot`): the runner fails when a `(layer, expert)` has no slot after the initial load, or when the run made a Cold pick; `config.json` `moe` records the routed, Hot, Host and Offline picks of the run, the largest S_l and the initial load. Prompt ids: `data/teacher/qwen4.ids.json`'s five segments, cyclically. Kinds `gdn` and `qsa` (`layer_types`), `+engram` on layer 1, `head` for H; default selection `layers=0,1,3` (GDN, GDN + Engram, QSA) with H.
+- **The Model** is the portable `qwen4exp` GGUF given by `--model FILE` (default `$TTIOM_MODEL`). `ProfileTarget` (`test/model/support/profile_target.hpp`, implemented for Qwen4 in `test/model/support/profile_target.cpp`) wraps `FullStack` at the model defaults (`qwen4.fp32`, `qwen4.kv_format`), the real Engram, and the MoE kit's MXFP4 `MoeStep` with **every Routed Expert Hot** (uniform Usage Profile, written into the run directory, Expert Cache budget `auto`, as `qwen4_moe_all_hot`): the runner fails when a `(layer, expert)` has no slot after the initial load, or when the run made a Cold pick; `config.json` `moe` records the routed, Hot, Host and Offline picks of the run, the largest S_l and the initial load. Prompt ids: `data/teacher/qwen4.ids.json`'s five segments, cyclically. Kinds `gdn` and `qsa` (`layer_types`), `+engram` on layer 1, `head` for H; default selection `layers=0,1,3` (GDN, GDN + Engram, QSA) with H.
 
 ### Preparing a run
 
 - A build configured from the `default` preset (`grep CMAKE_BUILD_TYPE build/CMakeCache.txt` shows `RelWithDebInfo`; any other build type makes the runner exit 2 before it opens the device), against the installed RelWithDebInfo tt-metal packages (Tracy and the device profiler are compiled in; `dpkg-query -W tt-metalium`).
-- The Tracy tools are in `$TRACY_BIN_DIR` (machine.env: `$TT_METAL_SRC/build_RelWithDebInfo/tools/profiler/bin`); the summarizer needs it for runs with `--tracy`.
+- The Tracy tools are in `$TRACY_BIN_DIR` (set by `~/.cswtmp/remote-run/env.sh` on `ttb1` and `beha` to `$TT_METAL_SRC/build_RelWithDebInfo/tools/profiler/bin`, checked via `../iom.kb/hardware/tenstorrent/prof/scripts/env-check`); the summarizer needs it for runs with `--tracy`.
 - A quiet machine, no other device job (both locks: the ctest entry takes them).
-- `cmake --build build --target test_segment_profile`, then `set -a; . .cswd/machine.env; set +a` and (`segment_profile` passes `--model-dir "$TTIOM_QWEN4_MODEL_DIR"`; `segment_profile_qwen4` passes `--mode all`):
+- Run via `cswremote` (which sources `~/.cswtmp/remote-run/env.sh`; locally, `set -a; . .cswd/machine.env; set +a` first, `docs/DEVEL.md`). `segment_profile_qwen4` passes `--tracy --model "$TTIOM_MODEL" --mode all`:
 
 ```sh
-# profiled, the default selection (the ctest entry passes --tracy)
-scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^segment_profile$' -V
+# build and run profiled, the default selection (the ctest entry passes --tracy)
+/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 \
+  "cmake --build build --target test_segment_profile && scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^segment_profile_qwen4$' -V"
 # the same with the profiler off: wall times only, the baseline of the profiler's overhead
-TTIOM_SEGMENT_PROFILE_ARGS='--profiler off' scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^segment_profile$' -V
+/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 \
+  "TTIOM_SEGMENT_PROFILE_ARGS='--profiler off' scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^segment_profile_qwen4$' -V"
 # the summarizer, on the profiled run directory with the profiler-off one as baseline
-uv run --project python python -m ttiom.perf.segment_report <profiled dir> --baseline <off dir> [--top 30]
+/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run --no-sync ttb1 \
+  'uv run --project python python -m ttiom.perf.segment_report <profiled dir> --baseline <off dir> [--top 30]'
 ```
 
 Other options go in `TTIOM_SEGMENT_PROFILE_ARGS` (split on spaces, after the entry's own), so every run passes through the ctest entry and its failure on tt-metal's dropped-marker warning. Each run ends with `segment_profile: <dir> (<n> profiled programs)`. The run directories stay until removed by hand (`rm -r $TTIOM_TMP_DIR/segment-profile/<stamp>`); `scripts/clean-tmp` does not know them.
@@ -571,7 +574,7 @@ Other options go in `TTIOM_SEGMENT_PROFILE_ARGS` (split on spaces, after the ent
 - `--profiler on|off` (on). Off unsets every profiler variable below and ignores `--tracy`.
 - `--tracy`: runs `$TRACY_BIN_DIR/tracy-capture -o <dir>/run.tracy -f -p $TRACY_PORT` beside the runner; it ends after the runner exits. `TRACY_PORT` and `TRACY_SYMBOL_OFFLINE_RESOLVE=1` must be in the environment at start: the ctest entry sets them (port 8786).
 - `--out DIR` (default `$TTIOM_TMP_DIR/segment-profile/<YYYYmmdd-HHMMSS>`), `--program-support N` (20000: `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT`, the programs a core can record between two reads; a Qwen4 step is 14,128 and a prefill chunk ≈ 8.9k since PREFILL-MOE-COMBINE (8,878–8,944, 2026-12-12), so the default holds one chunk; a new value recompiles the kernels once).
-- `--list` prints the selection with each layer's kind and exits without opening the device (it reads the Model Directory's manifest and Device Pack header).
+- `--list` prints the selection with each layer's kind and exits without opening the device (it reads only the portable GGUF header via `--model "$TTIOM_MODEL"`).
 
 The profiled run sets `TT_METAL_DEVICE_PROFILER`, `TT_METAL_PROFILER_TRACE_TRACKING`, `TT_METAL_PROFILER_CPP_POST_PROCESS`, `TT_METAL_PROFILER_MID_RUN_DUMP` (without it a read only collects and nothing is reported until the device closes), `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT`, `TT_METAL_PROFILER_DIR=<dir>/profiler`, `TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY`, `TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES` (`profile_log_device.csv`, every marker of every core, would be 22.7 GB), `TTNN_OP_PROFILER` (op names, and op attributes under Tracy) and `TT_METAL_PROFILER_NO_CACHE_OP_INFO` (one full op message per call, so each call's attributes are its own; a cached message names only the op's hash, which leaves the shapes out, and some ops share a hash between the chunk's 2,048 rows and the decode's 32). tt-metal reads `TT_METAL_PROFILER_DIR` in static initializers, so the runner sets them and runs itself again. Open's eager warm-ups would overflow the buffers too: the runner's MoE hook (a forwarding decorator over the target's hook) reads the profiler after every second eager B_L during open and the prefill warm-up chunk (never inside a capture; a replay calls no hook).
 
@@ -663,13 +666,15 @@ For the decode modes the printout adds the replay host overhead (median, range) 
 `opbench` (`test/perf/opbench.cpp`) times alternative configurations of one TTNN or ttiom op at the decode segments' shapes (R = 32), without the device profiler and without a model: a before/after of one op in under a minute, where `segment_profile` needs a whole profiled run.
 
 - **How it times.** Each bench builds its tensors (random inputs; weights and outputs zeros: a matmul's time does not depend on the values; `mxfp4_matmul/*` use real Coded Form pages, so their checks mean something), runs the call eagerly twice (compile, validate), captures `reps` calls in one trace and replays it 6 times, timing each replay on the host clock around `execute_trace` + `Finish`. The first replay is dropped; the median and the best of the other 5, ÷ reps, are the time per call. So a call's time includes the in-trace dispatch gap before it, as an op's share of a segment does; the one fixed overhead per replay (≈ 33 µs, § Segment profiles' `host_us`) is spread over the reps. The device is opened as the engine opens it (`dense::open_device(DeviceConfig{})`: its L1 layout, 256 MiB trace region, 2 CQs).
-- **Build and run.** `cmake --build build --target opbench`, then on a quiet machine, `set -a; . .cswd/machine.env; set +a` and:
+- **Build and run.** On a quiet machine via `cswremote` (which sources `~/.cswtmp/remote-run/env.sh`; locally, `set -a; . .cswd/machine.env; set +a` first):
 
 ```sh
-build/test/perf/opbench --list                  # every bench: name, reps, weight bytes; never opens the device
-build/test/perf/opbench --list 'qwen_*'         # a selection
-scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V                 # all
-TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V
+/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 \
+  "cmake --build build --target opbench && build/test/perf/opbench --list 'qwen_*'"   # list; never opens the device
+/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 \
+  "scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V"                 # all
+/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 \
+  "TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V"
 ```
 
   The ctest entry (`model` label, both locks, opt-in) passes `TTIOM_OPBENCH_ARGS` (split on spaces). Arguments: `fnmatch` globs on the names (none: all; one that matches nothing exits 2), `--list`, `--reps N` (every selected bench's reps), `--help`.
@@ -680,7 +685,7 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 
 ### Qwen dense (`007-QWEN4-35B/QWEN-PERF/FIXES/DENSE-DS-CONFIGS`)
 
-The `qwen_*` families: Qwen's dense weight matmuls at the default Device Pack's weight dtypes (BF16 or BFP8_b) and the stages' x, out and fidelity under the default `qwen4.fp32` (`today`: the stage's `ttnn::matmul` on the interleaved weight; `ds-w<r>-reshard`: `ds::Linear` with in0 planned at x's dtype; `prefill-today`, `prefill-unshard-w<r>` at 2,048 rows). `qwen_se_gate_up` is gate_proj and up_proj in one call (x resharded once). `qwen_head/ds-<c>chunks-w<r>` is `lm_head` [2,048, 248,320] BFP8_b, fp32 out, as `head.cpp` runs it: each chunk's output copied back into its page view of one logits tensor (`today` = 5 chunks, 2 readers). `-bw<n>` variants override `ds::plan`'s `in0_block_w` (measure-only).
+The `qwen_*` families: Qwen's dense weight matmuls at the retired pre-GGUF pack's weight dtypes (BF16 or BFP8_b) and the stages' x, out and fidelity under the default `qwen4.fp32` (`today`: the stage's `ttnn::matmul` on the interleaved weight; `ds-w<r>-reshard`: `ds::Linear` with in0 planned at x's dtype; `prefill-today`, `prefill-unshard-w<r>` at 2,048 rows). `qwen_se_gate_up` is gate_proj and up_proj in one call (x resharded once). `qwen_head/ds-<c>chunks-w<r>` is `lm_head` [2,048, 248,320] BFP8_b, fp32 out, as `head.cpp` runs it: each chunk's output copied back into its page view of one logits tensor (`today` = 5 chunks, 2 readers). `-bw<n>` variants override `ds::plan`'s `in0_block_w` (measure-only).
 
 2026-12-12, ttiom `d9435e8d`, 74 benches in 50 s, load 13.3 → 12.1, io full avg60 17.5 → 17.8 (io above the quiet threshold: another job's reads; every `today` within 1 % of PROFILE's job 2). µs per call (median); calls per Decode step and per prefill chunk; **bold**: the table's readers.
 
@@ -1196,10 +1201,10 @@ The program's CBs, semaphores and kernels had a `CoreRangeSet` of one-core range
 `placement_sweep` (`test/placement/placement_sweep.cpp`, its replay in `sweep.{hpp,cpp}`, the Host side in `host_emu.{hpp,cpp}`, the reader in `reader_emu.{hpp,cpp}`) replays routing traces (`docs/formats.md` § Routing trace) through `make_policy()`, the engine's own Policies, over a grid of Placement keys, `cache.reserve_mib`, `prefill.chunk_tokens`, Host Cache budgets and reader keys, with an emulated Expert Cache and, with `host.bytes`, an emulated Host Cache, MOE route and reader with a felt-wait cost (§ Three tiers and § Time model below). Host only, no device: ≈ 2 ms per configuration on 8 threads without `host.bytes`, ≈ 3-4 ms with it on a COVERAGE-STUDY speed trace (Speed, below). Routing does not depend on residency, so the picks replay exactly; the replay recomputes every pick's `on_device` (and tier) and the Promotions that follow from it.
 
 - **Record a trace.** A speed run with `--set placement.trace=<file>`, e.g. `uv run --project python ttiom-eval speed --timeout 1350 --set placement.trace=$TTIOM_DATA_DIR/eval/policy-tune/base-1.trace` (≈ 15 MB; the trace's cost is within the run-to-run spread). Note the run's `ready.cache_slots` (`grep cache_slots <report>/default/engine.stderr.jsonl`) and its `--set` overrides.
-- **Run it.** `cmake --build build --target placement_sweep`, then `set -a; . .cswd/machine.env; set +a` and the commands below. Pass the traced run's own overrides of `placement.strata.*`, `prefill.chunk_tokens` and `cache.reserve_mib` as `--set K=V`, as `ttiom-eval` took them (e.g. `--set placement.strata.max_inflight=8` for a trace recorded at Strata's 8): they are the base row, the trace's chunk and reserve, and what every grid row overrides. Without them the base row is the engine's defaults, and a trace recorded with other values is validated against the wrong configuration.
+- **Run it.** Run via `/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/<Issue ID>/ttiom.qw4 run ttb1 'cmake --build build --target placement_sweep && …'` (sources `~/.cswtmp/remote-run/env.sh`; locally, `set -a; . .cswd/machine.env; set +a` first) with the commands below. Pass the traced run's own overrides of `placement.strata.*`, `prefill.chunk_tokens` and `cache.reserve_mib` as `--set K=V`, as `ttiom-eval` took them (e.g. `--set placement.strata.max_inflight=8` for a trace recorded at Strata's 8): they are the base row, the trace's chunk and reserve, and what every grid row overrides. Without them the base row is the engine's defaults, and a trace recorded with other values is validated against the wrong configuration.
   - `build/test/placement/placement_sweep --trace T --slots N --summarize`: the trace's own numbers: whole and decode Hot share, swaps decided per decode token and per second, their Result delays, the fit of decode `cpu_ms` per layer on its Cold picks, per-layer decode hit rates. Use it on every traced run: the report's `hot_share` is over the whole request (≈ 97 % prefill picks), the decode share only the trace has.
   - `build/test/placement/placement_sweep --trace T --slots N --grid G.json --out F.tsv`: one row per configuration, the base row (`--set`) first. `G.json` holds a list per key, e.g. `{"decay": [0.5, 0.9], "max_inflight": [8, 16], "cache.reserve_mib": [600, 500], "placement.policy": ["static", "strata"]}`; the grid is their Cartesian product. Keys (grid and `--set`): every key `parse_config` takes, by its dotted name (`placement.policy`, `placement.strata.*` also without the prefix, `placement.profile.*` and `placement.trace`, which change nothing in a replay: the profile is `--profile`), and `prefill.chunk_tokens`, `cache.reserve_mib`, `host.bytes`, `host.form`, `host.reserve_floor`, `io.drives`, `io.link_gbps`, `io.free_swaps`, `io.fill` (§ Time model; they change nothing without `host.bytes`). Values are JSON scalars: a number, `true`/`false` or a string (`--set placement.policy=static`). An unknown key or a value its key refuses (parse_config's checks for the placement keys) is refused, naming the key.
-  - Options: `--profile P` (default `$TTIOM_MODEL_DIR/usage-profile.shipped`: speed runs, and every Reproducible Mode run, read the shipped profile only), `--model-dir D` (default `$TTIOM_MODEL_DIR`), `--mode recorded` (residency and Results from the trace itself: exact while the replay decides the trace's Promotions, so only at the trace's own configuration; the `diverged_tick` column says where it stops), `--io START,LATENCY,MS_PER_MIB` (the emulated queue; default fitted from each trace), `--cold A,B` (the felt wait's Cold fit instead of each trace's own `fit_cold`), `--threads N` (8). `--trace [CATEGORY:]T` may be repeated (same layers, experts and picks, else refused; the category is the text before the first `:` when it has no `/`, else the file's stem): one output row per configuration and category, `all` (every trace pooled: counts and sums added, so a per-token value is a ratio of pooled sums, not a mean of the traces') first, then, with two traces or more, each category in first-given order; `pred_*` use the Cold fit of the category's first trace. `--summarize` also prints each trace's summed `layer_ms` per token of decode, score and prompt steps of ≤ 32 rows (the measured side of the felt-wait validation).
+  - Options: `--profile P` (default `$TTIOM_MODEL_DIR/usage-profile.shipped`: speed runs, and every Reproducible Mode run, read the shipped profile only), `--model M` (default `$TTIOM_MODEL`), `--mode recorded` (residency and Results from the trace itself: exact while the replay decides the trace's Promotions, so only at the trace's own configuration; the `diverged_tick` column says where it stops), `--io START,LATENCY,MS_PER_MIB` (the emulated queue; default fitted from each trace), `--cold A,B` (the felt wait's Cold fit instead of each trace's own `fit_cold`), `--threads N` (8). `--trace [CATEGORY:]T` may be repeated (same layers, experts and picks, else refused; the category is the text before the first `:` when it has no `/`, else the file's stem): one output row per configuration and category, `all` (every trace pooled: counts and sums added, so a per-token value is a ratio of pooled sums, not a mean of the traces') first, then, with two traces or more, each category in first-given order; `pred_*` use the Cold fit of the category's first trace. `--summarize` also prints each trace's summed `layer_ms` per token of decode, score and prompt steps of ≤ 32 rows (the measured side of the felt-wait validation).
 - **The model.** Slot counts follow from `--slots` by Strata's rule on `docs/architecture.md` § 5.1's slot bytes (`cache_bytes_for_total`); a reserve or chunk candidate moves the budget by the reserve's MiB, the prefill activations' R-proportional bytes and the KV rings' rows, then repeats MOE's sizing loop (`settle`); its prefill chunks stay the trace's. The emulated cache is one FIFO queue on the trace clock: a Promotion enters at its tick's time and finishes at max(enter + latency, previous finish + its MiB × ms per MiB), is resident from the first step that begins after that, and its Result goes to that step's tick; the fit takes the throughput from the median `queue_ms` spacing per MiB between successive Results and the latency from the median `read_ms + upload_ms` of a swap. It knows nothing of the write gate (uploads only while a layer's Cold job runs), nor of what Promotion traffic costs the Cold Experts and the device. The `pred_*` columns assume decode `cpu_ms` is linear in the Cold picks (the trace's least-squares fit).
 - **Three tiers** (`host.*`). With `host.bytes` (a run's `memory_ledger.host_cache.bytes`) the row's Host classes are `placement::host_classes` over the records' slot bytes (MXFP4 or BFP8_b Coded Pack records, single uniform class for Qwen4); `host.reserve_floor` (default 18) per class. Without `host.bytes` nothing of this runs: every pick off the device is `host` and every column keeps its value.
   - **Emulated Host Cache and route** (`host_emu.{hpp,cpp}`, transcribed from `src/hostcache/host_cache.cpp` and `src/moe/moe_step.cpp` with `strata_oracle.py`'s `HostCacheEmu`/`MoeRoute` as the map; `docs/architecture.md` § 10.3, § 10.6, § 10.7): slots per class (free, loading, transient, resident), the reuse order (never used, the freed FIFO, the lingering FIFO oldest release first, then within a step the computed transients coldest first by the last tick's `heat()`), `Tick.transients`, the Decisions applied as `HostCache::apply` does; per layer the split (device, a Host slot with lingering hits touched back and loading slots joined, else Offline), leases in ascending id, later waves over the leased slots coldest first, the lingering-hit chain heads, `end_waves`; a chunk step (> 32 rows) streams through `host.reserve_floor` slots per class without displacing residents. A step without decode or score rows releases its transients without the Policy, as MOE does. Tail flags per expert from `tail_set` and `tail_clear`, applied first; `check` refuses a Host eviction of a tail, as the Host Cache does.
@@ -1229,8 +1234,8 @@ The program's CBs, semaphores and kernels had a `CoreRangeSet` of one-core range
 
 2026-12-11/12. Main was a5611990, built in a scratch worktree. The leaf was built at 6acbc550 on its branch, merged as 03c7d860 (`docs/architecture.md` § 5.4 compact variant, § 6.1 B_L variants). Same tt-metal packages 670c211f1e for both. Each run went through `scripts/device-run --device --ram` after the quiet gate. Every run, with its command, load and io, is in the Issue's `runs-log.md`.
 
-Qwen all-Hot at 1 Session, ASSEMBLY run 1′'s command:
-- `ttiom-eval speed --model-dir $TTIOM_QWEN4_MODEL_DIR --cap-gib 128 --ids …/speed-prompt-qwen4.ids.json`, or `--prompt-tokens 32768`;
+Qwen all-Hot at 1 Session, ASSEMBLY run 1′'s command (historically run with the retired Model Directory option; current form: `--model "$TTIOM_MODEL"`):
+- `ttiom-eval speed --model "$TTIOM_MODEL" --cap-gib 128 --ids …/speed-prompt-qwen4.ids.json`, or `--prompt-tokens 32768`;
 - `ttiom-eval quality --configs default`, against ASSEMBLY run 4's rows;
 - `segment_profile_qwen4` in decode step mode (`--profiler off --mode step`, then profiled `--segments layers=0,3`).
 
@@ -1268,9 +1273,9 @@ Closing measurement of `007-QWEN4-35B/QWEN-PERF` on `main` `7c58c1c0` (clean Rel
 
 ### Speed and `perf::Breakdown` (before vs after FIXES)
 
-Command (`mxfp4` default, `--cap-gib 48` for `ttb1`'s 60 GiB RAM vs `beha`'s `--cap-gib 128`):
+Command (`mxfp4` default, `--cap-gib 48` for `ttb1`'s 60 GiB RAM vs `beha`'s `--cap-gib 128`; historically run with the retired Model Directory option, shown with current `--model "$TTIOM_MODEL"`):
 ```sh
-uv run --project python ttiom-eval speed --model-dir "$TTIOM_QWEN4_MODEL_DIR" \
+uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" \
   --ids python/src/ttiom/eval/data/qwen4/speed-prompt.ids.json \
   --cap-gib 48 --cores 16 --runs 3 --timeout 1800 \
   --out "$TTIOM_DATA_DIR/eval/QWEN-PERF-REMEASURE-run1-speed"
