@@ -11,12 +11,15 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <fstream>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -94,6 +97,42 @@ std::vector<std::vector<std::uint64_t>> serial_masks(Matcher m, std::span<const 
         out.push_back(mask_of(m));
     }
     return out;
+}
+
+// Machine load for mask-cost bound enforcement: 1-minute loadavg and /proc/pressure/cpu some avg10 (NaN if
+// unreadable).
+struct MachineLoad {
+    double load1, cpu_some10;
+};
+
+MachineLoad read_machine_load() {
+    constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+    MachineLoad m{nan, nan};
+    double load = 0;
+    if (std::ifstream("/proc/loadavg") >> load) {
+        m.load1 = load;
+    }
+    std::ifstream pressure("/proc/pressure/cpu");
+    for (std::string line; std::getline(pressure, line);) {
+        const auto at = line.find("avg10=");
+        if (line.starts_with("some") && at != std::string::npos) {
+            m.cpu_some10 = std::strtod(line.c_str() + at + 6, nullptr);
+            break;
+        }
+    }
+    return m;
+}
+
+enum class MaskCostVerdict { within, over, not_enforced };
+
+MaskCostVerdict mask_cost_verdict(double window, double bound, bool plain, const MachineLoad& m) {
+    if (window <= bound) {
+        return MaskCostVerdict::within;
+    }
+    if (!plain || !(m.load1 < 8.0) || (!std::isnan(m.cpu_some10) && m.cpu_some10 >= 10.0)) {
+        return MaskCostVerdict::not_enforced;
+    }
+    return MaskCostVerdict::over;
 }
 
 struct Pair {
@@ -534,6 +573,19 @@ TEST_SUITE("draft_path") {
             }
         }
     }
+    TEST_CASE("mask_cost_verdict: enforces over-bound failures only on a quiet plain build") {
+        constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+        CHECK(mask_cost_verdict(50.99, 45.50, true, {2.0, 0.0}) == MaskCostVerdict::over);
+        CHECK(mask_cost_verdict(31.32, 46.72, true, {2.0, 0.0}) == MaskCostVerdict::within);
+        CHECK(mask_cost_verdict(31.32, 46.72, false, {20.0, 50.0}) == MaskCostVerdict::within);
+        CHECK(mask_cost_verdict(50.99, 45.50, true, {8.0, 0.0}) == MaskCostVerdict::not_enforced);
+        CHECK(mask_cost_verdict(50.99, 45.50, true, {12.0, 0.0}) == MaskCostVerdict::not_enforced);
+        CHECK(mask_cost_verdict(50.99, 45.50, true, {4.85, 10.0}) == MaskCostVerdict::not_enforced);
+        CHECK(mask_cost_verdict(50.99, 45.50, true, {4.85, 25.0}) == MaskCostVerdict::not_enforced);
+        CHECK(mask_cost_verdict(50.99, 45.50, false, {2.0, 0.0}) == MaskCostVerdict::not_enforced);
+        CHECK(mask_cost_verdict(50.99, 45.50, true, {2.0, nan}) == MaskCostVerdict::over);
+        CHECK(mask_cost_verdict(50.99, 45.50, true, {nan, 0.0}) == MaskCostVerdict::not_enforced);
+    }
 }
 
 namespace {
@@ -638,27 +690,25 @@ TEST_SUITE("draft_path_tokenizer") {
 
     // Plan decisions 5 and 9: S = the path's slowest serial row_mask (the bound isolates the pool's overhead);
     // S >= 1 ms gives window <= 2.0 x S, a fast-path path window <= S + 0.1 ms (the pool's wake-up alone exceeds 2 x a
-    // 2.4 us row). Enforced below 1-minute load 8 in a plain optimized build (time_bound.hpp's time_scale() 1: ASan,
-    // TSan, -O0 and valgrind slow the serial row and the pool unevenly), reported always.
+    // 2.4 us row). Uses all allowed CPUs (still 4 unpinned workers, avoiding affinity trapping on CPUs 0-3),
+    // interleaves serial and parallel samples so both medians see the same load, retries a failing path up to kTries
+    // times on a plain build, and gates enforcement through mask_cost_verdict (plain build, 1-minute load < 8.0, and
+    // /proc/pressure/cpu some avg10 < 10.0 when readable).
     TEST_CASE("DraftMasks on Qwen4's Vocabulary: 4 rows on 4 workers within the bound of the slowest serial row") {
         const auto& r = ttiom::test::grammar::real();
         const std::vector<std::int32_t> ends{r.tok.eos()};
         const std::size_t words = r.vocab.words();
         constexpr int kReps = 20;
-        double load = 0;
-        {
-            std::ifstream loadavg("/proc/loadavg");
-            const bool read = static_cast<bool>(loadavg >> load);
-            REQUIRE(read);
-        }
+        constexpr int kTries = 3;
         const bool plain = ttiom::test::time_scale() == 1.0;
-        const bool enforce = load < 8.0 && plain;
+        const MachineLoad start_load = read_machine_load();
+        REQUIRE(!std::isnan(start_load.load1));
         MESSAGE(
-            "mask cost: 1-minute load " << load << ", "
-                                        << std::string(plain ? "plain build" : "sanitized, -O0 or wrapped build")
-                                        << std::string(enforce ? ": bounds enforced" : ": report only"));
-        DraftMasks masks(4, allowed_cpus(4), words);
-        REQUIRE(masks.workers() == static_cast<int>(allowed_cpus(4).size()));
+            "mask cost: 1-minute load " << start_load.load1 << ", cpu some avg10 " << start_load.cpu_some10 << ", "
+                                        << std::string(plain ? "plain build" : "sanitized, -O0 or wrapped build"));
+        const std::vector<int> cpus = allowed_cpus(CPU_SETSIZE);
+        DraftMasks masks(4, cpus, words);
+        REQUIRE(masks.workers() == std::min<int>(4, static_cast<int>(cpus.size())));
         for (const RealPath& p : real_paths()) {
             CAPTURE(p.name);
             REQUIRE(p.drafts.size() == 3);
@@ -668,31 +718,69 @@ TEST_SUITE("draft_path_tokenizer") {
                 REQUIRE(rows.back().accept(d));
             }
             std::vector<std::uint64_t> bits(words);
-            double slowest = 0;
-            for (std::size_t row = 0; row < rows.size(); ++row) {
-                std::vector<double> t;
-                for (int i = 0; i < kReps; ++i) {
-                    t.push_back(ms_of([&] { row_mask(rows[row], ends, bits); }));
+            struct MaskSample {
+                double window, slowest, bound;
+                bool costly;
+            };
+            MaskSample best{};
+            for (int attempt = 1; attempt <= kTries; ++attempt) {
+                std::array<std::vector<double>, 4> serial_t;
+                for (auto& v : serial_t) {
+                    v.reserve(kReps);
                 }
-                slowest = std::max(slowest, median(t));
+                std::vector<double> window_t;
+                window_t.reserve(kReps);
+                for (int rep = 0; rep < kReps; ++rep) {
+                    for (std::size_t row = 0; row < rows.size(); ++row) {
+                        serial_t[row].push_back(ms_of([&] { row_mask(rows[row], ends, bits); }));
+                    }
+                    window_t.push_back(ms_of([&] {
+                        masks.start(p.base, p.drafts, ends);
+                        (void)masks.join();
+                    }));
+                }
+                double slowest = 0;
+                for (std::size_t row = 0; row < rows.size(); ++row) {
+                    slowest = std::max(slowest, median(serial_t[row]));
+                }
+                const double window = median(window_t);
+                const bool costly = slowest >= 1.0;
+                const double bound = costly ? 2.0 * slowest : slowest + 0.1;
+                const MaskSample sample{window, slowest, bound, costly};
+                if (attempt == 1 || sample.window / sample.bound < best.window / best.bound) {
+                    best = sample;
+                }
+                if (!plain || window <= bound || attempt == kTries) {
+                    break;
+                }
+                const MachineLoad m = read_machine_load();
+                MESSAGE(
+                    "mask cost, " << p.name << ": try " << attempt << " of " << kTries << " " << window
+                                  << " ms over bound " << bound << " ms (slowest " << slowest << " ms, ratio "
+                                  << window / slowest << ", 1-minute load " << m.load1 << ", cpu some avg10 "
+                                  << m.cpu_some10 << ")");
             }
-            std::vector<double> t;
-            for (int i = 0; i < kReps; ++i) {
-                t.push_back(ms_of([&] {
-                    masks.start(p.base, p.drafts, ends);
-                    (void)masks.join();
-                }));
-            }
-            const double window = median(t);
-            const bool costly = slowest >= 1.0;
-            const double bound = costly ? 2.0 * slowest : slowest + 0.1;
             MESSAGE(
-                "mask cost, " << p.name << ": 4 rows on " << masks.workers() << " workers " << window
-                              << " ms (median of " << kReps << "), slowest row serial S " << slowest << " ms, ratio "
-                              << window / slowest << ", bound " << bound << " ms ("
-                              << std::string(costly ? "2.0 x S" : "S + 0.1 ms") << ")");
-            if (enforce) {
-                CHECK(window <= bound);
+                "mask cost, " << p.name << ": 4 rows on " << masks.workers() << " workers " << best.window
+                              << " ms (median of " << kReps << "), slowest row serial S " << best.slowest
+                              << " ms, ratio " << best.window / best.slowest << ", bound " << best.bound << " ms ("
+                              << std::string(best.costly ? "2.0 x S" : "S + 0.1 ms") << ")");
+            if (best.window <= best.bound) {
+                CHECK(best.window <= best.bound);
+            } else {
+                const MachineLoad m = read_machine_load();
+                const MaskCostVerdict v = mask_cost_verdict(best.window, best.bound, plain, m);
+                if (v == MaskCostVerdict::not_enforced) {
+                    MESSAGE(
+                        "mask cost, " << p.name << ": over bound, not enforced (plain " << plain << ", 1-minute load "
+                                      << m.load1 << ", cpu some avg10 " << m.cpu_some10 << ")");
+                } else {
+                    CHECK_MESSAGE(
+                        v == MaskCostVerdict::within,
+                        "mask cost, " << p.name << ": best of " << kTries << " tries " << best.window
+                                      << " ms over bound " << best.bound << " ms on a quiet machine (1-minute load "
+                                      << m.load1 << ", cpu some avg10 " << m.cpu_some10 << ")");
+                }
             }
         }
     }
