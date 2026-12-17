@@ -292,7 +292,92 @@ P is `prefill` or `decode`, `bd[P]` is `timings.breakdown[P]`; the order is that
 - **Report.** `summary.json`: the common header (from the first run's), `abba` {`kind`, `rounds`, `arms` {`A`, `B`: {`engine`, `model_dir`, `keys`, `args`}}, `cell`}, `runs` [{`round`, `slot`, `arm`, `out`, `status`, `reason`, `started`, `finished`, `metrics`, `telemetry` (the 21 fields; not for `quality`), `memory`, `machine`}] and `statistics` {metric: {`direction`, `ratios`, `gain`, `noise`, `beyond_noise`}}. `summary.md`: the runs in order with start time, load1 start→end, status, the metrics and (not for `quality`) the decode Hot / Host Cache / Offline rates, stall ms per step, prefill stall, demand read and queue means and SSD bytes per decode token by class; then one row per metric. One `history.jsonl` line, `kind` `abba`, headline per metric `gain`, `noise`, `beyond_noise`.
 - Read an `abba` together with its runs' end load, and re-run when any end load1 is ≥ 16 (unless no other job loaded the machine).
 
-## Long-horizon checks (`007-QWEN4-35B/QWEN-PERF/FIXES/LONG-CHECK`)
+## Long Gate (`ttiom-eval longgate`)
+
+Long-context accuracy gate (`015-QW4-PERF/LONG-GATE`) superseding the historical `LONG-CHECK` workflow below. Checks a candidate build or `--set` toggle against the recorded pre-Epic baseline across 8K–500K on hash-locked fixtures (`data/longgate/qwen4.json`) and emits `<out>/summary.json` and `<out>/report.md` with a pass/fail verdict.
+
+### CLI and exit codes
+
+```sh
+# Reduced level (256K): Exact (default) or Reordered (+ 500K needle smoke)
+uv run --project python ttiom-eval longgate --level reduced --class exact \
+    --baseline "$TTIOM_DATA_DIR/longgate/baseline/9fc39965225d-e64ad2bb" \
+    --engine build/ttiom --model /v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf --cap-gib default
+uv run --project python ttiom-eval longgate --level reduced --class reordered \
+    --baseline "$TTIOM_DATA_DIR/longgate/baseline/9fc39965225d-e64ad2bb" \
+    --engine build/ttiom --model /v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf --cap-gib default
+
+# Full level (500K): Numeric Budget (default)
+uv run --project python ttiom-eval longgate --level full --class numeric --jobs 1 \
+    --baseline "$TTIOM_DATA_DIR/longgate/baseline/9fc39965225d-e64ad2bb" \
+    --engine build/ttiom --model /v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+    --cap-gib default --out "$TTIOM_TMP_DIR/longgate-full"
+
+# Record a new baseline + R / R_k calibration (bf16 KV)
+uv run --project python ttiom-eval longgate --level full --record-baseline --jobs 1 \
+    --engine build/ttiom --model /v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+    --cap-gib default --out "$TTIOM_DATA_DIR/longgate/baseline/<short12>-<model_sha256[:8]>"
+```
+
+- **Fixed workload:** `ttb1`, primary MXFP4 GGUF (`--model`), `--spec 0`, 1 Session, greedy, `qwen4.kv_format=bfp8_b` (default), `--cap-gib default`. Each engine job runs internally through `scripts/device-run --device` (do not pass `--lock device` to `cswremote`).
+- **Options:** `--level reduced|full`, `--class exact|reordered|numeric` (default: `exact` for `reduced`, `numeric` for `full`), `--baseline DIR`, `--record-baseline` (requires `--level full`), `--checks a,b,c,d,e`, `--jobs N`, `--manifest FILE` (default `data/longgate/qwen4.json`), `--baseline-record FILE`, plus common `--engine`, `--model`, `--set`, `--out`, `--cap-gib`, `--timeout` (default and max 1,350 s).
+- **Hash lock:** verifies sha256 of every required fixture and Teacher rows file against `data/longgate/qwen4.json` before starting the first engine; any mismatch exits 1 naming the file.
+- **Exit codes:** `0` pass (or `--record-baseline` completed), `3` fail (completed), `1` tool/engine/hash error, `2` usage error, `4` incomplete (`--jobs N` stopped with pending jobs remaining).
+
+### Levels, checks, and Change Classes
+
+| Check | What it measures | Reduced (`256K`) | Full (`500K`) |
+|---|---|---|---|
+| `a` | Masked KL, top-1, confident top-1, PPL vs Teacher on Teacher `set` + six 2,048-position depth spans (`8k`, `32k`, `64k`, `128k`, `192k`, `263k`) | all | all |
+| `b` | Self-drift: depth-only greedy `T=512` decode + forced KL vs baseline (`R` / `R_k` from baseline vs `qwen4.kv_format=bf16`) | `256k` | `128k`, `256k`, `384k`, `500k` |
+| `c` | 8 planted needles + 2 two-hop chains at 95% fill (`max_tokens` 8,192, greedy) | `256k` seed 1 (+ `500k` seed 1 under `reordered`) | `256k`, `384k`, `500k` × seeds 1–3 |
+| `d` | Agentic replay (`opencode`, `omp`): schema validity, tool/arg match, call-token KL vs Teacher (256K) and baseline | `256k`, 8 cuts/harness | `256k` and `500k`, all cuts (35/36 `opencode`, 27/27 `omp`) |
+| `e` | Probe: QSA top-512 selection agreement + exact tie-set self-check, router top-8 flips, GDN state relative Frobenius drift | `128k`, `256k` | `128k`, `256k`, `500k` |
+
+- **`exact`:** every engine output bitwise equal to the baseline (score rows, decoded tokens, needle and agentic replies, probe files).
+- **`reordered`** (`--level reduced --class reordered`): paired 95% CIs (64-position blocks, 4,000 resamples) at `8k` and `263k` depth spans contain 0 for KL, top-1, and confident top-1; decoded sequences match baseline or first diverge at top-2 logp margin < `1e-3` (ADR 014); QSA/router flips only at near-ties; `500k` seed 1 smoke retrieves every needle and chain the baseline retrieves.
+- **`numeric`** (`--level full --class numeric`) — **Numeric Budget** (point estimates against baseline):
+
+| Check | Scope | Numeric Budget bound |
+|---|---|---|
+| `a` | Teacher `set`, pooled `spans_all`, and each individual depth span | masked KL ≤ `1.25×` baseline |
+| `a` | Teacher `set` and pooled `spans_all` | top-1 ≥ `−0.5 pp`, confident top-1 ≥ `−0.2 pp`, PPL ≤ `+1%` |
+| `b` | Self-drift at `256k`, `384k`, `500k` | forced `mean_kl` ≤ `2 × R` at that depth (`R_k` recorded for diagnostics) |
+| `c` | `256k`, `384k`, `500k` × seeds 1–3 | retrieves every needle and two-hop chain the baseline retrieves |
+| `d` | `256k` and `500k` pooled | schema validity `100%`, tool/argument match ≥ `−2 pp` vs baseline |
+| `e`, `d` KL | Probe metrics and call-token KL | reported (not budgeted) |
+
+### Fixed job plan and resume
+
+Each job runs one engine process (≤ 1,350 s wall excluding `scripts/device-run` lock wait) and writes `<out>/<job>/done.json` with a SHA-256 input hash (job spec, engine binary hash, model hash, `--set` overrides, manifest digests). Rerunning with the same `--out` skips completed jobs whose input hash matches; pass `--jobs 1` in a loop until exit `0` or `3` (exit `4` means more jobs remain) so long runs stay resumable and Claims stay touched.
+
+- **`--level reduced --class exact` (2 jobs):** `reduced-long` (`a,e,b`, `L=266,240`), `reduced-needles-agent` (`c,d`, `L=262,144`).
+- **`--level reduced --class reordered` (3 jobs):** the 2 reduced jobs plus `smoke-needles-500k` (`c`, `L=524,288`).
+- **`--level full` (14 jobs at `L=524,288`, plus `full-drift-cal-bf16` under `--record-baseline`):** `full-long` (`a,e,b`), 9 single-depth needle jobs `full-needles-{256k,384k,500k}-s{1,2,3}` (`c`), 4 agentic jobs `full-agent-{opencode,omp}-{256k,500k}` (`d`), and `full-drift-cal-bf16` (`b` with `qwen4.kv_format=bf16`, `--record-baseline` only).
+
+### Recorded pre-Epic baseline and refresh procedure
+
+- **Recorded baseline (`data/longgate/qwen4-baseline.json`):**
+  - `commit`: `9fc39965225dbf107a6ce72eddafeafe33569c1a` (pre-Epic numerics + `PROBE`, `ttiom_dirty: false`)
+  - `tt_metal_packages`: `tt-metalium=0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo tt-nn=0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`
+  - `model_sha256`: `e64ad2bbc909b162769d85741e0a9dd1fec56d2eea714b893dbbdfa21e7f9545` (`/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf`)
+  - `baseline_dir`: `longgate/baseline/9fc39965225d-e64ad2bb` (on `ttb1` under `$TTIOM_DATA_DIR`)
+  - `summary_sha256`: `c03bea54cfb7c7200c713a1cc260f33943429d26dbfa43973b5e651022049fbf` (`manifest_sha256`: `5aada68740eb89e4146ab65eb71ea0d2a4b96e2d8eb06157f9876a4adac37979`)
+  - **Telemetry:** all 15 jobs `done`, total wall 7,462.2 s (14 `bfp8_b` jobs: 6,906.2 s, max 811.74 s `full-long`, peak RSS 17.82–29.85 GiB, `cap_honoured: true`, `100.0%` Hot share; `full-drift-cal-bf16`: 556.00 s, peak RSS 28.78 GiB, `cap_honoured: true`, `95.8%` Hot share due to doubled BF16 KV).
+  - **Determinism rerun:** `--level reduced --class exact` against `9fc39965225d-e64ad2bb` exited `0` (`verdict: pass`, 19/19 budget rules passed; `reduced-long` 367.37 s / 21.28 GiB, `reduced-needles-agent` 858.99 s / 37.80 GiB, 100.0% Hot share).
+
+| Depth | Boundary token | `R_k` (bf16 KV forced KL) | `R` (pooled floor) | Numeric Budget drift bound (`2 × R`) |
+|---|---:|---:|---:|---:|
+| `128k` | 130,188 | 0.010159 | 0.010159 | — (diagnostic) |
+| `256k` | 261,334 | 0.003188 | 0.007169 | 0.014338 |
+| `384k` | 392,879 | 0.009228 | 0.009228 | 0.018456 |
+| `500k` | 511,866 | 0.006101 | 0.007169 | 0.014338 |
+
+- **Baseline refresh procedure:** (1) Build a clean engine (`ttiom_dirty: false`) on `ttb1` and record its 40-hex commit SHA and installed `tt-metal` deb versions; (2) run `ttiom-eval longgate --level full --record-baseline --jobs 1 --out "$TTIOM_DATA_DIR/longgate/baseline/<short12>-<model_sha256[:8]>"` until exit `0`; (3) verify determinism with `--level reduced --class exact --baseline <dir>` (must exit `0`, `verdict: pass`); (4) copy `<dir>/qwen4-baseline.json` (with 40-hex `commit` and full `tt_metal_packages`) to `data/longgate/qwen4-baseline.json` keeping both copies identical, and update this section and `docs/BENCHMARKS.md`.
+
+## Long-horizon checks (`007-QWEN4-35B/QWEN-PERF/FIXES/LONG-CHECK`, superseded by Long Gate)
+
+> **Superseded:** `ttiom-eval longgate` (`## Long Gate` above) supersedes `LONG-CHECK` for all `015-QW4-PERF` and subsequent work. The `032fb623` baselines and `R = 0.00923` / `0.00693` values below are **historical only** (not current). The underlying `ttiom-eval quality --last` and turn-by-turn `ttiom-eval drift` commands remain available for targeted Prompt Cache debugging.
 
 Two checks every QWEN-PERF fix and REMEASURE run against main, beside the Teacher set, so that a change that keeps short-context quality but drifts in long agent sessions is caught. Both use the Qwen long agent sample (`$TTIOM_DATA_DIR/teacher-qwen4/long/`, one segment `long` of 263,604 ids, Teacher rows at every position) cut to the first 129,024 ids, what fits `context_length` 131,072 with room to decode.
 
@@ -316,9 +401,9 @@ Positions 126,975 … 129,022 (2,048 rows), the 126,975-id history prefilled by 
 - **`--baseline DIR`** (another drift report; the same `sha256`, M, S, K, T, boundaries and depths, else an error before the first request): where D ≠ D_base, `d<k>-forced` scores ids[0:b] + D_base too (`default/forced.tsv`); where equal, the own rows serve. Per depth: `first_difference` (token index, or null), `tokens_equal`, `rows_equal` (every score event field but `id`), and `forced` {`positions`, `mean_kl` KL(baseline ‖ this) over the baseline's top 64, `agreement` top-1}; `compare` {`bitwise_equal` (tokens, rows and the `cached_tokens` sequence of the non-forced requests), `mean_kl` over all K·T positions, `max_depth_mean_kl`, `agreement`}.
 - **Pass rules** (user-approved): a bit-exact change: every token and row bitwise equal at every depth (`compare.bitwise_equal`). A numerics-changing change: `compare.mean_kl` ≤ max(0.005, R) = 0.00923 overall, and at each depth k `forced.mean_kl` ≤ 2 · max(max(0.005, R), R_k), where R_k is R's run at that depth (user decision 2026-12-12; table below). A miss goes to the user with the numbers before merge. `drift` reports the numbers; it gives no verdict.
 
-### Baselines and R
+### Baselines and R (historical)
 
-Main's current baselines were built from main `032fb623` on `tt-metalium` `0.81.0~dev20261013+1144.e2c005851b` (`LONG-CHECK-REBASELINE`, 2026-12-14, on `ttb1` with `--cap-gib 48`). They hold for a change whose base has no later numerics-changing merge; otherwise run them anew at the base.
+The historical `LONG-CHECK` baselines below were built from main `032fb623` on `tt-metalium` `0.81.0~dev20261013+1144.e2c005851b` (`LONG-CHECK-REBASELINE`, 2026-12-14, on `ttb1` with `--cap-gib 48`). They are **historical only** and superseded by the Long Gate baseline (`data/longgate/qwen4-baseline.json`, `## Long Gate` above).
 
 | baseline | path | from |
 |---|---|---|

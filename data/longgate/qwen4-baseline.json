@@ -1,0 +1,20 @@
+{
+ "baseline_dir": "longgate/baseline/9fc39965225d-e64ad2bb",
+ "commit": "9fc39965225dbf107a6ce72eddafeafe33569c1a",
+ "model_sha256": "e64ad2bbc909b162769d85741e0a9dd1fec56d2eea714b893dbbdfa21e7f9545",
+ "r_by_depth": {
+  "128k": 0.010158917610121457,
+  "256k": 0.007168944731744627,
+  "384k": 0.009227953761062285,
+  "500k": 0.007168944731744627
+ },
+ "rk_by_depth": {
+  "128k": 0.010158917610121457,
+  "256k": 0.0031878753667813507,
+  "384k": 0.009227953761062285,
+  "500k": 0.006101032189013415
+ },
+ "summary_sha256": "c03bea54cfb7c7200c713a1cc260f33943429d26dbfa43973b5e651022049fbf",
+ "tt_metal_packages": "tt-metalium=0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo tt-nn=0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo",
+ "version": 1
+}

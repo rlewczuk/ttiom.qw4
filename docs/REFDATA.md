@@ -114,6 +114,21 @@ What Qwen's quality is measured on (CEILING, QUANT-*, CALIB, QWEN-RUNS read it):
 | `$TTIOM_DATA_DIR/longgate/agent/opencode-256k-teacher/` | fp32 Teacher rows (`teacher.tsv`, `teacher.tsv.seg.json`, `manifest.json`) for `opencode-256k.ids.json` (`--last 32593`, covering all 35 cuts; hashes in `data/longgate/qwen4.json`) |
 | `$TTIOM_DATA_DIR/longgate/agent/omp-256k-teacher/` | fp32 Teacher rows (`teacher.tsv`, `teacher.tsv.seg.json`, `manifest.json`) for `omp-256k.ids.json` (`--last 32004`, covering all 27 cuts; hashes in `data/longgate/qwen4.json`) |
 
+### Long Gate fixtures (`015-QW4-PERF/LONG-GATE`)
+
+Hash-locked fixtures and Teacher rows verified by `ttiom-eval longgate` against `data/longgate/qwen4.json` before starting any engine. All runtime fixtures live under `$TTIOM_DATA_DIR/` on `ttb1` (files built on `beha` are copied to `ttb1` and hash-checked); only the manifests are committed.
+
+| Artifact | Path | Builder command | Build / storage host |
+|---|---|---|---|
+| Fixture & Teacher hash manifest (committed) | `data/longgate/qwen4.json` | updated by builders (`--record`) | committed in git |
+| Baseline record (committed) | `data/longgate/qwen4-baseline.json` | `ttiom-eval longgate --level full --record-baseline` | committed in git (points to `ttb1:$TTIOM_DATA_DIR/longgate/baseline/9fc39965225d-e64ad2bb/`) |
+| Reused Teacher set | `data/teacher/qwen4.ids.json`, `$TTIOM_DATA_DIR/teacher-qwen4/set/` | `ttiom-quality ids --model qwen4`; `scripts/qwen4-teacher rows` | `beha` / `ttb1` |
+| Reused long sample + Teacher rows | `$TTIOM_DATA_DIR/teacher-qwen4/long/{long.ids.json,teacher.tsv}` | `ttiom-quality long-sample`; `scripts/qwen4-teacher rows` | `beha` / `ttb1` |
+| 500K drift & probe transcript (`long500`, 512,154 ids) | `$TTIOM_DATA_DIR/longgate/long500.ids.json` | `ttiom-quality longgate-long500` (extends `long.ids.json`, preserving its 263,604-id prefix) | `ttb1` / `ttb1` |
+| 9 needle prompts (8 facts + 2 chains; `262144`, `393216`, `524288` × `s1..s3`) | `$TTIOM_DATA_DIR/longgate/needles/<L>-s<S>/{prompt.ids.json,sample.json}` | `ttiom-quality longgate-needles` | `ttb1` / `ttb1` |
+| 4 agentic replay fixtures (`opencode` 35/36 cuts, `omp` 27/27 cuts; 256K & 500K) | `$TTIOM_DATA_DIR/longgate/agent/{opencode,omp}-{256k,500k}.{ids,cuts}.json` | `ttiom-quality longgate-agent` (from `beha:/v/data1/ttiom/cache-e2e/*/{opencode,omp-chat}/server.log`) | `beha` (CPU) / `ttb1` |
+| 256K agentic Teacher rows (`opencode`, `omp`) | `$TTIOM_DATA_DIR/longgate/agent/{opencode,omp}-256k-teacher/{teacher.tsv,teacher.tsv.seg.json,manifest.json}` | `scripts/qwen4-teacher rows --ids ... --out ... --last <N> --compute fp32 --chunk 2048` (`--lock ram --lock gpu`) | `beha` (GPU) / `ttb1` |
+
 The long sample (`ttiom.quality.sessions`) chains the kept trajectories of one repository, rendered by Qwen's shipped encoder (`ttiom.models.by_id("qwen4").encoder()`, backed by `python/src/ttiom/client/encoding_qwen4.py`) with ids from its segments: repositories in `visit_order(seed, "repo", …)`, the first whose chained session, cut after the first assistant message reaching 262,144 ids, has tool results as its largest category (≥ 40 %) and tool results plus calls ≥ 50 %. It is getmoto/moto: 263,604 ids, 10 trajectories, tool results 53.5 %, calls 13.2 %, reasoning 24.9 %; its last 2,048 positions are reasoning (1,947), a tool call (73) and content.
 
 ```sh
