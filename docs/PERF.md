@@ -794,6 +794,28 @@ The `qwen_*` families: Qwen's dense weight matmuls at the retired pre-GGUF pack'
 - In place (`segment_profile_qwen4 --segments all`, step mode, device + gap per call, reshard and copy-back included; main f47d01b4 → the leaf): GR down 121.2 → 43.9 µs (80 calls), final mix 107.1 → 42.9, `out_proj` 73.9 → 43.7, `in_proj_z` 39.4 → 34.4, `o` 81.5 → 52.7, `k` 32.0 → 17.2, `v` 32.2 → 17.1, `index_qk_proj` 32.9 → 19.2, SE gate + up 58.0 → 29.0 per layer, SE down 11.6 → 11.1; 17.77 → 8.56 ms per step. Step wall (profiler off) 60.95 → 51.12 ms; `ttiom-eval speed` decode 16.22 → 19.30 tok/s.
 - Accuracy (user decision, 2026-12-12): the fp32 summation order is the only numeric change. Teacher-set `default` KL is 0.10760 against main's 0.10142, above the +0.002 bound. Multi-turn drift's mean KL is 0.006984 against the 0.00693 bound, with every depth within its own bound. Both misses were accepted. The Teacher-set KL reference for later leaves **stays 0.10142** (main at f47d01b4), not 0.10760, so that small rises cannot add up unnoticed. `o` at 52.7 µs (bound 50) was accepted as kept.
 
+#### Portable GGUF `qwen_*/today` parity (`015-QW4-PERF/REBASELINE`)
+
+2026-12-17 on `ttb1` (`ttiom.qw4` `85a1d0bb`, `tt-metal` `e2c005851b`, `RelWithDebInfo`, load `3.18 → 3.03`, io `0.26 → 0.16`, `TTIOM_OPBENCH_ARGS='qwen_*'`, 122 benches in `29.35 s`), compared against `P1` (`segment_profile_qwen4 --mode step --position 8192`, summing `InterleavedToSharded + Matmul + ShardedToInterleaved` for `ds::Linear` calls). Full record: `docs/perf/exp/261217-REBASELINE.md` § 4.4.
+
+| Family | `today` (µs) | `bfp8-today` (µs) | `P1` `device + gap` (µs) | Delta | Notes |
+|:--|--:|--:|--:|--:|:--|
+| `qwen_gr_down` | 44.1 | 43.4 | 44.11 | −0.02 % | within 5 % |
+| `qwen_gr_final` | 42.5 | 42.6 | 43.32 | −1.89 % | within 5 % |
+| `qwen_gdn_out` | 43.9 | 44.0 | 43.34 | +1.29 % | within 5 % |
+| `qwen_gdn_z` | 42.3 | 34.2 | 42.07 | +0.55 % | within 5 % |
+| `qwen_qsa_o` | 52.7 | 52.5 | 52.59 | +0.21 % | within 5 % |
+| `qwen_qsa_k` | 17.4 | 16.5 | 18.25 | −4.66 % | within 5 % |
+| `qwen_qsa_v` | 17.7 | 16.4 | 18.25 | −3.01 % | within 5 % |
+| `qwen_qsa_index_qk` | 20.8 | 18.4 | 21.50 | −3.26 % | within 5 % |
+| `qwen_head` | 2,399.9 | 1,939.2 | 2,397.33 | +0.11 % | within 5 % (7 BF16 chunks vs 5 BFP8_b) |
+| `qwen_router` | 26.8 | — | 26.43 | +1.40 % | within 5 % |
+| `qwen_router_softmax` | 13.0 | — | 12.71 | +2.28 % | within 5 % |
+| `qwen_se_gate_up` | 24.9 | 24.7 | 27.39 | −9.09 % | ~0.5 µs/op profiler overhead × 5 short ops (excl. `B_L` host gap) |
+| `qwen_se_down` | 10.8 | 10.4 | 11.79 | −8.40 % | ~0.3–0.5 µs/op profiler overhead × 3 short ops |
+| `qwen_se_scalar_gate` | 17.8 | — | n/a | — | merged into `qwen_router` (`[2048, 288]`) |
+| `qwen_head_tail` | 540.7 | — | 126.70 | — | historical pre-`HEAD-ROW-READ` bench (`P1`: `TileRowRead` + `ArgMax`) |
+
 ### TILE row read (`007-QWEN4-35B/QWEN-PERF/FIXES/OP-TILE-ROW-READ`)
 
 `tile_row_read/*`: `ttiom::ops::read_tile_rows` on Qwen's fp32 TILE logits [32, 248,320] (`row1`: H's head row into [1, vocab]; `rows<n>`: rows [0, n) into [n, vocab]), each checked by differing values against `untilize` + `write_rows` (bound 0), beside today's chain at the same vocabulary (`untilize-copy`: `ttnn::copy(ttnn::untilize(..), rm)`; `untilize-write_rows`: one row by `write_rows` from the untilize's transient, which allocates 31.8 MB). The op reads a src tile row with fewer than `tile_row_read_dense_rows` (3) written rows row by row (each row's two 64-B face-row pieces per tile from DRAM), and one with 3 or more in whole tiles, rearranged in L1 (the dense path); the choice is made on the device from the table.
@@ -1587,4 +1609,29 @@ Quiet machine: `load1 0.58 → 1.08`, `io full avg60 0.38 → 3.56`.
 | `ttiom-eval abba --kind batch-speed` (32 Sessions, 2 rounds, `--cap-gib 48`, `load1 0.83 → 2.11`) | 192.86–194.31 tok/s | **247.23–248.88 tok/s** (**+28.07 %**, noise 0.37 %) | Pass (bound ≥ −0.5 %; layers with ≤ 128 distinct slots hit `G = 128`) |
 | Trace captures (`qwen4_layers_full`, 1 Session / `qwen4_moe_wide_compact`, 4 Sessions) | 121 (`97.9 MB` / `93.4 MiB`, region `160 MiB`) | **281 (`175,243,264 B` / `167.1 MiB`; 4 Sessions `175,251,456 B`)**, region **`256 MiB`** (`1.5 × = 250.7 MiB`, room left `88.9 MiB`) | Pass |
 | Open time (`ttiom-eval speed`, engine start to `dense traces` done) | 8.65 s (capture 1.14 s) | **9.01 s** (capture 1.43 s; **+0.36 s** for 160 extra captures) | Recorded |
+
+## Pre-Epic decode baseline (`015-QW4-PERF/REBASELINE`)
+
+Measured 2026-12-17 on quiet `ttb1` (`ttiom.qw4` `85a1d0bb`, clean RelWithDebInfo, `tt-metalium` `0.81.0~dev20261013+1144.e2c005851b`, portable MXFP4 GGUF `/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf`). Full record, commands, speed tables (`S1–S4`, `U1–U2`, `N1–N2`), `tt-smi` snapshots, and `PROF-KB-DEVICE` excerpts: `docs/perf/exp/261217-REBASELINE.md` and `docs/BENCHMARKS.md` § Decode baseline.
+
+### Stage breakdown across depth (`P0–P3`, `segment_profile_qwen4` + `stage_table`)
+
+Every run completed under 1,350 s (`P0` 126 s, `P1` 104 s, `P2` 276 s, `P3` 487 s profiled) with 0 dropped markers, 0 unknown/unattributed ops, and exact group-to-total sum (`0.0000 %` delta).
+
+| Group | Ops | Dec-14 pack (P=0) | P0 (GGUF, P=0) | P1 (8K) | P2 (256K) | P3 (512K) | Δ (8K → 512K) |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| **GR** | 1,520 | 13.829 (31.5 %) | 14.068 (31.0 %) | **14.066** (30.6 %) | **14.069** (28.5 %) | **14.068** (26.5 %) | +0.002 ms |
+| **MoE** | 1,320 | 12.462 (28.4 %) | 12.454 (27.5 %) | **12.475** (27.1 %) | **12.454** (25.2 %) | **12.466** (23.5 %) | −0.009 ms |
+| **GDN** | 420 | 7.772 (17.7 %) | 8.017 (17.7 %) | **8.018** (17.4 %) | **8.017** (16.2 %) | **8.018** (15.1 %) | 0.000 ms |
+| **QSA** | 1,210 | 6.039 (13.7 %) | 6.448 (14.2 %) | **7.125** (15.5 %) | **10.561** (21.4 %) | **14.135** (26.7 %) | **+7.010 ms** |
+| **head** | 17 (13*) | 2.061 (4.7 %) | 2.523 (5.6 %) | **2.524** (5.5 %) | **2.520** (5.1 %) | **2.521** (4.8 %) | −0.003 ms |
+| **other** | 215 | 1.782 (4.1 %) | 1.825 (4.0 %) | **1.824** (4.0 %) | **1.821** (3.7 %) | **1.822** (3.4 %) | −0.002 ms |
+| **Σ device + Σ gap** | **4,702** (4,698*) | **43.943 ms** | **45.334 ms** | **46.033 ms** | **49.442 ms** | **53.029 ms** | **+6.996 ms** |
+| **Profiled step wall** | — | 44.12 ms | 45.517 ms | 46.232 ms | 49.637 ms | 53.222 ms | +6.990 ms |
+| **Profiler-off step wall** | — | 41.96 ms | 43.378 ms | **44.124 ms** | **48.145 ms** | **51.752 ms** | **+7.628 ms** |
+| **Ops < 10 µs** | — | 3,666 (15.44 ms) | 3,663 (15.40 ms) | 3,657 (15.43 ms) | 3,651 (15.35 ms) | 3,657 (15.43 ms) | — |
+
+- **P0 vs Dec-14 (`+1.391 ms`, `+4 ops`):** `head` adds `+4` ops (`13 → 17`) and `+0.462 ms` because the portable GGUF keeps `lm_head` in BF16 (7 chunks vs legacy pack's 5 BFP8_b chunks); BF16 dense weights in `QSA` (`+0.409 ms`), `GDN` (`+0.245 ms`), and `GR` (`+0.239 ms`) account for the rest, while `MoE` (`12.454` vs `12.462 ms`) is unchanged.
+- **Depth scaling (8K → 512K):** All non-QSA groups stay flat within `0.01 ms`; QSA grows linearly by `+7.010 ms` (`15.5 %` at 8K → `21.4 %` at 256K → `26.7 %` #1 at 512K, overtaking GR).
+- **Per-step counters & 512K headroom (`S1–S4`):** `replays` 81.00, `readbacks` 41.00 (`200.0 KiB`), `writes` 93.57–93.75 (`1,290.0 KiB`), `resident_layers` 40.00, `resident_experts` 10,240, 0 Cold picks; `device_memory.free_dram` is `7,745.0 MiB` at 128K (`S1`), `6,278.4 MiB` at 256K (`S2`), and **`3,345.0 MiB` (`3.51 GB`)** contiguous at 512K (`S3`/`S4`).
 
