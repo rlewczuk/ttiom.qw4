@@ -583,16 +583,6 @@ def evaluate(
         if base_probe_dir is not None:
             qsa_non_near_by_depth[label] = int(cmp["qsa"]["non_near_tie_flips"])
             router_non_near_by_depth[label] = int(cmp["router"]["non_near_tie_flips"])
-        elif cls == "reordered":
-            budget.append(
-                {
-                    "rule": "reordered.e.missing_baseline",
-                    "depth": label,
-                    "value": None,
-                    "bound": "baseline required",
-                    "pass": False,
-                }
-            )
 
         by_depth_metrics[label] = {
             "depth": rd.get("depth"),

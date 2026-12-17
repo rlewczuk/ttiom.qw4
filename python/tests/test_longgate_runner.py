@@ -237,13 +237,17 @@ def test_verdict_exact_pass_and_fail():
 def test_verdict_reordered_boundaries():
     from ttiom.eval.longgate import CheckResult, verdicts
 
+    baseline_meta = {"r_by_depth": {"256k": 0.01, "384k": 0.02, "500k": 0.03}}
+
     def _make_reordered(
         *,
         ci_kl=(-0.01, 0.01),
-        margin=9.9e-4,
-        equal=False,
-        router_flips=0,
-        qsa_flips=0,
+        drift_256k=0.02,
+        schema_256k=1.0,
+        tool_delta_256k=-2.0,
+        qsa_self_256k=True,
+        router_flips=5,
+        qsa_flips=12,
         smoke_run=("n1", "n2"),
     ):
         return {
@@ -262,48 +266,97 @@ def test_verdict_reordered_boundaries():
                 {},
                 reordered_data={
                     "decoded_sequences": [
-                        {"name": "drift_256k", "depth": "256k", "equal": equal, "first_diverge_margin": margin}
+                        {"name": "256k", "depth": "256k", "equal": False, "first_diverge_margin": 0.05}
                     ]
                 },
+                numeric_data={"drift_by_depth": {"128k": 9.9, "256k": drift_256k}},
             ),
             "c": CheckResult(
                 "c",
                 {},
                 reordered_data={"smoke_500k": {"baseline_retrieved": ["n1", "n2"], "run_retrieved": list(smoke_run)}},
             ),
+            "d": CheckResult(
+                "d",
+                {},
+                reordered_data={
+                    "decoded_sequences": [
+                        {"name": "opencode_256k_c1", "depth": "256k", "equal": False, "first_diverge_margin": 0.07}
+                    ]
+                },
+                numeric_data={
+                    "by_depth": {
+                        "256k": {
+                            "schema_validity": schema_256k,
+                            "tool_arg_match_delta_pp": tool_delta_256k,
+                            "call_token_kl": 99.0,
+                        }
+                    }
+                },
+                budget=[
+                    {
+                        "rule": "reordered.d.call_token_kl",
+                        "depth": "256k",
+                        "value": 99.0,
+                        "bound": "n/a",
+                        "pass": False,
+                    }
+                ],
+            ),
             "e": CheckResult(
                 "e",
                 {},
                 reordered_data={"router_non_near_tie_flips": router_flips, "qsa_non_near_tie_flips": qsa_flips},
+                numeric_data={"qsa_self_check": {"128k": True, "256k": qsa_self_256k}},
+                budget=[
+                    {
+                        "rule": "probe.qsa_self_check",
+                        "depth": "256k",
+                        "value": qsa_self_256k,
+                        "bound": "== true",
+                        "pass": qsa_self_256k,
+                    }
+                ],
             ),
         }
 
-    # Exact pass boundary: CI includes 0, margin < 1e-3, 0 non-near-tie flips, all baseline needles retrieved
-    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered())
+    # Exact pass boundary: CI includes 0, drift <= 2*R, schema == 1.0, tool_arg_match >= -2.0,
+    # qsa_self_check == True, all 500k smoke needles retrieved. Large decode margins and router/QSA flips do not fail.
+    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(), baseline_meta)
     assert v == "pass" and all(r["pass"] for r in rows)
+    assert not any("decode_near_tie" in r["rule"] for r in rows)
+    assert not any("non_near_tie_flips" in r["rule"] for r in rows)
+    assert not any("call_token_kl" in r["rule"] or r["rule"].startswith("probe.") for r in rows)
+    assert not any(r["rule"] == "reordered.b.drift_kl" and r["depth"] == "128k" for r in rows)
+    assert any(r["rule"] == "reordered.e.qsa_self_check" and r["depth"] == "256k" for r in rows)
 
     # CI does not contain 0 -> fail
-    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(ci_kl=(0.001, 0.02)))
+    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(ci_kl=(0.001, 0.02)), baseline_meta)
     assert v == "fail"
     assert [r["rule"] for r in rows if not r["pass"]] == ["reordered.a.kl_ci95_contains_0"]
 
-    # Margin == 1e-3 (not strictly < 1e-3) -> fail
-    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(margin=1e-3, equal=False))
+    # Drift > 2 * R -> fail
+    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(drift_256k=0.0201), baseline_meta)
     assert v == "fail"
-    assert [r["rule"] for r in rows if not r["pass"]] == ["reordered.b.decode_near_tie.drift_256k"]
+    assert [r["rule"] for r in rows if not r["pass"]] == ["reordered.b.drift_kl"]
 
-    # Equal sequence passes even with large margin
-    v, _ = verdicts.evaluate_verdict("reordered", _make_reordered(margin=5.0, equal=True))
-    assert v == "pass"
+    # Missing R for budgeted depth -> fail closed
+    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(), None)
+    assert v == "fail"
+    assert [r["rule"] for r in rows if not r["pass"]] == ["reordered.b.drift_kl"]
 
-    # Non-near-tie router or QSA flip -> fail
-    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(router_flips=1))
-    assert v == "fail" and [r["rule"] for r in rows if not r["pass"]] == ["reordered.e.router_non_near_tie_flips"]
-    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(qsa_flips=2))
-    assert v == "fail" and [r["rule"] for r in rows if not r["pass"]] == ["reordered.e.qsa_non_near_tie_flips"]
+    # Schema validity < 1.0 or tool_arg_match_delta_pp < -2.0 -> fail
+    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(schema_256k=0.99), baseline_meta)
+    assert v == "fail" and [r["rule"] for r in rows if not r["pass"]] == ["reordered.d.schema_validity"]
+    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(tool_delta_256k=-2.01), baseline_meta)
+    assert v == "fail" and [r["rule"] for r in rows if not r["pass"]] == ["reordered.d.tool_arg_match_delta_pp"]
+
+    # QSA self-check failure -> fail
+    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(qsa_self_256k=False), baseline_meta)
+    assert v == "fail" and [r["rule"] for r in rows if not r["pass"]] == ["reordered.e.qsa_self_check"]
 
     # Missing a 500K smoke needle -> fail
-    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(smoke_run=("n1",)))
+    v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(smoke_run=("n1",)), baseline_meta)
     assert v == "fail" and [r["rule"] for r in rows if not r["pass"]] == ["reordered.c.smoke_500k_needles"]
 
 
@@ -407,10 +460,11 @@ def test_verdict_empty_budget_rows_fails_for_budgeted_checks():
         assert rows[0]["rule"] == f"{cls}.empty"
         assert rows[0]["pass"] is False
 
-    # Check (e) is unbudgeted in numeric mode, so empty rows passes when only (e) is evaluated.
-    v, rows = verdicts.evaluate_verdict("numeric", {"e": CheckResult("e", {"qsa_overlap": 0.9})})
-    assert v == "pass"
-    assert rows == []
+    # Check (e) drift/flips are unbudgeted in numeric and reordered modes, so empty rows passes when only (e) runs.
+    for cls in ("numeric", "reordered"):
+        v, rows = verdicts.evaluate_verdict(cls, {"e": CheckResult("e", {"qsa_overlap": 0.9})})
+        assert v == "pass", cls
+        assert rows == [], cls
 
     # In exact mode, check (e) IS budgeted (probe files), so empty rows must fail.
     v, rows = verdicts.evaluate_verdict("exact", {"e": CheckResult("e", {})})

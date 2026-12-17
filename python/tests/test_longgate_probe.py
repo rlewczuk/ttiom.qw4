@@ -539,7 +539,7 @@ def test_evaluate_verdicts_all_acceptance_scenarios(tmp_path: Path):
     assert res.metrics["by_depth"]["128k"]["qsa"]["near_tie_flips"] == 2
     assert res.metrics["by_depth"]["128k"]["qsa"]["non_near_tie_flips"] == 0
 
-    # 4. QSA non-near-tie swap (> 1 bf16 ulp from s_512) -> reordered fails.
+    # 4. QSA non-near-tie swap (> 1 bf16 ulp from s_512) -> reported under reordered without failing verdict.
     run_scores_far = base_scores.copy()
     run_scores_far[511], run_scores_far[513] = 0x3FFE, 0x4000
     run_data, base_data = _make_probe_scenario(
@@ -547,8 +547,9 @@ def test_evaluate_verdicts_all_acceptance_scenarios(tmp_path: Path):
     )
     res = check_probe.evaluate(run_data, base_data, "reduced", "reordered")
     verdict, rows = verdicts.evaluate_verdict("reordered", {"e": res})
-    assert verdict == "fail"
-    assert any(not r["pass"] and r["rule"] == "reordered.e.qsa_non_near_tie_flips" for r in rows)
+    assert verdict == "pass"
+    assert [r["rule"] for r in rows] == ["reordered.e.qsa_self_check"]
+    assert res.metrics["by_depth"]["128k"]["qsa"]["non_near_tie_flips"] >= 1
 
     # 5. QSA self-check failure (picks.u32 disagrees with run's own scores.bf16) -> fails exact, reordered, numeric.
     bad_picks = check_probe.exact_top512_from_scores(base_scores).copy()
@@ -558,8 +559,10 @@ def test_evaluate_verdicts_all_acceptance_scenarios(tmp_path: Path):
     )
     for cls in ("exact", "reordered", "numeric"):
         res = check_probe.evaluate(run_data, base_data, "reduced", cls)
-        verdict, _ = verdicts.evaluate_verdict(cls, {"e": res})
+        verdict, rows = verdicts.evaluate_verdict(cls, {"e": res})
         assert verdict == "fail", cls
+        if cls in ("reordered", "numeric"):
+            assert [r["rule"] for r in rows if not r["pass"]] == [f"{cls}.e.qsa_self_check"]
 
     # 6a. Router top-8 flip with baseline 8th-9th margin < 1e-3 -> near-tie (reordered passes).
     base_logits_near = np.array(
@@ -576,7 +579,7 @@ def test_evaluate_verdicts_all_acceptance_scenarios(tmp_path: Path):
     assert res.metrics["by_depth"]["128k"]["router"]["near_tie_flips"] == 1
     assert res.metrics["by_depth"]["128k"]["router"]["non_near_tie_flips"] == 0
 
-    # 6b. Router top-8 flip with baseline 8th-9th margin >= 1e-3 -> non-near-tie (reordered fails).
+    # 6b. Router top-8 flip with baseline 8th-9th margin >= 1e-3 -> reported under reordered without failing verdict.
     base_logits_far = np.array(
         [10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 0.001, 0.0, -1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0], dtype="<f4"
     )
@@ -587,22 +590,31 @@ def test_evaluate_verdicts_all_acceptance_scenarios(tmp_path: Path):
     )
     res = check_probe.evaluate(run_data, base_data, "reduced", "reordered")
     verdict, rows = verdicts.evaluate_verdict("reordered", {"e": res})
-    assert verdict == "fail"
-    assert any(not r["pass"] and r["rule"] == "reordered.e.router_non_near_tie_flips" for r in rows)
+    assert verdict == "pass"
+    assert [r["rule"] for r in rows] == ["reordered.e.qsa_self_check"]
+    assert res.metrics["by_depth"]["128k"]["router"]["non_near_tie_flips"] == 1
 
-    # 7. GDN relative Frobenius error matches analytic values and is reported (not budgeted) under numeric.
+    # 6c. Missing baseline under reordered: no reordered.e.missing_baseline row; qsa_self_check still enforced.
+    res_nobase = check_probe.evaluate(run_data, None, "reduced", "reordered")
+    assert not any(b["rule"] == "reordered.e.missing_baseline" for b in res_nobase.budget)
+    verdict_nb, rows_nb = verdicts.evaluate_verdict("reordered", {"e": res_nobase})
+    assert verdict_nb == "pass"
+    assert [r["rule"] for r in rows_nb] == ["reordered.e.qsa_self_check"]
+
+    # 7. GDN relative Frobenius error matches analytic values and is reported (not budgeted) under numeric/reordered.
     run_data, base_data = _make_probe_scenario(
         tmp_path / "gdn_drift",
         run_rec_override=np.array([3.0, 5.0], dtype="<f4"),  # ||[0, 1]|| / ||[3, 4]|| = 0.2
         run_conv_override=np.array([6.0, 11.0], dtype="<f4"),  # ||[0, 3]|| / ||[6, 8]|| = 0.3
     )
-    res = check_probe.evaluate(run_data, base_data, "reduced", "numeric")
-    verdict, rows = verdicts.evaluate_verdict("numeric", {"e": res})
-    assert verdict == "pass"
-    assert [r["rule"] for r in rows] == ["numeric.e.qsa_self_check"]
-    gdn_l0 = res.metrics["by_depth"]["128k"]["gdn"]["by_layer"]["0"]
-    assert gdn_l0["recurrent_rel_frob"] == pytest.approx(0.2)
-    assert gdn_l0["conv_rel_frob"] == pytest.approx(0.3)
+    for cls in ("numeric", "reordered"):
+        res = check_probe.evaluate(run_data, base_data, "reduced", cls)
+        verdict, rows = verdicts.evaluate_verdict(cls, {"e": res})
+        assert verdict == "pass", cls
+        assert [r["rule"] for r in rows] == [f"{cls}.e.qsa_self_check"]
+        gdn_l0 = res.metrics["by_depth"]["128k"]["gdn"]["by_layer"]["0"]
+        assert gdn_l0["recurrent_rel_frob"] == pytest.approx(0.2)
+        assert gdn_l0["conv_rel_frob"] == pytest.approx(0.3)
 
 
 def test_run_job_part_depths_and_runner_integration(tmp_path: Path):

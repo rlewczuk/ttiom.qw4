@@ -538,7 +538,8 @@ def evaluate(
                 "depth": depth,
             }
 
-            # Reordered near-tie decoded sequences
+            # Per-cut decode diffs/margins for diagnostic reporting and decoded_sequences
+            cut_diffs: list[dict[str, Any]] = []
             for c in run_cuts:
                 cid = str(c["cut_id"])
                 bc = base_cuts_map.get(cid)
@@ -551,6 +552,9 @@ def evaluate(
                             "first_diverge_margin": None,
                         }
                     )
+                    cut_diffs.append(
+                        {"cut_id": cid, "equal": False, "first_difference": None, "first_diverge_margin": None}
+                    )
                     continue
                 r_toks = list(c.get("gen_tokens", ()))
                 b_toks = list(bc.get("gen_tokens", ()))
@@ -558,6 +562,9 @@ def evaluate(
                 if diff_idx is None:
                     decoded_sequences.append(
                         {"name": f"{harness}_{depth}_{cid}", "depth": depth, "equal": True, "first_diverge_margin": 0.0}
+                    )
+                    cut_diffs.append(
+                        {"cut_id": cid, "equal": True, "first_difference": None, "first_diverge_margin": 0.0}
                     )
                 else:
                     margins = bc.get("gen_top2_margins") or ()
@@ -570,6 +577,9 @@ def evaluate(
                             "equal": False,
                             "first_diverge_margin": margin,
                         }
+                    )
+                    cut_diffs.append(
+                        {"cut_id": cid, "equal": False, "first_difference": diff_idx, "first_diverge_margin": margin}
                     )
 
             # Call-token KL vs baseline and (at 256k) vs Teacher
@@ -585,6 +595,7 @@ def evaluate(
                 "schema_valid_rate": n_valid / n_cuts if n_cuts else 0.0,
                 "tool_arg_match_rate": n_match / n_cuts if n_cuts else 0.0,
                 "call_token_kl_vs_base": kl_base,
+                "cut_diffs": cut_diffs,
             }
             if depth == "256k":
                 seg_name = str(run_fix.get("segment_name") or f"{harness}-{depth}")
@@ -616,10 +627,10 @@ def evaluate(
         if depth_base_complete and depth_base_cuts > 0:
             base_match_rate = depth_base_match / depth_base_cuts
             num_entry["tool_arg_match_delta_pp"] = round(100.0 * (match_rate - base_match_rate), 9)
-        elif cls == "numeric":
+        elif cls in ("numeric", "reordered"):
             budget.append(
                 {
-                    "rule": "numeric.d.tool_arg_match_delta_pp",
+                    "rule": f"{cls}.d.tool_arg_match_delta_pp",
                     "depth": depth,
                     "value": None,
                     "bound": ">= -2.0 (missing baseline)",

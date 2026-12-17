@@ -353,12 +353,8 @@ def test_evaluate_verdict_exact_reordered_numeric(tmp_path):
     assert v == "fail"
     assert any("reply" in r["rule"] and not r["pass"] for r in rows)
 
-    # 2. reordered: diff at index 1 where baseline margin is 5e-4 (< 1e-3) -> pass
-    res_reord_ok = evaluate({"job": {"fixtures": {"opencode-256k": tok_diff_fix}}}, base_data, "reduced", "reordered")
-    v, _ = verdicts.evaluate_verdict("reordered", {"d": res_reord_ok})
-    assert v == "pass"
-
-    # reordered: diff at index 0 where baseline margin is 0.5 (>= 1e-3) -> fail
+    # 2. reordered: wide-margin token diff passes when schema_validity == 1.0 and tool_arg_match_delta_pp >= -2.0,
+    # with cut_diffs (first_difference, first_diverge_margin) reported under by_harness.
     tok_diff_0 = _make_fixture_payload(
         tmp_path,
         "tdiff0",
@@ -366,9 +362,58 @@ def test_evaluate_verdict_exact_reordered_numeric(tmp_path):
         "256k",
         [{"cut_id": "cut-000", "position": 10, "gen_tokens": [99, 11], "events": ev_a_same_other_id}],
     )
-    res_reord_fail = evaluate({"job": {"fixtures": {"opencode-256k": tok_diff_0}}}, base_data, "reduced", "reordered")
-    v, _ = verdicts.evaluate_verdict("reordered", {"d": res_reord_fail})
+    res_reord_ok = evaluate({"job": {"fixtures": {"opencode-256k": tok_diff_0}}}, base_data, "reduced", "reordered")
+    v, rows = verdicts.evaluate_verdict("reordered", {"d": res_reord_ok})
+    assert v == "pass"
+    assert not any("decode_near_tie" in r["rule"] for r in rows)
+    cut_diffs = res_reord_ok.metrics["by_depth"]["256k"]["by_harness"]["opencode"]["cut_diffs"]
+    assert cut_diffs == [{"cut_id": "cut-000", "equal": False, "first_difference": 0, "first_diverge_margin": 0.5}]
+
+    # reordered: schema_valid False -> fail on reordered.d.schema_validity
+    tok_schema_fail = _make_fixture_payload(
+        tmp_path,
+        "tsfail",
+        "opencode",
+        "256k",
+        [
+            {
+                "cut_id": "cut-000",
+                "position": 10,
+                "gen_tokens": [10, 11],
+                "events": ev_a_same_other_id,
+                "schema_valid": False,
+            }
+        ],
+    )
+    res_reord_sfail = evaluate(
+        {"job": {"fixtures": {"opencode-256k": tok_schema_fail}}}, base_data, "reduced", "reordered"
+    )
+    v, rows = verdicts.evaluate_verdict("reordered", {"d": res_reord_sfail})
     assert v == "fail"
+    assert [r["rule"] for r in rows if not r["pass"]] == ["reordered.d.schema_validity"]
+
+    # reordered: tool_arg_match_delta_pp < -2.0 -> fail on reordered.d.tool_arg_match_delta_pp
+    tok_match_fail = _make_fixture_payload(
+        tmp_path,
+        "tmfail",
+        "opencode",
+        "256k",
+        [
+            {
+                "cut_id": "cut-000",
+                "position": 10,
+                "gen_tokens": [10, 11],
+                "events": ev_a_same_other_id,
+                "tool_arg_match": False,
+            }
+        ],
+    )
+    res_reord_mfail = evaluate(
+        {"job": {"fixtures": {"opencode-256k": tok_match_fail}}}, base_data, "reduced", "reordered"
+    )
+    v, rows = verdicts.evaluate_verdict("reordered", {"d": res_reord_mfail})
+    assert v == "fail"
+    assert [r["rule"] for r in rows if not r["pass"]] == ["reordered.d.tool_arg_match_delta_pp"]
 
     # 3. numeric: 50 cuts so 1 miss = -2.0 pp (pass) and 2 misses = -4.0 pp (fail); huge KL does not fail
     base_50 = _make_fixture_payload(
@@ -498,14 +543,20 @@ def test_numeric_missing_or_incomplete_baseline_fails_closed(tmp_path):
     failed = [(r["rule"], r["depth"]) for r in rows if not r["pass"]]
     assert failed == [("numeric.d.tool_arg_match_delta_pp", "256k")]
 
-    # 4. Exact and reordered classes do not emit numeric budget rows when baseline is missing
+    # 4. Exact does not emit numeric budget rows when baseline is missing; reordered fails closed like numeric.
     res_exact_no_base = evaluate(run_full, None, "full", "exact")
     assert res_exact_no_base.budget == []
     res_reord_no_base = evaluate(run_full, None, "full", "reordered")
-    assert res_reord_no_base.budget == []
+    v, rows = verdicts.evaluate_verdict("reordered", {"d": res_reord_no_base})
+    assert v == "fail"
+    failed = [(r["rule"], r["depth"]) for r in rows if not r["pass"]]
+    assert failed == [
+        ("reordered.d.tool_arg_match_delta_pp", "256k"),
+        ("reordered.d.tool_arg_match_delta_pp", "500k"),
+    ]
 
 
-def test_top2_margins_short_or_missing_top_fails_closed_in_reordered(tmp_path):
+def test_top2_margins_short_or_missing_top_reported_in_cut_diffs(tmp_path):
     from ttiom.eval.longgate import verdicts
     from ttiom.eval.longgate.check_agent import _top2_margins, evaluate
 
@@ -548,9 +599,10 @@ def test_top2_margins_short_or_missing_top_fails_closed_in_reordered(tmp_path):
         "reduced",
         "reordered",
     )
-    v, rows = verdicts.evaluate_verdict("reordered", {"d": res})
-    assert v == "fail"
-    assert rows[0]["value"] is None
+    v, _ = verdicts.evaluate_verdict("reordered", {"d": res})
+    assert v == "pass"
+    cut_diffs = res.metrics["by_depth"]["256k"]["by_harness"]["opencode"]["cut_diffs"]
+    assert cut_diffs == [{"cut_id": "cut-000", "equal": False, "first_difference": 1, "first_diverge_margin": None}]
 
 
 def test_scores_path_missing_raises_and_relative_to_data_dir(tmp_path, monkeypatch):

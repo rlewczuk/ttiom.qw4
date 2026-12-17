@@ -335,7 +335,7 @@ uv run --project python ttiom-eval longgate --level full --record-baseline --job
 | `e` | Probe: QSA top-512 selection agreement + exact tie-set self-check, router top-8 flips, GDN state relative Frobenius drift | `128k`, `256k` | `128k`, `256k`, `500k` |
 
 - **`exact`:** every engine output bitwise equal to the baseline (score rows, decoded tokens, needle and agentic replies, probe files).
-- **`reordered`** (`--level reduced --class reordered`): paired 95% CIs (64-position blocks, 4,000 resamples) at `8k` and `263k` depth spans contain 0 for KL, top-1, and confident top-1; decoded sequences match baseline or first diverge at top-2 logp margin < `1e-3` (ADR 014); QSA/router flips only at near-ties; `500k` seed 1 smoke retrieves every needle and chain the baseline retrieves.
+- **`reordered`** (`--level reduced --class reordered`): paired 95% CIs (64-position blocks, 4,000 resamples) at `8k` and `263k` depth spans contain 0 for KL, top-1, and confident top-1; `256k` self-drift forced `mean_kl <= 2 * R` (with `first_difference` and `first_diverge_margin` reported); `256k` and `500k` seed 1 needles retrieve every needle and chain the baseline retrieves; agentic `256k` schema validity `100%` and tool/argument match `>= -2 pp` vs baseline (with per-cut diffs/margins reported); Check (e) enforces exact QSA top-512 self-check while reporting GDN state drift and router/QSA flip counts.
 - **`numeric`** (`--level full --class numeric`) — **Numeric Budget** (point estimates against baseline):
 
 | Check | Scope | Numeric Budget bound |

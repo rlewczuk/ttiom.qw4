@@ -185,42 +185,75 @@ def test_exact_verdict_bitwise_match_mismatch_and_cross_level(tmp_path):
     assert verdict_nobase == "fail"
 
 
-def test_reordered_verdict_first_difference_margin_rule(tmp_path):
+def test_reordered_verdict_drift_budget_and_diagnostic_margins(tmp_path):
     from ttiom.eval.longgate import check_drift
 
-    # Baseline at 256k has near-tie margin 5e-4 at index 1 and wide margin 1e-3 at index 2
+    base_meta = {"r_by_depth": {"256k": 0.010}}
+
+    # Baseline at 256k has wide margin 0.05 at index 2
     base = _make_payload(
         tmp_path,
         "base-reord",
         {
-            "256k": {"depth": 164, "tokens": [20, 21, 22, 23], "margins": [0.5, 5e-4, 1e-3, 0.5]},
+            "256k": {"depth": 164, "tokens": [20, 21, 22, 23], "margins": [0.5, 5e-4, 0.05, 0.5]},
         },
         level="reduced",
     )
 
-    # Diverges at index 1 (margin 5e-4 < 1e-3) -> pass
-    run_near_tie = _make_payload(
+    # Diverges at index 2 with wide margin 0.05, but forced drift_kl 0.020 <= 2*R -> pass,
+    # with first_difference and first_diverge_margin still reported in metrics.
+    run_pass = _make_payload(
         tmp_path,
-        "run-near-tie",
-        {"256k": {"depth": 164, "tokens": [20, 99, 22, 23]}},
+        "run-reord-pass",
+        {
+            "256k": {
+                "depth": 164,
+                "tokens": [20, 21, 99, 23],
+                "forced": {"positions": 512, "mean_kl": 0.020, "agreement": 0.9863},
+            }
+        },
         level="reduced",
     )
-    res_pass = check_drift.evaluate({"reduced-long": run_near_tie}, {"reduced-long": base}, "reduced", "reordered")
-    verdict_pass, rows_pass = verdicts.evaluate_verdict("reordered", {"b": res_pass})
+    res_pass = check_drift.evaluate({"reduced-long": run_pass}, {"reduced-long": base}, "reduced", "reordered")
+    verdict_pass, rows_pass = verdicts.evaluate_verdict("reordered", {"b": res_pass}, base_meta)
     assert verdict_pass == "pass"
-    assert rows_pass[0]["value"] == pytest.approx(5e-4, abs=1e-9)
+    assert [r["rule"] for r in rows_pass] == ["reordered.b.drift_kl"]
+    d256 = res_pass.metrics["by_depth"]["256k"]
+    assert d256["first_difference"] == 2
+    assert d256["first_diverge_margin"] == pytest.approx(0.05, abs=1e-9)
 
-    # Diverges at index 2 (margin 1e-3 >= 1e-3) -> fail
-    run_wide = _make_payload(
+    # Forced drift_kl 0.021 > 2*R (0.020) -> fail
+    run_fail = _make_payload(
         tmp_path,
-        "run-wide",
+        "run-reord-fail",
+        {
+            "256k": {
+                "depth": 164,
+                "tokens": [20, 21, 99, 23],
+                "forced": {"positions": 512, "mean_kl": 0.021, "agreement": 0.95},
+            }
+        },
+        level="reduced",
+    )
+    res_fail = check_drift.evaluate({"reduced-long": run_fail}, {"reduced-long": base}, "reduced", "reordered")
+    verdict_fail, rows_fail = verdicts.evaluate_verdict("reordered", {"b": res_fail}, base_meta)
+    assert verdict_fail == "fail"
+    assert [r["rule"] for r in rows_fail if not r["pass"]] == ["reordered.b.drift_kl"]
+
+    # Missing baseline (no forced KL) -> fail closed with reordered.b.drift_kl
+    run_nobase = _make_payload(
+        tmp_path,
+        "run-reord-nobase",
         {"256k": {"depth": 164, "tokens": [20, 21, 99, 23]}},
         level="reduced",
     )
-    res_fail = check_drift.evaluate({"reduced-long": run_wide}, {"reduced-long": base}, "reduced", "reordered")
-    verdict_fail, rows_fail = verdicts.evaluate_verdict("reordered", {"b": res_fail})
-    assert verdict_fail == "fail"
-    assert rows_fail[0]["value"] == pytest.approx(1e-3, abs=1e-9)
+    res_nobase = check_drift.evaluate({"reduced-long": run_nobase}, None, "reduced", "reordered")
+    assert any(
+        b["rule"] == "reordered.b.drift_kl" and b["depth"] == "256k" and not b["pass"] for b in res_nobase.budget
+    )
+    verdict_nobase, rows_nobase = verdicts.evaluate_verdict("reordered", {"b": res_nobase}, base_meta)
+    assert verdict_nobase == "fail"
+    assert [r["rule"] for r in rows_nobase if not r["pass"]] == ["reordered.b.drift_kl"]
 
 
 def test_numeric_verdict_budgeted_depths_and_unbudgeted_128k(tmp_path):

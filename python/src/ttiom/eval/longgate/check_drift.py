@@ -433,10 +433,10 @@ def evaluate(
 
         if mean_kl is not None:
             drift_by_depth[label] = mean_kl
-        elif cls == "numeric" and label in verdicts.NUMERIC_DRIFT_BUDGET_DEPTHS:
+        elif cls in ("numeric", "reordered") and label in verdicts.NUMERIC_DRIFT_BUDGET_DEPTHS:
             budget.append(
                 {
-                    "rule": "numeric.b.drift_kl",
+                    "rule": f"{cls}.b.drift_kl",
                     "depth": label,
                     "value": None,
                     "bound": "missing baseline",

@@ -63,11 +63,84 @@ def _eval_exact(
     return rows
 
 
-def _eval_reordered(check_results: dict[str, CheckResult]) -> list[dict[str, Any]]:
+def _eval_drift_budget(
+    prefix: str,
+    numeric_data: dict[str, Any],
+    r_by_depth_meta: dict[str, Any],
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    r_map = {**numeric_data.get("r_by_depth", {}), **r_by_depth_meta}
+    for depth, val in sorted(numeric_data.get("drift_by_depth", {}).items()):
+        if str(depth) not in NUMERIC_DRIFT_BUDGET_DEPTHS:
+            continue
+        v = float(val)
+        r_val = r_map.get(str(depth))
+        if r_val is None:
+            rows.append(_row(f"{prefix}.b.drift_kl", str(depth), v, "missing R", False))
+        else:
+            limit = NUMERIC_DRIFT_R_MULTIPLIER * float(r_val)
+            rows.append(_row(f"{prefix}.b.drift_kl", str(depth), v, f"<= {limit:.6g} (2*R)", v <= limit))
+    return rows
+
+
+def _eval_agent_budget(prefix: str, numeric_data: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for depth, metrics in sorted(numeric_data.get("by_depth", {}).items()):
+        if "schema_validity" in metrics:
+            sv = float(metrics["schema_validity"])
+            rows.append(
+                _row(
+                    f"{prefix}.d.schema_validity",
+                    str(depth),
+                    sv,
+                    f"== {NUMERIC_AGENT_SCHEMA_VALIDITY_MIN}",
+                    sv >= NUMERIC_AGENT_SCHEMA_VALIDITY_MIN,
+                )
+            )
+        if "tool_arg_match_delta_pp" in metrics:
+            tam = float(metrics["tool_arg_match_delta_pp"])
+            rows.append(
+                _row(
+                    f"{prefix}.d.tool_arg_match_delta_pp",
+                    str(depth),
+                    tam,
+                    f">= {NUMERIC_AGENT_TOOL_ARG_DELTA_MIN}",
+                    tam >= NUMERIC_AGENT_TOOL_ARG_DELTA_MIN,
+                )
+            )
+        # call_token_kl is reported, never budgeted.
+    return rows
+
+
+def _eval_probe_self_check(prefix: str, res: CheckResult) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    qsa_self = (
+        res.numeric_data["qsa_self_check"]
+        if "qsa_self_check" in res.numeric_data
+        else (res.reordered_data.get("qsa_self_check", {}) if prefix == "reordered" else {})
+    )
+    for depth, ok in sorted(qsa_self.items()):
+        passed = bool(ok)
+        rows.append(_row(f"{prefix}.e.qsa_self_check", str(depth), passed, "== true", passed))
+    return rows
+
+
+def _eval_reordered(
+    check_results: dict[str, CheckResult],
+    baseline_meta: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    r_by_depth_meta = (baseline_meta or {}).get("r_by_depth", {})
+
     for cid in sorted(check_results):
         res = check_results[cid]
         data = res.reordered_data
+
+        # Check (e) drift and router/QSA flip counts are reported, never budgeted in reordered mode;
+        # the exact host top-512 self-check is still enforced.
+        if cid == "e":
+            rows.extend(_eval_probe_self_check("reordered", res))
+            continue
 
         if cid == "a":
             for depth, metrics in sorted(data.get("paired_cis", {}).items()):
@@ -80,39 +153,20 @@ def _eval_reordered(check_results: dict[str, CheckResult]) -> list[dict[str, Any
                         _row(f"reordered.a.{metric}_ci95_contains_0", str(depth), [lo, hi], "contains 0", passed)
                     )
 
-        for seq in data.get("decoded_sequences", ()):
-            name = str(seq["name"])
-            depth = str(seq.get("depth", "all"))
-            equal = bool(seq.get("equal", False))
-            margin = seq.get("first_diverge_margin")
-            if equal:
-                passed = True
-                val: Any = 0.0
-            else:
-                passed = margin is not None and float(margin) < REORDERED_TOP2_MARGIN
-                val = margin
-            rows.append(
-                _row(f"reordered.{cid}.decode_near_tie.{name}", depth, val, f"< {REORDERED_TOP2_MARGIN}", passed)
-            )
+        elif cid == "b":
+            rows.extend(_eval_drift_budget("reordered", res.numeric_data, r_by_depth_meta))
 
-        if cid == "c" and "smoke_500k" in data:
+        elif cid == "c" and "smoke_500k" in data:
             missed = _missed_needles(data["smoke_500k"])
             rows.append(_row("reordered.c.smoke_500k_needles", "500k", missed, "== 0", missed == 0))
 
-        if cid == "e":
-            for field in ("router_non_near_tie_flips", "qsa_non_near_tie_flips"):
-                if field not in data:
-                    continue
-                val = data[field]
-                if isinstance(val, dict):
-                    for depth, count in sorted(val.items()):
-                        c = int(count)
-                        rows.append(_row(f"reordered.e.{field}", str(depth), c, "== 0", c == 0))
-                else:
-                    c = int(val)
-                    rows.append(_row(f"reordered.e.{field}", "all", c, "== 0", c == 0))
+        elif cid == "d":
+            rows.extend(_eval_agent_budget("reordered", res.numeric_data))
 
-        rows.extend(res.budget)
+        for b_row in res.budget:
+            if "call_token_kl" in str(b_row.get("rule", "")):
+                continue
+            rows.append(b_row)
     return rows
 
 
@@ -130,9 +184,7 @@ def _eval_numeric(
         # Check (e) drift metrics are reported, never budgeted in numeric mode;
         # the exact host top-512 self-check is still enforced.
         if cid == "e":
-            for depth, ok in sorted(data.get("qsa_self_check", {}).items()):
-                passed = bool(ok)
-                rows.append(_row("numeric.e.qsa_self_check", str(depth), passed, "== true", passed))
+            rows.extend(_eval_probe_self_check("numeric", res))
             continue
 
         if cid == "a":
@@ -182,17 +234,7 @@ def _eval_numeric(
                 )
 
         elif cid == "b":
-            r_map = {**data.get("r_by_depth", {}), **r_by_depth_meta}
-            for depth, val in sorted(data.get("drift_by_depth", {}).items()):
-                if str(depth) not in NUMERIC_DRIFT_BUDGET_DEPTHS:
-                    continue
-                v = float(val)
-                r_val = r_map.get(str(depth))
-                if r_val is None:
-                    rows.append(_row("numeric.b.drift_kl", str(depth), v, "missing R", False))
-                else:
-                    limit = NUMERIC_DRIFT_R_MULTIPLIER * float(r_val)
-                    rows.append(_row("numeric.b.drift_kl", str(depth), v, f"<= {limit:.6g} (2*R)", v <= limit))
+            rows.extend(_eval_drift_budget("numeric", data, r_by_depth_meta))
 
         elif cid == "c":
             for entry in data.get("needles", ()):
@@ -202,30 +244,7 @@ def _eval_numeric(
                 rows.append(_row(f"numeric.c.needles_s{seed}", depth, missed, "== 0", missed == 0))
 
         elif cid == "d":
-            for depth, metrics in sorted(data.get("by_depth", {}).items()):
-                if "schema_validity" in metrics:
-                    sv = float(metrics["schema_validity"])
-                    rows.append(
-                        _row(
-                            "numeric.d.schema_validity",
-                            str(depth),
-                            sv,
-                            f"== {NUMERIC_AGENT_SCHEMA_VALIDITY_MIN}",
-                            sv >= NUMERIC_AGENT_SCHEMA_VALIDITY_MIN,
-                        )
-                    )
-                if "tool_arg_match_delta_pp" in metrics:
-                    tam = float(metrics["tool_arg_match_delta_pp"])
-                    rows.append(
-                        _row(
-                            "numeric.d.tool_arg_match_delta_pp",
-                            str(depth),
-                            tam,
-                            f">= {NUMERIC_AGENT_TOOL_ARG_DELTA_MIN}",
-                            tam >= NUMERIC_AGENT_TOOL_ARG_DELTA_MIN,
-                        )
-                    )
-                # call_token_kl is reported, never budgeted.
+            rows.extend(_eval_agent_budget("numeric", data))
 
         # Append any plugin-emitted budget rows, filtering out unbudgeted call_token_kl.
         for b_row in res.budget:
@@ -250,10 +269,12 @@ def evaluate_verdict(
     if change_class == "exact":
         rows = _eval_exact(check_results, baseline_meta)
     elif change_class == "reordered":
-        rows = _eval_reordered(check_results)
+        rows = _eval_reordered(check_results, baseline_meta)
     else:
         rows = _eval_numeric(check_results, baseline_meta)
-    has_budgeted = any(cid != "e" for cid in check_results) if change_class == "numeric" else bool(check_results)
+    has_budgeted = (
+        any(cid != "e" for cid in check_results) if change_class in ("numeric", "reordered") else bool(check_results)
+    )
     if not rows and has_budgeted:
         rows.append(_row(f"{change_class}.empty", "all", 0, ">= 1 budget row", False))
     verdict = "pass" if all(r.get("pass", False) for r in rows) else "fail"
