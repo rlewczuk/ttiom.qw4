@@ -67,6 +67,32 @@ constexpr auto conv_w_args = TensorAccessorArgs<beta_args.next_compile_time_args
 constexpr auto parts_args = TensorAccessorArgs<conv_w_args.next_compile_time_args_offset()>();
 constexpr auto state_args = TensorAccessorArgs<parts_args.next_compile_time_args_offset()>();
 constexpr auto conv_state_args = TensorAccessorArgs<state_args.next_compile_time_args_offset()>();
+#ifdef FOLD_GATES
+constexpr auto neg_a_args = TensorAccessorArgs<conv_state_args.next_compile_time_args_offset()>();
+constexpr auto dt_bias_args = TensorAccessorArgs<neg_a_args.next_compile_time_args_offset()>();
+#endif
+#ifdef DEDUP_QK
+#ifdef FOLD_GATES
+constexpr uint32_t dedup_cta_base = dt_bias_args.next_compile_time_args_offset();
+#else
+constexpr uint32_t dedup_cta_base = conv_state_args.next_compile_time_args_offset();
+#endif
+constexpr uint32_t cb_qk_rx = get_compile_time_arg_val(dedup_cta_base);
+constexpr uint32_t sem_qk_rx = get_compile_time_arg_val(dedup_cta_base + 1);
+#endif
+#ifdef FOLD_NORM
+constexpr uint32_t norm_cta_base = dedup_cta_base + 2;
+constexpr uint32_t cb_zw = get_compile_time_arg_val(norm_cta_base);
+constexpr uint32_t cb_o_in = get_compile_time_arg_val(norm_cta_base + 1);
+constexpr uint32_t sem_o_rx = get_compile_time_arg_val(norm_cta_base + 2);
+constexpr uint32_t sem_o_rx2 = get_compile_time_arg_val(norm_cta_base + 3);
+constexpr uint32_t host_o_inbox_off = get_compile_time_arg_val(norm_cta_base + 4);
+constexpr auto z_args = TensorAccessorArgs<norm_cta_base + 5>();
+constexpr auto norm_w_args = TensorAccessorArgs<z_args.next_compile_time_args_offset()>();
+#endif
+#ifndef MAX_STRIPS
+#define MAX_STRIPS 4
+#endif
 
 constexpr uint32_t f32_tile = 4096;
 constexpr uint32_t qkv_tile = qkv_bf16 ? 2048 : 4096;
@@ -85,6 +111,18 @@ constexpr uint32_t off_tiles = off_gb + (2 * f32_tile);
 constexpr uint32_t off_weights = off_tiles + (12 * f32_tile);
 constexpr uint32_t off_window = off_weights + (4 * row_bytes);
 constexpr uint32_t off_slots = off_window + ((3 + 32) * row_bytes);
+#ifdef FOLD_GATES
+constexpr uint32_t off_gates_const = off_slots + (max_units * slot_bytes);
+constexpr uint32_t off_after_gates = off_gates_const + 256;
+#else
+constexpr uint32_t off_after_gates = off_slots + (max_units * slot_bytes);
+#endif
+#ifdef FOLD_NORM
+constexpr uint32_t off_norm_w = off_after_gates;
+constexpr uint32_t off_z_tiles = off_norm_w + 1024;
+constexpr uint32_t off_o_inbox = off_z_tiles + 8192;
+static_assert(off_o_inbox == host_o_inbox_off, "off_o_inbox must match host scratch_o_inbox_off");
+#endif
 
 using word = uint32_t;
 using l1_words = tt_l1_ptr word*;
@@ -97,19 +135,29 @@ inline volatile tt_l1_ptr uint32_t* words(uint32_t addr) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
 }
 
+#ifdef WATCHER_ENABLED
+#define GDN_INLINE __attribute__((noinline))
+#else
+#define GDN_INLINE inline
+#endif
+
 // 8 elements from byte address src (bf16: 4-B aligned) as fp32 words; every load before any store of the caller.
 template <bool bf16>
-inline void load8(word (&v)[8], uint32_t src) {
+GDN_INLINE void load8(word (&v)[8], uint32_t src) {
     const tt_l1_ptr word* s = reinterpret_cast<const tt_l1_ptr word*>(src);
     if constexpr (bf16) {
+#ifndef WATCHER_ENABLED
 #pragma GCC unroll 4
+#endif
         for (uint32_t k = 0; k < 4; ++k) {
             const word w = s[k];
             v[2 * k] = w << 16;
             v[(2 * k) + 1] = w & 0xFFFF0000U;
         }
     } else {
+#ifndef WATCHER_ENABLED
 #pragma GCC unroll 8
+#endif
         for (uint32_t k = 0; k < 8; ++k) {
             v[k] = s[k];
         }
@@ -118,12 +166,14 @@ inline void load8(word (&v)[8], uint32_t src) {
 
 // n (a multiple of 8) elements from byte address src to fp32 words at dst.
 template <bool bf16>
-inline void widen(l1_words dst, uint32_t src, uint32_t n) {
+GDN_INLINE void widen(l1_words dst, uint32_t src, uint32_t n) {
     constexpr uint32_t esz = bf16 ? 2 : 4;
     for (uint32_t i = 0; i < n; i += 8) {
         word v[8];
         load8<bf16>(v, src + (i * esz));
+#ifndef WATCHER_ENABLED
 #pragma GCC unroll 8
+#endif
         for (uint32_t k = 0; k < 8; ++k) {
             dst[i + k] = v[k];
         }
@@ -133,18 +183,24 @@ inline void widen(l1_words dst, uint32_t src, uint32_t n) {
 // nv tile columns of 32 channels of 4 rows (byte addresses r[j] of channel 0, tap j) into compute's row layout: tap
 // j of column t in row 4t + j of faces 0 (channels 0-15) and 1 (16-31).
 template <bool bf16>
-inline void row_tile(l1_words dst, const uint32_t (&r)[4], uint32_t nv) {
+GDN_INLINE void row_tile(l1_words dst, const uint32_t (&r)[4], uint32_t nv) {
     constexpr uint32_t esz = bf16 ? 2 : 4;
     for (uint32_t t = 0; t < nv; ++t) {
+#ifndef WATCHER_ENABLED
 #pragma GCC unroll 4
+#endif
         for (uint32_t j = 0; j < 4; ++j) {
             l1_words d = dst + (16 * ((4 * t) + j));
+#ifndef WATCHER_ENABLED
 #pragma GCC unroll 4
+#endif
             for (uint32_t h = 0; h < 4; ++h) {
                 word v[8];
                 load8<bf16>(v, r[j] + (((32 * t) + (8 * h)) * esz));
                 l1_words e = d + ((h >> 1) * 256) + ((h & 1) * 8);
+#ifndef WATCHER_ENABLED
 #pragma GCC unroll 8
+#endif
                 for (uint32_t k = 0; k < 8; ++k) {
                     e[k] = v[k];
                 }
@@ -156,7 +212,7 @@ inline void row_tile(l1_words dst, const uint32_t (&r)[4], uint32_t nv) {
 // A qkv tile's rows first … first + rows − 1 into dst at their places in the tile: the whole tile, or for a few rows
 // the 64-B chunks of their face rows (most cores read every tile of their key head: fewer bytes, less contention).
 template <typename Accessor>
-inline void read_rows(const Accessor& qkv, uint32_t page, uint32_t dst, uint32_t first, uint32_t rows) {
+GDN_INLINE void read_rows(const Accessor& qkv, uint32_t page, uint32_t dst, uint32_t first, uint32_t rows) {
     if (rows > 4) {
         noc_async_read(qkv.get_noc_addr(page), dst, qkv_tile);
         return;
@@ -206,6 +262,18 @@ void kernel_main() {
     const uint32_t mc_y0 = get_arg_val<uint32_t>(arg++);
     const uint32_t mc_x1 = get_arg_val<uint32_t>(arg++);
     const uint32_t mc_y1 = get_arg_val<uint32_t>(arg++);
+#ifdef FOLD_GATES
+    const uint32_t neg_a_addr = get_arg_val<uint32_t>(arg++);
+    const uint32_t dt_bias_addr = get_arg_val<uint32_t>(arg++);
+    const auto neg_a = TensorAccessor(neg_a_args, neg_a_addr, f32_tile);
+    const auto dt_bias = TensorAccessor(dt_bias_args, dt_bias_addr, f32_tile);
+#endif
+#ifdef FOLD_NORM
+    const uint32_t z_addr = get_arg_val<uint32_t>(arg++);
+    const uint32_t norm_w_addr = get_arg_val<uint32_t>(arg++);
+    const auto z_acc = TensorAccessor(z_args, z_addr, 2048);
+    const auto norm_w_acc = TensorAccessor(norm_w_args, norm_w_addr, 2048);
+#endif
 
     const auto qkv = TensorAccessor(qkv_args, qkv_addr, qkv_tile);
     const auto g = TensorAccessor(g_args, g_addr, f32_tile);
@@ -221,6 +289,24 @@ void kernel_main() {
     const uint32_t weights_l1 = scratch + off_weights;
     const uint32_t window_l1 = scratch + off_window;
     const uint32_t slots_l1 = scratch + off_slots;
+#ifdef FOLD_GATES
+    const uint32_t gates_const_l1 = scratch + off_gates_const;
+    if constexpr (hv <= 32) {
+        // Read all 32 heads of neg_a and dt_bias once (2 face rows = 128 B each, 64-B aligned).
+        noc_async_read(neg_a.get_noc_addr(0, 0), gates_const_l1, 64);
+        noc_async_read(neg_a.get_noc_addr(0, 1024), gates_const_l1 + 64, 64);
+    }
+#endif
+#ifdef FOLD_NORM
+    const uint32_t norm_w_l1 = scratch + off_norm_w;
+    const uint32_t z_tiles_l1 = scratch + off_z_tiles;
+    const uint32_t o_inbox_l1 = scratch + off_o_inbox;
+    // Read norm_w [128] (4 bf16 tiles, row 0 = 2 face rows, 64-B aligned reads into 64-B aligned slots) once.
+    for (uint32_t t = 0; t < 4; ++t) {
+        noc_async_read(norm_w_acc.get_noc_addr(t, 0), norm_w_l1 + (t * 128), 64);
+        noc_async_read(norm_w_acc.get_noc_addr(t, 512), norm_w_l1 + (t * 128) + 64, 64);
+    }
+#endif
 
     // The table, the strips and this core's units (partition.hpp).
     noc_async_read(parts.get_noc_addr(0), table_l1, 640);
@@ -236,12 +322,20 @@ void kernel_main() {
         mask |= (rows == 32 ? ~0U : ((1U << rows) - 1U)) << table[(4 * n_parts) + 1];
         ++n_parts;
     }
-    uint32_t strips = 4;
-    if (n_parts > 0 && sum * hv >= most * num_cores) {
+    uint32_t strips = MAX_STRIPS;
+    if (MAX_STRIPS > 1 && n_parts > 0 && sum * hv >= most * num_cores) {
         strips = 1;
-    } else if (n_parts > 0 && 2 * sum * hv >= most * num_cores) {
+    } else if (MAX_STRIPS > 2 && n_parts > 0 && 2 * sum * hv >= most * num_cores) {
         strips = 2;
     }
+#ifdef FOLD_NORM
+    // norm_w reads finished alongside parts_addr's barrier above; widen 128 bf16 -> 128 fp32 at norm_w_l1 + 512.
+    for (uint32_t t = 0; t < 4; ++t) {
+        l1_words nw = reinterpret_cast<l1_words>(norm_w_l1 + 512) + (32 * t);
+        widen<true>(nw, norm_w_l1 + (t * 128), 16);
+        widen<true>(nw + 16, norm_w_l1 + (t * 128) + 64, 16);
+    }
+#endif
     const uint32_t nv = 4 / strips;
     const uint32_t width = 32 * nv;
     const uint32_t per_part = hv * strips;
@@ -256,6 +350,9 @@ void kernel_main() {
         const uint32_t hi = ceil_div((core + 1) * total, num_cores);
         uint32_t base = 0;
         uint32_t last_key = ~0U, last_part = ~0U;
+#ifdef DEDUP_QK
+        uint32_t last_key_wqk = ~0U;
+#endif
         for (uint32_t p = 0; p < n_parts; ++p) {
             const uint32_t rows = table[(4 * p) + 2];
             const uint32_t first = lo > base ? ceil_div(lo - base, rows) : 0;
@@ -272,10 +369,64 @@ void kernel_main() {
                 u[4] = head;
                 u[5] = k % strips;
                 const uint32_t slot_plus1 = table[128 + p];
+                const uint32_t has_slot = slot_plus1 != 0 ? 1U : 0U;
+#ifdef DEDUP_QK
+                const uint32_t key = head / ratio;
+                const uint32_t k_owner = key * ratio * strips;
+                const uint32_t k_last = ((key + 1) * ratio * strips) - 1;
+                const uint32_t p_owner = base + (k_owner * rows);
+                const uint32_t c_owner = (p_owner * num_cores) / total;
+                const uint32_t c_last = ((base + (k_last * rows)) * num_cores) / total;
+                // Cross-core semaphore wait cycle-freedom: units are assigned contiguously to cores in monotonic
+                // (part, head, strip) order.
+                // - qk_tx / qk_rx (sem_qk_rx): waiters only wait on strictly earlier cores (c_owner < core), acyclic.
+                // - Owner norm (FOLD_NORM != 3, sem_o_rx): strips 0..strips-2 push to the last strip's core
+                //   c_own >= sender_core, so waits only point to same or earlier cores, acyclic.
+                // - SplitCol norm (FOLD_NORM == 3, sem_o_rx / sem_o_rx2): peer cores c0 < c1 exchange 16-B partial
+                //   sums using disjoint buffers and disjoint semaphores, both posting noc_async_write + inc before
+                //   waiting, so neither can block the other's send.
+                // Cross-core Q/K dedup only when the owner unit is the first unit on c_owner (avoids multi-unit
+                // pipeline stalls in high-unit tables like s32, where same_core_shared already handles ~90%).
+                const uint32_t c_owner_lo = ceil_div(c_owner * total, num_cores);
+                const bool can_xcore = rows <= 4 && total <= 65535 && p_owner == c_owner_lo;
+                const bool same_core_shared = rows <= 4 && p == last_part && key == last_key;
+                const bool qk_rx = can_xcore && count == 0 && c_owner < core;
+                const bool qk_tx = can_xcore && head == key * ratio && (k % strips) == 0 && c_last > core;
+                const uint32_t shared = same_core_shared ? 1U : 0U;
+                const uint32_t new_key = (!qk_rx && !same_core_shared && key != last_key_wqk) ? 1U : 0U;
+                if (new_key != 0) {
+                    last_key_wqk = key;
+                }
+                uint32_t f = new_key | (shared << 1) | (has_slot << 2) | ((qk_rx ? 1U : 0U) << 3) |
+                             ((qk_tx ? 1U : 0U) << 4) | ((qk_tx ? p_owner : 0U) << 16);
+#ifdef FOLD_NORM
+                uint32_t norm_mode = 0, norm_peer = 0;
+                const uint32_t st = k % strips;
+                if (strips > 1) {
+#if FOLD_NORM == 3
+                    const uint32_t c0 = ((base + (head * 2 * rows)) * num_cores) / total;
+                    const uint32_t c1 = ((base + (((head * 2) + 1) * rows)) * num_cores) / total;
+                    if (c0 < c1) {
+                        norm_mode = 3;
+                        norm_peer = st == 0 ? c1 : c0;
+                    } else {
+                        norm_mode = st == 0 ? 1 : 2;
+                        norm_peer = core;
+                    }
+#else
+                    const uint32_t c_own = ((base + (((head * strips) + strips - 1) * rows)) * num_cores) / total;
+                    norm_mode = st < strips - 1 ? 1 : 2;
+                    norm_peer = c_own;
+#endif
+                }
+                f |= (norm_mode << 5) | (norm_peer << 7);
+#endif
+                u[6] = f;
+#else
                 const uint32_t new_key = head / ratio != last_key ? 1U : 0U;
                 const uint32_t shared = rows == 1 && p == last_part && head / ratio == last_key ? 1U : 0U;
-                const uint32_t has_slot = slot_plus1 != 0 ? 1U : 0U;
                 u[6] = new_key | (shared << 1) | (has_slot << 2);
+#endif
                 u[7] = slot_plus1;
                 last_key = head / ratio;
                 last_part = p;
@@ -287,6 +438,7 @@ void kernel_main() {
     rec[0] = count;
     rec[1] = strips;
     rec[2] = mask;
+    rec[3] = total;
     {
         volatile tt_l1_ptr uint32_t* w = words(get_write_ptr(cb_units_w));
         for (uint32_t i = 0; i < header_words + (count * record_words); ++i) {
@@ -301,7 +453,17 @@ void kernel_main() {
     for (uint32_t n = 0; n < count; ++n) {
         volatile tt_l1_ptr uint32_t* u = rec + header_words + (n * record_words);
         const uint32_t set = u[0], first_row = u[1], rows = u[2], commit = u[3], head = u[4], strip = u[5];
+#ifdef DEDUP_QK
+        const bool qk_rx = (u[6] & 8U) != 0;
+        const bool shared = ((u[6] & 2U) != 0) || qk_rx;  // q̂, k̂ reused from same core or received from owner core
+#else
         const bool shared = (u[6] & 2U) != 0;  // one row, q̂ and k̂ of the unit before: no q, k inputs
+#endif
+#ifdef FOLD_NORM
+        const uint32_t norm_mode = (u[6] >> 5) & 3U;
+        const uint32_t z_n = norm_mode == 3 ? nv : 4;
+        const uint32_t z_t0 = norm_mode == 3 ? (strip * nv) : 0;
+#endif
         const uint32_t slot_plus1 = u[7];
         const uint32_t key = head / ratio;
         const uint32_t q_ch = 128 * key, k_ch = (hk * 128) + (128 * key),
@@ -329,13 +491,40 @@ void kernel_main() {
                 const uint32_t page = t < 4 ? (q_ch / 32) + t : t < 8 ? (k_ch / 32) + t - 4 : (v_ch / 32) + t - 8;
                 read_rows(qkv, page, tiles_l1 + (t * f32_tile), first_row, rows);
             }
-            // g and β: the face row of (row, head) for each of the unit's rows, at its offset in the tile
+            // g and β (or a and b when FOLD_GATES): the face row of (row, head) for each of the unit's rows
             for (uint32_t r = 0; r < rows; ++r) {
                 const uint32_t row = first_row + r;
                 const uint32_t e = (((row >> 4) * 512) + ((row & 15) * 16) + (((head % 32) >> 4) * 256)) * 4;
                 noc_async_read(g.get_noc_addr(head / 32, e), gb_l1 + e, 64);
                 noc_async_read(beta.get_noc_addr(head / 32, e), gb_l1 + f32_tile + e, 64);
             }
+#ifdef FOLD_GATES
+            if constexpr (hv > 32) {
+                const uint32_t ce = (((head % 32) >> 4) * 256) * 4;
+                noc_async_read(neg_a.get_noc_addr(head / 32, ce), gates_const_l1, 64);
+                noc_async_read(dt_bias.get_noc_addr(head / 32, ce), gates_const_l1 + 64, 64);
+            } else if (n == 0) {
+                noc_async_read(dt_bias.get_noc_addr(0, 0), gates_const_l1 + 128, 64);
+                noc_async_read(dt_bias.get_noc_addr(0, 1024), gates_const_l1 + 192, 64);
+            }
+#endif
+#ifdef FOLD_NORM
+            if (norm_mode != 1) {
+                for (uint32_t t = 0; t < z_n; ++t) {
+                    const uint32_t page = (4 * head) + z_t0 + t;
+                    const uint32_t dst = z_tiles_l1 + (t * 2048);
+                    if (rows > 4) {
+                        noc_async_read(z_acc.get_noc_addr(page), dst, 2048);
+                    } else {
+                        for (uint32_t row = first_row; row < first_row + rows; ++row) {
+                            const uint32_t off = ((((row >> 4) * 512) + ((row & 15) * 16)) * 2) & ~63U;
+                            noc_async_read(z_acc.get_noc_addr(page, off), dst + off, 64);
+                            noc_async_read(z_acc.get_noc_addr(page, off + 512), dst + off + 512, 64);
+                        }
+                    }
+                }
+            }
+#endif
             {
                 DeviceZoneScopedN("rd-wait");
                 noc_async_read_barrier();
@@ -394,6 +583,17 @@ void kernel_main() {
         const l1_words gt = reinterpret_cast<l1_words>(gb_l1);
         const l1_words bt = reinterpret_cast<l1_words>(gb_l1 + f32_tile);
         const uint32_t hc = head % 32;
+#ifdef FOLD_GATES
+        const word neg_av = hv <= 32 ? reinterpret_cast<l1_words>(gates_const_l1)[hc]
+                                     : reinterpret_cast<l1_words>(gates_const_l1)[hc & 15];
+        const word dt_biasv = hv <= 32 ? reinterpret_cast<l1_words>(gates_const_l1 + 128)[hc]
+                                       : reinterpret_cast<l1_words>(gates_const_l1 + 64)[hc & 15];
+#endif
+#ifdef DEDUP_QK
+        if (qk_rx) {
+            cb_reserve_back(cb_qk_rx, 2 * rows);
+        }
+#endif
         for (uint32_t r = 0; r < rows; ++r) {
             DeviceZoneScopedN("rd-row");
             const uint32_t w0 = window_l1 + (r * row_bytes);
@@ -408,20 +608,110 @@ void kernel_main() {
                 compiler_fence();
                 cb_push_back(cb_tqk, 2);
             }
+#ifdef DEDUP_QK
+            else if (qk_rx) {
+                noc_semaphore_wait_min(words(get_semaphore(sem_qk_rx)), r + 1);
+                cb_push_back(cb_qk_rx, 2);
+            }
+#endif
             cb_reserve_back(cb_tv, 1);
             const l1_words tv = reinterpret_cast<l1_words>(get_write_ptr(cb_tv));
             row_tile<false>(tv, wv, nv);
             const uint32_t row = first_row + r;
             const uint32_t e = ((row >> 4) * 512) + ((row & 15) * 16) + ((hc >> 4) * 256) + (hc & 15);
             const word gv = gt[e], bv = bt[e];
+#ifndef WATCHER_ENABLED
 #pragma GCC unroll 16
+#endif
             for (uint32_t k = 0; k < 64; ++k) {
-                tv[512 + k] = gv;  // face 2, rows 0-3: entries 16, 17
-                tv[768 + k] = bv;  // face 3, rows 0-3: entries 24, 25
+                tv[512 + k] = gv;  // face 2, rows 0-3: entries 16, 17 (g or a)
+                tv[768 + k] = bv;  // face 3, rows 0-3: entries 24, 25 (beta or b)
+#ifdef FOLD_GATES
+                tv[512 + 64 + k] = dt_biasv;  // face 2, rows 4-7: entries 18, 19 (dt_bias)
+                tv[768 + 64 + k] = neg_av;    // face 3, rows 4-7: entries 26, 27 (neg_a)
+#endif
             }
             compiler_fence();
             cb_push_back(cb_tv, 1);
+#ifdef FOLD_NORM
+            if (norm_mode == 2) {
+                // Wait AFTER pushing cb_tqk/cb_tv so this strip's recurrence runs in parallel with strips 0..S-2.
+                if (r == 0) {
+                    noc_semaphore_wait_min(words(get_semaphore(sem_o_rx)), strips - 1);
+                    noc_semaphore_set(words(get_semaphore(sem_o_rx)), 0);
+                }
+                cb_reserve_back(cb_o_in, 1);
+                const l1_words oi = reinterpret_cast<l1_words>(get_write_ptr(cb_o_in));
+                const uint32_t n_in = 4 - nv;
+                const l1_words ib = reinterpret_cast<l1_words>(o_inbox_l1 + (r * 4 * 128));
+                for (uint32_t t = 0; t < n_in; ++t) {
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 16
+#endif
+                    for (uint32_t k = 0; k < 16; ++k) {
+                        oi[(16 * t) + k] = ib[(32 * t) + k];
+                        oi[256 + (16 * t) + k] = ib[(32 * t) + 16 + k];
+                    }
+                }
+                compiler_fence();
+                cb_push_back(cb_o_in, 1);
+            }
+            if (norm_mode != 1) {
+                cb_reserve_back(cb_zw, 1);
+                const l1_words zw = reinterpret_cast<l1_words>(get_write_ptr(cb_zw));
+                const l1_words nw = reinterpret_cast<l1_words>(norm_w_l1 + 512);
+                const uint32_t e = ((row >> 4) * 512) + ((row & 15) * 16);
+                for (uint32_t t = 0; t < z_n; ++t) {
+                    const uint32_t zsrc = z_tiles_l1 + (t * 2048);
+                    widen<true>(zw + (16 * t), zsrc + (e * 2), 16);
+                    widen<true>(zw + 256 + (16 * t), zsrc + ((e + 256) * 2), 16);
+                    const uint32_t wo = (z_t0 + t) * 32;
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 16
+#endif
+                    for (uint32_t k = 0; k < 16; ++k) {
+                        zw[512 + (16 * t) + k] = nw[wo + k];
+                        zw[768 + (16 * t) + k] = nw[wo + 16 + k];
+                    }
+                }
+                for (uint32_t t = z_n; t < 4; ++t) {
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 16
+#endif
+                    for (uint32_t k = 0; k < 16; ++k) {
+                        zw[(16 * t) + k] = 0;
+                        zw[256 + (16 * t) + k] = 0;
+                        zw[512 + (16 * t) + k] = 0;
+                        zw[768 + (16 * t) + k] = 0;
+                    }
+                }
+                if (norm_mode == 3) {
+                    const uint32_t rx_sem = strip == 1 ? sem_o_rx : sem_o_rx2;
+                    const uint32_t rx_buf = o_inbox_l1 + 16384 + (strip == 1 ? 0 : 512) + (r * 16);
+                    noc_semaphore_wait_min(words(get_semaphore(rx_sem)), r + 1);
+                    const word peer_sum = *words(rx_buf);
+#ifndef WATCHER_ENABLED
+#pragma GCC unroll 16
+#endif
+                    for (uint32_t k = 0; k < 64; ++k) {
+                        zw[512 + 64 + k] = peer_sum;  // face 2, rows 4-7: entry 18
+                    }
+                }
+                compiler_fence();
+                cb_push_back(cb_zw, 1);
+            }
+#endif
         }
+#ifdef FOLD_NORM
+        if (norm_mode == 3) {
+            noc_semaphore_set(words(get_semaphore(strip == 1 ? sem_o_rx : sem_o_rx2)), 0);
+        }
+#endif
+#ifdef DEDUP_QK
+        if (qk_rx) {
+            noc_semaphore_set(words(get_semaphore(sem_qk_rx)), 0);
+        }
+#endif
         if (slot_plus1 != 0) {
             noc_async_writes_flushed();  // direct conv_state writes read window_l1; flush before next unit overwrites
                                          // it

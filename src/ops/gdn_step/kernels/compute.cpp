@@ -35,6 +35,9 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#ifdef FOLD_GATES
+#include "api/compute/eltwise_unary/softplus.h"
+#endif
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/debug/kernel_profiler.hpp"
@@ -50,6 +53,17 @@ constexpr uint32_t cb_vrep = get_compile_time_arg_val(7);
 constexpr uint32_t cb_out = get_compile_time_arg_val(8);
 constexpr uint32_t cb_state_out = get_compile_time_arg_val(9);
 constexpr uint32_t cb_units = get_compile_time_arg_val(10);
+#ifdef DEDUP_QK
+constexpr uint32_t cb_qk_tx = get_compile_time_arg_val(11);
+constexpr uint32_t cb_qk_rx = get_compile_time_arg_val(12);
+#endif
+#ifdef FOLD_NORM
+constexpr uint32_t cb_zw = get_compile_time_arg_val(13);
+constexpr uint32_t cb_o_head = get_compile_time_arg_val(14);
+constexpr uint32_t cb_o_in = get_compile_time_arg_val(15);
+constexpr uint32_t cb_part_tx = get_compile_time_arg_val(16);
+constexpr uint32_t norm_eps_bits = get_compile_time_arg_val(17);
+#endif
 
 namespace gdn_dest {
 constexpr int T = 32;  // Dest entries an fp32 tile
@@ -146,7 +160,7 @@ sfpi_inline void conv_v_column() {
     rows_sum(e, e + 1, e + 8, e + 9, e, e + 1, e + 8, e + 9);
 }
 
-// The v conv of tile columns 0 … nv − 1 into tile tv; g to tile tg.
+// The v conv of tile columns 0 … nv − 1 into tile tv; g (or a + dt_bias) to tile tg (and b to tile tc when FOLD_GATES).
 inline void conv_v(uint32_t nv) {
     conv_v_column<0>();
     if (nv > 1) {
@@ -156,8 +170,17 @@ inline void conv_v(uint32_t nv) {
         conv_v_column<2>();
         conv_v_column<3>();
     }
+#ifdef FOLD_GATES
+    dst_reg[tg * T] = vFloat(dst_reg[(tv * T) + e_g]) + vFloat(dst_reg[(tv * T) + 18]);
+    dst_reg[tc * T] = vFloat(dst_reg[(tv * T) + e_beta]);
+#else
     dst_reg[tg * T] = vFloat(dst_reg[(tv * T) + e_g]);
+#endif
 }
+
+#ifdef FOLD_GATES
+inline void gates_mul_neg_a() { dst_reg[tg * T] = vFloat(dst_reg[tg * T]) * vFloat(dst_reg[(tv * T) + 26]); }
+#endif
 
 // Σ x² of q and k (compact, after SiLU): over their 4 entries in order, then the rows ((r0 + r1) + (r2 + r3)), then
 // the lanes (((l7 + l6) + (l5 + l4)) + ((l3 + l2) + (l1 + l0)), from lane 7), + 1e-6, into entries 0, 1 of tile tn.
@@ -235,7 +258,88 @@ inline void norm_apply() {
     }
 }
 
-inline void decay_out() { dst_reg[(tv * T) + e_g] = vFloat(dst_reg[tg * T]); }
+inline void decay_out() {
+    dst_reg[(tv * T) + e_g] = vFloat(dst_reg[tg * T]);
+#ifdef FOLD_GATES
+    dst_reg[(tv * T) + e_beta] = vFloat(dst_reg[tc * T]);
+#endif
+}
+
+#ifdef FOLD_NORM
+// Pack the head's o tile columns into rows 0..3 of tile 0 (entries 0, 1, 8, 9).
+// mode 0: Single (tiles 0..3); mode 2: Owner receiver (tile 0 = cb_o_in rows 0..4-nv-1, tiles 1..nv = own);
+// mode 3: SplitCol (tiles 0..1 into rows 0..1, rows 2..3 = 0).
+__attribute__((noinline)) void norm_compact(int mode, int nv) {
+    constexpr int entries[4] = {0, 1, 8, 9};
+    for (int i = 0; i < 4; ++i) {
+        const int e = entries[i];
+        vFloat x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
+        vFloat x4 = 0.0f, x5 = 0.0f, x6 = 0.0f, x7 = 0.0f;
+        if (mode == 0) {
+            x0 = dst_reg[e];
+            x1 = dst_reg[T + e];
+            x2 = dst_reg[(2 * T) + e];
+            x3 = dst_reg[(3 * T) + e];
+            sfpi::subvec_transp(x0, x1, x2, x3, x4, x5, x6, x7);
+            dst_reg[e] = x0;
+        } else if (mode == 2) {
+            x0 = dst_reg[e];
+            sfpi::subvec_transp(x0, x1, x2, x3, x4, x5, x6, x7);
+            if (nv == 1) {
+                x3 = dst_reg[T + e];
+            } else {
+                x2 = dst_reg[T + e];
+                x3 = dst_reg[(2 * T) + e];
+            }
+            sfpi::subvec_transp(x0, x1, x2, x3, x4, x5, x6, x7);
+            dst_reg[e] = x0;
+        } else {
+            x0 = dst_reg[e];
+            x1 = dst_reg[T + e];
+            sfpi::subvec_transp(x0, x1, x2, x3, x4, x5, x6, x7);
+            dst_reg[e] = x0;
+        }
+    }
+}
+
+// Sum of squares of tile 0 entries {0, 1, 8, 9} into tile 5 entry 0 (plus peer sum in tile 4 entry 18 if add_peer).
+// If scale_eps is true, also applies * (1/128) + eps so rsqrt can run immediately on tile 5.
+__attribute__((noinline)) void norm_sum_sq(int add_peer, int scale_eps) {
+    vFloat s = (vFloat(dst_reg[0]) * vFloat(dst_reg[0])) + (vFloat(dst_reg[1]) * vFloat(dst_reg[1])) +
+               (vFloat(dst_reg[8]) * vFloat(dst_reg[8])) + (vFloat(dst_reg[9]) * vFloat(dst_reg[9]));
+    dst_reg[(5 * T) + 2] = s;
+    rows_sum((5 * T) + 2, (5 * T) + 3, (5 * T) + 4, (5 * T) + 5, 5 * T, (5 * T) + 3, (5 * T) + 4, (5 * T) + 5);
+    vFloat x = dst_reg[5 * T];
+    x = x + ror<1>(x);
+    x = x + ror<2>(x);
+    x = x + ror<4>(x);
+    x = spread<7>(x);
+    if (add_peer != 0) {
+        x = x + vFloat(dst_reg[(4 * T) + 18]);
+    }
+    if (scale_eps != 0) {
+        const vFloat inv128 = 0.0078125f;
+        const vFloat eps = __builtin_bit_cast(float, norm_eps_bits);
+        x = (x * inv128) + eps;
+    }
+    dst_reg[5 * T] = x;
+}
+
+// Prepare z entries {0, 1, 8, 9} into {0, 1, 2, 3} of tile 4 so sigmoid only runs 4 iterations instead of 16.
+__attribute__((noinline)) void norm_prep_z() {
+    dst_reg[(4 * T) + 2] = vFloat(dst_reg[(4 * T) + 8]);
+    dst_reg[(4 * T) + 3] = vFloat(dst_reg[(4 * T) + 9]);
+}
+
+// out = (o * inv_rms * weight) * sigmoid(z) in tile 0 entries {0, 1, 8, 9}.
+__attribute__((noinline)) void norm_mul() {
+    const vFloat inv = dst_reg[5 * T];
+    dst_reg[0] = ((vFloat(dst_reg[0]) * inv) * vFloat(dst_reg[(4 * T) + 16])) * vFloat(dst_reg[(4 * T) + 0]);
+    dst_reg[1] = ((vFloat(dst_reg[1]) * inv) * vFloat(dst_reg[(4 * T) + 17])) * vFloat(dst_reg[(4 * T) + 1]);
+    dst_reg[8] = ((vFloat(dst_reg[8]) * inv) * vFloat(dst_reg[(4 * T) + 24])) * vFloat(dst_reg[(4 * T) + 2]);
+    dst_reg[9] = ((vFloat(dst_reg[9]) * inv) * vFloat(dst_reg[(4 * T) + 25])) * vFloat(dst_reg[(4 * T) + 3]);
+}
+#endif
 
 // The delta rule on one V tile column j (v rep entries 8cf + 2j + p of tile cv). j is a run-time argument: one
 // instantiation for every j, so the unrolled loops are in the kernel once. Only the u step's 4 v loads use it (the
@@ -312,8 +416,8 @@ inline void pack(uint32_t first, uint32_t n, uint32_t cb) {
     cb_push_back(cb, n);
 }
 
-// The row's q̂, k̂ into cb_qk.
-inline void prep_qk() {
+// The row's q̂, k̂ into cb_qk (and cb_qk_tx when qk_tx is set).
+inline void prep_qk([[maybe_unused]] bool qk_tx) {
     DeviceZoneScopedN("c-prep-qk");
     using namespace gdn_dest;
     tile_regs_acquire();
@@ -338,6 +442,11 @@ inline void prep_qk() {
     tile_regs_commit();
     tile_regs_wait();
     pack(tq, 2, cb_qk);
+#ifdef DEDUP_QK
+    if (qk_tx) {
+        pack(tq, 2, cb_qk_tx);
+    }
+#endif
     tile_regs_release();
 }
 
@@ -351,9 +460,24 @@ inline void prep_v(uint32_t nv) {
     copy_init(cb_wv);
     copy_tile(cb_wv, 0, twv);
     MATH((sfpu(ttiom_gdn_step::conv_v, nv)));
+#ifdef FOLD_GATES
+    softplus_tile_init();
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::calculate_softplus<false, DST_ACCUM_MODE, 1>,
+        tg,
+        VectorMode::None,
+        0x3F800000U,
+        0x3F800000U,
+        0x41A00000U)));
+    MATH((sfpu(ttiom_gdn_step::gates_mul_neg_a)));
+#endif
     silu_tile_init();
     MATH((
         _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_silu<DST_ACCUM_MODE, 16>, tv, VectorMode::None)));
+#ifdef FOLD_GATES
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::calculate_sigmoid<false, DST_ACCUM_MODE, 1>, tc, VectorMode::None)));
+#endif
     exp_tile_init<false>();
     exp_tile<false, false, InputClamping::ClampToNegative, 1>(tg, VectorMode::None);
     MATH((sfpu(ttiom_gdn_step::decay_out)));
@@ -363,8 +487,8 @@ inline void prep_v(uint32_t nv) {
     tile_regs_release();
 }
 
-// The delta rule on V tile column j: state tiles from src (popped), S' to the ring and/or state_out, o to cb_out.
-inline void column(uint32_t j, uint32_t src, bool ring, bool store) {
+// The delta rule on V tile column j: state tiles from src (popped), S' to the ring and/or state_out, o to out_cb.
+inline void column(uint32_t j, uint32_t src, bool ring, bool store, uint32_t qk_cb, uint32_t qk_idx, uint32_t out_cb) {
     DeviceZoneScopedN("c-column");
     using namespace gdn_dest;
     cb_wait_front(src, 4);
@@ -373,9 +497,9 @@ inline void column(uint32_t j, uint32_t src, bool ring, bool store) {
     for (uint32_t b = 0; b < 4; ++b) {
         copy_tile(src, b, b);
     }
-    copy_init(cb_qk);
-    copy_tile(cb_qk, 0, cq);
-    copy_tile(cb_qk, 1, ck);
+    copy_init(qk_cb);
+    copy_tile(qk_cb, qk_idx, cq);
+    copy_tile(qk_cb, qk_idx + 1, ck);
     copy_init(cb_vrep);
     copy_tile(cb_vrep, 0, cv);
     MATH((sfpu(ttiom_gdn_step::column, static_cast<int>(j))));
@@ -387,10 +511,70 @@ inline void column(uint32_t j, uint32_t src, bool ring, bool store) {
     if (store) {
         pack(0, 4, cb_state_out);
     }
-    pack(co, 1, cb_out);
+    pack(co, 1, out_cb);
     tile_regs_release();
     cb_pop_front(src, 4);
 }
+
+#ifdef FOLD_NORM
+// Gated RMS norm epilogue for one row: Single (mode 0), Owner receiver (mode 2), or SplitCol (mode 3).
+__attribute__((noinline)) void run_norm(uint32_t norm_mode, uint32_t nv) {
+    DeviceZoneScopedN("c-norm");
+    cb_wait_front(cb_o_head, nv);
+    if (norm_mode == 3) {
+        // Phase 1: compute partial sum_sq over our 2 tiles and send to peer via cb_part_tx.
+        tile_regs_acquire();
+        copy_init(cb_o_head);
+        copy_tile(cb_o_head, 0, 0);
+        copy_tile(cb_o_head, 1, 1);
+        MATH((sfpu(ttiom_gdn_step::norm_compact, 3, 2)));
+        MATH((sfpu(ttiom_gdn_step::norm_sum_sq, 0, 0)));
+        tile_regs_commit();
+        tile_regs_wait();
+        pack(5, 1, cb_part_tx);
+        tile_regs_release();
+    }
+    if (norm_mode == 2) {
+        cb_wait_front(cb_o_in, 1);
+    }
+    cb_wait_front(cb_zw, 1);
+    tile_regs_acquire();
+    if (norm_mode == 2) {
+        copy_init(cb_o_in);
+        copy_tile(cb_o_in, 0, 0);
+        copy_init(cb_o_head);
+        for (uint32_t j = 0; j < nv; ++j) {
+            copy_tile(cb_o_head, j, 1 + j);
+        }
+    } else {
+        copy_init(cb_o_head);
+        for (uint32_t j = 0; j < nv; ++j) {
+            copy_tile(cb_o_head, j, j);
+        }
+    }
+    copy_init(cb_zw);
+    copy_tile(cb_zw, 0, 4);
+    MATH((sfpu(ttiom_gdn_step::norm_compact, static_cast<int>(norm_mode), static_cast<int>(nv))));
+    MATH((sfpu(ttiom_gdn_step::norm_sum_sq, norm_mode == 3 ? 1 : 0, 1)));
+    rsqrt_tile_init();
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::calculate_rsqrt<APPROX, 1, DST_ACCUM_MODE, false>, 5, VectorMode::None)));
+    MATH((sfpu(ttiom_gdn_step::norm_prep_z)));
+    silu_tile_init();
+    MATH((_llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::calculate_sigmoid<false, DST_ACCUM_MODE, 4>, 4, VectorMode::None)));
+    MATH((sfpu(ttiom_gdn_step::norm_mul)));
+    tile_regs_commit();
+    tile_regs_wait();
+    pack(0, 1, cb_out);
+    tile_regs_release();
+    cb_pop_front(cb_o_head, nv);
+    if (norm_mode == 2) {
+        cb_pop_front(cb_o_in, 1);
+    }
+    cb_pop_front(cb_zw, 1);
+}
+#endif
 
 }  // namespace
 
@@ -400,45 +584,74 @@ void kernel_main() {
     const uint32_t count = read_tile_value(cb_units, 0, 0);
     const uint32_t nv = 4 / read_tile_value(cb_units, 0, 1);
     const auto field = [](uint32_t n, uint32_t i) { return read_tile_value(cb_units, 0, 4 + (8 * n) + i); };
+    bool has_wqk = false;
+    uint32_t active_qk_cb = cb_qk;
     for (uint32_t n = 0; n < count; ++n) {
         const uint32_t rows = field(n, 2);
         const uint32_t commit = field(n, 3);
         const uint32_t flags = field(n, 6);
         const bool new_key = (flags & 1U) != 0;
-        const bool shared = (flags & 2U) != 0;                           // q̂, k̂ of the unit before (one row)
-        const bool has_slot = (flags & 4U) != 0;                         // State Slots: store S' after every row
+        const bool shared = (flags & 2U) != 0;    // q̂, k̂ of the unit before
+        const bool has_slot = (flags & 4U) != 0;  // State Slots: store S' after every row
+#ifdef DEDUP_QK
+        const bool qk_rx = (flags & 8U) != 0;
+        const bool qk_tx = (flags & 16U) != 0;
+        if (!shared) {
+            active_qk_cb = qk_rx ? cb_qk_rx : cb_qk;
+        }
+#else
+        constexpr bool qk_rx = false;
+        constexpr bool qk_tx = false;
+#endif
+#ifdef FOLD_NORM
+        const uint32_t norm_mode = (flags >> 5) & 3U;
+        const uint32_t col_out_cb = norm_mode == 1 ? cb_out : cb_o_head;
+#else
+        const uint32_t col_out_cb = cb_out;
+#endif
         const bool keep = n + 1 < count && (field(n + 1, 6) & 2U) != 0;  // q̂, k̂ for the unit after
-        if (new_key) {                                                   // a new key head: its q, k weights
-            if (n > 0) {
+        const bool multi_qk = shared || qk_rx || keep;
+        if (new_key) {  // a new key head: its q, k weights
+            if (has_wqk) {
                 cb_pop_front(cb_wqk, 2);
             }
             cb_wait_front(cb_wqk, 2);
+            has_wqk = true;
         }
         cb_wait_front(cb_wv, 1);
         for (uint32_t r = 0; r < rows; ++r) {
-            if (!shared) {
+            if (!shared && !qk_rx) {
                 cb_wait_front(cb_tqk, 2);
-                prep_qk();
+                prep_qk(qk_tx);
                 cb_pop_front(cb_tqk, 2);
             }
             cb_wait_front(cb_tv, 1);
             prep_v(nv);
             cb_pop_front(cb_tv, 1);
-            cb_wait_front(cb_qk, 2);
+            const uint32_t qk_idx = multi_qk ? (2 * r) : 0;
+            cb_wait_front(active_qk_cb, qk_idx + 2);
             cb_wait_front(cb_vrep, 1);
             const uint32_t src = r == 0 ? cb_s0 : cb_ring;
             const bool store = has_slot || r + 1 == commit;
             for (uint32_t j = 0; j < nv; ++j) {
-                column(j, src, r + 1 < rows, store);
+                column(j, src, r + 1 < rows, store, active_qk_cb, qk_idx, col_out_cb);
             }
+#ifdef FOLD_NORM
+            if (norm_mode != 1) {
+                run_norm(norm_mode, nv);
+            }
+#endif
             cb_pop_front(cb_vrep, 1);
-            if (!keep) {
-                cb_pop_front(cb_qk, 2);
+            if (!multi_qk) {
+                cb_pop_front(active_qk_cb, 2);
             }
+        }
+        if (multi_qk && !keep) {
+            cb_pop_front(active_qk_cb, 2 * rows);
         }
         cb_pop_front(cb_wv, 1);
     }
-    if (count > 0) {
+    if (has_wqk) {
         cb_pop_front(cb_wqk, 2);
     }
     cb_pop_front(cb_units, 1);

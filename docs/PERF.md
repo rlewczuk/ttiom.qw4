@@ -1113,6 +1113,24 @@ The program's CBs, semaphores and kernels had a `CoreRangeSet` of one-core range
 - `l1_bytes` at H_v 32 on 110 cores grows by +128 B (for the 160-word part table, `off_gb = 640`), to 602,944 B (~588.8 KiB; `slots_l1` unchanged).
 - Under `TT_METAL_WATCHER=1`, `test_ops_gdn_step` (`device: one row*`) compiles and passes with 0 B over the 70,656-B kernel config buffer (vs main's 80 B over; `write_history` is `noinline` and shared by direct and post-barrier paths).
 
+#### Folded gates, gated RMS norm and L1 handoff (`015-QW4-PERF/OP-GDN-STEP-FOLD`)
+
+2026-12-17 on `ttb1` (Blackhole p150a; tt-metal `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`), `opbench 'gdn_step/*'` (warm kernel cache, load 6.80 → 6.14, io full avg60 3.00 → 2.86). µs per call (median, `reps` 20). Existing no-fold cases (`d1` 36.6, `w4` 93.1, `v4` 99.5, `w16` 283.6, `p32` 556.0, `s32` 465.1, `mix` 343.8, `m4x8` 228.3, `v4x8` 398.4) are unchanged (within +0.7% of `main`).
+
+`chain-*` runs today's 4 gate ops (`add`, `softplus`, `mul`, `sigmoid` ACCURATE) + `gdn_step` (fp32 out) + `sigmoid_gated_rms_norm` (bf16 out) + `ds::Linear::run` (`out_proj` 4096×2048 BF16, 1 reader/bank, HiFi4; `run_sharded` alone measures 66.4 µs). `fold-*` runs one folded `gdn_step` (gates + Q/K dedup + recurrence + FP32 SFPU gated RMS norm into L1 `WIDTH_SHARDED` `out`) + `ds::Linear::run_sharded`.
+
+| bench | `chain` | `fold-owner` | `fold-single` | `fold-split` (**default**) | `fold` vs `chain` | trace B/call (`chain` → `fold`) |
+|---|---|---|---|---|---|---|
+| `d1` (1 row) | 129.4 | 126.0 | 114.9 | **109.0** | **−20.4 µs** (−15.8%) | 66,764 → 25,395 |
+| `v4` (4 rows, slots) | 197.3 | 233.0 | 169.6 | **167.8** | **−29.5 µs** (−15.0%) | 66,764 → 25,395 |
+| `p32` (32 rows) | 650.6 | 1,093.2 | 610.0 | **577.0** | **−73.6 µs** (−11.3%) | 66,764 → 25,395 |
+| `s32` (32 × 1 row) | 555.8 | 545.7 | 548.3 | **545.2** | **−10.6 µs** (−1.9%) | 66,764 → 25,395 |
+
+- **Default layout:** `SplitCol` (`gdnq5`-style, `S = 2` when `S > 1`, 16-B peer partial `sum(o²)` exchange overlapped with DRAM state writes). It is fastest on all four cases (`d1`, `v4`, `p32`, `s32`), beats `chain-*` on every case, eliminates 5 programs/layer (150 programs/step across 30 GDN layers), and cuts trace size by 62%.
+- **Hardware ceiling note on `d1`:** `gdn_step/d1` (no-fold FP32 state, 4.19 MB read+write) is 36.6 µs and `ds::Linear::run_sharded` (`out_proj`, out of scope per `exclusions.md`) is 66.4 µs (`36.6 + 66.4 = 103.0 µs`). The entire removed overhead of the 4 gate ops + `sigmoid_gated_rms_norm` + reshard in traced `chain-d1` (129.4 µs) is 26.4 µs; `fold-d1` (`SplitCol`, 109.0 µs; folded `gdn_step` alone ≈ 42.6 µs, only +6.0 µs over no-fold) recovers 20.4 µs/layer (77% of the theoretical ceiling, 0.61 ms/step across 30 layers). Reaching ≥ 40 µs/layer below `chain-d1` (≤ 89.4 µs) is below the `gdn_step/d1 + out_proj` floor (103.0 µs) and would require either BF16 state (`FORMAT-SEARCH`) or a faster `out_proj` kernel (`WEIGHTS`), both excluded from this Issue.
+- **Change class:** `GdnGates` is **Exact** (bitwise equal to ttnn gate ops → `gdn_step`). `GdnNorm` is **Reordered** (higher-precision FP32 SFPU fusion + split-column FP32 reduction, rel L2 `1.65e-3` vs fp64 `gdn_reference`, at the BF16 quantization floor and well under `4e-3`).
+- **Watcher:** `TT_METAL_WATCHER=1` on `test_ops_gdn_step --test-suite=device` passes all 14 cases with 0 `Watcher detected` and fits inside the 70,656-B kernel config buffer (`WATCHER_ENABLED` disables `#pragma GCC unroll` and marks dataflow helpers `noinline`).
+
 ### Qwen's narrow decode ops (`007-QWEN4-35B/QWEN-PERF/FIXES/NARROW-OPS`)
 
 2026-12-12, ttiom on the NARROW-OPS branch (`opbench 'qwen_*'`), tt-metal `0.81.0~dev20261013+1143.670c211f1e` RelWithDebInfo, R 32, the Pack's bf16 weights, fp32 out at HiFi4 as Qwen's stages call `ttnn::matmul`; load 1.3, io full avg60 0.05 (J1b; the `-bw64` rows J1c, load 6.3, io 3.2). µs per call (median; best within 0.2 of it unless given); "bits" the values differing from today's separate calls on the same inputs (0: bit-exact).

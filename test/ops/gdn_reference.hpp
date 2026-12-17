@@ -3,8 +3,10 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "ttiom/ops/gdn_step.hpp"
@@ -34,6 +36,34 @@ void gdn_reference(
     std::span<double> conv_state,
     std::span<double> out);
 
+struct GdnRefDecay {
+    std::span<const double> g, beta;  // [32, H_v]
+};
+
+struct GdnRefGates {
+    std::span<const double> a, b;     // [32, H_v]
+    std::span<const double> neg_a;    // [H_v]
+    std::span<const double> dt_bias;  // [H_v]
+};
+
+struct GdnRefNorm {
+    std::span<const double> z;       // [32, H_v · 128]
+    std::span<const double> weight;  // [128]
+    double eps = 1e-6;
+};
+
+// One gdn_step call in fp64 with optional folded gates and/or gated RMS norm.
+void gdn_reference(
+    const GdnDims& dims,
+    std::span<const ttiom::ops::GdnPart> parts,
+    std::span<const double> qkv,
+    const std::variant<GdnRefDecay, GdnRefGates>& gates,
+    std::span<const double> conv_w,
+    std::span<double> state,
+    std::span<double> conv_state,
+    std::span<double> out,
+    const std::optional<GdnRefNorm>& norm = std::nullopt);
+
 // One fixture case: the inputs (float32 files, widened) and HF's float64 expected values. state0 and state hold
 // only the value heads `state_heads`, [N, state_heads.size(), 128, 128]; the other heads start at S = 0.
 struct GdnCase {
@@ -41,8 +71,10 @@ struct GdnCase {
     GdnDims dims;
     std::vector<ttiom::ops::GdnPart> parts;
     std::vector<int> state_heads;
-    std::vector<double> qkv, g, beta, conv_w, history0, state0;  // inputs
-    std::vector<double> out, history, state;                     // expected after the call
+    std::vector<double> qkv, g, beta, conv_w, history0, state0;   // inputs
+    std::vector<double> a, b, neg_a, dt_bias, z, norm_w;          // fold inputs
+    std::vector<double> out, history, state;                      // expected after the no-fold call
+    std::vector<double> gates_g, gates_beta, norm_out, fold_out;  // expected gate, norm, and full-fold outputs
 };
 
 // The cases of a fixture directory (its cases.json); std::runtime_error on a missing or short file.

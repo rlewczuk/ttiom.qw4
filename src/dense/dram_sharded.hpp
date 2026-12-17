@@ -137,7 +137,15 @@ public:
     // std::invalid_argument when the counts differ.
     void run(const ttnn::Tensor& x, std::span<const ttnn::Tensor> weights, std::span<const ttnn::Tensor> outs) const;
 
+    // Pre-sharded x entry (R = 32 only): skips the reshard of x into L1. xs must have memory_config() ==
+    // x_memory_config(); throws std::invalid_argument if rows_ != 32, xs's memory config differs, or the weight/out
+    // counts differ. Result is bitwise identical to run().
+    void run_sharded(const ttnn::Tensor& xs, const ttnn::Tensor& weight, const ttnn::Tensor& out) const;
+    void run_sharded(
+        const ttnn::Tensor& xs, std::span<const ttnn::Tensor> weights, std::span<const ttnn::Tensor> outs) const;
+
     const Plan& plan() const { return plan_; }
+    const tt::tt_metal::MemoryConfig& x_memory_config() const { return x_mc_; }
 
 private:
     Plan plan_;

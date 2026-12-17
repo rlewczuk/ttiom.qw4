@@ -21,14 +21,19 @@
 
 #include <random>
 
+#include <tt-metalium/allocator.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/program_cache.hpp>
 #include <tt-metalium/tensor/tensor_apis.hpp>
 #include <ttnn/device.hpp>
+#include <ttnn/operations/eltwise/binary/binary.hpp>
+#include <ttnn/operations/eltwise/unary/unary.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
+#include "dense/dram_sharded.hpp"
+#include "dense/tensor_helpers.hpp"
 #include "device_fixture.hpp"
 #include "gdn_reference.hpp"
 #include "ops/gdn_step/partition.hpp"
@@ -325,6 +330,103 @@ TEST_SUITE("host") {
         }
     }
 
+    TEST_CASE("gdn_reference matches HF's float64 gates and gated RMS norm on the fixture") {
+        const auto cases = ttiom::test::read_gdn_cases(kInputs);
+        REQUIRE(!cases.empty());
+        for (const auto& c : cases) {
+            CAPTURE(c.name);
+            const auto n = static_cast<std::size_t>(c.dims.sets);
+            const auto hv = static_cast<std::size_t>(c.dims.value_heads);
+            const std::size_t channels = c.qkv.size() / 32;
+            std::vector<bool> in_part(32, false);
+            for (const auto& p : c.parts) {
+                std::fill_n(in_part.begin() + p.first_row, p.rows, true);
+            }
+            // Norm only (with existing g, beta): matches HF's norm_out and +0 on unused rows
+            {
+                Call call = make_call(c);
+                std::vector<double> z = c.z;
+                for (std::size_t r = 0; r < 32; ++r) {
+                    if (!in_part[r]) {
+                        std::fill_n(
+                            z.begin() + static_cast<std::ptrdiff_t>(r * hv * kHead),
+                            hv * kHead,
+                            std::numeric_limits<double>::quiet_NaN());
+                    }
+                }
+                ttiom::test::gdn_reference(
+                    call.dims,
+                    c.parts,
+                    call.qkv,
+                    ttiom::test::GdnRefDecay{c.g, c.beta},
+                    c.conv_w,
+                    call.state,
+                    call.conv_state,
+                    call.out,
+                    ttiom::test::GdnRefNorm{z, c.norm_w, 1e-6});
+                for (std::size_t r = 0; r < 32; ++r) {
+                    if (!in_part[r]) {
+                        for (std::size_t e = 0; e < hv * kHead; ++e) {
+                            CHECK(std::bit_cast<std::uint64_t>(call.out[r * hv * kHead + e]) == 0);
+                        }
+                    } else {
+                        for (std::size_t h = 0; h < hv; ++h) {
+                            const std::size_t at = (r * hv + h) * kHead;
+                            CHECK(rel_diff(call.out.data() + at, c.norm_out.data() + at, kHead) <= 1e-12);
+                        }
+                    }
+                }
+            }
+            // Full fold (gates + norm): matches HF's fold_out, fold_history, fold_state
+            {
+                Call call = make_call(c);
+                std::vector<double> a = c.a, b = c.b, z = c.z;
+                for (std::size_t r = 0; r < 32; ++r) {
+                    if (!in_part[r]) {
+                        std::fill_n(
+                            a.begin() + static_cast<std::ptrdiff_t>(r * hv),
+                            hv,
+                            std::numeric_limits<double>::quiet_NaN());
+                        std::fill_n(
+                            b.begin() + static_cast<std::ptrdiff_t>(r * hv),
+                            hv,
+                            std::numeric_limits<double>::quiet_NaN());
+                        std::fill_n(
+                            z.begin() + static_cast<std::ptrdiff_t>(r * hv * kHead),
+                            hv * kHead,
+                            std::numeric_limits<double>::quiet_NaN());
+                    }
+                }
+                ttiom::test::gdn_reference(
+                    call.dims,
+                    c.parts,
+                    call.qkv,
+                    ttiom::test::GdnRefGates{a, b, c.neg_a, c.dt_bias},
+                    c.conv_w,
+                    call.state,
+                    call.conv_state,
+                    call.out,
+                    ttiom::test::GdnRefNorm{z, c.norm_w, 1e-6});
+                for (std::size_t r = 0; r < 32; ++r) {
+                    if (!in_part[r]) {
+                        for (std::size_t e = 0; e < hv * kHead; ++e) {
+                            CHECK(std::bit_cast<std::uint64_t>(call.out[r * hv * kHead + e]) == 0);
+                        }
+                    } else {
+                        for (std::size_t h = 0; h < hv; ++h) {
+                            const std::size_t at = (r * hv + h) * kHead;
+                            CHECK(rel_diff(call.out.data() + at, c.fold_out.data() + at, kHead) <= 1e-12);
+                        }
+                    }
+                }
+                for (std::size_t s = 0; s < n; ++s) {
+                    const std::size_t at = 3 * s * channels;
+                    CHECK(rel_diff(call.conv_state.data() + at, c.history.data() + at, 3 * channels) <= 1e-12);
+                }
+            }
+        }
+    }
+
     TEST_CASE("gdn planning: strips per table at H_v 32 on 110 cores") {
         using ttiom::ops::detail::gdn_strips;
         const auto strips = [](const std::vector<GdnPart>& parts) {
@@ -340,6 +442,12 @@ TEST_SUITE("host") {
         CHECK(strips({{0, 0, 32, 32}}) == 4);  // 1 × 32: 128 units of 32 rows
         CHECK(strips(singles) == 1);           // 32 × 1: 1,024 units of 1 row
         CHECK(strips(mix_table()) == 2);       // 8 × 1, 1 × 16, 1 × 8: 640 units
+        // Capped max_strips (Single = 1, SplitCol = 2)
+        CHECK(gdn_strips(gdn_step_table(std::vector<GdnPart>{{0, 0, 1, 1}}, 64), 32, 110, 1) == 1);
+        CHECK(gdn_strips(gdn_step_table(std::vector<GdnPart>{{0, 0, 1, 1}}, 64), 32, 110, 2) == 2);
+        CHECK(gdn_strips(gdn_step_table(singles, 64), 32, 110, 2) == 1);
+        CHECK(gdn_strips(gdn_step_table({}, 64), 32, 110, 1) == 1);
+        CHECK(gdn_strips(gdn_step_table({}, 64), 32, 110, 2) == 2);
     }
 
     TEST_CASE("gdn planning: every unit is dealt once, in order, within gdn_max_units and the weight share") {
@@ -1428,6 +1536,725 @@ TEST_SUITE("device") {
             call(c.qkv.cpu(), c.g, c.conv_w, c.state, c.out, kHk),
             Has("gdn_step: qkv is not on the device"),
             std::invalid_argument);
+    }
+
+    TEST_CASE("device: gates fold is bitwise equal to ttnn gate ops + gdn_step") {
+        // Compute g, beta via today's composite (gdn.cpp:184-193) and compare bitwise against GdnGates fold
+        // across all 4 dtype combos, no-slot / slot / mixed tables, page views, and edge values.
+        const auto cases = ttiom::test::read_gdn_cases(kInputs);
+        REQUIRE(!cases.empty());
+        const auto& fx = cases[0];
+
+        auto run_gates_check = [&](Combo combo,
+                                   const Inputs& in,
+                                   const std::vector<float>& a_v,
+                                   const std::vector<float>& b_v,
+                                   const std::vector<float>& neg_a_v,
+                                   const std::vector<float>& dt_bias_v,
+                                   bool use_page_view) {
+            const bool l1 = combo.l1();
+            DeviceCall& call = call_of(combo);
+            ttnn::Tensor ab_merged;
+            ttnn::Tensor a_t, b_t;
+            if (use_page_view) {
+                const std::uint32_t banks = device().allocator()->get_num_banks(l1 ? BufferType::L1 : BufferType::DRAM);
+                const std::uint32_t width = (banks + 1) * kHv;
+                std::vector<float> ab(32 * width, 0.0F);
+                for (std::size_t r = 0; r < 32; ++r) {
+                    std::copy_n(a_v.data() + (r * kHv), kHv, ab.data() + (r * width));
+                    std::copy_n(b_v.data() + (r * kHv), kHv, ab.data() + (r * width) + (banks * kHv));
+                }
+                ab_merged = ttnn::Tensor::from_vector(
+                    ab, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, width}, l1), &device());
+                a_t = ttiom::dense::page_view(ab_merged, ttnn::Shape({1, 1, 32, kHv}), 0);
+                b_t = ttiom::dense::page_view(ab_merged, ttnn::Shape({1, 1, 32, kHv}), banks);
+            } else {
+                a_t = ttnn::Tensor::from_vector(
+                    a_v, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}, l1), &device());
+                b_t = ttnn::Tensor::from_vector(
+                    b_v, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}, l1), &device());
+            }
+            const ttnn::Tensor neg_a_t = ttnn::Tensor::from_vector(
+                neg_a_v, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 1, kHv}, l1), &device());
+            const ttnn::Tensor dt_bias_t = ttnn::Tensor::from_vector(
+                dt_bias_v, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 1, kHv}, l1), &device());
+
+            // 1. Composite chain: ttnn::add -> softplus -> multiply, sigmoid(ACCURATE) -> gdn_step
+            call.load(in);
+            ttnn::add(a_t, dt_bias_t, std::nullopt, std::nullopt, call.g);
+            ttnn::softplus(call.g, 1.0F, 20.0F, std::nullopt, call.g);
+            ttnn::multiply(call.g, neg_a_t, std::nullopt, std::nullopt, call.g);
+            ttnn::sigmoid(
+                b_t,
+                static_cast<int>(ttnn::operations::unary::VecMode::RC),
+                ttnn::operations::unary::SigmoidMode::ACCURATE,
+                std::nullopt,
+                call.beta);
+            call.run();
+            const Got want{
+                call.out.to_vector<float>(), call.state.to_vector<float>(), call.conv_state.to_vector<float>()};
+
+            // 2. Folded gates overload
+            call.load(in);
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnGates{a_t, b_t, neg_a_t, dt_bias_t},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call.out,
+                kHk);
+            const Got got{
+                call.out.to_vector<float>(), call.state.to_vector<float>(), call.conv_state.to_vector<float>()};
+
+            CHECK(differing_bits(got.out, want.out) == 0);
+            CHECK(differing_bits(got.state, want.state) == 0);
+            CHECK(differing_bits(got.conv_state, want.conv_state) == 0);
+            return got;
+        };
+
+        // Fixture inputs across all 4 combos (with page views on the first combo)
+        const auto narrow = [](const std::vector<double>& v) { return std::vector<float>(v.begin(), v.end()); };
+        const std::vector<float> fx_a = narrow(fx.a), fx_b = narrow(fx.b), fx_neg_a = narrow(fx.neg_a),
+                                 fx_dt_bias = narrow(fx.dt_bias);
+        const Inputs fx_in = fixture_inputs(fx);
+        for (std::size_t ci = 0; ci < 4; ++ci) {
+            CAPTURE(ci);
+            const Got got = run_gates_check(kCombos[ci], fx_in, fx_a, fx_b, fx_neg_a, fx_dt_bias, ci == 0);
+            if (ci == 0) {
+                const auto wide = [](const std::vector<float>& v) { return std::vector<double>(v.begin(), v.end()); };
+                std::vector<double> ref_out(32 * kOutWidth), ref_state = wide(fx_in.state),
+                                                             ref_hist = wide(fx_in.conv_state);
+                ttiom::test::gdn_reference(
+                    {kHk, kHv, kSets},
+                    fx_in.parts,
+                    wide(fx_in.qkv),
+                    ttiom::test::GdnRefGates{fx.a, fx.b, fx.neg_a, fx.dt_bias},
+                    wide(fx_in.conv_w),
+                    ref_state,
+                    ref_hist,
+                    ref_out);
+                check_accuracy(got, {ref_out, ref_state, ref_hist}, fx_in, kCombos[ci].out);
+            }
+        }
+
+        // Seeded edge cases: a + dt_bias > 20, < -20, +0, -0, |b| >= 30, across no-slot, slot, and mixed tables
+        std::mt19937 rng(7011);
+        std::uniform_real_distribution<float> dist(-3.0F, 3.0F);
+        std::vector<float> edge_a(32 * kHv), edge_b(32 * kHv), edge_neg_a(kHv), edge_dt(kHv);
+        for (float& v : edge_a) {
+            v = dist(rng);
+        }
+        for (float& v : edge_b) {
+            v = dist(rng);
+        }
+        for (float& v : edge_neg_a) {
+            v = -std::exp(dist(rng));
+        }
+        for (float& v : edge_dt) {
+            v = dist(rng);
+        }
+        edge_dt[0] = 0.0F;
+        edge_dt[1] = -0.0F;
+        for (std::size_t r = 0; r < 32; ++r) {
+            edge_a[r * kHv + 0] = 0.0F;    // +0
+            edge_a[r * kHv + 1] = -0.0F;   // -0
+            edge_a[r * kHv + 2] = 25.0F;   // a + dt_bias > 20
+            edge_a[r * kHv + 3] = -25.0F;  // a + dt_bias < -20
+            edge_b[r * kHv + 0] = 0.0F;
+            edge_b[r * kHv + 1] = -0.0F;
+            edge_b[r * kHv + 2] = 35.0F;   // |b| >= 30
+            edge_b[r * kHv + 3] = -35.0F;  // |b| >= 30
+        }
+        const std::vector<std::vector<GdnPart>> tables{
+            kThreeParts,
+            {{4, 0, 4, 0, 4}, {10, 4, 4, 0, 12}},
+            {{2, 0, 4, 0, 0}, {20, 4, 4, 0}, {21, 8, 4, 4}},
+        };
+        for (std::size_t ti = 0; ti < tables.size(); ++ti) {
+            CAPTURE(ti);
+            const Inputs in = make_inputs(tables[ti], 200 + static_cast<std::uint32_t>(ti));
+            run_gates_check(kBitwise, in, edge_a, edge_b, edge_neg_a, edge_dt, ti == 1);
+        }
+    }
+
+    namespace {
+
+    struct FoldFixture {
+        const ttiom::test::GdnCase& fx;
+        Inputs fx_in;
+        std::vector<bool> named;
+        std::vector<float> fx_a, fx_b, fx_neg_a, fx_dt_bias, fx_z, fx_nw;
+        ttnn::Tensor a_t, b_t, neg_a_t, dt_bias_t, z_t, z_fin_t, nw_t;
+
+        static FoldFixture make() {
+            static const std::vector<ttiom::test::GdnCase> cases = ttiom::test::read_gdn_cases(kInputs);
+            REQUIRE(!cases.empty());
+            const auto& fx = cases[0];
+            const auto narrow = [](const std::vector<double>& v) { return std::vector<float>(v.begin(), v.end()); };
+            const Inputs fx_in = fixture_inputs(fx);
+            const std::vector<float> fx_a = narrow(fx.a), fx_b = narrow(fx.b), fx_neg_a = narrow(fx.neg_a),
+                                     fx_dt_bias = narrow(fx.dt_bias), fx_z = narrow(fx.z), fx_nw = narrow(fx.norm_w);
+            const auto named = rows_in_parts(fx.parts);
+            // Put NaN in unused rows of z to prove unused rows are never read and produce +0.
+            std::vector<float> z_nan = fx_z;
+            for (std::size_t r = 0; r < 32; ++r) {
+                if (!named[r]) {
+                    std::fill_n(z_nan.begin() + static_cast<std::ptrdiff_t>(r * kOutWidth), kOutWidth, kNaN);
+                }
+            }
+            return FoldFixture{
+                fx,
+                fx_in,
+                named,
+                fx_a,
+                fx_b,
+                fx_neg_a,
+                fx_dt_bias,
+                fx_z,
+                fx_nw,
+                ttnn::Tensor::from_vector(fx_a, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}), &device()),
+                ttnn::Tensor::from_vector(fx_b, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}), &device()),
+                ttnn::Tensor::from_vector(fx_neg_a, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 1, kHv}), &device()),
+                ttnn::Tensor::from_vector(fx_dt_bias, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 1, kHv}), &device()),
+                ttnn::Tensor::from_vector(
+                    z_nan, spec(DataType::BFLOAT16, Layout::TILE, {1, 1, 32, kOutWidth}), &device()),
+                ttnn::Tensor::from_vector(
+                    fx_z, spec(DataType::BFLOAT16, Layout::TILE, {1, 1, 32, kOutWidth}), &device()),
+                ttnn::Tensor::from_vector(fx_nw, spec(DataType::BFLOAT16, Layout::TILE, {kHead}), &device()),
+            };
+        }
+    };
+
+    void check_fold_invariants(const char* name, bool use_gates, bool use_norm) {
+        CAPTURE(name);
+        const FoldFixture f = FoldFixture::make();
+        const auto wide = [](const std::vector<float>& v) { return std::vector<double>(v.begin(), v.end()); };
+        const ttiom::ops::GdnNorm norm_fin{f.z_fin_t, f.nw_t, 1e-6F};
+
+        // Prepare row-independence a/b/z tensors where rows 13..17 match rows 0..4 and other rows vary.
+        std::vector<float> ind_a = f.fx_a, ind_b = f.fx_b, ind_z = f.fx_z;
+        std::copy_n(ind_a.begin(), 5 * kHv, ind_a.begin() + static_cast<std::ptrdiff_t>(13 * kHv));
+        std::copy_n(ind_b.begin(), 5 * kHv, ind_b.begin() + static_cast<std::ptrdiff_t>(13 * kHv));
+        std::copy_n(ind_z.begin(), 5 * kOutWidth, ind_z.begin() + static_cast<std::ptrdiff_t>(13 * kOutWidth));
+        const ttnn::Tensor ind_a_t =
+            ttnn::Tensor::from_vector(ind_a, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}), &device());
+        const ttnn::Tensor ind_b_t =
+            ttnn::Tensor::from_vector(ind_b, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}), &device());
+        const ttnn::Tensor ind_z_t =
+            ttnn::Tensor::from_vector(ind_z, spec(DataType::BFLOAT16, Layout::TILE, {1, 1, 32, kOutWidth}), &device());
+        const ttiom::ops::GdnNorm norm_ind{ind_z_t, f.nw_t, 1e-6F};
+
+        const auto state_of = [](const std::vector<float>& s, std::uint32_t set) {
+            return std::span<const float>(s).subspan(set * kStateSet, kStateSet);
+        };
+        const auto hist_of = [](const std::vector<float>& h, std::uint32_t set) {
+            return std::span<const float>(h).subspan(3 * set * kChannels, 3 * kChannels);
+        };
+
+        DeviceCall& fc_call = use_norm ? call_of({DataType::BFLOAT16, DataType::BFLOAT16}) : call_of(kBitwise);
+        const auto invoke =
+            [&](const ttnn::Tensor& a_in, const ttnn::Tensor& b_in, const ttiom::ops::GdnNorm& norm_in) {
+                const std::optional<ttiom::ops::GdnNorm> opt_norm =
+                    use_norm ? std::optional<ttiom::ops::GdnNorm>{norm_in} : std::nullopt;
+                if (use_gates) {
+                    ttiom::ops::gdn_step(
+                        fc_call.qkv,
+                        ttiom::ops::GdnGates{a_in, b_in, f.neg_a_t, f.dt_bias_t},
+                        fc_call.conv_w,
+                        fc_call.parts,
+                        fc_call.state,
+                        fc_call.conv_state,
+                        fc_call.out,
+                        kHk,
+                        opt_norm);
+                } else {
+                    ttiom::ops::gdn_step(
+                        fc_call.qkv,
+                        ttiom::ops::GdnDecay{fc_call.g, fc_call.beta},
+                        fc_call.conv_w,
+                        fc_call.parts,
+                        fc_call.state,
+                        fc_call.conv_state,
+                        fc_call.out,
+                        kHk,
+                        opt_norm);
+                }
+            };
+        const auto run_combo = [&](const Inputs& in,
+                                   const ttnn::Tensor& a_in,
+                                   const ttnn::Tensor& b_in,
+                                   const ttiom::ops::GdnNorm& norm_in) {
+            fc_call.load(in);
+            invoke(a_in, b_in, norm_in);
+            return Got{
+                fc_call.out.to_vector<float>(),
+                fc_call.state.to_vector<float>(),
+                fc_call.conv_state.to_vector<float>()};
+        };
+
+        // (a) Row independence: moving a 5-row part from (set 0, row 0) to (set 31, row 13), and among 5 other
+        // parts whose inputs change across seeds.
+        {
+            const GdnPart alone{0, 0, 5, 5};
+            const GdnPart moved{31, 13, 5, 5};
+            const Inputs base = make_inputs({alone}, 21);
+            const PartBits want_alone = part_bits(run_combo(base, ind_a_t, ind_b_t, norm_ind), alone);
+            Inputs moved_alone = make_inputs({moved}, 22);
+            place(base, alone, moved_alone, moved.set, moved.first_row);
+            check_same(part_bits(run_combo(moved_alone, ind_a_t, ind_b_t, norm_ind), moved), want_alone);
+
+            PartBits among_ref;
+            for (const std::uint32_t seed : {22U, 23U}) {
+                CAPTURE(seed);
+                Inputs among =
+                    make_inputs({{1, 0, 5, 5}, {2, 5, 5, 5}, moved, {3, 18, 5, 5}, {4, 23, 5, 5}, {5, 28, 4, 4}}, seed);
+                place(base, alone, among, moved.set, moved.first_row);
+                const PartBits got = part_bits(run_combo(among, ind_a_t, ind_b_t, norm_ind), moved);
+                if (!use_norm) {
+                    // Gates-only is Exact across strip counts (4 -> 1).
+                    check_same(got, want_alone);
+                } else {
+                    // SplitCol (2 -> 1 strips) reorders FP32 sum_sq; state/history are still bit-exact, out matches
+                    // want_alone within tight FP32-reordering tolerance, and changing the other 5 parts' inputs keeps
+                    // out/state/history bit-exact.
+                    CHECK(differing_bits(got.state, want_alone.state) == 0);
+                    CHECK(differing_bits(got.history, want_alone.history) == 0);
+                    CHECK(rel_l2(got.out, wide(want_alone.out)) <= 1e-3);
+                    if (seed == 22U) {
+                        among_ref = got;
+                    } else {
+                        check_same(got, among_ref);
+                    }
+                }
+            }
+        }
+
+        // (b) n rows = n one-row calls (non-slot commit n)
+        {
+            const GdnPart whole{9, 3, 5, 5};
+            const Inputs in = make_inputs({whole}, 36);
+            const PartBits want = part_bits(run_combo(in, f.a_t, f.b_t, norm_fin), whole);
+            PartBits got;
+            Inputs one = in;
+            for (std::uint32_t r = 0; r < whole.rows; ++r) {
+                one.parts = {{whole.set, whole.first_row + r, 1, 1}};
+                if (r == 0) {
+                    fc_call.load(one);
+                } else {
+                    const auto table = gdn_step_table(one.parts, kSets);
+                    ttnn::copy_to_device(
+                        ttnn::Tensor::from_vector(
+                            std::vector<std::uint32_t>(table.begin(), table.end()), fc_call.parts.tensor_spec()),
+                        fc_call.parts,
+                        ttnn::QueueId(0));
+                }
+                invoke(f.a_t, f.b_t, norm_fin);
+                const auto o = fc_call.out.to_vector<float>();
+                got.out.insert(
+                    got.out.end(),
+                    o.begin() + static_cast<std::ptrdiff_t>((whole.first_row + r) * kOutWidth),
+                    o.begin() + static_cast<std::ptrdiff_t>((whole.first_row + r + 1) * kOutWidth));
+            }
+            const PartBits tail =
+                part_bits({{}, fc_call.state.to_vector<float>(), fc_call.conv_state.to_vector<float>()}, whole);
+            got.state = tail.state;
+            got.history = tail.history;
+            check_same(got, want);
+        }
+
+        // (c) commit 0 writes nothing to state or conv_state, and matches commit n out
+        {
+            const Inputs c0_in = make_inputs({{3, 0, 4, 0}}, 301);
+            const Got c0_got = run_combo(c0_in, f.a_t, f.b_t, norm_fin);
+            CHECK(differing_bits(c0_got.state, c0_in.state) == 0);
+            CHECK(differing_bits(c0_got.conv_state, c0_in.conv_state) == 0);
+            Inputs c4_in = c0_in;
+            c4_in.parts[0].commit = 4;
+            const Got c4_got = run_combo(c4_in, f.a_t, f.b_t, norm_fin);
+            CHECK(differing_bits(c0_got.out, c4_got.out) == 0);
+        }
+
+        // (d) State Slots for n in {1, 2, 4, 5, 8, 32} bitwise equal to one-row commit-1 calls
+        {
+            const Inputs base = make_inputs({{0, 0, 32, 32}}, 310);
+            std::vector<float> ref_out(32 * kOutWidth, 0.0F);
+            std::vector<std::vector<float>> ref_state(32), ref_hist(32);
+            Inputs one = base;
+            for (std::uint32_t r = 0; r < 32; ++r) {
+                one.parts = {{0, r, 1, 1}};
+                if (r == 0) {
+                    fc_call.load(one);
+                } else {
+                    const auto table = gdn_step_table(one.parts, kSets);
+                    ttnn::copy_to_device(
+                        ttnn::Tensor::from_vector(
+                            std::vector<std::uint32_t>(table.begin(), table.end()), fc_call.parts.tensor_spec()),
+                        fc_call.parts,
+                        ttnn::QueueId(0));
+                }
+                invoke(f.a_t, f.b_t, norm_fin);
+                const auto o = fc_call.out.to_vector<float>();
+                const auto s = fc_call.state.to_vector<float>();
+                const auto h = fc_call.conv_state.to_vector<float>();
+                std::copy_n(
+                    o.begin() + static_cast<std::ptrdiff_t>(r * kOutWidth),
+                    kOutWidth,
+                    ref_out.begin() + static_cast<std::ptrdiff_t>(r * kOutWidth));
+                ref_state[r].assign(state_of(s, 0).begin(), state_of(s, 0).end());
+                ref_hist[r].assign(hist_of(h, 0).begin(), hist_of(h, 0).end());
+            }
+            for (const std::uint32_t n_rows : {1U, 2U, 4U, 5U, 8U, 32U}) {
+                CAPTURE(n_rows);
+                Inputs slot_in = base;
+                slot_in.parts = {{0, 0, n_rows, 0, 0}};
+                const Got slot_got = run_combo(slot_in, f.a_t, f.b_t, norm_fin);
+                std::vector<float> want_out(32 * kOutWidth, 0.0F);
+                std::copy_n(ref_out.begin(), n_rows * kOutWidth, want_out.begin());
+                CHECK(differing_bits(slot_got.out, want_out) == 0);
+                for (std::uint32_t r = 0; r < n_rows; ++r) {
+                    CAPTURE(r);
+                    CHECK(differing_bits(state_of(slot_got.state, r), ref_state[r]) == 0);
+                    CHECK(differing_bits(hist_of(slot_got.conv_state, r), ref_hist[r]) == 0);
+                }
+            }
+        }
+
+        // (e) Unnamed sets untouched (mixed slot + no-slot table)
+        {
+            const Inputs mix_in = make_inputs({{0, 0, 4, 0, 4}, {10, 8, 3, 3}}, 340);
+            const Got mix_got = run_combo(mix_in, f.a_t, f.b_t, norm_fin);
+            for (std::uint32_t s = 0; s < static_cast<std::uint32_t>(kSets); ++s) {
+                if ((s >= 4 && s < 8) || s == 10) {
+                    continue;
+                }
+                CAPTURE(s);
+                CHECK(differing_bits(state_of(mix_got.state, s), state_of(mix_in.state, s)) == 0);
+                CHECK(differing_bits(hist_of(mix_got.conv_state, s), hist_of(mix_in.conv_state, s)) == 0);
+            }
+        }
+
+        // (f) Trace replay alternating 3 tables with 1 program and zero allocation
+        {
+            auto& mesh = device();
+            auto& cache = mesh.get_program_cache();
+            const Inputs w_in = make_inputs({{0, 0, 1, 1}}, 350);
+            fc_call.load(w_in);
+            invoke(f.a_t, f.b_t, norm_fin);
+            const std::size_t entries = cache.num_entries();
+            const auto tid = ttnn::operations::trace::begin_trace_capture(&mesh, ttnn::QueueId(0));
+            invoke(f.a_t, f.b_t, norm_fin);
+            ttnn::operations::trace::end_trace_capture(&mesh, tid, ttnn::QueueId(0));
+            tt::tt_metal::distributed::Synchronize(mesh, std::nullopt);
+            const auto& alloc = mesh.allocator();
+            const std::size_t dram = alloc->get_statistics(BufferType::DRAM).total_allocated_bytes;
+            const std::size_t l1 = alloc->get_statistics(BufferType::L1).total_allocated_bytes;
+            const std::vector<std::vector<GdnPart>> trace_tables{
+                {{0, 0, 1, 1}},
+                {{4, 0, 4, 0, 4}, {10, 4, 4, 0, 12}},
+                kThreeParts,
+            };
+            for (std::size_t ti = 0; ti < trace_tables.size(); ++ti) {
+                CAPTURE(ti);
+                const Inputs in = make_inputs(trace_tables[ti], 360 + static_cast<std::uint32_t>(ti));
+                fc_call.load(in);
+                ttnn::operations::trace::execute_trace(&mesh, tid, ttnn::QueueId(0), true);
+                const Got replayed{
+                    fc_call.out.to_vector<float>(),
+                    fc_call.state.to_vector<float>(),
+                    fc_call.conv_state.to_vector<float>()};
+                const Got eager = run_combo(in, f.a_t, f.b_t, norm_fin);
+                CHECK(differing_bits(replayed.out, eager.out) == 0);
+                CHECK(differing_bits(replayed.state, eager.state) == 0);
+                CHECK(differing_bits(replayed.conv_state, eager.conv_state) == 0);
+            }
+            tt::tt_metal::distributed::Synchronize(mesh, std::nullopt);
+            CHECK(cache.num_entries() == entries);
+            CHECK(alloc->get_statistics(BufferType::DRAM).total_allocated_bytes == dram);
+            CHECK(alloc->get_statistics(BufferType::L1).total_allocated_bytes == l1);
+            ttnn::operations::trace::release_trace(&mesh, tid);
+        }
+    }
+
+    }  // namespace
+
+    TEST_CASE("device: norm fold (owner, single, split-col) and L1 handoff with ds::Linear") {
+        using ttiom::ops::detail::gdn_step_with_layout;
+        using ttiom::ops::detail::GdnNormLayout;
+        const FoldFixture f = FoldFixture::make();
+        const ttiom::ops::GdnNorm norm{f.z_t, f.nw_t, 1e-6F};
+
+        // 1. All 3 layouts x {norm-only, gates+norm} on the fixture against HF / gdn_reference
+        DeviceCall& call = call_of({DataType::BFLOAT16, DataType::BFLOAT16});
+        for (const GdnNormLayout layout : {GdnNormLayout::Owner, GdnNormLayout::Single, GdnNormLayout::SplitCol}) {
+            CAPTURE(static_cast<int>(layout));
+            for (const bool with_gates : {false, true}) {
+                CAPTURE(with_gates);
+                call.load(f.fx_in);
+                if (with_gates) {
+                    gdn_step_with_layout(
+                        call.qkv,
+                        ttiom::ops::GdnGates{f.a_t, f.b_t, f.neg_a_t, f.dt_bias_t},
+                        call.conv_w,
+                        call.parts,
+                        call.state,
+                        call.conv_state,
+                        call.out,
+                        kHk,
+                        norm,
+                        layout);
+                } else {
+                    gdn_step_with_layout(
+                        call.qkv,
+                        ttiom::ops::GdnDecay{call.g, call.beta},
+                        call.conv_w,
+                        call.parts,
+                        call.state,
+                        call.conv_state,
+                        call.out,
+                        kHk,
+                        norm,
+                        layout);
+                }
+                const Got got{
+                    call.out.to_vector<float>(), call.state.to_vector<float>(), call.conv_state.to_vector<float>()};
+                std::vector<float> o_got;
+                std::vector<double> o_want;
+                const auto& want_out = with_gates ? f.fx.fold_out : f.fx.norm_out;
+                std::size_t not_zero = 0;
+                for (std::size_t r = 0; r < 32; ++r) {
+                    for (std::size_t e = 0; e < kOutWidth; ++e) {
+                        if (f.named[r]) {
+                            o_got.push_back(got.out[r * kOutWidth + e]);
+                            o_want.push_back(want_out[r * kOutWidth + e]);
+                        } else {
+                            not_zero += bits(got.out[r * kOutWidth + e]) != 0 ? 1 : 0;
+                        }
+                    }
+                }
+                CHECK(not_zero == 0);
+                const double l2 = rel_l2(o_got, o_want);
+                MESSAGE("norm layout " << static_cast<int>(layout) << " gates=" << with_gates << " rel L2 " << l2);
+                CHECK(l2 <= 4e-3);
+            }
+        }
+
+        // 2. L1 WIDTH_SHARDED out handoff with ds::Linear::run_sharded (bitwise equal to run() reshard path)
+        {
+            namespace ds = ttiom::dense::ds;
+            const ds::Device df = ds::device_facts(device());
+            const ds::Plan plan = ds::plan(kOutWidth, 2048, 1, 1, df, DataType::FLOAT32, DataType::BFLOAT16);
+            const ds::Linear lin(device(), plan, 32, tt::tt_metal::MathFidelity::HiFi4, DataType::FLOAT32);
+            std::mt19937 rng(7022);
+            std::uniform_real_distribution<float> wd(-0.1F, 0.1F);
+            std::vector<float> w_host(std::size_t{kOutWidth} * 2048);
+            for (float& v : w_host) {
+                v = wd(rng);
+            }
+            const ttnn::Tensor w_ds = ttnn::Tensor::from_vector(
+                w_host,
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({kOutWidth, 2048}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::BFLOAT16,
+                        tt::tt_metal::PageConfig(Layout::TILE),
+                        ds::weight_memory_config(plan, device()))),
+                &device());
+            const ttnn::Tensor out_l1 = DeviceCall::filled(tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, 32, kOutWidth}),
+                tt::tt_metal::TensorLayout(
+                    DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), lin.x_memory_config())));
+            const ttnn::Tensor y_reshard = DeviceCall::filled(spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, 2048}));
+            const ttnn::Tensor y_sharded = DeviceCall::filled(spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, 2048}));
+
+            // DRAM interleaved out -> lin.run()
+            call.load(f.fx_in);
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnGates{f.a_t, f.b_t, f.neg_a_t, f.dt_bias_t},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call.out,
+                kHk,
+                norm);
+            lin.run(call.out, w_ds, y_reshard);
+
+            // L1 WIDTH_SHARDED out -> lin.run_sharded()
+            call.load(f.fx_in);
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnGates{f.a_t, f.b_t, f.neg_a_t, f.dt_bias_t},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                out_l1,
+                kHk,
+                norm);
+            lin.run_sharded(out_l1, w_ds, y_sharded);
+            CHECK(differing_bits(y_sharded.to_vector<float>(), y_reshard.to_vector<float>()) == 0);
+
+            // ds::Linear::run_sharded validation
+            CHECK_THROWS_AS(lin.run_sharded(call.out, w_ds, y_sharded), std::invalid_argument);
+            const ds::Linear lin64(device(), plan, 64, tt::tt_metal::MathFidelity::HiFi4, DataType::FLOAT32);
+            CHECK_THROWS_AS(lin64.run_sharded(out_l1, w_ds, y_sharded), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("device: fold invariants (gates-only)") { check_fold_invariants("gates-only", true, false); }
+
+    TEST_CASE("device: fold invariants (norm-only)") { check_fold_invariants("norm-only", false, true); }
+
+    TEST_CASE("device: fold invariants (gates+norm)") { check_fold_invariants("gates+norm", true, true); }
+
+    TEST_CASE("device: fold invalid calls") {
+        const FoldFixture f = FoldFixture::make();
+        const ttiom::ops::GdnNorm norm{f.z_t, f.nw_t, 1e-6F};
+        DeviceCall& call = call_of({DataType::BFLOAT16, DataType::BFLOAT16});
+        using Has = doctest::Contains;
+        CHECK_THROWS_WITH_AS(
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnGates{
+                    DeviceCall::filled(spec(DataType::BFLOAT16, Layout::TILE, {1, 1, 32, kHv})),
+                    f.b_t,
+                    f.neg_a_t,
+                    f.dt_bias_t},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call.out,
+                kHk),
+            Has("a is not FLOAT32"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnGates{
+                    f.a_t,
+                    DeviceCall::filled(spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv * 2})),
+                    f.neg_a_t,
+                    f.dt_bias_t},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call.out,
+                kHk),
+            Has("b "),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnGates{
+                    f.a_t,
+                    f.b_t,
+                    DeviceCall::filled(spec(DataType::BFLOAT16, Layout::TILE, {1, 1, 1, kHv})),
+                    f.dt_bias_t},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call.out,
+                kHk),
+            Has("neg_a is not FLOAT32"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnGates{
+                    f.a_t,
+                    f.b_t,
+                    f.neg_a_t,
+                    DeviceCall::filled(spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}))},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call.out,
+                kHk),
+            Has("dt_bias "),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnDecay{call.g, call.beta},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call.out,
+                kHk,
+                ttiom::ops::GdnNorm{
+                    DeviceCall::filled(spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kOutWidth})), f.nw_t, 1e-6F}),
+            Has("z is not BFLOAT16"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnDecay{call.g, call.beta},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call.out,
+                kHk,
+                ttiom::ops::GdnNorm{
+                    f.z_t, DeviceCall::filled(spec(DataType::BFLOAT16, Layout::TILE, {kHead * 2})), 1e-6F}),
+            Has("norm weight "),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnDecay{call.g, call.beta},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call_of(kBitwise).out,
+                kHk,
+                norm),
+            Has("out is not BFLOAT16"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            ttiom::ops::gdn_step(
+                call.qkv,
+                ttiom::ops::GdnDecay{call.g, call.beta},
+                call.conv_w,
+                call.parts,
+                call.state,
+                call.conv_state,
+                call.out,
+                kHk,
+                ttiom::ops::GdnNorm{f.z_t, f.nw_t, -1.0F}),
+            Has("norm eps"),
+            std::invalid_argument);
+        {
+            namespace ds = ttiom::dense::ds;
+            const ds::Device df = ds::device_facts(device());
+            const ds::Plan plan = ds::plan(kOutWidth, 2048, 1, 1, df, DataType::FLOAT32, DataType::BFLOAT16);
+            const ds::Linear lin(device(), plan, 32, tt::tt_metal::MathFidelity::HiFi4, DataType::FLOAT32);
+            const ttnn::Tensor out_l1 = DeviceCall::filled(tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, 32, kOutWidth}),
+                tt::tt_metal::TensorLayout(
+                    DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), lin.x_memory_config())));
+            CHECK_THROWS_WITH_AS(
+                ttiom::ops::gdn_step(
+                    call.qkv,
+                    ttiom::ops::GdnGates{f.a_t, f.b_t, f.neg_a_t, f.dt_bias_t},
+                    call.conv_w,
+                    call.parts,
+                    call.state,
+                    call.conv_state,
+                    out_l1,
+                    kHk),
+                Has("out is not interleaved"),
+                std::invalid_argument);
+        }
     }
 }
 

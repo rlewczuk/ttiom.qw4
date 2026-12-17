@@ -38,7 +38,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-ACT2FN = {"silu": F.silu}  # transformers' SiLUActivation is F.silu
+ACT2FN = {"silu": F.silu, "sigmoid": torch.sigmoid}  # transformers' SiLUActivation / SigmoidActivation
 
 HEAD = 128
 ROWS = 32
@@ -48,6 +48,32 @@ STATE_HEADS = [0, 1, 2, 31]
 
 # fmt: off
 # --- vendored from transformers 5.26.0, models/qwen4_moe/modeling_qwen4_moe.py (path above) ---
+class Qwen4MoeTextRMSNormGated(nn.Module):
+    def __init__(self, hidden_size: int, eps: float = 1e-6, activation: str = "silu") -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = eps
+        self.activation = activation
+
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        # Norm before gate
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        hidden_states = self.weight * hidden_states.to(input_dtype)
+        hidden_states = hidden_states * ACT2FN[self.activation](gate.to(torch.float32))
+
+        return hidden_states.to(input_dtype)
+
+
+def hf_gdn_gates(a: torch.Tensor, b: torch.Tensor, a_log: torch.Tensor, dt_bias: torch.Tensor):
+    beta = b.sigmoid()
+    # If the model is loaded in fp16, without the .float() here, A might be -inf
+    g = -a_log.float().exp() * F.softplus(a.float() + dt_bias)
+    return g, beta
+
+
 def causal_conv1d_update(
     hidden_states: torch.Tensor,
     conv_state: torch.Tensor,
@@ -156,6 +182,31 @@ recurrent_gated_delta_rule_fp64 = types.FunctionType(
     torch_recurrent_gated_delta_rule.__defaults__,
 )
 
+rms_norm_gated_forward_fp64 = types.FunctionType(
+    Qwen4MoeTextRMSNormGated.forward.__code__,
+    {**globals(), "torch": _Float64Torch()},
+    "rms_norm_gated_forward_fp64",
+    Qwen4MoeTextRMSNormGated.forward.__defaults__,
+)
+
+
+class _F64Float:
+    """Tensor proxy whose .float() keeps float64 (for vendored HF lines that call .float())."""
+
+    def __init__(self, x: torch.Tensor):
+        self._x = x
+
+    def float(self) -> torch.Tensor:
+        return self._x
+
+
+hf_gdn_gates_fp64 = types.FunctionType(
+    hf_gdn_gates.__code__,
+    {**globals(), "torch": _Float64Torch()},
+    "hf_gdn_gates_fp64",
+    hf_gdn_gates.__defaults__,
+)
+
 
 def bf16(x: np.ndarray) -> np.ndarray:
     """Round float values to the nearest bf16 (ties to even), as float32."""
@@ -170,7 +221,7 @@ def inputs(key_heads: int, value_heads: int, sets: int, seed: int) -> dict[str, 
     g = np.empty((ROWS, value_heads), np.float64)
     for h in range(value_heads):
         g[:, h] = (0.0, rng.uniform(-1e-3, 0.0, ROWS), rng.uniform(-5.0, -1e-3, ROWS))[h % 3]
-    return {
+    out = {
         "qkv": bf16(rng.normal(0.0, 1.0, (ROWS, c))),
         "g": bf16(g),
         "beta": bf16(rng.uniform(0.05, 0.95, (ROWS, value_heads))),
@@ -178,6 +229,30 @@ def inputs(key_heads: int, value_heads: int, sets: int, seed: int) -> dict[str, 
         "history0": bf16(rng.normal(0.0, 1.0, (3 * sets, c))),
         "state0": bf16(rng.normal(0.0, 0.1, (sets, len(STATE_HEADS), HEAD, HEAD))),
     }
+    a = rng.normal(0.0, 2.0, (ROWS, value_heads))
+    b = rng.normal(0.0, 2.0, (ROWS, value_heads))
+    # Edge values for gates: a + dt_bias > 20, < -20, ±0; |b| >= 30
+    a[0, 0] = 25.0
+    a[0, 1] = -25.0
+    a[0, 2] = 0.0
+    b[0, 0] = 35.0
+    b[0, 1] = -35.0
+    b[0, 2] = 0.0
+    a_log = rng.uniform(-4.0, 1.0, value_heads)
+    dt_bias = rng.uniform(-1.0, 1.0, value_heads)
+    dt_bias[2] = 0.0
+    neg_a = -np.exp(a_log)
+    out.update(
+        {
+            "a": bf16(a),
+            "b": bf16(b),
+            "neg_a": bf16(neg_a),
+            "dt_bias": bf16(dt_bias),
+            "z": bf16(rng.normal(0.0, 1.5, (ROWS, value_heads * HEAD))),
+            "norm_w": bf16(rng.uniform(0.5, 1.5, HEAD)),
+        }
+    )
+    return out
 
 
 def t(a: np.ndarray) -> torch.Tensor:
@@ -209,6 +284,22 @@ def run_part(x: dict[str, np.ndarray], key_heads: int, part: dict, rows: int):
     return out.reshape(rows, value_heads * HEAD).numpy(), conv_state[0].T.numpy(), state[0, STATE_HEADS].numpy()
 
 
+def apply_norm(o: np.ndarray, z: np.ndarray, norm_w: np.ndarray, value_heads: int, parts: list[dict]) -> np.ndarray:
+    """HF's Qwen4MoeTextRMSNormGated(activation='sigmoid', eps=1e-6) in float64 on valid rows, +0 elsewhere."""
+    norm = Qwen4MoeTextRMSNormGated(HEAD, eps=1e-6, activation="sigmoid").to(torch.float64)
+    with torch.no_grad():
+        norm.weight.copy_(t(norm_w))
+    out = np.zeros_like(o, dtype=np.float64)
+    for p in parts:
+        r0, rows = p["first_row"], p["rows"]
+        o_p = t(o[r0 : r0 + rows]).reshape(rows, value_heads, HEAD)
+        z_p = t(z[r0 : r0 + rows]).reshape(rows, value_heads, HEAD)
+        y = rms_norm_gated_forward_fp64(norm, o_p, z_p)
+        assert y.dtype == torch.float64
+        out[r0 : r0 + rows] = y.reshape(rows, value_heads * HEAD).detach().numpy()
+    return out
+
+
 def expected(x: dict[str, np.ndarray], key_heads: int, parts: list[dict]) -> dict[str, np.ndarray]:
     value_heads = x["g"].shape[1]
     out = np.zeros((ROWS, value_heads * HEAD), np.float64)
@@ -220,7 +311,26 @@ def expected(x: dict[str, np.ndarray], key_heads: int, parts: list[dict]) -> dic
             _, h, s = run_part(x, key_heads, p, p["commit"])
             history[3 * p["set"] : 3 * p["set"] + 3] = h
             state[p["set"]] = s
-    return {"out": out, "history": history, "state": state}
+    gates_g_t, gates_beta_t = hf_gdn_gates_fp64(
+        _F64Float(t(x["a"])), t(x["b"]), _F64Float(torch.log(-t(x["neg_a"]))), t(x["dt_bias"])
+    )
+    gates_g = gates_g_t.numpy()
+    gates_beta = gates_beta_t.numpy()
+    norm_out = apply_norm(out, x["z"], x["norm_w"], value_heads, parts)
+    x_fold = {**x, "g": gates_g, "beta": gates_beta}
+    fold_o = np.zeros((ROWS, value_heads * HEAD), np.float64)
+    for p in parts:
+        fold_o[p["first_row"] : p["first_row"] + p["rows"]] = run_part(x_fold, key_heads, p, p["rows"])[0]
+    fold_out = apply_norm(fold_o, x["z"], x["norm_w"], value_heads, parts)
+    return {
+        "out": out,
+        "history": history,
+        "state": state,
+        "gates_g": gates_g,
+        "gates_beta": gates_beta,
+        "norm_out": norm_out,
+        "fold_out": fold_out,
+    }
 
 
 def cases() -> list[dict]:

@@ -22,7 +22,8 @@ std::uint32_t gdn_parts(std::span<const std::uint32_t> table) {
     return n;
 }
 
-std::uint32_t gdn_strips(std::span<const std::uint32_t> table, std::uint32_t value_heads, std::uint32_t cores) {
+std::uint32_t gdn_strips(
+    std::span<const std::uint32_t> table, std::uint32_t value_heads, std::uint32_t cores, std::uint32_t max_strips) {
     const std::uint32_t parts = gdn_parts(table);
     std::uint64_t sum = 0;
     std::uint64_t most = 0;
@@ -31,17 +32,24 @@ std::uint32_t gdn_strips(std::span<const std::uint32_t> table, std::uint32_t val
         most = std::max<std::uint64_t>(most, table[(4 * p) + 2]);
     }
     for (const std::uint32_t s : {1U, 2U}) {
+        if (s >= max_strips) {
+            return max_strips;
+        }
         if (parts > 0 && s * sum * value_heads >= most * cores) {
             return s;
         }
     }
-    return 4;
+    return max_strips;
 }
 
 std::vector<GdnUnit> gdn_units(
-    std::span<const std::uint32_t> table, std::uint32_t value_heads, std::uint32_t cores, std::uint32_t core) {
+    std::span<const std::uint32_t> table,
+    std::uint32_t value_heads,
+    std::uint32_t cores,
+    std::uint32_t core,
+    std::uint32_t max_strips) {
     const std::uint32_t parts = gdn_parts(table);
-    const std::uint32_t strips = gdn_strips(table, value_heads, cores);
+    const std::uint32_t strips = gdn_strips(table, value_heads, cores, max_strips);
     const std::uint64_t per_part = std::uint64_t{value_heads} * strips;
     std::uint64_t total = 0;
     for (std::uint32_t p = 0; p < parts; ++p) {
@@ -67,8 +75,8 @@ std::vector<GdnUnit> gdn_units(
     return units;
 }
 
-std::uint32_t gdn_max_units(std::uint32_t value_heads, std::uint32_t cores) {
-    return static_cast<std::uint32_t>(ceil_div(std::uint64_t{128} * value_heads, cores));
+std::uint32_t gdn_max_units(std::uint32_t value_heads, std::uint32_t cores, std::uint32_t max_strips) {
+    return static_cast<std::uint32_t>(ceil_div(std::uint64_t{32} * max_strips * value_heads, cores));
 }
 
 }  // namespace ttiom::ops::detail

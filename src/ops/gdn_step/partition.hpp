@@ -3,12 +3,24 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <variant>
 #include <vector>
+
+#include "ttiom/ops/gdn_step.hpp"
 
 // The host planning of ttiom::ops::gdn_step. The kernels (kernels/reader.cpp) derive the strips and every core's
 // units on the device with the same formulas; these are their host mirror, and the op's sizes.
 namespace ttiom::ops::detail {
+
+// Norm layout selector (internal: used by opbench and tests to compare candidate layouts; Default picks the winner).
+enum class GdnNormLayout : std::uint32_t {
+    Default = 0,
+    Owner = 1,
+    Single = 2,
+    SplitCol = 3,
+};
 
 // A work unit: value head `head`'s V strip `strip` (columns strip·w … strip·w + w − 1, w = 128 / strips) of the
 // table's part `part`, run over the part's rows in order.
@@ -19,18 +31,35 @@ struct GdnUnit {
 // The table's parts: its entries up to the first with rows 0 (gdn_step_table's unused entries).
 std::uint32_t gdn_parts(std::span<const std::uint32_t> table);
 
-// Strips per value head for a table: the smallest S in {1, 2, 4} with S · Σrows · H_v >= (max rows) · cores, else 4
-// (and 4 for an empty table). Enough units for the cores at short parts, whole heads where there are many rows.
-std::uint32_t gdn_strips(std::span<const std::uint32_t> table, std::uint32_t value_heads, std::uint32_t cores);
+// Strips per value head for a table: the smallest S in {1, 2, 4} <= max_strips with S · Σrows · H_v >= (max rows) ·
+// cores, else max_strips (and max_strips for an empty table).
+std::uint32_t gdn_strips(
+    std::span<const std::uint32_t> table, std::uint32_t value_heads, std::uint32_t cores, std::uint32_t max_strips = 4);
 
 // The units of `core`, in order. Units are ordered (part, head, strip), each weighing its part's rows; with P_u the
 // weight before unit u and T the total, unit u is core floor(P_u · cores / T)'s. A core's units are contiguous and
 // found per part by integer division.
 std::vector<GdnUnit> gdn_units(
-    std::span<const std::uint32_t> table, std::uint32_t value_heads, std::uint32_t cores, std::uint32_t core);
+    std::span<const std::uint32_t> table,
+    std::uint32_t value_heads,
+    std::uint32_t cores,
+    std::uint32_t core,
+    std::uint32_t max_strips = 4);
 
-// The most units of one core for any table: ceil(128 · H_v / cores) (T <= 32 rows · 4 strips · H_v, every weight
-// >= 1, and a core's weights span at most ceil(T / cores)).
-std::uint32_t gdn_max_units(std::uint32_t value_heads, std::uint32_t cores);
+// The most units of one core for any table: ceil(32 * max_strips * H_v / cores).
+std::uint32_t gdn_max_units(std::uint32_t value_heads, std::uint32_t cores, std::uint32_t max_strips = 4);
+
+// Internal entry point with explicit norm layout selection (for opbench and layout tests).
+void gdn_step_with_layout(
+    const ttnn::Tensor& qkv,
+    const std::variant<GdnDecay, GdnGates>& gates,
+    const ttnn::Tensor& conv_w,
+    const ttnn::Tensor& parts,
+    const ttnn::Tensor& state,
+    const ttnn::Tensor& conv_state,
+    const ttnn::Tensor& out,
+    int key_heads,
+    const std::optional<GdnNorm>& norm,
+    GdnNormLayout layout);
 
 }  // namespace ttiom::ops::detail

@@ -59,6 +59,9 @@
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/ternary/ternary.hpp>
+#include <ttnn/operations/eltwise/unary/unary.hpp>
+#include <ttnn/operations/experimental/kda/sigmoid_gated_rms_norm/sigmoid_gated_rms_norm.hpp>
+#include <ttnn/operations/experimental/reshape/view.hpp>
 #include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp>
 #include <ttnn/operations/experimental/transformer/rotary_embedding_llama/rotary_embedding_llama.hpp>
@@ -98,6 +101,7 @@
 #include "qsa_attention_reference.hpp"
 #include "qsa_index_list_reference.hpp"
 #include "ops/block_norm/block_norm_detail.hpp"
+#include "ops/gdn_step/partition.hpp"
 #include "ops/qsa_attention/qsa_attention_detail.hpp"
 #include "ops/qsa_index_list/qsa_index_list_detail.hpp"
 #include "ttiom/dense/device.hpp"
@@ -2625,6 +2629,177 @@ void add_gdn_step(Table& t) {
     t.push_back({"gdn_step/mix", 20, 0, bench(mix)});
     t.push_back({"gdn_step/m4x8", 20, 0, bench(m4x8)});
     t.push_back({"gdn_step/v4x8", 20, 0, bench(v4x8)});
+
+    // Chain vs Folded (gates + recurrence + gated RMS norm + L1 sharded out_proj handoff):
+    // chain: 4 gate ops + gdn_step(fp32 out) + sigmoid_gated_rms_norm(bf16) + ds::Linear::run(out_proj).
+    // fold:  gdn_step(GdnGates, GdnNorm, L1 width-sharded out) + ds::Linear::run_sharded(out_proj).
+    using ttiom::ops::detail::GdnNormLayout;
+    const auto bench_fold = [](std::vector<GdnPart> parts, bool is_chain, GdnNormLayout layout) {
+        return [=](ttnn::MeshDevice& d) {
+            constexpr std::uint32_t kOutProjN = 2048;
+            struct FoldHost {
+                std::vector<float> qkv, a, b, neg_a, dt_bias, z, norm_w, conv_w, state, conv_state;
+            };
+            const auto host = std::make_shared<FoldHost>();
+            std::mt19937 gen(19);
+            std::normal_distribution<float> nd(0.0F, 1.0F);
+            std::uniform_real_distribution<float> uni(0.0F, 1.0F);
+            const auto bf16 = [](float x) {
+                return std::bit_cast<float>(std::bit_cast<std::uint32_t>(x) & 0xFFFF0000U);
+            };
+            host->qkv.resize(R * kC);
+            for (float& v : host->qkv) {
+                v = bf16(nd(gen));
+            }
+            host->a.resize(R * kHv);
+            host->b.resize(R * kHv);
+            for (std::size_t i = 0; i < R * kHv; ++i) {
+                host->a[i] = bf16(nd(gen));
+                host->b[i] = bf16(nd(gen));
+            }
+            host->neg_a.resize(kHv);
+            host->dt_bias.resize(kHv);
+            for (std::size_t i = 0; i < kHv; ++i) {
+                host->neg_a[i] = -std::exp(-2.0F + 2.0F * uni(gen));
+                host->dt_bias[i] = -0.5F + uni(gen);
+            }
+            host->z.resize(R * kOutW);
+            for (float& v : host->z) {
+                v = bf16(nd(gen));
+            }
+            host->norm_w.resize(128);
+            for (float& v : host->norm_w) {
+                v = bf16(0.5F + uni(gen));
+            }
+            host->conv_w.resize(4 * kC);
+            for (float& v : host->conv_w) {
+                v = bf16(0.5F * nd(gen));
+            }
+            host->state.resize(std::size_t{kSets} * kSetElems);
+            for (float& v : host->state) {
+                v = 0.1F * nd(gen);
+            }
+            host->conv_state.resize(3 * std::size_t{kSets} * kC);
+            for (float& v : host->conv_state) {
+                v = nd(gen);
+            }
+            const auto spec = [](DataType dt, Layout lay, const std::vector<std::uint32_t>& dims) {
+                return tt::tt_metal::TensorSpec(
+                    shape(dims), tt::tt_metal::TensorLayout(dt, tt::tt_metal::PageConfig(lay), MemoryConfig{}));
+            };
+            const auto put = [&](const std::vector<float>& v, DataType dt, Layout lay, std::vector<std::uint32_t> s) {
+                return Tensor::from_vector(v, spec(dt, lay, s), &d);
+            };
+            const Tensor qkv = put(host->qkv, DataType::BFLOAT16, Layout::TILE, {R, kC});
+            const Tensor a_t = put(host->a, DataType::FLOAT32, Layout::TILE, {R, kHv});
+            const Tensor b_t = put(host->b, DataType::FLOAT32, Layout::TILE, {R, kHv});
+            const Tensor neg_a = put(host->neg_a, DataType::FLOAT32, Layout::TILE, {1, kHv});
+            const Tensor dt_bias = put(host->dt_bias, DataType::FLOAT32, Layout::TILE, {1, kHv});
+            const Tensor z_t = put(host->z, DataType::BFLOAT16, Layout::TILE, {R, kOutW});
+            const Tensor z3 = ttnn::experimental::view(z_t, ttnn::Shape({1, R, kOutW}));
+            const Tensor norm_w = Tensor::from_vector(
+                host->norm_w,
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({128}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{})),
+                &d);
+            const Tensor conv_w = put(host->conv_w, DataType::BFLOAT16, Layout::ROW_MAJOR, {4, kC});
+            const auto table = ttiom::ops::gdn_step_table(parts, kSets);
+            const Tensor pt = Tensor::from_vector(
+                std::vector<std::uint32_t>(table.begin(), table.end()),
+                spec(DataType::UINT32, Layout::ROW_MAJOR, {1, ttiom::ops::kGdnTableWords}),
+                &d);
+            const Tensor state = put(host->state, DataType::FLOAT32, Layout::TILE, {kSets, kHv, 128, 128});
+            const Tensor conv_state = put(host->conv_state, DataType::FLOAT32, Layout::ROW_MAJOR, {3 * kSets, kC});
+            const Tensor g_t = zeros(d, {R, kHv}, DataType::FLOAT32);
+            const Tensor beta_t = zeros(d, {R, kHv}, DataType::FLOAT32);
+            const Tensor core_o = zeros(d, {R, kOutW}, DataType::FLOAT32);
+            const Tensor core_o3 = ttnn::experimental::view(core_o, ttnn::Shape({kHv, R, 128}));
+            const ttnn::ComputeKernelConfig norm_cfg{
+                .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                .math_approx_mode = false,
+                .fp32_dest_acc_en = true,
+                .packer_l1_acc = false};
+
+            namespace ds = ttiom::dense::ds;
+            const ds::Plan plan =
+                ds::plan(kOutW, kOutProjN, 1, 1, ds::device_facts(d), DataType::FLOAT32, DataType::BFLOAT16);
+            const auto lin =
+                std::make_shared<ds::Linear>(d, plan, R, tt::tt_metal::MathFidelity::HiFi4, DataType::FLOAT32);
+            std::vector<float> w_host(std::size_t{kOutW} * kOutProjN);
+            for (float& v : w_host) {
+                v = bf16(0.05F * nd(gen));
+            }
+            const Tensor w_ds = Tensor::from_vector(
+                w_host,
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({kOutW, kOutProjN}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), ds::weight_memory_config(plan, d))),
+                &d);
+            const Tensor out_l1 = Tensor::from_vector(
+                std::vector<float>(std::size_t{R} * kOutW, 0.0F),
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1, 1, R, kOutW}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), lin->x_memory_config())),
+                &d);
+            const Tensor y_out = zeros(d, {R, kOutProjN}, DataType::FLOAT32);
+
+            const auto run = [=] {
+                if (is_chain) {
+                    ttnn::add(a_t, dt_bias, std::nullopt, std::nullopt, g_t);
+                    ttnn::softplus(g_t, 1.0F, 20.0F, std::nullopt, g_t);
+                    ttnn::multiply(g_t, neg_a, std::nullopt, std::nullopt, g_t);
+                    ttnn::sigmoid(
+                        b_t,
+                        static_cast<int>(ttnn::operations::unary::VecMode::RC),
+                        ttnn::operations::unary::SigmoidMode::ACCURATE,
+                        std::nullopt,
+                        beta_t);
+                    ttiom::ops::gdn_step(qkv, g_t, beta_t, conv_w, pt, state, conv_state, core_o, kHk);
+                    const Tensor normed = ttnn::experimental::kda::sigmoid_gated_rms_norm(
+                        core_o3, z3, norm_w, kHv, 1e-6F, std::nullopt, norm_cfg, DataType::BFLOAT16);
+                    const Tensor flat = ttnn::experimental::view(normed, ttnn::Shape({1, 1, R, kOutW}));
+                    lin->run(flat, w_ds, y_out);
+                } else {
+                    ttiom::ops::detail::gdn_step_with_layout(
+                        qkv,
+                        ttiom::ops::GdnGates{a_t, b_t, neg_a, dt_bias},
+                        conv_w,
+                        pt,
+                        state,
+                        conv_state,
+                        out_l1,
+                        kHk,
+                        ttiom::ops::GdnNorm{z_t, norm_w, 1e-6F},
+                        layout);
+                    lin->run_sharded(out_l1, w_ds, y_out);
+                }
+            };
+            return Case{.run = run, .check = nullptr, .against = "", .bound = 0};
+        };
+    };
+    const std::vector<std::pair<const char*, std::vector<GdnPart>>> fold_cases{
+        {"d1", {{0, 0, 1, 1}}},
+        {"v4", {{0, 0, 4, 0, 0}}},
+        {"p32", {{0, 0, 32, 32}}},
+        {"s32", s32},
+    };
+    for (const auto& [name, parts] : fold_cases) {
+        t.push_back({std::string("gdn_step/chain-") + name, 20, 0, bench_fold(parts, true, GdnNormLayout::Default)});
+        t.push_back({std::string("gdn_step/fold-") + name, 20, 0, bench_fold(parts, false, GdnNormLayout::Default)});
+        t.push_back(
+            {std::string("gdn_step/fold-") + name + "-owner", 20, 0, bench_fold(parts, false, GdnNormLayout::Owner)});
+        t.push_back(
+            {std::string("gdn_step/fold-") + name + "-single", 20, 0, bench_fold(parts, false, GdnNormLayout::Single)});
+        t.push_back(
+            {std::string("gdn_step/fold-") + name + "-split",
+             20,
+             0,
+             bench_fold(parts, false, GdnNormLayout::SplitCol)});
+    }
 }
 
 // ---- bfp4_hot: stock ttnn ops on BFLOAT4_B tiles at Qwen4-35B-A3B Routed Expert shapes (gate/up K 2048 N 512,

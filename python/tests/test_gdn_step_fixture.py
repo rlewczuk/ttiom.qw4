@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 
 FIXTURE = Path(__file__).resolve().parents[2] / "test" / "ops" / "gdn_step_fixture.py"
-INPUTS = ("qkv", "g", "beta", "conv_w", "history0", "state0")
-EXPECTED = ("out", "history", "state")
+INPUTS = ("qkv", "g", "beta", "conv_w", "history0", "state0", "a", "b", "neg_a", "dt_bias", "z", "norm_w")
+EXPECTED = ("out", "history", "state", "gates_g", "gates_beta", "norm_out", "fold_out")
 
 
 def load_fixture():
@@ -90,12 +90,17 @@ def test_inputs_bf16_exact_with_history(out):
 
 def test_expected(out):
     for c in cases(out):
-        o = read(out, c, "out").reshape(32, -1)
         in_part = np.zeros(32, bool)
         for p in c["parts"]:
             in_part[p["first_row"] : p["first_row"] + p["rows"]] = True
-        assert np.all(o[~in_part] == 0) and not np.any(np.signbit(o[~in_part]))
-        assert np.all(np.any(o[in_part] != 0, axis=1))
+        for name in ("out", "norm_out", "fold_out"):
+            o = read(out, c, name).reshape(32, -1)
+            assert np.all(o[~in_part] == 0) and not np.any(np.signbit(o[~in_part])), name
+            assert np.all(np.any(o[in_part] != 0, axis=1)), name
+        gates_g = read(out, c, "gates_g").reshape(32, c["value_heads"])
+        gates_beta = read(out, c, "gates_beta").reshape(32, c["value_heads"])
+        assert np.all(gates_g <= 0)
+        assert np.all((gates_beta > 0) & (gates_beta <= 1))
         # a part with commit < rows: its set's history holds the inputs of rows commit-3 .. commit-1
         p = next(p for p in c["parts"] if 3 <= p["commit"] < p["rows"])
         qkv = read(out, c, "qkv").reshape(32, -1)

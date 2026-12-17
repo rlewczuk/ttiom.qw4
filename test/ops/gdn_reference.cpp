@@ -157,6 +157,77 @@ void gdn_reference(
     }
 }
 
+void gdn_reference(
+    const GdnDims& dims,
+    std::span<const ttiom::ops::GdnPart> parts,
+    std::span<const double> qkv,
+    const std::variant<GdnRefDecay, GdnRefGates>& gates,
+    std::span<const double> conv_w,
+    std::span<double> state,
+    std::span<double> conv_state,
+    std::span<double> out,
+    const std::optional<GdnRefNorm>& norm) {
+    if (dims.value_heads <= 0) {
+        throw std::invalid_argument("gdn_reference: H_v must be positive");
+    }
+    const auto hv = static_cast<std::size_t>(dims.value_heads);
+    std::vector<double> g_buf, beta_buf;
+    std::span<const double> g_span, beta_span;
+    if (const auto* d = std::get_if<GdnRefDecay>(&gates)) {
+        g_span = d->g;
+        beta_span = d->beta;
+    } else {
+        const auto& gt = std::get<GdnRefGates>(gates);
+        check_size(gt.a.size(), kRows * hv, "a");
+        check_size(gt.b.size(), kRows * hv, "b");
+        check_size(gt.neg_a.size(), hv, "neg_a");
+        check_size(gt.dt_bias.size(), hv, "dt_bias");
+        g_buf.assign(kRows * hv, 0.0);
+        beta_buf.assign(kRows * hv, 0.0);
+        for (const auto& p : parts) {
+            for (std::size_t t = 0; t < p.rows; ++t) {
+                const std::size_t r = p.first_row + t;
+                if (r >= kRows) {
+                    continue;
+                }
+                for (std::size_t h = 0; h < hv; ++h) {
+                    const double x = gt.a[r * hv + h] + gt.dt_bias[h];
+                    const double sp = x > 20.0 ? x : std::log1p(std::exp(x));
+                    g_buf[r * hv + h] = sp * gt.neg_a[h];
+                    beta_buf[r * hv + h] = 1.0 / (1.0 + std::exp(-gt.b[r * hv + h]));
+                }
+            }
+        }
+        g_span = g_buf;
+        beta_span = beta_buf;
+    }
+    if (norm) {
+        check_size(norm->z.size(), kRows * hv * kHead, "z");
+        check_size(norm->weight.size(), kHead, "norm weight");
+    }
+    gdn_reference(dims, parts, qkv, g_span, beta_span, conv_w, state, conv_state, out);
+    if (norm) {
+        for (const auto& p : parts) {
+            for (std::size_t t = 0; t < p.rows; ++t) {
+                const std::size_t r = p.first_row + t;
+                for (std::size_t h = 0; h < hv; ++h) {
+                    double* o = out.data() + (r * hv + h) * kHead;
+                    const double* z = norm->z.data() + (r * hv + h) * kHead;
+                    double sum = 0.0;
+                    for (std::size_t i = 0; i < kHead; ++i) {
+                        sum += o[i] * o[i];
+                    }
+                    const double inv = 1.0 / std::sqrt((sum / static_cast<double>(kHead)) + norm->eps);
+                    for (std::size_t i = 0; i < kHead; ++i) {
+                        const double sig = 1.0 / (1.0 + std::exp(-z[i]));
+                        o[i] = (o[i] * inv * norm->weight[i]) * sig;
+                    }
+                }
+            }
+        }
+    }
+}
+
 namespace {
 
 // A little-endian raw file of n values of T, widened to double.
@@ -214,9 +285,19 @@ std::vector<GdnCase> read_gdn_cases(const std::filesystem::path& dir) {
         c.conv_w = read_values<float>(file("conv_w"), kTaps * channels);
         c.history0 = read_values<float>(file("history0"), kHistory * n * channels);
         c.state0 = read_values<float>(file("state0"), stored);
+        c.a = read_values<float>(file("a"), kRows * hv);
+        c.b = read_values<float>(file("b"), kRows * hv);
+        c.neg_a = read_values<float>(file("neg_a"), hv);
+        c.dt_bias = read_values<float>(file("dt_bias"), hv);
+        c.z = read_values<float>(file("z"), kRows * hv * kHead);
+        c.norm_w = read_values<float>(file("norm_w"), kHead);
         c.out = read_values<double>(file("out"), kRows * hv * kHead);
         c.history = read_values<double>(file("history"), kHistory * n * channels);
         c.state = read_values<double>(file("state"), stored);
+        c.gates_g = read_values<double>(file("gates_g"), kRows * hv);
+        c.gates_beta = read_values<double>(file("gates_beta"), kRows * hv);
+        c.norm_out = read_values<double>(file("norm_out"), kRows * hv * kHead);
+        c.fold_out = read_values<double>(file("fold_out"), kRows * hv * kHead);
         cases.push_back(std::move(c));
     }
     return cases;

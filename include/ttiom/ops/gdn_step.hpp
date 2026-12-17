@@ -4,7 +4,9 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <variant>
 
 #include <ttnn/tensor/tensor.hpp>
 
@@ -100,5 +102,55 @@ void gdn_step(
     const ttnn::Tensor& conv_state,
     const ttnn::Tensor& out,
     int key_heads);
+
+// Fold parts for the extended gdn_step overload:
+// - GdnDecay: precomputed log-space decay g and gate beta (same as the overload above).
+// - GdnGates (Exact): raw projections a, b ([1, 1, 32, H_v] FLOAT32 TILE, DRAM or L1; page views allowed) and
+//   load-time constants neg_a = -exp(A_log), dt_bias ([1, 1, 1, H_v] FLOAT32 TILE, DRAM or L1). Computes
+//   g = softplus(a + dt_bias; beta = 1, threshold = 20) * neg_a and beta = sigmoid(b) in fp32 using the exact LLK
+//   arithmetic of ttnn::add, ttnn::softplus, ttnn::multiply and ttnn::sigmoid(ACCURATE), bitwise equal to that chain.
+// - GdnNorm (Reordered): per-row, per-value-head sigmoid-gated RMS norm on o:
+//     out = (o * rsqrt(mean(o^2) + eps) * weight) * sigmoid(z), rounded to bf16 (RNE).
+//   Change class: Reordered (higher-precision FP32 SFPU fusion + split-column FP32 sum-of-squares reduction).
+//   Arithmetic: o, weight, z, eps and all intermediates stay in FP32 on the SFPU (avoiding sigmoid_gated_rms_norm's
+//   UnpackToSrc TF32 truncation and BF16 epsilon); the default split-column layout (gdnq5-style, S = 2 when S > 1)
+//   reduces each 64-column half's sum(o^2) in FP32, exchanges the 16-B partial scalar with its peer core, computes
+//   rsqrt((s0 + s1) / 128 + eps) and accurate FP32 sigmoid(z), and rounds the final output to bf16 once. Rel L2
+//   against fp64 gdn_reference is <= 4e-3 (measured ~1.66e-3, at the bf16 quantization floor).
+//   z: [1, 1, 32, H_v * 128] BFLOAT16 TILE (DRAM or L1); weight: [128] BFLOAT16 TILE (DRAM or L1);
+//   out: [1, 1, 32, H_v * 128] BFLOAT16 TILE, DRAM interleaved or L1 WIDTH_SHARDED (matching ds::Linear's x shards).
+//   Rows in no part get out = +0; State Slots, commit, and "n rows = n one-row calls" hold bit-for-bit for every fold
+//   combination. For GdnGates without GdnNorm, row independence is bit-exact across all tables; for GdnNorm
+//   (SplitCol, Reordered), state, conv_state, and same-strip-count tables are bit-exact, while out may differ in FP32
+//   sum(o^2) reduction order when a table's part count changes S in {1, 2}. Program-cache key includes the active fold
+//   parts and their tensor specs, never addresses.
+struct GdnDecay {
+    const ttnn::Tensor& g;
+    const ttnn::Tensor& beta;
+};
+
+struct GdnGates {
+    const ttnn::Tensor& a;
+    const ttnn::Tensor& b;
+    const ttnn::Tensor& neg_a;
+    const ttnn::Tensor& dt_bias;
+};
+
+struct GdnNorm {
+    const ttnn::Tensor& z;
+    const ttnn::Tensor& weight;
+    float eps = 1e-6f;
+};
+
+void gdn_step(
+    const ttnn::Tensor& qkv,
+    const std::variant<GdnDecay, GdnGates>& gates,
+    const ttnn::Tensor& conv_w,
+    const ttnn::Tensor& parts,
+    const ttnn::Tensor& state,
+    const ttnn::Tensor& conv_state,
+    const ttnn::Tensor& out,
+    int key_heads,
+    const std::optional<GdnNorm>& norm = std::nullopt);
 
 }  // namespace ttiom::ops

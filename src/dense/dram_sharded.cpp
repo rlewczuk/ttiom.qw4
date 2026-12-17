@@ -313,7 +313,27 @@ void Linear::run(
         }
         return;
     }
-    const ttnn::Tensor xs = ttnn::to_memory_config(x, x_mc_);
+    run_sharded(ttnn::to_memory_config(x, x_mc_), weights, outs);
+}
+
+void Linear::run_sharded(const ttnn::Tensor& xs, const ttnn::Tensor& weight, const ttnn::Tensor& out) const {
+    run_sharded(xs, std::span(&weight, 1), std::span(&out, 1));
+}
+
+void Linear::run_sharded(
+    const ttnn::Tensor& xs, std::span<const ttnn::Tensor> weights, std::span<const ttnn::Tensor> outs) const {
+    if (outs.size() != weights.size()) {
+        throw std::invalid_argument(
+            "ds::Linear::run_sharded: " + std::to_string(weights.size()) + " weights, " + std::to_string(outs.size()) +
+            " outputs");
+    }
+    if (rows_ != kTile) {
+        throw std::invalid_argument(
+            "ds::Linear::run_sharded: rows " + std::to_string(rows_) + " is not " + std::to_string(kTile));
+    }
+    if (xs.memory_config() != x_mc_) {
+        throw std::invalid_argument("ds::Linear::run_sharded: xs memory config does not match x_memory_config()");
+    }
     const MemoryConfig o_mc(TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1);
     for (std::size_t c = 0; c < weights.size(); ++c) {
         const ttnn::Tensor o = ttnn::matmul(xs, weights[c], false, false, o_mc, out_, pc_, std::nullopt, compute_);
