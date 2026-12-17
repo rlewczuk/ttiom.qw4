@@ -38,6 +38,7 @@ public:
 
     const Qwen4Args& args() const { return args_; }
     const Precision& precision() const { return precision_; }
+    bool gr_fused() const { return gr_fused_; }
     const RecipeOptions& options() const { return options_; }
     const dense::Weights& weights() const;  // std::logic_error before load
     // The Drafter's dense weights (RecipeOptions::drafter): at(D, name) as a Backbone QSA layer's and the mtp.* tops
@@ -53,6 +54,7 @@ private:
     QsaShape qsa_;  // the Config's C and kv_format, which size the QSA state (dense::Context carries neither)
     moe::MoeShape moe_shape_;
     Precision precision_;
+    bool gr_fused_ = false;
     RecipeOptions options_;
     std::unique_ptr<const dense::Weights> weights_;
     std::unique_ptr<const dense::Weights> drafter_weights_;

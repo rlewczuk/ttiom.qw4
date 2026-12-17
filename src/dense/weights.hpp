@@ -48,6 +48,10 @@ struct GgufTensorSpec {
     // and to whole 32x32 tiles. For unchunked/unpadded tensors, first_col == 0 and padded_cols == cols.
     std::function<void(const GgufSet&, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out)>
         produce_pages;
+    // Optional custom device TensorSpec builder (e.g. bank-order WIDTH_SHARDED DRAM layouts). When set,
+    // dense::Weights bypasses dram_sharded_table and uploads produce_pages(set, 0, cols, buf) directly into
+    // device_spec(device) in a single create_device_tensor + copy_to_device call.
+    std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)> device_spec;
 };
 
 // Model-specific dense upload plan emitted from a GgufSet (e.g. qwen4_gguf_plan).

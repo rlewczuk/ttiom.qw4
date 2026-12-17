@@ -21,18 +21,28 @@ constexpr std::uint32_t head_chunks(ttnn::DataType head) { return head == ttnn::
 // (N 12 → 16 tiles: its slices read the first 384 columns) and the indexer's qk (20 → 32 tiles: a page view or a
 // slice of its first 640); every other stage writes into a buffer of the model's N. A weight left out stays
 // interleaved (qwen4's WeightMatmul).
-constexpr auto dram_sharded_table(ttnn::DataType head) {
+constexpr auto dram_sharded_table(ttnn::DataType head, bool gr_fused = false) {
     using dense::ds::Entry;
     constexpr ttnn::DataType kFp32 = ttnn::DataType::FLOAT32;
     constexpr ttnn::DataType kBf16 = ttnn::DataType::BFLOAT16;
+    const std::uint32_t gr_readers = gr_fused ? 0U : 1U;
     return std::array{
         Entry{.name = "lm_head.weight", .readers = 2, .chunks = head_chunks(head), .out = kFp32, .pads = true},
         Entry{
-            .name = "attn_hyper_connection.down_inject.weight", .readers = 1, .chunks = 1, .out = kFp32, .pads = true},
-        Entry{.name = "mlp_hyper_connection.down_inject.weight", .readers = 1, .chunks = 1, .out = kFp32, .pads = true},
+            .name = "attn_hyper_connection.down_inject.weight",
+            .readers = gr_readers,
+            .chunks = 1,
+            .out = kFp32,
+            .pads = true},
+        Entry{
+            .name = "mlp_hyper_connection.down_inject.weight",
+            .readers = gr_readers,
+            .chunks = 1,
+            .out = kFp32,
+            .pads = true},
         Entry{
             .name = "hyper_connection_mixer.input_mix_weight_down.weight",
-            .readers = 1,
+            .readers = gr_readers,
             .chunks = 1,
             .out = kFp32,
             .pads = false},

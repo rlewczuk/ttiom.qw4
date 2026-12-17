@@ -109,6 +109,8 @@ const std::vector<KeyDef>& engine_keys() {
         // The stage parts run in fp32 (models::qwen4::fp32); the default is 007-QWEN4-35B/CEILING/findings.md § Ceiling
         // precision.
         {"qwen4.fp32", Kind::subset, "hc,qsa,indexer,router", 0, 0, {"hc", "qsa", "indexer", "router"}},
+        // Fused 288-col GR down_inject and bank-order GR up weight packing / stages (015-QW4-PERF/GR).
+        {"qwen4.gr.fused", Kind::boolean, false},
         // Drafter head vocabulary prefix in ids (0: full vocabulary); runs ceil(N / chunk_vocab) lm_head chunks.
         // Default 98,304 (3 bf16 chunks = 107,520 ids): wins at 8k (+6.56%) and 128k (+5.19%), docs/PERF.md.
         {"qwen4.drafter.head_vocab", Kind::integer, 98304, 0},

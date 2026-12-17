@@ -8,9 +8,12 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <iostream>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -21,11 +24,16 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/buffer.hpp>
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh_device.hpp>
 #include <ttnn/tensor/tensor.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
 #include "alloc_check.hpp"
 #include "dense/dram_sharded.hpp"
+#include "dense/tilize.hpp"
 #include "dense/weights.hpp"
 #include "device_fixture.hpp"
 #include "model/dense/dram_sharded_table.hpp"
@@ -38,6 +46,8 @@
 #include "test_paths.hpp"
 #include "ttiom/dense/memory_report.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/ops/gr_down.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/row_write.hpp"
 
 namespace {
@@ -376,4 +386,222 @@ TEST_CASE("StageEnv: a weight of a layer RecipeOptions left out is a logic_error
     CHECK(logic_error_of([&] { (void)env.weight(kMissingLayer, name); }).find("layer 1") != std::string::npos);
     CHECK_NOTHROW((void)env.top("hyper_connection_mixer.hc_norm.weight"));
     CHECK(env.top_chunks("lm_head.weight").size() == qwen4::head_chunks(ttnn::DataType::BFLOAT16));
+}
+
+TEST_CASE("gr_pack_288: in-place 288-col pack, exact bitwise gr_down/gr_up_mix, DRAM bytes, hc fallback") {
+    constexpr std::uint32_t kK = 8192U;
+    constexpr std::uint32_t kDownN = 288U;
+    constexpr std::uint32_t kFinalDownN = 256U;
+    constexpr std::size_t kExpectedDownBytes = 4718592U;       // 8192 * 288 * 2
+    constexpr std::size_t kExpectedFinalDownBytes = 4194304U;  // 8192 * 256 * 2
+    constexpr std::size_t kExpectedUpBytes = 4194304U;         // 256 * 8192 * 2
+    constexpr std::size_t kUnfusedDownBytes = 8388608U;        // 8192 * 512 * 2 (384 padded to 512)
+
+    ttnn::MeshDevice& dev = device();
+    const ttiom::GgufSet gguf(ttiom::test::require_path("TTIOM_MODEL"));
+    const auto load_one = [&](bool gr_fused, bool hc_fp32) {
+        dense::Config cfg;
+        cfg.gr_fused = gr_fused;
+        qwen4::Precision prec;
+        prec.hc = hc_fp32;
+        auto recipe = std::make_unique<qwen4::Recipe>(
+            gguf, cfg, prec, qwen4::RecipeOptions{.layers = std::vector<int>{0}, .top = true, .allocate_state = false});
+        const dense::Context ctx{
+            .device = dev,
+            .decode_rows = 32,
+            .chunk_tokens = cfg.chunk_tokens,
+            .upload = {},
+            .upload_sharded = {},
+            .gguf = &gguf};
+        dense::MemoryReport report;
+        recipe->load(ctx, report);
+        return std::pair{std::move(recipe), report};
+    };
+
+    // 1. Unfused fallback when gr_fused=true but hc is absent from qwen4.fp32.
+    {
+        auto [no_hc_recipe, no_hc_report] = load_one(/*gr_fused=*/true, /*hc_fp32=*/false);
+        CHECK_FALSE(no_hc_recipe->gr_fused());
+        CHECK(
+            no_hc_recipe->weights().at(0, "attn_hyper_connection.down_inject.weight").buffer()->size() ==
+            kUnfusedDownBytes);
+        CHECK_FALSE(no_hc_recipe->weights()
+                        .at(0, "attn_hyper_connection.input_mix_weight_up.weight")
+                        .memory_config()
+                        .is_sharded());
+        CHECK(no_hc_report.gr_down_bytes_per_site == kUnfusedDownBytes);
+    }
+
+    // 2. Load unfused (gr_fused=false, hc=true) and fused (gr_fused=true, hc=true) for direct comparison.
+    auto [unfused_recipe, unfused_report] = load_one(/*gr_fused=*/false, /*hc_fp32=*/true);
+    auto [fused_recipe, fused_report] = load_one(/*gr_fused=*/true, /*hc_fp32=*/true);
+
+    CHECK_FALSE(unfused_recipe->gr_fused());
+    CHECK(fused_recipe->gr_fused());
+
+    const dense::Weights& uw = unfused_recipe->weights();
+    const dense::Weights& fw = fused_recipe->weights();
+
+    // Zero second copy: identical tensor count and exact DRAM delta for layer 0's two down_inject weights.
+    CHECK(fw.size() == uw.size());
+    CHECK(unfused_report.weights > fused_report.weights);
+    CHECK(unfused_report.weights - fused_report.weights == 2U * (kUnfusedDownBytes - kExpectedDownBytes));
+
+    const ttnn::Tensor& f_attn_down = fw.at(0, "attn_hyper_connection.down_inject.weight");
+    const ttnn::Tensor& f_mlp_down = fw.at(0, "mlp_hyper_connection.down_inject.weight");
+    const ttnn::Tensor& f_final_down = fw.top("hyper_connection_mixer.input_mix_weight_down.weight");
+    const ttnn::Tensor& f_attn_up = fw.at(0, "attn_hyper_connection.input_mix_weight_up.weight");
+    const ttnn::Tensor& f_mlp_up = fw.at(0, "mlp_hyper_connection.input_mix_weight_up.weight");
+    const ttnn::Tensor& f_final_up = fw.top("hyper_connection_mixer.input_mix_weight_up.weight");
+
+    CHECK(f_attn_down.buffer()->size() == kExpectedDownBytes);
+    CHECK(f_mlp_down.buffer()->size() == kExpectedDownBytes);
+    CHECK(f_final_down.buffer()->size() == kExpectedFinalDownBytes);
+    CHECK(f_attn_up.buffer()->size() == kExpectedUpBytes);
+    CHECK(f_mlp_up.buffer()->size() == kExpectedUpBytes);
+    CHECK(f_final_up.buffer()->size() == kExpectedUpBytes);
+
+    CHECK(fused_report.gr_down_bytes_per_site == kExpectedDownBytes);
+    CHECK(fused_report.gr_final_down_bytes == kExpectedFinalDownBytes);
+    CHECK(fused_report.gr_up_bytes_per_site == kExpectedUpBytes);
+
+    std::cout << "gr_pack_288 DRAM bytes/site: down_inject=" << fused_report.gr_down_bytes_per_site
+              << " B (unfused=" << unfused_report.gr_down_bytes_per_site
+              << " B), final_down=" << fused_report.gr_final_down_bytes
+              << " B, up=" << fused_report.gr_up_bytes_per_site << " B\n";
+
+    // 3. Exact bitwise OP-GR-DOWN check: 288-col loader pack vs 384-col unfused pack re-packed through pack_gr_down.
+    const std::uint32_t banks = static_cast<std::uint32_t>(dev.dram_grid_size().x * dev.dram_grid_size().y);
+    auto& queue = dev.mesh_command_queue(0);
+    const auto upload_packed_down = [&](std::span<const std::byte> pages, std::uint32_t n_cols) {
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({n_cols, kK}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::BFLOAT16,
+                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                ttiom::ops::gr_down_weight_memory_config(kK, n_cols, ttnn::DataType::BFLOAT16, dev)));
+        ttnn::Tensor t = ttnn::create_device_tensor(spec, &dev);
+        ttnn::copy_to_device(queue, pages.data(), t, std::nullopt);
+        tt::tt_metal::distributed::Finish(queue);
+        return t;
+    };
+
+    // Build deterministic FP32 xn [1, 1, 32, 8192].
+    std::vector<float> xn_host(std::size_t{32U} * kK, 0.0f);
+    for (std::uint32_t r = 0; r < 4U; ++r) {
+        for (std::uint32_t k = 0; k < kK; ++k) {
+            const int v = static_cast<int>(((r * 37U) + (k * 13U)) % 29U) - 14;
+            xn_host[(std::size_t{r} * kK) + k] = static_cast<float>(v) * 0.03125f;
+        }
+    }
+    const ttnn::Tensor xn = ttnn::Tensor::from_vector(
+        xn_host,
+        tt::tt_metal::TensorSpec(
+            ttnn::Shape({1, 1, 32, kK}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), ttnn::MemoryConfig{})),
+        &dev);
+
+    const auto alloc_fp32 = [&](std::uint32_t rows, std::uint32_t cols) {
+        return ttnn::create_device_tensor(
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, rows, cols}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), ttnn::MemoryConfig{})),
+            &dev);
+    };
+
+    const auto check_bitwise_f32 = [](const ttnn::Tensor& a, const ttnn::Tensor& b) {
+        const auto va = a.to_vector<float>();
+        const auto vb = b.to_vector<float>();
+        REQUIRE(va.size() == vb.size());
+        std::size_t mismatches = 0;
+        for (std::size_t i = 0; i < va.size(); ++i) {
+            if (std::bit_cast<std::uint32_t>(va[i]) != std::bit_cast<std::uint32_t>(vb[i])) {
+                ++mismatches;
+            }
+        }
+        CHECK(mismatches == 0U);
+    };
+
+    // 3a. Layer 0 attn down_inject (288 cols, emit_inject=true).
+    {
+        const auto u_vec = uw.at(0, "attn_hyper_connection.down_inject.weight").to_vector<bfloat16>();
+        REQUIRE(u_vec.size() == std::size_t{kK} * 512U);
+        std::vector<float> ref_rows(std::size_t{260U} * kK);
+        for (std::uint32_t n = 0; n < 256U; ++n) {
+            for (std::uint32_t k = 0; k < kK; ++k) {
+                ref_rows[(std::size_t{n} * kK) + k] = static_cast<float>(u_vec[(std::size_t{k} * 512U) + n]) * 0.25f;
+            }
+        }
+        for (std::uint32_t s = 0; s < 4U; ++s) {
+            const std::uint32_t src_col = 256U + (32U * s);
+            for (std::uint32_t k = 0; k < kK; ++k) {
+                ref_rows[(std::size_t{256U + s} * kK) + k] =
+                    static_cast<float>(u_vec[(std::size_t{k} * 512U) + src_col]) * 0.25f;
+            }
+        }
+        std::vector<std::byte> ref_pages;
+        dense::tilize_kn_f32_to_bf16(ref_rows, kK, 260U, kDownN, ref_pages);
+        ttiom::ops::pack_gr_down_inplace(ref_pages, dense::kBf16TileBytes, kK / 32U, kDownN / 32U, banks);
+        const ttnn::Tensor ref_w = upload_packed_down(ref_pages, kDownN);
+
+        const ttnn::Tensor act_fused = alloc_fp32(32U, 256U);
+        const ttnn::Tensor post_fused = alloc_fp32(32U, 32U);
+        const ttnn::Tensor act_ref = alloc_fp32(32U, 256U);
+        const ttnn::Tensor post_ref = alloc_fp32(32U, 32U);
+
+        ttiom::ops::GrDownConfig cfg{.emit_inject = true};
+        ttiom::ops::gr_down(xn, f_attn_down, act_fused, post_fused, cfg);
+        ttiom::ops::gr_down(xn, ref_w, act_ref, post_ref, cfg);
+
+        check_bitwise_f32(act_fused, act_ref);
+        check_bitwise_f32(post_fused, post_ref);
+
+        // 4. Verify fused up weight executes cleanly through OP-GR-UP-MIX.
+        const ttnn::Tensor x_bf16_out = ttnn::create_device_tensor(
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, 32, 2048}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::TILE), ttnn::MemoryConfig{})),
+            &dev);
+        ttiom::ops::gr_up_mix(act_fused, xn, f_attn_up, x_bf16_out, std::nullopt);
+        const auto x_vec = x_bf16_out.to_vector<bfloat16>();
+        REQUIRE(x_vec.size() == std::size_t{32U} * 2048U);
+        bool any_nonzero = false;
+        for (std::size_t i = 0; i < 2048U; ++i) {
+            const float v = static_cast<float>(x_vec[i]);
+            REQUIRE(std::isfinite(v));
+            if (v != 0.0f) {
+                any_nonzero = true;
+            }
+        }
+        CHECK(any_nonzero);
+    }
+
+    // 3b. Final mix output_hc_down (256 cols, emit_inject=false).
+    {
+        const auto u_vec = uw.top("hyper_connection_mixer.input_mix_weight_down.weight").to_vector<bfloat16>();
+        REQUIRE(u_vec.size() == std::size_t{kK} * kFinalDownN);
+        std::vector<float> ref_rows(std::size_t{kFinalDownN} * kK);
+        for (std::uint32_t n = 0; n < kFinalDownN; ++n) {
+            for (std::uint32_t k = 0; k < kK; ++k) {
+                ref_rows[(std::size_t{n} * kK) + k] =
+                    static_cast<float>(u_vec[(std::size_t{k} * kFinalDownN) + n]) * 0.25f;
+            }
+        }
+        std::vector<std::byte> ref_pages;
+        dense::tilize_kn_f32_to_bf16(ref_rows, kK, kFinalDownN, kFinalDownN, ref_pages);
+        ttiom::ops::pack_gr_down_inplace(ref_pages, dense::kBf16TileBytes, kK / 32U, kFinalDownN / 32U, banks);
+        const ttnn::Tensor ref_w = upload_packed_down(ref_pages, kFinalDownN);
+
+        const ttnn::Tensor act_fused = alloc_fp32(32U, 256U);
+        const ttnn::Tensor act_ref = alloc_fp32(32U, 256U);
+
+        ttiom::ops::GrDownConfig cfg{.emit_inject = false};
+        ttiom::ops::gr_down(xn, f_final_down, act_fused, std::nullopt, cfg);
+        ttiom::ops::gr_down(xn, ref_w, act_ref, std::nullopt, cfg);
+
+        check_bitwise_f32(act_fused, act_ref);
+    }
 }

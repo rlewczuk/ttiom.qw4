@@ -229,6 +229,7 @@ const std::set<std::string> engine_keys = {
     "prefill.sweep_tokens",
     "qwen4.kv_format",
     "qwen4.fp32",
+    "qwen4.gr.fused",
     "qwen4.drafter.head_vocab",
     "threads.step_cpu",
     "threads.aux_cpus",
@@ -806,6 +807,8 @@ TEST_SUITE("config") {
         CHECK(qwen_dense({"qwen4.kv_format=bf16"}).kv_format == "bf16");
         CHECK(qwen_dense({}).fp32 == "hc,qsa,indexer,router");
         CHECK(qwen_dense({"qwen4.fp32=qsa"}).fp32 == "qsa");
+        CHECK_FALSE(qwen_dense({}).gr_fused);
+        CHECK(qwen_dense({"qwen4.gr.fused=true"}).gr_fused);
     }
 
     TEST_CASE("prefill.stream_slots: \"auto\" or an integer >= 2") {

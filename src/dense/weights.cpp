@@ -160,7 +160,12 @@ Weights::Weights(
         }
         validate_gguf_spec(spec);
         const std::size_t job_begin = jobs.size();
-        if (const ds::Entry* e = ds::entry(table, table_name(spec.internal_name)); e != nullptr && e->readers > 0U) {
+        if (spec.device_spec) {
+            const tt::tt_metal::TensorSpec dev_spec = spec.device_spec(device);
+            jobs.push_back(GgufJob{.spec = &spec, .first_col = 0U, .padded_cols = spec.cols, .device_spec = dev_spec});
+            targets.push_back(Target{.name = spec.internal_name, .job_begin = job_begin, .chunks = 1U});
+        } else if (const ds::Entry* e = ds::entry(table, table_name(spec.internal_name));
+                   e != nullptr && e->readers > 0U) {
             const ds::Plan p = ds::plan(*e, spec.rows, spec.cols, facts, spec.dtype);
             const tt::tt_metal::MemoryConfig mc = ds::weight_memory_config(p, device);
             const std::uint32_t chunk_cols = p.chunk_tiles * 32U;

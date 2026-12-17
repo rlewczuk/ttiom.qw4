@@ -20,6 +20,7 @@ struct MemoryReport {
                 trace_region = 0, free_dram = 0;
     std::size_t drafter_weights = 0;  // the Drafter's dense weights, a part of `weights`
     std::size_t drafter_fill = 0;     // chunk-shape Drafter prefill scratch, part of `activations`
+    std::size_t gr_down_bytes_per_site = 0, gr_final_down_bytes = 0, gr_up_bytes_per_site = 0;
     std::vector<std::pair<std::string, std::size_t>> hooks;  // "engram", "moe"
     std::size_t kv_all() const { return kv + kv_tile; }
     void print(std::ostream&) const;  // one line per class, in bytes and MiB

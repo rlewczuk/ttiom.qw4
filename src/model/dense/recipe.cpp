@@ -7,6 +7,9 @@
 #include <string>
 #include <utility>
 
+#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/mesh_device.hpp>
+
 #include "dense/runtime.hpp"
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/engram_history.hpp"
@@ -26,6 +29,7 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     verify_rows_(config.verify_rows),
     qsa_{config.context_length, kv_format(config), qsa_tail_slots(config.verify_rows), options.drafter != nullptr},
     precision_(precision),
+    gr_fused_(config.gr_fused && precision.hc),
     options_(std::move(options)) {
     check_args(args_, config);
     if (options_.drafter != nullptr && options_.drafter->drafter_layer() != args_.num_hidden_layers) {
@@ -42,18 +46,36 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
     if (ctx.gguf == nullptr) {
         throw std::logic_error("qwen4::Recipe::load: gguf is not set");
     }
-    const dense::GgufUploadPlan plan = qwen4_gguf_plan(*ctx.gguf, args_, !ctx.engram_layers.empty());
-    const auto table = dram_sharded_table(ttnn::DataType::BFLOAT16);
+    const auto dram_banks = static_cast<std::uint32_t>(device.dram_grid_size().x * device.dram_grid_size().y);
+    const GgufPlanOptions plan_opts{.gr_fused = gr_fused_, .dram_banks = dram_banks};
+    const dense::GgufUploadPlan plan = qwen4_gguf_plan(*ctx.gguf, args_, !ctx.engram_layers.empty(), plan_opts);
+    const auto table = dram_sharded_table(ttnn::DataType::BFLOAT16, gr_fused_);
     report.weights = dense::detail::measure(device, [&] {
         weights_ =
             std::make_unique<const dense::Weights>(device, *ctx.gguf, table, plan, options_.layers, options_.top);
     });
+    const int sample_layer = options_.layers ? (options_.layers->empty() ? -1 : options_.layers->front()) : 0;
+    if (sample_layer >= 0 && weights_->has_layer(sample_layer)) {
+        report.gr_down_bytes_per_site =
+            weights_->at(sample_layer, "attn_hyper_connection.down_inject.weight").buffer()->size();
+        report.gr_up_bytes_per_site =
+            weights_->at(sample_layer, "attn_hyper_connection.input_mix_weight_up.weight").buffer()->size();
+    }
+    if (options_.top && weights_->has_top()) {
+        report.gr_final_down_bytes =
+            weights_->top("hyper_connection_mixer.input_mix_weight_down.weight").buffer()->size();
+        if (report.gr_up_bytes_per_site == 0U) {
+            report.gr_up_bytes_per_site =
+                weights_->top("hyper_connection_mixer.input_mix_weight_up.weight").buffer()->size();
+        }
+    }
     if (options_.drafter != nullptr) {
         const dense::GgufUploadPlan drafter_plan =
             qwen4_drafter_plan(*options_.drafter, args_, *options_.drafter->drafter_layer());
+        const auto drafter_table = dram_sharded_table(ttnn::DataType::BFLOAT16, false);
         report.drafter_weights = dense::detail::measure(device, [&] {
             drafter_weights_ = std::make_unique<const dense::Weights>(
-                device, *options_.drafter, table, drafter_plan, std::nullopt, true);
+                device, *options_.drafter, drafter_table, drafter_plan, std::nullopt, true);
         });
         report.weights += report.drafter_weights;
     }

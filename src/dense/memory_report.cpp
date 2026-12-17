@@ -29,6 +29,15 @@ void line(std::ostream& out, const std::string& name, std::size_t bytes) {
 
 void MemoryReport::print(std::ostream& out) const {
     line(out, "weights", weights);
+    if (gr_down_bytes_per_site > 0) {
+        line(out, "gr_down_site", gr_down_bytes_per_site);
+    }
+    if (gr_final_down_bytes > 0) {
+        line(out, "gr_final_down", gr_final_down_bytes);
+    }
+    if (gr_up_bytes_per_site > 0) {
+        line(out, "gr_up_site", gr_up_bytes_per_site);
+    }
     line(out, "kv", kv);
     line(out, "kv_tile", kv_tile);
     line(out, "kv_session", kv_session);

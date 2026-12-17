@@ -254,6 +254,38 @@ TEST_SUITE("qwen4-config") {
         CHECK(event_of(model_config({}))["config"]["qwen4.fp32"] == "hc,qsa,indexer,router");
     }
 
+    TEST_CASE("qwen4.gr.fused: default false, accepts bool, rejects non-bool, Reproducible Mode forces nothing") {
+        const Config d = qwen_config({});
+        CHECK_FALSE(d.get_bool("qwen4.gr.fused"));
+        CHECK(d.source("qwen4.gr.fused") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.gr.fused"] == false);
+        CHECK(de["source"]["qwen4.gr.fused"] == "default");
+
+        const Config t = qwen_config({"qwen4.gr.fused=true"});
+        CHECK(t.get_bool("qwen4.gr.fused"));
+        CHECK(t.source("qwen4.gr.fused") == Source::set);
+        const json te = event_of(t);
+        CHECK(te["config"]["qwen4.gr.fused"] == true);
+        CHECK(te["source"]["qwen4.gr.fused"] == "set");
+
+        const Config f = qwen_config({"qwen4.gr.fused=false"});
+        CHECK_FALSE(f.get_bool("qwen4.gr.fused"));
+        CHECK(f.source("qwen4.gr.fused") == Source::set);
+
+        for (const char* bad : {"yes", "1", "0", "abc"}) {
+            CAPTURE(bad);
+            const ConfigError e = error_of([&] { (void)qwen_config({std::string("qwen4.gr.fused=") + bad}); });
+            CHECK(e.key() == "qwen4.gr.fused");
+            CHECK(std::string(e.what()) == "qwen4.gr.fused: must be true or false");
+        }
+
+        const Config r = qwen_config({"reproducible=true"});
+        CHECK_FALSE(r.get_bool("qwen4.gr.fused"));
+        CHECK(r.source("qwen4.gr.fused") == Source::default_value);
+        CHECK_FALSE(ttiom::dense::Config{}.gr_fused);
+    }
+
     TEST_CASE("qwen4.drafter.head_vocab: default 98304, accepts >= 0, rejects negative/non-int, chunk rounding") {
         const Config d = qwen_config({});
         CHECK(d.get_int("qwen4.drafter.head_vocab") == 98304);

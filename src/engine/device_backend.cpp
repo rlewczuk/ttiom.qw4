@@ -207,6 +207,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.chunk_tokens = static_cast<int>(c.get_int("prefill.chunk_tokens"));
     p.dense.fp32 = c.get_string("qwen4.fp32");
     p.dense.kv_format = c.get_string("qwen4.kv_format");
+    p.dense.gr_fused = c.get_bool("qwen4.gr.fused");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
@@ -388,10 +389,10 @@ void check_drafter_keys(const GgufSet& model, const GgufSet& drafter) {
     }
 }
 
-std::string kv_identity(const GgufSet& main, moe::DeviceMode mode, const GgufSet* drafter) {
+std::string kv_identity(const GgufSet& main, moe::DeviceMode mode, const GgufSet* drafter, bool gr_fused) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
-    lines.reserve(main.shard_count() + 3);
+    lines.reserve(main.shard_count() + 4);
     const auto paths = main.shard_paths();
     for (std::uint32_t s = 0; s < main.shard_count(); ++s) {
         const Checksum fp = checksum(main.reader(s), 0, main.shard_header(s).data_offset(), buf);
@@ -417,6 +418,7 @@ std::string kv_identity(const GgufSet& main, moe::DeviceMode mode, const GgufSet
             lines.insert(lines.end(), dlines.begin(), dlines.end());
         }
     }
+    lines.push_back(std::string("gr_fused=") + (gr_fused ? "1" : "0"));
     std::string out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (i > 0) {
@@ -1348,7 +1350,8 @@ private:
             for (const std::uint32_t n : slots) {
                 total += n;
             }
-            const std::string kv_id = kv_identity(*main_, device_form_.mode, draft_length_ > 0 ? drafter_ : nullptr);
+            const std::string kv_id =
+                kv_identity(*main_, device_form_.mode, draft_length_ > 0 ? drafter_ : nullptr, p_.dense.gr_fused);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),
@@ -1723,6 +1726,9 @@ private:
             {"device_memory",
              {{"weights", m.weights},
               {"drafter_weights", m.drafter_weights},
+              {"gr_down_bytes_per_site", m.gr_down_bytes_per_site},
+              {"gr_final_down_bytes", m.gr_final_down_bytes},
+              {"gr_up_bytes_per_site", m.gr_up_bytes_per_site},
               {"kv", m.kv},
               {"kv_tile", m.kv_tile},
               {"kv_session", m.kv_session},

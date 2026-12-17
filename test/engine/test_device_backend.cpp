@@ -292,6 +292,7 @@ TEST_SUITE("device") {
             "log.level=debug",
             "perf.breakdown=false",
             "perf.sync_segments=true",
+            "qwen4.gr.fused=true",
             "qwen4.drafter.head_vocab=65536",
         });
         const DeviceParams p = device_params(c);
@@ -299,6 +300,7 @@ TEST_SUITE("device") {
         CHECK(p.spec == 4);
         CHECK(p.dense.context_length == 4096);
         CHECK(p.dense.chunk_tokens == 512);
+        CHECK(p.dense.gr_fused);
         CHECK(p.dense.drafter_head_vocab == 65536);
         CHECK(p.device.device_id == 1);
         CHECK(p.reader.cards == std::vector<int>{1});
@@ -701,11 +703,17 @@ TEST_SUITE("device") {
         const std::string id_bfp4 = ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b);
         const std::string id_bfp8 = ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp8_b);
         const std::string id_sharded = ttiom::engine::kv_identity(sharded, ttiom::moe::DeviceMode::bfp4_b);
+        const std::string id_gr_fused =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true);
 
         CHECK(id_bfp4.starts_with("shard:single.gguf:"));
-        CHECK(id_bfp4.ends_with("\ndevice_form=bfp4_b"));
-        CHECK(id_bfp8.ends_with("\ndevice_form=bfp8_b"));
+        CHECK(id_bfp4.find("\ndevice_form=bfp4_b\n") != std::string::npos);
+        CHECK(id_bfp4.ends_with("\ngr_fused=0"));
+        CHECK(id_bfp8.find("\ndevice_form=bfp8_b\n") != std::string::npos);
+        CHECK(id_bfp8.ends_with("\ngr_fused=0"));
+        CHECK(id_gr_fused.ends_with("\ngr_fused=1"));
         CHECK(id_bfp4 != id_bfp8);
+        CHECK(id_bfp4 != id_gr_fused);
         CHECK(id_sharded.find("shard:m-00001-of-00002.gguf:") != std::string::npos);
         CHECK(id_sharded.find("shard:m-00002-of-00002.gguf:") != std::string::npos);
         CHECK(id_sharded.find("shard:m-00001-of-00002.gguf:") < id_sharded.find("shard:m-00002-of-00002.gguf:"));
@@ -716,6 +724,7 @@ TEST_SUITE("device") {
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_sharded, "", 2) != ns_base);
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_bfp4, "salt1", 2) != ns_base);
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_bfp4, "", 3) != ns_base);
+        CHECK(ttiom::engine::detail::prompt_cache_ns(id_gr_fused, "", 2) != ns_base);
 
         // Drafter namespace inputs: spec 0 vs 3, two --drafter files, drafter=model vs --drafter, and spec 1 vs 3
         // equality.
@@ -734,7 +743,8 @@ TEST_SUITE("device") {
         const std::string id_file_a = ttiom::engine::kv_identity(model_with_drafter, mode, &drafter_a);
         const std::string id_file_b = ttiom::engine::kv_identity(model_with_drafter, mode, &drafter_b);
 
-        CHECK(id_model.ends_with("\ndrafter=model"));
+        CHECK(id_model.find("\ndrafter=model\n") != std::string::npos);
+        CHECK(id_model.ends_with("\ngr_fused=0"));
         CHECK(id_file_a.find("\ndrafter:drafter_a.gguf:") != std::string::npos);
 
         // spec 0 uses format 2 and no drafter identity; spec 1 and spec 3 both use format 4 and the same identity.

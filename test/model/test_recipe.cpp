@@ -372,6 +372,38 @@ TEST_SUITE("host") {
         }
     }
 
+    TEST_CASE("dram_sharded_table: gr_fused=true zeroes readers on Backbone GR down entries only") {
+        namespace ds = ttiom::dense::ds;
+        const auto unfused = ttiom::models::qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16, false);
+        const auto fused = ttiom::models::qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16, true);
+        CHECK(fused.size() == unfused.size());
+        for (const char* name :
+             {"attn_hyper_connection.down_inject.weight",
+              "mlp_hyper_connection.down_inject.weight",
+              "hyper_connection_mixer.input_mix_weight_down.weight"}) {
+            CAPTURE(name);
+            const ds::Entry* u = ds::entry(unfused, name);
+            const ds::Entry* f = ds::entry(fused, name);
+            REQUIRE(u != nullptr);
+            REQUIRE(f != nullptr);
+            CHECK(u->readers == 1U);
+            CHECK(f->readers == 0U);
+        }
+        // Drafter GR down and non-GR entries keep their readers under gr_fused=true.
+        for (const ds::Entry& u : unfused) {
+            if (u.name == "attn_hyper_connection.down_inject.weight" ||
+                u.name == "mlp_hyper_connection.down_inject.weight" ||
+                u.name == "hyper_connection_mixer.input_mix_weight_down.weight") {
+                continue;
+            }
+            CAPTURE(u.name);
+            const ds::Entry* f = ds::entry(fused, u.name);
+            REQUIRE(f != nullptr);
+            CHECK(f->readers == u.readers);
+            CHECK(f->chunks == u.chunks);
+        }
+    }
+
     TEST_CASE("Precision: every subset round-trips") {
         const char* names[] = {"hc", "qsa", "indexer", "router"};
         for (int mask = 0; mask < 16; ++mask) {

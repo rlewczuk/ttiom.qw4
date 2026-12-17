@@ -15,9 +15,13 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/mesh_device.hpp>
+
 #include "dense/tilize.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/io.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_down.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -387,6 +391,193 @@ GgufTensorSpec make_down_inject_spec(
             }};
 }
 
+ttnn::DataType resolve_gr_dtype(const GgufPlanOptions& options, std::string_view internal_name) {
+    const ttnn::DataType dt = options.gr_dtype_for ? options.gr_dtype_for(internal_name) : ttnn::DataType::BFLOAT16;
+    if (dt != ttnn::DataType::BFLOAT16) {
+        throw std::invalid_argument(
+            "qwen4 gguf: unsupported GR weight dtype for " + std::string(internal_name) +
+            " (only BFLOAT16 is implemented)");
+    }
+    return dt;
+}
+
+void check_gr_down_pack_dims(std::string_view internal_name, std::uint32_t K, std::uint32_t banks) {
+    if (banks == 0U || K % dense::kTileDim != 0U || (K / dense::kTileDim) % banks != 0U) {
+        throw std::invalid_argument(
+            std::format("qwen4 gguf: {} K={} not divisible by 32*banks (banks={})", internal_name, K, banks));
+    }
+}
+
+GgufTensorSpec make_gr_down_inject_fused_spec(
+    const GgufSet& set,
+    std::string internal_name,
+    int layer,
+    const std::string& gguf_prefix,
+    std::uint32_t K_hc,
+    std::uint32_t L,
+    std::uint32_t S,
+    std::uint32_t banks,
+    ttnn::DataType dtype) {
+    check_gr_down_pack_dims(internal_name, K_hc, banks);
+    const std::string fused_name = gguf_prefix + "_down_inject.weight";
+    const std::string down_name = gguf_prefix + "_down.weight";
+    const std::string inject_name = gguf_prefix + "_inject.weight";
+    const bool fused = set.find(fused_name).has_value();
+    if (fused) {
+        check_2d_shape(*require_tensor(set, fused_name).info, K_hc, L + S);
+    } else {
+        check_2d_shape(*require_tensor(set, down_name).info, K_hc, L);
+        check_2d_shape(*require_tensor(set, inject_name).info, K_hc, S);
+    }
+    const std::uint32_t n_raw = L + S;
+    const std::uint32_t n_tiles = (n_raw + dense::kTileDim - 1U) / dense::kTileDim;
+    const std::uint32_t n_packed = n_tiles * dense::kTileDim;
+    const std::uint32_t kt = K_hc / dense::kTileDim;
+    return GgufTensorSpec{
+        .internal_name = std::move(internal_name),
+        .layer = layer,
+        .rows = K_hc,
+        .cols = n_packed,
+        .dtype = dtype,
+        .produce_pages =
+            [fused, fused_name, down_name, inject_name, K_hc, L, S, n_raw, n_packed, kt, n_tiles, banks](
+                const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                if (first_col != 0U || padded_cols != n_packed) {
+                    throw std::invalid_argument("qwen4 gguf: fused gr down_inject does not support column slicing");
+                }
+                std::vector<float> vals;
+                if (fused) {
+                    read_rows_f32(s, require_tensor(s, fused_name), K_hc, 0, n_raw, vals);
+                } else {
+                    std::vector<float> inj_vals;
+                    read_rows_f32(s, require_tensor(s, down_name), K_hc, 0, L, vals);
+                    read_rows_f32(s, require_tensor(s, inject_name), K_hc, 0, S, inj_vals);
+                    vals.insert(vals.end(), inj_vals.begin(), inj_vals.end());
+                }
+                for (float& v : vals) {
+                    v *= 0.25f;
+                }
+                dense::tilize_kn_f32_to_bf16(vals, K_hc, n_raw, n_packed, out);
+                ops::pack_gr_down_inplace(out, dense::kBf16TileBytes, kt, n_tiles, banks);
+            },
+        .device_spec =
+            [K_hc, n_packed, banks, dtype](ttnn::MeshDevice& dev) {
+                const std::uint32_t dev_banks =
+                    static_cast<std::uint32_t>(dev.dram_grid_size().x * dev.dram_grid_size().y);
+                if (dev_banks != banks) {
+                    throw std::invalid_argument(
+                        "qwen4 gguf: gr_down device DRAM banks (" + std::to_string(dev_banks) + ") != planned banks (" +
+                        std::to_string(banks) + ")");
+                }
+                const auto mc = ops::gr_down_weight_memory_config(K_hc, n_packed, dtype, dev);
+                return tt::tt_metal::TensorSpec(
+                    ttnn::Shape({n_packed, K_hc}),
+                    tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+            }};
+}
+
+GgufTensorSpec make_gr_final_down_fused_spec(
+    std::string internal_name,
+    int layer,
+    std::string gguf_name,
+    std::uint32_t K_hc,
+    std::uint32_t L,
+    std::uint32_t banks,
+    ttnn::DataType dtype) {
+    check_gr_down_pack_dims(internal_name, K_hc, banks);
+    const std::uint32_t n_tiles = (L + dense::kTileDim - 1U) / dense::kTileDim;
+    const std::uint32_t n_packed = n_tiles * dense::kTileDim;
+    const std::uint32_t kt = K_hc / dense::kTileDim;
+    return GgufTensorSpec{
+        .internal_name = std::move(internal_name),
+        .layer = layer,
+        .rows = K_hc,
+        .cols = n_packed,
+        .dtype = dtype,
+        .produce_pages =
+            [gguf_name = std::move(gguf_name), K_hc, L, n_packed, kt, n_tiles, banks](
+                const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                if (first_col != 0U || padded_cols != n_packed) {
+                    throw std::invalid_argument("qwen4 gguf: fused gr final down does not support column slicing");
+                }
+                std::vector<float> vals;
+                read_rows_f32(s, require_tensor(s, gguf_name), K_hc, 0, L, vals);
+                for (float& v : vals) {
+                    v *= 0.25f;
+                }
+                dense::tilize_kn_f32_to_bf16(vals, K_hc, L, n_packed, out);
+                ops::pack_gr_down_inplace(out, dense::kBf16TileBytes, kt, n_tiles, banks);
+            },
+        .device_spec =
+            [K_hc, n_packed, banks, dtype](ttnn::MeshDevice& dev) {
+                const std::uint32_t dev_banks =
+                    static_cast<std::uint32_t>(dev.dram_grid_size().x * dev.dram_grid_size().y);
+                if (dev_banks != banks) {
+                    throw std::invalid_argument(
+                        "qwen4 gguf: gr_down device DRAM banks (" + std::to_string(dev_banks) + ") != planned banks (" +
+                        std::to_string(banks) + ")");
+                }
+                const auto mc = ops::gr_down_weight_memory_config(K_hc, n_packed, dtype, dev);
+                return tt::tt_metal::TensorSpec(
+                    ttnn::Shape({n_packed, K_hc}),
+                    tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+            }};
+}
+
+GgufTensorSpec make_gr_up_fused_spec(
+    std::string internal_name,
+    int layer,
+    std::string gguf_name,
+    std::uint32_t K,
+    std::uint32_t N,
+    std::uint32_t banks,
+    ttnn::DataType dtype) {
+    if (banks == 0U || K % dense::kTileDim != 0U || N % dense::kTileDim != 0U) {
+        throw std::invalid_argument(std::format(
+            "qwen4 gguf: {} shape [{}, {}] invalid for bank-order packing (banks={})", internal_name, K, N, banks));
+    }
+    const std::uint32_t kt = K / dense::kTileDim;
+    const std::uint32_t nt = N / dense::kTileDim;
+    const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
+    const std::size_t packed_bytes = std::size_t{kt} * banks * nt_per_bank * dense::kBf16TileBytes;
+    return GgufTensorSpec{
+        .internal_name = std::move(internal_name),
+        .layer = layer,
+        .rows = K,
+        .cols = N,
+        .dtype = dtype,
+        .produce_pages =
+            [gguf_name = std::move(gguf_name), K, N, kt, nt, banks, packed_bytes](
+                const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                if (first_col != 0U || padded_cols != N) {
+                    throw std::invalid_argument("qwen4 gguf: fused gr up does not support column slicing");
+                }
+                std::vector<std::byte> bf16_rows;
+                read_rows_bf16(s, require_tensor(s, gguf_name), K, 0, N, bf16_rows);
+                dense::tilize_kn_bf16(bf16_rows, K, N, N, out);
+                out.resize(packed_bytes, std::byte{0});
+                ops::pack_bank_local_nmajor_inplace(out, dense::kBf16TileBytes, kt, nt, banks);
+            },
+        .device_spec =
+            [K, N, banks, dtype](ttnn::MeshDevice& dev) {
+                const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(dev);
+                if (info.banks != banks) {
+                    throw std::invalid_argument(
+                        "qwen4 gguf: gr_up device DRAM banks (" + std::to_string(info.banks) + ") != planned banks (" +
+                        std::to_string(banks) + ")");
+                }
+                ops::DenseStreamConfig ds_cfg;
+                ds_cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
+                ds_cfg.placement = ops::DenseStreamPlacement::Direct16c;
+                const ops::DenseStreamPlan ds_plan =
+                    ops::plan_dense_stream(K, N, info, ds_cfg, ttnn::DataType::FLOAT32, dtype, ttnn::DataType::FLOAT32);
+                const auto mc = ops::weight_memory_config(ds_plan, dev);
+                return tt::tt_metal::TensorSpec(
+                    ttnn::Shape({ds_plan.nt_per_bank * dense::kTileDim, ds_plan.banks * ds_plan.k}),
+                    tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+            }};
+}
+
 struct PlanDims {
     std::uint32_t hidden, hc_count, hc_lowrank, K_hc, vocab, n_exp, shared_inter;
     std::uint32_t nk, nv, kd, vd, conv_t, k_dim, v_dim, qkv_dim;
@@ -442,7 +633,8 @@ void add_layer_specs(
     const PlanDims& dims,
     int L,
     bool linear,
-    bool engram) {
+    bool engram,
+    const GgufPlanOptions& options = {}) {
     const std::uint32_t hidden = dims.hidden;
     const std::uint32_t hc_count = dims.hc_count;
     const std::uint32_t hc_lowrank = dims.hc_lowrank;
@@ -474,13 +666,25 @@ void add_layer_specs(
         plan.tensors.push_back(
             make_norm_spec(lp + hc_int + "hc_norm.weight", L, norm_name, K_hc, hidden, hc_count, true));
 
-        plan.tensors.push_back(make_down_inject_spec(
-            set, lp + hc_int + "down_inject.weight", L, blk + hc_gguf, K_hc, hc_lowrank, hc_count));
+        const std::string down_int = lp + hc_int + "down_inject.weight";
+        const ttnn::DataType down_dt = resolve_gr_dtype(options, down_int);
+        if (options.gr_fused) {
+            plan.tensors.push_back(make_gr_down_inject_fused_spec(
+                set, down_int, L, blk + hc_gguf, K_hc, hc_lowrank, hc_count, options.dram_banks, down_dt));
+        } else {
+            plan.tensors.push_back(make_down_inject_spec(set, down_int, L, blk + hc_gguf, K_hc, hc_lowrank, hc_count));
+        }
 
         const std::string up_name = blk + hc_gguf + "_up.weight";
+        const std::string up_int = lp + hc_int + "input_mix_weight_up.weight";
         check_2d_shape(*require_tensor(set, up_name).info, hc_lowrank, K_hc);
-        plan.tensors.push_back(
-            make_plain_kn_spec(lp + hc_int + "input_mix_weight_up.weight", L, up_name, hc_lowrank, K_hc));
+        const ttnn::DataType up_dt = resolve_gr_dtype(options, up_int);
+        if (options.gr_fused) {
+            plan.tensors.push_back(
+                make_gr_up_fused_spec(up_int, L, up_name, hc_lowrank, K_hc, options.dram_banks, up_dt));
+        } else {
+            plan.tensors.push_back(make_plain_kn_spec(up_int, L, up_name, hc_lowrank, K_hc));
+        }
     }
 
     // Router & shared expert.
@@ -877,7 +1081,7 @@ void add_layer_specs(
 
 }  // namespace
 
-GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool engram) {
+GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool engram, const GgufPlanOptions& options) {
     const PlanDims dims = plan_dims(args);
     const std::uint32_t hidden = dims.hidden;
     const std::uint32_t hc_count = dims.hc_count;
@@ -903,12 +1107,37 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
             "hyper_connection_mixer.hc_norm.weight", -1, "output_hc_norm.weight", K_hc, hidden, hc_count, true));
 
         check_2d_shape(*require_tensor(set, "output_hc_down.weight").info, K_hc, hc_lowrank);
-        plan.tensors.push_back(make_plain_kn_spec(
-            "hyper_connection_mixer.input_mix_weight_down.weight", -1, "output_hc_down.weight", K_hc, hc_lowrank));
+        const ttnn::DataType out_down_dt =
+            resolve_gr_dtype(options, "hyper_connection_mixer.input_mix_weight_down.weight");
+        if (options.gr_fused) {
+            plan.tensors.push_back(make_gr_final_down_fused_spec(
+                "hyper_connection_mixer.input_mix_weight_down.weight",
+                -1,
+                "output_hc_down.weight",
+                K_hc,
+                hc_lowrank,
+                options.dram_banks,
+                out_down_dt));
+        } else {
+            plan.tensors.push_back(make_plain_kn_spec(
+                "hyper_connection_mixer.input_mix_weight_down.weight", -1, "output_hc_down.weight", K_hc, hc_lowrank));
+        }
 
         check_2d_shape(*require_tensor(set, "output_hc_up.weight").info, hc_lowrank, K_hc);
-        plan.tensors.push_back(make_plain_kn_spec(
-            "hyper_connection_mixer.input_mix_weight_up.weight", -1, "output_hc_up.weight", hc_lowrank, K_hc));
+        const ttnn::DataType out_up_dt = resolve_gr_dtype(options, "hyper_connection_mixer.input_mix_weight_up.weight");
+        if (options.gr_fused) {
+            plan.tensors.push_back(make_gr_up_fused_spec(
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+                -1,
+                "output_hc_up.weight",
+                hc_lowrank,
+                K_hc,
+                options.dram_banks,
+                out_up_dt));
+        } else {
+            plan.tensors.push_back(make_plain_kn_spec(
+                "hyper_connection_mixer.input_mix_weight_up.weight", -1, "output_hc_up.weight", hc_lowrank, K_hc));
+        }
     }
 
     // ---- Per-layer trunk tensors (0 .. num_hidden_layers - 1; the Drafter's layer is qwen4_drafter_plan's) ----
@@ -916,7 +1145,7 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
         const bool linear = args.layer_types[static_cast<std::size_t>(L)] == "linear_attention";
         const bool engram_layer =
             engram && std::find(args.engram_layers.begin(), args.engram_layers.end(), L) != args.engram_layers.end();
-        add_layer_specs(plan, set, args, dims, L, linear, engram_layer);
+        add_layer_specs(plan, set, args, dims, L, linear, engram_layer, options);
     }
 
     return plan;
