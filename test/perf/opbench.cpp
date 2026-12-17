@@ -105,6 +105,7 @@
 #include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gdn_step.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
@@ -3273,11 +3274,88 @@ void add_dense_stream(Table& t) {
     }
 }
 
+void add_gr_down(Table& t) {
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::gr_down;
+    using ttiom::ops::gr_down_act_l1_memory_config;
+    using ttiom::ops::gr_down_post_l1_memory_config;
+    using ttiom::ops::gr_down_weight_memory_config;
+    using ttiom::ops::GrDownConfig;
+
+    struct GrDownSpec {
+        std::string name;
+        bool emit_inject;
+        DataType w_dt;
+        MathFidelity fid;
+        std::uint32_t occurrences;
+        int reps;
+    };
+
+    auto w_bytes_fn = [](std::uint32_t K, std::uint32_t N, DataType w_dt) -> double {
+        const double bpe = w_dt == DataType::BFLOAT4_B ? 0.5625 : (w_dt == DataType::BFLOAT8_B ? 1.0625 : 2.0);
+        return bpe * static_cast<double>(K) * static_cast<double>(N);
+    };
+
+    const std::vector<GrDownSpec> specs = {
+        {"gr_down/bf16-hifi4", true, DataType::BFLOAT16, MathFidelity::HiFi4, 80, 60},
+        {"gr_down/bfp8-hifi2", true, DataType::BFLOAT8_B, MathFidelity::HiFi2, 80, 60},
+        {"gr_down/bfp4-lofi", true, DataType::BFLOAT4_B, MathFidelity::LoFi, 80, 60},
+        {"gr_down/final-256-bf16-hifi4", false, DataType::BFLOAT16, MathFidelity::HiFi4, 80, 60},
+    };
+
+    for (const auto& s : specs) {
+        constexpr std::uint32_t K = 8192;
+        const std::uint32_t N = s.emit_inject ? 288U : 256U;
+        const double bytes = w_bytes_fn(K, N, s.w_dt);
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = s.reps,
+            .bytes = bytes,
+            .make = [s, N, bytes](ttnn::MeshDevice& dev) -> Case {
+                const auto info = dense_stream_device_info(dev);
+                const auto w_mc = gr_down_weight_memory_config(K, N, s.w_dt, dev);
+                const std::uint32_t copies = capped_copies(dev, s.occurrences, bytes);
+                std::vector<Tensor> ws;
+                ws.reserve(copies);
+                for (std::uint32_t c = 0; c < copies; ++c) {
+                    ws.push_back(zeros(dev, {N, K}, s.w_dt, Layout::TILE, w_mc));
+                }
+                const MemoryConfig xn_mc(
+                    TensorMemoryLayout::WIDTH_SHARDED,
+                    BufferType::L1,
+                    ShardSpec(CoreRangeSet(CoreRange({0, 0}, {7, 7})), {32U, K / 64U}, ShardOrientation::ROW_MAJOR));
+                const Tensor xn = zeros(dev, {R, K}, DataType::FLOAT32, Layout::TILE, xn_mc);
+                const Tensor act_out =
+                    zeros(dev, {R, 256U}, DataType::FLOAT32, Layout::TILE, gr_down_act_l1_memory_config(info));
+                const std::optional<Tensor> post_out =
+                    s.emit_inject
+                        ? std::make_optional(zeros(
+                              dev, {128U, 32U}, DataType::FLOAT32, Layout::TILE, gr_down_post_l1_memory_config(info)))
+                        : std::nullopt;
+                const tt::tt_metal::TensorSpec lr_spec(
+                    ttnn::Shape({1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{1U}, lr_spec, &dev);
+                GrDownConfig cfg;
+                cfg.emit_inject = s.emit_inject;
+                cfg.fidelity = s.fid;
+                const auto cursor = std::make_shared<std::size_t>(0);
+                return {.run = [=] {
+                    const std::size_t idx = (*cursor)++ % ws.size();
+                    gr_down(xn, ws[idx], act_out, post_out, cfg, live_rows);
+                }};
+            },
+        });
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
     add_qwen_matmuls(t);
     add_dense_stream(t);
+    add_gr_down(t);
     add_wo_a(t);
     add_head(t);
     add_rms(t);

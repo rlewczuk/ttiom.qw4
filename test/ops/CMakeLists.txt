@@ -338,3 +338,24 @@ ttiom_add_test(NAME op_dense_stream_host COMMAND test_ops_dense_stream --test-su
 # Fixture-sized device tests for BankLocalNMajor and RotatingBank.
 ttiom_add_test(NAME op_dense_stream_device COMMAND test_ops_dense_stream --test-suite=device LABEL device
                TIMEOUT 180)
+
+# gr_down (015-QW4-PERF/GR/OP-GR-DOWN): Fused K-sharded split-K GR down projection with SiLU and inject epilogues.
+add_executable(test_ops_gr_down
+        test_gr_down.cpp
+)
+
+target_include_directories(test_ops_gr_down
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_gr_down
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_gr_down_host COMMAND test_ops_gr_down --test-suite=host LABEL host)
+# Device tests for gr_down across formats, L1/DRAM layouts, live_rows_table, trace replay, and negative validation.
+ttiom_add_test(NAME op_gr_down_device COMMAND test_ops_gr_down --test-suite=device LABEL device TIMEOUT 180)

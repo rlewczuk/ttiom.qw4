@@ -141,6 +141,7 @@ add_subdirectory(src/ops/qsa_index_list)
 add_subdirectory(src/ops/mxfp4_matmul)
 add_subdirectory(src/ops/bfp8_slot_matmul)
 add_subdirectory(src/ops/dense_stream)
+add_subdirectory(src/ops/gr_down)
 add_subdirectory(src/ops/gdn_step)
 add_subdirectory(src/ops/qsa_attention)
 
