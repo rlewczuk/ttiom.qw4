@@ -111,6 +111,7 @@
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gdn_proj.hpp"
 #include "ttiom/ops/gr_down.hpp"
+#include "ttiom/ops/gr_site_deferred.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/gr_write_norm.hpp"
 #include "ttiom/ops/gdn_step.hpp"
@@ -4037,6 +4038,155 @@ void add_gdn_proj(Table& t) {
     });
 }
 
+void add_gr_site_deferred(Table& t) {
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::gr_down_act_l1_memory_config;
+    using ttiom::ops::gr_down_post_l1_memory_config;
+    using ttiom::ops::gr_down_weight_memory_config;
+    using ttiom::ops::gr_site_deferred;
+    using ttiom::ops::gr_up_mix_output_l1_memory_config;
+    using ttiom::ops::gr_write_norm_post_l1_memory_config;
+    using ttiom::ops::gr_write_norm_xn_l1_memory_config;
+    using ttiom::ops::GrSiteDeferredConfig;
+    using ttiom::ops::GrSiteDeferredMode;
+    using ttiom::ops::GrWriteNormXnLayout;
+
+    struct GrSiteDeferredSpec {
+        std::string name;
+        GrSiteDeferredMode mode;
+        bool emit_inject;
+        DataType w_dt;
+        MathFidelity fid;
+        std::uint32_t occurrences;
+        int reps;
+    };
+
+    auto w_bytes_fn = [](std::uint32_t K, std::uint32_t N, DataType w_dt) -> double {
+        const double bpe = w_dt == DataType::BFLOAT4_B ? 0.5625 : (w_dt == DataType::BFLOAT8_B ? 1.0625 : 2.0);
+        return bpe * static_cast<double>(K) * static_cast<double>(N);
+    };
+
+    const std::vector<GrSiteDeferredSpec> specs = {
+        {"gr_site_deferred/write-norm-down-bf16-hifi4",
+         GrSiteDeferredMode::WriteNormDown,
+         true,
+         DataType::BFLOAT16,
+         MathFidelity::HiFi4,
+         80,
+         60},
+        {"gr_site_deferred/ffn-combine-bf16-hifi4",
+         GrSiteDeferredMode::WriteNormDownFfnCombine,
+         true,
+         DataType::BFLOAT16,
+         MathFidelity::HiFi4,
+         80,
+         60},
+        {"gr_site_deferred/norm-down-bf16-hifi4",
+         GrSiteDeferredMode::NormDownOnly,
+         true,
+         DataType::BFLOAT16,
+         MathFidelity::HiFi4,
+         80,
+         60},
+        {"gr_site_deferred/final-256-bf16-hifi4",
+         GrSiteDeferredMode::WriteNormDownFfnCombine,
+         false,
+         DataType::BFLOAT16,
+         MathFidelity::HiFi4,
+         80,
+         60},
+        {"gr_site_deferred/bfp8-hifi2",
+         GrSiteDeferredMode::WriteNormDown,
+         true,
+         DataType::BFLOAT8_B,
+         MathFidelity::HiFi2,
+         80,
+         60},
+    };
+
+    for (const auto& s : specs) {
+        constexpr std::uint32_t K = 8192;
+        constexpr std::uint32_t G = 2048;
+        const std::uint32_t N = s.emit_inject ? 288U : 256U;
+        const double bytes = w_bytes_fn(K, N, s.w_dt);
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = s.reps,
+            .bytes = bytes,
+            .make = [s, N, bytes](ttnn::MeshDevice& dev) -> Case {
+                const auto info = dense_stream_device_info(dev);
+                const auto w_mc = gr_down_weight_memory_config(K, N, s.w_dt, dev);
+                const std::uint32_t copies = capped_copies(dev, s.occurrences, bytes);
+                std::vector<Tensor> ws;
+                ws.reserve(copies);
+                for (std::uint32_t c = 0; c < copies; ++c) {
+                    ws.push_back(zeros(dev, {N, K}, s.w_dt, Layout::TILE, w_mc));
+                }
+                const bool has_write = (s.mode != GrSiteDeferredMode::NormDownOnly);
+                const bool has_combine = (s.mode == GrSiteDeferredMode::WriteNormDownFfnCombine);
+
+                const Tensor res = zeros(dev, {R, K}, DataType::FLOAT32, Layout::TILE);
+                const std::optional<Tensor> y = has_write
+                                                    ? std::make_optional(zeros(
+                                                          dev,
+                                                          {R, G},
+                                                          DataType::FLOAT32,
+                                                          Layout::TILE,
+                                                          gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32)))
+                                                    : std::nullopt;
+                const std::optional<Tensor> shared_y =
+                    has_combine ? std::make_optional(zeros(
+                                      dev,
+                                      {R, G},
+                                      DataType::FLOAT32,
+                                      Layout::TILE,
+                                      gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32)))
+                                : std::nullopt;
+                const std::optional<Tensor> post_in = has_write ? std::make_optional(zeros(
+                                                                      dev,
+                                                                      {128U, 32U},
+                                                                      DataType::FLOAT32,
+                                                                      Layout::TILE,
+                                                                      gr_write_norm_post_l1_memory_config(info)))
+                                                                : std::nullopt;
+                const Tensor norm_w = zeros(dev, {R, K}, DataType::BFLOAT16, Layout::TILE);
+                const std::optional<Tensor> res_out =
+                    has_write ? std::make_optional(zeros(dev, {R, K}, DataType::FLOAT32, Layout::TILE)) : std::nullopt;
+                const Tensor xn_out = zeros(
+                    dev,
+                    {R, K},
+                    DataType::FLOAT32,
+                    Layout::TILE,
+                    gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded16c));
+                const Tensor act_out =
+                    zeros(dev, {R, 256U}, DataType::FLOAT32, Layout::TILE, gr_down_act_l1_memory_config(info));
+                const std::optional<Tensor> post_out =
+                    s.emit_inject
+                        ? std::make_optional(zeros(
+                              dev, {128U, 32U}, DataType::FLOAT32, Layout::TILE, gr_down_post_l1_memory_config(info)))
+                        : std::nullopt;
+                const tt::tt_metal::TensorSpec lr_spec(
+                    ttnn::Shape({1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32,
+                        tt::tt_metal::PageConfig(Layout::ROW_MAJOR),
+                        MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1)));
+                const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{1U}, lr_spec, &dev);
+                GrSiteDeferredConfig cfg;
+                cfg.mode = s.mode;
+                cfg.emit_inject = s.emit_inject;
+                cfg.fidelity = s.fid;
+                const auto cursor = std::make_shared<std::size_t>(0);
+                return {.run = [=] {
+                    const std::size_t idx = (*cursor)++ % ws.size();
+                    gr_site_deferred(
+                        res, y, shared_y, post_in, norm_w, ws[idx], res_out, xn_out, act_out, post_out, cfg, live_rows);
+                }};
+            },
+        });
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -4044,6 +4194,7 @@ Table benches() {
     add_dense_stream(t);
     add_gdn_proj(t);
     add_gr_down(t);
+    add_gr_site_deferred(t);
     add_gr_up_mix(t);
     add_gr_write_norm(t);
     add_wo_a(t);

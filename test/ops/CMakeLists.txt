@@ -424,3 +424,25 @@ ttiom_add_test(NAME op_gdn_proj_host COMMAND test_ops_gdn_proj --test-suite=host
 # Device tests for gdn_proj: Qwen shapes Exact match vs ds::Linear & merged a||b, bfp8/bfp4, BankLocalNMajor, L1 out,
 # trace replay, and validation.
 ttiom_add_test(NAME op_gdn_proj_device COMMAND test_ops_gdn_proj --test-suite=device LABEL device TIMEOUT 90)
+
+# gr_site_deferred (015-QW4-PERF/GR/OP-GR-SITE-DEFERRED): One-pass deferred-norm GR site op.
+add_executable(test_ops_gr_site_deferred
+        test_gr_site_deferred.cpp
+)
+
+target_include_directories(test_ops_gr_site_deferred
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_gr_site_deferred
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_gr_site_deferred_host COMMAND test_ops_gr_site_deferred --test-suite=host LABEL host)
+# Device tests for gr_site_deferred across modes, emit_inject, formats, L1/DRAM layouts, live_rows_table, and trace.
+ttiom_add_test(NAME op_gr_site_deferred_device COMMAND test_ops_gr_site_deferred --test-suite=device LABEL device
+               TIMEOUT 180)
