@@ -245,18 +245,20 @@ inline void mul_live4_ab() {
     }
 }
 
-// 4-row accurate SiLU / 2*sigmoid epilogue on DST0 (rows 0..3 of all 32 cols).
+// 4-row accurate FP32 SiLU / 2*sigmoid epilogue on DST0 (rows 0..3 of all 32 cols).
+// Matches ckernel_sfpu_silu.h: x stays live across sigmoid for SiLU, so only neg_ln2_hi and p0 are hoisted in LRegs
+// while p1 stays a per-row literal.
 template <bool IS_POST>
 inline void epilogue_live4() {
     constexpr int idxs[4] = {0, 1, 8, 9};
-    const vFloat c0 = ckernel::sfpu::EXP_21F_C0;
-    const vFloat c1 = ckernel::sfpu::EXP_21F_C1;
-    const vFloat c2 = ckernel::sfpu::EXP_21F_C2;
+    const vFloat neg_ln2_hi = ckernel::sfpu::EXP_FP32_NEG_LN2_HI;
+    const vFloat p0 = ckernel::sfpu::EXP_FP32_P0;
+    constexpr float p1 = ckernel::sfpu::EXP_FP32_P1;
 #pragma GCC unroll 4
     for (int i = 0; i < 4; ++i) {
         const int r = idxs[i];
         vFloat x = dst_reg[r];
-        vFloat s = ckernel::sfpu::_sfpu_sigmoid_prgm_<false>(x, c0, c1, c2, 0.0f, 0.0f, 0.0f);
+        vFloat s = ckernel::sfpu::_sfpu_sigmoid_prgm_<true>(x, 0.0f, 0.0f, 0.0f, neg_ln2_hi, p0, p1);
         if constexpr (IS_POST) {
             dst_reg[r] = s + s;
         } else {

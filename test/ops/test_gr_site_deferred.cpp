@@ -1183,6 +1183,102 @@ TEST_SUITE("device") {
         ttnn::operations::trace::release_trace(&dev, tid);
     }
 
+    TEST_CASE("M_live <= 4 epilogue parity vs M_live = 32 (FP32 sigmoid precision)") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+
+        constexpr std::uint32_t K = 8192;
+        constexpr std::uint32_t G = 2048;
+        constexpr std::uint32_t N = 288;
+        const auto res_host = make_random_floats(32U * K, 801, 0.5F);
+        const auto y_host = make_random_floats(32U * G, 802, 0.3F);
+        auto post_in_host = make_random_floats(32U * 32U, 803, 0.5F);
+        for (std::uint32_t r = 0; r < 32U; ++r) {
+            for (std::uint32_t s = 0; s < 4U; ++s) {
+                post_in_host[r * 32U + s] = 0.5F + 0.25F * static_cast<float>(s) + 0.01F * static_cast<float>(r);
+            }
+        }
+        const auto norm_w_host = make_random_floats(32U * K, 804, 0.1F);
+        const auto w_host = make_random_floats(K * N, 805, 0.02F);
+
+        const Tensor res_dev = upload_tile_tensor(dev, res_host, 32U, K, DataType::FLOAT32);
+        const Tensor y_l1 = upload_tile_tensor(
+            dev, y_host, 32U, G, DataType::FLOAT32, gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32));
+        const Tensor post_in_l1 = make_replicated_post_l1(dev, post_in_host, info);
+        const Tensor norm_w_dev = upload_tile_tensor(dev, norm_w_host, 32U, K, DataType::BFLOAT16);
+        const Tensor w_inter = upload_tile_tensor(dev, w_host, K, N, DataType::BFLOAT16);
+        const auto w_quant = read_row_major_fp32(w_inter);
+        const Tensor w_packed = pack_device_weight_gr_down(dev, w_inter, K, N);
+
+        GrSiteDeferredConfig cfg;
+        cfg.mode = GrSiteDeferredMode::WriteNormDown;
+        cfg.emit_inject = true;
+        cfg.weight_format = WeightFormat::Bf16;
+        cfg.fidelity = MathFidelity::HiFi4;
+
+        const auto ref = host_gr_site_ref(
+            res_host, y_host, {}, post_in_host, norm_w_host, w_quant, cfg.mode, true, cfg.eps, cfg.zero_centred, 32U);
+
+        auto run_case = [&](std::uint32_t m_live) {
+            const Tensor lr = make_live_rows_table(dev, m_live, BufferType::L1);
+            const Tensor rp_out = upload_tile_tensor(dev, std::vector<float>(32U * K, 0.0F), 32U, K, DataType::FLOAT32);
+            const Tensor xn_out = upload_tile_tensor(
+                dev,
+                std::vector<float>(32U * K, 0.0F),
+                32U,
+                K,
+                DataType::FLOAT32,
+                gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded16c));
+            const Tensor act_out = upload_tile_tensor(
+                dev,
+                std::vector<float>(32U * 256U, 0.0F),
+                32U,
+                256U,
+                DataType::FLOAT32,
+                gr_down_act_l1_memory_config(info));
+            const Tensor post_out = upload_tile_tensor(
+                dev,
+                std::vector<float>(128U * 32U, 0.0F),
+                128U,
+                32U,
+                DataType::FLOAT32,
+                gr_down_post_l1_memory_config(info));
+
+            gr_site_deferred(
+                res_dev,
+                y_l1,
+                std::nullopt,
+                post_in_l1,
+                norm_w_dev,
+                w_packed,
+                rp_out,
+                xn_out,
+                act_out,
+                post_out,
+                cfg,
+                lr);
+
+            return std::pair{read_row_major_fp32(act_out), read_row_major_fp32(post_out)};
+        };
+
+        const auto [act_32, post_32] = run_case(32U);
+        CHECK(rel_l2_rows(act_32, ref.act, 32U, 256U, 256U) < 5e-3);
+        CHECK(max_abs_diff_rows(post_32, ref.post, 32U, 32U, 4U) < 5e-3);
+
+        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U}) {
+            const auto [got_act, got_post] = run_case(m_live);
+            const double act_rel_32 = rel_l2_rows(got_act, act_32, m_live, 256U, 256U);
+            const double post_rel_32 = rel_l2_rows(got_post, post_32, m_live, 32U, 4U);
+            MESSAGE(
+                "gr_site_deferred M_live=" << m_live << " vs M_live=32: act rel_l2=" << act_rel_32
+                                           << " post rel_l2=" << post_rel_32);
+            CHECK(act_rel_32 < 1e-6);
+            CHECK(post_rel_32 < 1e-6);
+            CHECK(rel_l2_rows(got_act, ref.act, m_live, 256U, 256U) < 5e-3);
+            CHECK(max_abs_diff_rows(got_post, ref.post, m_live, 32U, 4U) < 5e-3);
+        }
+    }
+
     TEST_CASE("negative: gr_site_deferred validates optionals, shapes, dtypes, aliasing, and Q8Code hook") {
         auto& dev = ttiom::test::dense::device();
         constexpr std::uint32_t K = 8192;
