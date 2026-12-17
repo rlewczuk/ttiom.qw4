@@ -435,6 +435,790 @@
    "root": "data_dir",
    "sha256": "7f8456e6cf2ca477c80bc5f18803e431890cc4aa0656f4d5362e12d44b04302d"
   },
+  "needles_262144_s1_ids": {
+   "host": "ttb1",
+   "path": "longgate/needles/262144-s1/prompt.ids.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 262144,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.950912,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 249276,
+    "repositories": [
+     "keon/algorithms",
+     "srvaroa/labeler",
+     "moment/luxon",
+     "airtai/faststream"
+    ],
+    "reserve": 8192,
+    "seed": 1,
+    "seed_str": "ttiom-qwen4-longgate-needles-1",
+    "trajectory_ids": [
+     "a3f2b23c-4959-4f95-8e60-b12cfe22211e",
+     "0ba0c0de-d133-4c40-838d-ce8a2507a64e",
+     "8bb0bb28-b878-40d2-8058-e6d9fd48ab3f",
+     "b1569408-3a82-429d-866a-9fa959fc253c",
+     "32985747-ad5e-470a-b2f9-5828d44d3f7a",
+     "f0e1b629-4155-456a-a209-0307db41ad62",
+     "f84e2e89-65ee-477e-933a-cd2575b3e5e5",
+     "45a7327e-627d-48ad-848f-cd54c9e9d72c"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "136c6c84dab3293dfefd9291f2f872348642dae0f9553c15858fcccdeecf0bc0"
+  },
+  "needles_262144_s1_meta": {
+   "host": "ttb1",
+   "path": "longgate/needles/262144-s1/sample.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 262144,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.950912,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 249276,
+    "repositories": [
+     "keon/algorithms",
+     "srvaroa/labeler",
+     "moment/luxon",
+     "airtai/faststream"
+    ],
+    "reserve": 8192,
+    "seed": 1,
+    "seed_str": "ttiom-qwen4-longgate-needles-1",
+    "trajectory_ids": [
+     "a3f2b23c-4959-4f95-8e60-b12cfe22211e",
+     "0ba0c0de-d133-4c40-838d-ce8a2507a64e",
+     "8bb0bb28-b878-40d2-8058-e6d9fd48ab3f",
+     "b1569408-3a82-429d-866a-9fa959fc253c",
+     "32985747-ad5e-470a-b2f9-5828d44d3f7a",
+     "f0e1b629-4155-456a-a209-0307db41ad62",
+     "f84e2e89-65ee-477e-933a-cd2575b3e5e5",
+     "45a7327e-627d-48ad-848f-cd54c9e9d72c"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "33cf2bd1ce969e7bc13dd1569e97a5acd678044d6946718f3ae99c81155c4169"
+  },
+  "needles_262144_s2_ids": {
+   "host": "ttb1",
+   "path": "longgate/needles/262144-s2/prompt.ids.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 262144,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.958931,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 251378,
+    "repositories": [
+     "oclif/core",
+     "PennyLaneAI/pennylane"
+    ],
+    "reserve": 8192,
+    "seed": 2,
+    "seed_str": "ttiom-qwen4-longgate-needles-2",
+    "trajectory_ids": [
+     "0667956d-5dd5-47ae-9edf-19a2f85899f3",
+     "093469a6-82ee-4544-840a-1c538d952b1c",
+     "eb3ec062-7133-4b32-b1c0-269e33778a70",
+     "45e3285f-eeee-424a-a77d-5b96207aa5fa",
+     "12e8f17a-6b3c-4a0e-b7a8-71bc6913fcd6",
+     "aa35f8a4-b8e0-4459-8189-5087155c2ed8"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "6433b396265f5f7ba0173b99094a4674fff45ae88f40a519422a1f6b28f5c1cd"
+  },
+  "needles_262144_s2_meta": {
+   "host": "ttb1",
+   "path": "longgate/needles/262144-s2/sample.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 262144,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.958931,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 251378,
+    "repositories": [
+     "oclif/core",
+     "PennyLaneAI/pennylane"
+    ],
+    "reserve": 8192,
+    "seed": 2,
+    "seed_str": "ttiom-qwen4-longgate-needles-2",
+    "trajectory_ids": [
+     "0667956d-5dd5-47ae-9edf-19a2f85899f3",
+     "093469a6-82ee-4544-840a-1c538d952b1c",
+     "eb3ec062-7133-4b32-b1c0-269e33778a70",
+     "45e3285f-eeee-424a-a77d-5b96207aa5fa",
+     "12e8f17a-6b3c-4a0e-b7a8-71bc6913fcd6",
+     "aa35f8a4-b8e0-4459-8189-5087155c2ed8"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "d6ee2e286808ef986802c204303fb94f3af96e4581d9dc52a11e7554bcda652c"
+  },
+  "needles_262144_s3_ids": {
+   "host": "ttb1",
+   "path": "longgate/needles/262144-s3/prompt.ids.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 262144,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.963192,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 252495,
+    "repositories": [
+     "google/go-containerregistry",
+     "kubernetes-incubator/client-python",
+     "patchlevel/event-sourcing",
+     "go-logr/logr",
+     "biwascheme/biwascheme",
+     "digitalocean/pynetbox",
+     "netlify/zip-it-and-ship-it"
+    ],
+    "reserve": 8192,
+    "seed": 3,
+    "seed_str": "ttiom-qwen4-longgate-needles-3",
+    "trajectory_ids": [
+     "ac22fb8c-dee3-408d-92e2-5777c815d856",
+     "856b840c-4b82-4947-8d42-9d1fb69cfccb",
+     "7dbbaf93-1110-43b5-85b1-6d502883511f",
+     "6457df3a-e004-420e-b787-bdc655d592b7",
+     "832b8024-68b1-4b30-ba19-8834cb41f649",
+     "e9bffc95-7989-4599-8188-0c84d745e748",
+     "30b288c3-d6fb-46e5-9ea1-5d25beadcce0"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "530ea574b120ffd449795a39dd0cf9e21e8cc189ab6b21ab775ff10f16d45782"
+  },
+  "needles_262144_s3_meta": {
+   "host": "ttb1",
+   "path": "longgate/needles/262144-s3/sample.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 262144,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.963192,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 252495,
+    "repositories": [
+     "google/go-containerregistry",
+     "kubernetes-incubator/client-python",
+     "patchlevel/event-sourcing",
+     "go-logr/logr",
+     "biwascheme/biwascheme",
+     "digitalocean/pynetbox",
+     "netlify/zip-it-and-ship-it"
+    ],
+    "reserve": 8192,
+    "seed": 3,
+    "seed_str": "ttiom-qwen4-longgate-needles-3",
+    "trajectory_ids": [
+     "ac22fb8c-dee3-408d-92e2-5777c815d856",
+     "856b840c-4b82-4947-8d42-9d1fb69cfccb",
+     "7dbbaf93-1110-43b5-85b1-6d502883511f",
+     "6457df3a-e004-420e-b787-bdc655d592b7",
+     "832b8024-68b1-4b30-ba19-8834cb41f649",
+     "e9bffc95-7989-4599-8188-0c84d745e748",
+     "30b288c3-d6fb-46e5-9ea1-5d25beadcce0"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "56de5ba11cb9c4b103a7917f0762a4ccce1d1d8a65203abf5946a06f3474c1ae"
+  },
+  "needles_393216_s1_ids": {
+   "host": "ttb1",
+   "path": "longgate/needles/393216-s1/prompt.ids.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 393216,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.950195,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 373632,
+    "repositories": [
+     "keon/algorithms",
+     "srvaroa/labeler",
+     "moment/luxon",
+     "airtai/faststream",
+     "pypa/build"
+    ],
+    "reserve": 8192,
+    "seed": 1,
+    "seed_str": "ttiom-qwen4-longgate-needles-1",
+    "trajectory_ids": [
+     "a3f2b23c-4959-4f95-8e60-b12cfe22211e",
+     "0ba0c0de-d133-4c40-838d-ce8a2507a64e",
+     "8bb0bb28-b878-40d2-8058-e6d9fd48ab3f",
+     "b1569408-3a82-429d-866a-9fa959fc253c",
+     "32985747-ad5e-470a-b2f9-5828d44d3f7a",
+     "f0e1b629-4155-456a-a209-0307db41ad62",
+     "f84e2e89-65ee-477e-933a-cd2575b3e5e5",
+     "45a7327e-627d-48ad-848f-cd54c9e9d72c",
+     "a5227cfd-6360-4ca0-8f53-3ed238c51076",
+     "4c69f9a8-6ee4-41b0-8ab6-fbe3c918ecff"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "cef321a5e403029aeeef474e50b3be9f64259c500d0b903ae97018dee1a3237a"
+  },
+  "needles_393216_s1_meta": {
+   "host": "ttb1",
+   "path": "longgate/needles/393216-s1/sample.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 393216,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.950195,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 373632,
+    "repositories": [
+     "keon/algorithms",
+     "srvaroa/labeler",
+     "moment/luxon",
+     "airtai/faststream",
+     "pypa/build"
+    ],
+    "reserve": 8192,
+    "seed": 1,
+    "seed_str": "ttiom-qwen4-longgate-needles-1",
+    "trajectory_ids": [
+     "a3f2b23c-4959-4f95-8e60-b12cfe22211e",
+     "0ba0c0de-d133-4c40-838d-ce8a2507a64e",
+     "8bb0bb28-b878-40d2-8058-e6d9fd48ab3f",
+     "b1569408-3a82-429d-866a-9fa959fc253c",
+     "32985747-ad5e-470a-b2f9-5828d44d3f7a",
+     "f0e1b629-4155-456a-a209-0307db41ad62",
+     "f84e2e89-65ee-477e-933a-cd2575b3e5e5",
+     "45a7327e-627d-48ad-848f-cd54c9e9d72c",
+     "a5227cfd-6360-4ca0-8f53-3ed238c51076",
+     "4c69f9a8-6ee4-41b0-8ab6-fbe3c918ecff"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "b517a7b5530e64362e997e44293528a208f0f70349ed33b1d4c0c13e5c5c72a4"
+  },
+  "needles_393216_s2_ids": {
+   "host": "ttb1",
+   "path": "longgate/needles/393216-s2/prompt.ids.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 393216,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.958661,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 376961,
+    "repositories": [
+     "oclif/core",
+     "PennyLaneAI/pennylane"
+    ],
+    "reserve": 8192,
+    "seed": 2,
+    "seed_str": "ttiom-qwen4-longgate-needles-2",
+    "trajectory_ids": [
+     "0667956d-5dd5-47ae-9edf-19a2f85899f3",
+     "093469a6-82ee-4544-840a-1c538d952b1c",
+     "eb3ec062-7133-4b32-b1c0-269e33778a70",
+     "45e3285f-eeee-424a-a77d-5b96207aa5fa",
+     "12e8f17a-6b3c-4a0e-b7a8-71bc6913fcd6",
+     "aa35f8a4-b8e0-4459-8189-5087155c2ed8",
+     "78eba304-5636-47dc-b8e1-2ca94aa84309",
+     "c326bcb8-9fb4-42c1-8a3f-eb23e9e52cc0",
+     "fec17e1d-157e-42ca-a3c6-d399f6996623"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "4083b737be3648b00a892f6816fb5b369327360726142e332271d7be1f30466c"
+  },
+  "needles_393216_s2_meta": {
+   "host": "ttb1",
+   "path": "longgate/needles/393216-s2/sample.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 393216,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.958661,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 376961,
+    "repositories": [
+     "oclif/core",
+     "PennyLaneAI/pennylane"
+    ],
+    "reserve": 8192,
+    "seed": 2,
+    "seed_str": "ttiom-qwen4-longgate-needles-2",
+    "trajectory_ids": [
+     "0667956d-5dd5-47ae-9edf-19a2f85899f3",
+     "093469a6-82ee-4544-840a-1c538d952b1c",
+     "eb3ec062-7133-4b32-b1c0-269e33778a70",
+     "45e3285f-eeee-424a-a77d-5b96207aa5fa",
+     "12e8f17a-6b3c-4a0e-b7a8-71bc6913fcd6",
+     "aa35f8a4-b8e0-4459-8189-5087155c2ed8",
+     "78eba304-5636-47dc-b8e1-2ca94aa84309",
+     "c326bcb8-9fb4-42c1-8a3f-eb23e9e52cc0",
+     "fec17e1d-157e-42ca-a3c6-d399f6996623"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "c2fd6a152649505729008c8976f94851367a3500e03ebe3df6a798c389fefda6"
+  },
+  "needles_393216_s3_ids": {
+   "host": "ttb1",
+   "path": "longgate/needles/393216-s3/prompt.ids.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 393216,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.960528,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 377695,
+    "repositories": [
+     "google/go-containerregistry",
+     "kubernetes-incubator/client-python",
+     "patchlevel/event-sourcing",
+     "go-logr/logr",
+     "biwascheme/biwascheme",
+     "digitalocean/pynetbox",
+     "netlify/zip-it-and-ship-it",
+     "webpack-contrib/css-loader",
+     "fatiando/verde",
+     "topolvm/topolvm"
+    ],
+    "reserve": 8192,
+    "seed": 3,
+    "seed_str": "ttiom-qwen4-longgate-needles-3",
+    "trajectory_ids": [
+     "ac22fb8c-dee3-408d-92e2-5777c815d856",
+     "856b840c-4b82-4947-8d42-9d1fb69cfccb",
+     "7dbbaf93-1110-43b5-85b1-6d502883511f",
+     "6457df3a-e004-420e-b787-bdc655d592b7",
+     "832b8024-68b1-4b30-ba19-8834cb41f649",
+     "e9bffc95-7989-4599-8188-0c84d745e748",
+     "30b288c3-d6fb-46e5-9ea1-5d25beadcce0",
+     "dcd193e2-8080-4cb0-b5d9-66e93f5b964d",
+     "b11db8f0-e36e-4b7b-a491-af454aa38e52",
+     "72bec445-05be-4c8d-a909-74d3c530ff62"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "d89609eee3e4fd26b45b946a39c2fad01c4cfc4ad2cdc4bba094216e441e6fb7"
+  },
+  "needles_393216_s3_meta": {
+   "host": "ttb1",
+   "path": "longgate/needles/393216-s3/sample.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 393216,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.960528,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 377695,
+    "repositories": [
+     "google/go-containerregistry",
+     "kubernetes-incubator/client-python",
+     "patchlevel/event-sourcing",
+     "go-logr/logr",
+     "biwascheme/biwascheme",
+     "digitalocean/pynetbox",
+     "netlify/zip-it-and-ship-it",
+     "webpack-contrib/css-loader",
+     "fatiando/verde",
+     "topolvm/topolvm"
+    ],
+    "reserve": 8192,
+    "seed": 3,
+    "seed_str": "ttiom-qwen4-longgate-needles-3",
+    "trajectory_ids": [
+     "ac22fb8c-dee3-408d-92e2-5777c815d856",
+     "856b840c-4b82-4947-8d42-9d1fb69cfccb",
+     "7dbbaf93-1110-43b5-85b1-6d502883511f",
+     "6457df3a-e004-420e-b787-bdc655d592b7",
+     "832b8024-68b1-4b30-ba19-8834cb41f649",
+     "e9bffc95-7989-4599-8188-0c84d745e748",
+     "30b288c3-d6fb-46e5-9ea1-5d25beadcce0",
+     "dcd193e2-8080-4cb0-b5d9-66e93f5b964d",
+     "b11db8f0-e36e-4b7b-a491-af454aa38e52",
+     "72bec445-05be-4c8d-a909-74d3c530ff62"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "e6162abf78680c5130b16c49de0f10cb21d5dabaff245cff76b4484e0a917640"
+  },
+  "needles_524288_s1_ids": {
+   "host": "ttb1",
+   "path": "longgate/needles/524288-s1/prompt.ids.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 524288,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.952536,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 499403,
+    "repositories": [
+     "keon/algorithms",
+     "srvaroa/labeler",
+     "moment/luxon",
+     "airtai/faststream",
+     "pypa/build",
+     "trailofbits/pip-audit",
+     "semantic-release/semantic-release",
+     "serverless/serverless-azure-functions",
+     "pulumi/pulumi-cdk"
+    ],
+    "reserve": 8192,
+    "seed": 1,
+    "seed_str": "ttiom-qwen4-longgate-needles-1",
+    "trajectory_ids": [
+     "a3f2b23c-4959-4f95-8e60-b12cfe22211e",
+     "0ba0c0de-d133-4c40-838d-ce8a2507a64e",
+     "8bb0bb28-b878-40d2-8058-e6d9fd48ab3f",
+     "b1569408-3a82-429d-866a-9fa959fc253c",
+     "32985747-ad5e-470a-b2f9-5828d44d3f7a",
+     "f0e1b629-4155-456a-a209-0307db41ad62",
+     "f84e2e89-65ee-477e-933a-cd2575b3e5e5",
+     "45a7327e-627d-48ad-848f-cd54c9e9d72c",
+     "a5227cfd-6360-4ca0-8f53-3ed238c51076",
+     "4c69f9a8-6ee4-41b0-8ab6-fbe3c918ecff",
+     "31d677b3-e65c-4f3e-a344-790fd2977b4c",
+     "36a9a933-c0a3-40d9-ade0-251f2370aace",
+     "f38a93db-2414-4e42-83a8-357d52343df6",
+     "0890861a-e115-4eda-90f4-5649b8cac248"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "65c5f6231819cdfc92e239787343909d9731ad7f3e256a23d010b575ad688dd2"
+  },
+  "needles_524288_s1_meta": {
+   "host": "ttb1",
+   "path": "longgate/needles/524288-s1/sample.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 524288,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.952536,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 499403,
+    "repositories": [
+     "keon/algorithms",
+     "srvaroa/labeler",
+     "moment/luxon",
+     "airtai/faststream",
+     "pypa/build",
+     "trailofbits/pip-audit",
+     "semantic-release/semantic-release",
+     "serverless/serverless-azure-functions",
+     "pulumi/pulumi-cdk"
+    ],
+    "reserve": 8192,
+    "seed": 1,
+    "seed_str": "ttiom-qwen4-longgate-needles-1",
+    "trajectory_ids": [
+     "a3f2b23c-4959-4f95-8e60-b12cfe22211e",
+     "0ba0c0de-d133-4c40-838d-ce8a2507a64e",
+     "8bb0bb28-b878-40d2-8058-e6d9fd48ab3f",
+     "b1569408-3a82-429d-866a-9fa959fc253c",
+     "32985747-ad5e-470a-b2f9-5828d44d3f7a",
+     "f0e1b629-4155-456a-a209-0307db41ad62",
+     "f84e2e89-65ee-477e-933a-cd2575b3e5e5",
+     "45a7327e-627d-48ad-848f-cd54c9e9d72c",
+     "a5227cfd-6360-4ca0-8f53-3ed238c51076",
+     "4c69f9a8-6ee4-41b0-8ab6-fbe3c918ecff",
+     "31d677b3-e65c-4f3e-a344-790fd2977b4c",
+     "36a9a933-c0a3-40d9-ade0-251f2370aace",
+     "f38a93db-2414-4e42-83a8-357d52343df6",
+     "0890861a-e115-4eda-90f4-5649b8cac248"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "d4f1f22d26f2d2e74b4991592537e4117d3636ee034353684f80de90658678df"
+  },
+  "needles_524288_s2_ids": {
+   "host": "ttb1",
+   "path": "longgate/needles/524288-s2/prompt.ids.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 524288,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.950024,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 498086,
+    "repositories": [
+     "oclif/core",
+     "PennyLaneAI/pennylane"
+    ],
+    "reserve": 8192,
+    "seed": 2,
+    "seed_str": "ttiom-qwen4-longgate-needles-2",
+    "trajectory_ids": [
+     "0667956d-5dd5-47ae-9edf-19a2f85899f3",
+     "093469a6-82ee-4544-840a-1c538d952b1c",
+     "eb3ec062-7133-4b32-b1c0-269e33778a70",
+     "45e3285f-eeee-424a-a77d-5b96207aa5fa",
+     "12e8f17a-6b3c-4a0e-b7a8-71bc6913fcd6",
+     "aa35f8a4-b8e0-4459-8189-5087155c2ed8",
+     "78eba304-5636-47dc-b8e1-2ca94aa84309",
+     "c326bcb8-9fb4-42c1-8a3f-eb23e9e52cc0",
+     "fec17e1d-157e-42ca-a3c6-d399f6996623",
+     "c217d889-cf76-4c44-93dc-39ffea6704bb",
+     "5b882595-6585-4ae6-99fa-88b84e89ad22"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "4d0a99c272ceee86c457fdb407630057c90828bb5232aec65f0829aeda8c9b5e"
+  },
+  "needles_524288_s2_meta": {
+   "host": "ttb1",
+   "path": "longgate/needles/524288-s2/sample.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 524288,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.950024,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 498086,
+    "repositories": [
+     "oclif/core",
+     "PennyLaneAI/pennylane"
+    ],
+    "reserve": 8192,
+    "seed": 2,
+    "seed_str": "ttiom-qwen4-longgate-needles-2",
+    "trajectory_ids": [
+     "0667956d-5dd5-47ae-9edf-19a2f85899f3",
+     "093469a6-82ee-4544-840a-1c538d952b1c",
+     "eb3ec062-7133-4b32-b1c0-269e33778a70",
+     "45e3285f-eeee-424a-a77d-5b96207aa5fa",
+     "12e8f17a-6b3c-4a0e-b7a8-71bc6913fcd6",
+     "aa35f8a4-b8e0-4459-8189-5087155c2ed8",
+     "78eba304-5636-47dc-b8e1-2ca94aa84309",
+     "c326bcb8-9fb4-42c1-8a3f-eb23e9e52cc0",
+     "fec17e1d-157e-42ca-a3c6-d399f6996623",
+     "c217d889-cf76-4c44-93dc-39ffea6704bb",
+     "5b882595-6585-4ae6-99fa-88b84e89ad22"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "7dc29e96d3c3d59d1bde6ce38e2e6c1f02915ff22bfc7c7cd658a1d9b7776433"
+  },
+  "needles_524288_s3_ids": {
+   "host": "ttb1",
+   "path": "longgate/needles/524288-s3/prompt.ids.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 524288,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.959303,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 502951,
+    "repositories": [
+     "google/go-containerregistry",
+     "kubernetes-incubator/client-python",
+     "patchlevel/event-sourcing",
+     "go-logr/logr",
+     "biwascheme/biwascheme",
+     "digitalocean/pynetbox",
+     "netlify/zip-it-and-ship-it",
+     "webpack-contrib/css-loader",
+     "fatiando/verde",
+     "topolvm/topolvm",
+     "callowayproject/bump-my-version"
+    ],
+    "reserve": 8192,
+    "seed": 3,
+    "seed_str": "ttiom-qwen4-longgate-needles-3",
+    "trajectory_ids": [
+     "ac22fb8c-dee3-408d-92e2-5777c815d856",
+     "856b840c-4b82-4947-8d42-9d1fb69cfccb",
+     "7dbbaf93-1110-43b5-85b1-6d502883511f",
+     "6457df3a-e004-420e-b787-bdc655d592b7",
+     "832b8024-68b1-4b30-ba19-8834cb41f649",
+     "e9bffc95-7989-4599-8188-0c84d745e748",
+     "30b288c3-d6fb-46e5-9ea1-5d25beadcce0",
+     "dcd193e2-8080-4cb0-b5d9-66e93f5b964d",
+     "b11db8f0-e36e-4b7b-a491-af454aa38e52",
+     "72bec445-05be-4c8d-a909-74d3c530ff62",
+     "5dcec197-fcbe-48ac-a1b0-aa1fc3238288",
+     "711ada0a-25a9-46d3-ac93-efc517792d84",
+     "154ff3c7-3c4b-4a87-9667-3ecd9df82353"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "44686ff2cba2d41e27ec12701f96f09cea573eea0282ef5b143384ee268c8334"
+  },
+  "needles_524288_s3_meta": {
+   "host": "ttb1",
+   "path": "longgate/needles/524288-s3/sample.json",
+   "recipe": {
+    "chains_count": 2,
+    "context_length": 524288,
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "low",
+    "facts_count": 8,
+    "fill_share": 0.959303,
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "prompt_tokens": 502951,
+    "repositories": [
+     "google/go-containerregistry",
+     "kubernetes-incubator/client-python",
+     "patchlevel/event-sourcing",
+     "go-logr/logr",
+     "biwascheme/biwascheme",
+     "digitalocean/pynetbox",
+     "netlify/zip-it-and-ship-it",
+     "webpack-contrib/css-loader",
+     "fatiando/verde",
+     "topolvm/topolvm",
+     "callowayproject/bump-my-version"
+    ],
+    "reserve": 8192,
+    "seed": 3,
+    "seed_str": "ttiom-qwen4-longgate-needles-3",
+    "trajectory_ids": [
+     "ac22fb8c-dee3-408d-92e2-5777c815d856",
+     "856b840c-4b82-4947-8d42-9d1fb69cfccb",
+     "7dbbaf93-1110-43b5-85b1-6d502883511f",
+     "6457df3a-e004-420e-b787-bdc655d592b7",
+     "832b8024-68b1-4b30-ba19-8834cb41f649",
+     "e9bffc95-7989-4599-8188-0c84d745e748",
+     "30b288c3-d6fb-46e5-9ea1-5d25beadcce0",
+     "dcd193e2-8080-4cb0-b5d9-66e93f5b964d",
+     "b11db8f0-e36e-4b7b-a491-af454aa38e52",
+     "72bec445-05be-4c8d-a909-74d3c530ff62",
+     "5dcec197-fcbe-48ac-a1b0-aa1fc3238288",
+     "711ada0a-25a9-46d3-ac93-efc517792d84",
+     "154ff3c7-3c4b-4a87-9667-3ecd9df82353"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "aab35101ee395a311de56a61a80d216086ff0fc5cb5749f713b0b25974fd0f2d"
+  },
   "teacher_long_ids": {
    "host": "ttb1",
    "path": "teacher-qwen4/long/long.ids.json",

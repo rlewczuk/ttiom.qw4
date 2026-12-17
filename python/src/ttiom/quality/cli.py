@@ -423,6 +423,171 @@ def _longgate_long500(args: argparse.Namespace) -> int:
     return 0
 
 
+# longgate-needles
+
+
+def _int_list_arg(minimum: int) -> Callable[[str], tuple[int, ...]]:
+    def parse(text: str) -> tuple[int, ...]:
+        items: list[int] = []
+        for part in text.split(","):
+            s = part.strip()
+            if not s:
+                continue
+            val = int(s)
+            if val < minimum:
+                raise argparse.ArgumentTypeError(f"must be >= {minimum}, not {val}")
+            items.append(val)
+        if not items:
+            raise argparse.ArgumentTypeError("at least one value is required")
+        if len(set(items)) != len(items):
+            raise argparse.ArgumentTypeError(f"duplicate value in {text!r}")
+        return tuple(items)
+
+    return parse
+
+
+def _longgate_needles_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--parquet",
+        metavar="FILE",
+        type=Path,
+        default=None,
+        help="Open-SWE-Traces parquet file (default: pinned parquet from data/teacher/qwen4-retrieval.json)",
+    )
+    parser.add_argument(
+        "--out",
+        metavar="DIR",
+        type=Path,
+        default=None,
+        help="output directory (default: $TTIOM_DATA_DIR/longgate/needles)",
+    )
+    parser.add_argument(
+        "--lengths",
+        metavar="L,...",
+        type=_int_list_arg(2),
+        default=sessions.NEEDLE_LENGTHS,
+        help="comma-separated context lengths (default: 262144,393216,524288)",
+    )
+    parser.add_argument(
+        "--seeds",
+        metavar="S,...",
+        type=_int_list_arg(1),
+        default=sessions.NEEDLE_SEEDS,
+        help="comma-separated integer seeds (default: 1,2,3)",
+    )
+    parser.add_argument(
+        "--reserve",
+        metavar="N",
+        type=_count(1),
+        default=8192,
+        help="generation reserve tokens (default: 8192)",
+    )
+    parser.add_argument(
+        "--manifest",
+        metavar="PATH",
+        type=Path,
+        default=agent_fixtures.DEFAULT_MANIFEST,
+        help="fixture manifest path (default: data/longgate/qwen4.json)",
+    )
+    parser.add_argument("--record", action="store_true", help="create/merge sha256 entries into --manifest")
+
+
+def _longgate_needles(args: argparse.Namespace) -> int:
+    retrieval_manifest = json.loads(sessions.RETRIEVAL_MANIFEST.read_text(encoding="utf-8"))
+    base_recipe = retrieval_manifest["recipe"]
+    if args.parquet is not None:
+        parquet = args.parquet
+    else:
+        entry = sources.FileEntry(
+            base_recipe["dataset"],
+            base_recipe["path"],
+            base_recipe["size"],
+            base_recipe["sha256"],
+            base_recipe["url"],
+        )
+        parquet, _ = sources.fetch_file(entry, paths.data_dir() / "teacher-qwen4" / "sources")
+
+    out_dir = args.out or paths.data_dir() / "longgate" / "needles"
+    effort = "low"
+    filters = base_recipe["filters"]
+    produced: dict[str, dict] = {}
+
+    for context_length in args.lengths:
+        for seed in args.seeds:
+            sample = sessions.longgate_needle_sample(
+                parquet,
+                seed,
+                context_length,
+                effort,
+                filters,
+                reserve=args.reserve,
+            )
+            sample_dir = out_dir / f"{context_length}-s{seed}"
+            sample_dir.mkdir(parents=True, exist_ok=True)
+            ids_path = sample_dir / "prompt.ids.json"
+            meta_path = sample_dir / "sample.json"
+
+            ids_doc = {
+                "version": "v1",
+                "seg_tokens": len(sample.ids),
+                "tokenizer": PINS["tiktoken.model"],
+                "segments": [{"name": "prompt", "ids": sample.ids}],
+            }
+            ids.write_ids(ids_path, ids_doc)
+            meta = sessions.longgate_needle_meta(sample)
+            meta_path.write_text(json.dumps(meta, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+            ids_sha = agent_fixtures.file_sha256(ids_path)
+            meta_sha = agent_fixtures.file_sha256(meta_path)
+            recipe = {
+                "chains_count": len(sample.chains),
+                "context_length": context_length,
+                "dataset": base_recipe["dataset"],
+                "effort": effort,
+                "facts_count": len(sample.facts),
+                "fill_share": meta["fill_share"],
+                "pins": meta["pins"],
+                "prompt_tokens": meta["prompt_tokens"],
+                "repositories": sample.repositories,
+                "reserve": args.reserve,
+                "seed": seed,
+                "seed_str": sample.seed_str,
+                "trajectory_ids": sample.trajectory_ids,
+            }
+            prefix = f"needles_{context_length}_s{seed}"
+            produced[f"{prefix}_ids"] = {
+                "host": "ttb1",
+                "path": f"longgate/needles/{context_length}-s{seed}/prompt.ids.json",
+                "recipe": recipe,
+                "root": "data_dir",
+                "sha256": ids_sha,
+            }
+            produced[f"{prefix}_meta"] = {
+                "host": "ttb1",
+                "path": f"longgate/needles/{context_length}-s{seed}/sample.json",
+                "recipe": recipe,
+                "root": "data_dir",
+                "sha256": meta_sha,
+            }
+            print(
+                f"wrote {sample_dir}: L={context_length} s={seed}, {len(sample.ids)} ids "
+                f"({meta['fill_share']:.2%}), {len(sample.facts)} facts "
+                f"[{sample.facts[0].depth:.2%}..{sample.facts[-1].depth:.2%}], "
+                f"{len(sample.chains)} chains"
+            )
+
+    if args.record:
+        agent_fixtures.record_manifest(args.manifest, produced)
+        print(f"recorded {len(produced)} entries in {args.manifest}")
+        return 0
+
+    err = agent_fixtures.verify_manifest(args.manifest, produced)
+    if err is not None:
+        print(f"ttiom-quality: error: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
 COMMANDS: dict[str, Command] = {
     "ids": Command("tokenize the Teacher's texts into qwen4.ids.json", _ids_arguments, _ids),
     "speed-ids": Command(
@@ -454,6 +619,11 @@ COMMANDS: dict[str, Command] = {
         "build the hash-locked >=512K Long Gate drift/probe transcript (long500.ids.json)",
         _longgate_long500_arguments,
         _longgate_long500,
+    ),
+    "longgate-needles": Command(
+        "build hash-locked Long Gate check (c) multi-needle and two-hop prompts",
+        _longgate_needles_arguments,
+        _longgate_needles,
     ),
     "compare": Command(
         "top-1, KL over the Teacher's top 64 and perplexity of each RUN against TEACHER", _compare_arguments, _compare

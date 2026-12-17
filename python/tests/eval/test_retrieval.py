@@ -69,6 +69,76 @@ def test_evaluate_reply_content_reasoning_absent_and_unparsed():
     assert r3["retrieved"] == 0
     assert all(not f["retrieved"] and not f["in_reasoning"] for f in r3["facts"])
     assert "K7Q-4XM-92PD" in r3["raw_text"]
+    assert "chains" not in r3
+    assert "chains_retrieved" not in r3
+    assert "chains_total" not in r3
+
+
+def test_evaluate_reply_with_n_facts_and_two_hop_chains():
+    enc = by_id("qwen4").encoder()
+    facts = [
+        {"key": f"k{i}", "style": "note", "value": f"VAL-{i:02d}", "token_position": 100 * (i + 1), "depth": 0.1 * i}
+        for i in range(8)
+    ]
+    chains = [
+        {
+            "key": "chain_0",
+            "hop1_key": "chain_0_ref",
+            "hop1_depth": 0.6,
+            "hop2_key": "ref_target_0",
+            "hop2_depth": 0.2,
+            "value": "CHAIN-VAL-0",
+        },
+        {
+            "key": "chain_1",
+            "hop1_key": "chain_1_ref",
+            "hop1_depth": 0.8,
+            "hop2_key": "ref_target_1",
+            "hop2_depth": 0.4,
+            "value": "CHAIN-VAL-1",
+        },
+    ]
+
+    # All 8 facts and both chains in content, chain_0 also in reasoning
+    content_lines = "\n".join(f"k{i}: VAL-{i:02d}" for i in range(8)) + "\nchain_0: CHAIN-VAL-0\nchain_1: CHAIN-VAL-1"
+    tokens_all = [
+        Token(1, "Resolved CHAIN-VAL-0 from ref_target_0.", 10.0),
+        Token(2, "</think>", 1.0, special=True),
+        Token(3, content_lines, 2.0),
+        Token(4, "<|im_end|>", 1.0, special=True),
+    ]
+    r = retrieval.evaluate_reply(tokens_all, facts, enc, chains=chains)
+    assert r["parsed"] is True
+    assert r["retrieved"] == 8 and r["total"] == 8
+    assert r["chains_retrieved"] == 2 and r["chains_total"] == 2
+    assert r["all_retrieved"] is True
+    assert [(c["key"], c["retrieved"], c["in_reasoning"]) for c in r["chains"]] == [
+        ("chain_0", True, True),
+        ("chain_1", True, False),
+    ]
+
+    # All 8 facts in content, but chain_1 only in reasoning -> all_retrieved is False
+    content_missing_chain = "\n".join(f"k{i}: VAL-{i:02d}" for i in range(8)) + "\nchain_0: CHAIN-VAL-0"
+    tokens_miss = [
+        Token(1, "Found CHAIN-VAL-1 in reasoning only.", 10.0),
+        Token(2, "</think>", 1.0, special=True),
+        Token(3, content_missing_chain, 2.0),
+        Token(4, "<|im_end|>", 1.0, special=True),
+    ]
+    r2 = retrieval.evaluate_reply(tokens_miss, facts, enc, chains=chains)
+    assert r2["parsed"] is True
+    assert r2["retrieved"] == 8 and r2["total"] == 8
+    assert r2["chains_retrieved"] == 1 and r2["chains_total"] == 2
+    assert r2["all_retrieved"] is False
+    assert [(c["retrieved"], c["in_reasoning"]) for c in r2["chains"]] == [(True, False), (False, True)]
+
+    # Unparsed reply with chains
+    tokens_unparsed = [Token(1, "CHAIN-VAL-0 VAL-00", 10.0)]
+    r3 = retrieval.evaluate_reply(tokens_unparsed, facts, enc, chains=chains)
+    assert r3["parsed"] is False
+    assert r3["retrieved"] == 0 and r3["chains_retrieved"] == 0 and r3["chains_total"] == 2
+    assert r3["all_retrieved"] is False
+    assert all(not c["retrieved"] and not c["in_reasoning"] for c in r3["chains"])
 
 
 def test_retrieval_on_fake_backend_completes_and_reports_not_retrieved(engine_bin, tmp_path, monkeypatch):

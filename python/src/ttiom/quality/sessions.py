@@ -45,6 +45,26 @@ RETRIEVAL_QUESTION = (
 _TOKEN_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _COLUMNS = ("repo", "license", "resolved", "trajectory_id")
 
+NEEDLE_LENGTHS: tuple[int, ...] = (262144, 393216, 524288)
+NEEDLE_SEEDS: tuple[int, ...] = (1, 2, 3)
+NEEDLE_SEED_PREFIX = "ttiom-qwen4-longgate-needles"
+NEEDLE_STYLES: tuple[str, ...] = ("session_note", "code_constant", "json_value", "log_line")
+NEEDLE_FACTS: tuple[tuple[str, str, str], ...] = (
+    ("build_tag", "build tag", "session_note"),
+    ("release_code", "release code", "code_constant"),
+    ("cluster_zone", "cluster zone", "json_value"),
+    ("shard_token", "shard token", "log_line"),
+    ("deploy_ticket", "deploy ticket", "session_note"),
+    ("vault_alias", "vault alias", "code_constant"),
+    ("route_marker", "route marker", "json_value"),
+    ("audit_stamp", "audit stamp", "log_line"),
+)
+NEEDLE_FACT_DEPTHS: tuple[float, ...] = tuple((k + 0.5) / len(NEEDLE_FACTS) for k in range(len(NEEDLE_FACTS)))
+NEEDLE_CHAINS: tuple[tuple[str, str, float, float], ...] = (
+    ("chain_0", "chain_0_ref", 0.62, 0.22),
+    ("chain_1", "chain_1_ref", 0.78, 0.38),
+)
+
 
 def category(tag: str) -> str:
     if tag.startswith(("sys/", "tools/")):
@@ -532,13 +552,13 @@ def _tool_end_offsets(messages: list[dict], effort: str, enc) -> tuple[list[tupl
     return offsets, "".join(s.text for s in segments)
 
 
-def _locate_facts(
+def _locate_lines(
     messages: list[dict],
     effort: str,
     enc,
-    planted: dict[int, tuple[str, str, str]],
+    planted: dict[int, tuple[str, str]],
 ) -> tuple[Rendered, dict[str, int]]:
-    """Render `messages` with generation prompt and locate the exact start token of each planted fact."""
+    """Render `messages` with generation prompt and locate the exact start token of each planted line."""
     plain, tools = encoder_inputs(messages)
     segments = enc.encode(
         plain,
@@ -558,16 +578,30 @@ def _locate_facts(
         seg_start = len(ids)
         t = enc.tok.tokenize_segment(s.text, allow_special=s.allow_special)
         if s.tag == "tool/content" and tool_k >= 0 and tool_indices[tool_k] in planted:
-            key, label, value = planted[tool_indices[tool_k]]
-            needle = f"# session note: the {label} is {value}"
+            item_id, needle = planted[tool_indices[tool_k]]
             if needle in s.text:
                 j = len(t)
                 while j > 0 and needle not in enc.tok.decode(t[j:]):
                     j -= 1
-                positions[key] = seg_start + j
+                positions[item_id] = seg_start + j
         ids += t
         tags += [s.tag] * len(t)
     return Rendered(ids, "".join(s.text for s in segments), tags), positions
+
+
+def _locate_facts(
+    messages: list[dict],
+    effort: str,
+    enc,
+    planted: dict[int, tuple[str, str, str]],
+) -> tuple[Rendered, dict[str, int]]:
+    """Render `messages` with generation prompt and locate the exact start token of each planted fact."""
+    return _locate_lines(
+        messages,
+        effort,
+        enc,
+        {idx: (key, f"# session note: the {label} is {value}") for idx, (key, label, value) in planted.items()},
+    )
 
 
 def _cut_retrieval(messages: list[dict], question_msg: dict, target: int, effort: str, enc) -> tuple[int, Rendered]:
@@ -587,26 +621,19 @@ def _cut_retrieval(messages: list[dict], question_msg: dict, target: int, effort
     return ends[lo], best
 
 
-def retrieval_sample(
+def _chain_retrieval_messages(
     parquet: Path,
     seed: str,
-    context_length: int,
+    target: int,
+    question_msg: dict,
     effort: str,
     filters: dict,
-    *,
-    encoder=None,
-    reserve: int = 8192,
-) -> RetrievalSample:
-    """Build a planted-fact retrieval prompt filling [ceil(0.95 * L), L - reserve] from Open-SWE-Traces."""
+    enc,
+) -> tuple[list[dict], list[tuple[str, str, int]], str]:
+    """Chain filtered Open-SWE-Traces trajectories deterministically until `target` tokens are reached."""
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
-    target = math.ceil(0.95 * context_length)
-    max_tokens = context_length - reserve
-    if target > max_tokens:
-        raise ValueError(f"context_length {context_length} with reserve {reserve}: target {target} > max {max_tokens}")
-
-    enc = encoder or qwen4_encoder()
     table = pq.read_table(parquet, columns=[*_COLUMNS, "messages", "tools"])
     keys = table.select(list(_COLUMNS)).to_pylist()
     kept: dict[str, list[str]] = {}
@@ -614,11 +641,11 @@ def retrieval_sample(
         if _passes(k, filters):
             kept.setdefault(k["repo"], []).append(k["trajectory_id"])
     repos = sorted(kept)
-    question_msg = {"role": "user", "content": RETRIEVAL_QUESTION}
 
     all_messages: list[dict] = []
     entries: list[tuple[str, str, int]] = []  # (repo, trajectory_id, start_msg_index)
     last_len = 0
+    base_text = ""
     for r in visit_order(seed, "repo", repos):
         repo = repos[r]
         tids = kept[repo]
@@ -640,11 +667,34 @@ def retrieval_sample(
             continue
         rendered_check = render_tagged([*all_messages, question_msg], effort, encoder=enc, add_generation_prompt=True)
         last_len = len(rendered_check.ids)
+        base_text = rendered_check.text
         if last_len >= target:
             break
 
     if last_len < target:
         raise ValueError(f"{parquet}: chained repositories reach only {last_len} tokens, below {target}")
+    return all_messages, entries, base_text
+
+
+def retrieval_sample(
+    parquet: Path,
+    seed: str,
+    context_length: int,
+    effort: str,
+    filters: dict,
+    *,
+    encoder=None,
+    reserve: int = 8192,
+) -> RetrievalSample:
+    """Build a planted-fact retrieval prompt filling [ceil(0.95 * L), L - reserve] from Open-SWE-Traces."""
+    target = math.ceil(0.95 * context_length)
+    max_tokens = context_length - reserve
+    if target > max_tokens:
+        raise ValueError(f"context_length {context_length} with reserve {reserve}: target {target} > max {max_tokens}")
+
+    enc = encoder or qwen4_encoder()
+    question_msg = {"role": "user", "content": RETRIEVAL_QUESTION}
+    all_messages, entries, _ = _chain_retrieval_messages(parquet, seed, target, question_msg, effort, filters, enc)
 
     tool_offsets, base_text = _tool_end_offsets(all_messages, effort, enc)
     planted_messages = [dict(m) for m in all_messages]
@@ -726,6 +776,349 @@ def retrieval_manifest_result(sample: RetrievalSample) -> dict:
                 "depth": round(f.depth, 6),
             }
             for f in sample.facts
+        ],
+        "question": sample.question,
+        "repositories": sample.repositories,
+        "trajectory_ids": sample.trajectory_ids,
+        "messages": len(sample.messages),
+        "sha256": {
+            "ids_u32le": hashlib.sha256(ids_bytes(sample.ids)).hexdigest(),
+        },
+        "pins": {
+            "tiktoken.model": TOKENIZER_PINS["tiktoken.model"],
+            "tokenizer_config.json": TOKENIZER_PINS["tokenizer_config.json"],
+            "encoding_qwen4.py": ENCODER_PIN,
+            "tokenization_qwen4.py": TOKENIZER_PINS["tokenization_qwen4.py"],
+        },
+    }
+
+
+@dataclasses.dataclass(frozen=True)
+class NeedleFact:
+    key: str
+    style: str
+    value: str
+    token_position: int
+    depth: float
+
+
+@dataclasses.dataclass(frozen=True)
+class NeedleChain:
+    key: str
+    hop1_key: str
+    hop1_depth: float
+    hop2_key: str
+    hop2_depth: float
+    value: str
+    hop1_position: int
+    hop2_position: int
+
+
+@dataclasses.dataclass(frozen=True)
+class LongGateNeedleSample:
+    context_length: int
+    seed: int
+    seed_str: str
+    repositories: list[str]
+    trajectory_ids: list[str]
+    messages: list[dict]
+    ids: list[int]
+    text: str
+    facts: tuple[NeedleFact, ...]
+    chains: tuple[NeedleChain, ...]
+    question: str
+
+
+def _needle_value(seed_str: str, key: str, attempt: int) -> str:
+    digest = hashlib.sha256(f"{seed_str}/needle/{key}/{attempt}".encode()).digest()
+    chars = "".join(_TOKEN_ALPHABET[b % len(_TOKEN_ALPHABET)] for b in digest[:12])
+    return f"{chars[:4]}-{chars[4:8]}-{chars[8:12]}"
+
+
+def _chain_hop2_key(seed_str: str, chain_key: str, attempt: int) -> str:
+    digest = hashlib.sha256(f"{seed_str}/hop2key/{chain_key}/{attempt}".encode()).digest()
+    return f"hop_ref_{digest[:4].hex()}"
+
+
+def _format_needle(key: str, label: str, style: str, value: str) -> str:
+    if style == "session_note":
+        return f"# session note: the {label} is {value}"
+    if style == "code_constant":
+        return f'{key.upper()} = "{value}"'
+    if style == "json_value":
+        return json.dumps({key: value})
+    if style == "log_line":
+        return f"INFO config {key}={value}"
+    raise ValueError(f"unknown needle style: {style!r}")
+
+
+def _needle_question() -> str:
+    lines = [
+        "Each key below was explicitly recorded earlier in the tool outputs of this session "
+        '(as a `# session note:`, a `KEY = "..."` constant, a JSON object, or an `INFO config` log line). '
+        "Recall and report the exact value for each key and two-hop chain, one per line as `key: value`. "
+        "Keep your reasoning brief; if a value cannot be recalled immediately, write `key: NOT_FOUND` and move on:"
+    ]
+    for key, label, _style in NEEDLE_FACTS:
+        lines.append(f"- {key} ({label})")
+    for chain_key, hop1_key, _d1, _d2 in NEEDLE_CHAINS:
+        lines.append(f"- {chain_key} (follow {hop1_key} to its referenced key and report that key's value)")
+    return "\n".join(lines)
+
+
+def _pick_tool_message(
+    tool_offsets: list[tuple[int, int]],
+    target_tok: float,
+    used: set[int],
+    *,
+    lo_tok: float | None = None,
+    hi_tok: float | None = None,
+    strict_bounds: bool = False,
+) -> int:
+    """Pick the unused tool message index closest to `target_tok`, preferring [lo_tok, hi_tok]."""
+    candidates = [
+        (idx, end)
+        for idx, end in tool_offsets
+        if idx not in used and (lo_tok is None or end >= lo_tok) and (hi_tok is None or end <= hi_tok)
+    ]
+    if not candidates and not strict_bounds:
+        candidates = [(idx, end) for idx, end in tool_offsets if idx not in used]
+    if not candidates:
+        raise ValueError(f"no unused tool message available near token {target_tok:.0f} (bounds [{lo_tok}, {hi_tok}])")
+    idx, _ = min(candidates, key=lambda pair: (abs(pair[1] - target_tok), pair[0]))
+    used.add(idx)
+    return idx
+
+
+def longgate_needle_sample(
+    parquet: Path,
+    seed: int,
+    context_length: int,
+    effort: str,
+    filters: dict,
+    *,
+    encoder=None,
+    reserve: int = 8192,
+) -> LongGateNeedleSample:
+    """Build a Long Gate check (c) multi-needle + two-hop prompt filling [ceil(0.95 * L), L - reserve]."""
+    seed_str = f"{NEEDLE_SEED_PREFIX}-{seed}"
+    target = math.ceil(0.95 * context_length)
+    max_tokens = context_length - reserve
+    if target > max_tokens:
+        raise ValueError(f"context_length {context_length} with reserve {reserve}: target {target} > max {max_tokens}")
+
+    enc = encoder or qwen4_encoder()
+    question = _needle_question()
+    question_msg = {"role": "user", "content": question}
+    all_messages, entries, base_text = _chain_retrieval_messages(
+        parquet, seed_str, target, question_msg, effort, filters, enc
+    )
+
+    used_strings: set[str] = set()
+
+    def _unique_value(key: str) -> str:
+        attempt = 0
+        while True:
+            val = _needle_value(seed_str, key, attempt)
+            if val not in base_text and val not in question and val not in used_strings:
+                used_strings.add(val)
+                return val
+            attempt += 1
+
+    def _unique_hop2_key(chain_key: str) -> str:
+        attempt = 0
+        while True:
+            h2 = _chain_hop2_key(seed_str, chain_key, attempt)
+            if h2 not in base_text and h2 not in question and h2 not in used_strings:
+                used_strings.add(h2)
+                return h2
+            attempt += 1
+
+    fact_specs: list[tuple[str, str, str, str]] = []  # (key, style, value, line)
+    for key, label, style in NEEDLE_FACTS:
+        value = _unique_value(key)
+        fact_specs.append((key, style, value, _format_needle(key, label, style, value)))
+
+    # (key, hop1_key, hop2_key, value, hop1_line, hop2_line)
+    chain_specs: list[tuple[str, str, str, str, str, str]] = []
+    for chain_key, hop1_key, _d1, _d2 in NEEDLE_CHAINS:
+        hop2_key = _unique_hop2_key(chain_key)
+        value = _unique_value(chain_key)
+        hop1_line = f"# session note: {hop1_key} refers to {hop2_key}"
+        hop2_line = f"# session note: the value of {hop2_key} is {value}"
+        chain_specs.append((chain_key, hop1_key, hop2_key, value, hop1_line, hop2_line))
+
+    all_lines = [line for _, _, _, line in fact_specs] + [
+        line for _, _, _, _, h1_line, h2_line in chain_specs for line in (h1_line, h2_line)
+    ]
+    plant_tokens = sum(len(enc.tok.tokenize_segment(f"\n{line}", allow_special=False)) for line in all_lines)
+
+    # Pre-cut on base messages (accounting for planted lines) so all 12 planted items land inside the prompt.
+    base_target = max(1, target - plant_tokens)
+    n_base, base_rendered = _cut_retrieval(all_messages, question_msg, base_target, effort, enc)
+    tool_offsets, _ = _tool_end_offsets(all_messages[:n_base], effort, enc)
+    total_items = len(NEEDLE_FACTS) + 2 * len(NEEDLE_CHAINS)
+    if len(tool_offsets) < total_items:
+        raise ValueError(f"need at least {total_items} tool messages before cut {n_base}, found {len(tool_offsets)}")
+
+    base_total = len(base_rendered.ids)
+    used_msgs: set[int] = set()
+    fact_msg_indices: dict[int, int] = {}
+
+    # Pick extreme facts first so fact[0] <= 10% and fact[-1] >= 90% are guaranteed.
+    fact_msg_indices[0] = _pick_tool_message(
+        tool_offsets, NEEDLE_FACT_DEPTHS[0] * base_total, used_msgs, hi_tok=0.10 * base_total
+    )
+    last_idx = len(NEEDLE_FACTS) - 1
+    fact_msg_indices[last_idx] = _pick_tool_message(
+        tool_offsets, NEEDLE_FACT_DEPTHS[last_idx] * base_total, used_msgs, lo_tok=0.90 * base_total
+    )
+    for k in range(1, last_idx):
+        fact_msg_indices[k] = _pick_tool_message(tool_offsets, NEEDLE_FACT_DEPTHS[k] * base_total, used_msgs)
+
+    chain_msg_indices: list[tuple[int, int]] = []  # (hop1_msg_idx, hop2_msg_idx)
+    half_tok = 0.50 * base_total
+    for _chain_key, _hop1_key, d1, d2 in NEEDLE_CHAINS:
+        hop2_idx = _pick_tool_message(tool_offsets, d2 * base_total, used_msgs, hi_tok=half_tok - 1, strict_bounds=True)
+        hop1_idx = _pick_tool_message(tool_offsets, d1 * base_total, used_msgs, lo_tok=half_tok + 1, strict_bounds=True)
+        chain_msg_indices.append((hop1_idx, hop2_idx))
+
+    planted_messages = [dict(m) for m in all_messages]
+    planted_lines: dict[int, tuple[str, str]] = {}
+
+    chosen_facts: list[tuple[str, str, str, int]] = []  # (key, style, value, msg_idx)
+    for k, (key, style, value, line) in enumerate(fact_specs):
+        msg_idx = fact_msg_indices[k]
+        planted_messages[msg_idx]["content"] = f"{planted_messages[msg_idx]['content']}\n{line}"
+        planted_lines[msg_idx] = (f"fact:{key}", line)
+        chosen_facts.append((key, style, value, msg_idx))
+
+    chosen_chains: list[tuple[str, str, str, str, int, int]] = []
+    for (chain_key, hop1_key, hop2_key, value, hop1_line, hop2_line), (hop1_idx, hop2_idx) in zip(
+        chain_specs, chain_msg_indices, strict=True
+    ):
+        planted_messages[hop1_idx]["content"] = f"{planted_messages[hop1_idx]['content']}\n{hop1_line}"
+        planted_messages[hop2_idx]["content"] = f"{planted_messages[hop2_idx]['content']}\n{hop2_line}"
+        planted_lines[hop1_idx] = (f"chain_hop1:{chain_key}", hop1_line)
+        planted_lines[hop2_idx] = (f"chain_hop2:{chain_key}", hop2_line)
+        chosen_chains.append((chain_key, hop1_key, hop2_key, value, hop1_idx, hop2_idx))
+
+    final_messages = [*planted_messages[:n_base], question_msg]
+    rendered, positions = _locate_lines(final_messages, effort, enc, planted_lines)
+    if len(rendered.ids) < target:
+        n_base, _ = _cut_retrieval(planted_messages, question_msg, target, effort, enc)
+        final_messages = [*planted_messages[:n_base], question_msg]
+        rendered, positions = _locate_lines(final_messages, effort, enc, planted_lines)
+
+    if len(rendered.ids) < target:
+        raise ValueError(f"rendered prompt has {len(rendered.ids)} tokens, below target {target}")
+    if len(rendered.ids) > max_tokens:
+        cut_entry = next((e for e in reversed(entries) if e[2] < n_base), ("?", "?", 0))
+        raise ValueError(
+            f"message {n_base - 1} (trajectory {cut_entry[1]} in {cut_entry[0]}) pushes prompt to "
+            f"{len(rendered.ids)} tokens, exceeding limit {max_tokens} (L={context_length}, reserve={reserve})"
+        )
+
+    total_tokens = len(rendered.ids)
+    facts: list[NeedleFact] = []
+    for key, style, value, _msg_idx in chosen_facts:
+        item_id = f"fact:{key}"
+        if item_id not in positions:
+            raise ValueError(f"planted fact {key} not located in rendered prompt")
+        if rendered.text.count(value) != 1:
+            raise ValueError(f"fact {key}={value!r} occurs {rendered.text.count(value)} times in prompt, expected 1")
+        pos = positions[item_id]
+        facts.append(NeedleFact(key=key, style=style, value=value, token_position=pos, depth=pos / total_tokens))
+
+    if facts[0].depth > 0.10:
+        raise ValueError(f"first fact {facts[0].key} depth {facts[0].depth:.4f} > 0.10")
+    if facts[-1].depth < 0.90:
+        raise ValueError(f"last fact {facts[-1].key} depth {facts[-1].depth:.4f} < 0.90")
+
+    chains: list[NeedleChain] = []
+    for chain_key, hop1_key, hop2_key, value, _h1_idx, _h2_idx in chosen_chains:
+        h1_id = f"chain_hop1:{chain_key}"
+        h2_id = f"chain_hop2:{chain_key}"
+        if h1_id not in positions or h2_id not in positions:
+            raise ValueError(f"planted chain {chain_key} hops not located in rendered prompt")
+        if rendered.text.count(value) != 1:
+            raise ValueError(
+                f"chain {chain_key} value {value!r} occurs {rendered.text.count(value)} times in prompt, expected 1"
+            )
+        if rendered.text.count(hop2_key) != 2:
+            raise ValueError(
+                f"chain {chain_key} hop2_key {hop2_key!r} occurs {rendered.text.count(hop2_key)} times, expected 2"
+            )
+        h1_pos = positions[h1_id]
+        h2_pos = positions[h2_id]
+        h1_depth = h1_pos / total_tokens
+        h2_depth = h2_pos / total_tokens
+        if not (h2_depth < 0.50 < h1_depth):
+            raise ValueError(f"chain {chain_key} violates hop2 < 0.5 < hop1: hop2={h2_depth:.4f}, hop1={h1_depth:.4f}")
+        chains.append(
+            NeedleChain(
+                key=chain_key,
+                hop1_key=hop1_key,
+                hop1_depth=h1_depth,
+                hop2_key=hop2_key,
+                hop2_depth=h2_depth,
+                value=value,
+                hop1_position=h1_pos,
+                hop2_position=h2_pos,
+            )
+        )
+
+    used_repos: list[str] = []
+    used_tids: list[str] = []
+    for repo, tid, start in entries:
+        if start < n_base:
+            if repo not in used_repos:
+                used_repos.append(repo)
+            used_tids.append(tid)
+
+    return LongGateNeedleSample(
+        context_length=context_length,
+        seed=seed,
+        seed_str=seed_str,
+        repositories=used_repos,
+        trajectory_ids=used_tids,
+        messages=final_messages,
+        ids=rendered.ids,
+        text=rendered.text,
+        facts=tuple(facts),
+        chains=tuple(chains),
+        question=question,
+    )
+
+
+def longgate_needle_meta(sample: LongGateNeedleSample) -> dict:
+    """The sample.json payload for a Long Gate check (c) needle/two-hop prompt."""
+    return {
+        "context_length": sample.context_length,
+        "prompt_tokens": len(sample.ids),
+        "fill_share": round(len(sample.ids) / sample.context_length, 6),
+        "seed": sample.seed,
+        "seed_str": sample.seed_str,
+        "facts": [
+            {
+                "key": f.key,
+                "style": f.style,
+                "value": f.value,
+                "token_position": f.token_position,
+                "depth": round(f.depth, 6),
+            }
+            for f in sample.facts
+        ],
+        "chains": [
+            {
+                "key": c.key,
+                "hop1_key": c.hop1_key,
+                "hop1_depth": round(c.hop1_depth, 6),
+                "hop2_key": c.hop2_key,
+                "hop2_depth": round(c.hop2_depth, 6),
+                "value": c.value,
+            }
+            for c in sample.chains
         ],
         "question": sample.question,
         "repositories": sample.repositories,

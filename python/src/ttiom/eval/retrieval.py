@@ -26,8 +26,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def evaluate_reply(tokens: Sequence[Token], facts: Sequence[dict], encoder: ChatEncoder) -> dict:
-    """Parse `tokens` as a thinking assistant turn and check each planted fact in content and reasoning."""
+def evaluate_reply(
+    tokens: Sequence[Token],
+    facts: Sequence[dict],
+    encoder: ChatEncoder,
+    chains: Sequence[dict] | None = None,
+) -> dict:
+    """Parse `tokens` as a thinking assistant turn and check each planted fact (and optional chains)."""
     parsed = encoder.parse(tokens, thinking=True)
     raw_text = "".join(t.text for t in tokens)
     content = None if parsed is None else parsed["content"]
@@ -35,18 +40,19 @@ def evaluate_reply(tokens: Sequence[Token], facts: Sequence[dict], encoder: Chat
     fact_results = []
     for fact in facts:
         val = fact["value"]
-        fact_results.append(
-            {
-                "key": fact["key"],
-                "value": val,
-                "token_position": fact["token_position"],
-                "depth": fact["depth"],
-                "retrieved": content is not None and val in content,
-                "in_reasoning": reasoning is not None and val in reasoning,
-            }
-        )
+        entry = {
+            "key": fact["key"],
+            "value": val,
+            "token_position": fact["token_position"],
+            "depth": fact["depth"],
+            "retrieved": content is not None and val in content,
+            "in_reasoning": reasoning is not None and val in reasoning,
+        }
+        if "style" in fact:
+            entry["style"] = fact["style"]
+        fact_results.append(entry)
     retrieved = sum(1 for f in fact_results if f["retrieved"])
-    return {
+    result = {
         "parsed": parsed is not None,
         "facts": fact_results,
         "retrieved": retrieved,
@@ -56,6 +62,30 @@ def evaluate_reply(tokens: Sequence[Token], facts: Sequence[dict], encoder: Chat
         "reasoning": reasoning,
         "raw_text": raw_text,
     }
+    if chains is not None:
+        chain_results = []
+        for chain in chains:
+            val = chain["value"]
+            entry = {
+                "key": chain["key"],
+                "value": val,
+                "retrieved": content is not None and val in content,
+                "in_reasoning": reasoning is not None and val in reasoning,
+            }
+            for field in ("hop1_key", "hop1_depth", "hop2_key", "hop2_depth"):
+                if field in chain:
+                    entry[field] = chain[field]
+            chain_results.append(entry)
+        chains_retrieved = sum(1 for c in chain_results if c["retrieved"])
+        result["chains"] = chain_results
+        result["chains_retrieved"] = chains_retrieved
+        result["chains_total"] = len(chain_results)
+        result["all_retrieved"] = (
+            bool(fact_results or chain_results)
+            and retrieved == len(fact_results)
+            and chains_retrieved == len(chain_results)
+        )
+    return result
 
 
 def _load_sample(sample_dir: Path) -> tuple[dict, list[int]]:
