@@ -111,6 +111,7 @@
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
+#include "ttiom/ops/gr_write_norm.hpp"
 #include "ttiom/ops/gdn_step.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
@@ -3625,6 +3626,82 @@ void add_gr_up_mix(Table& t) {
     }
 }
 
+void add_gr_write_norm(Table& t) {
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::gr_write_norm;
+    using ttiom::ops::gr_write_norm_post_l1_memory_config;
+    using ttiom::ops::gr_write_norm_xn_l1_memory_config;
+    using ttiom::ops::GrWriteNormConfig;
+    using ttiom::ops::GrWriteNormMode;
+    using ttiom::ops::GrWriteNormXnLayout;
+    using ttiom::ops::output_l1_memory_config;
+    using ttiom::ops::plan_dense_stream;
+
+    struct Spec {
+        std::string name;
+        GrWriteNormMode mode;
+        double bytes;
+    };
+
+    // DRAM traffic at M_live = 1: residual read (32 KiB) + residual_out write (32 KiB) +
+    // norm_w row-0 read (256 * 576 B = 144 KiB).
+    const std::vector<Spec> specs = {
+        {"gr_write_norm/write_norm", GrWriteNormMode::WriteNorm, (32.0 + 32.0 + 144.0) * 1024.0},
+        {"gr_write_norm/write_norm_ffn_combine", GrWriteNormMode::WriteNormFfnCombine, (32.0 + 32.0 + 144.0) * 1024.0},
+        {"gr_write_norm/norm_only", GrWriteNormMode::NormOnly, (32.0 + 144.0) * 1024.0},
+        {"gr_write_norm/write_only", GrWriteNormMode::WriteOnly, (32.0 + 32.0) * 1024.0},
+    };
+
+    for (const auto& s : specs) {
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = 100,
+            .bytes = s.bytes,
+            .make = [s](ttnn::MeshDevice& dev) -> Case {
+                constexpr std::uint32_t kStreamW = 2048;
+                constexpr std::uint32_t kTotalW = 8192;
+                const auto info = dense_stream_device_info(dev);
+                const auto ds_plan = plan_dense_stream(kStreamW, kStreamW, info);
+                const auto y_mc = output_l1_memory_config(ds_plan);
+                const auto post_mc = gr_write_norm_post_l1_memory_config(info);
+                const auto xn_mc = gr_write_norm_xn_l1_memory_config(info, GrWriteNormXnLayout::Sharded64c);
+
+                const Tensor res = zeros(dev, {R, kTotalW}, DataType::FLOAT32, Layout::TILE);
+                const bool has_write = s.mode != GrWriteNormMode::NormOnly;
+                const bool has_norm = s.mode != GrWriteNormMode::WriteOnly;
+                const bool has_combine = s.mode == GrWriteNormMode::WriteNormFfnCombine;
+
+                const std::optional<Tensor> y =
+                    has_write ? std::make_optional(zeros(dev, {R, kStreamW}, DataType::FLOAT32, Layout::TILE, y_mc))
+                              : std::nullopt;
+                const std::optional<Tensor> shared_y =
+                    has_combine ? std::make_optional(zeros(dev, {R, kStreamW}, DataType::FLOAT32, Layout::TILE, y_mc))
+                                : std::nullopt;
+                const std::optional<Tensor> post =
+                    has_write ? std::make_optional(zeros(dev, {128U, 32U}, DataType::FLOAT32, Layout::TILE, post_mc))
+                              : std::nullopt;
+                const std::optional<Tensor> norm_w =
+                    has_norm ? std::make_optional(zeros(dev, {R, kTotalW}, DataType::BFLOAT16, Layout::TILE))
+                             : std::nullopt;
+                const std::optional<Tensor> res_out =
+                    has_write ? std::make_optional(zeros(dev, {R, kTotalW}, DataType::FLOAT32, Layout::TILE))
+                              : std::nullopt;
+                const std::optional<Tensor> xn_out =
+                    has_norm ? std::make_optional(zeros(dev, {R, kTotalW}, DataType::FLOAT32, Layout::TILE, xn_mc))
+                             : std::nullopt;
+
+                const tt::tt_metal::TensorSpec lr_spec(
+                    ttnn::Shape({1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{1U}, lr_spec, &dev);
+                const GrWriteNormConfig cfg{.mode = s.mode, .eps = 1e-6f, .zero_centred = true};
+                return {.run = [=] { gr_write_norm(res, y, shared_y, post, norm_w, res_out, xn_out, cfg, live_rows); }};
+            },
+        });
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -3632,6 +3709,7 @@ Table benches() {
     add_dense_stream(t);
     add_gr_down(t);
     add_gr_up_mix(t);
+    add_gr_write_norm(t);
     add_wo_a(t);
     add_head(t);
     add_rms(t);

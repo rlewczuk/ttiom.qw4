@@ -381,3 +381,24 @@ ttiom_add_test(NAME op_gr_up_mix_host COMMAND test_ops_gr_up_mix --test-suite=ho
 # Device tests for gr_up_mix (BF16/BFP8/BFP4, L1/DRAM I/O, live_rows_table, trace replay, negative validation).
 ttiom_add_test(NAME op_gr_up_mix_device COMMAND test_ops_gr_up_mix --test-suite=device LABEL device
                TIMEOUT 180)
+
+# gr_write_norm (015-QW4-PERF/GR/OP-GR-WRITE-NORM): Fused 64-core GR residual write, FFN combine, and per-stream RMSNorm.
+add_executable(test_ops_gr_write_norm
+        test_gr_write_norm.cpp
+)
+
+target_include_directories(test_ops_gr_write_norm
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_gr_write_norm
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_gr_write_norm_host COMMAND test_ops_gr_write_norm --test-suite=host LABEL host)
+# Device tests for gr_write_norm across all 5 modes, L1/DRAM layouts, live_rows_table, trace replay, and validation.
+ttiom_add_test(NAME op_gr_write_norm_device COMMAND test_ops_gr_write_norm --test-suite=device LABEL device TIMEOUT 180)
