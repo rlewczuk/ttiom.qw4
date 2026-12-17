@@ -124,11 +124,16 @@ def _eval_numeric(
     r_by_depth_meta = (baseline_meta or {}).get("r_by_depth", {})
 
     for cid in sorted(check_results):
-        # Check (e) is reported, never budgeted in numeric mode.
-        if cid == "e":
-            continue
         res = check_results[cid]
         data = res.numeric_data
+
+        # Check (e) drift metrics are reported, never budgeted in numeric mode;
+        # the exact host top-512 self-check is still enforced.
+        if cid == "e":
+            for depth, ok in sorted(data.get("qsa_self_check", {}).items()):
+                passed = bool(ok)
+                rows.append(_row("numeric.e.qsa_self_check", str(depth), passed, "== true", passed))
+            continue
 
         if cid == "a":
             for scope, val in sorted(data.get("kl_ratio", {}).items()):
