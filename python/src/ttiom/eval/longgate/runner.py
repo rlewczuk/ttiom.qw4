@@ -36,9 +36,15 @@ REORDERED_SMOKE_JOB = JobSpec("smoke-needles-500k", ("c",), 524_288, ("needles-5
 
 FULL_JOBS: tuple[JobSpec, ...] = (
     JobSpec("full-long", ("a", "b", "e"), 524_288, ("teacher-set", "teacher-long", "long500")),
-    JobSpec("full-needles-s1", ("c",), 524_288, ("needles-256k-s1", "needles-384k-s1", "needles-500k-s1")),
-    JobSpec("full-needles-s2", ("c",), 524_288, ("needles-256k-s2", "needles-384k-s2", "needles-500k-s2")),
-    JobSpec("full-needles-s3", ("c",), 524_288, ("needles-256k-s3", "needles-384k-s3", "needles-500k-s3")),
+    JobSpec("full-needles-256k-s1", ("c",), 524_288, ("needles-256k-s1",)),
+    JobSpec("full-needles-384k-s1", ("c",), 524_288, ("needles-384k-s1",)),
+    JobSpec("full-needles-500k-s1", ("c",), 524_288, ("needles-500k-s1",)),
+    JobSpec("full-needles-256k-s2", ("c",), 524_288, ("needles-256k-s2",)),
+    JobSpec("full-needles-384k-s2", ("c",), 524_288, ("needles-384k-s2",)),
+    JobSpec("full-needles-500k-s2", ("c",), 524_288, ("needles-500k-s2",)),
+    JobSpec("full-needles-256k-s3", ("c",), 524_288, ("needles-256k-s3",)),
+    JobSpec("full-needles-384k-s3", ("c",), 524_288, ("needles-384k-s3",)),
+    JobSpec("full-needles-500k-s3", ("c",), 524_288, ("needles-500k-s3",)),
     JobSpec("full-agent-opencode-256k", ("d",), 524_288, ("agent-opencode-256k",)),
     JobSpec("full-agent-omp-256k", ("d",), 524_288, ("agent-omp-256k",)),
     JobSpec("full-agent-opencode-500k", ("d",), 524_288, ("agent-opencode-500k",)),
@@ -479,9 +485,10 @@ def run(args: argparse.Namespace) -> int:
         with session.engine(job.name, keys=engine_keys) as engine_run:
             for cid in job.checks:
                 payloads[cid] = plugins[cid].run_job_part(ctx, job, engine_run)
-        wall_s = round(time.monotonic() - t0, 3)
+        fallback_wall_s = round(time.monotonic() - t0, 3)
 
         rec = session.records[-1]
+        wall_s = rec.wall_s if rec.wall_s is not None else fallback_wall_s
         if not build_info:
             build_info = dict(rec.config.get("build", {}))
         peak_rss = rec.memory["peak_rss"] if rec.memory else None
@@ -489,7 +496,7 @@ def run(args: argparse.Namespace) -> int:
         hot_share = _extract_hot_share(rec.events, ctx.finals, payloads)
         hot_share_warning = hot_share is not None and hot_share < 1.0
 
-        job_tel = {
+        job_tel: dict[str, Any] = {
             "name": job.name,
             "wall_s": wall_s,
             "peak_rss": peak_rss,
@@ -498,6 +505,8 @@ def run(args: argparse.Namespace) -> int:
             "cap_honoured": cap_honoured,
             "status": "done",
         }
+        if rec.lock_wait_s:
+            job_tel["lock_wait_s"] = rec.lock_wait_s
         done_doc = {
             "job": job.name,
             "status": "done",

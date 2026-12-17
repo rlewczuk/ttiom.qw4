@@ -225,6 +225,7 @@ class Engine:
         # stderr events, unparsable lines, and stdout events of no outstanding request or of an abandoned one
         self.events: list[dict] = []
         self.config: dict | None = None
+        self.config_at: float | None = None
         self.ready_event: dict | None = None
         self.cache_loaded_event: dict | None = None
         self.host_cache_loaded_event: dict | None = None  # the Host Cache fill's end
@@ -286,6 +287,7 @@ class Engine:
                 kind = event.get("type")
                 if kind == "config" and self.config is None:
                     self.config = event
+                    self.config_at = time.monotonic()
                 elif kind == "ready":
                     self.ready_event = event
                 elif kind == "cache_loaded":

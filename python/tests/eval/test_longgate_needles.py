@@ -88,10 +88,21 @@ def test_plugin_registration_and_manifest_keys(monkeypatch):
         "reduced-needles-agent",
         "smoke-needles-500k",
     ]
-    assert [j.name for j in runner.build_job_plan("full", "numeric", ("c",))] == [
-        "full-needles-s1",
-        "full-needles-s2",
-        "full-needles-s3",
+    full_c_jobs = runner.build_job_plan("full", "numeric", ("c",))
+    assert [j.name for j in full_c_jobs] == [
+        "full-needles-256k-s1",
+        "full-needles-384k-s1",
+        "full-needles-500k-s1",
+        "full-needles-256k-s2",
+        "full-needles-384k-s2",
+        "full-needles-500k-s2",
+        "full-needles-256k-s3",
+        "full-needles-384k-s3",
+        "full-needles-500k-s3",
+    ]
+    assert all(j.context_length == 524_288 for j in full_c_jobs)
+    assert [j.fixture_ids for j in full_c_jobs] == [
+        (f"needles-{depth}-s{seed}",) for seed in (1, 2, 3) for depth in ("256k", "384k", "500k")
     ]
 
 
@@ -102,10 +113,10 @@ def test_evaluate_exact_pass_fail_cross_level_and_missing_baseline():
     p_base_same = _prompt_record(262144, 1, tokens=[10, 20, 30])
     p_base_diff = _prompt_record(262144, 1, tokens=[10, 20, 31])
 
-    # Cross-level baseline matching: reduced run vs full-needles-s1 baseline
+    # Cross-level baseline matching: reduced run vs full-needles-256k-s1 baseline
     res_ok = check_needles.evaluate(
         {"reduced-needles-agent": {"prompts": [p_run]}},
-        {"full-needles-s1": {"prompts": [p_base_same]}},
+        {"full-needles-256k-s1": {"prompts": [p_base_same]}},
         "reduced",
         "exact",
     )
@@ -116,7 +127,7 @@ def test_evaluate_exact_pass_fail_cross_level_and_missing_baseline():
     # Single token mismatch fails exact
     res_diff = check_needles.evaluate(
         {"reduced-needles-agent": {"prompts": [p_run]}},
-        {"full-needles-s1": {"prompts": [p_base_diff]}},
+        {"full-needles-256k-s1": {"prompts": [p_base_diff]}},
         "reduced",
         "exact",
     )
@@ -134,7 +145,10 @@ def test_evaluate_reordered_pass_and_missed_needle_or_chain():
 
     base_256 = _prompt_record(262144, 1, tokens=[1, 2], fact_retrieved=[True] * 8, chain_retrieved=[True, False])
     base_500 = _prompt_record(524288, 1, tokens=[3, 4], fact_retrieved=[True] * 8, chain_retrieved=[True, True])
-    base_data = {"full-needles-s1": {"prompts": [base_256, base_500]}}
+    base_data = {
+        "full-needles-256k-s1": {"prompts": [base_256]},
+        "full-needles-500k-s1": {"prompts": [base_500]},
+    }
 
     # Pass even with different tokens and superset of retrieved items
     run_ok = {
@@ -180,19 +194,17 @@ def test_evaluate_numeric_all_9_prompts_and_single_miss():
 
     def _full_data(miss: tuple[int, int, str] | None = None) -> dict:
         out: dict = {}
+        depth_map = {262144: "256k", 393216: "384k", 524288: "500k"}
         for seed in (1, 2, 3):
-            prompts = []
-            for L in (262144, 393216, 524288):
+            for L, depth in depth_map.items():
                 f_flags = [True] * 8
                 c_flags = [True] * 2
                 if miss == (L, seed, "fact"):
                     f_flags[3] = False
                 elif miss == (L, seed, "chain"):
                     c_flags[1] = False
-                prompts.append(
-                    _prompt_record(L, seed, tokens=[seed, L], fact_retrieved=f_flags, chain_retrieved=c_flags)
-                )
-            out[f"full-needles-s{seed}"] = {"prompts": prompts}
+                rec = _prompt_record(L, seed, tokens=[seed, L], fact_retrieved=f_flags, chain_retrieved=c_flags)
+                out[f"full-needles-{depth}-s{seed}"] = {"prompts": [rec]}
         return out
 
     base = _full_data()
@@ -338,3 +350,135 @@ def test_longgate_check_c_end_to_end_fake_backend(engine_bin, tmp_path: Path, mo
     assert code2 == 0
     summary2 = json.loads((out2 / "summary.json").read_text())
     assert summary2["verdict"] == "pass"
+
+
+def test_longgate_check_c_full_and_cross_level_reordered_fake_backend(engine_bin, tmp_path: Path, monkeypatch):
+    testing.chat_tokenizer(tmp_path / "ckpt", monkeypatch)
+    data_dir = tmp_path / "data"
+    needles_dir = data_dir / "longgate" / "needles"
+    entries: dict[str, dict] = {}
+    for L in (262144, 393216, 524288):
+        for seed in (1, 2, 3):
+            pdir = needles_dir / f"{L}-s{seed}"
+            pdir.mkdir(parents=True)
+            ids_path = pdir / "prompt.ids.json"
+            meta_path = pdir / "sample.json"
+            ids_file.write_ids(
+                ids_path,
+                {
+                    "version": "v1",
+                    "seg_tokens": 16,
+                    "tokenizer": "fake",
+                    "segments": [{"name": "prompt", "ids": list(range(1, 17))}],
+                },
+            )
+            meta_doc = {
+                "context_length": L,
+                "prompt_tokens": 16,
+                "fill_share": round(16 / L, 6),
+                "seed": seed,
+                "facts": [
+                    {
+                        "key": f"k{i}",
+                        "style": "session_note",
+                        "value": f"V{i}",
+                        "token_position": i + 1,
+                        "depth": 0.1 * i,
+                    }
+                    for i in range(8)
+                ],
+                "chains": [
+                    {
+                        "key": "chain_0",
+                        "hop1_key": "chain_0_ref",
+                        "hop1_depth": 0.62,
+                        "hop2_key": "h0",
+                        "hop2_depth": 0.22,
+                        "value": "CV0",
+                    },
+                    {
+                        "key": "chain_1",
+                        "hop1_key": "chain_1_ref",
+                        "hop1_depth": 0.78,
+                        "hop2_key": "h1",
+                        "hop2_depth": 0.38,
+                        "value": "CV1",
+                    },
+                ],
+            }
+            meta_path.write_text(json.dumps(meta_doc, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+            entries[f"needles_{L}_s{seed}_ids"] = {
+                "root": "data_dir",
+                "path": f"longgate/needles/{L}-s{seed}/prompt.ids.json",
+                "sha256": lg_manifest.sha256_file(ids_path),
+            }
+            entries[f"needles_{L}_s{seed}_meta"] = {
+                "root": "data_dir",
+                "path": f"longgate/needles/{L}-s{seed}/sample.json",
+                "sha256": lg_manifest.sha256_file(meta_path),
+            }
+
+    manifest_path = tmp_path / "qwen4.json"
+    manifest_path.write_text(json.dumps({"version": 1, "entries": entries}, indent=1, sort_keys=True) + "\n")
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(data_dir))
+    monkeypatch.setattr(longgate, "_REGISTRY", {})
+
+    # Record a full-level check (c) baseline with all 9 single-depth needle jobs
+    full_out = tmp_path / "full-base"
+    rc_full = eval_cli.main(
+        [
+            "longgate",
+            "--level",
+            "full",
+            "--checks",
+            "c",
+            "--record-baseline",
+            "--manifest",
+            str(manifest_path),
+            "--fake",
+            "--engine",
+            str(engine_bin),
+            "--out",
+            str(full_out),
+        ]
+    )
+    assert rc_full == 0
+    full_summary = json.loads((full_out / "summary.json").read_text())
+    assert full_summary["verdict"] == "pass"
+    assert [j["name"] for j in full_summary["jobs"]] == [
+        "full-needles-256k-s1",
+        "full-needles-384k-s1",
+        "full-needles-500k-s1",
+        "full-needles-256k-s2",
+        "full-needles-384k-s2",
+        "full-needles-500k-s2",
+        "full-needles-256k-s3",
+        "full-needles-384k-s3",
+        "full-needles-500k-s3",
+    ]
+
+    # Cross-level reduced --class reordered against the split full baseline -> exit 0 (pass)
+    red_out = tmp_path / "red-reordered"
+    rc_red = eval_cli.main(
+        [
+            "longgate",
+            "--level",
+            "reduced",
+            "--class",
+            "reordered",
+            "--checks",
+            "c",
+            "--manifest",
+            str(manifest_path),
+            "--baseline",
+            str(full_out),
+            "--fake",
+            "--engine",
+            str(engine_bin),
+            "--out",
+            str(red_out),
+        ]
+    )
+    assert rc_red == 0
+    red_summary = json.loads((red_out / "summary.json").read_text())
+    assert red_summary["verdict"] == "pass"

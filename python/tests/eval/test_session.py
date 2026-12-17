@@ -11,7 +11,7 @@ from ttiom.client import ProtocolError
 from ttiom.eval import cli, runs
 from ttiom.eval.runs import Session, claim_dir, lock_wait_s
 
-from .conftest import EXIT_1, NO_FILL_HEAD, OLD_HEAD, OLD_V1_HEAD, SILENT, SPEED, write_stub
+from .conftest import EXIT_1, NO_FILL_HEAD, OLD_HEAD, OLD_V1_HEAD, SILENT, SPEED, STUB_HEAD, write_stub
 
 
 def test_budget_adds_the_lock_waits_outside_fake(monkeypatch):
@@ -141,3 +141,34 @@ def test_explicit_out_is_not_claimed(tmp_path, monkeypatch):
     session = Session("speed", cli.parser().parse_args(["speed", "--fake", "--out", str(tmp_path / "o")]))
     assert session.out == tmp_path / "o"
     assert not (tmp_path / "data").exists()
+
+
+def test_session_record_wall_s_excludes_lock_wait(tmp_path):
+    """Engine.config_at starts wall_s after device-run lock wait; lock_wait_s is recorded only on contention."""
+    wait_head = (
+        "import sys, time\n"
+        'print("device-run: waiting for device.lock (up to 600 s)", file=sys.stderr, flush=True)\n'
+        "time.sleep(0.35)\n"
+        'print("device-run: acquired device.lock after 1 s", file=sys.stderr, flush=True)\n' + STUB_HEAD
+    )
+    stub_wait = write_stub(tmp_path / "wait-engine", SILENT, head=wait_head)
+    argv = ["speed", "--fake", "--engine", str(stub_wait), "--out", str(tmp_path / "out-wait"), "--timeout", "5"]
+    session = Session("speed", cli.parser().parse_args(argv))
+    with session.engine("w") as run:
+        assert run.engine.config_at is not None
+    rec = session.records[-1]
+    assert rec.wall_s is not None and 0.0 <= rec.wall_s < 0.25
+    assert rec.lock_wait_s is not None and rec.lock_wait_s >= 0.30
+
+    # Immediate acquisition (0 s, no waiting line) records lock_wait_s == 0.0
+    no_wait_head = (
+        'import sys\nprint("device-run: acquired device.lock after 0 s", file=sys.stderr, flush=True)\n' + STUB_HEAD
+    )
+    stub_nowait = write_stub(tmp_path / "nowait-engine", SILENT, head=no_wait_head)
+    argv2 = ["speed", "--fake", "--engine", str(stub_nowait), "--out", str(tmp_path / "out-nowait"), "--timeout", "5"]
+    session2 = Session("speed", cli.parser().parse_args(argv2))
+    with session2.engine("nw"):
+        pass
+    rec2 = session2.records[-1]
+    assert rec2.wall_s is not None and 0.0 <= rec2.wall_s < 0.5
+    assert rec2.lock_wait_s == 0.0

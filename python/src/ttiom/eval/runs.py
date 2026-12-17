@@ -31,6 +31,18 @@ UNNAMED_MODEL = "qwen4"
 POOL_ID = "ttiom-eval-pool"
 # The start state's hygiene keys of a run without --cold.
 NOT_COLD = {"cold": False, "gate_wait_s": None, "fadvised_files": None, "fadvised_bytes": None}
+_LOCK_ACQUIRED_RE = re.compile(r"^device-run: acquired \S+\.lock after ([1-9][0-9]*) s$")
+
+
+def _had_device_run_lock_wait(events: list[dict]) -> bool:
+    """Whether device-run stderr lines indicate lock contention before engine startup."""
+    for event in events:
+        if event.get("type") != "client_unparsed":
+            continue
+        text = event.get("text", "")
+        if text.startswith("device-run: waiting for ") or _LOCK_ACQUIRED_RE.match(text):
+            return True
+    return False
 
 
 def lock_wait_s() -> int:
@@ -89,6 +101,8 @@ class Record:
     events: list[dict]
     machine: dict | None = None  # {start, end}: hygiene.prepare's or machine_state's, and machine_state after the exit
     memory: dict | None = None  # scope.verdict's, under --cap-gib
+    wall_s: float | None = None  # engine wall time (config_at..close), excluding device-run lock waits
+    lock_wait_s: float | None = None  # device-run lock wait before config_at (0.0 when no contention)
 
 
 class Session:
@@ -186,7 +200,8 @@ class Session:
         self._runs_of[name] += 1
         unit = self._unit(self._runs)
         cap_bytes = self._cap_bytes()
-        deadline = time.monotonic() + self.budget_s()
+        t_spawn = time.monotonic()
+        deadline = t_spawn + self.budget_s()
         started = time.time()  # the journal fallback reads from here on
         engine = Engine(**self._options(keys, unit, cap_bytes), log_dir=self.out / name)
         sampler = None
@@ -214,6 +229,7 @@ class Session:
                 engine.close(timeout=0)
                 raise
             code = engine.close(timeout=run.left())
+            t_end = time.monotonic()
         except BaseException as e:
             error = e
             raise
@@ -230,8 +246,23 @@ class Session:
         if code != 0:
             raise EngineError(code, engine.events[-20:])
         end = hygiene.machine_state()
+        t_start = engine.config_at if engine.config_at is not None else t_spawn
+        wall_s = round(max(0.0, t_end - t_start), 3)
+        if engine.config_at is not None and _had_device_run_lock_wait(engine.events):
+            wait_s = round(max(0.0, engine.config_at - t_spawn), 3)
+        else:
+            wait_s = 0.0
         self.records.append(
-            Record(name, engine.cmd, engine.config, engine.events, {"start": start, "end": end}, memory)
+            Record(
+                name,
+                engine.cmd,
+                engine.config,
+                engine.events,
+                {"start": start, "end": end},
+                memory,
+                wall_s=wall_s,
+                lock_wait_s=wait_s,
+            )
         )
 
     @staticmethod

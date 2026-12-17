@@ -477,23 +477,36 @@ def test_job_plan_tables_and_filtering():
     assert [j.name for j in red_reord] == ["reduced-long", "reduced-needles-agent", "smoke-needles-500k"]
     assert red_reord[2].context_length == 524_288
 
+    expected_full_needles = [
+        "full-needles-256k-s1",
+        "full-needles-384k-s1",
+        "full-needles-500k-s1",
+        "full-needles-256k-s2",
+        "full-needles-384k-s2",
+        "full-needles-500k-s2",
+        "full-needles-256k-s3",
+        "full-needles-384k-s3",
+        "full-needles-500k-s3",
+    ]
     full_num = runner.build_job_plan("full", "numeric", ALL_CHECKS)
     assert [j.name for j in full_num] == [
         "full-long",
-        "full-needles-s1",
-        "full-needles-s2",
-        "full-needles-s3",
+        *expected_full_needles,
         "full-agent-opencode-256k",
         "full-agent-omp-256k",
         "full-agent-opencode-500k",
         "full-agent-omp-500k",
     ]
+    assert len(full_num) == 14
     assert all(j.context_length == 524_288 for j in full_num)
 
     # Check filtering drops jobs with no matching checks
     only_c = runner.build_job_plan("full", "numeric", ("c",))
-    assert [j.name for j in only_c] == ["full-needles-s1", "full-needles-s2", "full-needles-s3"]
+    assert [j.name for j in only_c] == expected_full_needles
     assert all(j.checks == ("c",) for j in only_c)
+    assert [j.fixture_ids for j in only_c] == [
+        (f"needles-{depth}-s{seed}",) for seed in (1, 2, 3) for depth in ("256k", "384k", "500k")
+    ]
 
 
 # --- Step 5: Scheduler, hash lock pre-flight, resume, --jobs N, telemetry, verdicts, --record-baseline
@@ -754,6 +767,7 @@ def test_runner_fail_verdict_and_hot_share_warning(tmp_path: Path, monkeypatch):
     assert any(not r["pass"] for r in summary["budget"])
     job = summary["jobs"][0]
     assert job["wall_s"] is not None and job["wall_s"] >= 0
+    assert "lock_wait_s" not in job
     assert "peak_rss" in job and "cap_honoured" in job
     assert job["hot_share"] == pytest.approx(0.5)
     assert job["hot_share_warning"] is True
@@ -906,7 +920,17 @@ def test_runner_record_baseline_then_reduced_baseline_compare(tmp_path: Path, mo
     assert seen_base_data["b"] is not None and "full-long" in seen_base_data["b"]
     assert "cal-bf16-drift" in seen_base_data["b"]
     assert seen_base_data["c"] is not None
-    assert sorted(seen_base_data["c"].keys()) == ["full-needles-s1", "full-needles-s2", "full-needles-s3"]
+    assert sorted(seen_base_data["c"].keys()) == [
+        "full-needles-256k-s1",
+        "full-needles-256k-s2",
+        "full-needles-256k-s3",
+        "full-needles-384k-s1",
+        "full-needles-384k-s2",
+        "full-needles-384k-s3",
+        "full-needles-500k-s1",
+        "full-needles-500k-s2",
+        "full-needles-500k-s3",
+    ]
     assert len(seen_baseline_meta) == 1 and seen_baseline_meta[0] is not None
     assert seen_baseline_meta[0]["r_by_depth"] == {"256k": 0.01, "500k": 0.02}
     summary = json.loads((cand_dir / "summary.json").read_text())
@@ -999,3 +1023,50 @@ def test_runner_config_file_change_invalidates_resume(tmp_path: Path, monkeypatc
     cfg_file.write_text("sessions = 1\n# edited\n")
     assert cli.main(cmd) == 0
     assert calls_a == ["reduced-long", "reduced-long"]
+
+
+def test_runner_wall_s_excludes_device_run_lock_wait(tmp_path: Path, monkeypatch):
+    import json
+
+    from ttiom.eval import cli, longgate
+
+    from .eval.conftest import STUB_HEAD, write_stub
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(data_dir))
+    mpath, _ = _setup_manifest(tmp_path, data_dir)
+
+    wait_head = (
+        "import sys, time\n"
+        'print("device-run: waiting for device.lock (up to 600 s)", file=sys.stderr, flush=True)\n'
+        "time.sleep(0.35)\n"
+        'print("device-run: acquired device.lock after 1 s", file=sys.stderr, flush=True)\n' + STUB_HEAD
+    )
+    stub = write_stub(tmp_path / "stub-wait", _make_stub_body(hot_picks=4, routed_picks=4), head=wait_head)
+
+    monkeypatch.setattr(longgate, "_REGISTRY", {})
+    monkeypatch.setattr(longgate, "load_builtin_checks", lambda: longgate.registered_checks())
+    longgate.register_check(_StubCheckPlugin("a", keys=["sample.fix"]))
+
+    out_dir = tmp_path / "out"
+    rc = cli.main(
+        [
+            "longgate",
+            "--level",
+            "reduced",
+            "--checks",
+            "a",
+            "--fake",
+            "--engine",
+            str(stub),
+            "--manifest",
+            str(mpath),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads((out_dir / "summary.json").read_text())
+    job = summary["jobs"][0]
+    assert job["wall_s"] < 0.25
+    assert job["lock_wait_s"] >= 0.30
