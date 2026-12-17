@@ -372,6 +372,69 @@
    "root": "data_dir",
    "sha256": "f59b96e7db91d32db0c9154c0be8e66351af3d8d0313a5edd69f04a312b17b55"
   },
+  "long500_ids": {
+   "host": "ttb1",
+   "path": "longgate/long500.ids.json",
+   "recipe": {
+    "base_tokens": 263604,
+    "boundaries": {
+     "128k": 130188,
+     "256k": 261334,
+     "384k": 392879,
+     "500k": 511866
+    },
+    "dataset": "nvidia/Open-SWE-Traces",
+    "effort": "xhigh",
+    "filters": {
+     "licenses": [
+      "MIT",
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause"
+     ],
+     "resolved": 1
+    },
+    "path": "data/opencode/qwen38_flash_next/swe-rebench-v2/train-00000-of-00009.parquet",
+    "pins": {
+     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+     "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+     "tokenizer_config.json": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    },
+    "preserves_long_prefix": true,
+    "repositories": [
+     "getmoto/moto"
+    ],
+    "revision": "4fa4c2ae9afc6b397bc50391d43450c79993c138",
+    "seed": "ttiom-qwen4-long-1",
+    "sha256": "c8415d9b041ae1f712dadea4ad02b2be20eda1aa85a68a0c0ada7fa71cb510b9",
+    "target": 512000,
+    "tokens": 512154,
+    "trajectory_ids": [
+     "f016875d-8a3e-468a-b43c-83b0f72d4293",
+     "0388c6ae-e3fa-42f0-94e4-fd5732734673",
+     "763ff5f2-a8d0-45ea-abfe-8f64a83e4b1f",
+     "2dd5f87b-41de-4a83-84f5-1938aee2879b",
+     "4fe4fb07-d660-460d-96fa-e733dc914540",
+     "bd3ed99e-8dd8-4112-85d9-e2fb943609e2",
+     "d6ce3fc8-40bb-4e0c-ada2-384f09f2ec64",
+     "b7b716a8-c912-4f82-a057-79e630c00dd0",
+     "8f04a6b4-bc06-4630-aad5-9c044107ad4b",
+     "0ba44faa-1c25-44cb-98a0-b088435b2a71",
+     "abfb0009-4ad1-4cf3-a7f2-de7f331a6254",
+     "80fa9940-a3d6-4f3b-8eca-6f93efc5027e",
+     "efea9ec1-607e-455c-9d7f-253e623c587b",
+     "8fb0002a-818f-46ba-97a4-839472fb8a06",
+     "c702404d-220b-49f9-8e07-c7982204fd0d",
+     "ec56f242-3e77-4ec4-969b-0ad7406938c4",
+     "cc0df20d-ab7b-46e9-b72e-8b1bab6a2dcc",
+     "74e8b04a-e4b7-46ff-8c2d-94b14684a8e4",
+     "aad678cf-88c3-4ff3-ac30-ff4e40318573"
+    ]
+   },
+   "root": "data_dir",
+   "sha256": "7f8456e6cf2ca477c80bc5f18803e431890cc4aa0656f4d5362e12d44b04302d"
+  },
   "teacher_long_ids": {
    "host": "ttb1",
    "path": "teacher-qwen4/long/long.ids.json",

@@ -180,6 +180,17 @@ def composition_ok(s: dict[str, float]) -> bool:
     return results >= max(s.values()) and results >= 0.40 and results + s["tool_call"] >= 0.50
 
 
+LONG500_TARGET = 512_000
+LONG500_CONTEXT_LENGTH = 524_288
+LONG500_DECODE_TOKENS = 512
+LONG500_DRIFT_TARGETS: dict[str, int] = {
+    "128k": 131_072,
+    "256k": 262_144,
+    "384k": 393_216,
+    "500k": 512_000,
+}
+
+
 @dataclasses.dataclass(frozen=True)
 class LongSample:
     repository: str
@@ -188,6 +199,19 @@ class LongSample:
     ids: list[int]
     text: str
     tags: list[str]
+
+
+@dataclasses.dataclass(frozen=True)
+class Long500Sample:
+    repositories: list[str]
+    trajectory_ids: list[str]
+    messages: list[dict]
+    ids: list[int]
+    text: str
+    tags: list[str]
+    base_tokens: int
+    preserves_long_prefix: bool
+    boundaries: dict[str, int]
 
 
 def _chain(samples: list[Sample]) -> tuple[list[dict], list[int]]:
@@ -249,6 +273,180 @@ def long_sample(parquet: Path, seed: str, target: int, effort: str, filters: dic
         used = [t for (t, _), start in zip(pairs, starts, strict=True) if start < n]
         return LongSample(repo, used, messages[:n], rendered.ids, rendered.text, rendered.tags)
     raise ValueError(f"{parquet}: no repository reaches {target} tokens with tool results dominating")
+
+
+def _assistant_boundaries(token_ids: list[int], gen_prompt: list[int]) -> list[int]:
+    n = len(gen_prompt)
+    return [
+        i + n
+        for i in range(len(token_ids) - n + 1)
+        if token_ids[i] == gen_prompt[0] and token_ids[i : i + n] == gen_prompt
+    ]
+
+
+def long500_sample(
+    parquet: Path,
+    seed: str,
+    base_target: int,
+    effort: str,
+    filters: dict,
+    *,
+    target: int | None = None,
+    max_tokens: int | None = None,
+    drift_targets: dict[str, int] | None = None,
+    encoder=None,
+) -> Long500Sample:
+    """Build the >=512K Long Gate transcript starting from `long_sample`'s exact messages.
+
+    Appends remaining kept trajectories from the winning repository (skipping already-used trajectory IDs,
+    starting each from its first `user` message), then subsequent repositories in `visit_order(seed, "repo", ...)`,
+    cutting at the first assistant message reaching `target` ids (<= `max_tokens`).
+    """
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    enc = encoder or qwen4_encoder()
+    resolved_target = LONG500_TARGET if target is None else target
+    resolved_max = (LONG500_CONTEXT_LENGTH - LONG500_DECODE_TOKENS) if max_tokens is None else max_tokens
+    targets_map = LONG500_DRIFT_TARGETS if drift_targets is None else drift_targets
+
+    base = long_sample(parquet, seed, base_target, effort, filters, encoder=enc)
+
+    table = pq.read_table(parquet, columns=[*_COLUMNS, "messages", "tools"])
+    keys = table.select(list(_COLUMNS)).to_pylist()
+    kept: dict[str, list[str]] = {}
+    for k in keys:
+        if _passes(k, filters):
+            kept.setdefault(k["repo"], []).append(k["trajectory_id"])
+    repos = sorted(kept)
+
+    all_messages: list[dict] = list(base.messages)
+    used_base_tids = set(base.trajectory_ids)
+    # Track (repo, tid, start_msg_idx) for newly appended trajectories.
+    appended: list[tuple[str, str, int]] = []
+    last_len = len(base.ids)
+
+    def _append_repo(repo: str, skip_tids: set[str]) -> bool:
+        tids = kept[repo]
+        order = [tids[i] for i in visit_order(seed, repo, tids)]
+        rows = {x["trajectory_id"]: x for x in table.filter(pc.field("repo") == repo).to_pylist()}
+        added = False
+        for tid in order:
+            if tid in skip_tids:
+                continue
+            s = trajectory(rows[tid], filters)
+            if s is FILTER:
+                continue
+            m = s.messages
+            first = next((i for i, x in enumerate(m) if x["role"] == "user"), None)
+            if first is None:
+                continue
+            appended.append((repo, tid, len(all_messages)))
+            all_messages.extend(m[first:])
+            added = True
+        return added
+
+    if last_len < resolved_target:
+        if _append_repo(base.repository, used_base_tids):
+            last_len = len(render_tagged(all_messages, effort, encoder=enc).ids)
+        if last_len < resolved_target:
+            for r in visit_order(seed, "repo", repos):
+                repo = repos[r]
+                if repo == base.repository:
+                    continue
+                if not _append_repo(repo, set()):
+                    continue
+                last_len = len(render_tagged(all_messages, effort, encoder=enc).ids)
+                if last_len >= resolved_target:
+                    break
+
+    cut = _cut(all_messages, resolved_target, effort, enc)
+    if cut is None:
+        raise ValueError(f"{parquet}: chained repositories reach only {last_len} tokens, below {resolved_target}")
+    n, rendered = cut
+
+    if len(rendered.ids) > resolved_max:
+        cut_repo, cut_tid = base.repository, base.trajectory_ids[-1]
+        for repo, tid, start in reversed(appended):
+            if start < n:
+                cut_repo, cut_tid = repo, tid
+                break
+        raise ValueError(
+            f"message {n - 1} (trajectory {cut_tid} in {cut_repo}) pushes long500 to "
+            f"{len(rendered.ids)} tokens, exceeding limit {resolved_max}"
+        )
+
+    preserves_long_prefix = rendered.ids[: len(base.ids)] == base.ids
+    gen_prompt = enc.tok.tokenize_segment("<|im_start|>assistant\n<think>", allow_special=True)
+    bounds = _assistant_boundaries(rendered.ids, gen_prompt)
+    snapped: dict[str, int] = {}
+    for label, limit in targets_map.items():
+        below = [b for b in bounds if b <= limit]
+        if not below or below[-1] < 2:
+            raise ValueError(f"no assistant turn boundary at or below {label} ({limit})")
+        snapped[label] = below[-1]
+    if len(set(snapped.values())) != len(snapped):
+        raise ValueError(f"long500 drift boundaries are not {len(snapped)} distinct: {snapped}")
+
+    used_repos: list[str] = [base.repository]
+    used_tids: list[str] = list(base.trajectory_ids)
+    for repo, tid, start in appended:
+        if start < n:
+            if repo not in used_repos:
+                used_repos.append(repo)
+            used_tids.append(tid)
+
+    return Long500Sample(
+        repositories=used_repos,
+        trajectory_ids=used_tids,
+        messages=all_messages[:n],
+        ids=rendered.ids,
+        text=rendered.text,
+        tags=rendered.tags,
+        base_tokens=len(base.ids),
+        preserves_long_prefix=preserves_long_prefix,
+        boundaries=snapped,
+    )
+
+
+def long500_manifest_entry(
+    sample: Long500Sample,
+    ids_sha256: str,
+    *,
+    base_recipe: dict,
+    rel_path: str = "longgate/long500.ids.json",
+) -> dict[str, dict]:
+    """Build the `long500_ids` manifest entry for `data/longgate/qwen4.json`."""
+    return {
+        "long500_ids": {
+            "host": "ttb1",
+            "path": rel_path,
+            "recipe": {
+                "base_tokens": sample.base_tokens,
+                "boundaries": dict(sample.boundaries),
+                "dataset": base_recipe["dataset"],
+                "effort": base_recipe["effort"],
+                "filters": base_recipe["filters"],
+                "path": base_recipe["path"],
+                "pins": {
+                    "encoding_qwen4.py": ENCODER_PIN,
+                    "tiktoken.model": TOKENIZER_PINS["tiktoken.model"],
+                    "tokenization_qwen4.py": TOKENIZER_PINS["tokenization_qwen4.py"],
+                    "tokenizer_config.json": TOKENIZER_PINS["tokenizer_config.json"],
+                },
+                "preserves_long_prefix": sample.preserves_long_prefix,
+                "repositories": sample.repositories,
+                "revision": base_recipe["revision"],
+                "seed": base_recipe["seed"],
+                "sha256": base_recipe["sha256"],
+                "target": LONG500_TARGET,
+                "tokens": len(sample.ids),
+                "trajectory_ids": sample.trajectory_ids,
+            },
+            "root": "data_dir",
+            "sha256": ids_sha256,
+        }
+    }
 
 
 def _share_table(tags: list[str]) -> dict:

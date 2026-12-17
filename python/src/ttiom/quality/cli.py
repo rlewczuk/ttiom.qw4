@@ -360,6 +360,69 @@ def _longgate_agent(args: argparse.Namespace) -> int:
     return 0
 
 
+# longgate-long500
+
+
+def _longgate_long500_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--out",
+        metavar="FILE",
+        type=Path,
+        default=None,
+        help="output ids file (default: $TTIOM_DATA_DIR/longgate/long500.ids.json)",
+    )
+    parser.add_argument(
+        "--manifest",
+        metavar="PATH",
+        type=Path,
+        default=agent_fixtures.DEFAULT_MANIFEST,
+        help="fixture manifest path (default data/longgate/qwen4.json)",
+    )
+    parser.add_argument("--record", action="store_true", help="create/merge long500_ids entry into --manifest")
+
+
+def _longgate_long500(args: argparse.Namespace) -> int:
+    long_manifest = json.loads(sessions.MANIFEST.read_text(encoding="utf-8"))
+    recipe = long_manifest["recipe"]
+    entry = sources.FileEntry(recipe["dataset"], recipe["path"], recipe["size"], recipe["sha256"], recipe["url"])
+    parquet, _ = sources.fetch_file(entry, paths.data_dir() / "teacher-qwen4" / "sources")
+
+    sample = sessions.long500_sample(
+        parquet,
+        recipe["seed"],
+        recipe["target"],
+        recipe["effort"],
+        recipe["filters"],
+    )
+    out = args.out or paths.data_dir() / "longgate" / "long500.ids.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "version": "v1",
+        "seg_tokens": len(sample.ids),
+        "tokenizer": PINS["tiktoken.model"],
+        "segments": [{"name": "long500", "ids": sample.ids}],
+    }
+    ids.write_ids(out, data)
+    ids_sha = agent_fixtures.file_sha256(out)
+    produced = sessions.long500_manifest_entry(sample, ids_sha, base_recipe=recipe)
+    print(
+        f"wrote {out}: {len(sample.ids)} ids, {len(sample.repositories)} repos, "
+        f"{len(sample.trajectory_ids)} trajectories, preserves_long_prefix={sample.preserves_long_prefix}, "
+        f"boundaries={sample.boundaries}"
+    )
+
+    if args.record:
+        agent_fixtures.record_manifest(args.manifest, produced)
+        print(f"recorded long500_ids in {args.manifest}")
+        return 0
+
+    err = agent_fixtures.verify_manifest(args.manifest, produced)
+    if err is not None:
+        print(f"ttiom-quality: error: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
 COMMANDS: dict[str, Command] = {
     "ids": Command("tokenize the Teacher's texts into qwen4.ids.json", _ids_arguments, _ids),
     "speed-ids": Command(
@@ -386,6 +449,11 @@ COMMANDS: dict[str, Command] = {
         "build hash-locked 256K/500K agentic replay fixtures from a cache-e2e server log",
         _longgate_agent_arguments,
         _longgate_agent,
+    ),
+    "longgate-long500": Command(
+        "build the hash-locked >=512K Long Gate drift/probe transcript (long500.ids.json)",
+        _longgate_long500_arguments,
+        _longgate_long500,
     ),
     "compare": Command(
         "top-1, KL over the Teacher's top 64 and perplexity of each RUN against TEACHER", _compare_arguments, _compare

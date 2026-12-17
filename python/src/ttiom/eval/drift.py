@@ -4,11 +4,13 @@ decodes and their score rows at K depths, compared bitwise and by KL with anothe
 § Long-horizon checks)."""
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -42,6 +44,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--baseline", metavar="DIR", type=Path, help="another drift report to compare with (same transcript and depths)"
     )
+    parser.add_argument(
+        "--depth-only",
+        action="store_true",
+        help="skip intermediate turn replay and execute only the requested drift depths",
+    )
 
 
 # --- the transcript and its depths (pure)
@@ -54,19 +61,28 @@ def boundaries(ids: Sequence[int], generation_prompt: Sequence[int]) -> list[int
     return [i + n for i in range(len(ids) - n + 1) if ids[i] == g[0] and list(ids[i : i + n]) == g]
 
 
-def depths(bounds: Sequence[int], start: int, end: int, k: int) -> tuple[list[int], list[int]]:
-    """(targets, depths): targets t_j = start + j (end - start) / (k - 1), j = 0 … k - 1 (start alone for k = 1), and
-    each depth the last boundary <= its target. RunError when one has no boundary or two coincide."""
-    targets = [start] if k == 1 else [start + j * (end - start) // (k - 1) for j in range(k)]
-    picks = []
+def snap_depths(bounds: Sequence[int], targets: Sequence[int]) -> list[int]:
+    """Snap each target in `targets` to the last boundary <= target (>= 2).
+    Raises RunError when any target has no boundary or two targets coincide."""
+    picks: list[int] = []
     for t in targets:
         below = [b for b in bounds if b <= t]
         if not below or below[-1] < 2:
             raise RunError(f"no turn boundary at or below the target depth {t}")
         picks.append(below[-1])
     if len(set(picks)) != len(picks):
-        raise RunError(f"the {k} target depths {targets} give the turn boundaries {picks}: not {k} distinct")
-    return targets, picks
+        raise RunError(
+            f"the {len(targets)} target depths {list(targets)} give the turn boundaries {picks}: "
+            f"not {len(targets)} distinct"
+        )
+    return picks
+
+
+def depths(bounds: Sequence[int], start: int, end: int, k: int) -> tuple[list[int], list[int]]:
+    """(targets, depths): targets t_j = start + j (end - start) / (k - 1), j = 0 … k - 1 (start alone for k = 1), and
+    each depth the last boundary <= its target. RunError when one has no boundary or two coincide."""
+    targets = [start] if k == 1 else [start + j * (end - start) // (k - 1) for j in range(k)]
+    return targets, snap_depths(bounds, targets)
 
 
 def forced_metrics(base: dict[int, Row], rows: dict[int, Row]) -> dict:
@@ -135,15 +151,147 @@ def _check_same(base: dict, plan: dict, path: Path) -> None:
             raise RunError(f"--baseline {path}: another {key} ({base['drift'][key]!r:.80}, here {plan[key]!r:.80})")
 
 
+@dataclasses.dataclass
+class ReplayResult:
+    requests: list[dict[str, Any]]
+    depth_results: list[dict[str, Any]]
+    events_out: list[dict[str, Any]]
+    own_rows: dict[str, list[Row]]
+    forced_rows: dict[str, list[Row]]
+    walls: dict[str, float]
+
+
+def replay_depths(
+    engine: Any,
+    send: Sequence[int],
+    picks: Sequence[int],
+    targets: Sequence[int],
+    *,
+    tokens: int,
+    deadline_left: Callable[[], float | None],
+    base_depths: Sequence[dict[str, Any]] | None = None,
+    base_events: dict[str, list[dict[str, Any]]] | None = None,
+    depth_only: bool = False,
+    bounds: Sequence[int] | None = None,
+    finals: list[dict[str, Any]] | None = None,
+) -> ReplayResult:
+    """Replay drift depths in ascending order, either skipping intermediate turns (`depth_only=True`) or
+    replaying every turn in `bounds` (`depth_only=False`)."""
+    send_list = list(send)
+    picks_list = list(picks)
+    targets_list = list(targets)
+    if len(picks_list) != len(targets_list):
+        raise ValueError(f"picks ({len(picks_list)}) and targets ({len(targets_list)}) must have the same length")
+    if not depth_only and bounds is None:
+        raise ValueError("bounds is required when depth_only=False")
+
+    requests: list[dict[str, Any]] = []
+    depth_results: list[dict[str, Any]] = []
+    events_out: list[dict[str, Any]] = []
+    own_rows: dict[str, list[Row]] = {}
+    forced_rows: dict[str, list[Row]] = {}
+    walls = {"replay_s": 0.0, "decode_s": 0.0, "score_s": 0.0}
+
+    def request(kind: str, rid: str, prompt_len: int, call):
+        t0 = time.monotonic()
+        result = call()
+        wall = time.monotonic() - t0
+        final = result.final
+        if finals is not None:
+            finals.append(final)
+        requests.append(
+            {
+                "id": rid,
+                "type": kind,
+                "prompt": prompt_len,
+                "cached_tokens": final.get("cached_tokens", 0),
+                "prefill_ms": final["timings"]["prefill_ms"],
+                "wall_s": wall,
+            }
+        )
+        return result, wall
+
+    def generate(rid: str, n: int, max_tokens: int = 1, **extra):
+        return request(
+            "generate",
+            rid,
+            n,
+            lambda: engine.complete(
+                tokens=send_list[:n],
+                max_tokens=max_tokens,
+                temperature=0,
+                cache={"history_end": n},
+                id=rid,
+                timeout=deadline_left(),
+                **extra,
+            ),
+        )
+
+    def score(rid: str, b: int, tail: list[int]):
+        prompt = send_list[:b] + tail
+        s, wall = request("score", rid, len(prompt), lambda: engine.score(prompt, rid, deadline_left(), start=b - 1))
+        if s.final.get("cached_tokens") != b - 1:
+            raise RunError(f"{rid}: restored {s.final.get('cached_tokens')} tokens, not {b - 1}")
+        if [e["pos"] for e in s.events] != list(range(b - 1, b - 1 + len(tail))):
+            raise RunError(f"{rid}: score positions are not {b - 1}-{b + len(tail) - 2}")
+        walls["score_s"] += wall
+        return s.events
+
+    def run_depth(k: int, b: int, turn: int) -> None:
+        walls["replay_s"] += generate(f"d{k}-pre", b - 1)[1]
+        done, wall = generate(f"d{k}-gen", b, tokens, ignore_eos=True)
+        walls["decode_s"] += wall
+        d = done.tokens
+        if len(d) != tokens:
+            raise RunError(f"d{k}-gen: {len(d)} tokens, not {tokens} ({done.final.get('finish_reason')})")
+        own = score(f"d{k}-score", b, d)
+        events_out.extend(own)
+        own_rows[f"d{k}"] = [row(e) for e in own]
+        timings = done.final["timings"]
+        result: dict[str, Any] = {
+            "depth": b,
+            "target": targets_list[k - 1],
+            "turn": turn,
+            "tokens": d,
+            "finish_reason": done.final.get("finish_reason"),
+            "decode_tok_s": timings.get("decode_tok_s"),
+            "rows": [b - 1, b - 2 + tokens],
+            "spec": spec.pool([done.final]),
+        }
+        if base_depths is not None:
+            d_base = list(base_depths[k - 1]["tokens"])
+            b_ev = (base_events or {}).get(f"d{k}-score", [])
+            base = [_bare(e) for e in b_ev]
+            result["first_difference"] = first_difference(d, d_base)
+            result["tokens_equal"] = d == d_base
+            result["rows_equal"] = [_bare(e) for e in own] == base
+            rows = _rows(own)
+            if d != d_base:
+                forced = score(f"d{k}-forced", b, d_base)  # engine ids, as decoded
+                forced_rows[f"d{k}"] = [row(e) for e in forced]
+                rows = _rows(forced)
+            result["forced"] = forced_metrics(_rows(b_ev), rows)
+        depth_results.append(result)
+
+    if depth_only:
+        bounds_idx = {b: idx for idx, b in enumerate(bounds)} if bounds is not None else {}
+        for k, b in enumerate(picks_list, start=1):
+            run_depth(k, b, bounds_idx.get(b, k - 1))
+    else:
+        assert bounds is not None
+        for turn, b in enumerate(bounds):
+            if b not in picks_list:
+                walls["replay_s"] += generate(f"r{turn}", b)[1]
+                continue
+            run_depth(picks_list.index(b) + 1, b, turn)
+
+    return ReplayResult(requests, depth_results, events_out, own_rows, forced_rows, walls)
+
+
 def run(args: argparse.Namespace) -> int:
     session = Session("drift", args)
     base_summary, base_events = (None, None) if args.baseline is None else _read_baseline(args.baseline)
-    requests: list[dict] = []
-    depth_results: list[dict] = []
-    events_out: list[dict] = []  # every depth's score events in replay order (events.jsonl)
-    own_rows: dict[str, list[Row]] = {}  # each depth's own rows (rows.tsv): two depths may lie closer than T
-    forced_rows: dict[str, list[Row]] = {}
-    walls = {"replay_s": 0.0, "decode_s": 0.0, "score_s": 0.0}
+    depth_only = bool(getattr(args, "depth_only", False))
 
     with session.engine(NAME) as r:
         engine = r.engine
@@ -168,94 +316,33 @@ def run(args: argparse.Namespace) -> int:
             "boundaries": bounds,
             "depths": picks,
             "targets": targets,
+            "depth_only": depth_only,
         }
+        base_depths = None
         if base_summary is not None:
             _check_same(base_summary, plan, args.baseline)
             base_depths = base_summary["configs"][0]["results"]["depths"]
         send = fake_ids(ids) if args.fake else ids
-
-        def request(kind: str, rid: str, prompt_len: int, call):
-            t0 = time.monotonic()
-            result = call()
-            wall = time.monotonic() - t0
-            final = result.final
-            requests.append(
-                {
-                    "id": rid,
-                    "type": kind,
-                    "prompt": prompt_len,
-                    "cached_tokens": final.get("cached_tokens", 0),
-                    "prefill_ms": final["timings"]["prefill_ms"],
-                    "wall_s": wall,
-                }
-            )
-            return result, wall
-
-        def generate(rid: str, n: int, max_tokens: int = 1, **extra):
-            return request(
-                "generate",
-                rid,
-                n,
-                lambda: engine.complete(
-                    tokens=send[:n],
-                    max_tokens=max_tokens,
-                    temperature=0,
-                    cache={"history_end": n},
-                    id=rid,
-                    timeout=r.left(),
-                    **extra,
-                ),
-            )
-
-        def score(rid: str, b: int, tail: list[int]):
-            tokens = send[:b] + tail
-            s, wall = request("score", rid, len(tokens), lambda: engine.score(tokens, rid, r.left(), start=b - 1))
-            if s.final.get("cached_tokens") != b - 1:
-                raise RunError(f"{rid}: restored {s.final.get('cached_tokens')} tokens, not {b - 1}")
-            if [e["pos"] for e in s.events] != list(range(b - 1, b - 1 + len(tail))):
-                raise RunError(f"{rid}: score positions are not {b - 1}-{b + len(tail) - 2}")
-            walls["score_s"] += wall
-            return s.events
-
-        for turn, b in enumerate(bounds):
-            if b not in picks:
-                walls["replay_s"] += generate(f"r{turn}", b)[1]
-                continue
-            k = picks.index(b) + 1
-            walls["replay_s"] += generate(f"d{k}-pre", b - 1)[1]
-            done, wall = generate(f"d{k}-gen", b, t, ignore_eos=True)
-            walls["decode_s"] += wall
-            d = done.tokens
-            if len(d) != t:
-                raise RunError(f"d{k}-gen: {len(d)} tokens, not {t} ({done.final.get('finish_reason')})")
-            own = score(f"d{k}-score", b, d)
-            events_out.extend(own)
-            own_rows[f"d{k}"] = [row(e) for e in own]
-            timings = done.final["timings"]
-            result = {
-                "depth": b,
-                "target": targets[k - 1],
-                "turn": turn,
-                "tokens": d,
-                "finish_reason": done.final.get("finish_reason"),
-                "decode_tok_s": timings.get("decode_tok_s"),
-                "rows": [b - 1, b - 2 + t],
-                "spec": spec.pool([done.final]),
-            }
-            if base_summary is not None:
-                d_base = base_depths[k - 1]["tokens"]
-                base = [_bare(e) for e in base_events.get(f"d{k}-score", [])]
-                result["first_difference"] = first_difference(d, d_base)
-                result["tokens_equal"] = d == d_base
-                result["rows_equal"] = [_bare(e) for e in own] == base
-                rows = _rows(own)
-                if d != d_base:
-                    forced = score(f"d{k}-forced", b, list(d_base))  # engine ids, as decoded
-                    forced_rows[f"d{k}"] = [row(e) for e in forced]
-                    rows = _rows(forced)
-                result["forced"] = forced_metrics(_rows(base_events.get(f"d{k}-score", [])), rows)
-            depth_results.append(result)
+        replay = replay_depths(
+            engine,
+            send,
+            picks,
+            targets,
+            tokens=t,
+            deadline_left=r.left,
+            base_depths=base_depths,
+            base_events=base_events,
+            depth_only=depth_only,
+            bounds=bounds,
+        )
         config = engine.config["config"]
+
+    requests = replay.requests
+    depth_results = replay.depth_results
+    events_out = replay.events_out
+    own_rows = replay.own_rows
+    forced_rows = replay.forced_rows
+    walls = replay.walls
 
     out = session.out / NAME
     out.mkdir(parents=True, exist_ok=True)

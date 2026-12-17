@@ -187,3 +187,67 @@ def test_drift_spec_3_records_spec_per_depth(first, tmp_path):
     for d in depths_:
         assert list(d["spec"]) == list(spec.FIELDS)
         assert d["spec"]["k"] == 3 and d["spec"]["drafted"] > 0 and d["spec"]["verify_windows"] > 0
+
+
+def test_snap_depths_arbitrary_targets_and_errors():
+    from ttiom.eval.drift import snap_depths
+
+    bounds = [41 * (n + 1) for n in range(14)]
+    assert snap_depths(bounds, [100, 342, 584]) == [82, 328, 574]
+    with pytest.raises(RunError, match="no turn boundary"):
+        snap_depths([50, 100], [20, 90])
+    with pytest.raises(RunError, match="not 2 distinct"):
+        snap_depths([40, 100], [50, 60])
+
+
+def test_depth_only_skips_intermediate_turns_and_supports_forced_compare(first, tmp_path):
+    _, ids, _ = first
+    out = tmp_path / "depth_only"
+    assert _drift(tmp_path, ids, out, "--depth-only") == 0
+    s = json.loads((out / "summary.json").read_text())
+    assert s["drift"]["depth_only"] is True
+    assert s["drift"]["depths"] == [82, 328, 574]
+    reqs = s["configs"][0]["results"]["requests"]
+    req_ids = [q["id"] for q in reqs]
+    assert req_ids == [
+        "d1-pre",
+        "d1-gen",
+        "d1-score",
+        "d2-pre",
+        "d2-gen",
+        "d2-score",
+        "d3-pre",
+        "d3-gen",
+        "d3-score",
+    ]
+    assert not any(rid.startswith("r") for rid in req_ids)
+    cached = {q["id"]: q["cached_tokens"] for q in reqs}
+    assert cached["d1-score"] == 81 and cached["d2-score"] == 327 and cached["d3-score"] == 573
+
+    # Self-compare in depth-only mode is bitwise equal
+    out_self = tmp_path / "depth_only_self"
+    assert _drift(tmp_path, ids, out_self, "--depth-only", "--baseline", str(out)) == 0
+    c = json.loads((out_self / "summary.json").read_text())["compare"]
+    assert c["bitwise_equal"] and c["mean_kl"] == 0 and c["agreement"] == 1
+
+    # Planted token triggers d2-forced in depth-only mode
+    planted_base = tmp_path / "depth_only_planted"
+    shutil.copytree(out, planted_base)
+    ps = json.loads((planted_base / "summary.json").read_text())
+    d2 = ps["configs"][0]["results"]["depths"][1]
+    planted_tok = 3 + (d2["tokens"][4] + 1) % 250
+    d2["tokens"][4] = planted_tok
+    (planted_base / "summary.json").write_text(json.dumps(ps))
+    ev_lines = [json.loads(x) for x in (planted_base / "default" / "events.jsonl").read_text().splitlines()]
+    for ev in ev_lines:
+        if ev["id"] == "d2-score" and ev["pos"] == 327 + 4:
+            ev["target"] = planted_tok
+    (planted_base / "default" / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in ev_lines))
+
+    out_cmp = tmp_path / "depth_only_cmp"
+    assert _drift(tmp_path, ids, out_cmp, "--depth-only", "--baseline", str(planted_base)) == 0
+    cs = json.loads((out_cmp / "summary.json").read_text())
+    assert cs["configs"][0]["results"]["depths"][1]["first_difference"] == 4
+    assert "d2-forced" in [q["id"] for q in cs["configs"][0]["results"]["requests"]]
+    assert not any(q["id"].startswith("r") for q in cs["configs"][0]["results"]["requests"])
+    assert list(read_rows(out_cmp / "default" / "forced.tsv")) == ["d2"]
