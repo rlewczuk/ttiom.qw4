@@ -316,3 +316,25 @@ ttiom_add_test(NAME op_qsa_index_list_device COMMAND test_ops_qsa_index_list --t
 #   scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^op_qsa_index_list_long$'
 ttiom_add_test(NAME op_qsa_index_list_long COMMAND test_ops_qsa_index_list --test-suite=long
                LABEL long TIMEOUT 180 LOCKS device)
+
+# dense_stream (015-QW4-PERF/OP-DENSE-STREAM): Blackhole bank-order dense weight streaming op.
+add_executable(test_ops_dense_stream
+        test_dense_stream.cpp
+)
+
+target_include_directories(test_ops_dense_stream
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_dense_stream
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_dense_stream_host COMMAND test_ops_dense_stream --test-suite=host LABEL host)
+# Fixture-sized device tests for BankLocalNMajor and RotatingBank.
+ttiom_add_test(NAME op_dense_stream_device COMMAND test_ops_dense_stream --test-suite=device LABEL device
+               TIMEOUT 180)

@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from Exit's direct_nmajor_dm.cpp (Apache-2.0): NCRISC (NOC_0) bank-local N-major DRAM weight reader.
+
+#include <cstdint>
+
+#include "api/dataflow/dataflow_api.h"
+#include "api/debug/kernel_profiler.hpp"
+
+void kernel_main() {
+    constexpr uint32_t CB_W = get_compile_time_arg_val(0);
+    constexpr uint32_t KT = get_compile_time_arg_val(1);
+    constexpr uint32_t BLK_K = get_compile_time_arg_val(2);
+    constexpr uint32_t W_TILE_BYTES = get_compile_time_arg_val(3);
+    constexpr uint32_t RING_DEPTH = get_compile_time_arg_val(4);
+    constexpr uint32_t USE_TRID_RING = get_compile_time_arg_val(5);
+
+    constexpr uint32_t CHUNK_BYTES = BLK_K * W_TILE_BYTES;
+    constexpr uint32_t CHUNKS_PER_N = KT / BLK_K;
+
+    const uint32_t w_addr = get_arg_val<uint32_t>(0);
+    const uint32_t bank_id = get_arg_val<uint32_t>(1);
+    const uint32_t n_start = get_arg_val<uint32_t>(2);
+    const uint32_t n_end = get_arg_val<uint32_t>(3);
+
+    if (n_start >= n_end) {
+        return;
+    }
+
+    DeviceZoneScopedN("ds_nmajor_rd");
+    uint32_t tile_off = n_start * KT;
+
+    if constexpr (USE_TRID_RING == 0 || CHUNKS_PER_N < RING_DEPTH) {
+        for (uint32_t n = n_start; n < n_end; ++n) {
+            for (uint32_t c = 0; c < CHUNKS_PER_N; ++c) {
+                cb_reserve_back(CB_W, BLK_K);
+                const uint64_t dram_noc = get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES);
+                noc_async_read(dram_noc, get_write_ptr(CB_W), CHUNK_BYTES);
+                noc_async_read_barrier();
+                cb_push_back(CB_W, BLK_K);
+                tile_off += BLK_K;
+            }
+        }
+    } else {
+        // Pipelined TRID ring (guarded against short jobs by CHUNKS_PER_N >= RING_DEPTH).
+        // Each slot s in [0, RING_DEPTH) is addressed explicitly at cb_base + s * CHUNK_BYTES;
+        // cb_reserve_back(CB_W, INFLIGHT * BLK_K) guarantees slot (issued % RING_DEPTH) is free
+        // because fifo_wr_ptr tracks `completed` and INFLIGHT = RING_DEPTH - 1.
+        constexpr uint32_t INFLIGHT = RING_DEPTH - 1;
+        const uint32_t total_chunks = (n_end - n_start) * CHUNKS_PER_N;
+        const uint32_t cb_base = get_write_ptr(CB_W);
+        uint32_t issued = 0;
+        uint32_t completed = 0;
+
+        // Prime the ring (total_chunks >= CHUNKS_PER_N >= RING_DEPTH > INFLIGHT).
+        cb_reserve_back(CB_W, INFLIGHT * BLK_K);
+        for (uint32_t i = 0; i < INFLIGHT; ++i) {
+            const uint32_t slot = issued % RING_DEPTH;
+            const uint32_t trid = slot + 1;
+            noc_async_read_set_trid(trid);
+            const uint64_t dram_noc = get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES);
+            noc_async_read(dram_noc, cb_base + slot * CHUNK_BYTES, CHUNK_BYTES);
+            tile_off += BLK_K;
+            ++issued;
+        }
+
+        while (completed < total_chunks) {
+            const uint32_t wait_trid = (completed % RING_DEPTH) + 1;
+            noc_async_read_barrier_with_trid(wait_trid);
+            cb_push_back(CB_W, BLK_K);
+            ++completed;
+
+            if (issued < total_chunks) {
+                cb_reserve_back(CB_W, INFLIGHT * BLK_K);
+                const uint32_t slot = issued % RING_DEPTH;
+                const uint32_t trid = slot + 1;
+                noc_async_read_set_trid(trid);
+                const uint64_t dram_noc = get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES);
+                noc_async_read(dram_noc, cb_base + slot * CHUNK_BYTES, CHUNK_BYTES);
+                tile_off += BLK_K;
+                ++issued;
+            }
+        }
+        noc_async_read_set_trid(0);
+    }
+}

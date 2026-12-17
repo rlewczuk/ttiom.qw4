@@ -104,6 +104,7 @@
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gdn_step.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
@@ -3118,10 +3119,165 @@ void add_bfp4_hot(Table& t) {
     }
 }
 
+void add_dense_stream(Table& t) {
+    using ttiom::ops::dense_stream;
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::DenseStreamConfig;
+    using ttiom::ops::DenseStreamLayout;
+    using ttiom::ops::DenseStreamPlacement;
+    using ttiom::ops::input_l1_memory_config;
+    using ttiom::ops::plan_dense_stream;
+    using ttiom::ops::weight_memory_config;
+
+    struct DsSpec {
+        std::string name;
+        std::uint32_t K;
+        std::uint32_t N;
+        DataType x_dt;
+        DataType w_dt;
+        DataType out_dt;
+        DenseStreamConfig cfg;
+        std::uint32_t occurrences;
+        bool l1_sharded_x = false;
+        int reps = 40;
+    };
+
+    auto w_bytes_fn = [](std::uint32_t K, std::uint32_t N, DataType w_dt) -> double {
+        const double bpe = w_dt == DataType::BFLOAT4_B ? 0.5625 : (w_dt == DataType::BFLOAT8_B ? 1.0625 : 2.0);
+        return bpe * static_cast<double>(K) * static_cast<double>(N);
+    };
+
+    auto mk_cfg = [](DenseStreamLayout lay,
+                     DenseStreamPlacement pl,
+                     MathFidelity fid,
+                     bool trid = false,
+                     std::uint32_t cpb = 0,
+                     std::uint32_t blk_k = 0) {
+        DenseStreamConfig c;
+        c.layout = lay;
+        c.placement = pl;
+        c.fidelity = fid;
+        c.m_live = 1;
+        c.use_trid_ring = trid;
+        c.cores_per_bank = cpb;
+        c.blk_k = blk_k;
+        return c;
+    };
+
+    constexpr auto bf16 = DataType::BFLOAT16;
+    constexpr auto bfp8 = DataType::BFLOAT8_B;
+    constexpr auto bfp4 = DataType::BFLOAT4_B;
+    constexpr auto fp32 = DataType::FLOAT32;
+    constexpr auto nm = DenseStreamLayout::BankLocalNMajor;
+    constexpr auto rot = DenseStreamLayout::RotatingBank;
+    constexpr auto d16 = DenseStreamPlacement::Direct16c;
+    constexpr auto sp10 = DenseStreamPlacement::Spread10;
+    constexpr auto h4 = MathFidelity::HiFi4;
+    constexpr auto h2 = MathFidelity::HiFi2;
+    constexpr auto lf = MathFidelity::LoFi;
+
+    const std::vector<DsSpec> specs = {
+        // GDN in_proj_qkv (2048 x 8192)
+        {"dense_stream/gdn_qkv-bf16-hifi4-d16", 2048, 8192, bf16, bf16, bf16, mk_cfg(nm, d16, h4), 30, false, 40},
+        {"dense_stream/gdn_qkv-bf16-hifi2-d16", 2048, 8192, bf16, bf16, bf16, mk_cfg(nm, d16, h2), 30, false, 40},
+        {"dense_stream/gdn_qkv-bf16-hifi4-d16-l1x", 2048, 8192, bf16, bf16, bf16, mk_cfg(nm, d16, h4), 30, true, 40},
+        {"dense_stream/gdn_qkv-bf16-hifi4-d16-trid",
+         2048,
+         8192,
+         bf16,
+         bf16,
+         bf16,
+         mk_cfg(nm, d16, h4, true, 0, 16),
+         30,
+         false,
+         40},
+        {"dense_stream/gdn_qkv-bf16-hifi4-sp10", 2048, 8192, bf16, bf16, bf16, mk_cfg(nm, sp10, h4), 30, false, 40},
+        {"dense_stream/gdn_qkv-bfp8-hifi4-d16", 2048, 8192, bf16, bfp8, bf16, mk_cfg(nm, d16, h4), 30, false, 40},
+        {"dense_stream/gdn_qkv-bfp8-hifi2-d16", 2048, 8192, bf16, bfp8, bf16, mk_cfg(nm, d16, h2), 30, false, 40},
+        {"dense_stream/gdn_qkv-bfp8-lofi-d16", 2048, 8192, bf16, bfp8, bf16, mk_cfg(nm, d16, lf), 30, false, 40},
+        {"dense_stream/gdn_qkv-bfp8-hifi2-d16-l1x", 2048, 8192, bf16, bfp8, bf16, mk_cfg(nm, d16, h2), 30, true, 40},
+        {"dense_stream/gdn_qkv-bfp8-lofi-d16-l1x", 2048, 8192, bf16, bfp8, bf16, mk_cfg(nm, d16, lf), 30, true, 40},
+        {"dense_stream/gdn_qkv-bfp8-hifi2-d16-trid",
+         2048,
+         8192,
+         bf16,
+         bfp8,
+         bf16,
+         mk_cfg(nm, d16, h2, true, 0, 16),
+         30,
+         false,
+         40},
+        {"dense_stream/gdn_qkv-bfp8-hifi2-sp10", 2048, 8192, bf16, bfp8, bf16, mk_cfg(nm, sp10, h2), 30, false, 40},
+        {"dense_stream/gdn_qkv-bfp4-hifi2-d16", 2048, 8192, bf16, bfp4, bf16, mk_cfg(nm, d16, h2), 30, false, 40},
+        {"dense_stream/gdn_qkv-bfp4-lofi-d16", 2048, 8192, bf16, bfp4, bf16, mk_cfg(nm, d16, lf), 30, false, 40},
+        {"dense_stream/gdn_qkv-bfp4-lofi-d16-l1x", 2048, 8192, bf16, bfp4, bf16, mk_cfg(nm, d16, lf), 30, true, 40},
+        // GDN z / out (2048 x 4096)
+        {"dense_stream/gdn_z-bf16-hifi4-d16", 2048, 4096, bf16, bf16, bf16, mk_cfg(nm, d16, h4), 30, false, 60},
+        {"dense_stream/gdn_z-bf16-hifi4-d16-l1x", 2048, 4096, bf16, bf16, bf16, mk_cfg(nm, d16, h4), 30, true, 60},
+        {"dense_stream/gdn_z-bfp8-hifi2-d16", 2048, 4096, bf16, bfp8, bf16, mk_cfg(nm, d16, h2), 30, false, 60},
+        {"dense_stream/gdn_z-bfp8-hifi2-d16-l1x", 2048, 4096, bf16, bfp8, bf16, mk_cfg(nm, d16, h2), 30, true, 60},
+        {"dense_stream/gdn_z-bfp8-lofi-d16", 2048, 4096, bf16, bfp8, bf16, mk_cfg(nm, d16, lf), 30, false, 60},
+        {"dense_stream/gdn_z-bfp8-lofi-d16-l1x", 2048, 4096, bf16, bfp8, bf16, mk_cfg(nm, d16, lf), 30, true, 60},
+        {"dense_stream/gdn_z-bfp8-hifi2-sp10", 2048, 4096, bf16, bfp8, bf16, mk_cfg(nm, sp10, h2), 30, false, 60},
+        {"dense_stream/gdn_z-bfp4-lofi-d16", 2048, 4096, bf16, bfp4, bf16, mk_cfg(nm, d16, lf), 30, false, 60},
+        {"dense_stream/gdn_z-bfp4-lofi-d16-l1x", 2048, 4096, bf16, bfp4, bf16, mk_cfg(nm, d16, lf), 30, true, 60},
+        // LM head chunk (2048 x 35584)
+        {"dense_stream/lm_head-bf16-hifi4-d16", 2048, 35584, bf16, bf16, fp32, mk_cfg(nm, d16, h4), 7, false, 20},
+        {"dense_stream/lm_head-bf16-hifi4-d16-l1x", 2048, 35584, bf16, bf16, fp32, mk_cfg(nm, d16, h4), 7, true, 20},
+        {"dense_stream/lm_head-bfp8-hifi2-d16", 2048, 35584, bf16, bfp8, fp32, mk_cfg(nm, d16, h2), 7, false, 20},
+        {"dense_stream/lm_head-bfp8-hifi2-d16-l1x", 2048, 35584, bf16, bfp8, fp32, mk_cfg(nm, d16, h2), 7, true, 20},
+        {"dense_stream/lm_head-bfp8-lofi-d16", 2048, 35584, bf16, bfp8, fp32, mk_cfg(nm, d16, lf), 7, false, 20},
+        {"dense_stream/lm_head-bfp4-lofi-d16", 2048, 35584, bf16, bfp4, fp32, mk_cfg(nm, d16, lf), 7, false, 20},
+        {"dense_stream/lm_head-bf16-hifi4-rot-d16", 2048, 35584, bf16, bf16, fp32, mk_cfg(rot, d16, h4), 7, false, 20},
+        {"dense_stream/lm_head-bfp8-hifi2-rot-d16", 2048, 35584, bf16, bfp8, fp32, mk_cfg(rot, d16, h2), 7, false, 20},
+        // GR down_inject (8192 x 288, nt=9 non-multiple-of-8)
+        {"dense_stream/gr_down-bf16-hifi4-d16", 8192, 288, fp32, bf16, fp32, mk_cfg(nm, d16, h4), 80, false, 60},
+        {"dense_stream/gr_down-bf16-hifi4-d16-l1x", 8192, 288, fp32, bf16, fp32, mk_cfg(nm, d16, h4), 80, true, 60},
+        {"dense_stream/gr_down-bfp8-hifi2-d16", 8192, 288, fp32, bfp8, fp32, mk_cfg(nm, d16, h2), 80, false, 60},
+        {"dense_stream/gr_down-bfp8-hifi2-d16-l1x", 8192, 288, fp32, bfp8, fp32, mk_cfg(nm, d16, h2), 80, true, 60},
+        {"dense_stream/gr_down-bf16-hifi4-sp10", 8192, 288, fp32, bf16, fp32, mk_cfg(nm, sp10, h4), 80, false, 60},
+    };
+
+    for (const auto& s : specs) {
+        const double bytes = w_bytes_fn(s.K, s.N, s.w_dt);
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = s.reps,
+            .bytes = bytes,
+            .make = [s, bytes](ttnn::MeshDevice& dev) -> Case {
+                const auto info = dense_stream_device_info(dev);
+                const auto plan = plan_dense_stream(s.K, s.N, info, s.cfg, s.x_dt, s.w_dt, s.out_dt);
+                const auto w_mc = weight_memory_config(plan, dev);
+                const std::uint32_t copies = capped_copies(dev, s.occurrences, bytes);
+                std::vector<Tensor> ws;
+                ws.reserve(copies);
+                const std::vector<std::uint32_t> w_dims =
+                    s.cfg.layout == DenseStreamLayout::BankLocalNMajor
+                        ? std::vector<std::uint32_t>{plan.nt_per_bank * 32U, plan.banks * s.K}
+                        : std::vector<std::uint32_t>{s.K, s.N};
+                for (std::uint32_t c = 0; c < copies; ++c) {
+                    ws.push_back(zeros(dev, w_dims, s.w_dt, Layout::TILE, w_mc));
+                }
+                const Tensor x =
+                    s.l1_sharded_x
+                        ? zeros(dev, {plan.total_cores * 32U, s.K}, s.x_dt, Layout::TILE, input_l1_memory_config(plan))
+                        : rnd(dev, {R, s.K}, s.x_dt);
+                const Tensor out = zeros(dev, {R, s.N}, s.out_dt);
+                const auto cursor = std::make_shared<std::size_t>(0);
+                return {.run = [=, cfg = s.cfg] {
+                    const std::size_t idx = (*cursor)++ % ws.size();
+                    dense_stream(x, ws[idx], out, cfg);
+                }};
+            },
+        });
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
     add_qwen_matmuls(t);
+    add_dense_stream(t);
     add_wo_a(t);
     add_head(t);
     add_rms(t);

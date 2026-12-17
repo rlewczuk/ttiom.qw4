@@ -341,3 +341,35 @@ https://www.gutenberg.org/cache/epub/308/pg308.txt)
   inside `memory_ledger.cpp` (before Chapter V).
 
 The work is in the public domain.
+
+## Exit (`qwen4-35b-p150x1-4`)
+
+Adapted from `src.ref/tenstorrent/qwen4-35b-p150x1-4` (Apache License 2.0):
+
+- `src/ops/dense_stream/kernels/nmajor_reader.cpp`, `nmajor_writer.cpp`, and
+  `nmajor_compute.cpp` adapt the dual-NoC (`NOC_0` DRAM weight streaming /
+  `NOC_1` 2-level activation fanout and output writeback) N-major streaming
+  pattern and `Direct16c` core placement from `port/mega_dram_mm_pc.py` and
+  `port/kernels_mega/direct_nmajor_{dm,compute}.cpp`.
+  Changes: ported to a native C++ `ttnn::device_operation::launch` op with
+  `TensorAccessor`, 64-byte-aligned compact live-row (`M_live = 1..4`)
+  activation fanout, BF16/FP32 I/O, balanced non-multiple-of-8 `nt` bank
+  partitioning, optional TRID-ring with short-job guard, `Spread10` placement,
+  and `DeviceZoneScopedN` profiler zones.
+
+Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
+applicable Apache 2.0 text.
+
+## Lottolabs (`Qwen4-35B-A3B-TT-Mixed-BFP4-BFP8-P150-tt-model`)
+
+Adapted from `src.ref/Qwen4-35B-A3B-TT-Mixed-BFP4-BFP8-P150-tt-model` (Apache License 2.0):
+
+- `src/ops/dense_stream/pack.cpp` (`pack_rotating_bank_inplace`) and
+  `src/ops/dense_stream/kernels/rotating_reader.cpp` adapt the worker-major,
+  group-K4 rotating-bank weight layout from
+  `code/models/demos/blackhole/qwen36/tt/packed_matmul.py`.
+  Changes: implemented as an in-place cycle-following host tile permutation and
+  a standalone C++ TTNN device op kernel with FP32 partial accumulation.
+
+Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
+applicable Apache 2.0 text.
