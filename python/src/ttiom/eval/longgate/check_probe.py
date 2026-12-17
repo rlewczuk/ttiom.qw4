@@ -75,21 +75,35 @@ def exact_top512_from_scores(scores_u16: np.ndarray) -> np.ndarray:
 
 
 def check_qsa_self_consistency(picks_u32: np.ndarray, scores_u16: np.ndarray) -> bool:
-    """Return True iff `picks_u32` matches the exact top-512 set of `scores_u16` with no duplicates or invalid ids."""
+    """Return True iff `picks_u32` is a valid exact top-512 set of `scores_u16` (any tie-break at the 512th score)."""
     picks = np.asarray(picks_u32, dtype=np.uint32)
     if picks.ndim != 1 or picks.size != QSA_TOP_K:
         return False
-    expected = exact_top512_from_scores(scores_u16)
-    expected_nonpad = expected[expected != QSA_PICK_PAD]
+    ordered, valid = _bf16_ordered_and_valid(scores_u16)
+    valid_count = int(np.count_nonzero(valid))
+    expected_count = min(QSA_TOP_K, valid_count)
     run_nonpad = picks[picks != QSA_PICK_PAD]
-    if run_nonpad.size != expected_nonpad.size:
+    if run_nonpad.size != expected_count:
         return False
-    if run_nonpad.size == 0:
+    if expected_count == 0:
         return True
     unique_run = np.unique(run_nonpad)
     if unique_run.size != run_nonpad.size:
         return False
-    return bool(np.array_equal(unique_run, np.sort(expected_nonpad)))
+    if int(unique_run[-1]) >= int(ordered.size):
+        return False
+    if not bool(np.all(valid[unique_run])):
+        return False
+    if valid_count <= QSA_TOP_K:
+        return True
+    valid_ordered = ordered[valid]
+    s_512 = int(np.partition(valid_ordered, valid_ordered.size - QSA_TOP_K)[-QSA_TOP_K])
+    picked_scores = ordered[unique_run]
+    if not bool(np.all(picked_scores >= s_512)):
+        return False
+    strictly_above_total = int(np.count_nonzero(valid_ordered > s_512))
+    strictly_above_picked = int(np.count_nonzero(picked_scores > s_512))
+    return strictly_above_picked == strictly_above_total
 
 
 def compare_qsa_picks(

@@ -23,7 +23,7 @@ LEVELS: tuple[str, ...] = ("reduced", "full")
 
 # Fixed Long Gate Job Plan from EXP-LG-BUDGET (findings.md § Fixed Long Gate Job Plan).
 REDUCED_BASE_JOBS: tuple[JobSpec, ...] = (
-    JobSpec("reduced-long", ("a", "b", "e"), 266_240, ("teacher-set", "teacher-long")),
+    JobSpec("reduced-long", ("a", "e", "b"), 266_240, ("teacher-set", "teacher-long")),
     JobSpec(
         "reduced-needles-agent",
         ("c", "d"),
@@ -35,7 +35,7 @@ REDUCED_BASE_JOBS: tuple[JobSpec, ...] = (
 REORDERED_SMOKE_JOB = JobSpec("smoke-needles-500k", ("c",), 524_288, ("needles-500k-s1",))
 
 FULL_JOBS: tuple[JobSpec, ...] = (
-    JobSpec("full-long", ("a", "b", "e"), 524_288, ("teacher-set", "teacher-long", "long500")),
+    JobSpec("full-long", ("a", "e", "b"), 524_288, ("teacher-set", "teacher-long", "long500")),
     JobSpec("full-needles-256k-s1", ("c",), 524_288, ("needles-256k-s1",)),
     JobSpec("full-needles-384k-s1", ("c",), 524_288, ("needles-384k-s1",)),
     JobSpec("full-needles-500k-s1", ("c",), 524_288, ("needles-500k-s1",)),

@@ -471,10 +471,12 @@ def test_job_plan_tables_and_filtering():
 
     red_exact = runner.build_job_plan("reduced", "exact", ALL_CHECKS)
     assert [j.name for j in red_exact] == ["reduced-long", "reduced-needles-agent"]
+    assert red_exact[0].checks == ("a", "e", "b")
     assert [j.context_length for j in red_exact] == [266_240, 262_144]
 
     red_reord = runner.build_job_plan("reduced", "reordered", ALL_CHECKS)
     assert [j.name for j in red_reord] == ["reduced-long", "reduced-needles-agent", "smoke-needles-500k"]
+    assert red_reord[0].checks == ("a", "e", "b")
     assert red_reord[2].context_length == 524_288
 
     expected_full_needles = [
@@ -498,6 +500,7 @@ def test_job_plan_tables_and_filtering():
         "full-agent-omp-500k",
     ]
     assert len(full_num) == 14
+    assert full_num[0].checks == ("a", "e", "b")
     assert all(j.context_length == 524_288 for j in full_num)
 
     # Check filtering drops jobs with no matching checks
@@ -1070,3 +1073,52 @@ def test_runner_wall_s_excludes_device_run_lock_wait(tmp_path: Path, monkeypatch
     job = summary["jobs"][0]
     assert job["wall_s"] < 0.25
     assert job["lock_wait_s"] >= 0.30
+
+
+def test_runner_executes_long_job_checks_in_a_e_b_order(tmp_path: Path, monkeypatch):
+    from ttiom.eval import cli, longgate
+
+    from .eval.conftest import write_stub
+
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(data_dir))
+    mpath, _ = _setup_manifest(tmp_path, data_dir)
+    stub = write_stub(tmp_path / "stub-engine", _make_stub_body(hot_picks=4, routed_picks=4))
+
+    class _OrderPlugin(_StubCheckPlugin):
+        def __init__(self, check_id: str, order: list[tuple[str, str]], **kwargs):
+            super().__init__(check_id, **kwargs)
+            self._order = order
+
+        def run_job_part(self, ctx, job_spec, run):
+            self._order.append((job_spec.name, self.CHECK_ID))
+            return super().run_job_part(ctx, job_spec, run)
+
+    for level, expected_job in (("reduced", "reduced-long"), ("full", "full-long")):
+        order: list[tuple[str, str]] = []
+
+        monkeypatch.setattr(longgate, "_REGISTRY", {})
+        monkeypatch.setattr(longgate, "load_builtin_checks", lambda: longgate.registered_checks())
+        for cid in ("a", "b", "e"):
+            longgate.register_check(_OrderPlugin(cid, order, keys=["sample.fix"]))
+
+        rc = cli.main(
+            [
+                "longgate",
+                "--level",
+                level,
+                "--class",
+                "exact",
+                "--checks",
+                "a,b,e",
+                "--fake",
+                "--engine",
+                str(stub),
+                "--manifest",
+                str(mpath),
+                "--out",
+                str(tmp_path / f"out-{level}"),
+            ]
+        )
+        assert rc == 0
+        assert order == [(expected_job, "a"), (expected_job, "e"), (expected_job, "b")]

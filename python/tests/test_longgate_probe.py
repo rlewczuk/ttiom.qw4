@@ -139,6 +139,81 @@ def test_qsa_self_consistency_checks_exact_set_duplicates_and_invalid():
     assert check_probe.check_qsa_self_consistency(oob, scores) is False
 
 
+def test_qsa_self_consistency_tie_set_and_edge_cases():
+    # 520 blocks:
+    # - blocks 0..509: strictly above s_512 (0x4500 down to 0x4500 - 509)
+    # - blocks 510..515: tied at s_512 = 0x4108 (6 blocks for 2 remaining slots)
+    # - block 516: strictly below s_512 (0x4107)
+    # - block 517: -inf (0xFF80)
+    # - block 518: NaN (0x7FC0)
+    # - block 519: negative finite (0xBF80 = -1.0)
+    scores = np.empty(520, dtype=np.uint16)
+    for i in range(510):
+        scores[i] = 0x4500 - i
+    for i in range(510, 516):
+        scores[i] = 0x4108
+    scores[516] = 0x4107
+    scores[517] = 0xFF80  # -inf
+    scores[518] = 0x7FC0  # NaN
+    scores[519] = 0xBF80  # -1.0
+
+    # Non-lowest-index tie-set (514, 515 instead of 510, 511) must be accepted.
+    picks_alt_tie = np.array([*range(510), 514, 515], dtype=np.uint32)
+    assert check_probe.check_qsa_self_consistency(picks_alt_tie, scores) is True
+
+    # +0.0 (0x0000) and -0.0 (0x8000) tied at s_512 must be treated as equal.
+    scores_zero_tie = scores.copy()
+    scores_zero_tie[510] = 0x0000  # +0.0
+    scores_zero_tie[511] = 0x8000  # -0.0
+    scores_zero_tie[512] = 0x8000  # -0.0
+    scores_zero_tie[513] = 0x0000  # +0.0
+    scores_zero_tie[514] = 0x8000  # -0.0
+    scores_zero_tie[515] = 0x0000  # +0.0
+    scores_zero_tie[516] = 0x8001  # negative subnormal (< 0.0)
+    picks_zero_alt = np.array([*range(510), 512, 515], dtype=np.uint32)
+    assert check_probe.check_qsa_self_consistency(picks_zero_alt, scores_zero_tie) is True
+
+    # Omitting a block strictly above s_512 (even if replaced by a tie block at s_512) must fail.
+    omitted_high = np.array([*range(1, 510), 510, 511, 512], dtype=np.uint32)
+    assert check_probe.check_qsa_self_consistency(omitted_high, scores) is False
+
+    # Picking a block strictly below s_512 must fail.
+    picked_low = np.array([*range(510), 510, 516], dtype=np.uint32)
+    assert check_probe.check_qsa_self_consistency(picked_low, scores) is False
+
+    # Picking -inf or NaN must fail.
+    picked_neg_inf = np.array([*range(510), 510, 517], dtype=np.uint32)
+    assert check_probe.check_qsa_self_consistency(picked_neg_inf, scores) is False
+    picked_nan = np.array([*range(510), 510, 518], dtype=np.uint32)
+    assert check_probe.check_qsa_self_consistency(picked_nan, scores) is False
+
+    # Wrong shape or length must fail.
+    assert check_probe.check_qsa_self_consistency(picks_alt_tie[:511], scores) is False
+    assert check_probe.check_qsa_self_consistency(picks_alt_tie.reshape(1, 512), scores) is False
+
+    # valid_count <= 512: all valid blocks must be picked, padded with 0xFFFFFFFF.
+    small_scores = np.array([0x3F80, 0xFF80, 0x4000, 0x7FC0, 0x4000], dtype=np.uint16)  # valid: 0, 2, 4
+    small_picks = np.full(512, QSA_PICK_PAD, dtype=np.uint32)
+    small_picks[:3] = [4, 0, 2]
+    assert check_probe.check_qsa_self_consistency(small_picks, small_scores) is True
+
+    small_wrong_invalid = small_picks.copy()
+    small_wrong_invalid[2] = 1  # -inf
+    assert check_probe.check_qsa_self_consistency(small_wrong_invalid, small_scores) is False
+
+    small_wrong_count = small_picks.copy()
+    small_wrong_count[2] = QSA_PICK_PAD
+    assert check_probe.check_qsa_self_consistency(small_wrong_count, small_scores) is False
+
+    # 0 valid blocks: all-pad passes, any non-pad fails.
+    no_valid_scores = np.array([0xFF80, 0x7FC0], dtype=np.uint16)
+    all_pad = np.full(512, QSA_PICK_PAD, dtype=np.uint32)
+    assert check_probe.check_qsa_self_consistency(all_pad, no_valid_scores) is True
+    one_pick = all_pad.copy()
+    one_pick[0] = 0
+    assert check_probe.check_qsa_self_consistency(one_pick, no_valid_scores) is False
+
+
 def test_compare_qsa_picks_overlap_and_near_tie_ulp_classification():
     # Base scores: blocks 0..510 strictly above s_512 = 0x4000 (2.0).
     # Block 511 has s_512 = 0x4000.
@@ -746,3 +821,91 @@ def test_runner_summary_json_checks_e_layout(tmp_path: Path, monkeypatch):
         assert d["router"]["by_layer"]["0"]["flips"] == 0
         assert d["gdn"]["by_layer"]["0"]["recurrent_rel_frob"] == pytest.approx(0.0)
         assert d["gdn"]["by_layer"]["0"]["conv_rel_frob"] == pytest.approx(0.0)
+
+
+def test_reduced_and_full_long_restore_point_parity(tmp_path: Path):
+    """Simulate Prompt Cache Restore Points across reduced-long and full-long for checks a, b, e."""
+    from ttiom.eval.longgate import JobContext, runner
+    from ttiom.eval.runs import Run
+
+    ids_path = tmp_path / "long500.ids.json"
+    ids_path.write_text(
+        json.dumps({"segments": [{"name": "long500", "ids": [1] * (512_000 + 1)}]}),
+        encoding="utf-8",
+    )
+
+    class _FakeResp:
+        def __init__(self, final: dict[str, Any]):
+            self.final = final
+
+    class _FakePromptCacheEngine:
+        ready_event = {"type": "ready", "prompt_cache": True}
+
+        def __init__(self) -> None:
+            self.restore_points: set[int] = set()
+            self.restored_by_id: dict[str, int] = {}
+
+        def _longest_restore_point(self, prefix_len: int) -> int:
+            eligible = [rp for rp in self.restore_points if rp <= prefix_len]
+            return max(eligible) if eligible else 0
+
+        def complete(self, text=None, tokens=None, **kwargs):
+            del text
+            req_id = str(kwargs.get("id", ""))
+            cache = kwargs.get("cache") or {}
+            prefix_len = len(tokens or [])
+            restored = self._longest_restore_point(prefix_len)
+            self.restored_by_id[req_id] = restored
+            if "history_end" in cache:
+                self.restore_points.add(int(cache["history_end"]))
+            return _FakeResp({"type": "final", "id": req_id, "finish_reason": "done", "cached_tokens": restored})
+
+        def score(self, tokens, id=None, timeout=None, *, start=0, keep_from=None, probe=None):  # noqa: A002
+            del timeout, keep_from, probe
+            req_id = str(id or "")
+            prefix_len = int(start) if start else len(tokens)
+            restored = self._longest_restore_point(prefix_len)
+            self.restored_by_id[req_id] = restored
+            return _FakeResp({"type": "final", "id": req_id, "finish_reason": "done", "cached_tokens": restored})
+
+    def _simulate_long_job(level: str) -> dict[str, int]:
+        change_class = "exact" if level == "reduced" else "numeric"
+        job = runner.build_job_plan(level, change_class, ("a", "b", "e"))[0]
+        eng = _FakePromptCacheEngine()
+        ctx = JobContext(
+            level=level,
+            change_class=change_class,
+            run_dir=tmp_path,
+            job_dir=tmp_path / f"parity-{level}",
+            manifest={},
+            resolved_paths={"long500_ids": ids_path},
+            baseline_dir=None,
+            record_baseline=False,
+            fake=False,
+            checks=job.checks,
+        )
+        run = Run(job.name, eng, deadline=1e18)  # type: ignore[arg-type]
+
+        for cid in job.checks:
+            if cid == "a":
+                # Check (a) establishes Restore Points at 128k (129,024), 192k (194,560), 256k (261,555),
+                # and in full-long also above 256k (393,216 and 510,000).
+                eng.restore_points.update({129_024, 194_560, 261_555})
+                if level == "full":
+                    eng.restore_points.update({393_216, 510_000})
+            elif cid == "b":
+                # Check (b) runs 128k (130,187), 256k (261,333), 384k, 500k in full-long,
+                # and 256k (261,333) only in reduced-long.
+                drift_depths = [("128k", 130_187), ("256k", 261_333)] if level == "full" else [("256k", 261_333)]
+                for lbl, rp in drift_depths:
+                    eng.complete(tokens=[1] * rp, max_tokens=1, cache={"history_end": rp}, id=f"drift-{lbl}-pre")
+            elif cid == "e":
+                check_probe.run_job_part(ctx, job, run)
+        return eng.restored_by_id
+
+    red = _simulate_long_job("reduced")
+    full = _simulate_long_job("full")
+
+    assert red["probe-128k-pre"] == full["probe-128k-pre"] == 129_024
+    assert red["probe-256k-pre"] == full["probe-256k-pre"] == 261_555
+    assert red["drift-256k-pre"] == full["drift-256k-pre"] == 194_560
