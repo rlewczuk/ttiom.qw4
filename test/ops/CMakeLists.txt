@@ -359,3 +359,25 @@ target_link_libraries(test_ops_gr_down
 ttiom_add_test(NAME op_gr_down_host COMMAND test_ops_gr_down --test-suite=host LABEL host)
 # Device tests for gr_down across formats, L1/DRAM layouts, live_rows_table, trace replay, and negative validation.
 ttiom_add_test(NAME op_gr_down_device COMMAND test_ops_gr_down --test-suite=device LABEL device TIMEOUT 180)
+
+# gr_up_mix (015-QW4-PERF/GR/OP-GR-UP-MIX): fused bank-order GR up projection, sigmoid, and stream mix.
+add_executable(test_ops_gr_up_mix
+        test_gr_up_mix.cpp
+)
+
+target_include_directories(test_ops_gr_up_mix
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_gr_up_mix
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_gr_up_mix_host COMMAND test_ops_gr_up_mix --test-suite=host LABEL host)
+# Device tests for gr_up_mix (BF16/BFP8/BFP4, L1/DRAM I/O, live_rows_table, trace replay, negative validation).
+ttiom_add_test(NAME op_gr_up_mix_device COMMAND test_ops_gr_up_mix --test-suite=device LABEL device
+               TIMEOUT 180)

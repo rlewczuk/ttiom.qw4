@@ -1,0 +1,729 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <random>
+#include <set>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/host_buffer.hpp>
+#include <ttnn/operations/copy/typecast/typecast.hpp>
+#include <ttnn/operations/core/core.hpp>
+#include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/eltwise/binary/binary.hpp>
+#include <ttnn/operations/eltwise/unary/unary.hpp>
+#include <ttnn/operations/matmul/matmul.hpp>
+#include <ttnn/operations/trace.hpp>
+#include <ttnn/tensor/tensor.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
+
+#include "dense/compute_config.hpp"
+#include "dense/tensor_helpers.hpp"
+#include "device_fixture.hpp"
+#include "ops/dense_stream/plan.hpp"
+#include "ops/gr_up_mix/plan.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
+#include "ttiom/ops/hc_pre.hpp"
+
+using namespace ttiom::ops;
+using namespace ttiom::ops::detail;
+using tt::tt_metal::BufferType;
+using tt::tt_metal::CoreCoord;
+using tt::tt_metal::CoreRange;
+using tt::tt_metal::CoreRangeSet;
+using tt::tt_metal::HostBuffer;
+using tt::tt_metal::Layout;
+using tt::tt_metal::MathFidelity;
+using tt::tt_metal::MemoryConfig;
+using tt::tt_metal::PageConfig;
+using tt::tt_metal::ShardOrientation;
+using tt::tt_metal::ShardSpec;
+using tt::tt_metal::TensorLayout;
+using tt::tt_metal::TensorMemoryLayout;
+using tt::tt_metal::TensorSpec;
+using ttnn::DataType;
+using ttnn::Tensor;
+
+namespace {
+
+DenseStreamDeviceInfo p150a_device() {
+    DenseStreamDeviceInfo info;
+    info.banks = 8;
+    info.grid_x = 11;
+    info.grid_y = 10;
+    info.l1_available_bytes = 1350ULL << 10;
+    info.optimal_dram_workers = {
+        {0, 0},
+        {0, 2},
+        {0, 4},
+        {0, 6},
+        {10, 1},
+        {10, 3},
+        {10, 5},
+        {10, 7},
+    };
+    return info;
+}
+
+std::vector<float> make_random_floats(std::size_t n, std::uint32_t seed, float scale = 0.25F) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0F, scale);
+    std::vector<float> v(n);
+    for (float& x : v) {
+        x = dist(rng);
+    }
+    return v;
+}
+
+Tensor upload_tile_tensor(
+    ttnn::MeshDevice& dev,
+    const std::vector<float>& vals,
+    std::uint32_t rows,
+    std::uint32_t cols,
+    DataType dt,
+    const MemoryConfig& mc = MemoryConfig{}) {
+    const TensorSpec fp32_spec(
+        ttnn::Shape({1, 1, rows, cols}), TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), MemoryConfig{}));
+    Tensor t = Tensor::from_vector(vals, fp32_spec, &dev);
+    if (dt != DataType::FLOAT32) {
+        t = ttnn::typecast(t, dt);
+    }
+    if (mc != MemoryConfig{}) {
+        t = ttnn::to_memory_config(t, mc);
+    }
+    return t;
+}
+
+Tensor alloc_tile_tensor(
+    ttnn::MeshDevice& dev, std::uint32_t rows, std::uint32_t cols, DataType dt, const MemoryConfig& mc) {
+    return ttnn::zeros(ttnn::Shape({1, 1, rows, cols}), dt, Layout::TILE, std::ref(dev), mc);
+}
+
+std::vector<float> read_row_major_fp32(const Tensor& t) {
+    Tensor rm = ttnn::to_layout(ttnn::typecast(t, DataType::FLOAT32), Layout::ROW_MAJOR);
+    return rm.to_vector<float>();
+}
+
+std::vector<std::uint16_t> read_row_major_bf16_bits(const Tensor& t) {
+    Tensor rm = ttnn::to_layout(t, Layout::ROW_MAJOR);
+    const auto vals = rm.to_vector<bfloat16>();
+    std::vector<std::uint16_t> bits(vals.size());
+    for (std::size_t i = 0; i < vals.size(); ++i) {
+        bits[i] = std::bit_cast<std::uint16_t>(vals[i]);
+    }
+    return bits;
+}
+
+std::vector<std::byte> extract_raw_tile_bytes(const Tensor& dev_tile_tensor) {
+    const Tensor cpu_t = dev_tile_tensor.cpu();
+    if (dev_tile_tensor.dtype() == DataType::BFLOAT16) {
+        const auto span = tt::tt_metal::host_buffer::get_as<bfloat16>(cpu_t);
+        const auto bytes = std::as_bytes(span);
+        return std::vector<std::byte>(bytes.begin(), bytes.end());
+    }
+    const auto span = tt::tt_metal::host_buffer::get_as<std::uint32_t>(cpu_t);
+    const auto bytes = std::as_bytes(span);
+    return std::vector<std::byte>(bytes.begin(), bytes.end());
+}
+
+Tensor upload_raw_tile_bytes(
+    ttnn::MeshDevice& dev,
+    std::vector<std::byte> raw_bytes,
+    const ttnn::Shape& shape,
+    DataType dt,
+    const MemoryConfig& mc) {
+    const TensorSpec spec(shape, TensorLayout(dt, PageConfig(Layout::TILE), mc));
+    if (dt == DataType::BFLOAT16) {
+        std::vector<bfloat16> typed(raw_bytes.size() / sizeof(bfloat16));
+        std::memcpy(typed.data(), raw_bytes.data(), raw_bytes.size());
+        return Tensor(HostBuffer(std::move(typed)), spec).to_device(&dev, mc);
+    }
+    std::vector<std::uint32_t> typed(raw_bytes.size() / sizeof(std::uint32_t));
+    std::memcpy(typed.data(), raw_bytes.data(), raw_bytes.size());
+    return Tensor(HostBuffer(std::move(typed)), spec).to_device(&dev, mc);
+}
+
+Tensor pack_w_up_nmajor(ttnn::MeshDevice& dev, const Tensor& w_interleaved) {
+    const auto info = dense_stream_device_info(dev);
+    DenseStreamConfig ds_cfg;
+    ds_cfg.layout = DenseStreamLayout::BankLocalNMajor;
+    ds_cfg.placement = DenseStreamPlacement::Direct16c;
+    const DenseStreamPlan plan = plan_dense_stream(
+        kGrUpMixK, kGrUpMixN, info, ds_cfg, DataType::FLOAT32, w_interleaved.dtype(), DataType::FLOAT32);
+    const std::size_t tile_bytes = detail::dense_stream_tile_bytes(w_interleaved.dtype());
+    std::vector<std::byte> raw = extract_raw_tile_bytes(w_interleaved);
+    pack_bank_local_nmajor_inplace(raw, tile_bytes, plan.kt, plan.nt, plan.banks);
+    const MemoryConfig w_mc = weight_memory_config(plan, dev);
+    const ttnn::Shape packed_shape({1, 1, plan.nt_per_bank * 32U, plan.banks * plan.k});
+    return upload_raw_tile_bytes(dev, std::move(raw), packed_shape, w_interleaved.dtype(), w_mc);
+}
+
+// Reference composite matching src/model/dense/gr.cpp lines 138-147.
+std::pair<Tensor, Tensor> run_composite_ref(
+    ttnn::MeshDevice& dev, const Tensor& act_dram, const Tensor& xn_dram, const Tensor& w_up_dram) {
+    const auto compute = ttiom::dense::matmul_config(MathFidelity::HiFi4);
+    Tensor g = alloc_tile_tensor(dev, 32, 8192, DataType::FLOAT32, MemoryConfig{});
+    ttnn::matmul(
+        act_dram,
+        w_up_dram,
+        false,
+        false,
+        std::nullopt,
+        DataType::FLOAT32,
+        std::nullopt,
+        std::nullopt,
+        compute,
+        std::nullopt,
+        std::nullopt,
+        g);
+    ttnn::sigmoid(
+        g,
+        static_cast<int>(ttnn::operations::unary::VecMode::RC),
+        ttnn::operations::unary::SigmoidMode::ACCURATE,
+        std::nullopt,
+        g);
+    ttnn::multiply(g, xn_dram, DataType::FLOAT32, std::nullopt, g);
+
+    // Quarter mix tensor for ops::hc_pre: [1, 1, 32, 4 * 32], column 0 of each 32-col tile = 0.25f.
+    std::vector<float> q_host(std::size_t{32} * 128, 0.0F);
+    for (std::uint32_t r = 0; r < 32; ++r) {
+        for (std::uint32_t s = 0; s < 4; ++s) {
+            q_host[std::size_t{r} * 128 + s * 32] = 0.25F;
+        }
+    }
+    const Tensor quarter = upload_tile_tensor(dev, q_host, 32, 128, DataType::FLOAT32);
+    Tensor x32 = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, MemoryConfig{});
+    hc_pre(g, quarter, x32);
+    Tensor x16 = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, MemoryConfig{});
+    ttnn::typecast(x32, DataType::BFLOAT16, std::nullopt, x16);
+    return {x32, x16};
+}
+
+// Independent host FP64 reference over rows [0, m_live).
+std::vector<float> host_gr_up_mix_fp64(
+    const std::vector<float>& act,
+    const std::vector<float>& xn,
+    const std::vector<float>& w_dequant,
+    std::uint32_t m_live) {
+    std::vector<float> out(std::size_t{m_live} * kGrUpMixOutCols, 0.0F);
+    for (std::uint32_t r = 0; r < m_live; ++r) {
+        for (std::uint32_t c = 0; c < kGrUpMixOutCols; ++c) {
+            double acc = 0.0;
+            for (std::uint32_t s = 0; s < kGrUpMixStreams; ++s) {
+                const std::uint32_t col = s * kGrUpMixOutCols + c;
+                double dot = 0.0;
+                for (std::uint32_t k = 0; k < kGrUpMixK; ++k) {
+                    dot += static_cast<double>(act[std::size_t{r} * kGrUpMixK + k]) *
+                           static_cast<double>(w_dequant[std::size_t{k} * kGrUpMixN + col]);
+                }
+                const double g = 1.0 / (1.0 + std::exp(-dot));
+                acc += 0.25 * g * static_cast<double>(xn[std::size_t{r} * kGrUpMixN + col]);
+            }
+            out[std::size_t{r} * kGrUpMixOutCols + c] = static_cast<float>(acc);
+        }
+    }
+    return out;
+}
+
+double relative_l2(const std::vector<float>& got, const std::vector<float>& ref, std::uint32_t m_live) {
+    const std::size_t n = std::size_t{m_live} * kGrUpMixOutCols;
+    double err_sq = 0.0;
+    double ref_sq = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+        err_sq += d * d;
+        ref_sq += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    return std::sqrt(err_sq / std::max(ref_sq, 1e-30));
+}
+
+MemoryConfig make_width_sharded_l1(std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t shard_w) {
+    return MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            CoreRangeSet(CoreRange({0, 0}, {grid_x - 1, grid_y - 1})), {32, shard_w}, ShardOrientation::ROW_MAJOR));
+}
+
+}  // namespace
+
+TEST_SUITE("host") {
+    TEST_CASE("gr_up_mix_output_l1_memory_config produces Direct16c 16-core [32, 128] L1 WIDTH_SHARDED") {
+        const auto dev = p150a_device();
+        const auto expected_cores = select_cores(dev, DenseStreamPlacement::Direct16c, 2);
+
+        for (const DataType dt : {DataType::BFLOAT16, DataType::FLOAT32}) {
+            const auto mc = gr_up_mix_output_l1_memory_config(dev, dt);
+            CHECK(mc.buffer_type() == BufferType::L1);
+            CHECK(mc.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED);
+            REQUIRE(mc.shard_spec().has_value());
+            CHECK(mc.shard_spec()->shape[0] == 32);
+            CHECK(mc.shard_spec()->shape[1] == 128);
+            CHECK(mc.shard_spec()->grid.num_cores() == 16);
+            const auto cores = tt::tt_metal::corerange_to_cores(mc.shard_spec()->grid, std::nullopt, true);
+            REQUIRE(cores.size() == 16);
+            std::set<std::pair<std::size_t, std::size_t>> got;
+            std::set<std::pair<std::size_t, std::size_t>> exp;
+            for (const auto& c : cores) {
+                got.emplace(c.x, c.y);
+            }
+            for (const auto& c : expected_cores) {
+                exp.emplace(c.x, c.y);
+            }
+            CHECK(got == exp);
+        }
+
+        CHECK_THROWS_AS(gr_up_mix_output_l1_memory_config(dev, DataType::BFLOAT8_B), std::invalid_argument);
+        CHECK_THROWS_AS(gr_up_mix_output_l1_memory_config(dev, DataType::UINT32), std::invalid_argument);
+    }
+
+    TEST_CASE("plan_gr_up_mix maps every (stream, output_tile) pair and combiner output tile bijectively") {
+        const auto dev = p150a_device();
+        const GrUpMixConfig cfg{};
+        const auto p = plan_gr_up_mix(dev, cfg, DataType::BFLOAT16);
+
+        CHECK(p.banks == 8);
+        CHECK(p.cores_per_bank == 2);
+        CHECK(p.total_cores == 16);
+        CHECK(p.kt == 8);
+        CHECK(p.nt == 256);
+        CHECK(p.nt_per_bank == 32);
+        CHECK(p.nt_per_core == 16);
+        CHECK(p.out_tiles_per_core == 4);
+        CHECK(p.cores.size() == 16);
+        CHECK(p.cb_bytes <= dev.l1_available_bytes);
+        CHECK(p.cb_bytes <= (384ULL << 10));
+        CHECK(p.pack_bf16);
+        CHECK_FALSE(p.pack_fp32);
+
+        std::array<std::array<int, 64>, 4> seen_phase1{};
+        std::array<int, 64> seen_phase2{};
+        for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
+            const std::uint32_t b = p.core_bank[cid];
+            const std::uint32_t s = p.core_stream[cid];
+            const std::uint32_t ns = p.core_n_start[cid];
+            const std::uint32_t ne = p.core_n_end[cid];
+            REQUIRE(b < 8);
+            REQUIRE(s < 4);
+            CHECK(ne - ns == 16);
+            CHECK(s == b / 2);
+            for (std::uint32_t nl = ns; nl < ne; ++nl) {
+                const std::uint32_t g = b * 32 + nl;
+                CHECK(g / 64 == s);
+                const std::uint32_t u = g % 64;
+                CHECK(u == p.core_u_start[cid] + (nl - ns));
+                seen_phase1[s][u]++;
+            }
+            for (std::uint32_t lu = 0; lu < p.out_tiles_per_core; ++lu) {
+                const std::uint32_t u = p.core_out_u_start[cid] + lu;
+                REQUIRE(u < 64);
+                seen_phase2[u]++;
+            }
+        }
+        for (std::uint32_t s = 0; s < 4; ++s) {
+            for (std::uint32_t u = 0; u < 64; ++u) {
+                CHECK(seen_phase1[s][u] == 1);
+            }
+        }
+        for (std::uint32_t u = 0; u < 64; ++u) {
+            CHECK(seen_phase2[u] == 1);
+        }
+    }
+
+    TEST_CASE("plan_gr_up_mix validates output flags, mirror dtype, weight formats, and L1 budget") {
+        const auto dev = p150a_device();
+
+        GrUpMixConfig none_cfg;
+        none_cfg.emit_bf16 = false;
+        none_cfg.emit_fp32 = false;
+        CHECK_THROWS_AS(plan_gr_up_mix(dev, none_cfg, DataType::BFLOAT16), std::invalid_argument);
+
+        GrUpMixConfig mirror_fp32_cfg;
+        mirror_fp32_cfg.emit_bf16 = true;
+        mirror_fp32_cfg.emit_fp32 = false;
+        mirror_fp32_cfg.mirror_dram = true;
+        const auto pm = plan_gr_up_mix(dev, mirror_fp32_cfg, DataType::BFLOAT16, DataType::FLOAT32);
+        CHECK(pm.pack_bf16);
+        CHECK(pm.pack_fp32);
+
+        CHECK_THROWS_AS(plan_gr_up_mix(dev, mirror_fp32_cfg, DataType::BFLOAT16, std::nullopt), std::invalid_argument);
+        CHECK_THROWS_AS(
+            plan_gr_up_mix(dev, mirror_fp32_cfg, DataType::BFLOAT16, DataType::BFLOAT8_B), std::invalid_argument);
+
+        const auto p_bfp8 = plan_gr_up_mix(dev, {}, DataType::BFLOAT8_B);
+        CHECK(p_bfp8.weight_format == WeightFormat::Bfp8B);
+        const auto p_bfp4 = plan_gr_up_mix(dev, {}, DataType::BFLOAT4_B);
+        CHECK(p_bfp4.weight_format == WeightFormat::Bfp4B);
+
+        GrUpMixConfig q8_cfg;
+        q8_cfg.weight_format = WeightFormat::Q8Code;
+        CHECK_NOTHROW(plan_gr_up_mix(dev, q8_cfg, DataType::BFLOAT8_B));
+        CHECK_THROWS_AS(plan_gr_up_mix(dev, q8_cfg, DataType::BFLOAT16), std::invalid_argument);
+
+        GrUpMixConfig mismatch_cfg;
+        mismatch_cfg.weight_format = WeightFormat::Bfp8B;
+        CHECK_THROWS_AS(plan_gr_up_mix(dev, mismatch_cfg, DataType::BFLOAT16), std::invalid_argument);
+
+        auto tiny_dev = dev;
+        tiny_dev.l1_available_bytes = 64ULL << 10;
+        CHECK_THROWS_AS(plan_gr_up_mix(tiny_dev, {}, DataType::BFLOAT16), std::invalid_argument);
+
+        auto bad_banks = dev;
+        bad_banks.banks = 4;
+        bad_banks.optimal_dram_workers.resize(4);
+        CHECK_THROWS_AS(plan_gr_up_mix(bad_banks, {}, DataType::BFLOAT16), std::invalid_argument);
+    }
+}
+
+TEST_SUITE("device") {
+    TEST_CASE("bf16/HiFi4 matches composite and FP64 across output modes and L1/DRAM I/O") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+
+        const auto act_host = make_random_floats(std::size_t{32} * kGrUpMixK, 101, 0.35F);
+        const auto xn_host = make_random_floats(std::size_t{32} * kGrUpMixN, 202, 0.50F);
+        const auto w_host = make_random_floats(std::size_t{kGrUpMixK} * kGrUpMixN, 303, 0.15F);
+
+        const Tensor act_dram = upload_tile_tensor(dev, act_host, 32, kGrUpMixK, DataType::FLOAT32);
+        const Tensor xn_dram = upload_tile_tensor(dev, xn_host, 32, kGrUpMixN, DataType::FLOAT32);
+        const Tensor w_dram = upload_tile_tensor(dev, w_host, kGrUpMixK, kGrUpMixN, DataType::BFLOAT16);
+        const Tensor w_packed = pack_w_up_nmajor(dev, w_dram);
+
+        const auto [ref_x32_t, ref_x16_t] = run_composite_ref(dev, act_dram, xn_dram, w_dram);
+        const auto ref_x32 = read_row_major_fp32(ref_x32_t);
+        const auto ref_x16_bits = read_row_major_bf16_bits(ref_x16_t);
+        const auto w_dequant = read_row_major_fp32(w_dram);
+        const auto ref_fp64 = host_gr_up_mix_fp64(act_host, xn_host, w_dequant, 32);
+
+        const MemoryConfig mc_bf16_l1 = gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16);
+        const MemoryConfig mc_fp32_l1 = gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32);
+
+        auto check_fp32 = [&](const Tensor& got_t) {
+            const auto got = read_row_major_fp32(got_t);
+            REQUIRE(got.size() == ref_x32.size());
+            const double rl2_fp64 = relative_l2(got, ref_fp64, 32);
+            const double rl2_comp = relative_l2(got, ref_x32, 32);
+            INFO("fp32 rel_l2_vs_fp64=" << rl2_fp64 << " rel_l2_vs_composite=" << rl2_comp);
+            CHECK(rl2_fp64 < 1e-3);
+            CHECK(rl2_comp < 1e-5);
+        };
+
+        auto check_bf16 = [&](const Tensor& got_t) {
+            const auto got_bits = read_row_major_bf16_bits(got_t);
+            REQUIRE(got_bits.size() == ref_x16_bits.size());
+            const auto got_f = read_row_major_fp32(got_t);
+            const double rl2_fp64 = relative_l2(got_f, ref_fp64, 32);
+            const double rl2_comp = relative_l2(got_f, ref_x32, 32);
+            INFO("bf16 rel_l2_vs_fp64=" << rl2_fp64 << " rel_l2_vs_composite=" << rl2_comp);
+            CHECK(rl2_fp64 < 3e-3);
+            CHECK(rl2_comp < 3e-3);
+        };
+
+        // 1. All valid emit_bf16 / emit_fp32 / mirror_dram combinations on DRAM I/O.
+        struct ModeCase {
+            bool emit_bf16;
+            bool emit_fp32;
+            bool mirror_dram;
+            DataType mirror_dt;
+            bool l1_out;
+        };
+        const std::vector<ModeCase> cases = {
+            {true, false, false, DataType::BFLOAT16, false},
+            {false, true, false, DataType::FLOAT32, false},
+            {true, true, false, DataType::BFLOAT16, false},
+            {true, false, true, DataType::BFLOAT16, true},
+            {true, false, true, DataType::FLOAT32, true},
+            {false, true, true, DataType::BFLOAT16, true},
+            {false, true, true, DataType::FLOAT32, true},
+            {true, true, true, DataType::BFLOAT16, true},
+            {true, true, true, DataType::FLOAT32, true},
+        };
+
+        for (const auto& c : cases) {
+            GrUpMixConfig cfg{
+                .emit_bf16 = c.emit_bf16,
+                .emit_fp32 = c.emit_fp32,
+                .mirror_dram = c.mirror_dram,
+                .fidelity = MathFidelity::HiFi4,
+            };
+            std::optional<Tensor> x16;
+            std::optional<Tensor> x32;
+            std::optional<Tensor> mir;
+            if (c.emit_bf16) {
+                x16 = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, c.l1_out ? mc_bf16_l1 : MemoryConfig{});
+            }
+            if (c.emit_fp32) {
+                x32 = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, c.l1_out ? mc_fp32_l1 : MemoryConfig{});
+            }
+            if (c.mirror_dram) {
+                mir = alloc_tile_tensor(dev, 32, 2048, c.mirror_dt, MemoryConfig{});
+            }
+            gr_up_mix(act_dram, xn_dram, w_packed, x16, x32, mir, cfg);
+            if (x16) {
+                check_bf16(*x16);
+            }
+            if (x32) {
+                check_fp32(*x32);
+            }
+            if (mir) {
+                if (c.mirror_dt == DataType::BFLOAT16) {
+                    check_bf16(*mir);
+                } else {
+                    check_fp32(*mir);
+                }
+            }
+        }
+
+        // 2. L1-sharded inputs: 8c WIDTH_SHARDED act + 64c WIDTH_SHARDED xn -> Direct16c L1 outputs.
+        const Tensor act_8c = ttnn::to_memory_config(act_dram, make_width_sharded_l1(8, 1, 32));
+        const Tensor xn_64c = ttnn::to_memory_config(xn_dram, make_width_sharded_l1(8, 8, 128));
+        {
+            Tensor x16 = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, mc_bf16_l1);
+            Tensor x32 = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, mc_fp32_l1);
+            GrUpMixConfig cfg{.emit_bf16 = true, .emit_fp32 = true, .mirror_dram = false};
+            gr_up_mix(act_8c, xn_64c, w_packed, x16, x32, std::nullopt, cfg);
+            check_bf16(x16);
+            check_fp32(x32);
+        }
+
+        // 3. L1-sharded inputs: replicated HEIGHT_SHARDED act + 16c WIDTH_SHARDED xn -> Direct16c L1 output.
+        DenseStreamConfig ds_cfg;
+        ds_cfg.layout = DenseStreamLayout::BankLocalNMajor;
+        ds_cfg.placement = DenseStreamPlacement::Direct16c;
+        const auto ds_plan = plan_dense_stream(
+            kGrUpMixK, kGrUpMixN, info, ds_cfg, DataType::FLOAT32, DataType::BFLOAT16, DataType::FLOAT32);
+        std::vector<float> act_rep_host;
+        act_rep_host.reserve(std::size_t{16} * 32 * kGrUpMixK);
+        for (std::uint32_t i = 0; i < 16; ++i) {
+            act_rep_host.insert(act_rep_host.end(), act_host.begin(), act_host.end());
+        }
+        const Tensor act_rep = upload_tile_tensor(
+            dev, act_rep_host, 16 * 32, kGrUpMixK, DataType::FLOAT32, input_l1_memory_config(ds_plan));
+        const Tensor xn_16c = ttnn::to_memory_config(xn_dram, make_width_sharded_l1(4, 4, 512));
+        {
+            Tensor x16 = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, mc_bf16_l1);
+            gr_up_mix(act_rep, xn_16c, w_packed, x16, std::nullopt);
+            check_bf16(x16);
+        }
+    }
+
+    TEST_CASE("compact formats bfp8/bfp4 and fidelities match host FP64 dequantized reference") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+
+        const auto act_host = make_random_floats(std::size_t{32} * kGrUpMixK, 404, 0.35F);
+        const auto xn_host = make_random_floats(std::size_t{32} * kGrUpMixN, 505, 0.50F);
+        const auto w_host = make_random_floats(std::size_t{kGrUpMixK} * kGrUpMixN, 606, 0.15F);
+
+        const Tensor act_dram = upload_tile_tensor(dev, act_host, 32, kGrUpMixK, DataType::FLOAT32);
+        const Tensor xn_dram = upload_tile_tensor(dev, xn_host, 32, kGrUpMixN, DataType::FLOAT32);
+        const MemoryConfig mc_fp32_l1 = gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32);
+        const MemoryConfig mc_bf16_l1 = gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16);
+
+        struct FormatCase {
+            DataType w_dt;
+            WeightFormat w_fmt;
+            MathFidelity fidelity;
+            double max_rel_l2_fp32;
+            double max_rel_l2_bf16;
+        };
+        const std::vector<FormatCase> cases = {
+            {DataType::BFLOAT8_B, WeightFormat::Bfp8B, MathFidelity::HiFi4, 5e-3, 5e-3},
+            {DataType::BFLOAT8_B, WeightFormat::Bfp8B, MathFidelity::HiFi2, 6e-3, 6e-3},
+            {DataType::BFLOAT4_B, WeightFormat::Bfp4B, MathFidelity::LoFi, 3.5e-2, 3.5e-2},
+        };
+
+        for (const auto& c : cases) {
+            const Tensor w_dram = upload_tile_tensor(dev, w_host, kGrUpMixK, kGrUpMixN, c.w_dt);
+            const auto w_dequant = read_row_major_fp32(w_dram);
+            const auto ref_fp64 = host_gr_up_mix_fp64(act_host, xn_host, w_dequant, 32);
+            const Tensor w_packed = pack_w_up_nmajor(dev, w_dram);
+
+            Tensor x16 = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, mc_bf16_l1);
+            Tensor x32 = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, mc_fp32_l1);
+            GrUpMixConfig cfg{
+                .emit_bf16 = true,
+                .emit_fp32 = true,
+                .mirror_dram = false,
+                .fidelity = c.fidelity,
+                .weight_format = c.w_fmt,
+            };
+            gr_up_mix(act_dram, xn_dram, w_packed, x16, x32, std::nullopt, cfg);
+
+            const double rl2_32 = relative_l2(read_row_major_fp32(x32), ref_fp64, 32);
+            const double rl2_16 = relative_l2(read_row_major_fp32(x16), ref_fp64, 32);
+            INFO("rel_l2_fp32=" << rl2_32 << " rel_l2_bf16=" << rl2_16);
+            CHECK(rl2_32 < c.max_rel_l2_fp32);
+            CHECK(rl2_16 < c.max_rel_l2_bf16);
+        }
+    }
+
+    TEST_CASE("negative validation rejects bad shapes, dtypes, flags, aliasing, and Q8Code") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+
+        const Tensor act = alloc_tile_tensor(dev, 32, kGrUpMixK, DataType::FLOAT32, MemoryConfig{});
+        const Tensor xn = alloc_tile_tensor(dev, 32, kGrUpMixN, DataType::FLOAT32, MemoryConfig{});
+        const Tensor w_dram = alloc_tile_tensor(dev, kGrUpMixK, kGrUpMixN, DataType::BFLOAT16, MemoryConfig{});
+        const Tensor w_packed = pack_w_up_nmajor(dev, w_dram);
+        const Tensor x16 = alloc_tile_tensor(
+            dev, 32, 2048, DataType::BFLOAT16, gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16));
+        const Tensor x32 = alloc_tile_tensor(
+            dev, 32, 2048, DataType::FLOAT32, gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32));
+        const Tensor mir16 = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, MemoryConfig{});
+
+        // Neither emit_bf16 nor emit_fp32 set.
+        {
+            GrUpMixConfig cfg{.emit_bf16 = false, .emit_fp32 = false};
+            CHECK_THROWS_AS(
+                gr_up_mix(act, xn, w_packed, std::nullopt, std::nullopt, std::nullopt, cfg), std::invalid_argument);
+        }
+        // Missing required output or unexpected output/mirror tensor.
+        CHECK_THROWS_AS(gr_up_mix(act, xn, w_packed, std::nullopt, std::nullopt), std::invalid_argument);
+        CHECK_THROWS_AS(gr_up_mix(act, xn, w_packed, x16, x32), std::invalid_argument);
+        CHECK_THROWS_AS(gr_up_mix(act, xn, w_packed, x16, std::nullopt, mir16), std::invalid_argument);
+        {
+            GrUpMixConfig cfg{.emit_bf16 = true, .emit_fp32 = false, .mirror_dram = true};
+            CHECK_THROWS_AS(gr_up_mix(act, xn, w_packed, x16, std::nullopt, std::nullopt, cfg), std::invalid_argument);
+        }
+
+        // Bad shapes and dtypes.
+        const Tensor act_bad_shape = alloc_tile_tensor(dev, 32, 128, DataType::FLOAT32, MemoryConfig{});
+        CHECK_THROWS_AS(gr_up_mix(act_bad_shape, xn, w_packed, x16, std::nullopt), std::invalid_argument);
+
+        const Tensor act_bf16 = alloc_tile_tensor(dev, 32, kGrUpMixK, DataType::BFLOAT16, MemoryConfig{});
+        CHECK_THROWS_AS(gr_up_mix(act_bf16, xn, w_packed, x16, std::nullopt), std::invalid_argument);
+
+        const Tensor xn_bad_shape = alloc_tile_tensor(dev, 32, 4096, DataType::FLOAT32, MemoryConfig{});
+        CHECK_THROWS_AS(gr_up_mix(act, xn_bad_shape, w_packed, x16, std::nullopt), std::invalid_argument);
+
+        const Tensor xn_bf16 = alloc_tile_tensor(dev, 32, kGrUpMixN, DataType::BFLOAT16, MemoryConfig{});
+        CHECK_THROWS_AS(gr_up_mix(act, xn_bf16, w_packed, x16, std::nullopt), std::invalid_argument);
+
+        // Unpacked DRAM interleaved weight rejected.
+        CHECK_THROWS_AS(gr_up_mix(act, xn, w_dram, x16, std::nullopt), std::invalid_argument);
+
+        // Wrong output dtype / shape.
+        CHECK_THROWS_AS(gr_up_mix(act, xn, w_packed, x32, std::nullopt), std::invalid_argument);
+        const Tensor x16_bad_shape = alloc_tile_tensor(dev, 32, 1024, DataType::BFLOAT16, MemoryConfig{});
+        CHECK_THROWS_AS(gr_up_mix(act, xn, w_packed, x16_bad_shape, std::nullopt), std::invalid_argument);
+
+        // Unsupported WeightFormat::Q8Code (both without and with scales).
+        const Tensor w_bfp8 =
+            pack_w_up_nmajor(dev, alloc_tile_tensor(dev, kGrUpMixK, kGrUpMixN, DataType::BFLOAT8_B, MemoryConfig{}));
+        GrUpMixConfig q8_cfg{.emit_bf16 = true, .emit_fp32 = false, .weight_format = WeightFormat::Q8Code};
+        CHECK_THROWS_AS(gr_up_mix(act, xn, w_bfp8, x16, std::nullopt, std::nullopt, q8_cfg), std::invalid_argument);
+        const Tensor dummy_scales = alloc_tile_tensor(dev, 32, 256, DataType::BFLOAT16, MemoryConfig{});
+        CHECK_THROWS_AS(
+            gr_up_mix(act, xn, w_bfp8, x16, std::nullopt, std::nullopt, q8_cfg, std::nullopt, dummy_scales),
+            std::invalid_argument);
+    }
+
+    TEST_CASE("dynamic live_rows_table and Metal trace replay without host re-capture") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+
+        const auto act_host_a = make_random_floats(std::size_t{32} * kGrUpMixK, 707, 0.35F);
+        const auto xn_host_a = make_random_floats(std::size_t{32} * kGrUpMixN, 808, 0.50F);
+        const auto act_host_b = make_random_floats(std::size_t{32} * kGrUpMixK, 909, 0.35F);
+        const auto xn_host_b = make_random_floats(std::size_t{32} * kGrUpMixN, 1010, 0.50F);
+        const auto w_host = make_random_floats(std::size_t{kGrUpMixK} * kGrUpMixN, 1111, 0.15F);
+
+        const Tensor act_dram = upload_tile_tensor(dev, act_host_a, 32, kGrUpMixK, DataType::FLOAT32);
+        const Tensor xn_dram = upload_tile_tensor(dev, xn_host_a, 32, kGrUpMixN, DataType::FLOAT32);
+        const Tensor w_dram = upload_tile_tensor(dev, w_host, kGrUpMixK, kGrUpMixN, DataType::BFLOAT16);
+        const auto w_dequant = read_row_major_fp32(w_dram);
+        const Tensor w_packed = pack_w_up_nmajor(dev, w_dram);
+
+        const auto ref_a = host_gr_up_mix_fp64(act_host_a, xn_host_a, w_dequant, 32);
+        const auto ref_b = host_gr_up_mix_fp64(act_host_b, xn_host_b, w_dequant, 32);
+
+        const MemoryConfig mc_bf16_l1 = gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16);
+        const MemoryConfig mc_fp32_l1 = gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32);
+
+        const TensorSpec live_spec(
+            ttnn::Shape({1}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        auto write_live = [&](Tensor& dst, std::uint32_t m_live) {
+            const Tensor src = Tensor::from_vector(std::vector<std::uint32_t>{m_live}, live_spec, &dev);
+            ttnn::copy(src, dst);
+        };
+        Tensor live_tbl = Tensor::from_vector(std::vector<std::uint32_t>{1}, live_spec, &dev);
+
+        // 1. Eager sweep across M_live = 1, 2, 3, 4 (live-face fast path), 5, 16, 32 (32-row fallback), and omitted.
+        const Tensor act_8c = ttnn::to_memory_config(act_dram, make_width_sharded_l1(8, 1, 32));
+        const Tensor xn_64c = ttnn::to_memory_config(xn_dram, make_width_sharded_l1(8, 8, 128));
+
+        for (const std::uint32_t m : {1U, 2U, 3U, 4U, 5U, 16U, 32U}) {
+            write_live(live_tbl, m);
+            Tensor x16 = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, mc_bf16_l1);
+            Tensor x32 = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, mc_fp32_l1);
+            GrUpMixConfig cfg{.emit_bf16 = true, .emit_fp32 = true};
+            // Check DRAM interleaved path for M_live.
+            gr_up_mix(act_dram, xn_dram, w_packed, x16, x32, std::nullopt, cfg, live_tbl);
+            CHECK(relative_l2(read_row_major_fp32(x32), ref_a, m) < 1e-3);
+            CHECK(relative_l2(read_row_major_fp32(x16), ref_a, m) < 3e-3);
+
+            // Check L1-sharded path for M_live.
+            gr_up_mix(act_8c, xn_64c, w_packed, x16, x32, std::nullopt, cfg, live_tbl);
+            CHECK(relative_l2(read_row_major_fp32(x32), ref_a, m) < 1e-3);
+            CHECK(relative_l2(read_row_major_fp32(x16), ref_a, m) < 3e-3);
+        }
+
+        // Omitted live_rows_table -> full 32 rows.
+        {
+            Tensor x32 = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, mc_fp32_l1);
+            GrUpMixConfig cfg{.emit_bf16 = false, .emit_fp32 = true};
+            gr_up_mix(act_8c, xn_64c, w_packed, std::nullopt, x32, std::nullopt, cfg, std::nullopt);
+            CHECK(relative_l2(read_row_major_fp32(x32), ref_a, 32) < 1e-3);
+        }
+
+        // 2. Metal trace replay: capture once, mutate live_rows_table + inputs in-place, replay without re-capture.
+        Tensor trace_act = upload_tile_tensor(dev, act_host_a, 32, kGrUpMixK, DataType::FLOAT32);
+        Tensor trace_xn = upload_tile_tensor(dev, xn_host_a, 32, kGrUpMixN, DataType::FLOAT32);
+        Tensor trace_x16 = alloc_tile_tensor(dev, 32, 2048, DataType::BFLOAT16, mc_bf16_l1);
+        Tensor trace_x32 = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, mc_fp32_l1);
+        GrUpMixConfig trace_cfg{.emit_bf16 = true, .emit_fp32 = true};
+
+        const Tensor act_b_src = upload_tile_tensor(dev, act_host_b, 32, kGrUpMixK, DataType::FLOAT32);
+        const Tensor xn_b_src = upload_tile_tensor(dev, xn_host_b, 32, kGrUpMixN, DataType::FLOAT32);
+        const std::vector<std::pair<std::uint32_t, bool>> replay_steps = {
+            {1U, false}, {4U, true}, {16U, false}, {32U, true}};
+        std::vector<Tensor> live_srcs;
+        live_srcs.reserve(replay_steps.size());
+        for (const auto& [m, _] : replay_steps) {
+            live_srcs.push_back(Tensor::from_vector(std::vector<std::uint32_t>{m}, live_spec, &dev));
+        }
+
+        write_live(live_tbl, 1);
+        gr_up_mix(trace_act, trace_xn, w_packed, trace_x16, trace_x32, std::nullopt, trace_cfg, live_tbl);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue());
+
+        const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+        gr_up_mix(trace_act, trace_xn, w_packed, trace_x16, trace_x32, std::nullopt, trace_cfg, live_tbl);
+        ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+
+        for (std::size_t idx = 0; idx < replay_steps.size(); ++idx) {
+            const auto [m, use_b] = replay_steps[idx];
+            ttnn::copy(live_srcs[idx], live_tbl);
+            ttnn::copy(use_b ? act_b_src : act_dram, trace_act);
+            ttnn::copy(use_b ? xn_b_src : xn_dram, trace_xn);
+            ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), /*blocking=*/true);
+            const auto& ref = use_b ? ref_b : ref_a;
+            CHECK(relative_l2(read_row_major_fp32(trace_x32), ref, m) < 1e-3);
+            CHECK(relative_l2(read_row_major_fp32(trace_x16), ref, m) < 3e-3);
+        }
+
+        ttnn::operations::trace::release_trace(&dev, tid);
+    }
+}

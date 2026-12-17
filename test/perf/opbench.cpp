@@ -106,6 +106,7 @@
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gr_down.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/gdn_step.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
@@ -3350,12 +3351,112 @@ void add_gr_down(Table& t) {
     }
 }
 
+void add_gr_up_mix(Table& t) {
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::DenseStreamConfig;
+    using ttiom::ops::DenseStreamLayout;
+    using ttiom::ops::DenseStreamPlacement;
+    using ttiom::ops::gr_down_act_l1_memory_config;
+    using ttiom::ops::gr_up_mix;
+    using ttiom::ops::gr_up_mix_output_l1_memory_config;
+    using ttiom::ops::GrUpMixConfig;
+    using ttiom::ops::plan_dense_stream;
+    using ttiom::ops::weight_memory_config;
+
+    struct GrUpMixSpec {
+        std::string name;
+        bool emit_bf16;
+        bool emit_fp32;
+        DataType w_dt;
+        MathFidelity fid;
+        std::uint32_t occurrences;
+        int reps;
+    };
+
+    auto w_bytes_fn = [](std::uint32_t K, std::uint32_t N, DataType w_dt) -> double {
+        const double bpe = w_dt == DataType::BFLOAT4_B ? 0.5625 : (w_dt == DataType::BFLOAT8_B ? 1.0625 : 2.0);
+        return bpe * static_cast<double>(K) * static_cast<double>(N);
+    };
+
+    const std::vector<GrUpMixSpec> specs = {
+        {"gr_up_mix/bf16-hifi4-bf16out", true, false, DataType::BFLOAT16, MathFidelity::HiFi4, 80, 60},
+        {"gr_up_mix/bf16-hifi4-fp32out", false, true, DataType::BFLOAT16, MathFidelity::HiFi4, 80, 60},
+        {"gr_up_mix/bfp8-hifi2", true, false, DataType::BFLOAT8_B, MathFidelity::HiFi2, 80, 60},
+        {"gr_up_mix/bfp4-lofi", true, false, DataType::BFLOAT4_B, MathFidelity::LoFi, 80, 60},
+    };
+
+    for (const auto& s : specs) {
+        constexpr std::uint32_t K = 256;
+        constexpr std::uint32_t N = 8192;
+        const double bytes = w_bytes_fn(K, N, s.w_dt);
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = s.reps,
+            .bytes = bytes,
+            .make = [s, bytes](ttnn::MeshDevice& dev) -> Case {
+                const auto info = dense_stream_device_info(dev);
+                DenseStreamConfig ds_cfg;
+                ds_cfg.layout = DenseStreamLayout::BankLocalNMajor;
+                ds_cfg.placement = DenseStreamPlacement::Direct16c;
+                const auto plan = plan_dense_stream(K, N, info, ds_cfg, DataType::FLOAT32, s.w_dt, DataType::FLOAT32);
+                const auto w_mc = weight_memory_config(plan, dev);
+                const std::uint32_t copies = capped_copies(dev, s.occurrences, bytes);
+                std::vector<Tensor> ws;
+                ws.reserve(copies);
+                for (std::uint32_t c = 0; c < copies; ++c) {
+                    ws.push_back(zeros(dev, {plan.nt_per_bank * 32U, plan.banks * K}, s.w_dt, Layout::TILE, w_mc));
+                }
+                const MemoryConfig xn_mc(
+                    TensorMemoryLayout::WIDTH_SHARDED,
+                    BufferType::L1,
+                    ShardSpec(CoreRangeSet(CoreRange({0, 0}, {7, 7})), {32U, N / 64U}, ShardOrientation::ROW_MAJOR));
+                const Tensor act =
+                    zeros(dev, {R, K}, DataType::FLOAT32, Layout::TILE, gr_down_act_l1_memory_config(info));
+                const Tensor xn = zeros(dev, {R, N}, DataType::FLOAT32, Layout::TILE, xn_mc);
+                const std::optional<Tensor> x16 =
+                    s.emit_bf16 ? std::make_optional(zeros(
+                                      dev,
+                                      {R, 2048U},
+                                      DataType::BFLOAT16,
+                                      Layout::TILE,
+                                      gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16)))
+                                : std::nullopt;
+                const std::optional<Tensor> x32 = s.emit_fp32
+                                                      ? std::make_optional(zeros(
+                                                            dev,
+                                                            {R, 2048U},
+                                                            DataType::FLOAT32,
+                                                            Layout::TILE,
+                                                            gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32)))
+                                                      : std::nullopt;
+                const tt::tt_metal::TensorSpec lr_spec(
+                    ttnn::Shape({1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{1U}, lr_spec, &dev);
+                GrUpMixConfig cfg{
+                    .emit_bf16 = s.emit_bf16,
+                    .emit_fp32 = s.emit_fp32,
+                    .mirror_dram = false,
+                    .fidelity = s.fid,
+                };
+                const auto cursor = std::make_shared<std::size_t>(0);
+                return {.run = [=] {
+                    const std::size_t idx = (*cursor)++ % ws.size();
+                    gr_up_mix(act, xn, ws[idx], x16, x32, std::nullopt, cfg, live_rows);
+                }};
+            },
+        });
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
     add_qwen_matmuls(t);
     add_dense_stream(t);
     add_gr_down(t);
+    add_gr_up_mix(t);
     add_wo_a(t);
     add_head(t);
     add_rms(t);
