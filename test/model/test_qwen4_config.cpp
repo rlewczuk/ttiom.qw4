@@ -9,8 +9,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -31,6 +29,7 @@
 #include "support/temp_dir.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/engine/config.hpp"
+#include "ttiom/placement/usage_profile.hpp"
 #include "ttiom/protocol/event.hpp"
 
 namespace {
@@ -397,31 +396,24 @@ TEST_SUITE("qwen4-startup") {
     }
 
     TEST_CASE("build/ttiom: a shipped profile whose k is not the Model's is startup_failed naming both") {
-        // The Model Directory's own profile with its k (header offset 28, docs/formats.md § Usage Profile) one more.
+        // Synthesize a TTIOM-UP v1 profile with k = Model's k + 1 so the test does not depend on
+        // <model-dir>/usage-profile.shipped being present.
         const TempDir tmp;
         const std::vector<const char*> envs{"TTIOM_MODEL"};
+        const qwen4::ModelConstants& mc = qwen4::constants();
+        const auto model_k = static_cast<std::uint32_t>(mc.k);
         std::vector<std::string> paths;
-        std::vector<std::uint32_t> ks;
         std::vector<std::unique_ptr<Subprocess>> runs;
         for (const char* env : envs) {
             const std::string path = tmp.path(std::string(env) + ".shipped");
-            const std::filesystem::path model_path = env_dir(env);
-            std::filesystem::copy_file(model_path.parent_path() / "usage-profile.shipped", path);
-            std::filesystem::permissions(  // the Model Directory's file may be read-only
-                path,
-                std::filesystem::perms::owner_write,
-                std::filesystem::perm_options::add);
-            std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
-            std::uint32_t k = 0;
-            f.seekg(28);
-            f.read(reinterpret_cast<char*>(&k), sizeof k);  // little-endian, as the host
-            const std::uint32_t wrong = k + 1;
-            f.seekp(28);
-            f.write(reinterpret_cast<const char*>(&wrong), sizeof wrong);
-            REQUIRE(f.good());
-            f.close();
+            const auto profile = ttiom::placement::UsageProfile::load(ttiom::placement::ProfileOptions{
+                .learned = path,
+                .layers = static_cast<std::uint16_t>(mc.layers),
+                .experts = static_cast<std::uint16_t>(mc.experts),
+                .k = model_k + 1,
+            });
+            REQUIRE(profile.save());
             paths.push_back(path);
-            ks.push_back(k);
             runs.push_back(
                 std::make_unique<Subprocess>(start_argv(env_dir(env), {"placement.profile.shipped=" + path})));
             runs.back()->close_stdin();
@@ -436,8 +428,8 @@ TEST_SUITE("qwen4-startup") {
             const std::string message = fatal.value("message", "");
             CAPTURE(message);
             CHECK(
-                message == "usage profile: " + paths[i] + ": k " + std::to_string(ks[i] + 1) +
-                               ", but the Model routes " + std::to_string(ks[i]) + " experts per token");
+                message == "usage profile: " + paths[i] + ": k " + std::to_string(model_k + 1) +
+                               ", but the Model routes " + std::to_string(model_k) + " experts per token");
         }
     }
 }

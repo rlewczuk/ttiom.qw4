@@ -1243,14 +1243,18 @@ TEST_SUITE("startup") {
         CHECK(f.exit_code == 3);
         CHECK(f.out.empty());
         // The reader's diag (step reader, before memory), then nothing between the ledger and the fatal: the device
-        // never opened. Drop reader_uncalibrated warnings (the machine's calibration need not cover Qwen4's drive) and
-        // no_drafter (a --model without the Drafter layer).
+        // never opened. Drop reader_uncalibrated warnings (the machine's calibration need not cover Qwen4's drive),
+        // no_drafter (a --model without the Drafter layer), and the usage_profile uniform-fallback diag (a --model
+        // without an adjacent usage-profile.shipped emits it before memory_ledger).
         std::vector<json> err;
         for (const auto& l : f.err) {
             ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
             json j = json::parse(l.text);
             if (j.value("type", "") == "warning" &&
                 (j.value("code", "") == "reader_uncalibrated" || j.value("code", "") == "no_drafter")) {
+                continue;
+            }
+            if (j.value("type", "") == "diag" && j.contains("usage_profile")) {
                 continue;
             }
             err.push_back(std::move(j));
