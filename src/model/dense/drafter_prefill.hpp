@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Chunk-shape (R > 32) KV-only Drafter prefill filler: reuses Program's free post-layer-39 buffers and GrRead's
-// GrScratch, owning only a kv_only Qsa stage and StepTables so extra chunk DRAM stays <= 64 MiB.
+// Chunk-shape (R > 32) KV-only Drafter prefill filler: reuses Program's free post-layer-39 buffers and shares the
+// Backbone's GR read scratch (or FusedChunkGrRead's xn while reusing b.mid as g), owning only a kv_only Qsa stage and
+// StepTables so extra chunk DRAM stays <= 64 MiB.
 
 #pragma once
 

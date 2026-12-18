@@ -39,6 +39,7 @@
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/gdn_state.hpp"
 #include "model/dense/gguf_weights.hpp"
+#include "model/dense/gr.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/recipe.hpp"
 #include "model/dense/testing.hpp"
@@ -626,4 +627,166 @@ TEST_CASE("gr_pack_288: in-place 288-col pack, exact bitwise gr_down/gr_up_mix, 
 
         check_bitwise_f32(act_fused, act_ref);
     }
+}
+
+TEST_CASE("gr_read: unfused GrRead shares FusedChunkGrRead xn and reuses in as g") {
+    constexpr int kR = 64;
+    constexpr std::uint32_t kK = 8192U;
+    constexpr std::uint32_t kHidden = 2048U;
+    constexpr std::uint32_t kPostCols = 128U;
+    constexpr std::size_t kXnBytes = std::size_t{kR} * kK * sizeof(float);  // 2 MiB
+
+    ttnn::MeshDevice& dev = device();
+    const ttiom::GgufSet gguf(ttiom::test::require_path("TTIOM_MODEL"));
+    const auto load_layer0 = [&](bool gr_fused) {
+        dense::Config cfg;
+        cfg.gr_fused = gr_fused;
+        qwen4::Precision prec;
+        prec.hc = true;
+        auto recipe = std::make_unique<qwen4::Recipe>(
+            gguf,
+            cfg,
+            prec,
+            qwen4::RecipeOptions{.layers = std::vector<int>{0}, .top = false, .allocate_state = false});
+        const dense::Context ctx{
+            .device = dev,
+            .decode_rows = 32,
+            .chunk_tokens = cfg.chunk_tokens,
+            .upload = {},
+            .upload_sharded = {},
+            .gguf = &gguf};
+        dense::MemoryReport report;
+        recipe->load(ctx, report);
+        return std::pair{std::move(recipe), cfg};
+    };
+
+    auto [fused_recipe, fused_cfg] = load_layer0(/*gr_fused=*/true);
+    auto [unfused_recipe, unfused_cfg] = load_layer0(/*gr_fused=*/false);
+    REQUIRE(fused_recipe->gr_fused());
+    REQUIRE_FALSE(unfused_recipe->gr_fused());
+
+    dense::ShapeEnv fused_shape{.device = dev, .R = kR, .config = fused_cfg};
+    dense::ShapeEnv unfused_shape{.device = dev, .R = kR, .config = unfused_cfg};
+    auto fused_prog = fused_recipe->program(fused_shape);
+    auto unfused_prog = unfused_recipe->program(unfused_shape);
+
+    // Deterministic FP32 input [1, 1, 64, 8192].
+    std::vector<float> in_host(std::size_t{kR} * kK, 0.0f);
+    for (int r = 0; r < kR; ++r) {
+        for (std::uint32_t k = 0; k < kK; ++k) {
+            const int v = static_cast<int>(((static_cast<std::uint32_t>(r) * 37U) + (k * 13U)) % 29U) - 14;
+            in_host[(static_cast<std::size_t>(r) * kK) + k] = static_cast<float>(v) * 0.03125f;
+        }
+    }
+    const auto make_in = [&] {
+        return ttnn::Tensor::from_vector(
+            in_host,
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, static_cast<std::uint32_t>(kR), kK}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), ttnn::MemoryConfig{})),
+            &dev);
+    };
+    const auto make_zeros = [&](std::uint32_t cols, ttnn::DataType dtype) {
+        return ttnn::create_device_tensor(
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, static_cast<std::uint32_t>(kR), cols}),
+                tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), ttnn::MemoryConfig{})),
+            &dev);
+    };
+
+    ttnn::Tensor in_shared = make_in();
+    ttnn::Tensor x_shared = make_zeros(kHidden, ttnn::DataType::BFLOAT16);
+    ttnn::Tensor x32_shared = make_zeros(kHidden, ttnn::DataType::FLOAT32);
+    ttnn::Tensor post_shared = make_zeros(kPostCols, ttnn::DataType::FLOAT32);
+
+    // Build unfused GrRead sharing FusedChunkGrRead's xn and reusing `in` as `g`.
+    const auto dram_before = ttiom::test::dense::alloc_totals(dev).dram;
+    auto shared_read = qwen4::make_gr_read(
+        unfused_prog->env(),
+        qwen4::GrReadSpec{
+            .points = "attn",
+            .weights = "attn_hyper_connection.",
+            .top = false,
+            .in = in_shared,
+            .x = &x_shared,
+            .x32 = x32_shared,
+            .post = &post_shared,
+            .share = fused_prog->slots().gr_read_attn.get(),
+            .reuse_in_as_g = true});
+    const auto dram_after = ttiom::test::dense::alloc_totals(dev).dram;
+    // Extra DRAM must exclude both xn (2 MiB) and g (2 MiB), leaving only di/down/act/quarter (~288 KiB).
+    CHECK(dram_after >= dram_before);
+    CHECK(dram_after - dram_before < kXnBytes);
+
+    // Reference unshared GrRead on identical input.
+    ttnn::Tensor in_ref = make_in();
+    ttnn::Tensor x_ref = make_zeros(kHidden, ttnn::DataType::BFLOAT16);
+    ttnn::Tensor x32_ref = make_zeros(kHidden, ttnn::DataType::FLOAT32);
+    ttnn::Tensor post_ref = make_zeros(kPostCols, ttnn::DataType::FLOAT32);
+    auto ref_read = qwen4::make_gr_read(
+        unfused_prog->env(),
+        qwen4::GrReadSpec{
+            .points = "attn",
+            .weights = "attn_hyper_connection.",
+            .top = false,
+            .in = in_ref,
+            .x = &x_ref,
+            .x32 = x32_ref,
+            .post = &post_ref,
+            .share = nullptr,
+            .reuse_in_as_g = false});
+
+    shared_read->run(0);
+    ref_read->run(0);
+
+    const auto check_bitwise_f32 = [](const ttnn::Tensor& a, const ttnn::Tensor& b) {
+        const auto va = a.to_vector<float>();
+        const auto vb = b.to_vector<float>();
+        REQUIRE(va.size() == vb.size());
+        std::size_t mismatches = 0;
+        for (std::size_t i = 0; i < va.size(); ++i) {
+            if (std::bit_cast<std::uint32_t>(va[i]) != std::bit_cast<std::uint32_t>(vb[i])) {
+                ++mismatches;
+            }
+        }
+        CHECK(mismatches == 0U);
+    };
+    const auto check_bitwise_bf16 = [](const ttnn::Tensor& a, const ttnn::Tensor& b) {
+        const auto va = a.to_vector<bfloat16>();
+        const auto vb = b.to_vector<bfloat16>();
+        REQUIRE(va.size() == vb.size());
+        std::size_t mismatches = 0;
+        for (std::size_t i = 0; i < va.size(); ++i) {
+            if (std::bit_cast<std::uint16_t>(va[i]) != std::bit_cast<std::uint16_t>(vb[i])) {
+                ++mismatches;
+            }
+        }
+        CHECK(mismatches == 0U);
+    };
+
+    check_bitwise_f32(x32_shared, x32_ref);
+    check_bitwise_bf16(x_shared, x_ref);
+    check_bitwise_f32(post_shared, post_ref);
+
+    // Sharing a non-GR stage still throws std::invalid_argument.
+    struct DummyStage final : qwen4::Stage {
+        void run(int) override {}
+    };
+    DummyStage dummy;
+    CHECK_THROWS_WITH_AS(
+        qwen4::make_gr_read(
+            unfused_prog->env(),
+            qwen4::GrReadSpec{
+                .points = "attn",
+                .weights = "attn_hyper_connection.",
+                .top = false,
+                .in = in_ref,
+                .x = &x_ref,
+                .x32 = x32_ref,
+                .post = &post_ref,
+                .share = &dummy,
+                .reuse_in_as_g = true}),
+        "qwen4 gr: a read shares the scratch of a stage that is no GR read",
+        std::invalid_argument);
 }

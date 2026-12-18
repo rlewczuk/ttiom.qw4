@@ -43,6 +43,9 @@ struct GrReadSpec {
     ttnn::Tensor* post;   // [1,1,R,128], or null: no inject
     // Another GR read of the same program whose scratch this one shares (the reads never overlap on CQ0); null: own.
     const Stage* share = nullptr;
+    // Unfused GrRead: reuse `in` as the `g` scratch buffer after block_norm (saves [1,1,R,4*hidden] fp32 DRAM).
+    // Caller must not read `in` after run().
+    bool reuse_in_as_g = false;
     // Fused decode (R == 32, gr_fused): fused_norm controls NormOnly when points == nullptr; post_to_l1 writes post
     // directly into L1 post_l1 when points == nullptr.
     FusedNorm fused_norm = FusedNorm::Always;

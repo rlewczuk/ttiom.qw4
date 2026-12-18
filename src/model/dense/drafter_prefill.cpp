@@ -126,7 +126,8 @@ DrafterPrefill::DrafterPrefill(dense::ShapeEnv& shape, Recipe& recipe, Program& 
             .x = &b.attn_x,
             .x32 = b.attn_x32,
             .post = &b.attn_post,
-            .share = backbone.slots().gr_read_attn.get()});
+            .share = backbone.slots().gr_read_attn.get(),
+            .reuse_in_as_g = true});
     qsa_ = make_drafter_qsa(env_, drafter_layer_, /*kv_only=*/true);
 }
 
