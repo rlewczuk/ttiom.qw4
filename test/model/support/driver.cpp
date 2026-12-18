@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -34,12 +35,18 @@ using ttiom::test::dense::device;
 constexpr std::string_view kBf16 = "bf16";
 constexpr std::string_view kMixed = "bf16+fp32:";
 
+bool env_gr_deferred_norm() {
+    const char* v = std::getenv("TTIOM_GR_DEFERRED_NORM");  // NOLINT(concurrency-mt-unsafe): test fixture
+    return v != nullptr && std::string_view(v) == "1";
+}
+
 std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const bool gr_fused = o.gr_fused.value_or(ttiom::dense::Config{}.gr_fused);
+    const bool gr_deferred_norm = o.gr_deferred_norm.value_or(gr_fused && env_gr_deferred_norm());
     std::string key = p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") +
-                      (gr_fused ? "gr_fused|" : "gr_unfused|") + "sessions " + std::to_string(o.sessions) + "|C " +
-                      std::to_string(o.context_length) + "|" + o.kv_format + "|v " + std::to_string(o.verify_rows) +
-                      "|";
+                      (gr_fused ? "gr_fused|" : "gr_unfused|") + (gr_deferred_norm ? "gr_deferred|" : "") +
+                      "sessions " + std::to_string(o.sessions) + "|C " + std::to_string(o.context_length) + "|" +
+                      o.kv_format + "|v " + std::to_string(o.verify_rows) + "|";
     for (const int l : o.layers) {
         key += std::to_string(l) + ",";
     }
@@ -195,6 +202,11 @@ Fixture::Fixture(const FixtureOptions& o) {
     config_.context_length = o.context_length;
     if (o.gr_fused.has_value()) {
         config_.gr_fused = *o.gr_fused;
+    }
+    if (o.gr_deferred_norm.has_value()) {
+        config_.gr_deferred_norm = *o.gr_deferred_norm;
+    } else if (config_.gr_fused && env_gr_deferred_norm()) {
+        config_.gr_deferred_norm = true;
     }
     if (!o.kv_format.empty()) {
         config_.kv_format = o.kv_format;

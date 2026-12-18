@@ -80,7 +80,11 @@ void Qwen4Target::check(const TargetOptions& o) const {
 }
 
 ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMoe& hook) {
-    qwen4::FullStackOptions fo{.sessions = o.sessions, .context_length = o.context, .verify_rows = o.verify_rows};
+    qwen4::FullStackOptions fo{
+        .sessions = o.sessions,
+        .context_length = o.context,
+        .verify_rows = o.verify_rows,
+        .gr_deferred_norm = o.gr_deferred_norm};
     fo.moe = [&](const GgufSet& model) -> ttiom::dense::MoeHook& {
         // GR's moe_shape() from a host-only Recipe (no load), as qwen4_moe_all_hot.
         const ttiom::moe::MoeShape shape = q::Recipe(model, ttiom::dense::Config{}, q::Precision{}).moe_shape();

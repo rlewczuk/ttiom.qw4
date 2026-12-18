@@ -93,6 +93,7 @@ struct Options {
     int verify_rows = 0;
     std::int64_t context = ttiom::dense::Config{}.context_length;
     bool zero_engram = false, jump = false;  // jump: --position-fill jump
+    bool gr_deferred_norm = false;           // --gr-deferred-norm
 };
 
 Options options;
@@ -191,6 +192,9 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
             args_seen.push_back(a);
         } else if (a == "--list") {
             options.list = true;
+            args_seen.push_back(a);
+        } else if (a == "--gr-deferred-norm") {
+            options.gr_deferred_norm = true;
             args_seen.push_back(a);
         } else {
             rest.push_back(a);
@@ -299,7 +303,8 @@ tp::TargetOptions target_options() {
         .context = options.context,
         .verify_rows = options.verify_rows,
         .zero_engram = options.zero_engram,
-        .jump = options.jump};
+        .jump = options.jump,
+        .gr_deferred_norm = options.gr_deferred_norm};
 }
 
 void check_session_options() {
@@ -1130,6 +1135,7 @@ int main(int argc, char** argv) {
             {"position", options.position},
             {"position_fill", options.jump ? "jump" : "prefill"},
             {"engram", options.zero_engram ? "zero" : "real"},
+            {"gr_deferred_norm", options.gr_deferred_norm},
             {"profiler", options.profiler},
             {"tracy", options.tracy},
             {"env", set_profiler_env(r.out)},

@@ -288,6 +288,49 @@ TEST_SUITE("qwen4-config") {
         CHECK(ttiom::dense::Config{}.gr_fused);
     }
 
+    TEST_CASE(
+        "qwen4.gr.deferred_norm: default false, accepts bool, requires qwen4.gr.fused=true, Reproducible Mode forces "
+        "nothing") {
+        const Config d = qwen_config({});
+        CHECK_FALSE(d.get_bool("qwen4.gr.deferred_norm"));
+        CHECK(d.source("qwen4.gr.deferred_norm") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.gr.deferred_norm"] == false);
+        CHECK(de["source"]["qwen4.gr.deferred_norm"] == "default");
+
+        const Config t = qwen_config({"qwen4.gr.deferred_norm=true"});
+        CHECK(t.get_bool("qwen4.gr.deferred_norm"));
+        CHECK(t.source("qwen4.gr.deferred_norm") == Source::set);
+        const json te = event_of(t);
+        CHECK(te["config"]["qwen4.gr.deferred_norm"] == true);
+        CHECK(te["source"]["qwen4.gr.deferred_norm"] == "set");
+
+        const Config f = qwen_config({"qwen4.gr.deferred_norm=false"});
+        CHECK_FALSE(f.get_bool("qwen4.gr.deferred_norm"));
+        CHECK(f.source("qwen4.gr.deferred_norm") == Source::set);
+        const json fe = event_of(f);
+        CHECK(fe["config"]["qwen4.gr.deferred_norm"] == false);
+        CHECK(fe["source"]["qwen4.gr.deferred_norm"] == "set");
+
+        for (const char* bad : {"yes", "1", "0", "abc"}) {
+            CAPTURE(bad);
+            const ConfigError e = error_of([&] { (void)qwen_config({std::string("qwen4.gr.deferred_norm=") + bad}); });
+            CHECK(e.key() == "qwen4.gr.deferred_norm");
+            CHECK(std::string(e.what()) == "qwen4.gr.deferred_norm: must be true or false");
+        }
+
+        const ConfigError req =
+            error_of([&] { (void)qwen_config({"qwen4.gr.fused=false", "qwen4.gr.deferred_norm=true"}); });
+        CHECK(req.key() == "qwen4.gr.deferred_norm");
+        CHECK(std::string(req.what()).find("qwen4.gr.deferred_norm") != std::string::npos);
+        CHECK(std::string(req.what()).find("qwen4.gr.fused") != std::string::npos);
+
+        const Config r = qwen_config({"reproducible=true"});
+        CHECK_FALSE(r.get_bool("qwen4.gr.deferred_norm"));
+        CHECK(r.source("qwen4.gr.deferred_norm") == Source::default_value);
+        CHECK_FALSE(ttiom::dense::Config{}.gr_deferred_norm);
+    }
+
     TEST_CASE("qwen4.drafter.head_vocab: default 98304, accepts >= 0, rejects negative/non-int, chunk rounding") {
         const Config d = qwen_config({});
         CHECK(d.get_int("qwen4.drafter.head_vocab") == 98304);

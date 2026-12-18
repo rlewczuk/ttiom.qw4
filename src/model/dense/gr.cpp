@@ -26,6 +26,7 @@
 #include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gr_down.hpp"
+#include "ttiom/ops/gr_site_deferred.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/gr_write_norm.hpp"
 #include "ttiom/ops/hc_post.hpp"
@@ -392,9 +393,10 @@ void exact_fp32_select(
 // Shared intra-GR scratch at decode shape R = 32 under gr_fused (gr_read_attn, gr_write_attn, gr_read_ffn,
 // gr_write_ffn, final_mix never overlap on CQ0).
 struct FusedGrScratch {
-    ttnn::Tensor xn;            // [1, 1, 32, 8192] FP32 TILE, L1 Sharded16c (zero-copy gr_write_norm -> gr_down)
-    ttnn::Tensor act;           // [1, 1, 32, 256] FP32 TILE, L1 Direct16c[0..7] (zero-copy gr_down -> gr_up_mix)
-    ttnn::Tensor post_l1;       // [1, 1, 128, 32] FP32 TILE, L1 4-core replicated (zero-copy gr_down -> gr_write_norm)
+    ttnn::Tensor xn;            // [1, 1, 32, 8192] FP32 TILE, L1 Sharded16c (zero-copy write/norm -> down/up_mix)
+    ttnn::Tensor act;           // [1, 1, 32, 256] FP32 TILE, L1 Direct16c[0..7] (zero-copy down/deferred -> up_mix)
+    ttnn::Tensor post_attn_l1;  // [1, 1, 128, 32] FP32 TILE, L1 4-core replicated (attn post -> gr_write_attn)
+    ttnn::Tensor post_ffn_l1;   // [1, 1, 128, 32] FP32 TILE, L1 4-core replicated (ffn post -> gr_write_ffn)
     ttnn::Tensor post_dram;     // [1, 1, 32, 32] FP32 TILE, DRAM interleaved (compact post for scatter/gather)
     ttnn::Tensor scatter_post;  // [1, 1, 32, 128] BF16 TILE, DRAM interleaved
     ttnn::Tensor gather_post;   // [1, 1, 128, 32] BF16 TILE, DRAM interleaved
@@ -410,7 +412,8 @@ std::shared_ptr<FusedGrScratch> make_fused_gr_scratch(StageEnv& env) {
         .xn = fp32_tile_zeros(
             env, 32U, streams, ops::gr_write_norm_xn_l1_memory_config(info, ops::GrWriteNormXnLayout::Sharded16c)),
         .act = fp32_tile_zeros(env, 32U, lowrank, ops::gr_down_act_l1_memory_config(info)),
-        .post_l1 = fp32_tile_zeros(env, 128U, 32U, ops::gr_down_post_l1_memory_config(info)),
+        .post_attn_l1 = fp32_tile_zeros(env, 128U, 32U, ops::gr_down_post_l1_memory_config(info)),
+        .post_ffn_l1 = fp32_tile_zeros(env, 128U, 32U, ops::gr_down_post_l1_memory_config(info)),
         .post_dram = fp32_tile_zeros(env, 32U, 32U, tt::tt_metal::MemoryConfig{}),
         .scatter_post = make_scatter_post(env),
         .gather_post = make_gather_post(env),
@@ -449,34 +452,61 @@ public:
         const bool run_norm =
             points_on || spec_.fused_norm == FusedNorm::Always ||
             (spec_.fused_norm == FusedNorm::SkipAfterFfnWrite && (layer == 0 || is_engram_layer(env_.args, layer)));
-        if (run_norm) {
-            const ttnn::Tensor& norm_w = weight(layer, "hc_norm.weight");
-            ops::gr_write_norm(
-                spec_.in,
-                std::nullopt,
-                std::nullopt,
-                std::nullopt,
-                norm_w,
-                std::nullopt,
-                s.xn,
-                ops::GrWriteNormConfig{.mode = ops::GrWriteNormMode::NormOnly, .eps = eps_, .zero_centred = true},
-                live_rows);
-        }
-
-        const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
         const bool has_post = spec_.post != nullptr;
         const bool post_direct_l1 = has_post && spec_.post_to_l1 && !points_on;
+        ttnn::Tensor& post_l1_slot = spec_.post_slot == PostSlot::ffn ? s.post_ffn_l1 : s.post_attn_l1;
         std::optional<ttnn::Tensor> post_out = std::nullopt;
         if (has_post) {
-            post_out = post_direct_l1 ? s.post_l1 : s.post_dram;
+            post_out = post_direct_l1 ? post_l1_slot : s.post_dram;
         }
-        ops::gr_down(
-            s.xn,
-            down_w,
-            s.act,
-            post_out,
-            ops::GrDownConfig{.emit_inject = has_post, .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-            live_rows);
+
+        if (env_.gr_deferred_norm) {
+            if (run_norm) {
+                const ttnn::Tensor& norm_w = weight(layer, "hc_norm.weight");
+                const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
+                ops::gr_site_deferred(
+                    spec_.in,
+                    std::nullopt,
+                    std::nullopt,
+                    std::nullopt,
+                    norm_w,
+                    down_w,
+                    std::nullopt,
+                    s.xn,
+                    s.act,
+                    post_out,
+                    ops::GrSiteDeferredConfig{
+                        .mode = ops::GrSiteDeferredMode::NormDownOnly,
+                        .emit_inject = has_post,
+                        .eps = eps_,
+                        .zero_centred = true,
+                        .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                    live_rows);
+            }
+        } else {
+            if (run_norm) {
+                const ttnn::Tensor& norm_w = weight(layer, "hc_norm.weight");
+                ops::gr_write_norm(
+                    spec_.in,
+                    std::nullopt,
+                    std::nullopt,
+                    std::nullopt,
+                    norm_w,
+                    std::nullopt,
+                    s.xn,
+                    ops::GrWriteNormConfig{.mode = ops::GrWriteNormMode::NormOnly, .eps = eps_, .zero_centred = true},
+                    live_rows);
+            }
+
+            const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
+            ops::gr_down(
+                s.xn,
+                down_w,
+                s.act,
+                post_out,
+                ops::GrDownConfig{.emit_inject = has_post, .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                live_rows);
+        }
 
         const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
         const bool emit_bf16 = spec_.x != nullptr;
@@ -549,10 +579,32 @@ public:
         FusedGrScratch& s = *s_;
         const ttnn::Tensor& norm_w = env_.weight(layer, "mlp_hyper_connection.hc_norm.weight");
         const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
-        const ttnn::Tensor* post_in = &s.post_l1;
+        const ttnn::Tensor* post_in = &s.post_attn_l1;
         if (env_.shape.points != nullptr) {
             exact_fp32_select(b.attn_post, s.gather_post, s.post_dram, s.gather_sc, compute_);
             post_in = &s.post_dram;
+        }
+        if (env_.gr_deferred_norm) {
+            const ttnn::Tensor& down_w = env_.weight(layer, "mlp_hyper_connection.down_inject.weight");
+            ops::gr_site_deferred(
+                b.streams,
+                b.attn_y,
+                std::nullopt,
+                *post_in,
+                norm_w,
+                down_w,
+                b.mid,
+                s.xn,
+                s.act,
+                s.post_ffn_l1,
+                ops::GrSiteDeferredConfig{
+                    .mode = ops::GrSiteDeferredMode::WriteNormDown,
+                    .emit_inject = true,
+                    .eps = eps_,
+                    .zero_centred = true,
+                    .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                live_rows);
+            return;
         }
         ops::gr_write_norm(
             b.streams,
@@ -617,7 +669,7 @@ public:
                 b.mid,
                 b.routed,
                 b.shared_y,
-                s.post_l1,
+                s.post_ffn_l1,
                 std::nullopt,
                 b.streams,
                 std::nullopt,
@@ -626,14 +678,37 @@ public:
                 live_rows);
             return;
         }
-        const ttnn::Tensor& norm_w = (next == env_.args.num_hidden_layers)
-                                         ? env_.top("hyper_connection_mixer.hc_norm.weight")
-                                         : env_.weight(next, "attn_hyper_connection.hc_norm.weight");
+        const bool is_final = next == env_.args.num_hidden_layers;
+        const ttnn::Tensor& norm_w = is_final ? env_.top("hyper_connection_mixer.hc_norm.weight")
+                                              : env_.weight(next, "attn_hyper_connection.hc_norm.weight");
+        if (env_.gr_deferred_norm) {
+            const ttnn::Tensor& down_w = is_final ? env_.top("hyper_connection_mixer.input_mix_weight_down.weight")
+                                                  : env_.weight(next, "attn_hyper_connection.down_inject.weight");
+            ops::gr_site_deferred(
+                b.mid,
+                b.routed,
+                b.shared_y,
+                s.post_ffn_l1,
+                norm_w,
+                down_w,
+                b.streams,
+                s.xn,
+                s.act,
+                is_final ? std::nullopt : std::optional<ttnn::Tensor>(s.post_attn_l1),
+                ops::GrSiteDeferredConfig{
+                    .mode = ops::GrSiteDeferredMode::WriteNormDownFfnCombine,
+                    .emit_inject = !is_final,
+                    .eps = eps_,
+                    .zero_centred = true,
+                    .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                live_rows);
+            return;
+        }
         ops::gr_write_norm(
             b.mid,
             b.routed,
             b.shared_y,
-            s.post_l1,
+            s.post_ffn_l1,
             norm_w,
             b.streams,
             s.xn,
@@ -816,7 +891,8 @@ std::unique_ptr<Stage> make_gr_read(StageEnv& env, Sublayer sublayer, const Stag
             .post = attn ? &b.attn_post : &b.ffn_post,
             .share = share,
             .fused_norm = attn ? FusedNorm::SkipAfterFfnWrite : FusedNorm::Skip,
-            .post_to_l1 = true});
+            .post_to_l1 = true,
+            .post_slot = attn ? PostSlot::attn : PostSlot::ffn});
 }
 
 std::unique_ptr<Stage> make_gr_write(StageEnv& env, Sublayer sublayer, const Stage* share) {

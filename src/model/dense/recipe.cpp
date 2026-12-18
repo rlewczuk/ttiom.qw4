@@ -30,7 +30,11 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     qsa_{config.context_length, kv_format(config), qsa_tail_slots(config.verify_rows), options.drafter != nullptr},
     precision_(precision),
     gr_fused_(config.gr_fused && precision.hc),
+    gr_deferred_norm_(config.gr_deferred_norm && gr_fused_),
     options_(std::move(options)) {
+    if (config.gr_deferred_norm && !config.gr_fused) {
+        throw std::invalid_argument("qwen4::Recipe: gr_deferred_norm requires gr_fused=true");
+    }
     check_args(args_, config);
     if (options_.drafter != nullptr && options_.drafter->drafter_layer() != args_.num_hidden_layers) {
         throw std::invalid_argument(

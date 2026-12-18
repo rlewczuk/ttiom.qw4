@@ -36,6 +36,8 @@
 #include "ttiom/moe/device_form.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
+#include "ttiom/prompt_cache/key.hpp"
+#include "ttiom/prompt_cache/store.hpp"
 #include "reader/calibration.hpp"
 #include "temp_dir.hpp"
 #include "ttiom/reader/reader.hpp"
@@ -301,6 +303,7 @@ TEST_SUITE("device") {
         CHECK(p.dense.context_length == 4096);
         CHECK(p.dense.chunk_tokens == 512);
         CHECK_FALSE(p.dense.gr_fused);
+        CHECK_FALSE(p.dense.gr_deferred_norm);
         CHECK(p.dense.drafter_head_vocab == 65536);
         CHECK(p.device.device_id == 1);
         CHECK(p.reader.cards == std::vector<int>{1});
@@ -705,15 +708,23 @@ TEST_SUITE("device") {
         const std::string id_sharded = ttiom::engine::kv_identity(sharded, ttiom::moe::DeviceMode::bfp4_b);
         const std::string id_gr_fused =
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true);
+        const std::string id_gr_deferred =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, true);
 
         CHECK(id_bfp4.starts_with("shard:single.gguf:"));
         CHECK(id_bfp4.find("\ndevice_form=bfp4_b\n") != std::string::npos);
-        CHECK(id_bfp4.ends_with("\ngr_fused=0"));
+        CHECK(id_bfp4.find("\ngr_fused=0\n") != std::string::npos);
+        CHECK(id_bfp4.ends_with("\ngr_deferred_norm=0"));
         CHECK(id_bfp8.find("\ndevice_form=bfp8_b\n") != std::string::npos);
-        CHECK(id_bfp8.ends_with("\ngr_fused=0"));
-        CHECK(id_gr_fused.ends_with("\ngr_fused=1"));
+        CHECK(id_bfp8.find("\ngr_fused=0\n") != std::string::npos);
+        CHECK(id_bfp8.ends_with("\ngr_deferred_norm=0"));
+        CHECK(id_gr_fused.find("\ngr_fused=1\n") != std::string::npos);
+        CHECK(id_gr_fused.ends_with("\ngr_deferred_norm=0"));
+        CHECK(id_gr_deferred.find("\ngr_fused=1\n") != std::string::npos);
+        CHECK(id_gr_deferred.ends_with("\ngr_deferred_norm=1"));
         CHECK(id_bfp4 != id_bfp8);
         CHECK(id_bfp4 != id_gr_fused);
+        CHECK(id_gr_fused != id_gr_deferred);
         CHECK(id_sharded.find("shard:m-00001-of-00002.gguf:") != std::string::npos);
         CHECK(id_sharded.find("shard:m-00002-of-00002.gguf:") != std::string::npos);
         CHECK(id_sharded.find("shard:m-00001-of-00002.gguf:") < id_sharded.find("shard:m-00002-of-00002.gguf:"));
@@ -725,6 +736,9 @@ TEST_SUITE("device") {
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_bfp4, "salt1", 2) != ns_base);
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_bfp4, "", 3) != ns_base);
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_gr_fused, "", 2) != ns_base);
+        CHECK(
+            ttiom::engine::detail::prompt_cache_ns(id_gr_deferred, "", 2) !=
+            ttiom::engine::detail::prompt_cache_ns(id_gr_fused, "", 2));
 
         // Drafter namespace inputs: spec 0 vs 3, two --drafter files, drafter=model vs --drafter, and spec 1 vs 3
         // equality.
@@ -744,7 +758,8 @@ TEST_SUITE("device") {
         const std::string id_file_b = ttiom::engine::kv_identity(model_with_drafter, mode, &drafter_b);
 
         CHECK(id_model.find("\ndrafter=model\n") != std::string::npos);
-        CHECK(id_model.ends_with("\ngr_fused=0"));
+        CHECK(id_model.find("\ngr_fused=0\n") != std::string::npos);
+        CHECK(id_model.ends_with("\ngr_deferred_norm=0"));
         CHECK(id_file_a.find("\ndrafter:drafter_a.gguf:") != std::string::npos);
 
         // spec 0 uses format 2 and no drafter identity; spec 1 and spec 3 both use format 4 and the same identity.
@@ -758,6 +773,56 @@ TEST_SUITE("device") {
         CHECK(ns_spec1 == ns_spec3);
         CHECK(ns_spec3 != ns_file_b);
         CHECK(ns_model != ns_spec3);
+    }
+
+    TEST_CASE("kv_identity: prompt_cache::Store does not restore across qwen4.gr.deferred_norm=false and true") {
+        namespace pc = ttiom::prompt_cache;
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const std::string id_false =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false);
+        const std::string id_true =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, true);
+        const pc::Key ns_false = ttiom::engine::detail::prompt_cache_ns(id_false, "", 2);
+        const pc::Key ns_true = ttiom::engine::detail::prompt_cache_ns(id_true, "", 2);
+        REQUIRE(ns_false != ns_true);
+
+        std::vector<std::int32_t> tokens(512);
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            tokens[i] = static_cast<std::int32_t>(100 + i);
+        }
+
+        const auto commit_one = [&](pc::Store& store, const pc::Chain& chain, const std::string& id) {
+            auto blk = store.allocate(16);
+            auto pt = store.allocate(16);
+            REQUIRE(blk);
+            REQUIRE(pt);
+            pc::Turn turn{.id = id, .chain = &chain, .history_end = 512, .prompt_tokens = 512, .kv_tokens = 512};
+            turn.objects.push_back({.kind = pc::ObjectKind::block, .position = 512, .payload = std::move(*blk)});
+            turn.points.push_back({.position = 512, .kind = pc::PointKind::prompt_end});
+            turn.objects.push_back({.kind = pc::ObjectKind::point, .position = 512, .payload = std::move(*pt)});
+            REQUIRE(store.commit(std::move(turn)).id == id);
+        };
+
+        const pc::Chain chain_false(ns_false, tokens);
+        const pc::Chain chain_true(ns_true, tokens);
+
+        // Written under deferred_norm=false: hits under false, misses under true.
+        pc::Store store_false(ns_false, pc::Config{.host_bytes = 16ull << 20, .block_tokens = 512, .sweeper = false});
+        commit_one(store_false, chain_false, "entry-false");
+        CHECK(store_false.lookup(chain_false).matched_tokens == 512);
+        const pc::Match cross_to_true = store_false.lookup(chain_true);
+        CHECK(cross_to_true.matched_tokens == 0);
+        CHECK(cross_to_true.hold.empty());
+
+        // Written under deferred_norm=true: hits under true, misses under false.
+        pc::Store store_true(ns_true, pc::Config{.host_bytes = 16ull << 20, .block_tokens = 512, .sweeper = false});
+        commit_one(store_true, chain_true, "entry-true");
+        CHECK(store_true.lookup(chain_true).matched_tokens == 512);
+        const pc::Match cross_to_false = store_true.lookup(chain_false);
+        CHECK(cross_to_false.matched_tokens == 0);
+        CHECK(cross_to_false.hold.empty());
     }
 
     TEST_CASE(

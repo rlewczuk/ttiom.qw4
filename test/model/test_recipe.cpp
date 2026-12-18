@@ -302,6 +302,14 @@ TEST_SUITE("host") {
 
         const std::string msg = refusal([&] { (void)ttiom::models::qwen4::open_recipe(gguf, ttiom::dense::Config{}); });
         CHECK(msg.find("num_hidden_layers is 4") != std::string::npos);
+
+        ttiom::dense::Config bad_cfg;
+        bad_cfg.gr_fused = false;
+        bad_cfg.gr_deferred_norm = true;
+        const std::string deferred_msg =
+            refusal([&] { (void)ttiom::models::qwen4::Recipe(gguf, bad_cfg, Precision{.hc = true}); });
+        CHECK(deferred_msg.find("gr_deferred_norm") != std::string::npos);
+        CHECK(deferred_msg.find("gr_fused") != std::string::npos);
     }
 
     TEST_CASE("dram_sharded_table: lm_head's chunks fit its dtype, bfp8_b and bf16 (the full-16-bit dense option)") {

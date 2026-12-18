@@ -142,6 +142,7 @@ enum class Routed : std::uint8_t { zero, real };
 struct LayersOptions {
     std::optional<std::string> fp32{};       // qwen4.fp32; nullopt: the registry default
     std::optional<std::string> kv_format{};  // qwen4.kv_format; nullopt: the default
+    std::optional<bool> gr_deferred_norm{};  // dense::Config::gr_deferred_norm; nullopt: TTIOM_GR_DEFERRED_NORM == "1"
     Routed routed = Routed::zero;
 };
 

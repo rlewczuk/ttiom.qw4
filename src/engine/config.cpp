@@ -111,6 +111,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"qwen4.fp32", Kind::subset, "hc,qsa,indexer,router", 0, 0, {"hc", "qsa", "indexer", "router"}},
         // Fused 288-col GR down_inject and bank-order GR up weight packing / stages (015-QW4-PERF/GR).
         {"qwen4.gr.fused", Kind::boolean, true},
+        // One-pass deferred-norm GR site op (015-QW4-PERF/GR/GR-DEFERRED-NORM; Numeric, requires qwen4.gr.fused=true).
+        {"qwen4.gr.deferred_norm", Kind::boolean, false},
         // Drafter head vocabulary prefix in ids (0: full vocabulary); runs ceil(N / chunk_vocab) lm_head chunks.
         // Default 98,304 (3 bf16 chunks = 107,520 ids): wins at 8k (+6.56%) and 128k (+5.19%), docs/PERF.md.
         {"qwen4.drafter.head_vocab", Kind::integer, 98304, 0},
@@ -1022,6 +1024,9 @@ void Config::finish() {
         !entries_.at("prompt_cache.ssd.dirs").value.empty() && host.is_number() && host.get<std::uint64_t>() == 0) {
         throw ConfigError(
             "prompt_cache.ssd.dirs", "set with prompt_cache.host.mib 0: the SSD Tier loads through the host Tier");
+    }
+    if (entries_.at("qwen4.gr.deferred_norm").value.get<bool>() && !entries_.at("qwen4.gr.fused").value.get<bool>()) {
+        throw ConfigError("qwen4.gr.deferred_norm", "requires qwen4.gr.fused=true");
     }
     state_ = State::finished;
 }

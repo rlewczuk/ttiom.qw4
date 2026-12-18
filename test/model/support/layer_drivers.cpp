@@ -400,7 +400,8 @@ std::unique_ptr<LayersStack> LayersStack::open(const LayersOptions& o) {
 
 LayersStack::LayersStack(const LayersOptions& o) : options_(o) {
     const auto t0 = std::chrono::steady_clock::now();
-    FullStackOptions fo{.fp32 = o.fp32, .kv_format = o.kv_format, .replay = false};
+    FullStackOptions fo{
+        .fp32 = o.fp32, .kv_format = o.kv_format, .gr_deferred_norm = o.gr_deferred_norm, .replay = false};
     fo.moe = [this](const GgufSet& model) -> ttiom::dense::MoeHook& {
         ttiom::dense::MoeHook* inner = &zero_;
         if (options_.routed == Routed::real) {

@@ -26,6 +26,10 @@ enum class Sublayer : std::uint8_t { attn, ffn };
 //   SkipAfterFfnWrite: run NormOnly only at layer 0 and Engram layers; skip on layers 2..39.
 enum class FusedNorm : std::uint8_t { Always, Skip, SkipAfterFfnWrite };
 
+// Fused decode (R == 32, gr_fused) L1 post buffer slot (ping-ponged so gr_site_deferred never aliases
+// post_in/post_out).
+enum class PostSlot : std::uint8_t { attn, ffn };
+
 // A GR read: xn = block_norm(in, hc_norm, eps) per stream (group hidden_size, zero-centred); [down ‖ inject] =
 // xn · down_inject (the Pack's input_mix_weight_down ‖ block_inject_weight at pitch 32; input_mix_weight_down
 // without an inject); g = sigmoid(silu(down / 4) · input_mix_weight_up); x32 = Σ_s 0.25 · (g ⊙ xn)_s
@@ -46,10 +50,11 @@ struct GrReadSpec {
     // Unfused GrRead: reuse `in` as the `g` scratch buffer after block_norm (saves [1,1,R,4*hidden] fp32 DRAM).
     // Caller must not read `in` after run().
     bool reuse_in_as_g = false;
-    // Fused decode (R == 32, gr_fused): fused_norm controls NormOnly when points == nullptr; post_to_l1 writes post
-    // directly into L1 post_l1 when points == nullptr.
+    // Fused decode (R == 32, gr_fused): fused_norm controls NormOnly / NormDownOnly when points == nullptr; post_to_l1
+    // writes post directly into L1 (slot selected by post_slot) when points == nullptr.
     FusedNorm fused_norm = FusedNorm::Always;
     bool post_to_l1 = false;
+    PostSlot post_slot = PostSlot::attn;
 };
 std::unique_ptr<Stage> make_gr_read(StageEnv&, GrReadSpec);
 // The sublayer's read: attn from streams into attn_x, attn_x32, attn_post; ffn from mid into ffn_x, ffn_x32,

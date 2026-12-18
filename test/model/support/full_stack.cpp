@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <functional>
@@ -176,6 +177,14 @@ FullStack::FullStack(const FullStackOptions& o) {
     }
     if (o.kv_format) {
         config_.kv_format = *o.kv_format;
+    }
+    if (o.gr_deferred_norm.has_value()) {
+        config_.gr_deferred_norm = *o.gr_deferred_norm;
+    } else if (config_.gr_fused) {
+        const char* v = std::getenv("TTIOM_GR_DEFERRED_NORM");  // NOLINT(concurrency-mt-unsafe): test fixture
+        if (v != nullptr && std::string_view(v) == "1") {
+            config_.gr_deferred_norm = true;
+        }
     }
     if (o.drafter_head_vocab) {
         config_.drafter_head_vocab = *o.drafter_head_vocab;

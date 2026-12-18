@@ -8,6 +8,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -21,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -28,6 +30,7 @@
 #include <tt-metalium/buffer.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
@@ -789,4 +792,183 @@ TEST_CASE("gr_read: unfused GrRead shares FusedChunkGrRead xn and reuses in as g
                 .reuse_in_as_g = true}),
         "qwen4 gr: a read shares the scratch of a stage that is no GR read",
         std::invalid_argument);
+}
+
+TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision.hc=false fallback, and M_live=1..4") {
+    constexpr int kR = 32;
+    constexpr std::uint32_t kK = 8192U;
+    constexpr std::uint32_t kHidden = 2048U;
+
+    ttnn::MeshDevice& dev = device();
+    const ttiom::GgufSet gguf(ttiom::test::require_path("TTIOM_MODEL"));
+    const std::vector<int> layers{0, 1, 2, 39};
+
+    const auto load_recipe = [&](bool gr_deferred_norm, bool hc_fp32) {
+        dense::Config cfg;
+        cfg.gr_fused = true;
+        cfg.gr_deferred_norm = gr_deferred_norm;
+        qwen4::Precision prec;
+        prec.hc = hc_fp32;
+        auto recipe = std::make_unique<qwen4::Recipe>(
+            gguf, cfg, prec, qwen4::RecipeOptions{.layers = layers, .top = true, .allocate_state = false});
+        const dense::Context ctx{
+            .device = dev,
+            .decode_rows = kR,
+            .chunk_tokens = cfg.chunk_tokens,
+            .upload = {},
+            .upload_sharded = {},
+            .gguf = &gguf};
+        dense::MemoryReport report;
+        recipe->load(ctx, report);
+        return std::tuple{std::move(recipe), cfg, report};
+    };
+
+    // 1. precision.hc=false fallback disables both gr_fused and gr_deferred_norm.
+    {
+        dense::Config cfg;
+        cfg.gr_fused = true;
+        cfg.gr_deferred_norm = true;
+        qwen4::Precision prec;
+        prec.hc = false;
+        qwen4::Recipe fallback(
+            gguf,
+            cfg,
+            prec,
+            qwen4::RecipeOptions{.layers = std::vector<int>{0}, .top = false, .allocate_state = false});
+        CHECK_FALSE(fallback.gr_fused());
+        CHECK_FALSE(fallback.gr_deferred_norm());
+    }
+
+    // 2. Zero second weight copy: identical DRAM weight bytes for deferred_norm=false vs true.
+    auto [fused_recipe, fused_cfg, fused_report] = load_recipe(/*gr_deferred_norm=*/false, /*hc_fp32=*/true);
+    auto [def_recipe, def_cfg, def_report] = load_recipe(/*gr_deferred_norm=*/true, /*hc_fp32=*/true);
+    REQUIRE(fused_recipe->gr_fused());
+    REQUIRE_FALSE(fused_recipe->gr_deferred_norm());
+    REQUIRE(def_recipe->gr_fused());
+    REQUIRE(def_recipe->gr_deferred_norm());
+    CHECK(def_report.weights == fused_report.weights);
+    CHECK(def_report.gr_down_bytes_per_site == fused_report.gr_down_bytes_per_site);
+    CHECK(def_report.gr_up_bytes_per_site == fused_report.gr_up_bytes_per_site);
+    CHECK(def_report.gr_final_down_bytes == fused_report.gr_final_down_bytes);
+
+    // 3. All 5 site patterns across M_live = 1..4:
+    //    (a) L=0 gr_read_attn (NormDownOnly + gr_up_mix)
+    //    (b) L=0 Attn->FFN (WriteNormDown + gr_up_mix)
+    //    (c) L=0->1 Engram boundary (WriteOnlyFfnCombine -> NormDownOnly + gr_up_mix)
+    //    (d) L=1->2 FFN->Attn (WriteNormDownFfnCombine emit_inject=true -> gr_up_mix)
+    //    (e) L=39->final_mix (WriteNormDownFfnCombine emit_inject=false -> gr_up_mix)
+    dense::ShapeEnv fused_shape{.device = dev, .R = kR, .config = fused_cfg};
+    dense::ShapeEnv def_shape{.device = dev, .R = kR, .config = def_cfg};
+    auto fused_prog = fused_recipe->program(fused_shape);
+    auto def_prog = def_recipe->program(def_shape);
+
+    const auto make_pattern = [](std::size_t rows, std::size_t cols, std::uint32_t seed) {
+        std::vector<float> v(rows * cols, 0.0f);
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t c = 0; c < cols; ++c) {
+                const std::uint32_t idx =
+                    (static_cast<std::uint32_t>(r) * 37U) + (static_cast<std::uint32_t>(c) * 13U) + seed;
+                const int q = static_cast<int>(idx % 29U) - 14;
+                v[(r * cols) + c] = static_cast<float>(q) * 0.03125f;
+            }
+        }
+        return v;
+    };
+    const auto upload_f32 = [&](const std::vector<float>& host, std::uint32_t cols, ttnn::Tensor& dst) {
+        const auto src = ttnn::Tensor::from_vector(
+            host,
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, static_cast<std::uint32_t>(kR), cols}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), ttnn::MemoryConfig{})),
+            &dev);
+        ttnn::copy(src, dst);
+    };
+    const auto rel_l2_live = [](const ttnn::Tensor& a, const ttnn::Tensor& b, int live_rows, std::size_t cols) {
+        const auto va = a.to_vector<float>();
+        const auto vb = b.to_vector<float>();
+        REQUIRE(va.size() == vb.size());
+        double num = 0.0;
+        double den = 0.0;
+        const std::size_t n = static_cast<std::size_t>(live_rows) * cols;
+        for (std::size_t i = 0; i < n; ++i) {
+            REQUIRE(std::isfinite(va[i]));
+            REQUIRE(std::isfinite(vb[i]));
+            const double d = static_cast<double>(va[i]) - static_cast<double>(vb[i]);
+            num += d * d;
+            den += static_cast<double>(vb[i]) * static_cast<double>(vb[i]);
+        }
+        return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    };
+
+    const std::vector<float> streams_in = make_pattern(kR, kK, 1U);
+    const std::vector<float> attn_y_in = make_pattern(kR, kHidden, 2U);
+    const std::vector<float> routed_in = make_pattern(kR, kHidden, 3U);
+    const std::vector<float> shared_in = make_pattern(kR, kHidden, 4U);
+
+    for (const int m_live : {1, 2, 3, 4}) {
+        CAPTURE(m_live);
+        std::vector<std::int32_t> toks(static_cast<std::size_t>(m_live), 100);
+        dense::Step step{.mode = dense::Mode::Decode, .tokens = toks, .start_pos = 0};
+        const std::array<dense::Step, 1> chunks{step};
+        fused_prog->tables(chunks);
+        fused_prog->write_tables(0);
+        def_prog->tables(chunks);
+        def_prog->write_tables(0);
+
+        const auto run_sites = [&](qwen4::Program& prog) {
+            qwen4::Buffers& b = prog.buffers();
+            qwen4::Slots& s = prog.slots();
+            upload_f32(streams_in, kK, b.streams);
+            upload_f32(attn_y_in, kHidden, b.attn_y);
+            upload_f32(routed_in, kHidden, b.routed);
+            upload_f32(shared_in, kHidden, b.shared_y);
+
+            // (a) L=0 read, (b) L=0 Attn->FFN, (c) L=0->1 Engram boundary
+            s.gr_read_attn->run(0);
+            const auto l0_attn_x = b.attn_x32.to_vector<float>();
+            s.gr_write_attn->run(0);
+            s.gr_read_ffn->run(0);
+            const auto l0_ffn_x = b.ffn_x32.to_vector<float>();
+            s.gr_write_ffn->run(0);
+
+            // (c)+(d) L=1 (Engram) -> L=2
+            s.gr_read_attn->run(1);
+            s.gr_write_attn->run(1);
+            s.gr_read_ffn->run(1);
+            s.gr_write_ffn->run(1);
+            s.gr_read_attn->run(2);
+            const auto l2_attn_x = b.attn_x32.to_vector<float>();
+
+            // (e) L=39 -> final_mix (Segment H)
+            s.gr_write_attn->run(39);
+            s.gr_read_ffn->run(39);
+            s.gr_write_ffn->run(39);
+            s.final_mix->run(qwen4::kTopLayer);
+            return std::tuple{l0_attn_x, l0_ffn_x, l2_attn_x};
+        };
+
+        const auto [f_l0_attn, f_l0_ffn, f_l2_attn] = run_sites(*fused_prog);
+        const auto [d_l0_attn, d_l0_ffn, d_l2_attn] = run_sites(*def_prog);
+
+        const auto vec_rel_l2 = [&](const std::vector<float>& a, const std::vector<float>& b) {
+            double num = 0.0;
+            double den = 0.0;
+            const std::size_t n = static_cast<std::size_t>(m_live) * kHidden;
+            for (std::size_t i = 0; i < n; ++i) {
+                REQUIRE(std::isfinite(a[i]));
+                REQUIRE(std::isfinite(b[i]));
+                const double diff = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+                num += diff * diff;
+                den += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+            }
+            return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+        };
+
+        CHECK(vec_rel_l2(d_l0_attn, f_l0_attn) < 1e-2);
+        CHECK(vec_rel_l2(d_l0_ffn, f_l0_ffn) < 1e-2);
+        CHECK(vec_rel_l2(d_l2_attn, f_l2_attn) < 1e-2);
+        CHECK(rel_l2_live(def_prog->buffers().streams, fused_prog->buffers().streams, m_live, kK) < 1e-2);
+        CHECK(rel_l2_live(def_prog->buffers().attn_x32, fused_prog->buffers().attn_x32, m_live, kHidden) < 1e-2);
+    }
 }

@@ -76,7 +76,8 @@ struct StageEnv {
     const Precision& precision;
     const dense::ShapeEnv& shape;  // the Runtime's per-step fields: rows, step, points, breakdown, chunk
     SessionState& state;
-    bool gr_fused = false;  // Recipe::gr_fused(): config.gr_fused && precision.hc
+    bool gr_fused = false;          // Recipe::gr_fused(): config.gr_fused && precision.hc
+    bool gr_deferred_norm = false;  // Recipe::gr_deferred_norm(): config.gr_deferred_norm && gr_fused
 
     // A layer's weight by its name without "layers.L."; std::logic_error naming the layer when RecipeOptions left it
     // out, std::out_of_range when it is not in the Pack.

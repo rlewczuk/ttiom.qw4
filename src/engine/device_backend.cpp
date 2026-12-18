@@ -208,6 +208,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.fp32 = c.get_string("qwen4.fp32");
     p.dense.kv_format = c.get_string("qwen4.kv_format");
     p.dense.gr_fused = c.get_bool("qwen4.gr.fused");
+    p.dense.gr_deferred_norm = c.get_bool("qwen4.gr.deferred_norm");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
@@ -389,10 +390,11 @@ void check_drafter_keys(const GgufSet& model, const GgufSet& drafter) {
     }
 }
 
-std::string kv_identity(const GgufSet& main, moe::DeviceMode mode, const GgufSet* drafter, bool gr_fused) {
+std::string kv_identity(
+    const GgufSet& main, moe::DeviceMode mode, const GgufSet* drafter, bool gr_fused, bool gr_deferred_norm) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
-    lines.reserve(main.shard_count() + 4);
+    lines.reserve(main.shard_count() + 5);
     const auto paths = main.shard_paths();
     for (std::uint32_t s = 0; s < main.shard_count(); ++s) {
         const Checksum fp = checksum(main.reader(s), 0, main.shard_header(s).data_offset(), buf);
@@ -419,6 +421,7 @@ std::string kv_identity(const GgufSet& main, moe::DeviceMode mode, const GgufSet
         }
     }
     lines.push_back(std::string("gr_fused=") + (gr_fused ? "1" : "0"));
+    lines.push_back(std::string("gr_deferred_norm=") + (gr_deferred_norm ? "1" : "0"));
     std::string out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (i > 0) {
@@ -1350,8 +1353,12 @@ private:
             for (const std::uint32_t n : slots) {
                 total += n;
             }
-            const std::string kv_id =
-                kv_identity(*main_, device_form_.mode, draft_length_ > 0 ? drafter_ : nullptr, p_.dense.gr_fused);
+            const std::string kv_id = kv_identity(
+                *main_,
+                device_form_.mode,
+                draft_length_ > 0 ? drafter_ : nullptr,
+                p_.dense.gr_fused,
+                p_.dense.gr_deferred_norm);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),

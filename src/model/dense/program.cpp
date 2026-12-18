@@ -37,7 +37,8 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
         .precision = recipe.precision(),
         .shape = shape,
         .state = recipe.session_state(),
-        .gr_fused = recipe.gr_fused()},
+        .gr_fused = recipe.gr_fused(),
+        .gr_deferred_norm = recipe.gr_deferred_norm()},
     head_row_(shape.R) {
     const auto r = static_cast<std::uint32_t>(shape.R);
     tables_.add("positions", {r});

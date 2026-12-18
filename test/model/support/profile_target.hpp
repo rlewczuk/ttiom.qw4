@@ -69,6 +69,7 @@ struct TargetOptions {
     int verify_rows = 0;
     bool zero_engram = false;
     bool jump = false;                            // --position-fill jump
+    bool gr_deferred_norm = false;                // --gr-deferred-norm
     std::filesystem::path out{};                  // the run directory, for a target's own files
     ttiom::perf::Breakdown* breakdown = nullptr;  // for a target's MoE hook that times itself (null: none)
 };
