@@ -4,10 +4,11 @@
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ttiom import models
+from ttiom.client import Token
 from ttiom.eval import report, retrieval
 from ttiom.eval.errors import RunError
 from ttiom.eval.longgate import CheckResult, JobContext, JobSpec
@@ -18,6 +19,13 @@ CHECK_ID = "c"
 LENGTHS: tuple[int, ...] = (262144, 393216, 524288)
 SEEDS: tuple[int, ...] = (1, 2, 3)
 MAX_TOKENS = 8192
+FORCED_ANSWER_MAX_TOKENS = 1024
+# Qwen4 close-thinking sequence (\n</think>\n); 248069 verified from data/teacher/qwen4.ids.json.
+THINK_CLOSE_TOKENS: tuple[tuple[int, str, bool], ...] = (
+    (198, "\n", False),
+    (248069, "</think>", True),
+    (198, "\n", False),
+)
 
 DEPTH_TO_LENGTH: dict[str, int] = {"256k": 262144, "384k": 393216, "500k": 524288}
 LENGTH_TO_DEPTH: dict[int, str] = {v: k for k, v in DEPTH_TO_LENGTH.items()}
@@ -86,9 +94,14 @@ def _flatten_prompts(data: Mapping[str, Any] | None) -> dict[tuple[int, int], di
     return by_key
 
 
+def _has_think_end(tokens: Sequence[Token], think_end: str) -> bool:
+    return any(t.special and t.text.endswith(think_end) for t in tokens)
+
+
 def run_job_part(ctx: JobContext, job_spec: JobSpec, run: Run) -> dict[str, Any]:
     """Run one greedy generation per needle prompt in `job_spec` and score facts + two-hop chains."""
-    encoder = models.by_id("qwen4").encoder()
+    model_data = models.by_id("qwen4")
+    encoder = model_data.encoder()
     prompt_records: list[dict[str, Any]] = []
 
     for length, seed in _parse_job_fixtures(job_spec):
@@ -114,10 +127,44 @@ def run_job_part(ctx: JobContext, job_spec: JobSpec, run: Run) -> dict[str, Any]
         if gen.final is not None:
             ctx.finals.append(gen.final)
 
-        evaluation = retrieval.evaluate_reply(gen.tokens, meta["facts"], encoder, chains=meta.get("chains", ()))
-        token_ids = [t.token for t in gen.tokens]
-        tok_sha = _tokens_sha256(token_ids)
+        all_tokens: list[Token] = list(gen.tokens)
         finish_reason = (gen.final or {}).get("finish_reason")
+        final_event = gen.final
+        forced_think_close = False
+        phase1_completion_tokens = len(gen.tokens)
+        phase2_completion_tokens = 0
+
+        if finish_reason == "length" and not _has_think_end(gen.tokens, model_data.think_end):
+            remaining = length - len(prompt_ids) - len(gen.tokens) - len(THINK_CLOSE_TOKENS)
+            if remaining > 0:
+                close_ids = [tok_id for tok_id, _, _ in THINK_CLOSE_TOKENS]
+                phase2_ids = [
+                    *send_ids,
+                    *(t.token for t in gen.tokens),
+                    *(fake_ids(close_ids) if ctx.fake else close_ids),
+                ]
+                gen2 = run.engine.generate(
+                    tokens=phase2_ids,
+                    temperature=0,
+                    max_tokens=min(FORCED_ANSWER_MAX_TOKENS, remaining),
+                    timeout=run.left(),
+                )
+                for _ in gen2:
+                    pass
+                if gen2.final is not None:
+                    ctx.finals.append(gen2.final)
+                synthetic_close_tokens = [
+                    Token(tok_id, text, 0.0, special) for tok_id, text, special in THINK_CLOSE_TOKENS
+                ]
+                all_tokens = [*gen.tokens, *synthetic_close_tokens, *gen2.tokens]
+                finish_reason = (gen2.final or {}).get("finish_reason")
+                final_event = gen2.final
+                forced_think_close = True
+                phase2_completion_tokens = len(gen2.tokens)
+
+        evaluation = retrieval.evaluate_reply(all_tokens, meta["facts"], encoder, chains=meta.get("chains", ()))
+        token_ids = [t.token for t in all_tokens]
+        tok_sha = _tokens_sha256(token_ids)
         ttft_ms = gen.tokens[0].ms if gen.tokens else (gen.final or {}).get("timings", {}).get("prefill_ms")
 
         reply_payload = {
@@ -126,6 +173,9 @@ def run_job_part(ctx: JobContext, job_spec: JobSpec, run: Run) -> dict[str, Any]
             "seed": seed,
             "parsed": evaluation["parsed"],
             "finish_reason": finish_reason,
+            "forced_think_close": forced_think_close,
+            "phase1_completion_tokens": phase1_completion_tokens,
+            "phase2_completion_tokens": phase2_completion_tokens,
             "completion_tokens": len(token_ids),
             "ttft_ms": ttft_ms,
             "facts": evaluation["facts"],
@@ -135,7 +185,7 @@ def run_job_part(ctx: JobContext, job_spec: JobSpec, run: Run) -> dict[str, Any]
             "raw_text": evaluation["raw_text"],
             "tokens": token_ids,
             "tokens_sha256": tok_sha,
-            "final": gen.final,
+            "final": final_event,
         }
         report.write_text(
             ctx.job_dir / f"needles-{length}-s{seed}.reply.json",
@@ -149,6 +199,7 @@ def run_job_part(ctx: JobContext, job_spec: JobSpec, run: Run) -> dict[str, Any]
             "prompt_tokens": len(prompt_ids),
             "completion_tokens": len(token_ids),
             "finish_reason": finish_reason,
+            "forced_think_close": forced_think_close,
             "parsed": evaluation["parsed"],
             "facts_retrieved": evaluation["retrieved"],
             "facts_total": evaluation["total"],

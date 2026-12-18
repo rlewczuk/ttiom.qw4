@@ -63,6 +63,7 @@ def test_plugin_registration_and_manifest_keys(monkeypatch):
     assert check_needles.LENGTHS == (262144, 393216, 524288)
     assert check_needles.SEEDS == (1, 2, 3)
     assert check_needles.MAX_TOKENS == 8192
+    assert check_needles.FORCED_ANSWER_MAX_TOKENS == 1024
 
     # Prompt selection across reduced/exact, reduced/reordered, and full
     assert check_needles.manifest_keys("reduced", "exact") == [
@@ -482,3 +483,294 @@ def test_longgate_check_c_full_and_cross_level_reordered_fake_backend(engine_bin
     assert rc_red == 0
     red_summary = json.loads((red_out / "summary.json").read_text())
     assert red_summary["verdict"] == "pass"
+
+
+def test_run_job_part_max_tokens_cap_and_clamping(tmp_path: Path, monkeypatch):
+    from ttiom.eval.longgate import check_needles
+
+    testing.chat_tokenizer(tmp_path / "ckpt", monkeypatch)
+
+    class _FakeGen:
+        def __init__(self):
+            self.tokens = []
+            self.final = {"finish_reason": "stop", "timings": {"prefill_ms": 1.0}}
+
+        def __iter__(self):
+            return iter(())
+
+    recorded_max_tokens: list[int] = []
+
+    class _FakeEngine:
+        def generate(self, *, tokens, temperature, max_tokens, timeout):
+            recorded_max_tokens.append(max_tokens)
+            return _FakeGen()
+
+    class _FakeRun:
+        engine = _FakeEngine()
+
+        def left(self) -> float:
+            return 60.0
+
+    resolved: dict[str, Path] = {}
+    for length, prompt_len in ((524288, 16), (262144, 262144 - 500)):
+        ids_path = tmp_path / f"needles-{length}-s1.ids.json"
+        meta_path = tmp_path / f"needles-{length}-s1.meta.json"
+        ids_file.write_ids(
+            ids_path,
+            {
+                "version": "v1",
+                "seg_tokens": prompt_len,
+                "tokenizer": "fake",
+                "segments": [{"name": "prompt", "ids": [1] * prompt_len}],
+            },
+        )
+        meta_path.write_text(json.dumps({"facts": [], "chains": []}), encoding="utf-8")
+        resolved[f"needles_{length}_s1_ids"] = ids_path
+        resolved[f"needles_{length}_s1_meta"] = meta_path
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    ctx = longgate.JobContext(
+        level="reduced",
+        change_class="reordered",
+        run_dir=tmp_path,
+        job_dir=job_dir,
+        manifest={},
+        resolved_paths=resolved,
+        baseline_dir=None,
+        record_baseline=False,
+        fake=True,
+        checks=("c",),
+    )
+    spec = longgate.JobSpec(
+        name="cap-test",
+        checks=("c",),
+        context_length=524288,
+        fixture_ids=("needles-500k-s1", "needles-256k-s1"),
+    )
+    check_needles.run_job_part(ctx, spec, _FakeRun())
+    assert recorded_max_tokens == [8192, 500]
+
+
+def _make_needles_job(
+    tmp_path: Path,
+    *,
+    length: int = 262144,
+    prompt_ids: list[int] | None = None,
+    facts: list[dict] | None = None,
+    chains: list[dict] | None = None,
+    fake: bool = False,
+) -> tuple[longgate.JobContext, longgate.JobSpec]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    pids = list(range(10, 26)) if prompt_ids is None else prompt_ids
+    ids_path = tmp_path / f"needles-{length}-s1.ids.json"
+    meta_path = tmp_path / f"needles-{length}-s1.meta.json"
+    ids_file.write_ids(
+        ids_path,
+        {
+            "version": "v1",
+            "seg_tokens": len(pids),
+            "tokenizer": "qwen4",
+            "segments": [{"name": "prompt", "ids": pids}],
+        },
+    )
+    meta_path.write_text(
+        json.dumps({"facts": facts or [], "chains": chains or []}),
+        encoding="utf-8",
+    )
+    job_dir = tmp_path / "job"
+    job_dir.mkdir(exist_ok=True)
+    ctx = longgate.JobContext(
+        level="reduced",
+        change_class="reordered",
+        run_dir=tmp_path,
+        job_dir=job_dir,
+        manifest={},
+        resolved_paths={
+            f"needles_{length}_s1_ids": ids_path,
+            f"needles_{length}_s1_meta": meta_path,
+        },
+        baseline_dir=None,
+        record_baseline=False,
+        fake=fake,
+        checks=("c",),
+    )
+    depth = {262144: "256k", 393216: "384k", 524288: "500k"}[length]
+    spec = longgate.JobSpec(
+        name="fallback-test",
+        checks=("c",),
+        context_length=length,
+        fixture_ids=(f"needles-{depth}-s1",),
+    )
+    return ctx, spec
+
+
+class _ScriptedGen:
+    def __init__(self, tokens, final):
+        self.tokens = list(tokens)
+        self.final = final
+
+    def __iter__(self):
+        return iter(self.tokens)
+
+
+class _ScriptedRun:
+    def __init__(self, responses):
+        self.calls: list[dict] = []
+        self._responses = list(responses)
+        self.engine = self
+
+    def generate(self, *, tokens, temperature, max_tokens, timeout):
+        self.calls.append(
+            {
+                "tokens": list(tokens),
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "timeout": timeout,
+            }
+        )
+        return self._responses.pop(0)
+
+    def left(self) -> float:
+        return 120.0
+
+
+def test_run_job_part_no_fallback_on_stop(tmp_path: Path, monkeypatch):
+    from ttiom.client import Token
+    from ttiom.eval.longgate import check_needles
+
+    testing.chat_tokenizer(tmp_path / "ckpt", monkeypatch)
+    ctx, spec = _make_needles_job(
+        tmp_path,
+        facts=[{"key": "f0", "value": "VAL0", "token_position": 1, "depth": 0.1}],
+    )
+    p1_tokens = [
+        Token(100, "thinking", 1.0, False),
+        Token(248069, "</think>", 2.0, True),
+        Token(101, "VAL0", 3.0, False),
+        Token(248046, "<|im_end|>", 4.0, True),
+    ]
+    run = _ScriptedRun([_ScriptedGen(p1_tokens, {"finish_reason": "stop", "timings": {"prefill_ms": 1.0}})])
+
+    out = check_needles.run_job_part(ctx, spec, run)
+    assert len(run.calls) == 1
+    assert len(ctx.finals) == 1
+    rec = out["prompts"][0]
+    assert rec["finish_reason"] == "stop"
+    assert rec["parsed"] is True
+    assert rec["facts_retrieved"] == 1
+    assert rec["forced_think_close"] is False
+    assert rec["tokens"] == [100, 248069, 101, 248046]
+
+    reply = json.loads((ctx.job_dir / "needles-262144-s1.reply.json").read_text(encoding="utf-8"))
+    assert reply["forced_think_close"] is False
+    assert reply["phase1_completion_tokens"] == 4
+    assert reply["phase2_completion_tokens"] == 0
+
+
+def test_run_job_part_no_fallback_on_length_with_think_end(tmp_path: Path, monkeypatch):
+    from ttiom.client import Token
+    from ttiom.eval.longgate import check_needles
+
+    testing.chat_tokenizer(tmp_path / "ckpt", monkeypatch)
+    ctx, spec = _make_needles_job(tmp_path)
+    p1_tokens = [
+        Token(100, "thinking", 1.0, False),
+        Token(248069, "</think>", 2.0, True),
+        Token(101, "partial answer", 3.0, False),
+    ]
+    run = _ScriptedRun([_ScriptedGen(p1_tokens, {"finish_reason": "length"})])
+
+    out = check_needles.run_job_part(ctx, spec, run)
+    assert len(run.calls) == 1
+    rec = out["prompts"][0]
+    assert rec["finish_reason"] == "length"
+    assert rec["forced_think_close"] is False
+    assert rec["tokens"] == [100, 248069, 101]
+
+
+def test_run_job_part_forced_think_close_fallback_parses_and_retrieves(tmp_path: Path, monkeypatch):
+    from ttiom.client import Token
+    from ttiom.eval.longgate import check_needles
+
+    testing.chat_tokenizer(tmp_path / "ckpt", monkeypatch)
+    prompt_ids = [11, 12, 13, 14]
+    ctx, spec = _make_needles_job(
+        tmp_path,
+        length=524288,
+        prompt_ids=prompt_ids,
+        facts=[{"key": "build_tag", "value": "PF7V-5PD8-BHHW", "token_position": 2, "depth": 0.2}],
+        chains=[{"key": "chain_0", "value": "CHAIN-VAL-0"}],
+    )
+    p1_tokens = [
+        Token(200, "looping thoughts ", 10.0, False),
+        Token(201, "still thinking", 20.0, False),
+    ]
+    p2_tokens = [
+        Token(300, "build_tag: PF7V-5PD8-BHHW\n", 30.0, False),
+        Token(301, "chain_0: CHAIN-VAL-0", 40.0, False),
+        Token(248046, "<|im_end|>", 50.0, True),
+    ]
+    run = _ScriptedRun(
+        [
+            _ScriptedGen(p1_tokens, {"finish_reason": "length", "phase": 1}),
+            _ScriptedGen(p2_tokens, {"finish_reason": "stop", "phase": 2}),
+        ]
+    )
+
+    out = check_needles.run_job_part(ctx, spec, run)
+    assert len(run.calls) == 2
+    assert run.calls[0]["max_tokens"] == 8192
+    assert run.calls[1]["tokens"] == prompt_ids + [200, 201, 198, 248069, 198]
+    assert run.calls[1]["temperature"] == 0
+    assert run.calls[1]["max_tokens"] == 1024
+    assert len(ctx.finals) == 2
+
+    rec = out["prompts"][0]
+    assert rec["finish_reason"] == "stop"
+    assert rec["parsed"] is True
+    assert rec["facts_retrieved"] == 1
+    assert rec["chains_retrieved"] == 1
+    assert rec["all_retrieved"] is True
+    assert rec["forced_think_close"] is True
+    assert rec["tokens"] == [200, 201, 198, 248069, 198, 300, 301, 248046]
+    assert rec["completion_tokens"] == 8
+
+    reply = json.loads((ctx.job_dir / "needles-524288-s1.reply.json").read_text(encoding="utf-8"))
+    assert reply["forced_think_close"] is True
+    assert reply["phase1_completion_tokens"] == 2
+    assert reply["phase2_completion_tokens"] == 3
+    assert reply["reasoning"] == "looping thoughts still thinking\n"
+    assert reply["answer"] == "\nbuild_tag: PF7V-5PD8-BHHW\nchain_0: CHAIN-VAL-0"
+
+
+def test_run_job_part_forced_think_close_remaining_clamp_and_zero_guard(tmp_path: Path, monkeypatch):
+    from ttiom.client import Token
+    from ttiom.eval.longgate import check_needles
+
+    testing.chat_tokenizer(tmp_path / "ckpt", monkeypatch)
+
+    # Case 1: remaining is 50 (< 1024), so Phase 2 max_tokens is clamped to 50.
+    prompt_len_clamped = 262144 - 8192 - 3 - 50
+    ctx1, spec1 = _make_needles_job(tmp_path / "clamped", length=262144, prompt_ids=[7] * prompt_len_clamped)
+    p1_tokens = [Token(50, "x", 1.0, False)] * 8192
+    p2_tokens = [Token(60, "ok", 2.0, False), Token(248046, "<|im_end|>", 3.0, True)]
+    run1 = _ScriptedRun(
+        [
+            _ScriptedGen(p1_tokens, {"finish_reason": "length"}),
+            _ScriptedGen(p2_tokens, {"finish_reason": "stop"}),
+        ]
+    )
+    out1 = check_needles.run_job_part(ctx1, spec1, run1)
+    assert len(run1.calls) == 2
+    assert run1.calls[1]["max_tokens"] == 50
+    assert out1["prompts"][0]["forced_think_close"] is True
+
+    # Case 2: remaining <= 0 (prompt + p1 + 3 close tokens >= context_length), so Phase 2 is skipped.
+    prompt_len_full = 262144 - 8192 - 3
+    ctx2, spec2 = _make_needles_job(tmp_path / "full", length=262144, prompt_ids=[7] * prompt_len_full)
+    run2 = _ScriptedRun([_ScriptedGen(p1_tokens, {"finish_reason": "length"})])
+    out2 = check_needles.run_job_part(ctx2, spec2, run2)
+    assert len(run2.calls) == 1
+    assert out2["prompts"][0]["forced_think_close"] is False
+    assert out2["prompts"][0]["finish_reason"] == "length"

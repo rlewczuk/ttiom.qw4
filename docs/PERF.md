@@ -330,7 +330,7 @@ uv run --project python ttiom-eval longgate --level full --record-baseline --job
 |---|---|---|---|
 | `a` | Masked KL, top-1, confident top-1, PPL vs Teacher on Teacher `set` + six 2,048-position depth spans (`8k`, `32k`, `64k`, `128k`, `192k`, `263k`) | all | all |
 | `b` | Self-drift: depth-only greedy `T=512` decode + forced KL vs baseline (`R` / `R_k` from baseline vs `qwen4.kv_format=bf16`) | `256k` | `128k`, `256k`, `384k`, `500k` |
-| `c` | 8 planted needles + 2 two-hop chains at 95% fill (`max_tokens` 8,192, greedy) | `256k` seed 1 (+ `500k` seed 1 under `reordered`) | `256k`, `384k`, `500k` × seeds 1–3 |
+| `c` | 8 planted needles + 2 two-hop chains at 95% fill (`max_tokens` 8,192 greedy; forced `</think>` + 1,024 answer tokens on `finish_reason == "length"` without `</think>`) | `256k` seed 1 (+ `500k` seed 1 under `reordered`) | `256k`, `384k`, `500k` × seeds 1–3 |
 | `d` | Agentic replay (`opencode`, `omp`): schema validity, tool/arg match, call-token KL vs Teacher (256K) and baseline | `256k`, 8 cuts/harness | `256k` and `500k`, all cuts (35/36 `opencode`, 27/27 `omp`) |
 | `e` | Probe: QSA top-512 selection agreement + exact tie-set self-check, router top-8 flips, GDN state relative Frobenius drift | `128k`, `256k` | `128k`, `256k`, `500k` |
 
