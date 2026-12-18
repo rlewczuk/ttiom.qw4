@@ -317,7 +317,8 @@ std::unique_ptr<Stage> make_final_mix(StageEnv& env, const Stage* share) {
             .x = &b.attn_x,
             .x32 = b.attn_x32,
             .post = nullptr,
-            .share = share});
+            .share = share,
+            .fused_norm = FusedNorm::Skip});
 }
 
 std::unique_ptr<dense::HeadStage> make_head(StageEnv& env) {

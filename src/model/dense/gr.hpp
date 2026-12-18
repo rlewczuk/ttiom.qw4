@@ -20,6 +20,12 @@ namespace ttiom::models::qwen4 {
 
 enum class Sublayer : std::uint8_t { attn, ffn };
 
+// Fused decode (R == 32, gr_fused) NormOnly policy when points == nullptr:
+//   Always: always run NormOnly (default; safe for standalone callers like Drafter).
+//   Skip: skip NormOnly (preceding gr_write_attn or gr_write_ffn already wrote L1 xn).
+//   SkipAfterFfnWrite: run NormOnly only at layer 0 and Engram layers; skip on layers 2..39.
+enum class FusedNorm : std::uint8_t { Always, Skip, SkipAfterFfnWrite };
+
 // A GR read: xn = block_norm(in, hc_norm, eps) per stream (group hidden_size, zero-centred); [down ‖ inject] =
 // xn · down_inject (the Pack's input_mix_weight_down ‖ block_inject_weight at pitch 32; input_mix_weight_down
 // without an inject); g = sigmoid(silu(down / 4) · input_mix_weight_up); x32 = Σ_s 0.25 · (g ⊙ xn)_s
@@ -37,9 +43,9 @@ struct GrReadSpec {
     ttnn::Tensor* post;   // [1,1,R,128], or null: no inject
     // Another GR read of the same program whose scratch this one shares (the reads never overlap on CQ0); null: own.
     const Stage* share = nullptr;
-    // Fused decode (R == 32, gr_fused): pre_normalized skips NormOnly when points == nullptr (gr_write_attn already
-    // wrote L1 xn); post_to_l1 writes post directly into L1 attn_post_l1 when points == nullptr.
-    bool pre_normalized = false;
+    // Fused decode (R == 32, gr_fused): fused_norm controls NormOnly when points == nullptr; post_to_l1 writes post
+    // directly into L1 post_l1 when points == nullptr.
+    FusedNorm fused_norm = FusedNorm::Always;
     bool post_to_l1 = false;
 };
 std::unique_ptr<Stage> make_gr_read(StageEnv&, GrReadSpec);
@@ -48,8 +54,10 @@ std::unique_ptr<Stage> make_gr_read(StageEnv&, GrReadSpec);
 std::unique_ptr<Stage> make_gr_read(StageEnv&, Sublayer, const Stage* share = nullptr);
 
 // A GR write: ops::hc_post(y, residual, post, comb = the identity, out), out_s = residual_s + post_s · y; attn:
-// streams, attn_y, attn_post into mid; ffn: mid, ffn_y, ffn_post into streams. Under gr_fused at R == 32, attn uses
-// ops::gr_write_norm(WriteNorm) sharing scratch with `share` (gr_read_attn). No point (mid and out are the program's).
+// streams, attn_y, attn_post into mid; ffn: mid, ffn_y, ffn_post into streams. Under gr_fused at R == 32, both
+// sublayers use ops::gr_write_norm sharing scratch with `share` (gr_read_attn): attn uses WriteNorm; ffn absorbs
+// ffn_combine via WriteNormFfnCombine / WriteOnlyFfnCombine when points == nullptr (WriteOnly when points != nullptr).
+// No point (mid and out are the program's).
 std::unique_ptr<Stage> make_gr_write(StageEnv&, Sublayer, const Stage* share = nullptr);
 
 // The PointMap of the posts and injects at dense::kColumnPitch: [R, 128] on the device ↔ [T, 4] golden.

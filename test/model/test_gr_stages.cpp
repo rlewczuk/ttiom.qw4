@@ -9,6 +9,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -27,6 +28,7 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "alloc_check.hpp"
+#include "dense/metrics.hpp"
 #include "dense/sampling.hpp"  // SampleReads, for head.sample
 #include "device_fixture.hpp"
 #include "driver.hpp"
@@ -327,6 +329,283 @@ TEST_CASE("GR fused R=32: s1 layer 0 boundary points, M_live=1..4, zero alloc, t
         CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x32), t::kDim), first_m(eager_final_x, t::kDim)));
     }
     trace::release_trace(&device(), tid);
+}
+
+TEST_CASE(
+    "GR fused R=32: all 4 Backbone site classes, M_live=1..4, zero alloc, trace replay == eager, ffn.y fallback") {
+    t::Fixture& f = fast();
+    REQUIRE(f.recipe().gr_fused());
+    const auto make_shared_y = [](const t::Golden& golden, int layer, std::int64_t first, int rows) {
+        const t::HostTensor<float> out = golden.rows(layer, "shared.out", first, rows);
+        const t::HostTensor<float> gate = golden.rows(layer, "shared.gate", first, rows);
+        t::HostTensor<float> sy = out;
+        for (int r = 0; r < rows; ++r) {
+            const float g = 1.0f / (1.0f + std::exp(-gate.data[static_cast<std::size_t>(r)]));
+            for (int c = 0; c < t::kDim; ++c) {
+                sy.data[static_cast<std::size_t>((r * t::kDim) + c)] *= g;
+            }
+        }
+        return sy;
+    };
+
+    const auto first_m = [](const std::vector<float>& v, std::size_t m, std::size_t width) {
+        return std::span<const float>(v).first(m * width);
+    };
+
+    const auto check_close =
+        [](std::string_view label, std::span<const float> got, const t::HostTensor<float>& want, double max_rel_l2) {
+            CAPTURE(label);
+            const ttiom::test::dense::Metrics met = ttiom::test::dense::compare(got, want.data);
+            CAPTURE(met.rel_l2);
+            CAPTURE(met.max_abs);
+            CHECK(met.nonfinite_equal);
+            CHECK(met.rel_l2 <= max_rel_l2);
+        };
+
+    // 1. All 4 decode-shape fused site classes with points == nullptr at M_live = 1..4:
+    //    - Layer 0: NormOnly -> gr_down -> gr_up_mix
+    //    - Layer 0 FFN -> Layer 1 Engram: WriteOnlyFfnCombine -> DRAM streams (+ engram) -> gr_read_attn(1) NormOnly
+    //    - Layer 1 FFN -> Layer 2 attn: WriteNormFfnCombine -> gr_read_attn(2) (skips NormOnly)
+    //    - Layer 39 FFN -> Segment H final_mix: WriteNormFfnCombine -> final_mix (skips NormOnly)
+    {
+        t::Driver d(f, "s1", 0);
+        q::Program& p = d.program(t::kDecodeR);
+        q::Buffers& b = p.buffers();
+        q::Slots& s = p.slots();
+        const std::span<const std::int32_t> ids(d.golden().tokens());
+        d.env(t::kDecodeR).points = nullptr;
+
+        // Helper: run all 4 fused site classes across M_live = 1..4 and verify against golden, zero alloc, and trace ==
+        // eager.
+        const auto run_l0_l1_engram = [&] {
+            s.gr_read_attn->run(0);
+            s.gr_write_attn->run(0);
+            s.gr_read_ffn->run(0);
+            s.gr_write_ffn->run(0);  // WriteOnlyFfnCombine -> DRAM streams
+        };
+        const auto run_l1_to_l2 = [&] {
+            s.gr_read_attn->run(1);   // NormOnly on DRAM streams (+ engram)
+            s.gr_write_attn->run(1);  // WriteNorm -> mid, L1 xn
+            s.gr_read_ffn->run(1);    // skips NormOnly -> post_l1
+            s.gr_write_ffn->run(1);   // WriteNormFfnCombine -> DRAM streams, L1 xn (L2 attn_norm)
+            s.gr_read_attn->run(2);   // skips NormOnly -> attn_x32
+        };
+        const auto run_l39_to_final = [&] {
+            // Seed L39 mid and L1 xn via gr_write_attn(39) with attn_y = 0, then gr_read_ffn(39) -> post_l1.
+            s.gr_write_attn->run(39);
+            s.gr_read_ffn->run(39);
+            s.gr_write_ffn->run(39);         // WriteNormFfnCombine -> DRAM streams, L1 xn (top hc_norm)
+            s.final_mix->run(q::kTopLayer);  // skips NormOnly -> attn_x32
+        };
+
+        // Warm up caches before alloc check and trace capture.
+        const ttiom::dense::Step warm_step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = ids.first(1),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::Last};
+        p.tables({&warm_step, 1});
+        p.write_tables(0);
+        run_l0_l1_engram();
+        run_l1_to_l2();
+        run_l39_to_final();
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+        expect_no_allocation(device(), [&] {
+            run_l0_l1_engram();
+            run_l1_to_l2();
+            run_l39_to_final();
+        });
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+        // Capture one trace per site chain and replay across M_live = 1..4 without re-capturing.
+        namespace trace = ttnn::operations::trace;
+        const ttnn::MeshTraceId tid_l0 = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+        run_l0_l1_engram();
+        trace::end_trace_capture(&device(), tid_l0, ttnn::QueueId(0));
+
+        const ttnn::MeshTraceId tid_l12 = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+        run_l1_to_l2();
+        trace::end_trace_capture(&device(), tid_l12, ttnn::QueueId(0));
+
+        const ttnn::MeshTraceId tid_l39 = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+        run_l39_to_final();
+        trace::end_trace_capture(&device(), tid_l39, ttnn::QueueId(0));
+
+        for (std::size_t m = 1; m <= 4; ++m) {
+            CAPTURE(m);
+            const auto rows = static_cast<int>(m);
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = ids.subspan(10, m),
+                .start_pos = 10,
+                .logits = ttiom::dense::Logits::Last};
+            p.tables({&step, 1});
+            p.write_tables(0);
+
+            // Site 1 & 2: Layer 0 -> WriteOnlyFfnCombine DRAM streams (matching golden L0 out).
+            t::StepContext ctx0{.driver = d, .program = p, .step = step, .layer = 0, .first = 10, .rows = rows};
+            const t::HostTensor<float> sy0 = make_shared_y(d.golden(), 0, 10, rows);
+            const auto seed_l0 = [&] {
+                ctx0.write(b.streams, "in");
+                ctx0.write(b.attn_y, "attn.y");
+                ctx0.write(b.routed, "routed.out");
+                ctx0.write(b.shared_y, sy0);
+            };
+            seed_l0();
+            run_l0_l1_engram();
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const std::vector<float> eager_l0_out = t::read_floats(b.streams);
+            check_close(
+                "L0 out (WriteOnlyFfnCombine)",
+                first_m(eager_l0_out, m, t::kHc * t::kDim),
+                d.golden().rows(0, "out", 10, rows),
+                1e-2);
+
+            seed_l0();
+            trace::execute_trace(&device(), tid_l0, ttnn::QueueId(0), true);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            CHECK(bitwise_equal(
+                first_m(t::read_floats(b.streams), m, t::kHc * t::kDim), first_m(eager_l0_out, m, t::kHc * t::kDim)));
+
+            // Site 3: Layer 1 (after Engram) -> WriteNormFfnCombine -> Layer 2 gr_read_attn (skipping NormOnly).
+            t::StepContext ctx1{.driver = d, .program = p, .step = step, .layer = 1, .first = 10, .rows = rows};
+            t::HostTensor<float> l1_in = d.golden().rows(1, "in", 10, rows);
+            const t::HostTensor<float> l1_eng = d.golden().rows(1, "engram.out", 10, rows);
+            for (std::size_t i = 0; i < l1_in.data.size(); ++i) {
+                l1_in.data[i] += l1_eng.data[i];
+            }
+            const t::HostTensor<float> sy1 = make_shared_y(d.golden(), 1, 10, rows);
+            const auto seed_l12 = [&] {
+                ctx1.write(b.streams, l1_in);
+                ctx1.write(b.attn_y, "attn.y");
+                ctx1.write(b.routed, "routed.out");
+                ctx1.write(b.shared_y, sy1);
+            };
+            seed_l12();
+            run_l1_to_l2();
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const std::vector<float> eager_l1_out = t::read_floats(b.streams);
+            const std::vector<float> eager_l2_x32 = t::read_floats(b.attn_x32);
+            check_close(
+                "L1 out (WriteNormFfnCombine)",
+                first_m(eager_l1_out, m, t::kHc * t::kDim),
+                d.golden().rows(1, "out", 10, rows),
+                1e-2);
+            check_close(
+                "L2 attn.x (skip NormOnly)",
+                first_m(eager_l2_x32, m, t::kDim),
+                d.golden().rows(2, "attn.x", 10, rows),
+                1e-2);
+
+            seed_l12();
+            trace::execute_trace(&device(), tid_l12, ttnn::QueueId(0), true);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            CHECK(bitwise_equal(
+                first_m(t::read_floats(b.streams), m, t::kHc * t::kDim), first_m(eager_l1_out, m, t::kHc * t::kDim)));
+            CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x32), m, t::kDim), first_m(eager_l2_x32, m, t::kDim)));
+
+            // Site 4: Layer 39 FFN -> WriteNormFfnCombine -> DRAM streams + final_mix (skipping NormOnly).
+            t::StepContext ctx39{.driver = d, .program = p, .step = step, .layer = 39, .first = 10, .rows = rows};
+            const t::HostTensor<float> sy39 = make_shared_y(d.golden(), 39, 10, rows);
+            const t::HostTensor<float> zero_y{{rows, t::kDim}, std::vector<float>(m * t::kDim, 0.0f)};
+            const auto seed_l39 = [&] {
+                ctx39.write(b.streams, "mid");
+                ctx39.write(b.attn_y, zero_y);
+                ctx39.write(b.routed, "routed.out");
+                ctx39.write(b.shared_y, sy39);
+            };
+            seed_l39();
+            run_l39_to_final();
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const std::vector<float> eager_l39_out = t::read_floats(b.streams);
+            const std::vector<float> eager_final_x = t::read_floats(b.attn_x32);
+            check_close(
+                "L39 out (WriteNormFfnCombine)",
+                first_m(eager_l39_out, m, t::kHc * t::kDim),
+                d.golden().rows(39, "out", 10, rows),
+                1e-2);
+            check_close(
+                "final.x (skip NormOnly)",
+                first_m(eager_final_x, m, t::kDim),
+                d.golden().rows(t::kTop, "final.x", 10, rows),
+                1e-2);
+
+            seed_l39();
+            trace::execute_trace(&device(), tid_l39, ttnn::QueueId(0), true);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            CHECK(bitwise_equal(
+                first_m(t::read_floats(b.streams), m, t::kHc * t::kDim), first_m(eager_l39_out, m, t::kHc * t::kDim)));
+            CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x32), m, t::kDim), first_m(eager_final_x, m, t::kDim)));
+        }
+        trace::release_trace(&device(), tid_l0);
+        trace::release_trace(&device(), tid_l12);
+        trace::release_trace(&device(), tid_l39);
+    }
+
+    // 2. Program::ffn_tail skips ffn_combine when points == nullptr and captures ffn.y when points != nullptr.
+    {
+        t::Driver d39_nopoints(f, "s1", 39);
+        const std::span<const std::int32_t> ids(d39_nopoints.golden().tokens());
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = ids.subspan(10, 2),
+            .start_pos = 10,
+            .logits = ttiom::dense::Logits::Last};
+        const t::HostTensor<float> zero_y{{2, t::kDim}, std::vector<float>(2 * t::kDim, 0.0f)};
+        const t::HostTensor<float> sy39 = make_shared_y(d39_nopoints.golden(), 39, 10, 2);
+
+        // With points == nullptr: ffn_combine is skipped so b.ffn_y stays zero while b.streams and final.x match
+        // golden.
+        d39_nopoints.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+            q::Buffers& bb = c.program.buffers();
+            q::Slots& ss = c.program.slots();
+            auto* saved_points = c.driver.env(t::kDecodeR).points;
+            c.driver.env(t::kDecodeR).points = nullptr;
+            c.write(bb.streams, "mid");
+            c.write(bb.attn_y, zero_y);
+            ss.gr_write_attn->run(39);
+            ss.gr_read_ffn->run(39);
+            c.write(bb.shared_y, sy39);
+            c.write(bb.ffn_y, zero_y);
+            c.program.segment_h(c.driver.hooks(t::kDecodeR));
+            c.driver.env(t::kDecodeR).points = saved_points;
+        });
+        q::Buffers& bb = d39_nopoints.program(t::kDecodeR).buffers();
+        const std::vector<float> ffn_y_after = t::read_floats(bb.ffn_y);
+        const auto ffn_y_rows = first_m(ffn_y_after, 2, t::kDim);
+        CHECK(std::all_of(ffn_y_rows.begin(), ffn_y_rows.end(), [](float v) { return v == 0.0f; }));
+        check_close(
+            "segment_h L39 out",
+            first_m(t::read_floats(bb.streams), 2, t::kHc * t::kDim),
+            d39_nopoints.golden().rows(39, "out", 10, 2),
+            1e-2);
+        check_close(
+            "segment_h final.x",
+            first_m(t::read_floats(bb.attn_x32), 2, t::kDim),
+            d39_nopoints.golden().rows(t::kTop, "final.x", 10, 2),
+            1e-2);
+    }
+    {
+        // With points != nullptr: ffn_combine runs and ffn.y + out are captured cleanly.
+        t::Driver d39(f, "s1", 39);
+        const std::span<const std::int32_t> ids(d39.golden().tokens());
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = ids.subspan(10, 2),
+            .start_pos = 10,
+            .logits = ttiom::dense::Logits::Last};
+        const t::HostTensor<float> sy39 = make_shared_y(d39.golden(), 39, 10, 2);
+        const auto got = d39.run_step(step, t::kDecodeR, {"ffn.y", "out"}, [&](t::StepContext& c) {
+            q::Buffers& bb = c.program.buffers();
+            c.write(bb.mid, "mid");
+            c.write(bb.ffn_post, "ffn.post", t::post_map());
+            c.write(bb.shared_y, sy39);
+            c.program.ffn_tail_last(c.driver.hooks(t::kDecodeR));
+        });
+        check_close("ffn.y fallback", got.at("ffn.y").values, d39.golden().rows(39, "ffn.y", 10, 2), 1e-2);
+        check_close("out fallback", got.at("out").values, d39.golden().rows(39, "out", 10, 2), 1e-2);
+    }
 }
 
 TEST_CASE("GR fused R=512 and R=32: s1 layer 0 and l1 layer 3 boundary points, zero alloc") {

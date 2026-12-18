@@ -67,7 +67,7 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
     // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_read_ffn
     slots_.gr_read_ffn = make_gr_read(env_, Sublayer::ffn, slots_.gr_read_attn.get());  // shares its scratch
     // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_write_ffn
-    slots_.gr_write_ffn = make_gr_write(env_, Sublayer::ffn);
+    slots_.gr_write_ffn = make_gr_write(env_, Sublayer::ffn, slots_.gr_read_attn.get());
     // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: final_mix
     slots_.final_mix = make_final_mix(env_, slots_.gr_read_attn.get());  // shares its scratch
     // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: head
@@ -133,11 +133,13 @@ bool Program::qsa_layer(int layer) const {
 void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) {
     hooks.moe_combine(layer, b_.routed);
     env_.point("routed.out", layer, b_.routed);
-    {
-        ZoneScopedN("ttiom.stage.ffn_combine");
-        slots_.ffn_combine->run(layer);  // ffn_y = bf16(routed + shared_y)
+    if (!(env_.gr_fused && env_.R == 32 && env_.shape.points == nullptr)) {
+        {
+            ZoneScopedN("ttiom.stage.ffn_combine");
+            slots_.ffn_combine->run(layer);  // ffn_y = bf16(routed + shared_y)
+        }
+        env_.point("ffn.y", layer, b_.ffn_y);
     }
-    env_.point("ffn.y", layer, b_.ffn_y);
     {
         ZoneScopedN("ttiom.stage.gr_write_ffn");
         slots_.gr_write_ffn->run(layer);  // streams = mid + ffn_post · ffn_y
