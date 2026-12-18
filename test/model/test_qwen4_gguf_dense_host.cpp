@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1091,6 +1092,121 @@ TEST_CASE("qwen4_gguf_plan: gr_fused in-place packing (fused vs split GGUF), 1/4
     bad_opts.gr_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT8_B; };
     CHECK_THROWS_WITH_AS(
         (void)qwen4_gguf_plan(fused_set, args, false, bad_opts), doctest::Contains("BFLOAT16"), std::invalid_argument);
+}
+
+TEST_CASE("qwen4_drafter_plan: gr_fused in-place packing (layer down_inject, mtp hc_head, 1/4 fold, zero duplicates)") {
+    const ScopedFile fused_file{temp_dir() / "test_qwen4_drafter_gr_fused_src.gguf"};
+    const ScopedFile split_file{temp_dir() / "test_qwen4_drafter_gr_split_src.gguf"};
+
+    MiniCfg fused_cfg;
+    fused_cfg.fused = true;
+    fused_cfg.add_nextn = true;
+    write_mini_qwen4(fused_file.path, fused_cfg);
+
+    MiniCfg split_cfg = fused_cfg;
+    split_cfg.fused = false;
+    write_mini_qwen4(split_file.path, split_cfg);
+
+    const GgufSet fused_set(fused_file.path);
+    const GgufSet split_set(split_file.path);
+    const Qwen4Args args = Qwen4Args::from_gguf(fused_set);
+
+    const GgufUploadPlan unfused_plan = qwen4_drafter_plan(fused_set, args, 2);
+    ttiom::models::qwen4::GgufPlanOptions opts;
+    opts.gr_fused = true;
+    opts.dram_banks = 8;
+    const GgufUploadPlan fused_plan = qwen4_drafter_plan(fused_set, args, 2, opts);
+    const GgufUploadPlan split_fused_plan = qwen4_drafter_plan(split_set, args, 2, opts);
+
+    // Zero duplicate tensor entries: same count and unique internal names as unfused plan.
+    CHECK(fused_plan.tensors.size() == unfused_plan.tensors.size());
+    std::set<std::string> names;
+    for (const auto& t : fused_plan.tensors) {
+        CHECK(names.insert(t.internal_name).second);
+    }
+
+    // Drafter layer down_inject: 64 cols (2 tiles: 32 lowrank + 2 inject + 30 zeros), 1/4 folded, K-sharded packed.
+    for (const char* name :
+         {"layers.2.attn_hyper_connection.down_inject.weight", "layers.2.mlp_hyper_connection.down_inject.weight"}) {
+        CAPTURE(name);
+        const GgufTensorSpec& fs = find_spec(fused_plan, name);
+        const GgufTensorSpec& ss = find_spec(split_fused_plan, name);
+        CHECK(fs.rows == MiniCfg::K_hc);
+        CHECK(fs.cols == 64U);
+        CHECK(fs.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(static_cast<bool>(fs.device_spec));
+
+        std::vector<std::byte> f_bytes, s_bytes;
+        fs.produce_pages(fused_set, 0, fs.cols, f_bytes);
+        ss.produce_pages(split_set, 0, ss.cols, s_bytes);
+        CHECK(f_bytes.size() == std::size_t{MiniCfg::K_hc} * 64U * 2U);
+        CHECK(f_bytes == s_bytes);
+
+        ttiom::ops::unpack_gr_down_inplace(
+            f_bytes, ttiom::dense::kBf16TileBytes, MiniCfg::K_hc / 32U, 64U / 32U, opts.dram_banks);
+        const std::uint32_t ct = 64U / 32U;
+        for (std::uint32_t c = 0; c < 64U; ++c) {
+            const float expected =
+                c < (MiniCfg::hc_lowrank + MiniCfg::hc_count) ? (static_cast<float>(c + 1U) * 0.25f) * 0.25f : 0.0f;
+            const std::uint16_t exp_bf16 = f32_to_bf16(expected);
+            CHECK(read_tiled_bf16(f_bytes, ct, 0, c) == exp_bf16);
+            CHECK(read_tiled_bf16(f_bytes, ct, MiniCfg::K_hc - 1U, c) == exp_bf16);
+        }
+    }
+
+    // Drafter hc_head down: [K_hc, hc_lowrank], 1/4 folded, K-sharded packed.
+    {
+        const GgufTensorSpec& spec = find_spec(fused_plan, "mtp.hyper_connection_mixer.input_mix_weight_down.weight");
+        CHECK(spec.rows == MiniCfg::K_hc);
+        CHECK(spec.cols == MiniCfg::hc_lowrank);
+        CHECK(spec.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(static_cast<bool>(spec.device_spec));
+        std::vector<std::byte> bytes;
+        spec.produce_pages(fused_set, 0, spec.cols, bytes);
+        CHECK(bytes.size() == std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank * 2U);
+
+        ttiom::ops::unpack_gr_down_inplace(
+            bytes, ttiom::dense::kBf16TileBytes, MiniCfg::K_hc / 32U, MiniCfg::hc_lowrank / 32U, opts.dram_banks);
+        const std::vector<float> orig = seq_vals(std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc, 3.0f);
+        const std::uint32_t ct = MiniCfg::hc_lowrank / 32U;
+        for (std::uint32_t r : {0U, 31U, 255U, MiniCfg::K_hc - 1U}) {
+            for (std::uint32_t c : {0U, 15U, MiniCfg::hc_lowrank - 1U}) {
+                const float exp = orig[(std::size_t{c} * MiniCfg::K_hc) + r] * 0.25f;
+                CHECK(read_tiled_bf16(bytes, ct, r, c) == f32_to_bf16(exp));
+            }
+        }
+    }
+
+    // Drafter layer and hc_head up weights: [hc_lowrank, K_hc], BankLocalNMajor packed, no scale fold.
+    for (const auto& [name, seed] : std::vector<std::pair<const char*, float>>{
+             {"layers.2.attn_hyper_connection.input_mix_weight_up.weight", 0.0f},
+             {"layers.2.mlp_hyper_connection.input_mix_weight_up.weight", 0.0f},
+             {"mtp.hyper_connection_mixer.input_mix_weight_up.weight", 4.0f}}) {
+        CAPTURE(name);
+        const GgufTensorSpec& spec = find_spec(fused_plan, name);
+        CHECK(spec.rows == MiniCfg::hc_lowrank);
+        CHECK(spec.cols == MiniCfg::K_hc);
+        CHECK(static_cast<bool>(spec.device_spec));
+        std::vector<std::byte> bytes;
+        spec.produce_pages(fused_set, 0, spec.cols, bytes);
+        CHECK(bytes.size() == std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc * 2U);
+
+        ttiom::ops::unpack_bank_local_nmajor_inplace(
+            bytes, ttiom::dense::kBf16TileBytes, MiniCfg::hc_lowrank / 32U, MiniCfg::K_hc / 32U, opts.dram_banks);
+        const std::vector<float> orig = seq_vals(std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank, seed);
+        const std::uint32_t ct = MiniCfg::K_hc / 32U;
+        for (std::uint32_t r : {0U, 15U, MiniCfg::hc_lowrank - 1U}) {
+            for (std::uint32_t c : {0U, 33U, MiniCfg::K_hc - 1U}) {
+                const float exp = orig[(std::size_t{c} * MiniCfg::hc_lowrank) + r];
+                CHECK(read_tiled_bf16(bytes, ct, r, c) == f32_to_bf16(exp));
+            }
+        }
+    }
+
+    // Non-GR Drafter weights stay unfused.
+    CHECK_FALSE(static_cast<bool>(find_spec(fused_plan, "mtp.fc_embedding.weight").device_spec));
+    CHECK_FALSE(static_cast<bool>(find_spec(fused_plan, "mtp.fc_hidden.weight").device_spec));
+    CHECK_FALSE(static_cast<bool>(find_spec(fused_plan, "layers.2.mlp.gate.weight").device_spec));
 }
 
 // MTP-LOAD on Unsloth's files (TTIOM_QWEN4_UNSLOTH_DIR): the UD-Q4_K_XL main GGUF's Drafter layer (blk.40.*, Q5_K

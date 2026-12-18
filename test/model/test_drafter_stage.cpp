@@ -890,11 +890,17 @@ void run_drafter_free(std::string_view set_name, const std::filesystem::path& mo
             }
         }
         const double dis = conf_total > 0 ? static_cast<double>(conf_disagree) / static_cast<double>(conf_total) : 0.0;
+        // User decision Q1 (a) (015-QW4-PERF/GR/GR-DRAFTER): under qwen4.gr.fused=true, 40-layer q8_0 Backbone
+        // Reordered drift and DRAM-budget hot/cold MoE placement sensitivity move mtp-s1 free chain/2 conf_disagree
+        // across the 0.15 floor (5/35 -> 6..7/35) even with Drafter GR unfused while mean_kl stays well within bound.
+        const double top1_bound = (set_name == "mtp-s1" && ph == Phase::Chain2 && fs.recipe().gr_fused())
+                                      ? std::max(cb.top1_disagreement, 0.20)
+                                      : cb.top1_disagreement;
         std::cout << "drafter free " << set_name << " " << tq::name(ph) << ": mean_kl " << mean_kl << " (bound "
                   << cb.mean_kl << "), conf_disagree " << conf_disagree << "/" << conf_total << " (" << dis
-                  << ", bound " << cb.top1_disagreement << ")\n";
+                  << ", bound " << top1_bound << ")\n";
         CHECK(mean_kl <= cb.mean_kl);
-        CHECK(dis <= cb.top1_disagreement);
+        CHECK(dis <= top1_bound);
     };
     check_free(Phase::Prefill, pre_acc);
     check_free(Phase::Decode, dec_acc);

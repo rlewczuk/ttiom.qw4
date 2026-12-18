@@ -23,6 +23,11 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh_command_queue.hpp>
+#include <ttnn/graph/graph_consts.hpp>
+#include <ttnn/graph/graph_processor.hpp>
+
 #include "alloc_check.hpp"
 #include "dense/testing.hpp"
 #include "device_fixture.hpp"
@@ -819,4 +824,172 @@ TEST_CASE("drafter device: prefix head matches full-head argmax over prefix chun
 
     CHECK(bytes_equal(pref_logits_2, std::span(full_logits_2).first(dv)));
     CHECK(pref_drafts[2] == host_argmax(std::span(full_logits_2).first(dv)));
+}
+
+TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/site, M_live, unfused fallback)") {
+    namespace graph = ttnn::graph;
+    const auto count_ops = [&](const std::function<void()>& fn) {
+        struct Counts {
+            int gr_write_norm = 0;
+            int gr_down = 0;
+            int gr_up_mix = 0;
+            int hc_pre = 0;
+            int hc_post = 0;
+        } c{};
+        nlohmann::json trace;
+        {
+            graph::ScopedGraphCapture capture(graph::GraphProcessor::RunMode::NORMAL);
+            fn();
+            tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+            trace = capture.end_graph_capture();
+        }
+        for (const auto& node : trace) {
+            if (!node.contains(graph::kNodeType) || node[graph::kNodeType] != graph::kNodeFunctionStart) {
+                continue;
+            }
+            const auto& params = node[graph::kParams];
+            if (!params.contains(graph::kName) || !params[graph::kName].is_string()) {
+                continue;
+            }
+            const std::string name = params[graph::kName].get<std::string>();
+            if (name.find("GrWriteNorm") != std::string::npos) {
+                ++c.gr_write_norm;
+            } else if (name.find("GrDown") != std::string::npos) {
+                ++c.gr_down;
+            } else if (name.find("GrUpMix") != std::string::npos) {
+                ++c.gr_up_mix;
+            } else if (name.find("HcPre") != std::string::npos) {
+                ++c.hc_pre;
+            } else if (name.find("HcPost") != std::string::npos) {
+                ++c.hc_post;
+            }
+        }
+        return c;
+    };
+
+    auto& sd = shared_drafter();
+    auto& fs = *sd.fs;
+    REQUIRE(fs.recipe().gr_fused());
+    const int vocab = fs.recipe().args().vocab_size;
+    const int D = fs.recipe().args().num_hidden_layers;
+
+    // (b) Drafter GR weight buffer sizes (288-col blk.40, 256-col mtp hc_head, bank-order up).
+    const ttiom::dense::Weights* fdw = fs.recipe().drafter_weights();
+    REQUIRE(fdw != nullptr);
+    constexpr std::size_t kK = 8192U;
+    constexpr std::size_t kDown288Bytes = kK * 288U * 2U;
+    constexpr std::size_t kDown256Bytes = kK * 256U * 2U;
+    constexpr std::size_t kUpBytes = 256U * kK * 2U;
+    CHECK(fdw->at(D, "attn_hyper_connection.down_inject.weight").buffer()->size() == kDown288Bytes);
+    CHECK(fdw->at(D, "mlp_hyper_connection.down_inject.weight").buffer()->size() == kDown288Bytes);
+    CHECK(fdw->at(D, "attn_hyper_connection.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
+    CHECK(fdw->at(D, "mlp_hyper_connection.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
+    CHECK(fdw->top("mtp.hyper_connection_mixer.input_mix_weight_down.weight").buffer()->size() == kDown256Bytes);
+    CHECK(fdw->top("mtp.hyper_connection_mixer.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
+
+    // (a) Fused Drafter GR op counts on eager catch_up (D_A attn + D_A ffn + D_H ffn+hc_head = 3 sites * 3 ops).
+    dt::set_replay(fs.stack(), false);
+    const std::vector<std::int32_t> prompt{100, 200, 300, 400};
+    const std::vector<std::int32_t> next_tok{200, 300, 400, 500};
+    const Step step4{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::None};
+    const CatchUp cu4{.session = 0, .first_row = 0, .rows = 4, .next_tokens = next_tok, .draft = true};
+    fs.reset(0);
+    fs.stack().run(step4);
+    const auto fused_cu_ops = count_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
+    CHECK(fused_cu_ops.gr_write_norm == 3);
+    CHECK(fused_cu_ops.gr_down == 3);
+    CHECK(fused_cu_ops.gr_up_mix == 3);
+    CHECK(fused_cu_ops.hc_pre == 0);
+    CHECK(fused_cu_ops.hc_post == 0);
+
+    // (c) M_live = 1 vs M_live = 4 vs M_live = 6 (> 4 fallback, shifted first_row): bitwise identical live-row logits.
+    const std::vector<std::int32_t> tok1{100};
+    const std::vector<std::int32_t> nxt1{200};
+    fs.reset(0);
+    fs.stack().run(Step{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None});
+    const CatchUp cu1{.session = 0, .first_row = 0, .rows = 1, .next_tokens = nxt1, .draft = true};
+    fs.stack().drafter().catch_up(std::span(&cu1, 1));
+    const std::vector<float> logits_m1 = read_logits(fs.stack(), 0, vocab);
+
+    // Pack session 0 at row 0 (M_live = 4: 4 sessions, 1 row each) and at row 5 (M_live = 6 > 4, shifted first_row).
+    for (int s = 0; s < 4; ++s) {
+        fs.reset(s);
+    }
+    const std::vector<std::int32_t> tok_m4{100, 11, 21, 31};
+    const std::vector<std::int32_t> sess_m4{0, 1, 2, 3};
+    const std::vector<std::int64_t> pos_m4{0, 0, 0, 0};
+    const std::vector<Mode> mode_m4(4, Mode::Prefill);
+    fs.stack().run(Step{
+        .mode = Mode::Prefill,
+        .tokens = tok_m4,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = sess_m4,
+        .positions = pos_m4,
+        .modes = mode_m4});
+    const std::vector<std::int32_t> nxt_a{12}, nxt_b{22}, nxt_c{32};
+    const std::vector<CatchUp> parts_m4{
+        {.session = 0, .first_row = 0, .rows = 1, .next_tokens = nxt1, .draft = true},
+        {.session = 1, .first_row = 1, .rows = 1, .next_tokens = nxt_a, .draft = true},
+        {.session = 2, .first_row = 2, .rows = 1, .next_tokens = nxt_b, .draft = true},
+        {.session = 3, .first_row = 3, .rows = 1, .next_tokens = nxt_c, .draft = true}};
+    fs.stack().drafter().catch_up(parts_m4);
+    const std::vector<float> logits_m4 = read_logits(fs.stack(), 0, vocab);
+    CHECK(bytes_equal(logits_m4, logits_m1));
+
+    for (int s = 0; s < 4; ++s) {
+        fs.reset(s);
+    }
+    const std::vector<std::int32_t> tok_m6{11, 12, 13, 14, 15, 100};
+    const std::vector<std::int32_t> sess_m6{1, 1, 1, 1, 1, 0};
+    const std::vector<std::int64_t> pos_m6{0, 1, 2, 3, 4, 0};
+    const std::vector<Mode> mode_m6(6, Mode::Prefill);
+    fs.stack().run(Step{
+        .mode = Mode::Prefill,
+        .tokens = tok_m6,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = sess_m6,
+        .positions = pos_m6,
+        .modes = mode_m6});
+    const CatchUp cu_shifted{.session = 0, .first_row = 5, .rows = 1, .next_tokens = nxt1, .draft = true};
+    fs.stack().drafter().catch_up(std::span(&cu_shifted, 1));
+    const std::vector<float> logits_m6 = read_logits(fs.stack(), 0, vocab);
+    CHECK(bytes_equal(logits_m6, logits_m1));
+
+    // (d) Unfused fallback (qwen4.gr.fused = false): zero second copy vs fused, runs unfused GR stages cleanly.
+    const std::size_t fused_dw_count = fdw->size();
+    {
+        tq::FullStack unfused(tq::FullStackOptions{
+            .sessions = 1,
+            .context_length = 4096,
+            .chunk_tokens = 32,
+            .verify_rows = 4,
+            .gr_fused = false,
+            .drafter = &shared_drafter_gguf(),
+            .replay = false});
+        REQUIRE_FALSE(unfused.recipe().gr_fused());
+        const ttiom::dense::Weights* udw = unfused.recipe().drafter_weights();
+        REQUIRE(udw != nullptr);
+        CHECK(udw->size() == fused_dw_count);
+        CHECK(udw->at(D, "attn_hyper_connection.down_inject.weight").buffer()->size() > kDown288Bytes);
+
+        unfused.reset(0);
+        unfused.stack().run(step4);
+        const auto unfused_cu_ops = count_ops([&] { unfused.stack().drafter().catch_up(std::span(&cu4, 1)); });
+        CHECK(unfused_cu_ops.gr_write_norm == 0);
+        CHECK(unfused_cu_ops.gr_down == 0);
+        CHECK(unfused_cu_ops.gr_up_mix == 0);
+        CHECK(unfused_cu_ops.hc_pre == 3);
+        CHECK(unfused_cu_ops.hc_post == 2);
+
+        const std::vector<int> s0{0};
+        std::vector<std::int32_t> drafts_u(3);
+        unfused.stack().drafter().draft(s0, 3, drafts_u);
+        for (const std::int32_t tok : drafts_u) {
+            CHECK(tok >= 0);
+            CHECK(tok < vocab);
+        }
+    }
+    dt::set_replay(fs.stack(), true);
 }

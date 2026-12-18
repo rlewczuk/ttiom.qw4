@@ -75,8 +75,8 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
     }
     if (options_.drafter != nullptr) {
         const dense::GgufUploadPlan drafter_plan =
-            qwen4_drafter_plan(*options_.drafter, args_, *options_.drafter->drafter_layer());
-        const auto drafter_table = dram_sharded_table(ttnn::DataType::BFLOAT16, false);
+            qwen4_drafter_plan(*options_.drafter, args_, *options_.drafter->drafter_layer(), plan_opts);
+        const auto drafter_table = dram_sharded_table(ttnn::DataType::BFLOAT16, gr_fused_);
         report.drafter_weights = dense::detail::measure(device, [&] {
             drafter_weights_ = std::make_unique<const dense::Weights>(
                 device, *options_.drafter, drafter_table, drafter_plan, std::nullopt, true);

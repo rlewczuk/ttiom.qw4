@@ -178,6 +178,9 @@ FullStack::FullStack(const FullStackOptions& o) {
     if (o.kv_format) {
         config_.kv_format = *o.kv_format;
     }
+    if (o.gr_fused.has_value()) {
+        config_.gr_fused = *o.gr_fused;
+    }
     if (o.gr_deferred_norm.has_value()) {
         config_.gr_deferred_norm = *o.gr_deferred_norm;
     } else if (config_.gr_fused) {

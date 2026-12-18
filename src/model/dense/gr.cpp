@@ -678,12 +678,27 @@ public:
                 live_rows);
             return;
         }
-        const bool is_final = next == env_.args.num_hidden_layers;
-        const ttnn::Tensor& norm_w = is_final ? env_.top("hyper_connection_mixer.hc_norm.weight")
-                                              : env_.weight(next, "attn_hyper_connection.hc_norm.weight");
+        const bool is_drafter = layer >= env_.args.num_hidden_layers;
+        const bool is_final = is_drafter || next == env_.args.num_hidden_layers;
+        const ttnn::Tensor& norm_w = [&]() -> const ttnn::Tensor& {
+            if (is_drafter) {
+                return env_.top("mtp.hyper_connection_mixer.hc_norm.weight");
+            }
+            if (is_final) {
+                return env_.top("hyper_connection_mixer.hc_norm.weight");
+            }
+            return env_.weight(next, "attn_hyper_connection.hc_norm.weight");
+        }();
         if (env_.gr_deferred_norm) {
-            const ttnn::Tensor& down_w = is_final ? env_.top("hyper_connection_mixer.input_mix_weight_down.weight")
-                                                  : env_.weight(next, "attn_hyper_connection.down_inject.weight");
+            const ttnn::Tensor& down_w = [&]() -> const ttnn::Tensor& {
+                if (is_drafter) {
+                    return env_.top("mtp.hyper_connection_mixer.input_mix_weight_down.weight");
+                }
+                if (is_final) {
+                    return env_.top("hyper_connection_mixer.input_mix_weight_down.weight");
+                }
+                return env_.weight(next, "attn_hyper_connection.down_inject.weight");
+            }();
             ops::gr_site_deferred(
                 b.mid,
                 b.routed,

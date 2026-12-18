@@ -1151,7 +1151,8 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
     return plan;
 }
 
-GgufUploadPlan qwen4_drafter_plan(const GgufSet& source, const Qwen4Args& args, int drafter_layer) {
+GgufUploadPlan qwen4_drafter_plan(
+    const GgufSet& source, const Qwen4Args& args, int drafter_layer, const GgufPlanOptions& options) {
     const PlanDims dims = plan_dims(args);
     const std::uint32_t hidden = dims.hidden;
     const std::uint32_t hc_count = dims.hc_count;
@@ -1159,7 +1160,7 @@ GgufUploadPlan qwen4_drafter_plan(const GgufSet& source, const Qwen4Args& args, 
     const std::uint32_t K_hc = dims.K_hc;
 
     GgufUploadPlan plan;
-    add_layer_specs(plan, source, args, dims, drafter_layer, /*linear=*/false, /*engram=*/false);
+    add_layer_specs(plan, source, args, dims, drafter_layer, /*linear=*/false, /*engram=*/false, options);
 
     const std::string nextn = "blk." + std::to_string(drafter_layer) + ".nextn.";
     const std::string eh_proj = nextn + "eh_proj.weight";
@@ -1180,15 +1181,45 @@ GgufUploadPlan qwen4_drafter_plan(const GgufSet& source, const Qwen4Args& args, 
     plan.tensors.push_back(make_norm_spec(
         "mtp.hyper_connection_mixer.hc_norm.weight", -1, nextn + "hc_head_norm.weight", K_hc, hidden, hc_count, true));
     check_2d_shape(*require_tensor(source, nextn + "hc_head_down.weight").info, K_hc, hc_lowrank);
-    plan.tensors.push_back(make_plain_kn_spec(
-        "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
-        -1,
-        nextn + "hc_head_down.weight",
-        K_hc,
-        hc_lowrank));
+    const ttnn::DataType head_down_dt =
+        resolve_gr_dtype(options, "mtp.hyper_connection_mixer.input_mix_weight_down.weight");
+    if (options.gr_fused) {
+        plan.tensors.push_back(make_gr_final_down_fused_spec(
+            "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+            -1,
+            nextn + "hc_head_down.weight",
+            K_hc,
+            hc_lowrank,
+            options.dram_banks,
+            head_down_dt));
+    } else {
+        plan.tensors.push_back(make_plain_kn_spec(
+            "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+            -1,
+            nextn + "hc_head_down.weight",
+            K_hc,
+            hc_lowrank));
+    }
     check_2d_shape(*require_tensor(source, nextn + "hc_head_up.weight").info, hc_lowrank, K_hc);
-    plan.tensors.push_back(make_plain_kn_spec(
-        "mtp.hyper_connection_mixer.input_mix_weight_up.weight", -1, nextn + "hc_head_up.weight", hc_lowrank, K_hc));
+    const ttnn::DataType head_up_dt =
+        resolve_gr_dtype(options, "mtp.hyper_connection_mixer.input_mix_weight_up.weight");
+    if (options.gr_fused) {
+        plan.tensors.push_back(make_gr_up_fused_spec(
+            "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+            -1,
+            nextn + "hc_head_up.weight",
+            hc_lowrank,
+            K_hc,
+            options.dram_banks,
+            head_up_dt));
+    } else {
+        plan.tensors.push_back(make_plain_kn_spec(
+            "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+            -1,
+            nextn + "hc_head_up.weight",
+            hc_lowrank,
+            K_hc));
+    }
 
     for (const auto& spec : plan.tensors) {
         if (spec.layer < 0) {

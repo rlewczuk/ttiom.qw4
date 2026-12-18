@@ -48,7 +48,7 @@ constexpr auto dram_sharded_table(ttnn::DataType head, bool gr_fused = false) {
             .pads = false},
         Entry{
             .name = "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
-            .readers = 1,
+            .readers = gr_readers,
             .chunks = 1,
             .out = kFp32,
             .pads = false},

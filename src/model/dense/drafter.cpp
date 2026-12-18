@@ -330,7 +330,9 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
         .R = kDrafterR,
         .precision = recipe.precision(),
         .shape = shape,
-        .state = recipe.session_state()},
+        .state = recipe.session_state(),
+        .gr_fused = recipe.gr_fused(),
+        .gr_deferred_norm = false},
     eps_(static_cast<float>(recipe.args().rms_norm_eps)),
     h_in_rm_(zeros_rm(shape.device, kDrafterR, kStreams * kWidth)),
     pending_out_(zeros_rm(shape.device, kDrafterR, kStreams * kWidth)),
@@ -369,15 +371,29 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
     tables_.add(kSavePending, {r});
     tables_.add(kSaveOut, {r});
     tables_.add(kHeadRows, {r});
+    tables_.add("live_rows", {1});
 
-    gr_read_attn_ = make_gr_read(env_, Sublayer::attn);
+    gr_read_attn_ = make_gr_read(
+        env_,
+        GrReadSpec{
+            .points = "attn",
+            .weights = "attn_hyper_connection.",
+            .top = false,
+            .in = b_.streams,
+            .x = &b_.attn_x,
+            .x32 = b_.attn_x32,
+            .post = &b_.attn_post,
+            .share = backbone_.slots().gr_read_attn.get(),
+            .fused_norm = FusedNorm::Always,
+            .post_to_l1 = true,
+            .post_slot = PostSlot::attn});
     qsa_ = make_drafter_qsa(env_, drafter_layer_);
-    gr_write_attn_ = make_gr_write(env_, Sublayer::attn);
+    gr_write_attn_ = make_gr_write(env_, Sublayer::attn, gr_read_attn_.get());
     gr_read_ffn_ = make_gr_read(env_, Sublayer::ffn, gr_read_attn_.get());
     router_ = make_router(env_);
     shared_expert_ = make_shared_expert(env_);
     ffn_combine_ = make_ffn_combine(env_);
-    gr_write_ffn_ = make_gr_write(env_, Sublayer::ffn);
+    gr_write_ffn_ = make_gr_write(env_, Sublayer::ffn, gr_read_attn_.get());
     hc_head_ = make_gr_read(
         env_,
         GrReadSpec{
@@ -388,7 +404,8 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
             .x = &b_.attn_x,
             .x32 = b_.attn_x32,
             .post = nullptr,
-            .share = gr_read_attn_.get()});
+            .share = gr_read_attn_.get(),
+            .fused_norm = FusedNorm::Skip});
 }
 
 void DrafterProgram::set_zero_tables() { set_tables(DrafterStepPlan{}); }
@@ -437,6 +454,18 @@ void DrafterProgram::set_tables(const DrafterStepPlan& plan) {
         }
     }
 
+    int max_row = -1;
+    for (const auto& [u, dev_row] : plan.from_session_pending) {
+        max_row = std::max(max_row, dev_row);
+    }
+    for (const QsaRow& qr : plan.qsa_rows) {
+        max_row = std::max(max_row, qr.row);
+    }
+    for (std::size_t i = 0; i < plan.head_rows.size() && i < static_cast<std::size_t>(head_slots_); ++i) {
+        max_row = std::max(max_row, plan.head_rows[i]);
+    }
+    tables_.host("live_rows", 0)[0] = max_row >= 0 ? static_cast<std::uint32_t>(max_row + 1) : 0U;
+
     const int sets = qsa_state_.sets();
     const int T = qsa_state_.tail_slots();
     const QsaTables q = qsa_tables_rows(plan.qsa_rows, kDrafterR, sets, qsa_state_.S(), T);
@@ -451,6 +480,21 @@ void DrafterProgram::set_fill_tables(const DecodeFillPlan& plan) {
     copy_into(kFromSessionPending, plan.from_session_pending);
     copy_into(kFillFromBackbone, plan.fill_from_backbone);
     copy_into(kSavePending, plan.save_pending);
+    int max_row = -1;
+    for (const QsaRow& qr : plan.qsa_rows) {
+        max_row = std::max(max_row, qr.row);
+    }
+    for (const std::uint32_t dev_row : plan.from_session_pending) {
+        if (dev_row != ops::skip_row) {
+            max_row = std::max(max_row, static_cast<int>(dev_row));
+        }
+    }
+    for (const std::uint32_t dev_row : plan.fill_from_backbone) {
+        if (dev_row != ops::skip_row) {
+            max_row = std::max(max_row, static_cast<int>(dev_row));
+        }
+    }
+    tables_.host("live_rows", 0)[0] = max_row >= 0 ? static_cast<std::uint32_t>(max_row + 1) : 0U;
     const int sets = qsa_state_.sets();
     const int T = qsa_state_.tail_slots();
     const QsaTables q = qsa_tables_rows(plan.qsa_rows, kDrafterR, sets, qsa_state_.S(), T);
@@ -500,8 +544,10 @@ void DrafterProgram::segment_h(dense::SegmentHooks& hooks) {
     ZoneScopedN("ttiom.drafter.segment_h");
     hooks.moe_combine(drafter_layer_, b_.routed);
     env_.point("routed.out", drafter_layer_, b_.routed);
-    ffn_combine_->run(drafter_layer_);
-    env_.point("ffn.y", drafter_layer_, b_.ffn_y);
+    if (!(env_.gr_fused && env_.R == 32 && env_.shape.points == nullptr)) {
+        ffn_combine_->run(drafter_layer_);
+        env_.point("ffn.y", drafter_layer_, b_.ffn_y);
+    }
     gr_write_ffn_->run(drafter_layer_);
     env_.point("out", drafter_layer_, b_.streams);
     ops::write_rows(ttnn::untilize(b_.streams), tables_.tensor(kSaveOut), pending_out_, 0);

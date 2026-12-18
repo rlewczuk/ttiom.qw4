@@ -33,6 +33,7 @@ dense::GgufUploadPlan qwen4_gguf_plan(
 // tops mtp.fc_embedding / mtp.fc_hidden (eh_proj's input columns 0..h-1 and h..2h-1, kn [h, h]),
 // mtp.pre_fc_norm_embedding (enorm), mtp.pre_fc_norm_hidden (hnorm) and mtp.hyper_connection_mixer.* (nextn.hc_head_*),
 // norms -1. Never token_embd or output: the Drafter uses the Backbone's.
-dense::GgufUploadPlan qwen4_drafter_plan(const GgufSet& source, const Qwen4Args& args, int drafter_layer);
+dense::GgufUploadPlan qwen4_drafter_plan(
+    const GgufSet& source, const Qwen4Args& args, int drafter_layer, const GgufPlanOptions& options = {});
 
 }  // namespace ttiom::models::qwen4
