@@ -28,7 +28,8 @@ std::unique_ptr<dense::RouterStage> make_router(StageEnv&);
 // Slot `shared_expert`, segment B_L before hooks.moe_hot(L): out = down(silu(gate(x)) · up(x)) bf16 (point
 // shared.out), g = x · shared_expert_gate fp32 (point shared.gate), shared_y = sigmoid(g) ⊙ out fp32. With
 // buffers.shared_gate set (made after the router), g is the router's: the router runs first in each layer (A_L
-// before B_L).
+// before B_L). L1 handoff contract (MOE): set buffers.handoff.shared_expert_reads_l1 / shared_y_writes_l1 when
+// consuming *ffn_x_l1 / emitting *shared_y_l1 (and moe_hot_reads_l1 / routed_writes_l1 for Routed MoE).
 std::unique_ptr<Stage> make_shared_expert(StageEnv&);
 // Slot `ffn_combine`, the FFN tail of layer L, after hooks.moe_combine(L, routed): ffn_y = bf16(routed + shared_y),
 // one fp32 add rounded once, held in the fp32 ffn_y.

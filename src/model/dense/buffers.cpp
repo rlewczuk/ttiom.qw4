@@ -7,10 +7,14 @@
 #include <stdexcept>
 #include <string>
 
+#include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
+
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -31,9 +35,25 @@ ttnn::Tensor zeros(
         tt::tt_metal::MemoryConfig{});
 }
 
+ttnn::Tensor l1_direct16c_zeros(
+    ttnn::MeshDevice& device, const ops::DenseStreamDeviceInfo& info, ttnn::DataType dtype) {
+    constexpr std::uint32_t kRows = 32U;
+    constexpr std::uint32_t kCols = static_cast<std::uint32_t>(kWidth);
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape({1, 1, kRows, kCols}),
+        tt::tt_metal::TensorLayout(
+            dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), ops::gr_up_mix_output_l1_memory_config(info, dtype)));
+    if (dtype == ttnn::DataType::BFLOAT16) {
+        const std::vector<bfloat16> v(std::size_t{kRows} * kCols, bfloat16(0.0f));
+        return ttnn::Tensor::from_vector(v, spec, &device);
+    }
+    const std::vector<float> v(std::size_t{kRows} * kCols, 0.0f);
+    return ttnn::Tensor::from_vector(v, spec, &device);
+}
+
 }  // namespace
 
-Buffers::Buffers(ttnn::MeshDevice& device, int R) :
+Buffers::Buffers(ttnn::MeshDevice& device, int R, bool gr_l1_handoff) :
     e0(zeros(device, R, kWidth, ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR)),
     streams(zeros(device, R, kStreams * kWidth)),
     attn_x(zeros(device, R, kWidth, ttnn::DataType::BFLOAT16)),
@@ -49,6 +69,15 @@ Buffers::Buffers(ttnn::MeshDevice& device, int R) :
     shared_y(zeros(device, R, kWidth)),
     staging(zeros(device, R, (kWidth / 2) + kExperts, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR)),
     R_(R) {
+    if (R == 32 && gr_l1_handoff) {
+        const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(device);
+        attn_x_l1 = l1_direct16c_zeros(device, info, ttnn::DataType::BFLOAT16);
+        attn_x32_l1 = l1_direct16c_zeros(device, info, ttnn::DataType::FLOAT32);
+        attn_y_l1 = l1_direct16c_zeros(device, info, ttnn::DataType::FLOAT32);
+        ffn_x_l1 = attn_x_l1;
+        routed_l1 = attn_x32_l1;
+        shared_y_l1 = attn_y_l1;
+    }
     sets_.emplace_back();
     // The chunk sets' members, one line each, under their owner.
     // 007-QWEN4-35B/QWEN-STACK/GR: the attention output's residual and the FFN's inputs and post
@@ -76,6 +105,12 @@ Buffers::Buffers(const Buffers& share, ttnn::MeshDevice& device) :
     ffn_y(share.ffn_y),
     shared_y(share.shared_y),
     staging(share.staging),
+    attn_x_l1(share.attn_x_l1),
+    attn_x32_l1(share.attn_x32_l1),
+    attn_y_l1(share.attn_y_l1),
+    ffn_x_l1(share.ffn_x_l1),
+    routed_l1(share.routed_l1),
+    shared_y_l1(share.shared_y_l1),
     R_(share.R()) {
     sets_.emplace_back();
 }

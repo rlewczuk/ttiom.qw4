@@ -916,6 +916,15 @@ TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision
         def_prog->tables(chunks);
         def_prog->write_tables(0);
 
+        const auto read_bf16_as_f32 = [](const ttnn::Tensor& t) {
+            const auto bf = t.to_vector<bfloat16>();
+            std::vector<float> out(bf.size());
+            for (std::size_t i = 0; i < bf.size(); ++i) {
+                out[i] = static_cast<float>(bf[i]);
+            }
+            return out;
+        };
+
         const auto run_sites = [&](qwen4::Program& prog) {
             qwen4::Buffers& b = prog.buffers();
             qwen4::Slots& s = prog.slots();
@@ -926,10 +935,10 @@ TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision
 
             // (a) L=0 read, (b) L=0 Attn->FFN, (c) L=0->1 Engram boundary
             s.gr_read_attn->run(0);
-            const auto l0_attn_x = b.attn_x32.to_vector<float>();
+            const auto l0_attn_x = read_bf16_as_f32(b.attn_x);
             s.gr_write_attn->run(0);
             s.gr_read_ffn->run(0);
-            const auto l0_ffn_x = b.ffn_x32.to_vector<float>();
+            const auto l0_ffn_x = read_bf16_as_f32(b.ffn_x);
             s.gr_write_ffn->run(0);
 
             // (c)+(d) L=1 (Engram) -> L=2
@@ -938,7 +947,7 @@ TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision
             s.gr_read_ffn->run(1);
             s.gr_write_ffn->run(1);
             s.gr_read_attn->run(2);
-            const auto l2_attn_x = b.attn_x32.to_vector<float>();
+            const auto l2_attn_x = read_bf16_as_f32(b.attn_x);
 
             // (e) L=39 -> final_mix (Segment H)
             s.gr_write_attn->run(39);
@@ -969,6 +978,8 @@ TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision
         CHECK(vec_rel_l2(d_l0_ffn, f_l0_ffn) < 1e-2);
         CHECK(vec_rel_l2(d_l2_attn, f_l2_attn) < 1e-2);
         CHECK(rel_l2_live(def_prog->buffers().streams, fused_prog->buffers().streams, m_live, kK) < 1e-2);
-        CHECK(rel_l2_live(def_prog->buffers().attn_x32, fused_prog->buffers().attn_x32, m_live, kHidden) < 1e-2);
+        CHECK(
+            vec_rel_l2(read_bf16_as_f32(def_prog->buffers().attn_x), read_bf16_as_f32(fused_prog->buffers().attn_x)) <
+            1e-2);
     }
 }

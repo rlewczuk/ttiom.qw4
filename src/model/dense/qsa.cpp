@@ -480,6 +480,8 @@ public:
         const StepTables& t = env_.tables;
         const std::string w = "self_attn.";
         Buffers& b = env_.buffers;
+        // L1 handoff contract (QSA): when QSA kernels consume Direct16c L1 *b.attn_x32_l1 / *b.attn_x_l1 and emit
+        // *b.attn_y_l1 at R == 32, set b.handoff.qsa_reads_l1 / b.handoff.qsa_writes_l1 in the constructor.
         const ttnn::Tensor& x = qsa32_ ? b.attn_x32 : b.attn_x;
         const ttnn::Tensor& xi = ix32_ ? b.attn_x32 : b.attn_x;
         angles_.gather(*rope_, t.tensor(kPositions));
@@ -574,6 +576,8 @@ public:
         const StepTables& t = env_.tables;
         const std::string w = "self_attn.";
         Buffers& b = env_.buffers;
+        // L1 handoff contract (QSA): when QSA kernels consume Direct16c L1 *b.attn_x32_l1 / *b.attn_x_l1 and emit
+        // *b.attn_y_l1 at R == 32, set b.handoff.qsa_reads_l1 / b.handoff.qsa_writes_l1 in the constructor.
         const ttnn::Tensor& x = qsa32_ ? b.attn_x32 : b.attn_x;
         const ttnn::Tensor& xi = ix32_ ? b.attn_x32 : b.attn_x;
         angles_.gather(*rope_, t.tensor(kPositions));

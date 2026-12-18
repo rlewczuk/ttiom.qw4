@@ -53,6 +53,9 @@ class Router final : public dense::RouterStage {
 public:
     explicit Router(StageEnv& env) :
         env_(env),
+        // L1 handoff contract (MOE): when a device router op consumes Direct16c L1 *env.buffers.ffn_x_l1 at R == 32,
+        // set env.buffers.handoff.router_reads_l1 = true so FusedGrRead elides the DRAM mirror once all FFN consumers
+        // opt in.
         x_(env.buffers.ffn_x),
         staging_(env.buffers.staging),
         // staging's bytes as bf16 ROW_MAJOR rows twice as wide: x's 2,048 bf16 are its first 1,024 fp32 columns.

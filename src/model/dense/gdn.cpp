@@ -129,6 +129,10 @@ public:
                 "qwen4 gdn: a model other than 16 key and 32 value heads of 128, conv kernel 4 and a sigmoid output "
                 "gate, or R % 32");
         }
+        // Tell FusedGrRead whether this GDN variant needs FP32 attn_x32 (GdnVariant::A reads BF16 attn_x only).
+        // L1 handoff contract (GDN-WIRE): set handoff.gdn_reads_l1 / gdn_writes_l1 when consuming *attn_x_l1 and
+        // producing *attn_y_l1 directly.
+        env.buffers.handoff.gdn_needs_x32 = (variant != GdnVariant::A);
         for (std::size_t L = 0; L < a.layer_types.size(); ++L) {
             const int layer = static_cast<int>(L);
             if (a.layer_types[L] != "linear_attention" ||

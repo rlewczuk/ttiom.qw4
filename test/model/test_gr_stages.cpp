@@ -23,6 +23,7 @@
 
 #include <nlohmann/json.hpp>
 #include <tt-metalium/distributed.hpp>
+#include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
@@ -38,6 +39,8 @@
 #include "model/ceiling_report.hpp"
 #include "model/golden.hpp"
 #include "temp_dir.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
 
 namespace {
 
@@ -309,9 +312,8 @@ TEST_CASE("GR fused R=32: s1 layer 0 boundary points, M_live=1..4, zero alloc, t
         tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
         const std::vector<float> eager_mid = t::read_floats(b.mid);
         const std::vector<float> eager_ffn_x = t::read_floats(b.ffn_x);
-        const std::vector<float> eager_ffn_x32 = t::read_floats(b.ffn_x32);
         const std::vector<float> eager_ffn_post = t::read_floats(b.ffn_post);
-        const std::vector<float> eager_final_x = t::read_floats(b.attn_x32);
+        const std::vector<float> eager_final_x = t::read_floats(b.attn_x);
 
         // Replay the same trace (only live_rows table changed, no host scalar in trace).
         ctx.write(b.streams, "in");
@@ -324,9 +326,8 @@ TEST_CASE("GR fused R=32: s1 layer 0 boundary points, M_live=1..4, zero alloc, t
         };
         CHECK(bitwise_equal(first_m(t::read_floats(b.mid), t::kHc * t::kDim), first_m(eager_mid, t::kHc * t::kDim)));
         CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_x), t::kDim), first_m(eager_ffn_x, t::kDim)));
-        CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_x32), t::kDim), first_m(eager_ffn_x32, t::kDim)));
         CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_post), 128), first_m(eager_ffn_post, 128)));
-        CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x32), t::kDim), first_m(eager_final_x, t::kDim)));
+        CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x), t::kDim), first_m(eager_final_x, t::kDim)));
     }
     trace::release_trace(&device(), tid);
 }
@@ -486,7 +487,7 @@ TEST_CASE(
             run_l1_to_l2();
             tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
             const std::vector<float> eager_l1_out = t::read_floats(b.streams);
-            const std::vector<float> eager_l2_x32 = t::read_floats(b.attn_x32);
+            const std::vector<float> eager_l2_x = t::read_floats(b.attn_x);
             check_close(
                 "L1 out (WriteNormFfnCombine)",
                 first_m(eager_l1_out, m, t::kHc * t::kDim),
@@ -494,7 +495,7 @@ TEST_CASE(
                 1e-2);
             check_close(
                 "L2 attn.x (skip NormOnly)",
-                first_m(eager_l2_x32, m, t::kDim),
+                first_m(eager_l2_x, m, t::kDim),
                 d.golden().rows(2, "attn.x", 10, rows),
                 1e-2);
 
@@ -503,7 +504,7 @@ TEST_CASE(
             tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
             CHECK(bitwise_equal(
                 first_m(t::read_floats(b.streams), m, t::kHc * t::kDim), first_m(eager_l1_out, m, t::kHc * t::kDim)));
-            CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x32), m, t::kDim), first_m(eager_l2_x32, m, t::kDim)));
+            CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x), m, t::kDim), first_m(eager_l2_x, m, t::kDim)));
 
             // Site 4: Layer 39 FFN -> WriteNormFfnCombine -> DRAM streams + final_mix (skipping NormOnly).
             t::StepContext ctx39{.driver = d, .program = p, .step = step, .layer = 39, .first = 10, .rows = rows};
@@ -519,7 +520,7 @@ TEST_CASE(
             run_l39_to_final();
             tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
             const std::vector<float> eager_l39_out = t::read_floats(b.streams);
-            const std::vector<float> eager_final_x = t::read_floats(b.attn_x32);
+            const std::vector<float> eager_final_x = t::read_floats(b.attn_x);
             check_close(
                 "L39 out (WriteNormFfnCombine)",
                 first_m(eager_l39_out, m, t::kHc * t::kDim),
@@ -536,7 +537,7 @@ TEST_CASE(
             tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
             CHECK(bitwise_equal(
                 first_m(t::read_floats(b.streams), m, t::kHc * t::kDim), first_m(eager_l39_out, m, t::kHc * t::kDim)));
-            CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x32), m, t::kDim), first_m(eager_final_x, m, t::kDim)));
+            CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x), m, t::kDim), first_m(eager_final_x, m, t::kDim)));
         }
         trace::release_trace(&device(), tid_l0);
         trace::release_trace(&device(), tid_l12);
@@ -582,7 +583,7 @@ TEST_CASE(
             1e-2);
         check_close(
             "segment_h final.x",
-            first_m(t::read_floats(bb.attn_x32), 2, t::kDim),
+            first_m(t::read_floats(bb.attn_x), 2, t::kDim),
             d39_nopoints.golden().rows(t::kTop, "final.x", 10, 2),
             1e-2);
     }
@@ -829,6 +830,519 @@ TEST_CASE("A_0, B_0 and A_1's FFN tail with stand-ins: E0 into in bitwise, layer
             }
         }
         CHECK(bitwise_equal(in.values, want));
+    }
+}
+
+TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=512/gr_fused=false guard") {
+    t::Fixture& f_fused = fast();
+    REQUIRE(f_fused.recipe().gr_fused());
+    t::Driver d_fused(f_fused, "s1", 0);
+
+    // R == 32, gr_fused == true: 3 physical Direct16c WIDTH_SHARDED L1 buffers aliased across 6 handles.
+    q::Buffers& b32 = d_fused.program(t::kDecodeR).buffers();
+    REQUIRE(b32.attn_x_l1.has_value());
+    REQUIRE(b32.attn_x32_l1.has_value());
+    REQUIRE(b32.attn_y_l1.has_value());
+    REQUIRE(b32.ffn_x_l1.has_value());
+    REQUIRE(b32.routed_l1.has_value());
+    REQUIRE(b32.shared_y_l1.has_value());
+
+    CHECK(b32.attn_x_l1->buffer() == b32.ffn_x_l1->buffer());
+    CHECK(b32.attn_x32_l1->buffer() == b32.routed_l1->buffer());
+    CHECK(b32.attn_y_l1->buffer() == b32.shared_y_l1->buffer());
+    CHECK(b32.routed_l1->buffer() != b32.shared_y_l1->buffer());
+    CHECK(b32.attn_x_l1->buffer() != b32.attn_x32_l1->buffer());
+    CHECK(b32.attn_x_l1->buffer() != b32.attn_y_l1->buffer());
+
+    const auto dev_info = ttiom::ops::dense_stream_device_info(device());
+    const auto bf16_mc = ttiom::ops::gr_up_mix_output_l1_memory_config(dev_info, ttnn::DataType::BFLOAT16);
+    const auto fp32_mc = ttiom::ops::gr_up_mix_output_l1_memory_config(dev_info, ttnn::DataType::FLOAT32);
+    CHECK(b32.attn_x_l1->dtype() == ttnn::DataType::BFLOAT16);
+    CHECK(b32.attn_x_l1->memory_config() == bf16_mc);
+    CHECK(b32.attn_x32_l1->dtype() == ttnn::DataType::FLOAT32);
+    CHECK(b32.attn_x32_l1->memory_config() == fp32_mc);
+    CHECK(b32.attn_y_l1->dtype() == ttnn::DataType::FLOAT32);
+    CHECK(b32.attn_y_l1->memory_config() == fp32_mc);
+
+    // L1 per-core budget check: 8 + 16 + 16 = 40 KiB/core for Buffers handoff tensors;
+    // combined with FusedGrScratch (xn 64 KiB + act 4 KiB + post 4 KiB = 72 KiB/core) => 112 KiB/core <= 112 KiB/core.
+    const auto shard_bytes_per_core = [](const ttnn::Tensor& t) -> std::size_t {
+        const auto& spec = *t.memory_config().shard_spec();
+        const std::size_t elem_bytes = (t.dtype() == ttnn::DataType::BFLOAT16) ? 2U : 4U;
+        return static_cast<std::size_t>(spec.shape[0]) * static_cast<std::size_t>(spec.shape[1]) * elem_bytes;
+    };
+    const std::size_t handoff_bytes = shard_bytes_per_core(*b32.attn_x_l1) + shard_bytes_per_core(*b32.attn_x32_l1) +
+                                      shard_bytes_per_core(*b32.attn_y_l1);
+    CHECK(handoff_bytes == 40U * 1024U);
+    constexpr std::size_t kIntraGrBytesPerCore = (64U + 4U + 4U) * 1024U;
+    constexpr std::size_t kMaxProgramCbBytesPerCore = 300U * 1024U;
+    CHECK(kIntraGrBytesPerCore + handoff_bytes <= 112U * 1024U);
+    CHECK(kIntraGrBytesPerCore + handoff_bytes + kMaxProgramCbBytesPerCore <= 412U * 1024U);
+
+    // Default handoff opt-in flags are all false.
+    CHECK_FALSE(b32.handoff.gdn_reads_l1);
+    CHECK_FALSE(b32.handoff.gdn_writes_l1);
+    CHECK_FALSE(b32.handoff.gdn_needs_x32);
+    CHECK_FALSE(b32.handoff.qsa_reads_l1);
+    CHECK_FALSE(b32.handoff.qsa_writes_l1);
+    CHECK_FALSE(b32.handoff.router_reads_l1);
+    CHECK_FALSE(b32.handoff.shared_expert_reads_l1);
+    CHECK_FALSE(b32.handoff.moe_hot_reads_l1);
+    CHECK_FALSE(b32.handoff.routed_writes_l1);
+    CHECK_FALSE(b32.handoff.shared_y_writes_l1);
+
+    // Drafter share constructor shares L1 tensor handles without copying backbone's handoff flags.
+    b32.handoff.gdn_reads_l1 = true;
+    b32.handoff.qsa_reads_l1 = true;
+    {
+        q::Buffers drafter_b(b32, device());
+        REQUIRE(drafter_b.attn_x_l1.has_value());
+        CHECK(drafter_b.attn_x_l1->buffer() == b32.attn_x_l1->buffer());
+        CHECK(drafter_b.attn_x32_l1->buffer() == b32.attn_x32_l1->buffer());
+        CHECK(drafter_b.attn_y_l1->buffer() == b32.attn_y_l1->buffer());
+        CHECK_FALSE(drafter_b.handoff.gdn_reads_l1);
+        CHECK_FALSE(drafter_b.handoff.qsa_reads_l1);
+    }
+    b32.handoff = {};
+
+    // R == 512, gr_fused == true: no L1 handoff buffers allocated.
+    const q::Buffers& b512 = d_fused.program(t::kChunkR).buffers();
+    CHECK_FALSE(b512.attn_x_l1.has_value());
+    CHECK_FALSE(b512.attn_x32_l1.has_value());
+    CHECK_FALSE(b512.attn_y_l1.has_value());
+    CHECK_FALSE(b512.ffn_x_l1.has_value());
+    CHECK_FALSE(b512.routed_l1.has_value());
+    CHECK_FALSE(b512.shared_y_l1.has_value());
+
+    // R == 32, gr_fused == false: no L1 handoff buffers allocated.
+    t::Fixture& f_unfused = t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = true, .gr_fused = false});
+    t::Driver d_unfused(f_unfused, "s1", 0);
+    const q::Buffers& b_unfused = d_unfused.program(t::kDecodeR).buffers();
+    CHECK_FALSE(b_unfused.attn_x_l1.has_value());
+    CHECK_FALSE(b_unfused.attn_x32_l1.has_value());
+    CHECK_FALSE(b_unfused.attn_y_l1.has_value());
+    CHECK_FALSE(b_unfused.ffn_x_l1.has_value());
+    CHECK_FALSE(b_unfused.routed_l1.has_value());
+    CHECK_FALSE(b_unfused.shared_y_l1.has_value());
+}
+
+TEST_CASE("GR handoff: FusedGrRead L1 emission, mirror_dram fallback, and dead-output elision") {
+    t::Fixture& f = fast();
+    REQUIRE(f.recipe().gr_fused());
+    t::Driver d(f, "s1", 0);
+    q::Program& p = d.program(t::kDecodeR);
+    q::Buffers& b = p.buffers();
+    q::Slots& s = p.slots();
+    const std::span<const std::int32_t> ids(d.golden().tokens());
+    d.env(t::kDecodeR).points = nullptr;
+
+    const auto read_l1 = [](const ttnn::Tensor& l1_t) {
+        return t::read_floats(ttnn::to_memory_config(l1_t, tt::tt_metal::MemoryConfig{}));
+    };
+    const auto first_m = [](const std::vector<float>& v, std::size_t m, std::size_t width) {
+        return std::span<const float>(v).first(m * width);
+    };
+    constexpr float kSentinel = 123.5f;  // exact in both BF16 and FP32
+    const t::HostTensor<float> sentinel_2048{
+        {t::kDecodeR, t::kDim}, std::vector<float>(std::size_t{t::kDecodeR} * t::kDim, kSentinel)};
+    const auto all_sentinel = [](std::span<const float> v) {
+        return std::all_of(v.begin(), v.end(), [](float x) { return x == kSentinel; });
+    };
+
+    const ttiom::dense::Step step{
+        .mode = ttiom::dense::Mode::Decode,
+        .tokens = ids.subspan(10, 2),
+        .start_pos = 10,
+        .logits = ttiom::dense::Logits::Last};
+    p.tables({&step, 1});
+    p.write_tables(0);
+
+    t::StepContext ctx0{.driver = d, .program = p, .step = step, .layer = 0, .first = 10, .rows = 2};
+
+    // 1. GR-ATTN -> GDN (layer 0, GdnVariant::A): emits BF16 attn_x_l1, elides attn_x32, mirrors attn_x iff
+    // !gdn_reads_l1.
+    b.handoff = {};
+    ctx0.write(b.streams, "in");
+    ctx0.write(b.attn_x, sentinel_2048);
+    ctx0.write(b.attn_x32, sentinel_2048);
+    s.gr_read_attn->run(0);
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    const std::vector<float> gdn_l1_dram_fb = read_l1(*b.attn_x_l1);
+    const std::vector<float> gdn_dram_mirror = t::read_floats(b.attn_x);
+    CHECK(bitwise_equal(first_m(gdn_l1_dram_fb, 2, t::kDim), first_m(gdn_dram_mirror, 2, t::kDim)));
+    CHECK_FALSE(all_sentinel(first_m(gdn_dram_mirror, 2, t::kDim)));
+    CHECK(all_sentinel(first_m(t::read_floats(b.attn_x32), 2, t::kDim)));  // dead-output elision
+
+    b.handoff.gdn_reads_l1 = true;
+    ctx0.write(b.attn_x, sentinel_2048);
+    ctx0.write(b.attn_x32, sentinel_2048);
+    s.gr_read_attn->run(0);
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    CHECK(bitwise_equal(first_m(read_l1(*b.attn_x_l1), 2, t::kDim), first_m(gdn_l1_dram_fb, 2, t::kDim)));
+    CHECK(all_sentinel(first_m(t::read_floats(b.attn_x), 2, t::kDim)));    // no DRAM mirror
+    CHECK(all_sentinel(first_m(t::read_floats(b.attn_x32), 2, t::kDim)));  // dead-output elision
+
+    // 2. GR-ATTN -> QSA (layer 3, qsa32 && ix32): emits FP32 attn_x32_l1, elides BF16 attn_x, mirrors attn_x32 iff
+    // !qsa_reads_l1. Layer 3 skips NormOnly in production, so seed L1 xn via gr_write_attn(3) on golden in (with zero
+    // attn_y) or use layer 3 with streams->gr_write_ffn(2). Even simpler: run gr_write_ffn(2) with zero routed/shared_y
+    // and mid = golden L3 in so s.xn holds L3's normalized streams.
+    t::StepContext ctx3{.driver = d, .program = p, .step = step, .layer = 3, .first = 10, .rows = 2};
+    const t::HostTensor<float> zero_2048{{2, t::kDim}, std::vector<float>(2U * t::kDim, 0.0f)};
+    b.handoff = {};
+    ctx3.write(b.mid, "in");
+    ctx3.write(b.routed, zero_2048);
+    ctx3.write(b.shared_y, zero_2048);
+    s.gr_write_ffn->run(2);  // writes streams = mid and L1 xn = norm(L3 attn_hyper_connection)
+    ctx3.write(b.attn_x, sentinel_2048);
+    ctx3.write(b.attn_x32, sentinel_2048);
+    s.gr_read_attn->run(3);
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    const std::vector<float> qsa_l1_dram_fb = read_l1(*b.attn_x32_l1);
+    const std::vector<float> qsa_dram_mirror = t::read_floats(b.attn_x32);
+    CHECK(bitwise_equal(first_m(qsa_l1_dram_fb, 2, t::kDim), first_m(qsa_dram_mirror, 2, t::kDim)));
+    CHECK_FALSE(all_sentinel(first_m(qsa_dram_mirror, 2, t::kDim)));
+    CHECK(all_sentinel(first_m(t::read_floats(b.attn_x), 2, t::kDim)));  // dead-output elision
+
+    b.handoff.qsa_reads_l1 = true;
+    ctx3.write(b.attn_x, sentinel_2048);
+    ctx3.write(b.attn_x32, sentinel_2048);
+    s.gr_read_attn->run(3);
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    CHECK(bitwise_equal(first_m(read_l1(*b.attn_x32_l1), 2, t::kDim), first_m(qsa_l1_dram_fb, 2, t::kDim)));
+    CHECK(all_sentinel(first_m(t::read_floats(b.attn_x), 2, t::kDim)));    // dead-output elision
+    CHECK(all_sentinel(first_m(t::read_floats(b.attn_x32), 2, t::kDim)));  // no DRAM mirror
+
+    // 3. GR-FFN -> Router/MoE (layer 0): emits BF16 ffn_x_l1, elides ffn_x32, mirrors ffn_x iff any consumer reads
+    // DRAM.
+    b.handoff = {};
+    ctx0.write(b.streams, "in");
+    ctx0.write(b.attn_y, "attn.y");
+    s.gr_read_attn->run(0);
+    s.gr_write_attn->run(0);  // produces L1 xn for L0 FFN
+    ctx0.write(b.ffn_x, sentinel_2048);
+    ctx0.write(b.ffn_x32, sentinel_2048);
+    s.gr_read_ffn->run(0);
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    const std::vector<float> ffn_l1_dram_fb = read_l1(*b.ffn_x_l1);
+    const std::vector<float> ffn_dram_mirror = t::read_floats(b.ffn_x);
+    CHECK(bitwise_equal(first_m(ffn_l1_dram_fb, 2, t::kDim), first_m(ffn_dram_mirror, 2, t::kDim)));
+    CHECK_FALSE(all_sentinel(first_m(ffn_dram_mirror, 2, t::kDim)));
+    CHECK(all_sentinel(first_m(t::read_floats(b.ffn_x32), 2, t::kDim)));  // dead-output elision
+
+    // Partial L1 consumers: still mirrors to DRAM ffn_x.
+    b.handoff.router_reads_l1 = true;
+    ctx0.write(b.ffn_x, sentinel_2048);
+    s.gr_read_ffn->run(0);
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_x), 2, t::kDim), first_m(ffn_dram_mirror, 2, t::kDim)));
+
+    // All three FFN consumers on L1: no DRAM mirror.
+    b.handoff.shared_expert_reads_l1 = true;
+    b.handoff.moe_hot_reads_l1 = true;
+    ctx0.write(b.ffn_x, sentinel_2048);
+    ctx0.write(b.ffn_x32, sentinel_2048);
+    s.gr_read_ffn->run(0);
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    CHECK(bitwise_equal(first_m(read_l1(*b.ffn_x_l1), 2, t::kDim), first_m(ffn_l1_dram_fb, 2, t::kDim)));
+    CHECK(all_sentinel(first_m(t::read_floats(b.ffn_x), 2, t::kDim)));
+    CHECK(all_sentinel(first_m(t::read_floats(b.ffn_x32), 2, t::kDim)));
+    b.handoff = {};
+}
+
+TEST_CASE("GR handoff: FusedGrWriteAttn and FusedGrWriteFfn L1 input selection") {
+    t::Fixture& f = fast();
+    REQUIRE(f.recipe().gr_fused());
+    t::Driver d(f, "s1", 0);
+    q::Program& p = d.program(t::kDecodeR);
+    q::Buffers& b = p.buffers();
+    q::Slots& s = p.slots();
+    const std::span<const std::int32_t> ids(d.golden().tokens());
+    d.env(t::kDecodeR).points = nullptr;
+
+    const auto first_m = [](const std::vector<float>& v, std::size_t m, std::size_t width) {
+        return std::span<const float>(v).first(m * width);
+    };
+    const auto make_shared_y = [](const t::Golden& golden, int layer, std::int64_t first, int rows) {
+        const t::HostTensor<float> out = golden.rows(layer, "shared.out", first, rows);
+        const t::HostTensor<float> gate = golden.rows(layer, "shared.gate", first, rows);
+        t::HostTensor<float> sy = out;
+        for (int r = 0; r < rows; ++r) {
+            const float g = 1.0f / (1.0f + std::exp(-gate.data[static_cast<std::size_t>(r)]));
+            for (int c = 0; c < t::kDim; ++c) {
+                sy.data[static_cast<std::size_t>((r * t::kDim) + c)] *= g;
+            }
+        }
+        return sy;
+    };
+
+    const ttiom::dense::Step step{
+        .mode = ttiom::dense::Mode::Decode,
+        .tokens = ids.subspan(10, 2),
+        .start_pos = 10,
+        .logits = ttiom::dense::Logits::Last};
+    p.tables({&step, 1});
+    p.write_tables(0);
+    const t::HostTensor<float> zero_2048{{2, t::kDim}, std::vector<float>(2U * t::kDim, 0.0f)};
+
+    // 1. Direction 2: GDN (layer 0) and QSA (layer 3) -> gr_write_attn (L1 vs DRAM fallback).
+    for (const int layer : {0, 3}) {
+        CAPTURE(layer);
+        t::StepContext ctx{.driver = d, .program = p, .step = step, .layer = layer, .first = 10, .rows = 2};
+        b.handoff = {};
+        if (layer == 3) {
+            // Seed L1 xn for L3 via gr_write_ffn(2) so gr_read_attn(3) produces valid post_attn_l1.
+            ctx.write(b.mid, "in");
+            ctx.write(b.routed, zero_2048);
+            ctx.write(b.shared_y, zero_2048);
+            s.gr_write_ffn->run(2);
+        } else {
+            ctx.write(b.streams, "in");
+        }
+        s.gr_read_attn->run(layer);
+        ctx.write(b.attn_y, "attn.y");
+        s.gr_write_attn->run(layer);
+        s.gr_read_ffn->run(layer);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> ref_mid = t::read_floats(b.mid);
+        const std::vector<float> ref_ffn_x = t::read_floats(b.ffn_x);
+
+        // Now populate attn_y_l1, zero DRAM attn_y, enable L1 write flag, re-run gr_read_attn (to restore
+        // post_attn_l1, which aliases post_ffn_l1 when !gr_deferred_norm), and compare bitwise.
+        if (layer == 3) {
+            ctx.write(b.mid, "in");
+            ctx.write(b.routed, zero_2048);
+            ctx.write(b.shared_y, zero_2048);
+            s.gr_write_ffn->run(2);
+        } else {
+            ctx.write(b.streams, "in");
+        }
+        s.gr_read_attn->run(layer);
+        ctx.write(b.attn_y, "attn.y");
+        ttnn::to_memory_config(b.attn_y, b.attn_y_l1->memory_config(), std::nullopt, *b.attn_y_l1);
+        ctx.write(b.attn_y, zero_2048);
+        if (layer == 0) {
+            b.handoff.gdn_writes_l1 = true;
+        } else {
+            b.handoff.qsa_writes_l1 = true;
+        }
+        s.gr_write_attn->run(layer);
+        s.gr_read_ffn->run(layer);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        CHECK(
+            bitwise_equal(first_m(t::read_floats(b.mid), 2, t::kHc * t::kDim), first_m(ref_mid, 2, t::kHc * t::kDim)));
+        CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_x), 2, t::kDim), first_m(ref_ffn_x, 2, t::kDim)));
+        b.handoff = {};
+    }
+
+    // 2. Direction 4: MoE (routed, shared_y) -> gr_write_ffn (WriteOnlyFfnCombine on L0, WriteNormFfnCombine on L1).
+    for (const int layer : {0, 1}) {
+        CAPTURE(layer);
+        t::StepContext ctx{.driver = d, .program = p, .step = step, .layer = layer, .first = 10, .rows = 2};
+        const t::HostTensor<float> sy = make_shared_y(d.golden(), layer, 10, 2);
+        const auto seed_ffn_post = [&] {
+            b.handoff = {};
+            ctx.write(b.streams, "in");
+            ctx.write(b.attn_y, "attn.y");
+            s.gr_read_attn->run(layer);
+            s.gr_write_attn->run(layer);
+            s.gr_read_ffn->run(layer);
+        };
+        seed_ffn_post();
+        ctx.write(b.routed, "routed.out");
+        ctx.write(b.shared_y, sy);
+        s.gr_write_ffn->run(layer);
+        if (layer == 1) {
+            s.gr_read_attn->run(2);
+        }
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> ref_streams = t::read_floats(b.streams);
+        const std::vector<float> ref_l2_x = (layer == 1) ? t::read_floats(b.attn_x) : std::vector<float>{};
+
+        // Test both-L1, routed-L1/shared-DRAM, routed-DRAM/shared-L1.
+        for (const auto [r_l1, s_l1] : {std::pair{true, true}, std::pair{true, false}, std::pair{false, true}}) {
+            CAPTURE(r_l1);
+            CAPTURE(s_l1);
+            seed_ffn_post();
+            b.handoff.routed_writes_l1 = r_l1;
+            b.handoff.shared_y_writes_l1 = s_l1;
+            ctx.write(b.routed, "routed.out");
+            ctx.write(b.shared_y, sy);
+            if (r_l1) {
+                ttnn::to_memory_config(b.routed, b.routed_l1->memory_config(), std::nullopt, *b.routed_l1);
+                ctx.write(b.routed, zero_2048);
+            }
+            if (s_l1) {
+                ttnn::to_memory_config(b.shared_y, b.shared_y_l1->memory_config(), std::nullopt, *b.shared_y_l1);
+                ctx.write(b.shared_y, zero_2048);
+            }
+            s.gr_write_ffn->run(layer);
+            if (layer == 1) {
+                s.gr_read_attn->run(2);
+            }
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            CHECK(bitwise_equal(
+                first_m(t::read_floats(b.streams), 2, t::kHc * t::kDim), first_m(ref_streams, 2, t::kHc * t::kDim)));
+            if (layer == 1) {
+                CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x), 2, t::kDim), first_m(ref_l2_x, 2, t::kDim)));
+            }
+        }
+        b.handoff = {};
+    }
+}
+
+TEST_CASE("GR handoff: M_live=1..4 all-L1 vs DRAM-fallback, zero alloc, and points!=nullptr capture/override") {
+    t::Fixture& f = fast();
+    REQUIRE(f.recipe().gr_fused());
+    t::Driver d(f, "s1", 0);
+    q::Program& p = d.program(t::kDecodeR);
+    q::Buffers& b = p.buffers();
+    q::Slots& s = p.slots();
+    const std::span<const std::int32_t> ids(d.golden().tokens());
+
+    const auto read_l1 = [](const ttnn::Tensor& l1_t) {
+        return t::read_floats(ttnn::to_memory_config(l1_t, tt::tt_metal::MemoryConfig{}));
+    };
+    const auto first_m = [](const std::vector<float>& v, std::size_t m, std::size_t width) {
+        return std::span<const float>(v).first(m * width);
+    };
+    const auto make_shared_y = [](const t::Golden& golden, int layer, std::int64_t first, int rows) {
+        const t::HostTensor<float> out = golden.rows(layer, "shared.out", first, rows);
+        const t::HostTensor<float> gate = golden.rows(layer, "shared.gate", first, rows);
+        t::HostTensor<float> sy = out;
+        for (int r = 0; r < rows; ++r) {
+            const float g = 1.0f / (1.0f + std::exp(-gate.data[static_cast<std::size_t>(r)]));
+            for (int c = 0; c < t::kDim; ++c) {
+                sy.data[static_cast<std::size_t>((r * t::kDim) + c)] *= g;
+            }
+        }
+        return sy;
+    };
+
+    // 1. M_live = 1..4: full 4-direction all-L1 chain matches DRAM-fallback bitwise with zero dynamic allocations.
+    auto* saved_points = d.env(t::kDecodeR).points;
+    d.env(t::kDecodeR).points = nullptr;
+    const auto enable_all_l1 = [&] {
+        b.handoff = {};
+        b.handoff.gdn_reads_l1 = true;
+        b.handoff.gdn_writes_l1 = true;
+        b.handoff.qsa_reads_l1 = true;
+        b.handoff.qsa_writes_l1 = true;
+        b.handoff.router_reads_l1 = true;
+        b.handoff.shared_expert_reads_l1 = true;
+        b.handoff.moe_hot_reads_l1 = true;
+        b.handoff.routed_writes_l1 = true;
+        b.handoff.shared_y_writes_l1 = true;
+    };
+
+    // Warm up L1-active op cache and verify zero dynamic allocation on steady-state all-L1 chain.
+    {
+        const ttiom::dense::Step warm{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = ids.first(1),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::Last};
+        p.tables({&warm, 1});
+        p.write_tables(0);
+        enable_all_l1();
+        const auto run_all_l1 = [&] {
+            s.gr_read_attn->run(0);
+            s.gr_write_attn->run(0);
+            s.gr_read_ffn->run(0);
+            s.gr_write_ffn->run(0);
+            s.gr_read_attn->run(3);
+            s.gr_write_attn->run(3);
+        };
+        run_all_l1();
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        expect_no_allocation(device(), run_all_l1);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        b.handoff = {};
+    }
+
+    for (std::size_t m = 1; m <= 4; ++m) {
+        CAPTURE(m);
+        const auto rows = static_cast<int>(m);
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = ids.subspan(10, m),
+            .start_pos = 10,
+            .logits = ttiom::dense::Logits::Last};
+        p.tables({&step, 1});
+        p.write_tables(0);
+        t::StepContext ctx0{.driver = d, .program = p, .step = step, .layer = 0, .first = 10, .rows = rows};
+        const t::HostTensor<float> sy0 = make_shared_y(d.golden(), 0, 10, rows);
+        const t::HostTensor<float> zero_m{{rows, t::kDim}, std::vector<float>(m * t::kDim, 0.0f)};
+
+        // DRAM-fallback reference.
+        b.handoff = {};
+        ctx0.write(b.streams, "in");
+        s.gr_read_attn->run(0);
+        const std::vector<float> ref_attn_x = t::read_floats(b.attn_x);
+        ctx0.write(b.attn_y, "attn.y");
+        s.gr_write_attn->run(0);
+        const std::vector<float> ref_mid = t::read_floats(b.mid);
+        s.gr_read_ffn->run(0);
+        const std::vector<float> ref_ffn_x = t::read_floats(b.ffn_x);
+        ctx0.write(b.routed, "routed.out");
+        ctx0.write(b.shared_y, sy0);
+        s.gr_write_ffn->run(0);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> ref_streams = t::read_floats(b.streams);
+
+        // All-L1 run (zeroing DRAM attn_y, routed, shared_y after populating L1).
+        enable_all_l1();
+        ctx0.write(b.streams, "in");
+        s.gr_read_attn->run(0);
+        const std::vector<float> l1_attn_x = read_l1(*b.attn_x_l1);
+        ctx0.write(b.attn_y, "attn.y");
+        ttnn::to_memory_config(b.attn_y, b.attn_y_l1->memory_config(), std::nullopt, *b.attn_y_l1);
+        ctx0.write(b.attn_y, zero_m);
+        s.gr_write_attn->run(0);
+        const std::vector<float> l1_mid = t::read_floats(b.mid);
+        s.gr_read_ffn->run(0);
+        const std::vector<float> l1_ffn_x = read_l1(*b.ffn_x_l1);
+        ctx0.write(b.routed, "routed.out");
+        ctx0.write(b.shared_y, sy0);
+        ttnn::to_memory_config(b.routed, b.routed_l1->memory_config(), std::nullopt, *b.routed_l1);
+        ttnn::to_memory_config(b.shared_y, b.shared_y_l1->memory_config(), std::nullopt, *b.shared_y_l1);
+        ctx0.write(b.routed, zero_m);
+        ctx0.write(b.shared_y, zero_m);
+        s.gr_write_ffn->run(0);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> l1_streams = t::read_floats(b.streams);
+
+        CHECK(bitwise_equal(first_m(l1_attn_x, m, t::kDim), first_m(ref_attn_x, m, t::kDim)));
+        CHECK(bitwise_equal(first_m(l1_mid, m, t::kHc * t::kDim), first_m(ref_mid, m, t::kHc * t::kDim)));
+        CHECK(bitwise_equal(first_m(l1_ffn_x, m, t::kDim), first_m(ref_ffn_x, m, t::kDim)));
+        CHECK(bitwise_equal(first_m(l1_streams, m, t::kHc * t::kDim), first_m(ref_streams, m, t::kHc * t::kDim)));
+        b.handoff = {};
+    }
+
+    // 2. Point capture (env_.shape.points != nullptr): identical probes in L1-active vs DRAM-fallback modes,
+    //    and L1 buffers receive post-probe values when consumers opt in.
+    d.env(t::kDecodeR).points = saved_points;
+    {
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = ids.subspan(10, 2),
+            .start_pos = 10,
+            .logits = ttiom::dense::Logits::Last};
+        const std::vector<std::string> pts = {"attn.x", "mid", "ffn.x", "out"};
+
+        b.handoff = {};
+        const auto got_dram = d.run_step(step, t::kDecodeR, pts, gr_stages);
+
+        enable_all_l1();
+        const auto got_l1 = d.run_step(step, t::kDecodeR, pts, gr_stages);
+        const std::vector<float> l1_ffn_after_probe = read_l1(*b.ffn_x_l1);
+        const std::vector<float> dram_ffn_after_probe = t::read_floats(b.ffn_x);
+        b.handoff = {};
+
+        for (const std::string& pt : pts) {
+            CAPTURE(pt);
+            CHECK(bitwise_equal(got_l1.at(pt).values, got_dram.at(pt).values));
+        }
+        CHECK(bitwise_equal(first_m(l1_ffn_after_probe, 2, t::kDim), first_m(dram_ffn_after_probe, 2, t::kDim)));
     }
 }
 

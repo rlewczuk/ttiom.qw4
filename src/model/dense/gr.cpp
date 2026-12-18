@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <ttnn/operations/copy/typecast/typecast.hpp>
+#include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
@@ -41,6 +42,10 @@ constexpr float kInvStreams = 1.0f / kStreams;
 
 bool is_engram_layer(const Qwen4Args& args, int layer) {
     return std::find(args.engram_layers.begin(), args.engram_layers.end(), layer) != args.engram_layers.end();
+}
+
+bool is_qsa_layer(const Qwen4Args& args, int layer) {
+    return std::find(args.qsa_layers.begin(), args.qsa_layers.end(), layer) != args.qsa_layers.end();
 }
 
 ttnn::Tensor zeros(StageEnv& env, int width, ttnn::DataType dtype) {
@@ -408,12 +413,16 @@ std::shared_ptr<FusedGrScratch> make_fused_gr_scratch(StageEnv& env) {
     const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(env.device);
     const std::uint32_t streams = static_cast<std::uint32_t>(env.args.hc_count * env.args.hidden_size);
     const std::uint32_t lowrank = static_cast<std::uint32_t>(env.args.hc_lowrank);
+    ttnn::Tensor post_attn = fp32_tile_zeros(env, 128U, 32U, ops::gr_down_post_l1_memory_config(info));
+    // Alias post_ffn_l1 = post_attn_l1 when !gr_deferred_norm (disjoint lifetimes; keeps total L1 <= 112 KiB/core).
+    ttnn::Tensor post_ffn =
+        env.gr_deferred_norm ? fp32_tile_zeros(env, 128U, 32U, ops::gr_down_post_l1_memory_config(info)) : post_attn;
     return std::make_shared<FusedGrScratch>(FusedGrScratch{
         .xn = fp32_tile_zeros(
             env, 32U, streams, ops::gr_write_norm_xn_l1_memory_config(info, ops::GrWriteNormXnLayout::Sharded16c)),
         .act = fp32_tile_zeros(env, 32U, lowrank, ops::gr_down_act_l1_memory_config(info)),
-        .post_attn_l1 = fp32_tile_zeros(env, 128U, 32U, ops::gr_down_post_l1_memory_config(info)),
-        .post_ffn_l1 = fp32_tile_zeros(env, 128U, 32U, ops::gr_down_post_l1_memory_config(info)),
+        .post_attn_l1 = std::move(post_attn),
+        .post_ffn_l1 = std::move(post_ffn),
         .post_dram = fp32_tile_zeros(env, 32U, 32U, tt::tt_metal::MemoryConfig{}),
         .scatter_post = make_scatter_post(env),
         .gather_post = make_gather_post(env),
@@ -509,25 +518,141 @@ public:
         }
 
         const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
-        const bool emit_bf16 = spec_.x != nullptr;
-        ops::gr_up_mix(
-            s.act,
-            s.xn,
-            up_w,
-            emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt,
-            spec_.x32,
-            std::nullopt,
-            ops::GrUpMixConfig{
-                .emit_bf16 = emit_bf16,
-                .emit_fp32 = true,
-                .mirror_dram = false,
-                .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-            live_rows);
+        Buffers& b = env_.buffers;
+        const bool is_drafter = !spec_.top && layer >= env_.args.num_hidden_layers;
+        const bool is_qsa = is_drafter || (!spec_.top && is_qsa_layer(env_.args, layer));
+        const bool qsa_need_fp32 = env_.precision.qsa || env_.precision.indexer;
+        const bool qsa_need_bf16 = !env_.precision.qsa || !env_.precision.indexer;
 
-        if (points_on) {
-            env_.point(spec_.points + ".x", layer, spec_.x32);
-            if (spec_.x != nullptr) {
-                ttnn::typecast(spec_.x32, ttnn::DataType::BFLOAT16, std::nullopt, *spec_.x);
+        if (!points_on && b.attn_x_l1.has_value()) {
+            std::optional<ttnn::Tensor> x_bf16_out = std::nullopt;
+            std::optional<ttnn::Tensor> x_fp32_out = std::nullopt;
+            std::optional<ttnn::Tensor> x_dram_mirror = std::nullopt;
+            ops::GrUpMixConfig up_cfg{
+                .emit_bf16 = false,
+                .emit_fp32 = false,
+                .mirror_dram = false,
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4};
+
+            if (spec_.top) {
+                if (spec_.x != nullptr) {
+                    up_cfg.emit_bf16 = true;
+                    x_bf16_out = *spec_.x;
+                } else {
+                    up_cfg.emit_fp32 = true;
+                    x_fp32_out = spec_.x32;
+                }
+            } else if (spec_.points == "ffn") {
+                const bool need_dram = is_drafter || !b.handoff.router_reads_l1 || !b.handoff.shared_expert_reads_l1 ||
+                                       !b.handoff.moe_hot_reads_l1;
+                up_cfg.emit_bf16 = true;
+                x_bf16_out = *b.ffn_x_l1;
+                if (need_dram && spec_.x != nullptr) {
+                    up_cfg.mirror_dram = true;
+                    x_dram_mirror = *spec_.x;
+                }
+            } else if (spec_.points == "attn" && !is_qsa) {
+                if (!b.handoff.gdn_needs_x32) {
+                    up_cfg.emit_bf16 = true;
+                    x_bf16_out = *b.attn_x_l1;
+                    if (!b.handoff.gdn_reads_l1 && spec_.x != nullptr) {
+                        up_cfg.mirror_dram = true;
+                        x_dram_mirror = *spec_.x;
+                    }
+                } else {
+                    up_cfg.emit_bf16 = true;
+                    up_cfg.emit_fp32 = true;
+                    if (b.handoff.gdn_reads_l1) {
+                        x_bf16_out = *b.attn_x_l1;
+                        x_fp32_out = *b.attn_x32_l1;
+                    } else {
+                        x_bf16_out = spec_.x != nullptr ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
+                        x_fp32_out = spec_.x32;
+                        up_cfg.emit_bf16 = x_bf16_out.has_value();
+                    }
+                }
+            } else if (spec_.points == "attn" && is_qsa) {
+                const bool qsa_l1 = !is_drafter && b.handoff.qsa_reads_l1;
+                if (qsa_need_fp32 && !qsa_need_bf16) {
+                    up_cfg.emit_fp32 = true;
+                    x_fp32_out = *b.attn_x32_l1;
+                    if (!qsa_l1) {
+                        up_cfg.mirror_dram = true;
+                        x_dram_mirror = spec_.x32;
+                    }
+                } else if (qsa_need_bf16 && !qsa_need_fp32) {
+                    up_cfg.emit_bf16 = true;
+                    x_bf16_out = *b.attn_x_l1;
+                    if (!qsa_l1 && spec_.x != nullptr) {
+                        up_cfg.mirror_dram = true;
+                        x_dram_mirror = *spec_.x;
+                    }
+                } else {
+                    up_cfg.emit_bf16 = true;
+                    up_cfg.emit_fp32 = true;
+                    if (qsa_l1) {
+                        x_bf16_out = *b.attn_x_l1;
+                        x_fp32_out = *b.attn_x32_l1;
+                    } else {
+                        x_bf16_out = spec_.x != nullptr ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
+                        x_fp32_out = spec_.x32;
+                        up_cfg.emit_bf16 = x_bf16_out.has_value();
+                    }
+                }
+            } else {
+                up_cfg.emit_bf16 = spec_.x != nullptr;
+                up_cfg.emit_fp32 = true;
+                x_bf16_out = up_cfg.emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
+                x_fp32_out = spec_.x32;
+            }
+
+            ops::gr_up_mix(s.act, s.xn, up_w, x_bf16_out, x_fp32_out, x_dram_mirror, up_cfg, live_rows);
+        } else {
+            const bool emit_bf16 = !points_on && spec_.x != nullptr;
+            ops::gr_up_mix(
+                s.act,
+                s.xn,
+                up_w,
+                emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt,
+                spec_.x32,
+                std::nullopt,
+                ops::GrUpMixConfig{
+                    .emit_bf16 = emit_bf16,
+                    .emit_fp32 = true,
+                    .mirror_dram = false,
+                    .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                live_rows);
+
+            if (points_on) {
+                env_.point(spec_.points + ".x", layer, spec_.x32);
+                if (spec_.x != nullptr) {
+                    ttnn::typecast(spec_.x32, ttnn::DataType::BFLOAT16, std::nullopt, *spec_.x);
+                }
+                if (!is_drafter && !spec_.top && b.attn_x_l1.has_value()) {
+                    if (spec_.points == "attn" && !is_qsa && b.handoff.gdn_reads_l1) {
+                        if (spec_.x != nullptr) {
+                            ttnn::to_memory_config(*spec_.x, b.attn_x_l1->memory_config(), std::nullopt, *b.attn_x_l1);
+                        }
+                        if (b.handoff.gdn_needs_x32) {
+                            ttnn::to_memory_config(
+                                spec_.x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
+                        }
+                    } else if (spec_.points == "attn" && is_qsa && b.handoff.qsa_reads_l1) {
+                        if (qsa_need_bf16 && spec_.x != nullptr) {
+                            ttnn::to_memory_config(*spec_.x, b.attn_x_l1->memory_config(), std::nullopt, *b.attn_x_l1);
+                        }
+                        if (qsa_need_fp32) {
+                            ttnn::to_memory_config(
+                                spec_.x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
+                        }
+                    } else if (
+                        spec_.points == "ffn" &&
+                        (b.handoff.router_reads_l1 || b.handoff.shared_expert_reads_l1 || b.handoff.moe_hot_reads_l1)) {
+                        if (spec_.x != nullptr) {
+                            ttnn::to_memory_config(*spec_.x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
+                        }
+                    }
+                }
             }
         }
         if (has_post && !post_direct_l1) {
@@ -579,8 +704,13 @@ public:
         FusedGrScratch& s = *s_;
         const ttnn::Tensor& norm_w = env_.weight(layer, "mlp_hyper_connection.hc_norm.weight");
         const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
+        const bool points_on = env_.shape.points != nullptr;
+        const bool is_drafter = layer >= env_.args.num_hidden_layers;
+        const bool y_l1 = !points_on && !is_drafter && b.attn_y_l1.has_value() &&
+                          (is_qsa_layer(env_.args, layer) ? b.handoff.qsa_writes_l1 : b.handoff.gdn_writes_l1);
+        const ttnn::Tensor& y_in = y_l1 ? *b.attn_y_l1 : b.attn_y;
         const ttnn::Tensor* post_in = &s.post_attn_l1;
-        if (env_.shape.points != nullptr) {
+        if (points_on) {
             exact_fp32_select(b.attn_post, s.gather_post, s.post_dram, s.gather_sc, compute_);
             post_in = &s.post_dram;
         }
@@ -588,7 +718,7 @@ public:
             const ttnn::Tensor& down_w = env_.weight(layer, "mlp_hyper_connection.down_inject.weight");
             ops::gr_site_deferred(
                 b.streams,
-                b.attn_y,
+                y_in,
                 std::nullopt,
                 *post_in,
                 norm_w,
@@ -608,7 +738,7 @@ public:
         }
         ops::gr_write_norm(
             b.streams,
-            b.attn_y,
+            y_in,
             std::nullopt,
             *post_in,
             norm_w,
@@ -663,12 +793,17 @@ public:
                 live_rows);
             return;
         }
+        const bool is_drafter = layer >= env_.args.num_hidden_layers;
+        const ttnn::Tensor& routed_in =
+            (!is_drafter && b.routed_l1.has_value() && b.handoff.routed_writes_l1) ? *b.routed_l1 : b.routed;
+        const ttnn::Tensor& shared_y_in =
+            (!is_drafter && b.shared_y_l1.has_value() && b.handoff.shared_y_writes_l1) ? *b.shared_y_l1 : b.shared_y;
         const int next = layer + 1;
         if (next < env_.args.num_hidden_layers && is_engram_layer(env_.args, next)) {
             ops::gr_write_norm(
                 b.mid,
-                b.routed,
-                b.shared_y,
+                routed_in,
+                shared_y_in,
                 s.post_ffn_l1,
                 std::nullopt,
                 b.streams,
@@ -678,7 +813,6 @@ public:
                 live_rows);
             return;
         }
-        const bool is_drafter = layer >= env_.args.num_hidden_layers;
         const bool is_final = is_drafter || next == env_.args.num_hidden_layers;
         const ttnn::Tensor& norm_w = [&]() -> const ttnn::Tensor& {
             if (is_drafter) {
@@ -701,8 +835,8 @@ public:
             }();
             ops::gr_site_deferred(
                 b.mid,
-                b.routed,
-                b.shared_y,
+                routed_in,
+                shared_y_in,
                 s.post_ffn_l1,
                 norm_w,
                 down_w,
@@ -721,8 +855,8 @@ public:
         }
         ops::gr_write_norm(
             b.mid,
-            b.routed,
-            b.shared_y,
+            routed_in,
+            shared_y_in,
             s.post_ffn_l1,
             norm_w,
             b.streams,

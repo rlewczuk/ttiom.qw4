@@ -24,7 +24,7 @@ namespace ttiom::models::qwen4 {
 Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
     recipe_(recipe),
     last_(recipe.args().num_hidden_layers - 1),
-    b_(shape.device, shape.R),
+    b_(shape.device, shape.R, shape.R == 32 && recipe.gr_fused()),
     tables_(shape.device, shape.R),
     env_{
         .device = shape.device,

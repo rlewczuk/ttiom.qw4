@@ -18,8 +18,25 @@ inline constexpr int kPostWidth = 128;  // the posts: stream s's at column 32s
 
 class Buffers {
 public:
-    Buffers(ttnn::MeshDevice&, int R);
-    // Drafter buffers at R = 32: own e0, streams, mid; shares all other scratch with `share`.
+    // Consumer/producer opt-in flags for zero-copy Direct16c WIDTH_SHARDED L1 cross-stage handoffs at R == 32 under
+    // gr_fused. Each sibling stage sets its own flag when its L1 kernel is active; DRAM peers ride gr_up_mix's
+    // overlapped BRISC mirror_dram or DRAM reads transparently.
+    struct GrHandoff {
+        bool gdn_reads_l1 = false;
+        bool gdn_writes_l1 = false;
+        bool gdn_needs_x32 = false;
+        bool qsa_reads_l1 = false;
+        bool qsa_writes_l1 = false;
+        bool router_reads_l1 = false;
+        bool shared_expert_reads_l1 = false;
+        bool moe_hot_reads_l1 = false;
+        bool routed_writes_l1 = false;
+        bool shared_y_writes_l1 = false;
+    };
+
+    Buffers(ttnn::MeshDevice&, int R, bool gr_l1_handoff = false);
+    // Drafter buffers at R = 32: own e0, streams, mid; shares all other scratch (and L1 handles) with `share`, with
+    // independent `handoff` flags (all false).
     Buffers(const Buffers& share, ttnn::MeshDevice&);
     Buffers(const Buffers&) = delete;
     Buffers& operator=(const Buffers&) = delete;
@@ -40,6 +57,16 @@ public:
     // chunk set (a sweep runs every chunk's segment A before any B, so a second set's router would overwrite g), which
     // holds at R 32, the only shape that sets it; add_chunk_sets refuses extra sets while it is set.
     std::optional<ttnn::Tensor> shared_gate;
+    // Direct16c WIDTH_SHARDED L1 handoff buffers (R == 32, gr_fused only; absent otherwise, never carried).
+    // Disjoint-lifetime pairs share 3 physical L1 buffers (8 + 16 + 16 = 40 KiB/core):
+    //   BF16: attn_x_l1 <-> ffn_x_l1; FP32 #1: attn_x32_l1 <-> routed_l1; FP32 #2: attn_y_l1 <-> shared_y_l1.
+    std::optional<ttnn::Tensor> attn_x_l1;
+    std::optional<ttnn::Tensor> attn_x32_l1;
+    std::optional<ttnn::Tensor> attn_y_l1;
+    std::optional<ttnn::Tensor> ffn_x_l1;
+    std::optional<ttnn::Tensor> routed_l1;
+    std::optional<ttnn::Tensor> shared_y_l1;
+    GrHandoff handoff;
 
     // A tensor a chunk carries across the layers of a Prefill Sweep: a member of every chunk set. Before
     // add_chunk_sets; std::logic_error after.
