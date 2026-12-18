@@ -635,21 +635,33 @@ TEST_CASE("drafter prefill model: 8192-id sweep = 4 chunk steps bitwise & Backbo
             .tokens = std::span<const std::int32_t>(ids).first(kChunk),
             .start_pos = 0,
             .logits = Logits::Last});
+        const auto backbone_only = [](const tq::SessionBytes& s) {
+            tq::SessionBytes out = s;
+            namespace L = ttiom::models::qwen4::kv_layout;
+            if (out.point.size() == L::kPointBytesDrafter) {
+                out.point.resize(L::kPointBytes);
+                out.rows.resize((out.rows.size() / L::kDrafterQsaLayers) * L::kQsaLayers);
+            }
+            return out;
+        };
+
         const auto off_ch1_ls = off.stack().logits();
         const std::vector<float> off_ch1_logits(off_ch1_ls.begin(), off_ch1_ls.end());
         const tq::SessionBytes off_ch1_bb = tq::session_bytes(off.stack(), 0);
+        const tq::SessionBytes on_ch1_bb_only = backbone_only(on_ch1_bb);
         CHECK(std::memcmp(on_ch1_logits.data(), off_ch1_logits.data(), on_ch1_logits.size() * sizeof(float)) == 0);
-        CHECK(on_ch1_bb.rows == off_ch1_bb.rows);
-        CHECK(on_ch1_bb.point == off_ch1_bb.point);
+        CHECK(on_ch1_bb_only.rows == off_ch1_bb.rows);
+        CHECK(on_ch1_bb_only.point == off_ch1_bb.point);
 
         tq::clear_sessions(off);
         off.stack().run(Step{.mode = Mode::Prefill, .tokens = ids, .start_pos = 0, .logits = Logits::Last});
         const auto off_sw_ls = off.stack().logits();
         const std::vector<float> off_sw_logits(off_sw_ls.begin(), off_sw_ls.end());
         const tq::SessionBytes off_sw_bb = tq::session_bytes(off.stack(), 0);
+        const tq::SessionBytes on_sw_bb_only = backbone_only(on_sw_bb);
         CHECK(std::memcmp(on_sw_logits.data(), off_sw_logits.data(), on_sw_logits.size() * sizeof(float)) == 0);
-        CHECK(on_sw_bb.rows == off_sw_bb.rows);
-        CHECK(on_sw_bb.point == off_sw_bb.point);
+        CHECK(on_sw_bb_only.rows == off_sw_bb.rows);
+        CHECK(on_sw_bb_only.point == off_sw_bb.point);
     }
 }
 
