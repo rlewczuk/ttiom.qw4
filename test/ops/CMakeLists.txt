@@ -509,3 +509,23 @@ target_link_libraries(test_ops_qsa_out_gate
 ttiom_add_test(NAME op_qsa_out_gate_host COMMAND test_ops_qsa_out_gate --test-suite=host LABEL host)
 # Device tests for qsa_out_gate (FP32/BF16, DRAM/Direct16c L1, edge values, live_rows_table, trace replay, validation).
 ttiom_add_test(NAME op_qsa_out_gate_device COMMAND test_ops_qsa_out_gate --test-suite=device LABEL device TIMEOUT 180)
+
+# qsa_prep (015-QW4-PERF/QSA/OP-QSA-PREP): fused QSA Q/K norm, partial RoPE, and BFP8_b K/V row-patch.
+add_executable(test_ops_qsa_prep
+        test_qsa_prep.cpp
+)
+
+target_include_directories(test_ops_qsa_prep
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_qsa_prep
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_qsa_prep_host COMMAND test_ops_qsa_prep --test-suite=host LABEL host)
+# Device tests for qsa_prep: Q/K/V accuracy, BFP8_b parity, poison preservation, trace replay, cache, validation.
+ttiom_add_test(NAME op_qsa_prep_device COMMAND test_ops_qsa_prep --test-suite=device LABEL device TIMEOUT 180)

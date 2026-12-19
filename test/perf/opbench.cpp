@@ -121,6 +121,7 @@
 #include "ttiom/ops/qsa_index_list.hpp"
 #include "ttiom/ops/qsa_index_prep.hpp"
 #include "ttiom/ops/qsa_out_gate.hpp"
+#include "ttiom/ops/qsa_prep.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 #include "ttiom/ops/untilize_row_scatter.hpp"
@@ -4693,6 +4694,74 @@ void add_qsa_out_gate(Table& t) {
     }
 }
 
+// ---- qsa_prep: fused QSA Q/K norm, partial RoPE & BFP8_b K/V row-patch (OP-QSA-PREP) --------------------------------
+
+void add_qsa_prep(Table& t) {
+    constexpr std::uint32_t S = 8192;
+
+    auto make_case = [](ttnn::MeshDevice& d, std::uint32_t m_live) {
+        const Tensor q = rnd(d, {1, 1, R, 4096}, DataType::FLOAT32);
+        const Tensor k = rnd(d, {1, 1, R, 512}, DataType::FLOAT32);
+        const Tensor v = rnd(d, {1, 1, R, 512}, DataType::BFLOAT16);
+        const Tensor q_norm = rnd(d, {1, 256}, DataType::BFLOAT16);
+        const Tensor k_norm = rnd(d, {1, 256}, DataType::BFLOAT16);
+        const Tensor cos_hi = zeros(d, {S, 64}, DataType::BFLOAT16, Layout::ROW_MAJOR);
+        const Tensor sin_hi = zeros(d, {S, 64}, DataType::BFLOAT16, Layout::ROW_MAJOR);
+        const Tensor cos_lo = zeros(d, {S, 64}, DataType::BFLOAT16, Layout::ROW_MAJOR);
+        const Tensor sin_lo = zeros(d, {S, 64}, DataType::BFLOAT16, Layout::ROW_MAJOR);
+        const Tensor q_out = zeros(d, {1, 16, R, 256}, DataType::FLOAT32, Layout::TILE);
+        const Tensor k_state = zeros(d, {1, 2, S, 256}, DataType::BFLOAT8_B, Layout::TILE);
+        const Tensor v_state = zeros(d, {1, 2, S, 256}, DataType::BFLOAT8_B, Layout::TILE);
+
+        std::vector<std::uint32_t> pos(R, 0U);
+        std::vector<std::uint32_t> kv_rows(std::size_t{2} * R, ttiom::ops::skip_row);
+        for (std::uint32_t r = 0; r < m_live; ++r) {
+            const std::uint32_t p = 4096U + r;
+            pos[r] = p;
+            kv_rows[r] = p;
+            kv_rows[R + r] = S + p;
+        }
+
+        auto u32_t = [&](std::vector<std::uint32_t> data, ttnn::Shape shape) {
+            return Tensor::from_vector(
+                std::move(data),
+                tt::tt_metal::TensorSpec(
+                    std::move(shape),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                &d);
+        };
+        const Tensor pos_t = u32_t(std::move(pos), ttnn::Shape({1, R}));
+        const Tensor kv_rows_t = u32_t(std::move(kv_rows), ttnn::Shape({2U * R}));
+        const Tensor live_rows_t = u32_t({m_live}, ttnn::Shape({1}));
+        const ttiom::ops::QsaPrepConfig cfg{};
+
+        return Case{.run = [=] {
+            ttiom::ops::qsa_prep(
+                q,
+                k,
+                v,
+                q_norm,
+                k_norm,
+                cos_hi,
+                sin_hi,
+                cos_lo,
+                sin_lo,
+                pos_t,
+                kv_rows_t,
+                q_out,
+                k_state,
+                v_state,
+                cfg,
+                live_rows_t);
+        }};
+    };
+
+    t.push_back({"qsa_prep/m1", 200, 0.0, [=](ttnn::MeshDevice& d) { return make_case(d, 1U); }});
+    t.push_back({"qsa_prep/m4", 200, 0.0, [=](ttnn::MeshDevice& d) { return make_case(d, 4U); }});
+    t.push_back({"qsa_prep/m32", 200, 0.0, [=](ttnn::MeshDevice& d) { return make_case(d, 32U); }});
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -4702,6 +4771,7 @@ Table benches() {
     add_head_topk(t);
     add_qsa_index_prep(t);
     add_qsa_out_gate(t);
+    add_qsa_prep(t);
     add_gr_down(t);
     add_gr_site_deferred(t);
     add_gr_up_mix(t);
