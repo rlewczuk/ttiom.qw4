@@ -468,3 +468,24 @@ ttiom_add_test(NAME op_head_topk_host COMMAND test_ops_head_topk --test-suite=ho
 # Device tests for head_topk: full [2048 x 248320] Exact parity vs ds::Linear + ttnn::argmax, planted edge cases,
 # bfp8_b/bfp4_b, BankLocalNMajor, zero-alloc, program count, and trace replay.
 ttiom_add_test(NAME dense_op_head_topk_device COMMAND test_ops_head_topk --test-suite=device LABEL device TIMEOUT 90)
+
+# qsa_index_prep (015-QW4-PERF/QSA/OP-QSA-INDEX-PREP): fused QSA indexer Q prep, raw-key ring, and predicated pooling.
+add_executable(test_ops_qsa_index_prep
+        test_qsa_index_prep.cpp
+)
+
+target_include_directories(test_ops_qsa_index_prep
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_qsa_index_prep
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_qsa_index_prep_host COMMAND test_ops_qsa_index_prep --test-suite=host LABEL host)
+# Device tests for qsa_index_prep across all 4 phases, Verify Windows, multi-session, trace replay, cache, validation.
+ttiom_add_test(NAME op_qsa_index_prep_device COMMAND test_ops_qsa_index_prep --test-suite=device LABEL device
+               TIMEOUT 180)

@@ -119,6 +119,7 @@
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
 #include "ttiom/ops/qsa_index_list.hpp"
+#include "ttiom/ops/qsa_index_prep.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 #include "ttiom/ops/untilize_row_scatter.hpp"
@@ -4470,6 +4471,102 @@ void add_head_topk(Table& t) {
                  }});
 }
 
+// ---- qsa_index_prep: fused QSA indexer Q prep, raw-key ring & predicated pooling (OP-QSA-INDEX-PREP) ----------------
+
+void add_qsa_index_prep(Table& t) {
+    constexpr std::uint32_t S = 8192;
+    constexpr std::uint32_t kTailRows = 4;
+    constexpr std::uint32_t kPooledRows = S / 4U + 32U;
+
+    auto make_case = [](ttnn::MeshDevice& d, std::uint32_t m_live, bool closing) {
+        const Tensor ix_qk = rnd(d, {1, 1, R, 640}, DataType::FLOAT32);
+        const Tensor ix_q_norm = rnd(d, {1, 512}, DataType::BFLOAT16);
+        const Tensor ix_k_norm = rnd(d, {1, 128}, DataType::BFLOAT16);
+        const Tensor cos_hi = zeros(d, {S, 64}, DataType::BFLOAT16, Layout::ROW_MAJOR);
+        const Tensor sin_hi = zeros(d, {S, 64}, DataType::BFLOAT16, Layout::ROW_MAJOR);
+        const Tensor cos_lo = zeros(d, {S, 64}, DataType::BFLOAT16, Layout::ROW_MAJOR);
+        const Tensor sin_lo = zeros(d, {S, 64}, DataType::BFLOAT16, Layout::ROW_MAJOR);
+        const Tensor ix_q16_out = zeros(d, {1, 4, R, 128}, DataType::BFLOAT16, Layout::TILE);
+        const Tensor tail_state = zeros(d, {1, 1, kTailRows, 128}, DataType::FLOAT32, Layout::ROW_MAJOR);
+        const Tensor pooled_state = zeros(d, {1, 1, kPooledRows, 128}, DataType::BFLOAT8_B, Layout::TILE);
+
+        std::vector<std::uint32_t> pos(R, 0U);
+        std::vector<std::uint32_t> pool_pos(R, 0U);
+        std::vector<std::uint32_t> pool_src(std::size_t{R} * 4U, ttiom::ops::skip_row);
+        std::vector<std::uint32_t> pooled_rows(R, ttiom::ops::skip_row);
+        std::vector<std::uint32_t> tail_rows(R, ttiom::ops::skip_row);
+
+        if (m_live == 1U && !closing) {
+            pos[0] = 4096U;
+            tail_rows[0] = 0U;
+        } else if (m_live == 1U && closing) {
+            pos[0] = 4099U;
+            pool_pos[0] = 4096U;
+            pool_src[0] = 32U;
+            pool_src[1] = 33U;
+            pool_src[2] = 34U;
+            pool_src[3] = 0U;
+            pooled_rows[0] = 1024U;
+            tail_rows[0] = 3U;
+        } else {
+            // m_live == 4, closing block 1024 on row 1 with T = 4 wraparound.
+            for (std::uint32_t r = 0; r < 4U; ++r) {
+                pos[r] = 4098U + r;
+                tail_rows[r] = (4098U + r) % 4U;
+            }
+            pool_pos[1] = 4096U;
+            pool_src[4 + 0] = 32U;
+            pool_src[4 + 1] = 33U;
+            pool_src[4 + 2] = 0U;
+            pool_src[4 + 3] = 1U;
+            pooled_rows[1] = 1024U;
+        }
+
+        auto u32_t = [&](std::vector<std::uint32_t> v, ttnn::Shape shape) {
+            return Tensor::from_vector(
+                std::move(v),
+                tt::tt_metal::TensorSpec(
+                    std::move(shape),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                &d);
+        };
+        const Tensor pos_t = u32_t(std::move(pos), ttnn::Shape({1, R}));
+        const Tensor pool_pos_t = u32_t(std::move(pool_pos), ttnn::Shape({1, R}));
+        const Tensor pool_src_t = u32_t(std::move(pool_src), ttnn::Shape({R, 4}));
+        const Tensor pooled_rows_t = u32_t(std::move(pooled_rows), ttnn::Shape({R}));
+        const Tensor tail_rows_t = u32_t(std::move(tail_rows), ttnn::Shape({R}));
+        const Tensor live_rows_t = u32_t({m_live}, ttnn::Shape({1}));
+        const ttiom::ops::QsaIndexPrepConfig cfg{};
+
+        return Case{.run = [=] {
+            ttiom::ops::qsa_index_prep(
+                ix_qk,
+                ix_q_norm,
+                ix_k_norm,
+                cos_hi,
+                sin_hi,
+                cos_lo,
+                sin_lo,
+                pos_t,
+                pool_pos_t,
+                pool_src_t,
+                pooled_rows_t,
+                tail_rows_t,
+                ix_q16_out,
+                tail_state,
+                pooled_state,
+                cfg,
+                live_rows_t);
+        }};
+    };
+
+    t.push_back(
+        {"qsa_index_prep/m1-nonclosing", 200, 0.0, [=](ttnn::MeshDevice& d) { return make_case(d, 1U, false); }});
+    t.push_back({"qsa_index_prep/m1-closing", 200, 0.0, [=](ttnn::MeshDevice& d) { return make_case(d, 1U, true); }});
+    t.push_back({"qsa_index_prep/m4-closing", 200, 0.0, [=](ttnn::MeshDevice& d) { return make_case(d, 4U, true); }});
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -4477,6 +4574,7 @@ Table benches() {
     add_dense_stream(t);
     add_gdn_proj(t);
     add_head_topk(t);
+    add_qsa_index_prep(t);
     add_gr_down(t);
     add_gr_site_deferred(t);
     add_gr_up_mix(t);

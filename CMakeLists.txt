@@ -149,6 +149,7 @@ add_subdirectory(src/ops/gdn_proj)
 add_subdirectory(src/ops/gdn_step)
 add_subdirectory(src/ops/head_topk)
 add_subdirectory(src/ops/qsa_attention)
+add_subdirectory(src/ops/qsa_index_prep)
 
 add_executable(ttiom
         app/main.cpp
