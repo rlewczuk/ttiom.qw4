@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,13 @@
 
 #include "dense/sampling.hpp"
 
+using ttiom::dense::BoundedSampleResult;
+using ttiom::dense::decode_head_record;
+using ttiom::dense::HeadCandidate;
+using ttiom::dense::HeadRecord;
+using ttiom::dense::kHeadRecordBytes;
+using ttiom::dense::kHeadRecordWords;
+using ttiom::dense::kHeadTopk;
 using ttiom::dense::Penalties;
 using ttiom::dense::plan_sample_reads;
 using ttiom::dense::RowSample;
@@ -34,6 +42,8 @@ using ttiom::dense::sample_rows;
 using ttiom::dense::SampleReads;
 using ttiom::dense::Sampling;
 using ttiom::dense::TokenCount;
+using ttiom::dense::try_sample_record;
+using ttiom::perf::HeadFallback;
 
 namespace {
 
@@ -305,16 +315,14 @@ Sampling cycle_settings(int row) {
 // The head's host part on `logits` (32 rows at R = 32, H row 31): plan the reads, take the read spans from `logits`
 // (the id span as the device argmax would give it: the lowest id among a row's maxima), sample.
 std::vector<std::int32_t> sample_list(std::span<const float> logits, std::span<const RowSample> list) {
-    const SampleReads r = plan_sample_reads(list, 32, 31, false);
-    std::vector<std::uint32_t> ids;
-    for (int row = r.id_first; row < r.id_first + r.id_count; ++row) {
-        ids.push_back(
-            static_cast<std::uint32_t>(argmax(logits.subspan(static_cast<std::size_t>(row) * kVocab, kVocab))));
+    (void)plan_sample_reads(list, 32, 31, false);
+    std::vector<std::uint32_t> ids(32);
+    for (int row = 0; row < 32; ++row) {
+        ids[static_cast<std::size_t>(row)] =
+            static_cast<std::uint32_t>(argmax(logits.subspan(static_cast<std::size_t>(row) * kVocab, kVocab)));
     }
-    const auto read = logits.subspan(
-        static_cast<std::size_t>(r.logit_first) * kVocab, static_cast<std::size_t>(r.logit_count) * kVocab);
     std::vector<std::int32_t> out(list.size());
-    sample_rows(list, ids, r.id_first, read, r.logit_first, out, kVocab);
+    sample_rows(list, ids, 0, logits, 0, out, kVocab);
     return out;
 }
 
@@ -667,127 +675,128 @@ TEST_SUITE("head sampling") {
 
     TEST_CASE("plan_sample_reads: rows and bytes") {
         const Sampling greedy{.temperature = 0.0f};
-        const Sampling drawn{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1};
+        const Sampling bounded{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1};
+        const Sampling unbounded{.temperature = 0.7f, .top_p = 0.9f, .top_k = 0, .seed = 1};
+        const Sampling wide_k{.temperature = 0.7f, .top_p = 0.9f, .top_k = 65, .seed = 1};
         const auto one = [](int row, Sampling s) { return std::vector<RowSample>{{row, s, 7}}; };
 
-        SampleReads r = plan_sample_reads(one(31, greedy), 32, 31, false);  // greedy on the H row: v1's T
-        CHECK_FALSE(r.rows_argmax);
-        CHECK(r.ids_from == SampleReads::From::argmax_out);
+        // Single unconstrained greedy row (any row at R 32): word 0 of its record (4 B).
+        SampleReads r = plan_sample_reads(one(31, greedy), 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::record_word0);
         CHECK(r.id_first == 31);
         CHECK(r.id_bytes() == 4);
+        CHECK(r.record_count == 0);
         CHECK(r.logit_count == 0);
 
-        r = plan_sample_reads(one(31, drawn), 32, 31, false);  // non-greedy alone: one logits row
-        CHECK_FALSE(r.rows_argmax);
+        r = plan_sample_reads(one(3, greedy), 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::record_word0);
+        CHECK(r.id_first == 3);
+        CHECK(r.id_bytes() == 4);
+        CHECK(r.record_count == 0);
+        CHECK(r.logit_count == 0);
+
+        // Bounded sampled (1 <= top_k <= 64): reads its 520 B record, no logits.
+        r = plan_sample_reads(one(31, bounded), 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::records);
+        CHECK(r.record_first == 31);
+        CHECK(r.record_count == 1);
+        CHECK(r.record_bytes() == kHeadRecordBytes);
+        CHECK(r.logit_count == 0);
+
+        // Unbounded sampled (top_k == 0 or > 64): reads its logits row directly.
+        r = plan_sample_reads(one(31, unbounded), 32, 31, false);
         CHECK(r.ids_from == SampleReads::From::none);
-        CHECK(r.id_bytes() == 0);
+        CHECK(r.record_count == 0);
         CHECK(r.logit_first == 31);
         CHECK(r.logit_bytes(kVocab) == 517'120);
 
-        r = plan_sample_reads(one(3, greedy), 32, 31, false);  // greedy elsewhere: the rows argmax
-        CHECK(r.rows_argmax);
-        CHECK(r.ids_from == SampleReads::From::argmax_rows);
-        CHECK(r.id_first == 3);
-        CHECK(r.id_bytes() == 4);
+        r = plan_sample_reads(one(12, wide_k), 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::none);
+        CHECK(r.logit_first == 12);
+        CHECK(r.logit_count == 1);
 
+        // All 32 unconstrained greedy rows: coalesced record read.
         std::vector<RowSample> all;
         for (int row = 31; row >= 0; --row) {
             all.push_back({row, greedy, row});
         }
         r = plan_sample_reads(all, 32, 31, false);
-        CHECK(r.rows_argmax);
-        CHECK(r.ids_from == SampleReads::From::argmax_rows);
-        CHECK(r.id_first == 0);
-        CHECK(r.id_count == 32);
-        CHECK(r.id_bytes() == 128);
+        CHECK(r.ids_from == SampleReads::From::records);
+        CHECK(r.record_first == 0);
+        CHECK(r.record_count == 32);
+        CHECK(r.record_bytes() == 32 * kHeadRecordBytes);
         CHECK(r.logit_count == 0);
 
-        // Mixed: greedy on 2, 9 and the H row; drawn on 5, 20, 12 (and 20 again).
+        // Mixed: greedy on 2, 9, 31; bounded on 5; unbounded on 20, 12.
         const std::vector<RowSample> mixed{
             {9, greedy, 0},
-            {5, drawn, 0},
+            {5, bounded, 0},
             {31, greedy, 0},
-            {20, drawn, 0},
+            {20, unbounded, 0},
             {2, greedy, 0},
-            {12, drawn, 0},
-            {20, drawn, 1}};
+            {12, unbounded, 0},
+            {20, unbounded, 1}};
         r = plan_sample_reads(mixed, 32, 31, false);
-        CHECK(r.rows_argmax);
-        CHECK(r.ids_from == SampleReads::From::argmax_rows);
-        CHECK(r.id_first == 2);
-        CHECK(r.id_count == 30);
-        CHECK(r.logit_first == 5);
-        CHECK(r.logit_count == 16);
+        CHECK(r.ids_from == SampleReads::From::records);
+        CHECK(r.record_first == 2);
+        CHECK(r.record_count == 30);
+        CHECK(r.logit_first == 12);
+        CHECK(r.logit_count == 9);
         CHECK(r.device_offset == 0);
 
         r = plan_sample_reads({}, 32, 31, false);
-        CHECK_FALSE(r.rows_argmax);
         CHECK(r.ids_from == SampleReads::From::none);
         CHECK(r.id_bytes() == 0);
+        CHECK(r.record_bytes() == 0);
         CHECK(r.logit_bytes(kVocab) == 0);
 
-        // After a 200-row chunk, row 199 is the H row (device row 0 of the head's path).
+        // After a 200-row chunk, row 199 is the H row (device row 0 of the head's path): unchanged.
         r = plan_sample_reads(one(199, greedy), 200, 199, true);
-        CHECK_FALSE(r.rows_argmax);
         CHECK(r.ids_from == SampleReads::From::argmax_out);
         CHECK(r.id_first == 199);
         CHECK(r.id_bytes() == 4);
-        r = plan_sample_reads(one(199, drawn), 200, 199, true);
+        r = plan_sample_reads(one(199, bounded), 200, 199, true);
         CHECK(r.logit_first == 199);
         CHECK(r.logit_bytes(kVocab) == 517'120);
         CHECK(r.logit_first - r.device_offset == 0);
     }
 
-    TEST_CASE("plan_sample_reads: masked entries read logits") {
+    TEST_CASE("plan_sample_reads: masked entries use bounded records at R 32 and logits after a chunk") {
         const Sampling greedy{.temperature = 0.0f};
-        const Sampling drawn{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1};
+        const Sampling bounded{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1};
+        const Sampling unbounded{.temperature = 0.7f, .top_p = 0.9f, .top_k = 0, .seed = 1};
         const std::vector<std::uint64_t> all((kVocab + 63) / 64, ~std::uint64_t{0});
         const std::span<const std::uint64_t> m = all;
 
-        // Constrained greedy on the H row: its logits row, no ids.
+        // Constrained greedy at R 32: reads its 520 B record, no logits.
         SampleReads r = plan_sample_reads(std::vector<RowSample>{{31, greedy, 7, m}}, 32, 31, false);
-        CHECK(r.ids_from == SampleReads::From::none);
-        CHECK_FALSE(r.rows_argmax);
-        CHECK(r.id_bytes() == 0);
-        CHECK(r.logit_first == 31);
-        CHECK(r.logit_count == 1);
-        CHECK(r.logit_bytes(kVocab) == 517'120);
+        CHECK(r.ids_from == SampleReads::From::records);
+        CHECK(r.record_first == 31);
+        CHECK(r.record_count == 1);
+        CHECK(r.logit_count == 0);
 
-        // Constrained greedy on 5 beside unconstrained greedy on the H row: argmax_out for 31 only.
+        // Constrained greedy on 5 beside unconstrained greedy on 31: coalesced record read [5, 31].
         r = plan_sample_reads(std::vector<RowSample>{{5, greedy, 7, m}, {31, greedy, 7}}, 32, 31, false);
-        CHECK(r.ids_from == SampleReads::From::argmax_out);
-        CHECK_FALSE(r.rows_argmax);
-        CHECK(r.id_first == 31);
-        CHECK(r.id_count == 1);
-        CHECK(r.logit_first == 5);
-        CHECK(r.logit_count == 1);
+        CHECK(r.ids_from == SampleReads::From::records);
+        CHECK(r.record_first == 5);
+        CHECK(r.record_count == 27);
+        CHECK(r.logit_count == 0);
 
-        // Unconstrained greedy on 5 beside constrained greedy on the H row: the rows argmax for 5 only.
-        r = plan_sample_reads(std::vector<RowSample>{{5, greedy, 7}, {31, greedy, 7, m}}, 32, 31, false);
-        CHECK(r.rows_argmax);
-        CHECK(r.ids_from == SampleReads::From::argmax_rows);
-        CHECK(r.id_first == 5);
-        CHECK(r.id_count == 1);
-        CHECK(r.logit_first == 31);
-        CHECK(r.logit_count == 1);
-
-        // Rows 2, 9, 20, 30: unconstrained greedy, constrained greedy, drawn, constrained drawn.
+        // Rows 2, 9, 20, 30: greedy, masked greedy, bounded drawn, unbounded masked drawn.
         r = plan_sample_reads(
-            std::vector<RowSample>{{2, greedy, 0}, {9, greedy, 0, m}, {20, drawn, 0}, {30, drawn, 0, m}},
+            std::vector<RowSample>{{2, greedy, 0}, {9, greedy, 0, m}, {20, bounded, 0}, {30, unbounded, 0, m}},
             32,
             31,
             false);
-        CHECK(r.rows_argmax);
-        CHECK(r.ids_from == SampleReads::From::argmax_rows);
-        CHECK(r.id_first == 2);
-        CHECK(r.id_count == 1);
-        CHECK(r.logit_first == 9);
-        CHECK(r.logit_count == 22);
+        CHECK(r.ids_from == SampleReads::From::records);
+        CHECK(r.record_first == 2);
+        CHECK(r.record_count == 19);
+        CHECK(r.logit_first == 30);
+        CHECK(r.logit_count == 1);
 
-        // After a 100-row chunk: constrained greedy on its last row reads that row's logits.
+        // After a 100-row chunk: constrained greedy on its last row still reads logits.
         r = plan_sample_reads(std::vector<RowSample>{{99, greedy, 0, m}}, 100, 99, true);
         CHECK(r.ids_from == SampleReads::From::none);
-        CHECK_FALSE(r.rows_argmax);
         CHECK(r.logit_first == 99);
         CHECK(r.logit_count == 1);
         CHECK(r.device_offset == 99);
@@ -967,28 +976,28 @@ TEST_SUITE("head sampling") {
         CHECK_NOTHROW(run({{0, 1}, {99, 7}}, -2.0f, 2.0f));
     }
 
-    TEST_CASE("plan_sample_reads penalties: a penalized greedy row reads its logits; unpenalized plans are unchanged") {
+    TEST_CASE("plan_sample_reads penalties: penalized greedy uses bounded records at R 32") {
         const Sampling greedy{.temperature = 0.0f};
         const std::vector<TokenCount> counts{{3, 1}};
         const Penalties p{.frequency = 1.0f, .counts = counts};
-        // Unmasked greedy on the H row with a penalty: its logits row, no ids.
+        // Unmasked greedy with a penalty at R 32: reads its record.
         SampleReads r = plan_sample_reads(std::vector<RowSample>{{31, greedy, 7, {}, p}}, 32, 31, false);
-        CHECK(r.ids_from == SampleReads::From::none);
-        CHECK_FALSE(r.rows_argmax);
-        CHECK(r.id_bytes() == 0);
-        CHECK(r.logit_first == 31);
-        CHECK(r.logit_count == 1);
-        // Beside unpenalized greedy rows on 5 and 31: the rows argmax for 5 and 31, logits for 20.
+        CHECK(r.ids_from == SampleReads::From::records);
+        CHECK(r.record_first == 31);
+        CHECK(r.record_count == 1);
+        CHECK(r.logit_count == 0);
+        // Beside unpenalized greedy rows on 5 and 31: coalesced record read [5, 31].
         r = plan_sample_reads(
             std::vector<RowSample>{{5, greedy, 0}, {20, greedy, 0, {}, p}, {31, greedy, 0}}, 32, 31, false);
-        CHECK(r.ids_from == SampleReads::From::argmax_rows);
-        CHECK(r.id_first == 5);
-        CHECK(r.id_count == 27);
-        CHECK(r.logit_first == 20);
-        CHECK(r.logit_count == 1);
-        // Both penalties 0 with counts: planned as unpenalized.
+        CHECK(r.ids_from == SampleReads::From::records);
+        CHECK(r.record_first == 5);
+        CHECK(r.record_count == 27);
+        CHECK(r.logit_count == 0);
+        // Both penalties 0 with counts: planned as unconstrained greedy (word 0 only).
         r = plan_sample_reads(std::vector<RowSample>{{31, greedy, 7, {}, Penalties{.counts = counts}}}, 32, 31, false);
-        CHECK(r.ids_from == SampleReads::From::argmax_out);
+        CHECK(r.ids_from == SampleReads::From::record_word0);
+        CHECK(r.id_first == 31);
+        CHECK(r.id_count == 1);
         CHECK(r.logit_count == 0);
     }
 
@@ -1020,5 +1029,426 @@ TEST_SUITE("head sampling") {
             CHECK(want[static_cast<std::size_t>(row)] != argmax(row_of(row)));
         }
         CHECK(sample_list(logits, list) == want);
+    }
+
+    TEST_CASE("try_sample_record: planted rejection cases and decode_head_record") {
+        constexpr std::size_t kV = 200;
+        const auto build_record = [](std::span<const float> row) {
+            std::vector<std::uint32_t> words(kHeadRecordWords, 0);
+            std::uint32_t nf = 0;
+            std::vector<std::pair<float, std::int32_t>> items;
+            items.reserve(row.size());
+            for (std::size_t i = 0; i < row.size(); ++i) {
+                if (!std::isfinite(row[i])) {
+                    ++nf;
+                } else {
+                    items.emplace_back(row[i], static_cast<std::int32_t>(i));
+                }
+            }
+            const auto cmp = [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            };
+            std::sort(items.begin(), items.end(), cmp);
+            const std::size_t k = std::min(kHeadTopk, items.size());
+            words[0] = k > 0 ? static_cast<std::uint32_t>(items[0].second) : 0;
+            words[1] = nf;
+            for (std::size_t i = 0; i < k; ++i) {
+                words[2 + (2 * i)] = std::bit_cast<std::uint32_t>(items[i].first);
+                words[2 + (2 * i) + 1] = static_cast<std::uint32_t>(items[i].second);
+            }
+            return decode_head_record(words, row.size());
+        };
+
+        // 1. Mask with no allowed candidate in C (while an outside id is allowed): must reject with mask.
+        {
+            std::vector<float> row(kV, 0.0f);
+            for (std::size_t i = 0; i < kHeadTopk; ++i) {
+                row[i] = 10.0f - static_cast<float>(i) * 0.05f;
+            }
+            row[150] = -1.0f;  // outside C
+            std::vector<std::uint64_t> mask((kV + 63) / 64, 0);
+            mask[150 / 64] |= std::uint64_t{1} << (150 % 64);
+            const HeadRecord rec = build_record(row);
+            const BoundedSampleResult r = try_sample_record(rec, kV, {.temperature = 0.0f}, 0, mask);
+            CHECK_FALSE(r.id.has_value());
+            CHECK(r.fallback == HeadFallback::mask);
+            CHECK(sample_logits(row, {.temperature = 0.0f}, 0, mask) == 150);
+        }
+
+        // 2. Mask allowing only 1 id, which IS inside C: must accept (every allowed id of vocab is a candidate).
+        {
+            std::vector<float> row(kV, 0.0f);
+            for (std::size_t i = 0; i < kHeadTopk; ++i) {
+                row[i] = 10.0f - static_cast<float>(i) * 0.05f;
+            }
+            std::vector<std::uint64_t> mask((kV + 63) / 64, 0);
+            mask[63 / 64] |= std::uint64_t{1} << (63 % 64);
+            const HeadRecord rec = build_record(row);
+            const BoundedSampleResult r = try_sample_record(rec, kV, {.temperature = 0.7f, .top_k = 20}, 3, mask);
+            REQUIRE(r.id.has_value());
+            CHECK(*r.id == 63);
+            CHECK(*r.id == sample_logits(row, {.temperature = 0.7f, .top_k = 20}, 3, mask));
+        }
+
+        // 3. Negative penalty lifting an outside id above top-1: must reject with penalty.
+        {
+            std::vector<float> row(kV, 5.0f);
+            for (std::size_t i = 0; i < kHeadTopk; ++i) {
+                row[i] = 6.0f - static_cast<float>(i) * 0.01f;  // b = (5.37, 63)
+            }
+            row[180] = 5.36f;  // outside C, boosted by -(-2.0) = +2.0 -> 7.36 > 6.0!
+            const std::vector<TokenCount> counts{{180, 1}};
+            const Penalties p{.presence = -2.0f, .counts = counts};
+            const HeadRecord rec = build_record(row);
+            const BoundedSampleResult r = try_sample_record(rec, kV, {.temperature = 0.0f}, 0, {}, p);
+            CHECK_FALSE(r.id.has_value());
+            CHECK(r.fallback == HeadFallback::penalty);
+            CHECK(sample_logits(row, {.temperature = 0.0f}, 0, {}, p) == 180);
+        }
+
+        // 4. Tie at b: candidate with id > b.id penalized down to b.value while outside id in (b.id, id) has raw ==
+        // b.value -> must reject.
+        {
+            std::vector<float> row(kV, 1.0f);
+            // Put b at id 10 with value 5.0, outside id 20 with value 5.0, and top-63 at ids 100..162 with value 6.0.
+            row[10] = 5.0f;
+            row[20] = 5.0f;
+            std::vector<TokenCount> counts;
+            for (std::size_t i = 100; i < 163; ++i) {
+                row[i] = 6.0f;
+                counts.push_back({static_cast<std::int32_t>(i), 1});
+            }
+            // Also mask out id 10 so only ids 100..162 (penalized from 6.0 -> 5.0) are allowed in C; outside id 20 is
+            // allowed and has (5.0, 20) which beats (5.0, 100)!
+            std::vector<std::uint64_t> mask((kV + 63) / 64, ~std::uint64_t{0});
+            mask[10 / 64] &= ~(std::uint64_t{1} << (10 % 64));
+            const Penalties p{.presence = 1.0f, .counts = counts};
+            const HeadRecord rec = build_record(row);
+            CHECK(rec.candidates[kHeadTopk - 1].value == 5.0f);
+            CHECK(rec.candidates[kHeadTopk - 1].id == 10);
+            const BoundedSampleResult r = try_sample_record(rec, kV, {.temperature = 0.0f}, 0, mask, p);
+            CHECK_FALSE(r.id.has_value());
+            CHECK(r.fallback == HeadFallback::penalty);
+            CHECK(sample_logits(row, {.temperature = 0.0f}, 0, mask, p) == 20);
+        }
+
+        // 5. Non-finite count > 0: must reject with non_finite.
+        {
+            std::vector<float> row(kV, 1.0f);
+            row[199] = std::numeric_limits<float>::quiet_NaN();
+            const HeadRecord rec = build_record(row);
+            CHECK(rec.non_finite == 1);
+            const BoundedSampleResult r = try_sample_record(rec, kV, {.temperature = 0.0f}, 0);
+            CHECK_FALSE(r.id.has_value());
+            CHECK(r.fallback == HeadFallback::non_finite);
+            CHECK_THROWS_AS(sample_logits(row, {.temperature = 0.0f}, 0), std::runtime_error);
+        }
+    }
+
+    TEST_CASE("try_sample_record: 10,000 random 248,320-logit rows with ties/near-ties match sample_logits") {
+        constexpr std::size_t kFullVocab = 248'320;
+        constexpr std::size_t kMaskWords = (kFullVocab + 63) / 64;
+        constexpr int kNumRows = 10'000;
+
+        // Fast deterministic PRNG (splitmix64).
+        std::uint64_t state = 0x123456789ABCDEF0ULL;
+        const auto next_u64 = [&]() {
+            std::uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            return z ^ (z >> 31);
+        };
+
+        // Precompute a small pool of base logit rows (realistic peaked + noisy background) and mutate each of the
+        // 10,000 rows with freshly planted top peaks, exact ties, and 1-ULP near-ties.
+        std::vector<float> base(kFullVocab);
+        for (std::size_t i = 0; i < kFullVocab; ++i) {
+            const float u = static_cast<float>(next_u64() & 0xFFFFFFULL) * (1.0f / 16777216.0f);
+            base[i] = -6.0f + 10.0f * u;  // [-6, +4)
+        }
+        std::vector<float> row(kFullVocab);
+
+        // Precompute masks: none, 1 id, 50 ids, 90% of ids.
+        std::vector<std::uint64_t> mask_90(kMaskWords, 0);
+        for (std::size_t i = 0; i < kFullVocab; ++i) {
+            if ((next_u64() % 10) != 0) {
+                mask_90[i / 64] |= std::uint64_t{1} << (i % 64);
+            }
+        }
+        std::vector<std::uint64_t> mask_1(kMaskWords, 0);
+        std::vector<std::uint64_t> mask_50(kMaskWords, 0);
+
+        constexpr std::array<float, 2> kTemps{0.0f, 0.7f};
+        constexpr std::array<std::int32_t, 3> kTopKs{1, 20, 64};
+        constexpr std::array<float, 3> kTopPs{1.0f, 0.95f, 0.8f};
+        constexpr std::array<float, 6> kPenVals{0.0f, -2.0f, -0.5f, 0.5f, 1.5f, 2.0f};
+
+        // Single-pass top-64 extractor matching head_topk's (val desc, id asc) order.
+        const auto extract_record = [&](std::span<const float> logits) {
+            std::array<HeadCandidate, kHeadTopk> top{};
+            const auto better = [](const HeadCandidate& a, const HeadCandidate& b) {
+                return a.value > b.value || (a.value == b.value && a.id < b.id);
+            };
+            for (std::size_t i = 0; i < kHeadTopk; ++i) {
+                top[i] = {logits[i], static_cast<std::int32_t>(i)};
+            }
+            std::sort(top.begin(), top.end(), better);
+            for (std::size_t i = kHeadTopk; i < logits.size(); ++i) {
+                const float v = logits[i];
+                const HeadCandidate& worst = top[kHeadTopk - 1];
+                if (v > worst.value) {  // i > worst.id always since we scan ascending
+                    std::size_t pos = kHeadTopk - 1;
+                    while (pos > 0 && v > top[pos - 1].value) {
+                        top[pos] = top[pos - 1];
+                        --pos;
+                    }
+                    top[pos] = {v, static_cast<std::int32_t>(i)};
+                }
+            }
+            HeadRecord rec;
+            rec.top1_id = static_cast<std::uint32_t>(top[0].id);
+            rec.non_finite = 0;
+            rec.k = kHeadTopk;
+            rec.candidates = top;
+            return rec;
+        };
+
+        std::size_t accepted_count = 0;
+        std::size_t rejected_count = 0;
+        std::vector<TokenCount> counts;
+        counts.reserve(16);
+
+        for (int r = 0; r < kNumRows; ++r) {
+            row.assign(base.begin(), base.end());
+            // Plant 80 high values with exact ties and 1-ULP near-ties.
+            std::array<std::int32_t, 80> planted{};
+            const float peak = 8.0f + static_cast<float>(r % 7);
+            for (int j = 0; j < 80; ++j) {
+                const auto id = static_cast<std::int32_t>(next_u64() % kFullVocab);
+                planted[static_cast<std::size_t>(j)] = id;
+                float val = peak - static_cast<float>(j / 3) * 0.125f;
+                if (j % 3 == 1) {
+                    val = std::nextafter(val, -std::numeric_limits<float>::infinity());  // near-tie
+                }
+                // j % 3 == 2 keeps exact tie with j - 2!
+                row[static_cast<std::size_t>(id)] = val;
+            }
+
+            const HeadRecord rec = extract_record(row);
+
+            const float temp = kTemps[static_cast<std::size_t>(r) % kTemps.size()];
+            const std::int32_t top_k = kTopKs[(static_cast<std::size_t>(r) / 2) % kTopKs.size()];
+            const float top_p = kTopPs[(static_cast<std::size_t>(r) / 6) % kTopPs.size()];
+            const Sampling samp{
+                .temperature = temp,
+                .top_p = top_p,
+                .top_k = temp == 0.0f ? 0 : top_k,
+                .seed = static_cast<std::uint64_t>(r + 1)};
+
+            const int mask_kind = (r / 18) % 4;  // 0: none, 1: 1 id, 2: 50 ids, 3: 90%
+            std::span<const std::uint64_t> mask{};
+            if (mask_kind == 1) {
+                std::fill(mask_1.begin(), mask_1.end(), 0);
+                const std::int32_t pick = (r % 2 == 0) ? rec.candidates[static_cast<std::size_t>(r) % kHeadTopk].id
+                                                       : static_cast<std::int32_t>(next_u64() % kFullVocab);
+                mask_1[static_cast<std::size_t>(pick) / 64] |= std::uint64_t{1}
+                                                               << (static_cast<std::size_t>(pick) % 64);
+                mask = mask_1;
+            } else if (mask_kind == 2) {
+                std::fill(mask_50.begin(), mask_50.end(), 0);
+                for (int j = 0; j < 50; ++j) {
+                    const std::int32_t pick = (j < 35) ? rec.candidates[static_cast<std::size_t>(j)].id
+                                                       : static_cast<std::int32_t>(next_u64() % kFullVocab);
+                    mask_50[static_cast<std::size_t>(pick) / 64] |= std::uint64_t{1}
+                                                                    << (static_cast<std::size_t>(pick) % 64);
+                }
+                mask = mask_50;
+            } else if (mask_kind == 3) {
+                mask = mask_90;
+            }
+
+            const float pres = kPenVals[(static_cast<std::size_t>(r) / 72) % kPenVals.size()];
+            const float freq = kPenVals[(static_cast<std::size_t>(r) / 432) % kPenVals.size()];
+            counts.clear();
+            if (pres != 0.0f || freq != 0.0f) {
+                for (int j = 0; j < 8; ++j) {
+                    const std::int32_t id = (j < 4) ? rec.candidates[static_cast<std::size_t>(j * 5)].id
+                                                    : static_cast<std::int32_t>(next_u64() % kFullVocab);
+                    counts.push_back({id, 1 + (j % 3)});
+                }
+                std::sort(
+                    counts.begin(), counts.end(), [](const TokenCount& a, const TokenCount& b) { return a.id < b.id; });
+                counts.erase(
+                    std::unique(
+                        counts.begin(),
+                        counts.end(),
+                        [](const TokenCount& a, const TokenCount& b) { return a.id == b.id; }),
+                    counts.end());
+            }
+            const Penalties pen{.presence = pres, .frequency = freq, .counts = counts};
+
+            const BoundedSampleResult res = try_sample_record(rec, kFullVocab, samp, r, mask, pen);
+            if (res.id.has_value()) {
+                ++accepted_count;
+                const std::int32_t exact = sample_logits(row, samp, r, mask, pen);
+                if (*res.id != exact) {
+                    CAPTURE(r);
+                    CAPTURE(temp);
+                    CAPTURE(top_k);
+                    CAPTURE(top_p);
+                    CAPTURE(mask_kind);
+                    CAPTURE(pres);
+                    CAPTURE(freq);
+                    REQUIRE(*res.id == exact);
+                }
+            } else {
+                ++rejected_count;
+                REQUIRE(res.fallback.has_value());
+            }
+        }
+        CHECK(accepted_count > 0);
+        CHECK(rejected_count > 0);
+    }
+
+    TEST_CASE("PERF 6C: unpack_bf16_tile_row and rescore_head_record_fp32 match exact FP32 dot products") {
+        constexpr std::size_t kHidden = 64;  // 2 tiles wide
+        constexpr std::size_t kV = 128;
+        const auto f32_to_bf16 = [](float v) -> std::uint16_t {
+            return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16);
+        };
+        const auto bf16_to_f32 = [](std::uint16_t u) -> float { return std::bit_cast<float>(std::uint32_t{u} << 16); };
+
+        // Build row-major [32, 64] bf16 and pack into TILED_NFACES [2 tiles * 1024].
+        std::vector<std::uint16_t> rm(32 * kHidden, 0);
+        std::vector<std::uint16_t> tiled(2 * 1024, 0);
+        for (std::size_t r = 0; r < 32; ++r) {
+            for (std::size_t c = 0; c < kHidden; ++c) {
+                const std::uint16_t b = f32_to_bf16(0.25f * static_cast<float>(r + 1) - 0.03f * static_cast<float>(c));
+                rm[(r * kHidden) + c] = b;
+                const std::size_t t = c / 32;
+                const std::size_t tc = c % 32;
+                const std::size_t face = ((r / 16) * 2) + (tc / 16);
+                tiled[(t * 1024) + (face * 256) + ((r % 16) * 16) + (tc % 16)] = b;
+            }
+        }
+        std::vector<float> unpacked(kHidden, 0.0f);
+        for (int r : {0, 15, 16, 31}) {
+            ttiom::dense::unpack_bf16_tile_row(tiled, r, kHidden, unpacked);
+            for (std::size_t c = 0; c < kHidden; ++c) {
+                CHECK(unpacked[c] == bf16_to_f32(rm[(static_cast<std::size_t>(r) * kHidden) + c]));
+            }
+        }
+
+        // Build host BF16 weights [kV, kHidden] and verify rescore re-ranks scrambled candidates accurately.
+        std::vector<std::uint16_t> w(kV * kHidden, 0);
+        for (std::size_t v = 0; v < kV; ++v) {
+            for (std::size_t c = 0; c < kHidden; ++c) {
+                w[(v * kHidden) + c] =
+                    f32_to_bf16(static_cast<float>((v % 11) - 5) * 0.1f + 0.01f * static_cast<float>(c));
+            }
+        }
+        ttiom::dense::unpack_bf16_tile_row(tiled, 7, kHidden, unpacked);
+        HeadRecord rec;
+        rec.k = 8;
+        rec.non_finite = 0;
+        for (std::size_t i = 0; i < rec.k; ++i) {
+            rec.candidates[i] = {.value = 0.0f, .id = static_cast<std::int32_t>(i * 13)};
+        }
+        ttiom::dense::rescore_head_record_fp32(rec, unpacked, w, kHidden);
+
+        std::vector<std::pair<float, std::int32_t>> expected;
+        for (std::size_t i = 0; i < rec.k; ++i) {
+            const auto id = static_cast<std::size_t>(i * 13);
+            float dot = 0.0f;
+            for (std::size_t c = 0; c < kHidden; ++c) {
+                dot += unpacked[c] * bf16_to_f32(w[(id * kHidden) + c]);
+            }
+            expected.emplace_back(dot, static_cast<std::int32_t>(id));
+        }
+        std::sort(expected.begin(), expected.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        CHECK(rec.top1_id == static_cast<std::uint32_t>(expected[0].second));
+        for (std::size_t i = 0; i < rec.k; ++i) {
+            CHECK(rec.candidates[i].id == expected[i].second);
+            CHECK(rec.candidates[i].value == doctest::Approx(expected[i].first).epsilon(1e-5));
+        }
+    }
+
+    TEST_CASE("PERF 6C: rescore_head_record_fp32 and try_sample_record reject NaN and out-of-range candidate ids") {
+        constexpr std::size_t kHidden = 64;
+        constexpr std::size_t kV = 128;
+        const auto f32_to_bf16 = [](float v) -> std::uint16_t {
+            return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16);
+        };
+        std::vector<float> x(kHidden, 1.0f);
+        std::vector<std::uint16_t> w(kV * kHidden, f32_to_bf16(0.5f));
+
+        // NaN in x_row: must mark non_finite and return before sorting (no UB in std::sort).
+        {
+            std::vector<float> x_nan = x;
+            x_nan[3] = std::numeric_limits<float>::quiet_NaN();
+            HeadRecord rec;
+            rec.k = kHeadTopk;
+            rec.non_finite = 0;
+            rec.top1_id = 7;
+            for (std::size_t i = 0; i < kHeadTopk; ++i) {
+                rec.candidates[i] = {.value = 0.0f, .id = static_cast<std::int32_t>(i)};
+            }
+            ttiom::dense::rescore_head_record_fp32(rec, x_nan, w, kHidden);
+            CHECK(rec.non_finite == kHeadTopk);
+            const BoundedSampleResult res = try_sample_record(rec, kV, Sampling{.temperature = 0.0f}, 0, {}, {});
+            CHECK_FALSE(res.id.has_value());
+            CHECK(res.fallback == ttiom::perf::HeadFallback::non_finite);
+        }
+
+        // Single NaN weight row among finite candidates: must still skip sort and fall back.
+        {
+            std::vector<std::uint16_t> w_nan = w;
+            w_nan[(5 * kHidden) + 1] = f32_to_bf16(std::numeric_limits<float>::quiet_NaN());
+            HeadRecord rec;
+            rec.k = 32;
+            rec.non_finite = 0;
+            for (std::size_t i = 0; i < rec.k; ++i) {
+                rec.candidates[i] = {.value = 0.0f, .id = static_cast<std::int32_t>(i)};
+            }
+            ttiom::dense::rescore_head_record_fp32(rec, x, w_nan, kHidden);
+            CHECK(rec.non_finite == 1);
+            const BoundedSampleResult res = try_sample_record(rec, kV, Sampling{.temperature = 0.0f}, 0, {}, {});
+            CHECK_FALSE(res.id.has_value());
+            CHECK(res.fallback == ttiom::perf::HeadFallback::non_finite);
+        }
+
+        // rec.k > kHeadTopk, negative id, and id >= vocab in rescore_head_record_fp32.
+        for (const auto bad_case : {0, 1, 2}) {
+            HeadRecord rec;
+            rec.k = (bad_case == 0) ? (kHeadTopk + 1) : 4;
+            rec.non_finite = 0;
+            for (std::size_t i = 0; i < 4; ++i) {
+                rec.candidates[i] = {.value = 1.0f, .id = static_cast<std::int32_t>(i)};
+            }
+            if (bad_case == 1) {
+                rec.candidates[2].id = -1;
+            } else if (bad_case == 2) {
+                rec.candidates[2].id = static_cast<std::int32_t>(kV);
+            }
+            ttiom::dense::rescore_head_record_fp32(rec, x, w, kHidden);
+            CHECK(rec.non_finite > 0);
+        }
+
+        // Negative id and id >= vocab in try_sample_record with a mask present.
+        const std::vector<std::uint64_t> mask((kV + 63) / 64, ~std::uint64_t{0});
+        for (const std::int32_t bad_id : {-1, static_cast<std::int32_t>(kV), static_cast<std::int32_t>(kV + 1000)}) {
+            HeadRecord rec;
+            rec.k = 4;
+            rec.non_finite = 0;
+            for (std::size_t i = 0; i < 4; ++i) {
+                rec.candidates[i] = {.value = 10.0f - static_cast<float>(i), .id = static_cast<std::int32_t>(i)};
+            }
+            rec.candidates[1].id = bad_id;
+            const BoundedSampleResult res = try_sample_record(rec, kV, Sampling{.temperature = 0.0f}, 0, mask, {});
+            CHECK_FALSE(res.id.has_value());
+            CHECK(res.fallback == ttiom::perf::HeadFallback::non_finite);
+        }
     }
 }

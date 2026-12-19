@@ -116,6 +116,9 @@ const std::vector<KeyDef>& engine_keys() {
         // Drafter head vocabulary prefix in ids (0: full vocabulary); runs ceil(N / chunk_vocab) lm_head chunks.
         // Default 98,304 (3 bf16 chunks = 107,520 ids): wins at 8k (+6.56%) and 128k (+5.19%), docs/PERF.md.
         {"qwen4.drafter.head_vocab", Kind::integer, 98304, 0},
+        // PERF § 6C shortlist + exact FP32 CPU rescore (Numeric, default off): uploads lm_head as bfp8_b or bfp4_b
+        // and rescores top-64 candidates on CPU against a host BF16 lm_head copy.
+        {"qwen4.head.shortlist_rescore", Kind::enumeration, "off", 0, 0, {"off", "bfp8", "bfp4"}},
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},

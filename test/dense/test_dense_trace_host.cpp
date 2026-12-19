@@ -72,6 +72,8 @@ TEST_CASE("segment B's variants: B_L is variant 0, the others are named B_Lv<n>;
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::B, .layer = 3}) == "B_3");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::B, .layer = 3, .variant = 1}) == "B_3v1");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::B, .layer = 39, .variant = 2}) == "B_39v2");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::H, .layer = 40}) == "H");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::H, .layer = 40, .variant = 1}) == "Hv1");
     for (const SegmentId id : segment_order(kLayers)) {
         CHECK(id.variant == 0);
     }

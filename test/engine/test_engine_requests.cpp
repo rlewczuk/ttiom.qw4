@@ -2139,4 +2139,79 @@ TEST_SUITE("requests") {
         failed.status = Status::failed;
         CHECK(ttiom::engine::detail::promotion_diag(failed).at("promotion").at("status") == "failed");
     }
+
+    TEST_CASE("Part::head_logits hint is set iff masked or (temperature > 0 and top_k == 0 or > 64)") {
+        struct RecordHint final : public Forwarding {
+            using Forwarding::Forwarding;
+            using Forwarding::window;
+            std::vector<std::pair<ttiom::engine::PartKind, bool>> hints;
+            void window(std::span<const ttiom::engine::Part> parts) override {
+                for (const auto& p : parts) {
+                    hints.emplace_back(p.kind, p.head_logits);
+                }
+                Forwarding::window(parts);
+            }
+        };
+        const auto run_case = [](const json& extra) {
+            EngineHarness h({"sessions=2", "reproducible=false"});
+            RecordHint rec(h);
+            h.start(&rec);
+            REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
+            json req = {{"type", "generate"}, {"id", "h1"}, {"text", "hi"}, {"ignore_eos", true}, {"max_tokens", 2}};
+            req.update(extra);
+            h.send(req);
+            REQUIRE(h.out().wait_for([](const Lines& l) { return !of(l, "final").empty(); }));
+            h.close();
+            CHECK(h.join() == 0);
+            return rec.hints;
+        };
+        // Greedy (temperature 0): never hinted.
+        {
+            const auto hints = run_case({{"temperature", 0.0}, {"top_k", 0}});
+            REQUIRE_FALSE(hints.empty());
+            for (const auto& [kind, h] : hints) {
+                CHECK_FALSE(h);
+            }
+        }
+        // Sampled with 1 <= top_k <= 64: never hinted.
+        {
+            const auto hints = run_case({{"temperature", 0.7}, {"top_k", 64}});
+            REQUIRE_FALSE(hints.empty());
+            for (const auto& [kind, h] : hints) {
+                CHECK_FALSE(h);
+            }
+        }
+        // Sampled with top_k == 0: hinted on final prompt part and decode parts.
+        {
+            const auto hints = run_case({{"temperature", 0.7}, {"top_k", 0}});
+            REQUIRE(hints.size() >= 2);
+            for (const auto& [kind, h] : hints) {
+                CHECK(h);
+            }
+        }
+        // Sampled with top_k > 64: hinted.
+        {
+            const auto hints = run_case({{"temperature", 0.7}, {"top_k", 65}});
+            REQUIRE(hints.size() >= 2);
+            for (const auto& [kind, h] : hints) {
+                CHECK(h);
+            }
+        }
+        // Greedy with penalties: not hinted.
+        {
+            const auto hints = run_case({{"temperature", 0.0}, {"presence_penalty", 1.5}});
+            REQUIRE_FALSE(hints.empty());
+            for (const auto& [kind, h] : hints) {
+                CHECK_FALSE(h);
+            }
+        }
+        // Constrained (masked) greedy: hinted.
+        {
+            const auto hints = run_case({{"temperature", 0.0}, {"ignore_eos", false}, {"grammar", "root ::= [a-z]+"}});
+            REQUIRE(hints.size() >= 2);
+            for (const auto& [kind, h] : hints) {
+                CHECK(h);
+            }
+        }
+    }
 }

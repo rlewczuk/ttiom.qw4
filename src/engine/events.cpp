@@ -135,6 +135,13 @@ json phase_breakdown(const perf::Totals& t, const PhaseCounts& c, double total_m
     j["stream_joins"] = t.stream_joins;
     j["stream_stall_ms"] = t.stream_stall_ms;
     j["stream_span_ms"] = t.stream_span_ms;
+    j["head_bounded_rows"] = t.head_bounded_rows;
+    json head_fb = json::object();
+    for (std::size_t i = 0; i < perf::kHeadFallbacks; ++i) {
+        head_fb[std::string(perf::kHeadFallbackNames[i])] = t.head_fallback_rows[i];
+    }
+    j["head_fallback_rows"] = std::move(head_fb);
+    j["head_logits_passes"] = t.head_logits_passes;
     j["routed_picks"] = c.routed_picks;
     j["hot_picks"] = c.hot_picks;
     j["host_picks"] = c.host_picks;

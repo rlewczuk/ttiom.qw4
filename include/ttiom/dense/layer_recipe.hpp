@@ -58,6 +58,9 @@ public:
     virtual void sample(std::span<const RowSample> entries, const SampleReads& reads, std::span<std::int32_t> out) = 0;
     // Once at open, after the captures: compiles the eager ops sample may enqueue, so no step compiles one.
     virtual void warm() {}
+    // Head-owned input tensor [1,1,32,hidden] bf16 TILE at R == 32 (so final_mix writes into it and it survives D_F);
+    // nullptr when chunked or NoTopHead.
+    virtual ttnn::Tensor* input() { return nullptr; }
     // Traced Drafter head: lm_head on x ([1,1,32,hidden] bf16 TILE), read_tile_rows selected by `rows` ([32] u32,
     // skip_row for inactive rows) into logits_rm, and per-row argmax into argmax_rows.
     virtual void run_drafter(int /*layer*/, const ttnn::Tensor& /*x*/, const ttnn::Tensor& /*rows*/, int /*slots*/) {
@@ -86,7 +89,8 @@ struct ShapeEnv {
     PointSink* points = nullptr;           // null in normal runs
     perf::Breakdown* breakdown = nullptr;  // Config::breakdown
     int chunk = 0, chunks = 1;             // a Prefill Sweep's bound chunk of `chunks` (1 outside a sweep)
-    int variant = 0;                       // the variant of the segment B_L being run or captured (SegmentId's)
+    int variant = 0;                       // the variant of the segment B_L or H being run or captured (SegmentId's)
+    bool h_logits = false;                 // true when the current step's H segment wrote logits (Hv1)
 
     void point(std::string_view name, int layer, ttnn::Tensor& t, const PointMap* map = nullptr) const;
 };

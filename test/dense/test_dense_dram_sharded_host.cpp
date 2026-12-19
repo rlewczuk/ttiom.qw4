@@ -39,7 +39,7 @@ struct Row {
 TEST_CASE("plan: every Qwen4 table row as opbench ran it") {
     const DataType bf16 = DataType::BFLOAT16, fp32 = DataType::FLOAT32, bfp8 = DataType::BFLOAT8_B;
     const std::vector<Row> rows{
-        {"lm_head.weight", 2048, 248320, fp32, bfp8, 1552, 194, 8, 194, 2, 5},
+        {"lm_head.weight", 2048, 248320, fp32, bfp8, 1120, 140, 8, 140, 2, 7},
         {"attn_hyper_connection.down_inject.weight", 8192, 384, fp32, bf16, 16, 2, 8, 2, 8, 1},  // N 12 → 16 tiles
         {"mlp_hyper_connection.down_inject.weight", 8192, 384, fp32, bf16, 16, 2, 8, 2, 8, 1},   // N 12 → 16 tiles
         {"hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256, fp32, bf16, 8, 1, 8, 1, 8, 1},

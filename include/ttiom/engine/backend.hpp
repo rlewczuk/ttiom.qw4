@@ -126,6 +126,8 @@ struct Part {
     std::span<float> logits;
     std::span<const std::int64_t> probe_positions = {};
     ProbeSink* probe_sink = nullptr;
+    // hint: part's sampling may need full logits (masked, or temperature > 0 and top_k == 0 or > 64)
+    bool head_logits = false;
 };
 
 // One id to sample from `session`'s last fed row; `step` is its completion index (0 first). `allowed` empty:

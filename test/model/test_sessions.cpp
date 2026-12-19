@@ -186,9 +186,9 @@ TEST_SUITE("case1") {
     }
 
     // The 40-layer open at 4 Sessions (the dense weights' upload, the Engram File, the 81 captures).
-    TEST_CASE("Open at 4 Sessions: 81 captures within the trace region") {
+    TEST_CASE("Open at 4 Sessions: 82 captures within the trace region") {
         t::FullStack& full = shared(4);
-        CHECK(full.traces().bytes.size() == 81);
+        CHECK(full.traces().bytes.size() == 82);
         CHECK(full.traces().total_bytes <= full.traces().region_bytes);
     }
 
@@ -288,7 +288,7 @@ TEST_SUITE("case2") {
     // The 40-layer open at 32 Sessions: its 81 captures within the trace region, printed; then case 2 plan
     // once as a warm-up, its four Sessions reset (FullStack::reset: the Engram Lookup's tail too), B1, and B2 and B3
     // under the allocation check and graph_peak.
-    TEST_CASE("32 Sessions: the 81 captures fit the trace region, and a step allocates nothing") {
+    TEST_CASE("32 Sessions: the 82 captures fit the trace region, and a step allocates nothing") {
         t::FullStack& full = shared(32);
         LayerStack& stack = full.stack();
         const ttiom::dense::TraceStats& stats = full.traces();
@@ -299,7 +299,7 @@ TEST_SUITE("case2") {
             stats.total_bytes,
             static_cast<double>(stats.total_bytes) / (1 << 20),
             summary.str());
-        CHECK(stats.bytes.size() == 81);
+        CHECK(stats.bytes.size() == 82);
         CHECK(stats.total_bytes <= stats.region_bytes);
 
         const Plan plan = case2_plan(t::token);

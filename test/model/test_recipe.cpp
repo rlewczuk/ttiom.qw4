@@ -312,11 +312,13 @@ TEST_SUITE("host") {
         CHECK(deferred_msg.find("gr_fused") != std::string::npos);
     }
 
-    TEST_CASE("dram_sharded_table: lm_head's chunks fit its dtype, bfp8_b and bf16 (the full-16-bit dense option)") {
+    TEST_CASE("dram_sharded_table: lm_head's chunks fit its dtype (bfp8_b, bfp4_b, and bf16)") {
         namespace ds = ttiom::dense::ds;
         constexpr ds::Device kBlackhole{.banks = 8, .cores = 110};
         for (const auto [dtype, chunks, chunk_tiles] :
-             {std::tuple{ttnn::DataType::BFLOAT8_B, 5U, 1552U}, std::tuple{ttnn::DataType::BFLOAT16, 7U, 1120U}}) {
+             {std::tuple{ttnn::DataType::BFLOAT8_B, 7U, 1120U},
+              std::tuple{ttnn::DataType::BFLOAT4_B, 7U, 1120U},
+              std::tuple{ttnn::DataType::BFLOAT16, 7U, 1120U}}) {
             CAPTURE(chunks);
             const auto table = ttiom::models::qwen4::dram_sharded_table(dtype);
             const ds::Entry* e = ds::entry(table, "lm_head.weight");

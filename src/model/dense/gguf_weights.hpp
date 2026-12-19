@@ -17,6 +17,8 @@ struct GgufPlanOptions {
     std::uint32_t dram_banks = 8;
     // DENSE-PLAN per-matrix dtype hook (015-QW4-PERF/WEIGHTS); empty or returning BFLOAT16 uses bf16.
     std::function<ttnn::DataType(std::string_view internal_name)> gr_dtype_for;
+    // PERF § 6C shortlist dtype for lm_head.weight: BFLOAT16 (default), BFLOAT8_B, or BFLOAT4_B.
+    ttnn::DataType head_dtype = ttnn::DataType::BFLOAT16;
 };
 
 // Builds the dense::GgufUploadPlan for a portable qwen4exp GgufSet: resolves all fused/split variants and tied
@@ -35,5 +37,9 @@ dense::GgufUploadPlan qwen4_gguf_plan(
 // norms -1. Never token_embd or output: the Drafter uses the Backbone's.
 dense::GgufUploadPlan qwen4_drafter_plan(
     const GgufSet& source, const Qwen4Args& args, int drafter_layer, const GgufPlanOptions& options = {});
+
+// Loads lm_head.weight (output.weight, or tied token_embd.weight) into a host row-major BF16 [vocab, hidden] buffer
+// (~970 MiB) for PERF § 6C exact FP32 CPU rescoring.
+std::vector<std::uint16_t> load_host_head_bf16(const GgufSet& set, const Qwen4Args& args);
 
 }  // namespace ttiom::models::qwen4

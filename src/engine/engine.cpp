@@ -1551,7 +1551,8 @@ int serve(
                      .ids = f.ids,
                      .logits = f.logits,
                      .probe_positions = f.probe_positions,
-                     .probe_sink = f.probe_sink});
+                     .probe_sink = f.probe_sink,
+                     .head_logits = f.head_logits});
                 who.push_back(a);
                 phases.push_back(phase_of(f));
             }

@@ -192,6 +192,7 @@ struct Feed {
     std::span<float> logits;  // a score part's
     std::span<const std::int64_t> probe_positions = {};
     ProbeSink* probe_sink = nullptr;
+    bool head_logits = false;
 };
 
 inline Phase phase_of(const Feed& f) {

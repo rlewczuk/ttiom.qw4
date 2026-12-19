@@ -3,6 +3,8 @@
 #include "model/dense/gguf_weights.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,9 +14,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/bfloat4.hpp>
+#include <tt-metalium/bfloat8.hpp>
 #include <tt-metalium/mesh_device.hpp>
 
 #include "dense/tilize.hpp"
@@ -227,6 +232,38 @@ void unreorder_v_heads_blocks(T* dst, const T* src, std::uint32_t nk, std::uint3
     }
 }
 
+void pack_bf16_tiles_to_bfp(std::span<const std::byte> bf16_tiles, ttnn::DataType dtype, std::vector<std::byte>& out) {
+    const std::size_t n_tiles = bf16_tiles.size() / dense::kBf16TileBytes;
+    const std::size_t out_tile_bytes = (dtype == ttnn::DataType::BFLOAT8_B) ? 1088U : 576U;
+    out.resize(n_tiles * out_tile_bytes);
+    const std::size_t threads = std::min<std::size_t>(8, std::max<std::size_t>(1, n_tiles / 256));
+    const auto worker = [&](std::size_t tid) {
+        std::array<float, 1024> tile_f32{};
+        for (std::size_t t = tid; t < n_tiles; t += threads) {
+            const std::byte* src = bf16_tiles.data() + (t * dense::kBf16TileBytes);
+            for (std::size_t i = 0; i < 1024; ++i) {
+                std::uint16_t bits = 0;
+                std::memcpy(&bits, src + (i * 2), 2);
+                tile_f32[i] = std::bit_cast<float>(std::uint32_t{bits} << 16);
+            }
+            const std::vector<std::uint32_t> packed =
+                (dtype == ttnn::DataType::BFLOAT8_B)
+                    ? pack_as_bfp8_tiles<float>(ttsl::make_const_span(tile_f32), /*row_major_input=*/false, false)
+                    : pack_as_bfp4_tiles<float>(ttsl::make_const_span(tile_f32), /*row_major_input=*/false, false);
+            std::memcpy(out.data() + (t * out_tile_bytes), packed.data(), out_tile_bytes);
+        }
+    };
+    if (threads == 1) {
+        worker(0);
+    } else {
+        std::vector<std::jthread> pool;
+        pool.reserve(threads);
+        for (std::size_t tid = 0; tid < threads; ++tid) {
+            pool.emplace_back(worker, tid);
+        }
+    }
+}
+
 GgufTensorSpec make_plain_kn_spec(
     std::string internal_name,
     int layer,
@@ -252,6 +289,40 @@ GgufTensorSpec make_plain_kn_spec(
                 std::vector<std::byte> bf16_rows;
                 read_rows_bf16(set, st, K, row_offset + first_col, valid_n, bf16_rows);
                 dense::tilize_kn_bf16(bf16_rows, K, valid_n, padded_cols, out);
+            }};
+}
+
+GgufTensorSpec make_head_kn_spec(
+    std::string internal_name, std::string gguf_name, std::uint32_t K, std::uint32_t N, ttnn::DataType head_dtype) {
+    if (head_dtype == ttnn::DataType::BFLOAT16) {
+        return make_plain_kn_spec(std::move(internal_name), -1, std::move(gguf_name), K, N);
+    }
+    if (head_dtype != ttnn::DataType::BFLOAT8_B && head_dtype != ttnn::DataType::BFLOAT4_B) {
+        throw std::invalid_argument("qwen4 gguf: unsupported head_dtype for lm_head.weight");
+    }
+    const std::size_t out_tile_bytes = (head_dtype == ttnn::DataType::BFLOAT8_B) ? 1088U : 576U;
+    return GgufTensorSpec{
+        .internal_name = std::move(internal_name),
+        .layer = -1,
+        .rows = K,
+        .cols = N,
+        .dtype = head_dtype,
+        .produce_pages =
+            [gguf_name = std::move(gguf_name), K, N, head_dtype, out_tile_bytes](
+                const GgufSet& set, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                if (first_col >= N) {
+                    const std::size_t tiles =
+                        (std::size_t{K} / dense::kTileDim) * (std::size_t{padded_cols} / dense::kTileDim);
+                    out.assign(tiles * out_tile_bytes, std::byte{0});
+                    return;
+                }
+                const ShardTensor st = require_tensor(set, gguf_name);
+                const std::uint32_t valid_n = std::min(N - first_col, padded_cols);
+                std::vector<std::byte> bf16_rows;
+                read_rows_bf16(set, st, K, first_col, valid_n, bf16_rows);
+                std::vector<std::byte> bf16_tiles;
+                dense::tilize_kn_bf16(bf16_rows, K, valid_n, padded_cols, bf16_tiles);
+                pack_bf16_tiles_to_bfp(bf16_tiles, head_dtype, out);
             }};
 }
 
@@ -1100,7 +1171,7 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
     {
         const std::string head_src = set.find("output.weight").has_value() ? "output.weight" : "token_embd.weight";
         check_2d_shape(*require_tensor(set, head_src).info, hidden, vocab);
-        plan.tensors.push_back(make_plain_kn_spec("lm_head.weight", -1, head_src, hidden, vocab));
+        plan.tensors.push_back(make_head_kn_spec("lm_head.weight", head_src, hidden, vocab, options.head_dtype));
 
         check_norm_shape(*require_tensor(set, "output_hc_norm.weight").info, K_hc, hidden, hc_count);
         plan.tensors.push_back(make_norm_spec(
@@ -1227,6 +1298,25 @@ GgufUploadPlan qwen4_drafter_plan(
         }
     }
     return plan;
+}
+
+std::vector<std::uint16_t> load_host_head_bf16(const GgufSet& set, const Qwen4Args& args) {
+    const PlanDims dims = plan_dims(args);
+    const std::string head_src = set.find("output.weight").has_value() ? "output.weight" : "token_embd.weight";
+    const ShardTensor st = require_tensor(set, head_src);
+    check_2d_shape(*st.info, dims.hidden, dims.vocab);
+    std::vector<std::uint16_t> out(std::size_t{dims.vocab} * dims.hidden);
+    constexpr std::uint32_t kChunkRows = 16384;
+    std::vector<std::byte> buf;
+    for (std::uint32_t row = 0; row < dims.vocab; row += kChunkRows) {
+        const std::uint32_t n = std::min(kChunkRows, dims.vocab - row);
+        read_rows_bf16(set, st, dims.hidden, row, n, buf);
+        std::memcpy(
+            out.data() + (std::size_t{row} * dims.hidden),
+            buf.data(),
+            std::size_t{n} * dims.hidden * sizeof(std::uint16_t));
+    }
+    return out;
 }
 
 }  // namespace ttiom::models::qwen4

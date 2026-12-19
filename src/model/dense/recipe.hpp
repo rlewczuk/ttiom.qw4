@@ -46,6 +46,7 @@ public:
     // (qwen4_drafter_plan); nullptr without a Drafter or before load.
     const dense::Weights* drafter_weights() const { return drafter_weights_.get(); }
     SessionState& session_state();  // std::logic_error before load
+    std::span<const std::uint16_t> host_head_bf16() const { return host_head_bf16_; }
 
 private:
     Qwen4Args args_;
@@ -57,9 +58,11 @@ private:
     Precision precision_;
     bool gr_fused_ = false;
     bool gr_deferred_norm_ = false;
+    std::string head_shortlist_rescore_ = "off";
     RecipeOptions options_;
     std::unique_ptr<const dense::Weights> weights_;
     std::unique_ptr<const dense::Weights> drafter_weights_;
+    std::vector<std::uint16_t> host_head_bf16_;
     std::unique_ptr<SessionState> state_;
 };
 

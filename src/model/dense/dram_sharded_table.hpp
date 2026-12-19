@@ -9,11 +9,11 @@
 
 namespace ttiom::models::qwen4 {
 
-// lm_head [2,048, 248,320] at 2 readers and an fp32 out is cut into chunks whose circular buffers (ds::plan, in1 at the
-// weight's own tile size) fit kCbBudget. At bfp8_b (the Pack's default) 5 of 1,552 tiles (1,038,720 B), the fewest that
-// fit (4 chunks, 1,304,320 B, exceeds kCbBudget and is refused by tt-metal). At bf16 (the Pack's --dense-bf16) 7 of
-// 1,120 tiles (1,155,072 B), the fewest that fit.
-constexpr std::uint32_t head_chunks(ttnn::DataType head) { return head == ttnn::DataType::BFLOAT8_B ? 5 : 7; }
+// lm_head [2,048, 248,320] at 2 readers and an fp32 out is cut into 7 chunks of 1,120 tiles (70 tiles/worker, matching
+// bf16's proven L1 footprint under qwen4.gr.fused=true). At 5 chunks (97 tiles/worker), ds::Linear::run_sharded in the
+// R = 2048 chunk Program::head_only() allocates static dataflow buffers up to 744,832 B (bfp8_b) / 695,680 B (bfp4_b),
+// clashing with FusedGrScratch's persistent L1 buffers at 684,032 B.
+constexpr std::uint32_t head_chunks(ttnn::DataType /*head*/) { return 7; }
 
 // Qwen's DRAM-sharded weights (src/dense/dram_sharded.hpp), by name without "layers.L.", for an lm_head of dtype
 // `head` (the Pack's). Readers per bank from opbench's qwen_* families at the Pack's dtypes (docs/PERF.md § Qwen

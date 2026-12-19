@@ -64,8 +64,10 @@ void validate_gguf_spec(const GgufTensorSpec& s) {
     if (s.rows == 0U || s.cols == 0U) {
         throw std::invalid_argument("upload_gguf: " + s.internal_name + " has zero dimension");
     }
-    if (s.dtype != ttnn::DataType::BFLOAT16 && s.dtype != ttnn::DataType::FLOAT32) {
-        throw std::invalid_argument("upload_gguf: " + s.internal_name + " must be BFLOAT16 or FLOAT32");
+    if (s.dtype != ttnn::DataType::BFLOAT16 && s.dtype != ttnn::DataType::FLOAT32 &&
+        s.dtype != ttnn::DataType::BFLOAT8_B && s.dtype != ttnn::DataType::BFLOAT4_B) {
+        throw std::invalid_argument(
+            "upload_gguf: " + s.internal_name + " must be BFLOAT16, FLOAT32, BFLOAT8_B, or BFLOAT4_B");
     }
     if (!s.produce_pages) {
         throw std::invalid_argument("upload_gguf: " + s.internal_name + " has no page producer");

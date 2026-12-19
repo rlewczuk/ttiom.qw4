@@ -232,6 +232,7 @@ const std::set<std::string> engine_keys = {
     "qwen4.gr.fused",
     "qwen4.gr.deferred_norm",
     "qwen4.drafter.head_vocab",
+    "qwen4.head.shortlist_rescore",
     "threads.step_cpu",
     "threads.aux_cpus",
     "host.cpus",

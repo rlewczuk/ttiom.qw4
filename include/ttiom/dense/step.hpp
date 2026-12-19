@@ -29,6 +29,7 @@ struct Step {
     std::span<const int64_t> positions{};        // per row: the row's position in its Session
     std::span<const Mode> modes{};               // per row: Decode, Score, Prefill or Verify
     std::span<const std::uint8_t> logit_rows{};  // per row, with Logits::All: 1 = logits() returns the row
+    bool head_logits = false;                    // hint: a row needs full logits for sampling (runs H_logits at R 32)
 };
 
 inline constexpr int kMaxSessions = 32;  // Config::sessions' upper bound (docs/architecture.md § 8.1)
@@ -51,6 +52,7 @@ struct Config {
     bool gr_fused = true;
     bool gr_deferred_norm = false;
     int drafter_head_vocab = 0;
+    std::string head_shortlist_rescore = "off";  // qwen4.head.shortlist_rescore: "off", "bfp8", or "bfp4"
     // Optional worker pool for host routing on chunk shapes (>= 128 rows); must outlive the stack and be idle during
     // route_rows (between A_L's readback and moe.route).
     host::ThreadPool* pool = nullptr;

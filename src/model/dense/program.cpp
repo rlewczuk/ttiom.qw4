@@ -10,6 +10,7 @@
 #include <tracy/Tracy.hpp>
 
 #include "dense/embedding.hpp"
+#include "dense/trace.hpp"
 #include "model/dense/engram_add.hpp"
 #include "model/dense/ffn_stages.hpp"
 #include "model/dense/gdn.hpp"
@@ -38,12 +39,16 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
         .shape = shape,
         .state = recipe.session_state(),
         .gr_fused = recipe.gr_fused(),
-        .gr_deferred_norm = recipe.gr_deferred_norm()},
+        .gr_deferred_norm = recipe.gr_deferred_norm(),
+        .host_head_bf16 = recipe.host_head_bf16()},
     head_row_(shape.R) {
     const auto r = static_cast<std::uint32_t>(shape.R);
     tables_.add("positions", {r});
     tables_.add("head_row", {r});
     tables_.add("live_rows", {1});
+    if (shape.R == dense::kDecodeRows) {
+        tables_.add("head_rows", {r});
+    }
     if (recipe.options().make_slots) {
         recipe.options().make_slots(env_, slots_);
         return;
@@ -69,10 +74,10 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
     slots_.gr_read_ffn = make_gr_read(env_, Sublayer::ffn, slots_.gr_read_attn.get());  // shares its scratch
     // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_write_ffn
     slots_.gr_write_ffn = make_gr_write(env_, Sublayer::ffn, slots_.gr_read_attn.get());
-    // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: final_mix
-    slots_.final_mix = make_final_mix(env_, slots_.gr_read_attn.get());  // shares its scratch
-    // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: head
+    // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: head (before final_mix so final_mix writes into head-owned head_x at R 32)
     slots_.head = make_head(env_);
+    // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: final_mix
+    slots_.final_mix = make_final_mix(env_, slots_.gr_read_attn.get(), slots_.head->input());  // shares its scratch
 }
 
 void Program::tables(std::span<const dense::Step> chunks) {
@@ -99,6 +104,13 @@ void Program::tables(std::span<const dense::Step> chunks) {
         }
         if (rows > 0) {
             head[static_cast<std::size_t>(rows - 1)] = 0;
+        }
+        if (R == dense::kDecodeRows) {
+            std::vector<std::uint32_t>& head_rows = tables_.host("head_rows", chunk);
+            std::fill(head_rows.begin(), head_rows.end(), ops::skip_row);
+            for (int i = 0; i < rows; ++i) {
+                head_rows[static_cast<std::size_t>(i)] = static_cast<std::uint32_t>(i);
+            }
         }
         head_row_ = rows > 0 ? rows - 1 : R;
         // The stages' own tables, in segment order.

@@ -371,6 +371,22 @@ TEST_SUITE("qwen4-config") {
         CHECK_THROWS_AS((void)qwen4::drafter_head_chunks(65536, 7, 0), std::invalid_argument);
     }
 
+    TEST_CASE("qwen4.head.shortlist_rescore: default off, accepts bfp8/bfp4, rejects others") {
+        const Config d = qwen_config({});
+        CHECK(d.get_string("qwen4.head.shortlist_rescore") == "off");
+        CHECK(d.source("qwen4.head.shortlist_rescore") == Source::default_value);
+        for (const char* v : {"off", "bfp8", "bfp4"}) {
+            const Config s = qwen_config({std::string("qwen4.head.shortlist_rescore=") + v});
+            CHECK(s.get_string("qwen4.head.shortlist_rescore") == v);
+            CHECK(s.source("qwen4.head.shortlist_rescore") == Source::set);
+        }
+        for (const char* bad : {"", "bf16", "int8", "on"}) {
+            const ConfigError e =
+                error_of([&] { (void)qwen_config({std::string("qwen4.head.shortlist_rescore=") + bad}); });
+            CHECK(e.key() == "qwen4.head.shortlist_rescore");
+        }
+    }
+
     TEST_CASE(
         "build/ttiom --print-config --fake-backend: a bad qwen4.fp32 or retired host.form is one fatal "
         "bad_config, exit 2") {

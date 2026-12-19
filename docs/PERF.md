@@ -144,6 +144,37 @@ Measured on quiet `ttb1` (2026-12-16, `RelWithDebInfo`, commit `7071f5d9`, `qwen
 
 **Decision: kept with default `qwen4.drafter.head_vocab = 98304`** (3 bf16 chunks = 107,520 ids): `gain > 0` and `beyond_noise` at both 8k (+6.56 %, zero acceptance loss) and 128k (+5.19 %, −0.025 mean accepted length). At 65,536 (2 chunks), the 128k acceptance drop (−0.228 mean accepted length) outweighed the smaller head (−1.93 %).
 
+### Head integration: `ops::head_topk`, bounded sampling & § 6C shortlist+rescore (`015-QW4-PERF/HEAD`)
+
+Measured on `ttb1` with `qwen4-35b-a3b-mxfp4.gguf` (`--spec 0`, `tt-metal` `e2c005851b`, `device.trace_region_mib = 256`). Pre-GR `P1` `stage_table` (`segment_profile_qwen4 --mode step --position 8192`) and `perf.sync_segments=true` are apples-to-apples against baseline `90aff134` (identical to `REBASELINE-prof/P1`); post-`GR-DRAFTER` (`ff29570a` → `0307e9cb`, default `qwen4.gr.fused=true`, 7 `lm_head` chunks for all dtypes so `Program::head_only()` fits below `FusedGrScratch` at L1 `684,032`, including `GR-FFN-ATTN` `db0e83a1` and `GR-DEFERRED-NORM` `7fda65b3cf0a`) measurements are in the second table:
+
+| Mode (pre-GR vs `90aff134`) | `P1` `head` stage | `device_h_ms` (`sync_segments=true`) | Δ vs baseline (`2.729 ms` sync / `2.524 ms` P1) | `sampling_ms` | 8k decode (pre-GR) | `weights` DRAM | `free_dram` (8k) | `trace_used` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline (`ds::Linear` + `read_tile_rows` + `argmax`) | 2.524 ms | 2.729 ms | — | 0.000 ms | 22.65 tok/s | 4,820.0 MiB | 7,752.4 MiB | 175.6 MiB |
+| **Exact BF16 (`qwen4.head.shortlist_rescore=off`, default)** | **2.133 ms** | **2.352 ms** | **−0.391 ms P1 / −0.377 ms sync** (−0.408 ms profiler-off step wall) | 0.000 ms | **22.86 tok/s** (+0.93 %) | 4,820.0 MiB | 7,752.4 MiB | 175.8 MiB (+0.2 MiB) |
+| **§ 6C `bfp8` + exact FP32 CPU rescore** (opt-in Numeric) | — | **1.512 ms** | **−1.217 ms (−44.6 %)** | 0.033 ms | **23.28 tok/s** (+2.78 %) | 4,355.3 MiB | 8,217.7 MiB | 175.8 MiB |
+| **§ 6C `bfp4` + exact FP32 CPU rescore** (opt-in Numeric) | — | **1.113 ms** | **−1.616 ms (−59.2 %)** | 0.033 ms | **23.50 tok/s** (+3.75 %) | 4,112.8 MiB | 8,460.2 MiB | 175.8 MiB |
+
+| Mode (post-`GR-DRAFTER` vs `ff29570a`, `qwen4.gr.fused=true`, 7 chunks) | `P1` `head` stage | `device_h_ms` (`sync_segments=true`) | Δ vs baseline (`2.621 ms` sync / `2.523 ms` P1) | 8k decode (`p50`) | `weights` DRAM | `free_dram` (8k) | `trace_used` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline (`ff29570a`) | 2.523 ms | 2.621 ms | — | 29.20 tok/s (`34.24 ms`) | 4,540.0 MiB | 8,098.1 MiB | 165.5 MiB |
+| **Exact BF16 (`off`, default)** | **2.150 ms** | **2.258 ms** | **−0.373 ms P1 / −0.363 ms sync** | **29.48 tok/s** (`33.92 ms`, +0.96 %) | 4,540.0 MiB | 8,105.5 MiB | 165.6 MiB (+0.1 MiB) |
+| **§ 6C `bfp8` + exact FP32 CPU rescore** | — | **1.406 ms** | **−1.215 ms sync** (−0.852 ms vs Exact BF16) | **30.24 tok/s** (`33.06 ms`, +3.56 %) | 4,080.7 MiB | 8,564.8 MiB | 165.6 MiB |
+| **§ 6C `bfp4` + exact FP32 CPU rescore** | — | **0.992 ms** | **−1.629 ms sync** (−1.266 ms vs Exact BF16) | **30.12 tok/s** (`32.76 ms`, +3.15 %) | 3,835.7 MiB | 8,809.8 MiB | 165.6 MiB |
+
+- **Exact BF16 stage-table note:** `P1` `stage_table` measures `head` at `2.133 ms` (`−0.391 ms` vs `2.524 ms` pre-GR) and `2.150 ms` vs `2.523 ms` (`−0.373 ms`, `H` segment `2.595 → 2.221 ms`, `−0.374 ms`) post-`GR-DRAFTER` (`ff29570a`), clearing the `≥ 0.35 ms` target (`m_live = 1` at `2.134 ms` and `m_live = 4` at `2.163 ms` confirmed `2.133 ms` is the floor of the untouched `OP-HEAD-TOPK` kernel inside `segment_profile`).
+- **Trace region:** adding `Hv1` (`H_logits`) adds **+0.1 to +0.2 MiB** (`175.6 → 175.8 MiB` pre-GR; `165.5 → 165.6 MiB` post-`GR-DRAFTER`), leaving `device.trace_region_mib = 256` unchanged.
+- **Hint rule (`Step::head_logits`):** `Generate::needs_head_logits()` hints **unbounded sampled rows** (`temperature > 0` with `top_k == 0` or `> 64`) **and masked rows** (`matcher_` present). On `constrained-speed` (vs `ff29570a`), tool requests fell back on **14 / 63 decode steps (22.2 % `mask`, 0 % `no_hint`, 0 eager passes when hinted)** (`25.66 tok/s` vs `25.05 tok/s` baseline, +2.42 %); JSON requests had **0 / 423 (0.0 %)** fallbacks (`27.48 tok/s` vs `27.02 tok/s`, +1.70 %).
+- **Sampled 8k run** (`temperature=0.7, top_k=20, top_p=0.95, presence_penalty=1.5`, 256 tokens, vs `ff29570a`): **29.62 tok/s** (+2.58 % vs `28.87 tok/s`), **255 / 255 (100.0 %)** bounded, **0.0 %** fallback (`mask=0, penalty=0, unbounded=0, non_finite=0, no_hint=0`, 0 eager passes, `sampling_ms` `74.02 → 1.10 ms`).
+- **End-to-end speed & residency (`--spec 0`, Exact BF16, post-`GR-DRAFTER` `ff29570a` → `0307e9cb`):**
+  - 8k decode: **29.48 tok/s** (`p50 33.92 ms`) vs `29.20 tok/s` (**+0.96 %**); cold `abba` (on `GR-ATTN-FFN` `9eee9b85`): **27.52 tok/s** vs `27.25 tok/s` (**+1.02 %**, noise 0.10 %, beyond noise).
+  - 256k filled (`fill-260096.prompt.json`): **26.77 tok/s** (`p50 37.36 ms`, `free_dram 6,638.8 MiB`) vs `26.50 tok/s` (**+1.02 %**).
+  - `--spec 3` (`qwen4-35b-a3b-mxfp4-mtp.gguf`): **45.98 tok/s** (`p90 55.58 ms`, `mean_accepted_length 2.52`) vs `44.22 tok/s` (**+3.98 %**).
+  - `batch-speed`: 2 Sessions **52.14 tok/s** (+7.02 % vs `48.72`, TTFT p50 1.5 s); 4 Sessions **83.03 tok/s** (+4.74 % vs `79.27`, TTFT p50 2.5 s).
+  - Exactness: `quality --configs default` `run.tsv` byte-identical (`cmp`), `repro` `identical`, `spec-identity --spec 3` `9/9 IDENTICAL` (`0` differences), 256-step 8k greedy tokens `257/257` identical.
+  - 512K all-resident (`context_length=524288`, `reproducible=true`, 1,000 tokens): **29.79 tok/s**, **10,240** experts resident (`resident_layers_min = 40`), **0** promotions, **0** evictions, **0** promotion failures, **3,705.4 MiB** `free_dram` headroom.
+- **§ 6C shortlist+rescore Long Gate & status:** `qwen4.head.shortlist_rescore=bfp8` passes `ttiom-eval longgate --level reduced --class numeric` against baseline `9fc39965225d-e64ad2bb` (**verdict `pass`**, **20 / 20** budget rules passed; `reduced-long` `371.6 s`, `peak_rss 22.23 GiB`, `cap_honoured = true`; `reduced-needles-agent` `857.8 s`, `peak_rss 38.75 GiB`, `cap_honoured = true`; `spans_all` KL delta `−0.000915`, `top1` delta `−0.00049`, `top1_confident` delta `−0.00021`, `0` router/indexer flips; `MemoryLedger` accounts for the ~970 MiB host BF16 copy with `ledger ratio 0.999, cap_honoured = true`). Ships default-off (`"off"`); full 500K Long Gate (`--level full`) + user sign-off required before enabling by default.
+
 ## Speculative decoding (`014-QW4-MTP/QUALITY-BENCH`)
 
 Epic integration gate measured `2026-12-16` on clean RelWithDebInfo build `37a0a007` (`tt-metal` `e2c005851b`, `qwen4.drafter.head_vocab=98304`, `--cap-gib default` ≈ 46.8 GiB on `ttb1`; `agent_task.py` runs on `beha` with `memory.cap_mib=57344` per Round 1 Q1 a; all other runs on `ttb1`).

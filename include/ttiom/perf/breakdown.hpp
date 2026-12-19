@@ -60,6 +60,12 @@ enum class Write : std::uint8_t { p, l2, l3, e0, e };
 inline constexpr std::size_t kWrites = 5;
 inline constexpr std::array<std::string_view, kWrites> kWriteNames{"p", "l2", "l3", "e0", "e"};
 
+// Head bounded-sampling fallback reasons (015-QW4-PERF/HEAD).
+enum class HeadFallback : std::uint8_t { unbounded, mask, penalty, non_finite, no_hint };
+inline constexpr std::size_t kHeadFallbacks = 5;
+inline constexpr std::array<std::string_view, kHeadFallbacks> kHeadFallbackNames{
+    "unbounded", "mask", "penalty", "non_finite", "no_hint"};
+
 // Sub-terms of engram, sync and routing, timed exclusively alongside Part for the perf_subterms diag.
 enum class SubPart : std::uint8_t {
     engram_hash,
@@ -203,6 +209,10 @@ struct Totals {
     std::uint64_t stream_joins = 0;  // loading Host experts a chunk step joined
     double stream_stall_ms = 0;      // Σ per layer: every Cold worker idle with units left (JobTimes::starved)
     double stream_span_ms = 0;       // Σ per layer: first stream read sent → last one landed
+    // Head bounded-sampling counters (015-QW4-PERF/HEAD).
+    std::uint64_t head_bounded_rows = 0;
+    std::array<std::uint64_t, kHeadFallbacks> head_fallback_rows{};
+    std::uint64_t head_logits_passes = 0;
 
     double& operator[](Part p) { return ms[static_cast<std::size_t>(p)]; }
     double operator[](Part p) const { return ms[static_cast<std::size_t>(p)]; }
@@ -260,6 +270,11 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     d.stream_joins = a.stream_joins - b.stream_joins;
     d.stream_stall_ms = a.stream_stall_ms - b.stream_stall_ms;
     d.stream_span_ms = a.stream_span_ms - b.stream_span_ms;
+    d.head_bounded_rows = a.head_bounded_rows - b.head_bounded_rows;
+    for (std::size_t i = 0; i < kHeadFallbacks; ++i) {
+        d.head_fallback_rows[i] = a.head_fallback_rows[i] - b.head_fallback_rows[i];
+    }
+    d.head_logits_passes = a.head_logits_passes - b.head_logits_passes;
     return d;
 }
 
@@ -306,6 +321,11 @@ inline Totals operator+(const Totals& a, const Totals& b) {
     s.stream_joins = a.stream_joins + b.stream_joins;
     s.stream_stall_ms = a.stream_stall_ms + b.stream_stall_ms;
     s.stream_span_ms = a.stream_span_ms + b.stream_span_ms;
+    s.head_bounded_rows = a.head_bounded_rows + b.head_bounded_rows;
+    for (std::size_t i = 0; i < kHeadFallbacks; ++i) {
+        s.head_fallback_rows[i] = a.head_fallback_rows[i] + b.head_fallback_rows[i];
+    }
+    s.head_logits_passes = a.head_logits_passes + b.head_logits_passes;
     return s;
 }
 
@@ -459,6 +479,11 @@ public:
         totals_.stream_stall_ms += s.stall_ms;
         totals_.stream_span_ms += s.span_ms;
     }
+    void head_bounded(std::uint64_t n = 1) { totals_.head_bounded_rows += n; }
+    void head_fallback(HeadFallback r, std::uint64_t n = 1) {
+        totals_.head_fallback_rows[static_cast<std::size_t>(r)] += n;
+    }
+    void head_logits_pass(std::uint64_t n = 1) { totals_.head_logits_passes += n; }
     // An interval timed outside a scope (the engine's score rows): charged as is when timed.
     void add(Part p, double ms) {
         if (options_.timed) {
@@ -617,6 +642,21 @@ inline void count_demand_offline(Breakdown* b, std::uint64_t bytes) {
 inline void count_stream(Breakdown* b, const Breakdown::StreamLayer& s) {
     if (b != nullptr) {
         b->stream(s);
+    }
+}
+inline void count_head_bounded(Breakdown* b, std::uint64_t n = 1) {
+    if (b != nullptr) {
+        b->head_bounded(n);
+    }
+}
+inline void count_head_fallback(Breakdown* b, HeadFallback r, std::uint64_t n = 1) {
+    if (b != nullptr) {
+        b->head_fallback(r, n);
+    }
+}
+inline void count_head_logits_pass(Breakdown* b, std::uint64_t n = 1) {
+    if (b != nullptr) {
+        b->head_logits_pass(n);
     }
 }
 inline void landed(Breakdown* b, int layer) {

@@ -390,8 +390,9 @@ void Runtime::capture() {
         [&](SegmentId id) { segment(s, id); },
         [&](int layer) { return moe.variants(layer); },
         drafter_variants,
-        config.drafter_fill);
-    // The rows argmax's compile, on the zero logits: sample enqueues it eagerly after a step.
+        config.drafter_fill,
+        /*h_variants=*/2);
+    // Warm up the head's eager read_tile_rows on the zero logits: sample enqueues it outside H on fallback.
     s.program->head().warm();
     tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
     for (int session = 0; session < config.sessions; ++session) {
@@ -665,7 +666,8 @@ void Runtime::run(const Step& step) {
             perf::mark(bd, layer, perf::Event::b_enqueued);
             moe.cold(in);
         }
-        run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.backbone_layers}, replay);
+        const int h_variant = (R == kDecodeRows && (step.logits != Logits::None || step.head_logits)) ? 1 : 0;
+        run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.backbone_layers, .variant = h_variant}, replay);
         perf::mark(bd, moe_shape.backbone_layers - 1, perf::Event::a_next_enqueued);
         if (config.drafter_fill) {
             if (R == kDecodeRows) {
@@ -721,6 +723,9 @@ void Runtime::run(const Step& step) {
 
 // Under sync_segments a Finish after every segment, its device time per kind and per layer.
 void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
+    if (id.kind == SegmentId::Kind::H) {
+        s.env.h_logits = (id.variant == 1);
+    }
     perf::Breakdown* bd = config.breakdown;
     const bool sync_segments = bd != nullptr && bd->sync_segments();
     const auto t0 = sync_segments ? bd->now() : perf::Breakdown::Clock::time_point{};

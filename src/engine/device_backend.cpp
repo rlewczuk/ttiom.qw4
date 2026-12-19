@@ -210,6 +210,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.gr_fused = c.get_bool("qwen4.gr.fused");
     p.dense.gr_deferred_norm = c.get_bool("qwen4.gr.deferred_norm");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
+    p.dense.head_shortlist_rescore = c.get_string("qwen4.head.shortlist_rescore");
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
     p.device.command_queues = 2;
@@ -454,6 +455,13 @@ LedgerInputs ledger_inputs(
     const reader::Pack pack = reader::file_pack(form.locate(0, 0).file);
     const int lanes = reader.lanes(pack), workers = static_cast<int>(p.pool.cpus.size());
     const int floor = std::max(lanes + workers, resolve_stream_slots(p.stream_slots, lanes, workers));
+    LedgerModel model_ledger = models::qwen4::ledger();
+    if (p.dense.head_shortlist_rescore != "off") {
+        // § 6C keeps a host BF16 [vocab, hidden] copy of lm_head.weight for CPU FP32 rescoring (~970 MiB).
+        const auto args = models::qwen4::Qwen4Args::from_gguf(main);
+        model_ledger.fixed_buffers += static_cast<std::uint64_t>(args.vocab_size) *
+                                      static_cast<std::uint64_t>(args.hidden_size) * sizeof(std::uint16_t);
+    }
     return LedgerInputs{
         .cap = cap,
         .cap_source = source,
@@ -463,7 +471,7 @@ LedgerInputs ledger_inputs(
         .promotion_staging_bytes = ExpertCache::staging_bytes(p.cache),
         .layers = static_cast<std::uint16_t>(layers),
         .experts = static_cast<std::uint16_t>(experts),
-        .model = models::qwen4::ledger(),
+        .model = model_ledger,
         .slot_bytes = std::move(slot_bytes),
         .host_form_scratch = form.scratch_bytes(p.dense.chunk_tokens),
         .sweep_row_scratch = form.sweep_row_scratch(),
@@ -772,7 +780,8 @@ public:
                 .mode = dense::Mode::Decode,
                 .tokens = ids,
                 .start_pos = stack_->position(),
-                .logits = dense::Logits::None});
+                .logits = dense::Logits::None,
+                .head_logits = part.head_logits});
             reach_->fed(part.session, static_cast<std::int64_t>(ids.size()));
             return;
         }
@@ -1504,6 +1513,7 @@ private:
         std::size_t n = 0;
         std::uint32_t seen = 0;
         bool score = false;
+        bool head_logits = false;
         for (const Part& part : parts) {
             check_session(part.session);
             if ((seen >> part.session & 1U) != 0) {
@@ -1515,6 +1525,7 @@ private:
             check_uncommitted(part.session, "window");
             n += part.ids.size();
             score = score || part.kind == PartKind::score;
+            head_logits = head_logits || part.head_logits;
         }
         if (n > kStepRows) {
             throw std::invalid_argument("window: " + std::to_string(n) + " rows, more than 32");
@@ -1561,8 +1572,8 @@ private:
             .sessions = std::span<const std::int32_t>(row_sessions_).first(n),
             .positions = std::span<const std::int64_t>(row_positions_).first(n),
             .modes = std::span<const dense::Mode>(row_modes_).first(n),
-            .logit_rows =
-                score ? std::span<const std::uint8_t>(logit_rows_).first(n) : std::span<const std::uint8_t>{}});
+            .logit_rows = score ? std::span<const std::uint8_t>(logit_rows_).first(n) : std::span<const std::uint8_t>{},
+            .head_logits = head_logits});
         guard.reset();
         ++step_seq_;
         last_step_is_chunk_ = false;

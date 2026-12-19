@@ -180,12 +180,14 @@ TEST_SUITE("fast") {
     // read by O_DIRECT from /v/data1, the dense weights' upload, the Engram File, the 2,048-row warm-up 0.6 s,
     // 3 × 81 segment runs and the 81 captures), which the case checks and every later case reuses; the device opens
     // outside the case (007-QWEN4-35B/QWEN-RUNS/QWEN4-TRACE-CAPTURE-20S-AT-LOAD-14).
-    TEST_CASE("Capture: open captures 81 segments, each > 0 bytes, within the trace region, and prints one line") {
+    TEST_CASE("Capture: open captures 82 segments, each > 0 bytes, within the trace region, and prints one line") {
         Shared& s = shared();
         const ttiom::dense::TraceStats& stats = s.full->traces();
         stats.print(std::cout);
-        REQUIRE(stats.bytes.size() == 81);
-        const auto order = ttiom::dense::segment_order(kLayers);
+        REQUIRE(stats.bytes.size() == 82);
+        auto order = ttiom::dense::segment_order(kLayers);
+        order.push_back({.kind = SegmentId::Kind::H, .layer = kLayers, .variant = 1});
+        REQUIRE(order.size() == stats.bytes.size());
         for (std::size_t i = 0; i < order.size(); ++i) {
             CAPTURE(ttiom::dense::name(stats.bytes[i].first));
             CHECK(ttiom::dense::name(stats.bytes[i].first) == ttiom::dense::name(order[i]));
@@ -200,18 +202,24 @@ TEST_SUITE("fast") {
         CHECK(s.open_out.find("qwen4 full stack:", at + 1) == std::string::npos);
         const std::string line = s.open_out.substr(at, s.open_out.find('\n', at) - at);
         CAPTURE(line);
-        CHECK(line.find(" s; dense traces: 81 segments, total ") != std::string::npos);
+        CHECK(line.find(" s; dense traces: 82 segments, total ") != std::string::npos);
         CHECK(line.find(", largest ") != std::string::npos);
     }
 
-    // Every segment eagerly at the chunk shape, then at 32, then every segment capturing at 32 (docs/architecture.md
-    // § 4.3 item 5); no host phase during open.
+    // Every segment eagerly at the chunk shape, then at 32 (with H variant Hv1), then every segment capturing at 32
+    // (docs/architecture.md § 4.3 item 5); no host phase during open.
     TEST_CASE("Hooks during open: the prepares, every segment's device phases eagerly, then capturing; no host phase") {
         Shared& s = shared();
         std::vector<std::string> expected{"engram.prepare -1 R 0", "moe.prepare -1 R 0"};
         for (const auto [R, capture] : {std::pair{kChunk, false}, {kDecodeRows, false}, {kDecodeRows, true}}) {
             for (std::string& c : step_device_calls(R, capture)) {
                 expected.push_back(std::move(c));
+            }
+            if (R == kDecodeRows) {
+                for (const auto& [phase, layer] :
+                     device_phases({.kind = SegmentId::Kind::H, .layer = kLayers, .variant = 1})) {
+                    expected.push_back(describe(phase, layer, R, capture));
+                }
             }
         }
         std::vector<std::string> calls;

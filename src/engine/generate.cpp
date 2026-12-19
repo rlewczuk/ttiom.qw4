@@ -118,6 +118,14 @@ public:
         progress(std::move(cache));  // fail() during the prefill reports the prompt length
     }
 
+    bool needs_head_logits() const {
+        constexpr std::int32_t kMaxBoundedTopK = 64;
+        // Hint unbounded sampled rows and masked rows (HEAD spec § Sampling: unhinted constrained-speed had 21.2%
+        // mask fallbacks on tool requests, dropping C/U ratio to 0.890 < 0.95).
+        return static_cast<bool>(matcher_) ||
+               (sampling_.temperature > 0.0f && (sampling_.top_k == 0 || sampling_.top_k > kMaxBoundedTopK));
+    }
+
     std::optional<Feed> feed() override {
         const std::span<const std::int32_t> prompt(prompt_);
         switch (state_) {
@@ -125,16 +133,28 @@ public:
                 // The largest chunk it may take now, ending at a cut; the loop feeds the rows the chooser gives it.
                 const auto at = static_cast<std::int64_t>(fed_), p = static_cast<std::int64_t>(prompt_.size());
                 const PromptFeed f = cache_feed(targets_, at, p, r_.sweep_tokens(), r_.sessions());
+                const bool final_part = !f.chunk && (fed_ + static_cast<std::size_t>(f.rows) == prompt_.size());
                 return Feed{
                     .chunk = f.chunk,
                     .kind = PartKind::prompt,
                     .ids = prompt.subspan(fed_, static_cast<std::size_t>(f.rows)),
-                    .logits = {}};
+                    .logits = {},
+                    .head_logits = final_part && needs_head_logits()};
             }
             case State::decode:
-                return Feed{.chunk = false, .kind = PartKind::decode, .ids = std::span(&previous_, 1), .logits = {}};
+                return Feed{
+                    .chunk = false,
+                    .kind = PartKind::decode,
+                    .ids = std::span(&previous_, 1),
+                    .logits = {},
+                    .head_logits = needs_head_logits()};
             case State::verify_ready:
-                return Feed{.chunk = false, .kind = PartKind::verify, .ids = window_ids_, .logits = {}};
+                return Feed{
+                    .chunk = false,
+                    .kind = PartKind::verify,
+                    .ids = window_ids_,
+                    .logits = {},
+                    .head_logits = needs_head_logits()};
             default: return std::nullopt;
         }
     }

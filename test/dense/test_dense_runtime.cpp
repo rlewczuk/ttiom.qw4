@@ -35,6 +35,7 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/experimental/slice_write/slice_write.hpp>
@@ -228,9 +229,36 @@ std::vector<ttiom::dense::RowSample> head_entries;
 
 class IdentityHead : public ttiom::dense::HeadStage {
 public:
-    explicit IdentityHead(int R) : zeros_(static_cast<std::size_t>(R == 32 ? R : 1) * kVocab, 0.0f) {}
+    explicit IdentityHead(qwen4::StageEnv& env) :
+        env_(env), zeros_(static_cast<std::size_t>(env.R == 32 ? env.R : 1) * kVocab, 0.0f) {
+        if (env.R == 32) {
+            const ttnn::Shape shape({1, 1, 32, 32});
+            const tt::tt_metal::TensorSpec spec(
+                shape,
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::FLOAT32,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    tt::tt_metal::MemoryConfig{}));
+            v0_ = ttnn::Tensor::from_vector(std::vector<float>(32 * 32, 0.0f), spec, &env.device);
+            v1_ = ttnn::Tensor::from_vector(std::vector<float>(32 * 32, 1.0f), spec, &env.device);
+            marker_ = ttnn::Tensor::from_vector(std::vector<float>(32 * 32, -1.0f), spec, &env.device);
+        }
+    }
 
-    void run(int /*layer*/) override {}
+    void run(int /*layer*/) override {
+        if (env_.R == 32) {
+            last_eager_variant = env_.shape.variant;
+            ttnn::copy(env_.shape.variant == 1 ? *v1_ : *v0_, *marker_);
+        }
+    }
+
+    int marker_variant() const {
+        const auto vals = marker_->to_vector<float>();
+        return vals.empty() ? -1 : static_cast<int>(vals[0]);
+    }
+    bool h_logits() const { return env_.shape.h_logits; }
+
+    int last_eager_variant = -1;
 
     std::span<const float> logits(const Step& step) override {
         const std::span<const float> all(zeros_);
@@ -258,7 +286,9 @@ public:
     }
 
 private:
+    qwen4::StageEnv& env_;
     std::vector<float> zeros_;
+    std::optional<ttnn::Tensor> v0_, v1_, marker_;
 };
 
 std::unique_ptr<LayerStack> open_identity(
@@ -286,7 +316,7 @@ std::unique_ptr<LayerStack> open_identity(
         slots.gr_read_ffn = std::make_unique<IdentityGrReadFfn>(env);
         slots.gr_write_ffn = std::make_unique<NoopStage>();
         slots.final_mix = std::make_unique<NoopStage>();
-        slots.head = std::make_unique<IdentityHead>(env.R);
+        slots.head = std::make_unique<IdentityHead>(env);
     };
     auto recipe = std::make_unique<qwen4::Recipe>(set, config, qwen4::Precision{}, std::move(opts));
     return ttiom::dense::detail::open(dev, set, config, std::move(recipe), moe, engram, nullptr);
@@ -1111,6 +1141,55 @@ TEST_CASE("Chunk step runs shared_expert (b_begin) before moe.route while preser
         return c.starts_with("b_begin ");
     }));
     dense_testing::set_segment_b_hook(*s.stack, nullptr);
+}
+
+TEST_CASE("Segment H dispatches H_ids (H) vs H_logits (Hv1) iff logits != None or head_logits") {
+    Shared& s = shared();
+    auto& head = dynamic_cast<IdentityHead&>(ttiom::dense::detail::program(*s.stack, 32).head());
+    struct Case {
+        Mode mode;
+        int rows;
+        Logits logits;
+        bool head_logits;
+        int expected_variant;
+    };
+    const std::vector<Case> cases{
+        {Mode::Decode, 1, Logits::None, false, 0},
+        {Mode::Decode, 1, Logits::Last, false, 1},
+        {Mode::Decode, 1, Logits::None, true, 1},
+        {Mode::Score, 4, Logits::All, false, 1},
+        {Mode::Decode, 1, Logits::None, false, 0},
+        {Mode::Decode, 1, Logits::Last, true, 1},
+    };
+    for (const bool replay : {true, false}) {
+        dense_testing::set_replay(*s.stack, replay);
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            const Case& c = cases[i];
+            CAPTURE(replay);
+            CAPTURE(i);
+            CAPTURE(static_cast<int>(c.logits));
+            CAPTURE(c.head_logits);
+            head.last_eager_variant = -1;
+            const auto t = tokens(c.rows, static_cast<std::uint32_t>(550 + i));
+            s.recorder.R = 32;
+            s.recorder.rows = c.rows;
+            s.recorder.x = embedding_rows(t);
+            s.stack->run(Step{
+                .mode = c.mode,
+                .tokens = t,
+                .start_pos = s.stack->position(),
+                .logits = c.logits,
+                .head_logits = c.head_logits});
+            CHECK(head.h_logits() == (c.expected_variant == 1));
+            CHECK(head.marker_variant() == c.expected_variant);
+            if (replay) {
+                CHECK(head.last_eager_variant == -1);
+            } else {
+                CHECK(head.last_eager_variant == c.expected_variant);
+            }
+        }
+    }
+    dense_testing::set_replay(*s.stack, true);
 }
 
 // The last case: it replaces the shared stack.

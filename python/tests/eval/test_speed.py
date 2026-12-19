@@ -37,6 +37,8 @@ BREAKDOWN_KEYS = {
     "readbacks",
     "readback_bytes",
     "replays",
+    "head_bounded_rows",
+    "head_logits_passes",
     *MISS_PATH,
     "demand_offline_bytes",
     *STREAM,

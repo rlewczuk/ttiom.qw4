@@ -21,7 +21,7 @@ namespace ttiom::dense {
 struct SegmentId {
     enum class Kind : std::uint8_t { A, B, H, D_A, D_B, D_H, D_F } kind;
     int layer;        // H / D_*: the backbone layer count
-    int variant = 0;  // B and D_B only
+    int variant = 0;  // B, H, and D_B only
 };
 
 inline constexpr int kDecodeRows = 32;  // the step shape the segments are traced and replayed at
@@ -59,7 +59,8 @@ public:
         const std::function<void(SegmentId)>& run,
         const std::function<int(int layer)>& variants = {},
         int drafter_b_variants = 0,
-        bool drafter_fill = false);
+        bool drafter_fill = false,
+        int h_variants = 1);
     // execute_trace on CQ0, non-blocking; throws std::out_of_range before capture() and for a variant not captured
     void replay(SegmentId);
     const TraceStats& stats() const { return stats_; }
@@ -75,6 +76,7 @@ private:
     int layers_;
     std::vector<ttnn::MeshTraceId> ids_;  // segment_order(layers_) index: A_L 2L, B_L 2L + 1, H 2 · layers
     std::vector<std::vector<ttnn::MeshTraceId>> variant_ids_;  // per layer, B_L's variants 1, 2, …
+    std::optional<ttnn::MeshTraceId> h_logits_;                // H variant 1 (H_logits)
     std::optional<ttnn::MeshTraceId> drafter_a_;
     std::vector<ttnn::MeshTraceId> drafter_b_;  // D_B variants 0, 1, …
     std::optional<ttnn::MeshTraceId> drafter_h_;

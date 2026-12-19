@@ -288,11 +288,12 @@ TEST_CASE("tables at R 32: positions and the head row of a v1 step and of 3 Sess
     CHECK(s.program->head_row() == 4);
     CHECK(s.qwen().env().tables.contains("gdn.parts"));
     CHECK(s.qwen().env().tables.contains("qsa.positions"));
-    // positions, head_row, live_rows, the GDN stage's gdn.parts and the QSA stage's 12 qsa.* tables but qsa.kv_start
-    // (0 at set 0, as the fresh table).
+    // positions, head_row, live_rows, head_rows, the GDN stage's gdn.parts and the QSA stage's 12 qsa.* tables but
+    // qsa.kv_start (0 at set 0, as the fresh table).
     CHECK(s.qwen().env().gr_fused == gr().recipe->gr_fused());
     CHECK(s.qwen().env().tables.contains("live_rows"));
-    CHECK(s.program->write_tables(0) == 4 + 11);
+    CHECK(s.qwen().env().tables.contains("head_rows"));
+    CHECK(s.program->write_tables(0) == 5 + 11);
     check_tables(s, 0, iota(100, 5));
 
     const std::vector<std::int32_t> six(6, 7), sessions{0, 0, 1, 1, 2, 2};
@@ -308,7 +309,7 @@ TEST_CASE("tables at R 32: positions and the head row of a v1 step and of 3 Sess
         .modes = modes};
     s.program->tables({&rows, 1});
     CHECK(s.program->head_row() == 5);
-    CHECK(s.program->write_tables(0) == 4 + 11);
+    CHECK(s.program->write_tables(0) == 5 + 11);
     check_tables(s, 0, {10, 11, 0, 1, 500, 501});
 
     // The same step again: no table written, nothing allocated.

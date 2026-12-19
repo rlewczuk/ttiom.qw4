@@ -31,11 +31,17 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     precision_(precision),
     gr_fused_(config.gr_fused && precision.hc),
     gr_deferred_norm_(config.gr_deferred_norm && gr_fused_),
+    head_shortlist_rescore_(config.head_shortlist_rescore),
     options_(std::move(options)) {
     if (config.gr_deferred_norm && !config.gr_fused) {
         throw std::invalid_argument("qwen4::Recipe: gr_deferred_norm requires gr_fused=true");
     }
     check_args(args_, config);
+    if (head_shortlist_rescore_ != "off" && head_shortlist_rescore_ != "bfp8" && head_shortlist_rescore_ != "bfp4") {
+        throw std::invalid_argument(
+            "qwen4::Recipe: qwen4.head.shortlist_rescore must be off, bfp8, or bfp4 (got " + head_shortlist_rescore_ +
+            ")");
+    }
     if (options_.drafter != nullptr && options_.drafter->drafter_layer() != args_.num_hidden_layers) {
         throw std::invalid_argument(
             "qwen4::Recipe: the Drafter's layer is " +
@@ -51,13 +57,19 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
         throw std::logic_error("qwen4::Recipe::load: gguf is not set");
     }
     const auto dram_banks = static_cast<std::uint32_t>(device.dram_grid_size().x * device.dram_grid_size().y);
-    const GgufPlanOptions plan_opts{.gr_fused = gr_fused_, .dram_banks = dram_banks};
+    const ttnn::DataType head_dtype = (head_shortlist_rescore_ == "bfp8")   ? ttnn::DataType::BFLOAT8_B
+                                      : (head_shortlist_rescore_ == "bfp4") ? ttnn::DataType::BFLOAT4_B
+                                                                            : ttnn::DataType::BFLOAT16;
+    const GgufPlanOptions plan_opts{.gr_fused = gr_fused_, .dram_banks = dram_banks, .head_dtype = head_dtype};
     const dense::GgufUploadPlan plan = qwen4_gguf_plan(*ctx.gguf, args_, !ctx.engram_layers.empty(), plan_opts);
-    const auto table = dram_sharded_table(ttnn::DataType::BFLOAT16, gr_fused_);
+    const auto table = dram_sharded_table(head_dtype, gr_fused_);
     report.weights = dense::detail::measure(device, [&] {
         weights_ =
             std::make_unique<const dense::Weights>(device, *ctx.gguf, table, plan, options_.layers, options_.top);
     });
+    if (head_dtype != ttnn::DataType::BFLOAT16 && options_.top) {
+        host_head_bf16_ = load_host_head_bf16(*ctx.gguf, args_);
+    }
     const int sample_layer = options_.layers ? (options_.layers->empty() ? -1 : options_.layers->front()) : 0;
     if (sample_layer >= 0 && weights_->has_layer(sample_layer)) {
         report.gr_down_bytes_per_site =

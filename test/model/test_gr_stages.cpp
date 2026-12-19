@@ -310,10 +310,11 @@ TEST_CASE("GR fused R=32: s1 layer 0 boundary points, M_live=1..4, zero alloc, t
 
         run_fused_chain();
         tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const ttnn::Tensor& final_x = p.head().input() != nullptr ? *p.head().input() : b.attn_x;
         const std::vector<float> eager_mid = t::read_floats(b.mid);
         const std::vector<float> eager_ffn_x = t::read_floats(b.ffn_x);
         const std::vector<float> eager_ffn_post = t::read_floats(b.ffn_post);
-        const std::vector<float> eager_final_x = t::read_floats(b.attn_x);
+        const std::vector<float> eager_final_x = t::read_floats(final_x);
 
         // Replay the same trace (only live_rows table changed, no host scalar in trace).
         ctx.write(b.streams, "in");
@@ -327,7 +328,7 @@ TEST_CASE("GR fused R=32: s1 layer 0 boundary points, M_live=1..4, zero alloc, t
         CHECK(bitwise_equal(first_m(t::read_floats(b.mid), t::kHc * t::kDim), first_m(eager_mid, t::kHc * t::kDim)));
         CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_x), t::kDim), first_m(eager_ffn_x, t::kDim)));
         CHECK(bitwise_equal(first_m(t::read_floats(b.ffn_post), 128), first_m(eager_ffn_post, 128)));
-        CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x), t::kDim), first_m(eager_final_x, t::kDim)));
+        CHECK(bitwise_equal(first_m(t::read_floats(final_x), t::kDim), first_m(eager_final_x, t::kDim)));
     }
     trace::release_trace(&device(), tid);
 }
@@ -519,8 +520,9 @@ TEST_CASE(
             seed_l39();
             run_l39_to_final();
             tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const ttnn::Tensor& final_x = p.head().input() != nullptr ? *p.head().input() : b.attn_x;
             const std::vector<float> eager_l39_out = t::read_floats(b.streams);
-            const std::vector<float> eager_final_x = t::read_floats(b.attn_x);
+            const std::vector<float> eager_final_x = t::read_floats(final_x);
             check_close(
                 "L39 out (WriteNormFfnCombine)",
                 first_m(eager_l39_out, m, t::kHc * t::kDim),
@@ -537,7 +539,7 @@ TEST_CASE(
             tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
             CHECK(bitwise_equal(
                 first_m(t::read_floats(b.streams), m, t::kHc * t::kDim), first_m(eager_l39_out, m, t::kHc * t::kDim)));
-            CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x), m, t::kDim), first_m(eager_final_x, m, t::kDim)));
+            CHECK(bitwise_equal(first_m(t::read_floats(final_x), m, t::kDim), first_m(eager_final_x, m, t::kDim)));
         }
         trace::release_trace(&device(), tid_l0);
         trace::release_trace(&device(), tid_l12);
@@ -572,7 +574,9 @@ TEST_CASE(
             c.program.segment_h(c.driver.hooks(t::kDecodeR));
             c.driver.env(t::kDecodeR).points = saved_points;
         });
-        q::Buffers& bb = d39_nopoints.program(t::kDecodeR).buffers();
+        q::Program& p39 = d39_nopoints.program(t::kDecodeR);
+        q::Buffers& bb = p39.buffers();
+        const ttnn::Tensor& final_x39 = p39.head().input() != nullptr ? *p39.head().input() : bb.attn_x;
         const std::vector<float> ffn_y_after = t::read_floats(bb.ffn_y);
         const auto ffn_y_rows = first_m(ffn_y_after, 2, t::kDim);
         CHECK(std::all_of(ffn_y_rows.begin(), ffn_y_rows.end(), [](float v) { return v == 0.0f; }));
@@ -583,7 +587,7 @@ TEST_CASE(
             1e-2);
         check_close(
             "segment_h final.x",
-            first_m(t::read_floats(bb.attn_x), 2, t::kDim),
+            first_m(t::read_floats(final_x39), 2, t::kDim),
             d39_nopoints.golden().rows(t::kTop, "final.x", 10, 2),
             1e-2);
     }

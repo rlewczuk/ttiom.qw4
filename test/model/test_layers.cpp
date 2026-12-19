@@ -544,7 +544,7 @@ TEST_SUITE("wide_compact") {
 
         const ttiom::dense::TraceStats& traces = fs.traces();
         traces.print_summary(std::cout);
-        CHECK(traces.bytes.size() == 281);
+        CHECK(traces.bytes.size() == 282);
         CHECK(traces.region_bytes == ttiom::dense::DeviceConfig{}.trace_region_bytes);
         CHECK(3 * traces.total_bytes <= 2 * traces.region_bytes);
 

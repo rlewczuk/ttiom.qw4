@@ -21,6 +21,7 @@
 #include "dense/tensor_helpers.hpp"
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/gr.hpp"
+#include "ttiom/ops/head_topk.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 #include "ttiom/ops/tile_row_write.hpp"
@@ -57,8 +58,12 @@ ttnn::Tensor row_table(StageEnv& env, int n) {
 }
 
 dense::ds::Linear head_matmul(StageEnv& env, const ttnn::Tensor& chunk) {
-    const auto table = dram_sharded_table(chunk.dtype());
-    return dense::ds::Linear::of(env.device, table, kHeadWeight, chunk, kHeadRows, tt::tt_metal::MathFidelity::HiFi4);
+    const auto dt = chunk.dtype();
+    const auto table = dram_sharded_table(dt);
+    const auto fidelity = (dt == ttnn::DataType::BFLOAT8_B)   ? tt::tt_metal::MathFidelity::HiFi2
+                          : (dt == ttnn::DataType::BFLOAT4_B) ? tt::tt_metal::MathFidelity::LoFi
+                                                              : tt::tt_metal::MathFidelity::HiFi4;
+    return dense::ds::Linear::of(env.device, table, kHeadWeight, chunk, kHeadRows, fidelity);
 }
 
 class Head final : public dense::HeadStage {
@@ -67,9 +72,7 @@ public:
         env_(env),
         chunked_(env.R != kHeadRows),
         vocab_(static_cast<std::size_t>(env.args.vocab_size)),
-        head_x_(
-            chunked_ ? zeros(env, kHeadRows, env.args.hidden_size, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE)
-                     : ttnn::Tensor()),
+        head_x_(zeros(env, kHeadRows, env.args.hidden_size, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE)),
         chunks_(env.top_chunks(kHeadWeight)),
         matmul_(head_matmul(env, chunks_.front())),
         drafter_chunks_(
@@ -101,12 +104,37 @@ public:
                                                    ttnn::DataType::FLOAT32,
                                                    ttnn::Layout::ROW_MAJOR)
                                              : ttnn::Tensor()),
-        head_logits_(zeros(env, 1, env.args.vocab_size, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR)),
-        argmax_out_(zeros(env, 1, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR)),
+        head_logits_(
+            (chunked_ || env.options.drafter != nullptr)
+                ? zeros(env, 1, env.args.vocab_size, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR)
+                : ttnn::Tensor()),
+        argmax_out_(
+            (chunked_ || env.options.drafter != nullptr)
+                ? zeros(env, 1, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR)
+                : ttnn::Tensor()),
         argmax_rows_(
-            chunked_ ? ttnn::Tensor() : zeros(env, kHeadRows, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR)),
+            (!chunked_ && env.options.drafter != nullptr)
+                ? zeros(env, kHeadRows, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR)
+                : ttnn::Tensor()),
+        records_(
+            chunked_ ? ttnn::Tensor()
+                     : zeros(
+                           env,
+                           kHeadRows,
+                           static_cast<int>(dense::kHeadRecordWords),
+                           ttnn::DataType::UINT32,
+                           ttnn::Layout::ROW_MAJOR)),
         readback_(
-            env.shape, vocab_, chunked_ ? head_logits_ : logits_rm_, argmax_out_, chunked_ ? nullptr : &argmax_rows_) {
+            env.shape,
+            vocab_,
+            chunked_ ? head_logits_ : logits_rm_,
+            chunked_ ? &argmax_out_ : nullptr,
+            chunked_ ? nullptr : &records_),
+        head_x_host_(
+            (!chunked_ && !env.host_head_bf16.empty())
+                ? static_cast<std::size_t>(kHeadRows) * static_cast<std::size_t>(env.args.hidden_size)
+                : 0),
+        x_row_fp32_((!chunked_ && !env.host_head_bf16.empty()) ? static_cast<std::size_t>(env.args.hidden_size) : 0) {
         // The chunks' outputs are page views of logits_ (chunk c at tile column c · chunk, the padding last), so the
         // vocabulary is its first pages: no slice, no concat.
         const std::uint32_t chunk = matmul_.plan().chunk_tiles * 32;
@@ -124,20 +152,39 @@ public:
         }
     }
 
+    ttnn::Tensor* input() override { return chunked_ ? nullptr : &head_x_; }
+
     void run(int layer) override {
         Buffers& b = env_.buffers;
         filled_step_.reset();
-        const ttnn::Tensor& head_row = env_.tables.tensor("head_row");
+        logits_step_.reset();
+        head_x_read_step_.reset();
         if (chunked_) {
             // The chunk's last valid row into row 0; rows 1-31 stay zero from the allocation.
+            const ttnn::Tensor& head_row = env_.tables.tensor("head_row");
             ops::write_tile_rows(ttnn::untilize(b.attn_x), head_row, head_x_);
+            matmul_.run(head_x_, chunks_, outs_);
+            point("logits", layer, vocab_view_, 1);
+            ops::read_tile_rows(vocab_view_, rows_.front(), head_logits_);
+            ttnn::argmax(head_logits_, -1, true, std::nullopt, std::nullopt, argmax_out_);
+            point("argmax", layer, argmax_out_, 1);
+            return;
         }
-        matmul_.run(chunked_ ? head_x_ : b.attn_x, chunks_, outs_);
-        point("logits", layer, vocab_view_, chunked_ ? 1 : env_.shape.rows);
-        // Only the head row leaves the TILE logits inside H; logits_rm is filled outside H when a step reads it.
-        ops::read_tile_rows(vocab_view_, chunked_ ? rows_.front() : head_row, head_logits_);
-        ttnn::argmax(head_logits_, -1, true, std::nullopt, std::nullopt, argmax_out_);
-        point("argmax", layer, argmax_out_, 1);
+        const ttnn::Tensor& head_rows = env_.tables.tensor("head_rows");
+        const bool write_logits = (env_.shape.variant == 1) || (env_.shape.points != nullptr);
+        ops::head_topk(
+            head_x_,
+            chunks_,
+            head_rows,
+            static_cast<std::uint32_t>(vocab_),
+            static_cast<std::uint32_t>(dense::kHeadTopk),
+            records_,
+            write_logits ? std::optional<ttnn::Tensor>(logits_) : std::nullopt,
+            head_topk_cfg());
+        if (write_logits) {
+            logits_step_ = env_.shape.step;
+            point("logits", layer, vocab_view_, env_.shape.rows);
+        }
     }
 
     std::span<const float> logits(const dense::Step& step) override {
@@ -148,10 +195,38 @@ public:
     }
     void sample(std::span<const dense::RowSample> entries, const dense::SampleReads& reads, std::span<std::int32_t> out)
         override {
-        if (reads.rows_argmax || reads.logit_count > 0) {
-            fill();
+        if (chunked_) {
+            if (reads.logit_count > 0) {
+                fill();
+            }
+            readback_.sample(entries, reads, out);
+            return;
         }
-        readback_.sample(entries, reads, out);
+        if (env_.host_head_bf16.empty()) {
+            readback_.sample(entries, reads, out, [this] { fill(); });
+            return;
+        }
+        const auto hidden = static_cast<std::size_t>(env_.args.hidden_size);
+        readback_.sample(
+            entries,
+            reads,
+            out,
+            [this] { fill(); },
+            [this, hidden](int row, dense::HeadRecord& rec) {
+                if (head_x_read_step_ != env_.shape.step) {
+                    const std::size_t bytes = head_x_host_.size() * sizeof(std::uint16_t);
+                    perf::count_readback(env_.shape.breakdown, bytes);
+                    const perf::Scope read(env_.shape.breakdown, perf::Part::sync, perf::SubPart::sync_head_read);
+                    ttnn::copy_to_host(
+                        env_.device.mesh_command_queue(0),
+                        head_x_,
+                        reinterpret_cast<std::byte*>(head_x_host_.data()),
+                        tt::tt_metal::BufferRegion(0, bytes));
+                    head_x_read_step_ = env_.shape.step;
+                }
+                dense::unpack_bf16_tile_row(head_x_host_, row, hidden, x_row_fp32_);
+                dense::rescore_head_record_fp32(rec, x_row_fp32_, env_.host_head_bf16, hidden);
+            });
     }
     void warm() override {
         if (!chunked_) {
@@ -164,6 +239,7 @@ public:
             throw std::logic_error("qwen4 head: run_drafter requires R == 32");
         }
         filled_step_.reset();
+        logits_step_.reset();
         const auto T = static_cast<std::uint32_t>(slots);
         if (slots < 1 || slots > kHeadRows) {
             throw std::invalid_argument("qwen4 head: run_drafter slots out of range");
@@ -242,12 +318,44 @@ private:
             &env.device);
     }
 
+    ops::HeadTopkConfig head_topk_cfg() const {
+        ops::HeadTopkConfig cfg;
+        const auto dt = chunks_.front().dtype();
+        if (dt == ttnn::DataType::BFLOAT8_B) {
+            cfg.fidelity = tt::tt_metal::MathFidelity::HiFi2;
+        } else if (dt == ttnn::DataType::BFLOAT4_B) {
+            cfg.fidelity = tt::tt_metal::MathFidelity::LoFi;
+        }
+        return cfg;
+    }
+
+    // R 32: eager head_topk logits pass on head_x_ if H ran H_ids and a step needs full logits.
+    void ensure_logits() {
+        if (chunked_ || env_.shape.h_logits || logits_step_ == env_.shape.step) {
+            return;
+        }
+        const perf::Scope dispatch(env_.shape.breakdown, perf::Part::dispatch);
+        const ttnn::Tensor& head_rows = env_.tables.tensor("head_rows");
+        ops::head_topk(
+            head_x_,
+            chunks_,
+            head_rows,
+            static_cast<std::uint32_t>(vocab_),
+            static_cast<std::uint32_t>(dense::kHeadTopk),
+            records_,
+            logits_,
+            head_topk_cfg());
+        perf::count_head_logits_pass(env_.shape.breakdown);
+        logits_step_ = env_.shape.step;
+    }
+
     // R 32: the step's valid rows of the TILE logits into logits_rm, at most once per step (a traced replay skips
     // run() but advances the step). A chunk reads its head row from head_logits_, which H filled.
     void fill() {
         if (chunked_ || filled_step_ == env_.shape.step) {
             return;
         }
+        ensure_logits();
         const int rows = env_.shape.rows;
         if (rows < 1 || rows > kHeadRows) {
             throw std::logic_error("qwen4 head: a step of " + std::to_string(rows) + " rows at R 32");
@@ -279,11 +387,16 @@ private:
     ttnn::Tensor drafter_logits_rm_;   // [1,1,32,drafter_vocab] fp32 ROW_MAJOR: prefix Drafter's; empty when full
     ttnn::Tensor head_logits_;         // [1,1,1,vocab] fp32 ROW_MAJOR: the head row
     ttnn::Tensor argmax_out_;          // [1,1,1,1] u32 ROW_MAJOR: its argmax
-    ttnn::Tensor argmax_rows_;         // [1,1,32,1] u32 ROW_MAJOR: HeadReadback's rows argmax; empty at a chunk
+    ttnn::Tensor argmax_rows_;         // [1,1,32,1] u32 ROW_MAJOR: Drafter's rows argmax; empty at a chunk
+    ttnn::Tensor records_;             // [1,1,32,130] u32 ROW_MAJOR: head_topk records at R 32; empty at chunk
     std::vector<ttnn::Tensor> rows_;   // [32] u32 row_table(n) for n = 1..32 (R 32), n = 1 (a chunk)
     std::optional<std::uint64_t> filled_step_;  // the step fill() last ran at; reset by run()
+    std::optional<std::uint64_t> logits_step_;  // the step logits_ was written at; reset by run()
     int drafter_slots_ = kHeadRows;
     dense::HeadReadback readback_;
+    std::vector<std::uint16_t> head_x_host_;         // § 6C: 128 KiB TILE copy of head_x_ (empty when off)
+    std::vector<float> x_row_fp32_;                  // § 6C: unpacked row of head_x_ (empty when off)
+    std::optional<std::uint64_t> head_x_read_step_;  // step head_x_host_ was read at
 };
 
 // A program whose recipe left the top out: no head buffers.
@@ -305,7 +418,7 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Stage> make_final_mix(StageEnv& env, const Stage* share) {
+std::unique_ptr<Stage> make_final_mix(StageEnv& env, const Stage* share, ttnn::Tensor* head_x) {
     Buffers& b = env.buffers;
     return make_gr_read(
         env,
@@ -314,7 +427,7 @@ std::unique_ptr<Stage> make_final_mix(StageEnv& env, const Stage* share) {
             .weights = "hyper_connection_mixer.",
             .top = true,
             .in = b.streams,
-            .x = &b.attn_x,
+            .x = head_x != nullptr ? head_x : &b.attn_x,
             .x32 = b.attn_x32,
             .post = nullptr,
             .share = share,

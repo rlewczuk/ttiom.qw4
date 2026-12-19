@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "engine/events.hpp"
 #include "engine/request.hpp"
 #include "ttiom/perf/breakdown.hpp"
 
@@ -592,5 +593,50 @@ TEST_SUITE("breakdown") {
         ttiom::perf::count_writes(nullptr, Write::p, 1, 64);
         ttiom::perf::count_readback(nullptr, 64);
         ttiom::perf::count_residency(nullptr, 1, 1);
+    }
+
+    TEST_CASE("head bounded and fallback counters: counted untimed, carried through deltas, sums, and JSON") {
+        using ttiom::perf::HeadFallback;
+        Breakdown b(fake(false));
+        ttiom::perf::count_head_bounded(&b, 3);
+        ttiom::perf::count_head_fallback(&b, HeadFallback::unbounded, 1);
+        ttiom::perf::count_head_logits_pass(&b, 1);
+        const Totals before = b.totals();
+
+        ttiom::perf::count_head_bounded(&b, 5);
+        ttiom::perf::count_head_fallback(&b, HeadFallback::unbounded, 2);
+        ttiom::perf::count_head_fallback(&b, HeadFallback::mask, 3);
+        ttiom::perf::count_head_fallback(&b, HeadFallback::penalty, 4);
+        ttiom::perf::count_head_fallback(&b, HeadFallback::non_finite, 1);
+        ttiom::perf::count_head_fallback(&b, HeadFallback::no_hint, 2);
+        ttiom::perf::count_head_logits_pass(&b, 2);
+
+        ttiom::perf::count_head_bounded(nullptr, 9);
+        ttiom::perf::count_head_fallback(nullptr, HeadFallback::mask, 9);
+        ttiom::perf::count_head_logits_pass(nullptr, 9);
+
+        const Totals d = b.totals() - before;
+        CHECK(d.head_bounded_rows == 5);
+        CHECK(d.head_fallback_rows[static_cast<std::size_t>(HeadFallback::unbounded)] == 2);
+        CHECK(d.head_fallback_rows[static_cast<std::size_t>(HeadFallback::mask)] == 3);
+        CHECK(d.head_fallback_rows[static_cast<std::size_t>(HeadFallback::penalty)] == 4);
+        CHECK(d.head_fallback_rows[static_cast<std::size_t>(HeadFallback::non_finite)] == 1);
+        CHECK(d.head_fallback_rows[static_cast<std::size_t>(HeadFallback::no_hint)] == 2);
+        CHECK(d.head_logits_passes == 2);
+
+        const Totals s = d + before;
+        CHECK(s.head_bounded_rows == 8);
+        CHECK(s.head_fallback_rows[static_cast<std::size_t>(HeadFallback::unbounded)] == 3);
+        CHECK(s.head_logits_passes == 3);
+
+        const nlohmann::json j = ttiom::engine::detail::phase_breakdown(d, {}, 10.0);
+        CHECK(j.at("head_bounded_rows") == 5);
+        CHECK(j.at("head_logits_passes") == 2);
+        const nlohmann::json& fb = j.at("head_fallback_rows");
+        CHECK(fb.at("unbounded") == 2);
+        CHECK(fb.at("mask") == 3);
+        CHECK(fb.at("penalty") == 4);
+        CHECK(fb.at("non_finite") == 1);
+        CHECK(fb.at("no_hint") == 2);
     }
 }

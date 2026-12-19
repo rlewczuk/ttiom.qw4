@@ -24,6 +24,7 @@
 
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
+#include <ttnn/operations/reduction/argmax/argmax.hpp>
 
 #include "alloc_check.hpp"
 #include "dense/sampling.hpp"
@@ -295,42 +296,267 @@ TEST_CASE("head: logits() of marked rows") {
     }
 }
 
-TEST_CASE("head: greedy ties go to the lower id, beside a decoy maximum in the other row") {
-    // A 2-row step at R 32 with hand-made logits: the head row (1) ties at 1.0, row 0 holds a larger decoy at an id
-    // that differs per iteration (a stale fill outside H gives the earlier id), every other logit -1. H's argmax, the
-    // rows argmax and a masked row's logits read are each checked.
+TEST_CASE("head: records greedy ids match host argmax on every valid row; overridden logits reach unbounded reads") {
+    // A 2-row step at R 32: head_topk writes records for both valid rows in one fused op (no intermediate logits
+    // before records), so greedy ids from records match host argmax of the real logits on every row, and overriding
+    // point "logits" reaches logits() / unbounded sampling with no stale fill across iterations.
     t::Driver d(fast(), "s1", t::kTop);
     const auto vocab = static_cast<std::size_t>(t::kVocab);
     const std::span<const std::int32_t> ids(d.golden().tokens());
-    struct Tie {
-        std::int32_t low, high, decoy;
-    };
     const dense::Sampling greedy{.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0};
     const std::vector<std::uint64_t> all_ones((vocab + 63) / 64, ~std::uint64_t{0});
-    for (const Tie tie : {Tie{3, t::kVocab - 1, 500}, Tie{70'000, 70'001, 600}}) {
-        CAPTURE(tie.low);
-        std::vector<float> logits(2 * vocab, -1.0f);
-        logits[static_cast<std::size_t>(tie.decoy)] = 2.0f;
-        logits[vocab + static_cast<std::size_t>(tie.low)] = logits[vocab + static_cast<std::size_t>(tie.high)] = 1.0f;
-        d.value_overrides = {{"logits", t::kTop, [&](const dense::Step&) { return logits; }}};
+    {
         const dense::Step step{
-            .mode = dense::Mode::Prefill, .tokens = ids.subspan(64, 2), .start_pos = 64, .logits = dense::Logits::None};
-        std::vector<std::vector<std::int32_t>> got;
+            .mode = dense::Mode::Prefill, .tokens = ids.subspan(64, 2), .start_pos = 64, .logits = dense::Logits::All};
         d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
             final_and_head(c, nullptr);
+            const std::span<const float> all = c.program.head().logits(c.step);
+            REQUIRE(all.size() == 2 * vocab);
+            const auto host_argmax = [&](int row) {
+                const auto r = all.subspan(static_cast<std::size_t>(row) * vocab, vocab);
+                return static_cast<std::int32_t>(std::max_element(r.begin(), r.end()) - r.begin());
+            };
+            const std::int32_t want0 = host_argmax(0);
+            const std::int32_t want1 = host_argmax(1);
             const std::vector<std::vector<dense::RowSample>> lists{
-                {{.row = 1, .sampling = greedy, .index = 65}},  // H's argmax
-                {{.row = 0, .sampling = greedy, .index = 64},
-                 {.row = 1, .sampling = greedy, .index = 65}},                        // the rows argmax
-                {{.row = 0, .sampling = greedy, .index = 64, .allowed = all_ones}}};  // row 0's logits read
+                {{.row = 1, .sampling = greedy, .index = 65}},
+                {{.row = 0, .sampling = greedy, .index = 64}, {.row = 1, .sampling = greedy, .index = 65}},
+                {{.row = 0, .sampling = greedy, .index = 64, .allowed = all_ones}}};
+            std::vector<std::vector<std::int32_t>> got;
             for (const std::vector<dense::RowSample>& entries : lists) {
                 const dense::SampleReads reads = dense::plan_sample_reads(entries, c.rows, c.program.head_row(), false);
                 std::vector<std::int32_t> out(entries.size(), -1);
                 c.program.head().sample(entries, reads, out);
                 got.push_back(out);
             }
+            CHECK(got == std::vector<std::vector<std::int32_t>>{{want1}, {want0, want1}, {want0}});
         });
-        CHECK(got == std::vector<std::vector<std::int32_t>>{{tie.low}, {tie.decoy, tie.low}, {tie.decoy}});
+    }
+    struct Tie {
+        std::int32_t low, high, decoy;
+    };
+    const dense::Sampling unbounded{.temperature = 0.01f, .top_p = 1.0f, .top_k = 0, .seed = 0};
+    for (const Tie tie : {Tie{3, t::kVocab - 1, 500}, Tie{70'000, 70'001, 600}}) {
+        CAPTURE(tie.low);
+        std::vector<float> logits(2 * vocab, -10.0f);
+        logits[static_cast<std::size_t>(tie.decoy)] = 20.0f;
+        logits[vocab + static_cast<std::size_t>(tie.low)] = logits[vocab + static_cast<std::size_t>(tie.high)] = 10.0f;
+        d.value_overrides = {{"logits", t::kTop, [&](const dense::Step&) { return logits; }}};
+        const dense::Step step{
+            .mode = dense::Mode::Prefill, .tokens = ids.subspan(64, 2), .start_pos = 64, .logits = dense::Logits::None};
+        std::int32_t got_decoy = -1;
+        d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+            final_and_head(c, nullptr);
+            const std::vector<dense::RowSample> entries{{.row = 0, .sampling = unbounded, .index = 64}};
+            const dense::SampleReads reads = dense::plan_sample_reads(entries, c.rows, c.program.head_row(), false);
+            c.program.head().sample(entries, reads, std::span(&got_decoy, 1));
+        });
+        CHECK(got_decoy == tie.decoy);
+    }
+}
+
+TEST_CASE("head: H_ids skips logits write; H_logits avoids eager pass; second run allocates nothing") {
+    t::Driver d(fast(), "s1", t::kTop);
+    q::Program& p = d.program(t::kDecodeR);
+    dense::ShapeEnv& env = d.env(t::kDecodeR);
+    const std::span<const std::int32_t> ids(d.golden().tokens());
+    const dense::Step step{
+        .mode = dense::Mode::Decode, .tokens = ids.subspan(64, 1), .start_pos = 64, .logits = dense::Logits::None};
+    p.tables(std::span(&step, 1));
+    p.write_tables(0);
+    env.rows = 1;
+    env.points = nullptr;
+    ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.timed = false});
+    env.breakdown = &bd;
+
+    const dense::Sampling greedy{.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0};
+    const dense::Sampling bounded{.temperature = 0.7f, .top_p = 0.95f, .top_k = 20, .seed = 7};
+    const dense::Sampling unbounded{.temperature = 0.7f, .top_p = 0.95f, .top_k = 0, .seed = 7};
+    const std::vector<dense::RowSample> g_ent{{.row = 0, .sampling = greedy, .index = 64}};
+    const std::vector<dense::RowSample> b_ent{{.row = 0, .sampling = bounded, .index = 64}};
+    const std::vector<dense::RowSample> u_ent{{.row = 0, .sampling = unbounded, .index = 64}};
+    const dense::SampleReads g_reads = dense::plan_sample_reads(g_ent, 1, 0, false);
+    const dense::SampleReads b_reads = dense::plan_sample_reads(b_ent, 1, 0, false);
+    const dense::SampleReads u_reads = dense::plan_sample_reads(u_ent, 1, 0, false);
+    std::int32_t id = -1;
+
+    // 1. H_ids: greedy + bounded sample do zero eager logits passes and allocate nothing on a second run.
+    const auto run_h_ids = [&] {
+        env.variant = 0;
+        env.h_logits = false;
+        ++env.step;
+        p.head().run(q::kTopLayer);
+        p.head().sample(g_ent, g_reads, std::span(&id, 1));
+        p.head().sample(b_ent, b_reads, std::span(&id, 1));
+    };
+    run_h_ids();
+    CHECK(bd.totals().head_logits_passes == 0);
+    CHECK(bd.totals().head_bounded_rows == 1);
+    ttiom::test::dense::expect_no_allocation(ttiom::test::dense::device(), run_h_ids);
+    CHECK(bd.totals().head_logits_passes == 0);
+
+    // 2. H_ids followed by unbounded sample triggers exactly 1 eager logits pass and counts no_hint.
+    env.variant = 0;
+    env.h_logits = false;
+    ++env.step;
+    p.head().run(q::kTopLayer);
+    const auto before_fb = bd.totals();
+    p.head().sample(u_ent, u_reads, std::span(&id, 1));
+    const auto d_fb = bd.totals() - before_fb;
+    CHECK(d_fb.head_logits_passes == 1);
+    CHECK(d_fb.head_fallback_rows[static_cast<std::size_t>(ttiom::perf::HeadFallback::no_hint)] == 1);
+
+    // 3. H_logits followed by unbounded sample runs 0 eager logits passes and allocates nothing on a second run.
+    const auto run_h_logits = [&] {
+        env.variant = 1;
+        env.h_logits = true;
+        ++env.step;
+        p.head().run(q::kTopLayer);
+        p.head().sample(u_ent, u_reads, std::span(&id, 1));
+    };
+    const auto before_hl = bd.totals();
+    run_h_logits();
+    const auto d_hl = bd.totals() - before_hl;
+    CHECK(d_hl.head_logits_passes == 0);
+    CHECK(d_hl.head_fallback_rows[static_cast<std::size_t>(ttiom::perf::HeadFallback::no_hint)] == 0);
+    ttiom::test::dense::expect_no_allocation(ttiom::test::dense::device(), run_h_logits);
+    env.breakdown = nullptr;
+    env.variant = 0;
+    env.h_logits = false;
+}
+
+TEST_CASE("head: 1-row decode and 4-row Verify Window bounded grid equals eager logits pass and ttnn::argmax") {
+    t::Driver d(fast(), "s1", t::kTop);
+    const auto vocab = static_cast<std::size_t>(t::kVocab);
+    const std::size_t mask_words = (vocab + 63) / 64;
+    const std::span<const std::int32_t> ids(d.golden().tokens());
+
+    // Build masks: none, 1 id, 50 ids, 90% of ids.
+    std::vector<std::uint64_t> mask_90(mask_words, 0);
+    for (std::size_t i = 0; i < vocab; ++i) {
+        if ((i % 10) != 0) {
+            mask_90[i / 64] |= std::uint64_t{1} << (i % 64);
+        }
+    }
+
+    constexpr std::array<float, 2> kTemps{0.0f, 0.7f};
+    constexpr std::array<std::int32_t, 3> kTopKs{1, 20, 64};
+    constexpr std::array<float, 3> kTopPs{1.0f, 0.95f, 0.8f};
+    constexpr std::array<float, 5> kPens{-2.0f, -0.5f, 0.5f, 1.5f, 2.0f};
+
+    for (const int n_rows : {1, 4}) {
+        CAPTURE(n_rows);
+        const dense::Step step{
+            .mode = n_rows == 1 ? dense::Mode::Decode : dense::Mode::Score,
+            .tokens = ids.subspan(64, static_cast<std::size_t>(n_rows)),
+            .start_pos = 64,
+            .logits = dense::Logits::All};
+        d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+            q::Program& p = c.program;
+            dense::ShapeEnv& env = d.env(t::kDecodeR);
+            c.write(p.buffers().streams, c.golden_at(39, "out"));
+            env.points = nullptr;
+            env.variant = 0;
+            env.h_logits = false;
+            p.slots().final_mix->run(q::kTopLayer);
+            p.head().run(q::kTopLayer);
+
+            // 1. Greedy ids of all valid rows via H_ids records.
+            std::vector<dense::RowSample> greedy_entries;
+            for (int r = 0; r < n_rows; ++r) {
+                greedy_entries.push_back({.row = r, .sampling = {.temperature = 0.0f}, .index = 64 + r});
+            }
+            const dense::SampleReads g_reads = dense::plan_sample_reads(greedy_entries, n_rows, n_rows - 1, false);
+            std::vector<std::int32_t> greedy_ids(static_cast<std::size_t>(n_rows), -1);
+            p.head().sample(greedy_entries, g_reads, greedy_ids);
+
+            // 2. Force eager logits pass and verify greedy ids equal ttnn::argmax over eager pass's logits.
+            const std::span<const float> eager_span = p.head().logits(step);
+            REQUIRE(eager_span.size() == static_cast<std::size_t>(n_rows) * vocab);
+            std::vector<float> eager_logits(eager_span.begin(), eager_span.end());
+            ttnn::Tensor eager_dev = ttnn::Tensor::from_vector(
+                eager_logits,
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1, 1, static_cast<std::uint32_t>(n_rows), static_cast<std::uint32_t>(vocab)}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::FLOAT32,
+                        tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                        tt::tt_metal::MemoryConfig{})),
+                &ttiom::test::dense::device());
+            ttnn::Tensor am_dev = ttnn::argmax(eager_dev, -1, true);
+            const std::vector<std::uint32_t> am_host = am_dev.to_vector<std::uint32_t>();
+            REQUIRE(am_host.size() == static_cast<std::size_t>(n_rows));
+            for (int r = 0; r < n_rows; ++r) {
+                CHECK(
+                    greedy_ids[static_cast<std::size_t>(r)] ==
+                    static_cast<std::int32_t>(am_host[static_cast<std::size_t>(r)]));
+            }
+
+            // 3. Re-run H_ids and check the full sampling grid (temp, top_k, top_p, masks, penalties) matches
+            // eager_logits.
+            ++env.step;
+            p.head().run(q::kTopLayer);
+            std::vector<std::uint64_t> mask_1(mask_words, 0);
+            mask_1[static_cast<std::size_t>(greedy_ids[0]) / 64] |= std::uint64_t{1}
+                                                                    << (static_cast<std::size_t>(greedy_ids[0]) % 64);
+            std::vector<std::uint64_t> mask_50(mask_words, 0);
+            for (int j = 0; j < 50; ++j) {
+                const std::size_t id =
+                    (static_cast<std::size_t>(greedy_ids[0]) + static_cast<std::size_t>(j) * 7) % vocab;
+                mask_50[id / 64] |= std::uint64_t{1} << (id % 64);
+            }
+            const std::array<std::span<const std::uint64_t>, 4> masks{{{}, mask_1, mask_50, mask_90}};
+            std::vector<dense::TokenCount> counts;
+            for (int r = 0; r < n_rows; ++r) {
+                counts.push_back({greedy_ids[static_cast<std::size_t>(r)], 2});
+            }
+            std::sort(counts.begin(), counts.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+            counts.erase(
+                std::unique(counts.begin(), counts.end(), [](const auto& a, const auto& b) { return a.id == b.id; }),
+                counts.end());
+
+            int grid_idx = 0;
+            for (const float temp : kTemps) {
+                for (const std::int32_t top_k : kTopKs) {
+                    for (const float top_p : kTopPs) {
+                        const dense::Sampling samp{
+                            .temperature = temp,
+                            .top_p = top_p,
+                            .top_k = temp == 0.0f ? 0 : top_k,
+                            .seed = static_cast<std::uint64_t>(100 + grid_idx)};
+                        const auto mask = masks[static_cast<std::size_t>(grid_idx) % masks.size()];
+                        const float pres =
+                            (grid_idx % 3 == 0) ? 0.0f : kPens[static_cast<std::size_t>(grid_idx) % kPens.size()];
+                        const float freq =
+                            (grid_idx % 4 == 0) ? 0.0f : kPens[(static_cast<std::size_t>(grid_idx) / 2) % kPens.size()];
+                        const dense::Penalties pen{
+                            .presence = pres,
+                            .frequency = freq,
+                            .counts = (pres != 0.0f || freq != 0.0f) ? std::span<const dense::TokenCount>(counts)
+                                                                     : std::span<const dense::TokenCount>{}};
+                        std::vector<dense::RowSample> entries;
+                        for (int r = 0; r < n_rows; ++r) {
+                            entries.push_back(
+                                {.row = r,
+                                 .sampling = samp,
+                                 .index = 64 + grid_idx + r,
+                                 .allowed = mask,
+                                 .penalties = pen});
+                        }
+                        const dense::SampleReads reads = dense::plan_sample_reads(entries, n_rows, n_rows - 1, false);
+                        std::vector<std::int32_t> got(static_cast<std::size_t>(n_rows), -1);
+                        p.head().sample(entries, reads, got);
+                        for (int r = 0; r < n_rows; ++r) {
+                            const auto row = std::span<const float>(eager_logits)
+                                                 .subspan(static_cast<std::size_t>(r) * vocab, vocab);
+                            const std::int32_t want = dense::sample_logits(row, samp, 64 + grid_idx + r, mask, pen);
+                            CHECK(got[static_cast<std::size_t>(r)] == want);
+                        }
+                        ++grid_idx;
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -356,7 +582,7 @@ TEST_CASE("final mix and head: a second run allocates nothing (R 32 and 512), no
     const std::vector<dense::RowSample> entries{
         {.row = 0, .sampling = greedy, .index = 64}, {.row = 31, .sampling = greedy, .index = 95}};
     const dense::SampleReads reads = dense::plan_sample_reads(entries, 32, 31, false);
-    REQUIRE(reads.rows_argmax);
+    REQUIRE(reads.ids_from == dense::SampleReads::From::records);
     std::vector<std::int32_t> out(entries.size());
     env.rows = 32;
     const std::function<void()> read = [&] {
@@ -367,6 +593,144 @@ TEST_CASE("final mix and head: a second run allocates nothing (R 32 and 512), no
     };
     read();
     ttiom::test::dense::expect_no_allocation(ttiom::test::dense::device(), read);
+}
+
+TEST_CASE("head § 6C shortlist + exact FP32 CPU rescore (bfp8 and bfp4) model smoke test") {
+    // Standalone final_mix (without gr_write_ffn(39)) needs points != nullptr so FusedGrRead runs hc_norm on streams.
+    struct NormPointSink final : dense::PointSink {
+        void step_begin(const dense::Step&) override {}
+        bool runs_layer(int) const override { return true; }
+        void at_point(std::string_view, int, ttnn::Tensor&, int, const dense::PointMap*) override {}
+        void step_end() override {}
+    } norm_sink;
+
+    t::Driver d(fast(), "s1", t::kTop);
+    const auto vocab = static_cast<std::size_t>(t::kVocab);
+    const std::span<const std::int32_t> ids(d.golden().tokens());
+
+    // Reference exact BF16 greedy ids for 1-row decode and 4-row Verify Window on golden layer-39 output.
+    std::map<int, std::vector<std::int32_t>> ref_greedy;
+    for (const int n_rows : {1, 4}) {
+        const dense::Step step{
+            .mode = n_rows == 1 ? dense::Mode::Decode : dense::Mode::Score,
+            .tokens = ids.subspan(64, static_cast<std::size_t>(n_rows)),
+            .start_pos = 64,
+            .logits = dense::Logits::None};
+        d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+            dense::ShapeEnv& env = d.env(t::kDecodeR);
+            c.write(c.program.buffers().streams, c.golden_at(39, "out"));
+            env.variant = 0;
+            env.h_logits = false;
+            env.points = &norm_sink;
+            c.program.slots().final_mix->run(q::kTopLayer);
+            env.points = nullptr;
+            c.program.head().run(q::kTopLayer);
+            std::vector<dense::RowSample> entries;
+            for (int r = 0; r < n_rows; ++r) {
+                entries.push_back({.row = r, .sampling = {.temperature = 0.0f}, .index = 64 + r});
+            }
+            const dense::SampleReads reads = dense::plan_sample_reads(entries, n_rows, n_rows - 1, false);
+            std::vector<std::int32_t> out(static_cast<std::size_t>(n_rows), -1);
+            c.program.head().sample(entries, reads, out);
+            ref_greedy[n_rows] = std::move(out);
+        });
+    }
+
+    for (const char* mode : {"bfp8", "bfp4"}) {
+        CAPTURE(mode);
+        dense::Config cfg;
+        cfg.context_length = 4'096;
+        cfg.chunk_tokens = 2048;
+        cfg.sessions = 1;
+        cfg.gr_fused = true;
+        cfg.head_shortlist_rescore = mode;
+        q::Recipe recipe(
+            fast().gguf(),
+            cfg,
+            q::Precision{},
+            q::RecipeOptions{.layers = std::vector<int>{}, .top = true, .allocate_state = false});
+        dense::MemoryReport report;
+        const dense::Context ctx{.device = ttiom::test::dense::device(), .gguf = &fast().gguf()};
+        recipe.load(ctx, report);
+        REQUIRE(recipe.host_head_bf16().size() == vocab * static_cast<std::size_t>(recipe.args().hidden_size));
+        CHECK(report.weights > 0);
+
+        // Coexistence regression test: R = 32 decode Program holds FusedGrScratch L1 buffers while R = 2048 chunk
+        // Program runs head_only() (ds::Linear::run_sharded), as in Runtime::capture() under qwen4.gr.fused=true.
+        dense::ShapeEnv env{.device = ttiom::test::dense::device(), .R = t::kDecodeR, .config = cfg};
+        auto prog = recipe.program(env);
+        prog->head().warm();
+        {
+            dense::ShapeEnv chunk_env{.device = ttiom::test::dense::device(), .R = cfg.chunk_tokens, .config = cfg};
+            auto chunk_prog = recipe.program(chunk_env);
+            const dense::Step chunk_step{
+                .mode = dense::Mode::Score,
+                .tokens = ids.subspan(0, 64),
+                .start_pos = 0,
+                .logits = dense::Logits::Last};
+            chunk_prog->tables(std::span(&chunk_step, 1));
+            chunk_prog->write_tables(0);
+            chunk_env.rows = 64;
+            ++chunk_env.step;
+            chunk_prog->head_only();
+            const std::span<const float> chunk_logits = chunk_prog->head().logits(chunk_step);
+            CHECK(chunk_logits.size() == vocab);
+        }
+
+        for (const int n_rows : {1, 4}) {
+            CAPTURE(n_rows);
+            const dense::Step step{
+                .mode = n_rows == 1 ? dense::Mode::Decode : dense::Mode::Score,
+                .tokens = ids.subspan(64, static_cast<std::size_t>(n_rows)),
+                .start_pos = 64,
+                .logits = dense::Logits::None};
+            prog->tables(std::span(&step, 1));
+            prog->write_tables(0);
+            env.rows = n_rows;
+            env.variant = 0;
+            env.h_logits = false;
+            ++env.step;
+            // Write golden layer-39 output into streams via the driver's helper on the same device.
+            d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+                c.write(prog->buffers().streams, c.golden_at(39, "out"));
+            });
+            ttiom::perf::Breakdown bd;
+            env.breakdown = &bd;
+            env.points = &norm_sink;
+            prog->slots().final_mix->run(q::kTopLayer);
+            env.points = nullptr;
+            prog->head().run(q::kTopLayer);
+
+            // Greedy: shortlist + exact FP32 CPU rescore matches exact BF16 greedy ids.
+            std::vector<dense::RowSample> greedy_entries;
+            for (int r = 0; r < n_rows; ++r) {
+                greedy_entries.push_back({.row = r, .sampling = {.temperature = 0.0f}, .index = 64 + r});
+            }
+            const dense::SampleReads g_reads = dense::plan_sample_reads(greedy_entries, n_rows, n_rows - 1, false);
+            std::vector<std::int32_t> got_greedy(static_cast<std::size_t>(n_rows), -1);
+            prog->head().sample(greedy_entries, g_reads, got_greedy);
+            CHECK(got_greedy == ref_greedy.at(n_rows));
+
+            // Sampled (top_k = 20): bounded path succeeds with 0 eager logits passes.
+            std::vector<dense::RowSample> samp_entries;
+            for (int r = 0; r < n_rows; ++r) {
+                samp_entries.push_back(
+                    {.row = r,
+                     .sampling = {.temperature = 0.7f, .top_p = 0.95f, .top_k = 20, .seed = 42},
+                     .index = 64 + r});
+            }
+            const dense::SampleReads s_reads = dense::plan_sample_reads(samp_entries, n_rows, n_rows - 1, false);
+            std::vector<std::int32_t> got_samp(static_cast<std::size_t>(n_rows), -1);
+            prog->head().sample(samp_entries, s_reads, got_samp);
+            for (int r = 0; r < n_rows; ++r) {
+                CHECK(got_samp[static_cast<std::size_t>(r)] >= 0);
+                CHECK(static_cast<std::size_t>(got_samp[static_cast<std::size_t>(r)]) < vocab);
+            }
+            CHECK(bd.totals().head_bounded_rows >= static_cast<std::uint64_t>(n_rows));
+            CHECK(bd.totals().head_logits_passes == 0);
+            env.breakdown = nullptr;
+        }
+    }
 }
 
 TEST_CASE("segments A_1–B_3 chained with stand-ins") {

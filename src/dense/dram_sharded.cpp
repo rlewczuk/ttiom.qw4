@@ -28,7 +28,7 @@ using tt::tt_metal::ShardSpec;
 using tt::tt_metal::TensorMemoryLayout;
 
 constexpr std::uint32_t kTile = 32;
-constexpr std::uint64_t kBf16Tile = 2048, kFp32Tile = 4096, kBfp8Tile = 1088;
+constexpr std::uint64_t kBf16Tile = 2048, kFp32Tile = 4096, kBfp8Tile = 1088, kBfp4Tile = 576;
 
 std::uint64_t tile_bytes(ttnn::DataType t) {
     switch (t) {
@@ -42,7 +42,8 @@ std::uint64_t in1_tile_bytes(ttnn::DataType t) {
     switch (t) {
         case ttnn::DataType::BFLOAT16: return kBf16Tile;
         case ttnn::DataType::BFLOAT8_B: return kBfp8Tile;
-        default: throw std::invalid_argument("ds: only bf16 and bfp8_b weights are planned");
+        case ttnn::DataType::BFLOAT4_B: return kBfp4Tile;
+        default: throw std::invalid_argument("ds: only bf16, bfp8_b and bfp4_b weights are planned");
     }
 }
 
