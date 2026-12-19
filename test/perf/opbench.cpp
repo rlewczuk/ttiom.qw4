@@ -122,6 +122,7 @@
 #include "ttiom/ops/qsa_index_prep.hpp"
 #include "ttiom/ops/qsa_out_gate.hpp"
 #include "ttiom/ops/qsa_prep.hpp"
+#include "ttiom/ops/qsa_proj.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 #include "ttiom/ops/untilize_row_scatter.hpp"
@@ -4762,6 +4763,330 @@ void add_qsa_prep(Table& t) {
     t.push_back({"qsa_prep/m32", 200, 0.0, [=](ttnn::MeshDevice& d) { return make_case(d, 32U); }});
 }
 
+void add_qsa_proj(Table& t) {
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::gr_up_mix_output_l1_memory_config;
+    using ttiom::ops::qsa_proj;
+    using ttiom::ops::qsa_proj_weight_memory_config;
+    using ttiom::ops::QsaProjBlock;
+    using ttiom::ops::QsaProjConfig;
+    using ttiom::ops::QsaProjKind;
+    using ttiom::ops::QsaProjOutputs;
+
+    constexpr std::uint32_t K = 2048;
+    constexpr std::uint32_t N_QG = 8192;
+    constexpr std::uint32_t N_K = 512;
+    constexpr std::uint32_t N_V = 512;
+    constexpr std::uint32_t N_IX = 640;
+    constexpr std::uint32_t kLayers = 10;
+    constexpr int kDecodeReps = 30;
+    constexpr int kPrefillReps = 10;
+    constexpr std::uint32_t kPrefillR = 512;
+
+    // Useful weight bytes per QSA layer (unpadded): 64 * (256 + 16 + 16 + 20) = 64 * 308 tiles.
+    constexpr double kBf16Bytes = 64.0 * 308.0 * 2048.0;                                    // 40,370,176 B (40.37 MB)
+    constexpr double kBfp8Bytes = 64.0 * 308.0 * 1088.0;                                    // 21,446,656 B (21.45 MB)
+    constexpr double kBfp4Bytes = 64.0 * 308.0 * 576.0;                                     // 11,354,112 B (11.35 MB)
+    constexpr double kMixedBytes = 64.0 * 256.0 * 1088.0 + 64.0 * (16 + 16 + 20) * 2048.0;  // 24,641,536 B (24.64 MB)
+
+    struct QsaDecodeSpec {
+        DataType x_dt;
+        bool x_l1;
+        std::array<DataType, 4> w_dts;
+        std::array<MathFidelity, 4> fids;
+        double bytes;
+    };
+
+    auto make_decode = [](ttnn::MeshDevice& dev, const QsaDecodeSpec& spec) -> Case {
+        const auto info = dense_stream_device_info(dev);
+        const MemoryConfig mc_qg = qsa_proj_weight_memory_config(QsaProjKind::QGate, K, N_QG, info, dev);
+        const MemoryConfig mc_k = qsa_proj_weight_memory_config(QsaProjKind::K, K, N_K, info, dev);
+        const MemoryConfig mc_v = qsa_proj_weight_memory_config(QsaProjKind::V, K, N_V, info, dev);
+        const MemoryConfig mc_ix = qsa_proj_weight_memory_config(QsaProjKind::IndexQK, K, N_IX, info, dev);
+
+        const std::uint32_t copies = capped_copies(dev, kLayers, spec.bytes);
+        struct LayerW {
+            Tensor qg, k, v, ix;
+        };
+        auto layers = std::make_shared<std::vector<LayerW>>();
+        layers->reserve(copies);
+        for (std::uint32_t i = 0; i < copies; ++i) {
+            layers->push_back(LayerW{
+                .qg = zeros(dev, {32U * 32U, info.banks * K}, spec.w_dts[0], Layout::TILE, mc_qg),
+                .k = zeros(dev, {2U * 32U, info.banks * K}, spec.w_dts[1], Layout::TILE, mc_k),
+                .v = zeros(dev, {2U * 32U, info.banks * K}, spec.w_dts[2], Layout::TILE, mc_v),
+                .ix = zeros(dev, {3U * 32U, info.banks * K}, spec.w_dts[3], Layout::TILE, mc_ix),
+            });
+        }
+
+        const MemoryConfig x_mc = spec.x_l1 ? gr_up_mix_output_l1_memory_config(info, spec.x_dt) : MemoryConfig{};
+        const Tensor x = zeros(dev, {R, K}, spec.x_dt, Layout::TILE, x_mc);
+        const QsaProjOutputs out{
+            .q = zeros(dev, {R, 4096U}, DataType::FLOAT32),
+            .gate = zeros(dev, {R, 4096U}, DataType::FLOAT32),
+            .k = zeros(dev, {R, N_K}, DataType::FLOAT32),
+            .v = zeros(dev, {R, N_V}, DataType::BFLOAT16),
+            .ix_qk = zeros(dev, {R, N_IX}, DataType::FLOAT32),
+        };
+        const Tensor live_tbl = Tensor::from_vector(
+            std::vector<std::uint32_t>{1U},
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1}),
+                tt::tt_metal::TensorLayout(
+                    DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+            &dev);
+
+        const auto cursor = std::make_shared<std::size_t>(0);
+        return Case{.run = [=] {
+            const std::size_t idx = (*cursor)++ % copies;
+            const LayerW& lw = (*layers)[idx];
+            const std::array<QsaProjBlock, 4> blks{{
+                {.kind = QsaProjKind::QGate, .weight = &lw.qg, .fidelity = spec.fids[0]},
+                {.kind = QsaProjKind::K, .weight = &lw.k, .fidelity = spec.fids[1]},
+                {.kind = QsaProjKind::V, .weight = &lw.v, .fidelity = spec.fids[2]},
+                {.kind = QsaProjKind::IndexQK, .weight = &lw.ix, .fidelity = spec.fids[3]},
+            }};
+            qsa_proj(x, blks, out, QsaProjConfig{}, live_tbl);
+        }};
+    };
+
+    t.push_back(Bench{
+        .name = "qsa_proj/bf16-hifi4-l1",
+        .reps = kDecodeReps,
+        .bytes = kBf16Bytes,
+        .make =
+            [=](ttnn::MeshDevice& d) {
+                return make_decode(
+                    d,
+                    QsaDecodeSpec{
+                        .x_dt = DataType::FLOAT32,
+                        .x_l1 = true,
+                        .w_dts = {DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16},
+                        .fids = {MathFidelity::HiFi4, MathFidelity::HiFi4, MathFidelity::HiFi4, MathFidelity::HiFi4},
+                        .bytes = kBf16Bytes,
+                    });
+            },
+    });
+    t.push_back(Bench{
+        .name = "qsa_proj/bf16-hifi4-dram",
+        .reps = kDecodeReps,
+        .bytes = kBf16Bytes,
+        .make =
+            [=](ttnn::MeshDevice& d) {
+                return make_decode(
+                    d,
+                    QsaDecodeSpec{
+                        .x_dt = DataType::FLOAT32,
+                        .x_l1 = false,
+                        .w_dts = {DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16},
+                        .fids = {MathFidelity::HiFi4, MathFidelity::HiFi4, MathFidelity::HiFi4, MathFidelity::HiFi4},
+                        .bytes = kBf16Bytes,
+                    });
+            },
+    });
+    t.push_back(Bench{
+        .name = "qsa_proj/bfp8-hifi2",
+        .reps = kDecodeReps,
+        .bytes = kBfp8Bytes,
+        .make =
+            [=](ttnn::MeshDevice& d) {
+                return make_decode(
+                    d,
+                    QsaDecodeSpec{
+                        .x_dt = DataType::BFLOAT16,
+                        .x_l1 = true,
+                        .w_dts = {DataType::BFLOAT8_B, DataType::BFLOAT8_B, DataType::BFLOAT8_B, DataType::BFLOAT8_B},
+                        .fids = {MathFidelity::HiFi2, MathFidelity::HiFi2, MathFidelity::HiFi2, MathFidelity::HiFi2},
+                        .bytes = kBfp8Bytes,
+                    });
+            },
+    });
+    t.push_back(Bench{
+        .name = "qsa_proj/bfp4-lofi",
+        .reps = kDecodeReps,
+        .bytes = kBfp4Bytes,
+        .make =
+            [=](ttnn::MeshDevice& d) {
+                return make_decode(
+                    d,
+                    QsaDecodeSpec{
+                        .x_dt = DataType::BFLOAT16,
+                        .x_l1 = true,
+                        .w_dts = {DataType::BFLOAT4_B, DataType::BFLOAT4_B, DataType::BFLOAT4_B, DataType::BFLOAT4_B},
+                        .fids = {MathFidelity::LoFi, MathFidelity::LoFi, MathFidelity::LoFi, MathFidelity::LoFi},
+                        .bytes = kBfp4Bytes,
+                    });
+            },
+    });
+    t.push_back(Bench{
+        .name = "qsa_proj/mixed-q8k-bfp8",
+        .reps = kDecodeReps,
+        .bytes = kMixedBytes,
+        .make =
+            [=](ttnn::MeshDevice& d) {
+                return make_decode(
+                    d,
+                    QsaDecodeSpec{
+                        .x_dt = DataType::FLOAT32,
+                        .x_l1 = true,
+                        .w_dts = {DataType::BFLOAT8_B, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16},
+                        .fids = {MathFidelity::HiFi2, MathFidelity::HiFi4, MathFidelity::HiFi4, MathFidelity::HiFi4},
+                        .bytes = kMixedBytes,
+                    });
+            },
+    });
+
+    // Prefill R=512 baseline (separate ttnn::matmul + split_q_gate matching src/model/dense/qsa.cpp) vs fused qsa_proj.
+    t.push_back(Bench{
+        .name = "qsa_proj/prefill-512-today",
+        .reps = kPrefillReps,
+        .bytes = kBf16Bytes,
+        .make = [](ttnn::MeshDevice& dev) -> Case {
+            const auto mm_cfg = matmul_config(MathFidelity::HiFi4);
+            const std::uint32_t copies = capped_copies(dev, kLayers, kBf16Bytes);
+            struct LayerW {
+                Tensor qg, k, v, ix;
+            };
+            auto layers = std::make_shared<std::vector<LayerW>>();
+            layers->reserve(copies);
+            for (std::uint32_t i = 0; i < copies; ++i) {
+                layers->push_back(LayerW{
+                    .qg = zeros(dev, {K, N_QG}, DataType::BFLOAT16),
+                    .k = zeros(dev, {K, N_K}, DataType::BFLOAT16),
+                    .v = zeros(dev, {K, N_V}, DataType::BFLOAT16),
+                    .ix = zeros(dev, {K, N_IX}, DataType::BFLOAT16),
+                });
+            }
+            const Tensor x = zeros(dev, {kPrefillR, K}, DataType::FLOAT32);
+            const Tensor qp = zeros(dev, {kPrefillR, N_QG}, DataType::FLOAT32);
+            const Tensor q = zeros(dev, {kPrefillR, 4096U}, DataType::FLOAT32);
+            const Tensor gate = zeros(dev, {kPrefillR, 4096U}, DataType::FLOAT32);
+            const Tensor k = zeros(dev, {kPrefillR, N_K}, DataType::FLOAT32);
+            const Tensor v = zeros(dev, {kPrefillR, N_V}, DataType::BFLOAT16);
+            const Tensor ix = zeros(dev, {kPrefillR, N_IX}, DataType::FLOAT32);
+
+            const std::uint32_t groups = (kPrefillR / 32U) * 16U;
+            const Tensor all_pv = ttiom::dense::page_view(qp, shape({1, groups, 16, 1024}), 0, Layout::ROW_MAJOR);
+            const Tensor q_pv = ttiom::dense::page_view(q, shape({1, groups, 8, 1024}), 0, Layout::ROW_MAJOR);
+            const Tensor g_pv = ttiom::dense::page_view(gate, shape({1, groups, 8, 1024}), 0, Layout::ROW_MAJOR);
+            const ttsl::SmallVector<std::uint32_t> step{1, 1, 1, 1};
+            const ttsl::SmallVector<std::uint32_t> q_beg{0, 0, 0, 0};
+            const ttsl::SmallVector<std::uint32_t> q_end{1, groups, 8, 1024};
+            const ttsl::SmallVector<std::uint32_t> g_beg{0, 0, 8, 0};
+            const ttsl::SmallVector<std::uint32_t> g_end{1, groups, 16, 1024};
+
+            const auto cursor = std::make_shared<std::size_t>(0);
+            return Case{.run = [=] {
+                const std::size_t idx = (*cursor)++ % copies;
+                const LayerW& lw = (*layers)[idx];
+                ttnn::matmul(
+                    x,
+                    lw.qg,
+                    false,
+                    false,
+                    std::nullopt,
+                    DataType::FLOAT32,
+                    std::nullopt,
+                    std::nullopt,
+                    mm_cfg,
+                    std::nullopt,
+                    std::nullopt,
+                    qp);
+                ttnn::slice(all_pv, q_beg, q_end, step, std::nullopt, q_pv);
+                ttnn::slice(all_pv, g_beg, g_end, step, std::nullopt, g_pv);
+                ttnn::matmul(
+                    x,
+                    lw.k,
+                    false,
+                    false,
+                    std::nullopt,
+                    DataType::FLOAT32,
+                    std::nullopt,
+                    std::nullopt,
+                    mm_cfg,
+                    std::nullopt,
+                    std::nullopt,
+                    k);
+                ttnn::matmul(
+                    x,
+                    lw.v,
+                    false,
+                    false,
+                    std::nullopt,
+                    DataType::BFLOAT16,
+                    std::nullopt,
+                    std::nullopt,
+                    mm_cfg,
+                    std::nullopt,
+                    std::nullopt,
+                    v);
+                ttnn::matmul(
+                    x,
+                    lw.ix,
+                    false,
+                    false,
+                    std::nullopt,
+                    DataType::FLOAT32,
+                    std::nullopt,
+                    std::nullopt,
+                    mm_cfg,
+                    std::nullopt,
+                    std::nullopt,
+                    ix);
+            }};
+        },
+        .rows = kPrefillR,
+    });
+    t.push_back(Bench{
+        .name = "qsa_proj/prefill-512-fused",
+        .reps = kPrefillReps,
+        .bytes = kBf16Bytes,
+        .make = [](ttnn::MeshDevice& dev) -> Case {
+            const auto info = dense_stream_device_info(dev);
+            const MemoryConfig mc_qg = qsa_proj_weight_memory_config(QsaProjKind::QGate, K, N_QG, info, dev);
+            const MemoryConfig mc_k = qsa_proj_weight_memory_config(QsaProjKind::K, K, N_K, info, dev);
+            const MemoryConfig mc_v = qsa_proj_weight_memory_config(QsaProjKind::V, K, N_V, info, dev);
+            const MemoryConfig mc_ix = qsa_proj_weight_memory_config(QsaProjKind::IndexQK, K, N_IX, info, dev);
+
+            const std::uint32_t copies = capped_copies(dev, kLayers, kBf16Bytes);
+            struct LayerW {
+                Tensor qg, k, v, ix;
+            };
+            auto layers = std::make_shared<std::vector<LayerW>>();
+            layers->reserve(copies);
+            for (std::uint32_t i = 0; i < copies; ++i) {
+                layers->push_back(LayerW{
+                    .qg = zeros(dev, {32U * 32U, info.banks * K}, DataType::BFLOAT16, Layout::TILE, mc_qg),
+                    .k = zeros(dev, {2U * 32U, info.banks * K}, DataType::BFLOAT16, Layout::TILE, mc_k),
+                    .v = zeros(dev, {2U * 32U, info.banks * K}, DataType::BFLOAT16, Layout::TILE, mc_v),
+                    .ix = zeros(dev, {3U * 32U, info.banks * K}, DataType::BFLOAT16, Layout::TILE, mc_ix),
+                });
+            }
+            const Tensor x = zeros(dev, {kPrefillR, K}, DataType::FLOAT32);
+            const QsaProjOutputs out{
+                .q = zeros(dev, {kPrefillR, 4096U}, DataType::FLOAT32),
+                .gate = zeros(dev, {kPrefillR, 4096U}, DataType::FLOAT32),
+                .k = zeros(dev, {kPrefillR, N_K}, DataType::FLOAT32),
+                .v = zeros(dev, {kPrefillR, N_V}, DataType::BFLOAT16),
+                .ix_qk = zeros(dev, {kPrefillR, N_IX}, DataType::FLOAT32),
+            };
+            const auto cursor = std::make_shared<std::size_t>(0);
+            return Case{.run = [=] {
+                const std::size_t idx = (*cursor)++ % copies;
+                const LayerW& lw = (*layers)[idx];
+                const std::array<QsaProjBlock, 4> blks{{
+                    {.kind = QsaProjKind::QGate, .weight = &lw.qg, .fidelity = MathFidelity::HiFi4},
+                    {.kind = QsaProjKind::K, .weight = &lw.k, .fidelity = MathFidelity::HiFi4},
+                    {.kind = QsaProjKind::V, .weight = &lw.v, .fidelity = MathFidelity::HiFi4},
+                    {.kind = QsaProjKind::IndexQK, .weight = &lw.ix, .fidelity = MathFidelity::HiFi4},
+                }};
+                qsa_proj(x, blks, out);
+            }};
+        },
+        .rows = kPrefillR,
+    });
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -4772,6 +5097,7 @@ Table benches() {
     add_qsa_index_prep(t);
     add_qsa_out_gate(t);
     add_qsa_prep(t);
+    add_qsa_proj(t);
     add_gr_down(t);
     add_gr_site_deferred(t);
     add_gr_up_mix(t);

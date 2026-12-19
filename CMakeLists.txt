@@ -152,6 +152,7 @@ add_subdirectory(src/ops/qsa_attention)
 add_subdirectory(src/ops/qsa_index_prep)
 add_subdirectory(src/ops/qsa_out_gate)
 add_subdirectory(src/ops/qsa_prep)
+add_subdirectory(src/ops/qsa_proj)
 
 add_executable(ttiom
         app/main.cpp

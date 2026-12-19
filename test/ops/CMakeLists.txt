@@ -529,3 +529,24 @@ target_link_libraries(test_ops_qsa_prep
 ttiom_add_test(NAME op_qsa_prep_host COMMAND test_ops_qsa_prep --test-suite=host LABEL host)
 # Device tests for qsa_prep: Q/K/V accuracy, BFP8_b parity, poison preservation, trace replay, cache, validation.
 ttiom_add_test(NAME op_qsa_prep_device COMMAND test_ops_qsa_prep --test-suite=device LABEL device TIMEOUT 180)
+
+# qsa_proj (015-QW4-PERF/QSA/OP-QSA-PROJ): single-pass coordinated QSA input projection on OP-DENSE-STREAM.
+add_executable(test_ops_qsa_proj
+        test_qsa_proj.cpp
+)
+
+target_include_directories(test_ops_qsa_proj
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_qsa_proj
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_qsa_proj_host COMMAND test_ops_qsa_proj --test-suite=host LABEL host)
+# Device tests for qsa_proj (decode R=32, prefill R=64/512/2048, mixed formats, L1/DRAM x, trace, validation).
+ttiom_add_test(NAME op_qsa_proj_device COMMAND test_ops_qsa_proj --test-suite=device LABEL device TIMEOUT 180)
