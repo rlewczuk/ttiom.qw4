@@ -86,6 +86,11 @@ bool is_l1_width_sharded(const Tensor& t) {
 
 bool is_interleaved(const Tensor& t) { return t.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED; }
 
+bool is_dram_interleaved(const Tensor& t) {
+    return t.memory_config().buffer_type() == BufferType::DRAM &&
+           t.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED;
+}
+
 std::vector<CoreCoord> shard_cores_in_order(const ShardSpec& spec) {
     const bool row_major = (spec.orientation == ShardOrientation::ROW_MAJOR);
     return corerange_to_cores(spec.grid, std::nullopt, row_major);
@@ -98,6 +103,7 @@ struct GrUpMixDeviceOperation {
         bool mirror_dram = false;
         MathFidelity fidelity = MathFidelity::HiFi4;
         std::optional<WeightFormat> weight_format = std::nullopt;
+        std::uint32_t m_tiles = 1;
     };
     struct tensor_args_t {
         const Tensor& act;
@@ -387,9 +393,239 @@ struct GrUpMixDeviceOperation {
         }
     };
 
-    using program_factory_t = std::variant<MultiCore>;
+    struct MultiRow {
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t&) {
+            auto* dev = args.act.device();
+            const DenseStreamDeviceInfo info = dense_stream_device_info(*dev);
+            GrUpMixConfig cfg{
+                .emit_bf16 = attrs.emit_bf16,
+                .emit_fp32 = attrs.emit_fp32,
+                .mirror_dram = attrs.mirror_dram,
+                .fidelity = attrs.fidelity,
+                .weight_format = attrs.weight_format,
+            };
+            const std::optional<ttnn::DataType> mirror_dt =
+                args.x_dram_mirror.has_value() ? std::optional<ttnn::DataType>(args.x_dram_mirror->dtype())
+                                               : std::nullopt;
+            const detail::GrUpMixPlan p =
+                detail::plan_gr_up_mix(info, cfg, args.w_up.dtype(), mirror_dt, attrs.m_tiles);
 
-    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&) {
+            // Partition available compute grid cores into G disjoint 16-core row-sharded groups (group 0 = Direct16c).
+            const std::uint32_t total_grid = info.grid_x * info.grid_y;
+            const std::uint32_t num_groups =
+                std::min<std::uint32_t>({p.m_tiles, std::max<std::uint32_t>(1U, total_grid / p.total_cores), 6U});
+            std::vector<std::vector<CoreCoord>> groups;
+            groups.reserve(num_groups);
+            groups.push_back(p.cores);
+            if (num_groups > 1U) {
+                std::vector<CoreCoord> extras;
+                extras.reserve(total_grid - p.total_cores);
+                for (std::uint32_t y = 0; y < info.grid_y; ++y) {
+                    for (std::uint32_t x = 0; x < info.grid_x; ++x) {
+                        const CoreCoord c{x, y};
+                        if (std::find(p.cores.begin(), p.cores.end(), c) == p.cores.end()) {
+                            extras.push_back(c);
+                        }
+                    }
+                }
+                for (std::uint32_t g = 1U; g < num_groups; ++g) {
+                    const std::size_t off = std::size_t{g - 1U} * p.total_cores;
+                    groups.emplace_back(
+                        extras.begin() + static_cast<std::ptrdiff_t>(off),
+                        extras.begin() + static_cast<std::ptrdiff_t>(off + p.total_cores));
+                }
+            }
+            std::vector<CoreCoord> all_cores;
+            all_cores.reserve(std::size_t{num_groups} * p.total_cores);
+            for (const auto& grp : groups) {
+                all_cores.insert(all_cores.end(), grp.begin(), grp.end());
+            }
+            const CoreRangeSet worker_crs = detail::cores_to_range_set(all_cores);
+
+            const bool out_bf16_dram = attrs.emit_bf16;
+            const bool out_fp32_dram = attrs.emit_fp32;
+            const bool mirror_bf16 = attrs.mirror_dram && args.x_dram_mirror->dtype() == ttnn::DataType::BFLOAT16;
+            const bool mirror_fp32 = attrs.mirror_dram && args.x_dram_mirror->dtype() == ttnn::DataType::FLOAT32;
+
+            constexpr std::uint32_t cb_act = tt::CBIndex::c_0;
+            constexpr std::uint32_t cb_w = tt::CBIndex::c_1;
+            constexpr std::uint32_t cb_xn = tt::CBIndex::c_2;
+            constexpr std::uint32_t cb_part = tt::CBIndex::c_3;
+            constexpr std::uint32_t cb_recv = tt::CBIndex::c_4;
+            constexpr std::uint32_t cb_out_bf16 = tt::CBIndex::c_16;
+            constexpr std::uint32_t cb_out_fp32 = tt::CBIndex::c_17;
+
+            constexpr std::uint32_t sem_recv_0 = 0;
+            constexpr std::uint32_t sem_recv_1 = 1;
+            constexpr std::uint32_t sem_ack_0 = 2;
+            constexpr std::uint32_t sem_ack_1 = 3;
+
+            const tt::DataFormat w_fmt = to_data_format(args.w_up.dtype());
+            const std::uint32_t w_tile = detail::dense_stream_tile_bytes(args.w_up.dtype());
+            constexpr std::uint32_t fp32_tile = 4096U;
+            constexpr std::uint32_t bf16_tile = 2048U;
+
+            ProgramDescriptor desc;
+
+            auto add_cb = [&](std::uint32_t idx, std::uint32_t total_size, tt::DataFormat fmt, std::uint32_t page) {
+                desc.cbs.push_back(CBDescriptor{
+                    .total_size = total_size,
+                    .core_ranges = worker_crs,
+                    .format_descriptors = {{CBFormatDescriptor{
+                        .buffer_index = static_cast<std::uint8_t>(idx),
+                        .data_format = fmt,
+                        .page_size = page,
+                        .tile = std::nullopt,
+                        .face_geometry = std::nullopt}}},
+                    .remote_format_descriptors = {},
+                });
+            };
+
+            add_cb(cb_act, 2U * p.kt * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_w, p.nt_per_core * p.kt * w_tile, w_fmt, w_tile);
+            add_cb(cb_xn, 2U * 16U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_part, 8U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_recv, 2U * 16U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            if (p.pack_bf16) {
+                add_cb(cb_out_bf16, 2U * p.out_tiles_per_core * bf16_tile, tt::DataFormat::Float16_b, bf16_tile);
+            }
+            if (p.pack_fp32) {
+                add_cb(cb_out_fp32, 2U * p.out_tiles_per_core * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            }
+
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_recv_0, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_recv_1, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_ack_0, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_ack_1, .core_ranges = worker_crs, .initial_value = 0});
+
+            // NCRISC (NOC_0): DRAM weight reader (pins full BankLocalNMajor slice once).
+            KernelDescriptor reader;
+            reader.kernel_source = gr_up_mix_kernels::reader_multirow;
+            reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            reader.core_ranges = worker_crs;
+            reader.compile_time_args = {cb_w, p.kt, p.nt_per_core, w_tile};
+            reader.config = ReaderConfigDescriptor{};
+
+            // BRISC (NOC_1): double-buffered act/xn + Phase 1 scatter + Phase 2 recv/ack + DRAM outputs.
+            KernelDescriptor writer;
+            writer.kernel_source = gr_up_mix_kernels::writer_multirow;
+            writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            writer.core_ranges = worker_crs;
+            writer.compile_time_args = {
+                cb_act,
+                cb_xn,
+                cb_part,
+                cb_recv,
+                cb_out_bf16,
+                cb_out_fp32,
+                p.kt,
+                out_bf16_dram ? 1U : 0U,
+                out_fp32_dram ? 1U : 0U,
+                mirror_bf16 ? 1U : 0U,
+                mirror_fp32 ? 1U : 0U,
+                sem_recv_0,
+                sem_recv_1,
+                sem_ack_0,
+                sem_ack_1,
+            };
+
+            const Buffer* act_buf = args.act.buffer();
+            const Buffer* xn_buf = args.xn.buffer();
+            const Buffer* bf16_buf = args.x_bf16_out.has_value() ? args.x_bf16_out->buffer() : act_buf;
+            const Buffer* fp32_buf = args.x_fp32_out.has_value() ? args.x_fp32_out->buffer() : act_buf;
+            const Buffer* mirror_buf = args.x_dram_mirror.has_value() ? args.x_dram_mirror->buffer() : act_buf;
+
+            TensorAccessorArgs(*act_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*xn_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*bf16_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*fp32_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*mirror_buf).append_to(writer.compile_time_args);
+            writer.config = WriterConfigDescriptor{};
+
+            // TRISC: multi-row fused Phase 1 + Phase 2 compute.
+            KernelDescriptor compute;
+            compute.kernel_source = gr_up_mix_kernels::compute_multirow;
+            compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            compute.core_ranges = worker_crs;
+            compute.compile_time_args = {
+                cb_act,
+                cb_w,
+                cb_xn,
+                cb_part,
+                cb_recv,
+                cb_out_bf16,
+                cb_out_fp32,
+                p.pack_bf16 ? 1U : 0U,
+                p.pack_fp32 ? 1U : 0U,
+                p.kt,
+                p.nt_per_core,
+            };
+            ComputeConfigDescriptor cc{
+                .math_fidelity = p.fidelity,
+                .fp32_dest_acc_en = true,
+                .unpack_to_dest_mode = {},
+                .math_approx_mode = false};
+            cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+            cc.unpack_to_dest_mode[cb_xn] = UnpackToDestMode::UnpackToDestFp32;
+            cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+            compute.config = cc;
+
+            const std::uint32_t base_m = p.m_tiles / num_groups;
+            const std::uint32_t rem_m = p.m_tiles % num_groups;
+            for (std::uint32_t g = 0; g < num_groups; ++g) {
+                const std::uint32_t m_count = base_m + (g < rem_m ? 1U : 0U);
+                const std::uint32_t m_start = g * base_m + std::min(g, rem_m);
+                std::vector<CoreCoord> phys(p.total_cores);
+                for (std::uint32_t i = 0; i < p.total_cores; ++i) {
+                    phys[i] = dev->worker_core_from_logical_core(groups[g][i]);
+                }
+
+                for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
+                    const CoreCoord c = groups[g][cid];
+                    reader.emplace_runtime_args(c, {args.w_up.buffer(), p.core_bank[cid], p.core_n_start[cid]});
+
+                    std::vector<std::variant<std::uint32_t, Buffer*>> w_args;
+                    w_args.emplace_back(args.act.buffer());
+                    w_args.emplace_back(args.xn.buffer());
+                    w_args.emplace_back(args.x_bf16_out.has_value() ? args.x_bf16_out->buffer() : args.act.buffer());
+                    w_args.emplace_back(args.x_fp32_out.has_value() ? args.x_fp32_out->buffer() : args.act.buffer());
+                    w_args.emplace_back(
+                        args.x_dram_mirror.has_value() ? args.x_dram_mirror->buffer() : args.act.buffer());
+                    w_args.emplace_back(p.core_stream[cid]);
+                    w_args.emplace_back(p.core_out_u_start[cid]);
+                    w_args.emplace_back(m_start);
+                    w_args.emplace_back(m_count);
+
+                    const std::uint32_t dst_cid_base = p.core_u_start[cid] / p.out_tiles_per_core;
+                    for (std::uint32_t d = 0; d < 4U; ++d) {
+                        w_args.emplace_back(pack_xy(phys[dst_cid_base + d]));
+                    }
+                    const std::uint32_t group = cid / 4U;
+                    for (std::uint32_t s = 0; s < 4U; ++s) {
+                        w_args.emplace_back(pack_xy(phys[4U * s + group]));
+                    }
+
+                    writer.emplace_runtime_args(c, w_args);
+                    compute.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{m_count});
+                }
+            }
+
+            desc.kernels = {std::move(reader), std::move(writer), std::move(compute)};
+            return desc;
+        }
+    };
+
+    using program_factory_t = std::variant<MultiCore, MultiRow>;
+
+    static program_factory_t select_program_factory(const operation_attributes_t& attrs, const tensor_args_t&) {
+        if (attrs.m_tiles > 1U) {
+            return MultiRow{};
+        }
         return MultiCore{};
     }
 
@@ -420,6 +656,11 @@ struct GrUpMixDeviceOperation {
             throw std::invalid_argument("gr_up_mix: x_dram_mirror presence must match cfg.mirror_dram");
         }
 
+        if (attrs.m_tiles == 0U) {
+            throw std::invalid_argument("gr_up_mix: m_tiles must be >= 1");
+        }
+        const std::uint32_t expected_rows = attrs.m_tiles * detail::kGrUpMixTile;
+
         const DenseStreamDeviceInfo info = dense_stream_device_info(*dev);
         GrUpMixConfig cfg{
             .emit_bf16 = attrs.emit_bf16,
@@ -430,7 +671,7 @@ struct GrUpMixDeviceOperation {
         };
         const std::optional<ttnn::DataType> mirror_dt =
             args.x_dram_mirror.has_value() ? std::optional<ttnn::DataType>(args.x_dram_mirror->dtype()) : std::nullopt;
-        const detail::GrUpMixPlan plan = detail::plan_gr_up_mix(info, cfg, args.w_up.dtype(), mirror_dt);
+        const detail::GrUpMixPlan plan = detail::plan_gr_up_mix(info, cfg, args.w_up.dtype(), mirror_dt, attrs.m_tiles);
 
         // Validate w_up against OP-DENSE-STREAM BankLocalNMajor contract for K=256, N=8192.
         DenseStreamConfig ds_cfg;
@@ -463,7 +704,12 @@ struct GrUpMixDeviceOperation {
         if (act_shape[-1] != detail::kGrUpMixK) {
             throw std::invalid_argument("gr_up_mix: act trailing dimension must be 256");
         }
-        if (is_interleaved(args.act)) {
+        if (attrs.m_tiles > 1U) {
+            if (!is_dram_interleaved(args.act) || act_shape[-2] != expected_rows) {
+                throw std::invalid_argument(
+                    "gr_up_mix: multi-row (R > 32) requires DRAM INTERLEAVED act of shape [..., 32*M_tiles, 256]");
+            }
+        } else if (is_interleaved(args.act)) {
             if (act_shape[-2] != detail::kGrUpMixTile) {
                 throw std::invalid_argument("gr_up_mix: interleaved act rows must be 32");
             }
@@ -487,10 +733,14 @@ struct GrUpMixDeviceOperation {
         // Validate xn shape and memory config.
         const auto& xn_shape = args.xn.logical_shape();
         validate_unit_batch_dims(xn_shape, "xn");
-        if (xn_shape[-2] != detail::kGrUpMixTile || xn_shape[-1] != detail::kGrUpMixN) {
-            throw std::invalid_argument("gr_up_mix: xn shape must be [..., 32, 8192]");
+        if (xn_shape[-2] != expected_rows || xn_shape[-1] != detail::kGrUpMixN) {
+            throw std::invalid_argument("gr_up_mix: xn shape must be [..., 32*M_tiles, 8192]");
         }
-        if (is_l1_width_sharded(args.xn)) {
+        if (attrs.m_tiles > 1U) {
+            if (!is_dram_interleaved(args.xn)) {
+                throw std::invalid_argument("gr_up_mix: multi-row (R > 32) requires DRAM INTERLEAVED xn");
+            }
+        } else if (is_l1_width_sharded(args.xn)) {
             const auto& spec = *args.xn.memory_config().shard_spec();
             if (spec.shape[0] != detail::kGrUpMixTile || spec.shape[1] == 0 ||
                 spec.shape[1] % detail::kGrUpMixTile != 0 ||
@@ -514,13 +764,20 @@ struct GrUpMixDeviceOperation {
             }
             const auto& s = t.logical_shape();
             validate_unit_batch_dims(s, name);
-            if (s[-2] != detail::kGrUpMixTile || s[-1] != detail::kGrUpMixOutCols) {
-                throw std::invalid_argument(std::string("gr_up_mix: ") + name + " shape must be [..., 32, 2048]");
+            if (s[-2] != expected_rows || s[-1] != detail::kGrUpMixOutCols) {
+                throw std::invalid_argument(
+                    std::string("gr_up_mix: ") + name + " shape must be [..., 32*M_tiles, 2048]");
             }
             if (t.buffer() == args.act.buffer() || t.buffer() == args.xn.buffer() || t.buffer() == args.w_up.buffer()) {
                 throw std::invalid_argument(std::string("gr_up_mix: ") + name + " must not alias inputs");
             }
-            if (!is_interleaved(t) && t.memory_config() != gr_up_mix_output_l1_memory_config(info, expected_dt)) {
+            if (attrs.m_tiles > 1U) {
+                if (!is_dram_interleaved(t)) {
+                    throw std::invalid_argument(
+                        std::string("gr_up_mix: multi-row (R > 32) requires DRAM INTERLEAVED ") + name);
+                }
+            } else if (
+                !is_interleaved(t) && t.memory_config() != gr_up_mix_output_l1_memory_config(info, expected_dt)) {
                 throw std::invalid_argument(
                     std::string("gr_up_mix: ") + name +
                     " must be INTERLEAVED or match gr_up_mix_output_l1_memory_config");
@@ -548,8 +805,8 @@ struct GrUpMixDeviceOperation {
             }
             const auto& ms = m.logical_shape();
             validate_unit_batch_dims(ms, "x_dram_mirror");
-            if (ms[-2] != detail::kGrUpMixTile || ms[-1] != detail::kGrUpMixOutCols) {
-                throw std::invalid_argument("gr_up_mix: x_dram_mirror shape must be [..., 32, 2048]");
+            if (ms[-2] != expected_rows || ms[-1] != detail::kGrUpMixOutCols) {
+                throw std::invalid_argument("gr_up_mix: x_dram_mirror shape must be [..., 32*M_tiles, 2048]");
             }
             if (m.buffer() == args.act.buffer() || m.buffer() == args.xn.buffer() || m.buffer() == args.w_up.buffer() ||
                 (args.x_bf16_out.has_value() && m.buffer() == args.x_bf16_out->buffer()) ||
@@ -558,6 +815,9 @@ struct GrUpMixDeviceOperation {
             }
         }
         if (args.live_rows_table.has_value()) {
+            if (attrs.m_tiles > 1U) {
+                throw std::invalid_argument("gr_up_mix: live_rows_table is not supported for multi-row (R > 32)");
+            }
             const Tensor& lt = *args.live_rows_table;
             if (lt.device() != dev) {
                 throw std::invalid_argument("gr_up_mix: live_rows_table must be on the same device");
@@ -610,6 +870,7 @@ struct GrUpMixDeviceOperation {
             attrs.emit_fp32,
             attrs.mirror_dram,
             attrs.fidelity,
+            attrs.m_tiles,
             args.act.dtype(),
             args.act.memory_config(),
             args.xn.dtype(),
@@ -656,11 +917,19 @@ void gr_up_mix(
         throw std::invalid_argument("gr_up_mix: x_dram_mirror presence must match cfg.mirror_dram");
     }
 
+    const auto& xn_shape = xn.logical_shape();
+    validate_unit_batch_dims(xn_shape, "xn");
+    const std::uint32_t rows = xn_shape[-2];
+    if (rows == 0U || rows % detail::kGrUpMixTile != 0U) {
+        throw std::invalid_argument("gr_up_mix: xn rows must be a positive multiple of 32");
+    }
+    const std::uint32_t m_tiles = rows / detail::kGrUpMixTile;
+
     if (cfg.weight_format == WeightFormat::Q8Code) {
         const auto info = dense_stream_device_info(*act.device());
         const std::optional<ttnn::DataType> mirror_dt =
             x_dram_mirror.has_value() ? std::optional<ttnn::DataType>(x_dram_mirror->dtype()) : std::nullopt;
-        (void)detail::plan_gr_up_mix(info, cfg, w_up.dtype(), mirror_dt);
+        (void)detail::plan_gr_up_mix(info, cfg, w_up.dtype(), mirror_dt, m_tiles);
         if (!scales.has_value()) {
             throw std::invalid_argument("gr_up_mix: WeightFormat::Q8Code requires a scale tensor");
         }
@@ -673,6 +942,7 @@ void gr_up_mix(
         .mirror_dram = cfg.mirror_dram,
         .fidelity = cfg.fidelity,
         .weight_format = cfg.weight_format,
+        .m_tiles = m_tiles,
     };
     GrUpMixDeviceOperation::tensor_args_t args{
         .act = act,

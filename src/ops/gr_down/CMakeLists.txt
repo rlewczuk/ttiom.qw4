@@ -7,6 +7,9 @@ ttiom_embed_kernels(gr_down
         reader
         writer
         compute
+        reader_multirow
+        writer_multirow
+        compute_multirow
 )
 
 target_sources(libttiom

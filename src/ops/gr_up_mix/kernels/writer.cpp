@@ -14,6 +14,8 @@ constexpr uint32_t kFp32TileBytes = 4096;
 constexpr uint32_t kBf16TileBytes = 2048;
 constexpr uint32_t kFp32FaceBytes = 1024;
 constexpr uint32_t kFp32RowBytes = 64;  // 16 elements * 4 bytes (already 64B-aligned)
+constexpr uint32_t kBf16FaceBytes = 512;
+constexpr uint32_t kBf16RowBytes = 32;  // 16 elements * 2 bytes
 
 inline void unpack_xy(uint32_t packed, uint32_t& x, uint32_t& y) {
     x = packed >> 16;
@@ -270,25 +272,50 @@ void kernel_main() {
             for (uint32_t lu = 0; lu < 4; ++lu) {
                 const uint32_t rd = rd_base + lu * kFp32TileBytes;
                 if constexpr (OUT_FP32_DRAM != 0) {
-                    noc_async_write_page(out_u_start + lu, out_fp32_acc, rd);
+                    if (fast_live) {
+                        const uint64_t tile_noc = out_fp32_acc.get_noc_addr(out_u_start + lu);
+                        noc_async_write(rd, tile_noc, live_bytes);
+                        noc_async_write(rd + kFp32FaceBytes, tile_noc + kFp32FaceBytes, live_bytes);
+                    } else {
+                        noc_async_write_page(out_u_start + lu, out_fp32_acc, rd);
+                    }
                 }
                 if constexpr (MIRROR_FP32 != 0) {
-                    noc_async_write_page(out_u_start + lu, mirror_acc, rd);
+                    if (fast_live) {
+                        const uint64_t tile_noc = mirror_acc.get_noc_addr(out_u_start + lu);
+                        noc_async_write(rd, tile_noc, live_bytes);
+                        noc_async_write(rd + kFp32FaceBytes, tile_noc + kFp32FaceBytes, live_bytes);
+                    } else {
+                        noc_async_write_page(out_u_start + lu, mirror_acc, rd);
+                    }
                 }
             }
             noc_async_write_barrier();
             cb_pop_front(CB_OUT_FP32, 4);
         }
         if constexpr (OUT_BF16_DRAM != 0 || MIRROR_BF16 != 0) {
+            const uint32_t bf16_live_bytes = m_live * kBf16RowBytes;
             cb_wait_front(CB_OUT_BF16, 4);
             const uint32_t rd_base = get_read_ptr(CB_OUT_BF16);
             for (uint32_t lu = 0; lu < 4; ++lu) {
                 const uint32_t rd = rd_base + lu * kBf16TileBytes;
                 if constexpr (OUT_BF16_DRAM != 0) {
-                    noc_async_write_page(out_u_start + lu, out_bf16_acc, rd);
+                    if (fast_live) {
+                        const uint64_t tile_noc = out_bf16_acc.get_noc_addr(out_u_start + lu);
+                        noc_async_write(rd, tile_noc, bf16_live_bytes);
+                        noc_async_write(rd + kBf16FaceBytes, tile_noc + kBf16FaceBytes, bf16_live_bytes);
+                    } else {
+                        noc_async_write_page(out_u_start + lu, out_bf16_acc, rd);
+                    }
                 }
                 if constexpr (MIRROR_BF16 != 0) {
-                    noc_async_write_page(out_u_start + lu, mirror_acc, rd);
+                    if (fast_live) {
+                        const uint64_t tile_noc = mirror_acc.get_noc_addr(out_u_start + lu);
+                        noc_async_write(rd, tile_noc, bf16_live_bytes);
+                        noc_async_write(rd + kBf16FaceBytes, tile_noc + kBf16FaceBytes, bf16_live_bytes);
+                    } else {
+                        noc_async_write_page(out_u_start + lu, mirror_acc, rd);
+                    }
                 }
             }
             noc_async_write_barrier();

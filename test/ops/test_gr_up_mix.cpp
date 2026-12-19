@@ -28,6 +28,7 @@
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
+#include "alloc_check.hpp"
 #include "dense/compute_config.hpp"
 #include "dense/tensor_helpers.hpp"
 #include "device_fixture.hpp"
@@ -384,6 +385,21 @@ TEST_SUITE("host") {
         bad_banks.optimal_dram_workers.resize(4);
         CHECK_THROWS_AS(plan_gr_up_mix(bad_banks, {}, DataType::BFLOAT16), std::invalid_argument);
     }
+
+    TEST_CASE("plan_gr_up_mix multi-row pins full weight slice in L1 and validates m_tiles and L1 budget") {
+        const auto dev = p150a_device();
+        GrUpMixConfig cfg{.emit_bf16 = true, .emit_fp32 = true};
+        const auto p = plan_gr_up_mix(dev, cfg, DataType::BFLOAT16, std::nullopt, 16);
+        CHECK(p.m_tiles == 16);
+        CHECK(p.cb_bytes <= 680ULL * 1024ULL);
+        CHECK(p.cb_bytes <= dev.l1_available_bytes);
+
+        CHECK_THROWS_AS(plan_gr_up_mix(dev, cfg, DataType::BFLOAT16, std::nullopt, 0), std::invalid_argument);
+
+        auto tiny_dev = dev;
+        tiny_dev.l1_available_bytes = 400ULL * 1024ULL;
+        CHECK_THROWS_AS(plan_gr_up_mix(tiny_dev, cfg, DataType::BFLOAT16, std::nullopt, 2), std::invalid_argument);
+    }
 }
 
 TEST_SUITE("device") {
@@ -731,5 +747,215 @@ TEST_SUITE("device") {
         }
 
         ttnn::operations::trace::release_trace(&dev, tid);
+    }
+
+    TEST_CASE("multi-row: R=64 and R=512 bitwise equal to R/32 single-row calls across modes/formats and zero alloc") {
+        auto& dev = ttiom::test::dense::device();
+
+        auto bitwise_equal_f32 = [](const std::vector<float>& a, const std::vector<float>& b) {
+            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+
+        struct MultiRowCase {
+            std::uint32_t R;
+            bool emit_bf16;
+            bool emit_fp32;
+            bool mirror_dram;
+            DataType w_dt;
+            WeightFormat w_fmt;
+            MathFidelity fid;
+            std::uint32_t seed;
+        };
+        const std::vector<MultiRowCase> cases = {
+            {64, false, true, false, DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 2101},
+            {64, true, false, false, DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 2102},
+            {64, true, true, true, DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 2103},
+            {512, false, true, false, DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 2104},
+            {512, true, true, false, DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 2105},
+            {64, true, true, false, DataType::BFLOAT8_B, WeightFormat::Bfp8B, MathFidelity::HiFi4, 2106},
+            {64, true, true, false, DataType::BFLOAT4_B, WeightFormat::Bfp4B, MathFidelity::LoFi, 2107},
+        };
+
+        for (const auto& tc : cases) {
+            CAPTURE(tc.R);
+            CAPTURE(tc.emit_bf16);
+            CAPTURE(tc.emit_fp32);
+            const std::uint32_t m_tiles = tc.R / 32U;
+
+            const auto act_host = make_random_floats(std::size_t{tc.R} * kGrUpMixK, tc.seed, 0.35F);
+            const auto xn_host = make_random_floats(std::size_t{tc.R} * kGrUpMixN, tc.seed + 17U, 0.50F);
+            const auto w_host = make_random_floats(std::size_t{kGrUpMixK} * kGrUpMixN, tc.seed + 33U, 0.15F);
+
+            const Tensor act_all = upload_tile_tensor(dev, act_host, tc.R, kGrUpMixK, DataType::FLOAT32);
+            const Tensor xn_all = upload_tile_tensor(dev, xn_host, tc.R, kGrUpMixN, DataType::FLOAT32);
+            const Tensor w_dram = upload_tile_tensor(dev, w_host, kGrUpMixK, kGrUpMixN, tc.w_dt);
+            const Tensor w_packed = pack_w_up_nmajor(dev, w_dram);
+
+            GrUpMixConfig cfg{
+                .emit_bf16 = tc.emit_bf16,
+                .emit_fp32 = tc.emit_fp32,
+                .mirror_dram = tc.mirror_dram,
+                .fidelity = tc.fid,
+                .weight_format = tc.w_fmt,
+            };
+
+            // Reference: m_tiles independent R=32 calls.
+            std::vector<std::uint16_t> ref_bf16;
+            std::vector<float> ref_fp32;
+            if (tc.emit_bf16) {
+                ref_bf16.reserve(std::size_t{tc.R} * kGrUpMixOutCols);
+            }
+            if (tc.emit_fp32) {
+                ref_fp32.reserve(std::size_t{tc.R} * kGrUpMixOutCols);
+            }
+            std::optional<Tensor> x16_32;
+            std::optional<Tensor> x32_32;
+            std::optional<Tensor> mir_32;
+            if (tc.emit_bf16) {
+                x16_32 = alloc_tile_tensor(dev, 32, kGrUpMixOutCols, DataType::BFLOAT16, MemoryConfig{});
+            }
+            if (tc.emit_fp32) {
+                x32_32 = alloc_tile_tensor(dev, 32, kGrUpMixOutCols, DataType::FLOAT32, MemoryConfig{});
+            }
+            if (tc.mirror_dram) {
+                mir_32 = alloc_tile_tensor(dev, 32, kGrUpMixOutCols, DataType::BFLOAT16, MemoryConfig{});
+            }
+            for (std::uint32_t m = 0; m < m_tiles; ++m) {
+                const std::vector<float> act_slice(
+                    act_host.begin() + static_cast<std::ptrdiff_t>(std::size_t{m} * 32U * kGrUpMixK),
+                    act_host.begin() + static_cast<std::ptrdiff_t>(std::size_t{m + 1} * 32U * kGrUpMixK));
+                const std::vector<float> xn_slice(
+                    xn_host.begin() + static_cast<std::ptrdiff_t>(std::size_t{m} * 32U * kGrUpMixN),
+                    xn_host.begin() + static_cast<std::ptrdiff_t>(std::size_t{m + 1} * 32U * kGrUpMixN));
+                const Tensor act_32 = upload_tile_tensor(dev, act_slice, 32, kGrUpMixK, DataType::FLOAT32);
+                const Tensor xn_32 = upload_tile_tensor(dev, xn_slice, 32, kGrUpMixN, DataType::FLOAT32);
+                gr_up_mix(act_32, xn_32, w_packed, x16_32, x32_32, mir_32, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                if (tc.emit_bf16) {
+                    const auto b = read_row_major_bf16_bits(*x16_32);
+                    ref_bf16.insert(ref_bf16.end(), b.begin(), b.end());
+                }
+                if (tc.emit_fp32) {
+                    const auto f = read_row_major_fp32(*x32_32);
+                    ref_fp32.insert(ref_fp32.end(), f.begin(), f.end());
+                }
+            }
+
+            // Single multi-row call.
+            std::optional<Tensor> x16_out;
+            std::optional<Tensor> x32_out;
+            std::optional<Tensor> mir_out;
+            if (tc.emit_bf16) {
+                x16_out = alloc_tile_tensor(dev, tc.R, kGrUpMixOutCols, DataType::BFLOAT16, MemoryConfig{});
+            }
+            if (tc.emit_fp32) {
+                x32_out = alloc_tile_tensor(dev, tc.R, kGrUpMixOutCols, DataType::FLOAT32, MemoryConfig{});
+            }
+            if (tc.mirror_dram) {
+                mir_out = alloc_tile_tensor(dev, tc.R, kGrUpMixOutCols, DataType::BFLOAT16, MemoryConfig{});
+            }
+            gr_up_mix(act_all, xn_all, w_packed, x16_out, x32_out, mir_out, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+            if (tc.emit_bf16) {
+                CHECK(read_row_major_bf16_bits(*x16_out) == ref_bf16);
+            }
+            if (tc.emit_fp32) {
+                CHECK(bitwise_equal_f32(read_row_major_fp32(*x32_out), ref_fp32));
+            }
+            if (tc.mirror_dram) {
+                CHECK(read_row_major_bf16_bits(*mir_out) == ref_bf16);
+            }
+
+            // Back-to-back call with zero dynamic allocation.
+            if (tc.R == 512 && tc.emit_bf16 && tc.emit_fp32) {
+                ttiom::test::dense::expect_no_allocation(
+                    dev, [&] { gr_up_mix(act_all, xn_all, w_packed, x16_out, x32_out, mir_out, cfg); });
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(read_row_major_bf16_bits(*x16_out) == ref_bf16);
+                CHECK(bitwise_equal_f32(read_row_major_fp32(*x32_out), ref_fp32));
+            }
+        }
+    }
+
+    TEST_CASE("multi-row negative: rejects L1-sharded I/O, live_rows_table, and mismatched shapes") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+
+        const Tensor act_64 = alloc_tile_tensor(dev, 64, kGrUpMixK, DataType::FLOAT32, MemoryConfig{});
+        const Tensor xn_64 = alloc_tile_tensor(dev, 64, kGrUpMixN, DataType::FLOAT32, MemoryConfig{});
+        const Tensor w_dram = alloc_tile_tensor(dev, kGrUpMixK, kGrUpMixN, DataType::BFLOAT16, MemoryConfig{});
+        const Tensor w_packed = pack_w_up_nmajor(dev, w_dram);
+        const Tensor x16_64 = alloc_tile_tensor(dev, 64, kGrUpMixOutCols, DataType::BFLOAT16, MemoryConfig{});
+        const Tensor x32_64 = alloc_tile_tensor(dev, 64, kGrUpMixOutCols, DataType::FLOAT32, MemoryConfig{});
+
+        // Mismatched row counts.
+        const Tensor act_32 = alloc_tile_tensor(dev, 32, kGrUpMixK, DataType::FLOAT32, MemoryConfig{});
+        const Tensor x16_32 = alloc_tile_tensor(dev, 32, kGrUpMixOutCols, DataType::BFLOAT16, MemoryConfig{});
+        CHECK_THROWS_AS(gr_up_mix(act_32, xn_64, w_packed, x16_64, std::nullopt), std::invalid_argument);
+        CHECK_THROWS_AS(gr_up_mix(act_64, xn_64, w_packed, x16_32, std::nullopt), std::invalid_argument);
+
+        // live_rows_table rejected for R > 32.
+        const TensorSpec live_spec(
+            ttnn::Shape({1}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        const Tensor live_tbl = Tensor::from_vector(std::vector<std::uint32_t>{1}, live_spec, &dev);
+        CHECK_THROWS_AS(
+            gr_up_mix(act_64, xn_64, w_packed, x16_64, std::nullopt, std::nullopt, {}, live_tbl),
+            std::invalid_argument);
+
+        // L1-sharded output rejected for R > 32.
+        const Tensor x16_l1 = alloc_tile_tensor(
+            dev, 32, kGrUpMixOutCols, DataType::BFLOAT16, gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16));
+        CHECK_THROWS_AS(gr_up_mix(act_64, xn_64, w_packed, x16_l1, std::nullopt), std::invalid_argument);
+    }
+
+    TEST_CASE("fast_live preserves inactive DRAM output rows without leaking stale L1") {
+        auto& dev = ttiom::test::dense::device();
+        const auto act_host = make_random_floats(std::size_t{32} * kGrUpMixK, 1401, 0.35F);
+        const auto xn_host = make_random_floats(std::size_t{32} * kGrUpMixN, 1402, 0.50F);
+        const auto w_host = make_random_floats(std::size_t{kGrUpMixK} * kGrUpMixN, 1403, 0.15F);
+
+        const Tensor act_dram = upload_tile_tensor(dev, act_host, 32, kGrUpMixK, DataType::FLOAT32);
+        const Tensor xn_dram = upload_tile_tensor(dev, xn_host, 32, kGrUpMixN, DataType::FLOAT32);
+        const Tensor w_dram = upload_tile_tensor(dev, w_host, kGrUpMixK, kGrUpMixN, DataType::BFLOAT16);
+        const Tensor w_packed = pack_w_up_nmajor(dev, w_dram);
+
+        // Run full-32 reference first (also populates L1 CBs with non-zero rows 1..31).
+        Tensor ref_x16 = alloc_tile_tensor(dev, 32, kGrUpMixOutCols, DataType::BFLOAT16, MemoryConfig{});
+        Tensor ref_x32 = alloc_tile_tensor(dev, 32, kGrUpMixOutCols, DataType::FLOAT32, MemoryConfig{});
+        const GrUpMixConfig cfg{.emit_bf16 = true, .emit_fp32 = true};
+        gr_up_mix(act_dram, xn_dram, w_packed, ref_x16, ref_x32, std::nullopt, cfg, std::nullopt);
+        const auto ref_bf16_bits = read_row_major_bf16_bits(ref_x16);
+        const auto ref_fp32 = read_row_major_fp32(ref_x32);
+
+        const TensorSpec live_spec(
+            ttnn::Shape({1}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        const Tensor live_1 = Tensor::from_vector(std::vector<std::uint32_t>{1U}, live_spec, &dev);
+
+        // Pre-fill DRAM outputs with a known sentinel; M_live=1 must update row 0 and leave rows 1..31 untouched.
+        const std::vector<float> sentinel(std::size_t{32} * kGrUpMixOutCols, 1.25F);
+        Tensor out_x16 = upload_tile_tensor(dev, sentinel, 32, kGrUpMixOutCols, DataType::BFLOAT16);
+        Tensor out_x32 = upload_tile_tensor(dev, sentinel, 32, kGrUpMixOutCols, DataType::FLOAT32);
+        const auto sentinel_bf16_bits = read_row_major_bf16_bits(out_x16);
+
+        gr_up_mix(act_dram, xn_dram, w_packed, out_x16, out_x32, std::nullopt, cfg, live_1);
+        const auto got_bf16_bits = read_row_major_bf16_bits(out_x16);
+        const auto got_fp32 = read_row_major_fp32(out_x32);
+
+        // Row 0 matches full-32 reference.
+        CHECK(relative_l2(got_fp32, ref_fp32, 1U) < 1e-6);
+        // Rows 1..31 preserved identically to sentinel (no stale L1 written to DRAM).
+        bool fp32_inactive_ok = true;
+        bool bf16_inactive_ok = true;
+        for (std::size_t idx = kGrUpMixOutCols; idx < std::size_t{32} * kGrUpMixOutCols; ++idx) {
+            if (got_fp32[idx] != sentinel[idx]) {
+                fp32_inactive_ok = false;
+            }
+            if (got_bf16_bits[idx] != sentinel_bf16_bits[idx]) {
+                bf16_inactive_ok = false;
+            }
+        }
+        CHECK(fp32_inactive_ok);
+        CHECK(bf16_inactive_ok);
     }
 }

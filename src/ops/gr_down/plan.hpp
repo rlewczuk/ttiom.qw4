@@ -20,6 +20,7 @@ constexpr std::uint32_t kGrDownPostReplicas = 4;
 struct GrDownPlan {
     std::uint32_t k = 0;
     std::uint32_t n = 0;
+    std::uint32_t m_tiles = 1;
     std::uint32_t kt = 0;
     std::uint32_t nt = 0;
     std::uint32_t banks = 0;
@@ -48,6 +49,7 @@ GrDownPlan plan_gr_down(
     std::uint32_t n,
     const DenseStreamDeviceInfo& dev,
     const GrDownConfig& cfg = {},
-    ttnn::DataType w_dtype = ttnn::DataType::BFLOAT16);
+    ttnn::DataType w_dtype = ttnn::DataType::BFLOAT16,
+    std::uint32_t m_tiles = 1);
 
 }  // namespace ttiom::ops::detail

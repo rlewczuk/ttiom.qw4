@@ -52,7 +52,11 @@ GrDownPlan plan_gr_down(
     std::uint32_t n,
     const DenseStreamDeviceInfo& dev,
     const GrDownConfig& cfg,
-    ttnn::DataType w_dtype) {
+    ttnn::DataType w_dtype,
+    std::uint32_t m_tiles) {
+    if (m_tiles == 0) {
+        throw std::invalid_argument("gr_down: m_tiles must be >= 1");
+    }
     if (k == 0 || k % kGrDownTile != 0) {
         throw std::invalid_argument("gr_down: K must be a positive multiple of 32");
     }
@@ -84,6 +88,7 @@ GrDownPlan plan_gr_down(
     GrDownPlan p;
     p.k = k;
     p.n = n;
+    p.m_tiles = m_tiles;
     p.kt = kt;
     p.nt = nt;
     p.banks = dev.banks;
@@ -97,35 +102,51 @@ GrDownPlan plan_gr_down(
     p.cores = select_cores(dev, DenseStreamPlacement::Direct16c, cpb);
     p.post_cores = post_l1_cores_ordered(dev);
 
-    // Choose blk_k <= kt_per_worker dividing kt_per_worker (prefer 16) and ring_depth (prefer 4).
     const std::uint64_t w_tile = detail::dense_stream_weight_tile_bytes(wfmt);
-    const std::uint64_t cb_in0 = std::uint64_t{p.kt_per_worker} * 4096ULL;
-    const std::uint64_t cb_part = 2ULL * 4096ULL;
-    const std::uint64_t cb_recv = std::uint64_t{p.total_cores} * 4096ULL;
-    const std::uint64_t cb_out = 4096ULL;
-    const std::uint64_t fixed_bytes = cb_in0 + cb_part + cb_recv + cb_out;
-
-    bool found = false;
-    for (const std::uint32_t bk : {16U, 8U, 4U, 2U, 1U}) {
-        if (bk > p.kt_per_worker || p.kt_per_worker % bk != 0) {
-            continue;
+    if (m_tiles > 1) {
+        // Multi-row pins each worker's full K-sharded weight slice in L1 across all M_tiles row tiles,
+        // with double-buffered xn/recv/out CBs and an 8-tile partial CB for 4-tile N batching.
+        const std::uint64_t cb_in0 = 2ULL * p.kt_per_worker * 4096ULL;
+        const std::uint64_t cb_w = std::uint64_t{p.nt} * p.kt_per_worker * w_tile;
+        const std::uint64_t cb_part = std::uint64_t{p.nt} * 4096ULL;
+        const std::uint64_t cb_recv = 2ULL * p.total_cores * 4096ULL;
+        const std::uint64_t cb_out = 2ULL * 4096ULL;
+        p.blk_k = p.kt_per_worker;
+        p.ring_depth = p.nt;
+        p.cb_bytes = cb_in0 + cb_w + cb_part + cb_recv + cb_out;
+        if (p.cb_bytes > dev.l1_available_bytes) {
+            throw std::invalid_argument("gr_down: circular buffers exceed available L1");
         }
-        for (const std::uint32_t rd : {4U, 3U, 2U}) {
-            const std::uint64_t cb_w = std::uint64_t{rd} * bk * w_tile;
-            if (fixed_bytes + cb_w <= dev.l1_available_bytes) {
-                p.blk_k = bk;
-                p.ring_depth = rd;
-                p.cb_bytes = fixed_bytes + cb_w;
-                found = true;
+    } else {
+        // Choose blk_k <= kt_per_worker dividing kt_per_worker (prefer 16) and ring_depth (prefer 4).
+        const std::uint64_t cb_in0 = std::uint64_t{p.kt_per_worker} * 4096ULL;
+        const std::uint64_t cb_part = 2ULL * 4096ULL;
+        const std::uint64_t cb_recv = std::uint64_t{p.total_cores} * 4096ULL;
+        const std::uint64_t cb_out = 4096ULL;
+        const std::uint64_t fixed_bytes = cb_in0 + cb_part + cb_recv + cb_out;
+
+        bool found = false;
+        for (const std::uint32_t bk : {16U, 8U, 4U, 2U, 1U}) {
+            if (bk > p.kt_per_worker || p.kt_per_worker % bk != 0) {
+                continue;
+            }
+            for (const std::uint32_t rd : {4U, 3U, 2U}) {
+                const std::uint64_t cb_w = std::uint64_t{rd} * bk * w_tile;
+                if (fixed_bytes + cb_w <= dev.l1_available_bytes) {
+                    p.blk_k = bk;
+                    p.ring_depth = rd;
+                    p.cb_bytes = fixed_bytes + cb_w;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) {
                 break;
             }
         }
-        if (found) {
-            break;
+        if (!found) {
+            throw std::invalid_argument("gr_down: circular buffers exceed available L1");
         }
-    }
-    if (!found) {
-        throw std::invalid_argument("gr_down: circular buffers exceed available L1");
     }
 
     p.core_bank.resize(total_cores);

@@ -42,7 +42,11 @@ GrUpMixPlan plan_gr_up_mix(
     const DenseStreamDeviceInfo& dev,
     const GrUpMixConfig& cfg,
     ttnn::DataType w_dtype,
-    std::optional<ttnn::DataType> mirror_dtype) {
+    std::optional<ttnn::DataType> mirror_dtype,
+    std::uint32_t m_tiles) {
+    if (m_tiles == 0) {
+        throw std::invalid_argument("gr_up_mix: m_tiles must be >= 1");
+    }
     if (dev.banks != kGrUpMixBanks) {
         throw std::invalid_argument("gr_up_mix: requires an 8-bank DRAM device");
     }
@@ -71,6 +75,7 @@ GrUpMixPlan plan_gr_up_mix(
     }
 
     GrUpMixPlan p;
+    p.m_tiles = m_tiles;
     p.weight_format = wfmt;
     p.fidelity = cfg.fidelity;
     p.emit_bf16 = cfg.emit_bf16;
@@ -84,16 +89,27 @@ GrUpMixPlan plan_gr_up_mix(
     const std::uint64_t bf16_tile = dense_stream_tile_bytes(ttnn::DataType::BFLOAT16);
     const std::uint64_t w_tile = dense_stream_weight_tile_bytes(wfmt);
 
-    const std::uint64_t cb_act = std::uint64_t{kGrUpMixKt} * fp32_tile;
-    const std::uint64_t cb_w = 4ULL * kGrUpMixBlkN * kGrUpMixKt * w_tile;
-    const std::uint64_t cb_xn = 16ULL * fp32_tile;
-    const std::uint64_t cb_part = 8ULL * fp32_tile;
-    const std::uint64_t cb_recv = std::uint64_t{kGrUpMixStreams} * kGrUpMixOutTilesPerCore * fp32_tile;
-    const std::uint64_t cb_live = 64ULL;
-    const std::uint64_t cb_out_bf16 = p.pack_bf16 ? (std::uint64_t{kGrUpMixOutTilesPerCore} * bf16_tile) : 0ULL;
-    const std::uint64_t cb_out_fp32 = p.pack_fp32 ? (std::uint64_t{kGrUpMixOutTilesPerCore} * fp32_tile) : 0ULL;
+    if (m_tiles > 1U) {
+        const std::uint64_t cb_act = 2ULL * kGrUpMixKt * fp32_tile;
+        const std::uint64_t cb_w = std::uint64_t{kGrUpMixNtPerCore} * kGrUpMixKt * w_tile;
+        const std::uint64_t cb_xn = 2ULL * 16ULL * fp32_tile;
+        const std::uint64_t cb_part = 8ULL * fp32_tile;
+        const std::uint64_t cb_recv = 2ULL * kGrUpMixStreams * kGrUpMixOutTilesPerCore * fp32_tile;
+        const std::uint64_t cb_out_bf16 = p.pack_bf16 ? (2ULL * kGrUpMixOutTilesPerCore * bf16_tile) : 0ULL;
+        const std::uint64_t cb_out_fp32 = p.pack_fp32 ? (2ULL * kGrUpMixOutTilesPerCore * fp32_tile) : 0ULL;
+        p.cb_bytes = cb_act + cb_w + cb_xn + cb_part + cb_recv + cb_out_bf16 + cb_out_fp32;
+    } else {
+        const std::uint64_t cb_act = std::uint64_t{kGrUpMixKt} * fp32_tile;
+        const std::uint64_t cb_w = 4ULL * kGrUpMixBlkN * kGrUpMixKt * w_tile;
+        const std::uint64_t cb_xn = 16ULL * fp32_tile;
+        const std::uint64_t cb_part = 8ULL * fp32_tile;
+        const std::uint64_t cb_recv = std::uint64_t{kGrUpMixStreams} * kGrUpMixOutTilesPerCore * fp32_tile;
+        const std::uint64_t cb_live = 64ULL;
+        const std::uint64_t cb_out_bf16 = p.pack_bf16 ? (std::uint64_t{kGrUpMixOutTilesPerCore} * bf16_tile) : 0ULL;
+        const std::uint64_t cb_out_fp32 = p.pack_fp32 ? (std::uint64_t{kGrUpMixOutTilesPerCore} * fp32_tile) : 0ULL;
 
-    p.cb_bytes = cb_act + cb_w + cb_xn + cb_part + cb_recv + cb_live + cb_out_bf16 + cb_out_fp32;
+        p.cb_bytes = cb_act + cb_w + cb_xn + cb_part + cb_recv + cb_live + cb_out_bf16 + cb_out_fp32;
+    }
     if (p.cb_bytes > dev.l1_available_bytes) {
         throw std::invalid_argument("gr_up_mix: circular buffers exceed available L1");
     }

@@ -38,6 +38,7 @@ struct GrUpMixPlan {
     std::uint32_t nt_per_core = kGrUpMixNtPerCore;
     std::uint32_t out_tiles_per_core = kGrUpMixOutTilesPerCore;
     std::uint32_t blk_n = kGrUpMixBlkN;
+    std::uint32_t m_tiles = 1;
     WeightFormat weight_format = WeightFormat::Bf16;
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
     bool emit_bf16 = true;
@@ -59,6 +60,7 @@ GrUpMixPlan plan_gr_up_mix(
     const DenseStreamDeviceInfo& dev,
     const GrUpMixConfig& cfg,
     ttnn::DataType w_dtype,
-    std::optional<ttnn::DataType> mirror_dtype = std::nullopt);
+    std::optional<ttnn::DataType> mirror_dtype = std::nullopt,
+    std::uint32_t m_tiles = 1);
 
 }  // namespace ttiom::ops::detail

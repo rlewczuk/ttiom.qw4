@@ -27,6 +27,7 @@
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
+#include "alloc_check.hpp"
 #include "dense/compute_config.hpp"
 #include "device_fixture.hpp"
 #include "ops/dense_stream/plan.hpp"
@@ -213,6 +214,29 @@ TEST_SUITE("host") {
         REQUIRE(post_mc.shard_spec().has_value());
         CHECK(post_mc.shard_spec()->num_cores() == 4);
         CHECK(post_mc.shard_spec()->shape == std::array<std::uint32_t, 2>{32, 32});
+    }
+
+    TEST_CASE("plan_gr_down multi-row pins full weight slice in L1 and validates m_tiles and L1 budget") {
+        const auto dev = p150a_device();
+
+        for (const bool emit_inject : {true, false}) {
+            const std::uint32_t n = emit_inject ? 288U : 256U;
+            GrDownConfig cfg;
+            cfg.emit_inject = emit_inject;
+            const auto plan = detail::plan_gr_down(8192, n, dev, cfg, DataType::BFLOAT16, 16);
+
+            CHECK(plan.m_tiles == 16);
+            CHECK(plan.kt_per_worker == 16);
+            CHECK(plan.blk_k == 16);
+            CHECK(plan.cb_bytes <= 600ULL * 1024ULL);
+            CHECK(plan.cb_bytes <= dev.l1_available_bytes);
+        }
+
+        CHECK_THROWS_AS(detail::plan_gr_down(8192, 288, dev, {}, DataType::BFLOAT16, 0), std::invalid_argument);
+
+        auto tiny_dev = dev;
+        tiny_dev.l1_available_bytes = 400ULL * 1024ULL;
+        CHECK_THROWS_AS(detail::plan_gr_down(8192, 288, tiny_dev, {}, DataType::BFLOAT16, 2), std::invalid_argument);
     }
 }
 
@@ -774,5 +798,155 @@ TEST_SUITE("device") {
 
             ttnn::operations::trace::release_trace(&dev, tid);
         }
+    }
+
+    TEST_CASE("multi-row: R=64 and R=512 bitwise equal to R/32 single-row calls across formats and zero alloc") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t K = 8192;
+
+        auto bitwise_equal_f32 = [](const std::vector<float>& a, const std::vector<float>& b) {
+            if (a.size() != b.size()) {
+                return false;
+            }
+            return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+
+        struct MultiRowCase {
+            std::uint32_t R;
+            bool emit_inject;
+            DataType w_dt;
+            WeightFormat w_fmt;
+            MathFidelity fid;
+            std::uint32_t seed;
+        };
+        const std::vector<MultiRowCase> cases = {
+            {64, true, DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 1101},
+            {64, false, DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 1102},
+            {512, true, DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 1103},
+            {512, false, DataType::BFLOAT16, WeightFormat::Bf16, MathFidelity::HiFi4, 1104},
+            {64, true, DataType::BFLOAT8_B, WeightFormat::Bfp8B, MathFidelity::HiFi4, 1105},
+            {64, true, DataType::BFLOAT4_B, WeightFormat::Bfp4B, MathFidelity::LoFi, 1106},
+        };
+
+        for (const auto& tc : cases) {
+            CAPTURE(tc.R);
+            CAPTURE(tc.emit_inject);
+            const std::uint32_t N = tc.emit_inject ? 288U : 256U;
+            const std::uint32_t m_tiles = tc.R / 32U;
+
+            const auto xn_vals = make_random_floats(std::size_t{tc.R} * K, tc.seed, 0.25F);
+            auto w_vals = make_random_floats(std::size_t{K} * N, tc.seed + 50U, 0.1F);
+            for (float& v : w_vals) {
+                v *= 0.25F;
+            }
+
+            const Tensor xn_all = upload_tile_tensor(dev, xn_vals, tc.R, K, DataType::FLOAT32);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, tc.w_dt);
+            const Tensor w_packed = pack_device_weight_gr_down(dev, w_inter, K, N);
+
+            GrDownConfig cfg{
+                .emit_inject = tc.emit_inject,
+                .fidelity = tc.fid,
+                .weight_format = tc.w_fmt,
+            };
+
+            // Reference: m_tiles independent R=32 calls.
+            std::vector<float> ref_act;
+            ref_act.reserve(std::size_t{tc.R} * 256U);
+            std::vector<float> ref_post;
+            if (tc.emit_inject) {
+                ref_post.reserve(std::size_t{tc.R} * 32U);
+            }
+            Tensor act_32 = ttnn::zeros(ttnn::Shape({1, 1, 32, 256}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            std::optional<Tensor> post_32;
+            if (tc.emit_inject) {
+                post_32 = ttnn::zeros(ttnn::Shape({1, 1, 32, 32}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            }
+            for (std::uint32_t m = 0; m < m_tiles; ++m) {
+                const std::vector<float> xn_slice(
+                    xn_vals.begin() + static_cast<std::ptrdiff_t>(std::size_t{m} * 32U * K),
+                    xn_vals.begin() + static_cast<std::ptrdiff_t>(std::size_t{m + 1} * 32U * K));
+                const Tensor xn_32 = upload_tile_tensor(dev, xn_slice, 32, K, DataType::FLOAT32);
+                gr_down(xn_32, w_packed, act_32, post_32, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                const auto a = read_row_major_fp32(act_32);
+                ref_act.insert(ref_act.end(), a.begin(), a.end());
+                if (tc.emit_inject) {
+                    const auto p = read_row_major_fp32(*post_32);
+                    ref_post.insert(ref_post.end(), p.begin(), p.end());
+                }
+            }
+
+            // Single multi-row call.
+            Tensor act_out =
+                ttnn::zeros(ttnn::Shape({1, 1, tc.R, 256}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            std::optional<Tensor> post_out;
+            if (tc.emit_inject) {
+                post_out = ttnn::zeros(ttnn::Shape({1, 1, tc.R, 32}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            }
+            gr_down(xn_all, w_packed, act_out, post_out, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+            const auto got_act = read_row_major_fp32(act_out);
+            CHECK(bitwise_equal_f32(got_act, ref_act));
+            if (tc.emit_inject) {
+                const auto got_post = read_row_major_fp32(*post_out);
+                CHECK(bitwise_equal_f32(got_post, ref_post));
+            }
+
+            // Back-to-back call with zero dynamic allocation (verifies sem_ack reset and program cache hit).
+            if (tc.R == 512 && tc.emit_inject && tc.w_dt == DataType::BFLOAT16) {
+                ttiom::test::dense::expect_no_allocation(
+                    dev, [&] { gr_down(xn_all, w_packed, act_out, post_out, cfg); });
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(bitwise_equal_f32(read_row_major_fp32(act_out), ref_act));
+                CHECK(bitwise_equal_f32(read_row_major_fp32(*post_out), ref_post));
+            }
+        }
+    }
+
+    TEST_CASE("multi-row negative: rejects L1-sharded I/O, live_rows_table, and mismatched shapes") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        constexpr std::uint32_t K = 8192;
+        constexpr std::uint32_t N = 288;
+
+        const Tensor xn_64 = ttnn::zeros(ttnn::Shape({1, 1, 64, K}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        const Tensor w_ok = ttnn::zeros(
+            ttnn::Shape({1, 1, N, K}),
+            DataType::BFLOAT16,
+            Layout::TILE,
+            std::ref(dev),
+            gr_down_weight_memory_config(K, N, DataType::BFLOAT16, dev));
+        const Tensor act_64 = ttnn::zeros(ttnn::Shape({1, 1, 64, 256}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        const Tensor post_64 = ttnn::zeros(ttnn::Shape({1, 1, 64, 32}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+
+        // Mismatched row counts between xn, act_out, post_out.
+        const Tensor act_32 = ttnn::zeros(ttnn::Shape({1, 1, 32, 256}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        const Tensor post_32 = ttnn::zeros(ttnn::Shape({1, 1, 32, 32}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        CHECK_THROWS_AS(gr_down(xn_64, w_ok, act_32, post_64), std::invalid_argument);
+        CHECK_THROWS_AS(gr_down(xn_64, w_ok, act_64, post_32), std::invalid_argument);
+
+        // live_rows_table rejected for R > 32.
+        const TensorSpec lr_spec(
+            ttnn::Shape({1}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{1U}, lr_spec, &dev);
+        CHECK_THROWS_AS(gr_down(xn_64, w_ok, act_64, post_64, {}, live_rows), std::invalid_argument);
+
+        // L1-sharded outputs rejected for R > 32.
+        const Tensor act_l1 = ttnn::zeros(
+            ttnn::Shape({1, 1, 32, 256}),
+            DataType::FLOAT32,
+            Layout::TILE,
+            std::ref(dev),
+            gr_down_act_l1_memory_config(info));
+        CHECK_THROWS_AS(gr_down(xn_64, w_ok, act_l1, post_64), std::invalid_argument);
+        const Tensor post_l1 = ttnn::zeros(
+            ttnn::Shape({1, 1, 128, 32}),
+            DataType::FLOAT32,
+            Layout::TILE,
+            std::ref(dev),
+            gr_down_post_l1_memory_config(info));
+        CHECK_THROWS_AS(gr_down(xn_64, w_ok, act_64, post_l1), std::invalid_argument);
     }
 }

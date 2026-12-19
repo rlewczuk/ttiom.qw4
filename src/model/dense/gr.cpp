@@ -18,7 +18,6 @@
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
-#include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 
 #include "dense/compute_config.hpp"
@@ -873,13 +872,11 @@ private:
     std::shared_ptr<FusedGrScratch> s_;
 };
 
-// Shared scratch at chunk shape R > 32 under gr_fused (R/32 slice loop over packed weights until
-// OP-GR-CHUNK-MULTIROW adds native multi-row support).
+// Shared scratch at chunk shape R > 32 under gr_fused (single-call multi-row gr_down + gr_up_mix).
 struct FusedChunkGrScratch {
     ttnn::Tensor xn;            // [1, 1, R, 8192] FP32 TILE, DRAM interleaved
-    ttnn::Tensor act;           // [1, 1, 32, 256] FP32 TILE, L1 Direct16c[0..7]
-    ttnn::Tensor post_dram;     // [1, 1, 32, 32] FP32 TILE, DRAM interleaved (1 slice of compact post)
-    ttnn::Tensor post_all;      // [1, 1, R, 32] FP32 TILE, DRAM interleaved (all slices of compact post)
+    ttnn::Tensor act;           // [1, 1, R, 256] FP32 TILE, DRAM interleaved
+    ttnn::Tensor post_all;      // [1, 1, R, 32] FP32 TILE, DRAM interleaved
     ttnn::Tensor scatter_post;  // [1, 1, 32, 128] BF16 TILE, DRAM interleaved
     ExactSelectScratch scatter_sc;
 };
@@ -903,14 +900,11 @@ public:
             }
             s_ = other->s_;
         } else {
-            const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(env.device);
             const auto streams = static_cast<std::uint32_t>(env.args.hc_count * env.args.hidden_size);
             const auto lowrank = static_cast<std::uint32_t>(env.args.hc_lowrank);
-            const tt::tt_metal::MemoryConfig dram{};
             s_ = std::make_shared<FusedChunkGrScratch>(FusedChunkGrScratch{
                 .xn = zeros(env, static_cast<int>(streams), ttnn::DataType::FLOAT32),
-                .act = fp32_tile_zeros(env, 32U, lowrank, ops::gr_down_act_l1_memory_config(info)),
-                .post_dram = fp32_tile_zeros(env, 32U, 32U, dram),
+                .act = zeros(env, static_cast<int>(lowrank), ttnn::DataType::FLOAT32),
                 .post_all = zeros(env, 32, ttnn::DataType::FLOAT32),
                 .scatter_post = make_scatter_post(env),
                 .scatter_sc = make_exact_select_scratch(
@@ -926,56 +920,38 @@ public:
         const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
         const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
         const bool has_post = spec_.post != nullptr;
+        const bool points_on = env_.shape.points != nullptr;
 
         ops::block_norm(spec_.in, norm_w, eps_, s.xn, group_, true);
+        ops::gr_down(
+            s.xn,
+            down_w,
+            s.act,
+            has_post ? std::optional<ttnn::Tensor>(s.post_all) : std::nullopt,
+            ops::GrDownConfig{.emit_inject = has_post, .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+            std::nullopt);
 
-        const auto R = static_cast<std::uint32_t>(env_.R);
-        const auto streams = static_cast<std::uint32_t>(env_.args.hc_count * env_.args.hidden_size);
-        const auto hidden = static_cast<std::uint32_t>(env_.args.hidden_size);
-        const std::uint64_t xn_tiles_per_slice = streams / 32U;
-        const std::uint64_t x32_tiles_per_slice = hidden / 32U;
-        const ttsl::SmallVector<std::uint32_t> step{1, 1, 1, 1};
+        // Emit BF16+FP32 directly when point capture/override is off; keep FP32 -> point -> typecast when active.
+        const bool fuse_bf16 = !points_on && spec_.x != nullptr;
+        ops::gr_up_mix(
+            s.act,
+            s.xn,
+            up_w,
+            fuse_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt,
+            spec_.x32,
+            std::nullopt,
+            ops::GrUpMixConfig{
+                .emit_bf16 = fuse_bf16,
+                .emit_fp32 = true,
+                .mirror_dram = false,
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+            std::nullopt);
 
-        for (std::uint32_t r0 = 0; r0 < R; r0 += 32U) {
-            const std::uint64_t slice_idx = r0 / 32U;
-            // Zero-copy page views (256 tiles and 64 tiles per slice are both multiples of 8 DRAM banks).
-            const ttnn::Tensor xn_view =
-                dense::page_view(s.xn, ttnn::Shape({1, 1, 32U, streams}), slice_idx * xn_tiles_per_slice);
-            const ttnn::Tensor x32_view =
-                dense::page_view(spec_.x32, ttnn::Shape({1, 1, 32U, hidden}), slice_idx * x32_tiles_per_slice);
-            ops::gr_down(
-                xn_view,
-                down_w,
-                s.act,
-                has_post ? std::optional<ttnn::Tensor>(s.post_dram) : std::nullopt,
-                ops::GrDownConfig{.emit_inject = has_post, .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-                std::nullopt);
-            ops::gr_up_mix(
-                s.act,
-                xn_view,
-                up_w,
-                std::nullopt,
-                x32_view,
-                std::nullopt,
-                ops::GrUpMixConfig{
-                    .emit_bf16 = false,
-                    .emit_fp32 = true,
-                    .mirror_dram = false,
-                    .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-                std::nullopt);
-            if (has_post) {
-                ttnn::experimental::slice_write(
-                    s.post_dram,
-                    s.post_all,
-                    ttsl::SmallVector<std::uint32_t>{0, 0, r0, 0},
-                    ttsl::SmallVector<std::uint32_t>{1, 1, r0 + 32U, 32U},
-                    step);
+        if (points_on) {
+            env_.point(spec_.points + ".x", layer, spec_.x32);
+            if (spec_.x != nullptr) {
+                ttnn::typecast(spec_.x32, ttnn::DataType::BFLOAT16, std::nullopt, *spec_.x);
             }
-        }
-
-        env_.point(spec_.points + ".x", layer, spec_.x32);
-        if (spec_.x != nullptr) {
-            ttnn::typecast(spec_.x32, ttnn::DataType::BFLOAT16, std::nullopt, *spec_.x);
         }
         if (has_post) {
             exact_fp32_select(s.post_all, s.scatter_post, *spec_.post, s.scatter_sc, compute_);

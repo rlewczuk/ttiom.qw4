@@ -2,6 +2,7 @@
 
 #include "ttiom/ops/gr_down.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -115,6 +116,7 @@ struct GrDownDeviceOperation {
         MathFidelity fidelity = MathFidelity::HiFi4;
         std::uint32_t k = 0;
         std::uint32_t n = 0;
+        std::uint32_t m_tiles = 1;
     };
     struct tensor_args_t {
         const Tensor& xn;
@@ -386,9 +388,210 @@ struct GrDownDeviceOperation {
         }
     };
 
-    using program_factory_t = std::variant<MultiCore>;
+    struct MultiRow {
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& /*act_out*/) {
+            auto* dev = args.xn.device();
+            const DenseStreamDeviceInfo info = dense_stream_device_info(*dev);
+            GrDownConfig cfg;
+            cfg.emit_inject = attrs.emit_inject;
+            cfg.fidelity = attrs.fidelity;
+            const detail::GrDownPlan p =
+                detail::plan_gr_down(attrs.k, attrs.n, info, cfg, args.w_down_inject.dtype(), attrs.m_tiles);
 
-    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&) {
+            // Partition available compute grid cores into G disjoint 16-core row-sharded groups (group 0 = Direct16c).
+            const std::uint32_t total_grid = info.grid_x * info.grid_y;
+            const std::uint32_t num_groups =
+                std::min<std::uint32_t>({p.m_tiles, std::max<std::uint32_t>(1U, total_grid / p.total_cores), 6U});
+            std::vector<std::vector<CoreCoord>> groups;
+            groups.reserve(num_groups);
+            groups.push_back(p.cores);
+            if (num_groups > 1U) {
+                std::vector<CoreCoord> extras;
+                extras.reserve(total_grid - p.total_cores);
+                for (std::uint32_t y = 0; y < info.grid_y; ++y) {
+                    for (std::uint32_t x = 0; x < info.grid_x; ++x) {
+                        const CoreCoord c{x, y};
+                        if (std::find(p.cores.begin(), p.cores.end(), c) == p.cores.end()) {
+                            extras.push_back(c);
+                        }
+                    }
+                }
+                for (std::uint32_t g = 1U; g < num_groups; ++g) {
+                    const std::size_t off = std::size_t{g - 1U} * p.total_cores;
+                    groups.emplace_back(
+                        extras.begin() + static_cast<std::ptrdiff_t>(off),
+                        extras.begin() + static_cast<std::ptrdiff_t>(off + p.total_cores));
+                }
+            }
+            std::vector<CoreCoord> all_cores;
+            all_cores.reserve(std::size_t{num_groups} * p.total_cores);
+            for (const auto& grp : groups) {
+                all_cores.insert(all_cores.end(), grp.begin(), grp.end());
+            }
+            const CoreRangeSet worker_crs = detail::cores_to_range_set(all_cores);
+
+            constexpr std::uint32_t cb_in0 = tt::CBIndex::c_0;
+            constexpr std::uint32_t cb_w = tt::CBIndex::c_1;
+            constexpr std::uint32_t cb_part = tt::CBIndex::c_2;
+            constexpr std::uint32_t cb_recv = tt::CBIndex::c_3;
+            constexpr std::uint32_t cb_out = tt::CBIndex::c_16;
+            constexpr std::uint32_t sem_recv_0 = 0;
+            constexpr std::uint32_t sem_recv_1 = 1;
+            constexpr std::uint32_t sem_ack = 2;
+
+            constexpr std::uint32_t fp32_tile = 4096;
+            const tt::DataFormat w_fmt = to_data_format(args.w_down_inject.dtype());
+            const std::uint32_t w_tile = detail::dense_stream_tile_bytes(args.w_down_inject.dtype());
+
+            ProgramDescriptor desc;
+
+            auto add_cb = [&](std::uint32_t idx, std::uint32_t total_size, tt::DataFormat fmt, std::uint32_t page) {
+                desc.cbs.push_back(CBDescriptor{
+                    .total_size = total_size,
+                    .core_ranges = worker_crs,
+                    .format_descriptors = {{CBFormatDescriptor{
+                        .buffer_index = static_cast<std::uint8_t>(idx),
+                        .data_format = fmt,
+                        .page_size = page,
+                        .tile = std::nullopt,
+                        .face_geometry = std::nullopt}}},
+                    .remote_format_descriptors = {},
+                });
+            };
+
+            add_cb(cb_in0, 2U * p.kt_per_worker * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_w, p.nt * p.kt_per_worker * w_tile, w_fmt, w_tile);
+            add_cb(cb_part, p.nt * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_recv, 2U * p.total_cores * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+            add_cb(cb_out, 2U * fp32_tile, tt::DataFormat::Float32, fp32_tile);
+
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_recv_0, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_recv_1, .core_ranges = worker_crs, .initial_value = 0});
+            desc.semaphores.push_back(
+                SemaphoreDescriptor{.id = sem_ack, .core_ranges = worker_crs, .initial_value = 0});
+
+            // NCRISC (NOC_0): K-sharded DRAM weight reader (pins full slice in CB_W once).
+            KernelDescriptor reader;
+            reader.kernel_source = gr_down_kernels::reader_multirow;
+            reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            reader.core_ranges = worker_crs;
+            reader.compile_time_args = {cb_w, p.nt, p.kt_per_bank, p.kt_per_worker, w_tile};
+            reader.config = ReaderConfigDescriptor{};
+
+            // BRISC (NOC_1): double-buffered xn reader + partial sender + ping-pong reducer + DRAM writer.
+            KernelDescriptor writer;
+            writer.kernel_source = gr_down_kernels::writer_multirow;
+            writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            writer.core_ranges = worker_crs;
+            writer.compile_time_args = {
+                cb_in0,
+                cb_part,
+                cb_recv,
+                cb_out,
+                p.nt,
+                p.kt_per_worker,
+                p.total_cores,
+                p.emit_inject ? 1U : 0U,
+                sem_recv_0,
+                sem_recv_1,
+                sem_ack,
+            };
+            TensorAccessorArgs(*args.xn.buffer()).append_to(writer.compile_time_args);
+            TensorAccessorArgs(*args.act_out.buffer()).append_to(writer.compile_time_args);
+            TensorAccessorArgs(
+                (p.emit_inject && args.post_out.has_value()) ? *args.post_out->buffer() : *args.act_out.buffer())
+                .append_to(writer.compile_time_args);
+            writer.config = WriterConfigDescriptor{};
+
+            // Common runtime args: per group g, reducer coords (0..NT-1) + worker coords (NT..NT+TOTAL-1).
+            const std::uint32_t cra_stride = p.nt + p.total_cores;
+            writer.common_runtime_args.reserve(std::size_t{num_groups} * cra_stride);
+            for (std::uint32_t g = 0; g < num_groups; ++g) {
+                std::vector<CoreCoord> grp_reducers(p.nt);
+                for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
+                    if (p.core_reduce_n[cid] >= 0) {
+                        grp_reducers[static_cast<std::size_t>(p.core_reduce_n[cid])] = groups[g][cid];
+                    }
+                }
+                for (std::uint32_t ni = 0; ni < p.nt; ++ni) {
+                    writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(grp_reducers[ni])));
+                }
+                for (std::uint32_t wid = 0; wid < p.total_cores; ++wid) {
+                    writer.common_runtime_args.push_back(pack_xy(dev->worker_core_from_logical_core(groups[g][wid])));
+                }
+            }
+
+            // TRISC: multi-row split-K matmul + parallel FP32 reduction + SiLU / 2*sigmoid epilogue.
+            KernelDescriptor compute;
+            compute.kernel_source = gr_down_kernels::compute_multirow;
+            compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            compute.core_ranges = worker_crs;
+            compute.compile_time_args = {
+                cb_in0,
+                cb_w,
+                cb_part,
+                cb_recv,
+                cb_out,
+                p.nt,
+                p.kt_per_worker,
+                p.total_cores,
+            };
+            ComputeConfigDescriptor cc{
+                .math_fidelity = p.fidelity,
+                .fp32_dest_acc_en = true,
+                .unpack_to_dest_mode = {},
+                .math_approx_mode = false};
+            cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+            cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+            compute.config = cc;
+
+            const std::uint32_t base_m = p.m_tiles / num_groups;
+            const std::uint32_t rem_m = p.m_tiles % num_groups;
+            for (std::uint32_t g = 0; g < num_groups; ++g) {
+                const std::uint32_t m_count = base_m + (g < rem_m ? 1U : 0U);
+                const std::uint32_t m_start = g * base_m + std::min(g, rem_m);
+                const std::uint32_t cra_base = g * cra_stride;
+                for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
+                    const CoreCoord c = groups[g][cid];
+                    const std::uint32_t reduce_n =
+                        p.core_reduce_n[cid] >= 0 ? static_cast<std::uint32_t>(p.core_reduce_n[cid]) : 0xFFFFFFFFU;
+
+                    reader.emplace_runtime_args(
+                        c, {args.w_down_inject.buffer(), p.core_bank[cid], p.core_bank_k_start[cid]});
+
+                    std::vector<std::variant<std::uint32_t, Buffer*>> w_args;
+                    w_args.emplace_back(args.xn.buffer());
+                    w_args.emplace_back(args.act_out.buffer());
+                    if (args.post_out.has_value()) {
+                        w_args.emplace_back(args.post_out->buffer());
+                    } else {
+                        w_args.emplace_back(std::uint32_t{0});
+                    }
+                    w_args.emplace_back(cid);
+                    w_args.emplace_back(p.core_k_start[cid]);
+                    w_args.emplace_back(reduce_n);
+                    w_args.emplace_back(m_start);
+                    w_args.emplace_back(m_count);
+                    w_args.emplace_back(cra_base);
+                    writer.emplace_runtime_args(c, w_args);
+                    compute.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{reduce_n, m_count});
+                }
+            }
+
+            desc.kernels = {std::move(reader), std::move(writer), std::move(compute)};
+            return desc;
+        }
+    };
+
+    using program_factory_t = std::variant<MultiCore, MultiRow>;
+
+    static program_factory_t select_program_factory(const operation_attributes_t& attrs, const tensor_args_t&) {
+        if (attrs.m_tiles > 1U) {
+            return MultiRow{};
+        }
         return MultiCore{};
     }
 
@@ -444,11 +647,16 @@ struct GrDownDeviceOperation {
         validate_unit_batch_dims(w_shape, "w_down_inject");
         validate_unit_batch_dims(act_shape, "act_out");
 
-        if (xn_shape[-2] != detail::kGrDownTile || xn_shape[-1] != detail::kGrDownK) {
-            throw std::invalid_argument("gr_down: xn shape must be [..., 32, 8192]");
+        if (attrs.m_tiles == 0U) {
+            throw std::invalid_argument("gr_down: m_tiles must be >= 1");
         }
-        if (act_shape[-2] != detail::kGrDownTile || act_shape[-1] != detail::kGrDownActN) {
-            throw std::invalid_argument("gr_down: act_out shape must be [..., 32, 256]");
+        const std::uint32_t expected_rows = attrs.m_tiles * detail::kGrDownTile;
+
+        if (xn_shape[-2] != expected_rows || xn_shape[-1] != detail::kGrDownK) {
+            throw std::invalid_argument("gr_down: xn shape must be [..., 32*M_tiles, 8192]");
+        }
+        if (act_shape[-2] != expected_rows || act_shape[-1] != detail::kGrDownActN) {
+            throw std::invalid_argument("gr_down: act_out shape must be [..., 32*M_tiles, 256]");
         }
 
         auto* dev = args.xn.device();
@@ -456,7 +664,8 @@ struct GrDownDeviceOperation {
         GrDownConfig cfg;
         cfg.emit_inject = attrs.emit_inject;
         cfg.fidelity = attrs.fidelity;
-        const detail::GrDownPlan plan = detail::plan_gr_down(attrs.k, attrs.n, info, cfg, args.w_down_inject.dtype());
+        const detail::GrDownPlan plan =
+            detail::plan_gr_down(attrs.k, attrs.n, info, cfg, args.w_down_inject.dtype(), attrs.m_tiles);
 
         if (w_shape[-2] != plan.n || w_shape[-1] != plan.k) {
             throw std::invalid_argument("gr_down: w_down_inject shape must be [..., N, K]");
@@ -468,44 +677,67 @@ struct GrDownDeviceOperation {
                 "gr_down: w_down_inject memory config does not match gr_down_weight_memory_config");
         }
 
-        (void)inspect_xn(args.xn, plan);
-
-        if (!is_dram_interleaved(args.act_out) && args.act_out.memory_config() != gr_down_act_l1_memory_config(info)) {
-            throw std::invalid_argument(
-                "gr_down: act_out must be DRAM INTERLEAVED or match gr_down_act_l1_memory_config(dev)");
-        }
-
-        if (args.post_out.has_value()) {
-            const auto& post_shape = args.post_out->logical_shape();
-            validate_unit_batch_dims(post_shape, "post_out");
-            if (is_dram_interleaved(*args.post_out)) {
-                if (post_shape[-2] != detail::kGrDownTile || post_shape[-1] != detail::kGrDownTile) {
-                    throw std::invalid_argument("gr_down: DRAM post_out shape must be [..., 32, 32]");
+        if (attrs.m_tiles > 1U) {
+            if (!is_dram_interleaved(args.xn)) {
+                throw std::invalid_argument("gr_down: multi-row (R > 32) requires DRAM INTERLEAVED xn");
+            }
+            if (!is_dram_interleaved(args.act_out)) {
+                throw std::invalid_argument("gr_down: multi-row (R > 32) requires DRAM INTERLEAVED act_out");
+            }
+            if (args.post_out.has_value()) {
+                const auto& post_shape = args.post_out->logical_shape();
+                validate_unit_batch_dims(post_shape, "post_out");
+                if (!is_dram_interleaved(*args.post_out)) {
+                    throw std::invalid_argument("gr_down: multi-row (R > 32) requires DRAM INTERLEAVED post_out");
                 }
-            } else if (args.post_out->memory_config() == gr_down_post_l1_memory_config(info)) {
-                if (post_shape[-2] != detail::kGrDownPostReplicas * detail::kGrDownTile ||
-                    post_shape[-1] != detail::kGrDownTile) {
-                    throw std::invalid_argument("gr_down: L1-replicated post_out shape must be [..., 128, 32]");
+                if (post_shape[-2] != expected_rows || post_shape[-1] != detail::kGrDownTile) {
+                    throw std::invalid_argument("gr_down: multi-row post_out shape must be [..., 32*M_tiles, 32]");
                 }
-            } else {
+            }
+            if (args.live_rows_table.has_value()) {
+                throw std::invalid_argument("gr_down: live_rows_table is not supported for multi-row (R > 32)");
+            }
+        } else {
+            (void)inspect_xn(args.xn, plan);
+
+            if (!is_dram_interleaved(args.act_out) &&
+                args.act_out.memory_config() != gr_down_act_l1_memory_config(info)) {
                 throw std::invalid_argument(
-                    "gr_down: post_out must be DRAM INTERLEAVED or match gr_down_post_l1_memory_config(dev)");
+                    "gr_down: act_out must be DRAM INTERLEAVED or match gr_down_act_l1_memory_config(dev)");
             }
-        }
 
-        if (args.live_rows_table.has_value()) {
-            const Tensor& lr = *args.live_rows_table;
-            if (lr.dtype() != ttnn::DataType::UINT32) {
-                throw std::invalid_argument("gr_down: live_rows_table dtype must be UINT32");
+            if (args.post_out.has_value()) {
+                const auto& post_shape = args.post_out->logical_shape();
+                validate_unit_batch_dims(post_shape, "post_out");
+                if (is_dram_interleaved(*args.post_out)) {
+                    if (post_shape[-2] != detail::kGrDownTile || post_shape[-1] != detail::kGrDownTile) {
+                        throw std::invalid_argument("gr_down: DRAM post_out shape must be [..., 32, 32]");
+                    }
+                } else if (args.post_out->memory_config() == gr_down_post_l1_memory_config(info)) {
+                    if (post_shape[-2] != detail::kGrDownPostReplicas * detail::kGrDownTile ||
+                        post_shape[-1] != detail::kGrDownTile) {
+                        throw std::invalid_argument("gr_down: L1-replicated post_out shape must be [..., 128, 32]");
+                    }
+                } else {
+                    throw std::invalid_argument(
+                        "gr_down: post_out must be DRAM INTERLEAVED or match gr_down_post_l1_memory_config(dev)");
+                }
             }
-            if (lr.layout() != Layout::ROW_MAJOR) {
-                throw std::invalid_argument("gr_down: live_rows_table layout must be ROW_MAJOR");
-            }
-            if (lr.logical_shape().volume() != 1) {
-                throw std::invalid_argument("gr_down: live_rows_table must have volume 1");
-            }
-            if (lr.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) {
-                throw std::invalid_argument("gr_down: live_rows_table must be INTERLEAVED");
+
+            if (args.live_rows_table.has_value()) {
+                const Tensor& lr = *args.live_rows_table;
+                if (lr.dtype() != ttnn::DataType::UINT32) {
+                    throw std::invalid_argument("gr_down: live_rows_table dtype must be UINT32");
+                }
+                if (lr.layout() != Layout::ROW_MAJOR) {
+                    throw std::invalid_argument("gr_down: live_rows_table layout must be ROW_MAJOR");
+                }
+                if (lr.logical_shape().volume() != 1) {
+                    throw std::invalid_argument("gr_down: live_rows_table must have volume 1");
+                }
+                if (lr.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) {
+                    throw std::invalid_argument("gr_down: live_rows_table must be INTERLEAVED");
+                }
             }
         }
     }
@@ -528,6 +760,7 @@ struct GrDownDeviceOperation {
             attrs.fidelity,
             attrs.k,
             attrs.n,
+            attrs.m_tiles,
             args.xn.dtype(),
             args.xn.memory_config(),
             args.w_down_inject.dtype(),
@@ -559,10 +792,18 @@ void gr_down(
     const std::uint32_t k = detail::kGrDownK;
     const std::uint32_t n = cfg.emit_inject ? detail::kGrDownInjectN : detail::kGrDownActN;
 
+    const auto& xn_shape = xn.logical_shape();
+    validate_unit_batch_dims(xn_shape, "xn");
+    const std::uint32_t rows = xn_shape[-2];
+    if (rows == 0U || rows % detail::kGrDownTile != 0U) {
+        throw std::invalid_argument("gr_down: xn rows must be a positive multiple of 32");
+    }
+    const std::uint32_t m_tiles = rows / detail::kGrDownTile;
+
     if (cfg.weight_format.has_value()) {
         if (*cfg.weight_format == WeightFormat::Q8Code) {
             const auto info = dense_stream_device_info(*xn.device());
-            (void)detail::plan_gr_down(k, n, info, cfg, w_down_inject.dtype());
+            (void)detail::plan_gr_down(k, n, info, cfg, w_down_inject.dtype(), m_tiles);
             if (!scales.has_value()) {
                 throw std::invalid_argument("gr_down: WeightFormat::Q8Code requires a scale tensor");
             }
@@ -578,6 +819,7 @@ void gr_down(
         .fidelity = cfg.fidelity,
         .k = k,
         .n = n,
+        .m_tiles = m_tiles,
     };
     GrDownDeviceOperation::tensor_args_t args{
         .xn = xn,
