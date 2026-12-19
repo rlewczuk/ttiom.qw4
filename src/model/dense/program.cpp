@@ -146,7 +146,7 @@ bool Program::qsa_layer(int layer) const {
 void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) {
     hooks.moe_combine(layer, b_.routed);
     env_.point("routed.out", layer, b_.routed);
-    if (!(env_.gr_fused && env_.R == 32 && env_.shape.points == nullptr)) {
+    if (!(env_.gr_fused && env_.R == 32 && !env_.gr_points_active())) {
         {
             ZoneScopedN("ttiom.stage.ffn_combine");
             slots_.ffn_combine->run(layer);  // ffn_y = bf16(routed + shared_y)

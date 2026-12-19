@@ -108,6 +108,8 @@ TEST_SUITE("model_probe") {
              "--set",
              "spec=0",
              "--set",
+             "qwen4.gr.fused=true",
+             "--set",
              "reproducible=true"});
         proc.write(req_plain.dump() + "\n" + req_probed.dump() + "\n");
         proc.close_stdin();

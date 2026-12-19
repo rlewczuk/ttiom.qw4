@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -24,11 +25,13 @@
 
 #include "alloc_check.hpp"
 #include "dense/memory_report.hpp"
+#include "dense/points.hpp"
 #include "dense/runtime.hpp"
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
 #include "device_fixture.hpp"
 #include "full_stack.hpp"
+#include "model/dense/qsa.hpp"
 #include "model/golden.hpp"
 #include "replay_compare.hpp"
 
@@ -264,6 +267,77 @@ TEST_SUITE("fast") {
                   << peak.dram_peak_bytes << " B, dram allocated " << peak.dram_allocated_bytes << " B, l1 peak "
                   << peak.l1_peak_bytes << " B\n";
         CHECK(peak.buffer_allocations == 0);
+    }
+
+    TEST_CASE(
+        "Mode::Score with preserves_fused_path PointSink matches traced probe-off bitwise and delivers probe points") {
+        struct ReadOnlyProbeSink final : ttiom::dense::PointSink {
+            void step_begin(const Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            void at_point(
+                std::string_view name, int layer, ttnn::Tensor&, int rows, const ttiom::dense::PointMap*) override {
+                if (name == ttiom::models::qwen4::kQsaOwnPicks) {
+                    CHECK(rows == 16);
+                    qsa_picks_layers.insert(layer);
+                } else if (name == ttiom::models::qwen4::kQsaOwnScores) {
+                    CHECK(rows == 16);
+                    qsa_scores_layers.insert(layer);
+                } else if (name == "router.logits") {
+                    CHECK(rows == 16);
+                    router_layers.insert(layer);
+                } else if (name == "ffn.y") {
+                    saw_ffn_y = true;
+                }
+            }
+            void step_end() override {}
+            bool preserves_fused_path() const override { return true; }
+
+            std::set<int> qsa_picks_layers;
+            std::set<int> qsa_scores_layers;
+            std::set<int> router_layers;
+            bool saw_ffn_y = false;
+        };
+
+        Shared& s = shared();
+        REQUIRE(s.full->recipe().gr_fused());
+        Sequence seq(0);
+        seq.add(Mode::Score, 16, Logits::All);
+        const Step step = seq.view().front();
+        const std::size_t expected_logits =
+            std::size_t{16} * static_cast<std::size_t>(s.full->recipe().args().vocab_size);
+
+        // Reference: traced probe-off run.
+        s.full->stack().set_point_sink(nullptr);
+        t::clear_sessions(*s.full);
+        s.full->stack().run(step);
+        const auto ref_span = s.full->stack().logits();
+        REQUIRE(ref_span.size() == expected_logits);
+        const std::vector<float> ref_logits(ref_span.begin(), ref_span.end());
+        const t::SessionBytes ref_bytes = t::session_bytes(s.full->stack(), 0);
+
+        // Probed: read-only sink preserving fused GR and L1 handoffs.
+        ReadOnlyProbeSink sink;
+        t::clear_sessions(*s.full);
+        s.full->stack().set_point_sink(&sink);
+        try {
+            s.full->stack().run(step);
+        } catch (...) {
+            s.full->stack().set_point_sink(nullptr);
+            throw;
+        }
+        s.full->stack().set_point_sink(nullptr);
+        const auto got_span = s.full->stack().logits();
+        REQUIRE(got_span.size() == expected_logits);
+        const t::SessionBytes got_bytes = t::session_bytes(s.full->stack(), 0);
+
+        CHECK(std::memcmp(got_span.data(), ref_logits.data(), expected_logits * sizeof(float)) == 0);
+        CHECK(got_bytes.R == ref_bytes.R);
+        CHECK(got_bytes.rows == ref_bytes.rows);
+        CHECK(got_bytes.point == ref_bytes.point);
+        CHECK_FALSE(sink.saw_ffn_y);
+        CHECK(sink.qsa_picks_layers.size() == 10U);
+        CHECK(sink.qsa_scores_layers.size() == 10U);
+        CHECK(sink.router_layers.size() == 40U);
     }
 }
 

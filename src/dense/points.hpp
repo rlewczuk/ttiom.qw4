@@ -23,6 +23,9 @@ public:
     // rows first_row .. first_row + rows − 1. Never called outside a sweep.
     virtual void chunk_begin(int /*first_row*/) {}
     virtual void step_end() = 0;  // after segment H
+    // True for read-only sinks (such as score.probe) that never probe or override GR/FFN intermediate tensors or L1
+    // handoffs, so fused GR and L1-handoff stages preserve the probe-off numerical path.
+    virtual bool preserves_fused_path() const { return false; }
 };
 
 }  // namespace ttiom::dense

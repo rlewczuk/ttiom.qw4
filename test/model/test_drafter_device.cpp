@@ -29,6 +29,7 @@
 #include <ttnn/graph/graph_processor.hpp>
 
 #include "alloc_check.hpp"
+#include "dense/points.hpp"
 #include "dense/testing.hpp"
 #include "device_fixture.hpp"
 #include "full_stack.hpp"
@@ -896,11 +897,49 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
     fs.reset(0);
     fs.stack().run(step4);
     const auto fused_cu_ops = count_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
+    const std::vector<float> logits_cu4_ref = read_logits(fs.stack(), 0, vocab);
     CHECK(fused_cu_ops.gr_write_norm == 3);
     CHECK(fused_cu_ops.gr_down == 3);
     CHECK(fused_cu_ops.gr_up_mix == 3);
     CHECK(fused_cu_ops.hc_pre == 0);
     CHECK(fused_cu_ops.hc_post == 0);
+
+    // (a2) Read-only PointSink with preserves_fused_path() == true keeps DrafterProgram::segment_h fused
+    //      (3 gr_write_norm ops, no ffn_combine) and produces bitwise-identical logits to points == nullptr.
+    {
+        struct ReadOnlyFusedSink final : ttiom::dense::PointSink {
+            void step_begin(const Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            void at_point(std::string_view name, int, ttnn::Tensor&, int, const ttiom::dense::PointMap*) override {
+                if (name == "ffn.y") {
+                    saw_ffn_y = true;
+                }
+            }
+            void step_end() override {}
+            bool preserves_fused_path() const override { return true; }
+            bool saw_ffn_y = false;
+        };
+        struct SinkGuard {
+            ttiom::dense::LayerStack& stack;
+            SinkGuard(ttiom::dense::LayerStack& s, ttiom::dense::PointSink* p) : stack(s) { stack.set_point_sink(p); }
+            ~SinkGuard() { stack.set_point_sink(nullptr); }
+        };
+        ReadOnlyFusedSink fused_sink;
+        fs.reset(0);
+        fs.stack().run(step4);
+        const auto probed_cu_ops = [&] {
+            const SinkGuard guard(fs.stack(), &fused_sink);
+            return count_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
+        }();
+        const std::vector<float> logits_cu4_probed = read_logits(fs.stack(), 0, vocab);
+        CHECK(probed_cu_ops.gr_write_norm == 3);
+        CHECK(probed_cu_ops.gr_down == 3);
+        CHECK(probed_cu_ops.gr_up_mix == 3);
+        CHECK(probed_cu_ops.hc_pre == 0);
+        CHECK(probed_cu_ops.hc_post == 0);
+        CHECK_FALSE(fused_sink.saw_ffn_y);
+        CHECK(bytes_equal(logits_cu4_probed, logits_cu4_ref));
+    }
 
     // (c) M_live = 1 vs M_live = 4 vs M_live = 6 (> 4 fallback, shifted first_row): bitwise identical live-row logits.
     const std::vector<std::int32_t> tok1{100};

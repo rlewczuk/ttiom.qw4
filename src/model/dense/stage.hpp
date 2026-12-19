@@ -94,6 +94,9 @@ struct StageEnv {
     void point(std::string_view name, int layer, ttnn::Tensor& t, const dense::PointMap* map = nullptr) const {
         shape.point(name, layer, t, map);
     }
+
+    // True when a PointSink that probes or overrides GR/FFN intermediate tensors is attached (EagerMode).
+    bool gr_points_active() const { return shape.points != nullptr && !shape.points->preserves_fused_path(); }
 };
 
 // A dense weight matmul with fp32 accumulation at `fidelity` into a preallocated `out`-dtype output: ds::Linear where

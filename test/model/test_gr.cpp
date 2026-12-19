@@ -982,5 +982,45 @@ TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision
         CHECK(
             vec_rel_l2(read_bf16_as_f32(def_prog->buffers().attn_x), read_bf16_as_f32(fused_prog->buffers().attn_x)) <
             1e-2);
+
+        if (m_live == 2) {
+            struct ReadOnlyFusedSink final : dense::PointSink {
+                void step_begin(const dense::Step&) override {}
+                bool runs_layer(int) const override { return true; }
+                void at_point(std::string_view, int, ttnn::Tensor&, int, const dense::PointMap*) override {}
+                void step_end() override {}
+                bool preserves_fused_path() const override { return true; }
+            };
+            ReadOnlyFusedSink fused_sink;
+            const std::vector<float> ref_streams = def_prog->buffers().streams.to_vector<float>();
+            const std::vector<float> ref_final_x = read_bf16_as_f32(def_prog->buffers().attn_x);
+
+            // Zero ffn_y so any fallback to WriteOnly diverges immediately.
+            upload_f32(std::vector<float>(std::size_t{kR} * kHidden, 0.0f), kHidden, def_prog->buffers().ffn_y);
+            def_shape.points = &fused_sink;
+            const auto [p_l0_attn, p_l0_ffn, p_l2_attn] = run_sites(*def_prog);
+            def_shape.points = nullptr;
+            const std::vector<float> got_streams = def_prog->buffers().streams.to_vector<float>();
+            const std::vector<float> got_final_x = read_bf16_as_f32(def_prog->buffers().attn_x);
+
+            const auto check_bitwise_vec = [](const std::vector<float>& a, const std::vector<float>& b, std::size_t n) {
+                REQUIRE(a.size() >= n);
+                REQUIRE(b.size() >= n);
+                std::size_t mismatches = 0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (std::bit_cast<std::uint32_t>(a[i]) != std::bit_cast<std::uint32_t>(b[i])) {
+                        ++mismatches;
+                    }
+                }
+                CHECK(mismatches == 0U);
+            };
+            const std::size_t hidden_n = static_cast<std::size_t>(m_live) * kHidden;
+            const std::size_t streams_n = static_cast<std::size_t>(m_live) * kK;
+            check_bitwise_vec(p_l0_attn, d_l0_attn, hidden_n);
+            check_bitwise_vec(p_l0_ffn, d_l0_ffn, hidden_n);
+            check_bitwise_vec(p_l2_attn, d_l2_attn, hidden_n);
+            check_bitwise_vec(got_streams, ref_streams, streams_n);
+            check_bitwise_vec(got_final_x, ref_final_x, hidden_n);
+        }
     }
 }

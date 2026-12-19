@@ -20,7 +20,7 @@ namespace ttiom::models::qwen4 {
 
 enum class Sublayer : std::uint8_t { attn, ffn };
 
-// Fused decode (R == 32, gr_fused) NormOnly policy when points == nullptr:
+// Fused decode (R == 32, gr_fused) NormOnly policy when !gr_points_active():
 //   Always: always run NormOnly (default; safe for standalone callers like Drafter).
 //   Skip: skip NormOnly (preceding gr_write_attn or gr_write_ffn already wrote L1 xn).
 //   SkipAfterFfnWrite: run NormOnly only at layer 0 and Engram layers; skip on layers 2..39.
@@ -50,8 +50,8 @@ struct GrReadSpec {
     // Unfused GrRead: reuse `in` as the `g` scratch buffer after block_norm (saves [1,1,R,4*hidden] fp32 DRAM).
     // Caller must not read `in` after run().
     bool reuse_in_as_g = false;
-    // Fused decode (R == 32, gr_fused): fused_norm controls NormOnly / NormDownOnly when points == nullptr; post_to_l1
-    // writes post directly into L1 (slot selected by post_slot) when points == nullptr.
+    // Fused decode (R == 32, gr_fused): fused_norm controls NormOnly / NormDownOnly when !gr_points_active();
+    // post_to_l1 writes post directly into L1 (slot selected by post_slot) when !gr_points_active().
     FusedNorm fused_norm = FusedNorm::Always;
     bool post_to_l1 = false;
     PostSlot post_slot = PostSlot::attn;
@@ -64,7 +64,8 @@ std::unique_ptr<Stage> make_gr_read(StageEnv&, Sublayer, const Stage* share = nu
 // A GR write: ops::hc_post(y, residual, post, comb = the identity, out), out_s = residual_s + post_s · y; attn:
 // streams, attn_y, attn_post into mid; ffn: mid, ffn_y, ffn_post into streams. Under gr_fused at R == 32, both
 // sublayers use ops::gr_write_norm sharing scratch with `share` (gr_read_attn): attn uses WriteNorm; ffn absorbs
-// ffn_combine via WriteNormFfnCombine / WriteOnlyFfnCombine when points == nullptr (WriteOnly when points != nullptr).
+// ffn_combine via WriteNormFfnCombine / WriteOnlyFfnCombine when !gr_points_active() (WriteOnly when
+// gr_points_active()).
 // No point (mid and out are the program's).
 std::unique_ptr<Stage> make_gr_write(StageEnv&, Sublayer, const Stage* share = nullptr);
 

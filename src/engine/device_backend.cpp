@@ -84,6 +84,7 @@ public:
     void step_begin(const dense::Step&) override {}
     bool runs_layer(int) const override { return true; }
     void step_end() override {}
+    bool preserves_fused_path() const override { return true; }
 
     void at_point(std::string_view name, int layer, ttnn::Tensor& t, int rows, const dense::PointMap*) override {
         const bool is_picks = name == models::qwen4::kQsaOwnPicks;

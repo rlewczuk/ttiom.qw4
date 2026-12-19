@@ -544,7 +544,7 @@ void DrafterProgram::segment_h(dense::SegmentHooks& hooks) {
     ZoneScopedN("ttiom.drafter.segment_h");
     hooks.moe_combine(drafter_layer_, b_.routed);
     env_.point("routed.out", drafter_layer_, b_.routed);
-    if (!(env_.gr_fused && env_.R == 32 && env_.shape.points == nullptr)) {
+    if (!(env_.gr_fused && env_.R == 32 && !env_.gr_points_active())) {
         ffn_combine_->run(drafter_layer_);
         env_.point("ffn.y", drafter_layer_, b_.ffn_y);
     }

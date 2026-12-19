@@ -1350,6 +1350,177 @@ TEST_CASE("GR handoff: M_live=1..4 all-L1 vs DRAM-fallback, zero alloc, and poin
     }
 }
 
+TEST_CASE("GR fused R=32: PointSink::preserves_fused_path preserves fused GR, L1 handoff, and segment_h") {
+    struct DefaultSink final : ttiom::dense::PointSink {
+        void step_begin(const ttiom::dense::Step&) override {}
+        bool runs_layer(int) const override { return true; }
+        void at_point(std::string_view, int, ttnn::Tensor&, int, const ttiom::dense::PointMap*) override {}
+        void step_end() override {}
+    };
+    struct ReadOnlyFusedSink final : ttiom::dense::PointSink {
+        void step_begin(const ttiom::dense::Step&) override {}
+        bool runs_layer(int) const override { return true; }
+        void at_point(std::string_view name, int, ttnn::Tensor&, int, const ttiom::dense::PointMap*) override {
+            if (name == "ffn.y") {
+                saw_ffn_y = true;
+            }
+        }
+        void step_end() override {}
+        bool preserves_fused_path() const override { return true; }
+        bool saw_ffn_y = false;
+    };
+
+    t::Fixture& f = fast();
+    REQUIRE(f.recipe().gr_fused());
+    t::Driver d(f, "s1", 0);
+    q::Program& p = d.program(t::kDecodeR);
+    q::Buffers& b = p.buffers();
+    q::Slots& s = p.slots();
+    const std::span<const std::int32_t> ids(d.golden().tokens());
+
+    DefaultSink default_sink;
+    ReadOnlyFusedSink fused_sink;
+    CHECK_FALSE(default_sink.preserves_fused_path());
+    CHECK(fused_sink.preserves_fused_path());
+
+    auto* saved_points = d.env(t::kDecodeR).points;
+    d.env(t::kDecodeR).points = nullptr;
+    CHECK_FALSE(p.env().gr_points_active());
+    d.env(t::kDecodeR).points = &default_sink;
+    CHECK(p.env().gr_points_active());
+    d.env(t::kDecodeR).points = &fused_sink;
+    CHECK_FALSE(p.env().gr_points_active());
+
+    const auto read_l1 = [](const ttnn::Tensor& l1_t) {
+        return t::read_floats(ttnn::to_memory_config(l1_t, tt::tt_metal::MemoryConfig{}));
+    };
+    const auto first_m = [](const std::vector<float>& v, std::size_t m, std::size_t width) {
+        return std::span<const float>(v).first(m * width);
+    };
+    const auto make_shared_y = [](const t::Golden& golden, int layer, std::int64_t first, int rows) {
+        const t::HostTensor<float> out = golden.rows(layer, "shared.out", first, rows);
+        const t::HostTensor<float> gate = golden.rows(layer, "shared.gate", first, rows);
+        t::HostTensor<float> sy = out;
+        for (int r = 0; r < rows; ++r) {
+            const float g = 1.0f / (1.0f + std::exp(-gate.data[static_cast<std::size_t>(r)]));
+            for (int c = 0; c < t::kDim; ++c) {
+                sy.data[static_cast<std::size_t>((r * t::kDim) + c)] *= g;
+            }
+        }
+        return sy;
+    };
+    const auto enable_all_l1 = [&] {
+        b.handoff = {};
+        b.handoff.gdn_reads_l1 = true;
+        b.handoff.gdn_writes_l1 = true;
+        b.handoff.qsa_reads_l1 = true;
+        b.handoff.qsa_writes_l1 = true;
+        b.handoff.router_reads_l1 = true;
+        b.handoff.shared_expert_reads_l1 = true;
+        b.handoff.moe_hot_reads_l1 = true;
+        b.handoff.routed_writes_l1 = true;
+        b.handoff.shared_y_writes_l1 = true;
+    };
+
+    constexpr std::size_t kM = 2;
+    constexpr float kSentinel = 123.5f;
+    const t::HostTensor<float> sentinel_2048{
+        {t::kDecodeR, t::kDim}, std::vector<float>(std::size_t{t::kDecodeR} * t::kDim, kSentinel)};
+    const t::HostTensor<float> zero_2048{{static_cast<int>(kM), t::kDim}, std::vector<float>(kM * t::kDim, 0.0f)};
+    const auto all_sentinel = [](std::span<const float> v) {
+        return std::all_of(v.begin(), v.end(), [](float x) { return x == kSentinel; });
+    };
+
+    const ttiom::dense::Step step{
+        .mode = ttiom::dense::Mode::Decode,
+        .tokens = ids.subspan(10, kM),
+        .start_pos = 10,
+        .logits = ttiom::dense::Logits::Last};
+    p.tables({&step, 1});
+    p.write_tables(0);
+
+    // 1. All-L1 fused GR chain (L0) with preserves_fused_path() == true matches points == nullptr bitwise,
+    //    elides DRAM mirrors when L1 consumers opt in, and reads routed_l1/shared_y_l1 rather than DRAM ffn_y.
+    t::StepContext ctx0{.driver = d, .program = p, .step = step, .layer = 0, .first = 10, .rows = static_cast<int>(kM)};
+    const t::HostTensor<float> sy0 = make_shared_y(d.golden(), 0, 10, static_cast<int>(kM));
+    const auto run_all_l1_chain = [&](ttiom::dense::PointSink* sink) {
+        d.env(t::kDecodeR).points = sink;
+        enable_all_l1();
+        ctx0.write(b.streams, "in");
+        ctx0.write(b.attn_x, sentinel_2048);
+        ctx0.write(b.ffn_x, sentinel_2048);
+        ctx0.write(b.ffn_y, zero_2048);
+        s.gr_read_attn->run(0);
+        const std::vector<float> attn_x_l1 = read_l1(*b.attn_x_l1);
+        const std::vector<float> attn_x_dram = t::read_floats(b.attn_x);
+        ctx0.write(b.attn_y, "attn.y");
+        ttnn::to_memory_config(b.attn_y, b.attn_y_l1->memory_config(), std::nullopt, *b.attn_y_l1);
+        ctx0.write(b.attn_y, zero_2048);
+        s.gr_write_attn->run(0);
+        const std::vector<float> mid = t::read_floats(b.mid);
+        s.gr_read_ffn->run(0);
+        const std::vector<float> ffn_x_l1 = read_l1(*b.ffn_x_l1);
+        const std::vector<float> ffn_x_dram = t::read_floats(b.ffn_x);
+        ctx0.write(b.routed, "routed.out");
+        ctx0.write(b.shared_y, sy0);
+        ttnn::to_memory_config(b.routed, b.routed_l1->memory_config(), std::nullopt, *b.routed_l1);
+        ttnn::to_memory_config(b.shared_y, b.shared_y_l1->memory_config(), std::nullopt, *b.shared_y_l1);
+        ctx0.write(b.routed, zero_2048);
+        ctx0.write(b.shared_y, zero_2048);
+        s.gr_write_ffn->run(0);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        b.handoff = {};
+        return std::tuple{attn_x_l1, attn_x_dram, mid, ffn_x_l1, ffn_x_dram, t::read_floats(b.streams)};
+    };
+
+    const auto [ref_ax, ref_ax_dram, ref_mid, ref_fx, ref_fx_dram, ref_streams] = run_all_l1_chain(nullptr);
+    const auto [got_ax, got_ax_dram, got_mid, got_fx, got_fx_dram, got_streams] = run_all_l1_chain(&fused_sink);
+
+    CHECK(all_sentinel(first_m(ref_ax_dram, kM, t::kDim)));
+    CHECK(all_sentinel(first_m(got_ax_dram, kM, t::kDim)));
+    CHECK(all_sentinel(first_m(ref_fx_dram, kM, t::kDim)));
+    CHECK(all_sentinel(first_m(got_fx_dram, kM, t::kDim)));
+    CHECK(bitwise_equal(first_m(got_ax, kM, t::kDim), first_m(ref_ax, kM, t::kDim)));
+    CHECK(bitwise_equal(first_m(got_mid, kM, t::kHc * t::kDim), first_m(ref_mid, kM, t::kHc * t::kDim)));
+    CHECK(bitwise_equal(first_m(got_fx, kM, t::kDim), first_m(ref_fx, kM, t::kDim)));
+    CHECK(bitwise_equal(first_m(got_streams, kM, t::kHc * t::kDim), first_m(ref_streams, kM, t::kHc * t::kDim)));
+
+    // 2. Program::ffn_tail / segment_h at L39 skips ffn_combine under preserves_fused_path() == true and matches
+    //    points == nullptr bitwise.
+    {
+        t::Driver d39(f, "s1", 39);
+        const t::HostTensor<float> sy39 = make_shared_y(d39.golden(), 39, 10, static_cast<int>(kM));
+        const auto run_seg_h = [&](ttiom::dense::PointSink* sink) {
+            d39.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& bb = c.program.buffers();
+                q::Slots& ss = c.program.slots();
+                auto* prev = c.driver.env(t::kDecodeR).points;
+                c.driver.env(t::kDecodeR).points = sink;
+                c.write(bb.streams, "mid");
+                c.write(bb.attn_y, zero_2048);
+                ss.gr_write_attn->run(39);
+                ss.gr_read_ffn->run(39);
+                c.write(bb.shared_y, sy39);
+                c.write(bb.ffn_y, zero_2048);
+                c.program.segment_h(c.driver.hooks(t::kDecodeR));
+                c.driver.env(t::kDecodeR).points = prev;
+            });
+            q::Buffers& bb = d39.program(t::kDecodeR).buffers();
+            return std::tuple{t::read_floats(bb.ffn_y), t::read_floats(bb.streams), t::read_floats(bb.attn_x)};
+        };
+        fused_sink.saw_ffn_y = false;
+        const auto [ref_ffn_y, ref_l39_out, ref_final_x] = run_seg_h(nullptr);
+        const auto [got_ffn_y, got_l39_out, got_final_x] = run_seg_h(&fused_sink);
+        CHECK_FALSE(fused_sink.saw_ffn_y);
+        const auto ffn_y_rows = first_m(got_ffn_y, kM, t::kDim);
+        CHECK(std::all_of(ffn_y_rows.begin(), ffn_y_rows.end(), [](float v) { return v == 0.0f; }));
+        CHECK(bitwise_equal(first_m(got_l39_out, kM, t::kHc * t::kDim), first_m(ref_l39_out, kM, t::kHc * t::kDim)));
+        CHECK(bitwise_equal(first_m(got_final_x, kM, t::kDim), first_m(ref_final_x, kM, t::kDim)));
+    }
+
+    d.env(t::kDecodeR).points = saved_points;
+}
+
 TEST_SUITE("full") {
     TEST_CASE("full: GR read and write, hc set") { gr_full(true); }
     TEST_CASE("full: GR read and write, hc unset") { gr_full(false); }

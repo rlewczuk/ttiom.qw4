@@ -455,7 +455,7 @@ public:
     void run(int layer) override {
         FusedGrScratch& s = *s_;
         const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
-        const bool points_on = env_.shape.points != nullptr;
+        const bool points_on = env_.gr_points_active();
 
         const bool run_norm =
             points_on || spec_.fused_norm == FusedNorm::Always ||
@@ -703,7 +703,7 @@ public:
         FusedGrScratch& s = *s_;
         const ttnn::Tensor& norm_w = env_.weight(layer, "mlp_hyper_connection.hc_norm.weight");
         const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
-        const bool points_on = env_.shape.points != nullptr;
+        const bool points_on = env_.gr_points_active();
         const bool is_drafter = layer >= env_.args.num_hidden_layers;
         const bool y_l1 = !points_on && !is_drafter && b.attn_y_l1.has_value() &&
                           (is_qsa_layer(env_.args, layer) ? b.handoff.qsa_writes_l1 : b.handoff.gdn_writes_l1);
@@ -778,7 +778,7 @@ public:
         Buffers& b = env_.buffers;
         FusedGrScratch& s = *s_;
         const ttnn::Tensor& live_rows = env_.tables.tensor("live_rows");
-        if (env_.shape.points != nullptr) {
+        if (env_.gr_points_active()) {
             exact_fp32_select(b.ffn_post, s.gather_post, s.post_dram, s.gather_sc, compute_);
             ops::gr_write_norm(
                 b.mid,
@@ -920,7 +920,7 @@ public:
         const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
         const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
         const bool has_post = spec_.post != nullptr;
-        const bool points_on = env_.shape.points != nullptr;
+        const bool points_on = env_.gr_points_active();
 
         ops::block_norm(spec_.in, norm_w, eps_, s.xn, group_, true);
         ops::gr_down(
