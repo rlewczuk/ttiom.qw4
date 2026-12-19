@@ -202,20 +202,20 @@ def test_a_device_entrys_tt_metal_logs_are_neither_a_case_nor_in_its_entry_nor_i
         "test-writes: generated inputs written: 0.0 MiB (budget 2048 MiB per cold run)",
         "test-writes: tt-metal's kernel cache rewritten (an estimate): 2.5 MiB (budget 512 MiB per run)",
         "      2.5 MiB  dev  (tt-metal cache)",
-        "test-writes: tt-metal's logs (generated/, an estimate): 5.0 MiB (budget 64 MiB per run)",
+        "test-writes: tt-metal's logs (generated/, an estimate): 5.0 MiB (budget 256 MiB per run)",
         "      5.0 MiB  dev  (tt-metal logs)",
         "test-writes: the tests wrote 4.5 MiB (disk 4.5 + tmpfs 0.0; budget 1024 MiB)",
     ]
 
 
-def test_tt_metal_logs_over_64_mib_are_flagged_over_budget(tmp_path):
-    _, out = report(tmp_path, [(70 * MiB, "dev", "-"), (65 * MiB, "dev", "(tt-metal logs)")])
+def test_tt_metal_logs_over_256_mib_are_flagged_over_budget(tmp_path):
+    _, out = report(tmp_path, [(260 * MiB, "dev", "-"), (257 * MiB, "dev", "(tt-metal logs)")])
     assert (
-        "test-writes: tt-metal's logs (generated/, an estimate): 65.0 MiB (budget 64 MiB per run): OVER BUDGET" in out
+        "test-writes: tt-metal's logs (generated/, an estimate): 257.0 MiB (budget 256 MiB per run): OVER BUDGET" in out
     )
-    assert out[-1] == "test-writes: the tests wrote 5.0 MiB (disk 5.0 + tmpfs 0.0; budget 1024 MiB)"
-    _, out = report(tmp_path, [(70 * MiB, "dev", "-"), (64 * MiB, "dev", "(tt-metal logs)")])
-    assert "test-writes: tt-metal's logs (generated/, an estimate): 64.0 MiB (budget 64 MiB per run)" in out
+    assert out[-1] == "test-writes: the tests wrote 3.0 MiB (disk 3.0 + tmpfs 0.0; budget 1024 MiB)"
+    _, out = report(tmp_path, [(260 * MiB, "dev", "-"), (256 * MiB, "dev", "(tt-metal logs)")])
+    assert "test-writes: tt-metal's logs (generated/, an estimate): 256.0 MiB (budget 256 MiB per run)" in out
 
 
 def test_an_entry_whose_estimates_exceed_its_measured_bytes_shows_0_and_is_listed_apart(tmp_path):
@@ -241,7 +241,7 @@ def test_an_entry_whose_estimates_exceed_its_measured_bytes_shows_0_and_is_liste
         "test-writes: generated inputs written: 0.0 MiB (budget 2048 MiB per cold run)",
         "test-writes: tt-metal's kernel cache rewritten (an estimate): 0.0 MiB (budget 512 MiB per run)",
         "      0.0 MiB  engine_learned  (tt-metal cache)",
-        "test-writes: tt-metal's logs (generated/, an estimate): 2.3 MiB (budget 64 MiB per run)",
+        "test-writes: tt-metal's logs (generated/, an estimate): 2.3 MiB (budget 256 MiB per run)",
         "      2.3 MiB  engine_learned  (tt-metal logs)",
         "test-writes: kernel compiles' temporaries (cold compiles, already in their entries): 2.6 MiB",
         "      2.6 MiB  engine_learned  learned (kernel compile)",

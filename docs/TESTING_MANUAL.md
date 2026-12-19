@@ -160,9 +160,11 @@ These are counted on lines of their own, outside the cases and the run budget:
 | What | Line | Budget |
 |---|---|---|
 | tt-metal's kernel cache (`$TT_METAL_CACHE/tt-metal-cache`, else `~/.cache/tt-metal-cache`), written only when a kernel is compiled or relinked; measured by the files changed during an entry that holds the device lock, when the entry wrote over 1 MiB outside tt-metal's logs (a warm entry writes ~0.1–0.2 MiB; below that the line is 0 and any rewrite stays in the entry's own bytes) | `(tt-metal cache)`, a device case's share `<case> (tt-metal cache)` | 512 MiB a run (0 when warm) |
-| tt-metal's logs (`$TT_METAL_LOGS_PATH/generated/`), rewritten by every device process and needed for triage (`docs/DEBUGGING.md`) | `(tt-metal logs)`, a device case's share `<case> (tt-metal logs)` | 64 MiB a run (~14 MiB today): a cap against a logger left on |
+| tt-metal's logs (`$TT_METAL_LOGS_PATH/generated/`), rewritten by every device process and needed for triage (`docs/DEBUGGING.md`) | `(tt-metal logs)`, a device case's share `<case> (tt-metal logs)` | 256 MiB a run (~73 MiB across 53 device entries, 2026-12-19): a cap against a logger left on |
 | A cold kernel compile's temporaries in `$TMPDIR` | `<case> (kernel compile)` | not judged |
 | Generated inputs (below) | `(generated)`, `<name> (generated)` | 2 GiB a run that writes them all (~1.45 GiB, 2026-12-07) |
+
+The tt-metal logs budget was raised from 64 MiB to 256 MiB by the user's decision of 2026-12-19, when 53 device entries wrote 72.8 MiB of Inspector YAML logs (up from ~14.2 MiB on 2026-11-07), preserving `generated/inspector/*.yaml` for `tt-triage`.
 
 Estimates are toward the test: when one file is truncated by several opens, only what the last left is taken out. A file of the kernel cache rewritten in place, in a directory that got no new entry, counts as the entry's or the case's own bytes.
 

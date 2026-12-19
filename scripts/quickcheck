@@ -39,7 +39,7 @@
 # "... (generated)", "... (tt-metal cache)" and "... (tt-metal logs)" as the report says):
 # <build>/quickcheck-writes.tsv; on a pass, scripts/test-writes's report (the cases over 8 MiB,
 # the largest entries, the generated inputs against 2 GiB, tt-metal's cache against 512 MiB and
-# its logs against 64 MiB, the disk + tmpfs total,
+# its logs against 256 MiB, the disk + tmpfs total,
 # flagged OVER BUDGET above 1,024 MiB) comes next.
 # Neither changes the exit code or the summary line. A device test that follows a failed one
 # probes the device and resets it when it is hung, and a failed one that hung it is reset and rerun
