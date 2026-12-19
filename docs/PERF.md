@@ -175,6 +175,43 @@ Measured on `ttb1` with `qwen4-35b-a3b-mxfp4.gguf` (`--spec 0`, `tt-metal` `e2c0
   - 512K all-resident (`context_length=524288`, `reproducible=true`, 1,000 tokens): **29.79 tok/s**, **10,240** experts resident (`resident_layers_min = 40`), **0** promotions, **0** evictions, **0** promotion failures, **3,705.4 MiB** `free_dram` headroom.
 - **§ 6C shortlist+rescore Long Gate & status:** `qwen4.head.shortlist_rescore=bfp8` passes `ttiom-eval longgate --level reduced --class numeric` against baseline `9fc39965225d-e64ad2bb` (**verdict `pass`**, **20 / 20** budget rules passed; `reduced-long` `371.6 s`, `peak_rss 22.23 GiB`, `cap_honoured = true`; `reduced-needles-agent` `857.8 s`, `peak_rss 38.75 GiB`, `cap_honoured = true`; `spans_all` KL delta `−0.000915`, `top1` delta `−0.00049`, `top1_confident` delta `−0.00021`, `0` router/indexer flips; `MemoryLedger` accounts for the ~970 MiB host BF16 copy with `ledger ratio 0.999, cap_honoured = true`). Ships default-off (`"off"`); full 500K Long Gate (`--level full`) + user sign-off required before enabling by default.
 
+### Fused GR (`015-QW4-PERF/GR`)
+
+Closing verification (`docs/perf/exp/261219-GR-GATE.md`) measured `2026-12-19` on `ttb1` (`ttiom.qw4` `dc67b124`, `tt-metal` `e2c005851b`, `qwen4-35b-a3b-mxfp4.gguf`, `--spec 0`, 1 Session, greedy, `bfp8_b` KV, default `qwen4.gr.fused=true`, `qwen4.gr.deferred_norm=false`, `--cores 16 --cap-gib default`) against `REBASELINE` (`261217-REBASELINE.md`, `85a1d0bb`). Note: `dc67b124` also includes `015-QW4-PERF/HEAD` (`−0.373 ms` on `head`); both the isolated GR stage delta and unified end-to-end tok/s are shown below.
+
+#### Post-GR 8K `P1` stage table (`segment_profile_qwen4 --mode step --context 131072 --position 8192 --position-fill jump`)
+
+| Stage / Group | `REBASELINE` Ops | `REBASELINE` Total ms | Post-GR Ops | Post-GR Device ms | Post-GR Gap ms | Post-GR Total ms (Share) | Δ Total ms |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| **GR** | 1,520 | 14.066 (30.6%) | **242** | **3.499** | **0.921** | **4.420** (12.6%) | **−9.646 ms (−68.6%)** |
+| &nbsp;&nbsp;`gr_read_attn` | 720 | 5.843 | 82 | 1.216 | 0.538 | 1.754 (5.0%) | −4.089 ms |
+| &nbsp;&nbsp;`gr_read_ffn` | 720 | 5.828 | 80 | 1.202 | 0.299 | 1.501 (4.3%) | −4.327 ms |
+| &nbsp;&nbsp;`gr_write_attn` | 40 | 1.198 | 40 | 0.496 | 0.074 | 0.570 (1.6%) | −0.628 ms |
+| &nbsp;&nbsp;`gr_write_ffn` | 40 | 1.197 | 40 | 0.585 | 0.010 | 0.595 (1.7%) | −0.602 ms |
+| **MoE** | 1,320 | 12.475 (27.1%) | 1,320 | 10.563 | 1.600 | **12.163** (34.6%) | −0.312 ms |
+| **GDN** (`gdn`) | 420 | 8.018 (17.4%) | 420 | 7.715 | 0.150 | **7.865** (22.4%) | −0.153 ms |
+| **QSA** (`qsa`) | 1,210 | 7.125 (15.5%) | 1,210 | 6.150 | 0.930 | **7.080** (20.1%) | −0.045 ms |
+| **head** (`head`) | 17 | 2.524 (5.5%) | **1** | 2.135 | 0.016 | **2.151** (6.1%) | −0.373 ms (`HEAD`) |
+| **other** (`final_mix` 0.031 ms, `ffn_combine` absorbed) | 215 | 1.824 (4.0%) | **126** | 1.174 | 0.299 | **1.473** (4.2%) | −0.351 ms |
+| **Σ device + Σ gap** | **4,702** | **46.033** | **3,319** | **31.236** | **3.917** | **35.153** | **−10.880 ms (−23.6%)** |
+| **Profiler-off step wall** | — | 44.124 ms | — | — | — | **33.489 ms** | **−10.635 ms (−24.1%)** |
+
+- Meets BF16/HiFi4 3-op GR targets (`device 3.499 ms ≤ 3.6 ms`, `total incl. gaps 4.420 ms ≤ 4.6 ms`, every fused decode-shape GR site ≤ 4 device ops: 3 ops per site on `A_0`, `A_2..A_39`, `H`, and Drafter `D_A`/`D_H`/`D_F`; 4 ops across layer 1's Engram split). Including `final_mix` (`−0.092 ms`) and absorbed `ffn_combine` (`−0.251 ms`), fused GR saves **−9.989 ms/step** and removes **1,367 ops/step**.
+
+#### Per-depth decode tok/s gain & non-regression (median of 3 cold runs on `ttb1`)
+
+| Workload | Context / Prompt | `REBASELINE` Decode | Post-GR Decode (range) | Δ Decode | `REBASELINE` Prefill / TTFT | Post-GR Prefill / TTFT | Δ Prefill / TTFT |
+|:--|:--|--:|:--|--:|:--|:--|:--|
+| **S1** (8K, `--spec 0`) | 131,072 / 8,192 | 22.64 tok/s | **29.66 tok/s** (29.64–29.67) | **+31.0%** (+7.02) | 1,853.1 / 4.42 s | **2,032.5** / **4.03 s** | +9.7% / −8.8% |
+| **S2** (256K, `--spec 0`) | 262,144 / 260,096 | 21.00 tok/s | **26.89 tok/s** (24.00–26.89) | **+28.0%** (+5.89) | 1,712.4 / 151.89 s | **1,848.4** / **140.71 s** | +7.9% / −7.4% |
+| **S3** (500K, `--spec 0`) | 524,288 / 522,240 | 19.47 tok/s | **24.50 tok/s** (23.87–24.50) | **+25.8%** (+5.03) | 1,463.5 / 356.84 s | **1,566.2** / **333.45 s** | +7.0% / −6.6% |
+| **N1** (8K, `--spec 3`) | 131,072 / 8,192 | 37.20 tok/s | **47.75 tok/s** (47.65–47.75) | **+28.4%** (+10.55) | 1,852.2 / 4.42 s | **2,031.9** / **4.03 s** | +9.7% / −8.8% |
+| **N2 (2S)** (`--spec 0`) | 65,536 / 2×4K | 39.07 tok/s | **51.91 tok/s** (51.21–52.37) | **+32.9%** (+12.84) | — / 1.17 s | — / **1.02 s** | — / −13.2% |
+| **N2 (4S)** (`--spec 0`) | 32,768 / 4×4K | 65.50 tok/s | **83.33 tok/s** (82.05–83.47) | **+27.2%** (+17.83) | — / 2.02 s | — / **1.77 s** | — / −12.2% |
+
+- **DRAM & 512K residency:** `weights = 4,540.0 MiB` (`−280.0 MiB` vs REBASELINE `4,820.0 MiB`; `gr_down_bytes_per_site = 4,718,592 B` = 288 cols, `gr_final_down_bytes = 4,194,304 B` = 256 cols, `gr_up_bytes_per_site = 4,194,304 B`, zero second copy). At 512K (`S3`), all **10,240** experts stay resident with **`3,703.4 MiB`** contiguous `free_dram` (`+358.4 MiB` vs REBASELINE `3,345.0 MiB`); a 1,000-token decode at 512K (`522,240 + 1,000`) completed at **24.53 tok/s** with `10,240` resident experts, `40/40` resident layers, `0` Cold picks, `0` placement changes, and `0` allocation failures.
+- **Quality & fallback:** `qwen4.gr.fused=false` is bitwise identical to pre-`GR-ATTN-FFN` `b7b0e339` over 256 tokens at 8K (`mean KL 0.000000`, `agreement 1.0000`). Fused default passes `qwen4_gr_full`, `qwen4_layers_full`, `qwen4_drafter_stage_full`, and `ttiom-eval longgate --level reduced --class reordered` (**13 / 13** rules). Opt-in Numeric toggle `qwen4.gr.deferred_norm` stays **`false`** (`docs/perf/exp/261218-GR-DEFERRED-NORM.md`: `−2.88%` decode slowdown and 9/33 full Long Gate failures).
+
 ## Speculative decoding (`014-QW4-MTP/QUALITY-BENCH`)
 
 Epic integration gate measured `2026-12-16` on clean RelWithDebInfo build `37a0a007` (`tt-metal` `e2c005851b`, `qwen4.drafter.head_vocab=98304`, `--cap-gib default` ≈ 46.8 GiB on `ttb1`; `agent_task.py` runs on `beha` with `memory.cap_mib=57344` per Round 1 Q1 a; all other runs on `ttb1`).
