@@ -37,6 +37,12 @@ void check_qsa_args(const Qwen4Args&);
 // and T positive. Host.
 std::uint32_t qsa_score_rows(std::uint32_t R, std::uint64_t T);
 
+// True when fused 4D decode gather (`ops::qsa_attention_groups`) and output gate (`ops::qsa_out_gate`) activate in
+// Qsa::run: Backbone decode (R == 32, !is_drafter, !kv_only), qsa_fused enabled, fp32 qsa & indexer precision, and
+// BFP8_b KV cache. Host.
+bool qsa_fused_gather_enabled(
+    std::uint32_t R, bool is_drafter, bool kv_only, bool qsa_fused, bool qsa32, bool ix32, ttnn::DataType kv_dtype);
+
 // check_qsa_args first. Without a QsaState in env.state (a recipe of no QSA layer): a stage that allocates nothing,
 // adds no table, and whose run throws std::logic_error. Otherwise the stage at env.R (a multiple of 32): its scratch,
 // the loaded QSA layers' norm weights and its `qsa.*` step tables (unless env's tables hold them) are made here, and

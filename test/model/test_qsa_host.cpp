@@ -566,6 +566,25 @@ TEST_SUITE("host") {
         }
     }
 
+    TEST_CASE("qsa_fused_gather_enabled: activates only for Backbone BFP8_b fp32 decode with qsa_fused") {
+        constexpr auto kBfp8 = ttnn::DataType::BFLOAT8_B;
+        constexpr auto kBf16 = ttnn::DataType::BFLOAT16;
+        constexpr auto kF32 = ttnn::DataType::FLOAT32;
+
+        CHECK(q::qsa_fused_gather_enabled(32, false, false, true, true, true, kBfp8));
+        // Each single guard flipped off disables fused 4D.
+        CHECK_FALSE(q::qsa_fused_gather_enabled(512, false, false, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_gather_enabled(64, false, false, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_gather_enabled(0, false, false, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_gather_enabled(32, true, false, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_gather_enabled(32, false, true, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_gather_enabled(32, false, false, false, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_gather_enabled(32, false, false, true, false, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_gather_enabled(32, false, false, true, true, false, kBfp8));
+        CHECK_FALSE(q::qsa_fused_gather_enabled(32, false, false, true, true, true, kBf16));
+        CHECK_FALSE(q::qsa_fused_gather_enabled(32, false, false, true, true, true, kF32));
+    }
+
     TEST_CASE("golden_block_picks: blocks in golden's order + base, then -1; refusals") {
         namespace t = ttiom::test::qwen4;
         const auto row_of = [](const std::vector<std::int64_t>& blocks, std::vector<std::int64_t> tail) {

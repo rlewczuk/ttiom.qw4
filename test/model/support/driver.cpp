@@ -40,10 +40,15 @@ bool env_gr_deferred_norm() {
     return v != nullptr && std::string_view(v) == "1";
 }
 
+bool env_qsa_fused() {
+    const char* v = std::getenv("TTIOM_QSA_FUSED");  // NOLINT(concurrency-mt-unsafe): test fixture
+    return v != nullptr && std::string_view(v) == "1";
+}
+
 std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const bool gr_fused = o.gr_fused.value_or(ttiom::dense::Config{}.gr_fused);
     const bool gr_deferred_norm = o.gr_deferred_norm.value_or(gr_fused && env_gr_deferred_norm());
-    const bool qsa_fused = o.qsa_fused.value_or(ttiom::dense::Config{}.qsa_fused);
+    const bool qsa_fused = o.qsa_fused.value_or(ttiom::dense::Config{}.qsa_fused || env_qsa_fused());
     std::string key = p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") +
                       (gr_fused ? "gr_fused|" : "gr_unfused|") + (gr_deferred_norm ? "gr_deferred|" : "") +
                       (qsa_fused ? "qsa_fused|" : "qsa_unfused|") + "sessions " + std::to_string(o.sessions) + "|C " +
@@ -212,6 +217,8 @@ Fixture::Fixture(const FixtureOptions& o) {
     }
     if (o.qsa_fused.has_value()) {
         config_.qsa_fused = *o.qsa_fused;
+    } else if (env_qsa_fused()) {
+        config_.qsa_fused = true;
     }
     if (!o.kv_format.empty()) {
         config_.kv_format = o.kv_format;

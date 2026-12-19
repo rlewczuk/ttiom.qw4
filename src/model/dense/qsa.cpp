@@ -44,6 +44,7 @@
 #include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
 #include "ttiom/ops/qsa_index_list.hpp"
+#include "ttiom/ops/qsa_out_gate.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_write.hpp"
 #include "ttnn_compat/indexer_ops.hpp"
@@ -314,6 +315,8 @@ public:
         R_(static_cast<std::uint32_t>(env.R)),
         qsa32_(env.precision.qsa),
         ix32_(env.precision.indexer),
+        fused_4d_(qsa_fused_gather_enabled(
+            R_, drafter_layer_.has_value(), kv_only_, env.qsa_fused, qsa32_, ix32_, state.format().dtype)),
         att_dt_(qsa32_ ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16),
         ix_dt_(ix32_ ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16),
         eps_(static_cast<float>(env.args.rms_norm_eps)),
@@ -405,7 +408,9 @@ public:
                 spec(ttnn::Shape({1, 1, B_, kIxHeads}), bf16),
                 &d);
             picks_ = zeros(d, ttnn::Shape({1, 1, R_, kTop}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
-            list_ = zeros(d, ttnn::Shape({1, 1, R_, kList}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
+            if (!fused_4d_) {
+                list_ = zeros(d, ttnn::Shape({1, 1, R_, kList}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
+            }
         }
         if (R_ != 32) {
             if (!kv_only_) {
@@ -470,9 +475,6 @@ public:
         if (!is_drafter && !qsa_layer(env_.args, layer)) {
             throw std::logic_error("qwen4 qsa: layer " + std::to_string(layer) + " is not a QSA layer");
         }
-        // Backbone decode guard for fused QSA (015-QW4-PERF/QSA): no-op fallback until QSA-WIRE-* wires fused ops.
-        const bool qsa_fused_decode = (R_ == 32 && !is_drafter && !kv_only_ && env_.qsa_fused);
-        (void)qsa_fused_decode;
         const auto it = consts_.find(layer);
         if (it == consts_.end()) {
             (void)env_.weight(layer, "self_attn.q_norm.weight");  // throws, naming the layer
@@ -547,20 +549,33 @@ public:
         pool(c, i, raw);
         ops::write_rows(raw, t.tensor(kTailRows), state_.tail(i), 0);  // after the pooling read the tails
 
-        // Scores and top blocks, per block of rows; the own points; the list and attention.
+        // Scores and top blocks, per block of rows; the own points; gather/attention and output gate.
         score(layer, i);
         env_.point(kQsaOwnPicks, layer, picks_);
-        ops::qsa_index_list(picks_, t.tensor(kListTails), list_);
-        ops::qsa_attention(qh_, state_.k(i), state_.v(i), list_, kScale, attn_);
-        env_.point("qsa.attn", layer, attn_);
-        ttnn::sigmoid(
-            gate_,
-            static_cast<int>(ttnn::operations::unary::VecMode::RC),
-            ttnn::operations::unary::SigmoidMode::ACCURATE,
-            std::nullopt,
-            gate_);
-        mul(attn_, gate_, gated_);
-        env_.point("qsa.gated", layer, gated_);
+        if (fused_4d_) {
+            const ttnn::Tensor& live_rows = t.tensor("live_rows");
+            ops::qsa_attention_groups(
+                qh_, state_.k(i), state_.v(i), picks_, t.tensor(kListTails), kScale, attn_, live_rows);
+            env_.point("qsa.attn", layer, attn_);
+            ops::qsa_out_gate(attn_, gate_, gated_, {}, live_rows);
+            env_.point("qsa.gated", layer, gated_);
+        } else {
+            if (!list_) {
+                list_ =
+                    zeros(env_.device, ttnn::Shape({1, 1, R_, kList}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
+            }
+            ops::qsa_index_list(picks_, t.tensor(kListTails), *list_);
+            ops::qsa_attention(qh_, state_.k(i), state_.v(i), *list_, kScale, attn_);
+            env_.point("qsa.attn", layer, attn_);
+            ttnn::sigmoid(
+                gate_,
+                static_cast<int>(ttnn::operations::unary::VecMode::RC),
+                ttnn::operations::unary::SigmoidMode::ACCURATE,
+                std::nullopt,
+                gate_);
+            mul(attn_, gate_, gated_);
+            env_.point("qsa.gated", layer, gated_);
+        }
         o_mm_->run(gated_, env_.weight(layer, w + "o_proj.weight"), b.attn_y);
     }
 
@@ -869,7 +884,7 @@ private:
     std::optional<int> drafter_layer_;
     bool kv_only_ = false;
     std::uint32_t R_;
-    bool qsa32_, ix32_;
+    bool qsa32_, ix32_, fused_4d_;
     ttnn::DataType att_dt_, ix_dt_;
     float eps_;
     ttnn::ComputeKernelConfig hifi4_, score_;
@@ -886,12 +901,12 @@ private:
     ttnn::Tensor qk_, qk32_, ix_q_, ix_q_normed_, ix_qh_, ix_q16_, raw_;
     ttnn::Tensor qk_pad_;  // index_qk_proj's padded output when its weight is padded
     bool qk_padded_ = false;
-    ttnn::Tensor pool_;               // [1,1,4R,128] fp32 ROW_MAJOR: the 4 slabs of the raw keys pooled
-    ttnn::Tensor pool_sum_, pool16_;  // [R, 128] fp32, bf16
-    ttnn::Tensor pooled_, pooled16_;  // the pooled keys normed and rotated (the indexer's dtype), bf16
-    ttnn::Tensor weights_;            // [1,1,B,4] bf16: 1/√128
-    ttnn::Tensor picks_;              // [1,1,R,512] u32 ROW_MAJOR
-    ttnn::Tensor list_;               // [1,1,R,2052] u32 ROW_MAJOR
+    ttnn::Tensor pool_;                 // [1,1,4R,128] fp32 ROW_MAJOR: the 4 slabs of the raw keys pooled
+    ttnn::Tensor pool_sum_, pool16_;    // [R, 128] fp32, bf16
+    ttnn::Tensor pooled_, pooled16_;    // the pooled keys normed and rotated (the indexer's dtype), bf16
+    ttnn::Tensor weights_;              // [1,1,B,4] bf16: 1/√128
+    ttnn::Tensor picks_;                // [1,1,R,512] u32 ROW_MAJOR
+    std::optional<ttnn::Tensor> list_;  // [1,1,R,2052] u32 ROW_MAJOR; omitted on fused 4D decode
     dense::RopeScratch q_rope_, k_rope_, ix_rope_, pool_rope_;
     std::optional<Rope32Scratch> rope32_;
     std::map<int, LayerConsts> consts_;                           // by loaded QSA layer
@@ -940,6 +955,11 @@ std::uint32_t qsa_score_rows(std::uint32_t R, std::uint64_t T) {
         }
     }
     return 32;
+}
+
+bool qsa_fused_gather_enabled(
+    std::uint32_t R, bool is_drafter, bool kv_only, bool qsa_fused, bool qsa32, bool ix32, ttnn::DataType kv_dtype) {
+    return !is_drafter && !kv_only && R == 32 && qsa_fused && qsa32 && ix32 && kv_dtype == ttnn::DataType::BFLOAT8_B;
 }
 
 std::unique_ptr<Stage> make_qsa(StageEnv& env) {

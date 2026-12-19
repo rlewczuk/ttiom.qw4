@@ -26,6 +26,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <random>
 #include <set>
@@ -36,12 +37,15 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/allocator.hpp>
 #include <tt-metalium/distributed.hpp>
+#include <tt-metalium/graph_tracking.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 
+#include "alloc_check.hpp"
 #include "dense/compute_config.hpp"
 #include "dense/tensor_helpers.hpp"
 #include "device_fixture.hpp"
@@ -624,6 +628,38 @@ void breadth(const std::vector<int>& layers, const std::string& format, ttnn::Da
 
 std::vector<int> qsa_layers() { return {t::kQsaLayers.begin(), t::kQsaLayers.end()}; }
 
+t::Fixture& fused_stage_fixture(bool qsa_fused) {
+    return t::Fixture::get(
+        {.layers = {kLayer}, .top = false, .sessions = 1, .context_length = kSmallC, .qsa_fused = qsa_fused});
+}
+
+class OpDispatchLog final : public tt::tt_metal::IGraphProcessor {
+public:
+    bool is_capture_processor() const override { return false; }
+
+    void track_function_start(std::string_view name, std::span<tt::tt_metal::TrackedArgument>) override {
+        ops_.emplace_back(name);
+    }
+
+    std::size_t count(std::string_view needle) const {
+        return static_cast<std::size_t>(std::count_if(
+            ops_.begin(), ops_.end(), [&](const std::string& op) { return op.find(needle) != std::string::npos; }));
+    }
+
+private:
+    std::vector<std::string> ops_{};
+};
+
+struct ScopedOpDispatchLog {
+    std::shared_ptr<OpDispatchLog> log = std::make_shared<OpDispatchLog>();
+
+    ScopedOpDispatchLog() { tt::tt_metal::GraphTracker::instance().push_processor(log); }
+    ~ScopedOpDispatchLog() { tt::tt_metal::GraphTracker::instance().pop_processor(); }
+
+    ScopedOpDispatchLog(const ScopedOpDispatchLog&) = delete;
+    ScopedOpDispatchLog& operator=(const ScopedOpDispatchLog&) = delete;
+};
+
 }  // namespace
 
 TEST_SUITE("stage") {
@@ -899,6 +935,134 @@ TEST_SUITE("stage") {
         CHECK(std::memcmp(got_rows.k.data(), ref_rows.k.data(), ref_rows.k.size() * sizeof(float)) == 0);
         CHECK(std::memcmp(got_rows.v.data(), ref_rows.v.data(), ref_rows.v.size() * sizeof(float)) == 0);
         CHECK(std::memcmp(got_rows.pooled.data(), ref_rows.pooled.data(), ref_rows.pooled.size() * sizeof(float)) == 0);
+    }
+
+    TEST_CASE("qsa: fused 4D op dispatch uses qsa_attention_groups + qsa_out_gate on Backbone decode only") {
+        const auto record_dispatch = [](bool qsa_fused, int R) {
+            t::Fixture& f = fused_stage_fixture(qsa_fused);
+            t::Driver d(f, "s1", kLayer);
+            const t::Golden& g = d.golden();
+            load_golden(f, g, 0, 64);
+            StepRows row;
+            row.add(g, 0, 64, R == t::kDecodeR ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill);
+            std::shared_ptr<OpDispatchLog> recorded;
+            d.run_step(row.step(), R, {"attn.y"}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                const t::HostTensor<float> x = c.golden_padded("attn.x");
+                c.write(b.attn_x, x);
+                c.write(b.attn_x32, x);
+                {
+                    ScopedOpDispatchLog scope;
+                    c.program.slots().qsa->run(kLayer);
+                    recorded = scope.log;
+                }
+                c.point("attn.y", b.attn_y);
+            });
+            REQUIRE(recorded != nullptr);
+            return recorded;
+        };
+
+        // Fused Backbone decode (R == 32): group gather + output gate, no qsa_index_list or qsa_attention.
+        {
+            const auto log = record_dispatch(true, t::kDecodeR);
+            CHECK(log->count("QsaAttentionGroupsDeviceOperation") == 1U);
+            CHECK(log->count("QsaOutGateDeviceOperation") == 1U);
+            CHECK(log->count("QsaIndexListDeviceOperation") == 0U);
+            CHECK(log->count("QsaAttentionDeviceOperation") == 0U);
+        }
+
+        // Unfused Backbone decode (R == 32): index_list + qsa_attention only.
+        {
+            const auto log = record_dispatch(false, t::kDecodeR);
+            CHECK(log->count("QsaIndexListDeviceOperation") == 1U);
+            CHECK(log->count("QsaAttentionDeviceOperation") == 1U);
+            CHECK(log->count("QsaAttentionGroupsDeviceOperation") == 0U);
+            CHECK(log->count("QsaOutGateDeviceOperation") == 0U);
+        }
+
+        // Prefill chunk (R == 512) with qsa_fused=true: falls back to index_list + qsa_attention.
+        {
+            const auto log = record_dispatch(true, t::kChunkR);
+            CHECK(log->count("QsaIndexListDeviceOperation") == 1U);
+            CHECK(log->count("QsaAttentionDeviceOperation") == 1U);
+            CHECK(log->count("QsaAttentionGroupsDeviceOperation") == 0U);
+            CHECK(log->count("QsaOutGateDeviceOperation") == 0U);
+        }
+    }
+
+    TEST_CASE("qsa: fused 4D omits list_ DRAM on Backbone decode while prefill and Drafter keep it") {
+        constexpr std::uint64_t kListDecodeBytes = std::uint64_t{32} * 2052U * sizeof(std::uint32_t);  // 262,656 B
+        ttnn::MeshDevice& dev = device();
+        const auto dram_banks =
+            static_cast<std::uint64_t>(dev.allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM));
+        REQUIRE(dram_banks > 0U);
+
+        const auto measure_backbone_dram = [&](bool qsa_fused, int R) {
+            t::Fixture& f = fused_stage_fixture(qsa_fused);
+            t::Driver d(f, "s1", kLayer);
+            q::StageEnv& env = d.program(R).env();
+            const std::uint64_t before = td::alloc_totals(dev).dram;
+            auto stage = q::make_qsa(env);
+            const std::uint64_t after = td::alloc_totals(dev).dram;
+            REQUIRE(after >= before);
+            return (after - before) * dram_banks;
+        };
+
+        const std::uint64_t fused_32 = measure_backbone_dram(true, t::kDecodeR);
+        const std::uint64_t unfused_32 = measure_backbone_dram(false, t::kDecodeR);
+        CHECK(unfused_32 >= fused_32 + kListDecodeBytes);
+
+        const std::uint64_t fused_512 = measure_backbone_dram(true, t::kChunkR);
+        const std::uint64_t unfused_512 = measure_backbone_dram(false, t::kChunkR);
+        CHECK(fused_512 == unfused_512);
+
+        // Drafter QSA at R == 32 still allocates list_ even when env.qsa_fused == true.
+        const auto measure_drafter_dram = [&](bool qsa_fused) {
+            t::Fixture& f = fused_stage_fixture(qsa_fused);
+            t::Driver d(f, "s1", kLayer);
+            q::StageEnv& base = d.program(t::kDecodeR).env();
+            q::SessionState drafter_state;
+            drafter_state.qsa = std::make_unique<q::QsaState>(
+                base.args, dev, q::QsaShape{.context_length = 128, .format = state(f).format(), .drafter = true}, 1);
+            q::StageEnv env{
+                .device = base.device,
+                .args = base.args,
+                .weights = base.weights,
+                .options = base.options,
+                .buffers = base.buffers,
+                .tables = base.tables,
+                .R = base.R,
+                .precision = base.precision,
+                .shape = base.shape,
+                .state = drafter_state,
+                .gr_fused = base.gr_fused,
+                .gr_deferred_norm = base.gr_deferred_norm,
+                .qsa_fused = base.qsa_fused,
+                .host_head_bf16 = base.host_head_bf16};
+            const std::uint64_t before = td::alloc_totals(dev).dram;
+            auto stage = q::make_drafter_qsa(env, kLayer, false);
+            const std::uint64_t after = td::alloc_totals(dev).dram;
+            REQUIRE(after >= before);
+            return (after - before) * dram_banks;
+        };
+        const std::uint64_t drafter_fused_32 = measure_drafter_dram(true);
+        const std::uint64_t drafter_unfused_32 = measure_drafter_dram(false);
+        CHECK(drafter_fused_32 == drafter_unfused_32);
+        CHECK(drafter_fused_32 >= fused_32 + kListDecodeBytes);
+    }
+
+    TEST_CASE("qsa: fused 4D s1 layer 3 F2 passes bounds with index_overrides and matches unfused bitwise") {
+        const t::Schedule& s = schedule("s1", 1);
+        const CaseResult unfused = qsa_case(fused_stage_fixture(false), "s1", kLayer, s, {64, 96, 99, 104}, true);
+        const CaseResult fused = qsa_case(fused_stage_fixture(true), "s1", kLayer, s, {64, 96, 99, 104}, true);
+        for (const std::string& point : {"qsa.attn", "qsa.gated", "attn.y"}) {
+            CAPTURE(point);
+            const t::Captured& a = unfused.got.at(point);
+            const t::Captured& b = fused.got.at(point);
+            REQUIRE(a.positions == b.positions);
+            REQUIRE(a.values.size() == b.values.size());
+            CHECK(std::memcmp(a.values.data(), b.values.data(), a.values.size() * sizeof(float)) == 0);
+        }
     }
 }  // TEST_SUITE
 
