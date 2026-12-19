@@ -120,6 +120,7 @@
 #include "ttiom/ops/qsa_attention.hpp"
 #include "ttiom/ops/qsa_index_list.hpp"
 #include "ttiom/ops/qsa_index_prep.hpp"
+#include "ttiom/ops/qsa_out_gate.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 #include "ttiom/ops/untilize_row_scatter.hpp"
@@ -4567,6 +4568,131 @@ void add_qsa_index_prep(Table& t) {
     t.push_back({"qsa_index_prep/m4-closing", 200, 0.0, [=](ttnn::MeshDevice& d) { return make_case(d, 4U, true); }});
 }
 
+void add_qsa_out_gate(Table& t) {
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::qsa_out_gate;
+    using ttiom::ops::qsa_out_gate_l1_memory_config;
+
+    constexpr std::uint32_t kCols = 4096U;
+    constexpr int kReps = 200;
+
+    auto read_live_f32 = [](const Tensor& x, std::uint32_t m_live) {
+        Tensor inter = x.memory_config().is_sharded() ? ttnn::to_memory_config(x, MemoryConfig{}) : x;
+        std::vector<float> v = host_values(inter);
+        v.resize(std::size_t{m_live} * kCols);
+        return v;
+    };
+
+    auto make_baseline = [](DataType dt) {
+        return [dt](ttnn::MeshDevice& dev) -> Case {
+            const Tensor attn = rnd(dev, {R, kCols}, dt, 1.5f);
+            const Tensor gate = rnd(dev, {R, kCols}, DataType::FLOAT32, 4.0f);
+            const Tensor sig = zeros(dev, {R, kCols}, DataType::FLOAT32);
+            const Tensor gated = zeros(dev, {R, kCols}, dt);
+            return Case{.run = [=] {
+                ttnn::sigmoid(
+                    gate,
+                    static_cast<int>(ttnn::operations::unary::VecMode::RC),
+                    ttnn::operations::unary::SigmoidMode::ACCURATE,
+                    std::nullopt,
+                    sig);
+                ttnn::multiply(attn, sig, std::nullopt, std::nullopt, gated, {}, {}, {}, false);
+            }};
+        };
+    };
+
+    t.push_back({"qsa_out_gate/baseline-2op-fp32", kReps, 0.0, make_baseline(DataType::FLOAT32)});
+    t.push_back({"qsa_out_gate/baseline-2op-bf16", kReps, 0.0, make_baseline(DataType::BFLOAT16)});
+
+    struct FusedSpec {
+        std::string name;
+        DataType dt;
+        bool out_l1;
+        std::uint32_t m_live;
+    };
+    const std::vector<FusedSpec> specs = {
+        {"qsa_out_gate/dram-fp32-m1", DataType::FLOAT32, false, 1U},
+        {"qsa_out_gate/dram-fp32-m4", DataType::FLOAT32, false, 4U},
+        {"qsa_out_gate/dram-bf16-m1", DataType::BFLOAT16, false, 1U},
+        {"qsa_out_gate/dram-bf16-m4", DataType::BFLOAT16, false, 4U},
+        {"qsa_out_gate/l1-fp32-m1", DataType::FLOAT32, true, 1U},
+        {"qsa_out_gate/l1-fp32-m4", DataType::FLOAT32, true, 4U},
+        {"qsa_out_gate/l1-bf16-m1", DataType::BFLOAT16, true, 1U},
+        {"qsa_out_gate/l1-bf16-m4", DataType::BFLOAT16, true, 4U},
+    };
+
+    for (const auto& s : specs) {
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = kReps,
+            .bytes = 0.0,
+            .make = [s, read_live_f32](ttnn::MeshDevice& dev) -> Case {
+                const auto info = dense_stream_device_info(dev);
+                const MemoryConfig out_mc = s.out_l1 ? qsa_out_gate_l1_memory_config(info) : MemoryConfig{};
+                const Tensor attn = rnd(dev, {R, kCols}, s.dt, 1.5f);
+                const Tensor gate = rnd(dev, {R, kCols}, DataType::FLOAT32, 4.0f);
+                const Tensor gated = zeros(dev, {R, kCols}, s.dt, Layout::TILE, out_mc);
+                const tt::tt_metal::TensorSpec lr_spec(
+                    ttnn::Shape({1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const Tensor live_tbl = Tensor::from_vector(std::vector<std::uint32_t>{s.m_live}, lr_spec, &dev);
+
+                // Compute 2-op reference eagerly on the same inputs.
+                const Tensor sig_ref = zeros(dev, {R, kCols}, DataType::FLOAT32);
+                const Tensor ref = zeros(dev, {R, kCols}, s.dt);
+                ttnn::sigmoid(
+                    gate,
+                    static_cast<int>(ttnn::operations::unary::VecMode::RC),
+                    ttnn::operations::unary::SigmoidMode::ACCURATE,
+                    std::nullopt,
+                    sig_ref);
+                ttnn::multiply(attn, sig_ref, std::nullopt, std::nullopt, ref, {}, {}, {}, false);
+                finish(dev);
+                const std::vector<float> ref_live = read_live_f32(ref, s.m_live);
+
+                auto run_fn = [=] { qsa_out_gate(attn, gate, gated, {}, live_tbl); };
+                return Case{
+                    .run = run_fn,
+                    .check =
+                        [=]() {
+                            const std::vector<float> got = read_live_f32(gated, s.m_live);
+                            double num = 0.0;
+                            double den = 0.0;
+                            for (std::size_t i = 0; i < got.size(); ++i) {
+                                const double d = static_cast<double>(got[i]) - static_cast<double>(ref_live[i]);
+                                num += d * d;
+                                den += static_cast<double>(ref_live[i]) * ref_live[i];
+                            }
+                            return std::sqrt(num / std::max(den, 1e-30));
+                        },
+                    .max_abs =
+                        [=]() {
+                            const std::vector<float> got = read_live_f32(gated, s.m_live);
+                            double m = 0.0;
+                            for (std::size_t i = 0; i < got.size(); ++i) {
+                                m = std::max(
+                                    m, std::abs(static_cast<double>(got[i]) - static_cast<double>(ref_live[i])));
+                            }
+                            return m;
+                        },
+                    .differing =
+                        [=]() {
+                            const std::vector<float> got = read_live_f32(gated, s.m_live);
+                            std::size_t n = 0;
+                            for (std::size_t i = 0; i < got.size(); ++i) {
+                                n += static_cast<std::size_t>(
+                                    std::bit_cast<std::uint32_t>(got[i]) != std::bit_cast<std::uint32_t>(ref_live[i]));
+                            }
+                            return n;
+                        },
+                    .against = "2-op baseline",
+                };
+            },
+        });
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -4575,6 +4701,7 @@ Table benches() {
     add_gdn_proj(t);
     add_head_topk(t);
     add_qsa_index_prep(t);
+    add_qsa_out_gate(t);
     add_gr_down(t);
     add_gr_site_deferred(t);
     add_gr_up_mix(t);

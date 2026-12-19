@@ -489,3 +489,23 @@ ttiom_add_test(NAME op_qsa_index_prep_host COMMAND test_ops_qsa_index_prep --tes
 # Device tests for qsa_index_prep across all 4 phases, Verify Windows, multi-session, trace replay, cache, validation.
 ttiom_add_test(NAME op_qsa_index_prep_device COMMAND test_ops_qsa_index_prep --test-suite=device LABEL device
                TIMEOUT 180)
+
+# qsa_out_gate (015-QW4-PERF/QSA/OP-QSA-OUT-GATE): fused accurate sigmoid output gate into DRAM or Direct16c L1.
+add_executable(test_ops_qsa_out_gate
+        test_qsa_out_gate.cpp
+)
+
+target_include_directories(test_ops_qsa_out_gate
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_qsa_out_gate
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_qsa_out_gate_host COMMAND test_ops_qsa_out_gate --test-suite=host LABEL host)
+# Device tests for qsa_out_gate (FP32/BF16, DRAM/Direct16c L1, edge values, live_rows_table, trace replay, validation).
+ttiom_add_test(NAME op_qsa_out_gate_device COMMAND test_ops_qsa_out_gate --test-suite=device LABEL device TIMEOUT 180)
