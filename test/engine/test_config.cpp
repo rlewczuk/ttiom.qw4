@@ -231,6 +231,7 @@ const std::set<std::string> engine_keys = {
     "qwen4.fp32",
     "qwen4.gr.fused",
     "qwen4.gr.deferred_norm",
+    "qwen4.qsa.fused",
     "qwen4.drafter.head_vocab",
     "qwen4.head.shortlist_rescore",
     "threads.step_cpu",
@@ -813,6 +814,9 @@ TEST_SUITE("config") {
         CHECK_FALSE(qwen_dense({"qwen4.gr.fused=false"}).gr_fused);
         CHECK_FALSE(qwen_dense({}).gr_deferred_norm);
         CHECK(qwen_dense({"qwen4.gr.deferred_norm=true"}).gr_deferred_norm);
+        CHECK_FALSE(qwen_dense({}).qsa_fused);
+        CHECK(qwen_dense({"qwen4.qsa.fused=true"}).qsa_fused);
+        CHECK_FALSE(qwen_dense({"qwen4.qsa.fused=false"}).qsa_fused);
     }
 
     TEST_CASE("prefill.stream_slots: \"auto\" or an integer >= 2") {

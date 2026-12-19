@@ -36,6 +36,7 @@
 #include "model/dense/qsa_state.hpp"
 #include "model/dense/qsa_tables.hpp"
 #include "qsa_state_io.hpp"
+#include "qsa_topk_ref.hpp"
 #include "model/golden.hpp"
 #include "real_config.hpp"
 #include "rope_permutation.hpp"
@@ -396,6 +397,65 @@ TEST_SUITE("device") {
         }
         CHECK_THROWS_AS((void)t::tile_row_bytes(ttnn::DataType::BFLOAT16, 32), std::invalid_argument);
         CHECK_THROWS_AS((void)t::tile_row_bytes(ttnn::DataType::FLOAT32, 0), std::invalid_argument);
+    }
+
+    TEST_CASE("qsa_topk_ref: topk_large_indices passes synthetic ties, masked/sentinels, Exit 3,521, and threshold") {
+        const auto run_device_topk = [](const t::TopkCase& tc) -> std::vector<std::uint32_t> {
+            std::vector<bfloat16> bf(tc.scores.size());
+            for (std::size_t j = 0; j < tc.scores.size(); ++j) {
+                bf[j] = bfloat16(t::round_to_bf16(tc.scores[j]));
+            }
+            const ttnn::Tensor x = ttnn::Tensor::from_vector(
+                bf,
+                spec(ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, tc.rows, tc.T})),
+                &device());
+            const ttnn::Tensor ranges = ttnn::Tensor::from_vector(
+                tc.windows,
+                spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({tc.rows, 2})),
+                &device());
+            return ttnn::experimental::topk_large_indices(
+                       x,
+                       tc.k,
+                       std::nullopt,
+                       std::nullopt,
+                       0,
+                       std::nullopt,
+                       std::nullopt,
+                       std::nullopt,
+                       std::nullopt,
+                       ranges)
+                .to_vector<std::uint32_t>();
+        };
+
+        for (const t::TopkCase& tc :
+             {t::make_topk_tie_case(), t::make_topk_masked_and_sentinel_case(), t::make_topk_exit_3521_case()}) {
+            CAPTURE(tc.name);
+            const std::vector<std::uint32_t> picks = run_device_topk(tc);
+            const t::TopkCheckResult any_r = t::verify_topk_exact_set(tc, picks, true, t::TopkOrder::Any);
+            INFO(any_r.error);
+            CHECK(any_r.ok);
+            const t::TopkCheckResult desc_r = t::verify_topk_exact_set(tc, picks, true, t::TopkOrder::DescendingScore);
+            INFO(desc_r.error);
+            CHECK(desc_r.ok);
+        }
+
+        // Dispatch-threshold smoke check at T = 513 (512 vs 513 complete groups = 2,051 vs 2,052 tokens).
+        const t::TopkCheckResult thr = t::check_dispatch_threshold(
+            513U,
+            32U,
+            1024U,
+            "topk_large_indices:le512",
+            "topk_large_indices:gt512",
+            [&](const t::TopkCase& tc) -> t::TopkDispatchOutcome {
+                return {
+                    .picks = run_device_topk(tc),
+                    .kernel_tag = tc.windows[1] <= 512U ? "topk_large_indices:le512" : "topk_large_indices:gt512"};
+            },
+            t::kTopkK,
+            true,
+            t::TopkOrder::DescendingScore);
+        INFO(thr.error);
+        CHECK(thr.ok);
     }
 }
 

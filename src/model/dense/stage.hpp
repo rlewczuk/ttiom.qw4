@@ -78,6 +78,7 @@ struct StageEnv {
     SessionState& state;
     bool gr_fused = false;          // Recipe::gr_fused(): config.gr_fused && precision.hc
     bool gr_deferred_norm = false;  // Recipe::gr_deferred_norm(): config.gr_deferred_norm && gr_fused
+    bool qsa_fused = false;         // Recipe::qsa_fused(): config.qsa_fused && bfp8_b KV && precision.{qsa,indexer}
     // PERF § 6C host BF16 copy of lm_head.weight [vocab, hidden] when qwen4.head.shortlist_rescore != "off"; else
     // empty.
     std::span<const std::uint16_t> host_head_bf16{};

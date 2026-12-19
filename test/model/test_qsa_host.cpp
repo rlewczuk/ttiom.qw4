@@ -9,13 +9,16 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <numeric>
+#include <random>
 #include <set>
 #include <span>
-#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -26,6 +29,7 @@
 #include "model/dense/qsa_state.hpp"
 #include "model/dense/qsa_tables.hpp"
 #include "qsa_picks.hpp"
+#include "qsa_topk_ref.hpp"
 #include "real_config.hpp"
 #include "rope_permutation.hpp"
 #include "ttiom/dense/step.hpp"
@@ -608,6 +612,211 @@ TEST_SUITE("host") {
         CHECK_THROWS_AS((void)t::golden_block_picks(bad, 0), std::invalid_argument);
         CHECK_THROWS_AS(
             (void)t::golden_block_picks(std::vector<std::int64_t>(t::kBudget, -1), 0), std::invalid_argument);
+    }
+
+    TEST_CASE("qsa_topk_ref: BF16 rounding, positive synthetic builders, tie-set invariance, and FP32 mode") {
+        namespace t = ttiom::test::qwen4;
+        CHECK(t::kTopkSkipRow == ttiom::ops::skip_row);
+        CHECK(t::float_to_bf16_bits(1.0F) == 0x3F80U);
+        CHECK(t::float_to_bf16_bits(-std::numeric_limits<float>::infinity()) == 0xFF80U);
+        CHECK(t::bf16_bits_to_float(0x3F80U) == 1.0F);
+        CHECK(std::isinf(t::round_to_bf16(-std::numeric_limits<float>::infinity())));
+        CHECK(t::round_to_bf16(-std::numeric_limits<float>::infinity()) < 0.0F);
+
+        for (const t::TopkCase& tc :
+             {t::make_topk_tie_case(), t::make_topk_masked_and_sentinel_case(), t::make_topk_exit_3521_case()}) {
+            CAPTURE(tc.name);
+            REQUIRE(tc.rows > 0);
+            REQUIRE(tc.scores.size() == std::size_t{tc.rows} * tc.T);
+            REQUIRE(tc.windows.size() == std::size_t{tc.rows} * 2);
+
+            const std::vector<std::uint32_t> desc = t::full_sort_topk(tc, true, t::TopkOrder::DescendingScore);
+            const std::vector<std::uint32_t> asc = t::full_sort_topk(tc, true, t::TopkOrder::AscendingId);
+            CHECK(t::verify_topk_exact_set(tc, desc, true, t::TopkOrder::Any).ok);
+            CHECK(t::verify_topk_exact_set(tc, desc, true, t::TopkOrder::DescendingScore).ok);
+            CHECK(t::verify_topk_exact_set(tc, asc, true, t::TopkOrder::Any).ok);
+            CHECK(t::verify_topk_exact_set(tc, asc, true, t::TopkOrder::AscendingId).ok);
+        }
+
+        // Exit 3,521-group case invariants: T >= 3552, row 0 window (0, 3521), blocks 0..31 and 3,520 highest.
+        const t::TopkCase exit_case = t::make_topk_exit_3521_case();
+        CHECK(exit_case.T >= 3552U);
+        CHECK(exit_case.windows[0] == 0U);
+        CHECK(exit_case.windows[1] == 3521U);
+        const std::vector<std::uint32_t> exit_picks = t::full_sort_topk(exit_case, true, t::TopkOrder::AscendingId);
+        const std::set<std::uint32_t> row0_picks(exit_picks.begin(), exit_picks.begin() + exit_case.k);
+        for (std::uint32_t b = 0; b < 32U; ++b) {
+            CHECK(row0_picks.contains(b));
+        }
+        CHECK(row0_picks.contains(3520U));
+
+        // Swapping an alternate equal-cutoff tie ID stays valid under exact tie-set contract.
+        std::vector<std::uint32_t> alt_tie = t::full_sort_topk(exit_case, true, t::TopkOrder::DescendingScore);
+        const float cutoff = t::round_to_bf16(exit_case.scores[alt_tie[exit_case.k - 1]]);
+        std::uint32_t unselected_tie = t::kTopkSkipRow;
+        for (std::uint32_t col = 0; col < 3521U; ++col) {
+            if (t::round_to_bf16(exit_case.scores[col]) == cutoff && !row0_picks.contains(col)) {
+                unselected_tie = col;
+                break;
+            }
+        }
+        REQUIRE(unselected_tie != t::kTopkSkipRow);
+        alt_tie[exit_case.k - 1] = unselected_tie;
+        CHECK(t::verify_topk_exact_set(exit_case, alt_tie, true, t::TopkOrder::DescendingScore).ok);
+
+        // FP32 mode distinguishes values that collapse under BF16 rounding.
+        const std::vector<float> fp32_scores{1.0001F, 1.0002F, 1.0003F, 1.0004F};
+        const std::vector<std::uint32_t> fp32_win{0U, 4U};
+        const std::vector<std::uint32_t> fp32_picks{3U, 2U};
+        const std::vector<std::uint32_t> bf16_only_picks{0U, 1U};
+        CHECK(t::verify_topk_exact_set(fp32_scores, fp32_win, 1, 4, fp32_picks, 2, false, t::TopkOrder::DescendingScore)
+                  .ok);
+        CHECK_FALSE(
+            t::verify_topk_exact_set(fp32_scores, fp32_win, 1, 4, bf16_only_picks, 2, false, t::TopkOrder::Any).ok);
+        CHECK(t::verify_topk_exact_set(fp32_scores, fp32_win, 1, 4, bf16_only_picks, 2, true, t::TopkOrder::Any).ok);
+    }
+
+    TEST_CASE("qsa_topk_ref: negative mutation checks catch every contract violation") {
+        namespace t = ttiom::test::qwen4;
+
+        // 1. Dropped block 3,520 in the Exit 3,521-group case (both below-cutoff and equal-cutoff tie-count swap).
+        {
+            const t::TopkCase tc = t::make_topk_exit_3521_case();
+            const std::vector<std::uint32_t> base = t::full_sort_topk(tc, true, t::TopkOrder::AscendingId);
+
+            // Replace 3,520 (score 16.0) with a lower-scoring unselected block (score 1.0 < cutoff 4.0).
+            std::vector<std::uint32_t> picks = base;
+            const auto it = std::find(picks.begin(), picks.begin() + tc.k, 3520U);
+            REQUIRE(it != picks.begin() + tc.k);
+            *it = 3500U;
+            const t::TopkCheckResult r = t::verify_topk_exact_set(tc, picks, true, t::TopkOrder::Any);
+            CHECK_FALSE(r.ok);
+            CHECK_FALSE(r.error.empty());
+
+            // Replace 3,520 (score 16.0 > cutoff 4.0) with an unselected equal-cutoff (4.0) tie block in [500, 1100),
+            // exercising the got_gt != ref_gt || got_eq != ref_eq branch rather than s < cutoff.
+            const std::set<std::uint32_t> row0_set(base.begin(), base.begin() + tc.k);
+            std::uint32_t unselected_cutoff_id = t::kTopkSkipRow;
+            for (std::uint32_t col = 500U; col < 1100U; ++col) {
+                if (!row0_set.contains(col)) {
+                    unselected_cutoff_id = col;
+                    break;
+                }
+            }
+            REQUIRE(unselected_cutoff_id != t::kTopkSkipRow);
+            REQUIRE(t::round_to_bf16(tc.scores[unselected_cutoff_id]) == 4.0F);
+            std::vector<std::uint32_t> picks_tie = base;
+            const auto it_tie = std::find(picks_tie.begin(), picks_tie.begin() + tc.k, 3520U);
+            REQUIRE(it_tie != picks_tie.begin() + tc.k);
+            *it_tie = unselected_cutoff_id;
+            const t::TopkCheckResult r_tie = t::verify_topk_exact_set(tc, picks_tie, true, t::TopkOrder::Any);
+            CHECK_FALSE(r_tie.ok);
+            CHECK(r_tie.error.find("got (gt=") != std::string::npos);
+        }
+
+        // 2. Missing sentinel on len == 0, all-(-inf), and 0 < len < k rows; premature sentinel on valid slot.
+        {
+            const t::TopkCase tc = t::make_topk_masked_and_sentinel_case();
+            const std::vector<std::uint32_t> base = t::full_sort_topk(tc, true, t::TopkOrder::DescendingScore);
+            REQUIRE(t::verify_topk_exact_set(tc, base, true, t::TopkOrder::DescendingScore).ok);
+
+            // Corrupt a sentinel lane on row 0 (len == 0) to 0.
+            std::vector<std::uint32_t> bad_sentinel = base;
+            REQUIRE(bad_sentinel[0] == t::kTopkSkipRow);
+            bad_sentinel[0] = 0U;
+            CHECK_FALSE(t::verify_topk_exact_set(tc, bad_sentinel, true, t::TopkOrder::Any).ok);
+
+            // Corrupt a sentinel lane on a partially-(-inf) or short row (find first row with mixed valid + sentinel).
+            std::uint32_t mixed_row = tc.rows;
+            for (std::uint32_t r = 0; r < tc.rows; ++r) {
+                const std::uint32_t first = base[std::size_t{r} * tc.k];
+                const std::uint32_t last = base[(std::size_t{r} * tc.k) + tc.k - 1];
+                if (first != t::kTopkSkipRow && last == t::kTopkSkipRow) {
+                    mixed_row = r;
+                    break;
+                }
+            }
+            REQUIRE(mixed_row < tc.rows);
+            std::vector<std::uint32_t> missing_sentinel = base;
+            missing_sentinel[(std::size_t{mixed_row} * tc.k) + tc.k - 1] = tc.windows[2 * mixed_row];
+            CHECK_FALSE(t::verify_topk_exact_set(tc, missing_sentinel, true, t::TopkOrder::Any).ok);
+
+            std::vector<std::uint32_t> premature_sentinel = base;
+            premature_sentinel[std::size_t{mixed_row} * tc.k] = t::kTopkSkipRow;
+            CHECK_FALSE(t::verify_topk_exact_set(tc, premature_sentinel, true, t::TopkOrder::Any).ok);
+        }
+
+        // 3. Duplicate pick and out-of-window pick.
+        {
+            const t::TopkCase tc = t::make_topk_tie_case();
+            const std::vector<std::uint32_t> base = t::full_sort_topk(tc, true, t::TopkOrder::DescendingScore);
+
+            std::vector<std::uint32_t> dup = base;
+            dup[1] = dup[0];
+            CHECK_FALSE(t::verify_topk_exact_set(tc, dup, true, t::TopkOrder::Any).ok);
+
+            std::vector<std::uint32_t> oob = base;
+            oob[0] = tc.windows[0] + tc.windows[1];  // just past row 0's window (holds +100.0 trap)
+            CHECK_FALSE(t::verify_topk_exact_set(tc, oob, true, t::TopkOrder::Any).ok);
+        }
+
+        // 4. Broken AscendingId and DescendingScore orders.
+        {
+            const t::TopkCase tc = t::make_topk_exit_3521_case();
+            std::vector<std::uint32_t> asc = t::full_sort_topk(tc, true, t::TopkOrder::AscendingId);
+            std::swap(asc[0], asc[1]);
+            CHECK(t::verify_topk_exact_set(tc, asc, true, t::TopkOrder::Any).ok);
+            CHECK_FALSE(t::verify_topk_exact_set(tc, asc, true, t::TopkOrder::AscendingId).ok);
+
+            std::vector<std::uint32_t> desc = t::full_sort_topk(tc, true, t::TopkOrder::DescendingScore);
+            std::swap(desc[0], desc[tc.k - 1]);  // 16.0 swapped with 4.0
+            CHECK(t::verify_topk_exact_set(tc, desc, true, t::TopkOrder::Any).ok);
+            CHECK_FALSE(t::verify_topk_exact_set(tc, desc, true, t::TopkOrder::DescendingScore).ok);
+        }
+    }
+
+    TEST_CASE("qsa_topk_ref: check_dispatch_threshold checks T-1 vs T picks and kernel tags") {
+        namespace t = ttiom::test::qwen4;
+        const auto good_eval = [](const t::TopkCase& tc) -> t::TopkDispatchOutcome {
+            const std::uint32_t len = tc.windows[1];
+            return {
+                .picks = t::full_sort_topk(tc, true, t::TopkOrder::AscendingId),
+                .kernel_tag = len < 513U ? "shortcut" : "radix"};
+        };
+        CHECK(t::check_dispatch_threshold(
+                  513U, 4U, 1024U, "shortcut", "radix", good_eval, 512U, true, t::TopkOrder::AscendingId)
+                  .ok);
+
+        // Wrong kernel tag below threshold.
+        const auto wrong_below = [](const t::TopkCase& tc) -> t::TopkDispatchOutcome {
+            return {.picks = t::full_sort_topk(tc, true, t::TopkOrder::AscendingId), .kernel_tag = "radix"};
+        };
+        CHECK_FALSE(t::check_dispatch_threshold(
+                        513U, 4U, 1024U, "shortcut", "radix", wrong_below, 512U, true, t::TopkOrder::AscendingId)
+                        .ok);
+
+        // Wrong kernel tag above threshold.
+        const auto wrong_above = [](const t::TopkCase& tc) -> t::TopkDispatchOutcome {
+            return {.picks = t::full_sort_topk(tc, true, t::TopkOrder::AscendingId), .kernel_tag = "shortcut"};
+        };
+        CHECK_FALSE(t::check_dispatch_threshold(
+                        513U, 4U, 1024U, "shortcut", "radix", wrong_above, 512U, true, t::TopkOrder::AscendingId)
+                        .ok);
+
+        // Off-by-one pick drop at threshold (drops the newly visible highest-scoring element at index T-1).
+        const auto drop_edge = [](const t::TopkCase& tc) -> t::TopkDispatchOutcome {
+            const std::uint32_t len = tc.windows[1];
+            t::TopkCase truncated = tc;
+            if (len >= 513U) {
+                truncated.windows[1] = len - 1U;
+            }
+            return {
+                .picks = t::full_sort_topk(truncated, true, t::TopkOrder::AscendingId),
+                .kernel_tag = len < 513U ? "shortcut" : "radix"};
+        };
+        CHECK_FALSE(t::check_dispatch_threshold(
+                        513U, 4U, 1024U, "shortcut", "radix", drop_edge, 512U, true, t::TopkOrder::AscendingId)
+                        .ok);
     }
 }
 

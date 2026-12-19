@@ -189,6 +189,9 @@ FullStack::FullStack(const FullStackOptions& o) {
             config_.gr_deferred_norm = true;
         }
     }
+    if (o.qsa_fused.has_value()) {
+        config_.qsa_fused = *o.qsa_fused;
+    }
     if (o.drafter_head_vocab) {
         config_.drafter_head_vocab = *o.drafter_head_vocab;
     }

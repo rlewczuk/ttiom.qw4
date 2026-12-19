@@ -40,6 +40,7 @@ public:
     const Precision& precision() const { return precision_; }
     bool gr_fused() const { return gr_fused_; }
     bool gr_deferred_norm() const { return gr_deferred_norm_; }
+    bool qsa_fused() const { return qsa_fused_; }
     const RecipeOptions& options() const { return options_; }
     const dense::Weights& weights() const;  // std::logic_error before load
     // The Drafter's dense weights (RecipeOptions::drafter): at(D, name) as a Backbone QSA layer's and the mtp.* tops
@@ -58,6 +59,7 @@ private:
     Precision precision_;
     bool gr_fused_ = false;
     bool gr_deferred_norm_ = false;
+    bool qsa_fused_ = false;
     std::string head_shortlist_rescore_ = "off";
     RecipeOptions options_;
     std::unique_ptr<const dense::Weights> weights_;

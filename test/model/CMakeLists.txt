@@ -371,6 +371,28 @@ ttiom_add_test(NAME qwen4_qsa COMMAND test_qwen4_qsa --test-suite=stage
 ttiom_add_test(NAME qwen4_qsa_long COMMAND test_qwen4_qsa --test-suite=full
                LABEL long LOCKS device TIMEOUT 1200 NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
+# QSA-HARNESS (test_qsa_fused.cpp): unfused (qwen4.qsa.fused=false) vs fused (true) FullStack comparison across
+# positions 2,048-2,055, Restore Points at all 4 phases on both sides of 2,052, --spec 3 Verify Windows with partial
+# commit / rollback, 2 & 4 Sessions, and traced replay. Over 10 s (16.2 s case / 22 s entry, 0.2 MiB written; load
+# 3.51, io full avg60 3.55) because LayerStack::open allows one live instance so two 40-layer FullStack opens run
+# back-to-back, and every Quickcheck needs unfused-vs-fused QSA regression coverage.
+add_executable(test_qwen4_qsa_fused
+        test_qsa_fused.cpp
+)
+target_link_libraries(test_qwen4_qsa_fused
+    PRIVATE
+        ttiom_qwen4_test_support
+)
+ttiom_add_test(NAME host_qwen4_qsa_fused COMMAND test_qwen4_qsa_fused --test-suite=host LABEL host)
+ttiom_add_test(NAME qwen4_qsa_fused COMMAND test_qwen4_qsa_fused --test-suite=device
+               LABEL device NEEDS TTIOM_MODEL)
+# QSA-HARNESS opt-in long fixture: 8,192-token prefill + 256 decode steps (8,192..8,447) + traced replay step at 8,448
+# on a 1-Session C=16,384 FullStack pair (qwen4.qsa.fused=false vs true); 34.0 s (load 1.56, io full avg60 0.59),
+# writes < 1 MiB besides tt-metal logs.
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf scripts/device-run --device --timeout 1300 -- ctest --test-dir build -R '^qwen4_qsa_fused_long$' --output-on-failure
+ttiom_add_test(NAME qwen4_qsa_fused_long COMMAND test_qwen4_qsa_fused --test-suite=long
+               LABEL long LOCKS device TIMEOUT 1200 NEEDS TTIOM_MODEL)
+
 # GR/SKELETON: Qwen's recipe and program skeleton on $TTIOM_MODEL (layers {0, 3} and the top: ≈ 0.8 GB read
 # and uploaded once), placeholders, GR's step tables at R 32 and 512, chunk sets; writes nothing.
 # GR/STAGES (test_gr_stages.cpp): GR's reads and writes on the stage-test driver (support/), fed golden inputs of

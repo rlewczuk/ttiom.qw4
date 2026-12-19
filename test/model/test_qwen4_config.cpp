@@ -331,6 +331,41 @@ TEST_SUITE("qwen4-config") {
         CHECK_FALSE(ttiom::dense::Config{}.gr_deferred_norm);
     }
 
+    TEST_CASE("qwen4.qsa.fused: default false, accepts bool, rejects non-bool, Reproducible Mode forces nothing") {
+        const Config d = qwen_config({});
+        CHECK_FALSE(d.get_bool("qwen4.qsa.fused"));
+        CHECK(d.source("qwen4.qsa.fused") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.qsa.fused"] == false);
+        CHECK(de["source"]["qwen4.qsa.fused"] == "default");
+
+        const Config t = qwen_config({"qwen4.qsa.fused=true"});
+        CHECK(t.get_bool("qwen4.qsa.fused"));
+        CHECK(t.source("qwen4.qsa.fused") == Source::set);
+        const json te = event_of(t);
+        CHECK(te["config"]["qwen4.qsa.fused"] == true);
+        CHECK(te["source"]["qwen4.qsa.fused"] == "set");
+
+        const Config f = qwen_config({"qwen4.qsa.fused=false"});
+        CHECK_FALSE(f.get_bool("qwen4.qsa.fused"));
+        CHECK(f.source("qwen4.qsa.fused") == Source::set);
+        const json fe = event_of(f);
+        CHECK(fe["config"]["qwen4.qsa.fused"] == false);
+        CHECK(fe["source"]["qwen4.qsa.fused"] == "set");
+
+        for (const char* bad : {"yes", "1", "0", "abc"}) {
+            CAPTURE(bad);
+            const ConfigError e = error_of([&] { (void)qwen_config({std::string("qwen4.qsa.fused=") + bad}); });
+            CHECK(e.key() == "qwen4.qsa.fused");
+            CHECK(std::string(e.what()) == "qwen4.qsa.fused: must be true or false");
+        }
+
+        const Config r = qwen_config({"reproducible=true"});
+        CHECK_FALSE(r.get_bool("qwen4.qsa.fused"));
+        CHECK(r.source("qwen4.qsa.fused") == Source::default_value);
+        CHECK_FALSE(ttiom::dense::Config{}.qsa_fused);
+    }
+
     TEST_CASE("qwen4.drafter.head_vocab: default 98304, accepts >= 0, rejects negative/non-int, chunk rounding") {
         const Config d = qwen_config({});
         CHECK(d.get_int("qwen4.drafter.head_vocab") == 98304);

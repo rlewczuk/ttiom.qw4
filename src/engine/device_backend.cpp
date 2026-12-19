@@ -210,6 +210,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.kv_format = c.get_string("qwen4.kv_format");
     p.dense.gr_fused = c.get_bool("qwen4.gr.fused");
     p.dense.gr_deferred_norm = c.get_bool("qwen4.gr.deferred_norm");
+    p.dense.qsa_fused = c.get_bool("qwen4.qsa.fused");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
     p.dense.head_shortlist_rescore = c.get_string("qwen4.head.shortlist_rescore");
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
@@ -393,10 +394,15 @@ void check_drafter_keys(const GgufSet& model, const GgufSet& drafter) {
 }
 
 std::string kv_identity(
-    const GgufSet& main, moe::DeviceMode mode, const GgufSet* drafter, bool gr_fused, bool gr_deferred_norm) {
+    const GgufSet& main,
+    moe::DeviceMode mode,
+    const GgufSet* drafter,
+    bool gr_fused,
+    bool gr_deferred_norm,
+    bool qsa_fused) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
-    lines.reserve(main.shard_count() + 5);
+    lines.reserve(main.shard_count() + 6);
     const auto paths = main.shard_paths();
     for (std::uint32_t s = 0; s < main.shard_count(); ++s) {
         const Checksum fp = checksum(main.reader(s), 0, main.shard_header(s).data_offset(), buf);
@@ -424,6 +430,7 @@ std::string kv_identity(
     }
     lines.push_back(std::string("gr_fused=") + (gr_fused ? "1" : "0"));
     lines.push_back(std::string("gr_deferred_norm=") + (gr_deferred_norm ? "1" : "0"));
+    lines.push_back(std::string("qsa_fused=") + (qsa_fused ? "1" : "0"));
     std::string out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (i > 0) {
@@ -1368,7 +1375,8 @@ private:
                 device_form_.mode,
                 draft_length_ > 0 ? drafter_ : nullptr,
                 p_.dense.gr_fused,
-                p_.dense.gr_deferred_norm);
+                p_.dense.gr_deferred_norm,
+                p_.dense.qsa_fused);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),

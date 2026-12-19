@@ -113,6 +113,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"qwen4.gr.fused", Kind::boolean, true},
         // One-pass deferred-norm GR site op (015-QW4-PERF/GR/GR-DEFERRED-NORM; Numeric, requires qwen4.gr.fused=true).
         {"qwen4.gr.deferred_norm", Kind::boolean, false},
+        // Fused QSA decode path (015-QW4-PERF/QSA).
+        {"qwen4.qsa.fused", Kind::boolean, false},
         // Drafter head vocabulary prefix in ids (0: full vocabulary); runs ceil(N / chunk_vocab) lm_head chunks.
         // Default 98,304 (3 bf16 chunks = 107,520 ids): wins at 8k (+6.56%) and 128k (+5.19%), docs/PERF.md.
         {"qwen4.drafter.head_vocab", Kind::integer, 98304, 0},

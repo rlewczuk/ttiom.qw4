@@ -32,6 +32,8 @@ add_library(ttiom_qwen4_test_support STATIC
         qsa_picks.hpp
         qsa_state_io.cpp
         qsa_state_io.hpp
+        qsa_topk_ref.cpp
+        qsa_topk_ref.hpp
         rope_permutation.cpp
         rope_permutation.hpp
         stage_calls.cpp

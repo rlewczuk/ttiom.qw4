@@ -470,6 +470,9 @@ public:
         if (!is_drafter && !qsa_layer(env_.args, layer)) {
             throw std::logic_error("qwen4 qsa: layer " + std::to_string(layer) + " is not a QSA layer");
         }
+        // Backbone decode guard for fused QSA (015-QW4-PERF/QSA): no-op fallback until QSA-WIRE-* wires fused ops.
+        const bool qsa_fused_decode = (R_ == 32 && !is_drafter && !kv_only_ && env_.qsa_fused);
+        (void)qsa_fused_decode;
         const auto it = consts_.find(layer);
         if (it == consts_.end()) {
             (void)env_.weight(layer, "self_attn.q_norm.weight");  // throws, naming the layer

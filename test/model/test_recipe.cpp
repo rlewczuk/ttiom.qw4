@@ -26,6 +26,7 @@
 #include "model/model.hpp"
 #include "real_config.hpp"
 #include "support/gguf_writer.hpp"
+#include "support/temp_dir.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/loader/gguf.hpp"
@@ -124,6 +125,53 @@ std::string check_refusal(const json& j, std::int64_t context_length = 131072) {
     config.context_length = context_length;
     const Qwen4Args args = parse(j);
     return refusal([&] { check_args(args, config); });
+}
+
+ttiom::test::GgufWriter make_full_writer(std::uint32_t nextn = 0) {
+    ttiom::test::GgufWriter w;
+    const std::uint32_t total_layers = 40U + nextn;
+    w.add_string("general.architecture", "qwen4exp");
+    w.add_u32("qwen4exp.embedding_length", 2048);
+    w.add_u32("qwen4exp.hyper_connection.count", 4);
+    w.add_u32("qwen4exp.hyper_connection.low_rank", 256);
+    w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    w.add_u32("qwen4exp.vocab_size", 248320);
+    w.add_u32("qwen4exp.block_count", total_layers);
+    if (nextn > 0) {
+        w.add_u32("qwen4exp.nextn_predict_layers", nextn);
+    }
+    std::vector<bool> recurrent(total_layers, true);
+    std::vector<std::int32_t> compress(total_layers, 0);
+    for (std::uint32_t i = 3; i < 40; i += 4) {
+        recurrent[i] = false;
+        compress[i] = 4;
+    }
+    w.add_array_bool("qwen4exp.attention.recurrent_layers", recurrent);
+    w.add_u32("qwen4exp.ssm.group_count", 16);
+    w.add_u32("qwen4exp.ssm.time_step_rank", 32);
+    w.add_u32("qwen4exp.ssm.state_size", 128);
+    w.add_u32("qwen4exp.ssm.inner_size", 4096);
+    w.add_u32("qwen4exp.ssm.conv_kernel", 4);
+    w.add_u32("qwen4exp.attention.head_count", 16);
+    w.add_u32("qwen4exp.attention.head_count_kv", 2);
+    w.add_u32("qwen4exp.attention.key_length", 256);
+    w.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
+    w.add_u32("qwen4exp.rope.dimension_count", 64);
+    w.add_u32("qwen4exp.attention.indexer.head_count", 4);
+    w.add_u32("qwen4exp.attention.indexer.key_length", 128);
+    w.add_array_i32("qwen4exp.attention.compress_ratios", compress);
+    w.add_u32("qwen4exp.attention.indexer.top_k", 2048);
+    w.add_u32("qwen4exp.expert_count", 256);
+    w.add_u32("qwen4exp.expert_used_count", 8);
+    w.add_u32("qwen4exp.expert_feed_forward_length", 512);
+    w.add_u32("qwen4exp.expert_shared_feed_forward_length", 512);
+    w.add_array_i32("qwen4exp.ple.layers", {1});
+    w.add_u32("qwen4exp.embedding_length_per_layer_input", 128);
+    w.add_u32("qwen4exp.ple.conv_kernel", 4);
+    w.add_u32("qwen4exp.ple.ngram_size", 3);
+    w.add_u32("qwen4exp.ple.heads_per_ngram", 8);
+    w.add_u32("qwen4exp.ple.eos_token_id", 248044);
+    return w;
 }
 
 }  // namespace
@@ -455,53 +503,6 @@ TEST_SUITE("host") {
             ~Cleanup() { std::filesystem::remove(p); }
         } cleanup{path};
 
-        const auto make_full_writer = [](std::uint32_t nextn = 0) {
-            ttiom::test::GgufWriter w;
-            const std::uint32_t total_layers = 40U + nextn;
-            w.add_string("general.architecture", "qwen4exp");
-            w.add_u32("qwen4exp.embedding_length", 2048);
-            w.add_u32("qwen4exp.hyper_connection.count", 4);
-            w.add_u32("qwen4exp.hyper_connection.low_rank", 256);
-            w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
-            w.add_u32("qwen4exp.vocab_size", 248320);
-            w.add_u32("qwen4exp.block_count", total_layers);
-            if (nextn > 0) {
-                w.add_u32("qwen4exp.nextn_predict_layers", nextn);
-            }
-            std::vector<bool> recurrent(total_layers, true);
-            std::vector<std::int32_t> compress(total_layers, 0);
-            for (std::uint32_t i = 3; i < 40; i += 4) {
-                recurrent[i] = false;
-                compress[i] = 4;
-            }
-            w.add_array_bool("qwen4exp.attention.recurrent_layers", recurrent);
-            w.add_u32("qwen4exp.ssm.group_count", 16);
-            w.add_u32("qwen4exp.ssm.time_step_rank", 32);
-            w.add_u32("qwen4exp.ssm.state_size", 128);
-            w.add_u32("qwen4exp.ssm.inner_size", 4096);
-            w.add_u32("qwen4exp.ssm.conv_kernel", 4);
-            w.add_u32("qwen4exp.attention.head_count", 16);
-            w.add_u32("qwen4exp.attention.head_count_kv", 2);
-            w.add_u32("qwen4exp.attention.key_length", 256);
-            w.add_f32("qwen4exp.rope.freq_base", 10000000.0f);
-            w.add_u32("qwen4exp.rope.dimension_count", 64);
-            w.add_u32("qwen4exp.attention.indexer.head_count", 4);
-            w.add_u32("qwen4exp.attention.indexer.key_length", 128);
-            w.add_array_i32("qwen4exp.attention.compress_ratios", compress);
-            w.add_u32("qwen4exp.attention.indexer.top_k", 2048);
-            w.add_u32("qwen4exp.expert_count", 256);
-            w.add_u32("qwen4exp.expert_used_count", 8);
-            w.add_u32("qwen4exp.expert_feed_forward_length", 512);
-            w.add_u32("qwen4exp.expert_shared_feed_forward_length", 512);
-            w.add_array_i32("qwen4exp.ple.layers", {1});
-            w.add_u32("qwen4exp.embedding_length_per_layer_input", 128);
-            w.add_u32("qwen4exp.ple.conv_kernel", 4);
-            w.add_u32("qwen4exp.ple.ngram_size", 3);
-            w.add_u32("qwen4exp.ple.heads_per_ngram", 8);
-            w.add_u32("qwen4exp.ple.eos_token_id", 248044);
-            return w;
-        };
-
         // Compare against Qwen4Args::parse(kConfigJson) (clearing HF-only PLE build fields & float32 rms_norm_eps).
         Qwen4Args expected = parse(copy());
         expected.ngram_vocab_size_base = 0;
@@ -654,6 +655,55 @@ TEST_SUITE("host") {
             const std::string msg = refusal([&] { (void)Qwen4Args::from_gguf(ttiom::gguf::Reader(path)); });
             CHECK_FALSE(msg.empty());
             CHECK(msg.find(key) != std::string::npos);
+        }
+    }
+
+    TEST_CASE("Recipe::qsa_fused: gated on config.qsa_fused, bfp8_b KV, and precision.{qsa,indexer}") {
+        const ttiom::test::TempDir tmp;
+        const std::filesystem::path path = tmp.path("test_qwen4_recipe_qsa_fused.gguf");
+
+        ttiom::test::GgufWriter w = make_full_writer();
+        w.add_sparse_tensor("output.weight", ttiom::gguf::Type::BF16, {2048, 248320});
+        for (int l = 0; l < 40; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            w.add_sparse_tensor(pfx + "ffn_gate_up_exps.weight", ttiom::gguf::Type::MXFP4, {2048, 1024, 256});
+            w.add_sparse_tensor(pfx + "ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, {512, 2048, 256});
+        }
+        w.write(path);
+
+        const ttiom::GgufSet gguf(path);
+        const Precision all{.hc = true, .qsa = true, .indexer = true, .router = true};
+
+        // Default config has qsa_fused = false.
+        {
+            const ttiom::dense::Config cfg;
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_fused());
+        }
+        // Enabled with bfp8_b KV and precision.{qsa,indexer} set.
+        {
+            ttiom::dense::Config cfg;
+            cfg.qsa_fused = true;
+            CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_fused());
+            // Independent of hc and router precision flags.
+            const Precision qsa_ix{.hc = false, .qsa = true, .indexer = true, .router = false};
+            CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, qsa_ix).qsa_fused());
+        }
+        // Fallback to false on kv_format=bf16.
+        {
+            ttiom::dense::Config cfg;
+            cfg.qsa_fused = true;
+            cfg.kv_format = "bf16";
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_fused());
+        }
+        // Fallback to false when precision.qsa or precision.indexer is off.
+        {
+            ttiom::dense::Config cfg;
+            cfg.qsa_fused = true;
+            const Precision no_qsa{.hc = true, .qsa = false, .indexer = true, .router = true};
+            const Precision no_ix{.hc = true, .qsa = true, .indexer = false, .router = true};
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, no_qsa).qsa_fused());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, no_ix).qsa_fused());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, Precision{}).qsa_fused());
         }
     }
 }

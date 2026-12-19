@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -96,7 +97,18 @@ public:
         } else if (payload.size() != expected_bytes) {
             throw std::invalid_argument("GgufWriter: payload size mismatch for " + name);
         }
-        tensors_.push_back({std::move(name), type, std::move(ne), std::move(payload)});
+        tensors_.push_back({std::move(name), type, std::move(ne), expected_bytes, std::move(payload), false});
+    }
+
+    // Declares a tensor whose bytes are left as a sparse hole at write() (zero payload RAM and disk blocks).
+    void add_sparse_tensor(std::string name, gguf::Type type, std::vector<std::uint64_t> ne) {
+        const auto tr = gguf::traits(type);
+        std::uint64_t elems = 1;
+        for (std::uint64_t n : ne) {
+            elems *= n;
+        }
+        const std::uint64_t expected_bytes = (elems / tr.block_elems) * tr.block_bytes;
+        tensors_.push_back({std::move(name), type, std::move(ne), expected_bytes, {}, true});
     }
 
     void write(const std::filesystem::path& path, bool pad_end = false, bool pad_empty_header = true) const {
@@ -128,25 +140,49 @@ public:
             }
             append_val<std::uint32_t>(out, static_cast<std::uint32_t>(t.type));
             append_val<std::uint64_t>(out, rel_offset);
-            rel_offset += round_up(t.payload.size(), alignment_);
+            rel_offset += round_up(t.byte_size, alignment_);
         }
 
         if (!tensors_.empty() || pad_empty_header) {
             pad_to(out, round_up(out.size(), alignment_));
         }
-        for (std::size_t i = 0; i < tensors_.size(); ++i) {
-            const auto& t = tensors_[i];
-            out.insert(out.end(), t.payload.begin(), t.payload.end());
-            if (pad_end || i + 1 < tensors_.size()) {
-                pad_to(out, round_up(out.size(), alignment_));
+        const bool any_sparse = std::any_of(tensors_.begin(), tensors_.end(), [](const Tensor& t) { return t.sparse; });
+        std::uint64_t final_size = out.size();
+        if (!any_sparse) {
+            for (std::size_t i = 0; i < tensors_.size(); ++i) {
+                const auto& t = tensors_[i];
+                out.insert(out.end(), t.payload.begin(), t.payload.end());
+                if (pad_end || i + 1 < tensors_.size()) {
+                    pad_to(out, round_up(out.size(), alignment_));
+                }
             }
+            final_size = out.size();
+        } else {
+            final_size = out.size() + rel_offset;
         }
 
         std::filesystem::create_directories(path.parent_path());
-        std::ofstream f(path, std::ios::binary | std::ios::trunc);
-        f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
-        if (!f) {
-            throw std::runtime_error("GgufWriter: failed to write " + path.string());
+        {
+            std::ofstream f(path, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+            if (any_sparse) {
+                std::uint64_t off = out.size();
+                for (const auto& t : tensors_) {
+                    if (!t.sparse && !t.payload.empty()) {
+                        f.seekp(static_cast<std::streamoff>(off));
+                        f.write(
+                            reinterpret_cast<const char*>(t.payload.data()),
+                            static_cast<std::streamsize>(t.payload.size()));
+                    }
+                    off += round_up(t.byte_size, alignment_);
+                }
+            }
+            if (!f) {
+                throw std::runtime_error("GgufWriter: failed to write " + path.string());
+            }
+        }
+        if (any_sparse) {
+            std::filesystem::resize_file(path, final_size);
         }
     }
 
@@ -160,7 +196,9 @@ private:
         std::string name;
         gguf::Type type;
         std::vector<std::uint64_t> ne;
+        std::uint64_t byte_size = 0;
         std::vector<std::byte> payload;
+        bool sparse = false;
     };
 
     template <class T>

@@ -43,10 +43,12 @@ bool env_gr_deferred_norm() {
 std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const bool gr_fused = o.gr_fused.value_or(ttiom::dense::Config{}.gr_fused);
     const bool gr_deferred_norm = o.gr_deferred_norm.value_or(gr_fused && env_gr_deferred_norm());
+    const bool qsa_fused = o.qsa_fused.value_or(ttiom::dense::Config{}.qsa_fused);
     std::string key = p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") +
                       (gr_fused ? "gr_fused|" : "gr_unfused|") + (gr_deferred_norm ? "gr_deferred|" : "") +
-                      "sessions " + std::to_string(o.sessions) + "|C " + std::to_string(o.context_length) + "|" +
-                      o.kv_format + "|v " + std::to_string(o.verify_rows) + "|";
+                      (qsa_fused ? "qsa_fused|" : "qsa_unfused|") + "sessions " + std::to_string(o.sessions) + "|C " +
+                      std::to_string(o.context_length) + "|" + o.kv_format + "|v " + std::to_string(o.verify_rows) +
+                      "|";
     for (const int l : o.layers) {
         key += std::to_string(l) + ",";
     }
@@ -207,6 +209,9 @@ Fixture::Fixture(const FixtureOptions& o) {
         config_.gr_deferred_norm = *o.gr_deferred_norm;
     } else if (config_.gr_fused && env_gr_deferred_norm()) {
         config_.gr_deferred_norm = true;
+    }
+    if (o.qsa_fused.has_value()) {
+        config_.qsa_fused = *o.qsa_fused;
     }
     if (!o.kv_format.empty()) {
         config_.kv_format = o.kv_format;
