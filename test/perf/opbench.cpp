@@ -123,9 +123,11 @@
 #include "ttiom/ops/qsa_out_gate.hpp"
 #include "ttiom/ops/qsa_prep.hpp"
 #include "ttiom/ops/qsa_proj.hpp"
+#include "ttiom/ops/qsa_topk.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 #include "ttiom/ops/untilize_row_scatter.hpp"
+#include "ttnn_compat/indexer_ops.hpp"
 
 namespace {
 
@@ -5087,6 +5089,151 @@ void add_qsa_proj(Table& t) {
     });
 }
 
+void add_qsa_topk(Table& t) {
+    using ttiom::ops::qsa_topk;
+    using ttiom::ops::QsaTopkConfig;
+    using ttiom::ops::QsaTopkOrder;
+
+    constexpr int kReps = 100;
+    constexpr std::uint32_t kTopK = 512U;
+
+    struct TopkSpec {
+        std::string name;
+        std::uint32_t width;
+        std::uint32_t depth;
+        std::uint32_t m_live;
+        DataType dtype;
+        bool allow_shortcut;
+        QsaTopkOrder order;
+    };
+
+    const std::vector<TopkSpec> specs = {
+        {"qsa_topk/shortcut-bf16-m1", 2048U, 512U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/8k-bf16-m1", 2048U, 2048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/256k-bf16-m1", 65568U, 65536U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/500k-130k-bf16-m1", 131104U, 130048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/500k-131k-bf16-m1", 131104U, 131072U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/500k-131k-bf16-m4", 131104U, 131072U, 4U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/500k-131k-fp32-m1", 131104U, 131072U, 1U, DataType::FLOAT32, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/500k-131k-fp32-m4", 131104U, 131072U, 4U, DataType::FLOAT32, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/500k-131k-bf16-m1-desc",
+         131104U,
+         131072U,
+         1U,
+         DataType::BFLOAT16,
+         true,
+         QsaTopkOrder::DescendingScore},
+    };
+
+    for (const auto& s : specs) {
+        const double bytes_moved = s.allow_shortcut && s.order == QsaTopkOrder::AscendingId && s.depth <= kTopK
+                                       ? 0.0
+                                       : static_cast<double>(s.m_live) * static_cast<double>(s.depth) *
+                                             (s.dtype == DataType::FLOAT32 ? 4.0 : 2.0);
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = kReps,
+            .bytes = bytes_moved,
+            .make = [s](ttnn::MeshDevice& dev) -> Case {
+                std::mt19937 rng(4242U);
+                std::normal_distribution<float> dist(0.0F, 4.0F);
+                const std::size_t total = std::size_t{R} * s.width;
+                Tensor scores;
+                if (s.dtype == DataType::BFLOAT16) {
+                    std::vector<bfloat16> vals(total, bfloat16(0.0F));
+                    for (std::uint32_t r = 0; r < s.m_live; ++r) {
+                        for (std::uint32_t c = 0; c < s.width; ++c) {
+                            vals[std::size_t{r} * s.width + c] = bfloat16(dist(rng));
+                        }
+                    }
+                    const tt::tt_metal::TensorSpec sp(
+                        ttnn::Shape({1, 1, R, s.width}),
+                        tt::tt_metal::TensorLayout(
+                            DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                    scores = Tensor::from_vector(vals, sp, &dev);
+                } else {
+                    std::vector<float> vals(total, 0.0F);
+                    for (std::uint32_t r = 0; r < s.m_live; ++r) {
+                        for (std::uint32_t c = 0; c < s.width; ++c) {
+                            vals[std::size_t{r} * s.width + c] = dist(rng);
+                        }
+                    }
+                    const tt::tt_metal::TensorSpec sp(
+                        ttnn::Shape({1, 1, R, s.width}),
+                        tt::tt_metal::TensorLayout(
+                            DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                    scores = Tensor::from_vector(vals, sp, &dev);
+                }
+                std::vector<std::uint32_t> win(2U * R, 0U);
+                for (std::uint32_t r = 0; r < s.m_live; ++r) {
+                    win[2U * r] = 0U;
+                    win[2U * r + 1U] = s.depth;
+                }
+                const tt::tt_metal::TensorSpec win_sp(
+                    ttnn::Shape({R, 2}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const Tensor windows = Tensor::from_vector(win, win_sp, &dev);
+                const tt::tt_metal::TensorSpec picks_sp(
+                    ttnn::Shape({1, 1, R, kTopK}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const Tensor picks =
+                    Tensor::from_vector(std::vector<std::uint32_t>(std::size_t{R} * kTopK, 0U), picks_sp, &dev);
+                const tt::tt_metal::TensorSpec live_sp(
+                    ttnn::Shape({1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const Tensor live_tbl = Tensor::from_vector(std::vector<std::uint32_t>{s.m_live}, live_sp, &dev);
+                const QsaTopkConfig cfg{.order = s.order, .allow_all_visible_shortcut = s.allow_shortcut};
+                return Case{.run = [=] { qsa_topk(scores, windows, picks, cfg, live_tbl); }};
+            },
+        });
+    }
+
+    // Reference: ttnn::experimental::topk_large_indices at 500K (131,072 groups, M_live = 1, BFLOAT16).
+    t.push_back(Bench{
+        .name = "qsa_topk/ref-topk-xl-500k-m1",
+        .reps = 20,
+        .bytes = 131072.0 * 2.0,
+        .make = [](ttnn::MeshDevice& dev) -> Case {
+            constexpr std::uint32_t kW = 131104U;
+            std::mt19937 rng(4242U);
+            std::normal_distribution<float> dist(0.0F, 4.0F);
+            std::vector<bfloat16> vals(std::size_t{R} * kW, bfloat16(0.0F));
+            for (std::uint32_t c = 0; c < kW; ++c) {
+                vals[c] = bfloat16(dist(rng));
+            }
+            const tt::tt_metal::TensorSpec sp(
+                ttnn::Shape({1, 1, R, kW}),
+                tt::tt_metal::TensorLayout(
+                    DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+            const Tensor scores = Tensor::from_vector(vals, sp, &dev);
+            std::vector<std::uint32_t> win(2U * R, 0U);
+            win[0] = 0U;
+            win[1] = 131072U;
+            const tt::tt_metal::TensorSpec win_sp(
+                ttnn::Shape({R, 2}),
+                tt::tt_metal::TensorLayout(
+                    DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+            const Tensor windows = Tensor::from_vector(win, win_sp, &dev);
+            return Case{.run = [=] {
+                (void)ttnn::experimental::topk_large_indices(
+                    scores,
+                    kTopK,
+                    std::nullopt,
+                    std::nullopt,
+                    0,
+                    std::nullopt,
+                    std::nullopt,
+                    std::nullopt,
+                    std::nullopt,
+                    windows);
+            }};
+        },
+    });
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -5098,6 +5245,7 @@ Table benches() {
     add_qsa_out_gate(t);
     add_qsa_prep(t);
     add_qsa_proj(t);
+    add_qsa_topk(t);
     add_gr_down(t);
     add_gr_site_deferred(t);
     add_gr_up_mix(t);

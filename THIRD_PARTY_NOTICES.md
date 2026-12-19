@@ -399,6 +399,21 @@ Adapted from `src.ref/Qwen4-35B-A3B-TT-Mixed-BFP4-BFP8-P150-tt-model` (Apache Li
   Changes: combined with dual-DM K/V streaming (`NOC_0` / `NOC_1`), interleaved
   local NoC DMA + RV32 exponent scatter, and `qsa_attention`'s exact combine
   tree for bitwise parity with `qsa_index_list` + `qsa_attention`.
+- `src/ops/qsa_topk/kernels/radix_topk_master.cpp` and
+  `src/ops/qsa_topk/kernels/radix_topk_helper.cpp` adapt the 2-RISC exact
+  MSB-first radix top-512 selection pattern from
+  `code/models/demos/blackhole/qwen4/qsa_radix_topk512_32c_2r_{brisc,ncrisc}.cpp`
+  and `code/models/demos/blackhole/qwen4/qsa_radix_topk512_32c.cpp` at commit
+  `c493aefb6a9ebdacf03690d87be5b30199663787`.
+  Changes: unified rectangular power-of-2 grid (up to 8x8 = 64 cores / 128
+  RISCs) with dynamic `live_rows_table` group partitioning, 2-level 32-bit
+  histogram tree reduction and `NOC_0` rectangular multicast, BFLOAT16 (2-pass)
+  and FLOAT32 (4-pass) monotonic key conversion across all 256 bins with
+  `-inf`/NaN exclusion, 64 B-aligned DRAM reads with arbitrary window start
+  clamping, streaming fallback above 16,384 keys/core, per-row all-visible
+  shortcut with optional `stats_out` counters, `DescendingScore` iterative
+  heapsort, parallel inactive-row `0xFFFFFFFF` sentinel fill, Blackhole L1
+  D-cache invalidation, and clean trace-replay semaphore reset.
 
 Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
 applicable Apache 2.0 text.

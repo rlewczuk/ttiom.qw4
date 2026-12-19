@@ -550,3 +550,23 @@ target_link_libraries(test_ops_qsa_proj
 ttiom_add_test(NAME op_qsa_proj_host COMMAND test_ops_qsa_proj --test-suite=host LABEL host)
 # Device tests for qsa_proj (decode R=32, prefill R=64/512/2048, mixed formats, L1/DRAM x, trace, validation).
 ttiom_add_test(NAME op_qsa_proj_device COMMAND test_ops_qsa_proj --test-suite=device LABEL device TIMEOUT 180)
+
+# qsa_topk (015-QW4-PERF/QSA/OP-QSA-TOPK): exact top-512 MSB-first radix select with all-visible shortcut.
+add_executable(test_ops_qsa_topk
+        test_qsa_topk.cpp
+)
+
+target_include_directories(test_ops_qsa_topk
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_qsa_topk
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_qsa_topk_host COMMAND test_ops_qsa_topk --test-suite=host LABEL host)
+# Device tests for qsa_topk: BF16/FP32 exactness, ties, -inf, Exit 3521, 500K, shortcut, mixed-Session, trace, validation.
+ttiom_add_test(NAME op_qsa_topk_device COMMAND test_ops_qsa_topk --test-suite=device LABEL device TIMEOUT 180)
