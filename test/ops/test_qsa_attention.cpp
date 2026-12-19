@@ -41,10 +41,12 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "device_fixture.hpp"
+#include "ops/qsa_attention/groups_plan.hpp"
 #include "ops/qsa_attention/partition.hpp"
 #include "ops/qsa_attention/qsa_attention_detail.hpp"
 #include "qsa_attention_reference.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
+#include "ttiom/ops/qsa_index_list.hpp"
 
 using namespace ttiom::ops::detail;
 using namespace ttiom::test::qsa;
@@ -103,13 +105,9 @@ struct Run {
     bool done = false;
 };
 
-Run run_tasks(const QsaPartition& p, const Ids& n) {
+Run run_task_lists(const QsaPartition& p, const std::vector<std::vector<QsaTask>>& tasks) {
     Run run;
     run.out.assign(std::size_t{p.rows} * 2, "");
-    std::vector<std::vector<QsaTask>> tasks;
-    for (std::uint32_t c = 0; c < p.cores; ++c) {
-        tasks.push_back(qsa_core_tasks(p, c, n));
-    }
     using Key = std::pair<bool, std::uint32_t>;
     std::vector<std::map<Key, std::string>> rec(p.cores);
     std::vector<std::uint32_t> at(p.cores, 0), published(p.cores, 0);
@@ -186,6 +184,24 @@ Run run_tasks(const QsaPartition& p, const Ids& n) {
         run.done = run.done && at[c] == tasks[c].size();
     }
     return run;
+}
+
+Run run_tasks(const QsaPartition& p, const Ids& n) {
+    std::vector<std::vector<QsaTask>> tasks;
+    tasks.reserve(p.cores);
+    for (std::uint32_t c = 0; c < p.cores; ++c) {
+        tasks.push_back(qsa_core_tasks(p, c, n));
+    }
+    return run_task_lists(p, tasks);
+}
+
+Run run_groups_tasks(const QsaPartition& p, const Ids& n, std::optional<std::uint32_t> live_rows) {
+    std::vector<std::vector<QsaTask>> tasks;
+    tasks.reserve(p.cores);
+    for (std::uint32_t c = 0; c < p.cores; ++c) {
+        tasks.push_back(qsa_groups_core_tasks(p, c, n, live_rows));
+    }
+    return run_task_lists(p, tasks);
 }
 
 // Every (row, head)'s out is root_term(⌈n / P⌉, F), every piece ran once, the stack within u levels.
@@ -633,6 +649,210 @@ TEST_SUITE("host") {
                   reference_rows(kRows, kUnits, kSeq, kLen, q, k, v, list, 0.0625);
               }).find(">= U·S") != std::string::npos);
     }
+
+    TEST_CASE("qsa_groups_row_plan: piece and chunk slicing matches qsa_list expansion order") {
+        auto expand = [](const QsaGroupRowPlan& plan) {
+            Ids out;
+            for (const QsaGroupPiece& p : plan.pieces) {
+                std::uint32_t piece_entries = 0;
+                for (const QsaGroupChunk& c : p.chunks) {
+                    piece_entries += c.entries();
+                    for (std::uint32_t s = 0; s < c.n_full; ++s) {
+                        for (std::uint32_t j = 0; j < 4; ++j) {
+                            out.push_back((4U * c.groups[s]) + j);
+                        }
+                    }
+                    if (c.has_tail) {
+                        for (std::uint32_t j = 0; j < c.tail_cnt; ++j) {
+                            out.push_back((4U * c.tail_blk) + j);
+                        }
+                    }
+                }
+                CHECK(piece_entries == p.entries());
+            }
+            return out;
+        };
+
+        // Empty, tail-only (tc = 1..3), tc > 3 clamped, post-sentinel garbage, piece boundaries, and full decode.
+        const Ids ns = {0, 1, 2, 3, 4, 31, 32, 33, 127, 128, 129, 255, 256, 257, kFullRow};
+        for (const std::uint32_t n : ns) {
+            CAPTURE(n);
+            const RowPicks rp = region_picks(100 + n, 0, 8192, n);
+            Ids picks_row(512, kSkipRow);
+            std::copy(rp.picks.begin(), rp.picks.end(), picks_row.begin());
+            // Plant non-sentinel garbage after the first skip_row to ensure scanning stops at first sentinel.
+            if (rp.picks.size() + 1 < picks_row.size()) {
+                picks_row[rp.picks.size() + 1] = 1234U;
+            }
+            const Ids oracle_list = qsa_list(std::span(&rp, 1), kListLen);
+            const Ids oracle(oracle_list.begin(), oracle_list.begin() + valid_entries(oracle_list));
+
+            const QsaGroupRowPlan plan = qsa_groups_row_plan(picks_row, rp.tb, rp.tc, kQsaPieceEntries);
+            CHECK(plan.n_groups == rp.picks.size());
+            CHECK(plan.tail_cnt == rp.tc);
+            CHECK(plan.n_entries == n);
+            const std::vector<QsaPiece> ref_pieces = qsa_row_pieces(n, kQsaPieceEntries);
+            REQUIRE(plan.pieces.size() == ref_pieces.size());
+            for (std::size_t j = 0; j < ref_pieces.size(); ++j) {
+                CHECK(plan.pieces[j].piece_index == j);
+                CHECK(plan.pieces[j].entries() == ref_pieces[j].count);
+                CHECK(plan.pieces[j].chunks.size() == ceil_div(ref_pieces[j].count, 32U));
+            }
+            CHECK(expand(plan) == oracle);
+        }
+
+        // tc > 3 is clamped to 3 (matching qsa_index_list and dataflow_groups).
+        const Ids two_groups = {5, 2, kSkipRow, 99};
+        const QsaGroupRowPlan clamped = qsa_groups_row_plan(two_groups, 9, 7, kQsaPieceEntries);
+        CHECK(clamped.n_groups == 2);
+        CHECK(clamped.tail_cnt == 3);
+        CHECK(clamped.n_entries == 11);
+        CHECK(expand(clamped) == Ids{20, 21, 22, 23, 8, 9, 10, 11, 36, 37, 38});
+
+        // Piece boundary where n_groups = 32 (128 entries) and tail_cnt = 2 lands in piece 1 (not piece 0).
+        Ids thirty_two(32);
+        std::iota(thirty_two.begin(), thirty_two.end(), 10U);
+        const QsaGroupRowPlan boundary = qsa_groups_row_plan(thirty_two, 99, 2, kQsaPieceEntries);
+        REQUIRE(boundary.pieces.size() == 2);
+        CHECK(boundary.pieces[0].n_groups == 32);
+        CHECK(boundary.pieces[0].tail_cnt == 0);
+        CHECK(boundary.pieces[1].n_groups == 0);
+        CHECK(boundary.pieces[1].tail_cnt == 2);
+        REQUIRE(boundary.pieces[1].chunks.size() == 1);
+        CHECK(boundary.pieces[1].chunks[0].n_full == 0);
+        CHECK(boundary.pieces[1].chunks[0].has_tail);
+        CHECK(boundary.pieces[1].chunks[0].tail_blk == 99);
+        CHECK(boundary.pieces[1].chunks[0].tail_cnt == 2);
+
+        CHECK(thrown([&] { qsa_groups_row_plan(two_groups, 0, 0, 0); }).find("piece_entries") != std::string::npos);
+        CHECK(thrown([&] { qsa_groups_row_plan(two_groups, 0, 0, 48); }).find("piece_entries") != std::string::npos);
+    }
+
+    TEST_CASE("qsa_groups_chunk_dedupe: multi-Session coords, identity tile, deduplication, low/high slice") {
+        // Multi-Session S = 1,024 => seq_groups = 256, row_tiles = 32.
+        constexpr std::uint32_t kSeq = 1024;
+        // 1. Contiguous aligned 8-group tile in Session u = 2, tile 5 (groups 2*256 + 5*8 + 0..7 = 552..559),
+        // KV head 1.
+        QsaGroupChunk ident{};
+        ident.n_full = 8;
+        for (std::uint32_t s = 0; s < 8; ++s) {
+            ident.groups[s] = 552U + s;
+        }
+        const QsaChunkDedupe d_ident = qsa_groups_chunk_dedupe(ident, 1, kSeq);
+        CHECK(d_ident.identity_tile);
+        CHECK(d_ident.total_entries == 32);
+        REQUIRE(d_ident.unique_tiles.size() == 1);
+        CHECK(d_ident.unique_tiles[0].unit == 2);
+        CHECK(d_ident.unique_tiles[0].tile_row == (((2U * 2U) + 1U) * 32U) + 5U);
+        CHECK(d_ident.unique_tiles[0].ref_count == 8);
+        CHECK(d_ident.unique_tiles[0].needs_hi);
+        CHECK(d_ident.unique_tiles[0].read_bytes() == kQsaBfp8FullTileBytes);
+
+        // Unaligned contiguous 8 groups (starts at sub = 1) or permuted order is NOT an identity tile.
+        QsaGroupChunk shifted = ident;
+        for (std::uint32_t s = 0; s < 8; ++s) {
+            shifted.groups[s] = 553U + s;
+        }
+        const QsaChunkDedupe d_shifted = qsa_groups_chunk_dedupe(shifted, 1, kSeq);
+        CHECK_FALSE(d_shifted.identity_tile);
+        REQUIRE(d_shifted.unique_tiles.size() == 2);
+        CHECK(d_shifted.unique_tiles[0].ref_count == 7);
+        CHECK(d_shifted.unique_tiles[0].needs_hi);
+        CHECK(d_shifted.unique_tiles[1].ref_count == 1);
+        CHECK_FALSE(d_shifted.unique_tiles[1].needs_hi);
+        CHECK(d_shifted.unique_tiles[1].read_bytes() == kQsaBfp8LowSliceBytes);
+
+        // 2. Repeated-same-tile groups + tail:
+        //    - Tile A (u = 0, local tile 3): groups with sub = 2, 0, 3 => all < 4 => 576 B low slice, ref_count 3.
+        //    - Tile B (u = 3, local tile 7): group with sub = 1 and tail with sub = 6 (tail_cnt = 2) => needs_hi = true
+        //      => 1,088 B full tile, ref_count 2.
+        QsaGroupChunk mixed{};
+        mixed.n_full = 4;
+        mixed.groups[0] = (3U * 8U) + 2U;
+        mixed.groups[1] = (3U * 256U) + (7U * 8U) + 1U;
+        mixed.groups[2] = (3U * 8U) + 0U;
+        mixed.groups[3] = (3U * 8U) + 3U;
+        mixed.has_tail = true;
+        mixed.tail_blk = (3U * 256U) + (7U * 8U) + 6U;
+        mixed.tail_cnt = 2;
+        const QsaChunkDedupe d_mixed = qsa_groups_chunk_dedupe(mixed, 0, kSeq);
+        CHECK_FALSE(d_mixed.identity_tile);
+        CHECK(d_mixed.total_entries == 18);
+        REQUIRE(d_mixed.slots.size() == 5);
+        REQUIRE(d_mixed.unique_tiles.size() == 2);
+        CHECK(d_mixed.unique_tiles[0] == QsaUniqueTile{.unit = 0, .tile_row = 3U, .ref_count = 3, .needs_hi = false});
+        CHECK(d_mixed.unique_tiles[0].read_bytes() == 576U);
+        CHECK(
+            d_mixed.unique_tiles[1] ==
+            QsaUniqueTile{.unit = 3, .tile_row = (6U * 32U) + 7U, .ref_count = 2, .needs_hi = true});
+        CHECK(d_mixed.unique_tiles[1].read_bytes() == 1088U);
+        CHECK(d_mixed.slots[0].unique_index == 0);
+        CHECK(d_mixed.slots[1].unique_index == 1);
+        CHECK(d_mixed.slots[2].unique_index == 0);
+        CHECK(d_mixed.slots[3].unique_index == 0);
+        CHECK(d_mixed.slots[4].unique_index == 1);
+        CHECK(d_mixed.slots[4].n_rows == 2);
+        CHECK(d_mixed.slots[4].sub == 6);
+
+        CHECK(thrown([&] { qsa_groups_chunk_dedupe(ident, 2, kSeq); }).find("kv_head") != std::string::npos);
+        CHECK(thrown([&] { qsa_groups_chunk_dedupe(ident, 0, 48); }).find("seq") != std::string::npos);
+    }
+
+    TEST_CASE("qsa_groups_core_tasks: live_rows_table row gating preserves combine tree without deadlock") {
+        CHECK(qsa_groups_active_rows(32, std::nullopt) == 32);
+        CHECK(qsa_groups_active_rows(32, 0U) == 0);
+        CHECK(qsa_groups_active_rows(32, 1U) == 1);
+        CHECK(qsa_groups_active_rows(32, 4U) == 4);
+        CHECK(qsa_groups_active_rows(32, 32U) == 32);
+        CHECK(qsa_groups_active_rows(32, 99U) == 32);
+
+        const QsaPartition part = qsa_partition(32, kListLen, kQsaPieceEntries, kQsaCombineFanIn, kGridX, kGridY);
+        Ids n(32, 0);
+        n[0] = kFullRow;
+        n[1] = 0;  // empty live row must still emit zero task
+        n[2] = 129;
+        n[3] = 256;
+        n[4] = 3;
+        n[15] = kFullRow;
+        n[31] = 513;
+
+        for (const std::optional<std::uint32_t> live :
+             {std::optional<std::uint32_t>{0U},
+              std::optional<std::uint32_t>{1U},
+              std::optional<std::uint32_t>{2U},
+              std::optional<std::uint32_t>{3U},
+              std::optional<std::uint32_t>{4U},
+              std::optional<std::uint32_t>{5U},
+              std::optional<std::uint32_t>{16U},
+              std::optional<std::uint32_t>{32U},
+              std::optional<std::uint32_t>{99U},
+              std::optional<std::uint32_t>{std::nullopt}}) {
+            const std::uint32_t active = qsa_groups_active_rows(32, live);
+            // Put out-of-range garbage in padded rows r >= active: they must be completely ignored.
+            Ids n_with_pad_garbage = n;
+            for (std::uint32_t r = active; r < 32; ++r) {
+                n_with_pad_garbage[r] = 0xFFFF'FFFFU;
+            }
+            CAPTURE(active);
+            const Run run = run_groups_tasks(part, n_with_pad_garbage, live);
+            REQUIRE(run.done);  // zero deadlocks
+            for (std::uint32_t r = 0; r < 32; ++r) {
+                const std::uint32_t m = r < active ? ceil_div(n[r], part.piece_entries) : 0;
+                for (std::uint32_t g = 0; g < 2; ++g) {
+                    if (r < active) {
+                        CHECK(run.out[(std::size_t{r} * 2) + g] == root_term(m, part.fan_in));
+                    } else {
+                        CHECK(run.out[(std::size_t{r} * 2) + g].empty());
+                    }
+                }
+            }
+            std::size_t active_pieces = 0;
+            for (std::uint32_t r = 0; r < active; ++r) {
+                active_pieces += 2 * std::size_t{ceil_div(n[r], part.piece_entries)};
+            }
+            CHECK(run.runs.size() == active_pieces);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1041,6 +1261,548 @@ TEST_SUITE("device") {
             &device());
         ttiom::ops::qsa_attention(q_t, c.k, c.v, list_t, kScale, small_out);
         CHECK(differing_bits(out_row(small_out.to_vector<float>(), 5), out_row(got, kAt)) == 0);
+    }
+
+    TEST_CASE("qsa_attention_groups: bitwise parity vs qsa_index_list + qsa_attention (FP32/BF16 q, edge cases, L1)") {
+        constexpr std::uint32_t kRows = 32;
+        constexpr std::uint32_t kSeq = 8192;
+        constexpr std::uint32_t kTop = 512;
+        constexpr std::uint32_t kLen = (4 * kTop) + 4;
+        constexpr std::uint32_t kTotalGroups = kSeq / 4;  // 2,048
+
+        Ids picks(std::size_t{kRows} * kTop, kSkipRow);
+        Ids tails(std::size_t{kRows} * 2, 0U);
+        auto set_row_groups = [&](std::uint32_t r, const Ids& g, std::uint32_t tb, std::uint32_t tc) {
+            const std::size_t base = std::size_t{r} * kTop;
+            std::copy(g.begin(), g.end(), picks.begin() + static_cast<std::ptrdiff_t>(base));
+            tails[(2 * r) + 0] = tb;
+            tails[(2 * r) + 1] = tc;
+        };
+
+        std::mt19937 rng(314159);
+        auto rand_groups = [&](std::uint32_t count) {
+            Ids pool(kTotalGroups - 8);
+            std::iota(pool.begin(), pool.end(), 0U);
+            Ids out;
+            out.reserve(count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                std::uniform_int_distribution<std::uint32_t> d(i, static_cast<std::uint32_t>(pool.size() - 1));
+                std::swap(pool[i], pool[d(rng)]);
+                out.push_back(pool[i]);
+            }
+            return out;
+        };
+
+        // Rows 0..3: Verify Window (4 active rows of one Session) covering contiguous aligned, random, repeated tiles,
+        // and unaligned contiguous.
+        {
+            Ids g0(kTop);
+            std::iota(g0.begin(), g0.end(), 1024U);  // 64 aligned 8-group tiles (identity fast path)
+            set_row_groups(0, g0, 2040U, 3U);
+        }
+        set_row_groups(1, rand_groups(kTop), 2041U, 3U);
+        {
+            // Repeated-same-tile groups (4 groups per tile, mixed low-only 576 B and high 1,088 B slices).
+            Ids g2;
+            g2.reserve(kTop);
+            for (std::uint32_t ti = 0; ti < 128; ++ti) {
+                const std::uint32_t tile = (ti * 19U) % (kTotalGroups / 8);
+                if ((ti & 1U) == 0U) {
+                    // Low-half only (sub 0..3 -> 576 B slice)
+                    for (const std::uint32_t sub : {2U, 0U, 3U, 1U}) {
+                        g2.push_back((tile * 8U) + sub);
+                    }
+                } else {
+                    // Mixed low + high (sub >= 4 -> 1,088 B slice)
+                    for (const std::uint32_t sub : {7U, 1U, 5U, 0U}) {
+                        g2.push_back((tile * 8U) + sub);
+                    }
+                }
+            }
+            set_row_groups(2, g2, 2042U, 2U);
+        }
+        {
+            Ids g3(kTop);
+            std::iota(g3.begin(), g3.end(), 513U);  // unaligned contiguous (starts at sub = 1)
+            set_row_groups(3, g3, 2043U, 1U);
+        }
+        // Row 4: empty (0, 0) with post-sentinel garbage.
+        picks[(std::size_t{4} * kTop) + 1] = 77U;
+        picks[(std::size_t{4} * kTop) + 2] = 88U;
+        // Rows 5..7: tail-only (0, 1..3).
+        set_row_groups(5, {}, 12U, 1U);
+        set_row_groups(6, {}, 13U, 2U);
+        set_row_groups(7, {}, 14U, 3U);
+        // Row 8: tc > 3 clamped to 3.
+        set_row_groups(8, {5U, 19U, 200U}, 40U, 7U);
+        // Rows 9..12: piece boundaries n = 128, 129, 256, 257.
+        set_row_groups(9, rand_groups(32), 0U, 0U);
+        set_row_groups(10, rand_groups(32), 55U, 1U);
+        set_row_groups(11, rand_groups(64), 0U, 0U);
+        set_row_groups(12, rand_groups(64), 56U, 1U);
+        // Rows 13..15: chunk boundaries n = 31, 32 (identity), 33.
+        set_row_groups(13, rand_groups(7), 57U, 3U);
+        {
+            Ids g14(8);
+            std::iota(g14.begin(), g14.end(), 64U);  // single aligned tile
+            set_row_groups(14, g14, 0U, 0U);
+        }
+        set_row_groups(15, rand_groups(8), 58U, 1U);
+        // Rows 16..17: single-group low-slice (sub=2) and high-slice (sub=6), plus same-group repeated 8x on row 18.
+        set_row_groups(16, {(10U * 8U) + 2U}, 0U, 0U);
+        set_row_groups(17, {(10U * 8U) + 6U}, 0U, 0U);
+        set_row_groups(18, Ids(8, (25U * 8U) + 5U), (25U * 8U) + 5U, 3U);
+        // Rows 19..31: mix of empty and random full/partial rows.
+        for (std::uint32_t r = 19; r < kRows; ++r) {
+            if ((r % 3U) == 0U) {
+                continue;  // empty
+            }
+            const std::uint32_t ng = (r == 31) ? kTop : ((r * 37U) % kTop);
+            set_row_groups(r, rand_groups(ng), 100U + r, r % 4U);
+        }
+
+        // Upload shared BFP8_b K/V once.
+        std::vector<float> kv_host(std::size_t{kKvHeads} * kSeq * kHeadDim);
+        const auto kv_spec =
+            spec(DataType::BFLOAT8_B, Layout::TILE, {1, static_cast<std::uint32_t>(kKvHeads), kSeq, kHeadDim});
+        fill(201, kv_host, -1.0F, 1.0F, true);
+        const ttnn::Tensor k_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+        fill(202, kv_host, -1.0F, 1.0F, true);
+        const ttnn::Tensor v_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+
+        const ttnn::Tensor picks_dram =
+            ttnn::Tensor::from_vector(picks, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kTop}), &device());
+        const ttnn::Tensor tails_dram =
+            ttnn::Tensor::from_vector(tails, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, 2}), &device());
+        const ttnn::Tensor list_dram =
+            ttnn::create_device_tensor(spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kLen}), &device());
+        ttiom::ops::qsa_index_list(picks_dram, tails_dram, list_dram);
+
+        for (const DataType qd : {DataType::FLOAT32, DataType::BFLOAT16}) {
+            CAPTURE(qd);
+            std::vector<float> q_host(std::size_t{kQHeads} * kRows * kHeadDim);
+            fill(qd == DataType::FLOAT32 ? 203 : 204, q_host, -1.0F, 1.0F, qd == DataType::BFLOAT16);
+
+            const ttnn::Tensor q_dram = ttnn::Tensor::from_vector(
+                q_host, spec(qd, Layout::TILE, {1, static_cast<std::uint32_t>(kQHeads), kRows, kHeadDim}), &device());
+            const auto out_spec_dram = spec(qd, Layout::TILE, {1, 1, kRows, static_cast<std::uint32_t>(kOutWidth)});
+            const ttnn::Tensor out_ref = ttnn::Tensor::from_vector(
+                std::vector<float>(std::size_t{kRows} * kOutWidth, 7.0F), out_spec_dram, &device());
+            const ttnn::Tensor out_grp = ttnn::Tensor::from_vector(
+                std::vector<float>(std::size_t{kRows} * kOutWidth, 7.0F), out_spec_dram, &device());
+
+            ttiom::ops::qsa_attention(q_dram, k_dev, v_dev, list_dram, kScale, out_ref);
+            ttiom::ops::qsa_attention_groups(q_dram, k_dev, v_dev, picks_dram, tails_dram, kScale, out_grp);
+            const std::vector<float> ref_v = out_ref.to_vector<float>();
+            const std::vector<float> grp_v = out_grp.to_vector<float>();
+            CHECK(differing_bits(grp_v, ref_v) == 0);
+            // Verify empty row 4 wrote exact +0 bits (not sentinel 7.0F, not -0.0F).
+            std::size_t row4_nonzero = 0;
+            for (const float x : out_row(grp_v, 4)) {
+                row4_nonzero += static_cast<std::size_t>(bits_of(x) != 0U);
+            }
+            CHECK(row4_nonzero == 0);
+
+            // Also verify q, picks, list_tails, out all in L1 produce bitwise identical output.
+            const ttnn::Tensor q_l1 = ttnn::Tensor::from_vector(
+                q_host,
+                spec(qd, Layout::TILE, {1, static_cast<std::uint32_t>(kQHeads), kRows, kHeadDim}, /*l1=*/true),
+                &device());
+            const ttnn::Tensor picks_l1 = ttnn::Tensor::from_vector(
+                picks, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kTop}, /*l1=*/true), &device());
+            const ttnn::Tensor tails_l1 = ttnn::Tensor::from_vector(
+                tails, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, 2}, /*l1=*/true), &device());
+            const ttnn::Tensor out_l1 = ttnn::Tensor::from_vector(
+                std::vector<float>(std::size_t{kRows} * kOutWidth, -3.0F),
+                spec(qd, Layout::TILE, {1, 1, kRows, static_cast<std::uint32_t>(kOutWidth)}, /*l1=*/true),
+                &device());
+            ttiom::ops::qsa_attention_groups(q_l1, k_dev, v_dev, picks_l1, tails_l1, kScale, out_l1);
+            CHECK(differing_bits(out_l1.to_vector<float>(), ref_v) == 0);
+
+            // Non-multiple-of-32 / sub-64-B picks width (K = 5 => 20 B/row, partial core grid 64 < 110) in DRAM and L1.
+            if (qd == DataType::FLOAT32) {
+                constexpr std::uint32_t kSmallTop = 5;
+                constexpr std::uint32_t kSmallLen = (4 * kSmallTop) + 4;
+                Ids small_picks(std::size_t{kRows} * kSmallTop, kSkipRow);
+                Ids small_tails(std::size_t{kRows} * 2, 0U);
+                auto set_small = [&](std::uint32_t r, const Ids& g, std::uint32_t tb, std::uint32_t tc) {
+                    std::copy(g.begin(), g.end(), small_picks.begin() + static_cast<std::ptrdiff_t>(r * kSmallTop));
+                    small_tails[(2 * r) + 0] = tb;
+                    small_tails[(2 * r) + 1] = tc;
+                };
+                set_small(0, {16U, 18U, 21U, 100U, 103U}, 200U, 3U);
+                set_small(1, {40U, 41U, 45U}, 201U, 2U);
+                small_picks[(std::size_t{1} * kSmallTop) + 4] = 999U;  // post-sentinel garbage
+                // Row 2: empty (0, 0).
+                set_small(3, {}, 202U, 1U);
+                for (std::uint32_t r = 4; r < kRows; ++r) {
+                    if ((r % 4U) == 0U) {
+                        continue;
+                    }
+                    set_small(r, rand_groups((r % kSmallTop) + 1U), 300U + r, r % 4U);
+                }
+                const ttnn::Tensor sp_dram = ttnn::Tensor::from_vector(
+                    small_picks, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kSmallTop}), &device());
+                const ttnn::Tensor st_dram = ttnn::Tensor::from_vector(
+                    small_tails, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, 2}), &device());
+                const ttnn::Tensor sl_dram = ttnn::create_device_tensor(
+                    spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kSmallLen}), &device());
+                ttiom::ops::qsa_index_list(sp_dram, st_dram, sl_dram);
+                ttiom::ops::qsa_attention(q_dram, k_dev, v_dev, sl_dram, kScale, out_ref);
+                ttiom::ops::qsa_attention_groups(q_dram, k_dev, v_dev, sp_dram, st_dram, kScale, out_grp);
+                const std::vector<float> sref_v = out_ref.to_vector<float>();
+                CHECK(differing_bits(out_grp.to_vector<float>(), sref_v) == 0);
+
+                const ttnn::Tensor sp_l1 = ttnn::Tensor::from_vector(
+                    small_picks,
+                    spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kSmallTop}, /*l1=*/true),
+                    &device());
+                const ttnn::Tensor st_l1 = ttnn::Tensor::from_vector(
+                    small_tails, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, 2}, /*l1=*/true), &device());
+                ttiom::ops::qsa_attention_groups(q_l1, k_dev, v_dev, sp_l1, st_l1, kScale, out_l1);
+                CHECK(differing_bits(out_l1.to_vector<float>(), sref_v) == 0);
+            }
+        }
+    }
+
+    TEST_CASE("qsa_attention_groups: live_rows_table, trace replay, and zero dynamic allocation") {
+        constexpr std::uint32_t kRows = 32;
+        constexpr std::uint32_t kSeq = 8192;
+        constexpr std::uint32_t kTop = 512;
+        constexpr std::uint32_t kLen = (4 * kTop) + 4;
+        constexpr float kSentinel = 7.0F;
+
+        auto make_inputs = [&](std::uint32_t seed, std::uint32_t m_live, bool poison_padded) {
+            Ids p(std::size_t{kRows} * kTop, kSkipRow);
+            Ids t(std::size_t{kRows} * 2, 0U);
+            for (std::uint32_t r = 0; r < kRows; ++r) {
+                if (r < m_live) {
+                    const std::uint32_t n = (r == 2) ? 0U : (r == 3 ? 129U : kFullRow);
+                    const RowPicks rp = region_picks(seed + r, 0, kSeq, n);
+                    std::copy(
+                        rp.picks.begin(),
+                        rp.picks.end(),
+                        p.begin() + static_cast<std::ptrdiff_t>(std::size_t{r} * kTop));
+                    t[(2 * r) + 0] = rp.tb;
+                    t[(2 * r) + 1] = rp.tc;
+                } else if (poison_padded) {
+                    // Out-of-bounds block IDs in padded rows: would fault or corrupt if ever read.
+                    p[std::size_t{r} * kTop] = 0x7FFF'FFFFU;
+                    t[(2 * r) + 0] = 0x7FFF'FFFFU;
+                    t[(2 * r) + 1] = 3U;
+                }
+            }
+            return std::pair{std::move(p), std::move(t)};
+        };
+
+        std::vector<float> q_host(std::size_t{kQHeads} * kRows * kHeadDim);
+        std::vector<float> kv_host(std::size_t{kKvHeads} * kSeq * kHeadDim);
+        fill(301, q_host, -1.0F, 1.0F, false);
+        const ttnn::Tensor q_dev = ttnn::Tensor::from_vector(
+            q_host,
+            spec(DataType::FLOAT32, Layout::TILE, {1, static_cast<std::uint32_t>(kQHeads), kRows, kHeadDim}),
+            &device());
+        const auto kv_spec =
+            spec(DataType::BFLOAT8_B, Layout::TILE, {1, static_cast<std::uint32_t>(kKvHeads), kSeq, kHeadDim});
+        fill(302, kv_host, -1.0F, 1.0F, true);
+        const ttnn::Tensor k_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+        fill(303, kv_host, -1.0F, 1.0F, true);
+        const ttnn::Tensor v_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+
+        const auto picks_spec = spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kTop});
+        const auto tails_spec = spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, 2});
+        const auto list_spec = spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kLen});
+        const auto out_spec =
+            spec(DataType::FLOAT32, Layout::TILE, {1, 1, kRows, static_cast<std::uint32_t>(kOutWidth)});
+        const auto live_spec = spec(DataType::UINT32, Layout::ROW_MAJOR, {1});
+
+        ttnn::Tensor picks_dev = ttnn::create_device_tensor(picks_spec, &device());
+        ttnn::Tensor tails_dev = ttnn::create_device_tensor(tails_spec, &device());
+        ttnn::Tensor picks_clean = ttnn::create_device_tensor(picks_spec, &device());
+        ttnn::Tensor tails_clean = ttnn::create_device_tensor(tails_spec, &device());
+        const ttnn::Tensor list_dev = ttnn::create_device_tensor(list_spec, &device());
+        ttnn::Tensor live_dev = ttnn::Tensor::from_vector(Ids{1U}, live_spec, &device());
+        ttnn::Tensor out_ref = ttnn::create_device_tensor(out_spec, &device());
+        ttnn::Tensor out_grp = ttnn::create_device_tensor(out_spec, &device());
+        const std::vector<float> sentinel_vec(std::size_t{kRows} * kOutWidth, kSentinel);
+
+        auto check_live_and_pad =
+            [&](const std::vector<float>& got, const std::vector<float>& ref, std::uint32_t m_live) {
+                for (std::uint32_t r = 0; r < kRows; ++r) {
+                    CAPTURE(m_live);
+                    CAPTURE(r);
+                    if (r < m_live) {
+                        CHECK(differing_bits(out_row(got, r), out_row(ref, r)) == 0);
+                    } else {
+                        std::size_t touched = 0;
+                        for (const float x : out_row(got, r)) {
+                            touched += static_cast<std::size_t>(bits_of(x) != bits_of(kSentinel));
+                        }
+                        CHECK(touched == 0);
+                    }
+                }
+            };
+
+        for (const std::uint32_t m_live : {0U, 1U, 2U, 3U, 4U, 32U}) {
+            const auto [p_poison, t_poison] = make_inputs(400 + m_live, m_live, /*poison_padded=*/true);
+            const auto [p_clean, t_clean] = make_inputs(400 + m_live, m_live, /*poison_padded=*/false);
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(p_poison, picks_spec), picks_dev, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(t_poison, tails_spec), tails_dev, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(p_clean, picks_spec), picks_clean, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(t_clean, tails_spec), tails_clean, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(Ids{m_live}, live_spec), live_dev, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(sentinel_vec, out_spec), out_grp, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(sentinel_vec, out_spec), out_ref, ttnn::QueueId(0));
+
+            ttiom::ops::qsa_index_list(picks_clean, tails_clean, list_dev);
+            ttiom::ops::qsa_attention(q_dev, k_dev, v_dev, list_dev, kScale, out_ref);
+            ttiom::ops::qsa_attention_groups(q_dev, k_dev, v_dev, picks_dev, tails_dev, kScale, out_grp, live_dev);
+            check_live_and_pad(out_grp.to_vector<float>(), out_ref.to_vector<float>(), m_live);
+        }
+
+        // Omitted live_rows_table runs all 32 rows (writing +0 for empty rows).
+        {
+            const auto [p_clean, t_clean] = make_inputs(500, 4U, /*poison_padded=*/false);
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(p_clean, picks_spec), picks_clean, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(t_clean, tails_spec), tails_clean, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(sentinel_vec, out_spec), out_grp, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(sentinel_vec, out_spec), out_ref, ttnn::QueueId(0));
+            ttiom::ops::qsa_index_list(picks_clean, tails_clean, list_dev);
+            ttiom::ops::qsa_attention(q_dev, k_dev, v_dev, list_dev, kScale, out_ref);
+            ttiom::ops::qsa_attention_groups(q_dev, k_dev, v_dev, picks_clean, tails_clean, kScale, out_grp);
+            CHECK(differing_bits(out_grp.to_vector<float>(), out_ref.to_vector<float>()) == 0);
+        }
+
+        // Metal trace replay: update picks, list_tails, and live_rows_table between replays with zero re-capture
+        // and zero dynamic device allocation.
+        auto& cache = device().get_program_cache();
+        const std::size_t entries_before = cache.num_entries();
+        ttnn::MeshDevice* mesh = &device();
+        ttnn::Tensor out_traced = ttnn::Tensor::from_vector(sentinel_vec, out_spec, mesh);
+        const auto trace_id = ttnn::operations::trace::begin_trace_capture(mesh, ttnn::QueueId(0));
+        ttiom::ops::qsa_attention_groups(q_dev, k_dev, v_dev, picks_dev, tails_dev, kScale, out_traced, live_dev);
+        ttnn::operations::trace::end_trace_capture(mesh, trace_id, ttnn::QueueId(0));
+
+        // Replay 1: M_live = 1 with seed 601.
+        std::vector<float> replay1;
+        {
+            const auto [p1, t1] = make_inputs(601, 1U, /*poison_padded=*/true);
+            const auto [p1c, t1c] = make_inputs(601, 1U, /*poison_padded=*/false);
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(p1, picks_spec), picks_dev, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(t1, tails_spec), tails_dev, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(Ids{1U}, live_spec), live_dev, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(sentinel_vec, out_spec), out_traced, ttnn::QueueId(0));
+            ttnn::operations::trace::execute_trace(mesh, trace_id, ttnn::QueueId(0), true);
+            replay1 = out_traced.to_vector<float>();
+
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(p1c, picks_spec), picks_clean, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(t1c, tails_spec), tails_clean, ttnn::QueueId(0));
+            ttiom::ops::qsa_index_list(picks_clean, tails_clean, list_dev);
+            ttiom::ops::qsa_attention(q_dev, k_dev, v_dev, list_dev, kScale, out_ref);
+            check_live_and_pad(replay1, out_ref.to_vector<float>(), 1U);
+        }
+        // Replay 2: M_live = 4 with seed 702 on the SAME trace (no re-capture).
+        {
+            const auto [p2, t2] = make_inputs(702, 4U, /*poison_padded=*/true);
+            const auto [p2c, t2c] = make_inputs(702, 4U, /*poison_padded=*/false);
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(p2, picks_spec), picks_dev, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(t2, tails_spec), tails_dev, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(Ids{4U}, live_spec), live_dev, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(sentinel_vec, out_spec), out_traced, ttnn::QueueId(0));
+            ttnn::operations::trace::execute_trace(mesh, trace_id, ttnn::QueueId(0), true);
+            const std::vector<float> replay2 = out_traced.to_vector<float>();
+
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(p2c, picks_spec), picks_clean, ttnn::QueueId(0));
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(t2c, tails_spec), tails_clean, ttnn::QueueId(0));
+            ttiom::ops::qsa_index_list(picks_clean, tails_clean, list_dev);
+            ttiom::ops::qsa_attention(q_dev, k_dev, v_dev, list_dev, kScale, out_ref);
+            check_live_and_pad(replay2, out_ref.to_vector<float>(), 4U);
+            CHECK(differing_bits(out_row(replay2, 0), out_row(replay1, 0)) != 0);
+        }
+        CHECK(cache.num_entries() == entries_before);
+        ttnn::operations::trace::release_trace(mesh, trace_id);
+
+        // Zero dynamic DRAM/L1 allocation across repeated calls.
+        tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
+        const auto& alloc = device().allocator();
+        const std::size_t dram_before = alloc->get_statistics(tt::tt_metal::BufferType::DRAM).total_allocated_bytes;
+        const std::size_t l1_before = alloc->get_statistics(tt::tt_metal::BufferType::L1).total_allocated_bytes;
+        for (int i = 0; i < 3; ++i) {
+            ttiom::ops::qsa_attention_groups(q_dev, k_dev, v_dev, picks_dev, tails_dev, kScale, out_grp, live_dev);
+        }
+        tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
+        CHECK(alloc->get_statistics(tt::tt_metal::BufferType::DRAM).total_allocated_bytes == dram_before);
+        CHECK(alloc->get_statistics(tt::tt_metal::BufferType::L1).total_allocated_bytes == l1_before);
+    }
+
+    TEST_CASE("qsa_attention_groups: invalid calls throw std::invalid_argument naming the tensor") {
+        using Has = doctest::Contains;
+        const auto bf16 = DataType::BFLOAT16;
+        const auto bfp8 = DataType::BFLOAT8_B;
+        const auto fp32 = DataType::FLOAT32;
+        const auto u32 = DataType::UINT32;
+
+        auto dev_t = [](DataType dt, Layout layout, std::vector<std::uint32_t> shape, bool l1 = false) {
+            return ttnn::create_device_tensor(spec(dt, layout, std::move(shape), l1), &device());
+        };
+        const ttnn::Tensor q = dev_t(fp32, Layout::TILE, {1, 16, 32, 256});
+        const ttnn::Tensor k = dev_t(bfp8, Layout::TILE, {1, 2, 64, 256});
+        const ttnn::Tensor v = dev_t(bfp8, Layout::TILE, {1, 2, 64, 256});
+        const ttnn::Tensor picks = dev_t(u32, Layout::ROW_MAJOR, {1, 1, 32, 8});
+        const ttnn::Tensor tails = dev_t(u32, Layout::ROW_MAJOR, {1, 1, 32, 2});
+        const ttnn::Tensor out = dev_t(fp32, Layout::TILE, {1, 1, 32, 4096});
+        const ttnn::Tensor live = ttnn::Tensor::from_vector(Ids{1U}, spec(u32, Layout::ROW_MAJOR, {1}), &device());
+
+        auto call = [](const ttnn::Tensor& q_,
+                       const ttnn::Tensor& k_,
+                       const ttnn::Tensor& v_,
+                       const ttnn::Tensor& p_,
+                       const ttnn::Tensor& t_,
+                       const ttnn::Tensor& o_,
+                       std::optional<ttnn::Tensor> lr_ = std::nullopt) {
+            ttiom::ops::qsa_attention_groups(q_, k_, v_, p_, t_, kScale, o_, std::move(lr_));
+        };
+
+        // Bad shapes (including R = 64, K = 4,097, S non-multiple-of-32, bad live_rows_table shape).
+        CHECK_THROWS_WITH_AS(
+            call(dev_t(fp32, Layout::TILE, {1, 16, 64, 256}), k, v, picks, tails, out),
+            Has("q [1, 16, 64, 256] is not [1, 16, 32, 256]"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(dev_t(fp32, Layout::TILE, {1, 32, 32, 256}), k, v, picks, tails, out),
+            Has("q [1, 32, 32, 256] is not [1, 16, 32, 256]"),
+            std::invalid_argument);
+        const ttnn::Tensor k48 = dev_t(bfp8, Layout::TILE, {1, 2, 48, 256});
+        CHECK_THROWS_WITH_AS(call(q, k48, k48, picks, tails, out), Has("k [1, 2, 48, 256]"), std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, dev_t(bfp8, Layout::TILE, {1, 2, 128, 256}), picks, tails, out),
+            Has("v [1, 2, 128, 256] is not k's [1, 2, 64, 256]"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(
+                q,
+                k,
+                v,
+                dev_t(u32, Layout::ROW_MAJOR, {1, 1, 32, ttiom::ops::qsa_index_list_max_picks + 1}),
+                tails,
+                out),
+            Has("picks"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, dev_t(u32, Layout::ROW_MAJOR, {1, 1, 64, 8}), tails, out),
+            Has("picks"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, dev_t(u32, Layout::ROW_MAJOR, {1, 1, 32, 4}), out),
+            Has("list_tails"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, dev_t(fp32, Layout::TILE, {1, 1, 64, 4096})),
+            Has("out [1, 1, 64, 4096] is not [1, 1, 32, 4096]"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, out, dev_t(u32, Layout::ROW_MAJOR, {2})),
+            Has("live_rows_table"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, out, dev_t(u32, Layout::ROW_MAJOR, {1, 1, 1, 1})),
+            Has("live_rows_table"),
+            std::invalid_argument);
+
+        // Non-BFLOAT8_B k/v and bad dtypes/layouts/memory configs.
+        CHECK_THROWS_WITH_AS(
+            call(q, dev_t(bf16, Layout::TILE, {1, 2, 64, 256}), v, picks, tails, out),
+            Has("k is not BFLOAT8_B"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, dev_t(bf16, Layout::TILE, {1, 2, 64, 256}), picks, tails, out),
+            Has("v is not BFLOAT8_B"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(dev_t(bfp8, Layout::TILE, {1, 16, 32, 256}), k, v, picks, tails, out),
+            Has("q is not BFLOAT16 or FLOAT32"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, dev_t(fp32, Layout::ROW_MAJOR, {1, 1, 32, 8}), tails, out),
+            Has("picks is not UINT32"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, dev_t(fp32, Layout::ROW_MAJOR, {1, 1, 32, 2}), out),
+            Has("list_tails is not UINT32"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, dev_t(bf16, Layout::TILE, {1, 1, 32, 4096})),
+            Has("out's dtype is not q's"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, out, dev_t(fp32, Layout::ROW_MAJOR, {1})),
+            Has("live_rows_table is not UINT32"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, dev_t(u32, Layout::TILE, {1, 1, 32, 32}), tails, out),
+            Has("picks is not in ROW_MAJOR layout"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, dev_t(u32, Layout::TILE, {1, 1, 32, 32}), out),
+            Has("list_tails is not in ROW_MAJOR layout"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, dev_t(bfp8, Layout::TILE, {1, 2, 64, 256}, /*l1=*/true), v, picks, tails, out),
+            Has("k is not in DRAM"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, dev_t(bfp8, Layout::TILE, {1, 2, 64, 256}, /*l1=*/true), picks, tails, out),
+            Has("v is not in DRAM"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, out, dev_t(u32, Layout::TILE, {32, 32})),
+            Has("live_rows_table is not in ROW_MAJOR layout"),
+            std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, out, dev_t(u32, Layout::ROW_MAJOR, {1}, /*l1=*/true)),
+            Has("live_rows_table is not in DRAM"),
+            std::invalid_argument);
+
+        // Host-storage (non-device) tensor rejection.
+        const ttnn::Tensor host_q = ttnn::Tensor::from_vector(
+            std::vector<float>(std::size_t{16} * 32 * 256, 0.0F), spec(fp32, Layout::TILE, {1, 16, 32, 256}));
+        CHECK_THROWS_WITH_AS(
+            call(host_q, k, v, picks, tails, out), Has("q is not on the device"), std::invalid_argument);
+        const ttnn::Tensor host_live = ttnn::Tensor::from_vector(Ids{1U}, spec(u32, Layout::ROW_MAJOR, {1}));
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, out, host_live),
+            Has("live_rows_table is not on the device"),
+            std::invalid_argument);
+
+        // Buffer aliasing (every input including live_rows_table).
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, q), Has("out and q are the same buffer"), std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, k), Has("out and k are the same buffer"), std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, v), Has("out and v are the same buffer"), std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, picks), Has("out and picks are the same buffer"), std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, tails), Has("out and list_tails are the same buffer"), std::invalid_argument);
+        CHECK_THROWS_WITH_AS(
+            call(q, k, v, picks, tails, live, live),
+            Has("out and live_rows_table are the same buffer"),
+            std::invalid_argument);
+
+        // L1 overflow: CBs must fit below the caller's L1 buffer.
+        {
+            const auto bank = device().allocator()->get_bank_size(tt::tt_metal::BufferType::L1);
+            const ttnn::Tensor held = hold_l1(bank - (16 * 1024));
+            CHECK_THROWS_WITH_AS(
+                call(q, k, v, picks, tails, out, live), Has("below the lowest L1 buffer"), std::invalid_argument);
+        }
+        // Fits again once held L1 buffer is released.
+        const ttnn::Tensor valid_picks =
+            ttnn::Tensor::from_vector(Ids(32 * 8, kSkipRow), spec(u32, Layout::ROW_MAJOR, {1, 1, 32, 8}), &device());
+        const ttnn::Tensor valid_tails =
+            ttnn::Tensor::from_vector(Ids(32 * 2, 0U), spec(u32, Layout::ROW_MAJOR, {1, 1, 32, 2}), &device());
+        CHECK_NOTHROW(call(q, k, v, valid_picks, valid_tails, out, live));
     }
 }
 
@@ -1758,6 +2520,193 @@ TEST_SUITE("long") {
                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kCalls;
             check_out(c, out.to_vector<float>(), 4e-3, true);
             MESSAGE("decode-1, P = ", p, ": ", us, " us per call");
+        }
+    }
+
+    TEST_CASE("qsa_attention_groups: multi-Session N=4 S=131,072, Verify Window, and K=4,096") {
+        constexpr std::uint32_t kRows = 32;
+        constexpr float kSentinel = 7.0F;
+
+        // (a) Multi-Session N = 4, S = 131,072 (524,288 KV rows, 131,072 groups), K = 512.
+        {
+            constexpr std::uint32_t kUnits = 4;
+            constexpr std::uint32_t kSeq = 131072;
+            constexpr std::uint32_t kTop = 512;
+            constexpr std::uint32_t kLen = (4 * kTop) + 4;
+            constexpr std::uint32_t kTotalGroups = (kUnits * kSeq) / 4;  // 131,072
+            constexpr std::uint32_t kSessionGroups = kSeq / 4;           // 32,768
+
+            std::vector<float> kv_host(std::size_t{kUnits} * kKvHeads * kSeq * kHeadDim);
+            const auto kv_spec =
+                spec(DataType::BFLOAT8_B, Layout::TILE, {kUnits, static_cast<std::uint32_t>(kKvHeads), kSeq, kHeadDim});
+            fill(801, kv_host, -1.0F, 1.0F, true);
+            const ttnn::Tensor k_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+            fill(802, kv_host, -1.0F, 1.0F, true);
+            const ttnn::Tensor v_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+
+            // Build 32 rows spanning all 4 Sessions, including last group kTotalGroups - 1 and cross-Session row.
+            Ids picks(std::size_t{kRows} * kTop, kSkipRow);
+            Ids tails(std::size_t{kRows} * 2, 0U);
+            for (std::uint32_t r = 0; r < kRows; ++r) {
+                if (r == 5) {
+                    continue;  // empty row
+                }
+                const std::uint32_t u = r % kUnits;
+                const std::uint32_t n = (r == 31) ? kFullRow : ((r == 12) ? kFullRow : ((r == 6) ? 2U : kFullRow));
+                const RowPicks rp =
+                    (r == 12) ? region_picks(900 + r, 0, kUnits * kSeq, n) : region_picks(900 + r, u * kSeq, kSeq, n);
+                std::copy(
+                    rp.picks.begin(),
+                    rp.picks.end(),
+                    picks.begin() + static_cast<std::ptrdiff_t>(std::size_t{r} * kTop));
+                tails[(2 * r) + 0] = rp.tb;
+                tails[(2 * r) + 1] = rp.tc;
+            }
+            // Guarantee the very last group of Session 3 (group 131,071 -> KV rows 524,284..524,287) is read.
+            picks[std::size_t{31} * kTop] = kTotalGroups - 1;
+
+            const ttnn::Tensor picks_dev = ttnn::Tensor::from_vector(
+                picks, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kTop}), &device());
+            const ttnn::Tensor tails_dev = ttnn::Tensor::from_vector(
+                tails, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, 2}), &device());
+            const ttnn::Tensor list_dev =
+                ttnn::create_device_tensor(spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kLen}), &device());
+            ttiom::ops::qsa_index_list(picks_dev, tails_dev, list_dev);
+
+            // Verify Window (4 active rows of Session u = 2) with live_rows_table = 4.
+            Ids vw_picks(std::size_t{kRows} * kTop, kSkipRow);
+            Ids vw_tails(std::size_t{kRows} * 2, 0U);
+            for (std::uint32_t r = 0; r < 4; ++r) {
+                // Shared Session u = 2 prefix + distinct recent groups and tail phases 0..3.
+                const std::uint32_t base_g = 2U * kSessionGroups;
+                for (std::uint32_t i = 0; i < kTop; ++i) {
+                    vw_picks[(std::size_t{r} * kTop) + i] = base_g + (i * 4U) + r;
+                }
+                vw_tails[(2 * r) + 0] = base_g + kSessionGroups - 1;
+                vw_tails[(2 * r) + 1] = r;  // tc = 0, 1, 2, 3
+            }
+            const ttnn::Tensor vw_picks_dev = ttnn::Tensor::from_vector(
+                vw_picks, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kTop}), &device());
+            const ttnn::Tensor vw_tails_dev = ttnn::Tensor::from_vector(
+                vw_tails, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, 2}), &device());
+            const ttnn::Tensor vw_list_dev =
+                ttnn::create_device_tensor(spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kLen}), &device());
+            ttiom::ops::qsa_index_list(vw_picks_dev, vw_tails_dev, vw_list_dev);
+            const ttnn::Tensor live4 =
+                ttnn::Tensor::from_vector(Ids{4U}, spec(DataType::UINT32, Layout::ROW_MAJOR, {1}), &device());
+
+            for (const DataType qd : {DataType::FLOAT32, DataType::BFLOAT16}) {
+                CAPTURE(qd);
+                std::vector<float> q_host(std::size_t{kQHeads} * kRows * kHeadDim);
+                fill(qd == DataType::FLOAT32 ? 803 : 804, q_host, -1.0F, 1.0F, qd == DataType::BFLOAT16);
+                const ttnn::Tensor q_dev = ttnn::Tensor::from_vector(
+                    q_host,
+                    spec(qd, Layout::TILE, {1, static_cast<std::uint32_t>(kQHeads), kRows, kHeadDim}),
+                    &device());
+                const auto out_spec = spec(qd, Layout::TILE, {1, 1, kRows, static_cast<std::uint32_t>(kOutWidth)});
+                const ttnn::Tensor out_ref = ttnn::Tensor::from_vector(
+                    std::vector<float>(std::size_t{kRows} * kOutWidth, kSentinel), out_spec, &device());
+                const ttnn::Tensor out_grp = ttnn::Tensor::from_vector(
+                    std::vector<float>(std::size_t{kRows} * kOutWidth, kSentinel), out_spec, &device());
+
+                ttiom::ops::qsa_attention(q_dev, k_dev, v_dev, list_dev, kScale, out_ref);
+                ttiom::ops::qsa_attention_groups(q_dev, k_dev, v_dev, picks_dev, tails_dev, kScale, out_grp);
+                CHECK(differing_bits(out_grp.to_vector<float>(), out_ref.to_vector<float>()) == 0);
+
+                // Verify Window with live_rows_table = 4.
+                const ttnn::Tensor vw_ref = ttnn::Tensor::from_vector(
+                    std::vector<float>(std::size_t{kRows} * kOutWidth, kSentinel), out_spec, &device());
+                const ttnn::Tensor vw_grp = ttnn::Tensor::from_vector(
+                    std::vector<float>(std::size_t{kRows} * kOutWidth, kSentinel), out_spec, &device());
+                ttiom::ops::qsa_attention(q_dev, k_dev, v_dev, vw_list_dev, kScale, vw_ref);
+                ttiom::ops::qsa_attention_groups(
+                    q_dev, k_dev, v_dev, vw_picks_dev, vw_tails_dev, kScale, vw_grp, live4);
+                const std::vector<float> ref_v = vw_ref.to_vector<float>();
+                const std::vector<float> grp_v = vw_grp.to_vector<float>();
+                for (std::uint32_t r = 0; r < kRows; ++r) {
+                    if (r < 4) {
+                        CHECK(differing_bits(out_row(grp_v, r), out_row(ref_v, r)) == 0);
+                    } else {
+                        std::size_t touched = 0;
+                        for (const float x : out_row(grp_v, r)) {
+                            touched += static_cast<std::size_t>(bits_of(x) != bits_of(kSentinel));
+                        }
+                        CHECK(touched == 0);
+                    }
+                }
+            }
+        }
+
+        // (b) Max picks width K = 4,096 (L = 16,388, n = 16,387) on S = 32,768.
+        {
+            constexpr std::uint32_t kSeq = 32768;
+            constexpr std::uint32_t kTop = ttiom::ops::qsa_index_list_max_picks;  // 4,096
+            constexpr std::uint32_t kLen = (4 * kTop) + 4;                        // 16,388
+            constexpr std::uint32_t kTotalGroups = kSeq / 4;                      // 8,192
+
+            std::vector<float> kv_host(std::size_t{kKvHeads} * kSeq * kHeadDim);
+            const auto kv_spec =
+                spec(DataType::BFLOAT8_B, Layout::TILE, {1, static_cast<std::uint32_t>(kKvHeads), kSeq, kHeadDim});
+            fill(811, kv_host, -1.0F, 1.0F, true);
+            const ttnn::Tensor k_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+            fill(812, kv_host, -1.0F, 1.0F, true);
+            const ttnn::Tensor v_dev = ttnn::Tensor::from_vector(kv_host, kv_spec, &device());
+
+            Ids picks(std::size_t{kRows} * kTop, kSkipRow);
+            Ids tails(std::size_t{kRows} * 2, 0U);
+            // Row 0: full 4,096 contiguous aligned groups + 3 tail tokens = 16,387 entries.
+            for (std::uint32_t i = 0; i < kTop; ++i) {
+                picks[i] = i;
+            }
+            tails[0] = kTop;
+            tails[1] = 3U;
+            // Row 1: full 4,096 random groups + 2 tail tokens.
+            {
+                const RowPicks rp = region_picks(815, 0, kSeq, (4 * kTop) + 2);
+                std::copy(rp.picks.begin(), rp.picks.end(), picks.begin() + static_cast<std::ptrdiff_t>(kTop));
+                tails[2] = rp.tb;
+                tails[3] = rp.tc;
+            }
+            // Row 2: repeated-tile bursts + 1 tail token.
+            for (std::uint32_t i = 0; i < 2048; ++i) {
+                const std::uint32_t tile = (i / 4) % (kTotalGroups / 8);
+                picks[(std::size_t{2} * kTop) + i] = (tile * 8U) + (i & 3U);
+            }
+            tails[4] = kTotalGroups - 1;
+            tails[5] = 1U;
+            // Row 3: empty (0, 0).
+
+            const ttnn::Tensor picks_dev = ttnn::Tensor::from_vector(
+                picks, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kTop}), &device());
+            const ttnn::Tensor tails_dev = ttnn::Tensor::from_vector(
+                tails, spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, 2}), &device());
+            const ttnn::Tensor list_dev =
+                ttnn::create_device_tensor(spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, kRows, kLen}), &device());
+            ttiom::ops::qsa_index_list(picks_dev, tails_dev, list_dev);
+            const ttnn::Tensor live4 =
+                ttnn::Tensor::from_vector(Ids{4U}, spec(DataType::UINT32, Layout::ROW_MAJOR, {1}), &device());
+
+            for (const DataType qd : {DataType::FLOAT32, DataType::BFLOAT16}) {
+                CAPTURE(qd);
+                std::vector<float> q_host(std::size_t{kQHeads} * kRows * kHeadDim);
+                fill(qd == DataType::FLOAT32 ? 813 : 814, q_host, -1.0F, 1.0F, qd == DataType::BFLOAT16);
+                const ttnn::Tensor q_dev = ttnn::Tensor::from_vector(
+                    q_host,
+                    spec(qd, Layout::TILE, {1, static_cast<std::uint32_t>(kQHeads), kRows, kHeadDim}),
+                    &device());
+                const auto out_spec = spec(qd, Layout::TILE, {1, 1, kRows, static_cast<std::uint32_t>(kOutWidth)});
+                const ttnn::Tensor out_ref = ttnn::Tensor::from_vector(
+                    std::vector<float>(std::size_t{kRows} * kOutWidth, kSentinel), out_spec, &device());
+                const ttnn::Tensor out_grp = ttnn::Tensor::from_vector(
+                    std::vector<float>(std::size_t{kRows} * kOutWidth, kSentinel), out_spec, &device());
+                ttiom::ops::qsa_attention(q_dev, k_dev, v_dev, list_dev, kScale, out_ref);
+                ttiom::ops::qsa_attention_groups(q_dev, k_dev, v_dev, picks_dev, tails_dev, kScale, out_grp, live4);
+                const std::vector<float> ref_v = out_ref.to_vector<float>();
+                const std::vector<float> grp_v = out_grp.to_vector<float>();
+                for (std::uint32_t r = 0; r < 4; ++r) {
+                    CHECK(differing_bits(out_row(grp_v, r), out_row(ref_v, r)) == 0);
+                }
+            }
         }
     }
 }

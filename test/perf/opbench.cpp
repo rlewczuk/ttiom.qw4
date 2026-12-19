@@ -118,6 +118,7 @@
 #include "ttiom/ops/gdn_step.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
+#include "ttiom/ops/qsa_index_list.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 #include "ttiom/ops/untilize_row_scatter.hpp"
@@ -2536,6 +2537,163 @@ void add_qsa_attention(Table& t) {
     }
     for (const std::uint32_t slots : {0U, 1U}) {
         add(std::format("prefill-2048-bfp8-stage{}", slots), kChunk, prefill_entries, prefill, bfp8, bf16, 0, 0, slots);
+    }
+
+    // Group-ID direct BFP8_b gather vs baseline (qsa_index_list + qsa_attention) at 8K and 256K,
+    // M_live in {1, 4}, {contig, rand, rep}, {fp32q, bf16q}.
+    enum class GroupDist : std::uint8_t { Contig, Rand, Rep };
+    const auto make_group_picks = [](std::uint32_t seq, GroupDist dist, std::uint32_t m_live) {
+        constexpr std::uint32_t kTop = 512;
+        const std::uint32_t g_lim = (seq / 4) - 8;
+        const std::uint32_t total_tiles = g_lim / 8;
+        std::vector<std::uint32_t> picks(std::size_t{R} * kTop, qsa::kSkipRow);
+        std::vector<std::uint32_t> tails(std::size_t{R} * 2, 0U);
+        for (std::uint32_t r = 0; r < m_live; ++r) {
+            std::mt19937 rng(100U + (r * 997U));
+            std::vector<std::uint32_t> row;
+            row.reserve(kTop);
+            if (dist == GroupDist::Contig) {
+                const std::uint32_t start = g_lim - kTop;
+                for (std::uint32_t i = 0; i < kTop; ++i) {
+                    row.push_back(start + i);
+                }
+            } else if (dist == GroupDist::Rand) {
+                std::vector<std::uint32_t> pool(g_lim);
+                std::iota(pool.begin(), pool.end(), 0U);
+                for (std::uint32_t i = 0; i < kTop; ++i) {
+                    std::uniform_int_distribution<std::uint32_t> d(i, g_lim - 1);
+                    std::swap(pool[i], pool[d(rng)]);
+                    row.push_back(pool[i]);
+                }
+            } else {
+                std::vector<std::uint32_t> tiles;
+                tiles.reserve(128);
+                for (std::uint32_t ti = 0; ti < 4; ++ti) {
+                    tiles.push_back(ti);
+                }
+                for (std::uint32_t ti = total_tiles - 16; ti < total_tiles; ++ti) {
+                    tiles.push_back(ti);
+                }
+                std::vector<std::uint32_t> mid(total_tiles - 20);
+                std::iota(mid.begin(), mid.end(), 4U);
+                for (std::uint32_t i = 0; i < 108; ++i) {
+                    std::uniform_int_distribution<std::uint32_t> d(i, static_cast<std::uint32_t>(mid.size() - 1));
+                    std::swap(mid[i], mid[d(rng)]);
+                    tiles.push_back(mid[i]);
+                }
+                std::array<std::uint32_t, 8> subs = {0, 1, 2, 3, 4, 5, 6, 7};
+                for (const std::uint32_t ti : tiles) {
+                    std::shuffle(subs.begin(), subs.end(), rng);
+                    for (std::uint32_t k_sub = 0; k_sub < 4; ++k_sub) {
+                        row.push_back((ti * 8U) + subs[k_sub]);
+                    }
+                }
+            }
+            std::copy(row.begin(), row.end(), picks.begin() + static_cast<std::ptrdiff_t>(std::size_t{r} * kTop));
+            tails[(2 * r) + 0] = g_lim;
+            tails[(2 * r) + 1] = 3U;
+        }
+        return std::pair{std::move(picks), std::move(tails)};
+    };
+
+    const auto add_groups = [&](std::uint32_t seq,
+                                const char* seq_tag,
+                                std::uint32_t m_live,
+                                GroupDist dist,
+                                const char* dist_tag,
+                                DataType q_dt,
+                                const char* q_tag,
+                                bool baseline) {
+        const std::string name =
+            std::format("{}-{}-m{}-{}-{}", baseline ? "groups-base" : "groups", seq_tag, m_live, dist_tag, q_tag);
+        const auto make = [=](ttnn::MeshDevice& d) {
+            constexpr std::uint32_t kTop = 512;
+            const auto [picks_h, tails_h] = make_group_picks(seq, dist, m_live);
+            std::vector<float> kv_h(std::size_t{qsa::kKvHeads} * seq * qsa::kHeadDim);
+            const auto kv_spec = mx_spec(bfp8, Layout::TILE, {1, qsa::kKvHeads, seq, qsa::kHeadDim});
+            qsa::fill(61, kv_h, -1.0F, 1.0F, true);
+            const Tensor k = Tensor::from_vector(kv_h, kv_spec, &d);
+            qsa::fill(62, kv_h, -1.0F, 1.0F, true);
+            const Tensor v = Tensor::from_vector(kv_h, kv_spec, &d);
+            std::vector<float> q_h(std::size_t{qsa::kQHeads} * R * qsa::kHeadDim);
+            qsa::fill(63, q_h, -1.0F, 1.0F, q_dt == DataType::BFLOAT16);
+            const Tensor q =
+                Tensor::from_vector(q_h, mx_spec(q_dt, Layout::TILE, {1, qsa::kQHeads, R, qsa::kHeadDim}), &d);
+            const Tensor picks_t =
+                Tensor::from_vector(picks_h, mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, R, kTop}), &d);
+            const Tensor tails_t =
+                Tensor::from_vector(tails_h, mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, R, 2}), &d);
+            const Tensor list_t =
+                ttnn::create_device_tensor(mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 1, R, kQsaListLen}), &d);
+            const Tensor live_t = Tensor::from_vector(
+                std::vector<std::uint32_t>{m_live},
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1U}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                &d);
+            const Tensor out = Tensor::from_vector(
+                std::vector<float>(std::size_t{R} * qsa::kOutWidth, 7.0F),
+                mx_spec(q_dt, Layout::TILE, {1, 1, R, qsa::kOutWidth}),
+                &d);
+            if (baseline) {
+                return Case{
+                    .run =
+                        [=] {
+                            ttiom::ops::qsa_index_list(picks_t, tails_t, list_t);
+                            ttiom::ops::qsa_attention(q, k, v, list_t, kQsaScale, out);
+                        },
+                };
+            }
+            const Tensor ref = Tensor::from_vector(
+                std::vector<float>(std::size_t{R} * qsa::kOutWidth, 7.0F),
+                mx_spec(q_dt, Layout::TILE, {1, 1, R, qsa::kOutWidth}),
+                &d);
+            const auto diff_cache = std::make_shared<std::optional<std::size_t>>();
+            const auto compute_diff = [=]() -> std::size_t {
+                if (diff_cache->has_value()) {
+                    return **diff_cache;
+                }
+                ttiom::ops::qsa_index_list(picks_t, tails_t, list_t);
+                ttiom::ops::qsa_attention(q, k, v, list_t, kQsaScale, ref);
+                const std::vector<float> got_v = out.to_vector<float>();
+                const std::vector<float> ref_v = ref.to_vector<float>();
+                std::size_t diff = 0;
+                for (std::uint32_t r = 0; r < m_live; ++r) {
+                    const std::size_t base = std::size_t{r} * qsa::kOutWidth;
+                    for (std::size_t c = 0; c < qsa::kOutWidth; ++c) {
+                        diff += static_cast<std::size_t>(
+                            std::bit_cast<std::uint32_t>(got_v[base + c]) !=
+                            std::bit_cast<std::uint32_t>(ref_v[base + c]));
+                    }
+                }
+                *diff_cache = diff;
+                return diff;
+            };
+            return Case{
+                .run = [=] { ttiom::ops::qsa_attention_groups(q, k, v, picks_t, tails_t, kQsaScale, out, live_t); },
+                .check = [=] { return compute_diff() == 0 ? 0.0 : INFINITY; },
+                .differing = compute_diff,
+                .against = "list+attn",
+                .bound = 0.0,
+            };
+        };
+        const double bytes = static_cast<double>(m_live) * kQsaFullRow * qsa::kKvHeads * 2 * 272.0;
+        t.push_back({"qsa_attention/" + name, 20, bytes, make, R});
+    };
+
+    for (const auto [seq, seq_tag] : {std::pair{8192U, "8k"}, std::pair{262144U, "256k"}}) {
+        for (const std::uint32_t m_live : {1U, 4U}) {
+            for (const auto [dist, dist_tag] :
+                 {std::pair{GroupDist::Contig, "contig"},
+                  std::pair{GroupDist::Rand, "rand"},
+                  std::pair{GroupDist::Rep, "rep"}}) {
+                for (const auto [q_dt, q_tag] : {std::pair{f32, "fp32q"}, std::pair{bf16, "bf16q"}}) {
+                    add_groups(seq, seq_tag, m_live, dist, dist_tag, q_dt, q_tag, /*baseline=*/false);
+                    add_groups(seq, seq_tag, m_live, dist, dist_tag, q_dt, q_tag, /*baseline=*/true);
+                }
+            }
+        }
     }
 }
 

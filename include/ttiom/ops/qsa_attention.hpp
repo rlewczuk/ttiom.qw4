@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <ttnn/tensor/tensor.hpp>
 
 namespace ttiom::ops {
@@ -50,5 +52,37 @@ void qsa_attention(
     const ttnn::Tensor& list,
     float scale,
     const ttnn::Tensor& out);
+
+// Direct 4-token group-ID BFP8_b sparse GQA attention for decode (R = 32; Change Class: Exact to qsa_index_list +
+// qsa_attention). Consumes ordered group IDs (picks [1, 1, 32, K] UINT32, terminated by skip_row = 0xFFFF'FFFF) and
+// per-row tails (list_tails [1, 1, 32, 2] UINT32: (tb, tc) with tc clamped to <= 3) directly on device, expanding
+// groups in qsa_index_list's exact order across qsa_attention's 128-entry pieces and fan-in-3 combine tree.
+//
+// clang-format off
+// | Tensor          | Shape                                       | Dtype               | Layout    | Memory                  |
+// |-----------------|---------------------------------------------|---------------------|-----------|-------------------------|
+// | q               | [1, 16, 32, 256] (head-major)               | FLOAT32 or BFLOAT16 | TILE      | interleaved, DRAM or L1 |
+// | k, v            | [N, 2, S, 256] (same shape)                 | BFLOAT8_B           | TILE      | interleaved, DRAM       |
+// | picks           | [1, 1, 32, K] (1 <= K <= 4,096)             | UINT32              | ROW_MAJOR | interleaved, DRAM or L1 |
+// | list_tails      | [1, 1, 32, 2]                               | UINT32              | ROW_MAJOR | interleaved, DRAM or L1 |
+// | out             | [1, 1, 32, 4,096]                           | q's dtype           | TILE      | interleaved, DRAM or L1 |
+// | live_rows_table | [1] (optional; Program::tables() live_rows) | UINT32              | ROW_MAJOR | interleaved, DRAM       |
+// clang-format on
+//
+// - N >= 1, S a positive multiple of 32, N · S < 2^32 - 1; all tensors on one device; out aliases no input.
+// - When live_rows_table is provided, active rows r < min(live_rows[0], 32) produce bitwise identical bits to
+//   qsa_index_list + qsa_attention (empty live rows write +0); padded rows r >= min(live_rows[0], 32) skip KV gather
+//   and leave out untouched. When omitted, all 32 rows run.
+// - Enqueued on CQ0; allocates no device memory; trace-safe program cache key. Throws std::invalid_argument naming
+//   the offending tensor before enqueueing on any contract violation or L1 overflow.
+void qsa_attention_groups(
+    const ttnn::Tensor& q,
+    const ttnn::Tensor& k,
+    const ttnn::Tensor& v,
+    const ttnn::Tensor& picks,
+    const ttnn::Tensor& list_tails,
+    float scale,
+    const ttnn::Tensor& out,
+    std::optional<ttnn::Tensor> live_rows_table = std::nullopt);
 
 }  // namespace ttiom::ops

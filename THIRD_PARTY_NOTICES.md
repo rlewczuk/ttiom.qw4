@@ -369,6 +369,15 @@ Adapted from `src.ref/tenstorrent/qwen4-35b-p150x1-4` (Apache License 2.0):
   and `Direct16c` placement from `src/ops/dense_stream/kernels/nmajor_*.cpp` and
   `src/ops/gdn_proj/kernels/stream_*.cpp` for multi-chunk fused LM head and
   top-k reduction.
+- `src/ops/qsa_attention/kernels/dataflow_groups.cpp` adapts the dual-DM 4-token
+  BFP8_b sub-block offset layout and group-gather structure from
+  `port/kernels/longkv/qsa_sparse_gather_bf8_dm.cpp` at commit
+  `cf231d1652151cb8c67df40687ffa24e0b219320`.
+  Changes: integrated into ttiom's 128-entry piece and fan-in-3 combine tree
+  paired with `src/ops/qsa_attention/kernels/compute.cpp`, with zero-copy
+  aligned-tile reads, within-chunk source-tile deduplication (`576 B` /
+  `1,088 B` slices), direct 64-B FP32 Q reads, and `live_rows_table` active-row
+  gating.
 
 Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
 applicable Apache 2.0 text.
@@ -383,6 +392,13 @@ Adapted from `src.ref/Qwen4-35B-A3B-TT-Mixed-BFP4-BFP8-P150-tt-model` (Apache Li
   `code/models/demos/blackhole/qwen36/tt/packed_matmul.py`.
   Changes: implemented as an in-place cycle-following host tile permutation and
   a standalone C++ TTNN device op kernel with FP32 partial accumulation.
+- `src/ops/qsa_attention/kernels/dataflow_groups.cpp` adapts the pipelined,
+  deduplicated 4-token BFP8_b source-tile gather pattern from
+  `code/models/demos/blackhole/qwen4/qsa_bfp8_gather_kernel.cpp` at commit
+  `c493aefb6a9ebdacf03690d87be5b30199663787`.
+  Changes: combined with dual-DM K/V streaming (`NOC_0` / `NOC_1`), interleaved
+  local NoC DMA + RV32 exponent scatter, and `qsa_attention`'s exact combine
+  tree for bitwise parity with `qsa_index_list` + `qsa_attention`.
 
 Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
 applicable Apache 2.0 text.
