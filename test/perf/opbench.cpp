@@ -123,6 +123,7 @@
 #include "ttiom/ops/qsa_out_gate.hpp"
 #include "ttiom/ops/qsa_prep.hpp"
 #include "ttiom/ops/qsa_proj.hpp"
+#include "ttiom/ops/qsa_scan.hpp"
 #include "ttiom/ops/qsa_topk.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
@@ -5234,6 +5235,139 @@ void add_qsa_topk(Table& t) {
     });
 }
 
+void add_qsa_scan(Table& t) {
+    using ttiom::ops::qsa_scan;
+    using ttiom::ops::QsaScanConfig;
+
+    constexpr std::uint32_t kDim = 128U;
+    constexpr std::uint32_t kHeads = 4U;
+    constexpr std::uint32_t kAlloc16K = 4096U;     // 16K tokens / 4 pooled keys
+    constexpr std::uint32_t kAlloc512K = 131104U;  // 512K tokens / 4 + 32 pad
+
+    auto u32_tensor = [](ttnn::MeshDevice& dev, const std::vector<std::uint32_t>& vals, const ttnn::Shape& sh) {
+        const tt::tt_metal::TensorSpec sp(
+            sh,
+            tt::tt_metal::TensorLayout(DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        return Tensor::from_vector(vals, sp, &dev);
+    };
+
+    struct ScanSpec {
+        std::string name;
+        std::uint32_t alloc_t;
+        std::uint32_t filled_keys;
+        std::uint32_t m_live;
+        bool fp32_scores;
+        int reps;
+    };
+
+    const std::vector<ScanSpec> specs = {
+        {"qsa_scan/8k-t16k-bf16-m1", kAlloc16K, 2048U, 1U, false, 50},
+        {"qsa_scan/8k-t512k-bf16-m1", kAlloc512K, 2048U, 1U, false, 50},
+        {"qsa_scan/8k-bf16-m4", kAlloc512K, 2048U, 4U, false, 50},
+        {"qsa_scan/8k-fp32-m1", kAlloc512K, 2048U, 1U, true, 50},
+        {"qsa_scan/8k-fp32-m4", kAlloc512K, 2048U, 4U, true, 50},
+        {"qsa_scan/256k-bf16-m1", kAlloc512K, 65536U, 1U, false, 20},
+        {"qsa_scan/256k-bf16-m4", kAlloc512K, 65536U, 4U, false, 20},
+        {"qsa_scan/256k-fp32-m1", kAlloc512K, 65536U, 1U, true, 20},
+        {"qsa_scan/256k-fp32-m4", kAlloc512K, 65536U, 4U, true, 20},
+        {"qsa_scan/500k-bf16-m1", kAlloc512K, 130048U, 1U, false, 20},
+        {"qsa_scan/500k-bf16-m4", kAlloc512K, 130048U, 4U, false, 20},
+        {"qsa_scan/500k-fp32-m1", kAlloc512K, 130048U, 1U, true, 20},
+        {"qsa_scan/500k-fp32-m4", kAlloc512K, 130048U, 4U, true, 20},
+    };
+
+    for (const auto& s : specs) {
+        const double k_bytes = static_cast<double>(s.filled_keys / 32U) * 4.0 * 1088.0;
+        const double out_bytes =
+            static_cast<double>(s.m_live) * static_cast<double>(s.filled_keys) * (s.fp32_scores ? 4.0 : 2.0);
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = s.reps,
+            .bytes = k_bytes + out_bytes,
+            .make = [s, u32_tensor](ttnn::MeshDevice& dev) -> Case {
+                const Tensor ix_q = rnd(dev, {1, kHeads, R, kDim}, DataType::BFLOAT16);
+                const Tensor keys =
+                    ttnn::zeros(ttnn::Shape({1, 1, s.alloc_t, kDim}), DataType::BFLOAT8_B, Layout::TILE, std::ref(dev));
+                const Tensor kv_start = u32_tensor(dev, {0U}, ttnn::Shape({1, 1}));
+                const Tensor kv_len = u32_tensor(dev, {s.filled_keys}, ttnn::Shape({1, 1}));
+                std::vector<std::uint32_t> rlen(R, 0U);
+                for (std::uint32_t r = 0; r < s.m_live; ++r) {
+                    rlen[r] = s.filled_keys;
+                }
+                const Tensor row_len = u32_tensor(dev, rlen, ttnn::Shape({R}));
+                const Tensor live_tbl = u32_tensor(dev, {s.m_live}, ttnn::Shape({1}));
+                const DataType out_dt = s.fp32_scores ? DataType::FLOAT32 : DataType::BFLOAT16;
+                const Tensor scores =
+                    ttnn::zeros(ttnn::Shape({1, 1, R, s.alloc_t}), out_dt, Layout::ROW_MAJOR, std::ref(dev));
+                const QsaScanConfig cfg{.fp32_scores = s.fp32_scores};
+                return Case{.run = [=] { qsa_scan(ix_q, keys, kv_start, kv_len, row_len, scores, cfg, live_tbl); }};
+            },
+        });
+    }
+
+    struct BaselineSpec {
+        std::string name;
+        std::uint32_t filled_keys;
+        int reps;
+    };
+    const std::vector<BaselineSpec> baselines = {
+        {"qsa_scan/baseline-dsa-8k", 2048U, 50},
+        {"qsa_scan/baseline-dsa-256k", 65536U, 20},
+        {"qsa_scan/baseline-dsa-500k", 130048U, 20},
+    };
+    for (const auto& b : baselines) {
+        const double k_bytes = static_cast<double>(b.filled_keys / 32U) * 4.0 * 1088.0;
+        const double out_bytes = static_cast<double>(R) * static_cast<double>(b.filled_keys) * 2.0;
+        t.push_back(Bench{
+            .name = b.name,
+            .reps = b.reps,
+            .bytes = k_bytes + out_bytes,
+            .make = [b, u32_tensor](ttnn::MeshDevice& dev) -> Case {
+                const Tensor ix_q = rnd(dev, {1, kHeads, R, kDim}, DataType::BFLOAT16);
+                const Tensor keys = ttnn::zeros(
+                    ttnn::Shape({1, 1, kAlloc512K, kDim}), DataType::BFLOAT8_B, Layout::TILE, std::ref(dev));
+                const tt::tt_metal::TensorSpec w_sp(
+                    ttnn::Shape({1, 1, R, kHeads}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
+                const Tensor weights = Tensor::from_vector(
+                    std::vector<bfloat16>(std::size_t{R} * kHeads, bfloat16(QsaScanConfig{}.head_weight)), w_sp, &dev);
+                const Tensor kv_start = u32_tensor(dev, {0U}, ttnn::Shape({1, 1}));
+                const Tensor kv_len = u32_tensor(dev, {b.filled_keys}, ttnn::Shape({1, 1}));
+                std::vector<std::uint32_t> rlen(R, 0U);
+                rlen[0] = b.filled_keys;
+                const Tensor row_len = u32_tensor(dev, rlen, ttnn::Shape({R}));
+                const ttnn::WormholeComputeKernelConfig score_cfg{
+                    .math_fidelity = MathFidelity::HiFi2,
+                    .math_approx_mode = false,
+                    .fp32_dest_acc_en = false,
+                    .packer_l1_acc = false,
+                    .dst_full_sync_en = false};
+                return Case{.run = [=] {
+                    Tensor s = ttnn::experimental::indexer_score_dsa(
+                        ix_q,
+                        keys,
+                        weights,
+                        kAlloc512K - 32U,
+                        1U,
+                        {},
+                        score_cfg,
+                        std::nullopt,
+                        std::nullopt,
+                        std::nullopt,
+                        std::nullopt,
+                        std::nullopt,
+                        false,
+                        kv_len,
+                        row_len,
+                        kv_start);
+                    s.deallocate();
+                }};
+            },
+        });
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -5245,6 +5379,7 @@ Table benches() {
     add_qsa_out_gate(t);
     add_qsa_prep(t);
     add_qsa_proj(t);
+    add_qsa_scan(t);
     add_qsa_topk(t);
     add_gr_down(t);
     add_gr_site_deferred(t);

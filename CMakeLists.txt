@@ -153,6 +153,7 @@ add_subdirectory(src/ops/qsa_index_prep)
 add_subdirectory(src/ops/qsa_out_gate)
 add_subdirectory(src/ops/qsa_prep)
 add_subdirectory(src/ops/qsa_proj)
+add_subdirectory(src/ops/qsa_scan)
 add_subdirectory(src/ops/qsa_topk)
 
 add_executable(ttiom
