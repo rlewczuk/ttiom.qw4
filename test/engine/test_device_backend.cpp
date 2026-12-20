@@ -854,6 +854,82 @@ TEST_SUITE("device") {
             ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
     }
 
+    TEST_CASE("kv_identity: gdn_fuse adds non-Exact parts only; Exact-only differences keep the same namespace") {
+        namespace pc = ttiom::prompt_cache;
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const std::string id_none =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "");
+        const std::string id_gates =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "gates");
+        const std::string id_proj =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "proj");
+        const std::string id_proj_gates = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "proj,gates");
+        const std::string id_norm =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "norm");
+        const std::string id_gates_norm = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "gates,norm");
+        const std::string id_all = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "proj,gates,norm");
+        const std::string id_proj_norm = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "proj,norm");
+
+        CHECK(id_none.find("gdn_fuse=") == std::string::npos);
+        CHECK(id_gates == id_none);
+        CHECK(id_proj.ends_with("\ngdn_fuse=proj"));
+        CHECK(id_proj_gates == id_proj);
+        CHECK(id_norm.ends_with("\ngdn_fuse=norm"));
+        CHECK(id_gates_norm == id_norm);
+        CHECK(id_all.ends_with("\ngdn_fuse=proj,norm"));
+        CHECK(id_proj_norm == id_all);
+
+        const pc::Key ns_none = ttiom::engine::detail::prompt_cache_ns(id_none, "", 2);
+        const pc::Key ns_gates = ttiom::engine::detail::prompt_cache_ns(id_gates, "", 2);
+        const pc::Key ns_proj = ttiom::engine::detail::prompt_cache_ns(id_proj, "", 2);
+        const pc::Key ns_norm = ttiom::engine::detail::prompt_cache_ns(id_norm, "", 2);
+        const pc::Key ns_gates_norm = ttiom::engine::detail::prompt_cache_ns(id_gates_norm, "", 2);
+        const pc::Key ns_all = ttiom::engine::detail::prompt_cache_ns(id_all, "", 2);
+        const pc::Key ns_proj_norm = ttiom::engine::detail::prompt_cache_ns(id_proj_norm, "", 2);
+
+        CHECK(ns_gates == ns_none);
+        CHECK(ns_proj != ns_none);
+        CHECK(ns_norm != ns_none);
+        CHECK(ns_norm != ns_proj);
+        CHECK(ns_gates_norm == ns_norm);
+        CHECK(ns_all != ns_none);
+        CHECK(ns_all != ns_proj);
+        CHECK(ns_all != ns_norm);
+        CHECK(ns_proj_norm == ns_all);
+
+        std::vector<std::int32_t> tokens(512);
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            tokens[i] = static_cast<std::int32_t>(200 + i);
+        }
+        const pc::Chain chain_none(ns_none, tokens);
+        const pc::Chain chain_gates(ns_gates, tokens);
+        const pc::Chain chain_norm(ns_norm, tokens);
+
+        pc::Store store(ns_none, pc::Config{.host_bytes = 16ull << 20, .block_tokens = 512, .sweeper = false});
+        auto blk = store.allocate(16);
+        auto pt = store.allocate(16);
+        REQUIRE(blk);
+        REQUIRE(pt);
+        pc::Turn turn{
+            .id = "entry-gdn", .chain = &chain_none, .history_end = 512, .prompt_tokens = 512, .kv_tokens = 512};
+        turn.objects.push_back({.kind = pc::ObjectKind::block, .position = 512, .payload = std::move(*blk)});
+        turn.points.push_back({.position = 512, .kind = pc::PointKind::prompt_end});
+        turn.objects.push_back({.kind = pc::ObjectKind::point, .position = 512, .payload = std::move(*pt)});
+        REQUIRE(store.commit(std::move(turn)).id == "entry-gdn");
+
+        // Exact-only difference hits; non-Exact difference misses.
+        CHECK(store.lookup(chain_gates).matched_tokens == 512);
+        const pc::Match cross = store.lookup(chain_norm);
+        CHECK(cross.matched_tokens == 0);
+        CHECK(cross.hold.empty());
+    }
+
     TEST_CASE(
         "open_host_form & make_device_form: auto-dispatch MXFP4 vs non-MXFP4/mixed; fail fast on unregistered quant") {
         const ttiom::test::TempDir tmp;

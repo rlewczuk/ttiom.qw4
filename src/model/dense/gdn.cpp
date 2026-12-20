@@ -36,6 +36,7 @@
 #include "dense/tensor_helpers.hpp"
 #include "model/dense/gdn_state.hpp"
 #include "model/dense/gdn_tables.hpp"
+#include "ttiom/ops/gdn_proj.hpp"
 #include "ttiom/ops/gdn_step.hpp"
 #include "ttiom/ops/row_write.hpp"
 
@@ -98,6 +99,7 @@ public:
     GdnCommon(StageEnv& env, GdnVariant variant) :
         env_(env),
         variant_(variant),
+        fuse_(env.R == static_cast<int>(ops::kGdnRows) ? env.gdn_fuse : GdnFuse{}),
         qkv_dtype_(variant == GdnVariant::A ? ttnn::DataType::BFLOAT16 : ttnn::DataType::FLOAT32),
         eps_(static_cast<float>(env.args.rms_norm_eps)),
         // One fidelity for either Pack dtype of in_proj_z/a/b (bfp8_b, or bf16 under --dense-bf16): the stage names
@@ -115,9 +117,11 @@ public:
                         : ttnn::Tensor()),
         a_(banks_ != 0 ? head_view(0) : scratch(env, kHeads, ttnn::DataType::FLOAT32)),
         b_(banks_ != 0 ? head_view(banks_) : scratch(env, kHeads, ttnn::DataType::FLOAT32)),
-        g_(scratch(env, kHeads, ttnn::DataType::FLOAT32)),
-        beta_(scratch(env, kHeads, ttnn::DataType::FLOAT32)),
-        z3_(ttnn::experimental::view(z_, ttnn::Shape({1, static_cast<std::uint32_t>(env.R), kValue}))),
+        g_(fuse_.gates ? ttnn::Tensor() : scratch(env, kHeads, ttnn::DataType::FLOAT32)),
+        beta_(fuse_.gates ? ttnn::Tensor() : scratch(env, kHeads, ttnn::DataType::FLOAT32)),
+        z3_(fuse_.norm ? ttnn::Tensor()
+                       : ttnn::experimental::view(z_, ttnn::Shape({1, static_cast<std::uint32_t>(env.R), kValue}))),
+        qkv_mm_(weight_matmul(env, "linear_attn.in_proj_qkv.weight", qkv_dtype_, qkv_dtype_)),
         z_mm_(weight_matmul(env, "linear_attn.in_proj_z.weight", ttnn::DataType::BFLOAT16)),
         out_mm_(weight_matmul(env, "linear_attn.out_proj.weight", ttnn::DataType::FLOAT32)) {
         const Qwen4Args& a = env.args;
@@ -145,10 +149,16 @@ public:
     }
 
     StageEnv& env() { return env_; }
+    const GdnFuse& fuse() const { return fuse_; }
+    float eps() const { return eps_; }
     const ttnn::ComputeKernelConfig& norm_config() const { return norm_; }
     ttnn::Tensor& qkv() { return qkv_; }
+    ttnn::Tensor& z() { return z_; }
+    ttnn::Tensor& a() { return a_; }
+    ttnn::Tensor& b() { return b_; }
     ttnn::Tensor& g() { return g_; }
     ttnn::Tensor& beta() { return beta_; }
+    const WeightMatmul& out_mm() const { return out_mm_; }
 
     std::vector<int> layers() const {
         std::vector<int> out;
@@ -168,34 +178,64 @@ public:
         return it->second;
     }
 
-    // In-projections and gates: qkv, z, a, b, then g = −exp(A_log) · softplus(a + dt_bias), β = sigmoid(b).
+    // In-projections and (when !fuse_.gates) gates: qkv, z, a, b, then g = −exp(A_log) · softplus(a + dt_bias),
+    // β = sigmoid(b).
     void project(int layer, const LayerConsts& k) {
         const std::string w = "linear_attn.";
         ttnn::Tensor& x = env_.buffers.attn_x;
-        matmul(
-            variant_ == GdnVariant::A ? x : env_.buffers.attn_x32, env_.weight(layer, w + "in_proj_qkv.weight"), qkv_);
-        env_.point("gdn.qkv", layer, qkv_);
-        z_mm_.run(x, env_.weight(layer, w + "in_proj_z.weight"), z_);
-        env_.point("gdn.z", layer, z_);
-        if (banks_ != 0) {
-            matmul(x, k.ab_w, ab_);
+        if (fuse_.proj) {
+            // All 4 blocks use in0_block_w = 0 (OP-GDN-PROJ Exact vs ds::Linear for qkv/z and vs ttnn::matmul for a/b;
+            // qkv is Reordered vs ""'s interleaved ttnn::matmul because ttnn::matmul's packer_l1_acc K-chunking differs
+            // at 1-ULP in bf16 even at natural k_start = 0).
+            const std::array<ops::GdnProjBlock, 4> blocks{{
+                {.weight = env_.weight(layer, w + "in_proj_qkv.weight"),
+                 .first_col = 0,
+                 .cols = kChannels / 32,
+                 .out = qkv_,
+                 .in0_block_w = 0},
+                {.weight = env_.weight(layer, w + "in_proj_z.weight"),
+                 .first_col = 0,
+                 .cols = kValue / 32,
+                 .out = z_,
+                 .in0_block_w = 0},
+                {.weight = k.ab_w, .first_col = 0, .cols = 1, .out = a_, .in0_block_w = 0},
+                {.weight = k.ab_w, .first_col = banks_, .cols = 1, .out = b_, .in0_block_w = 0},
+            }};
+            ops::gdn_proj(x, blocks, tt::tt_metal::MathFidelity::HiFi4);
+            env_.point("gdn.qkv", layer, qkv_);
+            env_.point("gdn.z", layer, z_);
+            env_.point("gdn.a", layer, a_);
+            env_.point("gdn.b", layer, b_);
         } else {
-            matmul(x, env_.weight(layer, w + "in_proj_a.weight"), a_);
-            matmul(x, env_.weight(layer, w + "in_proj_b.weight"), b_);
+            qkv_mm_.run(
+                variant_ == GdnVariant::A ? x : env_.buffers.attn_x32,
+                env_.weight(layer, w + "in_proj_qkv.weight"),
+                qkv_);
+            env_.point("gdn.qkv", layer, qkv_);
+            z_mm_.run(x, env_.weight(layer, w + "in_proj_z.weight"), z_);
+            env_.point("gdn.z", layer, z_);
+            if (banks_ != 0) {
+                matmul(x, k.ab_w, ab_);
+            } else {
+                matmul(x, env_.weight(layer, w + "in_proj_a.weight"), a_);
+                matmul(x, env_.weight(layer, w + "in_proj_b.weight"), b_);
+            }
+            env_.point("gdn.a", layer, a_);
+            env_.point("gdn.b", layer, b_);
         }
-        env_.point("gdn.a", layer, a_);
-        env_.point("gdn.b", layer, b_);
-        ttnn::add(a_, k.dt_bias, std::nullopt, std::nullopt, g_);
-        ttnn::softplus(g_, kSoftplusBeta, kSoftplusThreshold, std::nullopt, g_);
-        mul(g_, k.neg_a, g_);
-        env_.point("gdn.g", layer, g_);
-        ttnn::sigmoid(
-            b_,
-            static_cast<int>(ttnn::operations::unary::VecMode::RC),
-            ttnn::operations::unary::SigmoidMode::ACCURATE,
-            std::nullopt,
-            beta_);
-        env_.point("gdn.beta", layer, beta_);
+        if (!fuse_.gates) {
+            ttnn::add(a_, k.dt_bias, std::nullopt, std::nullopt, g_);
+            ttnn::softplus(g_, kSoftplusBeta, kSoftplusThreshold, std::nullopt, g_);
+            mul(g_, k.neg_a, g_);
+            env_.point("gdn.g", layer, g_);
+            ttnn::sigmoid(
+                b_,
+                static_cast<int>(ttnn::operations::unary::VecMode::RC),
+                ttnn::operations::unary::SigmoidMode::ACCURATE,
+                std::nullopt,
+                beta_);
+            env_.point("gdn.beta", layer, beta_);
+        }
     }
 
     // o ([32, R, 128] head-major, fp32) → the gated norm (bf16; the 32-row shape's one transient, one of the chunk
@@ -210,15 +250,10 @@ public:
     }
 
 private:
-    // A bf16-x HiFi4 weight matmul (z, out_proj) planned on the first loaded GDN layer's weight.
-    static WeightMatmul weight_matmul(StageEnv& env, std::string_view name, ttnn::DataType out) {
-        return {
-            env,
-            name,
-            env.first_loaded(name, gdn_layers(env.args)),
-            tt::tt_metal::MathFidelity::HiFi4,
-            out,
-            ttnn::DataType::BFLOAT16};
+    // A HiFi4 weight matmul (qkv, z, out_proj) planned on the first loaded GDN layer's weight.
+    static WeightMatmul weight_matmul(
+        StageEnv& env, std::string_view name, ttnn::DataType out, ttnn::DataType in0 = ttnn::DataType::BFLOAT16) {
+        return {env, name, env.first_loaded(name, gdn_layers(env.args)), tt::tt_metal::MathFidelity::HiFi4, out, in0};
     }
 
     LayerConsts load(int layer) {
@@ -288,16 +323,17 @@ private:
 
     StageEnv& env_;
     GdnVariant variant_;
+    GdnFuse fuse_;
     ttnn::DataType qkv_dtype_;
     float eps_;
     ttnn::ComputeKernelConfig matmul_, norm_;
     std::uint32_t banks_;  // R 32: the DRAM banks (a ‖ b merged); 0 at the chunk shape
     // [1,1,R,·] TILE: qkv [R, 8192] in qkv's dtype; z [R, 4096] bf16; ab [32, merged_ab_columns] fp32 at R 32, a and b
-    // its page views there; a, b, g, beta [R, 32] fp32.
+    // its page views there; a, b, g, beta [R, 32] fp32 (g and beta absent at R 32 with fuse_.gates).
     ttnn::Tensor qkv_, z_, ab_, a_, b_, g_, beta_;
-    ttnn::Tensor z3_;                    // z_ as [1, R, 4096], the gated norm's gate
-    WeightMatmul z_mm_, out_mm_;         // in_proj_z, out_proj
-    std::map<int, LayerConsts> consts_;  // by loaded GDN layer
+    ttnn::Tensor z3_;                      // z_ as [1, R, 4096], the gated norm's gate (absent at R 32 with fuse_.norm)
+    WeightMatmul qkv_mm_, z_mm_, out_mm_;  // in_proj_qkv, in_proj_z, out_proj
+    std::map<int, LayerConsts> consts_;    // by loaded GDN layer
 };
 
 class UnloadedGdn final : public Stage {
@@ -314,11 +350,24 @@ public:
     GdnRows32(StageEnv& env, GdnState& state, GdnVariant variant) :
         common_(env, variant),
         state_(state),
-        core_(scratch(env, kValue, ttnn::DataType::FLOAT32)),
+        core_(common_.fuse().norm ? ttnn::Tensor() : scratch(env, kValue, ttnn::DataType::FLOAT32)),
         // At R 32 the TILE [1,1,32,4096] has the pages of the head-major [32, 32, 128] in order (one tile row: tile j
         // is head j / 4's tile column j % 4 in both), so the gated norm reads gdn_step's out as it lies.
-        heads_(ttnn::experimental::view(
-            dense::page_view(core_, ttnn::Shape({1, kHeads, 32, kDim})), ttnn::Shape({kHeads, 32, kDim}))) {
+        heads_(
+            common_.fuse().norm
+                ? ttnn::Tensor()
+                : ttnn::experimental::view(
+                      dense::page_view(core_, ttnn::Shape({1, kHeads, 32, kDim})), ttnn::Shape({kHeads, 32, kDim}))),
+        normed_sharded_(common_.fuse().norm && common_.out_mm().is_sharded()),
+        normed_(
+            common_.fuse().norm ? (normed_sharded_ ? ttnn::zeros(
+                                                         ttnn::Shape({1, 1, ops::kGdnRows, kValue}),
+                                                         ttnn::DataType::BFLOAT16,
+                                                         ttnn::Layout::TILE,
+                                                         std::ref(env.device),
+                                                         common_.out_mm().x_memory_config())
+                                                   : scratch(env, kValue, ttnn::DataType::BFLOAT16))
+                                : ttnn::Tensor()) {
         if (!env.tables.contains(kParts)) {
             env.tables.add(kParts, {1, 1, 1, ops::kGdnTableWords});
         }
@@ -327,19 +376,48 @@ public:
     void run(int layer) override {
         const LayerConsts& k = common_.consts(layer);
         StageEnv& env = common_.env();
+        const GdnFuse& fuse = common_.fuse();
         common_.project(layer, k);
-        ops::gdn_step(
-            common_.qkv(),
-            common_.g(),
-            common_.beta(),
-            k.conv_w,
-            env.tables.tensor(kParts),
-            state_.recurrent(layer),
-            state_.conv(layer),
-            core_,
-            static_cast<int>(kKeyHeads));
-        env.point("gdn.core", layer, core_);
-        common_.output(layer, k, heads_);
+        const std::variant<ops::GdnDecay, ops::GdnGates> gates =
+            fuse.gates ? std::variant<ops::GdnDecay, ops::GdnGates>(
+                             ops::GdnGates{common_.a(), common_.b(), k.neg_a, k.dt_bias})
+                       : std::variant<ops::GdnDecay, ops::GdnGates>(ops::GdnDecay{common_.g(), common_.beta()});
+        if (fuse.norm) {
+            const ops::GdnNorm norm{common_.z(), k.norm_w, common_.eps()};
+            ops::gdn_step(
+                common_.qkv(),
+                gates,
+                k.conv_w,
+                env.tables.tensor(kParts),
+                state_.recurrent(layer),
+                state_.conv(layer),
+                normed_,
+                static_cast<int>(kKeyHeads),
+                norm);
+            if (env.shape.points != nullptr) {
+                ttnn::Tensor flat =
+                    normed_sharded_ ? ttnn::to_memory_config(normed_, tt::tt_metal::MemoryConfig{}) : normed_;
+                env.point("gdn.normed", layer, flat);
+            }
+            if (normed_sharded_) {
+                common_.out_mm().run_sharded(
+                    normed_, env.weight(layer, "linear_attn.out_proj.weight"), env.buffers.attn_y);
+            } else {
+                common_.out_mm().run(normed_, env.weight(layer, "linear_attn.out_proj.weight"), env.buffers.attn_y);
+            }
+        } else {
+            ops::gdn_step(
+                common_.qkv(),
+                gates,
+                k.conv_w,
+                env.tables.tensor(kParts),
+                state_.recurrent(layer),
+                state_.conv(layer),
+                core_,
+                static_cast<int>(kKeyHeads));
+            env.point("gdn.core", layer, core_);
+            common_.output(layer, k, heads_);
+        }
     }
 
     void tables(const dense::Step& step, int chunk, StepTables& t) override {
@@ -352,8 +430,10 @@ public:
 private:
     GdnCommon common_;
     GdnState& state_;
-    ttnn::Tensor core_;   // gdn_step's out: [1,1,32,4096] fp32 TILE
-    ttnn::Tensor heads_;  // core_ as [32, 32, 128]
+    ttnn::Tensor core_;    // !fuse.norm: gdn_step's out [1,1,32,4096] fp32 TILE
+    ttnn::Tensor heads_;   // !fuse.norm: core_ as [32, 32, 128]
+    bool normed_sharded_;  // fuse.norm: persistent L1 WIDTH_SHARDED handoff into out_mm_.run_sharded
+    ttnn::Tensor normed_;  // fuse.norm: gdn_step's bf16 [1,1,32,4096] output (L1 WIDTH_SHARDED or DRAM interleaved)
 };
 
 // One tile of an fp32 TILE [1, 1, rows, cols] from row-major values.
@@ -623,6 +703,9 @@ std::unique_ptr<Stage> make_gdn(StageEnv& env, GdnVariant variant, GdnChunkOptio
     if (options.wy_inverse == ttnn::transformer::ChunkGdnWyInverse::AUTO ||
         std::holds_alternative<ttnn::transformer::ChunkGdnMonoProgramConfig>(options.config)) {
         throw std::invalid_argument("qwen4 gdn: wy_inverse AUTO or the mono program config (arch § 11.4)");
+    }
+    if (variant == GdnVariant::B && env.gdn_fuse.proj) {
+        throw std::invalid_argument("qwen4 gdn: GdnVariant::B is not supported with qwen4.gdn_fuse proj");
     }
     auto* state = dynamic_cast<GdnState*>(env.state.gdn.get());
     if (state == nullptr) {

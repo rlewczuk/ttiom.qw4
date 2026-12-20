@@ -45,13 +45,15 @@ struct Config {
     // (docs/architecture.md § 3.2): a multiple of chunk_tokens, at least chunk_tokens. 0 or chunk_tokens: no sweep.
     int sweep_tokens = 0;
     // Qwen4 stage precision (qwen4.fp32), QSA KV format (qwen4.kv_format), fused GR toggle (qwen4.gr.fused),
-    // deferred-norm GR toggle (qwen4.gr.deferred_norm), fused QSA toggle (qwen4.qsa.fused), and Drafter head
+    // deferred-norm GR toggle (qwen4.gr.deferred_norm), fused QSA toggle (qwen4.qsa.fused), fused GDN 32-row parts
+    // (qwen4.gdn_fuse), and Drafter head
     // vocabulary prefix (qwen4.drafter.head_vocab; 0: full vocabulary), populated from engine::Config.
     std::string fp32 = "hc,qsa,indexer,router";
     std::string kv_format = "bfp8_b";
     bool gr_fused = true;
     bool gr_deferred_norm = false;
     bool qsa_fused = false;
+    std::string gdn_fuse = "proj,gates,norm";
     int drafter_head_vocab = 0;
     std::string head_shortlist_rescore = "off";  // qwen4.head.shortlist_rescore: "off", "bfp8", or "bfp4"
     // Optional worker pool for host routing on chunk shapes (>= 128 rows); must outlive the stack and be idle during

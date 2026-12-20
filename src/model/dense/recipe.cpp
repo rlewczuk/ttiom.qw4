@@ -19,6 +19,7 @@
 #include "model/dense/program.hpp"
 #include "model/dense/qsa_state.hpp"
 #include "model/dense/qsa_tables.hpp"
+#include "model/gdn_fuse.hpp"
 #include "model/model.hpp"
 
 namespace ttiom::models::qwen4 {
@@ -29,6 +30,7 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     verify_rows_(config.verify_rows),
     qsa_{config.context_length, kv_format(config), qsa_tail_slots(config.verify_rows), options.drafter != nullptr},
     precision_(precision),
+    gdn_fuse_(qwen4::gdn_fuse(config)),
     gr_fused_(config.gr_fused && precision.hc),
     gr_deferred_norm_(config.gr_deferred_norm && gr_fused_),
     qsa_fused_(
@@ -64,7 +66,7 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
                                                                             : ttnn::DataType::BFLOAT16;
     const GgufPlanOptions plan_opts{.gr_fused = gr_fused_, .dram_banks = dram_banks, .head_dtype = head_dtype};
     const dense::GgufUploadPlan plan = qwen4_gguf_plan(*ctx.gguf, args_, !ctx.engram_layers.empty(), plan_opts);
-    const auto table = dram_sharded_table(head_dtype, gr_fused_);
+    const auto table = dram_sharded_table_for(head_dtype, gr_fused_, gdn_fuse_.proj);
     report.weights = dense::detail::measure(device, [&] {
         weights_ =
             std::make_unique<const dense::Weights>(device, *ctx.gguf, table, plan, options_.layers, options_.top);

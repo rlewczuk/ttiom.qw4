@@ -2,8 +2,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <vector>
 
 #include "dense/dram_sharded.hpp"
 
@@ -53,6 +55,7 @@ constexpr auto dram_sharded_table(ttnn::DataType head, bool gr_fused = false) {
             .out = kFp32,
             .pads = false},
         Entry{.name = "linear_attn.out_proj.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
+        Entry{.name = "linear_attn.in_proj_qkv.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
         Entry{.name = "linear_attn.in_proj_z.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
         Entry{.name = "self_attn.o_proj.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
         Entry{.name = "self_attn.k_proj.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
@@ -62,6 +65,17 @@ constexpr auto dram_sharded_table(ttnn::DataType head, bool gr_fused = false) {
         Entry{.name = "mlp.shared_expert.up_proj.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
         Entry{.name = "mlp.shared_expert.down_proj.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
     };
+}
+
+// Effective DRAM-sharded table for Recipe::load: omits linear_attn.in_proj_qkv.weight when gdn_proj is off so qkv
+// stays interleaved (readers == 0 would mean BatchedLinear, not interleaved).
+inline std::vector<dense::ds::Entry> dram_sharded_table_for(ttnn::DataType head, bool gr_fused, bool gdn_proj) {
+    const auto full = dram_sharded_table(head, gr_fused);
+    std::vector<dense::ds::Entry> out(full.begin(), full.end());
+    if (!gdn_proj) {
+        std::erase_if(out, [](const dense::ds::Entry& e) { return e.name == "linear_attn.in_proj_qkv.weight"; });
+    }
+    return out;
 }
 
 }  // namespace ttiom::models::qwen4

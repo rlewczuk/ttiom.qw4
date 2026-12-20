@@ -23,6 +23,7 @@
 #include "dense/weights.hpp"
 #include "model/dense/args.hpp"
 #include "model/dense/buffers.hpp"
+#include "model/dense/gdn_fuse.hpp"
 #include "model/dense/precision.hpp"
 #include "model/dense/session_state.hpp"
 #include "model/dense/step_tables.hpp"
@@ -79,6 +80,7 @@ struct StageEnv {
     bool gr_fused = false;          // Recipe::gr_fused(): config.gr_fused && precision.hc
     bool gr_deferred_norm = false;  // Recipe::gr_deferred_norm(): config.gr_deferred_norm && gr_fused
     bool qsa_fused = false;         // Recipe::qsa_fused(): config.qsa_fused && bfp8_b KV && precision.{qsa,indexer}
+    GdnFuse gdn_fuse{};             // Recipe::gdn_fuse(): parsed qwen4.gdn_fuse parts
     // PERF § 6C host BF16 copy of lm_head.weight [vocab, hidden] when qwen4.head.shortlist_rescore != "off"; else
     // empty.
     std::span<const std::uint16_t> host_head_bf16{};
@@ -116,9 +118,15 @@ public:
 
     // The output's width for a weight of N columns: N, or the DRAM-sharded plan's padded N.
     std::uint32_t width(std::uint32_t n) const;
+    bool is_sharded() const { return linear_.has_value(); }
+    const tt::tt_metal::MemoryConfig& x_memory_config() const;
     void run(const ttnn::Tensor& x, const ttnn::Tensor& w, const ttnn::Tensor& out) const;
     // Weights of one shape, dtype and memory (x resharded once when DRAM-sharded) into outs[i].
     void run(const ttnn::Tensor& x, std::span<const ttnn::Tensor> ws, std::span<const ttnn::Tensor> outs) const;
+    // Pre-sharded x entry (DRAM-sharded R == 32 only; skips x reshard into L1).
+    void run_sharded(const ttnn::Tensor& xs, const ttnn::Tensor& w, const ttnn::Tensor& out) const;
+    void run_sharded(
+        const ttnn::Tensor& xs, std::span<const ttnn::Tensor> ws, std::span<const ttnn::Tensor> outs) const;
 
 private:
     std::optional<dense::ds::Linear> linear_;

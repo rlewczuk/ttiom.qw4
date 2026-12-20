@@ -358,6 +358,13 @@ TEST_SUITE("host") {
             refusal([&] { (void)ttiom::models::qwen4::Recipe(gguf, bad_cfg, Precision{.hc = true}); });
         CHECK(deferred_msg.find("gr_deferred_norm") != std::string::npos);
         CHECK(deferred_msg.find("gr_fused") != std::string::npos);
+
+        ttiom::dense::Config bad_gdn;
+        bad_gdn.gdn_fuse = "proj,proj";
+        const std::string gdn_msg =
+            refusal([&] { (void)ttiom::models::qwen4::Recipe(gguf, bad_gdn, Precision{.hc = true}); });
+        CHECK(gdn_msg.find("qwen4.gdn_fuse") != std::string::npos);
+        CHECK(gdn_msg.find("proj,proj") != std::string::npos);
     }
 
     TEST_CASE("dram_sharded_table: lm_head's chunks fit its dtype (bfp8_b, bfp4_b, and bf16)") {
@@ -397,6 +404,7 @@ TEST_SUITE("host") {
             {"hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256, bf16, 8},
             {"mtp.hyper_connection_mixer.input_mix_weight_down.weight", 8192, 256, bf16, 8},
             {"linear_attn.out_proj.weight", 4096, 2048, bf16, 64},
+            {"linear_attn.in_proj_qkv.weight", 2048, 8192, bf16, 256},
             {"linear_attn.in_proj_z.weight", 2048, 4096, bfp8, 128},
             {"self_attn.o_proj.weight", 4096, 2048, bf16, 64},
             {"self_attn.k_proj.weight", 2048, 512, bfp8, 16},
@@ -461,6 +469,31 @@ TEST_SUITE("host") {
             REQUIRE(f != nullptr);
             CHECK(f->readers == u.readers);
             CHECK(f->chunks == u.chunks);
+        }
+    }
+
+    TEST_CASE("dram_sharded_table_for: drops linear_attn.in_proj_qkv.weight when gdn_proj is false") {
+        namespace ds = ttiom::dense::ds;
+        const auto with_proj = ttiom::models::qwen4::dram_sharded_table_for(ttnn::DataType::BFLOAT16, true, true);
+        const auto without_proj = ttiom::models::qwen4::dram_sharded_table_for(ttnn::DataType::BFLOAT16, true, false);
+        CHECK(with_proj.size() == without_proj.size() + 1);
+        const ds::Entry* qkv = ds::entry(with_proj, "linear_attn.in_proj_qkv.weight");
+        REQUIRE(qkv != nullptr);
+        CHECK(qkv->readers == 2U);
+        CHECK(qkv->chunks == 1U);
+        CHECK(qkv->out == ttnn::DataType::BFLOAT16);
+        CHECK_FALSE(qkv->pads);
+        CHECK(ds::entry(without_proj, "linear_attn.in_proj_qkv.weight") == nullptr);
+        for (const ds::Entry& e : with_proj) {
+            if (e.name == "linear_attn.in_proj_qkv.weight") {
+                continue;
+            }
+            const ds::Entry* other = ds::entry(without_proj, e.name);
+            REQUIRE(other != nullptr);
+            CHECK(other->readers == e.readers);
+            CHECK(other->chunks == e.chunks);
+            CHECK(other->out == e.out);
+            CHECK(other->pads == e.pads);
         }
     }
 

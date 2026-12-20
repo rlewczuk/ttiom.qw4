@@ -36,7 +36,7 @@ struct GdnChunkOptions {
 // tables `gdn.history_in` ([3N]) and `gdn.history_out` ([R + 3]); tables throws std::invalid_argument for a step of
 // rows of more than one Session. Without a GdnState in env.state (a recipe of no GDN layer) it allocates nothing, adds
 // no table, and its run throws std::logic_error. std::invalid_argument, before anything is allocated, for
-// wy_inverse AUTO or the mono config (it refuses flat q/k/v).
+// wy_inverse AUTO, the mono config (it refuses flat q/k/v), or GdnVariant::B with env.gdn_fuse.proj.
 std::unique_ptr<Stage> make_gdn(StageEnv&, GdnVariant = GdnVariant::A, GdnChunkOptions = {});
 
 }  // namespace ttiom::models::qwen4

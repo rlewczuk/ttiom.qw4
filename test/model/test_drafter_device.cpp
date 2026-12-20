@@ -116,14 +116,25 @@ struct SharedDrafter {
     }
 };
 
-SharedDrafter& shared_drafter() {
+std::unique_ptr<SharedDrafter>& shared_drafter_slot() {
     static std::unique_ptr<SharedDrafter> s;
+    static const bool registered = [] {
+        td::before_device_close([] { shared_drafter_slot().reset(); });
+        return true;
+    }();
+    (void)registered;
+    return s;
+}
+
+SharedDrafter& shared_drafter() {
+    auto& s = shared_drafter_slot();
     if (!s) {
         s = std::make_unique<SharedDrafter>();
-        td::before_device_close([] { s.reset(); });
     }
     return *s;
 }
+
+void reset_shared_drafter() { shared_drafter_slot().reset(); }
 
 }  // namespace
 
@@ -384,6 +395,7 @@ TEST_CASE("drafter device: no allocation or trace-transient overlap over catch_u
 }
 
 TEST_CASE("drafter device: bitwise (d) ring invariance across draft(k=15) + catch_up at verify_rows=16") {
+    reset_shared_drafter();
     tq::FullStack fs(tq::FullStackOptions{
         .sessions = 1,
         .context_length = 4096,
@@ -686,6 +698,7 @@ std::vector<std::uint64_t> snapshot_backbone_counts(const ttiom::placement::Usag
 
 TEST_CASE(
     "drafter device: Usage Profile row 40 increases by 8 per MoE-running row; Backbone & Placement heat unchanged") {
+    reset_shared_drafter();
     std::unique_ptr<AccountingMoeHook> hook;
     tq::FullStack fs(tq::FullStackOptions{
         .sessions = 1,
@@ -762,6 +775,7 @@ TEST_CASE("drafter device: prefix head matches full-head argmax over prefix chun
     std::vector<std::int32_t> pref_drafts(3);
 
     {
+        reset_shared_drafter();
         tq::FullStack pf(tq::FullStackOptions{
             .sessions = 1,
             .context_length = 4096,

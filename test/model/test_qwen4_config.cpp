@@ -20,10 +20,12 @@
 #include <nlohmann/json.hpp>
 
 #include "engine/support/strict.hpp"
+#include "model/dense/gdn_fuse.hpp"
 #include "model/dense/head.hpp"
 #include "model/dense/precision.hpp"
 #include "model/dense/stage.hpp"
 #include "model/fp32.hpp"
+#include "model/gdn_fuse.hpp"
 #include "model/model.hpp"
 #include "support/subprocess.hpp"
 #include "support/temp_dir.hpp"
@@ -43,6 +45,7 @@ using ttiom::test::Subprocess;
 using ttiom::test::TempDir;
 
 constexpr const char* kParts[] = {"hc", "qsa", "indexer", "router"};
+constexpr const char* kGdnFuseParts[] = {"proj", "gates", "norm"};
 
 // A finished fake Qwen Config after the given --set values, without hardware rows (the machine's do not apply).
 Config qwen_config(const std::vector<std::string>& sets) {
@@ -77,6 +80,7 @@ ttiom::dense::Config dense_of(const Config& c) {
     ttiom::dense::Config d;
     d.fp32 = c.get_string("qwen4.fp32");
     d.kv_format = c.get_string("qwen4.kv_format");
+    d.gdn_fuse = c.get_string("qwen4.gdn_fuse");
     return d;
 }
 
@@ -86,6 +90,16 @@ std::vector<std::string> parts_of(unsigned mask) {
     for (unsigned i = 0; i < 4; ++i) {
         if ((mask & (1U << i)) != 0) {
             out.emplace_back(kParts[i]);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> gdn_fuse_parts_of(unsigned mask) {
+    std::vector<std::string> out;
+    for (unsigned i = 0; i < 3; ++i) {
+        if ((mask & (1U << i)) != 0) {
+            out.emplace_back(kGdnFuseParts[i]);
         }
     }
     return out;
@@ -249,8 +263,10 @@ TEST_SUITE("qwen4-config") {
         }
     }
 
-    TEST_CASE("non-fake config defaults qwen4.fp32") {
-        CHECK(event_of(model_config({}))["config"]["qwen4.fp32"] == "hc,qsa,indexer,router");
+    TEST_CASE("non-fake config defaults qwen4.fp32 and qwen4.gdn_fuse") {
+        const json cfg = event_of(model_config({}))["config"];
+        CHECK(cfg["qwen4.fp32"] == "hc,qsa,indexer,router");
+        CHECK(cfg["qwen4.gdn_fuse"] == "proj,gates,norm");
     }
 
     TEST_CASE("qwen4.gr.fused: default true, accepts bool, rejects non-bool, Reproducible Mode forces nothing") {
@@ -406,6 +422,89 @@ TEST_SUITE("qwen4-config") {
         CHECK_THROWS_AS((void)qwen4::drafter_head_chunks(65536, 7, 0), std::invalid_argument);
     }
 
+    TEST_CASE("qwen4.gdn_fuse: default proj,gates,norm, source default") {
+        const Config c = qwen_config({});
+        CHECK(c.get_string("qwen4.gdn_fuse") == "proj,gates,norm");
+        CHECK(c.source("qwen4.gdn_fuse") == Source::default_value);
+        const json e = event_of(c);
+        CHECK(e["config"]["qwen4.gdn_fuse"] == "proj,gates,norm");
+        CHECK(e["source"]["qwen4.gdn_fuse"] == "default");
+    }
+
+    TEST_CASE("qwen4.gdn_fuse: all 8 subsets, in their own order and reversed, are stored in canonical order") {
+        for (unsigned mask = 0; mask < 8; ++mask) {
+            std::vector<std::string> parts = gdn_fuse_parts_of(mask);
+            const std::string canonical = join(parts);
+            std::vector<std::string> reversed(parts.rbegin(), parts.rend());
+            for (const std::string& given : {canonical, join(reversed)}) {
+                CAPTURE(given);
+                const Config c = qwen_config({"qwen4.gdn_fuse=" + given});
+                CHECK(c.get_string("qwen4.gdn_fuse") == canonical);
+                CHECK(c.source("qwen4.gdn_fuse") == Source::set);
+                const json e = event_of(c);
+                CHECK(e["config"]["qwen4.gdn_fuse"] == canonical);
+                CHECK(e["source"]["qwen4.gdn_fuse"] == "set");
+            }
+        }
+    }
+
+    TEST_CASE("qwen4.gdn_fuse: an empty value and \"\" are the empty set") {
+        for (const char* set : {"qwen4.gdn_fuse=", "qwen4.gdn_fuse=\"\""}) {
+            CAPTURE(set);
+            const Config c = qwen_config({set});
+            CHECK(c.get_string("qwen4.gdn_fuse").empty());
+            CHECK(c.source("qwen4.gdn_fuse") == Source::set);
+        }
+    }
+
+    TEST_CASE("qwen4.gdn_fuse: unknown, empty or repeated parts are a ConfigError naming key and parts") {
+        for (const char* value : {"bogus", "proj-fast", "PROJ", "proj,", ",norm", "proj,proj", "norm,gates,norm"}) {
+            CAPTURE(value);
+            const ConfigError e = error_of([&] { (void)qwen_config({std::string("qwen4.gdn_fuse=") + value}); });
+            CHECK(e.key() == "qwen4.gdn_fuse");
+            CHECK(
+                std::string(e.what()) == "qwen4.gdn_fuse: must be a comma list of distinct parts of proj, gates, norm");
+        }
+    }
+
+    TEST_CASE("qwen4.gdn_fuse: Reproducible Mode forces nothing on it") {
+        const Config d = qwen_config({"reproducible=true"});
+        CHECK(d.get_string("qwen4.gdn_fuse") == "proj,gates,norm");
+        CHECK(d.source("qwen4.gdn_fuse") == Source::default_value);
+        const Config s = qwen_config({"reproducible=true", "qwen4.gdn_fuse=norm,proj"});
+        CHECK(s.get_string("qwen4.gdn_fuse") == "proj,norm");
+        CHECK(s.source("qwen4.gdn_fuse") == Source::set);
+    }
+
+    TEST_CASE("gdn_fuse: default matches registry; every subset round-trips; bad or repeated parts throw") {
+        const Config d = qwen_config({});
+        CHECK(qwen4::gdn_fuse(ttiom::dense::Config{}) == qwen4::GdnFuse::parse(d.get_string("qwen4.gdn_fuse")));
+        CHECK(qwen4::gdn_fuse(ttiom::dense::Config{}) == qwen4::GdnFuse{.proj = true, .gates = true, .norm = true});
+        for (unsigned mask = 0; mask < 8; ++mask) {
+            const std::string v = join(gdn_fuse_parts_of(mask));
+            CAPTURE(v);
+            const qwen4::GdnFuse parsed = qwen4::gdn_fuse(dense_of(qwen_config({"qwen4.gdn_fuse=" + v})));
+            CHECK(parsed == qwen4::GdnFuse::parse(v));
+            CHECK(parsed.str() == v);
+        }
+        ttiom::dense::Config none;
+        none.gdn_fuse.clear();
+        CHECK(qwen4::gdn_fuse(none) == qwen4::GdnFuse{});
+        for (const char* value : {"proj,proj", "proj-fast", "proj,"}) {
+            CAPTURE(value);
+            ttiom::dense::Config cfg;
+            cfg.gdn_fuse = value;
+            try {
+                (void)qwen4::gdn_fuse(cfg);
+                FAIL("no invalid_argument");
+            } catch (const std::invalid_argument& e) {
+                const std::string what = e.what();
+                CHECK(what.find("qwen4.gdn_fuse") != std::string::npos);
+                CHECK(what.find(value) != std::string::npos);
+            }
+        }
+    }
+
     TEST_CASE("qwen4.head.shortlist_rescore: default off, accepts bfp8/bfp4, rejects others") {
         const Config d = qwen_config({});
         CHECK(d.get_string("qwen4.head.shortlist_rescore") == "off");
@@ -429,6 +528,9 @@ TEST_SUITE("qwen4-config") {
         const std::vector<std::vector<std::string>> cases{
             {"qwen4.fp32=gdn"},
             {"qwen4.fp32=hc,hc"},
+            {"qwen4.gdn_fuse=proj-fast"},
+            {"qwen4.gdn_fuse=proj,proj"},
+            {"qwen4.gdn_fuse=proj,"},
             {"qwen4.drafter.head_vocab=-1"},
             {"host.form=q4"},
         };

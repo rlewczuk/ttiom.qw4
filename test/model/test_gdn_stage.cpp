@@ -62,12 +62,36 @@ using ttiom::test::dense::device;
 constexpr int kLayer = 0;
 constexpr std::size_t kChannels = 8192, kRecurrent = std::size_t{32} * 128 * 128, kConv = 3 * kChannels;
 
-const std::vector<std::string> kPoints = {
-    "gdn.qkv", "gdn.z", "gdn.a", "gdn.b", "gdn.g", "gdn.beta", "gdn.core", "gdn.normed", "attn.y"};
+std::vector<std::string> stage_points(const q::GdnFuse& fuse) {
+    std::vector<std::string> pts = {"gdn.qkv", "gdn.z", "gdn.a", "gdn.b"};
+    if (!fuse.gates) {
+        pts.emplace_back("gdn.g");
+        pts.emplace_back("gdn.beta");
+    }
+    if (!fuse.norm) {
+        pts.emplace_back("gdn.core");
+    }
+    pts.emplace_back("gdn.normed");
+    pts.emplace_back("attn.y");
+    return pts;
+}
 
-// Layer 0 and 3 state sets: one recipe for every default case.
-t::Fixture& fixture() {
-    return t::Fixture::get({.layers = {kLayer}, .precision = std::nullopt, .top = false, .sessions = 3});
+std::vector<std::string> chunk_extra_points(const q::GdnFuse& fuse) {
+    std::vector<std::string> pts = {"gdn.q", "gdn.k", "gdn.v"};
+    if (fuse.gates) {
+        pts.emplace_back("gdn.g");
+        pts.emplace_back("gdn.beta");
+    }
+    if (fuse.norm) {
+        pts.emplace_back("gdn.core");
+    }
+    return pts;
+}
+
+// Layer 0 and 3 state sets: one recipe per gdn_fuse setting for every default case.
+t::Fixture& fixture(std::optional<std::string> gdn_fuse = std::nullopt) {
+    return t::Fixture::get(
+        {.layers = {kLayer}, .precision = std::nullopt, .top = false, .sessions = 3, .gdn_fuse = std::move(gdn_fuse)});
 }
 
 // The 30 GDN layers (every layer but QSA's) and 1 state set: the breadth cases' recipe (suite `full`).
@@ -287,9 +311,6 @@ const t::Schedule& f3() {
     return s;
 }
 
-// The chunk calls compare gdn.q, gdn.k and gdn.v too (the 32-row shape does not emit them).
-const std::vector<std::string> kChunkPoints = {"gdn.q", "gdn.k", "gdn.v"};
-
 // The variant's stage in the driver's programs at R 32 and its chunk R (A is the programs' own).
 void use_variant(t::Driver& d, q::GdnVariant variant) {
     if (variant == q::GdnVariant::B) {
@@ -301,8 +322,8 @@ void use_variant(t::Driver& d, q::GdnVariant variant) {
 }
 
 // s1 at the driver's layer in a schedule from a fresh set 0, one run per segment (the driver needs every captured
-// point emitted in every step; the chunk's run also compares kChunkPoints), both states at every call end the set's
-// state_at holds, which must be `ends`. The driver's stage is the variant's already (use_variant).
+// point emitted in every step; the chunk's run also compares chunk_extra_points), both states at every call end the
+// set's state_at holds, which must be `ends`. The driver's stage is the variant's already (use_variant).
 void golden_s1(
     t::Driver& d,
     t::Fixture& f,
@@ -324,25 +345,26 @@ void golden_s1(
             checked.push_back(end);
         }
     };
-    (void)t::run_segments(d, s, kPoints, call, kChunkPoints);
+    const q::GdnFuse& fuse = f.recipe().gdn_fuse();
+    (void)t::run_segments(d, s, stage_points(fuse), call, chunk_extra_points(fuse));
     CHECK(checked == ends);
 }
 
 const std::vector<std::int64_t> kEndsChunk = {96, 104};   // F1: the chunk ends at 96
 const std::vector<std::int64_t> kEnds32 = {64, 96, 104};  // F2, F3
 
-void golden_f2(q::GdnVariant variant) {
-    t::Fixture& f = fixture();
+void golden_f2(q::GdnVariant variant, std::optional<std::string> gdn_fuse = std::nullopt) {
+    t::Fixture& f = fixture(std::move(gdn_fuse));
     t::Driver d(f, "s1", kLayer);
     use_variant(d, variant);
-    golden_s1(d, f, f2(), kEnds32, variant, "s1 F2");
+    golden_s1(d, f, f2(), kEnds32, variant, "s1 F2 [" + f.recipe().gdn_fuse().str() + "]");
 }
 
-void golden_f1(q::GdnVariant variant) {
-    t::Fixture& f = fixture();
+void golden_f1(q::GdnVariant variant, std::optional<std::string> gdn_fuse = std::nullopt) {
+    t::Fixture& f = fixture(std::move(gdn_fuse));
     t::Driver d(f, "s1", kLayer);
     use_variant(d, variant);
-    golden_s1(d, f, f1(), kEndsChunk, variant, "s1 F1");
+    golden_s1(d, f, f1(), kEndsChunk, variant, "s1 F1 [" + f.recipe().gdn_fuse().str() + "]");
 }
 
 bool bitwise(std::span<const float> a, std::span<const float> b) {
@@ -420,12 +442,82 @@ std::map<std::string, t::Captured> run_chunk(
 }  // namespace
 
 TEST_SUITE("stage") {
-    TEST_CASE("gdn: s1 layer 0 F2 variant A, golden points and both states at 64, 96, 104") {
-        golden_f2(q::GdnVariant::A);
+    TEST_CASE("gdn: s1 layer 0 F2 variant A at \"\" and default, qkv layout, points, and states at 64, 96, 104") {
+        {
+            t::Fixture& f = fixture(std::string(""));
+            CHECK_FALSE(f.recipe().weights().at(kLayer, "linear_attn.in_proj_qkv.weight").memory_config().is_sharded());
+            golden_f2(q::GdnVariant::A, std::string(""));
+        }
+        {
+            t::Fixture& f = fixture();
+            CHECK(f.recipe().gdn_fuse().proj);
+            CHECK(f.recipe().weights().at(kLayer, "linear_attn.in_proj_qkv.weight").memory_config().is_sharded());
+            golden_f2(q::GdnVariant::A);
+        }
     }
 
-    TEST_CASE("gdn: s1 layer 0 F1 variant A, all eleven points and both states at 96 and 104") {
+    TEST_CASE("gdn: s1 layer 0 F1 variant A at \"\" and default, all emitted points and both states at 96 and 104") {
+        golden_f1(q::GdnVariant::A, std::string(""));
         golden_f1(q::GdnVariant::A);
+    }
+
+    TEST_CASE("gdn: Exact part (gates) bitwise equal to \"\"; proj matches z/a/b bitwise and qkv within 1-ULP") {
+        const auto run_setting = [&](const std::string& setting) {
+            t::Fixture& f = fixture(setting);
+            t::Driver d(f, "s1", kLayer);
+            const t::Golden& g = d.golden();
+            const StepRows rows = score_rows(g);
+            restore(f, g, 0, 64);
+            const std::vector<std::string> shared = {
+                "gdn.qkv", "gdn.z", "gdn.a", "gdn.b", "gdn.core", "gdn.normed", "attn.y"};
+            auto cap =
+                d.run_step(rows.step(), t::kDecodeR, shared, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+            return std::pair{std::move(cap), read_states(f, 0)};
+        };
+        const auto [ref_cap, ref_st] = run_setting("");
+        // gates alone is Exact: bitwise equal at every shared point and both states.
+        {
+            const auto [got_cap, got_st] = run_setting("gates");
+            for (const char* pt : {"gdn.qkv", "gdn.z", "gdn.a", "gdn.b", "gdn.core", "gdn.normed", "attn.y"}) {
+                const Diff d = diff(got_cap.at(pt).values, ref_cap.at(pt).values);
+                MESSAGE(
+                    "gdn_fuse=gates vs \"\" " << std::string(pt) << ": differing=" << d.differing
+                                              << " max_abs=" << d.max_abs);
+                CHECK(d.differing == 0);
+            }
+            CHECK(diff(got_st.recurrent, ref_st.recurrent).differing == 0);
+            CHECK(diff(got_st.conv, ref_st.conv).differing == 0);
+        }
+        // proj (and proj,gates): z, a, b bitwise equal to ""; qkv is Reordered vs "" (ds::Linear Exact).
+        {
+            const auto [proj_cap, proj_st] = run_setting("proj");
+            const auto [pg_cap, pg_st] = run_setting("proj,gates");
+            for (const char* pt : {"gdn.z", "gdn.a", "gdn.b"}) {
+                CHECK(diff(proj_cap.at(pt).values, ref_cap.at(pt).values).differing == 0);
+            }
+            // gates on top of proj is Exact: proj,gates == proj bitwise everywhere.
+            for (const char* pt : {"gdn.qkv", "gdn.z", "gdn.a", "gdn.b", "gdn.core", "gdn.normed", "attn.y"}) {
+                CHECK(diff(pg_cap.at(pt).values, proj_cap.at(pt).values).differing == 0);
+            }
+            CHECK(diff(pg_st.recurrent, proj_st.recurrent).differing == 0);
+            CHECK(diff(pg_st.conv, proj_st.conv).differing == 0);
+            const ttiom::test::dense::Metrics qkv_m =
+                ttiom::test::dense::compare(proj_cap.at("gdn.qkv").values, ref_cap.at("gdn.qkv").values);
+            CHECK(qkv_m.nonfinite_equal);
+            CHECK(qkv_m.rel_l2 < 1e-3);
+        }
+    }
+
+    TEST_CASE("gdn: make_gdn refuses GdnVariant::B with proj before any allocation") {
+        t::Fixture& f = fixture();
+        t::Driver d(f, "s1", kLayer);
+        q::Program& program = d.program(t::kDecodeR);
+        REQUIRE(program.env().gdn_fuse.proj);
+        std::unique_ptr<q::Stage> refused;
+        const std::size_t bytes = ttiom::dense::detail::measure(device(), [&] {
+            CHECK_THROWS_AS(refused = q::make_gdn(program.env(), q::GdnVariant::B), std::invalid_argument);
+        });
+        CHECK(bytes == 0);
     }
 
     TEST_CASE("gdn: two parts against one, a third set unchanged") {
@@ -457,7 +549,16 @@ TEST_SUITE("stage") {
         const t::Captured& y2 = two.at("attn.y");
         const auto w = static_cast<std::size_t>(y1.width);
         REQUIRE(y2.width == y1.width);
-        CHECK(bitwise(std::span(y2.values).first(16 * w), y1.values));
+        if (!f.recipe().gdn_fuse().norm) {
+            CHECK(bitwise(std::span(y2.values).first(16 * w), y1.values));
+        } else {
+            // GdnNorm (SplitCol, Reordered): 1-part runs S=2 while 2-part runs S=1, so FP32 sum(o^2) reduction order
+            // may differ at 1-ULP while Recurrent State and conv state stay bit-exact.
+            const ttiom::test::dense::Metrics m0 =
+                ttiom::test::dense::compare(std::span(y2.values).first(16 * w), y1.values);
+            CHECK(m0.nonfinite_equal);
+            CHECK(m0.rel_l2 <= 5e-3);
+        }
         const States a2 = read_states(f, 0);
         CHECK(bitwise(a2.recurrent, a1.recurrent));
         CHECK(bitwise(a2.conv, a1.conv));
@@ -794,12 +895,15 @@ TEST_SUITE("stage") {
 
 TEST_SUITE("full") {
     TEST_CASE(
-        "gdn: breadth s1 layers 0 1 2 38 in F1 F2 F3, variants A and B, every point and both states; fused "
-        "against phased in each chunk call") {
+        "gdn: breadth s1 layers 0 1 2 38 in F1 F2 F3, variants A (and B when !proj), every point and both states; "
+        "fused against phased in each chunk call") {
         t::Fixture& f = breadth();
+        const std::vector<q::GdnVariant> variants =
+            f.recipe().gdn_fuse().proj ? std::vector<q::GdnVariant>{q::GdnVariant::A}
+                                       : std::vector<q::GdnVariant>{q::GdnVariant::A, q::GdnVariant::B};
         Tally tally;
         for (const int layer : kS1Layers) {
-            for (const q::GdnVariant variant : {q::GdnVariant::A, q::GdnVariant::B}) {
+            for (const q::GdnVariant variant : variants) {
                 CAPTURE(layer);
                 const std::string variant_name = name(variant);
                 CAPTURE(variant_name);
@@ -814,10 +918,13 @@ TEST_SUITE("full") {
         tally.finish("s1 F1 and F3");
     }
 
-    TEST_CASE("gdn: breadth s1 layer 0 F1 at chunk R 1024, variants A and B; fused against phased") {
+    TEST_CASE("gdn: breadth s1 layer 0 F1 at chunk R 1024, variants A (and B when !proj); fused against phased") {
         t::Fixture& f = breadth();
+        const std::vector<q::GdnVariant> variants =
+            f.recipe().gdn_fuse().proj ? std::vector<q::GdnVariant>{q::GdnVariant::A}
+                                       : std::vector<q::GdnVariant>{q::GdnVariant::A, q::GdnVariant::B};
         Tally tally;
-        for (const q::GdnVariant variant : {q::GdnVariant::A, q::GdnVariant::B}) {
+        for (const q::GdnVariant variant : variants) {
             const std::string variant_name = name(variant);
             CAPTURE(variant_name);
             t::Driver d(f, "s1", kLayer);
@@ -830,14 +937,17 @@ TEST_SUITE("full") {
     }
 
     TEST_CASE(
-        "gdn: breadth l1 all 30 GDN layers from state 2496, Chunk at R 2048 and 8 decode steps, variants A and "
-        "B; fused against phased") {
+        "gdn: breadth l1 all 30 GDN layers from state 2496, Chunk at R 2048 and 8 decode steps, variants A (and B "
+        "when !proj); fused against phased") {
         t::Fixture& f = breadth();
+        const std::vector<q::GdnVariant> variants =
+            f.recipe().gdn_fuse().proj ? std::vector<q::GdnVariant>{q::GdnVariant::A}
+                                       : std::vector<q::GdnVariant>{q::GdnVariant::A, q::GdnVariant::B};
         Tally tally;
         const t::Schedule s{
             .from_state = 2496, .segments = {{t::Shape::Chunk, 2496, 2560}, {t::Shape::Decode, 2560, 2568}}};
         const std::vector<std::string> compare = {"attn.y"};
-        for (const q::GdnVariant variant : {q::GdnVariant::A, q::GdnVariant::B}) {
+        for (const q::GdnVariant variant : variants) {
             for (const int layer : gdn_layers()) {
                 CAPTURE(layer);
                 const std::string variant_name = name(variant);

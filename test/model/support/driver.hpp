@@ -58,6 +58,7 @@ struct FixtureOptions {
     std::optional<bool> gr_fused{};          // dense::Config::gr_fused; nullopt: Config's default
     std::optional<bool> gr_deferred_norm{};  // dense::Config::gr_deferred_norm; nullopt: TTIOM_GR_DEFERRED_NORM == "1"
     std::optional<bool> qsa_fused{};         // dense::Config::qsa_fused; nullopt: Config's default
+    std::optional<std::string> gdn_fuse{};   // dense::Config::gdn_fuse; nullopt: TTIOM_GDN_FUSE or Config's default
 };
 
 // The device, $TTIOM_MODEL and a loaded Recipe of the chosen layers: one per distinct options per binary,

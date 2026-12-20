@@ -94,6 +94,7 @@ struct Options {
     std::int64_t context = ttiom::dense::Config{}.context_length;
     bool zero_engram = false, jump = false;  // jump: --position-fill jump
     bool gr_deferred_norm = false;           // --gr-deferred-norm
+    std::optional<std::string> gdn_fuse{};   // --gdn-fuse <val>; nullopt: Config default
 };
 
 Options options;
@@ -195,6 +196,13 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
             args_seen.push_back(a);
         } else if (a == "--gr-deferred-norm") {
             options.gr_deferred_norm = true;
+            args_seen.push_back(a);
+        } else if (a == "--gdn-fuse") {
+            const std::string v = value();
+            options.gdn_fuse = (v == "none" || v == "\"\"") ? "" : v;
+        } else if (a.starts_with("--gdn-fuse=")) {
+            const std::string v = a.substr(std::string_view("--gdn-fuse=").size());
+            options.gdn_fuse = (v == "none" || v == "\"\"") ? "" : v;
             args_seen.push_back(a);
         } else {
             rest.push_back(a);
@@ -304,7 +312,8 @@ tp::TargetOptions target_options() {
         .verify_rows = options.verify_rows,
         .zero_engram = options.zero_engram,
         .jump = options.jump,
-        .gr_deferred_norm = options.gr_deferred_norm};
+        .gr_deferred_norm = options.gr_deferred_norm,
+        .gdn_fuse = options.gdn_fuse};
 }
 
 void check_session_options() {
@@ -1136,6 +1145,7 @@ int main(int argc, char** argv) {
             {"position_fill", options.jump ? "jump" : "prefill"},
             {"engram", options.zero_engram ? "zero" : "real"},
             {"gr_deferred_norm", options.gr_deferred_norm},
+            {"gdn_fuse", options.gdn_fuse.value_or(ttiom::dense::Config{}.gdn_fuse)},
             {"profiler", options.profiler},
             {"tracy", options.tracy},
             {"env", set_profiler_env(r.out)},

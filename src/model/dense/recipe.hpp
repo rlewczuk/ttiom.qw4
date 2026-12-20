@@ -10,6 +10,7 @@
 
 #include "dense/weights.hpp"
 #include "model/dense/args.hpp"
+#include "model/dense/gdn_fuse.hpp"
 #include "model/dense/precision.hpp"
 #include "model/dense/qsa_state.hpp"
 #include "model/dense/session_state.hpp"
@@ -38,6 +39,7 @@ public:
 
     const Qwen4Args& args() const { return args_; }
     const Precision& precision() const { return precision_; }
+    const GdnFuse& gdn_fuse() const { return gdn_fuse_; }
     bool gr_fused() const { return gr_fused_; }
     bool gr_deferred_norm() const { return gr_deferred_norm_; }
     bool qsa_fused() const { return qsa_fused_; }
@@ -57,6 +59,7 @@ private:
     QsaShape qsa_;  // the Config's C and kv_format, which size the QSA state (dense::Context carries neither)
     moe::MoeShape moe_shape_;
     Precision precision_;
+    GdnFuse gdn_fuse_;
     bool gr_fused_ = false;
     bool gr_deferred_norm_ = false;
     bool qsa_fused_ = false;

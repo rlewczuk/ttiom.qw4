@@ -192,6 +192,11 @@ FullStack::FullStack(const FullStackOptions& o) {
     if (o.qsa_fused.has_value()) {
         config_.qsa_fused = *o.qsa_fused;
     }
+    if (o.gdn_fuse.has_value()) {
+        config_.gdn_fuse = *o.gdn_fuse;
+    } else if (const char* v = std::getenv("TTIOM_GDN_FUSE"); v != nullptr) {  // NOLINT(concurrency-mt-unsafe): test
+        config_.gdn_fuse = v;
+    }
     if (o.drafter_head_vocab) {
         config_.drafter_head_vocab = *o.drafter_head_vocab;
     }

@@ -77,6 +77,7 @@ struct FullStackOptions {
     std::optional<bool> gr_fused{};          // dense::Config::gr_fused; nullopt: Config default (true)
     std::optional<bool> gr_deferred_norm{};  // dense::Config::gr_deferred_norm; nullopt: TTIOM_GR_DEFERRED_NORM == "1"
     std::optional<bool> qsa_fused{};         // dense::Config::qsa_fused; nullopt: Config default (false)
+    std::optional<std::string> gdn_fuse{};   // dense::Config::gdn_fuse; nullopt: TTIOM_GDN_FUSE or Config default
     std::optional<int> drafter_head_vocab{};
     std::filesystem::path model_path{};  // empty: TTIOM_MODEL
     const GgufSet* drafter = nullptr;    // optional Drafter GgufSet (outlives FullStack)

@@ -589,11 +589,18 @@ std::map<std::string, t::Captured> part_run(
         t::use_golden_picks(d, layer);
         return d.run(s, {"qsa.gate", "qsa.attn", "qsa.gated", "attn.y"}, [&](t::StepContext& c) { t::qsa_call(d, c); });
     }
-    return t::run_segments(
-        d,
-        s,
-        {"gdn.qkv", "gdn.z", "gdn.a", "gdn.b", "gdn.g", "gdn.beta", "gdn.core", "gdn.normed", "attn.y"},
-        [&](t::StepContext& c) { t::gdn_call(c); });
+    const q::GdnFuse fuse = f.recipe().gdn_fuse();
+    std::vector<std::string> gdn_points = {"gdn.qkv", "gdn.z", "gdn.a", "gdn.b"};
+    if (!fuse.gates) {
+        gdn_points.emplace_back("gdn.g");
+        gdn_points.emplace_back("gdn.beta");
+    }
+    if (!fuse.norm) {
+        gdn_points.emplace_back("gdn.core");
+    }
+    gdn_points.emplace_back("gdn.normed");
+    gdn_points.emplace_back("attn.y");
+    return t::run_segments(d, s, gdn_points, [&](t::StepContext& c) { t::gdn_call(c); });
 }
 
 // The source (Session 0, golden-loaded) and the restored Session 1 on the same schedule, the latter bitwise equal.

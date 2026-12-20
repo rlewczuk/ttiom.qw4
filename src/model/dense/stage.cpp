@@ -79,6 +79,13 @@ WeightMatmul::WeightMatmul(
 
 std::uint32_t WeightMatmul::width(std::uint32_t n) const { return linear_ ? linear_->plan().chunk_tiles * 32 : n; }
 
+const tt::tt_metal::MemoryConfig& WeightMatmul::x_memory_config() const {
+    if (!linear_) {
+        throw std::logic_error("qwen4 WeightMatmul: x_memory_config requires a DRAM-sharded weight");
+    }
+    return linear_->x_memory_config();
+}
+
 void WeightMatmul::run(const ttnn::Tensor& x, const ttnn::Tensor& w, const ttnn::Tensor& out) const {
     run(x, std::span(&w, 1), std::span(&out, 1));
 }
@@ -107,6 +114,18 @@ void WeightMatmul::run(
             std::nullopt,
             outs[i]);
     }
+}
+
+void WeightMatmul::run_sharded(const ttnn::Tensor& xs, const ttnn::Tensor& w, const ttnn::Tensor& out) const {
+    run_sharded(xs, std::span(&w, 1), std::span(&out, 1));
+}
+
+void WeightMatmul::run_sharded(
+    const ttnn::Tensor& xs, std::span<const ttnn::Tensor> ws, std::span<const ttnn::Tensor> outs) const {
+    if (!linear_) {
+        throw std::logic_error("qwen4 WeightMatmul: run_sharded requires a DRAM-sharded weight");
+    }
+    linear_->run_sharded(xs, ws, outs);
 }
 
 const ttnn::Tensor& StageEnv::weight(int layer, std::string_view name) const {

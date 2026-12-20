@@ -212,6 +212,84 @@ Closing verification (`docs/perf/exp/261219-GR-GATE.md`) measured `2026-12-19` o
 - **DRAM & 512K residency:** `weights = 4,540.0 MiB` (`−280.0 MiB` vs REBASELINE `4,820.0 MiB`; `gr_down_bytes_per_site = 4,718,592 B` = 288 cols, `gr_final_down_bytes = 4,194,304 B` = 256 cols, `gr_up_bytes_per_site = 4,194,304 B`, zero second copy). At 512K (`S3`), all **10,240** experts stay resident with **`3,703.4 MiB`** contiguous `free_dram` (`+358.4 MiB` vs REBASELINE `3,345.0 MiB`); a 1,000-token decode at 512K (`522,240 + 1,000`) completed at **24.53 tok/s** with `10,240` resident experts, `40/40` resident layers, `0` Cold picks, `0` placement changes, and `0` allocation failures.
 - **Quality & fallback:** `qwen4.gr.fused=false` is bitwise identical to pre-`GR-ATTN-FFN` `b7b0e339` over 256 tokens at 8K (`mean KL 0.000000`, `agreement 1.0000`). Fused default passes `qwen4_gr_full`, `qwen4_layers_full`, `qwen4_drafter_stage_full`, and `ttiom-eval longgate --level reduced --class reordered` (**13 / 13** rules). Opt-in Numeric toggle `qwen4.gr.deferred_norm` stays **`false`** (`docs/perf/exp/261218-GR-DEFERRED-NORM.md`: `−2.88%` decode slowdown and 9/33 full Long Gate failures).
 
+### Fused GDN (`015-QW4-PERF/GDN-WIRE`)
+
+Measured `2026-12-19`–`2026-12-20` on `ttb1` (`ttiom.qw4` `csw/015-QW4-PERF.GDN-WIRE` commit `37165795` on `main@de993629`, `tt-metalium` `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, `RelWithDebInfo`, `qwen4-35b-a3b-mxfp4.gguf` and `qwen4-35b-a3b-mxfp4-mtp.gguf`, 1 Session unless noted, greedy, `bfp8_b` KV, `--cores 16 --cap-gib default`, default `qwen4.gdn_fuse=proj,gates,norm` with persistent L1 `WIDTH_SHARDED` `normed_` handoff into `out_mm_.run_sharded` against split `qwen4.gdn_fuse=""` and `REBASELINE` `1d6e48f8` / `85a1d0bb`).
+
+#### Per-part Change Classes and accuracy evidence
+
+| Part | Class | `kv_identity` | Evidence |
+|:--|:--|:--|:--|
+| `proj` | **Reordered** vs `""` (Exact vs `ds::Linear`) | Included (`gdn_fuse=…`) | `ops::gdn_proj` (`in0_block_w = 0`, `HiFi4`, `GdnVariant::A` only): 0-diff vs `""` on `z`, `a`, `b`; 83/131,072 1-ULP bf16 diffs (`max_abs = 0.03125`) on `qkv` even at `in0_block_w = 64` because interleaved `ttnn::matmul` uses `packer_l1_acc` K-chunking whereas `gdn_proj` accumulates continuously in FP32 Dest. Passes `qwen4_gdn_stage` & `qwen4_gdn_full` golden bounds |
+| `gates` | **Exact** | Omitted | `ops::GdnGates` inside `ops::gdn_step`: 0 differing bits vs `""` across all 7 shared points and both states in `qwen4_gdn_stage`; bitwise equal (`mean KL 0.000000`, `agreement 1.0000`) on 8K 256-token `drift` vs pre-change `main@de993629`; bitwise identical `tokens_sha256` to `""` on both `needles-262144-s1` and `needles-524288-s1` |
+| `norm` | **Reordered** | Included (`gdn_fuse=…`) | `ops::GdnNorm` (`SplitCol`, FP32 SFPU) into persistent L1 `WIDTH_SHARDED` `normed_` (32 KiB/core on 8 cores) → `out_mm_.run_sharded`: 3.3× closer to golden `gdn.normed` than `sigmoid_gated_rms_norm`; zero L1 CB clashes alongside `FusedGrScratch`, `QSA`, and `head` across `qwen4_verify_window` (607/607), `qwen4_gdn_full`, `qwen4_layers_full` (`TT_METAL_TRACE_ALLOC_TRACKING=1`, 18/18; `l1 free decode` mean KL `0.8356` vs `GR-GATE`'s `0.8903`), and `TT_METAL_WATCHER=1 qwen4_gdn_stage` (12/12, 491/491) |
+
+- **Bitwise fallback & Exact-only (`ttiom-eval drift`, 8K, 256 tokens vs pre-change `main@de993629`, `reproducible=true`):** both `qwen4.gdn_fuse=""` (`29.83` vs `29.85 tok/s`) and `qwen4.gdn_fuse=gates` (`30.03 tok/s`) are **`bitwise equal True`** (`mean KL 0.000000`, `agreement 1.0000`, `first difference none`, `rows equal True`).
+- **Speculative identity (`ttiom-eval spec-identity --contexts 8192,32768,131072 --spec 3`, default `proj,gates,norm`):** **`IDENTICAL=9`**, `DIFFERENT-after-near-tie=0`, `DIFFERENT=0`.
+- **Reduced Long Gate (`ttiom-eval longgate --level reduced --class reordered --baseline /v/data1/ttiom/longgate/baseline/9fc39965225d-e64ad2bb`, default `proj,gates,norm`):** **11 / 13** non-chain rules PASS (`reordered.a` 8K KL `[-0.01626, +0.00842]`, top1 `[-0.02734, +0.00001]`, conf_top1 `[-0.01986, +0.00693]`; 263K KL `[-0.00065, +0.00083]`, top1 `[-0.00782, +0.00391]`, conf_top1 `[-0.00216, +0.00212]`; `reordered.b` 256K drift KL `0.002853 ≤ 0.014338` vs `GR-GATE`'s `0.002822`; `reordered.d` 256K agentic schema `100.0%`, tool/arg match `0.0 pp`; `reordered.e` 128K & 256K `qsa_self_check = true`, GDN max `recurrent_rel_frob = 0.1258`) and **16 / 16** direct needle facts pass.
+- **5-way check (c) bisect (`needles-262144-s1` and `needles-524288-s1`; Round 1 Q1 a waiver):** Both prompts execute 100% of prefill (`249,276` = 122 chunks; `499,403` = 244 chunks) in `GdnChunk` (`R = 2048`), which is bitwise identical across all settings (`qkv_mm_` unshards to interleaved at `R > 32`). On `500k_s1`, both independent higher-precision Reordered parts (`proj` alone and `norm` alone) flip the identical decode token 8 (`"recall the keys"` → `"recall the values"`), steering single-seed greedy `<think>` onto a trajectory that recalls all 8 direct facts but misses 2-hop chains (the pre-GR baseline itself retrieves only 10/18 chains across `s1..s3`, failing chains on `256k_s2`, `384k_s2`, `384k_s3`, `500k_s3`). Per Round 1 Q1 a, single-seed `s1` greedy 2-hop chain flips in `reordered.c` are waived as non-blocking and default stays `proj,gates,norm`:
+
+| `qwen4.gdn_fuse` | `256k_s1` (facts / chains / toks) | `500k_s1` (facts / chains / toks) | First diff vs `""` |
+|:--|:--|:--|:--|
+| `""` (control) | 8/8, **2/2** (1,159) | 8/8, **2/2** (1,146) | — |
+| `gates` (Exact) | 8/8, **2/2** (1,159) | 8/8, **2/2** (1,146) | **0 diffs** (identical `tokens_sha256`) |
+| `proj,gates` | 8/8, **2/2** (1,509) | 8/8, **0/2** (8,410, forced close) | tok 513 / **tok 8** (`values` vs `keys`) |
+| `gates,norm` | 8/8, **1/2** (1,341) | 8/8, **1/2** (8,333, forced close) | tok 10 / **tok 8** (`values` vs `keys`) |
+| `proj,gates,norm` | 8/8, **1/2** (1,141) | 8/8, **0/2** (2,267) | tok 44 / **tok 8** (`values` vs `keys`) |
+
+#### 8K `P1` GDN stage profile (`segment_profile_qwen4 --mode step --context 131072 --position 8192 --position-fill jump` + `stage_table`)
+
+| `qwen4.gdn_fuse` | GDN Ops | GDN Device ms | GDN Gap ms | GDN Total ms | Δ GDN Total ms | Step Σ ms (Total ops) | Profiler-off step wall |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| `""` (split) | 420 | 7.713 | 0.149 | 7.862 | — | 35.155 (3,319) | 33.452 ms |
+| `proj` | 300 | 6.510 | 0.250 | 6.760 | −1.102 ms | — | — |
+| `gates` | 300 | 7.461 | 0.185 | 7.646 | −0.216 ms | — | — |
+| `norm` | 360 | 7.265 | 0.251 | 7.515 | −0.347 ms | — | — |
+| **`proj,gates,norm`** | **120** (4/layer) | **5.740** | **0.368** | **6.108** | **−1.754 ms** (−1.973 dev) | **33.431** (3,019) | **31.866 ms** (−1.586 ms) |
+
+- Clears the `≥ 1.7 ms/step` GDN cut bar (`−1.754 ms` total incl. gaps, `−1.973 ms` device); `dense traces`: `156.9 MiB / 256.0 MiB`.
+
+#### Cold `abba` speed (`ttiom-eval abba --kind speed --rounds 3 --cold`, `ttb1`, `--spec 0`, 1 Session)
+
+| Context / Prompt | Arm A (`""`) decode med / rate | Arm B (`proj,gates,norm`) decode med / rate | `decode_tok_s_median` gain (noise, `beyond_noise`) | `decode_tok_s_rate` gain (noise, `beyond_noise`) | Prefill A / B (gain, noise) |
+|:--|:--|:--|:--|:--|:--|
+| **8K** (131,072 / 8,192) | 29.66 / 29.65 tok/s (29.63–29.67) | **31.06 / 31.05 tok/s** (31.01–31.07) | **+4.73%** (`0.12%`, **`true`**) | **+4.64%** (`0.14%`, **`true`**) | 2,039.0 / 2,028.7 tok/s (**−0.50%**, `0.10%`) |
+| **256K filled** (`fill-260096`) | 26.91 / 26.90 tok/s (26.90–26.91) | **28.05 / 28.05 tok/s** (28.05–28.06) | **+4.27%** (`0.06%`, **`true`**) | **+4.29%** (`0.11%`, **`true`**) | 1,851.2 / 1,835.8 tok/s (**−0.81%**, `0.05%`) |
+
+- Every run of both `abba` tables ran at `100.0%` Hot, `0.00 ms` stall; 8K TTFT `4.02 → 4.04 s` (`+0.50%`), 256K TTFT `140.50 → 141.68 s` (`+0.84%`), both well within `≤ 2%`.
+
+#### Non-regression (`ttb1`, median of 3 runs) and 512K 1,000-token residency
+
+| Workload | `REBASELINE` (`1d6e48f8`) | Split (`qwen4.gdn_fuse=""`) | Default (`proj,gates,norm`) | Δ vs `""` | Δ vs `REBASELINE` | `trace_used` |
+|:--|:--|--:|--:|--:|--:|--:|
+| **8K `--spec 0`** (`abba`) | 22.64 tok/s (prefill 1,853.1) | 29.66 tok/s (2,039.0) | **31.06 tok/s** (2,028.7) | **+4.73%** (−0.50% prefill) | **+37.2%** (+9.5% prefill) | 165.5 / 256 MiB |
+| **256K `--spec 0`** (`abba`) | 21.00 tok/s (prefill 1,712.4) | 26.91 tok/s (1,851.2) | **28.05 tok/s** (1,835.8) | **+4.27%** (−0.81% prefill) | **+33.6%** (+7.2% prefill) | 165.5 / 256 MiB |
+| **8K `--spec 3`** (`M_MTP`) | 37.20 tok/s (prefill 1,852.2) | 47.76 tok/s (2,028.2, accept 2.60) | **50.72 tok/s** (2,019.0, accept 2.67) | **+6.20%** (−0.45% prefill) | **+36.3%** (+9.0% prefill) | 169.1 / 256 MiB |
+| **`batch-speed` 2S** (`--spec 0`) | 39.07 tok/s (TTFT 1.17 s) | 52.33 tok/s (TTFT 1.0 s) | **54.34 tok/s** (54.23–54.36, TTFT 1.0 s) | **+3.84%** (TTFT 0%) | **+39.1%** (TTFT −14.5%) | 165.5 / 256 MiB |
+| **`batch-speed` 4S** (`--spec 0`) | 65.50 tok/s (TTFT 2.02 s) | 83.40 tok/s (TTFT 1.8 s) | **86.96 tok/s** (86.06–86.96, TTFT 1.8 s) | **+4.27%** (TTFT 0%) | **+32.8%** (TTFT −10.9%) | 165.5 / 256 MiB |
+| **512K 1,000-tok residency** | 19.47 tok/s (`free_dram` 3,345.0 MiB) | — (`GR-GATE`: 24.53 tok/s, 3,702.1 MiB) | **25.48 tok/s** (`prefill` 1,559.0, `free_dram` **3,704.1 MiB** contiguous) | — | **+30.9%** (+359.1 MiB) | 165.5 / 256 MiB |
+
+- **512K residency details (`context_length=524288`, `fill-522240.prompt.json`, `reproducible=true`, 1,000 decode tokens):** `weights = 4,540.0 MiB`, `cache_slots = 10,240`, `resident_experts = 10,240`, `resident_layers = 40.0` (`min = 40`), `319,680` Hot / `0` Host / `0` Offline picks (`100.0%` Hot), `0` promotions (`ssd_promotion_bytes = 0`), `0` evictions, `0` promotion failures, `0` errors, `free_dram = largest_free_dram_block = 3,704.1 MiB`.
+- **Commands (`ttb1`):**
+  ```sh
+  # Stage profile (repeat with --gdn-fuse none|proj|gates|norm|proj,gates,norm; twin with --profiler off)
+  TTIOM_MODEL="$M" scripts/device-run --device --ram --timeout 900 -- \
+    build/test/perf/segment_profile_qwen4 --model "$M" --mode step --segments all \
+    --context 131072 --position 8192 --position-fill jump --gdn-fuse proj,gates,norm --out "$OUT"
+  uv run --project python python -m ttiom.perf.segment_report "$OUT"
+  uv run --project python python -m ttiom.perf.stage_table "$OUT"
+  # Cold ABBA (8K; 256K adds --set context_length=262144 and --{a,b}-arg="--ids=$TTIOM_DATA_DIR/eval/fills/fill-260096.prompt.json")
+  uv run --project python ttiom-eval abba --kind speed --rounds 3 --cold \
+    --model "$M" --spec 0 --cores 16 --cap-gib default --timeout 1350 \
+    --a qwen4.gdn_fuse= --b qwen4.gdn_fuse=proj,gates,norm --out "$OUT"
+  # Reduced Long Gate (reordered) & spec-identity
+  uv run --project python ttiom-eval longgate --level reduced --class reordered --jobs 1 \
+    --model "$M" --baseline /v/data1/ttiom/longgate/baseline/9fc39965225d-e64ad2bb \
+    --set qwen4.gdn_fuse=proj,gates,norm --out "$OUT"
+  uv run --project python ttiom-eval spec-identity --contexts 8192,32768,131072 \
+    --model "$M_MTP" --spec 3 --set qwen4.gdn_fuse=proj,gates,norm --out "$OUT"
+  ```
+
 ## Speculative decoding (`014-QW4-MTP/QUALITY-BENCH`)
 
 Epic integration gate measured `2026-12-16` on clean RelWithDebInfo build `37a0a007` (`tt-metal` `e2c005851b`, `qwen4.drafter.head_vocab=98304`, `--cap-gib default` ≈ 46.8 GiB on `ttb1`; `agent_task.py` runs on `beha` with `memory.cap_mib=57344` per Round 1 Q1 a; all other runs on `ttb1`).

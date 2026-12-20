@@ -41,6 +41,7 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
         .gr_fused = recipe.gr_fused(),
         .gr_deferred_norm = recipe.gr_deferred_norm(),
         .qsa_fused = recipe.qsa_fused(),
+        .gdn_fuse = recipe.gdn_fuse(),
         .host_head_bf16 = recipe.host_head_bf16()},
     head_row_(shape.R) {
     const auto r = static_cast<std::uint32_t>(shape.R);

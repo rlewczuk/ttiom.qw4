@@ -45,15 +45,26 @@ bool env_qsa_fused() {
     return v != nullptr && std::string_view(v) == "1";
 }
 
+std::string resolve_gdn_fuse(const std::optional<std::string>& opt) {
+    if (opt.has_value()) {
+        return *opt;
+    }
+    if (const char* v = std::getenv("TTIOM_GDN_FUSE"); v != nullptr) {  // NOLINT(concurrency-mt-unsafe): test fixture
+        return v;
+    }
+    return ttiom::dense::Config{}.gdn_fuse;
+}
+
 std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const bool gr_fused = o.gr_fused.value_or(ttiom::dense::Config{}.gr_fused);
     const bool gr_deferred_norm = o.gr_deferred_norm.value_or(gr_fused && env_gr_deferred_norm());
     const bool qsa_fused = o.qsa_fused.value_or(ttiom::dense::Config{}.qsa_fused || env_qsa_fused());
+    const std::string gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     std::string key = p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") +
                       (gr_fused ? "gr_fused|" : "gr_unfused|") + (gr_deferred_norm ? "gr_deferred|" : "") +
-                      (qsa_fused ? "qsa_fused|" : "qsa_unfused|") + "sessions " + std::to_string(o.sessions) + "|C " +
-                      std::to_string(o.context_length) + "|" + o.kv_format + "|v " + std::to_string(o.verify_rows) +
-                      "|";
+                      (qsa_fused ? "qsa_fused|" : "qsa_unfused|") + "gdn_fuse=" + gdn_fuse + "|sessions " +
+                      std::to_string(o.sessions) + "|C " + std::to_string(o.context_length) + "|" + o.kv_format +
+                      "|v " + std::to_string(o.verify_rows) + "|";
     for (const int l : o.layers) {
         key += std::to_string(l) + ",";
     }
@@ -220,6 +231,7 @@ Fixture::Fixture(const FixtureOptions& o) {
     } else if (env_qsa_fused()) {
         config_.qsa_fused = true;
     }
+    config_.gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     if (!o.kv_format.empty()) {
         config_.kv_format = o.kv_format;
     }

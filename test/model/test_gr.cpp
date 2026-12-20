@@ -208,9 +208,10 @@ TEST_CASE("load: layers {0, 3} but their Engram projections, the mixer and lm_he
     CHECK_THROWS_AS((void)w.top("token_embd.weight"), std::out_of_range);
     CHECK_THROWS_AS((void)w.top("embed.weight"), std::out_of_range);
     CHECK(w.size() == uploaded);
-    // Layer 0 (GDN): GR down ×2, out_proj, in_proj_z, the Shared Expert's 3; layer 3 (QSA): GR down ×2, o, k, v, the
-    // indexer, the Shared Expert's 3; the mixer's down. Every table Entry but lm_head.
-    CHECK(sharded == 7 + 9 + 1);
+    // Layer 0 (GDN): GR down ×2, in_proj_qkv (when gdn_fuse.proj), out_proj, in_proj_z, the Shared Expert's 3; layer 3
+    // (QSA): GR down ×2, o, k, v, the indexer, the Shared Expert's 3; the mixer's down. Every table Entry but lm_head.
+    const int gdn_sharded = g.recipe->gdn_fuse().proj ? 8 : 7;
+    CHECK(sharded == gdn_sharded + 9 + 1);
     CHECK(w.has_layer(0));
     CHECK(w.has_layer(3));
     CHECK_FALSE(w.has_layer(kMissingLayer));

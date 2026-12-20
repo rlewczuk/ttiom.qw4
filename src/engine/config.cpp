@@ -115,6 +115,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"qwen4.gr.deferred_norm", Kind::boolean, false},
         // Fused QSA decode path (015-QW4-PERF/QSA).
         {"qwen4.qsa.fused", Kind::boolean, false},
+        // Fused GDN 32-row stage parts (015-QW4-PERF/GDN-WIRE; models::qwen4::gdn_fuse).
+        {"qwen4.gdn_fuse", Kind::subset, "proj,gates,norm", 0, 0, {"proj", "gates", "norm"}},
         // Drafter head vocabulary prefix in ids (0: full vocabulary); runs ceil(N / chunk_vocab) lm_head chunks.
         // Default 98,304 (3 bf16 chunks = 107,520 ids): wins at 8k (+6.56%) and 128k (+5.19%), docs/PERF.md.
         {"qwen4.drafter.head_vocab", Kind::integer, 98304, 0},

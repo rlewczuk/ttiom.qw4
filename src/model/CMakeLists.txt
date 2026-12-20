@@ -20,6 +20,8 @@ target_sources(libttiom
         dense/ffn_stages.hpp
         dense/gdn.cpp
         dense/gdn.hpp
+        dense/gdn_fuse.cpp
+        dense/gdn_fuse.hpp
         dense/gdn_state.cpp
         dense/gdn_state.hpp
         dense/gdn_tables.cpp
@@ -60,6 +62,8 @@ target_sources(libttiom
         dense/testing.hpp
         fp32.cpp
         fp32.hpp
+        gdn_fuse.cpp
+        gdn_fuse.hpp
         kv_format.cpp
         kv_format.hpp
         kv_layout.hpp

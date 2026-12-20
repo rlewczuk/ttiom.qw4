@@ -145,13 +145,15 @@ nlohmann::json reader_diag(
 // `shard:<filename>:<size>:<header_xxh3_128>` lines over all shards of the GgufSet, plus
 // `device_form=<bfp4_b|bfp8_b>`, optional Drafter identity when `drafter` is non-null (`drafter=model` when
 // `drafter == &main`, else sorted `drafter:<filename>:<size>:<header_xxh3_128>` lines), `gr_fused=<0|1>`,
-// `gr_deferred_norm=<0|1>`, and `qsa_fused=<0|1>`, joined by '\n'.
+// `gr_deferred_norm=<0|1>`, `qsa_fused=<0|1>`, and optional `gdn_fuse=<non-exact parts>` (omitted when no non-Exact GDN
+// part is enabled), joined by '\n'.
 std::string kv_identity(
     const GgufSet& main,
     moe::DeviceMode mode,
     const GgufSet* drafter = nullptr,
     bool gr_fused = false,
     bool gr_deferred_norm = false,
-    bool qsa_fused = false);
+    bool qsa_fused = false,
+    std::string_view gdn_fuse = "");
 
 }  // namespace ttiom::engine
