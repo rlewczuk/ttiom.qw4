@@ -110,13 +110,15 @@ std::unique_ptr<HotExpertFfn> scan_ffn(
     const ttiom::moe::MoeShape& shape,
     int max_rows,
     std::span<const std::uint16_t> slots,
-    ttiom::moe::HotKernel hot = &ttiom::ops::mxfp4_matmul);
+    ttiom::moe::HotKernel hot = &ttiom::ops::mxfp4_matmul,
+    bool fused_experts = true);
 // The same for a placement's per-layer Hot experts (MoeOptions::forced's form): slots[l] = hot[l].size().
 std::unique_ptr<HotExpertFfn> scan_ffn(
     const ttiom::moe::MoeShape& shape,
     int max_rows,
     const std::vector<std::vector<int>>& hot,
-    ttiom::moe::HotKernel kernel = &ttiom::ops::mxfp4_matmul);
+    ttiom::moe::HotKernel kernel = &ttiom::ops::mxfp4_matmul,
+    bool fused_experts = true);
 
 // Per call: DEVEXP's fp32 emulation of the routed output of all its picks at `layer` (on x_device, else x), on the
 // GgufSet's weights at the shape's dims and clamp; the experts the calls pick decoded

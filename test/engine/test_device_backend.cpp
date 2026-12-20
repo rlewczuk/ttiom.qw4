@@ -291,6 +291,8 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.moe.reproducible);
         CHECK(p.moe.overlap);
         CHECK(p.moe.host_fill);
+        CHECK(p.moe.fused_experts);
+        CHECK(p.dense.moe_fused_experts);
         CHECK_FALSE(p.moe.forced.has_value());
         CHECK_FALSE(p.debug);
         CHECK(p.breakdown);
@@ -320,6 +322,7 @@ TEST_SUITE("device") {
             "memory.lock_host_variants=false",
             "memory.cap_mib=2048",
             "moe.host_fill=false",
+            "moe.fused_experts=false",
             "cache.budget_mib=0",
             "cache.reserve_mib=100",
             "cache.write_kib=128",
@@ -392,6 +395,8 @@ TEST_SUITE("device") {
         CHECK(p.moe.reproducible);
         CHECK(p.moe.overlap);
         CHECK_FALSE(p.moe.host_fill);
+        CHECK_FALSE(p.moe.fused_experts);
+        CHECK_FALSE(p.dense.moe_fused_experts);
         CHECK(p.debug);
         CHECK_FALSE(p.breakdown);
         CHECK(p.sync_segments);
@@ -761,29 +766,39 @@ TEST_SUITE("device") {
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, true);
         const std::string id_qsa_fused =
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, true);
+        const std::string id_moe_fused =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", true);
 
         CHECK(id_bfp4.starts_with("shard:single.gguf:"));
         CHECK(id_bfp4.find("\ndevice_form=bfp4_b\n") != std::string::npos);
         CHECK(id_bfp4.find("\ngr_fused=0\n") != std::string::npos);
         CHECK(id_bfp4.find("\ngr_deferred_norm=0\n") != std::string::npos);
-        CHECK(id_bfp4.ends_with("\nqsa_fused=0"));
+        CHECK(id_bfp4.find("\nqsa_fused=0\n") != std::string::npos);
+        CHECK(id_bfp4.ends_with("\nmoe_fused_experts=0"));
         CHECK(id_bfp8.find("\ndevice_form=bfp8_b\n") != std::string::npos);
         CHECK(id_bfp8.find("\ngr_fused=0\n") != std::string::npos);
         CHECK(id_bfp8.find("\ngr_deferred_norm=0\n") != std::string::npos);
-        CHECK(id_bfp8.ends_with("\nqsa_fused=0"));
+        CHECK(id_bfp8.find("\nqsa_fused=0\n") != std::string::npos);
+        CHECK(id_bfp8.ends_with("\nmoe_fused_experts=0"));
         CHECK(id_gr_fused.find("\ngr_fused=1\n") != std::string::npos);
         CHECK(id_gr_fused.find("\ngr_deferred_norm=0\n") != std::string::npos);
-        CHECK(id_gr_fused.ends_with("\nqsa_fused=0"));
+        CHECK(id_gr_fused.find("\nqsa_fused=0\n") != std::string::npos);
+        CHECK(id_gr_fused.ends_with("\nmoe_fused_experts=0"));
         CHECK(id_gr_deferred.find("\ngr_fused=1\n") != std::string::npos);
         CHECK(id_gr_deferred.find("\ngr_deferred_norm=1\n") != std::string::npos);
-        CHECK(id_gr_deferred.ends_with("\nqsa_fused=0"));
+        CHECK(id_gr_deferred.find("\nqsa_fused=0\n") != std::string::npos);
+        CHECK(id_gr_deferred.ends_with("\nmoe_fused_experts=0"));
         CHECK(id_qsa_fused.find("\ngr_fused=0\n") != std::string::npos);
         CHECK(id_qsa_fused.find("\ngr_deferred_norm=0\n") != std::string::npos);
-        CHECK(id_qsa_fused.ends_with("\nqsa_fused=1"));
+        CHECK(id_qsa_fused.find("\nqsa_fused=1\n") != std::string::npos);
+        CHECK(id_qsa_fused.ends_with("\nmoe_fused_experts=0"));
+        CHECK(id_moe_fused.find("\nqsa_fused=0\n") != std::string::npos);
+        CHECK(id_moe_fused.ends_with("\nmoe_fused_experts=1"));
         CHECK(id_bfp4 != id_bfp8);
         CHECK(id_bfp4 != id_gr_fused);
         CHECK(id_gr_fused != id_gr_deferred);
         CHECK(id_bfp4 != id_qsa_fused);
+        CHECK(id_bfp4 != id_moe_fused);
         CHECK(id_sharded.find("shard:m-00001-of-00002.gguf:") != std::string::npos);
         CHECK(id_sharded.find("shard:m-00002-of-00002.gguf:") != std::string::npos);
         CHECK(id_sharded.find("shard:m-00001-of-00002.gguf:") < id_sharded.find("shard:m-00002-of-00002.gguf:"));
@@ -799,6 +814,7 @@ TEST_SUITE("device") {
             ttiom::engine::detail::prompt_cache_ns(id_gr_deferred, "", 2) !=
             ttiom::engine::detail::prompt_cache_ns(id_gr_fused, "", 2));
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_qsa_fused, "", 2) != ns_base);
+        CHECK(ttiom::engine::detail::prompt_cache_ns(id_moe_fused, "", 2) != ns_base);
 
         // Drafter namespace inputs: spec 0 vs 3, two --drafter files, drafter=model vs --drafter, and spec 1 vs 3
         // equality.
@@ -820,7 +836,8 @@ TEST_SUITE("device") {
         CHECK(id_model.find("\ndrafter=model\n") != std::string::npos);
         CHECK(id_model.find("\ngr_fused=0\n") != std::string::npos);
         CHECK(id_model.find("\ngr_deferred_norm=0\n") != std::string::npos);
-        CHECK(id_model.ends_with("\nqsa_fused=0"));
+        CHECK(id_model.find("\nqsa_fused=0\n") != std::string::npos);
+        CHECK(id_model.ends_with("\nmoe_fused_experts=0"));
         CHECK(id_file_a.find("\ndrafter:drafter_a.gguf:") != std::string::npos);
 
         // spec 0 uses format 2 and no drafter identity; spec 1 and spec 3 both use format 4 and the same identity.
@@ -862,6 +879,19 @@ TEST_SUITE("device") {
             ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
     }
 
+    TEST_CASE("kv_identity: prompt_cache::Store does not restore across moe.fused_experts=false and true") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const std::string id_false =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false);
+        const std::string id_true =
+            ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", true);
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_false, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
+    }
+
     TEST_CASE("kv_identity: gdn_fuse adds non-Exact parts only; Exact-only differences keep the same namespace") {
         namespace pc = ttiom::prompt_cache;
         const ttiom::test::TempDir tmp;
@@ -886,11 +916,11 @@ TEST_SUITE("device") {
 
         CHECK(id_none.find("gdn_fuse=") == std::string::npos);
         CHECK(id_gates == id_none);
-        CHECK(id_proj.ends_with("\ngdn_fuse=proj"));
+        CHECK(id_proj.find("\ngdn_fuse=proj\n") != std::string::npos);
         CHECK(id_proj_gates == id_proj);
-        CHECK(id_norm.ends_with("\ngdn_fuse=norm"));
+        CHECK(id_norm.find("\ngdn_fuse=norm\n") != std::string::npos);
         CHECK(id_gates_norm == id_norm);
-        CHECK(id_all.ends_with("\ngdn_fuse=proj,norm"));
+        CHECK(id_all.find("\ngdn_fuse=proj,norm\n") != std::string::npos);
         CHECK(id_proj_norm == id_all);
 
         const pc::Key ns_none = ttiom::engine::detail::prompt_cache_ns(id_none, "", 2);

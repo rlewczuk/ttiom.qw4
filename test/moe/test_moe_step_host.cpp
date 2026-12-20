@@ -2288,3 +2288,142 @@ TEST_CASE("MOE: budget 0 with a Drafter zeroes the shared Hot sum on backbone la
     Driver{.step = *step, .world = &world}.run(Mode::Decode, 0, 1);
     CHECK(world.count("zero_hot 32") == 40);
 }
+
+TEST_CASE("MOE: fused_l1_in and fused_l1_out gating across residency, format, all_cold, and fused_experts") {
+    const auto make_prepared = [](CardPlacement pl, bool is_mxfp4, MoeOptions opt) {
+        World world;
+        world.is_mxfp4 = is_mxfp4;
+        placement::UsageProfile profile = load_profile();
+        auto policy = std::make_unique<RecordingPolicy>(world, std::vector<CardPlacement>{std::move(pl)});
+        auto step =
+            ttiom::moe::testing::make(make_backend(world), kShape, std::move(policy), profile, nullptr, std::move(opt));
+        ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+        return std::pair{step->fused_l1_in(), step->fused_l1_out()};
+    };
+
+    // All-Hot MXFP4 with fused_experts=true enables both L1 input and output.
+    {
+        const auto [in_l1, out_l1] = make_prepared(uniform(384), true, MoeOptions{.fused_experts = true});
+        CHECK(in_l1);
+        CHECK(out_l1);
+    }
+    // Partial residency (one Backbone layer short of experts): L1 input stays on, L1 output falls back to DRAM.
+    {
+        CardPlacement partial = uniform(384);
+        partial.slots[17] = 383;
+        const auto [in_l1, out_l1] = make_prepared(std::move(partial), true, MoeOptions{.fused_experts = true});
+        CHECK(in_l1);
+        CHECK_FALSE(out_l1);
+    }
+    // Non-MXFP4 (bfp8_b): both L1 handoffs disabled.
+    {
+        const auto [in_l1, out_l1] = make_prepared(uniform(384), false, MoeOptions{.fused_experts = true});
+        CHECK_FALSE(in_l1);
+        CHECK_FALSE(out_l1);
+    }
+    // moe.reproducible_tier=host (all_cold=true): both L1 handoffs disabled.
+    {
+        MoeOptions opt;
+        opt.reproducible = true;
+        opt.all_cold = true;
+        opt.fused_experts = true;
+        const auto [in_l1, out_l1] = make_prepared(uniform(384), true, std::move(opt));
+        CHECK_FALSE(in_l1);
+        CHECK_FALSE(out_l1);
+    }
+    // moe.fused_experts=false: both L1 handoffs disabled.
+    {
+        const auto [in_l1, out_l1] = make_prepared(uniform(384), true, MoeOptions{.fused_experts = false});
+        CHECK_FALSE(in_l1);
+        CHECK_FALSE(out_l1);
+    }
+}
+
+TEST_CASE("MOE: hot_phase L1 vs DRAM, v == 0 copy_hot reshard, and cold_phase add_cold_to_l1 gating") {
+    Rig rig({uniform(384)});
+    rig.world.is_mxfp4 = true;
+    rig.world.hot_variants = 2;
+    rig.world.hot_variant = 1;
+    rig.world.slot = [](int, int e) { return e; };
+
+    const tt::tt_metal::TensorSpec dram_spec(
+        ttnn::Shape({1, 1, static_cast<std::uint32_t>(kDecodeRows), static_cast<std::uint32_t>(kDim)}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+    const tt::tt_metal::TensorSpec live_spec(
+        ttnn::Shape({1}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::UINT32, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+    const ttnn::Tensor x_dram =
+        ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
+    const ttnn::Tensor x_l1 =
+        ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
+    ttnn::Tensor out_l1 = ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
+    const ttnn::Tensor live_rows = ttnn::Tensor::from_vector(std::vector<std::uint32_t>{1U}, live_spec);
+
+    // Compact variant (v = 1): hot_phase feeds x_l1, out_l1, and live_rows directly; no copy_hot.
+    rig.world.enqueues.clear();
+    rig.world.log.clear();
+    rig.step->hot(ttiom::dense::MoeDeviceInput{
+        .layer = 0, .x = x_dram, .chunk = 0, .variant = 1, .live_rows = &live_rows, .x_l1 = &x_l1, .out_l1 = &out_l1});
+    REQUIRE(rig.world.enqueues.size() == 1);
+    CHECK(rig.world.enqueues[0].x_ptr == &x_l1);
+    CHECK(rig.world.enqueues[0].out_ptr == &out_l1);
+    CHECK(rig.world.enqueues[0].live_rows_ptr == &live_rows);
+    CHECK(rig.world.count("copy_hot 32") == 0);
+
+    // Scan fallback (v = 0) with out_l1 != nullptr: enqueues DRAM x -> hot_sum(32, 0), then copy_hot into out_l1.
+    rig.world.enqueues.clear();
+    rig.world.log.clear();
+    rig.step->hot(ttiom::dense::MoeDeviceInput{
+        .layer = 0, .x = x_dram, .chunk = 0, .variant = 0, .live_rows = &live_rows, .x_l1 = &x_l1, .out_l1 = &out_l1});
+    REQUIRE(rig.world.enqueues.size() == 1);
+    CHECK(rig.world.enqueues[0].x_ptr == &x_dram);
+    CHECK(rig.world.enqueues[0].sum_R == kDecodeRows);
+    CHECK(rig.world.enqueues[0].out_ptr != &out_l1);
+    CHECK(rig.world.count("copy_hot 32") == 1);
+
+    // cold_phase with routed_l1 != nullptr:
+    // - All-Hot picks (cold_started == false): no add_cold_to_l1.
+    const std::vector<std::int32_t> tokens{1};
+    const ttiom::dense::Step step{
+        .mode = Mode::Decode, .tokens = tokens, .start_pos = 0, .logits = ttiom::dense::Logits::None};
+    const std::vector<std::int32_t> picks{0, 1, 2, 3, 4, 5};
+    const std::vector<float> weights{0.2F, 0.2F, 0.2F, 0.2F, 0.1F, 0.1F};
+    const std::vector<bfloat16> x_host(kDim, bfloat16(1.0F));
+    const ttiom::dense::MoeInput in_l1{
+        .step = step,
+        .layer = 0,
+        .rows = 1,
+        .k = kK,
+        .picks = picks,
+        .weights = weights,
+        .x_host = [&x_host] { return std::span<const bfloat16>(x_host); },
+        .routed_l1 = &out_l1};
+    rig.world.log.clear();
+    rig.step->begin(step);
+    CHECK(rig.step->route(in_l1) == 1);
+    rig.step->cold(in_l1);
+    CHECK(rig.world.count("add_cold_to_l1 32") == 0);
+    rig.step->end(step);
+
+    // - Startup-transient Cold pick (slot == -1 for expert 0, cold_started == true) with routed_l1 != nullptr:
+    //   cold_phase folds Cold sum into routed_l1 via add_cold_to_l1.
+    rig.world.slot = [](int, int e) { return e == 0 ? -1 : e; };
+    rig.world.log.clear();
+    rig.step->begin(step);
+    (void)rig.step->route(in_l1);
+    rig.step->cold(in_l1);
+    CHECK(rig.world.count("add_cold_to_l1 32") == 1);
+    rig.step->end(step);
+
+    // - Cold pick with routed_l1 == nullptr (DRAM path): no add_cold_to_l1.
+    ttiom::dense::MoeInput in_dram = in_l1;
+    in_dram.routed_l1 = nullptr;
+    rig.world.log.clear();
+    rig.step->begin(step);
+    (void)rig.step->route(in_dram);
+    rig.step->cold(in_dram);
+    CHECK(rig.world.count("add_cold_to_l1 32") == 0);
+    rig.step->end(step);
+}

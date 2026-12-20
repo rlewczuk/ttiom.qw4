@@ -32,7 +32,12 @@ public:
     // Fixed buffers for the 32-row shape and for max_rows rows with shape.k picks each (max_rows:
     // dense::Config::chunk_tokens, DENSE's prefill rows; a multiple of 32), at the shape's dims (multiples of 64) and
     // clamp (swiglu_limit; 0: none), its GEMMs on hot (the DeviceForm's).
-    HotExpertFfn(ttnn::MeshDevice& device, const moe::MoeShape& shape, moe::HotKernel hot, int max_rows);
+    HotExpertFfn(
+        ttnn::MeshDevice& device,
+        const moe::MoeShape& shape,
+        moe::HotKernel hot,
+        int max_rows,
+        bool fused_experts = false);
     HotExpertFfn(const HotExpertFfn&) = delete;
     HotExpertFfn& operator=(const HotExpertFfn&) = delete;
     ~HotExpertFfn();
@@ -84,10 +89,21 @@ public:
     // variant: at R = 32 the one write_picks chose (another reads the other variant's stale tables); below
     // variants(layer), 0 at max_rows, else std::out_of_range. Both variants give the same bits.
     void enqueue(
-        int layer, const SlotTensors& slots, const ttnn::Tensor& x, ttnn::Tensor& out, int set = 0, int variant = 0);
+        int layer,
+        const SlotTensors& slots,
+        const ttnn::Tensor& x,
+        ttnn::Tensor& out,
+        int set = 0,
+        int variant = 0,
+        const ttnn::Tensor* live_rows = nullptr);
     // write_picks + enqueue at variant(layer), for tests and eager callers.
     void run(
-        int layer, const SlotTensors& slots, const ttnn::Tensor& x, std::span<const HotPick> picks, ttnn::Tensor& out);
+        int layer,
+        const SlotTensors& slots,
+        const ttnn::Tensor& x,
+        std::span<const HotPick> picks,
+        ttnn::Tensor& out,
+        const ttnn::Tensor* live_rows = nullptr);
 
 private:
     struct State;

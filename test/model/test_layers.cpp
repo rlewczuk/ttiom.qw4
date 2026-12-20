@@ -496,6 +496,8 @@ public:
     void begin(const ttiom::dense::Step& s) override { inner_.begin(s); }
     void end(const ttiom::dense::Step& s) override { inner_.end(s); }
     int variants(int layer) const override { return inner_.variants(layer); }
+    bool fused_l1_in() const override { return inner_.fused_l1_in(); }
+    bool fused_l1_out() const override { return inner_.fused_l1_out(); }
     int route(const ttiom::dense::MoeInput& in) override {
         std::set<std::int32_t> uniq(in.picks.begin(), in.picks.end());
         const int v = inner_.route(in);
@@ -534,6 +536,8 @@ TEST_SUITE("wide_compact") {
                     .moe_shape();
             tmp = std::make_unique<ttiom::test::TempDir>();
             ttiom::test::moe::MoeStepOptions mo;
+            // Asserts bitwise equality against LoFi ScopedForceScan (legacy path only).
+            mo.moe.fused_experts = false;
             mo.placement.profile.shipped = ttiom::test::moe::write_uniform_profile(
                 tmp->path("WIDE-COMPACT-uniform.profile"), shape.backbone_layers, shape.experts, shape.k);
             kit = ttiom::test::moe::kit_or_skip(model, shape, mo);

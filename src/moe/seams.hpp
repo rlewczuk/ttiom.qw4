@@ -42,7 +42,13 @@ public:
     virtual int variant(int layer) const = 0;   // the last 32-row write_picks' choice
     virtual void invalidate_compact(int /*layer*/) {}
     virtual void enqueue(
-        int layer, const SlotTensors& slots, const ttnn::Tensor& x, ttnn::Tensor& out, int set, int variant) = 0;
+        int layer,
+        const SlotTensors& slots,
+        const ttnn::Tensor& x,
+        ttnn::Tensor& out,
+        int set,
+        int variant,
+        const ttnn::Tensor* live_rows = nullptr) = 0;
 };
 
 class ColdSeam {  // host::HostKernel
@@ -136,6 +142,8 @@ public:
     virtual void write_cold(int R, int first_row, int rows, std::span<const float> src) = 0;
     virtual void combine(int R, int chunk, ttnn::Tensor& out) = 0;  // device: out = Hot sum + tilized staging, one add
     virtual void copy_hot(int R, int chunk, ttnn::Tensor& out) { combine(R, chunk, out); }  // device: out = Hot sum
+    // device (eager startup transient): fold Cold staging into Direct16c L1 routed_l1.
+    virtual void add_cold_to_l1(int /*R*/, ttnn::Tensor& /*routed_l1*/) {}
     virtual void wait_device() = 0;  // host: CQ0's work so far has finished
     virtual const ttnn::Tensor* slot_map() const = 0;
     virtual const ttnn::Tensor* eligibility() const = 0;
@@ -150,6 +158,7 @@ public:
     virtual void bind(ttnn::MeshDevice& /*device*/) {}  // the public prepare(), before the rest
     // The Coded Pack's expert layers and count, and the picks per token (k) of its inference config.
     virtual placement::TraceDims dims() const = 0;
+    virtual bool is_mxfp4() const { return false; }
     virtual std::unique_ptr<HotSeam> make_hot(int max_rows) = 0;
     virtual std::unique_ptr<ColdSeam> make_cold(int max_rows) = 0;
     // chunk_sets: the chunk shape's Hot sums, W_max (1 without Prefill Sweeps).

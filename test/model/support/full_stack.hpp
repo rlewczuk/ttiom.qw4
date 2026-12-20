@@ -70,14 +70,15 @@ struct FullStackOptions {
     int sessions = 1;
     std::int64_t context_length = 8'192;
     int chunk_tokens = 2'048;
-    int sweep_tokens = 0;                    // dense::Config::sweep_tokens; 0: the chunk (no sweep)
-    int verify_rows = 0;                     // dense::Config::verify_rows; 0: no Verify Windows
-    std::optional<std::string> fp32{};       // qwen4.fp32 in Config::model_keys; nullopt: the registry default
-    std::optional<std::string> kv_format{};  // qwen4.kv_format likewise
-    std::optional<bool> gr_fused{};          // dense::Config::gr_fused; nullopt: Config default (true)
-    std::optional<bool> gr_deferred_norm{};  // dense::Config::gr_deferred_norm; nullopt: TTIOM_GR_DEFERRED_NORM == "1"
-    std::optional<bool> qsa_fused{};         // dense::Config::qsa_fused; nullopt: Config default (false)
-    std::optional<std::string> gdn_fuse{};   // dense::Config::gdn_fuse; nullopt: TTIOM_GDN_FUSE or Config default
+    int sweep_tokens = 0;                     // dense::Config::sweep_tokens; 0: the chunk (no sweep)
+    int verify_rows = 0;                      // dense::Config::verify_rows; 0: no Verify Windows
+    std::optional<std::string> fp32{};        // qwen4.fp32 in Config::model_keys; nullopt: the registry default
+    std::optional<std::string> kv_format{};   // qwen4.kv_format likewise
+    std::optional<bool> gr_fused{};           // dense::Config::gr_fused; nullopt: Config default (true)
+    std::optional<bool> gr_deferred_norm{};   // dense::Config::gr_deferred_norm; nullopt: TTIOM_GR_DEFERRED_NORM == "1"
+    std::optional<bool> qsa_fused{};          // dense::Config::qsa_fused; nullopt: Config default (false)
+    std::optional<std::string> gdn_fuse{};    // dense::Config::gdn_fuse; nullopt: TTIOM_GDN_FUSE or Config default
+    std::optional<bool> moe_fused_experts{};  // dense::Config::moe_fused_experts; nullopt: Config default (true)
     std::optional<int> drafter_head_vocab{};
     std::filesystem::path model_path{};  // empty: TTIOM_MODEL
     const GgufSet* drafter = nullptr;    // optional Drafter GgufSet (outlives FullStack)

@@ -271,25 +271,6 @@ moe::MoeStepOptions forced(std::vector<int> (*placement)(int)) {
     return {.moe = {.forced = moe::forced_placement(shape(), per_layer(placement))}};
 }
 
-// One Driver per (set, layer) with its programs at both R, made before the MoeStep (whose prepare allocates the
-// Expert Cache last); destroyed after it.
-struct Drivers {
-    std::vector<std::tuple<std::size_t, int, std::unique_ptr<t::Driver>>> all;
-};
-
-std::unique_ptr<Drivers> make_drivers() {
-    auto d = std::make_unique<Drivers>();
-    for (std::size_t si = 0; si < sets().size(); ++si) {
-        for (const int l : sets()[si].layers) {
-            auto driver = std::make_unique<t::Driver>(fixture(), sets()[si].set, l);
-            (void)driver->program(t::kDecodeR);
-            (void)driver->program(t::kChunkR);
-            d->all.emplace_back(si, l, std::move(driver));
-        }
-    }
-    return d;
-}
-
 // ---- The emulation: per (set, layer), per call, once per binary
 
 const std::vector<float>& emulated(std::size_t si, int layer, std::size_t ci) {
@@ -416,104 +397,108 @@ void check_emulation(const char* name, const Run& run, double bound, bool check_
     std::clog << "\n";
 }
 
-// Driver phase: each (set, layer)'s schedules through Driver::run with the MoeStep as moe_hook.
-void driver_phase(const char* name, MoeStep& m, Drivers& drivers, const Run& run) {
+// Driver phase: each (set, layer)'s schedules through Driver::run with the MoeStep as moe_hook, one Driver at a time
+// so persistent L1 handoff buffers of Program(32) never stack across 7 simultaneous Programs.
+void driver_phase(const char* name, MoeStep& m, const Run& run) {
     std::size_t steps = 0, differing = 0;
     std::string misses;
-    for (auto& [si, l, dp] : drivers.all) {
-        t::Driver& d = *dp;
-        const std::size_t set = si;
-        const int layer = l;
-        CAPTURE(layer);
-        for (const t::Schedule& s : sets()[set].schedules) {
-            d.moe_hook = &m;
-            const auto got = d.run(
-                s,
-                {},
-                [&](t::StepContext& c) {
-                    q::Buffers& b = c.program.buffers();
-                    const int R = b.R();
-                    const std::size_t ci = call_index(set, layer, c.first, c.rows);
-                    const Call& call = calls(set, layer)[ci];
-                    c.write(b.ffn_x, c.golden_padded("ffn.x"));
-                    // The end of segment A_L: at R 32 the router's matmul also gives the Shared Expert's g
-                    // (router.cpp); its picks are not used, the golden ones are.
-                    c.program.slots().router->run(layer);
-                    const ttiom::dense::MoeInput in{
-                        .step = c.step,
-                        .layer = layer,
-                        .rows = c.rows,
-                        .k = top_k(),
-                        .picks = call.picks,
-                        .weights = call.weights,
-                        .x_host = [&call] { return std::span<const bfloat16>(call.x_bf16); }};
-                    m.begin(c.step);
-                    d.env(R).variant = m.route(in);          // segment B_L's variant, as LayerStack::run passes it
-                    c.program.segment_b(layer, d.hooks(R));  // the Shared Expert, then the Hot Experts on moe_x()
-                    m.cold(in);
-                    // Program::ffn_tail's first two steps (its third, gr_write_ffn, is GR's).
-                    d.hooks(R).moe_combine(layer, b.routed);
-                    c.point("routed.out", b.routed);
-                    c.program.slots().ffn_combine->run(layer);
-                    c.point("ffn.y", b.ffn_y);
-                    m.end(c.step);
-                    if (c.step.mode == Mode::Prefill) {
-                        m.end_prompt(0);
-                    }
-                    const std::vector<float> routed = moe::valid_rows(t::read_floats(b.routed), c.rows, dim());
-                    const std::vector<float>& direct = run.out.at({set, layer})[ci];
-                    ++steps;
-                    if (routed.size() != direct.size() ||
-                        std::memcmp(routed.data(), direct.data(), routed.size() * sizeof(float)) != 0) {
-                        ++differing;
-                        FAIL_CHECK(
-                            call.what << ": routed.out differs from the direct phase's (rel L2 "
-                                      << rel_l2(routed, direct) << ")");
-                    }
-                },
-                kPoints);
-            d.moe_hook = nullptr;
-            t::expect_compared(d, got, s, kPoints);
+    for (std::size_t si = 0; si < sets().size(); ++si) {
+        for (const int l : sets()[si].layers) {
+            t::Driver d(fixture(), sets()[si].set, l);
+            const std::size_t set = si;
+            const int layer = l;
+            CAPTURE(layer);
+            for (const t::Schedule& s : sets()[set].schedules) {
+                d.moe_hook = &m;
+                const auto got = d.run(
+                    s,
+                    {},
+                    [&](t::StepContext& c) {
+                        q::Buffers& b = c.program.buffers();
+                        const int R = b.R();
+                        const std::size_t ci = call_index(set, layer, c.first, c.rows);
+                        const Call& call = calls(set, layer)[ci];
+                        c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                        // The end of segment A_L: at R 32 the router's matmul also gives the Shared Expert's g
+                        // (router.cpp); its picks are not used, the golden ones are.
+                        c.program.slots().router->run(layer);
+                        const ttiom::dense::MoeInput in{
+                            .step = c.step,
+                            .layer = layer,
+                            .rows = c.rows,
+                            .k = top_k(),
+                            .picks = call.picks,
+                            .weights = call.weights,
+                            .x_host = [&call] { return std::span<const bfloat16>(call.x_bf16); }};
+                        m.begin(c.step);
+                        d.env(R).variant = m.route(in);          // segment B_L's variant, as LayerStack::run passes it
+                        c.program.segment_b(layer, d.hooks(R));  // the Shared Expert, then the Hot Experts on moe_x()
+                        m.cold(in);
+                        // Program::ffn_tail's first two steps (its third, gr_write_ffn, is GR's).
+                        d.hooks(R).moe_combine(layer, b.routed);
+                        c.point("routed.out", b.routed);
+                        c.program.slots().ffn_combine->run(layer);
+                        c.point("ffn.y", b.ffn_y);
+                        m.end(c.step);
+                        if (c.step.mode == Mode::Prefill) {
+                            m.end_prompt(0);
+                        }
+                        const std::vector<float> routed = moe::valid_rows(t::read_floats(b.routed), c.rows, dim());
+                        const std::vector<float>& direct = run.out.at({set, layer})[ci];
+                        ++steps;
+                        if (routed.size() != direct.size() ||
+                            std::memcmp(routed.data(), direct.data(), routed.size() * sizeof(float)) != 0) {
+                            ++differing;
+                            FAIL_CHECK(
+                                call.what << ": routed.out differs from the direct phase's (rel L2 "
+                                          << rel_l2(routed, direct) << ")");
+                        }
+                    },
+                    kPoints);
+                d.moe_hook = nullptr;
+                t::expect_compared(d, got, s, kPoints);
 
-            // ffn.y against emulated routed + sigmoid(golden shared.gate) · golden shared.out, by position.
-            std::map<std::int64_t, std::pair<std::size_t, int>> at;  // position → (call, row)
-            const std::vector<Call>& cs = calls(set, layer);
-            for (std::size_t ci = 0; ci < cs.size(); ++ci) {
-                for (int r = 0; r < cs[ci].rows; ++r) {
-                    at.emplace(cs[ci].first + r, std::pair{ci, r});
+                // ffn.y against emulated routed + sigmoid(golden shared.gate) · golden shared.out, by position.
+                std::map<std::int64_t, std::pair<std::size_t, int>> at;  // position → (call, row)
+                const std::vector<Call>& cs = calls(set, layer);
+                for (std::size_t ci = 0; ci < cs.size(); ++ci) {
+                    for (int r = 0; r < cs[ci].rows; ++r) {
+                        at.emplace(cs[ci].first + r, std::pair{ci, r});
+                    }
                 }
-            }
-            const t::Captured& y = got.at("ffn.y");
-            t::Captured want{.positions = y.positions, .values = {}, .width = y.width};
-            const auto w = static_cast<std::size_t>(dim());
-            REQUIRE(y.width == dim());
-            for (const std::int64_t p : y.positions) {
-                const auto [ci, r] = at.at(p);
-                const std::vector<float>& emu = emulated(set, layer, ci);
-                const float gate = d.golden().rows(layer, "shared.gate", p, 1).data.at(0);
-                const std::vector<float> out = d.golden().rows(layer, "shared.out", p, 1).data;
-                const double sg = 1.0 / (1.0 + std::exp(-static_cast<double>(gate)));
-                for (std::size_t i = 0; i < w; ++i) {
-                    want.values.push_back(static_cast<float>(
-                        static_cast<double>(emu[(static_cast<std::size_t>(r) * w) + i]) + (sg * out[i])));
+                const t::Captured& y = got.at("ffn.y");
+                t::Captured want{.positions = y.positions, .values = {}, .width = y.width};
+                const auto w = static_cast<std::size_t>(dim());
+                REQUIRE(y.width == dim());
+                for (const std::int64_t p : y.positions) {
+                    const auto [ci, r] = at.at(p);
+                    const std::vector<float>& emu = emulated(set, layer, ci);
+                    const float gate = d.golden().rows(layer, "shared.gate", p, 1).data.at(0);
+                    const std::vector<float> out = d.golden().rows(layer, "shared.out", p, 1).data;
+                    const double sg = 1.0 / (1.0 + std::exp(-static_cast<double>(gate)));
+                    for (std::size_t i = 0; i < w; ++i) {
+                        want.values.push_back(static_cast<float>(
+                            static_cast<double>(emu[(static_cast<std::size_t>(r) * w) + i]) + (sg * out[i])));
+                    }
                 }
-            }
-            for (const t::BucketResult& bk : t::compare_buckets(d.report(), s, layer, "ffn.y", y, want)) {
-                std::optional<double> bound;
-                if (bk.c) {
-                    bound = std::max(t::kPointFloor, t::kPointFactor * bk.c->rel_l2);
-                }
-                const bool miss = !bound || !(bk.metrics.rel_l2 <= *bound) || !bk.metrics.nonfinite_equal;
-                const std::string line = t::report_line(
-                                             std::string(name) + " " + d.report().set() + " L" + std::to_string(layer) +
-                                                 " ffn.y vs emulated " + shape_name(bk.shape),
-                                             bk.metrics,
-                                             bk.c,
-                                             bound) +
-                                         (bk.c ? "" : " [no c]") + (miss ? "  MISS" : "");
-                std::clog << line << "\n";
-                if (miss) {
-                    misses += "\n  " + line;
+                for (const t::BucketResult& bk : t::compare_buckets(d.report(), s, layer, "ffn.y", y, want)) {
+                    std::optional<double> bound;
+                    if (bk.c) {
+                        bound = std::max(t::kPointFloor, t::kPointFactor * bk.c->rel_l2);
+                    }
+                    const bool miss = !bound || !(bk.metrics.rel_l2 <= *bound) || !bk.metrics.nonfinite_equal;
+                    const std::string line =
+                        t::report_line(
+                            std::string(name) + " " + d.report().set() + " L" + std::to_string(layer) +
+                                " ffn.y vs emulated " + shape_name(bk.shape),
+                            bk.metrics,
+                            bk.c,
+                            bound) +
+                        (bk.c ? "" : " [no c]") + (miss ? "  MISS" : "");
+                    std::clog << line << "\n";
+                    if (miss) {
+                        misses += "\n  " + line;
+                    }
                 }
             }
         }
@@ -527,9 +512,7 @@ void driver_phase(const char* name, MoeStep& m, Drivers& drivers, const Run& run
 
 Run run_placement(const char* name, const moe::MoeStepOptions& options, HotExpertFfn* hot_ffn, bool driver) {
     const auto t0 = Clock::now();
-    // Every device buffer but the Expert Cache first: the direct calls, the drivers' programs.
     (void)direct_calls();
-    std::unique_ptr<Drivers> drivers = driver ? make_drivers() : nullptr;
     Run run;
     auto k = kit(options);
     MoeStep& m = k->step();
@@ -538,12 +521,12 @@ Run run_placement(const char* name, const moe::MoeStepOptions& options, HotExper
     const double prepared = seconds_since(t0);
     direct_phase(name, m, *k, hot_ffn, run);
     const double direct = seconds_since(t0);
-    if (drivers) {
-        driver_phase(name, m, *drivers, run);
+    if (driver) {
+        driver_phase(name, m, run);
     }
     std::clog << "qwen4_moe_direct " << name << ": prepare+load " << prepared << " s, direct phase "
               << direct - prepared << " s, driver phase " << seconds_since(t0) - direct << " s\n";
-    k.reset();  // before the drivers: the Expert Cache is the last allocation
+    k.reset();
     return run;
 }
 

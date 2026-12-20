@@ -246,6 +246,7 @@ const std::set<std::string> engine_keys = {
     "memory.lock_host_variants",
     "memory.cap_mib",
     "moe.host_fill",
+    "moe.fused_experts",
     "moe.skip.candidates",
     "moe.skip.threshold",
     "moe.skip.layer_thresholds",
@@ -415,6 +416,9 @@ TEST_SUITE("config") {
         CHECK(c.value("memory.cap_mib") == "auto");
         CHECK(c.memory_cap_mib() == std::nullopt);
         CHECK(c.get_bool("moe.host_fill"));
+        CHECK(c.get_bool("moe.fused_experts"));
+        CHECK_FALSE(with_sets({"moe.fused_experts=false"}).get_bool("moe.fused_experts"));
+        check_names(set_error("moe.fused_experts=yes"), "moe.fused_experts");
         ttiom::placement::Config tiered;  // the engine's policy default; the library's stays strata
         tiered.policy = "tiered";
         CHECK(c.placement() == tiered);
@@ -854,6 +858,8 @@ TEST_SUITE("config") {
         CHECK(qwen_dense({}).gdn_fuse == "proj,gates,norm");
         CHECK(qwen_dense({"qwen4.gdn_fuse=norm,proj"}).gdn_fuse == "proj,norm");
         CHECK(qwen_dense({"qwen4.gdn_fuse="}).gdn_fuse.empty());
+        CHECK(qwen_dense({}).moe_fused_experts);
+        CHECK_FALSE(qwen_dense({"moe.fused_experts=false"}).moe_fused_experts);
     }
 
     TEST_CASE("prefill.stream_slots: \"auto\" or an integer >= 2") {

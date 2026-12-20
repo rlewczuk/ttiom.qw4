@@ -199,6 +199,8 @@ struct MoeStep::Impl {
     std::atomic<bool> initial_load_done{false};
 
     bool cold_started = false;         // route() (or cold() with overlap off) started the layer's Cold job
+    bool fused_l1_in_ = false;         // GR-HANDOFF Direct16c L1 input opt-in (MXFP4 + fused_experts + !all_cold)
+    bool fused_l1_out_ = false;        // GR-HANDOFF Direct16c L1 output opt-in (fused_l1_in_ + all Backbone full)
     bool streaming = false;            // the layer is a chunk step's: its reads go through the ordered issue
     std::atomic<bool> issuing{false};  // the ordered issue's send flag
     std::map<int, int> cold_rows;      // per shape: its staging may be non-zero only in rows below this
@@ -426,6 +428,14 @@ struct MoeStep::Impl {
         const placement::CardBudget budgets = backend->budgets();
         placement = options.forced ? check_forced(*options.forced, budgets) : settle(budgets);
         any_slots = largest(placement) > 0 || drafter_hot != nullptr;
+        fused_l1_in_ = options.fused_experts && backend->is_mxfp4() && !options.all_cold;
+        bool all_backbone_full = dims.layers > 0 && dims.experts > 0 && placement.slots.size() == dims.layers;
+        for (std::size_t l = 0; l < placement.slots.size() && all_backbone_full; ++l) {
+            if (placement.slots[l] != dims.experts) {
+                all_backbone_full = false;
+            }
+        }
+        fused_l1_out_ = fused_l1_in_ && all_backbone_full;
         hot->allocate_scan(placement.slots, w_max);
         const auto c = static_cast<std::size_t>(chunk_tokens);
         const auto n = static_cast<std::size_t>(sweep_tokens);
@@ -1884,18 +1894,32 @@ struct MoeStep::Impl {
             if (drafter_hot) {
                 const SlotTensors empty_slots;
                 const SlotTensors& s = drafter ? drafter->slots() : empty_slots;
-                drafter_hot->enqueue(0, s, in.x, work->hot_sum(R, 0), 0, in.variant);
+                drafter_hot->enqueue(0, s, in.x, work->hot_sum(R, 0), 0, in.variant, in.live_rows);
             }
             return;
         }
         if (placement.slots[in.layer] > 0) {
-            if (R > decode_rows && (!pending || pending->layer != in.layer)) {
-                // Open's warm-up (docs/architecture.md § 6.3) runs the chunk shape with no route: one pick of weight
-                // 0 runs the prefill ops once, before the captures, and adds exactly 0. The next route rewrites it.
-                const HotPick none{.row = 0, .expert = 0, .slot = 0, .weight = 0.0f};
-                hot->write_picks(in.layer, R, std::span(&none, 1), in.chunk);
+            if (R > decode_rows) {
+                if (!pending || pending->layer != in.layer) {
+                    // Open's warm-up (docs/architecture.md § 6.3) runs the chunk shape with no route: one pick of
+                    // weight 0 runs the prefill ops once, before the captures, and adds exactly 0. The next route
+                    // rewrites it.
+                    const HotPick none{.row = 0, .expert = 0, .slot = 0, .weight = 0.0f};
+                    hot->write_picks(in.layer, R, std::span(&none, 1), in.chunk);
+                }
+                hot->enqueue(
+                    in.layer, the_cache().slots(in.layer), in.x, work->hot_sum(R, in.chunk), in.chunk, in.variant);
+            } else if (in.variant > 0) {
+                const ttnn::Tensor& x_in = in.x_l1 != nullptr ? *in.x_l1 : in.x;
+                ttnn::Tensor& out_dst = in.out_l1 != nullptr ? *in.out_l1 : work->hot_sum(R, in.chunk);
+                hot->enqueue(in.layer, the_cache().slots(in.layer), x_in, out_dst, in.chunk, in.variant, in.live_rows);
+            } else {
+                hot->enqueue(
+                    in.layer, the_cache().slots(in.layer), in.x, work->hot_sum(R, in.chunk), in.chunk, 0, in.live_rows);
+                if (in.out_l1 != nullptr) {
+                    work->copy_hot(R, in.chunk, *in.out_l1);
+                }
             }
-            hot->enqueue(in.layer, the_cache().slots(in.layer), in.x, work->hot_sum(R, in.chunk), in.chunk, in.variant);
         } else if (any_slots) {
             // The Hot sum is shared by all layers: it still holds an earlier layer's sum.
             work->zero_hot(R, in.chunk);
@@ -1984,6 +2008,9 @@ struct MoeStep::Impl {
             return;
         }
         write_cold_rows(R, in.rows, 0, cold_started);
+        if (cold_started && in.routed_l1 != nullptr && R == decode_rows) {
+            work->add_cold_to_l1(R, *in.routed_l1);
+        }
         cold_started = false;
         perf::mark(bd(), in.layer, perf::Event::l3_written);
         // The step watchdog's layer mark (STEP-WATCHDOG-GROWN-CHUNK): an all-resident 8,192-row chunk has no reads
@@ -2441,7 +2468,8 @@ MoeStep::MoeStep(
     const HostCacheConfig& host_config,
     MoeOptions options) :
     impl_(std::make_unique<Impl>(
-        moe::make_backend(shape, form, gguf, device_form, pool, cache_config, reader, host_config),
+        moe::make_backend(
+            shape, form, gguf, device_form, pool, cache_config, reader, host_config, options.fused_experts),
         shape,
         moe::make_policy(config, options),
         profile,
@@ -2462,6 +2490,8 @@ void MoeStep::prepare(const dense::Context& ctx) {
 void MoeStep::begin(const dense::Step& step) { impl_->begin(step); }
 int MoeStep::route(const dense::MoeInput& in) { return impl_->route(in); }
 int MoeStep::variants(int layer) const { return impl_->variants(layer); }
+bool MoeStep::fused_l1_in() const { return impl_->fused_l1_in_; }
+bool MoeStep::fused_l1_out() const { return impl_->fused_l1_out_; }
 void MoeStep::hot(const dense::MoeDeviceInput& in) { impl_->hot_phase(in); }
 void MoeStep::cold(const dense::MoeInput& in) { impl_->cold_phase(in); }
 void MoeStep::cold_sum(const dense::MoeInput& in) { impl_->cold_sum(in); }

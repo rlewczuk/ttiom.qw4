@@ -84,6 +84,8 @@ public:
         return inner_.route(in);
     }
     int variants(int layer) const override { return inner_.variants(layer); }
+    bool fused_l1_in() const override { return inner_.fused_l1_in(); }
+    bool fused_l1_out() const override { return inner_.fused_l1_out(); }
     void hot(const ttiom::dense::MoeDeviceInput& in) override {
         log(calls_, "moe.hot", in.layer, rows_of(in.x));
         inner_.hot(in);
@@ -196,6 +198,9 @@ FullStack::FullStack(const FullStackOptions& o) {
         config_.gdn_fuse = *o.gdn_fuse;
     } else if (const char* v = std::getenv("TTIOM_GDN_FUSE"); v != nullptr) {  // NOLINT(concurrency-mt-unsafe): test
         config_.gdn_fuse = v;
+    }
+    if (o.moe_fused_experts.has_value()) {
+        config_.moe_fused_experts = *o.moe_fused_experts;
     }
     if (o.drafter_head_vocab) {
         config_.drafter_head_vocab = *o.drafter_head_vocab;

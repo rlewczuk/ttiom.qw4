@@ -333,6 +333,14 @@ Runtime::Runtime(
         report.hooks.emplace_back("engram", measure(device, [&] { engram->prepare(*context); }));
     }
     report.hooks.emplace_back("moe", measure(device, [&] { moe.prepare(*context); }));
+    {
+        Shape& dec = shape(kDecodeRows);
+        models::qwen4::Buffers& dec_b = dec.program->buffers();
+        if (dec_b.ffn_x_l1.has_value() && dec_b.routed_l1.has_value()) {
+            dec_b.handoff.moe_hot_reads_l1 = config.moe_fused_experts && moe.fused_l1_in();
+            dec_b.handoff.routed_writes_l1 = config.moe_fused_experts && moe.fused_l1_out();
+        }
+    }
     for (auto& s : shapes) {
         s->env.breakdown = config.breakdown;
     }
@@ -795,6 +803,13 @@ MoeInput Runtime::moe_input(
             return std::span<const bfloat16>(s.x_host).first(rows * dim);
         };
     }
+    ttnn::Tensor* routed_l1 = nullptr;
+    if (s.R == kDecodeRows && !s.program->env().gr_points_active()) {
+        models::qwen4::Buffers& b = s.program->buffers();
+        if (b.routed_l1.has_value() && b.handoff.routed_writes_l1) {
+            routed_l1 = &*b.routed_l1;
+        }
+    }
     return MoeInput{
         .step = step,
         .layer = layer,
@@ -807,7 +822,8 @@ MoeInput Runtime::moe_input(
         .alternate_weights = std::span<const float>(s.alternate_weights).first(alts),
         .chunk = chunk_,
         .chunks = chunks_,
-        .first_row = first_row};
+        .first_row = first_row,
+        .routed_l1 = routed_l1};
 }
 
 // docs/architecture.md § 3.2 Prefill Sweep, steps 1-5: per layer every chunk's tables, E0 or Cold sum, Engram rows,
@@ -1453,9 +1469,29 @@ void SegmentHooks::moe_combine(int layer, ttnn::Tensor& out) {
     moe_.combine(MoeDeviceInput{.layer = layer, .x = program_.moe_x(), .chunk = env_.chunk}, out);
 }
 
-void SegmentHooks::moe_hot(int layer) {
+void SegmentHooks::moe_hot(int layer, const ttnn::Tensor* live_rows, bool allow_l1) {
     ZoneScopedN("ttiom.stage.moe_hot");
-    moe_.hot(MoeDeviceInput{.layer = layer, .x = program_.moe_x(), .chunk = env_.chunk, .variant = env_.variant});
+    const ttnn::Tensor* lr =
+        live_rows != nullptr ? live_rows : (env_.R == kDecodeRows ? &program_.live_rows() : nullptr);
+    const ttnn::Tensor* x_l1 = nullptr;
+    ttnn::Tensor* out_l1 = nullptr;
+    if (allow_l1 && env_.R == kDecodeRows && !program_.env().gr_points_active()) {
+        models::qwen4::Buffers& b = program_.buffers();
+        if (b.ffn_x_l1.has_value() && b.handoff.moe_hot_reads_l1) {
+            x_l1 = &*b.ffn_x_l1;
+        }
+        if (b.routed_l1.has_value() && b.handoff.routed_writes_l1) {
+            out_l1 = &*b.routed_l1;
+        }
+    }
+    moe_.hot(MoeDeviceInput{
+        .layer = layer,
+        .x = program_.moe_x(),
+        .chunk = env_.chunk,
+        .variant = env_.variant,
+        .live_rows = lr,
+        .x_l1 = x_l1,
+        .out_l1 = out_l1});
 }
 
 const ttnn::Tensor* SegmentHooks::engram_rows(int layer) {

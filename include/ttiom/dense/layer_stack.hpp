@@ -81,6 +81,9 @@ struct MoeInput {  // host phases: one layer of one step
     // Optional device row index (0..31) for each of the `rows` entries in picks/weights (Drafter sparse rows).
     // Empty: rows 0..rows − 1.
     std::span<const std::int32_t> active_rows{};
+    // Optional Direct16c L1 routed output on Backbone R == 32 when routed_writes_l1 is active (non-null only when
+    // FusedGrWriteFfn reads *routed_l1, so cold() folds any transient Cold picks into it).
+    ttnn::Tensor* routed_l1 = nullptr;
 };
 
 struct MoeDeviceInput {  // device phases: device tensors only
@@ -91,6 +94,11 @@ struct MoeDeviceInput {  // device phases: device tensors only
     // The variant of segment B_L being run or captured (MoeHook::route's; docs/architecture.md § 6.1); 0 at the chunk
     // shape.
     int variant = 0;
+    // Optional [1] UINT32 ROW_MAJOR live_rows table for fused expert ops (nullptr: all 32 rows live).
+    const ttnn::Tensor* live_rows = nullptr;
+    // Optional Direct16c L1 input/output tensors on Backbone R == 32 when GR-HANDOFF is enabled.
+    const ttnn::Tensor* x_l1 = nullptr;
+    ttnn::Tensor* out_l1 = nullptr;
 };
 
 class MoeHook : public Hook {
@@ -102,6 +110,9 @@ public:
     // wrapper forwards it with route; one that does not has no capture for a variant its inner route returns, and the
     // replay throws std::out_of_range.
     virtual int variants(int /*layer*/) const { return 1; }
+    // Opt-in flags for GR-HANDOFF Direct16c L1 exchange on Backbone R == 32 (queried after prepare()).
+    virtual bool fused_l1_in() const { return false; }
+    virtual bool fused_l1_out() const { return false; }
     virtual void hot(const MoeDeviceInput&) = 0;  // device: the Hot Experts into the hook's Hot sum
     // host: the Cold Experts, write their sum; in a Prefill Sweep (chunks > 1) once per layer, after every chunk's
     // `hot`, and it writes no sum

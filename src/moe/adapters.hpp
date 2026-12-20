@@ -59,6 +59,7 @@ std::unique_ptr<Backend> make_backend(
     host::ThreadPool&,
     const ExpertCacheConfig&,
     reader::Reader&,
-    const HostCacheConfig&);
+    const HostCacheConfig&,
+    bool fused_experts = true);
 
 }  // namespace ttiom::moe

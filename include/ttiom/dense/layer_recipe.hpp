@@ -103,12 +103,13 @@ public:
         MoeHook& moe,
         EngramHook* engram,
         const ShapeEnv& env,
-        const models::qwen4::Program& program,
+        models::qwen4::Program& program,
         const std::vector<int>& engram_layers) :
         moe_(moe), engram_(engram), env_(env), program_(program), engram_layers_(engram_layers) {}
 
     void moe_combine(int layer, ttnn::Tensor& out);  // MoeHook::combine of `layer` into out ([R, dim] fp32)
-    void moe_hot(int layer);                         // MoeHook::hot of `layer` on the program's moe_x()
+    // MoeHook::hot of `layer` on the program's moe_x() (or Direct16c L1 when allow_l1 && GR-HANDOFF active).
+    void moe_hot(int layer, const ttnn::Tensor* live_rows = nullptr, bool allow_l1 = true);
     // EngramHook::rows(layer, R) of the segment's shape; nullptr when the stack has no Engram hook (tests open
     // stacks without one). std::logic_error for a layer outside the recipe's engram_layers(), hook or not.
     const ttnn::Tensor* engram_rows(int layer);
@@ -117,7 +118,7 @@ private:
     MoeHook& moe_;
     EngramHook* engram_;
     const ShapeEnv& env_;
-    const models::qwen4::Program& program_;
+    models::qwen4::Program& program_;
     const std::vector<int>& engram_layers_;
 };
 

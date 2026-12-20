@@ -144,6 +144,8 @@ public:
         chosen_(chosen), fallback_(fallback) {}
     int route(const ttiom::dense::MoeInput& in) override { return at().route(in); }
     int variants(int layer) const override { return at().variants(layer); }
+    bool fused_l1_in() const override { return at().fused_l1_in(); }
+    bool fused_l1_out() const override { return at().fused_l1_out(); }
     void hot(const ttiom::dense::MoeDeviceInput& in) override { at().hot(in); }
     void cold(const ttiom::dense::MoeInput& in) override { at().cold(in); }
     void cold_sum(const ttiom::dense::MoeInput& in) override { at().cold_sum(in); }

@@ -134,6 +134,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"memory.lock_host_variants", Kind::boolean, true},
         {"memory.cap_mib", Kind::budget, "auto", 1, int32_max, {}, false, mib_bytes_rule},
         {"moe.host_fill", Kind::boolean, true},
+        // Fused MXFP4 expert ops (expert_gate_up + expert_down) and Direct16c L1 handoff (015-QW4-PERF/MOE).
+        {"moe.fused_experts", Kind::boolean, true},
         // The opt-in skip rule (005-SSD-STREAMING/OFFLINE-SKIP); the bounds from the Model are checked at finish
         // (check_skip_bounds).
         {"moe.skip.candidates", Kind::enumeration, "off", 0, 0, {"off", "offline", "cold"}},

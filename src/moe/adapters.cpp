@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <tt-metalium/distributed.hpp>
+#include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
@@ -34,8 +35,16 @@ namespace {
 class RealHot final : public HotSeam {
 public:
     RealHot(
-        ttnn::MeshDevice& device, const MoeShape& shape, HotKernel hot, int max_rows, int max_compact_buckets = -1) :
-        shape_(shape), hot_(hot), max_compact_buckets_(max_compact_buckets), ffn_(device, shape, hot, max_rows) {}
+        ttnn::MeshDevice& device,
+        const MoeShape& shape,
+        HotKernel hot,
+        int max_rows,
+        int max_compact_buckets = -1,
+        bool fused_experts = false) :
+        shape_(shape),
+        hot_(hot),
+        max_compact_buckets_(max_compact_buckets),
+        ffn_(device, shape, hot, max_rows, fused_experts) {}
     std::uint64_t scan_bytes(int slots) const override { return HotExpertFfn::scan_bytes(shape_, slots, hot_); }
     std::uint64_t table_bytes(int slots) const override { return ffn_.prefill_table_bytes(slots); }
     void allocate_scan(std::span<const std::uint16_t> slots, int sets) override {
@@ -49,8 +58,14 @@ public:
     int variant(int layer) const override { return ffn_.variant(layer); }
     void invalidate_compact(int layer) override { ffn_.invalidate_compact(layer); }
     void enqueue(
-        int layer, const SlotTensors& slots, const ttnn::Tensor& x, ttnn::Tensor& out, int set, int variant) override {
-        ffn_.enqueue(layer, slots, x, out, set, variant);
+        int layer,
+        const SlotTensors& slots,
+        const ttnn::Tensor& x,
+        ttnn::Tensor& out,
+        int set,
+        int variant,
+        const ttnn::Tensor* live_rows = nullptr) override {
+        ffn_.enqueue(layer, slots, x, out, set, variant, live_rows);
     }
 
 private:
@@ -281,7 +296,18 @@ public:
         // One add at every shape, so budget 0 and an all-Cold placement go through the same op (0 + c, not a copy).
         ttnn::add(hot(R, chunk), ttnn::tilize_with_zero_padding(shape(R).cold), std::nullopt, std::nullopt, out);
     }
-    void copy_hot(int R, int chunk, ttnn::Tensor& out) override { ttnn::copy(hot(R, chunk), out); }
+    void copy_hot(int R, int chunk, ttnn::Tensor& out) override {
+        if (out.memory_config().is_sharded()) {
+            ttnn::to_memory_config(hot(R, chunk), out.memory_config(), std::nullopt, out);
+        } else {
+            ttnn::copy(hot(R, chunk), out);
+        }
+    }
+    void add_cold_to_l1(int R, ttnn::Tensor& routed_l1) override {
+        const ttnn::Tensor hot_dram = ttnn::to_memory_config(routed_l1, tt::tt_metal::MemoryConfig{});
+        const ttnn::Tensor sum_dram = ttnn::add(hot_dram, ttnn::tilize_with_zero_padding(shape(R).cold));
+        ttnn::to_memory_config(sum_dram, routed_l1.memory_config(), std::nullopt, routed_l1);
+    }
     void wait_device() override { tt::tt_metal::distributed::Finish(device_.mesh_command_queue(0)); }
     const ttnn::Tensor* slot_map() const override { return &slot_map_; }
     const ttnn::Tensor* eligibility() const override { return &eligibility_; }
@@ -342,7 +368,8 @@ public:
         host::ThreadPool& pool,
         const ExpertCacheConfig& config,
         reader::Reader& reader,
-        const HostCacheConfig& host_config) :
+        const HostCacheConfig& host_config,
+        bool fused_experts) :
         shape_(shape),
         form_(form),
         pool_(pool),
@@ -350,13 +377,16 @@ public:
         reader_(reader),
         host_config_(host_config),
         hot_(device_form.hot),
+        device_mode_(device_form.mode),
+        fused_experts_(fused_experts),
         gguf_(gguf),
         reads_(reader),
         demand_reads_(reads_, 3) {}
     void bind(ttnn::MeshDevice& device) override { device_ = &device; }
     placement::TraceDims dims() const override { return pack_dims(gguf_, shape_); }
+    bool is_mxfp4() const override { return device_mode_ == DeviceMode::bfp4_b; }
     std::unique_ptr<HotSeam> make_hot(int max_rows) override {
-        return std::make_unique<RealHot>(device(), shape_, hot_, max_rows);
+        return std::make_unique<RealHot>(device(), shape_, hot_, max_rows, -1, fused_experts_);
     }
     std::unique_ptr<ColdSeam> make_cold(int max_rows) override {
         return make_cold_seam(form_.make_kernel(pool_, max_rows));
@@ -381,7 +411,7 @@ public:
         dshape.backbone_layers = 1;
         dshape.drafter_layers = 0;
         // Layer 40 keeps scan (variant 0) + G=8 compact (variant 1) to stay within the 1.5x 256 MiB trace headroom.
-        return std::make_unique<RealHot>(device(), dshape, drafter->form().hot, decode_rows, 1);
+        return std::make_unique<RealHot>(device(), dshape, drafter->form().hot, decode_rows, 1, fused_experts_);
     }
     std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens, int chunk_sets) override {
         return std::make_unique<RealDeviceWork>(device(), shape_.dim, decode_rows, chunk_tokens, chunk_sets);
@@ -408,6 +438,8 @@ private:
     reader::Reader& reader_;
     const HostCacheConfig& host_config_;
     HotKernel hot_;
+    DeviceMode device_mode_;
+    bool fused_experts_;
     const GgufSet& gguf_;
     ReaderReads reads_;
     DemandReads demand_reads_;  // the Host Cache's reads; outlives it (MoeStep drops it first)
@@ -530,8 +562,10 @@ std::unique_ptr<Backend> make_backend(
     host::ThreadPool& pool,
     const ExpertCacheConfig& config,
     reader::Reader& reader,
-    const HostCacheConfig& host_config) {
-    return std::make_unique<RealGgufBackend>(shape, form, gguf, device_form, pool, config, reader, host_config);
+    const HostCacheConfig& host_config,
+    bool fused_experts) {
+    return std::make_unique<RealGgufBackend>(
+        shape, form, gguf, device_form, pool, config, reader, host_config, fused_experts);
 }
 
 }  // namespace ttiom::moe

@@ -95,6 +95,7 @@ struct Options {
     bool zero_engram = false, jump = false;  // jump: --position-fill jump
     bool gr_deferred_norm = false;           // --gr-deferred-norm
     std::optional<std::string> gdn_fuse{};   // --gdn-fuse <val>; nullopt: Config default
+    bool fused_experts = true;               // --fused-experts / --no-fused-experts
 };
 
 Options options;
@@ -203,6 +204,12 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
         } else if (a.starts_with("--gdn-fuse=")) {
             const std::string v = a.substr(std::string_view("--gdn-fuse=").size());
             options.gdn_fuse = (v == "none" || v == "\"\"") ? "" : v;
+            args_seen.push_back(a);
+        } else if (a == "--fused-experts") {
+            options.fused_experts = true;
+            args_seen.push_back(a);
+        } else if (a == "--no-fused-experts") {
+            options.fused_experts = false;
             args_seen.push_back(a);
         } else {
             rest.push_back(a);
@@ -313,7 +320,8 @@ tp::TargetOptions target_options() {
         .zero_engram = options.zero_engram,
         .jump = options.jump,
         .gr_deferred_norm = options.gr_deferred_norm,
-        .gdn_fuse = options.gdn_fuse};
+        .gdn_fuse = options.gdn_fuse,
+        .fused_experts = options.fused_experts};
 }
 
 void check_session_options() {

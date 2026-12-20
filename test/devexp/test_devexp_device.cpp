@@ -28,6 +28,8 @@
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/mesh_command_queue.hpp>
+#include <ttnn/operations/core/core.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
@@ -44,6 +46,8 @@
 #include "ttiom/dense/step.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 
 using namespace ttiom;
@@ -1671,6 +1675,200 @@ TEST_SUITE("device") {
         CHECK_NOTHROW(ffn.invalidate_compact(2));
         CHECK_THROWS_AS(ffn.invalidate_compact(-1), std::out_of_range);
         CHECK_THROWS_AS(ffn.invalidate_compact(3), std::out_of_range);
+    }
+
+    TEST_CASE("fused_experts: MXFP4 compact G in {8..128} x M_live in {1,2,4,32}, trace == eager, bfp8 unaffected") {
+        WideCompactFixture& f_mx = wide_compact(true);
+        WideCompactFixture& f_b8 = wide_compact(false);
+        auto& d = device();
+
+        HotExpertFfn fused_mx(d, kCompactShape, &ttiom::ops::mxfp4_matmul, 32, /*fused_experts=*/true);
+        fused_mx.allocate_scan(std::vector<std::uint16_t>{kWideSlots, 0});
+        REQUIRE(fused_mx.variants(0) == 6);
+
+        const ttnn::Tensor x = device_x(f_mx.x, 32, kCompactShape.dim);
+        ttnn::Tensor out = device_out(32, kCompactShape.dim);
+        ttnn::Tensor out_legacy = device_out(32, kCompactShape.dim);
+        const tt::tt_metal::TensorSpec live_spec(
+            ttnn::Shape({1}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::UINT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
+        ttnn::Tensor live_rows = ttnn::Tensor::from_vector(std::vector<std::uint32_t>{1U}, live_spec, &d);
+        const auto set_live = [&](std::uint32_t m) {
+            const std::uint32_t v = m;
+            ttnn::copy_to_device(d.mesh_command_queue(0), reinterpret_cast<const std::byte*>(&v), live_rows);
+        };
+
+        const auto make_live_picks = [&](const Layer& layer, int n_distinct, int m_live, unsigned seed) {
+            std::mt19937 rng(seed);
+            std::vector<int> pool(static_cast<std::size_t>(layer.slots.count));
+            std::iota(pool.begin(), pool.end(), 0);
+            std::shuffle(pool.begin(), pool.end(), rng);
+            pool.resize(static_cast<std::size_t>(n_distinct));
+            std::vector<HotPick> picks;
+            picks.reserve(static_cast<std::size_t>(n_distinct));
+            for (int i = 0; i < n_distinct; ++i) {
+                const int r = i % m_live;
+                const int s = pool[static_cast<std::size_t>(i)];
+                const float w = 0.05F + (0.01F * static_cast<float>((i * 7 + m_live) % 31));
+                picks.push_back({r, layer.ids[static_cast<std::size_t>(s)], static_cast<std::int16_t>(s), w});
+            }
+            return picks;
+        };
+
+        // Cover every compact bucket G in {8, 16, 32, 64, 128} and M_live in {1, 2, 4, 32}.
+        const std::array<int, 5> kGs = {8, 16, 32, 64, 128};
+        const std::array<int, 4> kMs = {1, 2, 4, 32};
+        for (std::size_t bi = 0; bi < kGs.size(); ++bi) {
+            const int G = kGs[bi];
+            const int m_live = kMs[bi % kMs.size()];
+            CAPTURE(G);
+            CAPTURE(m_live);
+            set_live(static_cast<std::uint32_t>(m_live));
+            const std::vector<HotPick> picks =
+                make_live_picks(f_mx.layer, G, m_live, static_cast<unsigned>(700 + G * 10 + m_live));
+            fused_mx.run(0, f_mx.layer.slots, x, picks, out, &live_rows);
+            CHECK(fused_mx.variant(0) == static_cast<int>(bi) + 1);
+            const std::vector<float> got = to_host(out);
+            for (std::size_t i = static_cast<std::size_t>(m_live) * kCompactShape.dim; i < got.size(); ++i) {
+                REQUIRE(std::bit_cast<std::uint32_t>(got[i]) == 0U);
+            }
+            const std::vector<Pick> emu = emulation_picks(picks, f_mx.layer.experts);
+            const std::vector<float> want = row_sums(
+                m_live,
+                emu,
+                pick_outputs(f_mx.x, emu, kCompactShape.dim, kCompactShape.swiglu_limit),
+                kCompactShape.dim);
+            check_out(0, got, want, picks.size(), kCompactShape.dim);
+        }
+
+        // Verify all four M_live values on G=8 as well.
+        for (const int m_live : kMs) {
+            CAPTURE(m_live);
+            set_live(static_cast<std::uint32_t>(m_live));
+            const std::vector<HotPick> picks =
+                make_live_picks(f_mx.layer, 8, m_live, static_cast<unsigned>(900 + m_live));
+            fused_mx.run(0, f_mx.layer.slots, x, picks, out, &live_rows);
+            CHECK(fused_mx.variant(0) == 1);
+            const std::vector<float> got = to_host(out);
+            for (std::size_t i = static_cast<std::size_t>(m_live) * kCompactShape.dim; i < got.size(); ++i) {
+                REQUIRE(std::bit_cast<std::uint32_t>(got[i]) == 0U);
+            }
+            const std::vector<Pick> emu = emulation_picks(picks, f_mx.layer.experts);
+            const std::vector<float> want = row_sums(
+                m_live,
+                emu,
+                pick_outputs(f_mx.x, emu, kCompactShape.dim, kCompactShape.swiglu_limit),
+                kCompactShape.dim);
+            check_out(0, got, want, picks.size(), kCompactShape.dim);
+        }
+
+        // Scan fallback (v == 0, >128 distinct slots) equals legacy scan bitwise.
+        set_live(32U);
+        const std::vector<HotPick> scan_picks = seeded_distinct_picks(f_mx.layer, 129, 951U);
+        fused_mx.run(0, f_mx.layer.slots, x, scan_picks, out, &live_rows);
+        CHECK(fused_mx.variant(0) == 0);
+        f_mx.ffn->run(0, f_mx.layer.slots, x, scan_picks, out_legacy);
+        CHECK(same_rows(to_host(out), to_host(out_legacy), 32));
+
+        // Trace replay of compact variant equals eager bitwise across live_rows updates.
+        ttnn::Tensor trace_out = device_out(32, kCompactShape.dim);
+        set_live(0U);  // warmup/capture live_rows == 0 safety
+        const auto trace = ttnn::operations::trace::begin_trace_capture(&d, ttnn::QueueId(0));
+        fused_mx.enqueue(0, f_mx.layer.slots, x, trace_out, 0, 1, &live_rows);
+        ttnn::operations::trace::end_trace_capture(&d, trace, ttnn::QueueId(0));
+        for (const int m_live : {1, 4}) {
+            set_live(static_cast<std::uint32_t>(m_live));
+            const std::vector<HotPick> picks =
+                make_live_picks(f_mx.layer, 6, m_live, static_cast<unsigned>(960 + m_live));
+            fused_mx.run(0, f_mx.layer.slots, x, picks, out, &live_rows);
+            ttnn::operations::trace::execute_trace(&d, trace, ttnn::QueueId(0), true);
+            CHECK(same_rows(to_host(trace_out), to_host(out), 32));
+        }
+        ttnn::operations::trace::release_trace(&d, trace);
+
+        // Non-MXFP4 (bfp8_slot_matmul) stays untouched and bitwise identical to fused_experts=false.
+        HotExpertFfn fused_b8(d, kCompactShape, &ttiom::ops::bfp8_slot_matmul, 32, /*fused_experts=*/true);
+        fused_b8.allocate_scan(std::vector<std::uint16_t>{kWideSlots, 0});
+        const ttnn::Tensor x_b8 = device_x(f_b8.x, 32, kCompactShape.dim);
+        const std::vector<HotPick> b8_picks = seeded_distinct_picks(f_b8.layer, 12, 971U);
+        fused_b8.run(0, f_b8.layer.slots, x_b8, b8_picks, out, &live_rows);
+        f_b8.ffn->run(0, f_b8.layer.slots, x_b8, b8_picks, out_legacy);
+        CHECK(same_rows(to_host(out), to_host(out_legacy), 32));
+    }
+
+    TEST_CASE("fused_experts: Direct16c L1 x and out bitwise equal DRAM at Qwen4 dims") {
+        auto& d = device();
+        constexpr int kSlots = 12;
+        const Layer layer = make_layer(kSlots, 53, {}, qwen_base);
+        HotExpertFfn ffn(d, kQwenLike, &ttiom::ops::mxfp4_matmul, 32, /*fused_experts=*/true);
+        ffn.allocate_scan(std::vector<std::uint16_t>{kSlots});
+        REQUIRE(ffn.variants(0) == 2);
+
+        std::mt19937 rng(53U);
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        std::vector<float> x_host(std::size_t{32} * kQwenLike.dim);
+        for (float& v : x_host) {
+            v = round_bf16(normal(rng));
+        }
+        const ttnn::Tensor x_dram = device_x(x_host, 32, kQwenLike.dim);
+        ttnn::Tensor out_dram = device_out(32, kQwenLike.dim);
+
+        const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(d);
+        const tt::tt_metal::TensorSpec x_l1_spec(
+            ttnn::Shape({1, 1, 32U, static_cast<std::uint32_t>(kQwenLike.dim)}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::BFLOAT16,
+                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                ops::gr_up_mix_output_l1_memory_config(info, ttnn::DataType::BFLOAT16)));
+        const tt::tt_metal::TensorSpec out_l1_spec(
+            ttnn::Shape({1, 1, 32U, static_cast<std::uint32_t>(kQwenLike.dim)}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::FLOAT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                ops::gr_up_mix_output_l1_memory_config(info, ttnn::DataType::FLOAT32)));
+        ttnn::Tensor x_l1 = ttnn::create_device_tensor(x_l1_spec, &d);
+        ttnn::Tensor out_l1 = ttnn::create_device_tensor(out_l1_spec, &d);
+        ttnn::to_memory_config(x_dram, x_l1.memory_config(), std::nullopt, x_l1);
+
+        const tt::tt_metal::TensorSpec live_spec(
+            ttnn::Shape({1}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::UINT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
+        ttnn::Tensor live_rows = ttnn::Tensor::from_vector(std::vector<std::uint32_t>{1U}, live_spec, &d);
+        const auto set_live = [&](std::uint32_t m) {
+            const std::uint32_t v = m;
+            ttnn::copy_to_device(d.mesh_command_queue(0), reinterpret_cast<const std::byte*>(&v), live_rows);
+        };
+
+        for (const int m_live : {1, 2, 4}) {
+            CAPTURE(m_live);
+            set_live(static_cast<std::uint32_t>(m_live));
+            std::vector<HotPick> picks;
+            for (int r = 0; r < m_live; ++r) {
+                for (int j = 0; j < 2; ++j) {
+                    const int s = (r * 2 + j) % 8;
+                    picks.push_back(
+                        {r, layer.ids[static_cast<std::size_t>(s)], static_cast<std::int16_t>(s), 0.25F + 0.05F * j});
+                }
+            }
+            ffn.run(0, layer.slots, x_dram, picks, out_dram, &live_rows);
+            CHECK(ffn.variant(0) == 1);
+            ffn.run(0, layer.slots, x_l1, picks, out_l1, &live_rows);
+            const std::vector<float> got_dram = to_host(out_dram);
+            const std::vector<float> got_l1 = to_host(ttnn::to_memory_config(out_l1, tt::tt_metal::MemoryConfig{}));
+            REQUIRE(got_dram.size() == got_l1.size());
+            // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact L1 vs DRAM parity wanted
+            CHECK(std::memcmp(got_dram.data(), got_l1.data(), got_dram.size() * sizeof(float)) == 0);
+            const std::vector<Pick> emu = emulation_picks(picks, layer.experts);
+            const std::vector<float> want =
+                row_sums(m_live, emu, pick_outputs(x_host, emu, kQwenLike.dim, kQwenLike.swiglu_limit), kQwenLike.dim);
+            check_out(0, got_l1, want, picks.size(), kQwenLike.dim);
+        }
     }
 }
 

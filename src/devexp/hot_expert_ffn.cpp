@@ -26,6 +26,8 @@
 
 #include "devexp/tables.hpp"
 #include "devexp/testing.hpp"
+#include "ttiom/ops/expert_down.hpp"
+#include "ttiom/ops/expert_gate_up.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/slot_sum.hpp"
@@ -166,6 +168,8 @@ struct PassViews {
 // x's row block g for group g and a slot for every group.
 bool mxfp4_hot(moe::HotKernel hot) { return hot == &ops::mxfp4_matmul; }
 static_assert(devexp::kCompactPad == ops::kMxfp4Pad);
+static_assert(devexp::kCompactPad == ops::kExpertGateUpPad);
+static_assert(devexp::kCompactPad == ops::kExpertDownPad);
 
 }  // namespace
 
@@ -175,6 +179,7 @@ struct HotExpertFfn::State {
     moe::HotKernel hot;        // the DeviceForm's kernel over the slot tensors' pages
     std::uint32_t dim, inter;  // shape's: K of gate and up, N of down; N of gate and up, K of down
     int max_rows;
+    bool fused_experts = false;
     std::uint32_t banks;  // DRAM banks: a view starts at a multiple of them in pages
 
     bool scan_allocated = false;
@@ -218,13 +223,14 @@ struct HotExpertFfn::State {
     };
     std::vector<PrefillSet> sets;
 
-    State(ttnn::MeshDevice& d, const moe::MoeShape& s, moe::HotKernel k, int rows) :
+    State(ttnn::MeshDevice& d, const moe::MoeShape& s, moe::HotKernel k, int rows, bool fused) :
         device(d),
         shape(s),
         hot(k),
         dim(static_cast<std::uint32_t>(s.dim)),
         inter(static_cast<std::uint32_t>(s.inter)),
         max_rows(rows),
+        fused_experts(fused),
         banks(d.allocator()->get_num_banks(mt::BufferType::DRAM)) {
         if (max_rows > static_cast<int>(kTile)) {
             const auto T = static_cast<std::uint32_t>(2 * max_rows);
@@ -602,7 +608,13 @@ struct HotExpertFfn::State {
     // The 32-row shape, all variants: every op on the same buffers whatever the picks. Variant 0, ARCH § 5.2's scan
     // mode over all S slots (inactive slots add exactly 0); variants 1 .. n, the compact buckets over their G groups
     // (ARCH § 5.4): the scan's non-zero terms in the scan's order, so the same bits.
-    void enqueue_32(const LayerTables& t, const SlotTensors& slots, const ttnn::Tensor& x, ttnn::Tensor& out, int v) {
+    void enqueue_32(
+        const LayerTables& t,
+        const SlotTensors& slots,
+        const ttnn::Tensor& x,
+        ttnn::Tensor& out,
+        int v,
+        const ttnn::Tensor* live_rows) {
         if (v < 0 || v >= t.variants) {
             throw std::out_of_range(
                 std::string(kWho) + ": variant " + std::to_string(v) + " outside the layer's " +
@@ -621,6 +633,21 @@ struct HotExpertFfn::State {
         const BucketTable& b = t.buckets[static_cast<std::size_t>(v - 1)];
         const FfnViews& f = views.at(b.groups);
         if (mxfp4_hot(hot)) {
+            if (fused_experts) {
+                const std::optional<ttnn::Tensor> live =
+                    live_rows != nullptr ? std::optional<ttnn::Tensor>(*live_rows) : std::nullopt;
+                ops::expert_gate_up(
+                    x,
+                    slots.gate,
+                    slots.up,
+                    b.idx,
+                    b.group_weights,
+                    f.h,
+                    ops::ExpertGateUpConfig{.swiglu_limit = shape.swiglu_limit},
+                    live);
+                ops::expert_down(f.h, slots.down, b.idx, out, ops::ExpertDownConfig{}, live);
+                return;
+            }
             ffn(f, slots, t.mask, x, b.group_weights, b.idx);
         } else {
             for (int g = 0; g < b.groups; ++g) {
@@ -632,7 +659,8 @@ struct HotExpertFfn::State {
     }
 };
 
-HotExpertFfn::HotExpertFfn(ttnn::MeshDevice& device, const moe::MoeShape& shape, moe::HotKernel hot, int max_rows) {
+HotExpertFfn::HotExpertFfn(
+    ttnn::MeshDevice& device, const moe::MoeShape& shape, moe::HotKernel hot, int max_rows, bool fused_experts) {
     if (hot == nullptr) {
         throw std::invalid_argument(std::string(kWho) + ": no Hot kernel");
     }
@@ -646,7 +674,7 @@ HotExpertFfn::HotExpertFfn(ttnn::MeshDevice& device, const moe::MoeShape& shape,
             std::string(kWho) + ": dim " + std::to_string(shape.dim) + " and inter " + std::to_string(shape.inter) +
             " must be multiples of 64, k at least 1");
     }
-    state_ = std::make_unique<State>(device, shape, hot, max_rows);
+    state_ = std::make_unique<State>(device, shape, hot, max_rows, fused_experts);
 }
 
 HotExpertFfn::~HotExpertFfn() = default;
@@ -796,7 +824,13 @@ void HotExpertFfn::invalidate_compact(int layer) {
 }
 
 void HotExpertFfn::enqueue(
-    int layer, const SlotTensors& slots, const ttnn::Tensor& x, ttnn::Tensor& out, int set, int variant) {
+    int layer,
+    const SlotTensors& slots,
+    const ttnn::Tensor& x,
+    ttnn::Tensor& out,
+    int set,
+    int variant,
+    const ttnn::Tensor* live_rows) {
     const State& s = *state_;
     const auto R = static_cast<std::uint32_t>(rows_of(x));
     check_tensor(x, DataType::BFLOAT16, ttnn::Shape({1, 1, R, s.dim}), "x");
@@ -809,7 +843,7 @@ void HotExpertFfn::enqueue(
         if (set != 0) {
             throw std::out_of_range(std::string(kWho) + ": the 32-row shape has table set 0 only");
         }
-        state_->enqueue_32(t, slots, x, out, variant);
+        state_->enqueue_32(t, slots, x, out, variant, live_rows);
     } else {
         if (variant != 0) {
             throw std::out_of_range(std::string(kWho) + ": the prefill shape has variant 0 only");
@@ -819,10 +853,15 @@ void HotExpertFfn::enqueue(
 }
 
 void HotExpertFfn::run(
-    int layer, const SlotTensors& slots, const ttnn::Tensor& x, std::span<const HotPick> picks, ttnn::Tensor& out) {
+    int layer,
+    const SlotTensors& slots,
+    const ttnn::Tensor& x,
+    std::span<const HotPick> picks,
+    ttnn::Tensor& out,
+    const ttnn::Tensor* live_rows) {
     const int R = rows_of(x);
     write_picks(layer, R, picks);
-    enqueue(layer, slots, x, out, 0, R == static_cast<int>(kTile) ? variant(layer) : 0);
+    enqueue(layer, slots, x, out, 0, R == static_cast<int>(kTile) ? variant(layer) : 0, live_rows);
 }
 
 }  // namespace ttiom

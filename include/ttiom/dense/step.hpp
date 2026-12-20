@@ -54,6 +54,7 @@ struct Config {
     bool gr_deferred_norm = false;
     bool qsa_fused = false;
     std::string gdn_fuse = "proj,gates,norm";
+    bool moe_fused_experts = true;
     int drafter_head_vocab = 0;
     std::string head_shortlist_rescore = "off";  // qwen4.head.shortlist_rescore: "off", "bfp8", or "bfp4"
     bool moe_fast_path = false;                  // moe.fast_path: Fast-path Layer device routing toggle

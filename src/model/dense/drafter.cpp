@@ -539,7 +539,7 @@ void DrafterProgram::segment_a() {
 void DrafterProgram::segment_b(dense::SegmentHooks& hooks) {
     ZoneScopedN("ttiom.drafter.segment_b");
     shared_expert_->run(drafter_layer_);
-    hooks.moe_hot(drafter_layer_);
+    hooks.moe_hot(drafter_layer_, &tables_.tensor("live_rows"), /*allow_l1=*/false);
 }
 
 void DrafterProgram::segment_h(dense::SegmentHooks& hooks) {

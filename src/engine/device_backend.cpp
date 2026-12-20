@@ -216,6 +216,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.gr_deferred_norm = c.get_bool("qwen4.gr.deferred_norm");
     p.dense.qsa_fused = c.get_bool("qwen4.qsa.fused");
     p.dense.gdn_fuse = c.get_string("qwen4.gdn_fuse");
+    p.dense.moe_fused_experts = c.get_bool("moe.fused_experts");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
     p.dense.head_shortlist_rescore = c.get_string("qwen4.head.shortlist_rescore");
     p.dense.moe_fast_path = c.get_bool("moe.fast_path");
@@ -265,6 +266,7 @@ DeviceParams device_params(const Config& c) {
     p.moe.overlap = true;
     p.moe.decode_spin_us = static_cast<int>(c.get_int("host.decode_spin_us"));
     p.moe.host_fill = c.get_bool("moe.host_fill");
+    p.moe.fused_experts = p.dense.moe_fused_experts;
     const std::string candidates = c.get_string("moe.skip.candidates");
     SkipConfig& skip = p.moe.skip;
     skip.candidates = candidates == "cold"      ? SkipCandidates::cold
@@ -407,10 +409,11 @@ std::string kv_identity(
     bool gr_fused,
     bool gr_deferred_norm,
     bool qsa_fused,
-    std::string_view gdn_fuse) {
+    std::string_view gdn_fuse,
+    bool moe_fused_experts) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
-    lines.reserve(main.shard_count() + 6);
+    lines.reserve(main.shard_count() + 7);
     const auto paths = main.shard_paths();
     for (std::uint32_t s = 0; s < main.shard_count(); ++s) {
         const Checksum fp = checksum(main.reader(s), 0, main.shard_header(s).data_offset(), buf);
@@ -442,6 +445,7 @@ std::string kv_identity(
     if (const std::string non_exact = models::qwen4::GdnFuse::parse(gdn_fuse).non_exact_str(); !non_exact.empty()) {
         lines.push_back("gdn_fuse=" + non_exact);
     }
+    lines.push_back(std::string("moe_fused_experts=") + (moe_fused_experts ? "1" : "0"));
     std::string out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (i > 0) {
@@ -1388,7 +1392,8 @@ private:
                 p_.dense.gr_fused,
                 p_.dense.gr_deferred_norm,
                 p_.dense.qsa_fused,
-                p_.dense.gdn_fuse);
+                p_.dense.gdn_fuse,
+                p_.dense.moe_fused_experts);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),

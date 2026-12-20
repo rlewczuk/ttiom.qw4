@@ -69,7 +69,13 @@ public:
     int variant(int layer) const override { return written_32_.contains(layer) ? w_.hot_variant : 0; }
     void invalidate_compact(int layer) override { w_.invalidated_compact.push_back(layer); }
     void enqueue(
-        int layer, const SlotTensors&, const ttnn::Tensor& x, ttnn::Tensor& out, int set, int variant) override {
+        int layer,
+        const SlotTensors&,
+        const ttnn::Tensor& x,
+        ttnn::Tensor& out,
+        int set,
+        int variant,
+        const ttnn::Tensor* live_rows = nullptr) override {
         const int R = static_cast<int>(x.logical_shape()[-2]);
         check_set(R, set);
         if (variant < 0 || variant >= (R == max_rows_ ? 1 : w_.hot_variants)) {
@@ -81,7 +87,15 @@ public:
         w_.add("enqueue " + std::to_string(layer) + set_suffix(set));
         const auto sum = w_.hot_sum_of.find(&out);
         const auto [sum_R, sum_chunk] = sum == w_.hot_sum_of.end() ? std::pair{-1, -1} : sum->second;
-        w_.enqueues.push_back({.layer = layer, .set = set, .sum_R = sum_R, .sum_chunk = sum_chunk, .variant = variant});
+        w_.enqueues.push_back(
+            {.layer = layer,
+             .set = set,
+             .sum_R = sum_R,
+             .sum_chunk = sum_chunk,
+             .variant = variant,
+             .x_ptr = &x,
+             .out_ptr = &out,
+             .live_rows_ptr = live_rows});
     }
 
 private:
@@ -474,6 +488,11 @@ public:
         hot(R, chunk);
         w_.add("combine " + std::to_string(R) + set_suffix(chunk));
     }
+    void copy_hot(int R, int chunk, ttnn::Tensor&) override {
+        hot(R, chunk);
+        w_.add("copy_hot " + std::to_string(R) + set_suffix(chunk));
+    }
+    void add_cold_to_l1(int R, ttnn::Tensor&) override { w_.add("add_cold_to_l1 " + std::to_string(R)); }
     void wait_device() override {
         w_.add("wait_device");
         sleep_ms(w_.wait_device_ms);
@@ -704,11 +723,25 @@ public:
     }
     int variants(int) const override { return w_.drafter_hot_variants; }
     int variant(int) const override { return written_ ? w_.drafter_hot_variant : 0; }
-    void enqueue(int layer, const SlotTensors&, const ttnn::Tensor&, ttnn::Tensor& out, int set, int variant) override {
+    void enqueue(
+        int layer,
+        const SlotTensors&,
+        const ttnn::Tensor& x,
+        ttnn::Tensor& out,
+        int set,
+        int variant,
+        const ttnn::Tensor* live_rows = nullptr) override {
         const auto sum = w_.hot_sum_of.find(&out);
         const auto [sum_R, sum_chunk] = sum == w_.hot_sum_of.end() ? std::pair{-1, -1} : sum->second;
         w_.drafter_enqueues.push_back(
-            {.layer = layer, .set = set, .sum_R = sum_R, .sum_chunk = sum_chunk, .variant = variant});
+            {.layer = layer,
+             .set = set,
+             .sum_R = sum_R,
+             .sum_chunk = sum_chunk,
+             .variant = variant,
+             .x_ptr = &x,
+             .out_ptr = &out,
+             .live_rows_ptr = live_rows});
     }
 
 private:
@@ -739,6 +772,7 @@ public:
         return std::make_unique<FakeDeviceWork>(w_, decode_rows, chunk_tokens, chunk_sets);
     }
     placement::TraceDims dims() const override { return {.layers = kLayers, .experts = w_.experts, .picks = kK}; }
+    bool is_mxfp4() const override { return w_.is_mxfp4; }
     std::vector<placement::Drive> drives() const override { return w_.drives; }
     placement::IoSnapshot io() override { return {.queued = w_.io_queued, .drive_rate_bps = w_.io_rates}; }
     placement::CardBudget budgets() override {

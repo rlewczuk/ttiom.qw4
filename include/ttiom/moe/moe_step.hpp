@@ -65,6 +65,7 @@ struct MoeOptions {
     bool overlap = true;                               // false: cold waits for the device first and measures device_ms
     int decode_spin_us = 10'000;                       // host.decode_spin_us: the pool's spin after decode/score jobs
     bool host_fill = true;                             // moe.host_fill: false starts the Host Cache fill with no loads
+    bool fused_experts = true;                         // moe.fused_experts: fused MXFP4 expert ops + L1 handoff
     std::optional<placement::CardPlacement> forced{};  // instead of Policy::initial(); runs as Reproducible Mode
     perf::Breakdown* breakdown = nullptr;              // the host phases time and count into it; outlives the step
     // moe.reproducible_tier host: every routed pick on the Cold Expert pool (Host or Offline), whatever the Expert
@@ -137,6 +138,8 @@ public:
     // The Hot tables' segment B_L variant (HotExpertFfn::variant) after a 32-row route of a layer with slots, else 0.
     [[nodiscard]] int route(const dense::MoeInput&) override;
     int variants(int layer) const override;  // HotExpertFfn::variants; std::logic_error before prepare()
+    bool fused_l1_in() const override;
+    bool fused_l1_out() const override;
     void hot(const dense::MoeDeviceInput&) override;
     void cold(const dense::MoeInput&) override;
     // A Prefill Sweep's chunk of the layer's Cold sum into the L3 staging (docs/architecture.md § 10.7);

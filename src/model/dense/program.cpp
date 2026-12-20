@@ -147,8 +147,12 @@ bool Program::qsa_layer(int layer) const {
 // The ttiom.stage.<slot> Tracy zones name the ops a stage issues (docs/PERF.md § Segment profiles); the segments run
 // only eagerly and at capture, never on a replay.
 void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) {
-    hooks.moe_combine(layer, b_.routed);
-    env_.point("routed.out", layer, b_.routed);
+    const bool routed_in_l1 = env_.gr_fused && env_.R == 32 && b_.routed_l1.has_value() &&
+                              b_.handoff.routed_writes_l1 && !env_.gr_points_active();
+    if (!routed_in_l1) {
+        hooks.moe_combine(layer, b_.routed);
+        env_.point("routed.out", layer, b_.routed);
+    }
     if (!(env_.gr_fused && env_.R == 32 && !env_.gr_points_active())) {
         {
             ZoneScopedN("ttiom.stage.ffn_combine");

@@ -56,6 +56,9 @@ struct WritePicks {
 struct Enqueue {
     int layer, set, sum_R, sum_chunk;
     int variant = 0;
+    const ttnn::Tensor* x_ptr = nullptr;
+    const ttnn::Tensor* out_ptr = nullptr;
+    const ttnn::Tensor* live_rows_ptr = nullptr;
 };
 struct ColdRun {
     int layer, n_rows;
@@ -108,6 +111,7 @@ struct World {
 
     // Configuration.
     std::uint16_t experts = 384;
+    bool is_mxfp4 = false;
     std::function<int(int layer, int expert)> slot = [](int, int) { return -1; };
     std::uint64_t cache_bytes = 1'000'000;
     int wait_device_ms = 0;

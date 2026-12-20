@@ -63,6 +63,7 @@ public:
     dense::RouterStage& router(int /*layer*/) { return *slots_.router; }
     dense::HeadStage& head() { return *slots_.head; }
     const ttnn::Tensor& moe_x() const { return b_.ffn_x; }
+    const ttnn::Tensor& live_rows() const { return tables_.tensor("live_rows"); }
     ttnn::Tensor& e0() { return b_.e0; }
     ttnn::Tensor& staging() { return b_.staging; }
     void add_chunk_sets(int extra) { b_.add_chunk_sets(extra); }

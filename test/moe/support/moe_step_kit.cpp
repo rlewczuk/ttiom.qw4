@@ -158,7 +158,8 @@ MoeStepKit::MoeStepKit(
         o.host, model.layers(), model.experts(), *form_, reader_, static_cast<std::size_t>(pool_->size()), profile_)),
     gguf_(&model),
     step_(ttiom::moe::testing::make(
-        ttiom::moe::make_backend(shape_, *form_, model, device_form_, *pool_, cache_, reader_, host_config_),
+        ttiom::moe::make_backend(
+            shape_, *form_, model, device_form_, *pool_, cache_, reader_, host_config_, o.moe.fused_experts),
         shape_,
         ttiom::moe::make_policy(placement_, o.moe),
         profile_,

@@ -47,6 +47,8 @@ public:
     void end(const ttiom::dense::Step& s) override { inner().end(s); }
     int route(const ttiom::dense::MoeInput& in) override { return inner().route(in); }
     int variants(int layer) const override { return inner().variants(layer); }
+    bool fused_l1_in() const override { return inner().fused_l1_in(); }
+    bool fused_l1_out() const override { return inner().fused_l1_out(); }
     void hot(const ttiom::dense::MoeDeviceInput& in) override { inner().hot(in); }
     void cold(const ttiom::dense::MoeInput& in) override { inner().cold(in); }
     void cold_sum(const ttiom::dense::MoeInput& in) override { inner().cold_sum(in); }
@@ -71,6 +73,7 @@ struct TargetOptions {
     bool jump = false;                            // --position-fill jump
     bool gr_deferred_norm = false;                // --gr-deferred-norm
     std::optional<std::string> gdn_fuse{};        // --gdn-fuse <val>; nullopt: Config default
+    bool fused_experts = true;                    // --fused-experts / --no-fused-experts
     std::filesystem::path out{};                  // the run directory, for a target's own files
     ttiom::perf::Breakdown* breakdown = nullptr;  // for a target's MoE hook that times itself (null: none)
 };

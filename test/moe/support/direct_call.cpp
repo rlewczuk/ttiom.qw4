@@ -212,8 +212,12 @@ ttiom::dense::Context direct_context(const GgufSet& model, int decode_rows, int 
 }
 
 std::unique_ptr<HotExpertFfn> scan_ffn(
-    const ttiom::moe::MoeShape& shape, int max_rows, std::span<const std::uint16_t> slots, ttiom::moe::HotKernel hot) {
-    auto f = std::make_unique<HotExpertFfn>(device(), shape, hot, max_rows);
+    const ttiom::moe::MoeShape& shape,
+    int max_rows,
+    std::span<const std::uint16_t> slots,
+    ttiom::moe::HotKernel hot,
+    bool fused_experts) {
+    auto f = std::make_unique<HotExpertFfn>(device(), shape, hot, max_rows, fused_experts);
     f->allocate_scan(slots);
     return f;
 }
@@ -222,13 +226,14 @@ std::unique_ptr<HotExpertFfn> scan_ffn(
     const ttiom::moe::MoeShape& shape,
     int max_rows,
     const std::vector<std::vector<int>>& hot,
-    ttiom::moe::HotKernel kernel) {
+    ttiom::moe::HotKernel kernel,
+    bool fused_experts) {
     std::vector<std::uint16_t> slots;
     slots.reserve(hot.size());
     for (const std::vector<int>& h : hot) {
         slots.push_back(static_cast<std::uint16_t>(h.size()));
     }
-    return scan_ffn(shape, max_rows, slots, kernel);
+    return scan_ffn(shape, max_rows, slots, kernel, fused_experts);
 }
 
 namespace {
