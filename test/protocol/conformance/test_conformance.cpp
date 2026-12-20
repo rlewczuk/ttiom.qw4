@@ -3,18 +3,22 @@
 // The protocol conformance suite (003-SERVER/CONFORMANCE): the scenarios of its spec, each run against
 // build/ttiom --fake-backend (suite conformance_ttiom) and the scripted fake engine in its default script (suite
 // conformance_fake). Expected values come from the spec's table and docs/ENGINE-JSONL.md, never from the other engine;
-// token texts are never compared across engines. A suite's scenarios all start on its first case, concurrently, so an
-// entry lasts about as long as its longest scenario.
+// token texts are never compared across engines. A suite's scenarios run on a bounded worker pool started on its first
+// case, so an entry lasts about as long as its longest scenario without spawning every engine process at once.
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <functional>
-#include <future>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,9 +41,12 @@ const Engine& fake_engine() {
     return e;
 }
 
-constexpr double run_deadline = 20;  // s, every process's finish()
+constexpr double ready_deadline = 20;  // s, matches run_deadline and Subprocess::default_timeout()
+constexpr double run_deadline = 20;    // s, every process's finish()
 
 const Pred ready = has({{"type", "ready"}});
+
+bool wait_ready(Run& r) { return r.wait(Stream::err, ready, ready_deadline, "ready"); }
 
 Pred final_of_id(const std::string& id) { return has({{"type", "final"}, {"id", id}}); }
 
@@ -47,7 +54,7 @@ Pred final_of_id(const std::string& id) { return has({{"type", "final"}, {"id", 
 
 Outcome handshake(const Engine& e) {
     Run r(e, {"sessions=2", "context_length=4096", "input.max_line_bytes=65536"});
-    (void)r.wait(Stream::err, ready, 10, "ready");
+    (void)wait_ready(r);
     r.close_stdin();
     return r.finish(run_deadline);
 }
@@ -74,7 +81,7 @@ Pred token_of(const std::string& id) { return has({{"type", "token"}, {"id", id}
 
 Outcome generate(const Engine& e) {
     Run r(e, {});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send(gen("g1"));
         (void)r.wait(Stream::out, final_of_id("g1"), 10, "g1's final");
         p::Generate g2 = gen("g2");
@@ -90,7 +97,7 @@ Outcome generate(const Engine& e) {
 Outcome count(const Engine& e) {
     Run r(e, {"context_length=64", "fake.step_ms=100"});
     const std::string long_text(64, 'x');
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send(count_of("c1", p::Text{"hello"}));
         r.send(gen("g1"));
         (void)r.wait(Stream::out, final_of_id("g1"), 10, "g1's final");
@@ -113,7 +120,7 @@ Outcome count(const Engine& e) {
 
 Outcome bad_request(const Engine& e) {
     Run r(e, {});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send_raw(R"({"type":"generate","id":"u1","text":"hi","bogus":1})"
                    "\n");
         p::Generate neg = gen("t1");
@@ -134,7 +141,7 @@ Outcome bad_request(const Engine& e) {
 
 Outcome bad_json(const Engine& e) {
     Run r(e, {});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send_raw("{\"type\":\n");
         r.send(gen("g"));
         (void)r.wait(Stream::out, final_of_id("g"), 10, "g's final");
@@ -153,7 +160,7 @@ std::string padded(const p::Generate& g, std::size_t bytes) {
 
 Outcome line_too_long(const Engine& e) {
     Run r(e, {"input.max_line_bytes=4096"});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send_raw(padded(gen("l1"), 4096));
         r.send_raw(padded(gen("l2"), 4097));
         r.send(gen("l3"));
@@ -165,7 +172,7 @@ Outcome line_too_long(const Engine& e) {
 
 Outcome cancel_queued(const Engine& e) {
     Run r(e, {"fake.step_ms=50"});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send(endless("a"));
         r.send(endless("b"));
         r.send(cancel("b"));
@@ -179,7 +186,7 @@ Outcome cancel_queued(const Engine& e) {
 
 Outcome cancel_running(const Engine& e) {
     Run r(e, {"fake.step_ms=50"});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send(endless("a"));
         // One wait scans the lines in order, each once: the predicate counts a's tokens.
         const Pred second = [n = 0](const json& j) mutable {
@@ -197,7 +204,7 @@ Outcome cancel_running(const Engine& e) {
 
 Outcome cancel_at_admission(const Engine& e) {
     Run r(e, {"fake.step_ms=200"});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send_raw(p::serialize(endless("a")) + p::serialize(cancel("a")));
         (void)r.wait(Stream::out, final_of_id("a"), 10, "a's final");
     }
@@ -207,7 +214,7 @@ Outcome cancel_at_admission(const Engine& e) {
 
 Outcome cancel_unknown(const Engine& e) {
     Run r(e, {});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send(cancel("nope"));
         (void)r.wait(Stream::err, has({{"type", "warning"}}), 10, "the warning");
     }
@@ -237,7 +244,7 @@ Outcome stop_trimming(const Engine& e) {
     p::Generate g = gen("t1");
     g.ignore_eos = true;
     g.max_tokens = 24;
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send(g);
         // The predicate sees every line in order: it gathers run 1's texts until its final.
         std::vector<std::string> texts;
@@ -290,7 +297,7 @@ Outcome stop_trimming(const Engine& e) {
 Outcome parts_and_special(const Engine& e) {
     Run r(e, {"fake.eos_after=2"});
     const std::string eos = "<|im_end|>";
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send(count_of("c1", p::Parts{{std::string("a" + eos + "b")}}));
         r.send(count_of("c2", p::Parts{{std::string("a"), p::Special{eos}, std::string("b")}}));
         r.send(count_of("c3", p::Text{"a" + eos + "b"}));
@@ -305,7 +312,7 @@ Outcome parts_and_special(const Engine& e) {
 
 Outcome progress(const Engine& e) {
     Run r(e, {"prefill.chunk_tokens=32"});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         p::Generate g = gen("g", std::string(100, 'x'));
         g.max_tokens = 4;
         r.send(g);
@@ -317,7 +324,7 @@ Outcome progress(const Engine& e) {
 
 Outcome eof_drain(const Engine& e) {
     Run r(e, {});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send_raw(p::serialize(gen("a")) + p::serialize(gen("b")));
     }
     r.close_stdin();
@@ -326,12 +333,17 @@ Outcome eof_drain(const Engine& e) {
 
 Outcome sigterm(const Engine& e) {
     Run r(e, {"fake.step_ms=50"});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    bool signalled = false;
+    if (wait_ready(r)) {
         r.send_raw(p::serialize(endless("a")) + p::serialize(endless("b")));
         if (r.wait(Stream::out, token_of("a"), 10, "a's first token")) {
             r.mark("signal");
             r.signal(SIGTERM);
+            signalled = true;
         }
+    }
+    if (!signalled) {
+        r.close_stdin();
     }
     return r.finish(run_deadline);
 }
@@ -356,8 +368,10 @@ Clock::time_point before_failure(const Outcome& o) {
 
 Outcome failing(const Engine& e, const std::vector<std::string>& sets) {
     Run r(e, sets);
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send_raw(p::serialize(endless("a")) + p::serialize(endless("b")));
+    } else {
+        r.close_stdin();
     }
     Outcome o = r.finish(run_deadline);
     o.at["before failure"] = before_failure(o);
@@ -373,7 +387,7 @@ Outcome exit5(const Engine& e) { return failing(e, {"fake.hang_at_step=2", "step
 // write: their finals (with A's) exceed the 64 KiB pipe, so only the 5 s exit deadline ends the process.
 Outcome exit5_unread(const Engine& e) {
     Run r(e, {"fake.hang_at_step=0", "step_timeout_ms=1000"});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         p::Generate a = gen("a");
         a.max_tokens = 8;
         r.send(a);
@@ -388,6 +402,8 @@ Outcome exit5_unread(const Engine& e) {
             r.send_raw(input);
             r.mark("written");
         }
+    } else {
+        r.close_stdin();
     }
     return r.finish(run_deadline);
 }
@@ -396,7 +412,7 @@ Outcome exit5_unread(const Engine& e) {
 // refuse it; the line checks of grammar are ttiom_protocol's.
 Outcome grammar(const Engine& e) {
     Run r(e, {"sessions=1", "fake.step_ms=50"});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         p::Generate refused = gen("g1");
         refused.grammar = "not a grammar";
         p::Generate again = gen("g1");
@@ -435,7 +451,7 @@ Outcome grammar(const Engine& e) {
 // exists, and a hit never changes what a generate's lines are.
 Outcome cache_off(const Engine& e) {
     Run r(e, {"sessions=1", "fake.step_ms=50"});
-    if (r.wait(Stream::err, ready, 10, "ready")) {
+    if (wait_ready(r)) {
         r.send(p::CacheStats{"k-stats"});
         r.send(p::CacheGet{.id = "k-get", .entry = "nope-1"});
         r.send(p::CacheDelete{.id = "k-delete", .entry = "nope-1"});
@@ -476,11 +492,17 @@ Outcome cache_off(const Engine& e) {
 
 using Scenario = std::function<Outcome(const Engine&)>;
 
+// Longest scenarios first so total wall time stays near the longest single scenario (~6.3 s), with handshake in slot 1
+// so the first doctest case returns promptly.
 const std::vector<std::pair<std::string, Scenario>>& scenarios() {
     static const std::vector<std::pair<std::string, Scenario>> s = {
+        {"exit 5, stdout unread", exit5_unread},
         {"handshake", handshake},
-        {"generate", generate},
+        {"exit 5", exit5},
         {"count", count},
+        {"cache_off", cache_off},
+        {"grammar", grammar},
+        {"generate", generate},
         {"bad request", bad_request},
         {"bad JSON", bad_json},
         {"line_too_long", line_too_long},
@@ -494,30 +516,32 @@ const std::vector<std::pair<std::string, Scenario>>& scenarios() {
         {"EOF drain", eof_drain},
         {"SIGTERM", sigterm},
         {"exit 4", exit4},
-        {"exit 5", exit5},
-        {"exit 5, stdout unread", exit5_unread},
-        {"grammar", grammar},
-        {"cache_off", cache_off},
     };
     return s;
 }
 
-// The engine's Outcomes, every scenario started at once on first use.
+constexpr std::size_t kMaxConcurrency = 4;
+
+// The engine's Outcomes, run on a bounded worker pool started on first use.
 const Outcome& result(const std::string& name, const Engine& e) {
     static std::mutex mutex;
-    static std::map<std::string, std::map<std::string, std::shared_future<Outcome>>> runs;
-    std::shared_future<Outcome> f;
+    static std::map<std::string, std::unique_ptr<ScenarioPool<Outcome>>> pools;
+    const ScenarioPool<Outcome>* pool = nullptr;
     {
         const std::lock_guard lock(mutex);
-        auto& mine = runs[e.name];
-        if (mine.empty()) {
-            for (const auto& [n, scenario] : scenarios()) {
-                mine[n] = std::async(std::launch::async, [&e, scenario] { return scenario(e); }).share();
+        auto& slot = pools[e.name];
+        if (!slot) {
+            std::vector<ScenarioPool<Outcome>::Task> tasks;
+            const auto& list = scenarios();
+            tasks.reserve(list.size());
+            for (const auto& [n, scenario] : list) {
+                tasks.push_back({.name = n, .run = [&e, scenario] { return scenario(e); }});
             }
+            slot = std::make_unique<ScenarioPool<Outcome>>(std::move(tasks), kMaxConcurrency);
         }
-        f = mine.at(name);
+        pool = slot.get();
     }
-    const Outcome& o = f.get();
+    const Outcome& o = pool->get(name);
     MESSAGE(e.name << ": " << name << ": " << o.f.seconds << " s spawn to exit");
     for (const std::string& problem : o.problems) {
         FAIL_CHECK(problem);
@@ -900,3 +924,72 @@ CONFORMANCE_CASE("exit 5", check_exit5)
 CONFORMANCE_CASE("exit 5, stdout unread", check_exit5_unread)
 CONFORMANCE_CASE("grammar", check_grammar)
 CONFORMANCE_CASE("cache_off", check_cache_off)
+
+TEST_CASE(
+    "driver: ScenarioPool bounds concurrency, preserves first-batch order, and propagates exceptions" *
+    doctest::test_suite("conformance_ttiom")) {
+    constexpr std::size_t kTasks = 20;
+    constexpr std::size_t kMaxConcurrency = 4;
+
+    std::atomic<std::size_t> active{0};
+    std::atomic<std::size_t> peak{0};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::size_t first_batch_entered = 0;
+    std::atomic<bool> later_started_early{false};
+    std::atomic<bool> first_batch_timed_out{false};
+
+    std::vector<ScenarioPool<int>::Task> tasks;
+    tasks.reserve(kTasks);
+    for (std::size_t i = 0; i < kTasks; ++i) {
+        tasks.push_back({
+            .name = "t" + std::to_string(i),
+            .run = [&, i]() -> int {
+                const std::size_t cur = active.fetch_add(1, std::memory_order_acq_rel) + 1;
+                std::size_t prev = peak.load(std::memory_order_relaxed);
+                while (cur > prev && !peak.compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {
+                }
+                struct Guard {
+                    std::atomic<std::size_t>& a;
+                    ~Guard() { a.fetch_sub(1, std::memory_order_acq_rel); }
+                } guard{active};
+
+                if (i < kMaxConcurrency) {
+                    std::unique_lock lock(mu);
+                    ++first_batch_entered;
+                    if (first_batch_entered == kMaxConcurrency) {
+                        cv.notify_all();
+                    } else if (!cv.wait_for(lock, std::chrono::seconds(2), [&] {
+                                   return first_batch_entered == kMaxConcurrency;
+                               })) {
+                        first_batch_timed_out.store(true, std::memory_order_relaxed);
+                    }
+                } else {
+                    std::lock_guard lock(mu);
+                    if (first_batch_entered < kMaxConcurrency) {
+                        later_started_early.store(true, std::memory_order_relaxed);
+                    }
+                }
+
+                if (i == 7) {
+                    throw std::runtime_error("boom-7");
+                }
+                return static_cast<int>(i * 10 + 1);
+            },
+        });
+    }
+
+    ScenarioPool<int> pool(std::move(tasks), kMaxConcurrency);
+    for (std::size_t i = 0; i < kTasks; ++i) {
+        const std::string name = "t" + std::to_string(i);
+        if (i == 7) {
+            CHECK_THROWS_WITH_AS(pool.get(name), "boom-7", std::runtime_error);
+        } else {
+            CHECK(pool.get(name) == static_cast<int>(i * 10 + 1));
+        }
+    }
+    CHECK_FALSE(first_batch_timed_out.load(std::memory_order_relaxed));
+    CHECK_FALSE(later_started_early.load(std::memory_order_relaxed));
+    CHECK(peak.load(std::memory_order_relaxed) <= kMaxConcurrency);
+    CHECK(peak.load(std::memory_order_relaxed) > 1);
+}
