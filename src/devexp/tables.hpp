@@ -71,6 +71,11 @@ int compact_variant(int distinct, int slots, bool dim_pages_aligned);
 int compact_groups(int distinct, int slots, bool dim_pages_aligned);
 int distinct_slots(std::span<const HotPick> picks);  // distinct pick slots, counted up to kMaxCompactGroups + 1
 
+// The B_L / D_B variants reachable for distinct ∈ [1, max_distinct_slots] out of `total_variants` (0 = scan,
+// 1..kCompactBuckets.size() = compact buckets in ascending order). Includes variant 0 only when total_variants == 1,
+// force_scan is true, or the layer's largest available compact bucket is strictly smaller than max_distinct_slots.
+std::vector<int> reachable_variants(int total_variants, int max_distinct_slots, bool force_scan = false);
+
 // One layer's compact tables for one bucket G as the device holds them, as ScanStage: the G slot indices (u16,
 // [1, 1, 1, G] ROW_MAJOR) and the bytes of the [1, G, 32, 1] fp32 TILE weights (per group the rows' weights in its
 // slot, 0 for rows without a pick there and in padding groups). Padding groups take kCompactPad when pad_index, else

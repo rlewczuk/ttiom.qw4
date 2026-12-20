@@ -391,7 +391,7 @@ TEST_CASE("drafter device: no allocation or trace-transient overlap over catch_u
         fs.stack().drafter().draft(all4, 3, out4);
     });
     CHECK(pk4.buffer_allocations == 0);
-    td::expect_no_buffer_in_transients(td::device(), *sd.log, dt::trace_ids(fs.stack()));
+    td::expect_no_buffer_in_transients(td::device(), *sd.log, dt::trace_ids(fs.stack()), dt::trace_stats(fs.stack()));
 }
 
 TEST_CASE("drafter device: bitwise (d) ring invariance across draft(k=15) + catch_up at verify_rows=16") {

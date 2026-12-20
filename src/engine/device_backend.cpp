@@ -205,6 +205,7 @@ DeviceParams device_params(const Config& c) {
     p.spec = static_cast<int>(c.get_int("spec"));
     p.sessions = static_cast<int>(c.get_int("sessions"));
     p.dense.sessions = kv_sets(c);
+    p.dense.active_sessions = p.sessions;
     p.dense.context_length = c.get_int("context_length");
     p.dense.chunk_tokens = static_cast<int>(c.get_int("prefill.chunk_tokens"));
     p.dense.fp32 = c.get_string("qwen4.fp32");

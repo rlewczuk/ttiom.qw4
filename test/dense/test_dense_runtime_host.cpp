@@ -235,6 +235,21 @@ TEST_CASE("check_config: verify_rows 0 or [2, 32] pass; others throw") {
     }
 }
 
+TEST_CASE("check_config: active_sessions 0 or [1, sessions] pass; others throw") {
+    CHECK(Config{}.active_sessions == 0);
+    CHECK(ttiom::dense::max_active_sessions(Config{.sessions = 6}) == 6);
+    CHECK(ttiom::dense::max_active_sessions(Config{.sessions = 6, .active_sessions = 2}) == 2);
+    for (const int a : {0, 1, 2, 6}) {
+        CAPTURE(a);
+        CHECK_NOTHROW(check_config(Config{.sessions = 6, .active_sessions = a}, kExperts, kTopK));
+    }
+    for (const int a : {-1, 7}) {
+        CAPTURE(a);
+        CHECK_THROWS_AS(
+            check_config(Config{.sessions = 6, .active_sessions = a}, kExperts, kTopK), std::invalid_argument);
+    }
+}
+
 TEST_CASE("check_step: Verify rules (uniform and per-row) and advance_positions") {
     using ttiom::dense::advance_positions;
     using ttiom::dense::check_step;

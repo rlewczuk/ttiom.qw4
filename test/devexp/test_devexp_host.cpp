@@ -1265,4 +1265,47 @@ TEST_SUITE("host") {
         CHECK(t2 == std::vector<std::uint32_t>(128, 8U));
         CHECK(idx == std::vector<std::uint16_t>(64, 9U));
     }
+
+    TEST_CASE("reachable_variants: gates B_L / D_B buckets across sessions x spec, partial residency, and force_scan") {
+        using ttiom::devexp::reachable_variants;
+        using V = std::vector<int>;
+
+        // Non-positive total_variants yields empty.
+        CHECK(reachable_variants(0, 8) == V{});
+        CHECK(reachable_variants(-1, 8) == V{});
+
+        // total_variants == 1 (ZeroMoe / slots <= 8): scan only, regardless of max_distinct_slots.
+        for (const int m : {0, 1, 8, 32, 256}) {
+            CAPTURE(m);
+            CHECK(reachable_variants(1, m, false) == V{0});
+            CHECK(reachable_variants(1, m, true) == V{0});
+        }
+
+        // Full 6-variant layer (scan + {8, 16, 32, 64, 128}) across all sessions x spec boundaries.
+        CHECK(reachable_variants(6, 8) == V{1});                   // 1 session, spec 0
+        CHECK(reachable_variants(6, 16) == V{1, 2});               // 2 sessions or spec 1
+        CHECK(reachable_variants(6, 24) == V{1, 2, 3});            // 3 sessions or spec 2
+        CHECK(reachable_variants(6, 32) == V{1, 2, 3});            // 4 sessions or 1 x spec 3
+        CHECK(reachable_variants(6, 64) == V{1, 2, 3, 4});         // 8 sessions or 2 x spec 3
+        CHECK(reachable_variants(6, 128) == V{1, 2, 3, 4, 5});     // 16 sessions or 4 x spec 3
+        CHECK(reachable_variants(6, 129) == V{0, 1, 2, 3, 4, 5});  // > 128 needs scan
+        CHECK(reachable_variants(6, 256) == V{0, 1, 2, 3, 4, 5});  // 32 sessions
+
+        // force_scan always includes v0 alongside reachable compact buckets.
+        CHECK(reachable_variants(6, 8, true) == V{0, 1});
+        CHECK(reachable_variants(6, 32, true) == V{0, 1, 2, 3});
+        CHECK(reachable_variants(6, 128, true) == V{0, 1, 2, 3, 4, 5});
+
+        // Partial-residency total_variants in {2, 3, 4, 5} (and Drafter with total_variants == 2, G=8).
+        CHECK(reachable_variants(2, 8) == V{1});      // Drafter at 1 session
+        CHECK(reachable_variants(2, 9) == V{0, 1});   // > G=8 falls back to scan
+        CHECK(reachable_variants(2, 16) == V{0, 1});  // Drafter at 2 sessions
+        CHECK(reachable_variants(3, 8) == V{1});
+        CHECK(reachable_variants(3, 16) == V{1, 2});
+        CHECK(reachable_variants(3, 17) == V{0, 1, 2});
+        CHECK(reachable_variants(4, 32) == V{1, 2, 3});
+        CHECK(reachable_variants(4, 33) == V{0, 1, 2, 3});
+        CHECK(reachable_variants(5, 64) == V{1, 2, 3, 4});
+        CHECK(reachable_variants(5, 65) == V{0, 1, 2, 3, 4});
+    }
 }

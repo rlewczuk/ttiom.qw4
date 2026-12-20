@@ -22,8 +22,9 @@ void set_breakdown(LayerStack&, perf::Breakdown*);  // Config::breakdown after o
 void set_replay(LayerStack&, bool);  // on (the default): steps at R = 32 replay; off: every step runs eagerly
 void warm_kv_io(LayerStack&);        // open's kv_io warm-up again: a row read and write-back, a retile of Session 0
 const TraceStats& trace_stats(const LayerStack&);                    // the captures of open
-const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // theirs, in segment_order(layers)
-ttnn::MeshTraceId trace_id(const LayerStack&, SegmentId);            // any segment's, B_L's variants included
+const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // in capture_order (trace_stats().bytes)
+bool has_trace(const LayerStack&, SegmentId);                        // whether `id` was captured
+ttnn::MeshTraceId trace_id(const LayerStack&, SegmentId);            // any captured segment's; std::out_of_range else
 // Called right before segment_b_shared(layer) on chunk steps that overlap shared_expert with routing; null: none.
 void set_segment_b_hook(LayerStack&, std::function<void(int)>);
 // Reads back one row (0..31) of the Drafter's last logits_rm into out (size >= drafter_head_vocab()).

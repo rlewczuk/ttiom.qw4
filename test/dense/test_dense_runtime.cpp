@@ -1236,3 +1236,106 @@ TEST_CASE("Open at 131,072 with no weights and no Engram hook: activation bounds
     CHECK(sink.calls == RecordingSink::expected(false));
     stack.reset();
 }
+
+namespace {
+
+class MultiVariantMoeHook final : public MoeHook {
+public:
+    int variants(int /*layer*/) const override { return 6; }
+    int route(const MoeInput&) override { return next_variant; }
+    void hot(const MoeDeviceInput& in) override { hot_variants.emplace_back(in.layer, in.variant); }
+    void cold(const MoeInput&) override {}
+    void combine(const MoeDeviceInput&, ttnn::Tensor&) override {}
+
+    int next_variant = 1;
+    std::vector<std::pair<int, int>> hot_variants;
+};
+
+}  // namespace
+
+TEST_CASE("Gated B_L capture skips unreachable buckets and falls back eagerly on uncaptured variants") {
+    using ttiom::dense::SegmentId;
+    const auto b_seg = [](int layer, int v) {
+        return SegmentId{.kind = SegmentId::Kind::B, .layer = layer, .variant = v};
+    };
+
+    // 1. sessions=1, verify_rows=0: max_distinct_slots = 8 -> captures only B_Lv1 (82 total segments).
+    {
+        MultiVariantMoeHook moe;
+        std::unique_ptr<LayerStack> stack = open_identity(
+            device(),
+            model(),
+            Config{.context_length = 4'096, .chunk_tokens = 32, .sessions = 1, .verify_rows = 0},
+            moe,
+            nullptr,
+            std::vector<int>{},
+            false);
+        CHECK(dense_testing::trace_stats(*stack).bytes.size() == 82);
+        for (const int L : {0, kLayers - 1}) {
+            CAPTURE(L);
+            CHECK_FALSE(dense_testing::has_trace(*stack, b_seg(L, 0)));
+            CHECK(dense_testing::has_trace(*stack, b_seg(L, 1)));
+            for (int v = 2; v < 6; ++v) {
+                CHECK_FALSE(dense_testing::has_trace(*stack, b_seg(L, v)));
+            }
+        }
+
+        const auto t = tokens(1, 610);
+        // Captured v1 replays (no host hot() calls during step).
+        moe.hot_variants.clear();
+        moe.next_variant = 1;
+        stack->run(Step{.mode = Mode::Decode, .tokens = t, .start_pos = 0, .logits = Logits::None});
+        CHECK(moe.hot_variants.empty());
+
+        // Uncaptured v0 and v3 fall back eagerly with the requested variant.
+        for (const int uncaptured : {0, 3}) {
+            CAPTURE(uncaptured);
+            moe.hot_variants.clear();
+            moe.next_variant = uncaptured;
+            stack->run(Step{.mode = Mode::Decode, .tokens = t, .start_pos = stack->position(), .logits = Logits::None});
+            REQUIRE(moe.hot_variants.size() == static_cast<std::size_t>(kLayers));
+            for (int L = 0; L < kLayers; ++L) {
+                CHECK(moe.hot_variants[static_cast<std::size_t>(L)] == std::pair{L, uncaptured});
+            }
+        }
+        stack.reset();
+    }
+
+    // 2. sessions=1, verify_rows=4: max_distinct_slots = 32 -> captures B_Lv1..v3 (162 total segments).
+    {
+        MultiVariantMoeHook moe;
+        std::unique_ptr<LayerStack> stack = open_identity(
+            device(),
+            model(),
+            Config{.context_length = 4'096, .chunk_tokens = 32, .sessions = 1, .verify_rows = 4},
+            moe,
+            nullptr,
+            std::vector<int>{},
+            false);
+        CHECK(dense_testing::trace_stats(*stack).bytes.size() == 162);
+        for (const int L : {0, kLayers - 1}) {
+            CAPTURE(L);
+            CHECK_FALSE(dense_testing::has_trace(*stack, b_seg(L, 0)));
+            CHECK(dense_testing::has_trace(*stack, b_seg(L, 1)));
+            CHECK(dense_testing::has_trace(*stack, b_seg(L, 2)));
+            CHECK(dense_testing::has_trace(*stack, b_seg(L, 3)));
+            CHECK_FALSE(dense_testing::has_trace(*stack, b_seg(L, 4)));
+            CHECK_FALSE(dense_testing::has_trace(*stack, b_seg(L, 5)));
+        }
+
+        const auto t = tokens(1, 611);
+        moe.hot_variants.clear();
+        moe.next_variant = 3;
+        stack->run(Step{.mode = Mode::Decode, .tokens = t, .start_pos = 0, .logits = Logits::None});
+        CHECK(moe.hot_variants.empty());
+
+        moe.hot_variants.clear();
+        moe.next_variant = 4;
+        stack->run(Step{.mode = Mode::Decode, .tokens = t, .start_pos = stack->position(), .logits = Logits::None});
+        REQUIRE(moe.hot_variants.size() == static_cast<std::size_t>(kLayers));
+        for (int L = 0; L < kLayers; ++L) {
+            CHECK(moe.hot_variants[static_cast<std::size_t>(L)] == std::pair{L, 4});
+        }
+        stack.reset();
+    }
+}

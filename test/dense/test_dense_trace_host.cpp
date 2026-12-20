@@ -135,3 +135,71 @@ TEST_CASE("TraceStats: total_bytes is the sum; print has one line per segment, t
     CHECK(summary.str().starts_with("dense traces: 81 segments, total " + std::to_string(sum) + " B"));
     CHECK(summary.str().find("largest H " + std::to_string(4'096 * 41) + " B") != std::string::npos);
 }
+
+TEST_CASE("capture_order: preserves A_0, B_0, ..., H, Hv1 when b_variants returns {0} and gates sparse/Drafter") {
+    using ttiom::dense::capture_order;
+    const auto names = [](const std::vector<SegmentId>& ids) {
+        std::vector<std::string> out;
+        out.reserve(ids.size());
+        for (const SegmentId id : ids) {
+            out.push_back(ttiom::dense::name(id));
+        }
+        return out;
+    };
+
+    // Default b_variants (and explicit {0}): identical to segment_order + Hv1.
+    CHECK(
+        names(capture_order(2, {}, {}, false, 2)) == std::vector<std::string>{"A_0", "B_0", "A_1", "B_1", "H", "Hv1"});
+    CHECK(
+        names(capture_order(
+            2, [](int) { return std::vector<int>{0}; }, {}, false, 1)) ==
+        std::vector<std::string>{"A_0", "B_0", "A_1", "B_1", "H"});
+
+    // Gated sessions=1, spec=0 (v1 only, skipping v0) + Drafter (D_Bv1 only) + drafter_fill.
+    CHECK(
+        names(capture_order(
+            2, [](int) { return std::vector<int>{1}; }, {1}, true, 2)) ==
+        std::vector<std::string>{"A_0", "A_1", "H", "B_0v1", "B_1v1", "Hv1", "D_A", "D_Bv1", "D_H", "D_F"});
+
+    // Mixed per-layer variants (partial residency: layer 0 has {0, 1}, layer 1 has {1, 2, 3}, layer 2 has {0}).
+    CHECK(
+        names(capture_order(
+            3,
+            [](int L) {
+                if (L == 0) {
+                    return std::vector<int>{0, 1};
+                }
+                if (L == 1) {
+                    return std::vector<int>{1, 2, 3};
+                }
+                return std::vector<int>{0};
+            },
+            {0, 1},
+            false,
+            2)) == std::vector<std::string>{
+                       "A_0",
+                       "B_0",
+                       "A_1",
+                       "A_2",
+                       "B_2",
+                       "H",
+                       "B_0v1",
+                       "B_1v1",
+                       "B_1v2",
+                       "B_1v3",
+                       "Hv1",
+                       "D_A",
+                       "D_B",
+                       "D_Bv1",
+                       "D_H"});
+
+    // Zero layers (H only).
+    CHECK(names(capture_order(0)) == std::vector<std::string>{"H"});
+
+    // Invalid inputs throw std::invalid_argument.
+    CHECK_THROWS_AS((void)capture_order(-1), std::invalid_argument);
+    CHECK_THROWS_AS((void)capture_order(1, {}, {}, false, 0), std::invalid_argument);
+    CHECK_THROWS_AS((void)capture_order(1, {}, {}, false, 3), std::invalid_argument);
+    CHECK_THROWS_AS((void)capture_order(1, [](int) { return std::vector<int>{-1}; }), std::invalid_argument);
+    CHECK_THROWS_AS((void)capture_order(1, {}, {-1}), std::invalid_argument);
+}

@@ -565,7 +565,8 @@ TEST_CASE("drafter prefill device: from_pending after chunk/sweep/other-session 
     });
     CHECK(pk.buffer_allocations == 0);
     if (s.log_start == 0) {
-        td::expect_no_buffer_in_transients(td::device(), *s.log, ttiom::dense::testing::trace_ids(stack));
+        td::expect_no_buffer_in_transients(
+            td::device(), *s.log, ttiom::dense::testing::trace_ids(stack), ttiom::dense::testing::trace_stats(stack));
     } else {
         const auto recs = s.log->records();
         CHECK(td::buffers_in_transients(std::span(recs).subspan(s.log_start)).empty());

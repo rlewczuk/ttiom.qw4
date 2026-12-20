@@ -15,6 +15,10 @@
 #include <tt-metalium/mesh_trace_id.hpp>
 #include <ttnn/device.hpp>
 
+namespace ttiom::dense {
+struct TraceStats;
+}
+
 namespace ttiom::test::dense {
 
 // The transients check of docs/architecture.md § 4.3 item 5: a buffer allocated after a capture and still alive
@@ -71,9 +75,12 @@ struct Offender {
 std::vector<Offender> buffers_in_transients(std::span<const AllocationRecord>);
 
 // CHECKs that buffers_in_transients(log.records()) is empty, printing each offender to std::clog with its segment
-// (ids: the captures in segment_order(layers)), address, size per bank, type and uid, and, under
+// (ids and stats in matching capture_order), address, size per bank, type and uid, and, under
 // TT_METAL_TRACE_ALLOC_TRACKING=1, its allocation context from tt-metal's trace allocation tracker.
 void expect_no_buffer_in_transients(
-    ttnn::MeshDevice&, const AllocationLog&, std::span<const tt::tt_metal::distributed::MeshTraceId> ids);
+    ttnn::MeshDevice&,
+    const AllocationLog&,
+    std::span<const tt::tt_metal::distributed::MeshTraceId> ids,
+    const ttiom::dense::TraceStats& stats);
 
 }  // namespace ttiom::test::dense

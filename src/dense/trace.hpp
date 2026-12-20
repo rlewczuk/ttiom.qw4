@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -30,11 +31,22 @@ std::string name(SegmentId);  // "A_0", "B_0", …, "B_39", "H"; "B_3v1" for B_3
 // A_0, B_0, A_1, …, B_{layers−1}, H: the step order, 2 · layers + 1 segments (two per backbone layer, then H).
 std::vector<SegmentId> segment_order(int layers);
 
+// The exact sequence of segments warm-up and Traces::capture run: A_L (and B_L variant 0 if present in b_variants(L))
+// per layer, H (variant 0), then B_L variants > 0 by layer, H variant 1 (when h_variants > 1), and (when
+// drafter_b_variants is non-empty) D_A, D_B for each listed variant, D_H, and (when drafter_fill) D_F. An empty
+// b_variants defaults to {0} for every layer, preserving segment_order(layers) followed by Hv1.
+std::vector<SegmentId> capture_order(
+    int layers,
+    const std::function<std::vector<int>(int layer)>& b_variants = {},
+    const std::vector<int>& drafter_b_variants = {},
+    bool drafter_fill = false,
+    int h_variants = 1);
+
 // Whether a step of shape R replays its segments: R == 32, replay on and no eager mode set.
 bool replays(int R, bool replay_on, bool eager_set);
 
 struct TraceStats {
-    // capture size per segment, in segment_order(layers), then the B variants above 0 by layer
+    // capture size per segment, in capture_order(...)
     std::vector<std::pair<SegmentId, std::size_t>> bytes;
     std::size_t total_bytes = 0, region_bytes = 0;
 
@@ -43,8 +55,7 @@ struct TraceStats {
     void print_summary(std::ostream&) const;  // open's line: count, total, region, the largest segment
 };
 
-// The 2 · layers + 1 captures of a LayerStack, and B_L's other variants, made once by capture() and released by the
-// destructor.
+// The Traced Segments of a LayerStack, made once by capture() and released by the destructor.
 class Traces {
 public:
     Traces(ttnn::MeshDevice& device, int layers) : device_(device), layers_(layers) {}
@@ -52,33 +63,36 @@ public:
     Traces& operator=(const Traces&) = delete;
     ~Traces();  // waits for CQ0, then releases each capture
 
-    // run(id) eagerly for every segment in segment_order(layers), B_L's variants 1 .. variants(L) − 1, and (when
-    // drafter_b_variants > 0) D_A, D_B variants 0 .. drafter_b_variants − 1, D_H; then again for each inside a capture
-    // on CQ0 (all warm-ups before the first capture: docs/architecture.md § 4.3 item 5).
+    // run(id) eagerly for every segment in capture_order(layers, b_variants, drafter_b_variants, drafter_fill,
+    // h_variants), then again for each inside a capture on CQ0 (all warm-ups before the first capture:
+    // docs/architecture.md § 4.3 item 5).
     void capture(
         const std::function<void(SegmentId)>& run,
-        const std::function<int(int layer)>& variants = {},
-        int drafter_b_variants = 0,
+        const std::function<std::vector<int>(int layer)>& b_variants = {},
+        const std::vector<int>& drafter_b_variants = {},
         bool drafter_fill = false,
         int h_variants = 1);
-    // execute_trace on CQ0, non-blocking; throws std::out_of_range before capture() and for a variant not captured
+    // Whether `id` has a captured trace.
+    bool has(SegmentId) const;
+    // execute_trace on CQ0, non-blocking; throws std::out_of_range before capture() and for a segment not captured
     void replay(SegmentId);
     const TraceStats& stats() const { return stats_; }
-    const std::vector<ttnn::MeshTraceId>& ids() const { return ids_; }  // in segment_order(layers)
-    ttnn::MeshTraceId id(SegmentId) const;  // any segment's, variants included; std::out_of_range as replay
+    const std::vector<ttnn::MeshTraceId>& ids() const { return captured_ids_; }  // in capture_order (stats_.bytes)
+    ttnn::MeshTraceId id(SegmentId) const;  // any captured segment's; std::out_of_range as replay
 
 private:
     void release_all() noexcept;
-    void keep(SegmentId, ttnn::MeshTraceId);  // into ids_ or variant_ids_
-    std::vector<ttnn::MeshTraceId> all_ids() const;
+    void keep(SegmentId, ttnn::MeshTraceId);
+    std::optional<ttnn::MeshTraceId> lookup(SegmentId) const;
 
     ttnn::MeshDevice& device_;
     int layers_;
-    std::vector<ttnn::MeshTraceId> ids_;  // segment_order(layers_) index: A_L 2L, B_L 2L + 1, H 2 · layers
-    std::vector<std::vector<ttnn::MeshTraceId>> variant_ids_;  // per layer, B_L's variants 1, 2, …
-    std::optional<ttnn::MeshTraceId> h_logits_;                // H variant 1 (H_logits)
+    std::vector<ttnn::MeshTraceId> captured_ids_;
+    std::vector<std::optional<ttnn::MeshTraceId>> a_ids_;               // [layers_]
+    std::vector<std::vector<std::optional<ttnn::MeshTraceId>>> b_ids_;  // [layers_][variant]
+    std::array<std::optional<ttnn::MeshTraceId>, 2> h_ids_{};           // H (0), Hv1 (1)
     std::optional<ttnn::MeshTraceId> drafter_a_;
-    std::vector<ttnn::MeshTraceId> drafter_b_;  // D_B variants 0, 1, …
+    std::vector<std::optional<ttnn::MeshTraceId>> drafter_b_;  // [variant]
     std::optional<ttnn::MeshTraceId> drafter_h_;
     std::optional<ttnn::MeshTraceId> drafter_f_;
     TraceStats stats_;

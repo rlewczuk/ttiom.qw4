@@ -25,8 +25,6 @@ namespace ttiom::test::dense {
 
 namespace {
 
-constexpr int kStackLayers = 40;  // the LayerStack's backbone layers
-
 using tt::tt_metal::BufferType;
 
 const char* type_name(BufferType t) { return t == BufferType::DRAM ? "DRAM" : "L1"; }
@@ -121,15 +119,19 @@ std::vector<Offender> buffers_in_transients(std::span<const AllocationRecord> re
 }
 
 void expect_no_buffer_in_transients(
-    ttnn::MeshDevice& device, const AllocationLog& log, std::span<const tt::tt_metal::distributed::MeshTraceId> ids) {
+    ttnn::MeshDevice& device,
+    const AllocationLog& log,
+    std::span<const tt::tt_metal::distributed::MeshTraceId> ids,
+    const ttiom::dense::TraceStats& stats) {
     namespace tracker = tt::tt_metal::distributed::trace_allocation_tracker;
     const auto offenders = buffers_in_transients(log.records());
-    const auto order = ttiom::dense::segment_order(kStackLayers);
     std::map<std::uint32_t, std::unordered_map<std::size_t, std::string>> contexts;  // by trace, under tracking
     for (const Offender& o : offenders) {
         const auto at = std::find_if(ids.begin(), ids.end(), [&](const auto& id) { return *id == o.trace; });
-        const std::string segment =
-            at == ids.end() ? std::format("trace {}", o.trace) : ttiom::dense::name(order.at(at - ids.begin()));
+        const std::size_t idx = at != ids.end() ? static_cast<std::size_t>(at - ids.begin()) : stats.bytes.size();
+        const std::string segment = (idx < stats.bytes.size() && ids.size() == stats.bytes.size())
+                                        ? ttiom::dense::name(stats.bytes[idx].first)
+                                        : std::format("trace {}", o.trace);
         std::string context;
         if (tt::tt_metal::trace_allocation_tracking_enabled() && at != ids.end()) {
             auto [c, added] = contexts.try_emplace(o.trace);

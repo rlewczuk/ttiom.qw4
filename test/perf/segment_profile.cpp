@@ -789,18 +789,14 @@ TEST_CASE("segment_profile") {
     ttnn::MeshDevice& device = stack.device();
     auto& queue = device.mesh_command_queue(0);
     const double open_ms = ms_since(open_start);
-    const auto& ids = ttiom::dense::testing::trace_ids(stack);
-    if (ids.size() != static_cast<std::size_t>((2 * n_layers) + 1)) {
-        throw std::runtime_error(
-            "the stack holds " + std::to_string(ids.size()) + " traces, not " + std::to_string((2 * n_layers) + 1));
-    }
 
     json segments = json::array();
     const auto order = ttiom::dense::segment_order(n_layers);
-    for (std::size_t i = 0; i < order.size(); ++i) {
-        const SegmentId id = order[i];
+    for (const SegmentId id : order) {
         const bool is_selected = std::any_of(
             selected.begin(), selected.end(), [&](SegmentId s) { return s.kind == id.kind && s.layer == id.layer; });
+        const json tid = ttiom::dense::testing::has_trace(stack, id) ? json(*ttiom::dense::testing::trace_id(stack, id))
+                                                                     : json(nullptr);
         segments.push_back(
             {{"name", ttiom::dense::name(id)},
              {"class",
@@ -809,7 +805,7 @@ TEST_CASE("segment_profile") {
                                               : "H"},
              {"layer", id.layer},
              {"layer_kind", layer_kind(id)},
-             {"trace_id", *ids[i]},
+             {"trace_id", tid},
              {"selected", is_selected}});
     }
     // B_L's variant captures (docs/architecture.md § 6.1): a step replays one of B_L's captures, the one route chose.
@@ -817,6 +813,9 @@ TEST_CASE("segment_profile") {
     for (const SegmentId id : order) {
         for (int v = 1; id.kind == SegmentId::Kind::B && v < hook.variants(id.layer); ++v) {
             const SegmentId at{.kind = id.kind, .layer = id.layer, .variant = v};
+            if (!ttiom::dense::testing::has_trace(stack, at)) {
+                continue;
+            }
             variants.push_back(
                 {{"name", ttiom::dense::name(at)},
                  {"segment", ttiom::dense::name(id)},
@@ -959,17 +958,17 @@ TEST_CASE("segment_profile") {
             p["mode"] = "warmup";
             phases.push_back(p);
             for (const SegmentId id : selected) {
-                const std::size_t i =
-                    std::distance(order.begin(), std::find_if(order.begin(), order.end(), [&](SegmentId s) {
-                                      return s.kind == id.kind && s.layer == id.layer;
-                                  }));
                 // B_L at the variant the base step's route chose (its tables hold that step's picks).
                 const auto routed = hook.routed.find(id.layer);
                 const SegmentId at{
                     .kind = id.kind,
                     .layer = id.layer,
                     .variant = id.kind == SegmentId::Kind::B && routed != hook.routed.end() ? routed->second : 0};
-                const ttnn::MeshTraceId trace = at.variant == 0 ? ids[i] : ttiom::dense::testing::trace_id(stack, at);
+                if (!ttiom::dense::testing::has_trace(stack, at)) {
+                    throw std::runtime_error(
+                        "segment_profile: selected segment " + ttiom::dense::name(at) + " was not captured");
+                }
+                const ttnn::MeshTraceId trace = ttiom::dense::testing::trace_id(stack, at);
                 std::vector<double> walls;
                 for (int k = 0; k < replays; ++k) {
                     const auto start = clock_type::now();

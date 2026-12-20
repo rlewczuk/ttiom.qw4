@@ -36,6 +36,7 @@
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
 #include "dense/weights.hpp"
+#include "devexp/tables.hpp"
 #include "model/dense/drafter.hpp"
 #include "model/dense/drafter_prefill.hpp"
 #include "model/dense/pending_row.hpp"
@@ -373,11 +374,17 @@ void Runtime::capture() {
     s.env.points = nullptr;
     s.program->tables(std::span(&zero, 1));
     s.program->write_tables(0);
-    int drafter_variants = 0;
+    const int active = max_active_sessions(config);
+    const int rows_per_session = config.verify_rows > 0 ? config.verify_rows : 1;
+    const int max_decode_rows = std::min(kDecodeRows, active * rows_per_session);
+    const int max_distinct_b = std::min(moe_shape.experts, moe_shape.k * max_decode_rows);
+    std::vector<int> drafter_variants;
     if (drafter_program != nullptr) {
         drafter_program->set_zero_tables();
         drafter_program->write_tables();
-        drafter_variants = moe.variants(drafter_program->layer());
+        const int max_drafter_rows = std::min(kDecodeRows, active);
+        const int max_distinct_db = std::min(moe_shape.experts, moe_shape.k * max_drafter_rows);
+        drafter_variants = devexp::reachable_variants(moe.variants(drafter_program->layer()), max_distinct_db);
     }
     // Warm up ops::read_tile_rows for keep_pending before traces.capture (all skip_row: writes nothing).
     if (drafter_program != nullptr) {
@@ -388,7 +395,7 @@ void Runtime::capture() {
     }
     traces.capture(
         [&](SegmentId id) { segment(s, id); },
-        [&](int layer) { return moe.variants(layer); },
+        [&](int layer) { return devexp::reachable_variants(moe.variants(layer), max_distinct_b); },
         drafter_variants,
         config.drafter_fill,
         /*h_variants=*/2);
@@ -731,7 +738,7 @@ void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
     const auto t0 = sync_segments ? bd->now() : perf::Breakdown::Clock::time_point{};
     {
         const perf::Scope dispatch(bd, perf::Part::dispatch);
-        if (replay) {
+        if (replay && traces.has(id)) {
             traces.replay(id);
             perf::count_replay(bd);
         } else {
@@ -1383,6 +1390,11 @@ void check_config(const Config& config, int experts, int k) {
             "LayerStack: sessions " + std::to_string(config.sessions) + " is outside [1, " +
             std::to_string(kMaxSessions) + "]");
     }
+    if (config.active_sessions != 0 && (config.active_sessions < 1 || config.active_sessions > config.sessions)) {
+        throw std::invalid_argument(
+            "LayerStack: active_sessions " + std::to_string(config.active_sessions) + " is not 0 or in [1, " +
+            std::to_string(config.sessions) + "]");
+    }
     const int sweep = config.sweep_tokens;
     if (sweep != 0 && (sweep < config.chunk_tokens || sweep % config.chunk_tokens != 0)) {
         throw std::invalid_argument(
@@ -1495,6 +1507,7 @@ void warm_kv_io(LayerStack& stack) { Access::runtime(stack).state().warm(); }
 
 const TraceStats& trace_stats(const LayerStack& stack) { return Access::runtime(stack).traces.stats(); }
 const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack& stack) { return Access::runtime(stack).traces.ids(); }
+bool has_trace(const LayerStack& stack, SegmentId id) { return Access::runtime(stack).traces.has(id); }
 ttnn::MeshTraceId trace_id(const LayerStack& stack, SegmentId id) { return Access::runtime(stack).traces.id(id); }
 
 }  // namespace testing

@@ -177,6 +177,27 @@ int distinct_slots(std::span<const HotPick> picks) {
     return n;
 }
 
+std::vector<int> reachable_variants(int total_variants, int max_distinct_slots, bool force_scan) {
+    if (total_variants <= 0) {
+        return {};
+    }
+    const int compact_count = std::clamp(total_variants - 1, 0, static_cast<int>(kCompactBuckets.size()));
+    std::vector<int> out;
+    out.reserve(static_cast<std::size_t>(compact_count + 1));
+    const bool need_scan = compact_count == 0 || force_scan ||
+                           kCompactBuckets[static_cast<std::size_t>(compact_count - 1)] < max_distinct_slots;
+    if (need_scan) {
+        out.push_back(0);
+    }
+    for (int i = 0; i < compact_count; ++i) {
+        const int prev = i == 0 ? 0 : kCompactBuckets[static_cast<std::size_t>(i - 1)];
+        if (max_distinct_slots > prev) {
+            out.push_back(i + 1);
+        }
+    }
+    return out;
+}
+
 CompactStage::CompactStage(int slots, int groups, bool pad_index) :
     slots_(slots),
     groups_(groups),

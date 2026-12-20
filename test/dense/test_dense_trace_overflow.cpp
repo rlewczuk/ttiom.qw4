@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/tensor/tensor.hpp>
@@ -146,4 +147,62 @@ TEST_CASE("one capture past the region by its count: Traces' error naming H, the
 
     check_overflow(overflow(adds, 0, ops), 0, "H");
     check_captures_again(adds);
+}
+
+TEST_CASE("sparse capture: skips v0, exposes has/id/replay, throws on uncaptured variants") {
+    REQUIRE(mesh().get_trace_buffers_size() == 0);
+    Adds adds;
+    Traces traces(mesh(), 2);
+    traces.capture(
+        [&](SegmentId) { adds.add(1); },
+        [](int layer) { return layer == 0 ? std::vector<int>{1} : std::vector<int>{1, 3}; },
+        /*drafter_b_variants=*/{1},
+        /*drafter_fill=*/false,
+        /*h_variants=*/2);
+
+    // 2 A_L + H + B_0v1 + B_1v1 + B_1v3 + Hv1 + D_A + D_Bv1 + D_H = 10 captured traces.
+    REQUIRE(traces.stats().bytes.size() == 10);
+    CHECK(traces.ids().size() == traces.stats().bytes.size());
+
+    const auto seg = [](SegmentId::Kind k, int layer, int variant = 0) {
+        return SegmentId{.kind = k, .layer = layer, .variant = variant};
+    };
+    const std::vector<SegmentId> captured{
+        seg(SegmentId::Kind::A, 0),
+        seg(SegmentId::Kind::A, 1),
+        seg(SegmentId::Kind::H, 2, 0),
+        seg(SegmentId::Kind::B, 0, 1),
+        seg(SegmentId::Kind::B, 1, 1),
+        seg(SegmentId::Kind::B, 1, 3),
+        seg(SegmentId::Kind::H, 2, 1),
+        seg(SegmentId::Kind::D_A, 2),
+        seg(SegmentId::Kind::D_B, 2, 1),
+        seg(SegmentId::Kind::D_H, 2),
+    };
+    for (std::size_t i = 0; i < captured.size(); ++i) {
+        CAPTURE(ttiom::dense::name(captured[i]));
+        CHECK(traces.has(captured[i]));
+        CHECK(traces.id(captured[i]) == traces.ids()[i]);
+        CHECK_NOTHROW(traces.replay(captured[i]));
+    }
+    tt::tt_metal::distributed::Finish(mesh().mesh_command_queue(0));
+
+    const std::vector<SegmentId> absent{
+        seg(SegmentId::Kind::B, 0, 0),
+        seg(SegmentId::Kind::B, 0, 2),
+        seg(SegmentId::Kind::B, 1, 0),
+        seg(SegmentId::Kind::B, 1, 2),
+        seg(SegmentId::Kind::B, 2, 1),
+        seg(SegmentId::Kind::A, 2),
+        seg(SegmentId::Kind::H, 1, 0),
+        seg(SegmentId::Kind::D_B, 2, 0),
+        seg(SegmentId::Kind::D_B, 2, 2),
+        seg(SegmentId::Kind::D_F, 2),
+    };
+    for (const SegmentId id : absent) {
+        CAPTURE(ttiom::dense::name(id));
+        CHECK_FALSE(traces.has(id));
+        CHECK_THROWS_AS((void)traces.id(id), std::out_of_range);
+        CHECK_THROWS_AS(traces.replay(id), std::out_of_range);
+    }
 }

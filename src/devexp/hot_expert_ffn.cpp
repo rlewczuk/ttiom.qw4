@@ -18,7 +18,6 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
-#include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
@@ -29,6 +28,7 @@
 #include "devexp/testing.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/row_write.hpp"
+#include "ttiom/ops/slot_sum.hpp"
 #include "ttiom/ops/untilize_row_scatter.hpp"
 
 namespace ttiom {
@@ -80,7 +80,7 @@ std::uint64_t bank_bytes(std::uint64_t size, std::uint64_t page_size, std::uint3
 }
 
 // The pages of base from first_page on, with base's page size; first_page a multiple of the DRAM banks (State's
-// layout puts every view there; a slot of y is one where dim / 32 is, else enqueue_scan copies it out).
+// layout puts every view there).
 ttnn::Tensor view(const ttnn::Tensor& base, const mt::TensorSpec& spec, std::uint64_t first_page) {
     const auto& buffer = base.device_storage().get_mesh_buffer();
     const std::uint64_t page = buffer.device_local_config().page_size;
@@ -125,13 +125,6 @@ int rows_of(const ttnn::Tensor& x) {
 struct FfnViews {
     ttnn::Tensor gate, up, gate32, up32, h, y;
 };
-
-// State::sum_cores: an 8 x 4 rectangle from (0, 0), clamped to the device's compute grid.
-ttnn::CoreRangeSet slot_sum_cores(ttnn::MeshDevice& device) {
-    const auto grid = device.compute_with_storage_grid_size();
-    const std::size_t cols = std::min<std::size_t>(8, grid.x), rows = std::min<std::size_t>(4, grid.y);
-    return ttnn::CoreRangeSet(ttnn::CoreRange({0, 0}, {cols - 1, rows - 1}));
-}
 
 struct BucketTable {
     int groups = 0;
@@ -186,9 +179,7 @@ struct HotExpertFfn::State {
 
     bool scan_allocated = false;
     ttnn::Tensor gate_buf, up_buf, h_buf, y_buf;
-    std::map<int, FfnViews> views;     // per distinct slot count
-    std::vector<ttnn::Tensor> y_slot;  // [1, 1, 32, dim] views of y, per slot, when dim / 32 pages are whole bank rows
-    ttnn::Tensor y_one;                // else: [1, 1, 32, dim], each slot's y copied there in turn
+    std::map<int, FfnViews> views;  // per distinct slot count
     // The compact variants' x, copied into each of its G groups ([1, G, 32, dim] bf16) from a single buffer sized for
     // the largest bucket, and its per-group / per-bucket views, under a Hot kernel without a shared-x grouped mode
     // (bfp8_slot_matmul); mxfp4_matmul's gate and up read the layer's x [1, 1, 32, dim] itself (mxfp4_hot). The
@@ -197,12 +188,6 @@ struct HotExpertFfn::State {
     std::vector<ttnn::Tensor> group_x;
     std::map<int, ttnn::Tensor> group_x_views;
     std::vector<LayerTables> layers;
-    // The cores of the 32-row scan's slot-sum adds (S + 1 a layer, in every traced MoE segment): binary_ng puts its
-    // kernels and runtime args on every core of its grid, so a traced add's bytes grow with the grid (18.9 KB on the
-    // p150a's 110 cores, 6.1 KB on 8 x 4), and Qwen's all-Hot layers (S = 256) outgrew the trace region. 8 x 4 is the
-    // smallest grid no slower than the full one at Qwen's dim (4.1 / 5.4 us at 2,048, 6.2 / 7.1 us at
-    // 5,120; docs/architecture.md § 5.2). The same SFPU add per element, so the same bits.
-    ttnn::CoreRangeSet sum_cores;
 
     // The prefill shape (R = max_rows > 32): buffers for ARCH's 2R grouped rows (x, gate, up and h bf16; y fp32, which
     // also holds gate's and up's fp32 copies); the combine buffer yall, [1, 1, k·R, dim] fp32 ROW_MAJOR: plane q
@@ -240,8 +225,7 @@ struct HotExpertFfn::State {
         dim(static_cast<std::uint32_t>(s.dim)),
         inter(static_cast<std::uint32_t>(s.inter)),
         max_rows(rows),
-        banks(d.allocator()->get_num_banks(mt::BufferType::DRAM)),
-        sum_cores(slot_sum_cores(d)) {
+        banks(d.allocator()->get_num_banks(mt::BufferType::DRAM)) {
         if (max_rows > static_cast<int>(kTile)) {
             const auto T = static_cast<std::uint32_t>(2 * max_rows);
             pre_x = zeros(tile_spec(DataType::BFLOAT16, {1, 1, T, dim}));
@@ -611,31 +595,9 @@ struct HotExpertFfn::State {
         return writes;
     }
 
-    // Place s's y of v (a slot's, or a group's): its view, or (dim / 32 pages not whole bank rows) a copy into y_one;
-    // the same bits.
-    const ttnn::Tensor& slot_y(const FfnViews& v, int s) {
-        if (!y_slot.empty()) {
-            return y_slot[static_cast<std::size_t>(s)];
-        }
-        const auto at = static_cast<std::uint32_t>(s);
-        ttnn::slice(
-            v.y,
-            ttsl::SmallVector<std::uint32_t>{0, at, 0, 0},
-            ttsl::SmallVector<std::uint32_t>{1, at + 1, kTile, dim},
-            ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1},
-            std::nullopt,
-            y_one);
-        return y_one;
-    }
-
-    // The fp32 sum of v's first n places in order from +0, as the prefill path adds (place 0 plus +0, then the others,
-    // one path for every n): out is never -0 after the first add, so a term of ±0 leaves it unchanged.
-    void slot_sum(const FfnViews& v, int n, ttnn::Tensor& out) {
-        ttnn::add(slot_y(v, 0), 0.0F, std::nullopt, std::nullopt, out, {}, {}, {}, std::nullopt, sum_cores);
-        for (int s = 1; s < n; ++s) {
-            ttnn::add(out, slot_y(v, s), std::nullopt, std::nullopt, out, {}, {}, {}, std::nullopt, sum_cores);
-        }
-    }
+    // The fp32 sum of v.y's slots in ascending order from +0 as a single device op: out is never -0, matching the
+    // prefill path's rank-ordered adds bit for bit.
+    void slot_sum(const FfnViews& v, ttnn::Tensor& out) { ops::slot_sum(v.y, out); }
 
     // The 32-row shape, all variants: every op on the same buffers whatever the picks. Variant 0, ARCH § 5.2's scan
     // mode over all S slots (inactive slots add exactly 0); variants 1 .. n, the compact buckets over their G groups
@@ -653,7 +615,7 @@ struct HotExpertFfn::State {
         if (v == 0) {
             const FfnViews& f = views.at(t.slots);
             ffn(f, slots, t.mask, x, t.weights, std::nullopt);
-            slot_sum(f, t.slots, out);
+            slot_sum(f, out);
             return;
         }
         const BucketTable& b = t.buckets[static_cast<std::size_t>(v - 1)];
@@ -666,7 +628,7 @@ struct HotExpertFfn::State {
             }
             ffn(f, slots, t.mask, group_x_views.at(b.groups), b.group_weights, b.idx);
         }
-        slot_sum(f, b.groups, out);
+        slot_sum(f, out);
     }
 };
 
@@ -699,8 +661,8 @@ std::uint64_t HotExpertFfn::scan_bytes(const moe::MoeShape& shape, int slots, mo
     // allocate_scan()'s buffers as State lays them out, at the p150a's 8 DRAM banks (docs/architecture.md § 4.3;
     // static: no device here), each in the budget's unit: its pages rounded up to whole bank rows, as bank_bytes counts
     // them. gate, up, h bf16 of S × inter / 32 pages; y fp32 of S × dim / 32 pages, or more where gate's and up's fp32
-    // copies need it (y_spec); y_one when dim / 32 is not whole bank rows; the compact variant's G copies of x, bf16 of
-    // G × dim / 32 pages, where a layer of `slots` has the variant and the Hot kernel has no shared-x grouped mode.
+    // copies need it (y_spec); the compact variant's G copies of x, bf16 of G × dim / 32 pages, where a layer of
+    // `slots` has the variant and the Hot kernel has no shared-x grouped mode.
     constexpr std::uint64_t kBanks = 8, kBf16Page = std::uint64_t{kTile} * kTile * 2, kFp32Page = 2 * kBf16Page;
     const auto whole_rows = [](std::uint64_t pages) { return (pages + kBanks - 1) / kBanks * kBanks; };
     const auto S = static_cast<std::uint64_t>(slots);
@@ -708,9 +670,6 @@ std::uint64_t HotExpertFfn::scan_bytes(const moe::MoeShape& shape, int slots, mo
     const std::uint64_t dim_pages = static_cast<std::uint64_t>(shape.dim) / kTile;
     const std::uint64_t y_pages = std::max(S * dim_pages, whole_rows(inter_pages) + inter_pages);
     std::uint64_t bytes = (3 * whole_rows(inter_pages) * kBf16Page) + (whole_rows(y_pages) * kFp32Page);
-    if (dim_pages % kBanks != 0) {
-        bytes += whole_rows(dim_pages) * kFp32Page;
-    }
     const int max_g = devexp::max_compact_groups(slots, dim_pages % kBanks == 0);
     if (!mxfp4_hot(hot) && max_g > 0) {
         bytes += static_cast<std::uint64_t>(max_g) * dim_pages * kBf16Page;
@@ -740,16 +699,6 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
         s.up_buf = s.zeros(tile_spec(DataType::BFLOAT16, {1, S, kTile, s.inter}));
         s.h_buf = s.zeros(tile_spec(DataType::BFLOAT16, {1, S, kTile, s.inter}));
         s.y_buf = s.zeros(s.y_spec(S, kTile));
-        if ((s.dim / kTile) % s.banks == 0) {
-            for (std::uint32_t slot = 0; slot < S; ++slot) {
-                s.y_slot.push_back(view(
-                    s.y_buf,
-                    tile_spec(DataType::FLOAT32, {1, 1, kTile, s.dim}),
-                    std::uint64_t{slot} * (s.dim / kTile)));
-            }
-        } else {
-            s.y_one = s.zeros(tile_spec(DataType::FLOAT32, {1, 1, kTile, s.dim}));
-        }
     }
     const bool aligned = (s.dim / kTile) % s.banks == 0;
     const auto cap_buckets = [&](int n) {

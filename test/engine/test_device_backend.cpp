@@ -413,6 +413,7 @@ TEST_SUITE("device") {
         const auto check = [](const DeviceParams& p, int running, int kv) {
             CHECK(p.sessions == running);
             CHECK(p.dense.sessions == kv);
+            CHECK(p.dense.active_sessions == running);
         };
         check(device_params(with_sets({"model=/m.gguf"})), 1, 1);
         check(device_params(with_sets({"model=/m.gguf", "prompt_cache.device.sessions=2"})), 1, 3);

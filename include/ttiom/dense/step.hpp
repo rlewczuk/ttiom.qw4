@@ -64,9 +64,15 @@ struct Config {
     // Fill the Drafter's KV during every prompt call (chunk step, Prefill Sweep, <= 32-row prompt part) and keep each
     // Session's pending layer-39 row. True without a Drafter is a config error at open.
     bool drafter_fill = false;
+    // Maximum Sessions active simultaneously in a step (used to gate traced B_L / D_B variants); 0 = sessions,
+    // otherwise in [1, sessions].
+    int active_sessions = 0;
 };
 
 // Config::sweep_tokens resolved: chunk_tokens when 0.
 inline int sweep_rows(const Config& c) { return c.sweep_tokens == 0 ? c.chunk_tokens : c.sweep_tokens; }
+
+// Config::active_sessions resolved: sessions when 0.
+inline int max_active_sessions(const Config& c) { return c.active_sessions == 0 ? c.sessions : c.active_sessions; }
 
 }  // namespace ttiom::dense

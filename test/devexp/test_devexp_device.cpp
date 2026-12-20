@@ -677,9 +677,9 @@ TEST_SUITE("device") {
             scan_taken(kSyntheticShape, 7) == HotExpertFfn::scan_bytes(kSyntheticShape, 7, &ttiom::ops::mxfp4_matmul));
     }
 
-    // MOE/MINI: the mini's buffers are not whole bank rows (6 and 8 bf16 pages, y_one) and y holds more than S × dim;
+    // MOE/MINI: the mini's buffers are not whole bank rows (6 and 8 bf16 pages) and y holds more than S × dim;
     // the formula rounds each up to whole bank rows, as the allocator does, so it is exact here too, and the header's
-    // "144 KiB at the mini Qwen's" holds at 3 and 4 slots.
+    // "112 KiB at the mini Qwen's" holds at 3 and 4 slots.
     TEST_CASE("scan_bytes equals what allocate_scan takes at the mini shape, 3 and 4 slots") {
         for (const std::uint32_t S : {3U, 4U}) {
             CAPTURE(S);
@@ -687,7 +687,7 @@ TEST_SUITE("device") {
                                 bound = HotExpertFfn::scan_bytes(kMiniShape, S, &ttiom::ops::mxfp4_matmul);
             MESSAGE("mini, ", S, " slots: allocate_scan takes ", taken, " B, scan_bytes ", bound, " B");
             CHECK(taken == bound);
-            CHECK(bound == 147456);
+            CHECK(bound == 114688);
         }
     }
 
@@ -1559,6 +1559,92 @@ TEST_SUITE("device") {
         for (const auto t : traces) {
             ttnn::operations::trace::release_trace(&d, t);
         }
+    }
+
+    TEST_CASE("slot_sum 256 slots: bitwise across n in {8..256} x M_live in {1,4,16,32} and v0 trace < 128 KiB") {
+        constexpr int kSlots256 = 256;
+        constexpr int kPrefillRows = 64;
+        constexpr ttiom::moe::MoeShape kSlots256Shape{
+            .backbone_layers = kCompactShape.backbone_layers,
+            .experts = kCompactShape.experts,
+            .k = kSlots256,
+            .dim = kCompactShape.dim,
+            .inter = kCompactShape.inter,
+            .swiglu_limit = kCompactShape.swiglu_limit};
+        auto& d = device();
+        HotExpertFfn ffn(d, kSlots256Shape, &ttiom::ops::mxfp4_matmul, kPrefillRows);
+        const Layer layer = make_layer(kSlots256, 41, {}, compact_base);
+        ffn.allocate_scan(std::vector<std::uint16_t>{kSlots256});
+        REQUIRE(ffn.variants(0) == 6);
+
+        std::mt19937 rng(41U);
+        std::normal_distribution<float> normal(0.0F, 1.0F);
+        std::vector<float> x_host(std::size_t{kPrefillRows} * kCompactShape.dim, 0.0F);
+        for (std::size_t i = 0; i < std::size_t{32} * kCompactShape.dim; ++i) {
+            x_host[i] = round_bf16(normal(rng));
+        }
+        const std::vector<float> x32_host(x_host.begin(), x_host.begin() + std::ptrdiff_t{32} * kCompactShape.dim);
+        const ttnn::Tensor x32 = device_x(x32_host, 32, kCompactShape.dim);
+        const ttnn::Tensor x_pre = device_x(x_host, kPrefillRows, kCompactShape.dim);
+        ttnn::Tensor out32 = device_out(32, kCompactShape.dim);
+        ttnn::Tensor out_scan = device_out(32, kCompactShape.dim);
+        ttnn::Tensor out_pre = device_out(kPrefillRows, kCompactShape.dim);
+
+        const auto make_picks = [&](int n_distinct, int m_live, unsigned seed) {
+            std::mt19937 prng(seed);
+            std::vector<int> pool(kSlots256);
+            std::iota(pool.begin(), pool.end(), 0);
+            std::shuffle(pool.begin(), pool.end(), prng);
+            pool.resize(static_cast<std::size_t>(n_distinct));
+            std::vector<HotPick> picks;
+            picks.reserve(static_cast<std::size_t>(n_distinct));
+            for (int i = 0; i < n_distinct; ++i) {
+                const int r = i % m_live;
+                const int s = pool[static_cast<std::size_t>(i)];
+                const float w = 0.05F + (0.01F * static_cast<float>((i * 7 + m_live) % 31));
+                picks.push_back({r, layer.ids[static_cast<std::size_t>(s)], static_cast<std::int16_t>(s), w});
+            }
+            return picks;
+        };
+
+        const std::array<int, 6> kNs = {8, 16, 32, 64, 128, 256};
+        const std::array<int, 4> kMs = {1, 4, 16, 32};
+        for (std::size_t ni = 0; ni < kNs.size(); ++ni) {
+            const int n = kNs[ni];
+            const int want_v = n <= 128 ? static_cast<int>(ni) + 1 : 0;
+            for (const int m_live : kMs) {
+                CAPTURE(n);
+                CAPTURE(m_live);
+                const std::vector<HotPick> picks = make_picks(n, m_live, static_cast<unsigned>(n * 100 + m_live));
+                ffn.run(0, layer.slots, x32, picks, out32);
+                CHECK(ffn.variant(0) == want_v);
+                const std::vector<float> got = to_host(out32);
+
+                // Inactive rows [m_live, 32) must be exact +0.0f.
+                for (std::size_t i = static_cast<std::size_t>(m_live) * kCompactShape.dim; i < got.size(); ++i) {
+                    REQUIRE(std::bit_cast<std::uint32_t>(got[i]) == 0U);
+                }
+                if (want_v > 0) {
+                    ttiom::devexp::testing::ScopedForceScan force;
+                    ffn.run(0, layer.slots, x32, picks, out_scan);
+                    CHECK(ffn.variant(0) == 0);
+                    CHECK(same_rows(got, to_host(out_scan), 32));
+                }
+                // Independent bitwise reference: prefill sums each row's picks via rank-ordered ttnn::add.
+                ffn.run(0, layer.slots, x_pre, picks, out_pre);
+                CHECK(same_rows(got, to_host(out_pre), 32));
+            }
+        }
+
+        // Single-op v0 trace footprint for 256 slots must be < 128 KiB (was ~1.5 MiB with 256 ttnn::add ops).
+        const std::size_t before = d.get_trace_buffers_size();
+        const auto trace = ttnn::operations::trace::begin_trace_capture(&d, ttnn::QueueId(0));
+        ffn.enqueue(0, layer.slots, x32, out32, 0, 0);
+        ttnn::operations::trace::end_trace_capture(&d, trace, ttnn::QueueId(0));
+        const std::size_t v0_bytes = d.get_trace_buffers_size() - before;
+        ttnn::operations::trace::release_trace(&d, trace);
+        MESSAGE("256-slot v0 trace bytes: ", v0_bytes);
+        CHECK(v0_bytes < std::size_t{128} * 1024);
     }
 }
 

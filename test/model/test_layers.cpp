@@ -392,10 +392,11 @@ void check_capture_allocations(const ttiom::test::dense::AllocationLog& log, con
     using ttiom::test::dense::AllocationRecord;
     const std::vector<AllocationRecord> records = log.records();
     const auto& ids = ttiom::dense::testing::trace_ids(stack);
-    const auto order = ttiom::dense::segment_order(static_cast<int>(ids.size() / 2));  // 2 · layers + 1
-    std::map<std::uint32_t, char> kind;                                                // trace id -> 'A', 'B', 'H'
+    const auto& stats = ttiom::dense::testing::trace_stats(stack);
+    REQUIRE(ids.size() == stats.bytes.size());
+    std::map<std::uint32_t, char> kind;  // trace id -> 'A', 'B', 'H', 'D'
     for (std::size_t i = 0; i < ids.size(); ++i) {
-        kind[*ids[i]] = ttiom::dense::name(order.at(i))[0];
+        kind[*ids[i]] = ttiom::dense::name(stats.bytes[i].first)[0];
     }
     std::map<std::tuple<char, std::string, std::uint64_t>, int> during;  // (kind, type, size per bank) -> count
     int alive = 0;
@@ -410,7 +411,7 @@ void check_capture_allocations(const ttiom::test::dense::AllocationLog& log, con
                   << std::get<1>(key) << " " << std::get<2>(key) << " B per bank\n";
     }
     CHECK(alive == 0);
-    ttiom::test::dense::expect_no_buffer_in_transients(device(), log, ids);
+    ttiom::test::dense::expect_no_buffer_in_transients(device(), log, ids, stats);
     if (!tt::tt_metal::trace_allocation_tracking_enabled()) {
         std::cout << "tracker check skipped: needs TT_METAL_TRACE_ALLOC_TRACKING=1\n";
         return;
@@ -544,7 +545,7 @@ TEST_SUITE("wide_compact") {
 
         const ttiom::dense::TraceStats& traces = fs.traces();
         traces.print_summary(std::cout);
-        CHECK(traces.bytes.size() == 282);
+        CHECK(traces.bytes.size() == 162);
         CHECK(traces.region_bytes == ttiom::dense::DeviceConfig{}.trace_region_bytes);
         CHECK(3 * traces.total_bytes <= 2 * traces.region_bytes);
 

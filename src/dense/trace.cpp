@@ -7,6 +7,7 @@
 #include <exception>
 #include <format>
 #include <stdexcept>
+#include <utility>
 
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
@@ -56,6 +57,70 @@ std::vector<SegmentId> segment_order(int layers) {
     return order;
 }
 
+std::vector<SegmentId> capture_order(
+    int layers,
+    const std::function<std::vector<int>(int layer)>& b_variants,
+    const std::vector<int>& drafter_b_variants,
+    bool drafter_fill,
+    int h_variants) {
+    if (layers < 0) {
+        throw std::invalid_argument("capture_order: layers must be non-negative");
+    }
+    if (h_variants < 1 || h_variants > 2) {
+        throw std::invalid_argument("capture_order: h_variants must be 1 or 2");
+    }
+    const auto check_variants = [](const std::vector<int>& vs, const char* what) {
+        for (std::size_t i = 0; i < vs.size(); ++i) {
+            if (vs[i] < 0) {
+                throw std::invalid_argument(std::string("capture_order: negative ") + what + " variant");
+            }
+            for (std::size_t j = 0; j < i; ++j) {
+                if (vs[j] == vs[i]) {
+                    throw std::invalid_argument(std::string("capture_order: duplicate ") + what + " variant");
+                }
+            }
+        }
+    };
+    std::vector<std::vector<int>> per_layer(static_cast<std::size_t>(layers));
+    for (int L = 0; L < layers; ++L) {
+        std::vector<int> vs = b_variants ? b_variants(L) : std::vector<int>{0};
+        check_variants(vs, "B");
+        per_layer[static_cast<std::size_t>(L)] = std::move(vs);
+    }
+    check_variants(drafter_b_variants, "D_B");
+
+    std::vector<SegmentId> order;
+    for (int L = 0; L < layers; ++L) {
+        order.push_back({.kind = SegmentId::Kind::A, .layer = L});
+        const auto& vs = per_layer[static_cast<std::size_t>(L)];
+        if (std::find(vs.begin(), vs.end(), 0) != vs.end()) {
+            order.push_back({.kind = SegmentId::Kind::B, .layer = L, .variant = 0});
+        }
+    }
+    order.push_back({.kind = SegmentId::Kind::H, .layer = layers, .variant = 0});
+    for (int L = 0; L < layers; ++L) {
+        for (const int v : per_layer[static_cast<std::size_t>(L)]) {
+            if (v > 0) {
+                order.push_back({.kind = SegmentId::Kind::B, .layer = L, .variant = v});
+            }
+        }
+    }
+    if (h_variants > 1) {
+        order.push_back({.kind = SegmentId::Kind::H, .layer = layers, .variant = 1});
+    }
+    if (!drafter_b_variants.empty()) {
+        order.push_back({.kind = SegmentId::Kind::D_A, .layer = layers});
+        for (const int v : drafter_b_variants) {
+            order.push_back({.kind = SegmentId::Kind::D_B, .layer = layers, .variant = v});
+        }
+        order.push_back({.kind = SegmentId::Kind::D_H, .layer = layers});
+        if (drafter_fill) {
+            order.push_back({.kind = SegmentId::Kind::D_F, .layer = layers});
+        }
+    }
+    return order;
+}
+
 bool replays(int R, bool replay_on, bool eager_set) { return R == kDecodeRows && replay_on && !eager_set; }
 
 void TraceStats::add(SegmentId id, std::size_t n) {
@@ -90,9 +155,10 @@ void TraceStats::print_summary(std::ostream& out) const {
 Traces::~Traces() { release_all(); }
 
 void Traces::release_all() noexcept {
-    const std::vector<ttnn::MeshTraceId> all = all_ids();
-    variant_ids_.clear();
-    h_logits_.reset();
+    const std::vector<ttnn::MeshTraceId> all = std::exchange(captured_ids_, {});
+    a_ids_.clear();
+    b_ids_.clear();
+    h_ids_ = {};
     drafter_a_.reset();
     drafter_b_.clear();
     drafter_h_.reset();
@@ -111,39 +177,22 @@ void Traces::release_all() noexcept {
         } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch): release what can be released
         }
     }
-    ids_.clear();
 }
 
 void Traces::capture(
     const std::function<void(SegmentId)>& run,
-    const std::function<int(int layer)>& variants,
-    int drafter_b_variants,
+    const std::function<std::vector<int>(int layer)>& b_variants,
+    const std::vector<int>& drafter_b_variants,
     bool drafter_fill,
     int h_variants) {
     namespace trace = ttnn::operations::trace;
+    const std::vector<SegmentId> order =
+        capture_order(layers_, b_variants, drafter_b_variants, drafter_fill, h_variants);
     release_all();
     stats_ = TraceStats{.bytes = {}, .total_bytes = 0, .region_bytes = trace_region_bytes(device_)};
-    std::vector<SegmentId> order = segment_order(layers_);
-    ids_.reserve(order.size());
-    variant_ids_.assign(static_cast<std::size_t>(layers_), {});
-    for (int L = 0; L < layers_ && variants; ++L) {
-        for (int v = 1; v < variants(L); ++v) {
-            order.push_back({.kind = SegmentId::Kind::B, .layer = L, .variant = v});
-        }
-    }
-    if (h_variants > 1) {
-        order.push_back({.kind = SegmentId::Kind::H, .layer = layers_, .variant = 1});
-    }
-    if (drafter_b_variants > 0) {
-        order.push_back({.kind = SegmentId::Kind::D_A, .layer = layers_});
-        for (int v = 0; v < drafter_b_variants; ++v) {
-            order.push_back({.kind = SegmentId::Kind::D_B, .layer = layers_, .variant = v});
-        }
-        order.push_back({.kind = SegmentId::Kind::D_H, .layer = layers_});
-        if (drafter_fill) {
-            order.push_back({.kind = SegmentId::Kind::D_F, .layer = layers_});
-        }
-    }
+    captured_ids_.reserve(order.size());
+    a_ids_.assign(static_cast<std::size_t>(layers_), std::nullopt);
+    b_ids_.assign(static_cast<std::size_t>(layers_), {});
     // Every segment's programs are compiled before the first capture: a program first made after a capture
     // would be allocated after it, and a bottom-up buffer it owns would lie in that capture's transients.
     for (const SegmentId id : order) {
@@ -198,78 +247,72 @@ void Traces::capture(
 }
 
 void Traces::keep(SegmentId id, ttnn::MeshTraceId trace_id) {
+    captured_ids_.push_back(trace_id);
     switch (id.kind) {
-        case SegmentId::Kind::H:
-            if (id.variant == 1) {
-                h_logits_ = trace_id;
-                return;
+        case SegmentId::Kind::A: a_ids_.at(static_cast<std::size_t>(id.layer)) = trace_id; return;
+        case SegmentId::Kind::B: {
+            auto& slots = b_ids_.at(static_cast<std::size_t>(id.layer));
+            const auto v = static_cast<std::size_t>(id.variant);
+            if (v >= slots.size()) {
+                slots.resize(v + 1, std::nullopt);
             }
-            break;
+            slots[v] = trace_id;
+            return;
+        }
+        case SegmentId::Kind::H: h_ids_.at(static_cast<std::size_t>(id.variant)) = trace_id; return;
         case SegmentId::Kind::D_A: drafter_a_ = trace_id; return;
-        case SegmentId::Kind::D_B: drafter_b_.push_back(trace_id); return;
+        case SegmentId::Kind::D_B: {
+            const auto v = static_cast<std::size_t>(id.variant);
+            if (v >= drafter_b_.size()) {
+                drafter_b_.resize(v + 1, std::nullopt);
+            }
+            drafter_b_[v] = trace_id;
+            return;
+        }
         case SegmentId::Kind::D_H: drafter_h_ = trace_id; return;
         case SegmentId::Kind::D_F: drafter_f_ = trace_id; return;
-        default: break;
-    }
-    if (id.variant == 0) {
-        ids_.push_back(trace_id);
-    } else {
-        variant_ids_.at(static_cast<std::size_t>(id.layer)).push_back(trace_id);
     }
 }
 
-std::vector<ttnn::MeshTraceId> Traces::all_ids() const {
-    std::vector<ttnn::MeshTraceId> all = ids_;
-    for (const auto& layer : variant_ids_) {
-        all.insert(all.end(), layer.begin(), layer.end());
+std::optional<ttnn::MeshTraceId> Traces::lookup(SegmentId id) const {
+    switch (id.kind) {
+        case SegmentId::Kind::A:
+            if (id.variant == 0 && id.layer >= 0 && static_cast<std::size_t>(id.layer) < a_ids_.size()) {
+                return a_ids_[static_cast<std::size_t>(id.layer)];
+            }
+            return std::nullopt;
+        case SegmentId::Kind::B:
+            if (id.layer >= 0 && static_cast<std::size_t>(id.layer) < b_ids_.size() && id.variant >= 0) {
+                const auto& slots = b_ids_[static_cast<std::size_t>(id.layer)];
+                if (static_cast<std::size_t>(id.variant) < slots.size()) {
+                    return slots[static_cast<std::size_t>(id.variant)];
+                }
+            }
+            return std::nullopt;
+        case SegmentId::Kind::H:
+            if (id.layer == layers_ && id.variant >= 0 && static_cast<std::size_t>(id.variant) < h_ids_.size()) {
+                return h_ids_[static_cast<std::size_t>(id.variant)];
+            }
+            return std::nullopt;
+        case SegmentId::Kind::D_A: return id.variant == 0 ? drafter_a_ : std::nullopt;
+        case SegmentId::Kind::D_B:
+            if (id.variant >= 0 && static_cast<std::size_t>(id.variant) < drafter_b_.size()) {
+                return drafter_b_[static_cast<std::size_t>(id.variant)];
+            }
+            return std::nullopt;
+        case SegmentId::Kind::D_H: return id.variant == 0 ? drafter_h_ : std::nullopt;
+        case SegmentId::Kind::D_F: return id.variant == 0 ? drafter_f_ : std::nullopt;
     }
-    if (h_logits_) {
-        all.push_back(*h_logits_);
-    }
-    if (drafter_a_) {
-        all.push_back(*drafter_a_);
-    }
-    all.insert(all.end(), drafter_b_.begin(), drafter_b_.end());
-    if (drafter_h_) {
-        all.push_back(*drafter_h_);
-    }
-    if (drafter_f_) {
-        all.push_back(*drafter_f_);
-    }
-    return all;
+    return std::nullopt;
 }
+
+bool Traces::has(SegmentId id) const { return lookup(id).has_value(); }
 
 ttnn::MeshTraceId Traces::id(SegmentId id) const {
-    switch (id.kind) {
-        case SegmentId::Kind::H:
-            if (id.variant > 0) {
-                if (id.variant == 1 && h_logits_) {
-                    return *h_logits_;
-                }
-                throw std::out_of_range("Traces: " + name(id) + " not captured");
-            }
-            break;
-        case SegmentId::Kind::D_A:
-            if (!drafter_a_) {
-                throw std::out_of_range("Traces: D_A not captured");
-            }
-            return *drafter_a_;
-        case SegmentId::Kind::D_B: return drafter_b_.at(static_cast<std::size_t>(id.variant));
-        case SegmentId::Kind::D_H:
-            if (!drafter_h_) {
-                throw std::out_of_range("Traces: D_H not captured");
-            }
-            return *drafter_h_;
-        case SegmentId::Kind::D_F:
-            if (!drafter_f_) {
-                throw std::out_of_range("Traces: D_F not captured");
-            }
-            return *drafter_f_;
-        default: break;
+    if (const auto found = lookup(id)) {
+        return *found;
     }
-    return id.variant == 0
-               ? ids_.at(index(id))
-               : variant_ids_.at(static_cast<std::size_t>(id.layer)).at(static_cast<std::size_t>(id.variant - 1));
+    throw std::out_of_range("Traces: " + name(id) + " not captured");
 }
 
 void Traces::replay(SegmentId id) {
