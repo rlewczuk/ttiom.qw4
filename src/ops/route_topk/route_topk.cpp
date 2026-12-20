@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <tt-metalium/buffer.hpp>
 #include <tt-metalium/core_coord.hpp>
@@ -19,6 +20,7 @@
 #include <tt-metalium/mesh_device.hpp>
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/work_split.hpp>
 #include <ttnn/device_operation.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/types.hpp>
@@ -35,7 +37,7 @@ using ttnn::Tensor;
 constexpr std::uint32_t kNumLayers = 41;
 constexpr std::uint32_t kNumExperts = 256;
 constexpr std::uint32_t kTopK = 8;
-constexpr std::uint32_t kMLiveCap = 1;
+constexpr std::uint32_t kMaxMLiveCap = 16;
 constexpr std::uint32_t kTileSide = 32;
 constexpr std::uint32_t kFp32TileBytes = 4096;
 constexpr std::uint32_t kPicksOutWords = 16;
@@ -43,6 +45,7 @@ constexpr std::uint32_t kPicksOutBytes = kPicksOutWords * sizeof(std::uint32_t);
 constexpr std::uint32_t kSlotMapRowBytes = kNumExperts * sizeof(std::uint16_t);
 constexpr std::uint32_t kEligibilityBytes = kNumLayers * sizeof(std::uint32_t);
 constexpr std::uint32_t kKernelIdx = 0;
+constexpr std::uint32_t kSemMerge = 0;
 
 constexpr std::array<std::uint32_t, 5> kValidGroups = {8, 16, 32, 64, 128};
 
@@ -130,8 +133,11 @@ std::uint32_t validate_inputs(
     if (cfg.k != kTopK) {
         throw std::invalid_argument("route_topk: cfg.k must be 8");
     }
-    if (cfg.m_live_cap != kMLiveCap) {
-        throw std::invalid_argument("route_topk: cfg.m_live_cap must be 1");
+    if (cfg.m_live_cap == 0U || cfg.m_live_cap > kMaxMLiveCap) {
+        throw std::invalid_argument("route_topk: cfg.m_live_cap must be in [1, 16]");
+    }
+    if (active_row.has_value() && cfg.m_live_cap > 1U) {
+        throw std::invalid_argument("route_topk: active_row is only supported when cfg.m_live_cap == 1");
     }
 
     validate_device_dram_interleaved(probs, "probs", nullptr);
@@ -179,7 +185,7 @@ std::uint32_t validate_inputs(
         const auto& s = picks_out.logical_shape();
         if (s.rank() != 3 || s[0] != kNumLayers || s[1] != cfg.m_live_cap || s[2] != kPicksOutWords ||
             picks_out.buffer()->page_size() != kPicksOutBytes) {
-            throw std::invalid_argument("route_topk: picks_out must have shape [41, 1, 16]");
+            throw std::invalid_argument("route_topk: picks_out must have shape [41, m_live_cap, 16]");
         }
     }
 
@@ -255,9 +261,29 @@ std::uint32_t scratch_cb_bytes(bool has_b_tables, std::uint32_t align) {
     return bytes + align;
 }
 
+std::uint32_t multi_scratch_cb_bytes(std::uint32_t m_live_cap, bool has_b_tables, std::uint32_t align) {
+    // 2 * align (elig, live) + 1024 (probs) + 512 (slot_map) + merge/picks (m_live_cap * 64 or 64)
+    std::uint32_t bytes = 2U * align + 1024U + 512U;
+    if (!has_b_tables) {
+        bytes += 64U;
+    } else {
+        // merge_l1 (m_live_cap * 64) + idx_l1 (256) + u_l1 (256) + map_l1 (256) + pick_g_l1 (128)
+        // + wrows_l1 (m_live_cap * 8 * 64) + ztile_l1 (4096)
+        bytes += round_up(m_live_cap * kPicksOutBytes, align);
+        bytes += round_up(128U * sizeof(std::uint16_t), align);
+        bytes += round_up(128U * sizeof(std::uint16_t), align);
+        bytes += round_up(kNumExperts, align);
+        bytes += round_up(kMaxMLiveCap * kTopK, align);
+        bytes += round_up(m_live_cap * kTopK * 64U, align);
+        bytes += kFp32TileBytes;
+    }
+    return bytes + align;
+}
+
 struct RouteTopkDeviceOperation {
     struct operation_attributes_t {
         std::uint32_t layer = 0;
+        std::uint32_t m_live_cap = 1;
         bool has_b_tables = false;
         std::uint32_t groups = 0;
         bool pad_with_last = false;
@@ -307,7 +333,8 @@ struct RouteTopkDeviceOperation {
             Buffer* const arow_buf = args.active_row.buffer();
 
             KernelDescriptor k;
-            k.kernel_source = route_topk_kernels::route_topk;
+            k.kernel_source =
+                std::string(route_topk_kernels::route_topk_common) + "\n" + route_topk_kernels::route_topk;
             k.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             k.core_ranges = core_set;
             k.compile_time_args = {
@@ -374,7 +401,118 @@ struct RouteTopkDeviceOperation {
             r[11] = attrs.clear_unused_rows ? 1U : 0U;
         }
     };
-    using program_factory_t = std::variant<SingleCore>;
+
+    struct MultiCore {
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
+            IDevice* const dev = args.probs.device();
+            const CoreCoord grid = dev->compute_with_storage_grid_size();
+            const CoreRangeSet core_set = num_cores_to_corerangeset(attrs.m_live_cap, grid, /*row_wise=*/true);
+            const std::vector<CoreCoord> cores = corerange_to_cores(core_set, attrs.m_live_cap, /*row_wise=*/true);
+            const CoreCoord merge_phys = dev->worker_core_from_logical_core(cores[0]);
+
+            const std::uint32_t align = noc_alignment();
+            const std::uint32_t cb_bytes = multi_scratch_cb_bytes(attrs.m_live_cap, attrs.has_b_tables, align);
+
+            constexpr std::uint32_t cb_scratch = tt::CBIndex::c_0;
+            ProgramDescriptor desc;
+            desc.cbs.push_back(CBDescriptor{
+                .total_size = cb_bytes,
+                .core_ranges = core_set,
+                .format_descriptors = {{CBFormatDescriptor{
+                    .buffer_index = static_cast<std::uint8_t>(cb_scratch),
+                    .data_format = tt::DataFormat::UInt32,
+                    .page_size = cb_bytes,
+                    .tile = std::nullopt,
+                    .face_geometry = std::nullopt}}},
+                .remote_format_descriptors = {},
+            });
+
+            if (attrs.has_b_tables) {
+                desc.semaphores.push_back(SemaphoreDescriptor{
+                    .id = kSemMerge, .core_type = tt::CoreType::WORKER, .core_ranges = core_set, .initial_value = 0});
+            }
+
+            Buffer* const probs_buf = args.probs.buffer();
+            Buffer* const live_buf = args.live_rows.buffer();
+            Buffer* const smap_buf = args.slot_map.buffer();
+            Buffer* const elig_buf = args.eligibility.buffer();
+            Buffer* const picks_buf = out.buffer();
+            Buffer* const idx_buf = attrs.has_b_tables ? args.idx->buffer() : picks_buf;
+            Buffer* const gw_buf = attrs.has_b_tables ? args.group_weights->buffer() : picks_buf;
+
+            KernelDescriptor k;
+            k.kernel_source =
+                std::string(route_topk_kernels::route_topk_common) + "\n" + route_topk_kernels::route_topk_multi;
+            k.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            k.core_ranges = core_set;
+            k.compile_time_args = {
+                cb_scratch,
+                align,
+                attrs.m_live_cap,
+                attrs.has_b_tables ? 1U : 0U,
+                attrs.groups,
+                static_cast<std::uint32_t>(live_buf->aligned_page_size()),
+                kSemMerge,
+            };
+            TensorAccessorArgs(*probs_buf).append_to(k.compile_time_args);
+            TensorAccessorArgs(*live_buf).append_to(k.compile_time_args);
+            TensorAccessorArgs(*smap_buf).append_to(k.compile_time_args);
+            TensorAccessorArgs(*elig_buf).append_to(k.compile_time_args);
+            TensorAccessorArgs(*picks_buf).append_to(k.compile_time_args);
+            TensorAccessorArgs(*idx_buf).append_to(k.compile_time_args);
+            TensorAccessorArgs(*gw_buf).append_to(k.compile_time_args);
+            k.config = ReaderConfigDescriptor{};
+
+            const std::uint32_t idx_addr = attrs.has_b_tables ? args.idx->buffer()->address() : 0U;
+            const std::uint32_t gw_addr = attrs.has_b_tables ? args.group_weights->buffer()->address() : 0U;
+            k.common_runtime_args = {
+                probs_buf->address(),
+                live_buf->address(),
+                smap_buf->address(),
+                elig_buf->address(),
+                picks_buf->address(),
+                idx_addr,
+                gw_addr,
+                attrs.layer,
+                attrs.pad_with_last ? 1U : 0U,
+                attrs.clear_unused_rows ? 1U : 0U,
+            };
+            k.runtime_args.reserve(attrs.m_live_cap);
+            for (std::uint32_t cid = 0; cid < attrs.m_live_cap; ++cid) {
+                k.runtime_args.emplace_back(
+                    cores[cid],
+                    KernelDescriptor::CoreRuntimeArgs{
+                        cid,
+                        static_cast<std::uint32_t>(merge_phys.x),
+                        static_cast<std::uint32_t>(merge_phys.y),
+                    });
+            }
+
+            desc.kernels.push_back(std::move(k));
+            return desc;
+        }
+
+        static void override_runtime_arguments(
+            Program& program,
+            const operation_attributes_t& attrs,
+            const tensor_args_t& args,
+            tensor_return_value_t& out,
+            const std::optional<ttnn::MeshCoordinate>&) {
+            auto& r = GetCommonRuntimeArgs(program, kKernelIdx);
+            r[0] = args.probs.buffer()->address();
+            r[1] = args.live_rows.buffer()->address();
+            r[2] = args.slot_map.buffer()->address();
+            r[3] = args.eligibility.buffer()->address();
+            r[4] = out.buffer()->address();
+            r[5] = attrs.has_b_tables ? args.idx->buffer()->address() : 0U;
+            r[6] = attrs.has_b_tables ? args.group_weights->buffer()->address() : 0U;
+            r[7] = attrs.layer;
+            r[8] = attrs.pad_with_last ? 1U : 0U;
+            r[9] = attrs.clear_unused_rows ? 1U : 0U;
+        }
+    };
+    using program_factory_t = std::variant<SingleCore, MultiCore>;
 
     static const Tensor& out_of(const tensor_args_t& args) {
         TT_FATAL(args.picks_out.has_value(), "route_topk: picks_out tensor is missing");
@@ -382,10 +520,11 @@ struct RouteTopkDeviceOperation {
     }
 
     // layer, pad_with_last, clear_unused_rows, and has_active_row stay out so all 41 layers
-    // and flag combinations share one cached program per (has_b_tables, G).
+    // and flag combinations share one cached program per (m_live_cap, has_b_tables, G).
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& attrs, const tensor_args_t& args) {
         if (attrs.has_b_tables) {
             return ttsl::hash::hash_objects_with_default_seed(
+                attrs.m_live_cap,
                 attrs.has_b_tables,
                 attrs.groups,
                 args.probs.tensor_spec(),
@@ -398,6 +537,7 @@ struct RouteTopkDeviceOperation {
                 args.group_weights->tensor_spec());
         }
         return ttsl::hash::hash_objects_with_default_seed(
+            attrs.m_live_cap,
             attrs.has_b_tables,
             attrs.groups,
             args.probs.tensor_spec(),
@@ -408,8 +548,11 @@ struct RouteTopkDeviceOperation {
             out_of(args).tensor_spec());
     }
 
-    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&) {
-        return SingleCore{};
+    static program_factory_t select_program_factory(const operation_attributes_t& attrs, const tensor_args_t&) {
+        if (attrs.m_live_cap == 1U) {
+            return SingleCore{};
+        }
+        return MultiCore{};
     }
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&) {}
@@ -440,6 +583,7 @@ void route_topk(
     ttnn::device_operation::launch<RouteTopkDeviceOperation>(
         RouteTopkDeviceOperation::operation_attributes_t{
             .layer = cfg.layer,
+            .m_live_cap = cfg.m_live_cap,
             .has_b_tables = has_b_tables,
             .groups = groups,
             .pad_with_last = has_b_tables ? b_tables->pad_with_last : false,

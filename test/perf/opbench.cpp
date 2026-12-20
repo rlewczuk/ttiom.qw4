@@ -5973,20 +5973,30 @@ void add_route_topk(Table& t) {
     constexpr int kReps = 200;
     constexpr std::uint32_t kLayers = 41U;
     constexpr std::uint32_t kExperts = 256U;
-    constexpr std::uint32_t kGroups = 8U;
 
     struct RouteSpec {
         std::string name;
+        std::uint32_t m_live_cap;
+        std::uint32_t m_live;
+        std::uint32_t groups;
         bool with_b_tables;
         bool clear_unused_rows;
         std::uint32_t eligible;
     };
 
     const std::vector<RouteSpec> specs = {
-        {"route_topk/g8-b-tables", true, false, 1U},
-        {"route_topk/g8-b-tables-clear", true, true, 1U},
-        {"route_topk/picks-only", false, false, 1U},
-        {"route_topk/noop-ineligible", true, false, 0U},
+        {"route_topk/g8-b-tables", 1U, 1U, 8U, true, false, 1U},
+        {"route_topk/g8-b-tables-clear", 1U, 1U, 8U, true, true, 1U},
+        {"route_topk/picks-only", 1U, 1U, 8U, false, false, 1U},
+        {"route_topk/noop-ineligible", 1U, 1U, 8U, true, false, 0U},
+        {"route_topk/m4-g32-b-tables", 4U, 4U, 32U, true, false, 1U},
+        {"route_topk/m4-g32-b-tables-clear", 4U, 4U, 32U, true, true, 1U},
+        {"route_topk/m4-picks-only", 4U, 4U, 32U, false, false, 1U},
+        {"route_topk/m4-noop-ineligible", 4U, 4U, 32U, true, false, 0U},
+        {"route_topk/m16-g128-b-tables", 16U, 16U, 128U, true, false, 1U},
+        {"route_topk/m16-g128-b-tables-clear", 16U, 16U, 128U, true, true, 1U},
+        {"route_topk/m16-picks-only", 16U, 16U, 128U, false, false, 1U},
+        {"route_topk/m16-noop-ineligible", 16U, 16U, 128U, true, false, 0U},
     };
 
     for (const auto& s : specs) {
@@ -5998,8 +6008,10 @@ void add_route_topk(Table& t) {
                 std::mt19937 rng(20261220U);
                 std::uniform_real_distribution<float> dist(1e-5F, 1.0F);
                 std::vector<float> probs_host(std::size_t{R} * kExperts, 0.0F);
-                for (std::uint32_t c = 0; c < kExperts; ++c) {
-                    probs_host[c] = dist(rng);
+                for (std::uint32_t r = 0; r < s.m_live; ++r) {
+                    for (std::uint32_t c = 0; c < kExperts; ++c) {
+                        probs_host[std::size_t{r} * kExperts + c] = dist(rng);
+                    }
                 }
                 std::vector<std::uint16_t> smap_host(std::size_t{kLayers} * kExperts);
                 for (std::uint32_t l = 0; l < kLayers; ++l) {
@@ -6024,31 +6036,31 @@ void add_route_topk(Table& t) {
                     tt::tt_metal::TensorLayout(
                         DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
                 const tt::tt_metal::TensorSpec picks_sp(
-                    ttnn::Shape({kLayers, 1, 16}),
+                    ttnn::Shape({kLayers, s.m_live_cap, 16}),
                     tt::tt_metal::TensorLayout(
                         DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
                 const tt::tt_metal::TensorSpec idx_sp(
-                    ttnn::Shape({1, 1, 1, kGroups}),
+                    ttnn::Shape({1, 1, 1, s.groups}),
                     tt::tt_metal::TensorLayout(
                         DataType::UINT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
                 const tt::tt_metal::TensorSpec gw_sp(
-                    ttnn::Shape({1, kGroups, R, 1}),
+                    ttnn::Shape({1, s.groups, R, 1}),
                     tt::tt_metal::TensorLayout(
                         DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
 
                 const Tensor probs = Tensor::from_vector(probs_host, probs_sp, &dev);
-                const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{1U}, live_sp, &dev);
+                const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{s.m_live}, live_sp, &dev);
                 const Tensor slot_map = Tensor::from_vector(smap_host, smap_sp, &dev);
                 const Tensor eligibility =
                     Tensor::from_vector(std::vector<std::uint32_t>(kLayers, s.eligible), elig_sp, &dev);
-                const Tensor picks_out =
-                    Tensor::from_vector(std::vector<std::uint32_t>(std::size_t{kLayers} * 16U, 0U), picks_sp, &dev);
+                const Tensor picks_out = Tensor::from_vector(
+                    std::vector<std::uint32_t>(std::size_t{kLayers} * s.m_live_cap * 16U, 0U), picks_sp, &dev);
 
                 std::optional<RouteTopkBTable> bt;
                 if (s.with_b_tables) {
-                    const Tensor idx = Tensor::from_vector(std::vector<std::uint16_t>(kGroups, 0xFFFFU), idx_sp, &dev);
+                    const Tensor idx = Tensor::from_vector(std::vector<std::uint16_t>(s.groups, 0xFFFFU), idx_sp, &dev);
                     const Tensor gw =
-                        Tensor::from_vector(std::vector<float>(std::size_t{kGroups} * R, 0.0F), gw_sp, &dev);
+                        Tensor::from_vector(std::vector<float>(std::size_t{s.groups} * R, 0.0F), gw_sp, &dev);
                     bt = RouteTopkBTable{
                         .idx = idx,
                         .group_weights = gw,
@@ -6056,7 +6068,7 @@ void add_route_topk(Table& t) {
                         .clear_unused_rows = s.clear_unused_rows,
                     };
                 }
-                const RouteTopkConfig cfg{.layer = 5U};
+                const RouteTopkConfig cfg{.layer = 5U, .m_live_cap = s.m_live_cap};
                 return Case{.run = [=] { route_topk(probs, live_rows, slot_map, eligibility, picks_out, bt, cfg); }};
             },
         });

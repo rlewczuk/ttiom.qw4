@@ -14,13 +14,13 @@ struct RouteTopkBTable {
     ttnn::Tensor
         group_weights;  // [1, G, 32, 1] FLOAT32 TILE; row r weight at (r<16 ? 0 : 512) + (r%16)*16, 0 elsewhere
     bool pad_with_last = false;      // false: 0xFFFF pad (MXFP4); true: repeat last distinct slot (bfp8_slot_matmul)
-    bool clear_unused_rows = false;  // true: zero all rows [1, 32) in group_weights; false: zero [0, m_live_cap) only
+    bool clear_unused_rows = false;  // true: zero rows [M_live, 32) in group_weights; false: zero [0, m_live_cap) only
 };
 
 struct RouteTopkConfig {
     std::uint32_t layer = 0;       // 0..39 Backbone, 40 Drafter (indexes slot_map, eligibility, picks_out)
     std::uint32_t k = 8;           // top-k experts per row (default 8)
-    std::uint32_t m_live_cap = 1;  // max live rows (1 in OP-ROUTE-TOPK; 1..16 in OP-ROUTE-TOPK-ROWS)
+    std::uint32_t m_live_cap = 1;  // max live rows in [1, 16]
 };
 
 void route_topk(
@@ -32,6 +32,6 @@ void route_topk(
     const std::optional<RouteTopkBTable>& b_tables = std::nullopt,
     const RouteTopkConfig& cfg = {},
     const std::optional<ttnn::Tensor>& active_row =
-        std::nullopt);  // optional [1] UINT32 RM DRAM row index r in [0,31] (default 0; used by Drafter sparse dev_row)
+        std::nullopt);  // optional [1] UINT32 RM DRAM row index r in [0, 31] (default 0; m_live_cap == 1 only)
 
 }  // namespace ttiom::ops
