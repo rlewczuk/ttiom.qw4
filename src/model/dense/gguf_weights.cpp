@@ -27,6 +27,7 @@
 #include "ttiom/loader/io.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gr_down.hpp"
+#include "ttiom/ops/qsa_proj.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -470,6 +471,114 @@ ttnn::DataType resolve_gr_dtype(const GgufPlanOptions& options, std::string_view
             " (only BFLOAT16 is implemented)");
     }
     return dt;
+}
+
+ttnn::DataType resolve_qsa_dtype(const GgufPlanOptions& options, std::string_view internal_name) {
+    const ttnn::DataType dt = options.qsa_dtype_for ? options.qsa_dtype_for(internal_name) : ttnn::DataType::BFLOAT16;
+    if (dt != ttnn::DataType::BFLOAT16) {
+        throw std::invalid_argument(
+            "qwen4 gguf: unsupported QSA weight dtype for " + std::string(internal_name) +
+            " (only BFLOAT16 is implemented)");
+    }
+    return dt;
+}
+
+std::size_t qsa_proj_packed_bytes(
+    std::string_view internal_name, std::uint32_t K, std::uint32_t N, std::uint32_t banks) {
+    if (banks == 0U || K % dense::kTileDim != 0U || N % dense::kTileDim != 0U) {
+        throw std::invalid_argument(std::format(
+            "qwen4 gguf: {} shape [{}, {}] invalid for QSA bank-order packing (banks={})", internal_name, K, N, banks));
+    }
+    const std::uint32_t kt = K / dense::kTileDim;
+    const std::uint32_t nt = N / dense::kTileDim;
+    const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
+    return std::size_t{kt} * banks * nt_per_bank * dense::kBf16TileBytes;
+}
+
+std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)> make_qsa_proj_device_spec(
+    ops::QsaProjKind kind, std::uint32_t K, std::uint32_t N, std::uint32_t banks, ttnn::DataType dtype) {
+    return [kind, K, N, banks, dtype](ttnn::MeshDevice& dev) {
+        const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(dev);
+        if (info.banks != banks) {
+            throw std::invalid_argument(
+                "qwen4 gguf: qsa_proj device DRAM banks (" + std::to_string(info.banks) + ") != planned banks (" +
+                std::to_string(banks) + ")");
+        }
+        const std::uint32_t nt = N / dense::kTileDim;
+        const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
+        const auto mc = ops::qsa_proj_weight_memory_config(kind, K, N, info, dev);
+        return tt::tt_metal::TensorSpec(
+            ttnn::Shape({nt_per_bank * dense::kTileDim, banks * K}),
+            tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+    };
+}
+
+GgufTensorSpec make_qsa_proj_fused_spec(
+    std::string internal_name,
+    int layer,
+    ops::QsaProjKind kind,
+    std::uint32_t K,
+    std::uint32_t N,
+    const GgufPlanOptions& options,
+    std::function<void(const GgufSet&, std::vector<std::byte>&)> produce_kn_tiles) {
+    const ttnn::DataType dt = resolve_qsa_dtype(options, internal_name);
+    const std::uint32_t banks = options.dram_banks;
+    const std::size_t packed = qsa_proj_packed_bytes(internal_name, K, N, banks);
+    const std::string err = "qwen4 gguf: fused qsa " + internal_name + " does not support column slicing";
+    return GgufTensorSpec{
+        .internal_name = std::move(internal_name),
+        .layer = layer,
+        .rows = K,
+        .cols = N,
+        .dtype = dt,
+        .produce_pages =
+            [produce_kn_tiles = std::move(produce_kn_tiles), kind, K, N, banks, packed, err](
+                const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                if (first_col != 0U || padded_cols != N) {
+                    throw std::invalid_argument(err);
+                }
+                produce_kn_tiles(s, out);
+                out.resize(packed, std::byte{0});
+                ops::pack_qsa_proj_weights_inplace(kind, out, dense::kBf16TileBytes, K, N, banks);
+            },
+        .device_spec = make_qsa_proj_device_spec(kind, K, N, banks, dt)};
+}
+
+GgufTensorSpec make_qsa_proj_spec(
+    std::string internal_name,
+    int layer,
+    ops::QsaProjKind kind,
+    std::uint32_t K,
+    std::uint32_t N,
+    const GgufPlanOptions& options,
+    std::function<void(const GgufSet&, std::vector<float>&)> load_rows) {
+    if (options.qsa_fused) {
+        return make_qsa_proj_fused_spec(
+            std::move(internal_name),
+            layer,
+            kind,
+            K,
+            N,
+            options,
+            [load_rows = std::move(load_rows), K, N](const GgufSet& s, std::vector<std::byte>& out) {
+                std::vector<float> rows;
+                load_rows(s, rows);
+                dense::tilize_kn_f32_to_bf16(rows, K, N, N, out);
+            });
+    }
+    return GgufTensorSpec{
+        .internal_name = std::move(internal_name),
+        .layer = layer,
+        .rows = K,
+        .cols = N,
+        .dtype = ttnn::DataType::BFLOAT16,
+        .produce_pages =
+            [load_rows = std::move(load_rows), K, N](
+                const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                std::vector<float> rows;
+                load_rows(s, rows);
+                slice_kn_f32_to_bf16(rows, K, N, first_col, padded_cols, out);
+            }};
 }
 
 void check_gr_down_pack_dims(std::string_view internal_name, std::uint32_t K, std::uint32_t banks) {
@@ -1000,41 +1109,51 @@ void add_layer_specs(
         }
 
         // q_proj: per-head TT RoPE on q-half only, gate-half untouched.
-        plan.tensors.push_back(GgufTensorSpec{
-            .internal_name = lp + "self_attn.q_proj.weight",
-            .layer = L,
-            .rows = hidden,
-            .cols = q_rows,
-            .dtype = ttnn::DataType::BFLOAT16,
-            .produce_pages =
-                [q_src, hidden, q_rows, nh, hd, rope_r](
-                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
-                    std::vector<float> rows;
-                    read_rows_f32(s, require_tensor(s, q_src), hidden, 0, q_rows, rows);
-                    rope_permute_rows(rows, nh, hd, 2U * hd, rope_r, hidden);
-                    slice_kn_f32_to_bf16(rows, hidden, q_rows, first_col, padded_cols, out);
-                }});
+        plan.tensors.push_back(make_qsa_proj_spec(
+            lp + "self_attn.q_proj.weight",
+            L,
+            ops::QsaProjKind::QGate,
+            hidden,
+            q_rows,
+            options,
+            [q_src, hidden, q_rows, nh, hd, rope_r](const GgufSet& s, std::vector<float>& rows) {
+                read_rows_f32(s, require_tensor(s, q_src), hidden, 0, q_rows, rows);
+                rope_permute_rows(rows, nh, hd, 2U * hd, rope_r, hidden);
+            }));
 
         // k_proj: per-head TT RoPE on all nkv heads.
         const std::uint32_t k_off = fused_qkv ? q_rows : 0U;
-        plan.tensors.push_back(GgufTensorSpec{
-            .internal_name = lp + "self_attn.k_proj.weight",
-            .layer = L,
-            .rows = hidden,
-            .cols = kv_rows,
-            .dtype = ttnn::DataType::BFLOAT16,
-            .produce_pages =
-                [k_src, k_off, hidden, kv_rows, nkv, hd, rope_r](
-                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
-                    std::vector<float> rows;
-                    read_rows_f32(s, require_tensor(s, k_src), hidden, k_off, kv_rows, rows);
-                    rope_permute_rows(rows, nkv, hd, hd, rope_r, hidden);
-                    slice_kn_f32_to_bf16(rows, hidden, kv_rows, first_col, padded_cols, out);
-                }});
+        plan.tensors.push_back(make_qsa_proj_spec(
+            lp + "self_attn.k_proj.weight",
+            L,
+            ops::QsaProjKind::K,
+            hidden,
+            kv_rows,
+            options,
+            [k_src, k_off, hidden, kv_rows, nkv, hd, rope_r](const GgufSet& s, std::vector<float>& rows) {
+                read_rows_f32(s, require_tensor(s, k_src), hidden, k_off, kv_rows, rows);
+                rope_permute_rows(rows, nkv, hd, hd, rope_r, hidden);
+            }));
 
         // v_proj: no RoPE.
         const std::uint32_t v_off = fused_qkv ? (q_rows + kv_rows) : 0U;
-        plan.tensors.push_back(make_plain_kn_spec(lp + "self_attn.v_proj.weight", L, v_src, hidden, kv_rows, v_off));
+        const std::string v_int = lp + "self_attn.v_proj.weight";
+        if (options.qsa_fused) {
+            plan.tensors.push_back(make_qsa_proj_fused_spec(
+                v_int,
+                L,
+                ops::QsaProjKind::V,
+                hidden,
+                kv_rows,
+                options,
+                [v_src, v_off, hidden, kv_rows](const GgufSet& s, std::vector<std::byte>& out) {
+                    std::vector<std::byte> bf16_rows;
+                    read_rows_bf16(s, require_tensor(s, v_src), hidden, v_off, kv_rows, bf16_rows);
+                    dense::tilize_kn_bf16(bf16_rows, hidden, kv_rows, kv_rows, out);
+                }));
+        } else {
+            plan.tensors.push_back(make_plain_kn_spec(v_int, L, v_src, hidden, kv_rows, v_off));
+        }
 
         // o_proj.
         check_2d_shape(*require_tensor(set, blk + "attn_output.weight").info, nh * hd, hidden);
@@ -1058,26 +1177,25 @@ void add_layer_specs(
         const std::uint32_t ix_qk_rows = ix_q_rows + ix_k_rows;
         check_2d_shape(*require_tensor(set, ix_q_src).info, hidden, ix_q_rows);
         check_2d_shape(*require_tensor(set, ix_k_src).info, hidden, ix_k_rows);
-        plan.tensors.push_back(GgufTensorSpec{
-            .internal_name = lp + "self_attn.indexer.index_qk_proj.weight",
-            .layer = L,
-            .rows = hidden,
-            .cols = ix_qk_rows,
-            .dtype = ttnn::DataType::BFLOAT16,
-            .produce_pages =
-                [ix_q_src, ix_k_src, hidden, ix_q_rows, ix_k_rows, ix_qk_rows, ix_nh, ix_nkv, ix_hd, rope_r](
-                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
-                    std::vector<float> q_part;
-                    std::vector<float> k_part;
-                    read_rows_f32(s, require_tensor(s, ix_q_src), hidden, 0, ix_q_rows, q_part);
-                    read_rows_f32(s, require_tensor(s, ix_k_src), hidden, 0, ix_k_rows, k_part);
-                    std::vector<float> combined;
-                    combined.reserve(q_part.size() + k_part.size());
-                    combined.insert(combined.end(), q_part.begin(), q_part.end());
-                    combined.insert(combined.end(), k_part.begin(), k_part.end());
-                    rope_permute_rows(combined, ix_nh + ix_nkv, ix_hd, ix_hd, rope_r, hidden);
-                    slice_kn_f32_to_bf16(combined, hidden, ix_qk_rows, first_col, padded_cols, out);
-                }});
+        plan.tensors.push_back(make_qsa_proj_spec(
+            lp + "self_attn.indexer.index_qk_proj.weight",
+            L,
+            ops::QsaProjKind::IndexQK,
+            hidden,
+            ix_qk_rows,
+            options,
+            [ix_q_src, ix_k_src, hidden, ix_q_rows, ix_k_rows, ix_nh, ix_nkv, ix_hd, rope_r](
+                const GgufSet& s, std::vector<float>& combined) {
+                std::vector<float> q_part;
+                std::vector<float> k_part;
+                read_rows_f32(s, require_tensor(s, ix_q_src), hidden, 0, ix_q_rows, q_part);
+                read_rows_f32(s, require_tensor(s, ix_k_src), hidden, 0, ix_k_rows, k_part);
+                combined.clear();
+                combined.reserve(q_part.size() + k_part.size());
+                combined.insert(combined.end(), q_part.begin(), q_part.end());
+                combined.insert(combined.end(), k_part.begin(), k_part.end());
+                rope_permute_rows(combined, ix_nh + ix_nkv, ix_hd, ix_hd, rope_r, hidden);
+            }));
 
         // indexer.q_layernorm & k_layernorm: -1 + TT RoPE.
         check_norm_shape(*require_tensor(set, blk + "indexer.q_norm.weight").info, ix_hd, ix_hd, 1U);
@@ -1231,7 +1349,11 @@ GgufUploadPlan qwen4_drafter_plan(
     const std::uint32_t K_hc = dims.K_hc;
 
     GgufUploadPlan plan;
-    add_layer_specs(plan, source, args, dims, drafter_layer, /*linear=*/false, /*engram=*/false, options);
+    // Drafter QSA weights always keep the unfused layout (QSA-WIRE-PREP).
+    GgufPlanOptions drafter_opts = options;
+    drafter_opts.qsa_fused = false;
+    drafter_opts.qsa_dtype_for = nullptr;
+    add_layer_specs(plan, source, args, dims, drafter_layer, /*linear=*/false, /*engram=*/false, drafter_opts);
 
     const std::string nextn = "blk." + std::to_string(drafter_layer) + ".nextn.";
     const std::string eh_proj = nextn + "eh_proj.weight";

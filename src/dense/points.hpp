@@ -26,6 +26,9 @@ public:
     // True for read-only sinks (such as score.probe) that never probe or override GR/FFN intermediate tensors or L1
     // handoffs, so fused GR and L1-handoff stages preserve the probe-off numerical path.
     virtual bool preserves_fused_path() const { return false; }
+    // True when the sink inspects or mutates the named point; stages may skip materializing internal-only points
+    // (e.g. unfused QSA norm intermediates) when this returns false.
+    virtual bool wants(std::string_view /*name*/) const { return true; }
 };
 
 }  // namespace ttiom::dense

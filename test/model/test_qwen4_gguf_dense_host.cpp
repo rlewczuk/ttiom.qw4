@@ -22,6 +22,7 @@
 #include "model/dense/args.hpp"
 #include "model/dense/gguf_weights.hpp"
 #include "support/gguf_writer.hpp"
+#include "support/temp_dir.hpp"
 #include "test_paths.hpp"
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/loader/gguf.hpp"
@@ -1207,6 +1208,260 @@ TEST_CASE("qwen4_drafter_plan: gr_fused in-place packing (layer down_inject, mtp
     CHECK_FALSE(static_cast<bool>(find_spec(fused_plan, "mtp.fc_embedding.weight").device_spec));
     CHECK_FALSE(static_cast<bool>(find_spec(fused_plan, "mtp.fc_hidden.weight").device_spec));
     CHECK_FALSE(static_cast<bool>(find_spec(fused_plan, "layers.2.mlp.gate.weight").device_spec));
+}
+
+// Writes ~15 MiB synthetic GGUF (8–64 MiB budget: pack_qsa_proj_weights_inplace requires full K=2048, N=8192).
+TEST_CASE("qwen4_gguf_plan: qsa_fused in-place BankLocalNMajor packing, RoPE permutation, zero pad, hook, Drafter") {
+    constexpr std::uint32_t kHidden = 2048;
+    constexpr std::uint32_t kHcCount = 1;
+    constexpr std::uint32_t kHcLowrank = 32;
+    constexpr std::uint32_t kKHc = kHidden * kHcCount;
+    constexpr std::uint32_t kVocab = 32;
+    constexpr std::uint32_t kExperts = 1;
+    constexpr std::uint32_t kMoeInter = 32;
+    constexpr std::uint32_t kSharedInter = 32;
+    constexpr std::uint32_t kNh = 16;
+    constexpr std::uint32_t kNkv = 2;
+    constexpr std::uint32_t kHd = 256;
+    constexpr std::uint32_t kRopeR = 64;
+    constexpr std::uint32_t kIxNh = 4;
+    constexpr std::uint32_t kIxNkv = 1;
+    constexpr std::uint32_t kIxHd = 128;
+    constexpr std::uint32_t kQRows = 2U * kNh * kHd;          // 8192
+    constexpr std::uint32_t kKvRows = kNkv * kHd;             // 512
+    constexpr std::uint32_t kIxQRows = kIxNh * kIxHd;         // 512
+    constexpr std::uint32_t kIxKRows = kIxNkv * kIxHd;        // 128
+    constexpr std::uint32_t kIxQkRows = kIxQRows + kIxKRows;  // 640
+    constexpr std::uint32_t kBanks = 8;
+
+    const ttiom::test::TempDir tmp;
+    const fs::path gguf_path = tmp.path("qsa_fused_pack.gguf");
+    {
+        GgufWriter w;
+        w.set_alignment(4096);
+        w.add_string("general.architecture", "qwen4exp");
+        w.add_u32("qwen4exp.embedding_length", kHidden);
+        w.add_u32("qwen4exp.hyper_connection.count", kHcCount);
+        w.add_u32("qwen4exp.hyper_connection.low_rank", kHcLowrank);
+        w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        w.add_u32("qwen4exp.vocab_size", kVocab);
+        w.add_u32("qwen4exp.block_count", 2);
+        w.add_u32("qwen4exp.nextn_predict_layers", 1);
+        w.add_array_bool("qwen4exp.attention.recurrent_layers", {false, false});
+        w.add_u32("qwen4exp.ssm.group_count", 16);
+        w.add_u32("qwen4exp.ssm.time_step_rank", 32);
+        w.add_u32("qwen4exp.ssm.state_size", 128);
+        w.add_u32("qwen4exp.ssm.inner_size", 4096);
+        w.add_u32("qwen4exp.ssm.conv_kernel", 4);
+        w.add_u32("qwen4exp.attention.head_count", kNh);
+        w.add_u32("qwen4exp.attention.head_count_kv", kNkv);
+        w.add_u32("qwen4exp.attention.key_length", kHd);
+        w.add_f32("qwen4exp.rope.freq_base", 1e7f);
+        w.add_u32("qwen4exp.rope.dimension_count", kRopeR);
+        w.add_u32("qwen4exp.attention.indexer.head_count", kIxNh);
+        w.add_u32("qwen4exp.attention.indexer.key_length", kIxHd);
+        w.add_array_i32("qwen4exp.attention.compress_ratios", {4, 4});
+        w.add_u32("qwen4exp.attention.indexer.top_k", 2048);
+        w.add_u32("qwen4exp.expert_count", kExperts);
+        w.add_u32("qwen4exp.expert_used_count", 1);
+        w.add_u32("qwen4exp.expert_feed_forward_length", kMoeInter);
+        w.add_u32("qwen4exp.expert_shared_feed_forward_length", kSharedInter);
+
+        w.add_sparse_tensor("token_embd.weight", Type::BF16, {kHidden, kVocab});
+        w.add_sparse_tensor("output.weight", Type::BF16, {kHidden, kVocab});
+        w.add_sparse_tensor("output_hc_norm.weight", Type::F32, {kKHc});
+        w.add_sparse_tensor("output_hc_down.weight", Type::BF16, {kKHc, kHcLowrank});
+        w.add_sparse_tensor("output_hc_up.weight", Type::BF16, {kHcLowrank, kKHc});
+
+        for (std::uint32_t L = 0; L < 2U; ++L) {
+            const std::string blk = "blk." + std::to_string(L) + ".";
+            w.add_sparse_tensor(blk + "ffn_gate_exps.weight", Type::MXFP4, {kHidden, kMoeInter, kExperts});
+            w.add_sparse_tensor(blk + "ffn_up_exps.weight", Type::MXFP4, {kHidden, kMoeInter, kExperts});
+            w.add_sparse_tensor(blk + "ffn_down_exps.weight", Type::MXFP4, {kMoeInter, kHidden, kExperts});
+            for (const char* tag : {"hc_attn", "hc_ffn"}) {
+                w.add_sparse_tensor(blk + tag + "_norm.weight", Type::F32, {kKHc});
+                w.add_sparse_tensor(blk + tag + "_down_inject.weight", Type::BF16, {kKHc, kHcLowrank + kHcCount});
+                w.add_sparse_tensor(blk + tag + "_up.weight", Type::BF16, {kHcLowrank, kKHc});
+            }
+            w.add_sparse_tensor(blk + "ffn_gate_inp.weight", Type::BF16, {kHidden, kExperts});
+            w.add_sparse_tensor(blk + "ffn_gate_inp_shexp.weight", Type::BF16, {kHidden, 1U});
+            w.add_sparse_tensor(blk + "ffn_gate_shexp.weight", Type::BF16, {kHidden, kSharedInter});
+            w.add_sparse_tensor(blk + "ffn_up_shexp.weight", Type::BF16, {kHidden, kSharedInter});
+            w.add_sparse_tensor(blk + "ffn_down_shexp.weight", Type::BF16, {kSharedInter, kHidden});
+            w.add_sparse_tensor(blk + "attn_output.weight", Type::BF16, {kNh * kHd, kHidden});
+            w.add_sparse_tensor(blk + "attn_q_norm.weight", Type::F32, {kHd});
+            w.add_sparse_tensor(blk + "attn_k_norm.weight", Type::F32, {kHd});
+            w.add_sparse_tensor(blk + "indexer.q_norm.weight", Type::F32, {kIxHd});
+            w.add_sparse_tensor(blk + "indexer.k_norm.weight", Type::F32, {kIxHd});
+
+            if (L == 0U) {
+                // Non-zero, row-distinct payloads for Backbone L0 QSA projections (MXFP4 q_proj keeps writes ~15 MiB).
+                w.add_tensor(
+                    blk + "attn_q.weight",
+                    Type::MXFP4,
+                    {kHidden, kQRows},
+                    make_quant_payload(Type::MXFP4, kQRows, kHidden));
+                w.add_tensor(
+                    blk + "attn_k.weight",
+                    Type::BF16,
+                    {kHidden, kKvRows},
+                    pack_bf16(seq_vals(std::size_t{kKvRows} * kHidden, 1.0f)));
+                w.add_tensor(
+                    blk + "attn_v.weight",
+                    Type::BF16,
+                    {kHidden, kKvRows},
+                    pack_bf16(seq_vals(std::size_t{kKvRows} * kHidden, 2.0f)));
+                w.add_tensor(
+                    blk + "indexer.q_proj.weight",
+                    Type::BF16,
+                    {kHidden, kIxQRows},
+                    pack_bf16(seq_vals(std::size_t{kIxQRows} * kHidden, 3.0f)));
+                w.add_tensor(
+                    blk + "indexer.k_proj.weight",
+                    Type::BF16,
+                    {kHidden, kIxKRows},
+                    pack_bf16(seq_vals(std::size_t{kIxKRows} * kHidden, 4.0f)));
+            } else {
+                w.add_sparse_tensor(blk + "attn_q.weight", Type::BF16, {kHidden, kQRows});
+                w.add_sparse_tensor(blk + "attn_k.weight", Type::BF16, {kHidden, kKvRows});
+                w.add_sparse_tensor(blk + "attn_v.weight", Type::BF16, {kHidden, kKvRows});
+                w.add_sparse_tensor(blk + "indexer.q_proj.weight", Type::BF16, {kHidden, kIxQRows});
+                w.add_sparse_tensor(blk + "indexer.k_proj.weight", Type::BF16, {kHidden, kIxKRows});
+                const std::string nextn = blk + "nextn.";
+                w.add_sparse_tensor(nextn + "eh_proj.weight", Type::BF16, {2U * kHidden, kHidden});
+                w.add_sparse_tensor(nextn + "enorm.weight", Type::F32, {kHidden});
+                w.add_sparse_tensor(nextn + "hnorm.weight", Type::F32, {kKHc});
+                w.add_sparse_tensor(nextn + "hc_head_norm.weight", Type::F32, {kKHc});
+                w.add_sparse_tensor(nextn + "hc_head_down.weight", Type::BF16, {kKHc, kHcLowrank});
+                w.add_sparse_tensor(nextn + "hc_head_up.weight", Type::BF16, {kHcLowrank, kKHc});
+            }
+        }
+        w.write(gguf_path);
+    }
+
+    const GgufSet set(gguf_path);
+    const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+    const GgufUploadPlan unfused_plan = qwen4_gguf_plan(set, args, false);
+    ttiom::models::qwen4::GgufPlanOptions opts;
+    opts.qsa_fused = true;
+    opts.dram_banks = kBanks;
+    const GgufUploadPlan fused_plan = qwen4_gguf_plan(set, args, false, opts);
+
+    // Zero duplicate tensor entries: same count and unique internal names as unfused plan.
+    CHECK(fused_plan.tensors.size() == unfused_plan.tensors.size());
+    std::set<std::string> names;
+    for (const auto& t : fused_plan.tensors) {
+        CHECK(names.insert(t.internal_name).second);
+    }
+
+    // All 4 Backbone QSA projection weights pack in place into BankLocalNMajor matching unfused pages after unpack.
+    struct ExpectedProj {
+        const char* name;
+        std::uint32_t cols;
+    };
+    const std::array<ExpectedProj, 4> projs{{
+        {"layers.0.self_attn.q_proj.weight", kQRows},
+        {"layers.0.self_attn.k_proj.weight", kKvRows},
+        {"layers.0.self_attn.v_proj.weight", kKvRows},
+        {"layers.0.self_attn.indexer.index_qk_proj.weight", kIxQkRows},
+    }};
+    for (const auto& p : projs) {
+        CAPTURE(p.name);
+        const GgufTensorSpec& fs = find_spec(fused_plan, p.name);
+        const GgufTensorSpec& us = find_spec(unfused_plan, p.name);
+        CHECK(fs.rows == kHidden);
+        CHECK(fs.cols == p.cols);
+        CHECK(fs.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(static_cast<bool>(fs.device_spec));
+        CHECK_FALSE(static_cast<bool>(us.device_spec));
+
+        std::vector<std::byte> f_bytes, u_bytes;
+        fs.produce_pages(set, 0, fs.cols, f_bytes);
+        us.produce_pages(set, 0, us.cols, u_bytes);
+
+        const std::uint32_t kt = kHidden / 32U;
+        const std::uint32_t nt = p.cols / 32U;
+        const std::uint32_t nt_per_bank = (nt + kBanks - 1U) / kBanks;
+        const std::size_t expected_packed = std::size_t{kt} * kBanks * nt_per_bank * ttiom::dense::kBf16TileBytes;
+        CHECK(f_bytes.size() == expected_packed);
+        CHECK(u_bytes.size() == std::size_t{kt} * nt * ttiom::dense::kBf16TileBytes);
+
+        // Verify unused padded bank slots on index_qk_proj (nt=20, nt_per_bank=3 -> banks 4..7 at nl=2) are zero.
+        if (nt % kBanks != 0U) {
+            const std::uint32_t rem = nt % kBanks;
+            const std::size_t row_stride = std::size_t{kBanks} * kt;
+            for (std::uint32_t b = rem; b < kBanks; ++b) {
+                for (std::uint32_t k = 0; k < kt; ++k) {
+                    const std::size_t tile_idx =
+                        (std::size_t{nt_per_bank - 1U} * row_stride) + (std::size_t{b} * kt) + k;
+                    const std::size_t off = tile_idx * ttiom::dense::kBf16TileBytes;
+                    for (std::size_t byte = 0; byte < ttiom::dense::kBf16TileBytes; ++byte) {
+                        REQUIRE(f_bytes[off + byte] == std::byte{0});
+                    }
+                }
+            }
+        }
+
+        // Unpacking BankLocalNMajor reproduces the unfused RoPE-permuted pages bitwise on every valid tile.
+        ttiom::ops::unpack_bank_local_nmajor_inplace(f_bytes, ttiom::dense::kBf16TileBytes, kt, nt, kBanks);
+        CHECK(std::memcmp(f_bytes.data(), u_bytes.data(), u_bytes.size()) == 0);
+        // Any trailing pad tiles past valid_tiles remain zero after unpack.
+        for (std::size_t byte = u_bytes.size(); byte < f_bytes.size(); ++byte) {
+            REQUIRE(f_bytes[byte] == std::byte{0});
+        }
+    }
+
+    // o_proj and non-QSA weights stay unfused.
+    CHECK_FALSE(static_cast<bool>(find_spec(fused_plan, "layers.0.self_attn.o_proj.weight").device_spec));
+    CHECK_FALSE(static_cast<bool>(find_spec(fused_plan, "layers.0.mlp.gate.weight").device_spec));
+
+    // Drafter plan forces qsa_fused=false even when options.qsa_fused=true.
+    const GgufUploadPlan drafter_plan = qwen4_drafter_plan(set, args, 1, opts);
+    for (const char* name :
+         {"layers.1.self_attn.q_proj.weight",
+          "layers.1.self_attn.k_proj.weight",
+          "layers.1.self_attn.v_proj.weight",
+          "layers.1.self_attn.indexer.index_qk_proj.weight"}) {
+        CAPTURE(name);
+        CHECK_FALSE(static_cast<bool>(find_spec(drafter_plan, name).device_spec));
+    }
+
+    // DENSE-PLAN qsa_dtype_for hook: not invoked when qsa_fused=false or in qwen4_drafter_plan; when qsa_fused=true
+    // on Backbone, accepts BFLOAT16 and rejects non-BFLOAT16 naming the tensor.
+    int unfused_hook_calls = 0;
+    ttiom::models::qwen4::GgufPlanOptions unfused_hook_opts = opts;
+    unfused_hook_opts.qsa_fused = false;
+    unfused_hook_opts.qsa_dtype_for = [&](std::string_view) {
+        ++unfused_hook_calls;
+        return ttnn::DataType::BFLOAT8_B;
+    };
+    (void)qwen4_gguf_plan(set, args, false, unfused_hook_opts);
+    CHECK(unfused_hook_calls == 0);
+
+    int drafter_hook_calls = 0;
+    ttiom::models::qwen4::GgufPlanOptions drafter_hook_opts = opts;
+    drafter_hook_opts.qsa_fused = true;
+    drafter_hook_opts.qsa_dtype_for = [&](std::string_view) {
+        ++drafter_hook_calls;
+        return ttnn::DataType::BFLOAT8_B;
+    };
+    (void)qwen4_drafter_plan(set, args, 1, drafter_hook_opts);
+    CHECK(drafter_hook_calls == 0);
+
+    int seen_qsa_weights = 0;
+    ttiom::models::qwen4::GgufPlanOptions hook_opts = opts;
+    hook_opts.qsa_dtype_for = [&](std::string_view) {
+        ++seen_qsa_weights;
+        return ttnn::DataType::BFLOAT16;
+    };
+    (void)qwen4_gguf_plan(set, args, false, hook_opts);
+    CHECK(seen_qsa_weights == 4);
+
+    ttiom::models::qwen4::GgufPlanOptions bad_opts = opts;
+    bad_opts.qsa_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT8_B; };
+    CHECK_THROWS_WITH_AS(
+        (void)qwen4_gguf_plan(set, args, false, bad_opts), doctest::Contains("BFLOAT16"), std::invalid_argument);
 }
 
 // MTP-LOAD on Unsloth's files (TTIOM_QWEN4_UNSLOTH_DIR): the UD-Q4_K_XL main GGUF's Drafter layer (blk.40.*, Q5_K

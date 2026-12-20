@@ -9,6 +9,7 @@
 #include <utility>
 
 #include <tt-metalium/mesh_device.hpp>
+#include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
@@ -139,6 +140,9 @@ void qsa_call(Driver& d, StepContext& c, bool probe_scores) {
     q::Buffers& b = c.program.buffers();
     c.write(b.attn_x, "attn.x");
     c.write(b.attn_x32, "attn.x");
+    if (b.handoff.qsa_reads_l1 && b.attn_x32_l1.has_value()) {
+        ttnn::to_memory_config(b.attn_x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
+    }
     d.eager().probe(q::kQsaOwnPicks, c.layer);
     if (probe_scores) {
         d.eager().probe(q::kQsaOwnScores, c.layer);

@@ -39,10 +39,12 @@
 #include <vector>
 
 #include <tt-metalium/allocator.hpp>
+#include <tt-metalium/buffer_types.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/graph_tracking.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
+#include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
@@ -51,6 +53,7 @@
 
 #include "alloc_check.hpp"
 #include "dense/compute_config.hpp"
+#include "dense/points.hpp"
 #include "dense/tensor_helpers.hpp"
 #include "device_fixture.hpp"
 #include "driver.hpp"
@@ -63,6 +66,8 @@
 #include "qsa_topk_ref.hpp"
 #include "rope_permutation.hpp"
 #include "stage_calls.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/qsa_proj.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_write.hpp"
 
@@ -527,6 +532,9 @@ StepOut qsa_step(t::Driver& d, const StepRows& rows) {
         x.shape[0] = t::kDecodeR;
         c.write(b.attn_x, x);
         c.write(b.attn_x32, x);
+        if (b.handoff.qsa_reads_l1 && b.attn_x32_l1.has_value()) {
+            ttnn::to_memory_config(b.attn_x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
+        }
         d.eager().probe(q::kQsaOwnPicks, kLayer);
         c.program.slots().qsa->run(kLayer);
         c.point("attn.y", b.attn_y);
@@ -967,6 +975,9 @@ TEST_SUITE("stage") {
                 const t::HostTensor<float> x = c.golden_padded("attn.x");
                 c.write(b.attn_x, x);
                 c.write(b.attn_x32, x);
+                if (b.handoff.qsa_reads_l1 && b.attn_x32_l1.has_value()) {
+                    ttnn::to_memory_config(b.attn_x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
+                }
                 {
                     ScopedOpDispatchLog scope;
                     c.program.slots().qsa->run(kLayer);
@@ -981,9 +992,11 @@ TEST_SUITE("stage") {
         };
 
         // Fused Backbone decode (R == 32): scan + topk + group gather + output gate, no legacy ops.
-        // Driver::run_step attaches EagerMode (probing=true), so qsa_scan runs and qsa_topk takes the shortcut row.
+        // Driver::run_step attaches EagerMode (probing=true, wants()=true), so qsa_proj runs while 4A+4B prep takes
+        // the eager internal-point fallback, and qsa_scan runs with qsa_topk taking the shortcut row.
         {
             const DispatchOutcome out = record_dispatch(true, t::kDecodeR);
+            CHECK(out.log->count("QsaProjDeviceOperation") == 1U);
             CHECK(out.log->count("QsaScanDeviceOperation") == 1U);
             CHECK(out.log->count("QsaTopkDeviceOperation") == 1U);
             CHECK(out.log->count("QsaAttentionGroupsDeviceOperation") == 1U);
@@ -1003,6 +1016,9 @@ TEST_SUITE("stage") {
         // Unfused Backbone decode (R == 32): legacy scorer/topk + index_list + qsa_attention only.
         {
             const DispatchOutcome out = record_dispatch(false, t::kDecodeR);
+            CHECK(out.log->count("QsaProjDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaPrepDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaIndexPrepDeviceOperation") == 0U);
             CHECK(out.log->count("QsaScanDeviceOperation") == 0U);
             CHECK(out.log->count("QsaTopkDeviceOperation") == 0U);
             CHECK(out.log->count("QsaIndexListDeviceOperation") == 1U);
@@ -1015,9 +1031,13 @@ TEST_SUITE("stage") {
             CHECK_FALSE(out.stats.topk_telemetry_enabled);
         }
 
-        // Prefill chunk (R == 512) with qsa_fused=true: falls back to legacy scorer/topk + index_list + qsa_attention.
+        // Prefill chunk (R == 512) with qsa_fused=true: uses qsa_proj prefill over single-copy packed weights, and
+        // falls back to unfused prep + legacy scorer/topk + index_list + qsa_attention.
         {
             const DispatchOutcome out = record_dispatch(true, t::kChunkR);
+            CHECK(out.log->count("QsaProjDeviceOperation") == 1U);
+            CHECK(out.log->count("QsaPrepDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaIndexPrepDeviceOperation") == 0U);
             CHECK(out.log->count("QsaScanDeviceOperation") == 0U);
             CHECK(out.log->count("QsaTopkDeviceOperation") == 0U);
             CHECK(out.log->count("QsaIndexListDeviceOperation") == 1U);
@@ -1067,13 +1087,16 @@ TEST_SUITE("stage") {
 
         const std::uint64_t fused_32 = measure_backbone_dram(true, t::kDecodeR);
         const std::uint64_t unfused_32 = measure_backbone_dram(false, t::kDecodeR);
-        CHECK(unfused_32 + scores_dram == fused_32 + list_dram + weights_dram);
+        CHECK(unfused_32 + scores_dram >= fused_32 + list_dram + weights_dram);
 
+        // Prefill chunk (R == 512) still allocates list_ (and omits qp_/qk_pad_ when qsa_packed_ is active).
         const std::uint64_t fused_512 = measure_backbone_dram(true, t::kChunkR);
         const std::uint64_t unfused_512 = measure_backbone_dram(false, t::kChunkR);
-        CHECK(fused_512 == unfused_512);
+        CHECK(fused_512 <= unfused_512);
 
-        // Drafter QSA at R == 32 keeps list_ and weights_ and omits scores_ even when env.qsa_fused == true.
+        // Drafter QSA at R == 32 uses unpacked Drafter weights (Recipe forces qsa_fused=false for Drafter), keeps
+        // list_ and weights_, and omits scores_ even when env.qsa_fused == true.
+        t::Fixture& drafter_weights_fixture = fused_stage_fixture(false);
         const auto measure_drafter_dram = [&](bool qsa_fused) {
             t::Fixture& f = fused_stage_fixture(qsa_fused);
             t::Driver d(f, "s1", kLayer);
@@ -1084,7 +1107,7 @@ TEST_SUITE("stage") {
             q::StageEnv env{
                 .device = base.device,
                 .args = base.args,
-                .weights = base.weights,
+                .weights = drafter_weights_fixture.recipe().weights(),
                 .options = base.options,
                 .buffers = base.buffers,
                 .tables = base.tables,
@@ -1108,7 +1131,7 @@ TEST_SUITE("stage") {
         CHECK(drafter_fused_32 + scores_dram >= fused_32 + list_dram + weights_dram);
     }
 
-    TEST_CASE("qsa: fused 4D s1 layer 3 F2 passes bounds with index_overrides and matches unfused bitwise") {
+    TEST_CASE("qsa: fused 4D s1 layer 3 F2 passes bounds with index_overrides and matches unfused within Reordered") {
         const t::Schedule& s = schedule("s1", 1);
         const CaseResult unfused = qsa_case(fused_stage_fixture(false), "s1", kLayer, s, {64, 96, 99, 104}, true);
         const CaseResult fused = qsa_case(fused_stage_fixture(true), "s1", kLayer, s, {64, 96, 99, 104}, true);
@@ -1118,8 +1141,241 @@ TEST_SUITE("stage") {
             const t::Captured& b = fused.got.at(point);
             REQUIRE(a.positions == b.positions);
             REQUIRE(a.values.size() == b.values.size());
-            CHECK(std::memcmp(a.values.data(), b.values.data(), a.values.size() * sizeof(float)) == 0);
+            const td::Metrics m = td::compare(b.values, a.values);
+            CHECK(m.rel_l2 < 1e-3);
+            CHECK(m.pcc > 0.99999);
         }
+    }
+
+    TEST_CASE("qsa fused R=32: GR-HANDOFF qsa_reads_l1 opt-in matrix, packed weight config, and DRAM-poison proof") {
+        t::Fixture& fused_gr = t::Fixture::get(
+            {.layers = {kLayer}, .top = false, .context_length = kSmallC, .gr_fused = true, .qsa_fused = true});
+        t::Fixture& unfused_gr = t::Fixture::get(
+            {.layers = {kLayer}, .top = false, .context_length = kSmallC, .gr_fused = true, .qsa_fused = false});
+        t::Fixture& fused_nogr = t::Fixture::get(
+            {.layers = {kLayer}, .top = false, .context_length = kSmallC, .gr_fused = false, .qsa_fused = true});
+
+        REQUIRE(fused_gr.recipe().qsa_fused());
+        REQUIRE_FALSE(unfused_gr.recipe().qsa_fused());
+        REQUIRE(fused_nogr.recipe().qsa_fused());
+
+        // Packed device weights match qsa_proj_weight_memory_config on fused Backbone.
+        const ttiom::ops::DenseStreamDeviceInfo info = ttiom::ops::dense_stream_device_info(device());
+        struct WeightCheck {
+            const char* name;
+            ttiom::ops::QsaProjKind kind;
+            std::uint32_t n;
+        };
+        for (const WeightCheck& wc : std::array<WeightCheck, 4>{{
+                 {"self_attn.q_proj.weight", ttiom::ops::QsaProjKind::QGate, 8192U},
+                 {"self_attn.k_proj.weight", ttiom::ops::QsaProjKind::K, 512U},
+                 {"self_attn.v_proj.weight", ttiom::ops::QsaProjKind::V, 512U},
+                 {"self_attn.indexer.index_qk_proj.weight", ttiom::ops::QsaProjKind::IndexQK, 640U},
+             }}) {
+            CAPTURE(wc.name);
+            const ttnn::Tensor& w = fused_gr.recipe().weights().at(kLayer, wc.name);
+            const auto expected_mc = ttiom::ops::qsa_proj_weight_memory_config(wc.kind, 2048U, wc.n, info, device());
+            CHECK(w.memory_config() == expected_mc);
+        }
+
+        t::Driver d_fg(fused_gr, "s1", kLayer);
+        t::Driver d_ug(unfused_gr, "s1", kLayer);
+        t::Driver d_fn(fused_nogr, "s1", kLayer);
+
+        // Opt-in matrix: qsa_reads_l1 is true only when qsa_fused && gr_fused && R == 32.
+        q::Program& p_fg32 = d_fg.program(t::kDecodeR);
+        CHECK(p_fg32.buffers().attn_x32_l1.has_value());
+        CHECK(p_fg32.buffers().handoff.qsa_reads_l1);
+        CHECK_FALSE(d_fg.program(t::kChunkR).buffers().handoff.qsa_reads_l1);
+        CHECK_FALSE(d_ug.program(t::kDecodeR).buffers().handoff.qsa_reads_l1);
+        CHECK_FALSE(d_fn.program(t::kDecodeR).buffers().handoff.qsa_reads_l1);
+
+        // Poisoned-DRAM proof on fused 4A+4B (points == nullptr): poisoning DRAM attn_x32 leaves attn_y and state
+        // bitwise identical, proving ops::qsa_proj reads *b.attn_x32_l1 directly.
+        q::QsaState& st = state(fused_gr);
+        const int qi = q::qsa_index(fused_gr.recipe().args(), kLayer);
+        const t::Golden& g = d_fg.golden();
+        auto* saved_points = d_fg.env(t::kDecodeR).points;
+        d_fg.env(t::kDecodeR).points = nullptr;
+        struct RestorePoints {
+            ttiom::dense::PointSink*& slot;
+            ttiom::dense::PointSink* prev;
+            ~RestorePoints() { slot = prev; }
+        } restore_pts{d_fg.env(t::kDecodeR).points, saved_points};
+
+        const std::vector<std::int32_t> tok{g.tokens()[64]};
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode, .tokens = tok, .start_pos = 64, .logits = ttiom::dense::Logits::Last};
+        p_fg32.tables({&step, 1});
+        p_fg32.write_tables(0);
+
+        t::StepContext ctx{.driver = d_fg, .program = p_fg32, .step = step, .layer = kLayer, .first = 64, .rows = 1};
+        const t::HostTensor<float> x_clean = ctx.golden_padded("attn.x");
+        const t::HostTensor<float> x_poison{
+            {t::kDecodeR, t::kDim}, std::vector<float>(static_cast<std::size_t>(t::kDecodeR) * t::kDim, 777.0f)};
+
+        auto run_once = [&](bool poison_dram) {
+            load_golden(fused_gr, g, 0, 64);
+            q::Buffers& b = p_fg32.buffers();
+            ctx.write(b.attn_x32, x_clean);
+            ttnn::to_memory_config(b.attn_x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
+            if (poison_dram) {
+                ctx.write(b.attn_x32, x_poison);
+            }
+            p_fg32.slots().qsa->run(kLayer);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            return std::pair{t::read_floats(b.attn_y), t::read_qsa_bytes(st, qi, 0, 65)};
+        };
+
+        const auto [y_clean, s_clean] = run_once(false);
+        const auto [y_poison, s_poison] = run_once(true);
+        const std::size_t row_bytes = static_cast<std::size_t>(t::kDim) * sizeof(float);
+        CHECK(std::memcmp(y_clean.data(), y_poison.data(), row_bytes) == 0);
+        CHECK(s_clean.k == s_poison.k);
+        CHECK(s_clean.v == s_poison.v);
+        CHECK(s_clean.pooled == s_poison.pooled);
+        CHECK(s_clean.tail == s_poison.tail);
+    }
+
+    TEST_CASE("qsa fused R=32: redundant decode scratch is omitted from Program DRAM allocation") {
+        t::Fixture& fused_f = t::Fixture::get(
+            {.layers = {kLayer}, .top = false, .context_length = kSmallC, .gr_fused = true, .qsa_fused = true});
+        t::Fixture& unfused_f = t::Fixture::get(
+            {.layers = {kLayer}, .top = false, .context_length = kSmallC, .gr_fused = true, .qsa_fused = false});
+        const std::uint64_t dram_banks =
+            static_cast<std::uint64_t>(device().dram_grid_size().x) * device().dram_grid_size().y;
+        const auto measure_program_dram = [&](t::Fixture& f) {
+            ttiom::dense::ShapeEnv senv{.device = device(), .R = t::kDecodeR, .config = f.config(), .points = nullptr};
+            const std::uint64_t before =
+                device().allocator()->get_statistics(tt::tt_metal::BufferType::DRAM).total_allocated_bytes;
+            auto prog = f.recipe().program(senv);
+            const std::uint64_t after =
+                device().allocator()->get_statistics(tt::tt_metal::BufferType::DRAM).total_allocated_bytes;
+            prog.reset();
+            return (after - before) * dram_banks;
+        };
+        const std::uint64_t unfused_bytes = measure_program_dram(unfused_f);
+        const std::uint64_t fused_bytes = measure_program_dram(fused_f);
+        MESSAGE(
+            "QSA decode Program(R=32) DRAM: unfused "
+            << unfused_bytes << " B, fused " << fused_bytes << " B (saved "
+            << (static_cast<std::int64_t>(unfused_bytes) - static_cast<std::int64_t>(fused_bytes)) << " B)");
+        CHECK(fused_bytes + (std::uint64_t{2} << 20) <= unfused_bytes);
+    }
+
+    TEST_CASE("qsa fused: s1 layer 3 F2 and F1 eager internal-point golden run passes all bounds") {
+        t::Fixture& f = t::Fixture::get({.layers = {kLayer}, .top = false, .qsa_fused = true});
+        REQUIRE(f.recipe().qsa_fused());
+        qsa_case(f, "s1", kLayer, schedule("s1", 1), {64, 96, 99, 104}, true);
+        qsa_case(f, "s1", kLayer, schedule("s1", 0), {96, 99, 104}, true);
+    }
+
+    TEST_CASE("qsa fused R=32: fused 4A+4B dispatches fused ops and matches unfused on newly written slices") {
+        t::Fixture& uf = t::Fixture::get(
+            {.layers = {kLayer}, .top = false, .context_length = kSmallC, .gr_fused = true, .qsa_fused = false});
+        t::Fixture& ff = t::Fixture::get(
+            {.layers = {kLayer}, .top = false, .context_length = kSmallC, .gr_fused = true, .qsa_fused = true});
+        const int qi = q::qsa_index(uf.recipe().args(), kLayer);
+        t::Driver du(uf, "s1", kLayer);
+        t::Driver df(ff, "s1", kLayer);
+        const t::Golden& g = du.golden();
+
+        class ScoreOnlySink final : public ttiom::dense::PointSink {
+        public:
+            void step_begin(const ttiom::dense::Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            void step_end() override {}
+            bool preserves_fused_path() const override { return true; }
+            bool wants(std::string_view name) const override {
+                return name == q::kQsaOwnPicks || name == q::kQsaOwnScores;
+            }
+            void at_point(std::string_view, int, ttnn::Tensor&, int, const ttiom::dense::PointMap*) override {}
+        };
+
+        auto check_fused_4ab_dispatch = [](const OpDispatchLog& log) {
+            CHECK(log.count("QsaProjDeviceOperation") == 1U);
+            CHECK(log.count("QsaPrepDeviceOperation") == 1U);
+            CHECK(log.count("QsaIndexPrepDeviceOperation") == 1U);
+            CHECK(log.count("BlockNormDeviceOperation") == 0U);
+            CHECK(log.count("TileRowWriteDeviceOperation") == 0U);
+            CHECK(log.count("RowWriteDeviceOperation") == 0U);
+        };
+
+        auto run_4 = [&](t::Fixture& f, t::Driver& d, ttiom::dense::PointSink* sink, bool check_dispatch) {
+            q::Program& p = d.program(t::kDecodeR);
+            auto* saved = d.env(t::kDecodeR).points;
+            d.env(t::kDecodeR).points = sink;
+            struct Guard {
+                ttiom::dense::PointSink*& slot;
+                ttiom::dense::PointSink* prev;
+                ~Guard() { slot = prev; }
+            } guard{d.env(t::kDecodeR).points, saved};
+
+            load_golden(f, g, 0, 64);
+            std::vector<std::vector<float>> ys;
+            for (std::int64_t pos = 64; pos < 68; ++pos) {
+                const std::vector<std::int32_t> tok{g.tokens()[static_cast<std::size_t>(pos)]};
+                const ttiom::dense::Step step{
+                    .mode = ttiom::dense::Mode::Decode,
+                    .tokens = tok,
+                    .start_pos = pos,
+                    .logits = ttiom::dense::Logits::Last};
+                p.tables({&step, 1});
+                p.write_tables(0);
+                t::StepContext ctx{.driver = d, .program = p, .step = step, .layer = kLayer, .first = pos, .rows = 1};
+                const t::HostTensor<float> x = ctx.golden_padded("attn.x");
+                q::Buffers& b = p.buffers();
+                ctx.write(b.attn_x, x);
+                ctx.write(b.attn_x32, x);
+                if (b.handoff.qsa_reads_l1 && b.attn_x32_l1.has_value()) {
+                    ttnn::to_memory_config(b.attn_x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
+                }
+                if (check_dispatch && pos == 64) {
+                    ScopedOpDispatchLog scope;
+                    p.slots().qsa->run(kLayer);
+                    check_fused_4ab_dispatch(*scope.log);
+                } else {
+                    p.slots().qsa->run(kLayer);
+                }
+                tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+                std::vector<float> y = t::read_floats(b.attn_y);
+                y.resize(static_cast<std::size_t>(t::kDim));
+                ys.push_back(std::move(y));
+            }
+            return std::pair{std::move(ys), t::read_qsa_rows(state(f), qi, 0, 68)};
+        };
+
+        const auto [yu, ru] = run_4(uf, du, nullptr, false);
+        const auto [yf, rf] = run_4(ff, df, nullptr, true);
+        // Also prove a PointSink whose wants() returns false for internal points dispatches fused 4A+4B.
+        ScoreOnlySink score_sink;
+        (void)run_4(ff, df, &score_sink, true);
+
+        for (std::size_t k = 0; k < 4; ++k) {
+            const td::Metrics m = td::compare(yf[k], yu[k]);
+            MESSAGE(
+                "fused vs unfused L3 pos " << (64 + k) << " attn.y: rel_l2 " << m.rel_l2 << " max_abs " << m.max_abs
+                                           << " pcc " << m.pcc);
+            CHECK(m.rel_l2 < 1e-3);
+        }
+        // Compare only the newly written rows (K/V rows [64, 68) and pooled row [16, 17)), not the 64 pre-loaded rows.
+        constexpr std::size_t kKvRowElems = 2U * 256U;
+        constexpr std::size_t kPoolRowElems = 128U;
+        const auto slice = [](const std::vector<float>& v, std::size_t first_row, std::size_t rows, std::size_t w) {
+            REQUIRE(v.size() >= (first_row + rows) * w);
+            return std::span<const float>(v).subspan(first_row * w, rows * w);
+        };
+        const td::Metrics mk = td::compare(slice(rf.k, 64, 4, kKvRowElems), slice(ru.k, 64, 4, kKvRowElems));
+        const td::Metrics mv = td::compare(slice(rf.v, 64, 4, kKvRowElems), slice(ru.v, 64, 4, kKvRowElems));
+        const td::Metrics mp =
+            td::compare(slice(rf.pooled, 16, 1, kPoolRowElems), slice(ru.pooled, 16, 1, kPoolRowElems));
+        MESSAGE(
+            "fused vs unfused L3 new rows [64..68)/[16]: K rel_l2="
+            << mk.rel_l2 << " max_abs=" << mk.max_abs << " | V rel_l2=" << mv.rel_l2 << " max_abs=" << mv.max_abs
+            << " | pooled rel_l2=" << mp.rel_l2 << " max_abs=" << mp.max_abs);
+        CHECK(mk.rel_l2 < 1e-3);
+        CHECK(mv.rel_l2 < 1e-3);
+        CHECK(mp.rel_l2 < 1e-3);
     }
 }  // TEST_SUITE
 
@@ -1324,6 +1580,13 @@ TEST_SUITE("full") {
             };
             upload(prog.buffers().attn_x);
             upload(prog.buffers().attn_x32);
+            if (prog.buffers().handoff.qsa_reads_l1 && prog.buffers().attn_x32_l1.has_value()) {
+                ttnn::to_memory_config(
+                    prog.buffers().attn_x32,
+                    prog.buffers().attn_x32_l1->memory_config(),
+                    std::nullopt,
+                    *prog.buffers().attn_x32_l1);
+            }
             tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
         };
 
@@ -1336,6 +1599,45 @@ TEST_SUITE("full") {
             q::QsaSelectDispatchStats stats;
         };
 
+        class BasaltProbeSink final : public ttiom::dense::PointSink {
+        public:
+            void step_begin(const ttiom::dense::Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            void step_end() override {}
+            bool preserves_fused_path() const override { return true; }
+            bool wants(std::string_view name) const override {
+                return name == q::kQsaOwnPicks || name == q::kQsaOwnScores;
+            }
+            void at_point(
+                std::string_view name,
+                int layer,
+                ttnn::Tensor& tensor,
+                int nrows,
+                const ttiom::dense::PointMap*) override {
+                if (layer != kLayer) {
+                    return;
+                }
+                const std::size_t width = tensor.logical_shape()[-1];
+                const std::size_t count = static_cast<std::size_t>(nrows) * width;
+                if (name == q::kQsaOwnPicks) {
+                    const auto raw = tensor.to_vector<std::uint32_t>();
+                    REQUIRE(raw.size() >= count);
+                    picks.assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(count));
+                } else if (name == q::kQsaOwnScores) {
+                    const auto raw = tensor.to_vector<bfloat16>();
+                    REQUIRE(raw.size() >= count);
+                    scores.resize(count);
+                    for (std::size_t k = 0; k < count; ++k) {
+                        scores[k] = static_cast<float>(raw[k]);
+                    }
+                    score_w = static_cast<std::uint32_t>(width);
+                }
+            }
+            std::vector<std::uint32_t> picks;
+            std::vector<float> scores;
+            std::uint32_t score_w = 0;
+        };
+
         const auto run_probed = [&](t::Driver& d, const std::vector<std::pair<int, std::int64_t>>& sp) -> ProbedRun {
             const StepRows rows = make_decode_rows(sp);
             const ttiom::dense::Step step = rows.step();
@@ -1343,29 +1645,33 @@ TEST_SUITE("full") {
             q::Stage& qsa_stage = *prog.slots().qsa;
             q::enable_qsa_select_telemetry(qsa_stage, true);
             q::reset_qsa_select_dispatch_stats(qsa_stage);
+            BasaltProbeSink sink;
+            ttiom::dense::PointSink* const prev = d.env(t::kDecodeR).points;
+            d.env(t::kDecodeR).points = &sink;
+            struct Guard {
+                ttiom::dense::PointSink*& slot;
+                ttiom::dense::PointSink* prev;
+                ~Guard() { slot = prev; }
+            } guard{d.env(t::kDecodeR).points, prev};
+            d.env(t::kDecodeR).rows = static_cast<int>(sp.size());
+            d.env(t::kDecodeR).chunk = 0;
+            write_x_rows(prog, static_cast<int>(sp.size()));
+            prog.tables(std::span<const ttiom::dense::Step>(&step, 1));
+            prog.write_tables(0);
+            qsa_stage.run(kLayer);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const std::vector<float> full_y = t::read_floats(prog.buffers().attn_y);
+            const std::size_t row_w = static_cast<std::size_t>(x_row0.shape[1]);
             ProbedRun out;
-            const auto got = d.run_step(step, t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) {
-                write_x_rows(c.program, c.rows);
-                d.eager().probe(q::kQsaOwnPicks, kLayer);
-                d.eager().probe(q::kQsaOwnScores, kLayer);
-                c.program.slots().qsa->run(kLayer);
-                c.point("attn.y", c.program.buffers().attn_y);
-                const std::span<const std::int32_t> p = d.eager().probed_indices(q::kQsaOwnPicks, kLayer);
-                const std::span<const float> s = d.eager().probed(q::kQsaOwnScores, kLayer);
-                out.picks.resize(p.size());
-                for (std::size_t k = 0; k < p.size(); ++k) {
-                    out.picks[k] = static_cast<std::uint32_t>(p[k]);
-                }
-                out.scores.assign(s.begin(), s.end());
-                REQUIRE(s.size() % static_cast<std::size_t>(c.rows) == 0U);
-                out.score_w = static_cast<std::uint32_t>(s.size() / static_cast<std::size_t>(c.rows));
-            });
+            out.picks = std::move(sink.picks);
+            out.scores = std::move(sink.scores);
+            out.score_w = sink.score_w;
             int min_u = sp.front().first;
             for (const auto& [u, p] : sp) {
                 min_u = std::min(min_u, u);
             }
             out.score_lo = (static_cast<std::uint32_t>(min_u) * kQuarter) / 32U * 32U;
-            out.attn_y = got.at("attn.y").values;
+            out.attn_y.assign(full_y.begin(), full_y.begin() + static_cast<std::ptrdiff_t>(sp.size() * row_w));
             out.stats = q::qsa_select_dispatch_stats(qsa_stage);
             return out;
         };
@@ -1599,10 +1905,15 @@ TEST_SUITE("full") {
             CHECK(
                 pooled_rows(st_fused, after_f2047.pooled, 511, 512) !=
                 pooled_rows(st_fused, before_2047.pooled, 511, 512));
-            CHECK(
-                pooled_rows(st_fused, after_f2047.pooled, 511, 512) ==
-                pooled_rows(st_unfused, after_u2047.pooled, 511, 512));
-            CHECK(after_f2047.tail == after_u2047.tail);
+            CHECK(after_f2047.tail != before_2047.tail);
+            // Fused 4A+4B (ops::qsa_proj + ops::qsa_index_prep) is Reordered vs unfused qk_mm_ + pool().
+            const t::QsaRows rows_f2047 = t::read_qsa_rows(st_fused, qi, 0, 2048);
+            const t::QsaRows rows_u2047 = t::read_qsa_rows(st_unfused, qi, 0, 2048);
+            const auto pool_row_511 = [](const std::vector<float>& v) {
+                return std::span<const float>(v).subspan(std::size_t{511} * kIxDim, kIxDim);
+            };
+            CHECK(td::compare(pool_row_511(rows_f2047.pooled), pool_row_511(rows_u2047.pooled)).rel_l2 < 1e-3);
+            CHECK(td::compare(rows_f2047.tail, rows_u2047.tail).rel_l2 < 1e-3);
         }
 
         // ---- 2. Mixed-session batch straddling 2,052: Session 0 at 2,050 (visible=512), Session 1 at 2,052

@@ -46,7 +46,10 @@
 #include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/qsa_attention.hpp"
 #include "ttiom/ops/qsa_index_list.hpp"
+#include "ttiom/ops/qsa_index_prep.hpp"
 #include "ttiom/ops/qsa_out_gate.hpp"
+#include "ttiom/ops/qsa_prep.hpp"
+#include "ttiom/ops/qsa_proj.hpp"
 #include "ttiom/ops/qsa_scan.hpp"
 #include "ttiom/ops/qsa_topk.hpp"
 #include "ttiom/ops/row_write.hpp"
@@ -79,13 +82,14 @@ constexpr const char* kPoolPositions = "qsa.pool_positions";   // [1, R]: 4b at 
 constexpr const char* kKvRows = "qsa.kv_rows";                 // [2R]: K/V rows, g·R + r → (2u + g)·S + p
 constexpr const char* kPoolFromKeys = "qsa.pool_from_keys";    // [R]: raw key r → slot j·R + c of pool, else skip
 constexpr const char* kPoolFromTails = "qsa.pool_from_tails";  // [3N]: tail row 3u + j → slot j·R + c, else skip
-constexpr const char* kPooledRows = "qsa.pooled_rows";         // [R]: u·S/4 + b, else skip_row
-constexpr const char* kTailRows = "qsa.tail_rows";             // [R]: 3u + p mod 4, else skip_row
-constexpr const char* kRowKvLen = "qsa.row_kv_len";            // [R]: u·S/4 + ⌊(p + 1)/4⌋
-constexpr const char* kKvLen = "qsa.kv_len";                   // [1, 1]: max row_kv_len (≥ 1)
-constexpr const char* kKvStart = "qsa.kv_start";               // [1, 1]: lowest valid set's u·S/4
-constexpr const char* kWindows = "qsa.windows";                // [R, 2]: (u·S/4, ⌊(p + 1)/4⌋)
-constexpr const char* kListTails = "qsa.list_tails";           // [1, 1, R, 2]: (u·S/4 + ⌊(p + 1)/4⌋, (p + 1) mod 4)
+constexpr const char* kPoolSources = "qsa.pool_sources";  // [R, 4]: raw-key/tail source ids for ops::qsa_index_prep
+constexpr const char* kPooledRows = "qsa.pooled_rows";    // [R]: u·S/4 + b, else skip_row
+constexpr const char* kTailRows = "qsa.tail_rows";        // [R]: 3u + p mod 4, else skip_row
+constexpr const char* kRowKvLen = "qsa.row_kv_len";       // [R]: u·S/4 + ⌊(p + 1)/4⌋
+constexpr const char* kKvLen = "qsa.kv_len";              // [1, 1]: max row_kv_len (≥ 1)
+constexpr const char* kKvStart = "qsa.kv_start";          // [1, 1]: lowest valid set's u·S/4
+constexpr const char* kWindows = "qsa.windows";           // [R, 2]: (u·S/4, ⌊(p + 1)/4⌋)
+constexpr const char* kListTails = "qsa.list_tails";      // [1, 1, R, 2]: (u·S/4 + ⌊(p + 1)/4⌋, (p + 1) mod 4)
 
 std::string str(double v) {
     std::ostringstream s;
@@ -323,6 +327,10 @@ public:
             R_, drafter_layer_.has_value(), kv_only_, env.qsa_fused, qsa32_, ix32_, state.format().dtype)),
         fused_4d_(qsa_fused_gather_enabled(
             R_, drafter_layer_.has_value(), kv_only_, env.qsa_fused, qsa32_, ix32_, state.format().dtype)),
+        qsa_packed_(
+            !drafter_layer_.has_value() && !kv_only_ && env.qsa_fused && qsa32_ && ix32_ &&
+            state.format().dtype == ttnn::DataType::BFLOAT8_B),
+        qsa_fused_decode_(qsa_packed_ && R_ == 32),
         att_dt_(qsa32_ ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16),
         ix_dt_(ix32_ ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16),
         eps_(static_cast<float>(env.args.rms_norm_eps)),
@@ -334,22 +342,33 @@ public:
             .fp32_dest_acc_en = false,
             .packer_l1_acc = false,
             .dst_full_sync_en = false},
-        rope_(rope_holder(env.device, env.args, state.S(), qsa32_ || ix32_)),
-        angles_(env.device, R_, qsa32_ || ix32_),
-        pool_angles_(env.device, R_, ix32_),
-        k_mm_(weight_matmul(env, drafter_layer, "self_attn.k_proj.weight", ttnn::DataType::FLOAT32, att_in())),
-        v_mm_(weight_matmul(env, drafter_layer, "self_attn.v_proj.weight", ttnn::DataType::BFLOAT16, att_in())),
-        qk_mm_(weight_matmul(env, drafter_layer, "self_attn.indexer.index_qk_proj.weight", ix_dt_, ix_dt_)) {
+        rope_(rope_holder(env.device, env.args, state.S(), qsa32_ || ix32_)) {
         if (env.R % 32 != 0 || env.R < 32) {
             throw std::invalid_argument("qwen4 qsa: R " + std::to_string(env.R) + " is not a multiple of 32");
         }
+        if (qsa_fused_decode_ && env.buffers.attn_x32_l1.has_value()) {
+            env.buffers.handoff.qsa_reads_l1 = true;
+        }
+        if (!qsa_packed_) {
+            k_mm_.emplace(
+                weight_matmul(env, drafter_layer, "self_attn.k_proj.weight", ttnn::DataType::FLOAT32, att_in()));
+            v_mm_.emplace(
+                weight_matmul(env, drafter_layer, "self_attn.v_proj.weight", ttnn::DataType::BFLOAT16, att_in()));
+            qk_mm_.emplace(weight_matmul(env, drafter_layer, "self_attn.indexer.index_qk_proj.weight", ix_dt_, ix_dt_));
+        }
         ttnn::MeshDevice& d = env.device;
+        if (!qsa_fused_decode_) {
+            angles_.emplace(d, R_, qsa32_ || ix32_);
+            pool_angles_.emplace(d, R_, ix32_);
+        }
         const auto f32 = ttnn::DataType::FLOAT32, bf16 = ttnn::DataType::BFLOAT16;
         if (!kv_only_) {
             o_mm_.emplace(weight_matmul(env, drafter_layer, "self_attn.o_proj.weight", f32, att_dt_));
             const auto T = static_cast<std::uint64_t>(state.pooled(0).logical_shape()[2]);
             B_ = qsa_score_rows(R_, T);
-            qp_ = scratch(env, 2 * kQ, f32);
+            if (!qsa_packed_) {
+                qp_ = scratch(env, 2 * kQ, f32);
+            }
             q_ = scratch(env, kQ, f32);
             gate_ = scratch(env, kQ, f32);
             q_normed_ = scratch(env, kQ, att_dt_);
@@ -357,15 +376,19 @@ public:
             gated_ = scratch(env, kQ, att_dt_);
         }
         k_ = scratch(env, kKv, f32);
-        k_normed_ = scratch(env, kKv, att_dt_);
+        if (!qsa_fused_decode_) {
+            k_normed_ = scratch(env, kKv, att_dt_);
+        }
         v_ = scratch(env, kKv, bf16);
         // At R 32 a TILE [1,1,32,H·D] has the pages of the head-major [1,H,32,D] in order (one tile row).
         if (R_ == 32) {
             if (!kv_only_) {
                 qh_ = dense::page_view(q_normed_, ttnn::Shape({1, kHeads, R_, kDim}));
             }
-            kh_ = dense::page_view(k_normed_, ttnn::Shape({1, kKvHeads, R_, kDim}));
-            vh_ = dense::page_view(v_, ttnn::Shape({1, kKvHeads, R_, kDim}));
+            if (!qsa_fused_decode_) {
+                kh_ = dense::page_view(k_normed_, ttnn::Shape({1, kKvHeads, R_, kDim}));
+                vh_ = dense::page_view(v_, ttnn::Shape({1, kKvHeads, R_, kDim}));
+            }
         } else {
             if (!kv_only_) {
                 qh_ = heads(d, kHeads, R_, kDim, att_dt_);
@@ -373,12 +396,14 @@ public:
             kh_ = heads(d, kKvHeads, R_, kDim, att_dt_);
             vh_ = heads(d, kKvHeads, R_, kDim, bf16);
         }
-        if (qsa32_) {
+        if (qsa32_ && !qsa_fused_decode_) {
             k16_ = heads(d, kKvHeads, R_, kDim, bf16);
         }
         // index_qk_proj's output padded when its weight is (WeightMatmul::width): qk_ is its first 640 columns, a page
-        // view at R 32 (one tile row), else a slice after the matmul.
-        if (const std::uint32_t w = qk_mm_.width(kIxQK); w == kIxQK) {
+        // view at R 32 (one tile row), else a slice after the matmul. Packed QSA writes 640 cols directly.
+        if (qsa_packed_) {
+            qk_ = scratch(env, kIxQK, ix_dt_);
+        } else if (const std::uint32_t w = qk_mm_->width(kIxQK); w == kIxQK) {
             qk_ = scratch(env, kIxQK, ix_dt_);
         } else {
             qk_padded_ = true;
@@ -389,23 +414,27 @@ public:
             qk32_ = scratch(env, kIxQK, f32);
         }
         if (!kv_only_) {
-            ix_q_ = scratch(env, kIxQ, f32);
-            ix_q_normed_ = scratch(env, kIxQ, ix_dt_);
-            ix_qh_ = R_ == 32 ? dense::page_view(ix_q_normed_, ttnn::Shape({1, kIxHeads, R_, kIxDim}))
-                              : heads(d, kIxHeads, R_, kIxDim, ix_dt_);
+            if (!qsa_fused_decode_) {
+                ix_q_ = scratch(env, kIxQ, f32);
+                ix_q_normed_ = scratch(env, kIxQ, ix_dt_);
+                ix_qh_ = R_ == 32 ? dense::page_view(ix_q_normed_, ttnn::Shape({1, kIxHeads, R_, kIxDim}))
+                                  : heads(d, kIxHeads, R_, kIxDim, ix_dt_);
+            }
             if (ix32_) {
                 ix_q16_ = heads(d, kIxHeads, R_, kIxDim, bf16);
             }
         }
-        raw_ = scratch(env, kIxDim, f32);
-        pool_ = zeros(d, ttnn::Shape({1, 1, 4 * R_, kIxDim}), f32, ttnn::Layout::ROW_MAJOR);
-        pool_sum_ = scratch(env, kIxDim, f32);
-        if (!ix32_) {
-            pool16_ = scratch(env, kIxDim, bf16);
-        }
-        pooled_ = scratch(env, kIxDim, ix_dt_);
-        if (ix32_) {
-            pooled16_ = scratch(env, kIxDim, bf16);
+        if (!qsa_fused_decode_) {
+            raw_ = scratch(env, kIxDim, f32);
+            pool_ = zeros(d, ttnn::Shape({1, 1, 4 * R_, kIxDim}), f32, ttnn::Layout::ROW_MAJOR);
+            pool_sum_ = scratch(env, kIxDim, f32);
+            if (!ix32_) {
+                pool16_ = scratch(env, kIxDim, bf16);
+            }
+            pooled_ = scratch(env, kIxDim, ix_dt_);
+            if (ix32_) {
+                pooled16_ = scratch(env, kIxDim, bf16);
+            }
         }
         if (!kv_only_) {
             if (fused_4c_) {
@@ -431,7 +460,7 @@ public:
             k_rope_ = dense::rope_scratch(d, kKvHeads, R_);
             pool_rope_ = dense::rope_scratch(d, 1, R_);
         }
-        if (qsa32_ || ix32_) {
+        if ((qsa32_ || ix32_) && !qsa_fused_decode_) {
             const std::uint32_t h = kv_only_ ? kKvHeads : (qsa32_ ? kHeads : kIxHeads);
             rope32_ = Rope32Scratch{
                 .rot = heads(d, h, R_, kRot, f32),
@@ -450,6 +479,9 @@ public:
             {kPoolFromTails, {tail_slots * N}},
             {kPooledRows, {R_}},
             {kTailRows, {R_}}};
+        if (qsa_fused_decode_) {
+            table_specs.push_back({kPoolSources, {R_, kRatio}});
+        }
         if (!kv_only_) {
             table_specs.insert(
                 table_specs.end(),
@@ -496,69 +528,138 @@ public:
         const StepTables& t = env_.tables;
         const std::string w = "self_attn.";
         Buffers& b = env_.buffers;
-        // L1 handoff contract (QSA): when QSA kernels consume Direct16c L1 *b.attn_x32_l1 / *b.attn_x_l1 and emit
-        // *b.attn_y_l1 at R == 32, set b.handoff.qsa_reads_l1 / b.handoff.qsa_writes_l1 in the constructor.
         const ttnn::Tensor& x = qsa32_ ? b.attn_x32 : b.attn_x;
         const ttnn::Tensor& xi = ix32_ ? b.attn_x32 : b.attn_x;
-        angles_.gather(*rope_, t.tensor(kPositions));
 
-        // q ‖ gate per head, k, v; the q/k norms (fp32 in, out in the attention's dtype).
-        matmul(x, env_.weight(layer, w + "q_proj.weight"), qp_);
-        split_q_gate();
-        env_.point("qsa.gate", layer, gate_);
-        ops::block_norm(q_, c.q_norm, eps_, q_normed_, kDim, true);
-        env_.point("qsa.q_normed", layer, q_normed_);
-        k_mm_.run(x, env_.weight(layer, w + "k_proj.weight"), k_);
-        ops::block_norm(k_, c.k_norm, eps_, k_normed_, kDim, true);
-        env_.point("qsa.k_normed", layer, k_normed_);
-        v_mm_.run(x, env_.weight(layer, w + "v_proj.weight"), v_);
-        if (R_ != 32) {
-            split_heads(q_normed_, kHeads, qh_);
-            split_heads(k_normed_, kKvHeads, kh_);
-            split_heads(v_, kKvHeads, vh_);
-        }
-        rotate(qh_, qsa32_, angles_, q_rope_);
-        rotate(kh_, qsa32_, angles_, k_rope_);
-        if (R_ == 32) {
-            env_.point("qsa.q", layer, q_normed_);
-        } else if (env_.shape.points != nullptr) {
-            ttnn::Tensor flat = probe_copy(qh_);
-            env_.point("qsa.q", layer, flat);
-        }
-
-        // K/V rows into the set (bf16 rows, packed to the state's dtype), before scoring and attention.
-        write_kv(kh_, state_.k(i));
-        write_kv(vh_, state_.v(i));
-
-        // The indexer: q (norm, RoPE), the raw key, pooling and the tails.
-        const ttnn::Tensor& qk_w = env_.weight(layer, w + "indexer.index_qk_proj.weight");
-        if (qk_padded_) {
-            qk_mm_.run(xi, qk_w, qk_pad_);
-            if (R_ != 32) {
-                columns(qk_pad_, 0, kIxQK, qk_);
-            }
+        const std::optional<ttnn::Tensor> live_rows =
+            qsa_fused_decode_ ? std::optional<ttnn::Tensor>(t.tensor("live_rows")) : std::nullopt;
+        if (qsa_packed_) {
+            const bool use_l1 = qsa_fused_decode_ && b.handoff.qsa_reads_l1 && b.attn_x32_l1.has_value();
+            const ttnn::Tensor& proj_x = use_l1 ? *b.attn_x32_l1 : x;
+            const std::array<ops::QsaProjBlock, 4> blocks{{
+                {.kind = ops::QsaProjKind::QGate,
+                 .weight = &env_.weight(layer, w + "q_proj.weight"),
+                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                {.kind = ops::QsaProjKind::K,
+                 .weight = &env_.weight(layer, w + "k_proj.weight"),
+                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                {.kind = ops::QsaProjKind::V,
+                 .weight = &env_.weight(layer, w + "v_proj.weight"),
+                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                {.kind = ops::QsaProjKind::IndexQK,
+                 .weight = &env_.weight(layer, w + "indexer.index_qk_proj.weight"),
+                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+            }};
+            const ops::QsaProjOutputs proj_out{.q = q_, .gate = gate_, .k = k_, .v = v_, .ix_qk = qk_};
+            ops::qsa_proj(proj_x, blocks, proj_out, ops::QsaProjConfig{}, live_rows);
         } else {
-            qk_mm_.run(xi, qk_w, qk_);
+            // q ‖ gate per head, k, v, and indexer q ‖ k (all read only x/xi and write disjoint scratch tensors).
+            matmul(x, env_.weight(layer, w + "q_proj.weight"), qp_);
+            split_q_gate();
+            k_mm_->run(x, env_.weight(layer, w + "k_proj.weight"), k_);
+            v_mm_->run(x, env_.weight(layer, w + "v_proj.weight"), v_);
+            const ttnn::Tensor& qk_w = env_.weight(layer, w + "indexer.index_qk_proj.weight");
+            if (qk_padded_) {
+                qk_mm_->run(xi, qk_w, qk_pad_);
+                if (R_ != 32) {
+                    columns(qk_pad_, 0, kIxQK, qk_);
+                }
+            } else {
+                qk_mm_->run(xi, qk_w, qk_);
+            }
         }
-        env_.point("indexer.qk", layer, qk_);
-        const ttnn::Tensor& qk = ix32_ ? qk_ : qk32_;
-        if (!ix32_) {
-            ttnn::typecast(qk_, ttnn::DataType::FLOAT32, std::nullopt, qk32_);
+        env_.point("qsa.gate", layer, gate_);
+
+        const bool want_internal_points =
+            env_.shape.points != nullptr &&
+            (env_.shape.points->wants("qsa.q_normed") || env_.shape.points->wants("qsa.k_normed") ||
+             env_.shape.points->wants("indexer.q_normed"));
+        if (qsa_fused_decode_ && !want_internal_points) {
+            ops::qsa_prep(
+                q_,
+                k_,
+                v_,
+                c.q_norm,
+                c.k_norm,
+                rope_->hi.cos,
+                rope_->hi.sin,
+                rope_->lo->cos,
+                rope_->lo->sin,
+                t.tensor(kPositions),
+                t.tensor(kKvRows),
+                qh_,
+                state_.k(i),
+                state_.v(i),
+                ops::QsaPrepConfig{.eps = eps_},
+                live_rows);
+            env_.point("qsa.q", layer, q_normed_);
+            env_.point("indexer.qk", layer, qk_);
+            ops::qsa_index_prep(
+                qk_,
+                c.ix_q,
+                c.ix_k,
+                rope_->hi.cos,
+                rope_->hi.sin,
+                rope_->lo->cos,
+                rope_->lo->sin,
+                t.tensor(kPositions),
+                t.tensor(kPoolPositions),
+                t.tensor(kPoolSources),
+                t.tensor(kPooledRows),
+                t.tensor(kTailRows),
+                ix_q16_,
+                state_.tail(i),
+                state_.pooled(i),
+                ops::QsaIndexPrepConfig{.eps = eps_, .round_mean_bf16 = !ix32_},
+                live_rows);
+        } else {
+            if (qsa_fused_decode_) {
+                ensure_unfused_prep_scratch();
+            }
+            angles_->gather(*rope_, t.tensor(kPositions));
+            ops::block_norm(q_, c.q_norm, eps_, q_normed_, kDim, true);
+            env_.point("qsa.q_normed", layer, q_normed_);
+            ops::block_norm(k_, c.k_norm, eps_, k_normed_, kDim, true);
+            env_.point("qsa.k_normed", layer, k_normed_);
+            if (R_ != 32) {
+                split_heads(q_normed_, kHeads, qh_);
+                split_heads(k_normed_, kKvHeads, kh_);
+                split_heads(v_, kKvHeads, vh_);
+            }
+            rotate(qh_, qsa32_, *angles_, q_rope_);
+            rotate(kh_, qsa32_, *angles_, k_rope_);
+            if (R_ == 32) {
+                env_.point("qsa.q", layer, q_normed_);
+            } else if (env_.shape.points != nullptr) {
+                ttnn::Tensor flat = probe_copy(qh_);
+                env_.point("qsa.q", layer, flat);
+            }
+
+            // K/V rows into the set (bf16 rows, packed to the state's dtype), before scoring and attention.
+            write_kv(kh_, state_.k(i));
+            write_kv(vh_, state_.v(i));
+
+            // The indexer: q (norm, RoPE), the raw key, pooling and the tails.
+            env_.point("indexer.qk", layer, qk_);
+            const ttnn::Tensor& qk = ix32_ ? qk_ : qk32_;
+            if (!ix32_) {
+                ttnn::typecast(qk_, ttnn::DataType::FLOAT32, std::nullopt, qk32_);
+            }
+            columns(qk, 0, kIxQ, ix_q_);
+            columns(qk, kIxQ, kIxDim, raw_);
+            ops::block_norm(ix_q_, c.ix_q, eps_, ix_q_normed_, kIxDim, true);
+            env_.point("indexer.q_normed", layer, ix_q_normed_);
+            if (R_ != 32) {
+                split_heads(ix_q_normed_, kIxHeads, ix_qh_);
+            }
+            rotate(ix_qh_, ix32_, *angles_, ix_rope_);
+            if (ix32_) {
+                ttnn::typecast(ix_qh_, ttnn::DataType::BFLOAT16, std::nullopt, ix_q16_);
+            }
+            const ttnn::Tensor raw = ttnn::untilize(raw_);
+            pool(c, i, raw);
+            ops::write_rows(raw, t.tensor(kTailRows), state_.tail(i), 0);  // after the pooling read the tails
         }
-        columns(qk, 0, kIxQ, ix_q_);
-        columns(qk, kIxQ, kIxDim, raw_);
-        ops::block_norm(ix_q_, c.ix_q, eps_, ix_q_normed_, kIxDim, true);
-        env_.point("indexer.q_normed", layer, ix_q_normed_);
-        if (R_ != 32) {
-            split_heads(ix_q_normed_, kIxHeads, ix_qh_);
-        }
-        rotate(ix_qh_, ix32_, angles_, ix_rope_);
-        if (ix32_) {
-            ttnn::typecast(ix_qh_, ttnn::DataType::BFLOAT16, std::nullopt, ix_q16_);
-        }
-        const ttnn::Tensor raw = ttnn::untilize(raw_);
-        pool(c, i, raw);
-        ops::write_rows(raw, t.tensor(kTailRows), state_.tail(i), 0);  // after the pooling read the tails
 
         // Scores and top blocks, per block of rows; the own points; gather/attention and output gate.
         score(layer, i);
@@ -609,28 +710,28 @@ public:
         // *b.attn_y_l1 at R == 32, set b.handoff.qsa_reads_l1 / b.handoff.qsa_writes_l1 in the constructor.
         const ttnn::Tensor& x = qsa32_ ? b.attn_x32 : b.attn_x;
         const ttnn::Tensor& xi = ix32_ ? b.attn_x32 : b.attn_x;
-        angles_.gather(*rope_, t.tensor(kPositions));
+        angles_->gather(*rope_, t.tensor(kPositions));
 
-        k_mm_.run(x, env_.weight(layer, w + "k_proj.weight"), k_);
+        k_mm_->run(x, env_.weight(layer, w + "k_proj.weight"), k_);
         ops::block_norm(k_, c.k_norm, eps_, k_normed_, kDim, true);
         env_.point("qsa.k_normed", layer, k_normed_);
-        v_mm_.run(x, env_.weight(layer, w + "v_proj.weight"), v_);
+        v_mm_->run(x, env_.weight(layer, w + "v_proj.weight"), v_);
         if (R_ != 32) {
             split_heads(k_normed_, kKvHeads, kh_);
             split_heads(v_, kKvHeads, vh_);
         }
-        rotate(kh_, qsa32_, angles_, k_rope_);
+        rotate(kh_, qsa32_, *angles_, k_rope_);
         write_kv(kh_, state_.k(i));
         write_kv(vh_, state_.v(i));
 
         const ttnn::Tensor& qk_w = env_.weight(layer, w + "indexer.index_qk_proj.weight");
         if (qk_padded_) {
-            qk_mm_.run(xi, qk_w, qk_pad_);
+            qk_mm_->run(xi, qk_w, qk_pad_);
             if (R_ != 32) {
                 columns(qk_pad_, 0, kIxQK, qk_);
             }
         } else {
-            qk_mm_.run(xi, qk_w, qk_);
+            qk_mm_->run(xi, qk_w, qk_);
         }
         env_.point("indexer.qk", layer, qk_);
         const ttnn::Tensor& qk = ix32_ ? qk_ : qk32_;
@@ -657,6 +758,9 @@ public:
         put(kKvRows, q.kv_rows);
         put(kPooledRows, q.pooled_rows);
         put(kTailRows, q.tail_rows);
+        if (qsa_fused_decode_) {
+            put(kPoolSources, q.pool_sources);
+        }
         if (!kv_only_) {
             put(kRowKvLen, q.row_kv_len);
             put(kWindows, q.windows);
@@ -744,6 +848,49 @@ public:
     }
 
 private:
+    void ensure_unfused_prep_scratch() {
+        if (rope32_.has_value()) {
+            return;
+        }
+        ttnn::MeshDevice& d = env_.device;
+        const auto f32 = ttnn::DataType::FLOAT32, bf16 = ttnn::DataType::BFLOAT16;
+        Angles angles(d, R_, true);
+        Angles pool_angles(d, R_, true);
+        ttnn::Tensor k_normed = scratch(env_, kKv, att_dt_);
+        ttnn::Tensor kh = dense::page_view(k_normed, ttnn::Shape({1, kKvHeads, R_, kDim}));
+        ttnn::Tensor vh = dense::page_view(v_, ttnn::Shape({1, kKvHeads, R_, kDim}));
+        ttnn::Tensor k16 = heads(d, kKvHeads, R_, kDim, bf16);
+        ttnn::Tensor ix_q = scratch(env_, kIxQ, f32);
+        ttnn::Tensor ix_q_normed = scratch(env_, kIxQ, ix_dt_);
+        ttnn::Tensor ix_qh = dense::page_view(ix_q_normed, ttnn::Shape({1, kIxHeads, R_, kIxDim}));
+        ttnn::Tensor raw = scratch(env_, kIxDim, f32);
+        ttnn::Tensor pool = zeros(d, ttnn::Shape({1, 1, 4 * R_, kIxDim}), f32, ttnn::Layout::ROW_MAJOR);
+        ttnn::Tensor pool_sum = scratch(env_, kIxDim, f32);
+        ttnn::Tensor pooled = scratch(env_, kIxDim, ix_dt_);
+        ttnn::Tensor pooled16 = scratch(env_, kIxDim, bf16);
+        Rope32Scratch rope32{
+            .rot = heads(d, kHeads, R_, kRot, f32),
+            .lo = heads(d, kHeads, R_, kRot, f32),
+            .xt = heads(d, kHeads, R_, kRot, f32),
+            .tmp = heads(d, kHeads, R_, kRot, f32),
+            .hi = heads(d, kHeads, R_, kRot, bf16)};
+        k_normed_ = std::move(k_normed);
+        kh_ = std::move(kh);
+        vh_ = std::move(vh);
+        k16_ = std::move(k16);
+        ix_q_ = std::move(ix_q);
+        ix_q_normed_ = std::move(ix_q_normed);
+        ix_qh_ = std::move(ix_qh);
+        raw_ = std::move(raw);
+        pool_ = std::move(pool);
+        pool_sum_ = std::move(pool_sum);
+        pooled_ = std::move(pooled);
+        pooled16_ = std::move(pooled16);
+        angles_.emplace(std::move(angles));
+        pool_angles_.emplace(std::move(pool_angles));
+        rope32_.emplace(std::move(rope32));
+    }
+
     LayerConsts load(int layer) {
         const auto replicated = [&](const std::string& name, std::uint32_t d, std::uint32_t h) {
             const std::vector<bfloat16> v = bf16_values(env_, layer, "self_attn." + name, d, "qsa");
@@ -861,8 +1008,8 @@ private:
             ttnn::typecast(pool16_, ttnn::DataType::FLOAT32, std::nullopt, pool_sum_);
         }
         ops::block_norm(pool_sum_, c.ix_k, eps_, pooled_, kIxDim, true);
-        pool_angles_.gather(*rope_, t.tensor(kPoolPositions));
-        rotate(pooled_, ix32_, pool_angles_, pool_rope_);
+        pool_angles_->gather(*rope_, t.tensor(kPoolPositions));
+        rotate(pooled_, ix32_, *pool_angles_, pool_rope_);
         if (ix32_) {
             ttnn::typecast(pooled_, ttnn::DataType::BFLOAT16, std::nullopt, pooled16_);
         }
@@ -975,12 +1122,14 @@ private:
     bool kv_only_ = false;
     std::uint32_t R_;
     bool qsa32_, ix32_, fused_4c_, fused_4d_;
+    bool qsa_packed_ = false;
+    bool qsa_fused_decode_ = false;
     ttnn::DataType att_dt_, ix_dt_;
     float eps_;
     ttnn::ComputeKernelConfig hifi4_, score_;
     std::shared_ptr<RopeHolder> rope_;
-    Angles angles_, pool_angles_;  // at qsa.positions, at qsa.pool_positions
-    std::uint32_t B_ = 32;         // score block rows
+    std::optional<Angles> angles_, pool_angles_;  // at qsa.positions, at qsa.pool_positions
+    std::uint32_t B_ = 32;                        // score block rows
     // [1,1,R,·] TILE unless said: q_proj's out [R, 8192] fp32; q and gate token-major [R, 4096] fp32; the normed q
     // and k and the attention's out and gated input in the attention's dtype; k [R, 512] fp32, v [R, 512] bf16.
     ttnn::Tensor qp_, q_, gate_, q_normed_, k_, k_normed_, v_, attn_, gated_;
@@ -1004,9 +1153,9 @@ private:
     std::optional<Rope32Scratch> rope32_;
     std::map<int, LayerConsts> consts_;                           // by loaded QSA layer
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans_;  // by chunk: (kv_start, kv_len), the probe's
-    WeightMatmul k_mm_, v_mm_;
+    std::optional<WeightMatmul> k_mm_, v_mm_;
     std::optional<WeightMatmul> o_mm_;
-    WeightMatmul qk_mm_;
+    std::optional<WeightMatmul> qk_mm_;
 };
 
 }  // namespace

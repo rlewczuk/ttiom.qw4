@@ -64,9 +64,10 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
     const ttnn::DataType head_dtype = (head_shortlist_rescore_ == "bfp8")   ? ttnn::DataType::BFLOAT8_B
                                       : (head_shortlist_rescore_ == "bfp4") ? ttnn::DataType::BFLOAT4_B
                                                                             : ttnn::DataType::BFLOAT16;
-    const GgufPlanOptions plan_opts{.gr_fused = gr_fused_, .dram_banks = dram_banks, .head_dtype = head_dtype};
+    const GgufPlanOptions plan_opts{
+        .gr_fused = gr_fused_, .qsa_fused = qsa_fused_, .dram_banks = dram_banks, .head_dtype = head_dtype};
     const dense::GgufUploadPlan plan = qwen4_gguf_plan(*ctx.gguf, args_, !ctx.engram_layers.empty(), plan_opts);
-    const auto table = dram_sharded_table_for(head_dtype, gr_fused_, gdn_fuse_.proj);
+    const auto table = dram_sharded_table_for(head_dtype, gr_fused_, gdn_fuse_.proj, qsa_fused_);
     report.weights = dense::detail::measure(device, [&] {
         weights_ =
             std::make_unique<const dense::Weights>(device, *ctx.gguf, table, plan, options_.layers, options_.top);
@@ -90,9 +91,12 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
         }
     }
     if (options_.drafter != nullptr) {
+        GgufPlanOptions drafter_opts = plan_opts;
+        drafter_opts.qsa_fused = false;
+        drafter_opts.qsa_dtype_for = nullptr;
         const dense::GgufUploadPlan drafter_plan =
-            qwen4_drafter_plan(*options_.drafter, args_, *options_.drafter->drafter_layer(), plan_opts);
-        const auto drafter_table = dram_sharded_table(ttnn::DataType::BFLOAT16, gr_fused_);
+            qwen4_drafter_plan(*options_.drafter, args_, *options_.drafter->drafter_layer(), drafter_opts);
+        const auto drafter_table = dram_sharded_table(ttnn::DataType::BFLOAT16, gr_fused_, /*qsa_fused=*/false);
         report.drafter_weights = dense::detail::measure(device, [&] {
             drafter_weights_ = std::make_unique<const dense::Weights>(
                 device, *options_.drafter, drafter_table, drafter_plan, std::nullopt, true);

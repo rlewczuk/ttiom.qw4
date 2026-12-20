@@ -23,11 +23,12 @@ constexpr std::uint32_t head_chunks(ttnn::DataType /*head*/) { return 7; }
 // (N 12 → 16 tiles: its slices read the first 384 columns) and the indexer's qk (20 → 32 tiles: a page view or a
 // slice of its first 640); every other stage writes into a buffer of the model's N. A weight left out stays
 // interleaved (qwen4's WeightMatmul).
-constexpr auto dram_sharded_table(ttnn::DataType head, bool gr_fused = false) {
+constexpr auto dram_sharded_table(ttnn::DataType head, bool gr_fused = false, bool qsa_fused = false) {
     using dense::ds::Entry;
     constexpr ttnn::DataType kFp32 = ttnn::DataType::FLOAT32;
     constexpr ttnn::DataType kBf16 = ttnn::DataType::BFLOAT16;
     const std::uint32_t gr_readers = gr_fused ? 0U : 1U;
+    const std::uint32_t qsa_readers = qsa_fused ? 0U : 2U;
     return std::array{
         Entry{.name = "lm_head.weight", .readers = 2, .chunks = head_chunks(head), .out = kFp32, .pads = true},
         Entry{
@@ -58,9 +59,14 @@ constexpr auto dram_sharded_table(ttnn::DataType head, bool gr_fused = false) {
         Entry{.name = "linear_attn.in_proj_qkv.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
         Entry{.name = "linear_attn.in_proj_z.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
         Entry{.name = "self_attn.o_proj.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
-        Entry{.name = "self_attn.k_proj.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
-        Entry{.name = "self_attn.v_proj.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
-        Entry{.name = "self_attn.indexer.index_qk_proj.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = true},
+        Entry{.name = "self_attn.k_proj.weight", .readers = qsa_readers, .chunks = 1, .out = kFp32, .pads = false},
+        Entry{.name = "self_attn.v_proj.weight", .readers = qsa_readers, .chunks = 1, .out = kBf16, .pads = false},
+        Entry{
+            .name = "self_attn.indexer.index_qk_proj.weight",
+            .readers = qsa_readers,
+            .chunks = 1,
+            .out = kFp32,
+            .pads = true},
         Entry{.name = "mlp.shared_expert.gate_proj.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
         Entry{.name = "mlp.shared_expert.up_proj.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
         Entry{.name = "mlp.shared_expert.down_proj.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
@@ -69,8 +75,9 @@ constexpr auto dram_sharded_table(ttnn::DataType head, bool gr_fused = false) {
 
 // Effective DRAM-sharded table for Recipe::load: omits linear_attn.in_proj_qkv.weight when gdn_proj is off so qkv
 // stays interleaved (readers == 0 would mean BatchedLinear, not interleaved).
-inline std::vector<dense::ds::Entry> dram_sharded_table_for(ttnn::DataType head, bool gr_fused, bool gdn_proj) {
-    const auto full = dram_sharded_table(head, gr_fused);
+inline std::vector<dense::ds::Entry> dram_sharded_table_for(
+    ttnn::DataType head, bool gr_fused, bool gdn_proj, bool qsa_fused = false) {
+    const auto full = dram_sharded_table(head, gr_fused, qsa_fused);
     std::vector<dense::ds::Entry> out(full.begin(), full.end());
     if (!gdn_proj) {
         std::erase_if(out, [](const dense::ds::Entry& e) { return e.name == "linear_attn.in_proj_qkv.weight"; });

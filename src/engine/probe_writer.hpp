@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <set>
 #include <span>
 #include <string>
@@ -13,6 +14,10 @@
 
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/protocol/event.hpp"
+
+namespace ttiom::dense {
+class PointSink;
+}
 
 // Host-only binary writer for score.probe (015-QW4-PERF/LONG-GATE/PROBE): normalizes QSA picks to session-local block
 // indices, writes raw little-endian arrays to probe.dir, and emits manifest.json on finish().
@@ -55,5 +60,13 @@ private:
     std::map<std::int64_t, std::size_t> score_widths_;
     std::set<std::string> files_;
 };
+
+// Factory for the score.probe PointSink in device_backend.cpp (for unit testing wants/preserves_fused_path).
+std::unique_ptr<dense::PointSink> make_score_probe_point_sink(
+    ProbeSink& sink,
+    std::int64_t window_start,
+    std::size_t window_rows,
+    std::span<const std::int64_t> probe_positions,
+    std::uint32_t session_block_offset);
 
 }  // namespace ttiom::engine::detail

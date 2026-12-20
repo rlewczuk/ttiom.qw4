@@ -497,6 +497,44 @@ TEST_SUITE("host") {
         }
     }
 
+    TEST_CASE("dram_sharded_table: qsa_fused=true zeroes readers on k_proj, v_proj, index_qk_proj only") {
+        namespace ds = ttiom::dense::ds;
+        const auto unfused = ttiom::models::qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16, false, false);
+        const auto qsa_only = ttiom::models::qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16, false, true);
+        const auto both = ttiom::models::qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16, true, true);
+        CHECK(qsa_only.size() == unfused.size());
+        CHECK(both.size() == unfused.size());
+        for (const char* name :
+             {"self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.indexer.index_qk_proj.weight"}) {
+            CAPTURE(name);
+            const ds::Entry* u = ds::entry(unfused, name);
+            const ds::Entry* q = ds::entry(qsa_only, name);
+            const ds::Entry* b = ds::entry(both, name);
+            REQUIRE(u != nullptr);
+            REQUIRE(q != nullptr);
+            REQUIRE(b != nullptr);
+            CHECK(u->readers == 2U);
+            CHECK(q->readers == 0U);
+            CHECK(b->readers == 0U);
+        }
+        // o_proj stays sharded at readers = 2.
+        const ds::Entry* o_entry = ds::entry(qsa_only, "self_attn.o_proj.weight");
+        REQUIRE(o_entry != nullptr);
+        CHECK(o_entry->readers == 2U);
+        // Non-QSA entries keep their readers under qsa_fused=true.
+        for (const ds::Entry& u : unfused) {
+            if (u.name == "self_attn.k_proj.weight" || u.name == "self_attn.v_proj.weight" ||
+                u.name == "self_attn.indexer.index_qk_proj.weight") {
+                continue;
+            }
+            CAPTURE(u.name);
+            const ds::Entry* q = ds::entry(qsa_only, u.name);
+            REQUIRE(q != nullptr);
+            CHECK(q->readers == u.readers);
+            CHECK(q->chunks == u.chunks);
+        }
+    }
+
     TEST_CASE("Precision: every subset round-trips") {
         const char* names[] = {"hc", "qsa", "indexer", "router"};
         for (int mask = 0; mask < 16; ++mask) {

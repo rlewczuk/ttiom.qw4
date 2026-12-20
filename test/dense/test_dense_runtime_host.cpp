@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "dense/embedding.hpp"
+#include "dense/points.hpp"
 #include "dense/runtime.hpp"
 #include "dense/step_checks.hpp"
 #include "support/gguf_writer.hpp"
@@ -400,4 +401,21 @@ TEST_CASE("Hook defaults: MoeHook::commit and EngramHook::seed are no-ops") {
     PlainEngram engram;
     const std::array<std::int32_t, 2> tail{1, 2};
     CHECK_NOTHROW(engram.seed(0, 2, tail));
+}
+
+TEST_CASE("PointSink::wants defaults to true for every point") {
+    struct DefaultSink final : ttiom::dense::PointSink {
+        void step_begin(const ttiom::dense::Step&) override {}
+        bool runs_layer(int) const override { return true; }
+        void at_point(std::string_view, int, ttnn::Tensor&, int, const ttiom::dense::PointMap*) override {}
+        void step_end() override {}
+    };
+    DefaultSink sink;
+    const ttiom::dense::PointSink& base = sink;
+    CHECK_FALSE(base.preserves_fused_path());
+    CHECK(base.wants("qsa.q_normed"));
+    CHECK(base.wants("qsa.k_normed"));
+    CHECK(base.wants("indexer.q_normed"));
+    CHECK(base.wants("indexer.own_picks"));
+    CHECK(base.wants("anything.else"));
 }

@@ -86,14 +86,16 @@ public:
     bool runs_layer(int) const override { return true; }
     void step_end() override {}
     bool preserves_fused_path() const override { return true; }
+    bool wants(std::string_view name) const override {
+        return name == models::qwen4::kQsaOwnPicks || name == models::qwen4::kQsaOwnScores || name == "router.logits";
+    }
 
     void at_point(std::string_view name, int layer, ttnn::Tensor& t, int rows, const dense::PointMap*) override {
-        const bool is_picks = name == models::qwen4::kQsaOwnPicks;
-        const bool is_scores = name == models::qwen4::kQsaOwnScores;
-        const bool is_router = name == "router.logits";
-        if (!is_picks && !is_scores && !is_router) {
+        if (!wants(name)) {
             return;
         }
+        const bool is_picks = name == models::qwen4::kQsaOwnPicks;
+        const bool is_scores = name == models::qwen4::kQsaOwnScores;
         const auto& shape = t.logical_shape();
         if (rows < 0 || shape.rank() < 2 || std::cmp_greater(rows, shape[-2])) {
             throw std::runtime_error("ScoreProbePointSink: unexpected tensor shape for " + std::string(name));
@@ -1853,5 +1855,19 @@ private:
 std::unique_ptr<Backend> make_device_backend(const Config& c, Notices& notices) {
     return std::make_unique<DeviceBackend>(c, notices);
 }
+
+namespace detail {
+
+std::unique_ptr<dense::PointSink> make_score_probe_point_sink(
+    ProbeSink& sink,
+    std::int64_t window_start,
+    std::size_t window_rows,
+    std::span<const std::int64_t> probe_positions,
+    std::uint32_t session_block_offset) {
+    return std::make_unique<ScoreProbePointSink>(
+        sink, window_start, window_rows, probe_positions, session_block_offset);
+}
+
+}  // namespace detail
 
 }  // namespace ttiom::engine

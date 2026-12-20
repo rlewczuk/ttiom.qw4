@@ -20,8 +20,10 @@
 #include <thread>
 #include <vector>
 
+#include "dense/points.hpp"
 #include "ttiom/engine/hardware_defaults.hpp"
 #include "engine/memory_ledger.hpp"
+#include "engine/probe_writer.hpp"
 #include "engine/prompt_cache.hpp"
 #include "moe/adapters.hpp"
 #include "support/mini_gguf.hpp"
@@ -974,5 +976,28 @@ TEST_SUITE("device") {
             ttiom::moe::make_backend(
                 kMiniQwen, *form, gguf, device_form, fixture_pool(), ExpertCacheConfig{}, reader, host_config) !=
             nullptr);
+    }
+
+    TEST_CASE("ScoreProbePointSink::wants accepts only picks, scores, and router logits") {
+        struct NullProbeSink final : ttiom::engine::ProbeSink {
+            void on_qsa_picks(int, std::int64_t, std::span<const std::uint32_t>) override {}
+            void on_qsa_scores(int, std::int64_t, std::span<const std::uint16_t>) override {}
+            void on_router_logits(int, std::int64_t, std::span<const float>) override {}
+            void on_gdn(int, std::span<const float>, std::span<const float>) override {}
+        };
+        NullProbeSink probe;
+        const std::array<std::int64_t, 1> positions{0};
+        const auto sink = ttiom::engine::detail::make_score_probe_point_sink(probe, 0, 1, positions, 0);
+        REQUIRE(sink != nullptr);
+        CHECK(sink->preserves_fused_path());
+        CHECK(sink->wants("indexer.own_picks"));
+        CHECK(sink->wants("indexer.own_scores"));
+        CHECK(sink->wants("router.logits"));
+        CHECK_FALSE(sink->wants("qsa.q_normed"));
+        CHECK_FALSE(sink->wants("qsa.k_normed"));
+        CHECK_FALSE(sink->wants("indexer.q_normed"));
+        CHECK_FALSE(sink->wants("qsa.q"));
+        CHECK_FALSE(sink->wants("qsa.attn"));
+        CHECK_FALSE(sink->wants("qsa.gated"));
     }
 }

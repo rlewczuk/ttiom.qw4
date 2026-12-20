@@ -54,7 +54,6 @@ std::string resolve_gdn_fuse(const std::optional<std::string>& opt) {
     }
     return ttiom::dense::Config{}.gdn_fuse;
 }
-
 std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const bool gr_fused = o.gr_fused.value_or(ttiom::dense::Config{}.gr_fused);
     const bool gr_deferred_norm = o.gr_deferred_norm.value_or(gr_fused && env_gr_deferred_norm());
