@@ -549,16 +549,7 @@ TEST_SUITE("stage") {
         const t::Captured& y2 = two.at("attn.y");
         const auto w = static_cast<std::size_t>(y1.width);
         REQUIRE(y2.width == y1.width);
-        if (!f.recipe().gdn_fuse().norm) {
-            CHECK(bitwise(std::span(y2.values).first(16 * w), y1.values));
-        } else {
-            // GdnNorm (SplitCol, Reordered): 1-part runs S=2 while 2-part runs S=1, so FP32 sum(o^2) reduction order
-            // may differ at 1-ULP while Recurrent State and conv state stay bit-exact.
-            const ttiom::test::dense::Metrics m0 =
-                ttiom::test::dense::compare(std::span(y2.values).first(16 * w), y1.values);
-            CHECK(m0.nonfinite_equal);
-            CHECK(m0.rel_l2 <= 5e-3);
-        }
+        CHECK(bitwise(std::span(y2.values).first(16 * w), y1.values));
         const States a2 = read_states(f, 0);
         CHECK(bitwise(a2.recurrent, a1.recurrent));
         CHECK(bitwise(a2.conv, a1.conv));

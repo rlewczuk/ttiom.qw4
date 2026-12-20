@@ -1730,7 +1730,6 @@ TEST_SUITE("device") {
     void check_fold_invariants(const char* name, bool use_gates, bool use_norm) {
         CAPTURE(name);
         const FoldFixture f = FoldFixture::make();
-        const auto wide = [](const std::vector<float>& v) { return std::vector<double>(v.begin(), v.end()); };
         const ttiom::ops::GdnNorm norm_fin{f.z_fin_t, f.nw_t, 1e-6F};
 
         // Prepare row-independence a/b/z tensors where rows 13..17 match rows 0..4 and other rows vary.
@@ -1805,30 +1804,36 @@ TEST_SUITE("device") {
             place(base, alone, moved_alone, moved.set, moved.first_row);
             check_same(part_bits(run_combo(moved_alone, ind_a_t, ind_b_t, norm_ind), moved), want_alone);
 
-            PartBits among_ref;
             for (const std::uint32_t seed : {22U, 23U}) {
                 CAPTURE(seed);
                 Inputs among =
                     make_inputs({{1, 0, 5, 5}, {2, 5, 5, 5}, moved, {3, 18, 5, 5}, {4, 23, 5, 5}, {5, 28, 4, 4}}, seed);
                 place(base, alone, among, moved.set, moved.first_row);
                 const PartBits got = part_bits(run_combo(among, ind_a_t, ind_b_t, norm_ind), moved);
-                if (!use_norm) {
-                    // Gates-only is Exact across strip counts (4 -> 1).
-                    check_same(got, want_alone);
-                } else {
-                    // SplitCol (2 -> 1 strips) reorders FP32 sum_sq; state/history are still bit-exact, out matches
-                    // want_alone within tight FP32-reordering tolerance, and changing the other 5 parts' inputs keeps
-                    // out/state/history bit-exact.
-                    CHECK(differing_bits(got.state, want_alone.state) == 0);
-                    CHECK(differing_bits(got.history, want_alone.history) == 0);
-                    CHECK(rel_l2(got.out, wide(want_alone.out)) <= 1e-3);
-                    if (seed == 22U) {
-                        among_ref = got;
-                    } else {
-                        check_same(got, among_ref);
-                    }
-                }
+                check_same(got, want_alone);
             }
+
+            // Asymmetric 2-part table (mirroring case1 M1): 12 rows at [20, 32) alongside a 20-row part mixes
+            // c0 == c1 (Owner) and c0 < c1 (SplitCol) within S = 2, vs 12 rows alone at [0, 12).
+            std::vector<float> asym_a = f.fx_a, asym_b = f.fx_b, asym_z = f.fx_z;
+            std::copy_n(asym_a.begin(), 12 * kHv, asym_a.begin() + static_cast<std::ptrdiff_t>(20 * kHv));
+            std::copy_n(asym_b.begin(), 12 * kHv, asym_b.begin() + static_cast<std::ptrdiff_t>(20 * kHv));
+            std::copy_n(asym_z.begin(), 12 * kOutWidth, asym_z.begin() + static_cast<std::ptrdiff_t>(20 * kOutWidth));
+            const ttnn::Tensor asym_a_t =
+                ttnn::Tensor::from_vector(asym_a, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}), &device());
+            const ttnn::Tensor asym_b_t =
+                ttnn::Tensor::from_vector(asym_b, spec(DataType::FLOAT32, Layout::TILE, {1, 1, 32, kHv}), &device());
+            const ttnn::Tensor asym_z_t = ttnn::Tensor::from_vector(
+                asym_z, spec(DataType::BFLOAT16, Layout::TILE, {1, 1, 32, kOutWidth}), &device());
+            const ttiom::ops::GdnNorm norm_asym{asym_z_t, f.nw_t, 1e-6F};
+
+            const GdnPart s1_alone{1, 0, 12, 12};
+            const GdnPart s1_pair{1, 20, 12, 12};
+            const Inputs base_s1 = make_inputs({s1_alone}, 24);
+            const PartBits want_s1 = part_bits(run_combo(base_s1, asym_a_t, asym_b_t, norm_asym), s1_alone);
+            Inputs pair = make_inputs({{0, 0, 20, 20}, s1_pair}, 25);
+            place(base_s1, s1_alone, pair, s1_pair.set, s1_pair.first_row);
+            check_same(part_bits(run_combo(pair, asym_a_t, asym_b_t, norm_asym), s1_pair), want_s1);
         }
 
         // (b) n rows = n one-row calls (non-slot commit n)
@@ -1985,12 +1990,14 @@ TEST_SUITE("device") {
         const FoldFixture f = FoldFixture::make();
         const ttiom::ops::GdnNorm norm{f.z_t, f.nw_t, 1e-6F};
 
-        // 1. All 3 layouts x {norm-only, gates+norm} on the fixture against HF / gdn_reference
+        // 1. All 3 layouts x {norm-only, gates+norm} on the fixture against HF / gdn_reference, bitwise equal
+        // across Owner, Single, and SplitCol.
         DeviceCall& call = call_of({DataType::BFLOAT16, DataType::BFLOAT16});
-        for (const GdnNormLayout layout : {GdnNormLayout::Owner, GdnNormLayout::Single, GdnNormLayout::SplitCol}) {
-            CAPTURE(static_cast<int>(layout));
-            for (const bool with_gates : {false, true}) {
-                CAPTURE(with_gates);
+        for (const bool with_gates : {false, true}) {
+            CAPTURE(with_gates);
+            std::optional<Got> ref_layout;
+            for (const GdnNormLayout layout : {GdnNormLayout::Owner, GdnNormLayout::Single, GdnNormLayout::SplitCol}) {
+                CAPTURE(static_cast<int>(layout));
                 call.load(f.fx_in);
                 if (with_gates) {
                     gdn_step_with_layout(
@@ -2019,6 +2026,13 @@ TEST_SUITE("device") {
                 }
                 const Got got{
                     call.out.to_vector<float>(), call.state.to_vector<float>(), call.conv_state.to_vector<float>()};
+                if (!ref_layout) {
+                    ref_layout = got;
+                } else {
+                    CHECK(differing_bits(got.out, ref_layout->out) == 0);
+                    CHECK(differing_bits(got.state, ref_layout->state) == 0);
+                    CHECK(differing_bits(got.conv_state, ref_layout->conv_state) == 0);
+                }
                 std::vector<float> o_got;
                 std::vector<double> o_want;
                 const auto& want_out = with_gates ? f.fx.fold_out : f.fx.norm_out;

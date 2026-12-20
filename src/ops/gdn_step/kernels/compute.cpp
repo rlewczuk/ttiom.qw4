@@ -303,17 +303,19 @@ __attribute__((noinline)) void norm_compact(int mode, int nv) {
 }
 
 // Sum of squares of tile 0 entries {0, 1, 8, 9} into tile 5 entry 0 (plus peer sum in tile 4 entry 18 if add_peer).
-// If scale_eps is true, also applies * (1/128) + eps so rsqrt can run immediately on tile 5.
+// Reduces the 8 SFPU lanes of each V-tile-column row before summing the 4 rows as (L0 + L1) + (L2 + L3), so Single,
+// Owner, and SplitCol (strip 0: L0 + L1, strip 1: L2 + L3, combined commutatively via add_peer) produce identical FP32
+// sums bit-for-bit. If scale_eps is true, also applies * (1/128) + eps so rsqrt can run immediately on tile 5.
 __attribute__((noinline)) void norm_sum_sq(int add_peer, int scale_eps) {
     vFloat s = (vFloat(dst_reg[0]) * vFloat(dst_reg[0])) + (vFloat(dst_reg[1]) * vFloat(dst_reg[1])) +
                (vFloat(dst_reg[8]) * vFloat(dst_reg[8])) + (vFloat(dst_reg[9]) * vFloat(dst_reg[9]));
+    s = s + ror<1>(s);
+    s = s + ror<2>(s);
+    s = s + ror<4>(s);
+    s = spread<7>(s);
     dst_reg[(5 * T) + 2] = s;
     rows_sum((5 * T) + 2, (5 * T) + 3, (5 * T) + 4, (5 * T) + 5, 5 * T, (5 * T) + 3, (5 * T) + 4, (5 * T) + 5);
     vFloat x = dst_reg[5 * T];
-    x = x + ror<1>(x);
-    x = x + ror<2>(x);
-    x = x + ror<4>(x);
-    x = spread<7>(x);
     if (add_peer != 0) {
         x = x + vFloat(dst_reg[(4 * T) + 18]);
     }

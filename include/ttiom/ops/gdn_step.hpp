@@ -113,17 +113,16 @@ void gdn_step(
 //     out = (o * rsqrt(mean(o^2) + eps) * weight) * sigmoid(z), rounded to bf16 (RNE).
 //   Change class: Reordered (higher-precision FP32 SFPU fusion + split-column FP32 sum-of-squares reduction).
 //   Arithmetic: o, weight, z, eps and all intermediates stay in FP32 on the SFPU (avoiding sigmoid_gated_rms_norm's
-//   UnpackToSrc TF32 truncation and BF16 epsilon); the default split-column layout (gdnq5-style, S = 2 when S > 1)
-//   reduces each 64-column half's sum(o^2) in FP32, exchanges the 16-B partial scalar with its peer core, computes
-//   rsqrt((s0 + s1) / 128 + eps) and accurate FP32 sigmoid(z), and rounds the final output to bf16 once. Rel L2
-//   against fp64 gdn_reference is <= 4e-3 (measured ~1.66e-3, at the bf16 quantization floor).
+//   UnpackToSrc TF32 truncation and BF16 epsilon); sum(o^2) reduces the 8 SFPU lanes of each V-tile column first and
+//   then sums the 4 columns as (L0 + L1) + (L2 + L3), so Single, Owner, and SplitCol (which exchanges the 16-B partial
+//   scalar L0 + L1 / L2 + L3 with its peer core and adds them commutatively) produce the exact same FP32 sum,
+//   rsqrt((s0 + s1) / 128 + eps), accurate FP32 sigmoid(z), and bf16 output bit-for-bit. Rel L2 against fp64
+//   gdn_reference is <= 4e-3 (measured ~1.66e-3, at the bf16 quantization floor).
 //   z: [1, 1, 32, H_v * 128] BFLOAT16 TILE (DRAM or L1); weight: [128] BFLOAT16 TILE (DRAM or L1);
 //   out: [1, 1, 32, H_v * 128] BFLOAT16 TILE, DRAM interleaved or L1 WIDTH_SHARDED (matching ds::Linear's x shards).
-//   Rows in no part get out = +0; State Slots, commit, and "n rows = n one-row calls" hold bit-for-bit for every fold
-//   combination. For GdnGates without GdnNorm, row independence is bit-exact across all tables; for GdnNorm
-//   (SplitCol, Reordered), state, conv_state, and same-strip-count tables are bit-exact, while out may differ in FP32
-//   sum(o^2) reduction order when a table's part count changes S in {1, 2}. Program-cache key includes the active fold
-//   parts and their tensor specs, never addresses.
+//   Rows in no part get out = +0; row independence, State Slots, commit, and "n rows = n one-row calls" hold
+//   bit-for-bit for every fold combination, layout (Single, Owner, SplitCol), and strip count. Program-cache key
+//   includes the active fold parts and their tensor specs, never addresses.
 struct GdnDecay {
     const ttnn::Tensor& g;
     const ttnn::Tensor& beta;
