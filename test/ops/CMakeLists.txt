@@ -607,3 +607,25 @@ target_link_libraries(test_ops_slot_sum
 )
 
 ttiom_add_test(NAME dense_op_slot_sum_device COMMAND test_ops_slot_sum LABEL device TIMEOUT 90)
+
+# bfp4_expert_down (015-QW4-PERF/CARD-FORMAT/OP-BFP4-EXPERT-DOWN): column-owning native Bfp4_b expert down with fused
+# ascending-order FP32 sum.
+add_executable(test_ops_bfp4_expert_down
+        test_bfp4_expert_down.cpp
+)
+
+target_include_directories(test_ops_bfp4_expert_down
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_bfp4_expert_down
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_bfp4_expert_down_host COMMAND test_ops_bfp4_expert_down --test-suite=host LABEL host)
+# Device tests: Qwen4 accuracy/parity, HiFi2==LoFi, cancellation order, G buckets, M_live, Direct16c L1, trace, validation.
+ttiom_add_test(NAME op_bfp4_expert_down_device COMMAND test_ops_bfp4_expert_down --test-suite=device LABEL device
+               TIMEOUT 180)

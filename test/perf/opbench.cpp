@@ -107,6 +107,7 @@
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
+#include "ttiom/ops/bfp4_expert_down.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gdn_proj.hpp"
@@ -126,9 +127,17 @@
 #include "ttiom/ops/qsa_scan.hpp"
 #include "ttiom/ops/qsa_topk.hpp"
 #include "ttiom/ops/row_write.hpp"
+#include "ttiom/ops/slot_sum.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 #include "ttiom/ops/untilize_row_scatter.hpp"
 #include "ttnn_compat/indexer_ops.hpp"
+
+#if __has_include("ttiom/ops/bfp4_slot_matmul.hpp")
+#include "ttiom/ops/bfp4_slot_matmul.hpp"
+#define TTIOM_OPBENCH_HAS_BFP4_SLOT_MATMUL 1
+#else
+#define TTIOM_OPBENCH_HAS_BFP4_SLOT_MATMUL 0
+#endif
 
 namespace {
 
@@ -5368,6 +5377,96 @@ void add_qsa_scan(Table& t) {
     }
 }
 
+void add_bfp4_expert_down(Table& t) {
+    constexpr std::uint32_t kK = 512;
+    constexpr std::uint32_t kN = 2048;
+    constexpr std::uint32_t kS = 256;
+    constexpr std::uint32_t kP = (kK / 32U) * (kN / 32U);  // 1024 pages = 589,824 B/expert
+
+    const auto weight_bytes = [](std::uint32_t active) {
+        return double(active) * double(kP) * double(ttiom::ops::kBfp4ExpertDownPageBytes);
+    };
+
+    struct Cfg {
+        const char* tag;
+        std::uint32_t g;
+        std::uint32_t active;
+        std::uint32_t m_live;
+        bool l1_out;
+        int reps;
+    };
+    constexpr Cfg kCfgs[] = {
+        {"g8-m1-dram", 8, 8, 1, false, 40},
+        {"g8-m1-l1", 8, 8, 1, true, 40},
+        {"g8-m4-dram", 8, 8, 4, false, 40},
+        {"g8-m4-l1", 8, 8, 4, true, 40},
+        {"g32-m1-dram", 32, 32, 1, false, 20},
+        {"g32-m4-dram", 32, 32, 4, false, 20},
+        {"g32-m4-l1", 32, 32, 4, true, 20},
+    };
+
+    for (const Cfg& c : kCfgs) {
+        const auto make = [=](ttnn::MeshDevice& d) {
+            const Tensor w = ttnn::create_device_tensor(
+                mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1, kS, kP, ttiom::ops::kBfp4ExpertDownPageWords}), &d);
+            const Tensor h = zeros(d, {1, c.g, R, kK}, DataType::BFLOAT16);
+            const std::vector<std::uint32_t> picked = mx_spread(c.active, kS);
+            std::vector<std::uint16_t> idx_u16(c.g, ttiom::ops::kBfp4ExpertDownPad);
+            for (std::uint32_t i = 0; i < c.active; ++i) {
+                idx_u16[i] = static_cast<std::uint16_t>(picked[i]);
+            }
+            const Tensor idx =
+                Tensor::from_vector(idx_u16, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1, 1, 1, c.g}), &d);
+            const MemoryConfig out_mc = c.l1_out ? ttiom::ops::gr_up_mix_output_l1_memory_config(
+                                                       ttiom::ops::dense_stream_device_info(d), DataType::FLOAT32)
+                                                 : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+            const Tensor out = ttnn::create_device_tensor(
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1, 1, R, kN}),
+                    tt::tt_metal::TensorLayout(DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), out_mc)),
+                &d);
+            const ttiom::ops::Bfp4ExpertDownConfig cfg{
+                .fidelity = MathFidelity::LoFi,
+                .m_live = c.m_live,
+            };
+            return Case{.run = [=] { ttiom::ops::bfp4_expert_down(h, w, idx, out, cfg); }};
+        };
+        t.push_back({std::format("bfp4_expert_down/{}", c.tag), c.reps, weight_bytes(c.active), make});
+    }
+
+    // Paired unfused baseline on the same host (G = 8, K = 512, N = 2048, S = 256, DRAM out).
+    {
+        constexpr std::uint32_t kG = 8;
+        const auto make = [=](ttnn::MeshDevice& d) {
+            const std::vector<std::uint32_t> picked = mx_spread(kG, kS);
+            const std::vector<std::uint16_t> idx_u16(picked.begin(), picked.end());
+            const Tensor idx =
+                Tensor::from_vector(idx_u16, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1, 1, 1, kG}), &d);
+            const Tensor h = zeros(d, {1, kG, R, kK}, DataType::BFLOAT16);
+            const Tensor y = zeros(d, {1, kG, R, kN}, DataType::FLOAT32);
+            const Tensor out = zeros(d, {1, 1, R, kN}, DataType::FLOAT32);
+#if TTIOM_OPBENCH_HAS_BFP4_SLOT_MATMUL
+            const Tensor w = ttnn::create_device_tensor(
+                mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1, kS, kP, ttiom::ops::kBfp4ExpertDownPageWords}), &d);
+            return Case{.run = [=] {
+                ttiom::ops::bfp4_slot_matmul(ttiom::ops::SlotMode::grouped, h, w, idx, y, MathFidelity::LoFi);
+                ttiom::ops::slot_sum(y, out);
+            }};
+#else
+            const Bfp4Slots w = make_bfp4_slots(d, kN, kK, kS);
+            const Tensor mask = mx_mask_tensor(d, picked, kS);
+            const auto pcfg = bfp4_prog_cfg(d, 1, kN / 32U, 1, 16);
+            const auto ccfg = bfp4_compute_cfg(d, false);
+            return Case{.run = [=] {
+                call_bfp4_sparse(h, w.view, mask, pcfg, true, DataType::FLOAT32, ccfg, y, idx);
+                ttiom::ops::slot_sum(y, out);
+            }};
+#endif
+        };
+        t.push_back({"bfp4_expert_down/unfused-g8-dram", 20, weight_bytes(kG), make});
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -5401,6 +5500,7 @@ Table benches() {
     add_mxfp4_matmul(t);
     add_bfp8_slot_matmul(t);
     add_bfp4_hot(t);
+    add_bfp4_expert_down(t);
     add_qsa_attention(t);
     add_gdn_step(t);
     add_qwen_narrow(t);
