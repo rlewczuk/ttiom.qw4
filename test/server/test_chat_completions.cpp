@@ -9,6 +9,7 @@
 
 #include <doctest/doctest.h>
 
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -35,10 +36,12 @@ using ttiom::test::server::check_error;
 using ttiom::test::server::ClientResponse;
 using ttiom::test::server::close_calls;
 using ttiom::test::server::EOS;
+using ttiom::test::server::Fixture;
 using ttiom::test::server::InProcess;
 using ttiom::test::server::nest;
 using ttiom::test::server::open_calls;
 using ttiom::test::server::parse_sse;
+using ttiom::test::server::poll_healthy;
 using ttiom::test::server::request;
 using ttiom::test::server::roundtrip;
 using ttiom::test::server::script;
@@ -924,6 +927,64 @@ TEST_SUITE("chat_completions") {
             const auto right = roundtrip(
                 a.port(), "GET " + std::string(path) + " HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer k1\r\n\r\n");
             CHECK(right.status == 200);
+        }
+    }
+
+    TEST_CASE("wait_healthy reuses keep-alive, reconnects on close, and respects custom timeout") {
+        {
+            std::atomic<int> polls{0};
+            Fixture f(srv::HttpSettings{}, [&](srv::Router& r) {
+                r.add("GET", "/health", [&](const srv::Request&, srv::Response& resp) {
+                    if (polls.fetch_add(1) < 3) {
+                        resp.send(503, "application/json", R"({"status":"starting"})");
+                    } else {
+                        resp.send(200, "application/json", R"({"status":"ready"})");
+                    }
+                });
+            });
+            wait_healthy(f.port());
+            CHECK(polls.load() == 4);
+            const auto access = f.wait_log("access", 4);
+            REQUIRE(access.size() == 4);
+            const auto conn = access[0].at("conn");
+            for (const auto& line : access) {
+                CHECK(line.at("conn") == conn);
+            }
+        }
+        {
+            std::atomic<int> polls{0};
+            Fixture f(srv::HttpSettings{}, [&](srv::Router& r) {
+                r.add("GET", "/health", [&](const srv::Request&, srv::Response& resp) {
+                    const int n = polls.fetch_add(1);
+                    if (n == 0) {
+                        resp.send(503, "application/json", R"({"status":"starting"})", {{"Connection", "close"}});
+                    } else if (n == 1) {
+                        resp.abort();
+                    } else if (n == 2) {
+                        resp.start_chunked(200, "application/json");
+                        resp.abort();
+                    } else {
+                        resp.send(200, "application/json", R"({"status":"ready"})");
+                    }
+                });
+            });
+            wait_healthy(f.port(), 2s);
+            CHECK(polls.load() == 4);
+        }
+        {
+            Fixture f(srv::HttpSettings{}, [&](srv::Router& r) {
+                r.add("GET", "/health", [](const srv::Request&, srv::Response& resp) {
+                    resp.send(503, "application/json", R"({"status":"starting"})");
+                });
+            });
+            const auto t0 = ttiom::test::server::Clock::now();
+            const auto r = poll_healthy(f.port(), 75ms);
+            const auto elapsed = ttiom::test::server::Clock::now() - t0;
+            CHECK_FALSE(r.ready);
+            CHECK(r.last_status == 503);
+            CHECK(r.last_body == R"({"status":"starting"})");
+            CHECK(r.elapsed_ms >= 65);
+            CHECK(elapsed < slack(2s));
         }
     }
 }

@@ -5,12 +5,15 @@
 // The end-to-end helpers of the API tests (CHAT-COMPLETIONS, RESPONSES): one request on a new connection, the
 // error checks before and after headers, waiting for /health.
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <doctest/doctest.h>
@@ -88,16 +91,78 @@ inline void check_abort(const ClientResponse& r) {
     CHECK(r.closed);
 }
 
-inline void wait_healthy(std::uint16_t port) {
-    const auto deadline = Clock::now() + slack(5s);
-    for (;;) {
-        TestClient c(port);
-        if (c.connected() && c.send("GET /health HTTP/1.1\r\nHost: x\r\n\r\n") && c.read_response().status == 200) {
-            return;
+struct HealthWait {
+    bool ready = false;
+    int last_status = 0;
+    std::string last_body;
+    std::int64_t elapsed_ms = 0;
+};
+
+inline HealthWait poll_healthy(std::uint16_t port, std::chrono::duration<double> timeout = 30s) {
+    const auto start = Clock::now();
+    const auto deadline = start + slack(timeout);
+    const auto max_read = slack(5s);
+    HealthWait out;
+    std::optional<TestClient> client;
+    const auto closes = [](const ClientResponse& r) {
+        if (r.closed || !r.complete || r.status == 0) {
+            return true;
         }
-        REQUIRE_MESSAGE(Clock::now() < deadline, "/health never 200");
-        std::this_thread::sleep_for(10ms);
+        const auto conn = r.header("Connection");
+        if (!conn) {
+            return false;
+        }
+        constexpr std::string_view close_tok = "close";
+        return conn->size() == close_tok.size() &&
+               std::equal(conn->begin(), conn->end(), close_tok.begin(), [](char a, char b) {
+                   return std::tolower(static_cast<unsigned char>(a)) == b;
+               });
+    };
+    for (;;) {
+        if (!client || !client->connected()) {
+            client.emplace(port);
+        }
+        if (client && client->connected()) {
+            if (!client->send("GET /health HTTP/1.1\r\nHost: x\r\n\r\n")) {
+                client.reset();
+            } else {
+                const auto remaining = deadline - Clock::now();
+                if (remaining <= Clock::duration::zero()) {
+                    break;
+                }
+                const ClientResponse r =
+                    client->read_response(std::chrono::duration<double>(std::min(remaining, max_read)));
+                if (r.status != 0) {
+                    out.last_status = r.status;
+                    out.last_body = r.body;
+                }
+                if (r.status == 200 && r.complete) {
+                    out.ready = true;
+                    out.elapsed_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+                    return out;
+                }
+                if (closes(r)) {
+                    client.reset();
+                }
+            }
+        }
+        const auto now = Clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::min<Clock::duration>(25ms, deadline - now));
     }
+    out.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    return out;
+}
+
+inline void wait_healthy(std::uint16_t port, std::chrono::duration<double> timeout = 30s) {
+    const HealthWait r = poll_healthy(port, timeout);
+    REQUIRE_MESSAGE(
+        r.ready,
+        "/health never 200 after " << r.elapsed_ms << " ms (last status=" << r.last_status << ", body=" << r.last_body
+                                   << ")");
 }
 
 }  // namespace ttiom::test::server
