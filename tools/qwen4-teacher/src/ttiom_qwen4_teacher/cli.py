@@ -19,6 +19,7 @@ Exit codes: 0 success, 1 failure, 2 usage error (also a missing checkpoint).
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -45,6 +46,16 @@ def _count(text: str) -> int:
     value = int(text)
     if value < 1:
         raise argparse.ArgumentTypeError(f"must be >= 1, not {value}")
+    return value
+
+
+def _positive_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"must be a number, not {text!r}") from e
+    if not math.isfinite(value) or value <= 0.0:
+        raise argparse.ArgumentTypeError(f"must be finite and > 0, not {text!r}")
     return value
 
 
@@ -181,6 +192,13 @@ def _parser() -> argparse.ArgumentParser:
     stats.add_argument("--out", type=Path, metavar="DIR", help="default: $TTIOM_DATA_DIR/expert-stats-qwen4")
     stats.add_argument("--calibration", type=Path, metavar="DIR", help="default: $TTIOM_DATA_DIR/calibration-qwen4")
     stats.add_argument("--tokens", type=_count, default=240_000, metavar="N", help="tokens selected (default 240000)")
+    stats.add_argument(
+        "--agentic-weight",
+        type=_positive_float,
+        default=1.0,
+        metavar="W",
+        help="weight multiplier for agentic categories (default 1.0)",
+    )
     _checkpoint_option(stats)
     trace = sub.add_parser(
         "trace",
@@ -479,6 +497,7 @@ def _expert_stats(args: argparse.Namespace) -> int:
         lambda: _load(checkpoint),
         min_rows=expert_stats.MIN_ROWS,
         chunk=expert_stats.CHUNK,
+        agentic_weight=args.agentic_weight,
         argv=sys.argv,
     )
     return 0

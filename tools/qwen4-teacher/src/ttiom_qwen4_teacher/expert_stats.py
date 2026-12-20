@@ -15,6 +15,7 @@ incomplete dump → captured again.
 
 import gc
 import json
+import math
 import queue
 import random
 import shutil
@@ -43,6 +44,7 @@ SEED = 0
 CHUNK = 2048
 TOKENS = 240_000
 DONE = "done.json"
+AGENTIC_CATS = frozenset({"agent", "coding-session"})
 
 
 class SpaceError(OSError):
@@ -177,14 +179,38 @@ def capture(teacher, chosen, dump: Path, chunk: int = CHUNK) -> dict:
     return info
 
 
-def layer_hessians(x: torch.Tensor, idx: torch.Tensor, gate_up_proj: torch.Tensor, min_rows: int, layer: str = ""):
+def layer_hessians(
+    x: torch.Tensor,
+    idx: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    min_rows: int,
+    layer: str = "",
+    *,
+    token_weights: torch.Tensor | None = None,
+):
     """(gate_up [E, h, h], down [E, I, I], rows [E] int64) of one layer, on x's device in fp32: per expert e with
-    rows X_e (the tokens routed to it, each once) XᵀX/n and AᵀA/n, A = silu(X W_gᵀ) ⊙ (X W_uᵀ), W_g / W_u the first /
-    second half of gate_up_proj[e]'s rows (HF's chunk(2)); an expert with n < min_rows holds the mean over the
-    layer's experts with n ≥ min_rows. A ValueError naming `layer` when none has."""
+    rows X_e (the tokens routed to it, each once) XᵀX/n and AᵀA/n (or weighted by token_weights [T] > 0 as
+    X_eᵀ diag(w_e) X_e / sum(w_e) while keeping unweighted rows[e]), A = silu(X W_gᵀ) ⊙ (X W_uᵀ), W_g / W_u the
+    first / second half of gate_up_proj[e]'s rows (HF's chunk(2)); an expert with n < min_rows holds the mean over
+    the layer's experts with n ≥ min_rows. A ValueError naming `layer` when none has."""
     E, two_i, h = gate_up_proj.shape
     inter = two_i // 2
     dev = x.device
+    tw: torch.Tensor | None = None
+    if token_weights is not None:
+        if (
+            not isinstance(token_weights, torch.Tensor)
+            or not token_weights.is_floating_point()
+            or token_weights.dim() != 1
+            or token_weights.shape[0] != x.shape[0]
+        ):
+            raise ValueError(
+                f"{layer}: token_weights must be 1-D floating [{x.shape[0]}], "
+                f"got {getattr(token_weights, 'shape', type(token_weights))} {getattr(token_weights, 'dtype', '')}"
+            )
+        tw = token_weights.to(device=dev, dtype=torch.float32)
+        if not bool(torch.isfinite(tw).all()) or not bool((tw > 0).all()):
+            raise ValueError(f"{layer}: token_weights must be finite and > 0")
     hgu = torch.zeros(E, h, h, device=dev)
     hd = torch.zeros(E, inter, inter, device=dev)
     rows = torch.zeros(E, dtype=torch.long)
@@ -194,10 +220,19 @@ def layer_hessians(x: torch.Tensor, idx: torch.Tensor, gate_up_proj: torch.Tenso
         if len(tok) == 0:
             continue
         xe = x[tok].float()
-        hgu[e] = xe.T @ xe / len(tok)
         w = gate_up_proj[e].to(dev, torch.float32)
         a = torch.nn.functional.silu(xe @ w[:inter].T) * (xe @ w[inter:].T)
-        hd[e] = a.T @ a / len(tok)
+        if tw is None:
+            hgu[e] = xe.T @ xe / len(tok)
+            hd[e] = a.T @ a / len(tok)
+        else:
+            we = tw[tok]
+            w_sum = float(we.sum(dtype=torch.float64).item())
+            sw = we.sqrt().unsqueeze(1)
+            xw = xe * sw
+            aw = a * sw
+            hgu[e] = (xw.T @ xw) / w_sum
+            hd[e] = (aw.T @ aw) / w_sum
     ok = rows >= min_rows
     if not ok.any():
         raise ValueError(f"{layer}: no expert has {min_rows} rows (most: {int(rows.max())})")
@@ -260,10 +295,16 @@ def run(
     *,
     min_rows: int = MIN_ROWS,
     chunk: int = CHUNK,
+    agentic_weight: float = 1.0,
     argv: Sequence[str] | None = None,
 ) -> bool:
     """The command: capture (unless a complete dump exists), Hessians, files, manifest.json last. `load()` gives the
     Teacher; it is called only when a capture runs. False when manifest.json already existed."""
+    if isinstance(agentic_weight, bool) or not isinstance(agentic_weight, (int, float)):
+        raise ValueError(f"agentic_weight must be a positive finite number, got {agentic_weight!r}")
+    agentic_weight = float(agentic_weight)
+    if not math.isfinite(agentic_weight) or agentic_weight <= 0.0:
+        raise ValueError(f"agentic_weight must be finite and > 0, got {agentic_weight!r}")
     out, checkpoint = Path(out), Path(checkpoint)
     if (out / "manifest.json").exists():
         print(f"{out}/manifest.json exists: nothing to do", flush=True)
@@ -303,6 +344,17 @@ def run(
     cuda = device.type == "cuda"
     if cuda:
         torch.cuda.reset_peak_memory_stats(device)
+    token_weights: torch.Tensor | None = None
+    if agentic_weight != 1.0:
+        weights = np.empty(T, dtype=np.float32)
+        pos = 0
+        for doc in info["documents"]:
+            n_tok = int(doc["tokens"])
+            weights[pos : pos + n_tok] = agentic_weight if doc["category"] in AGENTIC_CATS else 1.0
+            pos += n_tok
+        if pos != T:
+            raise ValueError(f"{dump}: document token sum {pos} != {T}")
+        token_weights = torch.from_numpy(weights).to(device)
     names = _tensor_names(checkpoint)
     with usage() as u:
         for li in missing:
@@ -312,7 +364,7 @@ def run(
             idx = np.fromfile(dump / f"L{li:02d}.idx", dtype=np.uint8)
             idx = torch.from_numpy(idx).reshape(T, k).to(device, torch.long)
             w = gate_up_proj(checkpoint, info["decoder_layers"][li], names)
-            hgu, hd, rows = layer_hessians(x, idx, w, min_rows, layer=f"layer {li}")
+            hgu, hd, rows = layer_hessians(x, idx, w, min_rows, layer=f"layer {li}", token_weights=token_weights)
             tensors = {"rows": rows}
             for e in range(E):
                 tensors[f"experts.{e}.gate_up"] = hgu[e].to("cpu", copy=True)
@@ -346,6 +398,8 @@ def run(
         "max_doc": MAX_DOC,
         "seed": SEED,
         "chunk": chunk,
+        "agentic_weight": agentic_weight,
+        "agentic_categories": sorted(AGENTIC_CATS),
         "inputs": "bf16",
         "precision": info["precision"],
         "qsa": info["qsa"],

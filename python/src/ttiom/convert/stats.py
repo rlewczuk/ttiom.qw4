@@ -6,6 +6,7 @@ that quantizes its matrix. The manifest's sha256 enters ttiom-coded.quant, and s
 import dataclasses
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -32,6 +33,8 @@ class ExpertStats:
     sha256: str  # of manifest.json's bytes
     hidden: int
     intermediate: int
+    tokens: int = 0
+    agentic_weight: float = 1.0
 
     def hessian(self, layer: int, expert: int, which: str) -> torch.Tensor:
         """H fp32 [K, K] of the expert's gate_up (K = hidden) or down (K = intermediate) input, read alone from its
@@ -67,8 +70,9 @@ class ExpertStats:
 def open(dir: Path | str, shape: dict) -> ExpertStats:  # noqa: A001 (the module's verb, as sources.open_sources)
     """DIR's statistics for a checkpoint of `shape` (Sources.shape: layers, experts, hidden, intermediate): its
     manifest checked (method m2, statistic hessian, layers and experts, and hidden and intermediate when present,
-    equal to the checkpoint's; other keys ignored), PlanError naming manifest.json and the key. The layer files are
-    read only by hessian()."""
+    equal to the checkpoint's; optional tokens validated as non-negative int and optional agentic_weight as positive
+    finite number; other keys ignored), PlanError naming manifest.json and the key. The layer files are read only by
+    hessian()."""
     d = Path(dir)
     path = d / MANIFEST
     if not path.is_file():
@@ -87,4 +91,28 @@ def open(dir: Path | str, shape: dict) -> ExpertStats:  # noqa: A001 (the module
             raise PlanError(f"{path}: {key}: missing")
         if m[key] != value or type(m[key]) is not type(value):
             raise PlanError(f"{path}: {key}: {m[key]!r}, expected {value!r}")
-    return ExpertStats(d, hashlib.sha256(data).hexdigest(), shape["hidden"], shape["intermediate"])
+    tokens = 0
+    if "tokens" in m:
+        raw_tokens = m["tokens"]
+        if isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int) or raw_tokens < 0:
+            raise PlanError(f"{path}: tokens: {raw_tokens!r}, expected non-negative int")
+        tokens = raw_tokens
+    agentic_weight = 1.0
+    if "agentic_weight" in m:
+        raw_weight = m["agentic_weight"]
+        if (
+            isinstance(raw_weight, bool)
+            or not isinstance(raw_weight, (int, float))
+            or not math.isfinite(raw_weight)
+            or raw_weight <= 0
+        ):
+            raise PlanError(f"{path}: agentic_weight: {raw_weight!r}, expected positive finite number")
+        agentic_weight = float(raw_weight)
+    return ExpertStats(
+        d,
+        hashlib.sha256(data).hexdigest(),
+        shape["hidden"],
+        shape["intermediate"],
+        tokens=tokens,
+        agentic_weight=agentic_weight,
+    )

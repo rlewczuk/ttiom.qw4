@@ -26,7 +26,8 @@ TOKENS = 300
 MIN_ROWS = 150
 MANIFEST = {"method", "statistic", "layers", "experts", "calibration", "tokens", "teacher", "hidden", "intermediate",
             "documents", "min_rows", "max_doc", "seed", "chunk", "inputs", "precision", "qsa", "checkpoint",
-            "versions", "wall_seconds", "peak_host_bytes", "peak_gpu_bytes", "load", "argv"}  # fmt: skip
+            "versions", "wall_seconds", "peak_host_bytes", "peak_gpu_bytes", "load", "argv",
+            "agentic_weight", "agentic_categories"}  # fmt: skip
 
 
 def write_set(path, docs=DOC_TOKENS, seed=3):
@@ -145,6 +146,8 @@ def test_files_and_manifest(stats, calib, tiny):
     assert m["tokens"] == sum(d["tokens"] for d in m["documents"]) >= TOKENS
     assert {"index", "category", "tokens"} == set(m["documents"][0])
     assert m["checkpoint"]["dir"] == str(tiny) and m["peak_gpu_bytes"] == 0 and m["peak_host_bytes"] > 0
+    assert m["agentic_weight"] == 1.0
+    assert m["agentic_categories"] == ["agent", "coding-session"]
 
 
 def test_hessians_equal_an_independent_float64_recomputation(stats, tiny, teacher):
@@ -253,3 +256,176 @@ def test_too_little_space_exits_1_before_the_teacher_loads(tiny, calib, tmp_path
     assert cli.main(argv) == 1
     err = capsys.readouterr().err
     assert "1,000 bytes free" in err and not (tmp_path / "o").exists()
+
+
+AGENTIC_DOC_TOKENS = [
+    ("agent", 80),
+    ("agent", 60),
+    ("coding-session", 90),
+    ("coding-session", 70),
+    ("code", 100),
+    ("prose", 120),
+]
+
+
+def test_agentic_weight_matches_float64_recomputation_and_preserves_rows(teacher, tiny, tmp_path):
+    assert es.AGENTIC_CATS == frozenset({"agent", "coding-session"})
+    calib_mix = write_set(tmp_path / "calib-mix", docs=AGENTIC_DOC_TOKENS, seed=11)
+
+    # Capture with hooks once to get exact per-layer inputs and routing for float64 reference
+    seen: dict[int, list] = {}
+    modules = [m for m in teacher.model.modules() if isinstance(m, M.Qwen4MoeTextExperts)]
+
+    def hook_for(li):
+        def hook(module, args):
+            seen.setdefault(li, []).append((args[0].detach().to(torch.bfloat16).double(), args[1].detach().clone()))
+
+        return hook
+
+    out_w1 = tmp_path / "out-w1"
+    handles = [m.register_forward_pre_hook(hook_for(li)) for li, m in enumerate(modules)]
+    try:
+        assert es.run(out_w1, calib_mix, TOKENS, tiny, "cpu", lambda: teacher, min_rows=MIN_ROWS, chunk=64)
+    finally:
+        for h in handles:
+            h.remove()
+    hooked = {li: (torch.cat([x for x, _ in v]), torch.cat([i for _, i in v])) for li, v in seen.items()}
+
+    # Explicit agentic_weight=1.0 is bit-for-bit identical to default unweighted
+    out_w1_explicit = tmp_path / "out-w1-explicit"
+    assert es.run(
+        out_w1_explicit,
+        calib_mix,
+        TOKENS,
+        tiny,
+        "cpu",
+        lambda: teacher,
+        min_rows=MIN_ROWS,
+        chunk=64,
+        agentic_weight=1.0,
+    )
+    for li in range(LAYERS):
+        t0 = load_file(out_w1 / f"layer-{li:02d}.safetensors")
+        t1 = load_file(out_w1_explicit / f"layer-{li:02d}.safetensors")
+        assert set(t0) == set(t1) and all(torch.equal(t0[k], t1[k]) for k in t0)
+
+    # Run with agentic_weight=2.0 (also testing resume from a complete dump without reloading Teacher)
+    out_w2 = tmp_path / "out-w2"
+    out_w2.mkdir()
+    chosen = es.select(reader.load(calib_mix), TOKENS)
+    es.capture(teacher, chosen, out_w2 / "dump", chunk=64)
+    assert es.run(out_w2, calib_mix, TOKENS, tiny, "cpu", _no_load, min_rows=MIN_ROWS, chunk=64, agentic_weight=2.0)
+
+    m = json.loads((out_w2 / "manifest.json").read_text())
+    # Exact schema fields validated by ttiom.convert.stats.open (qwen4-teacher venv lacks gguf)
+    assert MANIFEST <= set(m)
+    assert (m["method"], m["statistic"], m["layers"], m["experts"], m["hidden"], m["intermediate"]) == (
+        "m2",
+        "hessian",
+        LAYERS,
+        EXPERTS,
+        HIDDEN,
+        INTER,
+    )
+    assert type(m["tokens"]) is int and m["tokens"] == sum(d["tokens"] for d in m["documents"]) and m["tokens"] > 0
+    assert type(m["agentic_weight"]) is float and m["agentic_weight"] == 2.0
+    assert m["agentic_categories"] == ["agent", "coding-session"]
+
+    # Independent float64 weighted Hessian recomputation
+    weights_f64 = torch.cat(
+        [
+            torch.full((d["tokens"],), 2.0 if d["category"] in es.AGENTIC_CATS else 1.0, dtype=torch.float64)
+            for d in m["documents"]
+        ]
+    )
+    assert len(weights_f64) == m["tokens"]
+    any_changed = False
+    both_sides = False
+    for li in range(LAYERS):
+        x, idx = hooked[li]
+        w = _gate_up_from_checkpoint(tiny, li)
+        h_gu, h_d, n = [], [], []
+        for e in range(EXPERTS):
+            mask = (idx == e).any(dim=1)
+            xe = x[mask]
+            we = weights_f64[mask]
+            n.append(len(xe))
+            g, u = xe @ w[e, :INTER].T, xe @ w[e, INTER:].T
+            a = torch.nn.functional.silu(g) * u
+            wsum = float(we.sum().item()) if len(xe) else 1.0
+            h_gu.append((xe.T * we) @ xe / wsum)
+            h_d.append((a.T * we) @ a / wsum)
+        good = [e for e in range(EXPERTS) if n[e] >= MIN_ROWS]
+        fallback = [e for e in range(EXPERTS) if n[e] < MIN_ROWS]
+        both_sides |= bool(good and fallback)
+        for e in fallback:
+            h_gu[e] = sum(h_gu[g] for g in good) / len(good)
+            h_d[e] = sum(h_d[g] for g in good) / len(good)
+        t_w1 = load_file(out_w1 / f"layer-{li:02d}.safetensors")
+        t_w2 = load_file(out_w2 / f"layer-{li:02d}.safetensors")
+        # Unweighted rows counts are preserved exactly
+        assert torch.equal(t_w2["rows"], t_w1["rows"])
+        assert t_w2["rows"].tolist() == n
+        for e in range(EXPERTS):
+            assert _rel(t_w2[f"experts.{e}.gate_up"], h_gu[e]) < 1e-5
+            assert _rel(t_w2[f"experts.{e}.down"], h_d[e]) < 1e-5
+            if not torch.equal(t_w2[f"experts.{e}.gate_up"], t_w1[f"experts.{e}.gate_up"]):
+                any_changed = True
+    assert any_changed, "agentic_weight=2.0 produced identical Hessians to 1.0"
+    assert both_sides, "no layer had experts on both sides of MIN_ROWS"
+
+
+def test_layer_hessians_rejects_invalid_token_weights():
+    x = torch.randn(10, 8)
+    idx = torch.tensor([[0, 1]] * 10)
+    w = torch.randn(2, 4, 8)
+    for bad in [
+        torch.ones(9),  # wrong length
+        torch.ones(10, 1),  # not 1-D
+        torch.zeros(10),  # non-positive
+        torch.tensor([1.0] * 9 + [-1.0]),  # negative
+        torch.tensor([1.0] * 9 + [float("nan")]),
+        torch.ones(10, dtype=torch.int64),  # non-floating
+    ]:
+        with pytest.raises(ValueError):
+            es.layer_hessians(x, idx, w, min_rows=1, token_weights=bad)
+
+
+@pytest.mark.parametrize("bad_weight", ["0", "-2.0", "nan", "inf"])
+def test_cli_agentic_weight_rejects_non_positive_with_exit_2(bad_weight, tiny, calib, tmp_path, capsys):
+    argv = [
+        "expert-stats",
+        "--out",
+        str(tmp_path / "o"),
+        "--calibration",
+        str(calib),
+        "--checkpoint",
+        str(tiny),
+        "--agentic-weight",
+        bad_weight,
+    ]
+    assert cli.main(argv) == 2
+    assert "must be finite and > 0" in capsys.readouterr().err
+
+
+def test_cli_agentic_weight_passes_through_to_manifest(tiny, calib, tmp_path, monkeypatch):
+    monkeypatch.setenv(cli.DEVICE_ENV, "cpu")
+    monkeypatch.setattr(es, "MIN_ROWS", 1)
+    out = tmp_path / "out-cli-w"
+    argv = [
+        "expert-stats",
+        "--out",
+        str(out),
+        "--calibration",
+        str(calib),
+        "--tokens",
+        "100",
+        "--checkpoint",
+        str(tiny),
+        "--agentic-weight",
+        "2.5",
+    ]
+    assert cli.main(argv) == 0
+    m = json.loads((out / "manifest.json").read_text())
+    assert m["agentic_weight"] == 2.5
+    assert m["agentic_categories"] == ["agent", "coding-session"]

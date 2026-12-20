@@ -142,3 +142,74 @@ def test_a_missing_layer_file_fails_naming_it_and_the_tensor(copy):
     st = stats.open(copy, SHAPE)
     with pytest.raises(SourceError, match="layer-03.safetensors: experts.0.down: missing file"):
         st.hessian(3, 0, "down")
+
+
+def test_open_reads_legacy_and_new_manifest_metadata(copy):
+    # Legacy manifest from write_expert_stats has tokens=0 and no agentic_weight
+    st = stats.open(copy, SHAPE)
+    assert st.tokens == 0
+    assert st.agentic_weight == 1.0 and isinstance(st.agentic_weight, float)
+
+    # Legacy manifest missing both tokens and agentic_weight
+    _manifest(copy, tokens=None)
+    st_absent = stats.open(copy, SHAPE)
+    assert st_absent.tokens == 0
+    assert st_absent.agentic_weight == 1.0
+
+    # New manifest shaped like expert_stats.run output (all producer metadata keys + agentic_weight)
+    _manifest(
+        copy,
+        tokens=240409,
+        agentic_weight=2.0,
+        agentic_categories=["agent", "coding-session"],
+        documents=[{"index": 0, "category": "agent", "tokens": 240409}],
+        min_rows=256,
+        max_doc=16384,
+        seed=0,
+        chunk=2048,
+        inputs="bf16",
+        precision="fp32",
+        qsa="sparse",
+        checkpoint={"dir": "/tmp/ckpt"},
+        versions={"torch": "2.11.0"},
+        wall_seconds=1.0,
+        peak_host_bytes=1024,
+        peak_gpu_bytes=0,
+        load={},
+        argv=["ttiom-qwen4-teacher", "expert-stats", "--agentic-weight", "2.0"],
+    )
+    st_new = stats.open(copy, SHAPE)
+    assert st_new.tokens == 240409
+    assert st_new.agentic_weight == 2.0 and isinstance(st_new.agentic_weight, float)
+
+    _manifest(copy, agentic_weight=2)
+    st_int_w = stats.open(copy, SHAPE)
+    assert st_int_w.agentic_weight == 2.0 and isinstance(st_int_w.agentic_weight, float)
+
+
+@pytest.mark.parametrize(
+    "change, key",
+    [
+        ({"tokens": -1}, "tokens"),
+        ({"tokens": 1.5}, "tokens"),
+        ({"tokens": True}, "tokens"),
+        ({"tokens": "100"}, "tokens"),
+        ({"agentic_weight": 0}, "agentic_weight"),
+        ({"agentic_weight": 0.0}, "agentic_weight"),
+        ({"agentic_weight": -2.0}, "agentic_weight"),
+        ({"agentic_weight": True}, "agentic_weight"),
+        ({"agentic_weight": "2.0"}, "agentic_weight"),
+    ],
+)
+def test_invalid_optional_manifest_metadata_is_refused(copy, change, key):
+    _manifest(copy, **change)
+    with pytest.raises(PlanError, match=f"manifest.json: {key}:"):
+        stats.open(copy, SHAPE)
+
+
+@pytest.mark.parametrize("bad_json_num", ["NaN", "Infinity", "-Infinity"])
+def test_non_finite_agentic_weight_is_refused(copy, bad_json_num):
+    raw = (copy / "manifest.json").read_text().rstrip().removesuffix("}")
+    (copy / "manifest.json").write_text(f'{raw}, "agentic_weight": {bad_json_num}}}')
+    with pytest.raises(PlanError, match="manifest.json: agentic_weight:"):
+        stats.open(copy, SHAPE)
