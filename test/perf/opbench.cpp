@@ -110,6 +110,7 @@
 #include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/bfp4_expert_down.hpp"
 #include "ttiom/ops/bfp4_expert_gate_up.hpp"
+#include "ttiom/ops/expert_gate_up.hpp"
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/expert_down.hpp"
 #include "ttiom/ops/route_topk.hpp"
@@ -3799,6 +3800,109 @@ void add_bfp4_expert_gate_up(Table& t) {
     }
 }
 
+void add_expert_gate_up(Table& t) {
+    constexpr std::uint32_t kK = 2048U;
+    constexpr std::uint32_t kN = 512U;
+    constexpr std::uint32_t kS = 256U;
+    constexpr std::uint32_t kP = (kK / 64U) * (kN / 32U);
+    constexpr double kPerGroupBytes = 2.0 * double(kP) * 1088.0;  // gate + up (1,114,112 B; 8.91 MB at G = 8)
+
+    auto make_valid_coded = [](ttnn::MeshDevice& d) {
+        // 0x7F7F7F7F: valid non-(-0) E2M1 nibbles (0x7/+6, 0xF/-6) and valid E8M0 exponents (e = 127 -> 0.5).
+        std::vector<std::uint32_t> words(std::size_t{kS} * kP * ttiom::ops::kExpertGateUpPageWords, 0x7F7F7F7FU);
+        return Tensor::from_vector(
+            words, mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U, kS, kP, ttiom::ops::kExpertGateUpPageWords}), &d);
+    };
+    auto make_idx_ring = [](ttnn::MeshDevice& d, std::uint32_t g) {
+        const std::uint32_t n_rot = kS / g;
+        std::vector<Tensor> ring;
+        ring.reserve(n_rot);
+        for (std::uint32_t r = 0U; r < n_rot; ++r) {
+            std::vector<std::uint16_t> idx_u16(g);
+            for (std::uint32_t i = 0U; i < g; ++i) {
+                idx_u16[i] = static_cast<std::uint16_t>((r * g) + i);
+            }
+            ring.push_back(
+                Tensor::from_vector(idx_u16, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1U, 1U, 1U, g}), &d));
+        }
+        return ring;
+    };
+
+    struct BenchCfg {
+        std::uint32_t g;
+        std::uint32_t m_live;
+        bool l1_x;
+    };
+    const BenchCfg cfgs[] = {
+        {8U, 1U, false},
+        {8U, 1U, true},
+        {8U, 4U, false},
+        {8U, 4U, true},
+        {32U, 1U, false},
+        {32U, 1U, true},
+        {32U, 4U, false},
+        {32U, 4U, true},
+    };
+    for (const BenchCfg& bc : cfgs) {
+        const auto make = [=](ttnn::MeshDevice& d) {
+            const Tensor w_gate = make_valid_coded(d);
+            const Tensor w_up = make_valid_coded(d);
+            const std::vector<Tensor> idx_ring = make_idx_ring(d, bc.g);
+            const Tensor wgt = zeros(d, {1U, bc.g, R, 1U}, DataType::FLOAT32);
+            const Tensor x_dram = zeros(d, {1U, 1U, R, kK}, DataType::BFLOAT16);
+            const Tensor x = bc.l1_x ? ttnn::to_memory_config(
+                                           x_dram,
+                                           ttiom::ops::gr_up_mix_output_l1_memory_config(
+                                               ttiom::ops::dense_stream_device_info(d), DataType::BFLOAT16))
+                                     : x_dram;
+            const Tensor out_h = zeros(d, {1U, bc.g, R, kN}, DataType::BFLOAT16);
+            const Tensor live = Tensor::from_vector(
+                std::vector<std::uint32_t>{bc.m_live},
+                mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U, 1U, 1U, 1U}),
+                &d);
+            const ttiom::ops::ExpertGateUpConfig cfg{.swiglu_limit = 0.0f, .m_live = bc.m_live};
+            const auto cursor = std::make_shared<std::size_t>(0);
+            return Case{.run = [=] {
+                const Tensor& idx = idx_ring[(*cursor)++ % idx_ring.size()];
+                ttiom::ops::expert_gate_up(x, w_gate, w_up, idx, wgt, out_h, cfg, live);
+            }};
+        };
+        t.push_back(
+            {std::format("expert_gate_up/g{}-m{}-{}", bc.g, bc.m_live, bc.l1_x ? "l1" : "dram"),
+             20,
+             double(bc.g) * kPerGroupBytes,
+             make,
+             bc.g * R});
+    }
+
+    // Paired unfused baseline: 2x mxfp4_matmul (grouped, FP32 out) + FP32 SwiGLU * group_weights -> BF16 out_h.
+    for (const std::uint32_t g : {8U, 32U}) {
+        const auto make = [=](ttnn::MeshDevice& d) {
+            const Tensor w_gate = make_valid_coded(d);
+            const Tensor w_up = make_valid_coded(d);
+            const std::vector<Tensor> idx_ring = make_idx_ring(d, g);
+            const Tensor x = zeros(d, {1U, 1U, R, kK}, DataType::BFLOAT16);
+            const Tensor wgt = zeros(d, {1U, g, R, 1U}, DataType::FLOAT32);
+            const Tensor gate32 = zeros(d, {1U, g, R, kN}, DataType::FLOAT32);
+            const Tensor up32 = zeros(d, {1U, g, R, kN}, DataType::FLOAT32);
+            const Tensor out_h = zeros(d, {1U, g, R, kN}, DataType::BFLOAT16);
+            const auto cursor = std::make_shared<std::size_t>(0);
+            return Case{.run = [=] {
+                using ttnn::operations::unary::EltwiseUnaryWithParam;
+                using ttnn::operations::unary::UnaryOpType;
+                const Tensor& idx = idx_ring[(*cursor)++ % idx_ring.size()];
+                ttiom::ops::mxfp4_matmul(ttiom::ops::Mxfp4Mode::grouped, x, w_gate, idx, gate32);
+                ttiom::ops::mxfp4_matmul(ttiom::ops::Mxfp4Mode::grouped, x, w_up, idx, up32);
+                const EltwiseUnaryWithParam gate_acts[] = {{UnaryOpType::SILU}};
+                ttnn::multiply(gate32, up32, DataType::FLOAT32, std::nullopt, gate32, {}, gate_acts, {});
+                ttnn::multiply(gate32, wgt, DataType::FLOAT32, std::nullopt, gate32);
+                ttnn::typecast(gate32, DataType::BFLOAT16, std::nullopt, out_h);
+            }};
+        };
+        t.push_back({std::format("expert_gate_up/unfused-g{}", g), 20, double(g) * kPerGroupBytes, make, g * R});
+    }
+}
+
 void add_dense_stream(Table& t) {
     using ttiom::ops::dense_stream;
     using ttiom::ops::dense_stream_device_info;
@@ -5997,6 +6101,7 @@ Table benches() {
     add_bfp4_expert_down(t);
     add_bfp4_expert_gate_up(t);
     add_expert_down(t);
+    add_expert_gate_up(t);
     add_qsa_attention(t);
     add_gdn_step(t);
     add_qwen_narrow(t);

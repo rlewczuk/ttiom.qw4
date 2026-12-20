@@ -396,6 +396,22 @@ Adapted from `src.ref/tenstorrent/qwen4-35b-p150x1-4` (Apache License 2.0):
   and direct `Direct16c` L1 or DRAM FP32 output writeback), `live_rows_table`
   `M_live = 1..32` support, `0xFFFF` padding, and strict ascending-slot FP32
   accumulation from `+0.0f`.
+- `src/ops/expert_gate_up/kernels/{reader,writer,compute}.cpp` adapt the `bsfp4`
+  FP4 decode and group-split expert matmul kernels from
+  `port/bsfp4/kernels/emm4_{dm,compute}.cpp` at commit
+  `cf231d1652151cb8c67df40687ffa24e0b219320`: forced shared exponent unpack
+  (`UNP0_FORCED_SHARED_EXP=128`, `THCON_SEC0_REG2_Force_shared_exp=1` with
+  unpacker stalls), `SFPLUTFP32` via `SFPLOADMACRO` (macro 0, `+2` cycle store
+  latency, `ADDR_MOD_6`), 32-element post-matmul scale apply (`bs_sapply`),
+  operand-swapped `HiFi2` matmul with `transpose_dest<true, true>`,
+  `subvec_transp` column reduction (`bs_colacc`), doubling zero-fill group-split
+  activation builder, and plain `noc_async_read_barrier()` (avoiding the
+  short-job `noc_async_read_barrier_with_trid` stale-L1 bug).
+  Changes: adapted to ttiom's `1,088 B` Coded Form pages (`5 <-> 6` nibble remap
+  LUT `s45=(4,6), i45=(-6,-15)`), direct RV32 E8M0-to-BF16 `S^T` unpack,
+  32-element MXFP4 super-octets, multi-row (`M_live=1..32`) cached/chunked `cb_a`
+  and Dest row insertion, `Direct16c` L1 / DRAM `x` multicast, FP32 `gate`
+  parking, and fused accurate FP32 SwiGLU × routing weight into BF16 `out_h`.
 
 Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
 applicable Apache 2.0 text.

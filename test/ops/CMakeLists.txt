@@ -714,3 +714,25 @@ target_link_libraries(test_ops_route_topk
 
 # Device tests: validation, picks_out, b_tables, refdata s1/l1 parity, trace replay, zero-alloc, program cache.
 ttiom_add_test(NAME op_route_topk_device COMMAND test_ops_route_topk LABEL device TIMEOUT 180)
+
+# expert_gate_up (015-QW4-PERF/MOE/OP-EXPERT-GATE-UP): fused Coded Form MXFP4 paired gate+up + FP32 SwiGLU.
+add_executable(test_ops_expert_gate_up
+        test_expert_gate_up.cpp
+)
+
+target_include_directories(test_ops_expert_gate_up
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_expert_gate_up
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_expert_gate_up_host COMMAND test_ops_expert_gate_up --test-suite=host LABEL host)
+# Device tests for expert_gate_up: Qwen4 HiFi2 accuracy vs FP64/LoFi, G buckets, M_live, Direct16c L1, trace, validation.
+ttiom_add_test(NAME op_expert_gate_up_device COMMAND test_ops_expert_gate_up --test-suite=device LABEL device
+               TIMEOUT 180)
