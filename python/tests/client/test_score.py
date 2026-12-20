@@ -3,19 +3,21 @@
 what goes on the wire, which events are held, and the restore a start makes."""
 
 import json
+import os
 
 import pytest
 
 from ttiom.client import Engine, RequestError
 
-from .conftest import T
+from .conftest import T, fake_step_cpu_sets, timeout_seconds
 
 IDS = [3 + (k * 7) % 250 for k in range(300)]
 
 
 @pytest.fixture(scope="module")
 def engine(engine_bin):
-    with Engine(engine=engine_bin, fake=True, sets=["prompt_cache.min_tokens=16"]) as engine:
+    sets = ["prompt_cache.min_tokens=16", *fake_step_cpu_sets()]
+    with Engine(engine=engine_bin, fake=True, sets=sets) as engine:
         engine.wait_ready(timeout=T)
         yield engine
 
@@ -83,3 +85,27 @@ def test_probe_sends_field_and_returns_final_probe(engine, sent, tmp_path):
 def test_bad_probe_is_request_error(engine, tmp_path):
     with pytest.raises(RequestError, match="probe"):
         engine.score(IDS[:10], timeout=T, probe={"positions": [], "dir": str(tmp_path / "p")})
+
+
+def test_fake_step_cpu_sets_avoids_core0_when_other_cpus_are_allowed():
+    assert fake_step_cpu_sets(allowed={0}, core0_siblings={0, 16}) == ()
+    assert fake_step_cpu_sets(allowed=set(), core0_siblings={0, 16}) == ()
+    assert fake_step_cpu_sets(allowed={0, 16}, core0_siblings={0, 16}) == ("threads.step_cpu=16",)
+    sets = fake_step_cpu_sets(allowed={0, 1, 2, 16}, core0_siblings={0, 16})
+    assert len(sets) == 1 and sets[0] in {"threads.step_cpu=1", "threads.step_cpu=2"}
+
+
+def test_score_engine_runs_off_cpu0_when_allowed(engine):
+    if hasattr(os, "sched_getaffinity") and len(os.sched_getaffinity(0)) > 1:
+        assert engine.config["config"]["threads.step_cpu"] != 0
+
+
+def test_timeout_seconds_scales_with_timeout_factor(monkeypatch):
+    monkeypatch.delenv("TTIOM_TEST_TIMEOUT_FACTOR", raising=False)
+    assert timeout_seconds() == 30.0
+    monkeypatch.setenv("TTIOM_TEST_TIMEOUT_FACTOR", "3")
+    assert timeout_seconds() == 90.0
+    monkeypatch.setenv("TTIOM_TEST_TIMEOUT_FACTOR", "0.5")
+    assert timeout_seconds() == 30.0
+    monkeypatch.setenv("TTIOM_TEST_TIMEOUT_FACTOR", "not-a-number")
+    assert timeout_seconds() == 30.0

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
+import math
+import os
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -9,7 +12,67 @@ from ttiom.client import PROTOCOL
 ROOT = Path(__file__).resolve().parents[3]
 ENGINE = ROOT / "build" / "ttiom"
 SKIP_REASON = "build/ttiom not built (cmake --build build)"
-T = 10  # the timeout of every blocking call, seconds
+
+
+def timeout_seconds(base: float = 30.0) -> float:
+    """Blocking-call timeout scaled by TTIOM_TEST_TIMEOUT_FACTOR (matching C++ Subprocess::default_timeout())."""
+    raw = os.environ.get("TTIOM_TEST_TIMEOUT_FACTOR")
+    factor = 1.0
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = 1.0
+        if math.isfinite(parsed):
+            factor = max(1.0, parsed)
+    return base * factor
+
+
+T = timeout_seconds()  # the timeout of every blocking call, seconds
+
+
+def _parse_cpu_list(text: str) -> set[int]:
+    cpus: set[int] = set()
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.update(range(int(lo), int(hi) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def _core0_siblings() -> set[int]:
+    path = Path("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list")
+    try:
+        return _parse_cpu_list(path.read_text())
+    except (OSError, ValueError):
+        return {0}
+
+
+def fake_step_cpu_sets(
+    *,
+    allowed: Iterable[int] | None = None,
+    core0_siblings: Iterable[int] | None = None,
+) -> tuple[str, ...]:
+    """`--set` entries moving a fake engine's Step Thread off core 0 when another CPU is allowed."""
+    if allowed is None:
+        if not hasattr(os, "sched_getaffinity"):
+            return ()
+        cpus = sorted(os.sched_getaffinity(0))
+    else:
+        cpus = sorted(set(allowed))
+    if len(cpus) <= 1:
+        return ()
+    siblings = _core0_siblings() if core0_siblings is None else set(core0_siblings)
+    candidates = [c for c in cpus if c not in siblings]
+    if not candidates:
+        candidates = [c for c in cpus if c != 0]
+    if not candidates:
+        return ()
+    return (f"threads.step_cpu={candidates[os.getpid() % len(candidates)]}",)
 
 
 def require_engine(path: Path = ENGINE) -> Path:

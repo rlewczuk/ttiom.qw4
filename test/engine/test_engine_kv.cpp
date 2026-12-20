@@ -459,6 +459,41 @@ TEST_SUITE("kv") {
         CHECK(b->position(t) == R);
     }
 
+    TEST_CASE("KV: FakeBackend out-of-order and partial write_rows with bounded storage") {
+        const Ids prompt = ids_of(2000, 13);
+        const std::int64_t R = 1500;
+        const auto b = make_fake(kv_sets(2));
+        feed(*b, 0, prompt, 0, static_cast<std::size_t>(R));
+        const auto saved = blocks(*b, 0, R);
+        REQUIRE(saved.size() == 3);  // [0, 512), [512, 1024), [1024, 1500)
+        const Bytes point = read_point(*b, 0, R);
+        const auto tail = tail_at(prompt, R);
+
+        SUBCASE("out-of-order blocks do not truncate higher written positions") {
+            auto rev = saved;
+            std::reverse(rev.begin(), rev.end());
+            write_blocks(*b, 1, R, rev);
+            b->restore(1, R, tail, point);
+            CHECK(b->position(1) == R);
+            CHECK(read_rows(*b, 1, 0, R) == read_rows(*b, 0, 0, R));
+            CHECK(read_point(*b, 1, R) == point);
+        }
+
+        SUBCASE("missing rows past the highest written end are rejected") {
+            b->write_rows(1, saved[0].first, 512, saved[0].second);
+            CHECK(refused_naming([&] { b->restore(1, R, tail, point); }, "FakeBackend::restore:"));
+            CHECK(b->position(1) == 0);
+        }
+
+        SUBCASE("partial write_rows below Session position falls back to Session rows above written end") {
+            feed(*b, 1, prompt, 0, static_cast<std::size_t>(R));
+            b->write_rows(1, saved[0].first, 512, saved[0].second);
+            b->restore(1, R, tail, point);
+            CHECK(b->position(1) == R);
+            CHECK(read_rows(*b, 1, 0, R) == read_rows(*b, 0, 0, R));
+        }
+    }
+
     TEST_CASE("KV: FakeBackend preconditions change nothing") {
         const Ids prompt = ids_of(4097, 9);
         const auto b = make_fake(kv_sets(2));

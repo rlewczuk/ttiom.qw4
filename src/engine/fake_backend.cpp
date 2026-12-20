@@ -954,12 +954,15 @@ void FakeBackend::write_rows(
         }
         ds.push_back(*d);
     }
+    const auto need = static_cast<std::size_t>(end);
     for (std::size_t i = 0; i < cells.size(); ++i) {
         if (cells[i].position < 0) {
             continue;
         }
         auto& rows = s.written[cells[i].tag];
-        rows.resize(static_cast<std::size_t>(max_context_));
+        if (rows.size() < need) {
+            rows.resize(need);
+        }
         rows[static_cast<std::size_t>(cells[i].position)] = ds[i];
     }
     s.write_pending = true;
@@ -1010,7 +1013,8 @@ void FakeBackend::restore(
             continue;  // a zero cell past R in its row group
         }
         std::optional<std::uint64_t> d;
-        if (const auto w = s.written.find(c.tag); w != s.written.end()) {
+        if (const auto w = s.written.find(c.tag);
+            w != s.written.end() && static_cast<std::size_t>(c.position) < w->second.size()) {
             d = w->second[static_cast<std::size_t>(c.position)];
         }
         if (!d && c.position < s.position) {
