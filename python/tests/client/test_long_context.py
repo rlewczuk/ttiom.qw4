@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Long-context client and fake-backend tests (007-QWEN4-35B/QWEN-RUNS/LONG-CONTEXT)."""
 
+import os
 import time
 
 import pytest
@@ -37,14 +38,27 @@ def test_line_too_long_fails_request_without_hanging(engine_bin):
 
 def test_fake_engine_serves_1m_context(engine_bin):
     """Fake engine at context_length=1,048,576 serves 1,048,568+8 and 1,048,575+1, and refuses 1,048,576."""
-    sets = [("context_length", MAX_CONTEXT), ("fake.eos_after", -1)]
+    cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
+    # Disable Prompt Cache (avoids ~230 MiB of wasted 1M-token fake KV hashing/allocation) and move the Step Thread off
+    # CPU 0 (and off low CPUs used by concurrent device engines' Step Thread, reader, and Cold Expert pool).
+    sets = [
+        ("context_length", MAX_CONTEXT),
+        ("fake.eos_after", -1),
+        ("prompt_cache.host.mib", 0),
+    ]
+    if len(cpus) > 1:
+        sets.append(("threads.step_cpu", cpus[-1]))
     with Engine(engine=engine_bin, fake=True, sets=sets) as engine:
         ready = engine.wait_ready(timeout=T)
         assert ready["context_length"] == MAX_CONTEXT
+        assert "prompt_cache" not in ready
+        if len(cpus) > 1:
+            assert engine.config["config"]["threads.step_cpu"] != cpus[0]
 
         # 1,048,568 prompt ids + 8 decode steps = 1,048,576, finish_reason length.
         prompt = [100] * (MAX_CONTEXT - 8)
         done = engine.complete(tokens=prompt, max_tokens=8, timeout=20)
+        assert "cache" not in done.final
         assert done.final["finish_reason"] == "length"
         assert done.final["prompt_tokens"] == MAX_CONTEXT - 8
         assert done.final["completion_tokens"] == 8
@@ -54,6 +68,7 @@ def test_fake_engine_serves_1m_context(engine_bin):
         prompt.extend([100] * 7)
         assert len(prompt) == MAX_CONTEXT - 1
         edge = engine.complete(tokens=prompt, max_tokens=8, timeout=20)
+        assert "cache" not in edge.final
         assert edge.final["finish_reason"] == "length"
         assert edge.final["prompt_tokens"] == MAX_CONTEXT - 1
         assert edge.final["completion_tokens"] == 1
