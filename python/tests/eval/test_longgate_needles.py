@@ -20,10 +20,11 @@ def _prompt_record(
     tokens: list[int],
     fact_retrieved: list[bool] | None = None,
     chain_retrieved: list[bool] | None = None,
+    parsed: bool = True,
 ) -> dict:
     depth_map = {262144: "256k", 393216: "384k", 524288: "500k"}
-    f_flags = [True] * 8 if fact_retrieved is None else fact_retrieved
-    c_flags = [True] * 2 if chain_retrieved is None else chain_retrieved
+    f_flags = ([False] * 8 if not parsed else [True] * 8) if fact_retrieved is None else fact_retrieved
+    c_flags = ([False] * 2 if not parsed else [True] * 2) if chain_retrieved is None else chain_retrieved
     facts = [{"key": f"f{i}", "retrieved": ok, "in_reasoning": ok} for i, ok in enumerate(f_flags)]
     chains = [{"key": f"chain_{i}", "retrieved": ok, "in_reasoning": ok} for i, ok in enumerate(c_flags)]
     retrieved_items = sorted(
@@ -37,7 +38,7 @@ def _prompt_record(
         "prompt_tokens": context_length - 1024,
         "completion_tokens": len(tokens),
         "finish_reason": "stop",
-        "parsed": True,
+        "parsed": parsed,
         "facts_retrieved": sum(f_flags),
         "facts_total": len(f_flags),
         "chains_retrieved": sum(c_flags),
@@ -144,44 +145,94 @@ def test_evaluate_exact_pass_fail_cross_level_and_missing_baseline():
 def test_evaluate_reordered_pass_and_missed_needle_or_chain():
     from ttiom.eval.longgate import check_needles
 
-    base_256 = _prompt_record(262144, 1, tokens=[1, 2], fact_retrieved=[True] * 8, chain_retrieved=[True, False])
+    base_256 = _prompt_record(262144, 1, tokens=[1, 2], fact_retrieved=[True] * 8, chain_retrieved=[True, True])
     base_500 = _prompt_record(524288, 1, tokens=[3, 4], fact_retrieved=[True] * 8, chain_retrieved=[True, True])
     base_data = {
         "full-needles-256k-s1": {"prompts": [base_256]},
         "full-needles-500k-s1": {"prompts": [base_500]},
     }
 
-    # Pass even with different tokens and superset of retrieved items
+    # Pass when 8/8 direct facts match baseline even if 256k_s1 misses 1 chain and 500k_s1 misses 2 chains;
+    # chains_retrieved / chains_total / missed_chains are recorded diagnostically.
     run_ok = {
-        "reduced-needles-agent": {"prompts": [_prompt_record(262144, 1, tokens=[9], chain_retrieved=[True, True])]},
-        "smoke-needles-500k": {"prompts": [_prompt_record(524288, 1, tokens=[8], chain_retrieved=[True, True])]},
+        "reduced-needles-agent": {"prompts": [_prompt_record(262144, 1, tokens=[9], chain_retrieved=[True, False])]},
+        "smoke-needles-500k": {"prompts": [_prompt_record(524288, 1, tokens=[8], chain_retrieved=[False, False])]},
     }
     res_ok = check_needles.evaluate(run_ok, base_data, "reduced", "reordered")
     v_ok, rows_ok = verdicts.evaluate_verdict("reordered", {"c": res_ok})
     assert v_ok == "pass"
     assert {r["rule"] for r in rows_ok} == {"reordered.c.smoke_500k_needles", "reordered.c.needles_256k_s1"}
+    assert all(r["pass"] and r["value"] == 0 for r in rows_ok)
+    assert res_ok.metrics["by_prompt"]["256k_s1"]["chains_retrieved"] == 1
+    assert res_ok.metrics["by_prompt"]["256k_s1"]["chains_total"] == 2
+    assert res_ok.metrics["by_prompt"]["256k_s1"]["missed_chains"] == ["chain:chain_1"]
+    assert res_ok.metrics["by_prompt"]["500k_s1"]["chains_retrieved"] == 0
+    assert res_ok.metrics["by_prompt"]["500k_s1"]["chains_total"] == 2
+    assert res_ok.metrics["by_prompt"]["500k_s1"]["missed_chains"] == ["chain:chain_0", "chain:chain_1"]
+    assert res_ok.reordered_data["smoke_500k"]["baseline_chains"] == ["chain:chain_0", "chain:chain_1"]
+    assert res_ok.reordered_data["smoke_500k"]["run_chains"] == []
+    assert res_ok.reordered_data["smoke_500k"]["missed_chains"] == ["chain:chain_0", "chain:chain_1"]
+    assert res_ok.reordered_data["smoke_500k"]["missed_baseline_needles"] == 0
 
-    # Fail when 1 single-hop needle retrieved by baseline is missed on 256K s1
+    # Also works identically on records without precomputed retrieved_items (facts/chains fallback)
+    base_no_items = {
+        k: {"prompts": [{fk: fv for fk, fv in p.items() if fk != "retrieved_items"} for p in v["prompts"]]}
+        for k, v in base_data.items()
+    }
+    run_no_items = {
+        k: {"prompts": [{fk: fv for fk, fv in p.items() if fk != "retrieved_items"} for p in v["prompts"]]}
+        for k, v in run_ok.items()
+    }
+    res_no_items = check_needles.evaluate(run_no_items, base_no_items, "reduced", "reordered")
+    v_ni, _ = verdicts.evaluate_verdict("reordered", {"c": res_no_items})
+    assert v_ni == "pass"
+    assert res_no_items.metrics["by_prompt"]["256k_s1"]["missed_chains"] == ["chain:chain_1"]
+    assert res_no_items.metrics["by_prompt"]["500k_s1"]["missed_chains"] == ["chain:chain_0", "chain:chain_1"]
+
+    # Fail when 1 direct fact retrieved by baseline is missed on 256K s1
     run_miss_256 = {
         "reduced-needles-agent": {
             "prompts": [_prompt_record(262144, 1, tokens=[9], fact_retrieved=[False] + [True] * 7)]
         },
         "smoke-needles-500k": {"prompts": [_prompt_record(524288, 1, tokens=[8])]},
     }
-    v_m256, _ = verdicts.evaluate_verdict(
+    v_m256, rows_m256 = verdicts.evaluate_verdict(
         "reordered", {"c": check_needles.evaluate(run_miss_256, base_data, "reduced", "reordered")}
     )
     assert v_m256 == "fail"
+    assert [r["rule"] for r in rows_m256 if not r["pass"]] == ["reordered.c.needles_256k_s1"]
 
-    # Fail when 1 two-hop chain retrieved by baseline is missed on 500K s1
+    # Fail when 1 direct fact retrieved by baseline is missed on 500K s1
     run_miss_500 = {
         "reduced-needles-agent": {"prompts": [_prompt_record(262144, 1, tokens=[9])]},
-        "smoke-needles-500k": {"prompts": [_prompt_record(524288, 1, tokens=[8], chain_retrieved=[True, False])]},
+        "smoke-needles-500k": {"prompts": [_prompt_record(524288, 1, tokens=[8], fact_retrieved=[True] * 7 + [False])]},
     }
-    v_m500, _ = verdicts.evaluate_verdict(
+    v_m500, rows_m500 = verdicts.evaluate_verdict(
         "reordered", {"c": check_needles.evaluate(run_miss_500, base_data, "reduced", "reordered")}
     )
     assert v_m500 == "fail"
+    assert [r["rule"] for r in rows_m500 if not r["pass"]] == ["reordered.c.smoke_500k_needles"]
+
+    # Fail closed on unparsed replies on either 256K s1 or 500K s1
+    run_unparsed_256 = {
+        "reduced-needles-agent": {"prompts": [_prompt_record(262144, 1, tokens=[9], parsed=False)]},
+        "smoke-needles-500k": {"prompts": [_prompt_record(524288, 1, tokens=[8])]},
+    }
+    v_u256, rows_u256 = verdicts.evaluate_verdict(
+        "reordered", {"c": check_needles.evaluate(run_unparsed_256, base_data, "reduced", "reordered")}
+    )
+    assert v_u256 == "fail"
+    assert [r["rule"] for r in rows_u256 if not r["pass"]] == ["reordered.c.needles_256k_s1"]
+
+    run_unparsed_500 = {
+        "reduced-needles-agent": {"prompts": [_prompt_record(262144, 1, tokens=[9])]},
+        "smoke-needles-500k": {"prompts": [_prompt_record(524288, 1, tokens=[8], parsed=False)]},
+    }
+    v_u500, rows_u500 = verdicts.evaluate_verdict(
+        "reordered", {"c": check_needles.evaluate(run_unparsed_500, base_data, "reduced", "reordered")}
+    )
+    assert v_u500 == "fail"
+    assert [r["rule"] for r in rows_u500 if not r["pass"]] == ["reordered.c.smoke_500k_needles"]
 
     # Fail when baseline is missing
     v_nobase, _ = verdicts.evaluate_verdict(

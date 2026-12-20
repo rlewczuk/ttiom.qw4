@@ -248,6 +248,7 @@ def test_verdict_reordered_boundaries():
         qsa_self_256k=True,
         router_flips=5,
         qsa_flips=12,
+        smoke_base=("n1", "n2"),
         smoke_run=("n1", "n2"),
     ):
         return {
@@ -274,7 +275,9 @@ def test_verdict_reordered_boundaries():
             "c": CheckResult(
                 "c",
                 {},
-                reordered_data={"smoke_500k": {"baseline_retrieved": ["n1", "n2"], "run_retrieved": list(smoke_run)}},
+                reordered_data={
+                    "smoke_500k": {"baseline_retrieved": list(smoke_base), "run_retrieved": list(smoke_run)}
+                },
             ),
             "d": CheckResult(
                 "d",
@@ -357,6 +360,21 @@ def test_verdict_reordered_boundaries():
 
     # Missing a 500K smoke needle -> fail
     v, rows = verdicts.evaluate_verdict("reordered", _make_reordered(smoke_run=("n1",)), baseline_meta)
+    assert v == "fail" and [r["rule"] for r in rows if not r["pass"]] == ["reordered.c.smoke_500k_needles"]
+
+    # Missing a 500K two-hop chain:* item is diagnostic (pass), while missing a direct fact:* item fails
+    v, rows = verdicts.evaluate_verdict(
+        "reordered",
+        _make_reordered(smoke_base=("fact:f0", "fact:f1", "chain:chain_0"), smoke_run=("fact:f0", "fact:f1")),
+        baseline_meta,
+    )
+    assert v == "pass" and all(r["pass"] for r in rows)
+
+    v, rows = verdicts.evaluate_verdict(
+        "reordered",
+        _make_reordered(smoke_base=("fact:f0", "fact:f1", "chain:chain_0"), smoke_run=("fact:f0", "chain:chain_0")),
+        baseline_meta,
+    )
     assert v == "fail" and [r["rule"] for r in rows if not r["pass"]] == ["reordered.c.smoke_500k_needles"]
 
 

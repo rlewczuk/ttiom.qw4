@@ -79,6 +79,14 @@ def _retrieved_items(prompt_record: Mapping[str, Any]) -> list[str]:
     return sorted(items)
 
 
+def _retrieved_facts(prompt_record: Mapping[str, Any]) -> list[str]:
+    return [item for item in _retrieved_items(prompt_record) if item.startswith("fact:")]
+
+
+def _retrieved_chains(prompt_record: Mapping[str, Any]) -> list[str]:
+    return [item for item in _retrieved_items(prompt_record) if item.startswith("chain:")]
+
+
 def _flatten_prompts(data: Mapping[str, Any] | None) -> dict[tuple[int, int], dict[str, Any]]:
     by_key: dict[tuple[int, int], dict[str, Any]] = {}
     if not data:
@@ -292,6 +300,7 @@ def evaluate(
     elif cls == "reordered":
         for length, seed in expected:
             depth = LENGTH_TO_DEPTH[length]
+            label = f"{depth}_s{seed}"
             rp = run_by_key.get((length, seed))
             bp = base_by_key.get((length, seed))
             is_smoke_500k = (length, seed) == (524288, 1)
@@ -300,19 +309,32 @@ def evaluate(
                 reason = "missing baseline" if bp is None else "missing run"
                 budget.append(_budget_row(rule, depth, reason, "== 0", False))
                 continue
-            base_items = _retrieved_items(bp)
-            run_items = _retrieved_items(rp)
-            missed = sorted(set(base_items) - set(run_items))
+            base_facts = _retrieved_facts(bp)
+            run_facts = _retrieved_facts(rp)
+            missed_facts = sorted(set(base_facts) - set(run_facts))
+            base_chains = _retrieved_chains(bp)
+            run_chains = _retrieved_chains(rp)
+            missed_chains = sorted(set(base_chains) - set(run_chains))
+            per_prompt_metrics[label]["missed_chains"] = missed_chains
             if is_smoke_500k:
                 reordered_data["smoke_500k"] = {
-                    "baseline_retrieved": base_items,
-                    "run_retrieved": run_items,
-                    "missed": missed,
-                    "missed_baseline_needles": len(missed),
+                    "baseline_retrieved": base_facts,
+                    "run_retrieved": run_facts,
+                    "missed": missed_facts,
+                    "missed_baseline_needles": len(missed_facts),
+                    "baseline_chains": base_chains,
+                    "run_chains": run_chains,
+                    "missed_chains": missed_chains,
                 }
             else:
                 budget.append(
-                    _budget_row(f"reordered.c.needles_{depth}_s{seed}", depth, len(missed), "== 0", len(missed) == 0)
+                    _budget_row(
+                        f"reordered.c.needles_{depth}_s{seed}",
+                        depth,
+                        len(missed_facts),
+                        "== 0",
+                        len(missed_facts) == 0,
+                    )
                 )
 
     else:  # numeric

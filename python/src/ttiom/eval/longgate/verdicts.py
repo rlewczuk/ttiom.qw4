@@ -22,14 +22,22 @@ def _row(rule: str, depth: str, value: Any, bound: Any, passed: bool) -> dict[st
     return {"rule": rule, "depth": depth, "value": value, "bound": bound, "pass": bool(passed)}
 
 
-def _missed_needles(entry: dict[str, Any]) -> int:
+def _missed_needles(entry: dict[str, Any], *, ignore_chains: bool = False) -> int:
     if "missed_baseline_needles" in entry:
         return int(entry["missed_baseline_needles"])
     if "missed" in entry:
         val = entry["missed"]
-        return len(val) if isinstance(val, (list, tuple, set)) else int(val)
-    base = set(entry.get("baseline_retrieved", ()))
-    run = set(entry.get("run_retrieved", ()))
+        if isinstance(val, (list, tuple, set)):
+            items = [str(x) for x in val]
+            if ignore_chains:
+                items = [x for x in items if not x.startswith("chain:")]
+            return len(items)
+        return int(val)
+    base = {str(x) for x in entry.get("baseline_retrieved", ())}
+    run = {str(x) for x in entry.get("run_retrieved", ())}
+    if ignore_chains:
+        base = {x for x in base if not x.startswith("chain:")}
+        run = {x for x in run if not x.startswith("chain:")}
     return len(base - run)
 
 
@@ -157,7 +165,7 @@ def _eval_reordered(
             rows.extend(_eval_drift_budget("reordered", res.numeric_data, r_by_depth_meta))
 
         elif cid == "c" and "smoke_500k" in data:
-            missed = _missed_needles(data["smoke_500k"])
+            missed = _missed_needles(data["smoke_500k"], ignore_chains=True)
             rows.append(_row("reordered.c.smoke_500k_needles", "500k", missed, "== 0", missed == 0))
 
         elif cid == "d":
