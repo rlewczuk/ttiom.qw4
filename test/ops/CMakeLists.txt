@@ -695,3 +695,22 @@ ttiom_add_test(NAME op_expert_down_host COMMAND test_ops_expert_down --test-suit
 # Device tests: Qwen4 shape, M_live, G buckets, mixed/all-pad, Direct16c L1==DRAM bitwise, fresh-L1 trace, validation.
 ttiom_add_test(NAME op_expert_down_device COMMAND test_ops_expert_down --test-suite=device LABEL device
                TIMEOUT 180)
+
+# route_topk (015-QW4-PERF/MOE/OP-ROUTE-TOPK): 1-row exact device top-8 routing, slot translation, b_tables, picks_out.
+add_executable(test_ops_route_topk
+        test_route_topk.cpp
+)
+
+target_include_directories(test_ops_route_topk
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_route_topk
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_qwen4_testkit
+)
+
+# Device tests: validation, picks_out, b_tables, refdata s1/l1 parity, trace replay, zero-alloc, program cache.
+ttiom_add_test(NAME op_route_topk_device COMMAND test_ops_route_topk LABEL device TIMEOUT 180)

@@ -112,6 +112,7 @@
 #include "ttiom/ops/bfp4_expert_gate_up.hpp"
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/expert_down.hpp"
+#include "ttiom/ops/route_topk.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #if __has_include("ttiom/ops/bfp4_slot_matmul.hpp")
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
@@ -5860,6 +5861,104 @@ void add_expert_down(Table& t) {
     }
 }
 
+void add_route_topk(Table& t) {
+    using ttiom::ops::route_topk;
+    using ttiom::ops::RouteTopkBTable;
+    using ttiom::ops::RouteTopkConfig;
+
+    constexpr int kReps = 200;
+    constexpr std::uint32_t kLayers = 41U;
+    constexpr std::uint32_t kExperts = 256U;
+    constexpr std::uint32_t kGroups = 8U;
+
+    struct RouteSpec {
+        std::string name;
+        bool with_b_tables;
+        bool clear_unused_rows;
+        std::uint32_t eligible;
+    };
+
+    const std::vector<RouteSpec> specs = {
+        {"route_topk/g8-b-tables", true, false, 1U},
+        {"route_topk/g8-b-tables-clear", true, true, 1U},
+        {"route_topk/picks-only", false, false, 1U},
+        {"route_topk/noop-ineligible", true, false, 0U},
+    };
+
+    for (const auto& s : specs) {
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = kReps,
+            .bytes = 0.0,
+            .make = [s](ttnn::MeshDevice& dev) -> Case {
+                std::mt19937 rng(20261220U);
+                std::uniform_real_distribution<float> dist(1e-5F, 1.0F);
+                std::vector<float> probs_host(std::size_t{R} * kExperts, 0.0F);
+                for (std::uint32_t c = 0; c < kExperts; ++c) {
+                    probs_host[c] = dist(rng);
+                }
+                std::vector<std::uint16_t> smap_host(std::size_t{kLayers} * kExperts);
+                for (std::uint32_t l = 0; l < kLayers; ++l) {
+                    for (std::uint32_t e = 0; e < kExperts; ++e) {
+                        smap_host[std::size_t{l} * kExperts + e] = static_cast<std::uint16_t>((e * 37U + l) % kExperts);
+                    }
+                }
+                const tt::tt_metal::TensorSpec probs_sp(
+                    ttnn::Shape({1, 1, R, kExperts}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
+                const tt::tt_metal::TensorSpec live_sp(
+                    ttnn::Shape({1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const tt::tt_metal::TensorSpec smap_sp(
+                    ttnn::Shape({kLayers, kExperts}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const tt::tt_metal::TensorSpec elig_sp(
+                    ttnn::Shape({kLayers}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const tt::tt_metal::TensorSpec picks_sp(
+                    ttnn::Shape({kLayers, 1, 16}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const tt::tt_metal::TensorSpec idx_sp(
+                    ttnn::Shape({1, 1, 1, kGroups}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const tt::tt_metal::TensorSpec gw_sp(
+                    ttnn::Shape({1, kGroups, R, 1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
+
+                const Tensor probs = Tensor::from_vector(probs_host, probs_sp, &dev);
+                const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{1U}, live_sp, &dev);
+                const Tensor slot_map = Tensor::from_vector(smap_host, smap_sp, &dev);
+                const Tensor eligibility =
+                    Tensor::from_vector(std::vector<std::uint32_t>(kLayers, s.eligible), elig_sp, &dev);
+                const Tensor picks_out =
+                    Tensor::from_vector(std::vector<std::uint32_t>(std::size_t{kLayers} * 16U, 0U), picks_sp, &dev);
+
+                std::optional<RouteTopkBTable> bt;
+                if (s.with_b_tables) {
+                    const Tensor idx = Tensor::from_vector(std::vector<std::uint16_t>(kGroups, 0xFFFFU), idx_sp, &dev);
+                    const Tensor gw =
+                        Tensor::from_vector(std::vector<float>(std::size_t{kGroups} * R, 0.0F), gw_sp, &dev);
+                    bt = RouteTopkBTable{
+                        .idx = idx,
+                        .group_weights = gw,
+                        .pad_with_last = false,
+                        .clear_unused_rows = s.clear_unused_rows,
+                    };
+                }
+                const RouteTopkConfig cfg{.layer = 5U};
+                return Case{.run = [=] { route_topk(probs, live_rows, slot_map, eligibility, picks_out, bt, cfg); }};
+            },
+        });
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -5873,6 +5972,7 @@ Table benches() {
     add_qsa_proj(t);
     add_qsa_scan(t);
     add_qsa_topk(t);
+    add_route_topk(t);
     add_gr_down(t);
     add_gr_site_deferred(t);
     add_gr_up_mix(t);

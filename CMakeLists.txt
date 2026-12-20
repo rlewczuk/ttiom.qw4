@@ -159,6 +159,7 @@ add_subdirectory(src/ops/qsa_prep)
 add_subdirectory(src/ops/qsa_proj)
 add_subdirectory(src/ops/qsa_scan)
 add_subdirectory(src/ops/qsa_topk)
+add_subdirectory(src/ops/route_topk)
 add_subdirectory(src/ops/slot_sum)
 
 add_executable(ttiom
