@@ -629,3 +629,24 @@ ttiom_add_test(NAME op_bfp4_expert_down_host COMMAND test_ops_bfp4_expert_down -
 # Device tests: Qwen4 accuracy/parity, HiFi2==LoFi, cancellation order, G buckets, M_live, Direct16c L1, trace, validation.
 ttiom_add_test(NAME op_bfp4_expert_down_device COMMAND test_ops_bfp4_expert_down --test-suite=device LABEL device
                TIMEOUT 180)
+
+# bfp4_expert_gate_up (015-QW4-PERF/CARD-FORMAT/OP-BFP4-EXPERT-GATE-UP): fused native Bfp4_b paired gate+up + SwiGLU.
+add_executable(test_ops_bfp4_expert_gate_up
+        test_bfp4_expert_gate_up.cpp
+)
+
+target_include_directories(test_ops_bfp4_expert_gate_up
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_bfp4_expert_gate_up
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_bfp4_expert_gate_up_host COMMAND test_ops_bfp4_expert_gate_up --test-suite=host LABEL host)
+# Device tests for bfp4_expert_gate_up: Qwen4 accuracy, HiFi2==LoFi, G buckets, M_live, Direct16c L1, trace, validation.
+ttiom_add_test(NAME op_bfp4_expert_gate_up_device COMMAND test_ops_bfp4_expert_gate_up --test-suite=device LABEL device
+               TIMEOUT 180)

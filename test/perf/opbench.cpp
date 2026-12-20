@@ -108,7 +108,14 @@
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/bfp4_expert_down.hpp"
+#include "ttiom/ops/bfp4_expert_gate_up.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
+#if __has_include("ttiom/ops/bfp4_slot_matmul.hpp")
+#include "ttiom/ops/bfp4_slot_matmul.hpp"
+#define TTIOM_OPBENCH_HAS_BFP4_SLOT_MATMUL 1
+#else
+#define TTIOM_OPBENCH_HAS_BFP4_SLOT_MATMUL 0
+#endif
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gdn_proj.hpp"
 #include "ttiom/ops/head_topk.hpp"
@@ -3493,6 +3500,113 @@ void add_bfp4_hot(Table& t) {
     }
 }
 
+void add_bfp4_expert_gate_up(Table& t) {
+    constexpr std::uint32_t kK = 2048U;
+    constexpr std::uint32_t kN = 512U;
+    constexpr std::uint32_t kS = 64U;
+    constexpr std::uint32_t kP = (kK / 32U) * (kN / 32U);
+    constexpr double kPerGroupBytes = 2.0 * double(kP) * 576.0;  // gate + up (1,179,648 B; 9.44 MB at G = 8)
+
+    struct BenchCfg {
+        std::uint32_t g;
+        std::uint32_t m_live;
+        bool l1_x;
+    };
+    const BenchCfg cfgs[] = {
+        {8U, 1U, false},
+        {8U, 1U, true},
+        {8U, 4U, false},
+        {8U, 4U, true},
+        {32U, 1U, false},
+        {32U, 1U, true},
+        {32U, 4U, false},
+        {32U, 4U, true},
+    };
+    for (const BenchCfg& bc : cfgs) {
+        const auto make = [=](ttnn::MeshDevice& d) {
+            const Tensor w_gate = zeros(d, {1U, kS, kP, 144U}, DataType::UINT32, Layout::ROW_MAJOR);
+            const Tensor w_up = zeros(d, {1U, kS, kP, 144U}, DataType::UINT32, Layout::ROW_MAJOR);
+            const std::vector<std::uint32_t> active = mx_spread(bc.g, kS);
+            const std::vector<std::uint16_t> idx_u16(active.begin(), active.end());
+            const Tensor idx =
+                Tensor::from_vector(idx_u16, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1U, 1U, 1U, bc.g}), &d);
+            const Tensor wgt = zeros(d, {1U, bc.g, R, 1U}, DataType::FLOAT32);
+            const Tensor x_dram = zeros(d, {1U, 1U, R, kK}, DataType::BFLOAT16);
+            const Tensor x = bc.l1_x ? ttnn::to_memory_config(
+                                           x_dram,
+                                           ttiom::ops::gr_up_mix_output_l1_memory_config(
+                                               ttiom::ops::dense_stream_device_info(d), DataType::BFLOAT16))
+                                     : x_dram;
+            const Tensor h_out = zeros(d, {1U, bc.g, R, kN}, DataType::BFLOAT16);
+            const Tensor live = Tensor::from_vector(
+                std::vector<std::uint32_t>{bc.m_live},
+                mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U, 1U, 1U, 1U}),
+                &d);
+            const ttiom::ops::Bfp4ExpertGateUpConfig cfg{
+                .swiglu_limit = 0.0f,
+                .fidelity = MathFidelity::LoFi,
+                .m_live = bc.m_live,
+            };
+            return Case{.run = [=] { ttiom::ops::bfp4_expert_gate_up(x, w_gate, w_up, idx, wgt, h_out, cfg, live); }};
+        };
+        t.push_back(
+            {std::format("bfp4_expert_gate_up/g{}-m{}-{}", bc.g, bc.m_live, bc.l1_x ? "l1" : "dram"),
+             20,
+             double(bc.g) * kPerGroupBytes,
+             make,
+             bc.g * R});
+    }
+
+    // Paired unfused baseline: 2x bfp4_slot_matmul (when available; else 2x indexed BFLOAT4_B sparse_matmul) +
+    // FP32 SwiGLU * group_weights -> BF16 h.
+    for (const std::uint32_t g : {8U, 32U}) {
+        const auto make = [=](ttnn::MeshDevice& d) {
+            const std::vector<std::uint32_t> active = mx_spread(g, kS);
+            const std::vector<std::uint16_t> idx_u16(active.begin(), active.end());
+            const Tensor idx =
+                Tensor::from_vector(idx_u16, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1U, 1U, 1U, g}), &d);
+            const Tensor x = zeros(d, {1U, 1U, R, kK}, DataType::BFLOAT16);
+            const Tensor wgt = zeros(d, {1U, g, R, 1U}, DataType::FLOAT32);
+            const Tensor gate32 = zeros(d, {1U, g, R, kN}, DataType::FLOAT32);
+            const Tensor up32 = zeros(d, {1U, g, R, kN}, DataType::FLOAT32);
+            const Tensor h_out = zeros(d, {1U, g, R, kN}, DataType::BFLOAT16);
+#if TTIOM_OPBENCH_HAS_BFP4_SLOT_MATMUL
+            const Tensor w_gate = zeros(d, {1U, kS, kP, 144U}, DataType::UINT32, Layout::ROW_MAJOR);
+            const Tensor w_up = zeros(d, {1U, kS, kP, 144U}, DataType::UINT32, Layout::ROW_MAJOR);
+            return Case{.run = [=] {
+                using ttnn::operations::unary::EltwiseUnaryWithParam;
+                using ttnn::operations::unary::UnaryOpType;
+                ttiom::ops::bfp4_slot_matmul(ttiom::ops::SlotMode::grouped, x, w_gate, idx, gate32, MathFidelity::LoFi);
+                ttiom::ops::bfp4_slot_matmul(ttiom::ops::SlotMode::grouped, x, w_up, idx, up32, MathFidelity::LoFi);
+                const EltwiseUnaryWithParam gate_acts[] = {{UnaryOpType::SILU}};
+                ttnn::multiply(gate32, up32, DataType::FLOAT32, std::nullopt, gate32, {}, gate_acts, {});
+                ttnn::multiply(gate32, wgt, DataType::FLOAT32, std::nullopt, gate32);
+                ttnn::typecast(gate32, DataType::BFLOAT16, std::nullopt, h_out);
+            }};
+#else
+            const Bfp4Slots w_gate = make_bfp4_slots(d, kN, kK, kS);
+            const Bfp4Slots w_up = make_bfp4_slots(d, kN, kK, kS);
+            const Tensor mask = mx_mask_tensor(d, active, kS);
+            const PageView gate_nd = bfp4_nd_view(gate32, {1U, 1U, 1U, g, R, kN}, Layout::TILE, DataType::FLOAT32);
+            const PageView up_nd = bfp4_nd_view(up32, {1U, 1U, 1U, g, R, kN}, Layout::TILE, DataType::FLOAT32);
+            const auto pcfg = bfp4_prog_cfg(d, 1U, kN / 32U, 1U, 8U);
+            const auto ccfg = bfp4_compute_cfg(d, false);
+            return Case{.run = [=] {
+                using ttnn::operations::unary::EltwiseUnaryWithParam;
+                using ttnn::operations::unary::UnaryOpType;
+                call_bfp4_sparse(x, w_gate.view, mask, pcfg, false, DataType::FLOAT32, ccfg, gate_nd.view, idx);
+                call_bfp4_sparse(x, w_up.view, mask, pcfg, false, DataType::FLOAT32, ccfg, up_nd.view, idx);
+                const EltwiseUnaryWithParam gate_acts[] = {{UnaryOpType::SILU}};
+                ttnn::multiply(gate32, up32, DataType::FLOAT32, std::nullopt, gate32, {}, gate_acts, {});
+                ttnn::multiply(gate32, wgt, DataType::FLOAT32, std::nullopt, gate32);
+                ttnn::typecast(gate32, DataType::BFLOAT16, std::nullopt, h_out);
+            }};
+#endif
+        };
+        t.push_back({std::format("bfp4_expert_gate_up/unfused-g{}", g), 20, double(g) * kPerGroupBytes, make, g * R});
+    }
+}
+
 void add_dense_stream(Table& t) {
     using ttiom::ops::dense_stream;
     using ttiom::ops::dense_stream_device_info;
@@ -5501,6 +5615,7 @@ Table benches() {
     add_bfp8_slot_matmul(t);
     add_bfp4_hot(t);
     add_bfp4_expert_down(t);
+    add_bfp4_expert_gate_up(t);
     add_qsa_attention(t);
     add_gdn_step(t);
     add_qwen_narrow(t);
