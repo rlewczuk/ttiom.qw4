@@ -65,8 +65,9 @@ public:
         }
         return kPickWrites;
     }
-    int variants(int /*layer*/) const override { return w_.hot_variants; }
+    int variants(int layer) const override { return w_.hot_variants_of ? w_.hot_variants_of(layer) : w_.hot_variants; }
     int variant(int layer) const override { return written_32_.contains(layer) ? w_.hot_variant : 0; }
+    void invalidate_compact(int layer) override { w_.invalidated_compact.push_back(layer); }
     void enqueue(
         int layer, const SlotTensors&, const ttnn::Tensor& x, ttnn::Tensor& out, int set, int variant) override {
         const int R = static_cast<int>(x.logical_shape()[-2]);
@@ -257,6 +258,11 @@ public:
     const SlotTensors& slots(int) const override { return none_; }
     std::vector<placement::Result> commit() override {
         w_.add("commit");
+        if (!w_.cache_commit_results.empty()) {
+            std::vector<placement::Result> r = std::move(w_.cache_commit_results.front());
+            w_.cache_commit_results.pop_front();
+            return r;
+        }
         if (!w_.commit_results) {
             return {};
         }
@@ -279,7 +285,10 @@ public:
     }
     void pause_writes() override { w_.add("pause"); }
     void resume_writes() override { w_.add("resume"); }
-    void start_initial_load(std::function<void(const InitialLoadReport&)>) override { w_.add("start_initial_load"); }
+    void start_initial_load(std::function<void(const InitialLoadReport&)> done) override {
+        w_.add("start_initial_load");
+        w_.initial_load_done = std::move(done);
+    }
     void wait_initial_load() override { w_.add("wait_initial_load"); }
     void freeze() override { w_.add("freeze"); }
     ExpertCache* real() override { return nullptr; }
@@ -468,6 +477,20 @@ public:
     void wait_device() override {
         w_.add("wait_device");
         sleep_ms(w_.wait_device_ms);
+    }
+    const ttnn::Tensor* slot_map() const override { return nullptr; }
+    const ttnn::Tensor* eligibility() const override { return nullptr; }
+    void write_slot_map_row(int layer, std::span<const std::uint16_t> row) override {
+        REQUIRE(row.size() == 256);
+        SlotMapWrite w{.layer = layer, .row = {}};
+        std::copy(row.begin(), row.end(), w.row.begin());
+        w_.slot_map_writes.push_back(w);
+    }
+    void write_eligibility(std::span<const std::uint32_t> flags) override {
+        REQUIRE(flags.size() == 41);
+        std::array<std::uint32_t, 41> copy{};
+        std::copy(flags.begin(), flags.end(), copy.begin());
+        w_.eligibility_writes.push_back(copy);
     }
 
 private:
@@ -715,7 +738,7 @@ public:
         w_.hot_sums = chunk_sets;
         return std::make_unique<FakeDeviceWork>(w_, decode_rows, chunk_tokens, chunk_sets);
     }
-    placement::TraceDims dims() const override { return {.layers = kLayers, .experts = 384, .picks = kK}; }
+    placement::TraceDims dims() const override { return {.layers = kLayers, .experts = w_.experts, .picks = kK}; }
     std::vector<placement::Drive> drives() const override { return w_.drives; }
     placement::IoSnapshot io() override { return {.queued = w_.io_queued, .drive_rate_bps = w_.io_rates}; }
     placement::CardBudget budgets() override {
@@ -993,14 +1016,17 @@ const std::filesystem::path& scratch_dir() {
     return dir.path;
 }
 
-placement::UsageProfile load_profile() {
-    const std::filesystem::path shipped = scratch_dir() / "usage-profile.shipped";
+placement::UsageProfile load_profile(std::uint16_t experts) {
+    const std::string suffix = experts == 384 ? "" : "-" + std::to_string(experts);
+    const std::filesystem::path shipped = scratch_dir() / ("usage-profile" + suffix + ".shipped");
     if (!std::filesystem::exists(shipped)) {
-        test::placement::write_file(shipped, test::placement::ProfileFile{}.bytes());
+        test::placement::ProfileFile pf;
+        pf.experts = experts;
+        test::placement::write_file(shipped, pf.bytes());
     }
     return placement::UsageProfile::load(
         {.shipped = shipped,
-         .learned = scratch_dir() / "usage-profile.learned",
+         .learned = scratch_dir() / ("usage-profile" + suffix + ".learned"),
          .read_only = true,
          .shipped_only = false});
 }

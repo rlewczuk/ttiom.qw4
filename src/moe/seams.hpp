@@ -40,6 +40,7 @@ public:
         int layer, int R, std::span<const HotPick> picks, int set, std::uint64_t* bytes = nullptr) = 0;
     virtual int variants(int layer) const = 0;  // the 32-row shape's, after allocate_scan
     virtual int variant(int layer) const = 0;   // the last 32-row write_picks' choice
+    virtual void invalidate_compact(int /*layer*/) {}
     virtual void enqueue(
         int layer, const SlotTensors& slots, const ttnn::Tensor& x, ttnn::Tensor& out, int set, int variant) = 0;
 };
@@ -136,6 +137,10 @@ public:
     virtual void combine(int R, int chunk, ttnn::Tensor& out) = 0;  // device: out = Hot sum + tilized staging, one add
     virtual void copy_hot(int R, int chunk, ttnn::Tensor& out) { combine(R, chunk, out); }  // device: out = Hot sum
     virtual void wait_device() = 0;  // host: CQ0's work so far has finished
+    virtual const ttnn::Tensor* slot_map() const = 0;
+    virtual const ttnn::Tensor* eligibility() const = 0;
+    virtual void write_slot_map_row(int layer, std::span<const std::uint16_t> row) = 0;
+    virtual void write_eligibility(std::span<const std::uint32_t> flags) = 0;
 };
 
 // Made once; prepare() asks it for the rest in the order of docs/architecture.md § 4.3 item 4.

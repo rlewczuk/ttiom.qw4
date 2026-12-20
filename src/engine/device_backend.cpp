@@ -218,6 +218,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.gdn_fuse = c.get_string("qwen4.gdn_fuse");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
     p.dense.head_shortlist_rescore = c.get_string("qwen4.head.shortlist_rescore");
+    p.dense.moe_fast_path = c.get_bool("moe.fast_path");
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
     p.device.command_queues = 2;
@@ -260,6 +261,7 @@ DeviceParams device_params(const Config& c) {
         .shipped_only = p.placement.profile.shipped_only};
     p.moe.reproducible = c.get_bool("reproducible");
     p.moe.all_cold = p.moe.reproducible && c.get_string("moe.reproducible_tier") == "host";
+    p.moe.fast_path = p.dense.moe_fast_path;
     p.moe.overlap = true;
     p.moe.decode_spin_us = static_cast<int>(c.get_int("host.decode_spin_us"));
     p.moe.host_fill = c.get_bool("moe.host_fill");

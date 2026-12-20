@@ -69,6 +69,10 @@ struct ColdWrite {
     int R, first_row, rows;
     bool zero;
 };
+struct SlotMapWrite {
+    int layer;
+    std::array<std::uint16_t, 256> row;
+};
 struct ObservedStep {  // a LayerStep's copy
     std::uint32_t session;
     placement::Phase phase;
@@ -103,18 +107,20 @@ struct World {
     mutable std::mutex log_m;
 
     // Configuration.
+    std::uint16_t experts = 384;
     std::function<int(int layer, int expert)> slot = [](int, int) { return -1; };
     std::uint64_t cache_bytes = 1'000'000;
     int wait_device_ms = 0;
-    int cold_run_ms = 0;            // FakeCold's wait sleeps this long
-    int throw_write_picks_at = -1;  // FakeHot's write_picks throws at this layer
-    int hot_variants = 1;           // FakeHot's variants, every layer
-    int hot_variant = 0;            // FakeHot's variant of a layer after a 32-row write_picks of it (0 before)
-    int drafter_hot_variants = 2;   // FakeDrafterHot's variants
-    int drafter_hot_variant = 1;    // FakeDrafterHot's variant after write_picks
-    int throw_observe_at = -1;      // RecordingPolicy's observe throws at this layer
-    bool throw_apply = false;       // FakeCache's apply throws std::invalid_argument, after it logged "apply"
-    int throw_cold_start_at = -1;   // FakeCold's start throws std::invalid_argument at this layer, before y is written
+    int cold_run_ms = 0;                              // FakeCold's wait sleeps this long
+    int throw_write_picks_at = -1;                    // FakeHot's write_picks throws at this layer
+    int hot_variants = 1;                             // FakeHot's variants, every layer
+    std::function<int(int layer)> hot_variants_of{};  // optional per-layer override for FakeHot::variants
+    int hot_variant = 0;           // FakeHot's variant of a layer after a 32-row write_picks of it (0 before)
+    int drafter_hot_variants = 2;  // FakeDrafterHot's variants
+    int drafter_hot_variant = 1;   // FakeDrafterHot's variant after write_picks
+    int throw_observe_at = -1;     // RecordingPolicy's observe throws at this layer
+    bool throw_apply = false;      // FakeCache's apply throws std::invalid_argument, after it logged "apply"
+    int throw_cold_start_at = -1;  // FakeCold's start throws std::invalid_argument at this layer, before y is written
     std::function<std::chrono::steady_clock::time_point()> now = [] { return std::chrono::steady_clock::now(); };
     std::uint32_t next_result_id = 1;  // each commit() returns one Result with the next id
     bool commit_results = true;
@@ -129,6 +135,8 @@ struct World {
     std::vector<placement::Drive> drives{};
     std::array<std::uint64_t, 3> io_queued{};
     std::vector<double> io_rates{};
+    std::deque<std::vector<placement::Result>> cache_commit_results{};
+    std::function<void(const InitialLoadReport&)> initial_load_done{};
     // FakeHost's commit() returns the front entry (then drops it), else nothing.
     std::deque<std::vector<placement::Result>> host_commit_results{};
     std::vector<placement::ExpertRef> host_transients{};  // FakeHost's transients()
@@ -188,6 +196,7 @@ struct World {
     std::optional<placement::CardPlacement> cache_placement;
     std::vector<WritePicks> write_picks;
     std::vector<WritePicks> drafter_write_picks;
+    std::vector<int> invalidated_compact;
     // FakeDeviceWork's Hot sums by address, as (R, chunk); FakeHot's enqueues with the Hot sum each wrote ((-1, -1):
     // another tensor).
     std::map<const ttnn::Tensor*, std::pair<int, int>> hot_sum_of;
@@ -195,6 +204,8 @@ struct World {
     std::vector<Enqueue> drafter_enqueues;
     std::vector<ColdRun> cold_runs;
     std::vector<ColdWrite> cold_writes;
+    std::vector<SlotMapWrite> slot_map_writes;
+    std::vector<std::array<std::uint32_t, 41>> eligibility_writes;
     std::map<int, std::vector<float>> staging;  // per R: the Cold staging's host mirror
     std::vector<placement::Decisions> applied;
     std::vector<std::vector<cache::HostCopy>> applied_copies;  // FakeCache's apply, beside applied
@@ -255,7 +266,7 @@ placement::CardPlacement placement_of(std::vector<std::uint16_t> slots);
 placement::CardPlacement uniform(std::uint16_t slots, std::size_t layers = kLayers);
 
 // A Usage Profile over a test-written shipped file of zeros, counting in memory (read_only).
-placement::UsageProfile load_profile();
+placement::UsageProfile load_profile(std::uint16_t experts = 384);
 // <temp>/ttiom-moe-<pid>/, removed at exit.
 const std::filesystem::path& scratch_dir();
 

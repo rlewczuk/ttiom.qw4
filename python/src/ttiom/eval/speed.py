@@ -112,6 +112,8 @@ _NOT_SUMMED = (
     "resident_layers",
     "resident_layers_min",
     "resident_experts",
+    "fast_layers",
+    "fast_layers_min",
 )
 
 

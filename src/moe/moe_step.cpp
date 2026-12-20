@@ -34,6 +34,12 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr int kMaxPasses = 8;
 constexpr int kSessions = 32;  // docs/architecture.md § 8.1: Session indices 0..31
+constexpr int kSlotMapLayers = 41;
+constexpr int kBackboneLayers = 40;
+constexpr int kSlotMapExperts = 256;
+constexpr std::uint16_t kColdSlot = 0xFFFF;
+constexpr std::size_t kSlotMapRowBytes = static_cast<std::size_t>(kSlotMapExperts) * sizeof(std::uint16_t);
+constexpr std::size_t kEligibilityBytes = static_cast<std::size_t>(kSlotMapLayers) * sizeof(std::uint32_t);
 // A wave read the Host Cache or the Reader refused: settled as failed, no byte read.
 constexpr reader::ReadResult kRefusedRead{
     .ticket = 0, .status = reader::ReadResult::Status::failed, .bytes = 0, .queue_ms = 0.0, .read_ms = 0.0};
@@ -182,6 +188,15 @@ struct MoeStep::Impl {
     };
     std::map<std::uint32_t, Applied> promotions;
     std::vector<placement::ExpertRef> tick_transients;  // the Host Cache's at the tick: what Tick.transients views
+
+    // Device slot map generation tracking and Fast-path Layer eligibility (015-QW4-PERF/MOE/SLOT-MAP).
+    std::array<std::uint64_t, kBackboneLayers> layer_gen{};
+    std::array<std::uint64_t, kBackboneLayers> uploaded_gen{};
+    std::array<std::uint32_t, kSlotMapLayers> eligibility{};
+    std::array<std::uint32_t, kSlotMapLayers> uploaded_eligibility{};
+    std::array<std::uint16_t, kSlotMapExperts> slot_map_row{};
+    std::vector<int> pending_evict_layers;
+    std::atomic<bool> initial_load_done{false};
 
     bool cold_started = false;         // route() (or cold() with overlap off) started the layer's Cold job
     bool streaming = false;            // the layer is a chunk step's: its reads go through the ordered issue
@@ -352,6 +367,7 @@ struct MoeStep::Impl {
         if (options.all_cold && !fixed()) {
             throw std::invalid_argument("MoeStep: all_cold needs reproducible or forced");
         }
+        layer_gen.fill(1);
     }
     ~Impl() {
         closing.store(true);
@@ -730,39 +746,104 @@ struct MoeStep::Impl {
                 options.host_residents(host->resident_digest());
             }
             follow_duplicates(r);
+            for (const int l : pending_evict_layers) {
+                ++layer_gen[static_cast<std::size_t>(l)];
+            }
+            pending_evict_layers.clear();
+            if (initial_load_done.exchange(false, std::memory_order_acquire)) {
+                bump_all_layer_gens();
+            }
             results.insert(results.end(), h.begin(), h.end());  // both caches' Results reach the next tick
         }
-        if (bd() != nullptr) {
-            std::uint64_t full_layers = 0;
-            std::uint64_t total_experts = 0;
-            ExpertCache* real_cache = c.real();
-            for (int l = 0; l < dims.layers; ++l) {
-                std::uint64_t layer_res = 0;
-                if (real_cache != nullptr) {
-                    for (const int slot : real_cache->residency(l)) {
-                        if (slot >= 0) {
-                            ++layer_res;
-                        }
-                    }
-                } else {
-                    for (int e = 0; e < dims.experts; ++e) {
-                        if (c.slot(l, e) >= 0) {
-                            ++layer_res;
-                        }
-                    }
-                }
-                total_experts += layer_res;
-                if (layer_res == static_cast<std::uint64_t>(dims.experts)) {
-                    ++full_layers;
-                }
-            }
-            perf::count_residency(bd(), full_layers, total_experts);
-        }
+        sync_slot_map_and_eligibility(c, s);
         pending.reset();
         std::fill(timings.begin(), timings.end(), placement::LayerTiming{});
         sw = Sweep{};
         sw.routed.assign(dims.layers, 0);
         union_in.reset();
+    }
+
+    void bump_all_layer_gens() {
+        const int n = std::min<int>(dims.layers, kBackboneLayers);
+        for (int l = 0; l < n; ++l) {
+            ++layer_gen[static_cast<std::size_t>(l)];
+        }
+    }
+
+    void sync_slot_map_and_eligibility(moe::CacheSeam& c, const dense::Step& s) {
+        const dense::Mode row0_mode = !s.modes.empty() ? s.modes[0] : s.mode;
+        const bool step_eligible = options.fast_path && !options.all_cold &&
+                                   options.skip.candidates == SkipCandidates::off && row0_mode == dense::Mode::Decode &&
+                                   step_rows == 1 && dims.experts <= kSlotMapExperts;
+        std::uint64_t full_layers = 0;
+        std::uint64_t total_experts = 0;
+        std::uint64_t fast_count = 0;
+        ExpertCache* real_cache = c.real();
+        const int copy_experts = std::min<int>(dims.experts, kSlotMapExperts);
+        eligibility.fill(0U);
+        for (int l = 0; l < dims.layers; ++l) {
+            const bool dirty = l < kBackboneLayers &&
+                               layer_gen[static_cast<std::size_t>(l)] != uploaded_gen[static_cast<std::size_t>(l)];
+            if (dirty) {
+                slot_map_row.fill(kColdSlot);
+            }
+            std::uint64_t layer_res = 0;
+            if (real_cache != nullptr) {
+                const std::span<const int> res = real_cache->residency(l);
+                for (int e = 0; e < dims.experts; ++e) {
+                    const int slot = res[static_cast<std::size_t>(e)];
+                    if (slot >= 0) {
+                        ++layer_res;
+                    }
+                    if (dirty && e < copy_experts) {
+                        slot_map_row[static_cast<std::size_t>(e)] =
+                            slot >= 0 ? static_cast<std::uint16_t>(slot) : kColdSlot;
+                    }
+                }
+            } else {
+                for (int e = 0; e < dims.experts; ++e) {
+                    const int slot = c.slot(l, e);
+                    if (slot >= 0) {
+                        ++layer_res;
+                    }
+                    if (dirty && e < copy_experts) {
+                        slot_map_row[static_cast<std::size_t>(e)] =
+                            slot >= 0 ? static_cast<std::uint16_t>(slot) : kColdSlot;
+                    }
+                }
+            }
+            if (dirty) {
+                {
+                    const perf::Scope w(bd(), perf::Part::sync, perf::SubPart::sync_p_write);
+                    work->write_slot_map_row(l, slot_map_row);
+                }
+                perf::count_writes(bd(), perf::Write::p, 1, kSlotMapRowBytes);
+                uploaded_gen[static_cast<std::size_t>(l)] = layer_gen[static_cast<std::size_t>(l)];
+            }
+            total_experts += layer_res;
+            const bool all_mapped = layer_res == static_cast<std::uint64_t>(dims.experts);
+            if (all_mapped) {
+                ++full_layers;
+            }
+            if (l < kBackboneLayers) {
+                const bool eligible = step_eligible && placement.slots[static_cast<std::size_t>(l)] == dims.experts &&
+                                      all_mapped && hot->variants(l) > 1;
+                eligibility[static_cast<std::size_t>(l)] = eligible ? 1U : 0U;
+                if (eligible) {
+                    ++fast_count;
+                }
+            }
+        }
+        if (eligibility != uploaded_eligibility) {
+            {
+                const perf::Scope w(bd(), perf::Part::sync, perf::SubPart::sync_p_write);
+                work->write_eligibility(eligibility);
+            }
+            perf::count_writes(bd(), perf::Write::p, 1, kEligibilityBytes);
+            uploaded_eligibility = eligibility;
+        }
+        perf::count_residency(bd(), full_layers, total_experts);
+        perf::count_fast_layers(bd(), fast_count);
     }
 
     // A Result ends its copy's upload: the slot is unpinned before the Host Cache's commit (§ 10.2, Tick order).
@@ -800,6 +881,9 @@ struct MoeStep::Impl {
             }
             if (r.status != placement::Result::Status::done) {
                 continue;
+            }
+            if (a.layer < kBackboneLayers) {
+                ++layer_gen[static_cast<std::size_t>(a.layer)];
             }
             host->set_hot(a.layer, a.expert, true);
             if (a.replaces >= 0) {
@@ -2139,6 +2223,9 @@ struct MoeStep::Impl {
                 }
                 for (const placement::Eviction& e : d.evict) {
                     host->set_hot(e.layer, e.expert, false);
+                    if (e.layer < kBackboneLayers) {
+                        pending_evict_layers.push_back(e.layer);
+                    }
                 }
             }
             host->apply(d);
@@ -2311,9 +2398,24 @@ struct MoeStep::Impl {
 
     void load_initial_experts(bool wait, std::function<void(const InitialLoadReport&)> done) {
         moe::CacheSeam& c = the_cache();
-        c.start_initial_load(std::move(done));
-        if (wait || fixed()) {
+        const bool blocking = wait || fixed();
+        std::function<void(const InitialLoadReport&)> cb;
+        if (blocking) {
+            cb = std::move(done);
+        } else {
+            cb = [this, done = std::move(done)](const InitialLoadReport& r) {
+                if (!closing.load(std::memory_order_acquire)) {
+                    initial_load_done.store(true, std::memory_order_release);
+                    if (done) {
+                        done(r);
+                    }
+                }
+            };
+        }
+        c.start_initial_load(std::move(cb));
+        if (blocking) {
             c.wait_initial_load();
+            bump_all_layer_gens();
         }
         if (fixed()) {
             // Reproducible Mode: both caches' initial contents are in before the first step (the fill's Results come
@@ -2395,6 +2497,28 @@ ExpertCache& MoeStep::cache() {
 }
 
 const DrafterExperts* MoeStep::drafter_experts() const { return impl_->drafter.get(); }
+
+const ttnn::Tensor* MoeStep::slot_map_tensor() const { return impl_->work ? impl_->work->slot_map() : nullptr; }
+
+const ttnn::Tensor* MoeStep::eligibility_tensor() const { return impl_->work ? impl_->work->eligibility() : nullptr; }
+
+bool MoeStep::fast_layer(int layer) const {
+    if (layer < 0 || layer >= kSlotMapLayers) {
+        throw std::out_of_range(
+            "MoeStep::fast_layer: layer " + std::to_string(layer) + " outside 0.." +
+            std::to_string(kSlotMapLayers - 1));
+    }
+    return impl_->eligibility[static_cast<std::size_t>(layer)] == 1U;
+}
+
+std::uint64_t MoeStep::layer_generation(int layer) const {
+    if (layer < 0 || layer >= kBackboneLayers) {
+        throw std::out_of_range(
+            "MoeStep::layer_generation: layer " + std::to_string(layer) + " outside 0.." +
+            std::to_string(kBackboneLayers - 1));
+    }
+    return impl_->layer_gen[static_cast<std::size_t>(layer)];
+}
 
 MoeCounters MoeStep::counters() const { return impl_->counters; }
 

@@ -268,12 +268,14 @@ json check_phase(const json& final_line, const std::string& phase) {
           "replays",
           "resident_layers_min",
           "resident_experts",
+          "fast_layers_min",
           "demand_reads",
           "demand_bytes"}) {
         CAPTURE(k);
         CHECK(p.at(k).is_number_unsigned());
     }
     CHECK(p.at("resident_layers").is_number());
+    CHECK(p.at("fast_layers").is_number());
     for (const char* k : kPhaseCounts) {
         CAPTURE(k);
         REQUIRE(p.contains(k));

@@ -35,6 +35,7 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     gr_deferred_norm_(config.gr_deferred_norm && gr_fused_),
     qsa_fused_(
         config.qsa_fused && qsa_.format.dtype == ttnn::DataType::BFLOAT8_B && precision_.qsa && precision_.indexer),
+    moe_fast_path_(config.moe_fast_path),
     head_shortlist_rescore_(config.head_shortlist_rescore),
     options_(std::move(options)) {
     if (config.gr_deferred_norm && !config.gr_fused) {

@@ -777,6 +777,27 @@ TEST_SUITE("host") {
             CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, Precision{}).qsa_fused());
         }
     }
+
+    TEST_CASE("Recipe::moe_fast_path: threads config.moe_fast_path (default false)") {
+        const ttiom::test::TempDir tmp;
+        const std::filesystem::path path = tmp.path("test_qwen4_recipe_moe_fast_path.gguf");
+        ttiom::test::GgufWriter w = make_full_writer();
+        w.add_sparse_tensor("output.weight", ttiom::gguf::Type::BF16, {2048, 248320});
+        for (int l = 0; l < 40; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            w.add_sparse_tensor(pfx + "ffn_gate_up_exps.weight", ttiom::gguf::Type::MXFP4, {2048, 1024, 256});
+            w.add_sparse_tensor(pfx + "ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, {512, 2048, 256});
+        }
+        w.write(path);
+
+        const ttiom::GgufSet gguf(path);
+        const Precision all{.hc = true, .qsa = true, .indexer = true, .router = true};
+        ttiom::dense::Config cfg;
+        CHECK_FALSE(cfg.moe_fast_path);
+        CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).moe_fast_path());
+        cfg.moe_fast_path = true;
+        CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, all).moe_fast_path());
+    }
 }
 
 TEST_SUITE("config") {

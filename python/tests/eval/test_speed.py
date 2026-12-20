@@ -223,7 +223,16 @@ def test_decode_stats_need_257_tokens():
 def test_run_breakdown_leaves_out_demand_ms_p50_and_uploading():
     # A latency, not a per-step sum: not divided by the steps; null in one run and a number in another
     # would not take a median over runs[0]'s keys.
-    phase = {"steps": 4, "total_ms": 8.0, "demand_read_ms": 2.0, "drives": []}
+    phase = {
+        "steps": 4,
+        "total_ms": 8.0,
+        "demand_read_ms": 2.0,
+        "resident_layers": 40.0,
+        "resident_layers_min": 40,
+        "fast_layers": 38.0,
+        "fast_layers_min": 36,
+        "drives": [],
+    }
     final = {
         "timings": {
             "breakdown": {

@@ -639,4 +639,43 @@ TEST_SUITE("breakdown") {
         CHECK(fb.at("non_finite") == 1);
         CHECK(fb.at("no_hint") == 2);
     }
+
+    TEST_CASE("fast_layers: counted untimed, carried through deltas, sums, and JSON") {
+        Breakdown b(fake(false));
+        ttiom::perf::count_fast_layers(&b, 10);
+        const Totals before = b.totals();
+
+        ttiom::perf::count_fast_layers(&b, 30);
+        const Totals step1 = b.totals() - before;
+        CHECK(step1.fast_steps == 1);
+        CHECK(step1.fast_layers_sum == 30);
+        CHECK(step1.fast_layers_min == 30);
+
+        const Totals mid = b.totals();
+        ttiom::perf::count_fast_layers(&b, 20);
+        const Totals step2 = b.totals() - mid;
+        CHECK(step2.fast_steps == 1);
+        CHECK(step2.fast_layers_sum == 20);
+        CHECK(step2.fast_layers_min == 20);
+
+        const Totals phase = step1 + step2;
+        CHECK(phase.fast_steps == 2);
+        CHECK(phase.fast_layers_sum == 50);
+        CHECK(phase.fast_layers_min == 20);
+
+        const Totals empty{};
+        CHECK((empty + phase).fast_layers_min == 20);
+        CHECK((phase + empty).fast_layers_min == 20);
+        CHECK((empty + empty).fast_layers_min == 0);
+        CHECK((empty - empty).fast_layers_min == 0);
+
+        ttiom::perf::count_fast_layers(nullptr, 9);
+
+        const nlohmann::json j = ttiom::engine::detail::phase_breakdown(phase, {}, 10.0);
+        CHECK(j.at("fast_layers").get<double>() == doctest::Approx(25.0));
+        CHECK(j.at("fast_layers_min") == 20);
+        const nlohmann::json je = ttiom::engine::detail::phase_breakdown(empty, {}, 10.0);
+        CHECK(je.at("fast_layers").get<double>() == doctest::Approx(0.0));
+        CHECK(je.at("fast_layers_min") == 0);
+    }
 }

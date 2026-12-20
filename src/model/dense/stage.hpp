@@ -84,6 +84,7 @@ struct StageEnv {
     // PERF § 6C host BF16 copy of lm_head.weight [vocab, hidden] when qwen4.head.shortlist_rescore != "off"; else
     // empty.
     std::span<const std::uint16_t> host_head_bf16{};
+    bool moe_fast_path = false;  // Recipe::moe_fast_path(): moe.fast_path toggle
 
     // A layer's weight by its name without "layers.L."; std::logic_error naming the layer when RecipeOptions left it
     // out, std::out_of_range when it is not in the Pack.

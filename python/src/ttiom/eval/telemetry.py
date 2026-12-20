@@ -109,7 +109,7 @@ def table(columns: list[tuple[str, dict]]) -> list[str]:
     ]
 
 
-COUNTER_FIELDS = ("replays", "readbacks", "writes", "write_bytes", "readback_bytes", "resident_layers")
+COUNTER_FIELDS = ("replays", "readbacks", "writes", "write_bytes", "readback_bytes", "resident_layers", "fast_layers")
 DEVICE_MEMORY_FIELDS = (
     "weights",
     "drafter_weights",
@@ -136,7 +136,7 @@ def step_counters(final: dict, phase: str = "decode") -> dict:
     out: dict[str, float | None] = {}
     for k in COUNTER_FIELDS:
         v = _get(final, (*bd, k))
-        if k == "resident_layers":
+        if k in ("resident_layers", "fast_layers"):
             out[k] = None if v is None or not steps else float(v)
         else:
             out[k] = _ratio(v, steps)

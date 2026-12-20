@@ -247,6 +247,8 @@ TEST_SUITE("device") {
         CHECK(p.dense.context_length == 131072);
         CHECK(p.dense.chunk_tokens == 2048);
         CHECK(p.dense.drafter_head_vocab == 98304);
+        CHECK_FALSE(p.dense.moe_fast_path);
+        CHECK_FALSE(p.moe.fast_path);
         CHECK(p.device.device_id == 0);
         CHECK(p.device.trace_region_bytes == 256 * kMiB);
         CHECK(p.device.command_queues == 2);
@@ -339,6 +341,7 @@ TEST_SUITE("device") {
             "perf.sync_segments=true",
             "qwen4.gr.fused=false",
             "qwen4.drafter.head_vocab=65536",
+            "moe.fast_path=true",
         });
         const DeviceParams p = device_params(c);
         CHECK(p.model == std::filesystem::path("/m.gguf"));
@@ -348,6 +351,8 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.dense.gr_fused);
         CHECK_FALSE(p.dense.gr_deferred_norm);
         CHECK(p.dense.drafter_head_vocab == 65536);
+        CHECK(p.dense.moe_fast_path);
+        CHECK(p.moe.fast_path);
         CHECK(p.device.device_id == 1);
         CHECK(p.reader.cards == std::vector<int>{1});
         CHECK(p.reader.calibration_file == std::filesystem::path("/tmp/cal.json"));
@@ -999,5 +1004,34 @@ TEST_SUITE("device") {
         CHECK_FALSE(sink->wants("qsa.q"));
         CHECK_FALSE(sink->wants("qsa.attn"));
         CHECK_FALSE(sink->wants("qsa.gated"));
+    }
+
+    TEST_CASE("kv_identity: moe.fast_path is Exact and excluded from kv_identity") {
+        const ttiom::test::TempDir tmp;
+        const auto gguf_path = ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf"));
+        const GgufSet single(gguf_path);
+        const std::string model_set = "model=" + gguf_path.string();
+        const DeviceParams p_off = device_params(with_sets({model_set.c_str(), "moe.fast_path=false"}));
+        const DeviceParams p_on = device_params(with_sets({model_set.c_str(), "moe.fast_path=true"}));
+        CHECK_FALSE(p_off.dense.moe_fast_path);
+        CHECK(p_on.dense.moe_fast_path);
+        const std::string id_off = ttiom::engine::kv_identity(
+            single,
+            ttiom::moe::DeviceMode::bfp4_b,
+            nullptr,
+            p_off.dense.gr_fused,
+            p_off.dense.gr_deferred_norm,
+            p_off.dense.qsa_fused,
+            p_off.dense.gdn_fuse);
+        const std::string id_on = ttiom::engine::kv_identity(
+            single,
+            ttiom::moe::DeviceMode::bfp4_b,
+            nullptr,
+            p_on.dense.gr_fused,
+            p_on.dense.gr_deferred_norm,
+            p_on.dense.qsa_fused,
+            p_on.dense.gdn_fuse);
+        CHECK(id_off == id_on);
+        CHECK(id_off.find("fast_path") == std::string::npos);
     }
 }

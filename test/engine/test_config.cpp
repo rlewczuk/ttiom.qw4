@@ -255,6 +255,7 @@ const std::set<std::string> engine_keys = {
     "moe.skip.substitute",
     "moe.skip.substitute_top",
     "moe.reproducible_tier",
+    "moe.fast_path",
     "cache.budget_mib",
     "cache.reserve_mib",
     "cache.write_kib",
@@ -791,6 +792,38 @@ TEST_SUITE("config") {
         CHECK_FALSE(reproducible_tier_inactive(with_sets({"moe.reproducible_tier=host", "reproducible=true"})));
         CHECK_FALSE(reproducible_tier_inactive(with_sets({"moe.reproducible_tier=frozen"})));
         CHECK_FALSE(reproducible_tier_inactive(d));
+    }
+
+    TEST_CASE("moe.fast_path: false by default, bool override, threads to dense::Config and MoeOptions") {
+        const Config d = with_sets({});
+        CHECK_FALSE(d.get_bool("moe.fast_path"));
+        CHECK(d.source("moe.fast_path") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["moe.fast_path"] == false);
+        CHECK(de["source"]["moe.fast_path"] == "default");
+
+        const Config t = with_sets({"moe.fast_path=true"});
+        CHECK(t.get_bool("moe.fast_path"));
+        CHECK(t.source("moe.fast_path") == Source::set);
+        const json te = event_of(t);
+        CHECK(te["config"]["moe.fast_path"] == true);
+        CHECK(te["source"]["moe.fast_path"] == "set");
+
+        for (const char* bad : {"moe.fast_path=yes", "moe.fast_path=1", "moe.fast_path=0", "moe.fast_path=abc"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "moe.fast_path");
+        }
+
+        const Config r = with_sets({"reproducible=true"});
+        CHECK_FALSE(r.get_bool("moe.fast_path"));
+        CHECK(r.source("moe.fast_path") == Source::default_value);
+
+        const auto p_default = ttiom::engine::device_params(with_sets({"model=/m.gguf"}));
+        CHECK_FALSE(p_default.dense.moe_fast_path);
+        CHECK_FALSE(p_default.moe.fast_path);
+        const auto p_on = ttiom::engine::device_params(with_sets({"model=/m.gguf", "moe.fast_path=true"}));
+        CHECK(p_on.dense.moe_fast_path);
+        CHECK(p_on.moe.fast_path);
     }
 
     TEST_CASE("qwen4.fp32 and qwen4.kv_format reach the dense config directly") {

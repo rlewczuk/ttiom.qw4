@@ -1646,6 +1646,32 @@ TEST_SUITE("device") {
         MESSAGE("256-slot v0 trace bytes: ", v0_bytes);
         CHECK(v0_bytes < std::size_t{128} * 1024);
     }
+
+    TEST_CASE("HotExpertFfn::invalidate_compact forces identical compact picks to rewrite both tables") {
+        auto& d = device();
+        HotExpertFfn ffn(d, kQwenLike, &ttiom::ops::mxfp4_matmul, 32);
+        const std::array<std::uint16_t, 3> slots = {16, 4, 0};
+        ffn.allocate_scan(slots);
+        REQUIRE(ffn.variants(0) > 1);
+        REQUIRE(ffn.variants(1) == 1);
+        REQUIRE(ffn.variants(2) == 1);
+
+        const std::vector<HotPick> picks{{0, 3, 2, 0.25F}, {0, 7, 5, 0.75F}};
+        REQUIRE(ffn.write_picks(0, 32, picks) == 2);
+        REQUIRE(ffn.variant(0) == 1);
+        REQUIRE(ffn.write_picks(0, 32, picks) == 0);
+
+        ffn.invalidate_compact(0);
+        CHECK(ffn.write_picks(0, 32, picks) == 2);
+        CHECK(ffn.variant(0) == 1);
+        CHECK(ffn.write_picks(0, 32, picks) == 0);
+
+        // No-op on layers without compact buckets; throws on out-of-range layers.
+        CHECK_NOTHROW(ffn.invalidate_compact(1));
+        CHECK_NOTHROW(ffn.invalidate_compact(2));
+        CHECK_THROWS_AS(ffn.invalidate_compact(-1), std::out_of_range);
+        CHECK_THROWS_AS(ffn.invalidate_compact(3), std::out_of_range);
+    }
 }
 
 TEST_SUITE("long") {

@@ -788,6 +788,13 @@ int HotExpertFfn::variants(int layer) const { return state_->tables(layer).varia
 
 int HotExpertFfn::variant(int layer) const { return state_->tables(layer).variant; }
 
+void HotExpertFfn::invalidate_compact(int layer) {
+    state_->tables(layer);
+    for (BucketTable& b : state_->layers[static_cast<std::size_t>(layer)].buckets) {
+        b.stage.invalidate();
+    }
+}
+
 void HotExpertFfn::enqueue(
     int layer, const SlotTensors& slots, const ttnn::Tensor& x, ttnn::Tensor& out, int set, int variant) {
     const State& s = *state_;

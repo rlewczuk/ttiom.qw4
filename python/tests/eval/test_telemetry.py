@@ -239,6 +239,8 @@ def test_step_counters_and_device_memory():
                     "resident_layers": 40.0,
                     "resident_layers_min": 40,
                     "resident_experts": 10240,
+                    "fast_layers": 38.0,
+                    "fast_layers_min": 36,
                 }
             }
         }
@@ -252,6 +254,7 @@ def test_step_counters_and_device_memory():
         "write_bytes": 10240.0,
         "readback_bytes": 5120.0,
         "resident_layers": 40.0,
+        "fast_layers": 38.0,
     }
     # Older build missing new fields -> None
     c_old = telemetry.step_counters(PRE_OFFLINE_MISS)
@@ -274,4 +277,5 @@ def test_step_counters_and_device_memory():
     assert lines[0] == "| counter | run 1 | old |"
     assert any("write_bytes" in line and "n/a" in line for line in lines)
     assert any("resident_layers" in line and "40.00" in line for line in lines)
+    assert any("fast_layers" in line and "38.00" in line for line in lines)
     assert any("free_dram" in line and "4096.0 MiB" in line for line in lines)

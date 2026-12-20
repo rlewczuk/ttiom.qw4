@@ -638,6 +638,24 @@ TEST_SUITE("host") {
         }
     }
 
+    TEST_CASE("CompactStage::invalidate forces the next identical update to rewrite idx and weights") {
+        using ttiom::HotPick;
+        using ttiom::devexp::CompactStage;
+        for (const bool pad_index : {false, true}) {
+            for (const int G : ttiom::devexp::kCompactBuckets) {
+                CAPTURE(pad_index);
+                CAPTURE(G);
+                CompactStage stage(G + 8, G, pad_index);
+                const std::vector<HotPick> picks{{0, 40, 11, 0.25F}, {5, 7, 3, 0.5F}, {0, 7, 3, 1.5F}};
+                REQUIRE(stage.update(picks) == CompactStage::Changed{.idx = true, .weights = true});
+                REQUIRE(stage.update(picks) == CompactStage::Changed{.idx = false, .weights = false});
+                stage.invalidate();
+                CHECK(stage.update(picks) == CompactStage::Changed{.idx = true, .weights = true});
+                CHECK(stage.update(picks) == CompactStage::Changed{.idx = false, .weights = false});
+            }
+        }
+    }
+
     TEST_CASE("picks outside the contract are refused") {
         using ttiom::HotPick;
         auto refused = [](const std::vector<HotPick>& picks) {

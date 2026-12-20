@@ -71,6 +71,8 @@ struct MoeOptions {
     // Cache holds, so the routed sum does not depend on its size. Only with reproducible or forced (else the
     // constructor throws std::invalid_argument).
     bool all_cold = false;
+    // moe.fast_path: enable Fast-path Layer eligibility (default false until PICK-ACCOUNTING).
+    bool fast_path = false;
     // The Host Cache fill's end, once, on the fill thread; never once the step's destruction has begun.
     std::function<void(const HostCacheLoadReport&)> host_cache_loaded{};
     // On the Step Thread, while a layer's Cold wait waits on its demand reads, a chunk step's first stream reads, or
@@ -153,6 +155,14 @@ public:
     ExpertCache& cache();  // after prepare(); std::logic_error before, and on the fakes
     // The Drafter's experts after prepare() with MoeOptions::drafter; nullptr before, without one, and on the fakes.
     const DrafterExperts* drafter_experts() const;
+    // Device-resident slot map [41, 256] UINT16 ROW_MAJOR DRAM and eligibility flags [41] UINT32 ROW_MAJOR DRAM
+    // allocated in prepare() (nullptr before prepare() and on host fakes).
+    const ttnn::Tensor* slot_map_tensor() const;
+    const ttnn::Tensor* eligibility_tensor() const;
+    // Host-side cached eligibility_[layer] == 1 for the current step (layer in 0..40; std::out_of_range outside).
+    bool fast_layer(int layer) const;
+    // Current host generation counter for Backbone layer (layer in 0..39; std::out_of_range outside).
+    std::uint64_t layer_generation(int layer) const;
     MoeCounters counters() const;
     MoeCounters counters(int session) const;
     std::span<const placement::LayerTiming> last_step() const;  // per layer, of the last step that reached end()

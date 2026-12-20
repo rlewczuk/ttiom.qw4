@@ -11,6 +11,7 @@ add_executable(test_moe_step_host
         test_moe_miss.cpp
         test_moe_skip.cpp
         test_moe_skip_step.cpp
+        test_moe_slot_map.cpp
         test_moe_step_host.cpp
         test_moe_stream.cpp
         test_moe_sweep.cpp
@@ -58,3 +59,21 @@ target_link_libraries(test_moe_waves_kernel
 )
 target_compile_definitions(test_moe_waves_kernel PRIVATE TTIOM_PLACEMENT_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/scratch")
 ttiom_add_test(NAME moe_waves_kernel COMMAND test_moe_waves_kernel LABEL host TIMEOUT 60)
+
+# SLOT-MAP device test: verifies real MoeStep slot_map [41, 256] UINT16 ROW_MAJOR DRAM, eligibility [41] UINT32
+# ROW_MAJOR DRAM, single-row Promotion/Eviction updates, Drafter row 40 identity, and fast_layers telemetry on a
+# ~1.2 MiB synthetic 2-layer x 16-expert MXFP4 GGUF.
+add_executable(test_moe_slot_map_device
+        test_moe_slot_map_device.cpp
+)
+target_include_directories(test_moe_slot_map_device
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+        ${PROJECT_SOURCE_DIR}/test/engine/support
+)
+target_link_libraries(test_moe_slot_map_device
+    PRIVATE
+        ttiom_moe_direct
+)
+ttiom_add_test(NAME moe_slot_map_device COMMAND test_moe_slot_map_device LABEL device)

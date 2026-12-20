@@ -4,9 +4,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -94,6 +96,10 @@ public:
     int groups() const { return groups_; }
     const std::vector<std::uint16_t>& idx() const { return idx_; }
     const std::vector<float>& weight_tiles() const { return tiles_; }
+    void invalidate() {
+        std::fill(idx_.begin(), idx_.end(), std::uint16_t{0xFFFE});
+        std::fill(tiles_.begin(), tiles_.end(), std::numeric_limits<float>::quiet_NaN());
+    }
 
 private:
     int slots_;

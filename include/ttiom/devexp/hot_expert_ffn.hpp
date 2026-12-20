@@ -70,6 +70,9 @@ public:
     int variants(int layer) const;
     // The variant the layer's last 32-row write_picks() chose (0 before any); enqueue() at R = 32 takes it.
     int variant(int layer) const;
+    // Invalidates the host-side compact table cache of every compact bucket of `layer`, forcing the next
+    // write_picks() on a compact variant to rewrite both idx and weights (no-op for layers with no buckets).
+    void invalidate_compact(int layer);
     // Device part (MoE hot): only enqueues device work, on the calling (step) thread; at R = 32 the same ops on the
     // same buffers whatever the picks, per variant, so DENSE captures each variant in segment B_L.
     // slots: Coded Form, [1, count, P, 272] UINT32 ROW_MAJOR per matrix (P: the matrix's pages in the hot kernel's

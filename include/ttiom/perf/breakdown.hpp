@@ -191,6 +191,10 @@ struct Totals {
     std::uint64_t residency_steps = 0;      // steps that reported residency
     std::uint64_t resident_layers_min = 0;  // min over steps (valid when residency_steps > 0)
     std::uint64_t resident_experts = 0;     // resident experts at the last step
+    // Fast-path Layer eligibility at MoeStep::begin, per step.
+    std::uint64_t fast_layers_sum = 0;  // Σ over steps of eligible Fast-path Layers
+    std::uint64_t fast_steps = 0;       // steps that reported fast_layers
+    std::uint64_t fast_layers_min = 0;  // min over steps (valid when fast_steps > 0)
     // MOE's miss path. stall_ms lies within cold_ms, so it is not in ms[] nor in sum_ms().
     double stall_ms = 0;                   // Σ per layer: the Cold wait past the job's resident work
     std::uint64_t demand_reads = 0;        // demand reads of leased Host Cache slots
@@ -256,6 +260,15 @@ inline Totals operator-(const Totals& a, const Totals& b) {
         d.resident_layers_min = 0;
     }
     d.resident_experts = d.residency_steps > 0 ? a.resident_experts : 0;
+    d.fast_layers_sum = a.fast_layers_sum - b.fast_layers_sum;
+    d.fast_steps = a.fast_steps - b.fast_steps;
+    if (d.fast_steps == 1) {
+        d.fast_layers_min = d.fast_layers_sum;
+    } else if (d.fast_steps > 1) {
+        d.fast_layers_min = a.fast_layers_min;
+    } else {
+        d.fast_layers_min = 0;
+    }
     d.stall_ms = a.stall_ms - b.stall_ms;
     d.demand_reads = a.demand_reads - b.demand_reads;
     d.demand_bytes = a.demand_bytes - b.demand_bytes;
@@ -307,6 +320,17 @@ inline Totals operator+(const Totals& a, const Totals& b) {
         s.resident_layers_min = 0;
     }
     s.resident_experts = b.residency_steps > 0 ? b.resident_experts : a.resident_experts;
+    s.fast_layers_sum = a.fast_layers_sum + b.fast_layers_sum;
+    s.fast_steps = a.fast_steps + b.fast_steps;
+    if (a.fast_steps > 0 && b.fast_steps > 0) {
+        s.fast_layers_min = std::min(a.fast_layers_min, b.fast_layers_min);
+    } else if (a.fast_steps > 0) {
+        s.fast_layers_min = a.fast_layers_min;
+    } else if (b.fast_steps > 0) {
+        s.fast_layers_min = b.fast_layers_min;
+    } else {
+        s.fast_layers_min = 0;
+    }
     s.stall_ms = a.stall_ms + b.stall_ms;
     s.demand_reads = a.demand_reads + b.demand_reads;
     s.demand_bytes = a.demand_bytes + b.demand_bytes;
@@ -450,6 +474,12 @@ public:
             totals_.residency_steps == 0 ? full_layers : std::min(totals_.resident_layers_min, full_layers);
         ++totals_.residency_steps;
         totals_.resident_experts = total_experts;
+    }
+    void fast_layers(std::uint64_t eligible_layers) {
+        totals_.fast_layers_sum += eligible_layers;
+        totals_.fast_layers_min =
+            totals_.fast_steps == 0 ? eligible_layers : std::min(totals_.fast_layers_min, eligible_layers);
+        ++totals_.fast_steps;
     }
     // MOE's counts, timed or not (they are counts, not scopes).
     void stall(double ms) { totals_.stall_ms += ms; }
@@ -621,6 +651,11 @@ inline void count_replay(Breakdown* b) {
 inline void count_residency(Breakdown* b, std::uint64_t full_layers, std::uint64_t total_experts) {
     if (b != nullptr) {
         b->residency(full_layers, total_experts);
+    }
+}
+inline void count_fast_layers(Breakdown* b, std::uint64_t eligible_layers) {
+    if (b != nullptr) {
+        b->fast_layers(eligible_layers);
     }
 }
 inline void count_stall(Breakdown* b, double ms) {
