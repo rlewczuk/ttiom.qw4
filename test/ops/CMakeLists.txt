@@ -590,3 +590,20 @@ target_link_libraries(test_ops_qsa_topk
 ttiom_add_test(NAME op_qsa_topk_host COMMAND test_ops_qsa_topk --test-suite=host LABEL host)
 # Device tests for qsa_topk: BF16/FP32 exactness, ties, -inf, Exit 3521, 500K, shortcut, mixed-Session, trace, validation.
 ttiom_add_test(NAME op_qsa_topk_device COMMAND test_ops_qsa_topk --test-suite=device LABEL device TIMEOUT 180)
+
+# slot_sum (015-QW4-PERF/OP-SLOT-SUM): exact ascending-order FP32 slot-sum reduction.
+add_executable(test_ops_slot_sum
+        test_slot_sum.cpp
+)
+
+target_include_directories(test_ops_slot_sum
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_slot_sum
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_op_slot_sum_device COMMAND test_ops_slot_sum LABEL device TIMEOUT 90)
