@@ -672,3 +672,26 @@ ttiom_add_test(NAME op_bfp4_expert_gate_up_host COMMAND test_ops_bfp4_expert_gat
 # Device tests for bfp4_expert_gate_up: Qwen4 accuracy, HiFi2==LoFi, G buckets, M_live, Direct16c L1, trace, validation.
 ttiom_add_test(NAME op_bfp4_expert_gate_up_device COMMAND test_ops_bfp4_expert_gate_up --test-suite=device LABEL device
                TIMEOUT 180)
+
+# expert_down (015-QW4-PERF/MOE/OP-EXPERT-DOWN): column-owning MXFP4 Coded Form down with bsfp4 SFPU decode and
+# ascending-slot FP32 accumulation.
+add_executable(test_ops_expert_down
+        test_expert_down.cpp
+)
+
+target_include_directories(test_ops_expert_down
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_expert_down
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_expert_down_host COMMAND test_ops_expert_down --test-suite=host LABEL host)
+# Device tests: Qwen4 shape, M_live, G buckets, mixed/all-pad, Direct16c L1==DRAM bitwise, fresh-L1 trace, validation.
+ttiom_add_test(NAME op_expert_down_device COMMAND test_ops_expert_down --test-suite=device LABEL device
+               TIMEOUT 180)

@@ -378,6 +378,24 @@ Adapted from `src.ref/tenstorrent/qwen4-35b-p150x1-4` (Apache License 2.0):
   aligned-tile reads, within-chunk source-tile deduplication (`576 B` /
   `1,088 B` slices), direct 64-B FP32 Q reads, and `live_rows_table` active-row
   gating.
+- `src/ops/expert_down/kernels/{reader,writer,compute}.cpp` adapt the `bsfp4`
+  SFPU decode (`SFPLUTFP32` via `SFPLOADMACRO` macro 0 with `+2` store latency,
+  forced-exponent unpack `THCON_SEC0_REG2_Force_shared_exp` +
+  `UNP0_FORCED_SHARED_EXP=128` with unpacker stalls, operand swap `W` in `srcB`
+  for exact HiFi2 with `transpose_dest<32-bit>`, `subvec_transp` column
+  reduction, `PK=2` token-pair group-split activation layout, and plain
+  `noc_async_read_barrier()` avoiding short-job `_with_trid` stale L1) from
+  `port/bsfp4/kernels/emm4_{dm,compute}.cpp` and
+  `port/bsfp4/kernels/emmv_compute.cpp` at commit
+  `cf231d1652151cb8c67df40687ffa24e0b219320`.
+  Changes: ported to a native C++ `ttnn::device_operation::launch` op over
+  ttiom's `[1, S, P, 272]` MXFP4 Coded Form pages (`5 <-> 6` nibble LUT
+  `s45=(4,6), i45=(-6,-15)` and direct BF16 32-element E8M0 scale tiles), with
+  column-owning `Spread10` core placement, dual-NoC isolation (`NOC_0`
+  double-buffered Coded Form reads / `NOC_1` 2-level compact activation fanout
+  and direct `Direct16c` L1 or DRAM FP32 output writeback), `live_rows_table`
+  `M_live = 1..32` support, `0xFFFF` padding, and strict ascending-slot FP32
+  accumulation from `+0.0f`.
 
 Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
 applicable Apache 2.0 text.
