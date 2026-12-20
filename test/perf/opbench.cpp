@@ -114,6 +114,7 @@
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/expert_down.hpp"
 #include "ttiom/ops/route_topk.hpp"
+#include "ttiom/ops/router_proj.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #if __has_include("ttiom/ops/bfp4_slot_matmul.hpp")
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
@@ -4057,6 +4058,72 @@ void add_dense_stream(Table& t) {
     }
 }
 
+void add_router_proj(Table& t) {
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::gr_up_mix_output_l1_memory_config;
+    using ttiom::ops::kRouterProjExperts;
+    using ttiom::ops::kRouterProjK;
+    using ttiom::ops::kRouterProjN;
+    using ttiom::ops::plan_router_proj;
+    using ttiom::ops::router_proj;
+    using ttiom::ops::router_proj_weight_memory_config;
+    using ttiom::ops::RouterProjConfig;
+
+    struct RouterProjSpec {
+        std::string name;
+        DataType w_dt;
+        MathFidelity fid;
+        std::uint32_t m_live;
+        bool l1_x;
+        int reps;
+    };
+
+    const std::vector<RouterProjSpec> specs = {
+        {"router_proj/bf16-hifi4-m1-l1", DataType::BFLOAT16, MathFidelity::HiFi4, 1U, true, 80},
+        {"router_proj/bf16-hifi4-m1-dram", DataType::BFLOAT16, MathFidelity::HiFi4, 1U, false, 80},
+        {"router_proj/bf16-hifi4-m4-l1", DataType::BFLOAT16, MathFidelity::HiFi4, 4U, true, 80},
+        {"router_proj/bfp8-hifi4-m1-l1", DataType::BFLOAT8_B, MathFidelity::HiFi4, 1U, true, 80},
+        {"router_proj/bfp8-hifi2-m1-l1", DataType::BFLOAT8_B, MathFidelity::HiFi2, 1U, true, 80},
+    };
+
+    for (const auto& s : specs) {
+        const double bpe = (s.w_dt == DataType::BFLOAT8_B) ? 1.0625 : 2.0;
+        const double bytes = bpe * static_cast<double>(kRouterProjK) * static_cast<double>(kRouterProjN);
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = s.reps,
+            .bytes = bytes,
+            .make = [s, bytes](ttnn::MeshDevice& dev) -> Case {
+                const auto info = dense_stream_device_info(dev);
+                const RouterProjConfig cfg{.fidelity = s.fid, .m_live = s.m_live};
+                const auto plan = plan_router_proj(kRouterProjK, kRouterProjN, info, cfg, s.w_dt);
+                const auto w_mc = router_proj_weight_memory_config(plan, dev);
+                const std::uint32_t copies = capped_copies(dev, 40U, bytes);
+                std::vector<Tensor> ws;
+                ws.reserve(copies);
+                for (std::uint32_t c = 0; c < copies; ++c) {
+                    ws.push_back(zeros(dev, {kRouterProjN, kRouterProjK}, s.w_dt, Layout::TILE, w_mc));
+                }
+                const MemoryConfig x_mc =
+                    s.l1_x ? gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16) : MemoryConfig{};
+                const Tensor x = zeros(dev, {R, kRouterProjK}, DataType::BFLOAT16, Layout::TILE, x_mc);
+                const Tensor probs_out = zeros(dev, {R, kRouterProjExperts}, DataType::FLOAT32, Layout::TILE);
+                const Tensor sg_out = zeros(dev, {R, 1U}, DataType::FLOAT32, Layout::TILE);
+                const tt::tt_metal::TensorSpec lr_spec(
+                    ttnn::Shape({1}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                const Tensor live_rows = Tensor::from_vector(std::vector<std::uint32_t>{s.m_live}, lr_spec, &dev);
+                const auto cursor = std::make_shared<std::size_t>(0);
+                return {.run = [=] {
+                    const std::size_t idx = (*cursor)++ % ws.size();
+                    router_proj(x, ws[idx], probs_out, sg_out, cfg, live_rows);
+                }};
+            },
+        });
+    }
+}
+
 void add_gr_down(Table& t) {
     using ttiom::ops::dense_stream_device_info;
     using ttiom::ops::gr_down;
@@ -6089,6 +6156,7 @@ Table benches() {
     add_qsa_scan(t);
     add_qsa_topk(t);
     add_route_topk(t);
+    add_router_proj(t);
     add_gr_down(t);
     add_gr_site_deferred(t);
     add_gr_up_mix(t);

@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include <tt-metalium/core_coord.hpp>
+#include <ttnn/device.hpp>
+#include <ttnn/tensor/tensor.hpp>
+
+#include "ttiom/ops/dense_stream.hpp"
+
+namespace ttiom::ops {
+
+constexpr std::uint32_t kRouterProjTile = 32;
+constexpr std::uint32_t kRouterProjK = 2048;
+constexpr std::uint32_t kRouterProjExperts = 256;
+constexpr std::uint32_t kRouterProjN = 288;  // 256 routed experts (tiles 0..7) + 1 shared-gate col (tile 8 col 0)
+
+struct RouterProjConfig {
+    tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
+    std::uint32_t m_live = 1;  // fallback when live_rows_table is nullopt; optimized fast path for 1..4
+    std::optional<WeightFormat> weight_format = std::nullopt;  // inferred from w dtype (Bf16 or Bfp8B)
+};
+
+struct RouterProjPlan {
+    std::uint32_t k = 0;
+    std::uint32_t n = 0;
+    std::uint32_t kt = 0;
+    std::uint32_t nt = 0;
+    std::uint32_t banks = 0;
+    std::uint32_t cores_per_bank = 0;
+    std::uint32_t total_cores = 0;
+    std::uint32_t kt_per_bank = 0;
+    std::uint32_t kt_per_worker = 0;
+    std::uint32_t sbw = 3;         // N-tiles per weight subblock (3 for NT = 9)
+    std::uint32_t ns = 3;          // number of weight subblocks (NT / sbw)
+    std::uint32_t ring_depth = 3;  // weight subblock ring slots in CB_W
+    std::uint32_t m_live = 1;
+    WeightFormat weight_format = WeightFormat::Bf16;
+    tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
+    std::uint64_t cb_bytes = 0;
+    std::vector<tt::tt_metal::CoreCoord> cores;
+    std::vector<std::uint32_t> core_bank;
+    std::vector<std::uint32_t> core_bank_idx;
+    std::vector<std::uint32_t> core_k_start;
+    std::vector<std::uint32_t> core_bank_tile_base;
+    std::vector<tt::tt_metal::CoreCoord> reducer_cores;
+    std::vector<std::int32_t> core_reduce_n;
+};
+
+// Builds and validates a RouterProjPlan on host without opening a device.
+RouterProjPlan plan_router_proj(
+    std::uint32_t k,
+    std::uint32_t n,
+    const DenseStreamDeviceInfo& dev,
+    const RouterProjConfig& cfg = {},
+    ttnn::DataType w_dtype = ttnn::DataType::BFLOAT16,
+    ttnn::DataType out_dtype = ttnn::DataType::FLOAT32);
+
+// Worker-contiguous K-sharded WIDTH_SHARDED DRAM memory config for w_packed with logical shape [1, 1, N, K]
+// and shard shape {N, K / banks} across all DRAM banks (zero padding).
+tt::tt_metal::MemoryConfig router_proj_weight_memory_config(const RouterProjPlan& plan, ttnn::MeshDevice& dev);
+
+// In-place cycle-following host tile packers (1-tile scratch + visited bitset).
+// Permutes logical [kt, nt] row-major tile order <-> worker-contiguous K-sharded [nt, kt] WIDTH_SHARDED DRAM order.
+void pack_router_proj_weight_inplace(std::span<std::byte> tiles, std::size_t tile_bytes, const RouterProjPlan& plan);
+void unpack_router_proj_weight_inplace(std::span<std::byte> tiles, std::size_t tile_bytes, const RouterProjPlan& plan);
+
+// Single-dispatch split-K router projection and FP32 softmax over merged [2048, 288] router + shared-gate weights.
+void router_proj(
+    const ttnn::Tensor& x,                // [1,1,32,2048] BF16 TILE (Direct16c L1 or DRAM)
+    const ttnn::Tensor& w_packed,         // packed [1,1,288,2048] BF16 or BFP8_b TILE (DRAM)
+    const ttnn::Tensor& probs_out,        // [1,1,32,256] FP32 TILE (DRAM interleaved)
+    const ttnn::Tensor& shared_gate_out,  // [1,1,32,1] FP32 TILE (DRAM; col 0 of tile 8)
+    const RouterProjConfig& cfg = {},
+    std::optional<ttnn::Tensor> live_rows_table = std::nullopt,  // [1] UINT32 RM DRAM ("live_rows")
+    std::optional<ttnn::Tensor> logits_out = std::nullopt);      // optional [1,1,32,256] FP32 TILE
+
+}  // namespace ttiom::ops

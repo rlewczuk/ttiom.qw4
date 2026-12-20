@@ -412,6 +412,38 @@ Adapted from `src.ref/tenstorrent/qwen4-35b-p150x1-4` (Apache License 2.0):
   32-element MXFP4 super-octets, multi-row (`M_live=1..32`) cached/chunked `cb_a`
   and Dest row insertion, `Direct16c` L1 / DRAM `x` multicast, FP32 `gate`
   parking, and fused accurate FP32 SwiGLU × routing weight into BF16 `out_h`.
+- `src/ops/router_proj/kernels/{reader,writer,compute}.cpp` adapt the merged
+  9-tile (`256` router + `1` shared-expert gate column) split-K router layout
+  and compact live-row partial scatter from `port/kernels_rt9/rt9_dm.cpp` at
+  commit `cf231d1652151cb8c67df40687ffa24e0b219320`.
+  Changes: uses dynamic 16-core `Direct16c` worker placement from
+  `dense_stream_device_info` instead of 72 fixed coordinates, worker-contiguous
+  K-sharded `WIDTH_SHARDED` DRAM weights (`bf16` and `bfp8_b`), zero-copy
+  `Direct16c` L1 / DRAM `x` modes, pure FP32 logits and distributed FP32 SFPU
+  softmax (no BF16 logit truncation), dynamic `live_rows_table` (`M_live` in
+  `[1, 32]`), optional FP32 `logits_out`, and exact `+0.0f` unused-row zeroing.
+
+Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
+applicable Apache 2.0 text.
+
+## Xylolabs (`tensix-kernels`)
+
+Adapted from `src.ref/tensix-kernels` (Apache License 2.0, Copyright (c) 2026
+Jiyong Youn (hletrd), Xylolabs Inc.):
+
+- `src/ops/router_proj/kernels/{reader,writer,compute}.cpp` and
+  `src/ops/router_proj/{plan,pack,router_proj}.cpp` adapt the bank-local
+  subblock-batched split-K router matmul and worker-contiguous DRAM packing
+  pattern from `moe/router_fused.py` and `moe/kernels/moe_router_fused_{reader,writer,compute}.cpp`
+  at commit `bee5b52e26cae4ab53eaf687013517088f8be0f5`.
+  Changes: ported to a native C++ `ttnn::device_operation::launch` op with
+  in-place 1-tile-scratch host packing (`bf16` and `bfp8_b`), plain
+  `noc_async_read_barrier()` (immune to short-job TRID stale L1), `Direct16c`
+  L1 / DRAM `x` input modes, pure FP32 split-K reduction and distributed 8-core
+  FP32 SFPU softmax (exact `exp_tile<false>`, SFPU col-bcast `sub`/`mul`,
+  3-step Newton-Raphson FP32 reciprocal; replacing Q30 fixed-point top-k),
+  dynamic `live_rows_table` (`M_live` in `[1, 32]`), optional FP32 `logits_out`,
+  and exact `+0.0f` unused-row zeroing.
 
 Licensed under the Apache License 2.0. This repository's `LICENSE` contains the
 applicable Apache 2.0 text.

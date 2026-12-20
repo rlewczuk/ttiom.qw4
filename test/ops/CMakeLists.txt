@@ -736,3 +736,26 @@ ttiom_add_test(NAME op_expert_gate_up_host COMMAND test_ops_expert_gate_up --tes
 # Device tests for expert_gate_up: Qwen4 HiFi2 accuracy vs FP64/LoFi, G buckets, M_live, Direct16c L1, trace, validation.
 ttiom_add_test(NAME op_expert_gate_up_device COMMAND test_ops_expert_gate_up --test-suite=device LABEL device
                TIMEOUT 180)
+
+# router_proj (015-QW4-PERF/MOE/OP-ROUTER-PROJ): split-K fused router projection with FP32 logits, FP32 softmax, and
+# shared-gate column.
+add_executable(test_ops_router_proj
+        test_router_proj.cpp
+)
+
+target_include_directories(test_ops_router_proj
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_router_proj
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_qwen4_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_router_proj_host COMMAND test_ops_router_proj --test-suite=host LABEL host)
+# Device tests: bf16/bfp8_b accuracy vs FP64 and Router, Direct16c L1 == DRAM parity, refdata s1/l1 pick agreement,
+# trace replay with dynamic live_rows_table, program cache reuse, and validation.
+ttiom_add_test(NAME op_router_proj_device COMMAND test_ops_router_proj --test-suite=device LABEL device TIMEOUT 180)
