@@ -26,6 +26,7 @@
 #include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/host_buffer.hpp>
 #include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
+#include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/tensor/host_buffer/functions.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
@@ -41,6 +42,7 @@
 #include "real_config.hpp"
 #include "rope_permutation.hpp"
 #include "ttiom/dense/step.hpp"
+#include "ttiom/ops/qsa_topk.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttnn_compat/indexer_ops.hpp"
 
@@ -454,6 +456,112 @@ TEST_SUITE("device") {
             t::kTopkK,
             true,
             t::TopkOrder::DescendingScore);
+        INFO(thr.error);
+        CHECK(thr.ok);
+    }
+
+    TEST_CASE("qsa_topk_ref: ops::qsa_topk passes synthetic ties, masked/sentinels, Exit 3,521, and threshold") {
+        struct QsaTopkRun {
+            std::vector<std::uint32_t> picks;
+            std::uint32_t shortcut_rows = 0;
+            std::uint32_t radix_rows = 0;
+        };
+        const auto run_fused_topk = [](const t::TopkCase& tc,
+                                       bool allow_shortcut,
+                                       std::optional<std::uint32_t> live_rows = std::nullopt) -> QsaTopkRun {
+            std::vector<bfloat16> bf(tc.scores.size());
+            for (std::size_t j = 0; j < tc.scores.size(); ++j) {
+                bf[j] = bfloat16(t::round_to_bf16(tc.scores[j]));
+            }
+            const ttnn::Tensor x = ttnn::Tensor::from_vector(
+                bf,
+                spec(ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, tc.rows, tc.T})),
+                &device());
+            const ttnn::Tensor ranges = ttnn::Tensor::from_vector(
+                tc.windows,
+                spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({tc.rows, 2})),
+                &device());
+            const ttnn::Tensor picks_out = ttnn::zeros(
+                ttnn::Shape({1, 1, tc.rows, tc.k}),
+                ttnn::DataType::UINT32,
+                ttnn::Layout::ROW_MAJOR,
+                std::ref(device()),
+                MemoryConfig{});
+            const ttnn::Tensor stats_out = ttnn::zeros(
+                ttnn::Shape({2}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, std::ref(device()), MemoryConfig{});
+            std::optional<ttnn::Tensor> live_t;
+            if (live_rows.has_value()) {
+                live_t = ttnn::Tensor::from_vector(
+                    std::vector<std::uint32_t>{*live_rows},
+                    spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1})),
+                    &device());
+            }
+            ttiom::ops::qsa_topk(
+                x,
+                ranges,
+                picks_out,
+                ttiom::ops::QsaTopkConfig{
+                    .order = ttiom::ops::QsaTopkOrder::AscendingId, .allow_all_visible_shortcut = allow_shortcut},
+                live_t,
+                stats_out);
+            const std::vector<std::uint32_t> stats = stats_out.to_vector<std::uint32_t>();
+            REQUIRE(stats.size() == 2U);
+            return {.picks = picks_out.to_vector<std::uint32_t>(), .shortcut_rows = stats[0], .radix_rows = stats[1]};
+        };
+
+        // 1. Tie groups straddling rank 512 (with shortcut enabled for short rows).
+        {
+            const t::TopkCase tc = t::make_topk_tie_case();
+            const QsaTopkRun out = run_fused_topk(tc, true);
+            const t::TopkCheckResult r = t::verify_topk_exact_set(tc, out.picks, true, t::TopkOrder::AscendingId);
+            INFO(r.error);
+            CHECK(r.ok);
+            CHECK(out.shortcut_rows + out.radix_rows == tc.rows);
+            CHECK(out.radix_rows > 0U);
+        }
+
+        // 2. Masked (-inf) and sentinel rows (shortcut disabled so in-window -inf elements are masked out).
+        {
+            const t::TopkCase tc = t::make_topk_masked_and_sentinel_case();
+            const QsaTopkRun out = run_fused_topk(tc, false);
+            const t::TopkCheckResult r = t::verify_topk_exact_set(tc, out.picks, true, t::TopkOrder::AscendingId);
+            INFO(r.error);
+            CHECK(r.ok);
+            CHECK(out.shortcut_rows == 0U);
+            CHECK(out.radix_rows == tc.rows);
+        }
+
+        // 3. Mandatory Exit 3,521-group (14,084-token) case with blocks 0..31 and 3,520 highest.
+        {
+            const t::TopkCase tc = t::make_topk_exit_3521_case();
+            const QsaTopkRun out = run_fused_topk(tc, true);
+            const t::TopkCheckResult r = t::verify_topk_exact_set(tc, out.picks, true, t::TopkOrder::AscendingId);
+            INFO(r.error);
+            CHECK(r.ok);
+            CHECK(out.shortcut_rows + out.radix_rows == tc.rows);
+            CHECK(out.radix_rows > 0U);
+        }
+
+        // 4. Dispatch-threshold check at 512 vs 513 groups using real device stats_out counters (row 0 active).
+        const t::TopkCheckResult thr = t::check_dispatch_threshold(
+            513U,
+            32U,
+            1024U,
+            "qsa_topk:shortcut",
+            "qsa_topk:radix",
+            [&](const t::TopkCase& tc) -> t::TopkDispatchOutcome {
+                const QsaTopkRun out = run_fused_topk(tc, true, 1U);
+                std::string tag = "qsa_topk:mixed";
+                if (out.shortcut_rows == 1U && out.radix_rows == 0U) {
+                    tag = "qsa_topk:shortcut";
+                } else if (out.shortcut_rows == 0U && out.radix_rows == 1U) {
+                    tag = "qsa_topk:radix";
+                }
+                return {.picks = out.picks, .kernel_tag = std::move(tag)};
+            },
+            t::kTopkK,
+            true,
+            t::TopkOrder::AscendingId);
         INFO(thr.error);
         CHECK(thr.ok);
     }

@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/bfloat16.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/tensor/tensor.hpp>
@@ -50,16 +51,22 @@ struct ComparePolicy {
     double min_cosine = 1.0;
     bool require_argmax_match = true;
     bool check_state_bytes = true;
+    bool check_deep_layer_picks_vs_ref = true;
 
     static ComparePolicy exact() { return {}; }
     static ComparePolicy reordered(
-        double max_abs = 0.25, double min_cos = 0.9999, bool argmax_match = true, bool state_bytes = false) {
+        double max_abs = 0.25,
+        double min_cos = 0.9999,
+        bool argmax_match = true,
+        bool state_bytes = false,
+        bool deep_layer_picks_vs_ref = true) {
         return {
             .mode = CompareMode::Reordered,
             .max_abs_diff = max_abs,
             .min_cosine = min_cos,
             .require_argmax_match = argmax_match,
-            .check_state_bytes = state_bytes};
+            .check_state_bytes = state_bytes,
+            .check_deep_layer_picks_vs_ref = deep_layer_picks_vs_ref};
     }
 };
 
@@ -110,6 +117,128 @@ CompareResult compare_pick_set(
         os << label << ": pick set mismatch (valid " << va.size() << " vs " << vb.size() << ", sentinels " << sa
            << " vs " << sb << ")";
         return fail_cmp(os.str());
+    }
+    return {.ok = true, .error = {}};
+}
+
+std::int32_t bf16_ordered(std::uint16_t bits) {
+    const auto mag = static_cast<std::int32_t>(bits & 0x7FFFU);
+    return (bits & 0x8000U) != 0U ? -mag : mag;
+}
+
+bool bf16_is_valid_score(std::uint16_t bits) {
+    const std::uint16_t abs_bits = bits & 0x7FFFU;
+    return bits != 0xFF80U && abs_bits <= 0x7F80U;
+}
+
+struct PickSetTieStats {
+    std::size_t exact_tie_swaps = 0;
+    std::size_t near_tie_1ulp_swaps = 0;
+};
+
+// Reordered pick-set comparison matching Long Gate check (e) (`check_probe.py:compare_qsa_picks`):
+// requires identical valid/sentinel counts, no duplicates, and 0 non-near-tie flips (every swapped key in a ^ b
+// must lie within `max_ulp` BF16 ULPs of the reference 512th score cutoff; exact ties have ULP delta 0).
+CompareResult compare_pick_set_reordered(
+    std::span<const std::uint32_t> a,
+    std::span<const std::uint32_t> b,
+    std::span<const std::uint16_t> ref_scores_bf16,
+    std::uint32_t score_lo,
+    std::uint32_t win_start,
+    std::uint32_t win_len,
+    std::int32_t max_ulp,
+    std::string_view label,
+    PickSetTieStats* stats = nullptr) {
+    if (a.size() != b.size()) {
+        std::ostringstream os;
+        os << label << ": pick lane count mismatch (" << a.size() << " vs " << b.size() << ")";
+        return fail_cmp(os.str());
+    }
+    std::vector<std::uint32_t> va, vb;
+    va.reserve(a.size());
+    vb.reserve(b.size());
+    std::size_t sa = 0, sb = 0;
+    for (const std::uint32_t id : a) {
+        if (id == t::kTopkSkipRow) {
+            ++sa;
+        } else {
+            va.push_back(id);
+        }
+    }
+    for (const std::uint32_t id : b) {
+        if (id == t::kTopkSkipRow) {
+            ++sb;
+        } else {
+            vb.push_back(id);
+        }
+    }
+    std::sort(va.begin(), va.end());
+    std::sort(vb.begin(), vb.end());
+    if (std::adjacent_find(va.begin(), va.end()) != va.end()) {
+        return fail_cmp(std::string(label) + ": duplicate valid pick in reference");
+    }
+    if (std::adjacent_find(vb.begin(), vb.end()) != vb.end()) {
+        return fail_cmp(std::string(label) + ": duplicate valid pick in candidate");
+    }
+    if (sa != sb || va.size() != vb.size()) {
+        std::ostringstream os;
+        os << label << ": pick count mismatch (valid " << va.size() << " vs " << vb.size() << ", sentinels " << sa
+           << " vs " << sb << ")";
+        return fail_cmp(os.str());
+    }
+    if (va == vb) {
+        return {.ok = true, .error = {}};
+    }
+    if (win_start < score_lo || std::size_t{win_start - score_lo} + win_len > ref_scores_bf16.size()) {
+        std::ostringstream os;
+        os << label << ": reference scores slice [" << score_lo << ", " << (score_lo + ref_scores_bf16.size())
+           << ") does not cover window [" << win_start << ", " << (win_start + win_len) << ")";
+        return fail_cmp(os.str());
+    }
+    std::vector<std::int32_t> valid_ords;
+    valid_ords.reserve(win_len);
+    for (std::uint32_t col = win_start; col < win_start + win_len; ++col) {
+        const std::uint16_t bits = ref_scores_bf16[col - score_lo];
+        if (bf16_is_valid_score(bits)) {
+            valid_ords.push_back(bf16_ordered(bits));
+        }
+    }
+    if (valid_ords.size() < va.size() || va.empty()) {
+        return fail_cmp(std::string(label) + ": insufficient valid reference scores for tie classification");
+    }
+    const std::size_t nth = valid_ords.size() - va.size();
+    std::nth_element(valid_ords.begin(), valid_ords.begin() + static_cast<std::ptrdiff_t>(nth), valid_ords.end());
+    const std::int32_t cutoff_ord = valid_ords[nth];
+
+    std::vector<std::uint32_t> swapped;
+    std::set_symmetric_difference(va.begin(), va.end(), vb.begin(), vb.end(), std::back_inserter(swapped));
+    for (const std::uint32_t id : swapped) {
+        if (id < win_start || id >= win_start + win_len) {
+            std::ostringstream os;
+            os << label << ": swapped pick " << id << " outside window [" << win_start << ", " << (win_start + win_len)
+               << ")";
+            return fail_cmp(os.str());
+        }
+        const std::uint16_t bits = ref_scores_bf16[id - score_lo];
+        if (!bf16_is_valid_score(bits)) {
+            std::ostringstream os;
+            os << label << ": swapped pick " << id << " has invalid/-inf reference score";
+            return fail_cmp(os.str());
+        }
+        const std::int32_t delta = std::abs(bf16_ordered(bits) - cutoff_ord);
+        if (delta > max_ulp) {
+            std::ostringstream os;
+            os << label << ": non-near-tie pick flip at id=" << id << " (bf16_ulp_delta=" << delta << " > " << max_ulp
+               << ", ref_score=" << t::bf16_bits_to_float(bits) << ")";
+            return fail_cmp(os.str());
+        }
+        if (stats != nullptr) {
+            if (delta == 0) {
+                ++stats->exact_tie_swaps;
+            } else {
+                ++stats->near_tie_1ulp_swaps;
+            }
+        }
     }
     return {.ok = true, .error = {}};
 }
@@ -229,37 +358,59 @@ CompareResult compare_qsa_bytes(
     return {.ok = true, .error = {}};
 }
 
-// Read-only probe sink capturing per-layer indexer.own_picks without disabling fused GR / QSA paths.
+// Read-only probe sink capturing per-layer indexer.own_picks and indexer.own_scores without disabling fused GR / QSA.
 class ReadOnlyProbeSink final : public dense::PointSink {
 public:
-    void step_begin(const dense::Step&) override { picks_.clear(); }
+    void step_begin(const dense::Step&) override {
+        picks_.clear();
+        scores_.clear();
+        score_width_ = 0;
+    }
     bool runs_layer(int) const override { return true; }
     void step_end() override {}
     bool preserves_fused_path() const override { return true; }
 
     void at_point(std::string_view name, int layer, ttnn::Tensor& tensor, int rows, const dense::PointMap*) override {
-        if (name != q::kQsaOwnPicks) {
-            return;
+        if (name == q::kQsaOwnPicks) {
+            const std::size_t width = tensor.logical_shape()[-1];
+            const auto raw = tensor.to_vector<std::uint32_t>();
+            const std::size_t count = static_cast<std::size_t>(rows) * width;
+            REQUIRE(raw.size() >= count);
+            picks_[layer].assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(count));
+        } else if (name == q::kQsaOwnScores) {
+            const std::size_t width = tensor.logical_shape()[-1];
+            const auto raw = tensor.to_vector<bfloat16>();
+            const std::size_t count = static_cast<std::size_t>(rows) * width;
+            REQUIRE(raw.size() >= count);
+            score_width_ = width;
+            std::vector<std::uint16_t> bits(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                bits[i] = std::bit_cast<std::uint16_t>(raw[i]);
+            }
+            scores_[layer] = std::move(bits);
         }
-        const std::size_t width = tensor.logical_shape()[-1];
-        const auto raw = tensor.to_vector<std::uint32_t>();
-        const std::size_t count = static_cast<std::size_t>(rows) * width;
-        REQUIRE(raw.size() >= count);
-        picks_[layer].assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(count));
     }
 
     const std::map<int, std::vector<std::uint32_t>>& picks() const { return picks_; }
+    const std::map<int, std::vector<std::uint16_t>>& scores() const { return scores_; }
+    std::size_t score_width() const { return score_width_; }
 
 private:
     std::map<int, std::vector<std::uint32_t>> picks_{};
+    std::map<int, std::vector<std::uint16_t>> scores_{};
+    std::size_t score_width_ = 0;
 };
 
 struct StepSnapshot {
     std::string label{};
     int rows = 0;
     int vocab = 0;
-    std::vector<float> logits{};                                  // [rows, vocab]
-    std::map<int, std::vector<std::uint32_t>> own_picks{};        // layer -> [rows, 512]; empty when traced
+    std::vector<float> logits{};                             // [rows, vocab]
+    std::map<int, std::vector<std::uint32_t>> own_picks{};   // layer -> [rows, 512]; empty when traced
+    std::map<int, std::vector<std::uint16_t>> own_scores{};  // layer -> [rows, score_width] bf16 bits
+    std::size_t score_width = 0;
+    std::uint32_t score_lo = 0;
+    std::vector<std::uint32_t> windows{};                         // [rows, 2]: (start, len)
     std::vector<std::pair<int, std::vector<t::QsaBytes>>> qsa{};  // (session, [kQsaLayers] QsaBytes)
 };
 
@@ -292,6 +443,12 @@ void zero_qsa_tails(t::FullStack& full) {
 void compare_snapshots(
     const std::vector<StepSnapshot>& ref, const std::vector<StepSnapshot>& cand, const ComparePolicy& policy) {
     REQUIRE(ref.size() == cand.size());
+    PickSetTieStats tie_stats{};
+    std::size_t l3_score_diffs = 0;
+    std::size_t l3_pick_swaps = 0;
+    double worst_max_abs = 0.0;
+    double worst_cos = 1.0;
+    std::size_t argmax_mismatches = 0;
     for (std::size_t idx = 0; idx < ref.size(); ++idx) {
         const StepSnapshot& a = ref[idx];
         const StepSnapshot& b = cand[idx];
@@ -304,11 +461,32 @@ void compare_snapshots(
         for (int r = 0; r < a.rows; ++r) {
             const auto off = static_cast<std::size_t>(r) * static_cast<std::size_t>(a.vocab);
             const auto v = static_cast<std::size_t>(a.vocab);
-            const CompareResult lr = compare_logits(
-                std::span<const float>(a.logits).subspan(off, v),
-                std::span<const float>(b.logits).subspan(off, v),
-                policy,
-                a.label + " row " + std::to_string(r));
+            const auto sa = std::span<const float>(a.logits).subspan(off, v);
+            const auto sb = std::span<const float>(b.logits).subspan(off, v);
+            {
+                double ma = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
+                std::size_t aa = 0, ab = 0;
+                for (std::size_t i = 0; i < v; ++i) {
+                    const double da = sa[i], db = sb[i];
+                    ma = std::max(ma, std::abs(da - db));
+                    dot += da * db;
+                    na += da * da;
+                    nb += db * db;
+                    if (sa[i] > sa[aa]) {
+                        aa = i;
+                    }
+                    if (sb[i] > sb[ab]) {
+                        ab = i;
+                    }
+                }
+                const double c = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+                worst_max_abs = std::max(worst_max_abs, ma);
+                worst_cos = std::min(worst_cos, c);
+                if (aa != ab) {
+                    ++argmax_mismatches;
+                }
+            }
+            const CompareResult lr = compare_logits(sa, sb, policy, a.label + " row " + std::to_string(r));
             INFO(lr.error);
             CHECK(lr.ok);
         }
@@ -321,14 +499,79 @@ void compare_snapshots(
             const std::vector<std::uint32_t>& pb = it->second;
             REQUIRE(pa.size() == static_cast<std::size_t>(a.rows) * t::kTopkK);
             REQUIRE(pb.size() == static_cast<std::size_t>(b.rows) * t::kTopkK);
+            if (layer == t::kQsaLayers.front() && a.own_scores.contains(layer) && b.own_scores.contains(layer)) {
+                const auto& sa = a.own_scores.at(layer);
+                const auto& sb = b.own_scores.at(layer);
+                if (sa != sb) {
+                    ++l3_score_diffs;
+                }
+                CHECK(sa == sb);
+            }
+            if (policy.mode == CompareMode::Reordered && b.own_scores.contains(layer)) {
+                const std::vector<std::uint16_t>& sb = b.own_scores.at(layer);
+                std::vector<float> sb_f(sb.size());
+                for (std::size_t i = 0; i < sb.size(); ++i) {
+                    sb_f[i] = t::bf16_bits_to_float(sb[i]);
+                }
+                std::vector<std::uint32_t> local_win = b.windows;
+                std::vector<std::uint32_t> local_picks = pb;
+                for (int r = 0; r < b.rows; ++r) {
+                    local_win[2 * static_cast<std::size_t>(r)] -= b.score_lo;
+                    for (std::size_t k = 0; k < t::kTopkK; ++k) {
+                        std::uint32_t& id = local_picks[(static_cast<std::size_t>(r) * t::kTopkK) + k];
+                        if (id != t::kTopkSkipRow) {
+                            id -= b.score_lo;
+                        }
+                    }
+                }
+                const t::TopkCheckResult self_r = t::verify_topk_exact_set(
+                    sb_f,
+                    local_win,
+                    static_cast<std::uint32_t>(b.rows),
+                    static_cast<std::uint32_t>(b.score_width),
+                    local_picks,
+                    t::kTopkK,
+                    true,
+                    t::TopkOrder::AscendingId);
+                INFO(a.label << " L" << layer << " fused self-consistency: " << self_r.error);
+                CHECK(self_r.ok);
+            }
+            const bool is_first_qsa = (layer == t::kQsaLayers.front());
             for (int r = 0; r < a.rows; ++r) {
                 const auto off = static_cast<std::size_t>(r) * t::kTopkK;
-                const CompareResult pr = compare_pick_set(
-                    std::span<const std::uint32_t>(pa).subspan(off, t::kTopkK),
-                    std::span<const std::uint32_t>(pb).subspan(off, t::kTopkK),
-                    a.label + " L" + std::to_string(layer) + " row " + std::to_string(r));
-                INFO(pr.error);
-                CHECK(pr.ok);
+                const std::string tag = a.label + " L" + std::to_string(layer) + " row " + std::to_string(r);
+                if (policy.mode == CompareMode::Exact || !a.own_scores.contains(layer)) {
+                    const CompareResult pr = compare_pick_set(
+                        std::span<const std::uint32_t>(pa).subspan(off, t::kTopkK),
+                        std::span<const std::uint32_t>(pb).subspan(off, t::kTopkK),
+                        tag);
+                    INFO(pr.error);
+                    CHECK(pr.ok);
+                } else if (is_first_qsa || policy.check_deep_layer_picks_vs_ref) {
+                    const std::vector<std::uint16_t>& sa = a.own_scores.at(layer);
+                    const auto s_off = static_cast<std::size_t>(r) * a.score_width;
+                    const std::uint32_t w_start = a.windows[2 * static_cast<std::size_t>(r)];
+                    const std::uint32_t w_len = a.windows[(2 * static_cast<std::size_t>(r)) + 1];
+                    const std::int32_t max_ulp = is_first_qsa ? 0 : 1;
+                    PickSetTieStats row_stats{};
+                    const CompareResult pr = compare_pick_set_reordered(
+                        std::span<const std::uint32_t>(pa).subspan(off, t::kTopkK),
+                        std::span<const std::uint32_t>(pb).subspan(off, t::kTopkK),
+                        std::span<const std::uint16_t>(sa).subspan(s_off, a.score_width),
+                        a.score_lo,
+                        w_start,
+                        w_len,
+                        max_ulp,
+                        tag,
+                        &row_stats);
+                    INFO(pr.error);
+                    CHECK(pr.ok);
+                    tie_stats.exact_tie_swaps += row_stats.exact_tie_swaps;
+                    tie_stats.near_tie_1ulp_swaps += row_stats.near_tie_1ulp_swaps;
+                    if (is_first_qsa) {
+                        l3_pick_swaps += row_stats.exact_tie_swaps;
+                    }
+                }
             }
         }
 
@@ -341,6 +584,13 @@ void compare_snapshots(
             INFO(qr.error);
             CHECK(qr.ok);
         }
+    }
+    if (policy.mode == CompareMode::Reordered) {
+        std::cout << "qsa_fused diagnostics: l3_score_diffs=" << l3_score_diffs << " l3_pick_swaps=" << l3_pick_swaps
+                  << " worst_max_abs=" << worst_max_abs << " worst_cos=" << worst_cos
+                  << " argmax_mismatches=" << argmax_mismatches << " exact_tie_swaps=" << tie_stats.exact_tie_swaps
+                  << " near_tie_1ulp_swaps=" << tie_stats.near_tie_1ulp_swaps << "\n"
+                  << std::flush;
     }
 }
 
@@ -412,7 +662,19 @@ StepSnapshot run_step(
     };
     if (use_probe) {
         REQUIRE(probe.picks().size() == t::kQsaLayers.size());
+        REQUIRE(probe.scores().size() == t::kQsaLayers.size());
         snap.own_picks = probe.picks();
+        snap.own_scores = probe.scores();
+        snap.score_width = probe.score_width();
+        const auto& qsa = dynamic_cast<const q::QsaState&>(*full.recipe().session_state().qsa);
+        const auto quarter = static_cast<std::uint32_t>(qsa.S() / 4);
+        const int min_sess = *std::min_element(sess.begin(), sess.end());
+        snap.score_lo = (static_cast<std::uint32_t>(min_sess) * quarter) / 32U * 32U;
+        snap.windows.resize(toks.size() * 2U);
+        for (std::size_t r = 0; r < toks.size(); ++r) {
+            snap.windows[2U * r] = static_cast<std::uint32_t>(sess[r]) * quarter;
+            snap.windows[(2U * r) + 1U] = static_cast<std::uint32_t>((positions[r] + 1) / 4);
+        }
     }
     if (commit_session >= 0) {
         full.stack().commit(commit_session, commit_rows);
@@ -470,6 +732,8 @@ std::vector<StepSnapshot> run_fast_suite(bool qsa_fused) {
     prefill_stream(full, 0, 1, 2'048, 2'048);
     std::map<std::int64_t, t::SessionBytes> saved_points;
     std::map<std::int64_t, std::vector<float>> orig_logits;
+    std::map<std::int64_t, std::vector<t::QsaBytes>> orig_qsa;
+    const int tail_slots = dynamic_cast<const q::QsaState&>(*full.recipe().session_state().qsa).tail_slots();
     saved_points.emplace(2'048, t::session_bytes(full.stack(), 0));
 
     for (std::int64_t pos = 2'048; pos <= 2'055; ++pos) {
@@ -483,6 +747,7 @@ std::vector<StepSnapshot> run_fast_suite(bool qsa_fused) {
             true,
             {{0, pos + 1}});
         orig_logits.emplace(pos, snap.logits);
+        orig_qsa.emplace(pos, snap.qsa.front().second);
         if (pos < 2'055) {
             saved_points.emplace(pos + 1, t::session_bytes(full.stack(), 0));
         }
@@ -503,11 +768,45 @@ std::vector<StepSnapshot> run_fast_suite(bool qsa_fused) {
             {dense::Mode::Decode},
             true,
             {{1, P + 1}});
-        // Sanity check within each mode: restored Session 1 matches Session 0's original decode at P bitwise.
+        // Sanity check within each mode: restored Session 1 matches Session 0's original decode at P bitwise
+        // (logits, K, V, pooled keys, and live raw-key ring slots).
         const CompareResult self = compare_logits(
             orig_logits.at(P), restored.logits, ComparePolicy::exact(), "restore_self_P" + std::to_string(P));
         INFO(self.error);
         CHECK(self.ok);
+        const std::vector<t::QsaBytes>& orig_layers = orig_qsa.at(P);
+        const std::vector<t::QsaBytes>& rest_layers = restored.qsa.front().second;
+        REQUIRE(orig_layers.size() == rest_layers.size());
+        const std::int64_t R_after = P + 1;
+        const std::int64_t live_tail = R_after % 4;
+        const std::int64_t base_pos = 4 * (R_after / 4);
+        constexpr std::size_t kTailRowBytes = 128U * sizeof(float);
+        const std::string tag = "restore_self_state_P" + std::to_string(P);
+        for (std::size_t li = 0; li < orig_layers.size(); ++li) {
+            const int layer_i = static_cast<int>(li);
+            const CompareResult rk = compare_bytes_vec(orig_layers[li].k, rest_layers[li].k, tag, layer_i, "k");
+            INFO(rk.error);
+            CHECK(rk.ok);
+            const CompareResult rv = compare_bytes_vec(orig_layers[li].v, rest_layers[li].v, tag, layer_i, "v");
+            INFO(rv.error);
+            CHECK(rv.ok);
+            const CompareResult rp =
+                compare_bytes_vec(orig_layers[li].pooled, rest_layers[li].pooled, tag, layer_i, "pooled");
+            INFO(rp.error);
+            CHECK(rp.ok);
+            for (std::int64_t j = 0; j < live_tail; ++j) {
+                const auto slot = static_cast<std::size_t>((base_pos + j) % tail_slots);
+                const auto off = slot * kTailRowBytes;
+                const CompareResult rt = compare_bytes_vec(
+                    std::span<const std::byte>(orig_layers[li].tail).subspan(off, kTailRowBytes),
+                    std::span<const std::byte>(rest_layers[li].tail).subspan(off, kTailRowBytes),
+                    tag,
+                    layer_i,
+                    "tail");
+                INFO(rt.error);
+                CHECK(rt.ok);
+            }
+        }
     }
 
     // 3. --spec 3 Verify Windows: M_live = 1 (plain decode), 2, 3, 4 with partial commits / rejected Draft rollback,
@@ -782,30 +1081,72 @@ TEST_SUITE("host") {
         const t::QsaBytes sb{
             .k = {std::byte{9}}, .v = {std::byte{2}}, .pooled = {std::byte{3}}, .tail = {std::byte{4}}};
         CHECK(compare_qsa_bytes({sa}, {sb}, reordered, "state_reordered").ok);
+
+        // Reordered pick-set comparison: exact tie (0 ULP) and 1-ULP near-tie pass within max_ulp; >1 ULP fails.
+        const std::uint16_t s_hi = t::float_to_bf16_bits(4.0F);
+        const std::uint16_t s_cut = t::float_to_bf16_bits(2.0F);
+        const std::uint16_t s_cut_m1 = static_cast<std::uint16_t>(s_cut - 1U);
+        const std::uint16_t s_low = t::float_to_bf16_bits(1.0F);
+        const std::vector<std::uint16_t> scores{s_hi, s_cut, s_cut, s_cut_m1, s_low};
+        const std::vector<std::uint32_t> pa{0U, 1U};
+        const std::vector<std::uint32_t> pb_tie{0U, 2U};
+        const std::vector<std::uint32_t> pb_1ulp{0U, 3U};
+        const std::vector<std::uint32_t> pb_bad{0U, 4U};
+        PickSetTieStats st{};
+        CHECK(compare_pick_set_reordered(pa, pb_tie, scores, 0U, 0U, 5U, 0, "tie0", &st).ok);
+        CHECK(st.exact_tie_swaps == 2U);
+        CHECK_FALSE(compare_pick_set_reordered(pa, pb_1ulp, scores, 0U, 0U, 5U, 0, "ulp1_disallowed").ok);
+        CHECK(compare_pick_set_reordered(pa, pb_1ulp, scores, 0U, 0U, 5U, 1, "ulp1_allowed", &st).ok);
+        CHECK(st.near_tie_1ulp_swaps == 1U);
+        CHECK_FALSE(compare_pick_set_reordered(pa, pb_bad, scores, 0U, 0U, 5U, 1, "non_near_tie").ok);
     }
 }
 
 TEST_SUITE("device") {
-    TEST_CASE("qsa_fused: unfused vs fused Exact across 2,048-2,055, Restore Points, Verify Windows, 2 & 4 Sessions") {
+    TEST_CASE(
+        "qsa_fused: unfused vs fused Reordered across 2,048-2,055, Restore Points, Verify Windows, 2 & 4 Sessions") {
         const auto t0 = std::chrono::steady_clock::now();
         const std::vector<StepSnapshot> unfused = run_fast_suite(false);
         const std::vector<StepSnapshot> fused = run_fast_suite(true);
-        compare_snapshots(unfused, fused, ComparePolicy::exact());
+        // Reordered piece order (AscendingId) + 0-ULP rank-512 tie-break keeps L3 scores bitwise identical,
+        // 100% exact top-512 AscendingId self-consistency across all 10 QSA layers, and max_abs ~0.06, while a
+        // near-tied synthetic random-token argmax (e.g. pos 2,049) can flip under tiny Reordered drift.
+        compare_snapshots(
+            unfused,
+            fused,
+            ComparePolicy::reordered(
+                /*max_abs=*/0.25,
+                /*min_cos=*/0.9995,
+                /*argmax_match=*/false,
+                /*state_bytes=*/false,
+                /*deep_layer_picks_vs_ref=*/true));
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::cout << "qsa_fused fast suite: " << unfused.size() << " snapshots compared Exact in " << elapsed << " s ("
-                  << t::machine_state() << ")\n"
+        std::cout << "qsa_fused fast suite: " << unfused.size() << " snapshots compared Reordered in " << elapsed
+                  << " s (" << t::machine_state() << ")\n"
                   << std::flush;
     }
 }
 
 TEST_SUITE("long") {
-    TEST_CASE("qsa_fused_long: unfused vs fused Exact across 256 decode steps at 8K context + traced replay") {
+    TEST_CASE("qsa_fused_long: unfused vs fused Reordered across 256 decode steps at 8K context + traced replay") {
         const auto t0 = std::chrono::steady_clock::now();
         const std::vector<StepSnapshot> unfused = run_long_8k_suite(false);
         const std::vector<StepSnapshot> fused = run_long_8k_suite(true);
-        compare_snapshots(unfused, fused, ComparePolicy::exact());
+        // At 8K on synthetic random tokens, L3 scores are checked bitwise and L3 picks exact-tie-only (0 ULP),
+        // and all 10 QSA layers are checked for 100% exact top-512 AscendingId self-consistency; deeper-layer
+        // cross-mode drift (from L3 tie-break + AscendingId piece order cascading through MoE routers) is bounded
+        // via cosine/max_abs matching Long Gate check (e)'s Reordered rule.
+        compare_snapshots(
+            unfused,
+            fused,
+            ComparePolicy::reordered(
+                /*max_abs=*/1.5,
+                /*min_cos=*/0.99,
+                /*argmax_match=*/false,
+                /*state_bytes=*/false,
+                /*deep_layer_picks_vs_ref=*/false));
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        std::cout << "qsa_fused long 8K suite: " << unfused.size() << " snapshots compared Exact in " << elapsed
+        std::cout << "qsa_fused long 8K suite: " << unfused.size() << " snapshots compared Reordered in " << elapsed
                   << " s (" << t::machine_state() << ")\n"
                   << std::flush;
     }

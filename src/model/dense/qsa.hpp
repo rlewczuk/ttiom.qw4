@@ -43,6 +43,42 @@ std::uint32_t qsa_score_rows(std::uint32_t R, std::uint64_t T);
 bool qsa_fused_gather_enabled(
     std::uint32_t R, bool is_drafter, bool kv_only, bool qsa_fused, bool qsa32, bool ix32, ttnn::DataType kv_dtype);
 
+// True when fused 4C decode selection (`ops::qsa_scan` + `ops::qsa_topk`) activates in Qsa::score: same guards as
+// qsa_fused_gather_enabled. Host.
+bool qsa_fused_select_enabled(
+    std::uint32_t R, bool is_drafter, bool kv_only, bool qsa_fused, bool qsa32, bool ix32, ttnn::DataType kv_dtype);
+
+// Device-visible kv_len written to `qsa.kv_len`: 0 when fused 4C decode runs with all valid rows ≤ 512 visible groups
+// (`all_visible`) and no probe sink is attached (so `ops::qsa_scan` early-exits without reading pooled keys);
+// otherwise the real `q.kv_len`. Host.
+std::uint32_t qsa_effective_kv_len(const QsaTables& q, bool fused_select, bool probing);
+
+// Lightweight dispatch telemetry for Qsa::score (zero overhead unless explicitly enabled).
+enum class QsaScorerPath : std::uint8_t { None, Skipped, QsaScan, IndexerScoreDsa };
+enum class QsaTopkPath : std::uint8_t { None, FusedRadix, LegacyTopkLarge };
+
+struct QsaSelectDispatchStats {
+    QsaScorerPath last_scorer = QsaScorerPath::None;
+    QsaTopkPath topk_path = QsaTopkPath::None;
+    std::uint64_t scorer_skipped_steps = 0;
+    std::uint64_t qsa_scan_steps = 0;
+    std::uint64_t legacy_scorer_steps = 0;
+    std::uint32_t last_kv_len = 0;
+    bool topk_telemetry_enabled = false;
+    std::uint64_t topk_shortcut_rows = 0;
+    std::uint64_t topk_radix_rows = 0;
+};
+
+// Enables or disables `ops::qsa_topk`'s optional device `stats_out` buffer on a QSA stage (off by default on the
+// production hot path). Call before Metal trace capture when inspecting traced steps.
+void enable_qsa_select_telemetry(Stage& qsa, bool enable);
+
+// Resets host step counters and zeroes any allocated device `stats_out` buffer in place (trace-address safe).
+void reset_qsa_select_dispatch_stats(Stage& qsa);
+
+// Returns current dispatch counters, reading back `stats_out` if telemetry is enabled on fused 4C.
+QsaSelectDispatchStats qsa_select_dispatch_stats(const Stage& qsa);
+
 // check_qsa_args first. Without a QsaState in env.state (a recipe of no QSA layer): a stage that allocates nothing,
 // adds no table, and whose run throws std::logic_error. Otherwise the stage at env.R (a multiple of 32): its scratch,
 // the loaded QSA layers' norm weights and its `qsa.*` step tables (unless env's tables hold them) are made here, and

@@ -585,6 +585,110 @@ TEST_SUITE("host") {
         CHECK_FALSE(q::qsa_fused_gather_enabled(32, false, false, true, true, true, kF32));
     }
 
+    TEST_CASE("qsa_fused_select_enabled: activates only for Backbone BFP8_b fp32 decode with qsa_fused") {
+        constexpr auto kBfp8 = ttnn::DataType::BFLOAT8_B;
+        constexpr auto kBf16 = ttnn::DataType::BFLOAT16;
+        constexpr auto kF32 = ttnn::DataType::FLOAT32;
+
+        CHECK(q::qsa_fused_select_enabled(32, false, false, true, true, true, kBfp8));
+        // Each single guard flipped off disables fused 4C.
+        CHECK_FALSE(q::qsa_fused_select_enabled(512, false, false, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_select_enabled(64, false, false, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_select_enabled(0, false, false, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_select_enabled(32, true, false, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_select_enabled(32, false, true, true, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_select_enabled(32, false, false, false, true, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_select_enabled(32, false, false, true, false, true, kBfp8));
+        CHECK_FALSE(q::qsa_fused_select_enabled(32, false, false, true, true, false, kBfp8));
+        CHECK_FALSE(q::qsa_fused_select_enabled(32, false, false, true, true, true, kBf16));
+        CHECK_FALSE(q::qsa_fused_select_enabled(32, false, false, true, true, true, kF32));
+    }
+
+    TEST_CASE("qsa_tables & qsa_effective_kv_len: all_visible boundary at 2,051 vs 2,052, mixed batch, probing") {
+        constexpr std::int64_t kLongS = 4096;
+
+        // Empty step: no valid rows, all_visible true, kv_len 1; effective kv_len 0 only when fused & !probing.
+        {
+            StepOf empty;
+            const q::QsaTables t = q::qsa_tables(empty.step(), kR, kSets, kLongS);
+            CHECK_FALSE(t.has_valid_rows);
+            CHECK(t.all_visible);
+            CHECK(t.kv_len == 1U);
+            CHECK(q::qsa_effective_kv_len(t, false, false) == 1U);
+            CHECK(q::qsa_effective_kv_len(t, false, true) == 1U);
+            CHECK(q::qsa_effective_kv_len(t, true, false) == 0U);
+            CHECK(q::qsa_effective_kv_len(t, true, true) == 1U);
+        }
+
+        // p = 2,050 (2,051 visible positions, visible_groups = 512): all_visible true.
+        {
+            StepOf s;
+            s.add(0, 2050, 1);
+            const q::QsaTables t = q::qsa_tables(s.step(), kR, kSets, kLongS);
+            CHECK(t.has_valid_rows);
+            CHECK(t.all_visible);
+            CHECK(t.windows[1] == 512U);
+            CHECK(t.kv_len == 512U);
+            CHECK(q::qsa_effective_kv_len(t, false, false) == 512U);
+            CHECK(q::qsa_effective_kv_len(t, false, true) == 512U);
+            CHECK(q::qsa_effective_kv_len(t, true, false) == 0U);
+            CHECK(q::qsa_effective_kv_len(t, true, true) == 512U);
+        }
+
+        // p = 2,051 (2,052 visible positions, visible_groups = 513): all_visible false.
+        {
+            StepOf s;
+            s.add(0, 2051, 1);
+            const q::QsaTables t = q::qsa_tables(s.step(), kR, kSets, kLongS);
+            CHECK(t.has_valid_rows);
+            CHECK_FALSE(t.all_visible);
+            CHECK(t.windows[1] == 513U);
+            CHECK(t.kv_len == 513U);
+            CHECK(q::qsa_effective_kv_len(t, false, false) == 513U);
+            CHECK(q::qsa_effective_kv_len(t, false, true) == 513U);
+            CHECK(q::qsa_effective_kv_len(t, true, false) == 513U);
+            CHECK(q::qsa_effective_kv_len(t, true, true) == 513U);
+        }
+
+        // Mixed-session batch both <= 2,050: all_visible true.
+        {
+            StepOf s;
+            s.add(0, 100, 1);
+            s.add(1, 2050, 1);
+            const q::QsaTables t = q::qsa_tables(s.step(), kR, kSets, kLongS);
+            CHECK(t.has_valid_rows);
+            CHECK(t.all_visible);
+            CHECK(t.kv_len == 1024U + 512U);
+            CHECK(q::qsa_effective_kv_len(t, true, false) == 0U);
+            CHECK(q::qsa_effective_kv_len(t, true, true) == 1024U + 512U);
+            CHECK(q::qsa_effective_kv_len(t, false, false) == 1024U + 512U);
+        }
+
+        // Mixed-session batch straddling 2,052 (Session 0 at 2,050, Session 1 at 2,051): all_visible false.
+        {
+            StepOf s;
+            s.add(0, 2050, 1);
+            s.add(1, 2051, 1);
+            const q::QsaTables t = q::qsa_tables(s.step(), kR, kSets, kLongS);
+            CHECK(t.has_valid_rows);
+            CHECK_FALSE(t.all_visible);
+            CHECK(t.kv_len == 1024U + 513U);
+            CHECK(q::qsa_effective_kv_len(t, true, false) == 1024U + 513U);
+            CHECK(q::qsa_effective_kv_len(t, true, true) == 1024U + 513U);
+            CHECK(q::qsa_effective_kv_len(t, false, false) == 1024U + 513U);
+        }
+
+        // Sparse qsa_tables_rows straddling 2,052.
+        {
+            const std::vector<q::QsaRow> rows{
+                {.row = 2, .session = 0, .pos = 2050}, {.row = 7, .session = 2, .pos = 2051}};
+            const q::QsaTables t = q::qsa_tables_rows(rows, kR, kSets, kLongS, 4);
+            CHECK(t.has_valid_rows);
+            CHECK_FALSE(t.all_visible);
+            CHECK(q::qsa_effective_kv_len(t, true, false) == 2048U + 513U);
+        }
+    }
+
     TEST_CASE("golden_block_picks: blocks in golden's order + base, then -1; refusals") {
         namespace t = ttiom::test::qwen4;
         const auto row_of = [](const std::vector<std::int64_t>& blocks, std::vector<std::int64_t> tail) {

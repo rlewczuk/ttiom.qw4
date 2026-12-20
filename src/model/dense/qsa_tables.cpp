@@ -17,6 +17,7 @@ namespace {
 
 constexpr std::int64_t kBlock = 4;  // indexer_compress_ratio: positions per pooled key
 constexpr std::int64_t kTail = kBlock - 1;
+constexpr std::int64_t kAllVisibleGroups = 512;  // indexer_budget / indexer_compress_ratio: 2,048 / 4
 
 std::uint32_t u32(std::int64_t v) { return static_cast<std::uint32_t>(v); }
 
@@ -62,6 +63,7 @@ QsaTables qsa_tables_rows(std::span<const QsaRow> rows, int R, int sets, std::in
     const std::int64_t quarter = S / kBlock;
 
     QsaTables t;
+    t.has_valid_rows = !rows.empty();
     t.positions.assign(n, 0);
     t.kv_rows.assign(2 * n, ops::skip_row);
     t.pool_sources.assign(4 * n, ops::skip_row);
@@ -118,6 +120,9 @@ QsaTables qsa_tables_rows(std::span<const QsaRow> rows, int R, int sets, std::in
             used_row[dr] = true;
             const std::int64_t p = rows[k].pos;
             const std::int64_t visible = (p + 1) / kBlock;
+            if (visible > kAllVisibleGroups) {
+                t.all_visible = false;
+            }
             t.positions[dr] = u32(p);
             for (std::int64_t g = 0; g < 2; ++g) {
                 t.kv_rows[(static_cast<std::size_t>(g) * n) + dr] = u32(((2 * u + g) * S) + p);

@@ -45,6 +45,8 @@ struct QsaTables {
     std::vector<std::uint32_t> row_kv_len;      // [R]     u·S/4 + ⌊(p + 1)/4⌋
     std::uint32_t kv_len = 1;                   //         max(row_kv_len of valid rows, 1)
     std::uint32_t kv_start = 0;                 //         lowest valid set's u·S/4 (none: 0)
+    bool all_visible = true;                    //         true iff every valid row has ⌊(p + 1)/4⌋ ≤ 512
+    bool has_valid_rows = false;                //         true iff the step has at least one active row
     std::vector<std::uint32_t> windows;         // [R, 2]  (u·S/4, ⌊(p + 1)/4⌋)
     std::vector<std::uint32_t> list_tails;      // [R, 2]  (u·S/4 + ⌊(p + 1)/4⌋, (p + 1) mod 4)
 };

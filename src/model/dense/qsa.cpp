@@ -3,6 +3,7 @@
 #include "model/dense/qsa.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,7 @@
 #include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
 #include "dense/compute_config.hpp"
 #include "dense/rope.hpp"
@@ -45,6 +47,8 @@
 #include "ttiom/ops/qsa_attention.hpp"
 #include "ttiom/ops/qsa_index_list.hpp"
 #include "ttiom/ops/qsa_out_gate.hpp"
+#include "ttiom/ops/qsa_scan.hpp"
+#include "ttiom/ops/qsa_topk.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_write.hpp"
 #include "ttnn_compat/indexer_ops.hpp"
@@ -315,6 +319,8 @@ public:
         R_(static_cast<std::uint32_t>(env.R)),
         qsa32_(env.precision.qsa),
         ix32_(env.precision.indexer),
+        fused_4c_(qsa_fused_select_enabled(
+            R_, drafter_layer_.has_value(), kv_only_, env.qsa_fused, qsa32_, ix32_, state.format().dtype)),
         fused_4d_(qsa_fused_gather_enabled(
             R_, drafter_layer_.has_value(), kv_only_, env.qsa_fused, qsa32_, ix32_, state.format().dtype)),
         att_dt_(qsa32_ ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16),
@@ -402,11 +408,16 @@ public:
             pooled16_ = scratch(env, kIxDim, bf16);
         }
         if (!kv_only_) {
-            weights_ = ttnn::Tensor::from_vector(
-                std::vector<bfloat16>(
-                    std::size_t{B_} * kIxHeads, bfloat16(1.0f / std::sqrt(static_cast<float>(kIxDim)))),
-                spec(ttnn::Shape({1, 1, B_, kIxHeads}), bf16),
-                &d);
+            if (fused_4c_) {
+                const auto T = static_cast<std::uint32_t>(state.pooled(0).logical_shape()[2]);
+                scores_ = zeros(d, ttnn::Shape({1, 1, R_, T}), bf16, ttnn::Layout::ROW_MAJOR);
+            } else {
+                weights_ = ttnn::Tensor::from_vector(
+                    std::vector<bfloat16>(
+                        std::size_t{B_} * kIxHeads, bfloat16(1.0f / std::sqrt(static_cast<float>(kIxDim)))),
+                    spec(ttnn::Shape({1, 1, B_, kIxHeads}), bf16),
+                    &d);
+            }
             picks_ = zeros(d, ttnn::Shape({1, 1, R_, kTop}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
             if (!fused_4d_) {
                 list_ = zeros(d, ttnn::Shape({1, 1, R_, kList}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
@@ -650,8 +661,26 @@ public:
             put(kRowKvLen, q.row_kv_len);
             put(kWindows, q.windows);
             put(kListTails, q.list_tails);
-            t.host(kKvLen, chunk)[0] = q.kv_len;
+            const std::uint32_t eff_kv_len = qsa_effective_kv_len(q, fused_4c_, env_.shape.points != nullptr);
+            t.host(kKvLen, chunk)[0] = eff_kv_len;
             t.host(kKvStart, chunk)[0] = q.kv_start;
+            if (q.has_valid_rows) {
+                dispatch_stats_.last_kv_len = eff_kv_len;
+                if (fused_4c_) {
+                    dispatch_stats_.topk_path = QsaTopkPath::FusedRadix;
+                    if (eff_kv_len == 0U) {
+                        dispatch_stats_.last_scorer = QsaScorerPath::Skipped;
+                        ++dispatch_stats_.scorer_skipped_steps;
+                    } else {
+                        dispatch_stats_.last_scorer = QsaScorerPath::QsaScan;
+                        ++dispatch_stats_.qsa_scan_steps;
+                    }
+                } else {
+                    dispatch_stats_.topk_path = QsaTopkPath::LegacyTopkLarge;
+                    dispatch_stats_.last_scorer = QsaScorerPath::IndexerScoreDsa;
+                    ++dispatch_stats_.legacy_scorer_steps;
+                }
+            }
         }
         // pool_sources inverted: each source (a step row, or a set's tail slot) to its slot j·R + c of pool_, c the
         // row closing its block and j its place in it. A source serves at most one block.
@@ -676,6 +705,42 @@ public:
             spans_.resize(static_cast<std::size_t>(chunk) + 1);
         }
         spans_[static_cast<std::size_t>(chunk)] = {q.kv_start, q.kv_len};
+    }
+
+    void enable_select_telemetry(bool enable) {
+        if (enable && fused_4c_) {
+            if (!topk_stats_) {
+                topk_stats_ = zeros(env_.device, ttnn::Shape({2}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
+            }
+            dispatch_stats_.topk_telemetry_enabled = true;
+        } else {
+            topk_stats_.reset();
+            dispatch_stats_.topk_telemetry_enabled = false;
+        }
+    }
+
+    void reset_select_dispatch_stats() {
+        const bool enabled = topk_stats_.has_value();
+        dispatch_stats_ = {};
+        dispatch_stats_.topk_telemetry_enabled = enabled;
+        if (topk_stats_) {
+            static constexpr std::array<std::uint32_t, 2> kZeroStats{0U, 0U};
+            ttnn::copy_to_device(
+                env_.device.mesh_command_queue(0), reinterpret_cast<const std::byte*>(kZeroStats.data()), *topk_stats_);
+        }
+    }
+
+    QsaSelectDispatchStats select_dispatch_stats() const {
+        QsaSelectDispatchStats out = dispatch_stats_;
+        out.topk_telemetry_enabled = topk_stats_.has_value();
+        if (topk_stats_) {
+            const std::vector<std::uint32_t> counts = topk_stats_->to_vector<std::uint32_t>();
+            if (counts.size() >= 2U) {
+                out.topk_shortcut_rows = counts[0];
+                out.topk_radix_rows = counts[1];
+            }
+        }
+        return out;
     }
 
 private:
@@ -820,6 +885,31 @@ private:
             lo = start / 32 * 32;
             hi = std::min((len + 31) / 32 * 32, T);
         }
+        if (fused_4c_) {
+            const ttnn::Tensor& live_rows = t.tensor("live_rows");
+            ops::qsa_scan(
+                q,
+                keys,
+                t.tensor(kKvStart),
+                t.tensor(kKvLen),
+                t.tensor(kRowKvLen),
+                *scores_,
+                ops::QsaScanConfig{.fp32_scores = false},
+                live_rows);
+            ops::qsa_topk(
+                *scores_,
+                t.tensor(kWindows),
+                picks_,
+                ops::QsaTopkConfig{.order = ops::QsaTopkOrder::AscendingId, .allow_all_visible_shortcut = true},
+                live_rows,
+                topk_stats_);
+            if (probing) {
+                ttnn::Tensor probe =
+                    ttnn::slice(*scores_, Index{0, 0, 0, lo}, Index{1, 1, R_, std::max(hi, lo + 32)}, kStep);
+                env_.point(kQsaOwnScores, layer, probe);
+            }
+            return;
+        }
         std::vector<ttnn::Tensor> parts;
         for (std::uint32_t first = 0; first < R_; first += B_) {
             const bool whole = B_ == R_;
@@ -842,7 +932,7 @@ private:
             ttnn::Tensor scores = ttnn::experimental::indexer_score_dsa(
                 whole ? q : rows(q),
                 keys,
-                weights_,
+                *weights_,
                 T - kKeyPad,
                 1,
                 {},
@@ -884,7 +974,7 @@ private:
     std::optional<int> drafter_layer_;
     bool kv_only_ = false;
     std::uint32_t R_;
-    bool qsa32_, ix32_, fused_4d_;
+    bool qsa32_, ix32_, fused_4c_, fused_4d_;
     ttnn::DataType att_dt_, ix_dt_;
     float eps_;
     ttnn::ComputeKernelConfig hifi4_, score_;
@@ -901,10 +991,13 @@ private:
     ttnn::Tensor qk_, qk32_, ix_q_, ix_q_normed_, ix_qh_, ix_q16_, raw_;
     ttnn::Tensor qk_pad_;  // index_qk_proj's padded output when its weight is padded
     bool qk_padded_ = false;
-    ttnn::Tensor pool_;                 // [1,1,4R,128] fp32 ROW_MAJOR: the 4 slabs of the raw keys pooled
-    ttnn::Tensor pool_sum_, pool16_;    // [R, 128] fp32, bf16
-    ttnn::Tensor pooled_, pooled16_;    // the pooled keys normed and rotated (the indexer's dtype), bf16
-    ttnn::Tensor weights_;              // [1,1,B,4] bf16: 1/√128
+    ttnn::Tensor pool_;                       // [1,1,4R,128] fp32 ROW_MAJOR: the 4 slabs of the raw keys pooled
+    ttnn::Tensor pool_sum_, pool16_;          // [R, 128] fp32, bf16
+    ttnn::Tensor pooled_, pooled16_;          // the pooled keys normed and rotated (the indexer's dtype), bf16
+    std::optional<ttnn::Tensor> weights_;     // [1,1,B,4] bf16: 1/√128; omitted on fused 4C decode
+    std::optional<ttnn::Tensor> scores_;      // [1,1,32,T] bf16 ROW_MAJOR; preallocated on fused 4C decode
+    std::optional<ttnn::Tensor> topk_stats_;  // [2] u32 ROW_MAJOR; allocated only when dispatch telemetry is enabled
+    QsaSelectDispatchStats dispatch_stats_{};
     ttnn::Tensor picks_;                // [1,1,R,512] u32 ROW_MAJOR
     std::optional<ttnn::Tensor> list_;  // [1,1,R,2052] u32 ROW_MAJOR; omitted on fused 4D decode
     dense::RopeScratch q_rope_, k_rope_, ix_rope_, pool_rope_;
@@ -962,6 +1055,18 @@ bool qsa_fused_gather_enabled(
     return !is_drafter && !kv_only && R == 32 && qsa_fused && qsa32 && ix32 && kv_dtype == ttnn::DataType::BFLOAT8_B;
 }
 
+bool qsa_fused_select_enabled(
+    std::uint32_t R, bool is_drafter, bool kv_only, bool qsa_fused, bool qsa32, bool ix32, ttnn::DataType kv_dtype) {
+    return !is_drafter && !kv_only && R == 32 && qsa_fused && qsa32 && ix32 && kv_dtype == ttnn::DataType::BFLOAT8_B;
+}
+
+std::uint32_t qsa_effective_kv_len(const QsaTables& q, bool fused_select, bool probing) {
+    if (fused_select && q.all_visible && !probing) {
+        return 0U;
+    }
+    return q.kv_len;
+}
+
 std::unique_ptr<Stage> make_qsa(StageEnv& env) {
     check_qsa_args(env.args);
     auto* state = dynamic_cast<QsaState*>(env.state.qsa.get());
@@ -997,6 +1102,30 @@ void fill_qsa_tables(Stage& stage, const QsaTables& q, int chunk, StepTables& t)
         throw std::logic_error("qwen4 fill_qsa_tables: stage is not Qsa");
     }
     qsa->fill(q, chunk, t);
+}
+
+void enable_qsa_select_telemetry(Stage& stage, bool enable) {
+    auto* qsa = dynamic_cast<Qsa*>(&stage);
+    if (qsa == nullptr) {
+        throw std::logic_error("qwen4 enable_qsa_select_telemetry: stage is not Qsa");
+    }
+    qsa->enable_select_telemetry(enable);
+}
+
+void reset_qsa_select_dispatch_stats(Stage& stage) {
+    auto* qsa = dynamic_cast<Qsa*>(&stage);
+    if (qsa == nullptr) {
+        throw std::logic_error("qwen4 reset_qsa_select_dispatch_stats: stage is not Qsa");
+    }
+    qsa->reset_select_dispatch_stats();
+}
+
+QsaSelectDispatchStats qsa_select_dispatch_stats(const Stage& stage) {
+    const auto* qsa = dynamic_cast<const Qsa*>(&stage);
+    if (qsa == nullptr) {
+        throw std::logic_error("qwen4 qsa_select_dispatch_stats: stage is not Qsa");
+    }
+    return qsa->select_dispatch_stats();
 }
 
 }  // namespace ttiom::models::qwen4

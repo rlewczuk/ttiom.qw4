@@ -27,6 +27,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -43,7 +44,10 @@
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
+#include <ttnn/operations/trace.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
 #include "alloc_check.hpp"
 #include "dense/compute_config.hpp"
@@ -56,8 +60,11 @@
 #include "model/dense/qsa_tables.hpp"
 #include "qsa_picks.hpp"
 #include "qsa_state_io.hpp"
+#include "qsa_topk_ref.hpp"
 #include "rope_permutation.hpp"
 #include "stage_calls.hpp"
+#include "ttiom/ops/row_write.hpp"
+#include "ttiom/ops/tile_row_write.hpp"
 
 namespace {
 
@@ -937,12 +944,21 @@ TEST_SUITE("stage") {
         CHECK(std::memcmp(got_rows.pooled.data(), ref_rows.pooled.data(), ref_rows.pooled.size() * sizeof(float)) == 0);
     }
 
-    TEST_CASE("qsa: fused 4D op dispatch uses qsa_attention_groups + qsa_out_gate on Backbone decode only") {
-        const auto record_dispatch = [](bool qsa_fused, int R) {
+    TEST_CASE(
+        "qsa: fused 4C+4D op dispatch uses qsa_scan + qsa_topk + qsa_attention_groups + qsa_out_gate on Backbone "
+        "decode only") {
+        struct DispatchOutcome {
+            std::shared_ptr<OpDispatchLog> log;
+            q::QsaSelectDispatchStats stats;
+        };
+        const auto record_dispatch = [](bool qsa_fused, int R) -> DispatchOutcome {
             t::Fixture& f = fused_stage_fixture(qsa_fused);
             t::Driver d(f, "s1", kLayer);
             const t::Golden& g = d.golden();
             load_golden(f, g, 0, 64);
+            q::Stage& qsa_stage = *d.program(R).slots().qsa;
+            q::enable_qsa_select_telemetry(qsa_stage, true);
+            q::reset_qsa_select_dispatch_stats(qsa_stage);
             StepRows row;
             row.add(g, 0, 64, R == t::kDecodeR ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill);
             std::shared_ptr<OpDispatchLog> recorded;
@@ -958,44 +974,77 @@ TEST_SUITE("stage") {
                 }
                 c.point("attn.y", b.attn_y);
             });
+            const q::QsaSelectDispatchStats stats = q::qsa_select_dispatch_stats(qsa_stage);
+            q::enable_qsa_select_telemetry(qsa_stage, false);
             REQUIRE(recorded != nullptr);
-            return recorded;
+            return {.log = std::move(recorded), .stats = stats};
         };
 
-        // Fused Backbone decode (R == 32): group gather + output gate, no qsa_index_list or qsa_attention.
+        // Fused Backbone decode (R == 32): scan + topk + group gather + output gate, no legacy ops.
+        // Driver::run_step attaches EagerMode (probing=true), so qsa_scan runs and qsa_topk takes the shortcut row.
         {
-            const auto log = record_dispatch(true, t::kDecodeR);
-            CHECK(log->count("QsaAttentionGroupsDeviceOperation") == 1U);
-            CHECK(log->count("QsaOutGateDeviceOperation") == 1U);
-            CHECK(log->count("QsaIndexListDeviceOperation") == 0U);
-            CHECK(log->count("QsaAttentionDeviceOperation") == 0U);
+            const DispatchOutcome out = record_dispatch(true, t::kDecodeR);
+            CHECK(out.log->count("QsaScanDeviceOperation") == 1U);
+            CHECK(out.log->count("QsaTopkDeviceOperation") == 1U);
+            CHECK(out.log->count("QsaAttentionGroupsDeviceOperation") == 1U);
+            CHECK(out.log->count("QsaOutGateDeviceOperation") == 1U);
+            CHECK(out.log->count("QsaIndexListDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaAttentionDeviceOperation") == 0U);
+            CHECK(out.stats.last_scorer == q::QsaScorerPath::QsaScan);
+            CHECK(out.stats.topk_path == q::QsaTopkPath::FusedRadix);
+            CHECK(out.stats.qsa_scan_steps == 1U);
+            CHECK(out.stats.scorer_skipped_steps == 0U);
+            CHECK(out.stats.legacy_scorer_steps == 0U);
+            CHECK(out.stats.topk_telemetry_enabled);
+            CHECK(out.stats.topk_shortcut_rows == 1U);
+            CHECK(out.stats.topk_radix_rows == 0U);
         }
 
-        // Unfused Backbone decode (R == 32): index_list + qsa_attention only.
+        // Unfused Backbone decode (R == 32): legacy scorer/topk + index_list + qsa_attention only.
         {
-            const auto log = record_dispatch(false, t::kDecodeR);
-            CHECK(log->count("QsaIndexListDeviceOperation") == 1U);
-            CHECK(log->count("QsaAttentionDeviceOperation") == 1U);
-            CHECK(log->count("QsaAttentionGroupsDeviceOperation") == 0U);
-            CHECK(log->count("QsaOutGateDeviceOperation") == 0U);
+            const DispatchOutcome out = record_dispatch(false, t::kDecodeR);
+            CHECK(out.log->count("QsaScanDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaTopkDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaIndexListDeviceOperation") == 1U);
+            CHECK(out.log->count("QsaAttentionDeviceOperation") == 1U);
+            CHECK(out.log->count("QsaAttentionGroupsDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaOutGateDeviceOperation") == 0U);
+            CHECK(out.stats.last_scorer == q::QsaScorerPath::IndexerScoreDsa);
+            CHECK(out.stats.topk_path == q::QsaTopkPath::LegacyTopkLarge);
+            CHECK(out.stats.legacy_scorer_steps == 1U);
+            CHECK_FALSE(out.stats.topk_telemetry_enabled);
         }
 
-        // Prefill chunk (R == 512) with qsa_fused=true: falls back to index_list + qsa_attention.
+        // Prefill chunk (R == 512) with qsa_fused=true: falls back to legacy scorer/topk + index_list + qsa_attention.
         {
-            const auto log = record_dispatch(true, t::kChunkR);
-            CHECK(log->count("QsaIndexListDeviceOperation") == 1U);
-            CHECK(log->count("QsaAttentionDeviceOperation") == 1U);
-            CHECK(log->count("QsaAttentionGroupsDeviceOperation") == 0U);
-            CHECK(log->count("QsaOutGateDeviceOperation") == 0U);
+            const DispatchOutcome out = record_dispatch(true, t::kChunkR);
+            CHECK(out.log->count("QsaScanDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaTopkDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaIndexListDeviceOperation") == 1U);
+            CHECK(out.log->count("QsaAttentionDeviceOperation") == 1U);
+            CHECK(out.log->count("QsaAttentionGroupsDeviceOperation") == 0U);
+            CHECK(out.log->count("QsaOutGateDeviceOperation") == 0U);
+            CHECK(out.stats.last_scorer == q::QsaScorerPath::IndexerScoreDsa);
+            CHECK(out.stats.topk_path == q::QsaTopkPath::LegacyTopkLarge);
+            CHECK(out.stats.legacy_scorer_steps == 1U);
+            CHECK_FALSE(out.stats.topk_telemetry_enabled);
         }
     }
 
-    TEST_CASE("qsa: fused 4D omits list_ DRAM on Backbone decode while prefill and Drafter keep it") {
-        constexpr std::uint64_t kListDecodeBytes = std::uint64_t{32} * 2052U * sizeof(std::uint32_t);  // 262,656 B
+    TEST_CASE("qsa: fused 4C+4D DRAM omits list_ and weights_ and preallocates scores_ on Backbone decode only") {
         ttnn::MeshDevice& dev = device();
         const auto dram_banks =
             static_cast<std::uint64_t>(dev.allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM));
         REQUIRE(dram_banks > 0U);
+
+        const auto measure_tensor_dram = [&](ttnn::Shape shape, ttnn::DataType dtype, ttnn::Layout layout) {
+            const std::uint64_t before = td::alloc_totals(dev).dram;
+            ttnn::Tensor tmp =
+                ttnn::zeros(std::move(shape), dtype, layout, std::ref(dev), tt::tt_metal::MemoryConfig{});
+            const std::uint64_t after = td::alloc_totals(dev).dram;
+            REQUIRE(after >= before);
+            return (after - before) * dram_banks;
+        };
 
         const auto measure_backbone_dram = [&](bool qsa_fused, int R) {
             t::Fixture& f = fused_stage_fixture(qsa_fused);
@@ -1008,15 +1057,23 @@ TEST_SUITE("stage") {
             return (after - before) * dram_banks;
         };
 
+        const std::uint32_t T = state(fused_stage_fixture(true)).pooled(0).logical_shape()[2];
+        const std::uint64_t list_dram =
+            measure_tensor_dram(ttnn::Shape({1, 1, 32, 2052}), ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR);
+        const std::uint64_t weights_dram =
+            measure_tensor_dram(ttnn::Shape({1, 1, 32, 4}), ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+        const std::uint64_t scores_dram =
+            measure_tensor_dram(ttnn::Shape({1, 1, 32, T}), ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR);
+
         const std::uint64_t fused_32 = measure_backbone_dram(true, t::kDecodeR);
         const std::uint64_t unfused_32 = measure_backbone_dram(false, t::kDecodeR);
-        CHECK(unfused_32 >= fused_32 + kListDecodeBytes);
+        CHECK(unfused_32 + scores_dram == fused_32 + list_dram + weights_dram);
 
         const std::uint64_t fused_512 = measure_backbone_dram(true, t::kChunkR);
         const std::uint64_t unfused_512 = measure_backbone_dram(false, t::kChunkR);
         CHECK(fused_512 == unfused_512);
 
-        // Drafter QSA at R == 32 still allocates list_ even when env.qsa_fused == true.
+        // Drafter QSA at R == 32 keeps list_ and weights_ and omits scores_ even when env.qsa_fused == true.
         const auto measure_drafter_dram = [&](bool qsa_fused) {
             t::Fixture& f = fused_stage_fixture(qsa_fused);
             t::Driver d(f, "s1", kLayer);
@@ -1048,7 +1105,7 @@ TEST_SUITE("stage") {
         const std::uint64_t drafter_fused_32 = measure_drafter_dram(true);
         const std::uint64_t drafter_unfused_32 = measure_drafter_dram(false);
         CHECK(drafter_fused_32 == drafter_unfused_32);
-        CHECK(drafter_fused_32 >= fused_32 + kListDecodeBytes);
+        CHECK(drafter_fused_32 + scores_dram >= fused_32 + list_dram + weights_dram);
     }
 
     TEST_CASE("qsa: fused 4D s1 layer 3 F2 passes bounds with index_overrides and matches unfused bitwise") {
@@ -1119,5 +1176,564 @@ TEST_SUITE("full") {
 
     TEST_CASE("qsa: breadth bf16: every QSA layer, s1 F1 and F2, l1 from state/2048; worst numbers printed") {
         breadth(qsa_layers(), "bf16", ttnn::DataType::BFLOAT16, 3);
+    }
+
+    // ---- 015-QW4-PERF/QSA/QSA-WIRE-SELECT: Basalt dispatch-threshold tests (2,051 vs 2,052, mixed-session straddling
+    // 2,052, and last partial 32-block page [992, 1024) bordering the 32 pad rows of T = 2,080), eager + Metal trace.
+    TEST_CASE(
+        "qsa: Basalt dispatch thresholds: 2,051 vs 2,052, mixed-session straddling 2,052, and last partial page") {
+        namespace trace = ttnn::operations::trace;
+        constexpr int kThreshSets = 2;
+        constexpr std::int64_t kThreshC = 4'096;
+        constexpr std::uint32_t kQuarter = static_cast<std::uint32_t>(kThreshC / 4);  // 1,024
+        constexpr std::uint32_t kPad = 32U;
+        constexpr std::uint32_t kTotalT = (kThreshSets * kQuarter) + kPad;  // 2,080
+        constexpr std::uint32_t kIxDim = 128U;
+
+        t::Fixture& f_fused = t::Fixture::get(
+            {.layers = {kLayer}, .top = false, .sessions = kThreshSets, .context_length = kThreshC, .qsa_fused = true});
+        t::Fixture& f_unfused = t::Fixture::get(
+            {.layers = {kLayer},
+             .top = false,
+             .sessions = kThreshSets,
+             .context_length = kThreshC,
+             .qsa_fused = false});
+        q::QsaState& st_fused = state(f_fused);
+        q::QsaState& st_unfused = state(f_unfused);
+        const int qi = q::qsa_index(f_fused.recipe().args(), kLayer);
+        REQUIRE(st_fused.S() == kThreshC);
+        REQUIRE(st_fused.sets() == kThreshSets);
+        REQUIRE(st_fused.pooled(qi).logical_shape()[2] == kTotalT);
+
+        t::Driver d_fused(f_fused, "s1", kLayer);
+        t::Driver d_unfused(f_unfused, "s1", kLayer);
+        const t::Golden& g = d_fused.golden();
+
+        // Extract a unit direction along the unrotated dims [0..63] of indexer.q_normed at golden pos 0 so
+        // dot(ix_q[h], amp * dir) is strictly positive and invariant to RoPE position p for every p.
+        const t::HostTensor<float> x_row0 = g.rows(kLayer, "attn.x", 0, 1);
+        std::vector<float> q_dir(kIxDim, 0.0F);
+        {
+            std::vector<float> qn = g.rows(kLayer, "indexer.q_normed", 0, 1).data;
+            REQUIRE(qn.size() == 4U * kIxDim);
+            t::permute_rows(qn, static_cast<int>(kIxDim), kRot);
+            double norm2 = 0.0;
+            for (std::uint32_t d = 0; d < 64U; ++d) {
+                q_dir[d] = qn[d];  // head 0 unrotated dims [0..63]
+                norm2 += static_cast<double>(q_dir[d]) * static_cast<double>(q_dir[d]);
+            }
+            REQUIRE(norm2 > 1e-6);
+            const float inv = static_cast<float>(1.0 / std::sqrt(norm2));
+            for (std::uint32_t d = 0; d < 64U; ++d) {
+                q_dir[d] *= inv;
+            }
+        }
+
+        // Plant distinct synthetic K/V rows in both sessions so attn_y reflects which blocks were picked.
+        const auto seed_kv = [&](q::QsaState& st) {
+            std::mt19937 rng(0xB45A'1701U);
+            std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+            t::QsaRows init{.R = kThreshC};
+            init.k.resize(static_cast<std::size_t>(kThreshC) * 512U);
+            init.v.resize(init.k.size());
+            init.pooled.assign(static_cast<std::size_t>(kQuarter) * kIxDim, 0.0F);
+            for (float& v : init.k) {
+                v = dist(rng);
+            }
+            for (float& v : init.v) {
+                v = dist(rng);
+            }
+            for (int u = 0; u < kThreshSets; ++u) {
+                t::load_qsa_rows(st, qi, u, init);
+            }
+        };
+        seed_kv(st_fused);
+
+        // Plant pooled keys [0, kTotalT) directly (including the 32 pad rows [2048, 2080)) using per-block amplitudes.
+        const auto plant_pooled = [&](q::QsaState& st, const std::vector<float>& amps) {
+            REQUIRE(amps.size() == kTotalT);
+            std::vector<bfloat16> rows_bf(static_cast<std::size_t>(kTotalT) * kIxDim, bfloat16(0.0F));
+            for (std::uint32_t b = 0; b < kTotalT; ++b) {
+                const float a = amps[b];
+                if (a == 0.0F) {
+                    continue;
+                }
+                const std::size_t off = std::size_t{b} * kIxDim;
+                for (std::uint32_t d = 0; d < 64U; ++d) {
+                    rows_bf[off + d] = bfloat16(a * q_dir[d]);
+                }
+            }
+            const auto spec_rm = [](ttnn::DataType dt, ttnn::Shape shape) {
+                return tt::tt_metal::TensorSpec(
+                    std::move(shape),
+                    tt::tt_metal::TensorLayout(
+                        dt, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+            };
+            ttnn::MeshDevice& dev = device();
+            const ttnn::Tensor src = ttnn::Tensor::from_vector(
+                rows_bf, spec_rm(ttnn::DataType::BFLOAT16, ttnn::Shape({1, 1, kTotalT, kIxDim})), &dev);
+            std::vector<std::uint32_t> targets(kTotalT);
+            std::iota(targets.begin(), targets.end(), 0U);
+            const ttnn::Tensor idx =
+                ttnn::Tensor::from_vector(targets, spec_rm(ttnn::DataType::UINT32, ttnn::Shape({kTotalT})), &dev);
+            ttiom::ops::write_tile_rows(src, idx, st.pooled(qi));
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        };
+
+        // Helper: build owning StepRows for (session, pos) pairs using golden token 0.
+        const auto make_decode_rows = [&](const std::vector<std::pair<int, std::int64_t>>& sp) {
+            StepRows rows;
+            for (const auto& [u, p] : sp) {
+                rows.ids.push_back(g.tokens().at(0));
+                rows.sessions.push_back(u);
+                rows.positions.push_back(p);
+                rows.modes.push_back(ttiom::dense::Mode::Decode);
+            }
+            return rows;
+        };
+
+        // Helper: write x_row0 into every active row of attn_x and attn_x32 on prog.
+        const auto write_x_rows = [&](q::Program& prog, int nrows) {
+            t::HostTensor<float> x{.shape = {t::kDecodeR, x_row0.shape[1]}, .data = {}};
+            x.data.assign(static_cast<std::size_t>(t::kDecodeR) * static_cast<std::size_t>(x_row0.shape[1]), 0.0F);
+            for (int r = 0; r < nrows; ++r) {
+                std::copy(
+                    x_row0.data.begin(),
+                    x_row0.data.end(),
+                    x.data.begin() + (static_cast<std::ptrdiff_t>(r) * x_row0.shape[1]));
+            }
+            const auto upload = [&](ttnn::Tensor& dst) {
+                const auto dt = dst.dtype();
+                const auto shape = dst.logical_shape();
+                const tt::tt_metal::TensorSpec sp(
+                    shape,
+                    tt::tt_metal::TensorLayout(
+                        dt, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+                ttnn::Tensor host = (dt == ttnn::DataType::FLOAT32)
+                                        ? ttnn::Tensor::from_vector(x.data, sp)
+                                        : ttnn::Tensor::from_vector(
+                                              [&] {
+                                                  std::vector<bfloat16> bf(x.data.size());
+                                                  for (std::size_t k = 0; k < x.data.size(); ++k) {
+                                                      bf[k] = bfloat16(x.data[k]);
+                                                  }
+                                                  return bf;
+                                              }(),
+                                              sp);
+                ttnn::copy_to_device(host, dst, ttnn::QueueId(0));
+            };
+            upload(prog.buffers().attn_x);
+            upload(prog.buffers().attn_x32);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        };
+
+        struct ProbedRun {
+            std::vector<std::uint32_t> picks;  // [rows, 512]
+            std::vector<float> scores;         // [rows, score_w]
+            std::uint32_t score_w = 0;
+            std::uint32_t score_lo = 0;
+            std::vector<float> attn_y;  // [rows, 2048]
+            q::QsaSelectDispatchStats stats;
+        };
+
+        const auto run_probed = [&](t::Driver& d, const std::vector<std::pair<int, std::int64_t>>& sp) -> ProbedRun {
+            const StepRows rows = make_decode_rows(sp);
+            const ttiom::dense::Step step = rows.step();
+            q::Program& prog = d.program(t::kDecodeR);
+            q::Stage& qsa_stage = *prog.slots().qsa;
+            q::enable_qsa_select_telemetry(qsa_stage, true);
+            q::reset_qsa_select_dispatch_stats(qsa_stage);
+            ProbedRun out;
+            const auto got = d.run_step(step, t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) {
+                write_x_rows(c.program, c.rows);
+                d.eager().probe(q::kQsaOwnPicks, kLayer);
+                d.eager().probe(q::kQsaOwnScores, kLayer);
+                c.program.slots().qsa->run(kLayer);
+                c.point("attn.y", c.program.buffers().attn_y);
+                const std::span<const std::int32_t> p = d.eager().probed_indices(q::kQsaOwnPicks, kLayer);
+                const std::span<const float> s = d.eager().probed(q::kQsaOwnScores, kLayer);
+                out.picks.resize(p.size());
+                for (std::size_t k = 0; k < p.size(); ++k) {
+                    out.picks[k] = static_cast<std::uint32_t>(p[k]);
+                }
+                out.scores.assign(s.begin(), s.end());
+                REQUIRE(s.size() % static_cast<std::size_t>(c.rows) == 0U);
+                out.score_w = static_cast<std::uint32_t>(s.size() / static_cast<std::size_t>(c.rows));
+            });
+            int min_u = sp.front().first;
+            for (const auto& [u, p] : sp) {
+                min_u = std::min(min_u, u);
+            }
+            out.score_lo = (static_cast<std::uint32_t>(min_u) * kQuarter) / 32U * 32U;
+            out.attn_y = got.at("attn.y").values;
+            out.stats = q::qsa_select_dispatch_stats(qsa_stage);
+            return out;
+        };
+
+        // Helper: verify probed picks against QSA-HARNESS full-sort reference (`verify_topk_exact_set`).
+        const auto verify_probed =
+            [&](const ProbedRun& r, const std::vector<std::pair<int, std::int64_t>>& sp, t::TopkOrder order) {
+                const auto nrows = static_cast<std::uint32_t>(sp.size());
+                std::vector<std::uint32_t> local_win(2U * nrows, 0U);
+                for (std::uint32_t row = 0; row < nrows; ++row) {
+                    const std::uint32_t start = static_cast<std::uint32_t>(sp[row].first) * kQuarter;
+                    const std::uint32_t len = static_cast<std::uint32_t>((sp[row].second + 1) / 4);
+                    local_win[2U * row] = start - r.score_lo;
+                    local_win[(2U * row) + 1U] = len;
+                }
+                std::vector<std::uint32_t> local_picks = r.picks;
+                for (std::uint32_t& id : local_picks) {
+                    if (id != t::kTopkSkipRow) {
+                        REQUIRE(id >= r.score_lo);
+                        id -= r.score_lo;
+                    }
+                }
+                const t::TopkCheckResult chk = t::verify_topk_exact_set(
+                    r.scores, local_win, nrows, r.score_w, local_picks, t::kTopkK, true, order);
+                INFO(chk.error);
+                CHECK(chk.ok);
+            };
+
+        const auto row_has_pick = [](const std::vector<std::uint32_t>& picks, std::uint32_t row, std::uint32_t id) {
+            const auto first = picks.begin() + static_cast<std::ptrdiff_t>(std::size_t{row} * t::kTopkK);
+            return std::find(first, first + t::kTopkK, id) != first + t::kTopkK;
+        };
+
+        // Capture ONE Metal trace for fused Qsa::run(kLayer) from a 0-row dummy step (as Runtime::capture() does),
+        // with telemetry enabled beforehand so stats_out is bound at its fixed DRAM address inside the trace.
+        q::Program& prog_f = d_fused.program(t::kDecodeR);
+        q::Stage& qsa_f = *prog_f.slots().qsa;
+        q::enable_qsa_select_telemetry(qsa_f, true);
+        ttiom::dense::PointSink* const saved_sink_f = d_fused.env(t::kDecodeR).points;
+        std::optional<ttnn::MeshTraceId> trace_id;
+        struct CleanupGuard {
+            t::Driver& drv;
+            q::Stage& stg;
+            ttiom::dense::PointSink* sink;
+            std::optional<ttnn::MeshTraceId>& tid;
+            ~CleanupGuard() {
+                if (tid.has_value()) {
+                    trace::release_trace(&device(), *tid);
+                }
+                drv.env(t::kDecodeR).points = sink;
+                q::enable_qsa_select_telemetry(stg, false);
+            }
+        } cleanup{d_fused, qsa_f, saved_sink_f, trace_id};
+
+        // Warm-up on a 1-row step (compiling/caching programs), then capture from 0-row dummy step (live_rows=0,
+        // kv_len=0).
+        {
+            d_fused.env(t::kDecodeR).points = nullptr;
+            const StepRows warm_rows = make_decode_rows({{0, 2050}});
+            const ttiom::dense::Step warm = warm_rows.step();
+            write_x_rows(prog_f, 1);
+            prog_f.tables(std::span<const ttiom::dense::Step>(&warm, 1));
+            prog_f.write_tables(0);
+            qsa_f.run(kLayer);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+            const ttiom::dense::Step empty{.mode = ttiom::dense::Mode::Decode, .logits = ttiom::dense::Logits::None};
+            prog_f.tables(std::span<const ttiom::dense::Step>(&empty, 1));
+            prog_f.write_tables(0);
+            trace_id = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+            qsa_f.run(kLayer);
+            trace::end_trace_capture(&device(), *trace_id, ttnn::QueueId(0));
+            d_fused.env(t::kDecodeR).points = saved_sink_f;
+        }
+
+        struct SilentRun {
+            std::vector<float> attn_y;
+            q::QsaSelectDispatchStats stats;
+            std::uint32_t host_kv_len = 0;
+        };
+        const auto run_silent = [&](q::Program& prog,
+                                    t::Driver& d,
+                                    const std::vector<std::pair<int, std::int64_t>>& sp,
+                                    bool use_trace) -> SilentRun {
+            ttiom::dense::PointSink* const prev = d.env(t::kDecodeR).points;
+            d.env(t::kDecodeR).points = nullptr;
+            q::Stage& stg = *prog.slots().qsa;
+            q::reset_qsa_select_dispatch_stats(stg);
+            const StepRows rows = make_decode_rows(sp);
+            const ttiom::dense::Step step = rows.step();
+            write_x_rows(prog, static_cast<int>(sp.size()));
+            prog.tables(std::span<const ttiom::dense::Step>(&step, 1));
+            const std::uint32_t host_kv_len = prog.env().tables.host("qsa.kv_len", 0)[0];
+            prog.write_tables(0);
+            if (use_trace) {
+                REQUIRE(trace_id.has_value());
+                const td::GraphPeak peak = td::graph_peak(
+                    device(), [&] { trace::execute_trace(&device(), *trace_id, ttnn::QueueId(0), false); });
+                CHECK(peak.buffer_allocations == 0);
+            } else {
+                stg.run(kLayer);
+            }
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const std::vector<float> full_y = t::read_floats(prog.buffers().attn_y);
+            const std::size_t row_w = static_cast<std::size_t>(x_row0.shape[1]);
+            std::vector<float> y(full_y.begin(), full_y.begin() + static_cast<std::ptrdiff_t>(sp.size() * row_w));
+            const q::QsaSelectDispatchStats stats = q::qsa_select_dispatch_stats(stg);
+            d.env(t::kDecodeR).points = prev;
+            return {.attn_y = std::move(y), .stats = stats, .host_kv_len = host_kv_len};
+        };
+
+        // ---- 1. 2,051 vs 2,052 visible positions (p = 2,050 visible=512 vs p = 2,051 visible=513 & p = 2,052)
+        {
+            std::vector<float> amps(kTotalT, 8.0F);  // traps everywhere outside active window, incl. pad [2048, 2080)
+            for (std::uint32_t b = 0; b < 511U; ++b) {
+                amps[b] = 0.5F + (0.002F * static_cast<float>(b));
+            }
+            amps[511U] = 0.0F;  // lowest in [0..511]: included at visible=512, displaced by block 512 at visible=513
+            amps[512U] = 4.0F;  // highest in-window at p=2,052 (and freshly pooled at p=2,051)
+            plant_pooled(st_fused, amps);
+
+            // Seed tail slots 0..2 of Session 0 with q_dir so closing block 512 at p=2,051 produces a strong score.
+            {
+                std::vector<float> tail_v(3U * kIxDim, 0.0F);
+                for (std::size_t s = 0; s < 3U; ++s) {
+                    std::copy(q_dir.begin(), q_dir.end(), tail_v.begin() + static_cast<std::ptrdiff_t>(s * kIxDim));
+                }
+                const ttnn::Tensor src = ttnn::Tensor::from_vector(
+                    tail_v,
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1, 1, 3, kIxDim}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::FLOAT32,
+                            tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                            tt::tt_metal::MemoryConfig{})),
+                    &device());
+                const ttnn::Tensor ids = ttnn::Tensor::from_vector(
+                    std::vector<std::uint32_t>{0U, 1U, 2U},
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({3}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::UINT32,
+                            tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                            tt::tt_metal::MemoryConfig{})),
+                    &device());
+                ttiom::ops::write_rows(src, ids, st_fused.tail(qi), 0U);
+                tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            }
+
+            // (a) p = 2,050 (2,051 visible positions, visible = 512): shortcut path.
+            const ProbedRun p2050 = run_probed(d_fused, {{0, 2050}});
+            verify_probed(p2050, {{0, 2050}}, t::TopkOrder::AscendingId);
+            CHECK(row_has_pick(p2050.picks, 0, 511U));
+            CHECK_FALSE(row_has_pick(p2050.picks, 0, 512U));
+            CHECK(p2050.stats.last_scorer == q::QsaScorerPath::QsaScan);  // probing=true keeps scores alive
+            CHECK(p2050.stats.topk_path == q::QsaTopkPath::FusedRadix);
+            CHECK(p2050.stats.topk_shortcut_rows == 1U);
+            CHECK(p2050.stats.topk_radix_rows == 0U);
+
+            for (const bool traced : {false, true}) {
+                CAPTURE(traced);
+                const SilentRun s2050 = run_silent(prog_f, d_fused, {{0, 2050}}, traced);
+                CHECK(s2050.host_kv_len == 0U);
+                CHECK(s2050.stats.last_kv_len == 0U);
+                CHECK(s2050.stats.last_scorer == q::QsaScorerPath::Skipped);
+                CHECK(s2050.stats.scorer_skipped_steps == 1U);
+                CHECK(s2050.stats.qsa_scan_steps == 0U);
+                CHECK(s2050.stats.topk_path == q::QsaTopkPath::FusedRadix);
+                CHECK(s2050.stats.topk_shortcut_rows == 1U);
+                CHECK(s2050.stats.topk_radix_rows == 0U);
+                CHECK(std::memcmp(s2050.attn_y.data(), p2050.attn_y.data(), p2050.attn_y.size() * sizeof(float)) == 0);
+            }
+
+            // (b) p = 2,051 (2,052 visible positions, visible = 513, closes block 512): full radix top-k path.
+            const ProbedRun p2051 = run_probed(d_fused, {{0, 2051}});
+            verify_probed(p2051, {{0, 2051}}, t::TopkOrder::AscendingId);
+            CHECK(row_has_pick(p2051.picks, 0, 512U));
+            CHECK_FALSE(row_has_pick(p2051.picks, 0, 513U));
+            CHECK(p2051.stats.last_scorer == q::QsaScorerPath::QsaScan);
+            CHECK(p2051.stats.topk_path == q::QsaTopkPath::FusedRadix);
+            CHECK(p2051.stats.topk_shortcut_rows == 0U);
+            CHECK(p2051.stats.topk_radix_rows == 1U);
+
+            for (const bool traced : {false, true}) {
+                CAPTURE(traced);
+                const SilentRun s2051 = run_silent(prog_f, d_fused, {{0, 2051}}, traced);
+                CHECK(s2051.host_kv_len == 513U);
+                CHECK(s2051.stats.last_kv_len == 513U);
+                CHECK(s2051.stats.last_scorer == q::QsaScorerPath::QsaScan);
+                CHECK(s2051.stats.qsa_scan_steps == 1U);
+                CHECK(s2051.stats.scorer_skipped_steps == 0U);
+                CHECK(s2051.stats.topk_shortcut_rows == 0U);
+                CHECK(s2051.stats.topk_radix_rows == 1U);
+                CHECK(std::memcmp(s2051.attn_y.data(), p2051.attn_y.data(), p2051.attn_y.size() * sizeof(float)) == 0);
+            }
+
+            // (c) Unfused contrast at p = 2,050: shortcut OFF, legacy indexer_score_dsa + topk_large_indices runs.
+            q::Program& prog_u = d_unfused.program(t::kDecodeR);
+            const SilentRun u2050 = run_silent(prog_u, d_unfused, {{0, 2050}}, false);
+            CHECK(u2050.host_kv_len == 512U);
+            CHECK(u2050.stats.last_scorer == q::QsaScorerPath::IndexerScoreDsa);
+            CHECK(u2050.stats.topk_path == q::QsaTopkPath::LegacyTopkLarge);
+            CHECK(u2050.stats.legacy_scorer_steps == 1U);
+            CHECK(u2050.stats.scorer_skipped_steps == 0U);
+
+            // (d) Pooled key & raw-key ring still update unconditionally during shortcut on group-closing step p =
+            // 2,047.
+            plant_pooled(st_fused, amps);
+            plant_pooled(st_unfused, amps);
+            seed_kv(st_unfused);
+            // Zero tail slots on both fixtures so p=2,047 pools identically from known tail slots 0..2 + row 0.
+            {
+                const ttnn::Tensor z_tail = ttnn::zeros(
+                    st_fused.tail(qi).logical_shape(),
+                    st_fused.tail(qi).dtype(),
+                    st_fused.tail(qi).layout(),
+                    std::ref(device()),
+                    tt::tt_metal::MemoryConfig{});
+                ttnn::copy(z_tail, st_fused.tail(qi));
+                ttnn::copy(z_tail, st_unfused.tail(qi));
+                tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            }
+            const t::QsaBytes before_2047 = t::read_qsa_bytes(st_fused, qi, 0, 2048);
+            const SilentRun f2047 = run_silent(prog_f, d_fused, {{0, 2047}}, false);
+            const SilentRun u2047 = run_silent(prog_u, d_unfused, {{0, 2047}}, false);
+            CHECK(f2047.stats.last_scorer == q::QsaScorerPath::Skipped);
+            CHECK(f2047.host_kv_len == 0U);
+            CHECK(u2047.stats.last_scorer == q::QsaScorerPath::IndexerScoreDsa);
+            const t::QsaBytes after_f2047 = t::read_qsa_bytes(st_fused, qi, 0, 2048);
+            const t::QsaBytes after_u2047 = t::read_qsa_bytes(st_unfused, qi, 0, 2048);
+            CHECK(
+                pooled_rows(st_fused, after_f2047.pooled, 511, 512) !=
+                pooled_rows(st_fused, before_2047.pooled, 511, 512));
+            CHECK(
+                pooled_rows(st_fused, after_f2047.pooled, 511, 512) ==
+                pooled_rows(st_unfused, after_u2047.pooled, 511, 512));
+            CHECK(after_f2047.tail == after_u2047.tail);
+        }
+
+        // ---- 2. Mixed-session batch straddling 2,052: Session 0 at 2,050 (visible=512), Session 1 at 2,052
+        // (visible=513)
+        {
+            std::vector<float> amps(kTotalT, 8.0F);
+            for (std::uint32_t b = 0; b < 512U; ++b) {
+                amps[b] = 0.5F + (0.002F * static_cast<float>(b));
+                amps[kQuarter + b] = 0.5F + (0.002F * static_cast<float>(b));
+            }
+            amps[kQuarter + 511U] = 0.0F;
+            amps[kQuarter + 512U] = 4.0F;  // highest visible block in Session 1 (p = 2,052 -> p % 4 == 0, untouched)
+            plant_pooled(st_fused, amps);
+
+            const std::vector<std::pair<int, std::int64_t>> mixed{{0, 2050}, {1, 2052}};
+            const ProbedRun pm = run_probed(d_fused, mixed);
+            verify_probed(pm, mixed, t::TopkOrder::AscendingId);
+            CHECK(row_has_pick(pm.picks, 0, 511U));
+            CHECK_FALSE(row_has_pick(pm.picks, 0, 512U));
+            CHECK(row_has_pick(pm.picks, 1, kQuarter + 512U));
+            CHECK_FALSE(row_has_pick(pm.picks, 1, kQuarter + 513U));
+            CHECK(pm.stats.last_scorer == q::QsaScorerPath::QsaScan);
+            CHECK(pm.stats.topk_shortcut_rows == 1U);
+            CHECK(pm.stats.topk_radix_rows == 1U);
+
+            for (const bool traced : {false, true}) {
+                CAPTURE(traced);
+                const SilentRun sm = run_silent(prog_f, d_fused, mixed, traced);
+                CHECK(sm.host_kv_len == kQuarter + 513U);
+                CHECK(sm.stats.last_scorer == q::QsaScorerPath::QsaScan);
+                CHECK(sm.stats.qsa_scan_steps == 1U);
+                CHECK(sm.stats.scorer_skipped_steps == 0U);
+                CHECK(sm.stats.topk_shortcut_rows == 1U);
+                CHECK(sm.stats.topk_radix_rows == 1U);
+                CHECK(std::memcmp(sm.attn_y.data(), pm.attn_y.data(), pm.attn_y.size() * sizeof(float)) == 0);
+            }
+        }
+
+        // ---- 3. Last partial 32-block page [992, 1024) of Session 1 bordering the 32 pad rows [2048, 2080) of T =
+        // 2,080
+        {
+            // Edge A: visible = 992 (p = 3,968) vs visible = 993 (p = 3,972) — boundary into final 32-block page.
+            std::vector<float> amps(kTotalT, 8.0F);  // traps on out-of-window blocks and all 32 pad rows [2048, 2080)
+            for (std::uint32_t b = 0; b < 992U; ++b) {
+                amps[kQuarter + b] = 0.25F + (0.001F * static_cast<float>(b));
+            }
+            amps[kQuarter + 992U] = 4.0F;  // trap when visible=992, highest valid block when visible=993
+            plant_pooled(st_fused, amps);
+
+            const ProbedRun p992 = run_probed(d_fused, {{1, 3968}});
+            verify_probed(p992, {{1, 3968}}, t::TopkOrder::AscendingId);
+            CHECK_FALSE(row_has_pick(p992.picks, 0, kQuarter + 992U));
+            CHECK(p992.stats.last_scorer == q::QsaScorerPath::QsaScan);
+            CHECK(p992.stats.topk_shortcut_rows == 0U);
+            CHECK(p992.stats.topk_radix_rows == 1U);
+
+            const ProbedRun p993 = run_probed(d_fused, {{1, 3972}});
+            verify_probed(p993, {{1, 3972}}, t::TopkOrder::AscendingId);
+            CHECK(row_has_pick(p993.picks, 0, kQuarter + 992U));
+            CHECK_FALSE(row_has_pick(p993.picks, 0, kQuarter + 993U));
+            const SilentRun t993 = run_silent(prog_f, d_fused, {{1, 3972}}, true);
+            CHECK(t993.stats.last_scorer == q::QsaScorerPath::QsaScan);
+            CHECK(t993.stats.topk_shortcut_rows == 0U);
+            CHECK(t993.stats.topk_radix_rows == 1U);
+            CHECK(std::memcmp(t993.attn_y.data(), p993.attn_y.data(), p993.attn_y.size() * sizeof(float)) == 0);
+
+            // Edge B: visible = 1,023 (p = 4,092) vs visible = 1,024 (p = 4,095) — last block before pad [2048, 2080).
+            std::fill(amps.begin(), amps.end(), 8.0F);  // all 32 pad rows [2048, 2080) hold 8.0 trap
+            for (std::uint32_t b = 0; b < 1022U; ++b) {
+                amps[kQuarter + b] = 0.25F + (0.001F * static_cast<float>(b));
+            }
+            amps[kQuarter + 1022U] = 4.0F;  // highest valid at visible=1,023
+            amps[kQuarter + 1023U] = 8.0F;  // out-of-window trap at visible=1,023
+            plant_pooled(st_fused, amps);
+
+            const ProbedRun p1023 = run_probed(d_fused, {{1, 4092}});
+            verify_probed(p1023, {{1, 4092}}, t::TopkOrder::AscendingId);
+            CHECK(row_has_pick(p1023.picks, 0, kQuarter + 1022U));
+            CHECK_FALSE(row_has_pick(p1023.picks, 0, kQuarter + 1023U));
+            for (std::uint32_t pad = 2U * kQuarter; pad < kTotalT; ++pad) {
+                CHECK_FALSE(row_has_pick(p1023.picks, 0, pad));
+            }
+            const SilentRun t1023 = run_silent(prog_f, d_fused, {{1, 4092}}, true);
+            CHECK(t1023.stats.last_scorer == q::QsaScorerPath::QsaScan);
+            CHECK(t1023.stats.topk_shortcut_rows == 0U);
+            CHECK(t1023.stats.topk_radix_rows == 1U);
+            CHECK(std::memcmp(t1023.attn_y.data(), p1023.attn_y.data(), p1023.attn_y.size() * sizeof(float)) == 0);
+
+            // At p = 4,095 (visible = 1,024, closes block 1,023): lower background so newly pooled block 1,023 wins,
+            // while pad rows [2048, 2080) still hold 8.0 traps and must never leak.
+            for (std::uint32_t b = 0; b < 1023U; ++b) {
+                amps[kQuarter + b] = 0.05F + (0.0001F * static_cast<float>(b));
+            }
+            plant_pooled(st_fused, amps);
+            {
+                std::vector<float> tail_v(3U * kIxDim, 0.0F);
+                for (std::size_t s = 0; s < 3U; ++s) {
+                    std::copy(q_dir.begin(), q_dir.end(), tail_v.begin() + static_cast<std::ptrdiff_t>(s * kIxDim));
+                }
+                const ttnn::Tensor src = ttnn::Tensor::from_vector(
+                    tail_v,
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1, 1, 3, kIxDim}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::FLOAT32,
+                            tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                            tt::tt_metal::MemoryConfig{})),
+                    &device());
+                const ttnn::Tensor ids = ttnn::Tensor::from_vector(
+                    std::vector<std::uint32_t>{0U, 1U, 2U},
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({3}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::UINT32,
+                            tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                            tt::tt_metal::MemoryConfig{})),
+                    &device());
+                ttiom::ops::write_rows(src, ids, st_fused.tail(qi), static_cast<std::uint32_t>(st_fused.tail_slots()));
+                tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            }
+            const ProbedRun p1024 = run_probed(d_fused, {{1, 4095}});
+            verify_probed(p1024, {{1, 4095}}, t::TopkOrder::AscendingId);
+            CHECK(row_has_pick(p1024.picks, 0, kQuarter + 1023U));
+            for (std::uint32_t pad = 2U * kQuarter; pad < kTotalT; ++pad) {
+                CHECK_FALSE(row_has_pick(p1024.picks, 0, pad));
+            }
+            const SilentRun t1024 = run_silent(prog_f, d_fused, {{1, 4095}}, true);
+            CHECK(t1024.stats.last_scorer == q::QsaScorerPath::QsaScan);
+            CHECK(t1024.stats.topk_shortcut_rows == 0U);
+            CHECK(t1024.stats.topk_radix_rows == 1U);
+            CHECK(std::memcmp(t1024.attn_y.data(), p1024.attn_y.data(), p1024.attn_y.size() * sizeof(float)) == 0);
+        }
     }
 }  // TEST_SUITE
