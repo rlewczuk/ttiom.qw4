@@ -78,11 +78,18 @@ def test_log_dir_and_close_twice(engine_bin, tmp_path):
     events = [json.loads(line) for line in lines]
     assert events == engine.events
     assert events[0]["type"] == "config" and engine.config == events[0]
-    # cache_loaded and host_cache_loaded come from a background load, unordered against the request's events
-    # (docs/engine.md § Startup).
-    rest = [e for e in events if e["type"] not in ("cache_loaded", "host_cache_loaded")]
+
+    # cache_loaded, the device_memory diag emitted right after it, and host_cache_loaded come from the background
+    # load thread, unordered against the request's events (docs/engine.md § Request statistics).
+    def is_background_load(event: dict) -> bool:
+        return event["type"] in ("cache_loaded", "host_cache_loaded") or (
+            event["type"] == "diag" and "device_memory" in event
+        )
+
+    rest = [e for e in events if not is_background_load(e)]
     assert rest[-1]["type"] == "diag" and "id" in rest[-1]
     assert [e["type"] for e in events].count("cache_loaded") == 1
+    assert sum(1 for e in events if e["type"] == "diag" and "device_memory" in e) == 1
     assert [e["type"] for e in events].count("host_cache_loaded") == 1
 
 

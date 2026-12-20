@@ -539,17 +539,31 @@ def test_waits_for_the_background_process(background):
 """
 
 
+@pytest.fixture
+def tmpfs_inner(inner, monkeypatch, tmpfs_tmp_path):
+    """An inner pytester session with TMPDIR isolated under tmpfs_tmp_path (on tmpfs even when outer pytest runs on
+    disk, and isolated from concurrent ctest entries under $TTIOM_TEST_TMP_DIR/<checkout>). Depends on tmpfs_tmp_path
+    (which depends on disk_tmp_path), so TTIOM_TMP_DIR is cleared only after disk_tmp_path has read it."""
+    for name in ("TTIOM_TMP_DIR", "TTIOM_TMP_FAST"):
+        monkeypatch.delenv(name, raising=False)
+    tmp = tmpfs_tmp_path / "tmp"
+    tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    return inner
+
+
 def test_on_tmpfs_each_item_and_shared_fixture_gets_a_tmpfs_line_for_what_it_left(
-    inner, monkeypatch, disk_tmp_path, tmpfs_tmp_path
+    tmpfs_inner, monkeypatch, disk_tmp_path, tmpfs_tmp_path
 ):
     # write_bytes leaves out tmpfs, where pytest_host's TMPDIR is: what an item leaves there counts too
     # (docs/TESTING_MANUAL.md § Test disk writes).
     writes = disk_tmp_path / "writes.tsv"
     monkeypatch.setenv("TTIOM_TEST_WRITES", str(writes))
-    inner.makepyfile(test_tmpfs=TMPFS_TESTS)
-    inner.runpytest(f"--basetemp={tmpfs_tmp_path / 'base'}", "-p", "no:cacheprovider", "test_tmpfs.py").assert_outcomes(
-        passed=4
-    )
+    tmpfs_inner.makepyfile(test_tmpfs=TMPFS_TESTS)
+    tmpfs_inner.runpytest(
+        f"--basetemp={tmpfs_tmp_path / 'base'}", "-p", "no:cacheprovider", "test_tmpfs.py"
+    ).assert_outcomes(passed=4)
     rows = {}
     for line in writes.read_text().splitlines():
         written, _, case = line.split("\t")
@@ -614,15 +628,15 @@ def test_sets_up_a_fixture_that_reaps_another_s_process(waited):
 
 
 def test_on_tmpfs_a_shared_fixture_set_up_inside_an_item_is_counted_once(
-    inner, monkeypatch, disk_tmp_path, tmpfs_tmp_path
+    tmpfs_inner, monkeypatch, disk_tmp_path, tmpfs_tmp_path
 ):
     # A shared fixture's bytes on tmpfs count once, on its own line: no item or fixture line comes out negative for
     # them, whether a test or another shared fixture hard-links its files, or its process is reaped in another case
     # (docs/TESTING_MANUAL.md § Test disk writes).
     writes = disk_tmp_path / "writes.tsv"
     monkeypatch.setenv("TTIOM_TEST_WRITES", str(writes))
-    inner.makepyfile(test_nested=TMPFS_NESTED_TESTS)
-    inner.runpytest(
+    tmpfs_inner.makepyfile(test_nested=TMPFS_NESTED_TESTS)
+    tmpfs_inner.runpytest(
         f"--basetemp={tmpfs_tmp_path / 'base'}", "-p", "no:cacheprovider", "test_nested.py"
     ).assert_outcomes(passed=3)
     rows = {}
@@ -668,19 +682,14 @@ def test_hard_links_a_cached_file(cached_dir, tmp_path):
 
 
 def test_on_tmpfs_a_cached_dir_write_goes_to_its_generated_line_not_to_the_tmpfs_lines(
-    inner, monkeypatch, disk_tmp_path, tmpfs_tmp_path
+    tmpfs_inner, monkeypatch, disk_tmp_path, tmpfs_tmp_path
 ):
     # write_bytes leaves out tmpfs: a cache entry written there (cache_root() under a tmpfs TMPDIR, with TTIOM_TMP_DIR
     # unset) is a generated input all the same, not what the item or fixture that wrote it left.
     writes = disk_tmp_path / "writes.tsv"
     monkeypatch.setenv("TTIOM_TEST_WRITES", str(writes))
-    for name in ("TTIOM_TMP_DIR", "TTIOM_TMP_FAST"):
-        monkeypatch.delenv(name, raising=False)
-    (tmpfs_tmp_path / "tmp").mkdir()
-    monkeypatch.setenv("TMPDIR", str(tmpfs_tmp_path / "tmp"))
-    monkeypatch.setattr(tempfile, "tempdir", None)
-    inner.makepyfile(test_generating=TMPFS_GENERATING_TESTS)
-    inner.runpytest(
+    tmpfs_inner.makepyfile(test_generating=TMPFS_GENERATING_TESTS)
+    tmpfs_inner.runpytest(
         f"--basetemp={tmpfs_tmp_path / 'base'}", "-p", "no:cacheprovider", "test_generating.py"
     ).assert_outcomes(passed=5)
     rows = {}
@@ -695,3 +704,41 @@ def test_on_tmpfs_a_cached_dir_write_goes_to_its_generated_line_not_to_the_tmpfs
     # Neither on the tmpfs lines nor taken out of the write_bytes lines, which never counted them.
     others = {case: n for case, n in rows.items() if not case.endswith("(generated)")}
     assert all(abs(n) < slack for n in others.values()), others
+
+
+@pytest.fixture
+def fast_env(monkeypatch):
+    """Mimics ctest's pytest_host environment before the inner fixture runs."""
+    monkeypatch.setenv("TTIOM_TMP_FAST", "1")
+
+
+def test_on_tmpfs_inner_tmpfs_accounting_ignores_sibling_dirs_in_shared_checkout_tmp(
+    fast_env, tmpfs_inner, monkeypatch, disk_tmp_path, tmpfs_tmp_path
+):
+    # During parallel ctest -L host -j 4, host_loader (loader-<pid>) and pytest_host_convert (mp-*) create
+    # sibling directories directly under $TTIOM_TEST_TMP_DIR/<checkout>. Inner sessions must isolate their TMPDIR
+    # so concurrent siblings never pollute inner (tmpfs) counts.
+    writes = disk_tmp_path / "writes.tsv"
+    monkeypatch.setenv("TTIOM_TEST_WRITES", str(writes))
+    sibling = tmpfs_tmp_path.parent / f"loader-regression-probe-{os.getpid()}"
+    tmpfs_inner.makepyfile(
+        test_sibling=f"""
+        from pathlib import Path
+
+        def test_with_concurrent_sibling():
+            sibling = Path({str(sibling)!r})
+            sibling.mkdir(exist_ok=True)
+            (sibling / "two.bin").write_bytes(b"x" * (2 << 20))
+        """
+    )
+    try:
+        tmpfs_inner.runpytest(
+            f"--basetemp={tmpfs_tmp_path / 'base'}", "-p", "no:cacheprovider", "test_sibling.py"
+        ).assert_outcomes(passed=1)
+    finally:
+        shutil.rmtree(sibling, ignore_errors=True)
+    rows = {}
+    for line in writes.read_text().splitlines():
+        written, _, case = line.split("\t")
+        rows[case.removeprefix("test_sibling.py::")] = int(written)
+    assert abs(rows.get("test_with_concurrent_sibling (tmpfs)", 0)) < 64 * 1024
