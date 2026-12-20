@@ -227,6 +227,28 @@ else()
     message(STATUS "uv not found: the gdn_step fixture and its host tests are not registered")
 endif()
 
+# bfp4_slot_matmul (015-QW4-PERF/CARD-FORMAT/OP-BFP4-SLOT-MATMUL): host packer and native Bfp4_b slot matmul.
+add_executable(test_ops_bfp4_slot_matmul
+        test_bfp4_slot_matmul.cpp
+)
+
+target_include_directories(test_ops_bfp4_slot_matmul
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_bfp4_slot_matmul
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_bfp4_slot_matmul_host COMMAND test_ops_bfp4_slot_matmul --test-suite=host LABEL host)
+# Native Bfp4_b slot-indexed expert matmul device tests: Qwen4 gate/down accuracy & fidelity, scan/grouped/multi-K,
+# cross-mode parity, trace replay, zero-alloc, and validation. TIMEOUT 180 so that a hang holds the device for minutes.
+ttiom_add_test(NAME op_bfp4_slot_matmul_device COMMAND test_ops_bfp4_slot_matmul --test-suite=device LABEL device
+               TIMEOUT 180)
+
 # bfp8_slot_matmul (007-QWEN4-35B/OP-BFP8-SLOT-MATMUL): the BFP8_b page decode on hand-built bytes, the K block, and
 # the op on the device; no Python fixture.
 add_executable(test_ops_bfp8_slot_matmul

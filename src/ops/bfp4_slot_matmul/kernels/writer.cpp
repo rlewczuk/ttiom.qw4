@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// bfp4_slot_matmul writer (NCRISC): mirrors mxfp4_matmul writer (scan + grouped with kPad + group_parallel).
+
+#include <cstdint>
+
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_api.h"
+
+constexpr uint32_t cb_out = get_compile_time_arg_val(0);
+constexpr uint32_t cb_sel = get_compile_time_arg_val(1);
+constexpr uint32_t cb_zero = get_compile_time_arg_val(2);
+constexpr uint32_t mt = get_compile_time_arg_val(3);
+constexpr uint32_t nt = get_compile_time_arg_val(4);
+constexpr uint32_t select_len = get_compile_time_arg_val(5);
+constexpr uint32_t grouped = get_compile_time_arg_val(6);
+constexpr uint32_t select_bytes = get_compile_time_arg_val(7);
+constexpr uint32_t num_cores = get_compile_time_arg_val(8);
+constexpr uint32_t out_tile = get_compile_time_arg_val(9);
+constexpr uint32_t group_parallel = get_compile_time_arg_val(10);
+constexpr auto out_args = TensorAccessorArgs<11>();
+constexpr auto sel_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+
+constexpr uint16_t kPad = 0xFFFF;
+
+template <typename A>
+inline uint32_t load_units(const A& sel, uint32_t scratch) {
+    noc_async_read(sel.get_noc_addr(0), scratch, select_bytes);
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint16_t* v = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
+    if constexpr (grouped != 0) {
+        volatile tt_l1_ptr uint16_t* group_of = v + (select_bytes / 2);
+        uint32_t a = 0;
+        for (uint32_t g = 0; g < select_len; ++g) {
+            if (v[g] != kPad) {
+                group_of[a++] = static_cast<uint16_t>(g);
+            }
+        }
+        return a;
+    }
+    uint32_t a = 0;
+    for (uint32_t s = 0; s < select_len; ++s) {
+        if ((v[s] & 0x7FFFU) != 0) {
+            v[a++] = static_cast<uint16_t>(s);
+        }
+    }
+    return a;
+}
+
+inline uint32_t first_item(uint32_t u, uint32_t core) {
+    return (core + num_cores - ((u * nt) % num_cores)) % num_cores;
+}
+inline uint32_t item_count(uint32_t first) { return first < nt ? ((nt - 1 - first) / num_cores) + 1 : 0; }
+
+void kernel_main() {
+    const uint32_t out_addr = get_arg_val<uint32_t>(0);
+    const uint32_t sel_addr = get_arg_val<uint32_t>(1);
+    const uint32_t core = get_arg_val<uint32_t>(2);
+    const auto dst = TensorAccessor(out_args, out_addr, out_tile);
+    const auto sel = TensorAccessor(sel_args, sel_addr, select_bytes);
+    CircularBuffer out(cb_out);
+
+    const uint32_t scratch = (get_write_ptr(cb_sel) + 63) & ~63U;
+    const uint32_t units = load_units(sel, scratch);
+    volatile tt_l1_ptr uint16_t* slot_of = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch);
+    volatile tt_l1_ptr uint16_t* group_of = slot_of + (select_bytes / 2);
+    volatile tt_l1_ptr uint16_t* unit_of = grouped != 0 ? group_of : slot_of;
+
+    if (units < select_len) {
+        const uint32_t zero = get_write_ptr(cb_zero);
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zero);
+        for (uint32_t i = 0; i < out_tile / 4; ++i) {
+            z[i] = 0;
+        }
+        constexpr uint32_t rows = grouped != 0 ? mt : 1;
+        uint32_t next = 0;
+        uint32_t q = 0;
+        for (uint32_t s = 0; s < select_len; ++s) {
+            if (next < units && unit_of[next] == s) {
+                ++next;
+                continue;
+            }
+            const uint32_t first = first_item(q, core);
+            const uint32_t count = item_count(first);
+            for (uint32_t i = 0; i < count; ++i) {
+                for (uint32_t m = 0; m < rows; ++m) {
+                    noc_async_write_page((((s * rows) + m) * nt) + first + (i * num_cores), dst, zero);
+                }
+            }
+            ++q;
+        }
+        noc_async_writes_flushed();
+    }
+
+    if constexpr (group_parallel != 0) {
+        const uint32_t total = units * nt;
+        const uint32_t base = total / num_cores;
+        const uint32_t rem = total % num_cores;
+        const uint32_t start = (core * base) + (core < rem ? core : rem);
+        const uint32_t end = start + base + (core < rem ? 1U : 0U);
+        for (uint32_t g = start; g < end; ++g) {
+            const uint32_t u = g / nt;
+            const uint32_t c = g % nt;
+            const uint32_t out_row = grouped != 0 ? group_of[u] * mt : slot_of[u];
+            out.wait_front(mt);
+            const uint32_t src = out.get_read_ptr();
+            for (uint32_t m = 0; m < mt; ++m) {
+                noc_async_write_page(((out_row + m) * nt) + c, dst, src + (m * out_tile));
+            }
+            noc_async_writes_flushed();
+            out.pop_front(mt);
+        }
+        noc_async_write_barrier();
+        return;
+    }
+
+    for (uint32_t u = 0; u < units; ++u) {
+        const uint32_t out_row = grouped != 0 ? group_of[u] * mt : slot_of[u];
+        const uint32_t first = first_item(u, core);
+        const uint32_t n_items = item_count(first);
+        for (uint32_t i = 0; i < n_items; ++i) {
+            const uint32_t c = first + (i * num_cores);
+            out.wait_front(mt);
+            const uint32_t src = out.get_read_ptr();
+            for (uint32_t m = 0; m < mt; ++m) {
+                noc_async_write_page(((out_row + m) * nt) + c, dst, src + (m * out_tile));
+            }
+            noc_async_writes_flushed();
+            out.pop_front(mt);
+        }
+    }
+    noc_async_write_barrier();
+}

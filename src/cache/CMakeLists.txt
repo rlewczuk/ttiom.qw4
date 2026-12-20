@@ -4,6 +4,8 @@
 # only the header types of ttiom_placement.
 target_sources(libttiom
     PRIVATE
+        bfp4_coded.cpp
+        bfp4_coded.hpp
         bfp8_coded.cpp
         bfp8_coded.hpp
         bfp8_coded_avx512.cpp

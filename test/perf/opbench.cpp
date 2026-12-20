@@ -88,6 +88,7 @@
 #define TTIOM_HAS_UNIFIED_ROUTED_EXPERT_MOE 0
 #endif
 
+#include "cache/bfp4_coded.hpp"
 #include "dense/compute_config.hpp"
 #include "dense/dram_sharded.hpp"
 #include "dense/rope.hpp"
@@ -109,6 +110,7 @@
 #include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/bfp4_expert_down.hpp"
 #include "ttiom/ops/bfp4_expert_gate_up.hpp"
+#include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #if __has_include("ttiom/ops/bfp4_slot_matmul.hpp")
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
@@ -2388,6 +2390,194 @@ void add_bfp8_slot_matmul(Table& t) {
     for (std::size_t i = 0; i < forms[0].size(); ++i) {  // each case beside its twin
         t.push_back(forms[0][i]);
         t.push_back(forms[1][i]);
+    }
+}
+
+// ---- bfp4_slot_matmul: native Bfp4_b slot-indexed expert matmul (576 B N-major kn pages, LoFi) at Qwen4
+// gate [512, 2048] (BF16 out, shared x) and down [2048, 512] (FP32 out, per-group/per-slot x), S = 64, G = 8.
+
+std::vector<float> bfp4_decode_kn(std::span<const std::byte> pages, std::uint32_t N, std::uint32_t K) {
+    const std::uint32_t nt = N / 32, kt = K / 32;
+    std::vector<float> out(std::size_t{N} * K, 0.0f);
+    for (std::uint32_t tc = 0; tc < nt; ++tc) {
+        for (std::uint32_t tr = 0; tr < kt; ++tr) {
+            const auto* p = reinterpret_cast<const std::uint8_t*>(
+                pages.data() + (((std::size_t{tc} * kt) + tr) * ttiom::cache::detail::kBfp4PageBytes));
+            for (std::uint32_t f = 0; f < 4; ++f) {
+                const std::uint32_t kr = (f / 2) * 16, nc = (f % 2) * 16;
+                for (std::uint32_t fr = 0; fr < 16; ++fr) {
+                    const std::uint8_t e = p[(16 * f) + fr];
+                    const float scale = (e == 0) ? 0.0f : std::ldexp(1.0f, static_cast<int>(e) - 129);
+                    for (std::uint32_t fc = 0; fc < 16; ++fc) {
+                        const std::uint8_t byte = p[64 + (128 * f) + (8 * fr) + (fc / 2)];
+                        const std::uint8_t code = (fc & 1U) != 0U ? (byte >> 4U) : (byte & 0x0FU);
+                        const int mag = code & 0x7;
+                        const float val = (mag == 0) ? 0.0f : ((code & 0x8) != 0 ? -float(mag) : float(mag)) * scale;
+                        out[(std::size_t{(tc * 32) + nc + fc} * K) + (tr * 32) + kr + fr] = val;
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+double bfp4_slot_check(
+    const Tensor& out,
+    const std::vector<float>& x,
+    const std::vector<std::vector<float>>& decoded_slots,
+    const MxShape& m,
+    const std::vector<std::uint32_t>& out_blocks,
+    const std::vector<std::uint32_t>& x_blocks,
+    const std::vector<std::uint32_t>& slots) {
+    const std::vector<float> got = out.to_vector<float>();
+    const bool fp32 = out.dtype() == DataType::FLOAT32;
+    const std::size_t threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
+    double d2 = 0.0, w2 = 0.0;
+    for (std::size_t idx = 0; idx < slots.size(); ++idx) {
+        const float* x_ptr = x.data() + (std::size_t{x_blocks[idx]} * R * m.k);
+        const float* w_ptr = decoded_slots[slots[idx]].data();
+        const float* g_ptr = got.data() + (std::size_t{out_blocks[idx]} * R * m.n);
+        std::vector<std::pair<double, double>> partials(threads, {0.0, 0.0});
+        std::vector<std::future<void>> jobs;
+        jobs.reserve(threads);
+        for (std::size_t t = 0; t < threads; ++t) {
+            jobs.push_back(std::async(std::launch::async, [&, t] {
+                double ld2 = 0.0, lw2 = 0.0;
+                for (std::uint32_t n = static_cast<std::uint32_t>(t); n < m.n;
+                     n += static_cast<std::uint32_t>(threads)) {
+                    const float* wr = w_ptr + (std::size_t{n} * m.k);
+                    for (std::uint32_t r = 0; r < R; ++r) {
+                        double acc = 0.0;
+                        const float* xr = x_ptr + (std::size_t{r} * m.k);
+                        for (std::uint32_t k = 0; k < m.k; ++k) {
+                            acc += double(xr[k]) * double(wr[k]);
+                        }
+                        const double want =
+                            fp32 ? acc : double(ttiom::test::devexp::round_bf16(static_cast<float>(acc)));
+                        const double d = double(g_ptr[(std::size_t{r} * m.n) + n]) - want;
+                        ld2 += d * d;
+                        lw2 += want * want;
+                    }
+                }
+                partials[t] = {ld2, lw2};
+            }));
+        }
+        for (auto& j : jobs) {
+            j.get();
+        }
+        for (const auto& [ld2, lw2] : partials) {
+            d2 += ld2;
+            w2 += lw2;
+        }
+    }
+    return std::sqrt(d2 / std::max(w2, 1e-30));
+}
+
+void add_bfp4_slot_matmul(Table& t) {
+    using ttiom::ops::kBfp4PageBytes;
+    using ttiom::ops::kBfp4PageWords;
+    using ttiom::ops::SlotMode;
+    constexpr std::uint32_t kSlots = 64;
+    constexpr std::uint32_t kG = 8;
+    constexpr MxShape kShapes[] = {{"gate", 512, 2048}, {"down", 2048, 512}};
+    constexpr double kActiveBytes = double(kG) * 1024.0 * double(kBfp4PageBytes);
+
+    struct Bfp4BenchWeights {
+        std::vector<std::uint32_t> words;
+        std::vector<std::vector<float>> decoded;
+        std::uint32_t pages_per_slot = 0;
+    };
+    const auto make_weights = [](const MxShape& m, const std::vector<std::uint32_t>& active) {
+        const std::uint32_t P = (m.k / 32) * (m.n / 32);
+        auto fx = std::make_shared<Bfp4BenchWeights>();
+        fx->pages_per_slot = P;
+        fx->words.resize(std::size_t{kSlots} * P * kBfp4PageWords, 0U);
+        fx->decoded.resize(kSlots);
+        std::mt19937 gen((m.n * 29U) + m.k);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        std::vector<float> w_nk(std::size_t{m.n} * m.k);
+        std::vector<std::byte> pages(std::size_t{P} * kBfp4PageBytes);
+        for (const std::uint32_t s : active) {
+            for (float& v : w_nk) {
+                v = nd(gen);
+            }
+            const auto err = ttiom::cache::detail::bfp4_kn_strips_from_gguf(
+                ttiom::gguf::Type::F32, std::as_bytes(std::span<const float>(w_nk)), pages, m.k);
+            if (err.has_value()) {
+                throw std::runtime_error("bfp4_slot_matmul opbench: packer error");
+            }
+            std::memcpy(fx->words.data() + (std::size_t{s} * P * kBfp4PageWords), pages.data(), pages.size());
+            fx->decoded[s] = bfp4_decode_kn(pages, m.n, m.k);
+        }
+        return fx;
+    };
+    const auto bf16_vec = [](std::size_t rows, std::size_t cols, std::uint32_t seed, float sigma) {
+        std::mt19937 gen(seed);
+        std::normal_distribution<float> nd(0.0f, sigma);
+        std::vector<float> x(rows * cols);
+        for (float& v : x) {
+            v = ttiom::test::devexp::round_bf16(nd(gen));
+        }
+        return x;
+    };
+
+    for (const MxShape& m : kShapes) {
+        const bool down = m.n > m.k;
+        const DataType odt = down ? DataType::FLOAT32 : DataType::BFLOAT16;
+        const float sigma = down ? 0.05f : 1.0f;
+        const std::vector<std::uint32_t> active = mx_spread(kG, kSlots);
+
+        // Grouped variant: gate-grouped-shared-g8 (shared x) / down-grouped-g8 (per-group x).
+        {
+            const std::string variant = down ? "down-grouped-g8" : "gate-grouped-shared-g8";
+            const auto make = [=](ttnn::MeshDevice& d) {
+                const auto fx = make_weights(m, active);
+                const Tensor w = Tensor::from_vector(
+                    fx->words,
+                    mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1, kSlots, fx->pages_per_slot, kBfp4PageWords}),
+                    &d);
+                const std::vector<std::uint16_t> idx(active.begin(), active.end());
+                const Tensor it =
+                    Tensor::from_vector(idx, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1, 1, 1, kG}), &d);
+                const std::uint32_t xs = down ? kG : 1U;
+                const std::vector<float> x = bf16_vec(std::size_t{xs} * R, m.k, 17U + m.n, sigma);
+                const Tensor xt = mx_x(d, x, {1, xs, R, m.k});
+                const Tensor out = zeros(d, {1, kG, R, m.n}, odt);
+                std::vector<std::uint32_t> groups(kG);
+                std::iota(groups.begin(), groups.end(), 0U);
+                const std::vector<std::uint32_t> xb = down ? groups : std::vector<std::uint32_t>(kG, 0U);
+                return Case{
+                    .run = [=] { ttiom::ops::bfp4_slot_matmul(SlotMode::grouped, xt, w, it, out); },
+                    .check = [=] { return bfp4_slot_check(out, x, fx->decoded, m, groups, xb, active); },
+                    .against = "fp64 host",
+                    .bound = 0.008};
+            };
+            t.push_back({std::format("bfp4_slot_matmul/{}", variant), 20, kActiveBytes, make});
+        }
+
+        // Scan variant: gate-scan-n8 (shared x) / down-scan-n8 (per-slot x).
+        {
+            const auto make = [=](ttnn::MeshDevice& d) {
+                const auto fx = make_weights(m, active);
+                const Tensor w = Tensor::from_vector(
+                    fx->words,
+                    mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1, kSlots, fx->pages_per_slot, kBfp4PageWords}),
+                    &d);
+                const Tensor mask = mx_mask_tensor(d, active, kSlots);
+                const std::uint32_t xs = down ? kSlots : 1U;
+                const std::vector<float> x = bf16_vec(std::size_t{xs} * R, m.k, 23U + m.n, sigma);
+                const Tensor xt = mx_x(d, x, {1, xs, R, m.k});
+                const Tensor out = zeros(d, {1, kSlots, R, m.n}, odt);
+                const std::vector<std::uint32_t> xb = down ? active : std::vector<std::uint32_t>(kG, 0U);
+                return Case{
+                    .run = [=] { ttiom::ops::bfp4_slot_matmul(SlotMode::scan, xt, w, mask, out); },
+                    .check = [=] { return bfp4_slot_check(out, x, fx->decoded, m, active, xb, active); },
+                    .against = "fp64 host",
+                    .bound = 0.008};
+            };
+            t.push_back({std::format("bfp4_slot_matmul/{}-scan-n8", m.name), 20, kActiveBytes, make});
+        }
     }
 }
 
@@ -5613,6 +5803,7 @@ Table benches() {
     add_sdpa_glue(t);
     add_mxfp4_matmul(t);
     add_bfp8_slot_matmul(t);
+    add_bfp4_slot_matmul(t);
     add_bfp4_hot(t);
     add_bfp4_expert_down(t);
     add_bfp4_expert_gate_up(t);
