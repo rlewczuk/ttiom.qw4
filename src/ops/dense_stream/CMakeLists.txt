@@ -4,11 +4,16 @@
 ttiom_embed_kernels(dense_stream
     NAMESPACE ttiom::ops::dense_stream_kernels
     KERNELS
+        writer_common
         nmajor_reader
         nmajor_writer
         nmajor_compute
         rotating_reader
         rotating_compute
+        splitk_reader
+        splitk_compute
+        splitk_writer
+        unpack
 )
 
 target_sources(libttiom

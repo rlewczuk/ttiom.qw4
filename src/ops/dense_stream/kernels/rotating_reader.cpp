@@ -16,6 +16,7 @@ void kernel_main() {
     constexpr uint32_t BANKS = get_compile_time_arg_val(4);
     constexpr uint32_t GROUP_K = get_compile_time_arg_val(5);
     constexpr uint32_t COLS_PER_WORKER = get_compile_time_arg_val(6);
+    constexpr uint32_t READ_NOC = get_compile_time_arg_val(7);
 
     constexpr uint32_t NUM_GROUPS = KT / GROUP_K;
     constexpr uint32_t PAGES_PER_WORKER_PER_BANK = (KT / BANKS) * COLS_PER_WORKER;
@@ -41,9 +42,9 @@ void kernel_main() {
                 const uint32_t chunk = (col + CHUNK_COLS <= valid_cols) ? CHUNK_COLS : (valid_cols - col);
                 cb_reserve_back(CB_W, CHUNK_COLS);
                 const uint64_t dram_noc =
-                    get_noc_addr_from_bank_id<true>(bank, w_addr + (row_bank_page + col) * W_TILE_BYTES);
-                noc_async_read(dram_noc, get_write_ptr(CB_W), chunk * W_TILE_BYTES);
-                noc_async_read_barrier();
+                    get_noc_addr_from_bank_id<true>(bank, w_addr + (row_bank_page + col) * W_TILE_BYTES, READ_NOC);
+                noc_async_read(dram_noc, get_write_ptr(CB_W), chunk * W_TILE_BYTES, READ_NOC);
+                noc_async_read_barrier(READ_NOC);
                 cb_push_back(CB_W, CHUNK_COLS);
             }
         }

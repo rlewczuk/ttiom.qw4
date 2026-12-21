@@ -55,6 +55,17 @@ std::pair<std::uint32_t, std::uint32_t> bank_n_range(std::uint32_t nt, std::uint
     return {count, offset};
 }
 
+void validate_weight_shape(const DenseStreamPlan& plan, std::uint32_t w_rows, std::uint32_t w_cols) {
+    if (plan.layout == DenseStreamLayout::BankLocalNMajor) {
+        if (w_rows != plan.nt_per_bank * kDenseStreamTile || w_cols != plan.banks * plan.k) {
+            throw std::invalid_argument(
+                "dense_stream: BankLocalNMajor w shape must be [..., nt_per_bank * 32, banks * K]");
+        }
+    } else if (w_rows != plan.k || w_cols != plan.n) {
+        throw std::invalid_argument("dense_stream: RotatingBank w shape must be [..., K, N]");
+    }
+}
+
 tt::tt_metal::CoreRangeSet cores_to_range_set(const std::vector<tt::tt_metal::CoreCoord>& cores) {
     std::vector<tt::tt_metal::CoreRange> ranges;
     ranges.reserve(cores.size());
@@ -77,7 +88,132 @@ using tt::tt_metal::ShardOrientation;
 using tt::tt_metal::ShardSpec;
 using tt::tt_metal::TensorMemoryLayout;
 
+void validate_weight_format_dtype(WeightFormat wfmt, ttnn::DataType w_dtype) {
+    switch (wfmt) {
+        case WeightFormat::Bf16:
+            if (w_dtype != ttnn::DataType::BFLOAT16) {
+                throw std::invalid_argument("dense_stream: WeightFormat::Bf16 requires BFLOAT16 weight storage");
+            }
+            break;
+        case WeightFormat::Bfp8B:
+            if (w_dtype != ttnn::DataType::BFLOAT8_B) {
+                throw std::invalid_argument("dense_stream: WeightFormat::Bfp8B requires BFLOAT8_B weight storage");
+            }
+            break;
+        case WeightFormat::Bfp4B:
+            if (w_dtype != ttnn::DataType::BFLOAT4_B) {
+                throw std::invalid_argument("dense_stream: WeightFormat::Bfp4B requires BFLOAT4_B weight storage");
+            }
+            break;
+        case WeightFormat::Q8Code:
+            if (w_dtype != ttnn::DataType::BFLOAT8_B) {
+                throw std::invalid_argument("dense_stream: Q8Code weights must use BFLOAT8_B storage tiles");
+            }
+            break;
+    }
+}
+
+void validate_noc_pair(std::uint32_t reader_noc, std::uint32_t writer_noc) {
+    if (reader_noc > 1U || writer_noc > 1U) {
+        throw std::invalid_argument("dense_stream: reader_noc and writer_noc must be in {0, 1}");
+    }
+    if (reader_noc == writer_noc) {
+        throw std::invalid_argument("dense_stream: reader_noc and writer_noc must be distinct");
+    }
+}
+
 }  // namespace
+
+namespace detail {
+
+void validate_dense_stream_config(
+    const DenseStreamConfig& cfg, DenseStreamRowMode row_mode, std::optional<WeightFormat> wfmt) {
+    if (cfg.placement != DenseStreamPlacement::Direct16c && cfg.placement != DenseStreamPlacement::Spread10) {
+        throw std::invalid_argument("dense_stream: placement must be Direct16c or Spread10");
+    }
+    if (cfg.layout != DenseStreamLayout::BankLocalNMajor && cfg.layout != DenseStreamLayout::RotatingBank) {
+        throw std::invalid_argument("dense_stream: layout must be BankLocalNMajor or RotatingBank");
+    }
+    if (cfg.split_k == 0U) {
+        throw std::invalid_argument("dense_stream: split_k must be >= 1");
+    }
+    if (cfg.ring_depth != 0U && (cfg.ring_depth < 2U || cfg.ring_depth > 8U)) {
+        throw std::invalid_argument("dense_stream: ring_depth must be in [2, 8]");
+    }
+    validate_noc_pair(cfg.reader_noc, cfg.writer_noc);
+    if (row_mode == DenseStreamRowMode::Chunk) {
+        if (cfg.layout != DenseStreamLayout::BankLocalNMajor) {
+            throw std::invalid_argument("dense_stream: Chunk rows require BankLocalNMajor packed weights");
+        }
+        if (cfg.split_k != 1U) {
+            throw std::invalid_argument("dense_stream: Chunk rows require split_k == 1");
+        }
+        if (cfg.accum_k_block != 0U) {
+            throw std::invalid_argument("dense_stream: Chunk rows do not support accum_k_block");
+        }
+        if (wfmt.has_value() && *wfmt != WeightFormat::Bf16 && *wfmt != WeightFormat::Bfp8B) {
+            throw std::invalid_argument("dense_stream: Chunk rows support only BF16 and BFP8_b packed weights");
+        }
+        return;
+    }
+    if (cfg.layout == DenseStreamLayout::RotatingBank) {
+        if (cfg.split_k != 1U) {
+            throw std::invalid_argument("dense_stream: split_k > 1 requires BankLocalNMajor");
+        }
+        if (cfg.accum_k_block != 0U) {
+            throw std::invalid_argument("dense_stream: accum_k_block is not supported on RotatingBank");
+        }
+        if (cfg.group_k_tiles == 0U) {
+            throw std::invalid_argument("dense_stream: group_k_tiles must be >= 1");
+        }
+        return;
+    }
+    if (cfg.accum_k_block > 0U && cfg.split_k > 1U) {
+        throw std::invalid_argument("dense_stream: accum_k_block is not supported with split_k > 1");
+    }
+    if (cfg.split_k > 1U && (cfg.blk_k != 0U || cfg.ring_depth != 0U || cfg.use_trid_ring)) {
+        throw std::invalid_argument("dense_stream: split_k > 1 does not support blk_k, ring_depth or use_trid_ring");
+    }
+}
+
+}  // namespace detail
+
+DenseStreamRowMode dense_stream_row_mode(std::uint32_t rows) {
+    return (rows == 0U || rows <= detail::kDenseStreamTile) ? DenseStreamRowMode::Decode : DenseStreamRowMode::Chunk;
+}
+
+bool dense_stream_supported(
+    const DenseStreamConfig& cfg,
+    ttnn::DataType x_dtype,
+    ttnn::DataType w_dtype,
+    ttnn::DataType out_dtype,
+    std::uint32_t rows) {
+    try {
+        if (x_dtype != ttnn::DataType::BFLOAT16 && x_dtype != ttnn::DataType::FLOAT32) {
+            return false;
+        }
+        if (out_dtype != ttnn::DataType::BFLOAT16 && out_dtype != ttnn::DataType::FLOAT32) {
+            return false;
+        }
+        if (w_dtype != ttnn::DataType::BFLOAT16 && w_dtype != ttnn::DataType::BFLOAT8_B &&
+            w_dtype != ttnn::DataType::BFLOAT4_B) {
+            return false;
+        }
+        if (cfg.m_live == 0U || cfg.m_live > detail::kDenseStreamTile) {
+            return false;
+        }
+        const WeightFormat wfmt =
+            cfg.weight_format.has_value() ? *cfg.weight_format : detail::weight_format_from_dtype(w_dtype);
+        if (wfmt == WeightFormat::Q8Code) {
+            return false;  // deferred to OP-Q8-CODE-MATMUL
+        }
+        validate_weight_format_dtype(wfmt, w_dtype);
+        detail::validate_dense_stream_config(cfg, dense_stream_row_mode(rows), wfmt);
+        return true;
+    } catch (const std::invalid_argument&) {
+        return false;
+    }
+}
 
 DenseStreamDeviceInfo dense_stream_device_info(ttnn::MeshDevice& dev) {
     DenseStreamDeviceInfo info;
@@ -234,7 +370,8 @@ DenseStreamPlan plan_dense_stream(
     const DenseStreamConfig& cfg,
     ttnn::DataType x_dtype,
     ttnn::DataType w_dtype,
-    ttnn::DataType out_dtype) {
+    ttnn::DataType out_dtype,
+    std::uint32_t rows) {
     if (k == 0 || k % detail::kDenseStreamTile != 0) {
         throw std::invalid_argument("dense_stream: K must be a positive multiple of 32");
     }
@@ -253,9 +390,8 @@ DenseStreamPlan plan_dense_stream(
 
     const WeightFormat wfmt =
         cfg.weight_format.has_value() ? *cfg.weight_format : detail::weight_format_from_dtype(w_dtype);
-    if (wfmt == WeightFormat::Q8Code && w_dtype != ttnn::DataType::BFLOAT8_B) {
-        throw std::invalid_argument("dense_stream: Q8Code weights must use BFLOAT8_B storage tiles");
-    }
+    validate_weight_format_dtype(wfmt, w_dtype);
+    detail::validate_dense_stream_config(cfg, dense_stream_row_mode(rows), wfmt);
 
     const std::uint32_t cpb =
         cfg.cores_per_bank > 0 ? cfg.cores_per_bank : (cfg.placement == DenseStreamPlacement::Direct16c ? 2U : 3U);
@@ -269,6 +405,14 @@ DenseStreamPlan plan_dense_stream(
     p.cores_per_bank = cpb;
     p.total_cores = dev.banks * cpb;
     p.m_live = cfg.m_live;
+    p.rows = rows;
+    p.row_mode = dense_stream_row_mode(rows);
+    p.tile_rows =
+        p.row_mode == DenseStreamRowMode::Chunk ? (rows + detail::kDenseStreamTile - 1) / detail::kDenseStreamTile : 1U;
+    p.split_k = cfg.split_k;
+    p.accum_k_block = cfg.accum_k_block;
+    p.reader_noc = cfg.reader_noc;
+    p.writer_noc = cfg.writer_noc;
     p.layout = cfg.layout;
     p.placement = cfg.placement;
     p.weight_format = wfmt;
@@ -276,6 +420,13 @@ DenseStreamPlan plan_dense_stream(
     p.out_dtype = out_dtype;
     p.fidelity = cfg.fidelity;
     p.cores = select_cores(dev, cfg.placement, cpb);
+
+    if (cfg.split_k > p.kt) {
+        throw std::invalid_argument("dense_stream: split_k must be <= kt");
+    }
+    if (cfg.accum_k_block > 0 && p.kt % cfg.accum_k_block != 0) {
+        throw std::invalid_argument("dense_stream: accum_k_block must divide kt");
+    }
 
     const std::uint64_t x_tile = detail::dense_stream_tile_bytes(x_dtype);
     const std::uint64_t w_tile = detail::dense_stream_weight_tile_bytes(wfmt);
@@ -287,56 +438,16 @@ DenseStreamPlan plan_dense_stream(
     p.core_n_start.resize(p.total_cores);
     p.core_n_end.resize(p.total_cores);
     p.core_out_tile_base.resize(p.total_cores);
+    p.core_task_begin.assign(p.total_cores, 0U);
+    p.core_task_end.assign(p.total_cores, 0U);
+    p.core_reduce_n.assign(p.total_cores, {});
+    p.core_recv_slots.assign(p.total_cores, 0U);
+    p.reducer_core_index.assign(p.nt, 0U);
+    p.reducer_cores.resize(p.nt);
 
     if (cfg.layout == DenseStreamLayout::BankLocalNMajor) {
         p.nt_per_bank = (p.nt + p.banks - 1) / p.banks;
         p.n_padded = p.nt_per_bank * p.banks * detail::kDenseStreamTile;
-
-        std::vector<std::uint32_t> blk_candidates;
-        if (cfg.blk_k > 0) {
-            if (p.kt % cfg.blk_k != 0) {
-                throw std::invalid_argument("dense_stream: blk_k must divide kt");
-            }
-            blk_candidates.push_back(cfg.blk_k);
-        } else {
-            for (const std::uint32_t cand : {32U, 16U, 8U, 4U, 2U, 1U}) {
-                if (p.kt % cand == 0) {
-                    blk_candidates.push_back(cand);
-                }
-            }
-        }
-        std::vector<std::uint32_t> ring_candidates;
-        if (cfg.ring_depth > 0) {
-            if (cfg.ring_depth < 2 || cfg.ring_depth > 8) {
-                throw std::invalid_argument("dense_stream: ring_depth must be in [2, 8]");
-            }
-            ring_candidates.push_back(cfg.ring_depth);
-        } else {
-            ring_candidates = {4U, 3U};
-        }
-
-        bool found = false;
-        for (const std::uint32_t bk : blk_candidates) {
-            for (const std::uint32_t rd : ring_candidates) {
-                const std::uint64_t cb_w = std::uint64_t{rd} * bk * w_tile;
-                const std::uint64_t total = cb_in0 + cb_w + cb_out;
-                if (total <= dev.l1_available_bytes) {
-                    p.blk_k = bk;
-                    p.ring_depth = rd;
-                    p.cb_bytes = total;
-                    found = true;
-                    break;
-                }
-            }
-            if (found) {
-                break;
-            }
-        }
-        if (!found) {
-            throw std::invalid_argument("dense_stream: circular buffers exceed available L1 on BankLocalNMajor");
-        }
-        p.chunks_per_n = p.kt / p.blk_k;
-        p.use_trid_ring = cfg.use_trid_ring && (p.chunks_per_n >= p.ring_depth);
 
         for (std::uint32_t b = 0; b < p.banks; ++b) {
             const auto [valid_n, out_base] = detail::bank_n_range(p.nt, p.banks, b);
@@ -350,13 +461,171 @@ DenseStreamPlan plan_dense_stream(
                 p.core_n_start[cid] = ns;
                 p.core_n_end[cid] = ne;
                 p.core_out_tile_base[cid] = out_base;
+                p.core_reduce_n[cid].reserve(ne - ns);
             }
+        }
+
+        // Every output tile has exactly one reducer/final writer: its unsplit owner core. This keeps
+        // zero-copy L1-sharded output ownership intact when split-K moves producer tasks between bank peers.
+        // The construction below makes padded columns unreachable, partitions disjoint and covering [0, kt) once,
+        // and assigns exactly one reducer per logical tile, so no post-construction coverage matrix is needed.
+        std::vector<std::uint32_t> task_count;
+        if (p.split_k > 1U) {
+            task_count.assign(p.total_cores, 0U);
+        }
+        for (std::uint32_t b = 0; b < p.banks; ++b) {
+            const auto [valid_n, out_base] = detail::bank_n_range(p.nt, p.banks, b);
+            const std::uint32_t bank_core0 = b * p.cores_per_bank;
+            for (std::uint32_t nl = 0; nl < valid_n; ++nl) {
+                const std::uint32_t global_n = out_base + nl;
+                std::uint32_t reducer = std::numeric_limits<std::uint32_t>::max();
+                for (std::uint32_t idx = 0; idx < p.cores_per_bank; ++idx) {
+                    const std::uint32_t cid = bank_core0 + idx;
+                    if (nl >= p.core_n_start[cid] && nl < p.core_n_end[cid]) {
+                        reducer = cid;
+                        break;
+                    }
+                }
+                p.reducer_core_index[global_n] = reducer;
+                p.reducer_cores[global_n] = p.cores[reducer];
+                p.core_reduce_n[reducer].push_back(global_n);
+                if (p.split_k > 1U) {
+                    for (std::uint32_t part = 0; part < p.split_k; ++part) {
+                        const std::uint32_t local = (reducer - bank_core0 + part) % p.cores_per_bank;
+                        ++task_count[bank_core0 + local];
+                    }
+                }
+            }
+        }
+        for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
+            p.core_recv_slots[cid] = static_cast<std::uint32_t>(p.core_reduce_n[cid].size()) * p.split_k;
+        }
+
+        if (p.split_k > 1U) {
+            // Build the disjoint K-partition task list directly into per-core [begin, end) ranges.
+            std::uint32_t total_tasks = 0;
+            for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
+                p.core_task_begin[cid] = total_tasks;
+                total_tasks += task_count[cid];
+                p.core_task_end[cid] = total_tasks;
+            }
+            p.split_tasks.resize(total_tasks);
+            std::vector<std::uint32_t> cursor(p.core_task_begin.begin(), p.core_task_begin.end());
+            std::vector<std::uint32_t> slot_cursor(p.total_cores, 0U);
+            const std::uint32_t base_part = p.kt / p.split_k;
+            const std::uint32_t rem_part = p.kt % p.split_k;
+            for (std::uint32_t b = 0; b < p.banks; ++b) {
+                const auto [valid_n, out_base] = detail::bank_n_range(p.nt, p.banks, b);
+                const std::uint32_t bank_core0 = b * p.cores_per_bank;
+                for (std::uint32_t nl = 0; nl < valid_n; ++nl) {
+                    const std::uint32_t global_n = out_base + nl;
+                    const std::uint32_t reducer = p.reducer_core_index[global_n];
+                    const std::uint32_t slot_base = slot_cursor[reducer];
+                    for (std::uint32_t part = 0; part < p.split_k; ++part) {
+                        const std::uint32_t len = base_part + (part < rem_part ? 1U : 0U);
+                        const std::uint32_t ks = part * base_part + std::min(part, rem_part);
+                        const std::uint32_t local = (reducer - bank_core0 + part) % p.cores_per_bank;
+                        DenseStreamSplitTask t;
+                        t.bank = b;
+                        t.n_local = nl;
+                        t.global_n = global_n;
+                        t.partition = part;
+                        t.k_start = ks;
+                        t.k_end = ks + len;
+                        t.reducer_core = reducer;
+                        t.reducer_slot = slot_base + part;
+                        t.core = bank_core0 + local;
+                        p.split_tasks[cursor[t.core]++] = t;
+                    }
+                    slot_cursor[reducer] += p.split_k;
+                }
+            }
+        }
+
+        if (p.split_k == 1U) {
+            if (p.row_mode == DenseStreamRowMode::Chunk) {
+                // Chunk rows restore an interleaved transient via the unpack op and then run ttnn::linear; the
+                // streaming decode CB budget is never used.
+                p.scratch_bytes = std::uint64_t{p.kt} * p.nt * w_tile;
+                return p;
+            }
+            std::vector<std::uint32_t> blk_candidates;
+            if (cfg.blk_k > 0) {
+                if (p.kt % cfg.blk_k != 0) {
+                    throw std::invalid_argument("dense_stream: blk_k must divide kt");
+                }
+                blk_candidates.push_back(cfg.blk_k);
+            } else {
+                for (const std::uint32_t cand : {32U, 16U, 8U, 4U, 2U, 1U}) {
+                    if (p.kt % cand == 0) {
+                        blk_candidates.push_back(cand);
+                    }
+                }
+            }
+            std::vector<std::uint32_t> ring_candidates;
+            if (cfg.ring_depth > 0) {
+                ring_candidates.push_back(cfg.ring_depth);
+            } else {
+                ring_candidates = {4U, 3U};
+            }
+            const std::uint64_t cb_part = (p.accum_k_block > 0 && p.kt / p.accum_k_block > 1U) ? 4096ULL : 0ULL;
+            bool found = false;
+            for (const std::uint32_t bk : blk_candidates) {
+                for (const std::uint32_t rd : ring_candidates) {
+                    const std::uint64_t cb_w = std::uint64_t{rd} * bk * w_tile;
+                    const std::uint64_t total = cb_in0 + cb_w + cb_part + cb_out;
+                    if (total <= dev.l1_available_bytes) {
+                        p.blk_k = bk;
+                        p.ring_depth = rd;
+                        p.cb_in0 = cb_in0;
+                        p.cb_w = cb_w;
+                        p.cb_part = cb_part;
+                        p.cb_recv = 0;
+                        p.cb_out = cb_out;
+                        p.cb_bytes = total;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    break;
+                }
+            }
+            if (!found) {
+                throw std::invalid_argument("dense_stream: circular buffers exceed available L1 on BankLocalNMajor");
+            }
+            p.chunks_per_n = p.kt / p.blk_k;
+            p.use_trid_ring = cfg.use_trid_ring && (p.chunks_per_n >= p.ring_depth);
+        } else {
+            std::uint32_t max_task_len = 0;
+            for (const DenseStreamSplitTask& t : p.split_tasks) {
+                max_task_len = std::max(max_task_len, t.k_end - t.k_start);
+            }
+            std::uint64_t max_recv_slots = 0;
+            for (const std::uint32_t slots : p.core_recv_slots) {
+                max_recv_slots = std::max<std::uint64_t>(max_recv_slots, slots);
+            }
+            const std::uint64_t cb_part = 4096ULL;
+            const std::uint64_t cb_recv = max_recv_slots * 4096ULL;
+            const std::uint64_t cb_w = std::uint64_t{max_task_len} * w_tile;
+            const std::uint64_t total = cb_in0 + cb_w + cb_part + cb_recv + cb_out;
+            if (total > dev.l1_available_bytes) {
+                throw std::invalid_argument(
+                    "dense_stream: circular buffers exceed available L1 on BankLocalNMajor split-K");
+            }
+            p.blk_k = max_task_len;
+            p.ring_depth = 1;
+            p.chunks_per_n = 1;
+            p.use_trid_ring = false;
+            p.cb_in0 = cb_in0;
+            p.cb_w = cb_w;
+            p.cb_part = cb_part;
+            p.cb_recv = cb_recv;
+            p.cb_out = cb_out;
+            p.cb_bytes = total;
         }
     } else {
         // RotatingBank
-        if (cfg.group_k_tiles == 0) {
-            throw std::invalid_argument("dense_stream: group_k_tiles must be >= 1");
-        }
         if (std::uint64_t{p.kt} % (std::uint64_t{p.banks} * cfg.group_k_tiles) != 0) {
             throw std::invalid_argument("dense_stream: RotatingBank requires kt % (banks * group_k_tiles) == 0");
         }
@@ -366,9 +635,6 @@ DenseStreamPlan plan_dense_stream(
         p.cols_per_worker = (p.nt + p.total_cores - 1) / p.total_cores;
 
         const std::uint32_t rd = cfg.ring_depth > 0 ? cfg.ring_depth : 4U;
-        if (rd < 2 || rd > 8) {
-            throw std::invalid_argument("dense_stream: ring_depth must be in [2, 8]");
-        }
         const std::uint32_t bk = cfg.blk_k > 0 ? cfg.blk_k : std::min<std::uint32_t>(p.cols_per_worker, 16U);
         const std::uint64_t cb_part = p.cols_per_worker > 4 ? (std::uint64_t{p.cols_per_worker} * 4096ULL) : 0ULL;
         const std::uint64_t cb_w = std::uint64_t{rd} * bk * w_tile;
@@ -379,6 +645,11 @@ DenseStreamPlan plan_dense_stream(
         p.blk_k = bk;
         p.ring_depth = rd;
         p.chunks_per_n = p.kt / p.group_k_tiles;
+        p.cb_in0 = cb_in0;
+        p.cb_w = cb_w;
+        p.cb_part = cb_part;
+        p.cb_recv = 0;
+        p.cb_out = cb_out;
         p.cb_bytes = total;
         p.use_trid_ring = cfg.use_trid_ring && (p.chunks_per_n >= p.ring_depth);
 
@@ -389,10 +660,31 @@ DenseStreamPlan plan_dense_stream(
             p.core_n_start[cid] = ns;
             p.core_n_end[cid] = ne;
             p.core_out_tile_base[cid] = 0;
+            p.core_reduce_n[cid].reserve(ne - ns);
+            for (std::uint32_t gn = ns; gn < ne; ++gn) {
+                p.reducer_core_index[gn] = cid;
+                p.reducer_cores[gn] = p.cores[cid];
+                p.core_reduce_n[cid].push_back(gn);
+            }
+            p.core_recv_slots[cid] = ne - ns;
         }
     }
 
     return p;
+}
+
+void validate_dense_stream_weight_shape(
+    const DenseStreamConfig& cfg,
+    std::uint32_t k,
+    std::uint32_t n,
+    const DenseStreamDeviceInfo& dev,
+    ttnn::DataType w_dtype,
+    std::uint32_t w_rows,
+    std::uint32_t w_cols,
+    std::uint32_t rows) {
+    const DenseStreamPlan plan =
+        plan_dense_stream(k, n, dev, cfg, ttnn::DataType::BFLOAT16, w_dtype, ttnn::DataType::BFLOAT16, rows);
+    detail::validate_weight_shape(plan, w_rows, w_cols);
 }
 
 MemoryConfig weight_memory_config(const DenseStreamPlan& plan, ttnn::MeshDevice& dev) {

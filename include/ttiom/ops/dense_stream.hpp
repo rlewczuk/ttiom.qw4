@@ -24,6 +24,23 @@ enum class DenseStreamPlacement : std::uint8_t {
     Spread10,   // 2-3 cores/bank spread across all compute rows + West/East edges
 };
 
+enum class DenseStreamRowMode : std::uint8_t {
+    Decode,  // rows == 0 or rows <= 32: one 32-row tile with m_live live rows
+    Chunk,   // rows > 32: every row covered by tile_rows = ceil(rows / 32) tile rows
+};
+
+struct DenseStreamSplitTask {
+    std::uint32_t core = 0;  // index into DenseStreamPlan::cores
+    std::uint32_t bank = 0;
+    std::uint32_t n_local = 0;       // valid local N tile in the bank's packed shard
+    std::uint32_t global_n = 0;      // logical N tile in [0, nt)
+    std::uint32_t partition = 0;     // K partition in [0, split_k)
+    std::uint32_t k_start = 0;       // first K tile of this partition
+    std::uint32_t k_end = 0;         // one past the last K tile of this partition
+    std::uint32_t reducer_core = 0;  // core index of the output tile's final writer
+    std::uint32_t reducer_slot = 0;  // CB_RECV slot index on the reducer core
+};
+
 enum class WeightFormat : std::uint8_t {
     Bf16,
     Bfp8B,
@@ -45,10 +62,15 @@ struct DenseStreamConfig {
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
     std::uint32_t m_live = 1;          // active decode rows in [1, 32]; <= 4 uses live-face row reads
     std::uint32_t cores_per_bank = 0;  // 0 = auto (2 for Direct16c, 3 for Spread10)
-    std::uint32_t blk_k = 0;           // 0 = auto-selected to divide kt and fit L1
-    std::uint32_t ring_depth = 0;      // 0 = auto-selected in [3, 6]
+    std::uint32_t blk_k = 0;           // 0 = auto-selected to divide kt and fit L1 (unsplit decode only)
+    std::uint32_t ring_depth = 0;      // 0 = auto-selected in [3, 6]; must be in [2, 8] when non-zero
     std::uint32_t group_k_tiles = 4;   // RotatingBank K-group size (default 4)
-    bool use_trid_ring = false;        // default false (plain barrier per chunk, immune to short-job TRID bug)
+    bool use_trid_ring = false;        // unsplit decode only; default false (immune to short-job TRID bug)
+    std::uint32_t split_k = 1;         // disjoint K partitions per logical output tile (BankLocalNMajor decode)
+    std::uint32_t accum_k_block = 0;   // K-tile block accumulation size; 0 keeps whole-K sequential DEST
+                                       // (BankLocalNMajor unsplit decode only; rejected for Chunk/Rotating/split-K)
+    std::uint32_t reader_noc = 0;      // NOC used by weight/unpack reads
+    std::uint32_t writer_noc = 1;      // NOC used by activation fanout, partial sends and output writes
     std::optional<WeightFormat> weight_format = std::nullopt;  // inferred from weight dtype when unset
 };
 
@@ -68,6 +90,13 @@ struct DenseStreamPlan {
     std::uint32_t group_k_tiles = 4;
     std::uint32_t cols_per_worker = 0;
     std::uint32_t m_live = 1;
+    std::uint32_t rows = 0;
+    std::uint32_t tile_rows = 1;
+    DenseStreamRowMode row_mode = DenseStreamRowMode::Decode;
+    std::uint32_t split_k = 1;
+    std::uint32_t accum_k_block = 0;
+    std::uint32_t reader_noc = 0;
+    std::uint32_t writer_noc = 1;
     DenseStreamLayout layout = DenseStreamLayout::BankLocalNMajor;
     DenseStreamPlacement placement = DenseStreamPlacement::Direct16c;
     WeightFormat weight_format = WeightFormat::Bf16;
@@ -75,12 +104,28 @@ struct DenseStreamPlan {
     ttnn::DataType out_dtype = ttnn::DataType::BFLOAT16;
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
     bool use_trid_ring = false;
+    // Circular-buffer byte sizes and the peak call-local DRAM scratch (interleaved W for Chunk rows).
     std::uint64_t cb_bytes = 0;
+    std::uint64_t cb_in0 = 0;
+    std::uint64_t cb_w = 0;
+    std::uint64_t cb_part = 0;
+    std::uint64_t cb_recv = 0;
+    std::uint64_t cb_out = 0;
+    std::uint64_t scratch_bytes = 0;
     std::vector<tt::tt_metal::CoreCoord> cores;
     std::vector<std::uint32_t> core_bank;
     std::vector<std::uint32_t> core_n_start;
     std::vector<std::uint32_t> core_n_end;
     std::vector<std::uint32_t> core_out_tile_base;
+    // Split-K assignment: tasks are grouped per core in [core_task_begin, core_task_end).
+    std::vector<DenseStreamSplitTask> split_tasks;
+    std::vector<std::uint32_t> core_task_begin;
+    std::vector<std::uint32_t> core_task_end;
+    // For each core, the global N tiles it reduces and finally writes, ascending; empty if not a reducer.
+    std::vector<std::vector<std::uint32_t>> core_reduce_n;
+    std::vector<std::uint32_t> core_recv_slots;          // core_reduce_n[c].size() * split_k
+    std::vector<std::uint32_t> reducer_core_index;       // [nt] -> core index of the output tile's final writer
+    std::vector<tt::tt_metal::CoreCoord> reducer_cores;  // [nt] -> CoreCoord of the output tile's final writer
 };
 
 // Queries device DRAM bank count, compute grid, available L1, and NOC_0 optimal DRAM workers.
@@ -91,6 +136,17 @@ DenseStreamDeviceInfo dense_stream_device_info(ttnn::MeshDevice& dev);
 std::vector<tt::tt_metal::CoreCoord> select_cores(
     const DenseStreamDeviceInfo& dev, DenseStreamPlacement placement, std::uint32_t cores_per_bank);
 
+// Row mode selected for a row extent; 0 means one decode tile whose live rows come from cfg.m_live.
+DenseStreamRowMode dense_stream_row_mode(std::uint32_t rows);
+
+// Host-only capability query: whether dense_stream supports this config, dtypes and row extent.
+bool dense_stream_supported(
+    const DenseStreamConfig& cfg,
+    ttnn::DataType x_dtype,
+    ttnn::DataType w_dtype,
+    ttnn::DataType out_dtype,
+    std::uint32_t rows = 0);
+
 // Builds and validates a DenseStreamPlan on host without opening a device.
 DenseStreamPlan plan_dense_stream(
     std::uint32_t k,
@@ -99,7 +155,20 @@ DenseStreamPlan plan_dense_stream(
     const DenseStreamConfig& cfg = {},
     ttnn::DataType x_dtype = ttnn::DataType::BFLOAT16,
     ttnn::DataType w_dtype = ttnn::DataType::BFLOAT16,
-    ttnn::DataType out_dtype = ttnn::DataType::BFLOAT16);
+    ttnn::DataType out_dtype = ttnn::DataType::BFLOAT16,
+    std::uint32_t rows = 0);
+
+// Host-only validator of a physical weight tensor shape for the planned packed layout and dtype.
+// Throws std::invalid_argument on an unsupported layout/format or a malformed packed shape.
+void validate_dense_stream_weight_shape(
+    const DenseStreamConfig& cfg,
+    std::uint32_t k,
+    std::uint32_t n,
+    const DenseStreamDeviceInfo& dev,
+    ttnn::DataType w_dtype,
+    std::uint32_t w_rows,
+    std::uint32_t w_cols,
+    std::uint32_t rows = 0);
 
 // DRAM memory config for packed weights (WIDTH_SHARDED for BankLocalNMajor, INTERLEAVED for RotatingBank).
 tt::tt_metal::MemoryConfig weight_memory_config(const DenseStreamPlan& plan, ttnn::MeshDevice& dev);
@@ -135,9 +204,15 @@ void unpack_rotating_bank_inplace(
     std::uint32_t cols_per_worker);
 
 // Executes out = x @ W using Blackhole bank-order dense weight streaming.
-// - For M <= 32 (one tile row), runs the streaming kernels on `w` (packed per cfg.layout).
-// - For M > 32 (prefill), routes to interleaved ttnn::matmul when `w` is INTERLEAVED (unpacked),
-//   or throws std::invalid_argument on decode-only packed weights.
+// - For M <= 32 (one tile row), runs the streaming kernels on `w` (packed per cfg.layout), including the
+//   split-K (cfg.split_k > 1) and matched K-block (cfg.accum_k_block) decode paths.
+// - For M > 32 (prefill, Chunk rows):
+//   * packed BankLocalNMajor BF16/BFP8_b weights: allocates a call-local interleaved [K, N] DRAM transient
+//     (reported in DenseStreamPlan::scratch_bytes), restores original tile order with an internal device unpack
+//     op, then runs ttnn::linear with dense::matmul_config(cfg.fidelity) into `out`;
+//   * unpacked INTERLEAVED weights: routes directly to ttnn::linear with dense::matmul_config(cfg.fidelity);
+//   * rejects RotatingBank, unsupported packed combinations (Bfp4B/Q8Code, other dtypes), non-INTERLEAVED
+//     `x`/`out`, cfg.split_k > 1 and cfg.accum_k_block != 0 with std::invalid_argument.
 // - `scales`: optional per-(n, k) scale tensor reserved for WeightFormat::Q8Code (OP-Q8-CODE-MATMUL).
 void dense_stream(
     const ttnn::Tensor& x,

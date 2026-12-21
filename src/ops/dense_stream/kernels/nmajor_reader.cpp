@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from src.ref/tenstorrent/qwen4-35b-p150x1-4 (commit cf231d1652151cb8c67df40687ffa24e0b219320),
-// port/kernels_mega/direct_nmajor_dm.cpp (Apache-2.0): NCRISC (NOC_0) bank-local N-major DRAM weight reader.
+// port/kernels_mega/direct_nmajor_dm.cpp (Apache-2.0): NCRISC bank-local N-major DRAM weight reader.
 
 #include <cstdint>
 
@@ -14,6 +14,7 @@ void kernel_main() {
     constexpr uint32_t W_TILE_BYTES = get_compile_time_arg_val(3);
     constexpr uint32_t RING_DEPTH = get_compile_time_arg_val(4);
     constexpr uint32_t USE_TRID_RING = get_compile_time_arg_val(5);
+    constexpr uint32_t READ_NOC = get_compile_time_arg_val(6);
 
     constexpr uint32_t CHUNK_BYTES = BLK_K * W_TILE_BYTES;
     constexpr uint32_t CHUNKS_PER_N = KT / BLK_K;
@@ -34,9 +35,10 @@ void kernel_main() {
         for (uint32_t n = n_start; n < n_end; ++n) {
             for (uint32_t c = 0; c < CHUNKS_PER_N; ++c) {
                 cb_reserve_back(CB_W, BLK_K);
-                const uint64_t dram_noc = get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES);
-                noc_async_read(dram_noc, get_write_ptr(CB_W), CHUNK_BYTES);
-                noc_async_read_barrier();
+                const uint64_t dram_noc =
+                    get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES, READ_NOC);
+                noc_async_read(dram_noc, get_write_ptr(CB_W), CHUNK_BYTES, READ_NOC);
+                noc_async_read_barrier(READ_NOC);
                 cb_push_back(CB_W, BLK_K);
                 tile_off += BLK_K;
             }
@@ -57,16 +59,17 @@ void kernel_main() {
         for (uint32_t i = 0; i < INFLIGHT; ++i) {
             const uint32_t slot = issued % RING_DEPTH;
             const uint32_t trid = slot + 1;
-            noc_async_read_set_trid(trid);
-            const uint64_t dram_noc = get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES);
-            noc_async_read(dram_noc, cb_base + slot * CHUNK_BYTES, CHUNK_BYTES);
+            noc_async_read_set_trid(trid, READ_NOC);
+            const uint64_t dram_noc =
+                get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES, READ_NOC);
+            noc_async_read(dram_noc, cb_base + slot * CHUNK_BYTES, CHUNK_BYTES, READ_NOC);
             tile_off += BLK_K;
             ++issued;
         }
 
         while (completed < total_chunks) {
             const uint32_t wait_trid = (completed % RING_DEPTH) + 1;
-            noc_async_read_barrier_with_trid(wait_trid);
+            noc_async_read_barrier_with_trid(wait_trid, READ_NOC);
             cb_push_back(CB_W, BLK_K);
             ++completed;
 
@@ -74,13 +77,14 @@ void kernel_main() {
                 cb_reserve_back(CB_W, INFLIGHT * BLK_K);
                 const uint32_t slot = issued % RING_DEPTH;
                 const uint32_t trid = slot + 1;
-                noc_async_read_set_trid(trid);
-                const uint64_t dram_noc = get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES);
-                noc_async_read(dram_noc, cb_base + slot * CHUNK_BYTES, CHUNK_BYTES);
+                noc_async_read_set_trid(trid, READ_NOC);
+                const uint64_t dram_noc =
+                    get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES, READ_NOC);
+                noc_async_read(dram_noc, cb_base + slot * CHUNK_BYTES, CHUNK_BYTES, READ_NOC);
                 tile_off += BLK_K;
                 ++issued;
             }
         }
-        noc_async_read_set_trid(0);
+        noc_async_read_set_trid(0, READ_NOC);
     }
 }

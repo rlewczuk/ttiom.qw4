@@ -273,6 +273,393 @@ TEST_SUITE("host") {
         unpack_rotating_bank_inplace(buf, tile_bytes, kt, nt, banks, group_k, cols_per_worker);
         CHECK(buf == orig);
     }
+
+    TEST_CASE("dense_stream_row_mode and dense_stream_supported expose the row/layout/split matrix") {
+        CHECK(dense_stream_row_mode(0) == DenseStreamRowMode::Decode);
+        CHECK(dense_stream_row_mode(1) == DenseStreamRowMode::Decode);
+        CHECK(dense_stream_row_mode(32) == DenseStreamRowMode::Decode);
+        CHECK(dense_stream_row_mode(33) == DenseStreamRowMode::Chunk);
+        CHECK(dense_stream_row_mode(64) == DenseStreamRowMode::Chunk);
+        CHECK(dense_stream_row_mode(2048) == DenseStreamRowMode::Chunk);
+
+        const DenseStreamConfig base;
+        CHECK(dense_stream_supported(base, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 1));
+        CHECK(dense_stream_supported(base, DataType::FLOAT32, DataType::BFLOAT8_B, DataType::FLOAT32, 32));
+        CHECK(dense_stream_supported(base, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 64));
+        CHECK_FALSE(dense_stream_supported(base, DataType::BFLOAT16, DataType::FLOAT32, DataType::BFLOAT16, 1));
+        CHECK_FALSE(dense_stream_supported(base, DataType::BFLOAT4_B, DataType::BFLOAT16, DataType::BFLOAT16, 1));
+        CHECK_FALSE(dense_stream_supported(base, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT8_B, 1));
+
+        DenseStreamConfig chunk_bad = base;
+        chunk_bad.split_k = 2;
+        CHECK_FALSE(dense_stream_supported(chunk_bad, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64));
+        chunk_bad = base;
+        chunk_bad.weight_format = WeightFormat::Bfp4B;
+        CHECK_FALSE(dense_stream_supported(chunk_bad, DataType::BFLOAT16, DataType::BFLOAT4_B, DataType::BFLOAT16, 64));
+        CHECK(dense_stream_supported(base, DataType::BFLOAT16, DataType::BFLOAT4_B, DataType::BFLOAT16, 32));
+        chunk_bad = base;
+        chunk_bad.layout = DenseStreamLayout::RotatingBank;
+        CHECK_FALSE(dense_stream_supported(chunk_bad, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64));
+        CHECK(dense_stream_supported(chunk_bad, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32));
+
+        DenseStreamConfig decode_split = base;
+        decode_split.split_k = 2;
+        CHECK(dense_stream_supported(decode_split, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32));
+        decode_split.layout = DenseStreamLayout::RotatingBank;
+        CHECK_FALSE(
+            dense_stream_supported(decode_split, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32));
+        DenseStreamConfig decode_accum = base;
+        decode_accum.accum_k_block = 4;
+        CHECK(dense_stream_supported(decode_accum, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32));
+        decode_accum.layout = DenseStreamLayout::RotatingBank;
+        CHECK_FALSE(
+            dense_stream_supported(decode_accum, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32));
+
+        DenseStreamConfig bad_noc = base;
+        bad_noc.reader_noc = 0;
+        bad_noc.writer_noc = 0;
+        CHECK_FALSE(dense_stream_supported(bad_noc, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 1));
+        bad_noc.writer_noc = 2;
+        CHECK_FALSE(dense_stream_supported(bad_noc, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 1));
+
+        DenseStreamConfig q8 = base;
+        q8.weight_format = WeightFormat::Q8Code;
+        CHECK_FALSE(dense_stream_supported(q8, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 1));
+
+        // Capability query and planner agree on the shared config validation.
+        const auto dev = p150a_device();
+        DenseStreamConfig bad_pair = base;
+        bad_pair.split_k = 2;
+        bad_pair.accum_k_block = 4;
+        CHECK_FALSE(dense_stream_supported(bad_pair, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32));
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, bad_pair), std::invalid_argument);
+
+        DenseStreamConfig chunk_accum = base;
+        chunk_accum.accum_k_block = 4;
+        CHECK_FALSE(
+            dense_stream_supported(chunk_accum, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64));
+        CHECK_THROWS_AS(
+            plan_dense_stream(
+                512, 512, dev, chunk_accum, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64),
+            std::invalid_argument);
+
+        for (const std::uint32_t rd : {1U, 9U}) {
+            DenseStreamConfig bad_ring = base;
+            bad_ring.ring_depth = rd;
+            CHECK_FALSE(
+                dense_stream_supported(bad_ring, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32));
+            CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, bad_ring), std::invalid_argument);
+        }
+
+        DenseStreamConfig rot_group = base;
+        rot_group.layout = DenseStreamLayout::RotatingBank;
+        rot_group.group_k_tiles = 0;
+        CHECK_FALSE(dense_stream_supported(rot_group, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32));
+        CHECK_THROWS_AS(plan_dense_stream(1024, 512, dev, rot_group), std::invalid_argument);
+
+        for (auto mutate : {0, 1, 2}) {
+            DenseStreamConfig split_knob = base;
+            split_knob.split_k = 2;
+            if (mutate == 0) {
+                split_knob.blk_k = 1;
+            } else if (mutate == 1) {
+                split_knob.ring_depth = 4;
+            } else {
+                split_knob.use_trid_ring = true;
+            }
+            CHECK_FALSE(
+                dense_stream_supported(split_knob, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32));
+            CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, split_knob), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("plan_dense_stream split-K tasks cover K once per output with one reducer and idle workers") {
+        const auto dev = p150a_device();
+        constexpr std::uint32_t K = 512;  // kt = 16
+        constexpr std::uint32_t N = 288;  // nt = 9, nonuniform banks
+        constexpr std::uint32_t nt = 9;
+        constexpr std::uint32_t kt = 16;
+        for (const std::uint32_t split_k : {1U, 2U, 3U, 4U}) {
+            DenseStreamConfig cfg;
+            cfg.split_k = split_k;
+            const auto p = plan_dense_stream(K, N, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+            REQUIRE(p.split_k == split_k);
+            REQUIRE(p.row_mode == DenseStreamRowMode::Decode);
+            CHECK(p.kt == kt);
+            CHECK(p.nt == nt);
+            CHECK(p.nt_per_bank == 2);
+            CHECK(p.total_cores == 16);
+            if (split_k > 1) {
+                CHECK(p.split_tasks.size() == nt * split_k);
+                std::vector<std::uint32_t> per_tile_tasks(nt, 0);
+                std::vector<std::vector<std::uint32_t>> covered(nt, std::vector<std::uint32_t>(kt, 0));
+                for (const auto& t : p.split_tasks) {
+                    REQUIRE(t.global_n < nt);
+                    const auto [valid_n, out_base] = detail::bank_n_range(nt, p.banks, t.bank);
+                    CHECK(t.global_n == out_base + t.n_local);
+                    CHECK(t.n_local < valid_n);  // padded columns are never assigned
+                    REQUIRE(t.core < p.total_cores);
+                    CHECK(t.reducer_core == p.reducer_core_index[t.global_n]);
+                    CHECK(t.reducer_slot < p.core_recv_slots[t.reducer_core]);
+                    CHECK(t.k_start < t.k_end);
+                    CHECK(t.k_end <= kt);
+                    for (std::uint32_t k = t.k_start; k < t.k_end; ++k) {
+                        ++covered[t.global_n][k];
+                    }
+                    ++per_tile_tasks[t.global_n];
+                }
+                for (std::uint32_t gn = 0; gn < nt; ++gn) {
+                    CHECK(per_tile_tasks[gn] == split_k);
+                    for (std::uint32_t k = 0; k < kt; ++k) {
+                        CHECK(covered[gn][k] == 1);
+                    }
+                }
+            } else {
+                CHECK(p.split_tasks.empty());  // unsplit decode never builds the split-K task table
+            }
+
+            std::vector<std::uint32_t> reduce_count(nt, 0);
+            std::uint32_t idle_cores = 0;
+            std::uint32_t max_recv_slots = 0;
+            for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
+                REQUIRE(p.core_task_begin[cid] <= p.core_task_end[cid]);
+                for (std::uint32_t i = p.core_task_begin[cid]; i < p.core_task_end[cid]; ++i) {
+                    CHECK(p.split_tasks[i].core == cid);
+                }
+                if (split_k > 1 ? (p.core_task_begin[cid] == p.core_task_end[cid]) : p.core_reduce_n[cid].empty()) {
+                    ++idle_cores;
+                }
+                CHECK(p.core_recv_slots[cid] == p.core_reduce_n[cid].size() * split_k);
+                max_recv_slots = std::max(max_recv_slots, p.core_recv_slots[cid]);
+                for (const std::uint32_t gn : p.core_reduce_n[cid]) {
+                    CHECK(p.reducer_core_index[gn] == cid);
+                    CHECK(p.reducer_cores[gn] == p.cores[cid]);
+                    ++reduce_count[gn];
+                }
+            }
+            for (std::uint32_t gn = 0; gn < nt; ++gn) {
+                CHECK(reduce_count[gn] == 1);  // every output tile has exactly one final writer
+            }
+            // N=288 with nt=9: banks 1..7 have one valid tile; split_k=1 leaves their second worker idle.
+            if (split_k == 1) {
+                CHECK(idle_cores == 7);
+            } else {
+                CHECK(idle_cores == 0);
+            }
+
+            const std::uint32_t max_task_len = (kt + split_k - 1) / split_k;
+            CHECK(p.cb_in0 == std::uint64_t{kt} * 2048);
+            CHECK(p.cb_out == 4ULL * 4096);
+            CHECK(p.cb_part == (split_k == 1 ? 0ULL : 4096ULL));
+            CHECK(p.cb_recv == (split_k == 1 ? 0ULL : std::uint64_t{max_recv_slots} * 4096));
+            if (split_k > 1) {
+                CHECK(p.blk_k == max_task_len);
+                CHECK(p.ring_depth == 1);
+                CHECK_FALSE(p.use_trid_ring);
+            }
+            CHECK(p.cb_bytes == p.cb_in0 + p.cb_w + p.cb_part + p.cb_recv + p.cb_out);
+            CHECK(p.cb_bytes <= dev.l1_available_bytes);
+        }
+    }
+
+    TEST_CASE("split-K reducer ownership matches L1-sharded output shards") {
+        const auto dev = p150a_device();
+        constexpr std::uint32_t K = 512;
+        constexpr std::uint32_t N = 1024;  // nt = 32, 16 cores -> 2 tiles per shard
+        DenseStreamConfig cfg;
+        cfg.split_k = 3;
+        const auto p = plan_dense_stream(K, N, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+        REQUIRE(p.nt == 32);
+        REQUIRE(p.nt % p.total_cores == 0);
+        const auto mc = output_l1_memory_config(p);
+        CHECK(mc.memory_layout() == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED);
+        const std::uint32_t per_shard = p.nt / p.total_cores;
+        for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
+            const std::uint32_t shard_start = cid * per_shard;
+            REQUIRE(p.core_reduce_n[cid].size() == per_shard);
+            for (std::uint32_t i = 0; i < per_shard; ++i) {
+                CHECK(p.core_reduce_n[cid][i] == shard_start + i);
+                CHECK(p.reducer_core_index[shard_start + i] == cid);
+            }
+        }
+    }
+
+    TEST_CASE("plan_dense_stream validates split-K, K-block, NoC, chunk and L1 limits") {
+        const auto dev = p150a_device();
+
+        DenseStreamConfig cfg;
+        cfg.split_k = 0;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+        cfg.split_k = 5;  // kt = 4 for K = 128
+        CHECK_THROWS_AS(plan_dense_stream(128, 512, dev, cfg), std::invalid_argument);
+
+        cfg = {};
+        cfg.accum_k_block = 3;  // kt = 16 not divisible by 3
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+        cfg.accum_k_block = 8;
+        {
+            const auto p =
+                plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+            CHECK(p.accum_k_block == 8);
+            CHECK(p.cb_part == 4096);
+        }
+        cfg.accum_k_block = 16;  // one block: no cross-block partial needed
+        {
+            const auto p =
+                plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+            CHECK(p.cb_part == 0);
+        }
+        cfg.accum_k_block = 1;
+        cfg.split_k = 2;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+
+        cfg = {};
+        cfg.reader_noc = 2;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+        cfg.reader_noc = 0;
+        cfg.writer_noc = 2;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+        cfg.writer_noc = 0;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+        cfg.writer_noc = 1;
+        cfg.reader_noc = 1;
+        cfg.writer_noc = 0;
+        {
+            const auto p =
+                plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+            CHECK(p.reader_noc == 1);
+            CHECK(p.writer_noc == 0);
+        }
+
+        cfg = {};
+        cfg.layout = DenseStreamLayout::RotatingBank;
+        cfg.split_k = 2;
+        CHECK_THROWS_AS(plan_dense_stream(1024, 512, dev, cfg), std::invalid_argument);
+        cfg.split_k = 1;
+        cfg.accum_k_block = 4;
+        CHECK_THROWS_AS(plan_dense_stream(1024, 512, dev, cfg), std::invalid_argument);
+
+        cfg = {};
+        cfg.weight_format = WeightFormat::Bfp4B;
+        CHECK_THROWS_AS(
+            plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT4_B, DataType::BFLOAT16, 64),
+            std::invalid_argument);
+        cfg = {};
+        cfg.split_k = 2;
+        CHECK_THROWS_AS(
+            plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64),
+            std::invalid_argument);
+        cfg = {};
+        cfg.layout = DenseStreamLayout::RotatingBank;
+        CHECK_THROWS_AS(
+            plan_dense_stream(1024, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64),
+            std::invalid_argument);
+
+        cfg = {};
+        cfg.weight_format = WeightFormat::Bf16;
+        CHECK_THROWS_AS(
+            plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16),
+            std::invalid_argument);
+
+        // Insufficient L1 on both unsplit and split-K paths.
+        auto small = dev;
+        small.l1_available_bytes = 64ULL << 10;
+        cfg = {};
+        CHECK_THROWS_AS(plan_dense_stream(2048, 8192, small, cfg), std::invalid_argument);
+        cfg.split_k = 2;
+        CHECK_THROWS_AS(plan_dense_stream(2048, 256, small, cfg), std::invalid_argument);
+
+        // Split-K rejects the unsplit tuning knobs instead of silently ignoring them.
+        cfg = {};
+        cfg.split_k = 2;
+        cfg.blk_k = 1;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+        cfg.blk_k = 0;
+        cfg.ring_depth = 4;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+        cfg.ring_depth = 0;
+        cfg.use_trid_ring = true;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+
+        // Unsplit ring_depth range and RotatingBank group_k_tiles are validated before launch.
+        cfg = {};
+        cfg.ring_depth = 1;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+        cfg.ring_depth = 9;
+        CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
+        cfg = {};
+        cfg.layout = DenseStreamLayout::RotatingBank;
+        cfg.group_k_tiles = 0;
+        CHECK_THROWS_AS(plan_dense_stream(1024, 512, dev, cfg), std::invalid_argument);
+
+        // Chunk row mode records the actual row extent and the interleaved W scratch bytes.
+        cfg = {};
+        const auto chunk =
+            plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 2048);
+        CHECK(chunk.row_mode == DenseStreamRowMode::Chunk);
+        CHECK(chunk.rows == 2048);
+        CHECK(chunk.tile_rows == 64);
+        CHECK(chunk.scratch_bytes == std::uint64_t{16} * 16 * 2048);
+        CHECK(chunk.cb_bytes == 0);  // Chunk rows use unpack + ttnn::linear, not the decode CB budget
+
+        // K = 24,576 (kt = 768) BF16 would need 1.5 MiB for cb_in0 alone, but Chunk plans without decode CBs.
+        const auto big_chunk =
+            plan_dense_stream(24576, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 2048);
+        CHECK(big_chunk.row_mode == DenseStreamRowMode::Chunk);
+        CHECK(big_chunk.cb_bytes == 0);
+        CHECK(big_chunk.scratch_bytes == std::uint64_t{768} * 16 * 2048);
+        const auto fp32_chunk =
+            plan_dense_stream(12288, 512, dev, cfg, DataType::FLOAT32, DataType::BFLOAT16, DataType::FLOAT32, 64);
+        CHECK(fp32_chunk.row_mode == DenseStreamRowMode::Chunk);
+        CHECK(fp32_chunk.cb_bytes == 0);
+
+        // Chunk rows reject matched K-block accumulation instead of silently ignoring it.
+        cfg = {};
+        cfg.accum_k_block = 4;
+        CHECK_THROWS_AS(
+            plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64),
+            std::invalid_argument);
+        cfg = {};
+        const auto decode =
+            plan_dense_stream(512, 512, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 32);
+        CHECK(decode.row_mode == DenseStreamRowMode::Decode);
+        CHECK(decode.tile_rows == 1);
+        CHECK(decode.scratch_bytes == 0);
+    }
+
+    TEST_CASE("validate_dense_stream_weight_shape checks packed layouts and rejects malformed shards") {
+        const auto dev = p150a_device();
+        constexpr std::uint32_t K = 256;
+        constexpr std::uint32_t N = 288;  // nt = 9, nt_per_bank = 2
+        DenseStreamConfig nmajor;
+        validate_dense_stream_weight_shape(nmajor, K, N, dev, DataType::BFLOAT16, 64, 8 * K);
+        CHECK_THROWS_AS(
+            validate_dense_stream_weight_shape(nmajor, K, N, dev, DataType::BFLOAT16, 96, 8 * K),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            validate_dense_stream_weight_shape(nmajor, K, N, dev, DataType::BFLOAT16, 64, 7 * K),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            validate_dense_stream_weight_shape(nmajor, K, N, dev, DataType::FLOAT32, 64, 8 * K), std::invalid_argument);
+        // Chunk packed shape matches the decode packed shape for BF16 and BFP8_b.
+        validate_dense_stream_weight_shape(nmajor, K, N, dev, DataType::BFLOAT16, 64, 8 * K, 64);
+        validate_dense_stream_weight_shape(nmajor, K, N, dev, DataType::BFLOAT8_B, 64, 8 * K, 2048);
+        // Chunk rejects BFP4_b and RotatingBank before launch.
+        CHECK_THROWS_AS(
+            validate_dense_stream_weight_shape(nmajor, K, N, dev, DataType::BFLOAT4_B, 64, 8 * K, 64),
+            std::invalid_argument);
+        constexpr std::uint32_t KR = 1024;  // kt = 32, divisible by banks * group_k_tiles
+        DenseStreamConfig rot;
+        rot.layout = DenseStreamLayout::RotatingBank;
+        validate_dense_stream_weight_shape(rot, KR, N, dev, DataType::BFLOAT16, KR, N);
+        CHECK_THROWS_AS(
+            validate_dense_stream_weight_shape(rot, KR, N, dev, DataType::BFLOAT16, N, KR), std::invalid_argument);
+        CHECK_THROWS_AS(
+            validate_dense_stream_weight_shape(rot, KR, N, dev, DataType::BFLOAT16, KR, N, 64), std::invalid_argument);
+        DenseStreamConfig q8;
+        q8.weight_format = WeightFormat::Q8Code;
+        validate_dense_stream_weight_shape(q8, K, N, dev, DataType::BFLOAT8_B, 64, 8 * K);
+    }
 }
 
 namespace {
@@ -394,6 +781,69 @@ double rel_l2_rows(
         }
     }
     return std::sqrt(num / std::max(den, 1e-30));
+}
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// Swaps the first two 32-row K tile blocks of an interleaved row-major [K, N] weight.
+std::vector<float> swap_k_tiles(const std::vector<float>& w, std::uint32_t k, std::uint32_t n) {
+    std::vector<float> out = w;
+    for (std::uint32_t r = 0; r < 32U; ++r) {
+        for (std::uint32_t c = 0; c < n; ++c) {
+            out[std::size_t{r} * n + c] = w[std::size_t{r + 32U} * n + c];
+            out[std::size_t{r + 32U} * n + c] = w[std::size_t{r} * n + c];
+        }
+    }
+    (void)k;
+    return out;
+}
+
+// Explicit one-row ttnn::matmul program config with K blocks of `block` tiles (the matched-K-blocking reference).
+ttnn::operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig one_row_config(
+    ttnn::MeshDevice& dev, std::uint32_t block) {
+    return ttnn::operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig{
+        .compute_with_storage_grid_size = dev.compute_with_storage_grid_size(),
+        .in0_block_w = block,
+        .out_subblock_h = 1,
+        .out_subblock_w = 1,
+        .out_block_h = 1,
+        .out_block_w = 1,
+        .per_core_M = 1,
+        .per_core_N = 1,
+        .fuse_batch = true,
+        .fused_activation = std::nullopt,
+        .mcast_in0 = true,
+        .hop_cores = {}};
+}
+
+Tensor matched_block_matmul(
+    ttnn::MeshDevice& dev,
+    const Tensor& x,
+    const Tensor& w_interleaved,
+    DataType out_dt,
+    tt::tt_metal::MathFidelity fid,
+    std::uint32_t block) {
+    const auto& w_shape = w_interleaved.logical_shape();
+    const std::uint32_t rows = x.logical_shape()[-2];
+    const std::uint32_t n = w_shape[-1];
+    Tensor out = ttnn::zeros(ttnn::Shape({1, 1, rows, n}), out_dt, Layout::TILE, std::ref(dev));
+    const std::optional<ttnn::operations::matmul::MatmulProgramConfig> pc = one_row_config(dev, block);
+    ttnn::matmul(
+        x,
+        w_interleaved,
+        false,
+        false,
+        std::nullopt,
+        out_dt,
+        pc,
+        std::nullopt,
+        ttiom::dense::matmul_config(fid),
+        std::nullopt,
+        std::nullopt,
+        out);
+    return out;
 }
 
 }  // namespace
@@ -602,16 +1052,29 @@ TEST_SUITE("device") {
         ttnn::operations::trace::release_trace(&dev, tid);
         CHECK(rel_l2_rows(read_row_major_fp32(out_tr), ref, 1, N) < 6e-3);
 
-        // Prefill M=64 (>32): succeeds on unpacked INTERLEAVED weight, throws on packed WIDTH_SHARDED weight.
+        // Prefill M=64 (>32): unpacked INTERLEAVED fallback and packed BankLocalNMajor both succeed and match.
         const auto x64_vals = make_random_floats(64 * K, 1111);
         const Tensor x64 = upload_tile_tensor(dev, x64_vals, 64, K, DataType::BFLOAT16);
         Tensor out64 = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
-        CHECK_THROWS_AS(dense_stream(x64, w_packed, out64, cfg), std::invalid_argument);
-
-        dense_stream(x64, w_inter, out64, cfg);
+        Tensor out64_unpacked =
+            ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+        dense_stream(x64, w_inter, out64_unpacked, cfg);
         tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
-        const auto ref64 = host_matmul_ref(read_row_major_fp32(x64), read_row_major_fp32(w_inter), 64, K, N);
-        CHECK(rel_l2_rows(read_row_major_fp32(out64), ref64, 64, N) < 6e-3);
+        const auto ref64_vals = read_row_major_fp32(out64_unpacked);
+
+        dense_stream(x64, w_packed, out64, cfg);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        const auto got64_vals = read_row_major_fp32(out64);
+        CHECK(got64_vals.size() == ref64_vals.size());
+        CHECK(std::memcmp(got64_vals.data(), ref64_vals.data(), got64_vals.size() * sizeof(float)) == 0);
+
+        // Chunk rejections: RotatingBank layout and Q8Code chunk are refused before launch.
+        DenseStreamConfig rot_cfg = cfg;
+        rot_cfg.layout = DenseStreamLayout::RotatingBank;
+        CHECK_THROWS_AS(dense_stream(x64, w_packed, out64, rot_cfg), std::invalid_argument);
+        DenseStreamConfig q8_chunk = cfg;
+        q8_chunk.weight_format = WeightFormat::Q8Code;
+        CHECK_THROWS_AS(dense_stream(x64, w_packed, out64, q8_chunk), std::invalid_argument);
     }
 
     TEST_CASE("nmajor active TRID-ring accuracy matches host reference") {
@@ -828,5 +1291,647 @@ TEST_SUITE("device") {
             std::ref(dev),
             output_l1_memory_config(d16_plan));
         CHECK_THROWS_AS(dense_stream(x, w_ok, out_d16, sp10_cfg), std::invalid_argument);
+    }
+
+    TEST_CASE("unsplit BF16 HiFi4 Exact matches matched-K-block matmul on live rows and attribute changes") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        constexpr std::uint32_t K = 512;
+        constexpr std::uint32_t N = 512;
+        constexpr std::uint32_t block = 4;
+        const auto x_vals = make_random_floats(32 * K, 2101, 0.5F);
+        const auto w_vals = make_random_floats(K * N, 2102, 0.5F);
+        const Tensor x = upload_tile_tensor(dev, x_vals, 32, K, DataType::BFLOAT16);
+        const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+
+        const Tensor ref_b4 = matched_block_matmul(dev, x, w_inter, DataType::FLOAT32, MathFidelity::HiFi4, block);
+        const Tensor ref_b16 = matched_block_matmul(dev, x, w_inter, DataType::FLOAT32, MathFidelity::HiFi4, K / 32);
+        const auto ref_b4_vals = read_row_major_fp32(ref_b4);
+        const auto ref_b16_vals = read_row_major_fp32(ref_b16);
+        CHECK_FALSE(same_bits(ref_b4_vals, ref_b16_vals));  // K blocking changes FP32 output bits
+
+        const auto w_perm_vals = swap_k_tiles(w_vals, K, N);
+        const Tensor w_perm = upload_tile_tensor(dev, w_perm_vals, K, N, DataType::BFLOAT16);
+        const Tensor ref_perm = matched_block_matmul(dev, x, w_perm, DataType::FLOAT32, MathFidelity::HiFi4, block);
+        CHECK_FALSE(
+            same_bits(ref_b4_vals, read_row_major_fp32(ref_perm)));  // nonzero data distinguishes K permutations
+
+        DenseStreamConfig cfg;
+        cfg.m_live = 32;
+        cfg.accum_k_block = block;
+        const auto plan = plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+        const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+
+        // Changing accum_k_block selects a distinct cached program (whole-K first, then blocks).
+        DenseStreamConfig cfg_wk = cfg;
+        cfg_wk.accum_k_block = 0;
+        Tensor out_wk = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        dense_stream(x, w_packed, out_wk, cfg_wk);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        CHECK(same_bits(read_row_major_fp32(out_wk), ref_b16_vals));
+
+        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 32U}) {
+            DenseStreamConfig c = cfg;
+            c.m_live = m_live;
+            Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed, out, c);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const auto got = read_row_major_fp32(out);
+            const std::size_t count = std::size_t{m_live} * N;
+            const std::vector<float> got_head(got.begin(), got.begin() + count);
+            const std::vector<float> ref_head(ref_b4_vals.begin(), ref_b4_vals.begin() + count);
+            CHECK(same_bits(got_head, ref_head));
+        }
+    }
+
+    TEST_CASE("swapped NoC pair, cache hits at new interleaved/sharded addresses, and trace replay bits") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        constexpr std::uint32_t K = 256;
+        constexpr std::uint32_t N = 512;
+        const auto x1_vals = make_random_floats(32 * K, 2201, 0.5F);
+        const auto x2_vals = make_random_floats(32 * K, 2202, 0.5F);
+        const auto w_vals = make_random_floats(K * N, 2203, 0.5F);
+        const Tensor x1 = upload_tile_tensor(dev, x1_vals, 32, K, DataType::BFLOAT16);
+        const Tensor x2 = upload_tile_tensor(dev, x2_vals, 32, K, DataType::BFLOAT16);
+        const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+        const auto ref1_vals =
+            read_row_major_fp32(matched_block_matmul(dev, x1, w_inter, DataType::FLOAT32, MathFidelity::HiFi4, 4));
+        const auto ref2_vals =
+            read_row_major_fp32(matched_block_matmul(dev, x2, w_inter, DataType::FLOAT32, MathFidelity::HiFi4, 4));
+
+        DenseStreamConfig cfg;
+        cfg.m_live = 4;
+        cfg.accum_k_block = 4;
+        const auto plan = plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+        const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+
+        const auto head4 = [&](const std::vector<float>& v) {
+            return std::vector<float>(v.begin(), v.begin() + std::size_t{4} * N);
+        };
+
+        Tensor out1 = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        dense_stream(x1, w_packed, out1, cfg);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        CHECK(same_bits(head4(read_row_major_fp32(out1)), head4(ref1_vals)));
+
+        // Cache hit with new interleaved x and out addresses.
+        Tensor out2 = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        dense_stream(x2, w_packed, out2, cfg);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        const auto got2 = head4(read_row_major_fp32(out2));
+        CHECK(same_bits(got2, head4(ref2_vals)));
+
+        // Cache hit with a new packed weight address (same shape, different buffer) updates r[0].
+        const auto w2_vals = make_random_floats(K * N, 2204, 0.5F);
+        const Tensor w2_inter = upload_tile_tensor(dev, w2_vals, K, N, DataType::BFLOAT16);
+        const Tensor w_packed2 = pack_device_weight_nmajor(dev, w2_inter, plan);
+        const auto ref_w2_vals =
+            read_row_major_fp32(matched_block_matmul(dev, x1, w2_inter, DataType::FLOAT32, MathFidelity::HiFi4, 4));
+        Tensor out_w2 = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        dense_stream(x1, w_packed2, out_w2, cfg);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        CHECK(same_bits(head4(read_row_major_fp32(out_w2)), head4(ref_w2_vals)));
+
+        // Swapped reader/writer NoC pair is correct and selects a distinct program.
+        DenseStreamConfig cfg_swap = cfg;
+        cfg_swap.reader_noc = 1;
+        cfg_swap.writer_noc = 0;
+        Tensor out_swap = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        dense_stream(x2, w_packed, out_swap, cfg_swap);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        CHECK(same_bits(head4(read_row_major_fp32(out_swap)), got2));
+
+        // Cache hits with new L1-sharded x and out addresses.
+        const std::uint32_t rows_sh = plan.total_cores * 32U;
+        std::vector<float> xs1_vals;
+        std::vector<float> xs2_vals;
+        xs1_vals.reserve(std::size_t{rows_sh} * K);
+        xs2_vals.reserve(std::size_t{rows_sh} * K);
+        for (std::uint32_t c = 0; c < plan.total_cores; ++c) {
+            xs1_vals.insert(xs1_vals.end(), x1_vals.begin(), x1_vals.end());
+            xs2_vals.insert(xs2_vals.end(), x2_vals.begin(), x2_vals.end());
+        }
+        const Tensor xs1 =
+            upload_tile_tensor(dev, xs1_vals, rows_sh, K, DataType::BFLOAT16, input_l1_memory_config(plan));
+        const Tensor xs2 =
+            upload_tile_tensor(dev, xs2_vals, rows_sh, K, DataType::BFLOAT16, input_l1_memory_config(plan));
+        Tensor os1 = ttnn::zeros(
+            ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev), output_l1_memory_config(plan));
+        Tensor os2 = ttnn::zeros(
+            ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev), output_l1_memory_config(plan));
+        dense_stream(xs1, w_packed, os1, cfg);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        dense_stream(xs2, w_packed, os2, cfg);
+        tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+        const Tensor os2_inter = ttnn::to_memory_config(os2, MemoryConfig{});
+        CHECK(same_bits(head4(read_row_major_fp32(os2_inter)), head4(ref2_vals)));
+
+        // Trace replay gives the same bits as eager execution.
+        Tensor out_tr = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+        dense_stream(x1, w_packed, out_tr, cfg);
+        ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+        ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true);
+        ttnn::operations::trace::release_trace(&dev, tid);
+        CHECK(same_bits(head4(read_row_major_fp32(out_tr)), head4(ref1_vals)));
+    }
+
+    TEST_CASE("packed BankLocalNMajor chunk rows 64 and 2048 match original matmul and keep weights unchanged") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        const std::vector<std::pair<std::uint32_t, std::uint32_t>> shapes = {{256U, 1024U}, {256U, 288U}};
+        std::uint32_t seed = 2300;
+        for (const auto [K, N] : shapes) {
+            const auto w_vals = make_random_floats(K * N, seed++, 0.25F);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+            DenseStreamConfig cfg;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 2048);
+            CHECK(plan.row_mode == DenseStreamRowMode::Chunk);
+            CHECK(plan.tile_rows == 64);
+            CHECK(plan.scratch_bytes == std::uint64_t{K} * N * 2U);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            const auto raw_before = extract_raw_tile_bytes(w_packed);
+
+            for (const std::uint32_t rows : {64U, 2048U}) {
+                const auto x_vals = make_random_floats(rows * K, seed++ + rows, 0.25F);
+                const Tensor x = upload_tile_tensor(dev, x_vals, rows, K, DataType::BFLOAT16);
+                Tensor out = ttnn::zeros(ttnn::Shape({1, 1, rows, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                dense_stream(x, w_packed, out, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+                Tensor ref_out =
+                    ttnn::zeros(ttnn::Shape({1, 1, rows, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                dense_stream(x, w_inter, ref_out, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(same_bits(read_row_major_fp32(out), read_row_major_fp32(ref_out)));
+            }
+            CHECK(extract_raw_tile_bytes(w_packed) == raw_before);
+        }
+
+        // BFP8_b packed chunk matches host FP64 dequantized tiles at HiFi4 for R = 64 and R = 2,048,
+        // and keeps the same packed allocation unchanged.
+        {
+            constexpr std::uint32_t K = 256;
+            constexpr std::uint32_t N = 288;
+            const auto w_vals = make_random_floats(K * N, 2401, 0.25F);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT8_B);
+            const auto w_deq = read_row_major_fp32(w_inter);
+            DenseStreamConfig cfg;
+            const auto plan64 =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, 64);
+            CHECK(plan64.scratch_bytes == (std::uint64_t{K} / 32U) * (N / 32U) * 1088ULL);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan64);
+            const auto raw_before = extract_raw_tile_bytes(w_packed);
+            for (const std::uint32_t rows : {64U, 2048U}) {
+                const auto x_vals = make_random_floats(rows * K, 2402 + rows, 0.25F);
+                const Tensor x = upload_tile_tensor(dev, x_vals, rows, K, DataType::BFLOAT16);
+                const auto ref = host_matmul_ref(read_row_major_fp32(x), w_deq, rows, K, N);
+                Tensor out = ttnn::zeros(ttnn::Shape({1, 1, rows, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                dense_stream(x, w_packed, out, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(rel_l2_rows(read_row_major_fp32(out), ref, rows, N) < 5e-3);
+                const auto plan_rows = plan_dense_stream(
+                    K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16, rows);
+                CHECK(plan_rows.scratch_bytes == (std::uint64_t{K} / 32U) * (N / 32U) * 1088ULL);
+            }
+            CHECK(extract_raw_tile_bytes(w_packed) == raw_before);
+        }
+
+        // FP32 x and out on the packed Chunk route matches the unpacked fallback bit-for-bit.
+        {
+            constexpr std::uint32_t K = 256;
+            constexpr std::uint32_t N = 288;
+            const auto w_vals = make_random_floats(K * N, 2405, 0.25F);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+            const auto x_vals = make_random_floats(64 * K, 2406, 0.25F);
+            const Tensor x64 = upload_tile_tensor(dev, x_vals, 64, K, DataType::FLOAT32);
+            DenseStreamConfig cfg;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::FLOAT32, DataType::BFLOAT16, DataType::FLOAT32, 64);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x64, w_packed, out, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            Tensor ref = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x64, w_inter, ref, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            CHECK(out.dtype() == DataType::FLOAT32);
+            CHECK(same_bits(read_row_major_fp32(out), read_row_major_fp32(ref)));
+        }
+
+        // Large-K packed Chunk (K = 12,288, FP32 x) exceeds the decode CB L1 budget but still succeeds.
+        {
+            constexpr std::uint32_t K = 12288;
+            constexpr std::uint32_t N = 256;
+            const auto w_vals = make_random_floats(K * N, 2407, 0.25F);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+            const auto x_vals = make_random_floats(64 * K, 2408, 0.25F);
+            const Tensor x64 = upload_tile_tensor(dev, x_vals, 64, K, DataType::FLOAT32);
+            DenseStreamConfig cfg;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::FLOAT32, DataType::BFLOAT16, DataType::FLOAT32, 64);
+            CHECK(plan.cb_bytes == 0);
+            CHECK(plan.scratch_bytes == std::uint64_t{K} * N * 2U);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x64, w_packed, out, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            Tensor ref = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x64, w_inter, ref, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            CHECK(same_bits(read_row_major_fp32(out), read_row_major_fp32(ref)));
+        }
+
+        // Repeated eager calls and trace replay are bit-identical for the chunk path.
+        {
+            constexpr std::uint32_t K = 256;
+            constexpr std::uint32_t N = 288;
+            const auto w_vals = make_random_floats(K * N, 2410, 0.25F);
+            const auto x_vals = make_random_floats(64 * K, 2411, 0.25F);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+            const Tensor x = upload_tile_tensor(dev, x_vals, 64, K, DataType::BFLOAT16);
+            DenseStreamConfig cfg;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            Tensor out1 = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            Tensor out2 = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed, out1, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            dense_stream(x, w_packed, out2, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            CHECK(same_bits(read_row_major_fp32(out1), read_row_major_fp32(out2)));
+
+            Tensor out_tr = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+            dense_stream(x, w_packed, out_tr, cfg);
+            ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+            ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true);
+            ttnn::operations::trace::release_trace(&dev, tid);
+            CHECK(same_bits(read_row_major_fp32(out_tr), read_row_major_fp32(out1)));
+        }
+
+        // Chunk rejections: L1-sharded out, malformed packed weight and BFP4_B packed chunk.
+        {
+            constexpr std::uint32_t K = 256;
+            constexpr std::uint32_t N = 1024;
+            const auto w_vals = make_random_floats(K * N, 2420, 0.25F);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+            const auto x_vals = make_random_floats(64 * K, 2421, 0.25F);
+            const Tensor x64 = upload_tile_tensor(dev, x_vals, 64, K, DataType::BFLOAT16);
+            DenseStreamConfig cfg;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, 64);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            const MemoryConfig out_sh_mc(
+                tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED,
+                BufferType::L1,
+                tt::tt_metal::ShardSpec(
+                    detail::cores_to_range_set(plan.cores),
+                    {64U, N / plan.total_cores},
+                    tt::tt_metal::ShardOrientation::ROW_MAJOR));
+            const Tensor out_l1_sharded =
+                ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev), out_sh_mc);
+            CHECK_THROWS_AS(dense_stream(x64, w_packed, out_l1_sharded, cfg), std::invalid_argument);
+
+            const auto narrow_w_vals = make_random_floats(K * 288, 2430, 0.25F);
+            const auto narrow_w_inter = upload_tile_tensor(dev, narrow_w_vals, K, 288, DataType::BFLOAT16);
+            const auto narrow_plan =
+                plan_dense_stream(K, 288, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+            const Tensor w_wrong = pack_device_weight_nmajor(dev, narrow_w_inter, narrow_plan);
+            Tensor out64 = ttnn::zeros(ttnn::Shape({1, 1, 64, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            CHECK_THROWS_AS(dense_stream(x64, w_wrong, out64, cfg), std::invalid_argument);
+
+            const Tensor w_inter_bf4 = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT4_B);
+            const auto bf4_plan =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT4_B, DataType::BFLOAT16);
+            const Tensor w_packed_bf4 = pack_device_weight_nmajor(dev, w_inter_bf4, bf4_plan);
+            CHECK_THROWS_AS(dense_stream(x64, w_packed_bf4, out64, cfg), std::invalid_argument);
+
+            // Matched K-block accumulation is rejected for both packed and interleaved Chunk weights.
+            DenseStreamConfig accum_chunk = cfg;
+            accum_chunk.accum_k_block = 4;
+            CHECK_THROWS_AS(dense_stream(x64, w_packed, out64, accum_chunk), std::invalid_argument);
+            CHECK_THROWS_AS(dense_stream(x64, w_inter, out64, accum_chunk), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("split-K narrow decode matches unsplit and host FP64 across N=256/288 and split 2,3,4") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        constexpr std::uint32_t K = 512;
+
+        for (const std::uint32_t N : {256U, 288U}) {
+            const auto x_vals = make_random_floats(32 * K, 2500 + N, 0.5F);
+            const auto w_vals = make_random_floats(K * N, 2600 + N, 0.5F);
+            const Tensor x = upload_tile_tensor(dev, x_vals, 32, K, DataType::BFLOAT16);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+
+            DenseStreamConfig base;
+            base.m_live = 4;
+            const auto plan_ref =
+                plan_dense_stream(K, N, info, base, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan_ref);
+            Tensor ref_out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed, ref_out, base);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const auto ref_vals = read_row_major_fp32(ref_out);
+
+            for (const std::uint32_t split_k : {2U, 3U, 4U}) {
+                DenseStreamConfig cfg = base;
+                cfg.split_k = split_k;
+                Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+                dense_stream(x, w_packed, out, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(rel_l2_rows(read_row_major_fp32(out), ref_vals, 4, N) < 1e-3);
+            }
+        }
+
+        // BFP8_b split-K against host FP64 dequantized tiles across HiFi4/HiFi2/LoFi.
+        {
+            constexpr std::uint32_t N = 288;
+            const auto x_vals = make_random_floats(32 * K, 2701, 0.25F);
+            const auto w_vals = make_random_floats(K * N, 2702, 0.25F);
+            const Tensor x = upload_tile_tensor(dev, x_vals, 32, K, DataType::BFLOAT16);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT8_B);
+            const auto ref = host_matmul_ref(read_row_major_fp32(x), read_row_major_fp32(w_inter), 4, K, N);
+            DenseStreamConfig cfg;
+            cfg.m_live = 4;
+            cfg.split_k = 3;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            struct FidCase {
+                MathFidelity fid;
+                double tol;
+            };
+            for (const auto& fc : std::vector<FidCase>{
+                     {MathFidelity::HiFi4, 5e-3}, {MathFidelity::HiFi2, 6e-3}, {MathFidelity::LoFi, 3e-2}}) {
+                DenseStreamConfig c = cfg;
+                c.fidelity = fc.fid;
+                Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                dense_stream(x, w_packed, out, c);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(rel_l2_rows(read_row_major_fp32(out), ref, 4, N) < fc.tol);
+            }
+        }
+
+        // FP32 x and out split-K matches the unsplit reference within tolerance.
+        {
+            constexpr std::uint32_t N = 256;
+            const auto x_vals = make_random_floats(32 * K, 2810, 0.5F);
+            const auto w_vals = make_random_floats(K * N, 2811, 0.5F);
+            const Tensor x = upload_tile_tensor(dev, x_vals, 32, K, DataType::FLOAT32);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+            DenseStreamConfig cfg;
+            cfg.m_live = 4;
+            cfg.split_k = 2;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::FLOAT32, DataType::BFLOAT16, DataType::FLOAT32);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            DenseStreamConfig cfg_ref = cfg;
+            cfg_ref.split_k = 1;
+            Tensor ref_out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed, ref_out, cfg_ref);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed, out, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            CHECK(out.dtype() == DataType::FLOAT32);
+            CHECK(rel_l2_rows(read_row_major_fp32(out), read_row_major_fp32(ref_out), 4, N) < 1e-3);
+        }
+
+        // Output dtype preserved (FP32 and BF16) and L1-sharded output ownership with split-K.
+        {
+            constexpr std::uint32_t N = 512;  // nt = 16 -> one tile per L1 output shard
+            const auto x_vals = make_random_floats(32 * K, 2801, 0.5F);
+            const auto w_vals = make_random_floats(K * N, 2802, 0.5F);
+            const Tensor x = upload_tile_tensor(dev, x_vals, 32, K, DataType::BFLOAT16);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+
+            DenseStreamConfig cfg;
+            cfg.m_live = 4;
+            cfg.split_k = 2;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            DenseStreamConfig cfg_ref = cfg;
+            cfg_ref.split_k = 1;
+            Tensor ref_out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed, ref_out, cfg_ref);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const auto ref_vals = read_row_major_fp32(ref_out);
+
+            const std::uint32_t rows_sh = plan.total_cores * 32U;
+            std::vector<float> xs_vals;
+            xs_vals.reserve(std::size_t{rows_sh} * K);
+            for (std::uint32_t c = 0; c < plan.total_cores; ++c) {
+                xs_vals.insert(xs_vals.end(), x_vals.begin(), x_vals.end());
+            }
+            const Tensor xs =
+                upload_tile_tensor(dev, xs_vals, rows_sh, K, DataType::BFLOAT16, input_l1_memory_config(plan));
+            Tensor out_sh = ttnn::zeros(
+                ttnn::Shape({1, 1, 32, N}),
+                DataType::FLOAT32,
+                Layout::TILE,
+                std::ref(dev),
+                output_l1_memory_config(plan));
+            dense_stream(xs, w_packed, out_sh, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const Tensor out_inter = ttnn::to_memory_config(out_sh, MemoryConfig{});
+            CHECK(rel_l2_rows(read_row_major_fp32(out_inter), ref_vals, 4, N) < 1e-3);
+
+            DenseStreamConfig cfg_bf16 = cfg;
+            cfg_bf16.split_k = 2;
+            const auto plan_bf16 =
+                plan_dense_stream(K, N, info, cfg_bf16, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+            const Tensor w_packed_bf16 = pack_device_weight_nmajor(dev, w_inter, plan_bf16);
+            Tensor out_bf16 = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed_bf16, out_bf16, cfg_bf16);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            CHECK(out_bf16.dtype() == DataType::BFLOAT16);
+            const auto ref_bf16 = host_matmul_ref(read_row_major_fp32(x), read_row_major_fp32(w_inter), 4, K, N);
+            CHECK(rel_l2_rows(read_row_major_fp32(out_bf16), ref_bf16, 4, N) < 3e-3);
+        }
+
+        // Repeated calls, trace replay and cache hits with new addresses are bit-identical / correct.
+        {
+            constexpr std::uint32_t N = 256;
+            const auto x1_vals = make_random_floats(32 * K, 2901, 0.5F);
+            const auto x2_vals = make_random_floats(32 * K, 2902, 0.5F);
+            const auto w_vals = make_random_floats(K * N, 2903, 0.5F);
+            const Tensor x1 = upload_tile_tensor(dev, x1_vals, 32, K, DataType::BFLOAT16);
+            const Tensor x2 = upload_tile_tensor(dev, x2_vals, 32, K, DataType::BFLOAT16);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+            DenseStreamConfig cfg;
+            cfg.m_live = 4;
+            cfg.split_k = 2;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            Tensor out1 = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            Tensor out2 = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x1, w_packed, out1, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            dense_stream(x1, w_packed, out2, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const auto head4 = [&](const std::vector<float>& v) {
+                return std::vector<float>(v.begin(), v.begin() + std::size_t{4} * N);
+            };
+            const auto got1 = head4(read_row_major_fp32(out1));
+            CHECK(same_bits(got1, head4(read_row_major_fp32(out2))));
+
+            Tensor out_tr = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+            dense_stream(x1, w_packed, out_tr, cfg);
+            ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+            ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true);
+            ttnn::operations::trace::release_trace(&dev, tid);
+            CHECK(same_bits(head4(read_row_major_fp32(out_tr)), got1));
+
+            Tensor out_new = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x2, w_packed, out_new, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            DenseStreamConfig ref_cfg = cfg;
+            ref_cfg.split_k = 1;
+            Tensor ref_new = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x2, w_packed, ref_new, ref_cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            CHECK(rel_l2_rows(read_row_major_fp32(out_new), read_row_major_fp32(ref_new), 4, N) < 1e-3);
+        }
+
+        // Invalid split-K configurations are rejected before execution.
+        {
+            constexpr std::uint32_t N = 256;
+            const auto x_vals = make_random_floats(32 * K, 2950, 0.5F);
+            const auto w_vals = make_random_floats(K * N, 2951, 0.5F);
+            const Tensor x = upload_tile_tensor(dev, x_vals, 32, K, DataType::BFLOAT16);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+            DenseStreamConfig cfg;
+            cfg.m_live = 4;
+            cfg.split_k = 2;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            DenseStreamConfig bad = cfg;
+            bad.split_k = 0;
+            CHECK_THROWS_AS(dense_stream(x, w_packed, out, bad), std::invalid_argument);
+            bad.split_k = 100;
+            CHECK_THROWS_AS(dense_stream(x, w_packed, out, bad), std::invalid_argument);
+            bad = cfg;
+            bad.accum_k_block = 3;
+            CHECK_THROWS_AS(dense_stream(x, w_packed, out, bad), std::invalid_argument);
+            bad = cfg;
+            bad.layout = DenseStreamLayout::RotatingBank;
+            CHECK_THROWS_AS(dense_stream(x, w_packed, out, bad), std::invalid_argument);
+            bad = cfg;
+            bad.reader_noc = 0;
+            bad.writer_noc = 0;
+            CHECK_THROWS_AS(dense_stream(x, w_packed, out, bad), std::invalid_argument);
+            // Spread10 split-K with a Direct16c L1 output shard grid is not a valid destination ownership.
+            DenseStreamConfig sp_cfg = cfg;
+            sp_cfg.placement = DenseStreamPlacement::Spread10;
+            const auto plan_d16_512 =
+                plan_dense_stream(K, 512, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+            const Tensor out_d16 = ttnn::zeros(
+                ttnn::Shape({1, 1, 32, 512}),
+                DataType::FLOAT32,
+                Layout::TILE,
+                std::ref(dev),
+                output_l1_memory_config(plan_d16_512));
+            const auto w_512 =
+                upload_tile_tensor(dev, make_random_floats(K * 512, 2952, 0.5F), K, 512, DataType::BFLOAT16);
+            const Tensor w_packed_512 = pack_device_weight_nmajor(dev, w_512, plan_d16_512);
+            CHECK_THROWS_AS(dense_stream(x, w_packed_512, out_d16, sp_cfg), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("packed BankLocalNMajor allocation serves decode rows 1..32 and prefill 64/2048 for wide and narrow") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        const auto head = [](const std::vector<float>& v, std::uint32_t rows, std::uint32_t cols) {
+            return std::vector<float>(v.begin(), v.begin() + std::size_t{rows} * cols);
+        };
+        for (const std::pair<std::uint32_t, std::uint32_t>& shape :
+             std::vector<std::pair<std::uint32_t, std::uint32_t>>{{256U, 1024U}, {256U, 288U}}) {
+            const std::uint32_t K = shape.first;
+            const std::uint32_t N = shape.second;
+            const auto x_vals = make_random_floats(32 * K, 3000 + N, 0.5F);
+            const auto w_vals = make_random_floats(K * N, 3100 + N, 0.25F);
+            const Tensor x = upload_tile_tensor(dev, x_vals, 32, K, DataType::BFLOAT16);
+            const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT16);
+
+            DenseStreamConfig cfg;
+            cfg.accum_k_block = 4;
+            const auto plan =
+                plan_dense_stream(K, N, info, cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::FLOAT32);
+            const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan);
+            const auto raw_before = extract_raw_tile_bytes(w_packed);
+            const auto ref_vals =
+                read_row_major_fp32(matched_block_matmul(dev, x, w_inter, DataType::FLOAT32, MathFidelity::HiFi4, 4));
+
+            for (const std::uint32_t live : {1U, 2U, 3U, 4U, 32U}) {
+                DenseStreamConfig c = cfg;
+                c.m_live = live;
+                Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+                dense_stream(x, w_packed, out, c);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(same_bits(head(read_row_major_fp32(out), live, N), head(ref_vals, live, N)));
+            }
+
+            // Cache hit at a different output address for the same decode shape.
+            DenseStreamConfig c4 = cfg;
+            c4.m_live = 4;
+            Tensor out_a = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            Tensor out_b = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed, out_a, c4);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            dense_stream(x, w_packed, out_b, c4);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            CHECK(same_bits(read_row_major_fp32(out_a), read_row_major_fp32(out_b)));
+
+            // Split-K tolerance on the same packed allocation.
+            DenseStreamConfig split_cfg = c4;
+            split_cfg.split_k = 2;
+            split_cfg.accum_k_block = 0;
+            Tensor out_split = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed, out_split, split_cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            CHECK(rel_l2_rows(read_row_major_fp32(out_split), head(ref_vals, 4, N), 4, N) < 1e-3);
+
+            // Packed prefill at R = 64 and 2,048 on the same allocation, matched to the unpacked original matmul.
+            for (const std::uint32_t rows : {64U, 2048U}) {
+                const Tensor xr = upload_tile_tensor(
+                    dev, make_random_floats(rows * K, 3200 + rows + N, 0.25F), rows, K, DataType::BFLOAT16);
+                DenseStreamConfig chunk_cfg;
+                chunk_cfg.fidelity = MathFidelity::HiFi4;
+                Tensor out = ttnn::zeros(ttnn::Shape({1, 1, rows, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                Tensor ref = ttnn::zeros(ttnn::Shape({1, 1, rows, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                dense_stream(xr, w_packed, out, chunk_cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                dense_stream(xr, w_inter, ref, chunk_cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(same_bits(read_row_major_fp32(out), read_row_major_fp32(ref)));
+                const auto chunk_plan = plan_dense_stream(
+                    K, N, info, chunk_cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, rows);
+                CHECK(chunk_plan.scratch_bytes == std::uint64_t{K} * N * 2U);
+            }
+            CHECK(extract_raw_tile_bytes(w_packed) == raw_before);
+
+            // Eager repeat and trace replay are bit-identical for the selected split-K decode order.
+            Tensor out_rep = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            Tensor out_tr = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            dense_stream(x, w_packed, out_rep, split_cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+            dense_stream(x, w_packed, out_tr, split_cfg);
+            ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+            ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true);
+            ttnn::operations::trace::release_trace(&dev, tid);
+            CHECK(same_bits(read_row_major_fp32(out_rep), read_row_major_fp32(out_tr)));
+        }
     }
 }
