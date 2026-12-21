@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Model-free MOE test kit (002-ENGINE/MOE/DEVICE): a MoeStep from a Model Directory at the caller's MoeShape and Host
-# Form kind, the uniform Usage Profile writer, and MoeStep's hook phases called directly at any MoeShape
-# (direct_call.hpp: qwen4_moe_mini).
+# Form kind, the uniform Usage Profile writer, MoeStep's hook phases called directly at any MoeShape
+# (direct_call.hpp: qwen4_moe_mini), and the shared mini-GGUF device rig (mini_moe_rig.hpp: moe_slot_map_device,
+# moe_fast_path_device).
 add_library(ttiom_moe_direct STATIC
         direct_call.cpp
         direct_call.hpp
+        mini_moe_rig.cpp
+        mini_moe_rig.hpp
         moe_step_kit.cpp
         moe_step_kit.hpp
 )

@@ -36,6 +36,8 @@
 #include "dense/routing.hpp"
 #include "dense/tensor_helpers.hpp"
 #include "model/dense/ffn_stages.hpp"
+#include "ttiom/dense/layer_stack.hpp"
+#include "ttiom/ops/route_topk.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -117,6 +119,25 @@ public:
         ttnn::experimental::slice_write(ttnn::untilize(x_), staging_x_, {0, 0, 0, 0}, {1, 1, R, kWidth}, {1, 1, 1, 1});
         ttnn::experimental::slice_write(
             ttnn::untilize(probs_), staging_, {0, 0, 0, half}, {1, 1, R, width}, {1, 1, 1, 1});
+        // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): compute top-8 picks, slot translation and the G=8 compact
+        // tables on device inside A_L. Eligibility gates every write, so a host-routed layer in the same capture is a
+        // no-op; clear_unused_rows zeroes stale group_weights rows [1, 32) a prior multi-row host step may have left.
+        if (R == kTile && env_.moe_fast_path && env_.moe != nullptr) {
+            std::optional<dense::FastPathBindings> b = env_.moe->fast_path_bindings(layer);
+            if (b.has_value()) {
+                if (b->b_table.has_value()) {
+                    b->b_table->clear_unused_rows = true;
+                }
+                ttiom::ops::route_topk(
+                    probs_,
+                    env_.tables.tensor("live_rows"),
+                    *b->slot_map,
+                    *b->eligibility,
+                    *b->picks_out,
+                    b->b_table,
+                    {.layer = static_cast<std::uint32_t>(layer), .k = 8, .m_live_cap = 1});
+            }
+        }
     }
 
     void pick(

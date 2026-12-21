@@ -352,6 +352,54 @@ TEST_CASE("engine_repro_tier") {
               << " ms/token\n";
 }
 
+// FAST-PATH engine counters (015-QW4-PERF/MOE/FAST-PATH): in-process engine at 8K with all 40 layers resident
+// (cache_slots 10240) and moe.fast_path=true: every decode layer is Fast-path, decode readbacks are token readbacks
+// only (steps + 1, 0 staging), and decode L2 writes are 0 per step.
+TEST_CASE("engine_fast_path") {
+    std::cout << std::unitbuf;
+    std::vector<std::string> sets = q::kReproSets;
+    sets.emplace_back("moe.fast_path=true");
+    const ttiom::engine::Config config = q::qwen4_engine_config(sets);
+    q::pin_step_thread(config);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
+    const json request{
+        {"type", "generate"},
+        {"id", "fp"},
+        {"text", "The capital of France is"},
+        {"max_tokens", 17},
+        {"temperature", 0},
+        {"ignore_eos", true}};
+    const q::EngineRun r = q::run_engine(config, "engine fast_path", [&](q::Driver& d) {
+        d.send(request);
+        const auto left = std::chrono::duration_cast<std::chrono::seconds>(deadline - std::chrono::steady_clock::now());
+        CHECK_MESSAGE(d.wait_final("fp", std::max(left, std::chrono::seconds(1))), "no final for fp");
+    });
+    REQUIRE(r.code == 0);
+    const json ready = ready_of(r.err);
+    REQUIRE(ready.is_object());
+    CHECK(ready.at("cache_slots") == 10240);
+    const json f = q::final_of(r.out, "fp");
+    REQUIRE(f.is_object());
+    CHECK(f.at("completion_tokens") == 17);
+    const json& dec = f.at("timings").at("breakdown").at("decode");
+    MESSAGE("decode breakdown: ", dec.dump());
+    const auto steps = dec.at("steps").get<std::uint64_t>();
+    CHECK(steps == 16);
+    CHECK(dec.at("fast_layers").get<double>() == 40.0);
+    CHECK(dec.at("fast_layers_min") == 40);
+    CHECK(dec.at("readbacks") == steps + 1);
+    json writes;
+    for (const json& j : r.err) {
+        if (j.value("type", "") == "diag" && j.contains("perf_writes") &&
+            j.at("perf_writes").value("phase", "") == "decode") {
+            writes = j.at("perf_writes");
+        }
+    }
+    REQUIRE(writes.is_object());
+    MESSAGE("decode perf_writes: ", writes.dump());
+    CHECK(writes.at("l2").get<double>() == 0.0);
+}
+
 // QWEN-RUNS/PLACEMENT: all-Hot regression at 256k context, 1 Session, MXFP4, BFP8_b KV, every placement.* key and
 // Usage Profile at its default; 8,192-token prompt and 64 decode steps (max_tokens 65) with zero Cold picks and
 // cold_ms == 0 in every phase.

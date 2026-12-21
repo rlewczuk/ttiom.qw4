@@ -54,6 +54,12 @@ public:
     void cold_sum(const ttiom::dense::MoeInput& in) override { inner().cold_sum(in); }
     void combine(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) override { inner().combine(in, out); }
     void commit(int session, int rows) override { inner().commit(session, rows); }
+    bool is_fast_path(int layer) const override { return inner().is_fast_path(layer); }
+    void device_routed(int layer) override { inner().device_routed(layer); }
+    const ttnn::Tensor* picks_out_tensor() const override { return inner().picks_out_tensor(); }
+    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
+        return inner().fast_path_bindings(layer);
+    }
 
 private:
     ttiom::dense::MoeHook& inner() const {

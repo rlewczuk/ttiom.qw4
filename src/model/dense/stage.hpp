@@ -29,6 +29,10 @@
 #include "model/dense/step_tables.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 
+namespace ttiom::dense {
+class MoeHook;
+}  // namespace ttiom::dense
+
 namespace ttiom::models::qwen4 {
 
 // The layer of the top weights' and points (final.x, logits, argmax).
@@ -85,6 +89,9 @@ struct StageEnv {
     // empty.
     std::span<const std::uint16_t> host_head_bf16{};
     bool moe_fast_path = false;  // Recipe::moe_fast_path(): moe.fast_path toggle
+    // The MoE hook for Fast-path Layer device routing in Router::run; set by DENSE's Runtime (null in the Drafter and
+    // stage tests unless a test installs one).
+    ttiom::dense::MoeHook* moe = nullptr;
 
     // A layer's weight by its name without "layers.L."; std::logic_error naming the layer when RecipeOptions left it
     // out, std::out_of_range when it is not in the Pack.

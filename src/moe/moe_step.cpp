@@ -1537,6 +1537,55 @@ struct MoeStep::Impl {
         return hot->variants(layer);
     }
 
+    // Fast-path Layers (015-QW4-PERF/MOE/FAST-PATH): the layer was routed on device by route_topk inside A_L; the
+    // next host-routed write_picks on it must rewrite both compact tables, and any dirty cold staging row must be
+    // cleared so combine adds exact +0.0f.
+    void device_routed(int layer) {
+        if (!hot) {
+            throw std::logic_error("MoeStep::device_routed: before prepare()");
+        }
+        if (layer < 0 || layer >= dims.layers) {
+            throw std::out_of_range(
+                "MoeStep::device_routed: layer " + std::to_string(layer) + " outside 0.." +
+                std::to_string(dims.layers - 1));
+        }
+        hot->invalidate_compact(layer);
+        write_cold_rows(decode_rows, 1, 0, /*any=*/false);
+    }
+
+    std::optional<dense::FastPathBindings> fast_path_bindings(int layer) const {
+        if (!hot || !work) {
+            return std::nullopt;
+        }
+        if (layer < 0 || layer >= dims.layers) {
+            throw std::out_of_range(
+                "MoeStep::fast_path_bindings: layer " + std::to_string(layer) + " outside 0.." +
+                std::to_string(dims.layers - 1));
+        }
+        if (!options.fast_path) {
+            return std::nullopt;
+        }
+        const auto idx = static_cast<std::size_t>(layer);
+        if (idx >= placement.slots.size() || placement.slots[idx] != dims.experts) {
+            return std::nullopt;
+        }
+        if (hot->variants(layer) <= 1) {
+            return std::nullopt;
+        }
+        const ttnn::Tensor* slot_map = work->slot_map();
+        const ttnn::Tensor* eligibility = work->eligibility();
+        const ttnn::Tensor* picks_out = work->picks_out();
+        if (slot_map == nullptr || eligibility == nullptr || picks_out == nullptr) {
+            return std::nullopt;
+        }
+        std::optional<ops::RouteTopkBTable> b_table = hot->compact_table(layer, 1);
+        if (!b_table.has_value()) {
+            return std::nullopt;
+        }
+        return dense::FastPathBindings{
+            .slot_map = slot_map, .eligibility = eligibility, .picks_out = picks_out, .b_table = std::move(b_table)};
+    }
+
     // A Prefill Sweep's route(c) (§ 10.7): chunk c's picks and x into the union; at the last chunk the route body
     // over the union of the n rows, then each chunk's L2 tables into its own set. A progress mark after each.
     void route_chunk(const dense::MoeInput& in) {
@@ -2539,6 +2588,16 @@ bool MoeStep::fast_layer(int layer) const {
             std::to_string(kSlotMapLayers - 1));
     }
     return impl_->eligibility[static_cast<std::size_t>(layer)] == 1U;
+}
+
+bool MoeStep::is_fast_path(int layer) const { return fast_layer(layer); }
+
+void MoeStep::device_routed(int layer) { impl_->device_routed(layer); }
+
+const ttnn::Tensor* MoeStep::picks_out_tensor() const { return impl_->work ? impl_->work->picks_out() : nullptr; }
+
+std::optional<dense::FastPathBindings> MoeStep::fast_path_bindings(int layer) const {
+    return impl_->fast_path_bindings(layer);
 }
 
 std::uint64_t MoeStep::layer_generation(int layer) const {

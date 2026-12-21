@@ -23,6 +23,7 @@
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/moe/drafter_experts.hpp"
+#include "ttiom/ops/route_topk.hpp"
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/trace.hpp"
 #include "ttiom/reader/reader.hpp"
@@ -41,6 +42,10 @@ public:
     virtual int variants(int layer) const = 0;  // the 32-row shape's, after allocate_scan
     virtual int variant(int layer) const = 0;   // the last 32-row write_picks' choice
     virtual void invalidate_compact(int /*layer*/) {}
+    // The compact G-bucket table views of variant 1 .. variants(layer) - 1; nullopt on seams without compact tables.
+    virtual std::optional<ops::RouteTopkBTable> compact_table(int /*layer*/, int /*variant*/) const {
+        return std::nullopt;
+    }
     virtual void enqueue(
         int layer,
         const SlotTensors& slots,
@@ -147,6 +152,7 @@ public:
     virtual void wait_device() = 0;  // host: CQ0's work so far has finished
     virtual const ttnn::Tensor* slot_map() const = 0;
     virtual const ttnn::Tensor* eligibility() const = 0;
+    virtual const ttnn::Tensor* picks_out() const = 0;
     virtual void write_slot_map_row(int layer, std::span<const std::uint16_t> row) = 0;
     virtual void write_eligibility(std::span<const std::uint32_t> flags) = 0;
 };

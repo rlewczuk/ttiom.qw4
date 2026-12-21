@@ -31,6 +31,8 @@
 #include "dense/compute_config.hpp"
 #include "device_fixture.hpp"
 #include "driver.hpp"
+#include "devexp/tables.hpp"
+#include "model/dense/ffn_stages.hpp"
 #include "model/dense/program.hpp"
 
 namespace {
@@ -424,6 +426,173 @@ TEST_SUITE("device") {
         });
         CHECK(rec.hot_layers == std::vector<int>{0});
         CHECK(rec.combine_layers == std::vector<int>{0});
+    }
+
+    TEST_CASE("fast_path: Router::run wires route_topk from StageEnv::moe and clears stale group_weights rows") {
+        namespace dense_t = ttiom::dense;
+        constexpr std::uint32_t kLayers = 41, kExperts = 256, kWords = 16;
+        const auto spec = [](ttnn::DataType dtype, ttnn::Layout layout, ttnn::Shape shape) {
+            return tt::tt_metal::TensorSpec(
+                shape,
+                tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(layout), tt::tt_metal::MemoryConfig{}));
+        };
+        struct Stub final : dense_t::MoeHook {
+            int route(const dense_t::MoeInput&) override { return 0; }
+            void hot(const dense_t::MoeDeviceInput&) override {}
+            void cold(const dense_t::MoeInput&) override {}
+            void combine(const dense_t::MoeDeviceInput&, ttnn::Tensor&) override {}
+            const ttnn::Tensor* picks_out_tensor() const override { return &picks_out; }
+            std::optional<dense_t::FastPathBindings> fast_path_bindings(int layer) const override {
+                if (!enabled || layer != 0) {
+                    return std::nullopt;
+                }
+                return dense_t::FastPathBindings{
+                    .slot_map = &slot_map, .eligibility = &eligibility, .picks_out = &picks_out, .b_table = b_table};
+            }
+            bool enabled = true;
+            ttnn::Tensor slot_map, eligibility, picks_out, idx, gw;
+            std::optional<ttiom::ops::RouteTopkBTable> b_table;
+        };
+        const auto make_stub = [&]() {
+            auto s = std::make_unique<Stub>();
+            std::vector<std::uint16_t> smap(kLayers * kExperts);
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                for (std::uint32_t e = 0; e < kExperts; ++e) {
+                    smap[l * kExperts + e] =
+                        static_cast<std::uint16_t>(l == 0 ? ((e * 37U) + 11U) % kExperts : (l == 40 ? e : e));
+                }
+            }
+            std::vector<std::uint32_t> elig(kLayers, 0U);
+            elig[0] = 1U;
+            s->slot_map = ttnn::Tensor::from_vector(
+                smap,
+                spec(ttnn::DataType::UINT16, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kLayers, kExperts})),
+                &device());
+            s->eligibility = ttnn::Tensor::from_vector(
+                elig, spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kLayers})), &device());
+            s->picks_out = ttnn::Tensor::from_vector(
+                std::vector<std::uint32_t>(kLayers * kWords, 0xA5A55A5AU),
+                spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kLayers, 1, kWords})),
+                &device());
+            s->idx = ttnn::Tensor::from_vector(
+                std::vector<std::uint16_t>(8U, 0xBEEFU),
+                spec(ttnn::DataType::UINT16, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, 1, 8})),
+                &device());
+            const float dirty = std::bit_cast<float>(0x41234567U);
+            s->gw = ttnn::Tensor::from_vector(
+                std::vector<float>(8U * 32U, dirty),
+                spec(ttnn::DataType::FLOAT32, ttnn::Layout::TILE, ttnn::Shape({1, 8, 32, 1})),
+                &device());
+            s->b_table = ttiom::ops::RouteTopkBTable{
+                .idx = s->idx, .group_weights = s->gw, .pad_with_last = false, .clear_unused_rows = false};
+            return s;
+        };
+
+        t::Fixture& f = t::Fixture::get({.layers = {0}, .moe_fast_path = true});
+        const auto make_step = [](const t::Driver& d) {
+            return ttiom::dense::Step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = std::span(d.golden().tokens()).first(1),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::None};
+        };
+
+        SUBCASE("hook with bindings and moe_fast_path=true writes picks_out and the G=8 tables") {
+            t::Driver d(f, "s1", 0);
+            const ttiom::dense::Step step = make_step(d);
+            auto stub = make_stub();
+            std::vector<std::int32_t> host_ids(8);
+            std::vector<float> host_weights(8);
+            (void)d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                c.program.env().moe = stub.get();
+                c.program.slots().router->run(0);
+                finish();
+                const std::vector<float> staging = t::read_floats(b.staging);
+                REQUIRE(staging.size() == static_cast<std::size_t>(t::kDecodeR) * kStagingWidth);
+                q::pick_rows(
+                    q::kExperts, 8, std::span(staging).first(kStagingWidth), 1, host_ids, host_weights, {}, {});
+            });
+
+            const std::vector<std::uint16_t> smap = stub->slot_map.to_vector<std::uint16_t>();
+            const std::vector<std::uint32_t> got = stub->picks_out.to_vector<std::uint32_t>();
+            REQUIRE(got.size() == static_cast<std::size_t>(kLayers) * kWords);
+            for (std::uint32_t j = 0; j < 8U; ++j) {
+                CAPTURE(j);
+                const std::uint32_t expert = static_cast<std::uint32_t>(host_ids[j]);
+                const std::uint32_t slot = smap[expert];
+                const std::uint32_t word_expert = (got[j / 2] >> ((j & 1U) * 16U)) & 0xFFFFU;
+                const std::uint32_t word_slot = (got[4U + (j / 2)] >> ((j & 1U) * 16U)) & 0xFFFFU;
+                CHECK(word_expert == expert);
+                CHECK(word_slot == slot);
+                CHECK(got[8U + j] == std::bit_cast<std::uint32_t>(host_weights[j]));
+            }
+            for (std::uint32_t l = 1; l < kLayers; ++l) {
+                for (std::uint32_t w = 0; w < kWords; ++w) {
+                    CHECK(got[l * kWords + w] == 0xA5A55A5AU);
+                }
+            }
+
+            // The compact tables match CompactStage on the host picks, and stale rows 1..31 are zeroed.
+            std::vector<ttiom::HotPick> picks;
+            for (std::uint32_t j = 0; j < 8U; ++j) {
+                picks.push_back(ttiom::HotPick{
+                    .row = 0,
+                    .expert = static_cast<std::int16_t>(host_ids[j]),
+                    .slot = static_cast<std::int16_t>(smap[static_cast<std::size_t>(host_ids[j])]),
+                    .weight = host_weights[j]});
+            }
+            ttiom::devexp::CompactStage ref_stage(kExperts, 8, /*pad_index=*/true);
+            ref_stage.update(picks);
+            CHECK(stub->idx.to_vector<std::uint16_t>() == ref_stage.idx());
+            const std::vector<float> gw = stub->gw.to_vector<float>();
+            REQUIRE(gw.size() == 8U * 32U);
+            const std::vector<float>& ref = ref_stage.weight_tiles();
+            for (std::uint32_t g = 0; g < 8U; ++g) {
+                const std::size_t row0 = (std::size_t{g} * 1024U);
+                CHECK(std::bit_cast<std::uint32_t>(gw[g * 32U]) == std::bit_cast<std::uint32_t>(ref[row0]));
+                for (std::uint32_t r = 1; r < 32U; ++r) {
+                    CHECK(std::bit_cast<std::uint32_t>(gw[(g * 32U) + r]) == 0U);
+                }
+            }
+        }
+
+        SUBCASE("moe_fast_path=false leaves picks_out and the compact tables untouched") {
+            t::Driver d(f, "s1", 0);
+            const ttiom::dense::Step step = make_step(d);
+            auto stub = make_stub();
+            (void)d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                c.program.env().moe_fast_path = false;
+                c.program.env().moe = stub.get();
+                c.program.slots().router->run(0);
+                finish();
+            });
+            const std::vector<std::uint32_t> got = stub->picks_out.to_vector<std::uint32_t>();
+            CHECK(std::all_of(got.begin(), got.end(), [](std::uint32_t v) { return v == 0xA5A55A5AU; }));
+            const std::vector<std::uint16_t> idx = stub->idx.to_vector<std::uint16_t>();
+            CHECK(std::all_of(idx.begin(), idx.end(), [](std::uint16_t v) { return v == 0xBEEFU; }));
+            const std::vector<float> gw = stub->gw.to_vector<float>();
+            CHECK(std::all_of(
+                gw.begin(), gw.end(), [](float v) { return std::bit_cast<std::uint32_t>(v) == 0x41234567U; }));
+        }
+
+        SUBCASE("a null StageEnv::moe leaves picks_out and the compact tables untouched") {
+            t::Driver d(f, "s1", 0);
+            const ttiom::dense::Step step = make_step(d);
+            auto stub = make_stub();
+            (void)d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                c.program.env().moe = nullptr;
+                c.program.slots().router->run(0);
+                finish();
+            });
+            const std::vector<std::uint32_t> got = stub->picks_out.to_vector<std::uint32_t>();
+            CHECK(std::all_of(got.begin(), got.end(), [](std::uint32_t v) { return v == 0xA5A55A5AU; }));
+        }
     }
 }
 

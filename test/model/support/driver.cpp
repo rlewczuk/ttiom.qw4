@@ -61,9 +61,10 @@ std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const std::string gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     std::string key = p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") +
                       (gr_fused ? "gr_fused|" : "gr_unfused|") + (gr_deferred_norm ? "gr_deferred|" : "") +
-                      (qsa_fused ? "qsa_fused|" : "qsa_unfused|") + "gdn_fuse=" + gdn_fuse + "|sessions " +
-                      std::to_string(o.sessions) + "|C " + std::to_string(o.context_length) + "|" + o.kv_format +
-                      "|v " + std::to_string(o.verify_rows) + "|";
+                      (qsa_fused ? "qsa_fused|" : "qsa_unfused|") + "gdn_fuse=" + gdn_fuse +
+                      (o.moe_fast_path ? "|moe_fast_path|" : "|") + "sessions " + std::to_string(o.sessions) + "|C " +
+                      std::to_string(o.context_length) + "|" + o.kv_format + "|v " + std::to_string(o.verify_rows) +
+                      "|";
     for (const int l : o.layers) {
         key += std::to_string(l) + ",";
     }
@@ -150,6 +151,12 @@ public:
     void cold(const ttiom::dense::MoeInput& in) override { at().cold(in); }
     void cold_sum(const ttiom::dense::MoeInput& in) override { at().cold_sum(in); }
     void combine(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) override { at().combine(in, out); }
+    bool is_fast_path(int layer) const override { return at().is_fast_path(layer); }
+    void device_routed(int layer) override { at().device_routed(layer); }
+    const ttnn::Tensor* picks_out_tensor() const override { return at().picks_out_tensor(); }
+    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
+        return at().fast_path_bindings(layer);
+    }
 
 private:
     ttiom::dense::MoeHook& at() const { return chosen_ != nullptr ? *chosen_ : fallback_; }
@@ -236,6 +243,7 @@ Fixture::Fixture(const FixtureOptions& o) {
     if (!o.kv_format.empty()) {
         config_.kv_format = o.kv_format;
     }
+    config_.moe_fast_path = o.moe_fast_path;
     recipe_ =
         std::make_unique<q::Recipe>(*gguf_, config_, precision, q::RecipeOptions{.layers = o.layers, .top = o.top});
     const ttiom::dense::Context ctx{

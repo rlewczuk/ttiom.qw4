@@ -57,6 +57,9 @@ public:
     int variants(int layer) const override { return ffn_.variants(layer); }
     int variant(int layer) const override { return ffn_.variant(layer); }
     void invalidate_compact(int layer) override { ffn_.invalidate_compact(layer); }
+    std::optional<ops::RouteTopkBTable> compact_table(int layer, int variant) const override {
+        return ffn_.compact_table(layer, variant);
+    }
     void enqueue(
         int layer,
         const SlotTensors& slots,
@@ -222,6 +225,7 @@ private:
 constexpr int kSlotMapLayers = 41;
 constexpr int kBackboneLayers = 40;
 constexpr int kSlotMapExperts = 256;
+constexpr int kPicksOutWords = 16;
 constexpr std::uint16_t kColdSlot = 0xFFFF;
 constexpr std::size_t kSlotMapRowBytes = static_cast<std::size_t>(kSlotMapExperts) * sizeof(std::uint16_t);
 
@@ -275,6 +279,16 @@ public:
                     tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
                     tt::tt_metal::MemoryConfig{})),
             &device_);
+        picks_out_ = ttnn::Tensor::from_vector(
+            std::vector<std::uint32_t>(static_cast<std::size_t>(kSlotMapLayers) * kPicksOutWords, 0U),
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape(
+                    {static_cast<std::uint32_t>(kSlotMapLayers), 1U, static_cast<std::uint32_t>(kPicksOutWords)}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::UINT32,
+                    tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                    tt::tt_metal::MemoryConfig{})),
+            &device_);
     }
     ttnn::Tensor& hot_sum(int R, int chunk) override { return hot(R, chunk); }
     void zero_hot(int R, int chunk) override {
@@ -311,6 +325,7 @@ public:
     void wait_device() override { tt::tt_metal::distributed::Finish(device_.mesh_command_queue(0)); }
     const ttnn::Tensor* slot_map() const override { return &slot_map_; }
     const ttnn::Tensor* eligibility() const override { return &eligibility_; }
+    const ttnn::Tensor* picks_out() const override { return &picks_out_; }
     void write_slot_map_row(int layer, std::span<const std::uint16_t> row) override {
         if (layer < 0 || layer >= kBackboneLayers || row.size() != static_cast<std::size_t>(kSlotMapExperts)) {
             throw std::invalid_argument("RealDeviceWork::write_slot_map_row: invalid layer or row size");
@@ -356,6 +371,7 @@ private:
     std::vector<std::byte> zero_host_;
     ttnn::Tensor slot_map_;
     ttnn::Tensor eligibility_;
+    ttnn::Tensor picks_out_;
 };
 
 class RealGgufBackend final : public Backend {

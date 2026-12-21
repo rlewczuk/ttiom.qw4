@@ -148,6 +148,13 @@ public:
     void combine(const dense::MoeDeviceInput&, ttnn::Tensor& out) override;
     void end(const dense::Step&) override;
     void commit(int session, int rows) override;
+    // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): fast_layer(), the device tensors of slot_map/eligibility/picks_out
+    // and the G=8 compact tables for route_topk, plus the device_routed side effects (invalidate compact caches,
+    // zero a dirty cold staging row).
+    bool is_fast_path(int layer) const override;
+    void device_routed(int layer) override;
+    const ttnn::Tensor* picks_out_tensor() const override;
+    std::optional<dense::FastPathBindings> fast_path_bindings(int layer) const override;
     // Sessions are 0..31 (docs/architecture.md § 8.1); one outside throws std::out_of_range, as in begin().
     // The Session starts a new request: its next row takes the next request number; its prompt rows and
     // counters(session) are dropped, without a tick. A Session whose first row in a step is at position 0 is reset too.

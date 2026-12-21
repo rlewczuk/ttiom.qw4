@@ -106,6 +106,12 @@ public:
         log(calls_, "moe.commit", -1, rows);
         inner_.commit(session, rows);
     }
+    bool is_fast_path(int layer) const override { return inner_.is_fast_path(layer); }
+    void device_routed(int layer) override { inner_.device_routed(layer); }
+    const ttnn::Tensor* picks_out_tensor() const override { return inner_.picks_out_tensor(); }
+    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
+        return inner_.fast_path_bindings(layer);
+    }
 
 private:
     int R(const ttiom::dense::Step& s) const { return s.tokens.size() <= 32 ? 32 : chunk_; }
@@ -201,6 +207,12 @@ FullStack::FullStack(const FullStackOptions& o) {
     }
     if (o.moe_fused_experts.has_value()) {
         config_.moe_fused_experts = *o.moe_fused_experts;
+    }
+    if (o.moe_fast_path.has_value()) {
+        config_.moe_fast_path = *o.moe_fast_path;
+    }
+    if (o.moe_fast_path_verify.has_value()) {
+        config_.moe_fast_path_verify = *o.moe_fast_path_verify;
     }
     if (o.drafter_head_vocab) {
         config_.drafter_head_vocab = *o.drafter_head_vocab;

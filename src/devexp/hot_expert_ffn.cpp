@@ -132,7 +132,11 @@ struct BucketTable {
     int groups = 0;
     ttnn::Tensor idx;            // [1, 1, 1, G] u16 ROW_MAJOR
     ttnn::Tensor group_weights;  // [1, G, 32, 1] fp32 TILE
-    devexp::CompactStage stage;  // what idx and group_weights hold; write_compact() is their only writer
+    // What idx and group_weights hold. Two writers: this layer's host write_compact() (from write_picks) and, for
+    // the G=8 variant 1, ops::route_topk on device (Router::run through HotExpertFfn::compact_table). write_compact()
+    // trusts the stage and skips an identical table, so host write_picks is valid only after invalidate_compact()
+    // following a device-routed step (MoeStep::device_routed).
+    devexp::CompactStage stage;
 };
 
 struct LayerTables {
@@ -821,6 +825,19 @@ void HotExpertFfn::invalidate_compact(int layer) {
     for (BucketTable& b : state_->layers[static_cast<std::size_t>(layer)].buckets) {
         b.stage.invalidate();
     }
+}
+
+ops::RouteTopkBTable HotExpertFfn::compact_table(int layer, int variant) const {
+    const State& s = *state_;
+    const LayerTables& t = s.tables(layer);
+    if (variant < 1 || variant >= t.variants) {
+        throw std::out_of_range(
+            std::string(kWho) + ": compact variant " + std::to_string(variant) + " outside layer " +
+            std::to_string(layer) + "'s 1.." + std::to_string(t.variants - 1));
+    }
+    const BucketTable& b = t.buckets[static_cast<std::size_t>(variant - 1)];
+    return ops::RouteTopkBTable{
+        .idx = b.idx, .group_weights = b.group_weights, .pad_with_last = !mxfp4_hot(s.hot), .clear_unused_rows = false};
 }
 
 void HotExpertFfn::enqueue(

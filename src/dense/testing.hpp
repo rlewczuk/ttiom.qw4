@@ -34,5 +34,7 @@ std::size_t drafter_head_vocab(LayerStack&);
 // Test-only: when non-empty, Drafter::draft step i (i >= 2) feeds tokens[i - 2] as the chain input token (for
 // single-Session free runs comparing against MTP goldens, where the ceiling report feeds drafts.json).
 void set_drafter_chain_tokens(LayerStack&, std::span<const std::int32_t> tokens);
+// Config::moe_fast_path_verify: Fast-path Layers verified against host picks since open.
+std::uint64_t fast_path_verified_layers(const LayerStack&);
 
 }  // namespace ttiom::dense::testing

@@ -212,6 +212,16 @@ TEST_CASE("Hook defaults: cold_sum throws, the row-range upload forwards a whole
     CHECK(plain.uploads.size() == 1);
 }
 
+TEST_CASE("Hook defaults: MoeHook fast-path methods are non-fast and null") {
+    PlainMoe moe;
+    for (const int l : {0, 39, 40}) {
+        CHECK_FALSE(moe.is_fast_path(l));
+        CHECK_NOTHROW(moe.device_routed(l));
+        CHECK_FALSE(moe.fast_path_bindings(l).has_value());
+    }
+    CHECK(moe.picks_out_tensor() == nullptr);
+}
+
 TEST_CASE("check_config: sessions outside [1, 32] throw, 2 to 32 pass") {
     CHECK(Config{}.sessions == 1);
     for (const int sessions : {1, 2, 32}) {

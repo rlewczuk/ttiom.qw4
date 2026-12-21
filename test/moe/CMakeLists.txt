@@ -8,6 +8,7 @@ add_executable(test_moe_step_host
         fakes.hpp
         test_moe_copies.cpp
         test_moe_drafter.cpp
+        test_moe_fast_path.cpp
         test_moe_miss.cpp
         test_moe_skip.cpp
         test_moe_skip_step.cpp
@@ -77,3 +78,21 @@ target_link_libraries(test_moe_slot_map_device
         ttiom_moe_direct
 )
 ttiom_add_test(NAME moe_slot_map_device COMMAND test_moe_slot_map_device LABEL device)
+
+# FAST-PATH device test: picks_out allocation, fast_path_bindings gating, route_topk parity through the bindings,
+# CompactStage invalidation and cold-staging clearing on a ~1.2 MiB synthetic 2-layer x 16-expert MXFP4 GGUF
+# (writes < 8 MiB, target <= 10 s).
+add_executable(test_moe_fast_path_device
+        test_moe_fast_path_device.cpp
+)
+target_include_directories(test_moe_fast_path_device
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+        ${PROJECT_SOURCE_DIR}/test/engine/support
+)
+target_link_libraries(test_moe_fast_path_device
+    PRIVATE
+        ttiom_moe_direct
+)
+ttiom_add_test(NAME moe_fast_path_device COMMAND test_moe_fast_path_device LABEL device)

@@ -64,6 +64,9 @@ struct Config {
     int drafter_head_vocab = 0;
     std::string head_shortlist_rescore = "off";  // qwen4.head.shortlist_rescore: "off", "bfp8", or "bfp4"
     bool moe_fast_path = false;                  // moe.fast_path: Fast-path Layer device routing toggle
+    // Test-only (not an engine config key): keep host read_staging + route_rows on Fast-path Layers and compare
+    // picks_out/slot_map against the host picks before replaying B_L v1; std::runtime_error on any mismatch.
+    bool moe_fast_path_verify = false;
     // Optional worker pool for host routing on chunk shapes (>= 128 rows); must outlive the stack and be idle during
     // route_rows (between A_L's readback and moe.route).
     host::ThreadPool* pool = nullptr;

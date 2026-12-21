@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -166,7 +167,8 @@ struct Runtime {
     std::optional<Context> context;
     MemoryReport report;
     PointSink* sink = nullptr;
-    std::vector<std::int64_t> positions;  // per Session
+    std::uint64_t fast_path_verified = 0;  // Config::moe_fast_path_verify: layers checked since open
+    std::vector<std::int64_t> positions;   // per Session
     VerifyTracker verify;
     // last_step's owned spans
     std::vector<std::int32_t> last_tokens, last_sessions;
@@ -214,6 +216,9 @@ struct Runtime {
     void run_segment(Shape&, SegmentId, bool replay);
     // The host routing of the `rows` staged rows into the shape's picks, weights and alternates.
     void route_rows(Shape&, int layer, int rows);
+    // Config::moe_fast_path_verify: compares the layer's device picks_out record and slot map against the host picks
+    // `s.picks`/`s.weights` just routed; std::runtime_error on any mismatch, else increments fast_path_verified.
+    void verify_fast_path(Shape&, int layer);
     // Layer `layer`'s MoeInput of `rows` rows from the shape's host buffers: with picks, weights, alternates and the
     // staged x rows when `picked`, else empty ones (a sweep's cold_sum); chunk, chunks and first_row as MoeInput's.
     MoeInput moe_input(
@@ -320,6 +325,11 @@ Runtime::Runtime(
     });
     if (drafter_program != nullptr) {
         drafter_iface = make_drafter_iface();
+    }
+    // Fast-path Layer device routing (015-QW4-PERF/MOE/FAST-PATH): each Backbone shape's stages reach the hook
+    // through StageEnv::moe for Router::run's route_topk call; the Drafter's own StageEnv keeps it null.
+    for (auto& sp : shapes) {
+        sp->program->env().moe = &moe;
     }
     // The Prefill Sweep's store (docs/architecture.md § 4.4): W_max − 1 more chunk sets, before the hooks' prepare so
     // that MOE's "auto" budget sees them.
@@ -611,6 +621,7 @@ void Runtime::run(const Step& step) {
         const bool sync_segments = bd != nullptr && bd->sync_segments();
         const bool overlap_b =
             !replay && R > kDecodeRows && !sync_segments && s.scores.has_value() && rows >= kScoresReadRows;
+        const bool decode_1row = R == kDecodeRows && rows == 1 && step.mode == Mode::Decode;
         for (int layer = 0; layer < moe_shape.backbone_layers; ++layer) {
             if (engram_layer(layer)) {
                 engram->upload(step, layer);
@@ -618,6 +629,26 @@ void Runtime::run(const Step& step) {
             run_segment(s, {.kind = SegmentId::Kind::A, .layer = layer}, replay);
             if (layer > 0) {
                 perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
+            }
+            // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): A_L's route_topk wrote the layer's picks and G=8 tables
+            // on device; skip the blocking readback and host routing and replay B_L v1. Router::run wired route_topk
+            // only under Config::moe_fast_path and a present fast_path_bindings(layer), so both gates must hold
+            // here too or stale picks and tables would be replayed. A PointSink forces the host path so points run
+            // eagerly.
+            const bool fast_path_layer = decode_1row && sink == nullptr && config.moe_fast_path &&
+                                         moe.is_fast_path(layer) && moe.fast_path_bindings(layer).has_value();
+            if (fast_path_layer) {
+                if (config.moe_fast_path_verify) {
+                    read_staging(s, rows);
+                    perf::landed(bd, layer);
+                    route_rows(s, layer, rows);
+                    perf::mark(bd, layer, perf::Event::picks);
+                    verify_fast_path(s, layer);
+                }
+                moe.device_routed(layer);
+                run_segment(s, {.kind = SegmentId::Kind::B, .layer = layer, .variant = 1}, replay);
+                perf::mark(bd, layer, perf::Event::b_enqueued);
+                continue;
             }
             if (overlap_b) {
                 // Non-blocking scores read + event, then enqueue shared_expert on CQ0 before waiting for the scores:
@@ -779,6 +810,64 @@ void Runtime::route_rows(Shape& s, int layer, int rows) {
         std::span(s.weights).first(p),
         std::span(s.alternates).first(alts),
         std::span(s.alternate_weights).first(alts));
+}
+
+// Config::moe_fast_path_verify: compares the layer's device picks_out record and slot map against the host picks
+// `s.picks`/`s.weights` just routed by route_rows. std::runtime_error on any mismatch, else counts the verified layer.
+void Runtime::verify_fast_path(Shape& s, int layer) {
+    const auto fail = [&](const std::string& what) {
+        throw std::runtime_error("LayerStack: Fast-path verify at layer " + std::to_string(layer) + ": " + what);
+    };
+    if (moe_shape.k != 8) {
+        fail("moe_fast_path_verify requires k == 8, got " + std::to_string(moe_shape.k));
+    }
+    const std::optional<FastPathBindings> b = moe.fast_path_bindings(layer);
+    if (!b.has_value() || b->picks_out == nullptr || b->slot_map == nullptr) {
+        fail("no fast_path_bindings for this layer");
+    }
+    constexpr std::size_t kPicksBytes = 16U * sizeof(std::uint32_t);        // [1, m_live_cap=1, 16] UINT32 row
+    constexpr std::size_t kSlotMapRowBytes = 256U * sizeof(std::uint16_t);  // [256] UINT16 row
+    std::array<std::uint32_t, 16> words{};
+    std::array<std::uint16_t, 256> slot_row{};
+    auto& cq0 = device.mesh_command_queue(0);
+    ttnn::copy_to_host(
+        cq0,
+        *b->picks_out,
+        reinterpret_cast<std::byte*>(words.data()),
+        tt::tt_metal::BufferRegion(static_cast<std::size_t>(layer) * kPicksBytes, kPicksBytes));
+    ttnn::copy_to_host(
+        cq0,
+        *b->slot_map,
+        reinterpret_cast<std::byte*>(slot_row.data()),
+        tt::tt_metal::BufferRegion(static_cast<std::size_t>(layer) * kSlotMapRowBytes, kSlotMapRowBytes));
+    for (int j = 0; j < 8; ++j) {
+        const auto uj = static_cast<std::size_t>(j);
+        const std::uint16_t expert = static_cast<std::uint16_t>((words[uj / 2] >> ((j & 1) * 16)) & 0xFFFFU);
+        const std::uint16_t slot = static_cast<std::uint16_t>((words[4U + (uj / 2)] >> ((j & 1) * 16)) & 0xFFFFU);
+        const std::uint32_t weight_bits = words[8U + uj];
+        const int want_expert = s.picks[uj];
+        const float want_weight = s.weights[uj];
+        if (static_cast<int>(expert) != want_expert) {
+            fail(
+                "rank " + std::to_string(j) + ": expert_id " + std::to_string(expert) + " != host " +
+                std::to_string(want_expert));
+        }
+        if (want_expert < 0 || want_expert >= 256) {
+            fail("rank " + std::to_string(j) + ": host expert " + std::to_string(want_expert) + " outside 0..255");
+        }
+        const std::uint16_t want_slot = slot_row[static_cast<std::size_t>(want_expert)];
+        if (slot != want_slot) {
+            fail(
+                "rank " + std::to_string(j) + ": slot " + std::to_string(slot) + " != slot_map[" +
+                std::to_string(want_expert) + "] " + std::to_string(want_slot));
+        }
+        if (weight_bits != std::bit_cast<std::uint32_t>(want_weight)) {
+            fail(
+                "rank " + std::to_string(j) + ": weight bits " + std::to_string(weight_bits) + " != host " +
+                std::to_string(std::bit_cast<std::uint32_t>(want_weight)));
+        }
+    }
+    ++fast_path_verified;
 }
 
 MoeInput Runtime::moe_input(
@@ -1538,6 +1627,8 @@ std::size_t drafter_head_vocab(LayerStack& stack) {
 void set_drafter_chain_tokens(LayerStack& stack, std::span<const std::int32_t> tokens) {
     Access::runtime(stack).drafter_chain_tokens.assign(tokens.begin(), tokens.end());
 }
+
+std::uint64_t fast_path_verified_layers(const LayerStack& stack) { return Access::runtime(stack).fast_path_verified; }
 
 void warm_kv_io(LayerStack& stack) { Access::runtime(stack).state().warm(); }
 

@@ -600,6 +600,7 @@ public:
     void wait_device() override {}
     const ttnn::Tensor* slot_map() const override { return nullptr; }
     const ttnn::Tensor* eligibility() const override { return nullptr; }
+    const ttnn::Tensor* picks_out() const override { return nullptr; }
     void write_slot_map_row(int, std::span<const std::uint16_t>) override {}
     void write_eligibility(std::span<const std::uint32_t>) override {}
 

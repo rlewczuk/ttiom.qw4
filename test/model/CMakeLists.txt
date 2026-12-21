@@ -529,6 +529,42 @@ target_link_libraries(test_qwen4_moe_all_hot
 ttiom_add_test(NAME qwen4_moe_all_hot COMMAND test_qwen4_moe_all_hot
                LABEL model TIMEOUT 900 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 
+# FAST-PATH model verification (test_moe_fast_path.cpp): FullStack + real MXFP4 MoeStepKit; pick parity through
+# moe_fast_path_verify (route_topk picks_out/slot_map vs host picks), bitwise greedy logits over 256 tokens and 1,000
+# decode steps at 8K and 256K, mixed residency (20 x 256 + 20 x 224 slots), and UD-Q4_K_XL all-partial no-op.
+# Each case opens two stacks (moe.fast_path false and true), each writing a uniform Usage Profile (82,048 B) in test
+# temp: under 1 MiB besides tt-metal's logs (measured 307,022 B on qwen4_fast_path_8k, 326,795 B on
+# qwen4_fast_path_mixed). Run each alone, TTIOM_MODEL set (UD also needs TTIOM_QWEN4_UNSLOTH_DIR):
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 1200 -- ctest --test-dir build -R '^qwen4_fast_path_8k$'
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 1800 -- ctest --test-dir build -R '^qwen4_fast_path_256k$'
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 1200 -- ctest --test-dir build -R '^qwen4_fast_path_mixed$'
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#   TTIOM_QWEN4_UNSLOTH_DIR=/nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF \
+#     scripts/device-run --device --ram --timeout 1800 -- ctest --test-dir build -R '^qwen4_fast_path_ud$'
+add_executable(test_qwen4_fast_path
+        test_moe_fast_path.cpp
+)
+target_include_directories(test_qwen4_fast_path
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_qwen4_fast_path
+    PRIVATE
+        ttiom_qwen4_test_support
+        ttiom_moe_direct
+)
+ttiom_add_test(NAME qwen4_fast_path_8k COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_8k
+               LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL)
+ttiom_add_test(NAME qwen4_fast_path_256k COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_256k
+               LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL)
+ttiom_add_test(NAME qwen4_fast_path_mixed COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_mixed
+               LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL)
+ttiom_add_test(NAME qwen4_fast_path_ud COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_ud
+               LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
+
 # KV-POLICY: Qwen's Session state KV I/O (src/model/dense/kv_io.*, session_state.cpp) on a loaded Recipe of
 # layers {1, 3} with the Engram (all three state parts, ≈ 200 MB of weights), C 8,192 (plan Decisions 1, 2).
 # qwen4_kv_io (suite copy): at 4 Sessions byte round trips of rows [0, 4,096) and a point, neighbouring groups and
@@ -799,6 +835,14 @@ ttiom_add_test(NAME qwen4_engine_repro_tier COMMAND test_qwen4_engine --test-cas
 #   scripts/device-run --device --ram --wait 1800 --timeout 600 -- ctest --preset model -R '^qwen4_all_hot_256k$'
 ttiom_add_test(NAME qwen4_all_hot_256k COMMAND test_qwen4_engine --test-case=all_hot_256k
                LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL)
+# qwen4_fast_path_engine (case engine_fast_path): in-process engine at 8K with all 40 layers resident
+# (cache_slots 10240) and moe.fast_path=true: decode fast_layers == 40, fast_layers_min == 40, readbacks == steps + 1
+# (token readbacks only), perf_writes.decode.l2 == 0. 17.5 s warm on ttb1; writes 0.13 MiB (134,309 B) besides
+# tt-metal's logs (4.7 MiB). Run alone, TTIOM_MODEL set:
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 450 -- ctest --test-dir build -R '^qwen4_fast_path_engine$'
+ttiom_add_test(NAME qwen4_fast_path_engine COMMAND test_qwen4_engine --test-case=engine_fast_path
+               LABEL model TIMEOUT 450 LOCKS device ram NEEDS TTIOM_MODEL)
 # qwen4_engine_drafter (case drafter, MTP-LOAD): Unsloth's MTP-only Q8_0 Drafter beside $TTIOM_MODEL (no blk.40.*):
 # one no_drafter warning without --drafter, one drafter diag with it (layer 40, bfp8_b, 855,638,016 expert bytes);
 # kReproSets at cache.budget_mib 4,096: the 64 greedy ids of passage.txt and the score logits of 16 ids after a

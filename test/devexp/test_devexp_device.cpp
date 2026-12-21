@@ -1677,6 +1677,61 @@ TEST_SUITE("device") {
         CHECK_THROWS_AS(ffn.invalidate_compact(3), std::out_of_range);
     }
 
+    TEST_CASE("compact_table: G=8 views match write_picks, pad_with_last follows the Hot kernel, bounds checked") {
+        auto& d = device();
+        const std::array<std::uint16_t, 3> slots = {16, 4, 0};
+        const std::vector<HotPick> picks{{0, 3, 2, 0.25F}, {0, 7, 5, 0.75F}};
+
+        for (const bool mxfp4 : {true, false}) {
+            CAPTURE(mxfp4);
+            HotExpertFfn ffn(d, kQwenLike, mxfp4 ? &ttiom::ops::mxfp4_matmul : &ttiom::ops::bfp8_slot_matmul, 32);
+            CHECK_THROWS_AS((void)ffn.compact_table(0, 1), std::logic_error);  // before allocate_scan
+            ffn.allocate_scan(slots);
+            REQUIRE(ffn.variants(0) == 2);  // one bucket, G = 8
+            REQUIRE(ffn.variants(1) == 1);
+            REQUIRE(ffn.write_picks(0, 32, picks) == 2);
+            REQUIRE(ffn.variant(0) == 1);
+
+            const ops::RouteTopkBTable t = ffn.compact_table(0, 1);
+            CHECK_FALSE(t.clear_unused_rows);
+            CHECK(t.pad_with_last == !mxfp4);
+            CHECK(t.idx.dtype() == ttnn::DataType::UINT16);
+            CHECK(t.idx.layout() == ttnn::Layout::ROW_MAJOR);
+            CHECK(t.idx.logical_shape() == ttnn::Shape({1, 1, 1, 8}));
+            CHECK(t.idx.buffer()->page_size() == static_cast<std::uint32_t>(8 * sizeof(std::uint16_t)));
+            CHECK(t.group_weights.dtype() == ttnn::DataType::FLOAT32);
+            CHECK(t.group_weights.layout() == ttnn::Layout::TILE);
+            CHECK(t.group_weights.logical_shape() == ttnn::Shape({1, 8, 32, 1}));
+            CHECK(t.group_weights.padded_shape() == ttnn::Shape({1, 8, 32, 32}));
+
+            tt::tt_metal::distributed::Finish(d.mesh_command_queue(0));
+            const std::vector<std::uint16_t> got_idx = t.idx.to_vector<std::uint16_t>();
+            const std::vector<float> got_gw = t.group_weights.to_vector<float>();
+            devexp::CompactStage stage(16, 8, /*pad_index=*/mxfp4);
+            stage.update(picks);
+            CHECK(got_idx == stage.idx());
+            REQUIRE(got_gw.size() == std::size_t{8} * 32U);
+            const std::vector<float>& ref = stage.weight_tiles();
+            for (std::uint32_t g = 0; g < 8U; ++g) {
+                for (std::uint32_t r = 0; r < 32U; ++r) {
+                    const std::size_t tile_elem =
+                        (std::size_t{g} * 1024U) + (r < 16U ? 0U : 512U) + (std::size_t{r % 16U} * 16U);
+                    CHECK(
+                        std::bit_cast<std::uint32_t>(got_gw[(std::size_t{g} * 32U) + r]) ==
+                        std::bit_cast<std::uint32_t>(ref[tile_elem]));
+                }
+            }
+
+            // Variants outside 1 .. variants(layer) - 1, and layers without a bucket, are out_of_range.
+            CHECK_THROWS_AS((void)ffn.compact_table(0, 0), std::out_of_range);
+            CHECK_THROWS_AS((void)ffn.compact_table(0, 2), std::out_of_range);
+            CHECK_THROWS_AS((void)ffn.compact_table(1, 1), std::out_of_range);
+            CHECK_THROWS_AS((void)ffn.compact_table(2, 1), std::out_of_range);
+            CHECK_THROWS_AS((void)ffn.compact_table(-1, 1), std::out_of_range);
+            CHECK_THROWS_AS((void)ffn.compact_table(3, 1), std::out_of_range);
+        }
+    }
+
     TEST_CASE("fused_experts: MXFP4 compact G in {8..128} x M_live in {1,2,4,32}, trace == eager, bfp8 unaffected") {
         WideCompactFixture& f_mx = wide_compact(true);
         WideCompactFixture& f_b8 = wide_compact(false);

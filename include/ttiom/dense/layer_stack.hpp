@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "ttiom/dense/drafter.hpp"
 #include "ttiom/dense/memory_report.hpp"
 #include "ttiom/dense/step.hpp"
+#include "ttiom/ops/route_topk.hpp"
 
 namespace ttiom {
 class GgufSet;
@@ -101,6 +103,15 @@ struct MoeDeviceInput {  // device phases: device tensors only
     ttnn::Tensor* out_l1 = nullptr;
 };
 
+// Device tensors and optional compact G=8 table that route_topk writes inside A_L for a Fast-path Layer
+// (015-QW4-PERF/MOE/FAST-PATH): owned by the hook, valid until its next call.
+struct FastPathBindings {
+    const ttnn::Tensor* slot_map = nullptr;       // [41, 256] UINT16 ROW_MAJOR DRAM
+    const ttnn::Tensor* eligibility = nullptr;    // [41] UINT32 ROW_MAJOR DRAM
+    const ttnn::Tensor* picks_out = nullptr;      // [41, 1, 16] UINT32 ROW_MAJOR DRAM
+    std::optional<ops::RouteTopkBTable> b_table;  // the layer's G=8 compact tables, when it has one
+};
+
 class MoeHook : public Hook {
 public:
     // host: Hot/Cold split, write the Hot pick tables. Returns the variant of segment B_L the tables are for, which
@@ -125,6 +136,16 @@ public:
     virtual void combine(const MoeDeviceInput&, ttnn::Tensor& out) = 0;
     // host: keeps rows 0 .. rows - 1 of Session `session`'s uncommitted Verify Window (0 on discard).
     virtual void commit(int /*session*/, int /*rows*/) {}
+    // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): eligible on this step's 1-row Decode; DENSE skips host routing
+    // and replays B_L variant 1 directly.
+    virtual bool is_fast_path(int /*layer*/) const { return false; }
+    // host: the layer is device-routed this step; invalidate host compact-table caches and clear any dirty cold
+    // staging row so segment H's combine adds exact +0.0f.
+    virtual void device_routed(int /*layer*/) {}
+    // [41, 1, 16] UINT32 ROW_MAJOR DRAM picks records from route_topk, nullptr when absent.
+    virtual const ttnn::Tensor* picks_out_tensor() const { return nullptr; }
+    // Device tensors for route_topk inside Router::run, nullopt when this hook or layer is host-routed.
+    virtual std::optional<FastPathBindings> fast_path_bindings(int /*layer*/) const { return std::nullopt; }
 };
 
 class EngramHook : public Hook {
