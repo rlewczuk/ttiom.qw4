@@ -144,7 +144,8 @@ nlohmann::json reader_diag(
 // What the KV depends on (006-CACHE/ENGINE-SAVE spec § Namespace, 014-QW4-MTP/CACHE-DRAFTER § Format): sorted
 // `shard:<filename>:<size>:<header_xxh3_128>` lines over all shards of the GgufSet, plus
 // `device_form=<bfp4_b|bfp8_b>`, optional Drafter identity when `drafter` is non-null (`drafter=model` when
-// `drafter == &main`, else sorted `drafter:<filename>:<size>:<header_xxh3_128>` lines), `gr_fused=<0|1>`,
+// `drafter == &main`, else sorted `drafter:<filename>:<size>:<header_xxh3_128>` lines), `fp32=<canonical qwen4.fp32
+// subset>` (sorted as hc,qsa,indexer,router; always present, `fp32=` for the empty subset), `gr_fused=<0|1>`,
 // `gr_deferred_norm=<0|1>`, `qsa_fused=<0|1>`, optional `gdn_fuse=<non-exact parts>` (omitted when no non-Exact GDN
 // part is enabled), and `moe_fused_experts=<0|1>`, joined by '\n'.
 std::string kv_identity(
@@ -155,6 +156,7 @@ std::string kv_identity(
     bool gr_deferred_norm = false,
     bool qsa_fused = false,
     std::string_view gdn_fuse = "",
-    bool moe_fused_experts = false);
+    bool moe_fused_experts = false,
+    std::string_view fp32 = "");
 
 }  // namespace ttiom::engine

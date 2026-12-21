@@ -768,6 +768,34 @@ TEST_SUITE("device") {
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, true);
         const std::string id_moe_fused =
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", true);
+        const std::string id_fp32_default = id_bfp4;
+        const std::string id_fp32_empty = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "");
+        const std::string id_fp32_hc_router = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "hc,router");
+        const std::string id_fp32_qsa_indexer = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "qsa,indexer");
+        const std::string id_fp32_router_qsa = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "router,qsa");
+        const std::string id_fp32_qsa_router = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "qsa,router");
+        const std::string id_fp32_permuted = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "router,indexer,qsa,hc");
+        const std::string id_fp32_all = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "hc,qsa,indexer,router");
+
+        CHECK(id_fp32_default.find("\nfp32=\n") != std::string::npos);
+        CHECK(id_fp32_empty.find("\nfp32=\n") != std::string::npos);
+        CHECK(id_fp32_hc_router.find("\nfp32=hc,router\n") != std::string::npos);
+        CHECK(id_fp32_qsa_router.find("\nfp32=qsa,router\n") != std::string::npos);
+        CHECK(id_fp32_permuted.find("\nfp32=hc,qsa,indexer,router\n") != std::string::npos);
+        CHECK(id_fp32_hc_router.ends_with("\nmoe_fused_experts=0"));
+        CHECK(id_fp32_hc_router != id_fp32_empty);
+        CHECK(id_fp32_hc_router != id_fp32_qsa_indexer);
+        CHECK(id_fp32_hc_router != id_fp32_all);
+        CHECK(id_fp32_empty != id_fp32_all);
+        CHECK(id_fp32_router_qsa == id_fp32_qsa_router);
+        CHECK(id_fp32_permuted == id_fp32_all);
 
         CHECK(id_bfp4.starts_with("shard:single.gguf:"));
         CHECK(id_bfp4.find("\ndevice_form=bfp4_b\n") != std::string::npos);
@@ -815,6 +843,15 @@ TEST_SUITE("device") {
             ttiom::engine::detail::prompt_cache_ns(id_gr_fused, "", 2));
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_qsa_fused, "", 2) != ns_base);
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_moe_fused, "", 2) != ns_base);
+        const auto ns_fp32_hc_router = ttiom::engine::detail::prompt_cache_ns(id_fp32_hc_router, "", 2);
+        CHECK(ns_fp32_hc_router != ttiom::engine::detail::prompt_cache_ns(id_fp32_empty, "", 2));
+        CHECK(ns_fp32_hc_router != ttiom::engine::detail::prompt_cache_ns(id_fp32_qsa_indexer, "", 2));
+        CHECK(
+            ttiom::engine::detail::prompt_cache_ns(id_fp32_router_qsa, "", 2) ==
+            ttiom::engine::detail::prompt_cache_ns(id_fp32_qsa_router, "", 2));
+        CHECK(
+            ttiom::engine::detail::prompt_cache_ns(id_fp32_permuted, "", 2) ==
+            ttiom::engine::detail::prompt_cache_ns(id_fp32_all, "", 2));
 
         // Drafter namespace inputs: spec 0 vs 3, two --drafter files, drafter=model vs --drafter, and spec 1 vs 3
         // equality.
@@ -877,6 +914,18 @@ TEST_SUITE("device") {
         check_store_namespace_isolation(
             ttiom::engine::detail::prompt_cache_ns(id_false, "", 2),
             ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
+    }
+
+    TEST_CASE("kv_identity: prompt_cache::Store does not restore across qwen4.fp32 subsets") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const std::string id_a = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "hc,router");
+        const std::string id_b = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "qsa,indexer");
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_a, "", 2), ttiom::engine::detail::prompt_cache_ns(id_b, "", 2));
     }
 
     TEST_CASE("kv_identity: prompt_cache::Store does not restore across moe.fused_experts=false and true") {

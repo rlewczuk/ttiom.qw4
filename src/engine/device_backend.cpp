@@ -39,6 +39,7 @@
 #include "ttiom/engine/kv_policy.hpp"
 #include "memory_ledger.hpp"
 #include "model/dense/gdn_fuse.hpp"
+#include "model/dense/precision.hpp"
 #include "model/dense/qsa.hpp"
 #include "model/dense/recipe.hpp"
 #include "model/model.hpp"
@@ -410,7 +411,8 @@ std::string kv_identity(
     bool gr_deferred_norm,
     bool qsa_fused,
     std::string_view gdn_fuse,
-    bool moe_fused_experts) {
+    bool moe_fused_experts,
+    std::string_view fp32) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
     lines.reserve(main.shard_count() + 7);
@@ -439,6 +441,7 @@ std::string kv_identity(
             lines.insert(lines.end(), dlines.begin(), dlines.end());
         }
     }
+    lines.push_back("fp32=" + models::qwen4::Precision::parse(fp32).str());
     lines.push_back(std::string("gr_fused=") + (gr_fused ? "1" : "0"));
     lines.push_back(std::string("gr_deferred_norm=") + (gr_deferred_norm ? "1" : "0"));
     lines.push_back(std::string("qsa_fused=") + (qsa_fused ? "1" : "0"));
@@ -1393,7 +1396,8 @@ private:
                 p_.dense.gr_deferred_norm,
                 p_.dense.qsa_fused,
                 p_.dense.gdn_fuse,
-                p_.dense.moe_fused_experts);
+                p_.dense.moe_fused_experts,
+                p_.dense.fp32);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),
