@@ -123,6 +123,7 @@
 #define TTIOM_OPBENCH_HAS_BFP4_SLOT_MATMUL 0
 #endif
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 #include "ttiom/ops/gdn_proj.hpp"
 #include "ttiom/ops/head_topk.hpp"
 #include "ttiom/ops/gr_down.hpp"
@@ -4058,6 +4059,76 @@ void add_dense_stream(Table& t) {
     }
 }
 
+void add_q8_code_matmul(Table& t) {
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::plan_q8_code_matmul;
+    using ttiom::ops::q8_code_matmul;
+    using ttiom::ops::q8_code_scale_memory_config;
+    using ttiom::ops::q8_code_weight_memory_config;
+    using ttiom::ops::Q8CodeMatmulConfig;
+
+    struct Q8Spec {
+        std::string name;
+        std::uint32_t K;
+        std::uint32_t N;
+        DataType x_dt;
+        DataType out_dt;
+        std::uint32_t occurrences;
+        int reps;
+    };
+    constexpr auto bf16 = DataType::BFLOAT16;
+    constexpr auto fp32 = DataType::FLOAT32;
+    const std::vector<Q8Spec> specs = {
+        // GDN in_proj_qkv (2048 x 8192), z (2048 x 4096) and their combined width (2048 x 12288).
+        {"q8_code_matmul/gdn_qkv", 2048, 8192, bf16, bf16, 30, 40},
+        {"q8_code_matmul/gdn_z", 2048, 4096, bf16, bf16, 30, 60},
+        {"q8_code_matmul/gdn_qkvz", 2048, 12288, bf16, bf16, 30, 30},
+        // LM head chunk (2048 x 35584), FP32 out, 7 rotating chunk copies.
+        {"q8_code_matmul/lm_head", 2048, 35584, bf16, fp32, 7, 20},
+        // GR up (256 x 8192).
+        {"q8_code_matmul/gr_up", 256, 8192, bf16, bf16, 80, 60},
+    };
+
+    for (const auto& s : specs) {
+        // Useful traffic includes the scale strips: 1,088 + 64 B per 1,024 weights = 1.125 B/weight (9.0 bpw).
+        const double bytes = 1.125 * static_cast<double>(s.K) * static_cast<double>(s.N);
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = s.reps,
+            .bytes = bytes,
+            .make = [s, bytes](ttnn::MeshDevice& dev) -> Case {
+                const Q8CodeMatmulConfig cfg;
+                const auto plan = plan_q8_code_matmul(s.K, s.N, dense_stream_device_info(dev), cfg, s.x_dt, s.out_dt);
+                const auto& geom = plan.geometry;
+                const auto w_mc = q8_code_weight_memory_config(plan, dev);
+                const auto s_mc = q8_code_scale_memory_config(plan, dev);
+                const std::uint32_t copies = capped_copies(dev, s.occurrences, bytes);
+                std::vector<Tensor> codes;
+                std::vector<Tensor> scales;
+                codes.reserve(copies);
+                scales.reserve(copies);
+                for (std::uint32_t c = 0; c < copies; ++c) {
+                    codes.push_back(zeros(
+                        dev, {geom.nt_per_bank * 32U, geom.banks * s.K}, DataType::BFLOAT8_B, Layout::TILE, w_mc));
+                    scales.push_back(zeros(
+                        dev,
+                        {geom.nt_per_bank, geom.banks * geom.kt * 32U},
+                        DataType::UINT16,
+                        Layout::ROW_MAJOR,
+                        s_mc));
+                }
+                const Tensor x = rnd(dev, {R, s.K}, s.x_dt);
+                const Tensor out = zeros(dev, {R, s.N}, s.out_dt);
+                const auto cursor = std::make_shared<std::size_t>(0);
+                return {.run = [=, cfg = cfg] {
+                    const std::size_t idx = (*cursor)++ % codes.size();
+                    q8_code_matmul(x, codes[idx], scales[idx], out, cfg);
+                }};
+            },
+        });
+    }
+}
+
 void add_router_proj(Table& t) {
     using ttiom::ops::dense_stream_device_info;
     using ttiom::ops::gr_up_mix_output_l1_memory_config;
@@ -6147,6 +6218,7 @@ Table benches() {
     add_weight_matmuls(t);
     add_qwen_matmuls(t);
     add_dense_stream(t);
+    add_q8_code_matmul(t);
     add_gdn_proj(t);
     add_head_topk(t);
     add_qsa_index_prep(t);

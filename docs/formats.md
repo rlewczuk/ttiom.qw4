@@ -368,6 +368,19 @@ When any routed expert tensor in the GGUF is non-`MXFP4` (e.g. `Q8_0`, `Q6_K`, `
 - **Value**: `(−1)^sign · q · 2^(e − 133)`, with nonzero face-row exponent `e ∈ [7, 254]`.
 - **Slot tensors**: one per `(layer, matrix)`, `[1, S_l, P, 272]` `UINT32`, `ROW_MAJOR`, DRAM-interleaved, one `1,088 B` page per row (`P = 512` for `bfp4_b`, `P = 1,024` for `bfp8_b`), keeping `ExpertCache` and Promotion staging form-agnostic.
 
+#### Q8 code + scale layout (`OP-Q8-CODE-MATMUL`)
+
+`ttiom::ops::q8_code_matmul` stores a Q8_0 weight chunk `W [K, N]` (K and N multiples of 32) as bank-local N-major `BFLOAT8_B` `kn` tiles (`1,088 B`; `kn` = 32 K rows × 32 N columns per tile) plus one 64-byte scale strip per code tile:
+
+- **Code tile** `(K-tile, N-tile)`: 32 K rows × 32 N columns in the `bfp8_b` 1,088 B layout (exponents `0..63`, element bytes `64..1087`). A face-row group (16 outputs at one K, one face column half) shares one exponent `e`; element byte bit 7 is the sign and bits `0..6` the magnitude `q`:
+  - `e = 133`: value `(-1)^sign · q`, exact for int8 codes `|q| <= 127`;
+  - `e = 134`: value `(-1)^sign · 2q`, used when a group contains `-128` and all 16 codes are even (`-128` becomes magnitude `64`);
+  - `e = 0`: all-zero group (zero bytes).
+  A group containing `-128` next to an odd code is rejected (`Q8CodeError::NonRepresentableGroup`) without modifying codes.
+- **Scale strip**: 32 little-endian binary16 words in output order (`n = 0..31` of the N-tile) for that K-tile (`64 B`). Scales are stored bit-exactly and widened to FP32 exactly on device (subnormals included).
+- **Bank-local order**: logical tiles `(k_tile, n_tile)` are permuted by `pack_bank_local_nmajor_inplace` into `nt_per_bank` rows of `banks * kt` tile slots; padding tiles are zero. The code tensor is `[1, 1, nt_per_bank · 32, banks · K]` `BFLOAT8_B` TILE `WIDTH_SHARDED` DRAM; the scale tensor is `[1, 1, nt_per_bank, banks · kt · 32]` `UINT16` ROW_MAJOR `WIDTH_SHARDED` DRAM over the same DRAM grid (shard `{nt_per_bank, kt · 32}`), so both use the same `(nl · kt + k)` tile offset per bank.
+- **Sizes**: `q8_code_geometry(k, n, banks)` and `q8_code_checked_bytes(k, n, banks, code_bytes, scale_bytes)` validate every chunk and report useful vs padded tiles/bytes. Useful traffic is `1,088 + 64 = 1,152 B` per 1,024 weights = **`1.125 B/weight` (`9.0 bpw`)**, before padding. `pack_q8_0_bank_local` packs raw GGML `block_q8_0` (`34 B`: fp16 `d` + 32 int8 `q`) blocks preserving file values; `pack_bf16_bank_local` is the numeric opt-in BF16 carrier; `Q8CodeReader` decodes packed chunks on the host.
+
 ## Usage Profile
 
 The shipped profile (`usage-profile.shipped`) and the engine's `usage-profile.learned` live outside the GGUF weights as separate local files (`placement.profile.shipped` defaults to `<dir-of-model>/usage-profile.shipped`, optional with uniform-heat fallback when absent; `placement.profile.learned` defaults to `~/.cache/ttiom/<model-stem>.usage-profile.learned`). Both share one format: a 128-byte header, then one count per (layer, expert).

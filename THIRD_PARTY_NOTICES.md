@@ -361,6 +361,13 @@ Adapted from `src.ref/tenstorrent/qwen4-35b-p150x1-4` (Apache License 2.0):
   activation fanout, BF16/FP32 I/O, balanced non-multiple-of-8 `nt` bank
   partitioning, optional TRID-ring with short-job guard, `Spread10` placement,
   and `DeviceZoneScopedN` profiler zones.
+- `src/ops/q8_code_matmul/kernels/nmajor_reader.cpp`, `nmajor_writer.cpp`, and
+  `nmajor_compute.cpp` reuse `src/ops/dense_stream/kernels/nmajor_*.cpp`'s
+  dual-NoC bank-order streaming, 2-level activation fanout, compact live-row
+  (`M_live = 1..4`) scatter and output writeback, adding per-K-tile scale
+  strips and a 32-row batch offset; `kernels/scale_read_helper.cpp` follows
+  `src/ops/block_norm/kernels/reader.cpp`'s exact row-0 widening into an FP32
+  tile.
 - `src/ops/gdn_proj/kernels/writer.cpp` reuses the 2-level activation fanout
   and compact `M_live <= 4` live-row scatter pattern from
   `src/ops/dense_stream/kernels/nmajor_writer.cpp` for multi-block GDN input

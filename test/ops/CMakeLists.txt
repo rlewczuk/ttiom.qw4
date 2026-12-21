@@ -361,6 +361,39 @@ ttiom_add_test(NAME op_dense_stream_host COMMAND test_ops_dense_stream --test-su
 ttiom_add_test(NAME op_dense_stream_device COMMAND test_ops_dense_stream --test-suite=device LABEL device
                TIMEOUT 180)
 
+# q8_code_matmul (015-QW4-PERF/WEIGHTS/OP-Q8-CODE-MATMUL): exact Q8 code matmul with exact binary16 scale widening.
+add_executable(test_ops_q8_code_matmul
+        test_q8_code_matmul.cpp
+)
+
+target_include_directories(test_ops_q8_code_matmul
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_compile_definitions(test_ops_q8_code_matmul
+    PRIVATE
+        TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+)
+
+target_link_libraries(test_ops_q8_code_matmul
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_q8_test_support
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_q8_code_matmul_host COMMAND test_ops_q8_code_matmul --test-suite=host LABEL host)
+# Device tests: all-pattern binary16 widening, rejections, GDN 2048x12288 and GR 256x8192 oracle bounds, live rows
+# 1..4/32, nt=9 padding, BF16/FP32 x, L1-sharded I/O, R=64 chunk rows, cache hit/new buffers, trace replay, zero alloc.
+ttiom_add_test(NAME op_q8_code_matmul_device COMMAND test_ops_q8_code_matmul --test-suite=device LABEL device
+               TIMEOUT 180)
+# Opt-in: full LM head 2048x248320 in 7 uneven tile-aligned chunks against the streaming raw-block oracle; CPU oracle
+# time (rows x 248320 x 2048 in double) puts it over the default set. No file writes beyond tt-metal's cache/logs.
+#   scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^op_q8_code_matmul_long$'
+ttiom_add_test(NAME op_q8_code_matmul_long COMMAND test_ops_q8_code_matmul --test-suite=long LABEL long TIMEOUT 900
+               LOCKS device)
+
 # gr_down (015-QW4-PERF/GR/OP-GR-DOWN): Fused K-sharded split-K GR down projection with SiLU and inject epilogues.
 add_executable(test_ops_gr_down
         test_gr_down.cpp

@@ -1412,6 +1412,20 @@ The program's CBs, semaphores and kernels had a `CoreRangeSet` of one-core range
 - **Change class:** `GdnGates` is **Exact** (bitwise equal to ttnn gate ops → `gdn_step`). `GdnNorm` is **Reordered** (higher-precision FP32 SFPU fusion + split-column FP32 reduction, rel L2 `1.65e-3` vs fp64 `gdn_reference`, at the BF16 quantization floor and well under `4e-3`).
 - **Watcher:** `TT_METAL_WATCHER=1` on `test_ops_gdn_step --test-suite=device` passes all 14 cases with 0 `Watcher detected` and fits inside the 70,656-B kernel config buffer (`WATCHER_ENABLED` disables `#pragma GCC unroll` and marks dataflow helpers `noinline`).
 
+### Q8 code matmul (`015-QW4-PERF/WEIGHTS/OP-Q8-CODE-MATMUL`)
+
+2026-12-21 on `ttb1` (Blackhole p150a, 11×10 grid, 8×1 DRAM, warm kernel cache), commit `084f0c66` on `csw/015-QW4-PERF.WEIGHTS.OP-Q8-CODE-MATMUL`, tt-metal `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, `opbench 'q8_code_matmul/*'` (5 benches, 7 s), load 1.52 → 1.56, io full avg60 0.00 → 0.03. R 32, BF16 x, `m_live` 1, Direct16c, HiFi4; rotating code+scale copies capped at 60 % free DRAM. `bytes = 1.125·K·N` (1,088 B code + 64 B scale per 1,024 weights = 9.0 bpw useful, padding excluded); GB/s over those bytes. µs per call (median, best in parentheses).
+
+| bench | K × N | out | median µs | best µs | GB/s |
+|---|---:|---|---:|---:|---:|
+| `gdn_qkv` | 2,048 × 8,192 | bf16 | 529.0 | 528.9 | 35.7 |
+| `gdn_z` | 2,048 × 4,096 | bf16 | 274.3 | 274.2 | 34.4 |
+| `gdn_qkvz` | 2,048 × 12,288 | bf16 | 783.3 | 783.2 | 36.1 |
+| `lm_head` | 2,048 × 35,584 | fp32 | 2,243.9 | 2,243.8 | 36.5 |
+| `gr_up` | 256 × 8,192 | bf16 | 74.5 | 74.3 | 31.7 |
+
+The op is compute-bound (HiFi4 tensor-core code dot plus per-K-tile Dest scale multiply/accumulate at 35–36 GB/s on the useful 9.0 bpw traffic), as expected from the per-K-tile SFPU scaling; the reader widens each binary16 strip exactly into an FP32 row tile (4,096 B CB) before the compute multiplies the partial.
+
 ### Qwen's narrow decode ops (`007-QWEN4-35B/QWEN-PERF/FIXES/NARROW-OPS`)
 
 2026-12-12, ttiom on the NARROW-OPS branch (`opbench 'qwen_*'`), tt-metal `0.81.0~dev20261013+1143.670c211f1e` RelWithDebInfo, R 32, the Pack's bf16 weights, fp32 out at HiFi4 as Qwen's stages call `ttnn::matmul`; load 1.3, io full avg60 0.05 (J1b; the `-bw64` rows J1c, load 6.3, io 3.2). µs per call (median; best within 0.2 of it unless given); "bits" the values differing from today's separate calls on the same inputs (0: bit-exact).
