@@ -6,7 +6,6 @@
 
 #include <doctest/doctest.h>
 
-#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -285,17 +284,8 @@ TEST_SUITE("host") {
     TEST_CASE("moe_shape: the copy's MoeShape") { check_real_shape(parse(copy())); }
 
     TEST_CASE("Qwen4Args::from_gguf & open_recipe: a 4-layer GgufSet parses and is refused before device work") {
-        const std::filesystem::path base = [] {
-            if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
-                return std::filesystem::path(d);
-            }
-            return std::filesystem::temp_directory_path();
-        }();
-        const std::filesystem::path path = base / "test_qwen4_recipe_mini.gguf";
-        struct Cleanup {
-            std::filesystem::path p;
-            ~Cleanup() { std::filesystem::remove(p); }
-        } cleanup{path};
+        const ttiom::test::TempDir tmp;
+        const std::filesystem::path path = tmp.path("test_qwen4_recipe_mini.gguf");
 
         ttiom::test::GgufWriter w;
         w.add_string("general.architecture", "qwen4exp");
@@ -562,17 +552,8 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("Qwen4Args::from_gguf: matches Qwen4Args::parse(kConfigJson) on a qwen4exp header") {
-        const std::filesystem::path base = [] {
-            if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
-                return std::filesystem::path(d);
-            }
-            return std::filesystem::temp_directory_path();
-        }();
-        const std::filesystem::path path = base / "test_qwen4_args_from_gguf.gguf";
-        struct Cleanup {
-            std::filesystem::path p;
-            ~Cleanup() { std::filesystem::remove(p); }
-        } cleanup{path};
+        const ttiom::test::TempDir tmp;
+        const std::filesystem::path path = tmp.path("test_qwen4_args_from_gguf.gguf");
 
         // Compare against Qwen4Args::parse(kConfigJson) (clearing HF-only PLE build fields & float32 rms_norm_eps).
         Qwen4Args expected = parse(copy());
@@ -600,17 +581,8 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("Qwen4Args::from_gguf: fallbacks, tie_word_embeddings, and missing/mistyped refusals") {
-        const std::filesystem::path base = [] {
-            if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
-                return std::filesystem::path(d);
-            }
-            return std::filesystem::temp_directory_path();
-        }();
-        const std::filesystem::path path = base / "test_qwen4_args_fallbacks.gguf";
-        struct Cleanup {
-            std::filesystem::path p;
-            ~Cleanup() { std::filesystem::remove(p); }
-        } cleanup{path};
+        const ttiom::test::TempDir tmp;
+        const std::filesystem::path path = tmp.path("test_qwen4_args_fallbacks.gguf");
 
         const auto write_minimal = [&](std::string_view skip_key, std::string_view wrong_type_key, bool add_output) {
             ttiom::test::GgufWriter w;
