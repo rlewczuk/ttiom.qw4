@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <exception>
 #include <format>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -32,6 +33,7 @@
 #include "dense/cpu_mask.hpp"
 #include "dense/memory_report.hpp"
 #include "dense/points.hpp"
+#include "dense/weights.hpp"
 #include "engine/cache_reads.hpp"
 #include "engine/draft_path.hpp"
 #include "engine/events.hpp"
@@ -220,6 +222,12 @@ DeviceParams device_params(const Config& c) {
     p.dense.moe_fused_experts = c.get_bool("moe.fused_experts");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
     p.dense.head_shortlist_rescore = c.get_string("qwen4.head.shortlist_rescore");
+    p.dense.dense_stream = c.get_bool("qwen4.dense_stream");
+    p.dense.dense_reordered = c.get_bool("qwen4.dense_reordered");
+    p.dense.dense_auto_bfp8 = c.get_bool("qwen4.dense_auto_bfp8");
+    p.dense.dense_q8_codes = c.get_bool("qwen4.dense_q8_codes");
+    p.dense.dense_lossy = c.get_string("qwen4.dense_lossy");
+    p.dense.dense_lossy_fidelity = c.get_string("qwen4.dense_lossy_fidelity");
     p.dense.moe_fast_path = c.get_bool("moe.fast_path");
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
@@ -412,7 +420,8 @@ std::string kv_identity(
     bool qsa_fused,
     std::string_view gdn_fuse,
     bool moe_fused_experts,
-    std::string_view fp32) {
+    std::string_view fp32,
+    std::string_view dense_plan) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
     lines.reserve(main.shard_count() + 7);
@@ -449,6 +458,9 @@ std::string kv_identity(
         lines.push_back("gdn_fuse=" + non_exact);
     }
     lines.push_back(std::string("moe_fused_experts=") + (moe_fused_experts ? "1" : "0"));
+    if (!dense_plan.empty()) {
+        lines.push_back("dense_plan=" + std::string(dense_plan));
+    }
     std::string out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
         if (i > 0) {
@@ -1397,7 +1409,8 @@ private:
                 p_.dense.qsa_fused,
                 p_.dense.gdn_fuse,
                 p_.dense.moe_fused_experts,
-                p_.dense.fp32);
+                p_.dense.fp32,
+                stack_->memory().dense_plan_digest);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),
@@ -1770,6 +1783,60 @@ private:
         const auto& alloc = device_->allocator();
         const std::uint64_t banks = alloc->get_num_banks(tt::tt_metal::BufferType::DRAM);
         const tt::tt_metal::Statistics stats = alloc->get_statistics(tt::tt_metal::BufferType::DRAM);
+        nlohmann::json dense_plan = nlohmann::json::object();
+        dense_plan["digest"] = m.dense_plan_digest;
+        nlohmann::json matrices = nlohmann::json::array();
+        struct FamilyTotals {
+            std::uint32_t matrices = 0;
+            std::uint64_t useful = 0, tile = 0, chunk = 0, bank = 0, padded = 0;
+        };
+        std::map<std::string, FamilyTotals, std::less<>> families;
+        if (m.dense_plan != nullptr) {
+            for (const dense::MatrixPlan& plan : m.dense_plan->matrices) {
+                nlohmann::json matrix = {
+                    {"name", plan.internal_name},
+                    {"role", dense::matrix_role_name(plan.role)},
+                    {"family", plan.family},
+                    {"logical", dense::logical_format_name(plan.logical)},
+                    {"storage", dense::storage_format_name(plan.storage)},
+                    {"layout", dense::layout_kind_name(plan.layout.kind)},
+                    {"k_order", dense::k_order_name(plan.layout.k_order)},
+                    {"fidelity", dense::fidelity_name(plan.fidelity)},
+                    {"rows", plan.rows},
+                    {"cols", plan.cols},
+                    {"padded_rows", plan.layout.padded_rows},
+                    {"padded_cols", plan.layout.padded_cols},
+                    {"useful_bytes", plan.useful_bytes},
+                    {"tile_bytes", plan.tile_bytes},
+                    {"chunk_bytes", plan.chunk_bytes},
+                    {"bank_bytes", plan.bank_bytes},
+                    {"padded_bytes", plan.padded_bytes}};
+                if (!plan.fallback_reason.empty()) {
+                    matrix["fallback_reason"] = plan.fallback_reason;
+                }
+                matrices.push_back(std::move(matrix));
+                FamilyTotals& total = families[plan.family];
+                ++total.matrices;
+                total.useful += plan.useful_bytes;
+                total.tile += plan.tile_bytes;
+                total.chunk += plan.chunk_bytes;
+                total.bank += plan.bank_bytes;
+                total.padded += plan.padded_bytes;
+            }
+        }
+        nlohmann::json family_rows = nlohmann::json::array();
+        for (const auto& [name, total] : families) {
+            family_rows.push_back(
+                {{"family", name},
+                 {"matrices", total.matrices},
+                 {"useful_bytes", total.useful},
+                 {"tile_bytes", total.tile},
+                 {"chunk_bytes", total.chunk},
+                 {"bank_bytes", total.bank},
+                 {"padded_bytes", total.padded}});
+        }
+        dense_plan["matrices"] = std::move(matrices);
+        dense_plan["families"] = std::move(family_rows);
         return {
             {"device_memory",
              {{"weights", m.weights},
@@ -1790,7 +1857,8 @@ private:
               {"cache_slots", info_.cache_slots},
               {"trace_used", dense::trace_allocated_bytes(*device_)},
               {"free_dram", banks * stats.total_free_bytes},
-              {"largest_free_dram_block", banks * stats.largest_free_block_bytes}}}};
+              {"largest_free_dram_block", banks * stats.largest_free_block_bytes},
+              {"dense_plan", std::move(dense_plan)}}}};
     }
 
     void check_feed(std::int32_t session, std::span<const std::int32_t> ids, const char* what) const {

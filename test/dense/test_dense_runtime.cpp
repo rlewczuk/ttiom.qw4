@@ -858,10 +858,38 @@ TEST_CASE("The memory report at open: every class, weights, the hook lines") {
         CHECK(s.open_log.find(std::string("dense memory: ") + line + " ") != std::string::npos);
     }
     std::size_t chosen = 0;
+    std::size_t chosen_count = 0;
     for (const GgufTensorSpec& spec : qwen4_plan().tensors) {
-        chosen += spec_uploaded(spec, kWeightLayers) ? spec_bytes(spec) : 0U;
+        if (spec_uploaded(spec, kWeightLayers)) {
+            chosen += spec_bytes(spec);
+            ++chosen_count;
+        }
     }
     CHECK(std::abs(static_cast<double>(report.weights) - static_cast<double>(chosen)) <= chosen * 0.001);
+
+    // The loaded dense plan records match the uploads and the digest; StageEnv exposes the same records.
+    REQUIRE(report.dense_plan != nullptr);
+    CHECK(report.dense_plan_digest == report.dense_plan->digest);
+    CHECK(report.dense_plan_digest == ttiom::dense::dense_plan_digest(report.dense_plan->matrices).hex());
+    CHECK(report.dense_plan->matrices.size() == chosen_count);
+    std::size_t plan_bytes = 0;
+    for (const ttiom::dense::MatrixPlan& matrix : report.dense_plan->matrices) {
+        ttiom::dense::validate_matrix_plan(matrix);
+        plan_bytes += matrix.padded_bytes;
+    }
+    CHECK(plan_bytes == chosen);
+    {
+        qwen4::Program& program = ttiom::dense::detail::program(*s.stack, 32);
+        const std::string_view name = "layers.0.linear_attn.in_proj_z.weight";
+        const ttiom::dense::MatrixPlan& env_plan = program.env().dense_plan(name);
+        const ttiom::dense::MatrixPlan& spec_plan = plan_spec(name).plan;
+        CHECK(env_plan.internal_name == spec_plan.internal_name);
+        CHECK(env_plan.logical == spec_plan.logical);
+        CHECK(env_plan.layout.kind == spec_plan.layout.kind);
+        CHECK(env_plan.layout.chunks == spec_plan.layout.chunks);
+        CHECK(program.env().dense_plans().size() == report.dense_plan->matrices.size());
+        CHECK_THROWS_AS(program.env().dense_plan("layers.0.missing"), std::out_of_range);
+    }
     REQUIRE(report.hooks.size() == 2);
     CHECK(report.hooks[0].first == "engram");
     CHECK(report.hooks[1].first == "moe");

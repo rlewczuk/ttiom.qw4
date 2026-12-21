@@ -928,6 +928,30 @@ TEST_SUITE("device") {
             ttiom::engine::detail::prompt_cache_ns(id_a, "", 2), ttiom::engine::detail::prompt_cache_ns(id_b, "", 2));
     }
 
+    TEST_CASE("kv_identity: prompt_cache::Store does not restore across dense plans") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+        constexpr std::string_view plan_a = "11111111111111111111111111111111";
+        constexpr std::string_view plan_b = "22222222222222222222222222222222";
+
+        const std::string id_a = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "hc,router", plan_a);
+        const std::string id_a_again = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "hc,router", plan_a);
+        const std::string id_b = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "hc,router", plan_b);
+        const std::string id_none = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "hc,router");
+
+        CHECK(id_a == id_a_again);
+        CHECK(id_a.ends_with("\ndense_plan=11111111111111111111111111111111"));
+        CHECK(id_b.ends_with("\ndense_plan=22222222222222222222222222222222"));
+        CHECK(id_none.find("dense_plan=") == std::string::npos);
+        CHECK(id_a != id_b);
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_a, "", 2), ttiom::engine::detail::prompt_cache_ns(id_b, "", 2));
+    }
+
     TEST_CASE("kv_identity: prompt_cache::Store does not restore across moe.fused_experts=false and true") {
         const ttiom::test::TempDir tmp;
         const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));

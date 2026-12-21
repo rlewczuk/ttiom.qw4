@@ -81,6 +81,12 @@ ttiom::dense::Config dense_of(const Config& c) {
     d.fp32 = c.get_string("qwen4.fp32");
     d.kv_format = c.get_string("qwen4.kv_format");
     d.gdn_fuse = c.get_string("qwen4.gdn_fuse");
+    d.dense_stream = c.get_bool("qwen4.dense_stream");
+    d.dense_reordered = c.get_bool("qwen4.dense_reordered");
+    d.dense_auto_bfp8 = c.get_bool("qwen4.dense_auto_bfp8");
+    d.dense_q8_codes = c.get_bool("qwen4.dense_q8_codes");
+    d.dense_lossy = c.get_string("qwen4.dense_lossy");
+    d.dense_lossy_fidelity = c.get_string("qwen4.dense_lossy_fidelity");
     return d;
 }
 
@@ -518,6 +524,62 @@ TEST_SUITE("qwen4-config") {
             const ConfigError e =
                 error_of([&] { (void)qwen_config({std::string("qwen4.head.shortlist_rescore=") + bad}); });
             CHECK(e.key() == "qwen4.head.shortlist_rescore");
+        }
+    }
+
+    TEST_CASE("qwen4.dense_*: defaults off/empty, canonical lists, illegal values and reordered/stream conflict") {
+        const Config d = qwen_config({});
+        for (const char* key :
+             {"qwen4.dense_stream", "qwen4.dense_reordered", "qwen4.dense_auto_bfp8", "qwen4.dense_q8_codes"}) {
+            CHECK_FALSE(d.get_bool(key));
+            CHECK(d.source(key) == Source::default_value);
+        }
+        CHECK(d.get_string("qwen4.dense_lossy").empty());
+        CHECK(d.get_string("qwen4.dense_lossy_fidelity").empty());
+        CHECK(d.source("qwen4.dense_lossy") == Source::default_value);
+        CHECK(d.source("qwen4.dense_lossy_fidelity") == Source::default_value);
+
+        const Config c = qwen_config(
+            {"qwen4.dense_stream=true",
+             "qwen4.dense_reordered=true",
+             "qwen4.dense_auto_bfp8=true",
+             "qwen4.dense_q8_codes=true",
+             "qwen4.dense_lossy=shared,gdn_z,lm_head,qsa_k",
+             "qwen4.dense_lossy_fidelity=shared=hifi4,gdn_z=hifi2,lm_head=lofi"});
+        CHECK(c.get_bool("qwen4.dense_stream"));
+        CHECK(c.get_bool("qwen4.dense_reordered"));
+        CHECK(c.get_bool("qwen4.dense_auto_bfp8"));
+        CHECK(c.get_bool("qwen4.dense_q8_codes"));
+        CHECK(c.get_string("qwen4.dense_lossy") == "qsa_k,lm_head,gdn_z,shared");
+        CHECK(c.get_string("qwen4.dense_lossy_fidelity") == "lm_head=lofi,gdn_z=hifi2,shared=hifi4");
+        const json e = event_of(c);
+        CHECK(e["config"]["qwen4.dense_lossy"] == "qsa_k,lm_head,gdn_z,shared");
+        CHECK(e["config"]["qwen4.dense_lossy_fidelity"] == "lm_head=lofi,gdn_z=hifi2,shared=hifi4");
+        CHECK(e["source"]["qwen4.dense_lossy"] == "set");
+        CHECK(dense_of(c).dense_stream);
+        CHECK(dense_of(c).dense_reordered);
+        CHECK(dense_of(c).dense_auto_bfp8);
+        CHECK(dense_of(c).dense_q8_codes);
+        CHECK(dense_of(c).dense_lossy == "qsa_k,lm_head,gdn_z,shared");
+        CHECK(dense_of(c).dense_lossy_fidelity == "lm_head=lofi,gdn_z=hifi2,shared=hifi4");
+
+        const ConfigError reorder = error_of([&] { (void)qwen_config({"qwen4.dense_reordered=true"}); });
+        CHECK(reorder.key() == "qwen4.dense_reordered");
+        CHECK(std::string(reorder.what()).find("qwen4.dense_stream") != std::string::npos);
+
+        for (const char* bad :
+             {"qwen4.dense_lossy=bogus", "qwen4.dense_lossy=gdn_z,gdn_z", "qwen4.dense_lossy=gdn_z,"}) {
+            CAPTURE(bad);
+            CHECK(error_of([&] { (void)qwen_config({bad}); }).key() == "qwen4.dense_lossy");
+        }
+        for (const auto& sets : std::vector<std::vector<std::string>>{
+                 {"qwen4.dense_lossy=gdn_z", "qwen4.dense_lossy_fidelity=gdn_z=fast"},
+                 {"qwen4.dense_lossy=gdn_z", "qwen4.dense_lossy_fidelity=gdn_z"},
+                 {"qwen4.dense_lossy=gdn_z", "qwen4.dense_lossy_fidelity=gdn_z=hifi2,gdn_z=lofi"},
+                 {"qwen4.dense_lossy=qsa_k", "qwen4.dense_lossy_fidelity=gdn_z=hifi2"},
+                 {"qwen4.dense_lossy=shared", "qwen4.dense_lossy_fidelity=shared=lofi"}}) {
+            CAPTURE(sets.back());
+            CHECK(error_of([&] { (void)qwen_config(sets); }).key() == "qwen4.dense_lossy_fidelity");
         }
     }
 

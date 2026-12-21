@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "dense/tilize.hpp"
@@ -1347,6 +1348,22 @@ TEST_CASE("qwen4_gguf_plan: qsa_fused in-place BankLocalNMajor packing, RoPE per
     opts.qsa_fused = true;
     opts.dram_banks = kBanks;
     const GgufUploadPlan fused_plan = qwen4_gguf_plan(set, args, false, opts);
+    for (const char* name :
+         {"layers.0.self_attn.q_proj.weight",
+          "layers.0.self_attn.k_proj.weight",
+          "layers.0.self_attn.v_proj.weight",
+          "layers.0.self_attn.indexer.index_qk_proj.weight"}) {
+        CAPTURE(name);
+        const auto& fused_layout = find_spec(fused_plan, name).plan.layout;
+        CHECK(fused_layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(fused_layout.banks == kBanks);
+        const auto& unfused_layout = find_spec(unfused_plan, name).plan.layout;
+        const bool expected_unfused = std::string_view(name).ends_with("q_proj.weight")
+                                          ? unfused_layout.kind == ttiom::dense::LayoutKind::Interleaved
+                                          : unfused_layout.kind == ttiom::dense::LayoutKind::WidthSharded;
+        CHECK(expected_unfused);
+    }
+    CHECK(find_spec(fused_plan, "layers.0.self_attn.k_proj.weight").plan.layout.padded_cols == kKvRows);
 
     // Zero duplicate tensor entries: same count and unique internal names as unfused plan.
     CHECK(fused_plan.tensors.size() == unfused_plan.tensors.size());
@@ -1510,4 +1527,392 @@ TEST_SUITE("model") {
             CHECK_FALSE(got.empty());
         }
     }
+}
+
+TEST_CASE("qwen4_gguf_plan: resolved plans for split/fused sources, tied output, head shortlist and policy fallback") {
+    const ScopedFile fused_file{temp_dir() / "test_qwen4_plan_fused.gguf"};
+    const ScopedFile split_file{temp_dir() / "test_qwen4_plan_split.gguf"};
+    const ScopedFile tied_file{temp_dir() / "test_qwen4_plan_tied.gguf"};
+
+    MiniCfg fused_cfg;
+    fused_cfg.add_nextn = true;
+    write_mini_qwen4(fused_file.path, fused_cfg);
+    MiniCfg split_cfg;
+    split_cfg.fused = false;
+    write_mini_qwen4(split_file.path, split_cfg);
+
+    const GgufSet fused_set(fused_file.path);
+    const GgufSet split_set(split_file.path);
+    const Qwen4Args fused_args = Qwen4Args::from_gguf(fused_set);
+    const Qwen4Args split_args = Qwen4Args::from_gguf(split_set);
+
+    const auto check_default_plans = [&](const GgufUploadPlan& plan) {
+        for (const GgufTensorSpec& spec : plan.tensors) {
+            CAPTURE(spec.internal_name);
+            REQUIRE(spec.plan.resolved);
+            CHECK(spec.plan.internal_name == spec.internal_name);
+            CHECK(spec.plan.storage == spec.dtype);
+            CHECK(spec.plan.role == ttiom::dense::MatrixRole::Backbone);
+            CHECK(spec.plan.fallback_reason.empty());
+            ttiom::dense::validate_matrix_plan(spec.plan);
+            // Interleaved and width-sharded plans keep the spec's logical rows; fused GR down is the only one whose
+            // spec.cols is already padded.
+            CHECK(spec.plan.rows == spec.rows);
+            if (spec.plan.layout.kind != ttiom::dense::LayoutKind::FusedGrDown) {
+                CHECK(spec.plan.cols == spec.cols);
+            }
+        }
+        const auto& head = find_spec(plan, "lm_head.weight").plan;
+        CHECK(head.logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(head.family == "lm_head");
+        CHECK(head.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(head.layout.banks == 8U);
+        CHECK(head.layout.readers == 2U);
+        CHECK(head.layout.chunks == 7U);
+        CHECK(head.layout.chunk_tiles == 16U);
+        CHECK(head.layout.padded_cols == 7U * 16U * 32U);
+        CHECK(head.fidelity == ttiom::dense::Fidelity::HiFi4);
+
+        const auto& qkv = find_spec(plan, "layers.0.linear_attn.in_proj_qkv.weight").plan;
+        CHECK(qkv.family == "gdn_qkv");
+        CHECK(qkv.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(qkv.layout.chunk_tiles == 16U);
+        CHECK(qkv.layout.padded_cols == 512U);
+        CHECK(
+            find_spec(plan, "layers.0.linear_attn.in_proj_z.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(
+            find_spec(plan, "layers.0.linear_attn.in_proj_b.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::Interleaved);
+        CHECK(
+            find_spec(plan, "layers.0.linear_attn.out_proj.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(
+            find_spec(plan, "layers.1.self_attn.q_proj.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::Interleaved);
+        CHECK(
+            find_spec(plan, "layers.1.self_attn.k_proj.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(
+            find_spec(plan, "layers.1.self_attn.o_proj.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(
+            find_spec(plan, "layers.1.self_attn.indexer.index_qk_proj.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(find_spec(plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.family == "shared");
+        CHECK(
+            find_spec(plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(find_spec(plan, "layers.0.mlp.gate.weight").plan.family == "router");
+        CHECK(find_spec(plan, "layers.0.mlp.gate.weight").plan.layout.kind == ttiom::dense::LayoutKind::Interleaved);
+        // Unfused GR down_inject and final down are width-sharded (readers=1); up stays interleaved.
+        CHECK(find_spec(plan, "layers.0.attn_hyper_connection.down_inject.weight").plan.family == "gr_hc");
+        CHECK(
+            find_spec(plan, "layers.0.attn_hyper_connection.down_inject.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(
+            find_spec(plan, "hyper_connection_mixer.input_mix_weight_down.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(
+            find_spec(plan, "hyper_connection_mixer.input_mix_weight_up.weight").plan.layout.kind ==
+            ttiom::dense::LayoutKind::Interleaved);
+        CHECK(find_spec(plan, "layers.0.linear_attn.conv1d.weight").plan.family == "conv");
+        CHECK(find_spec(plan, "layers.0.linear_attn.A_log").plan.family == "gdn_ab");
+        CHECK(find_spec(plan, "layers.0.attn_hyper_connection.hc_norm.weight").plan.family == "norm");
+    };
+
+    const GgufUploadPlan fused_plan = qwen4_gguf_plan(fused_set, fused_args, false);
+    const GgufUploadPlan split_plan = qwen4_gguf_plan(split_set, split_args, false);
+    check_default_plans(fused_plan);
+    check_default_plans(split_plan);
+
+    // Fused and split sources describe the same plans except GR down_inject's fused layout.
+    for (const GgufTensorSpec& fs : fused_plan.tensors) {
+        const GgufTensorSpec& ss = find_spec(split_plan, fs.internal_name);
+        CAPTURE(fs.internal_name);
+        CHECK(fs.plan.logical == ss.plan.logical);
+        CHECK(fs.plan.storage == ss.plan.storage);
+        CHECK(fs.plan.layout.kind == ss.plan.layout.kind);
+        const bool plain = fs.plan.layout.kind == ttiom::dense::LayoutKind::WidthSharded ||
+                           fs.plan.layout.kind == ttiom::dense::LayoutKind::Interleaved;
+        CHECK(plain);
+    }
+
+    // gr_fused: FusedGrDown down_inject/final down, BankOrder up; producers' fixed outputs agree with padded bytes.
+    {
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.gr_fused = true;
+        const GgufUploadPlan plan = qwen4_gguf_plan(fused_set, fused_args, false, opts);
+        const auto& di = find_spec(plan, "layers.0.attn_hyper_connection.down_inject.weight");
+        CHECK(di.plan.layout.kind == ttiom::dense::LayoutKind::FusedGrDown);
+        CHECK(di.plan.rows == MiniCfg::K_hc);
+        CHECK(di.plan.cols == MiniCfg::hc_lowrank + MiniCfg::hc_count);  // logical L + S before padding
+        CHECK(di.plan.layout.padded_cols == 64U);
+        CHECK(di.plan.padded_bytes == std::size_t{MiniCfg::K_hc} * 64U * 2U);
+        std::vector<std::byte> di_bytes;
+        di.produce_pages(fused_set, 0, di.cols, di_bytes);
+        CHECK(di_bytes.size() == di.plan.padded_bytes);
+
+        const auto& fd = find_spec(plan, "hyper_connection_mixer.input_mix_weight_down.weight");
+        CHECK(fd.plan.layout.kind == ttiom::dense::LayoutKind::FusedGrDown);
+        CHECK(fd.plan.layout.padded_cols == MiniCfg::hc_lowrank);
+        CHECK(fd.plan.padded_bytes == std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank * 2U);
+
+        const auto& up = find_spec(plan, "layers.0.attn_hyper_connection.input_mix_weight_up.weight");
+        CHECK(up.plan.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(up.plan.layout.banks == opts.dram_banks);
+        CHECK(up.plan.layout.padded_cols == MiniCfg::K_hc);
+        CHECK(up.plan.padded_bytes == std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc * 2U);
+        std::vector<std::byte> up_bytes;
+        up.produce_pages(fused_set, 0, up.cols, up_bytes);
+        CHECK(up_bytes.size() == up.plan.padded_bytes);
+        ttiom::dense::validate_matrix_plan(up.plan);
+    }
+
+    // Head shortlist: storage and logical format stay separate; fidelity follows the shortlist dtype.
+    for (const auto& [head_dtype, logical, fidelity, page] :
+         {std::tuple{
+              ttnn::DataType::BFLOAT8_B,
+              ttiom::dense::LogicalFormat::Bfp8B,
+              ttiom::dense::Fidelity::HiFi2,
+              std::size_t{1088}},
+          std::tuple{
+              ttnn::DataType::BFLOAT4_B,
+              ttiom::dense::LogicalFormat::Bfp4B,
+              ttiom::dense::Fidelity::LoFi,
+              std::size_t{576}}}) {
+        CAPTURE(head_dtype);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.head_dtype = head_dtype;
+        const GgufUploadPlan plan = qwen4_gguf_plan(fused_set, fused_args, false, opts);
+        const auto& head = find_spec(plan, "lm_head.weight");
+        CHECK(head.dtype == head_dtype);
+        CHECK(head.plan.storage == head_dtype);
+        CHECK(head.plan.logical == logical);
+        CHECK(head.plan.fidelity == fidelity);
+        CHECK(head.plan.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(head.plan.layout.chunks == 7U);
+        CHECK(head.plan.padded_bytes == std::size_t{8U} * 7U * 16U * page);
+    }
+
+    // Policy requests without producers record their fallback reasons and keep today's effective plan.
+    {
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.policy =
+            ttiom::dense::parse_dense_policy(true, true, true, true, "qsa_k,shared,gr_hc,gdn_z,lm_head", "gdn_z=hifi2");
+        const GgufUploadPlan plan = qwen4_gguf_plan(fused_set, fused_args, false, opts);
+        const auto& head = find_spec(plan, "lm_head.weight").plan;
+        CHECK(head.logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(head.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(head.fallback_reason.find("qwen4.dense_stream") != std::string::npos);
+        CHECK(head.fallback_reason.find("qwen4.dense_reordered") != std::string::npos);
+        CHECK(head.fallback_reason.find("qwen4.dense_lossy: bfp8_b producer unavailable") != std::string::npos);
+
+        const auto& q = find_spec(plan, "layers.1.self_attn.q_proj.weight").plan;
+        CHECK(q.fallback_reason.find("qwen4.dense_stream") != std::string::npos);
+        CHECK(q.fallback_reason.find("qwen4.dense_lossy") == std::string::npos);
+
+        const auto& k = find_spec(plan, "layers.1.self_attn.k_proj.weight").plan;
+        CHECK(k.fallback_reason.find("qwen4.dense_lossy: bfp8_b producer unavailable") != std::string::npos);
+
+        const auto& shared = find_spec(plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan;
+        CHECK(shared.fallback_reason.find("qwen4.dense_lossy: q8_code producer unavailable") != std::string::npos);
+
+        const auto& router = find_spec(plan, "layers.0.mlp.gate.weight").plan;
+        CHECK(router.fallback_reason.empty());
+        CHECK(find_spec(plan, "layers.0.attn_hyper_connection.hc_norm.weight").plan.fallback_reason.empty());
+
+        // Fused GR up is already BankOrder: dense_stream is satisfied, reordered and lossy still fall back.
+        ttiom::models::qwen4::GgufPlanOptions fused_opts = opts;
+        fused_opts.gr_fused = true;
+        const GgufUploadPlan fused_res = qwen4_gguf_plan(fused_set, fused_args, false, fused_opts);
+        const auto& up = find_spec(fused_res, "layers.0.attn_hyper_connection.input_mix_weight_up.weight").plan;
+        CHECK(up.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(up.fallback_reason.find("qwen4.dense_stream") == std::string::npos);
+        CHECK(up.fallback_reason.find("qwen4.dense_reordered") != std::string::npos);
+        CHECK(up.fallback_reason.find("qwen4.dense_lossy: bfp8_b producer unavailable") != std::string::npos);
+
+        // dense_stream records no reason for an existing bank-order matrix or a non-whole-tile matrix, and one for
+        // a whole-tile matrix whose effective layout is not bank-order.
+        ttiom::models::qwen4::GgufPlanOptions stream_only = fused_opts;
+        stream_only.policy = ttiom::dense::parse_dense_policy(true, false, false, false, "", "");
+        const GgufUploadPlan streamed = qwen4_gguf_plan(fused_set, fused_args, false, stream_only);
+        CHECK(find_spec(streamed, "layers.0.attn_hyper_connection.input_mix_weight_up.weight")
+                  .plan.fallback_reason.empty());
+        CHECK(find_spec(streamed, "layers.0.attn_hyper_connection.hc_norm.weight").plan.fallback_reason.empty());
+        CHECK(
+            find_spec(streamed, "lm_head.weight").plan.fallback_reason.find("qwen4.dense_stream") != std::string::npos);
+    }
+
+    // Tied output uses token_embd.weight: a Q8_0 output.weight requests Q8 codes, the BF16 tied embedding does not.
+    {
+        MiniCfg untied;
+        untied.linear_type = Type::Q8_0;
+        write_mini_qwen4(fused_file.path, untied);
+        MiniCfg tied = untied;
+        tied.tied_head = true;
+        write_mini_qwen4(tied_file.path, tied);
+        const GgufSet untied_set(fused_file.path);
+        const GgufSet tied_set(tied_file.path);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.policy = ttiom::dense::parse_dense_policy(false, false, false, true, "", "");
+        const GgufUploadPlan untied_plan = qwen4_gguf_plan(untied_set, Qwen4Args::from_gguf(untied_set), false, opts);
+        const GgufUploadPlan tied_plan = qwen4_gguf_plan(tied_set, Qwen4Args::from_gguf(tied_set), false, opts);
+        const auto& untied_head = find_spec(untied_plan, "lm_head.weight").plan;
+        CHECK(untied_head.fallback_reason.find("qwen4.dense_q8_codes") != std::string::npos);
+        const auto& tied_head = find_spec(tied_plan, "lm_head.weight").plan;
+        CHECK(tied_head.fallback_reason.find("qwen4.dense_q8_codes") == std::string::npos);
+        // Shared Expert gate/up are Q8_0 in both files and take the Q8 fallback.
+        CHECK(
+            find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight")
+                .plan.fallback_reason.find("qwen4.dense_q8_codes") != std::string::npos);
+    }
+
+    // AUTO-BFP8 applies only to eligible pre-quantized source types and families, never protected precisions.
+    {
+        MiniCfg q6;
+        q6.linear_type = Type::Q6_K;
+        write_mini_qwen4(fused_file.path, q6);
+        const GgufSet set(fused_file.path);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+        const GgufUploadPlan plan = qwen4_gguf_plan(set, Qwen4Args::from_gguf(set), false, opts);
+        CHECK(
+            find_spec(plan, "layers.0.mlp.shared_expert.gate_proj.weight")
+                .plan.fallback_reason.find("qwen4.dense_auto_bfp8") != std::string::npos);
+        CHECK(find_spec(plan, "layers.0.mlp.gate.weight").plan.fallback_reason.empty());
+        CHECK(find_spec(plan, "layers.0.mlp.shared_expert.down_proj.weight").plan.fallback_reason.empty());
+        CHECK(
+            find_spec(plan, "lm_head.weight").plan.fallback_reason.find("qwen4.dense_auto_bfp8") != std::string::npos);
+    }
+
+    // GR/router fidelity follows the stage precision.
+    {
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.gr_fused = true;
+        opts.precision = ttiom::models::qwen4::Precision{};
+        const GgufUploadPlan plan = qwen4_gguf_plan(fused_set, fused_args, false, opts);
+        CHECK(
+            find_spec(plan, "layers.0.attn_hyper_connection.down_inject.weight").plan.fidelity ==
+            ttiom::dense::Fidelity::HiFi2);
+        CHECK(find_spec(plan, "layers.0.mlp.gate.weight").plan.fidelity == ttiom::dense::Fidelity::HiFi2);
+        CHECK(
+            find_spec(plan, "layers.0.linear_attn.in_proj_qkv.weight").plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+    }
+}
+
+TEST_CASE("qwen4_drafter_plan: resolved plans for a layer subset and a separate MTP GGUF source") {
+    const ScopedFile full_file{temp_dir() / "test_qwen4_plan_drafter_full.gguf"};
+    const ScopedFile mtp_file{temp_dir() / "test_qwen4_plan_drafter_mtp.gguf"};
+    MiniCfg full_cfg;
+    full_cfg.add_nextn = true;
+    write_mini_qwen4(full_file.path, full_cfg);
+    MiniCfg mtp_cfg = full_cfg;
+    mtp_cfg.drafter_only = true;
+    mtp_cfg.linear_type = Type::Q6_K;
+    write_mini_qwen4(mtp_file.path, mtp_cfg);
+
+    const GgufSet model(full_file.path);
+    const GgufSet mtp(mtp_file.path, GgufSet::Contents::drafter);
+    const Qwen4Args args = Qwen4Args::from_gguf(model);
+    const GgufUploadPlan backbone = qwen4_gguf_plan(model, args, false);
+    for (const GgufTensorSpec& spec : backbone.tensors) {
+        CAPTURE(spec.internal_name);
+        CHECK(spec.plan.role == ttiom::dense::MatrixRole::Backbone);
+        if (spec.layer >= 0) {
+            CHECK(spec.layer < args.num_hidden_layers);
+        }
+    }
+
+    const GgufUploadPlan from_model = qwen4_drafter_plan(model, args, 2);
+    const GgufUploadPlan from_mtp = qwen4_drafter_plan(mtp, args, 2);
+    REQUIRE(from_mtp.tensors.size() == from_model.tensors.size());
+    for (std::size_t i = 0; i < from_model.tensors.size(); ++i) {
+        const GgufTensorSpec& a = from_model.tensors[i];
+        const GgufTensorSpec& b = from_mtp.tensors[i];
+        CAPTURE(b.internal_name);
+        CHECK(a.plan.resolved);
+        CHECK(b.plan.resolved);
+        CHECK(a.plan.role == ttiom::dense::MatrixRole::Drafter);
+        CHECK(b.plan.role == ttiom::dense::MatrixRole::Drafter);
+        ttiom::dense::validate_matrix_plan(a.plan);
+        ttiom::dense::validate_matrix_plan(b.plan);
+        CHECK(a.plan.logical == b.plan.logical);
+        CHECK(a.plan.layout.kind == b.plan.layout.kind);
+        CHECK(a.plan.layout.padded_rows == b.plan.layout.padded_rows);
+        CHECK(a.plan.layout.padded_cols == b.plan.layout.padded_cols);
+        CHECK(a.plan.layout.chunks == b.plan.layout.chunks);
+        CHECK(a.plan.layout.chunk_tiles == b.plan.layout.chunk_tiles);
+        CHECK(a.plan.fidelity == b.plan.fidelity);
+        if (b.layer >= 0) {
+            CHECK(b.layer == 2);
+        }
+    }
+    CHECK_THROWS(find_spec(from_model, "lm_head.weight"));
+    CHECK(
+        find_spec(from_model, "layers.2.self_attn.q_proj.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::Interleaved);
+    CHECK(
+        find_spec(from_model, "layers.2.self_attn.k_proj.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+    CHECK(
+        find_spec(from_model, "layers.2.attn_hyper_connection.down_inject.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+    CHECK(find_spec(from_model, "mtp.fc_embedding.weight").plan.family == "mtp");
+    CHECK(find_spec(from_model, "mtp.fc_embedding.weight").plan.layout.kind == ttiom::dense::LayoutKind::Interleaved);
+    CHECK(
+        find_spec(from_model, "mtp.hyper_connection_mixer.input_mix_weight_down.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+    CHECK(
+        find_spec(from_model, "mtp.hyper_connection_mixer.input_mix_weight_up.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::Interleaved);
+
+    // The separate MTP source's Q6_K shared gate/up requests AUTO-BFP8; the BF16 model source does not.
+    ttiom::models::qwen4::GgufPlanOptions opts;
+    opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+    const GgufUploadPlan model_opt = qwen4_drafter_plan(model, args, 2, opts);
+    const GgufUploadPlan mtp_opt = qwen4_drafter_plan(mtp, args, 2, opts);
+    CHECK(
+        find_spec(model_opt, "layers.2.mlp.shared_expert.gate_proj.weight")
+            .plan.fallback_reason.find("qwen4.dense_auto_bfp8") == std::string::npos);
+    CHECK(
+        find_spec(mtp_opt, "layers.2.mlp.shared_expert.gate_proj.weight")
+            .plan.fallback_reason.find("qwen4.dense_auto_bfp8") != std::string::npos);
+
+    // GR fused Drafter layouts.
+    ttiom::models::qwen4::GgufPlanOptions fused_opts;
+    fused_opts.gr_fused = true;
+    fused_opts.role = ttiom::dense::MatrixRole::Drafter;
+    const GgufUploadPlan fused = qwen4_drafter_plan(model, args, 2, fused_opts);
+    CHECK(
+        find_spec(fused, "layers.2.attn_hyper_connection.down_inject.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::FusedGrDown);
+    CHECK(
+        find_spec(fused, "mtp.hyper_connection_mixer.input_mix_weight_down.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::FusedGrDown);
+    CHECK(
+        find_spec(fused, "mtp.hyper_connection_mixer.input_mix_weight_up.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::BankOrder);
+}
+
+TEST_CASE("qwen4_gguf_plan: invalid plan options are rejected before producers run") {
+    const ScopedFile file{temp_dir() / "test_qwen4_plan_invalid.gguf"};
+    MiniCfg cfg;
+    write_mini_qwen4(file.path, cfg);
+    const GgufSet set(file.path);
+    const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+    ttiom::models::qwen4::GgufPlanOptions bad_head;
+    bad_head.head_dtype = ttnn::DataType::INT32;
+    CHECK_THROWS_WITH_AS(
+        (void)qwen4_gguf_plan(set, args, false, bad_head), doctest::Contains("head_dtype"), std::invalid_argument);
+
+    ttiom::models::qwen4::GgufPlanOptions bad_gr;
+    bad_gr.gr_fused = true;
+    bad_gr.gr_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT8_B; };
+    CHECK_THROWS_AS((void)qwen4_gguf_plan(set, args, false, bad_gr), std::invalid_argument);
+
+    CHECK_THROWS_AS(ttiom::dense::parse_dense_policy(false, true, false, false, "", ""), std::invalid_argument);
+    CHECK_THROWS_AS(
+        ttiom::dense::parse_dense_policy(false, false, false, false, "gdn_z", "qsa_k=hifi2"), std::invalid_argument);
 }

@@ -355,6 +355,28 @@ TEST_SUITE("host") {
             refusal([&] { (void)ttiom::models::qwen4::Recipe(gguf, bad_gdn, Precision{.hc = true}); });
         CHECK(gdn_msg.find("qwen4.gdn_fuse") != std::string::npos);
         CHECK(gdn_msg.find("proj,proj") != std::string::npos);
+
+        ttiom::dense::Config bad_reordered;
+        bad_reordered.dense_reordered = true;
+        const std::string reordered_msg =
+            refusal([&] { (void)ttiom::models::qwen4::Recipe(gguf, bad_reordered, Precision{.hc = true}); });
+        CHECK(reordered_msg.find("qwen4.dense_reordered") != std::string::npos);
+        CHECK(reordered_msg.find("qwen4.dense_stream") != std::string::npos);
+
+        ttiom::dense::Config bad_lossy;
+        bad_lossy.dense_lossy = "gdn_z";
+        bad_lossy.dense_lossy_fidelity = "qsa_k=hifi2";
+        const std::string lossy_msg =
+            refusal([&] { (void)ttiom::models::qwen4::Recipe(gguf, bad_lossy, Precision{.hc = true}); });
+        CHECK(lossy_msg.find("qwen4.dense_lossy_fidelity") != std::string::npos);
+        CHECK(lossy_msg.find("qsa_k") != std::string::npos);
+
+        ttiom::dense::Config bad_shared;
+        bad_shared.dense_lossy = "shared";
+        bad_shared.dense_lossy_fidelity = "shared=hifi2";
+        const std::string shared_msg =
+            refusal([&] { (void)ttiom::models::qwen4::Recipe(gguf, bad_shared, Precision{.hc = true}); });
+        CHECK(shared_msg.find("shared stays hifi4") != std::string::npos);
     }
 
     TEST_CASE("dram_sharded_table: lm_head's chunks fit its dtype (bfp8_b, bfp4_b, and bf16)") {

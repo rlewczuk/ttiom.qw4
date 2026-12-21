@@ -8,6 +8,7 @@
 
 #include "dense/weights.hpp"
 #include "model/dense/args.hpp"
+#include "model/dense/precision.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::models::qwen4 {
@@ -15,7 +16,14 @@ namespace ttiom::models::qwen4 {
 struct GgufPlanOptions {
     bool gr_fused = false;
     bool qsa_fused = false;
+    bool gdn_proj = true;  // the effective table's linear_attn.in_proj_qkv.weight entry
     std::uint32_t dram_banks = 8;
+    std::uint32_t dram_cores = 110;  // ttb1's 11x10 grid; Recipe::load passes ds::device_facts
+    dense::MatrixRole role = dense::MatrixRole::Backbone;
+    // The six qwen4.dense_* controls, parsed by Recipe from dense::Config.
+    dense::DensePolicy policy;
+    // Qwen4 stage precision (config qwen4.fp32): determines today's GR/router fidelity.
+    Precision precision{true, true, true, true};
     // DENSE-PLAN per-matrix dtype hooks (015-QW4-PERF/WEIGHTS); empty or returning BFLOAT16 uses bf16.
     std::function<ttnn::DataType(std::string_view internal_name)> gr_dtype_for;
     std::function<ttnn::DataType(std::string_view internal_name)> qsa_dtype_for;

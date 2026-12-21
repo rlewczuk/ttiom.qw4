@@ -2,6 +2,8 @@
 
 #include "ttiom/engine/config.hpp"
 
+#include "ttiom/dense/step.hpp"
+
 #include <sched.h>
 
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <sstream>
 #include <utility>
 
+#include "dense/weights.hpp"
 #include "engine/build_info.hpp"
 #include "model/model.hpp"
 #include "ttiom/engine/hardware_defaults.hpp"
@@ -37,6 +40,8 @@ namespace {
 // number: a JSON number in [num_min, num_max]. layer_values: moe.skip.layer_thresholds, parse_layer_thresholds.
 // ssd_dirs: prompt_cache.ssd.dirs, a JSON array of {"path": non-empty string, "max_gib": number in (0, 1048576]}.
 // subset: a comma list of distinct `choices`, any order, stored in `choices`' order; "" the empty set.
+// lossy_families / lossy_fidelity: the qwen4.dense_lossy / qwen4.dense_lossy_fidelity lists, parsed and
+// canonicalized by dense::canonical_dense_lossy / dense::canonical_dense_lossy_fidelity.
 enum class Kind : std::uint8_t {
     boolean,
     integer,
@@ -52,6 +57,8 @@ enum class Kind : std::uint8_t {
     layer_values,
     ssd_dirs,
     subset,
+    lossy_families,
+    lossy_fidelity,
     placement
 };
 
@@ -123,6 +130,14 @@ const std::vector<KeyDef>& engine_keys() {
         // PERF § 6C shortlist + exact FP32 CPU rescore (Numeric, default off): uploads lm_head as bfp8_b or bfp4_b
         // and rescores top-64 candidates on CPU against a host BF16 lm_head copy.
         {"qwen4.head.shortlist_rescore", Kind::enumeration, "off", 0, 0, {"off", "bfp8", "bfp4"}},
+        // Dense plan policy (015-QW4-PERF/WEIGHTS/DENSE-PLAN): all default off/empty; the resolver records an
+        // unavailable request as fallback with its reason.
+        {"qwen4.dense_stream", Kind::boolean, false},
+        {"qwen4.dense_reordered", Kind::boolean, false},
+        {"qwen4.dense_auto_bfp8", Kind::boolean, false},
+        {"qwen4.dense_q8_codes", Kind::boolean, false},
+        {"qwen4.dense_lossy", Kind::lossy_families, ""},
+        {"qwen4.dense_lossy_fidelity", Kind::lossy_fidelity, ""},
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
@@ -517,6 +532,28 @@ std::string check_value(const KeyDef& def, json& raw) {
                 }
             }
             raw = canonical;
+            return "";
+        }
+        case Kind::lossy_families: {
+            if (!raw.is_string()) {
+                return "must be a comma list of distinct family names";
+            }
+            try {
+                raw = dense::canonical_dense_lossy(raw.get<std::string>());
+            } catch (const std::invalid_argument& e) {
+                return e.what();
+            }
+            return "";
+        }
+        case Kind::lossy_fidelity: {
+            if (!raw.is_string()) {
+                return "must be a comma list of distinct family=fidelity entries";
+            }
+            try {
+                raw = dense::canonical_dense_lossy_fidelity(raw.get<std::string>());
+            } catch (const std::invalid_argument& e) {
+                return e.what();
+            }
             return "";
         }
         case Kind::placement: return "";  // parse_config checks it
@@ -1038,6 +1075,19 @@ void Config::finish() {
     }
     if (entries_.at("qwen4.gr.deferred_norm").value.get<bool>() && !entries_.at("qwen4.gr.fused").value.get<bool>()) {
         throw ConfigError("qwen4.gr.deferred_norm", "requires qwen4.gr.fused=true");
+    }
+    if (entries_.at("qwen4.dense_reordered").value.get<bool>() &&
+        !entries_.at("qwen4.dense_stream").value.get<bool>()) {
+        throw ConfigError("qwen4.dense_reordered", "requires qwen4.dense_stream=true");
+    }
+    if (const std::string fidelity_text = entries_.at("qwen4.dense_lossy_fidelity").value.get<std::string>();
+        !fidelity_text.empty()) {
+        const std::string lossy = entries_.at("qwen4.dense_lossy").value.get<std::string>();
+        try {
+            dense::check_dense_lossy_fidelity_subset(lossy, fidelity_text);
+        } catch (const std::invalid_argument& e) {
+            throw ConfigError("qwen4.dense_lossy_fidelity", e.what());
+        }
     }
     state_ = State::finished;
 }

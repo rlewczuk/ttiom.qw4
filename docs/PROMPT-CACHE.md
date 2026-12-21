@@ -28,7 +28,7 @@ The cache is on by default. Its engine keys go in the server's `engine.set`, for
   - The engine key `prompt_cache.log.dir=<dir>` adds dump files for each break and mismatch (prompt text in clear, mode 0600).
 - **Reproducible Mode** turns the cache off unless `prompt_cache.reproducible=true` (warning `prompt_cache_reproducible`). `prompt_cache.host.mib=0` turns it off completely.
 
-A Request needs no cache field. It reuses any stored KV whose tokens are a prefix of its own prompt. The harness's identity (§ Harness settings) names the Cache Entry that a Conversation continues. Breaks are logged against that Entry, and forks share its KV.
+A Request needs no cache field. It reuses any stored KV whose tokens are a prefix of its own prompt. The harness's identity (§ Harness settings) names the Cache Entry that a Conversation continues. Breaks are logged against that Entry, and forks share its KV. The cache namespace also includes `dense_plan=<hex>` (`docs/engine.md` § Prompt Cache): an Entry restores only under the same effective dense matrix formats, layouts, K orders and fidelities.
 
 ## Sizes
 

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 
 #include "ttiom/perf/breakdown.hpp"
 
@@ -33,6 +34,11 @@ struct Step {
 };
 
 inline constexpr int kMaxSessions = 32;  // Config::sessions' upper bound (docs/architecture.md § 8.1)
+
+// The lossy dense family vocabulary in canonical order (015-QW4-PERF/WEIGHTS plan Q1) and fidelity tokens.
+inline constexpr std::string_view kDenseLossyFamilies[] = {
+    "qsa_k", "lm_head", "gdn_z", "gdn_qkv", "gdn_out", "qsa_q", "gr_hc", "qsa_o", "shared"};
+inline constexpr std::string_view kDenseFidelities[] = {"hifi4", "hifi2", "lofi"};
 
 struct Config {
     int64_t context_length = 131072;
@@ -69,6 +75,14 @@ struct Config {
     // Maximum Sessions active simultaneously in a step (used to gate traced B_L / D_B variants); 0 = sessions,
     // otherwise in [1, sessions].
     int active_sessions = 0;
+    // Dense plan policy (qwen4.dense_*; 015-QW4-PERF/WEIGHTS/DENSE-PLAN): raw canonical config strings; Recipe parses
+    // them into dense::DensePolicy.
+    bool dense_stream = false;
+    bool dense_reordered = false;
+    bool dense_auto_bfp8 = false;
+    bool dense_q8_codes = false;
+    std::string dense_lossy;
+    std::string dense_lossy_fidelity;
 };
 
 // Config::sweep_tokens resolved: chunk_tokens when 0.

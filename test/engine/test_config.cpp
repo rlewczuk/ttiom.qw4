@@ -31,6 +31,7 @@
 #include "ttiom/engram/policy.hpp"
 #include "support/mini_gguf.hpp"
 #include "support/strict.hpp"
+#include "ttiom/dense/step.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/placement/config.hpp"
@@ -235,6 +236,12 @@ const std::set<std::string> engine_keys = {
     "qwen4.gdn_fuse",
     "qwen4.drafter.head_vocab",
     "qwen4.head.shortlist_rescore",
+    "qwen4.dense_stream",
+    "qwen4.dense_reordered",
+    "qwen4.dense_auto_bfp8",
+    "qwen4.dense_q8_codes",
+    "qwen4.dense_lossy",
+    "qwen4.dense_lossy_fidelity",
     "threads.step_cpu",
     "threads.aux_cpus",
     "host.cpus",
@@ -417,6 +424,12 @@ TEST_SUITE("config") {
         CHECK(c.memory_cap_mib() == std::nullopt);
         CHECK(c.get_bool("moe.host_fill"));
         CHECK(c.get_bool("moe.fused_experts"));
+        CHECK_FALSE(c.get_bool("qwen4.dense_stream"));
+        CHECK_FALSE(c.get_bool("qwen4.dense_reordered"));
+        CHECK_FALSE(c.get_bool("qwen4.dense_auto_bfp8"));
+        CHECK_FALSE(c.get_bool("qwen4.dense_q8_codes"));
+        CHECK(c.get_string("qwen4.dense_lossy").empty());
+        CHECK(c.get_string("qwen4.dense_lossy_fidelity").empty());
         CHECK_FALSE(with_sets({"moe.fused_experts=false"}).get_bool("moe.fused_experts"));
         check_names(set_error("moe.fused_experts=yes"), "moe.fused_experts");
         ttiom::placement::Config tiered;  // the engine's policy default; the library's stays strata
@@ -860,6 +873,136 @@ TEST_SUITE("config") {
         CHECK(qwen_dense({"qwen4.gdn_fuse="}).gdn_fuse.empty());
         CHECK(qwen_dense({}).moe_fused_experts);
         CHECK_FALSE(qwen_dense({"moe.fused_experts=false"}).moe_fused_experts);
+        CHECK_FALSE(qwen_dense({}).dense_stream);
+        CHECK_FALSE(qwen_dense({}).dense_reordered);
+        CHECK_FALSE(qwen_dense({}).dense_auto_bfp8);
+        CHECK_FALSE(qwen_dense({}).dense_q8_codes);
+        CHECK(qwen_dense({}).dense_lossy.empty());
+        CHECK(qwen_dense({}).dense_lossy_fidelity.empty());
+        const auto dense = qwen_dense(
+            {"qwen4.dense_stream=true",
+             "qwen4.dense_reordered=true",
+             "qwen4.dense_auto_bfp8=true",
+             "qwen4.dense_q8_codes=true",
+             "qwen4.dense_lossy=gdn_z,qsa_k",
+             "qwen4.dense_lossy_fidelity=gdn_z=hifi2"});
+        CHECK(dense.dense_stream);
+        CHECK(dense.dense_reordered);
+        CHECK(dense.dense_auto_bfp8);
+        CHECK(dense.dense_q8_codes);
+        CHECK(dense.dense_lossy == "qsa_k,gdn_z");
+        CHECK(dense.dense_lossy_fidelity == "gdn_z=hifi2");
+    }
+
+    TEST_CASE("qwen4.dense_*: booleans, canonical lists, illegal values and conflicts") {
+        const Config d = with_sets({});
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.dense_stream"] == false);
+        CHECK(de["config"]["qwen4.dense_reordered"] == false);
+        CHECK(de["config"]["qwen4.dense_auto_bfp8"] == false);
+        CHECK(de["config"]["qwen4.dense_q8_codes"] == false);
+        CHECK(de["config"]["qwen4.dense_lossy"] == "");
+        CHECK(de["config"]["qwen4.dense_lossy_fidelity"] == "");
+
+        for (const char* key :
+             {"qwen4.dense_stream", "qwen4.dense_reordered", "qwen4.dense_auto_bfp8", "qwen4.dense_q8_codes"}) {
+            CAPTURE(key);
+            if (std::string(key) != "qwen4.dense_reordered") {
+                const std::string on_set = std::string(key) + "=true";
+                const Config on = with_sets({on_set.c_str()});
+                CHECK(on.get_bool(key));
+                CHECK(on.source(key) == Source::set);
+            }
+            for (const char* bad : {"yes", "1", "0", "abc"}) {
+                const std::string set = std::string(key) + "=" + bad;
+                check_names(set_error(set.c_str()), key);
+            }
+        }
+
+        // dense_lossy: canonical family order; unknown, empty or repeated entries are bad_config.
+        for (const char* given : {"shared,qsa_k,gdn_z,lm_head", "lm_head,gdn_z,qsa_k,shared"}) {
+            const std::string set = std::string("qwen4.dense_lossy=") + given;
+            const Config c = with_sets({set.c_str()});
+            CHECK(c.get_string("qwen4.dense_lossy") == "qsa_k,lm_head,gdn_z,shared");
+            CHECK(c.source("qwen4.dense_lossy") == Source::set);
+            CHECK(event_of(c)["config"]["qwen4.dense_lossy"] == "qsa_k,lm_head,gdn_z,shared");
+        }
+        CHECK(with_sets({"qwen4.dense_lossy="}).get_string("qwen4.dense_lossy").empty());
+        CHECK(with_sets({"qwen4.dense_lossy=\"\""}).get_string("qwen4.dense_lossy").empty());
+        {
+            // The vocabulary and canonical order come from dense::kDenseLossyFamilies.
+            std::string reversed;
+            for (std::size_t i = std::size(ttiom::dense::kDenseLossyFamilies); i-- > 0;) {
+                reversed += (reversed.empty() ? "" : ",") + std::string(ttiom::dense::kDenseLossyFamilies[i]);
+            }
+            std::string canonical;
+            for (const auto family : ttiom::dense::kDenseLossyFamilies) {
+                canonical += (canonical.empty() ? "" : ",") + std::string(family);
+            }
+            const Config c = with_sets({("qwen4.dense_lossy=" + reversed).c_str()});
+            CHECK(c.get_string("qwen4.dense_lossy") == canonical);
+        }
+        for (const char* bad : {"bogus", "qsa_k,", ",lm_head", "gdn_z,gdn_z", "QSA_K", "qsa_v"}) {
+            const std::string set = std::string("qwen4.dense_lossy=") + bad;
+            check_names(set_error(set.c_str()), "qwen4.dense_lossy");
+        }
+
+        // dense_lossy_fidelity: canonical family order; malformed/unknown/repeated/shared-non-hifi4/out-of-subset.
+        {
+            const Config c = with_sets(
+                {"qwen4.dense_lossy=shared,qsa_k,gdn_z,lm_head",
+                 "qwen4.dense_lossy_fidelity=shared=hifi4,gdn_z=hifi2,lm_head=lofi,qsa_k=hifi4"});
+            CHECK(c.get_string("qwen4.dense_lossy_fidelity") == "qsa_k=hifi4,lm_head=lofi,gdn_z=hifi2,shared=hifi4");
+            CHECK(c.source("qwen4.dense_lossy_fidelity") == Source::set);
+            CHECK(
+                event_of(c)["config"]["qwen4.dense_lossy_fidelity"] ==
+                "qsa_k=hifi4,lm_head=lofi,gdn_z=hifi2,shared=hifi4");
+        }
+        CHECK(with_sets({"qwen4.dense_lossy_fidelity="}).get_string("qwen4.dense_lossy_fidelity").empty());
+        for (const char* bad :
+             {"gdn_z",
+              "gdn_z=",
+              "=hifi2",
+              "gdn_z=hifi2,",
+              "gdn_z=hifi2,gdn_z=lofi",
+              "bogus=hifi2",
+              "gdn_z=fast",
+              "gdn_z=hifi2=hifi4"}) {
+            CAPTURE(bad);
+            const std::string set = std::string("qwen4.dense_lossy_fidelity=") + bad;
+            check_names(set_error(set.c_str()), "qwen4.dense_lossy_fidelity");
+        }
+        for (const char* bad : {"7", "true", "[]"}) {
+            CAPTURE(bad);
+            const std::string set = std::string("qwen4.dense_lossy_fidelity=") + bad;
+            check_names(set_error(set.c_str()), "qwen4.dense_lossy_fidelity");
+        }
+        {
+            const ConfigError outside = error_of(
+                [&] { (void)with_sets({"qwen4.dense_lossy=qsa_k", "qwen4.dense_lossy_fidelity=gdn_z=hifi2"}); });
+            CHECK(outside.key() == "qwen4.dense_lossy_fidelity");
+            CHECK(std::string(outside.what()).find("gdn_z") != std::string::npos);
+            const ConfigError shared = error_of(
+                [&] { (void)with_sets({"qwen4.dense_lossy=shared", "qwen4.dense_lossy_fidelity=shared=hifi2"}); });
+            CHECK(shared.key() == "qwen4.dense_lossy_fidelity");
+            CHECK(std::string(shared.what()).find("shared") != std::string::npos);
+        }
+        CHECK(
+            with_sets({"qwen4.dense_lossy=shared", "qwen4.dense_lossy_fidelity=shared=hifi4"})
+                .get_string("qwen4.dense_lossy_fidelity") == "shared=hifi4");
+
+        // dense_reordered requires dense_stream.
+        {
+            const ConfigError e = error_of([&] { (void)with_sets({"qwen4.dense_reordered=true"}); });
+            CHECK(e.key() == "qwen4.dense_reordered");
+            CHECK(std::string(e.what()).find("qwen4.dense_stream") != std::string::npos);
+            const Config ok = with_sets({"qwen4.dense_stream=true", "qwen4.dense_reordered=true"});
+            CHECK(ok.get_bool("qwen4.dense_reordered"));
+            CHECK(with_sets({"qwen4.dense_reordered=false"}).get_bool("qwen4.dense_reordered") == false);
+        }
+        const Config r = with_sets({"reproducible=true"});
+        CHECK_FALSE(r.get_bool("qwen4.dense_stream"));
+        CHECK(r.get_string("qwen4.dense_lossy").empty());
     }
 
     TEST_CASE("prefill.stream_slots: \"auto\" or an integer >= 2") {

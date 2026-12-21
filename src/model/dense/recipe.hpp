@@ -66,6 +66,7 @@ private:
     bool qsa_fused_ = false;
     bool moe_fast_path_ = false;
     std::string head_shortlist_rescore_ = "off";
+    dense::DensePolicy dense_policy_;
     RecipeOptions options_;
     std::unique_ptr<const dense::Weights> weights_;
     std::unique_ptr<const dense::Weights> drafter_weights_;

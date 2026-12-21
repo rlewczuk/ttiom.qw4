@@ -2,6 +2,8 @@
 
 #include "model/dense/recipe.hpp"
 
+#include <algorithm>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -10,6 +12,7 @@
 #include <tt-metalium/buffer.hpp>
 #include <tt-metalium/mesh_device.hpp>
 
+#include "dense/dram_sharded.hpp"
 #include "dense/runtime.hpp"
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/engram_history.hpp"
@@ -37,6 +40,13 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
         config.qsa_fused && qsa_.format.dtype == ttnn::DataType::BFLOAT8_B && precision_.qsa && precision_.indexer),
     moe_fast_path_(config.moe_fast_path),
     head_shortlist_rescore_(config.head_shortlist_rescore),
+    dense_policy_(dense::parse_dense_policy(
+        config.dense_stream,
+        config.dense_reordered,
+        config.dense_auto_bfp8,
+        config.dense_q8_codes,
+        config.dense_lossy,
+        config.dense_lossy_fidelity)),
     options_(std::move(options)) {
     if (config.gr_deferred_norm && !config.gr_fused) {
         throw std::invalid_argument("qwen4::Recipe: gr_deferred_norm requires gr_fused=true");
@@ -61,12 +71,20 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
     if (ctx.gguf == nullptr) {
         throw std::logic_error("qwen4::Recipe::load: gguf is not set");
     }
-    const auto dram_banks = static_cast<std::uint32_t>(device.dram_grid_size().x * device.dram_grid_size().y);
+    const dense::ds::Device facts = dense::ds::device_facts(device);
     const ttnn::DataType head_dtype = (head_shortlist_rescore_ == "bfp8")   ? ttnn::DataType::BFLOAT8_B
                                       : (head_shortlist_rescore_ == "bfp4") ? ttnn::DataType::BFLOAT4_B
                                                                             : ttnn::DataType::BFLOAT16;
     const GgufPlanOptions plan_opts{
-        .gr_fused = gr_fused_, .qsa_fused = qsa_fused_, .dram_banks = dram_banks, .head_dtype = head_dtype};
+        .gr_fused = gr_fused_,
+        .qsa_fused = qsa_fused_,
+        .gdn_proj = gdn_fuse_.proj,
+        .dram_banks = facts.banks,
+        .dram_cores = facts.cores,
+        .role = dense::MatrixRole::Backbone,
+        .policy = dense_policy_,
+        .precision = precision_,
+        .head_dtype = head_dtype};
     const dense::GgufUploadPlan plan = qwen4_gguf_plan(*ctx.gguf, args_, !ctx.engram_layers.empty(), plan_opts);
     const auto table = dram_sharded_table_for(head_dtype, gr_fused_, gdn_fuse_.proj, qsa_fused_);
     report.weights = dense::detail::measure(device, [&] {
@@ -95,6 +113,7 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
         GgufPlanOptions drafter_opts = plan_opts;
         drafter_opts.qsa_fused = false;
         drafter_opts.qsa_dtype_for = nullptr;
+        drafter_opts.role = dense::MatrixRole::Drafter;
         const dense::GgufUploadPlan drafter_plan =
             qwen4_drafter_plan(*options_.drafter, args_, *options_.drafter->drafter_layer(), drafter_opts);
         const auto drafter_table = dram_sharded_table(ttnn::DataType::BFLOAT16, gr_fused_, /*qsa_fused=*/false);
@@ -103,6 +122,26 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
                 device, *options_.drafter, drafter_table, drafter_plan, std::nullopt, true);
         });
         report.weights += report.drafter_weights;
+    }
+    {
+        std::vector<dense::MatrixPlan> matrices;
+        const auto append = [&](const dense::Weights* weights) {
+            if (weights == nullptr) {
+                return;
+            }
+            const std::span<const dense::MatrixPlan> plans = weights->plans();
+            matrices.insert(matrices.end(), plans.begin(), plans.end());
+        };
+        append(weights_.get());
+        append(drafter_weights_.get());
+        std::sort(matrices.begin(), matrices.end(), [](const dense::MatrixPlan& a, const dense::MatrixPlan& b) {
+            return a.internal_name < b.internal_name;
+        });
+        auto dense_plan = std::make_shared<dense::DensePlan>();
+        dense_plan->digest = dense::dense_plan_digest(matrices).hex();
+        dense_plan->matrices = std::move(matrices);
+        report.dense_plan_digest = dense_plan->digest;
+        report.dense_plan = std::move(dense_plan);
     }
     report.kv = dense::detail::measure(device, [&] {
         state_ = std::make_unique<SessionState>();

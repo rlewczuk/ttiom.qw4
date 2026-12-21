@@ -94,6 +94,9 @@ struct StageEnv {
     std::span<const ttnn::Tensor> top_chunks(std::string_view name) const;
     // `name` of the first of `layers` RecipeOptions loaded (default: every layer); null when it loaded none.
     const ttnn::Tensor* first_loaded(std::string_view name, std::span<const int> layers = {}) const;
+    // The resolved plan of a loaded matrix by full internal name; std::out_of_range when not loaded.
+    const dense::MatrixPlan& dense_plan(std::string_view internal_name) const { return weights.plan(internal_name); }
+    std::span<const dense::MatrixPlan> dense_plans() const { return weights.plans(); }
 
     void point(std::string_view name, int layer, ttnn::Tensor& t, const dense::PointMap* map = nullptr) const {
         shape.point(name, layer, t, map);

@@ -3,8 +3,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,6 +18,7 @@
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/types.hpp>
 
+#include "ttiom/loader/checksum.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 
 namespace ttiom::dense {
@@ -27,6 +30,140 @@ struct Entry;
 // Forward-declared below.
 struct GgufTensorSpec;
 struct GgufUploadPlan;
+
+// One dense matrix's effective format, layout and fidelity (015-QW4-PERF/WEIGHTS/DENSE-PLAN).
+enum class MatrixRole : std::uint8_t { Backbone, Drafter };
+enum class LogicalFormat : std::uint8_t { Bf16, Fp32, Bfp8B, Bfp4B, Q8Code };
+enum class Fidelity : std::uint8_t { HiFi4, HiFi2, LoFi };
+enum class KOrder : std::uint8_t { Standard, Reordered };
+enum class LayoutKind : std::uint8_t { Interleaved, WidthSharded, BankOrder, FusedGrDown };
+
+std::string_view matrix_role_name(MatrixRole);
+std::string_view logical_format_name(LogicalFormat);
+std::string_view storage_format_name(ttnn::DataType);
+std::string_view fidelity_name(Fidelity);
+std::string_view k_order_name(KOrder);
+std::string_view layout_kind_name(LayoutKind);
+
+// A matrix's device layout: tile counts, chunking, bank packing and padding. `padded_rows`/`padded_cols` are the
+// logical matrix's dimensions after tile, chunk and bank padding.
+struct MatrixLayout {
+    LayoutKind kind = LayoutKind::Interleaved;
+    KOrder k_order = KOrder::Standard;
+    std::uint32_t banks = 0;
+    std::uint32_t readers = 0;
+    std::uint32_t chunks = 1;
+    std::uint32_t chunk_tiles = 0;  // one chunk's N width in tiles (WidthSharded) or per-bank tiles (BankOrder)
+    std::uint32_t k_tiles = 0;
+    std::uint32_t n_tiles = 0;
+    std::uint32_t nt_per_bank = 0;
+    std::uint32_t padded_rows = 0;
+    std::uint32_t padded_cols = 0;
+};
+
+// One GGUF source tensor contributing to a matrix (split and fused matrices may have several).
+struct MatrixSource {
+    gguf::Type type = gguf::Type::F32;
+    std::vector<std::uint32_t> dims;
+};
+
+// What the plan resolver needs to know about one matrix, before policy.
+struct MatrixRequest {
+    std::string internal_name;  // full internal name, e.g. "layers.0.self_attn.q_proj.weight"
+    MatrixRole role = MatrixRole::Backbone;
+    std::string family;  // family token (Q1's nine, or a descriptive group)
+    std::vector<MatrixSource> sources;
+    std::uint32_t rows = 0;                                 // logical rows (K)
+    std::uint32_t cols = 0;                                 // logical cols (N)
+    ttnn::DataType stage_dtype = ttnn::DataType::BFLOAT16;  // today's storage dtype from the existing hooks
+    Fidelity fidelity = Fidelity::HiFi4;                    // today's stage fidelity
+    LayoutKind layout = LayoutKind::Interleaved;            // today's layout from existing fusions
+    bool gr_fused = false;
+    bool qsa_fused = false;
+    bool stream_eligible = false;  // a 2-D projection that dense_stream / dense_reordered concern
+};
+
+// Device layout constraints for the plan being built (defaults match ttb1's 8 DRAM banks and 11x10 grid).
+struct MatrixConstraints {
+    std::uint32_t dram_banks = 8;
+    std::uint32_t dram_cores = 110;
+    // Effective DRAM-sharded table entry: readers == 0 when the matrix is not width-sharded.
+    std::uint32_t readers = 0;
+    std::uint32_t chunks = 1;
+    ttnn::DataType out = ttnn::DataType::FLOAT32;
+    bool pads = false;
+};
+
+// The six qwen4.dense_* controls, parsed and validated (include/ttiom/dense/step.hpp's Config carries the raw keys).
+struct DensePolicy {
+    bool stream = false;
+    bool reordered = false;
+    bool auto_bfp8 = false;
+    bool q8_codes = false;
+    std::vector<std::string> lossy;                                // canonical family order
+    std::vector<std::pair<std::string, Fidelity>> lossy_fidelity;  // canonical family order
+    bool lossy_selected(std::string_view family) const;
+    std::optional<Fidelity> fidelity_override(std::string_view family) const;
+};
+
+// The config-string parsers shared by engine::Config and parse_dense_policy. They validate and canonicalize the
+// qwen4.dense_lossy and qwen4.dense_lossy_fidelity strings ("" stays ""): unknown, duplicate, malformed or shared
+// non-hifi4 entries throw std::invalid_argument with a reason (no config key prefix).
+std::string canonical_dense_lossy(std::string_view lossy);
+std::string canonical_dense_lossy_fidelity(std::string_view lossy_fidelity);
+// Checks that every family in `lossy_fidelity` is selected in `lossy`; throws std::invalid_argument naming the first
+// out-of-subset family (no config key prefix).
+void check_dense_lossy_fidelity_subset(std::string_view lossy, std::string_view lossy_fidelity);
+
+// Parses and validates the canonical config strings. Throws std::invalid_argument with a message naming the policy
+// for malformed, duplicate, unknown or out-of-subset entries, a shared fidelity other than hifi4, or reordered
+// without stream.
+DensePolicy parse_dense_policy(
+    bool stream,
+    bool reordered,
+    bool auto_bfp8,
+    bool q8_codes,
+    std::string_view lossy,
+    std::string_view lossy_fidelity);
+
+// Resolved effective plan for one matrix after policy and fallback. `fallback_reason` is empty for an exact request,
+// else names every requested control that had no available producer or consumer in this build.
+struct MatrixPlan {
+    std::string internal_name;
+    MatrixRole role = MatrixRole::Backbone;
+    std::string family;
+    LogicalFormat logical = LogicalFormat::Bf16;
+    ttnn::DataType storage = ttnn::DataType::BFLOAT16;
+    Fidelity fidelity = Fidelity::HiFi4;
+    MatrixLayout layout;
+    std::uint32_t rows = 0;  // logical rows (K)
+    std::uint32_t cols = 0;  // logical cols (N)
+    std::uint64_t useful_bytes = 0;
+    std::uint64_t tile_bytes = 0;
+    std::uint64_t chunk_bytes = 0;
+    std::uint64_t bank_bytes = 0;
+    std::uint64_t padded_bytes = 0;
+    std::string fallback_reason;
+    bool resolved = false;
+};
+
+// Resolves a matrix's effective plan from the request, the policy and the device layout constraints. Unavailable
+// requests record their reason in `fallback_reason` and keep today's plan; this build selects no new producer/consumer.
+MatrixPlan resolve_matrix_plan(const MatrixRequest&, const DensePolicy&, const MatrixConstraints&);
+
+// Host validation of a resolved plan's storage/logical format pairing, dimensions, layout invariants and byte totals.
+// Throws std::invalid_argument naming the matrix.
+void validate_matrix_plan(const MatrixPlan&);
+
+// Canonical XXH3-128 digest of sorted (internal name, logical dtype, layout with K order and packing, fidelity)
+// tuples; fallback reasons and pointers are excluded.
+Checksum dense_plan_digest(std::span<const MatrixPlan>);
+
+// The immutable loaded-matrix metadata carried from Recipe::load to MemoryReport and the diagnostics.
+struct DensePlan {
+    std::vector<MatrixPlan> matrices;  // sorted by internal_name
+    std::string digest;                // dense_plan_digest(matrices).hex()
+};
 
 // Uploads a width-sharded GGUF tensor (by its internal table key) as its chunk tensors, [K, chunk_tiles·32] each,
 // width-sharded over the DRAM banks with double-buffered async prep overlapped with CQ0 upload.
@@ -52,6 +189,8 @@ struct GgufTensorSpec {
     // dense::Weights bypasses dram_sharded_table and uploads produce_pages(set, 0, cols, buf) directly into
     // device_spec(device) in a single create_device_tensor + copy_to_device call.
     std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)> device_spec;
+    MatrixPlan
+        plan;  // trailing so existing designated initializers keep working; resolved from plan builder or Weights
 };
 
 // Model-specific dense upload plan emitted from a GgufSet (e.g. qwen4_gguf_plan).
@@ -82,6 +221,10 @@ public:
     std::size_t size() const { return tensors_.size() + chunks_.size(); }   // names
     bool has_layer(int layer) const;  // the Pack has tensors of the layer to upload, and every one was uploaded
     bool has_top() const;             // every one of the rule's top names was uploaded
+    // Immutable metadata of loaded matrices by full internal name ("layers.L.name" or a top name); out_of_range when
+    // not loaded. plans() is the loaded set in plan order.
+    const MatrixPlan& plan(std::string_view internal_name) const;
+    std::span<const MatrixPlan> plans() const { return plans_; }
 
 private:
     const ttnn::Tensor& find(const std::string& name) const;
@@ -89,6 +232,8 @@ private:
     std::map<std::string, std::vector<ttnn::Tensor>, std::less<>> chunks_;
     std::map<int, std::pair<int, int>> layer_counts_;  // by layer: the Pack's uploadable tensors, those uploaded
     std::vector<std::string> top_names_;               // the rule's
+    std::vector<MatrixPlan> plans_;
+    std::map<std::string, std::size_t, std::less<>> plan_index_;
 };
 
 }  // namespace ttiom::dense

@@ -240,4 +240,118 @@ TEST_CASE("dense::Weights and upload_sharded(GgufSet): interleaved bf16/fp32, pa
             }
         }
     }
+
+    // 5. Loaded plan metadata: manually built specs are resolved from table/device facts, and match the uploads.
+    REQUIRE(weights.plans().size() == 4U);
+    const auto& inter_plan = weights.plan("layers.0.inter.weight");
+    CHECK(inter_plan.logical == ttiom::dense::LogicalFormat::Bf16);
+    CHECK(inter_plan.storage == ttnn::DataType::BFLOAT16);
+    CHECK(inter_plan.layout.kind == ttiom::dense::LayoutKind::Interleaved);
+    CHECK(inter_plan.layout.padded_cols == kInterN);
+    CHECK(inter_plan.padded_bytes == std::size_t{kK} * kInterN * 2U);
+
+    const auto& padded_plan = weights.plan("layers.0.padded.weight");
+    CHECK(padded_plan.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+    CHECK(padded_plan.layout.readers == 1U);
+    CHECK(padded_plan.layout.chunks == 1U);
+    CHECK(padded_plan.layout.chunk_tiles == 16U);
+    CHECK(padded_plan.layout.padded_cols == 512U);
+    CHECK(padded_plan.padded_bytes == std::size_t{8U} * 16U * 2048U);
+
+    const auto& fp32_plan = weights.plan("layers.0.fp32.weight");
+    CHECK(fp32_plan.logical == ttiom::dense::LogicalFormat::Fp32);
+    CHECK(fp32_plan.storage == ttnn::DataType::FLOAT32);
+    CHECK(fp32_plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+    CHECK(fp32_plan.padded_bytes == 2U * 4096U);
+
+    const auto& head_plan = weights.plan("lm_head.weight");
+    CHECK(head_plan.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+    CHECK(head_plan.layout.readers == 2U);
+    CHECK(head_plan.layout.chunks == 2U);
+    CHECK(head_plan.layout.chunk_tiles == 16U);
+    CHECK(head_plan.layout.padded_cols == 1024U);
+    CHECK(head_plan.padded_bytes == std::size_t{8U} * 2U * 16U * 2048U);
+    CHECK_THROWS_AS(weights.plan("lm_head.missing"), std::out_of_range);
+}
+
+TEST_CASE("dense::Weights and upload_sharded: plan/spec mismatches fail before page production") {
+    constexpr std::uint32_t kK = 256;
+    constexpr std::uint32_t kChunkN = 960;
+    const ScopedFile file{temp_dir() / "test_dense_gguf_plan_mismatch.gguf"};
+    {
+        GgufWriter w;
+        w.set_alignment(4096);
+        w.add_string("general.architecture", "qwen4exp");
+        w.add_u32("qwen4exp.block_count", 1);
+        w.add_u32("qwen4exp.expert_count", 1);
+        w.add_u32("qwen4exp.embedding_length", kK);
+        w.add_u32("qwen4exp.expert_feed_forward_length", kK);
+        w.add_tensor("blk.0.ffn_gate_exps.weight", Type::MXFP4, {kK, kK, 1});
+        w.add_tensor("blk.0.ffn_up_exps.weight", Type::MXFP4, {kK, kK, 1});
+        w.add_tensor("blk.0.ffn_down_exps.weight", Type::MXFP4, {kK, kK, 1});
+        w.add_tensor(
+            "output.weight", Type::BF16, {kK, kChunkN}, pack_bf16(make_values(std::size_t{kK} * kChunkN, 0.5f)));
+        w.write(file.path);
+    }
+    const GgufSet set(file.path);
+    const std::array table{
+        ds::Entry{.name = "lm_head.weight", .readers = 2, .chunks = 2, .out = ttnn::DataType::FLOAT32, .pads = true},
+    };
+    GgufTensorSpec head_spec = make_kn_spec("lm_head.weight", -1, "output.weight", kK, kChunkN);
+    ttnn::MeshDevice& dev = device();
+
+    const ds::Device facts = ds::device_facts(dev);
+    ttiom::dense::MatrixRequest req;
+    req.internal_name = "lm_head.weight";
+    req.rows = kK;
+    req.cols = kChunkN;
+    req.stage_dtype = ttnn::DataType::BFLOAT16;
+    req.layout = ttiom::dense::LayoutKind::WidthSharded;
+    const auto wrong_plan = ttiom::dense::resolve_matrix_plan(
+        req,
+        ttiom::dense::DensePolicy{},
+        ttiom::dense::MatrixConstraints{
+            .dram_banks = facts.banks,
+            .dram_cores = facts.cores,
+            .readers = 1,
+            .chunks = 1,
+            .out = ttnn::DataType::FLOAT32,
+            .pads = true});
+
+    bool produced = false;
+    GgufTensorSpec bad = head_spec;
+    bad.produce_pages = [&](const GgufSet&, std::uint32_t, std::uint32_t, std::vector<std::byte>&) { produced = true; };
+    bad.plan = wrong_plan;
+    GgufUploadPlan bad_plan;
+    bad_plan.top = {"lm_head.weight"};
+    bad_plan.tensors.push_back(bad);
+    CHECK_THROWS_WITH_AS(
+        (Weights(dev, set, table, bad_plan, std::optional<std::vector<int>>{}, /*top=*/true)),
+        doctest::Contains("chunk count disagrees"),
+        std::invalid_argument);
+    CHECK_FALSE(produced);
+    CHECK_THROWS_WITH_AS(
+        (void)ttiom::dense::upload_sharded(dev, set, table, bad),
+        doctest::Contains("chunk count disagrees"),
+        std::invalid_argument);
+
+    // A custom device spec without a resolved plan is rejected before it is built.
+    bool built = false;
+    GgufTensorSpec custom = head_spec;
+    custom.plan = {};
+    custom.device_spec = [&](ttnn::MeshDevice&) {
+        built = true;
+        return tt::tt_metal::TensorSpec(
+            ttnn::Shape({kK, 512}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+    };
+    GgufUploadPlan custom_plan;
+    custom_plan.top = {"lm_head.weight"};
+    custom_plan.tensors.push_back(custom);
+    CHECK_THROWS_WITH_AS(
+        (Weights(dev, set, table, custom_plan, std::optional<std::vector<int>>{}, /*top=*/true)),
+        doctest::Contains("no resolved plan"),
+        std::invalid_argument);
+    CHECK_FALSE(built);
 }
