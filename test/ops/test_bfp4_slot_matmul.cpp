@@ -49,7 +49,8 @@
 
 // The 5-arg overload binds directly to ttiom::moe::HotKernel without wrapper glue.
 inline constexpr ttiom::moe::HotKernel kBfp4HotKernel = &ttiom::ops::bfp4_slot_matmul;
-static_assert(kBfp4HotKernel != nullptr);
+// GCC 13 -fsanitize=undefined makes a function-pointer comparison with nullptr non-constant.
+static_assert(kBfp4HotKernel == static_cast<ttiom::moe::HotKernel>(&ttiom::ops::bfp4_slot_matmul));
 
 using namespace tt::tt_metal;
 using ttiom::cache::detail::bfp4_kn_strips_from_gguf;
