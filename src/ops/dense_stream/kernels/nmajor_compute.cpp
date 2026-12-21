@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Adapted from Exit's direct_nmajor_compute.cpp (Apache-2.0): TRISC N-major streaming matmul compute.
+// Adapted from src.ref/tenstorrent/qwen4-35b-p150x1-4 (commit cf231d1652151cb8c67df40687ffa24e0b219320),
+// port/kernels_mega/direct_nmajor_compute.cpp (Apache-2.0): TRISC N-major streaming matmul compute.
 
 #include <cstdint>
 

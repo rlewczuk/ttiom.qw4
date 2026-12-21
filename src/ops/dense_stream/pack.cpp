@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// Adapted from src.ref/Qwen4-35B-A3B-TT-Mixed-BFP4-BFP8-P150-tt-model
+// (commit c493aefb6a9ebdacf03690d87be5b30199663787), code/models/demos/blackhole/qwen36/tt/packed_matmul.py
+// (Apache-2.0): pack_rotating_bank_inplace adapts the worker-major, group-K4 rotating-bank weight layout.
 
 #include "ops/dense_stream/plan.hpp"
 
