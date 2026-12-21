@@ -38,6 +38,13 @@ namespace ttiom::test::engine {
 using nlohmann::json;
 using Seconds = std::chrono::duration<double>;
 
+#ifdef TTIOM_TEST_TIMEOUT_FACTOR
+constexpr double kTimeoutFactor = TTIOM_TEST_TIMEOUT_FACTOR;
+#else
+constexpr double kTimeoutFactor = 1;
+#endif
+constexpr Seconds default_wait() { return Seconds(5 * kTimeoutFactor); }
+
 // A blocking stdin: write() appends, close() is EOF.
 class PipeBuf final : public std::streambuf {
 public:
@@ -96,7 +103,7 @@ public:
         slow_started_ = false;
     }
     // Waits until a writer is inside the slow line; false after the timeout.
-    bool wait_slow_started(Seconds timeout = Seconds(5)) {
+    bool wait_slow_started(Seconds timeout = default_wait()) {
         std::unique_lock lock(mutex_);
         return cv_.wait_for(lock, timeout, [this] { return slow_started_; });
     }
@@ -107,14 +114,13 @@ public:
         return lines_;
     }
     std::vector<json> lines() const {
-        std::vector<json> out;
-        for (const std::string& l : raw()) {
-            out.push_back(json::parse(l));
-        }
-        return out;
+        const std::lock_guard lock(mutex_);
+        check_locked();
+        parse_locked();
+        return parsed_;
     }
     // Waits until at least n lines are complete, without parsing them; false after the timeout.
-    bool wait_count(std::size_t n, Seconds timeout = Seconds(5)) {
+    bool wait_count(std::size_t n, Seconds timeout = default_wait()) {
         std::unique_lock lock(mutex_);
         return cv_.wait_for(lock, timeout, [&] { return lines_.size() >= n; });
     }
@@ -127,18 +133,15 @@ public:
         const std::lock_guard lock(mutex_);
         return arrivals_.at(i);
     }
-    // Waits until pred(lines()) holds; false after the timeout.
-    bool wait_for(const std::function<bool(const std::vector<json>&)>& pred, Seconds timeout = Seconds(5)) {
+    // Waits until pred(lines()) holds; false after the timeout. The predicate sees the cached parse and must not keep
+    // the reference.
+    bool wait_for(const std::function<bool(const std::vector<json>&)>& pred, Seconds timeout = default_wait()) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         std::unique_lock lock(mutex_);
         for (;;) {
             check_locked();
-            std::vector<json> parsed;
-            parsed.reserve(lines_.size());
-            for (const std::string& l : lines_) {
-                parsed.push_back(json::parse(l));
-            }
-            if (pred(parsed)) {
+            parse_locked();
+            if (pred(parsed_)) {
                 return true;
             }
             if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
@@ -194,11 +197,17 @@ private:
             check_strict(lines_[checked_], stream_);
         }
     }
+    void parse_locked() const {
+        for (; parsed_.size() < lines_.size();) {
+            parsed_.push_back(json::parse(lines_[parsed_.size()]));
+        }
+    }
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::vector<std::string> lines_;
     std::vector<std::chrono::steady_clock::time_point> arrivals_;  // per line
+    mutable std::vector<json> parsed_;                             // lines_ parsed in order; lines_ is append-only
     std::optional<ttiom::protocol::Stream> stream_;
     mutable std::size_t checked_ = 0;
     std::string current_;

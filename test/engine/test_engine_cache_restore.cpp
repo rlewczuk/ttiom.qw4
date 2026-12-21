@@ -493,7 +493,7 @@ TEST_SUITE("cache_restore") {
         live.close();
     }
 
-    // Score rows take ~1.5 ms each at the fake vocabulary: short prompts, with min_tokens low enough to store them.
+    // Short prompts, with min_tokens low enough to store them.
     TEST_CASE("Score with start: after a generate of S[0, P), it restores R = P and writes exactly P … N − 2") {
         Live live(with({"fake.kv_logits=true", "prompt_cache.min_tokens=16"}));
         const Ids S = prompt_of(260, 2);
