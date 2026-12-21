@@ -11,6 +11,8 @@
 #include <nlohmann/json.hpp>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "e2e_helpers.hpp"
 #include "run_fixture.hpp"
@@ -30,17 +32,29 @@ namespace {
 
 const std::string cache_path = "/v1/ttiom/cache";
 
+// Non-streaming responses are held until the final, so a turn's whole duration is its response time; parallel
+// ctest -L host -j 4 load can stretch the fake engine's startup and steps past roundtrip's 5 s default.
+// 30 s matches test_cache_break_e2e.cpp and test_qwen4_e2e.cpp.
+constexpr std::chrono::seconds api_timeout{30};
+
 // The engine keys: a small min_tokens and orphan TTL, and an explicit host Tier (the fake backend has no ledger).
+// extra: further engine sets for one case, e.g. fake.step_ms for a turn slower than the client's old deadline.
+std::vector<std::string> engine_sets(std::vector<std::string> extra = {}) {
+    std::vector<std::string> sets{
+        "prompt_cache.min_tokens=256", "prompt_cache.orphan_ttl=1", "prompt_cache.host.mib=256"};
+    sets.insert(sets.end(), extra.begin(), extra.end());
+    return sets;
+}
 struct Engine : InProcess {
-    Engine() :
+    explicit Engine(std::vector<std::string> extra = {}) :
         InProcess(
             {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
-            {"prompt_cache.min_tokens=256", "prompt_cache.orphan_ttl=1", "prompt_cache.host.mib=256"},
+            engine_sets(std::move(extra)),
             false) {
         wait_healthy(port());
     }
     ClientResponse send(const std::string& method, const std::string& path, const json& body = nullptr) {
-        return roundtrip(port(), request(method, path, body.is_null() ? "" : body.dump()));
+        return roundtrip(port(), request(method, path, body.is_null() ? "" : body.dump()), api_timeout);
     }
     json ok(const std::string& method, const std::string& path, const json& body = nullptr) {
         const ClientResponse r = send(method, path, body);
@@ -59,7 +73,7 @@ struct Engine : InProcess {
     }
     // Until the last generate's id has two finals on the engine's stdout: its own and its check's.
     void wait_check() {
-        const auto deadline = Clock::now() + slack(5s);
+        const auto deadline = Clock::now() + slack(api_timeout);
         for (;;) {
             std::string id;
             int finals = 0;
@@ -215,5 +229,13 @@ TEST_SUITE("cache_api_e2e") {
         CHECK(r["ttiom:cache"]["entry"] == "e");
         CHECK(r["ttiom:cache"]["expires_at"].is_null());
         CHECK(s.ok("GET", cache_path + "/e")["expires_at"].is_null());
+    }
+
+    TEST_CASE("Slow non-streaming response: a turn slower than 5 s completes") {
+        // spec=0: one token per decode step, so the 17-token turn is 17 steps + prefill: ~6.2 s at 350 ms each.
+        Engine s({"fake.step_ms=350", "spec=0"});
+        const json input = json::array({user("Slow.")});
+        const json r = s.ok("POST", "/v1/responses", body(input));
+        CHECK(!reply(r).empty());
     }
 }
