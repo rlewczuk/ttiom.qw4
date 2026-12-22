@@ -1553,6 +1553,20 @@ between a and b in the merged control tensor. HiFi4 computes one dot per
 | `head_topk/bfp8-hifi2-k64-1row` | 1,135.7 | 1,134.1 | 475.8 | 5-chunk `DsKMajor` HiFi2 |
 | `head_topk/bfp4-lofi-k64-1row` | 670.2 | 666.2 | 426.9 | 5-chunk `DsKMajor` LoFi |
 
+#### Q8Code rotating heads
+
+On 2026-12-22, `ttb1` ran `TTIOM_OPBENCH_ARGS='head_topk/q8*'` with HiFi4, K = 2,048,
+vocabulary 248,320 and k = 64. Each trace rotates four complete heads (subject to the DRAM cap),
+each with seven 35,584-column chunks. Useful bandwidth counts 540,344,320 code bytes and
+31,784,960 scale bytes per call. The extra 768 physical columns occupy 1,671,168 code bytes
+and 98,304 scale bytes, excluded from bandwidth.
+
+| bench | median µs | best µs | useful GB/s |
+|---|---:|---:|---:|
+| `head_topk/q8-k64-1row` | 17,192.9 | 17,163.0 | 33.3 |
+| `head_topk/q8-k64-32rows` | 17,194.8 | 17,181.9 | 33.3 |
+| `head_topk/q8-k64-logits` (one row) | 17,189.2 | 17,162.7 | 33.3 |
+
 ## Placement sweep (`placement_sweep`)
 
 `placement_sweep` (`test/placement/placement_sweep.cpp`, its replay in `sweep.{hpp,cpp}`, the Host side in `host_emu.{hpp,cpp}`, the reader in `reader_emu.{hpp,cpp}`) replays routing traces (`docs/formats.md` § Routing trace) through `make_policy()`, the engine's own Policies, over a grid of Placement keys, `cache.reserve_mib`, `prefill.chunk_tokens`, Host Cache budgets and reader keys, with an emulated Expert Cache and, with `host.bytes`, an emulated Host Cache, MOE route and reader with a felt-wait cost (§ Three tiers and § Time model below). Host only, no device: ≈ 2 ms per configuration on 8 threads without `host.bytes`, ≈ 3-4 ms with it on a COVERAGE-STUDY speed trace (Speed, below). Routing does not depend on residency, so the picks replay exactly; the replay recomputes every pick's `on_device` (and tier) and the Promotions that follow from it.

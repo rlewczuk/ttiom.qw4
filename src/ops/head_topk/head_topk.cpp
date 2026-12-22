@@ -23,6 +23,8 @@
 #include "ops/dense_stream/plan.hpp"
 #include "ops/head_topk/head_topk_kernel_sources.hpp"
 #include "ops/head_topk/plan.hpp"
+#include "ops/q8_code_matmul/q8_code_matmul_kernel_sources.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace ttiom::ops {
 
@@ -36,6 +38,7 @@ constexpr std::uint32_t kCbW = tt::CBIndex::c_1;
 constexpr std::uint32_t kCbRows = tt::CBIndex::c_2;
 constexpr std::uint32_t kCbLocal = tt::CBIndex::c_3;
 constexpr std::uint32_t kCbMerge = tt::CBIndex::c_4;
+constexpr std::uint32_t kCbScale = tt::CBIndex::c_5;
 constexpr std::uint32_t kCbOut = tt::CBIndex::c_16;
 constexpr std::uint32_t kSemIn0 = 0;
 constexpr std::uint32_t kSemMerge = 1;
@@ -128,6 +131,7 @@ struct HeadTopkDeviceOperation {
     struct tensor_args_t {
         const Tensor& x;
         std::vector<Tensor> chunks;
+        std::vector<Tensor> scales;
         const Tensor& rows;
         const Tensor& records;
         std::optional<Tensor> logits;
@@ -156,7 +160,7 @@ struct HeadTopkDeviceOperation {
                 .weight_format = attrs.weight_format,
                 .fidelity = attrs.fidelity,
                 .has_logits = attrs.has_logits,
-                .has_scales = false,
+                .scale_count = args.scales.size(),
             };
 
             const detail::HeadTopkPlan plan = detail::plan_head_topk(spec, info);
@@ -181,6 +185,10 @@ struct HeadTopkDeviceOperation {
                 ((plan.layout == HeadTopkWeightLayout::DsKMajor) ? (plan.ds_blk_k * plan.ds_pass_w) : plan.nm_blk_k) *
                 plan.ring_depth;
             add_cb(desc, kCbW, w_tiles * w_tile_bytes, all_crs, weight_cb_format(plan.weight_format), w_tile_bytes);
+            const bool q8 = plan.weight_format == WeightFormat::Q8Code;
+            if (q8) {
+                add_cb(desc, kCbScale, w_tiles * 4096U, all_crs, tt::DataFormat::Float32, 4096U);
+            }
             add_cb(desc, kCbRows, 256U, all_crs, tt::DataFormat::UInt32, 256U);
             add_cb(desc, kCbLocal, plan.cb_local_bytes, all_crs, tt::DataFormat::UInt32, plan.cb_local_bytes);
             add_cb(desc, kCbMerge, plan.cb_merge_bytes, all_crs, tt::DataFormat::UInt32, plan.cb_merge_bytes);
@@ -201,7 +209,7 @@ struct HeadTopkDeviceOperation {
 
             // NCRISC reader (NOC_0) on worker_crs.
             KernelDescriptor reader;
-            reader.kernel_source = head_topk_kernels::reader;
+            reader.kernel_source = std::string(q8_code_matmul_kernels::scale_read_helper) + head_topk_kernels::reader;
             reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             reader.core_ranges = worker_crs;
             reader.compile_time_args = {
@@ -212,22 +220,30 @@ struct HeadTopkDeviceOperation {
                 plan.ds_blk_k,
                 plan.nm_blk_k,
                 plan.shard_n_tiles,
+                q8,
             };
             reader.config = ReaderConfigDescriptor{};
 
             // TRISC compute on worker_crs.
             KernelDescriptor compute;
-            compute.kernel_source = head_topk_kernels::compute;
+            compute.kernel_source =
+                std::string(q8_code_matmul_kernels::scale_apply_helper) + head_topk_kernels::compute;
             compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             compute.core_ranges = worker_crs;
-            compute.compile_time_args = {plan.kt, w_layout_code, plan.ds_pass_w, plan.ds_blk_k, plan.nm_blk_k};
-            compute.config = ComputeConfigDescriptor{
+            compute.compile_time_args = {plan.kt, w_layout_code, plan.ds_pass_w, plan.ds_blk_k, plan.nm_blk_k, q8};
+            ComputeConfigDescriptor ccfg{
                 .math_fidelity = plan.fidelity,
                 .fp32_dest_acc_en = true,
                 .dst_full_sync_en = true,
                 .unpack_to_dest_mode = {},
                 .math_approx_mode = false,
             };
+
+            if (q8) {
+                ccfg.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+                ccfg.unpack_to_dest_mode[kCbScale] = UnpackToDestMode::UnpackToDestFp32;
+            }
+            compute.config = ccfg;
 
             // BRISC writer / scanner / merger (NOC_1) on worker_crs.
             const std::string writer_src =
@@ -324,7 +340,7 @@ struct HeadTopkDeviceOperation {
 
                 // Reader runtime args.
                 std::vector<std::variant<std::uint32_t, Buffer*>> r_args;
-                r_args.reserve(3 + c_chunks.size() * 3);
+                r_args.reserve(3 + c_chunks.size() * (q8 ? 4 : 3));
                 r_args.emplace_back(plan.core_bank[cid]);
                 r_args.emplace_back(plan.core_k_start[cid]);
                 r_args.emplace_back(static_cast<std::uint32_t>(c_chunks.size()));
@@ -332,6 +348,9 @@ struct HeadTopkDeviceOperation {
                     r_args.emplace_back(args.chunks[cc.chunk_idx].buffer());
                     r_args.emplace_back(cc.local_col_start);
                     r_args.emplace_back(cc.col_count);
+                    if (q8) {
+                        r_args.emplace_back(args.scales[cc.chunk_idx].buffer());
+                    }
                 }
                 reader.emplace_runtime_args(c, r_args);
 
@@ -442,6 +461,13 @@ struct HeadTopkDeviceOperation {
             args.records.memory_config());
         if (args.logits.has_value()) {
             h = ttsl::hash::hash_objects(h, args.logits->memory_config());
+        }
+        for (const auto& scale : args.scales) {
+            h = ttsl::hash::hash_objects(
+                h, scale.memory_config(), scale.dtype(), scale.layout(), scale.logical_shape(), scale.padded_shape());
+        }
+        for (const auto& code : args.chunks) {
+            h = ttsl::hash::hash_objects(h, code.memory_config(), code.logical_shape(), code.padded_shape());
         }
         return h;
     }
@@ -618,11 +644,28 @@ void head_topk(
         .weight_format = cfg.weight_format,
         .fidelity = cfg.fidelity,
         .has_logits = logits.has_value(),
-        .has_scales = !cfg.scales.empty(),
+        .scale_count = cfg.scales.size(),
     };
     const detail::HeadTopkPlan plan = detail::plan_head_topk(spec, info);
     if (plan.weight_format == WeightFormat::Q8Code) {
-        throw std::invalid_argument("head_topk: WeightFormat::Q8Code kernel decode is deferred to OP-Q8-CODE-MATMUL");
+        const auto qplan = plan_q8_code_matmul(k_dim, chunk_tiles * 32U, info);
+        const auto wm = q8_code_weight_memory_config(qplan, *dev);
+        const auto sm = q8_code_scale_memory_config(qplan, *dev);
+        const ttnn::Shape shape({1, 1, shard_n_tiles, info.banks * k_dim});
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            const auto& code = chunks[i];
+            const auto tile = code.tensor_spec().tile();
+            if (tile != Tile{} || tile.get_transpose_within_face() || tile.get_transpose_of_faces()) {
+                throw std::invalid_argument(
+                    "head_topk: Q8Code chunk " + std::to_string(i) + " must use untransposed 32x32 code tiles");
+            }
+            const auto& scale = cfg.scales[i];
+            if (code.memory_config() != wm || code.padded_shape() != ref_shape || scale.device() != dev ||
+                scale.layout() != Layout::ROW_MAJOR || scale.dtype() != ttnn::DataType::UINT16 ||
+                scale.logical_shape() != shape || scale.padded_shape() != shape || scale.memory_config() != sm) {
+                throw std::invalid_argument("head_topk: invalid Q8Code chunk or scale at index " + std::to_string(i));
+            }
+        }
     }
 
     const HeadTopkDeviceOperation::operation_attributes_t attrs{
@@ -643,6 +686,7 @@ void head_topk(
     HeadTopkDeviceOperation::tensor_args_t args{
         .x = x,
         .chunks = std::move(chunk_vec),
+        .scales = {cfg.scales.begin(), cfg.scales.end()},
         .rows = rows,
         .records = records,
         .logits = logits,

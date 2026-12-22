@@ -5071,6 +5071,50 @@ void add_head_topk(Table& t) {
             &d);
     };
 
+    auto add_q8 = [&](std::string name, std::uint32_t live, bool with_logits) {
+        constexpr std::uint32_t width = 35584, chunks = 7;
+        t.push_back({std::move(name), 4, 1.125 * K * qvocab, [=](ttnn::MeshDevice& d) {
+                         using namespace ttiom::ops;
+                         const auto plan = plan_q8_code_matmul(K, width, dense_stream_device_info(d));
+                         const auto& g = plan.geometry;
+                         const auto wm = q8_code_weight_memory_config(plan, d);
+                         const auto sm = q8_code_scale_memory_config(plan, d);
+                         const auto copies = capped_copies(d, 4, chunks * g.padded_bytes);
+                         struct Head {
+                             std::vector<Tensor> codes, scales;
+                         };
+                         std::vector<Head> heads(copies);
+                         for (auto& head : heads) {
+                             for (std::uint32_t c = 0; c < chunks; ++c) {
+                                 head.codes.push_back(zeros(
+                                     d, {g.nt_per_bank * 32U, g.banks * K}, DataType::BFLOAT8_B, Layout::TILE, wm));
+                                 head.scales.push_back(
+                                     zeros(d, {g.nt_per_bank, g.banks * K}, DataType::UINT16, Layout::ROW_MAJOR, sm));
+                             }
+                         }
+                         const auto x = rnd(d, {R, K}, DataType::BFLOAT16);
+                         const auto rows = make_rows(d, live);
+                         const auto records = zeros(d, {R, 2U + 2U * topk}, DataType::UINT32, Layout::ROW_MAJOR);
+                         std::optional<Tensor> logits;
+                         if (with_logits) {
+                             logits = zeros(d, {R, chunks * width}, DataType::FLOAT32, Layout::TILE);
+                         }
+                         const auto cursor = std::make_shared<std::size_t>(0);
+                         return Case{.run = [=] {
+                             const auto& head = heads[(*cursor)++ % heads.size()];
+                             const HeadTopkConfig cfg{
+                                 .weight_layout = HeadTopkWeightLayout::BankLocalNMajor,
+                                 .m_live = live,
+                                 .weight_format = WeightFormat::Q8Code,
+                                 .scales = head.scales};
+                             head_topk(x, head.codes, rows, qvocab, topk, records, logits, cfg);
+                         }};
+                     }});
+    };
+    add_q8("head_topk/q8-k64-1row", 1, false);
+    add_q8("head_topk/q8-k64-32rows", 32, false);
+    add_q8("head_topk/q8-k64-logits", 1, true);
+
     auto make_ds_case = [=](ttnn::MeshDevice& d,
                             std::uint32_t num_chunks,
                             DataType w_dtype,

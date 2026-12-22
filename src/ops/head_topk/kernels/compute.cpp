@@ -7,6 +7,9 @@
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/debug/kernel_profiler.hpp"
 
 namespace {
@@ -18,6 +21,8 @@ constexpr uint32_t kCbOut = 16;
 }  // namespace
 
 void kernel_main() {
+    constexpr bool Q8 = get_compile_time_arg_val(5);
+    constexpr uint32_t kCbScale = 5;
     constexpr uint32_t KT = get_compile_time_arg_val(0);
     constexpr uint32_t W_LAYOUT = get_compile_time_arg_val(1);
     constexpr uint32_t DS_PASS_W = get_compile_time_arg_val(2);
@@ -33,7 +38,10 @@ void kernel_main() {
 
     if (num_chunks > 0) {
         DeviceZoneScopedN("head_topk_mm");
-        if constexpr (W_LAYOUT == 1) {
+        uint32_t srca = kCbW;
+        if constexpr (Q8) {
+            pack_reconfig_data_format(kCbOut);
+        } else if constexpr (W_LAYOUT == 1) {
             matmul_init(kCbIn0, kCbW, 0);
         }
 
@@ -42,18 +50,42 @@ void kernel_main() {
             if constexpr (W_LAYOUT == 1) {
                 for (uint32_t ni = 0; ni < col_count; ++ni) {
                     tile_regs_acquire();
+                    if constexpr (Q8) {
+                        ttiom::ops::q8_code_matmul_kernel_detail::clear_dst_tile(2);
+                    }
                     for (uint32_t c = 0; c < NM_CHUNKS_PER_N; ++c) {
                         const uint32_t k0 = c * NM_BLK_K;
                         cb_wait_front(kCbW, NM_BLK_K);
+                        if constexpr (Q8) {
+                            cb_wait_front(kCbScale, NM_BLK_K);
+                        }
                         for (uint32_t j = 0; j < NM_BLK_K; ++j) {
+                            if constexpr (Q8) {
+                                ttiom::ops::q8_code_matmul_kernel_detail::clear_dst_tile(0);
+                                reconfig_data_format_srca(srca, kCbW);
+                                matmul_init(kCbIn0, kCbW, 0);
+                            }
                             matmul_tiles(kCbIn0, kCbW, k0 + j, j, 0);
+                            if constexpr (Q8) {
+                                reconfig_data_format_srca(kCbW, kCbScale);
+                                srca = kCbScale;
+                                copy_init(kCbScale);
+                                copy_tile(kCbScale, j, 1);
+                                ttiom::ops::q8_code_matmul_kernel_detail::apply_scale_accumulate(2, 0, 1);
+                            }
+                        }
+                        if constexpr (Q8) {
+                            cb_pop_front(kCbScale, NM_BLK_K);
                         }
                         cb_pop_front(kCbW, NM_BLK_K);
                     }
                     tile_regs_commit();
                     tile_regs_wait();
                     cb_reserve_back(kCbOut, 1);
-                    pack_tile(0, kCbOut);
+                    if constexpr (Q8) {
+                        pack_reconfig_data_format(kCbOut);
+                    }
+                    pack_tile(Q8 ? 2 : 0, kCbOut);
                     tile_regs_release();
                     cb_push_back(kCbOut, 1);
                 }

@@ -14,6 +14,8 @@ constexpr uint32_t kCbW = 1;
 }  // namespace
 
 void kernel_main() {
+    constexpr bool Q8 = get_compile_time_arg_val(7);
+    constexpr uint32_t kCbScale = 5;
     constexpr uint32_t KT = get_compile_time_arg_val(0);
     constexpr uint32_t W_LAYOUT = get_compile_time_arg_val(1);
     constexpr uint32_t W_TILE_BYTES = get_compile_time_arg_val(2);
@@ -67,6 +69,7 @@ void kernel_main() {
             }
         } else {
             // BankLocalNMajor: bank-local [nt_per_bank, KT] N-major tile order.
+            const uint32_t scales = Q8 ? get_arg_val<uint32_t>(arg_idx++) : 0;
             constexpr uint32_t NM_CHUNK_BYTES = NM_BLK_K * W_TILE_BYTES;
             uint32_t tile_off = col_start * KT;
             for (uint32_t n = 0; n < col_count; ++n) {
@@ -75,7 +78,24 @@ void kernel_main() {
                     const uint64_t dram_noc =
                         get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES);
                     noc_async_read(dram_noc, get_write_ptr(kCbW), NM_CHUNK_BYTES);
-                    noc_async_read_barrier();
+                    if constexpr (Q8) {
+                        cb_reserve_back(kCbScale, NM_BLK_K);
+                        const uint32_t dst = get_write_ptr(kCbScale);
+                        // Only row zero is consumed. Stage strips in the unused bottom faces of the last tile.
+                        static_assert(NM_BLK_K * 64 <= 2048);
+                        const uint32_t scratch = dst + NM_BLK_K * 4096 - 2048;
+                        noc_async_read(
+                            get_noc_addr_from_bank_id<true>(bank_id, scales + tile_off * 64), scratch, NM_BLK_K * 64);
+                        noc_async_read_barrier();
+                        for (uint32_t j = 0; j < NM_BLK_K; ++j) {
+                            ttiom::ops::q8_code_matmul_kernel_detail::widen_scale_strip(
+                                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scratch + j * 64),
+                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + j * 4096));
+                        }
+                        cb_push_back(kCbScale, NM_BLK_K);
+                    } else {
+                        noc_async_read_barrier();
+                    }
                     cb_push_back(kCbW, NM_BLK_K);
                     tile_off += NM_BLK_K;
                 }

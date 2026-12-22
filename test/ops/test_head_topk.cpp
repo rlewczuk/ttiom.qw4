@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -15,6 +16,7 @@
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/host_buffer.hpp>
 #include <ttnn/operations/core/core.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/reduction/argmax/argmax.hpp>
 #include <ttnn/operations/trace.hpp>
@@ -27,8 +29,10 @@
 #include "device_fixture.hpp"
 #include "ops/dense_stream/plan.hpp"
 #include "ops/head_topk/plan.hpp"
+#include "q8_reference.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/head_topk.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 
@@ -147,6 +151,25 @@ TEST_SUITE("host") {
             }
         }
         CHECK(total_cols == 32);
+
+        spec.scale_count = spec.num_chunks;
+        CHECK_THROWS_AS(plan_head_topk(spec, dev), std::invalid_argument);
+        spec.weight_format = WeightFormat::Q8Code;
+        const auto scaled = plan_head_topk(spec, dev);
+        CHECK(scaled.total_cb_bytes == plan.total_cb_bytes + 3 * 32 * 4096);
+        auto limited = dev;
+        limited.l1_available_bytes = plan.total_cb_bytes;
+        CHECK(plan_head_topk(spec, limited).nm_blk_k < 16);
+        limited.l1_available_bytes = 32ULL << 10;
+        CHECK_THROWS_AS(plan_head_topk(spec, limited), std::invalid_argument);
+        --spec.scale_count;
+        CHECK_THROWS_AS(plan_head_topk(spec, dev), std::invalid_argument);
+        ++spec.scale_count;
+        spec.layout = HeadTopkWeightLayout::DsKMajor;
+        CHECK_THROWS_AS(plan_head_topk(spec, dev), std::invalid_argument);
+        spec.layout = HeadTopkWeightLayout::BankLocalNMajor;
+        spec.fidelity = tt::tt_metal::MathFidelity::HiFi2;
+        CHECK_THROWS_AS(plan_head_topk(spec, dev), std::invalid_argument);
     }
 
     TEST_CASE("plan_head_topk: validation rejects invalid specs") {
@@ -207,13 +230,13 @@ TEST_SUITE("host") {
 
         bad = base;
         bad.weight_format = WeightFormat::Q8Code;
-        bad.has_scales = false;
+        bad.scale_count = 0;
         CHECK_THROWS_AS(plan_head_topk(bad, dev), std::invalid_argument);
 
         bad = base;
         bad.w_dtype = ttnn::DataType::BFLOAT16;
         bad.weight_format = WeightFormat::Q8Code;
-        bad.has_scales = true;
+        bad.scale_count = base.num_chunks;
         CHECK_THROWS_AS(plan_head_topk(bad, dev), std::invalid_argument);
 
         auto tiny_dev = dev;
@@ -649,7 +672,202 @@ Tensor make_nmajor_chunk_tensor(
 
 }  // namespace
 
+namespace {
+struct HeadQ8 {
+    std::vector<Tensor> codes, scales;
+
+    void append(ttnn::MeshDevice& dev, std::uint32_t k, std::uint32_t n, std::span<const std::byte> raw) {
+        const auto plan = plan_q8_code_matmul(k, n, dense_stream_device_info(dev));
+        const auto& g = plan.geometry;
+        std::vector<std::uint32_t> code(g.padded_code_bytes / 4);
+        std::vector<std::uint16_t> scale(g.padded_scale_bytes / 2);
+        REQUIRE_FALSE(
+            pack_q8_0_bank_local(
+                raw, k, n, g.banks, std::as_writable_bytes(std::span(code)), std::as_writable_bytes(std::span(scale)))
+                .has_value());
+        const auto wm = q8_code_weight_memory_config(plan, dev);
+        const auto sm = q8_code_scale_memory_config(plan, dev);
+        const TensorSpec ws(
+            ttnn::Shape({1, 1, g.nt_per_bank * 32, g.banks * k}),
+            TensorLayout(DataType::BFLOAT8_B, PageConfig(Layout::TILE), wm));
+        const TensorSpec ss(
+            ttnn::Shape({1, 1, g.nt_per_bank, g.banks * k}),
+            TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), sm));
+        codes.push_back(Tensor(tt::tt_metal::HostBuffer(std::move(code)), ws).to_device(&dev, wm));
+        scales.push_back(Tensor(tt::tt_metal::HostBuffer(std::move(scale)), ss).to_device(&dev, sm));
+    }
+    HeadTopkConfig config(std::uint32_t live = 1) const {
+        return {
+            .weight_layout = HeadTopkWeightLayout::BankLocalNMajor,
+            .m_live = live,
+            .weight_format = WeightFormat::Q8Code,
+            .scales = scales};
+    }
+};
+
+HeadQ8 constant_head(ttnn::MeshDevice& dev, int code, float d) {
+    HeadQ8 w;
+    for (float scale : {d, 2 * d}) {
+        std::vector<std::byte> raw(512 * 8 * kQ8BlockBytes, static_cast<std::byte>(code));
+        const auto bits = q8_narrow_binary16_rne(scale);
+        for (std::size_t i = 0; i < raw.size(); i += kQ8BlockBytes) {
+            std::memcpy(raw.data() + i, &bits, 2);
+        }
+        w.append(dev, 256, 512, raw);
+    }
+    return w;
+}
+}  // namespace
+
 TEST_SUITE("device") {
+    TEST_CASE("Q8Code rejects nonstandard code tiles in the second chunk") {
+        auto& dev = ttiom::test::dense::device();
+        auto w = constant_head(dev, 1, 0.5f);
+        const auto x =
+            make_bf16_tile_tensor(dev, std::vector<bfloat16>(32 * 256, bfloat16(1.f)), ttnn::Shape({1, 1, 32, 256}));
+        const auto rows = make_rows_tensor(dev, std::vector<std::uint32_t>(32));
+        const auto rec = make_records_tensor(dev, 1);
+        const auto shape = w.codes.back().logical_shape();
+        const auto mc = w.codes.back().memory_config();
+        using tt::tt_metal::Tile;
+        for (const auto& tile : {Tile({32, 32}, true), Tile({16, 32})}) {
+            CAPTURE(tile);
+            const TensorSpec spec(shape, TensorLayout(DataType::BFLOAT8_B, PageConfig(Layout::TILE, tile), mc));
+            w.codes.back() = ttnn::create_device_tensor(spec, &dev);
+            CHECK_THROWS_AS(head_topk(x, w.codes, rows, 1000, 1, rec, std::nullopt, w.config()), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("Q8Code pairs each chunk with one validated scale tensor") {
+        auto& dev = ttiom::test::dense::device();
+        auto w = constant_head(dev, 1, 0.5f);
+        auto x =
+            make_bf16_tile_tensor(dev, std::vector<bfloat16>(32 * 256, bfloat16(1.f)), ttnn::Shape({1, 1, 32, 256}));
+        auto rows = make_rows_tensor(dev, std::vector<std::uint32_t>(32));
+        auto rec = make_records_tensor(dev, 1);
+        auto logits = make_fp32_logits_tensor(dev, 1024);
+        auto run = [&](HeadTopkConfig cfg) { head_topk(x, w.codes, rows, 1000, 1, rec, logits, cfg); };
+        auto cfg = w.config();
+        cfg.scales = {};
+        CHECK_THROWS_AS(run(cfg), std::invalid_argument);
+        cfg.scales = std::span(w.scales).first(1);
+        CHECK_THROWS_AS(run(cfg), std::invalid_argument);
+        cfg = w.config();
+        cfg.weight_format.reset();
+        CHECK_THROWS_AS(run(cfg), std::invalid_argument);
+        cfg = w.config();
+        cfg.fidelity = MathFidelity::HiFi2;
+        CHECK_THROWS_AS(run(cfg), std::invalid_argument);
+        std::vector<Tensor> malformed{w.scales.front(), w.codes.back()};
+        cfg = w.config();
+        cfg.scales = malformed;
+        CHECK_THROWS_AS(run(cfg), std::invalid_argument);
+        malformed.back() = Tensor::from_vector(
+            std::vector<std::uint16_t>(4096),
+            TensorSpec(
+                ttnn::Shape({1, 1, 2, 2048}),
+                TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+            &dev);
+        CHECK_THROWS_AS(run(cfg), std::invalid_argument);
+        run(w.config());
+        const auto out = ttnn::untilize(logits).to_vector<float>();
+        CHECK(out[511] == 128.f);
+        CHECK(out[512] == 256.f);
+        CHECK(rec.to_vector<std::uint32_t>()[0] == 512);
+
+        // Infinite second-chunk scales count only in the valid prefix.
+        const auto inf = constant_head(dev, 1, std::numeric_limits<float>::infinity());
+        w.scales.back() = inf.scales.back();
+        run(w.config());
+        CHECK(rec.to_vector<std::uint32_t>()[1] == 1000 - 512);
+    }
+
+    // Full resident head, independent raw-block oracle and both output modes across the decode row shapes.
+    TEST_CASE("Q8Code Qwen head matches raw blocks and selects from emitted FP32 bits") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t K = 2048, width = 35584, total = 7 * width, vocab = 248320, prefix = width + 98;
+        HeadQ8 w;
+        std::vector<float> sample(K);
+        std::vector<bfloat16> input;
+        for (std::uint32_t i = 0; i < K; ++i) {
+            sample[i] = float(1 + (i * 17) % 19) / 16;
+        }
+        // Exact powers of two let the independent oracle and its absolute bound scale across rows.
+        for (int r = 0; r < 32; ++r) {
+            for (float x : sample) {
+                input.emplace_back(std::ldexp(x, r % 8));
+            }
+        }
+        const auto x = make_bf16_tile_tensor(dev, input, ttnn::Shape({1, 1, 32, K}));
+        std::vector<ttiom::test::q8::Reference> refs;
+        std::uint32_t seed = 123;
+        for (std::uint32_t c = 0; c < 7; ++c) {
+            std::vector<std::byte> raw(width * (K / 32) * kQ8BlockBytes);
+            for (std::uint32_t n = 0; n < width; ++n) {
+                const auto id = c * width + n;
+                const int planted = id >= vocab                        ? 120
+                                    : id == vocab - 1                  ? 100
+                                    : id == prefix                     ? 90
+                                    : (id == width - 1 || id == width) ? 80
+                                                                       : 0;
+                for (std::uint32_t b = 0; b < K / 32; ++b) {
+                    auto* block = raw.data() + (n * (K / 32) + b) * kQ8BlockBytes;
+                    const std::uint16_t bits =
+                        planted  ? 0x3c00
+                        : n == 0 ? 1
+                                 : (0x2000U + (c * 431 + n * 13 + b * 7) % 2048U) | ((n + b) % 2 << 15);
+                    std::memcpy(block, &bits, 2);
+                    for (int i = 0; i < 32; ++i) {
+                        seed = 1664525U * seed + 1013904223U;
+                        block[2 + i] = static_cast<std::byte>(planted ? planted : int((seed >> 24) % 255) - 127);
+                    }
+                }
+            }
+            w.append(dev, K, width, raw);
+            refs.push_back(ttiom::test::q8::reference_matmul(raw, K, width, sample, 1));
+        }
+        auto logits = make_fp32_logits_tensor(dev, total);
+        for (auto live : {1U, 2U, 3U, 4U, 32U}) {
+            const auto cfg = w.config(live);
+            std::vector<std::uint32_t> mask(32, skip_row);
+            std::fill_n(mask.begin(), live, 0U);
+            if (live == 32) {
+                mask[12] = skip_row;
+            }
+            const auto rows = make_rows_tensor(dev, mask);
+            for (auto valid : {prefix, vocab}) {
+                const std::uint32_t k = valid == prefix ? 1 : 64;
+                CAPTURE(live);
+                CAPTURE(valid);
+                CAPTURE(k);
+                const auto rec = make_records_tensor(dev, k);
+                head_topk(x, w.codes, rows, valid, k, rec, logits, cfg);
+                const auto out = ttnn::untilize(logits).to_vector<float>();
+                const auto records = rec.to_vector<std::uint32_t>();
+                verify_records_against_ref(records, out, mask, total, valid, k, dev);
+                CHECK(records.front() == (valid == prefix ? width - 1 : vocab - 1));
+                for (std::uint32_t r = 0; r < live; ++r) {
+                    if (mask[r] == skip_row) {
+                        continue;
+                    }
+                    const auto factor = std::ldexp(1.0, r % 8);
+                    for (std::uint32_t n = 0; n < valid; ++n) {
+                        const auto& ref = refs[n / width];
+                        const double err = std::abs(out[r * total + n] / factor - ref.y[n % width]);
+                        if (!(err <= ref.abs_bound[n % width])) {
+                            CAPTURE(r);
+                            CAPTURE(n);
+                            REQUIRE(err <= ref.abs_bound[n % width]);
+                        }
+                    }
+                }
+                const auto only = make_records_tensor(dev, k);
+                head_topk(x, w.codes, rows, valid, k, only, std::nullopt, cfg);
+                CHECK(only.to_vector<std::uint32_t>() == records);
+            }
+        }
+    }
+
     TEST_CASE("smoke: multi-chunk DsKMajor bf16 matches ds::Linear + ttnn::argmax + host top-k") {
         auto& dev = ttiom::test::dense::device();
         constexpr std::uint32_t K = 256;
@@ -982,7 +1200,7 @@ TEST_SUITE("device") {
         }
     }
 
-    TEST_CASE("BankLocalNMajor, bfp4_b LoFi, bfp8_b HiFi2, m_live=1..4, and Q8Code hook") {
+    TEST_CASE("BankLocalNMajor, bfp4_b LoFi, bfp8_b HiFi2, m_live=1..4, and invalid Q8Code scales") {
         auto& dev = ttiom::test::dense::device();
         constexpr std::uint32_t K = 256;
         constexpr std::uint32_t num_chunks = 2;
@@ -1133,7 +1351,7 @@ TEST_SUITE("device") {
             verify_records_against_ref(
                 rec.to_vector<std::uint32_t>(), logits_rm, rows_vec, total_cols, vocab, topk, dev);
 
-            // Q8Code hook throws std::invalid_argument on BFLOAT8_B chunks with scales.
+            // Code tiles cannot double as scale strips.
             if (dt == DataType::BFLOAT8_B) {
                 HeadTopkConfig q8_cfg;
                 q8_cfg.weight_format = WeightFormat::Q8Code;
@@ -1142,6 +1360,60 @@ TEST_SUITE("device") {
                     head_topk(x, chunks, rows, vocab, topk, rec, std::nullopt, q8_cfg), std::invalid_argument);
             }
         }
+    }
+
+    TEST_CASE("Q8Code cache hits rebind all chunks and trace reads updated inputs") {
+        auto& dev = ttiom::test::dense::device();
+        auto input = [&](float v) {
+            return make_bf16_tile_tensor(
+                dev, std::vector<bfloat16>(32 * 256, bfloat16(v)), ttnn::Shape({1, 1, 32, 256}));
+        };
+        const auto a = constant_head(dev, 1, 0.5f);
+        const auto b = constant_head(dev, 3, 2.f);
+        const auto xa = input(1.f), xb = input(2.f);
+        const auto ra = make_records_tensor(dev, 1), rb = make_records_tensor(dev, 1);
+        const auto la = make_fp32_logits_tensor(dev, 1024), lb = make_fp32_logits_tensor(dev, 1024);
+        std::vector<std::uint32_t> mask(32, skip_row);
+        mask[0] = 0;
+        const auto rows_a = make_rows_tensor(dev, mask);
+        mask[0] = skip_row;
+        mask[1] = 1;
+        const auto rows_b = make_rows_tensor(dev, mask);
+        head_topk(xa, a.codes, rows_a, 1000, 1, ra, la, a.config(2));
+        const auto before = ra.to_vector<std::uint32_t>();
+        const auto before_logits = ttnn::untilize(la).to_vector<float>();
+        const auto entries = dev.num_program_cache_entries();
+        auto launch = [&] { head_topk(xb, b.codes, rows_b, 1000, 1, rb, lb, b.config(2)); };
+        ttiom::test::dense::expect_no_allocation(dev, launch);
+        CHECK(dev.num_program_cache_entries() == entries);
+        const auto result = rb.to_vector<std::uint32_t>();
+        CHECK(result[0] == 0xdeadbeefU);
+        CHECK(result[4] == 512);
+        CHECK(result[6] == f32_bits(6144.f));
+        const auto got = ttnn::untilize(lb).to_vector<float>();
+        CHECK(got[1024] == 3072.f);
+        CHECK(got[1536] == 6144.f);
+        namespace trace = ttnn::operations::trace;
+        const auto tid = trace::begin_trace_capture(&dev, std::nullopt);
+        launch();
+        trace::end_trace_capture(&dev, tid, std::nullopt);
+        CHECK(dev.num_program_cache_entries() == entries);
+        ttnn::copy(xa, xb);
+        for (std::size_t i = 0; i < 2; ++i) {
+            ttnn::copy(a.codes[i], b.codes[i]);
+            ttnn::copy(a.scales[1 - i], b.scales[i]);
+        }
+        ttiom::test::dense::expect_no_allocation(dev, [&] { trace::execute_trace(&dev, tid, std::nullopt, true); });
+        trace::release_trace(&dev, tid);
+        const auto replay = rb.to_vector<std::uint32_t>();
+        CHECK(replay[4] == 0);
+        CHECK(replay[6] == f32_bits(256.f));
+        const auto changed = ttnn::untilize(lb).to_vector<float>();
+        CHECK(changed[1024] == 256.f);
+        CHECK(changed[1536] == 128.f);
+        CHECK(ra.to_vector<std::uint32_t>() == before);
+        const auto after_logits = ttnn::untilize(la).to_vector<float>();
+        CHECK(std::equal(before_logits.begin(), before_logits.begin() + 2048, after_logits.begin()));
     }
 
     TEST_CASE("runtime invariants: zero allocation, single program, cache hit with mutated rows, trace replay") {

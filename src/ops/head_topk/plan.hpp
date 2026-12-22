@@ -28,7 +28,7 @@ struct HeadTopkPlanSpec {
     std::optional<WeightFormat> weight_format = std::nullopt;
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
     bool has_logits = false;
-    bool has_scales = false;
+    std::size_t scale_count = 0;
 };
 
 struct HeadTopkCoreChunk {

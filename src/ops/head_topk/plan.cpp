@@ -96,8 +96,12 @@ HeadTopkPlan plan_head_topk(const HeadTopkPlanSpec& spec, const DenseStreamDevic
             if (spec.w_dtype != ttnn::DataType::BFLOAT8_B) {
                 throw std::invalid_argument("head_topk: WeightFormat::Q8Code requires BFLOAT8_B chunk storage");
             }
-            if (!spec.has_scales) {
-                throw std::invalid_argument("head_topk: WeightFormat::Q8Code requires scales tensors");
+            if (spec.layout != HeadTopkWeightLayout::BankLocalNMajor ||
+                spec.fidelity != tt::tt_metal::MathFidelity::HiFi4) {
+                throw std::invalid_argument("head_topk: Q8Code requires BankLocalNMajor and HiFi4");
+            }
+            if (spec.scale_count != spec.num_chunks) {
+                throw std::invalid_argument("head_topk: WeightFormat::Q8Code requires one scale tensor per chunk");
             }
         } else {
             const WeightFormat expected = weight_format_from_dtype(spec.w_dtype);
@@ -107,6 +111,10 @@ HeadTopkPlan plan_head_topk(const HeadTopkPlanSpec& spec, const DenseStreamDevic
         }
     } else {
         wfmt = weight_format_from_dtype(spec.w_dtype);
+    }
+
+    if (wfmt != WeightFormat::Q8Code && spec.scale_count != 0) {
+        throw std::invalid_argument("head_topk: scales require explicit Q8Code");
     }
 
     if (spec.layout == HeadTopkWeightLayout::DsKMajor) {
@@ -252,7 +260,8 @@ HeadTopkPlan plan_head_topk(const HeadTopkPlanSpec& spec, const DenseStreamDevic
 
     const std::uint64_t cb_in0 = std::uint64_t{kt} * dense_stream_tile_bytes(ttnn::DataType::BFLOAT16);
     const std::uint64_t cb_rows = 256ULL;
-    const std::uint64_t w_tile_bytes = dense_stream_weight_tile_bytes(wfmt);
+    const std::uint64_t w_tile_bytes =
+        dense_stream_weight_tile_bytes(wfmt) + (wfmt == WeightFormat::Q8Code ? 4096U : 0U);
 
     auto compute_total_cb = [&](std::uint32_t depth, std::uint32_t ds_bk, std::uint32_t nm_bk) {
         const std::uint64_t w_tiles = (plan.layout == HeadTopkWeightLayout::DsKMajor)
@@ -269,6 +278,10 @@ HeadTopkPlan plan_head_topk(const HeadTopkPlanSpec& spec, const DenseStreamDevic
         plan.ring_depth = 2;
         plan.ds_blk_k = largest_divisor_le(kt, 2U);
         plan.nm_blk_k = largest_divisor_le(kt, 16U);
+        plan.total_cb_bytes = compute_total_cb(plan.ring_depth, plan.ds_blk_k, plan.nm_blk_k);
+    }
+    while (wfmt == WeightFormat::Q8Code && plan.total_cb_bytes > dev.l1_available_bytes && plan.nm_blk_k > 1) {
+        plan.nm_blk_k = largest_divisor_le(kt, plan.nm_blk_k - 1);
         plan.total_cb_bytes = compute_total_cb(plan.ring_depth, plan.ds_blk_k, plan.nm_blk_k);
     }
     if (plan.total_cb_bytes > dev.l1_available_bytes) {
