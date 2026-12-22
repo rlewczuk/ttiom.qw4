@@ -48,6 +48,8 @@ struct MoeStepOptions {
     MoeOptions moe{};  // STEP; host_fill is forced false
     ExpertCacheConfig cache{};  // its form is forced: the kit always runs Coded Form; empty cpus: CPU 1, as ENGINE's
     int pool_size = 8;          // the pool's CPUs: the first pool_size CPUs of the affinity other than 0 and 1
+    // true: the Usage Profile stays read_only but not shipped_only, so UsageProfile::count() records in memory.
+    bool learn_profile = false;
     placement::TraceRecorder* trace = nullptr;  // outlives the kit
     KitHost host = KitHost::small;
 };

@@ -45,8 +45,8 @@ std::vector<int> pool_cpus(int n) {
     return cpus;
 }
 
-placement::Config forced_profile(const GgufSet& model, placement::Config c) {
-    c.profile.shipped_only = true;
+placement::Config forced_profile(const GgufSet& model, placement::Config c, bool learn_profile) {
+    c.profile.shipped_only = !learn_profile;
     c.profile.read_only = true;
     const std::filesystem::path dir = model.shard_paths()[0].parent_path();
     if (c.profile.shipped.empty()) {
@@ -139,13 +139,13 @@ MoeStepKit::MoeStepKit(
     const GgufSet& model, const ttiom::moe::MoeShape& shape, const MoeStepOptions& o, std::vector<int> cpus) :
     shape_(checked_shape(model, shape)),
     cache_(kit_cache(o.cache)),
-    placement_(forced_profile(model, o.placement)),
+    placement_(forced_profile(model, o.placement, o.learn_profile)),
     pool_(std::make_unique<host::ThreadPool>(host::ThreadPoolOptions{.cpus = std::move(cpus)})),
     profile_(placement::UsageProfile::load(
         {.shipped = placement_.profile.shipped,
          .learned = placement_.profile.learned,
          .read_only = true,
-         .shipped_only = true,
+         .shipped_only = !o.learn_profile,
          .layers = static_cast<std::uint16_t>(shape_.backbone_layers),
          .experts = static_cast<std::uint16_t>(shape_.experts),
          .drafter_layers = static_cast<std::uint16_t>(shape_.drafter_layers)})),

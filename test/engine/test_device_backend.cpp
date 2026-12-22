@@ -247,8 +247,8 @@ TEST_SUITE("device") {
         CHECK(p.dense.context_length == 131072);
         CHECK(p.dense.chunk_tokens == 2048);
         CHECK(p.dense.drafter_head_vocab == 98304);
-        CHECK_FALSE(p.dense.moe_fast_path);
-        CHECK_FALSE(p.moe.fast_path);
+        CHECK(p.dense.moe_fast_path);
+        CHECK(p.moe.fast_path);
         CHECK(p.device.device_id == 0);
         CHECK(p.device.trace_region_bytes == 256 * kMiB);
         CHECK(p.device.command_queues == 2);
@@ -344,7 +344,7 @@ TEST_SUITE("device") {
             "perf.sync_segments=true",
             "qwen4.gr.fused=false",
             "qwen4.drafter.head_vocab=65536",
-            "moe.fast_path=true",
+            "moe.fast_path=false",
         });
         const DeviceParams p = device_params(c);
         CHECK(p.model == std::filesystem::path("/m.gguf"));
@@ -354,8 +354,8 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.dense.gr_fused);
         CHECK_FALSE(p.dense.gr_deferred_norm);
         CHECK(p.dense.drafter_head_vocab == 65536);
-        CHECK(p.dense.moe_fast_path);
-        CHECK(p.moe.fast_path);
+        CHECK_FALSE(p.dense.moe_fast_path);
+        CHECK_FALSE(p.moe.fast_path);
         CHECK(p.device.device_id == 1);
         CHECK(p.reader.cards == std::vector<int>{1});
         CHECK(p.reader.calibration_file == std::filesystem::path("/tmp/cal.json"));

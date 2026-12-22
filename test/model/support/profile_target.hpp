@@ -60,6 +60,9 @@ public:
     std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
         return inner().fast_path_bindings(layer);
     }
+    void enqueue_picks(std::uint64_t mask) override { inner().enqueue_picks(mask); }
+    void cq0_finished() override { inner().cq0_finished(); }
+    void drain_pending() override { inner().drain_pending(); }
 
 private:
     ttiom::dense::MoeHook& inner() const {

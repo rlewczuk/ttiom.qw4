@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -40,6 +41,10 @@ constexpr int kSlotMapExperts = 256;
 constexpr std::uint16_t kColdSlot = 0xFFFF;
 constexpr std::size_t kSlotMapRowBytes = static_cast<std::size_t>(kSlotMapExperts) * sizeof(std::uint16_t);
 constexpr std::size_t kEligibilityBytes = static_cast<std::size_t>(kSlotMapLayers) * sizeof(std::uint32_t);
+constexpr std::size_t kPicksOutWords = 16;
+constexpr std::size_t kPicksRecordBytes = kPicksOutWords * sizeof(std::uint32_t);  // 64 B per (layer, row)
+constexpr std::size_t kPicksHostBytes = static_cast<std::size_t>(kBackboneLayers) * kPicksRecordBytes;  // 2,560 B
+constexpr std::size_t kPicksPerRecord = 8;  // route_topk's 8 (expert_id, slot, fp32 weight) entries
 // A wave read the Host Cache or the Reader refused: settled as failed, no byte read.
 constexpr reader::ReadResult kRefusedRead{
     .ticket = 0, .status = reader::ReadResult::Status::failed, .bytes = 0, .queue_ms = 0.0, .read_ms = 0.0};
@@ -197,6 +202,31 @@ struct MoeStep::Impl {
     std::array<std::uint16_t, kSlotMapExperts> slot_map_row{};
     std::vector<int> pending_evict_layers;
     std::atomic<bool> initial_load_done{false};
+    // Fast-path picks (PICK-ACCOUNTING): two 40 × 64 B host landing buffers alternate; the pending record's metadata
+    // and the deferred Swap Tick of picks observed outside a step tick.
+    std::array<std::vector<std::byte>, 2> picks_buffers;
+    int picks_buffer_next = 0;
+    struct PendingPicks {
+        bool active = false;
+        std::uint64_t mask = 0;
+        int session_index = 0;
+        std::uint32_t request_number = 0;
+        std::uint64_t pos = 0;
+        placement::Phase phase = placement::Phase::decode;
+        std::uint32_t tokens = 1;
+        std::vector<std::byte>* buffer = nullptr;
+        bool landed = false;
+    } pending_picks;
+    struct PendingTick {
+        placement::Phase phase = placement::Phase::decode;
+        std::uint32_t tokens = 0;
+        std::uint32_t session = 0;
+    } owed_tick;
+    bool tick_owed = false;
+    std::vector<placement::Expert> picks_experts;
+    std::vector<float> picks_weights;
+    std::vector<std::uint8_t> picks_on_device;
+    std::vector<placement::Tier> picks_tiers;
 
     bool cold_started = false;         // route() (or cold() with overlap off) started the layer's Cold job
     bool fused_l1_in_ = false;         // GR-HANDOFF Direct16c L1 input opt-in (MXFP4 + fused_experts + !all_cold)
@@ -373,6 +403,10 @@ struct MoeStep::Impl {
     }
     ~Impl() {
         closing.store(true);
+        try {
+            drain_pending();  // the device may still be open; a stale device error must not abort shutdown
+        } catch (...) {
+        }
         if (cold) {
             cold->wait();  // before x and y go, and before the Host Cache's slots the job reads
         }
@@ -412,6 +446,13 @@ struct MoeStep::Impl {
         w_max = sweep_tokens / chunk_tokens;
         dims = backend->dims();
         timings.assign(dims.layers, placement::LayerTiming{});
+        picks_buffers[0].assign(kPicksHostBytes, std::byte{0});
+        picks_buffers[1].assign(kPicksHostBytes, std::byte{0});
+        const auto picks_k = static_cast<std::size_t>(dims.picks);
+        picks_experts.resize(picks_k);
+        picks_weights.resize(picks_k);
+        picks_on_device.assign(picks_k, 1U);
+        picks_tiers.assign(picks_k, placement::Tier::device);
         hot = backend->make_hot(chunk_tokens);
         cold = backend->make_cold(sweep_tokens);
         // Before the budget: the extra Hot sums come out of the free DRAM it measures (§ 4.4).
@@ -655,10 +696,8 @@ struct MoeStep::Impl {
         x.counters = {};
     }
 
-    // Checks the Step's per-row fields, then resolves its rows, applies the implicit resets (a Session whose first
-    // row is at position 0, docs/architecture.md § 8.1.2) and gives each reset Session the next request number, in
-    // row order.
-    void resolve_rows(const dense::Step& s) {
+    // Checks the Step's per-row fields; called before consuming pending picks so a rejected Step changes nothing.
+    void validate_rows(const dense::Step& s) const {
         const std::size_t rows = s.tokens.size();
         const bool per_row = !s.sessions.empty() || !s.positions.empty() || !s.modes.empty();
         if (per_row && (s.sessions.size() != rows || s.positions.size() != rows || s.modes.size() != rows)) {
@@ -671,6 +710,13 @@ struct MoeStep::Impl {
                 check_session(x, "begin");
             }
         }
+    }
+
+    // Resolves the validated Step's rows, applies the implicit resets (a Session whose first row is at position 0,
+    // docs/architecture.md § 8.1.2) and gives each reset Session the next request number, in row order.
+    void resolve_rows(const dense::Step& s) {
+        const std::size_t rows = s.tokens.size();
+        const bool per_row = !s.sessions.empty() || !s.positions.empty() || !s.modes.empty();
         if (rows > row_session.size()) {  // more rows than prepare()'s chunk: not on LayerStack's path
             row_session.resize(rows);
             row_number.resize(rows);
@@ -741,7 +787,9 @@ struct MoeStep::Impl {
     }
 
     void begin(const dense::Step& s) {
+        validate_rows(s);
         moe::CacheSeam& c = the_cache();
+        consume_pending(false);
         resolve_rows(s);
         cold->wait();  // a job left running by a throw between route() and cold()
         cold_started = false;
@@ -2235,6 +2283,108 @@ struct MoeStep::Impl {
         perf::count_stream(bd(), n);
     }
 
+    // Fast-path picks (PICK-ACCOUNTING): one non-blocking D2H after segment H; the pending record's metadata comes
+    // from the step's row 0, and the seam supports 1-row steps only (MULTI-ROW scales it). A still-active pending
+    // record is consumed first so no copy overwrites unconsumed bytes.
+    void enqueue_picks(std::uint64_t mask) {
+        if (mask == 0 || !work) {
+            return;
+        }
+        if (step_rows != 1) {
+            throw std::logic_error(
+                "MoeStep::enqueue_picks: Fast-path picks need a 1-row step, not " + std::to_string(step_rows) +
+                " rows");
+        }
+        if (pending_picks.active) {
+            consume_pending(false);
+        }
+        PendingPicks p;
+        p.mask = mask;
+        p.session_index = row_session.empty() ? 0 : row_session[0];
+        p.request_number = row_number.empty() ? 0 : row_number[0];
+        p.pos = row_pos.empty() ? 0 : row_pos[0];
+        p.phase = row_phase.empty() ? placement::Phase::decode : row_phase[0];
+        p.tokens = step_rows > 0 ? static_cast<std::uint32_t>(step_rows) : 1U;
+        p.buffer = &picks_buffers[static_cast<std::size_t>(picks_buffer_next)];
+        if (!work->copy_picks_out(*p.buffer)) {
+            return;
+        }
+        p.active = true;
+        pending_picks = p;
+        picks_buffer_next ^= 1;
+    }
+
+    void cq0_finished() {
+        if (pending_picks.active) {
+            pending_picks.landed = true;
+        }
+    }
+
+    // Consumes the pending picks into observe, UsageProfile::count, the Session and total counters and the trace;
+    // synchronizes CQ0 only when cq0_finished() has not reported its Finish. The Swap Tick of picks observed outside
+    // a step tick is owed to tick() or a boundary drain (run_deferred_tick).
+    void consume_pending(bool run_deferred_tick) {
+        if (pending_picks.active) {
+            const PendingPicks p = pending_picks;
+            pending_picks.active = false;
+            if (!p.landed) {
+                work->wait_device();
+            }
+            const std::size_t k = std::min<std::size_t>(dims.picks, kPicksPerRecord);
+            const std::size_t layers = std::min<std::size_t>(dims.layers, kBackboneLayers);
+            bool any = false;
+            for (std::size_t l = 0; l < layers; ++l) {
+                if ((p.mask & (std::uint64_t{1} << l)) == 0) {
+                    continue;
+                }
+                any = true;
+                const std::byte* rec = p.buffer->data() + (l * kPicksRecordBytes);
+                for (std::size_t j = 0; j < k; ++j) {
+                    std::uint16_t id = 0;
+                    std::memcpy(&id, rec + (j * sizeof(std::uint16_t)), sizeof(id));
+                    picks_experts[j] = static_cast<placement::Expert>(id);
+                    std::uint32_t wbits = 0;
+                    std::memcpy(&wbits, rec + 32 + (j * sizeof(std::uint32_t)), sizeof(wbits));
+                    std::memcpy(&picks_weights[j], &wbits, sizeof(float));
+                }
+                const placement::LayerStep ls{
+                    .session = p.request_number,
+                    .phase = p.phase,
+                    .pos = p.pos,
+                    .tokens = p.tokens,
+                    .layer = static_cast<std::uint16_t>(l),
+                    .experts = std::span<const placement::Expert>(picks_experts).first(k),
+                    .weights = std::span<const float>(picks_weights).first(k),
+                    .on_device = std::span<const std::uint8_t>(picks_on_device).first(k),
+                    .tiers = std::span<const placement::Tier>(picks_tiers).first(k)};
+                observe(ls);
+                if (trace != nullptr) {
+                    const perf::Scope tr(bd(), perf::Part::routing, perf::SubPart::routing_trace);
+                    trace->step(ls, placement::LayerTiming{});
+                }
+                if (p.session_index >= 0 && static_cast<std::size_t>(p.session_index) < sessions.size()) {
+                    MoeCounters& sc = sessions[static_cast<std::size_t>(p.session_index)].counters;
+                    sc.routed_picks += k;
+                    sc.hot_picks += k;
+                }
+                counters.routed_picks += k;
+                counters.hot_picks += k;
+            }
+            if (any) {
+                // The pending step's own end() tick already advanced decay by its tokens; this deferred tick only
+                // processes the observations just made (no new step elapsed), so it carries 0 tokens.
+                owed_tick = {.phase = p.phase, .tokens = 0, .session = p.request_number};
+                tick_owed = true;
+            }
+        }
+        if (run_deferred_tick && tick_owed) {
+            tick(owed_tick.phase, owed_tick.tokens, owed_tick.session);
+            tick_owed = false;
+        }
+    }
+
+    void drain_pending() { consume_pending(true); }
+
     // The Policy's observe and the Usage Profile's count of the pending layer: host-only, so they run while the
     // write gate is open.
     void observe(const placement::LayerStep& step) {
@@ -2260,6 +2410,7 @@ struct MoeStep::Impl {
     // § 10.2, Tick order: Policy::tick, HostCache::check, the pins, ExpertCache::apply, the duplicate flags,
     // HostCache::apply (its prefetches and cancels to the reader), then the heat copy for the waves.
     void tick(placement::Phase phase, std::uint32_t tokens, std::uint32_t session) {
+        tick_owed = false;
         const std::span<const placement::ExpertRef> now = host->transients();
         tick_transients.assign(now.begin(), now.end());
         const placement::Tick t{
@@ -2467,6 +2618,7 @@ struct MoeStep::Impl {
 
     void end_prompt(int s) {
         check_session(s, "end_prompt");
+        drain_pending();
         Session& x = sessions[static_cast<std::size_t>(s)];
         tick(placement::Phase::prefill, x.prompt_rows, x.number);
         x.prompt_rows = 0;
@@ -2560,8 +2712,15 @@ void MoeStep::end_prompt(int session) { impl_->end_prompt(session); }
 
 void MoeStep::reset(int session) {
     check_session(session, "reset");
+    impl_->drain_pending();
     impl_->reset_session(session);
 }
+
+void MoeStep::enqueue_picks(std::uint64_t fast_layers_mask) { impl_->enqueue_picks(fast_layers_mask); }
+
+void MoeStep::cq0_finished() { impl_->cq0_finished(); }
+
+void MoeStep::drain_pending() { impl_->drain_pending(); }
 
 void MoeStep::load_initial_experts(bool wait, std::function<void(const InitialLoadReport&)> done) {
     impl_->load_initial_experts(wait, std::move(done));
@@ -2609,10 +2768,14 @@ std::uint64_t MoeStep::layer_generation(int layer) const {
     return impl_->layer_gen[static_cast<std::size_t>(layer)];
 }
 
-MoeCounters MoeStep::counters() const { return impl_->counters; }
+MoeCounters MoeStep::counters() const {
+    impl_->consume_pending(false);
+    return impl_->counters;
+}
 
 MoeCounters MoeStep::counters(int session) const {
     check_session(session, "counters");
+    impl_->consume_pending(false);
     return impl_->sessions[static_cast<std::size_t>(session)].counters;
 }
 

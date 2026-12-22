@@ -24,6 +24,7 @@
 #include "ttiom/moe/moe_step.hpp"
 #include "ttiom/perf/breakdown.hpp"
 #include "ttiom/placement/policy.hpp"
+#include "ttiom/placement/trace.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 #include "ttiom/reader/reader.hpp"
 
@@ -48,7 +49,9 @@ inline constexpr std::uint16_t kColdSlot = 0xFFFF;
 
 struct MiniMoeRigOptions {
     bool fast_path = false;
-    bool drafter = false;  // the mini-GGUF's Drafter layer blk.2, MoeOptions::drafter, and drafter_layers 1
+    bool drafter = false;        // the mini-GGUF's Drafter layer blk.2, MoeOptions::drafter, and drafter_layers 1
+    bool learn_profile = false;  // keep read_only but not shipped_only, so UsageProfile::count records in memory
+    placement::TraceRecorder* trace = nullptr;  // optional routing trace; outlives the rig
 };
 
 class ScriptedPolicy final : public placement::Policy {

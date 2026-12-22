@@ -157,6 +157,9 @@ public:
     std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
         return at().fast_path_bindings(layer);
     }
+    void enqueue_picks(std::uint64_t mask) override { at().enqueue_picks(mask); }
+    void cq0_finished() override { at().cq0_finished(); }
+    void drain_pending() override { at().drain_pending(); }
 
 private:
     ttiom::dense::MoeHook& at() const { return chosen_ != nullptr ? *chosen_ : fallback_; }

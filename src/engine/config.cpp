@@ -162,8 +162,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"moe.skip.substitute", Kind::boolean, false},
         {"moe.skip.substitute_top", Kind::integer, 12, int32_min},
         {"moe.reproducible_tier", Kind::enumeration, "frozen", 0, 0, {"frozen", "host"}},
-        // Device-side Fast-path Layer routing toggle (015-QW4-PERF/MOE; Exact, default false until PICK-ACCOUNTING).
-        {"moe.fast_path", Kind::boolean, false},
+        // Device-side Fast-path Layer routing toggle (015-QW4-PERF/MOE; Exact, default on since PICK-ACCOUNTING).
+        {"moe.fast_path", Kind::boolean, true},
         {"cache.budget_mib", Kind::budget, "auto"},
         {"cache.reserve_mib", Kind::integer, 600},
         {"cache.write_kib", Kind::integer, 256, 1},

@@ -92,7 +92,7 @@ MiniMoeDeviceRig::MiniMoeDeviceRig(
         {.shipped = profile_path,
          .learned = profile_path.parent_path() / "unused.learned",
          .read_only = true,
-         .shipped_only = true,
+         .shipped_only = !o.learn_profile,
          .layers = static_cast<std::uint16_t>(kLayers),
          .experts = static_cast<std::uint16_t>(kExperts),
          .drafter_layers = static_cast<std::uint16_t>(o.drafter ? 1 : 0)})),
@@ -124,7 +124,7 @@ MiniMoeDeviceRig::MiniMoeDeviceRig(
     opts.breakdown = &bd;
     auto backend = ttiom::moe::make_backend(shape, *form, gguf, device_form, pool, cache_cfg, reader, host_cfg);
     step = ttiom::moe::testing::make(
-        std::move(backend), shape, std::move(pol), profile, nullptr, std::move(opts), host_budget);
+        std::move(backend), shape, std::move(pol), profile, o.trace, std::move(opts), host_budget);
     const ttiom::dense::Context ctx{
         .device = dense::device(),
         .decode_rows = kDecodeRows,

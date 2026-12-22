@@ -627,4 +627,124 @@ TEST_SUITE("golden") {
             check_equal_to_strata(s, host, placed, inject);
         }
     }
+
+    // 015-QW4-PERF/MOE/PICK-ACCOUNTING: the engine's 1-step-lag tick schedule vs zero-lag on a golden scenario's
+    // config/budgets/profile. A crafted decode step (96 CPU picks of one Cold expert of layer 0) promotes that expert
+    // at tick 0 when observed before tick 0, and the lagged schedule promotes nothing at tick 0 and the identical
+    // Promotion at tick 1 (fewer tokens than decay_tokens, so no decay).
+    TEST_CASE("1-step-lag Swap Tick schedule: zero-lag promotes at tick 0, lagged at tick 1") {
+        const std::vector<Scenario> all = scenarios();
+        const auto find_scenario = [&](const std::string& name) -> const Scenario& {
+            const auto it = std::find_if(all.begin(), all.end(), [&](const Scenario& s) { return s.name == name; });
+            REQUIRE_MESSAGE(it != all.end(), "missing golden scenario " << name);
+            return *it;
+        };
+        const auto initial_results = [](const Placement& p) {
+            std::vector<Result> out;
+            for (const Promotion& pr : p.cards.at(0).loads) {
+                out.push_back(
+                    {.id = pr.id,
+                     .status = Result::Status::done,
+                     .bytes = 0,
+                     .queue_ms = 0,
+                     .read_ms = 0,
+                     .upload_ms = 0});
+            }
+            for (const Prefetch& pf : p.host_loads) {  // the Host Cache fill landed
+                out.push_back(
+                    {.id = pf.id,
+                     .status = Result::Status::done,
+                     .bytes = 0,
+                     .queue_ms = 0,
+                     .read_ms = 0,
+                     .upload_ms = 0});
+            }
+            return out;
+        };
+        const auto make_tick = [](std::uint32_t tokens, std::span<const Result> results) {
+            return Tick{.phase = Phase::decode, .tokens = tokens, .results = results, .hints = {}};
+        };
+        constexpr std::uint32_t kTokens = 16;  // <= decode_rows (small step), < decay_tokens (no decay)
+        const auto craft = [&](const Budgets& budgets, Expert candidate) {
+            struct Crafted {
+                std::vector<Expert> experts;
+                std::vector<float> weights;
+                std::vector<std::uint8_t> on_device;
+                LayerStep step{};
+            };
+            Crafted out;
+            const std::size_t n = static_cast<std::size_t>(kTokens) * budgets.picks;
+            out.experts.assign(n, candidate);
+            out.weights.assign(n, 1.0F);
+            out.on_device.assign(n, 0U);
+            out.step = LayerStep{
+                .session = 1,
+                .phase = Phase::decode,
+                .pos = 0,
+                .tokens = kTokens,
+                .layer = 0,
+                .experts = out.experts,
+                .weights = out.weights,
+                .on_device = out.on_device};
+            return out;
+        };
+
+        SUBCASE("strata") {
+            const Scenario& s = find_scenario("decode");
+            Config c = parse_config(s.expected["config"]);
+            c.policy = "strata";
+            const Budgets budgets = budgets_of(s);
+            const UsageProfile profile = profile_of(s);
+            const std::unique_ptr<Policy> zero = make_policy(c);
+            const std::unique_ptr<Policy> lag = make_policy(c);
+            const Placement zp = zero->initial(budgets, profile);
+            const Placement lp = lag->initial(budgets, profile);
+            REQUIRE(zp.cards.at(0).slots == lp.cards.at(0).slots);
+            auto crafted = craft(budgets, /*candidate=*/348);  // decode's hottest Cold expert of layer 0
+            const std::vector<Result> results = initial_results(zp);
+            zero->observe(crafted.step);
+            const Decisions dz = zero->tick(make_tick(kTokens, results));
+            const Decisions el = lag->tick(make_tick(kTokens, results));
+            REQUIRE(dz.promote.size() == 1);
+            CHECK(dz.promote.front().layer == 0);
+            CHECK(dz.promote.front().expert == 348);
+            CHECK(el.promote.empty());
+            lag->observe(crafted.step);
+            const Decisions dl = lag->tick(make_tick(kTokens, {}));
+            REQUIRE(dl.promote.size() == 1);
+            CHECK(dl.promote.front() == dz.promote.front());
+        }
+
+        SUBCASE("tiered") {
+            const Scenario& s = find_scenario("tiered-admission");
+            Config c = parse_config(s.expected["config"]);
+            c.policy = "tiered";
+            const Budgets budgets = budgets_of(s);
+            const UsageProfile profile = profile_of(s);
+            const std::unique_ptr<Policy> zero = make_policy(c);
+            const std::unique_ptr<Policy> lag = make_policy(c);
+            auto* const tz = dynamic_cast<TieredPolicy*>(zero.get());
+            REQUIRE(tz != nullptr);
+            const Placement zp = zero->initial(budgets, profile);
+            const Placement lp = lag->initial(budgets, profile);
+            REQUIRE(tz->gates());
+            REQUIRE(zp.cards.at(0).slots == lp.cards.at(0).slots);
+            auto crafted = craft(budgets, /*candidate=*/21);  // tiered-admission's hottest Cold expert of layer 0
+            const std::vector<Result> results = initial_results(zp);
+            zero->observe(crafted.step);
+            const Decisions dz = zero->tick(make_tick(kTokens, results));
+            const Decisions el = lag->tick(make_tick(kTokens, results));
+            REQUIRE(dz.promote.size() == 1);
+            CHECK(dz.promote.front().layer == 0);
+            CHECK(dz.promote.front().expert == 21);
+            CHECK(el.promote.empty());
+            // Empty tick 0 is chunk-only: no reserve eviction, no tail prefetch (m.small_step is false).
+            CHECK(el.host_evict.empty());
+            CHECK(el.prefetch.empty());
+            lag->observe(crafted.step);
+            const Decisions dl = lag->tick(make_tick(kTokens, {}));
+            REQUIRE(dl.promote.size() == 1);
+            CHECK(dl.promote.front() == dz.promote.front());
+        }
+    }
 }

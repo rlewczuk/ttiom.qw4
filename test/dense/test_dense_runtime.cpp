@@ -503,6 +503,12 @@ public:
     bool is_fast_path(int layer) const override { return fast_layers.contains(layer); }
     int variants(int layer) const override { return fast_layers.contains(layer) ? 2 : 1; }
     void device_routed(int layer) override { r_.add("moe.device_routed", layer); }
+    void enqueue_picks(std::uint64_t mask) override {
+        r_.add("moe.enqueue_picks");
+        last_fast_mask = mask;
+    }
+    void cq0_finished() override { r_.add("moe.cq0_finished"); }
+    void drain_pending() override { r_.add("moe.drain_pending"); }
     std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
         if (!provide_bindings || !fast_layers.contains(layer)) {
             return std::nullopt;
@@ -531,6 +537,7 @@ public:
     std::size_t allocated_at_prepare = 0;
     std::set<int> fast_layers;
     bool provide_bindings = true;
+    std::uint64_t last_fast_mask = 0;
 
 private:
     ttnn::Tensor fast_slot_map_, fast_eligibility_, fast_picks_out_;
@@ -966,7 +973,11 @@ TEST_CASE("The hook contract with identity stages: call order and data over six 
         const Planned& p = steps[i];
         s.recorder.calls.clear();
         run_step(s, p.mode, p.rows, p.restart ? 0 : s.stack->position(), p.logits, 100 + i);
-        CHECK(s.recorder.calls == expected);
+        std::vector<std::string> want = expected;
+        if (p.restart) {
+            want.insert(want.begin(), "moe.drain_pending");  // Runtime::reset drains pending picks
+        }
+        CHECK(s.recorder.calls == want);
         if (i == 4) {  // the 1,000-row chunk leaves rows 1,000-2,047 of the chunk shape zero
             check_embed_rows(s, 2'048, tokens(1'000, 100 + i), 1'000);
         }
@@ -1275,7 +1286,9 @@ TEST_CASE("Open at 131,072 with no weights and no Engram hook: activation bounds
     recorder.rows = 1;
     recorder.x.clear();  // no layer ran: x_host() is all zeros
     stack->run(Step{.mode = Mode::Decode, .tokens = t, .start_pos = 0, .logits = Logits::Last});
-    CHECK(recorder.calls == expected_calls(false));
+    std::vector<std::string> want = expected_calls(false);
+    want.insert(want.begin(), "moe.drain_pending");  // Runtime::reset drains pending picks
+    CHECK(recorder.calls == want);
     CHECK(sink.calls == RecordingSink::expected(false));
     stack.reset();
 }
@@ -1430,7 +1443,10 @@ TEST_CASE("Fast-path Layers: 1-row Decode skips host routing and replays B_L v1;
     // 1-row Decode: fast layers call device_routed and replay B_L v1, no host route/cold/hot; others host-route.
     {
         const auto before = bd.totals();
-        run_local(Mode::Decode, 1, 0, Logits::None, 700);
+        [&] {
+            moe.last_fast_mask = 0;
+            run_local(Mode::Decode, 1, 0, Logits::None, 700);
+        }();
         const auto delta = bd.totals() - before;
         std::size_t host_layers = 0;
         for (int l = 0; l < kLayers; ++l) {
@@ -1451,6 +1467,29 @@ TEST_CASE("Fast-path Layers: 1-row Decode skips host routing and replays B_L v1;
         }
         CHECK(host_layers == static_cast<std::size_t>(kLayers - moe.fast_layers.size()));
         CHECK(delta.readbacks == host_layers);
+        // One enqueue_picks after segment H, carrying the fast-layer mask, before moe.end.
+        std::uint64_t want_mask = 0;
+        for (const int l : moe.fast_layers) {
+            want_mask |= std::uint64_t{1} << l;
+        }
+        CHECK(moe.last_fast_mask == want_mask);
+        CHECK(std::count(recorder.calls.begin(), recorder.calls.end(), "moe.enqueue_picks") == 1);
+        const auto enq = std::find(recorder.calls.begin(), recorder.calls.end(), "moe.enqueue_picks");
+        const auto end_it = std::find(recorder.calls.begin(), recorder.calls.end(), "moe.end");
+        REQUIRE(enq != recorder.calls.end());
+        REQUIRE(end_it != recorder.calls.end());
+        CHECK(enq < end_it);
+        for (const int l : moe.fast_layers) {
+            const std::string call = "moe.device_routed " + std::to_string(l);
+            CHECK(std::find(recorder.calls.begin(), enq, call) != enq);
+        }
+        CHECK(std::count(recorder.calls.begin(), recorder.calls.end(), "moe.cq0_finished") == 0);
+        // sample's Finish(cq0) reports cq0_finished once, after the run.
+        recorder.calls.clear();
+        (void)stack->sample(ttiom::dense::Sampling{.temperature = 0.0F}, 0);
+        CHECK(std::count(recorder.calls.begin(), recorder.calls.end(), "moe.cq0_finished") == 1);
+        REQUIRE(!recorder.calls.empty());
+        CHECK(recorder.calls.back() == "moe.cq0_finished");
     }
 
     // Multi-row Prefill forces the host path on every layer.
@@ -1465,6 +1504,7 @@ TEST_CASE("Fast-path Layers: 1-row Decode skips host routing and replays B_L v1;
             CHECK(has("moe.cold " + std::to_string(l)));
         }
         CHECK(delta.readbacks == static_cast<std::uint64_t>(kLayers));
+        CHECK(std::count(recorder.calls.begin(), recorder.calls.end(), "moe.enqueue_picks") == 0);
     }
 
     // An attached PointSink forces the host path even on a 1-row Decode.
@@ -1480,6 +1520,27 @@ TEST_CASE("Fast-path Layers: 1-row Decode skips host routing and replays B_L v1;
             CHECK(has("moe.cold " + std::to_string(l)));
             CHECK(has("moe.hot " + std::to_string(l)));
         }
+        CHECK(std::count(recorder.calls.begin(), recorder.calls.end(), "moe.enqueue_picks") == 0);
+    }
+
+    // A 1-row Score step is host-routed too.
+    {
+        run_local(Mode::Score, 1, 6, Logits::None, 703);
+        for (int l = 0; l < kLayers; ++l) {
+            CAPTURE(l);
+            CHECK_FALSE(has("moe.device_routed " + std::to_string(l)));
+            CHECK(has("moe.route " + std::to_string(l)));
+        }
+        CHECK(std::count(recorder.calls.begin(), recorder.calls.end(), "moe.enqueue_picks") == 0);
+    }
+
+    // A boundary reset drains pending picks through MoeHook::drain_pending().
+    {
+        run_local(Mode::Decode, 1, 7, Logits::None, 704);
+        CHECK(std::count(recorder.calls.begin(), recorder.calls.end(), "moe.enqueue_picks") == 1);
+        recorder.calls.clear();
+        stack->reset(0);
+        CHECK(std::count(recorder.calls.begin(), recorder.calls.end(), "moe.drain_pending") == 1);
     }
     dense_testing::set_breakdown(*stack, nullptr);
     stack.reset();
@@ -1511,6 +1572,7 @@ TEST_CASE("Fast-path Layers: 1-row Decode skips host routing and replays B_L v1;
             CHECK(has_call("moe.route " + std::to_string(l)));
             CHECK(has_call("moe.cold " + std::to_string(l)));
         }
+        CHECK_FALSE(has_call("moe.enqueue_picks"));
         CHECK(b.totals().readbacks == static_cast<std::uint64_t>(kLayers));
         st.reset();
     };

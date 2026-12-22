@@ -112,6 +112,9 @@ public:
     std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
         return inner_.fast_path_bindings(layer);
     }
+    void enqueue_picks(std::uint64_t mask) override { inner_.enqueue_picks(mask); }
+    void cq0_finished() override { inner_.cq0_finished(); }
+    void drain_pending() override { inner_.drain_pending(); }
 
 private:
     int R(const ttiom::dense::Step& s) const { return s.tokens.size() <= 32 ? 32 : chunk_; }

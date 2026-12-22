@@ -115,6 +115,7 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
             }
         }
         mo.moe.fast_path = spec.fast_path;
+        mo.learn_profile = true;
         raw->kit = moe::kit_or_skip(model, shape, mo);
         return raw->kit->step();
     };
@@ -173,7 +174,22 @@ struct DecodeRecord {
     std::vector<std::int32_t> fed;
     std::vector<std::int32_t> sampled;
     std::vector<std::uint64_t> hashes;
+    ttiom::MoeCounters total{};
+    ttiom::MoeCounters session{};
+    std::vector<std::vector<std::uint64_t>> profile;  // per layer, experts()
 };
+
+void check_counters_equal(const ttiom::MoeCounters& got, const ttiom::MoeCounters& want, bool compare_stall) {
+    CHECK(got.routed_picks == want.routed_picks);
+    CHECK(got.hot_picks == want.hot_picks);
+    CHECK(got.host_picks == want.host_picks);
+    CHECK(got.offline_picks == want.offline_picks);
+    CHECK(got.skipped_picks == want.skipped_picks);
+    CHECK(got.substituted_picks == want.substituted_picks);
+    if (compare_stall) {
+        CHECK(got.stall_ms == want.stall_ms);
+    }
+}
 
 // Reference or fast decode run over `steps` steps; the first `greedy` steps are generated greedily and feed the next
 // step's token, the remaining steps are fed `t::token(2, i)` (or `fed` when given by the reference run).
@@ -226,6 +242,12 @@ DecodeRecord run_decode(
     } else {
         CHECK(ttiom::dense::testing::fast_path_verified_layers(stack) == 0U);
     }
+    rec.total = fs->kit->step().counters();
+    rec.session = fs->kit->step().counters(0);
+    for (int l = 0; l < kLayers; ++l) {
+        const std::span<const std::uint64_t> c = fs->kit->profile().counts(static_cast<std::uint16_t>(l));
+        rec.profile.emplace_back(c.begin(), c.end());
+    }
     return rec;
 }
 
@@ -252,6 +274,17 @@ TEST_CASE("qwen4_fast_path_8k") {
         if (i < kGreedyTokens) {
             CHECK(got.sampled[ui] == ref.sampled[ui]);
         }
+    }
+    // 1,000-token accounting parity: every MoeCounters field (all-Hot: stall_ms 0) and all 40 x 256 profile counts.
+    check_counters_equal(got.total, ref.total, /*compare_stall=*/true);
+    check_counters_equal(got.session, ref.session, /*compare_stall=*/true);
+    CHECK(got.total.stall_ms == 0.0);
+    REQUIRE(got.profile.size() == static_cast<std::size_t>(kLayers));
+    REQUIRE(ref.profile.size() == static_cast<std::size_t>(kLayers));
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        REQUIRE(got.profile[static_cast<std::size_t>(l)].size() == static_cast<std::size_t>(kExperts));
+        CHECK(got.profile[static_cast<std::size_t>(l)] == ref.profile[static_cast<std::size_t>(l)]);
     }
 }
 
@@ -287,6 +320,9 @@ TEST_CASE("qwen4_fast_path_mixed") {
 
     struct Run {
         std::vector<std::vector<float>> logits;
+        ttiom::MoeCounters total{};
+        ttiom::MoeCounters session{};
+        std::vector<std::vector<std::uint64_t>> profile;
     };
     const auto run_sequence = [&](const StackSpec& spec, bool fast) {
         auto fs = open_stack(spec);
@@ -320,6 +356,12 @@ TEST_CASE("qwen4_fast_path_mixed") {
                     static_cast<std::uint64_t>(20 * (i + 1)));
             }
         }
+        out.total = fs->kit->step().counters();
+        out.session = fs->kit->step().counters(0);
+        for (int l = 0; l < kLayers; ++l) {
+            const std::span<const std::uint64_t> c = fs->kit->profile().counts(static_cast<std::uint16_t>(l));
+            out.profile.emplace_back(c.begin(), c.end());
+        }
         return out;
     };
     const Run ref = run_sequence(ref_spec, false);
@@ -329,6 +371,16 @@ TEST_CASE("qwen4_fast_path_mixed") {
         CAPTURE(i);
         REQUIRE(got.logits[i].size() == ref.logits[i].size());
         CHECK(std::memcmp(got.logits[i].data(), ref.logits[i].data(), ref.logits[i].size() * sizeof(float)) == 0);
+    }
+    // Mixed-residency accounting parity: counts and profile counts (stall_ms is wall time, skipped).
+    check_counters_equal(got.total, ref.total, /*compare_stall=*/false);
+    check_counters_equal(got.session, ref.session, /*compare_stall=*/false);
+    REQUIRE(got.profile.size() == static_cast<std::size_t>(kLayers));
+    REQUIRE(ref.profile.size() == static_cast<std::size_t>(kLayers));
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        REQUIRE(got.profile[static_cast<std::size_t>(l)].size() == static_cast<std::size_t>(kExperts));
+        CHECK(got.profile[static_cast<std::size_t>(l)] == ref.profile[static_cast<std::size_t>(l)]);
     }
 }
 

@@ -326,6 +326,20 @@ public:
     const ttnn::Tensor* slot_map() const override { return &slot_map_; }
     const ttnn::Tensor* eligibility() const override { return &eligibility_; }
     const ttnn::Tensor* picks_out() const override { return &picks_out_; }
+    bool copy_picks_out(std::span<std::byte> host) override {
+        constexpr std::size_t kPicksBytes =
+            static_cast<std::size_t>(kBackboneLayers) * kPicksOutWords * sizeof(std::uint32_t);
+        if (host.size() != kPicksBytes) {
+            throw std::invalid_argument("RealDeviceWork::copy_picks_out: invalid host buffer size");
+        }
+        ttnn::copy_to_host(
+            device_.mesh_command_queue(0),
+            picks_out_,
+            host.data(),
+            tt::tt_metal::BufferRegion(0, kPicksBytes),
+            /*blocking=*/false);
+        return true;
+    }
     void write_slot_map_row(int layer, std::span<const std::uint16_t> row) override {
         if (layer < 0 || layer >= kBackboneLayers || row.size() != static_cast<std::size_t>(kSlotMapExperts)) {
             throw std::invalid_argument("RealDeviceWork::write_slot_map_row: invalid layer or row size");

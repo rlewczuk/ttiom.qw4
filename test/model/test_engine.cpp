@@ -19,18 +19,24 @@
 #include <fstream>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <span>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "support/engine_run.hpp"
+#include "support/forward_backend.hpp"
 #include "support/model_run.hpp"
 #include "support/passage.hpp"
+#include "temp_dir.hpp"
 #include "test_paths.hpp"
 #include "ttiom/chat/chat.hpp"
 #include "ttiom/chat/format.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/grammar/grammar.hpp"
+#include "ttiom/placement/trace.hpp"
+#include "ttiom/placement/usage_profile.hpp"
 
 using nlohmann::json;
 namespace eng = ttiom::test::engine;
@@ -61,6 +67,53 @@ std::vector<json> diags(const eng::EngineRun& r, const char* key, const char* ph
 // run dir.
 constexpr auto kEngineDeadline = std::chrono::seconds(120);
 
+// After Decode windows, hides counters()/session_picks() from the engine so the Fast-path picks of a decode step stay
+// pending until DeviceBackend::save_profile() drains them (the request-end save is their first consumer).
+class SaveProfileProbe final : public eng::ForwardBackend {
+public:
+    explicit SaveProfileProbe(ttiom::engine::Backend& inner) : eng::ForwardBackend(inner), inner_ref_(inner) {}
+
+    void load_initial_experts(bool /*wait*/) override {
+        // Non-reproducible runs start the initial load asynchronously after `ready`; block so every expert is mapped
+        // before the request's decode steps and all layers are Fast-path eligible (profile stays writable).
+        ForwardBackend::load_initial_experts(true);
+    }
+    void window(std::span<const ttiom::engine::Part> parts) override {
+        ForwardBackend::window(parts);
+        for (const ttiom::engine::Part& p : parts) {
+            if (p.kind == ttiom::engine::PartKind::decode) {
+                suppress_ = true;
+            }
+        }
+    }
+    ttiom::engine::Counters counters() const override {
+        if (suppress_) {
+            return last_counters_;
+        }
+        last_counters_ = inner_ref_.counters();
+        return last_counters_;
+    }
+    ttiom::engine::Picks session_picks(std::int32_t session) const override {
+        if (suppress_) {
+            return last_picks_;
+        }
+        last_picks_ = inner_ref_.session_picks(session);
+        return last_picks_;
+    }
+    bool save_profile() override {
+        suppress_ = false;
+        return inner_ref_.save_profile();
+    }
+    void release() { suppress_ = false; }
+    ttiom::engine::Backend& inner_ref() { return inner_ref_; }
+
+private:
+    ttiom::engine::Backend& inner_ref_;
+    mutable bool suppress_ = false;
+    mutable ttiom::engine::Counters last_counters_{};
+    mutable ttiom::engine::Picks last_picks_{0, 0};
+};
+
 }  // namespace
 
 TEST_CASE("engine") {
@@ -75,7 +128,14 @@ TEST_CASE("engine") {
         {"temperature", 0},
         {"ignore_eos", true}};
     const eng::EngineRun r = eng::spawn_engine(
-        {"--model", model.string(), "--set", "memory.cap_mib=131072", "--set", "moe.host_fill=false"},
+        {"--model",
+         model.string(),
+         "--set",
+         "memory.cap_mib=131072",
+         "--set",
+         "moe.host_fill=false",
+         "--set",
+         "moe.fast_path=false"},
         {request},
         kept.dir,
         kEngineDeadline);
@@ -357,9 +417,18 @@ TEST_CASE("engine_repro_tier") {
 // only (steps + 1, 0 staging), and decode L2 writes are 0 per step.
 TEST_CASE("engine_fast_path") {
     std::cout << std::unitbuf;
-    std::vector<std::string> sets = q::kReproSets;
-    sets.emplace_back("moe.fast_path=true");
+    const std::vector<std::string> sets = q::kReproSets;
     const ttiom::engine::Config config = q::qwen4_engine_config(sets);
+    // Built before pin_step_thread() narrows this thread's affinity, as Config reads the process's CPUs there.
+    const ttiom::test::TempDir tmp;
+    const std::string trace_path = tmp.path("fast-path-save.trace");
+    const std::string learned_path = tmp.path("fast-path-save.profile");
+    const ttiom::engine::Config save_config = q::qwen4_engine_config(
+        {"context_length=8192",
+         "memory.cap_mib=32768",
+         "moe.host_fill=false",
+         "placement.trace=" + trace_path,
+         "placement.profile.learned=" + learned_path});
     q::pin_step_thread(config);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(300);
     const json request{
@@ -375,6 +444,11 @@ TEST_CASE("engine_fast_path") {
         CHECK_MESSAGE(d.wait_final("fp", std::max(left, std::chrono::seconds(1))), "no final for fp");
     });
     REQUIRE(r.code == 0);
+    std::ostringstream config_event_stream;
+    config.write_config_event(config_event_stream, 0.0);
+    const json config_event = json::parse(config_event_stream.str());
+    CHECK(config_event.at("config").at("moe.fast_path") == true);
+    CHECK(config_event.at("source").at("moe.fast_path") == "default");
     const json ready = ready_of(r.err);
     REQUIRE(ready.is_object());
     CHECK(ready.at("cache_slots") == 10240);
@@ -398,6 +472,92 @@ TEST_CASE("engine_fast_path") {
     REQUIRE(writes.is_object());
     MESSAGE("decode perf_writes: ", writes.dump());
     CHECK(writes.at("l2").get<double>() == 0.0);
+
+    // Request-end Usage Profile save (015-QW4-PERF/MOE/PICK-ACCOUNTING): with the probe hiding counters() and
+    // session_picks() after Decode windows, DeviceBackend::save_profile() is the first consumer of the last decode
+    // step's pending picks. Its drain must observe/count them, run the deferred zero-token Swap Tick, and flush the
+    // trace before the learned profile is saved.
+    {
+        SaveProfileProbe* probe = nullptr;
+        std::size_t fast_steps = 0, decode_ticks = 0, deferred_ticks = 0;
+        std::uint64_t routed = 0, own_routed = 0, learned_sum = 0;
+        int last_tick_phase = -1;
+        std::uint32_t last_tick_tokens = 1;
+        const json save_request{
+            {"type", "generate"},
+            {"id", "sp"},
+            {"text", "The capital of France is"},
+            {"max_tokens", 5},
+            {"temperature", 0},
+            {"ignore_eos", true}};
+        const q::EngineRun sr = q::run_engine(
+            save_config,
+            "engine fast_path save_profile",
+            [&](q::Driver& d) {
+                d.send(save_request);
+                const auto left =
+                    std::chrono::duration_cast<std::chrono::seconds>(deadline - std::chrono::steady_clock::now());
+                CHECK_MESSAGE(d.wait_final("sp", std::max(left, std::chrono::seconds(1))), "no final for sp");
+            },
+            [&](ttiom::engine::Backend& backend) {
+                auto* p = dynamic_cast<SaveProfileProbe*>(&backend);
+                REQUIRE(p != nullptr);
+                p->release();
+                const ttiom::engine::Counters c = p->inner_ref().counters();
+                const ttiom::engine::Picks own = p->inner_ref().session_picks(0);
+                routed = c.routed_picks;
+                own_routed = own.routed_picks;
+                CHECK(c.routed_picks > 0);
+                CHECK(c.hot_picks > 0);
+                CHECK(own_routed > 0);
+                const ttiom::placement::UsageProfile profile = ttiom::placement::UsageProfile::load(
+                    ttiom::placement::ProfileOptions{.shipped = learned_path, .read_only = true});
+                for (std::uint16_t l = 0; l < profile.layers(); ++l) {
+                    for (const std::uint64_t n : profile.counts(l)) {
+                        learned_sum += n;
+                    }
+                }
+                ttiom::placement::TraceReader reader(trace_path);
+                while (auto rec = reader.next()) {
+                    if (const auto* s = std::get_if<ttiom::placement::StepRecord>(&*rec)) {
+                        if (s->phase == ttiom::placement::Phase::decode && s->tokens == 1) {
+                            ++fast_steps;
+                        }
+                    } else if (const auto* t = std::get_if<ttiom::placement::TickRecord>(&*rec)) {
+                        if (t->phase == ttiom::placement::Phase::decode) {
+                            if (t->tokens == 0) {
+                                ++deferred_ticks;
+                            } else {
+                                ++decode_ticks;
+                            }
+                        }
+                        last_tick_phase = static_cast<int>(t->phase);
+                        last_tick_tokens = t->tokens;
+                    }
+                }
+            },
+            [&](ttiom::engine::Backend& inner) {
+                auto p = std::make_unique<SaveProfileProbe>(inner);
+                probe = p.get();
+                return p;
+            });
+        REQUIRE(sr.code == 0);
+        REQUIRE(probe != nullptr);
+        const json sf = q::final_of(sr.out, "sp");
+        REQUIRE(sf.is_object());
+        CHECK(sf.at("completion_tokens") == 5);
+        const json& sdec = sf.at("timings").at("breakdown").at("decode");
+        const auto ssteps = sdec.at("steps").get<std::uint64_t>();
+        CHECK(ssteps >= 1);
+        CHECK(sdec.at("fast_layers").get<double>() == 40.0);
+        CHECK(routed == learned_sum);
+        CHECK(own_routed > 0);
+        CHECK(fast_steps == ssteps * 40);
+        CHECK(decode_ticks == ssteps);
+        CHECK(deferred_ticks == 1);
+        CHECK(last_tick_phase == static_cast<int>(ttiom::placement::Phase::decode));
+        CHECK(last_tick_tokens == 0);
+    }
 }
 
 // QWEN-RUNS/PLACEMENT: all-Hot regression at 256k context, 1 Session, MXFP4, BFP8_b KV, every placement.* key and

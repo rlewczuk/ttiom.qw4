@@ -72,7 +72,7 @@ struct MoeOptions {
     // Cache holds, so the routed sum does not depend on its size. Only with reproducible or forced (else the
     // constructor throws std::invalid_argument).
     bool all_cold = false;
-    // moe.fast_path: enable Fast-path Layer eligibility (default false until PICK-ACCOUNTING).
+    // moe.fast_path: enable Fast-path Layer eligibility (engine default true; false here for direct users and tests).
     bool fast_path = false;
     // The Host Cache fill's end, once, on the fill thread; never once the step's destruction has begun.
     std::function<void(const HostCacheLoadReport&)> host_cache_loaded{};
@@ -155,11 +155,21 @@ public:
     void device_routed(int layer) override;
     const ttnn::Tensor* picks_out_tensor() const override;
     std::optional<dense::FastPathBindings> fast_path_bindings(int layer) const override;
+    // Fast-path picks (015-QW4-PERF/MOE/PICK-ACCOUNTING): one non-blocking CQ0 picks D2H after segment H, CQ0's
+    // Finish completion, and a boundary drain that consumes pending picks and runs the Swap Tick they owe.
+    // enqueue_picks is for a 1-row step only (std::logic_error otherwise); a still-active pending record is consumed
+    // first so no copy overwrites unconsumed bytes. drain_pending consumes pending picks (synchronizing CQ0 when
+    // cq0_finished() has not reported its Finish), observes/counts/traces them and runs the deferred Swap Tick once.
+    void enqueue_picks(std::uint64_t fast_layers_mask) override;
+    void cq0_finished() override;
+    void drain_pending() override;
     // Sessions are 0..31 (docs/architecture.md § 8.1); one outside throws std::out_of_range, as in begin().
     // The Session starts a new request: its next row takes the next request number; its prompt rows and
     // counters(session) are dropped, without a tick. A Session whose first row in a step is at position 0 is reset too.
+    // Drains pending Fast-path picks and their owed Swap Tick before the reset.
     void reset(int session);
-    // After a prompt's last prefill chunk (cancelled or not): one prefill tick of the Session's prompt rows.
+    // After a prompt's last prefill chunk (cancelled or not): one prefill tick of the Session's prompt rows, after
+    // draining pending Fast-path picks and their owed Swap Tick.
     void end_prompt(int session);
     void load_initial_experts(bool wait, std::function<void(const InitialLoadReport&)> done = {});
     ExpertCache& cache();  // after prepare(); std::logic_error before, and on the fakes
@@ -173,6 +183,9 @@ public:
     bool fast_layer(int layer) const;
     // Current host generation counter for Backbone layer (layer in 0..39; std::out_of_range outside).
     std::uint64_t layer_generation(int layer) const;
+    // Side effect (const, but device-facing): consumes pending Fast-path picks — synchronizing CQ0 when
+    // cq0_finished() has not reported its Finish — and feeds observe/UsageProfile/counters/trace, but deliberately
+    // runs no owed Swap Tick (that waits for the next end() tick or a boundary drain: reset/end_prompt/save_profile).
     MoeCounters counters() const;
     MoeCounters counters(int session) const;
     std::span<const placement::LayerTiming> last_step() const;  // per layer, of the last step that reached end()

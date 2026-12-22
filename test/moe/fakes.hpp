@@ -210,7 +210,11 @@ struct World {
     std::vector<ColdWrite> cold_writes;
     std::vector<SlotMapWrite> slot_map_writes;
     std::vector<std::array<std::uint32_t, 41>> eligibility_writes;
-    std::map<int, std::vector<float>> staging;  // per R: the Cold staging's host mirror
+    // FakeDeviceWork's opt-in picks DMA (PICK-ACCOUNTING): 40 × 64 B picks_out records, copied by copy_picks_out.
+    bool picks_dma = false;
+    std::vector<std::byte> picks_out = std::vector<std::byte>(40 * 64, std::byte{0});
+    std::vector<const std::byte*> picks_copy_hosts;  // copy_picks_out's host landing buffer, per copy
+    std::map<int, std::vector<float>> staging;       // per R: the Cold staging's host mirror
     std::vector<placement::Decisions> applied;
     std::vector<std::vector<cache::HostCopy>> applied_copies;  // FakeCache's apply, beside applied
     std::vector<placement::Decisions> host_applied;            // LoggingHost's apply
@@ -304,6 +308,9 @@ struct Driver {
     // MoeInput's alternates: alternates_n per row, alternate a's (expert, weight); none while alternates_n is 0.
     int alternates_n = 0;
     std::function<std::pair<int, float>(int layer, std::int64_t pos, int a)> alternate{};
+    // Layers in this mask skip the host phases (as a Fast-path Layer does) and the step calls enqueue_picks(mask)
+    // after the layers, before end.
+    std::uint64_t fast_mask = 0;
     std::vector<int> variants{};  // run and run_rows: route's return per layer, which hot gets
     void run(dense::Mode mode, std::int64_t start_pos, int rows);
     // A step with Step's per-row fields set from `rows`; row r's picks are picks(layer, rows[r].pos, j).

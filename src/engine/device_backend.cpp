@@ -790,7 +790,8 @@ public:
         }
     }
 
-    // Also on a cancel: MoeStep counts the prompt's rows until it (DEVICE plan decision 2).
+    // Also on a cancel: MoeStep counts the prompt's rows until it (DEVICE plan decision 2). MoeStep::end_prompt
+    // drains pending Fast-path picks and their owed Swap Tick before the prefill tick.
     void end_prompt(std::int32_t session, bool /*completed*/, std::int64_t /*prompt_tokens*/) override {
         check_session(session);
         check_uncommitted(session, "end_prompt");
@@ -1133,6 +1134,7 @@ public:
 
     Picks session_picks(std::int32_t session) const override {
         check_session(session);
+        // MoeStep::counters(session) internally consumes pending Fast-path picks (without a Swap Tick).
         const MoeCounters m = moe_->counters(session);
         return {
             .routed_picks = m.routed_picks,
@@ -1145,6 +1147,7 @@ public:
     }
 
     Counters counters() const override {
+        // MoeStep::counters() internally consumes pending Fast-path picks (without a Swap Tick).
         const MoeCounters m = moe_->counters();
         const ExpertCacheStats c = moe_->cache().stats();
         const reader::ReaderStats r = reader_->stats();
@@ -1255,6 +1258,8 @@ public:
     }
 
     bool save_profile() override {
+        // Consume any pending Fast-path picks (and run their owed Swap Tick) before flushing the trace and saving.
+        moe_->drain_pending();
         if (trace_) {
             trace_->flush();
         }
@@ -1661,10 +1666,10 @@ private:
 
     // reset's host side, also a restore's (006-CACHE/KV-IO spec § Restore step 1).
     void reset_host(std::int32_t session) {
+        moe_->reset(session);  // drains pending Fast-path picks (and their owed Swap Tick) before the reset
         if (trace_ && (p_.profile.read_only || p_.profile.shipped_only)) {
             trace_->flush();  // REQUESTS calls no save_profile() then, which flushes it otherwise
         }
-        moe_->reset(session);
         const auto u = static_cast<std::size_t>(session);
         last_row_[u] = -1;
         verify_pending_[u] = false;

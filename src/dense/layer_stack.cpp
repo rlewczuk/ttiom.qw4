@@ -436,6 +436,7 @@ Shape& Runtime::shape(int R) {
 }
 
 void Runtime::reset(int s) {
+    moe.drain_pending();
     state().reset(s);
     positions[static_cast<std::size_t>(s)] = 0;
     if (static_cast<std::size_t>(s) < drafter_sessions.size()) {
@@ -622,6 +623,7 @@ void Runtime::run(const Step& step) {
         const bool overlap_b =
             !replay && R > kDecodeRows && !sync_segments && s.scores.has_value() && rows >= kScoresReadRows;
         const bool decode_1row = R == kDecodeRows && rows == 1 && step.mode == Mode::Decode;
+        std::uint64_t fast_layers_mask = 0;
         for (int layer = 0; layer < moe_shape.backbone_layers; ++layer) {
             if (engram_layer(layer)) {
                 engram->upload(step, layer);
@@ -638,6 +640,7 @@ void Runtime::run(const Step& step) {
             const bool fast_path_layer = decode_1row && sink == nullptr && config.moe_fast_path &&
                                          moe.is_fast_path(layer) && moe.fast_path_bindings(layer).has_value();
             if (fast_path_layer) {
+                fast_layers_mask |= std::uint64_t{1} << layer;
                 if (config.moe_fast_path_verify) {
                     read_staging(s, rows);
                     perf::landed(bd, layer);
@@ -715,6 +718,9 @@ void Runtime::run(const Step& step) {
         const int h_variant = (R == kDecodeRows && (step.logits != Logits::None || step.head_logits)) ? 1 : 0;
         run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.backbone_layers, .variant = h_variant}, replay);
         perf::mark(bd, moe_shape.backbone_layers - 1, perf::Event::a_next_enqueued);
+        if (fast_layers_mask != 0) {
+            moe.enqueue_picks(fast_layers_mask);
+        }
         if (config.drafter_fill) {
             if (R == kDecodeRows) {
                 fill_decode_step(step, s, replay);
@@ -1335,6 +1341,7 @@ std::span<const float> LayerStack::logits() {
         const perf::Scope wait(runtime_->config.breakdown, perf::Part::device_h);
         tt::tt_metal::distributed::Finish(runtime_->device.mesh_command_queue(0));
     }
+    runtime_->moe.cq0_finished();
     if (runtime_->last_shape == nullptr) {
         return {};
     }
@@ -1364,6 +1371,7 @@ std::vector<int32_t> LayerStack::sample(std::span<const RowSample> entries) {
         const perf::Scope wait(r.config.breakdown, perf::Part::device_h);
         tt::tt_metal::distributed::Finish(r.device.mesh_command_queue(0));
     }
+    r.moe.cq0_finished();
     std::vector<int32_t> out(entries.size());
     if (!entries.empty()) {
         r.last_shape->program->head().sample(entries, reads, out);

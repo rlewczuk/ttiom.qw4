@@ -500,6 +500,16 @@ public:
     const ttnn::Tensor* slot_map() const override { return nullptr; }
     const ttnn::Tensor* eligibility() const override { return nullptr; }
     const ttnn::Tensor* picks_out() const override { return nullptr; }
+    bool copy_picks_out(std::span<std::byte> host) override {
+        if (!w_.picks_dma) {
+            return false;
+        }
+        w_.add("copy_picks_out");
+        REQUIRE(host.size() == w_.picks_out.size());
+        w_.picks_copy_hosts.push_back(host.data());
+        std::copy(w_.picks_out.begin(), w_.picks_out.end(), host.begin());
+        return true;
+    }
     void write_slot_map_row(int layer, std::span<const std::uint16_t> row) override {
         REQUIRE(row.size() == 256);
         SlotMapWrite w{.layer = layer, .row = {}};
@@ -1109,6 +1119,9 @@ void drive(Driver& d, const dense::Step& s, std::span<const std::int64_t> pos) {
     std::vector<std::int32_t> alts(static_cast<std::size_t>(rows) * m);
     std::vector<float> alt_w(alts.size());
     for (int layer = 0; layer < d.layers; ++layer) {
+        if ((d.fast_mask & (std::uint64_t{1} << layer)) != 0) {
+            continue;  // a Fast-path Layer: device-routed, no host phases
+        }
         for (int r = 0; r < rows; ++r) {
             for (int j = 0; j < kK; ++j) {
                 p[(r * kK) + j] = d.picks(layer, pos[r], j);
@@ -1142,6 +1155,9 @@ void drive(Driver& d, const dense::Step& s, std::span<const std::int64_t> pos) {
             d.after_cold(layer);
         }
         d.step.combine(dev, out);
+    }
+    if (d.fast_mask != 0) {
+        d.step.enqueue_picks(d.fast_mask);
     }
     d.step.end(s);
 }

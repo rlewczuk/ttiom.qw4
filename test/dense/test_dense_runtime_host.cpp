@@ -220,6 +220,10 @@ TEST_CASE("Hook defaults: MoeHook fast-path methods are non-fast and null") {
         CHECK_FALSE(moe.fast_path_bindings(l).has_value());
     }
     CHECK(moe.picks_out_tensor() == nullptr);
+    CHECK_NOTHROW(moe.enqueue_picks(0));
+    CHECK_NOTHROW(moe.enqueue_picks((std::uint64_t{1} << 39) | 1U));
+    CHECK_NOTHROW(moe.cq0_finished());
+    CHECK_NOTHROW(moe.drain_pending());
 }
 
 TEST_CASE("check_config: sessions outside [1, 32] throw, 2 to 32 pass") {

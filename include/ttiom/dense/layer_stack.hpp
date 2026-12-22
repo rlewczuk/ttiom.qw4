@@ -146,6 +146,13 @@ public:
     virtual const ttnn::Tensor* picks_out_tensor() const { return nullptr; }
     // Device tensors for route_topk inside Router::run, nullopt when this hook or layer is host-routed.
     virtual std::optional<FastPathBindings> fast_path_bindings(int /*layer*/) const { return std::nullopt; }
+    // Fast-path Layers (015-QW4-PERF/MOE/PICK-ACCOUNTING): after segment H is enqueued, the step's Backbone mask of
+    // Fast-path Layers (non-zero only on a 1-row Decode with Fast-path Layers). The hook may enqueue one non-blocking
+    // CQ0 picks D2H; cq0_finished() reports that CQ0's Finish has completed since, and drain_pending() consumes any
+    // pending picks at a request boundary (including the Swap Tick it owes).
+    virtual void enqueue_picks(std::uint64_t /*fast_layers_mask*/) {}
+    virtual void cq0_finished() {}
+    virtual void drain_pending() {}
 };
 
 class EngramHook : public Hook {
