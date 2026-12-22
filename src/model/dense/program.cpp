@@ -45,7 +45,8 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
         .qsa_score_fp32 = recipe.qsa_score_fp32(),
         .gdn_fuse = recipe.gdn_fuse(),
         .host_head_bf16 = recipe.host_head_bf16(),
-        .moe_fast_path = recipe.moe_fast_path()},
+        .moe_fast_path = recipe.moe_fast_path(),
+        .router_fused = recipe.router_fused()},
     head_row_(shape.R) {
     const auto r = static_cast<std::uint32_t>(shape.R);
     tables_.add("positions", {r});

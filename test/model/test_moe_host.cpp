@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <numeric>
 #include <stdexcept>
@@ -21,10 +22,13 @@
 #include "dense/metrics.hpp"
 #include "model/dense/args.hpp"
 #include "model/dense/ffn_stages.hpp"
+#include "model/dense/router_weight.hpp"
 #include "model/model.hpp"
 #include "model/golden.hpp"
+#include "ops/dense_stream/plan.hpp"
 #include "real_config.hpp"
 #include "ttiom/dense/step.hpp"
+#include "ttiom/ops/router_proj.hpp"
 
 namespace {
 
@@ -61,6 +65,35 @@ std::vector<std::int32_t> ranked(std::span<const float> p) {
 
 bool within(float got, float want, double rel) {
     return std::abs(static_cast<double>(got) - want) <= rel * std::abs(static_cast<double>(want));
+}
+
+ttiom::ops::DenseStreamDeviceInfo p150a_device() {
+    ttiom::ops::DenseStreamDeviceInfo info;
+    info.banks = 8;
+    info.grid_x = 11;
+    info.grid_y = 10;
+    info.l1_available_bytes = 1350ULL << 10;
+    info.optimal_dram_workers = {{0, 0}, {0, 2}, {0, 4}, {0, 6}, {10, 1}, {10, 3}, {10, 5}, {10, 7}};
+    return info;
+}
+
+std::vector<std::byte> tagged_tiles(std::size_t count, std::size_t tile_bytes, std::uint32_t base_tag) {
+    std::vector<std::byte> out(count * tile_bytes, std::byte{0});
+    for (std::size_t t = 0; t < count; ++t) {
+        const std::uint32_t tag = base_tag + static_cast<std::uint32_t>(t);
+        std::memcpy(out.data() + t * tile_bytes, &tag, sizeof(tag));
+        const std::uint32_t tail = 0xA5000000U ^ tag;
+        std::memcpy(out.data() + (t + 1) * tile_bytes - sizeof(tail), &tail, sizeof(tail));
+    }
+    return out;
+}
+
+std::pair<std::uint32_t, std::uint32_t> tile_tag(
+    const std::vector<std::byte>& buf, std::size_t tile_index, std::size_t tile_bytes) {
+    std::uint32_t tag = 0, tail = 0;
+    std::memcpy(&tag, buf.data() + tile_index * tile_bytes, sizeof(tag));
+    std::memcpy(&tail, buf.data() + (tile_index + 1) * tile_bytes - sizeof(tail), sizeof(tail));
+    return {tag, tail};
 }
 
 }  // namespace
@@ -147,6 +180,82 @@ TEST_SUITE("host") {
                 }
             }
         }
+    }
+
+    TEST_CASE("merge_router_weight_tile_bytes merges and packs BF16 and BFP8_b tiles exactly") {
+        for (const ttnn::DataType dtype : {ttnn::DataType::BFLOAT16, ttnn::DataType::BFLOAT8_B}) {
+            CAPTURE(dtype);
+            const auto plan = ttiom::ops::plan_router_proj(2048, 288, p150a_device(), {}, dtype);
+            const std::size_t tile_bytes = ttiom::ops::router_proj_weight_tile_bytes(plan.weight_format);
+            const std::size_t kt = plan.kt;
+            const auto router = tagged_tiles(kt * 8, tile_bytes, 1000U);
+            const auto gate = tagged_tiles(kt, tile_bytes, 5000U);
+            const auto packed = ttiom::models::qwen4::merge_router_weight_tile_bytes(router, gate, dtype, plan);
+            REQUIRE(packed.size() == kt * 9 * tile_bytes);
+
+            // Independent expectation: destination tile (bank, worker, n, j) holds logical tile (k, n).
+            for (std::uint32_t cid = 0; cid < plan.total_cores; ++cid) {
+                const std::uint32_t b = plan.core_bank[cid];
+                const std::uint32_t base_t = plan.core_bank_tile_base[cid];
+                for (std::uint32_t n = 0; n < plan.nt; ++n) {
+                    for (std::uint32_t j = 0; j < plan.kt_per_worker; ++j) {
+                        const std::uint32_t t = base_t + n * plan.kt_per_worker + j;
+                        const std::uint32_t r_sh = t / plan.kt_per_bank;
+                        const std::uint32_t c_sh = t % plan.kt_per_bank;
+                        const std::size_t dst = std::size_t{r_sh} * plan.kt + b * plan.kt_per_bank + c_sh;
+                        const std::uint32_t k = plan.core_k_start[cid] + j;
+                        const std::uint32_t want_tag = n < 8U ? 1000U + k * 8U + n : 5000U + k;
+                        const auto [tag, tail] = tile_tag(packed, dst, tile_bytes);
+                        CHECK(tag == want_tag);
+                        CHECK(tail == (0xA5000000U ^ want_tag));
+                    }
+                }
+            }
+
+            // In-place unpack recovers the logical [kt, 9] row-major merge.
+            auto unpacked = packed;
+            ttiom::ops::unpack_router_proj_weight_inplace(unpacked, tile_bytes, plan);
+            for (std::uint32_t k = 0; k < kt; ++k) {
+                for (std::uint32_t n = 0; n < 9U; ++n) {
+                    const std::uint32_t want_tag = n < 8U ? 1000U + k * 8U + n : 5000U + k;
+                    const auto [tag, tail] = tile_tag(unpacked, std::size_t{k} * 9U + n, tile_bytes);
+                    CHECK(tag == want_tag);
+                    CHECK(tail == (0xA5000000U ^ want_tag));
+                }
+            }
+        }
+    }
+
+    TEST_CASE("merge_router_weight_tile_bytes rejects invalid dtype, plan and byte sizes") {
+        const auto plan = ttiom::ops::plan_router_proj(2048, 288, p150a_device());
+        const std::size_t bf16_tile = ttiom::ops::router_proj_weight_tile_bytes(plan.weight_format);
+        const std::size_t kt = plan.kt;
+        const auto router = tagged_tiles(kt * 8, bf16_tile, 1U);
+        const auto gate = tagged_tiles(kt, bf16_tile, 9000U);
+
+        CHECK_THROWS_AS(
+            ttiom::models::qwen4::merge_router_weight_tile_bytes(router, gate, ttnn::DataType::FLOAT32, plan),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            ttiom::models::qwen4::merge_router_weight_tile_bytes(router, gate, ttnn::DataType::BFLOAT4_B, plan),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            ttiom::models::qwen4::merge_router_weight_tile_bytes(router, gate, ttnn::DataType::BFLOAT8_B, plan),
+            std::invalid_argument);
+        auto short_router = router;
+        short_router.resize(short_router.size() - bf16_tile);
+        CHECK_THROWS_AS(
+            ttiom::models::qwen4::merge_router_weight_tile_bytes(short_router, gate, ttnn::DataType::BFLOAT16, plan),
+            std::invalid_argument);
+        auto short_gate = gate;
+        short_gate.resize(short_gate.size() - 4);
+        CHECK_THROWS_AS(
+            ttiom::models::qwen4::merge_router_weight_tile_bytes(router, short_gate, ttnn::DataType::BFLOAT16, plan),
+            std::invalid_argument);
+        const ttiom::ops::RouterProjPlan empty{};
+        CHECK_THROWS_AS(
+            ttiom::models::qwen4::merge_router_weight_tile_bytes(router, gate, ttnn::DataType::BFLOAT16, empty),
+            std::invalid_argument);
     }
 
     TEST_CASE("pick_rows refuses an expert count outside [0, 256]") {

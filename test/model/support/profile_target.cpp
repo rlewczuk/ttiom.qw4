@@ -89,6 +89,7 @@ ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMo
         .qsa_score_fp32 = o.qsa_score_fp32,
         .gdn_fuse = o.gdn_fuse,
         .moe_fused_experts = o.fused_experts,
+        .router_fused = o.router_fused,
         .moe_fast_path = true};
     fo.moe = [&](const GgufSet& model) -> ttiom::dense::MoeHook& {
         // GR's moe_shape() from a host-only Recipe (no load), as qwen4_moe_all_hot.
@@ -130,14 +131,17 @@ void Qwen4Target::reset(int session) {
     kit_->step().reset(session);
 }
 
-// A zero point at P: the GDN states, conv rows, Engram conv history and QSA index-key tails are zeros; the QSA
-// rows below P keep what they hold.
+// A zero state at P: the QSA rows [0, P), the GDN states, conv rows, Engram conv history and QSA index-key tails
+// are zeros. Fresh device memory is not zeroed, so leaving the QSA rows as they were would let the attention read
+// arbitrary bits (non-finite outputs).
 void Qwen4Target::jump(int session, std::int64_t P, std::span<const std::int32_t> ids) {
     reset(session);
     if (P == 0) {
         return;
     }
-    const auto policy = ttiom::engine::KvPolicy::device(full_->recipe().session_state().kv_io().format());
+    q::KvIo& io = full_->recipe().session_state().kv_io();
+    io.zero_rows(session, 0, P);
+    const auto policy = ttiom::engine::KvPolicy::device(io.format());
     full_->stack().restore(session, P, std::vector<std::byte>(policy.point_bytes(P)));
     const std::int64_t h = std::min<std::int64_t>(history_, P);
     full_->engram().seed(session, P, ids.subspan(static_cast<std::size_t>(P - h), static_cast<std::size_t>(h)));
@@ -184,6 +188,10 @@ void Qwen4Target::load(
     full_->engram().seed(session, P, ids.subspan(static_cast<std::size_t>(P - h), static_cast<std::size_t>(h)));
 }
 
+std::size_t Qwen4Target::rows_bytes(std::int64_t first, std::int64_t end) const {
+    return kv_policy_like().rows_bytes(first, end);
+}
+
 bool Qwen4Target::qsa_fused() const { return full_->recipe().qsa_fused(); }
 
 bool Qwen4Target::qsa_score_fp32() const { return full_->recipe().qsa_score_fp32(); }
@@ -211,6 +219,10 @@ ttiom::engine::KvPolicy Qwen4Target::kv_policy(std::int64_t P) const {
         throw std::invalid_argument(
             "qwen4: a Session is handed over at a position in whole 32-row groups, not " + std::to_string(P));
     }
+    return kv_policy_like();
+}
+
+ttiom::engine::KvPolicy Qwen4Target::kv_policy_like() const {
     return ttiom::engine::KvPolicy::device(full_->recipe().session_state().kv_io().format());
 }
 

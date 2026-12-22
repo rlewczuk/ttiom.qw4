@@ -353,6 +353,38 @@ TEST_SUITE("qwen4-config") {
         CHECK_FALSE(ttiom::dense::Config{}.gr_deferred_norm);
     }
 
+    TEST_CASE("qwen4.router.fused: default true, accepts bool, rejects non-bool, Reproducible Mode forces nothing") {
+        const Config d = qwen_config({});
+        CHECK(d.get_bool("qwen4.router.fused"));
+        CHECK(d.source("qwen4.router.fused") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.router.fused"] == true);
+        CHECK(de["source"]["qwen4.router.fused"] == "default");
+
+        const Config t = qwen_config({"qwen4.router.fused=true"});
+        CHECK(t.get_bool("qwen4.router.fused"));
+        CHECK(t.source("qwen4.router.fused") == Source::set);
+
+        const Config f = qwen_config({"qwen4.router.fused=false"});
+        CHECK_FALSE(f.get_bool("qwen4.router.fused"));
+        CHECK(f.source("qwen4.router.fused") == Source::set);
+        const json fe = event_of(f);
+        CHECK(fe["config"]["qwen4.router.fused"] == false);
+        CHECK(fe["source"]["qwen4.router.fused"] == "set");
+
+        for (const char* bad : {"yes", "1", "0", "abc"}) {
+            CAPTURE(bad);
+            const ConfigError e = error_of([&] { (void)qwen_config({std::string("qwen4.router.fused=") + bad}); });
+            CHECK(e.key() == "qwen4.router.fused");
+            CHECK(std::string(e.what()) == "qwen4.router.fused: must be true or false");
+        }
+
+        const Config r = qwen_config({"reproducible=true"});
+        CHECK(r.get_bool("qwen4.router.fused"));
+        CHECK(r.source("qwen4.router.fused") == Source::default_value);
+        CHECK(ttiom::dense::Config{}.router_fused);
+    }
+
     TEST_CASE("qwen4.qsa.fused: default false, accepts bool, rejects non-bool, Reproducible Mode forces nothing") {
         const Config d = qwen_config({});
         CHECK_FALSE(d.get_bool("qwen4.qsa.fused"));

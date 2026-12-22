@@ -52,7 +52,7 @@ struct Config {
     int sweep_tokens = 0;
     // Qwen4 stage precision (qwen4.fp32), QSA KV format (qwen4.kv_format), fused GR toggle (qwen4.gr.fused),
     // deferred-norm GR toggle (qwen4.gr.deferred_norm), fused QSA toggle (qwen4.qsa.fused), FP32 QSA scores on the
-    // fused decode path (qwen4.qsa.score_fp32), fused GDN 32-row parts
+    // fused decode path (qwen4.qsa.score_fp32), fused router toggle (qwen4.router.fused), fused GDN 32-row parts
     // (qwen4.gdn_fuse), and Drafter head
     // vocabulary prefix (qwen4.drafter.head_vocab; 0: full vocabulary), populated from engine::Config.
     std::string fp32 = "hc,qsa,indexer,router";
@@ -61,6 +61,7 @@ struct Config {
     bool gr_deferred_norm = false;
     bool qsa_fused = false;
     bool qsa_score_fp32 = false;
+    bool router_fused = true;
     std::string gdn_fuse = "proj,gates,norm";
     bool moe_fused_experts = true;
     int drafter_head_vocab = 0;

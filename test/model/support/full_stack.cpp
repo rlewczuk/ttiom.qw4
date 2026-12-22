@@ -226,6 +226,9 @@ FullStack::FullStack(const FullStackOptions& o) {
     if (o.moe_fused_experts.has_value()) {
         config_.moe_fused_experts = *o.moe_fused_experts;
     }
+    if (o.router_fused.has_value()) {
+        config_.router_fused = *o.router_fused;
+    }
     if (o.moe_fast_path.has_value()) {
         config_.moe_fast_path = *o.moe_fast_path;
     }

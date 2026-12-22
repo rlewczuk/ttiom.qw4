@@ -782,6 +782,14 @@ ttiom_add_test(NAME qwen4_layers_fast_fp32_none COMMAND test_qwen4_layers --test
 ttiom_add_test(NAME qwen4_layers_full COMMAND test_qwen4_layers --test-suite=full
                LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 set_property(TEST qwen4_layers_full APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_TRACE_ALLOC_TRACKING=set:1)
+# qwen4_router_picks_8k (model, suite router_picks_8k): qwen4.router.fused=true vs false top-8 router pick parity on
+# recorded rows: one unfused 8K prefill + decode records the 40 layers' router input rows (ffn_x) and probs, then both
+# routers replay those rows (the unfused replay is asserted bitwise equal to the decode); prints flip/set-change
+# rates, worst crossed-expert margins and maximum |Δ| prob/logit (0 non-near-tie flips). Opt-in for ROUTER-FUSE's AC4
+# evidence. Run alone:
+#   scripts/device-run --device --ram --wait 1800 --timeout 1800 -- ctest --test-dir build -R '^qwen4_router_picks_8k$'
+ttiom_add_test(NAME qwen4_router_picks_8k COMMAND test_qwen4_layers --test-suite=router_picks_8k
+               LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL)
 # MOE-WIDE-COMPACT: 1x4 Score Window and 4x4 multi-Session step on real Qwen4 weights (MXFP4 MoeStep, all 10,240
 # experts Hot, 281 captures in 256 MiB trace region): every layer picks a compact bucket (> 1 where distinct > 8) and
 # logits are bitwise equal to the same step forced onto the scan. Run alone:

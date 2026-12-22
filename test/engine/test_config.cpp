@@ -232,6 +232,7 @@ const std::set<std::string> engine_keys = {
     "qwen4.fp32",
     "qwen4.gr.fused",
     "qwen4.gr.deferred_norm",
+    "qwen4.router.fused",
     "qwen4.qsa.fused",
     "qwen4.qsa.score_fp32",
     "qwen4.gdn_fuse",
@@ -842,6 +843,38 @@ TEST_SUITE("config") {
         const auto p_off = ttiom::engine::device_params(with_sets({"model=/m.gguf", "moe.fast_path=false"}));
         CHECK_FALSE(p_off.dense.moe_fast_path);
         CHECK_FALSE(p_off.moe.fast_path);
+    }
+
+    TEST_CASE("qwen4.router.fused: true by default, bool override, threads to dense::Config") {
+        const Config d = with_sets({});
+        CHECK(d.get_bool("qwen4.router.fused"));
+        CHECK(d.source("qwen4.router.fused") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.router.fused"] == true);
+        CHECK(de["source"]["qwen4.router.fused"] == "default");
+
+        const Config t = with_sets({"qwen4.router.fused=false"});
+        CHECK_FALSE(t.get_bool("qwen4.router.fused"));
+        CHECK(t.source("qwen4.router.fused") == Source::set);
+        const json te = event_of(t);
+        CHECK(te["config"]["qwen4.router.fused"] == false);
+        CHECK(te["source"]["qwen4.router.fused"] == "set");
+
+        for (const char* bad :
+             {"qwen4.router.fused=yes", "qwen4.router.fused=1", "qwen4.router.fused=0", "qwen4.router.fused=abc"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "qwen4.router.fused");
+        }
+
+        const Config r = with_sets({"reproducible=true"});
+        CHECK(r.get_bool("qwen4.router.fused"));
+        CHECK(r.source("qwen4.router.fused") == Source::default_value);
+
+        const auto p_default = ttiom::engine::device_params(with_sets({"model=/m.gguf"}));
+        CHECK(p_default.dense.router_fused);
+        const auto p_off = ttiom::engine::device_params(with_sets({"model=/m.gguf", "qwen4.router.fused=false"}));
+        CHECK_FALSE(p_off.dense.router_fused);
+        CHECK(ttiom::dense::Config{}.router_fused);
     }
 
     TEST_CASE("qwen4.fp32 and qwen4.kv_format reach the dense config directly") {

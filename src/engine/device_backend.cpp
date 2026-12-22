@@ -234,6 +234,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.gr_deferred_norm = c.get_bool("qwen4.gr.deferred_norm");
     p.dense.qsa_fused = c.get_bool("qwen4.qsa.fused");
     p.dense.qsa_score_fp32 = c.get_bool("qwen4.qsa.score_fp32");
+    p.dense.router_fused = c.get_bool("qwen4.router.fused");
     p.dense.gdn_fuse = c.get_string("qwen4.gdn_fuse");
     p.dense.moe_fused_experts = c.get_bool("moe.fused_experts");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
@@ -438,7 +439,8 @@ std::string kv_identity(
     bool moe_fused_experts,
     std::string_view fp32,
     std::string_view dense_plan,
-    bool qsa_score_fp32) {
+    bool qsa_score_fp32,
+    bool router_fused) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
     lines.reserve(main.shard_count() + 7);
@@ -475,6 +477,7 @@ std::string kv_identity(
     if (const std::string non_exact = models::qwen4::GdnFuse::parse(gdn_fuse).non_exact_str(); !non_exact.empty()) {
         lines.push_back("gdn_fuse=" + non_exact);
     }
+    lines.push_back(std::string("router_fused=") + (router_fused ? "1" : "0"));
     lines.push_back(std::string("moe_fused_experts=") + (moe_fused_experts ? "1" : "0"));
     if (!dense_plan.empty()) {
         lines.push_back("dense_plan=" + std::string(dense_plan));
@@ -1434,7 +1437,8 @@ private:
                 p_.dense.moe_fused_experts,
                 p_.dense.fp32,
                 stack_->memory().dense_plan_digest,
-                p_.dense.qsa_score_fp32);
+                p_.dense.qsa_score_fp32,
+                p_.dense.router_fused);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),

@@ -62,6 +62,9 @@ RouterProjPlan plan_router_proj(
     ttnn::DataType w_dtype = ttnn::DataType::BFLOAT16,
     ttnn::DataType out_dtype = ttnn::DataType::FLOAT32);
 
+// Bytes per 32x32 TILE of a router_proj weight: 2,048 for BF16, 1,088 for BFP8_b; other formats invalid_argument.
+std::size_t router_proj_weight_tile_bytes(WeightFormat format);
+
 // Worker-contiguous K-sharded WIDTH_SHARDED DRAM memory config for w_packed with logical shape [1, 1, N, K]
 // and shard shape {N, K / banks} across all DRAM banks (zero padding).
 tt::tt_metal::MemoryConfig router_proj_weight_memory_config(const RouterProjPlan& plan, ttnn::MeshDevice& dev);

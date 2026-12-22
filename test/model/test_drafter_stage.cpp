@@ -248,6 +248,7 @@ void run_drafter_per_layer(std::string_view set_name, std::int64_t from_state) {
     ShapeEnv env{.device = td::device(), .R = 32, .config = cfg, .rows = 0, .step = 0};
     q::Program backbone(env, recipe);
     q::DrafterProgram drafter(env, recipe, backbone);
+    CHECK_FALSE(drafter.buffers().handoff.router_reads_l1);
     const std::vector<int> no_engram;
     SegmentHooks hooks(moe, nullptr, env, backbone, no_engram);
 

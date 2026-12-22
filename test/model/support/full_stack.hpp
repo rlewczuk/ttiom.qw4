@@ -84,6 +84,7 @@ struct FullStackOptions {
     std::optional<bool> qsa_score_fp32{};     // dense::Config::qsa_score_fp32; nullopt: TTIOM_QSA_SCORE_FP32 == "1"
     std::optional<std::string> gdn_fuse{};    // dense::Config::gdn_fuse; nullopt: TTIOM_GDN_FUSE or Config default
     std::optional<bool> moe_fused_experts{};  // dense::Config::moe_fused_experts; nullopt: Config default (true)
+    std::optional<bool> router_fused{};       // dense::Config::router_fused; nullopt: Config default (true)
     std::optional<bool> moe_fast_path{};      // dense::Config::moe_fast_path; nullopt: Config default (false)
     std::optional<bool> moe_fast_path_verify{};  // dense::Config::moe_fast_path_verify; nullopt: Config default (false)
     std::optional<int> drafter_head_vocab{};

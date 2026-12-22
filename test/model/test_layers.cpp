@@ -16,6 +16,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -32,19 +33,29 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/distributed.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
+#include <ttnn/operations/core/core.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
+#include "dense/runtime.hpp"
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
 #include "devexp/testing.hpp"
 #include "device_fixture.hpp"
+#include "full_stack.hpp"
 #include "layer_drivers.hpp"
 #include "model/dense/kv_io.hpp"
+#include "model/dense/program.hpp"
 #include "model/dense/session_state.hpp"
 #include "model/fp32.hpp"
 #include "moe_step_kit.hpp"
+#include "profile_target.hpp"
+#include "router_parity.hpp"
 #include "temp_dir.hpp"
+#include "test_paths.hpp"
 #include "transients.hpp"
 #include "ttiom/dense/device.hpp"
 
@@ -443,6 +454,144 @@ void check_capture_allocations(const ttiom::test::dense::AllocationLog& log, con
     }
 }
 
+void finish_device(const ttnn::Tensor& tensor) {
+    tt::tt_metal::distributed::Finish(tensor.device()->mesh_command_queue(0));
+}
+
+// Writes one row of values (bf16 rounding as the model's activations) into row 0 of a [1,1,R,W] tensor.
+void write_tensor_row(ttnn::Tensor& tensor, std::span<const float> row) {
+    const auto shape = tensor.logical_shape();
+    const auto R = static_cast<std::size_t>(shape[-2]), cols = static_cast<std::size_t>(shape[-1]);
+    REQUIRE(row.size() == cols);
+    std::vector<float> host(R * cols, 0.0f);
+    std::copy(row.begin(), row.end(), host.begin());
+    std::vector<bfloat16> values(host.begin(), host.end());
+    ttnn::Tensor h = ttnn::Tensor::from_vector(std::move(values), tensor.tensor_spec());
+    ttnn::copy_to_device(h, tensor);
+    finish_device(tensor);
+}
+
+// The router's probs and logits for every Backbone layer on one recorded ffn_x row each (a 1-row decode), in the
+// stack's configured router mode (fused or not).
+t::RouterPickSink::Inputs eval_router_rows(
+    ttiom::dense::LayerStack& stack, int layers, const std::map<int, std::vector<float>>& rows) {
+    std::vector<std::int32_t> tok(1, 0);
+    const ttiom::dense::Step step{
+        ttiom::dense::Mode::Decode, std::span<const std::int32_t>(tok), 0, ttiom::dense::Logits::None};
+    q::Program& program = ttiom::dense::detail::program(stack, 32);
+    program.tables(std::span<const ttiom::dense::Step>(&step, 1));
+    program.write_tables(0);
+    t::RouterPickSink sink;
+    sink.recording = true;
+    ttiom::dense::ShapeEnv& shape_env = const_cast<ttiom::dense::ShapeEnv&>(program.env().shape);
+    const int saved_rows = shape_env.rows;
+    ttiom::dense::PointSink* saved_points = shape_env.points;
+    shape_env.rows = 1;
+    shape_env.points = &sink;
+    q::Buffers& b = program.buffers();
+    for (int layer = 0; layer < layers; ++layer) {
+        write_tensor_row(b.ffn_x, rows.at(layer));
+        if (b.ffn_x_l1.has_value()) {
+            ttnn::to_memory_config(b.ffn_x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
+            finish_device(b.ffn_x);
+        }
+        program.slots().router->run(layer);
+        finish_device(b.ffn_x);
+    }
+    shape_env.rows = saved_rows;
+    shape_env.points = saved_points;
+    return std::move(sink.out);
+}
+
+TEST_SUITE("router_picks_8k") {
+    TEST_CASE("qwen4_router_picks_8k: fused vs unfused top-8 router picks on recorded 8K decode rows") {
+        // The unfused model prefills a real 8K prompt and decodes one token; the router's 40 input rows (ffn_x) and
+        // probs/logits are recorded. The fused router then runs on the same 40 recorded rows, so the comparison is
+        // router arithmetic on identical inputs (as the refdata s1/l1 parity cases).
+        const ttiom::test::TempDir tmp;
+        const std::filesystem::path model = ttiom::test::require_path("TTIOM_MODEL");
+        constexpr std::int64_t kPos = 8'192, kChunk = 2'048;
+        t::RouterPickSink::Inputs ref;
+        int layers = 0;
+        {
+            ttiom::test::perf::TargetOptions opts;
+            opts.context = 16'384;
+            opts.out = tmp.path("");
+            opts.router_fused = false;
+            ttiom::test::perf::ForwardingMoe moe;
+            ttiom::test::perf::Qwen4Target target(model, opts);
+            ttiom::dense::LayerStack& stack = target.open(opts, moe);
+            layers = target.layers();
+            const std::vector<std::int32_t> ids = target.tokens(kPos + 1);
+            for (std::int64_t at = 0; at < kPos; at += kChunk) {
+                const ttiom::dense::Step step{
+                    ttiom::dense::Mode::Prefill,
+                    std::span<const std::int32_t>(ids).subspan(static_cast<std::size_t>(at), kChunk),
+                    at,
+                    ttiom::dense::Logits::None};
+                stack.run(step);
+            }
+            t::RouterPickSink sink;
+            q::Program* program = &ttiom::dense::detail::program(stack, 32);
+            stack.set_point_sink(&sink);
+            sink.capture_row = [&](int) {
+                std::vector<float> x = t::read_floats(program->buffers().ffn_x);
+                REQUIRE(x.size() >= q::kWidth);
+                x.resize(q::kWidth);
+                return x;
+            };
+            sink.recording = true;
+            const ttiom::dense::Step decode{
+                ttiom::dense::Mode::Decode,
+                std::span<const std::int32_t>(ids).subspan(static_cast<std::size_t>(kPos), 1),
+                kPos,
+                ttiom::dense::Logits::None};
+            stack.run(decode);
+            sink.recording = false;
+            stack.set_point_sink(nullptr);
+            ref = std::move(sink.out);
+            // The stage harness on the recorded rows reproduces the unfused decode's router bitwise.
+            const t::RouterPickSink::Inputs again = eval_router_rows(stack, layers, ref.rows);
+            REQUIRE(again.probs.size() == static_cast<std::size_t>(layers));
+            for (int layer = 0; layer < layers; ++layer) {
+                REQUIRE(again.probs.contains(layer));
+                REQUIRE(again.logits.contains(layer));
+                CHECK((again.probs.at(layer) == ref.probs.at(layer)));
+                CHECK((again.logits.at(layer) == ref.logits.at(layer)));
+            }
+        }
+        ttiom::test::qwen4::FullStackOptions full_opts;
+        full_opts.context_length = 16'384;
+        full_opts.router_fused = true;
+        ttiom::test::qwen4::FullStack fused(full_opts);
+        const t::RouterPickSink::Inputs got = eval_router_rows(fused.stack(), layers, ref.rows);
+        REQUIRE(ref.rows.size() == static_cast<std::size_t>(layers));
+        REQUIRE(got.probs.size() == static_cast<std::size_t>(layers));
+        REQUIRE(got.logits.size() == static_cast<std::size_t>(layers));
+        t::RouterPickParity stats;
+        for (int layer = 0; layer < layers; ++layer) {
+            REQUIRE(ref.probs.contains(layer));
+            REQUIRE(ref.logits.contains(layer));
+            REQUIRE(got.probs.contains(layer));
+            REQUIRE(got.logits.contains(layer));
+            double sum = 0.0;
+            for (const float v : ref.probs.at(layer)) {
+                sum += v;
+            }
+            CHECK(sum > 0.99);
+            CHECK(sum < 1.01);
+            t::accumulate_router_pick_parity(
+                stats, got.logits.at(layer), got.probs.at(layer), ref.logits.at(layer), ref.probs.at(layer), 1);
+        }
+        const std::string line = t::router_pick_parity_line(stats, "8K decode fused vs unfused");
+        std::cout << line << '\n';
+        MESSAGE(line);
+        CHECK(stats.non_near_tie_flips == 0);
+        CHECK(stats.max_prob_diff <= 1e-3);
+        CHECK(stats.max_logit_diff <= 5e-2);
+    }
+}
+
 TEST_SUITE("full") {
     TEST_CASE("qwen4_layers_full: qwen4-full's five Runs with real Routed Experts (MXFP4 MoeStep)") {
         // Open at DeviceConfig's trace region, as DeviceBackend opens: the MoeStep's 81 captures with all experts Hot
@@ -475,6 +624,37 @@ TEST_SUITE("full") {
             }
         }
         report("qwen4_layers_full", misses, worst);
+    }
+
+    TEST_CASE("qwen4_jump: --position-fill jump zeroes the Session's QSA rows and a fused-router decode is finite") {
+        // A jump computes nothing below P, but the QSA rows it leaves for the attention must be zeros, not device
+        // memory: 0xFF bits in those rows read as non-finite values (the attention output and the next GDN layer go
+        // non-finite and HotExpertFfn rejects the picks).
+        const ttiom::test::TempDir tmp;
+        ttiom::test::perf::TargetOptions opts;
+        opts.context = 8'192;
+        opts.out = tmp.path("");
+        opts.router_fused = true;
+        ttiom::test::perf::ForwardingMoe moe;
+        ttiom::test::perf::Qwen4Target target(ttiom::test::require_path("TTIOM_MODEL"), opts);
+        ttiom::dense::LayerStack& stack = target.open(opts, moe);
+        constexpr std::int64_t P = 32;
+        const std::vector<std::int32_t> ids = target.tokens(P + 1);
+        const std::size_t bytes = target.rows_bytes(0, P);
+        stack.write_rows(0, 0, P, std::vector<std::byte>(bytes, std::byte{0xFF}));
+        target.jump(0, P, std::span<const std::int32_t>(ids).first(P));
+        std::vector<std::byte> rows(bytes);
+        stack.read_rows(0, 0, P, rows);
+        CHECK(std::all_of(rows.begin(), rows.end(), [](std::byte b) { return b == std::byte{0}; }));
+        const ttiom::dense::Step step{
+            ttiom::dense::Mode::Decode,
+            std::span<const std::int32_t>(ids).subspan(P, 1),
+            P,
+            ttiom::dense::Logits::Last};
+        stack.run(step);
+        const std::span<const float> logits = stack.logits();
+        REQUIRE_FALSE(logits.empty());
+        CHECK(std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }));
     }
 }
 

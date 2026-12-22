@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -88,6 +89,7 @@ struct TargetOptions {
     bool qsa_score_fp32 = false;                  // --qsa-score-fp32
     std::optional<std::string> gdn_fuse{};        // --gdn-fuse <val>; nullopt: Config default
     bool fused_experts = true;                    // --fused-experts / --no-fused-experts
+    bool router_fused = true;                     // --router-fused / --no-router-fused
     std::filesystem::path out{};                  // the run directory, for a target's own files
     ttiom::perf::Breakdown* breakdown = nullptr;  // for a target's MoE hook that times itself (null: none)
 };
@@ -113,9 +115,11 @@ public:
     ttiom::dense::LayerStack& open(const TargetOptions&, ForwardingMoe& moe);
     // The Session starts over at position 0 (the stack's, the Engram's and the MoE hook's state).
     void reset(int session);
-    // The Session at position P without computing rows 0 .. P − 1 (the rows keep what they hold, the rest of the
-    // state is zeros), its Engram history the ids before P.
+    // The Session at position P without computing rows 0 .. P − 1 (the rows and the rest of the state are zeros),
+    // its Engram history the ids before P.
     void jump(int session, std::int64_t P, std::span<const std::int32_t> ids);
+    // The rows payload's bytes in the stack's KvPolicy layout (valid after open).
+    std::size_t rows_bytes(std::int64_t first, std::int64_t end) const;
     // The Session handed over between processes (segment_profile's unprofiled fill): save writes the Session at P,
     // computed, to `file` and returns its bytes; load resumes the Session at P from such a file, as the engine's
     // restore does, its Engram history the ids before P.
@@ -130,6 +134,7 @@ public:
 
 private:
     ttiom::engine::KvPolicy kv_policy(std::int64_t P) const;
+    ttiom::engine::KvPolicy kv_policy_like() const;
 
     ttiom::models::qwen4::Qwen4Args args_;
     std::unique_ptr<ttiom::test::moe::MoeStepKit> kit_;

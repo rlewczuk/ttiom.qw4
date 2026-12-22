@@ -52,6 +52,8 @@ target_sources(libttiom
         dense/rope.cpp
         dense/rope.hpp
         dense/router.cpp
+        dense/router_weight.cpp
+        dense/router_weight.hpp
         dense/session_state.cpp
         dense/session_state.hpp
         dense/shared_expert.cpp

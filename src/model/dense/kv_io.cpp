@@ -2,6 +2,7 @@
 
 #include "model/dense/kv_io.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -280,6 +281,23 @@ void KvIo::read_rows(int s, std::int64_t first, std::int64_t end, std::span<std:
 
 void KvIo::write_rows(int s, std::int64_t first, std::int64_t end, std::span<const std::byte> in) {
     check_rows(s, first, end, in.size(), "write_rows");
+    write_rows_unchecked(s, first, end, in);
+}
+
+void KvIo::zero_rows(int s, std::int64_t first, std::int64_t end) {
+    check_rows(s, first, end, rows_bytes(first, end), "zero_rows");
+    constexpr std::int64_t kChunk = 512;  // positions: a whole number of groups and pooled tile rows
+    if (end <= first) {
+        return;
+    }
+    std::vector<std::byte> zeros(rows_bytes(first, std::min(end, first + kChunk)));
+    for (std::int64_t at = first; at < end; at += kChunk) {
+        const std::int64_t next = std::min(end, at + kChunk);
+        write_rows_unchecked(s, at, next, std::span<const std::byte>(zeros).first(rows_bytes(at, next)));
+    }
+}
+
+void KvIo::write_rows_unchecked(int s, std::int64_t first, std::int64_t end, std::span<const std::byte> in) {
     const LayerRows lr = layer_rows(format_, qsa_->S(), s, first, end);
     if (lr.g1 == lr.g0) {
         return;

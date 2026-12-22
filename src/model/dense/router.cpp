@@ -5,14 +5,24 @@
 // the bf16 ffn_x at both precisions (HF's router sees the bf16 stream); Precision::router changes only the logits'
 // dtype and fidelity.
 //
-// At R 32 under Precision::router the Shared Expert's gate rides along (NARROW-OPS): one matmul on a load-time
-// [2,048, 288] bf16 weight, mlp.gate.weight's 256 columns then mlp.shared_expert_gate.weight's 1 (zeros to 288), both
-// bf16 at HiFi4 with an fp32 out as the separate calls (opbench qwen_router: router 26.8 + SE gate 17.8 µs → 26.7).
-// The output's 9 tile columns are its pages at R 32: the logits are pages 0–7 and g page 8, a view that starts in
-// bank 0 when the DRAM banks divide 8. Each output tile is the same K-ordered dot product as the separate calls'
-// (bit-exact, test_moe_stages). A 1-D config with K in blocks of 32 tiles (opbench `-bw32`) would take it to 9.5 µs,
-// but it changed the top 8 of 15 of 7,040 rows of s1's and l1's golden ffn.x over the 40 layers (2026-12-12), so
-// ttnn's own config stays.
+// At R 32 under Precision::router the Shared Expert's gate rides along. With qwen4.router.fused=true (the default) on
+// Backbone layers, ttiom::ops::router_proj (OP-ROUTER-PROJ) computes the 256 logits and 1 shared-gate value in one
+// device op on a load-time packed [1, 1, 288, 2048] weight (BF16 or BFP8_b: mlp.gate.weight's 256 columns then
+// mlp.shared_expert_gate.weight's 1 padded to 288) with separate fp32 probs_ / shared_gate_ scratch (logits_out_ is
+// computed only for a preserving sink that wants router.logits). It reads the Direct16c L1 ffn_x_l1 when present
+// (GR-HANDOFF, opting into handoff.router_reads_l1) and the DRAM x_ mirror otherwise. A point-active EagerMode driver
+// (gr_points_active()) or an unsupported weight spec falls back to separate unfused matmuls on mlp.gate.weight and
+// mlp.shared_expert_gate.weight (bitwise equal to the merged matmul).
+//
+// qwen4.router.fused=false, Drafter layers, R != 32 and !precision.router keep the unfused merged path
+// (NARROW-OPS): at R 32 under Precision::router, one matmul on a load-time [2,048, 288] bf16 weight,
+// mlp.gate.weight's 256 columns then mlp.shared_expert_gate.weight's 1 (zeros to 288), both bf16 at HiFi4 with an
+// fp32 out as the separate calls (opbench qwen_router: router 26.8 + SE gate 17.8 µs → 26.7). The output's 9 tile
+// columns are its pages at R 32: the logits are pages 0–7 and g page 8, a view that starts in bank 0 when the DRAM
+// banks divide 8. Each output tile is the same K-ordered dot product as the separate calls' (bit-exact,
+// test_moe_stages). A 1-D config with K in blocks of 32 tiles (opbench `-bw32`) would take it to 9.5 µs, but it
+// changed the top 8 of 15 of 7,040 rows of s1's and l1's golden ffn.x over the 40 layers (2026-12-12), so ttnn's own
+// config stays.
 
 #include <algorithm>
 #include <array>
@@ -36,8 +46,11 @@
 #include "dense/routing.hpp"
 #include "dense/tensor_helpers.hpp"
 #include "model/dense/ffn_stages.hpp"
+#include "model/dense/router_weight.hpp"
 #include "ttiom/dense/layer_stack.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/route_topk.hpp"
+#include "ttiom/ops/router_proj.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -69,27 +82,76 @@ public:
             ttnn::DataType::BFLOAT16)),
         fp32_logits_(env.precision.router),
         merged_(merges_se_gate(env)),
-        out_(merged_ ? scratch(env, static_cast<int>(kMerged), ttnn::DataType::FLOAT32) : ttnn::Tensor()),
-        probs_(merged_ ? view(0, kExperts) : scratch(env, kExperts, ttnn::DataType::FLOAT32)),
-        logits_(fp32_logits_ ? probs_ : scratch(env, kExperts, ttnn::DataType::BFLOAT16)),
         matmul_(
             dense::matmul_config(fp32_logits_ ? tt::tt_metal::MathFidelity::HiFi4 : tt::tt_metal::MathFidelity::HiFi2)),
         softmax_(dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4)),
         experts_(env.args.num_experts),
         k_(env.args.num_experts_per_tok),
         pool_(env.shape.config.pool) {
-        if (!merged_) {
+        std::vector<int> loaded_layers;
+        if (env_.options.layers) {
+            loaded_layers = *env_.options.layers;
+        } else {
+            loaded_layers.reserve(static_cast<std::size_t>(env_.args.num_hidden_layers));
+            for (int layer = 0; layer < env_.args.num_hidden_layers; ++layer) {
+                loaded_layers.push_back(layer);
+            }
+        }
+        // Program-wide predicate: env_.buffers.shared_gate is published once (fused shared_gate_ scratch or the
+        // unfused merged out_ page 8), so a Program mixing Backbone and Drafter layers cannot serve both paths.
+        // Program loads Backbone layers only and DrafterProgram the Drafter layer only; a mixed Program falls back
+        // unfused for every layer (plan.md § Implementation feedback (Round 4), R3-5).
+        bool all_backbone = true;
+        for (const int layer : loaded_layers) {
+            if (layer >= env_.args.num_hidden_layers) {
+                all_backbone = false;
+            }
+        }
+        fused_mode_ = env_.router_fused && merged_ && all_backbone;
+        if (fused_mode_) {
+            probs_ = scratch(env_, kExperts, ttnn::DataType::FLOAT32);
+            shared_gate_ = scratch(env_, 1, ttnn::DataType::FLOAT32);
+            logits_out_ = scratch(env_, kExperts, ttnn::DataType::FLOAT32);
+            env_.buffers.shared_gate = shared_gate_;
+            const ttiom::ops::DenseStreamDeviceInfo info = ttiom::ops::dense_stream_device_info(env_.device);
+            bool any_fused = false;
+            for (const int layer : loaded_layers) {
+                if (layer >= env_.args.num_hidden_layers) {
+                    continue;
+                }
+                const ttnn::Tensor& router_w = env_.weight(layer, "mlp.gate.weight");
+                const ttnn::Tensor& gate_w = env_.weight(layer, "mlp.shared_expert_gate.weight");
+                try {
+                    const ttiom::ops::RouterProjConfig cfg{.fidelity = tt::tt_metal::MathFidelity::HiFi4, .m_live = 1U};
+                    const ttiom::ops::RouterProjPlan plan = ttiom::ops::plan_router_proj(
+                        ttiom::ops::kRouterProjK,
+                        ttiom::ops::kRouterProjN,
+                        info,
+                        cfg,
+                        router_w.dtype(),
+                        ttnn::DataType::FLOAT32);
+                    packed_w_.emplace(layer, build_router_proj_weight(env_.device, router_w, gate_w, plan));
+                    any_fused = true;
+                } catch (const std::invalid_argument&) {
+                    // Unsupported tensor spec: this layer stays on the unfused separate-matmul path.
+                }
+            }
+            if (any_fused && env_.buffers.ffn_x_l1.has_value()) {
+                env_.buffers.handoff.router_reads_l1 = true;
+            }
             return;
         }
-        env.buffers.shared_gate = view(kExperts / kTile, 1);
-        if (env.options.layers) {
-            for (const int layer : *env.options.layers) {
-                merged_w_.emplace(layer, merged_weight(layer));
-            }
-        } else {
-            for (int layer = 0; layer < env.args.num_hidden_layers; ++layer) {
-                merged_w_.emplace(layer, merged_weight(layer));
-            }
+        if (!merged_) {
+            probs_ = scratch(env_, kExperts, ttnn::DataType::FLOAT32);
+            logits_ = fp32_logits_ ? probs_ : scratch(env_, kExperts, ttnn::DataType::BFLOAT16);
+            return;
+        }
+        out_ = scratch(env_, static_cast<int>(kMerged), ttnn::DataType::FLOAT32);
+        probs_ = view(0, kExperts);
+        logits_ = fp32_logits_ ? probs_ : scratch(env_, kExperts, ttnn::DataType::BFLOAT16);
+        env_.buffers.shared_gate = view(kExperts / kTile, 1);
+        for (const int layer : loaded_layers) {
+            merged_w_.emplace(layer, merged_weight(layer));
         }
     }
 
@@ -122,26 +184,13 @@ public:
 private:
     // The projection, Shared Expert gate and FP32 softmax, shared by run and run_fast.
     void project(int layer) {
-        ttnn::matmul(
-            x_,
-            merged_ ? merged_w_.at(layer) : env_.weight(layer, "mlp.gate.weight"),
-            false,
-            false,
-            std::nullopt,
-            fp32_logits_ ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16,
-            std::nullopt,
-            std::nullopt,
-            matmul_,
-            std::nullopt,
-            std::nullopt,
-            merged_ ? out_ : logits_);
-        env_.point("router.logits", layer, logits_);
-        if (!fp32_logits_) {
-            ttnn::typecast(logits_, ttnn::DataType::FLOAT32, std::nullopt, probs_);  // bf16 widens exactly
+        if (!fused_mode_) {
+            project_unfused(layer);
+        } else if (!env_.gr_points_active() && packed_w_.contains(layer)) {
+            project_fused(layer);
+        } else {
+            project_separate_fallback(layer);
         }
-        // The maximum subtracted, exp and sum in fp32 (fp32_dest_acc_en).
-        ttnn::softmax_in_place(probs_, -1, ttnn::SoftmaxDefaultProgramConfig{}, softmax_, true);
-        env_.point("router.probs", layer, probs_);
     }
 
     // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): compute top-8 picks, slot translation and the G=8 compact tables
@@ -199,6 +248,84 @@ private:
             std::move(w), spec(ttnn::Shape({kWidth, kMerged}), ttnn::DataType::BFLOAT16), &env_.device);
     }
 
+    // Today's unfused router path (qwen4.router.fused=false, R != 32, !precision.router, or Drafter).
+    void project_unfused(int layer) {
+        ttnn::matmul(
+            x_,
+            merged_ ? merged_w_.at(layer) : env_.weight(layer, "mlp.gate.weight"),
+            false,
+            false,
+            std::nullopt,
+            fp32_logits_ ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16,
+            std::nullopt,
+            std::nullopt,
+            matmul_,
+            std::nullopt,
+            std::nullopt,
+            merged_ ? out_ : logits_);
+        env_.point("router.logits", layer, logits_);
+        if (!fp32_logits_) {
+            ttnn::typecast(logits_, ttnn::DataType::FLOAT32, std::nullopt, probs_);  // bf16 widens exactly
+        }
+        // The maximum subtracted, exp and sum in fp32 (fp32_dest_acc_en).
+        ttnn::softmax_in_place(probs_, -1, ttnn::SoftmaxDefaultProgramConfig{}, softmax_, true);
+        env_.point("router.probs", layer, probs_);
+    }
+
+    // Fused OP-ROUTER-PROJ path at R == 32: Direct16c L1 ffn_x_l1 when present (DRAM x_ otherwise), packed
+    // [2048, 288] weight, FP32 probs and shared gate. logits_out_ is computed only for a preserving sink that wants
+    // router.logits.
+    void project_fused(int layer) {
+        const ttnn::Tensor& input = env_.buffers.ffn_x_l1.has_value() ? *env_.buffers.ffn_x_l1 : x_;
+        std::optional<ttnn::Tensor> live_rows;
+        if (env_.tables.contains("live_rows")) {
+            live_rows = env_.tables.tensor("live_rows");
+        }
+        const ttiom::dense::PointSink* points = env_.shape.points;
+        const bool want_logits = points != nullptr && points->wants("router.logits");
+        std::optional<ttnn::Tensor> logits_arg;
+        if (want_logits) {
+            logits_arg = logits_out_;
+        }
+        ttiom::ops::router_proj(
+            input,
+            packed_w_.at(layer),
+            probs_,
+            shared_gate_,
+            ttiom::ops::RouterProjConfig{.fidelity = tt::tt_metal::MathFidelity::HiFi4, .m_live = 1U},
+            live_rows,
+            logits_arg);
+        if (want_logits) {
+            env_.point("router.logits", layer, logits_out_);
+        }
+        env_.point("router.probs", layer, probs_);
+    }
+
+    // Point-active (EagerMode) or unsupported-weight fallback under qwen4.router.fused=true: separate matmuls on
+    // mlp.gate.weight and mlp.shared_expert_gate.weight, bitwise equal to the merged matmul.
+    void project_separate_fallback(int layer) {
+        const auto matmul = [&](const ttnn::Tensor& w, ttnn::Tensor& out) {
+            ttnn::matmul(
+                x_,
+                w,
+                false,
+                false,
+                std::nullopt,
+                ttnn::DataType::FLOAT32,
+                std::nullopt,
+                std::nullopt,
+                matmul_,
+                std::nullopt,
+                std::nullopt,
+                out);
+        };
+        matmul(env_.weight(layer, "mlp.gate.weight"), probs_);
+        env_.point("router.logits", layer, probs_);
+        matmul(env_.weight(layer, "mlp.shared_expert_gate.weight"), shared_gate_);
+        ttnn::softmax_in_place(probs_, -1, ttnn::SoftmaxDefaultProgramConfig{}, softmax_, true);
+        env_.point("router.probs", layer, probs_);
+    }
+
     StageEnv& env_;
     // References to the program's buffers, so bind_chunk redirects ffn_x (staging is not carried).
     ttnn::Tensor& x_;        // [1,1,R,2,048] bf16 TILE
@@ -206,10 +333,14 @@ private:
     ttnn::Tensor staging_x_;
     bool fp32_logits_;
     bool merged_;                           // the SE gate rides along (merges_se_gate)
-    ttnn::Tensor out_;                      // merged: [1,1,32,288] fp32 TILE, logits ‖ g; else empty
-    std::map<int, ttnn::Tensor> merged_w_;  // merged: by loaded layer, merged_weight
-    ttnn::Tensor probs_;                    // [1,1,R,256] fp32 TILE (merged: out_'s pages 0–7)
-    ttnn::Tensor logits_;                   // [1,1,R,256]: probs_ itself with fp32 logits, else its own bf16
+    bool fused_mode_;                       // qwen4.router.fused at R == 32 with precision.router
+    ttnn::Tensor out_;                      // merged unfused: [1,1,32,288] fp32 TILE, logits ‖ g; else empty
+    std::map<int, ttnn::Tensor> merged_w_;  // unfused merged: by loaded layer, merged_weight
+    std::map<int, ttnn::Tensor> packed_w_;  // fused: by loaded layer, router_proj-weight-packed [1,1,288,2048]
+    ttnn::Tensor probs_;                    // [1,1,R,256] fp32 TILE (merged unfused: out_'s pages 0–7)
+    ttnn::Tensor logits_;                   // unfused: [1,1,R,256]: probs_ with fp32 logits, else its own bf16
+    ttnn::Tensor shared_gate_;              // fused: [1,1,32,1] fp32 TILE, published through buffers.shared_gate
+    ttnn::Tensor logits_out_;               // fused: optional [1,1,32,256] fp32 TILE for router.logits
     ttnn::ComputeKernelConfig matmul_, softmax_;
     int experts_, k_;
     host::ThreadPool* pool_ = nullptr;

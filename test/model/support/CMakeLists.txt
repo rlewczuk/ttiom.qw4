@@ -9,8 +9,9 @@
 # with RUNTIME/TRACE (full_stack.hpp, with ZeroMoe; TRACE its hook-call log and Session bytes; SESSIONS its Session
 # zeroing and replay probe at any Session count), golden state into a Session (golden_state.hpp) and the per-layer and
 # free drivers over the stack (layer_drivers.hpp; its MoeStep from the MoE kit). MOE-TEST-TIDY the golden MoE call of
-# the MoE kit's direct calls (golden_call.hpp; qwen4_moe_direct, qwen4_moe_all_hot). QWEN-PERF/TOOLS segment_profile's
-# Qwen target (profile_target.{hpp,cpp}: Qwen4Target).
+# QWEN-PERF/TOOLS segment_profile's
+# Qwen target (profile_target.{hpp,cpp}: Qwen4Target); ROUTER-FUSE the shared router pick-parity PointSink and
+# accumulator (router_parity.{hpp,cpp}, used by test_moe_stages and test_layers).
 add_library(ttiom_qwen4_test_support STATIC
         conv_history.cpp
         conv_history.hpp
@@ -36,6 +37,8 @@ add_library(ttiom_qwen4_test_support STATIC
         qsa_topk_ref.hpp
         rope_permutation.cpp
         rope_permutation.hpp
+        router_parity.cpp
+        router_parity.hpp
         stage_calls.cpp
         stage_calls.hpp
 )

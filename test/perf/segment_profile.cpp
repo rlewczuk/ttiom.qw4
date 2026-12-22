@@ -99,6 +99,7 @@ struct Options {
     bool qsa_score_fp32 = false;             // --qsa-score-fp32
     std::optional<std::string> gdn_fuse{};   // --gdn-fuse <val>; nullopt: Config default
     bool fused_experts = true;               // --fused-experts / --no-fused-experts
+    bool router_fused = true;                // --router-fused / --no-router-fused
 };
 
 Options options;
@@ -219,6 +220,12 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
             args_seen.push_back(a);
         } else if (a == "--no-fused-experts") {
             options.fused_experts = false;
+            args_seen.push_back(a);
+        } else if (a == "--router-fused") {
+            options.router_fused = true;
+            args_seen.push_back(a);
+        } else if (a == "--no-router-fused") {
+            options.router_fused = false;
             args_seen.push_back(a);
         } else {
             rest.push_back(a);
@@ -364,7 +371,8 @@ tp::TargetOptions target_options() {
         .qsa_fused = options.qsa_fused,
         .qsa_score_fp32 = options.qsa_score_fp32,
         .gdn_fuse = options.gdn_fuse,
-        .fused_experts = options.fused_experts};
+        .fused_experts = options.fused_experts,
+        .router_fused = options.router_fused};
 }
 
 void check_session_options() {
@@ -1268,6 +1276,7 @@ int main(int argc, char** argv) {
             {"qsa_fused", options.qsa_fused},
             {"qsa_score_fp32", options.qsa_score_fp32},
             {"gdn_fuse", options.gdn_fuse.value_or(ttiom::dense::Config{}.gdn_fuse)},
+            {"router_fused", options.router_fused},
             {"profiler", options.profiler},
             {"tracy", options.tracy},
             {"env", set_profiler_env(r.out)},

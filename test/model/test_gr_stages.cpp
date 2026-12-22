@@ -883,13 +883,13 @@ TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=51
     CHECK(kIntraGrBytesPerCore + handoff_bytes <= 112U * 1024U);
     CHECK(kIntraGrBytesPerCore + handoff_bytes + kMaxProgramCbBytesPerCore <= 412U * 1024U);
 
-    // Default handoff opt-in flags are all false.
+    // Default handoff opt-in flags: only the fused router reads L1 on Backbone; the rest are false.
     CHECK_FALSE(b32.handoff.gdn_reads_l1);
     CHECK_FALSE(b32.handoff.gdn_writes_l1);
     CHECK_FALSE(b32.handoff.gdn_needs_x32);
     CHECK_FALSE(b32.handoff.qsa_reads_l1);
     CHECK_FALSE(b32.handoff.qsa_writes_l1);
-    CHECK_FALSE(b32.handoff.router_reads_l1);
+    CHECK(b32.handoff.router_reads_l1);
     CHECK_FALSE(b32.handoff.shared_expert_reads_l1);
     CHECK_FALSE(b32.handoff.moe_hot_reads_l1);
     CHECK_FALSE(b32.handoff.routed_writes_l1);
@@ -917,6 +917,7 @@ TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=51
     CHECK_FALSE(b512.ffn_x_l1.has_value());
     CHECK_FALSE(b512.routed_l1.has_value());
     CHECK_FALSE(b512.shared_y_l1.has_value());
+    CHECK_FALSE(b512.handoff.router_reads_l1);
 
     // R == 32, gr_fused == false: no L1 handoff buffers allocated.
     t::Fixture& f_unfused = t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = true, .gr_fused = false});
@@ -928,6 +929,13 @@ TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=51
     CHECK_FALSE(b_unfused.ffn_x_l1.has_value());
     CHECK_FALSE(b_unfused.routed_l1.has_value());
     CHECK_FALSE(b_unfused.shared_y_l1.has_value());
+
+    // R == 32, gr_fused == true, qwen4.router.fused=false: the unfused merged router does not read L1.
+    t::Fixture& f_router_unfused = t::Fixture::get({.layers = {0}, .router_fused = false});
+    t::Driver d_router_unfused(f_router_unfused, "s1", 0);
+    const q::Buffers& b32_router_unfused = d_router_unfused.program(t::kDecodeR).buffers();
+    REQUIRE(b32_router_unfused.ffn_x_l1.has_value());
+    CHECK_FALSE(b32_router_unfused.handoff.router_reads_l1);
 }
 
 TEST_CASE("GR handoff: FusedGrRead L1 emission, mirror_dram fallback, and dead-output elision") {

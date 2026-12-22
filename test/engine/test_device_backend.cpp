@@ -252,6 +252,7 @@ TEST_SUITE("device") {
         CHECK(p.dense.context_length == 131072);
         CHECK(p.dense.chunk_tokens == 2048);
         CHECK(p.dense.drafter_head_vocab == 98304);
+        CHECK(p.dense.router_fused);
         CHECK(p.dense.moe_fast_path);
         CHECK(p.moe.fast_path);
         CHECK(p.device.device_id == 0);
@@ -348,6 +349,7 @@ TEST_SUITE("device") {
             "perf.breakdown=false",
             "perf.sync_segments=true",
             "qwen4.gr.fused=false",
+            "qwen4.router.fused=false",
             "qwen4.drafter.head_vocab=65536",
             "moe.fast_path=false",
         });
@@ -358,6 +360,7 @@ TEST_SUITE("device") {
         CHECK(p.dense.chunk_tokens == 512);
         CHECK_FALSE(p.dense.gr_fused);
         CHECK_FALSE(p.dense.gr_deferred_norm);
+        CHECK_FALSE(p.dense.router_fused);
         CHECK(p.dense.drafter_head_vocab == 65536);
         CHECK_FALSE(p.dense.moe_fast_path);
         CHECK_FALSE(p.moe.fast_path);
@@ -775,6 +778,8 @@ TEST_SUITE("device") {
             single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, true, "", false, "", "", true);
         const std::string id_moe_fused =
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", true);
+        const std::string id_router_fused = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "", "", false, true);
         const std::string id_fp32_default = id_bfp4;
         const std::string id_fp32_empty = ttiom::engine::kv_identity(
             single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "");
@@ -809,6 +814,7 @@ TEST_SUITE("device") {
         CHECK(id_bfp4.find("\ngr_fused=0\n") != std::string::npos);
         CHECK(id_bfp4.find("\ngr_deferred_norm=0\n") != std::string::npos);
         CHECK(id_bfp4.find("\nqsa_fused=0\n") != std::string::npos);
+        CHECK(id_bfp4.find("\nrouter_fused=0\n") != std::string::npos);
         CHECK(id_bfp4.ends_with("\nmoe_fused_experts=0"));
         CHECK(id_bfp8.find("\ndevice_form=bfp8_b\n") != std::string::npos);
         CHECK(id_bfp8.find("\ngr_fused=0\n") != std::string::npos);
@@ -833,6 +839,9 @@ TEST_SUITE("device") {
         CHECK(id_moe_fused.find("\nqsa_fused=0\n") != std::string::npos);
         CHECK(id_moe_fused.find("\nqsa_score_fp32=0\n") != std::string::npos);
         CHECK(id_moe_fused.ends_with("\nmoe_fused_experts=1"));
+        CHECK(id_router_fused.find("\nrouter_fused=1\n") != std::string::npos);
+        CHECK(id_router_fused.ends_with("\nmoe_fused_experts=0"));
+        CHECK(id_bfp4 != id_router_fused);
         CHECK(id_bfp4 != id_bfp8);
         CHECK(id_bfp4 != id_gr_fused);
         CHECK(id_gr_fused != id_gr_deferred);
@@ -913,6 +922,19 @@ TEST_SUITE("device") {
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false);
         const std::string id_true =
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, true);
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_false, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
+    }
+
+    TEST_CASE("kv_identity: prompt_cache::Store does not restore across qwen4.router.fused=false and true") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const std::string id_false = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "", "", false, false);
+        const std::string id_true = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "", "", false, true);
         check_store_namespace_isolation(
             ttiom::engine::detail::prompt_cache_ns(id_false, "", 2),
             ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));

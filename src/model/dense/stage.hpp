@@ -90,6 +90,7 @@ struct StageEnv {
     // empty.
     std::span<const std::uint16_t> host_head_bf16{};
     bool moe_fast_path = false;  // Recipe::moe_fast_path(): moe.fast_path toggle
+    bool router_fused = false;   // Recipe::router_fused(): qwen4.router.fused toggle
     // The MoE hook for Fast-path Layer device routing in Router::run; set by DENSE's Runtime (null in the Drafter and
     // stage tests unless a test installs one).
     ttiom::dense::MoeHook* moe = nullptr;

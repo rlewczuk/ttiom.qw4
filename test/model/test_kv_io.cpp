@@ -300,6 +300,23 @@ TEST_SUITE("copy") {
         neighbours_case(copy_fixture(4), 2);
     }
 
+    TEST_CASE("Qwen KV I/O, 4 Sessions: zero_rows zeroes [first, end) across its chunks and leaves the neighbours") {
+        Fixture& f = copy_fixture(4);
+        const auto p = policy(f);
+        const std::vector<Held> before = held(f);
+        const Bytes mine = random_bytes(p.rows_bytes(0, 2'048), 31);
+        state(f).write_rows(1, 0, 2'048, mine);
+        state(f).kv_io().zero_rows(1, 32, 1'536);  // three 512-position chunks; neighbours [0, 32), [1536, 2048)
+        const Bytes zeros(p.rows_bytes(32, 1'536), std::byte{0});
+        const Bytes want = splice(state(f).kv_io().format(), mine, 0, 2'048, zeros, 32, 1'536);
+        CHECK((rows(f, 1, 0, 2'048) == want));
+        CHECK((rows(f, 1, 2'048, kC) == p.slice_rows(0, kC, 2'048, before[1].rows)));
+        for (const int s : {0, 2, 3}) {
+            CHECK((rows(f, s, 0, kC) == before[static_cast<std::size_t>(s)].rows));
+        }
+        CHECK_THROWS_AS(state(f).kv_io().zero_rows(0, 1, 32), std::invalid_argument);
+    }
+
     TEST_CASE(
         "Qwen KV I/O, 4 Sessions: in place at R = position keeps the point; R = 0 resets, with or without a point") {
         Fixture& f = copy_fixture(4);

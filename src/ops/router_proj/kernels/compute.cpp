@@ -343,7 +343,7 @@ void kernel_main() {
     pack_reconfig_data_format(CB_PART);
     cb_wait_front(CB_X, KT_PER_WORKER);
     {
-        DeviceZoneScopedN("router_proj_mm");
+        DeviceZoneScopedN("router_proj_matmul");
         for (uint32_t sb = 0; sb < NS; ++sb) {
             cb_wait_front(CB_W, SB_TILES);
             cb_reserve_back(CB_PART, SBW);

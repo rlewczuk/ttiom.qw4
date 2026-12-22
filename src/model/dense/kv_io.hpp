@@ -37,6 +37,10 @@ public:
     // Changes exactly the payload's groups of set s: the pooled keys' partial head and tail tile rows are read
     // first and written back merged.
     void write_rows(int s, std::int64_t first, std::int64_t end, std::span<const std::byte> in);
+    // Zeros the rows payload [first, end) of set s: write_rows in bounded chunks so no host buffer scales with end.
+    // Same bounds as write_rows. A fresh Session's rows come from device memory that is not cleared on allocation;
+    // zero a zero-state Session's rows with this rather than leaving arbitrary bits for the attention to read.
+    void zero_rows(int s, std::int64_t first, std::int64_t end);
     // Set s's point at position R (kv_layout::kPointBytes); std::invalid_argument for s outside the sets or another
     // size. Gathers/scatters Engram [R - 9, R) and QSA tail [4*floor(R/4), R) from the rings; uses GDN live_set(s).
     void read_point(int s, std::int64_t R, std::span<std::byte> out) const;
@@ -46,6 +50,7 @@ public:
 
 private:
     void check_rows(int s, std::int64_t first, std::int64_t end, std::size_t bytes, const char* what) const;
+    void write_rows_unchecked(int s, std::int64_t first, std::int64_t end, std::span<const std::byte> in);
     void check_point(int s, std::size_t bytes, const char* what) const;
 
     GdnState* gdn_;

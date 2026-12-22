@@ -183,6 +183,13 @@ RouterProjPlan plan_router_proj(
     return p;
 }
 
+std::size_t router_proj_weight_tile_bytes(WeightFormat format) {
+    if (format != WeightFormat::Bf16 && format != WeightFormat::Bfp8B) {
+        throw std::invalid_argument("router_proj: weight format must be Bf16 or Bfp8B");
+    }
+    return detail::dense_stream_weight_tile_bytes(format);
+}
+
 MemoryConfig router_proj_weight_memory_config(const RouterProjPlan& plan, ttnn::MeshDevice& dev) {
     if (plan.k == 0U || plan.n != kRouterProjN || plan.banks == 0U || plan.kt % plan.banks != 0U) {
         throw std::invalid_argument("router_proj: invalid RouterProjPlan for weight memory config");

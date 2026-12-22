@@ -17,16 +17,23 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/distributed.hpp>
+#include <tt-metalium/host_buffer.hpp>
 #include <tt-metalium/mesh_device.hpp>
 
+#include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
+#include <ttnn/tensor/host_buffer/functions.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
 #include "alloc_check.hpp"
 #include "dense/compute_config.hpp"
@@ -35,6 +42,10 @@
 #include "devexp/tables.hpp"
 #include "model/dense/ffn_stages.hpp"
 #include "model/dense/program.hpp"
+#include "model/dense/router_weight.hpp"
+#include "router_parity.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/router_proj.hpp"
 
 namespace {
 
@@ -254,6 +265,158 @@ void check_shared_y(const std::map<std::string, t::Captured>& got, const std::ve
     CHECK(m.max_abs <= 1e-5 * peak);
 }
 
+struct RouterStepProbs {
+    int rows = 0;
+    std::vector<float> staging;     // R * kStagingWidth fp32 ROW_MAJOR
+    std::vector<float> probs;       // rows * 256, from staging
+    std::vector<float> logits;      // rows * 256 when a preserving sink ran
+    std::vector<float> sink_probs;  // rows * 256 from the preserving sink, when present
+    int logits_layer = -1;
+    bool has_logits = false;
+};
+
+std::vector<float> staging_row_probs(const std::vector<float>& staging, int row) {
+    const auto from = staging.begin() + static_cast<std::ptrdiff_t>((row * kStagingWidth) + (q::kWidth / 2));
+    return {from, from + q::kExperts};
+}
+
+std::vector<float> staging_probs(const std::vector<float>& staging, int rows) {
+    std::vector<float> out;
+    out.reserve(static_cast<std::size_t>(rows) * q::kExperts);
+    for (int r = 0; r < rows; ++r) {
+        const std::vector<float> row = staging_row_probs(staging, r);
+        out.insert(out.end(), row.begin(), row.end());
+    }
+    return out;
+}
+
+// Runs Router::run for one step with a chosen PointSink. `preserve_sink`: a preserving RouterPickSink;
+// otherwise points == nullptr (the fused decode path, or the unfused literal path when router_fused=false).
+RouterStepProbs run_router_step(
+    t::Driver& d,
+    const ttiom::dense::Step& step,
+    int R,
+    bool use_l1,
+    bool preserve_sink,
+    bool sentinel_x,
+    bool want_logits = true) {
+    RouterStepProbs out;
+    (void)d.run_step(step, R, {}, [&](t::StepContext& c) {
+        q::Buffers& b = c.program.buffers();
+        constexpr float kSentinel = 123.5f;
+        c.write(b.ffn_x, c.golden_padded("ffn.x"));
+        if (use_l1) {
+            REQUIRE(b.ffn_x_l1.has_value());
+            ttnn::to_memory_config(b.ffn_x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
+            finish();
+        }
+        if (sentinel_x) {
+            const t::HostTensor<float> sentinel{
+                {R, q::kWidth}, std::vector<float>(static_cast<std::size_t>(R) * q::kWidth, kSentinel)};
+            c.write(b.ffn_x, sentinel);
+        }
+        ttiom::dense::ShapeEnv& shape_env = c.driver.env(c.program.env().R);
+        ttiom::dense::PointSink* old = shape_env.points;
+        t::RouterPickSink sink;
+        sink.recording = true;
+        sink.want_logits = want_logits;
+        shape_env.points = preserve_sink ? static_cast<ttiom::dense::PointSink*>(&sink) : nullptr;
+        c.program.slots().router->run(c.layer);
+        shape_env.points = old;
+        finish();
+        const std::vector<float> staging = t::read_floats(b.staging);
+        out.rows = c.rows;
+        out.staging = staging;
+        out.probs = staging_probs(staging, c.rows);
+        if (preserve_sink && want_logits && sink.out.logits.contains(c.layer)) {
+            out.logits = sink.out.logits.at(c.layer);
+            out.logits_layer = c.layer;
+            out.has_logits = !out.logits.empty();
+        }
+        if (sink.out.probs.contains(c.layer)) {
+            out.sink_probs = sink.out.probs.at(c.layer);
+        }
+    });
+    return out;
+}
+
+struct RouterScheduleRows {
+    std::vector<std::vector<float>> logits, probs;  // one row each, 256 values
+    int skipped_non_fused_rows = 0;                 // R != 32 rows where the fused router does not run
+};
+
+// Runs every planned R == 32 step of schedule `s` through Router::run with a preserving sink (fused path when
+// configured); steps at other shapes (Chunk R = 512) are skipped: the fused router only runs at R == 32.
+RouterScheduleRows run_router_schedule(t::Driver& d, const t::Schedule& s, bool use_l1) {
+    RouterScheduleRows out;
+    (void)d.run(s, {}, [&](t::StepContext& c) {
+        if (c.program.env().R != t::kDecodeR) {
+            out.skipped_non_fused_rows += c.rows;
+            return;
+        }
+        q::Buffers& b = c.program.buffers();
+        c.write(b.ffn_x, c.golden_padded("ffn.x"));
+        if (use_l1 && b.ffn_x_l1.has_value()) {
+            ttnn::to_memory_config(b.ffn_x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
+            finish();
+        }
+        ttiom::dense::ShapeEnv& shape_env = c.driver.env(c.program.env().R);
+        ttiom::dense::PointSink* old = shape_env.points;
+        t::RouterPickSink sink;
+        sink.recording = true;
+        shape_env.points = &sink;
+        c.program.slots().router->run(c.layer);
+        shape_env.points = old;
+        finish();
+        REQUIRE(sink.out.logits.contains(c.layer));
+        REQUIRE(sink.out.probs.contains(c.layer));
+        const std::vector<float>& logits = sink.out.logits.at(c.layer);
+        const std::vector<float>& probs = sink.out.probs.at(c.layer);
+        REQUIRE(logits.size() == static_cast<std::size_t>(c.rows) * q::kExperts);
+        REQUIRE(probs.size() == static_cast<std::size_t>(c.rows) * q::kExperts);
+        for (int r = 0; r < c.rows; ++r) {
+            const auto off = static_cast<std::ptrdiff_t>(r * q::kExperts);
+            out.logits.emplace_back(logits.begin() + off, logits.begin() + off + q::kExperts);
+            out.probs.emplace_back(probs.begin() + off, probs.begin() + off + q::kExperts);
+        }
+    });
+    return out;
+}
+
+std::vector<float> synthetic_weight_values(std::size_t n, std::uint32_t seed) {
+    std::vector<float> v(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        const auto x = static_cast<std::uint32_t>(i * 2654435761U + seed * 1013904223U);
+        v[i] = static_cast<float>(static_cast<int>(x % 2001U) - 1000) * 0.0001F;
+    }
+    return v;
+}
+
+ttnn::Tensor dense_weight_tensor(
+    ttnn::MeshDevice& dev, int rows, int cols, std::vector<float> values, ttnn::DataType dtype) {
+    const tt::tt_metal::TensorSpec fp32_spec(
+        ttnn::Shape({1, 1, static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(cols)}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+    ttnn::Tensor t = ttnn::Tensor::from_vector(values, fp32_spec, &dev);
+    if (dtype != ttnn::DataType::FLOAT32) {
+        t = ttnn::typecast(t, dtype);
+    }
+    return t;
+}
+
+std::vector<std::byte> raw_padded_tile_bytes(const ttnn::Tensor& t) {
+    const ttnn::Tensor cpu = t.cpu();
+    if (t.dtype() == ttnn::DataType::BFLOAT16) {
+        const auto span = tt::tt_metal::host_buffer::get_as<bfloat16>(cpu);
+        const auto bytes = std::as_bytes(span);
+        return {bytes.begin(), bytes.end()};
+    }
+    const auto span = tt::tt_metal::host_buffer::get_as<std::uint32_t>(cpu);
+    const auto bytes = std::as_bytes(span);
+    return {bytes.begin(), bytes.end()};
+}
+
 // A MoeHook recording hot's calls, and writing kRecorded into combine's out.
 constexpr float kRecorded = 3.5F;
 class RecordingMoe final : public ttiom::dense::MoeHook {
@@ -293,47 +456,171 @@ private:
 TEST_SUITE("device") {
     TEST_CASE("MOE stages: s1 layer 0, both schedules") { both_s1_schedules(layer0(), 0); }
 
+    TEST_CASE("MOE stages: s1 layer 0, both schedules, qwen4.router.fused=false") {
+        t::Fixture& f = t::Fixture::get({.layers = {0}, .router_fused = false});
+        both_s1_schedules(f, 0);
+    }
+
     TEST_CASE("router: logits and the SE gate of the merged matmul at R 32 equal the separate matmuls bitwise") {
-        t::Fixture& f = layer0();
-        t::Driver d(f, "s1", 0);
-        const std::vector<std::int32_t>& tokens = d.golden().tokens();
+        for (const bool router_fused : {true, false}) {
+            CAPTURE(router_fused);
+            t::Fixture& f = t::Fixture::get({.layers = {0}, .router_fused = router_fused});
+            t::Driver d(f, "s1", 0);
+            const std::vector<std::int32_t>& tokens = d.golden().tokens();
+            constexpr int kRows = 20;
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Prefill,
+                .tokens = std::span(tokens).first(kRows),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::Last};
+            std::vector<float> want_logits, want_g;
+            const auto got = d.run_step(step, t::kDecodeR, {"router.logits", "shared.gate"}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                REQUIRE(b.shared_gate.has_value());  // the ceiling precision sets router: the merge is on
+                c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                c.program.slots().router->run(0);
+                c.program.slots().shared_expert->run(0);
+                // The separate calls as the chunk shape makes them (router.cpp, shared_expert.cpp), on the same ffn_x.
+                const auto separate = [&](const char* name, std::size_t width) {
+                    const ttnn::Tensor out = ttnn::matmul(
+                        b.ffn_x,
+                        f.recipe().weights().at(0, name),
+                        false,
+                        false,
+                        std::nullopt,
+                        ttnn::DataType::FLOAT32,
+                        std::nullopt,
+                        std::nullopt,
+                        ttiom::dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4));
+                    std::vector<float> v = t::read_floats(out);
+                    v.resize(kRows * width);  // the step's valid rows
+                    return v;
+                };
+                want_logits = separate("mlp.gate.weight", q::kExperts);
+                want_g = separate("mlp.shared_expert_gate.weight", 1);
+            });
+            const auto bitwise = [](const std::vector<float>& a, const std::vector<float>& b) {
+                return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+            };
+            CHECK(bitwise(got.at("router.logits").values, want_logits));
+            CHECK(bitwise(got.at("shared.gate").values, want_g));
+        }
+    }
+
+    TEST_CASE("router fused: L1 input and DRAM staging sentinel, probs and picks match unfused near-ties only") {
+        t::Fixture& f_fused = t::Fixture::get({.layers = {0}});
+        t::Fixture& f_unfused = t::Fixture::get({.layers = {0}, .router_fused = false});
+        t::Driver d_fused(f_fused, "s1", 0);
+        t::Driver d_unfused(f_unfused, "s1", 0);
+        const std::vector<std::int32_t>& tokens = d_fused.golden().tokens();
+        constexpr float kSentinel = 123.5f;
+        const auto sentinel_bits = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(kSentinel) >> 16);
+        for (const int rows : {1, 20}) {
+            CAPTURE(rows);
+            const ttiom::dense::Step step{
+                .mode = rows == 1 ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill,
+                .tokens = std::span(tokens).first(static_cast<std::size_t>(rows)),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::Last};
+            const RouterStepProbs fused = run_router_step(d_fused, step, t::kDecodeR, true, false, true);
+            const RouterStepProbs unfused = run_router_step(d_unfused, step, t::kDecodeR, false, false, false);
+            REQUIRE(fused.rows == rows);
+            REQUIRE(unfused.rows == rows);
+            REQUIRE(fused.probs.size() == static_cast<std::size_t>(rows) * q::kExperts);
+            REQUIRE(unfused.probs.size() == static_cast<std::size_t>(rows) * q::kExperts);
+
+            // Staging's x columns hold the DRAM sentinel (the fused op read ffn_x_l1), while probs come from L1 x.
+            bool x_is_sentinel = true;
+            for (int r = 0; r < rows && x_is_sentinel; ++r) {
+                std::vector<std::uint16_t> bits(q::kWidth);
+                std::memcpy(
+                    bits.data(),
+                    fused.staging.data() + static_cast<std::ptrdiff_t>(r * kStagingWidth),
+                    q::kWidth * sizeof(std::uint16_t));
+                for (const std::uint16_t b : bits) {
+                    if (b != sentinel_bits) {
+                        x_is_sentinel = false;
+                    }
+                }
+            }
+            CHECK(x_is_sentinel);
+
+            t::RouterPickParity stats;
+            t::accumulate_router_pick_parity(stats, {}, fused.probs, {}, unfused.probs, rows);
+            t::check_router_pick_parity(stats, "s1 L0 fused vs unfused");
+        }
+    }
+
+    TEST_CASE("router fused: preserving PointSink captures logits_out_ and probs, and omits logits when unwanted") {
+        t::Fixture& f_fused = t::Fixture::get({.layers = {0}});
+        t::Fixture& f_unfused = t::Fixture::get({.layers = {0}, .router_fused = false});
+        t::Driver d_fused(f_fused, "s1", 0);
+        t::Driver d_unfused(f_unfused, "s1", 0);
+        const std::vector<std::int32_t>& tokens = d_fused.golden().tokens();
         constexpr int kRows = 20;
         const ttiom::dense::Step step{
             .mode = ttiom::dense::Mode::Prefill,
             .tokens = std::span(tokens).first(kRows),
             .start_pos = 0,
             .logits = ttiom::dense::Logits::Last};
-        std::vector<float> want_logits, want_g;
-        const auto got = d.run_step(step, t::kDecodeR, {"router.logits", "shared.gate"}, [&](t::StepContext& c) {
-            q::Buffers& b = c.program.buffers();
-            REQUIRE(b.shared_gate.has_value());  // the ceiling precision sets router: the merge is on
-            c.write(b.ffn_x, c.golden_padded("ffn.x"));
-            c.program.slots().router->run(0);
-            c.program.slots().shared_expert->run(0);
-            // The separate calls as the chunk shape makes them (router.cpp, shared_expert.cpp), on the same ffn_x.
-            const auto separate = [&](const char* name, std::size_t width) {
-                const ttnn::Tensor out = ttnn::matmul(
-                    b.ffn_x,
-                    f.recipe().weights().at(0, name),
-                    false,
-                    false,
-                    std::nullopt,
-                    ttnn::DataType::FLOAT32,
-                    std::nullopt,
-                    std::nullopt,
-                    ttiom::dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4));
-                std::vector<float> v = t::read_floats(out);
-                v.resize(kRows * width);  // the step's valid rows
-                return v;
-            };
-            want_logits = separate("mlp.gate.weight", q::kExperts);
-            want_g = separate("mlp.shared_expert_gate.weight", 1);
-        });
-        const auto bitwise = [](const std::vector<float>& a, const std::vector<float>& b) {
-            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
-        };
-        CHECK(bitwise(got.at("router.logits").values, want_logits));
-        CHECK(bitwise(got.at("shared.gate").values, want_g));
+        const RouterStepProbs fused = run_router_step(d_fused, step, t::kDecodeR, true, true, false, true);
+        const RouterStepProbs unfused = run_router_step(d_unfused, step, t::kDecodeR, false, true, false, true);
+        REQUIRE(fused.rows == kRows);
+        REQUIRE(fused.has_logits);
+        REQUIRE(unfused.has_logits);
+        CHECK(fused.logits_layer == 0);
+        REQUIRE(fused.logits.size() == static_cast<std::size_t>(kRows) * q::kExperts);
+        REQUIRE(fused.sink_probs.size() == static_cast<std::size_t>(kRows) * q::kExperts);
+        CHECK(std::memcmp(fused.probs.data(), fused.sink_probs.data(), fused.probs.size() * sizeof(float)) == 0);
+
+        t::RouterPickParity stats;
+        t::accumulate_router_pick_parity(stats, fused.logits, fused.probs, unfused.logits, unfused.probs, kRows);
+        t::check_router_pick_parity(stats, "s1 L0 preserving sink");
+
+        const RouterStepProbs no_logits = run_router_step(d_fused, step, t::kDecodeR, true, true, false, false);
+        CHECK_FALSE(no_logits.has_logits);
+        REQUIRE(no_logits.sink_probs.size() == static_cast<std::size_t>(kRows) * q::kExperts);
+        CHECK(std::memcmp(no_logits.probs.data(), fused.probs.data(), fused.probs.size() * sizeof(float)) == 0);
+    }
+
+    TEST_CASE("build_router_proj_weight uses the router_proj memory config for BF16 and BFP8_b; rejects bad specs") {
+        ttnn::MeshDevice& dev = device();
+        const auto info = ttiom::ops::dense_stream_device_info(dev);
+        for (const ttnn::DataType dtype : {ttnn::DataType::BFLOAT16, ttnn::DataType::BFLOAT8_B}) {
+            CAPTURE(dtype);
+            const auto plan = ttiom::ops::plan_router_proj(2048, 288, info, {}, dtype);
+            const ttnn::Tensor router_w =
+                dense_weight_tensor(dev, 2048, 256, synthetic_weight_values(std::size_t{2048} * 256, 11U), dtype);
+            const ttnn::Tensor gate_w = dense_weight_tensor(dev, 2048, 1, synthetic_weight_values(2048U, 23U), dtype);
+            const ttnn::Tensor packed = q::build_router_proj_weight(dev, router_w, gate_w, plan);
+            CHECK(packed.dtype() == dtype);
+            CHECK(packed.logical_shape() == ttnn::Shape({1, 1, 288, 2048}));
+            CHECK(packed.memory_config() == ttiom::ops::router_proj_weight_memory_config(plan, dev));
+            const auto raw_r = raw_padded_tile_bytes(router_w);
+            const auto raw_g = raw_padded_tile_bytes(gate_w);
+            const auto want = q::merge_router_weight_tile_bytes(raw_r, raw_g, dtype, plan);
+            const auto got = raw_padded_tile_bytes(packed);
+            REQUIRE(got.size() == want.size());
+            CHECK(std::memcmp(got.data(), want.data(), want.size()) == 0);
+        }
+
+        const auto plan = ttiom::ops::plan_router_proj(2048, 288, info, {}, ttnn::DataType::BFLOAT16);
+        const ttnn::Tensor rw = dense_weight_tensor(
+            dev, 2048, 256, synthetic_weight_values(std::size_t{2048} * 256, 7U), ttnn::DataType::BFLOAT16);
+        const ttnn::Tensor gw =
+            dense_weight_tensor(dev, 2048, 1, synthetic_weight_values(2048U, 9U), ttnn::DataType::BFLOAT16);
+        const ttnn::Tensor rw_f32 = dense_weight_tensor(
+            dev, 2048, 256, synthetic_weight_values(std::size_t{2048} * 256, 7U), ttnn::DataType::FLOAT32);
+        const ttnn::Tensor gw_bfp8 =
+            dense_weight_tensor(dev, 2048, 1, synthetic_weight_values(2048U, 9U), ttnn::DataType::BFLOAT8_B);
+        const ttnn::Tensor rw_bad_cols = dense_weight_tensor(
+            dev, 2048, 288, synthetic_weight_values(std::size_t{2048} * 288, 7U), ttnn::DataType::BFLOAT16);
+        const ttnn::Tensor gw_bad_cols = dense_weight_tensor(
+            dev, 2048, 16, synthetic_weight_values(std::size_t{2048} * 16, 9U), ttnn::DataType::BFLOAT16);
+        CHECK_THROWS_AS(q::build_router_proj_weight(dev, rw_f32, gw, plan), std::invalid_argument);
+        CHECK_THROWS_AS(q::build_router_proj_weight(dev, rw, gw_bfp8, plan), std::invalid_argument);
+        CHECK_THROWS_AS(q::build_router_proj_weight(dev, rw_bad_cols, gw, plan), std::invalid_argument);
+        CHECK_THROWS_AS(q::build_router_proj_weight(dev, rw, gw_bad_cols, plan), std::invalid_argument);
     }
 
     TEST_CASE("ffn_combine: ffn_y = bf16(routed + shared_y) bit for bit; no allocation on a second run; carried") {
@@ -624,6 +911,32 @@ TEST_SUITE("full") {
         // bf16 logits flip near-ties the ceiling's fp32 logits keep, so c's untied fraction does not apply to them.
         t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = q::Precision{}});
         schedule_case(f, "s1", 0, schedules("s1").front(), false);
+    }
+
+    TEST_CASE("router fused: refdata l1 layers 3 and 39 pick parity report") {
+        t::Fixture& f_true = fast();
+        t::Fixture& f_false = t::Fixture::get({.layers = {3, 39}, .router_fused = false});
+        for (const int layer : {3, 39}) {
+            CAPTURE(layer);
+            t::Driver d_true(f_true, "l1", layer);
+            t::Driver d_false(f_false, "l1", layer);
+            for (const t::Schedule& s : schedules("l1")) {
+                const RouterScheduleRows rt = run_router_schedule(d_true, s, true);
+                const RouterScheduleRows ru = run_router_schedule(d_false, s, false);
+                REQUIRE(rt.logits.size() == ru.logits.size());
+                REQUIRE(rt.skipped_non_fused_rows == ru.skipped_non_fused_rows);
+                if (rt.skipped_non_fused_rows > 0) {
+                    MESSAGE(
+                        "l1 L" << layer << ": " << rt.skipped_non_fused_rows
+                               << " rows skipped (R != 32; the fused router does not run)");
+                }
+                t::RouterPickParity stats;
+                for (std::size_t i = 0; i < rt.logits.size(); ++i) {
+                    t::accumulate_router_pick_parity(stats, rt.logits[i], rt.probs[i], ru.logits[i], ru.probs[i], 1);
+                }
+                t::check_router_pick_parity(stats, ("l1 L" + std::to_string(layer)).c_str());
+            }
+        }
     }
 
     TEST_CASE("MOE stages: the valid rows do not depend on the padded rows") {
