@@ -311,9 +311,31 @@ void Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks) {
     }
 }
 
-void Program::segment_a(int layer, dense::SegmentHooks& hooks) { segment_prefix(layer, /*fast=*/false, hooks); }
+void Program::segment_a(int layer, dense::SegmentHooks& hooks) {
+    // A_L is captured once with m_live = 32 (safe for Decode/Score/Verify/<=32-row Prefill); override live rows on
+    // eager A_L calls too without mutating shape_.rows so hooks see real rows and replay == eager bitwise on all 32.
+    const std::optional<int> saved = env_.live_rows_override;
+    struct Restore {
+        std::optional<int>& slot;
+        std::optional<int> prev;
+        ~Restore() { slot = prev; }
+    } restore{env_.live_rows_override, saved};
+    if (env_.R <= 32) {
+        env_.live_rows_override = 32;
+    }
+    segment_prefix(layer, /*fast=*/false, hooks);
+}
 
 void Program::segment_ab(int layer, dense::SegmentHooks& hooks) {
+    // AB_L / U_L0 / U_rest only replay for 1-row decode; bind m_live = 1 during both capture and eager runs without
+    // mutating shape_.rows.
+    const std::optional<int> saved = env_.live_rows_override;
+    struct Restore {
+        std::optional<int>& slot;
+        std::optional<int> prev;
+        ~Restore() { slot = prev; }
+    } restore{env_.live_rows_override, saved};
+    env_.live_rows_override = 1;
     segment_prefix(layer, /*fast=*/true, hooks);
     shape_.variant = 1;
     segment_b(layer, hooks);

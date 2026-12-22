@@ -693,7 +693,7 @@ public:
             mul(attn_, gate_, gated_);
             env_.point("qsa.gated", layer, gated_);
         }
-        o_mm_->run(gated_, env_.weight(layer, w + "o_proj.weight"), b.attn_y);
+        o_mm_->run(layer, gated_, env_.weight(layer, w + "o_proj.weight"), b.attn_y);
     }
 
     void run_kv_only(int layer) {

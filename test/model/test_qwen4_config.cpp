@@ -606,10 +606,11 @@ TEST_SUITE("qwen4-config") {
         }
     }
 
-    TEST_CASE("qwen4.dense_*: defaults off/empty, canonical lists, illegal values and reordered/stream conflict") {
+    TEST_CASE("qwen4.dense_*: defaults, canonical lists, illegal values and reordered ignored when stream off") {
         const Config d = qwen_config({});
-        for (const char* key :
-             {"qwen4.dense_stream", "qwen4.dense_reordered", "qwen4.dense_auto_bfp8", "qwen4.dense_q8_codes"}) {
+        CHECK(d.get_bool("qwen4.dense_stream"));
+        CHECK(d.source("qwen4.dense_stream") == Source::default_value);
+        for (const char* key : {"qwen4.dense_reordered", "qwen4.dense_auto_bfp8", "qwen4.dense_q8_codes"}) {
             CHECK_FALSE(d.get_bool(key));
             CHECK(d.source(key) == Source::default_value);
         }
@@ -642,9 +643,9 @@ TEST_SUITE("qwen4-config") {
         CHECK(dense_of(c).dense_lossy == "qsa_k,lm_head,gdn_z,shared");
         CHECK(dense_of(c).dense_lossy_fidelity == "lm_head=lofi,gdn_z=hifi2,shared=hifi4");
 
-        const ConfigError reorder = error_of([&] { (void)qwen_config({"qwen4.dense_reordered=true"}); });
-        CHECK(reorder.key() == "qwen4.dense_reordered");
-        CHECK(std::string(reorder.what()).find("qwen4.dense_stream") != std::string::npos);
+        const Config ignored = qwen_config({"qwen4.dense_stream=false", "qwen4.dense_reordered=true"});
+        CHECK_FALSE(ignored.get_bool("qwen4.dense_stream"));
+        CHECK(ignored.get_bool("qwen4.dense_reordered"));
 
         for (const char* bad :
              {"qwen4.dense_lossy=bogus", "qwen4.dense_lossy=gdn_z,gdn_z", "qwen4.dense_lossy=gdn_z,"}) {

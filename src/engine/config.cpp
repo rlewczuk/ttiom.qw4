@@ -135,9 +135,9 @@ const std::vector<KeyDef>& engine_keys() {
         // PERF § 6C shortlist + exact FP32 CPU rescore (Numeric, default off): uploads lm_head as bfp8_b or bfp4_b
         // and rescores top-64 candidates on CPU against a host BF16 lm_head copy.
         {"qwen4.head.shortlist_rescore", Kind::enumeration, "off", 0, 0, {"off", "bfp8", "bfp4"}},
-        // Dense plan policy (015-QW4-PERF/WEIGHTS/DENSE-PLAN): all default off/empty; the resolver records an
-        // unavailable request as fallback with its reason.
-        {"qwen4.dense_stream", Kind::boolean, false},
+        // Dense plan policy (015-QW4-PERF/WEIGHTS/DENSE-PLAN): dense_stream defaults on for supported standalone
+        // projections; other controls default off/empty and record unavailable requests as fallback with their reason.
+        {"qwen4.dense_stream", Kind::boolean, true},
         {"qwen4.dense_reordered", Kind::boolean, false},
         {"qwen4.dense_auto_bfp8", Kind::boolean, false},
         {"qwen4.dense_q8_codes", Kind::boolean, false},
@@ -1083,10 +1083,6 @@ void Config::finish() {
     }
     if (entries_.at("qwen4.qsa.score_fp32").value.get<bool>() && !entries_.at("qwen4.qsa.fused").value.get<bool>()) {
         throw ConfigError("qwen4.qsa.score_fp32", "requires qwen4.qsa.fused=true");
-    }
-    if (entries_.at("qwen4.dense_reordered").value.get<bool>() &&
-        !entries_.at("qwen4.dense_stream").value.get<bool>()) {
-        throw ConfigError("qwen4.dense_reordered", "requires qwen4.dense_stream=true");
     }
     if (const std::string fidelity_text = entries_.at("qwen4.dense_lossy_fidelity").value.get<std::string>();
         !fidelity_text.empty()) {

@@ -1431,6 +1431,98 @@ TEST_SUITE("stage") {
         CHECK(mv.rel_l2 < 1e-3);
         CHECK(mp.rel_l2 < 1e-3);
     }
+
+    TEST_CASE("qsa: dense_stream o_proj BankOrder bitwise equal to legacy across QSA modes, 1-4/16 rows and R=2048") {
+        constexpr int kL = 3;
+        const auto equal_bits = [](std::span<const float> a, std::span<const float> b) {
+            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+        for (const bool qsa_fused : {false, true}) {
+            CAPTURE(qsa_fused);
+            t::Fixture& f_stream = t::Fixture::get(
+                {.layers = {kL}, .top = false, .sessions = 1, .qsa_fused = qsa_fused, .dense_stream = true});
+            t::Fixture& f_legacy = t::Fixture::get(
+                {.layers = {kL}, .top = false, .sessions = 1, .qsa_fused = qsa_fused, .dense_stream = false});
+            CHECK(
+                f_stream.recipe().weights().plan("layers.3.self_attn.o_proj.weight").layout.kind ==
+                ttiom::dense::LayoutKind::BankOrder);
+            CHECK(
+                f_legacy.recipe().weights().plan("layers.3.self_attn.o_proj.weight").layout.kind ==
+                ttiom::dense::LayoutKind::WidthSharded);
+
+            t::Driver ds(f_stream, "s1", kL);
+            t::Driver dl(f_legacy, "s1", kL);
+            const t::Golden& g = ds.golden();
+
+            // 1, 4, and 16 live rows at R=32.
+            for (const int n_rows : {1, 4, 16}) {
+                CAPTURE(n_rows);
+                std::vector<std::int32_t> ids;
+                std::vector<std::int32_t> sess(static_cast<std::size_t>(n_rows), 0);
+                std::vector<std::int64_t> pos;
+                std::vector<ttiom::dense::Mode> modes(
+                    static_cast<std::size_t>(n_rows),
+                    n_rows == 16 ? ttiom::dense::Mode::Score : ttiom::dense::Mode::Decode);
+                for (int i = 0; i < n_rows; ++i) {
+                    ids.push_back(g.tokens().at(static_cast<std::size_t>(64 + i)));
+                    pos.push_back(64 + i);
+                }
+                const ttiom::dense::Step step{
+                    .mode = modes[0],
+                    .tokens = ids,
+                    .start_pos = 64,
+                    .logits = ttiom::dense::Logits::Last,
+                    .sessions = sess,
+                    .positions = pos,
+                    .modes = modes};
+                load_golden(f_stream, g, 0, 64);
+                const auto cap_s = ds.run_step(step, t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) {
+                    c.write(c.program.buffers().attn_x, "attn.x");
+                    c.write(c.program.buffers().attn_x32, "attn.x");
+                    c.program.slots().qsa->run(kL);
+                    c.program.env().point("attn.y", kL, c.program.buffers().attn_y);
+                });
+                load_golden(f_legacy, g, 0, 64);
+                const auto cap_l = dl.run_step(step, t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) {
+                    c.write(c.program.buffers().attn_x, "attn.x");
+                    c.write(c.program.buffers().attn_x32, "attn.x");
+                    c.program.slots().qsa->run(kL);
+                    c.program.env().point("attn.y", kL, c.program.buffers().attn_y);
+                });
+                CHECK(equal_bits(cap_s.at("attn.y").values, cap_l.at("attn.y").values));
+            }
+
+            // R=2048 Chunk Step (unfused QSA).
+            if (!qsa_fused) {
+                ds.chunk_R = 2048;
+                dl.chunk_R = 2048;
+                std::vector<std::int32_t> ids(64);
+                std::vector<std::int32_t> sess(64, 0);
+                for (int i = 0; i < 64; ++i) {
+                    ids[static_cast<std::size_t>(i)] = g.tokens().at(static_cast<std::size_t>(i));
+                }
+                const ttiom::dense::Step step{
+                    .mode = ttiom::dense::Mode::Prefill,
+                    .tokens = ids,
+                    .start_pos = 0,
+                    .logits = ttiom::dense::Logits::Last,
+                    .sessions = sess};
+                const auto cap_s = ds.run_step(step, 2048, {"attn.y"}, [&](t::StepContext& c) {
+                    c.write(c.program.buffers().attn_x, "attn.x");
+                    c.write(c.program.buffers().attn_x32, "attn.x");
+                    c.program.slots().qsa->run(kL);
+                    c.program.env().point("attn.y", kL, c.program.buffers().attn_y);
+                });
+                const auto cap_l = dl.run_step(step, 2048, {"attn.y"}, [&](t::StepContext& c) {
+                    c.write(c.program.buffers().attn_x, "attn.x");
+                    c.write(c.program.buffers().attn_x32, "attn.x");
+                    c.program.slots().qsa->run(kL);
+                    c.program.env().point("attn.y", kL, c.program.buffers().attn_y);
+                });
+                CHECK(equal_bits(cap_s.at("attn.y").values, cap_l.at("attn.y").values));
+            }
+        }
+    }
 }  // TEST_SUITE
 
 TEST_SUITE("full") {

@@ -79,6 +79,7 @@ struct MatrixRequest {
     ttnn::DataType stage_dtype = ttnn::DataType::BFLOAT16;  // today's storage dtype from the existing hooks
     Fidelity fidelity = Fidelity::HiFi4;                    // today's stage fidelity
     LayoutKind layout = LayoutKind::Interleaved;            // today's layout from existing fusions
+    KOrder k_order = KOrder::Standard;                      // selected K order (Reordered only with BankOrder)
     bool gr_fused = false;
     bool qsa_fused = false;
     bool stream_eligible = false;  // a 2-D projection that dense_stream / dense_reordered concern
@@ -122,8 +123,8 @@ std::string canonical_dense_lossy_fidelity(std::string_view lossy_fidelity);
 void check_dense_lossy_fidelity_subset(std::string_view lossy, std::string_view lossy_fidelity);
 
 // Parses and validates the canonical config strings. Throws std::invalid_argument with a message naming the policy
-// for malformed, duplicate, unknown or out-of-subset entries, a shared fidelity other than hifi4, or reordered
-// without stream.
+// for malformed, duplicate, unknown or out-of-subset entries, or a shared fidelity other than hifi4. When `stream` is
+// false, `reordered` is ignored (`policy.reordered == false`).
 DensePolicy parse_dense_policy(
     bool stream,
     bool reordered,

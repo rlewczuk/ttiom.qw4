@@ -147,7 +147,10 @@ std::vector<std::uint32_t> iota(std::uint32_t first, std::uint32_t n) {
 TEST_CASE("load: layers {0, 3} but their Engram projections, the mixer and lm_head in chunks; no token_embd.weight") {
     const Gr& g = gr();
     const dense::Weights& w = g.recipe->weights();
-    const dense::GgufUploadPlan plan = qwen4::qwen4_gguf_plan(g.gguf, g.recipe->args(), false);
+    qwen4::GgufPlanOptions plan_opts;
+    plan_opts.precision = g.recipe->precision();
+    plan_opts.policy.stream = dense::Config{}.dense_stream;
+    const dense::GgufUploadPlan plan = qwen4::qwen4_gguf_plan(g.gguf, g.recipe->args(), false, plan_opts);
     const dense::ds::Device facts = dense::ds::device_facts(device());
     std::size_t uploaded = 0, bytes = 0;
     const auto table = qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16);
@@ -156,6 +159,12 @@ TEST_CASE("load: layers {0, 3} but their Engram projections, the mixer and lm_he
     };
     // A table weight's bytes as loaded: N padded to the plan's (one chunk); it is width-sharded in DRAM.
     const auto loaded_bytes = [&](const dense::GgufTensorSpec& spec, std::string_view key, const ttnn::Tensor& d) {
+        if (spec.device_spec) {
+            const tt::tt_metal::TensorSpec expected_spec = spec.device_spec(device());
+            CHECK(d.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM);
+            CHECK(d.logical_shape() == expected_spec.logical_shape());
+            return static_cast<std::size_t>(spec.plan.padded_bytes);
+        }
         const std::size_t r_tiles = (spec.rows + 31U) / 32U;
         const std::size_t c_tiles = (spec.cols + 31U) / 32U;
         const dense::ds::Entry* e = dense::ds::entry(table, key);

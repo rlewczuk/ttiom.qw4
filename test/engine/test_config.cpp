@@ -426,7 +426,7 @@ TEST_SUITE("config") {
         CHECK(c.memory_cap_mib() == std::nullopt);
         CHECK(c.get_bool("moe.host_fill"));
         CHECK(c.get_bool("moe.fused_experts"));
-        CHECK_FALSE(c.get_bool("qwen4.dense_stream"));
+        CHECK(c.get_bool("qwen4.dense_stream"));
         CHECK_FALSE(c.get_bool("qwen4.dense_reordered"));
         CHECK_FALSE(c.get_bool("qwen4.dense_auto_bfp8"));
         CHECK_FALSE(c.get_bool("qwen4.dense_q8_codes"));
@@ -916,7 +916,8 @@ TEST_SUITE("config") {
         CHECK(qwen_dense({"qwen4.gdn_fuse="}).gdn_fuse.empty());
         CHECK(qwen_dense({}).moe_fused_experts);
         CHECK_FALSE(qwen_dense({"moe.fused_experts=false"}).moe_fused_experts);
-        CHECK_FALSE(qwen_dense({}).dense_stream);
+        CHECK(qwen_dense({}).dense_stream);
+        CHECK_FALSE(qwen_dense({"qwen4.dense_stream=false"}).dense_stream);
         CHECK_FALSE(qwen_dense({}).dense_reordered);
         CHECK_FALSE(qwen_dense({}).dense_auto_bfp8);
         CHECK_FALSE(qwen_dense({}).dense_q8_codes);
@@ -940,7 +941,7 @@ TEST_SUITE("config") {
     TEST_CASE("qwen4.dense_*: booleans, canonical lists, illegal values and conflicts") {
         const Config d = with_sets({});
         const json de = event_of(d);
-        CHECK(de["config"]["qwen4.dense_stream"] == false);
+        CHECK(de["config"]["qwen4.dense_stream"] == true);
         CHECK(de["config"]["qwen4.dense_reordered"] == false);
         CHECK(de["config"]["qwen4.dense_auto_bfp8"] == false);
         CHECK(de["config"]["qwen4.dense_q8_codes"] == false);
@@ -950,12 +951,10 @@ TEST_SUITE("config") {
         for (const char* key :
              {"qwen4.dense_stream", "qwen4.dense_reordered", "qwen4.dense_auto_bfp8", "qwen4.dense_q8_codes"}) {
             CAPTURE(key);
-            if (std::string(key) != "qwen4.dense_reordered") {
-                const std::string on_set = std::string(key) + "=true";
-                const Config on = with_sets({on_set.c_str()});
-                CHECK(on.get_bool(key));
-                CHECK(on.source(key) == Source::set);
-            }
+            const std::string on_set = std::string(key) + "=true";
+            const Config on = with_sets({on_set.c_str()});
+            CHECK(on.get_bool(key));
+            CHECK(on.source(key) == Source::set);
             for (const char* bad : {"yes", "1", "0", "abc"}) {
                 const std::string set = std::string(key) + "=" + bad;
                 check_names(set_error(set.c_str()), key);
@@ -1034,17 +1033,17 @@ TEST_SUITE("config") {
             with_sets({"qwen4.dense_lossy=shared", "qwen4.dense_lossy_fidelity=shared=hifi4"})
                 .get_string("qwen4.dense_lossy_fidelity") == "shared=hifi4");
 
-        // dense_reordered requires dense_stream.
+        // dense_reordered is accepted even when dense_stream=false (ignored when streaming is disabled).
         {
-            const ConfigError e = error_of([&] { (void)with_sets({"qwen4.dense_reordered=true"}); });
-            CHECK(e.key() == "qwen4.dense_reordered");
-            CHECK(std::string(e.what()).find("qwen4.dense_stream") != std::string::npos);
+            const Config ignored = with_sets({"qwen4.dense_stream=false", "qwen4.dense_reordered=true"});
+            CHECK_FALSE(ignored.get_bool("qwen4.dense_stream"));
+            CHECK(ignored.get_bool("qwen4.dense_reordered"));
             const Config ok = with_sets({"qwen4.dense_stream=true", "qwen4.dense_reordered=true"});
             CHECK(ok.get_bool("qwen4.dense_reordered"));
             CHECK(with_sets({"qwen4.dense_reordered=false"}).get_bool("qwen4.dense_reordered") == false);
         }
         const Config r = with_sets({"reproducible=true"});
-        CHECK_FALSE(r.get_bool("qwen4.dense_stream"));
+        CHECK(r.get_bool("qwen4.dense_stream"));
         CHECK(r.get_string("qwen4.dense_lossy").empty());
     }
 

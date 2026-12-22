@@ -461,4 +461,125 @@ inline std::optional<DenseStreamResolution> dense_stream_lookup(
         .exact = std::move(exact), .reordered = std::move(reordered), .prefill = std::move(*prefill)};
 }
 
+// Synthesizes a host-only DenseStreamDeviceInfo matching the measured Blackhole p150a topology when no live device
+// was passed (e.g. host GGUF plan tests); non-matching topologies yield an empty grid so lookup falls back.
+inline ttiom::ops::DenseStreamDeviceInfo synthetic_dense_stream_device_info(
+    std::uint32_t dram_banks, std::uint32_t dram_cores) {
+    ttiom::ops::DenseStreamDeviceInfo info;
+    info.banks = dram_banks;
+    if (dram_banks == 8U && dram_cores == 110U) {
+        info.grid_x = 11;
+        info.grid_y = 10;
+        info.l1_available_bytes = 1350ULL << 10;
+        info.optimal_dram_workers = {{0, 0}, {0, 2}, {0, 4}, {0, 6}, {10, 1}, {10, 3}, {10, 5}, {10, 7}};
+    } else {
+        info.grid_x = 0;
+        info.grid_y = 0;
+    }
+    return info;
+}
+
+struct DenseStreamSiteParams {
+    ttnn::DataType x_dtype = ttnn::DataType::BFLOAT16;
+    ttnn::DataType out_dtype = ttnn::DataType::BFLOAT16;
+    DenseStreamIo io{};
+    std::uint32_t legacy_k_block = 0;
+    ttiom::ops::DenseStreamSchedule schedule = ttiom::ops::DenseStreamSchedule::Default;
+};
+
+// Returns the dense_stream table parameters for the four BF16 mixer projection families, or std::nullopt for sites
+// not wired here or excluded by the current fusion/precision mode.
+inline std::optional<DenseStreamSiteParams> mixer_dense_stream_site(
+    std::string_view table_key, bool gdn_proj, bool gdn_norm, bool qsa32) {
+    using Schedule = ttiom::ops::DenseStreamSchedule;
+    if (table_key == "linear_attn.in_proj_qkv.weight") {
+        if (gdn_proj) {
+            return std::nullopt;
+        }
+        return DenseStreamSiteParams{
+            .x_dtype = ttnn::DataType::BFLOAT16,
+            .out_dtype = ttnn::DataType::BFLOAT16,
+            .io = DenseStreamIo{},
+            .legacy_k_block = 2,
+            .schedule = Schedule::Ascending};
+    }
+    if (table_key == "linear_attn.in_proj_z.weight") {
+        if (gdn_proj) {
+            return std::nullopt;
+        }
+        return DenseStreamSiteParams{
+            .x_dtype = ttnn::DataType::BFLOAT16,
+            .out_dtype = ttnn::DataType::BFLOAT16,
+            .io = DenseStreamIo{},
+            .legacy_k_block = 2,
+            .schedule = Schedule::TwoReaders};
+    }
+    if (table_key == "linear_attn.out_proj.weight") {
+        if (!gdn_norm) {
+            return std::nullopt;
+        }
+        return DenseStreamSiteParams{
+            .x_dtype = ttnn::DataType::BFLOAT16,
+            .out_dtype = ttnn::DataType::FLOAT32,
+            .io = DenseStreamIo{.l1_input = true, .l1_output = false},
+            .legacy_k_block = 4,
+            .schedule = Schedule::TwoReaders};
+    }
+    if (table_key == "self_attn.o_proj.weight") {
+        if (!qsa32) {
+            return std::nullopt;
+        }
+        return DenseStreamSiteParams{
+            .x_dtype = ttnn::DataType::FLOAT32,
+            .out_dtype = ttnn::DataType::FLOAT32,
+            .io = DenseStreamIo{},
+            .legacy_k_block = 4,
+            .schedule = Schedule::TwoReaders};
+    }
+    return std::nullopt;
+}
+
+// Queries dense_stream_lookup at the site's actual shape, dtypes, I/O, fidelity and schedule. Selects `reordered`
+// only when `allow_reordered && res->reordered`, else `exact` (KOrder::Standard), else std::nullopt.
+inline std::optional<DenseStreamChoice> select_dense_stream_choice(
+    const ttiom::ops::DenseStreamDeviceInfo& dev,
+    std::uint32_t k,
+    std::uint32_t n,
+    ttiom::ops::WeightFormat weight_format,
+    ttnn::DataType x_dtype,
+    ttnn::DataType out_dtype,
+    tt::tt_metal::MathFidelity fidelity,
+    const DenseStreamSiteParams& site,
+    std::uint32_t rows,
+    DenseStreamRowRegime row_regime,
+    bool allow_reordered) {
+    DenseStreamKey key;
+    key.topology = DenseStreamTopology{dev.banks, dev.grid_x, dev.grid_y};
+    key.k = k;
+    key.n = n;
+    key.row_regime = row_regime;
+    key.rows = rows;
+    key.io = (row_regime == DenseStreamRowRegime::Prefill || rows > 4U) ? DenseStreamIo{} : site.io;
+    key.weight_format = weight_format;
+    key.x_dtype = x_dtype;
+    key.out_dtype = out_dtype;
+    key.fidelity = fidelity;
+    key.legacy_k_block = site.legacy_k_block;
+    key.schedule = site.schedule;
+    const std::optional<DenseStreamResolution> res = dense_stream_lookup(dev, key);
+    if (!res) {
+        return std::nullopt;
+    }
+    if (row_regime == DenseStreamRowRegime::Prefill) {
+        return res->prefill;
+    }
+    if (allow_reordered && res->reordered) {
+        return *res->reordered;
+    }
+    if (res->exact) {
+        return *res->exact;
+    }
+    return std::nullopt;
+}
+
 }  // namespace ttiom::models::qwen4

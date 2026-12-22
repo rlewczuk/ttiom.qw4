@@ -24,6 +24,7 @@
 #include "model/dense/qsa_tables.hpp"
 #include "model/gdn_fuse.hpp"
 #include "model/model.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -84,8 +85,10 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
         .gr_fused = gr_fused_,
         .qsa_fused = qsa_fused_,
         .gdn_proj = gdn_fuse_.proj,
+        .gdn_norm = gdn_fuse_.norm,
         .dram_banks = facts.banks,
         .dram_cores = facts.cores,
+        .dense_stream_device = ops::dense_stream_device_info(device),
         .role = dense::MatrixRole::Backbone,
         .policy = dense_policy_,
         .precision = precision_,

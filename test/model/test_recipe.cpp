@@ -356,12 +356,13 @@ TEST_SUITE("host") {
         CHECK(gdn_msg.find("qwen4.gdn_fuse") != std::string::npos);
         CHECK(gdn_msg.find("proj,proj") != std::string::npos);
 
-        ttiom::dense::Config bad_reordered;
-        bad_reordered.dense_reordered = true;
+        // dense_reordered with dense_stream=false is accepted (ignored when streaming is disabled).
+        ttiom::dense::Config ignored_reordered;
+        ignored_reordered.dense_stream = false;
+        ignored_reordered.dense_reordered = true;
         const std::string reordered_msg =
-            refusal([&] { (void)ttiom::models::qwen4::Recipe(gguf, bad_reordered, Precision{.hc = true}); });
-        CHECK(reordered_msg.find("qwen4.dense_reordered") != std::string::npos);
-        CHECK(reordered_msg.find("qwen4.dense_stream") != std::string::npos);
+            refusal([&] { (void)ttiom::models::qwen4::Recipe(gguf, ignored_reordered, Precision{.hc = true}); });
+        CHECK(reordered_msg.find("qwen4.dense_reordered") == std::string::npos);
 
         ttiom::dense::Config bad_lossy;
         bad_lossy.dense_lossy = "gdn_z";

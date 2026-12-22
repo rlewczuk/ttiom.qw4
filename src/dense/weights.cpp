@@ -180,7 +180,7 @@ MatrixPlan base_plan(const MatrixRequest& request, const MatrixConstraints& cons
     plan.rows = request.rows;
     plan.cols = request.cols;
     plan.layout.kind = request.layout;
-    plan.layout.k_order = KOrder::Standard;
+    plan.layout.k_order = request.k_order;
     const std::uint64_t page = tile_page_bytes(request.stage_dtype);
     plan.useful_bytes = useful_bytes(plan.logical, request.rows, request.cols);
 
@@ -434,12 +434,9 @@ DensePolicy parse_dense_policy(
     bool q8_codes,
     std::string_view lossy,
     std::string_view lossy_fidelity) {
-    if (reordered && !stream) {
-        throw std::invalid_argument("qwen4.dense_reordered: requires qwen4.dense_stream=true");
-    }
     DensePolicy policy;
     policy.stream = stream;
-    policy.reordered = reordered;
+    policy.reordered = stream && reordered;
     policy.auto_bfp8 = auto_bfp8;
     policy.q8_codes = q8_codes;
 
@@ -615,13 +612,13 @@ MatrixPlan resolve_matrix_plan(
     }
 
     if (policy.stream && request.stream_eligible) {
-        // An existing bank-order layout (fused GR up or a resolved Q8 BankOrder plan) already satisfies the
-        // request; matrices outside request.stream_eligible (non-whole-tile norms, conv taps, biases) are not
-        // request sites.
+        // An existing bank-order layout (fused GR up, a resolved Q8 BankOrder plan, or a dense_stream mixer site)
+        // already satisfies the request; matrices outside request.stream_eligible (non-whole-tile norms, conv taps,
+        // biases) are not request sites.
         if (plan.layout.kind != LayoutKind::BankOrder) {
             reason("qwen4.dense_stream: bank-order consumer unavailable");
         }
-        if (policy.reordered) {
+        if (policy.reordered && plan.layout.k_order != KOrder::Reordered) {
             reason("qwen4.dense_reordered: reordered K-order consumer unavailable");
         }
     }

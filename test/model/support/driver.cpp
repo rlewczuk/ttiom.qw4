@@ -66,13 +66,14 @@ std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const bool qsa_score_fp32 = o.qsa_score_fp32.has_value() ? *o.qsa_score_fp32 : (qsa_fused && env_qsa_score_fp32());
     const std::string gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     const bool router_fused = o.router_fused.value_or(ttiom::dense::Config{}.router_fused);
+    const bool dense_stream = o.dense_stream.value_or(ttiom::dense::Config{}.dense_stream);
     std::string key =
         p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") + (gr_fused ? "gr_fused|" : "gr_unfused|") +
         (gr_deferred_norm ? "gr_deferred|" : "") + (qsa_fused ? "qsa_fused|" : "qsa_unfused|") +
         (qsa_score_fp32 ? "qsa_score_fp32|" : "qsa_score_bf16|") + "gdn_fuse=" + gdn_fuse +
-        (router_fused ? "|router_fused|" : "|router_unfused|") + (o.moe_fast_path ? "|moe_fast_path|" : "|") +
-        "sessions " + std::to_string(o.sessions) + "|C " + std::to_string(o.context_length) + "|" + o.kv_format +
-        "|v " + std::to_string(o.verify_rows) + "|";
+        (router_fused ? "|router_fused|" : "|router_unfused|") + (dense_stream ? "dense_stream|" : "dense_legacy|") +
+        (o.moe_fast_path ? "|moe_fast_path|" : "|") + "sessions " + std::to_string(o.sessions) + "|C " +
+        std::to_string(o.context_length) + "|" + o.kv_format + "|v " + std::to_string(o.verify_rows) + "|";
     for (const int l : o.layers) {
         key += std::to_string(l) + ",";
     }
@@ -264,6 +265,9 @@ Fixture::Fixture(const FixtureOptions& o) {
     config_.gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     if (o.router_fused.has_value()) {
         config_.router_fused = *o.router_fused;
+    }
+    if (o.dense_stream.has_value()) {
+        config_.dense_stream = *o.dense_stream;
     }
     if (!o.kv_format.empty()) {
         config_.kv_format = o.kv_format;

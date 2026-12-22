@@ -1923,7 +1923,250 @@ TEST_CASE("qwen4_gguf_plan: invalid plan options are rejected before producers r
     bad_gr.gr_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT8_B; };
     CHECK_THROWS_AS((void)qwen4_gguf_plan(set, args, false, bad_gr), std::invalid_argument);
 
-    CHECK_THROWS_AS(ttiom::dense::parse_dense_policy(false, true, false, false, "", ""), std::invalid_argument);
+    const auto ignored = ttiom::dense::parse_dense_policy(false, true, false, false, "", "");
+    CHECK_FALSE(ignored.stream);
+    CHECK_FALSE(ignored.reordered);
     CHECK_THROWS_AS(
         ttiom::dense::parse_dense_policy(false, false, false, false, "gdn_z", "qsa_k=hifi2"), std::invalid_argument);
+}
+
+namespace {
+
+// Writes a compact 2-layer + Drafter MXFP4 GGUF at Qwen4's exact mixer shapes (hidden=2048, qkv=8192, v=4096,
+// nh*hd=4096) so dense_stream_table.hpp lookups match on host.
+void write_mixer_shape_qwen4(const fs::path& path) {
+    constexpr std::uint32_t hidden = 2048;
+    constexpr std::uint32_t hc_count = 1;
+    constexpr std::uint32_t hc_lowrank = 32;
+    constexpr std::uint32_t K_hc = hidden * hc_count;
+    constexpr std::uint32_t vocab = 32;
+    constexpr std::uint32_t experts = 2;
+    constexpr std::uint32_t moe_inter = 32;
+    constexpr std::uint32_t shared_inter = 32;
+    constexpr std::uint32_t nk = 16;
+    constexpr std::uint32_t nv = 32;
+    constexpr std::uint32_t kd = 128;
+    constexpr std::uint32_t vd = 128;
+    constexpr std::uint32_t k_dim = nk * kd;
+    constexpr std::uint32_t v_dim = nv * vd;
+    constexpr std::uint32_t qkv_dim = 2U * k_dim + v_dim;
+    constexpr std::uint32_t conv_t = 4;
+    constexpr std::uint32_t nh = 16;
+    constexpr std::uint32_t nkv = 2;
+    constexpr std::uint32_t hd = 256;
+    constexpr std::uint32_t rope_r = 64;
+    constexpr std::uint32_t ix_nh = 4;
+    constexpr std::uint32_t ix_hd = 128;
+
+    GgufWriter w;
+    w.set_alignment(4096);
+    w.add_string("general.architecture", "qwen4exp");
+    w.add_u32("qwen4exp.embedding_length", hidden);
+    w.add_u32("qwen4exp.hyper_connection.count", hc_count);
+    w.add_u32("qwen4exp.hyper_connection.low_rank", hc_lowrank);
+    w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    w.add_u32("qwen4exp.vocab_size", vocab);
+    w.add_u32("qwen4exp.block_count", 3U);
+    w.add_u32("qwen4exp.nextn_predict_layers", 1U);
+    w.add_array_bool("qwen4exp.attention.recurrent_layers", {true, false, true});
+    w.add_u32("qwen4exp.ssm.group_count", nk);
+    w.add_u32("qwen4exp.ssm.time_step_rank", nv);
+    w.add_u32("qwen4exp.ssm.state_size", kd);
+    w.add_u32("qwen4exp.ssm.inner_size", v_dim);
+    w.add_u32("qwen4exp.ssm.conv_kernel", conv_t);
+    w.add_u32("qwen4exp.attention.head_count", nh);
+    w.add_u32("qwen4exp.attention.head_count_kv", nkv);
+    w.add_u32("qwen4exp.attention.key_length", hd);
+    w.add_f32("qwen4exp.rope.freq_base", 1e7f);
+    w.add_u32("qwen4exp.rope.dimension_count", rope_r);
+    w.add_u32("qwen4exp.attention.indexer.head_count", ix_nh);
+    w.add_u32("qwen4exp.attention.indexer.key_length", ix_hd);
+    w.add_array_i32("qwen4exp.attention.compress_ratios", {0, 4, 0});
+    w.add_u32("qwen4exp.attention.indexer.top_k", 32);
+    w.add_u32("qwen4exp.expert_count", experts);
+    w.add_u32("qwen4exp.expert_used_count", 2);
+    w.add_u32("qwen4exp.expert_feed_forward_length", moe_inter);
+    w.add_u32("qwen4exp.expert_shared_feed_forward_length", shared_inter);
+
+    const auto add_mxfp4 = [&](std::string name, std::uint32_t K, std::uint32_t N) {
+        w.add_tensor(std::move(name), Type::MXFP4, {K, N}, make_quant_payload(Type::MXFP4, N, K));
+    };
+
+    add_mxfp4("token_embd.weight", hidden, vocab);
+    add_mxfp4("output.weight", hidden, vocab);
+    w.add_tensor("output_hc_norm.weight", Type::F32, {K_hc}, pack_f32(std::vector<float>(K_hc, 1.5f)));
+    add_mxfp4("output_hc_down.weight", K_hc, hc_lowrank);
+    add_mxfp4("output_hc_up.weight", hc_lowrank, K_hc);
+
+    for (std::uint32_t L = 0; L < 3U; ++L) {
+        const std::string blk = "blk." + std::to_string(L) + ".";
+        w.add_tensor(blk + "ffn_gate_exps.weight", Type::MXFP4, {hidden, moe_inter, experts});
+        w.add_tensor(blk + "ffn_up_exps.weight", Type::MXFP4, {hidden, moe_inter, experts});
+        w.add_tensor(blk + "ffn_down_exps.weight", Type::MXFP4, {moe_inter, hidden, experts});
+        for (const char* tag : {"hc_attn", "hc_ffn"}) {
+            w.add_tensor(blk + tag + "_norm.weight", Type::F32, {K_hc}, pack_f32(std::vector<float>(K_hc, 2.0f)));
+            add_mxfp4(blk + tag + "_down_inject.weight", K_hc, hc_lowrank + hc_count);
+            add_mxfp4(blk + tag + "_up.weight", hc_lowrank, K_hc);
+        }
+        add_mxfp4(blk + "ffn_gate_inp.weight", hidden, experts);
+        w.add_tensor(blk + "ffn_gate_inp_shexp.weight", Type::F32, {hidden}, pack_f32(seq_vals(hidden)));
+        add_mxfp4(blk + "ffn_gate_shexp.weight", hidden, shared_inter);
+        add_mxfp4(blk + "ffn_up_shexp.weight", hidden, shared_inter);
+        add_mxfp4(blk + "ffn_down_shexp.weight", shared_inter, hidden);
+        if (L == 0U) {
+            add_mxfp4(blk + "attn_qkv.weight", hidden, qkv_dim);
+            add_mxfp4(blk + "attn_gate.weight", hidden, v_dim);
+            w.add_tensor(
+                blk + "ssm_conv1d.weight",
+                Type::F32,
+                {conv_t, qkv_dim},
+                pack_f32(seq_vals(std::size_t{conv_t} * qkv_dim)));
+            w.add_tensor(blk + "ssm_dt.bias", Type::F32, {nv}, pack_f32(seq_vals(nv)));
+            w.add_tensor(blk + "ssm_a", Type::F32, {nv}, pack_f32(std::vector<float>(nv, -1.0f)));
+            add_mxfp4(blk + "ssm_beta.weight", hidden, nv);
+            add_mxfp4(blk + "ssm_alpha.weight", hidden, nv);
+            w.add_tensor(blk + "ssm_norm.weight", Type::F32, {vd}, pack_f32(seq_vals(vd)));
+            add_mxfp4(blk + "ssm_out.weight", v_dim, hidden);
+        } else {
+            add_mxfp4(blk + "attn_q.weight", hidden, 2U * nh * hd);
+            add_mxfp4(blk + "attn_k.weight", hidden, nkv * hd);
+            add_mxfp4(blk + "attn_v.weight", hidden, nkv * hd);
+            add_mxfp4(blk + "attn_output.weight", nh * hd, hidden);
+            w.add_tensor(blk + "attn_q_norm.weight", Type::F32, {hd}, pack_f32(seq_vals(hd)));
+            w.add_tensor(blk + "attn_k_norm.weight", Type::F32, {hd}, pack_f32(seq_vals(hd)));
+            add_mxfp4(blk + "indexer.q_proj.weight", hidden, ix_nh * ix_hd);
+            add_mxfp4(blk + "indexer.k_proj.weight", hidden, ix_hd);
+            w.add_tensor(blk + "indexer.q_norm.weight", Type::F32, {ix_hd}, pack_f32(seq_vals(ix_hd)));
+            w.add_tensor(blk + "indexer.k_norm.weight", Type::F32, {ix_hd}, pack_f32(seq_vals(ix_hd)));
+            w.add_tensor(
+                blk + "indexer.weights_proj.weight",
+                Type::F32,
+                {hidden, ix_nh},
+                pack_f32(seq_vals(std::size_t{ix_nh} * hidden)));
+            w.add_tensor(blk + "indexer.k_scale", Type::F32, {ix_hd}, pack_f32(std::vector<float>(ix_hd, 1.0f)));
+        }
+    }
+    w.add_tensor("blk.2.nextn.enorm.weight", Type::F32, {hidden}, pack_f32(std::vector<float>(hidden, 1.5f)));
+    w.add_tensor("blk.2.nextn.hnorm.weight", Type::F32, {hidden}, pack_f32(std::vector<float>(hidden, 1.5f)));
+    add_mxfp4("blk.2.nextn.eh_proj.weight", 2U * hidden, hidden);
+    w.add_tensor("blk.2.nextn.hc_head_norm.weight", Type::F32, {K_hc}, pack_f32(std::vector<float>(K_hc, 1.5f)));
+    add_mxfp4("blk.2.nextn.hc_head_down.weight", K_hc, hc_lowrank);
+    add_mxfp4("blk.2.nextn.hc_head_up.weight", hc_lowrank, K_hc);
+    w.write(path);
+}
+
+}  // namespace
+
+TEST_CASE("qwen4_gguf_plan: dense_stream mixer sites resolve BankOrder, unpack parity, fallback and Drafter") {
+    // Disk writes ~48 MiB (within 8-64 MiB): full Qwen4 mixer shapes (2048x8192, 2048x4096, 4096x2048) are needed to
+    // match dense_stream_table.hpp entries and verify host BankLocalNMajor packing parity.
+    const ScopedFile file{temp_dir() / "test_qwen4_plan_mixer_stream.gguf"};
+    write_mixer_shape_qwen4(file.path);
+    const GgufSet set(file.path);
+    const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+    const auto digest_of = [](const GgufUploadPlan& p) {
+        std::vector<ttiom::dense::MatrixPlan> plans;
+        plans.reserve(p.tensors.size());
+        for (const auto& s : p.tensors) {
+            plans.push_back(s.plan);
+        }
+        return ttiom::dense::dense_plan_digest(plans);
+    };
+
+    // Streaming off (and streaming off + dense_reordered=true) produce identical legacy plans.
+    ttiom::models::qwen4::GgufPlanOptions legacy_opts;
+    legacy_opts.gdn_proj = false;
+    legacy_opts.gdn_norm = true;
+    legacy_opts.policy = ttiom::dense::parse_dense_policy(false, false, false, false, "", "");
+    const GgufUploadPlan legacy_plan = qwen4_gguf_plan(set, args, false, legacy_opts);
+
+    ttiom::models::qwen4::GgufPlanOptions ignored_reordered = legacy_opts;
+    ignored_reordered.policy = ttiom::dense::parse_dense_policy(false, true, false, false, "", "");
+    const GgufUploadPlan ignored_plan = qwen4_gguf_plan(set, args, false, ignored_reordered);
+    CHECK(digest_of(legacy_plan) == digest_of(ignored_plan));
+
+    // Streaming on with !gdn_proj, gdn_norm=true, precision.qsa=true routes all 4 BF16 mixer sites to BankOrder Exact.
+    ttiom::models::qwen4::GgufPlanOptions stream_opts = legacy_opts;
+    stream_opts.policy = ttiom::dense::parse_dense_policy(true, false, false, false, "", "");
+    const GgufUploadPlan stream_plan = qwen4_gguf_plan(set, args, false, stream_opts);
+    CHECK(digest_of(stream_plan) != digest_of(legacy_plan));
+
+    for (const char* name :
+         {"layers.0.linear_attn.in_proj_qkv.weight",
+          "layers.0.linear_attn.in_proj_z.weight",
+          "layers.0.linear_attn.out_proj.weight",
+          "layers.1.self_attn.o_proj.weight"}) {
+        CAPTURE(name);
+        const GgufTensorSpec& sp = find_spec(stream_plan, name);
+        const GgufTensorSpec& lp = find_spec(legacy_plan, name);
+        CHECK(sp.plan.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(sp.plan.layout.k_order == ttiom::dense::KOrder::Standard);
+        CHECK(sp.plan.fallback_reason.empty());
+        CHECK(sp.device_spec != nullptr);
+        CHECK(lp.plan.layout.kind != ttiom::dense::LayoutKind::BankOrder);
+
+        // Unpacking the BankLocalNMajor payload recovers the exact legacy tile bytes.
+        std::vector<std::byte> packed_bytes, legacy_bytes;
+        sp.produce_pages(set, 0U, sp.cols, packed_bytes);
+        lp.produce_pages(set, 0U, lp.cols, legacy_bytes);
+        ttiom::ops::unpack_bank_local_nmajor_inplace(
+            packed_bytes, ttiom::dense::kBf16TileBytes, sp.rows / 32U, sp.cols / 32U, 8U);
+        CHECK(packed_bytes == legacy_bytes);
+    }
+
+    // Fused gdn_proj keeps qkv/z on legacy DsKMajor while out_proj and o_proj stay BankOrder.
+    ttiom::models::qwen4::GgufPlanOptions fused_proj = stream_opts;
+    fused_proj.gdn_proj = true;
+    const GgufUploadPlan fused_proj_plan = qwen4_gguf_plan(set, args, false, fused_proj);
+    CHECK(
+        find_spec(fused_proj_plan, "layers.0.linear_attn.in_proj_qkv.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+    CHECK(
+        find_spec(fused_proj_plan, "layers.0.linear_attn.in_proj_z.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+    CHECK(
+        find_spec(fused_proj_plan, "layers.0.linear_attn.out_proj.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::BankOrder);
+    CHECK(
+        find_spec(fused_proj_plan, "layers.1.self_attn.o_proj.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::BankOrder);
+
+    // gdn_norm=false falls back out_proj before upload; precision.qsa=false falls back o_proj before upload.
+    ttiom::models::qwen4::GgufPlanOptions no_norm = stream_opts;
+    no_norm.gdn_norm = false;
+    no_norm.precision.qsa = false;
+    const GgufUploadPlan no_norm_plan = qwen4_gguf_plan(set, args, false, no_norm);
+    CHECK(
+        find_spec(no_norm_plan, "layers.0.linear_attn.out_proj.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+    CHECK(
+        find_spec(no_norm_plan, "layers.1.self_attn.o_proj.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+
+    // Unsupported topology falls back before upload.
+    ttiom::models::qwen4::GgufPlanOptions bad_topo = stream_opts;
+    bad_topo.dram_banks = 4;
+    const GgufUploadPlan bad_topo_plan = qwen4_gguf_plan(set, args, false, bad_topo);
+    CHECK(
+        find_spec(bad_topo_plan, "layers.1.self_attn.o_proj.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+
+    // Drafter QSA o_proj also routes to BankOrder with unpack parity.
+    ttiom::models::qwen4::GgufPlanOptions drafter_opts = stream_opts;
+    drafter_opts.role = ttiom::dense::MatrixRole::Drafter;
+    const GgufUploadPlan drafter_stream = qwen4_drafter_plan(set, args, 2, drafter_opts);
+    ttiom::models::qwen4::GgufPlanOptions drafter_legacy_opts = legacy_opts;
+    drafter_legacy_opts.role = ttiom::dense::MatrixRole::Drafter;
+    const GgufUploadPlan drafter_legacy = qwen4_drafter_plan(set, args, 2, drafter_legacy_opts);
+    const GgufTensorSpec& dsp = find_spec(drafter_stream, "layers.2.self_attn.o_proj.weight");
+    const GgufTensorSpec& dlp = find_spec(drafter_legacy, "layers.2.self_attn.o_proj.weight");
+    CHECK(dsp.plan.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+    CHECK(dsp.plan.fallback_reason.empty());
+    std::vector<std::byte> d_packed, d_legacy;
+    dsp.produce_pages(set, 0U, dsp.cols, d_packed);
+    dlp.produce_pages(set, 0U, dlp.cols, d_legacy);
+    ttiom::ops::unpack_bank_local_nmajor_inplace(
+        d_packed, ttiom::dense::kBf16TileBytes, dsp.rows / 32U, dsp.cols / 32U, 8U);
+    CHECK(d_packed == d_legacy);
 }

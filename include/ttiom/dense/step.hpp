@@ -83,7 +83,7 @@ struct Config {
     int active_sessions = 0;
     // Dense plan policy (qwen4.dense_*; 015-QW4-PERF/WEIGHTS/DENSE-PLAN): raw canonical config strings; Recipe parses
     // them into dense::DensePolicy.
-    bool dense_stream = false;
+    bool dense_stream = true;
     bool dense_reordered = false;
     bool dense_auto_bfp8 = false;
     bool dense_q8_codes = false;

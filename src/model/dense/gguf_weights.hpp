@@ -4,12 +4,14 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string_view>
 
 #include "dense/weights.hpp"
 #include "model/dense/args.hpp"
 #include "model/dense/precision.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -17,8 +19,12 @@ struct GgufPlanOptions {
     bool gr_fused = false;
     bool qsa_fused = false;
     bool gdn_proj = true;  // the effective table's linear_attn.in_proj_qkv.weight entry
+    bool gdn_norm = true;  // qwen4.gdn_fuse includes norm (L1 norm-shard handoff to out_proj)
     std::uint32_t dram_banks = 8;
     std::uint32_t dram_cores = 110;  // ttb1's 11x10 grid; Recipe::load passes ds::device_facts
+    // Live device geometry for dense_stream_lookup (populated in Recipe::load; host callers synthesize from
+    // dram_banks/dram_cores when unset).
+    std::optional<ops::DenseStreamDeviceInfo> dense_stream_device;
     dense::MatrixRole role = dense::MatrixRole::Backbone;
     // The six qwen4.dense_* controls, parsed by Recipe from dense::Config.
     dense::DensePolicy policy;

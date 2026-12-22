@@ -93,6 +93,18 @@ std::uint32_t dram_banks(const StageEnv& env) {
 // bit-exact merge (2026-12-12). The chunk shape keeps the two calls (a page view cannot cut columns at R > 32).
 std::uint32_t merged_ab_columns(std::uint32_t banks) { return (banks + 1) * kHeads; }
 
+ops::GdnProjWeightLayout gdn_proj_layout(const StageEnv& env, int layer, std::string_view name) {
+    const dense::MatrixPlan& plan = env.dense_plan("layers." + std::to_string(layer) + "." + std::string(name));
+    switch (plan.layout.kind) {
+        case dense::LayoutKind::BankOrder: return ops::GdnProjWeightLayout::BankLocalNMajor;
+        case dense::LayoutKind::WidthSharded: return ops::GdnProjWeightLayout::DsKMajor;
+        case dense::LayoutKind::Interleaved: return ops::GdnProjWeightLayout::Interleaved;
+        case dense::LayoutKind::FusedGrDown:
+            throw std::invalid_argument("qwen4 gdn: FusedGrDown layout invalid for gdn_proj");
+    }
+    throw std::invalid_argument("qwen4 gdn: unknown layout for gdn_proj");
+}
+
 // The stage's shape-free part: constants, in-projections, gates, gated norm and out_proj.
 class GdnCommon {
 public:
@@ -192,14 +204,26 @@ public:
                  .first_col = 0,
                  .cols = kChannels / 32,
                  .out = qkv_,
-                 .in0_block_w = 0},
+                 .in0_block_w = 0,
+                 .weight_layout = gdn_proj_layout(env_, layer, w + "in_proj_qkv.weight")},
                 {.weight = env_.weight(layer, w + "in_proj_z.weight"),
                  .first_col = 0,
                  .cols = kValue / 32,
                  .out = z_,
-                 .in0_block_w = 0},
-                {.weight = k.ab_w, .first_col = 0, .cols = 1, .out = a_, .in0_block_w = 0},
-                {.weight = k.ab_w, .first_col = banks_, .cols = 1, .out = b_, .in0_block_w = 0},
+                 .in0_block_w = 0,
+                 .weight_layout = gdn_proj_layout(env_, layer, w + "in_proj_z.weight")},
+                {.weight = k.ab_w,
+                 .first_col = 0,
+                 .cols = 1,
+                 .out = a_,
+                 .in0_block_w = 0,
+                 .weight_layout = ops::GdnProjWeightLayout::Interleaved},
+                {.weight = k.ab_w,
+                 .first_col = banks_,
+                 .cols = 1,
+                 .out = b_,
+                 .in0_block_w = 0,
+                 .weight_layout = ops::GdnProjWeightLayout::Interleaved},
             }};
             ops::gdn_proj(x, blocks, tt::tt_metal::MathFidelity::HiFi4);
             env_.point("gdn.qkv", layer, qkv_);
@@ -208,11 +232,12 @@ public:
             env_.point("gdn.b", layer, b_);
         } else {
             qkv_mm_.run(
+                layer,
                 variant_ == GdnVariant::A ? x : env_.buffers.attn_x32,
                 env_.weight(layer, w + "in_proj_qkv.weight"),
                 qkv_);
             env_.point("gdn.qkv", layer, qkv_);
-            z_mm_.run(x, env_.weight(layer, w + "in_proj_z.weight"), z_);
+            z_mm_.run(layer, x, env_.weight(layer, w + "in_proj_z.weight"), z_);
             env_.point("gdn.z", layer, z_);
             if (banks_ != 0) {
                 matmul(x, k.ab_w, ab_);
@@ -246,7 +271,7 @@ public:
         ttnn::Tensor flat =
             ttnn::experimental::view(normed, ttnn::Shape({1, 1, static_cast<std::uint32_t>(env_.R), kValue}));
         env_.point("gdn.normed", layer, flat);
-        out_mm_.run(flat, env_.weight(layer, "linear_attn.out_proj.weight"), env_.buffers.attn_y);
+        out_mm_.run(layer, flat, env_.weight(layer, "linear_attn.out_proj.weight"), env_.buffers.attn_y);
     }
 
 private:
@@ -401,9 +426,10 @@ public:
             }
             if (normed_sharded_) {
                 common_.out_mm().run_sharded(
-                    normed_, env.weight(layer, "linear_attn.out_proj.weight"), env.buffers.attn_y);
+                    layer, normed_, env.weight(layer, "linear_attn.out_proj.weight"), env.buffers.attn_y);
             } else {
-                common_.out_mm().run(normed_, env.weight(layer, "linear_attn.out_proj.weight"), env.buffers.attn_y);
+                common_.out_mm().run(
+                    layer, normed_, env.weight(layer, "linear_attn.out_proj.weight"), env.buffers.attn_y);
             }
         } else {
             ops::gdn_step(

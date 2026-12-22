@@ -24,6 +24,7 @@
 #include <tt-metalium/mesh_device.hpp>
 
 #include "dense/tilize.hpp"
+#include "model/dense/dense_stream_table.hpp"
 #include "model/dense/dram_sharded_table.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/io.hpp"
@@ -173,6 +174,38 @@ struct PlanContext {
         return p;
     }
 
+    ops::DenseStreamDeviceInfo dense_stream_device() const {
+        if (options->dense_stream_device) {
+            return *options->dense_stream_device;
+        }
+        return synthetic_dense_stream_device_info(options->dram_banks, options->dram_cores);
+    }
+
+    std::optional<DenseStreamChoice> mixer_stream_choice(
+        std::string_view internal_name, std::uint32_t K, std::uint32_t N, ttnn::DataType stage_dtype) const {
+        if (!options->policy.stream || stage_dtype != ttnn::DataType::BFLOAT16) {
+            return std::nullopt;
+        }
+        const std::string_view key = gguf_table_key(internal_name);
+        const auto site = mixer_dense_stream_site(key, options->gdn_proj, options->gdn_norm, options->precision.qsa);
+        if (!site) {
+            return std::nullopt;
+        }
+        const ops::DenseStreamDeviceInfo dev = dense_stream_device();
+        return select_dense_stream_choice(
+            dev,
+            K,
+            N,
+            ops::WeightFormat::Bf16,
+            site->x_dtype,
+            site->out_dtype,
+            tt::tt_metal::MathFidelity::HiFi4,
+            *site,
+            /*rows=*/1U,
+            DenseStreamRowRegime::Decode,
+            options->policy.reordered);
+    }
+
     dense::MatrixPlan resolve_impl(
         std::string_view internal_name,
         std::span<const std::string_view> sources,
@@ -180,6 +213,7 @@ struct PlanContext {
         std::uint32_t cols,
         ttnn::DataType stage_dtype,
         std::optional<dense::LayoutKind> layout,
+        dense::KOrder k_order,
         const dense::DensePolicy& policy,
         bool q8_scale_groups_intact,
         bool q8_head_shortlist) const {
@@ -212,6 +246,7 @@ struct PlanContext {
         req.layout =
             layout ? *layout
                    : (constraints.readers > 0U ? dense::LayoutKind::WidthSharded : dense::LayoutKind::Interleaved);
+        req.k_order = k_order;
         // The Drafter's mtp.* tops keep their legacy plans: Q8 code and lossy Shared Expert selection never apply.
         dense::DensePolicy mtp_policy;
         const dense::DensePolicy* effective_policy = &policy;
@@ -232,7 +267,8 @@ struct PlanContext {
         ttnn::DataType stage_dtype,
         std::optional<dense::LayoutKind> layout = std::nullopt,
         bool q8_scale_groups_intact = true,
-        bool q8_head_shortlist = false) const {
+        bool q8_head_shortlist = false,
+        dense::KOrder k_order = dense::KOrder::Standard) const {
         return resolve_impl(
             internal_name,
             sources,
@@ -240,6 +276,7 @@ struct PlanContext {
             cols,
             stage_dtype,
             layout,
+            k_order,
             options->policy,
             q8_scale_groups_intact,
             q8_head_shortlist);
@@ -251,8 +288,10 @@ struct PlanContext {
         std::uint32_t rows,
         std::uint32_t cols,
         ttnn::DataType stage_dtype,
-        std::optional<dense::LayoutKind> layout = std::nullopt) const {
-        return resolve_impl(internal_name, sources, rows, cols, stage_dtype, layout, legacy_policy(), true, false);
+        std::optional<dense::LayoutKind> layout = std::nullopt,
+        dense::KOrder k_order = dense::KOrder::Standard) const {
+        return resolve_impl(
+            internal_name, sources, rows, cols, stage_dtype, layout, k_order, legacy_policy(), true, false);
     }
 
     dense::MatrixPlan resolve1(
@@ -263,10 +302,19 @@ struct PlanContext {
         ttnn::DataType stage_dtype,
         std::optional<dense::LayoutKind> layout = std::nullopt,
         bool q8_scale_groups_intact = true,
-        bool q8_head_shortlist = false) const {
+        bool q8_head_shortlist = false,
+        dense::KOrder k_order = dense::KOrder::Standard) const {
         const std::array<std::string_view, 1> sources{source};
         return resolve(
-            internal_name, sources, rows, cols, stage_dtype, layout, q8_scale_groups_intact, q8_head_shortlist);
+            internal_name,
+            sources,
+            rows,
+            cols,
+            stage_dtype,
+            layout,
+            q8_scale_groups_intact,
+            q8_head_shortlist,
+            k_order);
     }
 
     dense::MatrixPlan resolve_legacy1(
@@ -275,9 +323,10 @@ struct PlanContext {
         std::uint32_t rows,
         std::uint32_t cols,
         ttnn::DataType stage_dtype,
-        std::optional<dense::LayoutKind> layout = std::nullopt) const {
+        std::optional<dense::LayoutKind> layout = std::nullopt,
+        dense::KOrder k_order = dense::KOrder::Standard) const {
         const std::array<std::string_view, 1> sources{source};
-        return resolve_legacy(internal_name, sources, rows, cols, stage_dtype, layout);
+        return resolve_legacy(internal_name, sources, rows, cols, stage_dtype, layout, k_order);
     }
 };
 
@@ -1182,6 +1231,59 @@ GgufTensorSpec make_plain_kn_legacy_spec(
         .plan = std::move(plan)};
 }
 
+// Reusable bank-order page producer wrapper (shared with STREAM-REST): runs the site's original tile producer
+// (preserving GGUF transforms and rounding), pads to `kt * banks * nt_per_bank` tiles, packs in place into
+// BankLocalNMajor order, and attaches a single DRAM WIDTH_SHARDED TensorSpec via ops::weight_memory_config.
+GgufTensorSpec make_bank_order_spec(GgufTensorSpec spec, const DenseStreamChoice& choice, std::uint32_t banks) {
+    const std::uint32_t K = spec.rows;
+    const std::uint32_t N = spec.cols;
+    if (banks == 0U || K % dense::kTileDim != 0U || N % dense::kTileDim != 0U) {
+        throw std::invalid_argument(std::format(
+            "qwen4 gguf: {} shape [{}, {}] invalid for bank-order packing (banks={})",
+            spec.internal_name,
+            K,
+            N,
+            banks));
+    }
+    const std::uint32_t kt = K / dense::kTileDim;
+    const std::uint32_t nt = N / dense::kTileDim;
+    const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
+    const std::size_t tile_bytes =
+        spec.dtype == ttnn::DataType::FLOAT32 ? dense::kFp32TileBytes : dense::kBf16TileBytes;
+    const std::size_t packed_bytes = std::size_t{kt} * banks * nt_per_bank * tile_bytes;
+    auto inner = std::move(spec.produce_pages);
+    spec.produce_pages =
+        [inner = std::move(inner), N, kt, nt, banks, tile_bytes, packed_bytes, name = spec.internal_name](
+            const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+            if (first_col != 0U || padded_cols != N) {
+                throw std::invalid_argument("qwen4 gguf: bank-order " + name + " does not support column slicing");
+            }
+            inner(s, 0U, N, out);
+            out.resize(packed_bytes, std::byte{0});
+            ops::pack_bank_local_nmajor_inplace(out, tile_bytes, kt, nt, banks);
+        };
+    const ops::DenseStreamConfig cfg = choice.config;
+    const ttnn::DataType x_dtype = choice.plan.x_dtype;
+    const ttnn::DataType out_dtype = choice.plan.out_dtype;
+    const ttnn::DataType w_dtype = spec.dtype;
+    spec.device_spec =
+        [K, N, banks, cfg, x_dtype, w_dtype, out_dtype, name = spec.internal_name](ttnn::MeshDevice& dev) {
+            const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(dev);
+            if (info.banks != banks) {
+                throw std::invalid_argument(
+                    "qwen4 gguf: " + name + " device DRAM banks (" + std::to_string(info.banks) +
+                    ") != planned banks (" + std::to_string(banks) + ")");
+            }
+            const ops::DenseStreamPlan ds_plan =
+                ops::plan_dense_stream(K, N, info, cfg, x_dtype, w_dtype, out_dtype, /*rows=*/1U);
+            const auto mc = ops::weight_memory_config(ds_plan, dev);
+            return tt::tt_metal::TensorSpec(
+                ttnn::Shape({ds_plan.nt_per_bank * dense::kTileDim, ds_plan.banks * ds_plan.k}),
+                tt::tt_metal::TensorLayout(w_dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+        };
+    return spec;
+}
+
 GgufTensorSpec make_plain_kn_spec(
     const PlanContext& ctx,
     std::string internal_name,
@@ -1190,17 +1292,30 @@ GgufTensorSpec make_plain_kn_spec(
     std::uint32_t K,
     std::uint32_t N,
     std::uint32_t row_offset = 0) {
-    dense::MatrixPlan plan = ctx.resolve1(internal_name, gguf_name, K, N, ttnn::DataType::BFLOAT16);
+    const std::optional<DenseStreamChoice> stream =
+        ctx.mixer_stream_choice(internal_name, K, N, ttnn::DataType::BFLOAT16);
+    const std::optional<dense::LayoutKind> layout =
+        stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
+    const dense::KOrder k_order = stream ? stream->k_order : dense::KOrder::Standard;
+    dense::MatrixPlan plan =
+        ctx.resolve1(internal_name, gguf_name, K, N, ttnn::DataType::BFLOAT16, layout, true, false, k_order);
+    const auto make_non_q8 = [&](dense::MatrixPlan p) {
+        GgufTensorSpec spec =
+            make_plain_kn_legacy_spec(internal_name, layer, gguf_name, K, N, row_offset, std::move(p));
+        if (stream && spec.plan.layout.kind == dense::LayoutKind::BankOrder) {
+            return make_bank_order_spec(std::move(spec), *stream, spec.plan.layout.banks);
+        }
+        return spec;
+    };
     if (plan.logical != dense::LogicalFormat::Q8Code) {
-        return make_plain_kn_legacy_spec(
-            std::move(internal_name), layer, std::move(gguf_name), K, N, row_offset, std::move(plan));
+        return make_non_q8(std::move(plan));
     }
     const std::array<std::string_view, 1> sources{gguf_name};
     const ShardTensor src = require_tensor(*ctx.set, gguf_name);
     const bool bf16_carrier = src.info->type == gguf::Type::BF16;
-    dense::MatrixPlan legacy_plan = ctx.resolve_legacy1(internal_name, gguf_name, K, N, ttnn::DataType::BFLOAT16);
-    GgufTensorSpec legacy =
-        make_plain_kn_legacy_spec(internal_name, layer, gguf_name, K, N, row_offset, std::move(legacy_plan));
+    dense::MatrixPlan legacy_plan =
+        ctx.resolve_legacy1(internal_name, gguf_name, K, N, ttnn::DataType::BFLOAT16, layout, k_order);
+    GgufTensorSpec legacy = make_non_q8(std::move(legacy_plan));
     dense::Q8PageProducer producer =
         make_plain_q8_producer(gguf_name, K, N, row_offset, plan.layout.banks, bf16_carrier);
     const std::string prefix = q8_prefix_for(ctx, internal_name, sources);
@@ -1940,9 +2055,15 @@ void add_layer_specs(
         }
 
         const std::string qkv_int = lp + "linear_attn.in_proj_qkv.weight";
-        dense::MatrixPlan qkv_plan = ctx.resolve1(qkv_int, qkv_src, hidden, qkv_dim, ttnn::DataType::BFLOAT16);
+        const std::optional<DenseStreamChoice> qkv_stream =
+            ctx.mixer_stream_choice(qkv_int, hidden, qkv_dim, ttnn::DataType::BFLOAT16);
+        const std::optional<dense::LayoutKind> qkv_layout =
+            qkv_stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
+        const dense::KOrder qkv_k_order = qkv_stream ? qkv_stream->k_order : dense::KOrder::Standard;
+        dense::MatrixPlan qkv_plan = ctx.resolve1(
+            qkv_int, qkv_src, hidden, qkv_dim, ttnn::DataType::BFLOAT16, qkv_layout, true, false, qkv_k_order);
         const auto make_qkv_legacy = [&](dense::MatrixPlan p) {
-            return GgufTensorSpec{
+            GgufTensorSpec spec{
                 .internal_name = qkv_int,
                 .layer = L,
                 .rows = hidden,
@@ -1967,6 +2088,10 @@ void add_layer_specs(
                         slice_kn_bf16(reordered, hidden, qkv_dim, first_col, padded_cols, out);
                     },
                 .plan = std::move(p)};
+            if (qkv_stream && spec.plan.layout.kind == dense::LayoutKind::BankOrder) {
+                return make_bank_order_spec(std::move(spec), *qkv_stream, spec.plan.layout.banks);
+            }
+            return spec;
         };
         if (qkv_plan.logical != dense::LogicalFormat::Q8Code) {
             plan.tensors.push_back(make_qkv_legacy(std::move(qkv_plan)));
@@ -1975,16 +2100,22 @@ void add_layer_specs(
             const std::string prefix = q8_prefix_for(ctx, qkv_int, sources);
             dense::Q8PageProducer producer =
                 make_gdn_qkv_q8_producer(qkv_src, hidden, k_dim, v_dim, qkv_dim, nk, nv, vd, qkv_plan.layout.banks);
-            GgufTensorSpec legacy =
-                make_qkv_legacy(ctx.resolve_legacy1(qkv_int, qkv_src, hidden, qkv_dim, ttnn::DataType::BFLOAT16));
+            GgufTensorSpec legacy = make_qkv_legacy(ctx.resolve_legacy1(
+                qkv_int, qkv_src, hidden, qkv_dim, ttnn::DataType::BFLOAT16, qkv_layout, qkv_k_order));
             plan.tensors.push_back(attach_q8(std::move(legacy), qkv_plan, std::move(producer), prefix));
         }
 
         const std::uint32_t z_row_off = fused_qkvz ? qkv_dim : 0U;
         const std::string z_int = lp + "linear_attn.in_proj_z.weight";
-        dense::MatrixPlan z_plan = ctx.resolve1(z_int, z_src, hidden, v_dim, ttnn::DataType::BFLOAT16);
+        const std::optional<DenseStreamChoice> z_stream =
+            ctx.mixer_stream_choice(z_int, hidden, v_dim, ttnn::DataType::BFLOAT16);
+        const std::optional<dense::LayoutKind> z_layout =
+            z_stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
+        const dense::KOrder z_k_order = z_stream ? z_stream->k_order : dense::KOrder::Standard;
+        dense::MatrixPlan z_plan =
+            ctx.resolve1(z_int, z_src, hidden, v_dim, ttnn::DataType::BFLOAT16, z_layout, true, false, z_k_order);
         const auto make_z_legacy = [&](dense::MatrixPlan p) {
-            return GgufTensorSpec{
+            GgufTensorSpec spec{
                 .internal_name = z_int,
                 .layer = L,
                 .rows = hidden,
@@ -2004,6 +2135,10 @@ void add_layer_specs(
                         slice_kn_bf16(reordered, hidden, v_dim, first_col, padded_cols, out);
                     },
                 .plan = std::move(p)};
+            if (z_stream && spec.plan.layout.kind == dense::LayoutKind::BankOrder) {
+                return make_bank_order_spec(std::move(spec), *z_stream, spec.plan.layout.banks);
+            }
+            return spec;
         };
         if (z_plan.logical != dense::LogicalFormat::Q8Code) {
             plan.tensors.push_back(make_z_legacy(std::move(z_plan)));
@@ -2012,8 +2147,8 @@ void add_layer_specs(
             const std::string prefix = q8_prefix_for(ctx, z_int, sources);
             dense::Q8PageProducer producer =
                 make_gdn_z_q8_producer(z_src, z_row_off, hidden, v_dim, nk, nv, vd, z_plan.layout.banks);
-            GgufTensorSpec legacy =
-                make_z_legacy(ctx.resolve_legacy1(z_int, z_src, hidden, v_dim, ttnn::DataType::BFLOAT16));
+            GgufTensorSpec legacy = make_z_legacy(
+                ctx.resolve_legacy1(z_int, z_src, hidden, v_dim, ttnn::DataType::BFLOAT16, z_layout, z_k_order));
             plan.tensors.push_back(attach_q8(std::move(legacy), z_plan, std::move(producer), prefix));
         }
 
@@ -2154,16 +2289,23 @@ void add_layer_specs(
         const std::string out_name = blk + "ssm_out.weight";
         check_2d_shape(*require_tensor(set, out_name).info, v_dim, hidden);
         const std::string out_int = lp + "linear_attn.out_proj.weight";
+        const std::optional<DenseStreamChoice> out_stream =
+            ctx.mixer_stream_choice(out_int, v_dim, hidden, ttnn::DataType::BFLOAT16);
+        const std::optional<dense::LayoutKind> out_layout =
+            out_stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
+        const dense::KOrder out_k_order = out_stream ? out_stream->k_order : dense::KOrder::Standard;
         dense::MatrixPlan out_plan = ctx.resolve1(
             out_int,
             out_name,
             v_dim,
             hidden,
             ttnn::DataType::BFLOAT16,
-            std::nullopt,
-            /*q8_scale_groups_intact=*/vd % 32U == 0U);
+            out_layout,
+            /*q8_scale_groups_intact=*/vd % 32U == 0U,
+            false,
+            out_k_order);
         const auto make_out_legacy = [&](dense::MatrixPlan p) {
-            return GgufTensorSpec{
+            GgufTensorSpec spec{
                 .internal_name = out_int,
                 .layer = L,
                 .rows = v_dim,
@@ -2196,6 +2338,10 @@ void add_layer_specs(
                         dense::tilize_kn_bf16(reordered, v_dim, valid_n, padded_cols, out);
                     },
                 .plan = std::move(p)};
+            if (out_stream && spec.plan.layout.kind == dense::LayoutKind::BankOrder) {
+                return make_bank_order_spec(std::move(spec), *out_stream, spec.plan.layout.banks);
+            }
+            return spec;
         };
         if (out_plan.logical != dense::LogicalFormat::Q8Code) {
             plan.tensors.push_back(make_out_legacy(std::move(out_plan)));
@@ -2204,8 +2350,8 @@ void add_layer_specs(
             const std::string prefix = q8_prefix_for(ctx, out_int, sources);
             dense::Q8PageProducer producer =
                 make_gdn_out_q8_producer(out_name, v_dim, hidden, nk, nv, vd, out_plan.layout.banks);
-            GgufTensorSpec legacy =
-                make_out_legacy(ctx.resolve_legacy1(out_int, out_name, v_dim, hidden, ttnn::DataType::BFLOAT16));
+            GgufTensorSpec legacy = make_out_legacy(ctx.resolve_legacy1(
+                out_int, out_name, v_dim, hidden, ttnn::DataType::BFLOAT16, out_layout, out_k_order));
             plan.tensors.push_back(attach_q8(std::move(legacy), out_plan, std::move(producer), prefix));
         }
     } else {

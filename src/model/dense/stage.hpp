@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <array>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -28,6 +30,7 @@
 #include "model/dense/session_state.hpp"
 #include "model/dense/step_tables.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 
 namespace ttiom::dense {
 class MoeHook;
@@ -91,6 +94,9 @@ struct StageEnv {
     std::span<const std::uint16_t> host_head_bf16{};
     bool moe_fast_path = false;  // Recipe::moe_fast_path(): moe.fast_path toggle
     bool router_fused = false;   // Recipe::router_fused(): qwen4.router.fused toggle
+    // Optional per-segment live-row override for WeightMatmul (set by Program::segment_a to 32 and
+    // Program::segment_ab to 1 without mutating shape.rows seen by hooks/PointSink).
+    std::optional<int> live_rows_override{};
     // The MoE hook for Fast-path Layer device routing in Router::run; set by DENSE's Runtime (null in the Drafter and
     // stage tests unless a test installs one).
     ttiom::dense::MoeHook* moe = nullptr;
@@ -115,10 +121,11 @@ struct StageEnv {
     bool gr_points_active() const { return shape.points != nullptr && !shape.points->preserves_fused_path(); }
 };
 
-// A dense weight matmul with fp32 accumulation at `fidelity` into a preallocated `out`-dtype output: ds::Linear where
-// Weights loaded the weight DRAM-sharded (a dram_sharded_table entry: the output is the plan's padded width), else
-// ttnn::matmul on the interleaved weight. Made from one loaded weight of the name (every layer's has its shape and
-// dtype); none (no layer of the stage loaded): interleaved, and the stage's weight lookup names the layer.
+// A dense weight matmul with fp32 accumulation at `fidelity` into a preallocated `out`-dtype output. Scans every
+// loaded matrix matching `name` in `env.dense_plans()` before trace capture and binds one deduplicated dispatch
+// entry per compatible effective MatrixPlan: ops::dense_stream for BankOrder, ds::Linear for WidthSharded, and
+// ttnn::matmul for Interleaved. Rejects Q8Code and unsupported BankOrder plans rather than passing bank-ordered bytes
+// to ordinary matmul.
 class WeightMatmul {
 public:
     WeightMatmul(
@@ -131,18 +138,60 @@ public:
 
     // The output's width for a weight of N columns: N, or the DRAM-sharded plan's padded N.
     std::uint32_t width(std::uint32_t n) const;
-    bool is_sharded() const { return linear_.has_value(); }
+    bool is_sharded() const { return x_mc_.has_value(); }
     const tt::tt_metal::MemoryConfig& x_memory_config() const;
+    dense::LayoutKind layout_for(int layer) const;
+    std::size_t binding_count() const { return bindings_.size(); }
+
     void run(const ttnn::Tensor& x, const ttnn::Tensor& w, const ttnn::Tensor& out) const;
+    void run(int layer, const ttnn::Tensor& x, const ttnn::Tensor& w, const ttnn::Tensor& out) const;
     // Weights of one shape, dtype and memory (x resharded once when DRAM-sharded) into outs[i].
     void run(const ttnn::Tensor& x, std::span<const ttnn::Tensor> ws, std::span<const ttnn::Tensor> outs) const;
-    // Pre-sharded x entry (DRAM-sharded R == 32 only; skips x reshard into L1).
+    // Pre-sharded x entry (DRAM-sharded or BankOrder stream_x at R == 32; converts L1 -> DRAM when !stream_x or
+    // Interleaved).
     void run_sharded(const ttnn::Tensor& xs, const ttnn::Tensor& w, const ttnn::Tensor& out) const;
+    void run_sharded(int layer, const ttnn::Tensor& xs, const ttnn::Tensor& w, const ttnn::Tensor& out) const;
     void run_sharded(
         const ttnn::Tensor& xs, std::span<const ttnn::Tensor> ws, std::span<const ttnn::Tensor> outs) const;
 
 private:
-    std::optional<dense::ds::Linear> linear_;
+    struct StreamBucket {
+        ops::DenseStreamConfig config;
+        bool stream_x = false;
+    };
+    struct BankOrderBinding {
+        std::array<StreamBucket, 6> decode_buckets{};  // m_live in {1, 2, 3, 4, 16, 32}
+        ops::DenseStreamConfig chunk_config{};
+        bool is_chunk = false;
+        std::optional<tt::tt_metal::MemoryConfig> x_mc;  // L1 WIDTH_SHARDED norm-shard config when stream_x
+    };
+    struct Binding {
+        dense::LayoutKind kind = dense::LayoutKind::Interleaved;
+        std::optional<dense::ds::Linear> linear;
+        std::optional<BankOrderBinding> bank_order;
+    };
+
+    const Binding& binding_for(int layer) const;
+    const Binding& default_binding() const;
+    const StreamBucket& decode_bucket(const BankOrderBinding& b) const;
+    void run_binding(
+        const Binding& b,
+        const ttnn::Tensor& x,
+        std::span<const ttnn::Tensor> ws,
+        std::span<const ttnn::Tensor> outs) const;
+    void run_sharded_binding(
+        const Binding& b,
+        const ttnn::Tensor& xs,
+        std::span<const ttnn::Tensor> ws,
+        std::span<const ttnn::Tensor> outs) const;
+
+    const StageEnv* env_ = nullptr;
+    std::string name_;
+    std::vector<Binding> bindings_;
+    std::map<int, std::size_t> layer_binding_;
+    std::optional<std::size_t> default_binding_;
+    std::optional<tt::tt_metal::MemoryConfig> x_mc_;
+    std::uint32_t sharded_width_ = 0;
     ttnn::ComputeKernelConfig compute_;
     ttnn::DataType out_;
 };

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <functional>
@@ -44,12 +45,16 @@
 #include "dense/compute_config.hpp"
 #include "dense/points.hpp"
 #include "dense/runtime.hpp"
+#include "dense/tilize.hpp"
 #include "device_fixture.hpp"
 #include "driver.hpp"
+#include "model/dense/dense_stream_table.hpp"
+#include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/gdn.hpp"
 #include "model/dense/gdn_state.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/testing.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 #include "conv_history.hpp"
 #include "stage_calls.hpp"
 
@@ -445,13 +450,30 @@ TEST_SUITE("stage") {
     TEST_CASE("gdn: s1 layer 0 F2 variant A at \"\" and default, qkv layout, points, and states at 64, 96, 104") {
         {
             t::Fixture& f = fixture(std::string(""));
-            CHECK_FALSE(f.recipe().weights().at(kLayer, "linear_attn.in_proj_qkv.weight").memory_config().is_sharded());
+            CHECK(
+                f.recipe().weights().plan("layers.0.linear_attn.in_proj_qkv.weight").layout.kind ==
+                ttiom::dense::LayoutKind::BankOrder);
+            CHECK(
+                f.recipe().weights().plan("layers.0.linear_attn.in_proj_z.weight").layout.kind ==
+                ttiom::dense::LayoutKind::BankOrder);
+            CHECK(
+                f.recipe().weights().plan("layers.0.linear_attn.out_proj.weight").layout.kind ==
+                ttiom::dense::LayoutKind::WidthSharded);
             golden_f2(q::GdnVariant::A, std::string(""));
         }
         {
             t::Fixture& f = fixture();
             CHECK(f.recipe().gdn_fuse().proj);
-            CHECK(f.recipe().weights().at(kLayer, "linear_attn.in_proj_qkv.weight").memory_config().is_sharded());
+            CHECK(f.recipe().gdn_fuse().norm);
+            CHECK(
+                f.recipe().weights().plan("layers.0.linear_attn.in_proj_qkv.weight").layout.kind ==
+                ttiom::dense::LayoutKind::WidthSharded);
+            CHECK(
+                f.recipe().weights().plan("layers.0.linear_attn.in_proj_z.weight").layout.kind ==
+                ttiom::dense::LayoutKind::WidthSharded);
+            CHECK(
+                f.recipe().weights().plan("layers.0.linear_attn.out_proj.weight").layout.kind ==
+                ttiom::dense::LayoutKind::BankOrder);
             golden_f2(q::GdnVariant::A);
         }
     }
@@ -882,6 +904,384 @@ TEST_SUITE("stage") {
             env.points = sink;
         });
     }
+
+    TEST_CASE("WeightMatmul: mixed layer plans, partial loads, Q8Code and unsupported shape guards") {
+        // Synthetic 3-layer mixed plan for self_attn.o_proj.weight [4096, 2048] FP32->FP32:
+        //   layer 0 (first_loaded): Interleaved
+        //   layer 1:                WidthSharded (ds::Linear)
+        //   layer 2:                BankOrder (BankLocalNMajor via dense_stream)
+        // Verifies mixed per-layer dispatch, partial loads, and that unsupported/Q8 BankOrder weights never reach
+        // ordinary matmul or ds::Linear.
+        constexpr std::uint32_t K = 4096;
+        constexpr std::uint32_t N = 2048;
+        constexpr std::uint32_t banks = 8;
+        const ttiom::GgufSet& dummy_set = fixture().gguf();
+
+        // Deterministic BF16 weight values [N, K] row-major (same logical matrix across all 3 layers).
+        std::vector<std::byte> raw_bf16(std::size_t{K} * N * 2U);
+        for (std::uint32_t n = 0; n < N; ++n) {
+            for (std::uint32_t k = 0; k < K; ++k) {
+                const float v = static_cast<float>((static_cast<int>((n * 7U + k * 3U) % 17U) - 8)) * 0.03125f;
+                const bfloat16 b(v);
+                const std::uint16_t bits = std::bit_cast<std::uint16_t>(b);
+                std::memcpy(raw_bf16.data() + ((std::size_t{n} * K + k) * 2U), &bits, 2U);
+            }
+        }
+
+        const auto dev_info = ttiom::ops::dense_stream_device_info(device());
+        const auto o_site = q::mixer_dense_stream_site("self_attn.o_proj.weight", false, true, true);
+        REQUIRE(o_site.has_value());
+        const auto choice = q::select_dense_stream_choice(
+            dev_info,
+            K,
+            N,
+            ttiom::ops::WeightFormat::Bf16,
+            ttnn::DataType::FLOAT32,
+            ttnn::DataType::FLOAT32,
+            tt::tt_metal::MathFidelity::HiFi4,
+            *o_site,
+            1U,
+            q::DenseStreamRowRegime::Decode,
+            false);
+        REQUIRE(choice.has_value());
+
+        const auto make_spec = [&](int layer, ttiom::dense::LayoutKind kind, std::uint32_t k_dim, std::uint32_t n_dim) {
+            const std::string name = "layers." + std::to_string(layer) + ".self_attn.o_proj.weight";
+            ttiom::dense::MatrixRequest req;
+            req.internal_name = name;
+            req.family = "qsa_o";
+            req.rows = k_dim;
+            req.cols = n_dim;
+            req.stage_dtype = ttnn::DataType::BFLOAT16;
+            req.layout = kind;
+            req.stream_eligible = true;
+            ttiom::dense::MatrixConstraints c;
+            c.dram_banks = banks;
+            c.dram_cores = 110;
+            if (kind == ttiom::dense::LayoutKind::WidthSharded) {
+                c.readers = 2;
+                c.chunks = 1;
+                c.out = ttnn::DataType::FLOAT32;
+            }
+            ttiom::dense::MatrixPlan mp = ttiom::dense::resolve_matrix_plan(req, ttiom::dense::DensePolicy{}, c);
+            ttiom::dense::GgufTensorSpec s;
+            s.internal_name = name;
+            s.layer = layer;
+            s.rows = k_dim;
+            s.cols = n_dim;
+            s.dtype = ttnn::DataType::BFLOAT16;
+            s.plan = std::move(mp);
+            if (kind == ttiom::dense::LayoutKind::BankOrder) {
+                const std::uint32_t kt = k_dim / 32U;
+                const std::uint32_t nt = n_dim / 32U;
+                const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
+                const std::size_t packed = std::size_t{kt} * banks * nt_per_bank * ttiom::dense::kBf16TileBytes;
+                s.produce_pages =
+                    [&raw_bf16, k_dim, n_dim, kt, nt, packed](
+                        const ttiom::GgufSet&, std::uint32_t, std::uint32_t, std::vector<std::byte>& out) {
+                        ttiom::dense::tilize_kn_bf16(
+                            std::span<const std::byte>(raw_bf16.data(), std::size_t{k_dim} * n_dim * 2U),
+                            k_dim,
+                            n_dim,
+                            n_dim,
+                            out);
+                        out.resize(packed, std::byte{0});
+                        ttiom::ops::pack_bank_local_nmajor_inplace(out, ttiom::dense::kBf16TileBytes, kt, nt, 8U);
+                    };
+                s.device_spec = [k_dim, n_dim, cfg = choice->config](ttnn::MeshDevice& dev) {
+                    const auto info = ttiom::ops::dense_stream_device_info(dev);
+                    ttiom::ops::DenseStreamConfig c_use = cfg;
+                    if (k_dim != K || n_dim != N) {
+                        c_use = ttiom::ops::DenseStreamConfig{};
+                        c_use.layout = ttiom::ops::DenseStreamLayout::BankLocalNMajor;
+                    }
+                    const auto ds_plan = ttiom::ops::plan_dense_stream(
+                        k_dim,
+                        n_dim,
+                        info,
+                        c_use,
+                        ttnn::DataType::FLOAT32,
+                        ttnn::DataType::BFLOAT16,
+                        ttnn::DataType::FLOAT32,
+                        1U);
+                    return tt::tt_metal::TensorSpec(
+                        ttnn::Shape({ds_plan.nt_per_bank * 32U, ds_plan.banks * ds_plan.k}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::BFLOAT16,
+                            tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                            ttiom::ops::weight_memory_config(ds_plan, dev)));
+                };
+            } else {
+                s.produce_pages = [&raw_bf16, k_dim, n_dim](
+                                      const ttiom::GgufSet&,
+                                      std::uint32_t first_col,
+                                      std::uint32_t padded_cols,
+                                      std::vector<std::byte>& out) {
+                    const std::size_t row_bytes = std::size_t{k_dim} * 2U;
+                    const std::uint32_t valid_n = std::min(n_dim - first_col, padded_cols);
+                    ttiom::dense::tilize_kn_bf16(
+                        std::span<const std::byte>(
+                            raw_bf16.data() + std::size_t{first_col} * row_bytes, std::size_t{valid_n} * row_bytes),
+                        k_dim,
+                        valid_n,
+                        padded_cols,
+                        out);
+                };
+            }
+            return s;
+        };
+
+        // 1a. Mixed plan (L0 WidthSharded = first_loaded, L1 BankOrder) in one dense::Weights.
+        ttiom::dense::GgufUploadPlan ws_bank_plan;
+        ws_bank_plan.tensors.push_back(make_spec(0, ttiom::dense::LayoutKind::WidthSharded, K, N));
+        ws_bank_plan.tensors.push_back(make_spec(1, ttiom::dense::LayoutKind::BankOrder, K, N));
+
+        const auto table = q::dram_sharded_table(ttnn::DataType::BFLOAT16);
+        const ttiom::dense::Weights weights(device(), dummy_set, table, ws_bank_plan, std::vector<int>{0, 1}, false);
+
+        q::Qwen4Args args;
+        args.num_hidden_layers = 2;
+        args.layer_types = {"full_attention", "full_attention"};
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{0, 1};
+        ropts.top = false;
+        q::Precision prec{true, true, true, true};
+        q::Buffers bufs(device(), 32);
+        q::StepTables tables(device(), 1);
+        const ttiom::dense::Config dense_cfg;
+        ttiom::dense::ShapeEnv shape_env{.device = device(), .R = 32, .config = dense_cfg};
+        q::SessionState state;
+        q::StageEnv env{
+            .device = device(),
+            .args = args,
+            .weights = weights,
+            .options = ropts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state};
+
+        // first_loaded is layer 0 (WidthSharded), yet WeightMatmul binds both WidthSharded and BankOrder.
+        const q::WeightMatmul mm(
+            env,
+            "self_attn.o_proj.weight",
+            env.first_loaded("self_attn.o_proj.weight"),
+            tt::tt_metal::MathFidelity::HiFi4,
+            ttnn::DataType::FLOAT32,
+            ttnn::DataType::FLOAT32);
+        CHECK(mm.binding_count() == 2U);
+        CHECK(mm.layout_for(0) == ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(mm.layout_for(1) == ttiom::dense::LayoutKind::BankOrder);
+
+        std::vector<float> x_vals(std::size_t{32} * K);
+        for (std::size_t i = 0; i < x_vals.size(); ++i) {
+            x_vals[i] = static_cast<float>((static_cast<int>(i % 19U) - 9)) * 0.0625f;
+        }
+        const ttnn::Tensor x =
+            ttnn::Tensor::from_vector(x_vals, q::spec(ttnn::Shape({1, 1, 32, K}), ttnn::DataType::FLOAT32), &device());
+        const ttnn::Tensor out0 = q::scratch(env, static_cast<int>(N), ttnn::DataType::FLOAT32);
+        const ttnn::Tensor out1 = q::scratch(env, static_cast<int>(N), ttnn::DataType::FLOAT32);
+        for (const int live_rows : {0, 1, 4, 16, 32}) {
+            CAPTURE(live_rows);
+            shape_env.rows = live_rows;
+            mm.run(0, x, weights.at(0, "self_attn.o_proj.weight"), out0);
+            mm.run(1, x, weights.at(1, "self_attn.o_proj.weight"), out1);
+            finish();
+            const std::vector<float> v0 = t::read_floats(out0);
+            const std::vector<float> v1 = t::read_floats(out1);
+            const std::size_t check_rows = live_rows == 0 ? 32U : static_cast<std::size_t>(live_rows);
+            CHECK(bitwise(
+                std::span<const float>(v1.data(), check_rows * N), std::span<const float>(v0.data(), check_rows * N)));
+        }
+
+        // 1b. Mixed plan (L0 Interleaved = first_loaded, L1 BankOrder) with runtime guard against sharded bytes.
+        ttiom::dense::GgufUploadPlan inter_bank_plan;
+        inter_bank_plan.tensors.push_back(make_spec(0, ttiom::dense::LayoutKind::Interleaved, K, N));
+        inter_bank_plan.tensors.push_back(make_spec(1, ttiom::dense::LayoutKind::BankOrder, K, N));
+        const ttiom::dense::Weights inter_weights(
+            device(),
+            dummy_set,
+            std::span<const ttiom::dense::ds::Entry>{},
+            inter_bank_plan,
+            std::vector<int>{0, 1},
+            false);
+        q::StageEnv inter_env{
+            .device = device(),
+            .args = args,
+            .weights = inter_weights,
+            .options = ropts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state};
+        const q::WeightMatmul inter_mm(
+            inter_env,
+            "self_attn.o_proj.weight",
+            inter_env.first_loaded("self_attn.o_proj.weight"),
+            tt::tt_metal::MathFidelity::HiFi4,
+            ttnn::DataType::FLOAT32,
+            ttnn::DataType::FLOAT32);
+        CHECK(inter_mm.binding_count() == 2U);
+        CHECK(inter_mm.layout_for(0) == ttiom::dense::LayoutKind::Interleaved);
+        CHECK(inter_mm.layout_for(1) == ttiom::dense::LayoutKind::BankOrder);
+        // Runtime guard: passing a BankOrder/sharded weight to an Interleaved layer throws std::invalid_argument.
+        CHECK_THROWS_AS(
+            inter_mm.run(0, x, inter_weights.at(1, "self_attn.o_proj.weight"), out1), std::invalid_argument);
+
+        // 2. Partial load: only layer 1 (BankOrder) loaded.
+        const ttiom::dense::Weights partial_weights(
+            device(), dummy_set, table, ws_bank_plan, std::vector<int>{1}, false);
+        q::RecipeOptions partial_ropts = ropts;
+        partial_ropts.layers = std::vector<int>{1};
+        q::StageEnv partial_env{
+            .device = device(),
+            .args = args,
+            .weights = partial_weights,
+            .options = partial_ropts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state};
+        const q::WeightMatmul partial_mm(
+            partial_env,
+            "self_attn.o_proj.weight",
+            partial_env.first_loaded("self_attn.o_proj.weight"),
+            tt::tt_metal::MathFidelity::HiFi4,
+            ttnn::DataType::FLOAT32,
+            ttnn::DataType::FLOAT32);
+        CHECK(partial_mm.binding_count() == 1U);
+        CHECK(partial_mm.layout_for(1) == ttiom::dense::LayoutKind::BankOrder);
+
+        // 3. Unsupported BankOrder shape [256, 256]: WeightMatmul rejects rather than calling ttnn::matmul.
+        ttiom::dense::GgufUploadPlan bad_shape_plan;
+        bad_shape_plan.tensors.push_back(make_spec(0, ttiom::dense::LayoutKind::BankOrder, 256U, 256U));
+        const ttiom::dense::Weights bad_weights(device(), dummy_set, table, bad_shape_plan, std::vector<int>{0}, false);
+        q::RecipeOptions bad_ropts = ropts;
+        bad_ropts.layers = std::vector<int>{0};
+        q::StageEnv bad_env{
+            .device = device(),
+            .args = args,
+            .weights = bad_weights,
+            .options = bad_ropts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state};
+        CHECK_THROWS_AS(
+            (void)q::WeightMatmul(
+                bad_env,
+                "self_attn.o_proj.weight",
+                bad_env.first_loaded("self_attn.o_proj.weight"),
+                tt::tt_metal::MathFidelity::HiFi4,
+                ttnn::DataType::FLOAT32,
+                ttnn::DataType::FLOAT32),
+            std::invalid_argument);
+    }
+
+    TEST_CASE("gdn: dense_stream Exact bitwise equal to legacy across proj/norm modes, 1-4/16 rows, R=2048 and trace") {
+        namespace trace = ttnn::operations::trace;
+        // Exercise gates,norm (!proj + norm: all 3 qkv, z, out_proj are BankOrder) and default proj,gates,norm
+        // (out_proj is BankOrder) against dense_stream=false bitwise across 1, 4, 16 live rows, R=2048 Chunk Step,
+        // and Metal trace replay.
+        for (const std::string mode : {"gates,norm", "proj,gates,norm"}) {
+            CAPTURE(mode);
+            t::Fixture& f_stream = t::Fixture::get(
+                {.layers = {kLayer}, .top = false, .sessions = 1, .gdn_fuse = mode, .dense_stream = true});
+            t::Fixture& f_legacy = t::Fixture::get(
+                {.layers = {kLayer}, .top = false, .sessions = 1, .gdn_fuse = mode, .dense_stream = false});
+
+            const auto& sw = f_stream.recipe().weights();
+            const bool standalone = (mode == "gates,norm");
+            CHECK(
+                sw.plan("layers.0.linear_attn.in_proj_qkv.weight").layout.kind ==
+                (standalone ? ttiom::dense::LayoutKind::BankOrder : ttiom::dense::LayoutKind::WidthSharded));
+            CHECK(
+                sw.plan("layers.0.linear_attn.in_proj_z.weight").layout.kind ==
+                (standalone ? ttiom::dense::LayoutKind::BankOrder : ttiom::dense::LayoutKind::WidthSharded));
+            CHECK(sw.plan("layers.0.linear_attn.out_proj.weight").layout.kind == ttiom::dense::LayoutKind::BankOrder);
+
+            t::Driver ds(f_stream, "s1", kLayer);
+            t::Driver dl(f_legacy, "s1", kLayer);
+            const t::Golden& g = ds.golden();
+
+            // 1, 4, and 16 live rows at R=32.
+            for (const int n_rows : {1, 4, 16}) {
+                CAPTURE(n_rows);
+                StepRows r;
+                for (int i = 0; i < n_rows; ++i) {
+                    const std::int64_t pos = 64 + i;
+                    r.ids.push_back(g.tokens().at(static_cast<std::size_t>(pos)));
+                    r.sessions.push_back(0);
+                    r.positions.push_back(pos);
+                    r.modes.push_back(n_rows == 16 ? ttiom::dense::Mode::Score : ttiom::dense::Mode::Decode);
+                }
+                restore(f_stream, g, 0, 64);
+                const auto cap_s = ds.run_step(
+                    r.step(), t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+                restore(f_legacy, g, 0, 64);
+                const auto cap_l = dl.run_step(
+                    r.step(), t::kDecodeR, {"attn.y"}, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+                CHECK(diff(cap_s.at("attn.y").values, cap_l.at("attn.y").values).differing == 0);
+            }
+
+            // R=2048 Chunk Step.
+            {
+                ds.chunk_R = 2048;
+                dl.chunk_R = 2048;
+                const ChunkRows cr(g, 0, 64, 32);
+                restore(f_stream, g, 0, 64);
+                const auto cap_s =
+                    ds.run_step(cr.step(), 2048, {"attn.y"}, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+                restore(f_legacy, g, 0, 64);
+                const auto cap_l =
+                    dl.run_step(cr.step(), 2048, {"attn.y"}, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+                CHECK(diff(cap_s.at("attn.y").values, cap_l.at("attn.y").values).differing == 0);
+            }
+
+            // Trace replay = eager (0 allocations) for standalone BankOrder (gates,norm).
+            if (standalone) {
+                StepRows r1;
+                r1.ids.push_back(g.tokens().at(64));
+                r1.sessions.push_back(0);
+                r1.positions.push_back(64);
+                r1.modes.push_back(ttiom::dense::Mode::Decode);
+                q::Program& prog = ds.program(t::kDecodeR);
+                ttiom::dense::ShapeEnv& senv = ds.env(t::kDecodeR);
+                ds.run_step(r1.step(), t::kDecodeR, {}, [&](t::StepContext& c) {
+                    c.write(prog.buffers().attn_x, "attn.x");
+                    ttiom::dense::PointSink* sink = senv.points;
+                    senv.points = nullptr;
+                    const auto run = [&] { prog.slots().gdn->run(kLayer); };
+                    restore(f_stream, g, 0, 64);
+                    run();  // warm-up
+                    restore(f_stream, g, 0, 64);
+                    run();
+                    finish();
+                    const std::vector<float> eager_y = t::read_floats(prog.buffers().attn_y);
+                    restore(f_stream, g, 0, 64);
+                    const ttnn::MeshTraceId tid = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+                    run();
+                    trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+                    restore(f_stream, g, 0, 64);
+                    const auto replay = ttiom::test::dense::graph_peak(
+                        device(), [&] { trace::execute_trace(&device(), tid, ttnn::QueueId(0), false); });
+                    CHECK(replay.buffer_allocations == 0);
+                    finish();
+                    CHECK(bitwise(t::read_floats(prog.buffers().attn_y), eager_y));
+                    trace::release_trace(&device(), tid);
+                    senv.points = sink;
+                });
+            }
+        }
+    }
 }  // TEST_SUITE
 
 TEST_SUITE("full") {
@@ -890,8 +1290,9 @@ TEST_SUITE("full") {
         "fused against phased in each chunk call") {
         t::Fixture& f = breadth();
         const std::vector<q::GdnVariant> variants =
-            f.recipe().gdn_fuse().proj ? std::vector<q::GdnVariant>{q::GdnVariant::A}
-                                       : std::vector<q::GdnVariant>{q::GdnVariant::A, q::GdnVariant::B};
+            (f.recipe().gdn_fuse().proj || f.config().dense_stream)
+                ? std::vector<q::GdnVariant>{q::GdnVariant::A}
+                : std::vector<q::GdnVariant>{q::GdnVariant::A, q::GdnVariant::B};
         Tally tally;
         for (const int layer : kS1Layers) {
             for (const q::GdnVariant variant : variants) {
@@ -912,8 +1313,9 @@ TEST_SUITE("full") {
     TEST_CASE("gdn: breadth s1 layer 0 F1 at chunk R 1024, variants A (and B when !proj); fused against phased") {
         t::Fixture& f = breadth();
         const std::vector<q::GdnVariant> variants =
-            f.recipe().gdn_fuse().proj ? std::vector<q::GdnVariant>{q::GdnVariant::A}
-                                       : std::vector<q::GdnVariant>{q::GdnVariant::A, q::GdnVariant::B};
+            (f.recipe().gdn_fuse().proj || f.config().dense_stream)
+                ? std::vector<q::GdnVariant>{q::GdnVariant::A}
+                : std::vector<q::GdnVariant>{q::GdnVariant::A, q::GdnVariant::B};
         Tally tally;
         for (const q::GdnVariant variant : variants) {
             const std::string variant_name = name(variant);
@@ -932,8 +1334,9 @@ TEST_SUITE("full") {
         "when !proj); fused against phased") {
         t::Fixture& f = breadth();
         const std::vector<q::GdnVariant> variants =
-            f.recipe().gdn_fuse().proj ? std::vector<q::GdnVariant>{q::GdnVariant::A}
-                                       : std::vector<q::GdnVariant>{q::GdnVariant::A, q::GdnVariant::B};
+            (f.recipe().gdn_fuse().proj || f.config().dense_stream)
+                ? std::vector<q::GdnVariant>{q::GdnVariant::A}
+                : std::vector<q::GdnVariant>{q::GdnVariant::A, q::GdnVariant::B};
         Tally tally;
         const t::Schedule s{
             .from_state = 2496, .segments = {{t::Shape::Chunk, 2496, 2560}, {t::Shape::Decode, 2560, 2568}}};

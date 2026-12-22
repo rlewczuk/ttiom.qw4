@@ -580,7 +580,8 @@ TEST_CASE("dense::resolve_matrix_plan: today's layouts, byte stages and fallback
         CHECK(p7.fallback_reason.empty());
         CHECK(p7.logical == LogicalFormat::Bf16);
 
-        // A bank-order Fused/GR matrix satisfies dense_stream without a fallback reason, and still records reordered.
+        // A bank-order Fused/GR matrix satisfies dense_stream without a fallback reason, and still records reordered
+        // when its K order is Standard; a Reordered request satisfies both and changes the digest.
         MatrixRequest bank;
         bank.internal_name = "layers.0.attn_hyper_connection.input_mix_weight_up.weight";
         bank.family = "gr_hc";
@@ -589,8 +590,16 @@ TEST_CASE("dense::resolve_matrix_plan: today's layouts, byte stages and fallback
         bank.layout = LayoutKind::BankOrder;
         bank.stream_eligible = true;
         const MatrixPlan p8 = resolve_matrix_plan(bank, stream, constraints);
+        CHECK(p8.layout.k_order == KOrder::Standard);
         CHECK(p8.fallback_reason.find("qwen4.dense_stream") == std::string::npos);
         CHECK(p8.fallback_reason.find("qwen4.dense_reordered") != std::string::npos);
+
+        MatrixRequest bank_reordered = bank;
+        bank_reordered.k_order = KOrder::Reordered;
+        const MatrixPlan p8_reordered = resolve_matrix_plan(bank_reordered, stream, constraints);
+        CHECK(p8_reordered.layout.k_order == KOrder::Reordered);
+        CHECK(p8_reordered.fallback_reason.empty());
+        CHECK(dense_plan_digest(std::span(&p8, 1)) != dense_plan_digest(std::span(&p8_reordered, 1)));
 
         // A matrix with a non-tile dimension is not a dense_stream / dense_reordered request site.
         MatrixRequest narrow;
@@ -849,7 +858,10 @@ TEST_CASE("dense::parse_dense_policy: canonical vocabulary, validation and parsi
         parse_dense_policy(true, false, false, false, "gdn_z", "gdn_z=hifi2,gdn_z=lofi"), std::invalid_argument);
     CHECK_THROWS_AS(parse_dense_policy(true, false, false, false, "shared", "shared=hifi2"), std::invalid_argument);
     CHECK_THROWS_AS(parse_dense_policy(true, false, false, false, "gdn_z", "gdn_z=hifi2=hifi4"), std::invalid_argument);
-    CHECK_THROWS_AS(parse_dense_policy(false, true, false, false, "", ""), std::invalid_argument);
+    // With streaming disabled, dense_reordered is ignored rather than rejected.
+    const DensePolicy ignored = parse_dense_policy(false, true, false, false, "", "");
+    CHECK_FALSE(ignored.stream);
+    CHECK_FALSE(ignored.reordered);
 
     // engine::Config and parse_dense_policy share these canonicalizers and subset check.
     CHECK(canonical_dense_lossy("shared,qsa_k") == "qsa_k,shared");

@@ -114,8 +114,12 @@ const GgufSet& model() {
 }
 
 const GgufUploadPlan& qwen4_plan() {
-    static const GgufUploadPlan plan =
-        qwen4::qwen4_gguf_plan(model(), qwen4::Qwen4Args::from_gguf(model()), /*engram=*/true);
+    static const GgufUploadPlan plan = [] {
+        qwen4::GgufPlanOptions opts;
+        opts.precision = qwen4::Precision{};  // identity_recipe opens with Precision{} (bf16)
+        opts.policy.stream = ttiom::dense::Config{}.dense_stream;
+        return qwen4::qwen4_gguf_plan(model(), qwen4::Qwen4Args::from_gguf(model()), /*engram=*/true, opts);
+    }();
     return plan;
 }
 
@@ -344,9 +348,15 @@ void check_upload(const GgufTensorSpec& spec, const ttnn::Tensor& d, bool pages 
     CAPTURE(spec.internal_name);
     CHECK(d.dtype() == spec.dtype);
     CHECK(d.layout() == ttnn::Layout::TILE);
-    CHECK(d.logical_shape() == ttnn::Shape({spec.rows, spec.cols}));
-    CHECK(d.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM);
-    CHECK(d.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED);
+    if (spec.device_spec) {
+        const tt::tt_metal::TensorSpec expected_spec = spec.device_spec(device());
+        CHECK(d.logical_shape() == expected_spec.logical_shape());
+        CHECK(d.memory_config() == expected_spec.memory_config());
+    } else {
+        CHECK(d.logical_shape() == ttnn::Shape({spec.rows, spec.cols}));
+        CHECK(d.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM);
+        CHECK(d.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED);
+    }
     if (pages) {
         std::vector<std::byte> expected;
         spec.produce_pages(model(), 0U, spec.cols, expected);
@@ -361,6 +371,9 @@ std::string_view table_name(std::string_view name) {
 }
 
 std::optional<ttiom::dense::ds::Plan> ds_plan(const GgufTensorSpec& spec) {
+    if (spec.device_spec) {
+        return std::nullopt;
+    }
     const auto table = qwen4_table();
     const ttiom::dense::ds::Entry* e = ttiom::dense::ds::entry(table, table_name(spec.internal_name));
     if (e == nullptr || e->readers == 0U) {
@@ -370,6 +383,9 @@ std::optional<ttiom::dense::ds::Plan> ds_plan(const GgufTensorSpec& spec) {
 }
 
 std::size_t spec_bytes(const GgufTensorSpec& spec) {
+    if (spec.device_spec) {
+        return static_cast<std::size_t>(spec.plan.padded_bytes);
+    }
     const std::size_t tb = tile_bytes(spec.dtype);
     if (const auto p = ds_plan(spec)) {
         return std::size_t{p->chunks} * p->k_tiles * p->chunk_tiles * tb;
