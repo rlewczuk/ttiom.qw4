@@ -182,6 +182,9 @@ public:
     void drain_pending() override { inner_.drain_pending(); }
     bool drafter_step_begin(bool want) override { return inner_.drafter_step_begin(want); }
     void drafter_enqueue_picks(int session, std::uint64_t pos) override { inner_.drafter_enqueue_picks(session, pos); }
+    std::optional<ttiom::dense::ExpertCacheCapacity> expert_cache_capacity() const override {
+        return inner_.expert_cache_capacity();
+    }
 
 private:
     struct Fed {

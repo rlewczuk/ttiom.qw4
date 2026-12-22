@@ -8,6 +8,11 @@
 #include <string>
 
 #include <tracy/Tracy.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/data_movement/reshape_view/reshape.hpp>
+#include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
+#include <ttnn/operations/data_movement/untilize_with_unpadding/untilize_with_unpadding.hpp>
+#include <ttnn/operations/eltwise/binary/binary.hpp>
 
 #include "dense/embedding.hpp"
 #include "dense/trace.hpp"
@@ -54,6 +59,19 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
     tables_.add("live_rows", {1});
     if (shape.R == dense::kDecodeRows) {
         tables_.add("head_rows", {r});
+        tables_.add("token_ids", {1, 1, 1, r});
+        tables_.set_skip("token_ids", true);
+        tables_.add("dpos.counter", {r});
+        tables_.set_skip("dpos.counter", true);
+        const tt::tt_metal::TensorSpec inc_spec(
+            ttnn::Shape({1, 1, 1, r}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::UINT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
+        std::vector<std::uint32_t> inc_host(r, 0);
+        inc_host[0] = 1U;
+        dpos_inc_ = ttnn::tilize_with_zero_padding(ttnn::Tensor::from_vector(inc_host, inc_spec, &shape.device));
     }
     if (recipe.options().make_slots) {
         recipe.options().make_slots(env_, slots_);
@@ -137,6 +155,65 @@ void Program::tables(std::span<const dense::Step> chunks) {
     }
 }
 
+void Program::prepare_step_inputs(const FastStepInputs& in) {
+    if (env_.R != dense::kDecodeRows) {
+        return;
+    }
+    if (in.use_demb) {
+        tables_.set_skip("token_ids", false);
+        std::vector<std::uint32_t>& ids = tables_.host("token_ids", 0);
+        std::fill(ids.begin(), ids.end(), in.pad_token_id);
+        for (std::size_t i = 0; i < in.tokens.size(); ++i) {
+            ids[i] = static_cast<std::uint32_t>(in.tokens[i]);
+        }
+    } else {
+        tables_.set_skip("token_ids", true);
+    }
+
+    if (in.use_dpos) {
+        tables_.set_skip("positions", true);
+        tables_.invalidate("positions");
+        if (in.seed_dpos) {
+            tables_.set_skip("dpos.counter", false);
+            std::vector<std::uint32_t>& counter = tables_.host("dpos.counter", 0);
+            std::fill(counter.begin(), counter.end(), 0U);
+            counter[0] = in.dpos_seed;
+            tables_.invalidate("dpos.counter");
+        } else {
+            tables_.set_skip("dpos.counter", true);
+        }
+    } else {
+        tables_.set_skip("positions", false);
+        tables_.set_skip("dpos.counter", true);
+    }
+}
+
+void Program::invalidate_dpos_tables() {
+    if (env_.R != dense::kDecodeRows) {
+        return;
+    }
+    tables_.invalidate("positions");
+    tables_.invalidate("dpos.counter");
+}
+
+void Program::run_dpos() {
+    if (env_.R != dense::kDecodeRows || !dpos_inc_.has_value()) {
+        return;
+    }
+    ttnn::Tensor& counter = tables_.mutable_tensor("dpos.counter");
+    ttnn::Tensor& positions = tables_.mutable_tensor("positions");
+    const auto r = static_cast<std::uint32_t>(env_.R);
+    const ttnn::Shape row_shape({1, 1, 1, r});
+    const ttnn::Tensor counter_4d = ttnn::reshape(counter, row_shape);
+    ttnn::Tensor positions_4d = ttnn::reshape(positions, row_shape);
+    ttnn::copy(counter_4d, positions_4d);
+    const ttnn::Tensor counter_tile = ttnn::tilize_with_zero_padding(counter_4d);
+    const ttnn::Tensor next_tile = ttnn::add(counter_tile, *dpos_inc_);
+    const ttnn::Tensor next_4d = ttnn::untilize_with_unpadding(next_tile, ttnn::Shape({0, 0, 0, r - 1}));
+    ttnn::Tensor counter_dst = ttnn::reshape(counter, row_shape);
+    ttnn::copy(next_4d, counter_dst);
+}
+
 bool Program::engram_layer(int layer) const {
     const std::vector<int>& ids = recipe_.args().engram_layers;
     return std::find(ids.begin(), ids.end(), layer) != ids.end();
@@ -180,6 +257,16 @@ void Program::ffn_tail_fast(int layer, dense::SegmentHooks& hooks) { ffn_tail_im
 
 void Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks) {
     if (layer == 0) {
+        if (fast && env_.R == dense::kDecodeRows) {
+            if (device_embedding_ != nullptr) {
+                ZoneScopedN("ttiom.stage.demb");
+                device_embedding_->lookup(tables_.tensor("token_ids"), b_.e0);
+            }
+            {
+                ZoneScopedN("ttiom.stage.dpos");
+                run_dpos();
+            }
+        }
         ZoneScopedN("ttiom.stage.embed");
         dense::expand_embedding(b_.e0, b_.streams);
     } else if (fast) {

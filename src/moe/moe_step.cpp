@@ -257,6 +257,7 @@ struct MoeStep::Impl {
     bool cold_started = false;         // route() (or cold() with overlap off) started the layer's Cold job
     bool fused_l1_in_ = false;         // GR-HANDOFF Direct16c L1 input opt-in (MXFP4 + fused_experts + !all_cold)
     bool fused_l1_out_ = false;        // GR-HANDOFF Direct16c L1 output opt-in (fused_l1_in_ + all Backbone full)
+    bool all_backbone_full_ = false;   // every Backbone layer has slots == experts after prepare()
     bool streaming = false;            // the layer is a chunk step's: its reads go through the ordered issue
     std::atomic<bool> issuing{false};  // the ordered issue's send flag
     std::map<int, int> cold_rows;      // per shape: its staging may be non-zero only in rows below this
@@ -504,6 +505,7 @@ struct MoeStep::Impl {
                 all_backbone_full = false;
             }
         }
+        all_backbone_full_ = all_backbone_full;
         fused_l1_out_ = fused_l1_in_ && all_backbone_full;
         hot->allocate_scan(placement.slots, w_max);
         const auto c = static_cast<std::size_t>(chunk_tokens);
@@ -2878,6 +2880,15 @@ void MoeStep::drain_pending() { impl_->drain_pending(); }
 bool MoeStep::drafter_step_begin(bool want) { return impl_->drafter_step_begin(want); }
 
 void MoeStep::drafter_enqueue_picks(int session, std::uint64_t pos) { impl_->drafter_enqueue_picks(session, pos); }
+
+std::optional<dense::ExpertCacheCapacity> MoeStep::expert_cache_capacity() const {
+    if (!impl_->cache) {
+        return std::nullopt;
+    }
+    return dense::ExpertCacheCapacity{
+        .all_backbone_resident = impl_->all_backbone_full_ && !impl_->options.all_cold,
+        .reserve_bytes = impl_->backend->reserve_bytes()};
+}
 
 void MoeStep::load_initial_experts(bool wait, std::function<void(const InitialLoadReport&)> done) {
     impl_->load_initial_experts(wait, std::move(done));

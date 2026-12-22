@@ -38,5 +38,11 @@ std::size_t drafter_head_vocab(LayerStack&);
 void set_drafter_chain_tokens(LayerStack&, std::span<const std::int32_t> tokens);
 // Config::moe_fast_path_verify: Fast-path Layers verified against host picks since open.
 std::uint64_t fast_path_verified_layers(const LayerStack&);
+// DEMB state and direct device readbacks for focused DEMB/Q4_DPOS tests.
+bool demb_enabled(const LayerStack&);
+const std::string& demb_fallback_reason(const LayerStack&);
+std::vector<std::uint32_t> read_device_positions(LayerStack&);
+std::vector<std::uint32_t> read_device_dpos_counter(LayerStack&);
+std::vector<std::byte> read_device_e0(LayerStack&);
 
 }  // namespace ttiom::dense::testing

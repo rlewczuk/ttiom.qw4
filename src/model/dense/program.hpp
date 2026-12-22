@@ -6,7 +6,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 
 #include <ttnn/tensor/tensor.hpp>
@@ -16,9 +18,22 @@
 #include "model/dense/step_tables.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 
+namespace ttiom::dense {
+class DeviceEmbedding;
+}  // namespace ttiom::dense
+
 namespace ttiom::models::qwen4 {
 
 class Recipe;
+
+struct FastStepInputs {
+    bool use_demb = false;
+    bool use_dpos = false;
+    bool seed_dpos = false;
+    std::uint32_t dpos_seed = 0;
+    std::span<const std::int32_t> tokens = {};
+    std::uint32_t pad_token_id = 0;
+};
 
 // The program's stage slots, each filled in one line of Program's constructor.
 struct Slots {
@@ -41,6 +56,15 @@ public:
     // GR's positions [R] (each row's absolute position, padded rows 0) and head_row [R] (0 at the chunk's last valid
     // row, ops::skip_row elsewhere), then each Stage and EngramStage slot's tables, in segment order.
     void tables(std::span<const dense::Step> chunks);
+    // Binds the device-resident embedding table used by fast layer-0 prefixes (nullptr disables DEMB).
+    void bind_device_embedding(const dense::DeviceEmbedding* demb) { device_embedding_ = demb; }
+    // Configures token_ids, positions and dpos.counter skip/seed/dirty state after tables() and before write_tables(0)
+    // on the decode shape (R == 32).
+    void prepare_step_inputs(const FastStepInputs&);
+    // Marks positions and dpos.counter dirty after warmup/capture so the next write cannot hit a stale host cache.
+    void invalidate_dpos_tables();
+    // Runs the Q4_DPOS device update (positions = dpos.counter; dpos.counter[0] += 1).
+    void run_dpos();
     std::size_t write_tables(int chunk, std::uint64_t* bytes = nullptr) {
         const StepTables::WriteResult r = tables_.write(chunk);
         if (bytes != nullptr) {
@@ -96,6 +120,8 @@ private:
     StageEnv env_;
     Slots slots_;
     int head_row_;  // the last tables() call's last chunk's
+    const dense::DeviceEmbedding* device_embedding_ = nullptr;
+    std::optional<ttnn::Tensor> dpos_inc_;
 };
 
 }  // namespace ttiom::models::qwen4

@@ -27,14 +27,18 @@
 
 #include "dense/testing.hpp"
 #include "full_stack.hpp"
+#include "model/dense/kv_io.hpp"
 #include "model/dense/recipe.hpp"
+#include "model/dense/session_state.hpp"
 #include "model/model.hpp"
 #include "moe_step_kit.hpp"
 #include "temp_dir.hpp"
 #include "test_paths.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/dense/step.hpp"
+#include "ttiom/engine/kv_policy.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/perf/breakdown.hpp"
 
 namespace {
 
@@ -72,9 +76,13 @@ struct StackSpec {
     PlacementKind kind = PlacementKind::all_hot;
     std::int64_t context_length = 131'072;
     int chunk_tokens = kChunk;
+    int sessions = 1;
+    int verify_rows = 0;
     bool fast_path = false;
     bool verify = false;
     std::optional<bool> fused_experts{};
+    std::optional<bool> router_fused = false;  // hold Reordered router_fused off for Exact parity (ADR 015)
+    std::optional<std::uint64_t> cache_reserve_mib{};
     bool head_none_last = false;
     bool drafter = false;       // spec 3: open the Drafter GgufSet alongside the Backbone
     bool drafter_fill = false;  // dense::Config::drafter_fill (D_F capture)
@@ -100,9 +108,10 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
     }
     auto* raw = fs.get();
     t::FullStackOptions fo{
-        .sessions = 1,
+        .sessions = spec.sessions,
         .context_length = spec.context_length,
         .chunk_tokens = spec.chunk_tokens,
+        .verify_rows = spec.verify_rows,
         .replay = true,
     };
     if (spec.model_path.has_value()) {
@@ -111,6 +120,7 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
     fo.moe_fast_path = spec.fast_path;
     fo.moe_fast_path_verify = spec.verify;
     fo.moe_fused_experts = spec.fused_experts;
+    fo.router_fused = spec.router_fused;
     fo.drafter = fs->drafter_gguf.get();
     fo.drafter_fill = spec.drafter_fill;
     fo.moe = [raw, spec](const ttiom::GgufSet& model) -> ttiom::dense::MoeHook& {
@@ -153,6 +163,9 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
         if (spec.fused_experts.has_value()) {
             mo.moe.fused_experts = *spec.fused_experts;
         }
+        if (spec.cache_reserve_mib.has_value()) {
+            mo.cache.reserve_mib = *spec.cache_reserve_mib;
+        }
         mo.learn_profile = true;
         raw->kit = moe::kit_or_skip(model, shape, mo);
         return raw->kit->step();
@@ -172,13 +185,13 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
                   << stats.region_bytes << " B\n";
         if (spec.kind == PlacementKind::mixed) {
             CHECK(stats.bytes.size() == 85);
-        } else if (spec.kind == PlacementKind::all_hot) {
+        } else if (spec.kind == PlacementKind::all_hot && spec.sessions == 1 && spec.verify_rows == 0) {
             // Spec 3 (Drafter with drafter_fill) adds D_A, D_Bv1, D_H and D_F to the 125 backbone/fallback captures.
             const std::size_t drafter_segments = spec.drafter ? (spec.drafter_fill ? 4U : 3U) : 0U;
             CHECK(stats.bytes.size() == 125 + drafter_segments);
         }
         // AC6: 1.5x allocated is at most 90 MiB at spec 0 and 150 MiB at spec 3 (within the 256 MiB region).
-        if (spec.kind == PlacementKind::all_hot) {
+        if (spec.kind == PlacementKind::all_hot && spec.sessions == 1 && spec.verify_rows == 0) {
             const double budget_mib = spec.drafter ? 150.0 : 90.0;
             CHECK(static_cast<double>(stats.total_bytes) * 1.5 <= budget_mib * 1024.0 * 1024.0);
         }
@@ -284,18 +297,36 @@ DecodeRecord run_decode(
         rec.fed[ui] = tok;
         const std::array<std::int32_t, 1> tokens{tok};
         const bool last_none = spec.head_none_last && i == steps - 1;
+        ttiom::perf::Breakdown greedy_bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        if (last_none && spec.fast_path && !spec.verify && spec.kind == PlacementKind::all_hot) {
+            ttiom::dense::testing::set_breakdown(stack, &greedy_bd);
+        }
         stack.run(Step{
             .mode = Mode::Decode,
             .tokens = tokens,
             .start_pos = base_pos + i,
             .logits = last_none ? Logits::None : Logits::Last});
         if (spec.fast_path && !spec.verify && spec.kind == PlacementKind::all_hot) {
+            CHECK(ttiom::dense::testing::demb_enabled(stack));
             CHECK(
                 ttiom::dense::testing::last_step_sequence(stack) ==
                 (last_none ? std::vector<std::string>{"U_L0", "engram.upload(1)", "U_rest"}
                            : std::vector<std::string>{"U_L0", "engram.upload(1)", "U_restv1"}));
+            if (i == 0 || i == steps - 1) {
+                std::vector<std::uint32_t> want_pos(32, 0U);
+                want_pos[0] = static_cast<std::uint32_t>(base_pos + i);
+                CHECK(ttiom::dense::testing::read_device_positions(stack) == want_pos);
+            }
         }
         if (last_none) {
+            if (spec.fast_path && !spec.verify && spec.kind == PlacementKind::all_hot) {
+                (void)stack.sample(ttiom::dense::Sampling{.temperature = 0.0F}, i);
+                const ttiom::perf::Totals tot = greedy_bd.totals();
+                CHECK(tot.class_writes[static_cast<std::size_t>(ttiom::perf::Write::e0)] == 0U);
+                CHECK(tot.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] == 0U);
+                CHECK(tot.readbacks == 1U);  // 1 blocking token readback, 0 staging readbacks
+                ttiom::dense::testing::set_breakdown(stack, nullptr);
+            }
             continue;
         }
         const std::span<const float> logits = stack.logits();
@@ -619,6 +650,8 @@ TEST_CASE("qwen4_fast_path_ud") {
         prefill_chunks(*fs->full, prompt, fast_spec.chunk_tokens);
         fs->kit->step().end_prompt(0);
         auto& stack = fs->full->stack();
+        CHECK_FALSE(ttiom::dense::testing::demb_enabled(stack));
+        CHECK_FALSE(ttiom::dense::testing::demb_fallback_reason(stack).empty());
         for (int i = 0; i < 64; ++i) {
             const std::array<std::int32_t, 1> tk{fed[static_cast<std::size_t>(i)]};
             stack.run(Step{
@@ -641,5 +674,156 @@ TEST_CASE("qwen4_fast_path_ud") {
             }
             CHECK(ttiom::dense::testing::fast_path_verified_layers(stack) == 0U);
         }
+    }
+}
+
+TEST_CASE("qwen4_fast_path_demb_dpos") {
+    // 1. Constrained DRAM reserve triggers DEMB host fallback with 0 displaced Expert Cache slots, while Q4_DPOS stays
+    //    active on U_L0.
+    {
+        const StackSpec spec{
+            .context_length = 8'192,
+            .chunk_tokens = kChunk,
+            .fast_path = true,
+            .verify = false,
+            .cache_reserve_mib = 9'000};
+        auto fs = open_stack(spec);
+        auto& stack = fs->full->stack();
+        const auto cap = fs->kit->step().expert_cache_capacity();
+        REQUIRE(cap.has_value());
+        CHECK(cap->all_backbone_resident);  // 0 displaced Expert Cache slots
+        CHECK_FALSE(ttiom::dense::testing::demb_enabled(stack));
+        CHECK_FALSE(ttiom::dense::testing::demb_fallback_reason(stack).empty());
+        const std::vector<std::int32_t> prompt = prompt_tokens(3, 16);
+        stack.run(Step{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::None});
+        fs->kit->step().end_prompt(0);
+        const std::array<std::int32_t, 1> tok{t::token(4, 0)};
+        stack.run(Step{.mode = Mode::Decode, .tokens = tok, .start_pos = 16, .logits = Logits::None});
+        CHECK(
+            ttiom::dense::testing::last_step_sequence(stack) ==
+            std::vector<std::string>{"U_L0", "engram.upload(1)", "U_rest"});
+        std::vector<std::uint32_t> want_pos(32, 0U);
+        want_pos[0] = 16U;
+        CHECK(ttiom::dense::testing::read_device_positions(stack) == want_pos);
+    }
+
+    // 2. Full-model Q4_DPOS + DEMB lifecycle parity (fast_path=true vs false): consecutive decode, Session switches,
+    //    Prompt Cache Restore Point, Verify Window rollback, reset, and repeated seed.
+    struct LifecycleRun {
+        std::vector<std::uint64_t> hashes;
+        std::vector<std::vector<std::uint32_t>> positions;
+    };
+    const auto run_lifecycle = [](bool fast_path) {
+        const StackSpec spec{
+            .context_length = 8'192,
+            .chunk_tokens = kChunk,
+            .sessions = 2,
+            .verify_rows = 4,
+            .fast_path = fast_path,
+            .verify = false};
+        auto fs = open_stack(spec);
+        auto& stack = fs->full->stack();
+        if (fast_path) {
+            CHECK(ttiom::dense::testing::demb_enabled(stack));
+        }
+        LifecycleRun out;
+        const auto record = [&] {
+            const std::span<const float> l = stack.logits();
+            REQUIRE(l.size() >= static_cast<std::size_t>(kVocab));
+            const std::span<const float> last = l.last(static_cast<std::size_t>(kVocab));
+            out.hashes.push_back(hash_logits(last, argmax_logits(last)));
+            out.positions.push_back(ttiom::dense::testing::read_device_positions(stack));
+        };
+        const auto decode_one = [&](int session, std::int64_t pos, std::int32_t tok) {
+            const std::array<std::int32_t, 1> toks{tok};
+            const std::array<std::int32_t, 1> sess{session};
+            const std::array<std::int64_t, 1> poss{pos};
+            const std::array<Mode, 1> modes{Mode::Decode};
+            stack.run(Step{
+                .mode = Mode::Decode,
+                .tokens = toks,
+                .start_pos = pos,
+                .logits = Logits::Last,
+                .sessions = sess,
+                .positions = poss,
+                .modes = modes});
+            record();
+        };
+
+        // Session 0 prefill 16 tokens + 2 consecutive decode steps (pos 16, 17).
+        const std::vector<std::int32_t> p0 = prompt_tokens(5, 16);
+        stack.run(Step{.mode = Mode::Prefill, .tokens = p0, .start_pos = 0, .logits = Logits::None});
+        fs->kit->step().end_prompt(0);
+        decode_one(0, 16, t::token(6, 0));
+        decode_one(0, 17, t::token(6, 1));
+
+        // Capture Prompt Cache Restore Point at R = 18.
+        const ttiom::engine::KvPolicy policy =
+            ttiom::engine::KvPolicy::device(fs->full->recipe().session_state().kv_io().format());
+        std::vector<std::byte> point(policy.point_bytes(18));
+        stack.read_point(0, 18, point, 0);
+
+        // Switch to Session 1: prefill 8 tokens + 2 decode steps (pos 8, 9).
+        const std::vector<std::int32_t> p1 = prompt_tokens(7, 8);
+        const std::vector<std::int32_t> s1_8(8, 1);
+        std::vector<std::int64_t> pos1_8(8);
+        for (int i = 0; i < 8; ++i) {
+            pos1_8[static_cast<std::size_t>(i)] = i;
+        }
+        const std::vector<Mode> m_pre8(8, Mode::Prefill);
+        stack.run(Step{
+            .mode = Mode::Prefill,
+            .tokens = p1,
+            .start_pos = 0,
+            .logits = Logits::None,
+            .sessions = s1_8,
+            .positions = pos1_8,
+            .modes = m_pre8});
+        fs->kit->step().end_prompt(1);
+        decode_one(1, 8, t::token(8, 0));
+        decode_one(1, 9, t::token(8, 1));
+
+        // Back to Session 0: Verify Window of 3 rows at pos 18, commit 1 row (rollback to 19), then decode at 19.
+        const std::vector<std::int32_t> ver = prompt_tokens(9, 3);
+        const std::vector<std::int32_t> s0_3(3, 0);
+        const std::vector<std::int64_t> pos_ver{18, 19, 20};
+        const std::vector<Mode> m_ver(3, Mode::Verify);
+        stack.run(Step{
+            .mode = Mode::Verify,
+            .tokens = ver,
+            .start_pos = 18,
+            .logits = Logits::All,
+            .sessions = s0_3,
+            .positions = pos_ver,
+            .modes = m_ver});
+        record();
+        stack.commit(0, 1);
+        decode_one(0, 19, t::token(9, 3));
+
+        // Prompt Cache restore Session 0 back to R = 18, seed Engram history tail [pos 16, pos 17], then decode 18, 19.
+        stack.restore(0, 18, point, 0);
+        const std::array<std::int32_t, 2> tail_18{t::token(6, 0), t::token(6, 1)};
+        fs->full->engram().seed(0, 18, tail_18);
+        decode_one(0, 18, t::token(9, 0));
+        decode_one(0, 19, t::token(9, 4));
+
+        // Reset Session 0 and decode at pos 0 twice via a second reset (repeated seed 0).
+        stack.reset(0);
+        fs->kit->step().reset(0);
+        decode_one(0, 0, t::token(10, 0));
+        stack.reset(0);
+        fs->kit->step().reset(0);
+        decode_one(0, 0, t::token(10, 0));
+        return out;
+    };
+
+    const LifecycleRun ref = run_lifecycle(false);
+    const LifecycleRun fast = run_lifecycle(true);
+    REQUIRE(fast.hashes.size() == ref.hashes.size());
+    REQUIRE(fast.positions.size() == ref.positions.size());
+    for (std::size_t i = 0; i < ref.hashes.size(); ++i) {
+        CAPTURE(i);
+        CHECK(fast.hashes[i] == ref.hashes[i]);
+        CHECK(fast.positions[i] == ref.positions[i]);
     }
 }

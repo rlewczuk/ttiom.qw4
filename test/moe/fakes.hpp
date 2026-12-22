@@ -116,6 +116,7 @@ struct World {
     bool is_mxfp4 = false;
     std::function<int(int layer, int expert)> slot = [](int, int) { return -1; };
     std::uint64_t cache_bytes = 1'000'000;
+    std::uint64_t reserve_bytes = 0;
     int wait_device_ms = 0;
     int cold_run_ms = 0;                              // FakeCold's wait sleeps this long
     int throw_write_picks_at = -1;                    // FakeHot's write_picks throws at this layer

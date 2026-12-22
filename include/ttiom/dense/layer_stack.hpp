@@ -112,6 +112,12 @@ struct FastPathBindings {
     std::optional<ops::RouteTopkBTable> b_table;  // the layer's G=8 compact tables, when it has one
 };
 
+// Expert Cache capacity facts exposed after MoeHook::prepare() for DEMB's DRAM guard.
+struct ExpertCacheCapacity {
+    bool all_backbone_resident = false;
+    std::uint64_t reserve_bytes = 0;
+};
+
 class MoeHook : public Hook {
 public:
     // host: Hot/Cold split, write the Hot pick tables. Returns the variant of segment B_L the tables are for, which
@@ -163,6 +169,8 @@ public:
     virtual bool drafter_step_begin(bool /*want*/) { return false; }
     // After D_H and before read_drafter_argmax: enqueue the non-blocking 64 B picks_out[40] D2H for (session, pos).
     virtual void drafter_enqueue_picks(int /*session*/, std::uint64_t /*pos*/) {}
+    // Capacity facts after prepare() for DEMB's DRAM guard; nullopt on hooks without an Expert Cache.
+    virtual std::optional<ExpertCacheCapacity> expert_cache_capacity() const { return std::nullopt; }
 };
 
 class EngramHook : public Hook {

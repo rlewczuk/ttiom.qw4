@@ -171,6 +171,9 @@ public:
     void drain_pending() override { at().drain_pending(); }
     bool drafter_step_begin(bool want) override { return at().drafter_step_begin(want); }
     void drafter_enqueue_picks(int session, std::uint64_t pos) override { at().drafter_enqueue_picks(session, pos); }
+    std::optional<ttiom::dense::ExpertCacheCapacity> expert_cache_capacity() const override {
+        return at().expert_cache_capacity();
+    }
 
 private:
     ttiom::dense::MoeHook& at() const { return chosen_ != nullptr ? *chosen_ : fallback_; }

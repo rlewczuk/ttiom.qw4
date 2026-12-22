@@ -6,15 +6,21 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
+#include <ttnn/operations/embedding/embedding.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
 #include "ttiom/loader/gguf_dequant.hpp"
 
@@ -135,6 +141,110 @@ std::vector<E0Region> e0_regions(int prev_rows, int rows) {
 void expand_embedding(const ttnn::Tensor& embed_rows, ttnn::Tensor& streams) {
     const ttnn::Tensor x = ttnn::typecast(ttnn::tilize_with_zero_padding(embed_rows), ttnn::DataType::FLOAT32);
     ttnn::copy(ttnn::concat({x, x, x, x}, -1), streams);  // concat takes no output tensor
+}
+
+std::uint64_t demb_required_bytes(
+    int vocab, int width, std::uint32_t dram_banks, std::uint32_t dram_alignment, std::uint64_t extra_bytes) {
+    if (vocab <= 0 || width <= 0 || dram_banks == 0 || dram_alignment == 0) {
+        throw std::invalid_argument("demb: vocab, width, dram_banks and dram_alignment must be positive");
+    }
+    const std::uint64_t row_bytes = static_cast<std::uint64_t>(width) * 2U;
+    const std::uint64_t align = dram_alignment;
+    if (row_bytes > std::numeric_limits<std::uint64_t>::max() - (align - 1U)) {
+        throw std::overflow_error("demb: row alignment overflow");
+    }
+    const std::uint64_t aligned_row = ((row_bytes + align - 1U) / align) * align;
+    const std::uint64_t num_rows = static_cast<std::uint64_t>(vocab) + 1U;
+    const std::uint64_t banks = dram_banks;
+    if (num_rows > std::numeric_limits<std::uint64_t>::max() - (banks - 1U)) {
+        throw std::overflow_error("demb: bank rounding overflow");
+    }
+    const std::uint64_t rows_per_bank = (num_rows + banks - 1U) / banks;
+    if (rows_per_bank > std::numeric_limits<std::uint64_t>::max() / aligned_row) {
+        throw std::overflow_error("demb: per-bank byte count overflow");
+    }
+    const std::uint64_t per_bank_bytes = rows_per_bank * aligned_row;
+    if (per_bank_bytes > std::numeric_limits<std::uint64_t>::max() / banks) {
+        throw std::overflow_error("demb: total DRAM byte count overflow");
+    }
+    const std::uint64_t weight_bytes = per_bank_bytes * banks;
+    if (extra_bytes > std::numeric_limits<std::uint64_t>::max() - weight_bytes) {
+        throw std::overflow_error("demb: total required bytes overflow");
+    }
+    return weight_bytes + extra_bytes;
+}
+
+DembCapacityDecision demb_capacity_check(const DembCapacityInput& in) {
+    if (!in.moe_fast_path) {
+        return {.enabled = false, .reason = "moe.fast_path disabled"};
+    }
+    if (!in.layer0_fast_struct) {
+        return {.enabled = false, .reason = "layer 0 fast-path capture unavailable"};
+    }
+    if (!in.capacity_known) {
+        return {.enabled = false, .reason = "MoE Expert Cache capacity unknown"};
+    }
+    if (!in.all_backbone_resident) {
+        return {.enabled = false, .reason = "not all Backbone experts are device-resident"};
+    }
+    if (in.required_bytes == 0) {
+        return {.enabled = false, .reason = "invalid required DRAM size"};
+    }
+    if (in.free_dram_bytes < in.reserve_bytes || (in.free_dram_bytes - in.reserve_bytes) < in.required_bytes) {
+        const double free_mib = static_cast<double>(in.free_dram_bytes) / 1048576.0;
+        const double reserve_mib = static_cast<double>(in.reserve_bytes) / 1048576.0;
+        const double req_mib = static_cast<double>(in.required_bytes) / 1048576.0;
+        return {
+            .enabled = false,
+            .reason = std::format(
+                "insufficient free DRAM headroom (free {:.1f} MiB < reserve {:.1f} MiB + required {:.1f} MiB)",
+                free_mib,
+                reserve_mib,
+                req_mib)};
+    }
+    return {.enabled = true, .reason = {}};
+}
+
+void check_token_ids(std::span<const std::int32_t> tokens, int vocab) {
+    for (const std::int32_t token : tokens) {
+        if (token < 0 || token >= vocab) {
+            throw std::out_of_range(
+                "embedding: token " + std::to_string(token) + " outside [0, " + std::to_string(vocab) + ")");
+        }
+    }
+}
+
+DeviceEmbedding::DeviceEmbedding(ttnn::MeshDevice& device, const EmbeddingTable& table) :
+    vocab_(table.vocab()), width_(table.width()) {
+    if (vocab_ <= 0 || width_ <= 0) {
+        throw std::invalid_argument("demb: embedding table must be non-empty");
+    }
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape({1, 1, static_cast<std::uint32_t>(vocab_ + 1), static_cast<std::uint32_t>(width_)}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::BFLOAT16,
+            tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+            tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}));
+    weight_ = ttnn::create_device_tensor(spec, &device);
+    auto& queue = device.mesh_command_queue(0);
+    const std::span<const std::byte> rows = table.data();
+    const std::size_t row_bytes = table.row_bytes();
+    ttnn::copy_to_device(queue, rows.data(), weight_, tt::tt_metal::BufferRegion(0, rows.size()));
+    const std::vector<std::byte> zero_row(row_bytes, std::byte{0});
+    ttnn::copy_to_device(queue, zero_row.data(), weight_, tt::tt_metal::BufferRegion(rows.size(), row_bytes));
+    tt::tt_metal::distributed::Finish(queue);
+}
+
+void DeviceEmbedding::lookup(const ttnn::Tensor& token_ids, ttnn::Tensor& e0) const {
+    (void)ttnn::embedding(
+        token_ids,
+        weight_,
+        /*pad_token=*/std::nullopt,
+        ttnn::Layout::ROW_MAJOR,
+        ttnn::prim::EmbeddingsType::GENERIC,
+        /*dtype=*/std::nullopt,
+        /*memory_config=*/std::nullopt,
+        e0);
 }
 
 }  // namespace ttiom::dense

@@ -510,6 +510,7 @@ public:
     }
     void cq0_finished() override { r_.add("moe.cq0_finished"); }
     void drain_pending() override { r_.add("moe.drain_pending"); }
+    std::optional<ttiom::dense::ExpertCacheCapacity> expert_cache_capacity() const override { return capacity; }
     std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
         if (!provide_bindings || !fast_layers.contains(layer)) {
             return std::nullopt;
@@ -573,6 +574,7 @@ public:
     std::size_t allocated_at_prepare = 0;
     std::set<int> fast_layers;
     bool provide_bindings = true;
+    std::optional<ttiom::dense::ExpertCacheCapacity> capacity;
     std::uint64_t last_fast_mask = 0;
 
 private:
@@ -1900,5 +1902,365 @@ TEST_CASE("All-host: no fused captures, ordinary A/B/H sequence") {
     CHECK(count_prefix(rec.calls, "moe.cold ") == kLayers);
     CHECK(count_prefix(rec.calls, "moe.hot ") == 0);
     CHECK(moe.last_fast_mask == 0);
+    stack.reset();
+}
+
+TEST_CASE("DeviceEmbedding: bitwise BF16 gather parity, zero sentinel padding, and in-place e0 address") {
+    auto& dev = device();
+    const ttiom::dense::EmbeddingTable host_table(model());
+    const auto& alloc = dev.allocator();
+    const std::uint32_t banks = alloc->get_num_banks(tt::tt_metal::BufferType::DRAM);
+    const std::uint32_t align = alloc->get_alignment(tt::tt_metal::BufferType::DRAM);
+    const std::uint64_t expected_bytes =
+        ttiom::dense::demb_required_bytes(host_table.vocab(), host_table.width(), banks, align);
+
+    const std::size_t free_before = ttiom::dense::free_dram_bytes(dev);
+    const ttiom::dense::DeviceEmbedding dev_emb(dev, host_table);
+    const std::size_t free_after = ttiom::dense::free_dram_bytes(dev);
+    CHECK(free_before >= free_after);
+    CHECK((free_before - free_after) == expected_bytes);
+
+    constexpr int kR = 32;
+    const auto width = static_cast<std::uint32_t>(host_table.width());
+    const tt::tt_metal::TensorSpec ids_spec(
+        ttnn::Shape({1, 1, 1, static_cast<std::uint32_t>(kR)}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::UINT32, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+    std::vector<std::uint32_t> ids(kR, dev_emb.pad_id());
+    const std::vector<std::int32_t> live_tokens{0, 17, 1234, host_table.vocab() - 1};
+    for (std::size_t i = 0; i < live_tokens.size(); ++i) {
+        ids[i] = static_cast<std::uint32_t>(live_tokens[i]);
+    }
+    const ttnn::Tensor token_ids = ttnn::Tensor::from_vector(ids, ids_spec, &dev);
+
+    const tt::tt_metal::TensorSpec e0_spec(
+        ttnn::Shape({1, 1, static_cast<std::uint32_t>(kR), width}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+    // Fill e0 with non-zero bytes first to prove padding rows are overwritten with exact zeros.
+    std::vector<bfloat16> init_e0(std::size_t{kR} * width, bfloat16(1.5f));
+    ttnn::Tensor e0 = ttnn::Tensor::from_vector(init_e0, e0_spec, &dev);
+    const std::uint64_t addr_before = e0.buffer()->address();
+
+    dev_emb.lookup(token_ids, e0);
+    tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+    CHECK(e0.buffer()->address() == addr_before);
+
+    std::vector<std::byte> got(std::size_t{kR} * host_table.row_bytes());
+    ttnn::copy_to_host(dev.mesh_command_queue(0), e0, got.data());
+
+    std::vector<std::byte> expected_live(live_tokens.size() * host_table.row_bytes());
+    host_table.gather(live_tokens, expected_live);
+    CHECK(std::memcmp(got.data(), expected_live.data(), expected_live.size()) == 0);
+
+    const std::vector<std::byte> zero_row(host_table.row_bytes(), std::byte{0});
+    for (std::size_t r = live_tokens.size(); r < kR; ++r) {
+        CAPTURE(r);
+        CHECK(std::memcmp(got.data() + (r * host_table.row_bytes()), zero_row.data(), zero_row.size()) == 0);
+    }
+}
+
+TEST_CASE("DEMB active on U_L0 and AB_0: zero write_e0, bitwise e0 parity, invalid ID rejected, host return") {
+    const ttiom::dense::EmbeddingTable host_table(model());
+    const std::size_t row_bytes = host_table.row_bytes();
+    const std::vector<std::byte> zero_row(row_bytes, std::byte{0});
+
+    // 1. All-fast U_L0 path with DEMB enabled.
+    {
+        Recorder rec;
+        RecordingMoeHook moe(rec);
+        moe.capacity = ttiom::dense::ExpertCacheCapacity{.all_backbone_resident = true, .reserve_bytes = 0};
+        for (int l = 0; l < kLayers; ++l) {
+            moe.fast_layers.insert(l);
+        }
+        std::unique_ptr<LayerStack> stack = open_identity(
+            device(),
+            model(),
+            Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true},
+            moe,
+            nullptr,
+            std::vector<int>{},
+            false);
+        REQUIRE(dense_testing::demb_enabled(*stack));
+        CHECK(dense_testing::demb_fallback_reason(*stack).empty());
+
+        ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        dense_testing::set_breakdown(*stack, &bd);
+
+        // Active DEMB replay on U_L0: 0 write_e0 writes, bitwise e0 match + zero padding.
+        const std::vector<std::int32_t> tok_a{17};
+        const auto before_a = bd.totals();
+        stack->run(Step{.mode = Mode::Decode, .tokens = tok_a, .start_pos = 0, .logits = Logits::None});
+        const auto delta_a = bd.totals() - before_a;
+        CHECK(delta_a.class_writes[static_cast<std::size_t>(ttiom::perf::Write::e0)] == 0);
+        CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"U_L0", "U_rest"});
+        {
+            const std::vector<std::byte> got = dense_testing::read_device_e0(*stack);
+            std::vector<std::byte> want(row_bytes);
+            host_table.gather(tok_a, want);
+            CHECK(std::memcmp(got.data(), want.data(), row_bytes) == 0);
+            for (std::size_t r = 1; r < 32; ++r) {
+                CHECK(std::memcmp(got.data() + (r * row_bytes), zero_row.data(), row_bytes) == 0);
+            }
+        }
+
+        // Invalid live token IDs are rejected before launch.
+        const std::vector<std::int32_t> bad_hi{kVocab};
+        CHECK_THROWS_AS(
+            stack->run(Step{.mode = Mode::Decode, .tokens = bad_hi, .start_pos = 1, .logits = Logits::None}),
+            std::invalid_argument);
+        const std::vector<std::int32_t> bad_neg{-1};
+        CHECK_THROWS_AS(
+            stack->run(Step{.mode = Mode::Decode, .tokens = bad_neg, .start_pos = 1, .logits = Logits::None}),
+            std::invalid_argument);
+
+        // Return to host writes (4-row Prefill, then 1-row eager): write_e0 runs and zeroes newly padded rows.
+        const std::vector<std::int32_t> tok_4{3, 5, 7, 11};
+        rec.R = 32;
+        rec.rows = 4;
+        rec.x = embedding_rows(tok_4);
+        const auto before_4 = bd.totals();
+        stack->run(Step{.mode = Mode::Prefill, .tokens = tok_4, .start_pos = 1, .logits = Logits::None});
+        const auto delta_4 = bd.totals() - before_4;
+        CHECK(delta_4.class_writes[static_cast<std::size_t>(ttiom::perf::Write::e0)] > 0);
+        {
+            const std::vector<std::byte> got = dense_testing::read_device_e0(*stack);
+            std::vector<std::byte> want(tok_4.size() * row_bytes);
+            host_table.gather(tok_4, want);
+            CHECK(std::memcmp(got.data(), want.data(), want.size()) == 0);
+            CHECK(std::memcmp(got.data() + (4 * row_bytes), zero_row.data(), row_bytes) == 0);
+        }
+
+        // Back to DEMB replay after 4-row host write: overwrites rows 1..3 with zeros via sentinel pad_id.
+        const std::vector<std::int32_t> tok_b{29};
+        const auto before_b = bd.totals();
+        stack->run(Step{.mode = Mode::Decode, .tokens = tok_b, .start_pos = 5, .logits = Logits::None});
+        const auto delta_b = bd.totals() - before_b;
+        CHECK(delta_b.class_writes[static_cast<std::size_t>(ttiom::perf::Write::e0)] == 0);
+        {
+            const std::vector<std::byte> got = dense_testing::read_device_e0(*stack);
+            std::vector<std::byte> want(row_bytes);
+            host_table.gather(tok_b, want);
+            CHECK(std::memcmp(got.data(), want.data(), row_bytes) == 0);
+            for (std::size_t r = 1; r < 32; ++r) {
+                CHECK(std::memcmp(got.data() + (r * row_bytes), zero_row.data(), row_bytes) == 0);
+            }
+        }
+        dense_testing::set_breakdown(*stack, nullptr);
+        stack.reset();
+    }
+
+    // 2. Mixed placement where layer 0 is fast (AB_0 replay, not unified): DEMB still runs with 0 write_e0.
+    {
+        Recorder rec;
+        RecordingMoeHook moe(rec);
+        moe.capacity = ttiom::dense::ExpertCacheCapacity{.all_backbone_resident = true, .reserve_bytes = 0};
+        moe.fast_layers.insert(0);
+        std::unique_ptr<LayerStack> stack = open_identity(
+            device(),
+            model(),
+            Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true},
+            moe,
+            nullptr,
+            std::vector<int>{},
+            false);
+        REQUIRE(dense_testing::demb_enabled(*stack));
+
+        ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        dense_testing::set_breakdown(*stack, &bd);
+        const std::vector<std::int32_t> tok{41};
+        rec.R = 32;
+        rec.rows = 1;
+        rec.x = embedding_rows(tok);
+        const auto before = bd.totals();
+        stack->run(Step{.mode = Mode::Decode, .tokens = tok, .start_pos = 0, .logits = Logits::None});
+        const auto delta = bd.totals() - before;
+        CHECK(dense_testing::last_step_sequence(*stack).front() == "AB_0");
+        CHECK(delta.class_writes[static_cast<std::size_t>(ttiom::perf::Write::e0)] == 0);
+        const std::vector<std::byte> got = dense_testing::read_device_e0(*stack);
+        std::vector<std::byte> want(row_bytes);
+        host_table.gather(tok, want);
+        CHECK(std::memcmp(got.data(), want.data(), row_bytes) == 0);
+        CHECK(std::memcmp(got.data() + row_bytes, zero_row.data(), row_bytes) == 0);
+        dense_testing::set_breakdown(*stack, nullptr);
+        stack.reset();
+    }
+}
+
+TEST_CASE("DEMB fallback allows Q4_DPOS, and Q4_DPOS tracks positions across all lifecycle transitions") {
+    const auto want_pos = [](std::uint32_t p0) {
+        std::vector<std::uint32_t> v(32, 0U);
+        v[0] = p0;
+        return v;
+    };
+
+    // Unknown capacity (default nullopt) disables DEMB with a logged reason, while Q4_DPOS stays active on U_L0.
+    Recorder rec;
+    RecordingMoeHook moe(rec);
+    for (int l = 0; l < kLayers; ++l) {
+        moe.fast_layers.insert(l);
+    }
+    Config cfg{.context_length = 4'096, .chunk_tokens = 2'048, .sessions = 2, .verify_rows = 4};
+    cfg.moe_fast_path = true;
+    std::unique_ptr<LayerStack> stack = open_identity(device(), model(), cfg, moe, nullptr, std::vector<int>{}, false);
+    CHECK_FALSE(dense_testing::demb_enabled(*stack));
+    CHECK_FALSE(dense_testing::demb_fallback_reason(*stack).empty());
+
+    ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+    dense_testing::set_breakdown(*stack, &bd);
+
+    // 1. Seed at pos 0 (session 0), then consecutive decode steps 1, 2:
+    //    Step 0 seeds dpos.counter (1 table write in this identity program); steps 1 & 2 perform 0 table writes!
+    const std::vector<std::int32_t> t1{7};
+    const std::vector<std::int32_t> s0{0};
+    const std::vector<std::int32_t> s1{1};
+    const std::vector<Mode> m_dec{Mode::Decode};
+
+    {
+        const auto before = bd.totals();
+        stack->run(Step{
+            .mode = Mode::Decode,
+            .tokens = t1,
+            .start_pos = 0,
+            .logits = Logits::None,
+            .sessions = s0,
+            .positions = std::array<std::int64_t, 1>{0},
+            .modes = m_dec});
+        const auto delta = bd.totals() - before;
+        CHECK(delta.class_writes[static_cast<std::size_t>(ttiom::perf::Write::e0)] > 0);  // DEMB off -> host e0
+        CHECK(dense_testing::read_device_positions(*stack) == want_pos(0));
+        CHECK(dense_testing::read_device_dpos_counter(*stack) == want_pos(1));
+    }
+
+    // Consecutive decode steps on session 0: 0 position or counter H2D writes.
+    for (std::int64_t p : {1, 2}) {
+        const auto before = bd.totals();
+        stack->run(Step{
+            .mode = Mode::Decode,
+            .tokens = t1,
+            .start_pos = p,
+            .logits = Logits::None,
+            .sessions = s0,
+            .positions = std::array<std::int64_t, 1>{p},
+            .modes = m_dec});
+        const auto delta = bd.totals() - before;
+        CHECK(delta.class_writes[static_cast<std::size_t>(ttiom::perf::Write::p)] == 0);
+        CHECK(dense_testing::read_device_positions(*stack) == want_pos(static_cast<std::uint32_t>(p)));
+        CHECK(dense_testing::read_device_dpos_counter(*stack) == want_pos(static_cast<std::uint32_t>(p + 1)));
+    }
+
+    // 2. Session switch to session 1 at pos 0 (repeated seed value 0!): must re-seed dpos.counter.
+    stack->run(Step{
+        .mode = Mode::Decode,
+        .tokens = t1,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = s1,
+        .positions = std::array<std::int64_t, 1>{0},
+        .modes = m_dec});
+    CHECK(dense_testing::read_device_positions(*stack) == want_pos(0));
+    CHECK(dense_testing::read_device_dpos_counter(*stack) == want_pos(1));
+
+    // 3. Switch back to session 0 at pos 3 (contiguous for s0, but session switched -> must re-seed).
+    stack->run(Step{
+        .mode = Mode::Decode,
+        .tokens = t1,
+        .start_pos = 3,
+        .logits = Logits::None,
+        .sessions = s0,
+        .positions = std::array<std::int64_t, 1>{3},
+        .modes = m_dec});
+    CHECK(dense_testing::read_device_positions(*stack) == want_pos(3));
+
+    // 4. Intervening non-DPOS step (Verify Window of 3 rows at pos 4, then commit 1 row -> pos 5).
+    const std::vector<std::int32_t> t3{10, 11, 12};
+    const std::vector<std::int32_t> s0_3{0, 0, 0};
+    const std::vector<std::int64_t> p456{4, 5, 6};
+    const std::vector<Mode> m_ver(3, Mode::Verify);
+    rec.R = 32;
+    rec.rows = 3;
+    rec.x = embedding_rows(t3);
+    stack->run(Step{
+        .mode = Mode::Verify,
+        .tokens = t3,
+        .start_pos = 4,
+        .logits = Logits::All,
+        .sessions = s0_3,
+        .positions = p456,
+        .modes = m_ver});
+    {
+        std::vector<std::uint32_t> want(32, 0U);
+        want[0] = 4U;
+        want[1] = 5U;
+        want[2] = 6U;
+        CHECK(dense_testing::read_device_positions(*stack) == want);
+    }
+    stack->commit(0, 1);  // rolls back to pos 5
+    CHECK(stack->position(0) == 5);
+    stack->run(Step{
+        .mode = Mode::Decode,
+        .tokens = t1,
+        .start_pos = 5,
+        .logits = Logits::None,
+        .sessions = s0,
+        .positions = std::array<std::int64_t, 1>{5},
+        .modes = m_dec});
+    CHECK(dense_testing::read_device_positions(*stack) == want_pos(5));
+    CHECK(dense_testing::read_device_dpos_counter(*stack) == want_pos(6));
+
+    // 5. reset(0): must re-seed at 0.
+    stack->reset(0);
+    stack->run(Step{
+        .mode = Mode::Decode,
+        .tokens = t1,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = s0,
+        .positions = std::array<std::int64_t, 1>{0},
+        .modes = m_dec});
+    CHECK(dense_testing::read_device_positions(*stack) == want_pos(0));
+
+    // 6. Second reset(0) -> repeated seed value 0 MUST still write dpos.counter even though last seed was 0.
+    stack->reset(0);
+    stack->run(Step{
+        .mode = Mode::Decode,
+        .tokens = t1,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = s0,
+        .positions = std::array<std::int64_t, 1>{0},
+        .modes = m_dec});
+    CHECK(dense_testing::read_device_positions(*stack) == want_pos(0));
+    CHECK(dense_testing::read_device_dpos_counter(*stack) == want_pos(1));
+
+    // 7. Non-DPOS host write at pos 1 matching old host cache after DPOS updated positions:
+    //    Run DPOS at pos 1 (positions becomes 1), then eager host-driven step at pos 2, then DPOS at pos 3, then
+    //    eager host-driven step at pos 0 after reset (matching old host cache 0!).
+    stack->run(Step{
+        .mode = Mode::Decode,
+        .tokens = t1,
+        .start_pos = 1,
+        .logits = Logits::None,
+        .sessions = s0,
+        .positions = std::array<std::int64_t, 1>{1},
+        .modes = m_dec});
+    CHECK(dense_testing::read_device_positions(*stack) == want_pos(1));
+    stack->reset(0);
+    dense_testing::set_replay(*stack, false);
+    rec.R = 32;
+    rec.rows = 1;
+    rec.x = embedding_rows(t1);
+    stack->run(Step{
+        .mode = Mode::Decode,
+        .tokens = t1,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = s0,
+        .positions = std::array<std::int64_t, 1>{0},
+        .modes = m_dec});
+    CHECK(dense_testing::read_device_positions(*stack) == want_pos(0));
+    dense_testing::set_replay(*stack, true);
+
+    dense_testing::set_breakdown(*stack, nullptr);
     stack.reset();
 }

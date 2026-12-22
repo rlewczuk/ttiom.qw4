@@ -580,6 +580,12 @@ ttiom_add_test(NAME qwen4_fast_path_ud COMMAND test_qwen4_fast_path --test-case=
 #     scripts/device-run --device --ram --timeout 600 -- ctest --test-dir build -R '^qwen4_fast_path_drafter$'
 ttiom_add_test(NAME qwen4_fast_path_drafter COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_drafter
                LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL)
+# qwen4_fast_path_demb_dpos: constrained DRAM DEMB fallback (0 displaced Expert Cache slots) + full-model Q4_DPOS
+# lifecycle parity (consecutive decode, Session switch, Prompt Cache restore, Verify rollback, reset, repeated seed).
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 1200 -- ctest --test-dir build -R '^qwen4_fast_path_demb_dpos$'
+ttiom_add_test(NAME qwen4_fast_path_demb_dpos COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_demb_dpos
+               LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL)
 
 # KV-POLICY: Qwen's Session state KV I/O (src/model/dense/kv_io.*, session_state.cpp) on a loaded Recipe of
 # layers {1, 3} with the Engram (all three state parts, ≈ 200 MB of weights), C 8,192 (plan Decisions 1, 2).

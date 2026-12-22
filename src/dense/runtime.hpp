@@ -41,6 +41,21 @@ models::qwen4::Program& program(LayerStack&, int R);  // std::out_of_range for a
 // [0, experts − k]).
 void check_config(const Config&, int experts, int k);
 
+// Host-side validity tracker for the device decode position counter (Q4_DPOS).
+struct DposState {
+    bool valid = false;
+    int session = -1;
+    std::int64_t next_pos = 0;
+
+    void invalidate() { valid = false; }
+    bool can_reuse(int s, std::int64_t pos) const { return valid && session == s && next_pos == pos; }
+    void record(int s, std::int64_t pos) {
+        valid = true;
+        session = s;
+        next_pos = pos + 1;
+    }
+};
+
 // The allocator bytes `f` adds.
 template <typename F>
 std::size_t measure(ttnn::MeshDevice& device, F&& f) {

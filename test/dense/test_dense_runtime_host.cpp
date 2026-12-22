@@ -436,3 +436,97 @@ TEST_CASE("PointSink::wants defaults to true for every point") {
     CHECK(base.wants("indexer.own_picks"));
     CHECK(base.wants("anything.else"));
 }
+
+TEST_CASE("DEMB capacity guard: bank-rounded bytes, exact headroom boundary, and fallback reasons") {
+    using ttiom::dense::check_token_ids;
+    using ttiom::dense::demb_capacity_check;
+    using ttiom::dense::demb_required_bytes;
+    using ttiom::dense::DembCapacityInput;
+
+    // 248,320 + 1 = 248,321 rows across 8 banks -> ceil(248321/8) = 31,041 rows/bank * 8 = 248,328 rows.
+    // Width 2,048 BF16 -> 4,096 B/row (multiple of 64 B alignment) -> 248,328 * 4,096 = 1,017,151,488 B.
+    const std::uint64_t qwen_req = demb_required_bytes(248'320, 2'048, 8, 64);
+    CHECK(qwen_req == std::uint64_t{248'328} * 4'096);
+
+    // Non-aligned row width rounds up to alignment.
+    // 5 + 1 = 6 rows across 4 banks -> ceil(6/4) = 2 rows/bank * 4 = 8 rows; width 17 -> 34 B -> 64 B aligned.
+    CHECK(demb_required_bytes(5, 17, 4, 64, 128) == (8ULL * 64ULL) + 128ULL);
+
+    CHECK_THROWS_AS(demb_required_bytes(0, 2'048, 8, 64), std::invalid_argument);
+    CHECK_THROWS_AS(demb_required_bytes(10, 0, 8, 64), std::invalid_argument);
+    CHECK_THROWS_AS(demb_required_bytes(10, 32, 0, 64), std::invalid_argument);
+    CHECK_THROWS_AS(demb_required_bytes(10, 32, 8, 0), std::invalid_argument);
+
+    const std::uint64_t reserve = std::uint64_t{512} << 20;
+    const DembCapacityInput ok{
+        .moe_fast_path = true,
+        .layer0_fast_struct = true,
+        .capacity_known = true,
+        .all_backbone_resident = true,
+        .free_dram_bytes = reserve + qwen_req,
+        .reserve_bytes = reserve,
+        .required_bytes = qwen_req,
+    };
+    const auto exact = demb_capacity_check(ok);
+    CHECK(exact.enabled);
+    CHECK(exact.reason.empty());
+
+    // Immediately below required headroom: disabled with reason.
+    DembCapacityInput below = ok;
+    below.free_dram_bytes = reserve + qwen_req - 1;
+    const auto below_dec = demb_capacity_check(below);
+    CHECK_FALSE(below_dec.enabled);
+    CHECK_FALSE(below_dec.reason.empty());
+
+    // Unknown capacity or partial residency must safely fall back.
+    DembCapacityInput unknown = ok;
+    unknown.capacity_known = false;
+    CHECK_FALSE(demb_capacity_check(unknown).enabled);
+    CHECK_FALSE(demb_capacity_check(unknown).reason.empty());
+
+    DembCapacityInput partial = ok;
+    partial.all_backbone_resident = false;
+    CHECK_FALSE(demb_capacity_check(partial).enabled);
+    CHECK_FALSE(demb_capacity_check(partial).reason.empty());
+
+    // Overflow in reserve + required must not wrap around and falsely enable.
+    DembCapacityInput overflow = ok;
+    overflow.reserve_bytes = std::numeric_limits<std::uint64_t>::max() - 16;
+    overflow.required_bytes = 64;
+    overflow.free_dram_bytes = 1'000'000;
+    CHECK_FALSE(demb_capacity_check(overflow).enabled);
+
+    // Gating off moe_fast_path or layer0_fast_struct disables DEMB.
+    DembCapacityInput no_fp = ok;
+    no_fp.moe_fast_path = false;
+    CHECK_FALSE(demb_capacity_check(no_fp).enabled);
+
+    DembCapacityInput no_l0 = ok;
+    no_l0.layer0_fast_struct = false;
+    CHECK_FALSE(demb_capacity_check(no_l0).enabled);
+
+    // Live token bounds validation against original vocab (not vocab + 1).
+    const std::array<std::int32_t, 3> valid_tokens{0, 17, 63};
+    CHECK_NOTHROW(check_token_ids(valid_tokens, 64));
+    const std::array<std::int32_t, 1> at_vocab{64};
+    CHECK_THROWS_AS(check_token_ids(at_vocab, 64), std::out_of_range);
+    const std::array<std::int32_t, 1> negative{-1};
+    CHECK_THROWS_AS(check_token_ids(negative, 64), std::out_of_range);
+}
+
+TEST_CASE("DposState tracks contiguous single-session decode and invalidates on transitions") {
+    ttiom::dense::detail::DposState s;
+    CHECK_FALSE(s.can_reuse(0, 0));
+
+    s.record(0, 10);
+    CHECK(s.can_reuse(0, 11));
+    CHECK_FALSE(s.can_reuse(0, 10));  // repeated pos is not contiguous
+    CHECK_FALSE(s.can_reuse(0, 12));  // jump is not contiguous
+    CHECK_FALSE(s.can_reuse(1, 11));  // different session
+
+    s.record(0, 11);
+    CHECK(s.can_reuse(0, 12));
+
+    s.invalidate();
+    CHECK_FALSE(s.can_reuse(0, 12));
+}

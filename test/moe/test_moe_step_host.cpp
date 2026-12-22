@@ -2427,3 +2427,51 @@ TEST_CASE("MOE: hot_phase L1 vs DRAM, v == 0 copy_hot reshard, and cold_phase ad
     CHECK(rig.world.count("add_cold_to_l1 32") == 0);
     rig.step->end(step);
 }
+
+TEST_CASE("MOE: expert_cache_capacity reports residency and reserve bytes after prepare") {
+    constexpr std::uint64_t kReserve = std::uint64_t{512} << 20;
+
+    // Before prepare(): nullopt.
+    {
+        Rig rig({uniform(4)}, MoeOptions{}, nullptr, /*do_prepare=*/false);
+        CHECK_FALSE(rig.step->expert_cache_capacity().has_value());
+    }
+
+    // Full Backbone residency (every layer slots == experts).
+    {
+        Rig rig({uniform(384)}, MoeOptions{}, nullptr, /*do_prepare=*/false);
+        rig.world.reserve_bytes = kReserve;
+        ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+        const auto cap = rig.step->expert_cache_capacity();
+        REQUIRE(cap.has_value());
+        CHECK(cap->all_backbone_resident);
+        CHECK(cap->reserve_bytes == kReserve);
+    }
+
+    // Partial residency: one layer short of full.
+    {
+        placement::CardPlacement partial = uniform(384);
+        partial.slots[7] = 200;
+        Rig rig({partial}, MoeOptions{}, nullptr, /*do_prepare=*/false);
+        rig.world.reserve_bytes = kReserve;
+        ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+        const auto cap = rig.step->expert_cache_capacity();
+        REQUIRE(cap.has_value());
+        CHECK_FALSE(cap->all_backbone_resident);
+        CHECK(cap->reserve_bytes == kReserve);
+    }
+
+    // all_cold forces all_backbone_resident == false even with full slots.
+    {
+        MoeOptions opts;
+        opts.reproducible = true;
+        opts.all_cold = true;
+        Rig rig({uniform(384)}, std::move(opts), nullptr, /*do_prepare=*/false);
+        rig.world.reserve_bytes = kReserve;
+        ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+        const auto cap = rig.step->expert_cache_capacity();
+        REQUIRE(cap.has_value());
+        CHECK_FALSE(cap->all_backbone_resident);
+        CHECK(cap->reserve_bytes == kReserve);
+    }
+}

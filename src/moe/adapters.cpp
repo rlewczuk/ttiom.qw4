@@ -435,6 +435,7 @@ public:
         return make_cold_seam(form_.make_kernel(pool_, max_rows));
     }
     placement::CardBudget budgets() override { return ExpertCache::budgets(device(), gguf_, config_); }
+    std::uint64_t reserve_bytes() const override { return config_.reserve_mib << 20; }
     std::vector<placement::Drive> drives() const override {
         const std::span<const placement::Drive> d = reader_.drives();
         return {d.begin(), d.end()};

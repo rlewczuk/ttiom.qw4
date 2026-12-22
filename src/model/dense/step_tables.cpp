@@ -51,9 +51,15 @@ const StepTables::Table& StepTables::find(std::string_view name) const {
 
 const ttnn::Tensor& StepTables::tensor(std::string_view name) const { return find(name).tensor; }
 
+ttnn::Tensor& StepTables::mutable_tensor(std::string_view name) { return find(name).tensor; }
+
 bool StepTables::contains(std::string_view name) const {
     return std::any_of(tables_.begin(), tables_.end(), [&](const Table& t) { return t.name == name; });
 }
+
+void StepTables::set_skip(std::string_view name, bool skip) { find(name).skip = skip; }
+
+void StepTables::invalidate(std::string_view name) { find(name).dirty = true; }
 
 void StepTables::chunks(int n) {
     if (n < 1) {
@@ -84,8 +90,11 @@ StepTables::WriteResult StepTables::write(int chunk) {
     }
     WriteResult result{};
     for (Table& t : tables_) {
+        if (t.skip) {
+            continue;
+        }
         const std::vector<std::uint32_t>& host = t.hosts[static_cast<std::size_t>(chunk)];
-        if (host == t.written) {
+        if (!t.dirty && host == t.written) {
             continue;
         }
         if (host.size() != t.written.size()) {
@@ -93,6 +102,7 @@ StepTables::WriteResult StepTables::write(int chunk) {
         }
         ttnn::copy_to_device(device_->mesh_command_queue(0), reinterpret_cast<const std::byte*>(host.data()), t.tensor);
         std::copy(host.begin(), host.end(), t.written.begin());
+        t.dirty = false;
         ++result.writes;
         result.bytes += host.size() * sizeof(std::uint32_t);
     }

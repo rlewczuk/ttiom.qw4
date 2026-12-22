@@ -29,7 +29,12 @@ public:
     // name is taken. The tensor lives as long as the tables.
     const ttnn::Tensor& add(std::string name, std::vector<std::uint32_t> shape);
     const ttnn::Tensor& tensor(std::string_view name) const;  // std::out_of_range when absent
+    ttnn::Tensor& mutable_tensor(std::string_view name);      // std::out_of_range when absent
     bool contains(std::string_view name) const;
+    // Skipped tables are omitted by write() (preserving any dirty flag); invalidate() forces the next non-skipped
+    // write() even when host == written.
+    void set_skip(std::string_view name, bool skip);
+    void invalidate(std::string_view name);
 
     // Host phase: host values for `n` chunks (allocating only when n grows), each as the last tables() left it.
     void chunks(int n);
@@ -53,6 +58,8 @@ private:
         ttnn::Tensor tensor;
         std::vector<std::uint32_t> written;             // what the tensor holds
         std::vector<std::vector<std::uint32_t>> hosts;  // by chunk
+        bool skip = false;
+        bool dirty = false;
     };
     Table& find(std::string_view name);
     const Table& find(std::string_view name) const;

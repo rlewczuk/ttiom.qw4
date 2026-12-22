@@ -172,6 +172,7 @@ public:
     // (std::logic_error when the device seam has no Drafter picks DMA; a still-active pending record is consumed
     // first).
     void drafter_enqueue_picks(int session, std::uint64_t pos) override;
+    std::optional<dense::ExpertCacheCapacity> expert_cache_capacity() const override;
     // Sessions are 0..31 (docs/architecture.md § 8.1); one outside throws std::out_of_range, as in begin().
     // The Session starts a new request: its next row takes the next request number; its prompt rows and
     // counters(session) are dropped, without a tick. A Session whose first row in a step is at position 0 is reset too.

@@ -175,6 +175,7 @@ public:
     // chunk_sets: the chunk shape's Hot sums, W_max (1 without Prefill Sweeps).
     virtual std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens, int chunk_sets) = 0;
     virtual placement::CardBudget budgets() = 0;
+    virtual std::uint64_t reserve_bytes() const { return 0; }
     virtual std::vector<placement::Drive> drives() const = 0;  // Budgets.drives: the reader's (Reader::drives)
     // Tick.io: the reader's snapshot, on the Step Thread only; drive_rate_bps is valid until the next call.
     virtual placement::IoSnapshot io() = 0;

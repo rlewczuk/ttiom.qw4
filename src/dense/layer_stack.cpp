@@ -163,6 +163,9 @@ struct Runtime {
     int vocab;                                      // recipe's
     std::vector<int> engram_layers;                 // recipe's; Context::engram_layers only with an Engram hook
     std::shared_ptr<const EmbeddingTable> embedding;
+    std::unique_ptr<DeviceEmbedding> device_embedding;  // before shapes/traces: Program borrows it
+    std::string demb_fallback_reason;
+    DposState dpos_state;
     std::vector<std::unique_ptr<Shape>> shapes;
     std::optional<Context> context;
     MemoryReport report;
@@ -365,6 +368,38 @@ Runtime::Runtime(
     for (auto& s : shapes) {
         s->env.breakdown = config.breakdown;
     }
+    {
+        const bool layer0_fast_struct =
+            config.moe_fast_path && moe.fast_path_bindings(0).has_value() && moe.variants(0) > 1;
+        const std::optional<ExpertCacheCapacity> cap = moe.expert_cache_capacity();
+        const auto& alloc = device.allocator();
+        const std::uint32_t dram_banks = alloc->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        const std::uint32_t dram_align = alloc->get_alignment(tt::tt_metal::BufferType::DRAM);
+        const std::uint64_t req_bytes =
+            demb_required_bytes(embedding->vocab(), embedding->width(), dram_banks, dram_align);
+        const std::uint64_t free_before = free_dram_bytes(device);
+        const DembCapacityDecision dec = demb_capacity_check({
+            .moe_fast_path = config.moe_fast_path,
+            .layer0_fast_struct = layer0_fast_struct,
+            .capacity_known = cap.has_value(),
+            .all_backbone_resident = cap.has_value() && cap->all_backbone_resident,
+            .free_dram_bytes = free_before,
+            .reserve_bytes = cap.has_value() ? cap->reserve_bytes : 0U,
+            .required_bytes = req_bytes,
+        });
+        if (dec.enabled) {
+            device_embedding = std::make_unique<DeviceEmbedding>(device, *embedding);
+            shape(kDecodeRows).program->bind_device_embedding(device_embedding.get());
+            const std::size_t free_after = free_dram_bytes(device);
+            std::clog << "demb: enabled (" << (static_cast<double>(req_bytes) / 1048576.0) << " MiB uploaded, "
+                      << (static_cast<double>(free_after) / 1048576.0) << " MiB DRAM headroom remaining)\n";
+        } else {
+            demb_fallback_reason = dec.reason;
+            if (config.moe_fast_path) {
+                std::clog << "demb: host fallback (" << dec.reason << ")\n";
+            }
+        }
+    }
     report.trace_region = trace_region_bytes(device);
     report.free_dram = free_dram_bytes(device);
     report.print(std::clog);
@@ -402,6 +437,12 @@ void Runtime::capture() {
     s.env.rows = 0;
     s.env.points = nullptr;
     s.program->tables(std::span(&zero, 1));
+    s.program->prepare_step_inputs({
+        .use_demb = device_embedding != nullptr,
+        .use_dpos = false,
+        .tokens = {},
+        .pad_token_id = static_cast<std::uint32_t>(vocab),
+    });
     s.program->write_tables(0);
     const int active = max_active_sessions(config);
     const int rows_per_session = config.verify_rows > 0 ? config.verify_rows : 1;
@@ -450,6 +491,9 @@ void Runtime::capture() {
     // Warm up the head's eager read_tile_rows on the zero logits: sample enqueues it outside H on fallback.
     s.program->head().warm();
     tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
+    dpos_state.invalidate();
+    s.program->invalidate_dpos_tables();
+    s.program->prepare_step_inputs({.use_demb = false, .use_dpos = false});
     for (int session = 0; session < config.sessions; ++session) {
         reset(session);
     }
@@ -466,6 +510,7 @@ Shape& Runtime::shape(int R) {
 }
 
 void Runtime::reset(int s) {
+    dpos_state.invalidate();
     moe.drain_pending();
     state().reset(s);
     positions[static_cast<std::size_t>(s)] = 0;
@@ -483,6 +528,7 @@ void Runtime::reset(int s) {
 void Runtime::restore(int s, std::int64_t R, std::span<const std::byte> point, std::uint32_t source) {
     const auto at = static_cast<std::size_t>(s);
     state().restore(s, R, positions[at], point, source);
+    dpos_state.invalidate();
     last_shape = nullptr;
     if (R != 0) {
         tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
@@ -502,6 +548,7 @@ void Runtime::restore(int s, std::int64_t R, std::span<const std::byte> point, s
 void Runtime::commit(int session, int rows) {
     const VerifyTracker::CommitResult res = verify.commit(session, rows, last_tokens);
     state().commit_verify(session, rows);
+    dpos_state.invalidate();
     positions[static_cast<std::size_t>(session)] = res.new_pos;
     if (engram != nullptr && res.tail_len == std::min<std::int64_t>(2, res.new_pos)) {
         engram->seed(
@@ -664,14 +711,48 @@ void Runtime::run(const Step& step) {
         }
     }
     const int h_variant = (R == kDecodeRows && (step.logits != Logits::None || step.head_logits)) ? 1 : 0;
+    const bool all_fast = std::all_of(fast_layers.begin(), fast_layers.end(), [](bool v) { return v; });
+    const bool engram_at_most_1 =
+        std::all_of(engram_layers.begin(), engram_layers.end(), [](int layer) { return layer == 1; });
+    const SegmentId u_l0{.kind = SegmentId::Kind::U_L0, .layer = 0};
+    const SegmentId u_rest{.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = h_variant};
+    const SegmentId ab0{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 1};
+    const bool unified = rows <= R && replay && sink == nullptr && config.moe_fast_path &&
+                         !config.moe_fast_path_verify && all_fast && engram_at_most_1 && traces.has(u_l0) &&
+                         traces.has(u_rest);
+    const bool ab0_replay = rows <= R && !unified && replay && sink == nullptr && config.moe_fast_path &&
+                            !config.moe_fast_path_verify && fast_layers[0] && traces.has(ab0);
+    const bool layer0_fast_replay = unified || ab0_replay;
+    const bool use_demb = layer0_fast_replay && device_embedding != nullptr;
+    const bool use_dpos = layer0_fast_replay;
 
     last_first_row = 0;
     if (rows > R) {
+        dpos_state.invalidate();
         sweep(step, s);
     } else {
+        if (use_demb) {
+            check_token_ids(step.tokens, vocab);
+        }
+        const int step_session = step.sessions.empty() ? 0 : step.sessions[0];
+        const std::int64_t step_pos = step.positions.empty() ? step.start_pos : step.positions[0];
+        const bool seed_dpos = use_dpos && !dpos_state.can_reuse(step_session, step_pos);
         {
             const perf::Scope compute(bd, perf::Part::sync, perf::SubPart::sync_p_compute);
             s.program->tables(std::span(&step, 1));
+            if (R == kDecodeRows) {
+                s.program->prepare_step_inputs({
+                    .use_demb = use_demb,
+                    .use_dpos = use_dpos,
+                    .seed_dpos = seed_dpos,
+                    .dpos_seed = static_cast<std::uint32_t>(step_pos),
+                    .tokens = step.tokens,
+                    .pad_token_id = static_cast<std::uint32_t>(vocab),
+                });
+            }
+        }
+        if (!use_dpos) {
+            dpos_state.invalidate();
         }
         {
             const perf::Scope write_p(bd, perf::Part::sync, perf::SubPart::sync_p_write);
@@ -679,7 +760,9 @@ void Runtime::run(const Step& step) {
             const std::size_t n = s.program->write_tables(0, &p_bytes);
             perf::count_writes(bd, perf::Write::p, n, p_bytes);
         }
-        {
+        if (use_demb) {
+            s.e0_rows = rows;
+        } else {
             const perf::Scope upload_e0(bd, perf::Part::sync, perf::SubPart::sync_e0);
             write_e0(s, step.tokens);
         }
@@ -689,16 +772,12 @@ void Runtime::run(const Step& step) {
         const bool sync_segments = bd != nullptr && bd->sync_segments();
         const bool overlap_b =
             !replay && R > kDecodeRows && !sync_segments && s.scores.has_value() && rows >= kScoresReadRows;
-        const bool all_fast = std::all_of(fast_layers.begin(), fast_layers.end(), [](bool v) { return v; });
-        const bool engram_at_most_1 =
-            std::all_of(engram_layers.begin(), engram_layers.end(), [](int layer) { return layer == 1; });
-        const SegmentId u_l0{.kind = SegmentId::Kind::U_L0, .layer = 0};
-        const SegmentId u_rest{.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = h_variant};
-        const bool unified = replay && sink == nullptr && config.moe_fast_path && !config.moe_fast_path_verify &&
-                             all_fast && engram_at_most_1 && traces.has(u_l0) && traces.has(u_rest);
         std::uint64_t fast_layers_mask = 0;
         if (unified) {
             run_segment(s, u_l0, replay);
+            if (use_dpos) {
+                dpos_state.record(step_session, step_pos);
+            }
             if (engram != nullptr && engram_layer(1)) {
                 engram->upload(step, 1);
                 record_upload(1);
@@ -721,6 +800,9 @@ void Runtime::run(const Step& step) {
                     record_upload(layer);
                 }
                 run_segment(s, ab, replay);
+                if (layer == 0 && use_dpos) {
+                    dpos_state.record(step_session, step_pos);
+                }
                 if (layer > 0) {
                     perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
                 }
@@ -1783,6 +1865,31 @@ void set_drafter_chain_tokens(LayerStack& stack, std::span<const std::int32_t> t
 }
 
 std::uint64_t fast_path_verified_layers(const LayerStack& stack) { return Access::runtime(stack).fast_path_verified; }
+
+bool demb_enabled(const LayerStack& stack) { return Access::runtime(stack).device_embedding != nullptr; }
+
+const std::string& demb_fallback_reason(const LayerStack& stack) { return Access::runtime(stack).demb_fallback_reason; }
+
+std::vector<std::uint32_t> read_device_positions(LayerStack& stack) {
+    detail::Runtime& rt = Access::runtime(stack);
+    tt::tt_metal::distributed::Finish(rt.device.mesh_command_queue(0));
+    return rt.shape(kDecodeRows).program->env().tables.tensor("positions").to_vector<std::uint32_t>();
+}
+
+std::vector<std::uint32_t> read_device_dpos_counter(LayerStack& stack) {
+    detail::Runtime& rt = Access::runtime(stack);
+    tt::tt_metal::distributed::Finish(rt.device.mesh_command_queue(0));
+    return rt.shape(kDecodeRows).program->env().tables.tensor("dpos.counter").to_vector<std::uint32_t>();
+}
+
+std::vector<std::byte> read_device_e0(LayerStack& stack) {
+    detail::Runtime& rt = Access::runtime(stack);
+    detail::Shape& dec = rt.shape(kDecodeRows);
+    tt::tt_metal::distributed::Finish(rt.device.mesh_command_queue(0));
+    std::vector<std::byte> out(static_cast<std::size_t>(dec.R) * dec.row_bytes);
+    ttnn::copy_to_host(rt.device.mesh_command_queue(0), dec.program->e0(), out.data());
+    return out;
+}
 
 void warm_kv_io(LayerStack& stack) { Access::runtime(stack).state().warm(); }
 

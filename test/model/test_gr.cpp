@@ -31,6 +31,7 @@
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
@@ -1024,4 +1025,89 @@ TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision
             check_bitwise_vec(got_final_x, ref_final_x, hidden_n);
         }
     }
+}
+
+TEST_CASE("StepTables skip/invalidate and Program Q4_DPOS counter progression (eager and trace)") {
+    Shape s(32);
+    qwen4::StepTables& t = s.qwen().env().tables;
+    CHECK(t.contains("token_ids"));
+    CHECK(t.contains("dpos.counter"));
+
+    // Standalone write_tables still skips token_ids and dpos.counter by default.
+    const std::vector<std::int32_t> tok1{42};
+    const dense::Step step0{
+        .mode = dense::Mode::Decode, .tokens = tok1, .start_pos = 100, .logits = dense::Logits::Last};
+    s.program->tables({&step0, 1});
+    std::uint64_t bytes = 0;
+    CHECK(s.program->write_tables(0, &bytes) == 15);
+    CHECK(bytes > 0);
+    check_tables(s, 0, {100});
+
+    // Seed DPOS at 100: positions is skipped (invalidated), dpos.counter is written (128 B).
+    const std::uint64_t pos_addr = t.tensor("positions").buffer()->address();
+    const std::uint64_t cnt_addr = t.tensor("dpos.counter").buffer()->address();
+    s.program->prepare_step_inputs({.use_demb = false, .use_dpos = true, .seed_dpos = true, .dpos_seed = 100});
+    bytes = 0;
+    CHECK(s.program->write_tables(0, &bytes) == 1);
+    CHECK(bytes == 32U * sizeof(std::uint32_t));
+
+    // Eager run_dpos: publishes 100 to positions and advances counter to 101, keeping padding zero.
+    s.program->run_dpos();
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    CHECK(t.tensor("positions").buffer()->address() == pos_addr);
+    CHECK(t.tensor("dpos.counter").buffer()->address() == cnt_addr);
+    std::vector<std::uint32_t> want(32, 0U);
+    want[0] = 100U;
+    CHECK(read(t.tensor("positions")) == want);
+    want[0] = 101U;
+    CHECK(read(t.tensor("dpos.counter")) == want);
+
+    // Consecutive DPOS step without seeding: 0 H2D writes to positions/counter!
+    s.program->prepare_step_inputs({.use_demb = false, .use_dpos = true, .seed_dpos = false});
+    bytes = 0;
+    CHECK(s.program->write_tables(0, &bytes) == 0);
+    CHECK(bytes == 0);
+    s.program->run_dpos();
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    want[0] = 101U;
+    CHECK(read(t.tensor("positions")) == want);
+    want[0] = 102U;
+    CHECK(read(t.tensor("dpos.counter")) == want);
+
+    // Forced re-seed with the SAME value (100) as last host seed still writes because invalidate() set dirty.
+    s.program->prepare_step_inputs({.use_demb = false, .use_dpos = true, .seed_dpos = true, .dpos_seed = 100});
+    bytes = 0;
+    CHECK(s.program->write_tables(0, &bytes) == 1);
+    CHECK(bytes == 32U * sizeof(std::uint32_t));
+    s.program->run_dpos();
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    want[0] = 100U;
+    CHECK(read(t.tensor("positions")) == want);
+    want[0] = 101U;
+    CHECK(read(t.tensor("dpos.counter")) == want);
+
+    // Next host-driven step with position 100 (matching old host written cache) MUST still write because device
+    // updated positions (positions was invalidated).
+    s.program->tables({&step0, 1});
+    s.program->prepare_step_inputs({.use_demb = false, .use_dpos = false});
+    bytes = 0;
+    CHECK(s.program->write_tables(0, &bytes) == 1);
+    CHECK(bytes == 32U * sizeof(std::uint32_t));
+    want[0] = 100U;
+    CHECK(read(t.tensor("positions")) == want);
+
+    // Trace capture + replay of run_dpos advances positions/counter identically without reallocating.
+    const ttnn::MeshTraceId tid = ttnn::operations::trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+    s.program->run_dpos();
+    ttnn::operations::trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+    s.program->prepare_step_inputs({.use_demb = false, .use_dpos = true, .seed_dpos = true, .dpos_seed = 500});
+    CHECK(s.program->write_tables(0) == 1);
+    ttnn::operations::trace::execute_trace(&device(), tid, ttnn::QueueId(0), false);
+    ttnn::operations::trace::execute_trace(&device(), tid, ttnn::QueueId(0), false);
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    want[0] = 501U;
+    CHECK(read(t.tensor("positions")) == want);
+    want[0] = 502U;
+    CHECK(read(t.tensor("dpos.counter")) == want);
+    ttnn::operations::trace::release_trace(&device(), tid);
 }

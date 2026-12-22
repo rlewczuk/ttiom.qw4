@@ -824,6 +824,7 @@ public:
         w_.add("budgets");
         return {.cache_bytes = w_.cache_bytes, .slot_bytes = std::vector<std::uint64_t>(kLayers, kSlotBytes)};
     }
+    std::uint64_t reserve_bytes() const override { return w_.reserve_bytes; }
     std::unique_ptr<ttiom::moe::CacheSeam> make_cache(const placement::CardPlacement& p) override {
         w_.add("make_cache");
         w_.cache_placement = p;
