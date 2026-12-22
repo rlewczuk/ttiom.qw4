@@ -43,6 +43,9 @@ struct GrDownPlan {
     std::vector<tt::tt_metal::CoreCoord> post_cores;
 };
 
+void validate_gr_down_scales(
+    const GrDownPlan& plan, const tt::tt_metal::TensorSpec* scales, tt::tt_metal::CoreCoord grid);
+
 // Builds and validates a GrDownPlan on host without opening a device.
 GrDownPlan plan_gr_down(
     std::uint32_t k,

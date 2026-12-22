@@ -63,7 +63,7 @@ void kernel_main() {
     constexpr uint32_t HAS_LIVE_ROWS = get_compile_time_arg_val(9);
     constexpr uint32_t CB_LIVE_SCRATCH = get_compile_time_arg_val(10);
 
-    constexpr uint32_t CHUNKS_PER_N = KT_PER_WORKER / BLK_K;
+    [[maybe_unused]] constexpr uint32_t CHUNKS_PER_N = KT_PER_WORKER / BLK_K;
     constexpr uint32_t TWO_F32_BITS = 0x40000000U;  // 2.0f
 
     const uint32_t reduce_n = get_arg_val<uint32_t>(0);
@@ -76,6 +76,9 @@ void kernel_main() {
     // Phase 1: split-K matmul producing NT FP32 partial tiles.
     {
         DeviceZoneScopedN("gr_down_mm");
+#ifdef GR_Q8
+        gr_q8_partials<NT, KT_PER_WORKER, BLK_K, false>();
+#else
         for (uint32_t ni = 0; ni < NT; ++ni) {
             tile_regs_acquire();
             for (uint32_t c = 0; c < CHUNKS_PER_N; ++c) {
@@ -93,6 +96,7 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(CB_PART, 1);
         }
+#endif
     }
 
     cb_pop_front(CB_IN0, KT_PER_WORKER);

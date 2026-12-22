@@ -28,7 +28,27 @@ void kernel_main() {
             cb_reserve_back(CB_W, BLK_K);
             const uint64_t dram_noc = get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES);
             noc_async_read(dram_noc, get_write_ptr(CB_W), CHUNK_BYTES);
+#ifdef GR_Q8
+            constexpr uint32_t S = 5, RAW = 6;
+            cb_reserve_back(S, BLK_K);
+            const uint32_t scratch = get_write_ptr(RAW);
+            const uint32_t scales = get_arg_val<uint32_t>(3);
+            noc_async_read(get_noc_addr_from_bank_id<true>(bank_id, scales + tile_off * 64), scratch, BLK_K * 64);
+#endif
             noc_async_read_barrier();
+#ifdef GR_Q8
+            const auto* raw = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(scratch);
+            for (uint32_t j = 0; j < BLK_K; ++j) {
+                auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(S) + 4096 * j);
+                for (uint32_t lane = 0; lane < 32; ++lane) {
+                    const uint32_t bits =
+                        ttiom::ops::q8_code_matmul_kernel_detail::widen_binary16_bits(raw[32 * j + lane]);
+                    // Every finite nonzero half is normal in FP32 even after dividing by four.
+                    dst[(lane / 16) * 256 + lane % 16] = (bits & 0x7fffffffU) ? bits - (2U << 23) : bits;
+                }
+            }
+            cb_push_back(S, BLK_K);
+#endif
             cb_push_back(CB_W, BLK_K);
             tile_off += BLK_K;
         }

@@ -3,6 +3,7 @@
 #include "ttiom/ops/gr_down.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -21,6 +22,8 @@
 #include "ops/dense_stream/plan.hpp"
 #include "ops/gr_down/gr_down_kernel_sources.hpp"
 #include "ops/gr_down/plan.hpp"
+#include "ops/q8_code_matmul/q8_code_matmul_kernel_sources.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace ttiom::ops {
 
@@ -110,8 +113,42 @@ XnShardInfo inspect_xn(const Tensor& xn, const detail::GrDownPlan& plan) {
     return out;
 }
 
+void configure_q8(
+    ProgramDescriptor& desc,
+    const detail::GrDownPlan& p,
+    KernelDescriptor& reader,
+    KernelDescriptor& compute,
+    ComputeConfigDescriptor& cc,
+    const CoreRangeSet& worker_crs) {
+    constexpr uint32_t scale = 5, raw = 6;
+    auto add_cb = [&](std::uint32_t idx, std::uint32_t total_size, tt::DataFormat fmt, std::uint32_t page) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = total_size,
+            .core_ranges = worker_crs,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<std::uint8_t>(idx),
+                .data_format = fmt,
+                .page_size = page,
+                .tile = std::nullopt,
+                .face_geometry = std::nullopt}}},
+            .remote_format_descriptors = {},
+        });
+    };
+    add_cb(scale, p.blk_k * p.ring_depth * 4096, tt::DataFormat::Float32, 4096);
+    add_cb(raw, p.blk_k * 64, tt::DataFormat::UInt16, 64);
+    cc.unpack_to_dest_mode[scale] = UnpackToDestMode::UnpackToDestFp32;
+    reader.kernel_source =
+        std::string("#define GR_Q8 1\n") + q8_code_matmul_kernels::scale_read_helper + gr_down_kernels::reader;
+    compute.kernel_source = std::string("#define GR_Q8 1\n") + q8_code_matmul_kernels::scale_apply_helper +
+                            gr_down_kernels::q8_partial +
+                            (p.m_tiles > 1 ? gr_down_kernels::compute_multirow : gr_down_kernels::compute);
+    // With ring_depth == nt and blk_k == kt_per_worker the streaming reader fills both pinned slices exactly.
+    reader.compile_time_args = {tt::CBIndex::c_1, p.nt, p.kt_per_bank, p.kt_per_worker, p.blk_k, 1088U};
+}
+
 struct GrDownDeviceOperation {
     struct operation_attributes_t {
+        WeightFormat format;
         bool emit_inject = true;
         MathFidelity fidelity = MathFidelity::HiFi4;
         std::uint32_t k = 0;
@@ -124,10 +161,24 @@ struct GrDownDeviceOperation {
         const Tensor& act_out;
         std::optional<Tensor> post_out;
         std::optional<Tensor> live_rows_table;
+        std::optional<Tensor> scales;
     };
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
 
+    static void set_reader_args(
+        KernelDescriptor& reader,
+        CoreCoord c,
+        const tensor_args_t& args,
+        const detail::GrDownPlan& p,
+        std::uint32_t cid) {
+        std::vector<std::variant<std::uint32_t, Buffer*>> r_args{
+            args.w_down_inject.buffer(), p.core_bank[cid], p.core_bank_k_start[cid]};
+        if (args.scales) {
+            r_args.emplace_back(args.scales->buffer());
+        }
+        reader.emplace_runtime_args(c, std::move(r_args));
+    }
     struct MultiCore {
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& /*act_out*/) {
@@ -136,6 +187,7 @@ struct GrDownDeviceOperation {
             GrDownConfig cfg;
             cfg.emit_inject = attrs.emit_inject;
             cfg.fidelity = attrs.fidelity;
+            cfg.weight_format = attrs.format;
             const detail::GrDownPlan p = detail::plan_gr_down(attrs.k, attrs.n, info, cfg, args.w_down_inject.dtype());
             const XnShardInfo xn_info = inspect_xn(args.xn, p);
 
@@ -340,6 +392,9 @@ struct GrDownDeviceOperation {
                 .math_approx_mode = false};
             cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
             cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+            if (args.scales) {
+                configure_q8(desc, p, reader, compute, cc, worker_crs);
+            }
             compute.config = cc;
 
             for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
@@ -347,9 +402,7 @@ struct GrDownDeviceOperation {
                 const std::uint32_t reduce_n =
                     p.core_reduce_n[cid] >= 0 ? static_cast<std::uint32_t>(p.core_reduce_n[cid]) : 0xFFFFFFFFU;
 
-                reader.emplace_runtime_args(
-                    c, {args.w_down_inject.buffer(), p.core_bank[cid], p.core_bank_k_start[cid]});
-
+                set_reader_args(reader, c, args, p, cid);
                 std::vector<std::variant<std::uint32_t, Buffer*>> w_args;
                 w_args.emplace_back(args.xn.buffer());
                 w_args.emplace_back(args.act_out.buffer());
@@ -396,6 +449,7 @@ struct GrDownDeviceOperation {
             GrDownConfig cfg;
             cfg.emit_inject = attrs.emit_inject;
             cfg.fidelity = attrs.fidelity;
+            cfg.weight_format = attrs.format;
             const detail::GrDownPlan p =
                 detail::plan_gr_down(attrs.k, attrs.n, info, cfg, args.w_down_inject.dtype(), attrs.m_tiles);
 
@@ -546,6 +600,9 @@ struct GrDownDeviceOperation {
                 .math_approx_mode = false};
             cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
             cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+            if (args.scales) {
+                configure_q8(desc, p, reader, compute, cc, worker_crs);
+            }
             compute.config = cc;
 
             const std::uint32_t base_m = p.m_tiles / num_groups;
@@ -559,8 +616,7 @@ struct GrDownDeviceOperation {
                     const std::uint32_t reduce_n =
                         p.core_reduce_n[cid] >= 0 ? static_cast<std::uint32_t>(p.core_reduce_n[cid]) : 0xFFFFFFFFU;
 
-                    reader.emplace_runtime_args(
-                        c, {args.w_down_inject.buffer(), p.core_bank[cid], p.core_bank_k_start[cid]});
+                    set_reader_args(reader, c, args, p, cid);
 
                     std::vector<std::variant<std::uint32_t, Buffer*>> w_args;
                     w_args.emplace_back(args.xn.buffer());
@@ -664,9 +720,29 @@ struct GrDownDeviceOperation {
         GrDownConfig cfg;
         cfg.emit_inject = attrs.emit_inject;
         cfg.fidelity = attrs.fidelity;
+        cfg.weight_format = attrs.format;
         const detail::GrDownPlan plan =
             detail::plan_gr_down(attrs.k, attrs.n, info, cfg, args.w_down_inject.dtype(), attrs.m_tiles);
 
+        detail::validate_gr_down_scales(
+            plan, args.scales ? &args.scales->tensor_spec() : nullptr, dev->dram_grid_size());
+        if (args.scales) {
+            const auto& sc = *args.scales;
+            const auto& code = args.w_down_inject;
+            if (!sc.is_allocated() || sc.device() != dev || sc.buffer() == args.xn.buffer() || !code.is_allocated() ||
+                w_shape != ttnn::Shape({1, 1, plan.n, plan.k}) || code.padded_shape() != w_shape ||
+                sc.buffer() == code.buffer() || sc.buffer() == args.act_out.buffer() ||
+                (args.post_out && sc.buffer() == args.post_out->buffer())) {
+                throw std::invalid_argument("gr_down: invalid Q8 code/scale pair");
+            }
+            const auto tile = code.tensor_spec().tile();
+            if (tile.get_tile_shape() != std::array{kQ8CodeTile, kQ8CodeTile} ||
+                tile.get_face_shape() != std::array{16U, 16U} || tile.get_transpose_within_face() ||
+                tile.get_transpose_of_faces() || code.buffer()->page_size() != kQ8CodeTileBytes) {
+                throw std::invalid_argument(
+                    "gr_down: Q8 code requires untransposed 32x32 tiles with 16x16 faces and 1088-byte pages");
+            }
+        }
         if (w_shape[-2] != plan.n || w_shape[-1] != plan.k) {
             throw std::invalid_argument("gr_down: w_down_inject shape must be [..., N, K]");
         }
@@ -756,6 +832,10 @@ struct GrDownDeviceOperation {
 
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& attrs, const tensor_args_t& args) {
         return ttsl::hash::hash_objects_with_default_seed(
+            attrs.format,
+            args.scales.has_value(),
+            args.scales ? args.scales->tensor_spec() : args.w_down_inject.tensor_spec(),
+            args.w_down_inject.tensor_spec(),
             attrs.emit_inject,
             attrs.fidelity,
             attrs.k,
@@ -800,21 +880,8 @@ void gr_down(
     }
     const std::uint32_t m_tiles = rows / detail::kGrDownTile;
 
-    if (cfg.weight_format.has_value()) {
-        if (*cfg.weight_format == WeightFormat::Q8Code) {
-            const auto info = dense_stream_device_info(*xn.device());
-            (void)detail::plan_gr_down(k, n, info, cfg, w_down_inject.dtype(), m_tiles);
-            if (!scales.has_value()) {
-                throw std::invalid_argument("gr_down: WeightFormat::Q8Code requires a scale tensor");
-            }
-            throw std::invalid_argument("gr_down: WeightFormat::Q8Code kernel decode is deferred to OP-Q8-CODE-MATMUL");
-        }
-        if (*cfg.weight_format != detail::weight_format_from_dtype(w_down_inject.dtype())) {
-            throw std::invalid_argument("gr_down: cfg.weight_format does not match w_down_inject dtype");
-        }
-    }
-
     GrDownDeviceOperation::operation_attributes_t attrs{
+        .format = cfg.weight_format.value_or(detail::weight_format_from_dtype(w_down_inject.dtype())),
         .emit_inject = cfg.emit_inject,
         .fidelity = cfg.fidelity,
         .k = k,
@@ -827,6 +894,7 @@ void gr_down(
         .act_out = act_out,
         .post_out = std::move(post_out),
         .live_rows_table = std::move(live_rows_table),
+        .scales = std::move(scales),
     };
     ttnn::device_operation::launch<GrDownDeviceOperation>(attrs, args);
 }

@@ -46,6 +46,33 @@ std::vector<CoreCoord> post_l1_cores_ordered(const DenseStreamDeviceInfo& dev) {
 }  // namespace
 
 namespace detail {
+static MemoryConfig scale_config(uint32_t k, uint32_t n, CoreCoord grid) {
+    const auto banks = static_cast<uint32_t>(grid.x * grid.y);
+    if (!k || !n || !banks || n % 32 || k % 32 || (k / 32) % banks) {
+        throw std::invalid_argument("gr_down: invalid scale dimensions or DRAM grid");
+    }
+    const CoreRangeSet crs(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    return MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::DRAM,
+        ShardSpec(crs, {n / 32, k / banks}, ShardOrientation::ROW_MAJOR));
+}
+
+void validate_gr_down_scales(
+    const GrDownPlan& plan, const tt::tt_metal::TensorSpec* scales, tt::tt_metal::CoreCoord grid) {
+    using namespace tt::tt_metal;
+    if ((plan.weight_format == WeightFormat::Q8Code) != (scales != nullptr)) {
+        throw std::invalid_argument("gr_down: scales required exclusively for Q8Code");
+    }
+    if (scales) {
+        const TensorSpec expected(
+            ttnn::Shape({1, 1, plan.nt, plan.k}),
+            TensorLayout(ttnn::DataType::UINT16, PageConfig(Layout::ROW_MAJOR), scale_config(plan.k, plan.n, grid)));
+        if (*scales != expected) {
+            throw std::invalid_argument("gr_down: invalid Q8 scale specification");
+        }
+    }
+}
 
 GrDownPlan plan_gr_down(
     std::uint32_t k,
@@ -72,6 +99,14 @@ GrDownPlan plan_gr_down(
         cfg.weight_format.has_value() ? *cfg.weight_format : detail::weight_format_from_dtype(w_dtype);
     if (wfmt == WeightFormat::Q8Code && w_dtype != ttnn::DataType::BFLOAT8_B) {
         throw std::invalid_argument("gr_down: Q8Code weights must use BFLOAT8_B storage tiles");
+    }
+
+    const bool q8 = wfmt == WeightFormat::Q8Code;
+    if (q8 && cfg.fidelity != tt::tt_metal::MathFidelity::HiFi4) {
+        throw std::invalid_argument("gr_down: Q8Code requires HiFi4");
+    }
+    if (!q8 && wfmt != detail::weight_format_from_dtype(w_dtype)) {
+        throw std::invalid_argument("gr_down: weight format does not match dtype");
     }
 
     const std::uint32_t kt = k / kGrDownTile;
@@ -102,7 +137,8 @@ GrDownPlan plan_gr_down(
     p.cores = select_cores(dev, DenseStreamPlacement::Direct16c, cpb);
     p.post_cores = post_l1_cores_ordered(dev);
 
-    const std::uint64_t w_tile = detail::dense_stream_weight_tile_bytes(wfmt);
+    const std::uint64_t w_tile = detail::dense_stream_weight_tile_bytes(wfmt) + (q8 ? 4096U : 0U);
+    const std::uint64_t scratch_per_k = q8 ? 64U : 0U;
     if (m_tiles > 1) {
         // Multi-row pins each worker's full K-sharded weight slice in L1 across all M_tiles row tiles,
         // with double-buffered xn/recv/out CBs and an 8-tile partial CB for 4-tile N batching.
@@ -113,7 +149,7 @@ GrDownPlan plan_gr_down(
         const std::uint64_t cb_out = 2ULL * 4096ULL;
         p.blk_k = p.kt_per_worker;
         p.ring_depth = p.nt;
-        p.cb_bytes = cb_in0 + cb_w + cb_part + cb_recv + cb_out;
+        p.cb_bytes = cb_in0 + cb_w + cb_part + cb_recv + cb_out + p.kt_per_worker * scratch_per_k;
         if (p.cb_bytes > dev.l1_available_bytes) {
             throw std::invalid_argument("gr_down: circular buffers exceed available L1");
         }
@@ -131,7 +167,7 @@ GrDownPlan plan_gr_down(
                 continue;
             }
             for (const std::uint32_t rd : {4U, 3U, 2U}) {
-                const std::uint64_t cb_w = std::uint64_t{rd} * bk * w_tile;
+                const std::uint64_t cb_w = bk * (rd * w_tile + scratch_per_k);
                 if (fixed_bytes + cb_w <= dev.l1_available_bytes) {
                     p.blk_k = bk;
                     p.ring_depth = rd;
@@ -213,6 +249,10 @@ MemoryConfig gr_down_weight_memory_config(
         TensorMemoryLayout::WIDTH_SHARDED,
         BufferType::DRAM,
         ShardSpec(dram_grid, {n, k / banks}, ShardOrientation::ROW_MAJOR));
+}
+
+MemoryConfig gr_down_scale_memory_config(std::uint32_t k, std::uint32_t n, ttnn::MeshDevice& dev) {
+    return detail::scale_config(k, n, dev.dram_grid_size());
 }
 
 MemoryConfig gr_down_act_l1_memory_config(const DenseStreamDeviceInfo& dev) {

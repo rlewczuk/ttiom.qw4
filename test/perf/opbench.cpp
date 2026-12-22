@@ -4210,6 +4210,7 @@ void add_gr_down(Table& t) {
         MathFidelity fid;
         std::uint32_t occurrences;
         int reps;
+        bool q8 = false;
     };
 
     auto w_bytes_fn = [](std::uint32_t K, std::uint32_t N, DataType w_dt) -> double {
@@ -4218,6 +4219,8 @@ void add_gr_down(Table& t) {
     };
 
     const std::vector<GrDownSpec> specs = {
+        {"gr_down/q8-hifi4", true, DataType::BFLOAT8_B, MathFidelity::HiFi4, 80, 60, true},
+        {"gr_down/final-256-q8-hifi4", false, DataType::BFLOAT8_B, MathFidelity::HiFi4, 80, 60, true},
         {"gr_down/bf16-hifi4", true, DataType::BFLOAT16, MathFidelity::HiFi4, 80, 60},
         {"gr_down/bfp8-hifi2", true, DataType::BFLOAT8_B, MathFidelity::HiFi2, 80, 60},
         {"gr_down/bfp4-lofi", true, DataType::BFLOAT4_B, MathFidelity::LoFi, 80, 60},
@@ -4227,7 +4230,8 @@ void add_gr_down(Table& t) {
     for (const auto& s : specs) {
         constexpr std::uint32_t K = 8192;
         const std::uint32_t N = s.emit_inject ? 288U : 256U;
-        const double bytes = w_bytes_fn(K, N, s.w_dt);
+        // Include each physical 64-byte strip and the 28 padded injection lanes in traffic and rotation.
+        const double bytes = w_bytes_fn(K, N, s.w_dt) + (s.q8 ? 64.0 * (K / 32) * (N / 32) : 0.0);
         t.push_back(Bench{
             .name = s.name,
             .reps = s.reps,
@@ -4238,7 +4242,15 @@ void add_gr_down(Table& t) {
                 const std::uint32_t copies = capped_copies(dev, s.occurrences, bytes);
                 std::vector<Tensor> ws;
                 ws.reserve(copies);
+                std::vector<std::optional<Tensor>> scales(copies);
+                if (s.q8) {
+                    std::cerr << s.name << " rotating pairs " << copies << "\n";
+                }
+                const auto scale_mc = s.q8 ? ttiom::ops::gr_down_scale_memory_config(K, N, dev) : MemoryConfig{};
                 for (std::uint32_t c = 0; c < copies; ++c) {
+                    if (s.q8) {
+                        scales[c] = zeros(dev, {N / 32, K}, DataType::UINT16, Layout::ROW_MAJOR, scale_mc);
+                    }
                     ws.push_back(zeros(dev, {N, K}, s.w_dt, Layout::TILE, w_mc));
                 }
                 const MemoryConfig xn_mc(
@@ -4261,10 +4273,13 @@ void add_gr_down(Table& t) {
                 GrDownConfig cfg;
                 cfg.emit_inject = s.emit_inject;
                 cfg.fidelity = s.fid;
+                if (s.q8) {
+                    cfg.weight_format = ttiom::ops::WeightFormat::Q8Code;
+                }
                 const auto cursor = std::make_shared<std::size_t>(0);
                 return {.run = [=] {
                     const std::size_t idx = (*cursor)++ % ws.size();
-                    gr_down(xn, ws[idx], act_out, post_out, cfg, live_rows);
+                    gr_down(xn, ws[idx], act_out, post_out, cfg, live_rows, scales[idx]);
                 }};
             },
         });

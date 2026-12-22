@@ -39,6 +39,10 @@ void kernel_main() {
     matmul_init(CB_IN0, CB_W, 0);
     pack_reconfig_data_format(CB_PART);
     cb_wait_front(CB_W, TOTAL_W_TILES);
+#ifdef GR_Q8
+    constexpr uint32_t CB_SCALE = 5;
+    cb_wait_front(CB_SCALE, TOTAL_W_TILES);
+#endif
 
     DeviceZoneScopedN("gr_down_mr_compute");
     for (uint32_t m = 0; m < m_count; ++m) {
@@ -50,6 +54,9 @@ void kernel_main() {
 
         cb_wait_front(CB_IN0, KT_PER_WORKER);
 
+#ifdef GR_Q8
+        gr_q8_partials<NT, KT_PER_WORKER, KT_PER_WORKER, true>();
+#else
         // Phase 1: 4-tile N-batched split-K matmul preserving exact k = 0..KT_PER_WORKER-1 FPU order.
         for (uint32_t n0 = 0; n0 < NT; n0 += 4U) {
             const uint32_t batch = (NT - n0 >= 4U) ? 4U : (NT - n0);
@@ -70,6 +77,7 @@ void kernel_main() {
             cb_push_back(CB_PART, batch);
         }
 
+#endif
         cb_pop_front(CB_IN0, KT_PER_WORKER);
 
         // Phase 2: fixed-order FP32 split-K reduction + fused SiLU / 2*sigmoid epilogue.
@@ -118,5 +126,8 @@ void kernel_main() {
         }
     }
 
+#ifdef GR_Q8
+    cb_pop_front(CB_SCALE, TOTAL_W_TILES);
+#endif
     cb_pop_front(CB_W, TOTAL_W_TILES);
 }

@@ -407,6 +407,7 @@ target_include_directories(test_ops_gr_down
 target_link_libraries(test_ops_gr_down
     PRIVATE
         ttiom_dense_test_support
+        ttiom_q8_test_support
         ttiom_devexp_testkit
 )
 

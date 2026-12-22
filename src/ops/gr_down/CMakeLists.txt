@@ -7,6 +7,7 @@ ttiom_embed_kernels(gr_down
         reader
         writer
         compute
+        q8_partial
         reader_multirow
         writer_multirow
         compute_multirow

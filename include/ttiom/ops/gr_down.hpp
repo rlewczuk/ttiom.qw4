@@ -34,6 +34,9 @@ void unpack_gr_down_inplace(
 tt::tt_metal::MemoryConfig gr_down_weight_memory_config(
     std::uint32_t k, std::uint32_t n, ttnn::DataType w_dtype, ttnn::MeshDevice& dev);
 
+// Q8Code partner [1,1,N/32,K] UINT16 ROW_MAJOR, WIDTH_SHARDED DRAM, shard {N/32,K/banks}.
+tt::tt_metal::MemoryConfig gr_down_scale_memory_config(std::uint32_t k, std::uint32_t n, ttnn::MeshDevice& dev);
+
 // WIDTH_SHARDED L1 memory config for act_out [1, 1, 32, 256] on cores[0..7] of Direct16c (1 tile/core).
 tt::tt_metal::MemoryConfig gr_down_act_l1_memory_config(const DenseStreamDeviceInfo& dev);
 
@@ -42,8 +45,13 @@ tt::tt_metal::MemoryConfig gr_down_act_l1_memory_config(const DenseStreamDeviceI
 tt::tt_metal::MemoryConfig gr_down_post_l1_memory_config(const DenseStreamDeviceInfo& dev);
 
 // Fused K-sharded split-K GR down projection with SiLU (act_out) and optional 2*sigmoid (post_out).
-// Expects 1/4 pre-folded into w_down_inject at load.
-// `scales` is reserved for WeightFormat::Q8Code (OP-Q8-CODE-MATMUL).
+// Ordinary weights include 1/4 at load and omit scales. Explicit Q8Code requires HiFi4, BFLOAT8_B TILE
+// [1,1,N,8192] code in untransposed 32x32 tiles with 16x16 faces and its original binary16 d strips
+// (gr_down_scale_memory_config). Within each bank, strip n_tile * kt_per_bank + local_k holds 32
+// little-endian words in output lane order. Use the same pack_gr_down_inplace permutation for
+// 1088-byte codes and 64-byte strips. The reader folds 1/4 in FP32.
+// N is 256 or 288 (zero-fill columns 260..287). FP32 I/O supports 32 rows (DRAM or L1, optional
+// live_rows_table) or larger multiples of 32 (interleaved DRAM only, all rows live, one post per row).
 void gr_down(
     const ttnn::Tensor& xn,
     const ttnn::Tensor& w_down_inject,
