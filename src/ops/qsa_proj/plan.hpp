@@ -64,6 +64,8 @@ struct QsaProjBlockInput {
     ttnn::DataType w_dtype = ttnn::DataType::BFLOAT16;
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
     std::optional<WeightFormat> weight_format = std::nullopt;
+    const tt::tt_metal::TensorSpec* scales = nullptr;
+    tt::tt_metal::CoreCoord dram_grid{8, 1};
 };
 
 struct QsaProjBlockSpec {
@@ -87,6 +89,7 @@ struct QsaProjDecodePlan {
     bool has_live_rows = false;
     bool has_bf16 = false;
     bool has_bfp8 = false;
+    bool has_q8 = false;
     bool has_bfp4 = false;
     std::uint64_t cb_bytes = 0;
     std::array<QsaProjBlockSpec, kQsaProjNumBlocks> blocks;
@@ -109,6 +112,7 @@ struct QsaProjPrefillPlan {
     ttnn::DataType x_dtype = ttnn::DataType::FLOAT32;
     bool has_bf16 = false;
     bool has_bfp8 = false;
+    bool has_q8 = false;
     bool has_bfp4 = false;
     std::uint64_t cb_bytes = 0;
     std::array<QsaProjBlockSpec, kQsaProjNumBlocks> blocks;

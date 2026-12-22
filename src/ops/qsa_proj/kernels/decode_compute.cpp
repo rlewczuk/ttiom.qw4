@@ -21,7 +21,9 @@ constexpr uint32_t kCbWBfp4 = 3;
 constexpr uint32_t kCbOutFp32 = 16;
 constexpr uint32_t kCbOutBf16 = 17;
 
-constexpr uint32_t cb_for_fmt(uint32_t fmt) { return (fmt == 0) ? kCbWBf16 : ((fmt == 1) ? kCbWBfp8 : kCbWBfp4); }
+constexpr uint32_t cb_for_fmt(uint32_t fmt) {
+    return (fmt == 0) ? kCbWBf16 : ((fmt == 1 || fmt == 3) ? kCbWBfp8 : kCbWBfp4);
+}
 
 constexpr MathFidelity to_fidelity(uint32_t code) {
     return (code == 0)
@@ -45,6 +47,13 @@ ALWI void run_qsa_block(uint32_t n_cnt, uint32_t& cur_cb_w, uint32_t& cur_cb_out
     constexpr MathFidelity kFid = to_fidelity(FID);
     constexpr uint32_t CHUNKS_PER_N = KT / BLK_K;
 
+    if constexpr (FMT == 3) {
+        qsa_scaled_tiles<KT, BLK_K, OUT_CB>(n_cnt);
+        cur_cb_w = 5;
+        cur_cb_out = OUT_CB;
+        cur_fid = 0xFFFFFFFFU;
+        return;
+    }
     if (CB_W != cur_cb_w) {
         reconfig_data_format_srca(CB_W);
         cur_cb_w = CB_W;

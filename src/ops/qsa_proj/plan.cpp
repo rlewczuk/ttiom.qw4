@@ -72,6 +72,29 @@ std::array<detail::QsaProjBlockSpec, detail::kQsaProjNumBlocks> canonicalize_blo
 
         const std::uint32_t n = detail::qsa_proj_expected_n(in.kind);
         const std::uint32_t nt = n / detail::kQsaProjTile;
+        if (wfmt == WeightFormat::Q8Code) {
+            using namespace tt::tt_metal;
+            if (in.kind == QsaProjKind::IndexQK || in.fidelity != MathFidelity::HiFi4 || !in.scales) {
+                throw std::invalid_argument("qsa_proj: Q8Code requires QGate, K or V with HiFi4 and scales");
+            }
+            const auto grid = in.dram_grid;
+            const auto rows = nt / banks;
+            const MemoryConfig mc(
+                TensorMemoryLayout::WIDTH_SHARDED,
+                BufferType::DRAM,
+                ShardSpec(
+                    CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})),
+                    {rows, detail::kQsaProjK},
+                    ShardOrientation::ROW_MAJOR));
+            const TensorSpec expected(
+                ttnn::Shape({1, 1, rows, banks * detail::kQsaProjK}),
+                TensorLayout(ttnn::DataType::UINT16, PageConfig(Layout::ROW_MAJOR), mc));
+            if (*in.scales != expected) {
+                throw std::invalid_argument("qsa_proj: invalid scale tensor specification");
+            }
+        } else if (in.scales) {
+            throw std::invalid_argument("qsa_proj: scales require explicit Q8Code");
+        }
         out[idx] = detail::QsaProjBlockSpec{
             .kind = in.kind,
             .weight_format = wfmt,
@@ -226,6 +249,7 @@ QsaProjDecodePlan plan_qsa_proj_decode(
             p.has_bf16 = true;
         } else if (blk.weight_format == WeightFormat::Bfp8B || blk.weight_format == WeightFormat::Q8Code) {
             p.has_bfp8 = true;
+            p.has_q8 |= blk.weight_format == WeightFormat::Q8Code;
         } else if (blk.weight_format == WeightFormat::Bfp4B) {
             p.has_bfp4 = true;
         }
@@ -253,8 +277,8 @@ QsaProjDecodePlan plan_qsa_proj_decode(
 
     const std::uint64_t x_tile = dense_stream_tile_bytes(x_dtype);
     const std::uint64_t cb_in0 = std::uint64_t{p.kt} * x_tile;
-    const std::uint64_t w_per_k =
-        (p.has_bf16 ? 2048ULL : 0ULL) + (p.has_bfp8 ? 1088ULL : 0ULL) + (p.has_bfp4 ? 576ULL : 0ULL);
+    const std::uint64_t w_per_k = (p.has_bf16 ? 2048ULL : 0ULL) + (p.has_bfp8 ? 1088ULL : 0ULL) +
+                                  (p.has_bfp4 ? 576ULL : 0ULL) + (p.has_q8 ? 4096ULL : 0ULL);
     const std::uint64_t cb_out = 4ULL * 4096ULL + 4ULL * 2048ULL;
     const std::uint64_t cb_live = has_live_rows ? 64ULL : 0ULL;
 
@@ -343,11 +367,15 @@ QsaProjPrefillPlan plan_qsa_proj_prefill(
             p.has_bf16 = true;
         } else if (blk.weight_format == WeightFormat::Bfp8B || blk.weight_format == WeightFormat::Q8Code) {
             p.has_bfp8 = true;
+            p.has_q8 |= blk.weight_format == WeightFormat::Q8Code;
         } else if (blk.weight_format == WeightFormat::Bfp4B) {
             p.has_bfp4 = true;
         }
     }
 
+    if (p.has_q8) {
+        p.max_cw = 1;
+    }
     p.grid_c = std::min<std::uint32_t>(dev.grid_x, kQsaProjPrefillMaxGridC);
     if (m_tiles >= 16U && (m_tiles % 8U) == 0U && dev.grid_y >= 8U) {
         p.grid_r = 8U;
@@ -366,11 +394,11 @@ QsaProjPrefillPlan plan_qsa_proj_prefill(
     }
 
     const std::vector<std::uint32_t> rh_candidates =
-        (m_tiles > p.grid_r) ? std::vector<std::uint32_t>{2U, 1U} : std::vector<std::uint32_t>{1U};
+        (!p.has_q8 && m_tiles > p.grid_r) ? std::vector<std::uint32_t>{2U, 1U} : std::vector<std::uint32_t>{1U};
 
     const std::uint64_t x_tile = dense_stream_tile_bytes(x_dtype);
-    const std::uint64_t w_per_tile =
-        (p.has_bf16 ? 2048ULL : 0ULL) + (p.has_bfp8 ? 1088ULL : 0ULL) + (p.has_bfp4 ? 576ULL : 0ULL);
+    const std::uint64_t w_per_tile = (p.has_bf16 ? 2048ULL : 0ULL) + (p.has_bfp8 ? 1088ULL : 0ULL) +
+                                     (p.has_bfp4 ? 576ULL : 0ULL) + (p.has_q8 ? 4096ULL : 0ULL);
 
     bool found = false;
     for (const std::uint32_t rh : rh_candidates) {

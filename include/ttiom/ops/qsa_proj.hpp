@@ -22,6 +22,12 @@ enum class QsaProjKind : std::uint8_t {
     IndexQK,
 };
 
+// In both row modes, only QGate, K and V accept explicit Q8Code with HiFi4.
+// Pack the same RoPE-permuted columns (QGate: 256 q then 256 gate per head) in both streams.
+// For B=8 banks, T=N/(32*B), K=2048, use WIDTH_SHARDED DRAM BankLocalNMajor
+// BFLOAT8_B TILE [..., T*32, B*K] codes and UINT16 ROW_MAJOR [1,1,T,B*K] scales
+// (q8_code_scale_memory_config). Each local (N tile, K tile) has 32 binary16
+// words in output order. All ordinary formats, including IndexQK, omit scales.
 struct QsaProjBlock {
     QsaProjKind kind;
     const ttnn::Tensor* weight = nullptr;

@@ -21,7 +21,9 @@ constexpr uint32_t kCbWBfp4 = 3;
 constexpr uint32_t kCbOutFp32 = 16;
 constexpr uint32_t kCbOutBf16 = 17;
 
-constexpr uint32_t cb_for_fmt(uint32_t fmt) { return (fmt == 0) ? kCbWBf16 : ((fmt == 1) ? kCbWBfp8 : kCbWBfp4); }
+constexpr uint32_t cb_for_fmt(uint32_t fmt) {
+    return (fmt == 0) ? kCbWBf16 : ((fmt == 1 || fmt == 3) ? kCbWBfp8 : kCbWBfp4);
+}
 
 constexpr MathFidelity to_fidelity(uint32_t code) {
     if (code == 0) {
@@ -74,11 +76,22 @@ ALWI void run_prefill_block(
             for (uint32_t kc = 0; kc < CHUNKS_PER_N; ++kc) {
                 cb_wait_front(CB_W, SLOT_TILES);
                 cb_pop_front(CB_W, SLOT_TILES);
+                if constexpr (FMT == 3) {
+                    cb_wait_front(5, BLK_K);
+                    cb_pop_front(5, BLK_K);
+                }
             }
         }
         return;
     }
 
+    if constexpr (FMT == 3) {
+        qsa_scaled_tiles<KT, BLK_K, OUT_CB>(n_cnt);
+        cur_cb_w = 5;
+        cur_cb_out = OUT_CB;
+        cur_fid = 0xFFFFFFFFU;
+        return;
+    }
     if (CB_W != cur_cb_w) {
         reconfig_data_format_srca(CB_W);
         cur_cb_w = CB_W;

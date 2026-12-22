@@ -20,6 +20,7 @@
 #include <ttnn/tensor/tensor_utils.hpp>
 
 #include "ops/dense_stream/plan.hpp"
+#include "ops/q8_code_matmul/q8_code_matmul_kernel_sources.hpp"
 #include "ops/qsa_proj/plan.hpp"
 #include "ops/qsa_proj/qsa_proj_kernel_sources.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
@@ -47,9 +48,7 @@ std::uint32_t fmt_code(WeightFormat fmt) {
         case WeightFormat::Bf16: return 0U;
         case WeightFormat::Bfp8B: return 1U;
         case WeightFormat::Bfp4B: return 2U;
-        case WeightFormat::Q8Code:
-            throw std::invalid_argument(
-                "qsa_proj: WeightFormat::Q8Code kernel decode is deferred to OP-Q8-CODE-MATMUL");
+        case WeightFormat::Q8Code: return 3U;
     }
     throw std::invalid_argument("qsa_proj: unknown WeightFormat");
 }
@@ -155,6 +154,7 @@ struct QsaProjDeviceOperation {
         const Tensor& w_k;
         const Tensor& w_v;
         const Tensor& w_ix_qk;
+        std::optional<Tensor> s_qgate, s_k, s_v;
         const Tensor& out_q;
         const Tensor& out_gate;
         const Tensor& out_k;
@@ -165,6 +165,30 @@ struct QsaProjDeviceOperation {
 
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
+
+    static void bind_weights(KernelDescriptor& reader, const tensor_args_t& args) {
+        reader.emplace_common_runtime_args(
+            {args.w_qgate.buffer(),
+             args.w_k.buffer(),
+             args.w_v.buffer(),
+             args.w_ix_qk.buffer(),
+             args.s_qgate ? args.s_qgate->buffer() : args.w_qgate.buffer(),
+             args.s_k ? args.s_k->buffer() : args.w_k.buffer(),
+             args.s_v ? args.s_v->buffer() : args.w_v.buffer()});
+    }
+
+    static void configure_compute(KernelDescriptor& compute, const operation_attributes_t& attrs, bool has_q8) {
+        compute.config = ComputeConfigDescriptor{
+            .math_fidelity = has_q8 ? MathFidelity::HiFi4 : attrs.fidelities[0],
+            .fp32_dest_acc_en = true,
+            .unpack_to_dest_mode = {},
+            .math_approx_mode = false};
+        if (has_q8) {
+            auto& modes = std::get<ComputeConfigDescriptor>(compute.config).unpack_to_dest_mode;
+            modes.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+            modes[5] = UnpackToDestMode::UnpackToDestFp32;
+        }
+    }
 
     struct DecodeMultiCore {
         static ProgramDescriptor create_descriptor(
@@ -180,15 +204,21 @@ struct QsaProjDeviceOperation {
                 {.kind = QsaProjKind::QGate,
                  .w_dtype = args.w_qgate.dtype(),
                  .fidelity = attrs.fidelities[0],
-                 .weight_format = attrs.formats[0]},
+                 .weight_format = attrs.formats[0],
+                 .scales = args.s_qgate ? &args.s_qgate->tensor_spec() : nullptr,
+                 .dram_grid = dev->dram_grid_size()},
                 {.kind = QsaProjKind::K,
                  .w_dtype = args.w_k.dtype(),
                  .fidelity = attrs.fidelities[1],
-                 .weight_format = attrs.formats[1]},
+                 .weight_format = attrs.formats[1],
+                 .scales = args.s_k ? &args.s_k->tensor_spec() : nullptr,
+                 .dram_grid = dev->dram_grid_size()},
                 {.kind = QsaProjKind::V,
                  .w_dtype = args.w_v.dtype(),
                  .fidelity = attrs.fidelities[2],
-                 .weight_format = attrs.formats[2]},
+                 .weight_format = attrs.formats[2],
+                 .scales = args.s_v ? &args.s_v->tensor_spec() : nullptr,
+                 .dram_grid = dev->dram_grid_size()},
                 {.kind = QsaProjKind::IndexQK,
                  .w_dtype = args.w_ix_qk.dtype(),
                  .fidelity = attrs.fidelities[3],
@@ -238,6 +268,9 @@ struct QsaProjDeviceOperation {
             if (p.has_bfp4) {
                 add_cb(cb_w_bfp4, p.ring_depth * p.blk_k * 576U, tt::DataFormat::Bfp4_b, 576U);
             }
+            if (p.has_q8) {
+                add_cb(5, p.ring_depth * p.blk_k * 4096U, tt::DataFormat::Float32, 4096U);
+            }
             if (has_live_rows) {
                 add_cb(cb_live, 64U, tt::DataFormat::UInt32, 64U);
             }
@@ -264,12 +297,12 @@ struct QsaProjDeviceOperation {
 
             // NCRISC (NOC_0): BankLocalNMajor DRAM weight reader.
             KernelDescriptor reader;
-            reader.kernel_source = qsa_proj_kernels::decode_reader;
+            reader.kernel_source = std::string(q8_code_matmul_kernels::scale_read_helper) +
+                                   qsa_proj_kernels::q8_reader + qsa_proj_kernels::decode_reader;
             reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             reader.core_ranges = worker_crs;
             reader.compile_time_args = {p.kt, p.blk_k, fmts[0], fmts[1], fmts[2], fmts[3]};
-            reader.emplace_common_runtime_args(
-                {args.w_qgate.buffer(), args.w_k.buffer(), args.w_v.buffer(), args.w_ix_qk.buffer()});
+            bind_weights(reader, args);
             reader.config = ReaderConfigDescriptor{};
 
             // BRISC (NOC_1): activation gather/fanout + output writes with inline QGate split.
@@ -311,17 +344,13 @@ struct QsaProjDeviceOperation {
 
             // TRISC: multi-format, multi-fidelity matmul compute.
             KernelDescriptor compute;
-            compute.kernel_source = qsa_proj_kernels::decode_compute;
+            compute.kernel_source = std::string(q8_code_matmul_kernels::scale_apply_helper) +
+                                    qsa_proj_kernels::q8_compute + qsa_proj_kernels::decode_compute;
             compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             compute.core_ranges = worker_crs;
             compute.compile_time_args = {
                 p.kt, p.blk_k, fmts[0], fmts[1], fmts[2], fmts[3], fids[0], fids[1], fids[2], fids[3]};
-            compute.config = ComputeConfigDescriptor{
-                .math_fidelity = attrs.fidelities[0],
-                .fp32_dest_acc_en = true,
-                .unpack_to_dest_mode = {},
-                .math_approx_mode = false};
-
+            configure_compute(compute, attrs, p.has_q8);
             // Static per-core runtime args (zero Buffer* entries -> zero per-core updates on cache hit).
             std::vector<CoreCoord> phys(p.total_cores);
             for (std::uint32_t i = 0; i < p.total_cores; ++i) {
@@ -397,15 +426,21 @@ struct QsaProjDeviceOperation {
                 {.kind = QsaProjKind::QGate,
                  .w_dtype = args.w_qgate.dtype(),
                  .fidelity = attrs.fidelities[0],
-                 .weight_format = attrs.formats[0]},
+                 .weight_format = attrs.formats[0],
+                 .scales = args.s_qgate ? &args.s_qgate->tensor_spec() : nullptr,
+                 .dram_grid = dev->dram_grid_size()},
                 {.kind = QsaProjKind::K,
                  .w_dtype = args.w_k.dtype(),
                  .fidelity = attrs.fidelities[1],
-                 .weight_format = attrs.formats[1]},
+                 .weight_format = attrs.formats[1],
+                 .scales = args.s_k ? &args.s_k->tensor_spec() : nullptr,
+                 .dram_grid = dev->dram_grid_size()},
                 {.kind = QsaProjKind::V,
                  .w_dtype = args.w_v.dtype(),
                  .fidelity = attrs.fidelities[2],
-                 .weight_format = attrs.formats[2]},
+                 .weight_format = attrs.formats[2],
+                 .scales = args.s_v ? &args.s_v->tensor_spec() : nullptr,
+                 .dram_grid = dev->dram_grid_size()},
                 {.kind = QsaProjKind::IndexQK,
                  .w_dtype = args.w_ix_qk.dtype(),
                  .fidelity = attrs.fidelities[3],
@@ -459,6 +494,9 @@ struct QsaProjDeviceOperation {
             if (p.has_bfp4) {
                 add_cb(cb_w_bfp4, 2U * slot_tiles * 576U, tt::DataFormat::Bfp4_b, 576U);
             }
+            if (p.has_q8) {
+                add_cb(5, 2U * slot_tiles * 4096U, tt::DataFormat::Float32, 4096U);
+            }
             add_cb(cb_out_fp32, out_cb_tiles * 4096U, tt::DataFormat::Float32, 4096U);
             add_cb(cb_out_bf16, out_cb_tiles * 2048U, tt::DataFormat::Float16_b, 2048U);
 
@@ -488,7 +526,8 @@ struct QsaProjDeviceOperation {
 
             // NCRISC (NOC_0): BankLocalNMajor DRAM reader + column-multicast.
             KernelDescriptor reader;
-            reader.kernel_source = qsa_proj_kernels::prefill_reader;
+            reader.kernel_source = std::string(q8_code_matmul_kernels::scale_read_helper) +
+                                   qsa_proj_kernels::q8_reader + qsa_proj_kernels::prefill_reader;
             reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             reader.core_ranges = worker_crs;
             reader.compile_time_args = {
@@ -506,8 +545,7 @@ struct QsaProjDeviceOperation {
                 sem_w_valid,
                 sem_one,
             };
-            reader.emplace_common_runtime_args(
-                {args.w_qgate.buffer(), args.w_k.buffer(), args.w_v.buffer(), args.w_ix_qk.buffer()});
+            bind_weights(reader, args);
             reader.config = ReaderConfigDescriptor{};
 
             // BRISC (NOC_1): activation row-multicast + DRAM output writes with inline QGate split.
@@ -546,7 +584,8 @@ struct QsaProjDeviceOperation {
 
             // TRISC: 2D block matmul compute.
             KernelDescriptor compute;
-            compute.kernel_source = qsa_proj_kernels::prefill_compute;
+            compute.kernel_source = std::string(q8_code_matmul_kernels::scale_apply_helper) +
+                                    qsa_proj_kernels::q8_compute + qsa_proj_kernels::prefill_compute;
             compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             compute.core_ranges = worker_crs;
             compute.compile_time_args = {
@@ -566,12 +605,7 @@ struct QsaProjDeviceOperation {
                 fids[2],
                 fids[3],
             };
-            compute.config = ComputeConfigDescriptor{
-                .math_fidelity = attrs.fidelities[0],
-                .fp32_dest_acc_en = true,
-                .unpack_to_dest_mode = {},
-                .math_approx_mode = false};
-
+            configure_compute(compute, attrs, p.has_q8);
             // Precompute physical coordinates of the grid_r x grid_c rectangle.
             std::vector<std::vector<CoreCoord>> phys(p.grid_r, std::vector<CoreCoord>(p.grid_c));
             for (std::uint32_t y = 0; y < p.grid_r; ++y) {
@@ -719,6 +753,12 @@ struct QsaProjDeviceOperation {
             args.x.dtype(),
             args.x.memory_config(),
             has_live,
+            args.w_qgate.tensor_spec(),
+            args.s_qgate ? args.s_qgate->tensor_spec() : args.w_qgate.tensor_spec(),
+            args.w_k.tensor_spec(),
+            args.s_k ? args.s_k->tensor_spec() : args.w_k.tensor_spec(),
+            args.w_v.tensor_spec(),
+            args.s_v ? args.s_v->tensor_spec() : args.w_v.tensor_spec(),
             live_page_bytes);
     }
 };
@@ -848,23 +888,21 @@ void qsa_proj(
         }
         const WeightFormat wfmt =
             blk.weight_format.has_value() ? *blk.weight_format : detail::weight_format_from_dtype(w.dtype());
+        if (blk.scales) {
+            const auto& sc = *blk.scales;
+            if (!sc.tensor_attributes || !sc.is_allocated() || sc.device() != dev || sc.buffer() == w.buffer() ||
+                sc.buffer() == x.buffer() ||
+                std::find(out_bufs.begin(), out_bufs.end(), sc.buffer()) != out_bufs.end()) {
+                throw std::invalid_argument("qsa_proj: invalid scale placement or alias");
+            }
+        }
         if (wfmt == WeightFormat::Q8Code) {
-            if (w.dtype() != DataType::BFLOAT8_B) {
-                throw std::invalid_argument("qsa_proj: WeightFormat::Q8Code requires BFLOAT8_B storage tiles");
+            const auto tile = w.tensor_spec().tile();
+            if (w.padded_shape() != w.logical_shape() || tile.get_tile_shape() != std::array{32U, 32U} ||
+                tile.get_face_shape() != std::array{16U, 16U} || tile.get_transpose_within_face() ||
+                tile.get_transpose_of_faces() || w.buffer()->page_size() != 1088U) {
+                throw std::invalid_argument("qsa_proj: invalid Q8 code tile");
             }
-            if (!blk.scales.has_value()) {
-                throw std::invalid_argument("qsa_proj: WeightFormat::Q8Code requires a scale tensor");
-            }
-            throw std::invalid_argument(
-                "qsa_proj: WeightFormat::Q8Code kernel decode is deferred to OP-Q8-CODE-MATMUL");
-        }
-        if (blk.scales.has_value()) {
-            throw std::invalid_argument(
-                std::string("qsa_proj: scales is reserved for WeightFormat::Q8Code (") + bname + ")");
-        }
-        if (detail::weight_format_from_dtype(w.dtype()) != wfmt) {
-            throw std::invalid_argument(
-                std::string("qsa_proj: weight_format does not match weight dtype for ") + bname);
         }
 
         const std::uint32_t expected_n = detail::qsa_proj_expected_n(blk.kind);
@@ -889,6 +927,8 @@ void qsa_proj(
             .w_dtype = w.dtype(),
             .fidelity = blk.fidelity,
             .weight_format = wfmt,
+            .scales = blk.scales ? &blk.scales->tensor_spec() : nullptr,
+            .dram_grid = dev->dram_grid_size(),
         };
         formats[b] = wfmt;
         fidelities[b] = blk.fidelity;
@@ -915,6 +955,9 @@ void qsa_proj(
         .w_k = *ordered[1]->weight,
         .w_v = *ordered[2]->weight,
         .w_ix_qk = *ordered[3]->weight,
+        .s_qgate = ordered[0]->scales,
+        .s_k = ordered[1]->scales,
+        .s_v = ordered[2]->scales,
         .out_q = out.q,
         .out_gate = out.gate,
         .out_k = out.k,

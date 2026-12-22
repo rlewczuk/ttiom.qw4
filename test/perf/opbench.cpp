@@ -40,6 +40,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -6365,15 +6366,17 @@ void add_qsa_proj(Table& t) {
     constexpr double kBfp4Bytes = 64.0 * 308.0 * 576.0;                                     // 11,354,112 B (11.35 MB)
     constexpr double kMixedBytes = 64.0 * 256.0 * 1088.0 + 64.0 * (16 + 16 + 20) * 2048.0;  // 24,641,536 B (24.64 MB)
 
-    struct QsaDecodeSpec {
+    struct QsaProjectionSpec {
         DataType x_dt;
         bool x_l1;
         std::array<DataType, 4> w_dts;
         std::array<MathFidelity, 4> fids;
         double bytes;
+        bool q8 = false;
+        std::uint32_t rows = R;
     };
 
-    auto make_decode = [](ttnn::MeshDevice& dev, const QsaDecodeSpec& spec) -> Case {
+    auto make_projection = [](ttnn::MeshDevice& dev, const QsaProjectionSpec& spec) -> Case {
         const auto info = dense_stream_device_info(dev);
         const MemoryConfig mc_qg = qsa_proj_weight_memory_config(QsaProjKind::QGate, K, N_QG, info, dev);
         const MemoryConfig mc_k = qsa_proj_weight_memory_config(QsaProjKind::K, K, N_K, info, dev);
@@ -6383,6 +6386,19 @@ void add_qsa_proj(Table& t) {
         const std::uint32_t copies = capped_copies(dev, kLayers, spec.bytes);
         struct LayerW {
             Tensor qg, k, v, ix;
+            std::array<std::optional<Tensor>, 3> scales{};
+        };
+        auto scale = [&](std::uint32_t n) -> std::optional<Tensor> {
+            if (!spec.q8) {
+                return std::nullopt;
+            }
+            const auto plan = ttiom::ops::plan_q8_code_matmul(K, n, info);
+            return zeros(
+                dev,
+                {plan.geometry.nt_per_bank, info.banks * K},
+                DataType::UINT16,
+                Layout::ROW_MAJOR,
+                ttiom::ops::q8_code_scale_memory_config(plan, dev));
         };
         auto layers = std::make_shared<std::vector<LayerW>>();
         layers->reserve(copies);
@@ -6392,17 +6408,18 @@ void add_qsa_proj(Table& t) {
                 .k = zeros(dev, {2U * 32U, info.banks * K}, spec.w_dts[1], Layout::TILE, mc_k),
                 .v = zeros(dev, {2U * 32U, info.banks * K}, spec.w_dts[2], Layout::TILE, mc_v),
                 .ix = zeros(dev, {3U * 32U, info.banks * K}, spec.w_dts[3], Layout::TILE, mc_ix),
+                .scales = {scale(N_QG), scale(N_K), scale(N_V)},
             });
         }
 
         const MemoryConfig x_mc = spec.x_l1 ? gr_up_mix_output_l1_memory_config(info, spec.x_dt) : MemoryConfig{};
-        const Tensor x = zeros(dev, {R, K}, spec.x_dt, Layout::TILE, x_mc);
+        const Tensor x = zeros(dev, {spec.rows, K}, spec.x_dt, Layout::TILE, x_mc);
         const QsaProjOutputs out{
-            .q = zeros(dev, {R, 4096U}, DataType::FLOAT32),
-            .gate = zeros(dev, {R, 4096U}, DataType::FLOAT32),
-            .k = zeros(dev, {R, N_K}, DataType::FLOAT32),
-            .v = zeros(dev, {R, N_V}, DataType::BFLOAT16),
-            .ix_qk = zeros(dev, {R, N_IX}, DataType::FLOAT32),
+            .q = zeros(dev, {spec.rows, 4096U}, DataType::FLOAT32),
+            .gate = zeros(dev, {spec.rows, 4096U}, DataType::FLOAT32),
+            .k = zeros(dev, {spec.rows, N_K}, DataType::FLOAT32),
+            .v = zeros(dev, {spec.rows, N_V}, DataType::BFLOAT16),
+            .ix_qk = zeros(dev, {spec.rows, N_IX}, DataType::FLOAT32),
         };
         const Tensor live_tbl = Tensor::from_vector(
             std::vector<std::uint32_t>{1U},
@@ -6416,15 +6433,62 @@ void add_qsa_proj(Table& t) {
         return Case{.run = [=] {
             const std::size_t idx = (*cursor)++ % copies;
             const LayerW& lw = (*layers)[idx];
-            const std::array<QsaProjBlock, 4> blks{{
+            std::array<QsaProjBlock, 4> blks{{
                 {.kind = QsaProjKind::QGate, .weight = &lw.qg, .fidelity = spec.fids[0]},
                 {.kind = QsaProjKind::K, .weight = &lw.k, .fidelity = spec.fids[1]},
                 {.kind = QsaProjKind::V, .weight = &lw.v, .fidelity = spec.fids[2]},
                 {.kind = QsaProjKind::IndexQK, .weight = &lw.ix, .fidelity = spec.fids[3]},
             }};
-            qsa_proj(x, blks, out, QsaProjConfig{}, live_tbl);
+            if (spec.q8) {
+                for (unsigned j = 0; j < 3; j++) {
+                    blks[j].weight_format = ttiom::ops::WeightFormat::Q8Code;
+                    blks[j].scales = lw.scales[j];
+                }
+            }
+            if (spec.rows == R) {
+                qsa_proj(x, blks, out, QsaProjConfig{}, live_tbl);
+            } else {
+                qsa_proj(x, blks, out);
+            }
         }};
     };
+
+    constexpr unsigned codes = 64 * 288 * 1088, strips = 64 * 288 * 64;
+    constexpr unsigned index = 64 * 20 * 2048, padding = 64 * 4 * 2048;
+    constexpr double padded_bytes = codes + strips + index + padding;
+    for (const auto& [name, rows, l1] :
+         {std::tuple{"qsa_proj/q8-hifi4-l1", R, true},
+          std::tuple{"qsa_proj/q8-hifi4-dram", R, false},
+          std::tuple{"qsa_proj/q8-prefill-512-fused", kPrefillR, false}}) {
+        t.push_back(Bench{
+            .name = name,
+            .reps = rows == R ? kDecodeReps : kPrefillReps,
+            .bytes = padded_bytes,
+            .make =
+                [=](ttnn::MeshDevice& dev) {
+                    std::printf(
+                        "%s bytes per packed layer codes=%u strips=%u index=%u padding=%u total=%.0f\n",
+                        name,
+                        codes,
+                        strips,
+                        index,
+                        padding,
+                        padded_bytes);
+                    return make_projection(
+                        dev,
+                        QsaProjectionSpec{
+                            .x_dt = DataType::FLOAT32,
+                            .x_l1 = l1,
+                            .w_dts =
+                                {DataType::BFLOAT8_B, DataType::BFLOAT8_B, DataType::BFLOAT8_B, DataType::BFLOAT16},
+                            .fids =
+                                {MathFidelity::HiFi4, MathFidelity::HiFi4, MathFidelity::HiFi4, MathFidelity::HiFi4},
+                            .bytes = padded_bytes,
+                            .q8 = true,
+                            .rows = rows});
+                },
+            .rows = rows});
+    }
 
     t.push_back(Bench{
         .name = "qsa_proj/bf16-hifi4-l1",
@@ -6432,9 +6496,9 @@ void add_qsa_proj(Table& t) {
         .bytes = kBf16Bytes,
         .make =
             [=](ttnn::MeshDevice& d) {
-                return make_decode(
+                return make_projection(
                     d,
-                    QsaDecodeSpec{
+                    QsaProjectionSpec{
                         .x_dt = DataType::FLOAT32,
                         .x_l1 = true,
                         .w_dts = {DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16},
@@ -6449,9 +6513,9 @@ void add_qsa_proj(Table& t) {
         .bytes = kBf16Bytes,
         .make =
             [=](ttnn::MeshDevice& d) {
-                return make_decode(
+                return make_projection(
                     d,
-                    QsaDecodeSpec{
+                    QsaProjectionSpec{
                         .x_dt = DataType::FLOAT32,
                         .x_l1 = false,
                         .w_dts = {DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16},
@@ -6466,9 +6530,9 @@ void add_qsa_proj(Table& t) {
         .bytes = kBfp8Bytes,
         .make =
             [=](ttnn::MeshDevice& d) {
-                return make_decode(
+                return make_projection(
                     d,
-                    QsaDecodeSpec{
+                    QsaProjectionSpec{
                         .x_dt = DataType::BFLOAT16,
                         .x_l1 = true,
                         .w_dts = {DataType::BFLOAT8_B, DataType::BFLOAT8_B, DataType::BFLOAT8_B, DataType::BFLOAT8_B},
@@ -6483,9 +6547,9 @@ void add_qsa_proj(Table& t) {
         .bytes = kBfp4Bytes,
         .make =
             [=](ttnn::MeshDevice& d) {
-                return make_decode(
+                return make_projection(
                     d,
-                    QsaDecodeSpec{
+                    QsaProjectionSpec{
                         .x_dt = DataType::BFLOAT16,
                         .x_l1 = true,
                         .w_dts = {DataType::BFLOAT4_B, DataType::BFLOAT4_B, DataType::BFLOAT4_B, DataType::BFLOAT4_B},
@@ -6500,9 +6564,9 @@ void add_qsa_proj(Table& t) {
         .bytes = kMixedBytes,
         .make =
             [=](ttnn::MeshDevice& d) {
-                return make_decode(
+                return make_projection(
                     d,
-                    QsaDecodeSpec{
+                    QsaProjectionSpec{
                         .x_dt = DataType::FLOAT32,
                         .x_l1 = true,
                         .w_dts = {DataType::BFLOAT8_B, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16},

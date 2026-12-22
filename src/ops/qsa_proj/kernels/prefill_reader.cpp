@@ -20,6 +20,7 @@ FORCE_INLINE void unpack_xy(uint32_t packed, uint32_t& x, uint32_t& y) {
 template <uint32_t KT, uint32_t BLK_K, uint32_t MAX_CW, uint32_t BANKS, uint32_t GRID_R, uint32_t NT_B, uint32_t FMT>
 FORCE_INLINE void stream_prefill_block(
     uint32_t w_addr,
+    uint32_t scale,
     uint32_t col_start,
     uint32_t col_end,
     uint32_t is_sender,
@@ -35,8 +36,8 @@ FORCE_INLINE void stream_prefill_block(
     if (col_start >= col_end) {
         return;
     }
-    constexpr uint32_t CB_W = (FMT == 0) ? kCbWBf16 : ((FMT == 1) ? kCbWBfp8 : kCbWBfp4);
-    constexpr uint32_t W_TILE_BYTES = (FMT == 0) ? 2048U : ((FMT == 1) ? 1088U : 576U);
+    constexpr uint32_t CB_W = (FMT == 0) ? kCbWBf16 : ((FMT == 1 || FMT == 3) ? kCbWBfp8 : kCbWBfp4);
+    constexpr uint32_t W_TILE_BYTES = (FMT == 0) ? 2048U : ((FMT == 1 || FMT == 3) ? 1088U : 576U);
     constexpr uint32_t CHUNK_BYTES = BLK_K * W_TILE_BYTES;
     constexpr uint32_t SLOT_TILES = MAX_CW * BLK_K;
     constexpr uint32_t CHUNKS_PER_N = KT / BLK_K;
@@ -66,6 +67,10 @@ FORCE_INLINE void stream_prefill_block(
 
         for (uint32_t kc = 0; kc < CHUNKS_PER_N; ++kc) {
             cb_reserve_back(CB_W, SLOT_TILES);
+            if constexpr (FMT == 3) {
+                static_assert(MAX_CW == 1);
+                cb_reserve_back(5, BLK_K);
+            }
             if (is_sender != 0) {
                 const uint32_t dst = get_write_ptr(CB_W);
                 const uint32_t k0 = kc * BLK_K;
@@ -74,22 +79,35 @@ FORCE_INLINE void stream_prefill_block(
                     const uint64_t dram_noc = get_noc_addr_from_bank_id<true>(bank[c], w_addr + byte_off);
                     noc_async_read(dram_noc, dst + c * CHUNK_BYTES, CHUNK_BYTES);
                 }
+                if constexpr (FMT == 3) {
+                    read_scales<BLK_K>(bank[0], scale + (nl_kt[0] + k0) * 64);
+                }
                 noc_async_read_barrier();
                 if constexpr (GRID_R > 1) {
                     noc_semaphore_wait(sem_w_ready, GRID_R - 1U);
                     noc_semaphore_set(sem_w_ready, 0);
                     const uint64_t mc_dst = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, dst);
                     noc_async_write_multicast(dst, mc_dst, cw * CHUNK_BYTES, GRID_R - 1U, true);
+                    if constexpr (FMT == 3) {
+                        for (uint32_t j = 0; j < BLK_K; j += 32) {
+                            const auto raw = get_write_ptr(5) + (j / 32) * 4096 + 2048;
+                            const auto mc = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, raw);
+                            noc_async_write_multicast(raw, mc, (BLK_K < 32 ? BLK_K : 32) * 64, GRID_R - 1U, true);
+                        }
+                    }
                     noc_semaphore_set_multicast(one_addr, col_mc_valid, GRID_R - 1U);
                     noc_async_write_barrier();
                 }
-                cb_push_back(CB_W, SLOT_TILES);
             } else {
                 noc_semaphore_set(sem_w_valid, 0);
                 noc_semaphore_inc(sender_ready_noc, 1);
                 noc_semaphore_wait(sem_w_valid, 1);
-                cb_push_back(CB_W, SLOT_TILES);
             }
+            if constexpr (FMT == 3) {
+                expand_scales<BLK_K>();
+                cb_push_back(5, BLK_K);
+            }
+            cb_push_back(CB_W, SLOT_TILES);
         }
     }
 }
@@ -148,6 +166,7 @@ void kernel_main() {
     for (uint32_t pass = 0; pass < NUM_M_PASSES; ++pass) {
         stream_prefill_block<KT, BLK_K, MAX_CW, BANKS, GRID_R, 256U, FMT_0>(
             w0_addr,
+            get_common_arg_val<uint32_t>(4),
             cs0,
             ce0,
             is_sender,
@@ -162,6 +181,7 @@ void kernel_main() {
             sem_w_valid);
         stream_prefill_block<KT, BLK_K, MAX_CW, BANKS, GRID_R, 16U, FMT_1>(
             w1_addr,
+            get_common_arg_val<uint32_t>(5),
             cs1,
             ce1,
             is_sender,
@@ -176,6 +196,7 @@ void kernel_main() {
             sem_w_valid);
         stream_prefill_block<KT, BLK_K, MAX_CW, BANKS, GRID_R, 16U, FMT_2>(
             w2_addr,
+            get_common_arg_val<uint32_t>(6),
             cs2,
             ce2,
             is_sender,
@@ -190,6 +211,7 @@ void kernel_main() {
             sem_w_valid);
         stream_prefill_block<KT, BLK_K, MAX_CW, BANKS, GRID_R, 20U, FMT_3>(
             w3_addr,
+            0,
             cs3,
             ce3,
             is_sender,

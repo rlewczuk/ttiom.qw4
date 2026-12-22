@@ -4,6 +4,8 @@
 ttiom_embed_kernels(qsa_proj
     NAMESPACE ttiom::ops::qsa_proj_kernels
     KERNELS
+        q8_reader
+        q8_compute
         decode_reader
         decode_compute
         decode_writer

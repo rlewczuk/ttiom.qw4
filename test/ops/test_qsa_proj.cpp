@@ -30,7 +30,9 @@
 #include "device_fixture.hpp"
 #include "ops/dense_stream/plan.hpp"
 #include "ops/qsa_proj/plan.hpp"
+#include "q8_reference.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 #include "ttiom/ops/qsa_proj.hpp"
 
 using namespace ttiom::ops;
@@ -86,6 +88,43 @@ void write_u32(std::vector<std::byte>& buf, std::size_t tile_idx, std::size_t ti
 }  // namespace
 
 TEST_SUITE("host") {
+    TEST_CASE("Q8 scales follow their block and consume FP32 slots in both plans") {
+        auto dev = p150a_device();
+        auto blocks = default_bf16_blocks();
+        std::swap(blocks[0], blocks[1]);
+        auto& k = blocks[0];
+        k.w_dtype = DataType::BFLOAT8_B;
+        k.weight_format = WeightFormat::Q8Code;
+        const QsaProjConfig cfg{.blk_k = 8, .ring_depth = 3};
+        const auto decode = [&] { return plan_qsa_proj_decode(dev, cfg, DataType::FLOAT32, blocks); };
+        const auto chunk = [&] { return plan_qsa_proj_prefill(16, dev, cfg, DataType::FLOAT32, blocks); };
+        CHECK_THROWS_AS(decode(), std::invalid_argument);
+        using namespace tt::tt_metal;
+        const MemoryConfig mc(
+            TensorMemoryLayout::WIDTH_SHARDED,
+            BufferType::DRAM,
+            ShardSpec(CoreRangeSet(CoreRange({0, 0}, {7, 0})), {2, 2048}, ShardOrientation::ROW_MAJOR));
+        const TensorSpec valid(
+            ttnn::Shape({1, 1, 2, 16384}), TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), mc));
+        const TensorSpec invalid(
+            ttnn::Shape({1, 1, 2, 16384}),
+            TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        k.scales = &invalid;
+        CHECK_THROWS_AS(chunk(), std::invalid_argument);
+        k.scales = &valid;
+        CHECK(decode().blocks[1].weight_format == WeightFormat::Q8Code);
+        CHECK(decode().cb_bytes == 64 * 4096 + 24 * (2048 + 1088 + 4096) + 4 * 6144);
+        CHECK(chunk().cb_bytes == 64 * 4096 + 16 * (2048 + 1088 + 4096) + 2 * 6144);
+        k.fidelity = MathFidelity::HiFi2;
+        CHECK_THROWS_AS(chunk(), std::invalid_argument);
+        k.fidelity = MathFidelity::HiFi4;
+        k.weight_format.reset();
+        CHECK_THROWS_AS(decode(), std::invalid_argument);
+        k.weight_format = WeightFormat::Q8Code;
+        dev.l1_available_bytes = chunk().cb_bytes - 1;
+        CHECK_THROWS_AS(chunk(), std::invalid_argument);
+        CHECK_THROWS_AS(decode(), std::invalid_argument);
+    }
     TEST_CASE("pack_qsa_proj_weights_inplace round-trips all 4 kinds, preserves RoPE order, zeroes IndexQK pad") {
         constexpr std::size_t tile_bytes = 32;
         constexpr std::uint32_t banks = 8;
@@ -596,9 +635,216 @@ const QsaHostWeights& shared_host_weights() {
     return w;
 }
 
+struct Q8Weight {
+    Tensor codes;
+    Tensor scales;
+    std::vector<std::byte> raw;
+};
+
+Q8Weight make_q8_weight(ttnn::MeshDevice& dev, QsaProjKind kind, unsigned seed) {
+    const auto n = qsa_proj_expected_n(kind);
+    const auto info = dense_stream_device_info(dev);
+    const auto plan = plan_q8_code_matmul(2048, n, info);
+    std::vector<std::byte> raw(n * 64 * 34);
+    std::mt19937 rng(seed);
+    for (unsigned i = 0; i < n * 64; i++) {
+        auto* block = raw.data() + 34 * i;
+        // Independent signed scales across columns, heads and K tiles, including subnormals.
+        const unsigned d = ((i + seed) % 7 == 0 ? 0x0355U : 0x1C00U + rng() % 1024) | ((rng() % 2) << 15);
+        block[0] = std::byte(d);
+        block[1] = std::byte(d >> 8);
+        for (unsigned j = 2; j < 34; j++) {
+            block[j] = std::byte(rng() % 255 - 127);
+        }
+    }
+    std::vector<std::byte> codes(n / 32 * 64 * 1088);
+    std::vector<std::uint16_t> scales(n * 64);
+    REQUIRE_FALSE(pack_q8_0_bank_local(raw, 2048, n, 8, codes, std::as_writable_bytes(std::span(scales))).has_value());
+    const auto mc = q8_code_scale_memory_config(plan, dev);
+    const TensorSpec spec(
+        ttnn::Shape({1, 1, n / 256, 16384}), TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), mc));
+    return {
+        upload_raw_tile_bytes(
+            dev,
+            std::move(codes),
+            ttnn::Shape({1, 1, n / 8, 16384}),
+            DataType::BFLOAT8_B,
+            qsa_proj_weight_memory_config(kind, 2048, n, info, dev)),
+        Tensor(HostBuffer(std::move(scales)), spec).to_device(&dev, mc),
+        std::move(raw)};
+}
+
+void check_scaled_projection(unsigned rows, bool l1) {
+    auto& dev = ttiom::test::dense::device();
+    const auto info = dense_stream_device_info(dev);
+    const auto q = make_q8_weight(dev, QsaProjKind::QGate, 47);
+    const auto k = make_q8_weight(dev, QsaProjKind::K, 48);
+    const auto v = make_q8_weight(dev, QsaProjKind::V, 49);
+    const auto ix =
+        pack_qsa_weight_device(dev, info, QsaProjKind::IndexQK, shared_host_weights().ix, DataType::BFLOAT16);
+    const auto values = quantize_bf16(make_random_floats(rows * 2048, 331));
+    const auto x = upload_tile_tensor(
+        dev,
+        values,
+        rows,
+        2048,
+        DataType::BFLOAT16,
+        l1 ? gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16) : MemoryConfig{});
+    const auto baseline = alloc_outputs(dev, rows);
+    std::array<QsaProjBlock, 4> blocks{
+        {{.kind = QsaProjKind::V, .weight = &v.codes},
+         {.kind = QsaProjKind::K, .weight = &k.codes},
+         {.kind = QsaProjKind::QGate, .weight = &q.codes},
+         {.kind = QsaProjKind::IndexQK, .weight = &ix.dev}}};
+    blocks[2].fidelity = MathFidelity::HiFi2;
+    qsa_proj(x, blocks, baseline);
+    blocks[2].fidelity = MathFidelity::HiFi4;
+    const auto original = read_row_major_fp32(baseline.ix_qk);
+    blocks[0].scales = v.scales;
+    blocks[1].scales = k.scales;
+    blocks[2].scales = q.scales;
+    CHECK_THROWS_AS(qsa_proj(x, blocks, baseline), std::invalid_argument);
+    for (unsigned i = 0; i < 3; i++) {
+        blocks[i].weight_format = WeightFormat::Q8Code;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        auto bad = blocks;
+        bad[i].scales.reset();
+        CHECK_THROWS_AS(qsa_proj(x, bad, baseline), std::invalid_argument);
+    }
+    auto bad = blocks;
+    bad[1].scales.emplace();
+    CHECK_THROWS_AS(qsa_proj(x, bad, baseline), std::invalid_argument);
+    bad[1].scales = q.scales;
+    CHECK_THROWS_AS(qsa_proj(x, bad, baseline), std::invalid_argument);
+    bad = blocks;
+    bad[1].fidelity = MathFidelity::HiFi2;
+    CHECK_THROWS_AS(qsa_proj(x, bad, baseline), std::invalid_argument);
+
+    const std::vector<unsigned> selected{0, 1, rows - 1};
+    std::vector<float> sample;
+    for (auto r : selected) {
+        sample.insert(sample.end(), values.begin() + r * 2048, values.begin() + (r + 1) * 2048);
+    }
+    auto reference = [&](const Q8Weight& w, unsigned n) {
+        return ttiom::test::q8::reference_matmul(w.raw, 2048, n, sample, selected.size()).y;
+    };
+    const auto [rq, rg] = split_qgate_ref(reference(q, 8192), selected.size());
+    const auto rk = reference(k, 512);
+    const auto rv = reference(v, 512);
+    const auto out = alloc_outputs(dev, rows);
+    qsa_proj(x, blocks, out);
+    CHECK(rel_l2_selected_rows(read_row_major_fp32(out.q), rq, selected, 4096) < 1e-3);
+    CHECK(rel_l2_selected_rows(read_row_major_fp32(out.gate), rg, selected, 4096) < 1e-3);
+    CHECK(rel_l2_selected_rows(read_row_major_fp32(out.k), rk, selected, 512) < 1e-3);
+    CHECK(rel_l2_selected_rows(read_row_major_fp32(out.v), rv, selected, 512) < 5e-3);
+    {
+        const auto got = read_row_major_fp32(out.ix_qk);
+        CHECK(std::memcmp(original.data(), got.data(), got.size() * sizeof(float)) == 0);
+    }
+    blocks[2].scales.reset();
+    blocks[2].weight_format.reset();
+    blocks[2].fidelity = MathFidelity::HiFi2;
+    const auto mixed = alloc_outputs(dev, rows);
+    qsa_proj(x, blocks, mixed);
+    CHECK(read_row_major_fp32(mixed.q) == read_row_major_fp32(baseline.q));
+    CHECK(read_row_major_fp32(mixed.gate) == read_row_major_fp32(baseline.gate));
+    CHECK(rel_l2_selected_rows(read_row_major_fp32(mixed.k), rk, selected, 512) < 1e-3);
+    {
+        const auto got = read_row_major_fp32(mixed.ix_qk);
+        CHECK(std::memcmp(original.data(), got.data(), got.size() * sizeof(float)) == 0);
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("device") {
+    TEST_CASE("Q8 cache hits refresh code and scale addresses and trace replays observe new contents") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        const auto ix =
+            pack_qsa_weight_device(dev, info, QsaProjKind::IndexQK, shared_host_weights().ix, DataType::BFLOAT16);
+        const auto q = make_q8_weight(dev, QsaProjKind::QGate, 11);
+        const auto v = make_q8_weight(dev, QsaProjKind::V, 12);
+        const auto a = make_q8_weight(dev, QsaProjKind::K, 13);
+
+        auto blocks = [&](const Q8Weight& k) {
+            return std::array<QsaProjBlock, 4>{
+                {{.kind = QsaProjKind::QGate,
+                  .weight = &q.codes,
+                  .weight_format = WeightFormat::Q8Code,
+                  .scales = q.scales},
+                 {.kind = QsaProjKind::K,
+                  .weight = &k.codes,
+                  .weight_format = WeightFormat::Q8Code,
+                  .scales = k.scales},
+                 {.kind = QsaProjKind::V,
+                  .weight = &v.codes,
+                  .weight_format = WeightFormat::Q8Code,
+                  .scales = v.scales},
+                 {.kind = QsaProjKind::IndexQK, .weight = &ix.dev}}};
+        };
+        const auto b = make_q8_weight(dev, QsaProjKind::K, 14);
+        auto combined = b.raw;
+        for (std::size_t i = 0; i < combined.size(); i += 34) {
+            std::memcpy(combined.data() + i, a.raw.data() + i, 2);
+        }
+        const TensorSpec spec(
+            ttnn::Shape({1}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        auto table = [&](unsigned n) { return Tensor::from_vector(std::vector<unsigned>{n}, spec, &dev); };
+        for (unsigned rows : {352U, 32U}) {
+            auto warm = alloc_outputs(dev, rows);
+            auto out = alloc_outputs(dev, rows);
+            const auto va = quantize_bf16(make_random_floats(rows * 2048, 70));
+            const auto vb = quantize_bf16(make_random_floats(rows * 2048, 71));
+            const auto xa = upload_tile_tensor(dev, va, rows, 2048, DataType::BFLOAT16);
+            auto xb = upload_tile_tensor(dev, vb, rows, 2048, DataType::BFLOAT16);
+            auto current = b.scales;
+            // Restore scales changed by the previous replay before warming the next shape.
+            if (rows == 32) {
+                current = make_q8_weight(dev, QsaProjKind::K, 14).scales;
+            }
+            auto hit = blocks(b);
+            hit[1].scales = current;
+            std::optional<Tensor> live, initial;
+            if (rows == 32) {
+                live = table(1);
+                initial = table(4);
+            }
+            qsa_proj(xa, blocks(a), warm, {}, initial);
+            const auto count = dev.get_program_cache().num_entries();
+            auto launch = [&] { qsa_proj(xb, hit, out, {}, live); };
+            ttiom::test::dense::expect_no_allocation(dev, launch);
+            CHECK(dev.get_program_cache().num_entries() == count);
+            CHECK(ttiom::test::dense::graph_peak(dev, launch).buffer_allocations == 0);
+            const auto ref = ttiom::test::q8::reference_matmul(b.raw, 2048, 512, std::span(vb).first(2048), 1);
+            CHECK(rel_l2_selected_rows(read_row_major_fp32(out.k), ref.y, {0}, 512) < 1e-3);
+            const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+            launch();
+            ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+            ttnn::copy(xa, xb);
+            ttnn::copy(a.scales, current);
+            const auto replay_ref =
+                ttiom::test::q8::reference_matmul(combined, 2048, 512, std::span(va).first(4 * 2048), 4);
+            std::vector<unsigned> selected;
+            for (unsigned n = 1; n <= 4; n++) {
+                if (live) {
+                    ttnn::copy(table(n), *live);
+                }
+                selected.push_back(n - 1);
+                ttiom::test::dense::expect_no_allocation(
+                    dev, [&] { ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true); });
+                CHECK(rel_l2_selected_rows(read_row_major_fp32(out.k), replay_ref.y, selected, 512) < 1e-3);
+            }
+            ttnn::operations::trace::release_trace(&dev, tid);
+        }
+    }
+
+    TEST_CASE("Q8 prefill handles a partial last pass") { check_scaled_projection(352, false); }
+    TEST_CASE("Q8 decode tracks independent scales through QGate splitting and mixed fidelities") {
+        check_scaled_projection(32, true);
+        check_scaled_projection(32, false);
+    }
     TEST_CASE("decode R=32 BF16/HiFi4 accuracy on Direct16c L1 and DRAM x (FP32 and BF16)") {
         auto& dev = ttiom::test::dense::device();
         const auto info = dense_stream_device_info(dev);
@@ -1115,7 +1361,7 @@ TEST_SUITE("device") {
             CHECK_THROWS_AS(qsa_proj(x, bad_mc, out), std::invalid_argument);
         }
 
-        // Unsupported WeightFormat::Q8Code (without and with scales) and unexpected scales on non-Q8Code.
+        // Missing or malformed Q8Code scales and unexpected scales on non-Q8Code.
         const Tensor dummy_scales = alloc_tile_tensor(dev, 32U, 32U, DataType::BFLOAT16);
         {
             auto q8_no_scales = valid_blocks;
