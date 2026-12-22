@@ -20,8 +20,9 @@ struct QsaTables;
 
 // The stage's own points between top-k and ops::qsa_index_list (golden holds neither): its picks, absolute block ids
 // u·S/4 + b, [R, 512] u32 (0xFFFF'FFFF past a row's blocks; an override there is what the list reads); and, eager
-// only, its scores [R, W] bf16 of the columns [floor32(kv_start), ceil32(kv_len)) of the step (block id kv_start's
-// floor32 + column), −inf past each row's visible blocks. W changes between steps.
+// only, its scores [R, W] of the columns [floor32(kv_start), ceil32(kv_len)) of the step (block id kv_start's
+// floor32 + column), −inf past each row's visible blocks. Scores are bf16, or fp32 on fused decode when
+// qwen4.qsa.score_fp32 is enabled. W changes between steps.
 inline constexpr const char* kQsaOwnPicks = "indexer.own_picks";
 inline constexpr const char* kQsaOwnScores = "indexer.own_scores";
 

@@ -45,6 +45,11 @@ bool env_qsa_fused() {
     return v != nullptr && std::string_view(v) == "1";
 }
 
+bool env_qsa_score_fp32() {
+    const char* v = std::getenv("TTIOM_QSA_SCORE_FP32");  // NOLINT(concurrency-mt-unsafe): test fixture
+    return v != nullptr && std::string_view(v) == "1";
+}
+
 std::string resolve_gdn_fuse(const std::optional<std::string>& opt) {
     if (opt.has_value()) {
         return *opt;
@@ -58,13 +63,14 @@ std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const bool gr_fused = o.gr_fused.value_or(ttiom::dense::Config{}.gr_fused);
     const bool gr_deferred_norm = o.gr_deferred_norm.value_or(gr_fused && env_gr_deferred_norm());
     const bool qsa_fused = o.qsa_fused.value_or(ttiom::dense::Config{}.qsa_fused || env_qsa_fused());
+    const bool qsa_score_fp32 = o.qsa_score_fp32.has_value() ? *o.qsa_score_fp32 : (qsa_fused && env_qsa_score_fp32());
     const std::string gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
-    std::string key = p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") +
-                      (gr_fused ? "gr_fused|" : "gr_unfused|") + (gr_deferred_norm ? "gr_deferred|" : "") +
-                      (qsa_fused ? "qsa_fused|" : "qsa_unfused|") + "gdn_fuse=" + gdn_fuse +
-                      (o.moe_fast_path ? "|moe_fast_path|" : "|") + "sessions " + std::to_string(o.sessions) + "|C " +
-                      std::to_string(o.context_length) + "|" + o.kv_format + "|v " + std::to_string(o.verify_rows) +
-                      "|";
+    std::string key =
+        p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") + (gr_fused ? "gr_fused|" : "gr_unfused|") +
+        (gr_deferred_norm ? "gr_deferred|" : "") + (qsa_fused ? "qsa_fused|" : "qsa_unfused|") +
+        (qsa_score_fp32 ? "qsa_score_fp32|" : "qsa_score_bf16|") + "gdn_fuse=" + gdn_fuse +
+        (o.moe_fast_path ? "|moe_fast_path|" : "|") + "sessions " + std::to_string(o.sessions) + "|C " +
+        std::to_string(o.context_length) + "|" + o.kv_format + "|v " + std::to_string(o.verify_rows) + "|";
     for (const int l : o.layers) {
         key += std::to_string(l) + ",";
     }
@@ -241,6 +247,11 @@ Fixture::Fixture(const FixtureOptions& o) {
         config_.qsa_fused = *o.qsa_fused;
     } else if (env_qsa_fused()) {
         config_.qsa_fused = true;
+    }
+    if (o.qsa_score_fp32.has_value()) {
+        config_.qsa_score_fp32 = *o.qsa_score_fp32;
+    } else if (config_.qsa_fused && env_qsa_score_fp32()) {
+        config_.qsa_score_fp32 = true;
     }
     config_.gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     if (!o.kv_format.empty()) {

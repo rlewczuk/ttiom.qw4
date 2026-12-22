@@ -9,16 +9,21 @@
 
 #include <stdlib.h>  // mkdtemp
 
+#include <bit>
 #include <cstdint>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <filesystem>
 #include <initializer_list>
 #include <optional>
+#include <span>
 #include <utility>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <tt-metalium/bfloat16.hpp>
+#include <ttnn/tensor/tensor.hpp>
 
 #include "dense/points.hpp"
 #include "ttiom/engine/hardware_defaults.hpp"
@@ -766,6 +771,8 @@ TEST_SUITE("device") {
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, true);
         const std::string id_qsa_fused =
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, true);
+        const std::string id_qsa_score_fp32 = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, true, "", false, "", "", true);
         const std::string id_moe_fused =
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", true);
         const std::string id_fp32_default = id_bfp4;
@@ -819,13 +826,18 @@ TEST_SUITE("device") {
         CHECK(id_qsa_fused.find("\ngr_fused=0\n") != std::string::npos);
         CHECK(id_qsa_fused.find("\ngr_deferred_norm=0\n") != std::string::npos);
         CHECK(id_qsa_fused.find("\nqsa_fused=1\n") != std::string::npos);
+        CHECK(id_qsa_fused.find("\nqsa_score_fp32=0\n") != std::string::npos);
         CHECK(id_qsa_fused.ends_with("\nmoe_fused_experts=0"));
+        CHECK(id_qsa_score_fp32.find("\nqsa_fused=1\nqsa_score_fp32=1\n") != std::string::npos);
+        CHECK(id_qsa_score_fp32.ends_with("\nmoe_fused_experts=0"));
         CHECK(id_moe_fused.find("\nqsa_fused=0\n") != std::string::npos);
+        CHECK(id_moe_fused.find("\nqsa_score_fp32=0\n") != std::string::npos);
         CHECK(id_moe_fused.ends_with("\nmoe_fused_experts=1"));
         CHECK(id_bfp4 != id_bfp8);
         CHECK(id_bfp4 != id_gr_fused);
         CHECK(id_gr_fused != id_gr_deferred);
         CHECK(id_bfp4 != id_qsa_fused);
+        CHECK(id_qsa_fused != id_qsa_score_fp32);
         CHECK(id_bfp4 != id_moe_fused);
         CHECK(id_sharded.find("shard:m-00001-of-00002.gguf:") != std::string::npos);
         CHECK(id_sharded.find("shard:m-00002-of-00002.gguf:") != std::string::npos);
@@ -842,6 +854,9 @@ TEST_SUITE("device") {
             ttiom::engine::detail::prompt_cache_ns(id_gr_deferred, "", 2) !=
             ttiom::engine::detail::prompt_cache_ns(id_gr_fused, "", 2));
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_qsa_fused, "", 2) != ns_base);
+        CHECK(
+            ttiom::engine::detail::prompt_cache_ns(id_qsa_score_fp32, "", 2) !=
+            ttiom::engine::detail::prompt_cache_ns(id_qsa_fused, "", 2));
         CHECK(ttiom::engine::detail::prompt_cache_ns(id_moe_fused, "", 2) != ns_base);
         const auto ns_fp32_hc_router = ttiom::engine::detail::prompt_cache_ns(id_fp32_hc_router, "", 2);
         CHECK(ns_fp32_hc_router != ttiom::engine::detail::prompt_cache_ns(id_fp32_empty, "", 2));
@@ -950,6 +965,20 @@ TEST_SUITE("device") {
         CHECK(id_a != id_b);
         check_store_namespace_isolation(
             ttiom::engine::detail::prompt_cache_ns(id_a, "", 2), ttiom::engine::detail::prompt_cache_ns(id_b, "", 2));
+    }
+
+    TEST_CASE("kv_identity: prompt_cache::Store does not restore across qwen4.qsa.score_fp32=false and true") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const std::string id_false = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, true, "", false, "", "", false);
+        const std::string id_true = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, true, "", false, "", "", true);
+        CHECK(id_true.find("\nqsa_fused=1\nqsa_score_fp32=1\n") != std::string::npos);
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_false, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
     }
 
     TEST_CASE("kv_identity: prompt_cache::Store does not restore across moe.fused_experts=false and true") {
@@ -1089,7 +1118,8 @@ TEST_SUITE("device") {
     TEST_CASE("ScoreProbePointSink::wants accepts only picks, scores, and router logits") {
         struct NullProbeSink final : ttiom::engine::ProbeSink {
             void on_qsa_picks(int, std::int64_t, std::span<const std::uint32_t>) override {}
-            void on_qsa_scores(int, std::int64_t, std::span<const std::uint16_t>) override {}
+            void on_qsa_scores(
+                int, std::int64_t, std::span<const std::byte>, ttiom::engine::ProbeScoreFormat) override {}
             void on_router_logits(int, std::int64_t, std::span<const float>) override {}
             void on_gdn(int, std::span<const float>, std::span<const float>) override {}
         };
@@ -1107,6 +1137,85 @@ TEST_SUITE("device") {
         CHECK_FALSE(sink->wants("qsa.q"));
         CHECK_FALSE(sink->wants("qsa.attn"));
         CHECK_FALSE(sink->wants("qsa.gated"));
+    }
+
+    TEST_CASE("ScoreProbePointSink dispatches BF16 and FP32 score rows with their native bytes") {
+        struct Spy final : ttiom::engine::ProbeSink {
+            struct Score {
+                int layer;
+                std::int64_t pos;
+                ttiom::engine::ProbeScoreFormat format;
+                std::vector<std::byte> bytes;
+            };
+            std::vector<Score> scores;
+            void on_qsa_picks(int, std::int64_t, std::span<const std::uint32_t>) override {}
+            void on_qsa_scores(
+                int layer,
+                std::int64_t pos,
+                std::span<const std::byte> s,
+                ttiom::engine::ProbeScoreFormat format) override {
+                scores.push_back({layer, pos, format, {s.begin(), s.end()}});
+            }
+            void on_router_logits(int, std::int64_t, std::span<const float>) override {}
+            void on_gdn(int, std::span<const float>, std::span<const float>) override {}
+        };
+        const auto host_spec = [](ttnn::Shape shape, ttnn::DataType dtype) {
+            return tt::tt_metal::TensorSpec(
+                std::move(shape),
+                tt::tt_metal::TensorLayout(
+                    dtype, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+        };
+        const std::vector<bfloat16> bf_vals{
+            bfloat16(1.0f),
+            bfloat16(-2.5f),
+            bfloat16(0.5f),
+            bfloat16(3.0f),
+            bfloat16(4.0f),
+            bfloat16(-0.25f),
+            bfloat16(8.0f),
+            bfloat16(16.0f)};
+        ttnn::Tensor bf16_scores =
+            ttnn::Tensor::from_vector(bf_vals, host_spec(ttnn::Shape({1, 1, 2, 4}), ttnn::DataType::BFLOAT16));
+        const std::vector<float> fp32_vals{1.5f, -2.25f, 0.125f, 3.75f, 4.5f, -0.75f, 8.5f, 16.25f};
+        ttnn::Tensor fp32_scores =
+            ttnn::Tensor::from_vector(fp32_vals, host_spec(ttnn::Shape({1, 1, 2, 4}), ttnn::DataType::FLOAT32));
+
+        Spy spy;
+        const std::array<std::int64_t, 2> positions{10, 11};
+        const auto sink = ttiom::engine::detail::make_score_probe_point_sink(spy, 10, 2, positions, 0);
+        REQUIRE(sink != nullptr);
+
+        sink->at_point("indexer.own_scores", 3, bf16_scores, 2, nullptr);
+        REQUIRE(spy.scores.size() == 2);
+        for (std::size_t r = 0; r < 2; ++r) {
+            CHECK(spy.scores[r].layer == 3);
+            CHECK(spy.scores[r].pos == static_cast<std::int64_t>(10 + r));
+            CHECK(spy.scores[r].format == ttiom::engine::ProbeScoreFormat::bf16);
+            std::vector<std::uint16_t> bits(4);
+            for (std::size_t c = 0; c < 4; ++c) {
+                bits[c] = std::bit_cast<std::uint16_t>(bf_vals[(r * 4) + c]);
+            }
+            const auto want = std::as_bytes(std::span<const std::uint16_t>(bits));
+            CHECK(std::vector<std::byte>(want.begin(), want.end()) == spy.scores[r].bytes);
+        }
+
+        spy.scores.clear();
+        sink->at_point("indexer.own_scores", 7, fp32_scores, 2, nullptr);
+        REQUIRE(spy.scores.size() == 2);
+        for (std::size_t r = 0; r < 2; ++r) {
+            CHECK(spy.scores[r].layer == 7);
+            CHECK(spy.scores[r].pos == static_cast<std::int64_t>(10 + r));
+            CHECK(spy.scores[r].format == ttiom::engine::ProbeScoreFormat::fp32);
+            const auto want = std::as_bytes(std::span<const float>(fp32_vals).subspan(r * 4, 4));
+            CHECK(std::vector<std::byte>(want.begin(), want.end()) == spy.scores[r].bytes);
+        }
+
+        ttnn::Tensor bad_scores = ttnn::Tensor::from_vector(
+            std::vector<std::uint32_t>(8, 0U), host_spec(ttnn::Shape({1, 1, 2, 4}), ttnn::DataType::UINT32));
+        CHECK_THROWS_WITH_AS(
+            sink->at_point("indexer.own_scores", 3, bad_scores, 2, nullptr),
+            doctest::Contains("unexpected indexer.own_scores dtype"),
+            std::runtime_error);
     }
 
     TEST_CASE("kv_identity: moe.fast_path is Exact and excluded from kv_identity") {

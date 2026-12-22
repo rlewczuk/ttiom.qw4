@@ -96,18 +96,28 @@ void ProbeWriter::on_qsa_picks(int layer, std::int64_t pos, std::span<const std:
     files_.insert(name);
 }
 
-void ProbeWriter::on_qsa_scores(int layer, std::int64_t pos, std::span<const std::uint16_t> scores) {
-    if (scores.empty()) {
-        throw std::runtime_error("probe: empty qsa scores for layer " + std::to_string(layer));
-    }
-    const auto [it, inserted] = score_widths_.emplace(pos, scores.size());
-    if (!inserted && it->second != scores.size()) {
+void ProbeWriter::on_qsa_scores(
+    int layer, std::int64_t pos, std::span<const std::byte> scores, ProbeScoreFormat format) {
+    const std::size_t elem_bytes = format == ProbeScoreFormat::fp32 ? sizeof(float) : sizeof(std::uint16_t);
+    if (scores.empty() || scores.size() % elem_bytes != 0) {
         throw std::runtime_error(
-            "probe: qsa score width mismatch at pos " + std::to_string(pos) + ": " + std::to_string(scores.size()) +
+            "probe: empty or misaligned qsa scores for layer " + std::to_string(layer) + " at pos " +
+            std::to_string(pos));
+    }
+    const std::size_t width = scores.size() / elem_bytes;
+    const auto [it, inserted] = score_widths_.emplace(pos, width);
+    if (!inserted && it->second != width) {
+        throw std::runtime_error(
+            "probe: qsa score width mismatch at pos " + std::to_string(pos) + ": " + std::to_string(width) +
             " != " + std::to_string(it->second));
     }
-    const std::string name = layer_pos_name("qsa", layer, pos, ".scores.bf16");
-    write_bytes(name, scores.data(), scores.size_bytes());
+    const auto [fit, finserted] = score_formats_.emplace(pos, format);
+    if (!finserted && fit->second != format) {
+        throw std::runtime_error("probe: qsa score format mismatch at pos " + std::to_string(pos));
+    }
+    const std::string name =
+        layer_pos_name("qsa", layer, pos, format == ProbeScoreFormat::fp32 ? ".scores.f32" : ".scores.bf16");
+    write_bytes(name, scores.data(), scores.size());
     qsa_layers_.insert(layer);
     files_.insert(name);
 }

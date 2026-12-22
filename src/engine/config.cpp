@@ -122,6 +122,9 @@ const std::vector<KeyDef>& engine_keys() {
         {"qwen4.gr.deferred_norm", Kind::boolean, false},
         // Fused QSA decode path (015-QW4-PERF/QSA).
         {"qwen4.qsa.fused", Kind::boolean, false},
+        // FP32 QSA scores on the fused decode path (015-QW4-PERF/QSA/QSA-SCORE-FP32; Numeric, requires
+        // qwen4.qsa.fused=true).
+        {"qwen4.qsa.score_fp32", Kind::boolean, false},
         // Fused GDN 32-row stage parts (015-QW4-PERF/GDN-WIRE; models::qwen4::gdn_fuse).
         {"qwen4.gdn_fuse", Kind::subset, "proj,gates,norm", 0, 0, {"proj", "gates", "norm"}},
         // Drafter head vocabulary prefix in ids (0: full vocabulary); runs ceil(N / chunk_vocab) lm_head chunks.
@@ -1075,6 +1078,9 @@ void Config::finish() {
     }
     if (entries_.at("qwen4.gr.deferred_norm").value.get<bool>() && !entries_.at("qwen4.gr.fused").value.get<bool>()) {
         throw ConfigError("qwen4.gr.deferred_norm", "requires qwen4.gr.fused=true");
+    }
+    if (entries_.at("qwen4.qsa.score_fp32").value.get<bool>() && !entries_.at("qwen4.qsa.fused").value.get<bool>()) {
+        throw ConfigError("qwen4.qsa.score_fp32", "requires qwen4.qsa.fused=true");
     }
     if (entries_.at("qwen4.dense_reordered").value.get<bool>() &&
         !entries_.at("qwen4.dense_stream").value.get<bool>()) {

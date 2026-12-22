@@ -68,9 +68,10 @@ Here a request is one `generate`, `score`, `count`, `cancel` or Prompt Cache com
 ```
 
 - **Score probes** (`score.probe`): attaches a read-only capture only on Score Windows intersecting `probe.positions` (unprobed windows stay traced) and reads GDN state at request end, leaving `score` events and engine numerics unchanged. Any violation or unknown key in `probe` is `bad_request`; any filesystem error creating `dir` or writing files ends the request with `finish_reason` `error` (`backend_error`, fatal exit 4). Written files in `probe.dir` (little-endian raw binary arrays plus `manifest.json`):
-  - `manifest.json`: JSON object with sorted keys `version` (`1`), `positions` (`[int, ...]`), `qsa_layers` (`[int, ...]`), `moe_layers` (`[int, ...]`), `gdn_layers` (`[int, ...]`), `score_widths` (`{"<pos>": int, ...}`), and `files` (sorted relative filenames of the binary arrays).
+  - `manifest.json`: JSON object with sorted keys `version` (`1`), `positions` (`[int, ...]`), `qsa_layers` (`[int, ...]`), `moe_layers` (`[int, ...]`), `gdn_layers` (`[int, ...]`), `score_widths` (`{"<pos>": int, ...}`), and `files` (sorted relative filenames of the binary arrays; one score file per QSA layer and probed position).
   - `qsa_l<L>_p<pos>.picks.u32`: `uint32[512]` session-local block indices (`0xFFFFFFFF` pad past visible blocks) per QSA layer `L` and probed `pos`.
-  - `qsa_l<L>_p<pos>.scores.bf16`: `uint16[W]` raw bf16 bits (`W = score_widths[str(pos)]`, columns `[0, ceil32(kv_len))`, `−inf` past visible blocks) per QSA layer `L` and probed `pos`.
+  - `qsa_l<L>_p<pos>.scores.bf16`: `uint16[W]` raw bf16 bits (`W = score_widths[str(pos)]`, columns `[0, ceil32(kv_len))`, `−inf` past visible blocks) per QSA layer `L` and probed `pos` when scores are BF16 (default, or `qwen4.qsa.score_fp32=false`).
+  - `qsa_l<L>_p<pos>.scores.f32`: `float32[W]` little-endian values (same `W`, columns and `−inf` masking) per QSA layer `L` and probed `pos` when `qwen4.qsa.score_fp32=true` on fused Backbone decode; `manifest.json` lists exactly one of `.scores.bf16` and `.scores.f32` per layer and position.
   - `router_l<L>_p<pos>.logits.f32`: `float32[256]` per MoE layer `L` and probed `pos`.
   - `gdn_l<L>.recurrent.f32`: `float32[32*128*128]` (`[32, 128, 128]`) and `gdn_l<L>.conv.f32`: `float32[3*8192]` (`[3, 8192]` oldest-first) per GDN layer `L`, captured once at request end.
 

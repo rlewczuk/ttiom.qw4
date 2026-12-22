@@ -468,15 +468,24 @@ TEST_SUITE("device") {
         };
         const auto run_fused_topk = [](const t::TopkCase& tc,
                                        bool allow_shortcut,
-                                       std::optional<std::uint32_t> live_rows = std::nullopt) -> QsaTopkRun {
-            std::vector<bfloat16> bf(tc.scores.size());
-            for (std::size_t j = 0; j < tc.scores.size(); ++j) {
-                bf[j] = bfloat16(t::round_to_bf16(tc.scores[j]));
-            }
-            const ttnn::Tensor x = ttnn::Tensor::from_vector(
-                bf,
-                spec(ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, tc.rows, tc.T})),
-                &device());
+                                       std::optional<std::uint32_t> live_rows = std::nullopt,
+                                       bool fp32_scores = false) -> QsaTopkRun {
+            const ttnn::Tensor x = [&] {
+                if (fp32_scores) {
+                    return ttnn::Tensor::from_vector(
+                        tc.scores,
+                        spec(ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, tc.rows, tc.T})),
+                        &device());
+                }
+                std::vector<bfloat16> bf(tc.scores.size());
+                for (std::size_t j = 0; j < tc.scores.size(); ++j) {
+                    bf[j] = bfloat16(t::round_to_bf16(tc.scores[j]));
+                }
+                return ttnn::Tensor::from_vector(
+                    bf,
+                    spec(ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, tc.rows, tc.T})),
+                    &device());
+            }();
             const ttnn::Tensor ranges = ttnn::Tensor::from_vector(
                 tc.windows,
                 spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({tc.rows, 2})),
@@ -564,6 +573,73 @@ TEST_SUITE("device") {
             t::TopkOrder::AscendingId);
         INFO(thr.error);
         CHECK(thr.ok);
+
+        // 5. FP32 scores: ties, masked/sentinels, Exit 3,521, live rows 1..4 and dispatch threshold.
+        {
+            const t::TopkCase tc = t::make_topk_tie_case();
+            const QsaTopkRun out = run_fused_topk(tc, true, std::nullopt, true);
+            const t::TopkCheckResult r = t::verify_topk_exact_set(tc, out.picks, false, t::TopkOrder::AscendingId);
+            INFO(r.error);
+            CHECK(r.ok);
+            CHECK(out.shortcut_rows + out.radix_rows == tc.rows);
+            CHECK(out.radix_rows > 0U);
+        }
+        {
+            const t::TopkCase tc = t::make_topk_masked_and_sentinel_case();
+            const QsaTopkRun out = run_fused_topk(tc, false, std::nullopt, true);
+            const t::TopkCheckResult r = t::verify_topk_exact_set(tc, out.picks, false, t::TopkOrder::AscendingId);
+            INFO(r.error);
+            CHECK(r.ok);
+            CHECK(out.shortcut_rows == 0U);
+            CHECK(out.radix_rows == tc.rows);
+        }
+        {
+            const t::TopkCase tc = t::make_topk_exit_3521_case();
+            const QsaTopkRun out = run_fused_topk(tc, true, std::nullopt, true);
+            const t::TopkCheckResult r = t::verify_topk_exact_set(tc, out.picks, false, t::TopkOrder::AscendingId);
+            INFO(r.error);
+            CHECK(r.ok);
+            CHECK(out.shortcut_rows + out.radix_rows == tc.rows);
+            CHECK(out.radix_rows > 0U);
+        }
+        {
+            const t::TopkCase base = t::make_topk_tie_case();
+            for (std::uint32_t m = 1U; m <= 4U; ++m) {
+                CAPTURE(m);
+                t::TopkCase tc = base;
+                for (std::uint32_t row = m; row < tc.rows; ++row) {
+                    tc.windows[2U * row] = 0U;
+                    tc.windows[(2U * row) + 1U] = 0U;
+                }
+                const QsaTopkRun out = run_fused_topk(tc, false, m, true);
+                const t::TopkCheckResult r = t::verify_topk_exact_set(tc, out.picks, false, t::TopkOrder::AscendingId);
+                INFO(r.error);
+                CHECK(r.ok);
+                CHECK(out.shortcut_rows == 0U);
+                CHECK(out.radix_rows == m);
+            }
+        }
+        const t::TopkCheckResult thr_fp32 = t::check_dispatch_threshold(
+            513U,
+            32U,
+            1024U,
+            "qsa_topk:shortcut",
+            "qsa_topk:radix",
+            [&](const t::TopkCase& tc) -> t::TopkDispatchOutcome {
+                const QsaTopkRun out = run_fused_topk(tc, true, 1U, true);
+                std::string tag = "qsa_topk:mixed";
+                if (out.shortcut_rows == 1U && out.radix_rows == 0U) {
+                    tag = "qsa_topk:shortcut";
+                } else if (out.shortcut_rows == 0U && out.radix_rows == 1U) {
+                    tag = "qsa_topk:radix";
+                }
+                return {.picks = out.picks, .kernel_tag = std::move(tag)};
+            },
+            t::kTopkK,
+            false,
+            t::TopkOrder::AscendingId);
+        INFO(thr_fp32.error);
+        CHECK(thr_fp32.ok);
     }
 }
 

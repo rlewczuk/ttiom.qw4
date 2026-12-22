@@ -327,6 +327,7 @@ public:
             R_, drafter_layer_.has_value(), kv_only_, env.qsa_fused, qsa32_, ix32_, state.format().dtype)),
         fused_4d_(qsa_fused_gather_enabled(
             R_, drafter_layer_.has_value(), kv_only_, env.qsa_fused, qsa32_, ix32_, state.format().dtype)),
+        score_fp32_(fused_4c_ && env.qsa_score_fp32),
         qsa_packed_(
             !drafter_layer_.has_value() && !kv_only_ && env.qsa_fused && qsa32_ && ix32_ &&
             state.format().dtype == ttnn::DataType::BFLOAT8_B),
@@ -439,7 +440,11 @@ public:
         if (!kv_only_) {
             if (fused_4c_) {
                 const auto T = static_cast<std::uint32_t>(state.pooled(0).logical_shape()[2]);
-                scores_ = zeros(d, ttnn::Shape({1, 1, R_, T}), bf16, ttnn::Layout::ROW_MAJOR);
+                scores_ = zeros(
+                    d,
+                    ttnn::Shape({1, 1, R_, T}),
+                    score_fp32_ ? ttnn::DataType::FLOAT32 : bf16,
+                    ttnn::Layout::ROW_MAJOR);
             } else {
                 weights_ = ttnn::Tensor::from_vector(
                     std::vector<bfloat16>(
@@ -1041,7 +1046,7 @@ private:
                 t.tensor(kKvLen),
                 t.tensor(kRowKvLen),
                 *scores_,
-                ops::QsaScanConfig{.fp32_scores = false},
+                ops::QsaScanConfig{.fp32_scores = score_fp32_},
                 live_rows);
             ops::qsa_topk(
                 *scores_,
@@ -1122,6 +1127,7 @@ private:
     bool kv_only_ = false;
     std::uint32_t R_;
     bool qsa32_, ix32_, fused_4c_, fused_4d_;
+    bool score_fp32_ = false;  // fused 4C decode with qwen4.qsa.score_fp32: FP32 score buffer and qsa_scan
     bool qsa_packed_ = false;
     bool qsa_fused_decode_ = false;
     ttnn::DataType att_dt_, ix_dt_;
@@ -1144,7 +1150,7 @@ private:
     ttnn::Tensor pool_sum_, pool16_;          // [R, 128] fp32, bf16
     ttnn::Tensor pooled_, pooled16_;          // the pooled keys normed and rotated (the indexer's dtype), bf16
     std::optional<ttnn::Tensor> weights_;     // [1,1,B,4] bf16: 1/√128; omitted on fused 4C decode
-    std::optional<ttnn::Tensor> scores_;      // [1,1,32,T] bf16 ROW_MAJOR; preallocated on fused 4C decode
+    std::optional<ttnn::Tensor> scores_;      // [1,1,32,T] ROW_MAJOR bf16 (or fp32 with score_fp32_); fused 4C decode
     std::optional<ttnn::Tensor> topk_stats_;  // [2] u32 ROW_MAJOR; allocated only when dispatch telemetry is enabled
     QsaSelectDispatchStats dispatch_stats_{};
     ttnn::Tensor picks_;                // [1,1,R,512] u32 ROW_MAJOR

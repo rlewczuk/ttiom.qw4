@@ -84,6 +84,7 @@ struct StageEnv {
     bool gr_fused = false;          // Recipe::gr_fused(): config.gr_fused && precision.hc
     bool gr_deferred_norm = false;  // Recipe::gr_deferred_norm(): config.gr_deferred_norm && gr_fused
     bool qsa_fused = false;         // Recipe::qsa_fused(): config.qsa_fused && bfp8_b KV && precision.{qsa,indexer}
+    bool qsa_score_fp32 = false;    // Recipe::qsa_score_fp32(): config.qsa_score_fp32 && qsa_fused
     GdnFuse gdn_fuse{};             // Recipe::gdn_fuse(): parsed qwen4.gdn_fuse parts
     // PERF § 6C host BF16 copy of lm_head.weight [vocab, hidden] when qwen4.head.shortlist_rescore != "off"; else
     // empty.

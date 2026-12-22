@@ -743,6 +743,7 @@ TEST_SUITE("host") {
         {
             const ttiom::dense::Config cfg;
             CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_fused());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_score_fp32());
         }
         // Enabled with bfp8_b KV and precision.{qsa,indexer} set.
         {
@@ -752,6 +753,44 @@ TEST_SUITE("host") {
             // Independent of hc and router precision flags.
             const Precision qsa_ix{.hc = false, .qsa = true, .indexer = true, .router = false};
             CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, qsa_ix).qsa_fused());
+        }
+        // qsa_score_fp32: gated on qsa_fused, refuses true without qsa_fused, falls back on bf16 KV/precision.
+        {
+            ttiom::dense::Config cfg;
+            cfg.qsa_fused = true;
+            cfg.qsa_score_fp32 = true;
+            CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_score_fp32());
+            const Precision qsa_ix{.hc = false, .qsa = true, .indexer = true, .router = false};
+            CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, qsa_ix).qsa_score_fp32());
+        }
+        {
+            ttiom::dense::Config cfg;
+            cfg.qsa_fused = false;
+            cfg.qsa_score_fp32 = true;
+            bool threw = false;
+            try {
+                (void)ttiom::models::qwen4::Recipe(gguf, cfg, all);
+            } catch (const std::invalid_argument& e) {
+                threw = true;
+                const std::string msg = e.what();
+                CHECK(msg.find("qwen4.qsa.score_fp32") != std::string::npos);
+                CHECK(msg.find("qwen4.qsa.fused") != std::string::npos);
+            }
+            CHECK(threw);
+        }
+        {
+            ttiom::dense::Config cfg;
+            cfg.qsa_fused = true;
+            cfg.qsa_score_fp32 = true;
+            cfg.kv_format = "bf16";
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_fused());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_score_fp32());
+            const Precision no_qsa{.hc = true, .qsa = false, .indexer = true, .router = true};
+            const Precision no_ix{.hc = true, .qsa = true, .indexer = false, .router = true};
+            cfg.kv_format = "bfp8_b";
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, no_qsa).qsa_score_fp32());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, no_ix).qsa_score_fp32());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, Precision{}).qsa_score_fp32());
         }
         // Fallback to false on kv_format=bf16.
         {

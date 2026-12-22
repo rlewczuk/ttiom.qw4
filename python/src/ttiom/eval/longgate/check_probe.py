@@ -52,20 +52,62 @@ def _bf16_ordered_and_valid(scores_u16: np.ndarray) -> tuple[np.ndarray, np.ndar
     return ordered, valid
 
 
-def exact_top512_from_scores(scores_u16: np.ndarray) -> np.ndarray:
-    """Compute exact top-512 block indices from raw bf16 scores (uint16).
+def _fp32_ordered_and_valid(scores_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Native float32 scores with a valid (finite or +inf, not -inf/NaN) mask."""
+    arr = np.asarray(scores_f32, dtype=np.float32)
+    if arr.ndim != 1:
+        raise ValueError(f"expected 1D float32 score array, got shape {arr.shape}")
+    valid = ~np.isnan(arr) & ~np.isneginf(arr)
+    return arr, valid
 
-    Orders by descending bf16 value with ties broken to the lower block index.
+
+def _resolve_score_dtype(scores: np.ndarray, dtype: str | None) -> str:
+    if dtype is not None:
+        if dtype not in ("bf16", "fp32"):
+            raise ValueError(f"unknown score dtype {dtype!r}; expected 'bf16' or 'fp32'")
+        return dtype
+    arr = np.asarray(scores)
+    if np.issubdtype(arr.dtype, np.floating):
+        return "fp32"
+    if arr.dtype == np.uint16:
+        return "bf16"
+    raise ValueError(f"cannot infer score dtype from array dtype {arr.dtype}")
+
+
+def _score_ordered_and_valid(scores: np.ndarray, dtype: str | None) -> tuple[np.ndarray, np.ndarray, str]:
+    resolved = _resolve_score_dtype(scores, dtype)
+    if resolved == "fp32":
+        ordered, valid = _fp32_ordered_and_valid(scores)
+    else:
+        ordered, valid = _bf16_ordered_and_valid(scores)
+    return ordered, valid, resolved
+
+
+def _float32_to_bf16_bits(scores_f32: np.ndarray) -> np.ndarray:
+    """Round float32 values to bf16 uint16 (nearest even), for baseline ULP diagnostics."""
+    u = np.asarray(scores_f32, dtype=np.float32).view(np.uint32)
+    lsb = (u >> np.uint32(16)) & np.uint32(1)
+    rounded = u + np.uint32(0x7FFF) + lsb
+    return (rounded >> np.uint32(16)).astype(np.uint16)
+
+
+def exact_top512_from_scores(scores: np.ndarray, dtype: str | None = None) -> np.ndarray:
+    """Compute exact top-512 block indices from native bf16 (uint16) or fp32 scores.
+
+    Orders by descending value with ties broken to the lower block index.
     `-inf` and NaN are excluded; if fewer than 512 valid blocks exist, remaining slots are padded with `0xFFFFFFFF`.
     """
-    ordered, valid = _bf16_ordered_and_valid(scores_u16)
+    ordered, valid, resolved = _score_ordered_and_valid(scores, dtype)
     valid_idx = np.flatnonzero(valid).astype(np.uint64)
     if valid_idx.size == 0:
         return np.full(QSA_TOP_K, QSA_PICK_PAD, dtype=np.uint32)
 
-    desc_score = (_BF16_MAX_ORD - ordered[valid_idx]).astype(np.uint64)
-    keys = (desc_score << np.uint64(32)) | valid_idx
-    order = np.argsort(keys, kind="quicksort")
+    if resolved == "fp32":
+        order = np.lexsort((valid_idx, -ordered[valid_idx]))
+    else:
+        desc_score = (_BF16_MAX_ORD - ordered[valid_idx]).astype(np.uint64)
+        keys = (desc_score << np.uint64(32)) | valid_idx
+        order = np.argsort(keys, kind="quicksort")
     top = valid_idx[order[:QSA_TOP_K]].astype(np.uint32)
     if top.size == QSA_TOP_K:
         return top
@@ -74,12 +116,12 @@ def exact_top512_from_scores(scores_u16: np.ndarray) -> np.ndarray:
     return out
 
 
-def check_qsa_self_consistency(picks_u32: np.ndarray, scores_u16: np.ndarray) -> bool:
-    """Return True iff `picks_u32` is a valid exact top-512 set of `scores_u16` (any tie-break at the 512th score)."""
+def check_qsa_self_consistency(picks_u32: np.ndarray, scores: np.ndarray, dtype: str | None = None) -> bool:
+    """Return True iff `picks_u32` is a valid exact top-512 set of native scores (any tie-break at the 512th)."""
     picks = np.asarray(picks_u32, dtype=np.uint32)
     if picks.ndim != 1 or picks.size != QSA_TOP_K:
         return False
-    ordered, valid = _bf16_ordered_and_valid(scores_u16)
+    ordered, valid, _ = _score_ordered_and_valid(scores, dtype)
     valid_count = int(np.count_nonzero(valid))
     expected_count = min(QSA_TOP_K, valid_count)
     run_nonpad = picks[picks != QSA_PICK_PAD]
@@ -97,7 +139,7 @@ def check_qsa_self_consistency(picks_u32: np.ndarray, scores_u16: np.ndarray) ->
     if valid_count <= QSA_TOP_K:
         return True
     valid_ordered = ordered[valid]
-    s_512 = int(np.partition(valid_ordered, valid_ordered.size - QSA_TOP_K)[-QSA_TOP_K])
+    s_512 = np.partition(valid_ordered, valid_ordered.size - QSA_TOP_K)[-QSA_TOP_K]
     picked_scores = ordered[unique_run]
     if not bool(np.all(picked_scores >= s_512)):
         return False
@@ -109,9 +151,10 @@ def check_qsa_self_consistency(picks_u32: np.ndarray, scores_u16: np.ndarray) ->
 def compare_qsa_picks(
     run_picks_u32: np.ndarray,
     base_picks_u32: np.ndarray,
-    base_scores_u16: np.ndarray,
+    base_scores: np.ndarray,
+    base_dtype: str | None = None,
 ) -> dict[str, Any]:
-    """Compare run vs baseline QSA picks and classify swapped keys using baseline bf16 score ULPs."""
+    """Compare run vs baseline QSA picks and classify swapped keys using baseline BF16 score ULPs."""
     run_picks = np.asarray(run_picks_u32, dtype=np.uint32)
     base_picks = np.asarray(base_picks_u32, dtype=np.uint32)
     s_run = {int(x) for x in run_picks if int(x) != QSA_PICK_PAD}
@@ -127,6 +170,8 @@ def compare_qsa_picks(
     if not swapped:
         return {"overlap": overlap, "near_tie_flips": 0, "non_near_tie_flips": 0}
 
+    resolved = _resolve_score_dtype(base_scores, base_dtype)
+    base_scores_u16 = _float32_to_bf16_bits(base_scores) if resolved == "fp32" else base_scores
     base_ordered, base_valid = _bf16_ordered_and_valid(base_scores_u16)
     valid_ordered = base_ordered[base_valid]
     if valid_ordered.size < QSA_TOP_K:
@@ -257,6 +302,34 @@ def _read_f32(path: Path) -> np.ndarray:
     return np.fromfile(path, dtype="<f4")
 
 
+def _resolve_score_file(probe_dir: Path, manifest: Mapping[str, Any], layer: int, pos: int) -> tuple[Path, str, int]:
+    """Resolve and validate one QSA score file from the run's own manifest files list."""
+    base = f"qsa_l{layer}_p{pos}"
+    files = set(manifest.get("files", []))
+    candidates = [base + ".scores.bf16", base + ".scores.f32"]
+    present = [name for name in candidates if name in files]
+    if len(present) != 1:
+        raise ValueError(
+            f"probe manifest for layer {layer} pos {pos} must list exactly one score file "
+            f"({', '.join(candidates)}), found {present}"
+        )
+    name = present[0]
+    dtype = "fp32" if name.endswith(".f32") else "bf16"
+    widths = manifest.get("score_widths", {})
+    width = widths.get(str(pos)) if isinstance(widths, Mapping) else None
+    if not isinstance(width, int) or isinstance(width, bool) or width <= 0:
+        raise ValueError(f"probe manifest score_widths[{str(pos)!r}] must be a positive integer, got {width!r}")
+    path = probe_dir / name
+    if not path.is_file():
+        raise ValueError(f"probe score file listed in manifest not found: {path}")
+    elem_bytes = 4 if dtype == "fp32" else 2
+    expected = width * elem_bytes
+    size = path.stat().st_size
+    if size != expected:
+        raise ValueError(f"probe score file {name} has {size} bytes, expected {expected} ({width} {dtype} elements)")
+    return path, dtype, width
+
+
 def compare_probe_dirs(run_dir: Path, base_dir: Path | None) -> dict[str, Any]:
     """Analyze a run probe directory and (when `base_dir` is given) compare it against the baseline."""
     run_manifest = _load_probe_manifest(run_dir)
@@ -298,18 +371,22 @@ def compare_probe_dirs(run_dir: Path, base_dir: Path | None) -> dict[str, Any]:
         layer_self_ok = True
         for pos in positions:
             picks_name = f"qsa_l{layer}_p{pos}.picks.u32"
-            scores_name = f"qsa_l{layer}_p{pos}.scores.bf16"
             run_picks = _read_u32(run_dir / picks_name)
-            run_scores = _read_u16(run_dir / scores_name)
-            self_ok = check_qsa_self_consistency(run_picks, run_scores)
+            run_scores_path, run_scores_dtype, _ = _resolve_score_file(run_dir, run_manifest, layer, pos)
+            run_scores = _read_f32(run_scores_path) if run_scores_dtype == "fp32" else _read_u16(run_scores_path)
+            self_ok = check_qsa_self_consistency(run_picks, run_scores, run_scores_dtype)
             layer_self_ok = layer_self_ok and self_ok
             all_qsa_self_ok = all_qsa_self_ok and self_ok
 
             pos_entry: dict[str, Any] = {"self_check_pass": self_ok}
             if base_dir is not None:
                 base_picks = _read_u32(base_dir / picks_name)
-                base_scores = _read_u16(base_dir / scores_name)
-                cmp = compare_qsa_picks(run_picks, base_picks, base_scores)
+                assert base_manifest is not None
+                base_scores_path, base_scores_dtype, _ = _resolve_score_file(base_dir, base_manifest, layer, pos)
+                base_scores = (
+                    _read_f32(base_scores_path) if base_scores_dtype == "fp32" else _read_u16(base_scores_path)
+                )
+                cmp = compare_qsa_picks(run_picks, base_picks, base_scores, base_scores_dtype)
                 pos_entry.update(cmp)
                 layer_overlaps.append(float(cmp["overlap"]))
                 all_overlaps.append(float(cmp["overlap"]))

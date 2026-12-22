@@ -593,9 +593,11 @@ TEST_SUITE("score") {
 
         // Emit out of layer order to verify manifest sorting.
         w.on_qsa_picks(7, 40, picks);
-        w.on_qsa_scores(7, 40, scores40);
+        w.on_qsa_scores(
+            7, 40, std::as_bytes(std::span<const std::uint16_t>(scores40)), ttiom::engine::ProbeScoreFormat::bf16);
         w.on_qsa_picks(3, 10, picks);
-        w.on_qsa_scores(3, 10, scores10);
+        w.on_qsa_scores(
+            3, 10, std::as_bytes(std::span<const std::uint16_t>(scores10)), ttiom::engine::ProbeScoreFormat::bf16);
         w.on_router_logits(5, 10, router);
         w.on_router_logits(0, 40, router);
         w.on_gdn(2, rec, conv);
@@ -644,6 +646,81 @@ TEST_SUITE("score") {
             f << "x";
         }
         CHECK_THROWS_AS(ttiom::engine::detail::ProbeWriter(file_path, {0}), std::runtime_error);
+    }
+
+    TEST_CASE("ProbeWriter writes FP32 scores as .scores.f32, keeps the manifest compatible, and validates input") {
+        const ttiom::test::TempDir tmp;
+        const std::filesystem::path dir = tmp.path("probe_f32");
+        ttiom::engine::detail::ProbeWriter w(dir, {10, 40});
+        namespace detail = ttiom::engine::detail;
+        const std::vector<std::uint32_t> picks(detail::kProbeQsaPicks, detail::kQsaPickPad);
+        const std::vector<std::uint16_t> scores10(32, 0x3F80);
+        std::vector<float> scores40(64, 1.5f);
+        scores40[7] = 2.25f;
+        scores40[63] = -3.5f;
+
+        w.on_qsa_picks(3, 10, picks);
+        w.on_qsa_scores(
+            3, 10, std::as_bytes(std::span<const std::uint16_t>(scores10)), ttiom::engine::ProbeScoreFormat::bf16);
+        w.on_qsa_picks(7, 40, picks);
+        w.on_qsa_scores(7, 40, std::as_bytes(std::span<const float>(scores40)), ttiom::engine::ProbeScoreFormat::fp32);
+        w.on_qsa_scores(3, 40, std::as_bytes(std::span<const float>(scores40)), ttiom::engine::ProbeScoreFormat::fp32);
+
+        const ttiom::protocol::FinalProbe summary = w.finish();
+        CHECK(summary.file_count == 6);  // 5 binary files + manifest.json
+
+        std::ifstream mf(dir / "manifest.json");
+        REQUIRE(mf.good());
+        const json m = json::parse(mf);
+        CHECK(m.at("version") == 1);
+        CHECK(m.at("positions") == json::array({10, 40}));
+        CHECK(m.at("qsa_layers") == json::array({3, 7}));
+        CHECK(m.at("score_widths") == json{{"10", 32}, {"40", 64}});
+        CHECK(
+            m.at("files") == json::array({
+                                 "qsa_l3_p10.picks.u32",
+                                 "qsa_l3_p10.scores.bf16",
+                                 "qsa_l3_p40.scores.f32",
+                                 "qsa_l7_p40.picks.u32",
+                                 "qsa_l7_p40.scores.f32",
+                             }));
+        CHECK(m.at("files").size() == 5);
+        CHECK(std::is_sorted(m.at("files").begin(), m.at("files").end()));
+        CHECK(std::filesystem::file_size(dir / "qsa_l3_p10.scores.bf16") == 32U * sizeof(std::uint16_t));
+        CHECK(std::filesystem::file_size(dir / "qsa_l3_p40.scores.f32") == 64U * sizeof(float));
+        std::ifstream f32in(dir / "qsa_l7_p40.scores.f32", std::ios::binary);
+        REQUIRE(f32in.good());
+        std::vector<float> got(64);
+        f32in.read(reinterpret_cast<char*>(got.data()), static_cast<std::streamsize>(got.size() * sizeof(float)));
+        CHECK(got == scores40);
+
+        // Width mismatch, misaligned/empty FP32, and format mismatch at one position are errors.
+        const std::vector<float> short_f32(33, 0.0f);
+        CHECK_THROWS_AS(
+            w.on_qsa_scores(
+                3, 10, std::as_bytes(std::span<const float>(short_f32)), ttiom::engine::ProbeScoreFormat::fp32),
+            std::runtime_error);
+        const std::vector<float> wide_f32(65, 0.0f);
+        CHECK_THROWS_AS(
+            w.on_qsa_scores(
+                3, 40, std::as_bytes(std::span<const float>(wide_f32)), ttiom::engine::ProbeScoreFormat::fp32),
+            std::runtime_error);
+        const std::vector<std::byte> odd_bytes(4 * sizeof(float) + 1, std::byte{0});
+        CHECK_THROWS_AS(w.on_qsa_scores(3, 40, odd_bytes, ttiom::engine::ProbeScoreFormat::fp32), std::runtime_error);
+        CHECK_THROWS_AS(w.on_qsa_scores(3, 40, {}, ttiom::engine::ProbeScoreFormat::fp32), std::runtime_error);
+        const std::vector<float> same_width_f32(32, 0.0f);
+        CHECK_THROWS_AS(
+            w.on_qsa_scores(
+                3, 10, std::as_bytes(std::span<const float>(same_width_f32)), ttiom::engine::ProbeScoreFormat::fp32),
+            std::runtime_error);
+        const std::vector<std::uint16_t> scores40_bf16(64, 0x3F80);
+        CHECK_THROWS_AS(
+            w.on_qsa_scores(
+                3,
+                40,
+                std::as_bytes(std::span<const std::uint16_t>(scores40_bf16)),
+                ttiom::engine::ProbeScoreFormat::bf16),
+            std::runtime_error);
     }
 
     TEST_CASE("score.probe scopes PointSink to intersecting windows, calls read_gdn_state, and emits final.probe") {

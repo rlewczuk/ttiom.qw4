@@ -94,6 +94,8 @@ struct Options {
     std::int64_t context = ttiom::dense::Config{}.context_length;
     bool zero_engram = false, jump = false;  // jump: --position-fill jump
     bool gr_deferred_norm = false;           // --gr-deferred-norm
+    bool qsa_fused = false;                  // --qsa-fused
+    bool qsa_score_fp32 = false;             // --qsa-score-fp32
     std::optional<std::string> gdn_fuse{};   // --gdn-fuse <val>; nullopt: Config default
     bool fused_experts = true;               // --fused-experts / --no-fused-experts
 };
@@ -197,6 +199,12 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
             args_seen.push_back(a);
         } else if (a == "--gr-deferred-norm") {
             options.gr_deferred_norm = true;
+            args_seen.push_back(a);
+        } else if (a == "--qsa-fused") {
+            options.qsa_fused = true;
+            args_seen.push_back(a);
+        } else if (a == "--qsa-score-fp32") {
+            options.qsa_score_fp32 = true;
             args_seen.push_back(a);
         } else if (a == "--gdn-fuse") {
             const std::string v = value();
@@ -320,6 +328,8 @@ tp::TargetOptions target_options() {
         .zero_engram = options.zero_engram,
         .jump = options.jump,
         .gr_deferred_norm = options.gr_deferred_norm,
+        .qsa_fused = options.qsa_fused,
+        .qsa_score_fp32 = options.qsa_score_fp32,
         .gdn_fuse = options.gdn_fuse,
         .fused_experts = options.fused_experts};
 }
@@ -797,6 +807,9 @@ TEST_CASE("segment_profile") {
     ttnn::MeshDevice& device = stack.device();
     auto& queue = device.mesh_command_queue(0);
     const double open_ms = ms_since(open_start);
+    config["qsa_fused"] = target->qsa_fused();
+    config["qsa_score_fp32"] = target->qsa_score_fp32();
+    write_json(r.out / "config.json", config);
 
     json segments = json::array();
     const auto order = ttiom::dense::segment_order(n_layers);
@@ -1077,6 +1090,8 @@ TEST_CASE("segment_profile") {
         std::cout << "segment_profile: fill " << filled.chunks << " chunks, " << filled.wall_ms << " ms, drains "
                   << filled.drain_ms << " ms, " << filled.report_bytes << " report bytes not recorded\n";
     }
+    config["qsa_fused"] = target->qsa_fused();
+    config["qsa_score_fp32"] = target->qsa_score_fp32();
     config["moe"] = target->moe_record();
     config["load_end"] = ttiom::test::qwen4::machine_state();
     write_json(r.out / "config.json", config);
@@ -1152,6 +1167,8 @@ int main(int argc, char** argv) {
             {"position_fill", options.jump ? "jump" : "prefill"},
             {"engram", options.zero_engram ? "zero" : "real"},
             {"gr_deferred_norm", options.gr_deferred_norm},
+            {"qsa_fused", options.qsa_fused},
+            {"qsa_score_fp32", options.qsa_score_fp32},
             {"gdn_fuse", options.gdn_fuse.value_or(ttiom::dense::Config{}.gdn_fuse)},
             {"profiler", options.profiler},
             {"tracy", options.tracy},

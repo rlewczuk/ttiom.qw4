@@ -422,6 +422,7 @@ public:
         picks_.clear();
         scores_.clear();
         score_widths_.clear();
+        score_fp32_.clear();
     }
     bool runs_layer(int) const override { return true; }
     void step_end() override {}
@@ -437,12 +438,21 @@ public:
             picks_[layer].assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(count));
         } else if (name == q::kQsaOwnScores) {
             const std::size_t width = tensor.logical_shape()[-1];
-            const auto raw = tensor.to_vector<bfloat16>();
             const std::size_t count = static_cast<std::size_t>(rows) * width;
-            REQUIRE(raw.size() >= count);
             std::vector<float> f(count);
-            for (std::size_t i = 0; i < count; ++i) {
-                f[i] = static_cast<float>(raw[i]);
+            if (tensor.dtype() == ttnn::DataType::FLOAT32) {
+                const auto raw = tensor.to_vector<float>();
+                REQUIRE(raw.size() >= count);
+                std::copy(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(count), f.begin());
+                score_fp32_[layer] = true;
+            } else {
+                REQUIRE(tensor.dtype() == ttnn::DataType::BFLOAT16);
+                const auto raw = tensor.to_vector<bfloat16>();
+                REQUIRE(raw.size() >= count);
+                for (std::size_t i = 0; i < count; ++i) {
+                    f[i] = static_cast<float>(raw[i]);
+                }
+                score_fp32_[layer] = false;
             }
             scores_[layer] = std::move(f);
             score_widths_[layer] = static_cast<std::uint32_t>(width);
@@ -452,11 +462,13 @@ public:
     const std::map<int, std::vector<std::uint32_t>>& picks() const { return picks_; }
     const std::map<int, std::vector<float>>& scores() const { return scores_; }
     const std::map<int, std::uint32_t>& score_widths() const { return score_widths_; }
+    const std::map<int, bool>& score_fp32() const { return score_fp32_; }
 
 private:
     std::map<int, std::vector<std::uint32_t>> picks_{};
     std::map<int, std::vector<float>> scores_{};
     std::map<int, std::uint32_t> score_widths_{};
+    std::map<int, bool> score_fp32_{};
 };
 
 struct StepSnapshot {
@@ -469,6 +481,7 @@ struct StepSnapshot {
     std::map<int, std::vector<std::uint32_t>> own_picks{};        // layer -> [rows, 512]; empty when traced
     std::map<int, std::vector<float>> own_scores{};               // layer -> [rows, W]; empty when traced
     std::map<int, std::uint32_t> score_widths{};                  // layer -> W
+    std::map<int, bool> score_fp32{};                             // layer -> scores are FLOAT32
     std::vector<std::pair<int, std::vector<t::QsaBytes>>> qsa{};  // (session, [kQsaLayers] QsaBytes)
 };
 
@@ -494,6 +507,7 @@ CompareResult verify_snapshot_self_consistency(const StepSnapshot& snap, int lay
             rel_picks[i] = abs_picks[i] - snap.score_col_lo;
         }
     }
+    const bool fp32_scores = snap.score_fp32.contains(layer) && snap.score_fp32.at(layer);
     const t::TopkCheckResult tr = t::verify_topk_exact_set(
         sit->second,
         snap.score_windows,
@@ -501,7 +515,7 @@ CompareResult verify_snapshot_self_consistency(const StepSnapshot& snap, int lay
         W,
         rel_picks,
         t::kTopkK,
-        true,
+        !fp32_scores,
         t::TopkOrder::AscendingId);
     if (!tr.ok) {
         return fail_cmp(std::string(label) + ": top-512 self-consistency failed: " + tr.error);
@@ -750,6 +764,7 @@ StepSnapshot run_step(
         snap.own_picks = probe.picks();
         snap.own_scores = probe.scores();
         snap.score_widths = probe.score_widths();
+        snap.score_fp32 = probe.score_fp32();
     }
     if (commit_session >= 0) {
         full.stack().commit(commit_session, commit_rows);
@@ -767,6 +782,7 @@ std::vector<StepSnapshot> run_fast_suite(bool qsa_fused) {
         .chunk_tokens = 2'048,
         .verify_rows = 4,
         .qsa_fused = qsa_fused,
+        .qsa_score_fp32 = false,  // unfused reference is BF16; keep both sides BF16 under TTIOM_QSA_SCORE_FP32
         .replay = true,
     });
     REQUIRE(full.recipe().qsa_fused() == qsa_fused);
@@ -1027,6 +1043,7 @@ std::vector<StepSnapshot> run_long_8k_suite(bool qsa_fused) {
         .context_length = 16'384,
         .chunk_tokens = 2'048,
         .qsa_fused = qsa_fused,
+        .qsa_score_fp32 = false,  // unfused reference is BF16; keep both sides BF16 under TTIOM_QSA_SCORE_FP32
         .replay = true,
     });
     REQUIRE(full.recipe().qsa_fused() == qsa_fused);

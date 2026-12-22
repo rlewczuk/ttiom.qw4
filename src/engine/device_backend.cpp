@@ -127,15 +127,30 @@ public:
             return;
         }
         if (is_scores) {
-            const auto vals = t.to_vector<bfloat16>();
-            std::vector<std::uint16_t> bits(width);
-            for (const auto& [row, pos] : targets_) {
-                check_span(row, vals.size());
-                const auto src = std::span<const bfloat16>(vals).subspan(row * width, width);
-                for (std::size_t c = 0; c < width; ++c) {
-                    bits[c] = std::bit_cast<std::uint16_t>(src[c]);
+            if (t.dtype() == ttnn::DataType::FLOAT32) {
+                const auto vals = t.to_vector<float>();
+                for (const auto& [row, pos] : targets_) {
+                    check_span(row, vals.size());
+                    const auto src = std::span<const float>(vals).subspan(row * width, width);
+                    const auto bytes =
+                        std::span<const std::byte>(reinterpret_cast<const std::byte*>(src.data()), src.size_bytes());
+                    sink_.on_qsa_scores(layer, pos, bytes, ProbeScoreFormat::fp32);
                 }
-                sink_.on_qsa_scores(layer, pos, bits);
+            } else if (t.dtype() == ttnn::DataType::BFLOAT16) {
+                const auto vals = t.to_vector<bfloat16>();
+                std::vector<std::uint16_t> bits(width);
+                for (const auto& [row, pos] : targets_) {
+                    check_span(row, vals.size());
+                    const auto src = std::span<const bfloat16>(vals).subspan(row * width, width);
+                    for (std::size_t c = 0; c < width; ++c) {
+                        bits[c] = std::bit_cast<std::uint16_t>(src[c]);
+                    }
+                    const auto bytes = std::span<const std::byte>(
+                        reinterpret_cast<const std::byte*>(bits.data()), bits.size() * sizeof(std::uint16_t));
+                    sink_.on_qsa_scores(layer, pos, bytes, ProbeScoreFormat::bf16);
+                }
+            } else {
+                throw std::runtime_error("ScoreProbePointSink: unexpected indexer.own_scores dtype");
             }
             return;
         }
@@ -218,6 +233,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.gr_fused = c.get_bool("qwen4.gr.fused");
     p.dense.gr_deferred_norm = c.get_bool("qwen4.gr.deferred_norm");
     p.dense.qsa_fused = c.get_bool("qwen4.qsa.fused");
+    p.dense.qsa_score_fp32 = c.get_bool("qwen4.qsa.score_fp32");
     p.dense.gdn_fuse = c.get_string("qwen4.gdn_fuse");
     p.dense.moe_fused_experts = c.get_bool("moe.fused_experts");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
@@ -421,7 +437,8 @@ std::string kv_identity(
     std::string_view gdn_fuse,
     bool moe_fused_experts,
     std::string_view fp32,
-    std::string_view dense_plan) {
+    std::string_view dense_plan,
+    bool qsa_score_fp32) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
     lines.reserve(main.shard_count() + 7);
@@ -454,6 +471,7 @@ std::string kv_identity(
     lines.push_back(std::string("gr_fused=") + (gr_fused ? "1" : "0"));
     lines.push_back(std::string("gr_deferred_norm=") + (gr_deferred_norm ? "1" : "0"));
     lines.push_back(std::string("qsa_fused=") + (qsa_fused ? "1" : "0"));
+    lines.push_back(std::string("qsa_score_fp32=") + (qsa_score_fp32 ? "1" : "0"));
     if (const std::string non_exact = models::qwen4::GdnFuse::parse(gdn_fuse).non_exact_str(); !non_exact.empty()) {
         lines.push_back("gdn_fuse=" + non_exact);
     }
@@ -1415,7 +1433,8 @@ private:
                 p_.dense.gdn_fuse,
                 p_.dense.moe_fused_experts,
                 p_.dense.fp32,
-                stack_->memory().dense_plan_digest);
+                stack_->memory().dense_plan_digest,
+                p_.dense.qsa_score_fp32);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),

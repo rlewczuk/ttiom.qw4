@@ -43,6 +43,7 @@ public:
     bool gr_fused() const { return gr_fused_; }
     bool gr_deferred_norm() const { return gr_deferred_norm_; }
     bool qsa_fused() const { return qsa_fused_; }
+    bool qsa_score_fp32() const { return qsa_score_fp32_; }
     bool moe_fast_path() const { return moe_fast_path_; }
     const RecipeOptions& options() const { return options_; }
     const dense::Weights& weights() const;  // std::logic_error before load
@@ -64,6 +65,7 @@ private:
     bool gr_fused_ = false;
     bool gr_deferred_norm_ = false;
     bool qsa_fused_ = false;
+    bool qsa_score_fp32_ = false;
     bool moe_fast_path_ = false;
     std::string head_shortlist_rescore_ = "off";
     dense::DensePolicy dense_policy_;

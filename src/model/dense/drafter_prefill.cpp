@@ -92,6 +92,7 @@ DrafterPrefill::DrafterPrefill(dense::ShapeEnv& shape, Recipe& recipe, Program& 
         .state = recipe.session_state(),
         .gr_fused = recipe.gr_fused(),
         .gr_deferred_norm = false,
+        .qsa_score_fp32 = false,
         .gdn_fuse = {}},
     eps_(static_cast<float>(recipe.args().rms_norm_eps)),
     hc32_(recipe.precision().hc),

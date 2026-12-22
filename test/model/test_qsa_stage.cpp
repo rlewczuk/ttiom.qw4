@@ -643,9 +643,14 @@ void breadth(const std::vector<int>& layers, const std::string& format, ttnn::Da
 
 std::vector<int> qsa_layers() { return {t::kQsaLayers.begin(), t::kQsaLayers.end()}; }
 
-t::Fixture& fused_stage_fixture(bool qsa_fused) {
+t::Fixture& fused_stage_fixture(bool qsa_fused, std::optional<bool> qsa_score_fp32 = std::nullopt) {
     return t::Fixture::get(
-        {.layers = {kLayer}, .top = false, .sessions = 1, .context_length = kSmallC, .qsa_fused = qsa_fused});
+        {.layers = {kLayer},
+         .top = false,
+         .sessions = 1,
+         .context_length = kSmallC,
+         .qsa_fused = qsa_fused,
+         .qsa_score_fp32 = qsa_fused ? qsa_score_fp32 : std::nullopt});
 }
 
 class OpDispatchLog final : public tt::tt_metal::IGraphProcessor {
@@ -958,9 +963,34 @@ TEST_SUITE("stage") {
         struct DispatchOutcome {
             std::shared_ptr<OpDispatchLog> log;
             q::QsaSelectDispatchStats stats;
+            std::optional<ttnn::DataType> probed_scores_dtype;
         };
-        const auto record_dispatch = [](bool qsa_fused, int R) -> DispatchOutcome {
-            t::Fixture& f = fused_stage_fixture(qsa_fused);
+        class ScoresDtypeSink final : public ttiom::dense::PointSink {
+        public:
+            explicit ScoresDtypeSink(ttiom::dense::PointSink& inner) : inner_(inner) {}
+            void step_begin(const ttiom::dense::Step& s) override { inner_.step_begin(s); }
+            bool runs_layer(int layer) const override { return inner_.runs_layer(layer); }
+            void step_end() override { inner_.step_end(); }
+            bool preserves_fused_path() const override { return inner_.preserves_fused_path(); }
+            bool wants(std::string_view name) const override { return inner_.wants(name); }
+            void at_point(
+                std::string_view name,
+                int layer,
+                ttnn::Tensor& t,
+                int rows,
+                const ttiom::dense::PointMap* map) override {
+                if (name == q::kQsaOwnScores) {
+                    scores_dtype = t.dtype();
+                }
+                inner_.at_point(name, layer, t, rows, map);
+            }
+            std::optional<ttnn::DataType> scores_dtype;
+
+        private:
+            ttiom::dense::PointSink& inner_;
+        };
+        const auto record_dispatch = [](bool qsa_fused, int R, bool score_fp32) -> DispatchOutcome {
+            t::Fixture& f = fused_stage_fixture(qsa_fused, score_fp32);
             t::Driver d(f, "s1", kLayer);
             const t::Golden& g = d.golden();
             load_golden(f, g, 0, 64);
@@ -970,6 +1000,7 @@ TEST_SUITE("stage") {
             StepRows row;
             row.add(g, 0, 64, R == t::kDecodeR ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill);
             std::shared_ptr<OpDispatchLog> recorded;
+            std::optional<ttnn::DataType> scores_dtype;
             d.run_step(row.step(), R, {"attn.y"}, [&](t::StepContext& c) {
                 q::Buffers& b = c.program.buffers();
                 const t::HostTensor<float> x = c.golden_padded("attn.x");
@@ -978,24 +1009,30 @@ TEST_SUITE("stage") {
                 if (b.handoff.qsa_reads_l1 && b.attn_x32_l1.has_value()) {
                     ttnn::to_memory_config(b.attn_x32, b.attn_x32_l1->memory_config(), std::nullopt, *b.attn_x32_l1);
                 }
+                ttiom::dense::PointSink* const prev = d.env(R).points;
+                ScoresDtypeSink sink(*prev);
+                d.env(R).points = &sink;
                 {
                     ScopedOpDispatchLog scope;
                     c.program.slots().qsa->run(kLayer);
                     recorded = scope.log;
                 }
+                d.env(R).points = prev;
+                scores_dtype = sink.scores_dtype;
                 c.point("attn.y", b.attn_y);
             });
             const q::QsaSelectDispatchStats stats = q::qsa_select_dispatch_stats(qsa_stage);
             q::enable_qsa_select_telemetry(qsa_stage, false);
             REQUIRE(recorded != nullptr);
-            return {.log = std::move(recorded), .stats = stats};
+            return {.log = std::move(recorded), .stats = stats, .probed_scores_dtype = scores_dtype};
         };
 
-        // Fused Backbone decode (R == 32): scan + topk + group gather + output gate, no legacy ops.
-        // Driver::run_step attaches EagerMode (probing=true, wants()=true), so qsa_proj runs while 4A+4B prep takes
-        // the eager internal-point fallback, and qsa_scan runs with qsa_topk taking the shortcut row.
-        {
-            const DispatchOutcome out = record_dispatch(true, t::kDecodeR);
+        // Fused Backbone decode (R == 32): scan + topk + group gather + output gate, no legacy ops, for both score
+        // dtypes. Driver::run_step attaches EagerMode (probing=true, wants()=true), so qsa_proj runs while 4A+4B prep
+        // takes the eager internal-point fallback, and qsa_scan runs with qsa_topk taking the shortcut row.
+        for (const bool score_fp32 : {false, true}) {
+            CAPTURE(score_fp32);
+            const DispatchOutcome out = record_dispatch(true, t::kDecodeR, score_fp32);
             CHECK(out.log->count("QsaProjDeviceOperation") == 1U);
             CHECK(out.log->count("QsaScanDeviceOperation") == 1U);
             CHECK(out.log->count("QsaTopkDeviceOperation") == 1U);
@@ -1011,11 +1048,13 @@ TEST_SUITE("stage") {
             CHECK(out.stats.topk_telemetry_enabled);
             CHECK(out.stats.topk_shortcut_rows == 1U);
             CHECK(out.stats.topk_radix_rows == 0U);
+            REQUIRE(out.probed_scores_dtype.has_value());
+            CHECK(*out.probed_scores_dtype == (score_fp32 ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16));
         }
 
-        // Unfused Backbone decode (R == 32): legacy scorer/topk + index_list + qsa_attention only.
+        // Unfused Backbone decode (R == 32): legacy scorer/topk + index_list + qsa_attention only (bf16 scores).
         {
-            const DispatchOutcome out = record_dispatch(false, t::kDecodeR);
+            const DispatchOutcome out = record_dispatch(false, t::kDecodeR, false);
             CHECK(out.log->count("QsaProjDeviceOperation") == 0U);
             CHECK(out.log->count("QsaPrepDeviceOperation") == 0U);
             CHECK(out.log->count("QsaIndexPrepDeviceOperation") == 0U);
@@ -1029,12 +1068,15 @@ TEST_SUITE("stage") {
             CHECK(out.stats.topk_path == q::QsaTopkPath::LegacyTopkLarge);
             CHECK(out.stats.legacy_scorer_steps == 1U);
             CHECK_FALSE(out.stats.topk_telemetry_enabled);
+            REQUIRE(out.probed_scores_dtype.has_value());
+            CHECK(*out.probed_scores_dtype == ttnn::DataType::BFLOAT16);
         }
 
         // Prefill chunk (R == 512) with qsa_fused=true: uses qsa_proj prefill over single-copy packed weights, and
-        // falls back to unfused prep + legacy scorer/topk + index_list + qsa_attention.
-        {
-            const DispatchOutcome out = record_dispatch(true, t::kChunkR);
+        // falls back to unfused prep + legacy scorer/topk + index_list + qsa_attention (bf16 scores either setting).
+        for (const bool score_fp32 : {false, true}) {
+            CAPTURE(score_fp32);
+            const DispatchOutcome out = record_dispatch(true, t::kChunkR, score_fp32);
             CHECK(out.log->count("QsaProjDeviceOperation") == 1U);
             CHECK(out.log->count("QsaPrepDeviceOperation") == 0U);
             CHECK(out.log->count("QsaIndexPrepDeviceOperation") == 0U);
@@ -1048,6 +1090,8 @@ TEST_SUITE("stage") {
             CHECK(out.stats.topk_path == q::QsaTopkPath::LegacyTopkLarge);
             CHECK(out.stats.legacy_scorer_steps == 1U);
             CHECK_FALSE(out.stats.topk_telemetry_enabled);
+            REQUIRE(out.probed_scores_dtype.has_value());
+            CHECK(*out.probed_scores_dtype == ttnn::DataType::BFLOAT16);
         }
     }
 
@@ -1066,8 +1110,8 @@ TEST_SUITE("stage") {
             return (after - before) * dram_banks;
         };
 
-        const auto measure_backbone_dram = [&](bool qsa_fused, int R) {
-            t::Fixture& f = fused_stage_fixture(qsa_fused);
+        const auto measure_backbone_dram = [&](bool qsa_fused, int R, bool score_fp32) {
+            t::Fixture& f = fused_stage_fixture(qsa_fused, score_fp32);
             t::Driver d(f, "s1", kLayer);
             q::StageEnv& env = d.program(R).env();
             const std::uint64_t before = td::alloc_totals(dev).dram;
@@ -1084,21 +1128,30 @@ TEST_SUITE("stage") {
             measure_tensor_dram(ttnn::Shape({1, 1, 32, 4}), ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
         const std::uint64_t scores_dram =
             measure_tensor_dram(ttnn::Shape({1, 1, 32, T}), ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR);
+        const std::uint64_t scores_fp32_dram =
+            measure_tensor_dram(ttnn::Shape({1, 1, 32, T}), ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR);
+        CHECK(scores_fp32_dram > scores_dram);
 
-        const std::uint64_t fused_32 = measure_backbone_dram(true, t::kDecodeR);
-        const std::uint64_t unfused_32 = measure_backbone_dram(false, t::kDecodeR);
-        CHECK(unfused_32 + scores_dram >= fused_32 + list_dram + weights_dram);
+        const std::uint64_t fused_32_bf16 = measure_backbone_dram(true, t::kDecodeR, false);
+        const std::uint64_t fused_32_fp32 = measure_backbone_dram(true, t::kDecodeR, true);
+        const std::uint64_t unfused_32 = measure_backbone_dram(false, t::kDecodeR, false);
+        CHECK_FALSE(fused_stage_fixture(true, false).recipe().qsa_score_fp32());
+        CHECK(fused_stage_fixture(true, true).recipe().qsa_score_fp32());
+        CHECK(unfused_32 + scores_dram >= fused_32_bf16 + list_dram + weights_dram);
+        CHECK(fused_32_fp32 >= fused_32_bf16 + (scores_fp32_dram - scores_dram));
 
-        // Prefill chunk (R == 512) still allocates list_ (and omits qp_/qk_pad_ when qsa_packed_ is active).
-        const std::uint64_t fused_512 = measure_backbone_dram(true, t::kChunkR);
-        const std::uint64_t unfused_512 = measure_backbone_dram(false, t::kChunkR);
+        // Prefill chunk (R == 512) still allocates list_ (and omits qp_/qk_pad_ when qsa_packed_ is active); scores_ is
+        // not allocated, so score_fp32 does not change its footprint.
+        const std::uint64_t fused_512 = measure_backbone_dram(true, t::kChunkR, false);
+        const std::uint64_t unfused_512 = measure_backbone_dram(false, t::kChunkR, false);
         CHECK(fused_512 <= unfused_512);
+        CHECK(measure_backbone_dram(true, t::kChunkR, true) == fused_512);
 
         // Drafter QSA at R == 32 uses unpacked Drafter weights (Recipe forces qsa_fused=false for Drafter), keeps
         // list_ and weights_, and omits scores_ even when env.qsa_fused == true.
-        t::Fixture& drafter_weights_fixture = fused_stage_fixture(false);
+        t::Fixture& drafter_weights_fixture = fused_stage_fixture(false, false);
         const auto measure_drafter_dram = [&](bool qsa_fused) {
-            t::Fixture& f = fused_stage_fixture(qsa_fused);
+            t::Fixture& f = fused_stage_fixture(qsa_fused, false);
             t::Driver d(f, "s1", kLayer);
             q::StageEnv& base = d.program(t::kDecodeR).env();
             q::SessionState drafter_state;
@@ -1118,6 +1171,7 @@ TEST_SUITE("stage") {
                 .gr_fused = base.gr_fused,
                 .gr_deferred_norm = base.gr_deferred_norm,
                 .qsa_fused = base.qsa_fused,
+                .qsa_score_fp32 = false,
                 .host_head_bf16 = base.host_head_bf16};
             const std::uint64_t before = td::alloc_totals(dev).dram;
             auto stage = q::make_drafter_qsa(env, kLayer, false);
@@ -1128,7 +1182,7 @@ TEST_SUITE("stage") {
         const std::uint64_t drafter_fused_32 = measure_drafter_dram(true);
         const std::uint64_t drafter_unfused_32 = measure_drafter_dram(false);
         CHECK(drafter_fused_32 == drafter_unfused_32);
-        CHECK(drafter_fused_32 + scores_dram >= fused_32 + list_dram + weights_dram);
+        CHECK(drafter_fused_32 + scores_dram >= fused_32_bf16 + list_dram + weights_dram);
     }
 
     TEST_CASE("qsa: fused 4D s1 layer 3 F2 passes bounds with index_overrides and matches unfused within Reordered") {
@@ -1595,6 +1649,7 @@ TEST_SUITE("full") {
             std::vector<float> scores;         // [rows, score_w]
             std::uint32_t score_w = 0;
             std::uint32_t score_lo = 0;
+            bool scores_fp32 = false;
             std::vector<float> attn_y;  // [rows, 2048]
             q::QsaSelectDispatchStats stats;
         };
@@ -1624,11 +1679,20 @@ TEST_SUITE("full") {
                     REQUIRE(raw.size() >= count);
                     picks.assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(count));
                 } else if (name == q::kQsaOwnScores) {
-                    const auto raw = tensor.to_vector<bfloat16>();
-                    REQUIRE(raw.size() >= count);
-                    scores.resize(count);
-                    for (std::size_t k = 0; k < count; ++k) {
-                        scores[k] = static_cast<float>(raw[k]);
+                    if (tensor.dtype() == ttnn::DataType::FLOAT32) {
+                        const auto raw = tensor.to_vector<float>();
+                        REQUIRE(raw.size() >= count);
+                        scores.assign(raw.begin(), raw.begin() + static_cast<std::ptrdiff_t>(count));
+                        scores_fp32 = true;
+                    } else {
+                        REQUIRE(tensor.dtype() == ttnn::DataType::BFLOAT16);
+                        const auto raw = tensor.to_vector<bfloat16>();
+                        REQUIRE(raw.size() >= count);
+                        scores.resize(count);
+                        for (std::size_t k = 0; k < count; ++k) {
+                            scores[k] = static_cast<float>(raw[k]);
+                        }
+                        scores_fp32 = false;
                     }
                     score_w = static_cast<std::uint32_t>(width);
                 }
@@ -1636,6 +1700,7 @@ TEST_SUITE("full") {
             std::vector<std::uint32_t> picks;
             std::vector<float> scores;
             std::uint32_t score_w = 0;
+            bool scores_fp32 = false;
         };
 
         const auto run_probed = [&](t::Driver& d, const std::vector<std::pair<int, std::int64_t>>& sp) -> ProbedRun {
@@ -1666,6 +1731,7 @@ TEST_SUITE("full") {
             out.picks = std::move(sink.picks);
             out.scores = std::move(sink.scores);
             out.score_w = sink.score_w;
+            out.scores_fp32 = sink.scores_fp32;
             int min_u = sp.front().first;
             for (const auto& [u, p] : sp) {
                 min_u = std::min(min_u, u);
@@ -1695,7 +1761,7 @@ TEST_SUITE("full") {
                     }
                 }
                 const t::TopkCheckResult chk = t::verify_topk_exact_set(
-                    r.scores, local_win, nrows, r.score_w, local_picks, t::kTopkK, true, order);
+                    r.scores, local_win, nrows, r.score_w, local_picks, t::kTopkK, !r.scores_fp32, order);
                 INFO(chk.error);
                 CHECK(chk.ok);
             };

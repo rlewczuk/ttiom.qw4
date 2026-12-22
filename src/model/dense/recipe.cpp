@@ -38,6 +38,7 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     gr_deferred_norm_(config.gr_deferred_norm && gr_fused_),
     qsa_fused_(
         config.qsa_fused && qsa_.format.dtype == ttnn::DataType::BFLOAT8_B && precision_.qsa && precision_.indexer),
+    qsa_score_fp32_(config.qsa_score_fp32 && qsa_fused_),
     moe_fast_path_(config.moe_fast_path),
     head_shortlist_rescore_(config.head_shortlist_rescore),
     dense_policy_(dense::parse_dense_policy(
@@ -50,6 +51,9 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     options_(std::move(options)) {
     if (config.gr_deferred_norm && !config.gr_fused) {
         throw std::invalid_argument("qwen4::Recipe: gr_deferred_norm requires gr_fused=true");
+    }
+    if (config.qsa_score_fp32 && !config.qsa_fused) {
+        throw std::invalid_argument("qwen4::Recipe: qwen4.qsa.score_fp32 requires qwen4.qsa.fused=true");
     }
     check_args(args_, config);
     if (head_shortlist_rescore_ != "off" && head_shortlist_rescore_ != "bfp8" && head_shortlist_rescore_ != "bfp4") {

@@ -203,6 +203,14 @@ FullStack::FullStack(const FullStackOptions& o) {
     if (o.qsa_fused.has_value()) {
         config_.qsa_fused = *o.qsa_fused;
     }
+    if (o.qsa_score_fp32.has_value()) {
+        config_.qsa_score_fp32 = *o.qsa_score_fp32;
+    } else if (config_.qsa_fused) {
+        const char* v = std::getenv("TTIOM_QSA_SCORE_FP32");  // NOLINT(concurrency-mt-unsafe): test fixture
+        if (v != nullptr && std::string_view(v) == "1") {
+            config_.qsa_score_fp32 = true;
+        }
+    }
     if (o.gdn_fuse.has_value()) {
         config_.gdn_fuse = *o.gdn_fuse;
     } else if (const char* v = std::getenv("TTIOM_GDN_FUSE"); v != nullptr) {  // NOLINT(concurrency-mt-unsafe): test

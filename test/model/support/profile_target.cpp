@@ -85,6 +85,8 @@ ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMo
         .context_length = o.context,
         .verify_rows = o.verify_rows,
         .gr_deferred_norm = o.gr_deferred_norm,
+        .qsa_fused = o.qsa_fused,
+        .qsa_score_fp32 = o.qsa_score_fp32,
         .gdn_fuse = o.gdn_fuse,
         .moe_fused_experts = o.fused_experts};
     fo.moe = [&](const GgufSet& model) -> ttiom::dense::MoeHook& {
@@ -179,6 +181,10 @@ void Qwen4Target::load(
     const std::int64_t h = std::min<std::int64_t>(history_, P);
     full_->engram().seed(session, P, ids.subspan(static_cast<std::size_t>(P - h), static_cast<std::size_t>(h)));
 }
+
+bool Qwen4Target::qsa_fused() const { return full_->recipe().qsa_fused(); }
+
+bool Qwen4Target::qsa_score_fp32() const { return full_->recipe().qsa_score_fp32(); }
 
 nlohmann::json Qwen4Target::moe_record() {
     const ttiom::MoeCounters c = kit_->step().counters();

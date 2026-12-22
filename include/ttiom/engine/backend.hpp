@@ -108,11 +108,15 @@ enum class PartKind : std::uint8_t { decode, score, prompt, verify };
 
 // Read-only probe sink for score requests (015-QW4-PERF/LONG-GATE/PROBE): receives per-position QSA picks/scores
 // and router logits during probed Score Windows, and per-layer GDN state at request end.
+enum class ProbeScoreFormat : std::uint8_t { bf16, fp32 };
+
 class ProbeSink {
 public:
     virtual ~ProbeSink() = default;
     virtual void on_qsa_picks(int layer, std::int64_t pos, std::span<const std::uint32_t> picks) = 0;
-    virtual void on_qsa_scores(int layer, std::int64_t pos, std::span<const std::uint16_t> scores) = 0;
+    // One score row: raw little-endian bf16 bits (ProbeScoreFormat::bf16) or little-endian float32 values (fp32).
+    virtual void on_qsa_scores(
+        int layer, std::int64_t pos, std::span<const std::byte> scores, ProbeScoreFormat format) = 0;
     virtual void on_router_logits(int layer, std::int64_t pos, std::span<const float> logits) = 0;
     virtual void on_gdn(int layer, std::span<const float> recurrent, std::span<const float> conv) = 0;
 };

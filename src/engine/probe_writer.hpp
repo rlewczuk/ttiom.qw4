@@ -42,7 +42,8 @@ public:
     ProbeWriter& operator=(const ProbeWriter&) = delete;
 
     void on_qsa_picks(int layer, std::int64_t pos, std::span<const std::uint32_t> picks) override;
-    void on_qsa_scores(int layer, std::int64_t pos, std::span<const std::uint16_t> scores) override;
+    void on_qsa_scores(
+        int layer, std::int64_t pos, std::span<const std::byte> scores, ProbeScoreFormat format) override;
     void on_router_logits(int layer, std::int64_t pos, std::span<const float> logits) override;
     void on_gdn(int layer, std::span<const float> recurrent, std::span<const float> conv) override;
 
@@ -58,6 +59,7 @@ private:
     std::set<int> moe_layers_;
     std::set<int> gdn_layers_;
     std::map<std::int64_t, std::size_t> score_widths_;
+    std::map<std::int64_t, ProbeScoreFormat> score_formats_;
     std::set<std::string> files_;
 };
 

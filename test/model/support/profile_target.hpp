@@ -81,6 +81,8 @@ struct TargetOptions {
     bool zero_engram = false;
     bool jump = false;                            // --position-fill jump
     bool gr_deferred_norm = false;                // --gr-deferred-norm
+    bool qsa_fused = false;                       // --qsa-fused
+    bool qsa_score_fp32 = false;                  // --qsa-score-fp32
     std::optional<std::string> gdn_fuse{};        // --gdn-fuse <val>; nullopt: Config default
     bool fused_experts = true;                    // --fused-experts / --no-fused-experts
     std::filesystem::path out{};                  // the run directory, for a target's own files
@@ -117,6 +119,9 @@ public:
     bool hands_over() const { return true; }
     std::uint64_t save(int session, std::int64_t P, const std::filesystem::path& file);
     void load(int session, std::int64_t P, const std::filesystem::path& file, std::span<const std::int32_t> ids);
+    // Effective settings from the opened Recipe (valid after open): qwen4.qsa.fused / qwen4.qsa.score_fp32.
+    bool qsa_fused() const;
+    bool qsa_score_fp32() const;
     // config.json's moe after the run: the MoE hook's counters; std::runtime_error when a check on them fails.
     nlohmann::json moe_record();
 

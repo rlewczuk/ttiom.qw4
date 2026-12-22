@@ -41,9 +41,15 @@ def _write_probe_dir(
     for layer in qsa_layers:
         for pos in positions:
             picks = np.asarray(qsa_picks[(layer, pos)], dtype="<u4")
-            scores = np.asarray(qsa_scores[(layer, pos)], dtype="<u2")
+            scores_in = np.asarray(qsa_scores[(layer, pos)])
+            if np.issubdtype(scores_in.dtype, np.floating):
+                scores = scores_in.astype("<f4")
+                s_suffix = ".scores.f32"
+            else:
+                scores = scores_in.astype("<u2")
+                s_suffix = ".scores.bf16"
             p_name = f"qsa_l{layer}_p{pos}.picks.u32"
-            s_name = f"qsa_l{layer}_p{pos}.scores.bf16"
+            s_name = f"qsa_l{layer}_p{pos}{s_suffix}"
             (probe_dir / p_name).write_bytes(picks.tobytes())
             (probe_dir / s_name).write_bytes(scores.tobytes())
             files.extend([p_name, s_name])
@@ -250,6 +256,183 @@ def test_compare_qsa_picks_overlap_and_near_tie_ulp_classification():
     far = check_probe.compare_qsa_picks(far_picks, base_picks, base_scores)
     assert far["overlap"] == pytest.approx(511 / 512)
     assert far["non_near_tie_flips"] >= 1
+
+
+def _rank512_fp32_tie_pair_scores() -> np.ndarray:
+    """520 FP32 scores where block 511 (2.0 + 1e-4) beats block 512 (2.0) in FP32 but ties in BF16."""
+    scores = np.empty(520, dtype=np.float32)
+    for i in range(511):
+        scores[i] = 1000.0 - float(i)
+    scores[511] = 2.0 + 1e-4
+    scores[512] = 2.0
+    scores[513] = -np.inf
+    scores[514] = np.nan
+    scores[515] = -np.inf
+    scores[516] = 0.5
+    scores[517] = 0.25
+    scores[518] = -1.0
+    scores[519] = 0.125
+    return scores
+
+
+def test_exact_top512_fp32_native_precision_and_cutoff_tie_set():
+    scores = _rank512_fp32_tie_pair_scores()
+    top = check_probe.exact_top512_from_scores(scores, "fp32")
+    assert top.dtype == np.uint32
+    assert list(top) == [*range(511), 511]
+
+    picks_true = np.array([*range(511), 511], dtype=np.uint32)
+    picks_wrong = np.array([*range(511), 512], dtype=np.uint32)
+    assert check_probe.check_qsa_self_consistency(picks_true, scores, "fp32") is True
+    assert check_probe.check_qsa_self_consistency(picks_wrong, scores, "fp32") is False
+
+    # In BF16 the pair is tied at the cutoff: both choices are valid there.
+    bf16_bits = _f32_to_bf16_u16(scores)
+    assert check_probe.check_qsa_self_consistency(picks_true, bf16_bits, "bf16") is True
+    assert check_probe.check_qsa_self_consistency(picks_wrong, bf16_bits, "bf16") is True
+    assert list(check_probe.exact_top512_from_scores(bf16_bits, "bf16")) == list(top)
+
+    # -inf and NaN excluded; fewer than 512 valid blocks pad with 0xFFFFFFFF.
+    small = np.array([1.0, -np.inf, 2.0, np.nan, 2.0], dtype=np.float32)
+    top_small = check_probe.exact_top512_from_scores(small, "fp32")
+    assert list(top_small[:3]) == [2, 4, 0]
+    assert np.all(top_small[3:] == QSA_PICK_PAD)
+
+    # All-equal FP32 scores: any 512 unique valid picks pass; a duplicate fails.
+    flat = np.ones(520, dtype=np.float32)
+    any_picks = np.arange(512, dtype=np.uint32)
+    assert check_probe.check_qsa_self_consistency(any_picks, flat, "fp32") is True
+    duplicate = any_picks.copy()
+    duplicate[511] = 0
+    assert check_probe.check_qsa_self_consistency(duplicate, flat, "fp32") is False
+
+
+def test_compare_probe_dirs_fp32_run_against_bf16_baseline_and_rank512_tie_pair(tmp_path: Path):
+    scores_f32 = _rank512_fp32_tie_pair_scores()
+    scores_bf16 = _f32_to_bf16_u16(scores_f32)
+    picks_fp32 = np.array([*range(511), 511], dtype=np.uint32)  # true FP32 winner
+    picks_bf16 = np.array([*range(511), 512], dtype=np.uint32)  # valid under the BF16 tie
+    logits = np.arange(16, 0, -1, dtype="<f4")
+    rec = np.array([3.0, 4.0], dtype="<f4")
+    conv = np.array([6.0, 8.0], dtype="<f4")
+    positions = [100, 105]
+
+    base_dir = _write_probe_dir(
+        tmp_path / "base",
+        positions=positions,
+        qsa_layers=[3],
+        moe_layers=[0],
+        gdn_layers=[0],
+        qsa_picks={(3, p): picks_bf16 for p in positions},
+        qsa_scores={(3, p): scores_bf16 for p in positions},
+        router_logits={(0, p): logits for p in positions},
+        gdn_recurrent={0: rec},
+        gdn_conv={0: conv},
+    )
+    run_dir = _write_probe_dir(
+        tmp_path / "run",
+        positions=positions,
+        qsa_layers=[3],
+        moe_layers=[0],
+        gdn_layers=[0],
+        qsa_picks={(3, p): picks_fp32 for p in positions},
+        qsa_scores={(3, p): scores_f32 for p in positions},
+        router_logits={(0, p): logits for p in positions},
+        gdn_recurrent={0: rec},
+        gdn_conv={0: conv},
+    )
+
+    res = check_probe.compare_probe_dirs(run_dir, base_dir)
+    assert res["qsa_self_check_pass"] is True
+    assert res["exact_equal"] is False
+    assert "qsa_l3_p100.scores.f32" in res["mismatched_files"]
+    assert "qsa_l3_p100.scores.bf16" in res["mismatched_files"]
+    assert res["qsa"]["mean_overlap"] == pytest.approx(511 / 512)
+    pos100 = res["qsa"]["by_layer"]["3"]["by_pos"]["100"]
+    assert pos100["self_check_pass"] is True
+    assert pos100["near_tie_flips"] == 2
+    assert pos100["non_near_tie_flips"] == 0
+
+    from ttiom.eval.longgate import verdicts
+
+    run_data = {"job": {"job": "run", "depths": {"128k": {"depth": 131_072, "probe_dir": str(run_dir)}}}}
+    base_data = {"job": {"job": "base", "depths": {"128k": {"depth": 131_072, "probe_dir": str(base_dir)}}}}
+    res_eval = check_probe.evaluate(run_data, base_data, "reduced", "numeric")
+    verdict, _ = verdicts.evaluate_verdict("numeric", {"e": res_eval})
+    assert verdict == "pass"
+
+    # Wrong FP32 pick (the BF16 tie partner) fails native self-check and Numeric.
+    bad_dir = _write_probe_dir(
+        tmp_path / "run_wrong",
+        positions=positions,
+        qsa_layers=[3],
+        moe_layers=[0],
+        gdn_layers=[0],
+        qsa_picks={(3, p): picks_bf16 for p in positions},
+        qsa_scores={(3, p): scores_f32 for p in positions},
+        router_logits={(0, p): logits for p in positions},
+        gdn_recurrent={0: rec},
+        gdn_conv={0: conv},
+    )
+    bad_run_data = {"job": {"job": "run", "depths": {"128k": {"depth": 131_072, "probe_dir": str(bad_dir)}}}}
+    res_bad = check_probe.evaluate(bad_run_data, base_data, "reduced", "numeric")
+    verdict_bad, rows_bad = verdicts.evaluate_verdict("numeric", {"e": res_bad})
+    assert verdict_bad == "fail"
+    assert [r["rule"] for r in rows_bad if not r["pass"]] == ["numeric.e.qsa_self_check"]
+
+
+def test_resolve_score_file_validation_errors(tmp_path: Path):
+    scores = _f32_to_bf16_u16(_rank512_fp32_tie_pair_scores())
+    picks = check_probe.exact_top512_from_scores(scores, "bf16")
+    logits = np.arange(16, 0, -1, dtype="<f4")
+    rec = np.array([3.0, 4.0], dtype="<f4")
+    conv = np.array([6.0, 8.0], dtype="<f4")
+    kwargs: dict[str, Any] = {
+        "positions": [100],
+        "qsa_layers": [3],
+        "moe_layers": [0],
+        "gdn_layers": [0],
+        "qsa_picks": {(3, 100): picks},
+        "qsa_scores": {(3, 100): scores},
+        "router_logits": {(0, 100): logits},
+        "gdn_recurrent": {0: rec},
+        "gdn_conv": {0: conv},
+    }
+    base = _write_probe_dir(tmp_path / "base", **kwargs)
+
+    # Truncated score file (size mismatch).
+    trunc = _write_probe_dir(tmp_path / "trunc", **kwargs)
+    (trunc / "qsa_l3_p100.scores.bf16").write_bytes((trunc / "qsa_l3_p100.scores.bf16").read_bytes()[:-2])
+    with pytest.raises(ValueError, match="bytes, expected"):
+        check_probe.compare_probe_dirs(trunc, base)
+
+    # Missing score file in manifest files list (neither format listed).
+    missing = _write_probe_dir(tmp_path / "missing", **kwargs)
+    mpath = missing / "manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest["files"] = [n for n in manifest["files"] if not n.startswith("qsa_l3_p100.scores.")]
+    mpath.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="exactly one score file"):
+        check_probe.compare_probe_dirs(missing, base)
+
+    # Both score formats listed for one layer/position.
+    both = _write_probe_dir(tmp_path / "both", **kwargs)
+    (both / "qsa_l3_p100.scores.f32").write_bytes(np.zeros(520, dtype="<f4").tobytes())
+    mpath = both / "manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest["files"] = sorted([*manifest["files"], "qsa_l3_p100.scores.f32"])
+    mpath.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="exactly one score file"):
+        check_probe.compare_probe_dirs(both, base)
+
+    # Missing score_widths entry.
+    no_width = _write_probe_dir(tmp_path / "no_width", **kwargs)
+    mpath = no_width / "manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    manifest["score_widths"] = {}
+    mpath.write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="score_widths"):
+        check_probe.compare_probe_dirs(no_width, base)
 
 
 def test_compare_router_logits_near_tie_boundary_and_tie_breaking():

@@ -334,6 +334,7 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
         .gr_fused = recipe.gr_fused(),
         .gr_deferred_norm = false,
         .qsa_fused = false,
+        .qsa_score_fp32 = false,
         .gdn_fuse = {}},
     eps_(static_cast<float>(recipe.args().rms_norm_eps)),
     h_in_rm_(zeros_rm(shape.device, kDrafterR, kStreams * kWidth)),

@@ -41,6 +41,7 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
         .gr_fused = recipe.gr_fused(),
         .gr_deferred_norm = recipe.gr_deferred_norm(),
         .qsa_fused = recipe.qsa_fused(),
+        .qsa_score_fp32 = recipe.qsa_score_fp32(),
         .gdn_fuse = recipe.gdn_fuse(),
         .host_head_bf16 = recipe.host_head_bf16(),
         .moe_fast_path = recipe.moe_fast_path()},
