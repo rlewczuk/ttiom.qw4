@@ -335,7 +335,8 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
         .gr_deferred_norm = false,
         .qsa_fused = false,
         .qsa_score_fp32 = false,
-        .gdn_fuse = {}},
+        .gdn_fuse = {},
+        .moe_fast_path = recipe.moe_fast_path()},
     eps_(static_cast<float>(recipe.args().rms_norm_eps)),
     h_in_rm_(zeros_rm(shape.device, kDrafterR, kStreams * kWidth)),
     pending_out_(zeros_rm(shape.device, kDrafterR, kStreams * kWidth)),
@@ -375,6 +376,11 @@ DrafterProgram::DrafterProgram(dense::ShapeEnv& shape, Recipe& recipe, Program& 
     tables_.add(kSaveOut, {r});
     tables_.add(kHeadRows, {r});
     tables_.add("live_rows", {1});
+    // Fast-path Drafter (015-QW4-PERF/MOE/DRAFTER-FAST): route_topk's live_rows gate needs 1 while the Drafter's
+    // "live_rows" keeps max_row + 1 for moe_hot/head, and active_row carries the single head's sparse dev_row.
+    tables_.add("active_row", {1});
+    tables_.add("route_live_rows", {1});
+    tables_.host("route_live_rows", 0)[0] = 1U;
 
     gr_read_attn_ = make_gr_read(
         env_,
@@ -468,6 +474,8 @@ void DrafterProgram::set_tables(const DrafterStepPlan& plan) {
         max_row = std::max(max_row, plan.head_rows[i]);
     }
     tables_.host("live_rows", 0)[0] = max_row >= 0 ? static_cast<std::uint32_t>(max_row + 1) : 0U;
+    tables_.host("active_row", 0)[0] = plan.head_rows.size() == 1 ? static_cast<std::uint32_t>(plan.head_rows[0]) : 0U;
+    tables_.host("route_live_rows", 0)[0] = 1U;
 
     const int sets = qsa_state_.sets();
     const int T = qsa_state_.tail_slots();
@@ -498,6 +506,8 @@ void DrafterProgram::set_fill_tables(const DecodeFillPlan& plan) {
         }
     }
     tables_.host("live_rows", 0)[0] = max_row >= 0 ? static_cast<std::uint32_t>(max_row + 1) : 0U;
+    tables_.host("active_row", 0)[0] = 0U;
+    tables_.host("route_live_rows", 0)[0] = 1U;
     const int sets = qsa_state_.sets();
     const int T = qsa_state_.tail_slots();
     const QsaTables q = qsa_tables_rows(plan.qsa_rows, kDrafterR, sets, qsa_state_.S(), T);

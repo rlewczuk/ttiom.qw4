@@ -99,6 +99,9 @@ TEST_CASE("FAST-PATH: MoeHook defaults leave a hook non-fast and allocation-free
     CHECK_NOTHROW(hook.enqueue_picks((std::uint64_t{1} << 39) | 1U));
     CHECK_NOTHROW(hook.cq0_finished());
     CHECK_NOTHROW(hook.drain_pending());
+    CHECK_FALSE(hook.drafter_step_begin(true));
+    CHECK_FALSE(hook.drafter_step_begin(false));
+    CHECK_NOTHROW(hook.drafter_enqueue_picks(0, 0));
 }
 
 TEST_CASE("FAST-PATH: is_fast_path mirrors fast_layer; bindings and picks_out are gated off on fakes or disabled") {

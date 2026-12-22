@@ -163,6 +163,14 @@ public:
     void enqueue_picks(std::uint64_t fast_layers_mask) override;
     void cq0_finished() override;
     void drain_pending() override;
+    // Drafter step (015-QW4-PERF/MOE/DRAFTER-FAST): consumes the previous Drafter picks (1-step lag), dirty-writes
+    // eligibility[40] on CQ0 when want && options.fast_path && !all_cold && fast_path_bindings(40), invalidates the
+    // Drafter compact table on a fast <-> host switch, and returns whether this Drafter step is device-routed.
+    bool drafter_step_begin(bool want) override;
+    // After D_H: one non-blocking 64 B CQ0 D2H of picks_out[40] for Session `session` at position `pos`
+    // (std::logic_error when the device seam has no Drafter picks DMA; a still-active pending record is consumed
+    // first).
+    void drafter_enqueue_picks(int session, std::uint64_t pos) override;
     // Sessions are 0..31 (docs/architecture.md § 8.1); one outside throws std::out_of_range, as in begin().
     // The Session starts a new request: its next row takes the next request number; its prompt rows and
     // counters(session) are dropped, without a tick. A Session whose first row in a step is at position 0 is reset too.

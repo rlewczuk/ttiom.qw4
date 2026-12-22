@@ -340,6 +340,19 @@ public:
             /*blocking=*/false);
         return true;
     }
+    bool copy_drafter_picks_out(std::span<std::byte> host) override {
+        constexpr std::size_t kRecordBytes = kPicksOutWords * sizeof(std::uint32_t);
+        if (host.size() != kRecordBytes) {
+            throw std::invalid_argument("RealDeviceWork::copy_drafter_picks_out: invalid host buffer size");
+        }
+        ttnn::copy_to_host(
+            device_.mesh_command_queue(0),
+            picks_out_,
+            host.data(),
+            tt::tt_metal::BufferRegion(static_cast<std::size_t>(kBackboneLayers) * kRecordBytes, kRecordBytes),
+            /*blocking=*/false);
+        return true;
+    }
     void write_slot_map_row(int layer, std::span<const std::uint16_t> row) override {
         if (layer < 0 || layer >= kBackboneLayers || row.size() != static_cast<std::size_t>(kSlotMapExperts)) {
             throw std::invalid_argument("RealDeviceWork::write_slot_map_row: invalid layer or row size");

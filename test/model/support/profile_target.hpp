@@ -63,6 +63,8 @@ public:
     void enqueue_picks(std::uint64_t mask) override { inner().enqueue_picks(mask); }
     void cq0_finished() override { inner().cq0_finished(); }
     void drain_pending() override { inner().drain_pending(); }
+    bool drafter_step_begin(bool want) override { return inner().drafter_step_begin(want); }
+    void drafter_enqueue_picks(int session, std::uint64_t pos) override { inner().drafter_enqueue_picks(session, pos); }
 
 private:
     ttiom::dense::MoeHook& inner() const {

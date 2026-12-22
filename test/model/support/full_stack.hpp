@@ -29,6 +29,10 @@ namespace ttiom::host {
 class ThreadPool;
 }
 
+namespace ttiom::perf {
+class Breakdown;
+}
+
 namespace ttiom::test::qwen4 {
 
 // Routed Experts zeroed: combine writes [1, 1, R, 2048] fp32 TILE zeros (Qwen4's width); cold_sum does nothing, so a
@@ -83,10 +87,11 @@ struct FullStackOptions {
     std::optional<bool> moe_fast_path{};      // dense::Config::moe_fast_path; nullopt: Config default (false)
     std::optional<bool> moe_fast_path_verify{};  // dense::Config::moe_fast_path_verify; nullopt: Config default (false)
     std::optional<int> drafter_head_vocab{};
-    std::filesystem::path model_path{};  // empty: TTIOM_MODEL
-    const GgufSet* drafter = nullptr;    // optional Drafter GgufSet (outlives FullStack)
-    bool drafter_fill = false;           // dense::Config::drafter_fill
-    bool replay = true;                  // dense::testing::set_replay after open
+    ttiom::perf::Breakdown* breakdown = nullptr;  // dense::Config::breakdown; null: none
+    std::filesystem::path model_path{};           // empty: TTIOM_MODEL
+    const GgufSet* drafter = nullptr;             // optional Drafter GgufSet (outlives FullStack)
+    bool drafter_fill = false;                    // dense::Config::drafter_fill
+    bool replay = true;                           // dense::testing::set_replay after open
     // The stack's MoE hook, made after the GgufSet opens and before LayerStack::open (it outlives the stack); empty:
     // the stack's own ZeroMoe.
     std::function<ttiom::dense::MoeHook&(const GgufSet&)> moe{};

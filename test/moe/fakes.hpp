@@ -111,6 +111,8 @@ struct World {
 
     // Configuration.
     std::uint16_t experts = 384;
+    int picks = kK;               // Backend::dims().picks
+    bool device_tensors = false;  // FakeDeviceWork exposes slot_map/eligibility/picks_out host tensors
     bool is_mxfp4 = false;
     std::function<int(int layer, int expert)> slot = [](int, int) { return -1; };
     std::uint64_t cache_bytes = 1'000'000;
@@ -201,6 +203,7 @@ struct World {
     std::vector<WritePicks> write_picks;
     std::vector<WritePicks> drafter_write_picks;
     std::vector<int> invalidated_compact;
+    std::vector<int> drafter_invalidated_compact;
     // FakeDeviceWork's Hot sums by address, as (R, chunk); FakeHot's enqueues with the Hot sum each wrote ((-1, -1):
     // another tensor).
     std::map<const ttnn::Tensor*, std::pair<int, int>> hot_sum_of;
@@ -214,7 +217,10 @@ struct World {
     bool picks_dma = false;
     std::vector<std::byte> picks_out = std::vector<std::byte>(40 * 64, std::byte{0});
     std::vector<const std::byte*> picks_copy_hosts;  // copy_picks_out's host landing buffer, per copy
-    std::map<int, std::vector<float>> staging;       // per R: the Cold staging's host mirror
+    // FakeDeviceWork's Drafter picks DMA (DRAFTER-FAST): picks_out[40, 0], one 64 B record copied per call.
+    std::vector<std::byte> drafter_picks_out = std::vector<std::byte>(64, std::byte{0});
+    std::vector<const std::byte*> drafter_picks_copy_hosts;
+    std::map<int, std::vector<float>> staging;  // per R: the Cold staging's host mirror
     std::vector<placement::Decisions> applied;
     std::vector<std::vector<cache::HostCopy>> applied_copies;  // FakeCache's apply, beside applied
     std::vector<placement::Decisions> host_applied;            // LoggingHost's apply

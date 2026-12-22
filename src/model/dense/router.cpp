@@ -128,14 +128,24 @@ public:
                 if (b->b_table.has_value()) {
                     b->b_table->clear_unused_rows = true;
                 }
+                // The Drafter (015-QW4-PERF/MOE/DRAFTER-FAST) has sparse head rows: its "live_rows" stays max_row +
+                // 1 for moe_hot/head, so its own tables select route_live_rows (1) and active_row (the head row).
+                // Backbone keeps "live_rows" and no active_row.
+                const bool has_active_row = env_.tables.contains("active_row");
+                const ttnn::Tensor& route_live = env_.tables.tensor(has_active_row ? "route_live_rows" : "live_rows");
+                std::optional<ttnn::Tensor> active_row;
+                if (has_active_row) {
+                    active_row = env_.tables.tensor("active_row");
+                }
                 ttiom::ops::route_topk(
                     probs_,
-                    env_.tables.tensor("live_rows"),
+                    route_live,
                     *b->slot_map,
                     *b->eligibility,
                     *b->picks_out,
                     b->b_table,
-                    {.layer = static_cast<std::uint32_t>(layer), .k = 8, .m_live_cap = 1});
+                    {.layer = static_cast<std::uint32_t>(layer), .k = 8, .m_live_cap = 1},
+                    active_row);
             }
         }
     }

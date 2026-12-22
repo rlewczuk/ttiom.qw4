@@ -166,6 +166,8 @@ public:
     void enqueue_picks(std::uint64_t mask) override { at().enqueue_picks(mask); }
     void cq0_finished() override { at().cq0_finished(); }
     void drain_pending() override { at().drain_pending(); }
+    bool drafter_step_begin(bool want) override { return at().drafter_step_begin(want); }
+    void drafter_enqueue_picks(int session, std::uint64_t pos) override { at().drafter_enqueue_picks(session, pos); }
 
 private:
     ttiom::dense::MoeHook& at() const { return chosen_ != nullptr ? *chosen_ : fallback_; }

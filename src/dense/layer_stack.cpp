@@ -327,9 +327,13 @@ Runtime::Runtime(
         drafter_iface = make_drafter_iface();
     }
     // Fast-path Layer device routing (015-QW4-PERF/MOE/FAST-PATH): each Backbone shape's stages reach the hook
-    // through StageEnv::moe for Router::run's route_topk call; the Drafter's own StageEnv keeps it null.
+    // through StageEnv::moe for Router::run's route_topk call; the Drafter's own StageEnv reaches it the same way
+    // for layer 40 (015-QW4-PERF/MOE/DRAFTER-FAST).
     for (auto& sp : shapes) {
         sp->program->env().moe = &moe;
+    }
+    if (drafter_program != nullptr) {
+        drafter_program->env().moe = &moe;
     }
     // The Prefill Sweep's store (docs/architecture.md § 4.4): W_max − 1 more chunk sets, before the hooks' prepare so
     // that MOE's "auto" budget sees them.
@@ -1120,6 +1124,8 @@ public:
 
         int min_row = kDecodeRows;
         int max_row = -1;
+        int head_session = -1;
+        std::uint64_t head_pos = 0;
         const std::size_t row_bytes = rt_.embedding->row_bytes();
         for (std::size_t pi = 0; pi < parts.size(); ++pi) {
             const CatchUp& p = parts[pi];
@@ -1140,6 +1146,8 @@ public:
                     std::span(rt_.drafter_e0_host).subspan(static_cast<std::size_t>(dev_row) * row_bytes, row_bytes));
                 if (p.draft) {
                     rt_.drafter_head_rows.push_back(dev_row);
+                    head_session = p.session;
+                    head_pos = static_cast<std::uint64_t>(pos);
                 }
                 part_last_row[pi] = dev_row;
                 part_last_pos[pi] = pos;
@@ -1159,11 +1167,13 @@ public:
                     std::span(rt_.drafter_e0_host).subspan(static_cast<std::size_t>(dev_row) * row_bytes, row_bytes));
             }
             const int last_r = p.first_row + p.rows - 1;
-            if (p.draft) {
-                rt_.drafter_head_rows.push_back(last_r);
-            }
             part_last_row[pi] = last_r;
             part_last_pos[pi] = rt_.last_step_info.row_pos[static_cast<std::size_t>(last_r)];
+            if (p.draft) {
+                rt_.drafter_head_rows.push_back(last_r);
+                head_session = p.session;
+                head_pos = static_cast<std::uint64_t>(part_last_pos[pi]);
+            }
         }
 
         const models::qwen4::DrafterStepPlan plan{
@@ -1172,7 +1182,7 @@ public:
             .head_rows = rt_.drafter_head_rows,
             .save_out = true,
             .from_session_pending = rt_.drafter_from_pending};
-        run_drafter_step(plan, min_row, max_row);
+        run_drafter_step(plan, min_row, max_row, head_session, head_pos);
 
         std::size_t head_idx = 0;
         for (std::size_t pi = 0; pi < parts.size(); ++pi) {
@@ -1205,15 +1215,19 @@ public:
             rt_.drafter_head_rows.clear();
             int min_row = kDecodeRows;
             int max_row = -1;
+            int head_session = -1;
+            std::uint64_t head_pos = 0;
             for (std::size_t i = 0; i < sessions.size(); ++i) {
                 const int s = sessions[i];
                 const auto& st = rt_.drafter_sessions[static_cast<std::size_t>(s)];
                 const int dev_row = st.last_row;
+                const std::int64_t pos = st.last_pos + (step_i - 1);
                 min_row = std::min(min_row, dev_row);
                 max_row = std::max(max_row, dev_row);
-                rt_.drafter_qsa_rows.push_back(
-                    models::qwen4::QsaRow{.row = dev_row, .session = s, .pos = st.last_pos + (step_i - 1)});
+                rt_.drafter_qsa_rows.push_back(models::qwen4::QsaRow{.row = dev_row, .session = s, .pos = pos});
                 rt_.drafter_head_rows.push_back(dev_row);
+                head_session = s;
+                head_pos = static_cast<std::uint64_t>(pos);
                 const std::size_t ci = static_cast<std::size_t>(step_i - 2);
                 const std::int32_t tok =
                     (ci < rt_.drafter_chain_tokens.size()) ? rt_.drafter_chain_tokens[ci] : out[(i * ku) + ci];
@@ -1227,7 +1241,7 @@ public:
                 .qsa_rows = rt_.drafter_qsa_rows,
                 .head_rows = rt_.drafter_head_rows,
                 .save_out = false};
-            run_drafter_step(plan, min_row, max_row);
+            run_drafter_step(plan, min_row, max_row, head_session, head_pos);
             for (std::size_t i = 0; i < sessions.size(); ++i) {
                 out[(i * ku) + static_cast<std::size_t>(step_i - 1)] =
                     static_cast<std::int32_t>(rt_.drafter_argmax_host[i]);
@@ -1236,13 +1250,21 @@ public:
     }
 
 private:
-    void run_drafter_step(const models::qwen4::DrafterStepPlan& plan, int min_row, int max_row) {
+    void run_drafter_step(
+        const models::qwen4::DrafterStepPlan& plan,
+        int min_row,
+        int max_row,
+        int head_session,
+        std::uint64_t head_pos) {
         Shape& dec = rt_.shape(kDecodeRows);
         auto& dp = *rt_.drafter_program;
         const int dlayer = dp.layer();
         const bool replay = replays(kDecodeRows, rt_.replay_on, rt_.sink != nullptr);
         dec.env.points = rt_.sink;
         dec.env.rows = max_row + 1;
+        const bool want_fast =
+            rt_.config.moe_fast_path && replay && rt_.sink == nullptr && rt_.drafter_head_rows.size() == 1;
+        const bool device_routed = rt_.moe.drafter_step_begin(want_fast);
 
         dp.set_tables(plan);
         dp.write_tables();
@@ -1257,6 +1279,18 @@ private:
 
         rt_.run_segment(dec, {.kind = SegmentId::Kind::D_A, .layer = dlayer}, replay);
         if (rt_.drafter_head_rows.empty()) {
+            return;
+        }
+        if (device_routed) {
+            // Fast-path Drafter (015-QW4-PERF/MOE/DRAFTER-FAST): route_topk in D_A wrote picks_out[40] and the G=8
+            // tables; skip staging readback and host routing, replay D_B v1, then enqueue the 64 B picks D2H before
+            // the blocking argmax readback whose FIFO order lands it.
+            rt_.run_segment(dec, {.kind = SegmentId::Kind::D_B, .layer = dlayer, .variant = 1}, replay);
+            rt_.run_segment(dec, {.kind = SegmentId::Kind::D_H, .layer = dlayer}, replay);
+            rt_.moe.drafter_enqueue_picks(head_session, head_pos);
+            dp.head().read_drafter_argmax(
+                std::span(rt_.drafter_argmax_host).first(static_cast<std::size_t>(dp.head_slots())));
+            rt_.moe.cq0_finished();
             return;
         }
         const int max_head = *std::max_element(rt_.drafter_head_rows.begin(), rt_.drafter_head_rows.end());
@@ -1294,6 +1328,7 @@ private:
         rt_.run_segment(dec, {.kind = SegmentId::Kind::D_H, .layer = dlayer}, replay);
         dp.head().read_drafter_argmax(
             std::span(rt_.drafter_argmax_host).first(static_cast<std::size_t>(dp.head_slots())));
+        rt_.moe.cq0_finished();
     }
 
     Runtime& rt_;

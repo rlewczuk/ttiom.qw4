@@ -466,6 +466,11 @@ public:
                 w_.hot_sum_of[&sums[c]] = {R, static_cast<int>(c)};
             }
         }
+        if (w_.device_tensors) {
+            slot_map_ = host_tensor(std::vector<std::uint16_t>(41 * 256, 0), {41, 256}, ttnn::DataType::UINT16);
+            eligibility_ = host_tensor(std::vector<std::uint32_t>(41, 0), {41}, ttnn::DataType::UINT32);
+            picks_out_ = host_tensor(std::vector<std::uint32_t>(41 * 16, 0), {41, 1, 16}, ttnn::DataType::UINT32);
+        }
     }
     ttnn::Tensor& hot_sum(int R, int chunk) override { return hot(R, chunk); }
     void zero_hot(int R, int chunk) override {
@@ -497,9 +502,9 @@ public:
         w_.add("wait_device");
         sleep_ms(w_.wait_device_ms);
     }
-    const ttnn::Tensor* slot_map() const override { return nullptr; }
-    const ttnn::Tensor* eligibility() const override { return nullptr; }
-    const ttnn::Tensor* picks_out() const override { return nullptr; }
+    const ttnn::Tensor* slot_map() const override { return w_.device_tensors ? &slot_map_ : nullptr; }
+    const ttnn::Tensor* eligibility() const override { return w_.device_tensors ? &eligibility_ : nullptr; }
+    const ttnn::Tensor* picks_out() const override { return w_.device_tensors ? &picks_out_ : nullptr; }
     bool copy_picks_out(std::span<std::byte> host) override {
         if (!w_.picks_dma) {
             return false;
@@ -508,6 +513,16 @@ public:
         REQUIRE(host.size() == w_.picks_out.size());
         w_.picks_copy_hosts.push_back(host.data());
         std::copy(w_.picks_out.begin(), w_.picks_out.end(), host.begin());
+        return true;
+    }
+    bool copy_drafter_picks_out(std::span<std::byte> host) override {
+        if (!w_.picks_dma) {
+            return false;
+        }
+        w_.add("copy_drafter_picks_out");
+        REQUIRE(host.size() == w_.drafter_picks_out.size());
+        w_.drafter_picks_copy_hosts.push_back(host.data());
+        std::copy(w_.drafter_picks_out.begin(), w_.drafter_picks_out.end(), host.begin());
         return true;
     }
     void write_slot_map_row(int layer, std::span<const std::uint16_t> row) override {
@@ -524,6 +539,14 @@ public:
     }
 
 private:
+    template <typename T>
+    static ttnn::Tensor host_tensor(std::vector<T> values, std::vector<std::uint32_t> shape, ttnn::DataType type) {
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape(std::move(shape)),
+            tt::tt_metal::TensorLayout(
+                type, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+        return ttnn::Tensor::from_vector(std::move(values), spec);
+    }
     ttnn::Tensor& hot(int R, int chunk) {
         std::vector<ttnn::Tensor>& sums = hot_.at(R);
         if (chunk < 0 || static_cast<std::size_t>(chunk) >= sums.size()) {
@@ -534,6 +557,7 @@ private:
 
     World& w_;
     std::map<int, std::vector<ttnn::Tensor>> hot_;  // per R, per chunk
+    ttnn::Tensor slot_map_, eligibility_, picks_out_;
 };
 
 // Logs "reader_submit".
@@ -734,6 +758,14 @@ public:
     }
     int variants(int) const override { return w_.drafter_hot_variants; }
     int variant(int) const override { return written_ ? w_.drafter_hot_variant : 0; }
+    void invalidate_compact(int layer) override { w_.drafter_invalidated_compact.push_back(layer); }
+    std::optional<ttiom::ops::RouteTopkBTable> compact_table(int, int variant) const override {
+        if (variant < 1 || variant >= w_.drafter_hot_variants) {
+            return std::nullopt;
+        }
+        ttiom::ops::RouteTopkBTable t;
+        return t;
+    }
     void enqueue(
         int layer,
         const SlotTensors&,
@@ -782,7 +814,9 @@ public:
         w_.hot_sums = chunk_sets;
         return std::make_unique<FakeDeviceWork>(w_, decode_rows, chunk_tokens, chunk_sets);
     }
-    placement::TraceDims dims() const override { return {.layers = kLayers, .experts = w_.experts, .picks = kK}; }
+    placement::TraceDims dims() const override {
+        return {.layers = kLayers, .experts = w_.experts, .picks = static_cast<std::uint16_t>(w_.picks)};
+    }
     bool is_mxfp4() const override { return w_.is_mxfp4; }
     std::vector<placement::Drive> drives() const override { return w_.drives; }
     placement::IoSnapshot io() override { return {.queued = w_.io_queued, .drive_rate_bps = w_.io_rates}; }
@@ -1096,7 +1130,8 @@ void drive(Driver& d, const dense::Step& s, std::span<const std::int64_t> pos) {
     d.variants.clear();
     const int rows = static_cast<int>(s.tokens.size());
     const int R = rows <= kDecodeRows ? kDecodeRows : kChunk;
-    const std::size_t n = static_cast<std::size_t>(rows) * kK;
+    const std::size_t k = d.world != nullptr ? static_cast<std::size_t>(d.world->picks) : kK;
+    const std::size_t n = static_cast<std::size_t>(rows) * k;
     std::vector<std::int32_t> p(n);
     std::vector<float> w(n);
     std::vector<bfloat16> x(static_cast<std::size_t>(rows) * kDim, bfloat16(1.0f));
@@ -1123,9 +1158,10 @@ void drive(Driver& d, const dense::Step& s, std::span<const std::int64_t> pos) {
             continue;  // a Fast-path Layer: device-routed, no host phases
         }
         for (int r = 0; r < rows; ++r) {
-            for (int j = 0; j < kK; ++j) {
-                p[(r * kK) + j] = d.picks(layer, pos[r], j);
-                w[(r * kK) + j] = d.weights ? d.weights(layer, pos[r], j) : pick_weight(j);
+            for (std::size_t j = 0; j < k; ++j) {
+                p[(static_cast<std::size_t>(r) * k) + j] = d.picks(layer, pos[r], static_cast<int>(j));
+                w[(static_cast<std::size_t>(r) * k) + j] =
+                    d.weights ? d.weights(layer, pos[r], static_cast<int>(j)) : pick_weight(static_cast<int>(j));
             }
             for (std::size_t a = 0; a < m; ++a) {
                 const auto [e, aw] = d.alternate(layer, pos[r], static_cast<int>(a));
@@ -1137,7 +1173,7 @@ void drive(Driver& d, const dense::Step& s, std::span<const std::int64_t> pos) {
             .step = s,
             .layer = layer,
             .rows = rows,
-            .k = kK,
+            .k = static_cast<int>(k),
             .picks = p,
             .weights = w,
             .x_host = [&x] { return std::span<const bfloat16>(x); },
@@ -1202,21 +1238,22 @@ void Driver::sweep(std::int64_t start_pos, int rows) {
     const int W = (rows + kChunk - 1) / kChunk;
     const auto first_row = [](int c) { return c * kChunk; };
     const auto rows_of = [&](int c) { return std::min(kChunk, rows - first_row(c)); };
-    std::vector<std::int32_t> p(static_cast<std::size_t>(kChunk) * kK);
+    const std::size_t k = world != nullptr ? static_cast<std::size_t>(world->picks) : kK;
+    std::vector<std::int32_t> p(static_cast<std::size_t>(kChunk) * k);
     std::vector<float> w(p.size());
     std::vector<bfloat16> x(static_cast<std::size_t>(kChunk) * kDim, bfloat16(1.0f));
     ttnn::Tensor out = host_tensor(kChunk);
     const auto input = [&](int layer, int c, bool picked) {
-        const auto n = picked ? static_cast<std::size_t>(rows_of(c)) * kK : 0;
+        const auto n = picked ? static_cast<std::size_t>(rows_of(c)) * k : 0;
         return dense::MoeInput{
             .step = s,
             .layer = layer,
             .rows = rows_of(c),
-            .k = kK,
+            .k = static_cast<int>(k),
             .picks = std::span<const std::int32_t>(p).first(n),
             .weights = std::span<const float>(w).first(n),
             .x_host = picked ? std::function<std::span<const bfloat16>()>(
-                                   [&x, n] { return std::span<const bfloat16>(x).first(n / kK * kDim); })
+                                   [&x, n, k] { return std::span<const bfloat16>(x).first(n / k * kDim); })
                              : std::function<std::span<const bfloat16>()>{},
             .chunk = c,
             .chunks = W,
@@ -1243,9 +1280,10 @@ void Driver::sweep(std::int64_t start_pos, int rows) {
             }
             for (int r = 0; r < rows_of(c); ++r) {
                 const std::int64_t pos = start_pos + first_row(c) + r;
-                for (int j = 0; j < kK; ++j) {
-                    p[(static_cast<std::size_t>(r) * kK) + j] = picks(layer, pos, j);
-                    w[(static_cast<std::size_t>(r) * kK) + j] = weights ? weights(layer, pos, j) : pick_weight(j);
+                for (std::size_t j = 0; j < k; ++j) {
+                    p[(static_cast<std::size_t>(r) * k) + j] = picks(layer, pos, static_cast<int>(j));
+                    w[(static_cast<std::size_t>(r) * k) + j] =
+                        weights ? weights(layer, pos, static_cast<int>(j)) : pick_weight(static_cast<int>(j));
                 }
                 for (std::size_t col = 0; this->x && col < kDim; ++col) {
                     x[(static_cast<std::size_t>(r) * kDim) + col] = bfloat16(this->x(first_row(c) + r, col));

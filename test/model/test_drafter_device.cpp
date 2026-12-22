@@ -9,6 +9,8 @@
 
 #include <doctest/doctest.h>
 
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +29,10 @@
 #include <tt-metalium/mesh_command_queue.hpp>
 #include <ttnn/graph/graph_consts.hpp>
 #include <ttnn/graph/graph_processor.hpp>
+#include <ttnn/operations/core/core.hpp>
+#include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
 #include "alloc_check.hpp"
 #include "dense/points.hpp"
@@ -39,7 +45,11 @@
 #include "qsa_state_io.hpp"
 #include "transients.hpp"
 #include "ttiom/dense/drafter.hpp"
+#include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/moe/drafter_experts.hpp"
+#include "ttiom/moe/moe_step.hpp"
+#include "ttiom/perf/breakdown.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
@@ -98,6 +108,9 @@ q::QsaState& qsa_state_of(tq::FullStack& fs) {
     return *qs;
 }
 
+// Defined beside the fast-path fixture below; keeps the two full-stack fixtures mutually exclusive.
+void reset_fast_drafter();
+
 // One 4-session FullStack with Drafter shared across the bitwise and allocation cases.
 struct SharedDrafter {
     std::shared_ptr<td::AllocationLog> log;
@@ -129,6 +142,7 @@ std::unique_ptr<SharedDrafter>& shared_drafter_slot() {
 SharedDrafter& shared_drafter() {
     auto& s = shared_drafter_slot();
     if (!s) {
+        reset_fast_drafter();
         s = std::make_unique<SharedDrafter>();
     }
     return *s;
@@ -700,6 +714,373 @@ std::vector<std::uint64_t> snapshot_backbone_counts(const ttiom::placement::Usag
     return out;
 }
 
+// Fast-path Drafter device fixture (015-QW4-PERF/MOE/DRAFTER-FAST): a real MoeStep over a backend whose DeviceWork
+// holds real device slot_map/eligibility/picks_out/hot_sum tensors with a non-blocking 64 B picks D2H, and whose
+// drafter_hot is a real HotExpertFfn (max_compact_buckets 1) over real DrafterExperts.
+struct FastCounters {
+    std::uint64_t write_picks = 0;
+    std::uint64_t invalidate_compact = 0;
+    std::uint64_t wait_device = 0;
+    std::uint64_t copy_drafter = 0;
+    std::uint64_t cq0_finished = 0;
+};
+
+FastCounters counter_delta(const FastCounters& a, const FastCounters& b) {
+    return {
+        .write_picks = a.write_picks - b.write_picks,
+        .invalidate_compact = a.invalidate_compact - b.invalidate_compact,
+        .wait_device = a.wait_device - b.wait_device,
+        .copy_drafter = a.copy_drafter - b.copy_drafter,
+        .cq0_finished = a.cq0_finished - b.cq0_finished};
+}
+
+template <typename T>
+ttnn::Tensor fast_dev_tensor(
+    std::vector<T> values, ttnn::Shape shape, ttnn::DataType dtype, ttnn::Layout layout = ttnn::Layout::ROW_MAJOR) {
+    const tt::tt_metal::TensorSpec spec(
+        shape, tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(layout), tt::tt_metal::MemoryConfig{}));
+    return ttnn::Tensor::from_vector(std::move(values), spec, &td::device());
+}
+
+class FastDeviceWork final : public ttiom::moe::DeviceWork {
+public:
+    FastDeviceWork(ttnn::MeshDevice& device, int decode_rows, int dim, FastCounters* counters) :
+        device_(device), counters_(counters) {
+        hot_sum_ = ttnn::zeros(
+            ttnn::Shape({1, 1, static_cast<std::uint32_t>(decode_rows), static_cast<std::uint32_t>(dim)}),
+            ttnn::DataType::FLOAT32,
+            ttnn::Layout::TILE,
+            std::ref(device_),
+            tt::tt_metal::MemoryConfig{});
+        std::vector<std::uint16_t> smap(41U * 256U, 0xFFFFU);
+        for (std::size_t e = 0; e < 256U; ++e) {
+            smap[(40U * 256U) + e] = static_cast<std::uint16_t>(e);
+        }
+        slot_map_ = fast_dev_tensor(std::move(smap), ttnn::Shape({41, 256}), ttnn::DataType::UINT16);
+        eligibility_ = fast_dev_tensor(std::vector<std::uint32_t>(41U, 0U), ttnn::Shape({41}), ttnn::DataType::UINT32);
+        picks_out_ = fast_dev_tensor(
+            std::vector<std::uint32_t>(41U * 16U, 0U), ttnn::Shape({41, 1, 16}), ttnn::DataType::UINT32);
+    }
+    ttnn::Tensor& hot_sum(int /*R*/, int /*chunk*/) override { return hot_sum_; }
+    void zero_hot(int /*R*/, int /*chunk*/) override {}
+    void write_cold(int /*R*/, int /*first_row*/, int /*rows*/, std::span<const float>) override {}
+    void combine(int /*R*/, int /*chunk*/, ttnn::Tensor&) override {}
+    void copy_hot(int /*R*/, int /*chunk*/, ttnn::Tensor& out) override { ttnn::copy(hot_sum_, out); }
+    void wait_device() override {
+        ++counters_->wait_device;
+        tt::tt_metal::distributed::Finish(device_.mesh_command_queue(0));
+    }
+    const ttnn::Tensor* slot_map() const override { return &slot_map_; }
+    const ttnn::Tensor* eligibility() const override { return &eligibility_; }
+    const ttnn::Tensor* picks_out() const override { return &picks_out_; }
+    bool copy_drafter_picks_out(std::span<std::byte> host) override {
+        ++counters_->copy_drafter;
+        constexpr std::size_t kRecordBytes = 16U * sizeof(std::uint32_t);
+        if (host.size() != kRecordBytes) {
+            throw std::invalid_argument("FastDeviceWork::copy_drafter_picks_out: invalid host buffer size");
+        }
+        ttnn::copy_to_host(
+            device_.mesh_command_queue(0),
+            picks_out_,
+            host.data(),
+            tt::tt_metal::BufferRegion(40U * kRecordBytes, kRecordBytes),
+            /*blocking=*/false);
+        return true;
+    }
+    void write_slot_map_row(int layer, std::span<const std::uint16_t> row) override {
+        if (layer < 0 || layer >= 40 || row.size() != 256U) {
+            throw std::invalid_argument("FastDeviceWork::write_slot_map_row: invalid layer or row size");
+        }
+        ttnn::copy_to_device(
+            device_.mesh_command_queue(0),
+            reinterpret_cast<const std::byte*>(row.data()),
+            slot_map_,
+            tt::tt_metal::BufferRegion(static_cast<std::size_t>(layer) * 512U, 512U));
+    }
+    void write_eligibility(std::span<const std::uint32_t> flags) override {
+        if (flags.size() != 41U) {
+            throw std::invalid_argument("FastDeviceWork::write_eligibility: invalid flags size");
+        }
+        ttnn::copy_to_device(
+            device_.mesh_command_queue(0), reinterpret_cast<const std::byte*>(flags.data()), eligibility_);
+    }
+
+private:
+    ttnn::MeshDevice& device_;
+    FastCounters* counters_;
+    ttnn::Tensor hot_sum_, slot_map_, eligibility_, picks_out_;
+};
+
+class FastDrafterHot final : public ttiom::moe::HotSeam {
+public:
+    FastDrafterHot(
+        ttnn::MeshDevice& device,
+        ttiom::moe::MoeShape shape,
+        ttiom::moe::HotKernel hot,
+        int max_rows,
+        FastCounters* counters) :
+        counters_(counters), ffn_(device, shape, hot, max_rows) {}
+    std::uint64_t scan_bytes(int) const override { return 0; }
+    std::uint64_t table_bytes(int) const override { return 0; }
+    void allocate_scan(std::span<const std::uint16_t> slots, int sets) override {
+        ffn_.allocate_scan(slots, sets, /*max_compact_buckets=*/1);
+    }
+    int write_picks(
+        int layer, int R, std::span<const ttiom::HotPick> picks, int set, std::uint64_t* bytes = nullptr) override {
+        ++counters_->write_picks;
+        return ffn_.write_picks(layer, R, picks, set, bytes);
+    }
+    int variants(int layer) const override { return ffn_.variants(layer); }
+    int variant(int layer) const override { return ffn_.variant(layer); }
+    void invalidate_compact(int layer) override {
+        ++counters_->invalidate_compact;
+        ffn_.invalidate_compact(layer);
+    }
+    std::optional<ttiom::ops::RouteTopkBTable> compact_table(int layer, int variant) const override {
+        if (variant < 1 || variant >= ffn_.variants(layer)) {
+            return std::nullopt;
+        }
+        return ffn_.compact_table(layer, variant);
+    }
+    void enqueue(
+        int layer,
+        const ttiom::SlotTensors& slots,
+        const ttnn::Tensor& x,
+        ttnn::Tensor& out,
+        int set,
+        int variant,
+        const ttnn::Tensor* live_rows = nullptr) override {
+        ffn_.enqueue(layer, slots, x, out, set, variant, live_rows);
+    }
+
+private:
+    FastCounters* counters_;
+    ttiom::HotExpertFfn ffn_;
+};
+
+class FastBackend final : public ttiom::moe::Backend {
+public:
+    FastBackend(const ttiom::moe::MoeShape& shape, FastCounters* counters) : shape_(shape), counters_(counters) {}
+    void bind(ttnn::MeshDevice& device) override { device_ = &device; }
+    ttiom::placement::TraceDims dims() const override {
+        return {
+            .layers = static_cast<std::uint16_t>(shape_.backbone_layers),
+            .experts = static_cast<std::uint16_t>(shape_.experts),
+            .picks = static_cast<std::uint16_t>(shape_.k)};
+    }
+    std::unique_ptr<ttiom::moe::HotSeam> make_hot(int) override { return std::make_unique<StubHot>(); }
+    std::unique_ptr<ttiom::moe::ColdSeam> make_cold(int) override { return std::make_unique<StubCold>(); }
+    std::unique_ptr<ttiom::moe::DeviceWork> make_device_work(int decode_rows, int, int) override {
+        return std::make_unique<FastDeviceWork>(*device_, decode_rows, shape_.dim, counters_);
+    }
+    ttiom::placement::CardBudget budgets() override {
+        const std::uint64_t slot_b = 100;
+        const std::uint64_t total =
+            slot_b * static_cast<std::uint64_t>(shape_.backbone_layers) * static_cast<std::uint64_t>(shape_.experts);
+        return {
+            .cache_bytes = total,
+            .slot_bytes = std::vector<std::uint64_t>(static_cast<std::size_t>(shape_.backbone_layers), slot_b)};
+    }
+    std::vector<ttiom::placement::Drive> drives() const override { return {}; }
+    ttiom::placement::IoSnapshot io() override { return {}; }
+    std::unique_ptr<ttiom::moe::CacheSeam> make_cache(const ttiom::placement::CardPlacement&) override {
+        return std::make_unique<StubCache>();
+    }
+    std::unique_ptr<ttiom::DrafterExperts> make_drafter(const GgufSet& source) override {
+        return std::make_unique<ttiom::DrafterExperts>(*device_, source, shape_);
+    }
+    std::unique_ptr<ttiom::moe::HotSeam> make_drafter_hot(
+        int decode_rows, const ttiom::DrafterExperts* drafter) override {
+        if (drafter == nullptr) {
+            return nullptr;
+        }
+        ttiom::moe::MoeShape single = shape_;
+        single.backbone_layers = 1;
+        single.drafter_layers = 0;
+        return std::make_unique<FastDrafterHot>(*device_, single, drafter->form().hot, decode_rows, counters_);
+    }
+    std::unique_ptr<ttiom::moe::ReaderSeam> make_reader() override { return std::make_unique<StubReader>(); }
+    std::unique_ptr<ttiom::moe::HostSeam> make_host(const ttiom::placement::HostBudget&) override {
+        return std::make_unique<StubHost>();
+    }
+
+private:
+    ttiom::moe::MoeShape shape_;
+    FastCounters* counters_;
+    ttnn::MeshDevice* device_ = nullptr;
+};
+
+class FastDrafterMoE final : public ttiom::dense::MoeHook {
+public:
+    FastDrafterMoE(const ttiom::moe::MoeShape& shape, const GgufSet& drafter, ttiom::perf::Breakdown* bd = nullptr) :
+        shape_(shape),
+        profile_(ttiom::placement::UsageProfile::load(
+            {.read_only = true,
+             .shipped_only = false,
+             .layers = static_cast<std::uint16_t>(shape.backbone_layers),
+             .experts = static_cast<std::uint16_t>(shape.experts),
+             .k = static_cast<std::uint32_t>(shape.k),
+             .drafter_layers = 1})) {
+        auto policy = ttiom::placement::make_policy(ttiom::placement::Config{});
+        ttiom::MoeOptions opt;
+        opt.drafter = &drafter;
+        opt.fast_path = true;
+        opt.breakdown = bd;
+        step_ = ttiom::moe::testing::make(
+            std::make_unique<FastBackend>(shape, &counters_), shape, std::move(policy), profile_, nullptr, opt);
+    }
+    void prepare(const ttiom::dense::Context& ctx) override {
+        zero_.prepare(ctx);
+        step_->prepare(ctx);
+    }
+    int variants(int layer) const override { return step_->variants(layer); }
+    bool is_fast_path(int layer) const override { return step_->is_fast_path(layer); }
+    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
+        return step_->fast_path_bindings(layer);
+    }
+    const ttnn::Tensor* picks_out_tensor() const override { return step_->picks_out_tensor(); }
+    void begin(const ttiom::dense::Step& s) override { step_->begin(s); }
+    int route(const ttiom::dense::MoeInput& in) override { return step_->route(in); }
+    void hot(const ttiom::dense::MoeDeviceInput& in) override {
+        if (in.layer == shape_.backbone_layers) {
+            step_->hot(in);
+        }
+    }
+    void cold(const ttiom::dense::MoeInput&) override {}
+    void cold_sum(const ttiom::dense::MoeInput&) override {}
+    void combine(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) override {
+        if (in.layer == shape_.backbone_layers) {
+            step_->combine(in, out);
+        } else {
+            zero_.combine(in, out);
+        }
+    }
+    void end(const ttiom::dense::Step& s) override { step_->end(s); }
+    void commit(int session, int rows) override { step_->commit(session, rows); }
+    bool drafter_step_begin(bool want) override { return step_->drafter_step_begin(want && !force_host); }
+    void drafter_enqueue_picks(int session, std::uint64_t pos) override { step_->drafter_enqueue_picks(session, pos); }
+    void enqueue_picks(std::uint64_t mask) override { step_->enqueue_picks(mask); }
+    void cq0_finished() override {
+        ++counters_.cq0_finished;
+        step_->cq0_finished();
+    }
+    void drain_pending() override { step_->drain_pending(); }
+
+    bool force_host = false;
+    const FastCounters& counters() const { return counters_; }
+    const ttiom::placement::UsageProfile& profile() const { return profile_; }
+    bool drafter_fast_layer() const { return step_->fast_layer(shape_.backbone_layers); }
+
+private:
+    ttiom::moe::MoeShape shape_;
+    tq::ZeroMoe zero_;
+    ttiom::placement::UsageProfile profile_;
+    FastCounters counters_;
+    std::unique_ptr<ttiom::MoeStep> step_;
+};
+
+std::vector<std::uint64_t> fast_row40(const ttiom::placement::UsageProfile& p) {
+    const auto c = p.counts(p.layers());
+    return {c.begin(), c.end()};
+}
+
+std::vector<std::uint64_t> u64_delta(const std::vector<std::uint64_t>& a, const std::vector<std::uint64_t>& b) {
+    std::vector<std::uint64_t> d(a.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        d[i] = a[i] - b[i];
+    }
+    return d;
+}
+
+std::vector<float> read_logits_slot(ttiom::dense::LayerStack& stack, int slot, int vocab) {
+    std::vector<float> out(static_cast<std::size_t>(vocab));
+    dt::read_drafter_logits(stack, slot, out);
+    return out;
+}
+
+bool qsa_bytes_equal(const tq::QsaBytes& a, const tq::QsaBytes& b) {
+    return a.k == b.k && a.v == b.v && a.pooled == b.pooled && a.tail == b.tail;
+}
+
+struct FastSequenceResult {
+    std::vector<std::int32_t> drafts;
+    std::vector<float> logits;
+    tq::QsaBytes qsa0;
+    tq::QsaBytes qsa1;
+    std::vector<std::uint64_t> row40_delta;
+};
+
+// The alternating sequence: single-Session sparse dev_row = 3 (device path), two-Session Drafter heads (host path,
+// fast -> host switch), then single-Session again (host -> fast switch).
+FastSequenceResult run_fast_sequence(tq::FullStack& fs, FastDrafterMoE& moe) {
+    auto& stack = fs.stack();
+    const int vocab = fs.recipe().args().vocab_size;
+    tq::clear_sessions(fs);
+    const std::vector<std::uint64_t> row40_before = fast_row40(moe.profile());
+    FastSequenceResult out;
+    auto append_logits = [&](int slots) {
+        for (int i = 0; i < slots; ++i) {
+            const std::vector<float> l = read_logits_slot(stack, i, vocab);
+            out.logits.insert(out.logits.end(), l.begin(), l.end());
+        }
+    };
+
+    const std::vector<std::int32_t> tok1{100, 101, 102, 103};
+    stack.run(Step{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None});
+    const std::vector<std::int32_t> nxt1{102, 103, 104};
+    const CatchUp cu1{.session = 0, .first_row = 1, .rows = 3, .next_tokens = nxt1, .draft = true};
+    stack.drafter().catch_up(std::span(&cu1, 1));
+    append_logits(1);
+    const std::vector<int> s0{0};
+    std::vector<std::int32_t> d1(3);
+    stack.drafter().draft(s0, 3, d1);
+    out.drafts.insert(out.drafts.end(), d1.begin(), d1.end());
+    append_logits(1);
+
+    const std::vector<std::int32_t> tok2{200, 201, 104};
+    const std::vector<std::int32_t> sess2{1, 1, 0};
+    const std::vector<std::int64_t> pos2{0, 1, 4};
+    const std::vector<Mode> mode2{Mode::Prefill, Mode::Prefill, Mode::Decode};
+    stack.run(Step{
+        .mode = Mode::Prefill,
+        .tokens = tok2,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = sess2,
+        .positions = pos2,
+        .modes = mode2});
+    const std::vector<std::int32_t> nxt_s1{201, 202};
+    const std::vector<std::int32_t> nxt_s0{105};
+    const CatchUp cu2a{.session = 1, .first_row = 0, .rows = 2, .next_tokens = nxt_s1, .draft = true};
+    const CatchUp cu2b{.session = 0, .first_row = 2, .rows = 1, .next_tokens = nxt_s0, .draft = true};
+    const std::vector<CatchUp> parts2{cu2a, cu2b};
+    stack.drafter().catch_up(parts2);
+    append_logits(2);
+    const std::vector<int> s01{0, 1};
+    std::vector<std::int32_t> d2(6);
+    stack.drafter().draft(s01, 3, d2);
+    out.drafts.insert(out.drafts.end(), d2.begin(), d2.end());
+    append_logits(2);
+
+    const std::vector<std::int32_t> tok3{105};
+    stack.run(Step{.mode = Mode::Decode, .tokens = tok3, .start_pos = 5, .logits = Logits::None});
+    const std::vector<std::int32_t> nxt3{106};
+    const CatchUp cu3{.session = 0, .first_row = 0, .rows = 1, .next_tokens = nxt3, .draft = true};
+    stack.drafter().catch_up(std::span(&cu3, 1));
+    append_logits(1);
+    std::vector<std::int32_t> d3(3);
+    stack.drafter().draft(s0, 3, d3);
+    out.drafts.insert(out.drafts.end(), d3.begin(), d3.end());
+    append_logits(1);
+
+    out.qsa0 = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 8);
+    out.qsa1 = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 1, 4);
+    fs.reset(0);
+    fs.reset(1);
+    out.row40_delta = u64_delta(fast_row40(moe.profile()), row40_before);
+    return out;
+}
+
 }  // namespace
 
 TEST_CASE(
@@ -1051,4 +1432,228 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
         }
     }
     dt::set_replay(fs.stack(), true);
+}
+
+namespace {
+
+struct FastDrafterFixture {
+    ttiom::perf::Breakdown bd;
+    std::unique_ptr<FastDrafterMoE> moe;
+    std::unique_ptr<tq::FullStack> fs;
+};
+
+std::unique_ptr<FastDrafterFixture>& fast_drafter_slot() {
+    static std::unique_ptr<FastDrafterFixture> s;
+    static const bool registered = [] {
+        td::before_device_close([] { fast_drafter_slot().reset(); });
+        return true;
+    }();
+    (void)registered;
+    return s;
+}
+
+void reset_fast_drafter() { fast_drafter_slot().reset(); }
+
+FastDrafterFixture& fast_drafter() {
+    auto& s = fast_drafter_slot();
+    if (!s) {
+        reset_shared_drafter();
+        s = std::make_unique<FastDrafterFixture>();
+        s->fs = std::make_unique<tq::FullStack>(tq::FullStackOptions{
+            .sessions = 2,
+            .context_length = 4096,
+            .chunk_tokens = 32,
+            .verify_rows = 4,
+            .moe_fast_path = true,
+            .breakdown = &s->bd,
+            .drafter = &shared_drafter_gguf(),
+            .replay = true,
+            .moe = [raw = s.get()](const GgufSet& gguf) -> ttiom::dense::MoeHook& {
+                const ttiom::moe::MoeShape shape = q::moe_shape(q::Qwen4Args::from_gguf(gguf), 1);
+                raw->moe = std::make_unique<FastDrafterMoE>(shape, shared_drafter_gguf(), &raw->bd);
+                return *raw->moe;
+            }});
+    }
+    return *s;
+}
+
+}  // namespace
+
+TEST_CASE("drafter device: fast path sequences match host bitwise with sparse dev_row and path switches") {
+    FastDrafterFixture& f = fast_drafter();
+    auto& moe = *f.moe;
+    auto& fs = *f.fs;
+
+    const FastCounters c0 = moe.counters();
+    moe.force_host = false;
+    const FastSequenceResult dev = run_fast_sequence(fs, moe);
+    const FastCounters dev_delta = counter_delta(moe.counters(), c0);
+
+    const FastCounters c1 = moe.counters();
+    moe.force_host = true;
+    const FastSequenceResult host = run_fast_sequence(fs, moe);
+    const FastCounters host_delta = counter_delta(moe.counters(), c1);
+
+    CHECK(dev.drafts == host.drafts);
+    CHECK(dev.logits.size() == host.logits.size());
+    CHECK(bytes_equal(dev.logits, host.logits));
+    CHECK(qsa_bytes_equal(dev.qsa0, host.qsa0));
+    CHECK(qsa_bytes_equal(dev.qsa1, host.qsa1));
+    CHECK(dev.row40_delta == host.row40_delta);
+    CHECK(sum_u64(dev.row40_delta) > 0);
+
+    // Device-enabled run: 6 single-head fast steps, 3 two-head host steps; one cq0_finished per Drafter step.
+    CHECK(dev_delta.copy_drafter == 6);
+    CHECK(dev_delta.wait_device == 0);
+    CHECK(dev_delta.cq0_finished == 9);
+    CHECK(dev_delta.write_picks == 3);
+    CHECK(dev_delta.invalidate_compact >= 3);
+
+    // Host-only run: every Drafter step routes through route_drafter and write_picks.
+    CHECK(host_delta.copy_drafter == 0);
+    CHECK(host_delta.wait_device == 0);
+    CHECK(host_delta.cq0_finished == 9);
+    CHECK(host_delta.write_picks == 9);
+    CHECK(host_delta.invalidate_compact >= 1);
+    CHECK_FALSE(moe.drafter_fast_layer());
+}
+
+TEST_CASE("drafter device: fast path skips staging readbacks, L2 writes and waits, one cq0_finished per step") {
+    FastDrafterFixture& f = fast_drafter();
+    auto& moe = *f.moe;
+    auto& fs = *f.fs;
+    auto& stack = fs.stack();
+
+    // Put the Drafter on the host path first so the measured device run switches host -> fast.
+    moe.force_host = true;
+    tq::clear_sessions(fs);
+    const std::vector<std::int32_t> pre_tok{100};
+    stack.run(Step{.mode = Mode::Prefill, .tokens = pre_tok, .start_pos = 0, .logits = Logits::None});
+    const std::vector<std::int32_t> pre_nxt{101};
+    const CatchUp pre_cu{.session = 0, .first_row = 0, .rows = 1, .next_tokens = pre_nxt, .draft = true};
+    stack.drafter().catch_up(std::span(&pre_cu, 1));
+    const std::vector<int> s0{0};
+    std::vector<std::int32_t> pre_drafts(3);
+    stack.drafter().draft(s0, 3, pre_drafts);
+    fs.reset(0);
+    fs.reset(1);
+    CHECK_FALSE(moe.drafter_fast_layer());
+
+    // Device run: sparse dev_row = 3 after a 4-row Backbone step.
+    moe.force_host = false;
+    tq::clear_sessions(fs);
+    const std::vector<std::uint64_t> row40_before = fast_row40(moe.profile());
+    const std::vector<std::int32_t> tok1{100, 101, 102, 103};
+    stack.run(Step{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None});
+    const auto bd_before = f.bd.totals();
+    const FastCounters counters_before = moe.counters();
+    const std::vector<std::int32_t> nxt1{102, 103, 104};
+    const CatchUp cu1{.session = 0, .first_row = 1, .rows = 3, .next_tokens = nxt1, .draft = true};
+    stack.drafter().catch_up(std::span(&cu1, 1));
+    CHECK(moe.drafter_fast_layer());
+    std::vector<std::int32_t> drafts(3);
+    stack.drafter().draft(s0, 3, drafts);
+    CHECK(moe.drafter_fast_layer());
+    const auto bd_device = f.bd.totals() - bd_before;
+    const FastCounters dev_delta = counter_delta(moe.counters(), counters_before);
+    CHECK(bd_device.readbacks == 0);
+    CHECK(bd_device.readback_bytes == 0);
+    CHECK(bd_device.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] == 0);
+    CHECK(dev_delta.copy_drafter == 3);
+    CHECK(dev_delta.wait_device == 0);
+    CHECK(dev_delta.write_picks == 0);
+    CHECK(dev_delta.invalidate_compact == 1);
+    CHECK(dev_delta.cq0_finished == 3);
+    fs.reset(0);
+    fs.reset(1);
+    const std::vector<std::uint64_t> dev_row40 = u64_delta(fast_row40(moe.profile()), row40_before);
+    CHECK(sum_u64(dev_row40) == 24);
+
+    // Host-only same sequence: staging readbacks and L2 writes present, profile row 40 identical.
+    moe.force_host = true;
+    tq::clear_sessions(fs);
+    const std::vector<std::uint64_t> host_row40_before = fast_row40(moe.profile());
+    stack.run(Step{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None});
+    const auto hbd_before = f.bd.totals();
+    const FastCounters hc_before = moe.counters();
+    stack.drafter().catch_up(std::span(&cu1, 1));
+    CHECK_FALSE(moe.drafter_fast_layer());
+    stack.drafter().draft(s0, 3, drafts);
+    CHECK_FALSE(moe.drafter_fast_layer());
+    const auto bd_host = f.bd.totals() - hbd_before;
+    const FastCounters host_delta = counter_delta(moe.counters(), hc_before);
+    CHECK(bd_host.readbacks > 0);
+    CHECK(bd_host.readback_bytes > 0);
+    CHECK(bd_host.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] > 0);
+    CHECK(host_delta.write_picks == 3);
+    CHECK(host_delta.copy_drafter == 0);
+    CHECK(host_delta.wait_device == 0);
+    CHECK(host_delta.cq0_finished == 3);
+    fs.reset(0);
+    fs.reset(1);
+    const std::vector<std::uint64_t> host_row40 = u64_delta(fast_row40(moe.profile()), host_row40_before);
+    CHECK(host_row40 == dev_row40);
+}
+
+TEST_CASE(
+    "drafter device: fast path keeps multi-head and draft=false steps on the host path with eligibility[40] = 0") {
+    FastDrafterFixture& f = fast_drafter();
+    auto& moe = *f.moe;
+    auto& fs = *f.fs;
+    auto& stack = fs.stack();
+
+    moe.force_host = false;
+    tq::clear_sessions(fs);
+    const std::vector<std::int32_t> tok2{200, 201, 100};
+    const std::vector<std::int32_t> sess2{1, 1, 0};
+    const std::vector<std::int64_t> pos2{0, 1, 0};
+    const std::vector<Mode> mode2{Mode::Prefill, Mode::Prefill, Mode::Prefill};
+    stack.run(Step{
+        .mode = Mode::Prefill,
+        .tokens = tok2,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = sess2,
+        .positions = pos2,
+        .modes = mode2});
+
+    // draft=false: no head rows, so the Drafter step only writes eligibility[40] = 0.
+    const std::vector<std::uint64_t> row40_before = fast_row40(moe.profile());
+    const FastCounters c0 = moe.counters();
+    const std::vector<std::int32_t> nxt_s1{201, 202};
+    const CatchUp no_draft{.session = 1, .first_row = 0, .rows = 2, .next_tokens = nxt_s1, .draft = false};
+    stack.drafter().catch_up(std::span(&no_draft, 1));
+    CHECK_FALSE(moe.drafter_fast_layer());
+    const FastCounters d0 = counter_delta(moe.counters(), c0);
+    CHECK(d0.copy_drafter == 0);
+    CHECK(d0.write_picks == 0);
+    CHECK(d0.cq0_finished == 0);
+    CHECK(fast_row40(moe.profile()) == row40_before);
+
+    // Two-head catch_up + draft: host path even with force_host=false.
+    const FastCounters c1 = moe.counters();
+    const std::vector<std::int32_t> nxt_s0{105};
+    const CatchUp cu_a{.session = 1, .first_row = 0, .rows = 2, .next_tokens = nxt_s1, .draft = true};
+    const CatchUp cu_b{.session = 0, .first_row = 2, .rows = 1, .next_tokens = nxt_s0, .draft = true};
+    const std::vector<CatchUp> parts{cu_a, cu_b};
+    stack.drafter().catch_up(parts);
+    CHECK_FALSE(moe.drafter_fast_layer());
+    const FastCounters d1 = counter_delta(moe.counters(), c1);
+    CHECK(d1.copy_drafter == 0);
+    CHECK(d1.write_picks == 1);
+    CHECK(d1.cq0_finished == 1);
+
+    const FastCounters c2 = moe.counters();
+    const std::vector<int> s01{0, 1};
+    std::vector<std::int32_t> drafts(6);
+    stack.drafter().draft(s01, 3, drafts);
+    CHECK_FALSE(moe.drafter_fast_layer());
+    const FastCounters d2 = counter_delta(moe.counters(), c2);
+    CHECK(d2.copy_drafter == 0);
+    CHECK(d2.write_picks == 2);
+    CHECK(d2.cq0_finished == 2);
+    CHECK(fast_row40(moe.profile()) != row40_before);
+
+    fs.reset(0);
+    fs.reset(1);
 }

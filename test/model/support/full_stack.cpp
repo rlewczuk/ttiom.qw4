@@ -115,6 +115,8 @@ public:
     void enqueue_picks(std::uint64_t mask) override { inner_.enqueue_picks(mask); }
     void cq0_finished() override { inner_.cq0_finished(); }
     void drain_pending() override { inner_.drain_pending(); }
+    bool drafter_step_begin(bool want) override { return inner_.drafter_step_begin(want); }
+    void drafter_enqueue_picks(int session, std::uint64_t pos) override { inner_.drafter_enqueue_picks(session, pos); }
 
 private:
     int R(const ttiom::dense::Step& s) const { return s.tokens.size() <= 32 ? 32 : chunk_; }
@@ -179,6 +181,7 @@ FullStack::FullStack(const FullStackOptions& o) {
     config_ = ttiom::dense::Config{
         .context_length = o.context_length,
         .chunk_tokens = o.chunk_tokens,
+        .breakdown = o.breakdown,
         .sessions = o.sessions,
         .sweep_tokens = o.sweep_tokens,
         .verify_rows = o.verify_rows,

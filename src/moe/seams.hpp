@@ -156,6 +156,8 @@ public:
     // device: one non-blocking CQ0 D2H of picks_out rows 0..39 (40 × 64 B) into host; false when there is no picks
     // tensor (host fakes).
     virtual bool copy_picks_out(std::span<std::byte> /*host*/) { return false; }
+    // device: one non-blocking CQ0 D2H of picks_out row 40 (64 B) into host; false when there is no picks tensor.
+    virtual bool copy_drafter_picks_out(std::span<std::byte> /*host*/) { return false; }
     virtual void write_slot_map_row(int layer, std::span<const std::uint16_t> row) = 0;
     virtual void write_eligibility(std::span<const std::uint32_t> flags) = 0;
 };

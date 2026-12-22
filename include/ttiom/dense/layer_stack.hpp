@@ -153,6 +153,13 @@ public:
     virtual void enqueue_picks(std::uint64_t /*fast_layers_mask*/) {}
     virtual void cq0_finished() {}
     virtual void drain_pending() {}
+    // Drafter step (015-QW4-PERF/MOE/DRAFTER-FAST): before D_A, consume the previous Drafter picks (1-step lag),
+    // write eligibility[40] (dirty-checked on CQ0) and invalidate the Drafter compact table on a fast <-> host
+    // switch; returns whether this Drafter step is device-routed. `want` is DENSE's gate (moe.fast_path, replay,
+    // one head, no point sink).
+    virtual bool drafter_step_begin(bool /*want*/) { return false; }
+    // After D_H and before read_drafter_argmax: enqueue the non-blocking 64 B picks_out[40] D2H for (session, pos).
+    virtual void drafter_enqueue_picks(int /*session*/, std::uint64_t /*pos*/) {}
 };
 
 class EngramHook : public Hook {

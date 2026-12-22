@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "support/engine_run.hpp"
+#include "moe_step_kit.hpp"
 #include "support/forward_backend.hpp"
 #include "support/model_run.hpp"
 #include "support/passage.hpp"
@@ -1265,4 +1266,249 @@ TEST_SUITE("spec") {
         CHECK(ids0.size() == static_cast<std::size_t>(kSpecTokens));
         CHECK(ids3 == ids0);
     }
+}
+
+namespace {
+
+class BlockingSpecLoad final : public eng::ForwardBackend {
+public:
+    explicit BlockingSpecLoad(ttiom::engine::Backend& inner) : eng::ForwardBackend(inner) {}
+    void load_initial_experts(bool) override { ForwardBackend::load_initial_experts(true); }
+};
+
+std::vector<std::uint64_t> spec_row40(const std::filesystem::path& uniform, const std::filesystem::path& learned) {
+    const ttiom::placement::UsageProfile profile = ttiom::placement::UsageProfile::load(
+        {.shipped = uniform,
+         .learned = learned,
+         .read_only = true,
+         .layers = 40,
+         .experts = 256,
+         .k = 8,
+         .drafter_layers = 1});
+    const auto c = profile.counts(40);
+    return {c.begin(), c.end()};
+}
+
+json decode_perf_writes(const q::Lines& err) {
+    for (const json& j : err) {
+        if (j.value("type", "") == "diag" && j.contains("perf_writes") &&
+            j.at("perf_writes").value("phase", "") == "decode") {
+            return j.at("perf_writes");
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+// DRAFTER-FAST: in-process --spec 3 greedy parity between moe.fast_path=false and true: 256 token ids equal,
+// saved Usage Profile row 40 equal (8 picks per Drafter MoE row = 8 * stats.spec.drafted), Drafter diag present,
+// decode perf_writes l2; and a sessions=2 multi-head spot check whose Drafter stays on the host path (no layer-40
+// trace records) with equal token ids.
+TEST_CASE("engine_spec_fast_path") {
+    std::cout << std::unitbuf;
+    const ScopedAffinity restore_affinity;
+    const ttiom::test::TempDir tmp;
+    const std::filesystem::path uniform =
+        ttiom::test::moe::write_uniform_profile(tmp.path("spec-fast.shipped"), 40, 256, 8);
+    const std::filesystem::path learned_off = tmp.path("spec-fast-off.learned");
+    const std::filesystem::path learned_on = tmp.path("spec-fast-on.learned");
+    const std::filesystem::path learned_2s_off = tmp.path("spec-fast-2s-off.learned");
+    const std::filesystem::path learned_2s_on = tmp.path("spec-fast-2s-on.learned");
+    const std::filesystem::path trace_2s = tmp.path("spec-fast-2s.trace");
+    const std::filesystem::path trace_repro = tmp.path("spec-fast-repro.trace");
+    const std::filesystem::path learned_repro = tmp.path("spec-fast-repro.learned");
+    const std::string drafter_set = "drafter=" + json(mtp_drafter_path().string()).dump();
+
+    const auto make_cfg =
+        [&](bool fast, int sessions, const std::filesystem::path& learned, const std::filesystem::path& trace) {
+            std::vector<std::string> sets{
+                "context_length=8192",
+                "memory.cap_mib=32768",
+                "moe.host_fill=false",
+                "placement.policy=static",
+                "placement.profile.shipped=" + uniform.string(),
+                "placement.profile.learned=" + learned.string(),
+                "moe.fast_path=" + std::string(fast ? "true" : "false"),
+                drafter_set,
+                "spec=3",
+                "sessions=" + std::to_string(sessions)};
+            if (!trace.empty()) {
+                sets.push_back("placement.trace=" + trace.string());
+            }
+            return q::qwen4_engine_config(sets);
+        };
+    const auto make_repro_cfg = [&](bool fast, const std::filesystem::path& trace) {
+        std::vector<std::string> sets{
+            "reproducible=true",
+            "context_length=8192",
+            "memory.cap_mib=32768",
+            "moe.host_fill=false",
+            "moe.reproducible_tier=host",
+            "placement.profile.shipped=" + uniform.string(),
+            "placement.profile.learned=" + learned_repro.string(),
+            "moe.fast_path=" + std::string(fast ? "true" : "false"),
+            drafter_set,
+            "spec=3",
+            "sessions=1"};
+        if (!trace.empty()) {
+            sets.push_back("placement.trace=" + trace.string());
+        }
+        return q::qwen4_engine_config(sets);
+    };
+    // Every config before pin_step_thread(): it narrows the CPU affinity the configs' defaults read.
+    const ttiom::engine::Config off_cfg = make_cfg(false, 1, learned_off, {});
+    const ttiom::engine::Config on_cfg = make_cfg(true, 1, learned_on, {});
+    const ttiom::engine::Config off_2s_cfg = make_cfg(false, 2, learned_2s_off, {});
+    const ttiom::engine::Config on_2s_cfg = make_cfg(true, 2, learned_2s_on, trace_2s);
+    const ttiom::engine::Config repro_off_cfg = make_repro_cfg(false, {});
+    const ttiom::engine::Config repro_on_cfg = make_repro_cfg(true, trace_repro);
+    q::pin_step_thread(on_cfg);
+
+    struct SpecRun {
+        q::EngineRun run;
+        std::vector<q::Ids> ids;
+        std::vector<json> finals;
+    };
+    const auto run_spec = [&](const ttiom::engine::Config& cfg, const char* name, const std::vector<json>& reqs) {
+        SpecRun out;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(500);
+        out.run = q::run_engine(
+            cfg,
+            name,
+            [&](q::Driver& d) {
+                for (const json& req : reqs) {
+                    d.send(req);
+                }
+                for (const json& req : reqs) {
+                    const std::string id = req.at("id");
+                    const auto left =
+                        std::chrono::duration_cast<std::chrono::seconds>(deadline - std::chrono::steady_clock::now());
+                    CHECK_MESSAGE(
+                        d.wait_final(id, std::max(left, std::chrono::seconds(1))), name << ": no final for " << id);
+                }
+            },
+            {},
+            [](ttiom::engine::Backend& inner) { return std::make_unique<BlockingSpecLoad>(inner); });
+        if (out.run.code == 0) {
+            for (const json& req : reqs) {
+                const std::string id = req.at("id");
+                out.ids.push_back(q::token_ids(out.run.out, id));
+                out.finals.push_back(q::final_of(out.run.out, id));
+            }
+        }
+        return out;
+    };
+
+    const json req = make_spec_request("g", eng::passage_text(TTIOM_SOURCE_DIR), 0.0);
+    const SpecRun off = run_spec(off_cfg, "spec fast_path off", {req});
+    REQUIRE(off.run.code == 0);
+    const SpecRun on = run_spec(on_cfg, "spec fast_path on", {req});
+    REQUIRE(on.run.code == 0);
+
+    REQUIRE(off.ids.size() == 1);
+    REQUIRE(on.ids.size() == 1);
+    REQUIRE(on.ids[0].size() == static_cast<std::size_t>(kSpecTokens));
+    CHECK(on.ids[0] == off.ids[0]);
+    CHECK(drafter_diags(on.run.err).size() == 1);
+    CHECK(drafter_diags(off.run.err).size() == 1);
+
+    std::ostringstream cfg_stream;
+    on_cfg.write_config_event(cfg_stream, 0.0);
+    const json cfg_event = json::parse(cfg_stream.str());
+    CHECK(cfg_event.at("config").at("moe.fast_path") == true);
+
+    const std::vector<std::uint64_t> row40_off = spec_row40(uniform, learned_off);
+    const std::vector<std::uint64_t> row40_on = spec_row40(uniform, learned_on);
+    CHECK(row40_on == row40_off);
+    REQUIRE(on.finals[0].is_object());
+    const std::uint64_t drafted = on.finals[0].at("stats").at("spec").at("drafted").get<std::uint64_t>();
+    std::uint64_t row40_sum = 0;
+    for (const std::uint64_t n : row40_on) {
+        row40_sum += n;
+    }
+    MESSAGE("spec fast_path: drafted ", drafted, ", row40 sum ", row40_sum);
+    CHECK(row40_sum == 8ULL * drafted);
+
+    const json on_writes = decode_perf_writes(on.run.err);
+    const json off_writes = decode_perf_writes(off.run.err);
+    REQUIRE(on_writes.is_object());
+    REQUIRE(off_writes.is_object());
+    MESSAGE("fast spec decode perf_writes: ", on_writes.dump());
+    MESSAGE("host spec decode perf_writes: ", off_writes.dump());
+    // The shared Backbone Verify-window L2 writes are the same in both runs (not pinned to an absolute count);
+    // fast_path=false adds the Drafter's host-routed L2 writes, so the fast run stays strictly below the host one.
+    CHECK(on_writes.at("l2").get<double>() <= off_writes.at("l2").get<double>());
+    CHECK(off_writes.at("l2").get<double>() > on_writes.at("l2").get<double>());
+
+    // sessions=2 spot check: two concurrent requests force multi-head Drafter steps (host path).
+    const json req0{
+        {"type", "generate"},
+        {"id", "m0"},
+        {"text", "The capital of France is"},
+        {"max_tokens", 24},
+        {"temperature", 0},
+        {"ignore_eos", true}};
+    const json req1{
+        {"type", "generate"},
+        {"id", "m1"},
+        {"text", "The capital of France is"},
+        {"max_tokens", 24},
+        {"temperature", 0},
+        {"ignore_eos", true}};
+    const SpecRun off_2s = run_spec(off_2s_cfg, "spec fast_path 2s off", {req0, req1});
+    REQUIRE(off_2s.run.code == 0);
+    const SpecRun on_2s = run_spec(on_2s_cfg, "spec fast_path 2s on", {req0, req1});
+    REQUIRE(on_2s.run.code == 0);
+    REQUIRE(off_2s.ids.size() == 2);
+    REQUIRE(on_2s.ids.size() == 2);
+    CHECK(on_2s.ids == off_2s.ids);
+    std::size_t layer40_records = 0;
+    {
+        ttiom::placement::TraceReader reader(trace_2s);
+        while (auto rec = reader.next()) {
+            if (const auto* s = std::get_if<ttiom::placement::StepRecord>(&*rec)) {
+                if (s->layer == 40) {
+                    ++layer40_records;
+                }
+            }
+        }
+    }
+    CHECK(layer40_records == 0);
+    std::vector<std::uint64_t> row40_2s_off;
+    std::vector<std::uint64_t> row40_2s_on;
+    if (off_2s.run.code == 0 && on_2s.run.code == 0) {
+        row40_2s_off = spec_row40(uniform, learned_2s_off);
+        row40_2s_on = spec_row40(uniform, learned_2s_on);
+        CHECK(row40_2s_on == row40_2s_off);
+    }
+
+    // moe.reproducible_tier=host forces the Drafter onto the host path even with moe.fast_path=true: all_cold gates
+    // eligibility[40] off, so no layer-40 trace records appear and the greedy tokens match fast_path=false.
+    const json repro_req{
+        {"type", "generate"},
+        {"id", "r"},
+        {"text", "The capital of France is"},
+        {"max_tokens", 16},
+        {"temperature", 0},
+        {"ignore_eos", true}};
+    const SpecRun repro_off = run_spec(repro_off_cfg, "spec fast_path repro host off", {repro_req});
+    REQUIRE(repro_off.run.code == 0);
+    const SpecRun repro_on = run_spec(repro_on_cfg, "spec fast_path repro host on", {repro_req});
+    REQUIRE(repro_on.run.code == 0);
+    REQUIRE(repro_off.ids.size() == 1);
+    REQUIRE(repro_on.ids.size() == 1);
+    CHECK(repro_on.ids[0] == repro_off.ids[0]);
+    std::size_t repro_layer40 = 0;
+    {
+        ttiom::placement::TraceReader reader(trace_repro);
+        while (auto rec = reader.next()) {
+            if (const auto* s = std::get_if<ttiom::placement::StepRecord>(&*rec)) {
+                if (s->layer == 40) {
+                    ++repro_layer40;
+                }
+            }
+        }
+    }
+    CHECK(repro_layer40 == 0);
 }

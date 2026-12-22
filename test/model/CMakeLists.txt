@@ -97,6 +97,12 @@ target_link_libraries(test_drafter_device
         ttiom_dense_test_support
         ttiom_test_main
 )
+# qwen4_drafter_device default cases over 10 s: the three DRAFTER-FAST cases share one FastDrafterFixture (a fresh
+# 40-layer FullStack open, 27.3 s) and are mutually exclusive with SharedDrafter:
+#  - "fast path sequences match host bitwise...": 28.1 s (load 1.7, ttb1, 2026-12-22) — it pays the 27.3 s open and
+#    the Drafter forward needs the full model + Drafter weights, so this cannot be smaller; the fixture is reused;
+#  - "fast path skips staging readbacks...": 0.7 s; "fast path keeps multi-head and draft=false...": 0.3 s.
+# Whole entry 63.3 s quiet (v-001 recorded 80.6 s loaded).
 ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device LABEL device NEEDS TTIOM_MODEL)
 
 # DRAFTER-PREFILL default device tests (fixture-sized chunk_tokens=64, sweep_tokens=256, sessions=2, <= 90 s):
@@ -140,11 +146,14 @@ target_link_libraries(test_drafter_prefill_model
 ttiom_add_test(NAME qwen4_drafter_prefill_model COMMAND test_drafter_prefill_model
                LABEL model LOCKS device ram NEEDS TTIOM_MODEL TTIOM_DATA_DIR TIMEOUT 1800)
 
-# DRAFTER stage tests: fast (mtp-s1 per-layer, device, <= 60 s) and full (mtp-s1-ps, mtp-l1, free runs, model).
-# qwen4_drafter_stage stays in the default device set at 29.7 s (entry 30.3 s on beha, load 0.37, io full avg60 0.01):
-# it uploads layer-40 Drafter dense + 256 routed experts + lm_head and checks all 4 mtp-s1 per-layer phases (prefill,
-# decode, chain/2, chain/3), and is the sole default-set numerical accuracy gate for the Drafter forward
-# (014-QW4-MTP/DRAFTER); uses the default 180 s device TIMEOUT (~6x quiet runtime).
+# DRAFTER stage tests: fast (mtp-s1 per-layer + DRAFTER-FAST fast-path stage, device) and full (mtp-s1-ps, mtp-l1,
+# free runs, model).
+# qwen4_drafter_stage stays in the default device set: 2 fast cases, entry 31-45 s (29.1 s mtp-s1 per-layer + 2.1 s
+# fast-path stage, load 1.7 on ttb1, 2026-12-22; v-001 entry 45.4 s on beha). Both upload layer-40 Drafter dense +
+# 256 routed experts + lm_head; the fast-path case builds its own layer-39 + Drafter Recipe/Program (2.1 s) to run
+# DrafterProgram::segment_a's route_topk on real device tensors, which the per-layer fixture does not expose. Together
+# they check all 4 mtp-s1 per-layer phases (prefill, decode, chain/2, chain/3) and the sole default-set numerical
+# accuracy gate for the Drafter forward (014-QW4-MTP/DRAFTER); uses the default 180 s device TIMEOUT.
 # Full run: TTIOM_MODEL=... scripts/device-run --device --timeout 1800 -- ctest --test-dir build -R '^qwen4_drafter_stage_full$'
 add_executable(test_drafter_stage
         test_drafter_stage.cpp
@@ -785,6 +794,7 @@ target_include_directories(test_qwen4_engine
 target_link_libraries(test_qwen4_engine
     PRIVATE
         ttiom_qwen4_engine_support
+        ttiom_moe_direct
         ttiom_chat
 )
 target_compile_definitions(test_qwen4_engine
@@ -862,6 +872,15 @@ ttiom_add_test(NAME qwen4_engine_drafter COMMAND test_qwen4_engine --test-case=d
 #   scripts/device-run --device --ram --wait 1800 --timeout 1350 -- ctest --preset model -R '^qwen4_engine_spec$'
 ttiom_add_test(NAME qwen4_engine_spec COMMAND test_qwen4_engine --test-suite=spec
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
+# qwen4_engine_spec_fast_path (case engine_spec_fast_path, DRAFTER-FAST): in-process --spec 3 greedy parity
+# (sessions=1, max_tokens=256, static placement, uniform shipped profile): moe.fast_path true vs false token ids and
+# saved Usage Profile row 40 equal, Drafter diag present, decode perf_writes.l2; plus a sessions=2 multi-head spot
+# check whose Drafter stays on the host path (no layer-40 trace records) with equal token ids. Writes < 1 MiB.
+# Run alone, >= 24 GB RAM free:
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 1200 -- ctest --test-dir build -R '^qwen4_engine_spec_fast_path$'
+ttiom_add_test(NAME qwen4_engine_spec_fast_path COMMAND test_qwen4_engine --test-case=engine_spec_fast_path
+               LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
 
 # ASSEMBLY (test_engine_cache.cpp): Qwen's Prompt Cache through the engine, in process on RUNTIME's harness with a
 # ForwardBackend (test/engine/support/forward_backend.hpp) watching the engine's saves and restores. Their fast default

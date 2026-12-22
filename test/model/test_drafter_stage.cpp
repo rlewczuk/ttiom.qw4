@@ -11,6 +11,8 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -35,6 +37,7 @@
 #include "dense/embedding.hpp"
 #include "dense/metrics.hpp"
 #include "dense/testing.hpp"
+#include "devexp/tables.hpp"
 #include "device_fixture.hpp"
 #include "driver.hpp"
 #include "full_stack.hpp"
@@ -909,11 +912,281 @@ void run_drafter_free(std::string_view set_name, const std::filesystem::path& mo
     (void)L;
 }
 
+constexpr std::uint32_t kFastPicksSentinel = 0xA5A5A5A5U;
+constexpr std::uint16_t kFastIdxSentinel = 0xBEEFU;
+constexpr float kFastWeightSentinel = 4.0F;
+
+template <typename T>
+ttnn::Tensor fast_device_tensor(
+    std::vector<T> values, ttnn::Shape shape, ttnn::DataType dtype, ttnn::Layout layout = ttnn::Layout::ROW_MAJOR) {
+    const tt::tt_metal::TensorSpec spec(
+        shape, tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(layout), tt::tt_metal::MemoryConfig{}));
+    return ttnn::Tensor::from_vector(std::move(values), spec, &td::device());
+}
+
+// Test MoeHook for DrafterProgram's fast-path wiring (015-QW4-PERF/MOE/DRAFTER-FAST): real device tensors with
+// sentinel picks_out/G=8 tables so an ineligible or disabled step leaves them untouched.
+class FastStageMoe final : public MoeHook {
+public:
+    explicit FastStageMoe(std::uint32_t drafter_eligibility) {
+        const auto experts = static_cast<std::uint32_t>(q::kExperts);
+        std::vector<std::uint16_t> smap(static_cast<std::size_t>(41) * experts, 0xFFFFU);
+        for (std::size_t e = 0; e < experts; ++e) {
+            smap[(39 * experts) + e] = static_cast<std::uint16_t>(e);
+            smap[(static_cast<std::size_t>(tq::kDrafterLayer) * experts) + e] = static_cast<std::uint16_t>(e);
+        }
+        slot_map_ = fast_device_tensor(std::move(smap), ttnn::Shape({41, experts}), ttnn::DataType::UINT16);
+        std::vector<std::uint32_t> flags(41, 0U);
+        flags[39] = 1U;
+        flags[tq::kDrafterLayer] = drafter_eligibility;
+        eligibility_ = fast_device_tensor(std::move(flags), ttnn::Shape({41}), ttnn::DataType::UINT32);
+        picks_out_ = fast_device_tensor(
+            std::vector<std::uint32_t>(41 * 16, kFastPicksSentinel), ttnn::Shape({41, 1, 16}), ttnn::DataType::UINT32);
+        b_table_.idx = fast_device_tensor(
+            std::vector<std::uint16_t>(8, kFastIdxSentinel), ttnn::Shape({1, 1, 1, 8}), ttnn::DataType::UINT16);
+        b_table_.group_weights = fast_device_tensor(
+            std::vector<float>(8 * 32, kFastWeightSentinel),
+            ttnn::Shape({1, 8, 32, 1}),
+            ttnn::DataType::FLOAT32,
+            ttnn::Layout::TILE);
+        b_table_.pad_with_last = false;  // 0xFFFF padding, matching CompactStage(..., pad_index=true)
+        b_table_.clear_unused_rows = false;
+    }
+
+    int variants(int) const override { return 2; }
+    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
+        if (layer != 39 && layer != tq::kDrafterLayer) {
+            return std::nullopt;
+        }
+        return ttiom::dense::FastPathBindings{
+            .slot_map = &slot_map_, .eligibility = &eligibility_, .picks_out = &picks_out_, .b_table = b_table_};
+    }
+    int route(const MoeInput&) override { return 0; }
+    void hot(const MoeDeviceInput&) override {}
+    void cold(const MoeInput&) override {}
+    void combine(const MoeDeviceInput&, ttnn::Tensor&) override {}
+
+    const ttnn::Tensor& picks_out() const { return picks_out_; }
+    const ttiom::ops::RouteTopkBTable& b_table() const { return b_table_; }
+
+private:
+    ttnn::Tensor slot_map_, eligibility_, picks_out_;
+    ttiom::ops::RouteTopkBTable b_table_;
+};
+
+// Suite fast: real DrafterProgram::segment_a through Router::run with sparse head_rows {3}: active_row routes
+// route_topk on staging row 3 into picks_out[40] and the G=8 table, eligibility 0 / moe_fast_path=false leave the
+// sentinels, and Backbone's Router::run still selects "live_rows" with no active_row.
+void run_drafter_fast_path_stage() {
+    const auto& model = shared_model_gguf();
+    const auto& drafter_gguf = shared_drafter_gguf();
+    const auto& emb = shared_embedding();
+    ttiom::dense::Config cfg{
+        .context_length = 4'096,
+        .chunk_tokens = 32,
+        .sessions = 1,
+        .fp32 = "hc,qsa,indexer,router",
+        .kv_format = "bfp8_b",
+        .moe_fast_path = true,
+        .verify_rows = 4};
+    q::RecipeOptions ropt{
+        .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &drafter_gguf};
+    q::Recipe recipe(model, cfg, q::Precision::parse(cfg.fp32), std::move(ropt));
+    ttiom::dense::Context ctx{
+        .device = td::device(),
+        .decode_rows = 32,
+        .chunk_tokens = 32,
+        .upload = {},
+        .upload_sharded = {},
+        .sweep_tokens = 32,
+        .engram_layers = {},
+        .gguf = &model};
+    ttiom::dense::MemoryReport mem;
+    recipe.load(ctx, mem);
+
+    ShapeEnv env{.device = td::device(), .R = 32, .config = cfg, .rows = 0, .step = 0};
+    q::Program backbone(env, recipe);
+    q::DrafterProgram drafter(env, recipe, backbone);
+    const int L = tq::kDrafterLayer;
+    CHECK(drafter.env().moe_fast_path);
+
+    const std::size_t row_bytes = emb.row_bytes();
+    std::vector<std::byte> e0_host(32 * row_bytes, std::byte{0});
+    const std::int32_t e0_tok = 1234;
+    emb.gather(std::span(&e0_tok, 1), std::span(e0_host).subspan(static_cast<std::size_t>(3) * row_bytes, row_bytes));
+    ttnn::copy_to_device(
+        td::device().mesh_command_queue(0),
+        e0_host.data() + (static_cast<std::size_t>(3) * row_bytes),
+        drafter.e0(),
+        tt::tt_metal::BufferRegion(static_cast<std::size_t>(3) * row_bytes, row_bytes));
+
+    const std::vector<q::QsaRow> qsa_rows{{.row = 3, .session = 0, .pos = 0}};
+    const std::vector<int> head_rows{3};
+    const std::size_t sw = (q::kWidth / 2) + q::kExperts;
+    auto set_step = [&] {
+        drafter.set_tables(q::DrafterStepPlan{
+            .h_source = q::DrafterStepPlan::Source::none,
+            .qsa_rows = qsa_rows,
+            .head_rows = head_rows,
+            .save_out = false});
+        CHECK(drafter.env().tables.host("active_row", 0)[0] == 3U);
+        CHECK(drafter.env().tables.host("route_live_rows", 0)[0] == 1U);
+        CHECK(drafter.env().tables.host("live_rows", 0)[0] == 4U);
+        drafter.write_tables();
+    };
+    auto run_a = [&] {
+        env.rows = 4;
+        env.step += 1;
+        env.points = nullptr;
+        drafter.segment_a();
+        tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+    };
+    auto read_row = [&](const ttnn::Tensor& staging, int row) {
+        std::vector<float> out(sw, 0.0F);
+        ttnn::copy_to_host(
+            td::device().mesh_command_queue(0),
+            staging,
+            reinterpret_cast<std::byte*>(out.data()),
+            tt::tt_metal::BufferRegion(static_cast<std::size_t>(row) * sw * sizeof(float), sw * sizeof(float)));
+        return out;
+    };
+    auto check_sentinels = [&](const FastStageMoe& moe) {
+        const std::vector<std::uint32_t> picks = moe.picks_out().to_vector<std::uint32_t>();
+        REQUIRE(picks.size() == 41U * 16U);
+        CHECK(std::all_of(picks.begin(), picks.end(), [](std::uint32_t v) { return v == kFastPicksSentinel; }));
+        CHECK(moe.b_table().idx.to_vector<std::uint16_t>() == std::vector<std::uint16_t>(8, kFastIdxSentinel));
+        const std::vector<float> gw = moe.b_table().group_weights.to_vector<float>();
+        REQUIRE(gw.size() == 8U * 32U);
+        CHECK(std::all_of(gw.begin(), gw.end(), [](float v) { return v == kFastWeightSentinel; }));
+    };
+
+    // eligibility[40] = 1: route_topk runs on staging row 3 (active_row) despite live_rows = 4.
+    {
+        FastStageMoe moe(1U);
+        drafter.env().moe = &moe;
+        set_step();
+        run_a();
+        const std::vector<float> row3 = read_row(drafter.staging(), 3);
+        std::array<std::int32_t, tq::kPicks> host_picks{};
+        std::array<float, tq::kPicks> host_weights{};
+        drafter.router().pick(L, row3, 1, host_picks, host_weights, {}, {});
+
+        const std::vector<std::uint32_t> picks_all = moe.picks_out().to_vector<std::uint32_t>();
+        REQUIRE(picks_all.size() == 41U * 16U);
+        const std::size_t base = static_cast<std::size_t>(tq::kDrafterLayer) * 16U;
+        for (int j = 0; j < tq::kPicks; ++j) {
+            CAPTURE(j);
+            const auto uj = static_cast<std::size_t>(j);
+            const std::uint32_t expert = static_cast<std::uint32_t>(host_picks[uj]);
+            const std::uint32_t word_expert = (picks_all[base + (uj / 2U)] >> ((uj & 1U) * 16U)) & 0xFFFFU;
+            const std::uint32_t word_slot = (picks_all[base + 4U + (uj / 2U)] >> ((uj & 1U) * 16U)) & 0xFFFFU;
+            CHECK(word_expert == expert);
+            CHECK(word_slot == expert);  // row 40 slot_map is the identity
+            CHECK(picks_all[base + 8U + uj] == std::bit_cast<std::uint32_t>(host_weights[uj]));
+        }
+        for (std::size_t l = 0; l < 41U; ++l) {
+            if (l == static_cast<std::size_t>(tq::kDrafterLayer)) {
+                continue;
+            }
+            for (std::size_t w = 0; w < 16U; ++w) {
+                CHECK(picks_all[(l * 16U) + w] == kFastPicksSentinel);
+            }
+        }
+
+        std::vector<HotPick> hot_picks;
+        for (int j = 0; j < tq::kPicks; ++j) {
+            const auto expert = static_cast<std::int16_t>(host_picks[static_cast<std::size_t>(j)]);
+            hot_picks.push_back(HotPick{
+                .row = 3, .expert = expert, .slot = expert, .weight = host_weights[static_cast<std::size_t>(j)]});
+        }
+        ttiom::devexp::CompactStage stage(q::kExperts, 8, /*pad_index=*/true);
+        stage.update(hot_picks);
+        CHECK(moe.b_table().idx.to_vector<std::uint16_t>() == stage.idx());
+        const std::vector<float> gw = moe.b_table().group_weights.to_vector<float>();
+        const std::vector<float>& ref = stage.weight_tiles();
+        REQUIRE(gw.size() == 8U * 32U);
+        for (std::size_t g = 0; g < 8U; ++g) {
+            for (std::size_t r = 0; r < 32U; ++r) {
+                CAPTURE(g);
+                CAPTURE(r);
+                const std::uint32_t want = r == 3U ? std::bit_cast<std::uint32_t>(ref[(g * 1024U) + 48U]) : 0U;
+                CHECK(std::bit_cast<std::uint32_t>(gw[(g * 32U) + r]) == want);
+            }
+        }
+    }
+
+    // eligibility[40] = 0: no writes, sentinels intact.
+    {
+        FastStageMoe moe(0U);
+        drafter.env().moe = &moe;
+        set_step();
+        run_a();
+        check_sentinels(moe);
+    }
+
+    // moe_fast_path=false: no route_topk even with eligible tensors, sentinels intact.
+    {
+        FastStageMoe moe(1U);
+        drafter.env().moe = &moe;
+        const bool saved = drafter.env().moe_fast_path;
+        drafter.env().moe_fast_path = false;
+        set_step();
+        run_a();
+        drafter.env().moe_fast_path = saved;
+        check_sentinels(moe);
+    }
+
+    // Backbone Router::run keeps "live_rows" and no active_row.
+    {
+        FastStageMoe moe(0U);
+        backbone.env().moe = &moe;
+        CHECK(backbone.env().moe_fast_path);
+        CHECK(backbone.env().tables.contains("live_rows"));
+        CHECK_FALSE(backbone.env().tables.contains("active_row"));
+        const std::vector<std::int32_t> tokens{1};
+        const Step step{.mode = Mode::Decode, .tokens = tokens, .start_pos = 0, .logits = Logits::None};
+        backbone.tables(std::span(&step, 1));
+        CHECK(backbone.env().tables.host("live_rows", 0)[0] == 1U);
+        backbone.write_tables(0);
+        env.rows = 1;
+        env.step += 1;
+        env.points = nullptr;
+        backbone.router(39).run(39);
+        tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+        const std::vector<float> row0 = read_row(backbone.buffers().staging, 0);
+        std::array<std::int32_t, tq::kPicks> host_picks{};
+        std::array<float, tq::kPicks> host_weights{};
+        backbone.router(39).pick(39, row0, 1, host_picks, host_weights, {}, {});
+        const std::vector<std::uint32_t> picks_all = moe.picks_out().to_vector<std::uint32_t>();
+        const std::size_t base = static_cast<std::size_t>(39) * 16U;
+        for (int j = 0; j < tq::kPicks; ++j) {
+            const auto uj = static_cast<std::size_t>(j);
+            const std::uint32_t expert = static_cast<std::uint32_t>(host_picks[uj]);
+            const std::uint32_t word_expert = (picks_all[base + (uj / 2U)] >> ((uj & 1U) * 16U)) & 0xFFFFU;
+            const std::uint32_t word_slot = (picks_all[base + 4U + (uj / 2U)] >> ((uj & 1U) * 16U)) & 0xFFFFU;
+            CHECK(word_expert == expert);
+            CHECK(word_slot == expert);
+            CHECK(picks_all[base + 8U + uj] == std::bit_cast<std::uint32_t>(host_weights[uj]));
+        }
+        for (std::size_t l = 0; l < 41U; ++l) {
+            if (l == 39U) {
+                continue;
+            }
+            for (std::size_t w = 0; w < 16U; ++w) {
+                CHECK(picks_all[(l * 16U) + w] == kFastPicksSentinel);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("fast") {
     TEST_CASE("drafter stage: mtp-s1 per-layer (prefill, decode, chain/2, chain/3)") {
         run_drafter_per_layer("mtp-s1", 0);
+    }
+    TEST_CASE("drafter stage: fast path routing uses sparse active_row and G=8 tables") {
+        run_drafter_fast_path_stage();
     }
 }
 

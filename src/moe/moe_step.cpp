@@ -45,6 +45,19 @@ constexpr std::size_t kPicksOutWords = 16;
 constexpr std::size_t kPicksRecordBytes = kPicksOutWords * sizeof(std::uint32_t);  // 64 B per (layer, row)
 constexpr std::size_t kPicksHostBytes = static_cast<std::size_t>(kBackboneLayers) * kPicksRecordBytes;  // 2,560 B
 constexpr std::size_t kPicksPerRecord = 8;  // route_topk's 8 (expert_id, slot, fp32 weight) entries
+
+// Decodes one 64 B route_topk picks record: 8 expert ids (u16) at byte 0, then 8 fp32 weights at byte 32.
+void decode_picks_record(
+    const std::byte* rec, std::size_t k, std::span<placement::Expert> experts, std::span<float> weights) {
+    for (std::size_t j = 0; j < k; ++j) {
+        std::uint16_t id = 0;
+        std::memcpy(&id, rec + (j * sizeof(std::uint16_t)), sizeof(id));
+        experts[j] = static_cast<placement::Expert>(id);
+        std::uint32_t wbits = 0;
+        std::memcpy(&wbits, rec + 32 + (j * sizeof(std::uint32_t)), sizeof(wbits));
+        std::memcpy(&weights[j], &wbits, sizeof(float));
+    }
+}
 // A wave read the Host Cache or the Reader refused: settled as failed, no byte read.
 constexpr reader::ReadResult kRefusedRead{
     .ticket = 0, .status = reader::ReadResult::Status::failed, .bytes = 0, .queue_ms = 0.0, .read_ms = 0.0};
@@ -217,6 +230,19 @@ struct MoeStep::Impl {
         std::vector<std::byte>* buffer = nullptr;
         bool landed = false;
     } pending_picks;
+    // Drafter layer-40 picks (015-QW4-PERF/MOE/DRAFTER-FAST): a second 64 B pending record with its own two landing
+    // buffers and the last step's path (false: host-routed) for CompactStage invalidation on a switch.
+    std::array<std::vector<std::byte>, 2> drafter_picks_buffers;
+    int drafter_picks_buffer_next = 0;
+    struct PendingDrafterPicks {
+        bool active = false;
+        int session_index = 0;
+        std::uint32_t request_number = 0;
+        std::uint64_t pos = 0;
+        std::vector<std::byte>* buffer = nullptr;
+        bool landed = false;
+    } pending_drafter_picks;
+    bool drafter_device_path = false;
     struct PendingTick {
         placement::Phase phase = placement::Phase::decode;
         std::uint32_t tokens = 0;
@@ -448,6 +474,8 @@ struct MoeStep::Impl {
         timings.assign(dims.layers, placement::LayerTiming{});
         picks_buffers[0].assign(kPicksHostBytes, std::byte{0});
         picks_buffers[1].assign(kPicksHostBytes, std::byte{0});
+        drafter_picks_buffers[0].assign(kPicksRecordBytes, std::byte{0});
+        drafter_picks_buffers[1].assign(kPicksRecordBytes, std::byte{0});
         const auto picks_k = static_cast<std::size_t>(dims.picks);
         picks_experts.resize(picks_k);
         picks_weights.resize(picks_k);
@@ -790,6 +818,7 @@ struct MoeStep::Impl {
         validate_rows(s);
         moe::CacheSeam& c = the_cache();
         consume_pending(false);
+        consume_drafter_pending();
         resolve_rows(s);
         cold->wait();  // a job left running by a throw between route() and cold()
         cold_started = false;
@@ -892,16 +921,22 @@ struct MoeStep::Impl {
                 }
             }
         }
-        if (eligibility != uploaded_eligibility) {
-            {
-                const perf::Scope w(bd(), perf::Part::sync, perf::SubPart::sync_p_write);
-                work->write_eligibility(eligibility);
-            }
-            perf::count_writes(bd(), perf::Write::p, 1, kEligibilityBytes);
-            uploaded_eligibility = eligibility;
-        }
+        write_eligibility_if_dirty();
         perf::count_residency(bd(), full_layers, total_experts);
         perf::count_fast_layers(bd(), fast_count);
+    }
+
+    // Writes the [41] eligibility tensor on CQ0 only when it differs from what the device holds.
+    void write_eligibility_if_dirty() {
+        if (eligibility == uploaded_eligibility) {
+            return;
+        }
+        {
+            const perf::Scope w(bd(), perf::Part::sync, perf::SubPart::sync_p_write);
+            work->write_eligibility(eligibility);
+        }
+        perf::count_writes(bd(), perf::Write::p, 1, kEligibilityBytes);
+        uploaded_eligibility = eligibility;
     }
 
     // A Result ends its copy's upload: the slot is unpinned before the Host Cache's commit (§ 10.2, Tick order).
@@ -1544,7 +1579,9 @@ struct MoeStep::Impl {
         if (!drafter_hot) {
             return 0;
         }
-        drafter_hot->write_picks(0, decode_rows, hot_picks, 0);
+        std::uint64_t l2_bytes = 0;
+        const int l2_writes = drafter_hot->write_picks(0, decode_rows, hot_picks, 0, &l2_bytes);
+        perf::count_writes(bd(), perf::Write::l2, l2_writes, l2_bytes);
         return drafter_hot->variant(0);
     }
 
@@ -1605,6 +1642,9 @@ struct MoeStep::Impl {
         if (!hot || !work) {
             return std::nullopt;
         }
+        if (is_drafter_layer(layer)) {
+            return drafter_fast_path_bindings();
+        }
         if (layer < 0 || layer >= dims.layers) {
             throw std::out_of_range(
                 "MoeStep::fast_path_bindings: layer " + std::to_string(layer) + " outside 0.." +
@@ -1632,6 +1672,111 @@ struct MoeStep::Impl {
         }
         return dense::FastPathBindings{
             .slot_map = slot_map, .eligibility = eligibility, .picks_out = picks_out, .b_table = std::move(b_table)};
+    }
+
+    // The Drafter layer's bindings (015-QW4-PERF/MOE/DRAFTER-FAST): the Drafter experts are device-resident
+    // (slot_map row 40 is the identity 0..255), so no placement.slots/hot; route_topk is fixed top-8 over 256.
+    std::optional<dense::FastPathBindings> drafter_fast_path_bindings() const {
+        if (!options.fast_path || shape.experts != kSlotMapExperts || dims.picks != static_cast<int>(kPicksPerRecord)) {
+            return std::nullopt;
+        }
+        if (!drafter_hot || drafter_hot->variants(0) <= 1) {
+            return std::nullopt;
+        }
+        const ttnn::Tensor* slot_map = work->slot_map();
+        const ttnn::Tensor* eligibility = work->eligibility();
+        const ttnn::Tensor* picks_out = work->picks_out();
+        if (slot_map == nullptr || eligibility == nullptr || picks_out == nullptr) {
+            return std::nullopt;
+        }
+        std::optional<ops::RouteTopkBTable> b_table = drafter_hot->compact_table(0, 1);
+        if (!b_table.has_value()) {
+            return std::nullopt;
+        }
+        return dense::FastPathBindings{
+            .slot_map = slot_map, .eligibility = eligibility, .picks_out = picks_out, .b_table = std::move(b_table)};
+    }
+
+    // Drafter step eligibility (015-QW4-PERF/MOE/DRAFTER-FAST): consumes the previous Drafter picks, dirty-writes
+    // eligibility[40], invalidates the Drafter compact table on any fast <-> host switch and returns the choice.
+    bool drafter_step_begin(bool want) {
+        if (!hot || !work) {
+            throw std::logic_error("MoeStep::drafter_step_begin: before prepare()");
+        }
+        consume_drafter_pending();
+        const bool has_drafter = shape.drafter_layers == 1;
+        const bool eligible =
+            has_drafter && want && options.fast_path && !options.all_cold && drafter_fast_path_bindings().has_value();
+        const auto layer = static_cast<std::size_t>(shape.backbone_layers);
+        if (layer < eligibility.size()) {
+            eligibility[layer] = eligible ? 1U : 0U;
+            write_eligibility_if_dirty();
+        }
+        if (drafter_device_path != eligible) {
+            if (drafter_hot) {
+                drafter_hot->invalidate_compact(0);
+            }
+            drafter_device_path = eligible;
+        }
+        return eligible;
+    }
+
+    // Drafter picks D2H (015-QW4-PERF/MOE/DRAFTER-FAST): one non-blocking 64 B copy of picks_out row 40.
+    void drafter_enqueue_picks(int session, std::uint64_t pos) {
+        check_session(session, "drafter_enqueue_picks");
+        if (!work) {
+            throw std::logic_error("MoeStep::drafter_enqueue_picks: before prepare()");
+        }
+        if (pending_drafter_picks.active) {
+            consume_drafter_pending();
+        }
+        PendingDrafterPicks p;
+        p.session_index = session;
+        p.request_number = sessions[static_cast<std::size_t>(session)].number;
+        p.pos = pos;
+        p.buffer = &drafter_picks_buffers[static_cast<std::size_t>(drafter_picks_buffer_next)];
+        if (!work->copy_drafter_picks_out(*p.buffer)) {
+            throw std::logic_error("MoeStep::drafter_enqueue_picks: the device seam has no Drafter picks D2H");
+        }
+        p.active = true;
+        pending_drafter_picks = p;
+        drafter_picks_buffer_next ^= 1;
+    }
+
+    // Consumes the pending Drafter picks into UsageProfile row 40 and the trace (no observe/counters, as host
+    // route_drafter); synchronizes CQ0 only when cq0_finished() has not reported its Finish.
+    void consume_drafter_pending() {
+        if (!pending_drafter_picks.active) {
+            return;
+        }
+        const PendingDrafterPicks p = pending_drafter_picks;
+        pending_drafter_picks.active = false;
+        if (!p.landed) {
+            work->wait_device();
+        }
+        constexpr std::size_t k = kPicksPerRecord;
+        std::array<placement::Expert, k> experts{};
+        std::array<float, k> weights{};
+        std::array<std::uint8_t, k> on_device{};
+        std::array<placement::Tier, k> tiers{};
+        decode_picks_record(p.buffer->data(), k, std::span<placement::Expert>(experts), std::span<float>(weights));
+        on_device.fill(1U);
+        tiers.fill(placement::Tier::device);
+        const placement::LayerStep ls{
+            .session = p.request_number,
+            .phase = placement::Phase::decode,
+            .pos = p.pos,
+            .tokens = 1,
+            .layer = static_cast<std::uint16_t>(shape.backbone_layers),
+            .experts = experts,
+            .weights = weights,
+            .on_device = on_device,
+            .tiers = tiers};
+        profile.count(ls);
+        if (trace != nullptr) {
+            const perf::Scope tr(bd(), perf::Part::routing, perf::SubPart::routing_trace);
+            trace->step(ls, placement::LayerTiming{});
+        }
     }
 
     // A Prefill Sweep's route(c) (§ 10.7): chunk c's picks and x into the union; at the last chunk the route body
@@ -2318,6 +2463,9 @@ struct MoeStep::Impl {
         if (pending_picks.active) {
             pending_picks.landed = true;
         }
+        if (pending_drafter_picks.active) {
+            pending_drafter_picks.landed = true;
+        }
     }
 
     // Consumes the pending picks into observe, UsageProfile::count, the Session and total counters and the trace;
@@ -2339,14 +2487,11 @@ struct MoeStep::Impl {
                 }
                 any = true;
                 const std::byte* rec = p.buffer->data() + (l * kPicksRecordBytes);
-                for (std::size_t j = 0; j < k; ++j) {
-                    std::uint16_t id = 0;
-                    std::memcpy(&id, rec + (j * sizeof(std::uint16_t)), sizeof(id));
-                    picks_experts[j] = static_cast<placement::Expert>(id);
-                    std::uint32_t wbits = 0;
-                    std::memcpy(&wbits, rec + 32 + (j * sizeof(std::uint32_t)), sizeof(wbits));
-                    std::memcpy(&picks_weights[j], &wbits, sizeof(float));
-                }
+                decode_picks_record(
+                    rec,
+                    k,
+                    std::span<placement::Expert>(picks_experts).first(k),
+                    std::span<float>(picks_weights).first(k));
                 const placement::LayerStep ls{
                     .session = p.request_number,
                     .phase = p.phase,
@@ -2383,7 +2528,10 @@ struct MoeStep::Impl {
         }
     }
 
-    void drain_pending() { consume_pending(true); }
+    void drain_pending() {
+        consume_pending(true);
+        consume_drafter_pending();
+    }
 
     // The Policy's observe and the Usage Profile's count of the pending layer: host-only, so they run while the
     // write gate is open.
@@ -2722,6 +2870,10 @@ void MoeStep::cq0_finished() { impl_->cq0_finished(); }
 
 void MoeStep::drain_pending() { impl_->drain_pending(); }
 
+bool MoeStep::drafter_step_begin(bool want) { return impl_->drafter_step_begin(want); }
+
+void MoeStep::drafter_enqueue_picks(int session, std::uint64_t pos) { impl_->drafter_enqueue_picks(session, pos); }
+
 void MoeStep::load_initial_experts(bool wait, std::function<void(const InitialLoadReport&)> done) {
     impl_->load_initial_experts(wait, std::move(done));
 }
@@ -2770,12 +2922,14 @@ std::uint64_t MoeStep::layer_generation(int layer) const {
 
 MoeCounters MoeStep::counters() const {
     impl_->consume_pending(false);
+    impl_->consume_drafter_pending();
     return impl_->counters;
 }
 
 MoeCounters MoeStep::counters(int session) const {
     check_session(session, "counters");
     impl_->consume_pending(false);
+    impl_->consume_drafter_pending();
     return impl_->sessions[static_cast<std::size_t>(session)].counters;
 }
 
