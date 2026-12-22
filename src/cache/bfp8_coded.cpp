@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "cache/mxfp4_coded.hpp"
+#include "host/bfp8_face_encode.hpp"
 #include "host/cpu_features.hpp"
 #include "ttiom/loader/gguf_dequant.hpp"
 
@@ -19,31 +20,17 @@ namespace ttiom::cache::detail {
 namespace {
 
 bool pack_face_row_scalar(const float* src, std::uint8_t* exp_out, std::uint8_t* codes_out, std::uint8_t& bad_exp) {
-    std::uint32_t words[16];
-    std::uint32_t shared = 0;
-    for (int j = 0; j < 16; ++j) {
+    std::uint32_t words[host::detail::kBfp8FaceDim];
+    for (std::uint32_t j = 0; j < host::detail::kBfp8FaceDim; ++j) {
         std::memcpy(&words[j], src + j, sizeof(std::uint32_t));
-        shared = std::max(shared, (words[j] >> 23U) & 255U);
     }
+    const std::uint32_t shared = host::detail::bfp8_face_shared_exponent(words);
     if (shared != 0 && (shared < kMinValidBfp8Exp || shared > kMaxValidBfp8Exp)) {
         bad_exp = static_cast<std::uint8_t>(shared);
         return false;
     }
     *exp_out = static_cast<std::uint8_t>(shared);
-
-    // Match tt::tt_metal::bfp_simd::row_scalar<7, float> exactly.
-    constexpr int kShift = 24 - 7;
-    constexpr std::uint32_t kLimit = (1U << 7) - 1;
-    for (int j = 0; j < 16; ++j) {
-        const std::uint32_t exponent = (words[j] >> 23U) & 255U;
-        const std::uint32_t diff = shared - exponent;
-        std::uint32_t mantissa = (words[j] & 0x7FFFFFU) | 0x800000U;
-        mantissa = diff >= 32U ? 0U : (mantissa >> diff);
-        mantissa = (mantissa + ((1U << (kShift - 1)) - 1U) + ((mantissa >> kShift) & 1U)) >> kShift;
-        mantissa = exponent != 0 ? std::min(mantissa, kLimit) : 0U;
-        const std::uint32_t code = mantissa != 0 ? (mantissa | ((words[j] >> 31U) << 7U)) : 0U;
-        codes_out[j] = static_cast<std::uint8_t>(code);
-    }
+    host::detail::bfp8_face_codes(words, shared, codes_out);
     return true;
 }
 

@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -20,10 +21,12 @@
 
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/bfloat8.hpp>
 #include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/host_buffer.hpp>
 #include <tt-metalium/mesh_device.hpp>
+#include <tt_stl/span.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
@@ -34,9 +37,11 @@
 #include <ttnn/types.hpp>
 
 #include "dense/dram_sharded.hpp"
+#include "dense/support/bfp8_fixture.hpp"
 #include "dense/tilize.hpp"
 #include "dense/weights.hpp"
 #include "device_fixture.hpp"
+#include "host/cpu_features.hpp"
 #include "q8_reference.hpp"
 #include "support/gguf_writer.hpp"
 #include "ttiom/loader/gguf.hpp"
@@ -58,6 +63,8 @@ using ttiom::dense::Weights;
 using ttiom::gguf::Type;
 using ttiom::test::GgufWriter;
 using ttiom::test::dense::device;
+using ttiom::test::dense::make_asymmetric_rows;
+using ttiom::test::dense::make_quant_payload;
 
 fs::path temp_dir() {
     if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
@@ -122,6 +129,76 @@ GgufTensorSpec make_kn_spec(
                 ttiom::dense::dequantize_rows_to_bf16(st->info->type, raw, valid_n, K, bf16);
                 ttiom::dense::tilize_kn_bf16(bf16, K, valid_n, padded_cols, out);
             }};
+}
+
+GgufTensorSpec make_bfp8_kn_spec(
+    std::string internal_name, int layer, std::string gguf_name, std::uint32_t K, std::uint32_t N) {
+    return GgufTensorSpec{
+        .internal_name = std::move(internal_name),
+        .layer = layer,
+        .rows = K,
+        .cols = N,
+        .dtype = ttnn::DataType::BFLOAT8_B,
+        .produce_pages =
+            [gguf_name = std::move(gguf_name), K, N](
+                const GgufSet& set, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                if (first_col >= N) {
+                    const std::vector<float> empty;
+                    ttiom::dense::tilize_kn_f32_to_bfp8(empty, K, 0U, padded_cols, out);
+                    return;
+                }
+                const auto st = set.find(gguf_name);
+                REQUIRE(st.has_value());
+                const std::uint32_t valid_n = std::min(N - first_col, padded_cols);
+                const auto tr = ttiom::gguf::traits(st->info->type);
+                const std::size_t row_bytes = (std::size_t{K} / tr.block_elems) * tr.block_bytes;
+                ttiom::io::AlignedBuffer io_buf;
+                const std::span<const std::byte> raw = set.read(
+                    FileRange{
+                        .file = st->shard,
+                        .offset = st->info->offset + (std::uint64_t{first_col} * row_bytes),
+                        .size = std::uint64_t{valid_n} * row_bytes},
+                    io_buf);
+                std::vector<float> rows;
+                ttiom::dense::dequantize_rows_to_f32(st->info->type, raw, valid_n, K, rows);
+                ttiom::dense::tilize_kn_f32_to_bfp8(rows, K, valid_n, padded_cols, out);
+            }};
+}
+
+// Independent tt-metal oracle: pack concrete [K, padded_n] values (explicitly transposed and zero-padded by the
+// oracle's face-order tile layout) with pack_as_bfp8_tiles<float>. Needs the device context open.
+std::vector<std::byte> ttmetal_bfp8_pages(
+    std::span<const float> rows, std::uint32_t K, std::uint32_t valid_n, std::uint32_t padded_n) {
+    const std::uint32_t rt = (K + 31U) / 32U;
+    const std::uint32_t ct = (padded_n + 31U) / 32U;
+    std::vector<std::byte> out(std::size_t{rt} * ct * ttiom::dense::kBfp8TileBytes);
+    std::vector<float> tile(std::size_t{32U} * 32U);
+    for (std::uint32_t tr = 0; tr < rt; ++tr) {
+        for (std::uint32_t tc = 0; tc < ct; ++tc) {
+            std::fill(tile.begin(), tile.end(), 0.0f);
+            for (std::uint32_t f = 0; f < 4U; ++f) {
+                const std::uint32_t fy = f / 2U;
+                const std::uint32_t fx = f % 2U;
+                for (std::uint32_t fr = 0; fr < 16U; ++fr) {
+                    const std::uint32_t k = (tr * 32U) + (fy * 16U) + fr;
+                    for (std::uint32_t fc = 0; fc < 16U; ++fc) {
+                        const std::uint32_t n = (tc * 32U) + (fx * 16U) + fc;
+                        if (k < K && n < valid_n) {
+                            tile[(256U * f) + (16U * fr) + fc] = rows[std::size_t{n} * K + k];
+                        }
+                    }
+                }
+            }
+            const std::vector<std::uint32_t> packed =
+                pack_as_bfp8_tiles<float>(ttsl::make_const_span(tile), /*row_major_input=*/false, false);
+            REQUIRE(packed.size() == ttiom::dense::kBfp8TileBytes / 4U);
+            std::memcpy(
+                out.data() + ((std::size_t{tr} * ct + tc) * ttiom::dense::kBfp8TileBytes),
+                packed.data(),
+                ttiom::dense::kBfp8TileBytes);
+        }
+    }
+    return out;
 }
 
 std::uint16_t rd_u16(const std::byte* p) {
@@ -1152,4 +1229,212 @@ TEST_CASE("dense::Weights Q8 upload: fused GR down K-sharded pages, -128 fallbac
         doctest::Contains("no legacy fallback producer"),
         std::invalid_argument);
     CHECK_FALSE(produced);
+}
+
+TEST_CASE("dense::Weights and upload_sharded(GgufSet): BFLOAT8_B pages, padding, chunks and tt-metal oracle") {
+    using ttiom::host::detail::CpuFeatures;
+    using ttiom::host::detail::ScopedCpuFeatures;
+    constexpr std::uint32_t kK = 256;
+    constexpr std::uint32_t kInterN = 64;
+    constexpr std::uint32_t kPadN = 384;
+    constexpr std::uint32_t kChunkN = 960;
+    constexpr std::uint32_t kAllPadN = 320;
+
+    const std::vector<float> inter_vals = make_values(std::size_t{kInterN} * kK, 0.125f);
+    const std::vector<float> pad_vals = make_values(std::size_t{kPadN} * kK, 0.0625f);
+    const std::vector<float> chunk_vals = make_values(std::size_t{kChunkN} * kK, 0.03125f);
+    const std::vector<float> allpad_vals = make_values(std::size_t{kAllPadN} * kK, 0.03125f);
+
+    const ScopedFile file{temp_dir() / "test_dense_gguf_upload_bfp8.gguf"};
+    {
+        GgufWriter w;
+        w.set_alignment(4096);
+        w.add_string("general.architecture", "qwen4exp");
+        w.add_u32("qwen4exp.block_count", 1);
+        w.add_u32("qwen4exp.expert_count", 1);
+        w.add_u32("qwen4exp.embedding_length", kK);
+        w.add_u32("qwen4exp.expert_feed_forward_length", kK);
+        w.add_tensor("blk.0.ffn_gate_exps.weight", Type::MXFP4, {kK, kK, 1});
+        w.add_tensor("blk.0.ffn_up_exps.weight", Type::MXFP4, {kK, kK, 1});
+        w.add_tensor("blk.0.ffn_down_exps.weight", Type::MXFP4, {kK, kK, 1});
+        w.add_tensor("blk.0.inter8.weight", Type::F32, {kK, kInterN}, pack_f32(inter_vals));
+        w.add_tensor("blk.0.padded8.weight", Type::F32, {kK, kPadN}, pack_f32(pad_vals));
+        w.add_tensor("blk.0.allpad8.weight", Type::F32, {kK, kAllPadN}, pack_f32(allpad_vals));
+        w.add_tensor("output8.weight", Type::F32, {kK, kChunkN}, pack_f32(chunk_vals));
+        w.write(file.path);
+    }
+    const GgufSet set(file.path);
+    ttnn::MeshDevice& dev = device();
+
+    // 1. Both forced scalar and the default (AVX-512 when supported) match tt-metal's packer on asymmetric
+    //    multi-tile values: zero groups, signs, exponent boundaries, ties, saturation and mixed magnitudes.
+    {
+        constexpr std::uint32_t K = 67, valid_n = 45, padded_n = 96;
+        const std::vector<float> rows = make_asymmetric_rows(K, valid_n);
+        const std::vector<std::byte> oracle = ttmetal_bfp8_pages(rows, K, valid_n, padded_n);
+        REQUIRE(oracle.size() == 3U * 3U * ttiom::dense::kBfp8TileBytes);
+        std::vector<std::byte> scalar_out;
+        {
+            const ScopedCpuFeatures fake{CpuFeatures{}};
+            ttiom::dense::tilize_kn_f32_to_bfp8(rows, K, valid_n, padded_n, scalar_out);
+        }
+        std::vector<std::byte> default_out;
+        ttiom::dense::tilize_kn_f32_to_bfp8(rows, K, valid_n, padded_n, default_out);
+        CHECK(scalar_out == oracle);
+        CHECK(default_out == oracle);
+    }
+
+    GgufUploadPlan plan;
+    plan.top = {"lm_head.weight", "allpad.weight"};
+    plan.tensors.push_back(make_bfp8_kn_spec("layers.0.inter8.weight", 0, "blk.0.inter8.weight", kK, kInterN));
+    plan.tensors.push_back(make_bfp8_kn_spec("layers.0.padded8.weight", 0, "blk.0.padded8.weight", kK, kPadN));
+    const GgufTensorSpec allpad_spec = make_bfp8_kn_spec("allpad.weight", -1, "blk.0.allpad8.weight", kK, kAllPadN);
+    const GgufTensorSpec head_spec = make_bfp8_kn_spec("lm_head.weight", -1, "output8.weight", kK, kChunkN);
+    plan.tensors.push_back(allpad_spec);
+    plan.tensors.push_back(head_spec);
+
+    const std::array table{
+        ds::Entry{.name = "padded8.weight", .readers = 1, .chunks = 1, .out = ttnn::DataType::FLOAT32, .pads = true},
+        ds::Entry{.name = "lm_head.weight", .readers = 2, .chunks = 2, .out = ttnn::DataType::FLOAT32, .pads = true},
+        ds::Entry{.name = "allpad.weight", .readers = 2, .chunks = 2, .out = ttnn::DataType::FLOAT32, .pads = true},
+    };
+
+    const Weights weights(dev, set, table, plan, std::optional<std::vector<int>>{{0}}, /*top=*/true);
+    CHECK(weights.has_layer(0));
+    CHECK(weights.has_top());
+    CHECK(weights.size() == 4U);
+
+    const auto check_bytes = [](const ttnn::Tensor& t, const std::vector<std::byte>& expected) {
+        CHECK(t.dtype() == ttnn::DataType::BFLOAT8_B);
+        CHECK(t.tensor_spec().compute_packed_buffer_size_bytes() == expected.size());
+        CHECK(raw_tensor_bytes(t) == expected);
+    };
+
+    // 2. Interleaved [K, N] BFLOAT8_B upload.
+    {
+        const ttnn::Tensor& t = weights.at(0, "inter8.weight");
+        CHECK(t.logical_shape() == ttnn::Shape({kK, kInterN}));
+        const std::vector<std::byte> expected = ttmetal_bfp8_pages(inter_vals, kK, kInterN, kInterN);
+        REQUIRE(expected.size() == (kK / 32U) * (kInterN / 32U) * ttiom::dense::kBfp8TileBytes);
+        check_bytes(t, expected);
+    }
+
+    // 3. DRAM-sharded padded [K, 384] -> [K, 512] with zero padding.
+    {
+        const ttnn::Tensor& t = weights.at(0, "padded8.weight");
+        const std::uint32_t padded_cols = t.logical_shape()[-1];
+        CHECK(padded_cols == 512U);
+        const std::vector<std::byte> expected = ttmetal_bfp8_pages(pad_vals, kK, kPadN, padded_cols);
+        REQUIRE(expected.size() == (kK / 32U) * (padded_cols / 32U) * ttiom::dense::kBfp8TileBytes);
+        check_bytes(t, expected);
+    }
+
+    // 4. Multi-chunk lm_head [K, 960] -> 2 chunks of [K, 512]: unequal valid widths (512 and 448 with padding).
+    {
+        const std::span<const ttnn::Tensor> w_chunks = weights.top_chunks("lm_head.weight");
+        const std::vector<ttnn::Tensor> direct_chunks = ttiom::dense::upload_sharded(dev, set, table, head_spec);
+        REQUIRE(w_chunks.size() == 2U);
+        REQUIRE(direct_chunks.size() == 2U);
+        for (std::size_t ci = 0; ci < 2U; ++ci) {
+            const std::uint32_t chunk_cols = w_chunks[ci].logical_shape()[-1];
+            CHECK(chunk_cols == 512U);
+            const std::uint32_t first_col = static_cast<std::uint32_t>(ci) * chunk_cols;
+            const std::uint32_t valid_n = first_col < kChunkN ? std::min(kChunkN - first_col, chunk_cols) : 0U;
+            CAPTURE(ci);
+            CAPTURE(valid_n);
+            CHECK(valid_n == (ci == 0U ? 512U : 448U));
+            const std::span<const float> slice =
+                std::span<const float>(chunk_vals).subspan(std::size_t{first_col} * kK, std::size_t{valid_n} * kK);
+            const std::vector<std::byte> expected = ttmetal_bfp8_pages(slice, kK, valid_n, chunk_cols);
+            REQUIRE(expected.size() == (kK / 32U) * (chunk_cols / 32U) * ttiom::dense::kBfp8TileBytes);
+            check_bytes(w_chunks[ci], expected);
+            check_bytes(direct_chunks[ci], expected);
+        }
+    }
+
+    // 5. Multi-chunk allpad [K, 320] -> chunk 0 valid 320 with padding, chunk 1 wholly past N (zero pages).
+    {
+        const std::span<const ttnn::Tensor> w_chunks = weights.top_chunks("allpad.weight");
+        const std::vector<ttnn::Tensor> direct_chunks = ttiom::dense::upload_sharded(dev, set, table, allpad_spec);
+        REQUIRE(w_chunks.size() == 2U);
+        REQUIRE(direct_chunks.size() == 2U);
+        for (std::size_t ci = 0; ci < 2U; ++ci) {
+            const std::uint32_t chunk_cols = w_chunks[ci].logical_shape()[-1];
+            CHECK(chunk_cols == 512U);
+            const std::uint32_t first_col = static_cast<std::uint32_t>(ci) * chunk_cols;
+            const std::uint32_t valid_n = first_col < kAllPadN ? std::min(kAllPadN - first_col, chunk_cols) : 0U;
+            CAPTURE(ci);
+            CAPTURE(valid_n);
+            CHECK(valid_n == (ci == 0U ? 320U : 0U));
+            std::span<const float> slice;
+            if (valid_n > 0U) {
+                slice =
+                    std::span<const float>(allpad_vals).subspan(std::size_t{first_col} * kK, std::size_t{valid_n} * kK);
+            }
+            const std::vector<std::byte> expected = ttmetal_bfp8_pages(slice, kK, valid_n, chunk_cols);
+            REQUIRE(expected.size() == (kK / 32U) * (chunk_cols / 32U) * ttiom::dense::kBfp8TileBytes);
+            if (valid_n == 0U) {
+                CHECK(std::all_of(expected.begin(), expected.end(), [](std::byte b) { return b == std::byte{0}; }));
+            }
+            check_bytes(w_chunks[ci], expected);
+            check_bytes(direct_chunks[ci], expected);
+        }
+    }
+}
+
+TEST_CASE("dense::Weights(GgufSet): quantized BFLOAT8_B rows match tt-metal oracle") {
+    constexpr std::uint32_t kK = 256, kN = 48;
+    struct Case {
+        Type type;
+        const char* name;
+    };
+    const std::array cases{
+        Case{Type::Q4_K, "q4k8"},
+        Case{Type::Q5_K, "q5k8"},
+        Case{Type::Q6_K, "q6k8"},
+        Case{Type::MXFP4, "mxfp48"},
+        Case{Type::BF16, "bf168"},
+    };
+
+    const ScopedFile file{temp_dir() / "test_dense_gguf_upload_bfp8_quant.gguf"};
+    {
+        GgufWriter w;
+        w.set_alignment(4096);
+        w.add_string("general.architecture", "qwen4exp");
+        w.add_u32("qwen4exp.block_count", 1);
+        w.add_u32("qwen4exp.expert_count", 1);
+        w.add_u32("qwen4exp.embedding_length", kK);
+        w.add_u32("qwen4exp.expert_feed_forward_length", kK);
+        w.add_tensor("blk.0.ffn_gate_exps.weight", Type::MXFP4, {kK, kK, 1});
+        w.add_tensor("blk.0.ffn_up_exps.weight", Type::MXFP4, {kK, kK, 1});
+        w.add_tensor("blk.0.ffn_down_exps.weight", Type::MXFP4, {kK, kK, 1});
+        for (const Case& c : cases) {
+            w.add_tensor(
+                std::string{"blk.0."} + c.name + ".weight", c.type, {kK, kN}, make_quant_payload(c.type, kN, kK));
+        }
+        w.write(file.path);
+    }
+    const GgufSet set(file.path);
+    ttnn::MeshDevice& dev = device();
+
+    GgufUploadPlan plan;
+    for (const Case& c : cases) {
+        plan.tensors.push_back(make_bfp8_kn_spec(
+            std::string{"layers.0."} + c.name + ".weight", 0, std::string{"blk.0."} + c.name + ".weight", kK, kN));
+    }
+    constexpr std::array<ds::Entry, 0> no_sharded_entries{};
+    const Weights weights(dev, set, no_sharded_entries, plan, std::optional<std::vector<int>>{{0}}, /*top=*/false);
+
+    for (const Case& c : cases) {
+        CAPTURE(c.name);
+        const std::vector<std::byte> payload = make_quant_payload(c.type, kN, kK);
+        std::vector<float> rows;
+        ttiom::dense::dequantize_rows_to_f32(c.type, payload, kN, kK, rows);
+        const std::vector<std::byte> expected = ttmetal_bfp8_pages(rows, kK, kN, kN);
+        REQUIRE(expected.size() == (kK / 32U) * ((kN + 31U) / 32U) * ttiom::dense::kBfp8TileBytes);
+        const ttnn::Tensor& t = weights.at(0, std::string{c.name} + ".weight");
+        CHECK(t.dtype() == ttnn::DataType::BFLOAT8_B);
+        CHECK(t.tensor_spec().compute_packed_buffer_size_bytes() == expected.size());
+        CHECK(raw_tensor_bytes(t) == expected);
+    }
 }

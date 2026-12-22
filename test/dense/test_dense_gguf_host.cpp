@@ -4,6 +4,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -13,13 +14,16 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "dense/embedding.hpp"
+#include "dense/support/bfp8_fixture.hpp"
 #include "dense/tilize.hpp"
 #include "dense/weights.hpp"
+#include "host/cpu_features.hpp"
 #include "support/gguf_writer.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/gguf_dequant.hpp"
@@ -32,6 +36,8 @@ using ttiom::GgufSet;
 using ttiom::dense::EmbeddingTable;
 using ttiom::gguf::Type;
 using ttiom::test::GgufWriter;
+using ttiom::test::dense::make_asymmetric_rows;
+using ttiom::test::dense::make_quant_payload;
 
 fs::path temp_dir() {
     if (const char* d = std::getenv("TTIOM_TEST_TMP_DIR"); d != nullptr && *d != '\0') {
@@ -77,55 +83,6 @@ void add_min_qwen4_header(GgufWriter& w, std::uint32_t hidden = 256, std::uint32
     w.add_tensor("blk.0.ffn_gate_exps.weight", Type::MXFP4, {hidden, inter, 1});
     w.add_tensor("blk.0.ffn_up_exps.weight", Type::MXFP4, {hidden, inter, 1});
     w.add_tensor("blk.0.ffn_down_exps.weight", Type::MXFP4, {inter, hidden, 1});
-}
-
-// Encodes valid zero-free / finite payloads for representative quant types (width must be 256).
-std::vector<std::byte> make_quant_payload(Type type, std::uint32_t vocab, std::uint32_t width) {
-    const auto tr = ttiom::gguf::traits(type);
-    const std::size_t row_bytes = (width / tr.block_elems) * tr.block_bytes;
-    std::vector<std::byte> buf(std::size_t{vocab} * row_bytes, std::byte{0});
-    if (type == Type::MXFP4) {
-        // E8M0 scale = 127 (2^0 = 1.0), nibbles = 0x21 (elements 1.0, 2.0) etc.
-        for (std::size_t b = 0; b < buf.size(); b += 17) {
-            buf[b] = static_cast<std::byte>(127);
-            for (std::size_t j = 1; j < 17; ++j) {
-                buf[b + j] = static_cast<std::byte>(((b + j) & 0x7U) | ((((b + j + 1) & 0x7U)) << 4));
-            }
-        }
-    } else if (type == Type::Q8_0) {
-        // f16 scale = 0.25f (0x3400), followed by 32 int8 quants.
-        const std::uint16_t d = f32_to_f16(0.25f);
-        for (std::size_t b = 0; b < buf.size(); b += 34) {
-            std::memcpy(buf.data() + b, &d, 2);
-            for (std::size_t j = 0; j < 32; ++j) {
-                buf[b + 2 + j] = static_cast<std::byte>(static_cast<std::int8_t>(static_cast<int>(j) - 16));
-            }
-        }
-    } else if (type == Type::Q4_K) {
-        // f16 d = 0.5f, f16 dmin = 0.125f, scales & qs non-zero.
-        const std::uint16_t d = f32_to_f16(0.5f);
-        const std::uint16_t dmin = f32_to_f16(0.125f);
-        for (std::size_t b = 0; b < buf.size(); b += 144) {
-            std::memcpy(buf.data() + b, &d, 2);
-            std::memcpy(buf.data() + b + 2, &dmin, 2);
-            for (std::size_t j = 4; j < 144; ++j) {
-                buf[b + j] = static_cast<std::byte>((b + j) & 0x3FU);
-            }
-        }
-    } else if (type == Type::Q6_K) {
-        // 128 ql, 64 qh, 16 scales (int8), 2 f16 d at offset 208.
-        const std::uint16_t d = f32_to_f16(0.125f);
-        for (std::size_t b = 0; b < buf.size(); b += 210) {
-            for (std::size_t j = 0; j < 192; ++j) {
-                buf[b + j] = static_cast<std::byte>((b + j * 7) & 0xFFU);
-            }
-            for (std::size_t j = 192; j < 208; ++j) {
-                buf[b + j] = static_cast<std::byte>(static_cast<std::int8_t>(2));
-            }
-            std::memcpy(buf.data() + b + 208, &d, 2);
-        }
-    }
-    return buf;
 }
 
 }  // namespace
@@ -1040,5 +997,323 @@ TEST_CASE("dense::dense_plan_digest: deterministic XXH3-128 fixture, order invar
         p.useful_bytes = 1;
         p.padded_bytes = 2;
         CHECK_FALSE(differs(p));
+    }
+}
+
+namespace {
+
+constexpr std::uint32_t ceil_tiles_32(std::uint32_t n) { return (n + 31U) / 32U; }
+
+// Independent encode oracle: scale the FP32 value by 2^(6 - (shared - 127)) in double and round to
+// nearest even with the default FP rounding mode (not the production bit-shift arithmetic).
+std::uint8_t reference_bfp8_code(std::uint32_t word, std::uint32_t shared) {
+    const std::uint32_t exp = (word >> 23U) & 0xFFU;
+    if (exp == 0U) {
+        return 0U;  // subnormal/zero lanes encode as 0
+    }
+    const float value = std::bit_cast<float>(word);
+    const double scaled = std::ldexp(std::fabs(static_cast<double>(value)), 133 - static_cast<int>(shared));
+    const double rounded = std::nearbyint(scaled);
+    if (rounded < 1.0) {
+        return 0U;
+    }
+    const auto magnitude = static_cast<std::uint32_t>(std::min(rounded, 127.0));
+    return static_cast<std::uint8_t>(magnitude | ((word >> 31U) << 7U));
+}
+
+// Independent reference in logical [K, padded_n] tile order (docs/formats.md § Uniform bfp8_b tile layout).
+std::vector<std::byte> reference_tilize_bfp8(
+    std::span<const float> rows, std::uint32_t K, std::uint32_t valid_n, std::uint32_t padded_n) {
+    const std::uint32_t rt = ceil_tiles_32(K);
+    const std::uint32_t ct = ceil_tiles_32(padded_n);
+    std::vector<std::byte> out(std::size_t{rt} * ct * ttiom::dense::kBfp8TileBytes, std::byte{0});
+    for (std::uint32_t tr = 0; tr < rt; ++tr) {
+        for (std::uint32_t tc = 0; tc < ct; ++tc) {
+            auto* page = reinterpret_cast<std::uint8_t*>(
+                out.data() + ((std::size_t{tr} * ct + tc) * ttiom::dense::kBfp8TileBytes));
+            for (std::uint32_t f = 0; f < 4U; ++f) {
+                const std::uint32_t fy = f / 2U;
+                const std::uint32_t fx = f % 2U;
+                for (std::uint32_t fr = 0; fr < 16U; ++fr) {
+                    const std::uint32_t k = (tr * 32U) + (fy * 16U) + fr;
+                    const std::uint32_t c0 = (tc * 32U) + (fx * 16U);
+                    std::uint32_t words[16];
+                    std::uint32_t shared = 0;
+                    for (std::uint32_t fc = 0; fc < 16U; ++fc) {
+                        const std::uint32_t n = c0 + fc;
+                        std::uint32_t w = 0;
+                        if (k < K && n < valid_n) {
+                            std::memcpy(&w, &rows[std::size_t{n} * K + k], 4);
+                        }
+                        words[fc] = w;
+                        shared = std::max(shared, (w >> 23U) & 0xFFU);
+                    }
+                    page[16U * f + fr] = static_cast<std::uint8_t>(shared);
+                    for (std::uint32_t fc = 0; fc < 16U; ++fc) {
+                        page[64U + (256U * f) + (16U * fr) + fc] = reference_bfp8_code(words[fc], shared);
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("dense::tilize_kn_f32_to_bfp8: matches independent reference on asymmetric multi-tile values") {
+    constexpr std::uint32_t K = 67, valid_n = 45, padded_n = 96;
+    const std::vector<float> rows = make_asymmetric_rows(K, valid_n);
+    std::vector<std::byte> out;
+    ttiom::dense::tilize_kn_f32_to_bfp8(rows, K, valid_n, padded_n, out);
+    REQUIRE(out.size() == 3U * 3U * ttiom::dense::kBfp8TileBytes);
+    const std::vector<std::byte> expected = reference_tilize_bfp8(rows, K, valid_n, padded_n);
+    CHECK(out == expected);
+
+    // Spot checks against hand-worked bytes in tile (0, 0).
+    const auto byte_at = [&](std::size_t i) { return std::to_integer<std::uint8_t>(out[i]); };
+    CHECK(byte_at(0) == 0U);               // k=0 zero group: exponent 0
+    CHECK(byte_at(64) == 0U);              // k=0 zero group: first code 0
+    CHECK(byte_at(1) == 1U);               // k=1 shared exponent 1 (min normal)
+    CHECK(byte_at(80 + 7) == 0U);          // k=1 subnormal lane flushed
+    CHECK(byte_at(2) == 254U);             // k=2 shared exponent 254
+    CHECK(byte_at(96) == 127U);            // k=2 saturation at 127
+    CHECK(byte_at(3) == 127U);             // k=3 ties
+    CHECK(byte_at(112) == 64U);            // 1.0 -> q 64
+    CHECK(byte_at(113) == 64U);            // tie rounds to even 64
+    CHECK(byte_at(114) == 0xC0U);          // negative tie keeps sign, q 64
+    CHECK(byte_at(115) == 65U);            // above tie rounds up to 65
+    CHECK(byte_at(5) == 0U);               // k=5 shared exponent 0
+    CHECK(byte_at(64 + 80) == 0U);         // k=5 code 0
+    CHECK(byte_at(6) == 127U);             // k=6 shared exponent 127
+    CHECK(byte_at(64 + 96) == 0x42U);      // 1.0234375: odd-q tie (65.5) rounds to even 66
+    CHECK(byte_at(64 + 96 + 1) == 0xC2U);  // negative odd-q tie keeps sign, rounds to 66
+    // Whole padded tiles (tc=2) are zero; the K tail in tr=2 has only faces 0 and 1 populated.
+    for (std::size_t i = 0; i < ttiom::dense::kBfp8TileBytes; ++i) {
+        CHECK(byte_at(2U * ttiom::dense::kBfp8TileBytes + i) == 0U);
+        CHECK(byte_at(5U * ttiom::dense::kBfp8TileBytes + i) == 0U);
+        CHECK(byte_at(8U * ttiom::dense::kBfp8TileBytes + i) == 0U);
+    }
+    constexpr std::size_t kTailTile = 6U * ttiom::dense::kBfp8TileBytes;
+    for (std::size_t i = 32U; i < 64U; ++i) {
+        CHECK(byte_at(kTailTile + i) == 0U);  // faces 2 and 3 exponent bytes
+    }
+    for (std::size_t i = 576U; i < ttiom::dense::kBfp8TileBytes; ++i) {
+        CHECK(byte_at(kTailTile + i) == 0U);  // faces 2 and 3 code bytes
+    }
+}
+
+TEST_CASE("dense::tilize_kn_f32_to_bfp8: direct FP32 differs from BF16-intermediate packing") {
+    constexpr std::uint32_t K = 32, valid_n = 32, padded_n = 32;
+    constexpr std::uint32_t kAbovetTie = 0x3F810001U;  // 1 + 2^-7 + 2^-23
+    std::vector<float> rows(std::size_t{valid_n} * K, 1.0f);
+    std::memcpy(&rows[0], &kAbovetTie, 4);
+    std::vector<std::byte> direct;
+    ttiom::dense::tilize_kn_f32_to_bfp8(rows, K, valid_n, padded_n, direct);
+
+    std::vector<float> bf16_rounded = rows;
+    for (float& v : bf16_rounded) {
+        const std::uint16_t h = f32_to_bf16(v);
+        const std::uint32_t bits = std::uint32_t{h} << 16U;
+        std::memcpy(&v, &bits, 4);
+    }
+    std::vector<std::byte> via_bf16;
+    ttiom::dense::tilize_kn_f32_to_bfp8(bf16_rounded, K, valid_n, padded_n, via_bf16);
+
+    REQUIRE(direct.size() == ttiom::dense::kBfp8TileBytes);
+    REQUIRE(via_bf16.size() == direct.size());
+    CHECK(direct != via_bf16);
+    CHECK(std::to_integer<std::uint8_t>(direct[0]) == 127U);
+    CHECK(std::to_integer<std::uint8_t>(direct[64]) == 65U);
+    CHECK(std::to_integer<std::uint8_t>(via_bf16[64]) == 64U);
+}
+
+TEST_CASE("dense::tilize_kn_f32_to_bfp8: Q4_K, Q5_K, Q6_K, MXFP4 and BF16 rows match references") {
+    constexpr std::uint32_t K = 256, valid_n = 48, padded_n = 64;
+    for (const Type type : {Type::Q4_K, Type::Q5_K, Type::Q6_K, Type::MXFP4, Type::BF16}) {
+        CAPTURE(ttiom::gguf::type_name(type));
+        const std::vector<std::byte> payload = make_quant_payload(type, valid_n, K);
+        const auto tr = ttiom::gguf::traits(type);
+        const std::size_t row_bytes = (K / tr.block_elems) * tr.block_bytes;
+        REQUIRE(payload.size() == std::size_t{valid_n} * row_bytes);
+
+        std::vector<float> ref_rows(std::size_t{valid_n} * K);
+        for (std::uint32_t r = 0; r < valid_n; ++r) {
+            const std::span<const std::byte> row_src =
+                std::span(payload).subspan(std::size_t{r} * row_bytes, row_bytes);
+            const std::span<float> row_dst(ref_rows.data() + (std::size_t{r} * K), K);
+            ttiom::gguf::dequantize_row(type, row_src, row_dst, K);
+        }
+        const std::vector<std::byte> expected = reference_tilize_bfp8(ref_rows, K, valid_n, padded_n);
+
+        std::vector<float> f32;
+        ttiom::dense::dequantize_rows_to_f32(type, payload, valid_n, K, f32);
+        std::vector<std::byte> got;
+        ttiom::dense::tilize_kn_f32_to_bfp8(f32, K, valid_n, padded_n, got);
+        CHECK(got == expected);
+    }
+}
+
+TEST_CASE("dense::tilize_kn_f32_to_bfp8: validates dimensions, spans, empty input and non-finite values") {
+    constexpr std::uint32_t K = 35, padded_n = 70;
+    std::vector<std::byte> out;
+    // valid_n == 0 with an empty span yields zero pages.
+    {
+        const std::vector<float> empty;
+        out.assign(4U, std::byte{0xA5});
+        ttiom::dense::tilize_kn_f32_to_bfp8(empty, K, 0U, padded_n, out);
+        const std::size_t pages = ceil_tiles_32(K) * ceil_tiles_32(padded_n);
+        REQUIRE(out.size() == pages * ttiom::dense::kBfp8TileBytes);
+        CHECK(std::all_of(out.begin(), out.end(), [](std::byte b) { return b == std::byte{0}; }));
+    }
+
+    const std::vector<float> one_row(32U, 1.0f);
+    CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(one_row, 0U, 1U, 32U, out), std::invalid_argument);
+    CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(one_row, 32U, 1U, 0U, out), std::invalid_argument);
+    CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(one_row, 32U, 33U, 32U, out), std::invalid_argument);
+    const std::vector<float> too_long(64U, 1.0f);
+    CHECK_THROWS_WITH_AS(
+        ttiom::dense::tilize_kn_f32_to_bfp8(too_long, 32U, 1U, 32U, out),
+        doctest::Contains("source element count does not match valid_n * K"),
+        std::invalid_argument);
+    const std::vector<float> too_short(16U, 1.0f);
+    CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(too_short, 32U, 1U, 32U, out), std::invalid_argument);
+    const std::vector<float> nonempty_zero_n(1U, 1.0f);
+    CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(nonempty_zero_n, 32U, 0U, 32U, out), std::invalid_argument);
+    const std::vector<float> empty;
+    CHECK_THROWS_WITH_AS(
+        ttiom::dense::tilize_kn_f32_to_bfp8(
+            empty, std::numeric_limits<std::uint32_t>::max(), 0U, std::numeric_limits<std::uint32_t>::max(), out),
+        doctest::Contains("overflows size_t"),
+        std::invalid_argument);
+
+    for (const std::uint32_t bad_bits : {0x7F800000U, 0xFF800000U, 0x7FC00000U}) {
+        std::vector<float> bad(32U, 1.0f);
+        std::memcpy(&bad[7], &bad_bits, 4);
+        CHECK_THROWS_WITH_AS(
+            ttiom::dense::tilize_kn_f32_to_bfp8(bad, 32U, 1U, 32U, out),
+            doctest::Contains("dense: non-finite value in weight tensor"),
+            std::invalid_argument);
+    }
+}
+
+TEST_CASE("dense::tilize_kn_f32_to_bfp8: forced scalar and default dispatch match on tails and reused buffers") {
+    using ttiom::host::detail::CpuFeatures;
+    using ttiom::host::detail::ScopedCpuFeatures;
+
+    struct Shape {
+        std::uint32_t K;
+        std::uint32_t valid_n;
+        std::uint32_t padded_n;
+    };
+    const std::array<Shape, 4> shapes{{
+        {35U, 19U, 70U},
+        {33U, 17U, 32U},
+        {64U, 64U, 64U},
+        {96U, 3U, 128U},
+    }};
+    for (const Shape& s : shapes) {
+        CAPTURE(s.K);
+        CAPTURE(s.valid_n);
+        CAPTURE(s.padded_n);
+        const std::vector<float> rows = make_asymmetric_rows(s.K, s.valid_n);
+        const std::vector<std::byte> expected = reference_tilize_bfp8(rows, s.K, s.valid_n, s.padded_n);
+
+        std::vector<std::byte> scalar_out;
+        {
+            const ScopedCpuFeatures fake{CpuFeatures{}};
+            ttiom::dense::tilize_kn_f32_to_bfp8(rows, s.K, s.valid_n, s.padded_n, scalar_out);
+        }
+        CHECK(scalar_out == expected);
+
+        std::vector<std::byte> default_out;
+        ttiom::dense::tilize_kn_f32_to_bfp8(rows, s.K, s.valid_n, s.padded_n, default_out);
+        CHECK(default_out == expected);
+        CHECK(default_out == scalar_out);
+    }
+
+    // Reused output buffer: a stale larger buffer shrinks cleanly, and a zero input overwrites every byte.
+    {
+        constexpr std::uint32_t K = 67, valid_n = 45, padded_n = 96;
+        std::vector<std::byte> out;
+        ttiom::dense::tilize_kn_f32_to_bfp8(make_asymmetric_rows(K, valid_n), K, valid_n, padded_n, out);
+        out.insert(out.end(), 64U, std::byte{0xA5});
+        constexpr std::uint32_t K2 = 20, valid_n2 = 5, padded_n2 = 40;
+        const std::vector<float> rows2 = make_asymmetric_rows(K2, valid_n2);
+        ttiom::dense::tilize_kn_f32_to_bfp8(rows2, K2, valid_n2, padded_n2, out);
+        const std::vector<std::byte> expected2 = reference_tilize_bfp8(rows2, K2, valid_n2, padded_n2);
+        CHECK(out == expected2);
+
+        const std::vector<float> zeros(std::size_t{valid_n} * K, 0.0f);
+        out.assign(1U, std::byte{0xA5});
+        ttiom::dense::tilize_kn_f32_to_bfp8(zeros, K, valid_n, padded_n, out);
+        const std::vector<std::byte> expected_zero = reference_tilize_bfp8(zeros, K, valid_n, padded_n);
+        CHECK(out == expected_zero);
+        CHECK(std::all_of(out.begin(), out.end(), [](std::byte b) { return b == std::byte{0}; }));
+    }
+
+    // Both the forced scalar path and the default (AVX-512 when available) path reject bad inputs identically.
+    const auto check_errors = [] {
+        std::vector<std::byte> out;
+        const std::vector<float> one_row(32U, 1.0f);
+        CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(one_row, 0U, 1U, 32U, out), std::invalid_argument);
+        CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(one_row, 32U, 1U, 0U, out), std::invalid_argument);
+        CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(one_row, 32U, 33U, 32U, out), std::invalid_argument);
+        const std::vector<float> too_long(64U, 1.0f);
+        CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(too_long, 32U, 1U, 32U, out), std::invalid_argument);
+        const std::vector<float> too_short(16U, 1.0f);
+        CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(too_short, 32U, 1U, 32U, out), std::invalid_argument);
+        const std::vector<float> nonempty_zero_n(1U, 1.0f);
+        CHECK_THROWS_AS(ttiom::dense::tilize_kn_f32_to_bfp8(nonempty_zero_n, 32U, 0U, 32U, out), std::invalid_argument);
+        for (const std::uint32_t bad_bits : {0x7F800000U, 0xFF800000U, 0x7FC00000U}) {
+            std::vector<float> bad(32U, 1.0f);
+            std::memcpy(&bad[7], &bad_bits, 4);
+            CHECK_THROWS_WITH_AS(
+                ttiom::dense::tilize_kn_f32_to_bfp8(bad, 32U, 1U, 32U, out),
+                doctest::Contains("dense: non-finite value in weight tensor"),
+                std::invalid_argument);
+        }
+        // Non-finite in a K/N tail face row still fails.
+        std::vector<float> tail_bad(std::size_t{17U} * 33U, 1.0f);
+        const std::uint32_t nan_bits = 0x7FC00000U;
+        std::memcpy(&tail_bad[std::size_t{16U} * 33U + 32U], &nan_bits, 4);
+        CHECK_THROWS_WITH_AS(
+            ttiom::dense::tilize_kn_f32_to_bfp8(tail_bad, 33U, 17U, 32U, out),
+            doctest::Contains("dense: non-finite value in weight tensor"),
+            std::invalid_argument);
+    };
+    {
+        const ScopedCpuFeatures fake{CpuFeatures{}};
+        check_errors();
+    }
+    check_errors();
+}
+
+TEST_CASE("dense::tilize_kn_f32_to_bfp8: slices unequal valid chunk widths and all-padding chunks") {
+    using ttiom::host::detail::CpuFeatures;
+    using ttiom::host::detail::ScopedCpuFeatures;
+    constexpr std::uint32_t K = 35, N = 45, chunk_cols = 32;
+    const std::vector<float> full = make_asymmetric_rows(K, N);
+    // Chunk 0 has valid_n 32, chunk 1 has valid_n 13 (unequal widths), and column 64 is wholly past N.
+    for (const std::uint32_t first_col : {0U, 32U, 64U}) {
+        CAPTURE(first_col);
+        const std::uint32_t valid_n = first_col < N ? std::min(N - first_col, chunk_cols) : 0U;
+        CHECK(valid_n == (first_col == 0U ? 32U : first_col == 32U ? 13U : 0U));
+        const std::span<const float> slice =
+            valid_n == 0U ? std::span<const float>{}
+                          : std::span<const float>(full).subspan(std::size_t{first_col} * K, std::size_t{valid_n} * K);
+        const std::vector<std::byte> expected = reference_tilize_bfp8(slice, K, valid_n, chunk_cols);
+        std::vector<std::byte> scalar_out;
+        {
+            const ScopedCpuFeatures fake{CpuFeatures{}};
+            ttiom::dense::tilize_kn_f32_to_bfp8(slice, K, valid_n, chunk_cols, scalar_out);
+        }
+        std::vector<std::byte> default_out;
+        ttiom::dense::tilize_kn_f32_to_bfp8(slice, K, valid_n, chunk_cols, default_out);
+        CHECK(scalar_out == expected);
+        CHECK(default_out == expected);
+        if (first_col == 64U) {
+            CHECK(std::all_of(default_out.begin(), default_out.end(), [](std::byte b) { return b == std::byte{0}; }));
+        }
     }
 }

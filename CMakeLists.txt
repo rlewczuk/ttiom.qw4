@@ -61,6 +61,7 @@ add_library(libttiom STATIC
         src/dense/tensor_helpers.hpp
         src/dense/tilize.cpp
         src/dense/tilize.hpp
+        src/dense/tilize_bfp8_avx512.cpp
         src/dense/weights.cpp
         src/dense/weights.hpp
         src/dense/buffers.cpp
@@ -113,6 +114,17 @@ target_link_libraries(libttiom
 
 # The engine compiles grammars and masks sampling (src/engine/); no public header includes ttiom/grammar/.
 target_link_libraries(libttiom PRIVATE ttiom_grammar)
+
+# Only the AVX-512 dense bfp8_b packer TU gets ISA flags; runtime dispatch via host::detail::cpu_features()
+# keeps baseline builds and valgrind safe. Registered in ttiom_host_isa_sources so host_isa_static_init
+# verifies zero dynamic initializers.
+set_source_files_properties(${PROJECT_SOURCE_DIR}/src/dense/tilize_bfp8_avx512.cpp
+    TARGET_DIRECTORY libttiom
+    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-ffp-contract=off"
+)
+set_property(GLOBAL APPEND PROPERTY ttiom_host_isa_sources
+    ${PROJECT_SOURCE_DIR}/src/dense/tilize_bfp8_avx512.cpp
+)
 
 add_subdirectory(src/cache)
 add_subdirectory(src/devexp)

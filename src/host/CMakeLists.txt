@@ -4,6 +4,8 @@
 # ordered sweep and the GGUF Host Form.
 target_sources(libttiom
     PRIVATE
+        bfp8_face_encode.hpp
+        bfp8_face_encode_avx512.hpp
         cpu_features.cpp
         cpu_features.hpp
         f16_kernels.cpp
