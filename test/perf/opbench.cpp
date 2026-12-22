@@ -4770,6 +4770,84 @@ void add_gdn_proj(Table& t) {
         });
     }
 
+    struct Q8Mode {
+        std::string name;
+        unsigned live;
+        bool l1;
+    };
+    constexpr double q8_bytes = double(K / 32) * ((N_QKV + N_Z) / 32) * (1088 + 64) + 2.0 * K * N_HEAD * 2;
+    for (const auto& mode : std::vector<Q8Mode>{{"m1", 1, false}, {"full", 32, false}, {"l1", 1, true}}) {
+        t.push_back(Bench{
+            .name = "gdn_proj/q8-" + mode.name,
+            .reps = kReps,
+            .bytes = q8_bytes,
+            .make = [mode](ttnn::MeshDevice& dev) -> Case {
+                using namespace ttiom::ops;
+                const auto info = dense_stream_device_info(dev);
+                const auto banks = info.banks;
+                const auto copies = capped_copies(dev, kLayers, q8_bytes);
+                auto make_pairs = [&](unsigned n) {
+                    auto plan = plan_q8_code_matmul(K, n, info);
+                    auto w_mc = q8_code_weight_memory_config(plan, dev);
+                    auto s_mc = q8_code_scale_memory_config(plan, dev);
+                    auto nt = plan.geometry.nt_per_bank;
+                    std::vector<std::pair<Tensor, Tensor>> pairs;
+                    for (unsigned i = 0; i < copies; ++i) {
+                        pairs.emplace_back(
+                            zeros(dev, {nt * 32, banks * K}, DataType::BFLOAT8_B, Layout::TILE, w_mc),
+                            zeros(dev, {nt, banks * K}, DataType::UINT16, Layout::ROW_MAJOR, s_mc));
+                    }
+                    return pairs;
+                };
+                auto q = make_pairs(N_QKV), z = make_pairs(N_Z);
+                std::vector<Tensor> ab;
+                for (unsigned i = 0; i < copies; ++i) {
+                    ab.push_back(zeros(dev, {K, (banks + 1) * N_HEAD}, DataType::BFLOAT16));
+                }
+                auto mc = mode.l1 ? ttnn::L1_MEMORY_CONFIG : ttnn::DRAM_MEMORY_CONFIG;
+                auto x = rnd(dev, {R, K}, DataType::BFLOAT16);
+                if (mode.l1) {
+                    x = ttnn::to_memory_config(x, mc);
+                }
+                // Start with nonzero outputs so a missing writer fails the zero-weight check.
+                auto oq = rnd(dev, {R, N_QKV}, DataType::BFLOAT16);
+                auto oz = rnd(dev, {R, N_Z}, DataType::BFLOAT16);
+                if (mode.l1) {
+                    oq = ttnn::to_memory_config(oq, mc);
+                    oz = ttnn::to_memory_config(oz, mc);
+                }
+                auto oa = rnd(dev, {R, N_HEAD}, DataType::FLOAT32);
+                auto ob = rnd(dev, {R, N_HEAD}, DataType::FLOAT32);
+                auto cursor = std::make_shared<unsigned>(0);
+                return {
+                    .run =
+                        [=] {
+                            auto idx = (*cursor)++ % copies;
+                            constexpr auto nm = GdnProjWeightLayout::BankLocalNMajor;
+                            std::array<GdnProjBlock, 4> blocks = {
+                                {{q[idx].first, 0, N_QKV / 32, oq, 0, WeightFormat::Q8Code, &q[idx].second, nm},
+                                 {z[idx].first, 0, N_Z / 32, oz, 0, WeightFormat::Q8Code, &z[idx].second, nm},
+                                 {ab[idx], 0, 1, oa, 0},
+                                 {ab[idx], banks, 1, ob, 0}}};
+                            gdn_proj(x, blocks, MathFidelity::HiFi4, mode.live);
+                        },
+                    .check =
+                        [=] {
+                            for (auto& tensor : {oq, oz, oa, ob}) {
+                                auto vals = host_values(tensor);
+                                for (unsigned i = 0; i < mode.live * tensor.logical_shape()[-1]; ++i) {
+                                    if (vals[i] != 0) {
+                                        return 1.0;
+                                    }
+                                }
+                            }
+                            return 0.0;
+                        },
+                    .against = "zero weights",
+                    .bound = 0};
+            }});
+    }
+
     // 4. gdn_proj/fused-nmajor: BankLocalNMajor qkv + z + merged ab_w, m_live=1, bf16 HiFi4.
     t.push_back(Bench{
         .name = "gdn_proj/fused-nmajor",

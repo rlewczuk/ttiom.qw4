@@ -471,6 +471,7 @@ target_include_directories(test_ops_gdn_proj
 
 target_link_libraries(test_ops_gdn_proj
     PRIVATE
+        ttiom_q8_test_support
         ttiom_dense_test_support
         ttiom_devexp_testkit
 )

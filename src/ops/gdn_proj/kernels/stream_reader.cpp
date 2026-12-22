@@ -16,7 +16,7 @@ FORCE_INLINE uint32_t cb_for_fmt(uint32_t w_fmt) {
     if (w_fmt == 0) {
         return kCbWBf16;
     }
-    if (w_fmt == 1) {
+    if (w_fmt == 1 || w_fmt == 3) {
         return kCbWBfp8;
     }
     return kCbWBfp4;
@@ -26,7 +26,7 @@ FORCE_INLINE uint32_t tile_bytes_for_fmt(uint32_t w_fmt) {
     if (w_fmt == 0) {
         return 2048U;
     }
-    if (w_fmt == 1) {
+    if (w_fmt == 1 || w_fmt == 3) {
         return 1088U;
     }
     return 576U;
@@ -100,7 +100,10 @@ void kernel_main() {
         const uint32_t col_start = get_arg_val<uint32_t>(arg_idx + 6);
         const uint32_t col_count = get_arg_val<uint32_t>(arg_idx + 7);
         const uint32_t k_start = get_arg_val<uint32_t>(arg_idx + 8);
-        arg_idx += 9;
+#ifdef GDN_Q8
+        const uint32_t scale_addr = get_arg_val<uint32_t>(arg_idx + 9);
+#endif
+        arg_idx += 10;
 
         const uint32_t cb_w = cb_for_fmt(w_fmt);
         const uint32_t w_tile_bytes = tile_bytes_for_fmt(w_fmt);
@@ -142,7 +145,27 @@ void kernel_main() {
                     const uint64_t dram_noc =
                         get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * w_tile_bytes);
                     noc_async_read(dram_noc, get_write_ptr(cb_w), chunk_bytes);
+#ifdef GDN_Q8
+                    constexpr uint32_t scale = 5, scratch = 6;
+                    if (w_fmt == 3) {
+                        cb_reserve_back(scale, NM_BLK_K);
+                        noc_async_read(
+                            get_noc_addr_from_bank_id<true>(bank_id, scale_addr + tile_off * 64),
+                            get_write_ptr(scratch),
+                            NM_BLK_K * 64);
+                    }
+#endif
                     noc_async_read_barrier();
+#ifdef GDN_Q8
+                    if (w_fmt == 3) {
+                        auto* raw = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(scratch));
+                        auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(scale));
+                        for (uint32_t j = 0; j < NM_BLK_K; ++j) {
+                            ttiom::ops::q8_code_matmul_kernel_detail::widen_scale_strip(raw + j * 32, dst + j * 1024);
+                        }
+                        cb_push_back(scale, NM_BLK_K);
+                    }
+#endif
                     cb_push_back(cb_w, NM_BLK_K);
                     tile_off += NM_BLK_K;
                 }

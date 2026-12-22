@@ -23,6 +23,8 @@
 #include "ops/dense_stream/plan.hpp"
 #include "ops/gdn_proj/gdn_proj_kernel_sources.hpp"
 #include "ops/gdn_proj/plan.hpp"
+#include "ops/q8_code_matmul/q8_code_matmul_kernel_sources.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace ttiom::ops {
 
@@ -47,8 +49,8 @@ std::string block_err(std::size_t idx, const std::string& msg) {
 std::uint32_t weight_fmt_code(WeightFormat fmt) {
     switch (fmt) {
         case WeightFormat::Bf16: return 0U;
-        case WeightFormat::Bfp8B:
-        case WeightFormat::Q8Code: return 1U;
+        case WeightFormat::Bfp8B: return 1U;
+        case WeightFormat::Q8Code: return 3U;
         case WeightFormat::Bfp4B: return 2U;
     }
     throw std::invalid_argument("gdn_proj: unknown WeightFormat");
@@ -155,6 +157,7 @@ struct GdnProjDeviceOperation {
         const Tensor& x;
         std::vector<Tensor> weights;
         std::vector<Tensor> outs;
+        std::vector<std::optional<Tensor>> scales;
     };
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
@@ -181,7 +184,8 @@ struct GdnProjDeviceOperation {
                     .out_dtype = ba.out_dtype,
                     .out_buffer_type = ba.out_buffer_type,
                     .weight_format = ba.weight_format,
-                    .has_scales = false});
+                    .has_scales = args.scales[bi].has_value(),
+                    .scale_bytes = args.scales[bi] ? args.scales[bi]->buffer()->size() : 0});
             }
 
             const detail::GdnProjPlan plan = detail::plan_gdn_proj(attrs.k, specs, info, attrs.fidelity, attrs.m_live);
@@ -205,6 +209,11 @@ struct GdnProjDeviceOperation {
                 }
                 if (plan.stream_has_bfp8_w) {
                     add_cb(desc, kCbWBfp8, w_tiles * 1088U, stream_crs, tt::DataFormat::Bfp8_b, 1088U);
+                }
+                if (plan.stream_has_q8) {
+                    add_cb(
+                        desc, 5, plan.nm_blk_k * plan.ring_depth * 4096U, stream_crs, tt::DataFormat::Float32, 4096U);
+                    add_cb(desc, 6, plan.nm_blk_k * 64U, stream_crs, tt::DataFormat::UInt16, 64U);
                 }
                 if (plan.stream_has_bfp4_w) {
                     add_cb(desc, kCbWBfp4, w_tiles * 576U, stream_crs, tt::DataFormat::Bfp4_b, 576U);
@@ -294,6 +303,10 @@ struct GdnProjDeviceOperation {
             if (has_stream) {
                 KernelDescriptor s_reader;
                 s_reader.kernel_source = gdn_proj_kernels::stream_reader;
+                if (plan.stream_has_q8) {
+                    s_reader.kernel_source = std::string(q8_code_matmul_kernels::scale_read_helper) +
+                                             "\n#define GDN_Q8 1\n" + gdn_proj_kernels::stream_reader;
+                }
                 s_reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
                 s_reader.core_ranges = stream_crs;
                 s_reader.compile_time_args = {plan.kt, plan.ds_pass_w, plan.ds_blk_k, plan.nm_blk_k};
@@ -312,24 +325,33 @@ struct GdnProjDeviceOperation {
 
                 KernelDescriptor s_compute;
                 s_compute.kernel_source = gdn_proj_kernels::stream_compute;
+                if (plan.stream_has_q8) {
+                    s_compute.kernel_source = std::string(q8_code_matmul_kernels::scale_apply_helper) +
+                                              "\n#define GDN_Q8 1\n" + gdn_proj_kernels::stream_compute;
+                }
                 s_compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
                 s_compute.core_ranges = stream_crs;
                 s_compute.compile_time_args = {
                     plan.kt, plan.ds_pass_w, plan.ds_blk_k, plan.nm_blk_k, init_cb_w, init_cb_out};
-                s_compute.config = ComputeConfigDescriptor{
+                ComputeConfigDescriptor cc{
                     .math_fidelity = plan.fidelity,
                     .fp32_dest_acc_en = true,
                     .dst_full_sync_en = true,
                     .unpack_to_dest_mode = {},
                     .math_approx_mode = false};
 
+                if (plan.stream_has_q8) {
+                    cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+                    cc.unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
+                }
+                s_compute.config = cc;
                 const std::uint32_t stream_off = static_cast<std::uint32_t>(plan.ctrl_cores.size());
                 for (std::uint32_t scid = 0; scid < plan.stream_cores.size(); ++scid) {
                     const CoreCoord c = plan.stream_cores[scid];
                     const auto& strips = plan.core_strips[stream_off + scid];
 
                     std::vector<std::variant<std::uint32_t, Buffer*>> r_args;
-                    r_args.reserve(1 + strips.size() * 9);
+                    r_args.reserve(1 + strips.size() * 10);
                     r_args.emplace_back(static_cast<std::uint32_t>(strips.size()));
 
                     KernelDescriptor::CoreRuntimeArgs c_args;
@@ -351,6 +373,11 @@ struct GdnProjDeviceOperation {
                         r_args.emplace_back(s.col_start);
                         r_args.emplace_back(s.col_count);
                         r_args.emplace_back(s.k_start);
+                        if (args.scales[s.block_idx]) {
+                            r_args.emplace_back(args.scales[s.block_idx]->buffer());
+                        } else {
+                            r_args.emplace_back(0U);
+                        }
 
                         c_args.push_back(lcode);
                         c_args.push_back(fcode);
@@ -450,6 +477,9 @@ struct GdnProjDeviceOperation {
             attrs.k, attrs.num_blocks, attrs.m_live, attrs.fidelity, args.x.dtype(), args.x.memory_config());
         for (std::uint32_t bi = 0; bi < attrs.num_blocks; ++bi) {
             const auto& ba = attrs.block_attrs[bi];
+            if (args.scales[bi]) {
+                h = ttsl::hash::hash_objects(h, args.scales[bi]->tensor_spec(), args.weights[bi].tensor_spec());
+            }
             h = ttsl::hash::hash_objects(
                 h,
                 ba.w_k_tiles,
@@ -477,6 +507,18 @@ void gdn_proj(
     std::span<const GdnProjBlock> blocks,
     tt::tt_metal::MathFidelity fidelity,
     std::uint32_t m_live) {
+    gdn_proj(x, blocks, fidelity, m_live, {});
+}
+
+void gdn_proj(
+    const ttnn::Tensor& x,
+    std::span<const GdnProjBlock> blocks,
+    tt::tt_metal::MathFidelity fidelity,
+    std::uint32_t m_live,
+    std::span<const std::uint32_t> q8_logical_tiles) {
+    if (!q8_logical_tiles.empty() && q8_logical_tiles.size() != blocks.size()) {
+        throw std::invalid_argument("gdn_proj: expected one logical width per block");
+    }
     if (blocks.empty() || blocks.size() > kMaxGdnProjBlocks) {
         throw std::invalid_argument("gdn_proj: blocks count must be in [1, 8]");
     }
@@ -522,6 +564,7 @@ void gdn_proj(
 
     std::vector<Tensor> weights;
     std::vector<Tensor> outs;
+    std::vector<std::optional<Tensor>> scales(blocks.size());
     weights.reserve(blocks.size());
     outs.reserve(blocks.size());
 
@@ -621,6 +664,39 @@ void gdn_proj(
             throw std::invalid_argument(block_err(i, "weight must be DRAM WIDTH_SHARDED or DRAM INTERLEAVED"));
         }
 
+        const auto logical_tiles = q8_logical_tiles.empty() ? 0U : q8_logical_tiles[i];
+        if (b.weight_format == WeightFormat::Q8Code) {
+            if (b.weight_layout != GdnProjWeightLayout::BankLocalNMajor || !b.scales) {
+                throw std::invalid_argument(block_err(i, "Q8Code requires explicit BankLocalNMajor and scales"));
+            }
+            if (logical_tiles) {
+                w_n_tiles = logical_tiles;
+            }
+            if (!w_n_tiles || (w_n_tiles - 1) / info.banks + 1 != shard_n_tiles) {
+                throw std::invalid_argument(block_err(i, "invalid Q8Code logical width"));
+            }
+            const auto qp = plan_q8_code_matmul(k, w_n_tiles * 32, info);
+            const TensorSpec code_spec(
+                w_shape,
+                TensorLayout(
+                    ttnn::DataType::BFLOAT8_B, PageConfig(Layout::TILE), q8_code_weight_memory_config(qp, *dev)));
+            const TensorSpec scale_spec(
+                ttnn::Shape({1, 1, shard_n_tiles, info.banks * k}),
+                TensorLayout(
+                    ttnn::DataType::UINT16, PageConfig(Layout::ROW_MAJOR), q8_code_scale_memory_config(qp, *dev)));
+            if (b.weight.tensor_spec() != code_spec || b.weight.buffer()->size() != qp.geometry.padded_code_bytes) {
+                throw std::invalid_argument(block_err(i, "invalid Q8Code weight"));
+            }
+            if (b.scales->device() != dev || b.scales->tensor_spec() != scale_spec ||
+                b.scales->buffer()->size() != qp.geometry.padded_scale_bytes ||
+                b.scales->buffer() == b.weight.buffer() || b.scales->buffer() == x.buffer()) {
+                throw std::invalid_argument(block_err(i, "invalid Q8Code scale tensor"));
+            }
+            scales[i] = *b.scales;
+        } else if (b.scales || logical_tiles) {
+            throw std::invalid_argument(block_err(i, "scale metadata requires explicit Q8Code"));
+        }
+
         const detail::InterleavedBufferSpan ospan = buffer_span(b.out);
         if (detail::interleaved_spans_overlap(ospan, x_span)) {
             throw std::invalid_argument(block_err(i, "out aliases x"));
@@ -644,7 +720,8 @@ void gdn_proj(
             .out_dtype = b.out.dtype(),
             .out_buffer_type = out_mc.buffer_type(),
             .weight_format = b.weight_format,
-            .has_scales = (b.scales != nullptr)});
+            .has_scales = (b.scales != nullptr),
+            .scale_bytes = b.scales ? b.scales->buffer()->size() : 0});
 
         weights.push_back(b.weight);
         outs.push_back(b.out);
@@ -653,6 +730,9 @@ void gdn_proj(
     // Check output vs weight aliasing across all blocks.
     for (std::size_t i = 0; i < blocks.size(); ++i) {
         for (std::size_t j = 0; j < blocks.size(); ++j) {
+            if (blocks[j].scales && blocks[i].out.buffer() == blocks[j].scales->buffer()) {
+                throw std::invalid_argument(block_err(i, "out aliases scale"));
+            }
             if (blocks[j].weight.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED) {
                 if (detail::interleaved_spans_overlap(out_spans[i], buffer_span(blocks[j].weight))) {
                     throw std::invalid_argument(block_err(i, "out aliases block " + std::to_string(j) + " weight"));
@@ -667,10 +747,6 @@ void gdn_proj(
     const detail::GdnProjPlan plan = detail::plan_gdn_proj(k, specs, info, fidelity, m_live);
 
     for (std::size_t i = 0; i < blocks.size(); ++i) {
-        if (plan.blocks[i].weight_format == WeightFormat::Q8Code) {
-            throw std::invalid_argument(
-                block_err(i, "WeightFormat::Q8Code kernel decode is deferred to OP-Q8-CODE-MATMUL"));
-        }
         attrs.block_attrs[i] = BlockAttr{
             .w_k_tiles = specs[i].w_k_tiles,
             .w_n_tiles = specs[i].w_n_tiles,
@@ -685,7 +761,8 @@ void gdn_proj(
             .out_buffer_type = specs[i].out_buffer_type};
     }
 
-    GdnProjDeviceOperation::tensor_args_t args{.x = x, .weights = std::move(weights), .outs = std::move(outs)};
+    GdnProjDeviceOperation::tensor_args_t args{
+        .x = x, .weights = std::move(weights), .outs = std::move(outs), .scales = std::move(scales)};
     ttnn::device_operation::launch<GdnProjDeviceOperation>(attrs, args);
 }
 

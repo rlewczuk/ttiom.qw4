@@ -5,6 +5,8 @@
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
+#include "api/compute/eltwise_unary/typecast.h"
+#include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/debug/kernel_profiler.hpp"
@@ -22,7 +24,7 @@ FORCE_INLINE uint32_t cb_for_fmt(uint32_t w_fmt) {
     if (w_fmt == 0) {
         return kCbWBf16;
     }
-    if (w_fmt == 1) {
+    if (w_fmt == 1 || w_fmt == 3) {
         return kCbWBfp8;
     }
     return kCbWBfp4;
@@ -70,6 +72,49 @@ void kernel_main() {
                 cur_cb_out = cb_out;
             }
 
+#ifdef GDN_Q8
+            if (w_fmt == 3) {
+                constexpr uint32_t kCbScale = 5;
+                constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
+                constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
+                for (uint32_t ni = 0; ni < col_count; ++ni) {
+                    tile_regs_acquire();
+                    ttiom::ops::q8_code_matmul_kernel_detail::clear_dst_tile(2);
+                    for (uint32_t c = 0; c < NM_CHUNKS_PER_N; ++c) {
+                        const uint32_t k0 = c * NM_BLK_K;
+                        cb_wait_front(kCbWBfp8, NM_BLK_K);
+                        cb_wait_front(kCbScale, NM_BLK_K);
+                        for (uint32_t j = 0; j < NM_BLK_K; ++j) {
+                            ttiom::ops::q8_code_matmul_kernel_detail::clear_dst_tile(0);
+                            reconfig_data_format_srca(cur_cb_w, kCbWBfp8);
+                            cur_cb_w = kCbWBfp8;
+                            matmul_init(kCbIn0, kCbWBfp8, 0);
+                            matmul_tiles(kCbIn0, kCbWBfp8, k0 + j, j, 0);
+                            reconfig_data_format_srca(cur_cb_w, kCbScale);
+                            cur_cb_w = kCbScale;
+                            copy_init(kCbScale);
+                            copy_tile(kCbScale, j, 1);
+                            ttiom::ops::q8_code_matmul_kernel_detail::apply_scale_accumulate(2, 0, 1);
+                        }
+                        cb_pop_front(kCbWBfp8, NM_BLK_K);
+                        cb_pop_front(kCbScale, NM_BLK_K);
+                    }
+                    if (!out_is_fp32) {
+                        typecast_tile_init<f32, bf16>();
+                        typecast_tile<f32, bf16>(2);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    cb_reserve_back(cb_out, 1);
+                    pack_reconfig_data_format(cb_out);
+                    pack_tile(2, cb_out);
+                    tile_regs_release();
+                    cb_push_back(cb_out, 1);
+                }
+
+                continue;
+            }
+#endif
             if (w_layout == 1) {
                 // BankLocalNMajor: 1 column per Dest acquire, streaming NM_BLK_K tiles.
                 matmul_init(kCbIn0, cb_w, 0);

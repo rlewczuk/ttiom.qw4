@@ -182,7 +182,18 @@ GdnProjPlan plan_gdn_proj(
             wfmt = weight_format_from_dtype(b.w_dtype);
         }
 
-        if (b.w_layout == GdnProjWeightLayout::DsKMajor) {
+        if (wfmt == WeightFormat::Q8Code) {
+            if (fidelity != tt::tt_metal::MathFidelity::HiFi4 || b.w_layout != GdnProjWeightLayout::BankLocalNMajor) {
+                throw std::invalid_argument(block_msg(i, "Q8Code requires HiFi4 and BankLocalNMajor"));
+            }
+            if ((b.w_n_tiles - 1) / dev.banks + 1 != b.shard_n_tiles ||
+                b.scale_bytes != std::uint64_t{b.shard_n_tiles} * dev.banks * kt * 64) {
+                throw std::invalid_argument(block_msg(i, "invalid Q8Code shard or scale size"));
+            }
+            plan.stream_has_q8 = true;
+        } else if (b.has_scales || b.scale_bytes) {
+            throw std::invalid_argument(block_msg(i, "scales require explicit Q8Code"));
+        } else if (b.w_layout == GdnProjWeightLayout::DsKMajor) {
             if (b.shard_n_tiles == 0 || b.w_n_tiles != dev.banks * b.shard_n_tiles) {
                 throw std::invalid_argument(block_msg(i, "DsKMajor weight width must equal banks * shard_n_tiles"));
             }
@@ -255,10 +266,13 @@ GdnProjPlan plan_gdn_proj(
     plan.all_cores.insert(plan.all_cores.end(), plan.stream_cores.begin(), plan.stream_cores.end());
 
     // Choose stream and control K-chunk sizes that divide kt and fit L1.
-    plan.ds_pass_w = 8;
+    // A Q8 strip can leave either shared ring at any chunk boundary. Use the
+    // same weight chunk and one output tile per transaction for every stream
+    // strip in that launch, including plain BFP8 and partial final passes.
+    plan.ds_pass_w = plan.stream_has_q8 ? 1U : 8U;
     plan.ring_depth = 3;
-    plan.ds_blk_k = largest_divisor_le(kt, 4U);
     plan.nm_blk_k = largest_divisor_le(kt, 16U);
+    plan.ds_blk_k = plan.stream_has_q8 ? plan.nm_blk_k : largest_divisor_le(kt, 4U);
     plan.ctrl_blk_k = largest_divisor_le(kt, 4U);
 
     const std::uint64_t cb_in0 = std::uint64_t{kt} * dense_stream_tile_bytes(ttnn::DataType::BFLOAT16);
@@ -280,13 +294,16 @@ GdnProjPlan plan_gdn_proj(
             if (plan.stream_has_bfp4_w) {
                 cb_w += std::uint64_t{depth} * w_tiles * 576ULL;
             }
+            if (plan.stream_has_q8) {
+                cb_w += plan.nm_blk_k * (64ULL + depth * 4096ULL);
+            }
             return cb_in0 + cb_w + cb_out;
         };
 
         plan.stream_cb_bytes = compute_stream_cb(plan.ring_depth, stream_w_tiles);
         if (plan.stream_cb_bytes > dev.l1_available_bytes) {
-            plan.ds_blk_k = largest_divisor_le(kt, 2U);
             plan.nm_blk_k = largest_divisor_le(kt, 8U);
+            plan.ds_blk_k = plan.stream_has_q8 ? plan.nm_blk_k : largest_divisor_le(kt, 2U);
             plan.ring_depth = 2;
             const std::uint64_t smaller_w =
                 std::max<std::uint64_t>(std::uint64_t{plan.ds_blk_k} * plan.ds_pass_w, plan.nm_blk_k);
@@ -375,7 +392,14 @@ GdnProjPlan plan_gdn_proj(
             for (std::uint32_t scid = 0; scid < total_stream; ++scid) {
                 const std::uint32_t bank = scid / kCoresPerBank;
                 const std::uint32_t cn = scid % kCoresPerBank;
-                const auto [valid_n, bank_out_base] = bank_n_range(pb.cols, dev.banks, bank);
+                const auto width = pb.weight_format == WeightFormat::Q8Code ? pb.w_n_tiles : pb.cols;
+                const auto [count, bank_out_base] = bank_n_range(width, dev.banks, bank);
+                const auto lo = std::max(bank_out_base, pb.first_col);
+                const auto hi = std::min(bank_out_base + count, pb.first_col + pb.cols);
+                if (lo >= hi) {
+                    continue;
+                }
+                const auto valid_n = hi - lo;
                 const std::uint32_t q = valid_n / kCoresPerBank;
                 const std::uint32_t r = valid_n % kCoresPerBank;
                 const std::uint32_t ns = cn * q + std::min(cn, r);
@@ -386,9 +410,9 @@ GdnProjPlan plan_gdn_proj(
                 GdnProjCoreStrip strip;
                 strip.block_idx = bi;
                 strip.bank_id = bank;
-                strip.col_start = ns;
+                strip.col_start = lo - bank_out_base + ns;
                 strip.col_count = ne - ns;
-                strip.out_tile_base = bank_out_base + ns;
+                strip.out_tile_base = lo - pb.first_col + ns;
                 strip.k_start = 0;
                 plan.core_strips[stream_offset + scid].push_back(strip);
             }

@@ -22,6 +22,7 @@
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/trace.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
@@ -33,6 +34,8 @@
 #include "ops/gdn_proj/plan.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gdn_proj.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
+#include "q8_reference.hpp"
 
 using namespace ttiom::ops;
 using namespace ttiom::ops::detail;
@@ -48,6 +51,8 @@ using ttnn::DataType;
 using ttnn::Tensor;
 
 namespace {
+// Preserve the original x86-64 GdnProjBlock stride for callers passing a span.
+static_assert(sizeof(GdnProjBlock) == 48);
 
 DenseStreamDeviceInfo p150a_device() {
     DenseStreamDeviceInfo info;
@@ -138,6 +143,60 @@ Tensor upload_bf16_tile(
         t = ttnn::to_memory_config(t, mc);
     }
     return t;
+}
+
+std::vector<std::byte> raw_q8(unsigned k, unsigned n, unsigned seed) {
+    std::vector<std::byte> raw(n * (k / 32) * 34);
+    std::mt19937 rng(seed);
+    for (unsigned b = 0; b < n * (k / 32); ++b) {
+        auto* p = raw.data() + 34 * b;
+        // Entire lanes use zeros or signed subnormals, so flushing them exceeds the bound.
+        const unsigned lane = b / (k / 32) % 32;
+        const unsigned d = lane == 0 ? 0 : lane == 1 ? 0x8001 : 0x1800 + rng() % 2048;
+        p[0] = std::byte(d & 255);
+        p[1] = std::byte(d >> 8);
+        for (unsigned j = 0; j < 32; ++j) {
+            p[j + 2] = std::byte((rng() % 255 + 129) & 255);
+        }
+    }
+    return raw;
+}
+
+struct DeviceQ8Weight {
+    Tensor code;
+    Tensor scale;
+};
+
+DeviceQ8Weight make_device_weight(
+    ttnn::MeshDevice& dev,
+    std::span<const std::byte> raw,
+    std::uint32_t k,
+    std::uint32_t n,
+    const Q8CodeMatmulConfig& cfg = {}) {
+    const Q8CodeMatmulPlan plan = plan_q8_code_matmul(k, n, dense_stream_device_info(dev), cfg);
+    const Q8CodeGeometry& geom = plan.geometry;
+    std::vector<std::byte> code_h(geom.padded_code_bytes);
+    std::vector<std::byte> scale_h(geom.padded_scale_bytes);
+    const auto err = pack_q8_0_bank_local(raw, k, n, geom.banks, code_h, scale_h);
+    if (err.has_value()) {
+        throw std::runtime_error("test weight pack failed: " + std::to_string(static_cast<int>(*err)));
+    }
+    const MemoryConfig w_mc = q8_code_weight_memory_config(plan, dev);
+    std::vector<std::uint32_t> code_words(code_h.size() / 4U);
+    std::memcpy(code_words.data(), code_h.data(), code_h.size());
+    const TensorSpec code_spec(
+        ttnn::Shape({1, 1, geom.nt_per_bank * 32U, geom.banks * k}),
+        TensorLayout(DataType::BFLOAT8_B, PageConfig(Layout::TILE), w_mc));
+    Tensor code = Tensor(HostBuffer(std::move(code_words)), code_spec).to_device(&dev, w_mc);
+
+    const MemoryConfig s_mc = q8_code_scale_memory_config(plan, dev);
+    std::vector<std::uint16_t> scale_words(scale_h.size() / 2U);
+    std::memcpy(scale_words.data(), scale_h.data(), scale_h.size());
+    const TensorSpec scale_spec(
+        ttnn::Shape({1, 1, geom.nt_per_bank, geom.banks * geom.kt * 32U}),
+        TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), s_mc));
+    Tensor scale = Tensor(HostBuffer(std::move(scale_words)), scale_spec).to_device(&dev, s_mc);
+    return DeviceQ8Weight{std::move(code), std::move(scale)};
 }
 
 Tensor convert_weight(const Tensor& w_bf16_interleaved, DataType dt, const MemoryConfig& mc) {
@@ -390,6 +449,72 @@ TEST_SUITE("host") {
         }
     }
 
+    TEST_CASE("Q8 and plain strips share complete weight chunks and single output tiles") {
+        for (unsigned kt : {15U, 64U}) {
+            const unsigned width = kt == 15 ? 80 : 256;
+            const unsigned first = kt == 15 ? 0 : 2;
+            const GdnProjBlockSpec blocks[] = {
+                {.w_k_tiles = kt,
+                 .w_n_tiles = width,
+                 .shard_n_tiles = width / 8,
+                 .first_col = first,
+                 .cols = width - first,
+                 .w_layout = GdnProjWeightLayout::BankLocalNMajor,
+                 .w_dtype = DataType::BFLOAT8_B,
+                 .weight_format = WeightFormat::Q8Code,
+                 .has_scales = true,
+                 .scale_bytes = width * kt * 64},
+                {.w_k_tiles = kt,
+                 .w_n_tiles = 128,
+                 .cols = 128,
+                 .w_layout = GdnProjWeightLayout::Interleaved,
+                 .w_dtype = DataType::BFLOAT8_B}};
+            auto dev = p150a_device();
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const auto p = plan_gdn_proj(kt * 32, blocks, dev);
+                CHECK(p.ds_pass_w == 1);
+                CHECK(p.ds_blk_k == p.nm_blk_k);
+                CHECK(p.stream_cb_bytes == kt * 2048 + 2 * 2048 + p.nm_blk_k * (64 + p.ring_depth * (1088 + 4096)));
+                dev.l1_available_bytes = p.stream_cb_bytes - 1;
+            }
+        }
+    }
+
+    TEST_CASE("Q8 slice uses the complete uneven bank partition and budgets widened scales") {
+        auto dev = p150a_device();
+        std::vector<GdnProjBlockSpec> blocks = {
+            {.w_k_tiles = 64,
+             .w_n_tiles = 17,
+             .shard_n_tiles = 3,
+             .first_col = 2,
+             .cols = 2,
+             .w_layout = GdnProjWeightLayout::BankLocalNMajor,
+             .w_dtype = DataType::BFLOAT8_B,
+             .weight_format = WeightFormat::Q8Code,
+             .has_scales = true,
+             .scale_bytes = 24 * 64 * 64}};
+        auto p = plan_gdn_proj(2048, blocks, dev);
+        REQUIRE(p.core_strips[0].size() == 1);
+        CHECK(p.core_strips[0][0].col_start == 2);
+        CHECK(p.core_strips[0][0].out_tile_base == 0);
+        REQUIRE(p.core_strips[2].size() == 1);
+        CHECK(p.core_strips[2][0].col_start == 0);
+        CHECK(p.core_strips[2][0].out_tile_base == 1);
+        for (unsigned i = 0; i < p.core_strips.size(); ++i) {
+            if (i != 0 && i != 2) {
+                CHECK(p.core_strips[i].empty());
+            }
+        }
+        CHECK_THROWS_AS(plan_gdn_proj(2048, blocks, dev, MathFidelity::HiFi2), std::invalid_argument);
+        dev.l1_available_bytes = p.stream_cb_bytes - 1;
+        CHECK(plan_gdn_proj(2048, blocks, dev).nm_blk_k < p.nm_blk_k);
+        blocks.front().scale_bytes--;
+        CHECK_THROWS_AS(plan_gdn_proj(2048, blocks, dev), std::invalid_argument);
+        blocks.front().scale_bytes++;
+        dev.l1_available_bytes = 64 * 2048;
+        CHECK_THROWS_AS(plan_gdn_proj(2048, blocks, dev), std::invalid_argument);
+    }
+
     TEST_CASE("plan_gdn_proj validates contract errors and names the offending block") {
         const auto dev = p150a_device();
         CHECK_THROWS_AS(plan_gdn_proj(2048, {}, dev), std::invalid_argument);
@@ -431,6 +556,9 @@ TEST_SUITE("host") {
             b[0].weight_format = WeightFormat::Q8Code;
             b[0].w_dtype = DataType::BFLOAT8_B;
             b[0].has_scales = false;
+            check_block_error(b, "block 0");
+            b[0].has_scales = true;
+            b[0].weight_format.reset();
             check_block_error(b, "block 0");
         }
         {
@@ -871,6 +999,218 @@ TEST_SUITE("device") {
         }
     }
 
+    TEST_CASE("Q8Code reads five columns per core across the ring boundary at K=480") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr unsigned k = 480, n = 2560;
+        auto raw = raw_q8(k, n, 77);
+        auto w = make_device_weight(dev, raw, k, n);
+        auto vals = make_random_bf16(32 * k, 91);
+        std::vector<float> xf(vals.begin(), vals.end());
+        auto x = upload_bf16_tile(dev, vals, ttnn::Shape({1, 1, 32, k}));
+        auto out = ttnn::zeros(ttnn::Shape({1, 1, 32, n}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+        const GdnProjBlock blocks[] = {
+            {w.code, 0, n / 32, out, 0, WeightFormat::Q8Code, &w.scale, GdnProjWeightLayout::BankLocalNMajor}};
+        gdn_proj(x, blocks, MathFidelity::HiFi4);
+        const auto ref = ttiom::test::q8::reference_matmul(raw, k, n, xf, 32);
+        CHECK(ttiom::test::q8::check_bound(read_rm_fp32(out), ref, 32, n).failures == 0);
+    }
+
+    TEST_CASE("Q8Code distinguishes a prefix from a padded whole weight of the same physical shape") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr unsigned k = 256, cols = 17;
+        auto vals = make_random_bf16(32 * k, 93);
+        std::vector<float> xf(vals.begin(), vals.end());
+        auto x = upload_bf16_tile(dev, vals, ttnn::Shape({1, 1, 32, k}));
+        for (unsigned tiles : {24U, cols}) {
+            CAPTURE(tiles);
+            auto raw = raw_q8(k, tiles * 32, tiles);
+            auto w = make_device_weight(dev, raw, k, tiles * 32);
+            auto out = ttnn::zeros(ttnn::Shape({1, 1, 32, cols * 32}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            const GdnProjBlock blocks[] = {
+                {w.code, 0, cols, out, 0, WeightFormat::Q8Code, &w.scale, GdnProjWeightLayout::BankLocalNMajor}};
+            if (tiles == cols) {
+                const unsigned widths[] = {tiles};
+                gdn_proj(x, blocks, MathFidelity::HiFi4, 32, widths);
+            } else {
+                gdn_proj(x, blocks, MathFidelity::HiFi4);
+            }
+            const auto ref =
+                ttiom::test::q8::reference_matmul(std::span(raw).first(cols * k * 34), k, cols * 32, xf, 32);
+            CHECK(ttiom::test::q8::check_bound(read_rm_fp32(out), ref, 32, cols * 32).failures == 0);
+        }
+    }
+
+    TEST_CASE("Q8Code slices follow uneven bank boundaries for compact and full reads") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr unsigned k = 256, n = 17 * 32, first = 2, cols = 4;
+        auto raw = raw_q8(k, n, 19);
+        auto w = make_device_weight(dev, raw, k, n);
+        auto vals = make_random_bf16(32 * k, 42);
+        std::vector<float> xf(vals.begin(), vals.end());
+        for (auto mc : {ttnn::DRAM_MEMORY_CONFIG, ttnn::L1_MEMORY_CONFIG}) {
+            auto x = upload_bf16_tile(dev, vals, ttnn::Shape({1, 1, 32, k}), mc);
+            auto out =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, cols * 32}), DataType::FLOAT32, Layout::TILE, std::ref(dev), mc);
+            std::vector<GdnProjBlock> blocks = {
+                {w.code, first, cols, out, 0, WeightFormat::Q8Code, &w.scale, GdnProjWeightLayout::BankLocalNMajor}};
+            const unsigned widths[] = {n / 32};
+            for (unsigned rows : {1, 2, 3, 4, 32}) {
+                gdn_proj(x, blocks, MathFidelity::HiFi4, rows, widths);
+                auto ref = ttiom::test::q8::reference_matmul(
+                    std::span(raw).subspan(first * k * 34, cols * k * 34),
+                    k,
+                    cols * 32,
+                    std::span(xf).first(rows * k),
+                    rows);
+                auto got = read_rm_fp32(out);
+                got.resize(rows * cols * 32);
+                CHECK(ttiom::test::q8::check_bound(got, ref, rows, cols * 32).failures == 0);
+            }
+        }
+    }
+
+    TEST_CASE("Qwen Q8 projections round once and leave BF16 z and a/b controls unchanged") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr unsigned k = 2048, q = 8192, z = 4096;
+        constexpr auto nm = GdnProjWeightLayout::BankLocalNMajor;
+        constexpr auto fmt = WeightFormat::Q8Code;
+        auto vals = make_random_bf16(32 * k, 438);
+        std::vector<float> xf(vals.begin(), vals.end());
+        auto x = upload_bf16_tile(dev, vals, ttnn::Shape({1, 1, 32, k}));
+        auto qr = raw_q8(k, q, 1), zr = raw_q8(k, z, 2);
+        auto qw = make_device_weight(dev, qr, k, q), zw = make_device_weight(dev, zr, k, z);
+        auto ab = upload_bf16_tile(dev, make_random_bf16(k * 64, 13), ttnn::Shape({k, 64}));
+        auto bz = upload_bf16_tile(dev, make_random_bf16(k * z, 11), ttnn::Shape({k, z}));
+        auto out = [&](unsigned n, DataType dt = DataType::FLOAT32) {
+            return ttnn::zeros(ttnn::Shape({1, 1, 32, n}), dt, Layout::TILE, std::ref(dev));
+        };
+        auto a = out(32), b = out(32), oq = out(q), oz = out(z), rq = out(q, DataType::BFLOAT16),
+             rz = out(z, DataType::BFLOAT16);
+        std::vector<GdnProjBlock> plain = {{bz, 0, z / 32, rz, 0}, {ab, 0, 1, a, 0}, {ab, 1, 1, b, 0}};
+        gdn_proj(x, plain, MathFidelity::HiFi4);
+        auto av = read_rm_fp32_bits(a), bv = read_rm_fp32_bits(b);
+        auto zv = read_rm_bf16_bits(rz);
+        auto run = [&](const Tensor& qo, const Tensor& zo) {
+            std::vector<GdnProjBlock> blocks = {
+                {qw.code, 0, q / 32, qo, 0, fmt, &qw.scale, nm},
+                {zw.code, 0, z / 32, zo, 0, fmt, &zw.scale, nm},
+                {ab, 0, 1, a, 0},
+                {ab, 1, 1, b, 0}};
+            gdn_proj(x, blocks, MathFidelity::HiFi4);
+        };
+        ttnn::zeros_like(a, std::nullopt, std::nullopt, std::nullopt, std::nullopt, a);
+        ttnn::zeros_like(b, std::nullopt, std::nullopt, std::nullopt, std::nullopt, b);
+        run(oq, oz);
+        CHECK(read_rm_fp32_bits(a) == av);
+        CHECK(read_rm_fp32_bits(b) == bv);
+        run(rq, rz);
+        auto check = [&](const auto& raw, unsigned n, const Tensor& fp, const Tensor& bf) {
+            auto ref = ttiom::test::q8::reference_matmul(raw, k, n, xf, 32);
+            auto got = read_rm_fp32(fp);
+            CHECK(ttiom::test::q8::check_bound(got, ref, 32, n).failures == 0);
+            std::vector<bfloat16> rounded(got.begin(), got.end());
+            auto bits = read_rm_bf16_bits(bf);
+            CHECK(std::memcmp(bits.data(), rounded.data(), bits.size() * 2) == 0);
+        };
+        check(qr, q, oq, rq);
+        check(zr, z, oz, rz);
+        std::vector<GdnProjBlock> mixed = {
+            {qw.code, 0, q / 32, oq, 0, fmt, &qw.scale, nm}, plain[0], plain[1], plain[2]};
+        gdn_proj(x, mixed, MathFidelity::HiFi4);
+        CHECK(read_rm_bf16_bits(rz) == zv);
+        CHECK(read_rm_fp32_bits(a) == av);
+        CHECK(read_rm_fp32_bits(b) == bv);
+
+        // The bank-0 workers emit 15 single tiles before the eight BF16 z tiles.
+        auto sliced = out(q - 64, DataType::BFLOAT16);
+        const GdnProjBlock prefix_removed[] = {{qw.code, 2, q / 32 - 2, sliced, 0, fmt, &qw.scale, nm}, plain[0]};
+        ttnn::zeros_like(rz, std::nullopt, std::nullopt, std::nullopt, std::nullopt, rz);
+        gdn_proj(x, prefix_removed, MathFidelity::HiFi4);
+        CHECK(read_rm_bf16_bits(rz) == zv);
+        const auto full = read_rm_bf16_bits(rq);
+        const auto got = read_rm_bf16_bits(sliced);
+        for (unsigned row = 0; row < 32; ++row) {
+            CHECK(std::equal(
+                got.begin() + row * (q - 64), got.begin() + (row + 1) * (q - 64), full.begin() + row * q + 64));
+        }
+    }
+
+    TEST_CASE("Three cached Q8 projections replay changed inputs, codes and scales without allocation") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr unsigned k = 256, n = 512;
+        struct Layer {
+            Tensor x;
+            DeviceQ8Weight w;
+            Tensor out;
+            std::vector<std::byte> raw;
+            std::vector<float> vals;
+        };
+        std::vector<Layer> layers;
+        for (unsigned i = 0; i < 7; ++i) {
+            auto raw = raw_q8(k, n, i + 17);
+            auto vals = make_random_bf16(32 * k, 90 + i);
+            layers.push_back(
+                {upload_bf16_tile(dev, vals, ttnn::Shape({1, 1, 32, k})),
+                 make_device_weight(dev, raw, k, n),
+                 ttnn::zeros(ttnn::Shape({1, 1, 32, n}), DataType::FLOAT32, Layout::TILE, std::ref(dev)),
+                 raw,
+                 std::vector<float>(vals.begin(), vals.end())});
+        }
+        auto run = [](const Layer& l) {
+            std::vector<GdnProjBlock> blocks = {
+                {l.w.code,
+                 0,
+                 n / 32,
+                 l.out,
+                 0,
+                 WeightFormat::Q8Code,
+                 &l.w.scale,
+                 GdnProjWeightLayout::BankLocalNMajor}};
+            gdn_proj(l.x, blocks, MathFidelity::HiFi4);
+        };
+        dev.clear_program_cache();
+        auto& warm = layers[6];
+        // Compile the independent copy programs before measuring GDN capture and replay.
+        ttnn::copy(layers[1].x, layers[0].x);
+        ttnn::copy(layers[1].w.code, layers[0].w.code);
+        ttnn::copy(layers[1].w.scale, layers[0].w.scale);
+        tt::tt_metal::distributed::Synchronize(dev, std::nullopt);
+        std::vector<GdnProjBlock> plain = {
+            {warm.w.code, 0, n / 32, warm.out, 0, WeightFormat::Bfp8B, nullptr, GdnProjWeightLayout::BankLocalNMajor}};
+        gdn_proj(warm.x, plain, MathFidelity::HiFi4);
+        auto count = dev.num_program_cache_entries();
+        run(warm);
+        REQUIRE(dev.num_program_cache_entries() == count + 1);
+        auto bytes = [&](BufferType type) { return dev.allocator()->get_statistics(type).total_allocated_bytes; };
+        auto dram = bytes(BufferType::DRAM), l1 = bytes(BufferType::L1);
+        const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+        for (unsigned i = 0; i < 3; ++i) {
+            run(layers[i]);
+        }
+        ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+        CHECK(dev.num_program_cache_entries() == count + 1);
+        CHECK(bytes(BufferType::DRAM) == dram);
+        CHECK(bytes(BufferType::L1) == l1);
+        for (unsigned i = 0; i < 3; ++i) {
+            auto& src = layers[i + 3];
+            auto& dst = layers[i];
+            ttnn::copy(src.x, dst.x);
+            ttnn::copy(src.w.code, dst.w.code);
+            ttnn::copy(src.w.scale, dst.w.scale);
+        }
+        count = dev.num_program_cache_entries();
+        ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true);
+        ttnn::operations::trace::release_trace(&dev, tid);
+        CHECK(dev.num_program_cache_entries() == count);
+        CHECK(bytes(BufferType::DRAM) == dram);
+        CHECK(bytes(BufferType::L1) == l1);
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto& src = layers[i + 3];
+            const auto ref = ttiom::test::q8::reference_matmul(src.raw, k, n, src.vals, 32);
+            CHECK(ttiom::test::q8::check_bound(read_rm_fp32(layers[i].out), ref, 32, n).failures == 0);
+        }
+    }
+
     TEST_CASE("gdn_proj rejects invalid calls naming the offending block before enqueue") {
         auto& dev = ttiom::test::dense::device();
         constexpr std::uint32_t R = 32;
@@ -928,12 +1268,24 @@ TEST_SUITE("device") {
         const std::vector<GdnProjBlock> bad_shape = {{w, 0, 1, out_wide, 0}};
         expect_block_err(bad_shape, "block 0");
 
-        // Q8Code hook: rejects missing scales and deferred decode naming block 0.
-        const Tensor w_bfp8 = ttnn::zeros(ttnn::Shape({K, N_AB}), DataType::BFLOAT8_B, Layout::TILE, std::ref(dev));
-        const std::vector<GdnProjBlock> q8_no_scales = {{w_bfp8, 0, 1, out_a, 0, WeightFormat::Q8Code, nullptr}};
-        expect_block_err(q8_no_scales, "block 0");
-        const std::vector<GdnProjBlock> q8_with_scales = {{w_bfp8, 0, 1, out_a, 0, WeightFormat::Q8Code, &x}};
-        expect_block_err(q8_with_scales, "block 0");
+        constexpr auto nm = GdnProjWeightLayout::BankLocalNMajor;
+        const auto pair = make_device_weight(dev, std::vector<std::byte>(34 * K / 32 * 256), K, 256);
+        const auto other = make_device_weight(dev, std::vector<std::byte>(34 * K / 32 * 512), K, 512);
+        std::vector<GdnProjBlock> q8 = {{pair.code, 0, 1, out_a, 0, WeightFormat::Q8Code, nullptr, nm}};
+        expect_block_err(q8, "block 0");
+        q8.front().scales = &other.scale;
+        expect_block_err(q8, "block 0: invalid Q8Code scale");
+        q8.front().scales = &x;
+        expect_block_err(q8, "block 0: invalid Q8Code scale");
+        q8.front().scales = &pair.scale;
+        CHECK_THROWS_AS(gdn_proj(x, q8, MathFidelity::LoFi), std::invalid_argument);
+        q8.front().weight_layout.reset();
+        expect_block_err(q8, "explicit");
+        q8.front().weight_layout = nm;
+        q8.front().weight_format = WeightFormat::Bfp8B;
+        expect_block_err(q8, "block 0");
+        q8.front().weight_format.reset();
+        expect_block_err(q8, "block 0");
 
         // Wrong weight dtype (FLOAT32) with and without explicit weight_format (block 0).
         const Tensor w_fp32 = ttnn::zeros(ttnn::Shape({K, N_AB}), DataType::FLOAT32, Layout::TILE, std::ref(dev));

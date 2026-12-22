@@ -27,13 +27,18 @@ struct GdnProjBlock {
     std::uint32_t cols;
     const ttnn::Tensor& out;    // preallocated [1, 1, 32, cols·32] TILE, bf16 or fp32, DRAM or L1 interleaved
     std::uint32_t in0_block_w;  // K tiles per accumulation block; 0: the op's choice
-    std::optional<WeightFormat> weight_format = std::nullopt;  // inferred from weight dtype when unset; Q8Code hook
-    const ttnn::Tensor* scales = nullptr;                      // reserved for WeightFormat::Q8Code
+    std::optional<WeightFormat> weight_format = std::nullopt;  // inferred from weight dtype when unset
+    const ttnn::Tensor* scales = nullptr;                      // required only for explicit Q8Code
     // Inferred from weight shape/memory_config when unambiguous; required when a WIDTH_SHARDED weight has
     // nt_per_bank == kt (matches both DsKMajor and BankLocalNMajor shapes).
     std::optional<GdnProjWeightLayout> weight_layout = std::nullopt;
 };
 
+// Q8Code requires explicit BankLocalNMajor and HiFi4. Both tensors use WIDTH_SHARDED DRAM.
+// Codes [..., nt_per_bank*32, banks*K] BFLOAT8_B TILE, scales [1,1,nt_per_bank,banks*K]
+// UINT16 ROW_MAJOR binary16 words in (local n tile, bank, K tile, output lane) order.
+// Pair matching contents at upload. This signature uses the full physical width for every Q8
+// weight, including prefix slices. Use the overload below for any padded weight.
 // Reads x ([1, 1, 32, K] bf16 TILE, DRAM or L1 interleaved) once and computes up to 8 projection blocks
 // directly into their preallocated outputs in a single program-cached launch (zero device allocation).
 // `m_live` in [1, 32] controls active decode rows (<= 4 uses compact live-face reads; default 32 reads full tiles).
@@ -42,5 +47,14 @@ void gdn_proj(
     std::span<const GdnProjBlock> blocks,
     tt::tt_metal::MathFidelity fidelity,
     std::uint32_t m_live = 32);
+
+// For padded Q8 weights (even when projecting all logical columns) pass one logical tile width per block. Use zero for
+// plain blocks or to select the physical width.
+void gdn_proj(
+    const ttnn::Tensor& x,
+    std::span<const GdnProjBlock> blocks,
+    tt::tt_metal::MathFidelity fidelity,
+    std::uint32_t m_live,
+    std::span<const std::uint32_t> q8_logical_tiles);
 
 }  // namespace ttiom::ops

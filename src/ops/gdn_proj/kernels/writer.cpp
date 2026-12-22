@@ -97,28 +97,26 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
+        } else {
+            noc_semaphore_wait_min(sem0, 1);
+            noc_semaphore_set(sem0, 0);
+        }
 
+        // A sliced projection can leave a forwarding core with no output work.
+        // Publish only completed transfers and drain the atomics before returning.
+        if (n_dsts > 0) {
             for (uint32_t i = 0; i < n_dsts; ++i) {
                 const uint32_t dx = get_arg_val<uint32_t>(3 + i * 2);
                 const uint32_t dy = get_arg_val<uint32_t>(4 + i * 2);
                 noc_async_write(cb0_base, get_noc_addr(dx, dy, cb0_base), XFER_BYTES);
+            }
+            noc_async_write_barrier();
+            for (uint32_t i = 0; i < n_dsts; ++i) {
+                const uint32_t dx = get_arg_val<uint32_t>(3 + i * 2);
+                const uint32_t dy = get_arg_val<uint32_t>(4 + i * 2);
                 noc_semaphore_inc(get_noc_addr(dx, dy, sem0_addr), 1);
             }
-            if (n_dsts > 0) {
-                noc_async_write_barrier();
-            }
-        } else {
-            noc_semaphore_wait_min(sem0, 1);
-            noc_semaphore_set(sem0, 0);
-            if (n_dsts > 0) {
-                for (uint32_t i = 0; i < n_dsts; ++i) {
-                    const uint32_t dx = get_arg_val<uint32_t>(3 + i * 2);
-                    const uint32_t dy = get_arg_val<uint32_t>(4 + i * 2);
-                    noc_async_write(cb0_base, get_noc_addr(dx, dy, cb0_base), XFER_BYTES);
-                    noc_semaphore_inc(get_noc_addr(dx, dy, sem0_addr), 1);
-                }
-                noc_async_write_barrier();
-            }
+            noc_async_atomic_barrier();
         }
 
         if constexpr (M_LIVE <= 4) {

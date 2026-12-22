@@ -35,6 +35,7 @@ struct GdnProjBlockSpec {
     tt::tt_metal::BufferType out_buffer_type = tt::tt_metal::BufferType::DRAM;
     std::optional<WeightFormat> weight_format = std::nullopt;
     bool has_scales = false;
+    std::uint64_t scale_bytes = 0;
 };
 
 struct GdnProjCoreStrip {
@@ -75,6 +76,7 @@ struct GdnProjPlan {
     std::uint32_t ctrl_blk_k = 4;
 
     bool stream_has_bf16_w = false;
+    bool stream_has_q8 = false;
     bool stream_has_bfp8_w = false;
     bool stream_has_bfp4_w = false;
     bool stream_has_bf16_out = false;

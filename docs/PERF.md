@@ -1516,6 +1516,26 @@ The op is compute-bound (HiFi4 tensor-core code dot plus per-K-tile Dest scale m
 
 - `gdn_proj/fused-exact` meets the ≥ 380 GB/s target with +67.1 GB/s margin (`447.1 GB/s`, `113.2 µs/call`, −39.5 µs/layer vs `today-3calls` = −1.19 ms/step across 30 GDN layers) while staying 100 % bit-exact (0 differing values across qkv, z, a, and b). Larger `in0_block_w` (`bw8`–`bw64`) adds no speed over Exact because the cyclic `k_start` schedule already issues 64 KiB DRAM bursts per core (`DS_PASS_W = 8`, `DS_BLK_K = 4`).
 
+### GDN projection with Q8Code (`015-QW4-PERF/OP-GDN-PROJ-Q8`)
+
+On 2026-12-22, `ttb1` (Blackhole p150a, 8 banks, tt-metal `e2c005851b`) ran
+`opbench 'gdn_proj/*q8*'` with 30 rotating sets of qkv and z code/scale pairs
+and BF16 controls. Load fell from 2.08 to 1.99 and I/O full avg60 rose from
+0.01 to 0.07. All four outputs passed the live-row zero-weight check in each mode.
+
+| Bench | Live rows | x and qkv/z outputs | Median µs | Best µs | GB/s |
+|---|---:|---|---:|---:|---:|
+| `gdn_proj/q8-m1` | 1 | DRAM | 816.9 | 816.1 | 35.0 |
+| `gdn_proj/q8-full` | 32 | DRAM | 819.3 | 819.3 | 34.9 |
+| `gdn_proj/q8-l1` | 1 | L1 | 820.3 | 819.4 | 34.8 |
+
+For K = 2,048 and N = 8,192 + 4,096, each call reads 26,738,688 code bytes,
+1,572,864 binary16 scale bytes and 262,144 BF16 a/b bytes. Both projection
+widths divide evenly across banks, so Q8 padding is zero. Bandwidth counts
+28,573,696 weight bytes per call and excludes the 917,504 unused bytes
+between a and b in the merged control tensor. HiFi4 computes one dot per
+32-K block before FP32 scaling and accumulation. Each trace uses 11,468 bytes per call.
+
 ### head_topk (`015-QW4-PERF/OP-HEAD-TOPK`)
 
 2026-12-17, `ttb1` (Blackhole p150a, 11×10 grid, 8 DRAM banks), `tt-metal` `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, single `device-run --device --ram` session (`TTIOM_OPBENCH_ARGS='head_topk/* qwen_head/today qwen_head/bfp8-today head_tail/qwen-row1-argmax'`), single weight copy, R 32, K 2,048, vocab 248,320, k 64, `1-min load 1.73 → 3.18`, `io full avg60 0.36 → 0.31`. GB/s is over the unpadded useful weight bytes (`1,017.1 MB` bf16; `540.3 MB` bfp8_b; `286.1 MB` bfp4_b). Exactness vs `ds::Linear` (`HiFi4`, fp32 dest): **Exact** (0 differing bits across all 32 × 250,880 bf16 and 32 × 248,320 bfp8_b logits).
