@@ -141,6 +141,12 @@ void validate_dense_stream_config(
         throw std::invalid_argument("dense_stream: ring_depth must be in [2, 8]");
     }
     validate_noc_pair(cfg.reader_noc, cfg.writer_noc);
+    if (cfg.schedule != DenseStreamSchedule::Default) {
+        if ((cfg.schedule != DenseStreamSchedule::Ascending && cfg.schedule != DenseStreamSchedule::TwoReaders) ||
+            cfg.accum_k_block == 0 || wfmt != WeightFormat::Bf16 || cfg.fidelity != tt::tt_metal::MathFidelity::HiFi4) {
+            throw std::invalid_argument("dense_stream: matched schedules require BF16 HiFi4 and a K block");
+        }
+    }
     if (row_mode == DenseStreamRowMode::Chunk) {
         if (cfg.layout != DenseStreamLayout::BankLocalNMajor) {
             throw std::invalid_argument("dense_stream: Chunk rows require BankLocalNMajor packed weights");
@@ -410,7 +416,8 @@ DenseStreamPlan plan_dense_stream(
     p.tile_rows =
         p.row_mode == DenseStreamRowMode::Chunk ? (rows + detail::kDenseStreamTile - 1) / detail::kDenseStreamTile : 1U;
     p.split_k = cfg.split_k;
-    p.accum_k_block = cfg.accum_k_block;
+    // Two-reader matmul rotates by the legacy K block but keeps the whole sum in DEST.
+    p.accum_k_block = cfg.schedule == DenseStreamSchedule::TwoReaders ? 0U : cfg.accum_k_block;
     p.reader_noc = cfg.reader_noc;
     p.writer_noc = cfg.writer_noc;
     p.layout = cfg.layout;
@@ -435,6 +442,7 @@ DenseStreamPlan plan_dense_stream(
     const std::uint64_t cb_out = 4ULL * out_tile;
 
     p.core_bank.resize(p.total_cores);
+    p.core_k_start.resize(p.total_cores);
     p.core_n_start.resize(p.total_cores);
     p.core_n_end.resize(p.total_cores);
     p.core_out_tile_base.resize(p.total_cores);
@@ -447,6 +455,8 @@ DenseStreamPlan plan_dense_stream(
 
     if (cfg.layout == DenseStreamLayout::BankLocalNMajor) {
         p.nt_per_bank = (p.nt + p.banks - 1) / p.banks;
+        p.stream_x = cfg.schedule == DenseStreamSchedule::TwoReaders && p.kt == 128 && p.nt == 64 &&
+                     p.nt_per_bank == cpb && cpb == 8 && p.m_live <= 4;
         p.n_padded = p.nt_per_bank * p.banks * detail::kDenseStreamTile;
 
         for (std::uint32_t b = 0; b < p.banks; ++b) {
@@ -458,6 +468,14 @@ DenseStreamPlan plan_dense_stream(
                 const std::uint32_t ns = idx * q + std::min(idx, r);
                 const std::uint32_t ne = ns + q + (idx < r ? 1U : 0U);
                 p.core_bank[cid] = b;
+                if (cfg.schedule == DenseStreamSchedule::TwoReaders) {
+                    const auto groups = 2U * p.banks;
+                    if (p.nt % groups != 0 || cpb % 2 != 0 || p.nt_per_bank % cpb != 0) {
+                        throw std::invalid_argument("dense_stream: each reader group needs equal worker subdivisions");
+                    }
+                    const auto group = (out_base + ns) / (p.nt / groups);
+                    p.core_k_start[cid] = group * (p.kt / cfg.accum_k_block) / groups * cfg.accum_k_block;
+                }
                 p.core_n_start[cid] = ns;
                 p.core_n_end[cid] = ne;
                 p.core_out_tile_base[cid] = out_base;

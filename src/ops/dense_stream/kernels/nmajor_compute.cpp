@@ -25,11 +25,15 @@ void kernel_main() {
     constexpr uint32_t CHUNKS_PER_N = KT / BLK_K;
     constexpr uint32_t NUM_BLOCKS = ACCUM_K_BLOCK > 0 ? (KT / ACCUM_K_BLOCK) : 1U;
 
+    const uint32_t start = get_arg_val<uint32_t>(1);
     const uint32_t n_cnt = get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup(CB_W, CB_IN0, CB_OUT);
     matmul_init(CB_IN0, CB_W, 0);
-    cb_wait_front(CB_IN0, KT);
+    constexpr bool STREAM_X = get_compile_time_arg_val(8);
+    if constexpr (!STREAM_X) {
+        cb_wait_front(CB_IN0, KT);
+    }
 
     if (n_cnt > 0) {
         DeviceZoneScopedN("ds_nmajor_mm");
@@ -38,9 +42,16 @@ void kernel_main() {
                 tile_regs_acquire();
                 for (uint32_t c = 0; c < CHUNKS_PER_N; ++c) {
                     const uint32_t k0 = c * BLK_K;
+                    if constexpr (STREAM_X) {
+                        cb_wait_front(CB_IN0, BLK_K);
+                    }
                     cb_wait_front(CB_W, BLK_K);
                     for (uint32_t j = 0; j < BLK_K; ++j) {
-                        matmul_tiles(CB_IN0, CB_W, k0 + j, j, 0);
+                        const uint32_t x = get_compile_time_arg_val(7) ? (start + k0 + j) % KT : k0 + j;
+                        matmul_tiles(CB_IN0, CB_W, STREAM_X ? j : x, j, 0);
+                    }
+                    if constexpr (STREAM_X) {
+                        cb_pop_front(CB_IN0, BLK_K);
                     }
                     cb_pop_front(CB_W, BLK_K);
                 }
@@ -104,5 +115,7 @@ void kernel_main() {
         }
     }
 
-    cb_pop_front(CB_IN0, KT);
+    if constexpr (!STREAM_X) {
+        cb_pop_front(CB_IN0, KT);
+    }
 }

@@ -4179,6 +4179,111 @@ void add_expert_gate_up(Table& t) {
     }
 }
 
+void add_mixer_exact(Table& t) {
+    using namespace ttiom::ops;
+    for (auto s : qwen_dense_sites()) {
+        const std::string name(s.name);
+        if (name != "gdn_qkv" && name != "gdn_z" && name != "gdn_out" && name != "qsa_o") {
+            continue;
+        }
+        const bool direct = name == "gdn_qkv";
+        const double bytes = 2.0 * s.K * s.N;
+        for (const auto rows : {32U, 2048U}) {
+            const bool decode = rows == 32;
+            for (const auto cpb : {0U, 2U, 4U, 8U}) {
+                for (const auto burst : {8U, 16U, 32U, 64U}) {
+                    for (const bool trid : {false, true}) {
+                        for (const bool spread : {false, true}) {
+                            if (spread && (!decode || s.K != 4096 || cpb != 8 || trid)) {
+                                continue;
+                            }
+                            if ((!decode || !cpb) && (burst != 32 || trid)) {
+                                continue;
+                            }
+                            if (trid && s.K / 32 < 4 * burst) {
+                                continue;
+                            }
+                            if (!decode && cpb && cpb != 4) {
+                                continue;
+                            }
+                            const auto label = "mixer_exact/" + name + (decode ? "-decode-" : "-prefill-") +
+                                               (cpb ? "stream" + std::to_string(cpb) + "-b" + std::to_string(burst) +
+                                                          (trid ? "-trid" : "") + (spread ? "-spread" : "")
+                                                    : "today");
+                            t.push_back(Bench{
+                                .name = label,
+                                .reps = decode ? 20 : 2,
+                                .bytes = bytes,
+                                .make = [=](ttnn::MeshDevice& dev) -> Case {
+                                    constexpr auto bf = DataType::BFLOAT16;
+                                    constexpr auto fid = MathFidelity::HiFi4;
+                                    const auto copies = capped_copies(dev, s.occurrences, bytes);
+                                    const bool norm = decode && name == "gdn_out";
+                                    bool direct_norm = false;
+                                    std::shared_ptr<ds::Linear> lin;
+                                    DenseStreamConfig cfg;
+                                    MemoryConfig mc;
+                                    std::vector<std::uint32_t> dims{s.K, s.N};
+                                    if (!direct) {
+                                        const auto p = ds::plan(s.K, s.N, 2, 1, ds::device_facts(dev), s.out, bf, s.x);
+                                        lin = std::make_shared<ds::Linear>(dev, p, rows, fid, s.out);
+                                        mc = ds::weight_memory_config(p, dev);
+                                        if (decode) {
+                                            cfg.schedule = DenseStreamSchedule::TwoReaders;
+                                            cfg.accum_k_block = p.in0_block_w;
+                                        }
+                                    } else if (decode) {
+                                        cfg.schedule = DenseStreamSchedule::Ascending;
+                                        cfg.accum_k_block = 2;
+                                    }
+                                    if (cpb) {
+                                        cfg.cores_per_bank = cpb;
+                                        cfg.blk_k = burst;
+                                        cfg.use_trid_ring = trid;
+                                        if (spread) {
+                                            cfg.placement = DenseStreamPlacement::Spread10;
+                                            cfg.ring_depth = burst == 64 ? 3 : burst == 32 ? 4 : 8;
+                                        }
+                                        const auto plan = plan_dense_stream(
+                                            s.K, s.N, dense_stream_device_info(dev), cfg, s.x, bf, s.out, rows);
+                                        dims = {plan.nt_per_bank * 32U, plan.banks * s.K};
+                                        direct_norm = norm && plan.stream_x;
+                                        mc = weight_memory_config(plan, dev);
+                                    }
+                                    const auto x0 = rnd(dev, {rows, s.K}, s.x);
+                                    const auto x = norm ? ttnn::to_memory_config(x0, lin->x_memory_config()) : x0;
+                                    const auto out = zeros(dev, {rows, s.N}, s.out);
+                                    std::vector<Tensor> weights;
+                                    for (unsigned i = 0; i < copies; ++i) {
+                                        weights.push_back(zeros(dev, dims, bf, Layout::TILE, mc));
+                                    }
+                                    const auto cursor = std::make_shared<std::size_t>(0);
+                                    return {.run = [=] {
+                                        const auto& w = weights[(*cursor)++ % weights.size()];
+                                        if (cpb) {
+                                            dense_stream(
+                                                norm && !direct_norm ? ttnn::to_memory_config(x, MemoryConfig{}) : x,
+                                                w,
+                                                out,
+                                                cfg);
+                                        } else if (direct) {
+                                            linear(x, w, fid, s.out, out);
+                                        } else if (norm) {
+                                            lin->run_sharded(x, w, out);
+                                        } else {
+                                            lin->run(x, w, out);
+                                        }
+                                    }};
+                                },
+                                .rows = rows});
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 void add_dense_stream(Table& t) {
     using ttiom::ops::dense_stream;
     using ttiom::ops::dense_stream_device_info;
@@ -7297,6 +7402,7 @@ Table benches() {
     Table t;
     add_weight_matmuls(t);
     add_qwen_matmuls(t);
+    add_mixer_exact(t);
     add_dense_stream(t);
     add_dense_stream_legacy(t);
     add_q8_code_matmul(t);

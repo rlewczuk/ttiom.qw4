@@ -20,7 +20,8 @@ void kernel_main() {
     constexpr uint32_t SEM_IN0 = get_compile_time_arg_val(8);
     constexpr uint32_t WRITE_NOC = get_compile_time_arg_val(9);
 
-    constexpr auto in0_args = TensorAccessorArgs<10>();
+    constexpr uint32_t BURST = get_compile_time_arg_val(10);
+    constexpr auto in0_args = TensorAccessorArgs<11>();
     constexpr auto out_args = TensorAccessorArgs<in0_args.next_compile_time_args_offset()>();
 
     const uint32_t in0_addr = get_arg_val<uint32_t>(0);
@@ -31,8 +32,45 @@ void kernel_main() {
     const uint32_t cid = get_arg_val<uint32_t>(5);
     const uint32_t n_dsts = get_arg_val<uint32_t>(6);
 
-    ds_fanout_in0<CB_IN0, KT, IN0_TILE_BYTES, IN0_IS_SHARDED, M_LIVE, SEM_IN0, WRITE_NOC, 10>(
-        in0_addr, cid, n_dsts, 7U);
+    if constexpr (BURST != 0) {
+        DeviceZoneScopedN("ds_x_bursts");
+        const auto x = TensorAccessor(in0_args, in0_addr, IN0_TILE_BYTES);
+        constexpr uint32_t FACE = IN0_TILE_BYTES / 4;
+        constexpr uint32_t LIVE = M_LIVE * (FACE / 16);
+        const uint32_t start = cid;  // arg 5 carries the cyclic start instead of the fanout index
+        const uint32_t sem_addr = get_semaphore(SEM_IN0);
+        auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr);
+        // CB_IN0 holds the whole column, so released bursts stay readable by slower peers.
+        const bool leader = n_dsts == 3;
+        for (uint32_t k = 0; k < KT; k += BURST) {
+            cb_reserve_back(CB_IN0, BURST);
+            const uint32_t base = get_write_ptr(CB_IN0);
+            if (!leader) {
+                noc_semaphore_wait_min(sem, k / BURST + 1);
+            }
+            for (uint32_t j = 0; j < BURST; ++j) {
+                const uint64_t src =
+                    leader
+                        ? x.get_noc_addr((start + k + j) % KT)
+                        : get_noc_addr(get_arg_val<uint32_t>(7), get_arg_val<uint32_t>(8), base + j * IN0_TILE_BYTES);
+                const uint32_t dst = base + j * IN0_TILE_BYTES;
+                noc_async_read(src, dst, LIVE, WRITE_NOC);
+                noc_async_read(src + FACE, dst + FACE, LIVE, WRITE_NOC);
+            }
+            noc_async_read_barrier(WRITE_NOC);
+            if (leader) {
+                for (uint32_t i = 0; i < 3; ++i) {
+                    const auto dx = get_arg_val<uint32_t>(7 + 2 * i);
+                    const auto dy = get_arg_val<uint32_t>(8 + 2 * i);
+                    noc_semaphore_inc(get_noc_addr(dx, dy, sem_addr), 1, WRITE_NOC);
+                }
+            }
+            cb_push_back(CB_IN0, BURST);
+        }
+    } else {
+        ds_fanout_in0<CB_IN0, KT, IN0_TILE_BYTES, IN0_IS_SHARDED, M_LIVE, SEM_IN0, WRITE_NOC, 11>(
+            in0_addr, cid, n_dsts, 7U);
+    }
 
     if constexpr (OUT_IS_SHARDED == 0) {
         if (n_start < n_end) {

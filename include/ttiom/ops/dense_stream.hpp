@@ -56,6 +56,8 @@ struct DenseStreamDeviceInfo {
     std::vector<tt::tt_metal::CoreCoord> optimal_dram_workers;
 };
 
+enum class DenseStreamSchedule : std::uint8_t { Default, Ascending, TwoReaders };
+
 struct DenseStreamConfig {
     DenseStreamLayout layout = DenseStreamLayout::BankLocalNMajor;
     DenseStreamPlacement placement = DenseStreamPlacement::Direct16c;
@@ -72,9 +74,12 @@ struct DenseStreamConfig {
     std::uint32_t reader_noc = 0;      // NOC used by weight/unpack reads
     std::uint32_t writer_noc = 1;      // NOC used by activation fanout, partial sends and output writes
     std::optional<WeightFormat> weight_format = std::nullopt;  // inferred from weight dtype when unset
+    DenseStreamSchedule schedule = DenseStreamSchedule::Default;
 };
 
 struct DenseStreamPlan {
+    bool stream_x = false;                    // one cyclic column per worker, live X faces in weight burst order
+    std::vector<std::uint32_t> core_k_start;  // first K tile of each unsplit worker
     std::uint32_t k = 0;
     std::uint32_t n = 0;
     std::uint32_t kt = 0;
@@ -173,6 +178,7 @@ void validate_dense_stream_weight_shape(
 // DRAM memory config for packed weights (WIDTH_SHARDED for BankLocalNMajor, INTERLEAVED for RotatingBank).
 tt::tt_metal::MemoryConfig weight_memory_config(const DenseStreamPlan& plan, ttnn::MeshDevice& dev);
 
+// For stream_x plans, x may also be a 32x4096 tiled L1 tensor with eight row-major 32x512 width shards.
 // Optional zero-copy L1-sharded memory configs for x (HEIGHT_SHARDED replicated) and out (WIDTH_SHARDED).
 tt::tt_metal::MemoryConfig input_l1_memory_config(const DenseStreamPlan& plan);
 tt::tt_metal::MemoryConfig output_l1_memory_config(const DenseStreamPlan& plan);

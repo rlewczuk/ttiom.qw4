@@ -33,13 +33,14 @@ struct DenseStreamKey {
     std::uint32_t k = 0;
     std::uint32_t n = 0;
     DenseStreamRowRegime row_regime = DenseStreamRowRegime::Decode;
-    std::uint32_t rows = 0;  // live rows for Decode (1..4), 2048 for Prefill
+    std::uint32_t rows = 0;  // live rows for Decode (1..4, plus 16/32 for explicit schedules), 2048 for Prefill
     DenseStreamIo io;
     ttiom::ops::WeightFormat weight_format = ttiom::ops::WeightFormat::Bf16;
     ttnn::DataType x_dtype = ttnn::DataType::BFLOAT16;
     ttnn::DataType out_dtype = ttnn::DataType::BFLOAT16;
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
     std::uint32_t legacy_k_block = 0;  // old site's K accumulation block in tiles; 0 = whole-K
+    ttiom::ops::DenseStreamSchedule schedule = ttiom::ops::DenseStreamSchedule::Default;
 };
 
 struct DenseStreamChoice {
@@ -50,7 +51,7 @@ struct DenseStreamChoice {
 
 // exact is present whenever a bitwise order-preserving route exists, including direct interleaved sites whose
 // matched-block control is slower than the original call (available for Exact-only callers, while `reordered` is the
-// faster measured recommendation). It is empty only when no bitwise match exists (the old ds::Linear readers-2
+// faster measured recommendation). It is empty only when no bitwise match exists (unmatched ds::Linear readers-2
 // sites' cyclic K start). reordered is present only when a measured configuration beats its matched-block control.
 // A Prefill query places the order-preserving Chunk route in both exact and prefill, with reordered empty.
 struct DenseStreamResolution {
@@ -73,11 +74,12 @@ struct DenseStreamTableEntry {
     ttnn::DataType out_dtype = ttnn::DataType::BFLOAT16;
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
     std::uint32_t legacy_k_block = 0;
+    ttiom::ops::DenseStreamSchedule schedule = ttiom::ops::DenseStreamSchedule::Default;
     std::optional<ttiom::ops::DenseStreamConfig> exact;      // accum_k_block == legacy_k_block
     std::optional<ttiom::ops::DenseStreamConfig> reordered;  // measured win over the exact control
 };
 
-// Published reader settings are pinned explicitly (`blk_k` 32, or 8 for GR up's K = 256; `ring_depth` 4) so planner
+// Published reader settings are pinned explicitly (burst tiles and ring depth) so planner
 // auto-default changes cannot silently alter the measured configurations.
 inline constexpr ttiom::ops::DenseStreamConfig dense_stream_cfg(
     ttiom::ops::WeightFormat format,
@@ -101,7 +103,7 @@ inline constexpr ttiom::ops::DenseStreamConfig dense_stream_cfg(
     return cfg;
 }
 
-// Entries measured by docs/perf/exp/261222-STREAM-TUNE.md (on beha, p150a 8x11x10). All use BankLocalNMajor,
+// Default entries from docs/perf/exp/261222-STREAM-TUNE.md (on beha, p150a 8x11x10). All use BankLocalNMajor,
 // Direct16c, two readers per bank and plain barriers (see that record for the RotatingBank/Spread10/TRID/reader-count
 // comparison and the omitted reasons). Only sites whose full-boundary time (including the L1 x repeat+reshard
 // conversion) is not slower than the original call are listed; omitted sites return no match so callers keep their
@@ -116,7 +118,31 @@ inline const std::vector<DenseStreamTableEntry>& entries() {
     constexpr auto l1 = DenseStreamIo{.l1_input = true, .l1_output = false};
     constexpr auto dram = DenseStreamIo{};
 
+    using Schedule = ttiom::ops::DenseStreamSchedule;
+    const auto mixer = [=](std::uint32_t k, std::uint32_t n, ttnn::DataType x) {
+        const auto block = k == 2048 ? 2U : 4U;
+        const bool qkv = n == 8192;
+        auto cfg = dense_stream_cfg(WeightFormat::Bf16, h4, block, qkv ? 16 : k == 4096 ? 8 : 32);
+        cfg.schedule = qkv ? Schedule::Ascending : Schedule::TwoReaders;
+        cfg.cores_per_bank = n == 4096 ? 4 : 8;
+        cfg.use_trid_ring = qkv;
+        return DenseStreamTableEntry{
+            .k = k,
+            .n = n,
+            .io = k == 4096 && x == bf16 ? l1 : dram,
+            .x_dtype = x,
+            .out_dtype = k == 4096 ? fp32 : bf16,
+            .legacy_k_block = block,
+            .schedule = cfg.schedule,
+            .exact = cfg,
+            .reordered = std::nullopt};
+    };
     static const std::vector<DenseStreamTableEntry> table = {
+        // Exact mixer pairs measured on ttb1 (docs/PERF.md). Only live GDN out consumes norm shards.
+        mixer(2048, 8192, bf16),
+        mixer(2048, 4096, bf16),
+        mixer(4096, 2048, bf16),
+        mixer(4096, 2048, fp32),
         // Direct interleaved GR up (K=256 narrow K, N=8192): bitwise Exact at the old block is available; whole-K
         // DRAM is the measured win over both the Exact control and the original call.
         {.k = 256,
@@ -302,6 +328,9 @@ inline std::optional<DenseStreamChoice> validate_choice(
     } catch (const std::invalid_argument&) {
         return std::nullopt;
     }
+    if (key.io.l1_input && cfg.schedule == ttiom::ops::DenseStreamSchedule::TwoReaders && !plan.stream_x) {
+        return std::nullopt;
+    }
     if (plan.weight_format != key.weight_format) {
         return std::nullopt;
     }
@@ -328,6 +357,10 @@ inline std::optional<DenseStreamChoice> make_prefill(
     cfg.ring_depth = 0;
     cfg.use_trid_ring = false;
     cfg.accum_k_block = 0;
+    cfg.schedule = ttiom::ops::DenseStreamSchedule::Default;
+    if (entry.schedule != ttiom::ops::DenseStreamSchedule::Default) {
+        cfg.cores_per_bank = 4;
+    }
     DenseStreamKey pkey = key;
     pkey.row_regime = DenseStreamRowRegime::Prefill;
     pkey.rows = 2048;
@@ -356,7 +389,9 @@ inline std::optional<DenseStreamResolution> dense_stream_lookup(
         return std::nullopt;
     }
     if (key.row_regime == DenseStreamRowRegime::Decode) {
-        if (key.rows < 1U || key.rows > 4U) {
+        const bool full =
+            key.schedule != ttiom::ops::DenseStreamSchedule::Default && (key.rows == 16 || key.rows == 32);
+        if (key.rows < 1U || (key.rows > 4U && !full)) {
             return std::nullopt;
         }
     } else if (key.rows != 2048U) {
@@ -374,8 +409,9 @@ inline std::optional<DenseStreamResolution> dense_stream_lookup(
     for (const DenseStreamTableEntry& e : detail::entries()) {
         const bool fields = e.k == key.k && e.n == key.n && e.weight_format == key.weight_format &&
                             e.x_dtype == key.x_dtype && e.out_dtype == key.out_dtype && e.fidelity == key.fidelity &&
-                            e.legacy_k_block == key.legacy_k_block;
-        const bool io = key.row_regime == DenseStreamRowRegime::Prefill || e.io == key.io;
+                            e.legacy_k_block == key.legacy_k_block && e.schedule == key.schedule;
+        const bool io =
+            key.row_regime == DenseStreamRowRegime::Prefill || (key.rows > 4 ? DenseStreamIo{} : e.io) == key.io;
         if (fields && io) {
             found = &e;
             break;
@@ -389,6 +425,7 @@ inline std::optional<DenseStreamResolution> dense_stream_lookup(
         DenseStreamKey dkey = key;
         dkey.row_regime = DenseStreamRowRegime::Decode;
         dkey.rows = 1;
+        dkey.io = found->io;
         const auto& seed = found->exact ? *found->exact : *found->reordered;
         auto decode = detail::validate_choice(dkey, seed, dev, *w_dtype, 1, dense::KOrder::Standard);
         if (!decode) {

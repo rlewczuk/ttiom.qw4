@@ -841,6 +841,41 @@ TEST_SUITE("device") {
         CHECK(rel_l2(read_rm_fp32(out_z), host_matmul_fp64(x_host, w_z_host, R, K, N_Z), R, N_Z) <= 4e-3);
         CHECK(rel_l2(read_rm_fp32(out_a), host_matmul_fp64(x_host, w_a_host, R, K, N_HEAD), R, N_HEAD) <= 1e-3);
         CHECK(rel_l2(read_rm_fp32(out_b), host_matmul_fp64(x_host, w_b_host, R, K, N_HEAD), R, N_HEAD) <= 1e-3);
+
+        // Check shared packing against the fused interleaved path. Both layouts start at K=0,
+        // unlike the fused DsKMajor route above.
+        const auto plain_qkv = ttnn::to_memory_config(w_qkv, MemoryConfig{});
+        const auto plain_z = ttnn::to_memory_config(w_z, MemoryConfig{});
+        const std::vector<GdnProjBlock> plain = {
+            {plain_qkv, 0, N_QKV / 32, out_qkv, 0}, {plain_z, 0, N_Z / 32, out_z, 0}, blocks[2], blocks[3]};
+        gdn_proj(x, plain, MathFidelity::HiFi4);
+        const auto expected_qkv = read_rm_bf16_bits(out_qkv);
+        const auto expected_z = read_rm_bf16_bits(out_z);
+        const auto share = [&](const Tensor& weight, unsigned n, const Tensor& out) {
+            const bool z = n == N_Z;
+            DenseStreamConfig cfg;
+            cfg.m_live = R;
+            cfg.cores_per_bank = z ? 4 : 8;
+            cfg.schedule = z ? DenseStreamSchedule::TwoReaders : DenseStreamSchedule::Ascending;
+            cfg.accum_k_block = 2;
+            cfg.blk_k = z ? 32 : 16;
+            cfg.use_trid_ring = !z;
+            const auto plan = plan_dense_stream(K, n, dense_stream_device_info(dev), cfg);
+            const auto packed = pack_device_weight_nmajor(dev, weight, plan);
+            dense_stream(x, packed, out, cfg);
+            ttnn::zeros_like(out, std::nullopt, std::nullopt, std::nullopt, std::nullopt, out);
+            return packed;
+        };
+        const auto packed_qkv = share(plain_qkv, N_QKV, out_qkv);
+        const auto packed_z = share(plain_z, N_Z, out_z);
+        const std::vector<GdnProjBlock> shared = {
+            {packed_qkv, 0, N_QKV / 32, out_qkv, 0, std::nullopt, nullptr, GdnProjWeightLayout::BankLocalNMajor},
+            {packed_z, 0, N_Z / 32, out_z, 0, std::nullopt, nullptr, GdnProjWeightLayout::BankLocalNMajor},
+            blocks[2],
+            blocks[3]};
+        gdn_proj(x, shared, MathFidelity::HiFi4);
+        CHECK(count_diff_bits(read_rm_bf16_bits(out_qkv), expected_qkv) == 0);
+        CHECK(count_diff_bits(read_rm_bf16_bits(out_z), expected_z) == 0);
     }
 
     TEST_CASE("gdn_proj supports bfp8_b and bfp4_b weights, HiFi2/LoFi, and M_live=1..4") {

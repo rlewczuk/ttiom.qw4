@@ -31,13 +31,29 @@ void kernel_main() {
     DeviceZoneScopedN("ds_nmajor_rd");
     uint32_t tile_off = n_start * KT;
 
+    const uint32_t start = get_arg_val<uint32_t>(4);
+    auto read_chunk = [&](uint32_t dst) {
+        if constexpr (get_compile_time_arg_val(7) == 0) {
+            const uint64_t addr = get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES, READ_NOC);
+            noc_async_read(addr, dst, CHUNK_BYTES, READ_NOC);
+            return;
+        }
+        const uint32_t col = tile_off / KT * KT;
+        const uint32_t k = (tile_off + start) % KT;
+        // A cyclic burst may wrap back into the same column.
+        const uint32_t first = k + BLK_K > KT ? KT - k : BLK_K;
+        const uint64_t base = get_noc_addr_from_bank_id<true>(bank_id, w_addr + col * W_TILE_BYTES, READ_NOC);
+        noc_async_read(base + k * W_TILE_BYTES, dst, first * W_TILE_BYTES, READ_NOC);
+        if (first < BLK_K) {
+            noc_async_read(base, dst + first * W_TILE_BYTES, (BLK_K - first) * W_TILE_BYTES, READ_NOC);
+        }
+    };
+
     if constexpr (USE_TRID_RING == 0 || CHUNKS_PER_N < RING_DEPTH) {
         for (uint32_t n = n_start; n < n_end; ++n) {
             for (uint32_t c = 0; c < CHUNKS_PER_N; ++c) {
                 cb_reserve_back(CB_W, BLK_K);
-                const uint64_t dram_noc =
-                    get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES, READ_NOC);
-                noc_async_read(dram_noc, get_write_ptr(CB_W), CHUNK_BYTES, READ_NOC);
+                read_chunk(get_write_ptr(CB_W));
                 noc_async_read_barrier(READ_NOC);
                 cb_push_back(CB_W, BLK_K);
                 tile_off += BLK_K;
@@ -60,9 +76,7 @@ void kernel_main() {
             const uint32_t slot = issued % RING_DEPTH;
             const uint32_t trid = slot + 1;
             noc_async_read_set_trid(trid, READ_NOC);
-            const uint64_t dram_noc =
-                get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES, READ_NOC);
-            noc_async_read(dram_noc, cb_base + slot * CHUNK_BYTES, CHUNK_BYTES, READ_NOC);
+            read_chunk(cb_base + slot * CHUNK_BYTES);
             tile_off += BLK_K;
             ++issued;
         }
@@ -78,9 +92,7 @@ void kernel_main() {
                 const uint32_t slot = issued % RING_DEPTH;
                 const uint32_t trid = slot + 1;
                 noc_async_read_set_trid(trid, READ_NOC);
-                const uint64_t dram_noc =
-                    get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES, READ_NOC);
-                noc_async_read(dram_noc, cb_base + slot * CHUNK_BYTES, CHUNK_BYTES, READ_NOC);
+                read_chunk(cb_base + slot * CHUNK_BYTES);
                 tile_off += BLK_K;
                 ++issued;
             }

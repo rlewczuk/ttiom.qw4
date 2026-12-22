@@ -3,6 +3,7 @@
 #include "ttiom/ops/dense_stream.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -17,6 +18,7 @@
 #include <tt-metalium/host_api.hpp>
 #include <tt-metalium/program_descriptors.hpp>
 #include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/work_split.hpp>
 #include <ttnn/device_operation.hpp>
 #include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
@@ -131,6 +133,7 @@ struct PlanCacheKey {
     bool use_trid_ring = false;
     std::uint32_t split_k = 1;
     std::uint32_t accum_k_block = 0;
+    DenseStreamSchedule schedule = DenseStreamSchedule::Default;
     std::uint32_t reader_noc = 0;
     std::uint32_t writer_noc = 1;
     ttnn::DataType x_dtype = ttnn::DataType::BFLOAT16;
@@ -143,8 +146,9 @@ struct PlanCacheKey {
                layout == o.layout && placement == o.placement && weight_format == o.weight_format &&
                fidelity == o.fidelity && m_live == o.m_live && cores_per_bank == o.cores_per_bank && blk_k == o.blk_k &&
                ring_depth == o.ring_depth && group_k_tiles == o.group_k_tiles && use_trid_ring == o.use_trid_ring &&
-               split_k == o.split_k && accum_k_block == o.accum_k_block && reader_noc == o.reader_noc &&
-               writer_noc == o.writer_noc && x_dtype == o.x_dtype && w_dtype == o.w_dtype && out_dtype == o.out_dtype;
+               split_k == o.split_k && accum_k_block == o.accum_k_block && schedule == o.schedule &&
+               reader_noc == o.reader_noc && writer_noc == o.writer_noc && x_dtype == o.x_dtype &&
+               w_dtype == o.w_dtype && out_dtype == o.out_dtype;
     }
 };
 
@@ -185,6 +189,7 @@ std::shared_ptr<const DenseStreamPlan> cached_plan(
     key.use_trid_ring = cfg.use_trid_ring;
     key.split_k = cfg.split_k;
     key.accum_k_block = cfg.accum_k_block;
+    key.schedule = cfg.schedule;
     key.reader_noc = cfg.reader_noc;
     key.writer_noc = cfg.writer_noc;
     key.x_dtype = x_dtype;
@@ -415,6 +420,7 @@ struct DenseStreamDeviceOperation {
         DenseStreamRowMode row_mode = DenseStreamRowMode::Decode;
         std::uint32_t split_k = 1;
         std::uint32_t accum_k_block = 0;
+        DenseStreamSchedule schedule = DenseStreamSchedule::Default;
         std::uint32_t reader_noc = 0;
         std::uint32_t writer_noc = 1;
         std::uint32_t k = 0;
@@ -434,6 +440,7 @@ struct DenseStreamDeviceOperation {
             cfg.use_trid_ring = use_trid_ring;
             cfg.split_k = split_k;
             cfg.accum_k_block = accum_k_block;
+            cfg.schedule = schedule;
             cfg.reader_noc = reader_noc;
             cfg.writer_noc = writer_noc;
             return cfg;
@@ -457,6 +464,7 @@ struct DenseStreamDeviceOperation {
 
             const CoreRangeSet worker_crs = detail::cores_to_range_set(p.cores);
             const bool in0_sharded = is_l1_height_sharded(args.x);
+            const bool stream_x = p.stream_x && !in0_sharded;
             const bool out_sharded = is_l1_width_sharded(out);
             const bool is_rotating = (p.layout == DenseStreamLayout::RotatingBank);
             const bool is_splitk = (p.split_k > 1U);
@@ -539,7 +547,14 @@ struct DenseStreamDeviceOperation {
             } else {
                 reader.kernel_source = dense_stream_kernels::nmajor_reader;
                 reader.compile_time_args = {
-                    kCbW, p.kt, p.blk_k, w_tile, p.ring_depth, p.use_trid_ring ? 1U : 0U, p.reader_noc};
+                    kCbW,
+                    p.kt,
+                    p.blk_k,
+                    w_tile,
+                    p.ring_depth,
+                    p.use_trid_ring ? 1U : 0U,
+                    p.reader_noc,
+                    attrs.schedule == DenseStreamSchedule::TwoReaders ? 1U : 0U};
             }
             reader.config = DataMovementConfigDescriptor{
                 .processor = DataMovementProcessor::RISCV_1,
@@ -581,7 +596,8 @@ struct DenseStreamDeviceOperation {
                     out_sharded ? 1U : 0U,
                     p.m_live,
                     kSemIn0,
-                    p.writer_noc};
+                    p.writer_noc,
+                    stream_x ? p.blk_k : 0U};
             }
             TensorAccessorArgs(*args.x.buffer()).append_to(writer.compile_time_args);
             TensorAccessorArgs(*out.buffer()).append_to(writer.compile_time_args);
@@ -614,7 +630,16 @@ struct DenseStreamDeviceOperation {
                 }
             } else {
                 compute.kernel_source = dense_stream_kernels::nmajor_compute;
-                compute.compile_time_args = {kCbIn0, kCbW, kCbOut, kCbPart, p.kt, p.blk_k, p.accum_k_block};
+                compute.compile_time_args = {
+                    kCbIn0,
+                    kCbW,
+                    kCbOut,
+                    kCbPart,
+                    p.kt,
+                    p.blk_k,
+                    p.accum_k_block,
+                    attrs.schedule == DenseStreamSchedule::TwoReaders ? 1U : 0U,
+                    stream_x ? 1U : 0U};
                 if (use_accum_part) {
                     cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
                     cc.unpack_to_dest_mode[kCbPart] = UnpackToDestMode::UnpackToDestFp32;
@@ -627,7 +652,16 @@ struct DenseStreamDeviceOperation {
             for (std::uint32_t i = 0; i < p.total_cores; ++i) {
                 phys[i] = dev->worker_core_from_logical_core(p.cores[i]);
             }
-            const auto tree = build_fanout_tree(p.total_cores);
+            auto tree = build_fanout_tree(p.total_cores);
+            if (stream_x) {
+                // Four workers share each legacy start. The first gathers X and signals the other three.
+                for (std::uint32_t i = 0; i < p.total_cores; i += 4) {
+                    tree[i] = {i + 1, i + 2, i + 3};
+                    for (auto j = i + 1; j < i + 4; ++j) {
+                        tree[j] = {i};
+                    }
+                }
+            }
 
             for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
                 const CoreCoord c = p.cores[cid];
@@ -688,7 +722,8 @@ struct DenseStreamDeviceOperation {
                     if (is_rotating) {
                         reader.emplace_runtime_args(c, {args.w.buffer(), cid, ns, ne});
                     } else {
-                        reader.emplace_runtime_args(c, {args.w.buffer(), p.core_bank[cid], ns, ne});
+                        reader.emplace_runtime_args(
+                            c, {args.w.buffer(), p.core_bank[cid], ns, ne, p.core_k_start[cid]});
                     }
 
                     std::vector<std::variant<std::uint32_t, Buffer*>> w_args;
@@ -698,14 +733,15 @@ struct DenseStreamDeviceOperation {
                     w_args.emplace_back(ns);
                     w_args.emplace_back(ne);
                     w_args.emplace_back(p.core_out_tile_base[cid]);
-                    w_args.emplace_back(cid);
+                    w_args.emplace_back(stream_x ? p.core_k_start[cid] : cid);
                     w_args.emplace_back(static_cast<std::uint32_t>(tree[cid].size()));
                     for (const std::uint32_t dst_id : tree[cid]) {
                         w_args.emplace_back(static_cast<std::uint32_t>(phys[dst_id].x));
                         w_args.emplace_back(static_cast<std::uint32_t>(phys[dst_id].y));
                     }
                     writer.emplace_runtime_args(c, w_args);
-                    compute.runtime_args.emplace_back(c, KernelDescriptor::CoreRuntimeArgs{ne - ns});
+                    compute.runtime_args.emplace_back(
+                        c, KernelDescriptor::CoreRuntimeArgs{ne - ns, p.core_k_start[cid]});
                 }
             }
 
@@ -807,6 +843,17 @@ struct DenseStreamDeviceOperation {
             if (x_shape[-2] < plan.m_live || x_shape[-2] > detail::kDenseStreamTile) {
                 throw std::invalid_argument("dense_stream: interleaved x rows must be in [m_live, 32]");
             }
+        } else if (plan.stream_x && is_l1_width_sharded(args.x)) {
+            const MemoryConfig norm(
+                TensorMemoryLayout::WIDTH_SHARDED,
+                BufferType::L1,
+                ShardSpec(
+                    num_cores_to_corerangeset(8, dev->compute_with_storage_grid_size(), true),
+                    {32, 512},
+                    ShardOrientation::ROW_MAJOR));
+            if (x_shape[-2] != 32 || args.x.memory_config() != norm) {
+                throw std::invalid_argument("dense_stream: expected eight row-major 32x512 norm shards");
+            }
         } else if (args.x.memory_config() == input_l1_memory_config(plan)) {
             if (x_shape[-2] != plan.total_cores * detail::kDenseStreamTile) {
                 throw std::invalid_argument("dense_stream: L1-sharded x rows must equal total_cores * 32");
@@ -814,6 +861,17 @@ struct DenseStreamDeviceOperation {
         } else {
             throw std::invalid_argument(
                 "dense_stream: x memory config must be INTERLEAVED or match input_l1_memory_config(plan)");
+        }
+
+        if (plan.stream_x && !is_l1_height_sharded(args.x)) {
+            const auto tile = args.x.tensor_spec().tile();
+            const auto tile_bytes = detail::dense_stream_tile_bytes(args.x.dtype());
+            if (tile.get_tile_shape() != std::array{detail::kDenseStreamTile, detail::kDenseStreamTile} ||
+                tile.get_face_shape() != std::array{16U, 16U} || tile.get_transpose_within_face() ||
+                tile.get_transpose_of_faces() || args.x.buffer()->page_size() != tile_bytes) {
+                throw std::invalid_argument(
+                    "dense_stream: x bursts require untransposed 32x32 tiles with 16x16 faces and matching page size");
+            }
         }
 
         const bool out_interleaved = out.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED;
@@ -875,6 +933,7 @@ struct DenseStreamDeviceOperation {
             attrs.row_mode,
             attrs.split_k,
             attrs.accum_k_block,
+            attrs.schedule,
             attrs.reader_noc,
             attrs.writer_noc,
             attrs.k,
@@ -1029,6 +1088,7 @@ void dense_stream(
         .row_mode = dense_stream_row_mode(m_rows),
         .split_k = cfg.split_k,
         .accum_k_block = cfg.accum_k_block,
+        .schedule = cfg.schedule,
         .reader_noc = cfg.reader_noc,
         .writer_noc = cfg.writer_noc,
         .k = k,

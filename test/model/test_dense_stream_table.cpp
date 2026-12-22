@@ -406,4 +406,45 @@ TEST_SUITE("host") {
             CHECK_FALSE(dense_stream_lookup(dev, k).has_value());
         }
     }
+
+    TEST_CASE("Exact BF16 mixer choices require the legacy schedule and stage input") {
+        const auto dev = p150a_device();
+        constexpr auto bf = ttnn::DataType::BFLOAT16;
+        constexpr auto fp = ttnn::DataType::FLOAT32;
+        for (auto k :
+             {key(2048, 8192, bf, bf),
+              key(2048, 4096, bf, bf),
+              key(4096, 2048, bf, fp, WeightFormat::Bf16, 4, true),
+              key(4096, 2048, fp, fp, WeightFormat::Bf16, 4)}) {
+            const auto cyclic = k.n != 8192;
+            k.schedule = cyclic ? DenseStreamSchedule::Ascending : DenseStreamSchedule::TwoReaders;
+            CHECK_FALSE(dense_stream_lookup(dev, k));
+            k.schedule = cyclic ? DenseStreamSchedule::TwoReaders : DenseStreamSchedule::Ascending;
+            for (auto rows : {1U, 2U, 3U, 4U, 16U, 32U}) {
+                k.rows = rows;
+                if (rows > 4) {
+                    k.io = {};
+                }
+                const auto r = dense_stream_lookup(dev, k);
+                REQUIRE(r);
+                REQUIRE(r->exact);
+                CHECK_FALSE(r->reordered);
+                CHECK(r->exact->config.schedule == k.schedule);
+                CHECK(r->exact->config.accum_k_block == k.legacy_k_block);
+                CHECK(r->exact->config.m_live == rows);
+                CHECK(r->exact->plan.stream_x == (k.k == 4096 && rows <= 4));
+                CHECK(r->prefill.config.schedule == DenseStreamSchedule::Default);
+                CHECK(r->prefill.config.accum_k_block == 0);
+                CHECK_FALSE(r->prefill.config.use_trid_ring);
+                k.io.l1_input = !k.io.l1_input;
+                CHECK_FALSE(dense_stream_lookup(dev, k));
+                k.io.l1_input = !k.io.l1_input;
+            }
+            k.rows = 2048;
+            k.row_regime = DenseStreamRowRegime::Prefill;
+            REQUIRE(dense_stream_lookup(dev, k));
+            ++k.legacy_k_block;
+            CHECK_FALSE(dense_stream_lookup(dev, k));
+        }
+    }
 }

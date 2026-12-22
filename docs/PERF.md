@@ -985,6 +985,47 @@ The `qwen_*` families: Qwen's dense weight matmuls at the site's x, out and fide
 | `qwen_se_scalar_gate` | 17.8 | — | n/a | — | merged into `qwen_router` (`[2048, 288]`) |
 | `qwen_head_tail` | 540.7 | — | 126.70 | — | historical pre-`HEAD-ROW-READ` bench (`P1`: `TileRowRead` + `ArgMax`) |
 
+#### Exact BF16 mixer schedules (`015-QW4-PERF/WEIGHTS/OP-DENSE-STREAM-EXACT`)
+
+On 2026-12-22, `ttb1` Blackhole p150a, 11×10, eight DRAM banks, tt-metalium
+`0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, kernel changes through
+`d62ab69c`. From the Qwen4 Mirror via `cswremote`, without watcher or profiler, run
+
+```sh
+cmake --build build --target opbench
+scripts/device-run --device --wait 600 --timeout 450 -- build/test/perf/opbench \
+  'mixer_exact/*-today' 'mixer_exact/*-prefill-stream4-b32' \
+  'mixer_exact/gdn_qkv-decode-stream8-b16-trid' 'mixer_exact/gdn_z-decode-stream4-b32' \
+  'mixer_exact/*_out-decode-stream8-b8*' 'mixer_exact/qsa_o-decode-stream8-b8*'
+```
+
+Medians in µs/call with rotating W (up to 30 GDN or 10 QSA copies), 20 calls/trace for
+one live decode row and two for R=2048. Useful and padded W bytes coincide. HiFi4, Direct16c,
+ring depth 4, reader/writer NoCs 0/1, BF16 weights, DRAM output. Only qkv uses TRIDs.
+The settings column lists workers per bank and burst tiles. Both sides start with the same X
+placement and dtype and include any required conversions.
+
+| Site | X → Y | Useful / padded bytes | Settings | Decode original | Exact | Useful GB/s | R=2048 original | Packed | Increase |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|
+| GDN qkv | BF16 → BF16 | 33554432 / 33554432 | 8 / 16 | 89.1 | 79.6 | 421.6 | 727.2 | 1005.9 | 38.3% |
+| GDN z | BF16 → BF16 | 16777216 / 16777216 | 4 / 32 | 41.7 | 40.8 | 411.3 | 467.2 | 515.0 | 10.2% |
+| GDN out | BF16 → FP32 | 16777216 / 16777216 | 8 / 8 | 42.1 | 40.6 | 413.5 | 483.0 | 524.8 | 8.7% |
+| QSA o | FP32 → FP32 | 16777216 / 16777216 | 8 / 8 | 52.4 | 40.6 | 413.4 | 544.4 | 584.5 | 7.4% |
+
+Standalone qkv matches interleaved TTNN linear with ascending two-tile blocks. The other
+three match `ds::Linear` with two readers per bank, cyclic starts (two-tile blocks for z,
+four for out/o) and whole-K FP32 DEST. For out/o, each group of four workers shares one
+activation reader. It reads live faces in cyclic order from GDN norm's eight width shards
+or QSA's interleaved input and signals peers after each burst. The other X inputs are
+interleaved. The fused GDN test checks packing against the fused interleaved path, which
+also starts at K=0. Fused DsKMajor uses a different K start.
+
+All four decode pairs exceed 380 GB/s and improve on the original. **Packed prefill is slower
+on all four.** Chunk uses four workers per bank to unpack one temporary interleaved W (32 MiB
+for qkv and 16 MiB otherwise) before linear. The original prefill uses interleaved qkv and
+`ds::Linear` for z/out/o. STREAM-MIXERS must check the model-level prefill and TTFT limits
+before enabling these settings. The table requires an explicit schedule and leaves defaults unchanged.
+
 #### Dense-stream tuning table (`015-QW4-PERF/WEIGHTS/STREAM-TUNE`)
 
 The `dense_stream/*` families extend `opbench` with candidate configurations for the standalone Qwen4 dense sites,

@@ -18,6 +18,7 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/trace.hpp>
@@ -25,7 +26,9 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "dense/compute_config.hpp"
+#include "dense/dram_sharded.hpp"
 #include "device_fixture.hpp"
+#include "model/dense/dense_stream_table.hpp"
 #include "ops/dense_stream/plan.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 
@@ -493,6 +496,24 @@ TEST_SUITE("host") {
         cfg.split_k = 5;  // kt = 4 for K = 128
         CHECK_THROWS_AS(plan_dense_stream(128, 512, dev, cfg), std::invalid_argument);
 
+        cfg = {};
+        cfg.schedule = DenseStreamSchedule::TwoReaders;
+        CHECK_THROWS_AS(plan_dense_stream(4096, 2048, dev, cfg), std::invalid_argument);
+        cfg.accum_k_block = 4;
+        cfg.cores_per_bank = 4;
+        const auto rotated = plan_dense_stream(4096, 2048, dev, cfg);
+        CHECK(rotated.cb_part == 0);
+        CHECK_FALSE(rotated.stream_x);
+        CHECK(rotated.core_k_start.at(1) == 0);
+        CHECK(rotated.core_k_start.at(2) == 8);
+        CHECK(rotated.core_k_start.at(31) == 120);
+        cfg.cores_per_bank = 8;
+        CHECK(plan_dense_stream(4096, 2048, dev, cfg).stream_x);
+        CHECK_THROWS_AS(plan_dense_stream(4096, 2016, dev, cfg), std::invalid_argument);
+        cfg.cores_per_bank = 3;
+        CHECK_THROWS_AS(plan_dense_stream(4096, 2048, dev, cfg), std::invalid_argument);
+        cfg.schedule = DenseStreamSchedule::Ascending;
+        CHECK(plan_dense_stream(2048, 8192, dev, cfg).core_k_start.back() == 0);
         cfg = {};
         cfg.accum_k_block = 3;  // kt = 16 not divisible by 3
         CHECK_THROWS_AS(plan_dense_stream(512, 512, dev, cfg), std::invalid_argument);
@@ -1291,6 +1312,209 @@ TEST_SUITE("device") {
             std::ref(dev),
             output_l1_memory_config(d16_plan));
         CHECK_THROWS_AS(dense_stream(x, w_ok, out_d16, sp10_cfg), std::invalid_argument);
+    }
+
+    // Compile the four published shapes once per row mode and share packed weights across all modes.
+    TEST_CASE("Exact mixer table preserves legacy bits through trace replay and packed prefill") {
+        namespace ds = ttiom::dense::ds;
+        using namespace ttiom::models::qwen4;
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        constexpr auto bf = DataType::BFLOAT16;
+        constexpr auto fp = DataType::FLOAT32;
+        constexpr auto fid = MathFidelity::HiFi4;
+        for (unsigned site = 0; site < 4; ++site) {
+            CAPTURE(site);
+            const unsigned k = site < 2 ? 2048 : 4096;
+            const unsigned n = site == 0 ? 8192 : site == 1 ? 4096 : 2048;
+            const auto dt = site == 3 ? fp : bf;
+            const auto out_dt = site < 2 ? bf : fp;
+            const auto w = upload_tile_tensor(dev, make_random_floats(k * n, 532, 0.5F), k, n, bf);
+            const auto p = ds::plan(k, n, 2, 1, ds::device_facts(dev), out_dt, bf, dt);
+            const auto legacy = site ? ttnn::to_memory_config(w, ds::weight_memory_config(p, dev)) : w;
+            DenseStreamKey key{
+                .topology = {info.banks, info.grid_x, info.grid_y},
+                .k = k,
+                .n = n,
+                .rows = 1,
+                .io = {site == 2, false},
+                .x_dtype = dt,
+                .out_dtype = out_dt,
+                .legacy_k_block = p.in0_block_w,
+                .schedule = site ? DenseStreamSchedule::TwoReaders : DenseStreamSchedule::Ascending};
+            const auto first = dense_stream_lookup(info, key);
+            REQUIRE(first);
+            REQUIRE(first->exact);
+            const auto packed = pack_device_weight_nmajor(dev, w, first->exact->plan);
+            for (unsigned live : {1U, 2U, 3U, 4U, 16U, 32U, 2048U}) {
+                CAPTURE(live);
+                const auto rows = std::max(live, 32U);
+                key.rows = live;
+                key.row_regime = live == 2048 ? DenseStreamRowRegime::Prefill : DenseStreamRowRegime::Decode;
+                key.io.l1_input = site == 2 && live <= 4;
+                const auto r = dense_stream_lookup(info, key);
+                REQUIRE(r);
+                REQUIRE(r->exact);
+                auto x = upload_tile_tensor(dev, make_random_floats(rows * k, 533 + live, 0.5F), rows, k, dt);
+                const auto shape = ttnn::Shape({1, 1, rows, n});
+                auto out = ttnn::zeros(shape, out_dt, Layout::TILE, std::ref(dev));
+                auto ref = ttnn::zeros(shape, out_dt, Layout::TILE, std::ref(dev));
+                ds::Linear lin(dev, p, rows, fid, out_dt);
+                const auto input = key.io.l1_input ? ttnn::to_memory_config(x, lin.x_memory_config()) : x;
+                const auto run = [&] { dense_stream(input, packed, out, r->exact->config); };
+                run();
+                if (live == 32) {
+                    const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+                    run();
+                    ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+                    const auto changed = upload_tile_tensor(dev, make_random_floats(rows * k, 600, 0.5F), rows, k, dt);
+                    ttnn::copy(changed, x);
+                    ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true);
+                    ttnn::operations::trace::release_trace(&dev, tid);
+                }
+                if (!site) {
+                    ref = ttnn::linear(
+                        x,
+                        w,
+                        std::nullopt,
+                        false,
+                        false,
+                        MemoryConfig{},
+                        bf,
+                        std::nullopt,
+                        std::nullopt,
+                        ttiom::dense::matmul_config(fid));
+                } else if (key.io.l1_input) {
+                    lin.run_sharded(input, legacy, ref);
+                } else {
+                    lin.run(x, legacy, ref);
+                }
+                auto expected = read_row_major_fp32(ref);
+                expected.resize(live * n);
+                const auto check = [&] {
+                    auto got = read_row_major_fp32(out);
+                    got.resize(live * n);
+                    CHECK(same_bits(got, expected));
+                };
+                check();
+                if (key.io.l1_input) {
+                    // The BF16 gated QSA variant has the same arithmetic and interleaved X.
+                    dense_stream(x, packed, out, r->exact->config);
+                    check();
+                }
+            }
+        }
+    }
+
+    TEST_CASE("cyclic output projections preserve live bits from gated QSA and sharded GDN norm") {
+        namespace ds = ttiom::dense::ds;
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        constexpr auto bf = DataType::BFLOAT16;
+        constexpr auto fp = DataType::FLOAT32;
+        constexpr unsigned k = 4096;
+        constexpr unsigned n = 2048;
+        const auto w = upload_tile_tensor(dev, make_random_floats(k * n, 425, 0.5F), k, n, bf);
+        const auto shape = ttnn::Shape({1, 1, 32, n});
+        Tensor ref = ttnn::zeros(shape, fp, Layout::TILE, std::ref(dev));
+        const auto out = ttnn::zeros(shape, fp, Layout::TILE, std::ref(dev));
+        for (auto dt : {fp, bf}) {
+            const auto p = ds::plan(k, n, 2, 1, ds::device_facts(dev), fp, bf, dt);
+            ds::Linear lin(dev, p, 32, MathFidelity::HiFi4, fp);
+            const auto legacy = ttnn::to_memory_config(w, ds::weight_memory_config(p, dev));
+            DenseStreamConfig cfg;
+            cfg.cores_per_bank = 8;
+            cfg.blk_k = 8;
+            cfg.schedule = DenseStreamSchedule::TwoReaders;
+            cfg.accum_k_block = p.in0_block_w;
+            const auto plan = plan_dense_stream(k, n, info, cfg, dt, bf, fp);
+            const auto packed = pack_device_weight_nmajor(dev, w, plan);
+            Tensor previous;
+            for (unsigned seed : {426U, 427U}) {
+                const auto raw = upload_tile_tensor(dev, make_random_floats(32 * k, seed, 0.5F), 32, k, dt);
+                const auto x = dt == bf ? ttnn::to_memory_config(raw, lin.x_memory_config()) : raw;
+                lin.run(raw, legacy, ref);
+                for (unsigned live = 1; live <= 4; ++live) {
+                    cfg.m_live = live;
+                    dense_stream(x, packed, out, cfg);
+                    auto expected = read_row_major_fp32(ref);
+                    auto got = read_row_major_fp32(out);
+                    expected.resize(live * n);
+                    got.resize(live * n);
+                    CHECK(same_bits(got, expected));
+                }
+                previous = x;
+            }
+            if (dt == bf) {
+                const auto other = output_l1_memory_config(plan_dense_stream(512, k, info));
+                const auto bad = ttnn::to_memory_config(previous, other);
+                CHECK_THROWS_AS(dense_stream(bad, packed, out, cfg), std::invalid_argument);
+                for (const auto& tile : {tt::tt_metal::Tile({32, 32}, true), tt::tt_metal::Tile({16, 32})}) {
+                    CAPTURE(tile.get_height());
+                    const auto mc = lin.x_memory_config();
+                    const TensorSpec spec(
+                        previous.logical_shape(), TensorLayout(bf, PageConfig(Layout::TILE, tile), mc));
+                    const auto bad_tile = Tensor::from_vector(std::vector<bfloat16>(32 * k), spec, &dev);
+                    REQUIRE(bad_tile.memory_config() == previous.memory_config());
+                    CHECK_THROWS_AS(dense_stream(bad_tile, packed, out, cfg), std::invalid_argument);
+                }
+                cfg.m_live = 16;
+                CHECK_THROWS_AS(dense_stream(previous, packed, out, cfg), std::invalid_argument);
+                dense_stream(ttnn::to_memory_config(previous, MemoryConfig{}), packed, out, cfg);
+                CHECK(same_bits(read_row_major_fp32(out), read_row_major_fp32(ref)));
+            }
+        }
+    }
+
+    TEST_CASE("mixer schedules preserve standalone matmul and two-reader bits") {
+        namespace ds = ttiom::dense::ds;
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        constexpr auto bf = DataType::BFLOAT16;
+        constexpr auto fid = MathFidelity::HiFi4;
+        for (const bool cyclic : {true, false}) {
+            const unsigned k = cyclic ? 4096 : 2048;
+            const unsigned n = cyclic ? 2048 : 8192;
+            const auto dt = cyclic ? DataType::FLOAT32 : bf;
+            const auto x = upload_tile_tensor(dev, make_random_floats(32 * k, 421, 0.5F), 32, k, bf);
+            const auto w = upload_tile_tensor(dev, make_random_floats(k * n, 422, 0.5F), k, n, bf);
+            const auto shape = ttnn::Shape({1, 1, 32, n});
+            Tensor ref = ttnn::zeros(shape, dt, Layout::TILE, std::ref(dev));
+            DenseStreamConfig cfg;
+            cfg.m_live = 32;
+            cfg.cores_per_bank = 8;
+            if (cyclic) {
+                const auto p = ds::plan(k, n, 2, 1, ds::device_facts(dev), dt);
+                ds::Linear(dev, p, 32, fid, dt)
+                    .run(x, ttnn::to_memory_config(w, ds::weight_memory_config(p, dev)), ref);
+                cfg.schedule = DenseStreamSchedule::TwoReaders;
+                cfg.accum_k_block = p.in0_block_w;
+            } else {
+                ref = ttnn::linear(
+                    x,
+                    w,
+                    std::nullopt,
+                    false,
+                    false,
+                    MemoryConfig{},
+                    dt,
+                    std::nullopt,
+                    std::nullopt,
+                    ttiom::dense::matmul_config(fid));
+                cfg.schedule = DenseStreamSchedule::Ascending;
+                cfg.accum_k_block = 2;
+            }
+            const auto packed = pack_device_weight_nmajor(dev, w, plan_dense_stream(k, n, info, cfg, bf, bf, dt));
+            const auto out = ttnn::zeros(shape, dt, Layout::TILE, std::ref(dev));
+            auto wrong = cfg;
+            wrong.schedule = DenseStreamSchedule::Default;
+            wrong.accum_k_block = 0;
+            dense_stream(x, packed, out, wrong);
+            const auto expected = read_row_major_fp32(ref);
+            CHECK_FALSE(same_bits(read_row_major_fp32(out), expected));
+            dense_stream(x, packed, out, cfg);
+            CHECK(same_bits(read_row_major_fp32(out), expected));
+        }
     }
 
     TEST_CASE("unsplit BF16 HiFi4 Exact matches matched-K-block matmul on live rows and attribute changes") {
