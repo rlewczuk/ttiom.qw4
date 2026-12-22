@@ -56,7 +56,7 @@ void kernel_main() {
 
     {
         DeviceZoneScopedN("gdn_proj_ctrl_mm");
-        const uint32_t chunk_tiles = CTRL_BLK_K * col_count;
+        const uint32_t chunk_tiles = get_arg_val<uint32_t>(4);
         const uint32_t num_blocks = KT / in0_block_w;
         uint32_t w_avail = 0;
         uint32_t w_pos = 0;

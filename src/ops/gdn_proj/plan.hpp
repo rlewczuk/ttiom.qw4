@@ -59,6 +59,7 @@ struct GdnProjPlannedBlock {
     std::uint32_t first_col = 0;
     std::uint32_t cols = 0;
     std::uint32_t in0_block_w = 0;  // effective K blocking
+    std::uint32_t ctrl_chunk_tiles = 0;
     std::uint32_t ctrl_core_idx = 0;
 };
 
@@ -73,7 +74,11 @@ struct GdnProjPlan {
     std::uint32_t ds_blk_k = 4;
     std::uint32_t nm_blk_k = 16;
     std::uint32_t ring_depth = 3;
+    std::uint32_t stream_weight_tiles = 0;
+    std::uint32_t stream_output_tiles = 0;
     std::uint32_t ctrl_blk_k = 4;
+    std::uint32_t ctrl_weight_tiles = 0;
+    static constexpr unsigned ctrl_output_tiles = 4;
 
     bool stream_has_bf16_w = false;
     bool stream_has_q8 = false;

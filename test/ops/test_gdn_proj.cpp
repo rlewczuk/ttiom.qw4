@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -330,9 +331,136 @@ Tensor pack_device_weight_nmajor(ttnn::MeshDevice& dev, const Tensor& w_interlea
         weight_memory_config(plan, dev));
 }
 
+// Producer and consumer follow the same sequence of contiguous transactions.
+void advance_ring(unsigned& cursor, unsigned pages, unsigned capacity) {
+    REQUIRE(cursor + pages <= capacity);
+    cursor += pages;
+    if (cursor == capacity) {
+        cursor = 0;
+    }
+}
+
+void check_stream_rings(const GdnProjPlan& p) {
+    for (const auto& strips : p.core_strips) {
+        std::map<DataType, unsigned> weights, outputs;
+        for (const auto& s : strips) {
+            const auto& b = p.blocks[s.block_idx];
+            if (b.group == GdnProjGroup::Control) {
+                continue;
+            }
+            const bool nm = b.w_layout == GdnProjWeightLayout::BankLocalNMajor;
+            const unsigned pass = nm ? 1 : p.ds_pass_w;
+            const unsigned chunk = nm ? p.nm_blk_k : p.ds_blk_k;
+            REQUIRE(p.kt % chunk == 0);
+            for (unsigned col = 0; col < s.col_count; col += pass) {
+                const auto width = std::min(pass, s.col_count - col);
+                for (unsigned k = 0; k < p.kt; k += chunk) {
+                    advance_ring(weights[b.w_dtype], chunk * width, p.stream_weight_tiles);
+                }
+                advance_ring(outputs[b.out_dtype], width, p.stream_output_tiles);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("host") {
+    TEST_CASE("plain stream and control budgets account for every active ring") {
+        auto dev = p150a_device();
+        auto blocks = qwen_gdn_blocks();
+        blocks[1].out_dtype = DataType::FLOAT32;
+        blocks[1].w_dtype = DataType::BFLOAT8_B;
+        blocks[2].cols = 3;
+        blocks[3].out_dtype = DataType::BFLOAT16;
+        blocks[3].w_dtype = DataType::BFLOAT4_B;
+        constexpr unsigned input = 64 * 2048;
+        constexpr unsigned control = input + 32 * (2048 + 576) + 4 * (4096 + 2048 + 4096);
+        constexpr unsigned outputs = 16 * (2048 + 4096);
+        constexpr unsigned normal = input + outputs + 96 * (2048 + 1088);
+        constexpr unsigned reduced = input + outputs + 32 * (2048 + 1088);
+        const auto p = plan_gdn_proj(2048, blocks, dev);
+        CHECK(p.ctrl_cb_bytes == control);
+        CHECK(p.stream_cb_bytes == normal);
+        dev.l1_available_bytes = normal - 1;
+        const auto small = plan_gdn_proj(2048, blocks, dev);
+        CHECK(small.ctrl_cb_bytes == control);
+        CHECK(small.stream_cb_bytes == reduced);
+        CHECK(small.ring_depth == 2);
+        CHECK(small.stream_weight_tiles == 32);
+        CHECK(small.stream_output_tiles == 16);
+        check_stream_rings(small);
+        dev.l1_available_bytes = reduced - 1;
+        CHECK_THROWS_AS(plan_gdn_proj(2048, blocks, dev), std::invalid_argument);
+        blocks.erase(blocks.begin(), blocks.begin() + 2);
+        dev.l1_available_bytes = control - 1;
+        CHECK_THROWS_AS(plan_gdn_proj(2048, blocks, dev), std::invalid_argument);
+    }
+
+    TEST_CASE("plain stream strips keep weight and output transactions within shared rings") {
+        using enum GdnProjWeightLayout;
+        std::vector<GdnProjBlockSpec> blocks;
+        SUBCASE("five interleaved columns per worker") {
+            blocks = {{.w_k_tiles = 64, .w_n_tiles = 80, .cols = 80, .w_layout = Interleaved}};
+        }
+        SUBCASE("five bank-local columns at odd K tile count") {
+            blocks = {{.w_k_tiles = 15, .w_n_tiles = 80, .shard_n_tiles = 10, .cols = 80, .w_layout = BankLocalNMajor}};
+        }
+        SUBCASE("fifteen bank-local columns followed by eight interleaved columns") {
+            blocks = {
+                {.w_k_tiles = 64, .w_n_tiles = 240, .shard_n_tiles = 30, .cols = 240, .w_layout = BankLocalNMajor},
+                {.w_k_tiles = 64, .w_n_tiles = 128, .cols = 128, .w_layout = Interleaved}};
+        }
+        SUBCASE("uneven sharded slices sharing weights across output formats") {
+            blocks = {
+                {.w_k_tiles = 15,
+                 .w_n_tiles = 256,
+                 .shard_n_tiles = 32,
+                 .first_col = 3,
+                 .cols = 252,
+                 .w_layout = DsKMajor},
+                {.w_k_tiles = 15,
+                 .w_n_tiles = 256,
+                 .shard_n_tiles = 32,
+                 .cols = 256,
+                 .w_layout = DsKMajor,
+                 .out_dtype = DataType::FLOAT32}};
+        }
+        REQUIRE(!blocks.empty());
+        const auto p = plan_gdn_proj(blocks.front().w_k_tiles * 32, blocks, p150a_device());
+        REQUIRE(p.stream_cores.size() == 16);
+        check_stream_rings(p);
+        auto dev = p150a_device();
+        dev.l1_available_bytes = p.stream_cb_bytes - 1;
+        const auto small = plan_gdn_proj(p.k, blocks, dev);
+        CHECK(small.ring_depth == 2);
+        check_stream_rings(small);
+        dev.l1_available_bytes = small.stream_cb_bytes - 1;
+        CHECK_THROWS_AS(plan_gdn_proj(p.k, blocks, dev), std::invalid_argument);
+    }
+
+    TEST_CASE("control weights fit contiguous transactions for widths one through four") {
+        std::vector<GdnProjBlockSpec> blocks;
+        for (unsigned cols = 1; cols <= 4; ++cols) {
+            blocks.push_back(
+                {.w_k_tiles = 64, .w_n_tiles = cols, .cols = cols, .w_layout = GdnProjWeightLayout::Interleaved});
+        }
+        const auto p = plan_gdn_proj(2048, blocks, p150a_device());
+        REQUIRE(p.ctrl_cores.size() == 4);
+        for (const auto& strips : p.core_strips) {
+            REQUIRE(strips.size() == 1);
+            const auto& s = strips.front();
+            const unsigned payload = p.ctrl_blk_k * s.col_count;
+            const unsigned pages = p.blocks[s.block_idx].ctrl_chunk_tiles;
+            CHECK(s.col_count <= p.ctrl_output_tiles);
+            CHECK(pages >= payload);
+            unsigned cursor = 0;
+            for (unsigned k = 0; k < p.kt; k += p.ctrl_blk_k) {
+                advance_ring(cursor, pages, p.ctrl_weight_tiles);
+            }
+        }
+    }
+
     TEST_CASE("plan_gdn_proj assigns disjoint control and stream cores and exact k_start") {
         const auto dev = p150a_device();
         const auto blocks = qwen_gdn_blocks();
@@ -341,6 +469,10 @@ TEST_SUITE("host") {
         REQUIRE(plan.ctrl_cores.size() == 2);
         REQUIRE(plan.stream_cores.size() == 16);
         REQUIRE(plan.all_cores.size() == 18);
+        CHECK(plan.ds_pass_w == 8);
+        CHECK(plan.ds_blk_k == 4);
+        CHECK(plan.ring_depth == 3);
+        check_stream_rings(plan);
 
         std::set<std::pair<std::size_t, std::size_t>> uniq;
         for (const auto& c : plan.all_cores) {
@@ -583,6 +715,45 @@ TEST_SUITE("host") {
 }
 
 TEST_SUITE("device") {
+    TEST_CASE("plain GDN projections match fp64 across weight and output ring boundaries") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr auto bf16 = DataType::BFLOAT16;
+        constexpr unsigned rows = 4;
+        auto project = [&](unsigned k, unsigned n, bool bank_local, unsigned second_n = 0, unsigned block_w = 0) {
+            INFO("K=" << k << ", N=" << n << ", block_w=" << block_w);
+            const auto x_host = make_random_bf16(32 * k, 441);
+            const auto w_host = make_random_bf16(k * n, 442);
+            const auto x = upload_bf16_tile(dev, x_host, ttnn::Shape({1, 1, 32, k}));
+            auto w = upload_bf16_tile(dev, w_host, ttnn::Shape({k, n}));
+            if (bank_local) {
+                DenseStreamConfig cfg;
+                cfg.layout = DenseStreamLayout::BankLocalNMajor;
+                const auto plan = plan_dense_stream(k, n, dense_stream_device_info(dev), cfg, bf16, bf16, bf16);
+                w = pack_device_weight_nmajor(dev, w, plan);
+            }
+            const auto out = ttnn::zeros(ttnn::Shape({1, 1, 32, n}), bf16, Layout::TILE, std::ref(dev));
+            std::vector<GdnProjBlock> blocks = {{w, 0, n / 32, out, block_w}};
+            if (second_n) {
+                const auto z_host = make_random_bf16(k * second_n, 443);
+                const auto z = upload_bf16_tile(dev, z_host, ttnn::Shape({k, second_n}));
+                const auto out_z = ttnn::zeros(ttnn::Shape({1, 1, 32, second_n}), bf16, Layout::TILE, std::ref(dev));
+                blocks.push_back({z, 0, second_n / 32, out_z, 0});
+                gdn_proj(x, blocks, MathFidelity::HiFi4, rows);
+                CHECK(
+                    rel_l2(read_rm_fp32(out_z), host_matmul_fp64(x_host, z_host, rows, k, second_n), rows, second_n) <=
+                    4e-3);
+            } else {
+                gdn_proj(x, blocks, MathFidelity::HiFi4, rows);
+            }
+            CHECK(rel_l2(read_rm_fp32(out), host_matmul_fp64(x_host, w_host, rows, k, n), rows, n) <= 4e-3);
+        };
+        project(2048, 96, false);
+        project(2048, 96, false, 0, 64);  // Single accumulation block.
+        project(2048, 2560, false);
+        project(480, 2560, true);
+        project(2048, 7680, true, 4096);
+    }
+
     TEST_CASE("gdn_proj Qwen shapes bf16 Exact matches ds::Linear, merged a||b matmul, and fp64") {
         auto& dev = ttiom::test::dense::device();
         constexpr std::uint32_t R = 32;

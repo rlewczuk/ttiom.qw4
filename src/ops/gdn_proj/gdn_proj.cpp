@@ -202,8 +202,7 @@ struct GdnProjDeviceOperation {
 
             // Stream core CBs.
             if (has_stream) {
-                const std::uint32_t w_tiles =
-                    std::max<std::uint32_t>(plan.ds_blk_k * plan.ds_pass_w, plan.nm_blk_k) * plan.ring_depth;
+                const std::uint32_t w_tiles = plan.stream_weight_tiles;
                 if (plan.stream_has_bf16_w) {
                     add_cb(desc, kCbWBf16, w_tiles * 2048U, stream_crs, tt::DataFormat::Float16_b, 2048U);
                 }
@@ -211,24 +210,30 @@ struct GdnProjDeviceOperation {
                     add_cb(desc, kCbWBfp8, w_tiles * 1088U, stream_crs, tt::DataFormat::Bfp8_b, 1088U);
                 }
                 if (plan.stream_has_q8) {
-                    add_cb(
-                        desc, 5, plan.nm_blk_k * plan.ring_depth * 4096U, stream_crs, tt::DataFormat::Float32, 4096U);
+                    add_cb(desc, 5, w_tiles * 4096U, stream_crs, tt::DataFormat::Float32, 4096U);
                     add_cb(desc, 6, plan.nm_blk_k * 64U, stream_crs, tt::DataFormat::UInt16, 64U);
                 }
                 if (plan.stream_has_bfp4_w) {
                     add_cb(desc, kCbWBfp4, w_tiles * 576U, stream_crs, tt::DataFormat::Bfp4_b, 576U);
                 }
                 if (plan.stream_has_bf16_out) {
-                    add_cb(desc, kCbOutBf16, 2U * plan.ds_pass_w * 2048U, stream_crs, tt::DataFormat::Float16_b, 2048U);
+                    add_cb(
+                        desc,
+                        kCbOutBf16,
+                        plan.stream_output_tiles * 2048U,
+                        stream_crs,
+                        tt::DataFormat::Float16_b,
+                        2048U);
                 }
                 if (plan.stream_has_fp32_out) {
-                    add_cb(desc, kCbOutFp32, 2U * plan.ds_pass_w * 4096U, stream_crs, tt::DataFormat::Float32, 4096U);
+                    add_cb(
+                        desc, kCbOutFp32, plan.stream_output_tiles * 4096U, stream_crs, tt::DataFormat::Float32, 4096U);
                 }
             }
 
             // Control core CBs.
             if (has_ctrl) {
-                const std::uint32_t w_tiles = 2U * plan.ctrl_blk_k * 4U;
+                const std::uint32_t w_tiles = plan.ctrl_weight_tiles;
                 if (plan.ctrl_has_bf16_w) {
                     add_cb(desc, kCbWBf16, w_tiles * 2048U, ctrl_crs, tt::DataFormat::Float16_b, 2048U);
                 }
@@ -238,12 +243,13 @@ struct GdnProjDeviceOperation {
                 if (plan.ctrl_has_bfp4_w) {
                     add_cb(desc, kCbWBfp4, w_tiles * 576U, ctrl_crs, tt::DataFormat::Bfp4_b, 576U);
                 }
-                add_cb(desc, kCbCtrlPart, 4U * 4096U, ctrl_crs, tt::DataFormat::Float32, 4096U);
+                add_cb(desc, kCbCtrlPart, plan.ctrl_output_tiles * 4096U, ctrl_crs, tt::DataFormat::Float32, 4096U);
                 if (plan.ctrl_has_bf16_out) {
-                    add_cb(desc, kCbOutBf16, 4U * 2048U, ctrl_crs, tt::DataFormat::Float16_b, 2048U);
+                    add_cb(
+                        desc, kCbOutBf16, plan.ctrl_output_tiles * 2048U, ctrl_crs, tt::DataFormat::Float16_b, 2048U);
                 }
                 if (plan.ctrl_has_fp32_out) {
-                    add_cb(desc, kCbOutFp32, 4U * 4096U, ctrl_crs, tt::DataFormat::Float32, 4096U);
+                    add_cb(desc, kCbOutFp32, plan.ctrl_output_tiles * 4096U, ctrl_crs, tt::DataFormat::Float32, 4096U);
                 }
             }
 
@@ -440,11 +446,16 @@ struct GdnProjDeviceOperation {
                          fcode,
                          pb.w_n_tiles,
                          s.col_start,
-                         s.col_count});
+                         s.col_count,
+                         pb.ctrl_chunk_tiles});
                     c_compute.runtime_args.emplace_back(
                         c,
                         KernelDescriptor::CoreRuntimeArgs{
-                            fcode, pb.out_dtype == ttnn::DataType::FLOAT32 ? 1U : 0U, s.col_count, pb.in0_block_w});
+                            fcode,
+                            pb.out_dtype == ttnn::DataType::FLOAT32 ? 1U : 0U,
+                            s.col_count,
+                            pb.in0_block_w,
+                            pb.ctrl_chunk_tiles});
                 }
                 desc.kernels.push_back(std::move(c_reader));
                 desc.kernels.push_back(std::move(c_compute));

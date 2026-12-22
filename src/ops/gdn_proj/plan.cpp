@@ -3,6 +3,7 @@
 #include "ops/gdn_proj/plan.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -15,7 +16,7 @@ namespace ttiom::ops::detail {
 namespace {
 
 constexpr std::uint32_t kTile = 32;
-constexpr std::uint32_t kMaxCtrlCols = 4;
+constexpr auto kMaxCtrlCols = GdnProjPlan::ctrl_output_tiles;
 constexpr std::uint32_t kCoresPerBank = 2;
 
 std::uint32_t largest_divisor_le(std::uint32_t n, std::uint32_t cap) {
@@ -265,70 +266,25 @@ GdnProjPlan plan_gdn_proj(
     plan.all_cores.insert(plan.all_cores.end(), plan.ctrl_cores.begin(), plan.ctrl_cores.end());
     plan.all_cores.insert(plan.all_cores.end(), plan.stream_cores.begin(), plan.stream_cores.end());
 
-    // Choose stream and control K-chunk sizes that divide kt and fit L1.
-    // A Q8 strip can leave either shared ring at any chunk boundary. Use the
-    // same weight chunk and one output tile per transaction for every stream
-    // strip in that launch, including plain BFP8 and partial final passes.
-    plan.ds_pass_w = plan.stream_has_q8 ? 1U : 8U;
-    plan.ring_depth = 3;
-    plan.nm_blk_k = largest_divisor_le(kt, 16U);
-    plan.ds_blk_k = plan.stream_has_q8 ? plan.nm_blk_k : largest_divisor_le(kt, 4U);
     plan.ctrl_blk_k = largest_divisor_le(kt, 4U);
 
     const std::uint64_t cb_in0 = std::uint64_t{kt} * dense_stream_tile_bytes(ttnn::DataType::BFLOAT16);
 
-    if (num_stream > 0) {
-        const std::uint64_t stream_w_tiles =
-            std::max<std::uint64_t>(std::uint64_t{plan.ds_blk_k} * plan.ds_pass_w, plan.nm_blk_k);
-        const std::uint64_t cb_out = (plan.stream_has_bf16_out ? 2ULL * plan.ds_pass_w * 2048ULL : 0ULL) +
-                                     (plan.stream_has_fp32_out ? 2ULL * plan.ds_pass_w * 4096ULL : 0ULL);
-
-        auto compute_stream_cb = [&](std::uint32_t depth, std::uint64_t w_tiles) {
-            std::uint64_t cb_w = 0;
-            if (plan.stream_has_bf16_w) {
-                cb_w += std::uint64_t{depth} * w_tiles * 2048ULL;
-            }
-            if (plan.stream_has_bfp8_w) {
-                cb_w += std::uint64_t{depth} * w_tiles * 1088ULL;
-            }
-            if (plan.stream_has_bfp4_w) {
-                cb_w += std::uint64_t{depth} * w_tiles * 576ULL;
-            }
-            if (plan.stream_has_q8) {
-                cb_w += plan.nm_blk_k * (64ULL + depth * 4096ULL);
-            }
-            return cb_in0 + cb_w + cb_out;
-        };
-
-        plan.stream_cb_bytes = compute_stream_cb(plan.ring_depth, stream_w_tiles);
-        if (plan.stream_cb_bytes > dev.l1_available_bytes) {
-            plan.nm_blk_k = largest_divisor_le(kt, 8U);
-            plan.ds_blk_k = plan.stream_has_q8 ? plan.nm_blk_k : largest_divisor_le(kt, 2U);
-            plan.ring_depth = 2;
-            const std::uint64_t smaller_w =
-                std::max<std::uint64_t>(std::uint64_t{plan.ds_blk_k} * plan.ds_pass_w, plan.nm_blk_k);
-            plan.stream_cb_bytes = compute_stream_cb(plan.ring_depth, smaller_w);
-        }
-        if (plan.stream_cb_bytes > dev.l1_available_bytes) {
-            throw std::invalid_argument("gdn_proj: stream circular buffers exceed available L1");
-        }
-    }
-
     if (num_ctrl > 0) {
-        const std::uint64_t ctrl_w_tiles = std::uint64_t{plan.ctrl_blk_k} * kMaxCtrlCols;
+        plan.ctrl_weight_tiles = 2 * plan.ctrl_blk_k * kMaxCtrlCols;
         std::uint64_t cb_w = 0;
         if (plan.ctrl_has_bf16_w) {
-            cb_w += 2ULL * ctrl_w_tiles * 2048ULL;
+            cb_w += plan.ctrl_weight_tiles * 2048ULL;
         }
         if (plan.ctrl_has_bfp8_w) {
-            cb_w += 2ULL * ctrl_w_tiles * 1088ULL;
+            cb_w += plan.ctrl_weight_tiles * 1088ULL;
         }
         if (plan.ctrl_has_bfp4_w) {
-            cb_w += 2ULL * ctrl_w_tiles * 576ULL;
+            cb_w += plan.ctrl_weight_tiles * 576ULL;
         }
-        const std::uint64_t cb_out =
-            (plan.ctrl_has_bf16_out ? 4ULL * 2048ULL : 0ULL) + (plan.ctrl_has_fp32_out ? 4ULL * 4096ULL : 0ULL);
-        const std::uint64_t cb_part = 4ULL * 4096ULL;
+        const std::uint64_t cb_out = (plan.ctrl_has_bf16_out ? kMaxCtrlCols * 2048ULL : 0ULL) +
+                                     (plan.ctrl_has_fp32_out ? kMaxCtrlCols * 4096ULL : 0ULL);
+        const std::uint64_t cb_part = kMaxCtrlCols * 4096ULL;
         plan.ctrl_cb_bytes = cb_in0 + cb_w + cb_part + cb_out;
         if (plan.ctrl_cb_bytes > dev.l1_available_bytes) {
             throw std::invalid_argument("gdn_proj: control circular buffers exceed available L1");
@@ -340,8 +296,10 @@ GdnProjPlan plan_gdn_proj(
     const std::uint32_t total_stream = static_cast<std::uint32_t>(plan.stream_cores.size());
 
     for (std::uint32_t bi = 0; bi < plan.blocks.size(); ++bi) {
-        const auto& pb = plan.blocks[bi];
+        auto& pb = plan.blocks[bi];
         if (pb.group == GdnProjGroup::Control) {
+            // Three columns need slack after the dense payload to divide the ring exactly.
+            pb.ctrl_chunk_tiles = plan.ctrl_blk_k * (pb.cols == 3 ? 4 : pb.cols);
             GdnProjCoreStrip strip;
             strip.block_idx = bi;
             strip.bank_id = 0;
@@ -435,6 +393,45 @@ GdnProjPlan plan_gdn_proj(
                 strip.k_start = 0;
                 plan.core_strips[stream_offset + scid].push_back(strip);
             }
+        }
+    }
+
+    if (num_stream > 0) {
+        // Every strip advances shared CBs in full transactions, even after a slice.
+        // N-major strips always produce singles and fix the common K chunk too.
+        bool n_major = false;
+        for (const auto& strips : plan.core_strips) {
+            for (const auto& strip : strips) {
+                const auto& block = plan.blocks[strip.block_idx];
+                if (block.group == GdnProjGroup::Stream) {
+                    n_major |= block.w_layout == GdnProjWeightLayout::BankLocalNMajor;
+                    plan.ds_pass_w = std::gcd(plan.ds_pass_w, strip.col_count);
+                }
+            }
+        }
+        if (n_major) {
+            plan.ds_pass_w = 1;
+        }
+        plan.stream_output_tiles = 2 * plan.ds_pass_w;
+        const auto output_bytes =
+            plan.stream_output_tiles * (2048ULL * plan.stream_has_bf16_out + 4096ULL * plan.stream_has_fp32_out);
+        const auto weight_bytes_per_tile = 2048ULL * plan.stream_has_bf16_w + 1088ULL * plan.stream_has_bfp8_w +
+                                           576ULL * plan.stream_has_bfp4_w + 4096ULL * plan.stream_has_q8;
+
+        auto size_stream = [&](unsigned depth, unsigned nm_cap, unsigned ds_cap) {
+            plan.ring_depth = depth;
+            plan.nm_blk_k = largest_divisor_le(kt, nm_cap);
+            plan.ds_blk_k = n_major ? plan.nm_blk_k : largest_divisor_le(kt, ds_cap);
+            plan.stream_weight_tiles = depth * plan.ds_blk_k * plan.ds_pass_w;
+            const auto scratch = plan.stream_has_q8 ? plan.nm_blk_k * 64ULL : 0ULL;
+            plan.stream_cb_bytes = cb_in0 + output_bytes + plan.stream_weight_tiles * weight_bytes_per_tile + scratch;
+        };
+        size_stream(3, 16, 4);
+        if (plan.stream_cb_bytes > dev.l1_available_bytes) {
+            size_stream(2, 8, 2);
+        }
+        if (plan.stream_cb_bytes > dev.l1_available_bytes) {
+            throw std::invalid_argument("gdn_proj: stream circular buffers exceed available L1");
         }
     }
 

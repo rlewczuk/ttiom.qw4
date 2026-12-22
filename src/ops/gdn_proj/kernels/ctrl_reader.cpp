@@ -37,7 +37,7 @@ FORCE_INLINE void read_ctrl_block(
     uint32_t w_addr, uint32_t cb_w, uint32_t w_tile_bytes, uint32_t w_n_tiles, uint32_t col_start, uint32_t col_count) {
     constexpr auto w_args = TensorAccessorArgs<ArgsOffset>();
     const auto w_acc = TensorAccessor(w_args, w_addr, w_tile_bytes);
-    const uint32_t chunk_tiles = CTRL_BLK_K * col_count;
+    const uint32_t chunk_tiles = get_arg_val<uint32_t>(6);
     for (uint32_t t = 0; t < KT; t += CTRL_BLK_K) {
         cb_reserve_back(cb_w, chunk_tiles);
         uint32_t l1_dst = get_write_ptr(cb_w);
