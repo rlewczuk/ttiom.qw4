@@ -37,8 +37,9 @@ struct GdnProjBlock {
 // Q8Code requires explicit BankLocalNMajor and HiFi4. Both tensors use WIDTH_SHARDED DRAM.
 // Codes [..., nt_per_bank*32, banks*K] BFLOAT8_B TILE, scales [1,1,nt_per_bank,banks*K]
 // UINT16 ROW_MAJOR binary16 words in (local n tile, bank, K tile, output lane) order.
-// Pair matching contents at upload. This signature uses the full physical width for every Q8
-// weight, including prefix slices. Use the overload below for any padded weight.
+// Pair matching contents at upload. This signature uses the full physical width (banks * nt_per_bank)
+// for every BankLocalNMajor weight (plain or Q8Code), including prefix slices. Use the overload below
+// for any padded BankLocalNMajor weight.
 // Reads x ([1, 1, 32, K] bf16 TILE, DRAM or L1 interleaved) once and computes up to 8 projection blocks
 // directly into their preallocated outputs in a single program-cached launch (zero device allocation).
 // `m_live` in [1, 32] controls active decode rows (<= 4 uses compact live-face reads; default 32 reads full tiles).
@@ -48,13 +49,13 @@ void gdn_proj(
     tt::tt_metal::MathFidelity fidelity,
     std::uint32_t m_live = 32);
 
-// For padded Q8 weights (even when projecting all logical columns) pass one logical tile width per block. Use zero for
-// plain blocks or to select the physical width.
+// For padded BankLocalNMajor weights (plain or Q8Code, even when projecting all logical columns) pass one logical
+// tile width per block. Use zero for non-BankLocalNMajor blocks or to select the physical width (banks * nt_per_bank).
 void gdn_proj(
     const ttnn::Tensor& x,
     std::span<const GdnProjBlock> blocks,
     tt::tt_metal::MathFidelity fidelity,
     std::uint32_t m_live,
-    std::span<const std::uint32_t> q8_logical_tiles);
+    std::span<const std::uint32_t> logical_tiles);
 
 }  // namespace ttiom::ops

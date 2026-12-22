@@ -199,12 +199,8 @@ GdnProjPlan plan_gdn_proj(
                 throw std::invalid_argument(block_msg(i, "DsKMajor weight width must equal banks * shard_n_tiles"));
             }
         } else if (b.w_layout == GdnProjWeightLayout::BankLocalNMajor) {
-            if (b.shard_n_tiles == 0 || b.w_n_tiles != dev.banks * b.shard_n_tiles) {
-                throw std::invalid_argument(
-                    block_msg(i, "BankLocalNMajor weight width must equal banks * nt_per_bank"));
-            }
-            if (b.first_col != 0) {
-                throw std::invalid_argument(block_msg(i, "BankLocalNMajor requires first_col == 0"));
+            if (b.shard_n_tiles == 0 || (b.w_n_tiles - 1) / dev.banks + 1 != b.shard_n_tiles) {
+                throw std::invalid_argument(block_msg(i, "BankLocalNMajor logical width does not match nt_per_bank"));
             }
         }
 
@@ -350,8 +346,7 @@ GdnProjPlan plan_gdn_proj(
             for (std::uint32_t scid = 0; scid < total_stream; ++scid) {
                 const std::uint32_t bank = scid / kCoresPerBank;
                 const std::uint32_t cn = scid % kCoresPerBank;
-                const auto width = pb.weight_format == WeightFormat::Q8Code ? pb.w_n_tiles : pb.cols;
-                const auto [count, bank_out_base] = bank_n_range(width, dev.banks, bank);
+                const auto [count, bank_out_base] = bank_n_range(pb.w_n_tiles, dev.banks, bank);
                 const auto lo = std::max(bank_out_base, pb.first_col);
                 const auto hi = std::min(bank_out_base + count, pb.first_col + pb.cols);
                 if (lo >= hi) {

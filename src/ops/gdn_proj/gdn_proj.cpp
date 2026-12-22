@@ -526,8 +526,8 @@ void gdn_proj(
     std::span<const GdnProjBlock> blocks,
     tt::tt_metal::MathFidelity fidelity,
     std::uint32_t m_live,
-    std::span<const std::uint32_t> q8_logical_tiles) {
-    if (!q8_logical_tiles.empty() && q8_logical_tiles.size() != blocks.size()) {
+    std::span<const std::uint32_t> logical_tiles) {
+    if (!logical_tiles.empty() && logical_tiles.size() != blocks.size()) {
         throw std::invalid_argument("gdn_proj: expected one logical width per block");
     }
     if (blocks.empty() || blocks.size() > kMaxGdnProjBlocks) {
@@ -675,13 +675,19 @@ void gdn_proj(
             throw std::invalid_argument(block_err(i, "weight must be DRAM WIDTH_SHARDED or DRAM INTERLEAVED"));
         }
 
-        const auto logical_tiles = q8_logical_tiles.empty() ? 0U : q8_logical_tiles[i];
+        const std::uint32_t logical_width = logical_tiles.empty() ? 0U : logical_tiles[i];
+        if (logical_width != 0) {
+            if (w_layout != GdnProjWeightLayout::BankLocalNMajor) {
+                throw std::invalid_argument(block_err(i, "logical_tiles override requires BankLocalNMajor weight"));
+            }
+            w_n_tiles = logical_width;
+            if ((w_n_tiles - 1) / info.banks + 1 != shard_n_tiles) {
+                throw std::invalid_argument(block_err(i, "invalid BankLocalNMajor logical width"));
+            }
+        }
         if (b.weight_format == WeightFormat::Q8Code) {
             if (b.weight_layout != GdnProjWeightLayout::BankLocalNMajor || !b.scales) {
                 throw std::invalid_argument(block_err(i, "Q8Code requires explicit BankLocalNMajor and scales"));
-            }
-            if (logical_tiles) {
-                w_n_tiles = logical_tiles;
             }
             if (!w_n_tiles || (w_n_tiles - 1) / info.banks + 1 != shard_n_tiles) {
                 throw std::invalid_argument(block_err(i, "invalid Q8Code logical width"));
@@ -704,8 +710,8 @@ void gdn_proj(
                 throw std::invalid_argument(block_err(i, "invalid Q8Code scale tensor"));
             }
             scales[i] = *b.scales;
-        } else if (b.scales || logical_tiles) {
-            throw std::invalid_argument(block_err(i, "scale metadata requires explicit Q8Code"));
+        } else if (b.scales) {
+            throw std::invalid_argument(block_err(i, "scales require explicit Q8Code"));
         }
 
         const detail::InterleavedBufferSpan ospan = buffer_span(b.out);

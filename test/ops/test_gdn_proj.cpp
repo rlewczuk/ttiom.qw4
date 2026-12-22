@@ -581,6 +581,128 @@ TEST_SUITE("host") {
         }
     }
 
+    TEST_CASE(
+        "plain BankLocalNMajor strips reconstruct exact source columns for prefixes, slices, and padded weights") {
+        const auto dev = p150a_device();
+        constexpr std::uint32_t kt = 16;
+        constexpr std::uint32_t k = kt * 32;
+        constexpr std::uint32_t banks = 8;
+
+        struct Case {
+            const char* name;
+            std::uint32_t w_n_tiles;
+            std::uint32_t shard_n_tiles;
+            std::uint32_t first_col;
+            std::uint32_t cols;
+        };
+        const Case cases[] = {
+            {"8-tile prefix of 24-tile weight", 24, 3, 0, 8},
+            {"17-tile prefix of 24-tile weight", 24, 3, 0, 17},
+            {"whole padded 17-tile weight", 17, 3, 0, 17},
+            {"non-zero first_col slice of padded 17-tile weight", 17, 3, 2, 6},
+        };
+
+        for (const auto& tc : cases) {
+            CAPTURE(tc.name);
+            const std::size_t total_tiles = std::size_t{kt} * banks * tc.shard_n_tiles;
+            std::vector<std::uint32_t> packed(total_tiles, 0);
+            for (std::uint32_t ki = 0; ki < kt; ++ki) {
+                for (std::uint32_t n = 0; n < tc.w_n_tiles; ++n) {
+                    packed[std::size_t{ki} * tc.w_n_tiles + n] = (ki << 16U) | (n + 1U);
+                }
+            }
+            pack_bank_local_nmajor_inplace(
+                std::as_writable_bytes(std::span(packed)), sizeof(std::uint32_t), kt, tc.w_n_tiles, banks);
+
+            const GdnProjBlockSpec blocks[] = {GdnProjBlockSpec{
+                .w_k_tiles = kt,
+                .w_n_tiles = tc.w_n_tiles,
+                .shard_n_tiles = tc.shard_n_tiles,
+                .first_col = tc.first_col,
+                .cols = tc.cols,
+                .w_layout = GdnProjWeightLayout::BankLocalNMajor,
+                .w_dtype = DataType::BFLOAT16,
+                .out_dtype = DataType::BFLOAT16,
+                .out_buffer_type = BufferType::DRAM}};
+            const GdnProjPlan plan = plan_gdn_proj(k, blocks, dev);
+            check_stream_rings(plan);
+
+            std::vector<bool> seen(tc.cols, false);
+            const std::size_t row_stride = std::size_t{banks} * kt;
+            for (const auto& strips : plan.core_strips) {
+                for (const auto& s : strips) {
+                    REQUIRE(s.block_idx == 0);
+                    REQUIRE(s.bank_id < banks);
+                    for (std::uint32_t c = 0; c < s.col_count; ++c) {
+                        const std::uint32_t out_col = s.out_tile_base + c;
+                        REQUIRE(out_col < tc.cols);
+                        CHECK(!seen[out_col]);
+                        seen[out_col] = true;
+                        const std::uint32_t nl = s.col_start + c;
+                        REQUIRE(nl < tc.shard_n_tiles);
+                        const std::uint32_t expected_src_col = tc.first_col + out_col;
+                        for (std::uint32_t ki = 0; ki < kt; ++ki) {
+                            const std::uint32_t tag =
+                                packed[std::size_t{nl} * row_stride + std::size_t{s.bank_id} * kt + ki];
+                            REQUIRE(tag != 0);
+                            CHECK((tag >> 16U) == ki);
+                            CHECK((tag & 0xFFFFU) == expected_src_col + 1U);
+                        }
+                    }
+                }
+            }
+            for (bool v : seen) {
+                CHECK(v);
+            }
+        }
+
+        // Invalid plain BankLocalNMajor logical widths and ranges fail naming the offending block.
+        auto check_err = [&](GdnProjBlockSpec spec, const std::string& expected_substr) {
+            const GdnProjBlockSpec blocks[] = {spec};
+            try {
+                (void)plan_gdn_proj(k, blocks, dev);
+                FAIL("expected std::invalid_argument");
+            } catch (const std::invalid_argument& e) {
+                CHECK(std::string(e.what()).find(expected_substr) != std::string::npos);
+            }
+        };
+        const GdnProjBlockSpec base{
+            .w_k_tiles = kt,
+            .w_n_tiles = 17,
+            .shard_n_tiles = 3,
+            .first_col = 0,
+            .cols = 17,
+            .w_layout = GdnProjWeightLayout::BankLocalNMajor};
+        {
+            auto b = base;
+            b.w_n_tiles = 16;  // < (3 - 1) * 8 + 1
+            b.cols = 16;
+            check_err(b, "block 0");
+        }
+        {
+            auto b = base;
+            b.w_n_tiles = 25;  // > 3 * 8
+            b.cols = 17;
+            check_err(b, "block 0");
+        }
+        {
+            auto b = base;
+            b.shard_n_tiles = 0;
+            check_err(b, "block 0");
+        }
+        {
+            auto b = base;
+            b.cols = 18;  // exceeds w_n_tiles = 17
+            check_err(b, "block 0");
+        }
+        {
+            auto b = base;
+            b.first_col = 10;
+            b.cols = 8;  // first_col + cols = 18 > 17
+            check_err(b, "block 0");
+        }
+    }
+
     TEST_CASE("Q8 and plain strips share complete weight chunks and single output tiles") {
         for (unsigned kt : {15U, 64U}) {
             const unsigned width = kt == 15 ? 80 : 256;
@@ -1048,6 +1170,91 @@ TEST_SUITE("device") {
         const auto ref_fp64 = host_matmul_fp64(x_host, w_host, R, K, N);
         CHECK(rel_l2(read_rm_fp32(out_nm), ref_fp64, R, N) <= 4e-3);
         CHECK(rel_l2(read_rm_fp32(out_ds), ref_fp64, R, N) <= 4e-3);
+    }
+
+    TEST_CASE("plain BankLocalNMajor selects exact prefix and padded columns with distinct program cache entries") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        REQUIRE(info.banks == 8);
+        constexpr std::uint32_t R = 32;
+        constexpr std::uint32_t K = 512;
+        constexpr std::uint32_t N24 = 24 * 32;
+        constexpr std::uint32_t N17 = 17 * 32;
+        constexpr std::uint32_t N8 = 8 * 32;
+
+        const auto x_host = make_random_bf16(std::size_t{R} * K, 355);
+        const auto w24_host = make_random_bf16(std::size_t{K} * N24, 356);
+        const auto w17_host = make_random_bf16(std::size_t{K} * N17, 357);
+
+        auto slice_cols =
+            [&](const std::vector<bfloat16>& w, std::uint32_t wn_cols, std::uint32_t first_col, std::uint32_t cols) {
+                std::vector<bfloat16> out(std::size_t{K} * cols);
+                for (std::uint32_t r = 0; r < K; ++r) {
+                    std::copy_n(
+                        w.begin() + std::size_t{r} * wn_cols + first_col, cols, out.begin() + std::size_t{r} * cols);
+                }
+                return out;
+            };
+
+        const Tensor x = upload_bf16_tile(dev, x_host, ttnn::Shape({1, 1, R, K}));
+        const Tensor w24_inter = upload_bf16_tile(dev, w24_host, ttnn::Shape({K, N24}));
+        const Tensor w17_inter = upload_bf16_tile(dev, w17_host, ttnn::Shape({K, N17}));
+
+        DenseStreamConfig ds_cfg;
+        ds_cfg.layout = DenseStreamLayout::BankLocalNMajor;
+        const auto p24 =
+            plan_dense_stream(K, N24, info, ds_cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+        const auto p17 =
+            plan_dense_stream(K, N17, info, ds_cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+        const Tensor w24_nm = pack_device_weight_nmajor(dev, w24_inter, p24);
+        const Tensor w17_nm = pack_device_weight_nmajor(dev, w17_inter, p17);
+        REQUIRE(w24_nm.logical_shape() == w17_nm.logical_shape());
+
+        // 1. 8-tile prefix of a 24-tile plain weight.
+        const Tensor out8 = ttnn::zeros(ttnn::Shape({1, 1, R, N8}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+        const GdnProjBlock blk8[] = {{w24_nm, 0, 8, out8, 0}};
+        gdn_proj(x, blk8, MathFidelity::HiFi4);
+        const auto ref8 = host_matmul_fp64(x_host, slice_cols(w24_host, N24, 0, N8), R, K, N8);
+        CHECK(rel_l2(read_rm_fp32(out8), ref8, R, N8) <= 4e-3);
+
+        // 2 & 3. Consecutive 17-tile prefix of 24-tile weight vs whole padded 17-tile weight
+        // (same physical weight shape and same output shape, different bank partitions).
+        const Tensor out17 = ttnn::zeros(ttnn::Shape({1, 1, R, N17}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+        const GdnProjBlock blk17_prefix[] = {{w24_nm, 0, 17, out17, 0}};
+        const GdnProjBlock blk17_padded[] = {{w17_nm, 0, 17, out17, 0}};
+        const std::uint32_t widths17[] = {17};
+
+        const auto ref17_prefix = host_matmul_fp64(x_host, slice_cols(w24_host, N24, 0, N17), R, K, N17);
+        const auto ref17_padded = host_matmul_fp64(x_host, w17_host, R, K, N17);
+
+        dev.clear_program_cache();
+
+        const std::size_t cache0 = dev.num_program_cache_entries();
+        gdn_proj(x, blk17_prefix, MathFidelity::HiFi4);
+        CHECK(dev.num_program_cache_entries() == cache0 + 1);
+        CHECK(rel_l2(read_rm_fp32(out17), ref17_prefix, R, N17) <= 4e-3);
+
+        const std::size_t cache1 = dev.num_program_cache_entries();
+        gdn_proj(x, blk17_padded, MathFidelity::HiFi4, 32, widths17);
+        CHECK(dev.num_program_cache_entries() == cache1 + 1);
+        CHECK(rel_l2(read_rm_fp32(out17), ref17_padded, R, N17) <= 4e-3);
+
+        // Re-running the prefix hits the first cached program and still produces the prefix result.
+        const std::size_t cache2 = dev.num_program_cache_entries();
+        gdn_proj(x, blk17_prefix, MathFidelity::HiFi4);
+        CHECK(dev.num_program_cache_entries() == cache2);
+        CHECK(rel_l2(read_rm_fp32(out17), ref17_prefix, R, N17) <= 4e-3);
+
+        // Non-zero first_col slice on a padded plain BankLocalNMajor weight.
+        constexpr std::uint32_t FIRST = 2;
+        constexpr std::uint32_t COLS = 6;
+        const Tensor out_slice =
+            ttnn::zeros(ttnn::Shape({1, 1, R, COLS * 32}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+        const GdnProjBlock blk_slice[] = {{w17_nm, FIRST, COLS, out_slice, 0}};
+        gdn_proj(x, blk_slice, MathFidelity::HiFi4, 32, widths17);
+        const auto ref_slice =
+            host_matmul_fp64(x_host, slice_cols(w17_host, N17, FIRST * 32, COLS * 32), R, K, COLS * 32);
+        CHECK(rel_l2(read_rm_fp32(out_slice), ref_slice, R, COLS * 32) <= 4e-3);
     }
 
     TEST_CASE("gdn_proj supports wide DRAM-interleaved weights (cols > 4, non-zero first_col, non-multiple pass_w)") {
@@ -1519,5 +1726,48 @@ TEST_SUITE("device") {
         const Tensor out_host_t = out_a.cpu();
         const std::vector<GdnProjBlock> bad_out_dev = {{w, 0, 1, out_host_t, 0}};
         expect_block_err(bad_out_dev, "block 0");
+
+        // Plain BankLocalNMajor logical width validation and non-BankLocalNMajor override rejection.
+        auto expect_block_err_widths =
+            [&](std::span<const GdnProjBlock> blks, std::span<const std::uint32_t> widths, const std::string& substr) {
+                try {
+                    gdn_proj(x, blks, MathFidelity::HiFi4, 32, widths);
+                    FAIL("expected std::invalid_argument");
+                } catch (const std::invalid_argument& e) {
+                    CHECK(std::string(e.what()).find(substr) != std::string::npos);
+                }
+            };
+
+        const auto info = dense_stream_device_info(dev);
+        DenseStreamConfig nm_cfg;
+        nm_cfg.layout = DenseStreamLayout::BankLocalNMajor;
+        const std::uint32_t n24 = 3 * info.banks * 32;
+        const auto nm_plan =
+            plan_dense_stream(K, n24, info, nm_cfg, DataType::BFLOAT16, DataType::BFLOAT16, DataType::BFLOAT16);
+        const Tensor w_nm_inter = ttnn::zeros(ttnn::Shape({K, n24}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+        const Tensor w_nm = pack_device_weight_nmajor(dev, w_nm_inter, nm_plan);
+        const Tensor out18 =
+            ttnn::zeros(ttnn::Shape({1, 1, R, 18 * 32}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+        const Tensor out8 =
+            ttnn::zeros(ttnn::Shape({1, 1, R, 8 * 32}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+
+        // Logical width too small (< (nt_per_bank - 1) * banks + 1) and too large (> nt_per_bank * banks).
+        const GdnProjBlock nm_blk8[] = {{w_nm, 0, 8, out8, 0}};
+        const std::uint32_t too_small[] = {(3U - 1U) * info.banks};
+        const std::uint32_t too_large[] = {3U * info.banks + 1U};
+        expect_block_err_widths(nm_blk8, too_small, "block 0");
+        expect_block_err_widths(nm_blk8, too_large, "block 0");
+
+        // Non-zero logical_tiles on non-BankLocalNMajor block (Interleaved).
+        const std::uint32_t inter_width[] = {1U};
+        const GdnProjBlock inter_blk[] = {{w, 0, 1, out_a, 0}};
+        expect_block_err_widths(inter_blk, inter_width, "block 0");
+
+        // Range past resolved logical width (17).
+        const std::uint32_t valid_padded[] = {17U};
+        const GdnProjBlock nm_past_cols[] = {{w_nm, 0, 18, out18, 0}};
+        const GdnProjBlock nm_past_first[] = {{w_nm, 10, 8, out8, 0}};
+        expect_block_err_widths(nm_past_cols, valid_padded, "block 0");
+        expect_block_err_widths(nm_past_first, valid_padded, "block 0");
     }
 }
