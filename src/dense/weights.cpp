@@ -14,6 +14,7 @@
 #include <stdexcept>
 
 #include <tt-metalium/buffer.hpp>
+#include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
@@ -21,6 +22,7 @@
 
 #include "dense/dram_sharded.hpp"
 #include "ttiom/dense/step.hpp"
+#include "ttiom/ops/gr_down.hpp"
 
 namespace ttiom::dense {
 
@@ -113,7 +115,7 @@ std::uint64_t useful_bytes(LogicalFormat format, std::uint32_t rows, std::uint32
         case LogicalFormat::Fp32: return elements * 4U;
         case LogicalFormat::Bfp8B: return elements;
         case LogicalFormat::Bfp4B: return (elements + 1U) / 2U;
-        case LogicalFormat::Q8Code: return elements + (std::uint64_t{cols} * ceil_div(rows, kTile) * 2U);
+        case LogicalFormat::Q8Code: return elements + (std::uint64_t{cols} * ceil_div(rows, kTile) * 4U);
     }
     throw std::invalid_argument("dense plan: unknown logical format");
 }
@@ -485,23 +487,15 @@ MatrixPlan resolve_matrix_plan(
     std::vector<std::string> reasons;
     const auto reason = [&](std::string text) { reasons.push_back(std::move(text)); };
 
-    if (policy.stream && request.stream_eligible) {
-        // An existing bank-order layout (fused GR up) already satisfies the request; matrices outside
-        // request.stream_eligible (non-whole-tile norms, conv taps, biases) are not request sites.
-        if (plan.layout.kind != LayoutKind::BankOrder) {
-            reason("qwen4.dense_stream: bank-order consumer unavailable");
-        }
-        if (policy.reordered) {
-            reason("qwen4.dense_reordered: reordered K-order consumer unavailable");
-        }
-    }
-
+    bool q8_matched = false;
+    std::string q8_prefix;
     if (family_format_policy_eligible(request.family)) {
         const std::string mixed = "mixed source types (" + source_types_text(request.sources) + ")";
         if (policy.q8_codes) {
             const int match = source_match(request.sources, [](gguf::Type t) { return t == gguf::Type::Q8_0; });
             if (match == 2) {
-                reason("qwen4.dense_q8_codes: Q8 code producer unavailable");
+                q8_matched = true;
+                q8_prefix = "qwen4.dense_q8_codes";
             } else if (match == 1) {
                 reason("qwen4.dense_q8_codes: " + mixed);
             }
@@ -516,13 +510,119 @@ MatrixPlan resolve_matrix_plan(
         }
         if (policy.lossy_selected(request.family)) {
             const int match = source_match(request.sources, [](gguf::Type t) { return t == gguf::Type::BF16; });
-            if (match == 2) {
-                reason(
-                    std::string("qwen4.dense_lossy: ") + (request.family == "shared" ? "q8_code" : "bfp8_b") +
-                    " producer unavailable");
+            if (request.family == "shared") {
+                // The approved Shared Expert int8 carrier (BF16 -> amax/127 RNE Q8 pages).
+                if (match == 2) {
+                    if (!q8_matched) {
+                        q8_matched = true;
+                        q8_prefix = "qwen4.dense_lossy";
+                    }
+                } else if (match == 1) {
+                    reason("qwen4.dense_lossy: " + mixed);
+                }
+            } else if (match == 2) {
+                reason("qwen4.dense_lossy: bfp8_b producer unavailable");
             } else if (match == 1) {
                 reason("qwen4.dense_lossy: " + mixed);
             }
+        }
+    }
+
+    if (q8_matched) {
+        const std::uint32_t banks = constraints.dram_banks;
+        const std::uint32_t chunks = constraints.chunks > 0U ? constraints.chunks : 1U;
+        const auto fail_q8 = [&](std::string detail) { reason(q8_prefix + ": " + std::move(detail)); };
+        bool ok = true;
+        if (request.q8_head_shortlist) {
+            fail_q8("head shortlist dtype takes precedence");
+            ok = false;
+        }
+        if (!request.q8_scale_groups_intact) {
+            fail_q8("split scale groups");
+            ok = false;
+        }
+        if (request.fidelity != Fidelity::HiFi4) {
+            fail_q8(std::string("fidelity ") + std::string(fidelity_name(request.fidelity)) + " is not hifi4");
+            ok = false;
+        }
+        if (request.rows % kTile != 0U) {
+            fail_q8(std::format("unavailable layout: non-32 dimensions [{}, {}]", request.rows, request.cols));
+            ok = false;
+        } else if (request.layout == LayoutKind::FusedGrDown) {
+            if (banks == 0U || (request.rows / kTile) % banks != 0U) {
+                fail_q8("unavailable layout: K/32 not divisible by DRAM banks");
+                ok = false;
+            }
+        } else if (chunks == 1U && request.cols % kTile != 0U) {
+            fail_q8(std::format("unavailable layout: non-32 dimensions [{}, {}]", request.rows, request.cols));
+            ok = false;
+        } else if (banks == 0U) {
+            fail_q8("unavailable layout: no DRAM banks");
+            ok = false;
+        }
+        if (ok) {
+            constexpr std::uint64_t kPage = ops::kQ8CodeTileBytes + ops::kQ8ScaleStripBytes;
+            const std::uint32_t kt = request.rows / kTile;
+            const std::uint32_t nt = ceil_div(request.cols, kTile);
+            MatrixPlan q8;
+            q8.internal_name = request.internal_name;
+            q8.role = request.role;
+            q8.family = request.family;
+            q8.logical = LogicalFormat::Q8Code;
+            q8.storage = ttnn::DataType::BFLOAT8_B;
+            q8.fidelity = Fidelity::HiFi4;
+            q8.rows = request.rows;
+            q8.cols = request.cols;
+            q8.useful_bytes = useful_bytes(LogicalFormat::Q8Code, request.rows, request.cols);
+            q8.layout.k_order = KOrder::Standard;
+            q8.layout.banks = banks;
+            q8.layout.k_tiles = kt;
+            q8.layout.n_tiles = nt;
+            q8.layout.padded_rows = request.rows;
+            if (request.layout == LayoutKind::FusedGrDown) {
+                q8.layout.kind = LayoutKind::FusedGrDown;
+                q8.layout.chunks = 1U;
+                q8.layout.padded_cols = nt * kTile;
+                q8.tile_bytes = q8.chunk_bytes = q8.bank_bytes = q8.padded_bytes = std::uint64_t{kt} * nt * kPage;
+            } else if (chunks > 1U) {
+                // Head chunks at the table's chunk width (rows over banks*readers), padded per chunk/bank.
+                const std::uint32_t readers = constraints.readers > 0U ? constraints.readers : 1U;
+                const std::uint32_t unit = banks * readers;
+                const std::uint32_t chunk_tiles = ceil_div(ceil_div(nt, chunks), unit) * unit;
+                const std::uint32_t nt_per_bank = ceil_div(chunk_tiles, banks);
+                q8.layout.kind = LayoutKind::BankOrder;
+                q8.layout.chunks = chunks;
+                q8.layout.chunk_tiles = chunk_tiles;
+                q8.layout.nt_per_bank = nt_per_bank;
+                q8.layout.padded_cols = chunks * banks * nt_per_bank * kTile;
+                q8.tile_bytes = std::uint64_t{kt} * nt * kPage;
+                q8.chunk_bytes = std::uint64_t{kt} * chunks * chunk_tiles * kPage;
+                q8.bank_bytes = q8.padded_bytes = std::uint64_t{kt} * chunks * banks * nt_per_bank * kPage;
+            } else {
+                const std::uint32_t nt_per_bank = ceil_div(nt, banks);
+                q8.layout.kind = LayoutKind::BankOrder;
+                q8.layout.chunks = 1U;
+                q8.layout.chunk_tiles = nt_per_bank;
+                q8.layout.nt_per_bank = nt_per_bank;
+                q8.layout.padded_cols = banks * nt_per_bank * kTile;
+                q8.tile_bytes = q8.chunk_bytes = std::uint64_t{kt} * nt * kPage;
+                q8.bank_bytes = q8.padded_bytes = std::uint64_t{kt} * banks * nt_per_bank * kPage;
+            }
+            q8.resolved = true;
+            validate_matrix_plan(q8);
+            plan = std::move(q8);
+        }
+    }
+
+    if (policy.stream && request.stream_eligible) {
+        // An existing bank-order layout (fused GR up or a resolved Q8 BankOrder plan) already satisfies the
+        // request; matrices outside request.stream_eligible (non-whole-tile norms, conv taps, biases) are not
+        // request sites.
+        if (plan.layout.kind != LayoutKind::BankOrder) {
+            reason("qwen4.dense_stream: bank-order consumer unavailable");
+        }
+        if (policy.reordered) {
+            reason("qwen4.dense_reordered: reordered K-order consumer unavailable");
         }
     }
 
@@ -551,7 +651,8 @@ void validate_matrix_plan(const MatrixPlan& plan) {
     (void)fidelity_name(plan.fidelity);
     (void)k_order_name(plan.layout.k_order);
     (void)layout_kind_name(plan.layout.kind);
-    const std::uint64_t page = tile_page_bytes(plan.storage);
+    const std::uint64_t page = plan.logical == LogicalFormat::Q8Code ? ops::kQ8CodeTileBytes + ops::kQ8ScaleStripBytes
+                                                                     : tile_page_bytes(plan.storage);
     const auto invalid = [&](const std::string& detail) { throw std::invalid_argument(who + detail); };
     switch (plan.logical) {
         case LogicalFormat::Bf16:
@@ -576,6 +677,14 @@ void validate_matrix_plan(const MatrixPlan& plan) {
             }
             break;
     }
+    if (plan.logical == LogicalFormat::Q8Code) {
+        if (plan.fidelity != Fidelity::HiFi4) {
+            invalid("q8_code logical format needs HiFi4 fidelity");
+        }
+        if (plan.layout.kind != LayoutKind::BankOrder && plan.layout.kind != LayoutKind::FusedGrDown) {
+            invalid("q8_code logical format needs a BankOrder or FusedGrDown layout");
+        }
+    }
     if (plan.layout.kind == LayoutKind::WidthSharded) {
         if (plan.layout.banks == 0U || plan.layout.readers == 0U || plan.layout.chunks == 0U ||
             plan.layout.chunk_tiles == 0U ||
@@ -583,8 +692,12 @@ void validate_matrix_plan(const MatrixPlan& plan) {
             invalid("invalid width-sharded packing parameters");
         }
     } else if (plan.layout.kind == LayoutKind::BankOrder) {
-        if (plan.layout.banks == 0U || plan.rows % kTile != 0U || plan.cols % kTile != 0U) {
+        const bool q8_chunked = plan.logical == LogicalFormat::Q8Code && plan.layout.chunks > 1U;
+        if (plan.layout.banks == 0U || plan.rows % kTile != 0U || (!q8_chunked && plan.cols % kTile != 0U)) {
             invalid("invalid bank-order packing parameters");
+        }
+        if (plan.logical == LogicalFormat::Q8Code && plan.layout.chunks == 0U) {
+            invalid("invalid bank-order chunk count");
         }
     } else if (plan.layout.kind == LayoutKind::FusedGrDown) {
         if (plan.layout.banks == 0U || plan.rows % kTile != 0U || (plan.rows / kTile) % plan.layout.banks != 0U) {
@@ -594,7 +707,10 @@ void validate_matrix_plan(const MatrixPlan& plan) {
     const std::uint32_t kt = plan.layout.kind == LayoutKind::BankOrder || plan.layout.kind == LayoutKind::FusedGrDown
                                  ? plan.rows / kTile
                                  : ceil_div(plan.rows, kTile);
-    const std::uint32_t nt = plan.layout.kind == LayoutKind::BankOrder ? plan.cols / kTile : ceil_div(plan.cols, kTile);
+    const bool q8_chunked_bank =
+        plan.logical == LogicalFormat::Q8Code && plan.layout.kind == LayoutKind::BankOrder && plan.layout.chunks > 1U;
+    const std::uint32_t nt =
+        plan.layout.kind == LayoutKind::BankOrder && !q8_chunked_bank ? plan.cols / kTile : ceil_div(plan.cols, kTile);
     std::uint64_t tile = 0, chunk = 0, bank = 0, padded = 0;
     if (plan.layout.kind == LayoutKind::Interleaved) {
         if (plan.layout.k_tiles != kt || plan.layout.n_tiles != nt || plan.layout.padded_rows != kt * kTile ||
@@ -613,6 +729,18 @@ void validate_matrix_plan(const MatrixPlan& plan) {
         tile = std::uint64_t{kt} * nt * page;
         chunk = std::uint64_t{kt} * plan.layout.chunks * chunk_min * page;
         bank = padded = std::uint64_t{kt} * plan.layout.chunks * plan.layout.chunk_tiles * page;
+    } else if (plan.layout.kind == LayoutKind::BankOrder && q8_chunked_bank) {
+        const std::uint32_t nt_per_bank = ceil_div(plan.layout.chunk_tiles, plan.layout.banks);
+        if (plan.layout.banks == 0U || plan.layout.chunk_tiles == 0U || plan.layout.readers != 0U ||
+            plan.layout.k_tiles != kt || plan.layout.n_tiles != nt || plan.layout.padded_rows != plan.rows ||
+            plan.layout.nt_per_bank != nt_per_bank ||
+            plan.layout.padded_cols != plan.layout.chunks * plan.layout.banks * nt_per_bank * kTile ||
+            std::uint64_t{plan.layout.chunks} * plan.layout.chunk_tiles < nt) {
+            invalid("chunked bank-order layout fields disagree with the logical dimensions");
+        }
+        tile = std::uint64_t{kt} * nt * page;
+        chunk = std::uint64_t{kt} * plan.layout.chunks * plan.layout.chunk_tiles * page;
+        bank = padded = std::uint64_t{kt} * plan.layout.chunks * plan.layout.banks * nt_per_bank * page;
     } else if (plan.layout.kind == LayoutKind::BankOrder) {
         const std::uint32_t nt_per_bank = ceil_div(nt, plan.layout.banks);
         if (plan.layout.k_tiles != kt || plan.layout.n_tiles != nt || plan.layout.padded_rows != plan.rows ||
@@ -714,14 +842,33 @@ std::string_view table_name(std::string_view name) {
     return layer ? layer->second : name;
 }
 
-struct GgufJob {
-    const GgufTensorSpec* spec;
-    std::uint32_t first_col;
-    std::uint32_t padded_cols;
-    tt::tt_metal::TensorSpec device_spec;
-};
+void check_spec_plan_shape(
+    const std::string& who,
+    const GgufTensorSpec& s,
+    const MatrixPlan& plan,
+    ttnn::DataType dtype,
+    std::string_view label) {
+    const std::string what = label.empty() ? "" : (std::string(label) + " ");
+    if (plan.internal_name != s.internal_name) {
+        throw std::invalid_argument(who + what + "plan names " + plan.internal_name);
+    }
+    if (plan.storage != dtype) {
+        throw std::invalid_argument(who + what + "plan storage dtype disagrees with the spec");
+    }
+    if (plan.rows != s.rows) {
+        throw std::invalid_argument(who + what + "plan rows disagree with the spec");
+    }
+    if (plan.layout.kind == LayoutKind::FusedGrDown) {
+        if (s.cols != plan.layout.padded_cols) {
+            throw std::invalid_argument(who + what + "plan padded columns disagree with the spec");
+        }
+    } else if (s.cols != plan.cols) {
+        throw std::invalid_argument(who + what + "plan columns disagree with the spec");
+    }
+}
 
 void validate_gguf_spec(const GgufTensorSpec& s) {
+    const std::string who = "upload_gguf: " + s.internal_name + ": ";
     if (s.rows == 0U || s.cols == 0U) {
         throw std::invalid_argument("upload_gguf: " + s.internal_name + " has zero dimension");
     }
@@ -730,33 +877,69 @@ void validate_gguf_spec(const GgufTensorSpec& s) {
         throw std::invalid_argument(
             "upload_gguf: " + s.internal_name + " must be BFLOAT16, FLOAT32, BFLOAT8_B, or BFLOAT4_B");
     }
+    if (s.q8.has_value()) {
+        const Q8PageSpec& q8 = *s.q8;
+        if (!q8.produce || !q8.code_device_spec || !q8.scale_device_spec) {
+            throw std::invalid_argument(who + "Q8 spec is missing its paired producer or device specs");
+        }
+        if (!q8.fallback_produce_pages) {
+            throw std::invalid_argument(who + "Q8 spec has no legacy fallback producer");
+        }
+        if (!s.plan.resolved) {
+            throw std::invalid_argument(who + "Q8 plan is not resolved");
+        }
+        validate_matrix_plan(s.plan);
+        if (s.plan.logical != LogicalFormat::Q8Code) {
+            throw std::invalid_argument(who + "scale partner without a Q8 plan");
+        }
+        check_spec_plan_shape(who, s, s.plan, s.dtype, "");
+        if (!q8.fallback_plan.resolved) {
+            throw std::invalid_argument(who + "Q8 legacy fallback plan is not resolved");
+        }
+        validate_matrix_plan(q8.fallback_plan);
+        if (q8.fallback_plan.logical == LogicalFormat::Q8Code) {
+            throw std::invalid_argument(who + "Q8 legacy fallback plan is still Q8");
+        }
+        check_spec_plan_shape(who, s, q8.fallback_plan, q8.fallback_dtype, "fallback");
+        return;
+    }
+    if (s.plan.logical == LogicalFormat::Q8Code) {
+        throw std::invalid_argument(who + "Q8 plan without a scale partner");
+    }
     if (!s.produce_pages) {
-        throw std::invalid_argument("upload_gguf: " + s.internal_name + " has no page producer");
+        throw std::invalid_argument(who + "has no page producer");
     }
     if (s.plan.resolved) {
         validate_matrix_plan(s.plan);
-        const std::string who = "upload_gguf: " + s.internal_name + ": ";
-        if (s.plan.internal_name != s.internal_name) {
-            throw std::invalid_argument(who + "plan names " + s.plan.internal_name);
-        }
-        if (s.plan.storage != s.dtype) {
-            throw std::invalid_argument(who + "plan storage dtype disagrees with the spec");
-        }
-        if (s.plan.rows != s.rows) {
-            throw std::invalid_argument(who + "plan rows disagree with the spec");
-        }
-        if (s.plan.layout.kind == LayoutKind::FusedGrDown) {
-            if (s.cols != s.plan.layout.padded_cols) {
-                throw std::invalid_argument(who + "plan padded columns disagree with the spec");
-            }
-        } else if (s.cols != s.plan.cols) {
-            throw std::invalid_argument(who + "plan columns disagree with the spec");
-        }
+        check_spec_plan_shape(who, s, s.plan, s.dtype, "");
     }
 }
 
+std::uint64_t q8_padded_tiles(const MatrixPlan& plan) {
+    if (plan.layout.kind == LayoutKind::FusedGrDown) {
+        return std::uint64_t{plan.layout.k_tiles} * plan.layout.n_tiles;
+    }
+    return std::uint64_t{plan.layout.k_tiles} * plan.layout.banks * plan.layout.nt_per_bank;
+}
+
+std::pair<std::uint64_t, std::uint64_t> q8_chunk_payload_bytes(const MatrixPlan& plan) {
+    const std::uint64_t tiles = q8_padded_tiles(plan);
+    return {tiles * ops::kQ8CodeTileBytes, tiles * ops::kQ8ScaleStripBytes};
+}
+
+std::string_view q8_error_reason(ops::Q8CodeError error) {
+    switch (error) {
+        case ops::Q8CodeError::NonRepresentableGroup: return "non-representable group (-128 with odd neighbour)";
+        case ops::Q8CodeError::NonFinite: return "non-finite BF16 input";
+        case ops::Q8CodeError::ScaleOverflow: return "binary16 scale overflow";
+        case ops::Q8CodeError::ScaleUnderflow: return "binary16 scale underflow";
+        case ops::Q8CodeError::BadSize: return "bad size";
+    }
+    return "unknown error";
+}
+
 MatrixPlan resolve_spec_plan(const GgufTensorSpec& spec, const ds::Device& facts, std::span<const ds::Entry> table) {
-    if (spec.plan.resolved) {
+    if (spec.q8.has_value() || spec.plan.resolved) {
         return spec.plan;
     }
     if (spec.device_spec) {
@@ -789,10 +972,14 @@ MatrixPlan resolve_spec_plan(const GgufTensorSpec& spec, const ds::Device& facts
 }
 
 void check_plan_against_device_spec(
-    const GgufTensorSpec& spec, const MatrixPlan& plan, const tt::tt_metal::TensorSpec& dev, std::uint32_t chunks) {
+    const GgufTensorSpec& spec,
+    const MatrixPlan& plan,
+    const tt::tt_metal::TensorSpec& dev,
+    std::uint32_t chunks,
+    ttnn::DataType dtype) {
     const std::string who = "upload_gguf: " + spec.internal_name + ": ";
     const auto fail = [&](std::string_view detail) { throw std::invalid_argument(who + std::string(detail)); };
-    if (dev.data_type() != spec.dtype || plan.storage != spec.dtype) {
+    if (dev.data_type() != dtype || plan.storage != dtype) {
         fail("dtype disagrees with the plan");
     }
     if (chunks != plan.layout.chunks) {
@@ -850,40 +1037,273 @@ void check_plan_against_device_spec(
     }
 }
 
-std::vector<ttnn::Tensor> upload_gguf_jobs(
-    ttnn::MeshDevice& device, const GgufSet& set, std::span<const GgufJob> jobs) {
-    std::vector<ttnn::Tensor> out;
-    out.reserve(jobs.size());
-    if (jobs.empty()) {
-        return out;
+void check_q8_plan_against_device_specs(
+    const GgufTensorSpec& spec,
+    const MatrixPlan& plan,
+    const tt::tt_metal::TensorSpec& code,
+    const tt::tt_metal::TensorSpec& scale,
+    ttnn::MeshDevice& device) {
+    const std::string who = "upload_gguf: " + spec.internal_name + ": ";
+    const auto fail = [&](std::string_view detail) { throw std::invalid_argument(who + std::string(detail)); };
+    if (plan.logical != LogicalFormat::Q8Code) {
+        fail("Q8 device specs require a Q8 plan");
     }
-    // Double-buffered host prep (SSD read + dequant + transform + tilize) overlapped with CQ0 upload.
-    // `bufs` is declared before `next` so `next`'s destructor always joins any in-flight prep before `bufs` goes.
-    std::array<std::vector<std::byte>, 2> bufs;
+    if (code.data_type() != ttnn::DataType::BFLOAT8_B || code.layout() != ttnn::Layout::TILE) {
+        fail("code tensor must be BFLOAT8_B TILE");
+    }
+    if (scale.data_type() != ttnn::DataType::UINT16 || scale.layout() != ttnn::Layout::ROW_MAJOR) {
+        fail("scale tensor must be UINT16 ROW_MAJOR");
+    }
+    const auto& code_shape = code.logical_shape();
+    const auto& scale_shape = scale.logical_shape();
+    const auto [chunk_code_bytes, chunk_scale_bytes] = q8_chunk_payload_bytes(plan);
+    const std::uint32_t kt = plan.layout.k_tiles;
+    const std::uint32_t banks = plan.layout.banks;
+    if (plan.layout.kind == LayoutKind::BankOrder) {
+        const std::uint32_t chunks = plan.layout.chunks;
+        const std::uint32_t chunk_n = chunks > 1U ? plan.layout.chunk_tiles * kTile : plan.cols;
+        const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(device);
+        const ops::Q8CodeMatmulPlan q8p = ops::plan_q8_code_matmul(plan.rows, chunk_n, info);
+        if (q8p.geometry.nt_per_bank != plan.layout.nt_per_bank || q8p.geometry.banks != banks ||
+            q8p.geometry.kt != kt) {
+            fail("Q8 geometry disagrees with the plan");
+        }
+        if (code.memory_config() != ops::q8_code_weight_memory_config(q8p, device)) {
+            fail("code memory config disagrees with the plan");
+        }
+        if (scale.memory_config() != ops::q8_code_scale_memory_config(q8p, device)) {
+            fail("scale memory config disagrees with the plan");
+        }
+        if (code_shape[-2] != plan.layout.nt_per_bank * kTile || code_shape[-1] != banks * plan.rows) {
+            fail("code logical shape disagrees with the plan");
+        }
+        if (scale_shape[-2] != plan.layout.nt_per_bank || scale_shape[-1] != banks * kt * kTile) {
+            fail("scale logical shape disagrees with the plan");
+        }
+        if (code.compute_packed_buffer_size_bytes() != chunk_code_bytes) {
+            fail("code payload bytes disagree with the plan");
+        }
+        if (scale.compute_packed_buffer_size_bytes() != chunk_scale_bytes) {
+            fail("scale payload bytes disagree with the plan");
+        }
+        if ((chunk_code_bytes + chunk_scale_bytes) * chunks != plan.padded_bytes) {
+            fail("chunk payload bytes disagree with the plan");
+        }
+        return;
+    }
+    if (plan.layout.kind != LayoutKind::FusedGrDown) {
+        fail("Q8 plan layout must be BankOrder or FusedGrDown");
+    }
+    if (plan.layout.chunks != 1U) {
+        fail("fused GR down layout cannot be chunked");
+    }
+    const std::uint32_t n_packed = plan.layout.padded_cols;
+    const std::uint32_t nt = plan.layout.n_tiles;
+    if (code.memory_config() !=
+        ops::gr_down_weight_memory_config(plan.rows, n_packed, ttnn::DataType::BFLOAT8_B, device)) {
+        fail("code memory config disagrees with the fused GR down plan");
+    }
+    if (code_shape[-2] != n_packed || code_shape[-1] != plan.rows) {
+        fail("code logical shape disagrees with the fused GR down plan");
+    }
+    const auto dg = device.dram_grid_size();
+    if (static_cast<std::uint32_t>(dg.x * dg.y) != banks || plan.rows % banks != 0U) {
+        fail("DRAM bank count disagrees with the fused GR down plan");
+    }
+    const tt::tt_metal::CoreRangeSet dram_grid(tt::tt_metal::CoreRange({0, 0}, {dg.x - 1, dg.y - 1}));
+    const tt::tt_metal::MemoryConfig scale_mc(
+        tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED,
+        tt::tt_metal::BufferType::DRAM,
+        tt::tt_metal::ShardSpec(dram_grid, {nt, plan.rows / banks}, tt::tt_metal::ShardOrientation::ROW_MAJOR));
+    if (scale.memory_config() != scale_mc) {
+        fail("scale memory config disagrees with the fused GR down plan");
+    }
+    if (scale_shape[-2] != nt || scale_shape[-1] != plan.rows) {
+        fail("scale logical shape disagrees with the fused GR down plan");
+    }
+    if (code.compute_packed_buffer_size_bytes() != chunk_code_bytes) {
+        fail("code payload bytes disagree with the plan");
+    }
+    if (scale.compute_packed_buffer_size_bytes() != chunk_scale_bytes) {
+        fail("scale payload bytes disagree with the plan");
+    }
+    if (chunk_code_bytes + chunk_scale_bytes != plan.padded_bytes) {
+        fail("chunk payload bytes disagree with the plan");
+    }
+}
+
+struct UploadJob {
+    std::string name;
+    std::size_t target = 0;
+    bool q8 = false;
+    std::uint32_t first_col = 0;
+    std::uint32_t padded_cols = 0;
+    tt::tt_metal::TensorSpec code_spec;
+    std::optional<tt::tt_metal::TensorSpec> scale_spec;
+    const LegacyPageProducer* legacy_produce = nullptr;
+    const Q8PageProducer* q8_produce = nullptr;
+    std::uint64_t expected_code_bytes = 0;
+    std::uint64_t expected_scale_bytes = 0;
+};
+
+struct UploadedWeight {
+    ttnn::Tensor code;
+    std::optional<ttnn::Tensor> scale;
+};
+
+struct PreparedPages {
+    std::optional<ops::Q8CodeError> q8_error;
+};
+
+// Per-target progress of one upload pass: a Q8 representability rejection releases the target's earlier slots and
+// makes later jobs of that target skip page production until its stored legacy fallback uploads.
+struct UploadTargetState {
+    std::size_t job_begin = 0;
+    bool failed = false;
+    std::optional<ops::Q8CodeError> error;
+};
+
+// The single double-buffered host-prep/CQ0 upload loop for legacy and Q8 jobs (main uploads and legacy fallbacks).
+// `code_bufs`/`scale_bufs` are declared before `next` so its destructor always joins any in-flight prep first.
+std::vector<std::optional<UploadedWeight>> upload_job_list(
+    ttnn::MeshDevice& device,
+    const GgufSet& set,
+    std::span<const UploadJob> jobs,
+    std::span<UploadTargetState> targets) {
+    std::vector<std::optional<UploadedWeight>> slots(jobs.size());
+    if (jobs.empty()) {
+        return slots;
+    }
+    std::array<std::vector<std::byte>, 2> code_bufs;
+    std::array<std::vector<std::byte>, 2> scale_bufs;
     const auto prepare = [&](std::size_t k) {
-        return std::async(std::launch::async, [&set, job = jobs[k], &buf = bufs[k % 2]] {
-            job.spec->produce_pages(set, job.first_col, job.padded_cols, buf);
-        });
+        return std::async(
+            std::launch::async, [&set, job = jobs[k], &code = code_bufs[k % 2], &scale = scale_bufs[k % 2]] {
+                PreparedPages prepared;
+                if (job.q8) {
+                    prepared.q8_error = (*job.q8_produce)(set, job.first_col, job.padded_cols, code, scale);
+                } else {
+                    (*job.legacy_produce)(set, job.first_col, job.padded_cols, code);
+                }
+                return prepared;
+            });
     };
     auto& queue = device.mesh_command_queue(0);
-    std::future<void> next = prepare(0);
+    std::optional<std::future<PreparedPages>> next;
+    next.emplace(prepare(0));
     for (std::size_t k = 0; k < jobs.size(); ++k) {
-        next.get();
-        const std::vector<std::byte>& pages = bufs[k % 2];
-        const std::uint64_t expected = jobs[k].device_spec.compute_packed_buffer_size_bytes();
-        if (pages.size() != expected) {
+        const UploadJob& job = jobs[k];
+        UploadTargetState& target = targets[job.target];
+        if (target.failed) {
+            if (!next.has_value() && k + 1 < jobs.size() && !targets[jobs[k + 1].target].failed) {
+                next.emplace(prepare(k + 1));
+            }
+            continue;
+        }
+        PreparedPages prep = next->get();
+        next.reset();
+        if (prep.q8_error.has_value()) {
+            const ops::Q8CodeError err = *prep.q8_error;
+            if (err == ops::Q8CodeError::BadSize) {
+                throw std::invalid_argument("upload_gguf: " + job.name + ": Q8 page payload size mismatch");
+            }
+            target.failed = true;
+            target.error = err;
+            for (std::size_t j = target.job_begin; j < k; ++j) {
+                slots[j].reset();
+            }
+            if (k + 1 < jobs.size() && !targets[jobs[k + 1].target].failed) {
+                next.emplace(prepare(k + 1));
+            }
+            continue;
+        }
+        const std::vector<std::byte>& code = code_bufs[k % 2];
+        if (code.size() != job.expected_code_bytes) {
             throw std::invalid_argument(
-                "upload_gguf: " + jobs[k].spec->internal_name + ": produced " + std::to_string(pages.size()) +
-                " B, expected " + std::to_string(expected) + " B");
+                "upload_gguf: " + job.name + ": produced " + std::to_string(code.size()) + " B, expected " +
+                std::to_string(job.expected_code_bytes) + " B");
         }
-        if (k + 1 < jobs.size()) {
-            next = prepare(k + 1);
+        if (job.q8 && scale_bufs[k % 2].size() != job.expected_scale_bytes) {
+            throw std::invalid_argument(
+                "upload_gguf: " + job.name + ": produced " + std::to_string(scale_bufs[k % 2].size()) +
+                " scale B, expected " + std::to_string(job.expected_scale_bytes) + " B");
         }
-        out.push_back(ttnn::create_device_tensor(jobs[k].device_spec, &device));
-        ttnn::copy_to_device(queue, pages.data(), out.back(), std::nullopt);
+        if (k + 1 < jobs.size() && !targets[jobs[k + 1].target].failed) {
+            next.emplace(prepare(k + 1));
+        }
+        ttnn::Tensor code_tensor = ttnn::create_device_tensor(job.code_spec, &device);
+        ttnn::copy_to_device(queue, code.data(), code_tensor, std::nullopt);
+        std::optional<ttnn::Tensor> scale_tensor;
+        if (job.q8) {
+            scale_tensor = ttnn::create_device_tensor(*job.scale_spec, &device);
+            ttnn::copy_to_device(queue, scale_bufs[k % 2].data(), *scale_tensor, std::nullopt);
+        }
         tt::tt_metal::distributed::Finish(queue);  // keep pages alive until DMA completes
+        slots[k] = UploadedWeight{.code = std::move(code_tensor), .scale = std::move(scale_tensor)};
     }
-    return out;
+    return slots;
+}
+
+std::uint32_t append_legacy_jobs(
+    const GgufTensorSpec& spec,
+    const MatrixPlan& plan,
+    ttnn::DataType dtype,
+    const LegacyPageProducer& produce,
+    const std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)>* custom_device_spec,
+    const ds::Device& facts,
+    std::span<const ds::Entry> table,
+    ttnn::MeshDevice& device,
+    std::size_t target_index,
+    std::vector<UploadJob>& jobs) {
+    const std::string who = "upload_gguf: " + spec.internal_name + ": ";
+    const auto add =
+        [&](std::uint32_t first_col, std::uint32_t padded_cols, const tt::tt_metal::TensorSpec& code_spec) {
+            jobs.push_back(UploadJob{
+                .name = spec.internal_name,
+                .target = target_index,
+                .q8 = false,
+                .first_col = first_col,
+                .padded_cols = padded_cols,
+                .code_spec = code_spec,
+                .scale_spec = std::nullopt,
+                .legacy_produce = &produce,
+                .q8_produce = nullptr,
+                .expected_code_bytes = code_spec.compute_packed_buffer_size_bytes(),
+                .expected_scale_bytes = 0U});
+        };
+    if (custom_device_spec != nullptr && static_cast<bool>(*custom_device_spec)) {
+        if (plan.layout.kind != LayoutKind::BankOrder && plan.layout.kind != LayoutKind::FusedGrDown) {
+            throw std::invalid_argument(who + "custom device spec plan is not fused");
+        }
+        const tt::tt_metal::TensorSpec dev_spec = (*custom_device_spec)(device);
+        check_plan_against_device_spec(spec, plan, dev_spec, 1U, dtype);
+        add(0U, spec.cols, dev_spec);
+        return 1U;
+    }
+    if (const ds::Entry* e = ds::entry(table, table_name(spec.internal_name)); e != nullptr && e->readers > 0U) {
+        if (plan.layout.kind != LayoutKind::WidthSharded) {
+            throw std::invalid_argument(who + "plan layout is not width-sharded");
+        }
+        // A padding entry (head, GR down/inject, indexer qk) may have a partial logical tail; ds::plan still needs
+        // whole-tile N, so pass the tile-rounded width the resolved plan records.
+        const std::uint32_t ds_cols = e->pads ? plan.layout.n_tiles * kTile : spec.cols;
+        const ds::Plan p = ds::plan(*e, spec.rows, ds_cols, facts, dtype);
+        const tt::tt_metal::MemoryConfig mc = ds::weight_memory_config(p, device);
+        const std::uint32_t chunk_cols = p.chunk_tiles * 32U;
+        const tt::tt_metal::TensorSpec dev_spec = tile_spec(ttnn::Shape({spec.rows, chunk_cols}), dtype, mc);
+        check_plan_against_device_spec(spec, plan, dev_spec, p.chunks, dtype);
+        for (std::uint32_t c = 0; c < p.chunks; ++c) {
+            add(c * chunk_cols, chunk_cols, dev_spec);
+        }
+        return p.chunks;
+    }
+    if (plan.layout.kind != LayoutKind::Interleaved) {
+        throw std::invalid_argument(who + "plan layout is not interleaved");
+    }
+    const tt::tt_metal::TensorSpec dev_spec = tile_spec(ttnn::Shape({spec.rows, spec.cols}), dtype);
+    check_plan_against_device_spec(spec, plan, dev_spec, 1U, dtype);
+    add(0U, spec.cols, dev_spec);
+    return 1U;
 }
 
 }  // namespace
@@ -901,18 +1321,29 @@ std::vector<ttnn::Tensor> upload_sharded(
     if (plan.layout.kind != LayoutKind::WidthSharded) {
         throw std::invalid_argument("upload_sharded: " + spec.internal_name + ": plan layout is not width-sharded");
     }
-    const ds::Plan p = ds::plan(*e, spec.rows, spec.cols, facts, spec.dtype);
-    const tt::tt_metal::MemoryConfig mc = ds::weight_memory_config(p, device);
-    const std::uint32_t chunk_cols = p.chunk_tiles * 32U;
-    const tt::tt_metal::TensorSpec dev_spec = tile_spec(ttnn::Shape({spec.rows, chunk_cols}), spec.dtype, mc);
-    check_plan_against_device_spec(spec, plan, dev_spec, p.chunks);
-    std::vector<GgufJob> jobs;
-    jobs.reserve(p.chunks);
-    for (std::uint32_t c = 0; c < p.chunks; ++c) {
-        jobs.push_back(
-            GgufJob{.spec = &spec, .first_col = c * chunk_cols, .padded_cols = chunk_cols, .device_spec = dev_spec});
+    std::vector<UploadJob> jobs;
+    append_legacy_jobs(
+        spec,
+        plan,
+        spec.dtype,
+        spec.produce_pages,
+        spec.device_spec ? &spec.device_spec : nullptr,
+        facts,
+        table,
+        device,
+        0U,
+        jobs);
+    std::array<UploadTargetState, 1> targets{UploadTargetState{.job_begin = 0}};
+    std::vector<std::optional<UploadedWeight>> slots = upload_job_list(device, set, jobs, targets);
+    std::vector<ttnn::Tensor> out;
+    out.reserve(slots.size());
+    for (std::optional<UploadedWeight>& slot : slots) {
+        if (!slot.has_value()) {
+            throw std::invalid_argument("upload_sharded: " + spec.internal_name + ": missing uploaded chunk");
+        }
+        out.push_back(std::move(slot->code));
     }
-    return upload_gguf_jobs(device, set, jobs);
+    return out;
 }
 
 Weights::Weights(
@@ -925,12 +1356,18 @@ Weights::Weights(
     top_names_(plan.top) {
     const ds::Device facts = ds::device_facts(device);
     struct Target {
+        const GgufTensorSpec* spec = nullptr;
         std::string name;
-        std::size_t job_begin;
-        std::uint32_t chunks;
+        bool q8 = false;
+        MatrixPlan plan;
+        std::uint32_t chunks = 1;
+        std::size_t job_begin = 0;
+        std::size_t job_count = 0;
     };
-    std::vector<GgufJob> jobs;
+    std::vector<UploadJob> jobs;
     std::vector<Target> targets;
+    std::vector<UploadTargetState> states;
+    std::map<std::string, bool, std::less<>> seen_names;
     for (const GgufTensorSpec& spec : plan.tensors) {
         if (spec.layer >= 0) {
             ++layer_counts_[spec.layer].first;
@@ -943,60 +1380,152 @@ Weights::Weights(
             ++layer_counts_[spec.layer].second;
         }
         validate_gguf_spec(spec);
-        const MatrixPlan plan = resolve_spec_plan(spec, facts, table);
-        if (plan_index_.contains(spec.internal_name)) {
+        if (seen_names.contains(spec.internal_name)) {
             throw std::invalid_argument("upload_gguf: duplicate matrix " + spec.internal_name);
         }
+        seen_names.emplace(spec.internal_name, true);
+        const MatrixPlan eff = resolve_spec_plan(spec, facts, table);
+        const std::size_t target_index = targets.size();
         const std::size_t job_begin = jobs.size();
-        if (spec.device_spec) {
-            if (plan.layout.kind != LayoutKind::BankOrder && plan.layout.kind != LayoutKind::FusedGrDown) {
-                throw std::invalid_argument(
-                    "upload_gguf: " + spec.internal_name + ": custom device spec plan is not fused");
+        Target target{
+            .spec = &spec,
+            .name = spec.internal_name,
+            .q8 = false,
+            .plan = eff,
+            .chunks = 1,
+            .job_begin = job_begin,
+            .job_count = 0};
+        if (spec.q8.has_value()) {
+            const Q8PageSpec& q8 = *spec.q8;
+            const tt::tt_metal::TensorSpec code_spec = q8.code_device_spec(device);
+            const tt::tt_metal::TensorSpec scale_spec = q8.scale_device_spec(device);
+            check_q8_plan_against_device_specs(spec, eff, code_spec, scale_spec, device);
+            const auto [code_bytes, scale_bytes] = q8_chunk_payload_bytes(eff);
+            const bool chunked = eff.layout.kind == LayoutKind::BankOrder && eff.layout.chunks > 1U;
+            const std::uint32_t chunks = eff.layout.kind == LayoutKind::BankOrder ? eff.layout.chunks : 1U;
+            const std::uint32_t chunk_cols = chunked ? eff.layout.chunk_tiles * kTile : spec.cols;
+            for (std::uint32_t c = 0; c < chunks; ++c) {
+                jobs.push_back(UploadJob{
+                    .name = spec.internal_name,
+                    .target = target_index,
+                    .q8 = true,
+                    .first_col = chunked ? c * chunk_cols : 0U,
+                    .padded_cols = chunk_cols,
+                    .code_spec = code_spec,
+                    .scale_spec = scale_spec,
+                    .legacy_produce = nullptr,
+                    .q8_produce = &q8.produce,
+                    .expected_code_bytes = code_bytes,
+                    .expected_scale_bytes = scale_bytes});
             }
-            const tt::tt_metal::TensorSpec dev_spec = spec.device_spec(device);
-            check_plan_against_device_spec(spec, plan, dev_spec, 1U);
-            jobs.push_back(GgufJob{.spec = &spec, .first_col = 0U, .padded_cols = spec.cols, .device_spec = dev_spec});
-            targets.push_back(Target{.name = spec.internal_name, .job_begin = job_begin, .chunks = 1U});
-        } else if (const ds::Entry* e = ds::entry(table, table_name(spec.internal_name));
-                   e != nullptr && e->readers > 0U) {
-            if (plan.layout.kind != LayoutKind::WidthSharded) {
-                throw std::invalid_argument(
-                    "upload_gguf: " + spec.internal_name + ": plan layout is not width-sharded");
-            }
-            const ds::Plan p = ds::plan(*e, spec.rows, spec.cols, facts, spec.dtype);
-            const tt::tt_metal::MemoryConfig mc = ds::weight_memory_config(p, device);
-            const std::uint32_t chunk_cols = p.chunk_tiles * 32U;
-            const tt::tt_metal::TensorSpec dev_spec = tile_spec(ttnn::Shape({spec.rows, chunk_cols}), spec.dtype, mc);
-            check_plan_against_device_spec(spec, plan, dev_spec, p.chunks);
-            for (std::uint32_t c = 0; c < p.chunks; ++c) {
-                jobs.push_back(GgufJob{
-                    .spec = &spec, .first_col = c * chunk_cols, .padded_cols = chunk_cols, .device_spec = dev_spec});
-            }
-            targets.push_back(Target{.name = spec.internal_name, .job_begin = job_begin, .chunks = p.chunks});
+            target.q8 = true;
+            target.chunks = chunks;
         } else {
-            if (plan.layout.kind != LayoutKind::Interleaved) {
-                throw std::invalid_argument("upload_gguf: " + spec.internal_name + ": plan layout is not interleaved");
-            }
-            const tt::tt_metal::TensorSpec dev_spec = tile_spec(ttnn::Shape({spec.rows, spec.cols}), spec.dtype);
-            check_plan_against_device_spec(spec, plan, dev_spec, 1U);
-            jobs.push_back(GgufJob{.spec = &spec, .first_col = 0U, .padded_cols = spec.cols, .device_spec = dev_spec});
-            targets.push_back(Target{.name = spec.internal_name, .job_begin = job_begin, .chunks = 1U});
+            target.chunks = append_legacy_jobs(
+                spec,
+                eff,
+                spec.dtype,
+                spec.produce_pages,
+                spec.device_spec ? &spec.device_spec : nullptr,
+                facts,
+                table,
+                device,
+                target_index,
+                jobs);
         }
-        plan_index_.emplace(spec.internal_name, plans_.size());
-        plans_.push_back(plan);
+        target.job_count = jobs.size() - job_begin;
+        states.push_back(UploadTargetState{.job_begin = job_begin});
+        targets.push_back(std::move(target));
     }
-    std::vector<ttnn::Tensor> uploaded = upload_gguf_jobs(device, set, jobs);
-    for (const Target& t : targets) {
-        if (t.chunks > 1U) {
-            std::vector<ttnn::Tensor> parts;
-            parts.reserve(t.chunks);
-            for (std::uint32_t c = 0; c < t.chunks; ++c) {
-                parts.push_back(std::move(uploaded[t.job_begin + c]));
+
+    // Main upload: a Q8 representability rejection releases that matrix's partial tensors and marks it for its stored
+    // legacy fallback.
+    std::vector<std::optional<UploadedWeight>> slots = upload_job_list(device, set, jobs, states);
+
+    for (std::size_t ti = 0; ti < targets.size(); ++ti) {
+        Target& target = targets[ti];
+        const UploadTargetState& state = states[ti];
+        MatrixPlan final_plan = target.plan;
+        bool final_q8 = target.q8;
+        std::vector<UploadedWeight> parts;
+        parts.reserve(target.chunks);
+        if (state.failed) {
+            const Q8PageSpec& q8 = *target.spec->q8;
+            final_q8 = false;
+            final_plan = q8.fallback_plan;
+            const std::string q8_reason = q8.fallback_reason_prefix + ": " + std::string(q8_error_reason(*state.error));
+            if (final_plan.fallback_reason.empty()) {
+                final_plan.fallback_reason = q8_reason;
+            } else {
+                final_plan.fallback_reason += "; " + q8_reason;
             }
-            chunks_.emplace(t.name, std::move(parts));
+            std::vector<UploadJob> fallback_jobs;
+            const std::uint32_t fallback_chunks = append_legacy_jobs(
+                *target.spec,
+                q8.fallback_plan,
+                q8.fallback_dtype,
+                q8.fallback_produce_pages,
+                q8.fallback_device_spec ? &q8.fallback_device_spec : nullptr,
+                facts,
+                table,
+                device,
+                0U,
+                fallback_jobs);
+            if (fallback_chunks != target.chunks) {
+                throw std::invalid_argument(
+                    "upload_gguf: " + target.name + ": legacy fallback chunk count disagrees with the matrix");
+            }
+            std::array<UploadTargetState, 1> fallback_states{UploadTargetState{.job_begin = 0}};
+            std::vector<std::optional<UploadedWeight>> fallback_slots =
+                upload_job_list(device, set, fallback_jobs, fallback_states);
+            for (std::optional<UploadedWeight>& slot : fallback_slots) {
+                if (!slot.has_value()) {
+                    throw std::invalid_argument("upload_gguf: " + target.name + ": missing uploaded fallback chunk");
+                }
+                parts.push_back(std::move(*slot));
+            }
         } else {
-            tensors_.emplace(t.name, std::move(uploaded[t.job_begin]));
+            for (std::size_t j = target.job_begin; j < target.job_begin + target.job_count; ++j) {
+                if (!slots[j].has_value()) {
+                    throw std::invalid_argument("upload_gguf: " + target.name + ": missing uploaded chunk");
+                }
+                parts.push_back(std::move(*slots[j]));
+                slots[j].reset();
+            }
         }
+        if (parts.size() != target.chunks) {
+            throw std::invalid_argument("upload_gguf: " + target.name + ": uploaded chunk count disagrees");
+        }
+        if (target.chunks > 1U) {
+            std::vector<ttnn::Tensor> code_parts;
+            std::vector<ttnn::Tensor> scale_parts;
+            code_parts.reserve(target.chunks);
+            scale_parts.reserve(target.chunks);
+            for (UploadedWeight& part : parts) {
+                code_parts.push_back(std::move(part.code));
+                if (final_q8) {
+                    if (!part.scale.has_value()) {
+                        throw std::invalid_argument("upload_gguf: " + target.name + ": missing scale chunk");
+                    }
+                    scale_parts.push_back(std::move(*part.scale));
+                }
+            }
+            chunks_.emplace(target.name, std::move(code_parts));
+            if (final_q8) {
+                scale_chunks_.emplace(target.name, std::move(scale_parts));
+            }
+        } else {
+            UploadedWeight& part = parts.front();
+            tensors_.emplace(target.name, std::move(part.code));
+            if (final_q8) {
+                if (!part.scale.has_value()) {
+                    throw std::invalid_argument("upload_gguf: " + target.name + ": missing scale tensor");
+                }
+                scales_.emplace(target.name, std::move(*part.scale));
+            }
+        }
+        plan_index_.emplace(target.name, plans_.size());
+        plans_.push_back(std::move(final_plan));
     }
 }
 
@@ -1038,6 +1567,30 @@ std::span<const ttnn::Tensor> Weights::top_chunks(std::string_view name) const {
     const auto it = chunks_.find(name);
     if (it == chunks_.end()) {
         throw std::out_of_range("weights: no chunked tensor " + std::string(name));
+    }
+    return it->second;
+}
+
+const ttnn::Tensor& Weights::find_scale(const std::string& name) const {
+    const auto it = scales_.find(name);
+    if (it == scales_.end()) {
+        throw std::out_of_range(
+            "weights: no scale tensor " + name +
+            (scale_chunks_.contains(name) ? " (uploaded in chunks: top_scale_chunks)" : ""));
+    }
+    return it->second;
+}
+
+const ttnn::Tensor& Weights::scale_at(int layer, std::string_view name) const {
+    return find_scale("layers." + std::to_string(layer) + "." + std::string(name));
+}
+
+const ttnn::Tensor& Weights::scale_top(std::string_view name) const { return find_scale(std::string(name)); }
+
+std::span<const ttnn::Tensor> Weights::top_scale_chunks(std::string_view name) const {
+    const auto it = scale_chunks_.find(name);
+    if (it == scale_chunks_.end()) {
+        throw std::out_of_range("weights: no chunked scale tensor " + std::string(name));
     }
     return it->second;
 }

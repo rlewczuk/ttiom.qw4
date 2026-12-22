@@ -1716,7 +1716,12 @@ TEST_CASE("qwen4_gguf_plan: resolved plans for split/fused sources, tied output,
         CHECK(k.fallback_reason.find("qwen4.dense_lossy: bfp8_b producer unavailable") != std::string::npos);
 
         const auto& shared = find_spec(plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan;
-        CHECK(shared.fallback_reason.find("qwen4.dense_lossy: q8_code producer unavailable") != std::string::npos);
+        CHECK(shared.logical == ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(shared.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(shared.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(shared.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(shared.fallback_reason.find("qwen4.dense_lossy") == std::string::npos);
+        CHECK(shared.fallback_reason.find("qwen4.dense_reordered") != std::string::npos);
 
         const auto& router = find_spec(plan, "layers.0.mlp.gate.weight").plan;
         CHECK(router.fallback_reason.empty());
@@ -1759,13 +1764,19 @@ TEST_CASE("qwen4_gguf_plan: resolved plans for split/fused sources, tied output,
         const GgufUploadPlan untied_plan = qwen4_gguf_plan(untied_set, Qwen4Args::from_gguf(untied_set), false, opts);
         const GgufUploadPlan tied_plan = qwen4_gguf_plan(tied_set, Qwen4Args::from_gguf(tied_set), false, opts);
         const auto& untied_head = find_spec(untied_plan, "lm_head.weight").plan;
-        CHECK(untied_head.fallback_reason.find("qwen4.dense_q8_codes") != std::string::npos);
+        CHECK(untied_head.logical == ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(untied_head.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(untied_head.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(untied_head.layout.chunks == 7U);
+        CHECK(untied_head.fallback_reason.empty());
         const auto& tied_head = find_spec(tied_plan, "lm_head.weight").plan;
+        CHECK(tied_head.logical == ttiom::dense::LogicalFormat::Bf16);
         CHECK(tied_head.fallback_reason.find("qwen4.dense_q8_codes") == std::string::npos);
-        // Shared Expert gate/up are Q8_0 in both files and take the Q8 fallback.
+        // Shared Expert gate/up are Q8_0 in both files and resolve Q8 pages.
         CHECK(
-            find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight")
-                .plan.fallback_reason.find("qwen4.dense_q8_codes") != std::string::npos);
+            find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.logical ==
+            ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.fallback_reason.empty());
     }
 
     // AUTO-BFP8 applies only to eligible pre-quantized source types and families, never protected precisions.

@@ -936,6 +936,22 @@ target_link_libraries(test_qwen4_gguf_dense_host
         libttiom
 )
 ttiom_add_test(NAME host_qwen4_gguf_dense COMMAND test_qwen4_gguf_dense_host --test-suite-exclude=model LABEL host)
+
+# Q8 code/scale pages (015-QW4-PERF/WEIGHTS/Q8-PAGES): host fixtures and independent decode (< 10 s).
+add_executable(test_qwen4_q8_pages_host
+        test_qwen4_q8_pages_host.cpp
+)
+target_include_directories(test_qwen4_q8_pages_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+)
+target_link_libraries(test_qwen4_q8_pages_host
+    PRIVATE
+        ttiom_test_main
+        libttiom
+)
+ttiom_add_test(NAME host_qwen4_q8_pages COMMAND test_qwen4_q8_pages_host LABEL host)
 # MTP-LOAD: Unsloth's Drafter layers (the UD-Q4_K_XL main GGUF's blk.40.* and the MTP-only Q8_0 file): drafter_layer,
 # form and the Drafter plan's pages, through --model and Drafter-only (host only; 3.3 s on beha, 2026-12-15).
 ttiom_add_test(NAME model_qwen4_drafter_unsloth COMMAND test_qwen4_gguf_dense_host --test-suite=model LABEL model

@@ -20,6 +20,7 @@
 
 #include "ttiom/loader/checksum.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace ttiom::dense {
 
@@ -81,6 +82,11 @@ struct MatrixRequest {
     bool gr_fused = false;
     bool qsa_fused = false;
     bool stream_eligible = false;  // a 2-D projection that dense_stream / dense_reordered concern
+    // Q8 layout metadata (015-QW4-PERF/WEIGHTS/Q8-PAGES): a K-axis transform that splits 32-K scale groups
+    // (e.g. GDN out's V-head permutation with vd % 32 != 0), or a non-BF16 lm_head shortlist dtype that takes
+    // precedence over Q8, makes the matrix fall back to its legacy plan with an explicit reason.
+    bool q8_scale_groups_intact = true;
+    bool q8_head_shortlist = false;
 };
 
 // Device layout constraints for the plan being built (defaults match ttb1's 8 DRAM banks and 11x10 grid).
@@ -174,6 +180,33 @@ std::vector<ttnn::Tensor> upload_sharded(
 // "layers.L.<rest>": L and rest; nullopt for any other name.
 std::optional<std::pair<int, std::string_view>> pack_layer(std::string_view name);
 
+// One legacy page producer for [first_col, first_col + padded_cols).
+using LegacyPageProducer = std::function<void(
+    const GgufSet&, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out)>;
+// One paired Q8 code+scale page producer for one allocation/chunk.
+using Q8PageProducer = std::function<std::optional<ops::Q8CodeError>(
+    const GgufSet&,
+    std::uint32_t first_col,
+    std::uint32_t padded_cols,
+    std::vector<std::byte>& code,
+    std::vector<std::byte>& scale)>;
+
+// Paired Q8 code + scale page production for one matrix (015-QW4-PERF/WEIGHTS/Q8-PAGES). `produce` returns a
+// Q8CodeError when a block cannot be represented exactly (the matrix falls back to the stored legacy producer);
+// geometry/size mismatches throw std::invalid_argument. `code_device_spec` and `scale_device_spec` build one
+// code allocation's paired code and scale device specs (a chunk for chunked BankOrder). The legacy fallback
+// fields hold today's producer, device spec, dtype and resolved plan, used when `produce` rejects.
+struct Q8PageSpec {
+    Q8PageProducer produce;
+    std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)> code_device_spec;
+    std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)> scale_device_spec;
+    ttnn::DataType fallback_dtype = ttnn::DataType::BFLOAT16;
+    LegacyPageProducer fallback_produce_pages;
+    std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)> fallback_device_spec;
+    MatrixPlan fallback_plan;
+    std::string fallback_reason_prefix = "qwen4.dense_q8_codes";
+};
+
 // One dense device tensor to be produced on the fly from a GgufSet and uploaded over CQ0.
 struct GgufTensorSpec {
     std::string internal_name;  // e.g. "layers.0.linear_attn.in_proj_qkv.weight", "lm_head.weight"
@@ -183,14 +216,16 @@ struct GgufTensorSpec {
     ttnn::DataType dtype = ttnn::DataType::BFLOAT16;  // BFLOAT16 or FLOAT32
     // Produces TILED_NFACES pages for columns [first_col, first_col + padded_cols), zero-padding past `cols`
     // and to whole 32x32 tiles. For unchunked/unpadded tensors, first_col == 0 and padded_cols == cols.
-    std::function<void(const GgufSet&, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out)>
-        produce_pages;
+    LegacyPageProducer produce_pages;
     // Optional custom device TensorSpec builder (e.g. bank-order WIDTH_SHARDED DRAM layouts). When set,
     // dense::Weights bypasses dram_sharded_table and uploads produce_pages(set, 0, cols, buf) directly into
     // device_spec(device) in a single create_device_tensor + copy_to_device call.
     std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)> device_spec;
     MatrixPlan
         plan;  // trailing so existing designated initializers keep working; resolved from plan builder or Weights
+    // When set, `plan` is the resolved Q8Code plan and this spec uploads paired code/scale tensors; the legacy
+    // fallback fields inside carry today's spec for representability rejection.
+    std::optional<Q8PageSpec> q8;
 };
 
 // Model-specific dense upload plan emitted from a GgufSet (e.g. qwen4_gguf_plan).
@@ -218,7 +253,11 @@ public:
     const ttnn::Tensor& at(int layer, std::string_view name) const;  // name without "layers.L."; std::out_of_range
     const ttnn::Tensor& top(std::string_view name) const;            // throws for a chunked name
     std::span<const ttnn::Tensor> top_chunks(std::string_view name) const;  // a chunked weight: [K, chunk] each
-    std::size_t size() const { return tensors_.size() + chunks_.size(); }   // names
+    // Scale partners aligned with the code tensors of a Q8 matrix (same key/chunk layout; throw when not Q8).
+    const ttnn::Tensor& scale_at(int layer, std::string_view name) const;
+    const ttnn::Tensor& scale_top(std::string_view name) const;
+    std::span<const ttnn::Tensor> top_scale_chunks(std::string_view name) const;
+    std::size_t size() const { return tensors_.size() + chunks_.size(); }  // names
     bool has_layer(int layer) const;  // the Pack has tensors of the layer to upload, and every one was uploaded
     bool has_top() const;             // every one of the rule's top names was uploaded
     // Immutable metadata of loaded matrices by full internal name ("layers.L.name" or a top name); out_of_range when
@@ -228,8 +267,11 @@ public:
 
 private:
     const ttnn::Tensor& find(const std::string& name) const;
+    const ttnn::Tensor& find_scale(const std::string& name) const;
     std::map<std::string, ttnn::Tensor, std::less<>> tensors_;
     std::map<std::string, std::vector<ttnn::Tensor>, std::less<>> chunks_;
+    std::map<std::string, ttnn::Tensor, std::less<>> scales_;
+    std::map<std::string, std::vector<ttnn::Tensor>, std::less<>> scale_chunks_;
     std::map<int, std::pair<int, int>> layer_counts_;  // by layer: the Pack's uploadable tensors, those uploaded
     std::vector<std::string> top_names_;               // the rule's
     std::vector<MatrixPlan> plans_;

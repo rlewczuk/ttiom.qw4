@@ -577,8 +577,18 @@ TEST_CASE("dense::resolve_matrix_plan: today's layouts, byte stages and fallback
         q8.family = "lm_head";
         const DensePolicy q8p = parse_dense_policy(false, false, false, true, "", "");
         const MatrixPlan p3 = resolve_matrix_plan(q8, q8p, sharded);
-        CHECK(p3.logical == LogicalFormat::Bf16);
-        CHECK(p3.fallback_reason.find("qwen4.dense_q8_codes") != std::string::npos);
+        validate_matrix_plan(p3);
+        CHECK(p3.logical == LogicalFormat::Q8Code);
+        CHECK(p3.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(p3.fidelity == Fidelity::HiFi4);
+        CHECK(p3.layout.kind == LayoutKind::BankOrder);
+        CHECK(p3.layout.k_tiles == 8U);
+        CHECK(p3.layout.n_tiles == 16U);
+        CHECK(p3.layout.nt_per_bank == 2U);
+        CHECK(p3.layout.padded_cols == 512U);
+        CHECK(p3.useful_bytes == 9U * 256U * 512U / 8U);
+        CHECK(p3.padded_bytes == 8U * 8U * 2U * 1152U);
+        CHECK(p3.fallback_reason.empty());
 
         MatrixRequest bf16 = req;
         bf16.sources = {MatrixSource{.type = Type::BF16, .dims = {256, 512}}};
@@ -590,7 +600,13 @@ TEST_CASE("dense::resolve_matrix_plan: today's layouts, byte stages and fallback
 
         bf16.family = "shared";
         const MatrixPlan p5 = resolve_matrix_plan(bf16, lossy, sharded);
-        CHECK(p5.fallback_reason.find("qwen4.dense_lossy: q8_code producer unavailable") != std::string::npos);
+        validate_matrix_plan(p5);
+        CHECK(p5.logical == LogicalFormat::Q8Code);
+        CHECK(p5.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(p5.fidelity == Fidelity::HiFi4);
+        CHECK(p5.layout.kind == LayoutKind::BankOrder);
+        CHECK(p5.fallback_reason.empty());
+        CHECK(p5.useful_bytes == 9U * 256U * 512U / 8U);
 
         // Lossy applies only to BF16 sources; Q4_K is not requested as lossy (auto_bfp8 is off).
         MatrixRequest q4 = req;
@@ -629,6 +645,232 @@ TEST_CASE("dense::resolve_matrix_plan: today's layouts, byte stages and fallback
         const MatrixPlan p9 = resolve_matrix_plan(narrow, stream, MatrixConstraints{});
         CHECK(p9.fallback_reason.empty());
     }
+}
+
+TEST_CASE("dense::resolve_matrix_plan: Q8Code layouts, byte accounting, chunked head and fallbacks") {
+    using namespace ttiom::dense;
+    const DensePolicy legacy;
+    const DensePolicy q8_policy = parse_dense_policy(false, false, false, true, "", "");
+    const DensePolicy shared_lossy = parse_dense_policy(false, false, false, false, "shared", "");
+
+    // Single BankOrder Q8 [256, 384]: 12 N tiles over 8 banks -> 2 per bank, padded 512.
+    {
+        MatrixRequest req;
+        req.internal_name = "layers.0.linear_attn.in_proj_z.weight";
+        req.family = "gdn_z";
+        req.rows = 256;
+        req.cols = 384;
+        req.layout = LayoutKind::WidthSharded;
+        req.sources = {MatrixSource{.type = Type::Q8_0, .dims = {256, 384}}};
+        const MatrixConstraints sharded{8, 110, 2, 1, ttnn::DataType::FLOAT32, false};
+        const MatrixPlan plan = resolve_matrix_plan(req, q8_policy, sharded);
+        validate_matrix_plan(plan);
+        CHECK(plan.logical == LogicalFormat::Q8Code);
+        CHECK(plan.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(plan.fidelity == Fidelity::HiFi4);
+        CHECK(plan.layout.kind == LayoutKind::BankOrder);
+        CHECK(plan.layout.banks == 8U);
+        CHECK(plan.layout.chunks == 1U);
+        CHECK(plan.layout.k_tiles == 8U);
+        CHECK(plan.layout.n_tiles == 12U);
+        CHECK(plan.layout.nt_per_bank == 2U);
+        CHECK(plan.layout.chunk_tiles == 2U);
+        CHECK(plan.layout.padded_cols == 512U);
+        CHECK(plan.useful_bytes == 9U * 256U * 384U / 8U);
+        CHECK(plan.tile_bytes == 8U * 12U * 1152U);
+        CHECK(plan.chunk_bytes == plan.tile_bytes);
+        CHECK(plan.bank_bytes == 8U * 8U * 2U * 1152U);
+        CHECK(plan.padded_bytes == plan.bank_bytes);
+        CHECK(plan.fallback_reason.empty());
+
+        // A split-scale-group or non-HiFi4 request keeps the legacy plan and records why.
+        MatrixRequest split = req;
+        split.q8_scale_groups_intact = false;
+        const MatrixPlan p_split = resolve_matrix_plan(split, q8_policy, sharded);
+        CHECK(p_split.logical == LogicalFormat::Bf16);
+        CHECK(p_split.storage == ttnn::DataType::BFLOAT16);
+        CHECK(p_split.layout.kind == LayoutKind::WidthSharded);
+        CHECK(p_split.fallback_reason.find("qwen4.dense_q8_codes: split scale groups") != std::string::npos);
+        const std::array a{plan}, b{p_split};
+        CHECK(dense_plan_digest(a) != dense_plan_digest(b));
+
+        MatrixRequest hifi2 = req;
+        hifi2.fidelity = Fidelity::HiFi2;
+        const MatrixPlan p_hifi2 = resolve_matrix_plan(hifi2, q8_policy, sharded);
+        CHECK(p_hifi2.logical == LogicalFormat::Bf16);
+        CHECK(p_hifi2.fallback_reason.find("fidelity hifi2 is not hifi4") != std::string::npos);
+
+        MatrixRequest qsa_v = req;
+        qsa_v.internal_name = "layers.1.self_attn.v_proj.weight";
+        qsa_v.family = "qsa_v";
+        qsa_v.layout = LayoutKind::Interleaved;
+        const MatrixConstraints interleaved{8, 110};
+        const MatrixPlan p_v = resolve_matrix_plan(qsa_v, q8_policy, interleaved);
+        validate_matrix_plan(p_v);
+        CHECK(p_v.logical == LogicalFormat::Q8Code);
+        CHECK(p_v.layout.kind == LayoutKind::BankOrder);
+        CHECK(p_v.fallback_reason.empty());
+    }
+
+    // Chunked BankOrder head at the table's chunk width (7 chunks, 2 readers over 8 banks).
+    {
+        const MatrixConstraints head_c{8, 110, 2, 7, ttnn::DataType::FLOAT32, true};
+        MatrixRequest req;
+        req.internal_name = "lm_head.weight";
+        req.family = "lm_head";
+        req.rows = 256;
+        req.cols = 96;  // 3 tiles
+        req.layout = LayoutKind::WidthSharded;
+        req.sources = {MatrixSource{.type = Type::Q8_0, .dims = {256, 96}}};
+        const MatrixPlan plan = resolve_matrix_plan(req, q8_policy, head_c);
+        validate_matrix_plan(plan);
+        CHECK(plan.logical == LogicalFormat::Q8Code);
+        CHECK(plan.layout.kind == LayoutKind::BankOrder);
+        CHECK(plan.layout.chunks == 7U);
+        CHECK(plan.layout.chunk_tiles == 16U);  // ceil(ceil(3/7)=1 / 16) * 16
+        CHECK(plan.layout.nt_per_bank == 2U);
+        CHECK(plan.layout.padded_cols == 7U * 8U * 2U * 32U);
+        CHECK(plan.useful_bytes == 9U * 256U * 96U / 8U);
+        CHECK(plan.tile_bytes == 8U * 3U * 1152U);
+        CHECK(plan.chunk_bytes == 8U * 7U * 16U * 1152U);
+        CHECK(plan.padded_bytes == 8U * 7U * 8U * 2U * 1152U);
+        CHECK(plan.fallback_reason.empty());
+
+        // A chunked head with a partial tail tile is representable (zero-padded tail).
+        req.cols = 100;
+        req.sources = {MatrixSource{.type = Type::Q8_0, .dims = {256, 100}}};
+        const MatrixPlan tail = resolve_matrix_plan(req, q8_policy, head_c);
+        validate_matrix_plan(tail);
+        CHECK(tail.logical == LogicalFormat::Q8Code);
+        CHECK(tail.layout.n_tiles == 4U);
+        CHECK(tail.useful_bytes == 9U * 256U * 100U / 8U);
+        CHECK(tail.fallback_reason.empty());
+
+        // A non-BF16 head shortlist dtype takes precedence over Q8.
+        MatrixRequest shortlisted = req;
+        shortlisted.q8_head_shortlist = true;
+        const MatrixPlan p_short = resolve_matrix_plan(shortlisted, q8_policy, head_c);
+        CHECK(p_short.logical == LogicalFormat::Bf16);
+        CHECK(p_short.layout.kind == LayoutKind::WidthSharded);
+        CHECK(p_short.fallback_reason.find("head shortlist dtype takes precedence") != std::string::npos);
+    }
+
+    // Fused GR down: K-sharded Q8 plan with tile-padded logical columns and original scales.
+    {
+        MatrixRequest req;
+        req.internal_name = "layers.0.attn_hyper_connection.down_inject.weight";
+        req.family = "gr_hc";
+        req.rows = 512;
+        req.cols = 34;
+        req.layout = LayoutKind::FusedGrDown;
+        req.sources = {MatrixSource{.type = Type::Q8_0, .dims = {512, 34}}};
+        const MatrixPlan plan = resolve_matrix_plan(req, q8_policy, MatrixConstraints{});
+        validate_matrix_plan(plan);
+        CHECK(plan.logical == LogicalFormat::Q8Code);
+        CHECK(plan.fidelity == Fidelity::HiFi4);
+        CHECK(plan.layout.kind == LayoutKind::FusedGrDown);
+        CHECK(plan.layout.k_tiles == 16U);
+        CHECK(plan.layout.n_tiles == 2U);
+        CHECK(plan.layout.padded_cols == 64U);
+        CHECK(plan.useful_bytes == 9U * 512U * 34U / 8U);
+        CHECK(plan.padded_bytes == 16U * 2U * 1152U);
+        CHECK(plan.tile_bytes == plan.chunk_bytes);
+        CHECK(plan.chunk_bytes == plan.bank_bytes);
+        CHECK(plan.bank_bytes == plan.padded_bytes);
+        CHECK(plan.fallback_reason.empty());
+    }
+
+    // Mixed sources, non-32 dimensions and the BF16 Shared Expert carrier.
+    {
+        const MatrixConstraints sharded{8, 110, 2, 1, ttnn::DataType::FLOAT32, false};
+        MatrixRequest mixed;
+        mixed.internal_name = "layers.0.linear_attn.in_proj_qkv.weight";
+        mixed.family = "gdn_qkv";
+        mixed.rows = 256;
+        mixed.cols = 512;
+        mixed.layout = LayoutKind::WidthSharded;
+        mixed.sources = {
+            MatrixSource{.type = Type::Q8_0, .dims = {256, 512}}, MatrixSource{.type = Type::BF16, .dims = {256, 512}}};
+        const MatrixPlan p_mixed = resolve_matrix_plan(mixed, q8_policy, sharded);
+        CHECK(p_mixed.logical == LogicalFormat::Bf16);
+        CHECK(p_mixed.layout.kind == LayoutKind::WidthSharded);
+        CHECK(p_mixed.fallback_reason.find("mixed source types (Q8_0,BF16)") != std::string::npos);
+
+        MatrixRequest non32 = mixed;
+        non32.layout = LayoutKind::Interleaved;
+        non32.cols = 100;
+        non32.sources = {MatrixSource{.type = Type::Q8_0, .dims = {256, 100}}};
+        const MatrixPlan p_non32 = resolve_matrix_plan(non32, q8_policy, MatrixConstraints{});
+        CHECK(p_non32.logical == LogicalFormat::Bf16);
+        CHECK(p_non32.fallback_reason.find("non-32 dimensions") != std::string::npos);
+
+        MatrixRequest odd_rows = non32;
+        odd_rows.rows = 100;
+        odd_rows.cols = 256;
+        odd_rows.sources = {MatrixSource{.type = Type::Q8_0, .dims = {100, 256}}};
+        const MatrixPlan p_odd_rows = resolve_matrix_plan(odd_rows, q8_policy, MatrixConstraints{});
+        CHECK(p_odd_rows.logical == LogicalFormat::Bf16);
+        CHECK(p_odd_rows.fallback_reason.find("non-32 dimensions") != std::string::npos);
+
+        // dense_lossy=shared on BF16 resolves the approved int8 carrier; other lossy families keep bfp8 fallback.
+        MatrixRequest shared;
+        shared.internal_name = "layers.0.mlp.shared_expert.gate_proj.weight";
+        shared.family = "shared";
+        shared.rows = 256;
+        shared.cols = 512;
+        shared.layout = LayoutKind::WidthSharded;
+        shared.sources = {MatrixSource{.type = Type::BF16, .dims = {256, 512}}};
+        const MatrixPlan p_shared = resolve_matrix_plan(shared, shared_lossy, sharded);
+        validate_matrix_plan(p_shared);
+        CHECK(p_shared.logical == LogicalFormat::Q8Code);
+        CHECK(p_shared.fallback_reason.empty());
+
+        shared.family = "gdn_z";
+        const DensePolicy shared_and_z = parse_dense_policy(false, false, false, false, "gdn_z,shared", "");
+        const MatrixPlan p_z = resolve_matrix_plan(shared, shared_and_z, sharded);
+        CHECK(p_z.logical == LogicalFormat::Bf16);
+        CHECK(p_z.fallback_reason.find("qwen4.dense_lossy: bfp8_b producer unavailable") != std::string::npos);
+
+        // Default policy keeps the legacy plan and digest.
+        shared.family = "shared";
+        const MatrixPlan p_default = resolve_matrix_plan(shared, legacy, sharded);
+        CHECK(p_default.logical == LogicalFormat::Bf16);
+        CHECK(p_default.fallback_reason.empty());
+        CHECK(p_default.padded_bytes == p_default.useful_bytes);  // BF16 width-sharded here has no padding
+        const std::array d0{p_default}, d1{p_shared};
+        CHECK(dense_plan_digest(d0) != dense_plan_digest(d1));
+    }
+}
+
+TEST_CASE("dense::validate_matrix_plan: rejects Q8 layout, fidelity and byte mismatches") {
+    using namespace ttiom::dense;
+    MatrixRequest req;
+    req.internal_name = "layers.0.linear_attn.in_proj_z.weight";
+    req.family = "gdn_z";
+    req.rows = 256;
+    req.cols = 512;
+    req.sources = {MatrixSource{.type = Type::Q8_0, .dims = {256, 512}}};
+    const MatrixPlan good = resolve_matrix_plan(
+        req,
+        parse_dense_policy(false, false, false, true, "", ""),
+        MatrixConstraints{.dram_banks = 8, .dram_cores = 110});
+    validate_matrix_plan(good);
+
+    MatrixPlan bad = good;
+    bad.fidelity = Fidelity::HiFi2;
+    CHECK_THROWS_WITH_AS(validate_matrix_plan(bad), doctest::Contains("HiFi4"), std::invalid_argument);
+
+    bad = good;
+    bad.layout.kind = LayoutKind::WidthSharded;
+    CHECK_THROWS_AS(validate_matrix_plan(bad), std::invalid_argument);
+
+    bad = good;
+    bad.padded_bytes += 1;
+    CHECK_THROWS_WITH_AS(validate_matrix_plan(bad), doctest::Contains("byte totals"), std::invalid_argument);
+
+    bad = good;
+    bad.useful_bytes = 512U * 256U;  // 8.0 bpw, not 9.0
+    CHECK_THROWS_AS(validate_matrix_plan(bad), std::invalid_argument);
 }
 
 TEST_CASE("dense::parse_dense_policy: canonical vocabulary, validation and parsing rules") {

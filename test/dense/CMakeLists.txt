@@ -256,6 +256,7 @@ target_include_directories(test_dense_gguf_upload
 target_link_libraries(test_dense_gguf_upload
     PRIVATE
         ttiom_dense_test_support
+        ttiom_q8_test_support
 )
 
 ttiom_add_test(NAME device_dense_gguf_upload COMMAND test_dense_gguf_upload LABEL device)
