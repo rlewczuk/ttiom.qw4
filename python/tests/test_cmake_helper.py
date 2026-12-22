@@ -1280,13 +1280,17 @@ TEST_CASE("[child] runs the cache writer in two child processes, one after the o
 
 // Like a cold kernel compile: a compiler process, reaped by std::system, writes a temporary under TMPDIR that it
 // removes, and its output (k.o by default) into a new top directory of the kernel cache under TMPDIR.
+// Uses page-aligned bs=16K writes: sub-page writes (e.g. bs=1K) can have a partially-written 4 KiB page flushed by
+// kernel writeback between syscalls under parallel load, re-dirtying the page and inflating write_bytes.
 static void compile(const char* key, int temporary_kib, int output_kib, const char* output = "kernels/k/1/k.o") {
+    REQUIRE(temporary_kib % 16 == 0);
+    REQUIRE(output_kib % 16 == 0);
     const std::filesystem::path tmp = std::filesystem::temp_directory_path();
     const std::filesystem::path out = tmp / "tt-metal-cache" / key / output;
-    const std::string command = "sh -c 'dd if=/dev/zero of=\"$0/cc.s\" bs=1K count=$2 status=none && rm \"$0/cc.s\" &&"
-                                " mkdir -p \"${1%/*}\" && dd if=/dev/zero of=\"$1\" bs=1K count=$3 status=none' '" +
-                                tmp.string() + "' '" + out.string() + "' " + std::to_string(temporary_kib) + " " +
-                                std::to_string(output_kib);
+    const std::string command = "sh -c 'dd if=/dev/zero of=\"$0/cc.s\" bs=16K count=$2 status=none && rm \"$0/cc.s\" &&"
+                                " mkdir -p \"${1%/*}\" && dd if=/dev/zero of=\"$1\" bs=16K count=$3 status=none' '" +
+                                tmp.string() + "' '" + out.string() + "' " + std::to_string(temporary_kib / 16) + " " +
+                                std::to_string(output_kib / 16);
     CHECK(std::system(command.c_str()) == 0);
 }
 
@@ -1344,17 +1348,18 @@ TEST_CASE("[logs-child] runs the log opener in two child processes, one after th
 // Like build/ttiom run by an engine test: a device process that is not a test executable, so it appends no lines. It
 // truncates the programs log and writes 2 MiB into it, and writes 256 KiB of its own under TMPDIR, removed; with
 // compile, it also does what compile() does (a 1 MiB temporary and a 256 KiB k.o in the cache).
+// Uses page-aligned bs=16K writes for the same writeback re-dirtying reason as compile().
 static void device_child(bool compile) {
     const char* logs = std::getenv("TTIOM_TEST_TT_METAL_LOGS");
     REQUIRE(logs != nullptr);
     std::filesystem::create_directories(std::filesystem::path(logs) / "inspector");
     const std::filesystem::path tmp = std::filesystem::temp_directory_path();
-    std::string script = "dd if=/dev/zero of=\"$0/inspector/programs_log.yaml\" bs=1K count=2048 status=none &&"
-                         " dd if=/dev/zero of=\"$1/own.bin\" bs=1K count=256 status=none && rm \"$1/own.bin\"";
+    std::string script = "dd if=/dev/zero of=\"$0/inspector/programs_log.yaml\" bs=16K count=128 status=none &&"
+                         " dd if=/dev/zero of=\"$1/own.bin\" bs=16K count=16 status=none && rm \"$1/own.bin\"";
     if (compile) {
-        script += " && dd if=/dev/zero of=\"$1/cc.s\" bs=1K count=1024 status=none && rm \"$1/cc.s\" &&"
+        script += " && dd if=/dev/zero of=\"$1/cc.s\" bs=16K count=64 status=none && rm \"$1/cc.s\" &&"
                   " mkdir -p \"$1/tt-metal-cache/dc/kernels/k/1\" &&"
-                  " dd if=/dev/zero of=\"$1/tt-metal-cache/dc/kernels/k/1/k.o\" bs=1K count=256 status=none";
+                  " dd if=/dev/zero of=\"$1/tt-metal-cache/dc/kernels/k/1/k.o\" bs=16K count=16 status=none";
     }
     CHECK(std::system(("sh -c '" + script + "' '" + logs + "' '" + tmp.string() + "'").c_str()) == 0);
 }
