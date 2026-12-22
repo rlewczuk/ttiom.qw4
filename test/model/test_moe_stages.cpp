@@ -25,6 +25,7 @@
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
 
+#include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 
 #include "alloc_check.hpp"
@@ -266,6 +267,17 @@ public:
     void cold(const ttiom::dense::MoeInput&) override {}
     void combine(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) override {
         combine_layers.push_back(in.layer);
+        write_recorded(out);
+    }
+    void copy_hot(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) override {
+        copy_hot_layers.push_back(in.layer);
+        write_recorded(out);
+    }
+    std::vector<int> hot_layers, combine_layers, copy_hot_layers;
+    std::vector<std::uint64_t> hot_x;
+
+private:
+    void write_recorded(ttnn::Tensor& out) {
         const auto R = static_cast<std::int64_t>(out.logical_shape()[-2]);
         d_.current().write(
             out,
@@ -273,10 +285,6 @@ public:
                 .shape = {R, q::kWidth},
                 .data = std::vector<float>(static_cast<std::size_t>(R) * q::kWidth, kRecorded)});
     }
-    std::vector<int> hot_layers, combine_layers;
-    std::vector<std::uint64_t> hot_x;
-
-private:
     t::Driver& d_;
 };
 
@@ -643,5 +651,197 @@ TEST_SUITE("full") {
         CHECK(picks[t::Padding::zeros].ids == picks[t::Padding::golden_rows].ids);
         const std::vector<float>&wz = picks[t::Padding::zeros].weights, &wg = picks[t::Padding::golden_rows].weights;
         CHECK(std::memcmp(wz.data(), wg.data(), wz.size() * sizeof(float)) == 0);
+    }
+}
+
+TEST_SUITE("device") {
+    TEST_CASE("fast router: staging untouched, probs and picks bitwise equal to the ordinary router") {
+        namespace dense_t = ttiom::dense;
+        constexpr std::uint32_t kLayers = 41, kExperts = 256, kWords = 16;
+        const auto spec = [](ttnn::DataType dtype, ttnn::Layout layout, ttnn::Shape shape) {
+            return tt::tt_metal::TensorSpec(
+                shape,
+                tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(layout), tt::tt_metal::MemoryConfig{}));
+        };
+        struct Stub final : dense_t::MoeHook {
+            int route(const dense_t::MoeInput&) override { return 0; }
+            void hot(const dense_t::MoeDeviceInput&) override {}
+            void cold(const dense_t::MoeInput&) override {}
+            void combine(const dense_t::MoeDeviceInput&, ttnn::Tensor&) override {}
+            std::optional<dense_t::FastPathBindings> fast_path_bindings(int layer) const override {
+                if (layer != 0) {
+                    return std::nullopt;
+                }
+                return dense_t::FastPathBindings{
+                    .slot_map = &slot_map, .eligibility = &eligibility, .picks_out = &picks_out, .b_table = b_table};
+            }
+            ttnn::Tensor slot_map, eligibility, picks_out, idx, gw;
+            std::optional<ttiom::ops::RouteTopkBTable> b_table;
+        };
+        const auto make_stub = [&]() {
+            auto s = std::make_unique<Stub>();
+            std::vector<std::uint16_t> smap(kLayers * kExperts);
+            for (std::uint32_t l = 0; l < kLayers; ++l) {
+                for (std::uint32_t e = 0; e < kExperts; ++e) {
+                    smap[l * kExperts + e] = static_cast<std::uint16_t>(l == 0 ? ((e * 37U) + 11U) % kExperts : e);
+                }
+            }
+            std::vector<std::uint32_t> elig(kLayers, 0U);
+            elig[0] = 1U;
+            s->slot_map = ttnn::Tensor::from_vector(
+                smap,
+                spec(ttnn::DataType::UINT16, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kLayers, kExperts})),
+                &device());
+            s->eligibility = ttnn::Tensor::from_vector(
+                elig, spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kLayers})), &device());
+            s->picks_out = ttnn::Tensor::from_vector(
+                std::vector<std::uint32_t>(kLayers * kWords, 0xA5A55A5AU),
+                spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({kLayers, 1, kWords})),
+                &device());
+            s->idx = ttnn::Tensor::from_vector(
+                std::vector<std::uint16_t>(8U, 0xBEEFU),
+                spec(ttnn::DataType::UINT16, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, 1, 8})),
+                &device());
+            s->gw = ttnn::Tensor::from_vector(
+                std::vector<float>(8U * 32U, 1.0f),
+                spec(ttnn::DataType::FLOAT32, ttnn::Layout::TILE, ttnn::Shape({1, 8, 32, 1})),
+                &device());
+            s->b_table = ttiom::ops::RouteTopkBTable{
+                .idx = s->idx, .group_weights = s->gw, .pad_with_last = false, .clear_unused_rows = false};
+            return s;
+        };
+        t::Fixture& f = t::Fixture::get({.layers = {0}, .moe_fast_path = true});
+        t::Driver d(f, "s1", 0);
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = std::span(d.golden().tokens()).first(1),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::None};
+        auto normal = make_stub();
+        std::vector<std::uint32_t> picks_run, picks_fast;
+        std::vector<std::uint16_t> idx_run, idx_fast;
+        std::vector<float> gw_run, gw_fast, staging_sentinel(std::size_t{t::kDecodeR} * kStagingWidth);
+        for (std::size_t i = 0; i < staging_sentinel.size(); ++i) {
+            staging_sentinel[i] = static_cast<float>(i) * 0.125f + 7.0f;
+        }
+        std::vector<float> staging_after_fast;
+        const auto probs_run = d.run_step(step, t::kDecodeR, {"router.probs"}, [&](t::StepContext& c) {
+            q::Buffers& b = c.program.buffers();
+            c.write(b.ffn_x, c.golden_padded("ffn.x"));
+            c.program.env().moe = normal.get();
+            c.program.slots().router->run(0);
+            finish();
+            picks_run = normal->picks_out.to_vector<std::uint32_t>();
+            idx_run = normal->idx.to_vector<std::uint16_t>();
+            gw_run = normal->gw.to_vector<float>();
+        });
+        auto fast = make_stub();
+        const auto probs_fast = d.run_step(step, t::kDecodeR, {"router.probs"}, [&](t::StepContext& c) {
+            q::Buffers& b = c.program.buffers();
+            c.write(b.ffn_x, c.golden_padded("ffn.x"));
+            c.write(
+                b.staging, dense::HostTensor<float>{.shape = {t::kDecodeR, kStagingWidth}, .data = staging_sentinel});
+            c.program.env().moe = fast.get();
+            c.program.slots().router->run_fast(0);
+            finish();
+            picks_fast = fast->picks_out.to_vector<std::uint32_t>();
+            idx_fast = fast->idx.to_vector<std::uint16_t>();
+            gw_fast = fast->gw.to_vector<float>();
+            staging_after_fast = t::read_floats(b.staging);
+        });
+        REQUIRE(probs_run.at("router.probs").values.size() == probs_fast.at("router.probs").values.size());
+        CHECK(
+            std::memcmp(
+                probs_run.at("router.probs").values.data(),
+                probs_fast.at("router.probs").values.data(),
+                probs_run.at("router.probs").values.size() * sizeof(float)) == 0);
+        CHECK(picks_fast == picks_run);
+        CHECK(idx_fast == idx_run);
+        CHECK(std::memcmp(gw_fast.data(), gw_run.data(), gw_run.size() * sizeof(float)) == 0);
+        REQUIRE(staging_after_fast.size() == staging_sentinel.size());
+        CHECK(
+            std::memcmp(staging_after_fast.data(), staging_sentinel.data(), staging_sentinel.size() * sizeof(float)) ==
+            0);
+    }
+
+    TEST_CASE("fast FFN tail: bitwise equal to the ordinary tail, zero Cold combine, both handoff modes") {
+        t::Fixture& f = t::Fixture::get({.layers = {}, .top = true, .moe_fast_path = true});
+        for (const bool handoff : {false, true}) {
+            CAPTURE(handoff);
+            t::Driver d(f, "s1", 0);
+            const std::vector<std::int32_t>& tokens = d.golden().tokens();
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = std::span(tokens).first(1),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::Last};
+            RecordingMoe rec(d);
+            std::vector<float> normal_streams, fast_streams;
+            std::vector<int> normal_combine, normal_copy_hot, fast_combine, fast_copy_hot;
+            const auto fill = [](int R, int width, float base) {
+                dense::HostTensor<float> h{
+                    .shape = {R, width}, .data = std::vector<float>(static_cast<std::size_t>(R) * width)};
+                for (std::size_t i = 0; i < h.data.size(); ++i) {
+                    h.data[i] = base + static_cast<float>(i % 997U) * 0.003f;
+                }
+                return h;
+            };
+            (void)d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                ttiom::dense::ShapeEnv& senv = c.driver.env(t::kDecodeR);
+                const auto saved_points = senv.points;
+                const bool saved_routed_writes = b.handoff.routed_writes_l1;
+                struct Restore {
+                    ttiom::dense::ShapeEnv& senv;
+                    ttiom::dense::PointSink* saved_points;
+                    q::Buffers& b;
+                    bool saved_routed_writes;
+                    ~Restore() {
+                        b.handoff.routed_writes_l1 = saved_routed_writes;
+                        senv.points = saved_points;
+                    }
+                } restore{senv, saved_points, b, saved_routed_writes};
+                senv.points = nullptr;
+                const auto write_inputs = [&] {
+                    c.write(b.mid, fill(t::kDecodeR, q::kStreams * q::kWidth, 0.25f));
+                    c.write(b.shared_y, fill(t::kDecodeR, q::kWidth, -0.5f));
+                    if (handoff) {
+                        c.write(b.routed, fill(t::kDecodeR, q::kWidth, 0.75f));
+                        ttnn::to_memory_config(b.routed, b.routed_l1->memory_config(), std::nullopt, *b.routed_l1);
+                        finish();
+                        b.handoff.routed_writes_l1 = true;
+                    }
+                };
+                c.driver.moe_hook = &rec;
+                write_inputs();
+                c.program.ffn_tail_last(c.driver.hooks(t::kDecodeR));
+                finish();
+                normal_streams = t::read_floats(b.streams);
+                normal_combine = rec.combine_layers;
+                normal_copy_hot = rec.copy_hot_layers;
+                rec.combine_layers.clear();
+                rec.copy_hot_layers.clear();
+                write_inputs();
+                c.program.ffn_tail_fast_last(c.driver.hooks(t::kDecodeR));
+                finish();
+                fast_streams = t::read_floats(b.streams);
+                fast_combine = rec.combine_layers;
+                fast_copy_hot = rec.copy_hot_layers;
+                c.driver.moe_hook = nullptr;
+            });
+            REQUIRE(normal_streams.size() == fast_streams.size());
+            CHECK(std::memcmp(normal_streams.data(), fast_streams.data(), normal_streams.size() * sizeof(float)) == 0);
+            if (handoff) {
+                CHECK(normal_combine.empty());
+                CHECK(normal_copy_hot.empty());
+                CHECK(fast_combine.empty());
+                CHECK(fast_copy_hot.empty());
+            } else {
+                CHECK(normal_combine == std::vector<int>{39});
+                CHECK(normal_copy_hot.empty());
+                CHECK(fast_combine.empty());
+                CHECK(fast_copy_hot == std::vector<int>{39});
+            }
+        }
     }
 }

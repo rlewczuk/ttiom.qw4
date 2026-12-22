@@ -25,6 +25,8 @@ const TraceStats& trace_stats(const LayerStack&);                    // the capt
 const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // in capture_order (trace_stats().bytes)
 bool has_trace(const LayerStack&, SegmentId);                        // whether `id` was captured
 ttnn::MeshTraceId trace_id(const LayerStack&, SegmentId);            // any captured segment's; std::out_of_range else
+// The last step's ordered segment names (dense::name) and Engram upload markers "engram.upload(<layer>)".
+const std::vector<std::string>& last_step_sequence(const LayerStack&);
 // Called right before segment_b_shared(layer) on chunk steps that overlap shared_expert with routing; null: none.
 void set_segment_b_hook(LayerStack&, std::function<void(int)>);
 // Reads back one row (0..31) of the Drafter's last logits_rm into out (size >= drafter_head_vocab()).

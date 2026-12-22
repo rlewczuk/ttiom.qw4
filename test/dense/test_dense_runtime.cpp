@@ -83,6 +83,7 @@ using ttiom::dense::MoeHook;
 using ttiom::dense::MoeInput;
 using ttiom::dense::PointMap;
 using ttiom::dense::PointSink;
+using ttiom::dense::SegmentId;
 using ttiom::dense::Step;
 using ttiom::test::dense::before_device_close;
 using ttiom::test::dense::device;
@@ -529,9 +530,44 @@ public:
 
     void combine(const MoeDeviceInput& in, ttnn::Tensor& out) override {
         r_.add("moe.combine", in.layer);
-        const int R = r_.shape(out);
-        check_role(in.x, R, kDim, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
-        check_role(out, R, kDim, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
+        check_roles(in, out);
+    }
+    void copy_hot(const MoeDeviceInput& in, ttnn::Tensor& out) override {
+        r_.add("moe.copy_hot", in.layer);
+        check_roles(in, out);
+    }
+
+    // The [41, 256] UINT16 slot map, [41] UINT32 eligibility and [41, 1, 16] UINT32 picks records the verify path
+    // reads; identity slots and the picks IdentityRouter::pick chooses (experts 0..7, weights 1/8).
+    void init_fast_tensors() {
+        const auto spec = [](ttnn::DataType dtype, ttnn::Layout layout, ttnn::Shape shape) {
+            return tt::tt_metal::TensorSpec(
+                shape,
+                tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(layout), tt::tt_metal::MemoryConfig{}));
+        };
+        std::vector<std::uint16_t> slots(static_cast<std::size_t>(41) * kExperts);
+        for (std::size_t l = 0; l < 41; ++l) {
+            for (int e = 0; e < kExperts; ++e) {
+                slots[(l * kExperts) + static_cast<std::size_t>(e)] = static_cast<std::uint16_t>(e);
+            }
+        }
+        fast_slot_map_ = ttnn::Tensor::from_vector(
+            slots, spec(ttnn::DataType::UINT16, ttnn::Layout::ROW_MAJOR, ttnn::Shape({41, kExperts})), &device());
+        fast_eligibility_ = ttnn::Tensor::from_vector(
+            std::vector<std::uint32_t>(41, 1U),
+            spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({41})),
+            &device());
+        std::vector<std::uint32_t> records(static_cast<std::size_t>(41) * 16U, 0U);
+        const std::uint32_t weight_bits = std::bit_cast<std::uint32_t>(1.0f / static_cast<float>(kTopK));
+        for (std::size_t l = 0; l < 41; ++l) {
+            for (std::size_t j = 0; j < 8; ++j) {
+                records[(l * 16U) + (j / 2U)] |= static_cast<std::uint32_t>(j) << ((j & 1U) * 16U);
+                records[(l * 16U) + 4U + (j / 2U)] |= static_cast<std::uint32_t>(j) << ((j & 1U) * 16U);
+                records[(l * 16U) + 8U + j] = weight_bits;
+            }
+        }
+        fast_picks_out_ = ttnn::Tensor::from_vector(
+            records, spec(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({41, 1, 16})), &device());
     }
 
     std::size_t allocated_at_prepare = 0;
@@ -541,6 +577,12 @@ public:
 
 private:
     ttnn::Tensor fast_slot_map_, fast_eligibility_, fast_picks_out_;
+
+    void check_roles(const MoeDeviceInput& in, const ttnn::Tensor& out) {
+        const int R = r_.shape(out);
+        check_role(in.x, R, kDim, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+        check_role(out, R, kDim, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
+    }
 
     void check_x(const MoeInput& in) {
         const auto x = in.x_host();
@@ -1580,4 +1622,283 @@ TEST_CASE("Fast-path Layers: 1-row Decode skips host routing and replays B_L v1;
         Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true}, /*provide_bindings=*/false);
     check_host_path(
         Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = false}, /*provide_bindings=*/true);
+}
+
+namespace {
+
+std::size_t count_prefix(const std::vector<std::string>& calls, const std::string& prefix) {
+    return static_cast<std::size_t>(
+        std::count_if(calls.begin(), calls.end(), [&](const std::string& c) { return c.starts_with(prefix); }));
+}
+
+void run_decode_one(LayerStack& stack, RecordingMoeHook& moe, Recorder& rec, std::uint32_t seed, Logits logits) {
+    const auto t = tokens(1, seed);
+    rec.R = 32;
+    rec.rows = 1;
+    rec.x = embedding_rows(t);
+    rec.calls.clear();
+    moe.last_fast_mask = 0;
+    stack.run(Step{.mode = Mode::Decode, .tokens = t, .start_pos = stack.position(), .logits = logits});
+}
+
+}  // namespace
+
+TEST_CASE("Fused captures and unified replay: U_L0, Engram upload, U_rest sequence, both head variants") {
+    Recorder rec;
+    RecordingMoeHook moe(rec);
+    RecordingEngramHook engram(rec);
+    for (int l = 0; l < kLayers; ++l) {
+        moe.fast_layers.insert(l);
+    }
+    std::unique_ptr<LayerStack> stack = open_identity(
+        device(),
+        model(),
+        Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true},
+        moe,
+        &engram,
+        std::vector<int>{},
+        false);
+    const auto& stats = dense_testing::trace_stats(*stack);
+    CHECK(stats.bytes.size() == 125);
+    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_L0, .layer = 0}));
+    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_rest, .layer = 40}));
+    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_rest, .layer = 40, .variant = 1}));
+    for (int l : {0, 1, 39}) {
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = l, .variant = 1}));
+    }
+    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::B, .layer = 0}));
+    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::B, .layer = 0, .variant = 1}));
+
+    ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+    dense_testing::set_breakdown(*stack, &bd);
+    auto* head = dynamic_cast<IdentityHead*>(&ttiom::dense::detail::program(*stack, 32).head());
+    REQUIRE(head != nullptr);
+    // Greedy head variant 0.
+    {
+        run_decode_one(*stack, moe, rec, 800, Logits::None);
+        CHECK(
+            dense_testing::last_step_sequence(*stack) ==
+            std::vector<std::string>{"U_L0", "engram.upload(1)", "U_rest"});
+        CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
+        CHECK(count_prefix(rec.calls, "moe.device_routed ") == kLayers);
+        CHECK(count_prefix(rec.calls, "moe.route ") == 0);
+        CHECK(count_prefix(rec.calls, "moe.cold ") == 0);
+        CHECK(count_prefix(rec.calls, "moe.hot ") == 0);
+        CHECK(std::count(rec.calls.begin(), rec.calls.end(), "moe.enqueue_picks") == 1);
+        CHECK(std::count(rec.calls.begin(), rec.calls.end(), "engram.upload 1") == 1);
+        CHECK_FALSE(head->h_logits());
+    }
+    // Logits head variant 1.
+    {
+        run_decode_one(*stack, moe, rec, 801, Logits::Last);
+        CHECK(
+            dense_testing::last_step_sequence(*stack) ==
+            std::vector<std::string>{"U_L0", "engram.upload(1)", "U_restv1"});
+        CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
+        CHECK(count_prefix(rec.calls, "moe.route ") == 0);
+        CHECK(count_prefix(rec.calls, "moe.cold ") == 0);
+        CHECK(std::count(rec.calls.begin(), rec.calls.end(), "engram.upload 1") == 1);
+        CHECK(head->h_logits());
+    }
+    CHECK(bd.totals().readbacks == 0);
+    dense_testing::set_breakdown(*stack, nullptr);
+    stack.reset();
+}
+
+TEST_CASE("Mixed fast layers: AB_L gating and host->fast / fast->host transitions") {
+    Recorder rec;
+    RecordingMoeHook moe(rec);
+    for (int l : {2, 3, 5}) {
+        moe.fast_layers.insert(l);
+    }
+    std::unique_ptr<LayerStack> stack = open_identity(
+        device(),
+        model(),
+        Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true},
+        moe,
+        nullptr,
+        std::vector<int>{},
+        false);
+    CHECK(dense_testing::trace_stats(*stack).bytes.size() == 83);
+    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 3, .variant = 1}));
+    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 2, .variant = 1}));
+    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 5, .variant = 1}));
+    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_L0, .layer = 0}));
+
+    ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+    dense_testing::set_breakdown(*stack, &bd);
+    run_decode_one(*stack, moe, rec, 810, Logits::None);
+    std::vector<std::string> want;
+    for (int l = 0; l < kLayers; ++l) {
+        if (l == 3) {
+            want.push_back("AB_3");
+        } else if (moe.fast_layers.contains(l)) {
+            want.push_back("A_" + std::to_string(l));
+            want.push_back("B_" + std::to_string(l) + "v1");
+        } else {
+            want.push_back("A_" + std::to_string(l));
+            want.push_back("B_" + std::to_string(l));
+        }
+    }
+    want.push_back("H");
+    CHECK(dense_testing::last_step_sequence(*stack) == want);
+    CHECK(count_prefix(rec.calls, "moe.device_routed 2") == 1);
+    CHECK(count_prefix(rec.calls, "moe.device_routed 3") == 1);
+    CHECK(count_prefix(rec.calls, "moe.device_routed 5") == 1);
+    CHECK(count_prefix(rec.calls, "moe.device_routed ") == 3);
+    CHECK(count_prefix(rec.calls, "moe.route ") == kLayers - 3);
+    CHECK(count_prefix(rec.calls, "moe.cold ") == kLayers - 3);
+    CHECK(count_prefix(rec.calls, "moe.hot ") == 0);
+    std::uint64_t mask = (std::uint64_t{1} << 2) | (std::uint64_t{1} << 3) | (std::uint64_t{1} << 5);
+    CHECK(moe.last_fast_mask == mask);
+    CHECK(bd.totals().readbacks == static_cast<std::uint64_t>(kLayers - 3));
+    dense_testing::set_breakdown(*stack, nullptr);
+    stack.reset();
+}
+
+TEST_CASE("Verify mode keeps staged A/B, eager keeps A/B, PointSink and multi-row stay host") {
+    // 1. Verify mode: all 40 fast, staged A_L + readback + verify + B_L v1, no AB/U replay.
+    {
+        Recorder rec;
+        RecordingMoeHook moe(rec);
+        for (int l = 0; l < kLayers; ++l) {
+            moe.fast_layers.insert(l);
+        }
+        moe.init_fast_tensors();
+        std::unique_ptr<LayerStack> stack = open_identity(
+            device(),
+            model(),
+            Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true, .moe_fast_path_verify = true},
+            moe,
+            nullptr,
+            std::vector<int>{},
+            false);
+        ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        dense_testing::set_breakdown(*stack, &bd);
+        run_decode_one(*stack, moe, rec, 820, Logits::None);
+        const auto& seq = dense_testing::last_step_sequence(*stack);
+        REQUIRE(seq.size() == 2 * kLayers + 1);
+        for (int l = 0; l < kLayers; ++l) {
+            CHECK(seq[static_cast<std::size_t>(2 * l)] == "A_" + std::to_string(l));
+            CHECK(seq[static_cast<std::size_t>(2 * l + 1)] == "B_" + std::to_string(l) + "v1");
+        }
+        CHECK(seq.back() == "H");
+        CHECK(dense_testing::fast_path_verified_layers(*stack) == kLayers);
+        CHECK(count_prefix(rec.calls, "moe.device_routed ") == kLayers);
+        CHECK(count_prefix(rec.calls, "moe.route ") == 0);
+        CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
+        CHECK(bd.totals().readbacks == static_cast<std::uint64_t>(kLayers));
+        dense_testing::set_breakdown(*stack, nullptr);
+        stack.reset();
+    }
+    // 2. Eager all-fast: no AB/U replay, A_L + B_L v1 eager.
+    {
+        Recorder rec;
+        RecordingMoeHook moe(rec);
+        for (int l = 0; l < kLayers; ++l) {
+            moe.fast_layers.insert(l);
+        }
+        std::unique_ptr<LayerStack> stack = open_identity(
+            device(),
+            model(),
+            Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true},
+            moe,
+            nullptr,
+            std::vector<int>{},
+            false);
+        dense_testing::set_replay(*stack, false);
+        run_decode_one(*stack, moe, rec, 821, Logits::None);
+        const auto& seq = dense_testing::last_step_sequence(*stack);
+        REQUIRE(seq.size() == 2 * kLayers + 1);
+        CHECK(seq.front() == "A_0");
+        CHECK(seq[1] == "B_0v1");
+        CHECK(seq.back() == "H");
+        CHECK(count_prefix(rec.calls, "moe.device_routed ") == kLayers);
+        CHECK(count_prefix(rec.calls, "moe.route ") == 0);
+        dense_testing::set_replay(*stack, true);
+        stack.reset();
+    }
+    // 3. PointSink and multi-row Prefill force the host path on every layer.
+    {
+        Recorder rec;
+        RecordingMoeHook moe(rec);
+        for (int l = 0; l < kLayers; ++l) {
+            moe.fast_layers.insert(l);
+        }
+        std::unique_ptr<LayerStack> stack = open_identity(
+            device(),
+            model(),
+            Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true},
+            moe,
+            nullptr,
+            std::vector<int>{},
+            false);
+        ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        dense_testing::set_breakdown(*stack, &bd);
+        {
+            RecordingSink sink(*stack, 32, true);
+            dense_testing::set_point_sink(*stack, &sink);
+            run_decode_one(*stack, moe, rec, 822, Logits::None);
+            dense_testing::set_point_sink(*stack, nullptr);
+            const auto& seq = dense_testing::last_step_sequence(*stack);
+            REQUIRE(seq.size() == 2 * kLayers + 1);
+            CHECK(seq.front() == "A_0");
+            CHECK(seq[1] == "B_0");
+            CHECK(seq.back() == "H");
+            CHECK(count_prefix(rec.calls, "moe.device_routed ") == 0);
+            CHECK(count_prefix(rec.calls, "moe.route ") == kLayers);
+            CHECK(count_prefix(rec.calls, "moe.cold ") == kLayers);
+            CHECK(count_prefix(rec.calls, "moe.hot ") == kLayers);
+            CHECK(moe.last_fast_mask == 0);
+        }
+        {
+            const auto t4 = tokens(4, 823);
+            rec.R = 32;
+            rec.rows = 4;
+            rec.x = embedding_rows(t4);
+            rec.calls.clear();
+            const auto before = bd.totals();
+            stack->run(
+                Step{.mode = Mode::Prefill, .tokens = t4, .start_pos = stack->position(), .logits = Logits::None});
+            const auto delta = bd.totals() - before;
+            CHECK(count_prefix(rec.calls, "moe.device_routed ") == 0);
+            CHECK(count_prefix(rec.calls, "moe.route ") == kLayers);
+            CHECK(delta.readbacks == static_cast<std::uint64_t>(kLayers));
+            CHECK(moe.last_fast_mask == 0);
+            CHECK(dense_testing::last_step_sequence(*stack).front() == "A_0");
+            CHECK(dense_testing::last_step_sequence(*stack).back() == "H");
+        }
+        dense_testing::set_breakdown(*stack, nullptr);
+        stack.reset();
+    }
+}
+
+TEST_CASE("All-host: no fused captures, ordinary A/B/H sequence") {
+    Recorder rec;
+    RecordingMoeHook moe(rec);
+    std::unique_ptr<LayerStack> stack = open_identity(
+        device(),
+        model(),
+        Config{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true},
+        moe,
+        nullptr,
+        std::vector<int>{},
+        false);
+    CHECK(dense_testing::trace_stats(*stack).bytes.size() == 82);
+    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 1}));
+    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_L0, .layer = 0}));
+    run_decode_one(*stack, moe, rec, 830, Logits::None);
+    std::vector<std::string> want;
+    for (int l = 0; l < kLayers; ++l) {
+        want.push_back("A_" + std::to_string(l));
+        want.push_back("B_" + std::to_string(l));
+    }
+    want.push_back("H");
+    CHECK(dense_testing::last_step_sequence(*stack) == want);
+    CHECK(count_prefix(rec.calls, "moe.device_routed ") == 0);
+    CHECK(count_prefix(rec.calls, "moe.route ") == kLayers);
+    CHECK(count_prefix(rec.calls, "moe.cold ") == kLayers);
+    CHECK(count_prefix(rec.calls, "moe.hot ") == 0);
+    CHECK(moe.last_fast_mask == 0);
+    stack.reset();
 }

@@ -146,6 +146,7 @@ public:
     // std::logic_error before that layer's cold().
     void cold_sum(const dense::MoeInput&) override;
     void combine(const dense::MoeDeviceInput&, ttnn::Tensor& out) override;
+    void copy_hot(const dense::MoeDeviceInput&, ttnn::Tensor& out) override;
     void end(const dense::Step&) override;
     void commit(int session, int rows) override;
     // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): fast_layer(), the device tensors of slot_map/eligibility/picks_out

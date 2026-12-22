@@ -23,6 +23,7 @@
 namespace ttiom::models::qwen4 {
 
 Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
+    shape_(shape),
     recipe_(recipe),
     last_(recipe.args().num_hidden_layers - 1),
     b_(shape.device, shape.R, shape.R == 32 && recipe.gr_fused()),
@@ -147,11 +148,15 @@ bool Program::qsa_layer(int layer) const {
 
 // The ttiom.stage.<slot> Tracy zones name the ops a stage issues (docs/PERF.md § Segment profiles); the segments run
 // only eagerly and at capture, never on a replay.
-void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) {
+void Program::ffn_tail_impl(int layer, dense::SegmentHooks& hooks, bool fast) {
     const bool routed_in_l1 = env_.gr_fused && env_.R == 32 && b_.routed_l1.has_value() &&
                               b_.handoff.routed_writes_l1 && !env_.gr_points_active();
     if (!routed_in_l1) {
-        hooks.moe_combine(layer, b_.routed);
+        if (fast) {
+            hooks.moe_copy_hot(layer, b_.routed);
+        } else {
+            hooks.moe_combine(layer, b_.routed);
+        }
         env_.point("routed.out", layer, b_.routed);
     }
     if (!(env_.gr_fused && env_.R == 32 && !env_.gr_points_active())) {
@@ -168,10 +173,16 @@ void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) {
     env_.point("out", layer, b_.streams);
 }
 
-void Program::segment_a(int layer, dense::SegmentHooks& hooks) {
+void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(layer, hooks, /*fast=*/false); }
+
+void Program::ffn_tail_fast(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(layer, hooks, /*fast=*/true); }
+
+void Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks) {
     if (layer == 0) {
         ZoneScopedN("ttiom.stage.embed");
         dense::expand_embedding(b_.e0, b_.streams);
+    } else if (fast) {
+        ffn_tail_fast(layer - 1, hooks);
     } else {
         ffn_tail(layer - 1, hooks);
     }
@@ -204,8 +215,20 @@ void Program::segment_a(int layer, dense::SegmentHooks& hooks) {
     }
     {
         ZoneScopedN("ttiom.stage.router");
-        slots_.router->run(layer);  // staging = ffn_x ‖ probabilities
+        if (fast) {
+            slots_.router->run_fast(layer);  // probs and route_topk, no staging copies
+        } else {
+            slots_.router->run(layer);  // staging = ffn_x ‖ probabilities
+        }
     }
+}
+
+void Program::segment_a(int layer, dense::SegmentHooks& hooks) { segment_prefix(layer, /*fast=*/false, hooks); }
+
+void Program::segment_ab(int layer, dense::SegmentHooks& hooks) {
+    segment_prefix(layer, /*fast=*/true, hooks);
+    shape_.variant = 1;
+    segment_b(layer, hooks);
 }
 
 void Program::segment_b_shared(int layer) {
@@ -221,6 +244,8 @@ void Program::segment_b(int layer, dense::SegmentHooks& hooks) {
 }
 
 void Program::ffn_tail_last(dense::SegmentHooks& hooks) { ffn_tail(last_, hooks); }
+
+void Program::ffn_tail_fast_last(dense::SegmentHooks& hooks) { ffn_tail_fast(last_, hooks); }
 
 void Program::head_only() {
     {

@@ -50,6 +50,8 @@ public:
     }
     int head_row() const { return head_row_; }
     void segment_a(int layer, dense::SegmentHooks&);
+    // Fused fast-path capture body: the layer's prefix with the fast router, then segment B at variant 1.
+    void segment_ab(int layer, dense::SegmentHooks&);
     void segment_b(int layer, dense::SegmentHooks&);
     // Split B_L for non-replayed chunk steps: shared_expert reads only ffn_x and writes shared_y, so it can enqueue
     // before host routing while moe_hot enqueues after moe.route writes the Hot pick tables.
@@ -59,6 +61,10 @@ public:
     // Split H for Prefill Sweeps with drafter_fill: ffn_tail_last runs per chunk (forming streams for DrafterPrefill),
     // head_only runs on the last chunk only.
     void ffn_tail_last(dense::SegmentHooks&);
+    // Fast FFN tail: the ordinary tail except that the Cold combine is replaced by copy_hot (or skipped under the L1
+    // handoff, which already wrote routed_l1).
+    void ffn_tail_fast(int layer, dense::SegmentHooks&);
+    void ffn_tail_fast_last(dense::SegmentHooks&);
     void head_only();
     dense::RouterStage& router(int /*layer*/) { return *slots_.router; }
     dense::HeadStage& head() { return *slots_.head; }
@@ -79,7 +85,10 @@ private:
     bool engram_layer(int layer) const;
     bool qsa_layer(int layer) const;
     void ffn_tail(int layer, dense::SegmentHooks&);  // layer's, in segment A of the next layer or H
+    void ffn_tail_impl(int layer, dense::SegmentHooks&, bool fast);
+    void segment_prefix(int layer, bool fast, dense::SegmentHooks&);
 
+    dense::ShapeEnv& shape_;  // the Runtime's per-step fields; env_.shape refers to it
     Recipe& recipe_;
     int last_;  // the last layer
     Buffers b_;

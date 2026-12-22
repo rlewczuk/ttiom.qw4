@@ -573,6 +573,13 @@ ttiom_add_test(NAME qwen4_fast_path_mixed COMMAND test_qwen4_fast_path --test-ca
                LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL)
 ttiom_add_test(NAME qwen4_fast_path_ud COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_ud
                LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL TTIOM_QWEN4_UNSLOTH_DIR)
+# qwen4_fast_path_drafter (case qwen4_fast_path_drafter): spec 3 (Drafter with drafter_fill) + moe.fast_path=true
+# opens all-hot: 129 captures (125 backbone/fallback + D_A, D_Bv1, D_H, D_F), 1.5x allocated <= 150 MiB within the
+# 256 MiB region. Run alone, TTIOM_MODEL set (drafter: TTIOM_DRAFTER or the default unsloth BF16 set):
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 600 -- ctest --test-dir build -R '^qwen4_fast_path_drafter$'
+ttiom_add_test(NAME qwen4_fast_path_drafter COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_drafter
+               LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL)
 
 # KV-POLICY: Qwen's Session state KV I/O (src/model/dense/kv_io.*, session_state.cpp) on a loaded Recipe of
 # layers {1, 3} with the Engram (all three state parts, ≈ 200 MB of weights), C 8,192 (plan Decisions 1, 2).

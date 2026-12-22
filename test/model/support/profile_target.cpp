@@ -88,7 +88,8 @@ ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMo
         .qsa_fused = o.qsa_fused,
         .qsa_score_fp32 = o.qsa_score_fp32,
         .gdn_fuse = o.gdn_fuse,
-        .moe_fused_experts = o.fused_experts};
+        .moe_fused_experts = o.fused_experts,
+        .moe_fast_path = true};
     fo.moe = [&](const GgufSet& model) -> ttiom::dense::MoeHook& {
         // GR's moe_shape() from a host-only Recipe (no load), as qwen4_moe_all_hot.
         const ttiom::moe::MoeShape shape = q::Recipe(model, ttiom::dense::Config{}, q::Precision{}).moe_shape();
@@ -97,6 +98,7 @@ ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMo
             moe::write_uniform_profile(o.out / "qwen4-uniform.profile", shape.backbone_layers, shape.experts, shape.k);
         mo.moe.breakdown = o.breakdown;
         mo.moe.fused_experts = o.fused_experts;
+        mo.moe.fast_path = true;
         kit_ = moe::kit_or_skip(model, shape, mo);
         experts_ = shape.experts;
         hook.wrap(kit_->step());

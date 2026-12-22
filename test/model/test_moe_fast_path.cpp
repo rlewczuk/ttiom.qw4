@@ -13,8 +13,10 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -54,6 +56,17 @@ constexpr int kPrompt256k = 260'096;  // 127 chunks of 2,048
 
 enum class PlacementKind { all_hot, mixed, ud };
 
+constexpr const char* kDefaultDrafterGguf =
+    "/nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF/BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf";
+
+std::filesystem::path drafter_gguf_path() {
+    if (const char* env = std::getenv("TTIOM_DRAFTER");
+        env != nullptr && env[0] != '\0') {  // NOLINT(concurrency-mt-unsafe)
+        return env;
+    }
+    return kDefaultDrafterGguf;
+}
+
 struct StackSpec {
     std::optional<std::filesystem::path> model_path{};
     PlacementKind kind = PlacementKind::all_hot;
@@ -61,10 +74,15 @@ struct StackSpec {
     int chunk_tokens = kChunk;
     bool fast_path = false;
     bool verify = false;
+    std::optional<bool> fused_experts{};
+    bool head_none_last = false;
+    bool drafter = false;       // spec 3: open the Drafter GgufSet alongside the Backbone
+    bool drafter_fill = false;  // dense::Config::drafter_fill (D_F capture)
 };
 
 struct FastStack {
     std::unique_ptr<ttiom::test::TempDir> tmp;
+    std::unique_ptr<ttiom::GgufSet> drafter_gguf;  // outlives FullStack and MoeStepKit
     std::unique_ptr<moe::MoeStepKit> kit;
     std::unique_ptr<t::FullStack> full;
 };
@@ -72,6 +90,14 @@ struct FastStack {
 std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
     auto fs = std::make_unique<FastStack>();
     fs->tmp = std::make_unique<ttiom::test::TempDir>();
+    if (spec.drafter) {
+        const std::filesystem::path p = drafter_gguf_path();
+        if (!std::filesystem::is_regular_file(p)) {
+            std::cerr << "skipped: no drafter GGUF at " << p.string() << "\n";
+            std::exit(77);
+        }
+        fs->drafter_gguf = std::make_unique<ttiom::GgufSet>(p);
+    }
     auto* raw = fs.get();
     t::FullStackOptions fo{
         .sessions = 1,
@@ -84,8 +110,12 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
     }
     fo.moe_fast_path = spec.fast_path;
     fo.moe_fast_path_verify = spec.verify;
+    fo.moe_fused_experts = spec.fused_experts;
+    fo.drafter = fs->drafter_gguf.get();
+    fo.drafter_fill = spec.drafter_fill;
     fo.moe = [raw, spec](const ttiom::GgufSet& model) -> ttiom::dense::MoeHook& {
-        const ttiom::moe::MoeShape shape = q::Recipe(model, ttiom::dense::Config{}, q::Precision{}).moe_shape();
+        const ttiom::moe::MoeShape shape =
+            q::moe_shape(q::Qwen4Args::from_gguf(model), raw->drafter_gguf != nullptr ? 1 : 0);
         moe::MoeStepOptions mo;
         if (spec.kind == PlacementKind::all_hot) {
             mo.placement.profile.shipped = moe::write_uniform_profile(
@@ -93,9 +123,13 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
         } else if (spec.kind == PlacementKind::mixed) {
             mo.placement.profile.shipped = moe::write_uniform_profile(
                 raw->tmp->path("fast-path-mixed.profile"), shape.backbone_layers, shape.experts, shape.k);
+            // Consecutive Fast-path Layers (256 slots) 2..4 and 6..7 between partial host layers (224 slots): both
+            // transitions (host->fast at 2 and 6, fast->host at 5), consecutive AB_L (3, 4, 7), and nonzero Cold
+            // picks on the partial layers.
             std::vector<std::vector<int>> hot(static_cast<std::size_t>(shape.backbone_layers));
             for (int l = 0; l < shape.backbone_layers; ++l) {
-                const int slots = l < 20 ? shape.experts : 224;
+                const bool fast = l >= 2 && l <= 4 || l == 6 || l == 7;
+                const int slots = fast ? shape.experts : 224;
                 hot[static_cast<std::size_t>(l)].resize(static_cast<std::size_t>(slots));
                 for (int e = 0; e < slots; ++e) {
                     hot[static_cast<std::size_t>(l)][static_cast<std::size_t>(e)] = e;
@@ -115,6 +149,10 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
             }
         }
         mo.moe.fast_path = spec.fast_path;
+        mo.moe.drafter = raw->drafter_gguf.get();
+        if (spec.fused_experts.has_value()) {
+            mo.moe.fused_experts = *spec.fused_experts;
+        }
         mo.learn_profile = true;
         raw->kit = moe::kit_or_skip(model, shape, mo);
         return raw->kit->step();
@@ -124,6 +162,28 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
         throw std::logic_error("fast-path test: the MoE hook factory was not called");
     }
     fs->kit->step().load_initial_experts(true);
+    const ttiom::dense::TraceStats& stats = fs->full->traces();
+    if (spec.fast_path) {
+        stats.print(std::cout);
+        std::cout << (spec.kind == PlacementKind::mixed ? "mixed"
+                      : spec.kind == PlacementKind::ud  ? "ud"
+                                                        : "all-hot")
+                  << " captures: " << stats.bytes.size() << " segments, total " << stats.total_bytes << " B, region "
+                  << stats.region_bytes << " B\n";
+        if (spec.kind == PlacementKind::mixed) {
+            CHECK(stats.bytes.size() == 85);
+        } else if (spec.kind == PlacementKind::all_hot) {
+            // Spec 3 (Drafter with drafter_fill) adds D_A, D_Bv1, D_H and D_F to the 125 backbone/fallback captures.
+            const std::size_t drafter_segments = spec.drafter ? (spec.drafter_fill ? 4U : 3U) : 0U;
+            CHECK(stats.bytes.size() == 125 + drafter_segments);
+        }
+        // AC6: 1.5x allocated is at most 90 MiB at spec 0 and 150 MiB at spec 3 (within the 256 MiB region).
+        if (spec.kind == PlacementKind::all_hot) {
+            const double budget_mib = spec.drafter ? 150.0 : 90.0;
+            CHECK(static_cast<double>(stats.total_bytes) * 1.5 <= budget_mib * 1024.0 * 1024.0);
+        }
+    }
+    CHECK(3 * stats.total_bytes <= 2 * stats.region_bytes);
     return fs;
 }
 
@@ -223,7 +283,21 @@ DecodeRecord run_decode(
         }
         rec.fed[ui] = tok;
         const std::array<std::int32_t, 1> tokens{tok};
-        stack.run(Step{.mode = Mode::Decode, .tokens = tokens, .start_pos = base_pos + i, .logits = Logits::Last});
+        const bool last_none = spec.head_none_last && i == steps - 1;
+        stack.run(Step{
+            .mode = Mode::Decode,
+            .tokens = tokens,
+            .start_pos = base_pos + i,
+            .logits = last_none ? Logits::None : Logits::Last});
+        if (spec.fast_path && !spec.verify && spec.kind == PlacementKind::all_hot) {
+            CHECK(
+                ttiom::dense::testing::last_step_sequence(stack) ==
+                (last_none ? std::vector<std::string>{"U_L0", "engram.upload(1)", "U_rest"}
+                           : std::vector<std::string>{"U_L0", "engram.upload(1)", "U_restv1"}));
+        }
+        if (last_none) {
+            continue;
+        }
         const std::span<const float> logits = stack.logits();
         REQUIRE(logits.size() == static_cast<std::size_t>(kVocab));
         const std::int32_t top1 = argmax_logits(logits);
@@ -286,6 +360,16 @@ TEST_CASE("qwen4_fast_path_8k") {
         REQUIRE(got.profile[static_cast<std::size_t>(l)].size() == static_cast<std::size_t>(kExperts));
         CHECK(got.profile[static_cast<std::size_t>(l)] == ref.profile[static_cast<std::size_t>(l)]);
     }
+    // Non-verify unified decode: 256 greedy tokens bitwise, U_L0 / U_restv1 sequence, L1 handoff.
+    const StackSpec unver_spec{
+        .context_length = 131'072, .chunk_tokens = kChunk, .fast_path = true, .verify = false, .head_none_last = true};
+    const DecodeRecord unver = run_decode(unver_spec, prompt, kGreedyTokens + 1, kGreedyTokens, &ref);
+    for (int i = 0; i < kGreedyTokens; ++i) {
+        const auto ui = static_cast<std::size_t>(i);
+        CAPTURE(i);
+        CHECK(unver.hashes[ui] == ref.hashes[ui]);
+        CHECK(unver.sampled[ui] == ref.sampled[ui]);
+    }
 }
 
 TEST_CASE("qwen4_fast_path_256k") {
@@ -301,6 +385,16 @@ TEST_CASE("qwen4_fast_path_256k") {
         if (i < kGreedyTokens) {
             CHECK(got.sampled[ui] == ref.sampled[ui]);
         }
+    }
+    // Non-verify unified decode: 256 greedy tokens bitwise at 256K, sequence U_L0 / U_restv1.
+    const StackSpec unver_spec{
+        .context_length = 262'144, .chunk_tokens = kChunk, .fast_path = true, .verify = false, .head_none_last = true};
+    const DecodeRecord unver = run_decode(unver_spec, prompt, kGreedyTokens + 1, kGreedyTokens, &ref);
+    for (int i = 0; i < kGreedyTokens; ++i) {
+        const auto ui = static_cast<std::size_t>(i);
+        CAPTURE(i);
+        CHECK(unver.hashes[ui] == ref.hashes[ui]);
+        CHECK(unver.sampled[ui] == ref.sampled[ui]);
     }
 }
 
@@ -347,13 +441,36 @@ TEST_CASE("qwen4_fast_path_mixed") {
                 for (int l = 0; l < kLayers; ++l) {
                     CAPTURE(l);
                     const bool is_fast = fs->kit->step().fast_layer(l);
-                    CHECK(is_fast == (l < 20));
+                    const bool want = (l >= 2 && l <= 4) || l == 6 || l == 7;
+                    CHECK(is_fast == want);
                     fast_layers += is_fast ? 1 : 0;
                 }
-                CHECK(fast_layers == 20);
-                CHECK(
-                    ttiom::dense::testing::fast_path_verified_layers(stack) ==
-                    static_cast<std::uint64_t>(20 * (i + 1)));
+                CHECK(fast_layers == 5);
+                if (spec.verify) {
+                    CHECK(
+                        ttiom::dense::testing::fast_path_verified_layers(stack) ==
+                        static_cast<std::uint64_t>(5 * (i + 1)));
+                } else {
+                    const auto& seq = ttiom::dense::testing::last_step_sequence(stack);
+                    const auto pos = [&](const std::string& name) { return std::find(seq.begin(), seq.end(), name); };
+                    CHECK(pos("AB_3") != seq.end());
+                    CHECK(pos("AB_4") != seq.end());
+                    CHECK(pos("AB_7") != seq.end());
+                    CHECK(pos("AB_2") == seq.end());
+                    CHECK(pos("AB_6") == seq.end());
+                    CHECK(pos("U_L0") == seq.end());
+                    CHECK(pos("A_2") < pos("B_2v1"));
+                    CHECK(pos("B_2v1") < pos("AB_3"));
+                    CHECK(pos("AB_4") < pos("A_5"));
+                    CHECK(pos("A_6") < pos("B_6v1"));
+                    CHECK(pos("B_6v1") < pos("AB_7"));
+                    CHECK(ttiom::dense::testing::has_trace(
+                        stack, {.kind = ttiom::dense::SegmentId::Kind::AB, .layer = 3, .variant = 1}));
+                    CHECK_FALSE(ttiom::dense::testing::has_trace(
+                        stack, {.kind = ttiom::dense::SegmentId::Kind::AB, .layer = 2, .variant = 1}));
+                    CHECK_FALSE(ttiom::dense::testing::has_trace(
+                        stack, {.kind = ttiom::dense::SegmentId::Kind::U_L0, .layer = 0}));
+                }
             }
         }
         out.total = fs->kit->step().counters();
@@ -382,6 +499,71 @@ TEST_CASE("qwen4_fast_path_mixed") {
         REQUIRE(got.profile[static_cast<std::size_t>(l)].size() == static_cast<std::size_t>(kExperts));
         CHECK(got.profile[static_cast<std::size_t>(l)] == ref.profile[static_cast<std::size_t>(l)]);
     }
+    // Non-verify fused transitions with nonzero Cold picks, both handoff modes (fused_experts true/false): AB_L and
+    // A_L selections, no stale Cold reuse, logits bitwise against host routing.
+    for (const bool fused : {true, false}) {
+        CAPTURE(fused);
+        const StackSpec host_spec{
+            .kind = PlacementKind::mixed,
+            .context_length = 8'192,
+            .chunk_tokens = kChunk,
+            .fast_path = false,
+            .verify = false,
+            .fused_experts = fused};
+        const StackSpec trace_spec{
+            .kind = PlacementKind::mixed,
+            .context_length = 8'192,
+            .chunk_tokens = kChunk,
+            .fast_path = true,
+            .verify = false,
+            .fused_experts = fused};
+        const Run host = run_sequence(host_spec, false);
+        const Run fused_run = run_sequence(trace_spec, true);
+        REQUIRE(fused_run.logits.size() == host.logits.size());
+        for (std::size_t i = 0; i < host.logits.size(); ++i) {
+            CAPTURE(i);
+            REQUIRE(fused_run.logits[i].size() == host.logits[i].size());
+            CHECK(
+                std::memcmp(fused_run.logits[i].data(), host.logits[i].data(), host.logits[i].size() * sizeof(float)) ==
+                0);
+        }
+        CHECK(fused_run.total.host_picks + fused_run.total.offline_picks > 0);
+        check_counters_equal(fused_run.total, host.total, /*compare_stall=*/false);
+        check_counters_equal(fused_run.session, host.session, /*compare_stall=*/false);
+        for (int l = 0; l < kLayers; ++l) {
+            CAPTURE(l);
+            CHECK(fused_run.profile[static_cast<std::size_t>(l)] == host.profile[static_cast<std::size_t>(l)]);
+        }
+    }
+}
+
+TEST_CASE("qwen4_fast_path_drafter") {
+    // Plan step 5 / AC6: spec 3 (Drafter with drafter_fill) + moe.fast_path=true captures the full inventory:
+    // 125 backbone/fallback segments + Drafter D_A, D_Bv1, D_H, D_F = 129, with 1.5x allocated <= 150 MiB within the
+    // 256 MiB region. open_stack prints the inventory and asserts the count and both bounds.
+    const StackSpec spec{.fast_path = true, .drafter = true, .drafter_fill = true};
+    auto fs = open_stack(spec);
+    const ttiom::dense::TraceStats& stats = fs->full->traces();
+    CHECK(stats.region_bytes == (std::size_t{256} << 20));
+    CHECK(stats.bytes.size() == 129);
+    std::size_t ab = 0, unified = 0, drafter = 0;
+    for (const auto& [id, bytes] : stats.bytes) {
+        CHECK(bytes > 0);
+        switch (id.kind) {
+            case ttiom::dense::SegmentId::Kind::AB: ++ab; break;
+            case ttiom::dense::SegmentId::Kind::U_L0:
+            case ttiom::dense::SegmentId::Kind::U_rest: ++unified; break;
+            case ttiom::dense::SegmentId::Kind::D_A:
+            case ttiom::dense::SegmentId::Kind::D_B:
+            case ttiom::dense::SegmentId::Kind::D_H:
+            case ttiom::dense::SegmentId::Kind::D_F: ++drafter; break;
+            default: break;
+        }
+    }
+    CHECK(ab == 40);
+    CHECK(unified == 3);
+    CHECK(drafter == 4);
+    CHECK(3 * stats.total_bytes <= 2 * stats.region_bytes);
 }
 
 TEST_CASE("qwen4_fast_path_ud") {

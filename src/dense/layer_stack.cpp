@@ -179,6 +179,8 @@ struct Runtime {
     Shape* last_shape = nullptr;
     int last_first_row = 0;  // the row of last_step where last_shape's tables start: a sweep's last chunk's
     bool replay_on = true;
+    bool recording_sequence = false;
+    std::vector<std::string> step_sequence;   // last run's segment names and Engram upload markers
     std::function<void(int)> segment_b_hook;  // test-only: before segment_b_shared on overlapped chunk steps
     std::vector<Step> chunk_steps;  // a sweep's chunk steps for its program's tables: views of its Step, that call only
     class DrafterImpl;
@@ -226,6 +228,11 @@ struct Runtime {
     void reset(int s);
     void restore(int s, std::int64_t R, std::span<const std::byte> point, std::uint32_t source);
     void write_e0(Shape&, std::span<const std::int32_t> tokens);
+    void record_upload(int layer) {
+        if (recording_sequence) {
+            step_sequence.push_back("engram.upload(" + std::to_string(layer) + ")");
+        }
+    }
     // Readback L1 of the `rows` staged rows: their scores only at the chunk shape from kScoresReadRows rows on (x
     // then on first use, moe_input), else the whole rows.
     void read_staging(Shape&, int rows);
@@ -415,12 +422,31 @@ void Runtime::capture() {
             ops::read_tile_rows(sp->program->buffers().streams, keep_pending_maps.at(sp->R), pr, 0);
         }
     }
+    // Structural support for the fused captures: enabled fast path, usable device bindings and more than one B
+    // variant. AB_L is captured where layer L and its predecessor are both structurally fast; the unified pieces where
+    // all layers are and every configured Engram layer is layer 1 or absent.
+    const int n_layers = moe_shape.backbone_layers;
+    std::vector<bool> fast_struct(static_cast<std::size_t>(n_layers), false);
+    if (config.moe_fast_path) {
+        for (int L = 0; L < n_layers; ++L) {
+            fast_struct[static_cast<std::size_t>(L)] = moe.fast_path_bindings(L).has_value() && moe.variants(L) > 1;
+        }
+    }
+    const auto fstruct = [fast_struct](int layer) {
+        return layer >= 0 && static_cast<std::size_t>(layer) < fast_struct.size() &&
+               fast_struct[static_cast<std::size_t>(layer)];
+    };
+    const bool unified_capture =
+        std::all_of(fast_struct.begin(), fast_struct.end(), [](bool v) { return v; }) &&
+        std::all_of(engram_layers.begin(), engram_layers.end(), [](int layer) { return layer == 1; });
     traces.capture(
         [&](SegmentId id) { segment(s, id); },
         [&](int layer) { return devexp::reachable_variants(moe.variants(layer), max_distinct_b); },
         drafter_variants,
         config.drafter_fill,
-        /*h_variants=*/2);
+        /*h_variants=*/2,
+        [fstruct](int layer) { return fstruct(layer) && (layer == 0 || fstruct(layer - 1)); },
+        unified_capture);
     // Warm up the head's eager read_tile_rows on the zero logits: sample enqueues it outside H on fallback.
     s.program->head().warm();
     tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
@@ -569,6 +595,27 @@ void Runtime::segment(Shape& s, SegmentId id) {
         case SegmentId::Kind::A: s.program->segment_a(id.layer, s.hooks); break;
         case SegmentId::Kind::B: s.program->segment_b(id.layer, s.hooks); break;
         case SegmentId::Kind::H: s.program->segment_h(s.hooks); break;
+        case SegmentId::Kind::AB:
+            s.env.variant = 1;
+            s.program->segment_ab(id.layer, s.hooks);
+            break;
+        case SegmentId::Kind::U_L0:
+            s.env.variant = 1;
+            s.env.h_logits = false;
+            s.program->segment_ab(0, s.hooks);
+            break;
+        case SegmentId::Kind::U_rest: {
+            const int h_variant = id.variant;
+            s.env.variant = 1;
+            for (int layer = 1; layer < moe_shape.backbone_layers; ++layer) {
+                s.program->segment_ab(layer, s.hooks);
+            }
+            s.program->ffn_tail_fast_last(s.hooks);
+            s.env.variant = h_variant;
+            s.env.h_logits = h_variant == 1;
+            s.program->head_only();
+            break;
+        }
         case SegmentId::Kind::D_A: drafter_program->segment_a(); break;
         case SegmentId::Kind::D_B: drafter_program->segment_b(s.hooks); break;
         case SegmentId::Kind::D_H: drafter_program->segment_h(s.hooks); break;
@@ -600,6 +647,23 @@ void Runtime::run(const Step& step) {
         engram->begin(step);
     }
     moe.begin(step);
+    step_sequence.clear();
+    recording_sequence = true;
+    struct StopRecording {
+        Runtime& rt;
+        ~StopRecording() { rt.recording_sequence = false; }
+    } stop_recording{*this};
+    const int n_layers = moe_shape.backbone_layers;
+    const bool replay = replays(R, replay_on, sink != nullptr);
+    const bool decode_1row = R == kDecodeRows && rows == 1 && step.mode == Mode::Decode;
+    std::vector<bool> fast_layers(static_cast<std::size_t>(n_layers), false);
+    if (decode_1row && sink == nullptr && config.moe_fast_path) {
+        for (int layer = 0; layer < n_layers; ++layer) {
+            fast_layers[static_cast<std::size_t>(layer)] =
+                moe.is_fast_path(layer) && moe.fast_path_bindings(layer).has_value();
+        }
+    }
+    const int h_variant = (R == kDecodeRows && (step.logits != Logits::None || step.head_logits)) ? 1 : 0;
 
     last_first_row = 0;
     if (rows > R) {
@@ -622,15 +686,51 @@ void Runtime::run(const Step& step) {
         s.env.point("embed", -1, s.program->e0());
 
         // A point sink is the eager mode: its points and runs_layer are host calls inside the segments.
-        const bool replay = replays(R, replay_on, sink != nullptr);
         const bool sync_segments = bd != nullptr && bd->sync_segments();
         const bool overlap_b =
             !replay && R > kDecodeRows && !sync_segments && s.scores.has_value() && rows >= kScoresReadRows;
-        const bool decode_1row = R == kDecodeRows && rows == 1 && step.mode == Mode::Decode;
+        const bool all_fast = std::all_of(fast_layers.begin(), fast_layers.end(), [](bool v) { return v; });
+        const bool engram_at_most_1 =
+            std::all_of(engram_layers.begin(), engram_layers.end(), [](int layer) { return layer == 1; });
+        const SegmentId u_l0{.kind = SegmentId::Kind::U_L0, .layer = 0};
+        const SegmentId u_rest{.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = h_variant};
+        const bool unified = replay && sink == nullptr && config.moe_fast_path && !config.moe_fast_path_verify &&
+                             all_fast && engram_at_most_1 && traces.has(u_l0) && traces.has(u_rest);
         std::uint64_t fast_layers_mask = 0;
-        for (int layer = 0; layer < moe_shape.backbone_layers; ++layer) {
+        if (unified) {
+            run_segment(s, u_l0, replay);
+            if (engram != nullptr && engram_layer(1)) {
+                engram->upload(step, 1);
+                record_upload(1);
+            }
+            run_segment(s, u_rest, replay);
+            for (int layer = 0; layer < n_layers; ++layer) {
+                fast_layers_mask |= std::uint64_t{1} << layer;
+                moe.device_routed(layer);
+            }
+            perf::mark(bd, n_layers - 1, perf::Event::a_next_enqueued);
+        }
+        for (int layer = 0; !unified && layer < n_layers; ++layer) {
+            const bool fast = fast_layers[static_cast<std::size_t>(layer)];
+            const bool prev_fast = layer == 0 || fast_layers[static_cast<std::size_t>(layer - 1)];
+            const SegmentId ab{.kind = SegmentId::Kind::AB, .layer = layer, .variant = 1};
+            if (fast && replay && !config.moe_fast_path_verify && prev_fast && traces.has(ab)) {
+                fast_layers_mask |= std::uint64_t{1} << layer;
+                if (engram_layer(layer)) {
+                    engram->upload(step, layer);
+                    record_upload(layer);
+                }
+                run_segment(s, ab, replay);
+                if (layer > 0) {
+                    perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
+                }
+                moe.device_routed(layer);
+                perf::mark(bd, layer, perf::Event::b_enqueued);
+                continue;
+            }
             if (engram_layer(layer)) {
                 engram->upload(step, layer);
+                record_upload(layer);
             }
             run_segment(s, {.kind = SegmentId::Kind::A, .layer = layer}, replay);
             if (layer > 0) {
@@ -641,9 +741,7 @@ void Runtime::run(const Step& step) {
             // only under Config::moe_fast_path and a present fast_path_bindings(layer), so both gates must hold
             // here too or stale picks and tables would be replayed. A PointSink forces the host path so points run
             // eagerly.
-            const bool fast_path_layer = decode_1row && sink == nullptr && config.moe_fast_path &&
-                                         moe.is_fast_path(layer) && moe.fast_path_bindings(layer).has_value();
-            if (fast_path_layer) {
+            if (fast) {
                 fast_layers_mask |= std::uint64_t{1} << layer;
                 if (config.moe_fast_path_verify) {
                     read_staging(s, rows);
@@ -719,9 +817,10 @@ void Runtime::run(const Step& step) {
             perf::mark(bd, layer, perf::Event::b_enqueued);
             moe.cold(in);
         }
-        const int h_variant = (R == kDecodeRows && (step.logits != Logits::None || step.head_logits)) ? 1 : 0;
-        run_segment(s, {.kind = SegmentId::Kind::H, .layer = moe_shape.backbone_layers, .variant = h_variant}, replay);
-        perf::mark(bd, moe_shape.backbone_layers - 1, perf::Event::a_next_enqueued);
+        if (!unified) {
+            run_segment(s, {.kind = SegmentId::Kind::H, .layer = n_layers, .variant = h_variant}, replay);
+            perf::mark(bd, n_layers - 1, perf::Event::a_next_enqueued);
+        }
         if (fast_layers_mask != 0) {
             moe.enqueue_picks(fast_layers_mask);
         }
@@ -779,8 +878,14 @@ void Runtime::run(const Step& step) {
 
 // Under sync_segments a Finish after every segment, its device time per kind and per layer.
 void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
-    if (id.kind == SegmentId::Kind::H) {
+    if (recording_sequence) {
+        step_sequence.push_back(name(id));
+    }
+    if (id.kind == SegmentId::Kind::H || id.kind == SegmentId::Kind::U_rest) {
+        s.env.variant = id.variant;
         s.env.h_logits = (id.variant == 1);
+    } else if (id.kind == SegmentId::Kind::U_L0) {
+        s.env.h_logits = false;
     }
     perf::Breakdown* bd = config.breakdown;
     const bool sync_segments = bd != nullptr && bd->sync_segments();
@@ -992,6 +1097,7 @@ void Runtime::sweep(const Step& step, Shape& s) {
             }
             if (engram_layer(layer)) {
                 engram->upload(step, layer, ch.first_row, ch.rows);
+                record_upload(layer);
             }
             run_segment(s, {.kind = SegmentId::Kind::A, .layer = layer}, false);
             if (layer > 0) {
@@ -1601,6 +1707,11 @@ void SegmentHooks::moe_combine(int layer, ttnn::Tensor& out) {
     moe_.combine(MoeDeviceInput{.layer = layer, .x = program_.moe_x(), .chunk = env_.chunk}, out);
 }
 
+void SegmentHooks::moe_copy_hot(int layer, ttnn::Tensor& out) {
+    ZoneScopedN("ttiom.stage.moe_copy_hot");
+    moe_.copy_hot(MoeDeviceInput{.layer = layer, .x = program_.moe_x(), .chunk = env_.chunk}, out);
+}
+
 void SegmentHooks::moe_hot(int layer, const ttnn::Tensor* live_rows, bool allow_l1) {
     ZoneScopedN("ttiom.stage.moe_hot");
     const ttnn::Tensor* lr =
@@ -1679,6 +1790,9 @@ const TraceStats& trace_stats(const LayerStack& stack) { return Access::runtime(
 const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack& stack) { return Access::runtime(stack).traces.ids(); }
 bool has_trace(const LayerStack& stack, SegmentId id) { return Access::runtime(stack).traces.has(id); }
 ttnn::MeshTraceId trace_id(const LayerStack& stack, SegmentId id) { return Access::runtime(stack).traces.id(id); }
+const std::vector<std::string>& last_step_sequence(const LayerStack& stack) {
+    return Access::runtime(stack).step_sequence;
+}
 
 }  // namespace testing
 

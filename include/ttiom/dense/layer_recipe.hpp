@@ -36,6 +36,9 @@ public:
 
 class RouterStage : public Stage {
 public:
+    // Capture-time fast router: projection, Shared Expert gate, FP32 softmax and route_topk, without the staging
+    // untilizes and slice writes. The default runs the ordinary router.
+    virtual void run_fast(int layer) { run(layer); }
     // Host: from staging_rows (the readback: rows of fp32 whose last `experts` columns are the scores, the whole
     // staging rows or, at the chunk shape, the scores alone), picks and weights, rows × k each, and rows × A
     // alternates with their weights (route_rows; empty spans: none).
@@ -108,6 +111,8 @@ public:
         moe_(moe), engram_(engram), env_(env), program_(program), engram_layers_(engram_layers) {}
 
     void moe_combine(int layer, ttnn::Tensor& out);  // MoeHook::combine of `layer` into out ([R, dim] fp32)
+    // MoeHook::copy_hot of `layer` into out ([R, dim] fp32): the Hot sum without the Cold add.
+    void moe_copy_hot(int layer, ttnn::Tensor& out);
     // MoeHook::hot of `layer` on the program's moe_x() (or Direct16c L1 when allow_l1 && GR-HANDOFF active).
     void moe_hot(int layer, const ttnn::Tensor* live_rows = nullptr, bool allow_l1 = true);
     // EngramHook::rows(layer, R) of the segment's shape; nullptr when the stack has no Engram hook (tests open

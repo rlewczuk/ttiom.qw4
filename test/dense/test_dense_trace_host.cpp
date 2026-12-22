@@ -74,6 +74,10 @@ TEST_CASE("segment B's variants: B_L is variant 0, the others are named B_Lv<n>;
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::B, .layer = 39, .variant = 2}) == "B_39v2");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::H, .layer = 40}) == "H");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::H, .layer = 40, .variant = 1}) == "Hv1");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::AB, .layer = 7, .variant = 1}) == "AB_7");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U_L0, .layer = 0}) == "U_L0");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U_rest, .layer = 40}) == "U_rest");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U_rest, .layer = 40, .variant = 1}) == "U_restv1");
     for (const SegmentId id : segment_order(kLayers)) {
         CHECK(id.variant == 0);
     }
@@ -192,6 +196,17 @@ TEST_CASE("capture_order: preserves A_0, B_0, ..., H, Hv1 when b_variants return
                        "D_B",
                        "D_Bv1",
                        "D_H"});
+
+    // Fused captures: AB_L only for the gated layers, then U_L0 and U_rest v0/v1 (v1 only with two H variants).
+    CHECK(
+        names(capture_order(
+            3, [](int) { return std::vector<int>{1}; }, {}, false, 2, [](int L) { return L != 1; }, true)) ==
+        std::vector<std::string>{
+            "A_0", "A_1", "A_2", "H", "B_0v1", "B_1v1", "B_2v1", "Hv1", "AB_0", "AB_2", "U_L0", "U_rest", "U_restv1"});
+    CHECK(
+        names(capture_order(
+            2, [](int) { return std::vector<int>{1}; }, {}, false, 1, [](int L) { return L == 0; }, true)) ==
+        std::vector<std::string>{"A_0", "A_1", "H", "B_0v1", "B_1v1", "AB_0", "U_L0", "U_rest"});
 
     // Zero layers (H only).
     CHECK(names(capture_order(0)) == std::vector<std::string>{"H"});

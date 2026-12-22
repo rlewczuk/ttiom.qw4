@@ -95,6 +95,33 @@ public:
 
     void run(int layer) override {
         const auto R = static_cast<std::uint32_t>(env_.R);
+        project(layer);
+        const auto half = static_cast<std::uint32_t>(kWidth / 2), width = static_cast<std::uint32_t>(staging_width());
+        ttnn::experimental::slice_write(ttnn::untilize(x_), staging_x_, {0, 0, 0, 0}, {1, 1, R, kWidth}, {1, 1, 1, 1});
+        ttnn::experimental::slice_write(
+            ttnn::untilize(probs_), staging_, {0, 0, 0, half}, {1, 1, R, width}, {1, 1, 1, 1});
+        route_topk(layer);
+    }
+
+    void run_fast(int layer) override {
+        project(layer);
+        route_topk(layer);
+    }
+
+    void pick(
+        int /*layer*/,
+        std::span<const float> staging_rows,
+        int rows,
+        std::span<std::int32_t> picks,
+        std::span<float> weights,
+        std::span<std::int32_t> alternates,
+        std::span<float> alternate_weights) override {
+        pick_rows(experts_, k_, staging_rows, rows, picks, weights, alternates, alternate_weights, pool_);
+    }
+
+private:
+    // The projection, Shared Expert gate and FP32 softmax, shared by run and run_fast.
+    void project(int layer) {
         ttnn::matmul(
             x_,
             merged_ ? merged_w_.at(layer) : env_.weight(layer, "mlp.gate.weight"),
@@ -115,13 +142,13 @@ public:
         // The maximum subtracted, exp and sum in fp32 (fp32_dest_acc_en).
         ttnn::softmax_in_place(probs_, -1, ttnn::SoftmaxDefaultProgramConfig{}, softmax_, true);
         env_.point("router.probs", layer, probs_);
-        const auto half = static_cast<std::uint32_t>(kWidth / 2), width = static_cast<std::uint32_t>(staging_width());
-        ttnn::experimental::slice_write(ttnn::untilize(x_), staging_x_, {0, 0, 0, 0}, {1, 1, R, kWidth}, {1, 1, 1, 1});
-        ttnn::experimental::slice_write(
-            ttnn::untilize(probs_), staging_, {0, 0, 0, half}, {1, 1, R, width}, {1, 1, 1, 1});
-        // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): compute top-8 picks, slot translation and the G=8 compact
-        // tables on device inside A_L. Eligibility gates every write, so a host-routed layer in the same capture is a
-        // no-op; clear_unused_rows zeroes stale group_weights rows [1, 32) a prior multi-row host step may have left.
+    }
+
+    // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): compute top-8 picks, slot translation and the G=8 compact tables
+    // on device inside A_L. Eligibility gates every write, so a host-routed layer in the same capture is a no-op;
+    // clear_unused_rows zeroes stale group_weights rows [1, 32) a prior multi-row host step may have left.
+    void route_topk(int layer) {
+        const auto R = static_cast<std::uint32_t>(env_.R);
         if (R == kTile && env_.moe_fast_path && env_.moe != nullptr) {
             std::optional<dense::FastPathBindings> b = env_.moe->fast_path_bindings(layer);
             if (b.has_value()) {
@@ -150,18 +177,6 @@ public:
         }
     }
 
-    void pick(
-        int /*layer*/,
-        std::span<const float> staging_rows,
-        int rows,
-        std::span<std::int32_t> picks,
-        std::span<float> weights,
-        std::span<std::int32_t> alternates,
-        std::span<float> alternate_weights) override {
-        pick_rows(experts_, k_, staging_rows, rows, picks, weights, alternates, alternate_weights, pool_);
-    }
-
-private:
     static int staging_width() { return (kWidth / 2) + kExperts; }
 
     // At R 32: pages [first, first + width/32) of out_ as a [1,1,32,width] TILE.

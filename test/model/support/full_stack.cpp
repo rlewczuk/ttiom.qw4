@@ -102,6 +102,10 @@ public:
         log(calls_, "moe.combine", in.layer, rows_of(out));
         inner_.combine(in, out);
     }
+    void copy_hot(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) override {
+        log(calls_, "moe.copy_hot", in.layer, rows_of(out));
+        inner_.copy_hot(in, out);
+    }
     void commit(int session, int rows) override {
         log(calls_, "moe.commit", -1, rows);
         inner_.commit(session, rows);

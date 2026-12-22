@@ -170,6 +170,7 @@ public:
     void cold(const ttiom::dense::MoeInput&) override;
     void cold_sum(const ttiom::dense::MoeInput&) override;
     void combine(const ttiom::dense::MoeDeviceInput&, ttnn::Tensor& out) override;
+    void copy_hot(const ttiom::dense::MoeDeviceInput&, ttnn::Tensor& out) override;
     bool is_fast_path(int layer) const override { return inner_.is_fast_path(layer); }
     void device_routed(int layer) override { inner_.device_routed(layer); }
     const ttnn::Tensor* picks_out_tensor() const override { return inner_.picks_out_tensor(); }

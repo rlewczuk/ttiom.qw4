@@ -392,6 +392,8 @@ void PicksHook::cold_sum(const ttiom::dense::MoeInput& in) { inner_.cold_sum(in)
 
 void PicksHook::combine(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) { inner_.combine(in, out); }
 
+void PicksHook::copy_hot(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) { inner_.copy_hot(in, out); }
+
 // ---- LayersStack
 
 std::unique_ptr<LayersStack> LayersStack::open(const LayersOptions& o) {

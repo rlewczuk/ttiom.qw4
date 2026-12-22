@@ -134,6 +134,9 @@ public:
     virtual void cold_sum(const MoeInput&);
     // device: out = Hot + Cold ([1,1,R,5120] fp32 TILE, DENSE's buffer); padding rows ignored
     virtual void combine(const MoeDeviceInput&, ttnn::Tensor& out) = 0;
+    // device: out = Hot ([1,1,R,5120] fp32 TILE, DENSE's buffer), no Cold staging read; the fast FFN tail's combine.
+    // The default is combine (a hook without a COLD-free copy still works).
+    virtual void copy_hot(const MoeDeviceInput& in, ttnn::Tensor& out) { combine(in, out); }
     // host: keeps rows 0 .. rows - 1 of Session `session`'s uncommitted Verify Window (0 on discard).
     virtual void commit(int /*session*/, int /*rows*/) {}
     // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): eligible on this step's 1-row Decode; DENSE skips host routing

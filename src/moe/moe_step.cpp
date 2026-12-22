@@ -2854,6 +2854,11 @@ void MoeStep::combine(const dense::MoeDeviceInput& in, ttnn::Tensor& out) {
     impl_->work->combine(R, in.chunk, out);
 }
 
+void MoeStep::copy_hot(const dense::MoeDeviceInput& in, ttnn::Tensor& out) {
+    const int R = static_cast<int>(in.x.logical_shape()[-2]);
+    impl_->work->copy_hot(R, in.chunk, out);
+}
+
 void MoeStep::end(const dense::Step& step) { impl_->end(step); }
 void MoeStep::commit(int session, int rows) { impl_->commit_verify(session, rows); }
 void MoeStep::end_prompt(int session) { impl_->end_prompt(session); }

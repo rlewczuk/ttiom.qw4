@@ -141,6 +141,78 @@ def test_a_variant_capture_is_its_own_segment_after_its_base(run_dir):
     assert t.step_us == pytest.approx(23.85)  # B_0 measured through its variant, as before
 
 
+def test_ab_and_u_rest_replay_phases_are_attributed(run_dir):
+    # segment_profile writes AB_0 and U_restv1 with variant 0: their names already carry any variant suffix, so
+    # phase_segment must not compose AB_0v1 or U_restv1v1.
+    data = json.loads((run_dir / "segments.json").read_text())
+    data["segments"] += [
+        {"name": "AB_0", "class": "AB", "layer": 0, "layer_kind": "window", "trace_id": 82, "selected": True},
+        {"name": "U_rest", "class": "U", "layer": 40, "layer_kind": "head", "trace_id": 83, "selected": True},
+    ]
+    data["variants"] = [{"name": "U_restv1", "segment": "U_rest", "variant": 1, "trace_id": 84}]
+    report = run_dir / sr.REPORT
+    with report.open(newline="") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames
+        rows = list(reader)
+    first = len(rows)
+
+    def row(call, trace, session, op, ns, start, latency=""):
+        return {
+            "GLOBAL CALL COUNT": str(call),
+            "METAL TRACE ID": str(trace),
+            "METAL TRACE REPLAY SESSION ID": str(session),
+            "DEVICE ID": "0",
+            "DEVICE ARCH": "blackhole",
+            "OP NAME": op,
+            "CORE COUNT": "110",
+            "DEVICE KERNEL DURATION [ns]": str(ns),
+            "DEVICE KERNEL START CYCLE": str(start),
+            "OP TO OP LATENCY [ns]": str(latency),
+        }
+
+    rows += [
+        row(401, 82, 8, "MatmulDeviceOperation", 1000, 2000000),
+        row(402, 82, 8, "BinaryNgDeviceOperation", 2000, 2001000, 100),
+        row(501, 84, 9, "MatmulDeviceOperation", 1500, 2002100),
+        row(502, 84, 9, "SoftmaxDeviceOperation", 500, 2003600, 200),
+    ]
+    with report.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+    data["phases"] += [
+        {
+            "name": "replay AB_0",
+            "mode": "replay",
+            "rows": [first, first + 2],
+            "sessions": [[82, 8]],
+            "untraced": 0,
+            "segment": "AB_0",
+            "variant": 0,
+            "wall_ms": [0.01],
+        },
+        {
+            "name": "replay U_restv1",
+            "mode": "replay",
+            "rows": [first + 2, first + 4],
+            "sessions": [[84, 9]],
+            "untraced": 0,
+            "segment": "U_restv1",
+            "variant": 0,
+            "wall_ms": [0.02],
+        },
+    ]
+    (run_dir / "segments.json").write_text(json.dumps(data))
+    run = sr.load_run(run_dir)
+    ab = [i for i in run.instances if i.mode == "replay" and i.segment == "AB_0"]
+    ur = [i for i in run.instances if i.mode == "replay" and i.segment == "U_restv1"]
+    assert [(i.idx, i.op) for i in ab] == [(0, "MatmulDeviceOperation"), (1, "BinaryNgDeviceOperation")]
+    assert [(i.idx, i.op) for i in ur] == [(0, "MatmulDeviceOperation"), (1, "SoftmaxDeviceOperation")]
+    assert sr.replay_walls(run)["AB_0"] == [0.01]
+    assert sr.replay_walls(run)["U_restv1"] == [0.02]
+
+
 def test_attrs_and_stages_from_tracy(run_dir):
     attrs = sr.read_op_attrs(run_dir / sr.TRACY_OPS)
     assert attrs[101] == (
