@@ -176,7 +176,7 @@ struct QsaTopkDeviceOperation {
             master.compile_time_args = {
                 cb_scratch,
                 plan.is_fp32 ? 1U : 0U,
-                plan.order_desc ? 1U : 0U,
+                static_cast<std::uint32_t>(plan.order),
                 plan.grid_w,
                 plan.grid_h,
                 sem_init,
@@ -215,7 +215,7 @@ struct QsaTopkDeviceOperation {
             helper.compile_time_args = {
                 cb_scratch,
                 plan.is_fp32 ? 1U : 0U,
-                plan.order_desc ? 1U : 0U,
+                static_cast<std::uint32_t>(plan.order),
                 sem_m2h,
                 sem_h2m,
                 l1.scores_off,
@@ -254,7 +254,8 @@ struct QsaTopkDeviceOperation {
     }
 
     static void validate_args(const operation_attributes_t& attrs, const tensor_args_t& args) {
-        if (attrs.order != QsaTopkOrder::AscendingId && attrs.order != QsaTopkOrder::DescendingScore) {
+        if (attrs.order != QsaTopkOrder::AscendingId && attrs.order != QsaTopkOrder::DescendingScore &&
+            attrs.order != QsaTopkOrder::FusedBf16) {
             throw std::invalid_argument("qsa_topk: invalid QsaTopkOrder");
         }
 

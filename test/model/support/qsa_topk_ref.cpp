@@ -129,7 +129,7 @@ std::vector<std::uint32_t> full_sort_topk(
         for (std::size_t j = 0; j < n; ++j) {
             out[out_off + j] = eligible[j].second;
         }
-        if (order == TopkOrder::AscendingId && n > 1U) {
+        if ((order == TopkOrder::AscendingId || (order == TopkOrder::FusedBf16 && len <= k)) && n > 1U) {
             std::sort(
                 out.begin() + static_cast<std::ptrdiff_t>(out_off),
                 out.begin() + static_cast<std::ptrdiff_t>(out_off + n));
@@ -164,6 +164,12 @@ TopkCheckResult verify_topk_exact_set(
         return fail("verify_topk_exact_set: picks size mismatch");
     }
 
+    if (order == TopkOrder::FusedBf16) {
+        const auto expected = full_sort_topk(scores, windows, rows, T, k, bf16_scores, order);
+        if (!std::equal(expected.begin(), expected.end(), picks.begin())) {
+            return fail("fused BF16 picks differ from full-sort reference");
+        }
+    }
     std::vector<float> eligible_scores;
     std::unordered_set<std::uint32_t> seen;
     for (std::uint32_t r = 0; r < rows; ++r) {

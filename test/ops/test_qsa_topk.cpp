@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -69,7 +70,7 @@ std::vector<std::uint32_t> full_sort_topk(
         const std::uint32_t len = (raw_start < width) ? std::min(raw_len, width - raw_start) : 0U;
         std::uint32_t* dst = out.data() + std::size_t{r} * kQsaTopkK;
 
-        if (shortcut_enabled && order == QsaTopkOrder::AscendingId && len <= kQsaTopkK) {
+        if (shortcut_enabled && order != QsaTopkOrder::DescendingScore && len <= kQsaTopkK) {
             for (std::uint32_t i = 0; i < len; ++i) {
                 dst[i] = start + i;
             }
@@ -1031,6 +1032,46 @@ TEST_SUITE("device") {
         CHECK_NOTHROW(qsa_topk(scores, windows, picks, {}, live, stats));
     }
 
+    TEST_CASE("qsa_topk: fused BF16 ranks selected groups but skips all-visible rows") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t kT = 4096U;
+        std::vector<std::uint32_t> windows(2U * kQsaTopkRows, 0U);
+        windows[1] = 3521U;
+        windows[2] = 128U;
+        windows[3] = 512U;
+        windows[4] = 32U;
+        windows[5] = 513U;
+        windows[7] = 600U;
+        std::vector<std::uint16_t> scores(std::size_t{kQsaTopkRows} * kT, 0xFF80U);
+        const auto exit_row = make_exit_3521_bf16_row(kT, 0U);
+        std::copy(exit_row.begin(), exit_row.end(), scores.begin());
+        // Row 1 has no usable scores. Row 2 has a tie at the cutoff. Row 3 is entirely masked.
+        for (std::uint32_t i = 0; i < 513U; ++i) {
+            scores[2U * kT + 32U + i] = float_to_bf16_bits(static_cast<float>(i % 17U) - 8.0F);
+        }
+        auto ref = full_sort_topk(
+            to_ordered_bf16(scores),
+            windows,
+            kQsaTopkRows,
+            kT,
+            kQsaTopkBf16NegInfOrdered,
+            QsaTopkOrder::DescendingScore,
+            false,
+            4U);
+        std::iota(ref.begin() + 512, ref.begin() + 1024, 128U);
+        const Tensor picks = alloc_picks(dev);
+        const Tensor stats = upload_stats(dev, 0U, 0U);
+        qsa_topk(
+            upload_bf16_scores(dev, scores, kT),
+            upload_windows(dev, windows),
+            picks,
+            {.order = QsaTopkOrder::FusedBf16},
+            upload_live_rows(dev, 4U),
+            stats);
+        CHECK(picks.to_vector<std::uint32_t>() == ref);
+        CHECK(stats.to_vector<std::uint32_t>() == std::vector<std::uint32_t>{1U, 3U});
+    }
+
     TEST_CASE("qsa_topk: DescendingScore exactness on BF16 and FP32 ignores shortcut") {
         auto& dev = ttiom::test::dense::device();
         constexpr std::uint32_t kT = 4096U;
@@ -1505,13 +1546,15 @@ TEST_SUITE("device") {
         const Tensor win_b_src = upload_windows(dev, win_b_host);
 
         // Warm up program cache and verify zero dynamic allocation on eager launch.
-        qsa_topk(tr_scores, tr_win, tr_picks, {}, tr_live, tr_stats);
+        qsa_topk(tr_scores, tr_win, tr_picks, {.order = QsaTopkOrder::FusedBf16}, tr_live, tr_stats);
         tt::tt_metal::distributed::Finish(dev.mesh_command_queue());
 
-        ttiom::test::dense::expect_no_allocation(
-            dev, [&]() { qsa_topk(tr_scores, tr_win, tr_picks, {}, tr_live, tr_stats); });
-        const auto eager_peak = ttiom::test::dense::graph_peak(
-            dev, [&]() { qsa_topk(tr_scores, tr_win, tr_picks, {}, tr_live, tr_stats); });
+        ttiom::test::dense::expect_no_allocation(dev, [&]() {
+            qsa_topk(tr_scores, tr_win, tr_picks, {.order = QsaTopkOrder::FusedBf16}, tr_live, tr_stats);
+        });
+        const auto eager_peak = ttiom::test::dense::graph_peak(dev, [&]() {
+            qsa_topk(tr_scores, tr_win, tr_picks, {.order = QsaTopkOrder::FusedBf16}, tr_live, tr_stats);
+        });
         CHECK(eager_peak.buffer_allocations == 0);
 
         struct ReplayStep {
@@ -1539,7 +1582,7 @@ TEST_SUITE("device") {
         tt::tt_metal::distributed::Finish(dev.mesh_command_queue());
 
         const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
-        qsa_topk(tr_scores, tr_win, tr_picks, {}, tr_live, tr_stats);
+        qsa_topk(tr_scores, tr_win, tr_picks, {.order = QsaTopkOrder::FusedBf16}, tr_live, tr_stats);
         ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
 
         // Capture itself does not execute on device in TT-Metal, so stats start at [0, 0].
@@ -1560,8 +1603,8 @@ TEST_SUITE("device") {
 
             const auto& ord = use_b ? ord_b : ord_a;
             const auto& win = use_b ? win_b_host : win_a_host;
-            const auto ref = full_sort_topk(
-                ord, win, kQsaTopkRows, kT, kQsaTopkBf16NegInfOrdered, QsaTopkOrder::AscendingId, true, m);
+            const auto ref =
+                full_sort_topk(ord, win, kQsaTopkRows, kT, kQsaTopkBf16NegInfOrdered, QsaTopkOrder::FusedBf16, true, m);
             CHECK(tr_picks.to_vector<std::uint32_t>() == ref);
 
             for (std::uint32_t r = 0; r < m; ++r) {

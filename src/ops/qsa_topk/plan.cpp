@@ -95,7 +95,8 @@ QsaTopkPlan plan_qsa_topk(
     if (scores_dtype != ttnn::DataType::BFLOAT16 && scores_dtype != ttnn::DataType::FLOAT32) {
         throw std::invalid_argument("qsa_topk: scores dtype must be BFLOAT16 or FLOAT32");
     }
-    if (order != QsaTopkOrder::AscendingId && order != QsaTopkOrder::DescendingScore) {
+    if (order != QsaTopkOrder::AscendingId && order != QsaTopkOrder::DescendingScore &&
+        !(order == QsaTopkOrder::FusedBf16 && scores_dtype == ttnn::DataType::BFLOAT16)) {
         throw std::invalid_argument("qsa_topk: invalid QsaTopkOrder");
     }
     if (grid_x == 0U || grid_y == 0U) {
@@ -105,7 +106,7 @@ QsaTopkPlan plan_qsa_topk(
     const std::uint32_t grid_w = largest_pow2_le(std::min(kQsaTopkMaxGridW, grid_x));
     const std::uint32_t grid_h = largest_pow2_le(std::min(kQsaTopkMaxGridH, grid_y));
     const bool is_fp32 = (scores_dtype == ttnn::DataType::FLOAT32);
-    const bool order_desc = (order == QsaTopkOrder::DescendingScore);
+    const bool order_desc = (order != QsaTopkOrder::AscendingId);
     const QsaTopkL1Layout l1 = compute_l1_layout(grid_w, grid_h, is_fp32, order_desc);
     if (std::uint64_t{l1.cb_alloc_bytes} > l1_available_bytes) {
         throw std::invalid_argument("qsa_topk: L1 scratch exceeds available L1");

@@ -255,6 +255,39 @@ FORCE_INLINE void reduce_hist_lo(uint32_t* h0, uint32_t peer_base, uint32_t num_
     }
 }
 
+// The gathered IDs are already ascending. Stable low-byte then high-byte scatters preserve
+// that tie break. After both RISCs finish emitting, reuse 6 KiB of the private score buffer.
+FORCE_INLINE void rank_bf16(const uint32_t* keys, uint32_t* ids, uint32_t n, uint32_t* scratch) {
+    uint32_t* low = scratch;
+    uint32_t* high = low + 256;
+    uint32_t* tmp_ids = high + 256;
+    uint32_t* tmp_high = tmp_ids + kTopK;
+    for (uint32_t i = 0; i < 512; ++i) {
+        scratch[i] = 0;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        ++low[keys[i] & 255U];
+        ++high[keys[i] >> 8];
+    }
+    uint32_t lo = 0, hi = 0;
+    for (int i = 255; i >= 0; --i) {
+        const uint32_t l = low[i], h = high[i];
+        low[i] = lo;
+        high[i] = hi;
+        lo += l;
+        hi += h;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t key = keys[i];
+        const uint32_t slot = low[key & 255U]++;
+        tmp_ids[slot] = ids[i];
+        tmp_high[slot] = key >> 8;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        ids[high[tmp_high[i]]++] = tmp_ids[i];
+    }
+}
+
 FORCE_INLINE void sort_desc_by_key_asc_id(uint32_t* keys, uint32_t* ids, uint32_t n) {
     if (n <= 1U) {
         return;
@@ -361,6 +394,7 @@ void kernel_main() {
 
     constexpr bool kIsFp32 = (IS_FP32 != 0U);
     constexpr bool kOrderDesc = (ORDER_DESC != 0U);
+    constexpr bool kFusedBf16 = ORDER_DESC == 2U;
     constexpr uint32_t TOTAL_CORES = GRID_W * GRID_H;
     constexpr uint32_t ELEM_BYTES = kIsFp32 ? 4U : 2U;
     constexpr uint32_t ALIGN_ELEMS = 64U / ELEM_BYTES;
@@ -500,7 +534,7 @@ void kernel_main() {
                 }
                 meta[2U + 2U * r] = st;
                 meta[2U + 2U * r + 1U] = ln;
-                const bool take_shortcut = (allow_shortcut != 0U) && !kOrderDesc && (ln <= kTopK);
+                const bool take_shortcut = (allow_shortcut != 0U) && (!kOrderDesc || kFusedBf16) && (ln <= kTopK);
                 if (take_shortcut) {
                     ++inc_shortcut;
                 } else {
@@ -607,7 +641,7 @@ void kernel_main() {
             const uint32_t len_r = meta[2U + 2U * r + 1U];
 
             // Per-row all-visible shortcut (or empty row): zero score reads.
-            const bool take_shortcut = (allow_shortcut != 0U) && !kOrderDesc && (len_r <= kTopK);
+            const bool take_shortcut = (allow_shortcut != 0U) && (!kOrderDesc || kFusedBf16) && (len_r <= kTopK);
             if (take_shortcut || len_r == 0U) {
                 if (wid == 0U) {
                     for (uint32_t i = 0U; i < kTopK; ++i) {
@@ -1058,7 +1092,9 @@ void kernel_main() {
                         noc_semaphore_wait(sem_col_gather, col_gather_target);
                         l1_acquire_barrier();
                     }
-                    if constexpr (kOrderDesc) {
+                    if constexpr (kFusedBf16) {
+                        rank_bf16(out_keys, out_ids, n_emitted_total, reinterpret_cast<uint32_t*>(scores_l1));
+                    } else if constexpr (kOrderDesc) {
                         sort_desc_by_key_asc_id(out_keys, out_ids, n_emitted_total);
                     }
                     for (uint32_t i = n_emitted_total; i < kTopK; ++i) {

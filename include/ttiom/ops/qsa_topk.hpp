@@ -11,7 +11,9 @@
 
 namespace ttiom::ops {
 
-enum class QsaTopkOrder : std::uint8_t { AscendingId, DescendingScore };
+// FusedBf16 ranks by descending score (lower ID first on ties), except that the enabled
+// all-visible shortcut emits ascending IDs without reading scores. DescendingScore always ranks.
+enum class QsaTopkOrder : std::uint8_t { AscendingId, DescendingScore, FusedBf16 };
 
 struct QsaTopkConfig {
     QsaTopkOrder order = QsaTopkOrder::AscendingId;

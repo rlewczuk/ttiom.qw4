@@ -1052,7 +1052,9 @@ private:
                 *scores_,
                 t.tensor(kWindows),
                 picks_,
-                ops::QsaTopkConfig{.order = ops::QsaTopkOrder::AscendingId, .allow_all_visible_shortcut = true},
+                ops::QsaTopkConfig{
+                    .order = score_fp32_ ? ops::QsaTopkOrder::AscendingId : ops::QsaTopkOrder::FusedBf16,
+                    .allow_all_visible_shortcut = true},
                 live_rows,
                 topk_stats_);
             if (probing) {

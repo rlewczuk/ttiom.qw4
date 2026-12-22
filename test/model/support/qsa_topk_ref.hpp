@@ -17,7 +17,7 @@ namespace ttiom::test::qwen4 {
 inline constexpr std::uint32_t kTopkSkipRow = 0xFFFF'FFFFU;
 inline constexpr std::uint32_t kTopkK = 512U;
 
-enum class TopkOrder : std::uint8_t { Any, AscendingId, DescendingScore };
+enum class TopkOrder : std::uint8_t { Any, AscendingId, DescendingScore, FusedBf16 };
 
 struct TopkCheckResult {
     bool ok = true;
@@ -65,7 +65,7 @@ std::vector<std::uint32_t> full_sort_topk(
 // - picks[0..expected_valid) are unique, in [start, start + len), non-(-inf), score >= cutoff, with no unselected
 //   in-window index having score > cutoff and the exact reference count at score == cutoff;
 // - picks[expected_valid..k) all equal kTopkSkipRow;
-// - optional AscendingId or DescendingScore order on picks[0..expected_valid).
+// - optional AscendingId, DescendingScore or per-row FusedBf16 order on picks[0..expected_valid).
 TopkCheckResult verify_topk_exact_set(
     std::span<const float> scores,
     std::span<const std::uint32_t> windows,

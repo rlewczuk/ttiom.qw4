@@ -6851,12 +6851,12 @@ void add_qsa_topk(Table& t) {
     };
 
     const std::vector<TopkSpec> specs = {
-        {"qsa_topk/shortcut-bf16-m1", 2048U, 512U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
-        {"qsa_topk/8k-bf16-m1", 2048U, 2048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
-        {"qsa_topk/256k-bf16-m1", 65568U, 65536U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
-        {"qsa_topk/500k-130k-bf16-m1", 131104U, 130048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
-        {"qsa_topk/500k-131k-bf16-m1", 131104U, 131072U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
-        {"qsa_topk/500k-131k-bf16-m4", 131104U, 131072U, 4U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/shortcut-bf16-m1", 2048U, 512U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
+        {"qsa_topk/8k-bf16-m1", 2048U, 2048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
+        {"qsa_topk/256k-bf16-m1", 65568U, 65536U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
+        {"qsa_topk/500k-130k-bf16-m1", 131104U, 130048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
+        {"qsa_topk/500k-131k-bf16-m1", 131104U, 131072U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
+        {"qsa_topk/500k-131k-bf16-m4", 131104U, 131072U, 4U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
         {"qsa_topk/500k-131k-fp32-m1", 131104U, 131072U, 1U, DataType::FLOAT32, true, QsaTopkOrder::AscendingId},
         {"qsa_topk/500k-131k-fp32-m4", 131104U, 131072U, 4U, DataType::FLOAT32, true, QsaTopkOrder::AscendingId},
         {"qsa_topk/500k-131k-bf16-m1-desc",
@@ -6869,7 +6869,7 @@ void add_qsa_topk(Table& t) {
     };
 
     for (const auto& s : specs) {
-        const double bytes_moved = s.allow_shortcut && s.order == QsaTopkOrder::AscendingId && s.depth <= kTopK
+        const double bytes_moved = s.allow_shortcut && s.order != QsaTopkOrder::DescendingScore && s.depth <= kTopK
                                        ? 0.0
                                        : static_cast<double>(s.m_live) * static_cast<double>(s.depth) *
                                              (s.dtype == DataType::FLOAT32 ? 4.0 : 2.0);

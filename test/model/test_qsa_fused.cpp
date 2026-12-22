@@ -519,7 +519,7 @@ CompareResult verify_snapshot_self_consistency(const StepSnapshot& snap, int lay
         rel_picks,
         t::kTopkK,
         !fp32_scores,
-        t::TopkOrder::AscendingId);
+        fp32_scores ? t::TopkOrder::AscendingId : t::TopkOrder::FusedBf16);
     if (!tr.ok) {
         return fail_cmp(std::string(label) + ": top-512 self-consistency failed: " + tr.error);
     }
@@ -1277,7 +1277,7 @@ TEST_SUITE("host") {
             CHECK(r_nt2_8k.non_tie_diff == 2U);
         }
 
-        // Exact top-512 AscendingId self-consistency check (including non-zero score_col_lo shift).
+        // Exact top-512 FusedBf16 self-consistency check (including non-zero score_col_lo shift).
         constexpr std::uint32_t kLo = 1024U;
         constexpr std::uint32_t kW = 544U;
         StepSnapshot snap{
@@ -1289,11 +1289,11 @@ TEST_SUITE("host") {
         };
         std::vector<float> scores(kW, -std::numeric_limits<float>::infinity());
         for (std::uint32_t c = 0; c < 520U; ++c) {
-            scores[c] = t::round_to_bf16(static_cast<float>(c) * 0.25F);
+            scores[c] = std::bit_cast<float>((0x3f80U + c) << 16);
         }
         std::vector<std::uint32_t> good_picks(t::kTopkK);
         for (std::uint32_t i = 0; i < t::kTopkK; ++i) {
-            good_picks[i] = kLo + 8U + i;
+            good_picks[i] = kLo + 519U - i;
         }
         snap.own_scores[3] = scores;
         snap.score_widths[3] = kW;
@@ -1302,7 +1302,7 @@ TEST_SUITE("host") {
         std::swap(snap.own_picks[3][0], snap.own_picks[3][1]);
         CHECK_FALSE(verify_snapshot_self_consistency(snap, 3, "self_unsorted").ok);
         std::swap(snap.own_picks[3][0], snap.own_picks[3][1]);
-        snap.own_picks[3][0] = kLo;  // replace lowest top-512 block with lowest-scoring block
+        snap.own_picks[3][0] = kLo;  // replace highest top-512 block with lowest-scoring block
         CHECK_FALSE(verify_snapshot_self_consistency(snap, 3, "self_bad").ok);
 
         // ReadOnlyProbeSink wants only indexer.own_picks and indexer.own_scores so fused 4A+4B executes without
