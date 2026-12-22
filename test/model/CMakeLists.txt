@@ -952,6 +952,22 @@ target_link_libraries(test_qwen4_q8_pages_host
         libttiom
 )
 ttiom_add_test(NAME host_qwen4_q8_pages COMMAND test_qwen4_q8_pages_host LABEL host)
+
+# STREAM-TUNE: host dense_stream lookup, packing pairing and validation (< 1 s, no device).
+add_executable(test_dense_stream_table
+        test_dense_stream_table.cpp
+)
+target_include_directories(test_dense_stream_table
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+)
+target_link_libraries(test_dense_stream_table
+    PRIVATE
+        ttiom_test_main
+        libttiom
+)
+ttiom_add_test(NAME host_dense_stream_table COMMAND test_dense_stream_table LABEL host)
 # MTP-LOAD: Unsloth's Drafter layers (the UD-Q4_K_XL main GGUF's blk.40.* and the MTP-only Q8_0 file): drafter_layer,
 # form and the Drafter plan's pages, through --model and Drafter-only (host only; 3.3 s on beha, 2026-12-15).
 ttiom_add_test(NAME model_qwen4_drafter_unsloth COMMAND test_qwen4_gguf_dense_host --test-suite=model LABEL model

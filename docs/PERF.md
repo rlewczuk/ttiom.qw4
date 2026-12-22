@@ -939,7 +939,7 @@ For the decode modes the printout adds the replay host overhead (median, range) 
 
 ### Qwen dense (`007-QWEN4-35B/QWEN-PERF/FIXES/DENSE-DS-CONFIGS`)
 
-The `qwen_*` families: Qwen's dense weight matmuls at the retired pre-GGUF pack's weight dtypes (BF16 or BFP8_b) and the stages' x, out and fidelity under the default `qwen4.fp32` (`today`: the stage's `ttnn::matmul` on the interleaved weight; `ds-w<r>-reshard`: `ds::Linear` with in0 planned at x's dtype; `prefill-today`, `prefill-unshard-w<r>` at 2,048 rows). `qwen_se_gate_up` is gate_proj and up_proj in one call (x resharded once). `qwen_head/ds-<c>chunks-w<r>` is `lm_head` [2,048, 248,320] BFP8_b, fp32 out, as `head.cpp` runs it: each chunk's output copied back into its page view of one logits tensor (`today` = 5 chunks, 2 readers). `-bw<n>` variants override `ds::plan`'s `in0_block_w` (measure-only).
+The `qwen_*` families: Qwen's dense weight matmuls at the site's x, out and fidelity under the default `qwen4.fp32` (hc, qsa, indexer, router), with rotating weight copies (`capped_copies`, 60 % of free DRAM). `<family>/today` is the GGUF path at BF16 site fidelity through the site's standalone call (`ds::Linear` matching `src/model/dense/dram_sharded_table.hpp`, or interleaved `ttnn::linear` for direct sites such as QSA q, GR up, PLE and the Drafter fc tops). `<family>/bfp8-today` keeps the old Pack format where the Pack used BFP8_b (else BF16); `<family>/bfp8-site` adds the BFP8_b baseline at site fidelity for old BF16-Pack families; `bfp8-hifi4`/`bfp8-hifi2`/`bfp8-lofi` add the other swept BFP8_b fidelities (`Shared Expert` is BF16 HiFi4 / BFP8_b HiFi2). `ds-w<r>-reshard` is the single-copy `ds::Linear` call; `prefill-today` (BF16) and `prefill-bfp8-today` (BFP8_b) are the interleaved 2,048-row calls, beside `prefill-unshard-w<r>` (`ds::Linear` R > 32). `qwen_se_gate_up` is gate_proj and up_proj in one call (x resharded once). `qwen_head/ds-<c>chunks-w<r>` is `lm_head` [2,048, 248,320] BFP8_b, fp32 out (`today` = 5 chunks, 2 readers); `-bw<n>` overrides `ds::plan`'s `in0_block_w` (measure-only). The families include `qwen_gdn_qkv`, `qwen_qsa_q`, `qwen_gr_up`, `qwen_ple_key`, `qwen_ple_value` and `qwen_drafter_fc_embedding`/`qwen_drafter_fc_hidden`.
 
 2026-12-12, ttiom `d9435e8d`, 74 benches in 50 s, load 13.3 → 12.1, io full avg60 17.5 → 17.8 (io above the quiet threshold: another job's reads; every `today` within 1 % of PROFILE's job 2). µs per call (median); calls per Decode step and per prefill chunk; **bold**: the table's readers.
 
@@ -984,6 +984,112 @@ The `qwen_*` families: Qwen's dense weight matmuls at the retired pre-GGUF pack'
 | `qwen_se_down` | 10.8 | 10.4 | 11.79 | −8.40 % | ~0.3–0.5 µs/op profiler overhead × 3 short ops |
 | `qwen_se_scalar_gate` | 17.8 | — | n/a | — | merged into `qwen_router` (`[2048, 288]`) |
 | `qwen_head_tail` | 540.7 | — | 126.70 | — | historical pre-`HEAD-ROW-READ` bench (`P1`: `TileRowRead` + `ArgMax`) |
+
+#### Dense-stream tuning table (`015-QW4-PERF/WEIGHTS/STREAM-TUNE`)
+
+The `dense_stream/*` families extend `opbench` with candidate configurations for the standalone Qwen4 dense sites,
+matched rotating-weight baselines and checks: each candidate builds nontrivial random x and logical W packed like its
+baseline, reports reshard/output-copy/reduction counts and `scratch_bytes` on a boundary line, and checks rel L2,
+max abs (Exact candidates only) and raw bit differing values (`bound_differing = false` prints Reordered differing
+counts without a pass bound). Same-block candidates on readers-2 `ds::Linear` sites are matched-block controls
+(tolerance bound, differing unbound) because the old multicore pipeline's cyclic K start makes them order-different.
+The L1-x boundary includes the explicit `ttnn::repeat(x, ..., input_l1_memory_config(plan),
+x_l1)` conversion, and L1-output candidates copy their result back to DRAM, because no existing producer writes
+`dense_stream`'s replicated HEIGHT_SHARDED L1 layout. Decode candidates use the same 20 trace repetitions and copy
+schedule as the `qwen_*` baselines (`capped_copies(dev, occurrences, weight_bytes)`), and prefill candidates use one
+weight copy and `reps = 2` matching `prefill-today`. Recorded 2026-12-22 (Round 2 rework) on `beha` (Blackhole p150a,
+8 DRAM banks, 11×10 grid; load 6.23 → 3.17, io full avg60 0.17 → 0.01) at `ttiom.qw4` `e0dc553e`/`fb116152` on
+`tt-metal` `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`; paired baselines, controls and repeats
+stayed on `beha`. The sweep/tables were balanced across hosts with the `ttb1` wide check below; the full raw logs,
+`summary.tsv`, commands, knob sweeps and omission reasons are in workspace `docs/perf/exp/261222-STREAM-TUNE.md` and
+`docs/perf/exp/261222-STREAM-TUNE/`.
+
+```sh
+/home/rlew/projects/ttiom/.csw/bin/cswremote -C .cswd/work/015-QW4-PERF/WEIGHTS/STREAM-TUNE/ttiom.qw4 run --no-sync beha \
+  "scripts/device-run --device --ram --wait 1800 --timeout 1800 -- bash -c \"build/test/perf/opbench 'qwen_*' 'dense_stream/*' > build/opbench-sweep-beha.log 2>&1\""
+```
+
+Recommended entries in `src/model/dense/dense_stream_table.hpp` (all BankLocalNMajor, Direct16c, 2 readers/bank, plain
+barriers, pinned `blk_k` 32 except `gr_up`'s K=256 `blk_k = 8`, pinned `ring_depth = 4`, `use_trid_ring = false`, NoCs (0,1),
+decode `m_live = rows` 1–4, paired prefill Chunk 2048 / split 1 / accum 0 / DRAM I/O; copies are rotating sets; padded
+bytes are the packed `nt_per_bank·banks·kt·tile_bytes` allocation — all listed shapes pack without padding waste).
+Baselines are the matched original-site `today`/`bfp8-today`/`bfp8-site`/`bfp8-hifi2` calls at the same format and
+fidelity; "control" is the same-I/O format K-block candidate (`accum_k_block = legacy_k_block`). Median µs are
+sweep / repeat1 / repeat2 on `beha`.
+
+| Site | Shape (K×N) | Device | Format / fidelity | I/O | K order | Reader settings | Copies | Useful / padded B | Median µs | Useful GB/s | Matched baseline µs (GB/s) | Δ | Check |
+|---|---|---|---|---|---|---:|---:|---:|---:|---:|---|---:|---|
+| `gr_up` | 256×8192 | beha p150a | BF16 / HiFi4 | DRAM x | Reordered | d16 w2 blk8 ring4 trid0 noc(0,1) | 80 | 4,194,304 / 4,194,304 | 16.6 / 16.7 / 16.6 | 252.0 | `today` 18.9 (221.5) | +12.2 % | rel L2 1.14e-07, differing 5211; control 24.1 µs |
+| `gr_up` | 256×8192 | beha p150a | BFP8_b / HiFi4 | DRAM x | Reordered | d16 w2 blk8 ring4 trid0 noc(0,1) | 80 | 2,228,224 / 2,228,224 | 14.4 / 14.6 / 14.4 | 155.2 | `bfp8-today` 15.0 (148.5) | +4.0 % | rel L2 6.4e-08, differing 2602; control 24.4 µs |
+| `qsa_q` | 2048×8192 | beha p150a | BF16 / HiFi4 | L1 x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 10 | 33,554,432 / 33,554,432 | 85.6 / 85.6 / 85.5 | 391.9 | `today` 90.2 (372.0) | +5.1 % | rel L2 9.91e-07, differing 8058; control 159.0 µs |
+| `gdn_qkv` | 2048×8192 | beha p150a | BFP8_b / HiFi4 | L1 x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 30 | 17,825,792 / 17,825,792 | 62.4 / 62.4 / 62.4 | 285.6 | `bfp8-today` 62.7 (284.2) | +0.5 % | rel L2 0, differing 0; control 147.1/147.2 µs (Reordered-only; old cyclic start) |
+| `ple_key` | 2048×8192 | beha p150a | BF16 / HiFi4 | DRAM x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 1 | 33,554,432 / 33,554,432 | 80.6 / 80.6 / 80.7 | 416.2 | `today` 90.0 (372.8) | +10.4 % | rel L2 1.04e-06, differing 8000; control 151.6 µs |
+| `ple_value` | 2048×2048 | beha p150a | BF16 / HiFi4 | DRAM x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 1 | 8,388,608 / 8,388,608 | 30.1 / 30.1 / 30.1 | 278.5 | `today` 39.5 (212.1) | +23.8 % | rel L2 1.07e-06, differing 2002; control 50.9 µs |
+| `ple_value` | 2048×2048 | beha p150a | BF16 / HiFi4 | L1 x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 1 | 8,388,608 / 8,388,608 | 29.0 / 29.0 / 29.0 | 288.9 | `today` 39.5 (212.1) | +26.6 % | rel L2 1.07e-06, differing 2002; control 46.3 µs |
+| `ple_value` | 2048×2048 | beha p150a | BFP8_b / HiFi4 | DRAM x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 1 | 4,456,448 / 4,456,448 | 30.0 / 30.1 / 30.1 | 148.3 | `bfp8-today` 39.6 (112.5) | +24.2 % | rel L2 2.3e-07, differing 1372; control 51.2 µs |
+| `ple_value` | 2048×2048 | beha p150a | BFP8_b / HiFi4 | L1 x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 1 | 4,456,448 / 4,456,448 | 24.5 / 24.5 / 24.6 | 181.8 | `bfp8-today` 39.6 (112.5) | +38.1 % | rel L2 2.3e-07, differing 1372; control 45.8 µs |
+| `drafter_fc_embedding` / `drafter_fc_hidden` | 2048×2048 | beha p150a | BF16 / HiFi4 | DRAM x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 1 | 8,388,608 / 8,388,608 | 39.8 / 39.8 / 39.8 | 210.9 | `today` 42.6 (197.0) | +6.6 % | rel L2 1e-06, differing 2019; control 61.9 µs |
+| `drafter_fc_embedding` / `drafter_fc_hidden` | 2048×2048 | beha p150a | BF16 / HiFi4 | L1 x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 1 | 8,388,608 / 8,388,608 | 34.2 / 34.3 / 34.2 | 245.0 | `today` 42.6 (197.0) | +19.7 % | rel L2 1e-06, differing 2019; control 52.8 µs |
+| `drafter_fc_embedding` / `drafter_fc_hidden` | 2048×2048 | beha p150a | BFP8_b / HiFi4 | DRAM x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 1 | 4,456,448 / 4,456,448 | 39.7 / 39.8 / 39.8 | 112.1 | `bfp8-today` 42.7 (104.4) | +7.0 % | rel L2 1.06e-06, differing 1941; control 63.2 µs |
+| `drafter_fc_embedding` / `drafter_fc_hidden` | 2048×2048 | beha p150a | BFP8_b / HiFi4 | L1 x | Reordered | d16 w2 blk32 ring4 trid0 noc(0,1) | 1 | 4,456,448 / 4,456,448 | 29.7 / 29.7 / 29.7 | 150.3 | `bfp8-today` 42.7 (104.4) | +30.4 % | rel L2 1.06e-06, differing 1941; control 53.1 µs |
+
+Exact available-only entries in the table (order-preserving, matching the original output bitwise: `differing = 0`,
+`rel L2 = 0`, `max abs = 0` at `accum_k_block = 2`; slower than the original call, exposed for Exact-only callers and
+not performance recommendations):
+
+| Site | Shape | Format / fidelity | I/O | Exact accum | Reader settings | Median µs (sweep) | Useful GB/s |
+|---|---|---|---|---:|---|---:|---:|
+| `gr_up` | 256×8192 | BF16 / BFP8_b HiFi4 | DRAM x | 2 | d16 w2 blk8 ring4 trid0 noc(0,1) | 24.1 / 24.4 | 174.0 / 91.4 |
+| `qsa_q` | 2048×8192 | BF16 / HiFi4 | DRAM x / L1 x | 2 | d16 w2 blk32 ring4 trid0 noc(0,1) | 167.2 / 159.0 | 200.7 / 211.0 |
+| `ple_key` | 2048×8192 | BF16 / HiFi4 | DRAM x | 2 | d16 w2 blk32 ring4 trid0 noc(0,1) | 151.6 | 221.3 |
+| `ple_value` | 2048×2048 | BF16 / BFP8_b HiFi4 | DRAM x / L1 x | 2 | d16 w2 blk32 ring4 trid0 noc(0,1) | 50.9 / 46.3 (BF16), 51.2 / 45.8 (BFP8_b) | 165.0 / 181.3, 87.0 / 97.2 |
+| `drafter_fc_embedding` / `hidden` | 2048×2048 | BF16 / BFP8_b HiFi4 | DRAM x / L1 x | 2 | d16 w2 blk32 ring4 trid0 noc(0,1) | 61.9 / 52.8 (BF16), 63.2 / 53.1 (BFP8_b) | 135.6 / 158.9, 70.6 / 83.9 |
+
+AC 3's ≥ 380 GB/s target is scoped to the recommended table entries (the routes this Issue changes). The recommended
+wide BF16-x row on `beha` is `ple_key` DRAM at 416.2 GB/s, and the FP32-x `qsa_q` L1 row reaches 391.9 GB/s (≥380).
+Retained originals of omitted sites are outside the recommendation set: `gdn_qkv` 434.2, `gdn_z` 401.9 and `gdn_out`
+382.0 GB/s on `beha`; `gdn_out` is 377.1 GB/s on `ttb1` (below 380), and no `dense_stream` candidate wins there at the
+corrected boundary, so its original route is retained and the site is omitted from the table. `qsa_q`/`qsa_o` are
+FP32-x shapes: `qsa_o`'s best at the full boundary is its original call 52.6 µs (319 GB/s; its L1 candidate with
+conversion is 59.9 µs / 280 GB/s), so `qsa_o` is omitted. Every recommended
+row above is faster than its matched original-site call in all three same-host medians. `qsa_q` DRAM whole-K is
+90.3 µs vs 90.2 µs original (omitted; its DRAM entry keeps Exact-only). `gdn_qkv` BFP8_b L1 is Reordered-only because
+the old readers-2 `ds::Linear` cyclic K start changes the summation order (matched-block L1 control 147.1/147.2 µs).
+Omitted sites (`gdn_qkv` BF16, `gdn_z`, `gdn_out`, `qsa_o`, `qsa_k`, `qsa_v`, `qsa_index`, `se_gate_up`, `se_down`,
+`gr_down`, `gr_final`, and BFP8_b non-winners including `ple_key` BFP8_b) were all slower than their original calls
+with the full boundary; their measurements and reasons are in the workspace record and `summary.tsv`. The BFP8_b L1
+whole-K sweep (`gdn_qkv` 62.4 vs 62.7 wins; `gdn_z` 36.9 vs 34.2, `gdn_out` 41.7 vs 35.0, `qsa_k` 19.8 vs 16.6,
+`qsa_v` 19.6 vs 16.4, `qsa_index` 22.8 vs 18.4, `se_gate_up` 27.1 vs 24.8, `se_down` 16.7 vs 10.4, `ple_key` 62.9 vs
+53.6 all lose), ring depth 2..8 and TRID on/off (within noise, no win), and reader/placement/blk_k/NoC/rotating/m4
+sweeps are recorded in `docs/perf/exp/261222-STREAM-TUNE.md`; the legacy `dense_stream/*` OP-DENSE-STREAM family
+(LM head chunks, GR down 8192×288, BFP4, HiFi2/LoFi/rotating) is restored alongside these benches.
+
+`ttb1` verification (`opbench-ttb1-wide.log`, `ttiom.qw4` `fb116152`, `tt-metal` `e2c005851b`, 2026-12-22, 28 benches,
+exit 0, load 5.42 → 7.22, io full avg60 0.29 → 0.25, device lock wait 62 s): recommended rows matched `beha` within
+1 % and beat their same-host baselines — `gr_up` BF16 16.6 µs / 252.4 GB/s vs `today` 19.1 (219.9), BFP8_b 14.4 / 155.1
+vs 15.2 (146.2); `qsa_q` L1 85.6 / **392.1** vs 90.7 (370.1); `gdn_qkv` BFP8_b L1 62.4 vs 62.7; `ple_key` DRAM
+80.5 / **416.6** vs 90.5 (370.8); `ple_value` BF16 DRAM/L1 30.0/29.0 vs 39.5, BFP8_b 30.0/24.5 vs 39.6; `drafter`
+BF16 DRAM/L1 39.7/34.2 vs 42.7 (and BFP8_b 39.7/29.7; hidden L1 34.2/29.7). Original wide baselines on that run:
+`gdn_qkv` 77.3 (434.4), `gdn_z` 42.3 (396.4), `gdn_out` 44.5 (377.1 — retained original, outside the recommendation
+set and below the 380 GB/s target), `qsa_o` 52.9 (316.9).
+
+Prefill R = 2,048 paired route (same packed allocation; Chunk route allocates `scratch_bytes = kt·nt·w_tile` and
+unpacks then runs `ttnn::linear`; values µs per call, candidate / `prefill-today` / `prefill-bfp8-today` /
+`prefill-unshard-w2`, BF16 / BFP8_b):
+
+| Site | scratch B (BF16 / BFP8_b) | Candidate | `prefill-today` / `prefill-bfp8-today` | `prefill-unshard-w2` |
+|---|---:|---:|---:|---:|
+| `gr_up` | 4,194,304 / 2,228,224 | 455.6 / 442.1 | 421.4 / 420.8 | 430.2 / 430.2 |
+| `qsa_q` | 33,554,432 / 17,825,792 | 1207.9 / 1081.5 | 938.2 / 939.5 | 1025.8 / 1025.8 |
+| `ple_key` | 33,554,432 / 17,825,792 | 1134.6 / 1005.0 | 863.7 / 863.1 | 949.2 / 949.2 |
+| `gdn_qkv` | 33,554,432 / 17,825,792 | 998.5 / 871.8 | 728.5 / 728.4 | 812.6 / 812.6 |
+| `ple_value` | 8,388,608 / 4,456,448 | 324.0 / 287.7 | 241.5 / 242.1 | 261.8 / 261.8 |
+| `drafter_fc_embedding` | 8,388,608 / 4,456,448 | 352.4 / 311.2 | 269.9 / 265.2 | 286.0 / 286.0 |
+| `drafter_fc_hidden` | 8,388,608 / 4,456,448 | 352.8 / 311.1 | 269.7 / 265.2 | 287.4 / 287.4 |
+
+The paired prefill route is slower than unsharded `prefill-today` because the packed allocation must be unpacked into
+an interleaved transient (`scratch_bytes`) before `ttnn::linear`; wiring Issues must weigh this against decode
+savings. Host tests cover Decode live rows 1–4 and the paired R = 2,048 route from the same packed layout.
 
 ### TILE row read (`007-QWEN4-35B/QWEN-PERF/FIXES/OP-TILE-ROW-READ`)
 

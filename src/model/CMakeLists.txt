@@ -7,6 +7,7 @@ target_sources(libttiom
         dense/args.hpp
         dense/buffers.cpp
         dense/buffers.hpp
+        dense/dense_stream_table.hpp
         dense/drafter.cpp
         dense/drafter.hpp
         dense/drafter_prefill.cpp

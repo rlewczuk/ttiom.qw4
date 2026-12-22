@@ -55,6 +55,7 @@
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/data_movement/repeat/repeat.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
@@ -188,6 +189,7 @@ struct Case {
     std::function<void(int replay)> before_replay{};
     std::string against = "today";
     std::optional<double> bound{};
+    bool bound_differing = true;  // false: a Reordered candidate prints differing values without a pass bound
 };
 
 struct Bench {
@@ -485,9 +487,15 @@ void add_weight_matmuls(Table& t) {
 }
 
 // ---- Qwen's dense weight matmuls (src/model/dense/*.cpp) ------------------------------------------------------------
-// GGUF path (qwen_*/today): BF16 weights for every 2-D dense matrix (src/model/dense/gguf_weights.cpp), ds::Linear
-// matching src/model/dense/dram_sharded_table.hpp, cycling through one weight copy per decode-step occurrence (capped
-// by free DRAM). Old Pack dtypes stay as qwen_*/bfp8-today.
+// GGUF path (qwen_*/today): BF16 weights for every 2-D dense matrix (src/model/dense/gguf_weights.cpp), the site's
+// standalone call (ds::Linear matching src/model/dense/dram_sharded_table.hpp, or interleaved ttnn::matmul), cycling
+// through one weight copy per decode-step occurrence (capped by free DRAM). bfp8-today keeps the old Pack's format
+// where it was BFP8_b; bfp8-site adds the BFP8_b rotating baseline for the old BF16 Pack families.
+
+enum class QwenRoute : std::uint8_t {
+    DsLinear,     // weight in dram_sharded_table.hpp: ds::Linear on the width-sharded weight
+    Interleaved,  // standalone site on an interleaved weight: ttnn::linear/ttnn::matmul
+};
 
 struct QwenMatmul {
     std::uint32_t K, N;
@@ -495,6 +503,7 @@ struct QwenMatmul {
     DataType x, out;
     MathFidelity fidelity;
     std::uint32_t weights = 1;  // weights of one plan per call, x resharded once (the Shared Expert's gate and up)
+    QwenRoute route = QwenRoute::DsLinear;
 };
 
 double weight_bytes(const QwenMatmul& m) { return (m.w == DataType::BFLOAT8_B ? 1.0625 : 2.0) * m.K * m.N * m.weights; }
@@ -511,7 +520,7 @@ std::uint32_t capped_copies(ttnn::MeshDevice& dev, std::uint32_t occurrences, do
     return std::max<std::uint32_t>(1, std::min(occurrences, cap));
 }
 
-// Interleaved ttnn::matmul (as ttnn::linear) per weight, into its output (for prefill-today comparison).
+// Interleaved ttnn::matmul (as ttnn::linear) per weight, into its output (for prefill-today comparison; one copy).
 Case qwen_today(ttnn::MeshDevice& dev, const QwenMatmul& m, std::uint32_t rows) {
     const Tensor x = rnd(dev, {rows, m.K}, m.x);
     std::vector<Tensor> ws, outs;
@@ -520,6 +529,35 @@ Case qwen_today(ttnn::MeshDevice& dev, const QwenMatmul& m, std::uint32_t rows) 
         outs.push_back(zeros(dev, {rows, m.N}, m.out));
     }
     return {.run = [=] {
+        for (std::size_t i = 0; i < ws.size(); ++i) {
+            linear(x, ws[i], m.fidelity, m.out, outs[i]);
+        }
+    }};
+}
+
+// Interleaved site's standalone call at rotating weight copies (same capped_copies rule as qwen_ds_rotating).
+Case qwen_interleaved_rotating(
+    ttnn::MeshDevice& dev, const QwenMatmul& m, std::uint32_t rows, std::uint32_t occurrences) {
+    const Tensor x = rnd(dev, {rows, m.K}, m.x);
+    const std::uint32_t copies = capped_copies(dev, occurrences, weight_bytes(m));
+    std::vector<std::vector<Tensor>> weight_sets;
+    weight_sets.reserve(copies);
+    for (std::uint32_t c = 0; c < copies; ++c) {
+        std::vector<Tensor> ws;
+        ws.reserve(m.weights);
+        for (std::uint32_t i = 0; i < m.weights; ++i) {
+            ws.push_back(zeros(dev, {m.K, m.N}, m.w));
+        }
+        weight_sets.push_back(std::move(ws));
+    }
+    std::vector<Tensor> outs;
+    outs.reserve(m.weights);
+    for (std::uint32_t i = 0; i < m.weights; ++i) {
+        outs.push_back(zeros(dev, {rows, m.N}, m.out));
+    }
+    const auto cursor = std::make_shared<std::size_t>(0);
+    return {.run = [=] {
+        const std::vector<Tensor>& ws = weight_sets[(*cursor)++ % weight_sets.size()];
         for (std::size_t i = 0; i < ws.size(); ++i) {
             linear(x, ws[i], m.fidelity, m.out, outs[i]);
         }
@@ -556,6 +594,15 @@ Case qwen_ds_rotating(
         const std::size_t idx = (*cursor)++ % weight_sets.size();
         lin->run(x, weight_sets[idx], outs);
     }};
+}
+
+// The site's standalone call: QwenRoute::DsLinear through ds::Linear, else interleaved linear, at rotating copies.
+Case qwen_site_rotating(
+    ttnn::MeshDevice& dev, const QwenMatmul& m, std::uint32_t readers, std::uint32_t rows, std::uint32_t occurrences) {
+    if (m.route == QwenRoute::DsLinear) {
+        return qwen_ds_rotating(dev, m, readers, rows, occurrences);
+    }
+    return qwen_interleaved_rotating(dev, m, rows, occurrences);
 }
 
 // ds::Linear on the weight as Weights loads a table entry at `readers` (in0 counted at x's dtype); `in0_block_w`,
@@ -635,48 +682,268 @@ Case qwen_head(
     }};
 }
 
-// Per family: today (GGUF BF16 weights, ds::Linear per dram_sharded_table.hpp, rotating weight copies), bfp8-today
-// (old Pack dtypes, same ds::Linear + rotating copies), ds-w1/w2-reshard at R = 32; prefill-today and
-// prefill-unshard-w1/w2 (ds::Linear's R > 32 path) at 2,048 rows.
+// Per family: today (GGUF BF16 weights at the site's fidelity, rotating weight copies, through the site's standalone
+// call), bfp8-today (old Pack format at the site's format fidelity), bfp8-site (BFP8_b at the site's format fidelity
+// for old BF16 Pack families), ds-w1/w2-reshard at R = 32; prefill-today and prefill-unshard-w1/w2 at 2,048 rows.
+// The standalone dense sites (research/site-inventory.md), at the default qwen4.fp32 (hc,qsa,indexer,router) and
+// their standalone call boundary: one table for both the qwen_* rotating baselines and the dense_stream/* sweep
+// candidates. `name` is the dense_stream site name; the qwen_* family is "qwen_<qwen_family or name>". readers is
+// the dram_sharded_table.hpp baseline (DsLinear), occurrences the rotating weight copies per decode step,
+// legacy_k_block the old consumer's K block (ds::plan's in0_block_w for dram_sharded_table.hpp sites, ttnn::matmul's
+// 1D in0_block_w = 2 for every even Kt here for interleaved sites).
+struct QwenDenseSite {
+    const char* name;
+    const char* qwen_family = nullptr;  // default: name
+    std::uint32_t K = 0, N = 0;
+    DataType x = DataType::BFLOAT16, out = DataType::BFLOAT16;
+    DataType pack_w = DataType::BFLOAT16;  // the old Pack weight dtype
+    QwenRoute route = QwenRoute::DsLinear;
+    std::uint32_t readers = 0;
+    std::uint32_t occurrences = 0;
+    std::uint32_t weights = 1;
+    std::uint32_t legacy_k_block = 0;
+    MathFidelity bfp8_fid = MathFidelity::HiFi4;  // the site's fidelity for a BFP8_b weight
+};
+
+const std::vector<QwenDenseSite>& qwen_dense_sites() {
+    const auto hifi2 = MathFidelity::HiFi2, hifi4 = MathFidelity::HiFi4;
+    const auto fp32 = DataType::FLOAT32, bf16 = DataType::BFLOAT16, bfp8 = DataType::BFLOAT8_B;
+    static const std::vector<QwenDenseSite> sites = {
+        // src/model/dense/gr.cpp, dram_sharded_table.hpp (40 layers × 2 down_inject, 1 final mix; standalone unfused)
+        {.name = "gr_down",
+         .K = 8192,
+         .N = 384,
+         .x = fp32,
+         .out = fp32,
+         .pack_w = bf16,
+         .route = QwenRoute::DsLinear,
+         .readers = 1,
+         .occurrences = 80,
+         .legacy_k_block = 8,
+         .bfp8_fid = hifi4},
+        {.name = "gr_final",
+         .K = 8192,
+         .N = 256,
+         .x = fp32,
+         .out = fp32,
+         .pack_w = bf16,
+         .route = QwenRoute::DsLinear,
+         .readers = 1,
+         .occurrences = 1,
+         .legacy_k_block = 8,
+         .bfp8_fid = hifi4},
+        {.name = "gr_up",
+         .K = 256,
+         .N = 8192,
+         .x = fp32,
+         .out = fp32,
+         .pack_w = bfp8,
+         .route = QwenRoute::Interleaved,
+         .readers = 1,
+         .occurrences = 80,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        // src/model/dense/gdn.cpp, dram_sharded_table.hpp (30 GDN layers)
+        {.name = "gdn_qkv",
+         .K = 2048,
+         .N = 8192,
+         .x = bf16,
+         .out = bf16,
+         .pack_w = bfp8,
+         .route = QwenRoute::DsLinear,
+         .readers = 2,
+         .occurrences = 30,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        {.name = "gdn_z",
+         .K = 2048,
+         .N = 4096,
+         .x = bf16,
+         .out = bf16,
+         .pack_w = bfp8,
+         .route = QwenRoute::DsLinear,
+         .readers = 2,
+         .occurrences = 30,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        {.name = "gdn_out",
+         .K = 4096,
+         .N = 2048,
+         .x = bf16,
+         .out = fp32,
+         .pack_w = bf16,
+         .route = QwenRoute::DsLinear,
+         .readers = 2,
+         .occurrences = 30,
+         .legacy_k_block = 4,
+         .bfp8_fid = hifi4},
+        // src/model/dense/qsa.cpp, dram_sharded_table.hpp (10 QSA layers; q_proj standalone is an interleaved matmul)
+        {.name = "qsa_q",
+         .K = 2048,
+         .N = 8192,
+         .x = fp32,
+         .out = fp32,
+         .pack_w = bfp8,
+         .route = QwenRoute::Interleaved,
+         .readers = 2,
+         .occurrences = 10,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        {.name = "qsa_o",
+         .K = 4096,
+         .N = 2048,
+         .x = fp32,
+         .out = fp32,
+         .pack_w = bf16,
+         .route = QwenRoute::DsLinear,
+         .readers = 2,
+         .occurrences = 10,
+         .legacy_k_block = 4,
+         .bfp8_fid = hifi4},
+        {.name = "qsa_k",
+         .K = 2048,
+         .N = 512,
+         .x = fp32,
+         .out = fp32,
+         .pack_w = bfp8,
+         .route = QwenRoute::DsLinear,
+         .readers = 2,
+         .occurrences = 10,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        {.name = "qsa_v",
+         .K = 2048,
+         .N = 512,
+         .x = fp32,
+         .out = bf16,
+         .pack_w = bfp8,
+         .route = QwenRoute::DsLinear,
+         .readers = 2,
+         .occurrences = 10,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        {.name = "qsa_index",
+         .qwen_family = "qsa_index_qk",
+         .K = 2048,
+         .N = 640,
+         .x = fp32,
+         .out = fp32,
+         .pack_w = bfp8,
+         .route = QwenRoute::DsLinear,
+         .readers = 2,
+         .occurrences = 10,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        // src/model/dense/shared_expert.cpp, dram_sharded_table.hpp (40 layers; BF16 HiFi4, BFP8_b HiFi2)
+        {.name = "se_gate_up",
+         .K = 2048,
+         .N = 512,
+         .x = bf16,
+         .out = bf16,
+         .pack_w = bfp8,
+         .route = QwenRoute::DsLinear,
+         .readers = 2,
+         .occurrences = 40,
+         .weights = 2,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi2},
+        {.name = "se_down",
+         .K = 512,
+         .N = 2048,
+         .x = bf16,
+         .out = bf16,
+         .pack_w = bfp8,
+         .route = QwenRoute::DsLinear,
+         .readers = 2,
+         .occurrences = 40,
+         .legacy_k_block = 1,
+         .bfp8_fid = hifi2},
+        // src/model/dense/engram_add.cpp (one PLE layer, direct interleaved matmuls at HiFi4; bf16 -> fp32)
+        {.name = "ple_key",
+         .K = 2048,
+         .N = 8192,
+         .x = bf16,
+         .out = fp32,
+         .pack_w = bfp8,
+         .route = QwenRoute::Interleaved,
+         .readers = 2,
+         .occurrences = 1,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        {.name = "ple_value",
+         .K = 2048,
+         .N = 2048,
+         .x = bf16,
+         .out = fp32,
+         .pack_w = bfp8,
+         .route = QwenRoute::Interleaved,
+         .readers = 2,
+         .occurrences = 1,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        // src/model/dense/drafter.cpp (mtp.* tops, interleaved; fp32 -> fp32 at HiFi4 under qwen4.fp32.hc)
+        {.name = "drafter_fc_embedding",
+         .K = 2048,
+         .N = 2048,
+         .x = fp32,
+         .out = fp32,
+         .pack_w = bfp8,
+         .route = QwenRoute::Interleaved,
+         .readers = 2,
+         .occurrences = 1,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+        {.name = "drafter_fc_hidden",
+         .K = 2048,
+         .N = 2048,
+         .x = fp32,
+         .out = fp32,
+         .pack_w = bfp8,
+         .route = QwenRoute::Interleaved,
+         .readers = 2,
+         .occurrences = 1,
+         .legacy_k_block = 2,
+         .bfp8_fid = hifi4},
+    };
+    return sites;
+}
+
 void add_qwen_matmuls(Table& t) {
     const auto hifi2 = MathFidelity::HiFi2, hifi4 = MathFidelity::HiFi4;
     const auto fp32 = DataType::FLOAT32, bf16 = DataType::BFLOAT16, bfp8 = DataType::BFLOAT8_B;
-    struct QwenEntry {
-        const char* name;
-        QwenMatmul pack;            // old Pack dtypes (bfp8-today)
-        std::uint32_t readers;      // dram_sharded_table.hpp
-        std::uint32_t occurrences;  // per decode step (rotating weight copies)
-    };
-    const QwenEntry all[] = {
-        // src/model/dense/gr.cpp, dram_sharded_table.hpp:30-38 (40 layers × 2 down_inject, 1 final mix)
-        {"qwen_gr_down", {8192, 384, bf16, fp32, fp32, hifi4}, 1, 80},
-        {"qwen_gr_final", {8192, 256, bf16, fp32, fp32, hifi4}, 1, 1},
-        // src/model/dense/gdn.cpp, dram_sharded_table.hpp:45-46 (30 GDN layers)
-        {"qwen_gdn_out", {4096, 2048, bf16, bf16, fp32, hifi4}, 2, 30},
-        {"qwen_gdn_z", {2048, 4096, bfp8, bf16, bf16, hifi4}, 2, 30},
-        // src/model/dense/qsa.cpp, dram_sharded_table.hpp:47-50 (10 QSA layers)
-        {"qwen_qsa_o", {4096, 2048, bf16, fp32, fp32, hifi4}, 2, 10},
-        {"qwen_qsa_k", {2048, 512, bfp8, fp32, fp32, hifi4}, 2, 10},
-        {"qwen_qsa_v", {2048, 512, bfp8, fp32, bf16, hifi4}, 2, 10},
-        {"qwen_qsa_index_qk", {2048, 640, bfp8, fp32, fp32, hifi4}, 2, 10},
-        // src/model/dense/shared_expert.cpp, dram_sharded_table.hpp:51-53 (40 layers)
-        {"qwen_se_gate_up", {2048, 512, bfp8, bf16, bf16, hifi2, 2}, 2, 40},
-        {"qwen_se_down", {512, 2048, bfp8, bf16, bf16, hifi2}, 2, 40},
-    };
-    for (const auto& e : all) {
-        const std::string f = e.name;
-        QwenMatmul gguf = e.pack;
-        gguf.w = bf16;  // src/model/dense/gguf_weights.cpp: every 2-D dense matrix dequantized to BF16
-        const QwenMatmul pack = e.pack;
+    for (const auto& e : qwen_dense_sites()) {
+        const std::string f = "qwen_" + std::string(e.qwen_family != nullptr ? e.qwen_family : e.name);
+        const QwenMatmul bf16m{e.K, e.N, bf16, e.x, e.out, hifi4, e.weights, e.route};
+        const QwenMatmul bfp8m{e.K, e.N, bfp8, e.x, e.out, e.bfp8_fid, e.weights, e.route};
+        const QwenMatmul pack = e.pack_w == bfp8 ? bfp8m : bf16m;
         const std::uint32_t readers = e.readers, occ = e.occurrences;
-        const double gguf_bytes = weight_bytes(gguf);
+        const double bf16_bytes = weight_bytes(bf16m);
         const double pack_bytes = weight_bytes(pack);
-        t.push_back({f + "/today", 20, gguf_bytes, [gguf, readers, occ](ttnn::MeshDevice& d) {
-                         return qwen_ds_rotating(d, gguf, readers, R, occ);
+        const double bfp8_bytes = weight_bytes(bfp8m);
+        t.push_back({f + "/today", 20, bf16_bytes, [bf16m, readers, occ](ttnn::MeshDevice& d) {
+                         return qwen_site_rotating(d, bf16m, readers, R, occ);
                      }});
         t.push_back({f + "/bfp8-today", 20, pack_bytes, [pack, readers, occ](ttnn::MeshDevice& d) {
-                         return qwen_ds_rotating(d, pack, readers, R, occ);
+                         return qwen_site_rotating(d, pack, readers, R, occ);
                      }});
+        if (e.pack_w == bf16) {
+            t.push_back({f + "/bfp8-site", 20, bfp8_bytes, [bfp8m, readers, occ](ttnn::MeshDevice& d) {
+                             return qwen_site_rotating(d, bfp8m, readers, R, occ);
+                         }});
+        }
+        // Matching BFP8_b rotating baselines at the other swept fidelities (the site's own fidelity is bfp8-today or
+        // bfp8-site above).
+        for (const auto& [fid_name, fid] : std::vector<std::pair<const char*, MathFidelity>>{
+                 {"hifi4", hifi4}, {"hifi2", hifi2}, {"lofi", MathFidelity::LoFi}}) {
+            if (fid == e.bfp8_fid) {
+                continue;
+            }
+            QwenMatmul alt = bfp8m;
+            alt.fidelity = fid;
+            t.push_back({f + "/bfp8-" + fid_name, 20, bfp8_bytes, [alt, readers, occ](ttnn::MeshDevice& d) {
+                             return qwen_site_rotating(d, alt, readers, R, occ);
+                         }});
+        }
         for (const std::uint32_t r : {1U, 2U}) {
             t.push_back({f + "/ds-w" + std::to_string(r) + "-reshard", 20, pack_bytes, [pack, r](ttnn::MeshDevice& d) {
                              return qwen_ds(d, pack, r, R);
@@ -685,8 +952,14 @@ void add_qwen_matmuls(Table& t) {
         t.push_back(
             {f + "/prefill-today",
              2,
-             pack_bytes,
-             [pack](ttnn::MeshDevice& d) { return qwen_today(d, pack, kChunk); },
+             bf16_bytes,
+             [bf16m](ttnn::MeshDevice& d) { return qwen_today(d, bf16m, kChunk); },
+             kChunk});
+        t.push_back(
+            {f + "/prefill-bfp8-today",
+             2,
+             bfp8_bytes,
+             [bfp8m](ttnn::MeshDevice& d) { return qwen_today(d, bfp8m, kChunk); },
              kChunk});
         for (const std::uint32_t r : {1U, 2U}) {
             t.push_back(
@@ -698,7 +971,7 @@ void add_qwen_matmuls(Table& t) {
         }
     }
     // Measure-only: in0_block_w other than ds::plan's (8 for GR down; 2 for the head).
-    const QwenMatmul gr_down = all[0].pack;
+    const QwenMatmul gr_down{8192, 384, bf16, fp32, fp32, hifi4};
     for (const std::uint32_t bw : {4U, 16U}) {
         t.push_back(
             {"qwen_gr_down/ds-w1-reshard-bw" + std::to_string(bw),
@@ -3911,6 +4184,587 @@ void add_dense_stream(Table& t) {
     using ttiom::ops::DenseStreamConfig;
     using ttiom::ops::DenseStreamLayout;
     using ttiom::ops::DenseStreamPlacement;
+    using ttiom::ops::DenseStreamPlan;
+    using ttiom::ops::input_l1_memory_config;
+    using ttiom::ops::output_l1_memory_config;
+    using ttiom::ops::plan_dense_stream;
+    using ttiom::ops::weight_memory_config;
+    using ttiom::ops::WeightFormat;
+
+    constexpr auto bf16 = DataType::BFLOAT16;
+    constexpr auto bfp8 = DataType::BFLOAT8_B;
+    constexpr auto nm = DenseStreamLayout::BankLocalNMajor;
+    constexpr auto rot = DenseStreamLayout::RotatingBank;
+    constexpr auto d16 = DenseStreamPlacement::Direct16c;
+    constexpr auto sp10 = DenseStreamPlacement::Spread10;
+    constexpr auto h4 = MathFidelity::HiFi4;
+    constexpr auto h2 = MathFidelity::HiFi2;
+    constexpr auto lf = MathFidelity::LoFi;
+
+    // Single site table shared with the qwen_* baselines (QwenDenseSite above).
+    using Site = QwenDenseSite;
+    const auto& sites = qwen_dense_sites();
+    const auto site_of = [&](std::string_view name) -> Site {
+        for (const Site& s : sites) {
+            if (std::string_view(s.name) == name) {
+                return s;
+            }
+        }
+        throw std::logic_error("dense_stream: unknown site " + std::string(name));
+    };
+
+    auto make_cfg = [&](DataType w_dt, MathFidelity fid, std::uint32_t accum) {
+        DenseStreamConfig c;
+        c.layout = nm;
+        c.placement = d16;
+        c.fidelity = fid;
+        c.m_live = 1;
+        c.cores_per_bank = 2;
+        c.blk_k = 0;
+        c.ring_depth = 0;
+        c.use_trid_ring = false;
+        c.split_k = 1;
+        c.accum_k_block = accum;
+        c.reader_noc = 0;
+        c.writer_noc = 1;
+        c.weight_format = w_dt == bfp8 ? WeightFormat::Bfp8B : WeightFormat::Bf16;
+        return c;
+    };
+    const auto fid_name = [](MathFidelity f) {
+        return f == MathFidelity::HiFi4 ? "hifi4" : (f == MathFidelity::HiFi2 ? "hifi2" : "lofi");
+    };
+    const auto tolerance = [](DataType w_dt, MathFidelity fid) {
+        if (w_dt == bfp8) {
+            return fid == MathFidelity::LoFi ? 3e-2 : (fid == MathFidelity::HiFi2 ? 6e-3 : 5e-3);
+        }
+        return 1e-3;
+    };
+
+    // Copy one 32x32 logical tile block.
+    const auto copy_tile = [](const std::vector<float>& w,
+                              std::vector<float>& out,
+                              std::uint32_t src_k,
+                              std::uint32_t src_n,
+                              std::uint32_t dst_tr,
+                              std::uint32_t dst_tc,
+                              std::uint32_t N,
+                              std::uint32_t dst_cols) {
+        for (std::uint32_t r = 0; r < 32; ++r) {
+            const float* src = w.data() + (std::size_t{src_k * 32 + r}) * N + src_n * 32;
+            float* dst = out.data() + (std::size_t{dst_tr * 32 + r}) * dst_cols + dst_tc * 32;
+            std::copy_n(src, 32, dst);
+        }
+    };
+
+    // Logical [K, N] values into BankLocalNMajor's logical tensor [nt_per_bank * 32, banks * K].
+    const auto pack_bank_local_values =
+        [copy_tile](const std::vector<float>& w, std::uint32_t K, std::uint32_t N, std::uint32_t banks) {
+            const std::uint32_t kt = K / 32, nt = N / 32;
+            const std::uint32_t nt_per_bank = (nt + banks - 1) / banks;
+            const std::uint32_t rows = nt_per_bank * 32, cols = banks * K;
+            std::vector<float> out(std::size_t{rows} * cols, 0.0f);
+            const std::uint32_t base = nt / banks, rem = nt % banks;
+            for (std::uint32_t b = 0; b < banks; ++b) {
+                const std::uint32_t count = base + (b < rem ? 1U : 0U);
+                const std::uint32_t offset = b * base + std::min(b, rem);
+                for (std::uint32_t nl = 0; nl < count; ++nl) {
+                    const std::uint32_t n_tile = offset + nl;
+                    for (std::uint32_t k_tile = 0; k_tile < kt; ++k_tile) {
+                        copy_tile(w, out, k_tile, n_tile, nl, b * kt + k_tile, N, cols);
+                    }
+                }
+            }
+            return out;
+        };
+
+    // Logical [K, N] values into RotatingBank's logical tensor [K, N] (worker-major rotating-bank K-groups).
+    const auto pack_rotating_values = [copy_tile](
+                                          const std::vector<float>& w,
+                                          std::uint32_t K,
+                                          std::uint32_t N,
+                                          std::uint32_t banks,
+                                          std::uint32_t total_cores,
+                                          std::uint32_t group_k_tiles) {
+        const std::uint32_t kt = K / 32, nt = N / 32;
+        const std::uint32_t cols_per_worker = (nt + total_cores - 1) / total_cores;
+        const std::uint32_t workers = (nt + cols_per_worker - 1) / cols_per_worker;
+        const std::uint32_t pages_per_worker_per_bank = (kt / banks) * cols_per_worker;
+        std::vector<float> out(std::size_t{K} * N, 0.0f);
+        for (std::uint32_t wi = 0; wi < workers; ++wi) {
+            const std::uint32_t valid_cols = std::min(cols_per_worker, nt - wi * cols_per_worker);
+            for (std::uint32_t g = 0; g < kt / group_k_tiles; ++g) {
+                const std::uint32_t bank = (wi + g) % banks;
+                const std::uint32_t bank_page =
+                    wi * pages_per_worker_per_bank + (g / banks) * group_k_tiles * valid_cols;
+                for (std::uint32_t h = 0; h < group_k_tiles; ++h) {
+                    const std::uint32_t k_tile = g * group_k_tiles + h;
+                    for (std::uint32_t c = 0; c < valid_cols; ++c) {
+                        const std::uint32_t n_tile = wi * cols_per_worker + c;
+                        const std::size_t dst_tile = bank + banks * (bank_page + h * valid_cols + c);
+                        copy_tile(
+                            w,
+                            out,
+                            k_tile,
+                            n_tile,
+                            static_cast<std::uint32_t>(dst_tile / nt),
+                            static_cast<std::uint32_t>(dst_tile % nt),
+                            N,
+                            N);
+                    }
+                }
+            }
+        }
+        return out;
+    };
+
+    struct DsSpec {
+        std::string name;
+        Site site;
+        DataType w_dt;
+        MathFidelity fidelity;
+        DenseStreamConfig cfg;
+        bool l1_x = false;
+        bool l1_out = false;
+        bool prefill = false;
+        std::uint32_t live_rows = 1;
+        int reps = 20;  // same trace repetitions/copy schedule as the matched qwen_* baselines (20 decode, 2 prefill)
+        bool exact_expected = true;
+    };
+    std::vector<DsSpec> specs;
+    const auto add_spec = [&](std::string_view site_name,
+                              DataType w_dt,
+                              MathFidelity fid,
+                              std::string_view tail,
+                              DenseStreamConfig cfg,
+                              bool l1_x = false,
+                              bool l1_out = false,
+                              bool prefill = false,
+                              std::uint32_t live_rows = 1,
+                              int reps = 20,
+                              bool exact_expected = true) {
+        const Site s = site_of(site_name);
+        const std::string fmt = w_dt == bfp8 ? "bfp8" : "bf16";
+        std::string name = std::string("dense_stream/") + std::string(s.name) + "-" + fmt + "-" + fid_name(fid) + "-" +
+                           std::string(tail);
+        cfg.m_live = prefill ? 1U : live_rows;
+        // Readers-2 ds::Linear sites rotate the old multicore pipeline's cyclic K start, so even their same-block
+        // configurations are matched-block controls (tolerance bound, differing unbound), not bitwise-Exact checks.
+        const bool order_unpreserved = !prefill && s.route == QwenRoute::DsLinear && s.readers >= 2U;
+        specs.push_back(DsSpec{
+            .name = std::move(name),
+            .site = s,
+            .w_dt = w_dt,
+            .fidelity = fid,
+            .cfg = cfg,
+            .l1_x = l1_x,
+            .l1_out = l1_out,
+            .prefill = prefill,
+            .live_rows = live_rows,
+            .reps = reps,
+            .exact_expected = exact_expected && !order_unpreserved});
+    };
+
+    // Primary candidates: BF16 at the site's fidelity and BFP8_b at HiFi4/HiFi2/LoFi. Exactness is checked against
+    // the site's old K block (legacy_k_block); a changed block or split-K is a Reordered candidate.
+    const std::pair<DataType, MathFidelity> primary_fmts[] = {{bf16, h4}, {bfp8, h4}, {bfp8, h2}, {bfp8, lf}};
+    for (const Site& s : sites) {
+        for (const auto& [w_dt, fid] : primary_fmts) {
+            add_spec(s.name, w_dt, fid, "d16-m1-exact", make_cfg(w_dt, fid, s.legacy_k_block));
+        }
+        // Whole-K accumulation (Reordered): recommended only if it beats the Exact control.
+        add_spec(s.name, bf16, h4, "d16-m1-k0-ord", make_cfg(bf16, h4, 0), false, false, false, 1, 20, false);
+        add_spec(
+            s.name,
+            bfp8,
+            s.bfp8_fid,
+            "d16-m1-k0-ord",
+            make_cfg(bfp8, s.bfp8_fid, 0),
+            false,
+            false,
+            false,
+            1,
+            20,
+            false);
+        // Paired prefill R = 2,048 route on the same packed layout (Chunk: DRAM I/O, no split/accum/TRID).
+        for (const auto& [w_dt, fid] : {std::pair<DataType, MathFidelity>{bf16, h4}, {bfp8, s.bfp8_fid}}) {
+            DenseStreamConfig cfg = make_cfg(w_dt, fid, 0);
+            cfg.split_k = 1;
+            cfg.blk_k = 0;
+            cfg.ring_depth = 0;
+            cfg.use_trid_ring = false;
+            add_spec(s.name, w_dt, fid, "prefill-exact", cfg, false, false, true, 1, 2, true);
+        }
+    }
+
+    // Reader count, placement, K burst, ring depth, TRID on/off, NoC pair, L1 input/output, live-row and
+    // rotating-layout sweeps on representative wide and narrow sites.
+    const std::array<std::string_view, 4> knob_sites = {"gdn_qkv", "gdn_z", "qsa_o", "gr_down"};
+    for (const std::string_view sn : knob_sites) {
+        const Site s = site_of(sn);
+        const auto base = make_cfg(bf16, h4, s.legacy_k_block);
+        for (const std::uint32_t w : {1U, 3U}) {
+            DenseStreamConfig c = base;
+            c.cores_per_bank = w;
+            add_spec(sn, bf16, h4, "d16-m1-w" + std::to_string(w) + "-exact", c);
+        }
+        {
+            DenseStreamConfig c = base;
+            c.placement = sp10;
+            c.cores_per_bank = 3;
+            add_spec(sn, bf16, h4, "sp10-m1-exact", c);
+        }
+        for (const std::uint32_t bk : {16U, 8U}) {
+            DenseStreamConfig c = base;
+            c.blk_k = bk;
+            add_spec(sn, bf16, h4, "d16-m1-blk" + std::to_string(bk) + "-exact", c);
+        }
+        {
+            DenseStreamConfig c = base;
+            c.reader_noc = 1;
+            c.writer_noc = 0;
+            add_spec(sn, bf16, h4, "d16-m1-noc10-exact", c);
+        }
+        // Ring depth over its legal [2, 8] range (blk_k auto to fit L1), then TRID on/off at two fixed
+        // ring/blk pairs whose chunks_per_n keeps the TRID ring active.
+        for (const std::uint32_t rd : {2U, 3U, 4U, 5U, 6U, 7U, 8U}) {
+            DenseStreamConfig c = base;
+            c.ring_depth = rd;
+            add_spec(sn, bf16, h4, "d16-m1-ring" + std::to_string(rd) + "-exact", c);
+        }
+        for (const auto& [rd, bk] : {std::pair{2U, 32U}, std::pair{4U, 16U}}) {
+            DenseStreamConfig off = base;
+            off.ring_depth = rd;
+            off.blk_k = bk;
+            const std::string tag = "ring" + std::to_string(rd) + "-blk" + std::to_string(bk);
+            add_spec(sn, bf16, h4, "d16-m1-" + tag + "-exact", off);
+            DenseStreamConfig on = off;
+            on.use_trid_ring = true;
+            add_spec(sn, bf16, h4, "d16-m1-trid-" + tag + "-exact", on);
+        }
+        {
+            DenseStreamConfig c = base;
+            c.layout = rot;
+            c.cores_per_bank = 2;
+            c.accum_k_block = 0;
+            add_spec(sn, bf16, h4, "rot-d16-m1-ord", c, false, false, false, 1, 20, false);
+        }
+        add_spec(sn, bf16, h4, "d16-m4-exact", base, false, false, false, 4);
+    }
+    // L1-sharded input and output regimes. No existing producer writes dense_stream's replicated HEIGHT_SHARDED L1
+    // x layout, so the timed candidate boundary includes the explicit x repeat + reshard conversion (and the L1
+    // output candidates include the copy back to interleaved DRAM).
+    for (const Site& s : sites) {
+        add_spec(s.name, bf16, h4, "d16-m1-l1x-exact", make_cfg(bf16, h4, s.legacy_k_block), true);
+        add_spec(s.name, bfp8, s.bfp8_fid, "d16-m1-l1x-exact", make_cfg(bfp8, s.bfp8_fid, s.legacy_k_block), true);
+        add_spec(s.name, bf16, h4, "d16-m1-l1x-k0-ord", make_cfg(bf16, h4, 0), true, false, false, 1, 20, false);
+        add_spec(
+            s.name,
+            bfp8,
+            s.bfp8_fid,
+            "d16-m1-l1x-k0-ord",
+            make_cfg(bfp8, s.bfp8_fid, 0),
+            true,
+            false,
+            false,
+            1,
+            20,
+            false);
+    }
+    for (const std::string_view sn :
+         {"gdn_qkv",
+          "gdn_z",
+          "gdn_out",
+          "qsa_q",
+          "qsa_o",
+          "qsa_k",
+          "qsa_v",
+          "se_gate_up",
+          "se_down",
+          "ple_key",
+          "ple_value",
+          "gr_up"}) {
+        const Site s = site_of(sn);
+        add_spec(sn, bf16, h4, "d16-m1-l1o-exact", make_cfg(bf16, h4, s.legacy_k_block), false, true);
+    }
+    // Narrow-N split-K (Reordered): 2 and 4 partitions.
+    for (const std::string_view sn : {"qsa_k", "qsa_v", "qsa_index", "gr_down", "gr_final", "se_down", "se_gate_up"}) {
+        for (const std::uint32_t split : {2U, 4U}) {
+            DenseStreamConfig c = make_cfg(bf16, h4, 0);
+            c.split_k = split;
+            add_spec(
+                sn, bf16, h4, "d16-m1-split" + std::to_string(split) + "-ord", c, false, false, false, 1, 20, false);
+        }
+    }
+
+    for (const DsSpec& spec : specs) {
+        const Site& site = spec.site;
+        const double bpe = spec.w_dt == bfp8 ? 1.0625 : 2.0;
+        const double bytes = bpe * double(site.K) * double(site.N) * double(site.weights);
+        t.push_back(Bench{
+            .name = spec.name,
+            .reps = spec.reps,
+            .bytes = bytes,
+            .make =
+                [spec, bytes, pack_bank_local_values, pack_rotating_values, tolerance](ttnn::MeshDevice& dev) -> Case {
+                const auto info = dense_stream_device_info(dev);
+                const Site& s = spec.site;
+                const std::uint32_t rows = spec.prefill ? kChunk : R;
+                DenseStreamConfig cfg = spec.cfg;
+                cfg.m_live = spec.prefill ? 1U : spec.live_rows;
+                if (spec.prefill) {
+                    cfg.layout = nm;
+                    cfg.split_k = 1;
+                    cfg.accum_k_block = 0;
+                    cfg.use_trid_ring = false;
+                    cfg.ring_depth = 0;
+                    cfg.blk_k = 0;
+                }
+                const DenseStreamPlan plan = plan_dense_stream(s.K, s.N, info, cfg, s.x, spec.w_dt, s.out, rows);
+                const auto w_mc = weight_memory_config(plan, dev);
+                // Prefill-today keeps one static weight; matching copy boundaries means the paired prefill
+                // candidate also uses one copy. Decode candidates share the qwen_* occurrences/capped_copies rule.
+                const std::uint32_t copies = spec.prefill ? 1U : capped_copies(dev, s.occurrences, bytes);
+
+                const std::vector<std::uint32_t> w_dims =
+                    cfg.layout == nm ? std::vector<std::uint32_t>{plan.nt_per_bank * 32U, plan.banks * s.K}
+                                     : std::vector<std::uint32_t>{s.K, s.N};
+                const std::vector<float> w_vals =
+                    normal(std::size_t{s.K} * s.N, 0.02f, 71U + ((s.K / 32) % 97U) + ((s.N / 32) % 89U));
+                const std::vector<float> x_vals =
+                    normal(std::size_t{rows} * s.K, 0.5f, 83U + ((s.K / 32) % 97U) + ((s.N / 32) % 89U));
+                const Tensor x32 = upload(dev, x_vals, {rows, s.K}, s.x);
+                Tensor x_l1;
+                if (spec.l1_x) {
+                    // The site's x is DRAM-interleaved [rows, K]; dense_stream's replicated L1 layout needs
+                    // [total_cores * 32, K] with each core's 32-row shard identical. No existing producer writes
+                    // that layout, so the conversion is inside the timed candidate call.
+                    x_l1 = zeros(dev, {plan.total_cores * 32U, s.K}, s.x, Layout::TILE, input_l1_memory_config(plan));
+                }
+                const Tensor x_in = spec.l1_x ? x_l1 : x32;
+                const auto convert_x = [=] {
+                    if (!spec.l1_x) {
+                        return;
+                    }
+                    ttnn::repeat(
+                        x32,
+                        ttsl::SmallVector<std::uint32_t>{1, 1, plan.total_cores, 1},
+                        input_l1_memory_config(plan),
+                        x_l1);
+                };
+
+                const std::vector<float> packed_vals =
+                    cfg.layout == nm
+                        ? pack_bank_local_values(w_vals, s.K, s.N, plan.banks)
+                        : pack_rotating_values(w_vals, s.K, s.N, plan.banks, plan.total_cores, cfg.group_k_tiles);
+                const auto make_checked_weight = [&]() {
+                    Tensor t0 = upload(dev, packed_vals, w_dims, spec.w_dt);
+                    if (cfg.layout == nm) {
+                        t0 = ttnn::to_memory_config(t0, w_mc);
+                    }
+                    return t0;
+                };
+                std::vector<std::vector<Tensor>> weight_sets;
+                weight_sets.reserve(copies);
+                for (std::uint32_t c = 0; c < copies; ++c) {
+                    std::vector<Tensor> ws;
+                    ws.reserve(s.weights);
+                    for (std::uint32_t i = 0; i < s.weights; ++i) {
+                        if (c == 0) {
+                            ws.push_back(make_checked_weight());
+                        } else {
+                            ws.push_back(zeros(dev, w_dims, spec.w_dt, Layout::TILE, w_mc));
+                        }
+                    }
+                    weight_sets.push_back(std::move(ws));
+                }
+                const auto weight_sets_ptr = std::make_shared<std::vector<std::vector<Tensor>>>(std::move(weight_sets));
+                const auto make_outs = [&](bool l1) {
+                    std::vector<Tensor> outs;
+                    outs.reserve(s.weights);
+                    for (std::uint32_t i = 0; i < s.weights; ++i) {
+                        if (l1) {
+                            outs.push_back(zeros(dev, {rows, s.N}, s.out, Layout::TILE, output_l1_memory_config(plan)));
+                        } else {
+                            outs.push_back(zeros(dev, {rows, s.N}, s.out));
+                        }
+                    }
+                    return outs;
+                };
+                const auto l1_outs_ptr =
+                    std::make_shared<std::vector<Tensor>>(spec.l1_out ? make_outs(true) : std::vector<Tensor>{});
+                const auto dram_outs_ptr = std::make_shared<std::vector<Tensor>>(make_outs(false));
+                const auto cursor = std::make_shared<std::size_t>(0);
+                const auto run_candidate = [=](const std::vector<Tensor>& ws, const std::vector<Tensor>& outv) {
+                    for (std::size_t i = 0; i < ws.size(); ++i) {
+                        dense_stream(x_in, ws[i], outv[i], cfg);
+                    }
+                };
+
+                // Check baseline: the site's current standalone call at the same format/fidelity/K block; prefill
+                // candidates use the interleaved prefill-today call (same format and fidelity).
+                const bool use_ds_baseline = !spec.prefill && s.route == QwenRoute::DsLinear;
+                std::shared_ptr<ds::Linear> base_lin;
+                Tensor base_w;
+                std::uint32_t base_width = s.N;
+                if (use_ds_baseline) {
+                    const ds::Plan bp = ds::plan(s.K, s.N, s.readers, 1, ds::device_facts(dev), s.out, spec.w_dt, s.x);
+                    base_lin = std::make_shared<ds::Linear>(dev, bp, rows, spec.fidelity, s.out);
+                    base_width = bp.chunk_tiles * 32;
+                    std::vector<float> padded(std::size_t{s.K} * base_width, 0.0f);
+                    for (std::uint32_t k = 0; k < s.K; ++k) {
+                        std::copy_n(
+                            w_vals.begin() + static_cast<std::ptrdiff_t>(std::size_t{k} * s.N),
+                            s.N,
+                            padded.begin() + static_cast<std::ptrdiff_t>(std::size_t{k} * base_width));
+                    }
+                    base_w = ttnn::to_memory_config(
+                        upload(dev, padded, {s.K, base_width}, spec.w_dt), ds::weight_memory_config(bp, dev));
+                } else {
+                    base_w = upload(dev, w_vals, {s.K, s.N}, spec.w_dt);
+                }
+                std::vector<Tensor> base_outs;
+                base_outs.reserve(s.weights);
+                for (std::uint32_t i = 0; i < s.weights; ++i) {
+                    base_outs.push_back(zeros(dev, {rows, base_width}, s.out));
+                }
+                std::vector<Tensor> base_ws(s.weights, base_w);
+
+                struct CheckState {
+                    bool done = false;
+                    double rel = 0.0;
+                    double max_abs = 0.0;
+                    std::size_t diff = 0;
+                };
+                const auto check_state = std::make_shared<CheckState>();
+                const auto eval_check = [=, &dev]() {
+                    CheckState& cs = *check_state;
+                    if (cs.done) {
+                        return;
+                    }
+                    convert_x();
+                    std::vector<Tensor> cand_l1_outs;
+                    std::vector<Tensor> cand_dram_outs;
+                    cand_dram_outs.reserve(s.weights);
+                    if (spec.l1_out) {
+                        for (std::uint32_t i = 0; i < s.weights; ++i) {
+                            cand_l1_outs.push_back(
+                                zeros(dev, {rows, s.N}, s.out, Layout::TILE, output_l1_memory_config(plan)));
+                            cand_dram_outs.push_back(zeros(dev, {rows, s.N}, s.out));
+                        }
+                        run_candidate((*weight_sets_ptr)[0], cand_l1_outs);
+                        for (std::uint32_t i = 0; i < s.weights; ++i) {
+                            ttnn::to_memory_config(cand_l1_outs[i], MemoryConfig{}, std::nullopt, cand_dram_outs[i]);
+                        }
+                    } else {
+                        for (std::uint32_t i = 0; i < s.weights; ++i) {
+                            cand_dram_outs.push_back(zeros(dev, {rows, s.N}, s.out));
+                        }
+                        run_candidate((*weight_sets_ptr)[0], cand_dram_outs);
+                    }
+                    if (use_ds_baseline) {
+                        base_lin->run(x32, base_ws, base_outs);
+                    } else {
+                        for (std::uint32_t i = 0; i < s.weights; ++i) {
+                            linear(x32, base_w, spec.fidelity, s.out, base_outs[i]);
+                        }
+                    }
+                    finish(dev);
+                    const std::uint32_t check_rows = spec.prefill ? rows : spec.live_rows;
+                    const Tensor ca = slice(cand_dram_outs[0], {0, 0, 0, 0}, {1, 1, check_rows, s.N});
+                    const Tensor bb = slice(base_outs[0], {0, 0, 0, 0}, {1, 1, check_rows, s.N});
+                    cs.rel = rel_l2(ca, bb);
+                    cs.max_abs = max_abs(ca, bb);
+                    const std::vector<float> va = host_values(ca), vb = host_values(bb);
+                    if (va.size() != vb.size()) {
+                        throw std::runtime_error("dense_stream check: sizes differ");
+                    }
+                    std::size_t n = 0;
+                    for (std::size_t i = 0; i < va.size(); ++i) {
+                        n += static_cast<std::size_t>(
+                            std::bit_cast<std::uint32_t>(va[i]) != std::bit_cast<std::uint32_t>(vb[i]));
+                    }
+                    cs.diff = n;
+                    cs.done = true;
+                };
+
+                const std::uint32_t reductions = cfg.split_k > 1 ? cfg.split_k - 1 : 0;
+                const std::uint32_t cand_x_rep = spec.l1_x ? 1U : 0U;
+                const std::uint32_t cand_x_reshard = spec.l1_x ? 1U : 0U;
+                const std::uint32_t cand_out_copy = spec.l1_out ? 1U : 0U;
+                const std::uint32_t base_x_reshard = use_ds_baseline ? 1U : 0U;
+                const std::uint32_t base_out_copy = use_ds_baseline ? 1U : 0U;
+                if (spec.prefill) {
+                    std::printf(
+                        "  %s boundary: candidate weight_unpacks=1 scratch_bytes=%llu; baseline none\n",
+                        spec.name.c_str(),
+                        static_cast<unsigned long long>(plan.scratch_bytes));
+                } else {
+                    std::printf(
+                        "  %s boundary: candidate x_replicates=%u x_reshards=%u out_copies=%u reductions=%u "
+                        "l1x=%d l1o=%d; baseline x_reshards=%u out_copies=%u\n",
+                        spec.name.c_str(),
+                        cand_x_rep,
+                        cand_x_reshard,
+                        cand_out_copy,
+                        reductions,
+                        spec.l1_x ? 1 : 0,
+                        spec.l1_out ? 1 : 0,
+                        base_x_reshard,
+                        base_out_copy);
+                }
+
+                const double bound = spec.exact_expected ? 0.0 : tolerance(spec.w_dt, spec.fidelity);
+                const std::string against = spec.prefill ? "prefill-today" : "site";
+                return Case{
+                    .run =
+                        [=] {
+                            const std::size_t idx = (*cursor)++ % weight_sets_ptr->size();
+                            convert_x();
+                            const std::vector<Tensor>& ws = (*weight_sets_ptr)[idx];
+                            if (spec.l1_out) {
+                                run_candidate(ws, *l1_outs_ptr);
+                                for (std::size_t i = 0; i < ws.size(); ++i) {
+                                    ttnn::to_memory_config(
+                                        (*l1_outs_ptr)[i], MemoryConfig{}, std::nullopt, (*dram_outs_ptr)[i]);
+                                }
+                            } else {
+                                run_candidate(ws, *dram_outs_ptr);
+                            }
+                        },
+                    .check =
+                        [=] {
+                            eval_check();
+                            return check_state->rel;
+                        },
+                    .max_abs = spec.exact_expected ? std::function<double()>([=] {
+                        eval_check();
+                        return check_state->max_abs;
+                    })
+                                                   : std::function<double()>{},
+                    .differing =
+                        [=] {
+                            eval_check();
+                            return check_state->diff;
+                        },
+                    .against = against,
+                    .bound = bound,
+                    .bound_differing = spec.exact_expected,
+                };
+            },
+            .rows = spec.prefill ? kChunk : R,
+        });
+    }
+}
+
+// Previous OP-DENSE-STREAM dense_stream/* family kept for reproducibility of docs/perf/exp/261217-OP-DENSE-STREAM.md
+// (LM head chunks, GR down 8192x288, BFP4 and HiFi2/LoFi/rotating variants). Its boundaries match that record; the
+// STREAM-TUNE candidates, baselines and checks live in add_dense_stream above.
+void add_dense_stream_legacy(Table& t) {
+    using ttiom::ops::dense_stream;
+    using ttiom::ops::dense_stream_device_info;
+    using ttiom::ops::DenseStreamConfig;
+    using ttiom::ops::DenseStreamLayout;
+    using ttiom::ops::DenseStreamPlacement;
     using ttiom::ops::input_l1_memory_config;
     using ttiom::ops::plan_dense_stream;
     using ttiom::ops::weight_memory_config;
@@ -6380,6 +7234,7 @@ Table benches() {
     add_weight_matmuls(t);
     add_qwen_matmuls(t);
     add_dense_stream(t);
+    add_dense_stream_legacy(t);
     add_q8_code_matmul(t);
     add_gdn_proj(t);
     add_head_topk(t);
@@ -6454,7 +7309,8 @@ void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
         if (c.differing) {
             try {
                 const std::size_t v = c.differing();
-                std::printf("  %s check differing values vs %s: %zu%s\n", name, vs, v, verdict(double(v)).c_str());
+                const std::string vtext = c.bound_differing ? verdict(double(v)) : std::string();
+                std::printf("  %s check differing values vs %s: %zu%s\n", name, vs, v, vtext.c_str());
             } catch (const std::exception& e) {
                 std::printf("  %s check FAILED: %.300s\n", name, e.what());
             }
