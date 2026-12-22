@@ -82,7 +82,10 @@ struct ComparePolicy {
             .max_pick_diff = max_diff};
     }
     static ComparePolicy reordered_long() {
-        return reordered(1.50, 0.995, false, false, 0.998, 0.80, 0.95, std::nullopt);
+        // ZeroMoe at 8K amplifies router_proj's 0-6 ULP (~1e-7) split-K FP32 rounding in shared_gate_ across BF16
+        // boundaries (even unfused-vs-unfused QSA drops to cos 0.9925 at pos 8293); 0.99 accommodates this without
+        // relaxing max_abs_diff (1.50), pick-overlap floors, self-consistency, or 2K reordered() (0.9995).
+        return reordered(1.50, 0.99, false, false, 0.998, 0.80, 0.95, std::nullopt);
     }
 };
 
@@ -1165,6 +1168,16 @@ TEST_SUITE("host") {
         CHECK(compare_logits(logits_a, logits_drift, long8k, "reordered_drift_8k_ok").ok);
         const std::vector<float> logits_drift_8k{1.0F, 2.0F, 6.60F, -1.0F};
         CHECK_FALSE(compare_logits(logits_a, logits_drift_8k, long8k, "reordered_drift_8k_fail").ok);
+
+        // Cosine floors: 8K long accepts ~0.992 (>= 0.99) and rejects ~0.9896 (< 0.99); fast 2K keeps 0.9995.
+        const std::vector<float> cos_base_8k{10.0F, 0.0F};
+        const std::vector<float> cos_0992{10.0F, 1.26F};   // cos ~= 0.992155, max_abs = 1.26 <= 1.50
+        const std::vector<float> cos_09896{10.0F, 1.45F};  // cos ~= 0.989650, max_abs = 1.45 <= 1.50
+        CHECK(compare_logits(cos_base_8k, cos_0992, long8k, "reordered_8k_cos_0992").ok);
+        CHECK_FALSE(compare_logits(cos_base_8k, cos_09896, long8k, "reordered_8k_cos_09896").ok);
+        const std::vector<float> cos_base_2k{5.0F, 0.0F};
+        const std::vector<float> cos_09992{5.0F, 0.20F};  // cos ~= 0.999201 < 0.9995, max_abs = 0.20 <= 0.25
+        CHECK_FALSE(compare_logits(cos_base_2k, cos_09992, fast, "reordered_2k_cos_09992").ok);
 
         // Argmax flip fails when require_argmax_match=true, passes under Reordered ZeroMoe defaults (false).
         const ComparePolicy strict_argmax = ComparePolicy::reordered(0.05, 0.9999, true, false);

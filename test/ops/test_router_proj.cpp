@@ -427,6 +427,16 @@ void check_unused_rows_exact_pos_zero(const std::vector<float>& vals, std::uint3
     }
 }
 
+std::uint64_t fp32_ulp_diff(float a, float b) {
+    auto to_ordered = [](float v) -> std::int64_t {
+        const auto bits = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(v));
+        return bits < 0 ? (static_cast<std::int64_t>(0x80000000U) - static_cast<std::int64_t>(bits & 0x7FFFFFFF))
+                        : (static_cast<std::int64_t>(0x80000000U) + static_cast<std::int64_t>(bits));
+    };
+    const std::int64_t d = to_ordered(a) - to_ordered(b);
+    return static_cast<std::uint64_t>(d < 0 ? -d : d);
+}
+
 }  // namespace
 
 TEST_SUITE("device") {
@@ -600,6 +610,61 @@ TEST_SUITE("device") {
                 CHECK(std::memcmp(sd.data(), sl.data(), sd.size() * sizeof(float)) == 0);
                 CHECK(std::memcmp(ld.data(), ll.data(), ld.size() * sizeof(float)) == 0);
             }
+        }
+    }
+
+    TEST_CASE("Direct16c L1 shared_gate matches sequential matmul within tight FP32 ULP bounds") {
+        // Regression guard for 015-QW4-PERF/QSA/FUSED-LONG-COSINE: router_proj's 16-way split-K FP32 reduction on
+        // Direct16c L1 ffn_x_l1 must match sequential ttnn::matmul (HiFi4 FP32) within tight FP32 ULP bounds
+        // (split-K rounding only, no kernel/L1 error), match FP64 within HiFi4 precision, and write exact +0.0f on
+        // unused rows.
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        auto x_host = make_random_bf16_rounded(std::size_t{kRouterProjTile} * kRouterProjK, 1201U, 0.5F);
+        auto w_host = make_merged_router_weight_host(1202U, 0.04F);
+        // Bias the first 64 elements of rows 0..3 so the O(1) shared_gate dot product sits well away from zero
+        // (matching Qwen4's typical [-2.5, -0.5] shared_gate range) and ULP bounds are strictly meaningful.
+        for (std::uint32_t r = 0U; r < 4U; ++r) {
+            for (std::uint32_t k = 0U; k < 64U; ++k) {
+                x_host[std::size_t{r} * kRouterProjK + k] = static_cast<float>(bfloat16(-0.5F));
+                w_host[std::size_t{k} * kRouterProjN + kRouterProjExperts] = static_cast<float>(bfloat16(0.0625F));
+            }
+        }
+        const auto ref = host_router_proj_fp64(x_host, w_host, 4U);
+
+        const Tensor x_dram = upload_tile_tensor(dev, x_host, kRouterProjTile, kRouterProjK, DataType::BFLOAT16);
+        const Tensor x_l1 = ttnn::to_memory_config(x_dram, gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16));
+        const Tensor w_inter = upload_tile_tensor(dev, w_host, kRouterProjK, kRouterProjN, DataType::BFLOAT16);
+        const Tensor w_packed = pack_device_weight_router_proj(dev, w_inter);
+
+        const auto mm_cfg = ttiom::dense::matmul_config(MathFidelity::HiFi4);
+        const Tensor mm_out = ttnn::matmul(
+            x_dram, w_inter, false, false, std::nullopt, DataType::FLOAT32, std::nullopt, std::nullopt, mm_cfg);
+        const auto mm_host = mm_out.to_vector<float>();
+
+        for (const std::uint32_t m_live : {1U, 4U}) {
+            CAPTURE(m_live);
+            const Tensor probs_out = make_dirty_fp32_out(dev, kRouterProjTile, kRouterProjExperts);
+            const Tensor sg_out = make_dirty_fp32_out(dev, kRouterProjTile, 1U);
+
+            router_proj(
+                x_l1, w_packed, probs_out, sg_out, RouterProjConfig{.fidelity = MathFidelity::HiFi4, .m_live = m_live});
+
+            const auto got_sg = sg_out.to_vector<float>();
+            for (std::uint32_t r = 0U; r < m_live; ++r) {
+                CAPTURE(r);
+                const float ref_fp64 = ref.shared_gate[r];
+                const float ref_mm = mm_host[std::size_t{r} * kRouterProjN + kRouterProjExperts];
+                REQUIRE(std::abs(ref_mm) >= 0.5F);
+                const double rel_fp64 =
+                    std::abs(static_cast<double>(got_sg[r]) - static_cast<double>(ref_fp64)) / std::abs(ref_fp64);
+                const double rel_mm =
+                    std::abs(static_cast<double>(got_sg[r]) - static_cast<double>(ref_mm)) / std::abs(ref_mm);
+                CHECK(fp32_ulp_diff(got_sg[r], ref_mm) <= 16U);
+                CHECK(rel_mm <= 1e-5);
+                CHECK(rel_fp64 <= 1e-3);
+            }
+            check_unused_rows_exact_pos_zero(got_sg, m_live, 1U);
         }
     }
 
