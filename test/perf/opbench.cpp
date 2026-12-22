@@ -4306,6 +4306,7 @@ void add_gr_up_mix(Table& t) {
         MathFidelity fid;
         std::uint32_t occurrences;
         int reps;
+        bool q8 = false;
     };
 
     auto w_bytes_fn = [](std::uint32_t K, std::uint32_t N, DataType w_dt) -> double {
@@ -4316,6 +4317,8 @@ void add_gr_up_mix(Table& t) {
     const std::vector<GrUpMixSpec> specs = {
         {"gr_up_mix/bf16-hifi4-bf16out", true, false, DataType::BFLOAT16, MathFidelity::HiFi4, 80, 60},
         {"gr_up_mix/bf16-hifi4-fp32out", false, true, DataType::BFLOAT16, MathFidelity::HiFi4, 80, 60},
+        {"gr_up_mix/q8-hifi4-bf16out", true, false, DataType::BFLOAT8_B, MathFidelity::HiFi4, 80, 60, true},
+        {"gr_up_mix/q8-hifi4-fp32out", false, true, DataType::BFLOAT8_B, MathFidelity::HiFi4, 80, 60, true},
         {"gr_up_mix/bfp8-hifi2", true, false, DataType::BFLOAT8_B, MathFidelity::HiFi2, 80, 60},
         {"gr_up_mix/bfp4-lofi", true, false, DataType::BFLOAT4_B, MathFidelity::LoFi, 80, 60},
     };
@@ -4323,7 +4326,7 @@ void add_gr_up_mix(Table& t) {
     for (const auto& s : specs) {
         constexpr std::uint32_t K = 256;
         constexpr std::uint32_t N = 8192;
-        const double bytes = w_bytes_fn(K, N, s.w_dt);
+        const double bytes = s.q8 ? ttiom::ops::q8_code_geometry(K, N, 8).padded_bytes : w_bytes_fn(K, N, s.w_dt);
         t.push_back(Bench{
             .name = s.name,
             .reps = s.reps,
@@ -4336,9 +4339,19 @@ void add_gr_up_mix(Table& t) {
                 const auto plan = plan_dense_stream(K, N, info, ds_cfg, DataType::FLOAT32, s.w_dt, DataType::FLOAT32);
                 const auto w_mc = weight_memory_config(plan, dev);
                 const std::uint32_t copies = capped_copies(dev, s.occurrences, bytes);
-                std::vector<Tensor> ws;
+                std::vector<Tensor> ws, scales;
+                MemoryConfig scale_mc;
+                if (s.q8) {
+                    const auto pair = ttiom::ops::plan_q8_code_matmul(K, N, info);
+                    scale_mc = ttiom::ops::q8_code_scale_memory_config(pair, dev);
+                    scales.reserve(copies);
+                }
                 ws.reserve(copies);
                 for (std::uint32_t c = 0; c < copies; ++c) {
+                    if (s.q8) {
+                        scales.push_back(zeros(
+                            dev, {plan.nt_per_bank, plan.banks * K}, DataType::UINT16, Layout::ROW_MAJOR, scale_mc));
+                    }
                     ws.push_back(zeros(dev, {plan.nt_per_bank * 32U, plan.banks * K}, s.w_dt, Layout::TILE, w_mc));
                 }
                 const MemoryConfig xn_mc(
@@ -4375,10 +4388,22 @@ void add_gr_up_mix(Table& t) {
                     .mirror_dram = false,
                     .fidelity = s.fid,
                 };
+                if (s.q8) {
+                    cfg.weight_format = ttiom::ops::WeightFormat::Q8Code;
+                }
                 const auto cursor = std::make_shared<std::size_t>(0);
                 return {.run = [=] {
                     const std::size_t idx = (*cursor)++ % ws.size();
-                    gr_up_mix(act, xn, ws[idx], x16, x32, std::nullopt, cfg, live_rows);
+                    gr_up_mix(
+                        act,
+                        xn,
+                        ws[idx],
+                        x16,
+                        x32,
+                        std::nullopt,
+                        cfg,
+                        live_rows,
+                        s.q8 ? std::optional(scales[idx]) : std::nullopt);
                 }};
             },
         });

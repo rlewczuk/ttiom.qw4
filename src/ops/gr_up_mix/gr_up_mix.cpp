@@ -20,6 +20,8 @@
 #include "ops/dense_stream/plan.hpp"
 #include "ops/gr_up_mix/gr_up_mix_kernel_sources.hpp"
 #include "ops/gr_up_mix/plan.hpp"
+#include "ops/q8_code_matmul/q8_code_matmul_kernel_sources.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace ttiom::ops {
 
@@ -96,6 +98,25 @@ std::vector<CoreCoord> shard_cores_in_order(const ShardSpec& spec) {
     return corerange_to_cores(spec.grid, std::nullopt, row_major);
 }
 
+constexpr uint32_t cb_scale = tt::CBIndex::c_6;
+constexpr uint32_t cb_raw = tt::CBIndex::c_7;
+
+void configure_q8(
+    auto& add_cb,
+    KernelDescriptor& reader,
+    KernelDescriptor& compute,
+    ComputeConfigDescriptor& cc,
+    const char* rd,
+    const char* mm) {
+    add_cb(cb_scale, detail::kGrScaleTiles * 4096U, tt::DataFormat::Float32, 4096U);
+    add_cb(cb_raw, detail::kGrRawBytes, tt::DataFormat::UInt16, 64U);
+    cc.unpack_to_dest_mode[cb_scale] = UnpackToDestMode::UnpackToDestFp32;
+    const std::string defs = "#define GR_Q8 1\n#define CB_SCALE " + std::to_string(cb_scale) + "\n#define CB_RAW " +
+                             std::to_string(cb_raw) + "\n";
+    reader.kernel_source = defs + q8_code_matmul_kernels::scale_read_helper + gr_up_mix_kernels::q8_reader + rd;
+    compute.kernel_source = defs + q8_code_matmul_kernels::scale_apply_helper + gr_up_mix_kernels::q8_compute + mm;
+}
+
 struct GrUpMixDeviceOperation {
     struct operation_attributes_t {
         bool emit_bf16 = true;
@@ -113,6 +134,10 @@ struct GrUpMixDeviceOperation {
         std::optional<Tensor> x_fp32_out;
         std::optional<Tensor> x_dram_mirror;
         std::optional<Tensor> live_rows_table;
+        std::optional<Tensor> scales;
+        std::optional<ttnn::Shape> scale_shape() const {
+            return scales ? std::optional(scales->logical_shape()) : std::nullopt;
+        }
     };
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
@@ -132,7 +157,8 @@ struct GrUpMixDeviceOperation {
             const std::optional<ttnn::DataType> mirror_dt =
                 args.x_dram_mirror.has_value() ? std::optional<ttnn::DataType>(args.x_dram_mirror->dtype())
                                                : std::nullopt;
-            const detail::GrUpMixPlan p = detail::plan_gr_up_mix(info, cfg, args.w_up.dtype(), mirror_dt);
+            const detail::GrUpMixPlan p =
+                detail::plan_gr_up_mix(info, cfg, args.w_up.dtype(), mirror_dt, 1, args.scale_shape());
 
             const CoreRangeSet worker_crs = detail::cores_to_range_set(p.cores);
 
@@ -302,6 +328,9 @@ struct GrUpMixDeviceOperation {
             cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
             cc.unpack_to_dest_mode[cb_xn] = UnpackToDestMode::UnpackToDestFp32;
             cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+            if (args.scales) {
+                configure_q8(add_cb, reader, compute, cc, gr_up_mix_kernels::reader, gr_up_mix_kernels::compute);
+            }
             compute.config = cc;
 
             // Physical NOC coordinates for workers, act shards, and xn shards.
@@ -339,7 +368,8 @@ struct GrUpMixDeviceOperation {
                 const std::uint32_t b = p.core_bank[cid];
                 const std::uint32_t ns = p.core_n_start[cid];
                 const std::uint32_t ne = p.core_n_end[cid];
-                reader.emplace_runtime_args(c, {args.w_up.buffer(), b, ns, ne});
+                reader.emplace_runtime_args(
+                    c, {args.w_up.buffer(), b, ns, ne, args.scales ? args.scales->buffer() : args.w_up.buffer()});
 
                 std::vector<std::variant<std::uint32_t, Buffer*>> w_args;
                 w_args.emplace_back(args.act.buffer());
@@ -409,7 +439,7 @@ struct GrUpMixDeviceOperation {
                 args.x_dram_mirror.has_value() ? std::optional<ttnn::DataType>(args.x_dram_mirror->dtype())
                                                : std::nullopt;
             const detail::GrUpMixPlan p =
-                detail::plan_gr_up_mix(info, cfg, args.w_up.dtype(), mirror_dt, attrs.m_tiles);
+                detail::plan_gr_up_mix(info, cfg, args.w_up.dtype(), mirror_dt, attrs.m_tiles, args.scale_shape());
 
             // Partition available compute grid cores into G disjoint 16-core row-sharded groups (group 0 = Direct16c).
             const std::uint32_t total_grid = info.grid_x * info.grid_y;
@@ -573,6 +603,15 @@ struct GrUpMixDeviceOperation {
             cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
             cc.unpack_to_dest_mode[cb_xn] = UnpackToDestMode::UnpackToDestFp32;
             cc.unpack_to_dest_mode[cb_recv] = UnpackToDestMode::UnpackToDestFp32;
+            if (args.scales) {
+                configure_q8(
+                    add_cb,
+                    reader,
+                    compute,
+                    cc,
+                    gr_up_mix_kernels::reader_multirow,
+                    gr_up_mix_kernels::compute_multirow);
+            }
             compute.config = cc;
 
             const std::uint32_t base_m = p.m_tiles / num_groups;
@@ -587,7 +626,13 @@ struct GrUpMixDeviceOperation {
 
                 for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
                     const CoreCoord c = groups[g][cid];
-                    reader.emplace_runtime_args(c, {args.w_up.buffer(), p.core_bank[cid], p.core_n_start[cid]});
+                    reader.emplace_runtime_args(
+                        c,
+                        {args.w_up.buffer(),
+                         p.core_bank[cid],
+                         p.core_n_start[cid],
+                         args.scales ? args.scales->buffer() : args.w_up.buffer(),
+                         m_count});
 
                     std::vector<std::variant<std::uint32_t, Buffer*>> w_args;
                     w_args.emplace_back(args.act.buffer());
@@ -671,7 +716,8 @@ struct GrUpMixDeviceOperation {
         };
         const std::optional<ttnn::DataType> mirror_dt =
             args.x_dram_mirror.has_value() ? std::optional<ttnn::DataType>(args.x_dram_mirror->dtype()) : std::nullopt;
-        const detail::GrUpMixPlan plan = detail::plan_gr_up_mix(info, cfg, args.w_up.dtype(), mirror_dt, attrs.m_tiles);
+        const detail::GrUpMixPlan plan =
+            detail::plan_gr_up_mix(info, cfg, args.w_up.dtype(), mirror_dt, attrs.m_tiles, args.scale_shape());
 
         // Validate w_up against OP-DENSE-STREAM BankLocalNMajor contract for K=256, N=8192.
         DenseStreamConfig ds_cfg;
@@ -694,6 +740,28 @@ struct GrUpMixDeviceOperation {
         }
         const auto& w_shape = args.w_up.logical_shape();
         validate_unit_batch_dims(w_shape, "w_up");
+        if (args.scales) {
+            const auto& sc = *args.scales;
+            const Tile code_tile = args.w_up.tensor_spec().tile();
+            if (code_tile.get_transpose_within_face() || code_tile.get_transpose_of_faces()) {
+                throw std::invalid_argument("gr_up_mix: Q8 code tiles must be untransposed");
+            }
+            Q8CodeMatmulPlan pair;
+            pair.geometry = q8_code_geometry(detail::kGrUpMixK, detail::kGrUpMixN, info.banks);
+            auto aliases = [&](const std::optional<Tensor>& t) { return t && t->buffer() == sc.buffer(); };
+            if (!sc.is_allocated() || sc.device() != dev || sc.layout() != Layout::ROW_MAJOR ||
+                sc.dtype() != ttnn::DataType::UINT16 || sc.padded_shape() != sc.logical_shape() ||
+                sc.memory_config() != q8_code_scale_memory_config(pair, *dev) ||
+                sc.buffer()->aligned_page_size() != pair.geometry.kt * kQ8ScaleStripBytes ||
+                sc.buffer()->size() != pair.geometry.padded_scale_bytes || !args.w_up.is_allocated() ||
+                w_shape != ttnn::Shape({1, 1, 1024, 2048}) || args.w_up.padded_shape() != w_shape ||
+                args.w_up.buffer()->aligned_page_size() != kQ8CodeTileBytes ||
+                args.w_up.buffer()->size() != pair.geometry.padded_code_bytes || sc.buffer() == args.w_up.buffer() ||
+                sc.buffer() == args.act.buffer() || sc.buffer() == args.xn.buffer() || aliases(args.live_rows_table) ||
+                aliases(args.x_bf16_out) || aliases(args.x_fp32_out) || aliases(args.x_dram_mirror)) {
+                throw std::invalid_argument("gr_up_mix: invalid Q8 code/scale pair");
+            }
+        }
         if (w_shape[-2] != ds_plan.nt_per_bank * detail::kGrUpMixTile || w_shape[-1] != ds_plan.banks * ds_plan.k) {
             throw std::invalid_argument("gr_up_mix: w_up shape must be [..., 1024, 2048]");
         }
@@ -875,8 +943,9 @@ struct GrUpMixDeviceOperation {
             args.act.memory_config(),
             args.xn.dtype(),
             args.xn.memory_config(),
-            args.w_up.dtype(),
-            args.w_up.memory_config(),
+            attrs.weight_format,
+            args.w_up.tensor_spec(),
+            args.scales ? std::optional(args.scales->tensor_spec()) : std::nullopt,
             opt_dt(args.x_bf16_out),
             opt_mc(args.x_bf16_out),
             opt_dt(args.x_fp32_out),
@@ -925,17 +994,6 @@ void gr_up_mix(
     }
     const std::uint32_t m_tiles = rows / detail::kGrUpMixTile;
 
-    if (cfg.weight_format == WeightFormat::Q8Code) {
-        const auto info = dense_stream_device_info(*act.device());
-        const std::optional<ttnn::DataType> mirror_dt =
-            x_dram_mirror.has_value() ? std::optional<ttnn::DataType>(x_dram_mirror->dtype()) : std::nullopt;
-        (void)detail::plan_gr_up_mix(info, cfg, w_up.dtype(), mirror_dt, m_tiles);
-        if (!scales.has_value()) {
-            throw std::invalid_argument("gr_up_mix: WeightFormat::Q8Code requires a scale tensor");
-        }
-        throw std::invalid_argument("gr_up_mix: WeightFormat::Q8Code kernel decode is deferred to OP-Q8-CODE-MATMUL");
-    }
-
     GrUpMixDeviceOperation::operation_attributes_t attrs{
         .emit_bf16 = cfg.emit_bf16,
         .emit_fp32 = cfg.emit_fp32,
@@ -952,6 +1010,7 @@ void gr_up_mix(
         .x_fp32_out = std::move(x_fp32_out),
         .x_dram_mirror = std::move(x_dram_mirror),
         .live_rows_table = std::move(live_rows_table),
+        .scales = std::move(scales),
     };
     ttnn::device_operation::launch<GrUpMixDeviceOperation>(attrs, args);
 }

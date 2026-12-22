@@ -34,4 +34,13 @@ void kernel_main() {
     }
     noc_async_read_barrier();
     cb_push_back(CB_W, TOTAL_W_TILES);
+#ifdef GR_Q8
+    read_scales(bank_id, get_arg_val<uint32_t>(3), n_start * KT, TOTAL_W_TILES);
+    const uint32_t m_count = get_arg_val<uint32_t>(4);
+    for (uint32_t m = 0; m < m_count; ++m) {
+        for (uint32_t n = 0; n < NT_PER_CORE; n += 2) {
+            expand_scales(n * KT, 2 * KT);
+        }
+    }
+#endif
 }

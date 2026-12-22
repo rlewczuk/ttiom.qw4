@@ -17,6 +17,7 @@
 
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/host_buffer.hpp>
+#include <tt-metalium/program_cache.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
@@ -36,6 +37,7 @@
 #include "ops/gr_up_mix/plan.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/hc_pre.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 using namespace ttiom::ops;
 using namespace ttiom::ops::detail;
@@ -170,6 +172,49 @@ Tensor pack_w_up_nmajor(ttnn::MeshDevice& dev, const Tensor& w_interleaved) {
     return upload_raw_tile_bytes(dev, std::move(raw), packed_shape, w_interleaved.dtype(), w_mc);
 }
 
+struct Q8Up {
+    Tensor code, scales;
+    std::vector<float> weights;
+};
+
+Q8Up make_q8_up(ttnn::MeshDevice& dev, unsigned seed, bool invert = false) {
+    const auto plan = plan_q8_code_matmul(kGrUpMixK, kGrUpMixN, dense_stream_device_info(dev));
+    const auto& g = plan.geometry;
+    std::vector<std::byte> raw(g.n * g.kt * kQ8BlockBytes), code(g.padded_code_bytes);
+    std::vector<uint16_t> scales(g.padded_scale_bytes / 2);
+    std::vector<float> weights(g.k * g.n);
+    std::mt19937 rng(seed);
+    for (unsigned n = 0; n < g.n; ++n) {
+        for (unsigned k = 0; k < g.kt; ++k) {
+            auto* block = raw.data() + (n * g.kt + k) * kQ8BlockBytes;
+            const unsigned mant = (n * 157 + k * 353 + n / 32 * 83) % 1024;
+            const bool neg = ((n + k) % 3 == 0) != invert;
+            const uint16_t bits = (neg ? 0x8000 : 0) | (k == 0 ? 0 : 0x1400) | mant;
+            std::memcpy(block, &bits, 2);
+            const float d = std::ldexp(float(k == 0 ? mant : 1024 + mant), k == 0 ? -24 : -20) * (neg ? -1 : 1);
+            for (unsigned j = 0; j < 32; ++j) {
+                const int q = int(rng() % 255) - 127;
+                block[2 + j] = std::byte(q);
+                weights[(32 * k + j) * g.n + n] = d * q;
+            }
+        }
+    }
+    REQUIRE_FALSE(
+        pack_q8_0_bank_local(raw, g.k, g.n, g.banks, code, std::as_writable_bytes(std::span(scales))).has_value());
+    const auto mc = q8_code_scale_memory_config(plan, dev);
+    const TensorSpec spec(
+        ttnn::Shape({1, 1, 32, 2048}), TensorLayout(DataType::UINT16, PageConfig(Layout::ROW_MAJOR), mc));
+    return {
+        upload_raw_tile_bytes(
+            dev,
+            std::move(code),
+            ttnn::Shape({1, 1, 1024, 2048}),
+            DataType::BFLOAT8_B,
+            q8_code_weight_memory_config(plan, dev)),
+        Tensor(HostBuffer(std::move(scales)), spec).to_device(&dev, mc),
+        std::move(weights)};
+}
+
 // Reference composite matching src/model/dense/gr.cpp lines 138-147.
 std::pair<Tensor, Tensor> run_composite_ref(
     ttnn::MeshDevice& dev, const Tensor& act_dram, const Tensor& xn_dram, const Tensor& w_up_dram) {
@@ -235,6 +280,10 @@ std::vector<float> host_gr_up_mix_fp64(
         }
     }
     return out;
+}
+
+bool bitwise_equal_f32(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
 double relative_l2(const std::vector<float>& got, const std::vector<float>& ref, std::uint32_t m_live) {
@@ -369,7 +418,7 @@ TEST_SUITE("host") {
 
         GrUpMixConfig q8_cfg;
         q8_cfg.weight_format = WeightFormat::Q8Code;
-        CHECK_NOTHROW(plan_gr_up_mix(dev, q8_cfg, DataType::BFLOAT8_B));
+        CHECK_THROWS_AS(plan_gr_up_mix(dev, q8_cfg, DataType::BFLOAT8_B), std::invalid_argument);
         CHECK_THROWS_AS(plan_gr_up_mix(dev, q8_cfg, DataType::BFLOAT16), std::invalid_argument);
 
         GrUpMixConfig mismatch_cfg;
@@ -384,6 +433,34 @@ TEST_SUITE("host") {
         bad_banks.banks = 4;
         bad_banks.optimal_dram_workers.resize(4);
         CHECK_THROWS_AS(plan_gr_up_mix(bad_banks, {}, DataType::BFLOAT16), std::invalid_argument);
+    }
+
+    TEST_CASE("Q8Code requires paired strips, HiFi4 and space for raw and expanded scales") {
+        auto dev = p150a_device();
+        GrUpMixConfig cfg{.emit_fp32 = true, .weight_format = WeightFormat::Q8Code};
+        const ttnn::Shape shape({1, 1, 32, 2048});
+        auto plan = [&](unsigned m, const ttnn::Shape& scales) {
+            return plan_gr_up_mix(dev, cfg, DataType::BFLOAT8_B, std::nullopt, m, scales);
+        };
+        for (unsigned m : {1U, 16U}) {
+            dev = p150a_device();
+            const auto bytes = plan(m, shape).cb_bytes;
+            auto plain = cfg;
+            plain.weight_format.reset();
+            CHECK(
+                bytes == plan_gr_up_mix(dev, plain, DataType::BFLOAT8_B, std::nullopt, m).cb_bytes + 8192 + 32 * 4096);
+            dev.l1_available_bytes = bytes - 1;
+            CHECK_THROWS_AS(plan(m, shape), std::invalid_argument);
+        }
+        dev = p150a_device();
+        CHECK_THROWS_AS(plan(1, ttnn::Shape({1, 1, 64, 1024})), std::invalid_argument);
+        cfg.fidelity = MathFidelity::HiFi2;
+        CHECK_THROWS_AS(plan(1, shape), std::invalid_argument);
+        cfg.fidelity = MathFidelity::HiFi4;
+        cfg.weight_format.reset();
+        CHECK_THROWS_AS(plan(1, shape), std::invalid_argument);
+        cfg.weight_format = WeightFormat::Bfp8B;
+        CHECK_THROWS_AS(plan(1, shape), std::invalid_argument);
     }
 
     TEST_CASE("plan_gr_up_mix multi-row pins full weight slice in L1 and validates m_tiles and L1 budget") {
@@ -585,7 +662,121 @@ TEST_SUITE("device") {
         }
     }
 
-    TEST_CASE("negative validation rejects bad shapes, dtypes, flags, aliasing, and Q8Code") {
+    TEST_CASE("Q8 up matches raw signed block reference") {
+        auto& dev = ttiom::test::dense::device();
+        const auto w = make_q8_up(dev, 45);
+        for (unsigned rows : {32U, 64U, 512U}) {
+            auto a = make_random_floats(rows * 256, 510, 0.35F);
+            for (unsigned r = 0; r < rows; ++r) {
+                for (unsigned j = 0; j < 32; ++j) {
+                    a[r * 256 + j] *= 32;
+                }
+            }
+            auto x = make_random_floats(rows * 8192, 43);
+            auto act = upload_tile_tensor(dev, a, rows, 256, DataType::FLOAT32);
+            auto xn = upload_tile_tensor(dev, x, rows, 8192, DataType::FLOAT32);
+            auto y = alloc_tile_tensor(dev, rows, 2048, DataType::FLOAT32, {});
+            GrUpMixConfig cfg{.emit_bf16 = false, .emit_fp32 = true, .weight_format = WeightFormat::Q8Code};
+            auto invoke = [&] {
+                gr_up_mix(act, xn, w.code, std::nullopt, y, std::nullopt, cfg, std::nullopt, w.scales);
+            };
+            invoke();
+            const auto ref = host_gr_up_mix_fp64(a, x, w.weights, rows);
+            CHECK(relative_l2(read_row_major_fp32(y), ref, rows) < 1e-3);
+            cfg.fidelity = MathFidelity::LoFi;
+            CHECK_THROWS_AS(invoke(), std::invalid_argument);
+            cfg.fidelity = MathFidelity::HiFi4;
+            cfg.weight_format.reset();
+            CHECK_THROWS_AS(invoke(), std::invalid_argument);
+            cfg.weight_format = WeightFormat::Bfp8B;
+            CHECK_THROWS_AS(invoke(), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("Q8 up live outputs and DRAM mirrors follow the matched pair") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        const auto w = make_q8_up(dev, 12);
+        const auto a = make_random_floats(32 * 256, 32);
+        const auto x = make_random_floats(32 * 8192, 17);
+        const auto ref = host_gr_up_mix_fp64(a, x, w.weights, 4);
+        const auto act = upload_tile_tensor(dev, a, 32, 256, DataType::FLOAT32, make_width_sharded_l1(8, 1, 32));
+        const auto xn = upload_tile_tensor(dev, x, 32, 8192, DataType::FLOAT32, make_width_sharded_l1(8, 8, 128));
+        const TensorSpec spec(
+            ttnn::Shape({1}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        for (unsigned m : {1U, 2U, 3U, 4U}) {
+            auto live = Tensor::from_vector(std::vector<uint32_t>{m}, spec, &dev);
+            GrUpMixConfig cfg{
+                .emit_bf16 = m != 2, .emit_fp32 = m != 1, .mirror_dram = true, .weight_format = WeightFormat::Q8Code};
+            auto dt = m % 2 ? DataType::BFLOAT16 : DataType::FLOAT32;
+            auto mirror = alloc_tile_tensor(dev, 32, 2048, dt, {});
+            std::optional<Tensor> bf, fp;
+            if (cfg.emit_bf16) {
+                bf = alloc_tile_tensor(
+                    dev, 32, 2048, DataType::BFLOAT16, gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16));
+            }
+            if (cfg.emit_fp32) {
+                fp = alloc_tile_tensor(
+                    dev, 32, 2048, DataType::FLOAT32, gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32));
+            }
+            gr_up_mix(act, xn, w.code, bf, fp, mirror, cfg, live, w.scales);
+            if (bf) {
+                CHECK(relative_l2(read_row_major_fp32(*bf), ref, m) < 3e-3);
+            }
+            if (fp) {
+                CHECK(relative_l2(read_row_major_fp32(*fp), ref, m) < 1e-3);
+            }
+            auto got = read_row_major_fp32(mirror);
+            auto expected = read_row_major_fp32(m % 2 ? *bf : *fp);
+            expected.resize(m * 2048);
+            expected.resize(32 * 2048, 0);
+            CHECK(bitwise_equal_f32(got, expected));
+        }
+    }
+
+    TEST_CASE("Q8 up trace refreshes code and scale addresses on cache hits") {
+        auto& dev = ttiom::test::dense::device();
+        const TensorSpec spec(
+            ttnn::Shape({1}), TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+        auto live = [&](uint32_t m) { return Tensor::from_vector(std::vector<uint32_t>{m}, spec, &dev); };
+        auto la = live(1), lb = live(2);
+        auto wa = make_q8_up(dev, 47, true), wb = make_q8_up(dev, 12), wc = make_q8_up(dev, 12, true);
+        auto a = make_random_floats(32 * 256, 32), x = make_random_floats(32 * 8192, 17);
+        auto aa = upload_tile_tensor(dev, a, 32, 256, DataType::FLOAT32);
+        auto xa = upload_tile_tensor(dev, x, 32, 8192, DataType::FLOAT32);
+        auto ab = upload_tile_tensor(dev, a, 32, 256, DataType::FLOAT32);
+        auto xb = upload_tile_tensor(dev, x, 32, 8192, DataType::FLOAT32);
+        auto ya = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, {});
+        auto yb = alloc_tile_tensor(dev, 32, 2048, DataType::FLOAT32, {});
+        GrUpMixConfig cfg{.emit_bf16 = false, .emit_fp32 = true, .weight_format = WeightFormat::Bfp8B};
+        gr_up_mix(aa, xa, wa.code, std::nullopt, ya, std::nullopt, cfg, la);
+        const auto plain = dev.get_program_cache().num_entries();
+        cfg.weight_format = WeightFormat::Q8Code;
+        gr_up_mix(aa, xa, wa.code, std::nullopt, ya, std::nullopt, cfg, la, wa.scales);
+        CHECK(dev.get_program_cache().num_entries() > plain);
+        const auto saved = read_row_major_fp32(ya);
+        auto invoke = [&] { gr_up_mix(ab, xb, wb.code, std::nullopt, yb, std::nullopt, cfg, lb, wb.scales); };
+        const auto entries = dev.get_program_cache().num_entries();
+        ttiom::test::dense::expect_no_allocation(dev, invoke);
+        CHECK(dev.get_program_cache().num_entries() == entries);
+        CHECK(relative_l2(read_row_major_fp32(yb), host_gr_up_mix_fp64(a, x, wb.weights, 2), 2) < 1e-3);
+        const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+        invoke();
+        ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+        a = make_random_floats(32 * 256, 87);
+        x = make_random_floats(32 * 8192, 198);
+        ttnn::copy(upload_tile_tensor(dev, a, 32, 256, DataType::FLOAT32), ab);
+        ttnn::copy(upload_tile_tensor(dev, x, 32, 8192, DataType::FLOAT32), xb);
+        ttnn::copy(live(4), lb);
+        ttnn::copy(wc.scales, wb.scales);
+        ttiom::test::dense::expect_no_allocation(
+            dev, [&] { ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true); });
+        ttnn::operations::trace::release_trace(&dev, tid);
+        CHECK(relative_l2(read_row_major_fp32(yb), host_gr_up_mix_fp64(a, x, wc.weights, 4), 4) < 1e-3);
+        CHECK(bitwise_equal_f32(saved, read_row_major_fp32(ya)));
+    }
+
+    TEST_CASE("negative validation rejects bad shapes, dtypes, flags, aliasing, and invalid Q8Code") {
         auto& dev = ttiom::test::dense::device();
         const auto info = dense_stream_device_info(dev);
 
@@ -635,7 +826,7 @@ TEST_SUITE("device") {
         const Tensor x16_bad_shape = alloc_tile_tensor(dev, 32, 1024, DataType::BFLOAT16, MemoryConfig{});
         CHECK_THROWS_AS(gr_up_mix(act, xn, w_packed, x16_bad_shape, std::nullopt), std::invalid_argument);
 
-        // Unsupported WeightFormat::Q8Code (both without and with scales).
+        // Missing and malformed scales.
         const Tensor w_bfp8 =
             pack_w_up_nmajor(dev, alloc_tile_tensor(dev, kGrUpMixK, kGrUpMixN, DataType::BFLOAT8_B, MemoryConfig{}));
         GrUpMixConfig q8_cfg{.emit_bf16 = true, .emit_fp32 = false, .weight_format = WeightFormat::Q8Code};
@@ -643,6 +834,32 @@ TEST_SUITE("device") {
         const Tensor dummy_scales = alloc_tile_tensor(dev, 32, 256, DataType::BFLOAT16, MemoryConfig{});
         CHECK_THROWS_AS(
             gr_up_mix(act, xn, w_bfp8, x16, std::nullopt, std::nullopt, q8_cfg, std::nullopt, dummy_scales),
+            std::invalid_argument);
+
+        const ttnn::Shape scale_shape({1, 1, 32, 2048});
+        const Tensor interleaved_scales =
+            ttnn::zeros(scale_shape, DataType::UINT16, Layout::ROW_MAJOR, std::ref(dev), MemoryConfig{});
+        CHECK_THROWS_AS(
+            gr_up_mix(act, xn, w_bfp8, x16, std::nullopt, std::nullopt, q8_cfg, std::nullopt, interleaved_scales),
+            std::invalid_argument);
+    }
+
+    TEST_CASE("Q8 up rejects transposed code tiles") {
+        auto& dev = ttiom::test::dense::device();
+        const auto w = make_q8_up(dev, 45);
+        const auto act = alloc_tile_tensor(dev, 32, kGrUpMixK, DataType::FLOAT32, {});
+        const auto xn = alloc_tile_tensor(dev, 32, kGrUpMixN, DataType::FLOAT32, {});
+        const auto out = alloc_tile_tensor(dev, 32, kGrUpMixOutCols, DataType::BFLOAT16, {});
+        const GrUpMixConfig cfg{.weight_format = WeightFormat::Q8Code};
+
+        const tt::tt_metal::Tile transposed_tile({32, 32}, true);
+        const auto mc = w.code.memory_config();
+        const TensorSpec spec(
+            w.code.logical_shape(), TensorLayout(DataType::BFLOAT8_B, PageConfig(Layout::TILE, transposed_tile), mc));
+        std::vector<std::uint32_t> zeros(w.code.buffer()->size() / sizeof(std::uint32_t));
+        const Tensor transposed = Tensor(HostBuffer(std::move(zeros)), spec).to_device(&dev, mc);
+        CHECK_THROWS_AS(
+            gr_up_mix(act, xn, transposed, out, std::nullopt, std::nullopt, cfg, std::nullopt, w.scales),
             std::invalid_argument);
     }
 
@@ -751,10 +968,6 @@ TEST_SUITE("device") {
 
     TEST_CASE("multi-row: R=64 and R=512 bitwise equal to R/32 single-row calls across modes/formats and zero alloc") {
         auto& dev = ttiom::test::dense::device();
-
-        auto bitwise_equal_f32 = [](const std::vector<float>& a, const std::vector<float>& b) {
-            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
-        };
 
         struct MultiRowCase {
             std::uint32_t R;

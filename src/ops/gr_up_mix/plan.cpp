@@ -43,7 +43,8 @@ GrUpMixPlan plan_gr_up_mix(
     const GrUpMixConfig& cfg,
     ttnn::DataType w_dtype,
     std::optional<ttnn::DataType> mirror_dtype,
-    std::uint32_t m_tiles) {
+    std::uint32_t m_tiles,
+    std::optional<ttnn::Shape> scales) {
     if (m_tiles == 0) {
         throw std::invalid_argument("gr_up_mix: m_tiles must be >= 1");
     }
@@ -72,6 +73,15 @@ GrUpMixPlan plan_gr_up_mix(
         }
     } else {
         wfmt = weight_format_from_dtype(w_dtype);
+    }
+
+    if (wfmt == WeightFormat::Q8Code) {
+        if (cfg.fidelity != tt::tt_metal::MathFidelity::HiFi4 || !scales ||
+            *scales != ttnn::Shape({1, 1, kGrUpMixNtPerBank, kGrUpMixBanks * kGrUpMixK})) {
+            throw std::invalid_argument("gr_up_mix: Q8Code requires HiFi4 and scales [1,1,32,2048]");
+        }
+    } else if (scales) {
+        throw std::invalid_argument("gr_up_mix: scales require explicit Q8Code");
     }
 
     GrUpMixPlan p;
@@ -109,6 +119,9 @@ GrUpMixPlan plan_gr_up_mix(
         const std::uint64_t cb_out_fp32 = p.pack_fp32 ? (std::uint64_t{kGrUpMixOutTilesPerCore} * fp32_tile) : 0ULL;
 
         p.cb_bytes = cb_act + cb_w + cb_xn + cb_part + cb_recv + cb_live + cb_out_bf16 + cb_out_fp32;
+    }
+    if (wfmt == WeightFormat::Q8Code) {
+        p.cb_bytes += kGrRawBytes + kGrScaleTiles * fp32_tile;
     }
     if (p.cb_bytes > dev.l1_available_bytes) {
         throw std::invalid_argument("gr_up_mix: circular buffers exceed available L1");

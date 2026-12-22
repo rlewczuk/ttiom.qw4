@@ -5,6 +5,8 @@ ttiom_embed_kernels(gr_up_mix
     NAMESPACE ttiom::ops::gr_up_mix_kernels
     KERNELS
         reader
+        q8_reader
+        q8_compute
         writer
         compute
         reader_multirow

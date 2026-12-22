@@ -1423,6 +1423,25 @@ The program's CBs, semaphores and kernels had a `CoreRangeSet` of one-core range
 
 Each K shard stores 32 tiles per N tile. The 28 unused injection columns account for 243,712 code bytes and 14,336 scale bytes within the nine N tiles. Final down uses eight N tiles. The corresponding BF16 medians were 15.6 and 13.7 µs.
 
+### GR up projection and stream mix with Q8 codes
+
+On 2026-12-22, `ttb1` (Blackhole p150a), `5e516296`, run
+`scripts/device-run --device --ram --timeout 450 -- build/test/perf/opbench 'gr_up_mix/*'`.
+R = 32 with one live row, sharded L1 inputs and Direct16c L1 output. Each trace rotates
+60 calls over separate weights. Times below are medians of five measured replays
+after one warm-up. The 256 × 8192 Q8 pair reads 2,228,224 code bytes plus 131,072 scale
+bytes per call, with zero bank padding. Both count towards bandwidth and the rotation limit.
+
+| HiFi4 Q8 output | Median µs | Best µs | GB/s |
+|---|---:|---:|---:|
+| BF16 | 93.2 | 93.1 | 25.3 |
+| FP32 | 93.0 | 92.8 | 25.4 |
+
+This run was under load (1-minute load 62.37 → 58.34, I/O full avg60 7.78 → 8.64).
+An earlier run at load 1.06 with the device lock alone measured 93.2 and 92.8 µs
+respectively, versus 15.5 µs for BF16 weights in both output modes. Q8 executes
+a separate HiFi4 dot, FP32 multiply and accumulation per 32-K block before sigmoid.
+
 ### Q8 code matmul (`015-QW4-PERF/WEIGHTS/OP-Q8-CODE-MATMUL`)
 
 2026-12-21 on `ttb1` (Blackhole p150a, 11×10 grid, 8×1 DRAM, warm kernel cache), commit `084f0c66` on `csw/015-QW4-PERF.WEIGHTS.OP-Q8-CODE-MATMUL`, tt-metal `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, `opbench 'q8_code_matmul/*'` (5 benches, 7 s), load 1.52 → 1.56, io full avg60 0.00 → 0.03. R 32, BF16 x, `m_live` 1, Direct16c, HiFi4; rotating code+scale copies capped at 60 % free DRAM. `bytes = 1.125·K·N` (1,088 B code + 64 B scale per 1,024 weights = 9.0 bpw useful, padding excluded); GB/s over those bytes. µs per call (median, best in parentheses).

@@ -59,6 +59,9 @@ void kernel_main() {
         cb_wait_front(CB_ACT, KT);
 
         // Phase 1: 4 groups of 4 N-tiles, exact k = 0..KT-1 matmul + accurate sigmoid.
+#ifdef GR_Q8
+        project_q8<CB_ACT, CB_W, CB_PART, KT, NT_PER_CORE, true>();
+#else
         sigmoid_tile_init<false>();
         for (uint32_t grp = 0; grp < NUM_GROUPS; ++grp) {
             const uint32_t w_grp_base = grp * 4U * KT;
@@ -88,6 +91,7 @@ void kernel_main() {
             cb_push_back(CB_PART, 4);
         }
 
+#endif
         cb_pop_front(CB_ACT, KT);
 
         // Phase 2: multiply g_s * xn_s and combine 4 streams in strict order s = 0..3.

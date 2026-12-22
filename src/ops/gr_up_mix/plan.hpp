@@ -27,6 +27,8 @@ constexpr std::uint32_t kGrUpMixNtPerBank = kGrUpMixNt / kGrUpMixBanks;         
 constexpr std::uint32_t kGrUpMixNtPerCore = kGrUpMixNtPerBank / kGrUpMixCoresPerBank;     // 16
 constexpr std::uint32_t kGrUpMixOutTilesPerCore = kGrUpMixOutTiles / kGrUpMixTotalCores;  // 4
 constexpr std::uint32_t kGrUpMixBlkN = 2;
+constexpr std::uint32_t kGrScaleTiles = 2 * kGrUpMixBlkN * kGrUpMixKt;
+constexpr std::uint32_t kGrRawBytes = kGrUpMixNtPerCore * kGrUpMixKt * 64;
 
 struct GrUpMixPlan {
     std::uint32_t banks = kGrUpMixBanks;
@@ -61,6 +63,7 @@ GrUpMixPlan plan_gr_up_mix(
     const GrUpMixConfig& cfg,
     ttnn::DataType w_dtype,
     std::optional<ttnn::DataType> mirror_dtype = std::nullopt,
-    std::uint32_t m_tiles = 1);
+    std::uint32_t m_tiles = 1,
+    std::optional<ttnn::Shape> scales = std::nullopt);
 
 }  // namespace ttiom::ops::detail

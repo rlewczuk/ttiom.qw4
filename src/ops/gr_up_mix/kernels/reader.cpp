@@ -23,11 +23,17 @@ void kernel_main() {
 
     DeviceZoneScopedN("gr_up_mix_rd");
     uint32_t tile_off = n_start * KT;
+#ifdef GR_Q8
+    read_scales(bank_id, get_arg_val<uint32_t>(4), tile_off, (n_end - n_start) * KT);
+#endif
     for (uint32_t n = n_start; n < n_end; n += BLK_N) {
         cb_reserve_back(CB_W, CHUNK_TILES);
         const uint64_t dram_noc = get_noc_addr_from_bank_id<true>(bank_id, w_addr + tile_off * W_TILE_BYTES);
         noc_async_read(dram_noc, get_write_ptr(CB_W), CHUNK_BYTES);
         noc_async_read_barrier();
+#ifdef GR_Q8
+        expand_scales((n - n_start) * KT, CHUNK_TILES);
+#endif
         cb_push_back(CB_W, CHUNK_TILES);
         tile_off += CHUNK_TILES;
     }

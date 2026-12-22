@@ -112,6 +112,9 @@ void kernel_main() {
     // (32 KiB) so matmul starts after half the initial DRAM burst latency.
     {
         DeviceZoneScopedN("gr_up_mix_p1_mm");
+#ifdef GR_Q8
+        project_q8<CB_ACT, CB_W, CB_PART, KT, NT_PER_CORE, false>();
+#else
         sigmoid_tile_init<false>();
         for (uint32_t grp = 0; grp < NUM_GROUPS; ++grp) {
             tile_regs_acquire();
@@ -148,6 +151,7 @@ void kernel_main() {
             tile_regs_release();
             cb_push_back(CB_PART, 4);
         }
+#endif
     }
 
     // Phase 2: multiply g_s * xn_s and combine 4 streams in strict order s = 0..3 for 4 local output tiles.
