@@ -1734,6 +1734,18 @@ An earlier run at load 1.06 with the device lock alone measured 93.2 and 92.8 µ
 respectively, versus 15.5 µs for BF16 weights in both output modes. Q8 executes
 a separate HiFi4 dot, FP32 multiply and accumulation per 32-K block before sigmoid.
 
+### Fused Engram gated residual add (`015-QW4-PERF/OP-ENGRAM-ADD`)
+
+2026-12-23 on quiet `ttb1` (Blackhole p150a, 11×10 grid, 8×1 DRAM, warm kernel cache, `1-min load 0.87 → 1.12`, `io full avg60 0.21 → 0.19`), tt-metal `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, `scripts/device-run --device --timeout 450 -- build/test/perf/opbench 'engram_add/*'` (5 benches, 100 reps, traced). Replaces the ~35-op post-projection Engram chain (`src/model/dense/engram_add.cpp:124-177`) with a single 64-core FP32 program (Change Class: **Reordered**, `rel_l2 ≤ 1e-5` vs FP64 reference and unfused chain).
+
+| Case | Median (µs/call) | Best (µs/call) | Effective GB/s | Trace B/call | Speedup vs unfused |
+|:--|--:|--:|--:|--:|--:|
+| `engram_add/unfused-m1` | 306.7 | 306.7 | 2.8 | 348,078 | 1.00× |
+| `engram_add/fused-m1` | **40.1** | 40.1 | 21.0 | 8,519 | **7.65×** |
+| `engram_add/fused-m4` | **63.9** | 63.8 | 19.2 | 8,519 | — |
+| `engram_add/unfused-r32` | 333.3 | 333.2 | 17.2 | 348,078 | 1.00× |
+| `engram_add/fused-r32` | **172.0** | 171.9 | 33.3 | 8,519 | **1.94×** |
+
 ### Q8 code matmul (`015-QW4-PERF/WEIGHTS/OP-Q8-CODE-MATMUL`)
 
 2026-12-21 on `ttb1` (Blackhole p150a, 11×10 grid, 8×1 DRAM, warm kernel cache), commit `084f0c66` on `csw/015-QW4-PERF.WEIGHTS.OP-Q8-CODE-MATMUL`, tt-metal `0.81.0~dev20261013+1144.e2c005851b~ubuntu24.04~relwithdebinfo`, `opbench 'q8_code_matmul/*'` (5 benches, 7 s), load 1.52 → 1.56, io full avg60 0.00 → 0.03. R 32, BF16 x, `m_live` 1, Direct16c, HiFi4; rotating code+scale copies capped at 60 % free DRAM. `bytes = 1.125·K·N` (1,088 B code + 64 B scale per 1,024 weights = 9.0 bpw useful, padding excluded); GB/s over those bytes. µs per call (median, best in parentheses).

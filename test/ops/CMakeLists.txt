@@ -460,6 +460,27 @@ ttiom_add_test(NAME op_gr_write_norm_host COMMAND test_ops_gr_write_norm --test-
 # Device tests for gr_write_norm across all 5 modes, L1/DRAM layouts, live_rows_table, trace replay, and validation.
 ttiom_add_test(NAME op_gr_write_norm_device COMMAND test_ops_gr_write_norm --test-suite=device LABEL device TIMEOUT 180)
 
+# engram_add (015-QW4-PERF/OP-ENGRAM-ADD): Fused 64-core Engram gated residual add and dilated conv history update.
+add_executable(test_ops_engram_add
+        test_engram_add.cpp
+)
+
+target_include_directories(test_ops_engram_add
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_engram_add
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_engram_add_host COMMAND test_ops_engram_add --test-suite=host LABEL host)
+# Device tests for engram_add across multi-row, decode M_live=1..4, edge cases, trace replay, and validation.
+ttiom_add_test(NAME op_engram_add_device COMMAND test_ops_engram_add --test-suite=device LABEL device TIMEOUT 180)
+
 # gdn_proj (015-QW4-PERF/OP-GDN-PROJ): coordinated GDN input projection (qkv, z, a, b).
 add_executable(test_ops_gdn_proj
         test_gdn_proj.cpp

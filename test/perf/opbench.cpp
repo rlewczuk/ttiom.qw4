@@ -132,6 +132,10 @@
 #include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_site_deferred.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
+#include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
+#include <ttnn/operations/data_movement/transpose/transpose.hpp>
+#include "ttiom/ops/block_norm.hpp"
+#include "ttiom/ops/engram_add.hpp"
 #include "ttiom/ops/gr_write_norm.hpp"
 #include "ttiom/ops/gdn_step.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
@@ -5453,6 +5457,163 @@ void add_gr_write_norm(Table& t) {
     }
 }
 
+void add_engram_add(Table& t) {
+    using ttiom::ops::block_norm;
+    using ttiom::ops::engram_add;
+    using ttiom::ops::EngramAddConfig;
+    using ttiom::ops::EngramAddTables;
+    using ttiom::ops::skip_row;
+    using ttiom::ops::write_rows;
+
+    constexpr std::uint32_t kStreams = 4;
+    constexpr std::uint32_t kWidth = 2048;
+    constexpr std::uint32_t kWide = kStreams * kWidth;
+    constexpr std::uint32_t kTaps = 4;
+    constexpr std::uint32_t kSlots = 9;
+
+    struct Spec {
+        std::string name;
+        bool fused;
+        std::uint32_t m_live;  // 0 = no live_rows_table (full R=32)
+        double bytes;
+    };
+
+    // DRAM traffic at M_live = 1: key (32 KiB) + streams r/w (64 KiB) + value (8 KiB) +
+    // 3x norm_w (3 * 144 KiB) + conv_w (160 KiB) + history r/w (4 * 32 KiB = 128 KiB).
+    const std::vector<Spec> specs = {
+        {"engram_add/unfused-m1", false, 1, 824.0 * 1024.0},
+        {"engram_add/fused-m1", true, 1, 824.0 * 1024.0},
+        {"engram_add/fused-m4", true, 4, 1200.0 * 1024.0},
+        {"engram_add/unfused-r32", false, 0, 5600.0 * 1024.0},
+        {"engram_add/fused-r32", true, 0, 5600.0 * 1024.0},
+    };
+
+    for (const auto& s : specs) {
+        t.push_back(Bench{
+            .name = s.name,
+            .reps = 100,
+            .bytes = s.bytes,
+            .make = [s](ttnn::MeshDevice& dev) -> Case {
+                const Tensor key = zeros(dev, {R, kWide}, DataType::FLOAT32, Layout::TILE);
+                const Tensor val = zeros(dev, {R, kWidth}, DataType::FLOAT32, Layout::TILE);
+                const Tensor streams = zeros(dev, {R, kWide}, DataType::FLOAT32, Layout::TILE);
+                const Tensor wk = zeros(dev, {1U, kWide}, DataType::BFLOAT16, Layout::TILE);
+                const Tensor wq = zeros(dev, {1U, kWide}, DataType::BFLOAT16, Layout::TILE);
+                const Tensor wc = zeros(dev, {1U, kWide}, DataType::BFLOAT16, Layout::TILE);
+                const Tensor cw = zeros(dev, {kTaps, kWide}, DataType::BFLOAT16, Layout::TILE);
+                const Tensor history = zeros(dev, {kSlots, kWide}, DataType::FLOAT32, Layout::ROW_MAJOR);
+
+                auto make_u32 = [&](const std::vector<std::uint32_t>& v) {
+                    const tt::tt_metal::TensorSpec sp(
+                        ttnn::Shape({static_cast<std::uint32_t>(v.size())}),
+                        tt::tt_metal::TensorLayout(
+                            DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                    return Tensor::from_vector(v, sp, &dev);
+                };
+
+                // Representative decode/batched tables: row 0..active-1 read 3 history slots & write 1 slot.
+                const std::uint32_t active = (s.m_live > 0) ? s.m_live : R;
+                std::array<std::vector<std::uint32_t>, 3> tap_v;
+                std::array<std::vector<std::uint32_t>, 3> hist_v;
+                for (int j = 0; j < 3; ++j) {
+                    tap_v[static_cast<std::size_t>(j)].assign(R, skip_row);
+                    hist_v[static_cast<std::size_t>(j)].assign(kSlots, skip_row);
+                }
+                std::vector<std::uint32_t> write_v(R, skip_row);
+                for (std::uint32_t r = 0; r < active; ++r) {
+                    for (int j = 1; j <= 3; ++j) {
+                        const int src = static_cast<int>(r) - 3 * j;
+                        if (src >= 0) {
+                            tap_v[static_cast<std::size_t>(j - 1)][static_cast<std::size_t>(src)] = r;
+                        } else {
+                            const std::uint32_t slot = static_cast<std::uint32_t>((src % 9 + 9) % 9);
+                            hist_v[static_cast<std::size_t>(j - 1)][slot] = r;
+                        }
+                    }
+                    if (r + kSlots >= active) {
+                        write_v[r] = r % kSlots;
+                    }
+                }
+                const EngramAddTables tables{
+                    .tap = {make_u32(tap_v[0]), make_u32(tap_v[1]), make_u32(tap_v[2])},
+                    .hist = {make_u32(hist_v[0]), make_u32(hist_v[1]), make_u32(hist_v[2])},
+                    .write = make_u32(write_v),
+                };
+
+                if (s.fused) {
+                    const std::optional<Tensor> live_rows =
+                        (s.m_live > 0) ? std::make_optional(make_u32({s.m_live})) : std::nullopt;
+                    const EngramAddConfig cfg{.eps = 1e-6f, .zero_centred = true};
+                    return {
+                        .run = [=] { engram_add(key, val, streams, wk, wq, wc, cw, history, tables, cfg, live_rows); }};
+                }
+
+                // Unfused composite chain matching src/model/dense/engram_add.cpp:124-177.
+                const Tensor X = zeros(dev, {R, kWide}, DataType::FLOAT32, Layout::TILE);
+                const Tensor A = zeros(dev, {R, kWide}, DataType::FLOAT32, Layout::TILE);
+                const Tensor C = zeros(dev, {R, kWide}, DataType::FLOAT32, Layout::TILE);
+                const Tensor tap = zeros(dev, {R, kWide}, DataType::FLOAT32, Layout::ROW_MAJOR);
+                const Tensor gate = ttnn::zeros(
+                    ttnn::Shape({1, kStreams, R, 1}), DataType::FLOAT32, Layout::TILE, std::ref(dev), MemoryConfig{});
+                const std::array<Tensor, kTaps> cw_rows = {
+                    zeros(dev, {1U, kWide}, DataType::FLOAT32, Layout::TILE),
+                    zeros(dev, {1U, kWide}, DataType::FLOAT32, Layout::TILE),
+                    zeros(dev, {1U, kWide}, DataType::FLOAT32, Layout::TILE),
+                    zeros(dev, {1U, kWide}, DataType::FLOAT32, Layout::TILE),
+                };
+                return {.run = [=] {
+                    block_norm(key, wk, 1e-6f, A, kWidth, true);
+                    block_norm(streams, wq, 1e-6f, X, kWidth, true);
+                    ttnn::multiply(A, X, std::nullopt, std::nullopt, A);
+                    const ttnn::Shape four({1, kStreams, R, kWidth});
+                    {
+                        const Tensor d = ttnn::transpose(
+                            ttnn::sum(ttnn::transpose(ttiom::dense::page_view(A, four), -2, -1), -2, true), -2, -1);
+                        ttnn::multiply(
+                            d, 1.0f / std::sqrt(static_cast<float>(kWidth)), std::nullopt, std::nullopt, gate);
+                        ttnn::abs(gate, std::nullopt, d);
+                        ttnn::relu_min(d, 1e-6f, std::nullopt, d);
+                        ttnn::sqrt(d, false, std::nullopt, d);
+                        ttnn::sign(gate, std::nullopt, gate);
+                        ttnn::multiply(gate, d, std::nullopt, std::nullopt, gate);
+                        ttnn::sigmoid(
+                            gate,
+                            static_cast<int>(ttnn::operations::unary::VecMode::RC),
+                            ttnn::operations::unary::SigmoidMode::ACCURATE,
+                            std::nullopt,
+                            gate);
+                    }
+                    ttnn::multiply(
+                        ttiom::dense::page_view(val, ttnn::Shape({1, 1, R, kWidth})),
+                        gate,
+                        std::nullopt,
+                        std::nullopt,
+                        ttiom::dense::page_view(X, four));
+                    block_norm(X, wc, 1e-6f, A, kWidth, true);
+                    const Tensor n = ttnn::untilize(A);
+                    ttnn::multiply(A, cw_rows[3], std::nullopt, std::nullopt, C);
+                    for (int j = 1; j < static_cast<int>(kTaps); ++j) {
+                        write_rows(n, tables.tap[static_cast<std::size_t>(j - 1)], tap, 0);
+                        write_rows(history, tables.hist[static_cast<std::size_t>(j - 1)], tap, 0);
+                        const Tensor t_tile = ttnn::tilize_with_zero_padding(tap);
+                        ttnn::multiply(
+                            t_tile,
+                            cw_rows[static_cast<std::size_t>(kTaps - 1 - j)],
+                            std::nullopt,
+                            std::nullopt,
+                            t_tile);
+                        ttnn::add(C, t_tile, std::nullopt, std::nullopt, C);
+                    }
+                    write_rows(n, tables.write, history, 0);
+                    ttnn::silu(C, std::nullopt, C);
+                    ttnn::add(X, C, std::nullopt, std::nullopt, C);
+                    ttnn::add(streams, C, std::nullopt, std::nullopt, streams);
+                }};
+            },
+        });
+    }
+}
+
 void add_gdn_proj(Table& t) {
     using ttiom::dense::ds::Linear;
     using ttiom::ops::dense_stream_device_info;
@@ -7579,6 +7740,7 @@ Table benches() {
     add_gr_site_deferred(t);
     add_gr_up_mix(t);
     add_gr_write_norm(t);
+    add_engram_add(t);
     add_wo_a(t);
     add_head(t);
     add_rms(t);
