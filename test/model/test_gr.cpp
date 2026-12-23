@@ -445,6 +445,48 @@ TEST_CASE("StageEnv: a weight of a layer RecipeOptions left out is a logic_error
     CHECK(env.top_chunks("lm_head.weight").size() == qwen4::head_chunks(ttnn::DataType::BFLOAT16));
 }
 
+// Shared hc=true recipes (layers {0, 1, 2, 39} + top, no KV state) reused by gr_pack_288, gr_read, and
+// gr_deferred_norm to avoid repeated 1 GiB lm_head uploads; released before the device closes.
+struct GrHcRecipe {
+    dense::Config config;
+    std::unique_ptr<qwen4::Recipe> recipe;
+    dense::MemoryReport report;
+};
+
+struct GrHcPair {
+    GrHcRecipe unfused;
+    GrHcRecipe fused;
+};
+
+const GrHcPair& gr_hc_pair() {
+    static GrHcPair* p = [] {
+        const ttiom::GgufSet& gguf = gr().gguf;
+        const std::vector<int> layers{0, 1, 2, 39};
+        const auto load_one = [&](bool gr_fused) {
+            GrHcRecipe out;
+            out.config.gr_fused = gr_fused;
+            out.config.gr_deferred_norm = false;
+            qwen4::Precision prec;
+            prec.hc = true;
+            out.recipe = std::make_unique<qwen4::Recipe>(
+                gguf, out.config, prec, qwen4::RecipeOptions{.layers = layers, .top = true, .allocate_state = false});
+            const dense::Context ctx{
+                .device = device(),
+                .decode_rows = 32,
+                .chunk_tokens = out.config.chunk_tokens,
+                .upload = {},
+                .upload_sharded = {},
+                .gguf = &gguf};
+            out.recipe->load(ctx, out.report);
+            return out;
+        };
+        auto* s = new GrHcPair{.unfused = load_one(false), .fused = load_one(true)};
+        before_device_close([s] { delete s; });
+        return s;
+    }();
+    return *p;
+}
+
 TEST_CASE("gr_pack_288: in-place 288-col pack, exact bitwise gr_down/gr_up_mix, DRAM bytes, hc fallback") {
     constexpr std::uint32_t kK = 8192U;
     constexpr std::uint32_t kDownN = 288U;
@@ -455,25 +497,6 @@ TEST_CASE("gr_pack_288: in-place 288-col pack, exact bitwise gr_down/gr_up_mix, 
     constexpr std::size_t kUnfusedDownBytes = 8388608U;        // 8192 * 512 * 2 (384 padded to 512)
 
     ttnn::MeshDevice& dev = device();
-    const ttiom::GgufSet gguf(ttiom::test::require_path("TTIOM_MODEL"));
-    const auto load_one = [&](bool gr_fused, bool hc_fp32) {
-        dense::Config cfg;
-        cfg.gr_fused = gr_fused;
-        qwen4::Precision prec;
-        prec.hc = hc_fp32;
-        auto recipe = std::make_unique<qwen4::Recipe>(
-            gguf, cfg, prec, qwen4::RecipeOptions{.layers = std::vector<int>{0}, .top = true, .allocate_state = false});
-        const dense::Context ctx{
-            .device = dev,
-            .decode_rows = 32,
-            .chunk_tokens = cfg.chunk_tokens,
-            .upload = {},
-            .upload_sharded = {},
-            .gguf = &gguf};
-        dense::MemoryReport report;
-        recipe->load(ctx, report);
-        return std::pair{std::move(recipe), report};
-    };
 
     // 1. Unfused fallback when gr_fused=true but hc is absent from qwen4.fp32 (already loaded by gr()).
     {
@@ -490,9 +513,12 @@ TEST_CASE("gr_pack_288: in-place 288-col pack, exact bitwise gr_down/gr_up_mix, 
         CHECK(no_hc.report.gr_down_bytes_per_site == kUnfusedDownBytes);
     }
 
-    // 2. Load unfused (gr_fused=false, hc=true) and fused (gr_fused=true, hc=true) for direct comparison.
-    auto [unfused_recipe, unfused_report] = load_one(/*gr_fused=*/false, /*hc_fp32=*/true);
-    auto [fused_recipe, fused_report] = load_one(/*gr_fused=*/true, /*hc_fp32=*/true);
+    // 2. Compare shared unfused (gr_fused=false, hc=true) and fused (gr_fused=true, hc=true) over layers {0,1,2,39}.
+    const GrHcPair& hc = gr_hc_pair();
+    const auto& unfused_recipe = hc.unfused.recipe;
+    const auto& unfused_report = hc.unfused.report;
+    const auto& fused_recipe = hc.fused.recipe;
+    const auto& fused_report = hc.fused.report;
 
     CHECK_FALSE(unfused_recipe->gr_fused());
     CHECK(fused_recipe->gr_fused());
@@ -500,10 +526,10 @@ TEST_CASE("gr_pack_288: in-place 288-col pack, exact bitwise gr_down/gr_up_mix, 
     const dense::Weights& uw = unfused_recipe->weights();
     const dense::Weights& fw = fused_recipe->weights();
 
-    // Zero second copy: identical tensor count and exact DRAM delta for layer 0's two down_inject weights.
+    // Zero second copy: identical tensor count and exact DRAM delta for the 4 layers' 8 down_inject weights.
     CHECK(fw.size() == uw.size());
     CHECK(unfused_report.weights > fused_report.weights);
-    CHECK(unfused_report.weights - fused_report.weights == 2U * (kUnfusedDownBytes - kExpectedDownBytes));
+    CHECK(unfused_report.weights - fused_report.weights == 8U * (kUnfusedDownBytes - kExpectedDownBytes));
 
     const ttnn::Tensor& f_attn_down = fw.at(0, "attn_hyper_connection.down_inject.weight");
     const ttnn::Tensor& f_mlp_down = fw.at(0, "mlp_hyper_connection.down_inject.weight");
@@ -672,31 +698,11 @@ TEST_CASE("gr_read: unfused GrRead shares FusedChunkGrRead xn and reuses in as g
     constexpr std::size_t kXnBytes = std::size_t{kR} * kK * sizeof(float);  // 2 MiB
 
     ttnn::MeshDevice& dev = device();
-    const ttiom::GgufSet gguf(ttiom::test::require_path("TTIOM_MODEL"));
-    const auto load_layer0 = [&](bool gr_fused) {
-        dense::Config cfg;
-        cfg.gr_fused = gr_fused;
-        qwen4::Precision prec;
-        prec.hc = true;
-        auto recipe = std::make_unique<qwen4::Recipe>(
-            gguf,
-            cfg,
-            prec,
-            qwen4::RecipeOptions{.layers = std::vector<int>{0}, .top = false, .allocate_state = false});
-        const dense::Context ctx{
-            .device = dev,
-            .decode_rows = 32,
-            .chunk_tokens = cfg.chunk_tokens,
-            .upload = {},
-            .upload_sharded = {},
-            .gguf = &gguf};
-        dense::MemoryReport report;
-        recipe->load(ctx, report);
-        return std::pair{std::move(recipe), cfg};
-    };
-
-    auto [fused_recipe, fused_cfg] = load_layer0(/*gr_fused=*/true);
-    auto [unfused_recipe, unfused_cfg] = load_layer0(/*gr_fused=*/false);
+    const GrHcPair& hc = gr_hc_pair();
+    const auto& fused_recipe = hc.fused.recipe;
+    const auto& fused_cfg = hc.fused.config;
+    const auto& unfused_recipe = hc.unfused.recipe;
+    const auto& unfused_cfg = hc.unfused.config;
     REQUIRE(fused_recipe->gr_fused());
     REQUIRE_FALSE(unfused_recipe->gr_fused());
 
@@ -832,7 +838,7 @@ TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision
     constexpr std::uint32_t kHidden = 2048U;
 
     ttnn::MeshDevice& dev = device();
-    const ttiom::GgufSet gguf(ttiom::test::require_path("TTIOM_MODEL"));
+    const ttiom::GgufSet& gguf = gr().gguf;
     const std::vector<int> layers{0, 1, 2, 39};
 
     const auto load_recipe = [&](bool gr_deferred_norm, bool hc_fp32) {
@@ -872,7 +878,10 @@ TEST_CASE("gr_deferred_norm: 5 site patterns, zero second weight copy, precision
     }
 
     // 2. Zero second weight copy: identical DRAM weight bytes for deferred_norm=false vs true.
-    auto [fused_recipe, fused_cfg, fused_report] = load_recipe(/*gr_deferred_norm=*/false, /*hc_fp32=*/true);
+    const GrHcPair& hc = gr_hc_pair();
+    const auto& fused_recipe = hc.fused.recipe;
+    const auto& fused_cfg = hc.fused.config;
+    const auto& fused_report = hc.fused.report;
     auto [def_recipe, def_cfg, def_report] = load_recipe(/*gr_deferred_norm=*/true, /*hc_fp32=*/true);
     REQUIRE(fused_recipe->gr_fused());
     REQUIRE_FALSE(fused_recipe->gr_deferred_norm());

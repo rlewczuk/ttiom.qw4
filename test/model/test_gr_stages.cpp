@@ -265,7 +265,8 @@ TEST_CASE("GR read and write: l1 layer 3") { gr_case(fast(), "l1", 3); }
 TEST_CASE("GR read and write: l1 layer 39") { gr_case(fast(), "l1", 39); }
 
 TEST_CASE("GR fused R=32: s1 layer 0 boundary points, M_live=1..4, zero alloc, trace replay == eager") {
-    t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = true, .gr_fused = true});
+    t::Fixture& f = fast();
+    REQUIRE(f.recipe().gr_fused());
     t::Driver d(f, "s1", 0);
     // 1. Observable boundary points on s1's R=32 schedule (Rows32 + Score16 + Decode).
     const std::vector<std::string> boundary_points = {"attn.x", "attn.post", "mid", "ffn.x", "ffn.post", "out"};
@@ -361,9 +362,9 @@ TEST_CASE(
         .precision = std::nullopt,
         .top = true,
         .gr_fused = false,
-        .dense_stream = true,
-        .dense_reordered = false,
     });
+    REQUIRE(f_exact.config().dense_stream);
+    REQUIRE_FALSE(f_exact.config().dense_reordered);
     t::Fixture& f_legacy = t::Fixture::get({
         .layers = {0},
         .precision = std::nullopt,
@@ -756,7 +757,8 @@ TEST_CASE(
 }
 
 TEST_CASE("GR fused R=512 and R=32: s1 layer 0 and l1 layer 3 boundary points, zero alloc") {
-    t::Fixture& f = t::Fixture::get({.layers = {0, 3}, .precision = std::nullopt, .top = true, .gr_fused = true});
+    t::Fixture& f = fast();
+    REQUIRE(f.recipe().gr_fused());
     gr_case(f, "s1", 0);
     gr_case(f, "l1", 3);
 

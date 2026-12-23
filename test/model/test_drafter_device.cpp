@@ -49,6 +49,7 @@
 #include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/moe/drafter_experts.hpp"
 #include "ttiom/moe/moe_step.hpp"
+#include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/perf/breakdown.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/policy.hpp"
@@ -1018,6 +1019,49 @@ private:
     ttnn::Tensor hot_sum_, slot_map_, eligibility_, picks_out_;
 };
 
+ttiom::SlotTensors make_synthetic_drafter_slots(ttnn::MeshDevice& device, const ttiom::moe::MoeShape& shape) {
+    constexpr std::uint32_t kWordsPerPage = 272U;  // 1,088 B bfp8_b coded page / 4
+    constexpr std::uint32_t kExpWords = 16U;       // 64 B exponent header (64 face rows)
+    const auto count = static_cast<std::uint32_t>(shape.experts);
+    const auto pages = static_cast<std::uint32_t>((std::uint64_t{shape.dim} * shape.inter) / 1024U);
+    const tt::tt_metal::TensorLayout layout(
+        tt::tt_metal::DataType::UINT32,
+        tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+        tt::tt_metal::MemoryConfig{});
+    const tt::tt_metal::TensorSpec spec(ttnn::Shape({1, count, pages, kWordsPerPage}), layout);
+
+    ttiom::SlotTensors slots;
+    slots.count = static_cast<std::uint16_t>(count);
+    slots.gate = ttnn::create_device_tensor(spec, &device);
+    slots.up = ttnn::create_device_tensor(spec, &device);
+    slots.down = ttnn::create_device_tensor(spec, &device);
+
+    const std::size_t slot_words = std::size_t{pages} * kWordsPerPage;
+    std::vector<std::uint32_t> host(std::size_t{count} * slot_words);
+    auto& queue = device.mesh_command_queue(0);
+    ttnn::Tensor* const mats[3] = {&slots.gate, &slots.up, &slots.down};
+    for (std::uint32_t m = 0; m < 3U; ++m) {
+        for (std::uint32_t e = 0; e < count; ++e) {
+            // Valid bfp8_b exponent in [123, 126] (small finite magnitude, distinct per expert/matrix).
+            const std::uint32_t exp_byte = 123U + ((e + m) & 3U);
+            const std::uint32_t exp_word = exp_byte * 0x01010101U;
+            // Deterministic signed-magnitude mantissa bytes (magnitude 8..39, alternating signs).
+            const std::uint32_t mag0 = 8U + (((e * 37U) + (m * 17U)) & 0x1FU);
+            const std::uint32_t mag1 = 8U + (((e * 53U) + (m * 29U) + 11U) & 0x1FU);
+            const std::uint32_t mant_word = mag0 | ((0x80U | mag1) << 8U) | (mag1 << 16U) | ((0x80U | mag0) << 24U);
+            std::uint32_t* dst = host.data() + (std::size_t{e} * slot_words);
+            for (std::uint32_t p = 0; p < pages; ++p) {
+                std::fill_n(dst, kExpWords, exp_word);
+                std::fill_n(dst + kExpWords, kWordsPerPage - kExpWords, mant_word ^ ((p & 1U) ? 0x80808080U : 0U));
+                dst += kWordsPerPage;
+            }
+        }
+        ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(host.data()), *mats[m], std::nullopt);
+        tt::tt_metal::distributed::Finish(queue);
+    }
+    return slots;
+}
+
 class FastDrafterHot final : public ttiom::moe::HotSeam {
 public:
     FastDrafterHot(
@@ -1026,7 +1070,7 @@ public:
         ttiom::moe::HotKernel hot,
         int max_rows,
         FastCounters* counters) :
-        counters_(counters), ffn_(device, shape, hot, max_rows) {}
+        counters_(counters), slots_(make_synthetic_drafter_slots(device, shape)), ffn_(device, shape, hot, max_rows) {}
     std::uint64_t scan_bytes(int) const override { return 0; }
     std::uint64_t table_bytes(int) const override { return 0; }
     void allocate_scan(std::span<const std::uint16_t> slots, int sets) override {
@@ -1051,18 +1095,19 @@ public:
     }
     void enqueue(
         int layer,
-        const ttiom::SlotTensors& slots,
+        const ttiom::SlotTensors&,
         const ttnn::Tensor& x,
         ttnn::Tensor& out,
         int set,
         int variant,
         const ttnn::Tensor* live_rows = nullptr,
         const ttiom::HotExpertFfn::SharedExpertInput* shared = nullptr) override {
-        ffn_.enqueue(layer, slots, x, out, set, variant, live_rows, shared);
+        ffn_.enqueue(layer, slots_, x, out, set, variant, live_rows, shared);
     }
 
 private:
     FastCounters* counters_;
+    ttiom::SlotTensors slots_;
     ttiom::HotExpertFfn ffn_;
 };
 
@@ -1094,18 +1139,13 @@ public:
     std::unique_ptr<ttiom::moe::CacheSeam> make_cache(const ttiom::placement::CardPlacement&) override {
         return std::make_unique<StubCache>();
     }
-    std::unique_ptr<ttiom::DrafterExperts> make_drafter(const GgufSet& source) override {
-        return std::make_unique<ttiom::DrafterExperts>(*device_, source, shape_);
-    }
-    std::unique_ptr<ttiom::moe::HotSeam> make_drafter_hot(
-        int decode_rows, const ttiom::DrafterExperts* drafter) override {
-        if (drafter == nullptr) {
-            return nullptr;
-        }
+    std::unique_ptr<ttiom::DrafterExperts> make_drafter(const GgufSet&) override { return nullptr; }
+    std::unique_ptr<ttiom::moe::HotSeam> make_drafter_hot(int decode_rows, const ttiom::DrafterExperts*) override {
         ttiom::moe::MoeShape single = shape_;
         single.backbone_layers = 1;
         single.drafter_layers = 0;
-        return std::make_unique<FastDrafterHot>(*device_, single, drafter->form().hot, decode_rows, counters_);
+        return std::make_unique<FastDrafterHot>(
+            *device_, single, &ttiom::ops::bfp8_slot_matmul, decode_rows, counters_);
     }
     std::unique_ptr<ttiom::moe::ReaderSeam> make_reader() override { return std::make_unique<StubReader>(); }
     std::unique_ptr<ttiom::moe::HostSeam> make_host(const ttiom::placement::HostBudget&) override {
