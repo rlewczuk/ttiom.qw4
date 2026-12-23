@@ -98,6 +98,24 @@ BindingKey binding_key_of(const dense::MatrixPlan& p) {
         .k_order = p.layout.k_order};
 }
 
+tt::tt_metal::MathFidelity math_fidelity_of(dense::Fidelity f) {
+    switch (f) {
+        case dense::Fidelity::HiFi4: return tt::tt_metal::MathFidelity::HiFi4;
+        case dense::Fidelity::HiFi2: return tt::tt_metal::MathFidelity::HiFi2;
+        case dense::Fidelity::LoFi: return tt::tt_metal::MathFidelity::LoFi;
+    }
+    throw std::invalid_argument("qwen4 WeightMatmul: unknown fidelity");
+}
+
+dense::Fidelity dense_fidelity_of(tt::tt_metal::MathFidelity f) {
+    switch (f) {
+        case tt::tt_metal::MathFidelity::HiFi4: return dense::Fidelity::HiFi4;
+        case tt::tt_metal::MathFidelity::HiFi2: return dense::Fidelity::HiFi2;
+        case tt::tt_metal::MathFidelity::LoFi: return dense::Fidelity::LoFi;
+        default: throw std::invalid_argument("qwen4 WeightMatmul: unsupported math fidelity");
+    }
+}
+
 ops::WeightFormat weight_format_of(dense::LogicalFormat logical, std::string_view name) {
     switch (logical) {
         case dense::LogicalFormat::Bf16: return ops::WeightFormat::Bf16;
@@ -165,7 +183,11 @@ WeightMatmul::WeightMatmul(
     tt::tt_metal::MathFidelity fidelity,
     ttnn::DataType out,
     ttnn::DataType in0) :
-    env_(&env), name_(name), compute_(dense::matmul_config(fidelity)), out_(out) {
+    env_(&env),
+    name_(name),
+    default_fidelity_(dense_fidelity_of(fidelity)),
+    compute_(dense::matmul_config(fidelity)),
+    out_(out) {
     std::vector<BindingKey> keys;
     std::optional<ops::DenseStreamDeviceInfo> dev_info;
     const auto get_dev_info = [&]() -> const ops::DenseStreamDeviceInfo& {
@@ -213,8 +235,11 @@ WeightMatmul::WeightMatmul(
             idx = static_cast<std::size_t>(it - keys.begin());
         } else {
             const ttnn::Tensor& w_tensor = loaded_weight_for(env, layer, name, p.layout.chunks);
+            const tt::tt_metal::MathFidelity plan_fidelity = math_fidelity_of(p.fidelity);
             Binding b;
             b.kind = p.layout.kind;
+            b.fidelity = p.fidelity;
+            b.compute = dense::matmul_config(plan_fidelity);
             if (p.logical == dense::LogicalFormat::Q8Code) {
                 const ops::DenseStreamDeviceInfo& info = get_dev_info();
                 Q8CodeBinding q8;
@@ -248,7 +273,7 @@ WeightMatmul::WeightMatmul(
                             name,
                             w_tensor,
                             static_cast<std::uint32_t>(env.R),
-                            fidelity,
+                            plan_fidelity,
                             out,
                             in0));
                         sharded_width_ = std::max(sharded_width_, b.linear->plan().chunk_tiles * dense::kTileDim);
@@ -279,7 +304,7 @@ WeightMatmul::WeightMatmul(
                                 ops::DenseStreamConfig cfg;
                                 cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
                                 cfg.placement = ops::DenseStreamPlacement::Direct16c;
-                                cfg.fidelity = fidelity;
+                                cfg.fidelity = plan_fidelity;
                                 cfg.m_live = 32U;
                                 cfg.weight_format = wf;
                                 const auto rows_u32 = static_cast<std::uint32_t>(env.R);
@@ -298,7 +323,7 @@ WeightMatmul::WeightMatmul(
                                     ops::DenseStreamConfig cfg;
                                     cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
                                     cfg.placement = ops::DenseStreamPlacement::Direct16c;
-                                    cfg.fidelity = fidelity;
+                                    cfg.fidelity = plan_fidelity;
                                     cfg.m_live = m_live;
                                     cfg.weight_format = wf;
                                     (void)ops::plan_dense_stream(
@@ -322,7 +347,7 @@ WeightMatmul::WeightMatmul(
                                 wf,
                                 in0,
                                 out,
-                                fidelity,
+                                plan_fidelity,
                                 *site,
                                 /*rows=*/2048U,
                                 DenseStreamRowRegime::Prefill,
@@ -354,7 +379,7 @@ WeightMatmul::WeightMatmul(
                                     wf,
                                     in0,
                                     out,
-                                    fidelity,
+                                    plan_fidelity,
                                     *site,
                                     m_live,
                                     DenseStreamRowRegime::Decode,
@@ -422,6 +447,8 @@ WeightMatmul::WeightMatmul(
     if (bindings_.empty() && weight != nullptr && weight->memory_config().is_sharded()) {
         Binding b;
         b.kind = dense::LayoutKind::WidthSharded;
+        b.fidelity = default_fidelity_;
+        b.compute = compute_;
         b.linear.emplace(dense::ds::Linear::of(
             env.device,
             dram_sharded_table(weight->dtype()),
@@ -458,6 +485,17 @@ dense::LayoutKind WeightMatmul::layout_for(int layer) const {
         return bindings_[*default_binding_].kind;
     }
     return dense::LayoutKind::Interleaved;
+}
+
+dense::Fidelity WeightMatmul::fidelity_for(int layer) const {
+    const auto it = layer_binding_.find(layer);
+    if (it != layer_binding_.end()) {
+        return bindings_[it->second].fidelity;
+    }
+    if (default_binding_) {
+        return bindings_[*default_binding_].fidelity;
+    }
+    return default_fidelity_;
 }
 
 const WeightMatmul::Binding& WeightMatmul::binding_for(int layer) const {
@@ -563,7 +601,7 @@ void WeightMatmul::run_binding(
                     out_,
                     std::nullopt,
                     std::nullopt,
-                    compute_,
+                    b.kind == dense::LayoutKind::Interleaved && default_binding_ ? b.compute : compute_,
                     std::nullopt,
                     std::nullopt,
                     outs[i]);
@@ -584,7 +622,14 @@ void WeightMatmul::run_sharded_binding(
         throw std::invalid_argument("qwen4 WeightMatmul: weights and outputs differ in count");
     }
     switch (b.kind) {
-        case dense::LayoutKind::WidthSharded: b.linear->run_sharded(xs, ws, outs); return;
+        case dense::LayoutKind::WidthSharded:
+            if (xs.memory_config() == b.linear->x_memory_config()) {
+                b.linear->run_sharded(xs, ws, outs);
+            } else {
+                const ttnn::Tensor x_dram = ttnn::to_memory_config(xs, tt::tt_metal::MemoryConfig{});
+                b.linear->run(x_dram, ws, outs);
+            }
+            return;
         case dense::LayoutKind::BankOrder: {
             if (b.q8_code) {
                 const Q8CodeBinding& q8 = *b.q8_code;
@@ -604,7 +649,7 @@ void WeightMatmul::run_sharded_binding(
                 throw std::logic_error("qwen4 WeightMatmul: run_sharded is R == 32 only");
             }
             const StreamBucket& bucket = decode_bucket(bo);
-            if (bucket.stream_x) {
+            if (bucket.stream_x && (!bo.x_mc || xs.memory_config() == *bo.x_mc)) {
                 for (std::size_t i = 0; i < ws.size(); ++i) {
                     ops::dense_stream(xs, ws[i], outs[i], bucket.config);
                 }

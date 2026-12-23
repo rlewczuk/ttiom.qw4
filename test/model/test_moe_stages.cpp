@@ -40,10 +40,12 @@
 #include "dense/compute_config.hpp"
 #include "dense/tilize.hpp"
 #include "device_fixture.hpp"
+#include "bfp8_ref.hpp"
 #include "driver.hpp"
 #include "devexp/tables.hpp"
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/ffn_stages.hpp"
+#include "model/dense/gguf_weights.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/router_weight.hpp"
 #include "router_parity.hpp"
@@ -1790,6 +1792,370 @@ TEST_SUITE("device") {
                 CHECK(m.nonfinite_equal);
                 CHECK(m.rel_l2 <= 5e-2);  // existing shared.out stage bound (shared_expert.cpp)
             }
+        }
+    }
+
+    TEST_CASE("SharedExpert: Bfp8B mixed-layer + mixed-fidelity gate/up/down, decode + Chunk Step, DRAM accounting") {
+        const ttiom::GgufSet& gguf = layer0().gguf();
+        const t::Golden g = t::Golden::open("s1");
+
+        ttiom::dense::Config cfg;
+        cfg.context_length = 4096;
+        cfg.chunk_tokens = 128;
+        cfg.sessions = 1;
+        cfg.dense_stream = true;
+        cfg.shared_expert_layout = "off";
+
+        auto make_override = [](ttiom::dense::MatrixRole,
+                                std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
+            using ttiom::dense::Fidelity;
+            using ttiom::dense::LogicalFormat;
+            using ttiom::dense::MatrixOverride;
+            if (name == "layers.0.mlp.shared_expert.gate_proj.weight") {
+                return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi2};
+            }
+            if (name == "layers.0.mlp.shared_expert.up_proj.weight" ||
+                name == "layers.0.mlp.shared_expert.down_proj.weight") {
+                return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi4};
+            }
+            return std::nullopt;
+        };
+
+        auto load_rec = [&](bool compact) {
+            q::RecipeOptions ropts;
+            ropts.layers = std::vector<int>{0, 1};
+            ropts.top = false;
+            ropts.allocate_state = false;
+            if (compact) {
+                ropts.dense_override_for = make_override;
+            }
+            auto rec = std::make_unique<q::Recipe>(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+            ttiom::dense::MemoryReport rep;
+            const ttiom::dense::Context ctx{.device = device(), .gguf = &gguf};
+            rec->load(ctx, rep);
+            return std::pair{std::move(rec), std::move(rep)};
+        };
+
+        namespace bref = ttiom::test::qwen4::bfp8_ref;
+        const q::Qwen4Args qargs = q::Qwen4Args::from_gguf(gguf);
+        q::GgufPlanOptions plan_opts;
+        plan_opts.dram_banks = device().allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        plan_opts.dense_override_for = make_override;
+        const ttiom::dense::GgufUploadPlan bfp8_plan = q::qwen4_gguf_plan(gguf, qargs, false, plan_opts);
+        const std::vector<float> w_gate_bfp8 =
+            bref::unpack_spec_bfp8(gguf, bref::find_spec(bfp8_plan, "layers.0.mlp.shared_expert.gate_proj.weight"));
+        const std::vector<float> w_up_bfp8 =
+            bref::unpack_spec_bfp8(gguf, bref::find_spec(bfp8_plan, "layers.0.mlp.shared_expert.up_proj.weight"));
+        const std::vector<float> w_down_bfp8 =
+            bref::unpack_spec_bfp8(gguf, bref::find_spec(bfp8_plan, "layers.0.mlp.shared_expert.down_proj.weight"));
+        const std::vector<float> w_sgate = bref::dequant_gguf_f32(gguf, "blk.0.ffn_gate_inp_shexp.weight");
+        REQUIRE(w_sgate.size() == 2048U);
+
+        const auto [ref_rec, ref_rep] = load_rec(false);
+        const auto [rec, rep] = load_rec(true);
+        const ttiom::dense::Weights& w = rec->weights();
+        CHECK(w.plan("layers.0.mlp.shared_expert.gate_proj.weight").logical == ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(w.plan("layers.0.mlp.shared_expert.gate_proj.weight").fidelity == ttiom::dense::Fidelity::HiFi2);
+        CHECK(w.plan("layers.0.mlp.shared_expert.up_proj.weight").fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(w.plan("layers.0.mlp.shared_expert_gate.weight").logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(w.plan("layers.1.mlp.shared_expert.gate_proj.weight").logical == ttiom::dense::LogicalFormat::Bf16);
+        for (const char* suf :
+             {"mlp.shared_expert.gate_proj.weight",
+              "mlp.shared_expert.up_proj.weight",
+              "mlp.shared_expert.down_proj.weight"}) {
+            CHECK(w.at(0, suf).buffer()->size() == w.plan("layers.0." + std::string(suf)).padded_bytes);
+        }
+        CHECK(rep.weights < ref_rep.weights);
+
+        auto run_se = [&](q::Recipe& r, int layer, int R, int n_rows) {
+            ttiom::dense::ShapeEnv senv{.device = device(), .R = R, .config = cfg, .rows = n_rows, .step = 1};
+            auto prog = r.program(senv);
+            const t::HostTensor<float> x = g.rows(layer, "ffn.x", 0, n_rows);
+            const auto& sh = prog->buffers().ffn_x.logical_shape();
+            std::vector<bfloat16> xv(static_cast<std::size_t>(sh[-2]) * sh[-1], bfloat16(0.0f));
+            for (std::size_t i = 0; i < std::min(xv.size(), x.data.size()); ++i) {
+                xv[i] = bfloat16(x.data[i]);
+            }
+            const std::span<const std::int32_t> ids(g.tokens());
+            const ttiom::dense::Step step{
+                .mode = R == 32 ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill,
+                .tokens = ids.subspan(0, static_cast<std::size_t>(n_rows)),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::None};
+            prog->tables({&step, 1});
+            prog->write_tables(0);
+            ttnn::copy_to_device(
+                ttnn::Tensor::from_vector(xv, q::spec(sh, ttnn::DataType::BFLOAT16), nullptr), prog->buffers().ffn_x);
+            if (prog->buffers().shared_gate.has_value()) {
+                if (prog->buffers().handoff.router_reads_l1 && prog->buffers().ffn_x_l1.has_value()) {
+                    ttnn::to_memory_config(
+                        prog->buffers().ffn_x,
+                        prog->buffers().ffn_x_l1->memory_config(),
+                        std::nullopt,
+                        *prog->buffers().ffn_x_l1);
+                }
+                prog->slots().router->run(layer);
+            }
+            prog->slots().shared_expert->run(layer);
+            finish();
+            std::vector<float> y = t::read_floats(prog->buffers().shared_y);
+            y.resize(static_cast<std::size_t>(n_rows) * t::kDim);
+            return y;
+        };
+
+        auto host_se_bfp8_ref = [&](int n_rows, std::span<const std::uint32_t> row_ids) {
+            const t::HostTensor<float> x = g.rows(0, "ffn.x", 0, n_rows);
+            std::vector<float> x_bf16(static_cast<std::size_t>(n_rows) * 2048U);
+            for (std::size_t i = 0; i < x_bf16.size(); ++i) {
+                x_bf16[i] = static_cast<float>(bfloat16(x.data[i]));
+            }
+            const auto gate = bref::matmul_rows_fp64(x_bf16, w_gate_bfp8, row_ids, 2048U, 512U);
+            const auto up = bref::matmul_rows_fp64(x_bf16, w_up_bfp8, row_ids, 2048U, 512U);
+            std::vector<float> act(row_ids.size() * 512U);
+            for (std::size_t i = 0; i < act.size(); ++i) {
+                const double gv = static_cast<double>(gate[i]);
+                act[i] = static_cast<float>((gv / (1.0 + std::exp(-gv))) * static_cast<double>(up[i]));
+            }
+            std::vector<std::uint32_t> seq(row_ids.size());
+            std::iota(seq.begin(), seq.end(), 0U);
+            auto y = bref::matmul_rows_fp64(act, w_down_bfp8, seq, 512U, 2048U);
+            for (std::size_t ri = 0; ri < row_ids.size(); ++ri) {
+                double sg = 0.0;
+                const float* xr = x_bf16.data() + std::size_t{row_ids[ri]} * 2048U;
+                for (std::uint32_t k = 0; k < 2048U; ++k) {
+                    sg += static_cast<double>(xr[k]) * static_cast<double>(w_sgate[k]);
+                }
+                const double scale = 1.0 / (1.0 + std::exp(-sg));
+                for (std::uint32_t c = 0; c < 2048U; ++c) {
+                    y[ri * 2048U + c] = static_cast<float>(static_cast<double>(y[ri * 2048U + c]) * scale);
+                }
+            }
+            return y;
+        };
+
+        // Decode (R=32) and Chunk Step (R=64): layer 0 Bfp8B within test_expert_shared.cpp bounds; layer 1 bitwise.
+        for (const auto [R, n_rows] : {std::pair{32, 4}, std::pair{64, 64}}) {
+            const std::vector<float> got0 = run_se(*rec, 0, R, n_rows);
+            const std::vector<std::uint32_t> row_ids =
+                n_rows == 4 ? std::vector<std::uint32_t>{0U, 1U, 2U, 3U} : std::vector<std::uint32_t>{0U, 1U, 31U, 63U};
+            const std::vector<float> ref0_bfp8 = host_se_bfp8_ref(n_rows, row_ids);
+            const std::vector<float> got0_sel = bref::gather_rows(got0, row_ids, 2048U, 2048U);
+            CHECK(bref::pearson_pcc(got0_sel, ref0_bfp8) >= 0.9999);
+            CHECK(bref::rel_l2(got0_sel, ref0_bfp8) <= 1.5e-2);
+
+            const std::vector<float> ref1 = run_se(*ref_rec, 1, R, n_rows);
+            const std::vector<float> got1 = run_se(*rec, 1, R, n_rows);
+            CHECK(ref1.size() == got1.size());
+            CHECK(std::memcmp(ref1.data(), got1.data(), ref1.size() * sizeof(float)) == 0);
+        }
+    }
+
+    TEST_CASE("SharedExpert: Bfp8B fused/concurrent planned fidelity (HiFi4 vs HiFi2) and BankOrder Chunk Step") {
+        const ttiom::GgufSet& gguf = layer0().gguf();
+        const t::Golden g = t::Golden::open("s1");
+
+        ttiom::dense::Config cfg;
+        cfg.context_length = 4096;
+        cfg.chunk_tokens = 128;
+        cfg.sessions = 1;
+        cfg.dense_stream = true;
+        // Default shared_expert_layout is "concurrent".
+        REQUIRE(cfg.shared_expert_layout == "concurrent");
+
+        auto make_uniform_override = [](ttiom::dense::Fidelity fid) {
+            using ttiom::dense::LogicalFormat;
+            using ttiom::dense::MatrixOverride;
+            return [fid](ttiom::dense::MatrixRole, std::string_view name) -> std::optional<MatrixOverride> {
+                if (name == "layers.0.mlp.shared_expert.gate_proj.weight" ||
+                    name == "layers.0.mlp.shared_expert.up_proj.weight" ||
+                    name == "layers.0.mlp.shared_expert.down_proj.weight") {
+                    return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = fid};
+                }
+                return std::nullopt;
+            };
+        };
+
+        auto make_mixed_override = [](ttiom::dense::MatrixRole,
+                                      std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
+            using ttiom::dense::Fidelity;
+            using ttiom::dense::LogicalFormat;
+            using ttiom::dense::MatrixOverride;
+            if (name == "layers.0.mlp.shared_expert.gate_proj.weight") {
+                return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi2};
+            }
+            if (name == "layers.0.mlp.shared_expert.up_proj.weight" ||
+                name == "layers.0.mlp.shared_expert.down_proj.weight") {
+                return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi4};
+            }
+            return std::nullopt;
+        };
+
+        auto load_rec = [&](auto ov_fn) {
+            q::RecipeOptions ropts;
+            ropts.layers = std::vector<int>{0, 1};
+            ropts.top = false;
+            ropts.allocate_state = false;
+            ropts.dense_override_for = std::move(ov_fn);
+            auto rec = std::make_unique<q::Recipe>(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+            ttiom::dense::MemoryReport rep;
+            const ttiom::dense::Context ctx{.device = device(), .gguf = &gguf};
+            rec->load(ctx, rep);
+            return rec;
+        };
+
+        namespace bref = ttiom::test::qwen4::bfp8_ref;
+        const q::Qwen4Args qargs = q::Qwen4Args::from_gguf(gguf);
+        q::GgufPlanOptions plan_opts;
+        plan_opts.dram_banks = device().allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        plan_opts.shared_expert_bank_order = false;
+        plan_opts.dense_override_for = make_uniform_override(ttiom::dense::Fidelity::HiFi4);
+        const ttiom::dense::GgufUploadPlan bfp8_plan = q::qwen4_gguf_plan(gguf, qargs, false, plan_opts);
+        const std::vector<float> w_gate_bfp8 =
+            bref::unpack_spec_bfp8(gguf, bref::find_spec(bfp8_plan, "layers.0.mlp.shared_expert.gate_proj.weight"));
+        const std::vector<float> w_up_bfp8 =
+            bref::unpack_spec_bfp8(gguf, bref::find_spec(bfp8_plan, "layers.0.mlp.shared_expert.up_proj.weight"));
+        const std::vector<float> w_down_bfp8 =
+            bref::unpack_spec_bfp8(gguf, bref::find_spec(bfp8_plan, "layers.0.mlp.shared_expert.down_proj.weight"));
+        const std::vector<float> w_sgate = bref::dequant_gguf_f32(gguf, "blk.0.ffn_gate_inp_shexp.weight");
+        REQUIRE(w_sgate.size() == 2048U);
+
+        const auto rec_hifi4 = load_rec(make_uniform_override(ttiom::dense::Fidelity::HiFi4));
+        const auto rec_hifi2 = load_rec(make_uniform_override(ttiom::dense::Fidelity::HiFi2));
+        const auto rec_mixed = load_rec(make_mixed_override);
+
+        for (const auto* r : {rec_hifi4.get(), rec_hifi2.get(), rec_mixed.get()}) {
+            const ttiom::dense::Weights& w = r->weights();
+            for (const char* suf :
+                 {"mlp.shared_expert.gate_proj.weight",
+                  "mlp.shared_expert.up_proj.weight",
+                  "mlp.shared_expert.down_proj.weight"}) {
+                const auto& p = w.plan("layers.0." + std::string(suf));
+                CHECK(p.logical == ttiom::dense::LogicalFormat::Bfp8B);
+                CHECK(p.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+                CHECK(w.at(0, suf).buffer()->size() == p.padded_bytes);
+            }
+        }
+
+        auto host_se_bfp8_ref = [&](int n_rows, std::span<const std::uint32_t> row_ids) {
+            const t::HostTensor<float> x = g.rows(0, "ffn.x", 0, n_rows);
+            std::vector<float> x_bf16(static_cast<std::size_t>(n_rows) * 2048U);
+            for (std::size_t i = 0; i < x_bf16.size(); ++i) {
+                x_bf16[i] = static_cast<float>(bfloat16(x.data[i]));
+            }
+            const auto gate = bref::matmul_rows_fp64(x_bf16, w_gate_bfp8, row_ids, 2048U, 512U);
+            const auto up = bref::matmul_rows_fp64(x_bf16, w_up_bfp8, row_ids, 2048U, 512U);
+            std::vector<float> act(row_ids.size() * 512U);
+            for (std::size_t i = 0; i < act.size(); ++i) {
+                const double gv = static_cast<double>(gate[i]);
+                act[i] = static_cast<float>((gv / (1.0 + std::exp(-gv))) * static_cast<double>(up[i]));
+            }
+            std::vector<std::uint32_t> seq(row_ids.size());
+            std::iota(seq.begin(), seq.end(), 0U);
+            auto y = bref::matmul_rows_fp64(act, w_down_bfp8, seq, 512U, 2048U);
+            for (std::size_t ri = 0; ri < row_ids.size(); ++ri) {
+                double sg = 0.0;
+                const float* xr = x_bf16.data() + std::size_t{row_ids[ri]} * 2048U;
+                for (std::uint32_t k = 0; k < 2048U; ++k) {
+                    sg += static_cast<double>(xr[k]) * static_cast<double>(w_sgate[k]);
+                }
+                const double scale = 1.0 / (1.0 + std::exp(-sg));
+                for (std::uint32_t c = 0; c < 2048U; ++c) {
+                    y[ri * 2048U + c] = static_cast<float>(static_cast<double>(y[ri * 2048U + c]) * scale);
+                }
+            }
+            return y;
+        };
+
+        struct SeRun {
+            std::vector<float> y;
+            std::optional<ttiom::dense::ConcurrentSharedExpert> sh0;
+            std::optional<ttiom::dense::ConcurrentSharedExpert> sh1;
+        };
+        auto run_se = [&](q::Recipe& r, int layer, int R, int n_rows) {
+            ttiom::dense::ShapeEnv senv{.device = device(), .R = R, .config = cfg, .rows = n_rows, .step = 1};
+            auto prog = r.program(senv);
+            const t::HostTensor<float> x = g.rows(layer, "ffn.x", 0, n_rows);
+            q::Buffers& b = prog->buffers();
+            const auto& sh = b.ffn_x.logical_shape();
+            std::vector<bfloat16> xv(static_cast<std::size_t>(sh[-2]) * sh[-1], bfloat16(0.0f));
+            for (std::size_t i = 0; i < std::min(xv.size(), x.data.size()); ++i) {
+                xv[i] = bfloat16(x.data[i]);
+            }
+            const std::span<const std::int32_t> ids(g.tokens());
+            const ttiom::dense::Step step{
+                .mode = R == 32 ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill,
+                .tokens = ids.subspan(0, static_cast<std::size_t>(n_rows)),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::None};
+            prog->tables({&step, 1});
+            prog->write_tables(0);
+            ttnn::copy_to_device(
+                ttnn::Tensor::from_vector(xv, q::spec(sh, ttnn::DataType::BFLOAT16), nullptr), b.ffn_x);
+            if (b.ffn_x_l1.has_value() && (b.handoff.router_reads_l1 || b.handoff.shared_expert_reads_l1)) {
+                ttnn::to_memory_config(b.ffn_x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
+            }
+            if (b.shared_gate.has_value()) {
+                prog->slots().router->run(layer);
+            }
+            prog->slots().shared_expert->run(layer);
+            finish();
+            std::vector<float> y =
+                (b.handoff.shared_y_writes_l1 && b.shared_y_l1.has_value())
+                    ? t::read_floats(ttnn::to_memory_config(*b.shared_y_l1, tt::tt_metal::MemoryConfig{}))
+                    : t::read_floats(b.shared_y);
+            y.resize(static_cast<std::size_t>(n_rows) * t::kDim);
+            return SeRun{
+                .y = std::move(y),
+                .sh0 = prog->slots().shared_expert->concurrent_shared(0),
+                .sh1 = prog->slots().shared_expert->concurrent_shared(1)};
+        };
+
+        // Decode (R=32): concurrent_shared carries explicit planned fidelity + weight_format, and HiFi4 != HiFi2.
+        {
+            const SeRun r4 = run_se(*rec_hifi4, 0, 32, 4);
+            const SeRun r2 = run_se(*rec_hifi2, 0, 32, 4);
+            const SeRun rm = run_se(*rec_mixed, 0, 32, 4);
+
+            REQUIRE(r4.sh0.has_value());
+            CHECK(r4.sh0->fidelity == tt::tt_metal::MathFidelity::HiFi4);
+            CHECK(r4.sh0->weight_format == ttiom::ops::WeightFormat::Bfp8B);
+            REQUIRE(r4.sh1.has_value());
+            CHECK(r4.sh1->fidelity == tt::tt_metal::MathFidelity::HiFi4);
+            CHECK(r4.sh1->weight_format == ttiom::ops::WeightFormat::Bf16);
+
+            REQUIRE(r2.sh0.has_value());
+            CHECK(r2.sh0->fidelity == tt::tt_metal::MathFidelity::HiFi2);
+            CHECK(r2.sh0->weight_format == ttiom::ops::WeightFormat::Bfp8B);
+            REQUIRE(r2.sh1.has_value());
+            CHECK(r2.sh1->fidelity == tt::tt_metal::MathFidelity::HiFi4);
+            CHECK(r2.sh1->weight_format == ttiom::ops::WeightFormat::Bf16);
+
+            // Mixed per-layer fidelity falls back to WeightMatmul BankOrder decode path.
+            CHECK_FALSE(rm.sh0.has_value());
+
+            const std::vector<std::uint32_t> row_ids{0U, 1U, 2U, 3U};
+            const std::vector<float> ref = host_se_bfp8_ref(4, row_ids);
+            for (const auto* got : {&r4.y, &r2.y, &rm.y}) {
+                CHECK(bref::pearson_pcc(*got, ref) >= 0.9999);
+                CHECK(bref::rel_l2(*got, ref) <= 1.5e-2);
+            }
+            CHECK(std::memcmp(r4.y.data(), r2.y.data(), r4.y.size() * sizeof(float)) != 0);
+            CHECK(std::memcmp(r4.y.data(), rm.y.data(), r4.y.size() * sizeof(float)) != 0);
+        }
+
+        // Chunk Step (R=64): BankOrder WeightMatmul honors planned fidelity (HiFi4 != HiFi2).
+        {
+            const SeRun r4 = run_se(*rec_hifi4, 0, 64, 64);
+            const SeRun r2 = run_se(*rec_hifi2, 0, 64, 64);
+            const std::vector<std::uint32_t> row_ids{0U, 1U, 31U, 63U};
+            const std::vector<float> ref = host_se_bfp8_ref(64, row_ids);
+            const std::vector<float> y4_sel = bref::gather_rows(r4.y, row_ids, 2048U, 2048U);
+            const std::vector<float> y2_sel = bref::gather_rows(r2.y, row_ids, 2048U, 2048U);
+            CHECK(bref::pearson_pcc(y4_sel, ref) >= 0.9999);
+            CHECK(bref::rel_l2(y4_sel, ref) <= 1.5e-2);
+            CHECK(bref::pearson_pcc(y2_sel, ref) >= 0.9999);
+            CHECK(bref::rel_l2(y2_sel, ref) <= 1.5e-2);
+            CHECK(std::memcmp(r4.y.data(), r2.y.data(), r4.y.size() * sizeof(float)) != 0);
         }
     }
 }

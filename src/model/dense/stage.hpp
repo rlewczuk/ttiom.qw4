@@ -56,6 +56,9 @@ struct RecipeOptions {
     // count; null: no Drafter. Its dense weights load after the Backbone's (Recipe::drafter_weights).
     const GgufSet* drafter = nullptr;
     int drafter_head_vocab = 0;
+    // Explicit per-matrix format/fidelity override seam forwarded to Backbone and Drafter plans.
+    std::function<std::optional<dense::MatrixOverride>(dense::MatrixRole, std::string_view internal_name)>
+        dense_override_for{};
 };
 
 // run only enqueues (no host I/O, no allocation); tables, in the host phase, fills the stage's own step tables for
@@ -149,6 +152,7 @@ public:
     bool is_sharded() const { return x_mc_.has_value(); }
     const tt::tt_metal::MemoryConfig& x_memory_config() const;
     dense::LayoutKind layout_for(int layer) const;
+    dense::Fidelity fidelity_for(int layer) const;
     std::size_t binding_count() const { return bindings_.size(); }
 
     void run(const ttnn::Tensor& x, const ttnn::Tensor& w, const ttnn::Tensor& out) const;
@@ -184,6 +188,8 @@ private:
     };
     struct Binding {
         dense::LayoutKind kind = dense::LayoutKind::Interleaved;
+        dense::Fidelity fidelity = dense::Fidelity::HiFi4;
+        ttnn::ComputeKernelConfig compute{};
         std::optional<dense::ds::Linear> linear;
         std::optional<BankOrderBinding> bank_order;
         std::optional<Q8CodeBinding> q8_code;
@@ -217,6 +223,7 @@ private:
     const ttnn::Tensor* default_scale_ = nullptr;
     std::optional<tt::tt_metal::MemoryConfig> x_mc_;
     std::uint32_t sharded_width_ = 0;
+    dense::Fidelity default_fidelity_ = dense::Fidelity::HiFi4;
     ttnn::ComputeKernelConfig compute_;
     ttnn::DataType out_;
 };

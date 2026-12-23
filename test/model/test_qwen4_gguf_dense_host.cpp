@@ -32,6 +32,7 @@
 #include "ttiom/moe/drafter_experts.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gr_down.hpp"
+#include "ttiom/ops/qsa_proj.hpp"
 
 namespace {
 
@@ -1092,8 +1093,18 @@ TEST_CASE("qwen4_gguf_plan: gr_fused in-place packing (fused vs split GGUF), 1/4
     // 2 layers * (2 down_inject + 2 up) + 1 final down + 1 final up = 10 GR weights.
     CHECK(seen_gr_weights == 10);
 
+    ttiom::models::qwen4::GgufPlanOptions bfp8_opts = opts;
+    bfp8_opts.gr_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT8_B; };
+    const GgufUploadPlan bfp8_gr_plan = qwen4_gguf_plan(fused_set, args, false, bfp8_opts);
+    CHECK(
+        find_spec(bfp8_gr_plan, "layers.0.attn_hyper_connection.down_inject.weight").dtype ==
+        ttnn::DataType::BFLOAT8_B);
+    CHECK(
+        find_spec(bfp8_gr_plan, "layers.0.attn_hyper_connection.input_mix_weight_up.weight").dtype ==
+        ttnn::DataType::BFLOAT8_B);
+
     ttiom::models::qwen4::GgufPlanOptions bad_opts = opts;
-    bad_opts.gr_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT8_B; };
+    bad_opts.gr_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT4_B; };
     CHECK_THROWS_WITH_AS(
         (void)qwen4_gguf_plan(fused_set, args, false, bad_opts), doctest::Contains("BFLOAT16"), std::invalid_argument);
 }
@@ -1477,8 +1488,91 @@ TEST_CASE("qwen4_gguf_plan: qsa_fused in-place BankLocalNMajor packing, RoPE per
     (void)qwen4_gguf_plan(set, args, false, hook_opts);
     CHECK(seen_qsa_weights == 4);
 
+    ttiom::models::qwen4::GgufPlanOptions bfp8_qsa_opts = opts;
+    bfp8_qsa_opts.qsa_dtype_for = [](std::string_view name) {
+        return name.find("indexer") == std::string_view::npos ? ttnn::DataType::BFLOAT8_B : ttnn::DataType::BFLOAT16;
+    };
+    const GgufUploadPlan bfp8_qsa_plan = qwen4_gguf_plan(set, args, false, bfp8_qsa_opts);
+    CHECK(find_spec(bfp8_qsa_plan, "layers.0.self_attn.q_proj.weight").dtype == ttnn::DataType::BFLOAT8_B);
+    CHECK(find_spec(bfp8_qsa_plan, "layers.0.self_attn.k_proj.weight").dtype == ttnn::DataType::BFLOAT8_B);
+    CHECK(find_spec(bfp8_qsa_plan, "layers.0.self_attn.v_proj.weight").dtype == ttnn::DataType::BFLOAT8_B);
+    CHECK(
+        find_spec(bfp8_qsa_plan, "layers.0.self_attn.indexer.index_qk_proj.weight").dtype == ttnn::DataType::BFLOAT16);
+
+    // Bfp8B fused QSA byte-exact check (reuses the same GGUF, zero extra disk writes):
+    // independent FP32 RoPE -> tilize_kn_f32_to_bfp8 -> 1,088-byte pack_qsa_proj_weights_inplace.
+    {
+        const auto& q_spec = find_spec(bfp8_qsa_plan, "layers.0.self_attn.q_proj.weight");
+        const auto& k_spec = find_spec(bfp8_qsa_plan, "layers.0.self_attn.k_proj.weight");
+        const auto& v_spec = find_spec(bfp8_qsa_plan, "layers.0.self_attn.v_proj.weight");
+        CHECK(q_spec.plan.logical == ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(q_spec.plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(q_spec.plan.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        std::vector<std::byte> got_v, exp_v;
+        v_spec.produce_pages(set, 0U, kKvRows, got_v);
+        const auto v_st = set.find("blk.0.attn_v.weight");
+        REQUIRE(v_st.has_value());
+        ttiom::io::AlignedBuffer io_buf;
+        const auto raw_v = set.read(
+            ttiom::FileRange{.file = v_st->shard, .offset = v_st->info->offset, .size = v_st->info->size}, io_buf);
+        std::vector<float> v_f32;
+        ttiom::dense::dequantize_rows_to_f32(v_st->info->type, raw_v, kKvRows, kHidden, v_f32);
+        ttiom::dense::tilize_kn_f32_to_bfp8(v_f32, kHidden, kKvRows, kKvRows, exp_v);
+        const std::uint32_t kt = kHidden / 32U;
+        const std::uint32_t kv_nt = kKvRows / 32U;
+        exp_v.resize(std::size_t{kt} * 8U * ((kv_nt + 7U) / 8U) * ttiom::dense::kBfp8TileBytes, std::byte{0});
+        ttiom::ops::pack_qsa_proj_weights_inplace(
+            ttiom::ops::QsaProjKind::V, exp_v, ttiom::dense::kBfp8TileBytes, kHidden, kKvRows, 8U);
+        CHECK(got_v == exp_v);
+
+        std::vector<std::byte> got_k, exp_k;
+        k_spec.produce_pages(set, 0U, kKvRows, got_k);
+        const auto k_st = set.find("blk.0.attn_k.weight");
+        REQUIRE(k_st.has_value());
+        const auto raw_k = set.read(
+            ttiom::FileRange{.file = k_st->shard, .offset = k_st->info->offset, .size = k_st->info->size}, io_buf);
+        std::vector<float> k_f32;
+        ttiom::dense::dequantize_rows_to_f32(k_st->info->type, raw_k, kKvRows, kHidden, k_f32);
+        const std::uint32_t non_rot = kHd - kRopeR;
+        const std::uint32_t half = kRopeR / 2U;
+        std::vector<float> tmp_hd(std::size_t{kHd} * kHidden);
+        for (std::uint32_t h = 0; h < kNkv; ++h) {
+            float* base = k_f32.data() + (std::size_t{h} * kHd * kHidden);
+            for (std::uint32_t j = 0; j < non_rot; ++j) {
+                std::memcpy(
+                    tmp_hd.data() + (std::size_t{j} * kHidden),
+                    base + (std::size_t{kRopeR + j} * kHidden),
+                    kHidden * sizeof(float));
+            }
+            for (std::uint32_t i = 0; i < half; ++i) {
+                std::memcpy(
+                    tmp_hd.data() + (std::size_t{non_rot + 2U * i} * kHidden),
+                    base + (std::size_t{i} * kHidden),
+                    kHidden * sizeof(float));
+                std::memcpy(
+                    tmp_hd.data() + (std::size_t{non_rot + 2U * i + 1U} * kHidden),
+                    base + (std::size_t{i + half} * kHidden),
+                    kHidden * sizeof(float));
+            }
+            std::memcpy(base, tmp_hd.data(), tmp_hd.size() * sizeof(float));
+        }
+        ttiom::dense::tilize_kn_f32_to_bfp8(k_f32, kHidden, kKvRows, kKvRows, exp_k);
+        exp_k.resize(std::size_t{kt} * 8U * ((kv_nt + 7U) / 8U) * ttiom::dense::kBfp8TileBytes, std::byte{0});
+        ttiom::ops::pack_qsa_proj_weights_inplace(
+            ttiom::ops::QsaProjKind::K, exp_k, ttiom::dense::kBfp8TileBytes, kHidden, kKvRows, 8U);
+        CHECK(got_k == exp_k);
+    }
+
+    // Indexer is protected: requesting BFLOAT8_B on indexer.index_qk_proj must throw.
+    ttiom::models::qwen4::GgufPlanOptions bad_indexer_opts = opts;
+    bad_indexer_opts.qsa_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT8_B; };
+    CHECK_THROWS_WITH_AS(
+        (void)qwen4_gguf_plan(set, args, false, bad_indexer_opts),
+        doctest::Contains("protected"),
+        std::invalid_argument);
+
     ttiom::models::qwen4::GgufPlanOptions bad_opts = opts;
-    bad_opts.qsa_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT8_B; };
+    bad_opts.qsa_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT4_B; };
     CHECK_THROWS_WITH_AS(
         (void)qwen4_gguf_plan(set, args, false, bad_opts), doctest::Contains("BFLOAT16"), std::invalid_argument);
 }
@@ -1928,7 +2022,7 @@ TEST_CASE("qwen4_gguf_plan: invalid plan options are rejected before producers r
 
     ttiom::models::qwen4::GgufPlanOptions bad_gr;
     bad_gr.gr_fused = true;
-    bad_gr.gr_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT8_B; };
+    bad_gr.gr_dtype_for = [](std::string_view) { return ttnn::DataType::BFLOAT4_B; };
     CHECK_THROWS_AS((void)qwen4_gguf_plan(set, args, false, bad_gr), std::invalid_argument);
 
     const auto ignored = ttiom::dense::parse_dense_policy(false, true, false, false, "", "");
@@ -2847,4 +2941,422 @@ TEST_CASE("qwen4_gguf_plan: Q8-WIRE full 10-family selection, BF16 shared carrie
     CHECK(d_on != d_off);
     CHECK(d_on != d_fb);
     CHECK(d_off != d_fb);
+}
+
+TEST_CASE("qwen4_gguf_plan: Bfp8B tile-byte parity across all families, fused/split, GR padding, head tail, Drafter") {
+    const ScopedFile fused_file{temp_dir() / "test_qwen4_bfp8_fused.gguf"};
+    const ScopedFile split_file{temp_dir() / "test_qwen4_bfp8_split.gguf"};
+
+    MiniCfg fused_cfg;
+    fused_cfg.fused = true;
+    fused_cfg.tied_head = false;
+    fused_cfg.add_nextn = true;
+    fused_cfg.linear_type = Type::F32;
+    write_mini_qwen4(fused_file.path, fused_cfg);
+
+    MiniCfg split_cfg = fused_cfg;
+    split_cfg.fused = false;
+    split_cfg.tied_head = true;
+    write_mini_qwen4(split_file.path, split_cfg);
+
+    const GgufSet fused_set(fused_file.path);
+    const GgufSet split_set(split_file.path);
+    const Qwen4Args args = Qwen4Args::from_gguf(fused_set);
+
+    const auto read_f32_tensor = [](const GgufSet& s, std::string_view name) {
+        const auto st = s.find(name);
+        REQUIRE(st.has_value());
+        ttiom::io::AlignedBuffer io_buf;
+        const std::span<const std::byte> raw =
+            s.read(ttiom::FileRange{.file = st->shard, .offset = st->info->offset, .size = st->info->size}, io_buf);
+        const std::uint32_t cols = static_cast<std::uint32_t>(st->info->ne[0]);
+        const std::uint32_t rows = st->info->ne.size() >= 2U ? static_cast<std::uint32_t>(st->info->ne[1]) : 1U;
+        std::vector<float> out;
+        ttiom::dense::dequantize_rows_to_f32(st->info->type, raw, rows, cols, out);
+        return out;
+    };
+    const auto vhead_unreorder_rows = [](const std::vector<float>& src,
+                                         std::uint32_t row_off,
+                                         std::uint32_t nk,
+                                         std::uint32_t nv,
+                                         std::uint32_t vd,
+                                         std::uint32_t K) {
+        const std::uint32_t r = nv / nk;
+        std::vector<float> dst(std::size_t{nv} * vd * K);
+        for (std::uint32_t h = 0; h < nv; ++h) {
+            const std::uint32_t g = ((h % r) * nk) + (h / r);
+            std::memcpy(
+                dst.data() + (std::size_t{h} * vd * K),
+                src.data() + ((std::size_t{row_off} + (std::size_t{g} * vd)) * K),
+                std::size_t{vd} * K * sizeof(float));
+        }
+        return dst;
+    };
+    const auto rope_permute_ref = [](std::vector<float>& rows,
+                                     std::uint32_t n_heads,
+                                     std::uint32_t hd,
+                                     std::uint32_t stride,
+                                     std::uint32_t r,
+                                     std::uint32_t K) {
+        const std::uint32_t non_rot = hd - r;
+        const std::uint32_t half = r / 2U;
+        std::vector<float> tmp(std::size_t{hd} * K);
+        for (std::uint32_t h = 0; h < n_heads; ++h) {
+            float* base = rows.data() + (std::size_t{h} * stride * K);
+            for (std::uint32_t j = 0; j < non_rot; ++j) {
+                std::memcpy(tmp.data() + (std::size_t{j} * K), base + (std::size_t{r + j} * K), K * sizeof(float));
+            }
+            for (std::uint32_t i = 0; i < half; ++i) {
+                std::memcpy(
+                    tmp.data() + (std::size_t{non_rot + 2U * i} * K), base + (std::size_t{i} * K), K * sizeof(float));
+                std::memcpy(
+                    tmp.data() + (std::size_t{non_rot + 2U * i + 1U} * K),
+                    base + (std::size_t{i + half} * K),
+                    K * sizeof(float));
+            }
+            std::memcpy(base, tmp.data(), tmp.size() * sizeof(float));
+        }
+    };
+    const auto digest_of = [](const GgufUploadPlan& p) {
+        std::vector<ttiom::dense::MatrixPlan> plans;
+        plans.reserve(p.tensors.size());
+        for (const auto& t : p.tensors) {
+            plans.push_back(t.plan);
+        }
+        return ttiom::dense::dense_plan_digest(plans).hex();
+    };
+
+    // Fused GR + unfused QSA Backbone plan with heterogeneous Bfp8B + BF16 + explicit fidelity overrides.
+    ttiom::models::qwen4::GgufPlanOptions default_fused;
+    default_fused.gr_fused = true;
+    default_fused.qsa_fused = false;
+    const GgufUploadPlan base_plan = qwen4_gguf_plan(fused_set, args, false, default_fused);
+
+    ttiom::models::qwen4::GgufPlanOptions bfp8_fused = default_fused;
+    bfp8_fused.dense_override_for = [](ttiom::dense::MatrixRole role,
+                                       std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
+        using ttiom::dense::Fidelity;
+        using ttiom::dense::LogicalFormat;
+        using ttiom::dense::MatrixOverride;
+        if (role == ttiom::dense::MatrixRole::Drafter) {
+            if (name == "layers.2.self_attn.q_proj.weight" || name == "layers.2.self_attn.v_proj.weight" ||
+                name == "layers.2.attn_hyper_connection.down_inject.weight" ||
+                name == "mtp.hyper_connection_mixer.input_mix_weight_down.weight" ||
+                name == "mtp.hyper_connection_mixer.input_mix_weight_up.weight") {
+                return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi2};
+            }
+            return std::nullopt;
+        }
+        if (name == "layers.0.linear_attn.in_proj_qkv.weight") {
+            return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi2};
+        }
+        if (name == "layers.0.linear_attn.in_proj_z.weight" || name == "layers.0.linear_attn.out_proj.weight" ||
+            name == "layers.0.mlp.shared_expert.gate_proj.weight" ||
+            name == "layers.0.mlp.shared_expert.up_proj.weight" ||
+            name == "layers.0.mlp.shared_expert.down_proj.weight" ||
+            name == "layers.0.attn_hyper_connection.down_inject.weight" ||
+            name == "layers.0.attn_hyper_connection.input_mix_weight_up.weight" ||
+            name == "layers.1.self_attn.q_proj.weight" || name == "layers.1.self_attn.k_proj.weight" ||
+            name == "layers.1.self_attn.v_proj.weight" || name == "layers.1.self_attn.o_proj.weight" ||
+            name == "hyper_connection_mixer.input_mix_weight_down.weight" ||
+            name == "hyper_connection_mixer.input_mix_weight_up.weight" || name == "lm_head.weight") {
+            return MatrixOverride{.logical = LogicalFormat::Bfp8B};
+        }
+        return std::nullopt;
+    };
+    const GgufUploadPlan compact_fused = qwen4_gguf_plan(fused_set, args, false, bfp8_fused);
+    const GgufUploadPlan compact_split = qwen4_gguf_plan(split_set, args, false, bfp8_fused);
+    CHECK(digest_of(compact_fused) != digest_of(base_plan));
+
+    // Ordinary Bfp8B keeps default HiFi4 unless overridden; explicit override sets HiFi2.
+    CHECK(
+        find_spec(compact_fused, "layers.0.linear_attn.in_proj_qkv.weight").plan.fidelity ==
+        ttiom::dense::Fidelity::HiFi2);
+    CHECK(
+        find_spec(compact_fused, "layers.0.linear_attn.in_proj_z.weight").plan.fidelity ==
+        ttiom::dense::Fidelity::HiFi4);
+    CHECK(find_spec(compact_fused, "lm_head.weight").plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+    // Unaffected matrix (layer 1 shared expert gate_proj) stays BF16 and matches default plan byte-for-byte.
+    {
+        const auto& base_sp = find_spec(base_plan, "layers.1.mlp.shared_expert.gate_proj.weight");
+        const auto& comp_sp = find_spec(compact_fused, "layers.1.mlp.shared_expert.gate_proj.weight");
+        CHECK(comp_sp.dtype == ttnn::DataType::BFLOAT16);
+        std::vector<std::byte> a, b;
+        base_sp.produce_pages(fused_set, 0, base_sp.cols, a);
+        comp_sp.produce_pages(fused_set, 0, comp_sp.cols, b);
+        CHECK(a == b);
+    }
+
+    // 1. GDN qkv, z, out (fused and split sources match independent FP32 V-head un-reorder -> Bfp8B).
+    {
+        const auto raw_qkv = read_f32_tensor(fused_set, "blk.0.attn_qkv_gate.weight");
+        std::vector<float> qkv_ref(raw_qkv.begin(), raw_qkv.begin() + std::size_t{MiniCfg::qkv_dim} * MiniCfg::hidden);
+        const auto v_reord =
+            vhead_unreorder_rows(raw_qkv, 2U * MiniCfg::k_dim, MiniCfg::nk, MiniCfg::nv, MiniCfg::vd, MiniCfg::hidden);
+        std::memcpy(
+            qkv_ref.data() + (std::size_t{2U * MiniCfg::k_dim} * MiniCfg::hidden),
+            v_reord.data(),
+            v_reord.size() * sizeof(float));
+        std::vector<std::byte> exp_qkv, got_fused, got_split;
+        ttiom::dense::tilize_kn_f32_to_bfp8(qkv_ref, MiniCfg::hidden, MiniCfg::qkv_dim, MiniCfg::qkv_dim, exp_qkv);
+        find_spec(compact_fused, "layers.0.linear_attn.in_proj_qkv.weight")
+            .produce_pages(fused_set, 0, MiniCfg::qkv_dim, got_fused);
+        find_spec(compact_split, "layers.0.linear_attn.in_proj_qkv.weight")
+            .produce_pages(split_set, 0, MiniCfg::qkv_dim, got_split);
+        CHECK(got_fused == exp_qkv);
+        CHECK(got_split == exp_qkv);
+
+        const auto z_ref =
+            vhead_unreorder_rows(raw_qkv, MiniCfg::qkv_dim, MiniCfg::nk, MiniCfg::nv, MiniCfg::vd, MiniCfg::hidden);
+        std::vector<std::byte> exp_z, got_zf, got_zs;
+        ttiom::dense::tilize_kn_f32_to_bfp8(z_ref, MiniCfg::hidden, MiniCfg::v_dim, MiniCfg::v_dim, exp_z);
+        find_spec(compact_fused, "layers.0.linear_attn.in_proj_z.weight")
+            .produce_pages(fused_set, 0, MiniCfg::v_dim, got_zf);
+        find_spec(compact_split, "layers.0.linear_attn.in_proj_z.weight")
+            .produce_pages(split_set, 0, MiniCfg::v_dim, got_zs);
+        CHECK(got_zf == exp_z);
+        CHECK(got_zs == exp_z);
+
+        const auto raw_out = read_f32_tensor(fused_set, "blk.0.ssm_out.weight");
+        std::vector<float> out_ref(raw_out.size());
+        const std::uint32_t r = MiniCfg::nv / MiniCfg::nk;
+        for (std::uint32_t row = 0; row < MiniCfg::hidden; ++row) {
+            for (std::uint32_t h = 0; h < MiniCfg::nv; ++h) {
+                const std::uint32_t g = ((h % r) * MiniCfg::nk) + (h / r);
+                std::memcpy(
+                    out_ref.data() + (std::size_t{row} * MiniCfg::v_dim) + (std::size_t{h} * MiniCfg::vd),
+                    raw_out.data() + (std::size_t{row} * MiniCfg::v_dim) + (std::size_t{g} * MiniCfg::vd),
+                    MiniCfg::vd * sizeof(float));
+            }
+        }
+        std::vector<std::byte> exp_out, got_out;
+        ttiom::dense::tilize_kn_f32_to_bfp8(out_ref, MiniCfg::v_dim, MiniCfg::hidden, MiniCfg::hidden, exp_out);
+        find_spec(compact_fused, "layers.0.linear_attn.out_proj.weight")
+            .produce_pages(fused_set, 0, MiniCfg::hidden, got_out);
+        CHECK(got_out == exp_out);
+    }
+
+    // 2. QSA unfused Q/K/V (FP32 RoPE -> Bfp8B) and O, fused vs split GGUF sources.
+    {
+        const std::uint32_t q_rows = 2U * MiniCfg::nh * MiniCfg::hd;
+        const std::uint32_t kv_rows = MiniCfg::nkv * MiniCfg::hd;
+        const auto raw_qkv = read_f32_tensor(fused_set, "blk.1.attn_qkv.weight");
+        std::vector<float> q_ref(raw_qkv.begin(), raw_qkv.begin() + std::size_t{q_rows} * MiniCfg::hidden);
+        rope_permute_ref(q_ref, MiniCfg::nh, MiniCfg::hd, 2U * MiniCfg::hd, MiniCfg::rope_r, MiniCfg::hidden);
+        std::vector<std::byte> exp_q, got_qf, got_qs;
+        ttiom::dense::tilize_kn_f32_to_bfp8(q_ref, MiniCfg::hidden, q_rows, q_rows, exp_q);
+        find_spec(compact_fused, "layers.1.self_attn.q_proj.weight").produce_pages(fused_set, 0, q_rows, got_qf);
+        find_spec(compact_split, "layers.1.self_attn.q_proj.weight").produce_pages(split_set, 0, q_rows, got_qs);
+        CHECK(got_qf == exp_q);
+        CHECK(got_qs == exp_q);
+
+        std::vector<float> v_ref(
+            raw_qkv.begin() + std::size_t{q_rows + kv_rows} * MiniCfg::hidden,
+            raw_qkv.begin() + std::size_t{q_rows + 2U * kv_rows} * MiniCfg::hidden);
+        std::vector<std::byte> exp_v, got_vf, got_vs;
+        ttiom::dense::tilize_kn_f32_to_bfp8(v_ref, MiniCfg::hidden, kv_rows, kv_rows, exp_v);
+        find_spec(compact_fused, "layers.1.self_attn.v_proj.weight").produce_pages(fused_set, 0, kv_rows, got_vf);
+        find_spec(compact_split, "layers.1.self_attn.v_proj.weight").produce_pages(split_set, 0, kv_rows, got_vs);
+        CHECK(got_vf == exp_v);
+        CHECK(got_vs == exp_v);
+    }
+
+    // 3. GR fused (single x0.25 fold, tile-padded down_inject, final down, BankLocalNMajor up) and standalone GR.
+    {
+        const std::uint32_t n_raw = MiniCfg::hc_lowrank + MiniCfg::hc_count;  // 34 -> padded to 64
+        const std::uint32_t n_tiles = (n_raw + 31U) / 32U;
+        const std::uint32_t n_packed = n_tiles * 32U;
+        const std::uint32_t kt = MiniCfg::K_hc / 32U;
+        std::vector<float> di_ref = read_f32_tensor(fused_set, "blk.0.hc_attn_down_inject.weight");
+        for (float& v : di_ref) {
+            v *= 0.25f;
+        }
+        std::vector<std::byte> exp_di, got_dif, got_dis;
+        ttiom::dense::tilize_kn_f32_to_bfp8(di_ref, MiniCfg::K_hc, n_raw, n_packed, exp_di);
+        ttiom::ops::pack_gr_down_inplace(exp_di, ttiom::dense::kBfp8TileBytes, kt, n_tiles, 8U);
+        find_spec(compact_fused, "layers.0.attn_hyper_connection.down_inject.weight")
+            .produce_pages(fused_set, 0, n_packed, got_dif);
+        find_spec(compact_split, "layers.0.attn_hyper_connection.down_inject.weight")
+            .produce_pages(split_set, 0, n_packed, got_dis);
+        CHECK(got_dif == exp_di);
+        CHECK(got_dis == exp_di);
+
+        std::vector<float> up_ref = read_f32_tensor(fused_set, "blk.0.hc_attn_up.weight");
+        std::vector<std::byte> exp_up, got_up;
+        ttiom::dense::tilize_kn_f32_to_bfp8(up_ref, MiniCfg::hc_lowrank, MiniCfg::K_hc, MiniCfg::K_hc, exp_up);
+        const std::uint32_t up_kt = MiniCfg::hc_lowrank / 32U;
+        const std::uint32_t up_nt = MiniCfg::K_hc / 32U;
+        exp_up.resize(std::size_t{up_kt} * 8U * ((up_nt + 7U) / 8U) * ttiom::dense::kBfp8TileBytes, std::byte{0});
+        ttiom::ops::pack_bank_local_nmajor_inplace(exp_up, ttiom::dense::kBfp8TileBytes, up_kt, up_nt, 8U);
+        find_spec(compact_fused, "layers.0.attn_hyper_connection.input_mix_weight_up.weight")
+            .produce_pages(fused_set, 0, MiniCfg::K_hc, got_up);
+        CHECK(got_up == exp_up);
+
+        // Standalone GR down_inject: no x0.25 fold, pitch-32 inject columns.
+        ttiom::models::qwen4::GgufPlanOptions standalone_opts = bfp8_fused;
+        standalone_opts.gr_fused = false;
+        standalone_opts.qsa_fused = false;
+        const GgufUploadPlan compact_standalone = qwen4_gguf_plan(split_set, args, false, standalone_opts);
+        const std::uint32_t n_std = MiniCfg::hc_lowrank + (32U * MiniCfg::hc_count);
+        const auto down_raw = read_f32_tensor(split_set, "blk.0.hc_attn_down.weight");
+        const auto inj_raw = read_f32_tensor(split_set, "blk.0.hc_attn_inject.weight");
+        std::vector<float> std_ref(std::size_t{n_std} * MiniCfg::K_hc, 0.0f);
+        std::memcpy(std_ref.data(), down_raw.data(), down_raw.size() * sizeof(float));
+        for (std::uint32_t s = 0; s < MiniCfg::hc_count; ++s) {
+            std::memcpy(
+                std_ref.data() + ((std::size_t{MiniCfg::hc_lowrank} + (32U * s)) * MiniCfg::K_hc),
+                inj_raw.data() + (std::size_t{s} * MiniCfg::K_hc),
+                MiniCfg::K_hc * sizeof(float));
+        }
+        std::vector<std::byte> exp_std, got_std;
+        ttiom::dense::tilize_kn_f32_to_bfp8(std_ref, MiniCfg::K_hc, n_std, n_std, exp_std);
+        find_spec(compact_standalone, "layers.0.attn_hyper_connection.down_inject.weight")
+            .produce_pages(split_set, 0, n_std, got_std);
+        CHECK(got_std == exp_std);
+    }
+
+    // 4. Shared Expert gate_proj + LM head (output.weight and tied token_embd.weight, partial tail + past-end chunk).
+    {
+        const auto se_ref = read_f32_tensor(fused_set, "blk.0.ffn_gate_shexp.weight");
+        std::vector<std::byte> exp_se, got_se;
+        ttiom::dense::tilize_kn_f32_to_bfp8(
+            se_ref, MiniCfg::hidden, MiniCfg::shared_inter, MiniCfg::shared_inter, exp_se);
+        find_spec(compact_fused, "layers.0.mlp.shared_expert.gate_proj.weight")
+            .produce_pages(fused_set, 0, MiniCfg::shared_inter, got_se);
+        CHECK(got_se == exp_se);
+
+        const auto head_ref = read_f32_tensor(fused_set, "output.weight");
+        const auto tied_ref = read_f32_tensor(split_set, "token_embd.weight");
+        std::vector<std::byte> exp_tail, got_tail, exp_tied_tail, got_tied_tail, got_past;
+        // vocab = 96; chunk [64, 128) has 32 valid rows + 32 zero-padded tail rows.
+        ttiom::dense::tilize_kn_f32_to_bfp8(
+            std::span<const float>(head_ref).subspan(
+                std::size_t{64} * MiniCfg::hidden, std::size_t{32} * MiniCfg::hidden),
+            MiniCfg::hidden,
+            32U,
+            64U,
+            exp_tail);
+        ttiom::dense::tilize_kn_f32_to_bfp8(
+            std::span<const float>(tied_ref).subspan(
+                std::size_t{64} * MiniCfg::hidden, std::size_t{32} * MiniCfg::hidden),
+            MiniCfg::hidden,
+            32U,
+            64U,
+            exp_tied_tail);
+        find_spec(compact_fused, "lm_head.weight").produce_pages(fused_set, 64U, 64U, got_tail);
+        find_spec(compact_split, "lm_head.weight").produce_pages(split_set, 64U, 64U, got_tied_tail);
+        CHECK(got_tail == exp_tail);
+        CHECK(got_tied_tail == exp_tied_tail);
+        // Whole chunk past vocab must be all-zero BFP8_b tiles (1,088 B/tile).
+        find_spec(compact_fused, "lm_head.weight").produce_pages(fused_set, 128U, 64U, got_past);
+        CHECK(
+            got_past ==
+            std::vector<std::byte>((MiniCfg::hidden / 32U) * 2U * ttiom::dense::kBfp8TileBytes, std::byte{0}));
+    }
+
+    // 5. Drafter plan: unfused QSA (no BankLocalNMajor) + fused GR (FusedGrDown + BankOrder) at Bfp8B HiFi2.
+    {
+        const GgufUploadPlan drafter = qwen4_drafter_plan(fused_set, args, 2, bfp8_fused);
+        const auto& dq = find_spec(drafter, "layers.2.self_attn.q_proj.weight");
+        CHECK(dq.dtype == ttnn::DataType::BFLOAT8_B);
+        CHECK(dq.plan.fidelity == ttiom::dense::Fidelity::HiFi2);
+        CHECK(dq.plan.layout.kind == ttiom::dense::LayoutKind::Interleaved);
+        CHECK_FALSE(static_cast<bool>(dq.device_spec));
+        const auto& dv = find_spec(drafter, "layers.2.self_attn.v_proj.weight");
+        CHECK(dv.dtype == ttnn::DataType::BFLOAT8_B);
+        CHECK(dv.plan.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+        const auto& ddown = find_spec(drafter, "mtp.hyper_connection_mixer.input_mix_weight_down.weight");
+        CHECK(ddown.dtype == ttnn::DataType::BFLOAT8_B);
+        CHECK(ddown.plan.layout.kind == ttiom::dense::LayoutKind::FusedGrDown);
+        CHECK(
+            ddown.plan.padded_bytes ==
+            (MiniCfg::K_hc / 32U) * (MiniCfg::hc_lowrank / 32U) * ttiom::dense::kBfp8TileBytes);
+    }
+}
+
+TEST_CASE("qwen4_gguf_plan: Bfp8B protected-site rejection, Q8 guard, and dense_stream fallback") {
+    const ScopedFile q8_file{temp_dir() / "test_qwen4_bfp8_guards.gguf"};
+    MiniCfg cfg;
+    cfg.add_nextn = true;
+    cfg.linear_type = Type::Q8_0;
+    write_mini_qwen4(q8_file.path, cfg);
+    const GgufSet set(q8_file.path);
+    const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+    // Protected families reject both Bfp8B and fidelity overrides.
+    for (const char* protected_name :
+         {"layers.1.self_attn.indexer.index_qk_proj.weight",
+          "layers.0.mlp.gate.weight",
+          "layers.0.mlp.shared_expert_gate.weight",
+          "layers.0.linear_attn.in_proj_a.weight",
+          "layers.0.linear_attn.in_proj_b.weight",
+          "layers.0.linear_attn.norm.weight",
+          "layers.0.linear_attn.conv1d.weight",
+          "layers.0.attn_hyper_connection.hc_norm.weight"}) {
+        CAPTURE(protected_name);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.dense_override_for = [protected_name](
+                                      ttiom::dense::MatrixRole,
+                                      std::string_view n) -> std::optional<ttiom::dense::MatrixOverride> {
+            if (n == protected_name) {
+                return ttiom::dense::MatrixOverride{.logical = ttiom::dense::LogicalFormat::Bfp8B};
+            }
+            return std::nullopt;
+        };
+        CHECK_THROWS_WITH_AS(
+            (void)qwen4_gguf_plan(set, args, false, opts), doctest::Contains("protected"), std::invalid_argument);
+
+        opts.dense_override_for = [protected_name](
+                                      ttiom::dense::MatrixRole,
+                                      std::string_view n) -> std::optional<ttiom::dense::MatrixOverride> {
+            if (n == protected_name) {
+                return ttiom::dense::MatrixOverride{.fidelity = ttiom::dense::Fidelity::HiFi2};
+            }
+            return std::nullopt;
+        };
+        CHECK_THROWS_WITH_AS(
+            (void)qwen4_gguf_plan(set, args, false, opts), doctest::Contains("protected"), std::invalid_argument);
+    }
+
+    // Drafter protected mtp.fc_* reject Bfp8B.
+    for (const char* mtp_name : {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight"}) {
+        CAPTURE(mtp_name);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.dense_override_for =
+            [mtp_name](ttiom::dense::MatrixRole, std::string_view n) -> std::optional<ttiom::dense::MatrixOverride> {
+            if (n == mtp_name) {
+                return ttiom::dense::MatrixOverride{.logical = ttiom::dense::LogicalFormat::Bfp8B};
+            }
+            return std::nullopt;
+        };
+        CHECK_THROWS_WITH_AS(
+            (void)qwen4_drafter_plan(set, args, 2, opts), doctest::Contains("protected"), std::invalid_argument);
+    }
+
+    // Explicit Bfp8B is not overwritten by Q8Code even on a Q8_0 tensor (output.weight) with qwen4.dense_q8_codes=true.
+    {
+        ttiom::models::qwen4::GgufPlanOptions q8_opts;
+        q8_opts.policy = ttiom::dense::parse_dense_policy(true, false, false, true, "", "");
+        const GgufUploadPlan q8_plan = qwen4_gguf_plan(set, args, false, q8_opts);
+        CHECK(find_spec(q8_plan, "lm_head.weight").plan.logical == ttiom::dense::LogicalFormat::Q8Code);
+
+        ttiom::models::qwen4::GgufPlanOptions opts = q8_opts;
+        opts.dense_override_for = [](ttiom::dense::MatrixRole,
+                                     std::string_view n) -> std::optional<ttiom::dense::MatrixOverride> {
+            if (n == "lm_head.weight" || n == "layers.0.linear_attn.in_proj_z.weight") {
+                return ttiom::dense::MatrixOverride{.logical = ttiom::dense::LogicalFormat::Bfp8B};
+            }
+            return std::nullopt;
+        };
+        const GgufUploadPlan p = qwen4_gguf_plan(set, args, false, opts);
+        const auto& head = find_spec(p, "lm_head.weight");
+        CHECK(head.plan.logical == ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK_FALSE(head.q8.has_value());
+        CHECK(head.plan.fallback_reason.find("explicit compact dtype takes precedence") != std::string::npos);
+        // Non-matching dense_stream shape/format falls back before upload to WidthSharded with fallback reason.
+        const auto& z = find_spec(p, "layers.0.linear_attn.in_proj_z.weight");
+        CHECK(z.plan.logical == ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(z.plan.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(z.plan.fallback_reason.find("qwen4.dense_stream: bank-order consumer unavailable") != std::string::npos);
+    }
 }

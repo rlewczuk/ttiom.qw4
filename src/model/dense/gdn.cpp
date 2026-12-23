@@ -104,6 +104,15 @@ ops::GdnProjWeightLayout gdn_proj_layout(const dense::MatrixPlan& plan) {
     throw std::invalid_argument("qwen4 gdn: unknown layout for gdn_proj");
 }
 
+tt::tt_metal::MathFidelity gdn_proj_fidelity(const dense::MatrixPlan& plan) {
+    switch (plan.fidelity) {
+        case dense::Fidelity::HiFi4: return tt::tt_metal::MathFidelity::HiFi4;
+        case dense::Fidelity::HiFi2: return tt::tt_metal::MathFidelity::HiFi2;
+        case dense::Fidelity::LoFi: return tt::tt_metal::MathFidelity::LoFi;
+    }
+    throw std::invalid_argument("qwen4 gdn: unknown fidelity for gdn_proj");
+}
+
 ops::WeightFormat gdn_proj_format(const dense::MatrixPlan& plan) {
     switch (plan.logical) {
         case dense::LogicalFormat::Bf16: return ops::WeightFormat::Bf16;
@@ -264,7 +273,30 @@ public:
             const int live_rows = env_.live_rows_override.value_or(env_.shape.rows);
             const std::uint32_t m_live =
                 (live_rows >= 1 && live_rows <= 4) ? static_cast<std::uint32_t>(live_rows) : 32U;
-            ops::gdn_proj(x, blocks, tt::tt_metal::MathFidelity::HiFi4, m_live, logical_tiles);
+            const tt::tt_metal::MathFidelity qkv_fid = gdn_proj_fidelity(qkv_plan);
+            const tt::tt_metal::MathFidelity z_fid = gdn_proj_fidelity(z_plan);
+            if (qkv_fid == tt::tt_metal::MathFidelity::HiFi4 && z_fid == tt::tt_metal::MathFidelity::HiFi4) {
+                ops::gdn_proj(x, blocks, tt::tt_metal::MathFidelity::HiFi4, m_live, logical_tiles);
+            } else {
+                const std::array<tt::tt_metal::MathFidelity, 4> block_fids{
+                    qkv_fid, z_fid, tt::tt_metal::MathFidelity::HiFi4, tt::tt_metal::MathFidelity::HiFi4};
+                for (const tt::tt_metal::MathFidelity fid :
+                     {tt::tt_metal::MathFidelity::HiFi4,
+                      tt::tt_metal::MathFidelity::HiFi2,
+                      tt::tt_metal::MathFidelity::LoFi}) {
+                    std::vector<ops::GdnProjBlock> group;
+                    std::vector<std::uint32_t> group_tiles;
+                    for (std::size_t bi = 0; bi < blocks.size(); ++bi) {
+                        if (block_fids[bi] == fid) {
+                            group.push_back(blocks[bi]);
+                            group_tiles.push_back(logical_tiles[bi]);
+                        }
+                    }
+                    if (!group.empty()) {
+                        ops::gdn_proj(x, group, fid, m_live, group_tiles);
+                    }
+                }
+            }
             env_.point("gdn.qkv", layer, qkv_);
             env_.point("gdn.z", layer, z_);
             env_.point("gdn.a", layer, a_);

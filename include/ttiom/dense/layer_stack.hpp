@@ -19,6 +19,7 @@
 #include "ttiom/dense/drafter.hpp"
 #include "ttiom/dense/memory_report.hpp"
 #include "ttiom/dense/step.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/route_topk.hpp"
 
 namespace ttiom {
@@ -98,6 +99,8 @@ struct ConcurrentSharedExpert {
     const ttnn::Tensor* shared_gate = nullptr;  // [1, 1, 32, 1] fp32 TILE
     ttnn::Tensor* out = nullptr;                // Direct16c L1 shared_y_l1 or DRAM shared_y
     std::uint32_t m_live = 1U;
+    std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;
+    std::optional<ops::WeightFormat> weight_format = std::nullopt;
 };
 
 struct MoeDeviceInput {  // device phases: device tensors only

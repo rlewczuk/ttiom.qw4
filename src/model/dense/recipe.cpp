@@ -100,6 +100,7 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
         .role = dense::MatrixRole::Backbone,
         .policy = dense_policy_,
         .precision = precision_,
+        .dense_override_for = options_.dense_override_for,
         .head_dtype = head_dtype,
         .shared_expert_bank_order = shared_bank_order};
     const dense::GgufUploadPlan plan = qwen4_gguf_plan(*ctx.gguf, args_, !ctx.engram_layers.empty(), plan_opts);

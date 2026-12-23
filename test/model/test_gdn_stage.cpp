@@ -49,6 +49,7 @@
 #include "dense/runtime.hpp"
 #include "dense/tilize.hpp"
 #include "device_fixture.hpp"
+#include "bfp8_ref.hpp"
 #include "driver.hpp"
 #include "model/dense/gguf_weights.hpp"
 #include "q8_reference.hpp"
@@ -2128,6 +2129,235 @@ TEST_SUITE("stage") {
                     trace::release_trace(&device(), tid);
                     senv.points = sink;
                 });
+            }
+        }
+    }
+
+    TEST_CASE(
+        "gdn: Bfp8B fused/standalone, mixed-fidelity qkv/z with unchanged a/b, decode + Chunk Step, trace replay, "
+        "DRAM") {
+        namespace trace = ttnn::operations::trace;
+        constexpr int kL = 0;
+        const ttiom::GgufSet& gguf = fixture().gguf();
+        const t::Golden g = t::Golden::open("s1");
+        const std::span<const std::int32_t> ids(g.tokens());
+
+        auto write_padded = [](ttnn::Tensor& dst, const t::HostTensor<float>& src) {
+            const auto& sh = dst.logical_shape();
+            const std::size_t elems = static_cast<std::size_t>(sh[-2]) * sh[-1];
+            if (dst.dtype() == ttnn::DataType::BFLOAT16) {
+                std::vector<bfloat16> v(elems, bfloat16(0.0f));
+                for (std::size_t i = 0; i < std::min(elems, src.data.size()); ++i) {
+                    v[i] = bfloat16(src.data[i]);
+                }
+                ttnn::copy_to_device(ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::BFLOAT16), nullptr), dst);
+            } else {
+                std::vector<float> v(elems, 0.0f);
+                std::copy_n(src.data.data(), std::min(elems, src.data.size()), v.data());
+                ttnn::copy_to_device(ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::FLOAT32), nullptr), dst);
+            }
+        };
+
+        auto make_override = [](ttiom::dense::MatrixRole,
+                                std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
+            using ttiom::dense::Fidelity;
+            using ttiom::dense::LogicalFormat;
+            using ttiom::dense::MatrixOverride;
+            if (name == "layers.0.linear_attn.in_proj_qkv.weight") {
+                return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi2};
+            }
+            if (name == "layers.0.linear_attn.in_proj_z.weight" || name == "layers.0.linear_attn.out_proj.weight") {
+                return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi4};
+            }
+            return std::nullopt;
+        };
+
+        auto load_recipe = [&](const std::string& gdn_fuse, bool compact) {
+            ttiom::dense::Config cfg;
+            cfg.context_length = 4096;
+            cfg.chunk_tokens = 128;
+            cfg.sessions = 1;
+            cfg.gdn_fuse = gdn_fuse;
+            cfg.dense_stream = true;
+            q::RecipeOptions ropts;
+            ropts.layers = std::vector<int>{kL};
+            ropts.top = false;
+            ropts.allocate_state = true;
+            if (compact) {
+                ropts.dense_override_for = make_override;
+            }
+            auto rec = std::make_unique<q::Recipe>(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+            ttiom::dense::MemoryReport rep;
+            const ttiom::dense::Context ctx{.device = device(), .gguf = &gguf};
+            rec->load(ctx, rep);
+            return std::pair{std::move(rec), std::move(rep)};
+        };
+
+        // Independent packed-weight BFP8_B host references (unpacked from GgufTensorSpec::produce_pages).
+        namespace bref = ttiom::test::qwen4::bfp8_ref;
+        const q::Qwen4Args qargs = q::Qwen4Args::from_gguf(gguf);
+        q::GgufPlanOptions plan_opts;
+        plan_opts.dram_banks = device().allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        plan_opts.dense_override_for = make_override;
+        const ttiom::dense::GgufUploadPlan bfp8_plan = q::qwen4_gguf_plan(gguf, qargs, false, plan_opts);
+        const std::vector<float> w_qkv_bfp8 =
+            bref::unpack_spec_bfp8(gguf, bref::find_spec(bfp8_plan, "layers.0.linear_attn.in_proj_qkv.weight"));
+        const std::vector<float> w_z_bfp8 =
+            bref::unpack_spec_bfp8(gguf, bref::find_spec(bfp8_plan, "layers.0.linear_attn.in_proj_z.weight"));
+        const std::vector<float> w_out_bfp8 =
+            bref::unpack_spec_bfp8(gguf, bref::find_spec(bfp8_plan, "layers.0.linear_attn.out_proj.weight"));
+
+        const auto [ref_rec, ref_rep] = load_recipe("proj,gates,norm", false);
+        for (const std::string& fuse_mode : {std::string("proj,gates,norm"), std::string("")}) {
+            CAPTURE(fuse_mode);
+            const auto [rec, rep] = load_recipe(fuse_mode, true);
+            const ttiom::dense::Weights& w = rec->weights();
+            for (const char* suf :
+                 {"linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight", "linear_attn.out_proj.weight"}) {
+                const std::string full = "layers.0." + std::string(suf);
+                const auto& mp = w.plan(full);
+                CHECK(mp.logical == ttiom::dense::LogicalFormat::Bfp8B);
+                CHECK(w.at(kL, suf).buffer()->size() == mp.padded_bytes);
+            }
+            CHECK(w.plan("layers.0.linear_attn.in_proj_qkv.weight").fidelity == ttiom::dense::Fidelity::HiFi2);
+            CHECK(w.plan("layers.0.linear_attn.in_proj_z.weight").fidelity == ttiom::dense::Fidelity::HiFi4);
+            CHECK(w.plan("layers.0.linear_attn.in_proj_a.weight").logical == ttiom::dense::LogicalFormat::Bf16);
+            CHECK(w.plan("layers.0.linear_attn.in_proj_b.weight").logical == ttiom::dense::LogicalFormat::Bf16);
+            CHECK(rep.weights < ref_rep.weights);
+
+            // Decode (R=32) and Chunk Step (R=64) with mixed-fidelity qkv (HiFi2) + z (HiFi4) and unchanged a/b.
+            ttiom::dense::Config cfg;
+            cfg.context_length = 4096;
+            cfg.chunk_tokens = 128;
+            cfg.sessions = 1;
+            cfg.gdn_fuse = fuse_mode;
+            cfg.dense_stream = true;
+
+            struct GdnCapture {
+                std::vector<float> y;
+                std::vector<float> qkv;
+                std::vector<float> z;
+                std::vector<float> a;
+                std::vector<float> b;
+                std::vector<float> normed;
+                std::vector<float> x_bf16;
+            };
+
+            auto run_step = [&](q::Recipe& r, int R, std::int64_t pos, int n_rows, bool capture_pts) {
+                ttiom::dense::ShapeEnv senv{.device = device(), .R = R, .config = cfg, .rows = n_rows, .step = 1};
+                auto prog = r.program(senv);
+                const ttiom::dense::Step step{
+                    .mode = n_rows == 1 ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill,
+                    .tokens = ids.subspan(static_cast<std::size_t>(pos), static_cast<std::size_t>(n_rows)),
+                    .start_pos = pos,
+                    .logits = ttiom::dense::Logits::None};
+                prog->tables({&step, 1});
+                prog->write_tables(0);
+                r.session_state().gdn->reset(0);
+                const t::HostTensor<float> x = g.rows(kL, "attn.x", pos, n_rows);
+                write_padded(prog->buffers().attn_x, x);
+                write_padded(prog->buffers().attn_x32, x);
+
+                GdnCapture cap;
+                cap.x_bf16.resize(static_cast<std::size_t>(n_rows) * t::kDim);
+                for (std::size_t i = 0; i < cap.x_bf16.size(); ++i) {
+                    cap.x_bf16[i] = static_cast<float>(bfloat16(x.data[i]));
+                }
+                struct PtSink final : ttiom::dense::PointSink {
+                    explicit PtSink(GdnCapture* c_in) : c(c_in) {}
+                    GdnCapture* c;
+                    void step_begin(const ttiom::dense::Step&) override {}
+                    bool runs_layer(int) const override { return true; }
+                    void at_point(
+                        std::string_view name,
+                        int,
+                        ttnn::Tensor& ten,
+                        int rows,
+                        const ttiom::dense::PointMap*) override {
+                        auto grab = [&](std::vector<float>& dst, std::size_t cols) {
+                            dst = t::read_floats(ten);
+                            dst.resize(static_cast<std::size_t>(rows) * cols);
+                        };
+                        if (name == "gdn.qkv") {
+                            grab(c->qkv, 8192U);
+                        } else if (name == "gdn.z") {
+                            grab(c->z, 4096U);
+                        } else if (name == "gdn.a") {
+                            grab(c->a, 32U);
+                        } else if (name == "gdn.b") {
+                            grab(c->b, 32U);
+                        } else if (name == "gdn.normed") {
+                            grab(c->normed, 4096U);
+                        }
+                    }
+                    void step_end() override {}
+                } sink(&cap);
+                if (capture_pts) {
+                    senv.points = &sink;
+                }
+                prog->slots().gdn->run(kL);
+                finish();
+                cap.y = t::read_floats(prog->buffers().attn_y);
+                cap.y.resize(static_cast<std::size_t>(n_rows) * t::kDim);
+                return cap;
+            };
+
+            const auto check_against_bfp8_ref = [&](const GdnCapture& cap, std::span<const std::uint32_t> row_ids) {
+                const auto ref_qkv = bref::matmul_rows_fp64(cap.x_bf16, w_qkv_bfp8, row_ids, 2048U, 8192U);
+                const auto ref_z = bref::matmul_rows_fp64(cap.x_bf16, w_z_bfp8, row_ids, 2048U, 4096U);
+                const auto ref_out = bref::matmul_rows_fp64(cap.normed, w_out_bfp8, row_ids, 4096U, 2048U);
+                // Op test bounds: test_gdn_proj.cpp (Bfp8B HiFi2 <= 1e-2, HiFi4 <= 4e-3) & test_dense_stream.cpp (<
+                // 5e-3).
+                CHECK(bref::rel_l2(bref::gather_rows(cap.qkv, row_ids, 8192U, 8192U), ref_qkv) <= 1e-2);
+                CHECK(bref::rel_l2(bref::gather_rows(cap.z, row_ids, 4096U, 4096U), ref_z) <= 4e-3);
+                CHECK(bref::rel_l2(bref::gather_rows(cap.y, row_ids, 2048U, 2048U), ref_out) <= 5e-3);
+            };
+
+            const GdnCapture ref_d = run_step(*ref_rec, t::kDecodeR, 64, 1, true);
+            const GdnCapture got_d = run_step(*rec, t::kDecodeR, 64, 1, true);
+            const std::array<std::uint32_t, 1> d_rows{0U};
+            check_against_bfp8_ref(got_d, d_rows);
+            // Mixed-fidelity GDN must leave a/b outputs bitwise identical to BF16 HiFi4!
+            REQUIRE(got_d.a.size() == 32U);
+            REQUIRE(ref_d.a.size() == 32U);
+            CHECK(bitwise(got_d.a, ref_d.a));
+            CHECK(bitwise(got_d.b, ref_d.b));
+
+            // Chunk Step (R=64): verify rows across tile boundaries against independent packed-weight FP64 ref.
+            const GdnCapture got_c = run_step(*rec, 64, 0, 64, true);
+            const std::array<std::uint32_t, 4> c_rows{0U, 1U, 31U, 63U};
+            check_against_bfp8_ref(got_c, c_rows);
+
+            // Eager == trace replay bitwise with zero replay allocations on fused decode.
+            if (fuse_mode == "proj,gates,norm") {
+                ttiom::dense::ShapeEnv senv{.device = device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
+                auto prog = rec->program(senv);
+                const ttiom::dense::Step step{
+                    .mode = ttiom::dense::Mode::Decode,
+                    .tokens = ids.subspan(64, 1),
+                    .start_pos = 64,
+                    .logits = ttiom::dense::Logits::None};
+                prog->tables({&step, 1});
+                prog->write_tables(0);
+                const t::HostTensor<float> x = g.rows(kL, "attn.x", 64, 1);
+                write_padded(prog->buffers().attn_x, x);
+                rec->session_state().gdn->reset(0);
+                prog->slots().gdn->run(kL);  // warm-up
+                rec->session_state().gdn->reset(0);
+                prog->slots().gdn->run(kL);
+                finish();
+                const std::vector<float> eager = t::read_floats(prog->buffers().attn_y);
+                rec->session_state().gdn->reset(0);
+                const ttnn::MeshTraceId tid = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+                prog->slots().gdn->run(kL);
+                trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+                rec->session_state().gdn->reset(0);
+                const auto replay = ttiom::test::dense::graph_peak(
+                    device(), [&] { trace::execute_trace(&device(), tid, ttnn::QueueId(0), false); });
+                CHECK(replay.buffer_allocations == 0);
+                finish();
+                CHECK(bitwise(t::read_floats(prog->buffers().attn_y), eager));
+                trace::release_trace(&device(), tid);
             }
         }
     }

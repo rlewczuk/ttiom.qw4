@@ -39,6 +39,12 @@ enum class Fidelity : std::uint8_t { HiFi4, HiFi2, LoFi };
 enum class KOrder : std::uint8_t { Standard, Reordered };
 enum class LayoutKind : std::uint8_t { Interleaved, WidthSharded, BankOrder, FusedGrDown };
 
+// Explicit per-matrix override for plan fixtures and compact-format callers (015-QW4-PERF/WEIGHTS/COMPACT-DENSE).
+struct MatrixOverride {
+    std::optional<LogicalFormat> logical{};
+    std::optional<Fidelity> fidelity{};
+};
+
 std::string_view matrix_role_name(MatrixRole);
 std::string_view logical_format_name(LogicalFormat);
 std::string_view storage_format_name(ttnn::DataType);

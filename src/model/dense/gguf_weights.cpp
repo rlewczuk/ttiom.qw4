@@ -26,6 +26,7 @@
 #include "dense/tilize.hpp"
 #include "model/dense/dense_stream_table.hpp"
 #include "model/dense/dram_sharded_table.hpp"
+#include "ttiom/dense/step.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/ops/dense_stream.hpp"
@@ -119,12 +120,40 @@ std::string_view matrix_family(std::string_view name) {
     return "other";
 }
 
-dense::Fidelity default_fidelity(std::string_view family, ttnn::DataType dtype, const Precision& precision) {
-    if (dtype == ttnn::DataType::BFLOAT8_B) {
-        return dense::Fidelity::HiFi2;
+bool is_compact_eligible_family(std::string_view family) {
+    return family == "qsa_v" ||
+           std::find(std::begin(dense::kDenseLossyFamilies), std::end(dense::kDenseLossyFamilies), family) !=
+               std::end(dense::kDenseLossyFamilies);
+}
+
+std::size_t tile_bytes_for(ttnn::DataType dtype) {
+    switch (dtype) {
+        case ttnn::DataType::BFLOAT16: return dense::kBf16TileBytes;
+        case ttnn::DataType::FLOAT32: return dense::kFp32TileBytes;
+        case ttnn::DataType::BFLOAT8_B: return dense::kBfp8TileBytes;
+        case ttnn::DataType::BFLOAT4_B: return 576U;
+        default: throw std::invalid_argument("qwen4 gguf: unsupported tile dtype");
     }
-    if (dtype == ttnn::DataType::BFLOAT4_B) {
-        return dense::Fidelity::LoFi;
+}
+
+tt::tt_metal::MathFidelity math_fidelity_of(dense::Fidelity f) {
+    switch (f) {
+        case dense::Fidelity::HiFi4: return tt::tt_metal::MathFidelity::HiFi4;
+        case dense::Fidelity::HiFi2: return tt::tt_metal::MathFidelity::HiFi2;
+        case dense::Fidelity::LoFi: return tt::tt_metal::MathFidelity::LoFi;
+    }
+    throw std::invalid_argument("qwen4 gguf: unknown fidelity");
+}
+
+dense::Fidelity default_fidelity(
+    std::string_view family, ttnn::DataType dtype, const Precision& precision, bool head_shortlist = false) {
+    if (head_shortlist) {
+        if (dtype == ttnn::DataType::BFLOAT8_B) {
+            return dense::Fidelity::HiFi2;
+        }
+        if (dtype == ttnn::DataType::BFLOAT4_B) {
+            return dense::Fidelity::LoFi;
+        }
     }
     if (family == "gr_hc") {
         return precision.hc ? dense::Fidelity::HiFi4 : dense::Fidelity::HiFi2;
@@ -187,9 +216,69 @@ struct PlanContext {
         return synthetic_dense_stream_device_info(options->dram_banks, options->dram_cores);
     }
 
+    struct ResolvedOverride {
+        ttnn::DataType dtype = ttnn::DataType::BFLOAT16;
+        dense::Fidelity fidelity = dense::Fidelity::HiFi4;
+    };
+
+    ResolvedOverride resolve_override(
+        std::string_view internal_name,
+        ttnn::DataType hook_dtype = ttnn::DataType::BFLOAT16,
+        bool head_shortlist = false) const {
+        const std::string_view family = matrix_family(internal_name);
+        ResolvedOverride out{
+            .dtype = hook_dtype, .fidelity = default_fidelity(family, hook_dtype, options->precision, head_shortlist)};
+        if (!options->dense_override_for) {
+            return out;
+        }
+        const std::optional<dense::MatrixOverride> ov = options->dense_override_for(role, internal_name);
+        if (!ov) {
+            return out;
+        }
+        if (head_shortlist) {
+            throw std::invalid_argument(
+                "qwen4 gguf: " + std::string(internal_name) +
+                " cannot combine head_dtype shortlist with dense_override_for");
+        }
+        if (ov->logical) {
+            if (*ov->logical == dense::LogicalFormat::Bfp8B) {
+                if (!is_compact_eligible_family(family)) {
+                    throw std::invalid_argument(
+                        "qwen4 gguf: protected matrix " + std::string(internal_name) + " cannot use BFLOAT8_B");
+                }
+                out.dtype = ttnn::DataType::BFLOAT8_B;
+            } else if (*ov->logical == dense::LogicalFormat::Bf16) {
+                out.dtype = ttnn::DataType::BFLOAT16;
+            } else {
+                throw std::invalid_argument(
+                    "qwen4 gguf: unsupported logical format override for " + std::string(internal_name));
+            }
+        }
+        if (ov->fidelity) {
+            if (!is_compact_eligible_family(family)) {
+                throw std::invalid_argument(
+                    "qwen4 gguf: protected matrix " + std::string(internal_name) + " cannot override fidelity");
+            }
+            out.fidelity = *ov->fidelity;
+        }
+        return out;
+    }
+
     std::optional<DenseStreamChoice> dense_stream_choice(
-        std::string_view internal_name, std::uint32_t K, std::uint32_t N, ttnn::DataType stage_dtype) const {
-        if (!options->policy.stream || stage_dtype != ttnn::DataType::BFLOAT16) {
+        std::string_view internal_name,
+        std::uint32_t K,
+        std::uint32_t N,
+        ttnn::DataType stage_dtype,
+        dense::Fidelity fidelity = dense::Fidelity::HiFi4) const {
+        if (!options->policy.stream) {
+            return std::nullopt;
+        }
+        std::optional<ops::WeightFormat> wf;
+        if (stage_dtype == ttnn::DataType::BFLOAT16) {
+            wf = ops::WeightFormat::Bf16;
+        } else if (stage_dtype == ttnn::DataType::BFLOAT8_B) {
+            wf = ops::WeightFormat::Bfp8B;
+        } else {
             return std::nullopt;
         }
         const std::string_view key = gguf_table_key(internal_name);
@@ -206,10 +295,10 @@ struct PlanContext {
             dev,
             K,
             N,
-            ops::WeightFormat::Bf16,
+            *wf,
             site->x_dtype,
             site->out_dtype,
-            tt::tt_metal::MathFidelity::HiFi4,
+            math_fidelity_of(fidelity),
             *site,
             /*rows=*/1U,
             DenseStreamRowRegime::Decode,
@@ -230,7 +319,11 @@ struct PlanContext {
         dense::KOrder k_order,
         const dense::DensePolicy& policy,
         bool q8_scale_groups_intact,
-        bool q8_head_shortlist) const {
+        bool q8_head_shortlist,
+        std::optional<dense::Fidelity> fidelity_override) const {
+        if (options->dense_override_for && !fidelity_override) {
+            (void)resolve_override(internal_name, stage_dtype, q8_head_shortlist);
+        }
         const std::string_view family = matrix_family(internal_name);
         dense::MatrixRequest req;
         req.internal_name = std::string(internal_name);
@@ -250,7 +343,8 @@ struct PlanContext {
         req.rows = rows;
         req.cols = cols;
         req.stage_dtype = stage_dtype;
-        req.fidelity = default_fidelity(family, stage_dtype, options->precision);
+        req.fidelity = fidelity_override ? *fidelity_override
+                                         : default_fidelity(family, stage_dtype, options->precision, q8_head_shortlist);
         req.gr_fused = options->gr_fused;
         req.qsa_fused = options->qsa_fused;
         req.stream_eligible = dense_stream_eligible(rows, cols);
@@ -283,7 +377,8 @@ struct PlanContext {
         std::optional<dense::LayoutKind> layout = std::nullopt,
         bool q8_scale_groups_intact = true,
         bool q8_head_shortlist = false,
-        dense::KOrder k_order = dense::KOrder::Standard) const {
+        dense::KOrder k_order = dense::KOrder::Standard,
+        std::optional<dense::Fidelity> fidelity_override = std::nullopt) const {
         return resolve_impl(
             internal_name,
             sources,
@@ -294,7 +389,8 @@ struct PlanContext {
             k_order,
             options->policy,
             q8_scale_groups_intact,
-            q8_head_shortlist);
+            q8_head_shortlist,
+            fidelity_override);
     }
 
     dense::MatrixPlan resolve_legacy(
@@ -304,9 +400,20 @@ struct PlanContext {
         std::uint32_t cols,
         ttnn::DataType stage_dtype,
         std::optional<dense::LayoutKind> layout = std::nullopt,
-        dense::KOrder k_order = dense::KOrder::Standard) const {
+        dense::KOrder k_order = dense::KOrder::Standard,
+        std::optional<dense::Fidelity> fidelity_override = std::nullopt) const {
         return resolve_impl(
-            internal_name, sources, rows, cols, stage_dtype, layout, k_order, legacy_policy(), true, false);
+            internal_name,
+            sources,
+            rows,
+            cols,
+            stage_dtype,
+            layout,
+            k_order,
+            legacy_policy(),
+            true,
+            false,
+            fidelity_override);
     }
 
     dense::MatrixPlan resolve1(
@@ -318,7 +425,8 @@ struct PlanContext {
         std::optional<dense::LayoutKind> layout = std::nullopt,
         bool q8_scale_groups_intact = true,
         bool q8_head_shortlist = false,
-        dense::KOrder k_order = dense::KOrder::Standard) const {
+        dense::KOrder k_order = dense::KOrder::Standard,
+        std::optional<dense::Fidelity> fidelity_override = std::nullopt) const {
         const std::array<std::string_view, 1> sources{source};
         return resolve(
             internal_name,
@@ -329,7 +437,8 @@ struct PlanContext {
             layout,
             q8_scale_groups_intact,
             q8_head_shortlist,
-            k_order);
+            k_order,
+            fidelity_override);
     }
 
     dense::MatrixPlan resolve_legacy1(
@@ -339,9 +448,10 @@ struct PlanContext {
         std::uint32_t cols,
         ttnn::DataType stage_dtype,
         std::optional<dense::LayoutKind> layout = std::nullopt,
-        dense::KOrder k_order = dense::KOrder::Standard) const {
+        dense::KOrder k_order = dense::KOrder::Standard,
+        std::optional<dense::Fidelity> fidelity_override = std::nullopt) const {
         const std::array<std::string_view, 1> sources{source};
-        return resolve_legacy(internal_name, sources, rows, cols, stage_dtype, layout, k_order);
+        return resolve_legacy(internal_name, sources, rows, cols, stage_dtype, layout, k_order, fidelity_override);
     }
 };
 
@@ -439,6 +549,12 @@ void zero_tiles_bf16(std::uint32_t rows, std::uint32_t cols, std::vector<std::by
     out.assign(std::size_t{rt} * ct * dense::kBf16TileBytes, std::byte{0});
 }
 
+void zero_tiles_bfp8(std::uint32_t rows, std::uint32_t cols, std::vector<std::byte>& out) {
+    const std::uint32_t rt = (rows + dense::kTileDim - 1U) / dense::kTileDim;
+    const std::uint32_t ct = (cols + dense::kTileDim - 1U) / dense::kTileDim;
+    out.assign(std::size_t{rt} * ct * dense::kBfp8TileBytes, std::byte{0});
+}
+
 void slice_kn_bf16(
     std::span<const std::byte> all_rows,
     std::uint32_t K,
@@ -473,6 +589,22 @@ void slice_kn_f32_to_bf16(
     }
     const std::uint32_t valid_n = std::min(N - first_col, padded_cols);
     dense::tilize_kn_f32_to_bf16(
+        all_rows.subspan(std::size_t{first_col} * K, std::size_t{valid_n} * K), K, valid_n, padded_cols, out);
+}
+
+void slice_kn_f32_to_bfp8(
+    std::span<const float> all_rows,
+    std::uint32_t K,
+    std::uint32_t N,
+    std::uint32_t first_col,
+    std::uint32_t padded_cols,
+    std::vector<std::byte>& out) {
+    if (first_col >= N) {
+        zero_tiles_bfp8(K, padded_cols, out);
+        return;
+    }
+    const std::uint32_t valid_n = std::min(N - first_col, padded_cols);
+    dense::tilize_kn_f32_to_bfp8(
         all_rows.subspan(std::size_t{first_col} * K, std::size_t{valid_n} * K), K, valid_n, padded_cols, out);
 }
 
@@ -1223,25 +1355,36 @@ GgufTensorSpec make_plain_kn_legacy_spec(
     std::uint32_t K,
     std::uint32_t N,
     std::uint32_t row_offset,
+    ttnn::DataType dtype,
     dense::MatrixPlan plan) {
     return GgufTensorSpec{
         .internal_name = std::move(internal_name),
         .layer = layer,
         .rows = K,
         .cols = N,
-        .dtype = ttnn::DataType::BFLOAT16,
+        .dtype = dtype,
         .produce_pages =
-            [gguf_name = std::move(gguf_name), K, N, row_offset](
+            [gguf_name = std::move(gguf_name), K, N, row_offset, dtype](
                 const GgufSet& set, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
                 if (first_col >= N) {
-                    zero_tiles_bf16(K, padded_cols, out);
+                    if (dtype == ttnn::DataType::BFLOAT8_B) {
+                        zero_tiles_bfp8(K, padded_cols, out);
+                    } else {
+                        zero_tiles_bf16(K, padded_cols, out);
+                    }
                     return;
                 }
                 const ShardTensor st = require_tensor(set, gguf_name);
                 const std::uint32_t valid_n = std::min(N - first_col, padded_cols);
-                std::vector<std::byte> bf16_rows;
-                read_rows_bf16(set, st, K, row_offset + first_col, valid_n, bf16_rows);
-                dense::tilize_kn_bf16(bf16_rows, K, valid_n, padded_cols, out);
+                if (dtype == ttnn::DataType::BFLOAT8_B) {
+                    std::vector<float> f32_rows;
+                    read_rows_f32(set, st, K, row_offset + first_col, valid_n, f32_rows);
+                    dense::tilize_kn_f32_to_bfp8(f32_rows, K, valid_n, padded_cols, out);
+                } else {
+                    std::vector<std::byte> bf16_rows;
+                    read_rows_bf16(set, st, K, row_offset + first_col, valid_n, bf16_rows);
+                    dense::tilize_kn_bf16(bf16_rows, K, valid_n, padded_cols, out);
+                }
             },
         .plan = std::move(plan)};
 }
@@ -1263,8 +1406,7 @@ GgufTensorSpec make_bank_order_spec(GgufTensorSpec spec, const DenseStreamChoice
     const std::uint32_t kt = K / dense::kTileDim;
     const std::uint32_t nt = N / dense::kTileDim;
     const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
-    const std::size_t tile_bytes =
-        spec.dtype == ttnn::DataType::FLOAT32 ? dense::kFp32TileBytes : dense::kBf16TileBytes;
+    const std::size_t tile_bytes = tile_bytes_for(spec.dtype);
     const std::size_t packed_bytes = std::size_t{kt} * banks * nt_per_bank * tile_bytes;
     auto inner = std::move(spec.produce_pages);
     spec.produce_pages =
@@ -1306,17 +1448,18 @@ GgufTensorSpec make_plain_kn_spec(
     std::string gguf_name,
     std::uint32_t K,
     std::uint32_t N,
-    std::uint32_t row_offset = 0) {
-    const std::optional<DenseStreamChoice> stream =
-        ctx.dense_stream_choice(internal_name, K, N, ttnn::DataType::BFLOAT16);
+    std::uint32_t row_offset = 0,
+    ttnn::DataType hook_dtype = ttnn::DataType::BFLOAT16) {
+    const PlanContext::ResolvedOverride ov = ctx.resolve_override(internal_name, hook_dtype);
+    const std::optional<DenseStreamChoice> stream = ctx.dense_stream_choice(internal_name, K, N, ov.dtype, ov.fidelity);
     const std::optional<dense::LayoutKind> layout =
         stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
     const dense::KOrder k_order = stream ? stream->k_order : dense::KOrder::Standard;
     dense::MatrixPlan plan =
-        ctx.resolve1(internal_name, gguf_name, K, N, ttnn::DataType::BFLOAT16, layout, true, false, k_order);
+        ctx.resolve1(internal_name, gguf_name, K, N, ov.dtype, layout, true, false, k_order, ov.fidelity);
     const auto make_non_q8 = [&](dense::MatrixPlan p) {
         GgufTensorSpec spec =
-            make_plain_kn_legacy_spec(internal_name, layer, gguf_name, K, N, row_offset, std::move(p));
+            make_plain_kn_legacy_spec(internal_name, layer, gguf_name, K, N, row_offset, ov.dtype, std::move(p));
         if (stream && spec.plan.layout.kind == dense::LayoutKind::BankOrder) {
             return make_bank_order_spec(std::move(spec), *stream, spec.plan.layout.banks);
         }
@@ -1329,7 +1472,7 @@ GgufTensorSpec make_plain_kn_spec(
     const ShardTensor src = require_tensor(*ctx.set, gguf_name);
     const bool bf16_carrier = src.info->type == gguf::Type::BF16;
     dense::MatrixPlan legacy_plan =
-        ctx.resolve_legacy1(internal_name, gguf_name, K, N, ttnn::DataType::BFLOAT16, layout, k_order);
+        ctx.resolve_legacy1(internal_name, gguf_name, K, N, ov.dtype, layout, k_order, ov.fidelity);
     GgufTensorSpec legacy = make_non_q8(std::move(legacy_plan));
     dense::Q8PageProducer producer =
         make_plain_q8_producer(gguf_name, K, N, row_offset, plan.layout.banks, bf16_carrier);
@@ -1348,40 +1491,37 @@ GgufTensorSpec make_shared_expert_bank_order_spec(
     const std::uint32_t kt = K / dense::kTileDim;
     const std::uint32_t nt = N / dense::kTileDim;
     const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
+    const auto ov = ctx.resolve_override(internal_name, ttnn::DataType::BFLOAT16);
     dense::MatrixPlan plan = ctx.resolve1(
         internal_name,
         gguf_name,
         K,
         N,
-        ttnn::DataType::BFLOAT16,
+        ov.dtype,
         dense::LayoutKind::BankOrder,
         true,
         false,
-        dense::KOrder::Standard);
+        dense::KOrder::Standard,
+        ov.fidelity);
     if (plan.logical == dense::LogicalFormat::Q8Code) {
         return make_plain_kn_spec(ctx, std::move(internal_name), layer, std::move(gguf_name), K, N);
     }
-    GgufTensorSpec spec = make_plain_kn_legacy_spec(internal_name, layer, gguf_name, K, N, 0U, std::move(plan));
+    GgufTensorSpec spec =
+        make_plain_kn_legacy_spec(internal_name, layer, gguf_name, K, N, 0U, ov.dtype, std::move(plan));
     if (spec.plan.layout.kind != dense::LayoutKind::BankOrder) {
         return spec;
     }
     const ttnn::DataType w_dtype = spec.dtype;
-    const std::size_t tile_bytes = w_dtype == ttnn::DataType::BFLOAT8_B ? 1088U : dense::kBf16TileBytes;
+    const std::size_t tile_bytes = tile_bytes_for(w_dtype);
     const std::size_t packed_bytes = std::size_t{kt} * banks * nt_per_bank * tile_bytes;
     auto inner = std::move(spec.produce_pages);
     spec.produce_pages =
-        [inner = std::move(inner), N, kt, nt, banks, w_dtype, tile_bytes, packed_bytes, name = spec.internal_name](
+        [inner = std::move(inner), N, kt, nt, banks, tile_bytes, packed_bytes, name = spec.internal_name](
             const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
             if (first_col != 0U || padded_cols != N) {
                 throw std::invalid_argument("qwen4 gguf: bank-order " + name + " does not support column slicing");
             }
-            if (w_dtype == ttnn::DataType::BFLOAT8_B) {
-                std::vector<std::byte> bf16_tiles;
-                inner(s, 0U, N, bf16_tiles);
-                pack_bf16_tiles_to_bfp(bf16_tiles, w_dtype, out);
-            } else {
-                inner(s, 0U, N, out);
-            }
+            inner(s, 0U, N, out);
             out.resize(packed_bytes, std::byte{0});
             ops::pack_bank_local_nmajor_inplace(out, tile_bytes, kt, nt, banks);
         };
@@ -1413,15 +1553,18 @@ GgufTensorSpec make_head_kn_spec(
     std::uint32_t N,
     ttnn::DataType head_dtype) {
     if (head_dtype == ttnn::DataType::BFLOAT16) {
+        const PlanContext::ResolvedOverride ov = ctx.resolve_override(internal_name);
         const std::array<std::string_view, 1> sources{gguf_name};
-        dense::MatrixPlan plan = ctx.resolve1(internal_name, gguf_name, K, N, ttnn::DataType::BFLOAT16);
+        dense::MatrixPlan plan = ctx.resolve1(
+            internal_name, gguf_name, K, N, ov.dtype, std::nullopt, true, false, dense::KOrder::Standard, ov.fidelity);
         if (plan.logical != dense::LogicalFormat::Q8Code) {
             return make_plain_kn_legacy_spec(
-                std::move(internal_name), -1, std::move(gguf_name), K, N, 0U, std::move(plan));
+                std::move(internal_name), -1, std::move(gguf_name), K, N, 0U, ov.dtype, std::move(plan));
         }
-        dense::MatrixPlan legacy_plan = ctx.resolve_legacy1(internal_name, gguf_name, K, N, ttnn::DataType::BFLOAT16);
+        dense::MatrixPlan legacy_plan = ctx.resolve_legacy1(
+            internal_name, gguf_name, K, N, ov.dtype, std::nullopt, dense::KOrder::Standard, ov.fidelity);
         GgufTensorSpec legacy =
-            make_plain_kn_legacy_spec(internal_name, -1, gguf_name, K, N, 0U, std::move(legacy_plan));
+            make_plain_kn_legacy_spec(internal_name, -1, gguf_name, K, N, 0U, ov.dtype, std::move(legacy_plan));
         dense::Q8PageProducer producer = make_head_q8_producer(gguf_name, K, N, plan.layout.banks);
         const std::string prefix = q8_prefix_for(ctx, internal_name, sources);
         return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
@@ -1429,7 +1572,8 @@ GgufTensorSpec make_head_kn_spec(
     if (head_dtype != ttnn::DataType::BFLOAT8_B && head_dtype != ttnn::DataType::BFLOAT4_B) {
         throw std::invalid_argument("qwen4 gguf: unsupported head_dtype for lm_head.weight");
     }
-    const std::size_t out_tile_bytes = (head_dtype == ttnn::DataType::BFLOAT8_B) ? 1088U : 576U;
+    (void)ctx.resolve_override(internal_name, head_dtype, /*head_shortlist=*/true);
+    const std::size_t out_tile_bytes = tile_bytes_for(head_dtype);
     dense::MatrixPlan plan =
         ctx.resolve1(internal_name, gguf_name, K, N, head_dtype, std::nullopt, true, /*q8_head_shortlist=*/true);
     return GgufTensorSpec{
@@ -1560,7 +1704,8 @@ GgufTensorSpec make_down_inject_spec(
     const std::string& gguf_prefix,
     std::uint32_t K_hc,
     std::uint32_t L,
-    std::uint32_t S) {
+    std::uint32_t S,
+    ttnn::DataType hook_dtype = ttnn::DataType::BFLOAT16) {
     const std::string fused_name = gguf_prefix + "_down_inject.weight";
     const std::string down_name = gguf_prefix + "_down.weight";
     const std::string inject_name = gguf_prefix + "_inject.weight";
@@ -1574,17 +1719,47 @@ GgufTensorSpec make_down_inject_spec(
     const std::uint32_t N_out = L + (32U * S);
     const std::vector<std::string_view> sources =
         fused ? std::vector<std::string_view>{fused_name} : std::vector<std::string_view>{down_name, inject_name};
-    dense::MatrixPlan plan = ctx.resolve(internal_name, sources, K_hc, N_out, ttnn::DataType::BFLOAT16);
+    const PlanContext::ResolvedOverride ov = ctx.resolve_override(internal_name, hook_dtype);
+    dense::MatrixPlan plan = ctx.resolve(
+        internal_name, sources, K_hc, N_out, ov.dtype, std::nullopt, true, false, dense::KOrder::Standard, ov.fidelity);
     const auto make_legacy = [&](dense::MatrixPlan p) {
         return GgufTensorSpec{
             .internal_name = internal_name,
             .layer = layer,
             .rows = K_hc,
             .cols = N_out,
-            .dtype = ttnn::DataType::BFLOAT16,
+            .dtype = ov.dtype,
             .produce_pages =
-                [fused, fused_name, down_name, inject_name, K_hc, L, S, N_out](
+                [fused, fused_name, down_name, inject_name, K_hc, L, S, N_out, dtype = ov.dtype](
                     const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    if (dtype == ttnn::DataType::BFLOAT8_B) {
+                        std::vector<float> combined(std::size_t{N_out} * K_hc, 0.0f);
+                        if (fused) {
+                            std::vector<float> all_f32;
+                            read_rows_f32(s, require_tensor(s, fused_name), K_hc, 0, L + S, all_f32);
+                            std::memcpy(combined.data(), all_f32.data(), std::size_t{L} * K_hc * sizeof(float));
+                            for (std::uint32_t idx = 0; idx < S; ++idx) {
+                                std::memcpy(
+                                    combined.data() + ((std::size_t{L} + (32U * idx)) * K_hc),
+                                    all_f32.data() + ((std::size_t{L} + idx) * K_hc),
+                                    std::size_t{K_hc} * sizeof(float));
+                            }
+                        } else {
+                            std::vector<float> down_f32;
+                            std::vector<float> inject_f32;
+                            read_rows_f32(s, require_tensor(s, down_name), K_hc, 0, L, down_f32);
+                            read_rows_f32(s, require_tensor(s, inject_name), K_hc, 0, S, inject_f32);
+                            std::memcpy(combined.data(), down_f32.data(), std::size_t{L} * K_hc * sizeof(float));
+                            for (std::uint32_t idx = 0; idx < S; ++idx) {
+                                std::memcpy(
+                                    combined.data() + ((std::size_t{L} + (32U * idx)) * K_hc),
+                                    inject_f32.data() + (std::size_t{idx} * K_hc),
+                                    std::size_t{K_hc} * sizeof(float));
+                            }
+                        }
+                        slice_kn_f32_to_bfp8(combined, K_hc, N_out, first_col, padded_cols, out);
+                        return;
+                    }
                     const std::size_t row_bytes = std::size_t{K_hc} * sizeof(std::uint16_t);
                     std::vector<std::byte> combined(std::size_t{N_out} * row_bytes, std::byte{0});
                     std::vector<std::byte> down_bf16;
@@ -1621,33 +1796,41 @@ GgufTensorSpec make_down_inject_spec(
     const std::string prefix = q8_prefix_for(ctx, internal_name, sources);
     dense::Q8PageProducer producer =
         make_down_inject_q8_producer(fused_name, down_name, inject_name, fused, K_hc, L, S, plan.layout.banks);
-    GgufTensorSpec legacy =
-        make_legacy(ctx.resolve_legacy(internal_name, sources, K_hc, N_out, ttnn::DataType::BFLOAT16));
+    GgufTensorSpec legacy = make_legacy(ctx.resolve_legacy(
+        internal_name, sources, K_hc, N_out, ov.dtype, std::nullopt, dense::KOrder::Standard, ov.fidelity));
     return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
 }
 
 ttnn::DataType resolve_gr_dtype(const GgufPlanOptions& options, std::string_view internal_name) {
     const ttnn::DataType dt = options.gr_dtype_for ? options.gr_dtype_for(internal_name) : ttnn::DataType::BFLOAT16;
-    if (dt != ttnn::DataType::BFLOAT16) {
+    if (dt != ttnn::DataType::BFLOAT16 && dt != ttnn::DataType::BFLOAT8_B) {
         throw std::invalid_argument(
             "qwen4 gguf: unsupported GR weight dtype for " + std::string(internal_name) +
-            " (only BFLOAT16 is implemented)");
+            " (only BFLOAT16 and BFLOAT8_B are implemented)");
+    }
+    if (dt == ttnn::DataType::BFLOAT8_B && !is_compact_eligible_family(matrix_family(internal_name))) {
+        throw std::invalid_argument(
+            "qwen4 gguf: protected matrix " + std::string(internal_name) + " cannot use BFLOAT8_B");
     }
     return dt;
 }
 
 ttnn::DataType resolve_qsa_dtype(const GgufPlanOptions& options, std::string_view internal_name) {
     const ttnn::DataType dt = options.qsa_dtype_for ? options.qsa_dtype_for(internal_name) : ttnn::DataType::BFLOAT16;
-    if (dt != ttnn::DataType::BFLOAT16) {
+    if (dt != ttnn::DataType::BFLOAT16 && dt != ttnn::DataType::BFLOAT8_B) {
         throw std::invalid_argument(
             "qwen4 gguf: unsupported QSA weight dtype for " + std::string(internal_name) +
-            " (only BFLOAT16 is implemented)");
+            " (only BFLOAT16 and BFLOAT8_B are implemented)");
+    }
+    if (dt == ttnn::DataType::BFLOAT8_B && !is_compact_eligible_family(matrix_family(internal_name))) {
+        throw std::invalid_argument(
+            "qwen4 gguf: protected matrix " + std::string(internal_name) + " cannot use BFLOAT8_B");
     }
     return dt;
 }
 
 std::size_t qsa_proj_packed_bytes(
-    std::string_view internal_name, std::uint32_t K, std::uint32_t N, std::uint32_t banks) {
+    std::string_view internal_name, std::uint32_t K, std::uint32_t N, std::uint32_t banks, ttnn::DataType dtype) {
     if (banks == 0U || K % dense::kTileDim != 0U || N % dense::kTileDim != 0U) {
         throw std::invalid_argument(std::format(
             "qwen4 gguf: {} shape [{}, {}] invalid for QSA bank-order packing (banks={})", internal_name, K, N, banks));
@@ -1655,7 +1838,7 @@ std::size_t qsa_proj_packed_bytes(
     const std::uint32_t kt = K / dense::kTileDim;
     const std::uint32_t nt = N / dense::kTileDim;
     const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
-    return std::size_t{kt} * banks * nt_per_bank * dense::kBf16TileBytes;
+    return std::size_t{kt} * banks * nt_per_bank * tile_bytes_for(dtype);
 }
 
 std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)> make_qsa_proj_device_spec(
@@ -1685,12 +1868,25 @@ GgufTensorSpec make_qsa_proj_fused_spec(
     std::uint32_t N,
     const GgufPlanOptions& options,
     std::span<const std::string_view> sources,
-    std::function<void(const GgufSet&, std::vector<std::byte>&)> produce_kn_tiles,
+    std::function<void(const GgufSet&, ttnn::DataType, std::vector<std::byte>&)> produce_kn_tiles,
     const QsaRowPlan* q8_row_plan = nullptr) {
-    const ttnn::DataType dt = resolve_qsa_dtype(options, internal_name);
+    const ttnn::DataType hook_dt = resolve_qsa_dtype(options, internal_name);
+    const PlanContext::ResolvedOverride ov = ctx.resolve_override(internal_name, hook_dt);
+    const ttnn::DataType dt = ov.dtype;
+    const std::size_t tile_bytes = tile_bytes_for(dt);
     const std::uint32_t banks = options.dram_banks;
-    const std::size_t packed = qsa_proj_packed_bytes(internal_name, K, N, banks);
-    dense::MatrixPlan plan = ctx.resolve(internal_name, sources, K, N, dt, dense::LayoutKind::BankOrder);
+    const std::size_t packed = qsa_proj_packed_bytes(internal_name, K, N, banks, dt);
+    dense::MatrixPlan plan = ctx.resolve(
+        internal_name,
+        sources,
+        K,
+        N,
+        dt,
+        dense::LayoutKind::BankOrder,
+        true,
+        false,
+        dense::KOrder::Standard,
+        ov.fidelity);
     const std::string err = "qwen4 gguf: fused qsa " + internal_name + " does not support column slicing";
     const auto make_legacy = [&](dense::MatrixPlan p) {
         return GgufTensorSpec{
@@ -1700,14 +1896,14 @@ GgufTensorSpec make_qsa_proj_fused_spec(
             .cols = N,
             .dtype = dt,
             .produce_pages =
-                [produce_kn_tiles = produce_kn_tiles, kind, K, N, banks, packed, err](
+                [produce_kn_tiles = produce_kn_tiles, kind, K, N, banks, dt, tile_bytes, packed, err](
                     const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
                     if (first_col != 0U || padded_cols != N) {
                         throw std::invalid_argument(err);
                     }
-                    produce_kn_tiles(s, out);
+                    produce_kn_tiles(s, dt, out);
                     out.resize(packed, std::byte{0});
-                    ops::pack_qsa_proj_weights_inplace(kind, out, dense::kBf16TileBytes, K, N, banks);
+                    ops::pack_qsa_proj_weights_inplace(kind, out, tile_bytes, K, N, banks);
                 },
             .device_spec = make_qsa_proj_device_spec(kind, K, N, banks, dt),
             .plan = std::move(p)};
@@ -1720,8 +1916,8 @@ GgufTensorSpec make_qsa_proj_fused_spec(
     }
     const std::string prefix = q8_prefix_for(ctx, internal_name, sources);
     dense::Q8PageProducer producer = make_qsa_q8_producer(*q8_row_plan, K, N, plan.layout.banks);
-    GgufTensorSpec legacy =
-        make_legacy(ctx.resolve_legacy(internal_name, sources, K, N, dt, dense::LayoutKind::BankOrder));
+    GgufTensorSpec legacy = make_legacy(ctx.resolve_legacy(
+        internal_name, sources, K, N, dt, dense::LayoutKind::BankOrder, dense::KOrder::Standard, ov.fidelity));
     return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
 }
 
@@ -1746,33 +1942,41 @@ GgufTensorSpec make_qsa_proj_spec(
             N,
             options,
             sources,
-            [load_rows = std::move(load_rows), K, N](const GgufSet& s, std::vector<std::byte>& out) {
+            [load_rows = std::move(load_rows), K, N](const GgufSet& s, ttnn::DataType dt, std::vector<std::byte>& out) {
                 std::vector<float> rows;
                 load_rows(s, rows);
-                dense::tilize_kn_f32_to_bf16(rows, K, N, N, out);
+                if (dt == ttnn::DataType::BFLOAT8_B) {
+                    dense::tilize_kn_f32_to_bfp8(rows, K, N, N, out);
+                } else {
+                    dense::tilize_kn_f32_to_bf16(rows, K, N, N, out);
+                }
             },
             q8_row_plan);
     }
-    const std::optional<DenseStreamChoice> stream =
-        ctx.dense_stream_choice(internal_name, K, N, ttnn::DataType::BFLOAT16);
+    const PlanContext::ResolvedOverride ov = ctx.resolve_override(internal_name);
+    const std::optional<DenseStreamChoice> stream = ctx.dense_stream_choice(internal_name, K, N, ov.dtype, ov.fidelity);
     const std::optional<dense::LayoutKind> layout =
         stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
     const dense::KOrder k_order = stream ? stream->k_order : dense::KOrder::Standard;
     dense::MatrixPlan plan =
-        ctx.resolve(internal_name, sources, K, N, ttnn::DataType::BFLOAT16, layout, true, false, k_order);
+        ctx.resolve(internal_name, sources, K, N, ov.dtype, layout, true, false, k_order, ov.fidelity);
     const auto make_legacy = [&](dense::MatrixPlan p) {
         GgufTensorSpec spec{
             .internal_name = internal_name,
             .layer = layer,
             .rows = K,
             .cols = N,
-            .dtype = ttnn::DataType::BFLOAT16,
+            .dtype = ov.dtype,
             .produce_pages =
-                [load_rows = load_rows, K, N](
+                [load_rows = load_rows, K, N, dt = ov.dtype](
                     const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
                     std::vector<float> rows;
                     load_rows(s, rows);
-                    slice_kn_f32_to_bf16(rows, K, N, first_col, padded_cols, out);
+                    if (dt == ttnn::DataType::BFLOAT8_B) {
+                        slice_kn_f32_to_bfp8(rows, K, N, first_col, padded_cols, out);
+                    } else {
+                        slice_kn_f32_to_bf16(rows, K, N, first_col, padded_cols, out);
+                    }
                 },
             .plan = std::move(p)};
         if (stream && spec.plan.layout.kind == dense::LayoutKind::BankOrder) {
@@ -1789,7 +1993,7 @@ GgufTensorSpec make_qsa_proj_spec(
     const std::string prefix = q8_prefix_for(ctx, internal_name, sources);
     dense::Q8PageProducer producer = make_qsa_q8_producer(*q8_row_plan, K, N, plan.layout.banks);
     GgufTensorSpec legacy =
-        make_legacy(ctx.resolve_legacy(internal_name, sources, K, N, ttnn::DataType::BFLOAT16, layout, k_order));
+        make_legacy(ctx.resolve_legacy(internal_name, sources, K, N, ov.dtype, layout, k_order, ov.fidelity));
     return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
 }
 
@@ -1810,7 +2014,7 @@ GgufTensorSpec make_gr_down_inject_fused_spec(
     std::uint32_t L,
     std::uint32_t S,
     std::uint32_t banks,
-    ttnn::DataType dtype) {
+    ttnn::DataType hook_dtype) {
     check_gr_down_pack_dims(internal_name, K_hc, banks);
     const std::string fused_name = gguf_prefix + "_down_inject.weight";
     const std::string down_name = gguf_prefix + "_down.weight";
@@ -1828,7 +2032,20 @@ GgufTensorSpec make_gr_down_inject_fused_spec(
     const std::uint32_t kt = K_hc / dense::kTileDim;
     const std::vector<std::string_view> sources =
         fused ? std::vector<std::string_view>{fused_name} : std::vector<std::string_view>{down_name, inject_name};
-    dense::MatrixPlan plan = ctx.resolve(internal_name, sources, K_hc, n_raw, dtype, dense::LayoutKind::FusedGrDown);
+    const PlanContext::ResolvedOverride ov = ctx.resolve_override(internal_name, hook_dtype);
+    const ttnn::DataType dtype = ov.dtype;
+    const std::size_t tile_bytes = tile_bytes_for(dtype);
+    dense::MatrixPlan plan = ctx.resolve(
+        internal_name,
+        sources,
+        K_hc,
+        n_raw,
+        dtype,
+        dense::LayoutKind::FusedGrDown,
+        true,
+        false,
+        dense::KOrder::Standard,
+        ov.fidelity);
     const auto make_legacy = [&](dense::MatrixPlan p) {
         return GgufTensorSpec{
             .internal_name = internal_name,
@@ -1837,7 +2054,20 @@ GgufTensorSpec make_gr_down_inject_fused_spec(
             .cols = n_packed,
             .dtype = dtype,
             .produce_pages =
-                [fused, fused_name, down_name, inject_name, K_hc, L, S, n_raw, n_packed, kt, n_tiles, banks](
+                [fused,
+                 fused_name,
+                 down_name,
+                 inject_name,
+                 K_hc,
+                 L,
+                 S,
+                 n_raw,
+                 n_packed,
+                 kt,
+                 n_tiles,
+                 banks,
+                 dtype,
+                 tile_bytes](
                     const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
                     if (first_col != 0U || padded_cols != n_packed) {
                         throw std::invalid_argument("qwen4 gguf: fused gr down_inject does not support column slicing");
@@ -1854,8 +2084,12 @@ GgufTensorSpec make_gr_down_inject_fused_spec(
                     for (float& v : vals) {
                         v *= 0.25f;
                     }
-                    dense::tilize_kn_f32_to_bf16(vals, K_hc, n_raw, n_packed, out);
-                    ops::pack_gr_down_inplace(out, dense::kBf16TileBytes, kt, n_tiles, banks);
+                    if (dtype == ttnn::DataType::BFLOAT8_B) {
+                        dense::tilize_kn_f32_to_bfp8(vals, K_hc, n_raw, n_packed, out);
+                    } else {
+                        dense::tilize_kn_f32_to_bf16(vals, K_hc, n_raw, n_packed, out);
+                    }
+                    ops::pack_gr_down_inplace(out, tile_bytes, kt, n_tiles, banks);
                 },
             .device_spec =
                 [K_hc, n_packed, banks, dtype](ttnn::MeshDevice& dev) {
@@ -1879,8 +2113,15 @@ GgufTensorSpec make_gr_down_inject_fused_spec(
     const std::string prefix = q8_prefix_for(ctx, internal_name, sources);
     dense::Q8PageProducer producer =
         make_gr_down_fused_q8_producer(fused_name, down_name, inject_name, fused, K_hc, L, S, n_packed);
-    GgufTensorSpec legacy =
-        make_legacy(ctx.resolve_legacy(internal_name, sources, K_hc, n_raw, dtype, dense::LayoutKind::FusedGrDown));
+    GgufTensorSpec legacy = make_legacy(ctx.resolve_legacy(
+        internal_name,
+        sources,
+        K_hc,
+        n_raw,
+        dtype,
+        dense::LayoutKind::FusedGrDown,
+        dense::KOrder::Standard,
+        ov.fidelity));
     return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
 }
 
@@ -1892,12 +2133,25 @@ GgufTensorSpec make_gr_final_down_fused_spec(
     std::uint32_t K_hc,
     std::uint32_t L,
     std::uint32_t banks,
-    ttnn::DataType dtype) {
+    ttnn::DataType hook_dtype) {
     check_gr_down_pack_dims(internal_name, K_hc, banks);
     const std::uint32_t n_tiles = (L + dense::kTileDim - 1U) / dense::kTileDim;
     const std::uint32_t n_packed = n_tiles * dense::kTileDim;
     const std::uint32_t kt = K_hc / dense::kTileDim;
-    dense::MatrixPlan plan = ctx.resolve1(internal_name, gguf_name, K_hc, L, dtype, dense::LayoutKind::FusedGrDown);
+    const PlanContext::ResolvedOverride ov = ctx.resolve_override(internal_name, hook_dtype);
+    const ttnn::DataType dtype = ov.dtype;
+    const std::size_t tile_bytes = tile_bytes_for(dtype);
+    dense::MatrixPlan plan = ctx.resolve1(
+        internal_name,
+        gguf_name,
+        K_hc,
+        L,
+        dtype,
+        dense::LayoutKind::FusedGrDown,
+        true,
+        false,
+        dense::KOrder::Standard,
+        ov.fidelity);
     const auto make_legacy = [&](dense::MatrixPlan p) {
         return GgufTensorSpec{
             .internal_name = internal_name,
@@ -1906,7 +2160,7 @@ GgufTensorSpec make_gr_final_down_fused_spec(
             .cols = n_packed,
             .dtype = dtype,
             .produce_pages =
-                [gguf_name, K_hc, L, n_packed, kt, n_tiles, banks](
+                [gguf_name, K_hc, L, n_packed, kt, n_tiles, banks, dtype, tile_bytes](
                     const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
                     if (first_col != 0U || padded_cols != n_packed) {
                         throw std::invalid_argument("qwen4 gguf: fused gr final down does not support column slicing");
@@ -1916,8 +2170,12 @@ GgufTensorSpec make_gr_final_down_fused_spec(
                     for (float& v : vals) {
                         v *= 0.25f;
                     }
-                    dense::tilize_kn_f32_to_bf16(vals, K_hc, L, n_packed, out);
-                    ops::pack_gr_down_inplace(out, dense::kBf16TileBytes, kt, n_tiles, banks);
+                    if (dtype == ttnn::DataType::BFLOAT8_B) {
+                        dense::tilize_kn_f32_to_bfp8(vals, K_hc, L, n_packed, out);
+                    } else {
+                        dense::tilize_kn_f32_to_bf16(vals, K_hc, L, n_packed, out);
+                    }
+                    ops::pack_gr_down_inplace(out, tile_bytes, kt, n_tiles, banks);
                 },
             .device_spec =
                 [K_hc, n_packed, banks, dtype](ttnn::MeshDevice& dev) {
@@ -1941,8 +2199,15 @@ GgufTensorSpec make_gr_final_down_fused_spec(
     const std::array<std::string_view, 1> sources{gguf_name};
     const std::string prefix = q8_prefix_for(ctx, internal_name, sources);
     dense::Q8PageProducer producer = make_gr_final_down_q8_producer(gguf_name, K_hc, L, n_packed);
-    GgufTensorSpec legacy =
-        make_legacy(ctx.resolve_legacy1(internal_name, gguf_name, K_hc, L, dtype, dense::LayoutKind::FusedGrDown));
+    GgufTensorSpec legacy = make_legacy(ctx.resolve_legacy1(
+        internal_name,
+        gguf_name,
+        K_hc,
+        L,
+        dtype,
+        dense::LayoutKind::FusedGrDown,
+        dense::KOrder::Standard,
+        ov.fidelity));
     return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
 }
 
@@ -1954,16 +2219,29 @@ GgufTensorSpec make_gr_up_fused_spec(
     std::uint32_t K,
     std::uint32_t N,
     std::uint32_t banks,
-    ttnn::DataType dtype) {
+    ttnn::DataType hook_dtype) {
     if (banks == 0U || K % dense::kTileDim != 0U || N % dense::kTileDim != 0U) {
         throw std::invalid_argument(std::format(
             "qwen4 gguf: {} shape [{}, {}] invalid for bank-order packing (banks={})", internal_name, K, N, banks));
     }
+    const PlanContext::ResolvedOverride ov = ctx.resolve_override(internal_name, hook_dtype);
+    const ttnn::DataType dtype = ov.dtype;
+    const std::size_t tile_bytes = tile_bytes_for(dtype);
     const std::uint32_t kt = K / dense::kTileDim;
     const std::uint32_t nt = N / dense::kTileDim;
     const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
-    const std::size_t packed_bytes = std::size_t{kt} * banks * nt_per_bank * dense::kBf16TileBytes;
-    dense::MatrixPlan plan = ctx.resolve1(internal_name, gguf_name, K, N, dtype, dense::LayoutKind::BankOrder);
+    const std::size_t packed_bytes = std::size_t{kt} * banks * nt_per_bank * tile_bytes;
+    dense::MatrixPlan plan = ctx.resolve1(
+        internal_name,
+        gguf_name,
+        K,
+        N,
+        dtype,
+        dense::LayoutKind::BankOrder,
+        true,
+        false,
+        dense::KOrder::Standard,
+        ov.fidelity);
     const auto make_legacy = [&](dense::MatrixPlan p) {
         return GgufTensorSpec{
             .internal_name = internal_name,
@@ -1972,16 +2250,22 @@ GgufTensorSpec make_gr_up_fused_spec(
             .cols = N,
             .dtype = dtype,
             .produce_pages =
-                [gguf_name, K, N, kt, nt, banks, packed_bytes](
+                [gguf_name, K, N, kt, nt, banks, dtype, tile_bytes, packed_bytes](
                     const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
                     if (first_col != 0U || padded_cols != N) {
                         throw std::invalid_argument("qwen4 gguf: fused gr up does not support column slicing");
                     }
-                    std::vector<std::byte> bf16_rows;
-                    read_rows_bf16(s, require_tensor(s, gguf_name), K, 0, N, bf16_rows);
-                    dense::tilize_kn_bf16(bf16_rows, K, N, N, out);
+                    if (dtype == ttnn::DataType::BFLOAT8_B) {
+                        std::vector<float> f32_rows;
+                        read_rows_f32(s, require_tensor(s, gguf_name), K, 0, N, f32_rows);
+                        dense::tilize_kn_f32_to_bfp8(f32_rows, K, N, N, out);
+                    } else {
+                        std::vector<std::byte> bf16_rows;
+                        read_rows_bf16(s, require_tensor(s, gguf_name), K, 0, N, bf16_rows);
+                        dense::tilize_kn_bf16(bf16_rows, K, N, N, out);
+                    }
                     out.resize(packed_bytes, std::byte{0});
-                    ops::pack_bank_local_nmajor_inplace(out, dense::kBf16TileBytes, kt, nt, banks);
+                    ops::pack_bank_local_nmajor_inplace(out, tile_bytes, kt, nt, banks);
                 },
             .device_spec =
                 [K, N, banks, dtype](ttnn::MeshDevice& dev) {
@@ -2009,8 +2293,8 @@ GgufTensorSpec make_gr_up_fused_spec(
     const std::array<std::string_view, 1> sources{gguf_name};
     const std::string prefix = q8_prefix_for(ctx, internal_name, sources);
     dense::Q8PageProducer producer = make_plain_q8_producer(gguf_name, K, N, 0U, banks, /*bf16_carrier=*/false);
-    GgufTensorSpec legacy =
-        make_legacy(ctx.resolve_legacy1(internal_name, gguf_name, K, N, dtype, dense::LayoutKind::BankOrder));
+    GgufTensorSpec legacy = make_legacy(ctx.resolve_legacy1(
+        internal_name, gguf_name, K, N, dtype, dense::LayoutKind::BankOrder, dense::KOrder::Standard, ov.fidelity));
     return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
 }
 
@@ -2110,7 +2394,7 @@ void add_layer_specs(
                 ctx, set, down_int, L, blk + hc_gguf, K_hc, hc_lowrank, hc_count, options.dram_banks, down_dt));
         } else {
             plan.tensors.push_back(
-                make_down_inject_spec(ctx, set, down_int, L, blk + hc_gguf, K_hc, hc_lowrank, hc_count));
+                make_down_inject_spec(ctx, set, down_int, L, blk + hc_gguf, K_hc, hc_lowrank, hc_count, down_dt));
         }
 
         const std::string up_name = blk + hc_gguf + "_up.weight";
@@ -2121,7 +2405,7 @@ void add_layer_specs(
             plan.tensors.push_back(
                 make_gr_up_fused_spec(ctx, up_int, L, up_name, hc_lowrank, K_hc, options.dram_banks, up_dt));
         } else {
-            plan.tensors.push_back(make_plain_kn_spec(ctx, up_int, L, up_name, hc_lowrank, K_hc));
+            plan.tensors.push_back(make_plain_kn_spec(ctx, up_int, L, up_name, hc_lowrank, K_hc, 0U, up_dt));
         }
     }
 
@@ -2194,26 +2478,40 @@ void add_layer_specs(
         }
 
         const std::string qkv_int = lp + "linear_attn.in_proj_qkv.weight";
+        const PlanContext::ResolvedOverride qkv_ov = ctx.resolve_override(qkv_int);
         const std::optional<DenseStreamChoice> qkv_stream =
-            ctx.dense_stream_choice(qkv_int, hidden, qkv_dim, ttnn::DataType::BFLOAT16);
+            ctx.dense_stream_choice(qkv_int, hidden, qkv_dim, qkv_ov.dtype, qkv_ov.fidelity);
         const std::optional<dense::LayoutKind> qkv_layout =
             qkv_stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
         const dense::KOrder qkv_k_order = qkv_stream ? qkv_stream->k_order : dense::KOrder::Standard;
         dense::MatrixPlan qkv_plan = ctx.resolve1(
-            qkv_int, qkv_src, hidden, qkv_dim, ttnn::DataType::BFLOAT16, qkv_layout, true, false, qkv_k_order);
+            qkv_int, qkv_src, hidden, qkv_dim, qkv_ov.dtype, qkv_layout, true, false, qkv_k_order, qkv_ov.fidelity);
         const auto make_qkv_legacy = [&](dense::MatrixPlan p) {
             GgufTensorSpec spec{
                 .internal_name = qkv_int,
                 .layer = L,
                 .rows = hidden,
                 .cols = qkv_dim,
-                .dtype = ttnn::DataType::BFLOAT16,
+                .dtype = qkv_ov.dtype,
                 .produce_pages =
-                    [qkv_src, hidden, k_dim, v_dim, qkv_dim, nk, nv, vd](
+                    [qkv_src, hidden, k_dim, v_dim, qkv_dim, nk, nv, vd, dt = qkv_ov.dtype](
                         const GgufSet& s,
                         std::uint32_t first_col,
                         std::uint32_t padded_cols,
                         std::vector<std::byte>& out) {
+                        if (dt == ttnn::DataType::BFLOAT8_B) {
+                            std::vector<float> raw;
+                            read_rows_f32(s, require_tensor(s, qkv_src), hidden, 0, qkv_dim, raw);
+                            std::vector<float> reordered = raw;
+                            unreorder_v_heads_blocks(
+                                reordered.data() + (std::size_t{2U * k_dim} * hidden),
+                                raw.data() + (std::size_t{2U * k_dim} * hidden),
+                                nk,
+                                nv,
+                                std::size_t{vd} * hidden);
+                            slice_kn_f32_to_bfp8(reordered, hidden, qkv_dim, first_col, padded_cols, out);
+                            return;
+                        }
                         std::vector<std::byte> raw;
                         read_rows_bf16(s, require_tensor(s, qkv_src), hidden, 0, qkv_dim, raw);
                         const std::size_t row_bytes = std::size_t{hidden} * sizeof(std::uint16_t);
@@ -2240,32 +2538,41 @@ void add_layer_specs(
             dense::Q8PageProducer producer =
                 make_gdn_qkv_q8_producer(qkv_src, hidden, k_dim, v_dim, qkv_dim, nk, nv, vd, qkv_plan.layout.banks);
             GgufTensorSpec legacy = make_qkv_legacy(ctx.resolve_legacy1(
-                qkv_int, qkv_src, hidden, qkv_dim, ttnn::DataType::BFLOAT16, qkv_layout, qkv_k_order));
+                qkv_int, qkv_src, hidden, qkv_dim, qkv_ov.dtype, qkv_layout, qkv_k_order, qkv_ov.fidelity));
             plan.tensors.push_back(attach_q8(std::move(legacy), qkv_plan, std::move(producer), prefix));
         }
 
         const std::uint32_t z_row_off = fused_qkvz ? qkv_dim : 0U;
         const std::string z_int = lp + "linear_attn.in_proj_z.weight";
+        const PlanContext::ResolvedOverride z_ov = ctx.resolve_override(z_int);
         const std::optional<DenseStreamChoice> z_stream =
-            ctx.dense_stream_choice(z_int, hidden, v_dim, ttnn::DataType::BFLOAT16);
+            ctx.dense_stream_choice(z_int, hidden, v_dim, z_ov.dtype, z_ov.fidelity);
         const std::optional<dense::LayoutKind> z_layout =
             z_stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
         const dense::KOrder z_k_order = z_stream ? z_stream->k_order : dense::KOrder::Standard;
         dense::MatrixPlan z_plan =
-            ctx.resolve1(z_int, z_src, hidden, v_dim, ttnn::DataType::BFLOAT16, z_layout, true, false, z_k_order);
+            ctx.resolve1(z_int, z_src, hidden, v_dim, z_ov.dtype, z_layout, true, false, z_k_order, z_ov.fidelity);
         const auto make_z_legacy = [&](dense::MatrixPlan p) {
             GgufTensorSpec spec{
                 .internal_name = z_int,
                 .layer = L,
                 .rows = hidden,
                 .cols = v_dim,
-                .dtype = ttnn::DataType::BFLOAT16,
+                .dtype = z_ov.dtype,
                 .produce_pages =
-                    [z_src, z_row_off, hidden, v_dim, nk, nv, vd](
+                    [z_src, z_row_off, hidden, v_dim, nk, nv, vd, dt = z_ov.dtype](
                         const GgufSet& s,
                         std::uint32_t first_col,
                         std::uint32_t padded_cols,
                         std::vector<std::byte>& out) {
+                        if (dt == ttnn::DataType::BFLOAT8_B) {
+                            std::vector<float> raw;
+                            read_rows_f32(s, require_tensor(s, z_src), hidden, z_row_off, v_dim, raw);
+                            std::vector<float> reordered(raw.size());
+                            unreorder_v_heads_blocks(reordered.data(), raw.data(), nk, nv, std::size_t{vd} * hidden);
+                            slice_kn_f32_to_bfp8(reordered, hidden, v_dim, first_col, padded_cols, out);
+                            return;
+                        }
                         std::vector<std::byte> raw;
                         read_rows_bf16(s, require_tensor(s, z_src), hidden, z_row_off, v_dim, raw);
                         const std::size_t row_bytes = std::size_t{hidden} * sizeof(std::uint16_t);
@@ -2287,7 +2594,7 @@ void add_layer_specs(
             dense::Q8PageProducer producer =
                 make_gdn_z_q8_producer(z_src, z_row_off, hidden, v_dim, nk, nv, vd, z_plan.layout.banks);
             GgufTensorSpec legacy = make_z_legacy(
-                ctx.resolve_legacy1(z_int, z_src, hidden, v_dim, ttnn::DataType::BFLOAT16, z_layout, z_k_order));
+                ctx.resolve_legacy1(z_int, z_src, hidden, v_dim, z_ov.dtype, z_layout, z_k_order, z_ov.fidelity));
             plan.tensors.push_back(attach_q8(std::move(legacy), z_plan, std::move(producer), prefix));
         }
 
@@ -2428,8 +2735,9 @@ void add_layer_specs(
         const std::string out_name = blk + "ssm_out.weight";
         check_2d_shape(*require_tensor(set, out_name).info, v_dim, hidden);
         const std::string out_int = lp + "linear_attn.out_proj.weight";
+        const PlanContext::ResolvedOverride out_ov = ctx.resolve_override(out_int);
         const std::optional<DenseStreamChoice> out_stream =
-            ctx.dense_stream_choice(out_int, v_dim, hidden, ttnn::DataType::BFLOAT16);
+            ctx.dense_stream_choice(out_int, v_dim, hidden, out_ov.dtype, out_ov.fidelity);
         const std::optional<dense::LayoutKind> out_layout =
             out_stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
         const dense::KOrder out_k_order = out_stream ? out_stream->k_order : dense::KOrder::Standard;
@@ -2438,29 +2746,49 @@ void add_layer_specs(
             out_name,
             v_dim,
             hidden,
-            ttnn::DataType::BFLOAT16,
+            out_ov.dtype,
             out_layout,
             /*q8_scale_groups_intact=*/vd % 32U == 0U,
             false,
-            out_k_order);
+            out_k_order,
+            out_ov.fidelity);
         const auto make_out_legacy = [&](dense::MatrixPlan p) {
             GgufTensorSpec spec{
                 .internal_name = out_int,
                 .layer = L,
                 .rows = v_dim,
                 .cols = hidden,
-                .dtype = ttnn::DataType::BFLOAT16,
+                .dtype = out_ov.dtype,
                 .produce_pages =
-                    [out_name, v_dim, hidden, nk, nv, vd](
+                    [out_name, v_dim, hidden, nk, nv, vd, dt = out_ov.dtype](
                         const GgufSet& s,
                         std::uint32_t first_col,
                         std::uint32_t padded_cols,
                         std::vector<std::byte>& out) {
                         if (first_col >= hidden) {
-                            zero_tiles_bf16(v_dim, padded_cols, out);
+                            if (dt == ttnn::DataType::BFLOAT8_B) {
+                                zero_tiles_bfp8(v_dim, padded_cols, out);
+                            } else {
+                                zero_tiles_bf16(v_dim, padded_cols, out);
+                            }
                             return;
                         }
                         const std::uint32_t valid_n = std::min(hidden - first_col, padded_cols);
+                        if (dt == ttnn::DataType::BFLOAT8_B) {
+                            std::vector<float> raw;
+                            read_rows_f32(s, require_tensor(s, out_name), v_dim, first_col, valid_n, raw);
+                            std::vector<float> reordered(raw.size());
+                            for (std::uint32_t row = 0; row < valid_n; ++row) {
+                                unreorder_v_heads_blocks(
+                                    reordered.data() + (std::size_t{row} * v_dim),
+                                    raw.data() + (std::size_t{row} * v_dim),
+                                    nk,
+                                    nv,
+                                    vd);
+                            }
+                            dense::tilize_kn_f32_to_bfp8(reordered, v_dim, valid_n, padded_cols, out);
+                            return;
+                        }
                         std::vector<std::byte> raw;
                         read_rows_bf16(s, require_tensor(s, out_name), v_dim, first_col, valid_n, raw);
                         const std::size_t row_bytes = std::size_t{v_dim} * sizeof(std::uint16_t);
@@ -2490,7 +2818,7 @@ void add_layer_specs(
             dense::Q8PageProducer producer =
                 make_gdn_out_q8_producer(out_name, v_dim, hidden, nk, nv, vd, out_plan.layout.banks);
             GgufTensorSpec legacy = make_out_legacy(ctx.resolve_legacy1(
-                out_int, out_name, v_dim, hidden, ttnn::DataType::BFLOAT16, out_layout, out_k_order));
+                out_int, out_name, v_dim, hidden, out_ov.dtype, out_layout, out_k_order, out_ov.fidelity));
             plan.tensors.push_back(attach_q8(std::move(legacy), out_plan, std::move(producer), prefix));
         }
     } else {
@@ -2562,10 +2890,16 @@ void add_layer_specs(
                 kv_rows,
                 options,
                 v_sources,
-                [v_src, v_off, hidden, kv_rows](const GgufSet& s, std::vector<std::byte>& out) {
-                    std::vector<std::byte> bf16_rows;
-                    read_rows_bf16(s, require_tensor(s, v_src), hidden, v_off, kv_rows, bf16_rows);
-                    dense::tilize_kn_bf16(bf16_rows, hidden, kv_rows, kv_rows, out);
+                [v_src, v_off, hidden, kv_rows](const GgufSet& s, ttnn::DataType dt, std::vector<std::byte>& out) {
+                    if (dt == ttnn::DataType::BFLOAT8_B) {
+                        std::vector<float> f32_rows;
+                        read_rows_f32(s, require_tensor(s, v_src), hidden, v_off, kv_rows, f32_rows);
+                        dense::tilize_kn_f32_to_bfp8(f32_rows, hidden, kv_rows, kv_rows, out);
+                    } else {
+                        std::vector<std::byte> bf16_rows;
+                        read_rows_bf16(s, require_tensor(s, v_src), hidden, v_off, kv_rows, bf16_rows);
+                        dense::tilize_kn_bf16(bf16_rows, hidden, kv_rows, kv_rows, out);
+                    }
                 },
                 &v_row_plan));
         } else {
@@ -2756,7 +3090,9 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
                 -1,
                 "output_hc_down.weight",
                 K_hc,
-                hc_lowrank));
+                hc_lowrank,
+                0U,
+                out_down_dt));
         }
 
         check_2d_shape(*require_tensor(set, "output_hc_up.weight").info, hc_lowrank, K_hc);
@@ -2773,7 +3109,14 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
                 out_up_dt));
         } else {
             plan.tensors.push_back(make_plain_kn_spec(
-                ctx, "hyper_connection_mixer.input_mix_weight_up.weight", -1, "output_hc_up.weight", hc_lowrank, K_hc));
+                ctx,
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+                -1,
+                "output_hc_up.weight",
+                hc_lowrank,
+                K_hc,
+                0U,
+                out_up_dt));
         }
     }
 
@@ -2854,7 +3197,9 @@ GgufUploadPlan qwen4_drafter_plan(
             -1,
             nextn + "hc_head_down.weight",
             K_hc,
-            hc_lowrank));
+            hc_lowrank,
+            0U,
+            head_down_dt));
     }
     check_2d_shape(*require_tensor(source, nextn + "hc_head_up.weight").info, hc_lowrank, K_hc);
     const ttnn::DataType head_up_dt =
@@ -2876,7 +3221,9 @@ GgufUploadPlan qwen4_drafter_plan(
             -1,
             nextn + "hc_head_up.weight",
             hc_lowrank,
-            K_hc));
+            K_hc,
+            0U,
+            head_up_dt));
     }
 
     for (const auto& spec : plan.tensors) {

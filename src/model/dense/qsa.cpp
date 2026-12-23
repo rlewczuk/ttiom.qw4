@@ -297,24 +297,44 @@ bool qsa_layer(const Qwen4Args& a, int layer) {
            a.layer_types[static_cast<std::size_t>(layer)] == "full_attention";
 }
 
+tt::tt_metal::MathFidelity qsa_proj_fidelity(const dense::MatrixPlan& plan) {
+    switch (plan.fidelity) {
+        case dense::Fidelity::HiFi4: return tt::tt_metal::MathFidelity::HiFi4;
+        case dense::Fidelity::HiFi2: return tt::tt_metal::MathFidelity::HiFi2;
+        case dense::Fidelity::LoFi: return tt::tt_metal::MathFidelity::LoFi;
+    }
+    throw std::invalid_argument("qwen4 qsa: unknown fidelity for qsa_proj");
+}
+
+ops::WeightFormat qsa_proj_format(const dense::MatrixPlan& plan) {
+    switch (plan.logical) {
+        case dense::LogicalFormat::Bf16: return ops::WeightFormat::Bf16;
+        case dense::LogicalFormat::Bfp8B: return ops::WeightFormat::Bfp8B;
+        case dense::LogicalFormat::Bfp4B: return ops::WeightFormat::Bfp4B;
+        case dense::LogicalFormat::Q8Code: return ops::WeightFormat::Q8Code;
+        case dense::LogicalFormat::Fp32:
+            throw std::invalid_argument("qwen4 qsa: FP32 weight format invalid for qsa_proj");
+    }
+    throw std::invalid_argument("qwen4 qsa: unknown weight format for qsa_proj");
+}
+
 ops::QsaProjBlock make_qsa_proj_block(
     const StageEnv& env, int layer, ops::QsaProjKind kind, std::string_view rel_name) {
+    const std::string full = "layers." + std::to_string(layer) + "." + std::string(rel_name);
+    const dense::MatrixPlan& plan = env.dense_plan(full);
     ops::QsaProjBlock blk{
         .kind = kind,
         .weight = &env.weight(layer, rel_name),
-        .fidelity = tt::tt_metal::MathFidelity::HiFi4,
-        .weight_format = std::nullopt,
+        .fidelity = qsa_proj_fidelity(plan),
+        .weight_format = qsa_proj_format(plan),
         .scales = std::nullopt};
     if (kind == ops::QsaProjKind::IndexQK) {
         return blk;  // IndexQK is protected and never Q8Code.
     }
-    const std::string full = "layers." + std::to_string(layer) + "." + std::string(rel_name);
-    const dense::MatrixPlan& plan = env.dense_plan(full);
     if (plan.logical == dense::LogicalFormat::Q8Code) {
         if (plan.fidelity != dense::Fidelity::HiFi4) {
             throw std::invalid_argument("qwen4 qsa: Q8Code matrix " + full + " requires HiFi4 fidelity");
         }
-        blk.weight_format = ops::WeightFormat::Q8Code;
         blk.scales = env.scale(layer, rel_name);
     }
     return blk;

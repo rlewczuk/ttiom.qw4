@@ -5,11 +5,9 @@
 // g = x · shared_expert_gate in fp32; shared_y = sigmoid(g) ⊙ out in fp32. gate_proj and up_proj are separate in the
 // Pack (as in the checkpoint), so two matmuls.
 //
-// Math fidelity by the Pack's dtype of each weight, so the full-16-bit dense option keeps working: bf16 HiFi4 (the BF16
-// dense class, docs/architecture.md § 11.3); bfp8_b (the default Pack's) HiFi2. shared.out's rel L2 against golden on
-// qwen4_moe_stages_full's runs (s1 at layers 0–3, 39; l1 at 3, 39), bound max(5e-2, 4c): LoFi 3.0e-2 at layer 0 and up
-// to 4.8e-2 at the others, within 4 % of the bound, too close to keep for 40 layers; HiFi2 9.5e-3 – 1.8e-2; HiFi4
-// 6.0e-3 at layer 0.
+// Math fidelity is taken from each layer's MatrixPlan (defaulting to HiFi4 when synthetic). For fused/concurrent
+// dispatch, all three projections in a layer must share the same planned fidelity; mixed-fidelity layers fall back to
+// standalone WeightMatmul.
 // The gate's matmul is fp32 out at HiFi4 whatever the dtype; with buffers.shared_gate set, the router made g in its
 // own matmul (router.cpp) and this stage only reads it.
 
@@ -35,43 +33,46 @@ constexpr const char* kGate = "mlp.shared_expert.gate_proj.weight";
 constexpr const char* kUp = "mlp.shared_expert.up_proj.weight";
 constexpr const char* kDown = "mlp.shared_expert.down_proj.weight";
 
-// The fidelity of a Shared Expert matmul on weight w (the file comment). Q8Code stores codes in BFLOAT8_B but
-// requires HiFi4 in WeightMatmul.
-tt::tt_metal::MathFidelity fidelity(const StageEnv& env, std::string_view name, const ttnn::Tensor& w) {
-    if (w.dtype() == ttnn::DataType::BFLOAT16) {
-        return tt::tt_metal::MathFidelity::HiFi4;
-    }
-    const std::string dot = "." + std::string(name);
-    for (const dense::MatrixPlan& p : env.dense_plans()) {
-        if ((p.internal_name == name || p.internal_name.ends_with(dot)) && p.logical == dense::LogicalFormat::Q8Code) {
-            return tt::tt_metal::MathFidelity::HiFi4;
-        }
-    }
-    return tt::tt_metal::MathFidelity::HiFi2;
-}
-
-// A bf16 x, bf16 out matmul planned on the first loaded layer's `name` (gate_proj's also runs up_proj: one shape and
-// dtype), at that weight's fidelity.
+// A bf16 x, bf16 out matmul planned from each loaded layer's MatrixPlan (falling back to HiFi4 when synthetic).
 WeightMatmul weight_matmul(StageEnv& env, const char* name) {
     const ttnn::Tensor* w = env.first_loaded(name);
-    return {
-        env,
-        name,
-        w,
-        w != nullptr ? fidelity(env, name, *w) : tt::tt_metal::MathFidelity::HiFi2,
-        ttnn::DataType::BFLOAT16,
-        ttnn::DataType::BFLOAT16};
+    return {env, name, w, tt::tt_metal::MathFidelity::HiFi4, ttnn::DataType::BFLOAT16, ttnn::DataType::BFLOAT16};
 }
 
-bool fused_shared_eligible(const StageEnv& env) {
+struct FusedLayerConfig {
+    tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
+    ops::WeightFormat weight_format = ops::WeightFormat::Bf16;
+};
+
+tt::tt_metal::MathFidelity math_fidelity_of(dense::Fidelity f) {
+    switch (f) {
+        case dense::Fidelity::HiFi4: return tt::tt_metal::MathFidelity::HiFi4;
+        case dense::Fidelity::HiFi2: return tt::tt_metal::MathFidelity::HiFi2;
+        case dense::Fidelity::LoFi: return tt::tt_metal::MathFidelity::LoFi;
+    }
+    throw std::invalid_argument("qwen4 shared_expert: unsupported Fidelity");
+}
+
+ops::WeightFormat weight_format_of(dense::LogicalFormat logical) {
+    switch (logical) {
+        case dense::LogicalFormat::Bf16: return ops::WeightFormat::Bf16;
+        case dense::LogicalFormat::Bfp8B: return ops::WeightFormat::Bfp8B;
+        case dense::LogicalFormat::Q8Code: break;
+    }
+    throw std::invalid_argument("qwen4 shared_expert: unsupported LogicalFormat for fused dispatch");
+}
+
+std::map<int, FusedLayerConfig> collect_fused_shared_layers(const StageEnv& env) {
     if (env.R != 32 || env.shared_expert_layout == "off" || !env.buffers.shared_gate.has_value() ||
         env.args.hidden_size != static_cast<int>(ops::kExpertSharedK) ||
         env.args.shared_expert_intermediate_size != static_cast<int>(ops::kExpertSharedInter)) {
-        return false;
+        return {};
     }
     struct LayerCheck {
         int count = 0;
+        dense::LogicalFormat logical = dense::LogicalFormat::Bf16;
         ttnn::DataType dtype = ttnn::DataType::INVALID;
+        dense::Fidelity fidelity = dense::Fidelity::HiFi4;
     };
     std::map<int, LayerCheck> seen;
     for (const dense::MatrixPlan& p : env.dense_plans()) {
@@ -85,30 +86,36 @@ bool fused_shared_eligible(const StageEnv& env) {
         }
         const int layer = parsed->first;
         if (layer < 0 || layer >= env.args.num_hidden_layers) {
-            return false;
+            return {};
         }
         if (p.layout.kind != dense::LayoutKind::BankOrder || p.layout.banks != ops::kExpertSharedBanks ||
             (p.logical != dense::LogicalFormat::Bf16 && p.logical != dense::LogicalFormat::Bfp8B) ||
             (p.storage != ttnn::DataType::BFLOAT16 && p.storage != ttnn::DataType::BFLOAT8_B)) {
-            return false;
+            return {};
         }
         LayerCheck& lc = seen[layer];
         if (lc.count == 0) {
+            lc.logical = p.logical;
             lc.dtype = p.storage;
-        } else if (lc.dtype != p.storage) {
-            return false;
+            lc.fidelity = p.fidelity;
+        } else if (lc.logical != p.logical || lc.dtype != p.storage || lc.fidelity != p.fidelity) {
+            return {};
         }
         ++lc.count;
     }
     if (seen.empty()) {
-        return false;
+        return {};
     }
+    std::map<int, FusedLayerConfig> out;
     for (const auto& [layer, lc] : seen) {
         if (lc.count != 3) {
-            return false;
+            return {};
         }
+        out.emplace(
+            layer,
+            FusedLayerConfig{.fidelity = math_fidelity_of(lc.fidelity), .weight_format = weight_format_of(lc.logical)});
     }
-    return true;
+    return out;
 }
 
 void matmul(
@@ -146,7 +153,8 @@ public:
         gate_mm_(weight_matmul(env, kGate)),
         up_mm_(weight_matmul(env, kUp)),
         down_mm_(weight_matmul(env, kDown)),
-        fused_mode_(fused_shared_eligible(env)),
+        fused_layers_(collect_fused_shared_layers(env)),
+        fused_mode_(!fused_layers_.empty()),
         use_l1_(fused_mode_ && env.buffers.ffn_x_l1.has_value() && env.buffers.shared_y_l1.has_value()) {
         if (use_l1_) {
             env.buffers.handoff.shared_expert_reads_l1 = true;
@@ -158,6 +166,7 @@ public:
         if (!fused_mode_ || env_.shared_expert_layout != "concurrent" || env_.gr_points_active()) {
             return std::nullopt;
         }
+        const FusedLayerConfig& fc = fused_layers_.at(layer);
         return dense::ConcurrentSharedExpert{
             .x = use_l1_ ? &*env_.buffers.ffn_x_l1 : &x_,
             .w_gate = &env_.weight(layer, kGate),
@@ -165,15 +174,20 @@ public:
             .w_down = &env_.weight(layer, kDown),
             .shared_gate = router_gate_ ? &*env_.buffers.shared_gate : &g_,
             .out = use_l1_ ? &*env_.buffers.shared_y_l1 : &shared_y_,
-            .m_live = 1U};
+            .m_live = 1U,
+            .fidelity = fc.fidelity,
+            .weight_format = fc.weight_format};
     }
 
     void run(int layer) override {
         if (fused_mode_ && !env_.gr_points_active()) {
+            const FusedLayerConfig& fc = fused_layers_.at(layer);
             const ttnn::Tensor& x_in = use_l1_ ? *env_.buffers.ffn_x_l1 : x_;
             ttnn::Tensor& y_out = use_l1_ ? *env_.buffers.shared_y_l1 : shared_y_;
             ops::ExpertSharedConfig cfg;
+            cfg.fidelity = fc.fidelity;
             cfg.m_live = 1U;
+            cfg.weight_format = fc.weight_format;
             ops::expert_shared(
                 x_in,
                 env_.weight(layer, kGate),
@@ -188,7 +202,8 @@ public:
         const ttnn::Tensor& gate_w = env_.weight(layer, kGate);
         const ttnn::Tensor& up_w = env_.weight(layer, kUp);
         if (gate_mm_.layout_for(layer) == dense::LayoutKind::WidthSharded &&
-            up_mm_.layout_for(layer) == dense::LayoutKind::WidthSharded && up_w.dtype() == gate_w.dtype() &&
+            up_mm_.layout_for(layer) == dense::LayoutKind::WidthSharded &&
+            gate_mm_.fidelity_for(layer) == up_mm_.fidelity_for(layer) && up_w.dtype() == gate_w.dtype() &&
             up_w.memory_config() == gate_w.memory_config()) {
             gate_mm_.run(layer, x_, std::array{gate_w, up_w}, std::array{gate_, up_});
         } else {
@@ -229,6 +244,7 @@ private:
     bool router_gate_;        // g is the router's (buffers.shared_gate)
     ttnn::Tensor g_;          // [1,1,R,1] fp32 TILE
     WeightMatmul gate_mm_, up_mm_, down_mm_;
+    std::map<int, FusedLayerConfig> fused_layers_;
     bool fused_mode_ = false;
     bool use_l1_ = false;
 };

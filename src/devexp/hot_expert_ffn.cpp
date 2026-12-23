@@ -672,7 +672,10 @@ struct HotExpertFfn::State {
                         *shared->shared_gate,
                         *shared->out,
                         ops::ExpertDownConfig{},
-                        ops::ExpertSharedConfig{.m_live = shared->m_live},
+                        ops::ExpertSharedConfig{
+                            .fidelity = shared->fidelity,
+                            .m_live = shared->m_live,
+                            .weight_format = shared->weight_format},
                         live);
                 } else {
                     ops::expert_down(f.h, slots.down, b.idx, out, ops::ExpertDownConfig{}, live);

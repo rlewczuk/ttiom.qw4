@@ -33,6 +33,9 @@ struct GgufPlanOptions {
     // DENSE-PLAN per-matrix dtype hooks (015-QW4-PERF/WEIGHTS); empty or returning BFLOAT16 uses bf16.
     std::function<ttnn::DataType(std::string_view internal_name)> gr_dtype_for;
     std::function<ttnn::DataType(std::string_view internal_name)> qsa_dtype_for;
+    // Explicit per-matrix format/fidelity override seam (015-QW4-PERF/WEIGHTS/COMPACT-DENSE).
+    std::function<std::optional<dense::MatrixOverride>(dense::MatrixRole, std::string_view internal_name)>
+        dense_override_for;
     // PERF § 6C shortlist dtype for lm_head.weight: BFLOAT16 (default), BFLOAT8_B, or BFLOAT4_B.
     ttnn::DataType head_dtype = ttnn::DataType::BFLOAT16;
     // Host producer tests (Q8-PAGES) opt in to unwired Q8 families; runtime paths gate Q8Code to wired consumers.

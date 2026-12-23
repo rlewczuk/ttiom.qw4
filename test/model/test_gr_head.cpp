@@ -32,6 +32,7 @@
 #include "dense/sampling.hpp"
 #include "dense/tilize.hpp"
 #include "device_fixture.hpp"
+#include "bfp8_ref.hpp"
 #include "driver.hpp"
 #include "gr_cases.hpp"
 #include "model/dense/dram_sharded_table.hpp"
@@ -1293,6 +1294,210 @@ TEST_CASE(
         const std::span<const float> logits = head->logits(st1);
         REQUIRE(logits.size() == vocab);
         CHECK(m::argmax(logits) == static_cast<std::int32_t>(tie_id_a));
+    }
+}
+
+TEST_CASE("head: ordinary Bfp8B lm_head without host rescoring (full logits, head_topk, Chunk Step, trace replay)") {
+    namespace trace = ttnn::operations::trace;
+    const ttiom::GgufSet& gguf = fast().gguf();
+    const t::Golden g = t::Golden::open("s1");
+    const std::span<const std::int32_t> ids(g.tokens());
+    const auto vocab = static_cast<std::size_t>(t::kVocab);
+
+    dense::Config cfg;
+    cfg.context_length = 4096;
+    cfg.chunk_tokens = 128;
+    cfg.sessions = 1;
+    cfg.gr_fused = true;
+    cfg.head_shortlist_rescore = "off";
+
+    auto load_rec = [&](bool compact) {
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{};
+        ropts.top = true;
+        ropts.allocate_state = false;
+        if (compact) {
+            ropts.dense_override_for = [](ttiom::dense::MatrixRole,
+                                          std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
+                using ttiom::dense::Fidelity;
+                using ttiom::dense::LogicalFormat;
+                using ttiom::dense::MatrixOverride;
+                if (name == "lm_head.weight" || name == "hyper_connection_mixer.input_mix_weight_down.weight" ||
+                    name == "hyper_connection_mixer.input_mix_weight_up.weight") {
+                    return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi4};
+                }
+                return std::nullopt;
+            };
+        }
+        auto rec = std::make_unique<q::Recipe>(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+        dense::MemoryReport rep;
+        const dense::Context ctx{.device = ttiom::test::dense::device(), .gguf = &gguf};
+        rec->load(ctx, rep);
+        return std::pair{std::move(rec), std::move(rep)};
+    };
+
+    const auto [rec, rep] = load_rec(true);
+    // Ordinary Bfp8B head must NOT allocate host_head_bf16_ (~970 MiB) or use CPU rescoring.
+    CHECK(rec->host_head_bf16().empty());
+    const dense::MatrixPlan& hp = rec->weights().plan("lm_head.weight");
+    CHECK(hp.logical == dense::LogicalFormat::Bfp8B);
+    CHECK(hp.fidelity == dense::Fidelity::HiFi4);
+    std::uint64_t head_buf_bytes = 0;
+    for (const ttnn::Tensor& chunk : rec->weights().top_chunks("lm_head.weight")) {
+        head_buf_bytes += chunk.buffer()->size();
+    }
+    CHECK(head_buf_bytes == hp.padded_bytes);
+    // Compact BFP8_B lm_head is strictly smaller than BF16 (2048 * 248320 * 2 B = ~970 MiB).
+    CHECK(hp.padded_bytes < std::uint64_t{2048U} * vocab * 2U);
+
+    struct NormSink final : dense::PointSink {
+        void step_begin(const dense::Step&) override {}
+        bool runs_layer(int) const override { return true; }
+        void at_point(std::string_view, int, ttnn::Tensor&, int, const dense::PointMap*) override {}
+        void step_end() override {}
+    } norm_sink;
+
+    auto write_streams = [](ttnn::Tensor& dst, const t::HostTensor<float>& src) {
+        const auto& sh = dst.logical_shape();
+        std::vector<float> v(static_cast<std::size_t>(sh[-2]) * sh[-1], 0.0f);
+        std::copy_n(src.data.data(), std::min(v.size(), src.data.size()), v.data());
+        ttnn::copy_to_device(ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::FLOAT32), nullptr), dst);
+    };
+
+    auto run_decode_head = [&](q::Recipe& r) {
+        dense::ShapeEnv env{
+            .device = ttiom::test::dense::device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
+        auto prog = r.program(env);
+        const dense::Step step{
+            .mode = dense::Mode::Decode, .tokens = ids.subspan(64, 1), .start_pos = 64, .logits = dense::Logits::Last};
+        prog->tables({&step, 1});
+        prog->write_tables(0);
+        write_streams(prog->buffers().streams, g.rows(39, "out", 64, 1));
+        env.variant = 1;
+        env.h_logits = true;
+        env.points = &norm_sink;
+        prog->slots().final_mix->run(q::kTopLayer);
+        env.points = nullptr;
+        std::vector<float> head_in = t::read_floats(*prog->head().input());
+        head_in.resize(2048U);
+        prog->head().run(q::kTopLayer);
+        const std::span<const float> logits = prog->head().logits(step);
+        REQUIRE(logits.size() == vocab);
+        std::vector<float> out(logits.begin(), logits.end());
+        return std::pair{std::move(out), std::move(head_in)};
+    };
+
+    namespace bref = ttiom::test::qwen4::bfp8_ref;
+    const q::Qwen4Args qargs = q::Qwen4Args::from_gguf(gguf);
+    q::GgufPlanOptions plan_opts;
+    plan_opts.dram_banks = ttiom::test::dense::device().allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+    plan_opts.dense_override_for = [](ttiom::dense::MatrixRole,
+                                      std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
+        using ttiom::dense::Fidelity;
+        using ttiom::dense::LogicalFormat;
+        using ttiom::dense::MatrixOverride;
+        if (name == "lm_head.weight") {
+            return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi4};
+        }
+        return std::nullopt;
+    };
+    const dense::GgufUploadPlan bfp8_plan = q::qwen4_gguf_plan(gguf, qargs, false, plan_opts);
+    const auto& head_spec = bref::find_spec(bfp8_plan, "lm_head.weight");
+
+    const auto [got_logits, decode_head_in] = run_decode_head(*rec);
+
+    // Chunk Step (R=64) full logits via final_mix + head_only().
+    std::vector<float> got_chunk_logits;
+    std::vector<float> chunk_last_in;
+    {
+        dense::ShapeEnv cenv{.device = ttiom::test::dense::device(), .R = 64, .config = cfg, .rows = 64, .step = 1};
+        auto cprog = rec->program(cenv);
+        const dense::Step cstep{
+            .mode = dense::Mode::Score, .tokens = ids.subspan(0, 64), .start_pos = 0, .logits = dense::Logits::Last};
+        cprog->tables({&cstep, 1});
+        cprog->write_tables(0);
+        write_streams(cprog->buffers().streams, g.rows(39, "out", 0, 64));
+        std::vector<float> chunk_head_in;
+        struct FinalXSink final : dense::PointSink {
+            explicit FinalXSink(std::vector<float>* dst_in) : dst(dst_in) {}
+            std::vector<float>* dst;
+            void step_begin(const dense::Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            void at_point(std::string_view name, int, ttnn::Tensor& ten, int rows, const dense::PointMap*) override {
+                if (name == "final.x") {
+                    *dst = t::read_floats(ten);
+                    dst->resize(static_cast<std::size_t>(rows) * 2048U);
+                }
+            }
+            void step_end() override {}
+        } fx_sink(&chunk_head_in);
+        cenv.points = &fx_sink;
+        cprog->slots().final_mix->run(q::kTopLayer);
+        cenv.points = nullptr;
+        REQUIRE(chunk_head_in.size() == 64U * 2048U);
+        chunk_last_in.assign(chunk_head_in.begin() + 63 * 2048, chunk_head_in.end());
+        cprog->head_only();
+        const std::span<const float> clogits = cprog->head().logits(cstep);
+        REQUIRE(clogits.size() == vocab);
+        got_chunk_logits.assign(clogits.begin(), clogits.end());
+    }
+
+    // Check first slice [0, 8192) and tail slice [vocab - 8192, vocab) against independent packed-weight FP64 ref.
+    std::vector<float> both_in;
+    both_in.reserve(2U * 2048U);
+    both_in.insert(both_in.end(), decode_head_in.begin(), decode_head_in.end());
+    both_in.insert(both_in.end(), chunk_last_in.begin(), chunk_last_in.end());
+    const std::array<std::uint32_t, 2> both_rows{0U, 1U};
+    constexpr std::uint32_t kSliceCols = 8192U;
+    const std::uint32_t tail_begin = static_cast<std::uint32_t>(vocab) - kSliceCols;
+    for (const std::uint32_t c0 : {std::uint32_t{0U}, tail_begin}) {
+        CAPTURE(c0);
+        const std::vector<float> ref_both =
+            bref::matmul_chunked_bfp8_spec_fp64(gguf, head_spec, both_in, both_rows, kSliceCols, c0);
+        const std::span<const float> ref_bfp8_logits(ref_both.data(), kSliceCols);
+        const std::span<const float> ref_chunk_logits(ref_both.data() + kSliceCols, kSliceCols);
+        const std::span<const float> got_d_slice(got_logits.data() + c0, kSliceCols);
+        const std::span<const float> got_c_slice(got_chunk_logits.data() + c0, kSliceCols);
+        // Op test bounds: test_head_topk.cpp (cos_sim >= 0.9995) & test_dense_stream.cpp (Bfp8B HiFi4 < 5e-3).
+        CHECK(bref::rel_l2(got_d_slice, ref_bfp8_logits) < 5e-3);
+        CHECK(bref::cos_sim(got_d_slice, ref_bfp8_logits) >= 0.9995);
+        CHECK(bref::rel_l2(got_c_slice, ref_chunk_logits) < 5e-3);
+        CHECK(bref::cos_sim(got_c_slice, ref_chunk_logits) >= 0.9995);
+    }
+
+    // Eager == trace replay bitwise on compact head_topk with zero replay allocations.
+    {
+        dense::ShapeEnv env{
+            .device = ttiom::test::dense::device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
+        auto prog = rec->program(env);
+        const dense::Step step{
+            .mode = dense::Mode::Decode, .tokens = ids.subspan(64, 1), .start_pos = 64, .logits = dense::Logits::Last};
+        prog->tables({&step, 1});
+        prog->write_tables(0);
+        write_streams(prog->buffers().streams, g.rows(39, "out", 64, 1));
+        env.variant = 1;
+        env.h_logits = true;
+        env.points = &norm_sink;
+        prog->slots().final_mix->run(q::kTopLayer);
+        env.points = nullptr;
+        prog->head().run(q::kTopLayer);  // warm-up
+        ++env.step;
+        prog->head().run(q::kTopLayer);
+        const std::vector<float> eager(prog->head().logits(step).begin(), prog->head().logits(step).end());
+
+        const ttnn::MeshTraceId tid = trace::begin_trace_capture(&ttiom::test::dense::device(), ttnn::QueueId(0));
+        prog->head().run(q::kTopLayer);
+        trace::end_trace_capture(&ttiom::test::dense::device(), tid, ttnn::QueueId(0));
+
+        ++env.step;
+        const auto replay = ttiom::test::dense::graph_peak(ttiom::test::dense::device(), [&] {
+            trace::execute_trace(&ttiom::test::dense::device(), tid, ttnn::QueueId(0), false);
+        });
+        CHECK(replay.buffer_allocations == 0);
+        const std::span<const float> rep_logits = prog->head().logits(step);
+        REQUIRE(rep_logits.size() == eager.size());
+        CHECK(std::memcmp(rep_logits.data(), eager.data(), eager.size() * sizeof(float)) == 0);
+        trace::release_trace(&ttiom::test::dense::device(), tid);
     }
 }
 

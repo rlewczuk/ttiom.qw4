@@ -33,6 +33,7 @@
 #include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
+#include "bfp8_ref.hpp"
 #include "dense/eager_mode.hpp"
 #include "dense/embedding.hpp"
 #include "dense/metrics.hpp"
@@ -44,6 +45,7 @@
 #include "model/bounds.hpp"
 #include "model/ceiling_report.hpp"
 #include "model/dense/drafter.hpp"
+#include "model/dense/gguf_weights.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/qsa.hpp"
 #include "model/dense/qsa_state.hpp"
@@ -1330,6 +1332,181 @@ TEST_SUITE("fast") {
     }
     TEST_CASE("drafter stage: fast path routing uses sparse active_row and G=8 tables") {
         run_drafter_fast_path_stage();
+    }
+    TEST_CASE("drafter stage: Bfp8B heterogeneous Drafter plan (unfused QSA + fused GR + SharedExpert + head prefix)") {
+        const auto root = require_golden_root("mtp-s1");
+        const Golden g = Golden::open("mtp-s1", root);
+        const CeilingReport report = CeilingReport::open("mtp-s1", root);
+        const auto precision = tq::ceiling_precision(report);
+        const int L = tq::kDrafterLayer;
+
+        ttiom::dense::Config cfg;
+        cfg.context_length = std::max<std::int64_t>(4096, g.end() + 64);
+        cfg.chunk_tokens = 32;
+        cfg.sessions = 1;
+        cfg.fp32 = "hc,qsa,indexer,router";
+        cfg.kv_format = "bfp8_b";
+        cfg.verify_rows = 4;
+        cfg.gr_fused = true;
+
+        q::RecipeOptions ropt{
+            .layers = std::vector<int>{39},
+            .top = true,
+            .allocate_state = true,
+            .drafter = &shared_drafter_gguf(),
+            .drafter_head_vocab = 98304,
+            .dense_override_for = [](ttiom::dense::MatrixRole role,
+                                     std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
+                using ttiom::dense::Fidelity;
+                using ttiom::dense::LogicalFormat;
+                using ttiom::dense::MatrixOverride;
+                if (role == ttiom::dense::MatrixRole::Backbone && name == "lm_head.weight") {
+                    return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi4};
+                }
+                if (role == ttiom::dense::MatrixRole::Drafter &&
+                    (name.ends_with("self_attn.q_proj.weight") || name.ends_with("self_attn.k_proj.weight") ||
+                     name.ends_with("self_attn.v_proj.weight") || name.ends_with("self_attn.o_proj.weight") ||
+                     name.ends_with("down_inject.weight") || name.ends_with("input_mix_weight_up.weight") ||
+                     name.ends_with("input_mix_weight_down.weight") ||
+                     name.ends_with("mlp.shared_expert.gate_proj.weight") ||
+                     name.ends_with("mlp.shared_expert.up_proj.weight") ||
+                     name.ends_with("mlp.shared_expert.down_proj.weight"))) {
+                    return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi4};
+                }
+                return std::nullopt;
+            }};
+        q::Recipe recipe(shared_model_gguf(), cfg, precision, std::move(ropt));
+        ttiom::dense::Context ctx{
+            .device = td::device(),
+            .decode_rows = 32,
+            .chunk_tokens = 32,
+            .upload = {},
+            .upload_sharded = {},
+            .sweep_tokens = 32,
+            .engram_layers = {},
+            .gguf = &shared_model_gguf()};
+        ttiom::dense::MemoryReport mem;
+        recipe.load(ctx, mem);
+
+        const auto* dw = recipe.drafter_weights();
+        REQUIRE(dw != nullptr);
+        CHECK(recipe.host_head_bf16().empty());
+        CHECK(recipe.weights().plan("lm_head.weight").logical == ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(
+            dw->plan("layers." + std::to_string(L) + ".self_attn.q_proj.weight").logical ==
+            ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(
+            dw->plan("layers." + std::to_string(L) + ".self_attn.indexer.index_qk_proj.weight").logical ==
+            ttiom::dense::LogicalFormat::Bf16);
+        CHECK(dw->plan("mtp.fc_embedding.weight").logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(
+            dw->plan("mtp.hyper_connection_mixer.input_mix_weight_down.weight").logical ==
+            ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(
+            dw->top("mtp.hyper_connection_mixer.input_mix_weight_down.weight").buffer()->size() ==
+            dw->plan("mtp.hyper_connection_mixer.input_mix_weight_down.weight").padded_bytes);
+
+        // Zero-cost no-op MoeHook (routed experts are out of scope for COMPACT-DENSE and loading 256 experts adds >12
+        // s).
+        struct NoopMoeHook final : MoeHook {
+            void prepare(const ttiom::dense::Context&) override {}
+            int route(const MoeInput&) override { return 0; }
+            void hot(const MoeDeviceInput&) override {}
+            void cold(const MoeInput&) override {}
+            void combine(const MoeDeviceInput&, ttnn::Tensor&) override {}
+        } noop_moe;
+
+        ShapeEnv env{.device = td::device(), .R = 32, .config = cfg, .rows = 1, .step = 1};
+        q::Program backbone(env, recipe);
+        q::DrafterProgram drafter(env, recipe, backbone);
+        const std::size_t dv = backbone.head().drafter_vocab();
+        CHECK(dv == 107520U);
+        const std::vector<int> no_engram;
+        SegmentHooks hooks(noop_moe, nullptr, env, backbone, no_engram);
+
+        // Feed real mtp-s1 golden inputs (e0, mtp.h, indexer.topk) and run full Drafter decode through head prefix.
+        const auto& emb = shared_embedding();
+        const std::int32_t next_tok = g.tokens().at(1);
+        std::vector<std::byte> e0_host(32U * emb.row_bytes(), std::byte{0});
+        emb.gather(std::span(&next_tok, 1), std::span(e0_host).first(emb.row_bytes()));
+        ttnn::copy_to_device(
+            td::device().mesh_command_queue(0),
+            e0_host.data(),
+            drafter.e0(),
+            tt::tt_metal::BufferRegion(0, emb.row_bytes()));
+
+        const std::vector<q::QsaRow> qsa_rows{{.row = 0, .session = 0, .pos = 0}};
+        const std::vector<int> head_rows{0};
+        drafter.set_tables(q::DrafterStepPlan{
+            .h_source = q::DrafterStepPlan::Source::none,
+            .qsa_rows = qsa_rows,
+            .head_rows = head_rows,
+            .save_out = false});
+        drafter.write_tables();
+
+        const auto gh = g.rows(L, "mtp.h", 0, 1);
+        const auto gt = g.index_rows(L, "indexer.topk", 0, 1);
+        EagerMode eager;
+        eager.override("mtp.h", L, gh.data);
+        const auto bp = tq::golden_block_picks(gt.row(0), 0);
+        eager.override(q::kQsaOwnPicks, L, std::vector<std::int32_t>(bp.begin(), bp.end()));
+        eager.probe("attn.x", L);
+        eager.probe("attn.y", L);
+        eager.probe("ffn.x", L);
+        eager.probe("final.x", q::kTopLayer);
+        const Step eager_step{
+            .mode = Mode::Decode, .tokens = std::span(&next_tok, 1), .start_pos = 0, .logits = Logits::None};
+        eager.step_begin(eager_step);
+        env.points = &eager;
+        drafter.segment_a();
+        drafter.segment_b(hooks);
+        drafter.segment_h(hooks);
+        tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+        eager.step_end();
+        env.points = nullptr;
+
+        // Verify Drafter head prefix logits and argmax against independent packed-weight BFP8_B FP64 reference.
+        namespace bref = ttiom::test::qwen4::bfp8_ref;
+        const std::span<const float> head_in = eager.probed("final.x", q::kTopLayer);
+        REQUIRE(head_in.size() >= 2048U);
+        std::vector<float> got_logits(dv, 0.0f);
+        backbone.head().read_drafter_logits(0, got_logits);
+        std::vector<std::uint32_t> am(32, 0);
+        backbone.head().read_drafter_argmax(am);
+
+        const q::Qwen4Args qargs = q::Qwen4Args::from_gguf(shared_model_gguf());
+        q::GgufPlanOptions plan_opts;
+        plan_opts.dram_banks = td::device().allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        plan_opts.dense_override_for = [](ttiom::dense::MatrixRole role,
+                                          std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
+            using ttiom::dense::Fidelity;
+            using ttiom::dense::LogicalFormat;
+            using ttiom::dense::MatrixOverride;
+            if (role == ttiom::dense::MatrixRole::Backbone && name == "lm_head.weight") {
+                return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi4};
+            }
+            return std::nullopt;
+        };
+        const ttiom::dense::GgufUploadPlan bfp8_plan = q::qwen4_gguf_plan(shared_model_gguf(), qargs, false, plan_opts);
+        const auto& head_spec = bref::find_spec(bfp8_plan, "lm_head.weight");
+        const std::array<std::uint32_t, 1> row0{0U};
+        constexpr std::uint32_t kSliceCols = 8192U;
+        const std::uint32_t tail_begin = static_cast<std::uint32_t>(dv) - kSliceCols;
+        for (const std::uint32_t c0 : {std::uint32_t{0U}, tail_begin}) {
+            CAPTURE(c0);
+            const std::vector<float> ref_slice =
+                bref::matmul_chunked_bfp8_spec_fp64(shared_model_gguf(), head_spec, head_in, row0, kSliceCols, c0);
+            const std::span<const float> got_slice(got_logits.data() + c0, kSliceCols);
+            CHECK(bref::rel_l2(got_slice, ref_slice) < 5e-3);
+            CHECK(bref::cos_sim(got_slice, ref_slice) >= 0.9995);
+        }
+        CHECK(am[0] < dv);
+        CHECK(am[0] == static_cast<std::uint32_t>(td::argmax(got_logits)));
+        const std::uint32_t am_tile_begin = (am[0] / 32U) * 32U;
+        const std::vector<float> ref_am_tile =
+            bref::matmul_chunked_bfp8_spec_fp64(shared_model_gguf(), head_spec, head_in, row0, 32U, am_tile_begin);
+        const std::span<const float> got_am_tile(got_logits.data() + am_tile_begin, 32U);
+        CHECK(bref::rel_l2(got_am_tile, ref_am_tile) < 5e-3);
     }
 }
 

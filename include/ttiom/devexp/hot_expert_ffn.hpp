@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 
 #include <ttnn/device.hpp>
@@ -17,6 +18,7 @@
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/moe/device_form.hpp"
 #include "ttiom/moe/moe_shape.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/route_topk.hpp"
 
 namespace ttiom {
@@ -39,6 +41,8 @@ public:
         const ttnn::Tensor* shared_gate = nullptr;
         ttnn::Tensor* out = nullptr;
         std::uint32_t m_live = 1U;
+        std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;
+        std::optional<ops::WeightFormat> weight_format = std::nullopt;
     };
     // Fixed buffers for the 32-row shape and for max_rows rows with shape.k picks each (max_rows:
     // dense::Config::chunk_tokens, DENSE's prefill rows; a multiple of 32), at the shape's dims (multiples of 64) and

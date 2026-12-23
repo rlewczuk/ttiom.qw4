@@ -39,6 +39,30 @@ namespace {
 constexpr int kInjectWidth = kStreams * dense::kColumnPitch;  // the inject columns of input_mix_weight_down: 128
 constexpr float kInvStreams = 1.0f / kStreams;
 
+tt::tt_metal::MathFidelity gr_plan_fidelity(const dense::MatrixPlan& plan) {
+    switch (plan.fidelity) {
+        case dense::Fidelity::HiFi4: return tt::tt_metal::MathFidelity::HiFi4;
+        case dense::Fidelity::HiFi2: return tt::tt_metal::MathFidelity::HiFi2;
+        case dense::Fidelity::LoFi: return tt::tt_metal::MathFidelity::LoFi;
+    }
+    throw std::invalid_argument("qwen4 gr: unknown fidelity");
+}
+
+ops::WeightFormat gr_plan_format(const dense::MatrixPlan& plan) {
+    switch (plan.logical) {
+        case dense::LogicalFormat::Bf16: return ops::WeightFormat::Bf16;
+        case dense::LogicalFormat::Bfp8B: return ops::WeightFormat::Bfp8B;
+        case dense::LogicalFormat::Bfp4B: return ops::WeightFormat::Bfp4B;
+        case dense::LogicalFormat::Q8Code: return ops::WeightFormat::Q8Code;
+        case dense::LogicalFormat::Fp32: throw std::invalid_argument("qwen4 gr: FP32 weight format invalid for GR");
+    }
+    throw std::invalid_argument("qwen4 gr: unknown weight format");
+}
+
+std::string gr_internal_name(int layer, bool top, std::string_view suffix) {
+    return top ? std::string(suffix) : "layers." + std::to_string(layer) + "." + std::string(suffix);
+}
+
 bool is_engram_layer(const Qwen4Args& args, int layer) {
     return std::find(args.engram_layers.begin(), args.engram_layers.end(), layer) != args.engram_layers.end();
 }
@@ -490,6 +514,9 @@ public:
 
         const std::string dn = down_name();
         const GrQ8Dispatch down_q8 = gr_q8_dispatch(env_, spec_.top, layer, dn);
+        const dense::MatrixPlan& down_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, dn));
+        const dense::MatrixPlan& up_plan =
+            env_.dense_plan(gr_internal_name(layer, spec_.top, spec_.weights + "input_mix_weight_up.weight"));
 
         if (env_.gr_deferred_norm) {
             if (run_norm) {
@@ -535,7 +562,8 @@ public:
                             .emit_inject = has_post,
                             .eps = eps_,
                             .zero_centred = true,
-                            .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                            .fidelity = gr_plan_fidelity(down_plan),
+                            .weight_format = gr_plan_format(down_plan)},
                         live_rows);
                 }
             }
@@ -562,8 +590,8 @@ public:
                 post_out,
                 ops::GrDownConfig{
                     .emit_inject = has_post,
-                    .fidelity = tt::tt_metal::MathFidelity::HiFi4,
-                    .weight_format = down_q8.weight_format},
+                    .fidelity = gr_plan_fidelity(down_plan),
+                    .weight_format = gr_plan_format(down_plan)},
                 live_rows,
                 down_q8.scales);
         }
@@ -585,8 +613,8 @@ public:
                 .emit_bf16 = false,
                 .emit_fp32 = false,
                 .mirror_dram = false,
-                .fidelity = tt::tt_metal::MathFidelity::HiFi4,
-                .weight_format = up_q8.weight_format};
+                .fidelity = gr_plan_fidelity(up_plan),
+                .weight_format = gr_plan_format(up_plan)};
 
             if (spec_.top) {
                 if (spec_.x != nullptr) {
@@ -674,8 +702,8 @@ public:
                     .emit_bf16 = emit_bf16,
                     .emit_fp32 = true,
                     .mirror_dram = false,
-                    .fidelity = tt::tt_metal::MathFidelity::HiFi4,
-                    .weight_format = up_q8.weight_format},
+                    .fidelity = gr_plan_fidelity(up_plan),
+                    .weight_format = gr_plan_format(up_plan)},
                 live_rows,
                 up_q8.scales);
 
@@ -773,6 +801,7 @@ public:
         if (env_.gr_deferred_norm) {
             constexpr std::string_view kMlpDown = "mlp_hyper_connection.down_inject.weight";
             const ttnn::Tensor& down_w = env_.weight(layer, kMlpDown);
+            const dense::MatrixPlan& down_plan = env_.dense_plan(gr_internal_name(layer, false, kMlpDown));
             const GrQ8Dispatch down_q8 = gr_q8_dispatch(env_, false, layer, kMlpDown);
             if (down_q8.weight_format == ops::WeightFormat::Q8Code) {
                 ops::gr_write_norm(
@@ -814,7 +843,8 @@ public:
                     .emit_inject = true,
                     .eps = eps_,
                     .zero_centred = true,
-                    .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                    .fidelity = gr_plan_fidelity(down_plan),
+                    .weight_format = gr_plan_format(down_plan)},
                 live_rows);
             return;
         }
@@ -912,6 +942,7 @@ public:
                            : (is_final ? std::string_view("hyper_connection_mixer.input_mix_weight_down.weight")
                                        : std::string_view("attn_hyper_connection.down_inject.weight"));
             const ttnn::Tensor& down_w = down_is_top ? env_.top(down_rel) : env_.weight(next, down_rel);
+            const dense::MatrixPlan& down_plan = env_.dense_plan(gr_internal_name(next, down_is_top, down_rel));
             const GrQ8Dispatch down_q8 = gr_q8_dispatch(env_, down_is_top, next, down_rel);
             if (down_q8.weight_format == ops::WeightFormat::Q8Code) {
                 ops::gr_write_norm(
@@ -954,7 +985,8 @@ public:
                     .emit_inject = !is_final,
                     .eps = eps_,
                     .zero_centred = true,
-                    .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                    .fidelity = gr_plan_fidelity(down_plan),
+                    .weight_format = gr_plan_format(down_plan)},
                 live_rows);
             return;
         }
@@ -1032,6 +1064,10 @@ public:
         const bool has_post = spec_.post != nullptr;
         const bool points_on = env_.gr_points_active();
 
+        const dense::MatrixPlan& down_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, down_name()));
+        const dense::MatrixPlan& up_plan =
+            env_.dense_plan(gr_internal_name(layer, spec_.top, spec_.weights + "input_mix_weight_up.weight"));
+
         ops::block_norm(spec_.in, norm_w, eps_, s.xn, group_, true);
         ops::gr_down(
             s.xn,
@@ -1040,8 +1076,8 @@ public:
             has_post ? std::optional<ttnn::Tensor>(s.post_all) : std::nullopt,
             ops::GrDownConfig{
                 .emit_inject = has_post,
-                .fidelity = tt::tt_metal::MathFidelity::HiFi4,
-                .weight_format = down_q8.weight_format},
+                .fidelity = gr_plan_fidelity(down_plan),
+                .weight_format = gr_plan_format(down_plan)},
             std::nullopt,
             down_q8.scales);
 
@@ -1058,8 +1094,8 @@ public:
                 .emit_bf16 = fuse_bf16,
                 .emit_fp32 = true,
                 .mirror_dram = false,
-                .fidelity = tt::tt_metal::MathFidelity::HiFi4,
-                .weight_format = up_q8.weight_format},
+                .fidelity = gr_plan_fidelity(up_plan),
+                .weight_format = gr_plan_format(up_plan)},
             std::nullopt,
             up_q8.scales);
 

@@ -537,6 +537,10 @@ MatrixPlan resolve_matrix_plan(
         if (request.q8_head_shortlist) {
             fail_q8("head shortlist dtype takes precedence");
             ok = false;
+        } else if (
+            request.stage_dtype == ttnn::DataType::BFLOAT8_B || request.stage_dtype == ttnn::DataType::BFLOAT4_B) {
+            fail_q8("explicit compact dtype takes precedence");
+            ok = false;
         }
         if (!request.q8_scale_groups_intact) {
             fail_q8("split scale groups");
