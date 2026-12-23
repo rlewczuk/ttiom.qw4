@@ -290,6 +290,112 @@ Measured `2026-12-19`–`2026-12-20` on `ttb1` (`ttiom.qw4` `csw/015-QW4-PERF.GD
     --model "$M_MTP" --spec 3 --set qwen4.gdn_fuse=proj,gates,norm --out "$OUT"
   ```
 
+### Fused QSA (`015-QW4-PERF/QSA`)
+
+Closing verification (`docs/perf/exp/261222-QSA-SWEEP.md`) measured `2026-12-22` (Round 2) and `2026-12-23` (Round 3 rework on `ttb1` at rebased `c2fe9b58` over `main@caac4cae`, after `QSA-CONSTANT-FILL` `c5bdf6b5`, `LONGGATE-NEEDLES-500K-S1` `9becfad3`, and `STREAM-MIXERS` `76dc5d03`). Settings: `qwen4-35b-a3b-mxfp4.gguf`, `--spec 0`, 1 Session, greedy, `qwen4.kv_format=bfp8_b`, `qwen4.qsa.fused=true` (new default), `qwen4.qsa.score_fp32=false`, `--cores 16 --cap-gib default`. Baselines: `261217-REBASELINE.md` (`85a1d0bb`) and Long Gate `9fc39965225d-e64ad2bb`.
+
+#### Stage profiles and per-op QSA split (`ttb1`, `segment_profile_qwen4 --mode step --qsa-fused`)
+
+Each run's `config.json` recorded effective `qsa_fused=true`, `qsa_score_fp32=false`. `ttiom.perf.qsa_constant_fill` attributes all 80 QSA stage ops (8 ops/layer in `U_rest`, with `o_proj` as 1 `DenseStreamDeviceOperation`) and reconciles to `stage_table` QSA total within `≤ 0.001 ms`.
+
+| Group (ops) | REBASELINE P1 / P2 / P3 (ms) | Post-QSA P1 (8K) | Post-QSA P2 (256K) | Post-QSA P3 (500K) |
+|:--|--:|--:|--:|--:|
+| **GR** (242) | 14.066 / 14.069 / 14.068 | 3.964 | 3.965 | 3.966 |
+| **MoE** (600) | 12.475 / 12.454 / 12.466 | 7.144 | 7.142 | 7.144 |
+| **GDN** (90) | 8.018 / 8.017 / 8.018 | 6.221 | 6.223 | 6.224 |
+| **QSA** (80) | **7.125 / 10.561 / 14.135** | **3.952** | **4.700** | **5.434** |
+| **head** (1) | 2.524 / 2.520 / 2.521 | 2.147 | 2.155 | 2.155 |
+| **other** (52) | 1.824 / 1.821 / 1.822 | 0.537 | 0.537 | 0.538 |
+| **Σ device + Σ gap** (1,065) | 46.033 / 49.442 / 53.029 | **23.965** | **24.722** | **25.460** |
+
+- **QSA cut vs REBASELINE:** P1 `3.952 ms` vs `7.125 ms` (**−3.173 ms, −44.5%**, ≤ `4.625`; real 8K prefill `4.076 ms` also ≤ `4.625`); P2 `4.700 ms` vs `10.561 ms` (**−5.861 ms, −55.5%**, ≤ `8.061`); P3 `5.434 ms` vs `14.135 ms` (**−8.701 ms, −61.6%**, ≤ `10.635`). Radix top-512 at 500K (with `rank_bf16` from `LONGGATE-NEEDLES-500K-S1`): `QsaTopkDeviceOperation` `2.139 ms` across 10 layers = **`0.214 ms/layer`** (≤ `0.4 ms/layer`).
+- Non-QSA stage deltas vs REBASELINE come from the other `015-QW4-PERF` work now on `main` (GR, GDN, HEAD, MoE, `STREAM-MIXERS` landings); the QSA comparison is the 10-layer QSA stage total.
+
+| QSA op (×10 layers, ms) | 8K P1 | 256K P2 | 500K P3 |
+|:--|--:|--:|--:|
+| `qsa_proj` (1/layer) | 0.848 | 0.849 | 0.848 |
+| `qsa_prep` (1) | 0.167 | 0.166 | 0.166 |
+| `qsa_index_prep` (1) | 0.093 | 0.093 | 0.093 |
+| `qsa_scan` (1) | 0.066 | 0.354 | 0.645 |
+| `qsa_topk` (1) | 1.234 | 1.696 | 2.139 |
+| `qsa_attention_groups` (1) | 0.647 | 0.646 | 0.648 |
+| `qsa_out_gate` (1) | 0.047 | 0.047 | 0.047 |
+| `o_proj` (`DenseStream`, 1) | 0.382 | 0.382 | 0.382 |
+| inter-op gaps | 0.468 | 0.466 | 0.467 |
+| **QSA total** | **3.952** | **4.700** | **5.434** |
+
+#### Constant-fill scaling (8K real prefill, `--position 8192`, ABBAAB campaign)
+
+| Arm (median of 3) | `context_length` | QSA total (ms) | QSA device (ms) | QSA gap (ms) | Δ vs 16K |
+|:--|--:|--:|--:|--:|--:|
+| `A` (`A1/A2/A3`) | 16,384 | 4.076 | 3.608 | 0.468 | — |
+| `B` (`B1/B2/B3`) | 524,288 | 4.081 | 3.613 | 0.468 | **+0.005 ms (+0.131%) — PASS** |
+
+Verified via `uv run --project python python -m ttiom.perf.qsa_constant_fill` (exit `0`, bound ≤ 3%, 80/80 QSA ops attributed and reconciled to `stage_table` within `≤ 0.001 ms`).
+
+#### 512K residency and trace region
+
+- `context_length=524288`, prompt `fill-522240.prompt.json` (522,240 tokens), `max_tokens=1000`, `spec=0`, `qwen4.kv_format=bfp8_b`: `completion_tokens=1000`, `decode_tok_s=38.44`, `prefill_tok_s=1574.4`; `cache_slots=10240`, `resident_experts=10240`, `resident_layers=40.0` (`min 40`) in both prefill and decode; `hot_picks=routed_picks` (prefill `167,116,800`, decode `319,680`), `host_picks=0`, `offline_picks=0`, `evictions=0`, `promotion_failures=0`, `replays=80,919` (`81/step`). The `promotions=10240` are the startup initial placement loads (`promotion_bytes=17,112,760,320 B`, `cache_loaded` at `t=15.95 s`, `4,066 ms` upload; completed before the request was sent); no placement changes during the request.
+- Device memory: `weights 4530.0 MiB`, `kv 5680.9 MiB`, `hook moe 16739.2 MiB`, `activations 1608.8 MiB`, `free_dram 3787.7 MiB`, `trace_region 256.0 MiB`. Dense traces: 82 segments, total `8,134,656 B (7.8 MiB)`, largest `A_1 499,712 B`; vs REBASELINE `trace_used 175.6 MiB` (of `256.0 MiB`) and EXP-QSA-DEPTH allocated `165.47 MiB` (different definitions: per-segment captured bytes here vs backend `device_memory.trace_used`/allocated).
+
+#### Quality and fallback
+
+- Unfused fallback (`qwen4.qsa.fused=false`) vs pre-SWEEP tip `10135ad5`: `ttiom-eval drift` 8K/256 tokens `bitwise equal True`, `mean KL 0.000000`, `agreement 1.0000`, `first difference none`, `rows equal True`.
+- Fused default: `qwen4_qsa_fused` (`qwen4_qsa_fused_long`) PASS; 8K 256-step long suite: `L3_non_tie_min=0.998047` (≥ 99.8%), all-layer `mean=0.958359` (≥ 95%), `min=0.820312` (≥ 80%), `worst_max_abs=1.26264` (≤ 1.50), `worst_cos=0.992226` (≥ 0.99), 100% `verify_topk_exact_set`, within-mode Restore Points bitwise (`30,734` assertions passed).
+- Reduced Reordered Long Gate (`ttiom-eval longgate --level reduced --class reordered --jobs 1`, actual default `qwen4.qsa.fused=true`, `qwen4.qsa.score_fp32=false`): **PASS** (`13/13` budget rules, `256k_s1` 8/8 facts + 2/2 chains, `500k_s1` 8/8 facts `reordered.c.smoke_500k_needles=0`, check (e) `qsa_self_check_pass=true` at 128k and 256k).
+- `qwen4_qsa_state` synthetic top-k (rank-512 ties, masked/sentinels, Exit 3,521, threshold) and `qwen4_qsa_long` Basalt dispatch-threshold tests (2,051/2,052, mixed-session, last partial page, `qsa_select_dispatch_stats`) PASS.
+
+#### Speed, A/B crossover and non-regression
+
+Measured on `776a9e67` (hosts allocated per the user's `beha`/`ttb1` distribution; `--spec 0`, 1 Session, greedy, `qwen4.kv_format=bfp8_b`, `--cores 16 --cap-gib default`). `S2` is cold (three retried single-run windows; the non-cold three-run set agreed: `39.61 / 1862.0 / 139.70 s`). `S3` was run without `--cold` because concurrent-agent jobs and a fullcheck watcher held the quiet-host gate for over 30 min; its three runs were tight (`prefill` 1,575.1 all three, `decode` 38.51–38.52) and machine load/io were low; a cold `S3` cross-check run gave `prefill 1,574.7`, `decode 38.51` median (`rate 38.48`), matching the non-cold set. All other rows are `--cold`, median of 3 runs.
+
+| Workload | Host | REBASELINE decode / prefill / TTFT | Post-QSA decode (range) / prefill / TTFT | Δ decode / prefill / TTFT |
+|:--|:--|:--|:--|:--|
+| **S1** 8K `--spec 0` | `beha` cold | 22.64 tok/s / 1,853.1 / 4.42 s | **40.79** (40.79–40.85) / **1,984.5** / **4.14 s** | **+80.2%** / +7.1% / −6.3% |
+| **S2** 256K `--spec 0` | `ttb1` cold | 21.00 tok/s / 1,712.4 / 151.89 s | **39.60** (39.46–39.63) / **1,861.3** / **139.75 s** | **+88.6%** / +8.7% / −8.0% |
+| **S3** 500K `--spec 0` | `ttb1` non-cold | 19.47 tok/s / 1,463.5 / 356.84 s | **38.51** (38.51–38.52) / **1,575.1** / **331.57 s** | **+97.8%** / +7.6% / −7.1% |
+| **N1** 8K `--spec 3` | `beha` cold | 37.20 tok/s / 1,852.2 / 4.42 s | **59.43** (59.42–59.44) / **1,976.6** / **4.17 s** | **+59.8%** / +6.7% / −5.7% |
+| **N2 (2S)** `batch-speed` | `beha` cold | 39.07 tok/s / TTFT 1.17 s | **71.82** / TTFT **1.019 s** | **+83.8%** / −12.9% |
+| **N2 (4S)** `batch-speed` | `beha` cold | 65.50 tok/s / TTFT 2.02 s | **107.02** / TTFT **1.751 s** | **+63.4%** / −13.3% |
+
+**8K A/B crossover (`ttiom-eval abba --kind speed --rounds 1` × 3 rounds, `beha`, `--cold`, same `build/ttiom` at `776a9e67`):**
+
+| Metric | Arm A (`qwen4.qsa.fused=false`) | Arm B (default `true`) | 3-round gain | Same-arm noise | Beyond noise |
+|:--|--:|--:|--:|--:|:--|
+| `decode_tok_s_median` | 35.416–35.471 (35.44 / 35.46 / 35.47) | 40.775–40.852 (40.81 / 40.82 / 40.85) | **+15.16%** | 0.165% | **true** |
+| `decode_tok_s_rate` | 35.415–35.453 | 40.736–40.781 | **+15.04%** | 0.110% | **true** |
+| `prefill_tok_s` | 1,955.31–1,959.72 | 1,966.54–1,981.55 | +1.07% | 0.504% | **true** |
+
+**Quickcheck (`TTIOM_MODEL` unset, default settings):** `scripts/quickcheck` **PASS** on `ttb1` at Round 3 rebased head `c2fe9b58` (`234 tests`; build `0 s`, host tests `125 s`, device lock wait `0 s`, device tests `109 s`, total `240 s` ≤ 600 s budget; writes `450.6 MiB` ≤ `1024 MiB`, logs `61.2 MiB` ≤ `256 MiB`). `scripts/check-style`: **PASS** (`All checks passed! 282 files already formatted`).
+
+**Commands:**
+```sh
+M=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf
+M_MTP=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4-mtp.gguf
+OUT=$TTIOM_TMP_DIR/qsa-sweep
+# Segment profiles P1/P2/P3 (ttb1)
+TTIOM_MODEL="$M" TTIOM_SEGMENT_PROFILE_ARGS="--mode step --qsa-fused --context 131072 --position 8192 --position-fill jump --out $OUT/P1" \
+  scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^segment_profile_qwen4$' -V
+# P2: --context 262144 --position 258048; P3: --context 524288 --position 520192
+uv run --project python python -m ttiom.perf.segment_report "$OUT/P1" --top 25
+uv run --project python python -m ttiom.perf.stage_table "$OUT/P1" --json > "$OUT/P1/stage_table.json"
+# Constant-fill scaling (ttb1, real 8K prefill ABBAAB: A=16384, B=524288) and per-op attribution
+# Run A1, B1, B2, A2, A3, B3 with --mode step --qsa-fused --position 8192 --position-fill prefill (--context 16384 for A, 524288 for B)
+uv run --project python python -m ttiom.perf.qsa_constant_fill \
+  "$OUT/const/A1" "$OUT/const/B1" "$OUT/const/B2" "$OUT/const/A2" "$OUT/const/A3" "$OUT/const/B3"
+# Speed / batch speed
+uv run --project python ttiom-eval speed --model "$M" --spec 0 --cold --runs 3 --cores 16 --cap-gib default --timeout 1350 --out "$OUT/S1"
+uv run --project python ttiom-eval speed --model "$M_MTP" --spec 3 --cold --runs 3 --cores 16 --cap-gib default --timeout 1350 --out "$OUT/N1"
+uv run --project python ttiom-eval batch-speed --model "$M" --spec 0 --sessions 2,4 --cold --cores 16 --cap-gib default --timeout 1350 --out "$OUT/N2"
+uv run --project python ttiom-eval speed --model "$M" --spec 0 --cold --runs 3 --cores 16 --cap-gib default --timeout 1350 \
+  --set context_length=262144 --ids "$TTIOM_DATA_DIR/eval/fills/fill-260096.prompt.json" --out "$OUT/S2"
+uv run --project python ttiom-eval speed --model "$M" --spec 0 --runs 3 --cores 16 --cap-gib default --timeout 1350 \
+  --set context_length=524288 --ids "$TTIOM_DATA_DIR/eval/fills/fill-522240.prompt.json" --out "$OUT/S3"
+# 8K A/B crossover was run as three single rounds of --rounds 1 (host windows under concurrent-agent load)
+uv run --project python ttiom-eval abba --kind speed --rounds 1 --cold --model "$M" --spec 0 --cores 16 --cap-gib default --timeout 1350 \
+  --a qwen4.qsa.fused=false --b qwen4.qsa.fused=true --out "$OUT/abba-8k-final-r1"
+```
+
 ## Speculative decoding (`014-QW4-MTP/QUALITY-BENCH`)
 
 Epic integration gate measured `2026-12-16` on clean RelWithDebInfo build `37a0a007` (`tt-metal` `e2c005851b`, `qwen4.drafter.head_vocab=98304`, `--cap-gib default` ≈ 46.8 GiB on `ttb1`; `agent_task.py` runs on `beha` with `memory.cap_mib=57344` per Round 1 Q1 a; all other runs on `ttb1`).

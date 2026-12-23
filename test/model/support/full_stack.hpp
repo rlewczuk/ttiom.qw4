@@ -80,7 +80,7 @@ struct FullStackOptions {
     std::optional<std::string> kv_format{};   // qwen4.kv_format likewise
     std::optional<bool> gr_fused{};           // dense::Config::gr_fused; nullopt: Config default (true)
     std::optional<bool> gr_deferred_norm{};   // dense::Config::gr_deferred_norm; nullopt: TTIOM_GR_DEFERRED_NORM == "1"
-    std::optional<bool> qsa_fused{};          // dense::Config::qsa_fused; nullopt: Config default (false)
+    std::optional<bool> qsa_fused{};          // dense::Config::qsa_fused; nullopt: Config default (true)
     std::optional<bool> qsa_score_fp32{};     // dense::Config::qsa_score_fp32; nullopt: TTIOM_QSA_SCORE_FP32 == "1"
     std::optional<std::string> gdn_fuse{};    // dense::Config::gdn_fuse; nullopt: TTIOM_GDN_FUSE or Config default
     bool dense_q8_codes = false;              // dense::Config::dense_q8_codes

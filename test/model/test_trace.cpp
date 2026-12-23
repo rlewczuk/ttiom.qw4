@@ -298,6 +298,10 @@ TEST_SUITE("fast") {
             }
             void step_end() override {}
             bool preserves_fused_path() const override { return true; }
+            bool wants(std::string_view name) const override {
+                return name == ttiom::models::qwen4::kQsaOwnPicks || name == ttiom::models::qwen4::kQsaOwnScores ||
+                       name == "router.logits";
+            }
 
             std::set<int> qsa_picks_layers;
             std::set<int> qsa_scores_layers;

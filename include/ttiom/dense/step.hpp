@@ -59,7 +59,7 @@ struct Config {
     std::string kv_format = "bfp8_b";
     bool gr_fused = true;
     bool gr_deferred_norm = false;
-    bool qsa_fused = false;
+    bool qsa_fused = true;
     bool qsa_score_fp32 = false;
     bool router_fused = true;
     std::string gdn_fuse = "proj,gates,norm";

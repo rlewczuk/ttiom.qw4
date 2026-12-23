@@ -120,8 +120,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"qwen4.gr.fused", Kind::boolean, true},
         // One-pass deferred-norm GR site op (015-QW4-PERF/GR/GR-DEFERRED-NORM; Numeric, requires qwen4.gr.fused=true).
         {"qwen4.gr.deferred_norm", Kind::boolean, false},
-        // Fused QSA decode path (015-QW4-PERF/QSA).
-        {"qwen4.qsa.fused", Kind::boolean, false},
+        // Fused QSA decode path (015-QW4-PERF/QSA/QSA-SWEEP).
+        {"qwen4.qsa.fused", Kind::boolean, true},
         // FP32 QSA scores on the fused decode path (015-QW4-PERF/QSA/QSA-SCORE-FP32; Numeric, requires
         // qwen4.qsa.fused=true).
         {"qwen4.qsa.score_fp32", Kind::boolean, false},

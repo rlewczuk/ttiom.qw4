@@ -899,14 +899,16 @@ TEST_SUITE("config") {
         CHECK_FALSE(qwen_dense({"qwen4.gr.fused=false"}).gr_fused);
         CHECK_FALSE(qwen_dense({}).gr_deferred_norm);
         CHECK(qwen_dense({"qwen4.gr.deferred_norm=true"}).gr_deferred_norm);
-        CHECK_FALSE(qwen_dense({}).qsa_fused);
+        CHECK(qwen_dense({}).qsa_fused);
         CHECK(qwen_dense({"qwen4.qsa.fused=true"}).qsa_fused);
         CHECK_FALSE(qwen_dense({"qwen4.qsa.fused=false"}).qsa_fused);
         CHECK_FALSE(qwen_dense({}).qsa_score_fp32);
+        CHECK(qwen_dense({"qwen4.qsa.score_fp32=true"}).qsa_score_fp32);
         CHECK(qwen_dense({"qwen4.qsa.fused=true", "qwen4.qsa.score_fp32=true"}).qsa_score_fp32);
         CHECK_FALSE(qwen_dense({"qwen4.qsa.fused=true", "qwen4.qsa.score_fp32=false"}).qsa_score_fp32);
         {
-            const ConfigError e = error_of([&] { (void)qwen_dense({"qwen4.qsa.score_fp32=true"}); });
+            const ConfigError e =
+                error_of([&] { (void)qwen_dense({"qwen4.qsa.fused=false", "qwen4.qsa.score_fp32=true"}); });
             CHECK(e.key() == "qwen4.qsa.score_fp32");
             CHECK(std::string(e.what()).find("qwen4.qsa.score_fp32") != std::string::npos);
             CHECK(std::string(e.what()).find("qwen4.qsa.fused") != std::string::npos);

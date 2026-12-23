@@ -740,9 +740,16 @@ TEST_SUITE("host") {
         const ttiom::GgufSet gguf(path);
         const Precision all{.hc = true, .qsa = true, .indexer = true, .router = true};
 
-        // Default config has qsa_fused = false.
+        // Default config has qsa_fused = true (015-QW4-PERF/QSA/QSA-SWEEP).
         {
             const ttiom::dense::Config cfg;
+            CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_fused());
+            CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_score_fp32());
+        }
+        // Disabled by config.qsa_fused = false.
+        {
+            ttiom::dense::Config cfg;
+            cfg.qsa_fused = false;
             CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_fused());
             CHECK_FALSE(ttiom::models::qwen4::Recipe(gguf, cfg, all).qsa_score_fp32());
         }
