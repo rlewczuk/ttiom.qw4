@@ -396,6 +396,45 @@ uv run --project python ttiom-eval abba --kind speed --rounds 1 --cold --model "
   --a qwen4.qsa.fused=false --b qwen4.qsa.fused=true --out "$OUT/abba-8k-final-r1"
 ```
 
+### Fast-path & Fused MoE (`015-QW4-PERF/MOE`)
+
+Closing verification (`docs/perf/exp/261223-MOE-GATE.md`) measured `2026-12-23` on `ttb1` (`P1`, `S1`, `N1` at `ttiom.qw4@bf68c7fd`) and `beha` (paired `ABBA`, `S2`, `S3`, `N2`, paired `U1`/`U2`, 512K 1,000-token residency, and reduced Reordered Long Gate at `ttiom.qw4@b4a36b8f`; `bf68c7fd..b4a36b8f` adds opt-in `COMPACT-DENSE` and test-only fixes with zero default decode change). Settings: `qwen4-35b-a3b-mxfp4.gguf` (and `qwen4-35b-a3b-mxfp4-mtp.gguf` for `N1`, Unsloth `UD-Q4_K_XL` for `U1`/`U2`), `--spec 0`, 1 Session, greedy, `qwen4.kv_format=bfp8_b`, all defaults on (`moe.fast_path=true`, `moe.fused_experts=true`, `qwen4.router.fused=true`, `qwen4.shared_expert.layout=concurrent`), `--cores 16 --cap-gib default` (`--cap-gib 46` for `U1`/`U2`). Baselines: `261217-REBASELINE.md` (`85a1d0bb`) and Long Gate `9fc39965225d-e64ad2bb`.
+
+#### Post-MoE 8K `P1` stage table (`ttb1`, `segment_profile_qwen4 --mode step --context 131072 --position 8192 --position-fill jump`)
+
+| Stage / Group | `REBASELINE` Ops | `REBASELINE` Total ms | Post-MoE Ops | Post-MoE Device ms | Post-MoE Gap ms | Post-MoE Total ms (Share) | Δ Total ms |
+|:--|--:|--:|--:|--:|--:|--:|--:|
+| **MoE** (`router` + `moe_hot`, incl. concurrent `shared_expert`) | 1,320 | 12.475 (27.1%) | **160** | **4.757** | **0.540** | **5.297** (20.6%) | **−7.178 ms (−57.5%)** |
+| &nbsp;&nbsp;`router` (`RouterProj` + `RouteTopk`) | 240 | 2.198 | 80 | 1.000 | 0.189 | 1.190 (4.6%) | −1.008 ms |
+| &nbsp;&nbsp;`moe_hot` (`ExpertGateUp` + `ExpertDownWithShared`) | 640 | 6.547 | 80 | 3.756 | 0.350 | 4.107 (16.0%) | −2.440 ms |
+| &nbsp;&nbsp;`shared_expert` (folded into `ExpertDownWithShared`) | 440 | 3.730 | **0** | 0.000 | 0.000 | **0.000** (0.0%) | −3.730 ms |
+| **GR** | 1,520 | 14.066 (30.6%) | 242 | 3.460 | 0.506 | 3.966 (15.5%) | −10.100 ms |
+| **GDN** (`gdn`) | 420 | 8.018 (17.4%) | 90 | 5.744 | 0.654 | 6.398 (24.9%) | −1.620 ms |
+| **QSA** (`qsa`) | 1,210 | 7.125 (15.5%) | 1,190 | 6.007 | 1.299 | 7.306 (28.5%) | +0.181 ms |
+| **head** (`head`) | 17 | 2.524 (5.5%) | 1 | 2.130 | 0.016 | 2.146 (8.4%) | −0.378 ms |
+| **other** (`engram`, `final_mix`, `embed`, `demb`, `dpos`; `moe_combine` eliminated) | 215 | 1.824 (4.0%) | 52 | 0.512 | 0.033 | 0.544 (2.1%) | −1.280 ms |
+| **Σ device + Σ gap** | **4,702** | **46.033** | **1,735** | **22.610** | **3.047** | **25.657** | **−20.376 ms (−44.3%)** |
+| **Profiler-off step wall** | — | 44.124 ms | — | — | — | **24.399 ms** | **−19.725 ms (−44.7%)** |
+
+- Meets MoE stage thresholds (device `4.757 ms ≤ 4.9 ms`, total incl. gaps `5.297 ms ≤ 5.4 ms`; `−8.139 ms` combined with eliminated `moe_combine` `0.961 → 0.000 ms`).
+
+#### Per-depth decode tok/s, paired `ABBA`, `UD-Q4_K_XL`, and non-regression (median of 3 cold runs)
+
+| Workload | Host | `REBASELINE` (`85a1d0bb`) | Post-MoE Decode (range) | Δ Decode | Post-MoE Prefill / TTFT | `fast_layers` / `replays` / `readbacks` |
+|:--|:--|--:|:--|--:|:--|:--|
+| **S1** (8K, `--spec 0`) | `ttb1` | 22.64 tok/s | **47.57 tok/s** (p50 20.99 ms) | **+110.1%** | 2,052.1 / 3.99 s | `40.0` / `2.0` / `1.00` (520 B) |
+| **S2** (256K, `--spec 0`) | `beha` | 21.00 tok/s | **45.02 tok/s** (45.02–45.04) | **+114.4%** | 1,813.4 / 143.43 s | `40.0` / `2.0` / `1.00` (520 B) |
+| **S3** (500K, `--spec 0`) | `beha` | 19.47 tok/s | **44.55 tok/s** (44.50–44.65) | **+128.8%** | 1,565.6 / 333.57 s | `40.0` / `2.0` / `1.00` (520 B) |
+| **ABBA 8K** (`85a1d0bb` vs `b4a36b8f`, 2 rounds) | `beha` | 22.60 tok/s | **47.52 tok/s** | **+110.3%** (noise 0.06%, `beyond_noise: true`) | 1,973.3 (+10.1%) | `40.0` / `2.0` / `1.00` |
+| **U1** (`UD-Q4_K_XL` 8K, `--cap-gib 46`) | `beha` | 19.28 tok/s *(paired)* / 19.34 *(ttb1)* | **27.70 tok/s** (27.69–27.70) | **+43.7%** *(paired)* | 812.3 / 10.09 s | `0.0` / `81.0` / `41.00` |
+| **U2** (`UD-Q4_K_XL` 256K, `--cap-gib 46`) | `beha` | 17.92 tok/s *(paired)* / 17.95 *(ttb1)* | **26.97 tok/s** (26.95–26.99) | **+50.5%** *(paired)* | 825.7 / 315.02 s | `0.0` / `81.0` / `41.00` |
+| **N1** (8K, `--spec 3`, `M_MTP`) | `ttb1` | 37.20 tok/s | **61.78 tok/s** (accept 2.60) | **+66.1%** | 2,042.1 / 4.01 s | `40.0` / `49.53` / `1.01` |
+| **N2 (2S)** (`batch-speed`, `--spec 0`) | `beha` | 39.07 tok/s | **81.43 tok/s** (81.41–81.51) | **+108.4%** | — / 1.0 s (−14.5%) | — |
+| **N2 (4S)** (`batch-speed`, `--spec 0`) | `beha` | 65.50 tok/s | **117.48 tok/s** (117.42–117.50) | **+79.4%** | — / 1.8 s (−10.9%) | — |
+
+- **512K residency & trace headroom (`beha`, `context_length=524288`, `fill-522240.prompt.json`, 1,000 decode tokens, default `tiered` policy, `bfp8_b` KV):** `completion_tokens = 1,000`, `44.48 tok/s`, `cache_slots = 10,240`, `resident_experts = 10,240`, `resident_layers = 40.0` (`min = 40`), `fast_layers = 40.0`, `167,436,480 / 167,436,480` Hot (`100.0%`), `0` evictions, `0` promotion failures, `0` post-load placement changes, `trace_used = 27.8 MiB` (of `256.0 MiB`), and **`2,811.6 MiB`** contiguous `free_dram` headroom (`39.3 MiB` trace at `--spec 3` on `ttb1`; `33.7 MiB` at `512K + --spec 3` in `qwen4_fast_path_512k_spec3`).
+- **Quality & fallback:** Exact-only 256-token greedy drift (`moe.fast_path=true` vs `false`, Reordered toggles off) is bitwise identical (`mean KL 0.000000`, `agreement 1.0000`) at 8K and 256K (`beha`). With all defaults on, `ttiom-eval longgate --level reduced --class reordered` passes **13 / 13** budget rules on `beha`. Post-request `UsageProfile` (`82,048 B`) and per-Session counters over 1,000 tokens are byte-identical between `moe.fast_path=true` and `false`. `ttiom-eval spec-identity` (`9/9 IDENTICAL`), `ttiom-eval repro` (`identical`), and `moe.reproducible_tier=host` (`fast_layers = 0.0`) all pass.
+
 ## Speculative decoding (`014-QW4-MTP/QUALITY-BENCH`)
 
 Epic integration gate measured `2026-12-16` on clean RelWithDebInfo build `37a0a007` (`tt-metal` `e2c005851b`, `qwen4.drafter.head_vocab=98304`, `--cap-gib default` ≈ 46.8 GiB on `ttb1`; `agent_task.py` runs on `beha` with `memory.cap_mib=57344` per Round 1 Q1 a; all other runs on `ttb1`).
