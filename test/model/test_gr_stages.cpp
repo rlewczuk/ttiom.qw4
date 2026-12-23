@@ -499,6 +499,13 @@ TEST_CASE(
             CHECK(met.rel_l2 <= max_rel_l2);
         };
 
+    const auto write_shared_y = [](t::StepContext& ctx, q::Buffers& buf, const t::HostTensor<float>& sy) {
+        ctx.write(buf.shared_y, sy);
+        if (buf.shared_y_l1.has_value() && buf.handoff.shared_y_writes_l1) {
+            ttnn::to_memory_config(buf.shared_y, buf.shared_y_l1->memory_config(), std::nullopt, *buf.shared_y_l1);
+        }
+    };
+
     // 1. All 4 decode-shape fused site classes with points == nullptr at M_live = 1..4:
     //    - Layer 0: NormOnly -> gr_down -> gr_up_mix
     //    - Layer 0 FFN -> Layer 1 Engram: WriteOnlyFfnCombine -> DRAM streams (+ engram) -> gr_read_attn(1) NormOnly
@@ -587,7 +594,7 @@ TEST_CASE(
                 ctx0.write(b.streams, "in");
                 ctx0.write(b.attn_y, "attn.y");
                 ctx0.write(b.routed, "routed.out");
-                ctx0.write(b.shared_y, sy0);
+                write_shared_y(ctx0, b, sy0);
             };
             seed_l0();
             run_l0_l1_engram();
@@ -617,7 +624,7 @@ TEST_CASE(
                 ctx1.write(b.streams, l1_in);
                 ctx1.write(b.attn_y, "attn.y");
                 ctx1.write(b.routed, "routed.out");
-                ctx1.write(b.shared_y, sy1);
+                write_shared_y(ctx1, b, sy1);
             };
             seed_l12();
             run_l1_to_l2();
@@ -650,7 +657,7 @@ TEST_CASE(
                 ctx39.write(b.streams, "mid");
                 ctx39.write(b.attn_y, zero_y);
                 ctx39.write(b.routed, "routed.out");
-                ctx39.write(b.shared_y, sy39);
+                write_shared_y(ctx39, b, sy39);
             };
             seed_l39();
             run_l39_to_final();
@@ -704,7 +711,7 @@ TEST_CASE(
             c.write(bb.attn_y, zero_y);
             ss.gr_write_attn->run(39);
             ss.gr_read_ffn->run(39);
-            c.write(bb.shared_y, sy39);
+            write_shared_y(c, bb, sy39);
             c.write(bb.ffn_y, zero_y);
             c.program.segment_h(c.driver.hooks(t::kDecodeR));
             c.driver.env(t::kDecodeR).points = saved_points;
@@ -740,7 +747,7 @@ TEST_CASE(
             q::Buffers& bb = c.program.buffers();
             c.write(bb.mid, "mid");
             c.write(bb.ffn_post, "ffn.post", t::post_map());
-            c.write(bb.shared_y, sy39);
+            write_shared_y(c, bb, sy39);
             c.program.ffn_tail_last(c.driver.hooks(t::kDecodeR));
         });
         check_close("ffn.y fallback", got.at("ffn.y").values, d39.golden().rows(39, "ffn.y", 10, 2), 1e-2);
