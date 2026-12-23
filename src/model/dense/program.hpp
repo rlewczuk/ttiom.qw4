@@ -74,8 +74,9 @@ public:
     }
     int head_row() const { return head_row_; }
     void segment_a(int layer, dense::SegmentHooks&);
-    // Fused fast-path capture body: the layer's prefix with the fast router, then segment B at variant 1.
-    void segment_ab(int layer, dense::SegmentHooks&);
+    // Fused fast-path capture body: the layer's prefix with the fast router, then segment B at compact `variant`
+    // (1..5).
+    void segment_ab(int layer, dense::SegmentHooks&, int variant = 1);
     void segment_b(int layer, dense::SegmentHooks&);
     // Split B_L for non-replayed chunk steps: shared_expert reads only ffn_x and writes shared_y, so it can enqueue
     // before host routing while moe_hot enqueues after moe.route writes the Hot pick tables.
@@ -110,7 +111,7 @@ private:
     bool qsa_layer(int layer) const;
     void ffn_tail(int layer, dense::SegmentHooks&);  // layer's, in segment A of the next layer or H
     void ffn_tail_impl(int layer, dense::SegmentHooks&, bool fast);
-    void segment_prefix(int layer, bool fast, dense::SegmentHooks&);
+    void segment_prefix(int layer, bool fast, dense::SegmentHooks&, bool run_dpos_at_0 = true);
 
     dense::ShapeEnv& shape_;  // the Runtime's per-step fields; env_.shape refers to it
     Recipe& recipe_;

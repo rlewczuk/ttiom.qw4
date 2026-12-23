@@ -255,14 +255,14 @@ void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(la
 
 void Program::ffn_tail_fast(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(layer, hooks, /*fast=*/true); }
 
-void Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks) {
+void Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks, bool run_dpos_at_0) {
     if (layer == 0) {
         if (fast && env_.R == dense::kDecodeRows) {
             if (device_embedding_ != nullptr) {
                 ZoneScopedN("ttiom.stage.demb");
                 device_embedding_->lookup(tables_.tensor("token_ids"), b_.e0);
             }
-            {
+            if (run_dpos_at_0) {
                 ZoneScopedN("ttiom.stage.dpos");
                 run_dpos();
             }
@@ -326,18 +326,20 @@ void Program::segment_a(int layer, dense::SegmentHooks& hooks) {
     segment_prefix(layer, /*fast=*/false, hooks);
 }
 
-void Program::segment_ab(int layer, dense::SegmentHooks& hooks) {
-    // AB_L / U_L0 / U_rest only replay for 1-row decode; bind m_live = 1 during both capture and eager runs without
-    // mutating shape_.rows.
+void Program::segment_ab(int layer, dense::SegmentHooks& hooks, int variant) {
+    // AB_L(variant) replays for 1..16-row decode/Verify steps; bind m_live = cap(variant) during capture and eager
+    // runs without mutating shape_.rows. Q4_DPOS only runs at variant == 1 (1-row decode).
+    const int v = variant >= 1 ? variant : 1;
     const std::optional<int> saved = env_.live_rows_override;
     struct Restore {
         std::optional<int>& slot;
         std::optional<int> prev;
         ~Restore() { slot = prev; }
     } restore{env_.live_rows_override, saved};
-    env_.live_rows_override = 1;
-    segment_prefix(layer, /*fast=*/true, hooks);
-    shape_.variant = 1;
+    env_.live_rows_override = dense::fast_path_cap(v);
+    shape_.variant = v;
+    segment_prefix(layer, /*fast=*/true, hooks, /*run_dpos_at_0=*/v == 1);
+    shape_.variant = v;
     segment_b(layer, hooks);
 }
 

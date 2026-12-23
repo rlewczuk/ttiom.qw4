@@ -326,7 +326,7 @@ TEST_CASE("SLOT-MAP: eligibility predicates and dirty-checked 164 B writes") {
         CHECK(t2.class_writes[static_cast<std::size_t>(ttiom::perf::Write::p)] == 0);
         CHECK(t2.fast_layers_sum == 37);
 
-        // Step 3: 2-row Decode (rows != 1) -> eligibility drops to all 0s, 1 eligibility write (164 B).
+        // Step 3: 2-row Decode with hot_variants == 2 (only G=8, needs G=16 -> variant 2) -> ineligible (164 B).
         const auto b3 = bd.totals();
         d.run(Mode::Decode, 2, 2);
         const auto t3 = bd.totals() - b3;
@@ -348,15 +348,78 @@ TEST_CASE("SLOT-MAP: eligibility predicates and dirty-checked 164 B writes") {
         d.run(Mode::Score, 5, 1);
         CHECK(rig.world.eligibility_writes.empty());
 
-        // Step 6: 1-row Verify via per-row modes -> ineligible, 0 writes.
+        // Step 6: 1-row Verify via per-row modes -> eligible (flips to 37 fast layers, 1 write of 164 B).
         d.run_rows({Row{.session = 0, .pos = 6, .mode = Mode::Verify}});
         rig.step->commit(0, 1);
-        CHECK(rig.world.eligibility_writes.empty());
-
-        // Step 7: 1-row Decode via per-row modes -> flips back to 37 fast layers (1 write of 164 B).
-        d.run_rows({Row{.session = 0, .pos = 7, .mode = Mode::Decode}});
         REQUIRE(rig.world.eligibility_writes.size() == 1);
         CHECK(rig.step->fast_layer(0));
+
+        // Step 7: 1-row Decode via per-row modes -> already 37 fast layers (0 eligibility writes).
+        rig.world.eligibility_writes.clear();
+        d.run_rows({Row{.session = 0, .pos = 7, .mode = Mode::Decode}});
+        CHECK(rig.world.eligibility_writes.empty());
+        CHECK(rig.step->fast_layer(0));
+    }
+
+    SUBCASE("MULTI-ROW: 1..16 Decode/Verify eligible with variant gating; >16, Prefill, Score, mixed ineligible") {
+        ttiom::perf::Breakdown bd;
+        MoeOptions opts;
+        opts.fast_path = true;
+        opts.breakdown = &bd;
+        // All 40 layers have 256 slots; layers 0..38 have all 5 compact buckets (variants=6), layer 39 has 3 (G=8,16).
+        SlotMapRig rig(uniform(kExperts256), opts, 6);
+        rig.world.hot_variants_of = [](int l) { return l == 39 ? 3 : 6; };
+        Driver d = rig.driver();
+
+        // 2-row Decode (variant 2, G=16): all 40 layers have variants > 2.
+        d.run(Mode::Decode, 0, 2);
+        CHECK(rig.step->fast_layer(0));
+        CHECK(rig.step->fast_layer(39));
+
+        // 4-row Verify (variant 3, G=32): layers 0..38 have variants > 3, layer 39 (variants=3) is ineligible.
+        d.run_rows({
+            Row{.session = 0, .pos = 2, .mode = Mode::Verify},
+            Row{.session = 0, .pos = 3, .mode = Mode::Verify},
+            Row{.session = 0, .pos = 4, .mode = Mode::Verify},
+            Row{.session = 0, .pos = 5, .mode = Mode::Verify},
+        });
+        rig.step->commit(0, 2);
+        CHECK(rig.step->fast_layer(0));
+        CHECK(rig.step->fast_layer(38));
+        CHECK_FALSE(rig.step->fast_layer(39));
+
+        // 16-row Decode (variant 5, G=128): layers 0..38 eligible, layer 39 ineligible.
+        d.run(Mode::Decode, 6, 16);
+        CHECK(rig.step->fast_layer(0));
+        CHECK(rig.step->fast_layer(38));
+        CHECK_FALSE(rig.step->fast_layer(39));
+
+        // 17-row Decode (> 16): all layers ineligible.
+        d.run(Mode::Decode, 22, 17);
+        CHECK_FALSE(rig.step->fast_layer(0));
+
+        // Mixed Decode + Verify (<= 16): eligible.
+        d.run_rows({
+            Row{.session = 0, .pos = 39, .mode = Mode::Decode},
+            Row{.session = 1, .pos = 1, .mode = Mode::Verify},
+            Row{.session = 1, .pos = 2, .mode = Mode::Verify},
+        });
+        rig.step->commit(1, 1);
+        CHECK(rig.step->fast_layer(0));
+
+        // Mixed Decode + Prefill: ineligible.
+        d.run_rows({
+            Row{.session = 0, .pos = 40, .mode = Mode::Decode},
+            Row{.session = 1, .pos = 3, .mode = Mode::Prefill},
+        });
+        CHECK_FALSE(rig.step->fast_layer(0));
+
+        // Mixed Decode + Score: ineligible.
+        d.run_rows({
+            Row{.session = 0, .pos = 41, .mode = Mode::Decode},
+            Row{.session = 1, .pos = 4, .mode = Mode::Score},
+        });
+        CHECK_FALSE(rig.step->fast_layer(0));
     }
 
     SUBCASE("all_cold (moe.reproducible_tier=host) forces eligibility 0 and fast_layers 0") {

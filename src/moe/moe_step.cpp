@@ -43,8 +43,10 @@ constexpr std::size_t kSlotMapRowBytes = static_cast<std::size_t>(kSlotMapExpert
 constexpr std::size_t kEligibilityBytes = static_cast<std::size_t>(kSlotMapLayers) * sizeof(std::uint32_t);
 constexpr std::size_t kPicksOutWords = 16;
 constexpr std::size_t kPicksRecordBytes = kPicksOutWords * sizeof(std::uint32_t);  // 64 B per (layer, row)
-constexpr std::size_t kPicksHostBytes = static_cast<std::size_t>(kBackboneLayers) * kPicksRecordBytes;  // 2,560 B
-constexpr std::size_t kPicksPerRecord = 8;  // route_topk's 8 (expert_id, slot, fp32 weight) entries
+constexpr std::size_t kPicksHostBytes = static_cast<std::size_t>(kBackboneLayers) *
+                                        static_cast<std::size_t>(dense::kMaxFastPathRows) *
+                                        kPicksRecordBytes;  // 40 * 16 * 64 = 40,960 B
+constexpr std::size_t kPicksPerRecord = 8;                  // route_topk's 8 (expert_id, slot, fp32 weight) entries
 
 // Decodes one 64 B route_topk picks record: 8 expert ids (u16) at byte 0, then 8 fp32 weights at byte 32.
 void decode_picks_record(
@@ -215,18 +217,21 @@ struct MoeStep::Impl {
     std::array<std::uint16_t, kSlotMapExperts> slot_map_row{};
     std::vector<int> pending_evict_layers;
     std::atomic<bool> initial_load_done{false};
-    // Fast-path picks (PICK-ACCOUNTING): two 40 × 64 B host landing buffers alternate; the pending record's metadata
-    // and the deferred Swap Tick of picks observed outside a step tick.
+    // Fast-path picks (PICK-ACCOUNTING, MULTI-ROW): two 40 × 16 × 64 B host landing buffers alternate; the pending
+    // record's per-row metadata and the deferred Swap Tick of picks observed outside a step tick.
     std::array<std::vector<std::byte>, 2> picks_buffers;
     int picks_buffer_next = 0;
     struct PendingPicks {
         bool active = false;
         std::uint64_t mask = 0;
-        int session_index = 0;
-        std::uint32_t request_number = 0;
-        std::uint64_t pos = 0;
-        placement::Phase phase = placement::Phase::decode;
-        std::uint32_t tokens = 1;
+        std::size_t rows = 0;
+        int m_live_cap = 1;
+        bool for_verify = false;
+        std::array<std::int32_t, dense::kMaxFastPathRows> row_session{};
+        std::array<std::uint32_t, dense::kMaxFastPathRows> row_number{};
+        std::array<std::uint64_t, dense::kMaxFastPathRows> row_pos{};
+        std::array<placement::Phase, dense::kMaxFastPathRows> row_phase{};
+        std::array<std::uint8_t, dense::kMaxFastPathRows> row_verify{};
         std::vector<std::byte>* buffer = nullptr;
         bool landed = false;
     } pending_picks;
@@ -477,11 +482,11 @@ struct MoeStep::Impl {
         picks_buffers[1].assign(kPicksHostBytes, std::byte{0});
         drafter_picks_buffers[0].assign(kPicksRecordBytes, std::byte{0});
         drafter_picks_buffers[1].assign(kPicksRecordBytes, std::byte{0});
-        const auto picks_k = static_cast<std::size_t>(dims.picks);
-        picks_experts.resize(picks_k);
-        picks_weights.resize(picks_k);
-        picks_on_device.assign(picks_k, 1U);
-        picks_tiers.assign(picks_k, placement::Tier::device);
+        const auto picks_max = static_cast<std::size_t>(dense::kMaxFastPathRows) * static_cast<std::size_t>(dims.picks);
+        picks_experts.resize(picks_max);
+        picks_weights.resize(picks_max);
+        picks_on_device.assign(picks_max, 1U);
+        picks_tiers.assign(picks_max, placement::Tier::device);
         hot = backend->make_hot(chunk_tokens);
         cold = backend->make_cold(sweep_tokens);
         // Before the budget: the extra Hot sums come out of the free DRAM it measures (§ 4.4).
@@ -860,10 +865,15 @@ struct MoeStep::Impl {
     }
 
     void sync_slot_map_and_eligibility(moe::CacheSeam& c, const dense::Step& s) {
-        const dense::Mode row0_mode = !s.modes.empty() ? s.modes[0] : s.mode;
+        bool all_decode_or_verify = step_rows >= 1 && step_rows <= static_cast<std::size_t>(dense::kMaxFastPathRows);
+        for (std::size_t i = 0; i < step_rows && all_decode_or_verify; ++i) {
+            const dense::Mode m = !s.modes.empty() ? s.modes[i] : s.mode;
+            all_decode_or_verify = (m == dense::Mode::Decode || m == dense::Mode::Verify);
+        }
         const bool step_eligible = options.fast_path && !options.all_cold &&
-                                   options.skip.candidates == SkipCandidates::off && row0_mode == dense::Mode::Decode &&
-                                   step_rows == 1 && dims.experts <= kSlotMapExperts;
+                                   options.skip.candidates == SkipCandidates::off && all_decode_or_verify &&
+                                   dims.experts <= kSlotMapExperts;
+        const int fast_v = step_eligible ? dense::fast_path_variant(static_cast<int>(step_rows)) : 1;
         std::uint64_t full_layers = 0;
         std::uint64_t total_experts = 0;
         std::uint64_t fast_count = 0;
@@ -916,7 +926,7 @@ struct MoeStep::Impl {
             }
             if (l < kBackboneLayers) {
                 const bool eligible = step_eligible && placement.slots[static_cast<std::size_t>(l)] == dims.experts &&
-                                      all_mapped && hot->variants(l) > 1;
+                                      all_mapped && hot->variants(l) > fast_v;
                 eligibility[static_cast<std::size_t>(l)] = eligible ? 1U : 0U;
                 if (eligible) {
                     ++fast_count;
@@ -1640,7 +1650,7 @@ struct MoeStep::Impl {
         write_cold_rows(decode_rows, 1, 0, /*any=*/false);
     }
 
-    std::optional<dense::FastPathBindings> fast_path_bindings(int layer) const {
+    std::optional<dense::FastPathBindings> fast_path_bindings(int layer, int variant = 1) const {
         if (!hot || !work) {
             return std::nullopt;
         }
@@ -1652,23 +1662,23 @@ struct MoeStep::Impl {
                 "MoeStep::fast_path_bindings: layer " + std::to_string(layer) + " outside 0.." +
                 std::to_string(dims.layers - 1));
         }
-        if (!options.fast_path) {
+        if (!options.fast_path || variant < 1 || variant > 5) {
             return std::nullopt;
         }
         const auto idx = static_cast<std::size_t>(layer);
         if (idx >= placement.slots.size() || placement.slots[idx] != dims.experts) {
             return std::nullopt;
         }
-        if (hot->variants(layer) <= 1) {
+        if (hot->variants(layer) <= variant) {
             return std::nullopt;
         }
         const ttnn::Tensor* slot_map = work->slot_map();
         const ttnn::Tensor* eligibility = work->eligibility();
-        const ttnn::Tensor* picks_out = work->picks_out();
+        const ttnn::Tensor* picks_out = work->picks_out(dense::fast_path_cap(variant));
         if (slot_map == nullptr || eligibility == nullptr || picks_out == nullptr) {
             return std::nullopt;
         }
-        std::optional<ops::RouteTopkBTable> b_table = hot->compact_table(layer, 1);
+        std::optional<ops::RouteTopkBTable> b_table = hot->compact_table(layer, variant);
         if (!b_table.has_value()) {
             return std::nullopt;
         }
@@ -2430,30 +2440,38 @@ struct MoeStep::Impl {
         perf::count_stream(bd(), n);
     }
 
-    // Fast-path picks (PICK-ACCOUNTING): one non-blocking D2H after segment H; the pending record's metadata comes
-    // from the step's row 0, and the seam supports 1-row steps only (MULTI-ROW scales it). A still-active pending
-    // record is consumed first so no copy overwrites unconsumed bytes.
+    // Fast-path picks (PICK-ACCOUNTING, MULTI-ROW): one non-blocking D2H after segment H for 1..16 live rows; a
+    // still-active pending record is consumed first so no copy overwrites unconsumed bytes.
     void enqueue_picks(std::uint64_t mask) {
         if (mask == 0 || !work) {
             return;
         }
-        if (step_rows != 1) {
+        if (step_rows == 0 || step_rows > static_cast<std::size_t>(dense::kMaxFastPathRows)) {
             throw std::logic_error(
-                "MoeStep::enqueue_picks: Fast-path picks need a 1-row step, not " + std::to_string(step_rows) +
-                " rows");
+                "MoeStep::enqueue_picks: Fast-path picks need 1.." + std::to_string(dense::kMaxFastPathRows) +
+                " rows, not " + std::to_string(step_rows));
         }
         if (pending_picks.active) {
             consume_pending(false);
         }
+        const int variant = dense::fast_path_variant(static_cast<int>(step_rows));
+        const int cap = dense::fast_path_cap(variant);
+        const std::size_t copy_bytes =
+            static_cast<std::size_t>(kBackboneLayers) * static_cast<std::size_t>(cap) * kPicksRecordBytes;
         PendingPicks p;
         p.mask = mask;
-        p.session_index = row_session.empty() ? 0 : row_session[0];
-        p.request_number = row_number.empty() ? 0 : row_number[0];
-        p.pos = row_pos.empty() ? 0 : row_pos[0];
-        p.phase = row_phase.empty() ? placement::Phase::decode : row_phase[0];
-        p.tokens = step_rows > 0 ? static_cast<std::uint32_t>(step_rows) : 1U;
+        p.rows = step_rows;
+        p.m_live_cap = cap;
+        p.for_verify = verify.active;
+        for (std::size_t r = 0; r < step_rows; ++r) {
+            p.row_session[r] = r < row_session.size() ? row_session[r] : 0;
+            p.row_number[r] = r < row_number.size() ? row_number[r] : 0;
+            p.row_pos[r] = r < row_pos.size() ? row_pos[r] : 0;
+            p.row_phase[r] = r < row_phase.size() ? row_phase[r] : placement::Phase::decode;
+            p.row_verify[r] = r < row_verify.size() ? row_verify[r] : 0;
+        }
         p.buffer = &picks_buffers[static_cast<std::size_t>(picks_buffer_next)];
-        if (!work->copy_picks_out(*p.buffer)) {
+        if (!work->copy_picks_out(std::span<std::byte>(*p.buffer).first(copy_bytes), cap)) {
             return;
         }
         p.active = true;
@@ -2470,58 +2488,176 @@ struct MoeStep::Impl {
         }
     }
 
-    // Consumes the pending picks into observe, UsageProfile::count, the Session and total counters and the trace;
-    // synchronizes CQ0 only when cq0_finished() has not reported its Finish. The Swap Tick of picks observed outside
-    // a step tick is owed to tick() or a boundary drain (run_deferred_tick).
-    void consume_pending(bool run_deferred_tick) {
-        if (pending_picks.active) {
-            const PendingPicks p = pending_picks;
-            pending_picks.active = false;
-            if (!p.landed) {
-                work->wait_device();
+    // Materializes pending Verify-step picks into `verify` (for Verify rows) and immediately attributes any
+    // non-verify Decode rows in a mixed batch, matching host-path route() + commit_verify() semantics identically.
+    void materialize_verify_picks() {
+        if (!pending_picks.active || !pending_picks.for_verify) {
+            return;
+        }
+        const PendingPicks p = pending_picks;
+        pending_picks.active = false;
+        if (!p.landed) {
+            work->wait_device();
+        }
+        const std::size_t k = std::min<std::size_t>(dims.picks, kPicksPerRecord);
+        const std::size_t layers = std::min<std::size_t>(dims.layers, kBackboneLayers);
+        const std::size_t stride = static_cast<std::size_t>(p.m_live_cap);
+        for (std::size_t l = 0; l < layers; ++l) {
+            if ((p.mask & (std::uint64_t{1} << l)) == 0) {
+                continue;
             }
-            const std::size_t k = std::min<std::size_t>(dims.picks, kPicksPerRecord);
-            const std::size_t layers = std::min<std::size_t>(dims.layers, kBackboneLayers);
-            bool any = false;
-            for (std::size_t l = 0; l < layers; ++l) {
-                if ((p.mask & (std::uint64_t{1} << l)) == 0) {
-                    continue;
+            verify.routed_layer[l] = 1;
+            verify.nv_number.clear();
+            verify.nv_pos.clear();
+            verify.nv_phase.clear();
+            verify.nv_experts.clear();
+            verify.nv_weights.clear();
+            verify.nv_on_device.clear();
+            verify.nv_tiers.clear();
+            for (std::size_t r = 0; r < p.rows; ++r) {
+                const std::byte* rec = p.buffer->data() + (((l * stride) + r) * kPicksRecordBytes);
+                const auto exp_span = std::span<placement::Expert>(picks_experts).subspan(r * k, k);
+                const auto wt_span = std::span<float>(picks_weights).subspan(r * k, k);
+                decode_picks_record(rec, k, exp_span, wt_span);
+                if (p.row_verify[r] != 0) {
+                    const std::size_t off = ((l * step_rows) + r) * static_cast<std::size_t>(dims.picks);
+                    std::copy(
+                        exp_span.begin(), exp_span.end(), verify.experts.begin() + static_cast<std::ptrdiff_t>(off));
+                    std::copy(
+                        wt_span.begin(), wt_span.end(), verify.weights.begin() + static_cast<std::ptrdiff_t>(off));
+                    std::fill_n(verify.on_device.begin() + static_cast<std::ptrdiff_t>(off), k, std::uint8_t{1});
+                    std::fill_n(verify.tiers.begin() + static_cast<std::ptrdiff_t>(off), k, placement::Tier::device);
+                    const int s_idx = p.row_session[r];
+                    if (s_idx >= 0 && static_cast<std::size_t>(s_idx) < verify.sessions.size()) {
+                        VerifySession& vs = verify.sessions[static_cast<std::size_t>(s_idx)];
+                        if (vs.active) {
+                            const int local_r = static_cast<int>(r) - vs.first_row;
+                            if (local_r >= 0 && static_cast<std::size_t>(local_r) < vs.row_counters.size()) {
+                                vs.row_counters[static_cast<std::size_t>(local_r)].routed_picks += k;
+                                vs.row_counters[static_cast<std::size_t>(local_r)].hot_picks += k;
+                            }
+                        }
+                    }
+                } else {
+                    verify.nv_number.push_back(p.row_number[r]);
+                    verify.nv_pos.push_back(p.row_pos[r]);
+                    verify.nv_phase.push_back(p.row_phase[r]);
+                    verify.nv_experts.insert(verify.nv_experts.end(), exp_span.begin(), exp_span.end());
+                    verify.nv_weights.insert(verify.nv_weights.end(), wt_span.begin(), wt_span.end());
+                    verify.nv_on_device.insert(verify.nv_on_device.end(), k, std::uint8_t{1});
+                    verify.nv_tiers.insert(verify.nv_tiers.end(), k, placement::Tier::device);
+                    const int s_idx = p.row_session[r];
+                    if (s_idx >= 0 && static_cast<std::size_t>(s_idx) < sessions.size()) {
+                        MoeCounters& sc = sessions[static_cast<std::size_t>(s_idx)].counters;
+                        sc.routed_picks += k;
+                        sc.hot_picks += k;
+                    }
+                    counters.routed_picks += k;
+                    counters.hot_picks += k;
                 }
-                any = true;
-                const std::byte* rec = p.buffer->data() + (l * kPicksRecordBytes);
-                decode_picks_record(
-                    rec,
-                    k,
-                    std::span<placement::Expert>(picks_experts).first(k),
-                    std::span<float>(picks_weights).first(k));
-                const placement::LayerStep ls{
-                    .session = p.request_number,
-                    .phase = p.phase,
-                    .pos = p.pos,
-                    .tokens = p.tokens,
+            }
+            const std::size_t nv = verify.nv_number.size();
+            if (nv > 0) {
+                placement::LayerStep ls{
+                    .session = verify.nv_number[0],
+                    .phase = verify.nv_phase[0],
+                    .pos = verify.nv_pos[0],
+                    .tokens = static_cast<std::uint32_t>(nv),
                     .layer = static_cast<std::uint16_t>(l),
-                    .experts = std::span<const placement::Expert>(picks_experts).first(k),
-                    .weights = std::span<const float>(picks_weights).first(k),
-                    .on_device = std::span<const std::uint8_t>(picks_on_device).first(k),
-                    .tiers = std::span<const placement::Tier>(picks_tiers).first(k)};
+                    .experts = verify.nv_experts,
+                    .weights = verify.nv_weights,
+                    .on_device = verify.nv_on_device,
+                    .tiers = verify.nv_tiers};
+                bool uniform = true;
+                for (std::size_t i = 1; i < nv && uniform; ++i) {
+                    uniform = verify.nv_number[i] == verify.nv_number[0] && verify.nv_phase[i] == verify.nv_phase[0] &&
+                              verify.nv_pos[i] == verify.nv_pos[0] + i;
+                }
+                if (!uniform) {
+                    ls.sessions = verify.nv_number;
+                    ls.positions = verify.nv_pos;
+                    ls.phases = verify.nv_phase;
+                }
                 observe(ls);
                 if (trace != nullptr) {
                     const perf::Scope tr(bd(), perf::Part::routing, perf::SubPart::routing_trace);
                     trace->step(ls, placement::LayerTiming{});
                 }
-                if (p.session_index >= 0 && static_cast<std::size_t>(p.session_index) < sessions.size()) {
-                    MoeCounters& sc = sessions[static_cast<std::size_t>(p.session_index)].counters;
-                    sc.routed_picks += k;
-                    sc.hot_picks += k;
-                }
-                counters.routed_picks += k;
-                counters.hot_picks += k;
             }
-            if (any) {
-                // The pending step's own end() tick already advanced decay by its tokens; this deferred tick only
-                // processes the observations just made (no new step elapsed), so it carries 0 tokens.
-                owed_tick = {.phase = p.phase, .tokens = 0, .session = p.request_number};
-                tick_owed = true;
+        }
+    }
+
+    // Consumes the pending picks into observe, UsageProfile::count, the Session and total counters and the trace;
+    // synchronizes CQ0 only when cq0_finished() has not reported its Finish. The Swap Tick of picks observed outside
+    // a step tick is owed to tick() or a boundary drain (run_deferred_tick).
+    void consume_pending(bool run_deferred_tick) {
+        if (pending_picks.active) {
+            if (pending_picks.for_verify) {
+                materialize_verify_picks();
+            } else {
+                const PendingPicks p = pending_picks;
+                pending_picks.active = false;
+                if (!p.landed) {
+                    work->wait_device();
+                }
+                const std::size_t k = std::min<std::size_t>(dims.picks, kPicksPerRecord);
+                const std::size_t layers = std::min<std::size_t>(dims.layers, kBackboneLayers);
+                const std::size_t stride = static_cast<std::size_t>(p.m_live_cap);
+                const std::size_t total_picks = p.rows * k;
+                bool uniform = true;
+                for (std::size_t r = 1; r < p.rows && uniform; ++r) {
+                    uniform = p.row_number[r] == p.row_number[0] && p.row_phase[r] == p.row_phase[0] &&
+                              p.row_pos[r] == p.row_pos[0] + r;
+                }
+                bool any = false;
+                for (std::size_t l = 0; l < layers; ++l) {
+                    if ((p.mask & (std::uint64_t{1} << l)) == 0) {
+                        continue;
+                    }
+                    any = true;
+                    for (std::size_t r = 0; r < p.rows; ++r) {
+                        const std::byte* rec = p.buffer->data() + (((l * stride) + r) * kPicksRecordBytes);
+                        decode_picks_record(
+                            rec,
+                            k,
+                            std::span<placement::Expert>(picks_experts).subspan(r * k, k),
+                            std::span<float>(picks_weights).subspan(r * k, k));
+                        const int s_idx = p.row_session[r];
+                        if (s_idx >= 0 && static_cast<std::size_t>(s_idx) < sessions.size()) {
+                            MoeCounters& sc = sessions[static_cast<std::size_t>(s_idx)].counters;
+                            sc.routed_picks += k;
+                            sc.hot_picks += k;
+                        }
+                        counters.routed_picks += k;
+                        counters.hot_picks += k;
+                    }
+                    placement::LayerStep ls{
+                        .session = p.row_number[0],
+                        .phase = p.row_phase[0],
+                        .pos = p.row_pos[0],
+                        .tokens = static_cast<std::uint32_t>(p.rows),
+                        .layer = static_cast<std::uint16_t>(l),
+                        .experts = std::span<const placement::Expert>(picks_experts).first(total_picks),
+                        .weights = std::span<const float>(picks_weights).first(total_picks),
+                        .on_device = std::span<const std::uint8_t>(picks_on_device).first(total_picks),
+                        .tiers = std::span<const placement::Tier>(picks_tiers).first(total_picks)};
+                    if (!uniform) {
+                        ls.sessions = std::span<const std::uint32_t>(p.row_number).first(p.rows);
+                        ls.positions = std::span<const std::uint64_t>(p.row_pos).first(p.rows);
+                        ls.phases = std::span<const placement::Phase>(p.row_phase).first(p.rows);
+                    }
+                    observe(ls);
+                    if (trace != nullptr) {
+                        const perf::Scope tr(bd(), perf::Part::routing, perf::SubPart::routing_trace);
+                        trace->step(ls, placement::LayerTiming{});
+                    }
+                }
+                if (any) {
+                    // The pending step's own end() tick already advanced decay by its tokens; this deferred tick only
+                    // processes the observations just made (no new step elapsed), so it carries 0 tokens.
+                    owed_tick = {.phase = p.row_phase[0], .tokens = 0, .session = p.row_number[0]};
+                    tick_owed = true;
+                }
             }
         }
         if (run_deferred_tick && tick_owed) {
@@ -2675,6 +2811,9 @@ struct MoeStep::Impl {
 
     void commit_verify(int s, int rows) {
         check_session(s, "commit");
+        if (pending_picks.active && pending_picks.for_verify) {
+            materialize_verify_picks();
+        }
         VerifySession& vs = verify.sessions[static_cast<std::size_t>(s)];
         if (!verify.active || !vs.active) {
             if (rows == 0) {
@@ -2923,8 +3062,8 @@ void MoeStep::device_routed(int layer) { impl_->device_routed(layer); }
 
 const ttnn::Tensor* MoeStep::picks_out_tensor() const { return impl_->work ? impl_->work->picks_out() : nullptr; }
 
-std::optional<dense::FastPathBindings> MoeStep::fast_path_bindings(int layer) const {
-    return impl_->fast_path_bindings(layer);
+std::optional<dense::FastPathBindings> MoeStep::fast_path_bindings(int layer, int variant) const {
+    return impl_->fast_path_bindings(layer, variant);
 }
 
 std::uint64_t MoeStep::layer_generation(int layer) const {

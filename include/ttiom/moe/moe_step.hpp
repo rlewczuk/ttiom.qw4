@@ -155,10 +155,10 @@ public:
     bool is_fast_path(int layer) const override;
     void device_routed(int layer) override;
     const ttnn::Tensor* picks_out_tensor() const override;
-    std::optional<dense::FastPathBindings> fast_path_bindings(int layer) const override;
-    // Fast-path picks (015-QW4-PERF/MOE/PICK-ACCOUNTING): one non-blocking CQ0 picks D2H after segment H, CQ0's
-    // Finish completion, and a boundary drain that consumes pending picks and runs the Swap Tick they owe.
-    // enqueue_picks is for a 1-row step only (std::logic_error otherwise); a still-active pending record is consumed
+    std::optional<dense::FastPathBindings> fast_path_bindings(int layer, int variant = 1) const override;
+    // Fast-path picks (015-QW4-PERF/MOE/PICK-ACCOUNTING, MULTI-ROW): one non-blocking CQ0 picks D2H after segment H,
+    // CQ0's Finish completion, and a boundary drain that consumes pending picks and runs the Swap Tick they owe.
+    // enqueue_picks is for a 1..16-row step (std::logic_error otherwise); a still-active pending record is consumed
     // first so no copy overwrites unconsumed bytes. drain_pending consumes pending picks (synchronizing CQ0 when
     // cq0_finished() has not reported its Finish), observes/counts/traces them and runs the deferred Swap Tick once.
     void enqueue_picks(std::uint64_t fast_layers_mask) override;

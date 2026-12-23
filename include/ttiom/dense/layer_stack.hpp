@@ -103,13 +103,35 @@ struct MoeDeviceInput {  // device phases: device tensors only
     ttnn::Tensor* out_l1 = nullptr;
 };
 
-// Device tensors and optional compact G=8 table that route_topk writes inside A_L for a Fast-path Layer
-// (015-QW4-PERF/MOE/FAST-PATH): owned by the hook, valid until its next call.
+// Multi-row Fast-path Layer bucket mapping (015-QW4-PERF/MOE/MULTI-ROW): 1..16 rows map to compact variants 1..5
+// (G = 8, 16, 32, 64, 128; m_live_cap = 1, 2, 4, 8, 16).
+inline constexpr int kMaxFastPathRows = 16;
+
+inline constexpr int fast_path_variant(int rows) {
+    if (rows <= 1) {
+        return 1;
+    }
+    if (rows <= 2) {
+        return 2;
+    }
+    if (rows <= 4) {
+        return 3;
+    }
+    if (rows <= 8) {
+        return 4;
+    }
+    return 5;
+}
+
+inline constexpr int fast_path_cap(int variant) { return 1 << (variant - 1); }
+
+// Device tensors and optional compact G-bucket table that route_topk writes inside A_L / AB_L for a Fast-path Layer
+// (015-QW4-PERF/MOE/FAST-PATH, MULTI-ROW): owned by the hook, valid until its next call.
 struct FastPathBindings {
     const ttnn::Tensor* slot_map = nullptr;       // [41, 256] UINT16 ROW_MAJOR DRAM
     const ttnn::Tensor* eligibility = nullptr;    // [41] UINT32 ROW_MAJOR DRAM
-    const ttnn::Tensor* picks_out = nullptr;      // [41, 1, 16] UINT32 ROW_MAJOR DRAM
-    std::optional<ops::RouteTopkBTable> b_table;  // the layer's G=8 compact tables, when it has one
+    const ttnn::Tensor* picks_out = nullptr;      // [41, m_live_cap, 16] UINT32 ROW_MAJOR DRAM
+    std::optional<ops::RouteTopkBTable> b_table;  // the layer's G-bucket compact tables, when it has one
 };
 
 // Expert Cache capacity facts exposed after MoeHook::prepare() for DEMB's DRAM guard.
@@ -153,8 +175,10 @@ public:
     virtual void device_routed(int /*layer*/) {}
     // [41, 1, 16] UINT32 ROW_MAJOR DRAM picks records from route_topk, nullptr when absent.
     virtual const ttnn::Tensor* picks_out_tensor() const { return nullptr; }
-    // Device tensors for route_topk inside Router::run, nullopt when this hook or layer is host-routed.
-    virtual std::optional<FastPathBindings> fast_path_bindings(int /*layer*/) const { return std::nullopt; }
+    // Device tensors for route_topk inside Router::run at compact bucket `variant` (1..5), nullopt when host-routed.
+    virtual std::optional<FastPathBindings> fast_path_bindings(int /*layer*/, int /*variant*/ = 1) const {
+        return std::nullopt;
+    }
     // Fast-path Layers (015-QW4-PERF/MOE/PICK-ACCOUNTING): after segment H is enqueued, the step's Backbone mask of
     // Fast-path Layers (non-zero only on a 1-row Decode with Fast-path Layers). The hook may enqueue one non-blocking
     // CQ0 picks D2H; cq0_finished() reports that CQ0's Finish has completed since, and drain_pending() consumes any

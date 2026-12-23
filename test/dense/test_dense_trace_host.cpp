@@ -75,6 +75,8 @@ TEST_CASE("segment B's variants: B_L is variant 0, the others are named B_Lv<n>;
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::H, .layer = 40}) == "H");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::H, .layer = 40, .variant = 1}) == "Hv1");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::AB, .layer = 7, .variant = 1}) == "AB_7");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::AB, .layer = 7, .variant = 2}) == "AB_7v2");
+    CHECK(ttiom::dense::name({.kind = SegmentId::Kind::AB, .layer = 7, .variant = 3}) == "AB_7v3");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U_L0, .layer = 0}) == "U_L0");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U_rest, .layer = 40}) == "U_rest");
     CHECK(ttiom::dense::name({.kind = SegmentId::Kind::U_rest, .layer = 40, .variant = 1}) == "U_restv1");
@@ -197,16 +199,52 @@ TEST_CASE("capture_order: preserves A_0, B_0, ..., H, Hv1 when b_variants return
                        "D_Bv1",
                        "D_H"});
 
-    // Fused captures: AB_L only for the gated layers, then U_L0 and U_rest v0/v1 (v1 only with two H variants).
+    // Fused captures: AB_L(variant) for the gated layers, then U_L0 and U_rest v0/v1 (v1 only with two H variants).
     CHECK(
         names(capture_order(
-            3, [](int) { return std::vector<int>{1}; }, {}, false, 2, [](int L) { return L != 1; }, true)) ==
+            3,
+            [](int) { return std::vector<int>{1}; },
+            {},
+            false,
+            2,
+            [](int L) { return L != 1 ? std::vector<int>{1} : std::vector<int>{}; },
+            true)) ==
         std::vector<std::string>{
             "A_0", "A_1", "A_2", "H", "B_0v1", "B_1v1", "B_2v1", "Hv1", "AB_0", "AB_2", "U_L0", "U_rest", "U_restv1"});
     CHECK(
         names(capture_order(
-            2, [](int) { return std::vector<int>{1}; }, {}, false, 1, [](int L) { return L == 0; }, true)) ==
-        std::vector<std::string>{"A_0", "A_1", "H", "B_0v1", "B_1v1", "AB_0", "U_L0", "U_rest"});
+            2,
+            [](int) { return std::vector<int>{1}; },
+            {},
+            false,
+            1,
+            [](int L) { return L == 0 ? std::vector<int>{1} : std::vector<int>{}; },
+            true)) == std::vector<std::string>{"A_0", "A_1", "H", "B_0v1", "B_1v1", "AB_0", "U_L0", "U_rest"});
+
+    // Multi-variant AB_L: AB_L for v=1, AB_Lv<v> for v>1.
+    CHECK(
+        names(capture_order(
+            3,
+            [](int) { return std::vector<int>{1, 3}; },
+            {},
+            false,
+            1,
+            [](int L) { return L != 1 ? std::vector<int>{1, 3} : std::vector<int>{}; },
+            false)) == std::vector<std::string>{
+                           "A_0",
+                           "A_1",
+                           "A_2",
+                           "H",
+                           "B_0v1",
+                           "B_0v3",
+                           "B_1v1",
+                           "B_1v3",
+                           "B_2v1",
+                           "B_2v3",
+                           "AB_0",
+                           "AB_0v3",
+                           "AB_2",
+                           "AB_2v3"});
 
     // Zero layers (H only).
     CHECK(names(capture_order(0)) == std::vector<std::string>{"H"});
@@ -217,4 +255,12 @@ TEST_CASE("capture_order: preserves A_0, B_0, ..., H, Hv1 when b_variants return
     CHECK_THROWS_AS((void)capture_order(1, {}, {}, false, 3), std::invalid_argument);
     CHECK_THROWS_AS((void)capture_order(1, [](int) { return std::vector<int>{-1}; }), std::invalid_argument);
     CHECK_THROWS_AS((void)capture_order(1, {}, {-1}), std::invalid_argument);
+    CHECK_THROWS_AS(
+        (void)capture_order(1, {}, {}, false, 1, [](int) { return std::vector<int>{0}; }), std::invalid_argument);
+    CHECK_THROWS_AS(
+        (void)capture_order(1, {}, {}, false, 1, [](int) { return std::vector<int>{-1}; }), std::invalid_argument);
+    CHECK_THROWS_AS(
+        (void)capture_order(1, {}, {}, false, 1, [](int) { return std::vector<int>{1, 1}; }), std::invalid_argument);
+    CHECK_THROWS_AS(
+        (void)capture_order(1, {}, {}, false, 1, [](int) { return std::vector<int>{3, 3}; }), std::invalid_argument);
 }

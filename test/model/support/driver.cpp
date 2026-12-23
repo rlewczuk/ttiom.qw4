@@ -164,8 +164,8 @@ public:
     bool is_fast_path(int layer) const override { return at().is_fast_path(layer); }
     void device_routed(int layer) override { at().device_routed(layer); }
     const ttnn::Tensor* picks_out_tensor() const override { return at().picks_out_tensor(); }
-    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
-        return at().fast_path_bindings(layer);
+    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer, int variant = 1) const override {
+        return at().fast_path_bindings(layer, variant);
     }
     void enqueue_picks(std::uint64_t mask) override { at().enqueue_picks(mask); }
     void cq0_finished() override { at().cq0_finished(); }

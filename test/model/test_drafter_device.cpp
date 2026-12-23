@@ -614,7 +614,7 @@ public:
     void wait_device() override {}
     const ttnn::Tensor* slot_map() const override { return nullptr; }
     const ttnn::Tensor* eligibility() const override { return nullptr; }
-    const ttnn::Tensor* picks_out() const override { return nullptr; }
+    const ttnn::Tensor* picks_out(int /*m_live_cap*/ = 1) const override { return nullptr; }
     void write_slot_map_row(int, std::span<const std::uint16_t>) override {}
     void write_eligibility(std::span<const std::uint32_t>) override {}
 
@@ -772,7 +772,7 @@ public:
     }
     const ttnn::Tensor* slot_map() const override { return &slot_map_; }
     const ttnn::Tensor* eligibility() const override { return &eligibility_; }
-    const ttnn::Tensor* picks_out() const override { return &picks_out_; }
+    const ttnn::Tensor* picks_out(int /*m_live_cap*/ = 1) const override { return &picks_out_; }
     bool copy_drafter_picks_out(std::span<std::byte> host) override {
         ++counters_->copy_drafter;
         constexpr std::size_t kRecordBytes = 16U * sizeof(std::uint32_t);
@@ -935,8 +935,8 @@ public:
     }
     int variants(int layer) const override { return step_->variants(layer); }
     bool is_fast_path(int layer) const override { return step_->is_fast_path(layer); }
-    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
-        return step_->fast_path_bindings(layer);
+    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer, int variant = 1) const override {
+        return step_->fast_path_bindings(layer, variant);
     }
     const ttnn::Tensor* picks_out_tensor() const override { return step_->picks_out_tensor(); }
     void begin(const ttiom::dense::Step& s) override { step_->begin(s); }

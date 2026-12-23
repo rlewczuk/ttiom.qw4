@@ -152,10 +152,10 @@ public:
     virtual void wait_device() = 0;  // host: CQ0's work so far has finished
     virtual const ttnn::Tensor* slot_map() const = 0;
     virtual const ttnn::Tensor* eligibility() const = 0;
-    virtual const ttnn::Tensor* picks_out() const = 0;
-    // device: one non-blocking CQ0 D2H of picks_out rows 0..39 (40 × 64 B) into host; false when there is no picks
-    // tensor (host fakes).
-    virtual bool copy_picks_out(std::span<std::byte> /*host*/) { return false; }
+    virtual const ttnn::Tensor* picks_out(int m_live_cap = 1) const = 0;
+    // device: one non-blocking CQ0 D2H of picks_out rows 0..39 (40 × m_live_cap × 64 B) into host; false when there is
+    // no picks tensor (host fakes).
+    virtual bool copy_picks_out(std::span<std::byte> /*host*/, int /*m_live_cap*/ = 1) { return false; }
     // device: one non-blocking CQ0 D2H of picks_out row 40 (64 B) into host; false when there is no picks tensor.
     virtual bool copy_drafter_picks_out(std::span<std::byte> /*host*/) { return false; }
     virtual void write_slot_map_row(int layer, std::span<const std::uint16_t> row) = 0;

@@ -226,8 +226,18 @@ constexpr int kSlotMapLayers = 41;
 constexpr int kBackboneLayers = 40;
 constexpr int kSlotMapExperts = 256;
 constexpr int kPicksOutWords = 16;
+constexpr std::array<int, 5> kPicksOutCaps = {1, 2, 4, 8, 16};
 constexpr std::uint16_t kColdSlot = 0xFFFF;
 constexpr std::size_t kSlotMapRowBytes = static_cast<std::size_t>(kSlotMapExperts) * sizeof(std::uint16_t);
+
+std::size_t picks_bucket_index(int m_live_cap) {
+    for (std::size_t i = 0; i < kPicksOutCaps.size(); ++i) {
+        if (kPicksOutCaps[i] == m_live_cap) {
+            return i;
+        }
+    }
+    throw std::invalid_argument("RealDeviceWork: invalid picks_out m_live_cap " + std::to_string(m_live_cap));
+}
 
 ttnn::Tensor zeros(ttnn::MeshDevice& device, int R, int dim, ttnn::Layout layout) {
     return ttnn::zeros(
@@ -279,16 +289,19 @@ public:
                     tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
                     tt::tt_metal::MemoryConfig{})),
             &device_);
-        picks_out_ = ttnn::Tensor::from_vector(
-            std::vector<std::uint32_t>(static_cast<std::size_t>(kSlotMapLayers) * kPicksOutWords, 0U),
-            tt::tt_metal::TensorSpec(
-                ttnn::Shape(
-                    {static_cast<std::uint32_t>(kSlotMapLayers), 1U, static_cast<std::uint32_t>(kPicksOutWords)}),
-                tt::tt_metal::TensorLayout(
-                    ttnn::DataType::UINT32,
-                    tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
-                    tt::tt_metal::MemoryConfig{})),
-            &device_);
+        for (std::size_t i = 0; i < kPicksOutCaps.size(); ++i) {
+            const auto cap = static_cast<std::uint32_t>(kPicksOutCaps[i]);
+            picks_out_buckets_[i] = ttnn::Tensor::from_vector(
+                std::vector<std::uint32_t>(static_cast<std::size_t>(kSlotMapLayers) * cap * kPicksOutWords, 0U),
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape(
+                        {static_cast<std::uint32_t>(kSlotMapLayers), cap, static_cast<std::uint32_t>(kPicksOutWords)}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::UINT32,
+                        tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                        tt::tt_metal::MemoryConfig{})),
+                &device_);
+        }
     }
     ttnn::Tensor& hot_sum(int R, int chunk) override { return hot(R, chunk); }
     void zero_hot(int R, int chunk) override {
@@ -325,18 +338,21 @@ public:
     void wait_device() override { tt::tt_metal::distributed::Finish(device_.mesh_command_queue(0)); }
     const ttnn::Tensor* slot_map() const override { return &slot_map_; }
     const ttnn::Tensor* eligibility() const override { return &eligibility_; }
-    const ttnn::Tensor* picks_out() const override { return &picks_out_; }
-    bool copy_picks_out(std::span<std::byte> host) override {
-        constexpr std::size_t kPicksBytes =
-            static_cast<std::size_t>(kBackboneLayers) * kPicksOutWords * sizeof(std::uint32_t);
-        if (host.size() != kPicksBytes) {
+    const ttnn::Tensor* picks_out(int m_live_cap = 1) const override {
+        return &picks_out_buckets_[picks_bucket_index(m_live_cap)];
+    }
+    bool copy_picks_out(std::span<std::byte> host, int m_live_cap = 1) override {
+        const std::size_t idx = picks_bucket_index(m_live_cap);
+        const std::size_t picks_bytes = static_cast<std::size_t>(kBackboneLayers) *
+                                        static_cast<std::size_t>(m_live_cap) * kPicksOutWords * sizeof(std::uint32_t);
+        if (host.size() != picks_bytes) {
             throw std::invalid_argument("RealDeviceWork::copy_picks_out: invalid host buffer size");
         }
         ttnn::copy_to_host(
             device_.mesh_command_queue(0),
-            picks_out_,
+            picks_out_buckets_[idx],
             host.data(),
-            tt::tt_metal::BufferRegion(0, kPicksBytes),
+            tt::tt_metal::BufferRegion(0, picks_bytes),
             /*blocking=*/false);
         return true;
     }
@@ -347,7 +363,7 @@ public:
         }
         ttnn::copy_to_host(
             device_.mesh_command_queue(0),
-            picks_out_,
+            picks_out_buckets_[0],
             host.data(),
             tt::tt_metal::BufferRegion(static_cast<std::size_t>(kBackboneLayers) * kRecordBytes, kRecordBytes),
             /*blocking=*/false);
@@ -398,7 +414,7 @@ private:
     std::vector<std::byte> zero_host_;
     ttnn::Tensor slot_map_;
     ttnn::Tensor eligibility_;
-    ttnn::Tensor picks_out_;
+    std::array<ttnn::Tensor, 5> picks_out_buckets_;
 };
 
 class RealGgufBackend final : public Backend {

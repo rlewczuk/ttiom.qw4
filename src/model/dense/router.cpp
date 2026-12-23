@@ -193,21 +193,24 @@ private:
         }
     }
 
-    // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): compute top-8 picks, slot translation and the G=8 compact tables
-    // on device inside A_L. Eligibility gates every write, so a host-routed layer in the same capture is a no-op;
-    // clear_unused_rows zeroes stale group_weights rows [1, 32) a prior multi-row host step may have left.
+    // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH, MULTI-ROW): compute top-8 picks, slot translation and the compact
+    // G-bucket tables on device inside A_L / AB_L. Eligibility gates every write, so a host-routed layer in the same
+    // capture is a no-op; clear_unused_rows zeroes stale group_weights rows [M_live, 32) a prior host step may have
+    // left.
     void route_topk(int layer) {
         const auto R = static_cast<std::uint32_t>(env_.R);
         if (R == kTile && env_.moe_fast_path && env_.moe != nullptr) {
-            std::optional<dense::FastPathBindings> b = env_.moe->fast_path_bindings(layer);
+            // The Drafter (015-QW4-PERF/MOE/DRAFTER-FAST) has sparse head rows: its "live_rows" stays max_row + 1 for
+            // moe_hot/head, so its own tables select route_live_rows (1) and active_row (the head row) at variant 1.
+            // Backbone uses "live_rows" and selects compact bucket variant (1..5) from env_.shape.variant.
+            const bool has_active_row = env_.tables.contains("active_row");
+            const int variant = (!has_active_row && env_.shape.variant >= 1) ? env_.shape.variant : 1;
+            const auto m_live_cap = static_cast<std::uint32_t>(dense::fast_path_cap(variant));
+            std::optional<dense::FastPathBindings> b = env_.moe->fast_path_bindings(layer, variant);
             if (b.has_value()) {
                 if (b->b_table.has_value()) {
                     b->b_table->clear_unused_rows = true;
                 }
-                // The Drafter (015-QW4-PERF/MOE/DRAFTER-FAST) has sparse head rows: its "live_rows" stays max_row +
-                // 1 for moe_hot/head, so its own tables select route_live_rows (1) and active_row (the head row).
-                // Backbone keeps "live_rows" and no active_row.
-                const bool has_active_row = env_.tables.contains("active_row");
                 const ttnn::Tensor& route_live = env_.tables.tensor(has_active_row ? "route_live_rows" : "live_rows");
                 std::optional<ttnn::Tensor> active_row;
                 if (has_active_row) {
@@ -220,7 +223,7 @@ private:
                     *b->eligibility,
                     *b->picks_out,
                     b->b_table,
-                    {.layer = static_cast<std::uint32_t>(layer), .k = 8, .m_live_cap = 1},
+                    {.layer = static_cast<std::uint32_t>(layer), .k = 8, .m_live_cap = m_live_cap},
                     active_row);
             }
         }

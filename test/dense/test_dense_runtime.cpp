@@ -518,7 +518,7 @@ public:
     }
 
     bool is_fast_path(int layer) const override { return fast_layers.contains(layer); }
-    int variants(int layer) const override { return fast_layers.contains(layer) ? 2 : 1; }
+    int variants(int layer) const override { return fast_layers.contains(layer) ? fast_variants : 1; }
     void device_routed(int layer) override { r_.add("moe.device_routed", layer); }
     void enqueue_picks(std::uint64_t mask) override {
         r_.add("moe.enqueue_picks");
@@ -527,8 +527,8 @@ public:
     void cq0_finished() override { r_.add("moe.cq0_finished"); }
     void drain_pending() override { r_.add("moe.drain_pending"); }
     std::optional<ttiom::dense::ExpertCacheCapacity> expert_cache_capacity() const override { return capacity; }
-    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
-        if (!provide_bindings || !fast_layers.contains(layer)) {
+    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer, int variant = 1) const override {
+        if (!provide_bindings || !fast_layers.contains(layer) || variant < 1 || variant >= fast_variants) {
             return std::nullopt;
         }
         return ttiom::dense::FastPathBindings{
@@ -592,6 +592,7 @@ public:
     bool provide_bindings = true;
     std::optional<ttiom::dense::ExpertCacheCapacity> capacity;
     std::uint64_t last_fast_mask = 0;
+    int fast_variants = 2;
 
 private:
     ttnn::Tensor fast_slot_map_, fast_eligibility_, fast_picks_out_;
@@ -1722,7 +1723,6 @@ TEST_CASE("Fused captures and unified replay: U_L0, Engram upload, U_rest sequen
     dense_testing::set_breakdown(*stack, nullptr);
     stack.reset();
 }
-
 TEST_CASE("Mixed fast layers: AB_L gating and host->fast / fast->host transitions") {
     Recorder rec;
     RecordingMoeHook moe(rec);
@@ -1773,7 +1773,6 @@ TEST_CASE("Mixed fast layers: AB_L gating and host->fast / fast->host transition
     dense_testing::set_breakdown(*stack, nullptr);
     stack.reset();
 }
-
 TEST_CASE("Verify mode keeps staged A/B, eager keeps A/B, PointSink and multi-row stay host") {
     // 1. Verify mode: all 40 fast, staged A_L + readback + verify + B_L v1, no AB/U replay.
     {
@@ -2279,4 +2278,193 @@ TEST_CASE("DEMB fallback allows Q4_DPOS, and Q4_DPOS tracks positions across all
 
     dense_testing::set_breakdown(*stack, nullptr);
     stack.reset();
+}
+
+TEST_CASE("MULTI-ROW: reachable AB_L(variant) captures, bucket dispatch, Verify Windows, and host fallback") {
+    SUBCASE("spec 3 (active=1, verify_rows=4): captures AB_L v1 and v3 only; Verify Window replays AB_Lv3") {
+        Recorder rec;
+        RecordingMoeHook moe(rec);
+        moe.fast_variants = 6;
+        for (int l = 0; l < kLayers; ++l) {
+            moe.fast_layers.insert(l);
+        }
+        Config cfg{.context_length = 4'096, .chunk_tokens = 2'048};
+        cfg.verify_rows = 4;
+        cfg.moe_fast_path = true;
+        std::unique_ptr<LayerStack> stack =
+            open_identity(device(), model(), cfg, moe, nullptr, std::vector<int>{}, false);
+
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 1}));
+        CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 2}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 3}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 39, .variant = 3}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_L0, .layer = 0}));
+
+        ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        dense_testing::set_breakdown(*stack, &bd);
+
+        // Prefill 1 token at pos 0 so session 0 is at position 1 (> 0) for Verify.
+        {
+            const auto t1 = tokens(1, 899);
+            rec.R = 32;
+            rec.rows = 1;
+            rec.x = embedding_rows(t1);
+            stack->run(Step{.mode = Mode::Prefill, .tokens = t1, .start_pos = 0, .logits = Logits::None});
+        }
+
+        // 4-row Verify Window replays AB_0v3..AB_39v3 + H (0 readbacks, does not overwrite positions with Q4_DPOS).
+        const auto t4 = tokens(4, 900);
+        const std::array<std::int32_t, 4> sess4{0, 0, 0, 0};
+        const std::array<std::int64_t, 4> pos4{1, 2, 3, 4};
+        const std::array<Mode, 4> mode4{Mode::Verify, Mode::Verify, Mode::Verify, Mode::Verify};
+        rec.R = 32;
+        rec.rows = 4;
+        rec.x = embedding_rows(t4);
+        rec.calls.clear();
+        moe.last_fast_mask = 0;
+        const auto before = bd.totals();
+        stack->run(Step{
+            .mode = Mode::Verify,
+            .tokens = t4,
+            .start_pos = 1,
+            .logits = Logits::None,
+            .sessions = sess4,
+            .positions = pos4,
+            .modes = mode4});
+        const auto delta = bd.totals() - before;
+        CHECK(delta.readbacks == 0);
+        CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
+        CHECK(std::count(rec.calls.begin(), rec.calls.end(), "moe.enqueue_picks") == 1);
+        const auto& seq = dense_testing::last_step_sequence(*stack);
+        REQUIRE(seq.size() == static_cast<std::size_t>(kLayers) + 1);
+        CHECK(seq.front() == "AB_0v3");
+        CHECK(seq[static_cast<std::size_t>(kLayers) - 1] == "AB_39v3");
+        CHECK(seq.back() == "H");
+        // Verify host-written positions [1, 2, 3, 4] were not clobbered by Q4_DPOS.
+        const auto dev_pos = dense_testing::read_device_positions(*stack);
+        CHECK(dev_pos[0] == 1U);
+        CHECK(dev_pos[1] == 2U);
+        CHECK(dev_pos[2] == 3U);
+        CHECK(dev_pos[3] == 4U);
+
+        stack->commit(0, 2);
+        dense_testing::set_breakdown(*stack, nullptr);
+        stack.reset();
+    }
+
+    SUBCASE("4-Session decode (active=4): dispatches v2/v3, falls back on Score/Prefill/>16 and partial residency") {
+        Recorder rec;
+        RecordingMoeHook moe(rec);
+        moe.fast_variants = 6;
+        for (int l = 0; l < kLayers; ++l) {
+            moe.fast_layers.insert(l);
+        }
+        Config cfg{.context_length = 4'096, .chunk_tokens = 2'048};
+        cfg.sessions = 4;
+        cfg.moe_fast_path = true;
+        std::unique_ptr<LayerStack> stack =
+            open_identity(device(), model(), cfg, moe, nullptr, std::vector<int>{}, false);
+
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 1}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 2}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 3}));
+
+        ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        dense_testing::set_breakdown(*stack, &bd);
+
+        // 2-Session Decode -> AB_Lv2, 0 readbacks.
+        {
+            const auto t2 = tokens(2, 910);
+            const std::array<std::int32_t, 2> s2{0, 1};
+            const std::array<std::int64_t, 2> p2{0, 0};
+            const std::array<Mode, 2> m2{Mode::Decode, Mode::Decode};
+            rec.R = 32;
+            rec.rows = 2;
+            rec.x = embedding_rows(t2);
+            rec.calls.clear();
+            moe.last_fast_mask = 0;
+            const auto b = bd.totals();
+            stack->run(Step{
+                .mode = Mode::Decode,
+                .tokens = t2,
+                .start_pos = 0,
+                .logits = Logits::None,
+                .sessions = s2,
+                .positions = p2,
+                .modes = m2});
+            CHECK((bd.totals() - b).readbacks == 0);
+            CHECK(dense_testing::last_step_sequence(*stack).front() == "AB_0v2");
+            CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
+        }
+
+        // 4-Session Decode -> AB_Lv3, 0 readbacks.
+        {
+            const auto t4 = tokens(4, 911);
+            const std::array<std::int32_t, 4> s4{0, 1, 2, 3};
+            const std::array<std::int64_t, 4> p4{1, 1, 0, 0};
+            const std::array<Mode, 4> m4{Mode::Decode, Mode::Decode, Mode::Decode, Mode::Decode};
+            rec.R = 32;
+            rec.rows = 4;
+            rec.x = embedding_rows(t4);
+            rec.calls.clear();
+            moe.last_fast_mask = 0;
+            const auto b = bd.totals();
+            stack->run(Step{
+                .mode = Mode::Decode,
+                .tokens = t4,
+                .start_pos = 1,
+                .logits = Logits::None,
+                .sessions = s4,
+                .positions = p4,
+                .modes = m4});
+            CHECK((bd.totals() - b).readbacks == 0);
+            CHECK(dense_testing::last_step_sequence(*stack).front() == "AB_0v3");
+            CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
+        }
+
+        // 4-row Score -> host path (40 readbacks, 0 enqueue_picks).
+        {
+            const auto t4 = tokens(4, 912);
+            rec.R = 32;
+            rec.rows = 4;
+            rec.x = embedding_rows(t4);
+            rec.calls.clear();
+            const auto b = bd.totals();
+            stack->run(Step{.mode = Mode::Score, .tokens = t4, .start_pos = 2, .logits = Logits::None});
+            CHECK((bd.totals() - b).readbacks == static_cast<std::uint64_t>(kLayers));
+            CHECK(std::count(rec.calls.begin(), rec.calls.end(), "moe.enqueue_picks") == 0);
+        }
+
+        // Partial residency on multi-row: removing layer 2 -> layers 0..1 replay AB_Lv2, layers 2..39 fall back to
+        // host.
+        {
+            moe.fast_layers.erase(2);
+            const auto t2 = tokens(2, 913);
+            const std::array<std::int32_t, 2> s2{0, 1};
+            const std::array<std::int64_t, 2> p2{6, 2};
+            const std::array<Mode, 2> m2{Mode::Decode, Mode::Decode};
+            rec.R = 32;
+            rec.rows = 2;
+            rec.x = embedding_rows(t2);
+            rec.calls.clear();
+            moe.last_fast_mask = 0;
+            const auto b = bd.totals();
+            stack->run(Step{
+                .mode = Mode::Decode,
+                .tokens = t2,
+                .start_pos = 6,
+                .logits = Logits::None,
+                .sessions = s2,
+                .positions = p2,
+                .modes = m2});
+            CHECK((bd.totals() - b).readbacks == static_cast<std::uint64_t>(kLayers - 2));
+            CHECK(moe.last_fast_mask == 0x3ULL);
+            CHECK(dense_testing::last_step_sequence(*stack)[0] == "AB_0v2");
+            CHECK(dense_testing::last_step_sequence(*stack)[1] == "AB_1v2");
+            CHECK(dense_testing::last_step_sequence(*stack)[2] == "A_2");
+        }
+
+        dense_testing::set_breakdown(*stack, nullptr);
+        stack.reset();
+    }
 }

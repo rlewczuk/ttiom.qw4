@@ -469,7 +469,11 @@ public:
         if (w_.device_tensors) {
             slot_map_ = host_tensor(std::vector<std::uint16_t>(41 * 256, 0), {41, 256}, ttnn::DataType::UINT16);
             eligibility_ = host_tensor(std::vector<std::uint32_t>(41, 0), {41}, ttnn::DataType::UINT32);
-            picks_out_ = host_tensor(std::vector<std::uint32_t>(41 * 16, 0), {41, 1, 16}, ttnn::DataType::UINT32);
+            constexpr std::array<std::uint32_t, 5> kCaps = {1, 2, 4, 8, 16};
+            for (std::size_t i = 0; i < kCaps.size(); ++i) {
+                picks_out_buckets_[i] = host_tensor(
+                    std::vector<std::uint32_t>(41 * kCaps[i] * 16, 0), {41, kCaps[i], 16}, ttnn::DataType::UINT32);
+            }
         }
     }
     ttnn::Tensor& hot_sum(int R, int chunk) override { return hot(R, chunk); }
@@ -504,15 +508,22 @@ public:
     }
     const ttnn::Tensor* slot_map() const override { return w_.device_tensors ? &slot_map_ : nullptr; }
     const ttnn::Tensor* eligibility() const override { return w_.device_tensors ? &eligibility_ : nullptr; }
-    const ttnn::Tensor* picks_out() const override { return w_.device_tensors ? &picks_out_ : nullptr; }
-    bool copy_picks_out(std::span<std::byte> host) override {
+    const ttnn::Tensor* picks_out(int m_live_cap = 1) const override {
+        if (!w_.device_tensors) {
+            return nullptr;
+        }
+        return &picks_out_buckets_[bucket_index(m_live_cap)];
+    }
+    bool copy_picks_out(std::span<std::byte> host, int m_live_cap = 1) override {
         if (!w_.picks_dma) {
             return false;
         }
         w_.add("copy_picks_out");
-        REQUIRE(host.size() == w_.picks_out.size());
+        const std::size_t expected = static_cast<std::size_t>(40) * static_cast<std::size_t>(m_live_cap) * 64;
+        REQUIRE(host.size() == expected);
+        REQUIRE(w_.picks_out.size() >= expected);
         w_.picks_copy_hosts.push_back(host.data());
-        std::copy(w_.picks_out.begin(), w_.picks_out.end(), host.begin());
+        std::copy_n(w_.picks_out.begin(), expected, host.begin());
         return true;
     }
     bool copy_drafter_picks_out(std::span<std::byte> host) override {
@@ -555,9 +566,21 @@ private:
         return sums[static_cast<std::size_t>(chunk)];
     }
 
+    static std::size_t bucket_index(int m_live_cap) {
+        switch (m_live_cap) {
+            case 1: return 0;
+            case 2: return 1;
+            case 4: return 2;
+            case 8: return 3;
+            case 16: return 4;
+            default: throw std::invalid_argument("FakeDeviceWork: invalid m_live_cap " + std::to_string(m_live_cap));
+        }
+    }
+
     World& w_;
     std::map<int, std::vector<ttnn::Tensor>> hot_;  // per R, per chunk
-    ttnn::Tensor slot_map_, eligibility_, picks_out_;
+    ttnn::Tensor slot_map_, eligibility_;
+    std::array<ttnn::Tensor, 5> picks_out_buckets_;
 };
 
 // Logs "reader_submit".

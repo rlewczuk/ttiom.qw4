@@ -955,7 +955,7 @@ public:
     }
 
     int variants(int) const override { return 2; }
-    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer) const override {
+    std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int layer, int /*variant*/ = 1) const override {
         if (layer != 39 && layer != tq::kDrafterLayer) {
             return std::nullopt;
         }

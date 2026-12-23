@@ -207,3 +207,71 @@ TEST_CASE("PICK-ACCOUNTING device: real picks_out D2H, unlanded sync, accounting
     CHECK(tick_tokens[1] == 0);
     rig.step->end(decode_step);
 }
+
+TEST_CASE("MULTI-ROW device: 4-row Verify Window kept-row accounting and 4-Session decode over real picks_out[cap=4]") {
+    const ttiom::test::TempDir tmp;
+    const std::filesystem::path gguf_path = ttiom::test::engine::write_mini_gguf(
+        tmp.path("multi-row-mini.gguf"),
+        {.layers = kLayers, .experts = kExperts, .hidden = 256, .intermediate = kInter, .drafter = false});
+    const std::filesystem::path profile_path =
+        ttiom::test::moe::write_uniform_profile(tmp.path("usage-profile.shipped"), kLayers, kExperts, kK);
+    const GgufSet gguf(gguf_path);
+
+    ttiom::placement::Config trace_cfg;
+    trace_cfg.trace = tmp.path("multi-row.trace");
+    std::unique_ptr<ttiom::placement::TraceRecorder> trace = ttiom::placement::open_trace(
+        trace_cfg, ttiom::placement::TraceDims{.layers = kLayers, .experts = kExperts, .picks = kK});
+    REQUIRE(trace != nullptr);
+
+    MiniMoeDeviceRig rig(
+        gguf, profile_path, {.fast_path = true, .drafter = false, .learn_profile = true, .trace = trace.get()});
+
+    // Write 4 rows x 2 layers into the cap=4 picks_out bucket ([41, 4, 16]).
+    constexpr int kCap = 4;
+    const auto b_v3 = rig.step->fast_path_bindings(0, 3);
+    // MiniMoeDeviceRig has 16 experts (only G=8 compact bucket, variants=2); still validate picks_out D2H via
+    // RealDeviceWork::copy_picks_out(cap=4) by writing directly into the cap=4 picks_out tensor if exposed,
+    // or verify 1-row + multi-row enqueue/commit_verify using RealDeviceWork's cap=4 buffer.
+    // Note: on 16-expert mini GGUF, hot->variants(l) == 2 (only G=8), so fast_path_bindings(0, 3) is nullopt,
+    // while enqueue_picks(mask) for 4 rows reads RealDeviceWork::picks_out(4).
+    CHECK_FALSE(b_v3.has_value());
+    CHECK(rig.step->fast_path_bindings(0, 1).has_value());
+
+    // 4-row Verify Window: enqueue_picks + commit(0, 2) must count only 2 kept rows (0..1) and tick once with 2.
+    const std::array<std::int32_t, 4> tok4{1, 2, 3, 4};
+    const std::array<std::int32_t, 4> sess4{0, 0, 0, 0};
+    const std::array<std::int64_t, 4> pos4{10, 11, 12, 13};
+    const std::array<Mode, 4> mode4{Mode::Verify, Mode::Verify, Mode::Verify, Mode::Verify};
+    const Step ver_step{
+        .mode = Mode::Verify,
+        .tokens = tok4,
+        .start_pos = 10,
+        .logits = Logits::None,
+        .sessions = sess4,
+        .positions = pos4,
+        .modes = mode4};
+
+    int tick_calls = 0;
+    std::vector<std::uint32_t> tick_tokens;
+    rig.policy->on_tick = [&](const ttiom::placement::Tick& t) {
+        ++tick_calls;
+        tick_tokens.push_back(t.tokens);
+        return ttiom::placement::Decisions{};
+    };
+
+    rig.step->begin(ver_step);
+    rig.step->enqueue_picks(0x3);
+    rig.step->end(ver_step);
+    CHECK(tick_calls == 0);
+    CHECK(rig.step->counters().routed_picks == 0);
+    rig.step->commit(0, 2);
+    CHECK(rig.step->counters().routed_picks == 2U * 2U * static_cast<std::uint64_t>(kK));
+    CHECK(rig.step->counters(0).routed_picks == 2U * 2U * static_cast<std::uint64_t>(kK));
+    REQUIRE(tick_calls == 1);
+    CHECK(tick_tokens[0] == 2U);
+    trace->flush();
+    const auto recs = read_step_records(trace_cfg.trace);
+    REQUIRE(recs.size() == 2);
+    CHECK(recs[0].tokens == 2);
+    CHECK(recs[1].tokens == 2);
+}

@@ -42,7 +42,8 @@ std::string name(SegmentId id) {
         case SegmentId::Kind::B:
             return "B_" + std::to_string(id.layer) + (id.variant == 0 ? "" : "v" + std::to_string(id.variant));
         case SegmentId::Kind::H: return id.variant == 0 ? "H" : "Hv" + std::to_string(id.variant);
-        case SegmentId::Kind::AB: return "AB_" + std::to_string(id.layer);
+        case SegmentId::Kind::AB:
+            return "AB_" + std::to_string(id.layer) + (id.variant <= 1 ? "" : "v" + std::to_string(id.variant));
         case SegmentId::Kind::U_L0: return "U_L0";
         case SegmentId::Kind::U_rest: return id.variant == 0 ? "U_rest" : "U_restv" + std::to_string(id.variant);
         case SegmentId::Kind::D_A: return "D_A";
@@ -69,7 +70,7 @@ std::vector<SegmentId> capture_order(
     const std::vector<int>& drafter_b_variants,
     bool drafter_fill,
     int h_variants,
-    const std::function<bool(int layer)>& ab_layers,
+    const std::function<std::vector<int>(int layer)>& ab_variants,
     bool unified) {
     if (layers < 0) {
         throw std::invalid_argument("capture_order: layers must be non-negative");
@@ -77,10 +78,10 @@ std::vector<SegmentId> capture_order(
     if (h_variants < 1 || h_variants > 2) {
         throw std::invalid_argument("capture_order: h_variants must be 1 or 2");
     }
-    const auto check_variants = [](const std::vector<int>& vs, const char* what) {
+    const auto check_variants = [](const std::vector<int>& vs, const char* what, int min_v = 0) {
         for (std::size_t i = 0; i < vs.size(); ++i) {
-            if (vs[i] < 0) {
-                throw std::invalid_argument(std::string("capture_order: negative ") + what + " variant");
+            if (vs[i] < min_v) {
+                throw std::invalid_argument(std::string("capture_order: invalid ") + what + " variant");
             }
             for (std::size_t j = 0; j < i; ++j) {
                 if (vs[j] == vs[i]) {
@@ -96,6 +97,14 @@ std::vector<SegmentId> capture_order(
         per_layer[static_cast<std::size_t>(L)] = std::move(vs);
     }
     check_variants(drafter_b_variants, "D_B");
+    std::vector<std::vector<int>> ab_per_layer(static_cast<std::size_t>(layers));
+    if (ab_variants) {
+        for (int L = 0; L < layers; ++L) {
+            std::vector<int> vs = ab_variants(L);
+            check_variants(vs, "AB", /*min_v=*/1);
+            ab_per_layer[static_cast<std::size_t>(L)] = std::move(vs);
+        }
+    }
 
     std::vector<SegmentId> order;
     for (int L = 0; L < layers; ++L) {
@@ -116,10 +125,10 @@ std::vector<SegmentId> capture_order(
     if (h_variants > 1) {
         order.push_back({.kind = SegmentId::Kind::H, .layer = layers, .variant = 1});
     }
-    if (ab_layers) {
+    if (ab_variants) {
         for (int L = 0; L < layers; ++L) {
-            if (ab_layers(L)) {
-                order.push_back({.kind = SegmentId::Kind::AB, .layer = L, .variant = 1});
+            for (const int v : ab_per_layer[static_cast<std::size_t>(L)]) {
+                order.push_back({.kind = SegmentId::Kind::AB, .layer = L, .variant = v});
             }
         }
     }
@@ -210,17 +219,17 @@ void Traces::capture(
     const std::vector<int>& drafter_b_variants,
     bool drafter_fill,
     int h_variants,
-    const std::function<bool(int layer)>& ab_layers,
+    const std::function<std::vector<int>(int layer)>& ab_variants,
     bool unified) {
     namespace trace = ttnn::operations::trace;
     const std::vector<SegmentId> order =
-        capture_order(layers_, b_variants, drafter_b_variants, drafter_fill, h_variants, ab_layers, unified);
+        capture_order(layers_, b_variants, drafter_b_variants, drafter_fill, h_variants, ab_variants, unified);
     release_all();
     stats_ = TraceStats{.bytes = {}, .total_bytes = 0, .region_bytes = trace_region_bytes(device_)};
     captured_ids_.reserve(order.size());
     a_ids_.assign(static_cast<std::size_t>(layers_), std::nullopt);
     b_ids_.assign(static_cast<std::size_t>(layers_), {});
-    ab_ids_.assign(static_cast<std::size_t>(layers_), std::nullopt);
+    ab_ids_.assign(static_cast<std::size_t>(layers_), {});
     // Every segment's programs are compiled before the first capture: a program first made after a capture
     // would be allocated after it, and a bottom-up buffer it owns would lie in that capture's transients.
     for (const SegmentId id : order) {
@@ -288,7 +297,15 @@ void Traces::keep(SegmentId id, ttnn::MeshTraceId trace_id) {
             return;
         }
         case SegmentId::Kind::H: h_ids_.at(static_cast<std::size_t>(id.variant)) = trace_id; return;
-        case SegmentId::Kind::AB: ab_ids_.at(static_cast<std::size_t>(id.layer)) = trace_id; return;
+        case SegmentId::Kind::AB: {
+            auto& slots = ab_ids_.at(static_cast<std::size_t>(id.layer));
+            const auto v = static_cast<std::size_t>(id.variant);
+            if (v >= slots.size()) {
+                slots.resize(v + 1, std::nullopt);
+            }
+            slots[v] = trace_id;
+            return;
+        }
         case SegmentId::Kind::U_L0: u_l0_ = trace_id; return;
         case SegmentId::Kind::U_rest: u_rest_ids_.at(static_cast<std::size_t>(id.variant)) = trace_id; return;
         case SegmentId::Kind::D_A: drafter_a_ = trace_id; return;
@@ -326,8 +343,11 @@ std::optional<ttnn::MeshTraceId> Traces::lookup(SegmentId id) const {
             }
             return std::nullopt;
         case SegmentId::Kind::AB:
-            if (id.variant == 1 && id.layer >= 0 && static_cast<std::size_t>(id.layer) < ab_ids_.size()) {
-                return ab_ids_[static_cast<std::size_t>(id.layer)];
+            if (id.layer >= 0 && static_cast<std::size_t>(id.layer) < ab_ids_.size() && id.variant >= 1) {
+                const auto& slots = ab_ids_[static_cast<std::size_t>(id.layer)];
+                if (static_cast<std::size_t>(id.variant) < slots.size()) {
+                    return slots[static_cast<std::size_t>(id.variant)];
+                }
             }
             return std::nullopt;
         case SegmentId::Kind::U_L0: return id.variant == 0 ? u_l0_ : std::nullopt;

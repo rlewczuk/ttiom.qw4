@@ -737,7 +737,7 @@ TEST_SUITE("device") {
             void cold(const dense_t::MoeInput&) override {}
             void combine(const dense_t::MoeDeviceInput&, ttnn::Tensor&) override {}
             const ttnn::Tensor* picks_out_tensor() const override { return &picks_out; }
-            std::optional<dense_t::FastPathBindings> fast_path_bindings(int layer) const override {
+            std::optional<dense_t::FastPathBindings> fast_path_bindings(int layer, int /*variant*/ = 1) const override {
                 if (!enabled || layer != 0) {
                     return std::nullopt;
                 }
@@ -981,7 +981,7 @@ TEST_SUITE("device") {
             void hot(const dense_t::MoeDeviceInput&) override {}
             void cold(const dense_t::MoeInput&) override {}
             void combine(const dense_t::MoeDeviceInput&, ttnn::Tensor&) override {}
-            std::optional<dense_t::FastPathBindings> fast_path_bindings(int layer) const override {
+            std::optional<dense_t::FastPathBindings> fast_path_bindings(int layer, int /*variant*/ = 1) const override {
                 if (layer != 0) {
                     return std::nullopt;
                 }

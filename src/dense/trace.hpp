@@ -18,13 +18,13 @@
 namespace ttiom::dense {
 
 // One Traced Segment of the 32-row step (docs/architecture.md § 6.1): A_L and B_L per layer, then H, plus the
-// fused Fast-path captures AB_L (layer L, variant 1), the unified decode pieces U_L0 (layer 0) and U_rest (layer =
-// the count; variant 0 greedy head, 1 logits head), and optional Drafter segments D_A, D_B (variants 0..n-1), D_H,
-// and (with drafter_fill) D_F.
+// fused Fast-path captures AB_L (layer L, variant >= 1; AB_L for v=1, AB_Lv<v> for v>1), the unified decode pieces
+// U_L0 (layer 0) and U_rest (layer = the count; variant 0 greedy head, 1 logits head), and optional Drafter segments
+// D_A, D_B (variants 0..n-1), D_H, and (with drafter_fill) D_F.
 struct SegmentId {
     enum class Kind : std::uint8_t { A, B, H, AB, U_L0, U_rest, D_A, D_B, D_H, D_F } kind;
     int layer;        // H / U_rest / D_*: the backbone layer count; U_L0: 0
-    int variant = 0;  // B, H, AB (1), U_rest (0/1), and D_B only
+    int variant = 0;  // B, H, AB (>= 1), U_rest (0/1), and D_B only
 };
 
 inline constexpr int kDecodeRows = 32;  // the step shape the segments are traced and replayed at
@@ -35,17 +35,17 @@ std::vector<SegmentId> segment_order(int layers);
 
 // The exact sequence of segments warm-up and Traces::capture run: A_L (and B_L variant 0 if present in b_variants(L))
 // per layer, H (variant 0), then B_L variants > 0 by layer, H variant 1 (when h_variants > 1), the fused captures
-// AB_L (variant 1) for each layer ab_layers(L) is true, U_L0 and U_rest (v0, and v1 when h_variants > 1) when
-// `unified` is true, and (when drafter_b_variants is non-empty) D_A, D_B for each listed variant, D_H, and (when
-// drafter_fill) D_F. An empty b_variants defaults to {0} for every layer, preserving segment_order(layers) followed
-// by Hv1; an empty ab_layers and unified false add no fused captures.
+// AB_L (for each variant >= 1 in ab_variants(L)), U_L0 and U_rest (v0, and v1 when h_variants > 1) when `unified` is
+// true, and (when drafter_b_variants is non-empty) D_A, D_B for each listed variant, D_H, and (when drafter_fill) D_F.
+// An empty b_variants defaults to {0} for every layer, preserving segment_order(layers) followed by Hv1; an empty
+// ab_variants and unified false add no fused captures.
 std::vector<SegmentId> capture_order(
     int layers,
     const std::function<std::vector<int>(int layer)>& b_variants = {},
     const std::vector<int>& drafter_b_variants = {},
     bool drafter_fill = false,
     int h_variants = 1,
-    const std::function<bool(int layer)>& ab_layers = {},
+    const std::function<std::vector<int>(int layer)>& ab_variants = {},
     bool unified = false);
 
 // Whether a step of shape R replays its segments: R == 32, replay on and no eager mode set.
@@ -70,7 +70,7 @@ public:
     ~Traces();  // waits for CQ0, then releases each capture
 
     // run(id) eagerly for every segment in capture_order(layers, b_variants, drafter_b_variants, drafter_fill,
-    // h_variants, ab_layers, unified), then again for each inside a capture on CQ0 (all warm-ups before the first
+    // h_variants, ab_variants, unified), then again for each inside a capture on CQ0 (all warm-ups before the first
     // capture: docs/architecture.md § 4.3 item 5).
     void capture(
         const std::function<void(SegmentId)>& run,
@@ -78,7 +78,7 @@ public:
         const std::vector<int>& drafter_b_variants = {},
         bool drafter_fill = false,
         int h_variants = 1,
-        const std::function<bool(int layer)>& ab_layers = {},
+        const std::function<std::vector<int>(int layer)>& ab_variants = {},
         bool unified = false);
     // Whether `id` has a captured trace.
     bool has(SegmentId) const;
@@ -96,12 +96,12 @@ private:
     ttnn::MeshDevice& device_;
     int layers_;
     std::vector<ttnn::MeshTraceId> captured_ids_;
-    std::vector<std::optional<ttnn::MeshTraceId>> a_ids_;               // [layers_]
-    std::vector<std::vector<std::optional<ttnn::MeshTraceId>>> b_ids_;  // [layers_][variant]
-    std::array<std::optional<ttnn::MeshTraceId>, 2> h_ids_{};           // H (0), Hv1 (1)
-    std::vector<std::optional<ttnn::MeshTraceId>> ab_ids_;              // [layers_], variant 1
-    std::optional<ttnn::MeshTraceId> u_l0_;                             // U_L0
-    std::array<std::optional<ttnn::MeshTraceId>, 2> u_rest_ids_{};      // U_rest (0), U_restv1 (1)
+    std::vector<std::optional<ttnn::MeshTraceId>> a_ids_;                // [layers_]
+    std::vector<std::vector<std::optional<ttnn::MeshTraceId>>> b_ids_;   // [layers_][variant]
+    std::array<std::optional<ttnn::MeshTraceId>, 2> h_ids_{};            // H (0), Hv1 (1)
+    std::vector<std::vector<std::optional<ttnn::MeshTraceId>>> ab_ids_;  // [layers_][variant] (variant >= 1)
+    std::optional<ttnn::MeshTraceId> u_l0_;                              // U_L0
+    std::array<std::optional<ttnn::MeshTraceId>, 2> u_rest_ids_{};       // U_rest (0), U_restv1 (1)
     std::optional<ttnn::MeshTraceId> drafter_a_;
     std::vector<std::optional<ttnn::MeshTraceId>> drafter_b_;  // [variant]
     std::optional<ttnn::MeshTraceId> drafter_h_;

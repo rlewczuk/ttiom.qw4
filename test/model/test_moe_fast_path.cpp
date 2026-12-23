@@ -82,6 +82,7 @@ struct StackSpec {
     bool verify = false;
     std::optional<bool> fused_experts{};
     std::optional<bool> router_fused = false;  // hold Reordered router_fused off for Exact parity (ADR 015)
+    std::optional<std::string> kv_format{};
     std::optional<std::uint64_t> cache_reserve_mib{};
     bool head_none_last = false;
     bool drafter = false;       // spec 3: open the Drafter GgufSet alongside the Backbone
@@ -121,6 +122,7 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
     fo.moe_fast_path_verify = spec.verify;
     fo.moe_fused_experts = spec.fused_experts;
     fo.router_fused = spec.router_fused;
+    fo.kv_format = spec.kv_format;
     fo.drafter = fs->drafter_gguf.get();
     fo.drafter_fill = spec.drafter_fill;
     fo.moe = [raw, spec](const ttiom::GgufSet& model) -> ttiom::dense::MoeHook& {
@@ -826,4 +828,306 @@ TEST_CASE("qwen4_fast_path_demb_dpos") {
         CHECK(fast.hashes[i] == ref.hashes[i]);
         CHECK(fast.positions[i] == ref.positions[i]);
     }
+}
+
+TEST_CASE("qwen4_fast_path_multi_row") {
+    // 1. --spec 3 Verify Windows (4 rows, G=32, AB_Lv3) + >16-row host step -> <=16-row Fast-path stale-row transition:
+    //    bitwise identical logits and exact kept-row MoeCounters & UsageProfile parity with moe.fast_path=false
+    //    (moe.fused_experts=false, qwen4.router.fused=false).
+    struct VerifyRun {
+        std::vector<std::uint64_t> hashes;
+        ttiom::MoeCounters total{};
+        ttiom::MoeCounters s0{};
+        std::vector<std::uint64_t> profile_counts;
+        std::uint64_t fast_layers_min = 0;
+        std::uint64_t verify_readbacks = 0;
+        std::uint64_t verify_l2_writes = 0;
+    };
+    const auto run_verify = [](bool fast_path) {
+        const StackSpec spec{
+            .context_length = 8'192,
+            .chunk_tokens = kChunk,
+            .sessions = 1,
+            .verify_rows = 4,
+            .fast_path = fast_path,
+            .verify = false,
+            .fused_experts = false,
+            .router_fused = false};
+        auto fs = open_stack(spec);
+        auto& stack = fs->full->stack();
+        ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        ttiom::dense::testing::set_breakdown(stack, &bd);
+        VerifyRun out;
+
+        // Prefill 20 tokens (> 16 rows, host path) so group_weights rows [0, 20) are populated before Fast-path.
+        const std::vector<std::int32_t> prompt = prompt_tokens(11, 20);
+        stack.run(Step{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::None});
+        fs->kit->step().end_prompt(0);
+        if (fast_path) {
+            for (int l = 0; l < kLayers; ++l) {
+                CHECK_FALSE(fs->kit->step().fast_layer(l));  // 20-row Prefill took host path
+            }
+        }
+
+        // Run 3 Verify Windows of 4 rows with partial acceptance (kept_rows = 2, 1, 3 < 4), checking >16 -> <=16
+        // stale-row transition on the very first Verify Window.
+        const std::array<int, 3> kept_plan{2, 1, 3};
+        std::int64_t pos = 20;
+        for (int step_i = 0; step_i < 3; ++step_i) {
+            const std::vector<std::int32_t> ver = prompt_tokens(20 + step_i, 4);
+            const std::array<std::int32_t, 4> s0_4{0, 0, 0, 0};
+            const std::array<std::int64_t, 4> p4{pos, pos + 1, pos + 2, pos + 3};
+            const std::array<Mode, 4> m4{Mode::Verify, Mode::Verify, Mode::Verify, Mode::Verify};
+            const auto before = bd.totals();
+            stack.run(Step{
+                .mode = Mode::Verify,
+                .tokens = ver,
+                .start_pos = pos,
+                .logits = Logits::All,
+                .sessions = s0_4,
+                .positions = p4,
+                .modes = m4});
+            const auto delta = bd.totals() - before;
+            if (fast_path) {
+                int fast_cnt = 0;
+                for (int l = 0; l < kLayers; ++l) {
+                    fast_cnt += fs->kit->step().fast_layer(l) ? 1 : 0;
+                }
+                CHECK(fast_cnt == kLayers);
+                CHECK(delta.readbacks == 0);
+                CHECK(delta.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] == 0);
+                const auto& seq = ttiom::dense::testing::last_step_sequence(stack);
+                REQUIRE(!seq.empty());
+                CHECK(seq.front() == "AB_0v3");
+            }
+            const std::span<const float> logits = stack.logits();
+            REQUIRE(logits.size() == static_cast<std::size_t>(4) * static_cast<std::size_t>(kVocab));
+            for (int r = 0; r < 4; ++r) {
+                const auto row_l = logits.subspan(
+                    static_cast<std::size_t>(r) * static_cast<std::size_t>(kVocab), static_cast<std::size_t>(kVocab));
+                out.hashes.push_back(hash_logits(row_l, argmax_logits(row_l)));
+            }
+            stack.commit(0, kept_plan[static_cast<std::size_t>(step_i)]);
+            pos += kept_plan[static_cast<std::size_t>(step_i)];
+        }
+        fs->kit->step().drain_pending();
+        out.total = fs->kit->step().counters();
+        out.s0 = fs->kit->step().counters(0);
+        for (int l = 0; l < kLayers; ++l) {
+            const auto c = fs->kit->profile().counts(static_cast<std::uint16_t>(l));
+            out.profile_counts.insert(out.profile_counts.end(), c.begin(), c.end());
+        }
+        ttiom::dense::testing::set_breakdown(stack, nullptr);
+        return out;
+    };
+
+    const VerifyRun ver_ref = run_verify(false);
+    const VerifyRun ver_fast = run_verify(true);
+    CHECK(ver_fast.hashes == ver_ref.hashes);
+    CHECK(ver_fast.total.routed_picks == ver_ref.total.routed_picks);
+    CHECK(ver_fast.total.hot_picks == ver_ref.total.hot_picks);
+    CHECK(ver_fast.s0.routed_picks == ver_ref.s0.routed_picks);
+    CHECK(ver_fast.s0.hot_picks == ver_ref.s0.hot_picks);
+    CHECK(ver_fast.profile_counts == ver_ref.profile_counts);
+
+    // 2. 2-Session (G=16, AB_Lv2) and 4-Session (G=32, AB_Lv3) decode: bitwise identical logits, 0 readbacks, 0 L2
+    //    writes, fast_layers == 40, and exact per-Session counters & UsageProfile parity vs moe.fast_path=false.
+    struct BatchRun {
+        std::vector<std::uint64_t> hashes;
+        ttiom::MoeCounters total{};
+        std::array<ttiom::MoeCounters, 4> per_sess{};
+        std::vector<std::uint64_t> profile_counts;
+    };
+    const auto run_batch = [](bool fast_path) {
+        const StackSpec spec{
+            .context_length = 8'192,
+            .chunk_tokens = kChunk,
+            .sessions = 4,
+            .verify_rows = 0,
+            .fast_path = fast_path,
+            .verify = false,
+            .fused_experts = false,
+            .router_fused = false};
+        auto fs = open_stack(spec);
+        auto& stack = fs->full->stack();
+        ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+        ttiom::dense::testing::set_breakdown(stack, &bd);
+        BatchRun out;
+
+        // Prefill 4 sessions (8 tokens each).
+        for (int s = 0; s < 4; ++s) {
+            const std::vector<std::int32_t> p = prompt_tokens(30 + s, 8);
+            const std::vector<std::int32_t> ss(8, s);
+            std::vector<std::int64_t> pp(8);
+            for (int i = 0; i < 8; ++i) {
+                pp[static_cast<std::size_t>(i)] = i;
+            }
+            const std::vector<Mode> mm(8, Mode::Prefill);
+            stack.run(Step{
+                .mode = Mode::Prefill,
+                .tokens = p,
+                .start_pos = 0,
+                .logits = Logits::None,
+                .sessions = ss,
+                .positions = pp,
+                .modes = mm});
+            fs->kit->step().end_prompt(s);
+        }
+
+        // 2-Session decode (G=16, AB_Lv2).
+        {
+            const std::array<std::int32_t, 2> toks{t::token(40, 0), t::token(40, 1)};
+            const std::array<std::int32_t, 2> ss{0, 1};
+            const std::array<std::int64_t, 2> pp{8, 8};
+            const std::array<Mode, 2> mm{Mode::Decode, Mode::Decode};
+            const auto before = bd.totals();
+            stack.run(Step{
+                .mode = Mode::Decode,
+                .tokens = toks,
+                .start_pos = 8,
+                .logits = Logits::All,
+                .sessions = ss,
+                .positions = pp,
+                .modes = mm});
+            const auto delta = bd.totals() - before;
+            if (fast_path) {
+                int fast_cnt = 0;
+                for (int l = 0; l < kLayers; ++l) {
+                    fast_cnt += fs->kit->step().fast_layer(l) ? 1 : 0;
+                }
+                CHECK(fast_cnt == kLayers);
+                CHECK(delta.readbacks == 0);
+                CHECK(delta.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] == 0);
+                CHECK(ttiom::dense::testing::last_step_sequence(stack).front() == "AB_0v2");
+            }
+            const std::span<const float> logits = stack.logits();
+            for (int r = 0; r < 2; ++r) {
+                const auto row_l = logits.subspan(
+                    static_cast<std::size_t>(r) * static_cast<std::size_t>(kVocab), static_cast<std::size_t>(kVocab));
+                out.hashes.push_back(hash_logits(row_l, argmax_logits(row_l)));
+            }
+        }
+
+        // 4-Session decode (G=32, AB_Lv3) for 2 steps.
+        for (int step_i = 0; step_i < 2; ++step_i) {
+            const std::array<std::int32_t, 4> toks{
+                t::token(50 + step_i, 0), t::token(50 + step_i, 1), t::token(50 + step_i, 2), t::token(50 + step_i, 3)};
+            const std::array<std::int32_t, 4> ss{0, 1, 2, 3};
+            const std::array<std::int64_t, 4> pp{9 + step_i, 9 + step_i, 8 + step_i, 8 + step_i};
+            const std::array<Mode, 4> mm{Mode::Decode, Mode::Decode, Mode::Decode, Mode::Decode};
+            const auto before = bd.totals();
+            stack.run(Step{
+                .mode = Mode::Decode,
+                .tokens = toks,
+                .start_pos = 9 + step_i,
+                .logits = Logits::All,
+                .sessions = ss,
+                .positions = pp,
+                .modes = mm});
+            const auto delta = bd.totals() - before;
+            if (fast_path) {
+                int fast_cnt = 0;
+                for (int l = 0; l < kLayers; ++l) {
+                    fast_cnt += fs->kit->step().fast_layer(l) ? 1 : 0;
+                }
+                CHECK(fast_cnt == kLayers);
+                CHECK(delta.readbacks == 0);
+                CHECK(delta.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] == 0);
+                CHECK(ttiom::dense::testing::last_step_sequence(stack).front() == "AB_0v3");
+            }
+            const std::span<const float> logits = stack.logits();
+            for (int r = 0; r < 4; ++r) {
+                const auto row_l = logits.subspan(
+                    static_cast<std::size_t>(r) * static_cast<std::size_t>(kVocab), static_cast<std::size_t>(kVocab));
+                out.hashes.push_back(hash_logits(row_l, argmax_logits(row_l)));
+            }
+        }
+
+        fs->kit->step().drain_pending();
+        out.total = fs->kit->step().counters();
+        for (int s = 0; s < 4; ++s) {
+            out.per_sess[static_cast<std::size_t>(s)] = fs->kit->step().counters(s);
+        }
+        for (int l = 0; l < kLayers; ++l) {
+            const auto c = fs->kit->profile().counts(static_cast<std::uint16_t>(l));
+            out.profile_counts.insert(out.profile_counts.end(), c.begin(), c.end());
+        }
+        ttiom::dense::testing::set_breakdown(stack, nullptr);
+        return out;
+    };
+
+    const BatchRun batch_ref = run_batch(false);
+    const BatchRun batch_fast = run_batch(true);
+    CHECK(batch_fast.hashes == batch_ref.hashes);
+    CHECK(batch_fast.total.routed_picks == batch_ref.total.routed_picks);
+    CHECK(batch_fast.total.hot_picks == batch_ref.total.hot_picks);
+    for (int s = 0; s < 4; ++s) {
+        CHECK(
+            batch_fast.per_sess[static_cast<std::size_t>(s)].routed_picks ==
+            batch_ref.per_sess[static_cast<std::size_t>(s)].routed_picks);
+        CHECK(
+            batch_fast.per_sess[static_cast<std::size_t>(s)].hot_picks ==
+            batch_ref.per_sess[static_cast<std::size_t>(s)].hot_picks);
+    }
+    CHECK(batch_fast.profile_counts == batch_ref.profile_counts);
+}
+
+TEST_CASE("qwen4_fast_path_512k_spec3") {
+    // AC6: context_length=524288 with BFP8_b KV and --spec 3 (verify_rows=4, Drafter + drafter_fill):
+    // all captures fit <= 256 MiB, all 10,240 experts remain resident (resident_layers == 40, 0 Cold picks),
+    // and 1-row Decode + 4-row Verify Window complete cleanly.
+    const StackSpec spec{
+        .context_length = 524'288,
+        .chunk_tokens = kChunk,
+        .sessions = 1,
+        .verify_rows = 4,
+        .fast_path = true,
+        .verify = false,
+        .kv_format = std::string("bfp8_b"),
+        .drafter = true,
+        .drafter_fill = true};
+    auto fs = open_stack(spec);
+    auto& stack = fs->full->stack();
+    const auto& stats = fs->full->traces();
+    CHECK(stats.region_bytes <= std::size_t{256} * 1024U * 1024U);
+    CHECK(stats.total_bytes <= stats.region_bytes);
+    const auto cap = fs->kit->step().expert_cache_capacity();
+    REQUIRE(cap.has_value());
+    CHECK(cap->all_backbone_resident);
+
+    ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+    ttiom::dense::testing::set_breakdown(stack, &bd);
+    const std::vector<std::int32_t> prompt = prompt_tokens(60, 16);
+    stack.run(Step{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::None});
+    fs->kit->step().end_prompt(0);
+
+    // 1-row Decode + 4-row Verify Window: 40 resident layers, 40 fast layers, 0 Cold picks.
+    const std::array<std::int32_t, 1> tok1{t::token(61, 0)};
+    stack.run(Step{.mode = Mode::Decode, .tokens = tok1, .start_pos = 16, .logits = Logits::None});
+    const std::vector<std::int32_t> ver = prompt_tokens(62, 4);
+    const std::array<std::int32_t, 4> s0_4{0, 0, 0, 0};
+    const std::array<std::int64_t, 4> p4{17, 18, 19, 20};
+    const std::array<Mode, 4> m4{Mode::Verify, Mode::Verify, Mode::Verify, Mode::Verify};
+    const auto before = bd.totals();
+    stack.run(Step{
+        .mode = Mode::Verify,
+        .tokens = ver,
+        .start_pos = 17,
+        .logits = Logits::All,
+        .sessions = s0_4,
+        .positions = p4,
+        .modes = m4});
+    const auto delta = bd.totals() - before;
+    int fast_cnt = 0;
+    for (int l = 0; l < kLayers; ++l) {
+        fast_cnt += fs->kit->step().fast_layer(l) ? 1 : 0;
+    }
+    CHECK(fast_cnt == kLayers);
+    CHECK(delta.readbacks == 0);
+    stack.commit(0, 2);
+    fs->kit->step().drain_pending();
+    const ttiom::MoeCounters c = fs->kit->step().counters();
+    CHECK(c.host_picks == 0);
+    CHECK(c.offline_picks == 0);
+    ttiom::dense::testing::set_breakdown(stack, nullptr);
 }

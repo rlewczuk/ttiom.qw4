@@ -221,9 +221,9 @@ struct Runtime {
     void run_segment(Shape&, SegmentId, bool replay);
     // The host routing of the `rows` staged rows into the shape's picks, weights and alternates.
     void route_rows(Shape&, int layer, int rows);
-    // Config::moe_fast_path_verify: compares the layer's device picks_out record and slot map against the host picks
+    // Config::moe_fast_path_verify: compares the layer's device picks_out records and slot map against the host picks
     // `s.picks`/`s.weights` just routed; std::runtime_error on any mismatch, else increments fast_path_verified.
-    void verify_fast_path(Shape&, int layer);
+    void verify_fast_path(Shape&, int layer, int rows, int variant);
     // Layer `layer`'s MoeInput of `rows` rows from the shape's host buffers: with picks, weights, alternates and the
     // staged x rows when `picked`, else empty ones (a sweep's cold_sum); chunk, chunks and first_row as MoeInput's.
     MoeInput moe_input(
@@ -463,22 +463,41 @@ void Runtime::capture() {
             ops::read_tile_rows(sp->program->buffers().streams, keep_pending_maps.at(sp->R), pr, 0);
         }
     }
-    // Structural support for the fused captures: enabled fast path, usable device bindings and more than one B
-    // variant. AB_L is captured where layer L and its predecessor are both structurally fast; the unified pieces where
-    // all layers are and every configured Engram layer is layer 1 or absent.
+    // Structural support for the fused captures: enabled fast path, usable device bindings and compact bucket `v`.
+    // AB_L(v) is captured for reachable decode buckets where layer L and its predecessor are structurally fast at v;
+    // the 1-row unified pieces where all layers are fast at v=1 and every configured Engram layer is layer 1 or absent.
     const int n_layers = moe_shape.backbone_layers;
-    std::vector<bool> fast_struct(static_cast<std::size_t>(n_layers), false);
+    std::vector<int> ab_buckets;
     if (config.moe_fast_path) {
-        for (int L = 0; L < n_layers; ++L) {
-            fast_struct[static_cast<std::size_t>(L)] = moe.fast_path_bindings(L).has_value() && moe.variants(L) > 1;
+        if (active == 1 && config.verify_rows > 0) {
+            ab_buckets.push_back(1);
+            const int verify_v = fast_path_variant(std::min(kMaxFastPathRows, config.verify_rows));
+            if (verify_v > 1) {
+                ab_buckets.push_back(verify_v);
+            }
+        } else {
+            const int max_v = fast_path_variant(std::min(kMaxFastPathRows, max_decode_rows));
+            for (int v = 1; v <= max_v; ++v) {
+                ab_buckets.push_back(v);
+            }
         }
     }
-    const auto fstruct = [fast_struct](int layer) {
-        return layer >= 0 && static_cast<std::size_t>(layer) < fast_struct.size() &&
-               fast_struct[static_cast<std::size_t>(layer)];
+    std::vector<std::array<bool, 6>> fast_struct(static_cast<std::size_t>(n_layers), std::array<bool, 6>{});
+    if (config.moe_fast_path) {
+        for (int L = 0; L < n_layers; ++L) {
+            const int n_vars = moe.variants(L);
+            for (const int v : ab_buckets) {
+                fast_struct[static_cast<std::size_t>(L)][static_cast<std::size_t>(v)] =
+                    n_vars > v && moe.fast_path_bindings(L, v).has_value();
+            }
+        }
+    }
+    const auto fstruct = [fast_struct](int layer, int v) {
+        return layer >= 0 && static_cast<std::size_t>(layer) < fast_struct.size() && v >= 1 && v <= 5 &&
+               fast_struct[static_cast<std::size_t>(layer)][static_cast<std::size_t>(v)];
     };
     const bool unified_capture =
-        std::all_of(fast_struct.begin(), fast_struct.end(), [](bool v) { return v; }) &&
+        std::all_of(fast_struct.begin(), fast_struct.end(), [](const std::array<bool, 6>& row) { return row[1]; }) &&
         std::all_of(engram_layers.begin(), engram_layers.end(), [](int layer) { return layer == 1; });
     traces.capture(
         [&](SegmentId id) { segment(s, id); },
@@ -486,7 +505,15 @@ void Runtime::capture() {
         drafter_variants,
         config.drafter_fill,
         /*h_variants=*/2,
-        [fstruct](int layer) { return fstruct(layer) && (layer == 0 || fstruct(layer - 1)); },
+        [fstruct, ab_buckets](int layer) {
+            std::vector<int> out;
+            for (const int v : ab_buckets) {
+                if (fstruct(layer, v) && (layer == 0 || fstruct(layer - 1, v))) {
+                    out.push_back(v);
+                }
+            }
+            return out;
+        },
         unified_capture);
     // Warm up the head's eager read_tile_rows on the zero logits: sample enqueues it outside H on fallback.
     s.program->head().warm();
@@ -642,20 +669,22 @@ void Runtime::segment(Shape& s, SegmentId id) {
         case SegmentId::Kind::A: s.program->segment_a(id.layer, s.hooks); break;
         case SegmentId::Kind::B: s.program->segment_b(id.layer, s.hooks); break;
         case SegmentId::Kind::H: s.program->segment_h(s.hooks); break;
-        case SegmentId::Kind::AB:
-            s.env.variant = 1;
-            s.program->segment_ab(id.layer, s.hooks);
+        case SegmentId::Kind::AB: {
+            const int v = id.variant >= 1 ? id.variant : 1;
+            s.env.variant = v;
+            s.program->segment_ab(id.layer, s.hooks, v);
             break;
+        }
         case SegmentId::Kind::U_L0:
             s.env.variant = 1;
             s.env.h_logits = false;
-            s.program->segment_ab(0, s.hooks);
+            s.program->segment_ab(0, s.hooks, 1);
             break;
         case SegmentId::Kind::U_rest: {
             const int h_variant = id.variant;
             s.env.variant = 1;
             for (int layer = 1; layer < moe_shape.backbone_layers; ++layer) {
-                s.program->segment_ab(layer, s.hooks);
+                s.program->segment_ab(layer, s.hooks, 1);
             }
             s.program->ffn_tail_fast_last(s.hooks);
             s.env.variant = h_variant;
@@ -702,12 +731,18 @@ void Runtime::run(const Step& step) {
     } stop_recording{*this};
     const int n_layers = moe_shape.backbone_layers;
     const bool replay = replays(R, replay_on, sink != nullptr);
-    const bool decode_1row = R == kDecodeRows && rows == 1 && step.mode == Mode::Decode;
+    bool all_decode_or_verify = rows >= 1 && rows <= kMaxFastPathRows;
+    for (int r = 0; r < rows && all_decode_or_verify; ++r) {
+        const Mode m = !step.modes.empty() ? step.modes[static_cast<std::size_t>(r)] : step.mode;
+        all_decode_or_verify = (m == Mode::Decode || m == Mode::Verify);
+    }
+    const bool decode_fast_shape = R == kDecodeRows && all_decode_or_verify;
+    const int fast_variant = decode_fast_shape ? fast_path_variant(rows) : 1;
     std::vector<bool> fast_layers(static_cast<std::size_t>(n_layers), false);
-    if (decode_1row && sink == nullptr && config.moe_fast_path) {
+    if (decode_fast_shape && sink == nullptr && config.moe_fast_path) {
         for (int layer = 0; layer < n_layers; ++layer) {
             fast_layers[static_cast<std::size_t>(layer)] =
-                moe.is_fast_path(layer) && moe.fast_path_bindings(layer).has_value();
+                moe.is_fast_path(layer) && moe.fast_path_bindings(layer, fast_variant).has_value();
         }
     }
     const int h_variant = (R == kDecodeRows && (step.logits != Logits::None || step.head_logits)) ? 1 : 0;
@@ -716,15 +751,15 @@ void Runtime::run(const Step& step) {
         std::all_of(engram_layers.begin(), engram_layers.end(), [](int layer) { return layer == 1; });
     const SegmentId u_l0{.kind = SegmentId::Kind::U_L0, .layer = 0};
     const SegmentId u_rest{.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = h_variant};
-    const SegmentId ab0{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 1};
-    const bool unified = rows <= R && replay && sink == nullptr && config.moe_fast_path &&
+    const SegmentId ab0{.kind = SegmentId::Kind::AB, .layer = 0, .variant = fast_variant};
+    const bool unified = rows == 1 && rows <= R && replay && sink == nullptr && config.moe_fast_path &&
                          !config.moe_fast_path_verify && all_fast && engram_at_most_1 && traces.has(u_l0) &&
                          traces.has(u_rest);
     const bool ab0_replay = rows <= R && !unified && replay && sink == nullptr && config.moe_fast_path &&
                             !config.moe_fast_path_verify && fast_layers[0] && traces.has(ab0);
     const bool layer0_fast_replay = unified || ab0_replay;
     const bool use_demb = layer0_fast_replay && device_embedding != nullptr;
-    const bool use_dpos = layer0_fast_replay;
+    const bool use_dpos = layer0_fast_replay && rows == 1;
 
     last_first_row = 0;
     if (rows > R) {
@@ -790,9 +825,9 @@ void Runtime::run(const Step& step) {
             perf::mark(bd, n_layers - 1, perf::Event::a_next_enqueued);
         }
         for (int layer = 0; !unified && layer < n_layers; ++layer) {
-            const bool fast = fast_layers[static_cast<std::size_t>(layer)];
+            bool fast = fast_layers[static_cast<std::size_t>(layer)];
             const bool prev_fast = layer == 0 || fast_layers[static_cast<std::size_t>(layer - 1)];
-            const SegmentId ab{.kind = SegmentId::Kind::AB, .layer = layer, .variant = 1};
+            const SegmentId ab{.kind = SegmentId::Kind::AB, .layer = layer, .variant = fast_variant};
             if (fast && replay && !config.moe_fast_path_verify && prev_fast && traces.has(ab)) {
                 fast_layers_mask |= std::uint64_t{1} << layer;
                 if (engram_layer(layer)) {
@@ -810,19 +845,27 @@ void Runtime::run(const Step& step) {
                 perf::mark(bd, layer, perf::Event::b_enqueued);
                 continue;
             }
+            // Traced A_L stays single-capture at m_live_cap = 1; for rows > 1 under replay without AB_L(fast_variant),
+            // fall back cleanly to host routing (and clear fast_layers[layer] so layer + 1 sees !prev_fast).
+            const bool eager_multi_row_fast = fast && rows > 1 && (!replay || config.moe_fast_path_verify);
+            if (fast && rows > 1 && !eager_multi_row_fast) {
+                fast = false;
+                fast_layers[static_cast<std::size_t>(layer)] = false;
+            }
             if (engram_layer(layer)) {
                 engram->upload(step, layer);
                 record_upload(layer);
             }
-            run_segment(s, {.kind = SegmentId::Kind::A, .layer = layer}, replay);
+            if (eager_multi_row_fast) {
+                run_segment(s, {.kind = SegmentId::Kind::A, .layer = layer, .variant = fast_variant}, /*replay=*/false);
+            } else {
+                run_segment(s, {.kind = SegmentId::Kind::A, .layer = layer}, replay);
+            }
             if (layer > 0) {
                 perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
             }
-            // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH): A_L's route_topk wrote the layer's picks and G=8 tables
-            // on device; skip the blocking readback and host routing and replay B_L v1. Router::run wired route_topk
-            // only under Config::moe_fast_path and a present fast_path_bindings(layer), so both gates must hold
-            // here too or stale picks and tables would be replayed. A PointSink forces the host path so points run
-            // eagerly.
+            // Fast-path Layer (015-QW4-PERF/MOE/FAST-PATH, MULTI-ROW): A_L's route_topk wrote the layer's picks and
+            // compact tables on device; skip the blocking readback and host routing and replay B_L(fast_variant).
             if (fast) {
                 fast_layers_mask |= std::uint64_t{1} << layer;
                 if (config.moe_fast_path_verify) {
@@ -830,10 +873,10 @@ void Runtime::run(const Step& step) {
                     perf::landed(bd, layer);
                     route_rows(s, layer, rows);
                     perf::mark(bd, layer, perf::Event::picks);
-                    verify_fast_path(s, layer);
+                    verify_fast_path(s, layer, rows, fast_variant);
                 }
                 moe.device_routed(layer);
-                run_segment(s, {.kind = SegmentId::Kind::B, .layer = layer, .variant = 1}, replay);
+                run_segment(s, {.kind = SegmentId::Kind::B, .layer = layer, .variant = fast_variant}, replay);
                 perf::mark(bd, layer, perf::Event::b_enqueued);
                 continue;
             }
@@ -1009,59 +1052,71 @@ void Runtime::route_rows(Shape& s, int layer, int rows) {
         std::span(s.alternate_weights).first(alts));
 }
 
-// Config::moe_fast_path_verify: compares the layer's device picks_out record and slot map against the host picks
+// Config::moe_fast_path_verify: compares the layer's device picks_out records and slot map against the host picks
 // `s.picks`/`s.weights` just routed by route_rows. std::runtime_error on any mismatch, else counts the verified layer.
-void Runtime::verify_fast_path(Shape& s, int layer) {
+void Runtime::verify_fast_path(Shape& s, int layer, int rows, int variant) {
     const auto fail = [&](const std::string& what) {
         throw std::runtime_error("LayerStack: Fast-path verify at layer " + std::to_string(layer) + ": " + what);
     };
     if (moe_shape.k != 8) {
         fail("moe_fast_path_verify requires k == 8, got " + std::to_string(moe_shape.k));
     }
-    const std::optional<FastPathBindings> b = moe.fast_path_bindings(layer);
+    const std::optional<FastPathBindings> b = moe.fast_path_bindings(layer, variant);
     if (!b.has_value() || b->picks_out == nullptr || b->slot_map == nullptr) {
         fail("no fast_path_bindings for this layer");
     }
-    constexpr std::size_t kPicksBytes = 16U * sizeof(std::uint32_t);        // [1, m_live_cap=1, 16] UINT32 row
+    const int cap = fast_path_cap(variant);
+    constexpr std::size_t kPicksBytes = 16U * sizeof(std::uint32_t);        // [1, 1, 16] UINT32 record
     constexpr std::size_t kSlotMapRowBytes = 256U * sizeof(std::uint16_t);  // [256] UINT16 row
-    std::array<std::uint32_t, 16> words{};
+    std::vector<std::uint32_t> words(static_cast<std::size_t>(rows) * 16U, 0U);
     std::array<std::uint16_t, 256> slot_row{};
     auto& cq0 = device.mesh_command_queue(0);
     ttnn::copy_to_host(
         cq0,
         *b->picks_out,
         reinterpret_cast<std::byte*>(words.data()),
-        tt::tt_metal::BufferRegion(static_cast<std::size_t>(layer) * kPicksBytes, kPicksBytes));
+        tt::tt_metal::BufferRegion(
+            static_cast<std::size_t>(layer) * static_cast<std::size_t>(cap) * kPicksBytes,
+            static_cast<std::size_t>(rows) * kPicksBytes));
     ttnn::copy_to_host(
         cq0,
         *b->slot_map,
         reinterpret_cast<std::byte*>(slot_row.data()),
         tt::tt_metal::BufferRegion(static_cast<std::size_t>(layer) * kSlotMapRowBytes, kSlotMapRowBytes));
-    for (int j = 0; j < 8; ++j) {
-        const auto uj = static_cast<std::size_t>(j);
-        const std::uint16_t expert = static_cast<std::uint16_t>((words[uj / 2] >> ((j & 1) * 16)) & 0xFFFFU);
-        const std::uint16_t slot = static_cast<std::uint16_t>((words[4U + (uj / 2)] >> ((j & 1) * 16)) & 0xFFFFU);
-        const std::uint32_t weight_bits = words[8U + uj];
-        const int want_expert = s.picks[uj];
-        const float want_weight = s.weights[uj];
-        if (static_cast<int>(expert) != want_expert) {
-            fail(
-                "rank " + std::to_string(j) + ": expert_id " + std::to_string(expert) + " != host " +
-                std::to_string(want_expert));
-        }
-        if (want_expert < 0 || want_expert >= 256) {
-            fail("rank " + std::to_string(j) + ": host expert " + std::to_string(want_expert) + " outside 0..255");
-        }
-        const std::uint16_t want_slot = slot_row[static_cast<std::size_t>(want_expert)];
-        if (slot != want_slot) {
-            fail(
-                "rank " + std::to_string(j) + ": slot " + std::to_string(slot) + " != slot_map[" +
-                std::to_string(want_expert) + "] " + std::to_string(want_slot));
-        }
-        if (weight_bits != std::bit_cast<std::uint32_t>(want_weight)) {
-            fail(
-                "rank " + std::to_string(j) + ": weight bits " + std::to_string(weight_bits) + " != host " +
-                std::to_string(std::bit_cast<std::uint32_t>(want_weight)));
+    for (int r = 0; r < rows; ++r) {
+        const std::size_t wbase = static_cast<std::size_t>(r) * 16U;
+        const std::size_t pbase = static_cast<std::size_t>(r) * 8U;
+        for (int j = 0; j < 8; ++j) {
+            const auto uj = static_cast<std::size_t>(j);
+            const std::uint16_t expert =
+                static_cast<std::uint16_t>((words[wbase + (uj / 2)] >> ((j & 1) * 16)) & 0xFFFFU);
+            const std::uint16_t slot =
+                static_cast<std::uint16_t>((words[wbase + 4U + (uj / 2)] >> ((j & 1) * 16)) & 0xFFFFU);
+            const std::uint32_t weight_bits = words[wbase + 8U + uj];
+            const int want_expert = s.picks[pbase + uj];
+            const float want_weight = s.weights[pbase + uj];
+            if (static_cast<int>(expert) != want_expert) {
+                fail(
+                    "row " + std::to_string(r) + " rank " + std::to_string(j) + ": expert_id " +
+                    std::to_string(expert) + " != host " + std::to_string(want_expert));
+            }
+            if (want_expert < 0 || want_expert >= 256) {
+                fail(
+                    "row " + std::to_string(r) + " rank " + std::to_string(j) + ": host expert " +
+                    std::to_string(want_expert) + " outside 0..255");
+            }
+            const std::uint16_t want_slot = slot_row[static_cast<std::size_t>(want_expert)];
+            if (slot != want_slot) {
+                fail(
+                    "row " + std::to_string(r) + " rank " + std::to_string(j) + ": slot " + std::to_string(slot) +
+                    " != slot_map[" + std::to_string(want_expert) + "] " + std::to_string(want_slot));
+            }
+            if (weight_bits != std::bit_cast<std::uint32_t>(want_weight)) {
+                fail(
+                    "row " + std::to_string(r) + " rank " + std::to_string(j) + ": weight bits " +
+                    std::to_string(weight_bits) + " != host " +
+                    std::to_string(std::bit_cast<std::uint32_t>(want_weight)));
+            }
         }
     }
     ++fast_path_verified;

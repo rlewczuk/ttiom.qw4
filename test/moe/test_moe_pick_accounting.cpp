@@ -573,13 +573,211 @@ TEST_CASE("PICK-ACCOUNTING: invalid begin does not consume pending picks; multi-
         CHECK(rig.step->counters().routed_picks == static_cast<std::uint64_t>(kK));
         CHECK(rig.world.count("wait_device") == 1);
     }
-    SUBCASE("multi-row enqueue") {
+    SUBCASE("rows > 16 enqueue throws") {
         PickRig rig;
         Driver d = rig.driver();
         d.fast_mask = 0;
-        d.run(Mode::Decode, 0, 2);  // 2-row step: Fast-path picks are 1-row only
+        d.run(Mode::Decode, 0, 17);  // >16 rows: Fast-path picks are 1..16 rows only
         CHECK_THROWS_AS(rig.step->enqueue_picks(0x1), std::logic_error);
         CHECK(rig.world.count("copy_picks_out") == 0);
         CHECK(rig.policy->observed.size() == static_cast<std::size_t>(kLayers));
+    }
+}
+
+TEST_CASE("MULTI-ROW: multi-Session decode unpacks all live rows into per-Session counters, observe, profile, trace") {
+    PickRig rig(/*with_trace=*/true);
+    rig.world.hot_variants = 6;
+    constexpr int kCap = 4;  // 4-row step -> variant 3 (G=32, cap=4)
+    rig.world.picks_out.assign(40 * kCap * kRecordBytes, std::byte{0});
+
+    // Write distinct picks for layers 0..1, rows 0..3 (stride = kCap).
+    std::array<std::array<Picks, 4>, 2> expected{};
+    for (int l = 0; l < 2; ++l) {
+        for (int r = 0; r < 4; ++r) {
+            expected[static_cast<std::size_t>(l)][static_cast<std::size_t>(r)] = make_picks(l, r + 10);
+            set_record(
+                rig.world.picks_out,
+                (l * kCap) + r,
+                std::span<const std::uint16_t>(expected[static_cast<std::size_t>(l)][static_cast<std::size_t>(r)].ids),
+                std::span<const std::uint32_t>(
+                    expected[static_cast<std::size_t>(l)][static_cast<std::size_t>(r)].bits));
+        }
+    }
+
+    Driver d = rig.driver();
+    d.layers = 2;
+    d.fast_mask = 0x3;
+    d.run_rows({
+        ttiom::test::moe::Row{.session = 0, .pos = 10, .mode = Mode::Decode},
+        ttiom::test::moe::Row{.session = 1, .pos = 20, .mode = Mode::Decode},
+        ttiom::test::moe::Row{.session = 2, .pos = 30, .mode = Mode::Decode},
+        ttiom::test::moe::Row{.session = 3, .pos = 40, .mode = Mode::Decode},
+    });
+    rig.step->cq0_finished();
+
+    const ttiom::MoeCounters total = rig.step->counters();
+    CHECK(rig.world.count("wait_device") == 0);
+    CHECK(total.routed_picks == 2U * 4U * static_cast<std::uint64_t>(kK));
+    CHECK(total.hot_picks == total.routed_picks);
+    for (int s = 0; s < 4; ++s) {
+        const ttiom::MoeCounters sc = rig.step->counters(s);
+        CHECK(sc.routed_picks == 2U * static_cast<std::uint64_t>(kK));
+        CHECK(sc.hot_picks == sc.routed_picks);
+    }
+
+    REQUIRE(rig.policy->observed.size() == 2);
+    for (int l = 0; l < 2; ++l) {
+        const auto& o = rig.policy->observed[static_cast<std::size_t>(l)];
+        CHECK(o.layer == l);
+        CHECK(o.tokens == 4);
+        REQUIRE(o.sessions.size() == 4);
+        REQUIRE(o.positions.size() == 4);
+        CHECK(o.positions[0] == 10);
+        CHECK(o.positions[1] == 20);
+        CHECK(o.positions[2] == 30);
+        CHECK(o.positions[3] == 40);
+        REQUIRE(o.experts.size() == 4U * kK);
+        for (int r = 0; r < 4; ++r) {
+            const Picks& ep = expected[static_cast<std::size_t>(l)][static_cast<std::size_t>(r)];
+            for (int j = 0; j < kK; ++j) {
+                const std::size_t idx = (static_cast<std::size_t>(r) * kK) + static_cast<std::size_t>(j);
+                CHECK(o.experts[idx] == static_cast<ttiom::placement::Expert>(ep.ids[static_cast<std::size_t>(j)]));
+                CHECK(float_bits(o.weights[idx]) == ep.bits[static_cast<std::size_t>(j)]);
+            }
+        }
+    }
+
+    rig.trace->flush();
+    const auto recs = read_step_records(rig.trace_path);
+    REQUIRE(recs.size() == 2);
+    CHECK(recs[0].tokens == 4);
+    CHECK(recs[1].tokens == 4);
+}
+
+TEST_CASE("MULTI-ROW: Verify Window commit_verify counts only kept rows and matches host path") {
+    SUBCASE("single-session 4-row Verify with 2 kept rows") {
+        PickRig rig(/*with_trace=*/true);
+        constexpr int kCap = 4;
+        rig.world.picks_out.assign(40 * kCap * kRecordBytes, std::byte{0});
+        std::array<Picks, 4> l0_picks{};
+        for (int r = 0; r < 4; ++r) {
+            l0_picks[static_cast<std::size_t>(r)] = make_picks(0, r + 100);
+            set_record(
+                rig.world.picks_out,
+                r,
+                std::span<const std::uint16_t>(l0_picks[static_cast<std::size_t>(r)].ids),
+                std::span<const std::uint32_t>(l0_picks[static_cast<std::size_t>(r)].bits));
+        }
+        const std::vector<std::uint64_t> prof_before(rig.profile.counts(0).begin(), rig.profile.counts(0).end());
+
+        Driver d = rig.driver();
+        d.layers = 1;
+        d.fast_mask = 0x1;
+        d.run_rows({
+            ttiom::test::moe::Row{.session = 0, .pos = 10, .mode = Mode::Verify},
+            ttiom::test::moe::Row{.session = 0, .pos = 11, .mode = Mode::Verify},
+            ttiom::test::moe::Row{.session = 0, .pos = 12, .mode = Mode::Verify},
+            ttiom::test::moe::Row{.session = 0, .pos = 13, .mode = Mode::Verify},
+        });
+        rig.step->cq0_finished();
+
+        // Before commit: no Verify rows counted, no observe, no tick.
+        CHECK(rig.step->counters().routed_picks == 0);
+        CHECK(rig.policy->observed.empty());
+        CHECK(rig.policy->ticks.empty());
+
+        // Commit 2 of 4 rows: only rows 0..1 are counted, observed, profiled, traced, and ticked.
+        rig.step->commit(0, 2);
+        CHECK(rig.step->counters().routed_picks == 2U * static_cast<std::uint64_t>(kK));
+        CHECK(rig.step->counters(0).routed_picks == 2U * static_cast<std::uint64_t>(kK));
+        REQUIRE(rig.policy->observed.size() == 1);
+        CHECK(rig.policy->observed[0].tokens == 2);
+        CHECK(rig.policy->observed[0].pos == 10);
+        REQUIRE(rig.policy->observed[0].experts.size() == 2U * kK);
+        for (int r = 0; r < 2; ++r) {
+            for (int j = 0; j < kK; ++j) {
+                const std::size_t idx = (static_cast<std::size_t>(r) * kK) + static_cast<std::size_t>(j);
+                CHECK(
+                    rig.policy->observed[0].experts[idx] ==
+                    static_cast<ttiom::placement::Expert>(
+                        l0_picks[static_cast<std::size_t>(r)].ids[static_cast<std::size_t>(j)]));
+            }
+        }
+        REQUIRE(rig.policy->ticks.size() == 1);
+        CHECK(rig.policy->ticks[0].tokens == 2);
+        // UsageProfile reflects only the 2 kept rows.
+        std::uint64_t prof_delta = 0;
+        const auto prof_after = rig.profile.counts(0);
+        for (std::size_t e = 0; e < prof_after.size(); ++e) {
+            prof_delta += prof_after[e] - prof_before[e];
+        }
+        CHECK(prof_delta == 2U * static_cast<std::uint64_t>(kK));
+        // drain_pending adds no extra tick.
+        rig.step->drain_pending();
+        CHECK(rig.policy->ticks.size() == 1);
+        rig.trace->flush();
+        const auto recs = read_step_records(rig.trace_path);
+        REQUIRE(recs.size() == 1);
+        CHECK(recs[0].tokens == 2);
+    }
+
+    SUBCASE("mixed Verify + Decode batch and mixed residency (layer 0 fast, layer 1 host)") {
+        PickRig rig;
+        constexpr int kCap = 4;  // 3 rows -> cap=4
+        rig.world.picks_out.assign(40 * kCap * kRecordBytes, std::byte{0});
+        for (int r = 0; r < 3; ++r) {
+            const Picks p = make_picks(0, r + 50);
+            set_record(
+                rig.world.picks_out, r, std::span<const std::uint16_t>(p.ids), std::span<const std::uint32_t>(p.bits));
+        }
+        Driver d = rig.driver();
+        d.layers = 2;
+        d.fast_mask = 0x1;  // layer 0 device-routed, layer 1 host-routed
+        d.run_rows({
+            ttiom::test::moe::Row{.session = 0, .pos = 5, .mode = Mode::Decode},
+            ttiom::test::moe::Row{.session = 1, .pos = 10, .mode = Mode::Verify},
+            ttiom::test::moe::Row{.session = 1, .pos = 11, .mode = Mode::Verify},
+        });
+        rig.step->cq0_finished();
+
+        // Reading counters before commit materializes non-verify row 0 (layer 0) without counting Verify rows.
+        CHECK(rig.step->counters(0).routed_picks == 2U * static_cast<std::uint64_t>(kK));
+        CHECK(rig.step->counters(1).routed_picks == 0);
+        CHECK(rig.policy->ticks.empty());
+
+        // Commit 1 of 2 Verify rows for session 1: both layers commit 1 kept row, single tick with 1 + 1 = 2 tokens.
+        rig.step->commit(1, 1);
+        CHECK(rig.step->counters(1).routed_picks == 2U * static_cast<std::uint64_t>(kK));
+        CHECK(rig.step->counters().routed_picks == 4U * static_cast<std::uint64_t>(kK));
+        REQUIRE(rig.policy->ticks.size() == 1);
+        CHECK(rig.policy->ticks[0].tokens == 2);
+    }
+
+    SUBCASE("drain_pending and reset before commit_verify do not count rejected Verify rows") {
+        PickRig rig;
+        constexpr int kCap = 4;
+        rig.world.picks_out.assign(40 * kCap * kRecordBytes, std::byte{0});
+        for (int r = 0; r < 4; ++r) {
+            const Picks p = make_picks(0, r + 200);
+            set_record(
+                rig.world.picks_out, r, std::span<const std::uint16_t>(p.ids), std::span<const std::uint32_t>(p.bits));
+        }
+        Driver d = rig.driver();
+        d.layers = 1;
+        d.fast_mask = 0x1;
+        d.run_rows({
+            ttiom::test::moe::Row{.session = 0, .pos = 10, .mode = Mode::Verify},
+            ttiom::test::moe::Row{.session = 0, .pos = 11, .mode = Mode::Verify},
+            ttiom::test::moe::Row{.session = 0, .pos = 12, .mode = Mode::Verify},
+            ttiom::test::moe::Row{.session = 0, .pos = 13, .mode = Mode::Verify},
+        });
+        rig.step->cq0_finished();
+        rig.step->drain_pending();
+        CHECK(rig.step->counters().routed_picks == 0);
+        CHECK(rig.policy->observed.empty());
+        rig.step->reset(0);
+        CHECK(rig.step->counters().routed_picks == 0);
+        CHECK(rig.policy->observed.empty());
+        CHECK(rig.policy->ticks.empty());
     }
 }

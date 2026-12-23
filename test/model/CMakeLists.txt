@@ -596,6 +596,17 @@ ttiom_add_test(NAME qwen4_fast_path_drafter COMMAND test_qwen4_fast_path --test-
 #     scripts/device-run --device --ram --timeout 1200 -- ctest --test-dir build -R '^qwen4_fast_path_demb_dpos$'
 ttiom_add_test(NAME qwen4_fast_path_demb_dpos COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_demb_dpos
                LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL)
+# qwen4_fast_path_multi_row: MULTI-ROW --spec 3 Verify Windows (4 rows, G=32, kept_rows < 4), >16 -> <=16 stale-row
+# transition, and 2-/4-Session decode bitwise parity + exact counters/UsageProfile parity (writes < 1 MiB).
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 1200 -- ctest --test-dir build -R '^qwen4_fast_path_multi_row$'
+ttiom_add_test(NAME qwen4_fast_path_multi_row COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_multi_row
+               LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL)
+# qwen4_fast_path_512k_spec3: 512K context + BFP8_b KV + --spec 3 trace budget <= 256 MiB and 10,240-expert residency.
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4-mtp.gguf \
+#     scripts/device-run --device --ram --timeout 1200 -- ctest --test-dir build -R '^qwen4_fast_path_512k_spec3$'
+ttiom_add_test(NAME qwen4_fast_path_512k_spec3 COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_512k_spec3
+               LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL)
 
 # KV-POLICY: Qwen's Session state KV I/O (src/model/dense/kv_io.*, session_state.cpp) on a loaded Recipe of
 # layers {1, 3} with the Engram (all three state parts, ≈ 200 MB of weights), C 8,192 (plan Decisions 1, 2).
