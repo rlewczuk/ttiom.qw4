@@ -213,7 +213,7 @@ std::filesystem::path require_golden_root(std::string_view set_name) {
 }
 
 // Per-layer Drafter stage test on an MTP golden set (prefill, decode, chain/2, chain/3).
-void run_drafter_per_layer(std::string_view set_name, std::int64_t from_state) {
+void run_drafter_per_layer(std::string_view set_name, std::int64_t from_state, bool dense_reordered = false) {
     const auto root = require_golden_root(set_name);
     const Golden g = Golden::open(set_name, root);
     const CeilingReport report = CeilingReport::open(set_name, root);
@@ -227,7 +227,8 @@ void run_drafter_per_layer(std::string_view set_name, std::int64_t from_state) {
         .sessions = 1,
         .fp32 = "hc,qsa,indexer,router",
         .kv_format = "bfp8_b",
-        .verify_rows = 4};
+        .verify_rows = 4,
+        .dense_reordered = dense_reordered};
 
     q::RecipeOptions ropt{
         .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &shared_drafter_gguf()};
@@ -243,6 +244,15 @@ void run_drafter_per_layer(std::string_view set_name, std::int64_t from_state) {
         .gguf = &shared_model_gguf()};
     ttiom::dense::MemoryReport mem;
     recipe.load(ctx, mem);
+    if (dense_reordered) {
+        const auto* dw = recipe.drafter_weights();
+        REQUIRE(dw != nullptr);
+        for (const char* w : {"layers.40.self_attn.q_proj.weight", "mtp.fc_embedding.weight", "mtp.fc_hidden.weight"}) {
+            CAPTURE(w);
+            CHECK(dw->plan(w).layout.kind == ttiom::dense::LayoutKind::BankOrder);
+            CHECK(dw->plan(w).layout.k_order == ttiom::dense::KOrder::Reordered);
+        }
+    }
 
     DrafterOnlyMoe moe(td::device(), shared_drafter_gguf(), recipe.moe_shape());
     ShapeEnv env{.device = td::device(), .R = 32, .config = cfg, .rows = 0, .step = 0};
@@ -1180,11 +1190,143 @@ void run_drafter_fast_path_stage() {
     }
 }
 
+// Fast (<10 s) focused default check for Drafter STREAM-REST BankOrder/Reordered dispatch (q_proj + mtp.fc_*)
+// and golden parity across 32-row and 1..4-row live buckets via DrafterProgram::segment_a.
+void run_drafter_stream_rest_smoke() {
+    const auto root = require_golden_root("mtp-s1");
+    const Golden g = Golden::open("mtp-s1", root);
+    const CeilingReport report = CeilingReport::open("mtp-s1", root);
+    const auto precision = tq::ceiling_precision(report);
+    const int L = tq::kDrafterLayer;
+    const auto& emb = shared_embedding();
+
+    ttiom::dense::Config cfg{
+        .context_length = std::max<std::int64_t>(4096, g.end() + 64),
+        .chunk_tokens = 32,
+        .sessions = 1,
+        .fp32 = "hc,qsa,indexer,router",
+        .kv_format = "bfp8_b",
+        .verify_rows = 4,
+        .dense_reordered = true};
+
+    q::RecipeOptions ropt{
+        .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &shared_drafter_gguf()};
+    q::Recipe recipe(shared_model_gguf(), cfg, precision, std::move(ropt));
+    ttiom::dense::Context ctx{
+        .device = td::device(),
+        .decode_rows = 32,
+        .chunk_tokens = 32,
+        .upload = {},
+        .upload_sharded = {},
+        .sweep_tokens = 32,
+        .engram_layers = {},
+        .gguf = &shared_model_gguf()};
+    ttiom::dense::MemoryReport mem;
+    recipe.load(ctx, mem);
+
+    const auto* dw = recipe.drafter_weights();
+    REQUIRE(dw != nullptr);
+    for (const char* w : {"layers.40.self_attn.q_proj.weight", "mtp.fc_embedding.weight", "mtp.fc_hidden.weight"}) {
+        CAPTURE(w);
+        CHECK(dw->plan(w).layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(dw->plan(w).layout.k_order == ttiom::dense::KOrder::Reordered);
+    }
+
+    ShapeEnv env{.device = td::device(), .R = 32, .config = cfg, .rows = 0, .step = 0};
+    q::Program backbone(env, recipe);
+    q::DrafterProgram drafter(env, recipe, backbone);
+
+    const std::vector<std::string> check_pts = {
+        "mtp.enorm", "mtp.hnorm", "mtp.emb", "in", "attn.x", "attn.post", "attn.y", "mid", "ffn.x", "router.logits"};
+    const auto& all_tokens = g.tokens();
+    const std::size_t row_bytes = emb.row_bytes();
+    std::vector<std::byte> e0_host(32 * row_bytes, std::byte{0});
+
+    std::map<std::string, FloatAcc> acc;
+    auto run_slice = [&](std::int64_t first, int rows) {
+        std::vector<std::int32_t> next_tokens(static_cast<std::size_t>(rows));
+        std::vector<q::QsaRow> qsa_rows(static_cast<std::size_t>(rows));
+        std::vector<int> head_rows(static_cast<std::size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            next_tokens[static_cast<std::size_t>(r)] = all_tokens[static_cast<std::size_t>(first + r + 1)];
+            qsa_rows[static_cast<std::size_t>(r)] = {.row = r, .session = 0, .pos = first + r};
+            head_rows[static_cast<std::size_t>(r)] = r;
+        }
+        std::fill(e0_host.begin(), e0_host.end(), std::byte{0});
+        emb.gather(next_tokens, std::span(e0_host).first(static_cast<std::size_t>(rows) * row_bytes));
+        ttnn::copy_to_device(
+            td::device().mesh_command_queue(0),
+            e0_host.data(),
+            drafter.e0(),
+            tt::tt_metal::BufferRegion(0, static_cast<std::size_t>(rows) * row_bytes));
+
+        drafter.set_tables(q::DrafterStepPlan{
+            .h_source = q::DrafterStepPlan::Source::none,
+            .qsa_rows = qsa_rows,
+            .head_rows = head_rows,
+            .save_out = false});
+        drafter.write_tables();
+
+        const auto gh = g.rows(L, "mtp.h", first, rows);
+        const auto gt = g.index_rows(L, "indexer.topk", first, rows);
+        EagerMode eager;
+        eager.override("mtp.h", L, gh.data);
+        std::vector<std::int32_t> block_picks;
+        block_picks.reserve(static_cast<std::size_t>(rows) * tq::kQsaPicks);
+        for (int r = 0; r < rows; ++r) {
+            const auto bp = tq::golden_block_picks(gt.row(r), 0);
+            block_picks.insert(block_picks.end(), bp.begin(), bp.end());
+        }
+        eager.override(q::kQsaOwnPicks, L, std::move(block_picks));
+        for (const auto& pt : check_pts) {
+            eager.probe(pt, L);
+        }
+        const Step eager_step{.mode = Mode::Decode, .tokens = next_tokens, .start_pos = first, .logits = Logits::None};
+        eager.step_begin(eager_step);
+        env.points = &eager;
+        env.rows = rows;
+        ++env.step;
+        drafter.segment_a();
+        tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+        eager.step_end();
+        env.points = nullptr;
+
+        for (const auto& pt : check_pts) {
+            const auto got = eager.probed(pt, L);
+            const HostTensor<float> ref = g.rows(L, pt, first, rows);
+            auto& fa = acc[pt];
+            fa.got.insert(fa.got.end(), got.begin(), got.end());
+            fa.ref.insert(fa.ref.end(), ref.data.begin(), ref.data.end());
+        }
+    };
+
+    // Cover 32-row bucket plus live rows 1, 2, 3, 4 on contiguous mtp-s1 prefix (42 tokens <= g.n_tokens()).
+    std::int64_t pos = 0;
+    for (const int rows : {32, 1, 2, 3, 4}) {
+        REQUIRE(pos + rows <= g.n_tokens());
+        run_slice(pos, rows);
+        pos += rows;
+    }
+
+    for (const auto& [pt, fa] : acc) {
+        const auto m = td::compare(fa.got, fa.ref);
+        const auto b = tq::point_bound(report, Phase::Prefill, L, pt);
+        CHECK(m.nonfinite_equal);
+        if (b) {
+            CAPTURE(pt);
+            CHECK(m.rel_l2 <= *b);
+        }
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("fast") {
     TEST_CASE("drafter stage: mtp-s1 per-layer (prefill, decode, chain/2, chain/3)") {
         run_drafter_per_layer("mtp-s1", 0);
+    }
+    TEST_CASE("drafter stage: STREAM-REST BankOrder Reordered (q_proj + mtp.fc_*) mtp-s1 smoke") {
+        run_drafter_stream_rest_smoke();
     }
     TEST_CASE("drafter stage: fast path routing uses sparse active_row and G=8 tables") {
         run_drafter_fast_path_stage();
@@ -1192,6 +1334,9 @@ TEST_SUITE("fast") {
 }
 
 TEST_SUITE("full") {
+    TEST_CASE("drafter stage full: STREAM-REST BankOrder Reordered (q_proj + mtp.fc_*) mtp-s1 per-layer") {
+        run_drafter_per_layer("mtp-s1", 0, /*dense_reordered=*/true);
+    }
     TEST_CASE("drafter stage full: mtp-l1 per-layer from state 2048") { run_drafter_per_layer("mtp-l1", 2048); }
     TEST_CASE("drafter stage full: mtp-s1 free from device Backbone streams (q8_0)") {
         run_drafter_free("mtp-s1", q8_model_path());

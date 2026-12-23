@@ -63,6 +63,7 @@ struct FixtureOptions {
     std::optional<std::string> gdn_fuse{};  // dense::Config::gdn_fuse; nullopt: TTIOM_GDN_FUSE or Config's default
     std::optional<bool> router_fused{};     // dense::Config::router_fused; nullopt: Config's default (true)
     std::optional<bool> dense_stream{};     // dense::Config::dense_stream; nullopt: Config's default (true)
+    std::optional<bool> dense_reordered{};  // dense::Config::dense_reordered; nullopt: Config's default (false)
     bool moe_fast_path = false;             // dense::Config::moe_fast_path (RouteTopk wiring in Router::run)
 };
 

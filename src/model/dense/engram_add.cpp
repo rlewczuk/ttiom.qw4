@@ -22,10 +22,8 @@
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
-#include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 
-#include "dense/compute_config.hpp"
 #include "dense/tensor_helpers.hpp"
 #include "model/dense/engram_history.hpp"
 #include "ttiom/ops/block_norm.hpp"
@@ -71,7 +69,20 @@ public:
         eps_(static_cast<float>(env.args.rms_norm_eps)),
         // One fidelity for either Device Pack dtype of key_proj and value_proj (bfp8_b, or bf16 under --dense-bf16):
         // the stage names neither.
-        compute_(dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4)) {
+        key_mm_(
+            env,
+            "ple.key_proj.weight",
+            env.first_loaded("ple.key_proj.weight", env.args.engram_layers),
+            tt::tt_metal::MathFidelity::HiFi4,
+            ttnn::DataType::FLOAT32,
+            ttnn::DataType::BFLOAT16),
+        value_mm_(
+            env,
+            "ple.value_proj.weight",
+            env.first_loaded("ple.value_proj.weight", env.args.engram_layers),
+            tt::tt_metal::MathFidelity::HiFi4,
+            ttnn::DataType::FLOAT32,
+            ttnn::DataType::BFLOAT16) {
         const auto R = static_cast<std::uint32_t>(env.R);
         if (env.args.hc_count != kStreams || env.args.ple_embed_dim != kWidth ||
             env.args.ple_conv_kernel_size != kTaps || R % 32 != 0) {
@@ -117,8 +128,8 @@ public:
         // key, value: bf16 rows times the Pack's weights, fp32 accumulation and output.
         {
             const ttnn::Tensor x = ttnn::tilize_with_zero_padding(rows);
-            matmul(x, env_.weight(layer, w + "key_proj.weight"), X_);
-            matmul(x, env_.weight(layer, w + "value_proj.weight"), value_);
+            key_mm_.run(layer, x, env_.weight(layer, w + "key_proj.weight"), X_);
+            value_mm_.run(layer, x, env_.weight(layer, w + "value_proj.weight"), value_);
         }
         env_.point("engram.value", layer, value_);
         ops::block_norm(X_, env_.weight(layer, w + "norm_key.weight"), eps_, A_, kGroup, true);
@@ -217,26 +228,10 @@ private:
         return out;
     }
 
-    void matmul(const ttnn::Tensor& a, const ttnn::Tensor& w, ttnn::Tensor& out) const {
-        ttnn::matmul(
-            a,
-            w,
-            false,
-            false,
-            std::nullopt,
-            ttnn::DataType::FLOAT32,
-            std::nullopt,
-            std::nullopt,
-            compute_,
-            std::nullopt,
-            std::nullopt,
-            out);
-    }
-
     StageEnv& env_;
     EngramHistory& history_;
     float eps_;
-    ttnn::ComputeKernelConfig compute_;
+    WeightMatmul key_mm_, value_mm_;
     // fp32 TILE [1,1,R,8192] unless said: X key, then query, then gated; A key's norm, then key·query, then n; C the
     // conv, then the output; value [R, 2048]; tap_ [R, 8192] ROW_MAJOR, a tap's rows; gate_ [R/32, 4, 32, 1].
     ttnn::Tensor X_, A_, C_, value_, tap_, gate_;

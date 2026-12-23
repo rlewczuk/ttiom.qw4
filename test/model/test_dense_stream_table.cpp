@@ -274,13 +274,13 @@ TEST_SUITE("host") {
         }
     }
 
-    TEST_CASE("Decode live rows 1 to 4 share the choice and the paired prefill packing") {
+    TEST_CASE("Decode live rows 1 to 4, 16 and 32 share the choice and the paired prefill packing") {
         const auto dev = p150a_device();
         for (const DenseStreamKey& base :
              {key(256, 8192, ttnn::DataType::FLOAT32, ttnn::DataType::FLOAT32, WeightFormat::Bf16, 2, false),
               key(2048, 8192, ttnn::DataType::FLOAT32, ttnn::DataType::FLOAT32, WeightFormat::Bf16, 2, true)}) {
             std::uint32_t ref_kt = 0, ref_nt = 0, ref_npb = 0, ref_np = 0;
-            for (const std::uint32_t rows : {1U, 2U, 3U, 4U}) {
+            for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 16U, 32U}) {
                 DenseStreamKey k = base;
                 k.rows = rows;
                 const auto res = dense_stream_lookup(dev, k);
@@ -303,7 +303,7 @@ TEST_SUITE("host") {
                 }
                 CHECK(res->prefill.plan.nt_per_bank == ref_npb);
             }
-            for (const std::uint32_t bad_rows : {0U, 5U, 32U}) {
+            for (const std::uint32_t bad_rows : {0U, 5U, 15U, 33U}) {
                 DenseStreamKey k = base;
                 k.rows = bad_rows;
                 CHECK_FALSE(dense_stream_lookup(dev, k).has_value());
@@ -445,6 +445,175 @@ TEST_SUITE("host") {
             REQUIRE(dense_stream_lookup(dev, k));
             ++k.legacy_k_block;
             CHECK_FALSE(dense_stream_lookup(dev, k));
+        }
+    }
+
+    TEST_CASE("standalone_dense_stream_site maps mixers and STREAM-REST families with fusion and precision gates") {
+        const auto dev = p150a_device();
+        const Precision all_fp32{.hc = true, .qsa = true, .indexer = true, .router = true};
+        const Precision no_fp32{};
+
+        // Mixers keep reordered_only == false and respect gdn_proj / gdn_norm / precision.qsa.
+        {
+            const auto qkv =
+                standalone_dense_stream_site("linear_attn.in_proj_qkv.weight", false, true, false, false, all_fp32);
+            REQUIRE(qkv);
+            CHECK_FALSE(qkv->reordered_only);
+            CHECK(qkv->schedule == DenseStreamSchedule::Ascending);
+            CHECK_FALSE(
+                standalone_dense_stream_site("linear_attn.in_proj_qkv.weight", true, true, false, false, all_fp32));
+        }
+        {
+            const auto out =
+                standalone_dense_stream_site("linear_attn.out_proj.weight", false, true, false, false, all_fp32);
+            REQUIRE(out);
+            CHECK_FALSE(out->reordered_only);
+            CHECK(out->io.l1_input);
+            CHECK_FALSE(
+                standalone_dense_stream_site("linear_attn.out_proj.weight", false, false, false, false, all_fp32));
+        }
+        {
+            const auto o = standalone_dense_stream_site("self_attn.o_proj.weight", false, true, false, false, all_fp32);
+            REQUIRE(o);
+            CHECK_FALSE(o->reordered_only);
+            CHECK_FALSE(standalone_dense_stream_site("self_attn.o_proj.weight", false, true, false, false, no_fp32));
+        }
+
+        // Engram PLE key/value: DRAM BF16 -> FP32, reordered_only, ungated by fusion/precision.
+        for (const auto& [name, n] : std::vector<std::pair<std::string_view, std::uint32_t>>{
+                 {"ple.key_proj.weight", 8192U}, {"ple.value_proj.weight", 2048U}}) {
+            const auto site = standalone_dense_stream_site(name, true, true, true, true, no_fp32);
+            REQUIRE(site);
+            CHECK(site->reordered_only);
+            CHECK_FALSE(site->io.l1_input);
+            CHECK(site->x_dtype == ttnn::DataType::BFLOAT16);
+            CHECK(site->out_dtype == ttnn::DataType::FLOAT32);
+            CHECK(site->schedule == DenseStreamSchedule::Default);
+            for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 16U, 32U}) {
+                const auto choice = select_dense_stream_choice(
+                    dev,
+                    2048U,
+                    n,
+                    WeightFormat::Bf16,
+                    site->x_dtype,
+                    site->out_dtype,
+                    tt::tt_metal::MathFidelity::HiFi4,
+                    *site,
+                    rows,
+                    DenseStreamRowRegime::Decode,
+                    /*allow_reordered=*/true);
+                REQUIRE(choice);
+                CHECK(choice->k_order == ttiom::dense::KOrder::Reordered);
+                CHECK(choice->config.accum_k_block == 0U);
+            }
+        }
+
+        // QSA q_proj: L1 FP32 -> FP32, reordered_only, gated on !qsa_fused && precision.qsa.
+        {
+            const auto site =
+                standalone_dense_stream_site("self_attn.q_proj.weight", false, true, true, false, all_fp32);
+            REQUIRE(site);
+            CHECK(site->reordered_only);
+            CHECK(site->io.l1_input);
+            CHECK(site->x_dtype == ttnn::DataType::FLOAT32);
+            CHECK(site->out_dtype == ttnn::DataType::FLOAT32);
+            CHECK_FALSE(standalone_dense_stream_site("self_attn.q_proj.weight", false, true, true, true, all_fp32));
+            CHECK_FALSE(standalone_dense_stream_site("self_attn.q_proj.weight", false, true, true, false, no_fp32));
+            for (const std::uint32_t rows : {1U, 2U, 3U, 4U, 16U, 32U}) {
+                const auto choice = select_dense_stream_choice(
+                    dev,
+                    2048U,
+                    8192U,
+                    WeightFormat::Bf16,
+                    site->x_dtype,
+                    site->out_dtype,
+                    tt::tt_metal::MathFidelity::HiFi4,
+                    *site,
+                    rows,
+                    DenseStreamRowRegime::Decode,
+                    /*allow_reordered=*/true);
+                REQUIRE(choice);
+                CHECK(choice->k_order == ttiom::dense::KOrder::Reordered);
+                CHECK(choice->config.accum_k_block == 0U);
+                CHECK_FALSE(choice->plan.stream_x);
+            }
+            const auto prefill = select_dense_stream_choice(
+                dev,
+                2048U,
+                8192U,
+                WeightFormat::Bf16,
+                site->x_dtype,
+                site->out_dtype,
+                tt::tt_metal::MathFidelity::HiFi4,
+                *site,
+                2048U,
+                DenseStreamRowRegime::Prefill,
+                /*allow_reordered=*/false);
+            REQUIRE(prefill);
+            CHECK(prefill->plan.row_mode == DenseStreamRowMode::Chunk);
+        }
+
+        // Unfused GR up projections: DRAM FP32 -> FP32, reordered_only, gated on !gr_fused && precision.hc.
+        for (const std::string_view name :
+             {"attn_hyper_connection.input_mix_weight_up.weight",
+              "mlp_hyper_connection.input_mix_weight_up.weight",
+              "hyper_connection_mixer.input_mix_weight_up.weight",
+              "mtp.hyper_connection_mixer.input_mix_weight_up.weight"}) {
+            const auto site = standalone_dense_stream_site(name, false, true, false, false, all_fp32);
+            REQUIRE(site);
+            CHECK(site->reordered_only);
+            CHECK_FALSE(site->io.l1_input);
+            CHECK_FALSE(standalone_dense_stream_site(name, false, true, true, false, all_fp32));
+            CHECK_FALSE(standalone_dense_stream_site(name, false, true, false, false, no_fp32));
+            const auto choice = select_dense_stream_choice(
+                dev,
+                256U,
+                8192U,
+                WeightFormat::Bf16,
+                site->x_dtype,
+                site->out_dtype,
+                tt::tt_metal::MathFidelity::HiFi4,
+                *site,
+                32U,
+                DenseStreamRowRegime::Decode,
+                /*allow_reordered=*/true);
+            REQUIRE(choice);
+            CHECK(choice->k_order == ttiom::dense::KOrder::Reordered);
+        }
+
+        // Drafter mtp.fc_embedding / mtp.fc_hidden: L1 FP32 -> FP32, reordered_only, gated on precision.hc only.
+        for (const std::string_view name : {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight"}) {
+            const auto site = standalone_dense_stream_site(name, false, true, true, true, all_fp32);
+            REQUIRE(site);
+            CHECK(site->reordered_only);
+            CHECK(site->io.l1_input);
+            CHECK_FALSE(standalone_dense_stream_site(name, false, true, false, false, no_fp32));
+            const auto choice = select_dense_stream_choice(
+                dev,
+                2048U,
+                2048U,
+                WeightFormat::Bf16,
+                site->x_dtype,
+                site->out_dtype,
+                tt::tt_metal::MathFidelity::HiFi4,
+                *site,
+                16U,
+                DenseStreamRowRegime::Decode,
+                /*allow_reordered=*/true);
+            REQUIRE(choice);
+            CHECK(choice->k_order == ttiom::dense::KOrder::Reordered);
+        }
+
+        // Omitted narrow sites return std::nullopt.
+        for (const std::string_view omitted :
+             {"self_attn.k_proj.weight",
+              "self_attn.v_proj.weight",
+              "self_attn.indexer.index_qk_proj.weight",
+              "attn_hyper_connection.down_inject.weight",
+              "mlp.shared_expert.gate_proj.weight",
+              "mlp.gate.weight",
+              "linear_attn.in_proj_a.weight"}) {
+            CHECK_FALSE(standalone_dense_stream_site(omitted, false, true, false, false, all_fp32));
         }
     }
 }

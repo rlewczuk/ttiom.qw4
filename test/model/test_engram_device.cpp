@@ -25,6 +25,7 @@
 
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
+#include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "alloc_check.hpp"
@@ -528,5 +529,132 @@ TEST_CASE("engram: Verify Window + commit + hash seed + next step equals sequent
         CHECK(bitwise_equal(std::span<const float>(out.values).subspan(0, w), ref_out[2]));
         CHECK(bitwise_equal(std::span<const float>(out.values).subspan(w, w), ref_out[3]));
         CHECK(bitwise_equal(std::span<const float>(out.values).subspan(2 * w, w), ref_out[4]));
+    }
+}
+
+TEST_CASE("engram: STREAM-REST BankOrder Reordered passes golden bounds, trace replay == eager, exact off is bitwise") {
+    t::Fixture& f_reord = t::Fixture::get({
+        .layers = {kLayer},
+        .precision = std::nullopt,
+        .top = false,
+        .engram = true,
+        .dense_stream = true,
+        .dense_reordered = true,
+    });
+    t::Fixture& f_exact = t::Fixture::get({
+        .layers = {kLayer},
+        .precision = std::nullopt,
+        .top = false,
+        .engram = true,
+        .dense_stream = true,
+        .dense_reordered = false,
+    });
+    t::Fixture& f_legacy = t::Fixture::get({
+        .layers = {kLayer},
+        .precision = std::nullopt,
+        .top = false,
+        .engram = true,
+        .dense_stream = false,
+        .dense_reordered = false,
+    });
+
+    for (const char* w : {"layers.1.ple.key_proj.weight", "layers.1.ple.value_proj.weight"}) {
+        CAPTURE(w);
+        CHECK(f_reord.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(f_reord.recipe().weights().plan(w).layout.k_order == ttiom::dense::KOrder::Reordered);
+        CHECK(f_exact.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::Interleaved);
+        CHECK(f_legacy.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::Interleaved);
+    }
+
+    // 1. Golden bounds with BankOrder Reordered across Chunk, Score16 and Decode.
+    {
+        t::Driver d(f_reord, "s1", kLayer);
+        const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f_reord.gguf());
+        REQUIRE(policy != nullptr);
+        t::EngramHook hook(
+            f_reord, std::make_unique<ttiom::engram::EngramStage>(f_reord.gguf(), *policy, ttiom::engram::Config{}));
+        hook.stage().reset(0);
+        history(f_reord).reset(0);
+        const t::Schedule s{0, {{t::Shape::Chunk, 0, 64}}};
+        const auto got = d.run(s, {"engram.out"}, [&](t::StepContext& c) { t::engram_call(hook, c); });
+        t::expect_compared(d, got, s, {"engram.out"});
+    }
+
+    // 2. dense_reordered=false matches dense_stream=false bitwise.
+    {
+        t::Driver de(f_exact, "s1", kLayer);
+        t::Driver dl(f_legacy, "s1", kLayer);
+        const auto run_one = [](t::Fixture& f, t::Driver& d) {
+            const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f.gguf());
+            REQUIRE(policy != nullptr);
+            t::EngramHook hook(
+                f, std::make_unique<ttiom::engram::EngramStage>(f.gguf(), *policy, ttiom::engram::Config{}));
+            hook.stage().reset(0);
+            history(f).reset(0);
+            const std::span<const std::int32_t> toks(d.golden().tokens());
+            const std::vector<std::int32_t> sess(4, 0);
+            const std::vector<std::int64_t> pos{0, 1, 2, 3};
+            const std::vector<ttiom::dense::Mode> modes(4, ttiom::dense::Mode::Decode);
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = toks.subspan(0, 4),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::Last,
+                .sessions = sess,
+                .positions = pos,
+                .modes = modes};
+            return d.run_step(step, t::kDecodeR, {"engram.out"}, [&](t::StepContext& c) { t::engram_call(hook, c); })
+                .at("engram.out")
+                .values;
+        };
+        CHECK(bitwise_equal(run_one(f_exact, de), run_one(f_legacy, dl)));
+    }
+
+    // 3. Metal trace capture + replay == eager with BankOrder Reordered at R=32.
+    {
+        t::Driver d(f_reord, "s1", kLayer);
+        q::Program& p = d.program(t::kDecodeR);
+        q::Buffers& b = p.buffers();
+        d.env(t::kDecodeR).points = nullptr;
+        const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f_reord.gguf());
+        REQUIRE(policy != nullptr);
+        t::EngramHook hook(
+            f_reord, std::make_unique<ttiom::engram::EngramStage>(f_reord.gguf(), *policy, ttiom::engram::Config{}));
+        const std::span<const std::int32_t> toks(d.golden().tokens());
+        const std::vector<std::int32_t> sess(4, 0);
+        const std::vector<std::int64_t> pos{0, 1, 2, 3};
+        const std::vector<ttiom::dense::Mode> modes(4, ttiom::dense::Mode::Decode);
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = toks.subspan(0, 4),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::Last,
+            .sessions = sess,
+            .positions = pos,
+            .modes = modes};
+        p.tables({&step, 1});
+        p.write_tables(0);
+        hook.stage().reset(0);
+        history(f_reord).reset(0);
+        const ttnn::Tensor& rows = hook.rows(step, t::kDecodeR);
+        t::StepContext ctx{.driver = d, .program = p, .step = step, .layer = kLayer, .first = 0, .rows = 4};
+        ctx.write(b.streams, "in");
+        p.slots().engram->run(kLayer, rows);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> eager = t::read_floats(b.streams);
+
+        namespace trace = ttnn::operations::trace;
+        history(f_reord).reset(0);
+        ctx.write(b.streams, "in");
+        const ttnn::MeshTraceId tid = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+        p.slots().engram->run(kLayer, rows);
+        trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+
+        history(f_reord).reset(0);
+        ctx.write(b.streams, "in");
+        trace::execute_trace(&device(), tid, ttnn::QueueId(0), true);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        CHECK(bitwise_equal(t::read_floats(b.streams), eager));
+        trace::release_trace(&device(), tid);
     }
 }

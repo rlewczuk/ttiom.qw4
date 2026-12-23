@@ -334,6 +334,128 @@ TEST_CASE("GR fused R=32: s1 layer 0 boundary points, M_live=1..4, zero alloc, t
 }
 
 TEST_CASE(
+    "GR unfused STREAM-REST: input_mix_weight_up BankOrder Reordered golden, trace replay == eager, exact bitwise") {
+    t::Fixture& f_reord = t::Fixture::get({
+        .layers = {0},
+        .precision = std::nullopt,
+        .top = true,
+        .gr_fused = false,
+        .dense_stream = true,
+        .dense_reordered = true,
+    });
+    t::Fixture& f_exact = t::Fixture::get({
+        .layers = {0},
+        .precision = std::nullopt,
+        .top = true,
+        .gr_fused = false,
+        .dense_stream = true,
+        .dense_reordered = false,
+    });
+    t::Fixture& f_legacy = t::Fixture::get({
+        .layers = {0},
+        .precision = std::nullopt,
+        .top = true,
+        .gr_fused = false,
+        .dense_stream = false,
+        .dense_reordered = false,
+    });
+
+    for (const char* w :
+         {"layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+          "layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+          "hyper_connection_mixer.input_mix_weight_up.weight"}) {
+        CAPTURE(w);
+        CHECK(f_reord.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(f_reord.recipe().weights().plan(w).layout.k_order == ttiom::dense::KOrder::Reordered);
+        CHECK(f_exact.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::Interleaved);
+        CHECK(f_legacy.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::Interleaved);
+    }
+    // Unfused down_inject and final down stay WidthSharded (padded tails preserved).
+    CHECK(
+        f_reord.recipe().weights().plan("layers.0.attn_hyper_connection.down_inject.weight").layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+    CHECK(
+        f_reord.recipe().weights().plan("hyper_connection_mixer.input_mix_weight_down.weight").layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+
+    // 1. Golden bounds with BankOrder Reordered across Chunk + R=32 schedules.
+    gr_case(f_reord, "s1", 0);
+
+    // 2. dense_reordered=false matches dense_stream=false bitwise.
+    {
+        t::Driver de(f_exact, "s1", 0);
+        t::Driver dl(f_legacy, "s1", 0);
+        const std::span<const std::int32_t> toks(de.golden().tokens());
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = toks.subspan(10, 4),
+            .start_pos = 10,
+            .logits = ttiom::dense::Logits::Last};
+        const auto ce = de.run_step(step, t::kDecodeR, {"attn.x", "ffn.x"}, gr_stages);
+        const auto cl = dl.run_step(step, t::kDecodeR, {"attn.x", "ffn.x"}, gr_stages);
+        CHECK(bitwise_equal(ce.at("attn.x").values, cl.at("attn.x").values));
+        CHECK(bitwise_equal(ce.at("ffn.x").values, cl.at("ffn.x").values));
+    }
+
+    // 3. Trace capture + replay == eager across M_live = 1..4 on unfused GR with BankOrder Reordered up.
+    {
+        t::Driver d(f_reord, "s1", 0);
+        q::Program& p = d.program(t::kDecodeR);
+        q::Buffers& b = p.buffers();
+        q::Slots& s = p.slots();
+        d.env(t::kDecodeR).points = nullptr;
+        const std::span<const std::int32_t> ids(d.golden().tokens());
+        const auto run_chain = [&] {
+            s.gr_read_attn->run(0);
+            s.gr_write_attn->run(0);
+            s.gr_read_ffn->run(0);
+            s.final_mix->run(q::kTopLayer);
+        };
+        const ttiom::dense::Step warm{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = ids.first(1),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::Last};
+        p.tables({&warm, 1});
+        p.write_tables(0);
+        run_chain();
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+        namespace trace = ttnn::operations::trace;
+        const ttnn::MeshTraceId tid = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+        run_chain();
+        trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+
+        for (std::size_t m = 1; m <= 4; ++m) {
+            CAPTURE(m);
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = ids.subspan(10, m),
+                .start_pos = 10,
+                .logits = ttiom::dense::Logits::Last};
+            p.tables({&step, 1});
+            p.write_tables(0);
+            t::StepContext ctx{
+                .driver = d, .program = p, .step = step, .layer = 0, .first = 10, .rows = static_cast<int>(m)};
+            ctx.write(b.streams, "in");
+            ctx.write(b.attn_y, "attn.y");
+            run_chain();
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const std::vector<float> eager_ffn_x = t::read_floats(b.ffn_x);
+
+            ctx.write(b.streams, "in");
+            ctx.write(b.attn_y, "attn.y");
+            trace::execute_trace(&device(), tid, ttnn::QueueId(0), true);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            CHECK(bitwise_equal(
+                std::span<const float>(t::read_floats(b.ffn_x)).first(m * t::kDim),
+                std::span<const float>(eager_ffn_x).first(m * t::kDim)));
+        }
+        trace::release_trace(&device(), tid);
+    }
+}
+
+TEST_CASE(
     "GR fused R=32: all 4 Backbone site classes, M_live=1..4, zero alloc, trace replay == eager, ffn.y fallback") {
     t::Fixture& f = fast();
     REQUIRE(f.recipe().gr_fused());

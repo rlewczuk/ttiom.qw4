@@ -1523,6 +1523,190 @@ TEST_SUITE("stage") {
             }
         }
     }
+
+    TEST_CASE("qsa: STREAM-REST q_proj BankOrder Reordered (L1 repeat) across 1-4/16 rows, R=2048, trace == eager") {
+        constexpr int kL = 3;
+        const auto equal_bits = [](std::span<const float> a, std::span<const float> b) {
+            return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        };
+        t::Fixture& f_reord = t::Fixture::get({
+            .layers = {kL},
+            .top = false,
+            .sessions = 1,
+            .qsa_fused = false,
+            .dense_stream = true,
+            .dense_reordered = true,
+        });
+        t::Fixture& f_exact = t::Fixture::get({
+            .layers = {kL},
+            .top = false,
+            .sessions = 1,
+            .qsa_fused = false,
+            .dense_stream = true,
+            .dense_reordered = false,
+        });
+        t::Fixture& f_legacy = t::Fixture::get({
+            .layers = {kL},
+            .top = false,
+            .sessions = 1,
+            .qsa_fused = false,
+            .dense_stream = false,
+            .dense_reordered = false,
+        });
+        CHECK(
+            f_reord.recipe().weights().plan("layers.3.self_attn.q_proj.weight").layout.kind ==
+            ttiom::dense::LayoutKind::BankOrder);
+        CHECK(
+            f_reord.recipe().weights().plan("layers.3.self_attn.q_proj.weight").layout.k_order ==
+            ttiom::dense::KOrder::Reordered);
+        CHECK(
+            f_reord.recipe().weights().plan("layers.3.self_attn.k_proj.weight").layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(
+            f_reord.recipe().weights().plan("layers.3.self_attn.v_proj.weight").layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(
+            f_reord.recipe().weights().plan("layers.3.self_attn.indexer.index_qk_proj.weight").layout.kind ==
+            ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(
+            f_exact.recipe().weights().plan("layers.3.self_attn.q_proj.weight").layout.kind ==
+            ttiom::dense::LayoutKind::Interleaved);
+
+        t::Driver dr(f_reord, "s1", kL);
+        t::Driver de(f_exact, "s1", kL);
+        t::Driver dl(f_legacy, "s1", kL);
+        const t::Golden& g = dr.golden();
+
+        for (const int n_rows : {1, 2, 4, 16}) {
+            CAPTURE(n_rows);
+            std::vector<std::int32_t> ids;
+            std::vector<std::int32_t> sess(static_cast<std::size_t>(n_rows), 0);
+            std::vector<std::int64_t> pos;
+            std::vector<ttiom::dense::Mode> modes(
+                static_cast<std::size_t>(n_rows),
+                n_rows == 16 ? ttiom::dense::Mode::Score : ttiom::dense::Mode::Decode);
+            for (int i = 0; i < n_rows; ++i) {
+                ids.push_back(g.tokens().at(static_cast<std::size_t>(64 + i)));
+                pos.push_back(64 + i);
+            }
+            const ttiom::dense::Step step{
+                .mode = modes[0],
+                .tokens = ids,
+                .start_pos = 64,
+                .logits = ttiom::dense::Logits::Last,
+                .sessions = sess,
+                .positions = pos,
+                .modes = modes};
+            const auto run_one = [&](t::Fixture& f, t::Driver& d) {
+                load_golden(f, g, 0, 64);
+                return d
+                    .run_step(
+                        step,
+                        t::kDecodeR,
+                        {"attn.y"},
+                        [&](t::StepContext& c) {
+                            c.write(c.program.buffers().attn_x, "attn.x");
+                            c.write(c.program.buffers().attn_x32, "attn.x");
+                            c.program.slots().qsa->run(kL);
+                            c.program.env().point("attn.y", kL, c.program.buffers().attn_y);
+                        })
+                    .at("attn.y")
+                    .values;
+            };
+            const std::vector<float> yr = run_one(f_reord, dr);
+            const std::vector<float> ye = run_one(f_exact, de);
+            const std::vector<float> yl = run_one(f_legacy, dl);
+            CHECK(equal_bits(ye, yl));
+            const auto m = ttiom::test::dense::compare(yr, yl);
+            CHECK(m.rel_l2 < 1e-4);
+        }
+
+        // R=2048 Chunk Step with BankOrder q_proj unpack.
+        {
+            dr.chunk_R = 2048;
+            dl.chunk_R = 2048;
+            std::vector<std::int32_t> ids(64);
+            std::vector<std::int32_t> sess(64, 0);
+            for (int i = 0; i < 64; ++i) {
+                ids[static_cast<std::size_t>(i)] = g.tokens().at(static_cast<std::size_t>(i));
+            }
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Prefill,
+                .tokens = ids,
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::Last,
+                .sessions = sess};
+            const auto yr = dr.run_step(
+                                  step,
+                                  2048,
+                                  {"attn.y"},
+                                  [&](t::StepContext& c) {
+                                      c.write(c.program.buffers().attn_x, "attn.x");
+                                      c.write(c.program.buffers().attn_x32, "attn.x");
+                                      c.program.slots().qsa->run(kL);
+                                      c.program.env().point("attn.y", kL, c.program.buffers().attn_y);
+                                  })
+                                .at("attn.y")
+                                .values;
+            const auto yl = dl.run_step(
+                                  step,
+                                  2048,
+                                  {"attn.y"},
+                                  [&](t::StepContext& c) {
+                                      c.write(c.program.buffers().attn_x, "attn.x");
+                                      c.write(c.program.buffers().attn_x32, "attn.x");
+                                      c.program.slots().qsa->run(kL);
+                                      c.program.env().point("attn.y", kL, c.program.buffers().attn_y);
+                                  })
+                                .at("attn.y")
+                                .values;
+            CHECK(ttiom::test::dense::compare(yr, yl).rel_l2 < 1e-4);
+        }
+
+        // Metal trace capture + replay == eager with BankOrder Reordered q_proj (L1 repeat).
+        {
+            q::Program& p = dr.program(t::kDecodeR);
+            q::Buffers& b = p.buffers();
+            dr.env(t::kDecodeR).points = nullptr;
+            const std::span<const std::int32_t> toks(g.tokens());
+            const std::vector<std::int32_t> sess{0, 0};
+            const std::vector<std::int64_t> pos{64, 65};
+            const std::vector<ttiom::dense::Mode> modes{ttiom::dense::Mode::Decode, ttiom::dense::Mode::Decode};
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = toks.subspan(64, 2),
+                .start_pos = 64,
+                .logits = ttiom::dense::Logits::Last,
+                .sessions = sess,
+                .positions = pos,
+                .modes = modes};
+            p.tables({&step, 1});
+            p.write_tables(0);
+            t::StepContext ctx{.driver = dr, .program = p, .step = step, .layer = kL, .first = 64, .rows = 2};
+            load_golden(f_reord, g, 0, 64);
+            ctx.write(b.attn_x, "attn.x");
+            ctx.write(b.attn_x32, "attn.x");
+            p.slots().qsa->run(kL);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const std::vector<float> eager = t::read_floats(b.attn_y);
+
+            namespace trace = ttnn::operations::trace;
+            load_golden(f_reord, g, 0, 64);
+            ctx.write(b.attn_x, "attn.x");
+            ctx.write(b.attn_x32, "attn.x");
+            const ttnn::MeshTraceId tid = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+            p.slots().qsa->run(kL);
+            trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+
+            load_golden(f_reord, g, 0, 64);
+            ctx.write(b.attn_x, "attn.x");
+            ctx.write(b.attn_x32, "attn.x");
+            trace::execute_trace(&device(), tid, ttnn::QueueId(0), true);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            CHECK(equal_bits(t::read_floats(b.attn_y), eager));
+            trace::release_trace(&device(), tid);
+        }
+    }
 }  // TEST_SUITE
 
 TEST_SUITE("full") {

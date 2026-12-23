@@ -351,6 +351,10 @@ public:
             env.buffers.handoff.qsa_reads_l1 = true;
         }
         if (!qsa_packed_) {
+            if (!kv_only_) {
+                q_mm_.emplace(
+                    weight_matmul(env, drafter_layer, "self_attn.q_proj.weight", ttnn::DataType::FLOAT32, att_in()));
+            }
             k_mm_.emplace(
                 weight_matmul(env, drafter_layer, "self_attn.k_proj.weight", ttnn::DataType::FLOAT32, att_in()));
             v_mm_.emplace(
@@ -559,18 +563,18 @@ public:
             ops::qsa_proj(proj_x, blocks, proj_out, ops::QsaProjConfig{}, live_rows);
         } else {
             // q ‖ gate per head, k, v, and indexer q ‖ k (all read only x/xi and write disjoint scratch tensors).
-            matmul(x, env_.weight(layer, w + "q_proj.weight"), qp_);
+            q_mm_->run(layer, x, env_.weight(layer, w + "q_proj.weight"), qp_);
             split_q_gate();
-            k_mm_->run(x, env_.weight(layer, w + "k_proj.weight"), k_);
-            v_mm_->run(x, env_.weight(layer, w + "v_proj.weight"), v_);
+            k_mm_->run(layer, x, env_.weight(layer, w + "k_proj.weight"), k_);
+            v_mm_->run(layer, x, env_.weight(layer, w + "v_proj.weight"), v_);
             const ttnn::Tensor& qk_w = env_.weight(layer, w + "indexer.index_qk_proj.weight");
             if (qk_padded_) {
-                qk_mm_->run(xi, qk_w, qk_pad_);
+                qk_mm_->run(layer, xi, qk_w, qk_pad_);
                 if (R_ != 32) {
                     columns(qk_pad_, 0, kIxQK, qk_);
                 }
             } else {
-                qk_mm_->run(xi, qk_w, qk_);
+                qk_mm_->run(layer, xi, qk_w, qk_);
             }
         }
         env_.point("qsa.gate", layer, gate_);
@@ -717,10 +721,10 @@ public:
         const ttnn::Tensor& xi = ix32_ ? b.attn_x32 : b.attn_x;
         angles_->gather(*rope_, t.tensor(kPositions));
 
-        k_mm_->run(x, env_.weight(layer, w + "k_proj.weight"), k_);
+        k_mm_->run(layer, x, env_.weight(layer, w + "k_proj.weight"), k_);
         ops::block_norm(k_, c.k_norm, eps_, k_normed_, kDim, true);
         env_.point("qsa.k_normed", layer, k_normed_);
-        v_mm_->run(x, env_.weight(layer, w + "v_proj.weight"), v_);
+        v_mm_->run(layer, x, env_.weight(layer, w + "v_proj.weight"), v_);
         if (R_ != 32) {
             split_heads(k_normed_, kKvHeads, kh_);
             split_heads(v_, kKvHeads, vh_);
@@ -731,12 +735,12 @@ public:
 
         const ttnn::Tensor& qk_w = env_.weight(layer, w + "indexer.index_qk_proj.weight");
         if (qk_padded_) {
-            qk_mm_->run(xi, qk_w, qk_pad_);
+            qk_mm_->run(layer, xi, qk_w, qk_pad_);
             if (R_ != 32) {
                 columns(qk_pad_, 0, kIxQK, qk_);
             }
         } else {
-            qk_mm_->run(xi, qk_w, qk_);
+            qk_mm_->run(layer, xi, qk_w, qk_);
         }
         env_.point("indexer.qk", layer, qk_);
         const ttnn::Tensor& qk = ix32_ ? qk_ : qk32_;
@@ -930,23 +934,6 @@ private:
         const ttnn::Tensor* w =
             drafter_layer ? &env.weight(*drafter_layer, name) : env.first_loaded(name, env.args.qsa_layers);
         return {env, name, w, tt::tt_metal::MathFidelity::HiFi4, out, in0};
-    }
-
-    // HiFi4, fp32 accumulation, for either Pack dtype of the weight; the output's dtype is out's.
-    void matmul(const ttnn::Tensor& a, const ttnn::Tensor& w, const ttnn::Tensor& out) const {
-        ttnn::matmul(
-            a,
-            w,
-            false,
-            false,
-            std::nullopt,
-            out.dtype(),
-            std::nullopt,
-            std::nullopt,
-            hifi4_,
-            std::nullopt,
-            std::nullopt,
-            out);
     }
 
     // q_proj's [R, 8192]: head h's q is tile columns 16h … 16h + 7, its gate 16h + 8 … 16h + 15. On the ROW_MAJOR
@@ -1161,7 +1148,7 @@ private:
     std::optional<Rope32Scratch> rope32_;
     std::map<int, LayerConsts> consts_;                           // by loaded QSA layer
     std::vector<std::pair<std::uint32_t, std::uint32_t>> spans_;  // by chunk: (kv_start, kv_len), the probe's
-    std::optional<WeightMatmul> k_mm_, v_mm_;
+    std::optional<WeightMatmul> q_mm_, k_mm_, v_mm_;
     std::optional<WeightMatmul> o_mm_;
     std::optional<WeightMatmul> qk_mm_;
 };

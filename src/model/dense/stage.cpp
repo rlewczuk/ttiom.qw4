@@ -14,6 +14,7 @@
 #include <tt-metalium/work_split.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/repeat/repeat.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 
@@ -257,8 +258,8 @@ WeightMatmul::WeightMatmul(
                         break;
                     case dense::LayoutKind::BankOrder: {
                         const ops::WeightFormat wf = weight_format_of(p.logical, p.internal_name);
-                        const auto site =
-                            mixer_dense_stream_site(name, /*gdn_proj=*/false, env.gdn_fuse.norm, env.precision.qsa);
+                        const auto site = standalone_dense_stream_site(
+                            name, /*gdn_proj=*/false, env.gdn_fuse.norm, env.gr_fused, env.qsa_fused, env.precision);
                         if (!site) {
                             throw std::invalid_argument(
                                 "qwen4 WeightMatmul: no dense_stream site for BankOrder " + p.internal_name);
@@ -323,10 +324,15 @@ WeightMatmul::WeightMatmul(
                                     ops::validate_dense_stream_weight_shape(
                                         choice->config, p.rows, p.cols, info, p.storage, w_rows, w_cols, m_live);
                                 }
-                                bo.decode_buckets[bi] = StreamBucket{
+                                StreamBucket bucket{
                                     .config = choice->config,
                                     .stream_x = choice->plan.stream_x,
                                 };
+                                if (site->io.l1_input && !choice->plan.stream_x) {
+                                    bucket.replicate_x_mc = ops::input_l1_memory_config(choice->plan);
+                                    bucket.replicate_x_cores = choice->plan.total_cores;
+                                }
+                                bo.decode_buckets[bi] = std::move(bucket);
                             }
                             if (bo.decode_buckets[0].stream_x) {
                                 const std::uint32_t banks = p.layout.banks;
@@ -476,9 +482,24 @@ void WeightMatmul::run_binding(
                 return;
             }
             const BankOrderBinding& bo = *b.bank_order;
-            const ops::DenseStreamConfig& cfg = bo.is_chunk ? bo.chunk_config : decode_bucket(bo).config;
+            if (bo.is_chunk) {
+                for (std::size_t i = 0; i < ws.size(); ++i) {
+                    ops::dense_stream(x, ws[i], outs[i], bo.chunk_config);
+                }
+                return;
+            }
+            const StreamBucket& bucket = decode_bucket(bo);
+            if (bucket.replicate_x_mc) {
+                ttsl::SmallVector<std::uint32_t> reps(x.logical_shape().rank(), 1U);
+                reps[reps.size() - 2U] = bucket.replicate_x_cores;
+                const ttnn::Tensor x_l1 = ttnn::repeat(x, reps, *bucket.replicate_x_mc);
+                for (std::size_t i = 0; i < ws.size(); ++i) {
+                    ops::dense_stream(x_l1, ws[i], outs[i], bucket.config);
+                }
+                return;
+            }
             for (std::size_t i = 0; i < ws.size(); ++i) {
-                ops::dense_stream(x, ws[i], outs[i], cfg);
+                ops::dense_stream(x, ws[i], outs[i], bucket.config);
             }
             return;
         }
@@ -545,9 +566,7 @@ void WeightMatmul::run_sharded_binding(
                 }
             } else {
                 const ttnn::Tensor x_dram = ttnn::to_memory_config(xs, tt::tt_metal::MemoryConfig{});
-                for (std::size_t i = 0; i < ws.size(); ++i) {
-                    ops::dense_stream(x_dram, ws[i], outs[i], bucket.config);
-                }
+                run_binding(b, scale, x_dram, ws, outs);
             }
             return;
         }
@@ -572,6 +591,11 @@ void WeightMatmul::run(int layer, const ttnn::Tensor& x, const ttnn::Tensor& w, 
 void WeightMatmul::run(
     const ttnn::Tensor& x, std::span<const ttnn::Tensor> ws, std::span<const ttnn::Tensor> outs) const {
     run_binding(default_binding(), default_scale_, x, ws, outs);
+}
+
+void WeightMatmul::run(
+    int layer, const ttnn::Tensor& x, std::span<const ttnn::Tensor> ws, std::span<const ttnn::Tensor> outs) const {
+    run_binding(binding_for(layer), scale_for(layer), x, ws, outs);
 }
 
 void WeightMatmul::run_sharded(const ttnn::Tensor& xs, const ttnn::Tensor& w, const ttnn::Tensor& out) const {

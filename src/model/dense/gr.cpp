@@ -116,8 +116,8 @@ public:
         eps_(static_cast<float>(env.args.rms_norm_eps)),
         group_(static_cast<std::uint32_t>(env.args.hidden_size)),
         act_dtype_(env.precision.hc ? ttnn::DataType::FLOAT32 : ttnn::DataType::BFLOAT16),
-        compute_(dense::matmul_config(fidelity(env))),
-        down_(env, down_name(), loaded_down(), fidelity(env), ttnn::DataType::FLOAT32, act_dtype_) {
+        down_(env, down_name(), loaded_down(), fidelity(env), ttnn::DataType::FLOAT32, act_dtype_),
+        up_(env, up_name(), loaded_up(), fidelity(env), ttnn::DataType::FLOAT32, act_dtype_) {
         if (spec_.share != nullptr) {
             if (const auto* other = dynamic_cast<const GrRead*>(spec_.share); other != nullptr) {
                 if (!other->s_->g && !spec_.reuse_in_as_g) {
@@ -151,11 +151,13 @@ public:
         const ttnn::Tensor& norm = weight(layer, "hc_norm.weight");
         const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
         const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
+        const int key_layer = spec_.top ? kTopLayer : layer;
         const std::uint32_t lowrank = s.down.logical_shape()[-1];
         // The weight and the output padded alike when DRAM-sharded (the padding columns are never read).
         const std::uint32_t want = down_.width(lowrank + (spec_.post != nullptr ? kInjectWidth : 0));
         ttnn::Tensor& di = spec_.post != nullptr ? s.di : s.down;
-        if (down_w.logical_shape()[-1] != want || di.logical_shape()[-1] != want) {
+        const bool down_bank_order = down_.layout_for(key_layer) == dense::LayoutKind::BankOrder;
+        if ((!down_bank_order && down_w.logical_shape()[-1] != want) || di.logical_shape()[-1] != want) {
             throw std::logic_error(
                 "qwen4 gr: " + down_name() + " has " + std::to_string(down_w.logical_shape()[-1]) +
                 " columns and its output " + std::to_string(di.logical_shape()[-1]) + ", the read takes " +
@@ -164,7 +166,7 @@ public:
 
         ops::block_norm(spec_.in, norm, eps_, s.xn, group_, true);
         env_.point(p + ".gr.norm", layer, s.xn);
-        down_.run(s.xn, down_w, di);
+        down_.run(key_layer, s.xn, down_w, di);
         if (spec_.post != nullptr) {
             const std::uint32_t R = env_.R;
             ttnn::slice(
@@ -179,7 +181,7 @@ public:
         ttnn::multiply(s.down, kInvStreams, act_dtype_, std::nullopt, s.act);
         ttnn::silu(s.act, std::nullopt, s.act);
         ttnn::Tensor& g = s.g ? *s.g : spec_.in;
-        matmul(s.act, up_w, g);
+        up_.run(key_layer, s.act, up_w, g);
         env_.point(p + ".gr.up", layer, g);
         sigmoid(g);
         // An fp32 output: with a bf16 output and a bf16 operand, binary_ng reads the fp32 operand at TF32.
@@ -217,6 +219,8 @@ private:
         return spec_.weights + (spec_.post != nullptr ? "down_inject.weight" : "input_mix_weight_down.weight");
     }
 
+    std::string up_name() const { return spec_.weights + "input_mix_weight_up.weight"; }
+
     // The down weight WeightMatmul plans from: the top's, or the first loaded layer's; null when none is loaded.
     const ttnn::Tensor* loaded_down() const {
         if (spec_.top) {
@@ -225,27 +229,18 @@ private:
         return env_.first_loaded(down_name());
     }
 
+    const ttnn::Tensor* loaded_up() const {
+        if (spec_.top) {
+            return env_.options.top ? &env_.top(up_name()) : nullptr;
+        }
+        return env_.first_loaded(up_name());
+    }
+
     const ttnn::Tensor& top_or_layer(int layer, const std::string& full) const {
         return spec_.top ? env_.top(full) : env_.weight(layer, full);
     }
 
     const ttnn::Tensor& weight(int layer, const char* name) const { return top_or_layer(layer, spec_.weights + name); }
-
-    void matmul(const ttnn::Tensor& a, const ttnn::Tensor& w, ttnn::Tensor& out) const {
-        ttnn::matmul(
-            a,
-            w,
-            false,
-            false,
-            std::nullopt,
-            ttnn::DataType::FLOAT32,
-            std::nullopt,
-            std::nullopt,
-            compute_,
-            std::nullopt,
-            std::nullopt,
-            out);
-    }
 
     static void sigmoid(ttnn::Tensor& t) {
         ttnn::sigmoid(
@@ -261,8 +256,7 @@ private:
     float eps_;
     std::uint32_t group_;
     ttnn::DataType act_dtype_;
-    ttnn::ComputeKernelConfig compute_;  // the up projection's
-    WeightMatmul down_;
+    WeightMatmul down_, up_;
     std::shared_ptr<GrScratch> s_;
 };
 

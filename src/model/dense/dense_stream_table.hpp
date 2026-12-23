@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "dense/weights.hpp"
+#include "model/dense/precision.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 
 namespace ttiom::models::qwen4 {
@@ -33,7 +34,7 @@ struct DenseStreamKey {
     std::uint32_t k = 0;
     std::uint32_t n = 0;
     DenseStreamRowRegime row_regime = DenseStreamRowRegime::Decode;
-    std::uint32_t rows = 0;  // live rows for Decode (1..4, plus 16/32 for explicit schedules), 2048 for Prefill
+    std::uint32_t rows = 0;  // live rows for Decode (1..4, 16, 32), 2048 for Prefill
     DenseStreamIo io;
     ttiom::ops::WeightFormat weight_format = ttiom::ops::WeightFormat::Bf16;
     ttnn::DataType x_dtype = ttnn::DataType::BFLOAT16;
@@ -389,8 +390,7 @@ inline std::optional<DenseStreamResolution> dense_stream_lookup(
         return std::nullopt;
     }
     if (key.row_regime == DenseStreamRowRegime::Decode) {
-        const bool full =
-            key.schedule != ttiom::ops::DenseStreamSchedule::Default && (key.rows == 16 || key.rows == 32);
+        const bool full = key.rows == 16U || key.rows == 32U;
         if (key.rows < 1U || (key.rows > 4U && !full)) {
             return std::nullopt;
         }
@@ -410,8 +410,8 @@ inline std::optional<DenseStreamResolution> dense_stream_lookup(
         const bool fields = e.k == key.k && e.n == key.n && e.weight_format == key.weight_format &&
                             e.x_dtype == key.x_dtype && e.out_dtype == key.out_dtype && e.fidelity == key.fidelity &&
                             e.legacy_k_block == key.legacy_k_block && e.schedule == key.schedule;
-        const bool io =
-            key.row_regime == DenseStreamRowRegime::Prefill || (key.rows > 4 ? DenseStreamIo{} : e.io) == key.io;
+        const bool drop_io = key.schedule == ttiom::ops::DenseStreamSchedule::TwoReaders && key.rows > 4U;
+        const bool io = key.row_regime == DenseStreamRowRegime::Prefill || (drop_io ? DenseStreamIo{} : e.io) == key.io;
         if (fields && io) {
             found = &e;
             break;
@@ -485,6 +485,7 @@ struct DenseStreamSiteParams {
     DenseStreamIo io{};
     std::uint32_t legacy_k_block = 0;
     ttiom::ops::DenseStreamSchedule schedule = ttiom::ops::DenseStreamSchedule::Default;
+    bool reordered_only = false;
 };
 
 // Returns the dense_stream table parameters for the four BF16 mixer projection families, or std::nullopt for sites
@@ -539,6 +540,71 @@ inline std::optional<DenseStreamSiteParams> mixer_dense_stream_site(
     return std::nullopt;
 }
 
+// Returns the dense_stream table parameters for every wired standalone dense projection family (the four mixer
+// families plus Engram PLE key/value, standalone QSA q_proj, unfused GR input_mix_weight_up, and Drafter
+// mtp.fc_embedding/mtp.fc_hidden), or std::nullopt for fused, protected, or omitted sites.
+inline std::optional<DenseStreamSiteParams> standalone_dense_stream_site(
+    std::string_view table_key,
+    bool gdn_proj,
+    bool gdn_norm,
+    bool gr_fused,
+    bool qsa_fused,
+    const Precision& precision) {
+    if (auto mixer = mixer_dense_stream_site(table_key, gdn_proj, gdn_norm, precision.qsa)) {
+        return mixer;
+    }
+    using Schedule = ttiom::ops::DenseStreamSchedule;
+    if (table_key == "ple.key_proj.weight" || table_key == "ple.value_proj.weight") {
+        return DenseStreamSiteParams{
+            .x_dtype = ttnn::DataType::BFLOAT16,
+            .out_dtype = ttnn::DataType::FLOAT32,
+            .io = DenseStreamIo{},
+            .legacy_k_block = 2,
+            .schedule = Schedule::Default,
+            .reordered_only = true};
+    }
+    if (table_key == "self_attn.q_proj.weight") {
+        if (qsa_fused || !precision.qsa) {
+            return std::nullopt;
+        }
+        return DenseStreamSiteParams{
+            .x_dtype = ttnn::DataType::FLOAT32,
+            .out_dtype = ttnn::DataType::FLOAT32,
+            .io = DenseStreamIo{.l1_input = true, .l1_output = false},
+            .legacy_k_block = 2,
+            .schedule = Schedule::Default,
+            .reordered_only = true};
+    }
+    if (table_key == "attn_hyper_connection.input_mix_weight_up.weight" ||
+        table_key == "mlp_hyper_connection.input_mix_weight_up.weight" ||
+        table_key == "hyper_connection_mixer.input_mix_weight_up.weight" ||
+        table_key == "mtp.hyper_connection_mixer.input_mix_weight_up.weight") {
+        if (gr_fused || !precision.hc) {
+            return std::nullopt;
+        }
+        return DenseStreamSiteParams{
+            .x_dtype = ttnn::DataType::FLOAT32,
+            .out_dtype = ttnn::DataType::FLOAT32,
+            .io = DenseStreamIo{},
+            .legacy_k_block = 2,
+            .schedule = Schedule::Default,
+            .reordered_only = true};
+    }
+    if (table_key == "mtp.fc_embedding.weight" || table_key == "mtp.fc_hidden.weight") {
+        if (!precision.hc) {
+            return std::nullopt;
+        }
+        return DenseStreamSiteParams{
+            .x_dtype = ttnn::DataType::FLOAT32,
+            .out_dtype = ttnn::DataType::FLOAT32,
+            .io = DenseStreamIo{.l1_input = true, .l1_output = false},
+            .legacy_k_block = 2,
+            .schedule = Schedule::Default,
+            .reordered_only = true};
+    }
+    return std::nullopt;
+}
+
 // Queries dense_stream_lookup at the site's actual shape, dtypes, I/O, fidelity and schedule. Selects `reordered`
 // only when `allow_reordered && res->reordered`, else `exact` (KOrder::Standard), else std::nullopt.
 inline std::optional<DenseStreamChoice> select_dense_stream_choice(
@@ -559,7 +625,9 @@ inline std::optional<DenseStreamChoice> select_dense_stream_choice(
     key.n = n;
     key.row_regime = row_regime;
     key.rows = rows;
-    key.io = (row_regime == DenseStreamRowRegime::Prefill || rows > 4U) ? DenseStreamIo{} : site.io;
+    const bool drop_io = row_regime == DenseStreamRowRegime::Prefill ||
+                         (site.schedule == ttiom::ops::DenseStreamSchedule::TwoReaders && rows > 4U);
+    key.io = drop_io ? DenseStreamIo{} : site.io;
     key.weight_format = weight_format;
     key.x_dtype = x_dtype;
     key.out_dtype = out_dtype;

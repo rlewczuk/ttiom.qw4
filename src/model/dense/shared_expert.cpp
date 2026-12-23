@@ -33,10 +33,19 @@ constexpr const char* kGate = "mlp.shared_expert.gate_proj.weight";
 constexpr const char* kUp = "mlp.shared_expert.up_proj.weight";
 constexpr const char* kDown = "mlp.shared_expert.down_proj.weight";
 
-// The fidelity of a Shared Expert matmul on weight w (the file comment).
-tt::tt_metal::MathFidelity fidelity(const ttnn::Tensor& w) {
-    return w.dtype() == ttnn::DataType::BFLOAT16 ? tt::tt_metal::MathFidelity::HiFi4
-                                                 : tt::tt_metal::MathFidelity::HiFi2;
+// The fidelity of a Shared Expert matmul on weight w (the file comment). Q8Code stores codes in BFLOAT8_B but
+// requires HiFi4 in WeightMatmul.
+tt::tt_metal::MathFidelity fidelity(const StageEnv& env, std::string_view name, const ttnn::Tensor& w) {
+    if (w.dtype() == ttnn::DataType::BFLOAT16) {
+        return tt::tt_metal::MathFidelity::HiFi4;
+    }
+    const std::string dot = "." + std::string(name);
+    for (const dense::MatrixPlan& p : env.dense_plans()) {
+        if ((p.internal_name == name || p.internal_name.ends_with(dot)) && p.logical == dense::LogicalFormat::Q8Code) {
+            return tt::tt_metal::MathFidelity::HiFi4;
+        }
+    }
+    return tt::tt_metal::MathFidelity::HiFi2;
 }
 
 // A bf16 x, bf16 out matmul planned on the first loaded layer's `name` (gate_proj's also runs up_proj: one shape and
@@ -47,7 +56,7 @@ WeightMatmul weight_matmul(StageEnv& env, const char* name) {
         env,
         name,
         w,
-        w != nullptr ? fidelity(*w) : tt::tt_metal::MathFidelity::HiFi2,
+        w != nullptr ? fidelity(env, name, *w) : tt::tt_metal::MathFidelity::HiFi2,
         ttnn::DataType::BFLOAT16,
         ttnn::DataType::BFLOAT16};
 }
@@ -84,20 +93,25 @@ public:
         out_(scratch(env, kWidth, ttnn::DataType::BFLOAT16)),
         router_gate_(env.buffers.shared_gate.has_value()),
         g_(router_gate_ ? *env.buffers.shared_gate : scratch(env, 1, ttnn::DataType::FLOAT32)),
-        gate_up_mm_(weight_matmul(env, kGate)),
+        gate_mm_(weight_matmul(env, kGate)),
+        up_mm_(weight_matmul(env, kUp)),
         down_mm_(weight_matmul(env, kDown)) {}
 
     void run(int layer) override {
         const ttnn::Tensor& gate_w = env_.weight(layer, kGate);
         const ttnn::Tensor& up_w = env_.weight(layer, kUp);
-        if (up_w.dtype() != gate_w.dtype() || up_w.memory_config() != gate_w.memory_config()) {
-            throw std::logic_error("qwen4 shared expert: up_proj's dtype or memory config differs from gate_proj's");
+        if (gate_mm_.layout_for(layer) == dense::LayoutKind::WidthSharded &&
+            up_mm_.layout_for(layer) == dense::LayoutKind::WidthSharded && up_w.dtype() == gate_w.dtype() &&
+            up_w.memory_config() == gate_w.memory_config()) {
+            gate_mm_.run(layer, x_, std::array{gate_w, up_w}, std::array{gate_, up_});
+        } else {
+            gate_mm_.run(layer, x_, gate_w, gate_);
+            up_mm_.run(layer, x_, up_w, up_);
         }
-        gate_up_mm_.run(x_, std::array{gate_w, up_w}, std::array{gate_, up_});
         // h = silu(gate) · up into gate_, bf16 (HF: act_fn(gate_proj(x)) * up_proj(x) in bf16).
         const ttnn::operations::unary::EltwiseUnaryWithParam silu[] = {{ttnn::operations::unary::UnaryOpType::SILU}};
         ttnn::multiply(gate_, up_, ttnn::DataType::BFLOAT16, std::nullopt, gate_, {}, silu, {});
-        down_mm_.run(gate_, env_.weight(layer, kDown), out_);
+        down_mm_.run(layer, gate_, env_.weight(layer, kDown), out_);
         env_.point("shared.out", layer, out_);
         if (!router_gate_) {
             matmul(
@@ -127,7 +141,7 @@ private:
     ttnn::Tensor out_;        // [1,1,R,2,048] bf16 TILE
     bool router_gate_;        // g is the router's (buffers.shared_gate)
     ttnn::Tensor g_;          // [1,1,R,1] fp32 TILE
-    WeightMatmul gate_up_mm_, down_mm_;
+    WeightMatmul gate_mm_, up_mm_, down_mm_;
 };
 
 }  // namespace

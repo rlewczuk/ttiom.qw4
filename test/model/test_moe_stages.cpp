@@ -37,14 +37,17 @@
 
 #include "alloc_check.hpp"
 #include "dense/compute_config.hpp"
+#include "dense/tilize.hpp"
 #include "device_fixture.hpp"
 #include "driver.hpp"
 #include "devexp/tables.hpp"
+#include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/ffn_stages.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/router_weight.hpp"
 #include "router_parity.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 #include "ttiom/ops/router_proj.hpp"
 
 namespace {
@@ -1156,5 +1159,195 @@ TEST_SUITE("device") {
                 CHECK(fast_copy_hot == std::vector<int>{39});
             }
         }
+    }
+
+    TEST_CASE("SharedExpert: mixed-layer Q8Code + WidthSharded dispatches layer binding") {
+        // Layer 0 (first_loaded) uses Q8Code (BankOrder); layer 1 falls back to WidthSharded with identical weights.
+        // SharedExpert::run(1) must dispatch gate/up via layer 1's WidthSharded binding, not default_binding() (L0).
+        constexpr std::uint32_t W = q::kWidth;
+        constexpr std::uint32_t H = 512;
+        constexpr std::uint32_t banks = 8;
+        const ttiom::GgufSet& dummy_set = layer0().gguf();
+
+        struct RawMatrix {
+            std::vector<std::byte> nk;
+            std::vector<std::uint16_t> kn;
+        };
+        const auto make_raw = [](std::uint32_t k_dim, std::uint32_t n_dim, std::uint32_t seed) {
+            RawMatrix m;
+            m.nk.resize(std::size_t{k_dim} * n_dim * 2U);
+            m.kn.resize(std::size_t{k_dim} * n_dim);
+            for (std::uint32_t n = 0; n < n_dim; ++n) {
+                for (std::uint32_t k = 0; k < k_dim; ++k) {
+                    const float v =
+                        static_cast<float>((static_cast<int>((n * 7U + k * 3U + seed) % 17U) - 8)) * 0.03125f;
+                    const std::uint16_t bits = std::bit_cast<std::uint16_t>(bfloat16(v));
+                    std::memcpy(m.nk.data() + ((std::size_t{n} * k_dim + k) * 2U), &bits, 2U);
+                    m.kn[std::size_t{k} * n_dim + n] = bits;
+                }
+            }
+            return m;
+        };
+        const RawMatrix raw_gate = make_raw(W, H, 1U);
+        const RawMatrix raw_up = make_raw(W, H, 5U);
+        const RawMatrix raw_down = make_raw(H, W, 9U);
+        const RawMatrix raw_sg = make_raw(W, 1U, 13U);
+
+        const ttiom::dense::DensePolicy lossy_shared =
+            ttiom::dense::parse_dense_policy(false, false, false, false, "shared", "");
+
+        const auto make_spec = [&](int layer,
+                                   const char* suffix,
+                                   std::uint32_t k_dim,
+                                   std::uint32_t n_dim,
+                                   bool use_q8,
+                                   bool width_sharded,
+                                   const RawMatrix& raw) {
+            const std::string name = "layers." + std::to_string(layer) + "." + suffix;
+            ttiom::dense::MatrixRequest req;
+            req.internal_name = name;
+            req.family = "shared";
+            req.rows = k_dim;
+            req.cols = n_dim;
+            req.stage_dtype = ttnn::DataType::BFLOAT16;
+            req.layout = width_sharded ? ttiom::dense::LayoutKind::WidthSharded : ttiom::dense::LayoutKind::Interleaved;
+            req.stream_eligible = use_q8;
+            req.sources = {{.type = ttiom::gguf::Type::BF16, .dims = {k_dim, n_dim}}};
+            ttiom::dense::MatrixConstraints c;
+            c.dram_banks = banks;
+            c.dram_cores = 110;
+            if (width_sharded) {
+                c.readers = 2;
+                c.chunks = 1;
+                c.out = ttnn::DataType::BFLOAT16;
+            }
+            ttiom::dense::GgufTensorSpec s;
+            s.internal_name = name;
+            s.layer = layer;
+            s.rows = k_dim;
+            s.cols = n_dim;
+            const auto fallback_plan = ttiom::dense::resolve_matrix_plan(req, ttiom::dense::DensePolicy{}, c);
+            if (use_q8) {
+                s.dtype = ttnn::DataType::BFLOAT8_B;
+                s.plan = ttiom::dense::resolve_matrix_plan(req, lossy_shared, c);
+                REQUIRE(s.plan.logical == ttiom::dense::LogicalFormat::Q8Code);
+                ttiom::dense::Q8PageSpec q8s;
+                q8s.produce = [&raw, k_dim, n_dim, banks](
+                                  const ttiom::GgufSet&,
+                                  std::uint32_t,
+                                  std::uint32_t,
+                                  std::vector<std::byte>& code,
+                                  std::vector<std::byte>& scale) -> std::optional<ttiom::ops::Q8CodeError> {
+                    const auto geom = ttiom::ops::q8_code_geometry(k_dim, n_dim, banks);
+                    code.assign(geom.padded_code_bytes, std::byte{0});
+                    scale.assign(geom.padded_scale_bytes, std::byte{0});
+                    return ttiom::ops::pack_bf16_bank_local(raw.kn, k_dim, n_dim, banks, code, scale);
+                };
+                q8s.code_device_spec = [k_dim, n_dim](ttnn::MeshDevice& dev) {
+                    const auto info = ttiom::ops::dense_stream_device_info(dev);
+                    const auto p = ttiom::ops::plan_q8_code_matmul(k_dim, n_dim, info);
+                    return tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1U, 1U, p.geometry.nt_per_bank * 32U, p.geometry.banks * p.geometry.k}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::BFLOAT8_B,
+                            tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                            ttiom::ops::q8_code_weight_memory_config(p, dev)));
+                };
+                q8s.scale_device_spec = [k_dim, n_dim](ttnn::MeshDevice& dev) {
+                    const auto info = ttiom::ops::dense_stream_device_info(dev);
+                    const auto p = ttiom::ops::plan_q8_code_matmul(k_dim, n_dim, info);
+                    return tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1U, 1U, p.geometry.nt_per_bank, p.geometry.banks * p.geometry.k}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::UINT16,
+                            tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                            ttiom::ops::q8_code_scale_memory_config(p, dev)));
+                };
+                q8s.fallback_produce_pages =
+                    [](const ttiom::GgufSet&, std::uint32_t, std::uint32_t, std::vector<std::byte>&) {};
+                q8s.fallback_plan = fallback_plan;
+                s.q8 = std::move(q8s);
+            } else {
+                s.dtype = ttnn::DataType::BFLOAT16;
+                s.plan = fallback_plan;
+                s.produce_pages = [&raw, k_dim, n_dim](
+                                      const ttiom::GgufSet&,
+                                      std::uint32_t first_col,
+                                      std::uint32_t padded_cols,
+                                      std::vector<std::byte>& out) {
+                    const std::size_t row_bytes = std::size_t{k_dim} * 2U;
+                    const std::uint32_t valid_n = std::min(n_dim - first_col, padded_cols);
+                    ttiom::dense::tilize_kn_bf16(
+                        std::span<const std::byte>(
+                            raw.nk.data() + std::size_t{first_col} * row_bytes, std::size_t{valid_n} * row_bytes),
+                        k_dim,
+                        valid_n,
+                        padded_cols,
+                        out);
+                };
+            }
+            return s;
+        };
+
+        ttiom::dense::GgufUploadPlan plan;
+        for (const int layer : {0, 1}) {
+            const bool use_q8 = layer == 0;
+            plan.tensors.push_back(
+                make_spec(layer, "mlp.shared_expert.gate_proj.weight", W, H, use_q8, true, raw_gate));
+            plan.tensors.push_back(make_spec(layer, "mlp.shared_expert.up_proj.weight", W, H, use_q8, true, raw_up));
+            plan.tensors.push_back(
+                make_spec(layer, "mlp.shared_expert.down_proj.weight", H, W, use_q8, true, raw_down));
+            plan.tensors.push_back(make_spec(layer, "mlp.shared_expert_gate.weight", W, 1U, false, false, raw_sg));
+        }
+
+        const auto table = q::dram_sharded_table(ttnn::DataType::BFLOAT16);
+        const ttiom::dense::Weights weights(device(), dummy_set, table, plan, std::vector<int>{0, 1}, false);
+        q::Qwen4Args args;
+        args.num_hidden_layers = 2;
+        args.shared_expert_intermediate_size = static_cast<int>(H);
+        args.layer_types = {"full_attention", "full_attention"};
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{0, 1};
+        ropts.top = false;
+        q::Precision prec{true, true, true, true};
+        q::Buffers bufs(device(), 32);
+        q::StepTables tables(device(), 1);
+        const ttiom::dense::Config dense_cfg;
+        ttiom::dense::ShapeEnv shape_env{.device = device(), .R = 32, .config = dense_cfg, .rows = 4};
+        q::SessionState state;
+        q::StageEnv env{
+            .device = device(),
+            .args = args,
+            .weights = weights,
+            .options = ropts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state};
+
+        std::vector<bfloat16> x_vals(std::size_t{32} * W);
+        for (std::size_t i = 0; i < x_vals.size(); ++i) {
+            x_vals[i] = bfloat16(static_cast<float>((static_cast<int>(i % 19U) - 9)) * 0.0625f);
+        }
+        ttnn::copy_to_device(
+            ttnn::Tensor::from_vector(x_vals, q::spec(ttnn::Shape({1, 1, 32, W}), ttnn::DataType::BFLOAT16), nullptr),
+            bufs.ffn_x);
+        finish();
+
+        auto shared = q::make_shared_expert(env);
+        shared->run(0);
+        finish();
+        const std::vector<float> y0 = t::read_floats(bufs.shared_y);
+
+        shared->run(1);
+        finish();
+        const std::vector<float> y1 = t::read_floats(bufs.shared_y);
+
+        const dense::Metrics m = dense::compare(
+            std::span<const float>(y1).first(std::size_t{4} * W), std::span<const float>(y0).first(std::size_t{4} * W));
+        CHECK(m.nonfinite_equal);
+        CHECK(m.rel_l2 <= 1e-2);
     }
 }

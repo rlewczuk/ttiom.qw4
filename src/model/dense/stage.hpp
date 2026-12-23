@@ -153,6 +153,8 @@ public:
     void run(int layer, const ttnn::Tensor& x, const ttnn::Tensor& w, const ttnn::Tensor& out) const;
     // Weights of one shape, dtype and memory (x resharded once when DRAM-sharded) into outs[i].
     void run(const ttnn::Tensor& x, std::span<const ttnn::Tensor> ws, std::span<const ttnn::Tensor> outs) const;
+    void run(
+        int layer, const ttnn::Tensor& x, std::span<const ttnn::Tensor> ws, std::span<const ttnn::Tensor> outs) const;
     // Pre-sharded x entry (DRAM-sharded or BankOrder stream_x at R == 32; converts L1 -> DRAM when !stream_x or
     // Interleaved).
     void run_sharded(const ttnn::Tensor& xs, const ttnn::Tensor& w, const ttnn::Tensor& out) const;
@@ -164,6 +166,8 @@ private:
     struct StreamBucket {
         ops::DenseStreamConfig config;
         bool stream_x = false;
+        std::optional<tt::tt_metal::MemoryConfig> replicate_x_mc;
+        std::uint32_t replicate_x_cores = 0;
     };
     struct BankOrderBinding {
         std::array<StreamBucket, 6> decode_buckets{};  // m_live in {1, 2, 3, 4, 16, 32}
