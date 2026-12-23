@@ -63,6 +63,7 @@ struct RecipeOptions {
 class Stage : public dense::Stage {
 public:
     virtual void tables(const dense::Step&, int /*chunk*/, StepTables&) {}
+    virtual std::optional<dense::ConcurrentSharedExpert> concurrent_shared(int /*layer*/) const { return std::nullopt; }
 };
 
 // The Engram term at an Engram layer, on the rows EngramHook::rows staged.
@@ -93,8 +94,9 @@ struct StageEnv {
     // PERF § 6C host BF16 copy of lm_head.weight [vocab, hidden] when qwen4.head.shortlist_rescore != "off"; else
     // empty.
     std::span<const std::uint16_t> host_head_bf16{};
-    bool moe_fast_path = false;  // Recipe::moe_fast_path(): moe.fast_path toggle
-    bool router_fused = false;   // Recipe::router_fused(): qwen4.router.fused toggle
+    bool moe_fast_path = false;                // Recipe::moe_fast_path(): moe.fast_path toggle
+    bool router_fused = false;                 // Recipe::router_fused(): qwen4.router.fused toggle
+    std::string shared_expert_layout = "off";  // Recipe::shared_expert_layout(): qwen4.shared_expert.layout toggle
     // Optional per-segment live-row override for WeightMatmul (set by Program::segment_a to 32 and
     // Program::segment_ab to 1 without mutating shape.rows seen by hooks/PointSink).
     std::optional<int> live_rows_override{};

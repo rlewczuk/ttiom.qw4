@@ -66,16 +66,18 @@ std::string fixture_key(const FixtureOptions& o, const q::Precision& p) {
     const bool qsa_score_fp32 = o.qsa_score_fp32.has_value() ? *o.qsa_score_fp32 : (qsa_fused && env_qsa_score_fp32());
     const std::string gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     const bool router_fused = o.router_fused.value_or(ttiom::dense::Config{}.router_fused);
+    const std::string shared_expert_layout =
+        o.shared_expert_layout.value_or(ttiom::dense::Config{}.shared_expert_layout);
     const bool dense_stream = o.dense_stream.value_or(ttiom::dense::Config{}.dense_stream);
     const bool dense_reordered = o.dense_reordered.value_or(ttiom::dense::Config{}.dense_reordered);
     std::string key =
         p.str() + (o.top ? "|top|" : "|") + (o.engram ? "engram|" : "") + (gr_fused ? "gr_fused|" : "gr_unfused|") +
         (gr_deferred_norm ? "gr_deferred|" : "") + (qsa_fused ? "qsa_fused|" : "qsa_unfused|") +
         (qsa_score_fp32 ? "qsa_score_fp32|" : "qsa_score_bf16|") + "gdn_fuse=" + gdn_fuse +
-        (router_fused ? "|router_fused|" : "|router_unfused|") + (dense_stream ? "dense_stream|" : "dense_legacy|") +
-        (dense_reordered ? "dense_reord|" : "dense_exact|") + (o.moe_fast_path ? "|moe_fast_path|" : "|") +
-        "sessions " + std::to_string(o.sessions) + "|C " + std::to_string(o.context_length) + "|" + o.kv_format +
-        "|v " + std::to_string(o.verify_rows) + "|";
+        (router_fused ? "|router_fused|" : "|router_unfused|") + "shared_layout=" + shared_expert_layout + "|" +
+        (dense_stream ? "dense_stream|" : "dense_legacy|") + (dense_reordered ? "dense_reord|" : "dense_exact|") +
+        (o.moe_fast_path ? "|moe_fast_path|" : "|") + "sessions " + std::to_string(o.sessions) + "|C " +
+        std::to_string(o.context_length) + "|" + o.kv_format + "|v " + std::to_string(o.verify_rows) + "|";
     for (const int l : o.layers) {
         key += std::to_string(l) + ",";
     }
@@ -158,6 +160,9 @@ public:
     int variants(int layer) const override { return at().variants(layer); }
     bool fused_l1_in() const override { return at().fused_l1_in(); }
     bool fused_l1_out() const override { return at().fused_l1_out(); }
+    bool supports_concurrent_shared(int layer, int variant) const override {
+        return at().supports_concurrent_shared(layer, variant);
+    }
     void hot(const ttiom::dense::MoeDeviceInput& in) override { at().hot(in); }
     void cold(const ttiom::dense::MoeInput& in) override { at().cold(in); }
     void cold_sum(const ttiom::dense::MoeInput& in) override { at().cold_sum(in); }
@@ -267,6 +272,9 @@ Fixture::Fixture(const FixtureOptions& o) {
     config_.gdn_fuse = resolve_gdn_fuse(o.gdn_fuse);
     if (o.router_fused.has_value()) {
         config_.router_fused = *o.router_fused;
+    }
+    if (o.shared_expert_layout.has_value()) {
+        config_.shared_expert_layout = *o.shared_expert_layout;
     }
     if (o.dense_stream.has_value()) {
         config_.dense_stream = *o.dense_stream;

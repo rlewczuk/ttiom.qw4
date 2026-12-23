@@ -2142,8 +2142,21 @@ struct MoeStep::Impl {
         }
     }
 
+    bool supports_concurrent_shared(int layer, int variant) const {
+        if (!hot || is_drafter_layer(layer) || layer < 0 || static_cast<std::size_t>(layer) >= placement.slots.size()) {
+            return false;
+        }
+        return options.fused_experts && backend->is_mxfp4() && placement.slots[static_cast<std::size_t>(layer)] > 0 &&
+               variant > 0 && variant < variants(layer);
+    }
+
     void hot_phase(const dense::MoeDeviceInput& in) {
         const int R = static_cast<int>(in.x.logical_shape()[-2]);
+        if (in.shared_expert != nullptr && (R != decode_rows || !supports_concurrent_shared(in.layer, in.variant))) {
+            throw std::logic_error(
+                "MoeStep: concurrent Shared Expert on ineligible layer " + std::to_string(in.layer) + " variant " +
+                std::to_string(in.variant) + " R " + std::to_string(R));
+        }
         if (is_drafter_layer(in.layer)) {
             if (drafter_hot) {
                 const SlotTensors empty_slots;
@@ -2166,7 +2179,26 @@ struct MoeStep::Impl {
             } else if (in.variant > 0) {
                 const ttnn::Tensor& x_in = in.x_l1 != nullptr ? *in.x_l1 : in.x;
                 ttnn::Tensor& out_dst = in.out_l1 != nullptr ? *in.out_l1 : work->hot_sum(R, in.chunk);
-                hot->enqueue(in.layer, the_cache().slots(in.layer), x_in, out_dst, in.chunk, in.variant, in.live_rows);
+                std::optional<HotExpertFfn::SharedExpertInput> sh;
+                if (in.shared_expert != nullptr) {
+                    sh = HotExpertFfn::SharedExpertInput{
+                        .x = in.shared_expert->x,
+                        .w_gate = in.shared_expert->w_gate,
+                        .w_up = in.shared_expert->w_up,
+                        .w_down = in.shared_expert->w_down,
+                        .shared_gate = in.shared_expert->shared_gate,
+                        .out = in.shared_expert->out,
+                        .m_live = in.shared_expert->m_live};
+                }
+                hot->enqueue(
+                    in.layer,
+                    the_cache().slots(in.layer),
+                    x_in,
+                    out_dst,
+                    in.chunk,
+                    in.variant,
+                    in.live_rows,
+                    sh ? &*sh : nullptr);
             } else {
                 hot->enqueue(
                     in.layer, the_cache().slots(in.layer), in.x, work->hot_sum(R, in.chunk), in.chunk, 0, in.live_rows);
@@ -2982,6 +3014,9 @@ int MoeStep::route(const dense::MoeInput& in) { return impl_->route(in); }
 int MoeStep::variants(int layer) const { return impl_->variants(layer); }
 bool MoeStep::fused_l1_in() const { return impl_->fused_l1_in_; }
 bool MoeStep::fused_l1_out() const { return impl_->fused_l1_out_; }
+bool MoeStep::supports_concurrent_shared(int layer, int variant) const {
+    return impl_->supports_concurrent_shared(layer, variant);
+}
 void MoeStep::hot(const dense::MoeDeviceInput& in) { impl_->hot_phase(in); }
 void MoeStep::cold(const dense::MoeInput& in) { impl_->cold_phase(in); }
 void MoeStep::cold_sum(const dense::MoeInput& in) { impl_->cold_sum(in); }

@@ -671,11 +671,13 @@ TEST_SUITE("device") {
             ttiom::dense::ShapeEnv& env = d.env(R);
             ttiom::dense::PointSink* points = env.points;
             env.points = nullptr;
-            dense::expect_no_allocation(device(), [&] {
+            const auto run_fused = [&] {
                 slots->router->run(0);
                 slots->shared_expert->run(0);
                 slots->ffn_combine->run(0);
-            });
+            };
+            run_fused();  // warm up the fused (points == nullptr) path once before checking the second run
+            dense::expect_no_allocation(device(), run_fused);
             env.points = points;
         }
         q::Program& p = d.program(t::kChunkR);
@@ -1349,5 +1351,133 @@ TEST_SUITE("device") {
             std::span<const float>(y1).first(std::size_t{4} * W), std::span<const float>(y0).first(std::size_t{4} * W));
         CHECK(m.nonfinite_equal);
         CHECK(m.rel_l2 <= 1e-2);
+    }
+
+    TEST_CASE("shared_expert fused: L1 handoff, live_rows, DRAM sentinel, gr_points_active fallback, concurrent") {
+        t::Fixture& f_off = t::Fixture::get({.layers = {0}, .shared_expert_layout = "off"});
+        t::Fixture& f_fused = t::Fixture::get({.layers = {0}, .shared_expert_layout = "fused"});
+        t::Fixture& f_conc = t::Fixture::get({.layers = {0}, .shared_expert_layout = "concurrent"});
+
+        t::Driver d_off(f_off, "s1", 0);
+        t::Driver d_fused(f_fused, "s1", 0);
+        t::Driver d_conc(f_conc, "s1", 0);
+
+        q::Buffers& b_off = d_off.program(t::kDecodeR).buffers();
+        q::Buffers& b_fused = d_fused.program(t::kDecodeR).buffers();
+        q::Buffers& b_conc = d_conc.program(t::kDecodeR).buffers();
+
+        CHECK_FALSE(b_off.handoff.shared_expert_reads_l1);
+        CHECK_FALSE(b_off.handoff.shared_y_writes_l1);
+        CHECK(b_fused.handoff.shared_expert_reads_l1);
+        CHECK(b_fused.handoff.shared_y_writes_l1);
+        CHECK(b_conc.handoff.shared_expert_reads_l1);
+        CHECK(b_conc.handoff.shared_y_writes_l1);
+
+        // concurrent_shared() returns value only for "concurrent" when !gr_points_active().
+        {
+            ttiom::dense::ShapeEnv& env_off = d_off.env(t::kDecodeR);
+            ttiom::dense::ShapeEnv& env_fused = d_fused.env(t::kDecodeR);
+            ttiom::dense::ShapeEnv& env_conc = d_conc.env(t::kDecodeR);
+            auto* saved_off = env_off.points;
+            auto* saved_fused = env_fused.points;
+            auto* saved_conc = env_conc.points;
+            env_off.points = nullptr;
+            env_fused.points = nullptr;
+            env_conc.points = nullptr;
+            CHECK_FALSE(d_off.program(t::kDecodeR).slots().shared_expert->concurrent_shared(0).has_value());
+            CHECK_FALSE(d_fused.program(t::kDecodeR).slots().shared_expert->concurrent_shared(0).has_value());
+            const auto sh = d_conc.program(t::kDecodeR).slots().shared_expert->concurrent_shared(0);
+            REQUIRE(sh.has_value());
+            CHECK(sh->x == &*b_conc.ffn_x_l1);
+            CHECK(sh->out == &*b_conc.shared_y_l1);
+            CHECK(sh->shared_gate == &*b_conc.shared_gate);
+            env_off.points = saved_off;
+            env_fused.points = saved_fused;
+            env_conc.points = saved_conc;
+            // With EagerMode (gr_points_active() == true), concurrent_shared() returns nullopt.
+            CHECK_FALSE(d_conc.program(t::kDecodeR).slots().shared_expert->concurrent_shared(0).has_value());
+        }
+
+        // Run fused Layout 1 with L1 ffn_x_l1 and DRAM sentinels on ffn_x / shared_y, compare against off.
+        const std::vector<std::int32_t>& tokens = d_off.golden().tokens();
+        constexpr float kSentinel = 123.5f;
+        for (const int rows : {1, 5}) {
+            CAPTURE(rows);
+            const ttiom::dense::Step step{
+                .mode = rows == 1 ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill,
+                .tokens = std::span(tokens).first(static_cast<std::size_t>(rows)),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::Last};
+            std::vector<float> ref_y, fused_y_l1, fused_y_dram;
+            (void)d_off.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                auto* saved = c.driver.env(t::kDecodeR).points;
+                c.driver.env(t::kDecodeR).points = nullptr;
+                c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                ttnn::to_memory_config(b.ffn_x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
+                c.program.slots().router->run(0);
+                c.program.slots().shared_expert->run(0);
+                c.driver.env(t::kDecodeR).points = saved;
+                finish();
+                ref_y = t::read_floats(b.shared_y);
+            });
+            (void)d_fused.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                auto* saved = c.driver.env(t::kDecodeR).points;
+                c.driver.env(t::kDecodeR).points = nullptr;
+                c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                ttnn::to_memory_config(b.ffn_x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
+                const t::HostTensor<float> sentinel{
+                    {t::kDecodeR, q::kWidth},
+                    std::vector<float>(static_cast<std::size_t>(t::kDecodeR) * q::kWidth, kSentinel)};
+                c.write(b.ffn_x, sentinel);
+                c.write(b.shared_y, sentinel);
+                c.program.slots().router->run(0);
+                c.program.slots().shared_expert->run(0);
+                // No allocation on a second call.
+                dense::expect_no_allocation(device(), [&] { c.program.slots().shared_expert->run(0); });
+                c.driver.env(t::kDecodeR).points = saved;
+                finish();
+                const ttnn::Tensor y_dram_copy = ttnn::to_memory_config(*b.shared_y_l1, tt::tt_metal::MemoryConfig{});
+                fused_y_l1 = t::read_floats(y_dram_copy);
+                fused_y_dram = t::read_floats(b.shared_y);
+            });
+            // DRAM shared_y remained untouched sentinel.
+            CHECK(std::all_of(fused_y_dram.begin(), fused_y_dram.end(), [](float v) { return v == kSentinel; }));
+            const std::size_t n = static_cast<std::size_t>(rows) * q::kWidth;
+            const dense::Metrics m = dense::compare(std::span(fused_y_l1).first(n), std::span(ref_y).first(n));
+            MESSAGE(
+                "shared_expert fused vs off (" << rows << " rows): rel_l2=" << m.rel_l2 << " max_abs=" << m.max_abs);
+            CHECK(m.nonfinite_equal);
+            CHECK(m.rel_l2 <= 5e-3);
+        }
+
+        // Prefill chunk (R = 512) with shared_expert_layout=fused runs via WeightMatmul BankOrder fallback.
+        {
+            const ttiom::dense::Step chunk_step{
+                .mode = ttiom::dense::Mode::Prefill,
+                .tokens = std::span(tokens).first(64),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::Last};
+            std::vector<float> ref_chunk, fused_chunk;
+            (void)d_off.run_step(chunk_step, t::kChunkR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                c.program.slots().shared_expert->run(0);
+                finish();
+                ref_chunk = t::read_floats(b.shared_y);
+            });
+            (void)d_fused.run_step(chunk_step, t::kChunkR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                c.program.slots().shared_expert->run(0);
+                finish();
+                fused_chunk = t::read_floats(b.shared_y);
+            });
+            const std::size_t n = 64U * q::kWidth;
+            const dense::Metrics m = dense::compare(std::span(fused_chunk).first(n), std::span(ref_chunk).first(n));
+            CHECK(m.nonfinite_equal);
+            CHECK(m.rel_l2 <= 1e-4);
+        }
     }
 }

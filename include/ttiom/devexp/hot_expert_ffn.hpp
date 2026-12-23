@@ -30,6 +30,16 @@ struct HotPick {
 
 class HotExpertFfn {
 public:
+    // Shared Expert inputs for Layout 2b (ops::expert_down_with_shared) concurrent dispatch on compact MXFP4 R == 32.
+    struct SharedExpertInput {
+        const ttnn::Tensor* x = nullptr;
+        const ttnn::Tensor* w_gate = nullptr;
+        const ttnn::Tensor* w_up = nullptr;
+        const ttnn::Tensor* w_down = nullptr;
+        const ttnn::Tensor* shared_gate = nullptr;
+        ttnn::Tensor* out = nullptr;
+        std::uint32_t m_live = 1U;
+    };
     // Fixed buffers for the 32-row shape and for max_rows rows with shape.k picks each (max_rows:
     // dense::Config::chunk_tokens, DENSE's prefill rows; a multiple of 32), at the shape's dims (multiples of 64) and
     // clamp (swiglu_limit; 0: none), its GEMMs on hot (the DeviceForm's).
@@ -100,7 +110,8 @@ public:
         ttnn::Tensor& out,
         int set = 0,
         int variant = 0,
-        const ttnn::Tensor* live_rows = nullptr);
+        const ttnn::Tensor* live_rows = nullptr,
+        const SharedExpertInput* shared = nullptr);
     // write_picks + enqueue at variant(layer), for tests and eager callers.
     void run(
         int layer,

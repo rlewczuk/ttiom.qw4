@@ -260,7 +260,10 @@ WeightMatmul::WeightMatmul(
                         const ops::WeightFormat wf = weight_format_of(p.logical, p.internal_name);
                         const auto site = standalone_dense_stream_site(
                             name, /*gdn_proj=*/false, env.gdn_fuse.norm, env.gr_fused, env.qsa_fused, env.precision);
-                        if (!site) {
+                        const bool is_shared_expert_weight = name == "mlp.shared_expert.gate_proj.weight" ||
+                                                             name == "mlp.shared_expert.up_proj.weight" ||
+                                                             name == "mlp.shared_expert.down_proj.weight";
+                        if (!site && !is_shared_expert_weight) {
                             throw std::invalid_argument(
                                 "qwen4 WeightMatmul: no dense_stream site for BankOrder " + p.internal_name);
                         }
@@ -269,6 +272,47 @@ WeightMatmul::WeightMatmul(
                         const auto& w_shape = w_tensor.logical_shape();
                         const std::uint32_t w_rows = w_shape[-2];
                         const std::uint32_t w_cols = w_shape[-1];
+                        if (!site) {
+                            // Shared Expert BankLocalNMajor fallback for prefill chunks (R > 32) and eager probes.
+                            if (env.R > static_cast<int>(dense::kTileDim)) {
+                                bo.is_chunk = true;
+                                ops::DenseStreamConfig cfg;
+                                cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
+                                cfg.placement = ops::DenseStreamPlacement::Direct16c;
+                                cfg.fidelity = fidelity;
+                                cfg.m_live = 32U;
+                                cfg.weight_format = wf;
+                                const auto rows_u32 = static_cast<std::uint32_t>(env.R);
+                                if (!ops::dense_stream_supported(cfg, in0, p.storage, out, rows_u32)) {
+                                    throw std::invalid_argument(
+                                        "qwen4 WeightMatmul: dense_stream unsupported at R=" + std::to_string(env.R) +
+                                        " for " + p.internal_name);
+                                }
+                                (void)ops::plan_dense_stream(p.rows, p.cols, info, cfg, in0, p.storage, out, rows_u32);
+                                ops::validate_dense_stream_weight_shape(
+                                    cfg, p.rows, p.cols, info, p.storage, w_rows, w_cols, rows_u32);
+                                bo.chunk_config = cfg;
+                            } else {
+                                for (std::size_t bi = 0; bi < kDecodeLiveBuckets.size(); ++bi) {
+                                    const std::uint32_t m_live = kDecodeLiveBuckets[bi];
+                                    ops::DenseStreamConfig cfg;
+                                    cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
+                                    cfg.placement = ops::DenseStreamPlacement::Direct16c;
+                                    cfg.fidelity = fidelity;
+                                    cfg.m_live = m_live;
+                                    cfg.weight_format = wf;
+                                    (void)ops::plan_dense_stream(
+                                        p.rows, p.cols, info, cfg, in0, p.storage, out, m_live);
+                                    if (bi == 0U) {
+                                        ops::validate_dense_stream_weight_shape(
+                                            cfg, p.rows, p.cols, info, p.storage, w_rows, w_cols, m_live);
+                                    }
+                                    bo.decode_buckets[bi] = StreamBucket{.config = cfg, .stream_x = false};
+                                }
+                            }
+                            b.bank_order = std::move(bo);
+                            break;
+                        }
                         if (env.R > static_cast<int>(dense::kTileDim)) {
                             bo.is_chunk = true;
                             const auto choice = select_dense_stream_choice(

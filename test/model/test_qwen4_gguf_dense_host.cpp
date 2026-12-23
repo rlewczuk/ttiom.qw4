@@ -2442,3 +2442,184 @@ TEST_CASE("qwen4_gguf_plan: STREAM-REST sites resolve BankOrder Reordered, unpac
         find_spec(bad_topo_plan, "layers.0.self_attn.q_proj.weight").plan.layout.kind ==
         ttiom::dense::LayoutKind::Interleaved);
 }
+
+namespace {
+
+// Compact 2-layer + Drafter MXFP4 GGUF at Qwen4's exact Shared Expert shapes (hidden=2048, shared_inter=512).
+void write_shared_shape_qwen4(const fs::path& path) {
+    constexpr std::uint32_t hidden = 2048;
+    constexpr std::uint32_t hc_count = 1;
+    constexpr std::uint32_t hc_lowrank = 32;
+    constexpr std::uint32_t K_hc = hidden * hc_count;
+    constexpr std::uint32_t vocab = 32;
+    constexpr std::uint32_t experts = 2;
+    constexpr std::uint32_t moe_inter = 32;
+    constexpr std::uint32_t shared_inter = 512;
+    constexpr std::uint32_t nk = 1;
+    constexpr std::uint32_t nv = 1;
+    constexpr std::uint32_t kd = 32;
+    constexpr std::uint32_t vd = 32;
+    constexpr std::uint32_t k_dim = nk * kd;
+    constexpr std::uint32_t v_dim = nv * vd;
+    constexpr std::uint32_t qkv_dim = 2U * k_dim + v_dim;
+    constexpr std::uint32_t conv_t = 4;
+    constexpr std::uint32_t nh = 1;
+    constexpr std::uint32_t nkv = 1;
+    constexpr std::uint32_t hd = 32;
+    constexpr std::uint32_t rope_r = 16;
+    constexpr std::uint32_t ix_nh = 1;
+    constexpr std::uint32_t ix_hd = 32;
+
+    GgufWriter w;
+    w.set_alignment(4096);
+    w.add_string("general.architecture", "qwen4exp");
+    w.add_u32("qwen4exp.embedding_length", hidden);
+    w.add_u32("qwen4exp.hyper_connection.count", hc_count);
+    w.add_u32("qwen4exp.hyper_connection.low_rank", hc_lowrank);
+    w.add_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    w.add_u32("qwen4exp.vocab_size", vocab);
+    w.add_u32("qwen4exp.block_count", 3U);
+    w.add_u32("qwen4exp.nextn_predict_layers", 1U);
+    w.add_array_bool("qwen4exp.attention.recurrent_layers", {true, false, true});
+    w.add_u32("qwen4exp.ssm.group_count", nk);
+    w.add_u32("qwen4exp.ssm.time_step_rank", nv);
+    w.add_u32("qwen4exp.ssm.state_size", kd);
+    w.add_u32("qwen4exp.ssm.inner_size", v_dim);
+    w.add_u32("qwen4exp.ssm.conv_kernel", conv_t);
+    w.add_u32("qwen4exp.attention.head_count", nh);
+    w.add_u32("qwen4exp.attention.head_count_kv", nkv);
+    w.add_u32("qwen4exp.attention.key_length", hd);
+    w.add_f32("qwen4exp.rope.freq_base", 1e7f);
+    w.add_u32("qwen4exp.rope.dimension_count", rope_r);
+    w.add_u32("qwen4exp.attention.indexer.head_count", ix_nh);
+    w.add_u32("qwen4exp.attention.indexer.key_length", ix_hd);
+    w.add_array_i32("qwen4exp.attention.compress_ratios", {0, 4, 0});
+    w.add_u32("qwen4exp.attention.indexer.top_k", 32);
+    w.add_u32("qwen4exp.expert_count", experts);
+    w.add_u32("qwen4exp.expert_used_count", 2);
+    w.add_u32("qwen4exp.expert_feed_forward_length", moe_inter);
+    w.add_u32("qwen4exp.expert_shared_feed_forward_length", shared_inter);
+
+    const auto add_mxfp4 = [&](std::string name, std::uint32_t K, std::uint32_t N) {
+        w.add_tensor(std::move(name), Type::MXFP4, {K, N}, make_quant_payload(Type::MXFP4, N, K));
+    };
+
+    add_mxfp4("token_embd.weight", hidden, vocab);
+    add_mxfp4("output.weight", hidden, vocab);
+    w.add_tensor("output_hc_norm.weight", Type::F32, {K_hc}, pack_f32(std::vector<float>(K_hc, 1.5f)));
+    add_mxfp4("output_hc_down.weight", K_hc, hc_lowrank);
+    add_mxfp4("output_hc_up.weight", hc_lowrank, K_hc);
+
+    for (std::uint32_t l = 0; l < 3U; ++l) {
+        const std::string blk = "blk." + std::to_string(l) + ".";
+        w.add_tensor(blk + "ffn_gate_exps.weight", Type::MXFP4, {hidden, moe_inter, experts});
+        w.add_tensor(blk + "ffn_up_exps.weight", Type::MXFP4, {hidden, moe_inter, experts});
+        w.add_tensor(blk + "ffn_down_exps.weight", Type::MXFP4, {moe_inter, hidden, experts});
+        for (const char* tag : {"hc_attn", "hc_ffn"}) {
+            w.add_tensor(blk + tag + "_norm.weight", Type::F32, {K_hc}, pack_f32(std::vector<float>(K_hc, 2.0f)));
+            add_mxfp4(blk + tag + "_down_inject.weight", K_hc, hc_lowrank + hc_count);
+            add_mxfp4(blk + tag + "_up.weight", hc_lowrank, K_hc);
+        }
+        add_mxfp4(blk + "ffn_gate_inp.weight", hidden, experts);
+        w.add_tensor(blk + "ffn_gate_inp_shexp.weight", Type::F32, {hidden}, pack_f32(seq_vals(hidden)));
+        add_mxfp4(blk + "ffn_gate_shexp.weight", hidden, shared_inter);
+        add_mxfp4(blk + "ffn_up_shexp.weight", hidden, shared_inter);
+        add_mxfp4(blk + "ffn_down_shexp.weight", shared_inter, hidden);
+        if (l == 0U) {
+            add_mxfp4(blk + "attn_qkv.weight", hidden, qkv_dim);
+            add_mxfp4(blk + "attn_gate.weight", hidden, v_dim);
+            add_mxfp4(blk + "ssm_alpha.weight", hidden, nv);
+            add_mxfp4(blk + "ssm_beta.weight", hidden, nv);
+            w.add_tensor(blk + "ssm_dt.bias", Type::F32, {nv}, pack_f32(std::vector<float>(nv, 0.25f)));
+            w.add_tensor(blk + "ssm_a", Type::F32, {nv}, pack_f32(std::vector<float>(nv, -2.0f)));
+            w.add_tensor(blk + "ssm_conv1d.weight", Type::F32, {conv_t, qkv_dim}, pack_f32(seq_vals(conv_t * qkv_dim)));
+            w.add_tensor(blk + "ssm_norm.weight", Type::F32, {vd}, pack_f32(std::vector<float>(vd, 1.0f)));
+            add_mxfp4(blk + "ssm_out.weight", v_dim, hidden);
+        } else {
+            add_mxfp4(blk + "attn_q.weight", hidden, 2U * nh * hd);
+            add_mxfp4(blk + "attn_k.weight", hidden, nkv * hd);
+            add_mxfp4(blk + "attn_v.weight", hidden, nkv * hd);
+            add_mxfp4(blk + "attn_output.weight", nh * hd, hidden);
+            w.add_tensor(blk + "attn_q_norm.weight", Type::F32, {hd}, pack_f32(std::vector<float>(hd, 1.5f)));
+            w.add_tensor(blk + "attn_k_norm.weight", Type::F32, {hd}, pack_f32(std::vector<float>(hd, 1.5f)));
+            add_mxfp4(blk + "indexer.q_proj.weight", hidden, ix_nh * ix_hd);
+            add_mxfp4(blk + "indexer.k_proj.weight", hidden, ix_hd);
+            w.add_tensor(blk + "indexer.q_norm.weight", Type::F32, {ix_hd}, pack_f32(seq_vals(ix_hd)));
+            w.add_tensor(blk + "indexer.k_norm.weight", Type::F32, {ix_hd}, pack_f32(seq_vals(ix_hd)));
+            w.add_tensor(
+                blk + "indexer.weights_proj.weight",
+                Type::F32,
+                {hidden, ix_nh},
+                pack_f32(seq_vals(std::size_t{ix_nh} * hidden)));
+            w.add_tensor(blk + "indexer.k_scale", Type::F32, {ix_hd}, pack_f32(std::vector<float>(ix_hd, 1.0f)));
+        }
+    }
+    w.add_tensor("blk.2.nextn.enorm.weight", Type::F32, {hidden}, pack_f32(std::vector<float>(hidden, 1.5f)));
+    w.add_tensor("blk.2.nextn.hnorm.weight", Type::F32, {hidden}, pack_f32(std::vector<float>(hidden, 1.5f)));
+    add_mxfp4("blk.2.nextn.eh_proj.weight", 2U * hidden, hidden);
+    w.add_tensor("blk.2.nextn.hc_head_norm.weight", Type::F32, {K_hc}, pack_f32(std::vector<float>(K_hc, 1.5f)));
+    add_mxfp4("blk.2.nextn.hc_head_down.weight", K_hc, hc_lowrank);
+    add_mxfp4("blk.2.nextn.hc_head_up.weight", hc_lowrank, K_hc);
+    w.write(path);
+}
+
+}  // namespace
+
+TEST_CASE("qwen4_gguf_plan: shared_expert_bank_order packs Backbone in-place, keeps off/Drafter WidthSharded") {
+    const ScopedFile file{temp_dir() / "test_qwen4_plan_shared_bank_order.gguf"};
+    write_shared_shape_qwen4(file.path);
+    const GgufSet set(file.path);
+    const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+    ttiom::models::qwen4::GgufPlanOptions off_opts;
+    off_opts.shared_expert_bank_order = false;
+    const GgufUploadPlan off_plan = qwen4_gguf_plan(set, args, false, off_opts);
+
+    ttiom::models::qwen4::GgufPlanOptions on_opts;
+    on_opts.shared_expert_bank_order = true;
+    const GgufUploadPlan on_plan = qwen4_gguf_plan(set, args, false, on_opts);
+
+    for (const char* name :
+         {"layers.0.mlp.shared_expert.gate_proj.weight",
+          "layers.0.mlp.shared_expert.up_proj.weight",
+          "layers.0.mlp.shared_expert.down_proj.weight",
+          "layers.1.mlp.shared_expert.gate_proj.weight",
+          "layers.1.mlp.shared_expert.up_proj.weight",
+          "layers.1.mlp.shared_expert.down_proj.weight"}) {
+        CAPTURE(name);
+        const GgufTensorSpec& on_s = find_spec(on_plan, name);
+        const GgufTensorSpec& off_s = find_spec(off_plan, name);
+        CHECK(off_s.plan.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+        CHECK(on_s.plan.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(on_s.plan.layout.k_order == ttiom::dense::KOrder::Standard);
+        CHECK(on_s.plan.layout.banks == 8U);
+        CHECK(on_s.plan.layout.padded_cols == on_s.cols);
+        CHECK(on_s.device_spec != nullptr);
+
+        std::vector<std::byte> packed_bytes, legacy_bytes;
+        on_s.produce_pages(set, 0U, on_s.cols, packed_bytes);
+        off_s.produce_pages(set, 0U, off_s.cols, legacy_bytes);
+        CHECK(packed_bytes.size() == legacy_bytes.size());
+        ttiom::ops::unpack_bank_local_nmajor_inplace(
+            packed_bytes, ttiom::dense::kBf16TileBytes, on_s.rows / 32U, on_s.cols / 32U, 8U);
+        CHECK(packed_bytes == legacy_bytes);
+    }
+
+    // Drafter always keeps WidthSharded even if shared_expert_bank_order=true is passed.
+    const GgufUploadPlan drafter_plan = qwen4_drafter_plan(set, args, 2, on_opts);
+    for (const char* name :
+         {"layers.2.mlp.shared_expert.gate_proj.weight",
+          "layers.2.mlp.shared_expert.up_proj.weight",
+          "layers.2.mlp.shared_expert.down_proj.weight"}) {
+        CAPTURE(name);
+        CHECK(find_spec(drafter_plan, name).plan.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
+    }
+
+    // Non-8 banks falls back to WidthSharded.
+    ttiom::models::qwen4::GgufPlanOptions bad_banks = on_opts;
+    bad_banks.dram_banks = 4U;
+    const GgufUploadPlan bad_plan = qwen4_gguf_plan(set, args, false, bad_banks);
+    CHECK(
+        find_spec(bad_plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.layout.kind ==
+        ttiom::dense::LayoutKind::WidthSharded);
+}

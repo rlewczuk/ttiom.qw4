@@ -2475,3 +2475,75 @@ TEST_CASE("MOE: expert_cache_capacity reports residency and reserve bytes after 
         CHECK(cap->reserve_bytes == kReserve);
     }
 }
+
+TEST_CASE("MOE: supports_concurrent_shared gating and shared_expert forwarding to HotSeam::enqueue") {
+    const auto make_rig = [](CardPlacement pl, bool is_mxfp4, bool fused_experts, int hot_variants = 2) {
+        auto rig = std::make_unique<Rig>(
+            std::vector<CardPlacement>{std::move(pl)},
+            MoeOptions{.fused_experts = fused_experts},
+            nullptr,
+            /*do_prepare=*/false);
+        rig->world.is_mxfp4 = is_mxfp4;
+        rig->world.hot_variants = hot_variants;
+        rig->world.hot_variant = hot_variants > 1 ? 1 : 0;
+        ttiom::moe::testing::prepare(*rig->step, kDecodeRows, kChunk);
+        return rig;
+    };
+
+    // Eligible: Backbone layer, slots > 0, variant > 0, mxfp4, fused_experts.
+    {
+        auto rig = make_rig(uniform(384), /*is_mxfp4=*/true, /*fused_experts=*/true, /*hot_variants=*/2);
+        CHECK(rig->step->supports_concurrent_shared(0, 1));
+        CHECK_FALSE(rig->step->supports_concurrent_shared(0, 0));   // scan variant
+        CHECK_FALSE(rig->step->supports_concurrent_shared(0, 2));   // out of range
+        CHECK_FALSE(rig->step->supports_concurrent_shared(40, 1));  // Drafter / out of Backbone
+        CHECK_FALSE(rig->step->supports_concurrent_shared(-1, 1));
+
+        // Forwarding shared_expert into HotSeam::enqueue on variant 1.
+        const tt::tt_metal::TensorSpec dram_spec(
+            ttnn::Shape({1, 1, static_cast<std::uint32_t>(kDecodeRows), static_cast<std::uint32_t>(kDim)}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::BFLOAT16,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
+        const ttnn::Tensor x =
+            ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
+        ttnn::Tensor shared_out =
+            ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
+        const ttiom::dense::ConcurrentSharedExpert sh{
+            .x = &x, .w_gate = &x, .w_up = &x, .w_down = &x, .shared_gate = &x, .out = &shared_out, .m_live = 1U};
+        rig->world.enqueues.clear();
+        rig->step->hot(
+            ttiom::dense::MoeDeviceInput{.layer = 0, .x = x, .chunk = 0, .variant = 1, .shared_expert = &sh});
+        REQUIRE(rig->world.enqueues.size() == 1);
+        CHECK(rig->world.enqueues[0].has_shared);
+        CHECK(rig->world.enqueues[0].shared_out_ptr == &shared_out);
+
+        // Passing shared_expert on scan variant 0 throws logic_error.
+        CHECK_THROWS_AS(
+            rig->step->hot(
+                ttiom::dense::MoeDeviceInput{.layer = 0, .x = x, .chunk = 0, .variant = 0, .shared_expert = &sh}),
+            std::logic_error);
+    }
+
+    // 0-slot layer: ineligible.
+    {
+        CardPlacement pl = uniform(384);
+        pl.slots[5] = 0;
+        auto rig = make_rig(std::move(pl), true, true, 2);
+        CHECK_FALSE(rig->step->supports_concurrent_shared(5, 1));
+        CHECK(rig->step->supports_concurrent_shared(0, 1));
+    }
+
+    // Non-MXFP4: ineligible.
+    {
+        auto rig = make_rig(uniform(384), /*is_mxfp4=*/false, /*fused_experts=*/true, 2);
+        CHECK_FALSE(rig->step->supports_concurrent_shared(0, 1));
+    }
+
+    // !fused_experts: ineligible.
+    {
+        auto rig = make_rig(uniform(384), /*is_mxfp4=*/true, /*fused_experts=*/false, 2);
+        CHECK_FALSE(rig->step->supports_concurrent_shared(0, 1));
+    }
+}

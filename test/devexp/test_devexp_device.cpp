@@ -43,6 +43,7 @@
 #include "devexp/testing.hpp"
 #include "devexp_test.hpp"
 #include "emulation.hpp"
+#include "ttiom/ops/expert_shared.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
@@ -1924,6 +1925,116 @@ TEST_SUITE("device") {
                 row_sums(m_live, emu, pick_outputs(x_host, emu, kQwenLike.dim, kQwenLike.swiglu_limit), kQwenLike.dim);
             check_out(0, got_l1, want, picks.size(), kQwenLike.dim);
         }
+    }
+
+    TEST_CASE(
+        "HotExpertFfn fused_experts: Layout 2b concurrent Shared Expert matches standalone bitwise and guards bad "
+        "paths") {
+        auto& d = device();
+        constexpr int kSlots = 10;
+        const Layer layer = make_layer(kSlots, 61, {}, qwen_base);
+        HotExpertFfn ffn(d, kQwenLike, &ttiom::ops::mxfp4_matmul, 32, /*fused_experts=*/true);
+        ffn.allocate_scan(std::vector<std::uint16_t>{kSlots});
+        REQUIRE(ffn.variants(0) == 2);
+
+        const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(d);
+        const auto make_bank_weight = [&](std::uint32_t K, std::uint32_t N, unsigned seed) {
+            ops::DenseStreamConfig ds_cfg;
+            ds_cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
+            ds_cfg.placement = ops::DenseStreamPlacement::Direct16c;
+            const ops::DenseStreamPlan ds_plan = ops::plan_dense_stream(
+                K, N, info, ds_cfg, ttnn::DataType::BFLOAT16, ttnn::DataType::BFLOAT16, ttnn::DataType::BFLOAT16, 1U);
+            std::mt19937 rng(seed);
+            std::normal_distribution<float> dist(0.0F, 0.05F);
+            std::vector<bfloat16> vals(std::size_t{ds_plan.nt_per_bank * 32U} * ds_plan.banks * ds_plan.k);
+            for (bfloat16& v : vals) {
+                v = bfloat16(dist(rng));
+            }
+            const tt::tt_metal::TensorSpec w_spec(
+                ttnn::Shape({1, 1, ds_plan.nt_per_bank * 32U, ds_plan.banks * ds_plan.k}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::BFLOAT16,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    ops::weight_memory_config(ds_plan, d)));
+            return ttnn::Tensor::from_vector(vals, w_spec, &d);
+        };
+
+        const ttnn::Tensor w_gate = make_bank_weight(2048U, 512U, 71U);
+        const ttnn::Tensor w_up = make_bank_weight(2048U, 512U, 72U);
+        const ttnn::Tensor w_down = make_bank_weight(512U, 2048U, 73U);
+        const ttnn::Tensor shared_gate = ttnn::Tensor::from_vector(
+            std::vector<float>(32U, 0.35F),
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, 32U, 1U}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::FLOAT32,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    tt::tt_metal::MemoryConfig{})),
+            &d);
+
+        std::mt19937 rng(61U);
+        std::normal_distribution<float> normal(0.0F, 0.5F);
+        std::vector<float> x_host(std::size_t{32} * kQwenLike.dim);
+        for (float& v : x_host) {
+            v = round_bf16(normal(rng));
+        }
+        const ttnn::Tensor x_dram = device_x(x_host, 32, kQwenLike.dim);
+        ttnn::Tensor routed_ref = device_out(32, kQwenLike.dim);
+        ttnn::Tensor routed_conc = device_out(32, kQwenLike.dim);
+        ttnn::Tensor shared_ref = device_out(32, kQwenLike.dim);
+        ttnn::Tensor shared_conc = device_out(32, kQwenLike.dim);
+
+        const tt::tt_metal::TensorSpec live_spec(
+            ttnn::Shape({1}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::UINT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
+        ttnn::Tensor live_rows = ttnn::Tensor::from_vector(std::vector<std::uint32_t>{2U}, live_spec, &d);
+
+        std::vector<HotPick> picks;
+        for (int r = 0; r < 2; ++r) {
+            for (int j = 0; j < 2; ++j) {
+                const int s = (r * 2 + j) % 8;
+                picks.push_back(
+                    {r, layer.ids[static_cast<std::size_t>(s)], static_cast<std::int16_t>(s), 0.25F + 0.05F * j});
+            }
+        }
+        ffn.write_picks(0, 32, picks);
+        REQUIRE(ffn.variant(0) == 1);
+
+        // Standalone Layout 1 + expert_down.
+        ffn.enqueue(0, layer.slots, x_dram, routed_ref, 0, 1, &live_rows);
+        ops::expert_shared(
+            x_dram, w_gate, w_up, w_down, shared_gate, shared_ref, ops::ExpertSharedConfig{.m_live = 1U}, live_rows);
+
+        // Concurrent Layout 2b via HotExpertFfn::enqueue.
+        const HotExpertFfn::SharedExpertInput sh{
+            .x = &x_dram,
+            .w_gate = &w_gate,
+            .w_up = &w_up,
+            .w_down = &w_down,
+            .shared_gate = &shared_gate,
+            .out = &shared_conc,
+            .m_live = 1U};
+        ffn.enqueue(0, layer.slots, x_dram, routed_conc, 0, 1, &live_rows, &sh);
+
+        const std::vector<float> r_ref = to_host(routed_ref);
+        const std::vector<float> r_conc = to_host(routed_conc);
+        const std::vector<float> s_ref = to_host(shared_ref);
+        const std::vector<float> s_conc = to_host(shared_conc);
+        // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact Layout 2b vs Layout 1 parity wanted
+        CHECK(std::memcmp(r_ref.data(), r_conc.data(), r_ref.size() * sizeof(float)) == 0);
+        // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact Layout 2b vs Layout 1 parity wanted
+        CHECK(std::memcmp(s_ref.data(), s_conc.data(), s_ref.size() * sizeof(float)) == 0);
+
+        // Guard: scan variant (v == 0) rejects concurrent Shared Expert.
+        CHECK_THROWS_AS(ffn.enqueue(0, layer.slots, x_dram, routed_conc, 0, 0, &live_rows, &sh), std::logic_error);
+        // Guard: !fused_experts rejects concurrent Shared Expert.
+        HotExpertFfn ffn_unfused(d, kQwenLike, &ttiom::ops::mxfp4_matmul, 32, /*fused_experts=*/false);
+        ffn_unfused.allocate_scan(std::vector<std::uint16_t>{kSlots});
+        CHECK_THROWS_AS(
+            ffn_unfused.enqueue(0, layer.slots, x_dram, routed_conc, 0, 1, &live_rows, &sh), std::logic_error);
     }
 }
 

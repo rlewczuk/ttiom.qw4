@@ -140,6 +140,7 @@ public:
     int variants(int layer) const override;  // HotExpertFfn::variants; std::logic_error before prepare()
     bool fused_l1_in() const override;
     bool fused_l1_out() const override;
+    bool supports_concurrent_shared(int layer, int variant) const override;
     void hot(const dense::MoeDeviceInput&) override;
     void cold(const dense::MoeInput&) override;
     // A Prefill Sweep's chunk of the layer's Cold sum into the L3 staging (docs/architecture.md § 10.7);

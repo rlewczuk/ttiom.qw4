@@ -385,6 +385,36 @@ TEST_SUITE("qwen4-config") {
         CHECK(ttiom::dense::Config{}.router_fused);
     }
 
+    TEST_CASE(
+        "qwen4.shared_expert.layout: default concurrent, accepts enum, rejects invalid, Reproducible Mode forces "
+        "nothing") {
+        const Config d = qwen_config({});
+        CHECK(d.get_string("qwen4.shared_expert.layout") == "concurrent");
+        CHECK(d.source("qwen4.shared_expert.layout") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.shared_expert.layout"] == "concurrent");
+        CHECK(de["source"]["qwen4.shared_expert.layout"] == "default");
+
+        for (const char* v : {"off", "fused", "concurrent"}) {
+            const Config c = qwen_config({std::string("qwen4.shared_expert.layout=") + v});
+            CHECK(c.get_string("qwen4.shared_expert.layout") == v);
+            CHECK(c.source("qwen4.shared_expert.layout") == Source::set);
+        }
+
+        for (const char* bad : {"true", "false", "1", "abc"}) {
+            CAPTURE(bad);
+            const ConfigError e =
+                error_of([&] { (void)qwen_config({std::string("qwen4.shared_expert.layout=") + bad}); });
+            CHECK(e.key() == "qwen4.shared_expert.layout");
+            CHECK(std::string(e.what()) == "qwen4.shared_expert.layout: must be one of off, fused, concurrent");
+        }
+
+        const Config r = qwen_config({"reproducible=true"});
+        CHECK(r.get_string("qwen4.shared_expert.layout") == "concurrent");
+        CHECK(r.source("qwen4.shared_expert.layout") == Source::default_value);
+        CHECK(ttiom::dense::Config{}.shared_expert_layout == "concurrent");
+    }
+
     TEST_CASE("qwen4.qsa.fused: default true, accepts bool, rejects non-bool, Reproducible Mode forces nothing") {
         const Config d = qwen_config({});
         CHECK(d.get_bool("qwen4.qsa.fused"));

@@ -93,14 +93,15 @@ struct Options {
     int sessions = 1, slot = 0, position = 0;  // the measured Session: its slot and its first Decode position
     int verify_rows = 0;
     std::int64_t context = ttiom::dense::Config{}.context_length;
-    bool zero_engram = false, jump = false;  // jump: --position-fill jump
-    bool gr_deferred_norm = false;           // --gr-deferred-norm
-    bool qsa_fused = false;                  // --qsa-fused
-    bool qsa_score_fp32 = false;             // --qsa-score-fp32
-    std::optional<std::string> gdn_fuse{};   // --gdn-fuse <val>; nullopt: Config default
-    bool dense_q8_codes = false;             // --dense-q8-codes
-    bool fused_experts = true;               // --fused-experts / --no-fused-experts
-    bool router_fused = true;                // --router-fused / --no-router-fused
+    bool zero_engram = false, jump = false;             // jump: --position-fill jump
+    bool gr_deferred_norm = false;                      // --gr-deferred-norm
+    bool qsa_fused = false;                             // --qsa-fused
+    bool qsa_score_fp32 = false;                        // --qsa-score-fp32
+    std::optional<std::string> gdn_fuse{};              // --gdn-fuse <val>; nullopt: Config default
+    bool dense_q8_codes = false;                        // --dense-q8-codes
+    bool fused_experts = true;                          // --fused-experts / --no-fused-experts
+    bool router_fused = true;                           // --router-fused / --no-router-fused
+    std::optional<std::string> shared_expert_layout{};  // --shared-expert-layout <off|fused|concurrent>
 };
 
 Options options;
@@ -230,6 +231,19 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
             args_seen.push_back(a);
         } else if (a == "--no-router-fused") {
             options.router_fused = false;
+            args_seen.push_back(a);
+        } else if (a == "--shared-expert-layout") {
+            const std::string v = value();
+            if (v != "off" && v != "fused" && v != "concurrent") {
+                throw std::invalid_argument("--shared-expert-layout is off, fused, or concurrent, not '" + v + "'");
+            }
+            options.shared_expert_layout = v;
+        } else if (a.starts_with("--shared-expert-layout=")) {
+            const std::string v = a.substr(std::string_view("--shared-expert-layout=").size());
+            if (v != "off" && v != "fused" && v != "concurrent") {
+                throw std::invalid_argument("--shared-expert-layout is off, fused, or concurrent, not '" + v + "'");
+            }
+            options.shared_expert_layout = v;
             args_seen.push_back(a);
         } else {
             rest.push_back(a);
@@ -377,7 +391,8 @@ tp::TargetOptions target_options() {
         .gdn_fuse = options.gdn_fuse,
         .dense_q8_codes = options.dense_q8_codes,
         .fused_experts = options.fused_experts,
-        .router_fused = options.router_fused};
+        .router_fused = options.router_fused,
+        .shared_expert_layout = options.shared_expert_layout};
 }
 
 void check_session_options() {

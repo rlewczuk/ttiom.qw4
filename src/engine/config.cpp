@@ -127,6 +127,9 @@ const std::vector<KeyDef>& engine_keys() {
         {"qwen4.qsa.score_fp32", Kind::boolean, false},
         // Fused split-K router projection + FP32 softmax (015-QW4-PERF/MOE/ROUTER-FUSE; Reordered).
         {"qwen4.router.fused", Kind::boolean, true},
+        // Fused Shared Expert layout (015-QW4-PERF/MOE/SHARED-WIRE; Reordered): off, fused (Layout 1), concurrent
+        // (Layout 2b).
+        {"qwen4.shared_expert.layout", Kind::enumeration, "concurrent", 0, 0, {"off", "fused", "concurrent"}},
         // Fused GDN 32-row stage parts (015-QW4-PERF/GDN-WIRE; models::qwen4::gdn_fuse).
         {"qwen4.gdn_fuse", Kind::subset, "proj,gates,norm", 0, 0, {"proj", "gates", "norm"}},
         // Drafter head vocabulary prefix in ids (0: full vocabulary); runs ceil(N / chunk_vocab) lm_head chunks.

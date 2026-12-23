@@ -37,6 +37,9 @@ struct GgufPlanOptions {
     ttnn::DataType head_dtype = ttnn::DataType::BFLOAT16;
     // Host producer tests (Q8-PAGES) opt in to unwired Q8 families; runtime paths gate Q8Code to wired consumers.
     bool q8_include_unwired_pages = false;
+    // Pack Backbone mlp.shared_expert.{gate_proj,up_proj,down_proj}.weight as BankLocalNMajor WIDTH_SHARDED DRAM
+    // (015-QW4-PERF/MOE/SHARED-WIRE; H=2048, I_shared=512, 8 banks; always false for Drafter).
+    bool shared_expert_bank_order = false;
 };
 
 // Builds the dense::GgufUploadPlan for a portable qwen4exp GgufSet: resolves all fused/split variants and tied

@@ -1335,6 +1335,74 @@ GgufTensorSpec make_plain_kn_spec(
     return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
 }
 
+GgufTensorSpec make_shared_expert_bank_order_spec(
+    const PlanContext& ctx,
+    std::string internal_name,
+    int layer,
+    std::string gguf_name,
+    std::uint32_t K,
+    std::uint32_t N,
+    std::uint32_t banks) {
+    const std::uint32_t kt = K / dense::kTileDim;
+    const std::uint32_t nt = N / dense::kTileDim;
+    const std::uint32_t nt_per_bank = (nt + banks - 1U) / banks;
+    dense::MatrixPlan plan = ctx.resolve1(
+        internal_name,
+        gguf_name,
+        K,
+        N,
+        ttnn::DataType::BFLOAT16,
+        dense::LayoutKind::BankOrder,
+        true,
+        false,
+        dense::KOrder::Standard);
+    if (plan.logical == dense::LogicalFormat::Q8Code) {
+        return make_plain_kn_spec(ctx, std::move(internal_name), layer, std::move(gguf_name), K, N);
+    }
+    GgufTensorSpec spec = make_plain_kn_legacy_spec(internal_name, layer, gguf_name, K, N, 0U, std::move(plan));
+    if (spec.plan.layout.kind != dense::LayoutKind::BankOrder) {
+        return spec;
+    }
+    const ttnn::DataType w_dtype = spec.dtype;
+    const std::size_t tile_bytes = w_dtype == ttnn::DataType::BFLOAT8_B ? 1088U : dense::kBf16TileBytes;
+    const std::size_t packed_bytes = std::size_t{kt} * banks * nt_per_bank * tile_bytes;
+    auto inner = std::move(spec.produce_pages);
+    spec.produce_pages =
+        [inner = std::move(inner), N, kt, nt, banks, w_dtype, tile_bytes, packed_bytes, name = spec.internal_name](
+            const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+            if (first_col != 0U || padded_cols != N) {
+                throw std::invalid_argument("qwen4 gguf: bank-order " + name + " does not support column slicing");
+            }
+            if (w_dtype == ttnn::DataType::BFLOAT8_B) {
+                std::vector<std::byte> bf16_tiles;
+                inner(s, 0U, N, bf16_tiles);
+                pack_bf16_tiles_to_bfp(bf16_tiles, w_dtype, out);
+            } else {
+                inner(s, 0U, N, out);
+            }
+            out.resize(packed_bytes, std::byte{0});
+            ops::pack_bank_local_nmajor_inplace(out, tile_bytes, kt, nt, banks);
+        };
+    spec.device_spec = [K, N, banks, w_dtype, name = spec.internal_name](ttnn::MeshDevice& dev) {
+        const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(dev);
+        if (info.banks != banks) {
+            throw std::invalid_argument(
+                "qwen4 gguf: " + name + " device DRAM banks (" + std::to_string(info.banks) + ") != planned banks (" +
+                std::to_string(banks) + ")");
+        }
+        ops::DenseStreamConfig ds_cfg;
+        ds_cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
+        ds_cfg.placement = ops::DenseStreamPlacement::Direct16c;
+        const ops::DenseStreamPlan ds_plan = ops::plan_dense_stream(
+            K, N, info, ds_cfg, ttnn::DataType::BFLOAT16, w_dtype, ttnn::DataType::BFLOAT16, /*rows=*/1U);
+        const auto mc = ops::weight_memory_config(ds_plan, dev);
+        return tt::tt_metal::TensorSpec(
+            ttnn::Shape({1, 1, ds_plan.nt_per_bank * dense::kTileDim, ds_plan.banks * ds_plan.k}),
+            tt::tt_metal::TensorLayout(w_dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+    };
+    return spec;
+}
+
 GgufTensorSpec make_head_kn_spec(
     const PlanContext& ctx,
     std::string internal_name,
@@ -2064,17 +2132,52 @@ void add_layer_specs(
     plan.tensors.push_back(make_plain_kn_spec(
         ctx, lp + "mlp.shared_expert_gate.weight", L, blk + "ffn_gate_inp_shexp.weight", hidden, 1U));
 
+    const bool shared_bank_order = options.shared_expert_bank_order && options.role == dense::MatrixRole::Backbone &&
+                                   hidden == 2048U && shared_inter == 512U && options.dram_banks == 8U;
     check_2d_shape(*require_tensor(set, blk + "ffn_gate_shexp.weight").info, hidden, shared_inter);
-    plan.tensors.push_back(make_plain_kn_spec(
-        ctx, lp + "mlp.shared_expert.gate_proj.weight", L, blk + "ffn_gate_shexp.weight", hidden, shared_inter));
+    if (shared_bank_order) {
+        plan.tensors.push_back(make_shared_expert_bank_order_spec(
+            ctx,
+            lp + "mlp.shared_expert.gate_proj.weight",
+            L,
+            blk + "ffn_gate_shexp.weight",
+            hidden,
+            shared_inter,
+            options.dram_banks));
+    } else {
+        plan.tensors.push_back(make_plain_kn_spec(
+            ctx, lp + "mlp.shared_expert.gate_proj.weight", L, blk + "ffn_gate_shexp.weight", hidden, shared_inter));
+    }
 
     check_2d_shape(*require_tensor(set, blk + "ffn_up_shexp.weight").info, hidden, shared_inter);
-    plan.tensors.push_back(make_plain_kn_spec(
-        ctx, lp + "mlp.shared_expert.up_proj.weight", L, blk + "ffn_up_shexp.weight", hidden, shared_inter));
+    if (shared_bank_order) {
+        plan.tensors.push_back(make_shared_expert_bank_order_spec(
+            ctx,
+            lp + "mlp.shared_expert.up_proj.weight",
+            L,
+            blk + "ffn_up_shexp.weight",
+            hidden,
+            shared_inter,
+            options.dram_banks));
+    } else {
+        plan.tensors.push_back(make_plain_kn_spec(
+            ctx, lp + "mlp.shared_expert.up_proj.weight", L, blk + "ffn_up_shexp.weight", hidden, shared_inter));
+    }
 
     check_2d_shape(*require_tensor(set, blk + "ffn_down_shexp.weight").info, shared_inter, hidden);
-    plan.tensors.push_back(make_plain_kn_spec(
-        ctx, lp + "mlp.shared_expert.down_proj.weight", L, blk + "ffn_down_shexp.weight", shared_inter, hidden));
+    if (shared_bank_order) {
+        plan.tensors.push_back(make_shared_expert_bank_order_spec(
+            ctx,
+            lp + "mlp.shared_expert.down_proj.weight",
+            L,
+            blk + "ffn_down_shexp.weight",
+            shared_inter,
+            hidden,
+            options.dram_banks));
+    } else {
+        plan.tensors.push_back(make_plain_kn_spec(
+            ctx, lp + "mlp.shared_expert.down_proj.weight", L, blk + "ffn_down_shexp.weight", shared_inter, hidden));
+    }
 
     if (linear) {
         // GDN: attn_qkv_gate (fused) vs attn_qkv + attn_gate (split).
@@ -2608,8 +2711,10 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
     const std::uint32_t K_hc = dims.K_hc;
     const std::uint32_t vocab = dims.vocab;
 
-    const auto sharded =
-        dram_sharded_table_for(options.head_dtype, options.gr_fused, options.gdn_proj, options.qsa_fused);
+    const bool shared_bank_order = options.shared_expert_bank_order && options.role == dense::MatrixRole::Backbone &&
+                                   dims.hidden == 2048U && dims.shared_inter == 512U && options.dram_banks == 8U;
+    const auto sharded = dram_sharded_table_for(
+        options.head_dtype, options.gr_fused, options.gdn_proj, options.qsa_fused, shared_bank_order);
     const PlanContext ctx{.set = &set, .options = &options, .role = options.role, .table = sharded};
 
     GgufUploadPlan plan;
@@ -2694,6 +2799,7 @@ GgufUploadPlan qwen4_drafter_plan(
     GgufPlanOptions drafter_opts = options;
     drafter_opts.qsa_fused = false;
     drafter_opts.qsa_dtype_for = nullptr;
+    drafter_opts.shared_expert_bank_order = false;
     drafter_opts.role = dense::MatrixRole::Drafter;
     const auto drafter_sharded =
         dram_sharded_table(ttnn::DataType::BFLOAT16, drafter_opts.gr_fused, /*qsa_fused=*/false);

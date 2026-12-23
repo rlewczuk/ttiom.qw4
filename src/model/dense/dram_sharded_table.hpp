@@ -74,13 +74,20 @@ constexpr auto dram_sharded_table(ttnn::DataType head, bool gr_fused = false, bo
 }
 
 // Effective DRAM-sharded table for Recipe::load: omits linear_attn.in_proj_qkv.weight when gdn_proj is off so qkv
-// stays interleaved (readers == 0 would mean BatchedLinear, not interleaved).
+// stays interleaved (readers == 0 would mean BatchedLinear, not interleaved), and omits mlp.shared_expert.* when
+// shared_bank_order is on so they pack as BankOrder.
 inline std::vector<dense::ds::Entry> dram_sharded_table_for(
-    ttnn::DataType head, bool gr_fused, bool gdn_proj, bool qsa_fused = false) {
+    ttnn::DataType head, bool gr_fused, bool gdn_proj, bool qsa_fused = false, bool shared_bank_order = false) {
     const auto full = dram_sharded_table(head, gr_fused, qsa_fused);
     std::vector<dense::ds::Entry> out(full.begin(), full.end());
     if (!gdn_proj) {
         std::erase_if(out, [](const dense::ds::Entry& e) { return e.name == "linear_attn.in_proj_qkv.weight"; });
+    }
+    if (shared_bank_order) {
+        std::erase_if(out, [](const dense::ds::Entry& e) {
+            return e.name == "mlp.shared_expert.gate_proj.weight" || e.name == "mlp.shared_expert.up_proj.weight" ||
+                   e.name == "mlp.shared_expert.down_proj.weight";
+        });
     }
     return out;
 }

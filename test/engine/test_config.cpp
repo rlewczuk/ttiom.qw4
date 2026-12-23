@@ -233,6 +233,7 @@ const std::set<std::string> engine_keys = {
     "qwen4.gr.fused",
     "qwen4.gr.deferred_norm",
     "qwen4.router.fused",
+    "qwen4.shared_expert.layout",
     "qwen4.qsa.fused",
     "qwen4.qsa.score_fp32",
     "qwen4.gdn_fuse",
@@ -875,6 +876,51 @@ TEST_SUITE("config") {
         const auto p_off = ttiom::engine::device_params(with_sets({"model=/m.gguf", "qwen4.router.fused=false"}));
         CHECK_FALSE(p_off.dense.router_fused);
         CHECK(ttiom::dense::Config{}.router_fused);
+    }
+
+    TEST_CASE("qwen4.shared_expert.layout: concurrent by default, enum override, threads to dense::Config") {
+        const Config d = with_sets({});
+        CHECK(d.get_string("qwen4.shared_expert.layout") == "concurrent");
+        CHECK(d.source("qwen4.shared_expert.layout") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.shared_expert.layout"] == "concurrent");
+        CHECK(de["source"]["qwen4.shared_expert.layout"] == "default");
+
+        for (const char* valid : {"off", "fused", "concurrent"}) {
+            CAPTURE(valid);
+            const std::string kv = std::string("qwen4.shared_expert.layout=") + valid;
+            const Config c = with_sets({kv.c_str()});
+            CHECK(c.get_string("qwen4.shared_expert.layout") == valid);
+            CHECK(c.source("qwen4.shared_expert.layout") == Source::set);
+            const json ce = event_of(c);
+            CHECK(ce["config"]["qwen4.shared_expert.layout"] == valid);
+            CHECK(ce["source"]["qwen4.shared_expert.layout"] == "set");
+        }
+
+        for (const char* bad :
+             {"qwen4.shared_expert.layout=true",
+              "qwen4.shared_expert.layout=false",
+              "qwen4.shared_expert.layout=layout2b",
+              "qwen4.shared_expert.layout="}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "qwen4.shared_expert.layout");
+        }
+
+        const Config r = with_sets({"reproducible=true"});
+        CHECK(r.get_string("qwen4.shared_expert.layout") == "concurrent");
+        CHECK(r.source("qwen4.shared_expert.layout") == Source::default_value);
+
+        const auto p_default = ttiom::engine::device_params(with_sets({"model=/m.gguf"}));
+        CHECK(p_default.dense.shared_expert_layout == "concurrent");
+        const auto p_off = ttiom::engine::device_params(with_sets({"model=/m.gguf", "qwen4.shared_expert.layout=off"}));
+        CHECK(p_off.dense.shared_expert_layout == "off");
+        const auto p_fused =
+            ttiom::engine::device_params(with_sets({"model=/m.gguf", "qwen4.shared_expert.layout=fused"}));
+        CHECK(p_fused.dense.shared_expert_layout == "fused");
+        const auto p_concurrent =
+            ttiom::engine::device_params(with_sets({"model=/m.gguf", "qwen4.shared_expert.layout=concurrent"}));
+        CHECK(p_concurrent.dense.shared_expert_layout == "concurrent");
+        CHECK(ttiom::dense::Config{}.shared_expert_layout == "concurrent");
     }
 
     TEST_CASE("qwen4.fp32 and qwen4.kv_format reach the dense config directly") {

@@ -41,6 +41,7 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
         config.qsa_fused && qsa_.format.dtype == ttnn::DataType::BFLOAT8_B && precision_.qsa && precision_.indexer),
     qsa_score_fp32_(config.qsa_score_fp32 && qsa_fused_),
     router_fused_(config.router_fused),
+    shared_expert_layout_(config.shared_expert_layout),
     moe_fast_path_(config.moe_fast_path),
     head_shortlist_rescore_(config.head_shortlist_rescore),
     dense_policy_(dense::parse_dense_policy(
@@ -63,6 +64,11 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
             "qwen4::Recipe: qwen4.head.shortlist_rescore must be off, bfp8, or bfp4 (got " + head_shortlist_rescore_ +
             ")");
     }
+    if (shared_expert_layout_ != "off" && shared_expert_layout_ != "fused" && shared_expert_layout_ != "concurrent") {
+        throw std::invalid_argument(
+            "qwen4::Recipe: qwen4.shared_expert.layout must be off, fused, or concurrent (got " +
+            shared_expert_layout_ + ")");
+    }
     if (options_.drafter != nullptr && options_.drafter->drafter_layer() != args_.num_hidden_layers) {
         throw std::invalid_argument(
             "qwen4::Recipe: the Drafter's layer is " +
@@ -81,6 +87,8 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
     const ttnn::DataType head_dtype = (head_shortlist_rescore_ == "bfp8")   ? ttnn::DataType::BFLOAT8_B
                                       : (head_shortlist_rescore_ == "bfp4") ? ttnn::DataType::BFLOAT4_B
                                                                             : ttnn::DataType::BFLOAT16;
+    const bool shared_bank_order = shared_expert_layout_ != "off" && args_.hidden_size == 2048 &&
+                                   args_.shared_expert_intermediate_size == 512 && facts.banks == 8U;
     const GgufPlanOptions plan_opts{
         .gr_fused = gr_fused_,
         .qsa_fused = qsa_fused_,
@@ -92,9 +100,10 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
         .role = dense::MatrixRole::Backbone,
         .policy = dense_policy_,
         .precision = precision_,
-        .head_dtype = head_dtype};
+        .head_dtype = head_dtype,
+        .shared_expert_bank_order = shared_bank_order};
     const dense::GgufUploadPlan plan = qwen4_gguf_plan(*ctx.gguf, args_, !ctx.engram_layers.empty(), plan_opts);
-    const auto table = dram_sharded_table_for(head_dtype, gr_fused_, gdn_fuse_.proj, qsa_fused_);
+    const auto table = dram_sharded_table_for(head_dtype, gr_fused_, gdn_fuse_.proj, qsa_fused_, shared_bank_order);
     report.weights = dense::detail::measure(device, [&] {
         weights_ =
             std::make_unique<const dense::Weights>(device, *ctx.gguf, table, plan, options_.layers, options_.top);
@@ -121,6 +130,7 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
         GgufPlanOptions drafter_opts = plan_opts;
         drafter_opts.qsa_fused = false;
         drafter_opts.qsa_dtype_for = nullptr;
+        drafter_opts.shared_expert_bank_order = false;
         drafter_opts.role = dense::MatrixRole::Drafter;
         const dense::GgufUploadPlan drafter_plan =
             qwen4_drafter_plan(*options_.drafter, args_, *options_.drafter->drafter_layer(), drafter_opts);

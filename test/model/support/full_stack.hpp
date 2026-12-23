@@ -86,7 +86,8 @@ struct FullStackOptions {
     bool dense_q8_codes = false;              // dense::Config::dense_q8_codes
     std::optional<bool> moe_fused_experts{};  // dense::Config::moe_fused_experts; nullopt: Config default (true)
     std::optional<bool> router_fused{};       // dense::Config::router_fused; nullopt: Config default (true)
-    std::optional<bool> moe_fast_path{};      // dense::Config::moe_fast_path; nullopt: Config default (false)
+    std::optional<std::string> shared_expert_layout{};  // dense::Config::shared_expert_layout; nullopt: Config default
+    std::optional<bool> moe_fast_path{};                // dense::Config::moe_fast_path; nullopt: Config default (false)
     std::optional<bool> moe_fast_path_verify{};  // dense::Config::moe_fast_path_verify; nullopt: Config default (false)
     std::optional<int> drafter_head_vocab{};
     ttiom::perf::Breakdown* breakdown = nullptr;  // dense::Config::breakdown; null: none

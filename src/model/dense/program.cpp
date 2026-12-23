@@ -51,7 +51,8 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
         .gdn_fuse = recipe.gdn_fuse(),
         .host_head_bf16 = recipe.host_head_bf16(),
         .moe_fast_path = recipe.moe_fast_path(),
-        .router_fused = recipe.router_fused()},
+        .router_fused = recipe.router_fused(),
+        .shared_expert_layout = recipe.shared_expert_layout()},
     head_row_(shape.R) {
     const auto r = static_cast<std::uint32_t>(shape.R);
     tables_.add("positions", {r});
@@ -351,6 +352,10 @@ void Program::segment_b_shared(int layer) {
 void Program::segment_b_hot(int layer, dense::SegmentHooks& hooks) { hooks.moe_hot(layer); }
 
 void Program::segment_b(int layer, dense::SegmentHooks& hooks) {
+    if (auto sh = slots_.shared_expert->concurrent_shared(layer); sh && hooks.moe_supports_concurrent_shared(layer)) {
+        hooks.moe_hot(layer, nullptr, true, &*sh);
+        return;
+    }
     segment_b_shared(layer);
     segment_b_hot(layer, hooks);
 }

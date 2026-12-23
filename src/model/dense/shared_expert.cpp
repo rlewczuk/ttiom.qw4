@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <stdexcept>
 
@@ -24,6 +25,7 @@
 
 #include "dense/compute_config.hpp"
 #include "model/dense/ffn_stages.hpp"
+#include "ttiom/ops/expert_shared.hpp"
 
 namespace ttiom::models::qwen4 {
 
@@ -61,6 +63,54 @@ WeightMatmul weight_matmul(StageEnv& env, const char* name) {
         ttnn::DataType::BFLOAT16};
 }
 
+bool fused_shared_eligible(const StageEnv& env) {
+    if (env.R != 32 || env.shared_expert_layout == "off" || !env.buffers.shared_gate.has_value() ||
+        env.args.hidden_size != static_cast<int>(ops::kExpertSharedK) ||
+        env.args.shared_expert_intermediate_size != static_cast<int>(ops::kExpertSharedInter)) {
+        return false;
+    }
+    struct LayerCheck {
+        int count = 0;
+        ttnn::DataType dtype = ttnn::DataType::INVALID;
+    };
+    std::map<int, LayerCheck> seen;
+    for (const dense::MatrixPlan& p : env.dense_plans()) {
+        const auto parsed = dense::pack_layer(p.internal_name);
+        if (!parsed) {
+            continue;
+        }
+        const std::string_view suffix = parsed->second;
+        if (suffix != kGate && suffix != kUp && suffix != kDown) {
+            continue;
+        }
+        const int layer = parsed->first;
+        if (layer < 0 || layer >= env.args.num_hidden_layers) {
+            return false;
+        }
+        if (p.layout.kind != dense::LayoutKind::BankOrder || p.layout.banks != ops::kExpertSharedBanks ||
+            (p.logical != dense::LogicalFormat::Bf16 && p.logical != dense::LogicalFormat::Bfp8B) ||
+            (p.storage != ttnn::DataType::BFLOAT16 && p.storage != ttnn::DataType::BFLOAT8_B)) {
+            return false;
+        }
+        LayerCheck& lc = seen[layer];
+        if (lc.count == 0) {
+            lc.dtype = p.storage;
+        } else if (lc.dtype != p.storage) {
+            return false;
+        }
+        ++lc.count;
+    }
+    if (seen.empty()) {
+        return false;
+    }
+    for (const auto& [layer, lc] : seen) {
+        if (lc.count != 3) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void matmul(
     const ttnn::Tensor& a,
     const ttnn::Tensor& w,
@@ -95,9 +145,46 @@ public:
         g_(router_gate_ ? *env.buffers.shared_gate : scratch(env, 1, ttnn::DataType::FLOAT32)),
         gate_mm_(weight_matmul(env, kGate)),
         up_mm_(weight_matmul(env, kUp)),
-        down_mm_(weight_matmul(env, kDown)) {}
+        down_mm_(weight_matmul(env, kDown)),
+        fused_mode_(fused_shared_eligible(env)),
+        use_l1_(fused_mode_ && env.buffers.ffn_x_l1.has_value() && env.buffers.shared_y_l1.has_value()) {
+        if (use_l1_) {
+            env.buffers.handoff.shared_expert_reads_l1 = true;
+            env.buffers.handoff.shared_y_writes_l1 = true;
+        }
+    }
+
+    std::optional<dense::ConcurrentSharedExpert> concurrent_shared(int layer) const override {
+        if (!fused_mode_ || env_.shared_expert_layout != "concurrent" || env_.gr_points_active()) {
+            return std::nullopt;
+        }
+        return dense::ConcurrentSharedExpert{
+            .x = use_l1_ ? &*env_.buffers.ffn_x_l1 : &x_,
+            .w_gate = &env_.weight(layer, kGate),
+            .w_up = &env_.weight(layer, kUp),
+            .w_down = &env_.weight(layer, kDown),
+            .shared_gate = router_gate_ ? &*env_.buffers.shared_gate : &g_,
+            .out = use_l1_ ? &*env_.buffers.shared_y_l1 : &shared_y_,
+            .m_live = 1U};
+    }
 
     void run(int layer) override {
+        if (fused_mode_ && !env_.gr_points_active()) {
+            const ttnn::Tensor& x_in = use_l1_ ? *env_.buffers.ffn_x_l1 : x_;
+            ttnn::Tensor& y_out = use_l1_ ? *env_.buffers.shared_y_l1 : shared_y_;
+            ops::ExpertSharedConfig cfg;
+            cfg.m_live = 1U;
+            ops::expert_shared(
+                x_in,
+                env_.weight(layer, kGate),
+                env_.weight(layer, kUp),
+                env_.weight(layer, kDown),
+                g_,
+                y_out,
+                cfg,
+                env_.tables.tensor("live_rows"));
+            return;
+        }
         const ttnn::Tensor& gate_w = env_.weight(layer, kGate);
         const ttnn::Tensor& up_w = env_.weight(layer, kUp);
         if (gate_mm_.layout_for(layer) == dense::LayoutKind::WidthSharded &&
@@ -142,6 +229,8 @@ private:
     bool router_gate_;        // g is the router's (buffers.shared_gate)
     ttnn::Tensor g_;          // [1,1,R,1] fp32 TILE
     WeightMatmul gate_mm_, up_mm_, down_mm_;
+    bool fused_mode_ = false;
+    bool use_l1_ = false;
 };
 
 }  // namespace

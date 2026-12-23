@@ -86,6 +86,9 @@ public:
     int variants(int layer) const override { return inner_.variants(layer); }
     bool fused_l1_in() const override { return inner_.fused_l1_in(); }
     bool fused_l1_out() const override { return inner_.fused_l1_out(); }
+    bool supports_concurrent_shared(int layer, int variant) const override {
+        return inner_.supports_concurrent_shared(layer, variant);
+    }
     void hot(const ttiom::dense::MoeDeviceInput& in) override {
         log(calls_, "moe.hot", in.layer, rows_of(in.x));
         inner_.hot(in);
@@ -232,6 +235,9 @@ FullStack::FullStack(const FullStackOptions& o) {
     }
     if (o.router_fused.has_value()) {
         config_.router_fused = *o.router_fused;
+    }
+    if (o.shared_expert_layout.has_value()) {
+        config_.shared_expert_layout = *o.shared_expert_layout;
     }
     if (o.moe_fast_path.has_value()) {
         config_.moe_fast_path = *o.moe_fast_path;

@@ -82,6 +82,7 @@ struct StackSpec {
     bool verify = false;
     std::optional<bool> fused_experts{};
     std::optional<bool> router_fused = false;  // hold Reordered router_fused off for Exact parity (ADR 015)
+    std::optional<std::string> shared_expert_layout = "off";  // hold Reordered shared_expert off for Exact parity
     std::optional<std::string> kv_format{};
     std::optional<std::uint64_t> cache_reserve_mib{};
     bool head_none_last = false;
@@ -122,6 +123,7 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
     fo.moe_fast_path_verify = spec.verify;
     fo.moe_fused_experts = spec.fused_experts;
     fo.router_fused = spec.router_fused;
+    fo.shared_expert_layout = spec.shared_expert_layout;
     fo.kv_format = spec.kv_format;
     fo.drafter = fs->drafter_gguf.get();
     fo.drafter_fill = spec.drafter_fill;
@@ -1083,6 +1085,8 @@ TEST_CASE("qwen4_fast_path_512k_spec3") {
         .verify_rows = 4,
         .fast_path = true,
         .verify = false,
+        .router_fused = true,
+        .shared_expert_layout = std::string("concurrent"),
         .kv_format = std::string("bfp8_b"),
         .drafter = true,
         .drafter_fill = true};
@@ -1130,4 +1134,56 @@ TEST_CASE("qwen4_fast_path_512k_spec3") {
     CHECK(c.host_picks == 0);
     CHECK(c.offline_picks == 0);
     ttiom::dense::testing::set_breakdown(stack, nullptr);
+}
+
+TEST_CASE("qwen4_shared_expert_fused_vs_concurrent_bitwise") {
+    const auto run_layout = [](const char* layout) {
+        const StackSpec spec{
+            .context_length = 8'192,
+            .chunk_tokens = kChunk,
+            .sessions = 1,
+            .verify_rows = 0,
+            .fast_path = true,
+            .verify = false,
+            .fused_experts = true,
+            .router_fused = true,
+            .shared_expert_layout = std::string(layout)};
+        auto fs = open_stack(spec);
+        auto& stack = fs->full->stack();
+        const std::vector<std::int32_t> prompt = prompt_tokens(77, 16);
+        stack.run(Step{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::Last});
+        fs->kit->step().end_prompt(0);
+        std::vector<std::vector<float>> all_logits;
+        std::vector<std::int32_t> tokens;
+        const auto record = [&] {
+            const std::span<const float> lg = stack.logits();
+            all_logits.emplace_back(lg.begin(), lg.end());
+            const std::int32_t tok = stack.sample(ttiom::dense::Sampling{.temperature = 0.0f}, 0);
+            tokens.push_back(tok);
+            return tok;
+        };
+        std::int32_t tok = record();
+        for (int s = 0; s < 8; ++s) {
+            const std::array<std::int32_t, 1> in{tok};
+            stack.run(Step{.mode = Mode::Decode, .tokens = in, .start_pos = 16 + s, .logits = Logits::Last});
+            tok = record();
+        }
+        return std::pair{std::move(all_logits), std::move(tokens)};
+    };
+
+    const auto [fused_logits, fused_tokens] = run_layout("fused");
+    const auto [conc_logits, conc_tokens] = run_layout("concurrent");
+    REQUIRE(fused_tokens == conc_tokens);
+    REQUIRE(fused_logits.size() == conc_logits.size());
+    float max_abs = 0.0f;
+    for (std::size_t s = 0; s < fused_logits.size(); ++s) {
+        REQUIRE(fused_logits[s].size() == conc_logits[s].size());
+        for (std::size_t i = 0; i < fused_logits[s].size(); ++i) {
+            max_abs = std::max(max_abs, std::abs(fused_logits[s][i] - conc_logits[s][i]));
+        }
+        // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact Layout 1 vs Layout 2b parity wanted
+        CHECK(std::memcmp(fused_logits[s].data(), conc_logits[s].data(), fused_logits[s].size() * sizeof(float)) == 0);
+    }
+    MESSAGE("fused vs concurrent greedy logits max_abs=" << max_abs << " over " << fused_logits.size() << " steps");
+    CHECK(max_abs == 0.0f);
 }

@@ -88,6 +88,18 @@ struct MoeInput {  // host phases: one layer of one step
     ttnn::Tensor* routed_l1 = nullptr;
 };
 
+// Shared Expert inputs passed from Program::segment_b into MoeHook::hot for Layout 2b
+// (ops::expert_down_with_shared) concurrent dispatch on Backbone R == 32.
+struct ConcurrentSharedExpert {
+    const ttnn::Tensor* x = nullptr;            // Direct16c L1 ffn_x_l1 or DRAM ffn_x
+    const ttnn::Tensor* w_gate = nullptr;       // BankLocalNMajor WIDTH_SHARDED DRAM
+    const ttnn::Tensor* w_up = nullptr;         // BankLocalNMajor WIDTH_SHARDED DRAM
+    const ttnn::Tensor* w_down = nullptr;       // BankLocalNMajor WIDTH_SHARDED DRAM
+    const ttnn::Tensor* shared_gate = nullptr;  // [1, 1, 32, 1] fp32 TILE
+    ttnn::Tensor* out = nullptr;                // Direct16c L1 shared_y_l1 or DRAM shared_y
+    std::uint32_t m_live = 1U;
+};
+
 struct MoeDeviceInput {  // device phases: device tensors only
     int layer;
     // [1,1,R,dim] bf16 TILE: the MoE input as the recipe made it
@@ -101,6 +113,8 @@ struct MoeDeviceInput {  // device phases: device tensors only
     // Optional Direct16c L1 input/output tensors on Backbone R == 32 when GR-HANDOFF is enabled.
     const ttnn::Tensor* x_l1 = nullptr;
     ttnn::Tensor* out_l1 = nullptr;
+    // Optional concurrent Shared Expert inputs for Layout 2b (ops::expert_down_with_shared) on Backbone R == 32.
+    const ConcurrentSharedExpert* shared_expert = nullptr;
 };
 
 // Multi-row Fast-path Layer bucket mapping (015-QW4-PERF/MOE/MULTI-ROW): 1..16 rows map to compact variants 1..5
@@ -152,6 +166,9 @@ public:
     // Opt-in flags for GR-HANDOFF Direct16c L1 exchange on Backbone R == 32 (queried after prepare()).
     virtual bool fused_l1_in() const { return false; }
     virtual bool fused_l1_out() const { return false; }
+    // Layout 2b concurrent Shared Expert capability on Backbone R == 32 (requires MXFP4, fused_experts, slots > 0,
+    // variant > 0).
+    virtual bool supports_concurrent_shared(int /*layer*/, int /*variant*/) const { return false; }
     virtual void hot(const MoeDeviceInput&) = 0;  // device: the Hot Experts into the hook's Hot sum
     // host: the Cold Experts, write their sum; in a Prefill Sweep (chunks > 1) once per layer, after every chunk's
     // `hot`, and it writes no sum

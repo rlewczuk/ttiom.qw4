@@ -59,6 +59,8 @@ struct Enqueue {
     const ttnn::Tensor* x_ptr = nullptr;
     const ttnn::Tensor* out_ptr = nullptr;
     const ttnn::Tensor* live_rows_ptr = nullptr;
+    bool has_shared = false;
+    const ttnn::Tensor* shared_out_ptr = nullptr;
 };
 struct ColdRun {
     int layer, n_rows;

@@ -62,6 +62,7 @@ struct Config {
     bool qsa_fused = true;
     bool qsa_score_fp32 = false;
     bool router_fused = true;
+    std::string shared_expert_layout = "concurrent";  // qwen4.shared_expert.layout: "off", "fused", or "concurrent"
     std::string gdn_fuse = "proj,gates,norm";
     bool moe_fused_experts = true;
     int drafter_head_vocab = 0;

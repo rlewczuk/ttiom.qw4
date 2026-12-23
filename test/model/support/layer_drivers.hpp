@@ -166,6 +166,9 @@ public:
     int variants(int layer) const override { return inner_.variants(layer); }
     bool fused_l1_in() const override { return inner_.fused_l1_in(); }
     bool fused_l1_out() const override { return inner_.fused_l1_out(); }
+    bool supports_concurrent_shared(int layer, int variant) const override {
+        return inner_.supports_concurrent_shared(layer, variant);
+    }
     void hot(const ttiom::dense::MoeDeviceInput&) override;
     void cold(const ttiom::dense::MoeInput&) override;
     void cold_sum(const ttiom::dense::MoeInput&) override;

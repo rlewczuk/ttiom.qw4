@@ -114,7 +114,12 @@ public:
     // MoeHook::copy_hot of `layer` into out ([R, dim] fp32): the Hot sum without the Cold add.
     void moe_copy_hot(int layer, ttnn::Tensor& out);
     // MoeHook::hot of `layer` on the program's moe_x() (or Direct16c L1 when allow_l1 && GR-HANDOFF active).
-    void moe_hot(int layer, const ttnn::Tensor* live_rows = nullptr, bool allow_l1 = true);
+    void moe_hot(
+        int layer,
+        const ttnn::Tensor* live_rows = nullptr,
+        bool allow_l1 = true,
+        const ConcurrentSharedExpert* shared_expert = nullptr);
+    bool moe_supports_concurrent_shared(int layer) const;
     // EngramHook::rows(layer, R) of the segment's shape; nullptr when the stack has no Engram hook (tests open
     // stacks without one). std::logic_error for a layer outside the recipe's engram_layers(), hook or not.
     const ttnn::Tensor* engram_rows(int layer);

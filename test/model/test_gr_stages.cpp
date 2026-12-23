@@ -1005,17 +1005,26 @@ TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=51
     CHECK(kIntraGrBytesPerCore + handoff_bytes <= 112U * 1024U);
     CHECK(kIntraGrBytesPerCore + handoff_bytes + kMaxProgramCbBytesPerCore <= 412U * 1024U);
 
-    // Default handoff opt-in flags: only the fused router reads L1 on Backbone; the rest are false.
+    // Default handoff opt-in flags: fused QSA, router, and Shared Expert read/write L1 on Backbone; the rest are false.
     CHECK_FALSE(b32.handoff.gdn_reads_l1);
     CHECK_FALSE(b32.handoff.gdn_writes_l1);
     CHECK_FALSE(b32.handoff.gdn_needs_x32);
-    CHECK_FALSE(b32.handoff.qsa_reads_l1);
+    CHECK(b32.handoff.qsa_reads_l1);
     CHECK_FALSE(b32.handoff.qsa_writes_l1);
     CHECK(b32.handoff.router_reads_l1);
-    CHECK_FALSE(b32.handoff.shared_expert_reads_l1);
+    CHECK(b32.handoff.shared_expert_reads_l1);
     CHECK_FALSE(b32.handoff.moe_hot_reads_l1);
     CHECK_FALSE(b32.handoff.routed_writes_l1);
-    CHECK_FALSE(b32.handoff.shared_y_writes_l1);
+    CHECK(b32.handoff.shared_y_writes_l1);
+
+    // Toggle-off (shared_expert_layout=off) disables shared_expert_reads_l1 and shared_y_writes_l1.
+    {
+        t::Fixture& f_off = t::Fixture::get({.layers = {0}, .shared_expert_layout = "off"});
+        t::Driver d_off(f_off, "s1", 0);
+        const q::Buffers& b_off = d_off.program(t::kDecodeR).buffers();
+        CHECK_FALSE(b_off.handoff.shared_expert_reads_l1);
+        CHECK_FALSE(b_off.handoff.shared_y_writes_l1);
+    }
 
     // Drafter share constructor shares L1 tensor handles without copying backbone's handoff flags.
     b32.handoff.gdn_reads_l1 = true;
@@ -1649,6 +1658,61 @@ TEST_CASE("GR fused R=32: PointSink::preserves_fused_path preserves fused GR, L1
     }
 
     d.env(t::kDecodeR).points = saved_points;
+}
+
+TEST_CASE("GR handoff: shared_expert_layout=fused opts in shared_expert_reads_l1 and shared_y_writes_l1") {
+    t::Fixture& f_fused = t::Fixture::get({.layers = {0}, .shared_expert_layout = "fused"});
+    t::Driver d(f_fused, "s1", 0);
+    q::Program& p = d.program(t::kDecodeR);
+    q::Buffers& b = p.buffers();
+    CHECK(b.handoff.router_reads_l1);
+    CHECK(b.handoff.shared_expert_reads_l1);
+    CHECK(b.handoff.shared_y_writes_l1);
+
+    // When moe_hot_reads_l1 is also set, FusedGrRead drops mirror_dram (DRAM ffn_x stays sentinel)
+    // and FusedGrWriteFfn consumes *shared_y_l1 directly.
+    const bool saved_moe_in = b.handoff.moe_hot_reads_l1;
+    auto* saved_points = d.env(t::kDecodeR).points;
+    struct Restore {
+        q::Buffers& b;
+        bool moe_in;
+        ttiom::dense::ShapeEnv& env;
+        ttiom::dense::PointSink* points;
+        ~Restore() {
+            b.handoff.moe_hot_reads_l1 = moe_in;
+            env.points = points;
+        }
+    } restore{b, saved_moe_in, d.env(t::kDecodeR), saved_points};
+
+    b.handoff.moe_hot_reads_l1 = true;
+    d.env(t::kDecodeR).points = nullptr;
+
+    constexpr float kSentinel = 123.5f;
+    const t::HostTensor<float> sentinel{
+        {t::kDecodeR, t::kDim}, std::vector<float>(std::size_t{t::kDecodeR} * t::kDim, kSentinel)};
+    const std::span<const std::int32_t> ids = d.golden().tokens();
+    const ttiom::dense::Step step{
+        .mode = ttiom::dense::Mode::Decode,
+        .tokens = ids.subspan(10, 1),
+        .start_pos = 10,
+        .logits = ttiom::dense::Logits::Last};
+    p.tables({&step, 1});
+    p.write_tables(0);
+    t::StepContext ctx{.driver = d, .program = p, .step = step, .layer = 0, .first = 10, .rows = 1};
+    ctx.write(b.mid, "mid");
+    ctx.write(b.ffn_x, sentinel);
+    ctx.write(b.shared_y, sentinel);
+    ctx.write(b.routed, "routed.out");
+    p.slots().gr_read_ffn->run(0);
+    p.slots().router->run(0);
+    p.slots().shared_expert->run(0);
+    p.slots().gr_write_ffn->run(0);
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+    const std::vector<float> ffn_x_dram = t::read_floats(b.ffn_x);
+    const std::vector<float> shared_y_dram = t::read_floats(b.shared_y);
+    CHECK(std::all_of(ffn_x_dram.begin(), ffn_x_dram.begin() + t::kDim, [](float v) { return v == kSentinel; }));
+    CHECK(std::all_of(shared_y_dram.begin(), shared_y_dram.begin() + t::kDim, [](float v) { return v == kSentinel; }));
 }
 
 TEST_SUITE("full") {

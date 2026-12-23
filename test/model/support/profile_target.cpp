@@ -91,6 +91,7 @@ ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMo
         .dense_q8_codes = o.dense_q8_codes,
         .moe_fused_experts = o.fused_experts,
         .router_fused = o.router_fused,
+        .shared_expert_layout = o.shared_expert_layout,
         .moe_fast_path = true};
     fo.moe = [&](const GgufSet& model) -> ttiom::dense::MoeHook& {
         // GR's moe_shape() from a host-only Recipe (no load), as qwen4_moe_all_hot.

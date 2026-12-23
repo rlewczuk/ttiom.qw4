@@ -28,6 +28,7 @@
 #include "devexp/testing.hpp"
 #include "ttiom/ops/expert_down.hpp"
 #include "ttiom/ops/expert_gate_up.hpp"
+#include "ttiom/ops/expert_shared.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/slot_sum.hpp"
@@ -618,17 +619,26 @@ struct HotExpertFfn::State {
         const ttnn::Tensor& x,
         ttnn::Tensor& out,
         int v,
-        const ttnn::Tensor* live_rows) {
+        const ttnn::Tensor* live_rows,
+        const HotExpertFfn::SharedExpertInput* shared) {
         if (v < 0 || v >= t.variants) {
             throw std::out_of_range(
                 std::string(kWho) + ": variant " + std::to_string(v) + " outside the layer's " +
                 std::to_string(t.variants));
         }
         if (t.slots == 0) {
+            if (shared != nullptr) {
+                throw std::logic_error(
+                    std::string(kWho) + ": concurrent Shared Expert requires a layer with slots > 0");
+            }
             ttnn::zeros_like(out, std::nullopt, std::nullopt, std::nullopt, std::nullopt, out);
             return;
         }
         if (v == 0) {
+            if (shared != nullptr) {
+                throw std::logic_error(
+                    std::string(kWho) + ": concurrent Shared Expert requires a compact variant (v > 0)");
+            }
             const FfnViews& f = views.at(t.slots);
             ffn(f, slots, t.mask, x, t.weights, std::nullopt);
             slot_sum(f, out);
@@ -649,11 +659,34 @@ struct HotExpertFfn::State {
                     f.h,
                     ops::ExpertGateUpConfig{.swiglu_limit = shape.swiglu_limit},
                     live);
-                ops::expert_down(f.h, slots.down, b.idx, out, ops::ExpertDownConfig{}, live);
+                if (shared != nullptr) {
+                    ops::expert_down_with_shared(
+                        f.h,
+                        slots.down,
+                        b.idx,
+                        out,
+                        *shared->x,
+                        *shared->w_gate,
+                        *shared->w_up,
+                        *shared->w_down,
+                        *shared->shared_gate,
+                        *shared->out,
+                        ops::ExpertDownConfig{},
+                        ops::ExpertSharedConfig{.m_live = shared->m_live},
+                        live);
+                } else {
+                    ops::expert_down(f.h, slots.down, b.idx, out, ops::ExpertDownConfig{}, live);
+                }
                 return;
+            }
+            if (shared != nullptr) {
+                throw std::logic_error(std::string(kWho) + ": concurrent Shared Expert requires fused_experts=true");
             }
             ffn(f, slots, t.mask, x, b.group_weights, b.idx);
         } else {
+            if (shared != nullptr) {
+                throw std::logic_error(std::string(kWho) + ": concurrent Shared Expert requires MXFP4 HotKernel");
+            }
             for (int g = 0; g < b.groups; ++g) {
                 ttnn::copy(x, group_x[static_cast<std::size_t>(g)]);
             }
@@ -847,7 +880,8 @@ void HotExpertFfn::enqueue(
     ttnn::Tensor& out,
     int set,
     int variant,
-    const ttnn::Tensor* live_rows) {
+    const ttnn::Tensor* live_rows,
+    const SharedExpertInput* shared) {
     const State& s = *state_;
     const auto R = static_cast<std::uint32_t>(rows_of(x));
     check_tensor(x, DataType::BFLOAT16, ttnn::Shape({1, 1, R, s.dim}), "x");
@@ -860,8 +894,11 @@ void HotExpertFfn::enqueue(
         if (set != 0) {
             throw std::out_of_range(std::string(kWho) + ": the 32-row shape has table set 0 only");
         }
-        state_->enqueue_32(t, slots, x, out, variant, live_rows);
+        state_->enqueue_32(t, slots, x, out, variant, live_rows, shared);
     } else {
+        if (shared != nullptr) {
+            throw std::logic_error(std::string(kWho) + ": concurrent Shared Expert is 32-row only");
+        }
         if (variant != 0) {
             throw std::out_of_range(std::string(kWho) + ": the prefill shape has variant 0 only");
         }

@@ -75,7 +75,8 @@ public:
         ttnn::Tensor& out,
         int set,
         int variant,
-        const ttnn::Tensor* live_rows = nullptr) override {
+        const ttnn::Tensor* live_rows = nullptr,
+        const HotExpertFfn::SharedExpertInput* shared = nullptr) override {
         const int R = static_cast<int>(x.logical_shape()[-2]);
         check_set(R, set);
         if (variant < 0 || variant >= (R == max_rows_ ? 1 : w_.hot_variants)) {
@@ -95,7 +96,9 @@ public:
              .variant = variant,
              .x_ptr = &x,
              .out_ptr = &out,
-             .live_rows_ptr = live_rows});
+             .live_rows_ptr = live_rows,
+             .has_shared = shared != nullptr,
+             .shared_out_ptr = shared != nullptr ? shared->out : nullptr});
     }
 
 private:
@@ -796,7 +799,8 @@ public:
         ttnn::Tensor& out,
         int set,
         int variant,
-        const ttnn::Tensor* live_rows = nullptr) override {
+        const ttnn::Tensor* live_rows = nullptr,
+        const HotExpertFfn::SharedExpertInput* /*shared*/ = nullptr) override {
         const auto sum = w_.hot_sum_of.find(&out);
         const auto [sum_R, sum_chunk] = sum == w_.hot_sum_of.end() ? std::pair{-1, -1} : sum->second;
         w_.drafter_enqueues.push_back(

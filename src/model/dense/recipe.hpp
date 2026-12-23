@@ -45,6 +45,7 @@ public:
     bool qsa_fused() const { return qsa_fused_; }
     bool qsa_score_fp32() const { return qsa_score_fp32_; }
     bool router_fused() const { return router_fused_; }
+    const std::string& shared_expert_layout() const { return shared_expert_layout_; }
     bool moe_fast_path() const { return moe_fast_path_; }
     const RecipeOptions& options() const { return options_; }
     const dense::Weights& weights() const;  // std::logic_error before load
@@ -68,6 +69,7 @@ private:
     bool qsa_fused_ = false;
     bool qsa_score_fp32_ = false;
     bool router_fused_ = false;
+    std::string shared_expert_layout_ = "off";
     bool moe_fast_path_ = false;
     std::string head_shortlist_rescore_ = "off";
     dense::DensePolicy dense_policy_;

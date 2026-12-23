@@ -1849,7 +1849,12 @@ void SegmentHooks::moe_copy_hot(int layer, ttnn::Tensor& out) {
     moe_.copy_hot(MoeDeviceInput{.layer = layer, .x = program_.moe_x(), .chunk = env_.chunk}, out);
 }
 
-void SegmentHooks::moe_hot(int layer, const ttnn::Tensor* live_rows, bool allow_l1) {
+bool SegmentHooks::moe_supports_concurrent_shared(int layer) const {
+    return env_.R == kDecodeRows && moe_.supports_concurrent_shared(layer, env_.variant);
+}
+
+void SegmentHooks::moe_hot(
+    int layer, const ttnn::Tensor* live_rows, bool allow_l1, const ConcurrentSharedExpert* shared_expert) {
     ZoneScopedN("ttiom.stage.moe_hot");
     const ttnn::Tensor* lr =
         live_rows != nullptr ? live_rows : (env_.R == kDecodeRows ? &program_.live_rows() : nullptr);
@@ -1871,7 +1876,8 @@ void SegmentHooks::moe_hot(int layer, const ttnn::Tensor* live_rows, bool allow_
         .variant = env_.variant,
         .live_rows = lr,
         .x_l1 = x_l1,
-        .out_l1 = out_l1});
+        .out_l1 = out_l1,
+        .shared_expert = shared_expert});
 }
 
 const ttnn::Tensor* SegmentHooks::engram_rows(int layer) {

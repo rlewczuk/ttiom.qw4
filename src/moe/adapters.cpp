@@ -67,8 +67,9 @@ public:
         ttnn::Tensor& out,
         int set,
         int variant,
-        const ttnn::Tensor* live_rows = nullptr) override {
-        ffn_.enqueue(layer, slots, x, out, set, variant, live_rows);
+        const ttnn::Tensor* live_rows = nullptr,
+        const HotExpertFfn::SharedExpertInput* shared = nullptr) override {
+        ffn_.enqueue(layer, slots, x, out, set, variant, live_rows, shared);
     }
 
 private:

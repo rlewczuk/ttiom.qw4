@@ -818,7 +818,14 @@ public:
     int variants(int) const override { return 1; }
     int variant(int) const override { return 0; }
     void enqueue(
-        int, const ttiom::SlotTensors&, const ttnn::Tensor&, ttnn::Tensor&, int, int, const ttnn::Tensor*) override {}
+        int,
+        const ttiom::SlotTensors&,
+        const ttnn::Tensor&,
+        ttnn::Tensor&,
+        int,
+        int,
+        const ttnn::Tensor*,
+        const ttiom::HotExpertFfn::SharedExpertInput*) override {}
 };
 
 class StubCold final : public ttiom::moe::ColdSeam {
@@ -1049,8 +1056,9 @@ public:
         ttnn::Tensor& out,
         int set,
         int variant,
-        const ttnn::Tensor* live_rows = nullptr) override {
-        ffn_.enqueue(layer, slots, x, out, set, variant, live_rows);
+        const ttnn::Tensor* live_rows = nullptr,
+        const ttiom::HotExpertFfn::SharedExpertInput* shared = nullptr) override {
+        ffn_.enqueue(layer, slots, x, out, set, variant, live_rows, shared);
     }
 
 private:

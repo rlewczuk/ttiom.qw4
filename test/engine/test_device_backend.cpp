@@ -253,6 +253,7 @@ TEST_SUITE("device") {
         CHECK(p.dense.chunk_tokens == 2048);
         CHECK(p.dense.drafter_head_vocab == 98304);
         CHECK(p.dense.router_fused);
+        CHECK(p.dense.shared_expert_layout == "concurrent");
         CHECK(p.dense.moe_fast_path);
         CHECK(p.moe.fast_path);
         CHECK(p.device.device_id == 0);
@@ -350,6 +351,7 @@ TEST_SUITE("device") {
             "perf.sync_segments=true",
             "qwen4.gr.fused=false",
             "qwen4.router.fused=false",
+            "qwen4.shared_expert.layout=off",
             "qwen4.drafter.head_vocab=65536",
             "moe.fast_path=false",
         });
@@ -361,6 +363,7 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.dense.gr_fused);
         CHECK_FALSE(p.dense.gr_deferred_norm);
         CHECK_FALSE(p.dense.router_fused);
+        CHECK(p.dense.shared_expert_layout == "off");
         CHECK(p.dense.drafter_head_vocab == 65536);
         CHECK_FALSE(p.dense.moe_fast_path);
         CHECK_FALSE(p.moe.fast_path);
@@ -780,6 +783,34 @@ TEST_SUITE("device") {
             ttiom::engine::kv_identity(single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", true);
         const std::string id_router_fused = ttiom::engine::kv_identity(
             single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "", "", false, true);
+        const std::string id_shared_fused = ttiom::engine::kv_identity(
+            single,
+            ttiom::moe::DeviceMode::bfp4_b,
+            nullptr,
+            false,
+            false,
+            false,
+            "",
+            false,
+            "",
+            "",
+            false,
+            false,
+            "fused");
+        const std::string id_shared_concurrent = ttiom::engine::kv_identity(
+            single,
+            ttiom::moe::DeviceMode::bfp4_b,
+            nullptr,
+            false,
+            false,
+            false,
+            "",
+            false,
+            "",
+            "",
+            false,
+            false,
+            "concurrent");
         const std::string id_fp32_default = id_bfp4;
         const std::string id_fp32_empty = ttiom::engine::kv_identity(
             single, ttiom::moe::DeviceMode::bfp4_b, nullptr, false, false, false, "", false, "");
@@ -815,6 +846,7 @@ TEST_SUITE("device") {
         CHECK(id_bfp4.find("\ngr_deferred_norm=0\n") != std::string::npos);
         CHECK(id_bfp4.find("\nqsa_fused=0\n") != std::string::npos);
         CHECK(id_bfp4.find("\nrouter_fused=0\n") != std::string::npos);
+        CHECK(id_bfp4.find("\nshared_expert_layout=off\n") != std::string::npos);
         CHECK(id_bfp4.ends_with("\nmoe_fused_experts=0"));
         CHECK(id_bfp8.find("\ndevice_form=bfp8_b\n") != std::string::npos);
         CHECK(id_bfp8.find("\ngr_fused=0\n") != std::string::npos);
@@ -841,6 +873,13 @@ TEST_SUITE("device") {
         CHECK(id_moe_fused.ends_with("\nmoe_fused_experts=1"));
         CHECK(id_router_fused.find("\nrouter_fused=1\n") != std::string::npos);
         CHECK(id_router_fused.ends_with("\nmoe_fused_experts=0"));
+        CHECK(id_shared_fused.find("\nshared_expert_layout=fused\n") != std::string::npos);
+        CHECK(id_shared_fused.ends_with("\nmoe_fused_experts=0"));
+        CHECK(id_shared_concurrent.find("\nshared_expert_layout=concurrent\n") != std::string::npos);
+        CHECK(id_shared_concurrent.ends_with("\nmoe_fused_experts=0"));
+        CHECK(id_bfp4 != id_shared_fused);
+        CHECK(id_bfp4 != id_shared_concurrent);
+        CHECK(id_shared_fused != id_shared_concurrent);
         CHECK(id_bfp4 != id_router_fused);
         CHECK(id_bfp4 != id_bfp8);
         CHECK(id_bfp4 != id_gr_fused);

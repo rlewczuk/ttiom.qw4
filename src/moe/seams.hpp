@@ -53,7 +53,8 @@ public:
         ttnn::Tensor& out,
         int set,
         int variant,
-        const ttnn::Tensor* live_rows = nullptr) = 0;
+        const ttnn::Tensor* live_rows = nullptr,
+        const HotExpertFfn::SharedExpertInput* shared = nullptr) = 0;
 };
 
 class ColdSeam {  // host::HostKernel
