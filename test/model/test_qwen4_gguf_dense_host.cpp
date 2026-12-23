@@ -200,6 +200,8 @@ struct MiniCfg {
     bool drafter_only = false;  // with add_nextn: llama.cpp's MTP-only layout (token_embd, output, blk.2.* only)
     Type linear_type = Type::BF16;
     bool all_dense_use_linear_type = false;
+    bool emb_uses_linear_type = false;
+    bool mixed_gr_down_inject = false;
     bool bad_ssm_a = false;
     bool inject_nan = false;
 };
@@ -286,7 +288,11 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
 
     // Embeddings & head.
     std::vector<float> emb_vals = seq_vals(std::size_t{MiniCfg::vocab} * MiniCfg::hidden, 1.0f);
-    w.add_tensor("token_embd.weight", Type::BF16, {MiniCfg::hidden, MiniCfg::vocab}, pack_bf16(emb_vals));
+    if (cfg.emb_uses_linear_type) {
+        add_linear("token_embd.weight", MiniCfg::hidden, MiniCfg::vocab, emb_vals);
+    } else {
+        w.add_tensor("token_embd.weight", Type::BF16, {MiniCfg::hidden, MiniCfg::vocab}, pack_bf16(emb_vals));
+    }
     if (!cfg.tied_head) {
         std::vector<float> head_vals = seq_vals(std::size_t{MiniCfg::vocab} * MiniCfg::hidden, 2.0f);
         if (cfg.inject_nan) {
@@ -304,7 +310,7 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
     }
 
     auto add_dense = [&](std::string name, std::uint32_t K, std::uint32_t N, const std::vector<float>& vals) {
-        if (cfg.all_dense_use_linear_type) {
+        if (cfg.all_dense_use_linear_type && K % ttiom::gguf::traits(cfg.linear_type).block_elems == 0U) {
             add_linear(std::move(name), K, N, vals);
         } else {
             w.add_tensor(std::move(name), Type::BF16, {K, N}, pack_bf16(vals));
@@ -355,8 +361,14 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
                 const std::vector<float> down(
                     di.begin(), di.begin() + (std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc));
                 const std::vector<float> inj(di.begin() + (std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc), di.end());
-                add_dense(blk + tag + "_down.weight", MiniCfg::K_hc, MiniCfg::hc_lowrank, down);
-                add_dense(blk + tag + "_inject.weight", MiniCfg::K_hc, MiniCfg::hc_count, inj);
+                if (cfg.mixed_gr_down_inject) {
+                    add_linear(blk + tag + "_down.weight", MiniCfg::K_hc, MiniCfg::hc_lowrank, down);
+                    w.add_tensor(
+                        blk + tag + "_inject.weight", Type::BF16, {MiniCfg::K_hc, MiniCfg::hc_count}, pack_bf16(inj));
+                } else {
+                    add_dense(blk + tag + "_down.weight", MiniCfg::K_hc, MiniCfg::hc_lowrank, down);
+                    add_dense(blk + tag + "_inject.weight", MiniCfg::K_hc, MiniCfg::hc_count, inj);
+                }
             }
             add_dense(
                 blk + tag + "_up.weight",
@@ -1890,13 +1902,24 @@ TEST_CASE("qwen4_gguf_plan: resolved plans for split/fused sources, tied output,
         ttiom::models::qwen4::GgufPlanOptions opts;
         opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
         const GgufUploadPlan plan = qwen4_gguf_plan(set, Qwen4Args::from_gguf(set), false, opts);
-        CHECK(
-            find_spec(plan, "layers.0.mlp.shared_expert.gate_proj.weight")
-                .plan.fallback_reason.find("qwen4.dense_auto_bfp8") != std::string::npos);
-        CHECK(find_spec(plan, "layers.0.mlp.gate.weight").plan.fallback_reason.empty());
-        CHECK(find_spec(plan, "layers.0.mlp.shared_expert.down_proj.weight").plan.fallback_reason.empty());
-        CHECK(
-            find_spec(plan, "lm_head.weight").plan.fallback_reason.find("qwen4.dense_auto_bfp8") != std::string::npos);
+        const auto& shared_gate = find_spec(plan, "layers.0.mlp.shared_expert.gate_proj.weight");
+        CHECK(shared_gate.dtype == ttnn::DataType::BFLOAT8_B);
+        CHECK(shared_gate.plan.logical == ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(shared_gate.plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(shared_gate.plan.fallback_reason.empty());
+        const auto& router = find_spec(plan, "layers.0.mlp.gate.weight");
+        CHECK(router.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(router.plan.logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(router.plan.fallback_reason.empty());
+        const auto& shared_down = find_spec(plan, "layers.0.mlp.shared_expert.down_proj.weight");
+        CHECK(shared_down.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(shared_down.plan.logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(shared_down.plan.fallback_reason.empty());
+        const auto& head = find_spec(plan, "lm_head.weight");
+        CHECK(head.dtype == ttnn::DataType::BFLOAT8_B);
+        CHECK(head.plan.logical == ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(head.plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(head.plan.fallback_reason.empty());
     }
 
     // GR/router fidelity follows the stage precision.
@@ -1980,17 +2003,20 @@ TEST_CASE("qwen4_drafter_plan: resolved plans for a layer subset and a separate 
         find_spec(from_model, "mtp.hyper_connection_mixer.input_mix_weight_up.weight").plan.layout.kind ==
         ttiom::dense::LayoutKind::Interleaved);
 
-    // The separate MTP source's Q6_K shared gate/up requests AUTO-BFP8; the BF16 model source does not.
+    // The separate MTP source's Q6_K shared gate/up selects Bfp8B; the BF16 model source stays Bf16.
     ttiom::models::qwen4::GgufPlanOptions opts;
     opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
     const GgufUploadPlan model_opt = qwen4_drafter_plan(model, args, 2, opts);
     const GgufUploadPlan mtp_opt = qwen4_drafter_plan(mtp, args, 2, opts);
-    CHECK(
-        find_spec(model_opt, "layers.2.mlp.shared_expert.gate_proj.weight")
-            .plan.fallback_reason.find("qwen4.dense_auto_bfp8") == std::string::npos);
-    CHECK(
-        find_spec(mtp_opt, "layers.2.mlp.shared_expert.gate_proj.weight")
-            .plan.fallback_reason.find("qwen4.dense_auto_bfp8") != std::string::npos);
+    const auto& model_gate = find_spec(model_opt, "layers.2.mlp.shared_expert.gate_proj.weight");
+    CHECK(model_gate.dtype == ttnn::DataType::BFLOAT16);
+    CHECK(model_gate.plan.logical == ttiom::dense::LogicalFormat::Bf16);
+    CHECK(model_gate.plan.fallback_reason.empty());
+    const auto& mtp_gate = find_spec(mtp_opt, "layers.2.mlp.shared_expert.gate_proj.weight");
+    CHECK(mtp_gate.dtype == ttnn::DataType::BFLOAT8_B);
+    CHECK(mtp_gate.plan.logical == ttiom::dense::LogicalFormat::Bfp8B);
+    CHECK(mtp_gate.plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+    CHECK(mtp_gate.plan.fallback_reason.empty());
 
     // GR fused Drafter layouts.
     ttiom::models::qwen4::GgufPlanOptions fused_opts;
@@ -3358,5 +3384,246 @@ TEST_CASE("qwen4_gguf_plan: Bfp8B protected-site rejection, Q8 guard, and dense_
         CHECK(z.plan.logical == ttiom::dense::LogicalFormat::Bfp8B);
         CHECK(z.plan.layout.kind == ttiom::dense::LayoutKind::WidthSharded);
         CHECK(z.plan.fallback_reason.find("qwen4.dense_stream: bank-order consumer unavailable") != std::string::npos);
+    }
+}
+
+TEST_CASE("qwen4_gguf_plan: auto_bfp8 source types, mixed, protected, tied, fused, toggles and drafter") {
+    using ttiom::dense::Fidelity;
+    using ttiom::dense::LogicalFormat;
+    using ttiom::dense::MatrixPlan;
+    const auto collect_plans = [](const GgufUploadPlan& p) {
+        std::vector<MatrixPlan> out;
+        out.reserve(p.tensors.size());
+        for (const auto& s : p.tensors) {
+            out.push_back(s.plan);
+        }
+        return out;
+    };
+
+    // 1. Each approved source type (Q6_K, Q5_K, Q4_K, MXFP4) selects Bfp8B across eligible families while preserving
+    // fidelity and leaving protected families (router, norms, conv, indexer, GDN a/b, mtp.fc_*) unchanged.
+    for (const Type type : {Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::MXFP4}) {
+        CAPTURE(ttiom::gguf::type_name(type));
+        const ScopedFile file{temp_dir() / "test_qwen4_auto_bfp8_approved.gguf"};
+        MiniCfg cfg;
+        cfg.fused = true;
+        cfg.add_nextn = true;
+        cfg.linear_type = type;
+        cfg.all_dense_use_linear_type = true;
+        write_mini_qwen4(file.path, cfg);
+
+        const GgufSet set(file.path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+        ttiom::models::qwen4::GgufPlanOptions off_opts;
+        off_opts.gr_fused = true;
+        ttiom::models::qwen4::GgufPlanOptions on_opts = off_opts;
+        on_opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+
+        const GgufUploadPlan p_off = qwen4_gguf_plan(set, args, false, off_opts);
+        const GgufUploadPlan p_on = qwen4_gguf_plan(set, args, false, on_opts);
+        CHECK(
+            ttiom::dense::dense_plan_digest(collect_plans(p_off)) !=
+            ttiom::dense::dense_plan_digest(collect_plans(p_on)));
+
+        for (const char* eligible :
+             {"lm_head.weight",
+              "layers.0.linear_attn.in_proj_qkv.weight",
+              "layers.0.linear_attn.in_proj_z.weight",
+              "layers.0.linear_attn.out_proj.weight",
+              "layers.1.self_attn.q_proj.weight",
+              "layers.1.self_attn.k_proj.weight",
+              "layers.1.self_attn.v_proj.weight",
+              "layers.1.self_attn.o_proj.weight",
+              "layers.0.attn_hyper_connection.down_inject.weight",
+              "layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+              "hyper_connection_mixer.input_mix_weight_down.weight",
+              "hyper_connection_mixer.input_mix_weight_up.weight",
+              "layers.0.mlp.shared_expert.gate_proj.weight",
+              "layers.0.mlp.shared_expert.up_proj.weight",
+              "layers.0.mlp.shared_expert.down_proj.weight"}) {
+            CAPTURE(eligible);
+            const auto& off_s = find_spec(p_off, eligible);
+            const auto& on_s = find_spec(p_on, eligible);
+            CHECK(off_s.dtype == ttnn::DataType::BFLOAT16);
+            CHECK(off_s.plan.logical == LogicalFormat::Bf16);
+            const bool quantized_here = off_s.rows % ttiom::gguf::traits(type).block_elems == 0U;
+            if (quantized_here) {
+                CHECK(on_s.dtype == ttnn::DataType::BFLOAT8_B);
+                CHECK(on_s.plan.logical == LogicalFormat::Bfp8B);
+                CHECK(on_s.plan.storage == ttnn::DataType::BFLOAT8_B);
+            } else {
+                CHECK(on_s.dtype == ttnn::DataType::BFLOAT16);
+                CHECK(on_s.plan.logical == LogicalFormat::Bf16);
+            }
+            CHECK(on_s.plan.fidelity == off_s.plan.fidelity);
+            CHECK(on_s.plan.fallback_reason.empty());
+        }
+
+        for (const char* prot :
+             {"layers.0.mlp.gate.weight",
+              "layers.0.mlp.shared_expert_gate.weight",
+              "layers.0.linear_attn.in_proj_a.weight",
+              "layers.0.linear_attn.in_proj_b.weight",
+              "layers.0.linear_attn.conv1d.weight",
+              "layers.0.linear_attn.norm.weight",
+              "layers.1.self_attn.indexer.index_qk_proj.weight",
+              "hyper_connection_mixer.hc_norm.weight"}) {
+            CAPTURE(prot);
+            const auto& on_s = find_spec(p_on, prot);
+            CHECK(on_s.dtype == ttnn::DataType::BFLOAT16);
+            CHECK(on_s.plan.logical == LogicalFormat::Bf16);
+            CHECK(on_s.plan.fallback_reason.empty());
+        }
+    }
+
+    // 2. Unchanged Q8_0, BF16, F16, F32 and I-quants (IQ4_XS, IQ4_NL, IQ2_XXS) stay Bf16 with auto_bfp8=true.
+    for (const Type type : {Type::Q8_0, Type::BF16, Type::F16, Type::F32, Type::IQ4_XS, Type::IQ4_NL, Type::IQ2_XXS}) {
+        CAPTURE(ttiom::gguf::type_name(type));
+        const ScopedFile file{temp_dir() / "test_qwen4_auto_bfp8_ineligible.gguf"};
+        MiniCfg cfg;
+        cfg.linear_type = type;
+        write_mini_qwen4(file.path, cfg);
+        const GgufSet set(file.path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+        ttiom::models::qwen4::GgufPlanOptions off_opts;
+        ttiom::models::qwen4::GgufPlanOptions on_opts;
+        on_opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+        const GgufUploadPlan p_off = qwen4_gguf_plan(set, args, false, off_opts);
+        const GgufUploadPlan p_on = qwen4_gguf_plan(set, args, false, on_opts);
+        CHECK(
+            ttiom::dense::dense_plan_digest(collect_plans(p_off)) ==
+            ttiom::dense::dense_plan_digest(collect_plans(p_on)));
+        const auto& head = find_spec(p_on, "lm_head.weight");
+        CHECK(head.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(head.plan.logical == LogicalFormat::Bf16);
+        CHECK(head.plan.fallback_reason.empty());
+    }
+
+    // 3. Tied lm_head resolves from token_embd.weight: BF16 token_embd stays Bf16; Q6_K token_embd becomes Bfp8B.
+    {
+        const ScopedFile file{temp_dir() / "test_qwen4_auto_bfp8_tied.gguf"};
+        MiniCfg cfg;
+        cfg.tied_head = true;
+        cfg.linear_type = Type::Q6_K;
+        write_mini_qwen4(file.path, cfg);
+        const GgufSet set(file.path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+        const GgufUploadPlan p = qwen4_gguf_plan(set, args, false, opts);
+        CHECK(find_spec(p, "lm_head.weight").dtype == ttnn::DataType::BFLOAT16);
+        CHECK(find_spec(p, "lm_head.weight").plan.logical == LogicalFormat::Bf16);
+        CHECK(find_spec(p, "layers.0.mlp.shared_expert.gate_proj.weight").dtype == ttnn::DataType::BFLOAT8_B);
+
+        cfg.emb_uses_linear_type = true;
+        write_mini_qwen4(file.path, cfg);
+        const GgufSet tied_q6_set(file.path);
+        const GgufUploadPlan p_q6 = qwen4_gguf_plan(tied_q6_set, Qwen4Args::from_gguf(tied_q6_set), false, opts);
+        const auto& tied_head = find_spec(p_q6, "lm_head.weight");
+        CHECK(tied_head.dtype == ttnn::DataType::BFLOAT8_B);
+        CHECK(tied_head.plan.logical == LogicalFormat::Bfp8B);
+        CHECK(tied_head.plan.fallback_reason.empty());
+    }
+
+    // 4. Split vs fused inputs, independent toggles (auto_bfp8 + q8_codes + head shortlist + dense_override_for).
+    {
+        const ScopedFile file{temp_dir() / "test_qwen4_auto_bfp8_toggles.gguf"};
+        MiniCfg cfg;
+        cfg.fused = false;
+        cfg.linear_type = Type::Q6_K;
+        write_mini_qwen4(file.path, cfg);
+        const GgufSet set(file.path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+        // Head shortlist takes precedence over auto_bfp8.
+        ttiom::models::qwen4::GgufPlanOptions short_opts;
+        short_opts.head_dtype = ttnn::DataType::BFLOAT4_B;
+        short_opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+        const GgufUploadPlan p_short = qwen4_gguf_plan(set, args, false, short_opts);
+        const auto& head_short = find_spec(p_short, "lm_head.weight");
+        CHECK(head_short.dtype == ttnn::DataType::BFLOAT4_B);
+        CHECK(head_short.plan.logical == LogicalFormat::Bfp4B);
+        CHECK(head_short.plan.fidelity == Fidelity::LoFi);
+        CHECK(
+            head_short.plan.fallback_reason.find("qwen4.dense_auto_bfp8: head shortlist dtype takes precedence") !=
+            std::string::npos);
+
+        // Explicit Bf16 override takes precedence over auto_bfp8 without a fallback reason.
+        ttiom::models::qwen4::GgufPlanOptions ov_opts;
+        ov_opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+        ov_opts.dense_override_for = [](ttiom::dense::MatrixRole,
+                                        std::string_view n) -> std::optional<ttiom::dense::MatrixOverride> {
+            if (n == "lm_head.weight") {
+                return ttiom::dense::MatrixOverride{.logical = LogicalFormat::Bf16};
+            }
+            return std::nullopt;
+        };
+        const GgufUploadPlan p_ov = qwen4_gguf_plan(set, args, false, ov_opts);
+        const auto& head_ov = find_spec(p_ov, "lm_head.weight");
+        CHECK(head_ov.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(head_ov.plan.logical == LogicalFormat::Bf16);
+        CHECK(head_ov.plan.fallback_reason.empty());
+        // Other Q6_K tensors still promote to Bfp8B.
+        CHECK(find_spec(p_ov, "layers.0.mlp.shared_expert.gate_proj.weight").dtype == ttnn::DataType::BFLOAT8_B);
+
+        // Turning off auto_bfp8 while q8_codes stays on restores Bf16 for Q6_K without affecting q8_codes.
+        ttiom::models::qwen4::GgufPlanOptions both_opts;
+        both_opts.policy = ttiom::dense::parse_dense_policy(false, false, true, true, "", "");
+        ttiom::models::qwen4::GgufPlanOptions q8_only_opts;
+        q8_only_opts.policy = ttiom::dense::parse_dense_policy(false, false, false, true, "", "");
+        const GgufUploadPlan p_both = qwen4_gguf_plan(set, args, false, both_opts);
+        const GgufUploadPlan p_q8 = qwen4_gguf_plan(set, args, false, q8_only_opts);
+        CHECK(find_spec(p_both, "lm_head.weight").plan.logical == LogicalFormat::Bfp8B);
+        CHECK(find_spec(p_q8, "lm_head.weight").plan.logical == LogicalFormat::Bf16);
+    }
+
+    // 5. Mixed-source split GR down_inject (Q6_K down + BF16 inject) preserves Bf16 and records mixed-source reason.
+    {
+        const ScopedFile file{temp_dir() / "test_qwen4_auto_bfp8_mixed_gr.gguf"};
+        MiniCfg cfg;
+        cfg.fused = false;
+        cfg.linear_type = Type::Q6_K;
+        cfg.mixed_gr_down_inject = true;
+        write_mini_qwen4(file.path, cfg);
+        const GgufSet set(file.path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.gr_fused = true;
+        opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+        const GgufUploadPlan p = qwen4_gguf_plan(set, args, false, opts);
+        const auto& gr_di = find_spec(p, "layers.0.attn_hyper_connection.down_inject.weight");
+        CHECK(gr_di.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(gr_di.plan.logical == LogicalFormat::Bf16);
+        CHECK(
+            gr_di.plan.fallback_reason.find("qwen4.dense_auto_bfp8: mixed source types (Q6_K,BF16)") !=
+            std::string::npos);
+    }
+
+    // 6. Drafter protected mtp.fc_* stay BF16 even on Q6_K while gr_hc and shared_expert promote to Bfp8B.
+    {
+        const ScopedFile file{temp_dir() / "test_qwen4_auto_bfp8_drafter.gguf"};
+        MiniCfg cfg;
+        cfg.add_nextn = true;
+        cfg.drafter_only = true;
+        cfg.linear_type = Type::Q6_K;
+        cfg.all_dense_use_linear_type = true;
+        write_mini_qwen4(file.path, cfg);
+        const GgufSet mtp(file.path, GgufSet::Contents::drafter);
+        const ScopedFile full_file{temp_dir() / "test_qwen4_auto_bfp8_drafter_full.gguf"};
+        MiniCfg full_cfg;
+        full_cfg.add_nextn = true;
+        write_mini_qwen4(full_file.path, full_cfg);
+        const Qwen4Args args = Qwen4Args::from_gguf(GgufSet(full_file.path));
+
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.gr_fused = true;
+        opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+        const GgufUploadPlan dp = qwen4_drafter_plan(mtp, args, 2, opts);
+        CHECK(find_spec(dp, "layers.2.mlp.shared_expert.gate_proj.weight").dtype == ttnn::DataType::BFLOAT8_B);
+        CHECK(find_spec(dp, "layers.2.self_attn.q_proj.weight").dtype == ttnn::DataType::BFLOAT8_B);
+        CHECK(find_spec(dp, "mtp.fc_embedding.weight").dtype == ttnn::DataType::BFLOAT16);
+        CHECK(find_spec(dp, "mtp.fc_hidden.weight").dtype == ttnn::DataType::BFLOAT16);
+        CHECK(find_spec(dp, "mtp.fc_embedding.weight").plan.fallback_reason.empty());
+        CHECK(find_spec(dp, "mtp.fc_hidden.weight").plan.fallback_reason.empty());
     }
 }

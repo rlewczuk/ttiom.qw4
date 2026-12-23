@@ -816,6 +816,148 @@ TEST_CASE("dense::resolve_matrix_plan: Q8Code layouts, byte accounting, chunked 
     }
 }
 
+TEST_CASE("dense::resolve_matrix_plan: auto_bfp8 eligibility, exponents, precedence and fallbacks") {
+    using namespace ttiom::dense;
+    const DensePolicy off;
+    const DensePolicy on = parse_dense_policy(false, false, true, false, "", "");
+    const MatrixConstraints sharded{8, 110, 2, 1, ttnn::DataType::FLOAT32, true};
+    const MatrixConstraints constraints{8, 110};
+
+    // Approved source types: Q6_K, Q5_K, Q4_K, MXFP4 resolve to Bfp8B keeping fidelity, layout and k_order.
+    for (const Type type : {Type::Q6_K, Type::Q5_K, Type::Q4_K, Type::MXFP4}) {
+        CAPTURE(ttiom::gguf::type_name(type));
+        MatrixRequest req;
+        req.internal_name = "layers.0.linear_attn.in_proj_z.weight";
+        req.family = "gdn_z";
+        req.rows = 256;
+        req.cols = 384;
+        req.fidelity = Fidelity::HiFi4;
+        req.layout = LayoutKind::WidthSharded;
+        req.sources = {MatrixSource{.type = type, .dims = {256, 384}}};
+
+        const MatrixPlan p_off = resolve_matrix_plan(req, off, sharded);
+        const MatrixPlan p_on = resolve_matrix_plan(req, on, sharded);
+        validate_matrix_plan(p_on);
+        CHECK(p_off.logical == LogicalFormat::Bf16);
+        CHECK(p_on.logical == LogicalFormat::Bfp8B);
+        CHECK(p_on.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(p_on.fidelity == Fidelity::HiFi4);
+        CHECK(p_on.layout.kind == LayoutKind::WidthSharded);
+        CHECK(p_on.layout.k_order == KOrder::Standard);
+        CHECK(p_on.useful_bytes == (256ULL * 384ULL) + (256ULL * (384ULL / 16ULL)));
+        CHECK(p_on.tile_bytes == 8ULL * 12ULL * 1088ULL);
+        CHECK(p_on.chunk_bytes == 8ULL * 12ULL * 1088ULL);
+        CHECK(p_on.bank_bytes == 8ULL * 16ULL * 1088ULL);
+        CHECK(p_on.padded_bytes == 8ULL * 16ULL * 1088ULL);
+        CHECK(p_on.fallback_reason.empty());
+        const std::array a{p_off}, b{p_on};
+        CHECK(dense_plan_digest(a) != dense_plan_digest(b));
+    }
+
+    // Non-16-aligned cols (FusedGrDown [512, 34]) accounts for ceil_div(34, 16) = 3 exponent bytes per row,
+    // and preserves HiFi2 fidelity.
+    {
+        MatrixRequest req;
+        req.internal_name = "layers.0.attn_hyper_connection.down_inject.weight";
+        req.family = "gr_hc";
+        req.rows = 512;
+        req.cols = 34;
+        req.fidelity = Fidelity::HiFi2;
+        req.layout = LayoutKind::FusedGrDown;
+        req.sources = {MatrixSource{.type = Type::Q6_K, .dims = {512, 34}}};
+        const MatrixPlan plan = resolve_matrix_plan(req, on, constraints);
+        validate_matrix_plan(plan);
+        CHECK(plan.logical == LogicalFormat::Bfp8B);
+        CHECK(plan.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(plan.fidelity == Fidelity::HiFi2);
+        CHECK(plan.layout.kind == LayoutKind::FusedGrDown);
+        CHECK(plan.useful_bytes == (512ULL * 34ULL) + (512ULL * 3ULL));
+        CHECK(plan.tile_bytes == 16ULL * 2ULL * 1088ULL);
+        CHECK(plan.padded_bytes == 16ULL * 2ULL * 1088ULL);
+        CHECK(plan.fallback_reason.empty());
+    }
+
+    // Precedence: head shortlist records fallback reason; explicit_dtype_override, F32 and BFP4_B are preserved.
+    {
+        MatrixRequest req;
+        req.internal_name = "lm_head.weight";
+        req.family = "lm_head";
+        req.rows = 256;
+        req.cols = 384;
+        req.layout = LayoutKind::WidthSharded;
+        req.sources = {MatrixSource{.type = Type::Q6_K, .dims = {256, 384}}};
+
+        MatrixRequest shortlist = req;
+        shortlist.stage_dtype = ttnn::DataType::BFLOAT4_B;
+        shortlist.fidelity = Fidelity::LoFi;
+        shortlist.q8_head_shortlist = true;
+        const MatrixPlan p_short = resolve_matrix_plan(shortlist, on, sharded);
+        validate_matrix_plan(p_short);
+        CHECK(p_short.logical == LogicalFormat::Bfp4B);
+        CHECK(p_short.fidelity == Fidelity::LoFi);
+        CHECK(
+            p_short.fallback_reason.find("qwen4.dense_auto_bfp8: head shortlist dtype takes precedence") !=
+            std::string::npos);
+
+        MatrixRequest explicit_bf16 = req;
+        explicit_bf16.explicit_dtype_override = true;
+        const MatrixPlan p_exp = resolve_matrix_plan(explicit_bf16, on, sharded);
+        validate_matrix_plan(p_exp);
+        CHECK(p_exp.logical == LogicalFormat::Bf16);
+        CHECK(p_exp.fallback_reason.empty());
+
+        MatrixRequest fp32 = req;
+        fp32.stage_dtype = ttnn::DataType::FLOAT32;
+        const MatrixPlan p_f32 = resolve_matrix_plan(fp32, on, sharded);
+        validate_matrix_plan(p_f32);
+        CHECK(p_f32.logical == LogicalFormat::Fp32);
+        CHECK(p_f32.fallback_reason.empty());
+    }
+
+    // Ineligible source types (Q8_0, BF16, F16, F32, I-quants) and protected families stay Bf16 with empty fallback.
+    for (const Type type : {Type::Q8_0, Type::BF16, Type::F16, Type::F32, Type::IQ4_XS, Type::IQ4_NL, Type::IQ2_XXS}) {
+        CAPTURE(ttiom::gguf::type_name(type));
+        MatrixRequest req;
+        req.internal_name = "layers.0.linear_attn.in_proj_z.weight";
+        req.family = "gdn_z";
+        req.rows = 256;
+        req.cols = 384;
+        req.layout = LayoutKind::WidthSharded;
+        req.sources = {MatrixSource{.type = type, .dims = {256, 384}}};
+        const MatrixPlan plan = resolve_matrix_plan(req, on, sharded);
+        CHECK(plan.logical == LogicalFormat::Bf16);
+        CHECK(plan.fallback_reason.empty());
+    }
+
+    for (const char* family : {"router", "engram", "qsa_indexer", "gdn_ab", "norm", "conv", "mtp"}) {
+        CAPTURE(family);
+        MatrixRequest req;
+        req.internal_name = std::string("protected.") + family;
+        req.family = family;
+        req.rows = 256;
+        req.cols = 384;
+        req.sources = {MatrixSource{.type = Type::Q6_K, .dims = {256, 384}}};
+        const MatrixPlan plan = resolve_matrix_plan(req, on, constraints);
+        CHECK(plan.logical == LogicalFormat::Bf16);
+        CHECK(plan.fallback_reason.empty());
+    }
+
+    // Mixed sources keep Bf16 and record the mixed-source fallback reason.
+    {
+        MatrixRequest mixed;
+        mixed.internal_name = "layers.0.attn_hyper_connection.down_inject.weight";
+        mixed.family = "gr_hc";
+        mixed.rows = 512;
+        mixed.cols = 34;
+        mixed.layout = LayoutKind::FusedGrDown;
+        mixed.sources = {
+            MatrixSource{.type = Type::Q6_K, .dims = {512, 32}}, MatrixSource{.type = Type::Q8_0, .dims = {512, 2}}};
+        const MatrixPlan plan = resolve_matrix_plan(mixed, on, constraints);
+        CHECK(plan.logical == LogicalFormat::Bf16);
+        CHECK(plan.fallback_reason.find("qwen4.dense_auto_bfp8: mixed source types (Q6_K,Q8_0)") != std::string::npos);
+    }
+}
+
 TEST_CASE("dense::validate_matrix_plan: rejects Q8 layout, fidelity and byte mismatches") {
     using namespace ttiom::dense;
     MatrixRequest req;

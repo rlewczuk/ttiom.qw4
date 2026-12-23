@@ -95,6 +95,7 @@ struct MatrixRequest {
     bool q8_scale_groups_intact = true;
     bool q8_head_shortlist = false;
     bool q8_consumer_available = true;
+    bool explicit_dtype_override = false;
 };
 
 // Device layout constraints for the plan being built (defaults match ttb1's 8 DRAM banks and 11x10 grid).

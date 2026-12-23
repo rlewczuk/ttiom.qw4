@@ -640,7 +640,9 @@ TEST_SUITE("qwen4-config") {
         const Config d = qwen_config({});
         CHECK(d.get_bool("qwen4.dense_stream"));
         CHECK(d.source("qwen4.dense_stream") == Source::default_value);
-        for (const char* key : {"qwen4.dense_reordered", "qwen4.dense_auto_bfp8", "qwen4.dense_q8_codes"}) {
+        CHECK(d.get_bool("qwen4.dense_auto_bfp8"));
+        CHECK(d.source("qwen4.dense_auto_bfp8") == Source::default_value);
+        for (const char* key : {"qwen4.dense_reordered", "qwen4.dense_q8_codes"}) {
             CHECK_FALSE(d.get_bool(key));
             CHECK(d.source(key) == Source::default_value);
         }

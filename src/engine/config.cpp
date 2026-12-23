@@ -142,7 +142,7 @@ const std::vector<KeyDef>& engine_keys() {
         // projections; other controls default off/empty and record unavailable requests as fallback with their reason.
         {"qwen4.dense_stream", Kind::boolean, true},
         {"qwen4.dense_reordered", Kind::boolean, false},
-        {"qwen4.dense_auto_bfp8", Kind::boolean, false},
+        {"qwen4.dense_auto_bfp8", Kind::boolean, true},
         {"qwen4.dense_q8_codes", Kind::boolean, false},
         {"qwen4.dense_lossy", Kind::lossy_families, ""},
         {"qwen4.dense_lossy_fidelity", Kind::lossy_fidelity, ""},

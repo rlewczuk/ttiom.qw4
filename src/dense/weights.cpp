@@ -113,7 +113,7 @@ std::uint64_t useful_bytes(LogicalFormat format, std::uint32_t rows, std::uint32
     switch (format) {
         case LogicalFormat::Bf16: return elements * 2U;
         case LogicalFormat::Fp32: return elements * 4U;
-        case LogicalFormat::Bfp8B: return elements;
+        case LogicalFormat::Bfp8B: return elements + (std::uint64_t{rows} * ceil_div(cols, 16U));
         case LogicalFormat::Bfp4B: return (elements + 1U) / 2U;
         case LogicalFormat::Q8Code: return elements + (std::uint64_t{cols} * ceil_div(rows, kTile) * 4U);
     }
@@ -500,7 +500,17 @@ MatrixPlan resolve_matrix_plan(
         if (policy.auto_bfp8) {
             const int match = source_match(request.sources, is_auto_bfp8_source);
             if (match == 2) {
-                reason("qwen4.dense_auto_bfp8: bfp8_b producer unavailable");
+                if (request.q8_head_shortlist) {
+                    reason("qwen4.dense_auto_bfp8: head shortlist dtype takes precedence");
+                } else if (
+                    !request.explicit_dtype_override && request.stage_dtype != ttnn::DataType::FLOAT32 &&
+                    request.stage_dtype != ttnn::DataType::BFLOAT4_B) {
+                    if (plan.storage != ttnn::DataType::BFLOAT8_B) {
+                        MatrixRequest bfp8_req = request;
+                        bfp8_req.stage_dtype = ttnn::DataType::BFLOAT8_B;
+                        plan = base_plan(bfp8_req, constraints);
+                    }
+                }
             } else if (match == 1) {
                 reason("qwen4.dense_auto_bfp8: " + mixed);
             }

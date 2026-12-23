@@ -86,7 +86,7 @@ struct Config {
     // them into dense::DensePolicy.
     bool dense_stream = true;
     bool dense_reordered = false;
-    bool dense_auto_bfp8 = false;
+    bool dense_auto_bfp8 = true;
     bool dense_q8_codes = false;
     std::string dense_lossy;
     std::string dense_lossy_fidelity;
