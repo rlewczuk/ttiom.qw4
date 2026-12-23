@@ -666,6 +666,14 @@ TEST_CASE("dense::resolve_matrix_plan: Q8Code layouts, byte accounting, chunked 
         CHECK(p_hifi2.logical == LogicalFormat::Bf16);
         CHECK(p_hifi2.fallback_reason.find("fidelity hifi2 is not hifi4") != std::string::npos);
 
+        MatrixRequest unwired = req;
+        unwired.q8_consumer_available = false;
+        const MatrixPlan p_unwired = resolve_matrix_plan(unwired, q8_policy, sharded);
+        CHECK(p_unwired.logical == LogicalFormat::Bf16);
+        CHECK(p_unwired.storage == ttnn::DataType::BFLOAT16);
+        CHECK(p_unwired.layout.kind == LayoutKind::WidthSharded);
+        CHECK(p_unwired.fallback_reason.find("qwen4.dense_q8_codes: consumer unavailable") != std::string::npos);
+
         MatrixRequest qsa_v = req;
         qsa_v.internal_name = "layers.1.self_attn.v_proj.weight";
         qsa_v.family = "qsa_v";

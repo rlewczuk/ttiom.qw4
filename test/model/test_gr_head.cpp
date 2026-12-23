@@ -22,18 +22,28 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/bfloat8.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/reduction/argmax/argmax.hpp>
+#include <ttnn/operations/trace.hpp>
 
 #include "alloc_check.hpp"
 #include "dense/sampling.hpp"
+#include "dense/tilize.hpp"
 #include "device_fixture.hpp"
 #include "driver.hpp"
 #include "gr_cases.hpp"
+#include "model/dense/dram_sharded_table.hpp"
+#include "model/dense/gguf_weights.hpp"
+#include "model/dense/head.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/testing.hpp"
+#include "q8_reference.hpp"
 #include "ttiom/dense/layer_stack.hpp"
+#include "ttiom/loader/io.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
+#include "ttiom/ops/row_write.hpp"
 
 namespace {
 
@@ -801,7 +811,618 @@ void head_full(bool hc) {
     }
 }
 
+TEST_CASE(
+    "head: Q8Code chunks, H_ids/H_logits/ensure_logits, ties, vocab tail, Chunk Step, Drafter, trace and fallback") {
+    namespace trace = ttnn::operations::trace;
+    using m::device;
+    const ttiom::GgufSet& dummy_set = fast().gguf();
+    static constexpr std::uint32_t K = 2048U;
+    static constexpr std::uint32_t banks = 8U;
+    static constexpr std::uint32_t chunks = 7U;
+    static constexpr std::uint32_t chunk_tiles = 16U;  // 512 cols per chunk, 3584 padded total
+    static constexpr std::uint32_t chunk_n = chunk_tiles * 32U;
+    static constexpr std::uint32_t vocab = 3424U;  // partial last chunk (107*32 < 3584, like Qwen4's 248320 < 250880)
+    static constexpr std::uint32_t tie_id_a = 17U;
+    static constexpr std::uint32_t tie_id_b = chunk_n + 17U;  // identical row in chunk 1
+
+    const std::uint32_t kt = K / 32U;
+    std::vector<std::byte> raw_head(std::size_t{vocab} * kt * ttiom::ops::kQ8BlockBytes, std::byte{0});
+    for (std::uint32_t v = 0; v < vocab; ++v) {
+        const std::uint32_t c = v / chunk_n;
+        const float chunk_scale = 0.00390625f * (1.0f + 0.35f * static_cast<float>(c));
+        for (std::uint32_t b = 0; b < kt; ++b) {
+            const std::size_t idx = std::size_t{v} * kt + b;
+            std::byte* blk = raw_head.data() + idx * ttiom::ops::kQ8BlockBytes;
+            const float d_val = chunk_scale * static_cast<float>(1U + ((v * 5U + b * 3U) % 7U));
+            const std::uint16_t d_bits = ttiom::ops::q8_narrow_binary16_rne(d_val);
+            blk[0] = static_cast<std::byte>(d_bits & 0xFFU);
+            blk[1] = static_cast<std::byte>((d_bits >> 8U) & 0xFFU);
+            for (std::uint32_t i = 0; i < 32U; ++i) {
+                const int q = static_cast<int>((idx * 11U + i * 7U) % 255U) - 127;
+                blk[2U + i] = static_cast<std::byte>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q)));
+            }
+        }
+    }
+    // Craft an exact maximum tie between tie_id_a (chunk 0) and tie_id_b (chunk 1), and a high logit near vocab tail.
+    const auto set_strong_row = [&](std::uint32_t row_id, float scale, std::int8_t code) {
+        const std::uint16_t d_bits = ttiom::ops::q8_narrow_binary16_rne(scale);
+        for (std::uint32_t b = 0; b < kt; ++b) {
+            std::byte* blk = raw_head.data() + (std::size_t{row_id} * kt + b) * ttiom::ops::kQ8BlockBytes;
+            blk[0] = static_cast<std::byte>(d_bits & 0xFFU);
+            blk[1] = static_cast<std::byte>((d_bits >> 8U) & 0xFFU);
+            for (std::uint32_t i = 0; i < 32U; ++i) {
+                blk[2U + i] = static_cast<std::byte>(static_cast<std::uint8_t>(code));
+            }
+        }
+    };
+    set_strong_row(tie_id_a, 0.0625f, 100);
+    set_strong_row(tie_id_b, 0.0625f, 100);
+    set_strong_row(vocab - 1U, 0.03125f, 90);  // strong valid tail token
+
+    const auto make_head_weights = [&](bool use_q8, ttnn::DataType shortlist_dt = ttnn::DataType::BFLOAT16) {
+        const auto table = q::dram_sharded_table(shortlist_dt);
+        dense::MatrixRequest req;
+        req.internal_name = "lm_head.weight";
+        req.family = "lm_head";
+        req.rows = K;
+        req.cols = vocab;
+        req.stage_dtype = shortlist_dt;
+        req.layout = dense::LayoutKind::WidthSharded;
+        req.stream_eligible = true;
+        req.q8_head_shortlist = (shortlist_dt != ttnn::DataType::BFLOAT16);
+        req.sources = {{.type = ttiom::gguf::Type::Q8_0, .dims = {K, vocab}}};
+        dense::MatrixConstraints c;
+        c.dram_banks = banks;
+        c.dram_cores = 110;
+        const auto* e = dense::ds::entry(table, "lm_head.weight");
+        REQUIRE(e != nullptr);
+        c.readers = e->readers;
+        c.chunks = e->chunks;
+        c.out = e->out;
+        c.pads = e->pads;
+        const dense::DensePolicy pol = dense::parse_dense_policy(false, false, false, use_q8, "", "");
+
+        dense::GgufTensorSpec s;
+        s.internal_name = "lm_head.weight";
+        s.layer = -1;
+        s.rows = K;
+        s.cols = vocab;
+        s.plan = dense::resolve_matrix_plan(req, pol, c);
+
+        const auto dequant_chunk_bf16 = [&raw_head, kt](std::uint32_t first_col, std::uint32_t padded_cols) {
+            std::vector<std::byte> bf(std::size_t{padded_cols} * K * 2U, std::byte{0});
+            const std::uint32_t valid = first_col < vocab ? std::min(vocab - first_col, padded_cols) : 0U;
+            for (std::uint32_t col = 0; col < valid; ++col) {
+                for (std::uint32_t b = 0; b < kt; ++b) {
+                    const std::byte* blk =
+                        raw_head.data() + (std::size_t{first_col + col} * kt + b) * ttiom::ops::kQ8BlockBytes;
+                    const std::uint16_t d_bits =
+                        static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(blk[0])) |
+                        (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(blk[1])) << 8U);
+                    const float d = ttiom::ops::q8_widen_binary16(d_bits);
+                    for (std::uint32_t i = 0; i < 32U; ++i) {
+                        const int q = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(blk[2U + i]));
+                        const bfloat16 val(d * static_cast<float>(q));
+                        const std::uint16_t h = std::bit_cast<std::uint16_t>(val);
+                        std::memcpy(bf.data() + ((std::size_t{col} * K + b * 32U + i) * 2U), &h, 2U);
+                    }
+                }
+            }
+            return bf;
+        };
+
+        auto legacy_prod = [dequant_chunk_bf16, shortlist_dt](
+                               const ttiom::GgufSet&,
+                               std::uint32_t first_col,
+                               std::uint32_t padded_cols,
+                               std::vector<std::byte>& out) {
+            const std::vector<std::byte> bf = dequant_chunk_bf16(first_col, padded_cols);
+            if (shortlist_dt == ttnn::DataType::BFLOAT8_B) {
+                std::vector<std::byte> bf16_tiles;
+                dense::tilize_kn_bf16(bf, K, padded_cols, padded_cols, bf16_tiles);
+                const std::size_t n_tiles = bf16_tiles.size() / dense::kBf16TileBytes;
+                out.resize(n_tiles * 1088U);
+                std::array<float, 1024> tile_f32{};
+                for (std::size_t ti = 0; ti < n_tiles; ++ti) {
+                    const std::byte* src = bf16_tiles.data() + ti * dense::kBf16TileBytes;
+                    for (std::size_t i = 0; i < 1024U; ++i) {
+                        std::uint16_t bits = 0;
+                        std::memcpy(&bits, src + i * 2U, 2U);
+                        tile_f32[i] = std::bit_cast<float>(std::uint32_t{bits} << 16U);
+                    }
+                    const std::vector<std::uint32_t> packed =
+                        pack_as_bfp8_tiles<float>(ttsl::make_const_span(tile_f32), false, false);
+                    std::memcpy(out.data() + ti * 1088U, packed.data(), 1088U);
+                }
+            } else {
+                dense::tilize_kn_bf16(bf, K, padded_cols, padded_cols, out);
+            }
+        };
+
+        if (s.plan.logical == dense::LogicalFormat::Q8Code) {
+            s.dtype = ttnn::DataType::BFLOAT8_B;
+            dense::Q8PageSpec q8s;
+            q8s.produce = [&raw_head, kt](
+                              const ttiom::GgufSet&,
+                              std::uint32_t first_col,
+                              std::uint32_t padded_cols,
+                              std::vector<std::byte>& code,
+                              std::vector<std::byte>& scale) -> std::optional<ttiom::ops::Q8CodeError> {
+                const auto geom = ttiom::ops::q8_code_geometry(K, padded_cols, banks);
+                code.assign(geom.padded_code_bytes, std::byte{0});
+                scale.assign(geom.padded_scale_bytes, std::byte{0});
+                std::vector<std::byte> chunk_raw(
+                    std::size_t{padded_cols} * kt * ttiom::ops::kQ8BlockBytes, std::byte{0});
+                const std::uint32_t valid = first_col < vocab ? std::min(vocab - first_col, padded_cols) : 0U;
+                if (valid > 0U) {
+                    std::memcpy(
+                        chunk_raw.data(),
+                        raw_head.data() + std::size_t{first_col} * kt * ttiom::ops::kQ8BlockBytes,
+                        std::size_t{valid} * kt * ttiom::ops::kQ8BlockBytes);
+                }
+                return ttiom::ops::pack_q8_0_bank_local(chunk_raw, K, padded_cols, banks, code, scale);
+            };
+            const std::uint32_t cn = s.plan.layout.chunk_tiles * 32U;
+            q8s.code_device_spec = [cn](ttnn::MeshDevice& dev) {
+                const auto info = ttiom::ops::dense_stream_device_info(dev);
+                const auto plan = ttiom::ops::plan_q8_code_matmul(K, cn, info);
+                return tt::tt_metal::TensorSpec(
+                    ttnn::Shape({plan.geometry.nt_per_bank * 32U, plan.geometry.banks * plan.geometry.k}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::BFLOAT8_B,
+                        tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                        ttiom::ops::q8_code_weight_memory_config(plan, dev)));
+            };
+            q8s.scale_device_spec = [cn](ttnn::MeshDevice& dev) {
+                const auto info = ttiom::ops::dense_stream_device_info(dev);
+                const auto plan = ttiom::ops::plan_q8_code_matmul(K, cn, info);
+                return tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1U, 1U, plan.geometry.nt_per_bank, plan.geometry.banks * plan.geometry.k}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::UINT16,
+                        tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                        ttiom::ops::q8_code_scale_memory_config(plan, dev)));
+            };
+            q8s.fallback_produce_pages = legacy_prod;
+            q8s.fallback_plan = dense::resolve_matrix_plan(req, dense::DensePolicy{}, c);
+            s.q8 = std::move(q8s);
+        } else {
+            s.dtype = shortlist_dt;
+            s.produce_pages = legacy_prod;
+        }
+        dense::GgufUploadPlan up;
+        up.tensors.push_back(std::move(s));
+        up.top.push_back("lm_head.weight");
+        return dense::Weights(device(), dummy_set, table, up, std::vector<int>{}, true);
+    };
+
+    const dense::Weights w_q8 = make_head_weights(true);
+    const dense::Weights w_bf16 = make_head_weights(false);
+    const dense::Weights w_shortlist = make_head_weights(true, ttnn::DataType::BFLOAT8_B);
+    CHECK(w_q8.plan("lm_head.weight").logical == dense::LogicalFormat::Q8Code);
+    CHECK(w_bf16.plan("lm_head.weight").logical == dense::LogicalFormat::Bf16);
+    CHECK(w_shortlist.plan("lm_head.weight").logical == dense::LogicalFormat::Bfp8B);
+
+    q::Qwen4Args args;
+    args.hidden_size = static_cast<int>(K);
+    args.vocab_size = static_cast<int>(vocab);
+    q::Precision prec{true, true, true, true};
+    const dense::Config dense_cfg;
+
+    // Positive x rows so crafted tie_id_a / tie_id_b (both +100) achieve the exact maximum tie.
+    std::vector<bfloat16> x32_bf16(32U * K);
+    std::vector<float> x32_f32(32U * K);
+    for (std::size_t r = 0; r < 32U; ++r) {
+        for (std::size_t k = 0; k < K; ++k) {
+            const float v = 0.03125f * static_cast<float>(1U + ((r * 7U + k * 3U) % 9U));
+            x32_bf16[r * K + k] = bfloat16(v);
+            x32_f32[r * K + k] = static_cast<float>(x32_bf16[r * K + k]);
+        }
+    }
+    const auto ref32 = ttiom::test::q8::reference_matmul(raw_head, K, vocab, x32_f32, 32U);
+
+    // 1. R=32: H_ids, eager ensure_logits() fallback, H_logits parity, ties, vocab tail, rows 1-4 & 16, trace.
+    {
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{};
+        ropts.top = true;
+        ropts.drafter = &dummy_set;
+        ropts.drafter_head_vocab = 900;  // 2 of 7 chunks = 1024 ids
+        q::Buffers bufs(device(), 32);
+        q::StepTables tables(device(), 32);
+        tables.add("head_rows", {32U});
+        tables.chunks(1);
+        q::SessionState state;
+        dense::ShapeEnv shape_env{.device = device(), .R = 32, .config = dense_cfg};
+        q::StageEnv env{
+            .device = device(),
+            .args = args,
+            .weights = w_q8,
+            .options = ropts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state};
+        auto head = q::make_head(env);
+        REQUIRE(head->input() != nullptr);
+        ttnn::copy_to_device(
+            ttnn::Tensor::from_vector(x32_bf16, q::spec(ttnn::Shape({1, 1, 32, K}), ttnn::DataType::BFLOAT16)),
+            *head->input());
+
+        std::uint64_t step_num = 1;
+        for (const int n_rows : {1, 2, 3, 4, 16}) {
+            CAPTURE(n_rows);
+            auto& hr = tables.host("head_rows", 0);
+            std::fill(hr.begin(), hr.end(), ttiom::ops::skip_row);
+            for (int r = 0; r < n_rows; ++r) {
+                hr[static_cast<std::size_t>(r)] = static_cast<std::uint32_t>(r);
+            }
+            tables.write(0);
+            shape_env.rows = n_rows;
+
+            // H_ids followed by greedy sample() and eager ensure_logits() fallback.
+            shape_env.step = step_num++;
+            shape_env.variant = 0;
+            shape_env.h_logits = false;
+            head->run(q::kTopLayer);
+
+            std::vector<dense::RowSample> entries;
+            for (int r = 0; r < n_rows; ++r) {
+                entries.push_back(
+                    {.row = r, .sampling = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0}, .index = r});
+            }
+            const dense::SampleReads reads = dense::plan_sample_reads(entries, n_rows, n_rows - 1, false);
+            std::vector<std::int32_t> sampled(static_cast<std::size_t>(n_rows), -1);
+            head->sample(entries, reads, sampled);
+
+            // Bounded top-k = 64 sample() and masked greedy (masking both tied maxima so vocab - 1U wins)
+            // directly from H_ids records before eager ensure_logits() fallback.
+            ttiom::perf::Breakdown bd;
+            shape_env.breakdown = &bd;
+            const dense::Sampling topk_samp{.temperature = 0.8f, .top_p = 0.95f, .top_k = 64, .seed = 42};
+            std::vector<dense::RowSample> topk_entries;
+            for (int r = 0; r < n_rows; ++r) {
+                topk_entries.push_back({.row = r, .sampling = topk_samp, .index = 100 + r});
+            }
+            const dense::SampleReads topk_reads = dense::plan_sample_reads(topk_entries, n_rows, n_rows - 1, false);
+            std::vector<std::int32_t> sampled_topk(static_cast<std::size_t>(n_rows), -1);
+            head->sample(topk_entries, topk_reads, sampled_topk);
+
+            std::vector<std::uint64_t> tail_mask((vocab + 63U) / 64U, ~std::uint64_t{0});
+            tail_mask[tie_id_a / 64U] &= ~(std::uint64_t{1} << (tie_id_a % 64U));
+            tail_mask[tie_id_b / 64U] &= ~(std::uint64_t{1} << (tie_id_b % 64U));
+            const dense::Sampling greedy_samp{.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0};
+            std::vector<dense::RowSample> tail_entries;
+            for (int r = 0; r < n_rows; ++r) {
+                tail_entries.push_back({.row = r, .sampling = greedy_samp, .index = 200 + r, .allowed = tail_mask});
+            }
+            const dense::SampleReads tail_reads = dense::plan_sample_reads(tail_entries, n_rows, n_rows - 1, false);
+            std::vector<std::int32_t> sampled_tail(static_cast<std::size_t>(n_rows), -1);
+            head->sample(tail_entries, tail_reads, sampled_tail);
+            CHECK(bd.totals().head_bounded_rows == static_cast<std::uint64_t>(2 * n_rows));
+            CHECK(bd.totals().head_logits_passes == 0U);
+            shape_env.breakdown = nullptr;
+
+            std::vector<std::int32_t> toks(static_cast<std::size_t>(n_rows), 1);
+            dense::Step st{.mode = dense::Mode::Decode, .tokens = toks, .logits = dense::Logits::All};
+            const std::span<const float> fallback_logits = head->logits(st);
+            REQUIRE(fallback_logits.size() == static_cast<std::size_t>(n_rows) * vocab);
+            const std::vector<float> fb_copy(fallback_logits.begin(), fallback_logits.end());
+
+            // Check FP32 oracle bound and exact tie-breaking (tie_id_a < tie_id_b) + agreement with emitted logits.
+            const auto nrows_u = static_cast<std::uint32_t>(n_rows);
+            const auto chk = ttiom::test::q8::check_bound(
+                fb_copy,
+                ttiom::test::q8::Reference{
+                    .y = {ref32.y.begin(), ref32.y.begin() + static_cast<std::ptrdiff_t>(nrows_u * vocab)},
+                    .abs_bound =
+                        {ref32.abs_bound.begin(),
+                         ref32.abs_bound.begin() + static_cast<std::ptrdiff_t>(nrows_u * vocab)}},
+                nrows_u,
+                vocab);
+            CHECK(chk.failures == 0U);
+            for (int r = 0; r < n_rows; ++r) {
+                const auto row_span =
+                    std::span<const float>(fb_copy).subspan(static_cast<std::size_t>(r) * vocab, vocab);
+                CHECK(row_span[tie_id_a] == row_span[tie_id_b]);
+                CHECK(sampled[static_cast<std::size_t>(r)] == static_cast<std::int32_t>(tie_id_a));
+                CHECK(sampled[static_cast<std::size_t>(r)] == m::argmax(row_span));
+                CHECK(sampled_topk[static_cast<std::size_t>(r)] == dense::sample_logits(row_span, topk_samp, 100 + r));
+                CHECK(sampled_tail[static_cast<std::size_t>(r)] == static_cast<std::int32_t>(vocab - 1U));
+                CHECK(
+                    sampled_tail[static_cast<std::size_t>(r)] ==
+                    dense::sample_logits(row_span, greedy_samp, 200 + r, tail_mask));
+            }
+
+            // H_logits (variant = 1) must be bitwise identical to eager ensure_logits() fallback.
+            shape_env.step = step_num++;
+            shape_env.variant = 1;
+            shape_env.h_logits = true;
+            head->run(q::kTopLayer);
+            const std::span<const float> h_logits = head->logits(st);
+            CHECK(bitwise_equal(h_logits, fb_copy));
+        }
+
+        // Trace capture & replay for H_ids and H_logits (0 buffer allocations, bitwise equal to eager).
+        {
+            auto& hr = tables.host("head_rows", 0);
+            std::fill(hr.begin(), hr.end(), ttiom::ops::skip_row);
+            hr[0] = 0U;
+            tables.write(0);
+            shape_env.rows = 1;
+            std::vector<std::int32_t> tok1{1};
+            dense::Step st1{.mode = dense::Mode::Decode, .tokens = tok1, .logits = dense::Logits::Last};
+            for (const int var : {0, 1}) {
+                CAPTURE(var);
+                shape_env.variant = var;
+                shape_env.h_logits = (var == 1);
+                shape_env.step = step_num++;
+                head->run(q::kTopLayer);
+                const std::vector<float> eager_logits(head->logits(st1).begin(), head->logits(st1).end());
+
+                const ttnn::MeshTraceId tid = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+                head->run(q::kTopLayer);
+                trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+
+                shape_env.step = step_num++;
+                const auto peak =
+                    m::graph_peak(device(), [&] { trace::execute_trace(&device(), tid, ttnn::QueueId(0), false); });
+                CHECK(peak.buffer_allocations == 0U);
+                tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+                const std::span<const float> replay_logits = head->logits(st1);
+                CHECK(bitwise_equal(replay_logits, eager_logits));
+                trace::release_trace(&device(), tid);
+            }
+        }
+
+        // run_drafter with prefix drafter_head_vocab (2 of 7 chunks = 1024 ids).
+        {
+            CHECK(head->drafter_vocab() == 2U * chunk_n);
+            auto& hr = tables.host("head_rows", 0);
+            std::fill(hr.begin(), hr.end(), ttiom::ops::skip_row);
+            hr[0] = 0U;
+            hr[1] = 1U;
+            tables.write(0);
+            shape_env.rows = 2;
+            head->run_drafter(q::kTopLayer, *head->input(), tables.tensor("head_rows"), 2);
+            std::array<std::uint32_t, 2> am{};
+            head->read_drafter_argmax(am);
+            std::vector<float> dlog(head->drafter_vocab());
+            for (int r = 0; r < 2; ++r) {
+                head->read_drafter_logits(r, dlog);
+                CHECK(am[static_cast<std::size_t>(r)] == tie_id_a);
+                CHECK(static_cast<std::int32_t>(am[static_cast<std::size_t>(r)]) == m::argmax(dlog));
+            }
+        }
+    }
+
+    // 2. Chunk Step (R = 64) over the same resident Q8 chunks.
+    {
+        constexpr int chunk_R = 64;
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{};
+        ropts.top = true;
+        q::Buffers bufs64(device(), chunk_R);
+        q::StepTables tables64(device(), chunk_R);
+        tables64.add("head_row", {static_cast<std::uint32_t>(chunk_R)});
+        tables64.chunks(1);
+        auto& hrow = tables64.host("head_row", 0);
+        std::fill(hrow.begin(), hrow.end(), ttiom::ops::skip_row);
+        hrow[chunk_R - 1] = 0U;  // last row of chunk -> row 0 of head_x_
+        tables64.write(0);
+        q::SessionState state64;
+        dense::ShapeEnv shape64{.device = device(), .R = chunk_R, .config = dense_cfg};
+        shape64.rows = chunk_R;
+        shape64.step = 1;
+        q::StageEnv env64{
+            .device = device(),
+            .args = args,
+            .weights = w_q8,
+            .options = ropts,
+            .buffers = bufs64,
+            .tables = tables64,
+            .R = chunk_R,
+            .precision = prec,
+            .shape = shape64,
+            .state = state64};
+        auto head64 = q::make_head(env64);
+        std::vector<bfloat16> x64(static_cast<std::size_t>(chunk_R) * K, bfloat16(0.0f));
+        std::copy_n(x32_bf16.begin(), K, x64.begin() + 63U * K);  // row 63 = row 0 of x32
+        ttnn::copy_to_device(
+            ttnn::Tensor::from_vector(x64, q::spec(ttnn::Shape({1, 1, chunk_R, K}), ttnn::DataType::BFLOAT16)),
+            bufs64.attn_x);
+        head64->run(q::kTopLayer);
+        std::vector<std::int32_t> toks64(chunk_R, 1);
+        dense::Step st64{.mode = dense::Mode::Prefill, .tokens = toks64, .logits = dense::Logits::Last};
+        const std::span<const float> chunk_logits = head64->logits(st64);
+        REQUIRE(chunk_logits.size() == vocab);
+        const auto chk = ttiom::test::q8::check_bound(
+            chunk_logits,
+            ttiom::test::q8::Reference{
+                .y = {ref32.y.begin(), ref32.y.begin() + static_cast<std::ptrdiff_t>(vocab)},
+                .abs_bound = {ref32.abs_bound.begin(), ref32.abs_bound.begin() + static_cast<std::ptrdiff_t>(vocab)}},
+            1U,
+            vocab);
+        CHECK(chk.failures == 0U);
+        const std::vector<dense::RowSample> ent{
+            {.row = chunk_R - 1, .sampling = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0}, .index = 0}};
+        const dense::SampleReads sr = dense::plan_sample_reads(ent, chunk_R, chunk_R - 1, true);
+        std::int32_t id64 = -1;
+        head64->sample(ent, sr, std::span(&id64, 1));
+        CHECK(id64 == static_cast<std::int32_t>(tie_id_a));
+    }
+
+    // 3. Shortlist BFP8_B head (physical BFLOAT8_B dtype, logical Bfp8B) and BF16 head (dense_q8_codes=false) both run
+    //    without mis-dispatching to Q8Code.
+    for (const dense::Weights* w_ptr : {&w_bf16, &w_shortlist}) {
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{};
+        ropts.top = true;
+        q::Buffers bufs(device(), 32);
+        q::StepTables tables(device(), 32);
+        tables.add("head_rows", {32U});
+        tables.chunks(1);
+        auto& hr = tables.host("head_rows", 0);
+        std::fill(hr.begin(), hr.end(), ttiom::ops::skip_row);
+        hr[0] = 0U;
+        tables.write(0);
+        q::SessionState state;
+        dense::ShapeEnv shape_env{.device = device(), .R = 32, .config = dense_cfg};
+        shape_env.rows = 1;
+        shape_env.step = 1;
+        q::StageEnv env{
+            .device = device(),
+            .args = args,
+            .weights = *w_ptr,
+            .options = ropts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state};
+        auto head = q::make_head(env);
+        ttnn::copy_to_device(
+            ttnn::Tensor::from_vector(x32_bf16, q::spec(ttnn::Shape({1, 1, 32, K}), ttnn::DataType::BFLOAT16)),
+            *head->input());
+        head->run(q::kTopLayer);
+        std::vector<std::int32_t> tok1{1};
+        dense::Step st1{.mode = dense::Mode::Decode, .tokens = tok1, .logits = dense::Logits::Last};
+        const std::span<const float> logits = head->logits(st1);
+        REQUIRE(logits.size() == vocab);
+        CHECK(m::argmax(logits) == static_cast<std::int32_t>(tie_id_a));
+    }
+}
+
 TEST_SUITE("full") {
     TEST_CASE("full: final mix and head, hc set") { head_full(true); }
     TEST_CASE("full: final mix and head, hc unset") { head_full(false); }
+}
+
+TEST_SUITE("model") {
+    TEST_CASE("model: real Q8_0 2048x248320 LM head FP32 oracle bound and top-k/top-1 agreement") {
+        using m::device;
+        const char* env_path = std::getenv("TTIOM_Q8_HEAD_MODEL");
+        const std::filesystem::path model_path =
+            (env_path != nullptr && *env_path != '\0')
+                ? std::filesystem::path(env_path)
+                : std::filesystem::path(
+                      "/nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/"
+                      "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf");
+        REQUIRE(std::filesystem::exists(model_path));
+        const ttiom::GgufSet set(model_path);
+        const q::Qwen4Args args = q::Qwen4Args::from_gguf(set);
+        REQUIRE(args.hidden_size == 2048);
+        REQUIRE(args.vocab_size == 248320);
+
+        q::GgufPlanOptions opts;
+        opts.dram_banks = device().allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        opts.policy = dense::parse_dense_policy(false, false, false, true, "", "");
+        const dense::GgufUploadPlan up = q::qwen4_gguf_plan(set, args, false, opts);
+        const auto table = q::dram_sharded_table(ttnn::DataType::BFLOAT16);
+        const dense::Weights w_q8(device(), set, table, up, std::vector<int>{}, true);
+        REQUIRE(w_q8.plan("lm_head.weight").logical == dense::LogicalFormat::Q8Code);
+
+        // Read raw Q8_0 output.weight [248320, 2048] directly from GGUF.
+        constexpr std::uint32_t K = 2048U;
+        constexpr std::uint32_t vocab = 248320U;
+        const auto st = set.find("output.weight");
+        REQUIRE(st.has_value());
+        REQUIRE(st->info->type == ttiom::gguf::Type::Q8_0);
+        const std::size_t head_bytes = std::size_t{vocab} * (K / 32U) * ttiom::ops::kQ8BlockBytes;
+        ttiom::io::AlignedBuffer head_buf;
+        const std::span<const std::byte> raw_head =
+            set.read(ttiom::FileRange{st->shard, st->info->offset, head_bytes}, head_buf);
+
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{};
+        ropts.top = true;
+        q::Precision prec{true, true, true, true};
+        const dense::Config dense_cfg;
+        q::Buffers bufs(device(), 32);
+        q::StepTables tables(device(), 32);
+        tables.add("head_rows", {32U});
+        tables.chunks(1);
+        auto& hr = tables.host("head_rows", 0);
+        std::fill(hr.begin(), hr.end(), ttiom::ops::skip_row);
+        hr[0] = 0U;
+        tables.write(0);
+        q::SessionState state;
+        dense::ShapeEnv shape_env{.device = device(), .R = 32, .config = dense_cfg};
+        shape_env.rows = 1;
+        shape_env.step = 1;
+        shape_env.variant = 0;
+        shape_env.h_logits = false;
+        q::StageEnv env{
+            .device = device(),
+            .args = args,
+            .weights = w_q8,
+            .options = ropts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state};
+        auto head = q::make_head(env);
+
+        std::vector<bfloat16> x32_bf16(32U * K, bfloat16(0.0f));
+        std::vector<float> x1_f32(K);
+        for (std::size_t k = 0; k < K; ++k) {
+            const float v = static_cast<float>((static_cast<int>((k * 13U + 5U) % 31U) - 15)) * 0.03125f;
+            x32_bf16[k] = bfloat16(v);
+            x1_f32[k] = static_cast<float>(x32_bf16[k]);
+        }
+        ttnn::copy_to_device(
+            ttnn::Tensor::from_vector(x32_bf16, q::spec(ttnn::Shape({1, 1, 32, K}), ttnn::DataType::BFLOAT16)),
+            *head->input());
+
+        // H_ids -> greedy top-1, bounded top-k=64, masked runner-up, and eager ensure_logits() fallback.
+        head->run(q::kTopLayer);
+        const std::vector<dense::RowSample> ent{
+            {.row = 0, .sampling = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0}, .index = 0}};
+        const dense::SampleReads sr = dense::plan_sample_reads(ent, 1, 0, false);
+        std::int32_t top1_id = -1;
+        head->sample(ent, sr, std::span(&top1_id, 1));
+
+        ttiom::perf::Breakdown bd;
+        shape_env.breakdown = &bd;
+        const dense::Sampling topk_samp{.temperature = 0.8f, .top_p = 0.95f, .top_k = 64, .seed = 42};
+        const std::vector<dense::RowSample> topk_ent{{.row = 0, .sampling = topk_samp, .index = 1}};
+        const dense::SampleReads topk_sr = dense::plan_sample_reads(topk_ent, 1, 0, false);
+        std::int32_t topk_id = -1;
+        head->sample(topk_ent, topk_sr, std::span(&topk_id, 1));
+
+        std::vector<std::uint64_t> mask_top1((vocab + 63U) / 64U, ~std::uint64_t{0});
+        REQUIRE(top1_id >= 0);
+        REQUIRE(static_cast<std::uint32_t>(top1_id) < vocab);
+        mask_top1[static_cast<std::size_t>(top1_id) / 64U] &=
+            ~(std::uint64_t{1} << (static_cast<std::size_t>(top1_id) % 64U));
+        const dense::Sampling greedy_samp{.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0};
+        const std::vector<dense::RowSample> runner_ent{
+            {.row = 0, .sampling = greedy_samp, .index = 2, .allowed = mask_top1}};
+        const dense::SampleReads runner_sr = dense::plan_sample_reads(runner_ent, 1, 0, false);
+        std::int32_t runner_up_id = -1;
+        head->sample(runner_ent, runner_sr, std::span(&runner_up_id, 1));
+        CHECK(bd.totals().head_bounded_rows == 2U);
+        CHECK(bd.totals().head_logits_passes == 0U);
+        shape_env.breakdown = nullptr;
+
+        std::vector<std::int32_t> tok1{1};
+        dense::Step st1{.mode = dense::Mode::Decode, .tokens = tok1, .logits = dense::Logits::Last};
+        const std::span<const float> got = head->logits(st1);
+        REQUIRE(got.size() == vocab);
+
+        const auto ref = ttiom::test::q8::reference_matmul(raw_head, K, vocab, x1_f32, 1U);
+        const auto chk = ttiom::test::q8::check_bound(got, ref, 1U, vocab);
+        MESSAGE(
+            "Real Q8_0 LM head (2048x248320) FP32 logits: failures="
+            << chk.failures << " max_ratio=" << chk.max_ratio << " max_abs=" << chk.max_abs << " top1=" << top1_id);
+        CHECK(chk.failures == 0U);
+        CHECK(top1_id == m::argmax(got));
+        CHECK(topk_id == dense::sample_logits(got, topk_samp, 1));
+        CHECK(runner_up_id == dense::sample_logits(got, greedy_samp, 2, mask_top1));
+    }
 }

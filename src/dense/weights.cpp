@@ -530,6 +530,10 @@ MatrixPlan resolve_matrix_plan(
         const std::uint32_t chunks = constraints.chunks > 0U ? constraints.chunks : 1U;
         const auto fail_q8 = [&](std::string detail) { reason(q8_prefix + ": " + std::move(detail)); };
         bool ok = true;
+        if (!request.q8_consumer_available) {
+            fail_q8("consumer unavailable");
+            ok = false;
+        }
         if (request.q8_head_shortlist) {
             fail_q8("head shortlist dtype takes precedence");
             ok = false;

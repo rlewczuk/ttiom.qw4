@@ -1716,11 +1716,10 @@ TEST_CASE("qwen4_gguf_plan: resolved plans for split/fused sources, tied output,
         CHECK(k.fallback_reason.find("qwen4.dense_lossy: bfp8_b producer unavailable") != std::string::npos);
 
         const auto& shared = find_spec(plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan;
-        CHECK(shared.logical == ttiom::dense::LogicalFormat::Q8Code);
-        CHECK(shared.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(shared.logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(shared.storage == ttnn::DataType::BFLOAT16);
         CHECK(shared.fidelity == ttiom::dense::Fidelity::HiFi4);
-        CHECK(shared.layout.kind == ttiom::dense::LayoutKind::BankOrder);
-        CHECK(shared.fallback_reason.find("qwen4.dense_lossy") == std::string::npos);
+        CHECK(shared.fallback_reason.find("qwen4.dense_lossy: consumer unavailable") != std::string::npos);
         CHECK(shared.fallback_reason.find("qwen4.dense_reordered") != std::string::npos);
 
         const auto& router = find_spec(plan, "layers.0.mlp.gate.weight").plan;
@@ -1772,11 +1771,13 @@ TEST_CASE("qwen4_gguf_plan: resolved plans for split/fused sources, tied output,
         const auto& tied_head = find_spec(tied_plan, "lm_head.weight").plan;
         CHECK(tied_head.logical == ttiom::dense::LogicalFormat::Bf16);
         CHECK(tied_head.fallback_reason.find("qwen4.dense_q8_codes") == std::string::npos);
-        // Shared Expert gate/up are Q8_0 in both files and resolve Q8 pages.
+        // Unwired Shared Expert gate_proj falls back with consumer unavailable.
         CHECK(
             find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.logical ==
-            ttiom::dense::LogicalFormat::Q8Code);
-        CHECK(find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.fallback_reason.empty());
+            ttiom::dense::LogicalFormat::Bf16);
+        CHECK(
+            find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight")
+                .plan.fallback_reason.find("qwen4.dense_q8_codes: consumer unavailable") != std::string::npos);
     }
 
     // AUTO-BFP8 applies only to eligible pre-quantized source types and families, never protected precisions.

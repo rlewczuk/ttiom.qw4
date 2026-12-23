@@ -321,6 +321,7 @@ target_include_directories(test_qwen4_gdn
 target_link_libraries(test_qwen4_gdn
     PRIVATE
         ttiom_qwen4_test_support
+        ttiom_q8_test_support
 )
 ttiom_add_test(NAME qwen4_gdn_host COMMAND test_qwen4_gdn --test-suite=host LABEL host)
 ttiom_add_test(NAME qwen4_gdn_state COMMAND test_qwen4_gdn --test-suite=device LABEL device)
@@ -328,6 +329,10 @@ ttiom_add_test(NAME qwen4_gdn_stage COMMAND test_qwen4_gdn --test-suite=stage
                LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
 ttiom_add_test(NAME qwen4_gdn_full COMMAND test_qwen4_gdn --test-suite=full
                LABEL long LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
+# Real UD-Q4_K_XL GDN 2048x12288 qkv+z FP32 oracle & BF16 boundary test (0 B written; opt-in model).
+#   scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^qwen4_gdn_q8_real$' -V
+ttiom_add_test(NAME qwen4_gdn_q8_real COMMAND test_qwen4_gdn --test-suite=model
+               LABEL model LOCKS device)
 
 # QSA/STATE: QsaState and QSA's host tables (src/model/dense/qsa_{state,tables}.*). qwen4_qsa_host: the layer
 # mapping on real_config.hpp's copy, S, the host bytes form, qsa_tables' hand-written cases and rope_permutation
@@ -420,9 +425,14 @@ add_executable(test_qwen4_gr
 target_link_libraries(test_qwen4_gr
     PRIVATE
         ttiom_qwen4_test_support
+        ttiom_q8_test_support
 )
-ttiom_add_test(NAME qwen4_gr COMMAND test_qwen4_gr --test-suite-exclude=full
+ttiom_add_test(NAME qwen4_gr COMMAND test_qwen4_gr --test-suite-exclude=full,model
                LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL)
+# Real Q8_0 2048x248320 LM head FP32 oracle & top-1 agreement test (0 B written; opt-in model).
+#   scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^qwen4_head_q8_real$' -V
+ttiom_add_test(NAME qwen4_head_q8_real COMMAND test_qwen4_gr --test-suite=model
+               LABEL model LOCKS device)
 # GR/HEAD: qwen4_gr_full, the GR reads and writes, the final mix and the head at qwen4-full's per-layer schedules
 # (s1 every layer, both schedules; l1's QSA layers from 2,048 and every layer from 2,496), hc set and unset: two
 # fixtures of all 40 layers and the top. Budget ≤ 15 min, ≤ 8 MiB written, ≤ 16 GB RAM; measured 2026-12-09 (load

@@ -93,8 +93,7 @@ std::uint32_t dram_banks(const StageEnv& env) {
 // bit-exact merge (2026-12-12). The chunk shape keeps the two calls (a page view cannot cut columns at R > 32).
 std::uint32_t merged_ab_columns(std::uint32_t banks) { return (banks + 1) * kHeads; }
 
-ops::GdnProjWeightLayout gdn_proj_layout(const StageEnv& env, int layer, std::string_view name) {
-    const dense::MatrixPlan& plan = env.dense_plan("layers." + std::to_string(layer) + "." + std::string(name));
+ops::GdnProjWeightLayout gdn_proj_layout(const dense::MatrixPlan& plan) {
     switch (plan.layout.kind) {
         case dense::LayoutKind::BankOrder: return ops::GdnProjWeightLayout::BankLocalNMajor;
         case dense::LayoutKind::WidthSharded: return ops::GdnProjWeightLayout::DsKMajor;
@@ -103,6 +102,18 @@ ops::GdnProjWeightLayout gdn_proj_layout(const StageEnv& env, int layer, std::st
             throw std::invalid_argument("qwen4 gdn: FusedGrDown layout invalid for gdn_proj");
     }
     throw std::invalid_argument("qwen4 gdn: unknown layout for gdn_proj");
+}
+
+ops::WeightFormat gdn_proj_format(const dense::MatrixPlan& plan) {
+    switch (plan.logical) {
+        case dense::LogicalFormat::Bf16: return ops::WeightFormat::Bf16;
+        case dense::LogicalFormat::Bfp8B: return ops::WeightFormat::Bfp8B;
+        case dense::LogicalFormat::Bfp4B: return ops::WeightFormat::Bfp4B;
+        case dense::LogicalFormat::Q8Code: return ops::WeightFormat::Q8Code;
+        case dense::LogicalFormat::Fp32:
+            throw std::invalid_argument("qwen4 gdn: FP32 weight format invalid for gdn_proj");
+    }
+    throw std::invalid_argument("qwen4 gdn: unknown weight format for gdn_proj");
 }
 
 // The stage's shape-free part: constants, in-projections, gates, gated norm and out_proj.
@@ -199,33 +210,61 @@ public:
             // All 4 blocks use in0_block_w = 0 (OP-GDN-PROJ Exact vs ds::Linear for qkv/z and vs ttnn::matmul for a/b;
             // qkv is Reordered vs ""'s interleaved ttnn::matmul because ttnn::matmul's packer_l1_acc K-chunking differs
             // at 1-ULP in bf16 even at natural k_start = 0).
+            const std::string qkv_name = w + "in_proj_qkv.weight";
+            const std::string z_name = w + "in_proj_z.weight";
+            const dense::MatrixPlan& qkv_plan = env_.dense_plan("layers." + std::to_string(layer) + "." + qkv_name);
+            const dense::MatrixPlan& z_plan = env_.dense_plan("layers." + std::to_string(layer) + "." + z_name);
+            const ops::GdnProjWeightLayout qkv_layout = gdn_proj_layout(qkv_plan);
+            const ops::GdnProjWeightLayout z_layout = gdn_proj_layout(z_plan);
+            const ops::WeightFormat qkv_format = gdn_proj_format(qkv_plan);
+            const ops::WeightFormat z_format = gdn_proj_format(z_plan);
+            const ttnn::Tensor* qkv_scales =
+                qkv_format == ops::WeightFormat::Q8Code ? &env_.scale(layer, qkv_name) : nullptr;
+            const ttnn::Tensor* z_scales = z_format == ops::WeightFormat::Q8Code ? &env_.scale(layer, z_name) : nullptr;
             const std::array<ops::GdnProjBlock, 4> blocks{{
-                {.weight = env_.weight(layer, w + "in_proj_qkv.weight"),
+                {.weight = env_.weight(layer, qkv_name),
                  .first_col = 0,
                  .cols = kChannels / 32,
                  .out = qkv_,
                  .in0_block_w = 0,
-                 .weight_layout = gdn_proj_layout(env_, layer, w + "in_proj_qkv.weight")},
-                {.weight = env_.weight(layer, w + "in_proj_z.weight"),
+                 .weight_format = qkv_format,
+                 .scales = qkv_scales,
+                 .weight_layout = qkv_layout},
+                {.weight = env_.weight(layer, z_name),
                  .first_col = 0,
                  .cols = kValue / 32,
                  .out = z_,
                  .in0_block_w = 0,
-                 .weight_layout = gdn_proj_layout(env_, layer, w + "in_proj_z.weight")},
+                 .weight_format = z_format,
+                 .scales = z_scales,
+                 .weight_layout = z_layout},
                 {.weight = k.ab_w,
                  .first_col = 0,
                  .cols = 1,
                  .out = a_,
                  .in0_block_w = 0,
+                 .weight_format = ops::WeightFormat::Bf16,
+                 .scales = nullptr,
                  .weight_layout = ops::GdnProjWeightLayout::Interleaved},
                 {.weight = k.ab_w,
                  .first_col = banks_,
                  .cols = 1,
                  .out = b_,
                  .in0_block_w = 0,
+                 .weight_format = ops::WeightFormat::Bf16,
+                 .scales = nullptr,
                  .weight_layout = ops::GdnProjWeightLayout::Interleaved},
             }};
-            ops::gdn_proj(x, blocks, tt::tt_metal::MathFidelity::HiFi4);
+            const std::array<std::uint32_t, 4> logical_tiles{{
+                qkv_layout == ops::GdnProjWeightLayout::BankLocalNMajor ? qkv_plan.layout.n_tiles : 0U,
+                z_layout == ops::GdnProjWeightLayout::BankLocalNMajor ? z_plan.layout.n_tiles : 0U,
+                0U,
+                0U,
+            }};
+            const int live_rows = env_.live_rows_override.value_or(env_.shape.rows);
+            const std::uint32_t m_live =
+                (live_rows >= 1 && live_rows <= 4) ? static_cast<std::uint32_t>(live_rows) : 32U;
+            ops::gdn_proj(x, blocks, tt::tt_metal::MathFidelity::HiFi4, m_live, logical_tiles);
             env_.point("gdn.qkv", layer, qkv_);
             env_.point("gdn.z", layer, z_);
             env_.point("gdn.a", layer, a_);

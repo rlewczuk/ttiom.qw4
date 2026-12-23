@@ -88,6 +88,7 @@ struct MatrixRequest {
     // precedence over Q8, makes the matrix fall back to its legacy plan with an explicit reason.
     bool q8_scale_groups_intact = true;
     bool q8_head_shortlist = false;
+    bool q8_consumer_available = true;
 };
 
 // Device layout constraints for the plan being built (defaults match ttb1's 8 DRAM banks and 11x10 grid).

@@ -226,6 +226,7 @@ FullStack::FullStack(const FullStackOptions& o) {
     } else if (const char* v = std::getenv("TTIOM_GDN_FUSE"); v != nullptr) {  // NOLINT(concurrency-mt-unsafe): test
         config_.gdn_fuse = v;
     }
+    config_.dense_q8_codes = o.dense_q8_codes;
     if (o.moe_fused_experts.has_value()) {
         config_.moe_fused_experts = *o.moe_fused_experts;
     }

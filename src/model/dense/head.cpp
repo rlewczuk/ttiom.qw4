@@ -22,6 +22,7 @@
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/gr.hpp"
 #include "ttiom/ops/head_topk.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_read.hpp"
 #include "ttiom/ops/tile_row_write.hpp"
@@ -57,13 +58,41 @@ ttnn::Tensor row_table(StageEnv& env, int n) {
     return ttnn::Tensor::from_vector(std::move(rows), spec, &env.device);
 }
 
-dense::ds::Linear head_matmul(StageEnv& env, const ttnn::Tensor& chunk) {
-    const auto dt = chunk.dtype();
-    const auto table = dram_sharded_table(dt);
-    const auto fidelity = (dt == ttnn::DataType::BFLOAT8_B)   ? tt::tt_metal::MathFidelity::HiFi2
-                          : (dt == ttnn::DataType::BFLOAT4_B) ? tt::tt_metal::MathFidelity::LoFi
-                                                              : tt::tt_metal::MathFidelity::HiFi4;
-    return dense::ds::Linear::of(env.device, table, kHeadWeight, chunk, kHeadRows, fidelity);
+tt::tt_metal::MathFidelity to_tt_fidelity(dense::Fidelity f) {
+    switch (f) {
+        case dense::Fidelity::HiFi4: return tt::tt_metal::MathFidelity::HiFi4;
+        case dense::Fidelity::HiFi2: return tt::tt_metal::MathFidelity::HiFi2;
+        case dense::Fidelity::LoFi: return tt::tt_metal::MathFidelity::LoFi;
+    }
+    throw std::invalid_argument("qwen4 head: unknown fidelity");
+}
+
+ops::WeightFormat to_head_weight_format(dense::LogicalFormat logical) {
+    switch (logical) {
+        case dense::LogicalFormat::Bf16: return ops::WeightFormat::Bf16;
+        case dense::LogicalFormat::Bfp8B: return ops::WeightFormat::Bfp8B;
+        case dense::LogicalFormat::Bfp4B: return ops::WeightFormat::Bfp4B;
+        case dense::LogicalFormat::Q8Code: return ops::WeightFormat::Q8Code;
+        case dense::LogicalFormat::Fp32:
+            throw std::invalid_argument("qwen4 head: FP32 lm_head.weight is not supported");
+    }
+    throw std::invalid_argument("qwen4 head: unknown logical format");
+}
+
+dense::ds::Linear head_matmul(StageEnv& env, const ttnn::Tensor& chunk, const dense::MatrixPlan& plan) {
+    const auto table = dram_sharded_table(plan.storage);
+    return dense::ds::Linear::of(env.device, table, kHeadWeight, chunk, kHeadRows, to_tt_fidelity(plan.fidelity));
+}
+
+std::uint32_t head_chunk_tiles(const dense::MatrixPlan& plan, const std::optional<dense::ds::Linear>& matmul) {
+    if (plan.logical == dense::LogicalFormat::Q8Code) {
+        if (plan.layout.kind != dense::LayoutKind::BankOrder || plan.layout.chunk_tiles == 0U ||
+            plan.fidelity != dense::Fidelity::HiFi4 || plan.storage != ttnn::DataType::BFLOAT8_B) {
+            throw std::invalid_argument("qwen4 head: Q8Code lm_head.weight requires BankOrder BFLOAT8_B HiFi4");
+        }
+        return plan.layout.chunk_tiles;
+    }
+    return matmul->plan().chunk_tiles;
 }
 
 class Head final : public dense::HeadStage {
@@ -74,19 +103,25 @@ public:
         vocab_(static_cast<std::size_t>(env.args.vocab_size)),
         head_x_(zeros(env, kHeadRows, env.args.hidden_size, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE)),
         chunks_(env.top_chunks(kHeadWeight)),
-        matmul_(head_matmul(env, chunks_.front())),
+        is_q8_(env.dense_plan(kHeadWeight).logical == dense::LogicalFormat::Q8Code),
+        head_format_(to_head_weight_format(env.dense_plan(kHeadWeight).logical)),
+        head_layout_(is_q8_ ? ops::HeadTopkWeightLayout::BankLocalNMajor : ops::HeadTopkWeightLayout::DsKMajor),
+        head_fidelity_(to_tt_fidelity(env.dense_plan(kHeadWeight).fidelity)),
+        scale_chunks_(is_q8_ ? env.top_scale_chunks(kHeadWeight) : std::span<const ttnn::Tensor>{}),
+        matmul_(
+            is_q8_ ? std::nullopt
+                   : std::optional<dense::ds::Linear>(head_matmul(env, chunks_.front(), env.dense_plan(kHeadWeight)))),
+        chunk_tiles_(head_chunk_tiles(env.dense_plan(kHeadWeight), matmul_)),
         drafter_chunks_(
             (chunked_ || env.options.drafter == nullptr)
                 ? chunks_.size()
                 : drafter_head_chunks(
-                      env.options.drafter_head_vocab,
-                      chunks_.size(),
-                      static_cast<std::size_t>(matmul_.plan().chunk_tiles) * 32)),
+                      env.options.drafter_head_vocab, chunks_.size(), static_cast<std::size_t>(chunk_tiles_) * 32)),
         drafter_vocab_(
             drafter_chunks_ == chunks_.size()
                 ? vocab_
-                : std::min(vocab_, drafter_chunks_ * static_cast<std::size_t>(matmul_.plan().chunk_tiles) * 32)),
-        logits_(logits_tensor(env, matmul_.plan().chunk_tiles, chunks_.size())),
+                : std::min(vocab_, drafter_chunks_ * static_cast<std::size_t>(chunk_tiles_) * 32)),
+        logits_(logits_tensor(env, chunk_tiles_, chunks_.size())),
         vocab_view_(
             dense::page_view(logits_, ttnn::Shape({1, 1, kHeadRows, static_cast<std::uint32_t>(env.args.vocab_size)}))),
         drafter_vocab_view_(
@@ -137,11 +172,22 @@ public:
         x_row_fp32_((!chunked_ && !env.host_head_bf16.empty()) ? static_cast<std::size_t>(env.args.hidden_size) : 0) {
         // The chunks' outputs are page views of logits_ (chunk c at tile column c · chunk, the padding last), so the
         // vocabulary is its first pages: no slice, no concat.
-        const std::uint32_t chunk = matmul_.plan().chunk_tiles * 32;
+        if (is_q8_) {
+            if (scale_chunks_.size() != chunks_.size()) {
+                throw std::invalid_argument("qwen4 head: Q8Code scale chunk count does not match code chunks");
+            }
+            const dense::MatrixPlan& plan = env.dense_plan(kHeadWeight);
+            const auto dev_info = ops::dense_stream_device_info(env.device);
+            ops::Q8CodeMatmulConfig check_cfg;
+            check_cfg.m_live = kHeadRows;
+            check_cfg.fidelity = tt::tt_metal::MathFidelity::HiFi4;
+            (void)ops::plan_q8_code_matmul(
+                plan.rows, chunk_tiles_ * 32U, dev_info, check_cfg, ttnn::DataType::BFLOAT16, ttnn::DataType::FLOAT32);
+        }
+        const std::uint32_t chunk = chunk_tiles_ * 32;
         outs_.reserve(chunks_.size());
         for (std::size_t c = 0; c < chunks_.size(); ++c) {
-            outs_.push_back(
-                dense::page_view(logits_, ttnn::Shape({1, 1, kHeadRows, chunk}), c * matmul_.plan().chunk_tiles));
+            outs_.push_back(dense::page_view(logits_, ttnn::Shape({1, 1, kHeadRows, chunk}), c * chunk_tiles_));
         }
         if (chunked_) {
             rows_.push_back(row_table(env, 1));
@@ -163,7 +209,7 @@ public:
             // The chunk's last valid row into row 0; rows 1-31 stay zero from the allocation.
             const ttnn::Tensor& head_row = env_.tables.tensor("head_row");
             ops::write_tile_rows(ttnn::untilize(b.attn_x), head_row, head_x_);
-            matmul_.run(head_x_, chunks_, outs_);
+            run_chunks(head_x_, chunks_.size());
             point("logits", layer, vocab_view_, 1);
             ops::read_tile_rows(vocab_view_, rows_.front(), head_logits_);
             ttnn::argmax(head_logits_, -1, true, std::nullopt, std::nullopt, argmax_out_);
@@ -249,7 +295,7 @@ public:
             (T == 1) ? argmax_out_
                      : dense::page_view(argmax_rows_, ttnn::Shape({1, 1, T, 1}), 0, ttnn::Layout::ROW_MAJOR);
         if (drafter_chunks_ < chunks_.size()) {
-            matmul_.run(x, chunks_.first(drafter_chunks_), std::span(outs_).first(drafter_chunks_));
+            run_chunks(x, drafter_chunks_);
             point("logits", layer, drafter_vocab_view_, env_.shape.rows);
             ttnn::Tensor rm_view = dense::page_view(
                 drafter_logits_rm_,
@@ -259,7 +305,7 @@ public:
             ops::read_tile_rows(drafter_vocab_view_, rows, rm_view);
             ttnn::argmax(rm_view, -1, true, std::nullopt, std::nullopt, am_view);
         } else {
-            matmul_.run(x, chunks_, outs_);
+            run_chunks(x, chunks_.size());
             point("logits", layer, vocab_view_, env_.shape.rows);
             ttnn::Tensor rm_view = (T == 1) ? head_logits_
                                             : dense::page_view(
@@ -320,13 +366,25 @@ private:
 
     ops::HeadTopkConfig head_topk_cfg() const {
         ops::HeadTopkConfig cfg;
-        const auto dt = chunks_.front().dtype();
-        if (dt == ttnn::DataType::BFLOAT8_B) {
-            cfg.fidelity = tt::tt_metal::MathFidelity::HiFi2;
-        } else if (dt == ttnn::DataType::BFLOAT4_B) {
-            cfg.fidelity = tt::tt_metal::MathFidelity::LoFi;
-        }
+        cfg.weight_layout = head_layout_;
+        cfg.fidelity = head_fidelity_;
+        cfg.m_live = kHeadRows;
+        cfg.weight_format = head_format_;
+        cfg.scales = scale_chunks_;
         return cfg;
+    }
+
+    void run_chunks(const ttnn::Tensor& x, std::size_t count) const {
+        if (is_q8_) {
+            ops::Q8CodeMatmulConfig cfg;
+            cfg.m_live = kHeadRows;
+            cfg.fidelity = tt::tt_metal::MathFidelity::HiFi4;
+            for (std::size_t c = 0; c < count; ++c) {
+                ops::q8_code_matmul(x, chunks_[c], scale_chunks_[c], outs_[c], cfg);
+            }
+            return;
+        }
+        matmul_->run(x, chunks_.first(count), std::span(outs_).first(count));
     }
 
     // R 32: eager head_topk logits pass on head_x_ if H ran H_ids and a step needs full logits.
@@ -376,7 +434,13 @@ private:
     std::size_t vocab_;
     ttnn::Tensor head_x_;                   // [1,1,32,2048] bf16 TILE: a chunk's head row in row 0; empty at R 32
     std::span<const ttnn::Tensor> chunks_;  // lm_head.weight in the Pack's chunks
-    dense::ds::Linear matmul_;
+    bool is_q8_ = false;
+    ops::WeightFormat head_format_ = ops::WeightFormat::Bf16;
+    ops::HeadTopkWeightLayout head_layout_ = ops::HeadTopkWeightLayout::DsKMajor;
+    tt::tt_metal::MathFidelity head_fidelity_ = tt::tt_metal::MathFidelity::HiFi4;
+    std::span<const ttnn::Tensor> scale_chunks_;  // Q8Code scale chunks aligned with chunks_; empty otherwise
+    std::optional<dense::ds::Linear> matmul_;     // WidthSharded matmul; unset for Q8Code
+    std::uint32_t chunk_tiles_ = 0;
     std::size_t drafter_chunks_;
     std::size_t drafter_vocab_;
     ttnn::Tensor logits_;              // [1,1,32,chunk·chunks] fp32 TILE: the matmul's output, padding last

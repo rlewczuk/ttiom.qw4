@@ -98,6 +98,7 @@ struct Options {
     bool qsa_fused = false;                  // --qsa-fused
     bool qsa_score_fp32 = false;             // --qsa-score-fp32
     std::optional<std::string> gdn_fuse{};   // --gdn-fuse <val>; nullopt: Config default
+    bool dense_q8_codes = false;             // --dense-q8-codes
     bool fused_experts = true;               // --fused-experts / --no-fused-experts
     bool router_fused = true;                // --router-fused / --no-router-fused
 };
@@ -214,6 +215,9 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
         } else if (a.starts_with("--gdn-fuse=")) {
             const std::string v = a.substr(std::string_view("--gdn-fuse=").size());
             options.gdn_fuse = (v == "none" || v == "\"\"") ? "" : v;
+            args_seen.push_back(a);
+        } else if (a == "--dense-q8-codes") {
+            options.dense_q8_codes = true;
             args_seen.push_back(a);
         } else if (a == "--fused-experts") {
             options.fused_experts = true;
@@ -371,6 +375,7 @@ tp::TargetOptions target_options() {
         .qsa_fused = options.qsa_fused,
         .qsa_score_fp32 = options.qsa_score_fp32,
         .gdn_fuse = options.gdn_fuse,
+        .dense_q8_codes = options.dense_q8_codes,
         .fused_experts = options.fused_experts,
         .router_fused = options.router_fused};
 }
@@ -1276,6 +1281,7 @@ int main(int argc, char** argv) {
             {"qsa_fused", options.qsa_fused},
             {"qsa_score_fp32", options.qsa_score_fp32},
             {"gdn_fuse", options.gdn_fuse.value_or(ttiom::dense::Config{}.gdn_fuse)},
+            {"dense_q8_codes", options.dense_q8_codes},
             {"router_fused", options.router_fused},
             {"profiler", options.profiler},
             {"tracy", options.tracy},

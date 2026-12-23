@@ -1004,6 +1004,7 @@ GgufPlanOptions q8_options(bool qsa_fused = false, bool lossy_shared = false) {
     opts.dram_banks = 8;
     opts.dram_cores = 110;
     opts.qsa_fused = qsa_fused;
+    opts.q8_include_unwired_pages = true;
     opts.policy = lossy_shared ? ttiom::dense::parse_dense_policy(false, false, false, false, "shared", "")
                                : ttiom::dense::parse_dense_policy(false, false, false, true, "", "");
     return opts;
@@ -1677,5 +1678,73 @@ TEST_CASE("qwen4_gguf_plan Q8 pages: mixed sources, head shortlist precedence an
         std::vector<MatrixPlan> q8_plans{spec.plan};
         std::vector<MatrixPlan> fb_plans{spec.q8->fallback_plan};
         CHECK(ttiom::dense::dense_plan_digest(q8_plans) != ttiom::dense::dense_plan_digest(fb_plans));
+    }
+}
+
+TEST_CASE("qwen4_gguf_plan Q8 consumer selector: default gates Q8Code to wired GDN and head families") {
+    const Q8Fixture fixture;
+    const ScopedPath file{temp_dir() / "test_qwen4_q8_consumer_selector.gguf"};
+    fixture.write_single(file.path);
+    const GgufSet set(file.path);
+    const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+    GgufPlanOptions opts;
+    opts.dram_banks = 8;
+    opts.dram_cores = 110;
+    opts.policy = ttiom::dense::parse_dense_policy(false, false, false, true, "", "");
+    const GgufUploadPlan plan = qwen4_gguf_plan(set, args, false, opts);
+
+    const std::set<std::string> wired{
+        "layers.0.linear_attn.in_proj_qkv.weight",
+        "layers.0.linear_attn.in_proj_z.weight",
+        "layers.0.linear_attn.out_proj.weight",
+        "lm_head.weight"};
+    const std::set<std::string> unwired_q8{
+        "layers.1.self_attn.q_proj.weight",
+        "layers.1.self_attn.k_proj.weight",
+        "layers.1.self_attn.v_proj.weight",
+        "layers.1.self_attn.o_proj.weight",
+        "layers.0.attn_hyper_connection.down_inject.weight",
+        "layers.1.attn_hyper_connection.down_inject.weight",
+        "layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+        "layers.1.mlp_hyper_connection.input_mix_weight_up.weight",
+        "hyper_connection_mixer.input_mix_weight_down.weight",
+        "hyper_connection_mixer.input_mix_weight_up.weight",
+        "layers.0.mlp.shared_expert.gate_proj.weight",
+        "layers.0.mlp.shared_expert.up_proj.weight",
+        "layers.0.mlp.shared_expert.down_proj.weight"};
+
+    for (const GgufTensorSpec& spec : plan.tensors) {
+        CAPTURE(spec.internal_name);
+        if (wired.contains(spec.internal_name)) {
+            CHECK(spec.plan.logical == ttiom::dense::LogicalFormat::Q8Code);
+            CHECK(spec.q8.has_value());
+            CHECK(spec.plan.fallback_reason.empty());
+        } else {
+            CHECK(spec.plan.logical != ttiom::dense::LogicalFormat::Q8Code);
+            CHECK_FALSE(spec.q8.has_value());
+            if (unwired_q8.contains(spec.internal_name)) {
+                CHECK(
+                    spec.plan.fallback_reason.find("qwen4.dense_q8_codes: consumer unavailable") != std::string::npos);
+            }
+        }
+    }
+
+    // GDN a/b stay untouched BF16 with no Q8 fallback reason.
+    for (const std::string_view ab :
+         {"layers.0.linear_attn.in_proj_a.weight", "layers.0.linear_attn.in_proj_b.weight"}) {
+        const GgufTensorSpec& spec = find_spec(plan, ab);
+        CHECK(spec.plan.logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(spec.plan.fallback_reason.empty());
+    }
+
+    // Turning dense_q8_codes off keeps every wired matrix legacy BF16.
+    GgufPlanOptions off_opts = opts;
+    off_opts.policy = ttiom::dense::parse_dense_policy(false, false, false, false, "", "");
+    const GgufUploadPlan off_plan = qwen4_gguf_plan(set, args, false, off_opts);
+    for (const std::string& name : wired) {
+        const GgufTensorSpec& spec = find_spec(off_plan, name);
+        CHECK(spec.plan.logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK_FALSE(spec.q8.has_value());
     }
 }

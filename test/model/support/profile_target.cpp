@@ -88,6 +88,7 @@ ttiom::dense::LayerStack& Qwen4Target::open(const TargetOptions& o, ForwardingMo
         .qsa_fused = o.qsa_fused,
         .qsa_score_fp32 = o.qsa_score_fp32,
         .gdn_fuse = o.gdn_fuse,
+        .dense_q8_codes = o.dense_q8_codes,
         .moe_fused_experts = o.fused_experts,
         .router_fused = o.router_fused,
         .moe_fast_path = true};

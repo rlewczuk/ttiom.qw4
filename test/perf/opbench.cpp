@@ -5039,10 +5039,11 @@ void add_q8_code_matmul(Table& t) {
     constexpr auto bf16 = DataType::BFLOAT16;
     constexpr auto fp32 = DataType::FLOAT32;
     const std::vector<Q8Spec> specs = {
-        // GDN in_proj_qkv (2048 x 8192), z (2048 x 4096) and their combined width (2048 x 12288).
+        // GDN in_proj_qkv (2048 x 8192), z (2048 x 4096), combined (2048 x 12288), and out_proj (4096 x 2048).
         {"q8_code_matmul/gdn_qkv", 2048, 8192, bf16, bf16, 30, 40},
         {"q8_code_matmul/gdn_z", 2048, 4096, bf16, bf16, 30, 60},
         {"q8_code_matmul/gdn_qkvz", 2048, 12288, bf16, bf16, 30, 30},
+        {"q8_code_matmul/gdn_out", 4096, 2048, bf16, fp32, 30, 60},
         // LM head chunk (2048 x 35584), FP32 out, 7 rotating chunk copies.
         {"q8_code_matmul/lm_head", 2048, 35584, bf16, fp32, 7, 20},
         // GR up (256 x 8192).

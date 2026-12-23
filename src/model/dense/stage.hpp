@@ -31,6 +31,7 @@
 #include "model/dense/step_tables.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace ttiom::dense {
 class MoeHook;
@@ -107,6 +108,11 @@ struct StageEnv {
     // A top weight, whole or in chunks; std::logic_error naming "top" when RecipeOptions left the top out.
     const ttnn::Tensor& top(std::string_view name) const;
     std::span<const ttnn::Tensor> top_chunks(std::string_view name) const;
+    // Scale partners of Q8 matrices; std::logic_error when RecipeOptions left the layer/top out, std::out_of_range
+    // when not Q8.
+    const ttnn::Tensor& scale(int layer, std::string_view name) const;
+    const ttnn::Tensor& scale_top(std::string_view name) const;
+    std::span<const ttnn::Tensor> top_scale_chunks(std::string_view name) const;
     // `name` of the first of `layers` RecipeOptions loaded (default: every layer); null when it loaded none.
     const ttnn::Tensor* first_loaded(std::string_view name, std::span<const int> layers = {}) const;
     // The resolved plan of a loaded matrix by full internal name; std::out_of_range when not loaded.
@@ -123,9 +129,9 @@ struct StageEnv {
 
 // A dense weight matmul with fp32 accumulation at `fidelity` into a preallocated `out`-dtype output. Scans every
 // loaded matrix matching `name` in `env.dense_plans()` before trace capture and binds one deduplicated dispatch
-// entry per compatible effective MatrixPlan: ops::dense_stream for BankOrder, ds::Linear for WidthSharded, and
-// ttnn::matmul for Interleaved. Rejects Q8Code and unsupported BankOrder plans rather than passing bank-ordered bytes
-// to ordinary matmul.
+// entry per compatible effective MatrixPlan: ops::q8_code_matmul for Q8Code BankOrder, ops::dense_stream for plain
+// BankOrder, ds::Linear for WidthSharded, and ttnn::matmul for Interleaved. Rejects unsupported BankOrder/Q8Code
+// plans rather than passing bank-ordered bytes to ordinary matmul.
 class WeightMatmul {
 public:
     WeightMatmul(
@@ -165,22 +171,33 @@ private:
         bool is_chunk = false;
         std::optional<tt::tt_metal::MemoryConfig> x_mc;  // L1 WIDTH_SHARDED norm-shard config when stream_x
     };
+    struct Q8CodeBinding {
+        std::array<ops::Q8CodeMatmulConfig, 6> decode_buckets{};  // m_live in {1, 2, 3, 4, 16, 32}
+        ops::Q8CodeMatmulConfig chunk_config{};
+        bool is_chunk = false;
+    };
     struct Binding {
         dense::LayoutKind kind = dense::LayoutKind::Interleaved;
         std::optional<dense::ds::Linear> linear;
         std::optional<BankOrderBinding> bank_order;
+        std::optional<Q8CodeBinding> q8_code;
     };
 
     const Binding& binding_for(int layer) const;
     const Binding& default_binding() const;
+    const ttnn::Tensor* scale_for(int layer) const;
+    std::size_t decode_bucket_index() const;
     const StreamBucket& decode_bucket(const BankOrderBinding& b) const;
+    const ops::Q8CodeMatmulConfig& q8_decode_bucket(const Q8CodeBinding& b) const;
     void run_binding(
         const Binding& b,
+        const ttnn::Tensor* scale,
         const ttnn::Tensor& x,
         std::span<const ttnn::Tensor> ws,
         std::span<const ttnn::Tensor> outs) const;
     void run_sharded_binding(
         const Binding& b,
+        const ttnn::Tensor* scale,
         const ttnn::Tensor& xs,
         std::span<const ttnn::Tensor> ws,
         std::span<const ttnn::Tensor> outs) const;
@@ -189,7 +206,9 @@ private:
     std::string name_;
     std::vector<Binding> bindings_;
     std::map<int, std::size_t> layer_binding_;
+    std::map<int, const ttnn::Tensor*> layer_scale_;
     std::optional<std::size_t> default_binding_;
+    const ttnn::Tensor* default_scale_ = nullptr;
     std::optional<tt::tt_metal::MemoryConfig> x_mc_;
     std::uint32_t sharded_width_ = 0;
     ttnn::ComputeKernelConfig compute_;

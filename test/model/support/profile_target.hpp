@@ -91,6 +91,7 @@ struct TargetOptions {
     bool qsa_fused = false;                       // --qsa-fused
     bool qsa_score_fp32 = false;                  // --qsa-score-fp32
     std::optional<std::string> gdn_fuse{};        // --gdn-fuse <val>; nullopt: Config default
+    bool dense_q8_codes = false;                  // --dense-q8-codes
     bool fused_experts = true;                    // --fused-experts / --no-fused-experts
     bool router_fused = true;                     // --router-fused / --no-router-fused
     std::filesystem::path out{};                  // the run directory, for a target's own files

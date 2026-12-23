@@ -140,6 +140,10 @@ bool dense_stream_eligible(std::uint32_t rows, std::uint32_t cols) {
     return rows % dense::kTileDim == 0U && cols % dense::kTileDim == 0U;
 }
 
+bool q8_consumer_wired(std::string_view family) {
+    return family == "gdn_qkv" || family == "gdn_z" || family == "gdn_out" || family == "lm_head";
+}
+
 // Resolves and validates one matrix's plan from its own GgufSet sources and the effective sharded table.
 struct PlanContext {
     const GgufSet* set = nullptr;
@@ -242,6 +246,7 @@ struct PlanContext {
         req.stream_eligible = dense_stream_eligible(rows, cols);
         req.q8_scale_groups_intact = q8_scale_groups_intact;
         req.q8_head_shortlist = q8_head_shortlist;
+        req.q8_consumer_available = options->q8_include_unwired_pages || q8_consumer_wired(family);
         const dense::MatrixConstraints constraints = constraints_for(internal_name);
         req.layout =
             layout ? *layout
