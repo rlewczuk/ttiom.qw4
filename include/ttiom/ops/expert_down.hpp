@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/program_descriptors.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/ops/dense_stream.hpp"
@@ -60,6 +61,16 @@ ExpertDownPlan plan_expert_down(
     const DenseStreamDeviceInfo& dev,
     const ExpertDownConfig& cfg = {},
     bool out_l1_sharded = false);
+
+// Builds a standalone ProgramDescriptor for expert_down (reusable for disjoint-core merges such as
+// expert_down_with_shared). Validates inputs and throws std::invalid_argument on mismatch.
+tt::tt_metal::ProgramDescriptor make_expert_down_descriptor(
+    const ttnn::Tensor& h,
+    const ttnn::Tensor& w_down,
+    const ttnn::Tensor& idx,
+    const ttnn::Tensor& out,
+    const ExpertDownConfig& cfg = {},
+    std::optional<ttnn::Tensor> live_rows_table = std::nullopt);
 
 // Column-owning MXFP4 Coded Form down projection with bsfp4 SFPU decode (SFPLUTFP32 via SFPLOADMACRO,
 // forced-exponent unpack, 32-element E8M0 group-split post-matmul scaling, operand swap for exact HiFi2)

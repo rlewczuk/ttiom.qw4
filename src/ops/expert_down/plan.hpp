@@ -64,4 +64,14 @@ constexpr ExpertDownCbLayout expert_down_cb_layout(
     };
 }
 
+// Validates all expert_down tensor and config arguments, returning the validated ExpertDownPlan.
+// Throws std::invalid_argument on any contract violation.
+ExpertDownPlan validate_expert_down_args(
+    const ttnn::Tensor& h,
+    const ttnn::Tensor& w_down,
+    const ttnn::Tensor& idx,
+    const ttnn::Tensor& out,
+    const ExpertDownConfig& cfg,
+    const std::optional<ttnn::Tensor>& live_rows_table);
+
 }  // namespace ttiom::ops::detail

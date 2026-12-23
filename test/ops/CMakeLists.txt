@@ -797,3 +797,27 @@ ttiom_add_test(NAME op_router_proj_host COMMAND test_ops_router_proj --test-suit
 # Device tests: bf16/bfp8_b accuracy vs FP64 and Router, Direct16c L1 == DRAM parity, refdata s1/l1 pick agreement,
 # trace replay with dynamic live_rows_table, program cache reuse, and validation.
 ttiom_add_test(NAME op_router_proj_device COMMAND test_ops_router_proj --test-suite=device LABEL device TIMEOUT 180)
+
+# expert_shared (015-QW4-PERF/MOE/OP-EXPERT-SHARED): fused 16-core Shared Expert (Layout 1) and disjoint-core
+# concurrent expert_down || expert_shared (Layout 2b).
+add_executable(test_ops_expert_shared
+        test_expert_shared.cpp
+)
+
+target_include_directories(test_ops_expert_shared
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_expert_shared
+    PRIVATE
+        ttiom_dense_test_support
+        ttiom_devexp_testkit
+)
+
+# < 1 s, writes nothing.
+ttiom_add_test(NAME op_expert_shared_host COMMAND test_ops_expert_shared --test-suite=host LABEL host)
+# Device tests: bf16/bfp8_b vs FP64 and SharedExpert baseline, M_live in {1, 2, 4}, Direct16c L1 == DRAM == Layout 2b
+# bitwise parity, G in {8, 32}, trace replay, program-cache reuse, and validation.
+ttiom_add_test(NAME op_expert_shared_device COMMAND test_ops_expert_shared --test-suite=device LABEL device
+               TIMEOUT 180)

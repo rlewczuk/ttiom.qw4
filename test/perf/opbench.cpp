@@ -115,6 +115,7 @@
 #include "ttiom/ops/expert_gate_up.hpp"
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/expert_down.hpp"
+#include "ttiom/ops/expert_shared.hpp"
 #include "ttiom/ops/route_topk.hpp"
 #include "ttiom/ops/router_proj.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
@@ -7289,6 +7290,158 @@ void add_expert_down(Table& t) {
     }
 }
 
+void add_expert_shared(Table& t) {
+    constexpr std::uint32_t kH = ttiom::ops::kExpertSharedK;
+    constexpr std::uint32_t kI = ttiom::ops::kExpertSharedInter;
+
+    const auto make_packed_zeros = [](ttnn::MeshDevice& d, std::uint32_t k, std::uint32_t n, DataType dt) {
+        const auto info = ttiom::ops::dense_stream_device_info(d);
+        const auto plan =
+            ttiom::ops::plan_dense_stream(k, n, info, ttiom::ops::DenseStreamConfig{}, DataType::BFLOAT16, dt);
+        const MemoryConfig w_mc = ttiom::ops::weight_memory_config(plan, d);
+        return ttnn::zeros(
+            ttnn::Shape({1U, 1U, plan.nt_per_bank * 32U, plan.banks * plan.k}), dt, Layout::TILE, std::ref(d), w_mc);
+    };
+
+    for (const bool bfp8 : {false, true}) {
+        const DataType w_dt = bfp8 ? DataType::BFLOAT8_B : DataType::BFLOAT16;
+        const char* dt_tag = bfp8 ? "bfp8" : "bf16";
+        const double tile_bytes = bfp8 ? 1088.0 : 2048.0;
+        const double shared_bytes = 3.0 * double((kH / 32U) * (kI / 32U)) * tile_bytes;
+
+        for (const std::uint32_t m_live : {1U, 4U}) {
+            for (const bool l1 : {true, false}) {
+                const char* mem_tag = l1 ? "l1" : "dram";
+                const auto make = [=](ttnn::MeshDevice& d) {
+                    const auto info = ttiom::ops::dense_stream_device_info(d);
+                    const MemoryConfig x_mc =
+                        l1 ? ttiom::ops::gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16)
+                           : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+                    const MemoryConfig out_mc =
+                        l1 ? ttiom::ops::gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32)
+                           : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+                    const Tensor x =
+                        ttnn::zeros(ttnn::Shape({1U, 1U, R, kH}), DataType::BFLOAT16, Layout::TILE, std::ref(d), x_mc);
+                    const Tensor out =
+                        ttnn::zeros(ttnn::Shape({1U, 1U, R, kH}), DataType::FLOAT32, Layout::TILE, std::ref(d), out_mc);
+                    const Tensor w_gate = make_packed_zeros(d, kH, kI, w_dt);
+                    const Tensor w_up = make_packed_zeros(d, kH, kI, w_dt);
+                    const Tensor w_down = make_packed_zeros(d, kI, kH, w_dt);
+                    const Tensor gate = zeros(d, {1U, 1U, R, 1U}, DataType::FLOAT32);
+                    const Tensor live = Tensor::from_vector(
+                        std::vector<std::uint32_t>{m_live}, mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U}), &d);
+                    const ttiom::ops::ExpertSharedConfig cfg{.m_live = m_live};
+                    return Case{
+                        .run = [=] { ttiom::ops::expert_shared(x, w_gate, w_up, w_down, gate, out, cfg, live); }};
+                };
+                t.push_back({std::format("expert_shared/{}-m{}-{}", dt_tag, m_live, mem_tag), 40, shared_bytes, make});
+            }
+        }
+    }
+}
+
+void add_expert_down_with_shared(Table& t) {
+    constexpr std::uint32_t kH = ttiom::ops::kExpertSharedK;
+    constexpr std::uint32_t kI = ttiom::ops::kExpertSharedInter;
+    constexpr std::uint32_t kS = 256U;
+    constexpr std::uint32_t kP = (kH / 32U) * (kI / 64U);
+
+    const auto make_packed_zeros = [](ttnn::MeshDevice& d, std::uint32_t k, std::uint32_t n, DataType dt) {
+        const auto info = ttiom::ops::dense_stream_device_info(d);
+        const auto plan =
+            ttiom::ops::plan_dense_stream(k, n, info, ttiom::ops::DenseStreamConfig{}, DataType::BFLOAT16, dt);
+        const MemoryConfig w_mc = ttiom::ops::weight_memory_config(plan, d);
+        return ttnn::zeros(
+            ttnn::Shape({1U, 1U, plan.nt_per_bank * 32U, plan.banks * plan.k}), dt, Layout::TILE, std::ref(d), w_mc);
+    };
+
+    const auto make_idx_ring = [](ttnn::MeshDevice& d, std::uint32_t g, std::uint32_t copies) {
+        std::vector<Tensor> idxs;
+        idxs.reserve(copies);
+        const std::uint32_t stride = kS / g;
+        for (std::uint32_t c = 0U; c < copies; ++c) {
+            std::vector<std::uint16_t> idx_u16(g);
+            for (std::uint32_t i = 0U; i < g; ++i) {
+                idx_u16[i] = static_cast<std::uint16_t>(((i * stride) + c) % kS);
+            }
+            idxs.push_back(
+                Tensor::from_vector(idx_u16, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1U, 1U, 1U, g}), &d));
+        }
+        return idxs;
+    };
+
+    for (const bool bfp8 : {false, true}) {
+        const DataType w_dt = bfp8 ? DataType::BFLOAT8_B : DataType::BFLOAT16;
+        const char* dt_tag = bfp8 ? "bfp8" : "bf16";
+        const double tile_bytes = bfp8 ? 1088.0 : 2048.0;
+        const double shared_bytes = 3.0 * double((kH / 32U) * (kI / 32U)) * tile_bytes;
+
+        for (const std::uint32_t g : {8U, 32U}) {
+            const double down_bytes = double(g) * double(kP) * double(ttiom::ops::kExpertDownCodedPageBytes);
+            const int reps = (g == 8U) ? 40 : 20;
+            for (const std::uint32_t m_live : {1U, 4U}) {
+                for (const bool l1 : {true, false}) {
+                    const char* mem_tag = l1 ? "l1" : "dram";
+                    const auto make = [=](ttnn::MeshDevice& d) {
+                        const auto info = ttiom::ops::dense_stream_device_info(d);
+                        const MemoryConfig x_mc =
+                            l1 ? ttiom::ops::gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16)
+                               : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+                        const MemoryConfig out_mc =
+                            l1 ? ttiom::ops::gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32)
+                               : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+                        const Tensor w_routed = ttnn::create_device_tensor(
+                            mx_spec(
+                                DataType::UINT32,
+                                Layout::ROW_MAJOR,
+                                {1U, kS, kP, ttiom::ops::kExpertDownCodedPageWords}),
+                            &d);
+                        const Tensor h = zeros(d, {1U, g, R, kI}, DataType::BFLOAT16);
+                        const std::vector<Tensor> idxs = make_idx_ring(d, g, (g == 8U) ? 8U : 4U);
+                        const Tensor routed_out = ttnn::zeros(
+                            ttnn::Shape({1U, 1U, R, kH}), DataType::FLOAT32, Layout::TILE, std::ref(d), out_mc);
+                        const Tensor x = ttnn::zeros(
+                            ttnn::Shape({1U, 1U, R, kH}), DataType::BFLOAT16, Layout::TILE, std::ref(d), x_mc);
+                        const Tensor shared_out = ttnn::zeros(
+                            ttnn::Shape({1U, 1U, R, kH}), DataType::FLOAT32, Layout::TILE, std::ref(d), out_mc);
+                        const Tensor w_gate = make_packed_zeros(d, kH, kI, w_dt);
+                        const Tensor w_up = make_packed_zeros(d, kH, kI, w_dt);
+                        const Tensor w_down = make_packed_zeros(d, kI, kH, w_dt);
+                        const Tensor gate = zeros(d, {1U, 1U, R, 1U}, DataType::FLOAT32);
+                        const Tensor live = Tensor::from_vector(
+                            std::vector<std::uint32_t>{m_live}, mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U}), &d);
+                        const ttiom::ops::ExpertDownConfig down_cfg{.m_live = m_live};
+                        const ttiom::ops::ExpertSharedConfig shared_cfg{.m_live = m_live};
+                        const auto step = std::make_shared<std::size_t>(0);
+                        return Case{.run = [=] {
+                            const Tensor& idx = idxs[(*step)++ % idxs.size()];
+                            ttiom::ops::expert_down_with_shared(
+                                h,
+                                w_routed,
+                                idx,
+                                routed_out,
+                                x,
+                                w_gate,
+                                w_up,
+                                w_down,
+                                gate,
+                                shared_out,
+                                down_cfg,
+                                shared_cfg,
+                                live);
+                        }};
+                    };
+                    t.push_back(
+                        {std::format("expert_down_with_shared/{}-g{}-m{}-{}", dt_tag, g, m_live, mem_tag),
+                         reps,
+                         down_bytes + shared_bytes,
+                         make});
+                }
+            }
+        }
+    }
+}
+
 void add_route_topk(Table& t) {
     using ttiom::ops::route_topk;
     using ttiom::ops::RouteTopkBTable;
@@ -7441,6 +7594,8 @@ Table benches() {
     add_bfp4_expert_down(t);
     add_bfp4_expert_gate_up(t);
     add_expert_down(t);
+    add_expert_shared(t);
+    add_expert_down_with_shared(t);
     add_expert_gate_up(t);
     add_qsa_attention(t);
     add_gdn_step(t);
