@@ -67,6 +67,7 @@
 #include "ttiom/dense/layer_recipe.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/perf/breakdown.hpp"
 
 using ttiom::GgufSet;
@@ -113,12 +114,25 @@ const GgufSet& model() {
     return set;
 }
 
+bool shared_bank_order_default() {
+    const qwen4::Qwen4Args args = qwen4::Qwen4Args::from_gguf(model());
+    const ttiom::dense::ds::Device facts = ttiom::dense::ds::device_facts(device());
+    return Config{}.shared_expert_layout != "off" && args.hidden_size == 2048 &&
+           args.shared_expert_intermediate_size == 512 && facts.banks == 8U;
+}
+
 const GgufUploadPlan& qwen4_plan() {
     static const GgufUploadPlan plan = [] {
+        const qwen4::Qwen4Args args = qwen4::Qwen4Args::from_gguf(model());
+        const ttiom::dense::ds::Device facts = ttiom::dense::ds::device_facts(device());
         qwen4::GgufPlanOptions opts;
+        opts.dram_banks = facts.banks;
+        opts.dram_cores = facts.cores;
+        opts.dense_stream_device = ttiom::ops::dense_stream_device_info(device());
         opts.precision = qwen4::Precision{};  // identity_recipe opens with Precision{} (bf16)
-        opts.policy.stream = ttiom::dense::Config{}.dense_stream;
-        return qwen4::qwen4_gguf_plan(model(), qwen4::Qwen4Args::from_gguf(model()), /*engram=*/true, opts);
+        opts.policy.stream = Config{}.dense_stream;
+        opts.shared_expert_bank_order = shared_bank_order_default();
+        return qwen4::qwen4_gguf_plan(model(), args, /*engram=*/true, opts);
     }();
     return plan;
 }
@@ -133,7 +147,14 @@ const GgufTensorSpec& plan_spec(std::string_view name) {
     throw std::out_of_range(std::string(name));
 }
 
-auto qwen4_table() { return qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16); }
+auto qwen4_table() {
+    return qwen4::dram_sharded_table_for(
+        ttnn::DataType::BFLOAT16,
+        /*gr_fused=*/false,
+        /*gdn_proj=*/true,
+        /*qsa_fused=*/false,
+        /*shared_bank_order=*/shared_bank_order_default());
+}
 
 // Local stub StatePart: records resets without allocating device KV buffers.
 class RecordingStatePart : public qwen4::StatePart {
@@ -833,7 +854,7 @@ TEST_CASE("open uploads exactly the dense tensors of the chosen layers, every pa
     check_open_uploads(true);
 }
 
-TEST_CASE("ds::Linear at a 256-row chunk: in_proj_z and shared_expert.gate_proj as interleaved linear") {
+TEST_CASE("ds::Linear at a 256-row chunk: in_proj_z and self_attn.v_proj as interleaved linear") {
     namespace ds = ttiom::dense::ds;
     Shared& s = shared();
     const auto& weights = identity_recipe(*s.stack).weights();
@@ -842,9 +863,14 @@ TEST_CASE("ds::Linear at a 256-row chunk: in_proj_z and shared_expert.gate_proj 
     const auto host = [](const ttnn::Tensor& t) {
         return ttnn::to_layout(ttnn::typecast(t, ttnn::DataType::FLOAT32), ttnn::Layout::ROW_MAJOR).to_vector<float>();
     };
-    for (const char* name : {"linear_attn.in_proj_z.weight", "mlp.shared_expert.gate_proj.weight"}) {
+    constexpr std::pair<int, const char*> kTargets[] = {
+        {0, "linear_attn.in_proj_z.weight"},
+        {3, "self_attn.v_proj.weight"},
+    };
+    for (const auto& [layer, name] : kTargets) {
+        CAPTURE(layer);
         CAPTURE(name);
-        const ttnn::Tensor& w = weights.at(0, name);
+        const ttnn::Tensor& w = weights.at(layer, name);
         const std::uint32_t K = w.logical_shape()[-2], N = w.logical_shape()[-1];
         std::vector<float> v(std::size_t{kRows} * K);
         std::uint32_t z = 12345;
