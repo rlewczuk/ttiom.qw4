@@ -456,18 +456,19 @@ TEST_CASE("gr_pack_288: in-place 288-col pack, exact bitwise gr_down/gr_up_mix, 
         return std::pair{std::move(recipe), report};
     };
 
-    // 1. Unfused fallback when gr_fused=true but hc is absent from qwen4.fp32.
+    // 1. Unfused fallback when gr_fused=true but hc is absent from qwen4.fp32 (already loaded by gr()).
     {
-        auto [no_hc_recipe, no_hc_report] = load_one(/*gr_fused=*/true, /*hc_fp32=*/false);
-        CHECK_FALSE(no_hc_recipe->gr_fused());
+        const Gr& no_hc = gr();
+        CHECK(no_hc.config.gr_fused);
+        CHECK_FALSE(no_hc.recipe->gr_fused());
         CHECK(
-            no_hc_recipe->weights().at(0, "attn_hyper_connection.down_inject.weight").buffer()->size() ==
+            no_hc.recipe->weights().at(0, "attn_hyper_connection.down_inject.weight").buffer()->size() ==
             kUnfusedDownBytes);
-        CHECK_FALSE(no_hc_recipe->weights()
+        CHECK_FALSE(no_hc.recipe->weights()
                         .at(0, "attn_hyper_connection.input_mix_weight_up.weight")
                         .memory_config()
                         .is_sharded());
-        CHECK(no_hc_report.gr_down_bytes_per_site == kUnfusedDownBytes);
+        CHECK(no_hc.report.gr_down_bytes_per_site == kUnfusedDownBytes);
     }
 
     // 2. Load unfused (gr_fused=false, hc=true) and fused (gr_fused=true, hc=true) for direct comparison.

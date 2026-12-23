@@ -34,8 +34,10 @@
 #include "full_stack.hpp"
 #include "model/dense/pending_row.hpp"
 #include "model/dense/qsa_state.hpp"
+#include "model/dense/recipe.hpp"
 #include "model/kv_layout.hpp"
 #include "qsa_state_io.hpp"
+#include "test_paths.hpp"
 #include "transients.hpp"
 #include "ttiom/dense/drafter.hpp"
 #include "ttiom/loader/gguf_set.hpp"
@@ -197,9 +199,20 @@ void release_shared_fill() { shared_fill_slot().reset(); }
 }  // namespace
 
 TEST_CASE("drafter prefill device: drafter_fill true without Drafter throws invalid_argument") {
+    const GgufSet gguf(ttiom::test::require_path("TTIOM_MODEL"));
+    ttiom::dense::Config cfg;
+    cfg.sessions = 1;
+    cfg.context_length = 1024;
+    cfg.chunk_tokens = 64;
+    cfg.drafter_fill = true;
+    auto recipe = std::make_unique<q::Recipe>(
+        gguf,
+        cfg,
+        q::Precision{},
+        q::RecipeOptions{.layers = std::vector<int>{}, .top = false, .allocate_state = false});
+    tq::ZeroMoe moe;
     CHECK_THROWS_AS(
-        tq::FullStack(tq::FullStackOptions{
-            .sessions = 1, .context_length = 1024, .chunk_tokens = 64, .drafter = nullptr, .drafter_fill = true}),
+        ttiom::dense::LayerStack::open(td::device(), gguf, cfg, std::move(recipe), moe, nullptr),
         std::invalid_argument);
 }
 

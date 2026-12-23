@@ -97,12 +97,15 @@ target_link_libraries(test_drafter_device
         ttiom_dense_test_support
         ttiom_test_main
 )
-# qwen4_drafter_device default cases over 10 s: the three DRAFTER-FAST cases share one FastDrafterFixture (a fresh
-# 40-layer FullStack open, 27.3 s) and are mutually exclusive with SharedDrafter:
-#  - "fast path sequences match host bitwise...": 28.1 s (load 1.7, ttb1, 2026-12-22) — it pays the 27.3 s open and
-#    the Drafter forward needs the full model + Drafter weights, so this cannot be smaller; the fixture is reused;
-#  - "fast path skips staging readbacks...": 0.7 s; "fast path keeps multi-head and draft=false...": 0.3 s.
-# Whole entry 63.3 s quiet (v-001 recorded 80.6 s loaded).
+# qwen4_drafter_device default cases over 10 s:
+#  - "prefix head matches full-head argmax...": 10.1 s (load 1.20 -> 1.46, io full avg60 0.23 -> 0.16, ttb1,
+#    2026-12-23) — opens the prefix-head FullStack (4.9 s), closes it, then opens the single SharedDrafter FullStack
+#    (5.0 s, reused by the next 6 cases) so the two cannot overlap in L1;
+#  - "fast path sequences match host bitwise...": 27.1 s (load 1.20 -> 1.46, ttb1, 2026-12-23) — pays the single
+#    FastDrafterFixture 40-layer FullStack + 256-expert DrafterExperts open (~26.3 s), reused by the 2 fast-path
+#    cases (0.7 s, 0.2 s) and Usage Profile row 40 (0.05 s).
+# Whole entry 55 s quiet (reduced from 64.4 s by eliminating the duplicate SharedDrafter open and reusing
+# FastDrafterFixture for Usage Profile row 40).
 ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device LABEL device NEEDS TTIOM_MODEL)
 
 # DRAFTER-PREFILL default device tests (fixture-sized chunk_tokens=64, sweep_tokens=256, sessions=2, <= 90 s):
