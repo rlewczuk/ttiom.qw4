@@ -198,6 +198,7 @@ struct MiniCfg {
     bool add_nextn = false;     // a Drafter layer 2: a byte copy of QSA layer 1, its experts and nextn.*
     bool drafter_only = false;  // with add_nextn: llama.cpp's MTP-only layout (token_embd, output, blk.2.* only)
     Type linear_type = Type::BF16;
+    bool all_dense_use_linear_type = false;
     bool bad_ssm_a = false;
     bool inject_nan = false;
 };
@@ -301,21 +302,29 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
         }
     }
 
+    auto add_dense = [&](std::string name, std::uint32_t K, std::uint32_t N, const std::vector<float>& vals) {
+        if (cfg.all_dense_use_linear_type) {
+            add_linear(std::move(name), K, N, vals);
+        } else {
+            w.add_tensor(std::move(name), Type::BF16, {K, N}, pack_bf16(vals));
+        }
+    };
+
     // Top HC mixer (not in an MTP-only file).
     if (!cfg.drafter_only) {
         std::vector<float> out_norm(MiniCfg::K_hc, 1.5f);  // +1 folded -> -1 gives 0.5f
         out_norm[0] = 1.0f;                                // -1 gives +0.0f
         w.add_tensor("output_hc_norm.weight", Type::F32, {MiniCfg::hidden, MiniCfg::hc_count}, pack_f32(out_norm));
-        w.add_tensor(
+        add_dense(
             "output_hc_down.weight",
-            Type::BF16,
-            {MiniCfg::K_hc, MiniCfg::hc_lowrank},
-            pack_bf16(seq_vals(std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc)));
-        w.add_tensor(
+            MiniCfg::K_hc,
+            MiniCfg::hc_lowrank,
+            seq_vals(std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc));
+        add_dense(
             "output_hc_up.weight",
-            Type::BF16,
-            {MiniCfg::hc_lowrank, MiniCfg::K_hc},
-            pack_bf16(seq_vals(std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank)));
+            MiniCfg::hc_lowrank,
+            MiniCfg::K_hc,
+            seq_vals(std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank));
     }
 
     for (std::uint32_t L = cfg.drafter_only ? 2U : 0U; L < 2U + nextn; ++L) {
@@ -340,21 +349,19 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
                 }
             }
             if (cfg.fused) {
-                w.add_tensor(blk + tag + "_down_inject.weight", Type::BF16, {MiniCfg::K_hc, n_di}, pack_bf16(di));
+                add_dense(blk + tag + "_down_inject.weight", MiniCfg::K_hc, n_di, di);
             } else {
                 const std::vector<float> down(
                     di.begin(), di.begin() + (std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc));
                 const std::vector<float> inj(di.begin() + (std::size_t{MiniCfg::hc_lowrank} * MiniCfg::K_hc), di.end());
-                w.add_tensor(
-                    blk + tag + "_down.weight", Type::BF16, {MiniCfg::K_hc, MiniCfg::hc_lowrank}, pack_bf16(down));
-                w.add_tensor(
-                    blk + tag + "_inject.weight", Type::BF16, {MiniCfg::K_hc, MiniCfg::hc_count}, pack_bf16(inj));
+                add_dense(blk + tag + "_down.weight", MiniCfg::K_hc, MiniCfg::hc_lowrank, down);
+                add_dense(blk + tag + "_inject.weight", MiniCfg::K_hc, MiniCfg::hc_count, inj);
             }
-            w.add_tensor(
+            add_dense(
                 blk + tag + "_up.weight",
-                Type::BF16,
-                {MiniCfg::hc_lowrank, MiniCfg::K_hc},
-                pack_bf16(seq_vals(std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank)));
+                MiniCfg::hc_lowrank,
+                MiniCfg::K_hc,
+                seq_vals(std::size_t{MiniCfg::K_hc} * MiniCfg::hc_lowrank));
         }
 
         // Router & shared expert.
@@ -375,11 +382,11 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
             MiniCfg::hidden,
             MiniCfg::shared_inter,
             seq_vals(std::size_t{MiniCfg::shared_inter} * MiniCfg::hidden));
-        w.add_tensor(
+        add_dense(
             blk + "ffn_down_shexp.weight",
-            Type::BF16,
-            {MiniCfg::shared_inter, MiniCfg::hidden},
-            pack_bf16(seq_vals(std::size_t{MiniCfg::hidden} * MiniCfg::shared_inter)));
+            MiniCfg::shared_inter,
+            MiniCfg::hidden,
+            seq_vals(std::size_t{MiniCfg::hidden} * MiniCfg::shared_inter));
 
         if (L == 0U) {
             // GDN layer 0.
@@ -412,14 +419,10 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
             if (cfg.fused) {
                 std::vector<float> qkvg = qkv;
                 qkvg.insert(qkvg.end(), gate.begin(), gate.end());
-                w.add_tensor(
-                    blk + "attn_qkv_gate.weight",
-                    Type::BF16,
-                    {MiniCfg::hidden, MiniCfg::qkv_dim + MiniCfg::v_dim},
-                    pack_bf16(qkvg));
+                add_dense(blk + "attn_qkv_gate.weight", MiniCfg::hidden, MiniCfg::qkv_dim + MiniCfg::v_dim, qkvg);
             } else {
-                w.add_tensor(blk + "attn_qkv.weight", Type::BF16, {MiniCfg::hidden, MiniCfg::qkv_dim}, pack_bf16(qkv));
-                w.add_tensor(blk + "attn_gate.weight", Type::BF16, {MiniCfg::hidden, MiniCfg::v_dim}, pack_bf16(gate));
+                add_dense(blk + "attn_qkv.weight", MiniCfg::hidden, MiniCfg::qkv_dim, qkv);
+                add_dense(blk + "attn_gate.weight", MiniCfg::hidden, MiniCfg::v_dim, gate);
             }
 
             // ssm_conv1d: [T=4, qkv_dim=128] channel-major.
@@ -485,7 +488,7 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
                     }
                 }
             }
-            w.add_tensor(blk + "ssm_out.weight", Type::BF16, {MiniCfg::v_dim, MiniCfg::hidden}, pack_bf16(ssm_out));
+            add_dense(blk + "ssm_out.weight", MiniCfg::v_dim, MiniCfg::hidden, ssm_out);
         } else {
             // QSA layer 1.
             // q: [nh=2, 2*hd=64], row value = head*100 + local_row (0..31 q, 32..63 gate).
@@ -515,18 +518,17 @@ void write_mini_qwen4(const fs::path& path, const MiniCfg& cfg) {
                 std::vector<float> qkv = q;
                 qkv.insert(qkv.end(), k.begin(), k.end());
                 qkv.insert(qkv.end(), v.begin(), v.end());
-                w.add_tensor(
-                    blk + "attn_qkv.weight", Type::BF16, {MiniCfg::hidden, q_rows + (2U * kv_rows)}, pack_bf16(qkv));
+                add_dense(blk + "attn_qkv.weight", MiniCfg::hidden, q_rows + (2U * kv_rows), qkv);
             } else {
-                w.add_tensor(blk + "attn_q.weight", Type::BF16, {MiniCfg::hidden, q_rows}, pack_bf16(q));
-                w.add_tensor(blk + "attn_k.weight", Type::BF16, {MiniCfg::hidden, kv_rows}, pack_bf16(k));
-                w.add_tensor(blk + "attn_v.weight", Type::BF16, {MiniCfg::hidden, kv_rows}, pack_bf16(v));
+                add_dense(blk + "attn_q.weight", MiniCfg::hidden, q_rows, q);
+                add_dense(blk + "attn_k.weight", MiniCfg::hidden, kv_rows, k);
+                add_dense(blk + "attn_v.weight", MiniCfg::hidden, kv_rows, v);
             }
-            w.add_tensor(
+            add_dense(
                 blk + "attn_output.weight",
-                Type::BF16,
-                {MiniCfg::nh * MiniCfg::hd, MiniCfg::hidden},
-                pack_bf16(seq_vals(std::size_t{MiniCfg::hidden} * MiniCfg::nh * MiniCfg::hd)));
+                MiniCfg::nh * MiniCfg::hd,
+                MiniCfg::hidden,
+                seq_vals(std::size_t{MiniCfg::hidden} * MiniCfg::nh * MiniCfg::hd));
 
             // q_norm & k_norm: +1 folded, value[i] = 1.0 + i*0.25 -> after -1: i*0.25, then RoPE-permuted.
             std::vector<float> qn(MiniCfg::hd), kn(MiniCfg::hd);
@@ -1716,10 +1718,11 @@ TEST_CASE("qwen4_gguf_plan: resolved plans for split/fused sources, tied output,
         CHECK(k.fallback_reason.find("qwen4.dense_lossy: bfp8_b producer unavailable") != std::string::npos);
 
         const auto& shared = find_spec(plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan;
-        CHECK(shared.logical == ttiom::dense::LogicalFormat::Bf16);
-        CHECK(shared.storage == ttnn::DataType::BFLOAT16);
+        CHECK(shared.logical == ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(shared.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(shared.layout.kind == ttiom::dense::LayoutKind::BankOrder);
         CHECK(shared.fidelity == ttiom::dense::Fidelity::HiFi4);
-        CHECK(shared.fallback_reason.find("qwen4.dense_lossy: consumer unavailable") != std::string::npos);
+        CHECK(shared.fallback_reason.find("qwen4.dense_lossy") == std::string::npos);
         CHECK(shared.fallback_reason.find("qwen4.dense_reordered") != std::string::npos);
 
         const auto& router = find_spec(plan, "layers.0.mlp.gate.weight").plan;
@@ -1771,13 +1774,17 @@ TEST_CASE("qwen4_gguf_plan: resolved plans for split/fused sources, tied output,
         const auto& tied_head = find_spec(tied_plan, "lm_head.weight").plan;
         CHECK(tied_head.logical == ttiom::dense::LogicalFormat::Bf16);
         CHECK(tied_head.fallback_reason.find("qwen4.dense_q8_codes") == std::string::npos);
-        // Unwired Shared Expert gate_proj falls back with consumer unavailable.
-        CHECK(
-            find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.logical ==
-            ttiom::dense::LogicalFormat::Bf16);
-        CHECK(
-            find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight")
-                .plan.fallback_reason.find("qwen4.dense_q8_codes: consumer unavailable") != std::string::npos);
+        // Shared Expert gate_proj is wired and selects Q8Code when Q8_0.
+        const auto& shared_gate = find_spec(tied_plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan;
+        CHECK(shared_gate.logical == ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(shared_gate.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(shared_gate.layout.kind == ttiom::dense::LayoutKind::BankOrder);
+        CHECK(shared_gate.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(shared_gate.fallback_reason.empty());
+        // Protected shared_expert_gate scalar stays BF16 with no Q8 fallback.
+        const auto& shared_scalar = find_spec(tied_plan, "layers.0.mlp.shared_expert_gate.weight").plan;
+        CHECK(shared_scalar.logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(shared_scalar.fallback_reason.empty());
     }
 
     // AUTO-BFP8 applies only to eligible pre-quantized source types and families, never protected precisions.
@@ -2622,4 +2629,222 @@ TEST_CASE("qwen4_gguf_plan: shared_expert_bank_order packs Backbone in-place, ke
     CHECK(
         find_spec(bad_plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.layout.kind ==
         ttiom::dense::LayoutKind::WidthSharded);
+}
+
+TEST_CASE("qwen4_gguf_plan: Q8-WIRE full 10-family selection, BF16 shared carrier, Drafter, fallbacks and digest") {
+    const ScopedFile q8_file{temp_dir() / "test_qwen4_q8_wire_all.gguf"};
+    const ScopedFile bf16_file{temp_dir() / "test_qwen4_q8_wire_bf16.gguf"};
+
+    MiniCfg q8_cfg;
+    q8_cfg.linear_type = Type::Q8_0;
+    q8_cfg.all_dense_use_linear_type = true;
+    q8_cfg.add_nextn = true;
+    write_mini_qwen4(q8_file.path, q8_cfg);
+
+    MiniCfg bf16_cfg;
+    bf16_cfg.linear_type = Type::BF16;
+    bf16_cfg.add_nextn = true;
+    write_mini_qwen4(bf16_file.path, bf16_cfg);
+
+    const GgufSet q8_set(q8_file.path);
+    const Qwen4Args q8_args = Qwen4Args::from_gguf(q8_set);
+    const GgufSet bf16_set(bf16_file.path);
+    const Qwen4Args bf16_args = Qwen4Args::from_gguf(bf16_set);
+
+    const auto digest_of = [](const GgufUploadPlan& p) {
+        std::vector<ttiom::dense::MatrixPlan> plans;
+        plans.reserve(p.tensors.size());
+        for (const auto& s : p.tensors) {
+            plans.push_back(s.plan);
+        }
+        return ttiom::dense::dense_plan_digest(plans);
+    };
+
+    // 1. All 10 eligible families select Q8Code under dense_q8_codes=true.
+    ttiom::models::qwen4::GgufPlanOptions q8_opts;
+    q8_opts.gr_fused = true;
+    q8_opts.qsa_fused =
+        false;  // MiniCfg has ix_qk width 48 (non-tile-multiple); fused QSA shape is covered in q8_pages
+    q8_opts.dram_banks = 8;
+    q8_opts.policy = ttiom::dense::parse_dense_policy(false, false, false, true, "", "");
+    const GgufUploadPlan q8_plan = qwen4_gguf_plan(q8_set, q8_args, false, q8_opts);
+
+    for (const std::string_view name :
+         {"layers.0.linear_attn.in_proj_qkv.weight",
+          "layers.0.linear_attn.in_proj_z.weight",
+          "lm_head.weight",
+          "layers.0.attn_hyper_connection.down_inject.weight",
+          "layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+          "layers.0.mlp_hyper_connection.down_inject.weight",
+          "layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+          "hyper_connection_mixer.input_mix_weight_down.weight",
+          "hyper_connection_mixer.input_mix_weight_up.weight",
+          "layers.0.mlp.shared_expert.gate_proj.weight",
+          "layers.0.mlp.shared_expert.up_proj.weight",
+          "layers.0.mlp.shared_expert.down_proj.weight",
+          "layers.1.self_attn.q_proj.weight",
+          "layers.1.self_attn.k_proj.weight",
+          "layers.1.self_attn.v_proj.weight",
+          "layers.1.self_attn.o_proj.weight"}) {
+        CAPTURE(name);
+        const GgufTensorSpec& sp = find_spec(q8_plan, name);
+        CHECK(sp.plan.logical == ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(sp.plan.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(sp.plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(sp.plan.fallback_reason.empty());
+        CHECK(sp.q8.has_value());
+    }
+    // MiniCfg has vd=16 (< 32), so GDN out_proj V-head un-reorder splits Q8_0 32-element scale groups.
+    {
+        const GgufTensorSpec& out_proj = find_spec(q8_plan, "layers.0.linear_attn.out_proj.weight");
+        CHECK(out_proj.plan.logical == ttiom::dense::LogicalFormat::Bf16);
+        CHECK(out_proj.plan.fallback_reason.find("split scale groups") != std::string::npos);
+    }
+
+    // Protected families remain non-Q8 with no Q8 fallback reason.
+    for (const char* name :
+         {"layers.0.linear_attn.in_proj_a.weight",
+          "layers.0.linear_attn.in_proj_b.weight",
+          "layers.0.linear_attn.norm.weight",
+          "layers.0.linear_attn.conv1d.weight",
+          "layers.0.mlp.gate.weight",
+          "layers.0.mlp.shared_expert_gate.weight",
+          "layers.1.self_attn.indexer.index_qk_proj.weight",
+          "layers.1.self_attn.q_norm.weight",
+          "layers.1.self_attn.k_norm.weight",
+          "layers.0.attn_hyper_connection.hc_norm.weight"}) {
+        CAPTURE(name);
+        const GgufTensorSpec& sp = find_spec(q8_plan, name);
+        CHECK(sp.plan.logical != ttiom::dense::LogicalFormat::Q8Code);
+        CHECK_FALSE(sp.q8.has_value());
+        CHECK(sp.plan.fallback_reason.find("qwen4.dense_q8_codes") == std::string::npos);
+    }
+
+    // 2. Drafter layers.2.* selects Q8Code for QSA/GR/Shared while mtp.* tops stay legacy.
+    ttiom::models::qwen4::GgufPlanOptions drafter_opts = q8_opts;
+    drafter_opts.role = ttiom::dense::MatrixRole::Drafter;
+    const GgufUploadPlan drafter_plan = qwen4_drafter_plan(q8_set, q8_args, 2, drafter_opts);
+    for (const char* name :
+         {"layers.2.attn_hyper_connection.down_inject.weight",
+          "layers.2.attn_hyper_connection.input_mix_weight_up.weight",
+          "layers.2.mlp_hyper_connection.down_inject.weight",
+          "layers.2.mlp_hyper_connection.input_mix_weight_up.weight",
+          "layers.2.self_attn.q_proj.weight",
+          "layers.2.self_attn.k_proj.weight",
+          "layers.2.self_attn.v_proj.weight",
+          "layers.2.self_attn.o_proj.weight",
+          "layers.2.mlp.shared_expert.gate_proj.weight",
+          "layers.2.mlp.shared_expert.up_proj.weight",
+          "layers.2.mlp.shared_expert.down_proj.weight"}) {
+        CAPTURE(name);
+        const GgufTensorSpec& sp = find_spec(drafter_plan, name);
+        CHECK(sp.plan.logical == ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(sp.q8.has_value());
+        CHECK(sp.plan.fallback_reason.empty());
+    }
+    for (const char* name :
+         {"mtp.fc_embedding.weight",
+          "mtp.fc_hidden.weight",
+          "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+          "mtp.hyper_connection_mixer.input_mix_weight_up.weight"}) {
+        CAPTURE(name);
+        const GgufTensorSpec& sp = find_spec(drafter_plan, name);
+        CHECK(sp.plan.logical != ttiom::dense::LogicalFormat::Q8Code);
+        CHECK_FALSE(sp.q8.has_value());
+    }
+
+    // 3. BF16 Shared Expert carrier under dense_lossy=shared works with dense_q8_codes=false, leaving gate scalar BF16.
+    ttiom::models::qwen4::GgufPlanOptions lossy_opts;
+    lossy_opts.dram_banks = 8;
+    lossy_opts.policy = ttiom::dense::parse_dense_policy(false, false, false, false, "shared", "");
+    const GgufUploadPlan lossy_plan = qwen4_gguf_plan(bf16_set, bf16_args, false, lossy_opts);
+    for (const char* name :
+         {"layers.0.mlp.shared_expert.gate_proj.weight",
+          "layers.0.mlp.shared_expert.up_proj.weight",
+          "layers.0.mlp.shared_expert.down_proj.weight"}) {
+        CAPTURE(name);
+        const GgufTensorSpec& sp = find_spec(lossy_plan, name);
+        CHECK(sp.plan.logical == ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(sp.plan.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(sp.plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(sp.plan.fallback_reason.empty());
+        CHECK(sp.q8.has_value());
+        CHECK(sp.q8->fallback_reason_prefix == "qwen4.dense_lossy");
+    }
+    CHECK(
+        find_spec(lossy_plan, "layers.0.mlp.shared_expert_gate.weight").plan.logical ==
+        ttiom::dense::LogicalFormat::Bf16);
+    CHECK(
+        find_spec(lossy_plan, "layers.0.linear_attn.in_proj_qkv.weight").plan.logical ==
+        ttiom::dense::LogicalFormat::Bf16);
+
+    // 4. Fallback on non-HiFi4 gr_hc (precision.hc=false), Q8-off parity with baseline DensePolicy{}, and digest
+    // separation across on, off, and fallback.
+    ttiom::models::qwen4::GgufPlanOptions off_opts = q8_opts;
+    off_opts.policy = ttiom::dense::parse_dense_policy(false, false, false, false, "", "");
+    const GgufUploadPlan off_plan = qwen4_gguf_plan(q8_set, q8_args, false, off_opts);
+
+    ttiom::models::qwen4::GgufPlanOptions default_opts = q8_opts;
+    default_opts.policy = ttiom::dense::DensePolicy{};
+    const GgufUploadPlan default_q8_plan = qwen4_gguf_plan(q8_set, q8_args, false, default_opts);
+    const GgufUploadPlan default_bf16_plan = qwen4_gguf_plan(bf16_set, bf16_args, false, default_opts);
+
+    REQUIRE(off_plan.tensors.size() == default_q8_plan.tensors.size());
+    REQUIRE(off_plan.tensors.size() == default_bf16_plan.tensors.size());
+    for (std::size_t i = 0; i < off_plan.tensors.size(); ++i) {
+        const GgufTensorSpec& off_s = off_plan.tensors[i];
+        const GgufTensorSpec& def_s = default_q8_plan.tensors[i];
+        const GgufTensorSpec& bf16_s = default_bf16_plan.tensors[i];
+        CAPTURE(off_s.internal_name);
+        CHECK(off_s.internal_name == def_s.internal_name);
+        CHECK(off_s.internal_name == bf16_s.internal_name);
+        CHECK_FALSE(off_s.q8.has_value());
+        CHECK(off_s.plan.logical != ttiom::dense::LogicalFormat::Q8Code);
+        for (const auto* ref : {&def_s.plan, &bf16_s.plan}) {
+            CHECK(off_s.plan.logical == ref->logical);
+            CHECK(off_s.plan.storage == ref->storage);
+            CHECK(off_s.plan.fidelity == ref->fidelity);
+            CHECK(off_s.plan.layout.kind == ref->layout.kind);
+            CHECK(off_s.plan.layout.k_order == ref->layout.k_order);
+            CHECK(off_s.plan.layout.padded_rows == ref->layout.padded_rows);
+            CHECK(off_s.plan.layout.padded_cols == ref->layout.padded_cols);
+            CHECK(off_s.plan.padded_bytes == ref->padded_bytes);
+            CHECK(off_s.plan.fallback_reason == ref->fallback_reason);
+        }
+    }
+    for (const std::string_view name :
+         {"layers.0.linear_attn.in_proj_qkv.weight",
+          "layers.0.attn_hyper_connection.down_inject.weight",
+          "layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+          "layers.0.mlp.shared_expert.gate_proj.weight",
+          "layers.1.self_attn.q_proj.weight",
+          "layers.1.self_attn.o_proj.weight",
+          "lm_head.weight"}) {
+        CAPTURE(name);
+        const GgufTensorSpec& off_s = find_spec(off_plan, name);
+        const GgufTensorSpec& def_s = find_spec(default_q8_plan, name);
+        const std::uint32_t padded_cols =
+            off_s.plan.layout.padded_cols > 0U ? off_s.plan.layout.padded_cols : off_s.cols;
+        std::vector<std::byte> off_pages, def_pages;
+        off_s.produce_pages(q8_set, 0U, padded_cols, off_pages);
+        def_s.produce_pages(q8_set, 0U, padded_cols, def_pages);
+        CHECK(off_pages == def_pages);
+    }
+
+    ttiom::models::qwen4::GgufPlanOptions fb_opts = q8_opts;
+    fb_opts.gr_fused = false;
+    fb_opts.precision.hc = false;
+    const GgufUploadPlan fb_plan = qwen4_gguf_plan(q8_set, q8_args, false, fb_opts);
+    const auto& hc_fb = find_spec(fb_plan, "layers.0.attn_hyper_connection.down_inject.weight").plan;
+    CHECK(hc_fb.logical == ttiom::dense::LogicalFormat::Bf16);
+    CHECK(hc_fb.fallback_reason.find("qwen4.dense_q8_codes: fidelity hifi2 is not hifi4") != std::string::npos);
+
+    const ttiom::Checksum d_on = digest_of(q8_plan);
+    const ttiom::Checksum d_off = digest_of(off_plan);
+    const ttiom::Checksum d_default_bf16 = digest_of(default_bf16_plan);
+    const ttiom::Checksum d_fb = digest_of(fb_plan);
+    CHECK(d_off == d_default_bf16);
+    CHECK(d_on != d_off);
+    CHECK(d_on != d_fb);
+    CHECK(d_off != d_fb);
 }

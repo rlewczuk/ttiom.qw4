@@ -9,9 +9,12 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -22,25 +25,35 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
 #include "alloc_check.hpp"
 #include "dense/metrics.hpp"
 #include "dense/sampling.hpp"  // SampleReads, for head.sample
+#include "dense/tilize.hpp"
 #include "device_fixture.hpp"
 #include "driver.hpp"
 #include "gr_cases.hpp"
-#include "model/dense/program.hpp"
 #include "model/bounds.hpp"
 #include "model/ceiling_report.hpp"
+#include "model/dense/dram_sharded_table.hpp"
+#include "model/dense/gguf_weights.hpp"
+#include "model/dense/gr.hpp"
+#include "model/dense/program.hpp"
 #include "model/golden.hpp"
+#include "q8_reference.hpp"
 #include "temp_dir.hpp"
+#include "ttiom/loader/io.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace {
 
@@ -1715,7 +1728,1181 @@ TEST_CASE("GR handoff: shared_expert_layout=fused opts in shared_expert_reads_l1
     CHECK(std::all_of(shared_y_dram.begin(), shared_y_dram.begin() + t::kDim, [](float v) { return v == kSentinel; }));
 }
 
+TEST_CASE("GR Q8Code: fused, standalone, deferred fallback, mixed layers, 256x8192 oracle, modes and trace") {
+    namespace trace = ttnn::operations::trace;
+    const ttiom::GgufSet& dummy_set = fast().gguf();
+    q::Qwen4Args args = q::Qwen4Args::from_gguf(dummy_set);
+    args.num_hidden_layers = 2;
+    args.engram_layers.clear();  // layer 1 is non-Engram so FusedGrWriteFfn(0) chains directly to layer 1
+    args.qsa_layers = {1};
+
+    static constexpr std::uint32_t kHidden = 2048U;
+    static constexpr std::uint32_t kStreams = 4U;
+    static constexpr std::uint32_t kHc = kHidden * kStreams;  // 8192
+    static constexpr std::uint32_t kLow = 256U;
+    static constexpr std::uint32_t kFusedDiN = 288U;
+    static constexpr std::uint32_t kUnfusedDiN = kLow + (kStreams * 32U);  // 384
+    static constexpr std::uint32_t kBanks = 8U;
+    const ttiom::dense::Config dummy_cfg{};
+
+    const auto make_q8_raw = [](std::uint32_t k, std::uint32_t n, std::uint32_t seed) {
+        const std::uint32_t kt = k / 32U;
+        std::vector<std::byte> raw(std::size_t{n} * kt * ttiom::ops::kQ8BlockBytes, std::byte{0});
+        for (std::uint32_t col = 0; col < n; ++col) {
+            for (std::uint32_t b = 0; b < kt; ++b) {
+                const std::size_t idx = (std::size_t{col} * kt) + b;
+                std::byte* blk = raw.data() + (idx * ttiom::ops::kQ8BlockBytes);
+                // Distinct per-block scales so any scale misbinding fails immediately.
+                const float d_val = 0.001953125f * static_cast<float>(1U + (((col * 7U) + (b * 3U) + seed) % 17U));
+                const std::uint16_t d_bits = ttiom::ops::q8_narrow_binary16_rne(d_val);
+                blk[0] = static_cast<std::byte>(d_bits & 0xFFU);
+                blk[1] = static_cast<std::byte>((d_bits >> 8U) & 0xFFU);
+                for (std::uint32_t i = 0; i < 32U; ++i) {
+                    const int qv = static_cast<int>(((idx * 13U) + (i * 5U) + (seed * 11U)) % 255U) - 127;
+                    blk[2U + i] = static_cast<std::byte>(static_cast<std::uint8_t>(static_cast<std::int8_t>(qv)));
+                }
+            }
+        }
+        return raw;
+    };
+
+    const auto dequant_q8_f32 = [](std::span<const std::byte> raw, std::uint32_t k, std::uint32_t n) {
+        const std::uint32_t kt = k / 32U;
+        std::vector<float> out(std::size_t{n} * k);
+        for (std::uint32_t col = 0; col < n; ++col) {
+            for (std::uint32_t b = 0; b < kt; ++b) {
+                const std::byte* blk = raw.data() + (((std::size_t{col} * kt) + b) * ttiom::ops::kQ8BlockBytes);
+                const std::uint16_t d_bits = static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(blk[0])) |
+                                             (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(blk[1])) << 8U);
+                const float d = ttiom::ops::q8_widen_binary16(d_bits);
+                for (std::uint32_t i = 0; i < 32U; ++i) {
+                    const int qv = static_cast<std::int8_t>(std::to_integer<std::uint8_t>(blk[2U + i]));
+                    out[(std::size_t{col} * k) + (b * 32U) + i] = d * static_cast<float>(qv);
+                }
+            }
+        }
+        return out;
+    };
+
+    // Expand [lowrank + 4] raw Q8 blocks to either fused [288] (0..259 valid, 260..287 zero)
+    // or unfused [384] (0..255 down, 256+32*s inject, rest zero).
+    const auto expand_di_q8 = [&](std::span<const std::byte> compact, bool fused_layout) {
+        const std::size_t rb = std::size_t{kHc / 32U} * ttiom::ops::kQ8BlockBytes;
+        const std::uint32_t n_out = fused_layout ? kFusedDiN : kUnfusedDiN;
+        std::vector<std::byte> out(std::size_t{n_out} * rb, std::byte{0});
+        std::memcpy(out.data(), compact.data(), std::size_t{kLow} * rb);
+        for (std::uint32_t s = 0; s < kStreams; ++s) {
+            const std::uint32_t dst_col = fused_layout ? (kLow + s) : (kLow + (s * 32U));
+            std::memcpy(out.data() + (std::size_t{dst_col} * rb), compact.data() + (std::size_t{kLow + s} * rb), rb);
+        }
+        return out;
+    };
+
+    const std::vector<std::byte> raw_l0_attn_di = make_q8_raw(kHc, kLow + kStreams, 1U);
+    const std::vector<std::byte> raw_l0_attn_up = make_q8_raw(kLow, kHc, 3U);
+    const std::vector<std::byte> raw_l0_mlp_di = make_q8_raw(kHc, kLow + kStreams, 5U);
+    const std::vector<std::byte> raw_l0_mlp_up = make_q8_raw(kLow, kHc, 7U);
+    const std::vector<std::byte> raw_l1_attn_di = make_q8_raw(kHc, kLow + kStreams, 11U);
+    const std::vector<std::byte> raw_l1_attn_up = make_q8_raw(kLow, kHc, 13U);
+    const std::vector<std::byte> raw_l1_mlp_di = make_q8_raw(kHc, kLow + kStreams, 17U);
+    const std::vector<std::byte> raw_l1_mlp_up = make_q8_raw(kLow, kHc, 19U);
+    const std::vector<std::byte> raw_final_down = make_q8_raw(kHc, kLow, 23U);
+    const std::vector<std::byte> raw_final_up = make_q8_raw(kLow, kHc, 29U);
+
+    const std::vector<std::byte> norm_bf16 = [&] {
+        std::vector<std::byte> v(std::size_t{kHc} * 2U);
+        for (std::uint32_t i = 0; i < kHc; ++i) {
+            const float val = 0.0625f * static_cast<float>((i % 7U));  // zero-centred norm weight
+            const std::uint16_t h = std::bit_cast<std::uint16_t>(bfloat16(val));
+            std::memcpy(v.data() + (std::size_t{i} * 2U), &h, 2U);
+        }
+        return v;
+    }();
+
+    const auto table = q::dram_sharded_table(ttnn::DataType::BFLOAT16);
+
+    enum class LayerMode : std::uint8_t { Bf16FromBf16, Bf16FromQ8Off, Bfp8FromKQuant, Q8Code };
+
+    const auto build_weights = [&](bool gr_fused, LayerMode l0_mode, LayerMode l1_mode, LayerMode top_mode) {
+        ttiom::dense::GgufUploadPlan up;
+
+        const auto add_norm = [&](int layer, std::string suffix) {
+            const std::string full = layer < 0 ? suffix : ("layers." + std::to_string(layer) + "." + suffix);
+            ttiom::dense::MatrixRequest req;
+            req.internal_name = full;
+            req.family = "norm";
+            req.rows = 1U;
+            req.cols = kHc;
+            req.stage_dtype = ttnn::DataType::BFLOAT16;
+            req.layout = ttiom::dense::LayoutKind::Interleaved;
+            ttiom::dense::GgufTensorSpec s;
+            s.internal_name = full;
+            s.layer = layer;
+            s.rows = 1U;
+            s.cols = kHc;
+            s.dtype = ttnn::DataType::BFLOAT16;
+            s.plan = ttiom::dense::resolve_matrix_plan(req, ttiom::dense::DensePolicy{}, {});
+            s.produce_pages = [&norm_bf16](
+                                  const ttiom::GgufSet&, std::uint32_t, std::uint32_t, std::vector<std::byte>& out) {
+                ttiom::dense::tilize_nk_bf16(norm_bf16, 1U, kHc, out);
+            };
+            up.tensors.push_back(std::move(s));
+        };
+
+        const auto add_gr_down = [&](int layer,
+                                     std::string suffix,
+                                     const std::vector<std::byte>& compact_raw,
+                                     bool has_post,
+                                     LayerMode mode) {
+            const std::string full = layer < 0 ? suffix : ("layers." + std::to_string(layer) + "." + suffix);
+            const std::uint32_t n_cols = has_post ? (gr_fused ? kFusedDiN : kUnfusedDiN) : kLow;
+            const std::vector<std::byte> expanded_q8 = has_post ? expand_di_q8(compact_raw, gr_fused) : compact_raw;
+            const std::vector<float> expanded_f32 = dequant_q8_f32(expanded_q8, kHc, n_cols);
+            const bool use_q8 = mode == LayerMode::Q8Code;
+            const bool use_bfp8 = mode == LayerMode::Bfp8FromKQuant;
+
+            ttiom::dense::MatrixRequest req;
+            req.internal_name = full;
+            req.family = "gr_hc";
+            req.rows = kHc;
+            req.cols = n_cols;
+            req.stage_dtype = use_bfp8 ? ttnn::DataType::BFLOAT8_B : ttnn::DataType::BFLOAT16;
+            req.fidelity = ttiom::dense::Fidelity::HiFi4;
+            req.gr_fused = gr_fused;
+            req.stream_eligible = true;
+            const ttiom::gguf::Type src_type = (mode == LayerMode::Bf16FromBf16)
+                                                   ? ttiom::gguf::Type::BF16
+                                                   : (use_bfp8 ? ttiom::gguf::Type::Q4_K : ttiom::gguf::Type::Q8_0);
+            req.sources = {{.type = src_type, .dims = {kHc, n_cols}}};
+
+            ttiom::dense::MatrixConstraints c;
+            c.dram_banks = kBanks;
+            c.dram_cores = 110;
+            if (gr_fused) {
+                req.layout = ttiom::dense::LayoutKind::FusedGrDown;
+            } else if (const auto* e = ttiom::dense::ds::entry(table, suffix); e != nullptr && e->readers > 0U) {
+                c.readers = e->readers;
+                c.chunks = e->chunks;
+                c.out = e->out;
+                c.pads = e->pads;
+                req.layout = ttiom::dense::LayoutKind::WidthSharded;
+            } else {
+                req.layout = ttiom::dense::LayoutKind::Interleaved;
+            }
+
+            const ttiom::dense::DensePolicy pol =
+                (mode == LayerMode::Bf16FromBf16)
+                    ? ttiom::dense::DensePolicy{}
+                    : ttiom::dense::parse_dense_policy(false, false, false, /*q8_codes=*/use_bfp8 || use_q8, "", "");
+            ttiom::dense::GgufTensorSpec s;
+            s.internal_name = full;
+            s.layer = layer;
+            s.rows = kHc;
+            s.cols = n_cols;
+            s.plan = ttiom::dense::resolve_matrix_plan(req, pol, c);
+
+            auto dense_prod = [expanded_f32, gr_fused, n_cols, use_bfp8](
+                                  const ttiom::GgufSet&,
+                                  std::uint32_t first_col,
+                                  std::uint32_t padded_cols,
+                                  std::vector<std::byte>& out) {
+                std::vector<float> scaled = expanded_f32;
+                if (gr_fused) {
+                    for (float& v : scaled) {
+                        v *= 0.25f;  // ordinary fused gr_down folds 1/4 at load
+                    }
+                }
+                const std::uint32_t valid_n = std::min(n_cols - first_col, padded_cols);
+                const std::span<const float> slice(
+                    scaled.data() + (std::size_t{first_col} * kHc), std::size_t{valid_n} * kHc);
+                if (use_bfp8) {
+                    ttiom::dense::tilize_kn_f32_to_bfp8(slice, kHc, valid_n, padded_cols, out);
+                } else {
+                    ttiom::dense::tilize_kn_f32_to_bf16(slice, kHc, valid_n, padded_cols, out);
+                }
+                if (gr_fused) {
+                    ttiom::ops::pack_gr_down_inplace(
+                        out,
+                        use_bfp8 ? ttiom::dense::kBfp8TileBytes : ttiom::dense::kBf16TileBytes,
+                        kHc / 32U,
+                        n_cols / 32U,
+                        kBanks);
+                }
+            };
+
+            if (use_q8) {
+                REQUIRE(s.plan.logical == ttiom::dense::LogicalFormat::Q8Code);
+                REQUIRE(s.plan.storage == ttnn::DataType::BFLOAT8_B);
+                s.dtype = ttnn::DataType::BFLOAT8_B;
+                ttiom::dense::Q8PageSpec q8s;
+                if (gr_fused) {
+                    q8s.produce = [expanded_q8, n_cols](
+                                      const ttiom::GgufSet&,
+                                      std::uint32_t,
+                                      std::uint32_t,
+                                      std::vector<std::byte>& code,
+                                      std::vector<std::byte>& scale) -> std::optional<ttiom::ops::Q8CodeError> {
+                        const auto geom = ttiom::ops::q8_code_geometry(kHc, n_cols, 1U);
+                        code.assign(geom.padded_code_bytes, std::byte{0});
+                        scale.assign(geom.padded_scale_bytes, std::byte{0});
+                        return ttiom::ops::pack_q8_0_bank_local(expanded_q8, kHc, n_cols, 1U, code, scale);
+                    };
+                    q8s.code_device_spec = [n_cols](ttnn::MeshDevice& dev) {
+                        return tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1U, 1U, n_cols, kHc}),
+                            tt::tt_metal::TensorLayout(
+                                ttnn::DataType::BFLOAT8_B,
+                                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                                ttiom::ops::gr_down_weight_memory_config(kHc, n_cols, ttnn::DataType::BFLOAT8_B, dev)));
+                    };
+                    q8s.scale_device_spec = [n_cols](ttnn::MeshDevice& dev) {
+                        return tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1U, 1U, n_cols / 32U, kHc}),
+                            tt::tt_metal::TensorLayout(
+                                ttnn::DataType::UINT16,
+                                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                                ttiom::ops::gr_down_scale_memory_config(kHc, n_cols, dev)));
+                    };
+                } else {
+                    q8s.produce = [expanded_q8, n_cols](
+                                      const ttiom::GgufSet&,
+                                      std::uint32_t,
+                                      std::uint32_t,
+                                      std::vector<std::byte>& code,
+                                      std::vector<std::byte>& scale) -> std::optional<ttiom::ops::Q8CodeError> {
+                        const auto geom = ttiom::ops::q8_code_geometry(kHc, n_cols, kBanks);
+                        code.assign(geom.padded_code_bytes, std::byte{0});
+                        scale.assign(geom.padded_scale_bytes, std::byte{0});
+                        return ttiom::ops::pack_q8_0_bank_local(expanded_q8, kHc, n_cols, kBanks, code, scale);
+                    };
+                    q8s.code_device_spec = [n_cols](ttnn::MeshDevice& dev) {
+                        const auto info = ttiom::ops::dense_stream_device_info(dev);
+                        const auto p = ttiom::ops::plan_q8_code_matmul(kHc, n_cols, info);
+                        return tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1U, 1U, p.geometry.nt_per_bank * 32U, p.geometry.banks * p.geometry.k}),
+                            tt::tt_metal::TensorLayout(
+                                ttnn::DataType::BFLOAT8_B,
+                                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                                ttiom::ops::q8_code_weight_memory_config(p, dev)));
+                    };
+                    q8s.scale_device_spec = [n_cols](ttnn::MeshDevice& dev) {
+                        const auto info = ttiom::ops::dense_stream_device_info(dev);
+                        const auto p = ttiom::ops::plan_q8_code_matmul(kHc, n_cols, info);
+                        return tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1U, 1U, p.geometry.nt_per_bank, p.geometry.banks * p.geometry.k}),
+                            tt::tt_metal::TensorLayout(
+                                ttnn::DataType::UINT16,
+                                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                                ttiom::ops::q8_code_scale_memory_config(p, dev)));
+                    };
+                }
+                q8s.fallback_produce_pages = dense_prod;
+                q8s.fallback_plan = ttiom::dense::resolve_matrix_plan(req, ttiom::dense::DensePolicy{}, c);
+                s.q8 = std::move(q8s);
+            } else {
+                if (use_bfp8) {
+                    REQUIRE(s.plan.logical == ttiom::dense::LogicalFormat::Bfp8B);
+                    REQUIRE(s.plan.storage == ttnn::DataType::BFLOAT8_B);
+                } else {
+                    REQUIRE(s.plan.logical == ttiom::dense::LogicalFormat::Bf16);
+                    REQUIRE(s.plan.storage == ttnn::DataType::BFLOAT16);
+                }
+                const ttnn::DataType w_dtype = use_bfp8 ? ttnn::DataType::BFLOAT8_B : ttnn::DataType::BFLOAT16;
+                s.dtype = w_dtype;
+                s.produce_pages = dense_prod;
+                if (gr_fused) {
+                    s.device_spec = [n_cols, w_dtype](ttnn::MeshDevice& dev) {
+                        return tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1U, 1U, n_cols, kHc}),
+                            tt::tt_metal::TensorLayout(
+                                w_dtype,
+                                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                                ttiom::ops::gr_down_weight_memory_config(kHc, n_cols, w_dtype, dev)));
+                    };
+                }
+            }
+            up.tensors.push_back(std::move(s));
+        };
+
+        const auto add_gr_up =
+            [&](int layer, std::string suffix, const std::vector<std::byte>& raw_up, LayerMode mode) {
+                const std::string full = layer < 0 ? suffix : ("layers." + std::to_string(layer) + "." + suffix);
+                const std::vector<float> f32_up = dequant_q8_f32(raw_up, kLow, kHc);
+                const bool use_q8 = mode == LayerMode::Q8Code;
+                const bool use_bfp8 = mode == LayerMode::Bfp8FromKQuant;
+
+                ttiom::dense::MatrixRequest req;
+                req.internal_name = full;
+                req.family = "gr_hc";
+                req.rows = kLow;
+                req.cols = kHc;
+                req.stage_dtype = use_bfp8 ? ttnn::DataType::BFLOAT8_B : ttnn::DataType::BFLOAT16;
+                req.fidelity = ttiom::dense::Fidelity::HiFi4;
+                req.gr_fused = gr_fused;
+                req.stream_eligible = true;
+                req.layout = gr_fused ? ttiom::dense::LayoutKind::BankOrder : ttiom::dense::LayoutKind::Interleaved;
+                const ttiom::gguf::Type src_type = (mode == LayerMode::Bf16FromBf16)
+                                                       ? ttiom::gguf::Type::BF16
+                                                       : (use_bfp8 ? ttiom::gguf::Type::Q4_K : ttiom::gguf::Type::Q8_0);
+                req.sources = {{.type = src_type, .dims = {kLow, kHc}}};
+
+                ttiom::dense::MatrixConstraints c;
+                c.dram_banks = kBanks;
+                c.dram_cores = 110;
+                const ttiom::dense::DensePolicy pol =
+                    (mode == LayerMode::Bf16FromBf16)
+                        ? ttiom::dense::DensePolicy{}
+                        : ttiom::dense::parse_dense_policy(
+                              false, false, false, /*q8_codes=*/use_bfp8 || use_q8, "", "");
+
+                ttiom::dense::GgufTensorSpec s;
+                s.internal_name = full;
+                s.layer = layer;
+                s.rows = kLow;
+                s.cols = kHc;
+                s.plan = ttiom::dense::resolve_matrix_plan(req, pol, c);
+
+                auto dense_prod = [f32_up, gr_fused, use_bfp8](
+                                      const ttiom::GgufSet&,
+                                      std::uint32_t first_col,
+                                      std::uint32_t padded_cols,
+                                      std::vector<std::byte>& out) {
+                    const std::uint32_t valid_n = std::min(kHc - first_col, padded_cols);
+                    const std::span<const float> slice(
+                        f32_up.data() + (std::size_t{first_col} * kLow), std::size_t{valid_n} * kLow);
+                    if (use_bfp8) {
+                        ttiom::dense::tilize_kn_f32_to_bfp8(slice, kLow, valid_n, padded_cols, out);
+                    } else {
+                        ttiom::dense::tilize_kn_f32_to_bf16(slice, kLow, valid_n, padded_cols, out);
+                    }
+                    if (gr_fused) {
+                        ttiom::ops::pack_bank_local_nmajor_inplace(
+                            out,
+                            use_bfp8 ? ttiom::dense::kBfp8TileBytes : ttiom::dense::kBf16TileBytes,
+                            kLow / 32U,
+                            kHc / 32U,
+                            kBanks);
+                    }
+                };
+
+                if (use_q8) {
+                    REQUIRE(s.plan.logical == ttiom::dense::LogicalFormat::Q8Code);
+                    REQUIRE(s.plan.storage == ttnn::DataType::BFLOAT8_B);
+                    s.dtype = ttnn::DataType::BFLOAT8_B;
+                    ttiom::dense::Q8PageSpec q8s;
+                    q8s.produce = [raw_up](
+                                      const ttiom::GgufSet&,
+                                      std::uint32_t,
+                                      std::uint32_t,
+                                      std::vector<std::byte>& code,
+                                      std::vector<std::byte>& scale) -> std::optional<ttiom::ops::Q8CodeError> {
+                        const auto geom = ttiom::ops::q8_code_geometry(kLow, kHc, kBanks);
+                        code.assign(geom.padded_code_bytes, std::byte{0});
+                        scale.assign(geom.padded_scale_bytes, std::byte{0});
+                        return ttiom::ops::pack_q8_0_bank_local(raw_up, kLow, kHc, kBanks, code, scale);
+                    };
+                    q8s.code_device_spec = [](ttnn::MeshDevice& dev) {
+                        const auto info = ttiom::ops::dense_stream_device_info(dev);
+                        const auto p = ttiom::ops::plan_q8_code_matmul(kLow, kHc, info);
+                        return tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1U, 1U, p.geometry.nt_per_bank * 32U, p.geometry.banks * p.geometry.k}),
+                            tt::tt_metal::TensorLayout(
+                                ttnn::DataType::BFLOAT8_B,
+                                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                                ttiom::ops::q8_code_weight_memory_config(p, dev)));
+                    };
+                    q8s.scale_device_spec = [](ttnn::MeshDevice& dev) {
+                        const auto info = ttiom::ops::dense_stream_device_info(dev);
+                        const auto p = ttiom::ops::plan_q8_code_matmul(kLow, kHc, info);
+                        return tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1U, 1U, p.geometry.nt_per_bank, p.geometry.banks * p.geometry.k}),
+                            tt::tt_metal::TensorLayout(
+                                ttnn::DataType::UINT16,
+                                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                                ttiom::ops::q8_code_scale_memory_config(p, dev)));
+                    };
+                    q8s.fallback_produce_pages = dense_prod;
+                    q8s.fallback_plan = ttiom::dense::resolve_matrix_plan(req, ttiom::dense::DensePolicy{}, c);
+                    s.q8 = std::move(q8s);
+                } else {
+                    if (use_bfp8) {
+                        REQUIRE(s.plan.logical == ttiom::dense::LogicalFormat::Bfp8B);
+                        REQUIRE(s.plan.storage == ttnn::DataType::BFLOAT8_B);
+                    } else {
+                        REQUIRE(s.plan.logical == ttiom::dense::LogicalFormat::Bf16);
+                        REQUIRE(s.plan.storage == ttnn::DataType::BFLOAT16);
+                    }
+                    const ttnn::DataType w_dtype = use_bfp8 ? ttnn::DataType::BFLOAT8_B : ttnn::DataType::BFLOAT16;
+                    s.dtype = w_dtype;
+                    s.produce_pages = dense_prod;
+                    if (gr_fused) {
+                        s.device_spec = [w_dtype](ttnn::MeshDevice& dev) {
+                            const auto dg = dev.dram_grid_size();
+                            const tt::tt_metal::CoreRangeSet dram_grid(
+                                tt::tt_metal::CoreRange({0, 0}, {dg.x - 1, dg.y - 1}));
+                            const std::uint32_t nt_per_bank = (kHc / 32U) / kBanks;
+                            const tt::tt_metal::MemoryConfig mc(
+                                tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED,
+                                tt::tt_metal::BufferType::DRAM,
+                                tt::tt_metal::ShardSpec(
+                                    dram_grid, {nt_per_bank * 32U, kLow}, tt::tt_metal::ShardOrientation::ROW_MAJOR));
+                            return tt::tt_metal::TensorSpec(
+                                ttnn::Shape({1U, 1U, nt_per_bank * 32U, kBanks * kLow}),
+                                tt::tt_metal::TensorLayout(w_dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+                        };
+                    }
+                }
+                up.tensors.push_back(std::move(s));
+            };
+
+        // Layer 0, Layer 1, Top final mix.
+        add_norm(0, "attn_hyper_connection.hc_norm.weight");
+        add_gr_down(0, "attn_hyper_connection.down_inject.weight", raw_l0_attn_di, true, l0_mode);
+        add_gr_up(0, "attn_hyper_connection.input_mix_weight_up.weight", raw_l0_attn_up, l0_mode);
+        add_norm(0, "mlp_hyper_connection.hc_norm.weight");
+        add_gr_down(0, "mlp_hyper_connection.down_inject.weight", raw_l0_mlp_di, true, l0_mode);
+        add_gr_up(0, "mlp_hyper_connection.input_mix_weight_up.weight", raw_l0_mlp_up, l0_mode);
+
+        add_norm(1, "attn_hyper_connection.hc_norm.weight");
+        add_gr_down(1, "attn_hyper_connection.down_inject.weight", raw_l1_attn_di, true, l1_mode);
+        add_gr_up(1, "attn_hyper_connection.input_mix_weight_up.weight", raw_l1_attn_up, l1_mode);
+        add_norm(1, "mlp_hyper_connection.hc_norm.weight");
+        add_gr_down(1, "mlp_hyper_connection.down_inject.weight", raw_l1_mlp_di, true, l1_mode);
+        add_gr_up(1, "mlp_hyper_connection.input_mix_weight_up.weight", raw_l1_mlp_up, l1_mode);
+
+        add_norm(q::kTopLayer, "hyper_connection_mixer.hc_norm.weight");
+        add_gr_down(
+            q::kTopLayer, "hyper_connection_mixer.input_mix_weight_down.weight", raw_final_down, false, top_mode);
+        add_gr_up(q::kTopLayer, "hyper_connection_mixer.input_mix_weight_up.weight", raw_final_up, top_mode);
+
+        return ttiom::dense::Weights(device(), dummy_set, table, up, std::vector<int>{0, 1}, true);
+    };
+
+    const auto make_input = [](std::uint32_t rows, std::uint32_t cols, std::uint32_t seed) {
+        std::vector<float> v(std::size_t{rows} * cols);
+        for (std::uint32_t r = 0; r < rows; ++r) {
+            for (std::uint32_t c = 0; c < cols; ++c) {
+                const float x =
+                    static_cast<float>(static_cast<int>(((r * 19U) + (c * 7U) + seed) % 33U) - 16) * 0.0625f;
+                v[(std::size_t{r} * cols) + c] = static_cast<float>(bfloat16(x));
+            }
+        }
+        return v;
+    };
+
+    const auto upload_f32 = [](const std::vector<float>& vals, std::uint32_t rows, std::uint32_t cols) {
+        return ttnn::Tensor::from_vector(
+            vals,
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1U, 1U, rows, cols}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::FLOAT32,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    tt::tt_metal::MemoryConfig{})),
+            &device());
+    };
+
+    const auto rel_l2 = [](std::span<const float> got, std::span<const float> ref) {
+        double num = 0.0;
+        double den = 0.0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+            num += d * d;
+            den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        }
+        return std::sqrt(num / std::max(den, 1e-12));
+    };
+
+    // 1. Standalone GR (gr_fused=false): mixed Q8 layer 0 (N=384) + WidthSharded BF16 layer 1 (sharded_width_=512)
+    //    + Q8 final mix. Also verifies 256x8192 GR up with BF16 inputs against FP32 dequantized-block oracle
+    //    within per-output gamma_K * sum|d*q*x|, and 1/4 applied once on down & post.
+    const std::vector<float> in_32 = make_input(32U, kHc, 1U);
+    std::vector<float> standalone_l0_x32;
+    std::vector<float> standalone_l0_post;
+    std::vector<float> standalone_final_x32;
+    {
+        const ttiom::dense::Weights w_mixed =
+            build_weights(/*gr_fused=*/false, LayerMode::Q8Code, LayerMode::Bfp8FromKQuant, LayerMode::Q8Code);
+        const q::Precision prec{.hc = true, .qsa = true, .indexer = true, .router = true};
+        q::RecipeOptions opts;
+        opts.layers = {0, 1};
+        opts.top = true;
+        opts.allocate_state = false;
+        q::SessionState state;
+        q::Buffers bufs(device(), 32, false);
+        q::StepTables tables(device(), 1);
+        ttiom::dense::ShapeEnv shape_env{.device = device(), .config = dummy_cfg, .rows = 4};
+        q::StageEnv env{
+            .device = device(),
+            .args = args,
+            .weights = w_mixed,
+            .options = opts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state,
+            .gr_fused = false,
+            .gr_deferred_norm = false};
+        auto read_attn = q::make_gr_read(env, q::Sublayer::attn);
+        auto read_final = q::make_gr_read(
+            env,
+            q::GrReadSpec{
+                .points = "final",
+                .weights = "hyper_connection_mixer.",
+                .top = true,
+                .in = bufs.streams,
+                .x = nullptr,
+                .x32 = bufs.attn_x32,
+                .post = nullptr,
+                .share = read_attn.get(),
+                .fused_norm = q::FusedNorm::Always,
+                .post_to_l1 = false});
+
+        // Capture attn.gr.up with BF16-rounded act input to check exact 256x8192 FP32 oracle bound.
+        struct UpCapture final : ttiom::dense::PointSink {
+            std::vector<float> down_val;
+            std::vector<float> up_val;
+            void step_begin(const ttiom::dense::Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            void at_point(std::string_view name, int, ttnn::Tensor& t, int, const ttiom::dense::PointMap*) override {
+                if (name == "attn.gr.down") {
+                    down_val = t::read_floats(t);
+                } else if (name == "attn.gr.up") {
+                    up_val = t::read_floats(t);
+                }
+            }
+            void step_end() override {}
+        } cap;
+        shape_env.points = &cap;
+
+        ttnn::copy(upload_f32(in_32, 32U, kHc), bufs.streams);
+        read_attn->run(0);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        standalone_l0_x32 = t::read_floats(bufs.attn_x32);
+        standalone_l0_post = t::read_floats(bufs.attn_post);
+
+        // Build BF16-rounded act = bf16(silu(down / 4)) and check 256x8192 q8_code_matmul directly against oracle.
+        REQUIRE(cap.down_val.size() == std::size_t{32U} * kLow);
+        std::vector<float> act_bf16_f32(std::size_t{4U} * kLow);
+        for (std::size_t i = 0; i < act_bf16_f32.size(); ++i) {
+            const float x = cap.down_val[i] * 0.25f;
+            const float s = x / (1.0f + std::exp(-x));
+            act_bf16_f32[i] = static_cast<float>(bfloat16(s));
+        }
+        const ttiom::test::q8::Reference up_ref =
+            ttiom::test::q8::reference_matmul(raw_l0_attn_up, kLow, kHc, act_bf16_f32, 4U);
+        // Also run ops::q8_code_matmul directly with BF16 inputs (AC 2 exact BF16-input 256x8192 check).
+        std::vector<bfloat16> act_bf16_pad(std::size_t{32U} * kLow, bfloat16(0.0f));
+        for (std::size_t i = 0; i < act_bf16_f32.size(); ++i) {
+            act_bf16_pad[i] = bfloat16(act_bf16_f32[i]);
+        }
+        const ttnn::Tensor act_t = ttnn::Tensor::from_vector(
+            act_bf16_pad,
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1U, 1U, 32U, kLow}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::BFLOAT16,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    tt::tt_metal::MemoryConfig{})),
+            &device());
+        ttnn::Tensor up_out = ttnn::zeros(
+            ttnn::Shape({1U, 1U, 32U, kHc}),
+            ttnn::DataType::FLOAT32,
+            ttnn::Layout::TILE,
+            std::ref(device()),
+            tt::tt_metal::MemoryConfig{});
+        ttiom::ops::Q8CodeMatmulConfig up_cfg;
+        up_cfg.m_live = 4U;
+        up_cfg.fidelity = tt::tt_metal::MathFidelity::HiFi4;
+        ttiom::ops::q8_code_matmul(
+            act_t,
+            w_mixed.at(0, "attn_hyper_connection.input_mix_weight_up.weight"),
+            w_mixed.scale_at(0, "attn_hyper_connection.input_mix_weight_up.weight"),
+            up_out,
+            up_cfg);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> got_up = t::read_floats(up_out);
+        const auto up_chk =
+            ttiom::test::q8::check_bound(std::span<const float>(got_up).first(4U * kHc), up_ref, 4U, kHc);
+        CHECK(up_chk.failures == 0U);
+
+        // Layer 1 (WidthSharded BF16, sharded_width_=512) and Top (Q8 final mix) both run cleanly in the same stage.
+        shape_env.points = nullptr;
+        read_attn->run(1);
+        read_final->run(q::kTopLayer);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        standalone_final_x32 = t::read_floats(bufs.attn_x32);
+    }
+
+    // 2. Fused GR (gr_fused=true, R=32): mixed Q8 layer 0 + K-quant Bfp8B layer 1 (both BFLOAT8_B storage) + Q8 final
+    //    mix, live rows 1..4 / Score(16) / Verify(4), single-trace replay across changing live_rows 1..4, and
+    //    gr_deferred_norm=true per-site fallback.
+    const ttiom::dense::Weights w_fused_mixed =
+        build_weights(/*gr_fused=*/true, LayerMode::Q8Code, LayerMode::Bfp8FromKQuant, LayerMode::Q8Code);
+    const ttiom::dense::Weights w_fused_bf16 =
+        build_weights(/*gr_fused=*/true, LayerMode::Bf16FromBf16, LayerMode::Bf16FromBf16, LayerMode::Bf16FromBf16);
+    const std::vector<float> attn_y_32 = make_input(32U, kHidden, 41U);
+    const std::vector<float> routed_32 = make_input(32U, kHidden, 43U);
+    const std::vector<float> shared_32 = make_input(32U, kHidden, 47U);
+
+    const auto run_fused_chain = [&](bool deferred, int live_rows, bool with_trace) {
+        const q::Precision prec{.hc = true, .qsa = true, .indexer = true, .router = true};
+        q::RecipeOptions opts;
+        opts.layers = {0, 1};
+        opts.top = true;
+        opts.allocate_state = false;
+        q::SessionState state;
+        q::Buffers bufs(device(), 32, true);
+        q::StepTables tables(device(), 1);
+        tables.add("live_rows", {1U, 1U});
+        tables.host("live_rows", 0)[0] = static_cast<std::uint32_t>(live_rows);
+        tables.write(0);
+        ttiom::dense::ShapeEnv shape_env{.device = device(), .config = dummy_cfg, .rows = live_rows};
+        q::StageEnv env{
+            .device = device(),
+            .args = args,
+            .weights = w_fused_mixed,
+            .options = opts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state,
+            .gr_fused = true,
+            .gr_deferred_norm = deferred};
+
+        auto read_attn = q::make_gr_read(env, q::Sublayer::attn);
+        auto write_attn = q::make_gr_write(env, q::Sublayer::attn, read_attn.get());
+        auto read_ffn = q::make_gr_read(env, q::Sublayer::ffn, read_attn.get());
+        auto write_ffn = q::make_gr_write(env, q::Sublayer::ffn, read_attn.get());
+        auto read_final = q::make_gr_read(
+            env,
+            q::GrReadSpec{
+                .points = "final",
+                .weights = "hyper_connection_mixer.",
+                .top = true,
+                .in = bufs.streams,
+                .x = nullptr,
+                .x32 = bufs.attn_x32,
+                .post = nullptr,
+                .share = read_attn.get(),
+                .fused_norm = q::FusedNorm::Skip,
+                .post_to_l1 = false});
+
+        const auto seed_inputs = [&] {
+            ttnn::copy(upload_f32(in_32, 32U, kHc), bufs.streams);
+            ttnn::copy(upload_f32(attn_y_32, 32U, kHidden), bufs.attn_y);
+            ttnn::copy(upload_f32(routed_32, 32U, kHidden), bufs.routed);
+            ttnn::copy(upload_f32(shared_32, 32U, kHidden), bufs.shared_y);
+        };
+        const auto body = [&] {
+            read_attn->run(0);              // Q8 layer 0 attn
+            write_attn->run(0);             // Q8 layer 0 ffn (deferred fallback)
+            read_ffn->run(0);               // Q8 layer 0 ffn up
+            write_ffn->run(0);              // BF16 layer 1 attn (deferred native!)
+            read_attn->run(1);              // BF16 layer 1 attn up
+            write_attn->run(1);             // BF16 layer 1 ffn (deferred native!)
+            read_ffn->run(1);               // BF16 layer 1 ffn up
+            write_ffn->run(1);              // Q8 final mix down (deferred fallback)
+            read_final->run(q::kTopLayer);  // Q8 final mix up
+        };
+
+        seed_inputs();
+        body();
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> eager_final = t::read_floats(bufs.attn_x32);
+
+        if (with_trace) {
+            const auto tid = trace::begin_trace_capture(&device(), ttnn::QueueId{0});
+            body();
+            trace::end_trace_capture(&device(), tid, ttnn::QueueId{0});
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+            seed_inputs();
+            expect_no_allocation(device(), [&] { trace::execute_trace(&device(), tid, ttnn::QueueId{0}, true); });
+            const std::vector<float> traced_final = t::read_floats(bufs.attn_x32);
+            trace::release_trace(&device(), tid);
+            const auto n = static_cast<std::size_t>(live_rows) * kHidden;
+            CHECK(bitwise_equal(
+                std::span<const float>(traced_final).first(n), std::span<const float>(eager_final).first(n)));
+        }
+        return eager_final;
+    };
+
+    // Non-deferred vs deferred (Q8 per-site fallback + K-quant Bfp8B native deferred): live rows 1..4 & 16 + trace.
+    for (const int live_rows : {1, 2, 3, 4, 16}) {
+        CAPTURE(live_rows);
+        const std::vector<float> ref_non_def = run_fused_chain(/*deferred=*/false, live_rows, /*with_trace=*/false);
+        const std::vector<float> got_def = run_fused_chain(/*deferred=*/true, live_rows, /*with_trace=*/live_rows == 2);
+        const auto n = static_cast<std::size_t>(live_rows) * kHidden;
+        // Layer 1 is Bfp8B and runs native ops::gr_site_deferred (Numeric class vs gr_write_norm+gr_down).
+        CHECK(rel_l2(std::span<const float>(got_def).first(n), std::span<const float>(ref_non_def).first(n)) < 1e-2);
+    }
+
+    // Single captured trace replayed across changing live_rows 1..4 (device table update, zero allocation, bitwise).
+    {
+        const q::Precision prec{.hc = true, .qsa = true, .indexer = true, .router = true};
+        q::RecipeOptions opts;
+        opts.layers = {0, 1};
+        opts.top = true;
+        opts.allocate_state = false;
+        q::SessionState state;
+        q::Buffers bufs(device(), 32, true);
+        q::StepTables tables(device(), 1);
+        tables.add("live_rows", {1U, 1U});
+        tables.host("live_rows", 0)[0] = 4U;
+        tables.write(0);
+        ttiom::dense::ShapeEnv shape_env{.device = device(), .config = dummy_cfg, .rows = 4};
+        q::StageEnv env{
+            .device = device(),
+            .args = args,
+            .weights = w_fused_mixed,
+            .options = opts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state,
+            .gr_fused = true,
+            .gr_deferred_norm = false};
+        auto read_attn = q::make_gr_read(env, q::Sublayer::attn);
+        auto write_attn = q::make_gr_write(env, q::Sublayer::attn, read_attn.get());
+        auto read_ffn = q::make_gr_read(env, q::Sublayer::ffn, read_attn.get());
+        auto write_ffn = q::make_gr_write(env, q::Sublayer::ffn, read_attn.get());
+        auto read_final = q::make_gr_read(
+            env,
+            q::GrReadSpec{
+                .points = "final",
+                .weights = "hyper_connection_mixer.",
+                .top = true,
+                .in = bufs.streams,
+                .x = nullptr,
+                .x32 = bufs.attn_x32,
+                .post = nullptr,
+                .share = read_attn.get(),
+                .fused_norm = q::FusedNorm::Skip,
+                .post_to_l1 = false});
+        const auto seed_inputs = [&] {
+            ttnn::copy(upload_f32(in_32, 32U, kHc), bufs.streams);
+            ttnn::copy(upload_f32(attn_y_32, 32U, kHidden), bufs.attn_y);
+            ttnn::copy(upload_f32(routed_32, 32U, kHidden), bufs.routed);
+            ttnn::copy(upload_f32(shared_32, 32U, kHidden), bufs.shared_y);
+        };
+        const auto body = [&] {
+            read_attn->run(0);
+            write_attn->run(0);
+            read_ffn->run(0);
+            write_ffn->run(0);
+            read_attn->run(1);
+            write_attn->run(1);
+            read_ffn->run(1);
+            write_ffn->run(1);
+            read_final->run(q::kTopLayer);
+        };
+        // Warmup & capture one trace.
+        seed_inputs();
+        body();
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const auto tid = trace::begin_trace_capture(&device(), ttnn::QueueId{0});
+        body();
+        trace::end_trace_capture(&device(), tid, ttnn::QueueId{0});
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+        for (const int live_rows : {1, 2, 3, 4}) {
+            CAPTURE(live_rows);
+            tables.host("live_rows", 0)[0] = static_cast<std::uint32_t>(live_rows);
+            tables.write(0);
+            seed_inputs();
+            body();
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const std::vector<float> eager = t::read_floats(bufs.attn_x32);
+
+            seed_inputs();
+            expect_no_allocation(device(), [&] { trace::execute_trace(&device(), tid, ttnn::QueueId{0}, true); });
+            const std::vector<float> replayed = t::read_floats(bufs.attn_x32);
+            const auto n = static_cast<std::size_t>(live_rows) * kHidden;
+            CHECK(bitwise_equal(std::span<const float>(replayed).first(n), std::span<const float>(eager).first(n)));
+        }
+        trace::release_trace(&device(), tid);
+    }
+
+    // Pure-Q8 layer 0 sites with gr_deferred_norm=true fall back to gr_write_norm + gr_down(Q8Code): bitwise equal.
+    {
+        const auto run_l0_only = [&](bool deferred) {
+            const q::Precision prec{.hc = true, .qsa = true, .indexer = true, .router = true};
+            q::RecipeOptions opts;
+            opts.layers = {0, 1};
+            opts.top = true;
+            opts.allocate_state = false;
+            q::SessionState state;
+            q::Buffers bufs(device(), 32, true);
+            q::StepTables tables(device(), 1);
+            tables.add("live_rows", {1U, 1U});
+            tables.host("live_rows", 0)[0] = 4U;
+            tables.write(0);
+            ttiom::dense::ShapeEnv shape_env{.device = device(), .config = dummy_cfg, .rows = 4};
+            q::StageEnv env{
+                .device = device(),
+                .args = args,
+                .weights = w_fused_mixed,
+                .options = opts,
+                .buffers = bufs,
+                .tables = tables,
+                .R = 32,
+                .precision = prec,
+                .shape = shape_env,
+                .state = state,
+                .gr_fused = true,
+                .gr_deferred_norm = deferred};
+            auto read_attn = q::make_gr_read(env, q::Sublayer::attn);
+            auto write_attn = q::make_gr_write(env, q::Sublayer::attn, read_attn.get());
+            auto read_ffn = q::make_gr_read(env, q::Sublayer::ffn, read_attn.get());
+            ttnn::copy(upload_f32(in_32, 32U, kHc), bufs.streams);
+            ttnn::copy(upload_f32(attn_y_32, 32U, kHidden), bufs.attn_y);
+            read_attn->run(0);
+            write_attn->run(0);
+            read_ffn->run(0);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            return t::read_floats(bufs.ffn_x);
+        };
+        const std::vector<float> ref_l0 = run_l0_only(false);
+        const std::vector<float> def_l0 = run_l0_only(true);
+        CHECK(bitwise_equal(
+            std::span<const float>(def_l0).first(4U * kHidden), std::span<const float>(ref_l0).first(4U * kHidden)));
+    }
+
+    // Verify fused Q8 GR agrees closely with standalone Q8 GR on layer 0 attn (confirms 1/4 applied once on both).
+    {
+        const q::Precision prec{.hc = true, .qsa = true, .indexer = true, .router = true};
+        q::RecipeOptions opts;
+        opts.layers = {0, 1};
+        opts.top = true;
+        opts.allocate_state = false;
+        q::SessionState state;
+        q::Buffers bufs(device(), 32, false);  // DRAM branch of FusedGrRead
+        q::StepTables tables(device(), 1);
+        tables.add("live_rows", {1U, 1U});
+        tables.host("live_rows", 0)[0] = 4U;
+        tables.write(0);
+        ttiom::dense::ShapeEnv shape_env{.device = device(), .config = dummy_cfg, .rows = 4};
+        q::StageEnv env{
+            .device = device(),
+            .args = args,
+            .weights = w_fused_mixed,
+            .options = opts,
+            .buffers = bufs,
+            .tables = tables,
+            .R = 32,
+            .precision = prec,
+            .shape = shape_env,
+            .state = state,
+            .gr_fused = true,
+            .gr_deferred_norm = false};
+        auto read_attn = q::make_gr_read(
+            env,
+            q::GrReadSpec{
+                .points = "attn",
+                .weights = "attn_hyper_connection.",
+                .top = false,
+                .in = bufs.streams,
+                .x = &bufs.attn_x,
+                .x32 = bufs.attn_x32,
+                .post = &bufs.attn_post,
+                .share = nullptr,
+                .fused_norm = q::FusedNorm::Always,
+                .post_to_l1 = false});
+        auto read_final = q::make_gr_read(
+            env,
+            q::GrReadSpec{
+                .points = "final",
+                .weights = "hyper_connection_mixer.",
+                .top = true,
+                .in = bufs.streams,
+                .x = nullptr,
+                .x32 = bufs.attn_x32,
+                .post = nullptr,
+                .share = read_attn.get(),
+                .fused_norm = q::FusedNorm::Always,
+                .post_to_l1 = false});
+        ttnn::copy(upload_f32(in_32, 32U, kHc), bufs.streams);
+        read_attn->run(0);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> fused_x32 = t::read_floats(bufs.attn_x32);
+        const std::vector<float> fused_post = t::read_floats(bufs.attn_post);
+        const auto active_post = [](const std::vector<float>& post_128, std::uint32_t rows) {
+            std::vector<float> v;
+            v.reserve(std::size_t{rows} * kStreams);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                for (std::uint32_t s = 0; s < kStreams; ++s) {
+                    v.push_back(post_128[(std::size_t{r} * 128U) + (s * 32U)]);
+                }
+            }
+            return v;
+        };
+        CHECK(
+            rel_l2(
+                std::span<const float>(fused_x32).first(4U * kHidden),
+                std::span<const float>(standalone_l0_x32).first(4U * kHidden)) < 1e-2);
+        CHECK(rel_l2(active_post(fused_post, 4U), active_post(standalone_l0_post, 4U)) < 1e-2);
+
+        read_final->run(q::kTopLayer);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> fused_final = t::read_floats(bufs.attn_x32);
+        CHECK(
+            rel_l2(
+                std::span<const float>(fused_final).first(4U * kHidden),
+                std::span<const float>(standalone_final_x32).first(4U * kHidden)) < 1e-2);
+    }
+
+    // 3. Fused Chunk GR (R=64): Q8 layer 0, K-quant Bfp8B layer 1, Q8 final mix vs BF16 reference.
+    {
+        const std::vector<float> in_64 = make_input(64U, kHc, 53U);
+        struct ChunkOut {
+            std::vector<float> l0;
+            std::vector<float> l1;
+            std::vector<float> final_out;
+        };
+        const auto run_chunk64 = [&](const ttiom::dense::Weights& w) {
+            const q::Precision prec{.hc = true, .qsa = true, .indexer = true, .router = true};
+            q::RecipeOptions opts;
+            opts.layers = {0, 1};
+            opts.top = true;
+            opts.allocate_state = false;
+            q::SessionState state;
+            q::Buffers bufs(device(), 64, false);
+            q::StepTables tables(device(), 1);
+            ttiom::dense::ShapeEnv shape_env{.device = device(), .config = dummy_cfg, .rows = 64};
+            q::StageEnv env{
+                .device = device(),
+                .args = args,
+                .weights = w,
+                .options = opts,
+                .buffers = bufs,
+                .tables = tables,
+                .R = 64,
+                .precision = prec,
+                .shape = shape_env,
+                .state = state,
+                .gr_fused = true,
+                .gr_deferred_norm = false};
+            auto read_attn = q::make_gr_read(env, q::Sublayer::attn);
+            auto read_final = q::make_gr_read(
+                env,
+                q::GrReadSpec{
+                    .points = "final",
+                    .weights = "hyper_connection_mixer.",
+                    .top = true,
+                    .in = bufs.streams,
+                    .x = nullptr,
+                    .x32 = bufs.attn_x32,
+                    .post = nullptr,
+                    .share = read_attn.get(),
+                    .fused_norm = q::FusedNorm::Always,
+                    .post_to_l1 = false});
+            ttnn::copy(upload_f32(in_64, 64U, kHc), bufs.streams);
+            read_attn->run(0);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            ChunkOut out;
+            out.l0 = t::read_floats(bufs.attn_x32);
+            read_attn->run(1);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            out.l1 = t::read_floats(bufs.attn_x32);
+            read_final->run(q::kTopLayer);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            out.final_out = t::read_floats(bufs.attn_x32);
+            return out;
+        };
+        const ChunkOut ref_chunk = run_chunk64(w_fused_bf16);
+        const ChunkOut got_chunk = run_chunk64(w_fused_mixed);
+        CHECK(rel_l2(got_chunk.l0, ref_chunk.l0) < 2e-2);
+        CHECK(rel_l2(got_chunk.l1, ref_chunk.l1) <= t::kPointFloor);
+        CHECK(rel_l2(got_chunk.final_out, ref_chunk.final_out) < 2e-2);
+    }
+
+    // 4. dense_q8_codes=false on Q8_0 source gives bitwise identical outputs to BF16-source weights.
+    {
+        const ttiom::dense::Weights w_q8_off = build_weights(
+            /*gr_fused=*/true, LayerMode::Bf16FromQ8Off, LayerMode::Bf16FromQ8Off, LayerMode::Bf16FromQ8Off);
+        const auto run_off = [&](const ttiom::dense::Weights& w) {
+            const q::Precision prec{.hc = true, .qsa = true, .indexer = true, .router = true};
+            q::RecipeOptions opts;
+            opts.layers = {0, 1};
+            opts.top = true;
+            opts.allocate_state = false;
+            q::SessionState state;
+            q::Buffers bufs(device(), 32, false);
+            q::StepTables tables(device(), 1);
+            tables.add("live_rows", {1U, 1U});
+            tables.host("live_rows", 0)[0] = 4U;
+            tables.write(0);
+            ttiom::dense::ShapeEnv shape_env{.device = device(), .config = dummy_cfg, .rows = 4};
+            q::StageEnv env{
+                .device = device(),
+                .args = args,
+                .weights = w,
+                .options = opts,
+                .buffers = bufs,
+                .tables = tables,
+                .R = 32,
+                .precision = prec,
+                .shape = shape_env,
+                .state = state,
+                .gr_fused = true,
+                .gr_deferred_norm = false};
+            auto read_attn = q::make_gr_read(env, q::Sublayer::attn);
+            ttnn::copy(upload_f32(in_32, 32U, kHc), bufs.streams);
+            read_attn->run(0);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            return t::read_floats(bufs.attn_x32);
+        };
+        CHECK(bitwise_equal(run_off(w_q8_off), run_off(w_fused_bf16)));
+    }
+}
+
 TEST_SUITE("full") {
     TEST_CASE("full: GR read and write, hc set") { gr_full(true); }
     TEST_CASE("full: GR read and write, hc unset") { gr_full(false); }
+}
+
+TEST_SUITE("model") {
+    TEST_CASE("model: real three-GGUF Q8-WIRE selection, GR 256x8192 FP32 oracle and Q8-off parity") {
+        namespace fs = std::filesystem;
+        const std::array<std::pair<std::string_view, const char*>, 3> files{{
+            {"UD-Q4_K_XL",
+             "/nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/"
+             "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"},
+            {"UD-Q8_K_XL",
+             "/nfs/s01/qwen4-35b-a3b/unsloth/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/"
+             "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"},
+            {"ggml-org Q8_0",
+             "/nfs/s01/qwen4-35b-a3b/ggml-org/Qwen4-35B-A3B-GGUF/"
+             "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"},
+        }};
+
+        const std::uint32_t banks = device().allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        int checked_files = 0;
+
+        for (const auto& [label, path_str] : files) {
+            const fs::path path(path_str);
+            if (!fs::exists(path)) {
+                MESSAGE("skipping missing file " << label << ": " << path_str);
+                continue;
+            }
+            ++checked_files;
+            CAPTURE(label);
+            const ttiom::GgufSet set(path);
+            const q::Qwen4Args args = q::Qwen4Args::from_gguf(set);
+
+            q::GgufPlanOptions opts;
+            opts.gr_fused = true;
+            opts.qsa_fused = true;
+            opts.dram_banks = banks;
+            opts.policy = ttiom::dense::parse_dense_policy(false, false, false, true, "", "");
+            const ttiom::dense::GgufUploadPlan plan = q::qwen4_gguf_plan(set, args, false, opts);
+
+            std::size_t q8_count = 0;
+            std::size_t fallback_count = 0;
+            for (const auto& sp : plan.tensors) {
+                CAPTURE(sp.internal_name);
+                if (sp.plan.logical == ttiom::dense::LogicalFormat::Q8Code) {
+                    ++q8_count;
+                    CHECK(sp.q8.has_value());
+                    CHECK(sp.plan.storage == ttnn::DataType::BFLOAT8_B);
+                    CHECK(sp.plan.fidelity == ttiom::dense::Fidelity::HiFi4);
+                    CHECK(sp.plan.fallback_reason.empty());
+                } else {
+                    // Never plain BFP8_B interpretation when dense_q8_codes=true and other controls are off.
+                    CHECK(sp.plan.storage != ttnn::DataType::BFLOAT8_B);
+                    if (sp.plan.fallback_reason.find("qwen4.dense_q8_codes") != std::string::npos) {
+                        ++fallback_count;
+                    }
+                }
+            }
+            MESSAGE(label << ": q8_selected=" << q8_count << " q8_fallbacks=" << fallback_count);
+            CHECK(q8_count > 0U);
+            CHECK(fallback_count == 0U);
+
+            // Q8-off parity: dense_q8_codes=false matches default DensePolicy{} plan bitwise with zero Q8Code/BFP8_B.
+            q::GgufPlanOptions off_opts = opts;
+            off_opts.policy = ttiom::dense::parse_dense_policy(false, false, false, false, "", "");
+            q::GgufPlanOptions default_opts = opts;
+            default_opts.policy = ttiom::dense::DensePolicy{};
+            const ttiom::dense::GgufUploadPlan off_plan = q::qwen4_gguf_plan(set, args, false, off_opts);
+            const ttiom::dense::GgufUploadPlan def_plan = q::qwen4_gguf_plan(set, args, false, default_opts);
+            REQUIRE(off_plan.tensors.size() == def_plan.tensors.size());
+            std::vector<ttiom::dense::MatrixPlan> off_plans, def_plans;
+            off_plans.reserve(off_plan.tensors.size());
+            def_plans.reserve(def_plan.tensors.size());
+            for (std::size_t i = 0; i < off_plan.tensors.size(); ++i) {
+                CHECK_FALSE(off_plan.tensors[i].q8.has_value());
+                CHECK(off_plan.tensors[i].plan.logical != ttiom::dense::LogicalFormat::Q8Code);
+                CHECK(off_plan.tensors[i].plan.storage != ttnn::DataType::BFLOAT8_B);
+                off_plans.push_back(off_plan.tensors[i].plan);
+                def_plans.push_back(def_plan.tensors[i].plan);
+            }
+            CHECK(ttiom::dense::dense_plan_digest(off_plans) == ttiom::dense::dense_plan_digest(def_plans));
+
+            // Real GR 256x8192 up projection FP32 oracle check (with BF16 inputs) on layer 0 attn GR up.
+            const auto st = set.find("blk.0.hc_attn_up.weight");
+            if (st && st->info->type == ttiom::gguf::Type::Q8_0) {
+                constexpr std::uint32_t K = 256U;
+                constexpr std::uint32_t N = 8192U;
+                const auto table = q::dram_sharded_table(ttnn::DataType::BFLOAT16);
+                const ttiom::dense::Weights w_q8(device(), set, table, plan, std::vector<int>{0}, false);
+                REQUIRE(
+                    w_q8.plan("layers.0.attn_hyper_connection.input_mix_weight_up.weight").logical ==
+                    ttiom::dense::LogicalFormat::Q8Code);
+
+                const std::size_t raw_bytes = std::size_t{N} * (K / 32U) * ttiom::ops::kQ8BlockBytes;
+                ttiom::io::AlignedBuffer io_buf;
+                const std::span<const std::byte> raw_w =
+                    set.read(ttiom::FileRange{st->shard, st->info->offset, raw_bytes}, io_buf);
+
+                std::vector<bfloat16> x32_bf16(32U * K, bfloat16(0.0f));
+                std::vector<float> x4_f32(4U * K);
+                for (std::size_t i = 0; i < 4U * K; ++i) {
+                    const float v = static_cast<float>(static_cast<int>(((i * 17U) + 3U) % 31U) - 15) * 0.03125f;
+                    x32_bf16[i] = bfloat16(v);
+                    x4_f32[i] = static_cast<float>(x32_bf16[i]);
+                }
+                const ttnn::Tensor x_t = ttnn::Tensor::from_vector(
+                    x32_bf16,
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1U, 1U, 32U, K}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::BFLOAT16,
+                            tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                            tt::tt_metal::MemoryConfig{})),
+                    &device());
+                ttnn::Tensor out_t = ttnn::zeros(
+                    ttnn::Shape({1U, 1U, 32U, N}),
+                    ttnn::DataType::FLOAT32,
+                    ttnn::Layout::TILE,
+                    std::ref(device()),
+                    tt::tt_metal::MemoryConfig{});
+                ttiom::ops::Q8CodeMatmulConfig cfg;
+                cfg.m_live = 4U;
+                cfg.fidelity = tt::tt_metal::MathFidelity::HiFi4;
+                ttiom::ops::q8_code_matmul(
+                    x_t,
+                    w_q8.at(0, "attn_hyper_connection.input_mix_weight_up.weight"),
+                    w_q8.scale_at(0, "attn_hyper_connection.input_mix_weight_up.weight"),
+                    out_t,
+                    cfg);
+                tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+                const std::vector<float> got = t::read_floats(out_t);
+                const auto ref = ttiom::test::q8::reference_matmul(raw_w, K, N, x4_f32, 4U);
+                const auto chk = ttiom::test::q8::check_bound(std::span<const float>(got).first(4U * N), ref, 4U, N);
+                MESSAGE(
+                    label << " GR 256x8192 FP32 oracle: failures=" << chk.failures << " max_ratio=" << chk.max_ratio
+                          << " max_abs=" << chk.max_abs);
+                CHECK(chk.failures == 0U);
+            }
+        }
+        REQUIRE(checked_files > 0);
+    }
 }

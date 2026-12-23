@@ -1681,7 +1681,7 @@ TEST_CASE("qwen4_gguf_plan Q8 pages: mixed sources, head shortlist precedence an
     }
 }
 
-TEST_CASE("qwen4_gguf_plan Q8 consumer selector: default gates Q8Code to wired GDN and head families") {
+TEST_CASE("qwen4_gguf_plan Q8 consumer selector: default wires all 10 eligible families and keeps protected legacy") {
     const Q8Fixture fixture;
     const ScopedPath file{temp_dir() / "test_qwen4_q8_consumer_selector.gguf"};
     fixture.write_single(file.path);
@@ -1698,21 +1698,27 @@ TEST_CASE("qwen4_gguf_plan Q8 consumer selector: default gates Q8Code to wired G
         "layers.0.linear_attn.in_proj_qkv.weight",
         "layers.0.linear_attn.in_proj_z.weight",
         "layers.0.linear_attn.out_proj.weight",
-        "lm_head.weight"};
-    const std::set<std::string> unwired_q8{
+        "lm_head.weight",
         "layers.1.self_attn.q_proj.weight",
         "layers.1.self_attn.k_proj.weight",
         "layers.1.self_attn.v_proj.weight",
         "layers.1.self_attn.o_proj.weight",
         "layers.0.attn_hyper_connection.down_inject.weight",
-        "layers.1.attn_hyper_connection.down_inject.weight",
+        "layers.0.attn_hyper_connection.input_mix_weight_up.weight",
+        "layers.0.mlp_hyper_connection.down_inject.weight",
         "layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
+        "layers.1.attn_hyper_connection.down_inject.weight",
+        "layers.1.attn_hyper_connection.input_mix_weight_up.weight",
+        "layers.1.mlp_hyper_connection.down_inject.weight",
         "layers.1.mlp_hyper_connection.input_mix_weight_up.weight",
         "hyper_connection_mixer.input_mix_weight_down.weight",
         "hyper_connection_mixer.input_mix_weight_up.weight",
         "layers.0.mlp.shared_expert.gate_proj.weight",
         "layers.0.mlp.shared_expert.up_proj.weight",
-        "layers.0.mlp.shared_expert.down_proj.weight"};
+        "layers.0.mlp.shared_expert.down_proj.weight",
+        "layers.1.mlp.shared_expert.gate_proj.weight",
+        "layers.1.mlp.shared_expert.up_proj.weight",
+        "layers.1.mlp.shared_expert.down_proj.weight"};
 
     for (const GgufTensorSpec& spec : plan.tensors) {
         CAPTURE(spec.internal_name);
@@ -1723,10 +1729,7 @@ TEST_CASE("qwen4_gguf_plan Q8 consumer selector: default gates Q8Code to wired G
         } else {
             CHECK(spec.plan.logical != ttiom::dense::LogicalFormat::Q8Code);
             CHECK_FALSE(spec.q8.has_value());
-            if (unwired_q8.contains(spec.internal_name)) {
-                CHECK(
-                    spec.plan.fallback_reason.find("qwen4.dense_q8_codes: consumer unavailable") != std::string::npos);
-            }
+            CHECK(spec.plan.fallback_reason.find("qwen4.dense_q8_codes") == std::string::npos);
         }
     }
 

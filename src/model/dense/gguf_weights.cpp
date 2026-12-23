@@ -141,7 +141,9 @@ bool dense_stream_eligible(std::uint32_t rows, std::uint32_t cols) {
 }
 
 bool q8_consumer_wired(std::string_view family) {
-    return family == "gdn_qkv" || family == "gdn_z" || family == "gdn_out" || family == "lm_head";
+    return family == "gdn_qkv" || family == "gdn_z" || family == "gdn_out" || family == "lm_head" ||
+           family == "gr_hc" || family == "qsa_q" || family == "qsa_k" || family == "qsa_v" || family == "qsa_o" ||
+           family == "shared";
 }
 
 // Resolves and validates one matrix's plan from its own GgufSet sources and the effective sharded table.

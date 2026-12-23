@@ -297,6 +297,29 @@ bool qsa_layer(const Qwen4Args& a, int layer) {
            a.layer_types[static_cast<std::size_t>(layer)] == "full_attention";
 }
 
+ops::QsaProjBlock make_qsa_proj_block(
+    const StageEnv& env, int layer, ops::QsaProjKind kind, std::string_view rel_name) {
+    ops::QsaProjBlock blk{
+        .kind = kind,
+        .weight = &env.weight(layer, rel_name),
+        .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+        .weight_format = std::nullopt,
+        .scales = std::nullopt};
+    if (kind == ops::QsaProjKind::IndexQK) {
+        return blk;  // IndexQK is protected and never Q8Code.
+    }
+    const std::string full = "layers." + std::to_string(layer) + "." + std::string(rel_name);
+    const dense::MatrixPlan& plan = env.dense_plan(full);
+    if (plan.logical == dense::LogicalFormat::Q8Code) {
+        if (plan.fidelity != dense::Fidelity::HiFi4) {
+            throw std::invalid_argument("qwen4 qsa: Q8Code matrix " + full + " requires HiFi4 fidelity");
+        }
+        blk.weight_format = ops::WeightFormat::Q8Code;
+        blk.scales = env.scale(layer, rel_name);
+    }
+    return blk;
+}
+
 // A loaded QSA layer's norm weights, each per-head weight replicated to [1, W] bf16 TILE (block_norm's form).
 struct LayerConsts {
     ttnn::Tensor q_norm;  // [1, 4096]
@@ -546,18 +569,10 @@ public:
             const bool use_l1 = qsa_fused_decode_ && b.handoff.qsa_reads_l1 && b.attn_x32_l1.has_value();
             const ttnn::Tensor& proj_x = use_l1 ? *b.attn_x32_l1 : x;
             const std::array<ops::QsaProjBlock, 4> blocks{{
-                {.kind = ops::QsaProjKind::QGate,
-                 .weight = &env_.weight(layer, w + "q_proj.weight"),
-                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-                {.kind = ops::QsaProjKind::K,
-                 .weight = &env_.weight(layer, w + "k_proj.weight"),
-                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-                {.kind = ops::QsaProjKind::V,
-                 .weight = &env_.weight(layer, w + "v_proj.weight"),
-                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-                {.kind = ops::QsaProjKind::IndexQK,
-                 .weight = &env_.weight(layer, w + "indexer.index_qk_proj.weight"),
-                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                make_qsa_proj_block(env_, layer, ops::QsaProjKind::QGate, w + "q_proj.weight"),
+                make_qsa_proj_block(env_, layer, ops::QsaProjKind::K, w + "k_proj.weight"),
+                make_qsa_proj_block(env_, layer, ops::QsaProjKind::V, w + "v_proj.weight"),
+                make_qsa_proj_block(env_, layer, ops::QsaProjKind::IndexQK, w + "indexer.index_qk_proj.weight"),
             }};
             const ops::QsaProjOutputs proj_out{.q = q_, .gate = gate_, .k = k_, .v = v_, .ix_qk = qk_};
             ops::qsa_proj(proj_x, blocks, proj_out, ops::QsaProjConfig{}, live_rows);

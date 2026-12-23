@@ -47,6 +47,26 @@ bool is_qsa_layer(const Qwen4Args& args, int layer) {
     return std::find(args.qsa_layers.begin(), args.qsa_layers.end(), layer) != args.qsa_layers.end();
 }
 
+struct GrQ8Dispatch {
+    std::optional<ops::WeightFormat> weight_format = std::nullopt;
+    std::optional<ttnn::Tensor> scales = std::nullopt;
+};
+
+GrQ8Dispatch gr_q8_dispatch(const StageEnv& env, bool is_top, int layer, std::string_view rel_name) {
+    const std::string full =
+        is_top ? std::string(rel_name) : ("layers." + std::to_string(layer) + "." + std::string(rel_name));
+    const dense::MatrixPlan& plan = env.dense_plan(full);
+    if (plan.logical != dense::LogicalFormat::Q8Code) {
+        return {};
+    }
+    if (plan.fidelity != dense::Fidelity::HiFi4) {
+        throw std::invalid_argument("qwen4 gr: Q8Code matrix " + full + " requires HiFi4 fidelity");
+    }
+    return GrQ8Dispatch{
+        .weight_format = ops::WeightFormat::Q8Code,
+        .scales = is_top ? env.scale_top(rel_name) : env.scale(layer, rel_name)};
+}
+
 ttnn::Tensor zeros(StageEnv& env, int width, ttnn::DataType dtype) {
     return ttnn::zeros(
         ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), static_cast<std::uint32_t>(width)}),
@@ -74,10 +94,12 @@ ttnn::Tensor constant_columns(StageEnv& env, int width, const std::vector<int>& 
 
 // A read's scratch, shared by the reads of one program: at R 2,048 under hc, xn and g are 64 MB each.
 struct GrScratch {
-    ttnn::Tensor xn;    // [R, 4·hidden]: the normalized streams, fp32 under hc, else bf16
-    ttnn::Tensor di;    // [R, lowrank + 128] fp32: [down ‖ inject], padded as down_inject (WeightMatmul::width)
-    ttnn::Tensor down;  // [R, lowrank] fp32
-    ttnn::Tensor act;   // [R, lowrank]: silu(down / 4), fp32 under hc, else bf16
+    ttnn::Tensor xn;  // [R, 4·hidden]: the normalized streams, fp32 under hc, else bf16
+    ttnn::Tensor di;  // [R, lowrank + 128] fp32: [down ‖ inject], padded as down_inject (WeightMatmul::width)
+    std::optional<ttnn::Tensor>
+        di_unpadded;                // [R, lowrank + 128] fp32 when di is WidthSharded-padded + BankOrder layer
+    ttnn::Tensor down;              // [R, lowrank] fp32
+    ttnn::Tensor act;               // [R, lowrank]: silu(down / 4), fp32 under hc, else bf16
     std::optional<ttnn::Tensor> g;  // [R, 4·hidden] fp32: the gate, then g ⊙ xn (nullopt when reuse_in_as_g)
     ttnn::Tensor quarter;           // [R, 128] fp32: the pre-mix, 1 / 4 at columns 32s
 };
@@ -92,16 +114,18 @@ std::shared_ptr<GrScratch> make_gr_scratch(
     bool reuse_in_as_g,
     const ttnn::Tensor* shared_xn) {
     const int streams = env.args.hc_count * env.args.hidden_size, lowrank = env.args.hc_lowrank;
+    const int logical_di = lowrank + kInjectWidth;
+    const int di_width = has_post ? static_cast<int>(down.width(logical_di)) : logical_di;
     std::vector<int> columns;
     for (int s = 0; s < env.args.hc_count; ++s) {
         columns.push_back(s * dense::kColumnPitch);
     }
     return std::make_shared<GrScratch>(GrScratch{
         .xn = shared_xn != nullptr ? *shared_xn : zeros(env, streams, act_dtype),
-        .di = zeros(
-            env,
-            has_post ? static_cast<int>(down.width(lowrank + kInjectWidth)) : lowrank + kInjectWidth,
-            ttnn::DataType::FLOAT32),
+        .di = zeros(env, di_width, ttnn::DataType::FLOAT32),
+        .di_unpadded = (has_post && di_width > logical_di)
+                           ? std::optional<ttnn::Tensor>(zeros(env, logical_di, ttnn::DataType::FLOAT32))
+                           : std::nullopt,
         .down = zeros(env, lowrank, ttnn::DataType::FLOAT32),
         .act = zeros(env, lowrank, act_dtype),
         .g = reuse_in_as_g ? std::nullopt : std::optional<ttnn::Tensor>(zeros(env, streams, ttnn::DataType::FLOAT32)),
@@ -153,10 +177,12 @@ public:
         const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
         const int key_layer = spec_.top ? kTopLayer : layer;
         const std::uint32_t lowrank = s.down.logical_shape()[-1];
-        // The weight and the output padded alike when DRAM-sharded (the padding columns are never read).
-        const std::uint32_t want = down_.width(lowrank + (spec_.post != nullptr ? kInjectWidth : 0));
-        ttnn::Tensor& di = spec_.post != nullptr ? s.di : s.down;
+        const std::uint32_t logical_w = lowrank + (spec_.post != nullptr ? kInjectWidth : 0);
         const bool down_bank_order = down_.layout_for(key_layer) == dense::LayoutKind::BankOrder;
+        // BankOrder (including Q8Code) uses exact logical width; WidthSharded pads output to down_.width(...).
+        const std::uint32_t want = down_bank_order ? logical_w : down_.width(logical_w);
+        ttnn::Tensor& di =
+            spec_.post != nullptr ? ((down_bank_order && s.di_unpadded) ? *s.di_unpadded : s.di) : s.down;
         if ((!down_bank_order && down_w.logical_shape()[-1] != want) || di.logical_shape()[-1] != want) {
             throw std::logic_error(
                 "qwen4 gr: " + down_name() + " has " + std::to_string(down_w.logical_shape()[-1]) +
@@ -170,7 +196,7 @@ public:
         if (spec_.post != nullptr) {
             const std::uint32_t R = env_.R;
             ttnn::slice(
-                s.di,
+                di,
                 ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
                 ttsl::SmallVector<std::uint32_t>{1, 1, R, lowrank},
                 ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1},
@@ -195,7 +221,7 @@ public:
             ttnn::Tensor& post = *spec_.post;
             const std::uint32_t R = env_.R;
             ttnn::slice(
-                s.di,
+                di,
                 ttsl::SmallVector<std::uint32_t>{0, 0, 0, lowrank},
                 ttsl::SmallVector<std::uint32_t>{1, 1, R, lowrank + kInjectWidth},
                 ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1},
@@ -462,28 +488,56 @@ public:
             post_out = post_direct_l1 ? post_l1_slot : s.post_dram;
         }
 
+        const std::string dn = down_name();
+        const GrQ8Dispatch down_q8 = gr_q8_dispatch(env_, spec_.top, layer, dn);
+
         if (env_.gr_deferred_norm) {
             if (run_norm) {
                 const ttnn::Tensor& norm_w = weight(layer, "hc_norm.weight");
-                const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
-                ops::gr_site_deferred(
-                    spec_.in,
-                    std::nullopt,
-                    std::nullopt,
-                    std::nullopt,
-                    norm_w,
-                    down_w,
-                    std::nullopt,
-                    s.xn,
-                    s.act,
-                    post_out,
-                    ops::GrSiteDeferredConfig{
-                        .mode = ops::GrSiteDeferredMode::NormDownOnly,
-                        .emit_inject = has_post,
-                        .eps = eps_,
-                        .zero_centred = true,
-                        .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-                    live_rows);
+                const ttnn::Tensor& down_w = top_or_layer(layer, dn);
+                if (down_q8.weight_format == ops::WeightFormat::Q8Code) {
+                    ops::gr_write_norm(
+                        spec_.in,
+                        std::nullopt,
+                        std::nullopt,
+                        std::nullopt,
+                        norm_w,
+                        std::nullopt,
+                        s.xn,
+                        ops::GrWriteNormConfig{
+                            .mode = ops::GrWriteNormMode::NormOnly, .eps = eps_, .zero_centred = true},
+                        live_rows);
+                    ops::gr_down(
+                        s.xn,
+                        down_w,
+                        s.act,
+                        post_out,
+                        ops::GrDownConfig{
+                            .emit_inject = has_post,
+                            .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                            .weight_format = down_q8.weight_format},
+                        live_rows,
+                        down_q8.scales);
+                } else {
+                    ops::gr_site_deferred(
+                        spec_.in,
+                        std::nullopt,
+                        std::nullopt,
+                        std::nullopt,
+                        norm_w,
+                        down_w,
+                        std::nullopt,
+                        s.xn,
+                        s.act,
+                        post_out,
+                        ops::GrSiteDeferredConfig{
+                            .mode = ops::GrSiteDeferredMode::NormDownOnly,
+                            .emit_inject = has_post,
+                            .eps = eps_,
+                            .zero_centred = true,
+                            .fidelity = tt::tt_metal::MathFidelity::HiFi4},
+                        live_rows);
+                }
             }
         } else {
             if (run_norm) {
@@ -500,17 +554,23 @@ public:
                     live_rows);
             }
 
-            const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
+            const ttnn::Tensor& down_w = top_or_layer(layer, dn);
             ops::gr_down(
                 s.xn,
                 down_w,
                 s.act,
                 post_out,
-                ops::GrDownConfig{.emit_inject = has_post, .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-                live_rows);
+                ops::GrDownConfig{
+                    .emit_inject = has_post,
+                    .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                    .weight_format = down_q8.weight_format},
+                live_rows,
+                down_q8.scales);
         }
 
-        const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
+        const std::string un = spec_.weights + "input_mix_weight_up.weight";
+        const GrQ8Dispatch up_q8 = gr_q8_dispatch(env_, spec_.top, layer, un);
+        const ttnn::Tensor& up_w = top_or_layer(layer, un);
         Buffers& b = env_.buffers;
         const bool is_drafter = !spec_.top && layer >= env_.args.num_hidden_layers;
         const bool is_qsa = is_drafter || (!spec_.top && is_qsa_layer(env_.args, layer));
@@ -525,7 +585,8 @@ public:
                 .emit_bf16 = false,
                 .emit_fp32 = false,
                 .mirror_dram = false,
-                .fidelity = tt::tt_metal::MathFidelity::HiFi4};
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                .weight_format = up_q8.weight_format};
 
             if (spec_.top) {
                 if (spec_.x != nullptr) {
@@ -599,7 +660,7 @@ public:
                 x_fp32_out = spec_.x32;
             }
 
-            ops::gr_up_mix(s.act, s.xn, up_w, x_bf16_out, x_fp32_out, x_dram_mirror, up_cfg, live_rows);
+            ops::gr_up_mix(s.act, s.xn, up_w, x_bf16_out, x_fp32_out, x_dram_mirror, up_cfg, live_rows, up_q8.scales);
         } else {
             const bool emit_bf16 = !points_on && spec_.x != nullptr;
             ops::gr_up_mix(
@@ -613,8 +674,10 @@ public:
                     .emit_bf16 = emit_bf16,
                     .emit_fp32 = true,
                     .mirror_dram = false,
-                    .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-                live_rows);
+                    .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                    .weight_format = up_q8.weight_format},
+                live_rows,
+                up_q8.scales);
 
             if (points_on) {
                 env_.point(spec_.points + ".x", layer, spec_.x32);
@@ -708,7 +771,33 @@ public:
             post_in = &s.post_dram;
         }
         if (env_.gr_deferred_norm) {
-            const ttnn::Tensor& down_w = env_.weight(layer, "mlp_hyper_connection.down_inject.weight");
+            constexpr std::string_view kMlpDown = "mlp_hyper_connection.down_inject.weight";
+            const ttnn::Tensor& down_w = env_.weight(layer, kMlpDown);
+            const GrQ8Dispatch down_q8 = gr_q8_dispatch(env_, false, layer, kMlpDown);
+            if (down_q8.weight_format == ops::WeightFormat::Q8Code) {
+                ops::gr_write_norm(
+                    b.streams,
+                    y_in,
+                    std::nullopt,
+                    *post_in,
+                    norm_w,
+                    b.mid,
+                    s.xn,
+                    ops::GrWriteNormConfig{.mode = ops::GrWriteNormMode::WriteNorm, .eps = eps_, .zero_centred = true},
+                    live_rows);
+                ops::gr_down(
+                    s.xn,
+                    down_w,
+                    s.act,
+                    s.post_ffn_l1,
+                    ops::GrDownConfig{
+                        .emit_inject = true,
+                        .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                        .weight_format = down_q8.weight_format},
+                    live_rows,
+                    down_q8.scales);
+                return;
+            }
             ops::gr_site_deferred(
                 b.streams,
                 y_in,
@@ -817,15 +906,38 @@ public:
             return env_.weight(next, "attn_hyper_connection.hc_norm.weight");
         }();
         if (env_.gr_deferred_norm) {
-            const ttnn::Tensor& down_w = [&]() -> const ttnn::Tensor& {
-                if (is_drafter) {
-                    return env_.top("mtp.hyper_connection_mixer.input_mix_weight_down.weight");
-                }
-                if (is_final) {
-                    return env_.top("hyper_connection_mixer.input_mix_weight_down.weight");
-                }
-                return env_.weight(next, "attn_hyper_connection.down_inject.weight");
-            }();
+            const bool down_is_top = is_drafter || is_final;
+            const std::string_view down_rel =
+                is_drafter ? std::string_view("mtp.hyper_connection_mixer.input_mix_weight_down.weight")
+                           : (is_final ? std::string_view("hyper_connection_mixer.input_mix_weight_down.weight")
+                                       : std::string_view("attn_hyper_connection.down_inject.weight"));
+            const ttnn::Tensor& down_w = down_is_top ? env_.top(down_rel) : env_.weight(next, down_rel);
+            const GrQ8Dispatch down_q8 = gr_q8_dispatch(env_, down_is_top, next, down_rel);
+            if (down_q8.weight_format == ops::WeightFormat::Q8Code) {
+                ops::gr_write_norm(
+                    b.mid,
+                    routed_in,
+                    shared_y_in,
+                    s.post_ffn_l1,
+                    norm_w,
+                    b.streams,
+                    s.xn,
+                    ops::GrWriteNormConfig{
+                        .mode = ops::GrWriteNormMode::WriteNormFfnCombine, .eps = eps_, .zero_centred = true},
+                    live_rows);
+                ops::gr_down(
+                    s.xn,
+                    down_w,
+                    s.act,
+                    is_final ? std::nullopt : std::optional<ttnn::Tensor>(s.post_attn_l1),
+                    ops::GrDownConfig{
+                        .emit_inject = !is_final,
+                        .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                        .weight_format = down_q8.weight_format},
+                    live_rows,
+                    down_q8.scales);
+                return;
+            }
             ops::gr_site_deferred(
                 b.mid,
                 routed_in,
@@ -910,9 +1022,13 @@ public:
 
     void run(int layer) override {
         FusedChunkGrScratch& s = *s_;
+        const std::string dn = down_name();
+        const std::string un = spec_.weights + "input_mix_weight_up.weight";
+        const GrQ8Dispatch down_q8 = gr_q8_dispatch(env_, spec_.top, layer, dn);
+        const GrQ8Dispatch up_q8 = gr_q8_dispatch(env_, spec_.top, layer, un);
         const ttnn::Tensor& norm_w = weight(layer, "hc_norm.weight");
-        const ttnn::Tensor& down_w = top_or_layer(layer, down_name());
-        const ttnn::Tensor& up_w = weight(layer, "input_mix_weight_up.weight");
+        const ttnn::Tensor& down_w = top_or_layer(layer, dn);
+        const ttnn::Tensor& up_w = top_or_layer(layer, un);
         const bool has_post = spec_.post != nullptr;
         const bool points_on = env_.gr_points_active();
 
@@ -922,8 +1038,12 @@ public:
             down_w,
             s.act,
             has_post ? std::optional<ttnn::Tensor>(s.post_all) : std::nullopt,
-            ops::GrDownConfig{.emit_inject = has_post, .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-            std::nullopt);
+            ops::GrDownConfig{
+                .emit_inject = has_post,
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                .weight_format = down_q8.weight_format},
+            std::nullopt,
+            down_q8.scales);
 
         // Emit BF16+FP32 directly when point capture/override is off; keep FP32 -> point -> typecast when active.
         const bool fuse_bf16 = !points_on && spec_.x != nullptr;
@@ -938,8 +1058,10 @@ public:
                 .emit_bf16 = fuse_bf16,
                 .emit_fp32 = true,
                 .mirror_dram = false,
-                .fidelity = tt::tt_metal::MathFidelity::HiFi4},
-            std::nullopt);
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                .weight_format = up_q8.weight_format},
+            std::nullopt,
+            up_q8.scales);
 
         if (points_on) {
             env_.point(spec_.points + ".x", layer, spec_.x32);

@@ -5049,6 +5049,11 @@ void add_q8_code_matmul(Table& t) {
         {"q8_code_matmul/lm_head", 2048, 35584, bf16, fp32, 7, 20},
         // GR up (256 x 8192).
         {"q8_code_matmul/gr_up", 256, 8192, bf16, bf16, 80, 60},
+        // QSA o_proj (4096 x 2048), FP32 in/out across 10 QSA layers.
+        {"q8_code_matmul/qsa_o", 4096, 2048, fp32, fp32, 10, 60},
+        // Shared Expert gate/up (2048 x 512) and down (512 x 2048), BF16 in/out across 40 layers.
+        {"q8_code_matmul/shared_gate_up", 2048, 512, bf16, bf16, 80, 60},
+        {"q8_code_matmul/shared_down", 512, 2048, bf16, bf16, 40, 60},
     };
 
     for (const auto& s : specs) {
