@@ -51,6 +51,7 @@
 #include "test_paths.hpp"
 #include "ttiom/dense/memory_report.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gr_down.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/row_write.hpp"
@@ -147,13 +148,28 @@ std::vector<std::uint32_t> iota(std::uint32_t first, std::uint32_t n) {
 TEST_CASE("load: layers {0, 3} but their Engram projections, the mixer and lm_head in chunks; no token_embd.weight") {
     const Gr& g = gr();
     const dense::Weights& w = g.recipe->weights();
-    qwen4::GgufPlanOptions plan_opts;
-    plan_opts.precision = g.recipe->precision();
-    plan_opts.policy.stream = dense::Config{}.dense_stream;
-    const dense::GgufUploadPlan plan = qwen4::qwen4_gguf_plan(g.gguf, g.recipe->args(), false, plan_opts);
     const dense::ds::Device facts = dense::ds::device_facts(device());
+    const bool shared_bank_order = g.recipe->shared_expert_layout() != "off" && g.recipe->args().hidden_size == 2048 &&
+                                   g.recipe->args().shared_expert_intermediate_size == 512 && facts.banks == 8U;
+    qwen4::GgufPlanOptions plan_opts;
+    plan_opts.gr_fused = g.recipe->gr_fused();
+    plan_opts.qsa_fused = g.recipe->qsa_fused();
+    plan_opts.gdn_proj = g.recipe->gdn_fuse().proj;
+    plan_opts.gdn_norm = g.recipe->gdn_fuse().norm;
+    plan_opts.dram_banks = facts.banks;
+    plan_opts.dram_cores = facts.cores;
+    plan_opts.dense_stream_device = ttiom::ops::dense_stream_device_info(device());
+    plan_opts.precision = g.recipe->precision();
+    plan_opts.policy.stream = g.config.dense_stream;
+    plan_opts.shared_expert_bank_order = shared_bank_order;
+    const dense::GgufUploadPlan plan = qwen4::qwen4_gguf_plan(g.gguf, g.recipe->args(), false, plan_opts);
     std::size_t uploaded = 0, bytes = 0;
-    const auto table = qwen4::dram_sharded_table(ttnn::DataType::BFLOAT16);
+    const auto table = qwen4::dram_sharded_table_for(
+        ttnn::DataType::BFLOAT16,
+        g.recipe->gr_fused(),
+        g.recipe->gdn_fuse().proj,
+        g.recipe->qsa_fused(),
+        shared_bank_order);
     const auto tile_bytes = [](ttnn::DataType dtype) -> std::size_t {
         return dtype == ttnn::DataType::FLOAT32 ? 4096U : 2048U;
     };
@@ -218,10 +234,13 @@ TEST_CASE("load: layers {0, 3} but their Engram projections, the mixer and lm_he
     CHECK_THROWS_AS((void)w.top("token_embd.weight"), std::out_of_range);
     CHECK_THROWS_AS((void)w.top("embed.weight"), std::out_of_range);
     CHECK(w.size() == uploaded);
-    // Layer 0 (GDN): GR down ×2, in_proj_qkv (when gdn_fuse.proj), out_proj, in_proj_z, the Shared Expert's 3; layer 3
-    // (QSA): GR down ×2, o, k, v, the indexer, the Shared Expert's 3; the mixer's down. Every table Entry but lm_head.
-    const int gdn_sharded = g.recipe->gdn_fuse().proj ? 8 : 7;
-    CHECK(sharded == gdn_sharded + 9 + 1);
+    // Layer 0 (GDN): GR down ×2, in_proj_qkv (when gdn_fuse.proj), out_proj, in_proj_z, plus the Shared Expert's 3
+    // when not packed in bank-local order; layer 3 (QSA): GR down ×2, o, k, v, the indexer, plus the Shared Expert's 3
+    // when not packed in bank-local order; the mixer's down. Every table Entry but lm_head.
+    const int shared_sharded = shared_bank_order ? 0 : 3;
+    const int gdn_sharded = (g.recipe->gdn_fuse().proj ? 5 : 4) + shared_sharded;
+    const int qsa_sharded = 6 + shared_sharded;
+    CHECK(sharded == gdn_sharded + qsa_sharded + 1);
     CHECK(w.has_layer(0));
     CHECK(w.has_layer(3));
     CHECK_FALSE(w.has_layer(kMissingLayer));
