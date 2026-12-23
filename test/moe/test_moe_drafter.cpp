@@ -41,9 +41,21 @@ constexpr int kDrafterLayer = 40;
 constexpr int kFastExperts = 256;
 constexpr int kFastPicks = 8;
 
+// Built once per process and opened read-only; avoids rewriting ~1.5 MiB on every SUBCASE re-entry.
+const ttiom::GgufSet& shared_mini_drafter_gguf() {
+    struct Shared {
+        TempDir tmp;
+        ttiom::GgufSet gguf;
+        Shared() :
+            gguf(ttiom::test::engine::write_mini_gguf(
+                tmp.path("drafter.gguf"),
+                {.layers = 40, .experts = 4, .hidden = 64, .intermediate = 64, .drafter = true})) {}
+    };
+    static const Shared fixture;
+    return fixture.gguf;
+}
+
 struct DrafterFastRig {
-    TempDir tmp;
-    ttiom::GgufSet drafter;
     World world;
     ttiom::placement::UsageProfile profile;
     std::filesystem::path trace_path;
@@ -61,8 +73,6 @@ struct DrafterFastRig {
         bool with_trace = false,
         bool picks_dma = true,
         ttiom::perf::Breakdown* breakdown = nullptr) :
-        drafter(ttiom::test::engine::write_mini_gguf(
-            tmp.path("drafter.gguf"), {.layers = 40, .experts = 4, .hidden = 64, .intermediate = 64, .drafter = true})),
         profile(ttiom::placement::UsageProfile::load(
             {.layers = kLayers,
              .experts = static_cast<std::uint16_t>(experts),
@@ -95,7 +105,7 @@ struct DrafterFastRig {
         policy = pol.get();
         MoeOptions opts;
         opts.fast_path = fast_path;
-        opts.drafter = &drafter;
+        opts.drafter = &shared_mini_drafter_gguf();
         opts.breakdown = breakdown;
         if (all_cold) {
             opts.reproducible = true;
@@ -148,9 +158,6 @@ std::vector<ttiom::placement::StepRecord> read_step_records(const std::filesyste
 }  // namespace
 
 TEST_CASE("MOE drafter: route/variants/hot on layer 40 use drafter_hot, count row 40, leave heat unchanged") {
-    TempDir tmp;
-    const ttiom::GgufSet drafter(ttiom::test::engine::write_mini_gguf(
-        tmp.path("drafter.gguf"), {.layers = 40, .experts = 4, .hidden = 64, .intermediate = 64, .drafter = true}));
     World world;
     world.drafter_hot_variants = 3;
     world.drafter_hot_variant = 2;
@@ -161,7 +168,7 @@ TEST_CASE("MOE drafter: route/variants/hot on layer 40 use drafter_hot, count ro
     auto shape = kShape;
     shape.drafter_layers = 1;
     MoeOptions options;
-    options.drafter = &drafter;
+    options.drafter = &shared_mini_drafter_gguf();
 
     auto step = ttiom::moe::testing::make(make_backend(world), shape, std::move(policy), profile, nullptr, options);
     ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
