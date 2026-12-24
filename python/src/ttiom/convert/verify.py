@@ -6,14 +6,18 @@ Checks structure, metadata, sharding, tensor shapes/types, and finite/canonical 
 
 import argparse
 import dataclasses
+import json
 import re
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import gguf
 import numpy as np
 
+from ttiom.convert import card_gguf, card_profile, rtn, rules
 from ttiom.convert import gguf as tg
-from ttiom.convert import rtn, rules
+from ttiom.convert.card_gguf import CardType
 
 QT = gguf.GGMLQuantizationType
 _SHARD_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$")
@@ -91,6 +95,45 @@ def _get(reader: gguf.GGUFReader, key: str, path: Path):
     return field.contents()
 
 
+def _discover_shard_set[T](
+    path: Path,
+    initial: T,
+    split_count: int | None,
+    read_header: Callable[[Path], T],
+    *,
+    kind_label: str,
+) -> tuple[list[Path], list[T]]:
+    if split_count is None:
+        return [path], [initial]
+    if split_count <= 1:
+        raise VerifyError(f"{path.name}: single-file {kind_label} must omit split.count (found {split_count})")
+
+    m = _SHARD_RE.match(path.name)
+    if not m:
+        raise VerifyError(f"{path.name}: multi-shard filename must match <prefix>-<NNNNN>-of-<MMMMM>.gguf")
+    prefix, one_based, total = m.group(1), int(m.group(2)), int(m.group(3))
+    if total != split_count:
+        raise VerifyError(f"{path.name}: filename shard count {total} != split.count {split_count}")
+    if not (1 <= one_based <= total):
+        raise VerifyError(f"{path.name}: filename shard index {one_based} out of range 1..{total}")
+
+    paths: list[Path] = []
+    headers: list[T] = []
+    for idx in range(split_count):
+        shard_path = path.parent / f"{prefix}-{idx + 1:05d}-of-{split_count:05d}.gguf"
+        if not shard_path.is_file():
+            raise VerifyError(f"{shard_path.name}: missing shard {idx + 1} of {split_count}")
+        paths.append(shard_path)
+        if idx == one_based - 1:
+            headers.append(initial)
+        else:
+            try:
+                headers.append(read_header(shard_path))
+            except Exception as err:
+                raise VerifyError(f"{shard_path.name}: failed to parse GGUF header: {err}") from err
+    return paths, headers
+
+
 def _discover_shards(path: Path) -> tuple[list[Path], list[gguf.GGUFReader]]:
     if not path.is_file():
         raise VerifyError(f"{path}: file does not exist")
@@ -100,107 +143,427 @@ def _discover_shards(path: Path) -> tuple[list[Path], list[gguf.GGUFReader]]:
         raise VerifyError(f"{path.name}: failed to parse GGUF header: {err}") from err
 
     split_count_field = initial.get_field("split.count")
-    if split_count_field is None:
-        return [path], [initial]
+    count = None if split_count_field is None else int(split_count_field.contents())
+    return _discover_shard_set(path, initial, count, gguf.GGUFReader, kind_label="portable GGUF")
 
-    count = int(split_count_field.contents())
-    if count <= 1:
-        raise VerifyError(f"{path.name}: single-file portable GGUF must omit split.count (found {count})")
 
-    m = _SHARD_RE.match(path.name)
-    if not m:
-        raise VerifyError(f"{path.name}: multi-shard filename must match <prefix>-<NNNNN>-of-<MMMMM>.gguf")
-    prefix, one_based, total = m.group(1), int(m.group(2)), int(m.group(3))
-    if total != count:
-        raise VerifyError(f"{path.name}: filename shard count {total} != split.count {count}")
-    if not (1 <= one_based <= total):
-        raise VerifyError(f"{path.name}: filename shard index {one_based} out of range 1..{total}")
+def _discover_card_shards(path: Path, initial: card_gguf.GgufHeader) -> tuple[list[Path], list[card_gguf.GgufHeader]]:
+    split_count_kv = initial.kvs.get("split.count")
+    count = None if split_count_kv is None else int(split_count_kv.value)
+    return _discover_shard_set(path, initial, count, card_gguf.read_gguf_header, kind_label="Card GGUF")
 
-    paths: list[Path] = []
-    readers: list[gguf.GGUFReader] = []
-    for idx in range(count):
-        shard_path = path.parent / f"{prefix}-{idx + 1:05d}-of-{count:05d}.gguf"
-        if not shard_path.is_file():
-            raise VerifyError(f"{shard_path.name}: missing shard {idx + 1} of {count}")
-        paths.append(shard_path)
-        if idx == one_based - 1:
-            readers.append(initial)
-        else:
-            try:
-                readers.append(gguf.GGUFReader(shard_path))
-            except Exception as err:
-                raise VerifyError(f"{shard_path.name}: failed to parse GGUF header: {err}") from err
-    return paths, readers
+
+def _check_bf16_stream(f, path: Path, name: str, offset: int, nbytes: int) -> None:
+    if nbytes % 2 != 0:
+        raise VerifyError(f"{path.name}: {name}: BF16 byte size {nbytes} is not even")
+    f.seek(offset)
+    remaining = nbytes
+    chunk_sz = (_CHUNK_BYTES // 2) * 2
+    while remaining > 0:
+        raw = f.read(min(remaining, chunk_sz))
+        if not raw or len(raw) % 2 != 0:
+            raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
+        u16 = np.frombuffer(raw, dtype="<u2")
+        if ((u16 & 0x7F80) == 0x7F80).any():
+            raise VerifyError(f"{path.name}: {name}: contains non-finite BF16 value")
+        if (u16 == 0x8000).any():
+            raise VerifyError(f"{path.name}: {name}: contains non-canonical -0 BF16 value")
+        remaining -= len(raw)
+
+
+def _check_f32_stream(f, path: Path, name: str, offset: int, nbytes: int) -> None:
+    if nbytes % 4 != 0:
+        raise VerifyError(f"{path.name}: {name}: F32 byte size {nbytes} is not a multiple of 4")
+    f.seek(offset)
+    remaining = nbytes
+    chunk_sz = (_CHUNK_BYTES // 4) * 4
+    while remaining > 0:
+        raw = f.read(min(remaining, chunk_sz))
+        if not raw or len(raw) % 4 != 0:
+            raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
+        u32 = np.frombuffer(raw, dtype="<u4")
+        if ((u32 & 0x7F800000) == 0x7F800000).any():
+            raise VerifyError(f"{path.name}: {name}: contains non-finite F32 value")
+        if (u32 == 0x80000000).any():
+            raise VerifyError(f"{path.name}: {name}: contains non-canonical -0 F32 value")
+        remaining -= len(raw)
+
+
+def _check_mxfp4_stream(f, path: Path, name: str, offset: int, nbytes: int) -> None:
+    if nbytes % 17 != 0:
+        raise VerifyError(f"{path.name}: {name}: MXFP4 byte size {nbytes} is not a multiple of 17")
+    f.seek(offset)
+    remaining = nbytes
+    chunk_sz = (_CHUNK_BYTES // 17) * 17
+    while remaining > 0:
+        raw = f.read(min(remaining, chunk_sz))
+        if not raw or len(raw) % 17 != 0:
+            raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
+        blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 17)
+        scales = blocks[:, 0]
+        if (scales < rtn.S_MIN).any() or (scales > rtn.S_MAX).any():
+            raise VerifyError(f"{path.name}: {name}: MXFP4 E8M0 scale outside [{rtn.S_MIN}, {rtn.S_MAX}]")
+        packed = blocks[:, 1:]
+        if ((packed & 0x0F) == 0x8).any() or (((packed >> 4) & 0x0F) == 0x8).any():
+            raise VerifyError(f"{path.name}: {name}: MXFP4 contains non-canonical -0 nibble (0x8)")
+        remaining -= len(raw)
+
+
+def _check_q8_0_stream(f, path: Path, name: str, offset: int, nbytes: int) -> None:
+    if nbytes % 34 != 0:
+        raise VerifyError(f"{path.name}: {name}: Q8_0 byte size {nbytes} is not a multiple of 34")
+    f.seek(offset)
+    remaining = nbytes
+    chunk_sz = (_CHUNK_BYTES // 34) * 34
+    while remaining > 0:
+        raw = f.read(min(remaining, chunk_sz))
+        if not raw or len(raw) % 34 != 0:
+            raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
+        blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
+        scales_u16 = np.ascontiguousarray(blocks[:, :2]).view("<u2").reshape(-1)
+        if ((scales_u16 & 0x7C00) == 0x7C00).any():
+            raise VerifyError(f"{path.name}: {name}: contains non-finite Q8_0 scale (fp16 NaN/Inf)")
+        remaining -= len(raw)
+
+
+def _check_standard_tensor_values(path: Path, name: str, ttype: QT, offset: int, nbytes: int) -> None:
+    """Stream-verify finite & canonical values of one standard GGML tensor payload."""
+    with open(path, "rb") as f:
+        if ttype == QT.BF16:
+            _check_bf16_stream(f, path, name, offset, nbytes)
+        elif ttype == QT.F32:
+            _check_f32_stream(f, path, name, offset, nbytes)
+        elif ttype == QT.MXFP4:
+            _check_mxfp4_stream(f, path, name, offset, nbytes)
+        elif ttype == QT.Q8_0:
+            _check_q8_0_stream(f, path, name, offset, nbytes)
 
 
 def _check_tensor_values(path: Path, tensor) -> None:
     """Stream-verify finite & canonical values of one tensor payload."""
-    ttype = tensor.tensor_type
-    nbytes = int(tensor.n_bytes)
-    offset = int(tensor.data_offset)
-    name = tensor.name
+    _check_standard_tensor_values(path, tensor.name, tensor.tensor_type, int(tensor.data_offset), int(tensor.n_bytes))
+
+
+def _check_bfp8_tiles_stream(f, path: Path, name: str, offset: int, nbytes: int, *, q8_code: bool = False) -> None:
+    if nbytes % 1088 != 0:
+        raise VerifyError(f"{path.name}: {name}: BFP8_B tile section {nbytes} is not a multiple of 1088")
+    f.seek(offset)
+    remaining = nbytes
+    chunk_sz = (_CHUNK_BYTES // 1088) * 1088
+    while remaining > 0:
+        raw = f.read(min(remaining, chunk_sz))
+        if not raw or len(raw) % 1088 != 0:
+            raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
+        tiles = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 1088)
+        if q8_code:
+            exps = tiles[:, :64]
+            if not ((exps == 0) | (exps == 133) | (exps == 134)).all():
+                raise VerifyError(f"{path.name}: {name}: TTIOM_Q8_CODE_SCALE has invalid code exponent")
+        sm = tiles[:, 64:]
+        if (sm == 0x80).any():
+            raise VerifyError(f"{path.name}: {name}: contains non-canonical -0 (0x80) in BFP8_B tile")
+        remaining -= len(raw)
+
+
+def _check_card_tensor_values(
+    path: Path,
+    t: card_gguf.CardTensorInfo,
+    nbytes: int,
+    desc: dict[str, Any] | None,
+) -> None:
+    name = t.name
+    offset = t.data_offset
+    if not card_gguf.is_card_type(t.type_id):
+        _check_standard_tensor_values(path, name, QT(t.type_id), offset, nbytes)
+        return
+
+    assert desc is not None
+    ctype = CardType(t.type_id)
+    layout = desc["layout"]
+    banks = int(desc["banks"])
+    kt = int(desc["kt"])
+    nt_per_bank = int(desc["nt_per_bank"])
+    stride = int(desc["bank_stride_bytes"])
 
     with open(path, "rb") as f:
-        f.seek(offset)
-        remaining = nbytes
-        if ttype == QT.BF16:
-            chunk_sz = (_CHUNK_BYTES // 2) * 2
+        if ctype == CardType.TTIOM_BFP4_B:
+            if layout == "bank_local_nmajor":
+                bank_tile_bytes = kt * nt_per_bank * 576
+                ranges = [(offset + b * stride, bank_tile_bytes) for b in range(banks)]
+            else:
+                ranges = [(offset, nbytes)]
+            chunk_sz = (_CHUNK_BYTES // 576) * 576
+            for start, length in ranges:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    raw = f.read(min(remaining, chunk_sz))
+                    if not raw or len(raw) % 576 != 0:
+                        raise VerifyError(f"{path.name}: {name}: unexpected EOF in TTIOM_BFP4_B")
+                    tiles = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 576)
+                    nibs = tiles[:, 64:]
+                    if ((nibs & 0x0F) == 0x8).any() or (((nibs >> 4) & 0x0F) == 0x8).any():
+                        raise VerifyError(f"{path.name}: {name}: TTIOM_BFP4_B contains non-canonical -0 nibble (0x8)")
+                    remaining -= len(raw)
+        elif ctype == CardType.TTIOM_BFP8_B:
+            if layout == "bank_local_nmajor":
+                bank_tile_bytes = kt * nt_per_bank * 1088
+                for b in range(banks):
+                    _check_bfp8_tiles_stream(f, path, name, offset + b * stride, bank_tile_bytes, q8_code=False)
+            else:
+                _check_bfp8_tiles_stream(f, path, name, offset, nbytes, q8_code=False)
+        elif ctype == CardType.TTIOM_MXFP4_CODED:
+            f.seek(offset)
+            remaining = nbytes
+            chunk_sz = (_CHUNK_BYTES // 1088) * 1088
             while remaining > 0:
                 raw = f.read(min(remaining, chunk_sz))
-                if not raw or len(raw) % 2 != 0:
-                    raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
-                u16 = np.frombuffer(raw, dtype="<u2")
-                if ((u16 & 0x7F80) == 0x7F80).any():
-                    raise VerifyError(f"{path.name}: {name}: contains non-finite BF16 value")
-                if (u16 == 0x8000).any():
-                    raise VerifyError(f"{path.name}: {name}: contains non-canonical -0 BF16 value")
+                if not raw or len(raw) % 1088 != 0:
+                    raise VerifyError(f"{path.name}: {name}: unexpected EOF in TTIOM_MXFP4_CODED")
+                pages = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 1088)
+                exps = pages[:, 512:576]
+                if (exps < rtn.S_MIN + 1).any() or (exps > rtn.S_MAX + 1).any():
+                    lo, hi = rtn.S_MIN + 1, rtn.S_MAX + 1
+                    raise VerifyError(f"{path.name}: {name}: TTIOM_MXFP4_CODED stored exponent outside [{lo}, {hi}]")
+                for slice_nibs in (pages[:, :512], pages[:, 576:]):
+                    if ((slice_nibs & 0x0F) == 0x8).any() or (((slice_nibs >> 4) & 0x0F) == 0x8).any():
+                        raise VerifyError(
+                            f"{path.name}: {name}: TTIOM_MXFP4_CODED contains non-canonical -0 nibble (0x8)"
+                        )
                 remaining -= len(raw)
-        elif ttype == QT.F32:
-            chunk_sz = (_CHUNK_BYTES // 4) * 4
-            while remaining > 0:
-                raw = f.read(min(remaining, chunk_sz))
-                if not raw or len(raw) % 4 != 0:
-                    raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
-                u32 = np.frombuffer(raw, dtype="<u4")
-                if ((u32 & 0x7F800000) == 0x7F800000).any():
-                    raise VerifyError(f"{path.name}: {name}: contains non-finite F32 value")
-                if (u32 == 0x80000000).any():
-                    raise VerifyError(f"{path.name}: {name}: contains non-canonical -0 F32 value")
-                remaining -= len(raw)
-        elif ttype == QT.MXFP4:
-            if nbytes % 17 != 0:
-                raise VerifyError(f"{path.name}: {name}: MXFP4 byte size {nbytes} is not a multiple of 17")
-            chunk_sz = (_CHUNK_BYTES // 17) * 17
-            while remaining > 0:
-                raw = f.read(min(remaining, chunk_sz))
-                if not raw or len(raw) % 17 != 0:
-                    raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
-                blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 17)
-                scales = blocks[:, 0]
-                if (scales < rtn.S_MIN).any() or (scales > rtn.S_MAX).any():
-                    raise VerifyError(f"{path.name}: {name}: MXFP4 E8M0 scale outside [{rtn.S_MIN}, {rtn.S_MAX}]")
-                packed = blocks[:, 1:]
-                if ((packed & 0x0F) == 0x8).any() or (((packed >> 4) & 0x0F) == 0x8).any():
-                    raise VerifyError(f"{path.name}: {name}: MXFP4 contains non-canonical -0 nibble (0x8)")
-                remaining -= len(raw)
-        elif ttype == QT.Q8_0:
-            if nbytes % 34 != 0:
-                raise VerifyError(f"{path.name}: {name}: Q8_0 byte size {nbytes} is not a multiple of 34")
-            chunk_sz = (_CHUNK_BYTES // 34) * 34
-            while remaining > 0:
-                raw = f.read(min(remaining, chunk_sz))
-                if not raw or len(raw) % 34 != 0:
-                    raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
-                blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 34)
-                scales_u16 = np.ascontiguousarray(blocks[:, :2]).view("<u2").reshape(-1)
+        elif ctype == CardType.TTIOM_Q8_CODE_SCALE:
+            scale_off = int(desc["scale_offset_bytes"])
+            code_bytes = kt * nt_per_bank * 1088
+            scale_bytes = kt * nt_per_bank * card_gguf.Q8_SCALE_STRIP_BYTES
+            for b in range(banks):
+                base = offset + b * stride
+                _check_bfp8_tiles_stream(f, path, name, base, code_bytes, q8_code=True)
+                f.seek(base + scale_off)
+                raw_s = f.read(scale_bytes)
+                if len(raw_s) != scale_bytes:
+                    raise VerifyError(f"{path.name}: {name}: unexpected EOF in TTIOM_Q8_CODE_SCALE scale strip")
+                scales_u16 = np.frombuffer(raw_s, dtype="<u2")
                 if ((scales_u16 & 0x7C00) == 0x7C00).any():
-                    raise VerifyError(f"{path.name}: {name}: contains non-finite Q8_0 scale (fp16 NaN/Inf)")
-                remaining -= len(raw)
+                    raise VerifyError(f"{path.name}: {name}: non-finite binary16 scale in TTIOM_Q8_CODE_SCALE")
+        elif ctype == CardType.TTIOM_BF16_TILED:
+            if layout == "bank_local_nmajor":
+                bank_tile_bytes = kt * nt_per_bank * 2048
+                for b in range(banks):
+                    _check_bf16_stream(f, path, name, offset + b * stride, bank_tile_bytes)
+            else:
+                _check_bf16_stream(f, path, name, offset, nbytes)
+        elif ctype == CardType.TTIOM_F32_TILED:
+            if layout == "bank_local_nmajor":
+                bank_tile_bytes = kt * nt_per_bank * 4096
+                for b in range(banks):
+                    _check_f32_stream(f, path, name, offset + b * stride, bank_tile_bytes)
+            else:
+                _check_f32_stream(f, path, name, offset, nbytes)
+
+
+def _card_get(hdr: card_gguf.GgufHeader, key: str, path: Path):
+    kv = hdr.kvs.get(key)
+    if kv is None:
+        raise VerifyError(f"{path.name}: missing required metadata key {key!r}")
+    return kv.value
+
+
+def _card_get_json(hdr: card_gguf.GgufHeader, key: str, path: Path) -> dict[str, Any]:
+    raw = _card_get(hdr, key, path)
+    if not isinstance(raw, str):
+        raise VerifyError(f"{path.name}: {key!r} must be a JSON string")
+    try:
+        parsed = json.loads(raw)
+    except ValueError as err:
+        raise VerifyError(f"{path.name}: {key!r} is not valid JSON: {err}") from err
+    if not isinstance(parsed, dict):
+        raise VerifyError(f"{path.name}: {key!r} must be a JSON object")
+    return parsed
+
+
+def _verify_card(path: Path, initial: card_gguf.GgufHeader, *, check_values: bool = True) -> VerifySummary:
+    paths, headers = _discover_card_shards(path, initial)
+    n_shards = len(paths)
+    total_bytes = sum(p.stat().st_size for p in paths)
+
+    declared_total: int | None = None
+    actual_total = 0
+    for idx, (sp, hdr) in enumerate(zip(paths, headers, strict=True)):
+        if hdr.version != 3:
+            raise VerifyError(f"{sp.name}: expected GGUF version 3, got {hdr.version}")
+        if not hdr.has_alignment_key or hdr.alignment != tg.ALIGNMENT:
+            raise VerifyError(f"{sp.name}: expected general.alignment == {tg.ALIGNMENT}, got {hdr.alignment}")
+        for k in hdr.kvs:
+            if k.startswith("ttiom-") or "header_pad" in k:
+                raise VerifyError(f"{sp.name}: forbidden key {k!r} in Card File")
+        if n_shards == 1:
+            for sk in ("split.no", "split.count", "split.tensors.count"):
+                if sk in hdr.kvs:
+                    raise VerifyError(f"{sp.name}: single-file Card File must omit {sk}")
+        else:
+            if int(_card_get(hdr, "split.no", sp)) != idx:
+                raise VerifyError(f"{sp.name}: split.no != {idx}")
+            if int(_card_get(hdr, "split.count", sp)) != n_shards:
+                raise VerifyError(f"{sp.name}: split.count != {n_shards}")
+            tc = int(_card_get(hdr, "split.tensors.count", sp))
+            if declared_total is None:
+                declared_total = tc
+            elif tc != declared_total:
+                raise VerifyError(f"{sp.name}: split.tensors.count {tc} != shard 0 value {declared_total}")
+        if idx > 0:
+            for k in hdr.kvs:
+                if k == "general.architecture" or k.startswith(("qwen4exp.", "tokenizer.", "ttiom.card.")):
+                    raise VerifyError(f"{sp.name}: metadata key {k!r} is only allowed on shard 0")
+        actual_total += len(hdr.tensors)
+
+    if n_shards > 1 and actual_total != declared_total:
+        raise VerifyError(f"{paths[0].name}: total tensors {actual_total} != split.tensors.count {declared_total}")
+
+    p0, h0 = paths[0], headers[0]
+    arch = _card_get(h0, "general.architecture", p0)
+    if arch != rules.ARCH:
+        raise VerifyError(f"{p0.name}: general.architecture is {arch!r}, expected {rules.ARCH!r}")
+
+    for key in card_profile.REQUIRED_CARD_KEYS:
+        _card_get(h0, key, p0)
+
+    layout_ver = _card_get(h0, "ttiom.card.layout_version", p0)
+    if isinstance(layout_ver, bool) or int(layout_ver) != card_profile.CARD_LAYOUT_VERSION:
+        raise VerifyError(
+            f"{p0.name}: unsupported ttiom.card.layout_version {layout_ver!r} "
+            f"(expected {card_profile.CARD_LAYOUT_VERSION})"
+        )
+
+    prof_dict = _card_get_json(h0, "ttiom.card.profile", p0)
+    if not card_profile.verify_profile_sha256(prof_dict):
+        raise VerifyError(f"{p0.name}: ttiom.card.profile has invalid or corrupted profile_sha256")
+
+    dev_dict = _card_get_json(h0, "ttiom.card.device", p0)
+    if (
+        dev_dict.get("arch") != "blackhole"
+        or not isinstance(dev_dict.get("dram_banks"), int)
+        or isinstance(dev_dict.get("dram_banks"), bool)
+        or dev_dict["dram_banks"] <= 0
+        or dev_dict.get("page_alignment") != tg.ALIGNMENT
+    ):
+        raise VerifyError(f"{p0.name}: invalid ttiom.card.device contract {dev_dict!r}")
+
+    src_dict = _card_get_json(h0, "ttiom.card.source", p0)
+    if src_dict.get("source_format") not in ("hf_bf16", "gguf") or not isinstance(src_dict.get("gptq"), dict):
+        raise VerifyError(f"{p0.name}: invalid ttiom.card.source metadata")
+
+    descriptors = _card_get_json(h0, "ttiom.card.tensors", p0)
+
+    for key in _REQUIRED_QWEN4_KEYS:
+        _card_get(h0, key, p0)
+    for key in _REQUIRED_TOKENIZER_KEYS:
+        _card_get(h0, key, p0)
+    ple_layers = h0.kv_value("qwen4exp.ple.layers") or []
+    if ple_layers:
+        for key in _REQUIRED_PLE_KEYS:
+            _card_get(h0, key, p0)
+
+    seen_names: set[str] = set()
+    private_names: set[str] = set()
+    tensor_checks: list[tuple[Path, card_gguf.CardTensorInfo, int, dict[str, Any] | None]] = []
+
+    for sp, hdr in zip(paths, headers, strict=True):
+        fsize = hdr.file_size
+        for i, t in enumerate(hdr.tensors):
+            if t.name in seen_names:
+                raise VerifyError(f"{sp.name}: duplicate tensor {t.name!r}")
+            seen_names.add(t.name)
+            if t.data_offset % tg.ALIGNMENT != 0:
+                raise VerifyError(
+                    f"{sp.name}: {t.name}: data_offset {t.data_offset} is not {tg.ALIGNMENT}-byte aligned"
+                )
+            next_off = hdr.tensors[i + 1].data_offset if i + 1 < len(hdr.tensors) else fsize
+            if next_off < t.data_offset:
+                raise VerifyError(f"{sp.name}: {t.name}: overlapping or out-of-order tensor offsets")
+            slot_bytes = next_off - t.data_offset
+
+            if card_gguf.is_card_type(t.type_id):
+                if not card_gguf.known_card_type(t.type_id):
+                    raise VerifyError(f"{sp.name}: {t.name}: unknown private Card type ID 0x{t.type_id:04x}")
+                if t.name not in descriptors:
+                    raise VerifyError(f"{sp.name}: {t.name}: missing descriptor in ttiom.card.tensors")
+                desc = descriptors[t.name]
+                try:
+                    exp_bytes = card_gguf.expected_bytes(desc, t.type_id, t.ne)
+                except ValueError as err:
+                    raise VerifyError(f"{sp.name}: {t.name}: invalid descriptor: {err}") from err
+                if t.data_offset + exp_bytes > fsize:
+                    raise VerifyError(
+                        f"{sp.name}: {t.name}: extends past file end ({t.data_offset + exp_bytes} > {fsize})"
+                    )
+                if card_gguf.align_up(exp_bytes, tg.ALIGNMENT) != slot_bytes:
+                    raise VerifyError(
+                        f"{sp.name}: {t.name}: payload byte size mismatch "
+                        f"(expected aligned {card_gguf.align_up(exp_bytes, tg.ALIGNMENT)}, file span {slot_bytes})"
+                    )
+                private_names.add(t.name)
+                tensor_checks.append((sp, t, exp_bytes, desc))
+            else:
+                if t.name in descriptors:
+                    raise VerifyError(
+                        f"{sp.name}: {t.name}: standard-type tensor must not appear in ttiom.card.tensors"
+                    )
+                try:
+                    exp_bytes = card_gguf.standard_tensor_nbytes(t.type_id, t.ne)
+                except ValueError as err:
+                    raise VerifyError(f"{sp.name}: {t.name}: invalid standard tensor: {err}") from err
+                if t.data_offset + exp_bytes > fsize:
+                    raise VerifyError(
+                        f"{sp.name}: {t.name}: extends past file end ({t.data_offset + exp_bytes} > {fsize})"
+                    )
+                if card_gguf.align_up(exp_bytes, tg.ALIGNMENT) != slot_bytes:
+                    raise VerifyError(
+                        f"{sp.name}: {t.name}: payload byte size mismatch "
+                        f"(expected aligned {card_gguf.align_up(exp_bytes, tg.ALIGNMENT)}, file span {slot_bytes})"
+                    )
+                tensor_checks.append((sp, t, exp_bytes, None))
+
+    extra_descs = set(descriptors.keys()) - private_names
+    if extra_descs:
+        raise VerifyError(
+            f"{p0.name}: ttiom.card.tensors has extra entries not matching private tensors: {sorted(extra_descs)}"
+        )
+
+    if check_values:
+        for sp, t, exp_bytes, desc in tensor_checks:
+            _check_card_tensor_values(sp, t, exp_bytes, desc)
+
+    return VerifySummary(shard_count=n_shards, tensor_count=actual_total, total_bytes=total_bytes)
+
+
+def _is_card_path(path: Path, initial: card_gguf.GgufHeader) -> bool:
+    if initial.is_card_file():
+        return True
+    if "split.count" in initial.kvs and int(initial.kv_value("split.no", 0)) != 0:
+        m = _SHARD_RE.match(path.name)
+        if m:
+            shard0 = path.parent / f"{m.group(1)}-00001-of-{int(m.group(3)):05d}.gguf"
+            if shard0.is_file():
+                try:
+                    return card_gguf.read_gguf_header(shard0).is_card_file()
+                except Exception:
+                    return False
+    return False
 
 
 def verify(path: Path | str, *, check_values: bool = True) -> VerifySummary:
-    """Verify a portable qwen4exp GGUF v3 file or shard set. Raises VerifyError on any violation."""
-    paths, readers = _discover_shards(Path(path))
+    """Verify a portable qwen4exp GGUF v3 or Blackhole Card File (single or sharded)."""
+    p = Path(path)
+    if not p.is_file():
+        raise VerifyError(f"{p}: file does not exist")
+    try:
+        initial = card_gguf.read_gguf_header(p)
+    except Exception as err:
+        raise VerifyError(f"{p.name}: failed to parse GGUF header: {err}") from err
+    if _is_card_path(p, initial):
+        return _verify_card(p, initial, check_values=check_values)
+    # Portable qwen4exp GGUF path (unchanged)
+    paths, readers = _discover_shards(p)
     n_shards = len(paths)
     total_bytes = sum(p.stat().st_size for p in paths)
 

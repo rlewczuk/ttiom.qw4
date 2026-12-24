@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for portable qwen4exp GGUF verifier (single-file, sharded, and failure diagnostics)."""
 
+import json
 import math
 import re
 import shutil
+import struct
 
 import gguf
 import numpy as np
 import pytest
 
-from ttiom.convert import build, cli, testing, verify
+from ttiom.convert import build, card_gguf, cli, testing, verify
 from ttiom.convert import gguf as tg
 from ttiom.convert.verify import VerifyError
 
@@ -188,3 +190,176 @@ def test_verify_fails_on_non_finite_and_non_canonical_values(built_models, tmp_p
         f.write(np.array([0x7E00], dtype="<u2").tobytes())  # fp16 NaN
     with pytest.raises(VerifyError, match="non-finite Q8_0 scale"):
         verify.verify(p_q8)
+
+
+@pytest.fixture(scope="module")
+def built_card_models(mini_checkpoint, tmp_path_factory):
+    """Build one single-file and one multi-shard Card File once for the module."""
+    root = tmp_path_factory.mktemp("verify_cards")
+    stats_dir = root / "stats"
+    testing.write_expert_stats(stats_dir, shape=testing.DEFAULT_SHAPE, seed=0)
+    return {
+        "single": testing.write_mini_card_file(
+            root / "mini.card.gguf",
+            checkpoint_dir=mini_checkpoint,
+            hessians_dir=stats_dir,
+            include_drafter=False,
+        )[0],
+        "sharded": testing.write_mini_card_file(
+            root / "sharded" / "mini.card.gguf",
+            checkpoint_dir=mini_checkpoint,
+            hessians_dir=stats_dir,
+            include_drafter=False,
+            split_max_size=256 * 1024,
+        ),
+    }
+
+
+def _card_header_parts(src) -> tuple[list[tuple], list[tuple[str, int, tuple[int, ...], int]]]:
+    hdr = card_gguf.read_gguf_header(src)
+    kvs = []
+    for k, kv in hdr.kvs.items():
+        if k == "general.alignment":
+            continue
+        if kv.vtype == VT.ARRAY:
+            kvs.append((k, VT.ARRAY, kv.value, kv.sub_type))
+        else:
+            kvs.append((k, kv.vtype, kv.value))
+    descs = json.loads(hdr.kv_value("ttiom.card.tensors"))
+    tensors = []
+    for t in hdr.tensors:
+        if card_gguf.is_card_type(t.type_id):
+            nb = card_gguf.expected_bytes(descs[t.name], t.type_id, t.ne)
+        else:
+            nb = card_gguf.standard_tensor_nbytes(t.type_id, t.ne)
+        tensors.append((t.name, t.type_id, t.ne, nb))
+    return kvs, tensors
+
+
+def test_verify_passes_on_valid_card_single_and_sharded(built_card_models):
+    single = built_card_models["single"]
+    s1 = verify.verify(single)
+    assert s1.shard_count == 1
+    assert s1.tensor_count > 0
+    assert s1.total_bytes == single.stat().st_size
+    assert cli.main(["verify", str(single)]) == 0
+
+    shards = built_card_models["sharded"]
+    assert len(shards) > 1
+    s_first = verify.verify(shards[0])
+    s_last = verify.verify(shards[-1])
+    assert s_first == s_last
+    assert s_first.shard_count == len(shards)
+    assert cli.main(["verify", str(shards[-1])]) == 0
+
+
+def test_verify_card_rejects_metadata_and_header_defects(built_card_models, built_models, tmp_path):
+    single = built_card_models["single"]
+    kvs, tensors = _card_header_parts(single)
+
+    # 1. Wrong layout_version
+    bad_ver = tmp_path / "bad_ver.card.gguf"
+    kvs_ver = [(k, vt, 2 if k == "ttiom.card.layout_version" else v, *s) for k, vt, v, *s in kvs]
+    card_gguf.write_card_header(bad_ver, kvs_ver, tensors)
+    assert cli.main(["verify", str(bad_ver)]) == 1
+    with pytest.raises(VerifyError, match="layout_version"):
+        verify.verify(bad_ver, check_values=False)
+
+    # 2. Missing ttiom.card.* key
+    bad_miss = tmp_path / "missing_key.card.gguf"
+    kvs_miss = [entry for entry in kvs if entry[0] != "ttiom.card.device"]
+    card_gguf.write_card_header(bad_miss, kvs_miss, tensors)
+    assert cli.main(["verify", str(bad_miss)]) == 1
+    with pytest.raises(VerifyError, match="ttiom.card.device"):
+        verify.verify(bad_miss, check_values=False)
+
+    # 3. Corrupted profile_sha256
+    bad_sha = tmp_path / "bad_sha.card.gguf"
+    prof = json.loads(next(v for k, _, v, *_ in kvs if k == "ttiom.card.profile"))
+    prof["profile_sha256"] = "0" * 64
+    kvs_sha = [(k, vt, json.dumps(prof) if k == "ttiom.card.profile" else v, *s) for k, vt, v, *s in kvs]
+    card_gguf.write_card_header(bad_sha, kvs_sha, tensors)
+    assert cli.main(["verify", str(bad_sha)]) == 1
+    with pytest.raises(VerifyError, match="profile_sha256"):
+        verify.verify(bad_sha, check_values=False)
+
+    # 4. Descriptor/payload byte mismatch (truncate file by 4096 B so last tensor span disagrees)
+    bad_span = tmp_path / "bad_span.card.gguf"
+    card_gguf.write_card_header(bad_span, kvs, tensors)
+    with open(bad_span, "r+b") as f:
+        f.truncate(bad_span.stat().st_size - 4096)
+    assert cli.main(["verify", str(bad_span)]) == 1
+    with pytest.raises(VerifyError, match="extends past file end|byte size|mismatch"):
+        verify.verify(bad_span, check_values=False)
+
+    # 5. Unaligned tensor offset (write with alignment=32 in header or patch rel_offset)
+    bad_align = tmp_path / "unaligned.card.gguf"
+    card_gguf.write_card_header(bad_align, kvs, tensors)
+    hdr = card_gguf.read_gguf_header(bad_align)
+    # Patch the last tensor's rel_offset (last 8 bytes before header_end) to +64 (unaligned)
+    with open(bad_align, "r+b") as f:
+        f.seek(hdr.header_end - 8)
+        f.write(struct.pack("<Q", hdr.tensors[-1].rel_offset + 64))
+    assert cli.main(["verify", str(bad_align)]) == 1
+    with pytest.raises(VerifyError, match="aligned"):
+        verify.verify(bad_align, check_values=False)
+
+    # 6. Unknown private type ID (0x8099)
+    bad_tid = tmp_path / "bad_tid.card.gguf"
+    tensors_tid = [(n, 0x8099 if n == "output.weight" else tid, ne, nb) for n, tid, ne, nb in tensors]
+    card_gguf.write_card_header(bad_tid, kvs, tensors_tid)
+    assert cli.main(["verify", str(bad_tid)]) == 1
+    with pytest.raises(VerifyError, match="unknown private"):
+        verify.verify(bad_tid, check_values=False)
+
+    # 9. ttiom.card.* key leaking into a portable GGUF
+    p_kvs, p_tensors = _header(built_models["mxfp4"])
+    p_leak = tmp_path / "leak_portable.gguf"
+    tg.write_portable_header(p_leak, [*p_kvs, ("ttiom.card.profile", VT.STRING, "{}")], p_tensors)
+    assert cli.main(["verify", str(p_leak)]) == 1
+    with pytest.raises(VerifyError, match="forbidden key"):
+        verify.verify(p_leak, check_values=False)
+
+
+def test_verify_card_rejects_payload_invariants(built_card_models, tmp_path):
+    """Defects 7 & 8: -0 in TTIOM_BFP4_B / TTIOM_BFP8_B, non-finite BF16 and Q8Code scale."""
+    single = built_card_models["single"]
+    hdr = card_gguf.read_gguf_header(single)
+    by_name = {t.name: t for t in hdr.tensors}
+    descs = json.loads(hdr.kv_value("ttiom.card.tensors"))
+
+    # Reuse one copy and restore mutated bytes after each check to stay well under the 8 MiB write budget.
+    work = tmp_path / "mutate.card.gguf"
+    shutil.copy2(single, work)
+
+    def check_mutation(offset: int, bad_bytes: bytes, match: str) -> None:
+        with open(work, "r+b") as f:
+            f.seek(offset)
+            orig = f.read(len(bad_bytes))
+            f.seek(offset)
+            f.write(bad_bytes)
+        try:
+            assert cli.main(["verify", str(work)]) == 1
+            with pytest.raises(VerifyError, match=match):
+                verify.verify(work)
+        finally:
+            with open(work, "r+b") as f:
+                f.seek(offset)
+                f.write(orig)
+
+    # 7a. -0 nibble (0x8) in TTIOM_BFP4_B routed expert
+    t_exp = by_name["blk.0.ffn_gate_exps.weight"]
+    check_mutation(t_exp.data_offset + 64, bytes([0x08]), "-0 nibble")
+
+    # 7b. -0 (0x80) in TTIOM_BFP8_B dense tensor
+    t_dense = by_name["output.weight"]
+    check_mutation(t_dense.data_offset + 64, bytes([0x80]), "-0")
+
+    # 8a. Non-finite BF16 in TTIOM_BF16_TILED
+    t_conv = by_name["blk.0.ssm_conv1d.weight"]
+    check_mutation(t_conv.data_offset, np.array([0x7FC0], dtype="<u2").tobytes(), "non-finite BF16")
+
+    # 8b. Non-finite binary16 scale in TTIOM_Q8_CODE_SCALE
+    t_sh = by_name["blk.0.ffn_gate_shexp.weight"]
+    scale_off = descs[t_sh.name]["scale_offset_bytes"]
+    check_mutation(t_sh.data_offset + scale_off, np.array([0x7E00], dtype="<u2").tobytes(), "non-finite.*scale")

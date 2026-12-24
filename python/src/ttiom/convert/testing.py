@@ -9,6 +9,7 @@ import errno
 import importlib
 import json
 import os
+import tempfile
 from pathlib import Path
 
 import torch
@@ -360,3 +361,58 @@ def write_expert_stats(dir: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed: 
     }
     (root / stats.MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
     return root
+
+
+def write_mini_card_file(
+    out_path: Path | str,
+    *,
+    checkpoint_dir: Path | str | None = None,
+    hessians_dir: Path | str | None = None,
+    shape: MiniShape = DEFAULT_SHAPE,
+    seed: int = 0,
+    profile: str = "c3-gptq",
+    experts: str = "auto",
+    shared_expert: str = "q8-code",
+    include_drafter: bool | None = None,
+    split_max_size: int = 0,
+    jobs: int = 1,
+) -> list[Path]:
+    """Build a synthetic MiniShape Card File at `out_path` for CARD-WRITER-HF, CARD-WRITER-GGUF, and CARD-LOADER.
+
+    When `checkpoint_dir` or `hessians_dir` is omitted, synthetic inputs are generated in a temporary directory
+    that is removed before returning. Returns the list of written Card File shard paths.
+    """
+    from ttiom.convert import card
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        if checkpoint_dir is None:
+            tmp_ckpt = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mini_card_ckpt_")))
+            write_mini_checkpoint(tmp_ckpt, shape=shape, seed=seed, mtp=(include_drafter is not False))
+            ckpt = tmp_ckpt
+        else:
+            ckpt = Path(checkpoint_dir)
+
+        h_dir: Path | None
+        if hessians_dir is not None:
+            h_dir = Path(hessians_dir)
+        elif experts in ("auto", "bfp4-gptq"):
+            tmp_stats = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mini_card_stats_")))
+            write_expert_stats(tmp_stats, shape=shape, seed=seed)
+            h_dir = tmp_stats
+        else:
+            h_dir = None
+
+        with pinned(ckpt):
+            return card.build_card(
+                ckpt,
+                out,
+                profile=profile,
+                hessians_dir=h_dir,
+                experts=experts,
+                shared_expert=shared_expert,
+                include_drafter=include_drafter,
+                split_max_size=split_max_size,
+                jobs=jobs,
+            )

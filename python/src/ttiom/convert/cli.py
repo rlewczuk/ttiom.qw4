@@ -5,14 +5,14 @@ import argparse
 import sys
 
 from ttiom import paths
-from ttiom.convert import build, usage_profile, verify
+from ttiom.convert import build, card, usage_profile, verify
 
 DEFAULT = "build"
 
 
 def commands() -> tuple:
-    """The subcommands: build, verify, usage-profile."""
-    return (build, verify, usage_profile)
+    """The subcommands: build, card, verify, usage-profile."""
+    return (build, card, verify, usage_profile)
 
 
 def main(argv: list[str] | None = None) -> int:
