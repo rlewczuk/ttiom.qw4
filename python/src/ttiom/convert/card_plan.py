@@ -108,6 +108,9 @@ class CardSource(Protocol):
     @property
     def has_mtp(self) -> bool: ...
 
+    @property
+    def all_routed_experts_mxfp4(self) -> bool: ...
+
     def stat(self) -> dict[str, Any]: ...
 
     def source_sha256(self) -> str: ...
@@ -118,9 +121,13 @@ class CardSource(Protocol):
         self, profile: CardProfile, *, include_drafter: bool, banks: int
     ) -> list[CardTensorSpec]: ...
 
+    def read_private_dense_q8_0_raw(self, spec: CardTensorSpec) -> np.ndarray | None: ...
+
     def read_private_dense_bf16_u16(self, spec: CardTensorSpec) -> np.ndarray: ...
 
     def read_private_dense_f32(self, spec: CardTensorSpec) -> np.ndarray: ...
+
+    def read_routed_expert_mxfp4_raw(self, spec: CardTensorSpec, expert: int) -> bytes | None: ...
 
     def read_routed_expert_f32(self, spec: CardTensorSpec, expert: int) -> torch.Tensor: ...
 
@@ -753,6 +760,10 @@ class HfCardSource:
     def has_mtp(self) -> bool:
         return self._n_mtp > 0
 
+    @property
+    def all_routed_experts_mxfp4(self) -> bool:
+        return False
+
     def stat(self) -> dict[str, Any]:
         return self._ckpt.stat()
 
@@ -877,6 +888,9 @@ class HfCardSource:
             return card_pack.f32_to_bf16_u16(arr, name=name)
         raise ValueError(f"{name}: unsupported HF source dtype {info.dtype}")
 
+    def read_private_dense_q8_0_raw(self, spec: CardTensorSpec) -> np.ndarray | None:
+        return None
+
     def read_private_dense_bf16_u16(self, spec: CardTensorSpec) -> np.ndarray:
         tr = spec.transform
         cfg = self._cfg
@@ -928,6 +942,9 @@ class HfCardSource:
     def read_private_dense_f32(self, spec: CardTensorSpec) -> np.ndarray:
         u16 = self.read_private_dense_bf16_u16(spec)
         return (u16.astype("<u4") << np.uint32(16)).view("<f4")
+
+    def read_routed_expert_mxfp4_raw(self, spec: CardTensorSpec, expert: int) -> bytes | None:
+        return None
 
     def read_routed_expert_f32(self, spec: CardTensorSpec, expert: int) -> torch.Tensor:
         assert spec.matrix is not None
@@ -1014,6 +1031,7 @@ def make_card_plan(
             experts=experts,
             shared_expert=shared_expert,
             has_hessians=hessians_dir is not None,
+            source_all_mxfp4=source.all_routed_experts_mxfp4,
         )
     except ValueError as err:
         raise CardPlanError(str(err)) from err

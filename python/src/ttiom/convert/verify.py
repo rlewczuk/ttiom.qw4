@@ -226,6 +226,19 @@ def _check_q8_0_stream(f, path: Path, name: str, offset: int, nbytes: int) -> No
         remaining -= len(raw)
 
 
+def _check_f8_e4m3_stream(f, path: Path, name: str, offset: int, nbytes: int) -> None:
+    f.seek(offset)
+    remaining = nbytes
+    while remaining > 0:
+        raw = f.read(min(remaining, _CHUNK_BYTES))
+        if not raw:
+            raise VerifyError(f"{path.name}: {name}: unexpected EOF ({remaining} bytes remaining)")
+        u8 = np.frombuffer(raw, dtype=np.uint8)
+        if ((u8 & 0x7F) == 0x7F).any():
+            raise VerifyError(f"{path.name}: {name}: contains non-finite F8_E4M3 value (NaN)")
+        remaining -= len(raw)
+
+
 def _check_standard_tensor_values(path: Path, name: str, ttype: QT, offset: int, nbytes: int) -> None:
     """Stream-verify finite & canonical values of one standard GGML tensor payload."""
     with open(path, "rb") as f:
@@ -274,6 +287,10 @@ def _check_card_tensor_values(
     name = t.name
     offset = t.data_offset
     if not card_gguf.is_card_type(t.type_id):
+        if t.type_id == card_gguf.F8_E4M3_TYPE_ID:
+            with open(path, "rb") as f:
+                _check_f8_e4m3_stream(f, path, name, offset, nbytes)
+            return
         _check_standard_tensor_values(path, name, QT(t.type_id), offset, nbytes)
         return
 

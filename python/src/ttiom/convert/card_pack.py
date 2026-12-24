@@ -93,6 +93,31 @@ def conv1d_tap_major(w: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(arr.T)
 
 
+def unreorder_v_heads(
+    arr: np.ndarray,
+    dim: int,
+    num_k_heads: int,
+    num_v_per_k: int,
+    head_dim: int,
+) -> np.ndarray:
+    """Un-reorder GDN V-heads from GGUF tiled order (r, nk, head_dim) to HF grouped order (nk, r, head_dim).
+
+    Matches src/model/dense/gguf_weights.cpp unreorder_v_heads_blocks.
+    """
+    if arr.ndim == 0:
+        raise ValueError("unreorder_v_heads requires at least 1-D array")
+    axis = dim % arr.ndim
+    want = num_k_heads * num_v_per_k * head_dim
+    if arr.shape[axis] != want:
+        raise ValueError(
+            f"unreorder_v_heads: axis {axis} size {arr.shape[axis]} != {num_k_heads}*{num_v_per_k}*{head_dim} ({want})"
+        )
+    if num_v_per_k == 1:
+        return np.ascontiguousarray(arr)
+    reshaped = arr.reshape(arr.shape[:axis] + (num_v_per_k, num_k_heads, head_dim) + arr.shape[axis + 1 :])
+    return np.ascontiguousarray(reshaped.swapaxes(axis, axis + 1).reshape(arr.shape))
+
+
 def f32_to_bf16_u16(arr: np.ndarray, name: str = "") -> np.ndarray:
     """Round finite float32 array to BF16 RNE uint16 bit patterns, canonicalizing -0 to +0."""
     f32 = np.ascontiguousarray(arr, dtype="<f4")
@@ -215,9 +240,7 @@ def stripe_bank_local_nmajor(tiles_kt_nt: np.ndarray, *, banks: int = 8) -> byte
     return bytes(out)
 
 
-def pack_q8_code_scale_bank_local(w_bf16_u16: np.ndarray, *, banks: int = 8, name: str = "") -> bytes:
-    """Encode [K, N] BF16 matrix into per-bank TTIOM_Q8_CODE_SCALE payload (code tiles + 4 KiB-aligned scales)."""
-    code_tiles, scale_strips = encode_q8_code_tiles(w_bf16_u16, name=name)
+def _stripe_q8_code_scale_bank_local(code_tiles: np.ndarray, scale_strips: np.ndarray, *, banks: int = 8) -> bytes:
     kt, nt, tile_bytes = code_tiles.shape
     nt_per_bank = (nt + banks - 1) // banks
     code_bytes = kt * nt_per_bank * tile_bytes
@@ -237,6 +260,115 @@ def pack_q8_code_scale_bank_local(w_bf16_u16: np.ndarray, *, banks: int = 8, nam
             out[base : base + len(c_chunk)] = c_chunk
             out[base + scale_offset : base + scale_offset + len(s_chunk)] = s_chunk
     return bytes(out)
+
+
+def pack_q8_code_scale_bank_local(w_bf16_u16: np.ndarray, *, banks: int = 8, name: str = "") -> bytes:
+    """Encode [K, N] BF16 matrix into per-bank TTIOM_Q8_CODE_SCALE payload (code tiles + 4 KiB-aligned scales)."""
+    code_tiles, scale_strips = encode_q8_code_tiles(w_bf16_u16, name=name)
+    return _stripe_q8_code_scale_bank_local(code_tiles, scale_strips, banks=banks)
+
+
+def pack_q8_0_blocks_bank_local(
+    blocks_nk_u8: np.ndarray,
+    k_pad: int,
+    n_pad: int,
+    *,
+    banks: int = 8,
+    name: str = "",
+) -> bytes:
+    """Losslessly pack raw GGML Q8_0 blocks [N, K/32, 34] uint8 into TTIOM_Q8_CODE_SCALE bank_local_nmajor.
+
+    Matches src/ops/q8_code_matmul/pack.cpp pack_q8_0_bank_local with zero dequantize/requantize rounding.
+    """
+    arr = np.ascontiguousarray(blocks_nk_u8, dtype=np.uint8)
+    if arr.ndim != 3 or arr.shape[2] != 34:
+        raise ValueError(f"{name}: expected Q8_0 blocks shape [N, K/32, 34], got {arr.shape}")
+    if k_pad <= 0 or n_pad <= 0 or k_pad % 32 != 0 or n_pad % 32 != 0:
+        raise ValueError(f"{name}: k_pad and n_pad must be positive multiples of 32, got ({k_pad}, {n_pad})")
+    n, kb, _ = arr.shape
+    kt, nt = k_pad // 32, n_pad // 32
+    if n > n_pad or kb > kt:
+        raise ValueError(f"{name}: blocks shape ({n}, {kb}) exceeds padded ({n_pad}, {kt})")
+
+    if n != n_pad or kb != kt:
+        padded = np.zeros((n_pad, kt, 34), dtype=np.uint8)
+        padded[:n, :kb, :] = arr
+    else:
+        padded = arr
+
+    scales_u16 = np.ascontiguousarray(padded[:, :, :2]).view("<u2").reshape(n_pad, kt)
+    if ((scales_u16 & 0x7C00) == 0x7C00).any():
+        raise ValueError(f"{name}: contains non-finite Q8_0 binary16 scale")
+
+    scale_strips = np.ascontiguousarray(padded[:, :, :2].reshape(nt, 32, kt, 2).transpose(2, 0, 1, 3)).reshape(
+        kt, nt, Q8_SCALE_STRIP_BYTES
+    )
+    q_ij = np.ascontiguousarray(padded[:, :, 2:].view(np.int8).reshape(nt, 32, kt, 32).transpose(2, 0, 3, 1))
+    faces = q_ij.reshape(kt, nt, 2, 16, 2, 16).transpose(0, 1, 2, 4, 3, 5).reshape(kt, nt, 4, 16, 16)
+
+    all_zero = (faces == 0).all(axis=-1)
+    has_min = (faces == -128).any(axis=-1)
+    has_odd = ((faces.astype(np.int16) & 1) != 0).any(axis=-1)
+    if (has_min & has_odd).any():
+        raise ValueError(f"{name}: non-representable Q8_0 face-row group (-128 alongside odd code)")
+
+    exp = np.where(all_zero, np.uint8(0), np.where(has_min, np.uint8(134), np.uint8(133))).astype(np.uint8)
+    mag = np.abs(faces.astype(np.int16))
+    mag = np.where(has_min[..., None], mag >> 1, mag).astype(np.uint8)
+    sign = np.where(faces < 0, np.uint8(0x80), np.uint8(0)).astype(np.uint8)
+    sm = (sign | (mag & np.uint8(0x7F))).reshape(kt, nt, 1024)
+    code_tiles = np.concatenate([exp.reshape(kt, nt, 64), sm], axis=-1)
+    return _stripe_q8_code_scale_bank_local(code_tiles, scale_strips, banks=banks)
+
+
+def repack_mxfp4_blocks_to_coded(
+    raw_bytes: bytes | bytearray | memoryview | np.ndarray,
+    n: int,
+    k: int,
+    *,
+    name: str = "",
+) -> bytes:
+    """Losslessly repack raw GGML MXFP4 [N, K/32, 17] bytes into 1,088 B Coded Form pages.
+
+    Matches src/cache/mxfp4_coded.cpp mxfp4_strips_to_coded_scalar byte-for-byte.
+    """
+    if n <= 0 or k <= 0 or n % 32 != 0 or k % 64 != 0:
+        raise ValueError(f"{name}: repack_mxfp4_blocks_to_coded requires N%32==0 and K%64==0, got {(n, k)}")
+    rt, ct = n // 32, k // 32
+    expected = n * ct * 17
+    if isinstance(raw_bytes, np.ndarray):
+        u8 = np.ascontiguousarray(raw_bytes, dtype=np.uint8).reshape(-1)
+    else:
+        u8 = np.frombuffer(raw_bytes, dtype=np.uint8)
+    if u8.size != expected:
+        raise ValueError(f"{name}: expected {expected} MXFP4 bytes for {(n, k)}, got {u8.size}")
+
+    blocks = u8.reshape(n, ct, 17)
+    scales = blocks[:, :, 0]
+    if (scales < rtn.S_MIN).any() or (scales > rtn.S_MAX).any():
+        raise ValueError(f"{name}: MXFP4 E8M0 scale outside [{rtn.S_MIN}, {rtn.S_MAX}]")
+
+    qs = blocks[:, :, 1:]  # [N, ct, 16]: low nibbles = elems 0..15, high nibbles = elems 16..31
+    x0 = qs[:, :, 0::2]
+    x1 = qs[:, :, 1::2]
+    left = _MXFP4_CODED_REMAP[x0 & 0x0F] | (_MXFP4_CODED_REMAP[x1 & 0x0F] << np.uint8(4))
+    right = _MXFP4_CODED_REMAP[x0 >> 4] | (_MXFP4_CODED_REMAP[x1 >> 4] << np.uint8(4))
+    # [N, ct, 2(f_col), 8] -> [rt, 2(f_row), 16(fr), ct, 2(f_col), 8] -> [rt, ct, 4(face), 16(fr), 8]
+    tile_codes = (
+        np.stack([left, right], axis=2)
+        .reshape(rt, 2, 16, ct, 2, 8)
+        .transpose(0, 3, 1, 4, 2, 5)
+        .reshape(rt, ct // 2, 2, 512)
+    )
+    tile_exps = (scales.astype(np.uint16) + 1).astype(np.uint8).reshape(rt, 32, ct).transpose(0, 2, 1)
+    tile_exps = tile_exps.reshape(rt, ct // 2, 2, 32)
+
+    pages = np.empty((rt, ct // 2, 1088), dtype=np.uint8)
+    pages[:, :, 0:512] = tile_codes[:, :, 0, :]
+    pages[:, :, 512:544] = tile_exps[:, :, 0, :]
+    pages[:, :, 544:576] = tile_exps[:, :, 1, :]
+    pages[:, :, 576:1088] = tile_codes[:, :, 1, :]
+    return pages.tobytes()
 
 
 @torch.no_grad()

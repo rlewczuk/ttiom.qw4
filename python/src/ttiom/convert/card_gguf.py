@@ -20,6 +20,7 @@ GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3
 CARD_TYPE_BASE = 0x8000
 Q8_SCALE_STRIP_BYTES = 64
+F8_E4M3_TYPE_ID = 43
 
 VT = GGUFValueType
 
@@ -75,6 +76,8 @@ def known_card_type(type_id: int) -> bool:
 def type_name(type_id: int) -> str:
     if type_id in _CARD_TYPE_VALUES:
         return CardType(type_id).name
+    if type_id == F8_E4M3_TYPE_ID:
+        return "F8_E4M3"
     try:
         return GGMLQuantizationType(type_id).name
     except ValueError:
@@ -86,6 +89,10 @@ def align_up(n: int, alignment: int = ALIGNMENT) -> int:
 
 
 def standard_tensor_nbytes(type_id: int, ne: Sequence[int]) -> int:
+    if type_id == F8_E4M3_TYPE_ID:
+        if not ne:
+            raise ValueError("ne must be non-empty for F8_E4M3")
+        return math.prod(ne)
     ttype = GGMLQuantizationType(type_id)
     block_elems, block_bytes = gguf.GGML_QUANT_SIZES[ttype]
     if not ne or ne[0] % block_elems != 0:

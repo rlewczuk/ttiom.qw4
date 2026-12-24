@@ -15,6 +15,7 @@ import torch
 from ttiom.convert import card_gguf, card_pack, card_plan, card_profile, journal, stats
 from ttiom.convert import gguf as tg
 from ttiom.convert.card_gguf import CardType
+from ttiom.convert.card_gguf_source import GgufCardSource
 from ttiom.convert.card_plan import CardPlan, CardSource, CardTensorSpec, HfCardSource
 from ttiom.convert.pack import _pwrite_all
 from ttiom.convert.stats import ExpertStats
@@ -58,6 +59,10 @@ def _encode_private_dense(source: CardSource, spec: CardTensorSpec) -> bytes:
         return tiles.tobytes()
 
     if ctype == CardType.TTIOM_Q8_CODE_SCALE:
+        q8_raw = source.read_private_dense_q8_0_raw(spec)
+        if q8_raw is not None:
+            k_pad, n_pad = spec.ne
+            return card_pack.pack_q8_0_blocks_bank_local(q8_raw, k_pad, n_pad, banks=banks, name=spec.name)
         bf16_u16 = source.read_private_dense_bf16_u16(spec)
         return card_pack.pack_q8_code_scale_bank_local(bf16_u16, banks=banks, name=spec.name)
 
@@ -87,23 +92,28 @@ def _write_routed_exps_card(
     expert_stats: ExpertStats | None,
 ) -> bytes:
     assert spec.layer is not None and spec.matrix is not None
-    _, _, n_experts = spec.ne
+    k_dim, n_dim, n_experts = spec.ne
     slice_bytes = spec.nbytes // n_experts
     which = "down" if spec.matrix == "down" else "gate_up"
     is_trunk = spec.layer < plan.cfg.num_hidden_layers
     use_gptq = plan.profile.gptq_enabled and is_trunk and expert_stats is not None
+    expert_type = CardType(spec.type_id)
 
     hasher = tg.Hasher()
     for e in range(n_experts):
-        w_nk = source.read_routed_expert_f32(spec, e)
-        h_mat = expert_stats.hessian(spec.layer, e, which) if use_gptq and expert_stats is not None else None
-        buf = card_pack.pack_routed_expert_matrix(
-            w_nk,
-            expert_type=CardType(spec.type_id),
-            gptq_enabled=use_gptq,
-            hessian=h_mat,
-            name=f"{spec.name}[{e}]",
-        )
+        raw_mxfp4 = source.read_routed_expert_mxfp4_raw(spec, e) if expert_type == CardType.TTIOM_MXFP4_CODED else None
+        if raw_mxfp4 is not None:
+            buf = card_pack.repack_mxfp4_blocks_to_coded(raw_mxfp4, n_dim, k_dim, name=f"{spec.name}[{e}]")
+        else:
+            w_nk = source.read_routed_expert_f32(spec, e)
+            h_mat = expert_stats.hessian(spec.layer, e, which) if use_gptq and expert_stats is not None else None
+            buf = card_pack.pack_routed_expert_matrix(
+                w_nk,
+                expert_type=expert_type,
+                gptq_enabled=use_gptq,
+                hessian=h_mat,
+                name=f"{spec.name}[{e}]",
+            )
         if len(buf) != slice_bytes:
             raise ValueError(f"{spec.name}[{e}]: encoded {len(buf)} bytes, expected {slice_bytes}")
         _pwrite_all(fd, buf, offset + e * slice_bytes)
@@ -292,13 +302,15 @@ def build_card(
     jobs: int = 1,
     restart: bool = False,
 ) -> list[Path]:
-    """Convert an HF BF16 checkpoint directory into a GGUF v3 Card File."""
+    """Convert an HF BF16 checkpoint directory or portable qwen4exp GGUF into a GGUF v3 Card File."""
     src_path = Path(source_path)
-    if not src_path.is_dir():
-        raise CardBuildError(
-            f"{src_path}: expected an HF BF16 checkpoint directory (portable GGUF input is added by CARD-WRITER-GGUF)"
-        )
-    source = HfCardSource(src_path)
+    source: CardSource
+    if src_path.is_dir():
+        source = HfCardSource(src_path)
+    elif src_path.is_file() and src_path.suffix == ".gguf":
+        source = GgufCardSource(src_path)
+    else:
+        raise CardBuildError(f"{src_path}: expected an HF BF16 checkpoint directory or a portable qwen4exp .gguf file")
     return build_card_from_source(
         source,
         output,
@@ -314,9 +326,15 @@ def build_card(
 
 
 def add_parser(subparsers) -> argparse.ArgumentParser:
-    text = "convert a Qwen4 HF BF16 checkpoint into a Blackhole Card File (.card.gguf)"
+    text = "convert a Qwen4 HF BF16 checkpoint or portable GGUF into a Blackhole Card File (.card.gguf)"
     parser = subparsers.add_parser("card", help=text, description=text)
-    parser.add_argument("--from", dest="source", type=Path, required=True, help="HF BF16 checkpoint directory")
+    parser.add_argument(
+        "--from",
+        dest="source",
+        type=Path,
+        required=True,
+        help="HF BF16 checkpoint directory or portable qwen4exp .gguf file (or any shard of a split set)",
+    )
     parser.add_argument("--out", type=Path, required=True, help="output .card.gguf path (stem for sharded output)")
     parser.add_argument(
         "--profile",

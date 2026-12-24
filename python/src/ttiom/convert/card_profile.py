@@ -23,7 +23,7 @@ VT = GGUFValueType
 
 CARD_LAYOUT_VERSION = 1
 DEFAULT_PROFILE = "c3-gptq"
-PROFILES = ("c3-gptq",)
+PROFILES = ("c3-gptq", "exact-mxfp4")
 EXPERT_MODES = ("auto", "bfp4-gptq", "bfp4-rtn", "mxfp4-coded", "bfp8")
 SHARED_EXPERT_MODES = ("q8-code", "bf16")
 
@@ -88,10 +88,10 @@ class CardProfile:
             "index_dtype": self.index_dtype,
             "fp32_parts": list(self.fp32_parts),
             "fidelity": {
-                "bulk_dense": "HiFi2",
+                "bulk_dense": "HiFi4" if self.dense_type == CardType.TTIOM_BF16_TILED else "HiFi2",
                 "shared_expert": "HiFi4",
                 "small_dense": "HiFi4",
-                "lm_head": "LoFi",
+                "lm_head": "HiFi4" if self.lm_head_type == CardType.TTIOM_BF16_TILED else "LoFi",
                 "routed_experts": "LoFi" if self.expert_type == CardType.TTIOM_BFP4_B else "HiFi4",
             },
             "overrides": {},
@@ -104,6 +104,7 @@ def resolve_profile(
     experts: str = "auto",
     shared_expert: str = "q8-code",
     has_hessians: bool = False,
+    source_all_mxfp4: bool = False,
 ) -> CardProfile:
     """Resolve CLI profile/expert/shared-expert options into a validated CardProfile."""
     if profile not in PROFILES:
@@ -115,14 +116,35 @@ def resolve_profile(
             f"unknown --shared-expert mode {shared_expert!r}, expected one of {', '.join(SHARED_EXPERT_MODES)}"
         )
 
-    resolved_experts = "bfp4-gptq" if experts == "auto" else experts
+    if experts == "auto":
+        resolved_experts = "mxfp4-coded" if (profile == "exact-mxfp4" or source_all_mxfp4) else "bfp4-gptq"
+    else:
+        resolved_experts = experts
+
     if resolved_experts == "bfp4-gptq" and not has_hessians:
         raise ValueError(
             f"profile {profile!r} requires --hessians <dir> for GPTQ-calibrated bfp4_b experts "
-            "(or pass --experts bfp4-rtn explicitly for uncalibrated RTN)"
+            "(or pass --experts bfp4-rtn explicitly for uncalibrated RTN, or --experts bfp8)"
         )
 
     expert_type, expert_dtype, gptq_enabled = _EXPERT_MODE_MAP[resolved_experts]
+    if profile == "exact-mxfp4":
+        return CardProfile(
+            cli_profile=profile,
+            profile_name="EXACT-MXFP4-v1",
+            expert_mode=resolved_experts,
+            expert_type=expert_type,
+            expert_dtype=expert_dtype,
+            gptq_enabled=gptq_enabled,
+            shared_expert_mode="bf16",
+            shared_expert_type=CardType.TTIOM_BF16_TILED,
+            shared_expert_dtype="bf16",
+            dense_type=CardType.TTIOM_BF16_TILED,
+            dense_dtype="bf16",
+            small_dense_type=CardType.TTIOM_BF16_TILED,
+            lm_head_type=CardType.TTIOM_BF16_TILED,
+        )
+
     shared_type, shared_dtype = _SHARED_MODE_MAP[shared_expert]
     return CardProfile(
         cli_profile=profile,
