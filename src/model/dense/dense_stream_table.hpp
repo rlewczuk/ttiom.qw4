@@ -114,29 +114,70 @@ inline const std::vector<DenseStreamTableEntry>& entries() {
     using tt::tt_metal::MathFidelity;
     using ttiom::ops::WeightFormat;
     constexpr auto h4 = MathFidelity::HiFi4;
+    constexpr auto h2 = MathFidelity::HiFi2;
+    constexpr auto lofi = MathFidelity::LoFi;
     constexpr auto bf16 = ttnn::DataType::BFLOAT16;
     constexpr auto fp32 = ttnn::DataType::FLOAT32;
     constexpr auto l1 = DenseStreamIo{.l1_input = true, .l1_output = false};
     constexpr auto dram = DenseStreamIo{};
 
     using Schedule = ttiom::ops::DenseStreamSchedule;
-    const auto mixer = [=](std::uint32_t k, std::uint32_t n, ttnn::DataType x) {
+    const auto mixer = [=](std::uint32_t k,
+                           std::uint32_t n,
+                           ttnn::DataType x,
+                           WeightFormat wf = WeightFormat::Bf16,
+                           MathFidelity fid = MathFidelity::HiFi4) {
         const auto block = k == 2048 ? 2U : 4U;
         const bool qkv = n == 8192;
-        auto cfg = dense_stream_cfg(WeightFormat::Bf16, h4, block, qkv ? 16 : k == 4096 ? 8 : 32);
-        cfg.schedule = qkv ? Schedule::Ascending : Schedule::TwoReaders;
-        cfg.cores_per_bank = n == 4096 ? 4 : 8;
-        cfg.use_trid_ring = qkv;
+        const Schedule key_schedule = qkv ? Schedule::Ascending : Schedule::TwoReaders;
+        const bool matched = wf == WeightFormat::Bf16 && fid == h4;
+        const std::uint32_t blk_k = matched ? (qkv ? 16U : k == 4096U ? 8U : 32U) : 32U;
+        auto cfg = dense_stream_cfg(wf, fid, matched ? block : 0U, blk_k);
+        if (matched) {
+            cfg.schedule = key_schedule;
+            cfg.cores_per_bank = n == 4096 ? 4 : 8;
+            cfg.use_trid_ring = qkv;
+        }
         return DenseStreamTableEntry{
             .k = k,
             .n = n,
             .io = k == 4096 && x == bf16 ? l1 : dram,
+            .weight_format = wf,
             .x_dtype = x,
             .out_dtype = k == 4096 ? fp32 : bf16,
+            .fidelity = fid,
             .legacy_k_block = block,
-            .schedule = cfg.schedule,
+            .schedule = key_schedule,
             .exact = cfg,
             .reordered = std::nullopt};
+    };
+    const auto bfp8_gr_up = [=](MathFidelity fid) {
+        return DenseStreamTableEntry{
+            .k = 256,
+            .n = 8192,
+            .io = dram,
+            .weight_format = WeightFormat::Bfp8B,
+            .x_dtype = fp32,
+            .out_dtype = fp32,
+            .fidelity = fid,
+            .legacy_k_block = 2,
+            .exact = dense_stream_cfg(WeightFormat::Bfp8B, fid, 2, 8),
+            .reordered = dense_stream_cfg(WeightFormat::Bfp8B, fid, 0, 8)};
+    };
+    const auto bfp8_qsa_q = [=](DenseStreamIo io, MathFidelity fid) {
+        return DenseStreamTableEntry{
+            .k = 2048,
+            .n = 8192,
+            .io = io,
+            .weight_format = WeightFormat::Bfp8B,
+            .x_dtype = fp32,
+            .out_dtype = fp32,
+            .fidelity = fid,
+            .legacy_k_block = 2,
+            .exact = dense_stream_cfg(WeightFormat::Bfp8B, fid, 2),
+            .reordered = io.l1_input ? std::optional<ttiom::ops::DenseStreamConfig>(
+                                           dense_stream_cfg(WeightFormat::Bfp8B, fid, 0))
+                                     : std::optional<ttiom::ops::DenseStreamConfig>(std::nullopt)};
     };
     static const std::vector<DenseStreamTableEntry> table = {
         // Exact mixer pairs measured on ttb1 (docs/PERF.md). Only live GDN out consumes norm shards.
@@ -144,6 +185,19 @@ inline const std::vector<DenseStreamTableEntry>& entries() {
         mixer(2048, 4096, bf16),
         mixer(4096, 2048, bf16),
         mixer(4096, 2048, fp32),
+        // Compact BFP8_b mixer entries across HiFi4/HiFi2/LoFi so opt-in lossy mixers stay in BankOrder.
+        mixer(2048, 8192, bf16, WeightFormat::Bfp8B, h4),
+        mixer(2048, 8192, bf16, WeightFormat::Bfp8B, h2),
+        mixer(2048, 8192, bf16, WeightFormat::Bfp8B, lofi),
+        mixer(2048, 4096, bf16, WeightFormat::Bfp8B, h4),
+        mixer(2048, 4096, bf16, WeightFormat::Bfp8B, h2),
+        mixer(2048, 4096, bf16, WeightFormat::Bfp8B, lofi),
+        mixer(4096, 2048, bf16, WeightFormat::Bfp8B, h4),
+        mixer(4096, 2048, bf16, WeightFormat::Bfp8B, h2),
+        mixer(4096, 2048, bf16, WeightFormat::Bfp8B, lofi),
+        mixer(4096, 2048, fp32, WeightFormat::Bfp8B, h4),
+        mixer(4096, 2048, fp32, WeightFormat::Bfp8B, h2),
+        mixer(4096, 2048, fp32, WeightFormat::Bfp8B, lofi),
         // Direct interleaved GR up (K=256 narrow K, N=8192): bitwise Exact at the old block is available; whole-K
         // DRAM is the measured win over both the Exact control and the original call.
         {.k = 256,
@@ -156,16 +210,9 @@ inline const std::vector<DenseStreamTableEntry>& entries() {
          .legacy_k_block = 2,
          .exact = dense_stream_cfg(WeightFormat::Bf16, h4, 2, 8),
          .reordered = dense_stream_cfg(WeightFormat::Bf16, h4, 0, 8)},
-        {.k = 256,
-         .n = 8192,
-         .io = dram,
-         .weight_format = WeightFormat::Bfp8B,
-         .x_dtype = fp32,
-         .out_dtype = fp32,
-         .fidelity = h4,
-         .legacy_k_block = 2,
-         .exact = dense_stream_cfg(WeightFormat::Bfp8B, h4, 2, 8),
-         .reordered = dense_stream_cfg(WeightFormat::Bfp8B, h4, 0, 8)},
+        bfp8_gr_up(h4),
+        bfp8_gr_up(h2),
+        bfp8_gr_up(lofi),
         // GDN qkv BFP8_b L1 whole-K: Reordered-only (the old readers-2 cyclic K start changes the FP32 summation
         // order even on this fixture). Measured win over the original bfp8-today call (62.4 vs 62.7 us).
         {.k = 2048,
@@ -200,6 +247,12 @@ inline const std::vector<DenseStreamTableEntry>& entries() {
          .legacy_k_block = 2,
          .exact = dense_stream_cfg(WeightFormat::Bf16, h4, 2),
          .reordered = dense_stream_cfg(WeightFormat::Bf16, h4, 0)},
+        bfp8_qsa_q(dram, h4),
+        bfp8_qsa_q(dram, h2),
+        bfp8_qsa_q(dram, lofi),
+        bfp8_qsa_q(l1, h4),
+        bfp8_qsa_q(l1, h2),
+        bfp8_qsa_q(l1, lofi),
         // PLE key (bf16 -> fp32) direct interleaved: DRAM whole-K win (80.6 vs 90.0 us), Exact available-only.
         {.k = 2048,
          .n = 8192,

@@ -2361,6 +2361,78 @@ TEST_SUITE("stage") {
             }
         }
     }
+
+    TEST_CASE("gdn: qwen4.dense_lossy dispatches mixed fidelity on BankOrder without altering a/b or unselected z") {
+        constexpr int kL = 0;
+        const ttiom::GgufSet& gguf = fixture().gguf();
+        const t::Golden g = t::Golden::open("s1");
+        const std::span<const std::int32_t> ids(g.tokens());
+
+        auto run_gdn = [&](const std::string& lossy, const std::string& fid) {
+            ttiom::dense::Config cfg;
+            cfg.context_length = 4096;
+            cfg.chunk_tokens = 128;
+            cfg.sessions = 1;
+            cfg.gdn_fuse = "proj,gates,norm";
+            cfg.dense_stream = true;
+            cfg.dense_lossy = lossy;
+            cfg.dense_lossy_fidelity = fid;
+            q::RecipeOptions ropts;
+            ropts.layers = std::vector<int>{kL};
+            ropts.top = false;
+            ropts.allocate_state = true;
+            q::Recipe rec(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+            ttiom::dense::MemoryReport rep;
+            const ttiom::dense::Context ctx{.device = device(), .gguf = &gguf};
+            rec.load(ctx, rep);
+
+            const auto& w = rec.weights();
+            CHECK(w.plan("layers.0.linear_attn.in_proj_a.weight").logical == ttiom::dense::LogicalFormat::Bf16);
+            CHECK(w.plan("layers.0.linear_attn.in_proj_b.weight").logical == ttiom::dense::LogicalFormat::Bf16);
+            CHECK(w.plan("layers.0.linear_attn.out_proj.weight").layout.kind == ttiom::dense::LayoutKind::BankOrder);
+
+            ttiom::dense::ShapeEnv senv{.device = device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
+            auto prog = rec.program(senv);
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = ids.subspan(0, 1),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::None};
+            prog->tables({&step, 1});
+            prog->write_tables(0);
+            rec.session_state().gdn->reset(0);
+            const auto& sh = prog->buffers().attn_x.logical_shape();
+            const auto src = g.rows(kL, "attn.x", 64, 1);
+            std::vector<bfloat16> v(static_cast<std::size_t>(sh[-2]) * sh[-1], bfloat16(0.0f));
+            for (std::size_t i = 0; i < std::min(v.size(), src.data.size()); ++i) {
+                v[i] = bfloat16(src.data[i]);
+            }
+            ttnn::copy_to_device(
+                ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::BFLOAT16), nullptr), prog->buffers().attn_x);
+            prog->slots().gdn->run(kL);
+            finish();
+            struct Out {
+                std::vector<float> y;
+                ttiom::dense::MatrixPlan qkv, z, out;
+            };
+            return Out{
+                .y = t::read_floats(prog->buffers().attn_y),
+                .qkv = w.plan("layers.0.linear_attn.in_proj_qkv.weight"),
+                .z = w.plan("layers.0.linear_attn.in_proj_z.weight"),
+                .out = w.plan("layers.0.linear_attn.out_proj.weight")};
+        };
+
+        const auto ord = run_gdn("gdn_qkv,gdn_z,gdn_out", "");
+        const auto mix = run_gdn("gdn_qkv,gdn_z,gdn_out", "gdn_qkv=hifi2,gdn_out=hifi2");
+        CHECK(ord.qkv.logical == ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(ord.qkv.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(ord.z.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(ord.out.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(mix.qkv.fidelity == ttiom::dense::Fidelity::HiFi2);
+        CHECK(mix.z.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(mix.out.fidelity == ttiom::dense::Fidelity::HiFi2);
+        CHECK_FALSE(bitwise(ord.y, mix.y));
+    }
 }  // TEST_SUITE
 
 TEST_SUITE("full") {

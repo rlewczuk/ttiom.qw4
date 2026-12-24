@@ -528,7 +528,20 @@ MatrixPlan resolve_matrix_plan(
                     reason("qwen4.dense_lossy: " + mixed);
                 }
             } else if (match == 2) {
-                reason("qwen4.dense_lossy: bfp8_b producer unavailable");
+                if (request.q8_head_shortlist) {
+                    reason("qwen4.dense_lossy: head shortlist dtype takes precedence");
+                } else if (
+                    request.stage_dtype == ttnn::DataType::BFLOAT8_B ||
+                    request.stage_dtype == ttnn::DataType::BFLOAT4_B) {
+                    reason("qwen4.dense_lossy: explicit compact dtype takes precedence");
+                } else if (request.explicit_dtype_override) {
+                    reason("qwen4.dense_lossy: explicit dtype override takes precedence");
+                } else {
+                    MatrixRequest lossy_req = request;
+                    lossy_req.stage_dtype = ttnn::DataType::BFLOAT8_B;
+                    lossy_req.fidelity = policy.fidelity_override(request.family).value_or(request.fidelity);
+                    plan = base_plan(lossy_req, constraints);
+                }
             } else if (match == 1) {
                 reason("qwen4.dense_lossy: " + mixed);
             }

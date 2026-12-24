@@ -1501,6 +1501,100 @@ TEST_CASE("head: ordinary Bfp8B lm_head without host rescoring (full logits, hea
     }
 }
 
+TEST_CASE("head + gr: qwen4.dense_lossy default/explicit-off bitwise logits and ordinary vs LoFi fidelity dispatch") {
+    const ttiom::GgufSet& gguf = fast().gguf();
+    const t::Golden g = t::Golden::open("s1");
+    const std::span<const std::int32_t> ids(g.tokens());
+    const auto vocab = static_cast<std::size_t>(t::kVocab);
+
+    auto run_top = [&](std::string lossy, std::string fid, bool set_explicit) {
+        dense::Config cfg;
+        cfg.context_length = 4096;
+        cfg.chunk_tokens = 128;
+        cfg.sessions = 1;
+        cfg.gr_fused = true;
+        cfg.head_shortlist_rescore = "off";
+        if (set_explicit) {
+            cfg.dense_lossy = std::move(lossy);
+            cfg.dense_lossy_fidelity = std::move(fid);
+        }
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{};
+        ropts.top = true;
+        ropts.allocate_state = false;
+        q::Recipe rec(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+        dense::MemoryReport rep;
+        const dense::Context ctx{.device = ttiom::test::dense::device(), .gguf = &gguf};
+        rec.load(ctx, rep);
+
+        dense::ShapeEnv env{
+            .device = ttiom::test::dense::device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
+        auto prog = rec.program(env);
+        const dense::Step step{
+            .mode = dense::Mode::Decode, .tokens = ids.subspan(64, 1), .start_pos = 64, .logits = dense::Logits::Last};
+        prog->tables({&step, 1});
+        prog->write_tables(0);
+        const auto& sh = prog->buffers().streams.logical_shape();
+        const auto src = g.rows(39, "out", 64, 1);
+        std::vector<float> v(static_cast<std::size_t>(sh[-2]) * sh[-1], 0.0f);
+        std::copy_n(src.data.data(), std::min(v.size(), src.data.size()), v.data());
+        ttnn::copy_to_device(
+            ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::FLOAT32), nullptr), prog->buffers().streams);
+        struct NormSink final : dense::PointSink {
+            void step_begin(const dense::Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            void at_point(std::string_view, int, ttnn::Tensor&, int, const dense::PointMap*) override {}
+            void step_end() override {}
+        } norm_sink;
+        env.variant = 1;
+        env.h_logits = true;
+        env.points = &norm_sink;
+        prog->slots().final_mix->run(q::kTopLayer);
+        env.points = nullptr;
+        prog->head().run(q::kTopLayer);
+        const std::span<const float> logits = prog->head().logits(step);
+        REQUIRE(logits.size() == vocab);
+        struct Result {
+            std::vector<float> logits;
+            std::string digest;
+            dense::MatrixPlan head_plan;
+            dense::MatrixPlan down_plan;
+            dense::MatrixPlan norm_plan;
+        };
+        return Result{
+            .logits = std::vector<float>(logits.begin(), logits.end()),
+            .digest = rep.dense_plan->digest,
+            .head_plan = rec.weights().plan("lm_head.weight"),
+            .down_plan = rec.weights().plan("hyper_connection_mixer.input_mix_weight_down.weight"),
+            .norm_plan = rec.weights().plan("hyper_connection_mixer.hc_norm.weight")};
+    };
+
+    // Default and explicit empty strings produce the same plan digest and bitwise-identical logits.
+    const auto r_def = run_top("", "", false);
+    const auto r_off = run_top("", "", true);
+    CHECK(r_def.digest == r_off.digest);
+    CHECK(r_def.head_plan.logical == dense::LogicalFormat::Bf16);
+    CHECK(std::memcmp(r_def.logits.data(), r_off.logits.data(), vocab * sizeof(float)) == 0);
+
+    // Ordinary vs lower-fidelity lossy sets dispatch different fidelities on identical BFLOAT8_B tiles.
+    const auto r_ord = run_top("gr_hc,lm_head", "", true);
+    const auto r_low = run_top("gr_hc,lm_head", "gr_hc=hifi2,lm_head=lofi", true);
+    CHECK(r_ord.head_plan.logical == dense::LogicalFormat::Bfp8B);
+    CHECK(r_ord.head_plan.fidelity == dense::Fidelity::HiFi4);
+    CHECK(r_ord.down_plan.logical == dense::LogicalFormat::Bfp8B);
+    CHECK(r_ord.down_plan.fidelity == dense::Fidelity::HiFi4);
+    CHECK(r_ord.norm_plan.logical == dense::LogicalFormat::Bf16);
+    CHECK(r_low.head_plan.logical == dense::LogicalFormat::Bfp8B);
+    CHECK(r_low.head_plan.fidelity == dense::Fidelity::LoFi);
+    CHECK(r_low.down_plan.logical == dense::LogicalFormat::Bfp8B);
+    CHECK(r_low.down_plan.fidelity == dense::Fidelity::HiFi2);
+    CHECK(r_low.norm_plan.logical == dense::LogicalFormat::Bf16);
+    CHECK(r_def.digest != r_ord.digest);
+    CHECK(r_ord.digest != r_low.digest);
+    CHECK(std::memcmp(r_def.logits.data(), r_ord.logits.data(), vocab * sizeof(float)) != 0);
+    CHECK(std::memcmp(r_ord.logits.data(), r_low.logits.data(), vocab * sizeof(float)) != 0);
+}
+
 TEST_SUITE("full") {
     TEST_CASE("full: final mix and head, hc set") { head_full(true); }
     TEST_CASE("full: final mix and head, hc unset") { head_full(false); }

@@ -616,4 +616,51 @@ TEST_SUITE("host") {
             CHECK_FALSE(standalone_dense_stream_site(omitted, false, true, false, false, all_fp32));
         }
     }
+
+    TEST_CASE("Bfp8B mixer and standalone gr_hc/qsa_q entries support HiFi4, HiFi2 and LoFi") {
+        const auto dev = p150a_device();
+        constexpr auto bf = ttnn::DataType::BFLOAT16;
+        constexpr auto fp = ttnn::DataType::FLOAT32;
+        using tt::tt_metal::MathFidelity;
+        const std::vector<MathFidelity> fidelities{MathFidelity::HiFi4, MathFidelity::HiFi2, MathFidelity::LoFi};
+
+        // 4 mixer sites in Bfp8B across HiFi4/HiFi2/LoFi, including paired prefill.
+        for (auto base :
+             {key(2048, 8192, bf, bf, WeightFormat::Bfp8B, 2, false),
+              key(2048, 4096, bf, bf, WeightFormat::Bfp8B, 2, false),
+              key(4096, 2048, bf, fp, WeightFormat::Bfp8B, 4, true),
+              key(4096, 2048, fp, fp, WeightFormat::Bfp8B, 4, false)}) {
+            base.schedule = base.n == 8192 ? DenseStreamSchedule::Ascending : DenseStreamSchedule::TwoReaders;
+            for (const MathFidelity fid : fidelities) {
+                DenseStreamKey k = base;
+                k.fidelity = fid;
+                const auto res = dense_stream_lookup(dev, k);
+                REQUIRE(res.has_value());
+                REQUIRE(res->exact.has_value());
+                CHECK_FALSE(res->reordered.has_value());
+                CHECK(res->exact->config.weight_format == WeightFormat::Bfp8B);
+                CHECK(res->exact->config.fidelity == fid);
+                CHECK(res->exact->plan.weight_format == WeightFormat::Bfp8B);
+                CHECK(res->prefill.config.fidelity == fid);
+                CHECK(res->prefill.plan.row_mode == DenseStreamRowMode::Chunk);
+            }
+        }
+
+        // Standalone gr_hc (256x8192 DRAM) and qsa_q (2048x8192 L1) in Bfp8B across HiFi4/HiFi2/LoFi.
+        for (auto base :
+             {key(256, 8192, fp, fp, WeightFormat::Bfp8B, 2, false),
+              key(2048, 8192, fp, fp, WeightFormat::Bfp8B, 2, true)}) {
+            for (const MathFidelity fid : fidelities) {
+                DenseStreamKey k = base;
+                k.fidelity = fid;
+                const auto res = dense_stream_lookup(dev, k);
+                REQUIRE(res.has_value());
+                REQUIRE(res->exact.has_value());
+                REQUIRE(res->reordered.has_value());
+                CHECK(res->exact->config.fidelity == fid);
+                CHECK(res->reordered->config.fidelity == fid);
+                CHECK(res->prefill.config.fidelity == fid);
+            }
+        }
+    }
 }

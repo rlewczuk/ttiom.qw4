@@ -693,6 +693,21 @@ TEST_SUITE("qwen4-config") {
             CAPTURE(sets.back());
             CHECK(error_of([&] { (void)qwen_config(sets); }).key() == "qwen4.dense_lossy_fidelity");
         }
+
+        // Explicit empty strings match defaults; both approved 9-family sets validate cleanly.
+        const Config explicit_off = qwen_config({"qwen4.dense_lossy=", "qwen4.dense_lossy_fidelity="});
+        CHECK(dense_of(explicit_off).dense_lossy == dense_of(d).dense_lossy);
+        CHECK(dense_of(explicit_off).dense_lossy_fidelity == dense_of(d).dense_lossy_fidelity);
+
+        const std::string all9 = "qsa_k,lm_head,gdn_z,gdn_qkv,gdn_out,qsa_q,gr_hc,qsa_o,shared";
+        const std::string lower =
+            "qsa_k=hifi2,lm_head=lofi,gdn_z=hifi2,gdn_qkv=hifi2,gdn_out=hifi2,qsa_q=hifi2,gr_hc=hifi2,qsa_o=hifi2";
+        const Config ord = qwen_config({"qwen4.dense_lossy=" + all9, "qwen4.dense_lossy_fidelity="});
+        CHECK(dense_of(ord).dense_lossy == all9);
+        CHECK(dense_of(ord).dense_lossy_fidelity.empty());
+        const Config low = qwen_config({"qwen4.dense_lossy=" + all9, "qwen4.dense_lossy_fidelity=" + lower});
+        CHECK(dense_of(low).dense_lossy == all9);
+        CHECK(dense_of(low).dense_lossy_fidelity == lower);
     }
 
     TEST_CASE(

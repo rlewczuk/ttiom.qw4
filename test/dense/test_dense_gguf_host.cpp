@@ -552,8 +552,11 @@ TEST_CASE("dense::resolve_matrix_plan: today's layouts, byte stages and fallback
         bf16.family = "gdn_z";
         const DensePolicy lossy = parse_dense_policy(false, false, false, false, "gdn_z,shared", "gdn_z=hifi2");
         const MatrixPlan p4 = resolve_matrix_plan(bf16, lossy, sharded);
-        CHECK(p4.fidelity == Fidelity::HiFi4);  // fallback keeps today's plan
-        CHECK(p4.fallback_reason.find("qwen4.dense_lossy: bfp8_b producer unavailable") != std::string::npos);
+        validate_matrix_plan(p4);
+        CHECK(p4.logical == LogicalFormat::Bfp8B);
+        CHECK(p4.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(p4.fidelity == Fidelity::HiFi2);
+        CHECK(p4.fallback_reason.empty());
 
         bf16.family = "shared";
         const MatrixPlan p5 = resolve_matrix_plan(bf16, lossy, sharded);
@@ -802,8 +805,11 @@ TEST_CASE("dense::resolve_matrix_plan: Q8Code layouts, byte accounting, chunked 
         shared.family = "gdn_z";
         const DensePolicy shared_and_z = parse_dense_policy(false, false, false, false, "gdn_z,shared", "");
         const MatrixPlan p_z = resolve_matrix_plan(shared, shared_and_z, sharded);
-        CHECK(p_z.logical == LogicalFormat::Bf16);
-        CHECK(p_z.fallback_reason.find("qwen4.dense_lossy: bfp8_b producer unavailable") != std::string::npos);
+        validate_matrix_plan(p_z);
+        CHECK(p_z.logical == LogicalFormat::Bfp8B);
+        CHECK(p_z.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(p_z.fidelity == Fidelity::HiFi4);
+        CHECK(p_z.fallback_reason.empty());
 
         // Default policy keeps the legacy plan and digest.
         shared.family = "shared";
@@ -955,6 +961,152 @@ TEST_CASE("dense::resolve_matrix_plan: auto_bfp8 eligibility, exponents, precede
         const MatrixPlan plan = resolve_matrix_plan(mixed, on, constraints);
         CHECK(plan.logical == LogicalFormat::Bf16);
         CHECK(plan.fallback_reason.find("qwen4.dense_auto_bfp8: mixed source types (Q6_K,Q8_0)") != std::string::npos);
+    }
+}
+
+TEST_CASE("dense::resolve_matrix_plan: BF16 lossy Bfp8B, fidelity overrides and precedence") {
+    using namespace ttiom::dense;
+    const MatrixConstraints sharded{8, 110, 2, 1, ttnn::DataType::FLOAT32, false};
+    const MatrixConstraints bank_c{8, 110};
+    const DensePolicy legacy;
+
+    // All 8 non-shared lossy families resolve Bfp8B with ordinary fidelity or explicit override.
+    for (const std::string_view family :
+         {"qsa_k", "lm_head", "gdn_z", "gdn_qkv", "gdn_out", "qsa_q", "gr_hc", "qsa_o"}) {
+        CAPTURE(family);
+        MatrixRequest req;
+        req.internal_name = "layers.0.test." + std::string(family) + ".weight";
+        req.family = std::string(family);
+        req.rows = 256;
+        req.cols = 384;  // 12 N tiles -> 2 per bank in BankOrder
+        req.layout = LayoutKind::BankOrder;
+        req.fidelity = Fidelity::HiFi4;
+        req.sources = {MatrixSource{.type = Type::BF16, .dims = {256, 384}}};
+
+        const DensePolicy ordinary = parse_dense_policy(false, false, false, false, family, "");
+        const MatrixPlan p_ord = resolve_matrix_plan(req, ordinary, bank_c);
+        validate_matrix_plan(p_ord);
+        CHECK(p_ord.logical == LogicalFormat::Bfp8B);
+        CHECK(p_ord.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(p_ord.fidelity == Fidelity::HiFi4);
+        CHECK(p_ord.layout.kind == LayoutKind::BankOrder);
+        CHECK(p_ord.useful_bytes == (256ULL * 384ULL) + (256ULL * (384ULL / 16ULL)));
+        CHECK(p_ord.tile_bytes == 8U * 12U * 1088U);
+        CHECK(p_ord.padded_bytes == 8U * 8U * 2U * 1088U);
+        CHECK(p_ord.fallback_reason.empty());
+
+        const std::string ov_str = std::string(family) + (family == "lm_head" ? "=lofi" : "=hifi2");
+        const Fidelity want_fid = family == "lm_head" ? Fidelity::LoFi : Fidelity::HiFi2;
+        const DensePolicy lower = parse_dense_policy(false, false, false, false, family, ov_str);
+        const MatrixPlan p_low = resolve_matrix_plan(req, lower, bank_c);
+        validate_matrix_plan(p_low);
+        CHECK(p_low.logical == LogicalFormat::Bfp8B);
+        CHECK(p_low.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(p_low.fidelity == want_fid);
+        CHECK(p_low.padded_bytes == p_ord.padded_bytes);
+        CHECK(p_low.fallback_reason.empty());
+
+        const MatrixPlan p_def = resolve_matrix_plan(req, legacy, bank_c);
+        const std::array d_def{p_def}, d_ord{p_ord}, d_low{p_low};
+        CHECK(dense_plan_digest(d_def) != dense_plan_digest(d_ord));
+        CHECK(dense_plan_digest(d_ord) != dense_plan_digest(d_low));
+    }
+
+    // FusedGrDown layout recomputes BFP8_b byte totals cleanly.
+    {
+        MatrixRequest req;
+        req.internal_name = "layers.0.attn_hyper_connection.down_inject.weight";
+        req.family = "gr_hc";
+        req.rows = 512;
+        req.cols = 34;
+        req.layout = LayoutKind::FusedGrDown;
+        req.sources = {MatrixSource{.type = Type::BF16, .dims = {512, 34}}};
+        const DensePolicy p = parse_dense_policy(false, false, false, false, "gr_hc", "gr_hc=hifi2");
+        const MatrixPlan plan = resolve_matrix_plan(req, p, bank_c);
+        validate_matrix_plan(plan);
+        CHECK(plan.logical == LogicalFormat::Bfp8B);
+        CHECK(plan.storage == ttnn::DataType::BFLOAT8_B);
+        CHECK(plan.fidelity == Fidelity::HiFi2);
+        CHECK(plan.useful_bytes == (512ULL * 34ULL) + (512ULL * 3ULL));
+        CHECK(plan.padded_bytes == 16U * 2U * 1088U);
+        CHECK(plan.fallback_reason.empty());
+    }
+
+    // Head shortlist dtype takes precedence over qwen4.dense_lossy.
+    {
+        const MatrixConstraints head_c{8, 110, 2, 7, ttnn::DataType::FLOAT32, true};
+        MatrixRequest req;
+        req.internal_name = "lm_head.weight";
+        req.family = "lm_head";
+        req.rows = 256;
+        req.cols = 96;
+        req.stage_dtype = ttnn::DataType::BFLOAT4_B;
+        req.fidelity = Fidelity::LoFi;
+        req.layout = LayoutKind::WidthSharded;
+        req.q8_head_shortlist = true;
+        req.sources = {MatrixSource{.type = Type::BF16, .dims = {256, 96}}};
+        const DensePolicy p = parse_dense_policy(false, false, false, false, "lm_head", "lm_head=hifi2");
+        const MatrixPlan plan = resolve_matrix_plan(req, p, head_c);
+        validate_matrix_plan(plan);
+        CHECK(plan.logical == LogicalFormat::Bfp4B);
+        CHECK(plan.storage == ttnn::DataType::BFLOAT4_B);
+        CHECK(plan.fidelity == Fidelity::LoFi);
+        CHECK(
+            plan.fallback_reason.find("qwen4.dense_lossy: head shortlist dtype takes precedence") != std::string::npos);
+    }
+
+    // Explicit dtype override (e.g. dense_override_for forcing BF16) takes precedence over qwen4.dense_lossy.
+    {
+        MatrixRequest req;
+        req.internal_name = "layers.0.linear_attn.out_proj.weight";
+        req.family = "gdn_out";
+        req.rows = 256;
+        req.cols = 384;
+        req.stage_dtype = ttnn::DataType::BFLOAT16;
+        req.fidelity = Fidelity::HiFi4;
+        req.layout = LayoutKind::BankOrder;
+        req.explicit_dtype_override = true;
+        req.sources = {MatrixSource{.type = Type::BF16, .dims = {256, 384}}};
+        const DensePolicy p = parse_dense_policy(false, false, false, false, "gdn_out", "gdn_out=hifi2");
+        const MatrixPlan plan = resolve_matrix_plan(req, p, bank_c);
+        validate_matrix_plan(plan);
+        CHECK(plan.logical == LogicalFormat::Bf16);
+        CHECK(plan.storage == ttnn::DataType::BFLOAT16);
+        CHECK(plan.fidelity == Fidelity::HiFi4);
+        CHECK(
+            plan.fallback_reason.find("qwen4.dense_lossy: explicit dtype override takes precedence") !=
+            std::string::npos);
+    }
+
+    // Mixed sources keep BF16 and record fallback; non-BF16 and protected qsa_v are no-ops; auto_bfp8 handles Q4_K.
+    {
+        MatrixRequest req;
+        req.internal_name = "layers.0.linear_attn.in_proj_qkv.weight";
+        req.family = "gdn_qkv";
+        req.rows = 256;
+        req.cols = 512;
+        req.layout = LayoutKind::WidthSharded;
+        req.sources = {
+            MatrixSource{.type = Type::BF16, .dims = {256, 512}}, MatrixSource{.type = Type::Q8_0, .dims = {256, 512}}};
+        const DensePolicy p = parse_dense_policy(false, false, false, false, "gdn_qkv", "gdn_qkv=hifi2");
+        const MatrixPlan p_mix = resolve_matrix_plan(req, p, sharded);
+        CHECK(p_mix.logical == LogicalFormat::Bf16);
+        CHECK(p_mix.fidelity == Fidelity::HiFi4);
+        CHECK(p_mix.fallback_reason.find("qwen4.dense_lossy: mixed source types (BF16,Q8_0)") != std::string::npos);
+
+        MatrixRequest qsa_v = req;
+        qsa_v.family = "qsa_v";
+        qsa_v.sources = {MatrixSource{.type = Type::BF16, .dims = {256, 512}}};
+        const MatrixPlan p_v = resolve_matrix_plan(qsa_v, p, sharded);
+        CHECK(p_v.logical == LogicalFormat::Bf16);
+        CHECK(p_v.fallback_reason.empty());
+
+        MatrixRequest q4 = req;
+        q4.sources = {MatrixSource{.type = Type::Q4_K, .dims = {256, 512}}};
+        const DensePolicy auto8 = parse_dense_policy(false, false, true, false, "gdn_qkv", "");
+        const MatrixPlan p_auto = resolve_matrix_plan(q4, auto8, sharded);
+        CHECK(p_auto.logical == LogicalFormat::Bfp8B);
+        CHECK(p_auto.fallback_reason.empty());
     }
 }
 

@@ -2676,6 +2676,83 @@ TEST_SUITE("stage") {
             }
         }
     }
+
+    TEST_CASE("qsa: qwen4.dense_lossy dispatches Bfp8B HiFi4 vs HiFi2 on BankOrder while keeping qsa_v/indexer BF16") {
+        constexpr int kL = 3;
+        const ttiom::GgufSet& gguf = fixture({kL}).gguf();
+        const t::Golden g = t::Golden::open("s1");
+        const std::span<const std::int32_t> ids(g.tokens());
+
+        auto run_qsa = [&](const std::string& lossy, const std::string& fid) {
+            ttiom::dense::Config cfg;
+            cfg.context_length = 4096;
+            cfg.chunk_tokens = 128;
+            cfg.sessions = 1;
+            cfg.qsa_fused = true;
+            cfg.dense_stream = true;
+            cfg.dense_lossy = lossy;
+            cfg.dense_lossy_fidelity = fid;
+            q::RecipeOptions ropts;
+            ropts.layers = std::vector<int>{kL};
+            ropts.top = false;
+            ropts.allocate_state = true;
+            q::Recipe rec(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+            ttiom::dense::MemoryReport rep;
+            const ttiom::dense::Context ctx{.device = device(), .gguf = &gguf};
+            rec.load(ctx, rep);
+
+            const auto& w = rec.weights();
+            CHECK(w.plan("layers.3.self_attn.v_proj.weight").logical == ttiom::dense::LogicalFormat::Bf16);
+            CHECK(
+                w.plan("layers.3.self_attn.indexer.index_qk_proj.weight").logical == ttiom::dense::LogicalFormat::Bf16);
+            CHECK(w.plan("layers.3.self_attn.o_proj.weight").layout.kind == ttiom::dense::LayoutKind::BankOrder);
+
+            ttiom::dense::ShapeEnv senv{.device = device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
+            auto prog = rec.program(senv);
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = ids.subspan(0, 1),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::None};
+            prog->tables({&step, 1});
+            prog->write_tables(0);
+            const auto& sh = prog->buffers().attn_x32.logical_shape();
+            const auto src = g.rows(kL, "attn.x", 64, 1);
+            std::vector<float> v(static_cast<std::size_t>(sh[-2]) * sh[-1], 0.0f);
+            std::copy_n(src.data.data(), std::min(v.size(), src.data.size()), v.data());
+            ttnn::copy_to_device(
+                ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::FLOAT32), nullptr), prog->buffers().attn_x32);
+            if (prog->buffers().attn_x32_l1.has_value()) {
+                ttnn::to_memory_config(
+                    prog->buffers().attn_x32,
+                    prog->buffers().attn_x32_l1->memory_config(),
+                    std::nullopt,
+                    *prog->buffers().attn_x32_l1);
+            }
+            prog->slots().qsa->run(kL);
+            tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            struct Out {
+                std::vector<float> y;
+                ttiom::dense::MatrixPlan q, k, o;
+            };
+            return Out{
+                .y = t::read_floats(prog->buffers().attn_y),
+                .q = w.plan("layers.3.self_attn.q_proj.weight"),
+                .k = w.plan("layers.3.self_attn.k_proj.weight"),
+                .o = w.plan("layers.3.self_attn.o_proj.weight")};
+        };
+
+        const auto ord = run_qsa("qsa_q,qsa_k,qsa_o", "");
+        const auto low = run_qsa("qsa_q,qsa_k,qsa_o", "qsa_q=hifi2,qsa_k=hifi2,qsa_o=hifi2");
+        CHECK(ord.q.logical == ttiom::dense::LogicalFormat::Bfp8B);
+        CHECK(ord.q.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(ord.k.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(ord.o.fidelity == ttiom::dense::Fidelity::HiFi4);
+        CHECK(low.q.fidelity == ttiom::dense::Fidelity::HiFi2);
+        CHECK(low.k.fidelity == ttiom::dense::Fidelity::HiFi2);
+        CHECK(low.o.fidelity == ttiom::dense::Fidelity::HiFi2);
+        CHECK(std::memcmp(ord.y.data(), low.y.data(), ord.y.size() * sizeof(float)) != 0);
+    }
 }  // TEST_SUITE
 
 TEST_SUITE("full") {
