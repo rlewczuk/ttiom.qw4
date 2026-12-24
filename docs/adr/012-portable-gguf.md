@@ -9,6 +9,7 @@ Supersedes `docs/adr/002-engine.md`, "Device Variants are frozen in a Device Pac
 
 ## Dense weights upload losslessly in flight and Promotions auto-dispatch bfp4_b or bfp8_b
 _Amended by: docs/adr/015-qw4-perf.md, "Dense weights stored as K-quants or MXFP4 upload as bfp8_b, Q8_0 dense runs on its int8 codes"_
+_Superseded (dense weights only) by: docs/adr/015-qw4-perf.md, "Portable dense weights repack in bank order, auto-pack K-quant/MXFP4 to bfp8_b, and keep Q8 codes and BF16 lossy opt-in"_
 
 _Issue: 012-QW4-PORTABLE-GGUF/DESIGN_
 

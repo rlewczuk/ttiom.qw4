@@ -119,7 +119,7 @@ A weight in the form the device stores in DRAM, converted on the fly from the po
 _Avoid_: tensix expert, Device Pack
 
 **Native Form**:
-A Device Variant in a number format the Tensix hardware reads directly: `bf16`, `fp32`, or `BFP8_b` (block floating point, 16 values sharing an exponent). Dense weights upload as `bf16` (or `fp32` where required), and Routed Experts in non-`MXFP4` or mixed-quant models convert in Promotion staging into uniform `bfp8_b` tiles for `bfp8_slot_matmul`.
+A Device Variant in a number format the Tensix hardware reads directly: `bf16`, `fp32`, or `BFP8_b` (block floating point, 16 values sharing an exponent). Dense weights upload in place (including `BankLocalNMajor` bank order) as `bf16` (or `fp32` where required), as automatic `bfp8_b` for eligible `Q6_K`/`Q5_K`/`Q4_K`/`MXFP4` sources (`qwen4.dense_auto_bfp8`), or as opt-in `bfp8_b` / `Q8Code` (`BFLOAT8_B` int8 code tiles plus binary16 scales via `qwen4.dense_q8_codes` or `qwen4.dense_lossy`); Routed Experts in non-`MXFP4` or mixed-quant models convert in Promotion staging into uniform `bfp8_b` tiles for `bfp8_slot_matmul`.
 
 **Coded Form**:
 A Routed Expert's Device Variant converted on the fly in Promotion staging from raw `block_mxfp4` into `bfp4_b` pages decoded in `mxfp4_matmul` (used when all routed experts are `MXFP4`); never stored on disk or in the Host Cache.
