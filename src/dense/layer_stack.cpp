@@ -71,6 +71,11 @@ void EngramHook::upload_rows(const Step& step, int layer, int first_row, int row
 
 namespace detail {
 
+std::function<void(SegmentId, bool)>& testing_capture_observer() {
+    static std::function<void(SegmentId, bool)> obs;
+    return obs;
+}
+
 // The fewest staged rows read back as scores only (Shape::scores). Measured on Qwen (007-QWEN4-35B/QWEN-PERF/FIXES/
 // ROUTE-OVERLAP runs-log.md): the whole staging read takes ≈ 0.74 µs a row (1.51 ms for 2,048 rows of 5,120 B), the
 // scores alone ≈ 0.15 µs; the device copy ≈ 22 µs plus its dispatch, what ≈ 40-100 rows of the difference save.
@@ -500,7 +505,15 @@ void Runtime::capture() {
         std::all_of(fast_struct.begin(), fast_struct.end(), [](const std::array<bool, 6>& row) { return row[1]; }) &&
         std::all_of(engram_layers.begin(), engram_layers.end(), [](int layer) { return layer == 1; });
     traces.capture(
-        [&](SegmentId id) { segment(s, id); },
+        [&](SegmentId id) {
+            if (const auto& obs = testing_capture_observer()) {
+                obs(id, true);
+                segment(s, id);
+                obs(id, false);
+            } else {
+                segment(s, id);
+            }
+        },
         [&](int layer) { return devexp::reachable_variants(moe.variants(layer), max_distinct_b); },
         drafter_variants,
         config.drafter_fill,
@@ -1907,6 +1920,10 @@ void set_replay(LayerStack& stack, bool on) { Access::runtime(stack).replay_on =
 
 void set_segment_b_hook(LayerStack& stack, std::function<void(int)> fn) {
     Access::runtime(stack).segment_b_hook = std::move(fn);
+}
+
+void set_capture_observer(std::function<void(SegmentId, bool)> fn) {
+    detail::testing_capture_observer() = std::move(fn);
 }
 
 void read_drafter_logits(LayerStack& stack, int row, std::span<float> out) {

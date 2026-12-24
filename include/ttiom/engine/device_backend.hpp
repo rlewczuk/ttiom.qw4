@@ -148,8 +148,8 @@ nlohmann::json reader_diag(
 // subset>` (sorted as hc,qsa,indexer,router; always present, `fp32=` for the empty subset), `gr_fused=<0|1>`,
 // `gr_deferred_norm=<0|1>`, `qsa_fused=<0|1>`, `qsa_score_fp32=<0|1>`, optional `gdn_fuse=<non-exact parts>`
 // (omitted when no non-Exact GDN part is enabled), `router_fused=<0|1>`,
-// `shared_expert_layout=<off|fused|concurrent>`, `moe_fused_experts=<0|1>`, and, when `dense_plan` is non-empty,
-// `dense_plan=<hex>` (the loaded dense matrices' XXH3-128 digest), joined by '\n'.
+// `shared_expert_layout=<off|fused|concurrent>`, `engram_fused=<0|1>`, `moe_fused_experts=<0|1>`, and, when
+// `dense_plan` is non-empty, `dense_plan=<hex>` (the loaded dense matrices' XXH3-128 digest), joined by '\n'.
 std::string kv_identity(
     const GgufSet& main,
     moe::DeviceMode mode,
@@ -163,6 +163,7 @@ std::string kv_identity(
     std::string_view dense_plan = "",
     bool qsa_score_fp32 = false,
     bool router_fused = false,
-    std::string_view shared_expert_layout = "off");
+    std::string_view shared_expert_layout = "off",
+    bool engram_fused = false);
 
 }  // namespace ttiom::engine

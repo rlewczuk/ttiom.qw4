@@ -1981,6 +1981,9 @@ TEST_SUITE("requests") {
                 CHECK(st.contains(std::string(name)));
                 CHECK(st.at(std::string(name)).get<double>() >= 0.0);
             }
+            CHECK(st.at("engram_wait_samples").get<std::uint64_t>() == 0);
+            CHECK(st.at("engram_wait_p50_ms").is_null());
+            CHECK(st.at("engram_wait_p99_ms").is_null());
         }
     }
 

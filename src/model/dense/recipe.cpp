@@ -35,6 +35,7 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     qsa_{config.context_length, kv_format(config), qsa_tail_slots(config.verify_rows), options.drafter != nullptr},
     precision_(precision),
     gdn_fuse_(qwen4::gdn_fuse(config)),
+    engram_fused_(config.engram_fused),
     gr_fused_(config.gr_fused && precision.hc),
     gr_deferred_norm_(config.gr_deferred_norm && gr_fused_),
     qsa_fused_(
@@ -94,6 +95,7 @@ void Recipe::load(const dense::Context& ctx, dense::MemoryReport& report) {
         .qsa_fused = qsa_fused_,
         .gdn_proj = gdn_fuse_.proj,
         .gdn_norm = gdn_fuse_.norm,
+        .engram_fused = engram_fused_,
         .dram_banks = facts.banks,
         .dram_cores = facts.cores,
         .dense_stream_device = ops::dense_stream_device_info(device),

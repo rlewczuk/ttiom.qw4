@@ -450,6 +450,41 @@ TEST_SUITE("qwen4-config") {
         CHECK(ttiom::dense::Config{}.qsa_fused);
     }
 
+    TEST_CASE("qwen4.engram_fused: default true, accepts bool, rejects non-bool, Reproducible Mode forces nothing") {
+        const Config d = qwen_config({});
+        CHECK(d.get_bool("qwen4.engram_fused"));
+        CHECK(d.source("qwen4.engram_fused") == Source::default_value);
+        const json de = event_of(d);
+        CHECK(de["config"]["qwen4.engram_fused"] == true);
+        CHECK(de["source"]["qwen4.engram_fused"] == "default");
+
+        const Config t = qwen_config({"qwen4.engram_fused=true"});
+        CHECK(t.get_bool("qwen4.engram_fused"));
+        CHECK(t.source("qwen4.engram_fused") == Source::set);
+        const json te = event_of(t);
+        CHECK(te["config"]["qwen4.engram_fused"] == true);
+        CHECK(te["source"]["qwen4.engram_fused"] == "set");
+
+        const Config f = qwen_config({"qwen4.engram_fused=false"});
+        CHECK_FALSE(f.get_bool("qwen4.engram_fused"));
+        CHECK(f.source("qwen4.engram_fused") == Source::set);
+        const json fe = event_of(f);
+        CHECK(fe["config"]["qwen4.engram_fused"] == false);
+        CHECK(fe["source"]["qwen4.engram_fused"] == "set");
+
+        for (const char* bad : {"yes", "1", "0", "abc"}) {
+            CAPTURE(bad);
+            const ConfigError e = error_of([&] { (void)qwen_config({std::string("qwen4.engram_fused=") + bad}); });
+            CHECK(e.key() == "qwen4.engram_fused");
+            CHECK(std::string(e.what()) == "qwen4.engram_fused: must be true or false");
+        }
+
+        const Config r = qwen_config({"reproducible=true"});
+        CHECK(r.get_bool("qwen4.engram_fused"));
+        CHECK(r.source("qwen4.engram_fused") == Source::default_value);
+        CHECK(ttiom::dense::Config{}.engram_fused);
+    }
+
     TEST_CASE(
         "qwen4.qsa.score_fp32: default false, accepts bool, requires qwen4.qsa.fused=true, Reproducible Mode forces "
         "nothing") {

@@ -94,6 +94,7 @@ struct StageEnv {
     bool qsa_fused = false;         // Recipe::qsa_fused(): config.qsa_fused && bfp8_b KV && precision.{qsa,indexer}
     bool qsa_score_fp32 = false;    // Recipe::qsa_score_fp32(): config.qsa_score_fp32 && qsa_fused
     GdnFuse gdn_fuse{};             // Recipe::gdn_fuse(): parsed qwen4.gdn_fuse parts
+    bool engram_fused = false;      // Recipe::engram_fused(): qwen4.engram_fused toggle
     // PERF § 6C host BF16 copy of lm_head.weight [vocab, hidden] when qwen4.head.shortlist_rescore != "off"; else
     // empty.
     std::span<const std::uint16_t> host_head_bf16{};

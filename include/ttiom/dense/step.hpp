@@ -64,6 +64,7 @@ struct Config {
     bool router_fused = true;
     std::string shared_expert_layout = "concurrent";  // qwen4.shared_expert.layout: "off", "fused", or "concurrent"
     std::string gdn_fuse = "proj,gates,norm";
+    bool engram_fused = true;  // qwen4.engram_fused: paired [2048, 10240] kv_proj + ops::engram_add (Reordered)
     bool moe_fused_experts = true;
     int drafter_head_vocab = 0;
     std::string head_shortlist_rescore = "off";  // qwen4.head.shortlist_rescore: "off", "bfp8", or "bfp4"

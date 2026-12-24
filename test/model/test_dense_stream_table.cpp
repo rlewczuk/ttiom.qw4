@@ -479,9 +479,9 @@ TEST_SUITE("host") {
             CHECK_FALSE(standalone_dense_stream_site("self_attn.o_proj.weight", false, true, false, false, no_fp32));
         }
 
-        // Engram PLE key/value: DRAM BF16 -> FP32, reordered_only, ungated by fusion/precision.
+        // Engram PLE key/value and paired kv_proj: DRAM BF16 -> FP32, reordered_only, ungated by fusion/precision.
         for (const auto& [name, n] : std::vector<std::pair<std::string_view, std::uint32_t>>{
-                 {"ple.key_proj.weight", 8192U}, {"ple.value_proj.weight", 2048U}}) {
+                 {"ple.key_proj.weight", 8192U}, {"ple.value_proj.weight", 2048U}, {"ple.kv_proj.weight", 10240U}}) {
             const auto site = standalone_dense_stream_site(name, true, true, true, true, no_fp32);
             REQUIRE(site);
             CHECK(site->reordered_only);

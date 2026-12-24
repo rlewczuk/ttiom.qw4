@@ -101,12 +101,16 @@ json perf_writes(std::string_view phase, const perf::Totals& t) {
     return j;
 }
 
-// The perf_subterms diag's object: the phase's total ms per SubPart (subdivisions of engram, sync and routing).
+// The perf_subterms diag's object: the phase's total ms per SubPart (subdivisions of engram, sync and routing)
+// plus per-step engram_wait percentiles.
 json perf_subterms(std::string_view phase, const perf::Totals& t) {
     json j{{"phase", phase}, {"steps", t.steps}};
     for (std::size_t i = 0; i < perf::kSubParts; ++i) {
         j[std::string(perf::kSubPartNames[i])] = t.sub_ms[i];
     }
+    j["engram_wait_samples"] = t.engram_wait_ms.count();
+    j["engram_wait_p50_ms"] = t.engram_wait_ms.p50() ? json(*t.engram_wait_ms.p50()) : json(nullptr);
+    j["engram_wait_p99_ms"] = t.engram_wait_ms.p99() ? json(*t.engram_wait_ms.p99()) : json(nullptr);
     return j;
 }
 

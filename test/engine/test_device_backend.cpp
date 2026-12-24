@@ -993,6 +993,47 @@ TEST_SUITE("device") {
             ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
     }
 
+    TEST_CASE("kv_identity: prompt_cache::Store does not restore across qwen4.engram_fused=false and true") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const std::string id_false = ttiom::engine::kv_identity(
+            single,
+            ttiom::moe::DeviceMode::bfp4_b,
+            nullptr,
+            true,
+            false,
+            false,
+            "",
+            false,
+            "",
+            "",
+            false,
+            false,
+            "off",
+            false);
+        const std::string id_true = ttiom::engine::kv_identity(
+            single,
+            ttiom::moe::DeviceMode::bfp4_b,
+            nullptr,
+            true,
+            false,
+            false,
+            "",
+            false,
+            "",
+            "",
+            false,
+            false,
+            "off",
+            true);
+        CHECK(id_false.find("\nengram_fused=0\n") != std::string::npos);
+        CHECK(id_true.find("\nengram_fused=1\n") != std::string::npos);
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_false, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_true, "", 2));
+    }
+
     TEST_CASE("kv_identity: prompt_cache::Store does not restore across qwen4.fp32 subsets") {
         const ttiom::test::TempDir tmp;
         const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));

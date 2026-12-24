@@ -1558,6 +1558,131 @@ GgufTensorSpec make_plain_kn_spec(
     return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
 }
 
+GgufTensorSpec make_paired_kn_legacy_spec(
+    std::string internal_name,
+    int layer,
+    std::string src_a,
+    std::uint32_t N_a,
+    std::string src_b,
+    std::uint32_t N_b,
+    std::uint32_t K,
+    ttnn::DataType dtype,
+    dense::MatrixPlan plan) {
+    const std::uint32_t N = N_a + N_b;
+    return GgufTensorSpec{
+        .internal_name = std::move(internal_name),
+        .layer = layer,
+        .rows = K,
+        .cols = N,
+        .dtype = dtype,
+        .produce_pages =
+            [src_a = std::move(src_a), N_a, src_b = std::move(src_b), N, K, dtype](
+                const GgufSet& set, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                if (first_col >= N) {
+                    if (dtype == ttnn::DataType::BFLOAT8_B) {
+                        zero_tiles_bfp8(K, padded_cols, out);
+                    } else {
+                        zero_tiles_bf16(K, padded_cols, out);
+                    }
+                    return;
+                }
+                const std::uint32_t valid_n = std::min(N - first_col, padded_cols);
+                const std::uint32_t end_col = first_col + valid_n;
+                if (dtype == ttnn::DataType::BFLOAT8_B) {
+                    std::vector<float> f32_rows;
+                    f32_rows.reserve(std::size_t{valid_n} * K);
+                    if (first_col < N_a) {
+                        std::vector<float> a_rows;
+                        read_rows_f32(
+                            set, require_tensor(set, src_a), K, first_col, std::min(end_col, N_a) - first_col, a_rows);
+                        f32_rows.insert(f32_rows.end(), a_rows.begin(), a_rows.end());
+                    }
+                    if (end_col > N_a) {
+                        const std::uint32_t b_begin = first_col > N_a ? first_col - N_a : 0U;
+                        std::vector<float> b_rows;
+                        read_rows_f32(set, require_tensor(set, src_b), K, b_begin, (end_col - N_a) - b_begin, b_rows);
+                        f32_rows.insert(f32_rows.end(), b_rows.begin(), b_rows.end());
+                    }
+                    dense::tilize_kn_f32_to_bfp8(f32_rows, K, valid_n, padded_cols, out);
+                } else {
+                    std::vector<std::byte> bf16_rows;
+                    bf16_rows.reserve(std::size_t{valid_n} * K * sizeof(std::uint16_t));
+                    if (first_col < N_a) {
+                        std::vector<std::byte> a_rows;
+                        read_rows_bf16(
+                            set, require_tensor(set, src_a), K, first_col, std::min(end_col, N_a) - first_col, a_rows);
+                        bf16_rows.insert(bf16_rows.end(), a_rows.begin(), a_rows.end());
+                    }
+                    if (end_col > N_a) {
+                        const std::uint32_t b_begin = first_col > N_a ? first_col - N_a : 0U;
+                        std::vector<std::byte> b_rows;
+                        read_rows_bf16(set, require_tensor(set, src_b), K, b_begin, (end_col - N_a) - b_begin, b_rows);
+                        bf16_rows.insert(bf16_rows.end(), b_rows.begin(), b_rows.end());
+                    }
+                    dense::tilize_kn_bf16(bf16_rows, K, valid_n, padded_cols, out);
+                }
+            },
+        .plan = std::move(plan)};
+}
+
+GgufTensorSpec make_paired_kn_spec(
+    const PlanContext& ctx,
+    std::string internal_name,
+    int layer,
+    std::string src_a,
+    std::uint32_t N_a,
+    std::string src_b,
+    std::uint32_t N_b,
+    std::uint32_t K,
+    ttnn::DataType hook_dtype = ttnn::DataType::BFLOAT16) {
+    const std::uint32_t N = N_a + N_b;
+    const std::array<std::string_view, 2> sources{src_a, src_b};
+    const PlanContext::ResolvedOverride ov = ctx.resolve_override(internal_name, sources, hook_dtype);
+    const std::optional<DenseStreamChoice> stream = ctx.dense_stream_choice(internal_name, K, N, ov.dtype, ov.fidelity);
+    const std::optional<dense::LayoutKind> layout =
+        stream ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
+    const dense::KOrder k_order = stream ? stream->k_order : dense::KOrder::Standard;
+    dense::MatrixPlan plan = ctx.resolve(
+        internal_name, sources, K, N, ov.dtype, layout, true, false, k_order, ov.fidelity, ov.explicit_dtype_override);
+    const auto make_non_q8 = [&](dense::MatrixPlan p) {
+        GgufTensorSpec spec =
+            make_paired_kn_legacy_spec(internal_name, layer, src_a, N_a, src_b, N_b, K, ov.dtype, std::move(p));
+        if (stream && spec.plan.layout.kind == dense::LayoutKind::BankOrder) {
+            return make_bank_order_spec(std::move(spec), *stream, spec.plan.layout.banks);
+        }
+        return spec;
+    };
+    if (plan.logical != dense::LogicalFormat::Q8Code) {
+        return make_non_q8(std::move(plan));
+    }
+    dense::MatrixPlan legacy_plan = ctx.resolve_legacy(
+        internal_name, sources, K, N, ov.dtype, layout, k_order, ov.fidelity, ov.explicit_dtype_override);
+    GgufTensorSpec legacy = make_non_q8(std::move(legacy_plan));
+    const std::uint32_t banks = plan.layout.banks;
+    dense::Q8PageProducer producer = [src_a = std::move(src_a), N_a, src_b = std::move(src_b), N_b, N, K, banks](
+                                         const GgufSet& set,
+                                         std::uint32_t first_col,
+                                         std::uint32_t padded_cols,
+                                         std::vector<std::byte>& code,
+                                         std::vector<std::byte>& scale) -> Q8Error {
+        if (padded_cols % 32U != 0U) {
+            throw std::invalid_argument("qwen4 gguf: Q8 padded columns must be multiples of 32");
+        }
+        std::vector<RawRows> segments;
+        segments.push_back(read_raw_rows(set, src_a, K, 0U, N_a, true));
+        segments.push_back(read_raw_rows(set, src_b, K, 0U, N_b, true));
+        const std::size_t row_bytes = segments[0].row_bytes;
+        std::vector<std::int32_t> map(padded_cols, -1);
+        for (std::uint32_t i = 0; i < padded_cols && first_col + i < N; ++i) {
+            map[i] = static_cast<std::int32_t>(first_col + i);
+        }
+        const std::vector<std::byte> blocks = gather_raw_rows(segments, map, row_bytes);
+        return pack_q8_raw_logical(blocks, K, padded_cols, banks, code, scale);
+    };
+    const std::string prefix = q8_prefix_for(ctx, internal_name, sources);
+    return attach_q8(std::move(legacy), plan, std::move(producer), prefix);
+}
+
 GgufTensorSpec make_shared_expert_bank_order_spec(
     const PlanContext& ctx,
     std::string internal_name,
@@ -3189,12 +3314,23 @@ void add_layer_specs(
         const auto ple_t = static_cast<std::uint32_t>(args.ple_conv_kernel_size);
 
         check_2d_shape(*require_tensor(set, blk + "ple_key.weight").info, ple_d, K_hc);
-        plan.tensors.push_back(
-            make_plain_kn_spec(ctx, lp + "ple.key_proj.weight", L, blk + "ple_key.weight", ple_d, K_hc));
-
         check_2d_shape(*require_tensor(set, blk + "ple_value.weight").info, ple_d, hidden);
-        plan.tensors.push_back(
-            make_plain_kn_spec(ctx, lp + "ple.value_proj.weight", L, blk + "ple_value.weight", ple_d, hidden));
+        if (ctx.options->engram_fused) {
+            plan.tensors.push_back(make_paired_kn_spec(
+                ctx,
+                lp + "ple.kv_proj.weight",
+                L,
+                blk + "ple_key.weight",
+                K_hc,
+                blk + "ple_value.weight",
+                hidden,
+                ple_d));
+        } else {
+            plan.tensors.push_back(
+                make_plain_kn_spec(ctx, lp + "ple.key_proj.weight", L, blk + "ple_key.weight", ple_d, K_hc));
+            plan.tensors.push_back(
+                make_plain_kn_spec(ctx, lp + "ple.value_proj.weight", L, blk + "ple_value.weight", ple_d, hidden));
+        }
 
         for (const auto& [int_n, gguf_n] :
              {std::pair{"ple.norm_key.weight", "ple_norm_key.weight"},

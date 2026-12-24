@@ -83,6 +83,7 @@ struct FullStackOptions {
     std::optional<bool> qsa_fused{};          // dense::Config::qsa_fused; nullopt: Config default (true)
     std::optional<bool> qsa_score_fp32{};     // dense::Config::qsa_score_fp32; nullopt: TTIOM_QSA_SCORE_FP32 == "1"
     std::optional<std::string> gdn_fuse{};    // dense::Config::gdn_fuse; nullopt: TTIOM_GDN_FUSE or Config default
+    std::optional<bool> engram_fused{};       // dense::Config::engram_fused; nullopt: Config default (true)
     bool dense_q8_codes = false;              // dense::Config::dense_q8_codes
     std::optional<bool> moe_fused_experts{};  // dense::Config::moe_fused_experts; nullopt: Config default (true)
     std::optional<bool> router_fused{};       // dense::Config::router_fused; nullopt: Config default (true)
@@ -100,6 +101,9 @@ struct FullStackOptions {
     std::function<ttiom::dense::MoeHook&(const GgufSet&)> moe{};
     // Optional worker pool for dense::Config::pool, resolved after `moe` runs (it outlives the stack).
     std::function<ttiom::host::ThreadPool*()> pool{};
+    // Optional custom EngramStage factory (replaces default Lookup-backed EngramStage).
+    std::function<std::unique_ptr<ttiom::engram::EngramStage>(const GgufSet&, const ttiom::engram::HashPolicy&)>
+        engram{};
 };
 
 class FullStack {

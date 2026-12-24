@@ -29,6 +29,8 @@ ttnn::MeshTraceId trace_id(const LayerStack&, SegmentId);            // any capt
 const std::vector<std::string>& last_step_sequence(const LayerStack&);
 // Called right before segment_b_shared(layer) on chunk steps that overlap shared_expert with routing; null: none.
 void set_segment_b_hook(LayerStack&, std::function<void(int)>);
+// Test-only: called around each Runtime::segment(s, id) during open()'s trace capture (begin=true before, false after).
+void set_capture_observer(std::function<void(SegmentId, bool begin)>);
 // Reads back one row (0..31) of the Drafter's last logits_rm into out (size >= drafter_head_vocab()).
 void read_drafter_logits(LayerStack&, int row, std::span<float> out);
 // Vocabulary width scored by the Drafter's head (full vocab when prefix is off, else prefix chunks' width).

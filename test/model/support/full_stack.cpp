@@ -187,7 +187,8 @@ FullStack::FullStack(const FullStackOptions& o) {
     const std::filesystem::path model = o.model_path.empty() ? ttiom::test::require_path("TTIOM_MODEL") : o.model_path;
     gguf_ = std::make_unique<GgufSet>(model);
     policy_ = q::engram_policy(*gguf_);
-    engram_ = std::make_unique<ttiom::engram::EngramStage>(*gguf_, *policy_, ttiom::engram::Config{});
+    engram_ = o.engram ? o.engram(*gguf_, *policy_)
+                       : std::make_unique<ttiom::engram::EngramStage>(*gguf_, *policy_, ttiom::engram::Config{});
     config_ = ttiom::dense::Config{
         .context_length = o.context_length,
         .chunk_tokens = o.chunk_tokens,
@@ -228,6 +229,9 @@ FullStack::FullStack(const FullStackOptions& o) {
         config_.gdn_fuse = *o.gdn_fuse;
     } else if (const char* v = std::getenv("TTIOM_GDN_FUSE"); v != nullptr) {  // NOLINT(concurrency-mt-unsafe): test
         config_.gdn_fuse = v;
+    }
+    if (o.engram_fused.has_value()) {
+        config_.engram_fused = *o.engram_fused;
     }
     config_.dense_q8_codes = o.dense_q8_codes;
     if (o.moe_fused_experts.has_value()) {

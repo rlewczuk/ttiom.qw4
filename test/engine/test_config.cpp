@@ -237,6 +237,7 @@ const std::set<std::string> engine_keys = {
     "qwen4.qsa.fused",
     "qwen4.qsa.score_fp32",
     "qwen4.gdn_fuse",
+    "qwen4.engram_fused",
     "qwen4.drafter.head_vocab",
     "qwen4.head.shortlist_rescore",
     "qwen4.dense_stream",
@@ -962,6 +963,9 @@ TEST_SUITE("config") {
         CHECK(qwen_dense({}).gdn_fuse == "proj,gates,norm");
         CHECK(qwen_dense({"qwen4.gdn_fuse=norm,proj"}).gdn_fuse == "proj,norm");
         CHECK(qwen_dense({"qwen4.gdn_fuse="}).gdn_fuse.empty());
+        CHECK(qwen_dense({}).engram_fused);
+        CHECK(qwen_dense({"qwen4.engram_fused=true"}).engram_fused);
+        CHECK_FALSE(qwen_dense({"qwen4.engram_fused=false"}).engram_fused);
         CHECK(qwen_dense({}).moe_fused_experts);
         CHECK_FALSE(qwen_dense({"moe.fused_experts=false"}).moe_fused_experts);
         CHECK(qwen_dense({}).dense_stream);

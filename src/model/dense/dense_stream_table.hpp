@@ -264,6 +264,27 @@ inline const std::vector<DenseStreamTableEntry>& entries() {
          .legacy_k_block = 2,
          .exact = dense_stream_cfg(WeightFormat::Bf16, h4, 2),
          .reordered = dense_stream_cfg(WeightFormat::Bf16, h4, 0)},
+        // PLE paired kv_proj (bf16 -> fp32, 2048x10240 = key 8192 || value 2048): DRAM BF16 and BFP8_b.
+        {.k = 2048,
+         .n = 10240,
+         .io = dram,
+         .weight_format = WeightFormat::Bf16,
+         .x_dtype = bf16,
+         .out_dtype = fp32,
+         .fidelity = h4,
+         .legacy_k_block = 2,
+         .exact = dense_stream_cfg(WeightFormat::Bf16, h4, 2),
+         .reordered = dense_stream_cfg(WeightFormat::Bf16, h4, 0)},
+        {.k = 2048,
+         .n = 10240,
+         .io = dram,
+         .weight_format = WeightFormat::Bfp8B,
+         .x_dtype = bf16,
+         .out_dtype = fp32,
+         .fidelity = h4,
+         .legacy_k_block = 2,
+         .exact = dense_stream_cfg(WeightFormat::Bfp8B, h4, 2),
+         .reordered = dense_stream_cfg(WeightFormat::Bfp8B, h4, 0)},
         // PLE value (bf16 -> fp32, 2048x2048): DRAM and L1 whole-K wins for BF16 and BFP8_b; Exact available-only.
         {.k = 2048,
          .n = 2048,
@@ -607,7 +628,8 @@ inline std::optional<DenseStreamSiteParams> standalone_dense_stream_site(
         return mixer;
     }
     using Schedule = ttiom::ops::DenseStreamSchedule;
-    if (table_key == "ple.key_proj.weight" || table_key == "ple.value_proj.weight") {
+    if (table_key == "ple.key_proj.weight" || table_key == "ple.value_proj.weight" ||
+        table_key == "ple.kv_proj.weight") {
         return DenseStreamSiteParams{
             .x_dtype = ttnn::DataType::BFLOAT16,
             .out_dtype = ttnn::DataType::FLOAT32,

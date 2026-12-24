@@ -175,6 +175,76 @@ inline LatencyHistogram operator-(const LatencyHistogram& a, const LatencyHistog
     return d;
 }
 
+// Per-step Engram wait latencies in ms, microsecond-resolution log-spaced bins from 1/1024 ms (~0.98 us) to 1024 ms
+// (20 octaves, 32 bins/octave, +/-1.1%); summable across steps and phases.
+struct EngramWaitHistogram {
+    static constexpr int kPerOctave = 32;                        // bin width 2^(1/32), ≈ 2.2 %
+    static constexpr double kMinMs = 1.0 / 1024, kMaxMs = 1024;  // 20 octaves (~0.98 us .. 1.024 s)
+    static constexpr int kInner = 20 * kPerOctave;               // bins 1 .. kInner
+    std::array<std::uint64_t, kInner + 2> bins{};                // [0]: < kMinMs; [last]: ≥ kMaxMs
+
+    void add(double ms) {
+        std::size_t i = 0;
+        if (!(ms >= kMinMs)) {
+            i = 0;
+        } else if (ms >= kMaxMs) {
+            i = kInner + 1;
+        } else {
+            const double k = std::floor(kPerOctave * std::log2(ms / kMinMs));
+            i = 1 + static_cast<std::size_t>(std::clamp(k, 0.0, static_cast<double>(kInner - 1)));
+        }
+        ++bins[i];
+    }
+    std::uint64_t count() const {
+        std::uint64_t n = 0;
+        for (const std::uint64_t b : bins) {
+            n += b;
+        }
+        return n;
+    }
+    std::optional<double> percentile(double q) const {
+        const std::uint64_t n = count();
+        if (n == 0) {
+            return std::nullopt;
+        }
+        const auto raw_rank = static_cast<std::uint64_t>(std::ceil(static_cast<double>(n) * q));
+        const std::uint64_t rank = std::clamp<std::uint64_t>(raw_rank, 1, n);
+        std::uint64_t seen = 0;
+        std::size_t i = 0;
+        for (; i < bins.size(); ++i) {
+            seen += bins[i];
+            if (seen >= rank) {
+                break;
+            }
+        }
+        if (i == 0) {
+            return kMinMs;
+        }
+        if (i == bins.size() - 1) {
+            return kMaxMs;
+        }
+        return kMinMs * std::exp2((static_cast<double>(i) - 0.5) / kPerOctave);
+    }
+    std::optional<double> p50() const { return percentile(0.50); }
+    std::optional<double> p99() const { return percentile(0.99); }
+};
+
+inline EngramWaitHistogram operator+(const EngramWaitHistogram& a, const EngramWaitHistogram& b) {
+    EngramWaitHistogram s;
+    for (std::size_t i = 0; i < s.bins.size(); ++i) {
+        s.bins[i] = a.bins[i] + b.bins[i];
+    }
+    return s;
+}
+
+inline EngramWaitHistogram operator-(const EngramWaitHistogram& a, const EngramWaitHistogram& b) {
+    EngramWaitHistogram d;
+    for (std::size_t i = 0; i < d.bins.size(); ++i) {
+        d.bins[i] = a.bins[i] - b.bins[i];
+    }
+    return d;
+}
+
 // Totals since construction; the engine takes deltas around each phase.
 struct Totals {
     std::array<double, kParts> ms{};         // by Part
@@ -203,6 +273,7 @@ struct Totals {
     double demand_read_ms = 0;             // Σ their read_ms
     LatencyHistogram demand_ms;            // their latencies, queue_ms + read_ms each
     LatencyHistogram demand_ms_uploading;  // the same, of the reads submitted during an upload (SHARED-LINK)
+    EngramWaitHistogram engram_wait_ms;    // per-step engram_wait latencies (us resolution, p50/p99)
     // Steps of at most decode_rows rows: Σ per layer the distinct Offline Experts' records, in whole 4 KiB pages.
     std::uint64_t demand_offline_bytes = 0;
     // Chunk steps' stream (PREFILL-STREAM, docs/architecture.md § 10.7); its reads are in demand_* too.
@@ -276,6 +347,7 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     d.demand_read_ms = a.demand_read_ms - b.demand_read_ms;
     d.demand_ms = a.demand_ms - b.demand_ms;
     d.demand_ms_uploading = a.demand_ms_uploading - b.demand_ms_uploading;
+    d.engram_wait_ms = a.engram_wait_ms - b.engram_wait_ms;
     d.demand_offline_bytes = a.demand_offline_bytes - b.demand_offline_bytes;
     d.stream_reads = a.stream_reads - b.stream_reads;
     d.stream_bytes = a.stream_bytes - b.stream_bytes;
@@ -338,6 +410,7 @@ inline Totals operator+(const Totals& a, const Totals& b) {
     s.demand_read_ms = a.demand_read_ms + b.demand_read_ms;
     s.demand_ms = a.demand_ms + b.demand_ms;
     s.demand_ms_uploading = a.demand_ms_uploading + b.demand_ms_uploading;
+    s.engram_wait_ms = a.engram_wait_ms + b.engram_wait_ms;
     s.demand_offline_bytes = a.demand_offline_bytes + b.demand_offline_bytes;
     s.stream_reads = a.stream_reads + b.stream_reads;
     s.stream_bytes = a.stream_bytes + b.stream_bytes;
@@ -555,11 +628,18 @@ public:
                 outer_sub_ = b_->current_sub_;
                 b_->current_ = static_cast<int>(part);
                 b_->current_sub_ = sub ? static_cast<int>(*sub) : -1;
+                if (sub && *sub == SubPart::engram_wait) {
+                    record_engram_wait_ = true;
+                    start_engram_wait_ms_ = b_->totals_[SubPart::engram_wait];
+                }
             }
         }
         ~Scope() {
             if (b_ != nullptr) {
                 b_->charge(b_->now());
+                if (record_engram_wait_) {
+                    b_->totals_.engram_wait_ms.add(b_->totals_[SubPart::engram_wait] - start_engram_wait_ms_);
+                }
                 b_->current_ = outer_;
                 b_->current_sub_ = outer_sub_;
             }
@@ -571,6 +651,8 @@ public:
         Breakdown* b_;
         int outer_ = -1;
         int outer_sub_ = -1;
+        bool record_engram_wait_ = false;
+        double start_engram_wait_ms_ = 0.0;
     };
 
     // Top-level absorbing scope: charges its interval to `part` and absorbs any inner Scope whose part bit is not in

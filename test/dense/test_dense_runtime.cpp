@@ -131,6 +131,7 @@ const GgufUploadPlan& qwen4_plan() {
         opts.dense_stream_device = ttiom::ops::dense_stream_device_info(device());
         opts.precision = qwen4::Precision{};  // identity_recipe opens with Precision{} (bf16)
         opts.policy.stream = Config{}.dense_stream;
+        opts.engram_fused = Config{}.engram_fused;
         opts.shared_expert_bank_order = shared_bank_order_default();
         return qwen4::qwen4_gguf_plan(model(), args, /*engram=*/true, opts);
     }();
@@ -1748,6 +1749,87 @@ TEST_CASE("Fused captures and unified replay: U_L0, Engram upload, U_rest sequen
     CHECK(bd.totals().readbacks == 0);
     dense_testing::set_breakdown(*stack, nullptr);
     stack.reset();
+}
+
+TEST_CASE("Layer-1 capture-split guard: no trace capture spans layers 0 and 1 while Engram is on") {
+    Recorder rec;
+    RecordingMoeHook moe(rec);
+    RecordingEngramHook engram(rec);
+    for (int l = 0; l < kLayers; ++l) {
+        moe.fast_layers.insert(l);
+    }
+
+    struct LayerVisitStage final : qwen4::Stage {
+        std::vector<int>& visits;
+        explicit LayerVisitStage(std::vector<int>& v) : visits(v) {}
+        void run(int layer) override { visits.push_back(layer); }
+    };
+
+    std::vector<int> current_layers;
+    std::map<std::string, std::vector<int>> captured_layers;
+    struct ObserverGuard {
+        ~ObserverGuard() { dense_testing::set_capture_observer({}); }
+    } observer_guard;
+    dense_testing::set_capture_observer([&](SegmentId id, bool begin) {
+        if (begin) {
+            current_layers.clear();
+        } else {
+            captured_layers[ttiom::dense::name(id)] = current_layers;
+        }
+    });
+
+    qwen4::RecipeOptions opts;
+    opts.layers = std::vector<int>{};
+    opts.top = false;
+    opts.allocate_state = false;
+    opts.configure_state = [](qwen4::SessionState& state) { state.gdn = std::make_unique<RecordingStatePart>(); };
+    opts.make_slots = [&](qwen4::StageEnv& env, qwen4::Slots& slots) {
+        slots.gdn = std::make_unique<NoopStage>();
+        slots.qsa = std::make_unique<NoopStage>();
+        slots.engram = std::make_unique<IdentityEngram>(env);
+        slots.router = std::make_unique<IdentityRouter>(env);
+        slots.ffn_combine = std::make_unique<NoopStage>();
+        slots.shared_expert = std::make_unique<NoopStage>();
+        slots.gr_read_attn = std::make_unique<LayerVisitStage>(current_layers);
+        slots.gr_write_attn = std::make_unique<NoopStage>();
+        slots.gr_read_ffn = std::make_unique<IdentityGrReadFfn>(env);
+        slots.gr_write_ffn = std::make_unique<NoopStage>();
+        slots.final_mix = std::make_unique<NoopStage>();
+        slots.head = std::make_unique<IdentityHead>(env);
+    };
+    const Config cfg{.context_length = 4'096, .chunk_tokens = 2'048, .moe_fast_path = true};
+    auto recipe = std::make_unique<qwen4::Recipe>(model(), cfg, qwen4::Precision{}, std::move(opts));
+    std::unique_ptr<LayerStack> stack =
+        ttiom::dense::detail::open(device(), model(), cfg, std::move(recipe), moe, &engram, nullptr);
+
+    const auto& stats = dense_testing::trace_stats(*stack);
+    REQUIRE(captured_layers.size() == stats.bytes.size());
+    for (const auto& [seg_name, layers] : captured_layers) {
+        CAPTURE(seg_name);
+        const bool has_l0 = std::find(layers.begin(), layers.end(), 0) != layers.end();
+        const bool has_l1 = std::find(layers.begin(), layers.end(), 1) != layers.end();
+        CHECK_FALSE((has_l0 && has_l1));
+    }
+
+    REQUIRE(captured_layers.contains("U_L0"));
+    CHECK(captured_layers.at("U_L0") == std::vector<int>{0});
+    for (const char* rest_name : {"U_rest", "U_restv1"}) {
+        REQUIRE(captured_layers.contains(rest_name));
+        const auto& rest = captured_layers.at(rest_name);
+        CHECK(std::find(rest.begin(), rest.end(), 0) == rest.end());
+        CHECK(std::find(rest.begin(), rest.end(), 1) != rest.end());
+    }
+
+    run_decode_one(*stack, moe, rec, 805, Logits::None);
+    const auto& seq = dense_testing::last_step_sequence(*stack);
+    const auto it_l0 = std::find(seq.begin(), seq.end(), "U_L0");
+    const auto it_up = std::find(seq.begin(), seq.end(), "engram.upload(1)");
+    const auto it_rest = std::find(seq.begin(), seq.end(), "U_rest");
+    REQUIRE(it_l0 != seq.end());
+    REQUIRE(it_up != seq.end());
+    REQUIRE(it_rest != seq.end());
+    CHECK(it_l0 < it_up);
+    CHECK(it_up < it_rest);
 }
 TEST_CASE("Mixed fast layers: AB_L gating and host->fast / fast->host transitions") {
     Recorder rec;

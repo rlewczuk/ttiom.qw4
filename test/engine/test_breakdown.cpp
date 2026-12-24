@@ -307,6 +307,44 @@ TEST_SUITE("breakdown") {
         CHECK((d + before).demand_ms_uploading.bins == t.demand_ms_uploading.bins);
     }
 
+    TEST_CASE("engram_wait_ms: Scope(engram_wait) populates microsecond histogram p50/p99 across deltas and sums") {
+        Breakdown b(fake(true));
+        CHECK(b.totals().engram_wait_ms.count() == 0);
+        CHECK_FALSE(b.totals().engram_wait_ms.p50().has_value());
+        CHECK_FALSE(b.totals().engram_wait_ms.p99().has_value());
+
+        // 99 fast steps at 5 us (0.005 ms) and 1 slow step at 500 us (0.500 ms).
+        for (int i = 0; i < 99; ++i) {
+            const Scope s(&b, Part::engram, SubPart::engram_wait);
+            fake_time += std::chrono::microseconds(5);
+        }
+        const Totals mid = b.totals();
+        {
+            const Scope s(&b, Part::engram, SubPart::engram_wait);
+            fake_time += std::chrono::microseconds(500);
+        }
+        const Totals& all = b.totals();
+        CHECK(all.engram_wait_ms.count() == 100);
+        const double tol = std::pow(2.0, 1.0 / 64) * (1 + 1e-12);
+        REQUIRE(all.engram_wait_ms.p50().has_value());
+        REQUIRE(all.engram_wait_ms.p99().has_value());
+        CHECK(*all.engram_wait_ms.p50() <= 0.005 * tol);
+        CHECK(*all.engram_wait_ms.p50() >= 0.005 / tol);
+        // 99th sample is 0.005 ms (ceil(100 * 0.99) = 99), 100th is 0.500 ms; with one more 0.500 ms sample p99 jumps.
+        CHECK(*all.engram_wait_ms.p99() <= 0.005 * tol);
+        {
+            const Scope s(&b, Part::engram, SubPart::engram_wait);
+            fake_time += std::chrono::microseconds(500);
+        }
+        const Totals& after = b.totals();
+        REQUIRE(after.engram_wait_ms.p99().has_value());
+        CHECK(*after.engram_wait_ms.p99() <= 0.500 * tol);
+        CHECK(*after.engram_wait_ms.p99() >= 0.500 / tol);
+        const Totals delta = after - mid;
+        CHECK(delta.engram_wait_ms.count() == 2);
+        CHECK((delta + mid).engram_wait_ms.bins == after.engram_wait_ms.bins);
+    }
+
     TEST_CASE("sync_segments: one record per step, drained by take_segments") {
         Breakdown off(fake());
         off.step();

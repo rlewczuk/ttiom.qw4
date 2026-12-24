@@ -47,7 +47,7 @@ Counts beside them: `writes`, `write_bytes`, `readbacks` (blocking reads), `read
 - `summary.md`'s table: one row per component, prefill ms over the whole 8,192-token prompt with its share of prefill's `total_ms`, decode ms per step with its share; then the counts (prefill: over the prompt, decode: per step). The median over runs, per component.
 - `perf_layers` (sync_segments) and `perf_events` (layer_events): their per-layer arrays hold one entry per layer (40). `a_ms[L]` is A_L from its enqueue to the end of its Finish, layer L−1's combine at its head; `b_ms[L]` the Shared Expert and the Hot Experts; the gap between `device_a_ms` per step and Σ `a_ms` is what the normal mode overlaps.
 - Per-class writes (`perf_writes` diag after each request's `final` when `perf.breakdown` is on and `log.level` is `info`): `{"id", "perf_writes": {"phase", "steps", "p", "l2", "l3", "e0", "e"}}`, each the mean writes per step (`docs/ENGINE-JSONL.md` § stderr): P step tables, L2 Hot pick tables, L3 Cold sum staging, E0 embedding rows, E Engram rows (`docs/architecture.md` § 3.5).
-- Sub-term timers (`perf_subterms` diag, emitted right after `perf_writes` when `perf.breakdown` is on and `log.level` is `info`): `{"id", "perf_subterms": {"phase", "steps", "engram_hash_ms", "engram_issue_ms", "engram_wait_ms", "sync_p_compute_ms", "sync_p_write_ms", "sync_e0_ms", "sync_e_ms", "sync_l2_ms", "sync_l3_ms", "sync_head_read_ms", "sync_l1_read_ms", "routing_pick_ms", "routing_split_ms", "routing_observe_ms", "routing_count_ms", "routing_tick_ms", "routing_trace_ms"}}`, phase-total ms splitting `engram_ms`, `sync_ms` and `routing_ms` exclusively (`include/ttiom/perf/breakdown.hpp`).
+- Sub-term timers (`perf_subterms` diag, emitted right after `perf_writes` when `perf.breakdown` is on and `log.level` is `info`): `{"id", "perf_subterms": {"phase", "steps", "engram_hash_ms", "engram_issue_ms", "engram_wait_ms", "engram_wait_samples", "engram_wait_p50_ms", "engram_wait_p99_ms", "sync_p_compute_ms", "sync_p_write_ms", "sync_e0_ms", "sync_e_ms", "sync_l2_ms", "sync_l3_ms", "sync_head_read_ms", "sync_l1_read_ms", "routing_pick_ms", "routing_split_ms", "routing_observe_ms", "routing_count_ms", "routing_tick_ms", "routing_trace_ms"}}`, phase-total ms splitting `engram_ms`, `sync_ms` and `routing_ms` exclusively (`include/ttiom/perf/breakdown.hpp`), plus per-step `engram_wait` sample count and microsecond-resolution median/p99 (`null` when 0 samples).
 
 ### Engine-level prefill extras
 
@@ -434,6 +434,34 @@ Closing verification (`docs/perf/exp/261223-MOE-GATE.md`) measured `2026-12-23` 
 
 - **512K residency & trace headroom (`beha`, `context_length=524288`, `fill-522240.prompt.json`, 1,000 decode tokens, default `tiered` policy, `bfp8_b` KV):** `completion_tokens = 1,000`, `44.48 tok/s`, `cache_slots = 10,240`, `resident_experts = 10,240`, `resident_layers = 40.0` (`min = 40`), `fast_layers = 40.0`, `167,436,480 / 167,436,480` Hot (`100.0%`), `0` evictions, `0` promotion failures, `0` post-load placement changes, `trace_used = 27.8 MiB` (of `256.0 MiB`), and **`2,811.6 MiB`** contiguous `free_dram` headroom (`39.3 MiB` trace at `--spec 3` on `ttb1`; `33.7 MiB` at `512K + --spec 3` in `qwen4_fast_path_512k_spec3`).
 - **Quality & fallback:** Exact-only 256-token greedy drift (`moe.fast_path=true` vs `false`, Reordered toggles off) is bitwise identical (`mean KL 0.000000`, `agreement 1.0000`) at 8K and 256K (`beha`). With all defaults on, `ttiom-eval longgate --level reduced --class reordered` passes **13 / 13** budget rules on `beha`. Post-request `UsageProfile` (`82,048 B`) and per-Session counters over 1,000 tokens are byte-identical between `moe.fast_path=true` and `false`. `ttiom-eval spec-identity` (`9/9 IDENTICAL`), `ttiom-eval repro` (`identical`), and `moe.reproducible_tier=host` (`fast_layers = 0.0`) all pass.
+
+### Fused Engram (`015-QW4-PERF/OVERLAP/ENGRAM-WIRE`)
+
+Measured `2026-12-24` on `ttb1` (`ttiom.qw4` rebased onto `main@d645d1e1e1bd` with `live_fast` restored, `RelWithDebInfo`, `qwen4-35b-a3b-mxfp4.gguf`, `--spec 0`, 1 Session, greedy, `qwen4.kv_format=bfp8_b`, default `qwen4.engram_fused=true`, `--cores 16 --cap-gib default`). Paired `[2048, 10240]` projection `ple.kv_proj.weight` loads in place (`+0 B` weight growth, protected `"engram"` family stays `BFLOAT16`) and feeds `ttiom::ops::engram_add` with `live_rows_table = tables.tensor("live_rows")` at `R == 32` (`live_fast` band-0 decode path, bitwise Prompt Cache parity via `015-QW4-PERF/OVERLAP/ENGRAM-ADD-PARITY`).
+
+#### 8K `P1` stage table (`segment_profile_qwen4 --mode step --segments all --context 131072 --position 8192 --position-fill jump`)
+
+| Stage / Group | Before (`Post-MoE` `bf68c7fd`) | After (`ENGRAM-WIRE` + `live_fast`) | Δ |
+|:--|:--|:--|:--|
+| **`engram`** (inside `other`) | ~40 ops, ~0.453 ms | **3 ops, 0.166 ms device / 0.006 ms gap / 0.172 ms total** (0.7% share) | **−0.281 ms (−62%)**, −37 ops |
+| **`other`** total | 52 ops, 0.512 ms dev / 0.033 ms gap / 0.544 ms | **15 ops, 0.234 ms dev / 0.021 ms gap / 0.255 ms** (1.0% share) | **−0.289 ms (−53%)**, −37 ops |
+| **`U_L0`** (`U gdn (1)`) | — | **23 ops, 0.433 ms device / 0.038 ms gap / 0.471 ms total** | overlap window (`523.7 µs` in `model_qwen4_engram_overlap`) |
+| **Whole step** | 1,735 ops, Σ 25.657 ms | **1,698 ops, Σ device 21.648 ms, Σ gap 2.801 ms, Σ total 24.450 ms** (profiled step wall 24.721 ms) | **−1.207 ms**, −37 ops |
+
+#### Per-step `engram_wait` (warm & cold, 8K and 256K filled, `ttb1`, `--spec 0`, 3 runs)
+
+Cold runs dropped the model's page cache with file-scoped `POSIX_FADV_DONTNEED` before each single-run `ttiom-eval speed` (same drop as `--cold`; prefill `engram_wait_ms` jumped from `0.004 ms` warm to `47.2–55.8 ms` cold at 8K and `203.3–217.5 ms` cold at 256K).
+
+| Workload | Cache state | Decode tok/s (median) | Prefill `engram_wait_ms` (range) | Decode `engram_wait_p50_ms` (median; runs) | Decode `engram_wait_p99_ms` (median; runs) |
+|:--|:--|--:|--:|:--|:--|
+| **8K** (131,072 / 8,192) | Warm (3 runs; run 3 fully warm) | 47.89 | 48.94 (54.61 / 48.94 / 0.004) | **0.0543 ms** (`0.0543` / `0.0660` / `0.00098`) | **0.6142 ms** (`0.1264` / `0.6142` / `4.605`) |
+| **8K** (131,072 / 8,192) | Cold (`POSIX_FADV_DONTNEED` × 3) | 48.01 | 51.44 (55.77 / 51.44 / 47.17) | **0.0913 ms** (`0.0674` / `0.0933` / `0.0913`) | **0.1470 ms** (`0.1378` / `0.2473` / `0.1470`) |
+| **256K** (262,144 / 260,096) | Warm (3 runs; runs 2–3 warm) | 46.16 | 117.33 (253.65 / 117.33 / 18.62) | **0.00098 ms** (`0.0467` / `0.00098` / `0.00098`) | **0.0038 ms** (`1.255` / `0.00098` / `0.0038`) |
+| **256K** (262,144 / 260,096) | Cold (`POSIX_FADV_DONTNEED` × 3) | 45.83 | 215.22 (215.22 / 203.34 / 217.54) | **0.0592 ms** (`0.0543` / `0.0592` / `0.0618`) | **0.1264 ms** (`0.1264` / `0.1291` / `0.1159`) |
+
+- **Overlap & cold-pinning check:** Cold decode `engram_wait_p99_ms` median is **0.147 ms (147.0 µs)** at 8K (max across runs `247.3 µs`) and **0.126 ms (126.4 µs)** at 256K (max `129.1 µs`) — well below layer 0's device time (`433 µs` device / `471 µs` total in `segment_profile_qwen4`; `523.7 µs` in `model_qwen4_engram_overlap`). The cold-pinning follow-up threshold (cold p99 exceeding layer 0's device time on > 1% of steady-state steps) is **not triggered**.
+- **Overlap model test (`model_qwen4_engram_overlap`):** wrapping `RowSource` with a `300 µs` delay (below layer 0's measured `523.7 µs` device time) kept 64-step median decode wall at `19.352 ms` vs `19.384 ms` undelayed (**−0.17%**, within 2%).
+- **Quality & Prompt Cache:** `ttiom-eval longgate --level reduced --class reordered` **PASS** (**13 / 13** budget rules, `reordered.d.tool_arg_match_delta_pp = 0.0`, 100.0% Hot, `beha`); `qwen4_engine_cache_exact` **PASS** (`ttb1`); `qwen4.engram_fused=false` is bitwise identical to pre-change unfused path.
 
 ## Speculative decoding (`014-QW4-MTP/QUALITY-BENCH`)
 

@@ -395,8 +395,9 @@ TEST_CASE("engram: a chunk step and a 32-row step allocate nothing after the war
         expect_no_allocation(device(), [&] { program.slots().engram->run(kLayer, rows); });
         env.points = sink;
     }
-    // The stage's scratch shows in program construction: with the Engram minus without, at least the listed
-    // buffers (X, A, C, tap [R, 8192] and value [R, 2048], fp32: 139,264 B a row).
+    // The stage's scratch shows in program construction: with engram_fused=true (default), kv_out_ is [R, 10240]
+    // fp32 (40,960 B/row) at R=32 (no X_/value_/A_/C_/tap_/gate_/conv_) and kv_out_ + X_ + value_ (81,920 B/row) at
+    // R>32 — strictly smaller than the unfused scratch (139,264 B/row).
     t::Fixture& without = plain_fixture();
     for (const int R : {t::kDecodeR, t::kChunkR}) {
         CAPTURE(R);
@@ -410,7 +411,9 @@ TEST_CASE("engram: a chunk step and a 32-row step allocate nothing after the war
         MESSAGE(
             "program construction at R " << R << ": " << bytes[0] << " B with the Engram, " << bytes[1]
                                          << " B without");
-        CHECK(bytes[0] >= bytes[1] + (std::size_t{139264} * static_cast<std::size_t>(R)));
+        const std::size_t per_row = R == t::kDecodeR ? std::size_t{40960} : std::size_t{81920};
+        CHECK(bytes[0] >= bytes[1] + (per_row * static_cast<std::size_t>(R)));
+        CHECK(bytes[0] < bytes[1] + (std::size_t{139264} * static_cast<std::size_t>(R)));
     }
     MESSAGE("load report kv: " << with.load_report().kv << " B");
     CHECK(with.load_report().kv >= std::size_t{2} * history(with).bytes_per_session());
@@ -558,7 +561,7 @@ TEST_CASE("engram: STREAM-REST BankOrder Reordered passes golden bounds, trace r
         .dense_reordered = false,
     });
 
-    for (const char* w : {"layers.1.ple.key_proj.weight", "layers.1.ple.value_proj.weight"}) {
+    for (const char* w : {"layers.1.ple.kv_proj.weight"}) {
         CAPTURE(w);
         CHECK(f_reord.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::BankOrder);
         CHECK(f_reord.recipe().weights().plan(w).layout.k_order == ttiom::dense::KOrder::Reordered);
@@ -656,5 +659,193 @@ TEST_CASE("engram: STREAM-REST BankOrder Reordered passes golden bounds, trace r
         tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
         CHECK(bitwise_equal(t::read_floats(b.streams), eager));
         trace::release_trace(&device(), tid);
+    }
+}
+
+TEST_CASE("engram: fused path (ops::engram_add + paired kv_proj) vs unfused parity, memory <= 1 MiB, trace == eager") {
+    t::Fixture& f_fused = t::Fixture::get({
+        .layers = {kLayer},
+        .precision = std::nullopt,
+        .top = false,
+        .engram = true,
+        .sessions = 1,
+        .engram_fused = true,
+    });
+    t::Fixture& f_unfused = t::Fixture::get({
+        .layers = {kLayer},
+        .precision = std::nullopt,
+        .top = false,
+        .engram = true,
+        .sessions = 1,
+        .engram_fused = false,
+    });
+
+    // Weight memory growth <= 1 MiB (in fact 0 B: [2048, 10240] == [2048, 8192] + [2048, 2048]).
+    const std::size_t w_fused = f_fused.load_report().weights;
+    const std::size_t w_unfused = f_unfused.load_report().weights;
+    MESSAGE("weights DRAM: fused=" << w_fused << " B, unfused=" << w_unfused << " B");
+    CHECK(w_fused <= w_unfused + (std::size_t{1} << 20));
+    CHECK_NOTHROW((void)f_fused.recipe().weights().plan("layers.1.ple.kv_proj.weight"));
+    CHECK_THROWS_AS((void)f_fused.recipe().weights().plan("layers.1.ple.key_proj.weight"), std::out_of_range);
+    CHECK_NOTHROW((void)f_unfused.recipe().weights().plan("layers.1.ple.key_proj.weight"));
+    CHECK_NOTHROW((void)f_unfused.recipe().weights().plan("layers.1.ple.value_proj.weight"));
+
+    // Run both fused (points == nullptr -> ops::engram_add) and unfused on R=32 (M_live=1 and M_live=4) and R=kChunkR.
+    const auto run_no_points = [](t::Fixture& f, int R, int n_rows) {
+        t::Driver d(f, "s1", kLayer);
+        q::Program& p = d.program(R);
+        q::Buffers& b = p.buffers();
+        ttiom::dense::PointSink* saved = d.env(R).points;
+        d.env(R).points = nullptr;
+        const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f.gguf());
+        REQUIRE(policy != nullptr);
+        t::EngramHook hook(f, std::make_unique<ttiom::engram::EngramStage>(f.gguf(), *policy, ttiom::engram::Config{}));
+        hook.stage().reset(0);
+        history(f).reset(0);
+        const std::span<const std::int32_t> toks(d.golden().tokens());
+        const ttiom::dense::Step step{
+            .mode = R == t::kDecodeR ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill,
+            .tokens = toks.subspan(0, static_cast<std::size_t>(n_rows)),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::Last};
+        p.tables({&step, 1});
+        p.write_tables(0);
+        d.env(R).rows = n_rows;
+        const ttnn::Tensor& rows = hook.rows(step, R);
+        t::StepContext ctx{.driver = d, .program = p, .step = step, .layer = kLayer, .first = 0, .rows = n_rows};
+        ctx.write(b.streams, "in");
+        p.slots().engram->run(kLayer, rows);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        std::vector<float> out = t::read_floats(b.streams);
+        out.resize(static_cast<std::size_t>(n_rows) * kWide);
+        std::vector<float> hist = read_history(f);
+        d.env(R).points = saved;
+        return std::pair{std::move(out), std::move(hist)};
+    };
+
+    for (const auto& [R, n_rows] :
+         std::vector<std::pair<int, int>>{{t::kDecodeR, 1}, {t::kDecodeR, 4}, {t::kChunkR, 64}}) {
+        CAPTURE(R);
+        CAPTURE(n_rows);
+        const auto [out_f, hist_f] = run_no_points(f_fused, R, n_rows);
+        const auto [out_u, hist_u] = run_no_points(f_unfused, R, n_rows);
+        const ttiom::test::dense::Metrics mo = ttiom::test::dense::compare(out_f, out_u);
+        const ttiom::test::dense::Metrics mh = ttiom::test::dense::compare(hist_f, hist_u);
+        MESSAGE(
+            "fused vs unfused R=" << R << " n=" << n_rows << " out rel_l2=" << mo.rel_l2
+                                  << " hist rel_l2=" << mh.rel_l2);
+        CHECK(mo.nonfinite_equal);
+        CHECK(mo.rel_l2 <= 1e-5);
+        CHECK(mh.nonfinite_equal);
+        CHECK(mh.rel_l2 <= 1e-5);
+    }
+
+    // Metal trace capture + replay == eager on fused ops::engram_add at R=32 (M_live=1).
+    {
+        t::Driver d(f_fused, "s1", kLayer);
+        q::Program& p = d.program(t::kDecodeR);
+        q::Buffers& b = p.buffers();
+        ttiom::dense::PointSink* saved = d.env(t::kDecodeR).points;
+        d.env(t::kDecodeR).points = nullptr;
+        const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f_fused.gguf());
+        REQUIRE(policy != nullptr);
+        t::EngramHook hook(
+            f_fused, std::make_unique<ttiom::engram::EngramStage>(f_fused.gguf(), *policy, ttiom::engram::Config{}));
+        const std::span<const std::int32_t> toks(d.golden().tokens());
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = toks.subspan(0, 1),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::Last};
+        p.tables({&step, 1});
+        p.write_tables(0);
+        d.env(t::kDecodeR).rows = 1;
+        hook.stage().reset(0);
+        history(f_fused).reset(0);
+        const ttnn::Tensor& rows = hook.rows(step, t::kDecodeR);
+        t::StepContext ctx{.driver = d, .program = p, .step = step, .layer = kLayer, .first = 0, .rows = 1};
+        ctx.write(b.streams, "in");
+        p.slots().engram->run(kLayer, rows);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> eager = t::read_floats(b.streams);
+
+        namespace trace = ttnn::operations::trace;
+        history(f_fused).reset(0);
+        ctx.write(b.streams, "in");
+        const ttnn::MeshTraceId tid = trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+        p.slots().engram->run(kLayer, rows);
+        trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+
+        history(f_fused).reset(0);
+        ctx.write(b.streams, "in");
+        trace::execute_trace(&device(), tid, ttnn::QueueId(0), true);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        CHECK(bitwise_equal(t::read_floats(b.streams), eager));
+        trace::release_trace(&device(), tid);
+        d.env(t::kDecodeR).points = saved;
+    }
+
+    // 2-session batch (row 0 = Session 0, row 1 = Session 1, identical inputs & history): row 0 == row 1 bitwise.
+    {
+        t::Fixture& f2 = t::Fixture::get({
+            .layers = {kLayer},
+            .precision = std::nullopt,
+            .top = false,
+            .engram = true,
+            .sessions = 2,
+            .engram_fused = true,
+        });
+        t::Driver d(f2, "s1", kLayer);
+        q::Program& p = d.program(t::kDecodeR);
+        q::Buffers& b = p.buffers();
+        ttiom::dense::PointSink* saved = d.env(t::kDecodeR).points;
+        d.env(t::kDecodeR).points = nullptr;
+        const std::unique_ptr<ttiom::engram::HashPolicy> policy = q::engram_policy(f2.gguf());
+        REQUIRE(policy != nullptr);
+        t::EngramHook hook(
+            f2, std::make_unique<ttiom::engram::EngramStage>(f2.gguf(), *policy, ttiom::engram::Config{}));
+        hook.stage().reset(0);
+        hook.stage().reset(1);
+        history(f2).reset(0);
+        history(f2).reset(1);
+        restore_set(f2, d.golden(), 0, 64);
+        restore_set(f2, d.golden(), 1, 64);
+        const std::span<const std::int32_t> toks(d.golden().tokens());
+        const std::array<std::int32_t, 2> tail{toks[62], toks[63]};
+        hook.stage().seed(0, 64, tail);
+        hook.stage().seed(1, 64, tail);
+
+        const std::vector<std::int32_t> step_toks{toks[64], toks[64]};
+        const std::vector<std::int32_t> sess{0, 1};
+        const std::vector<std::int64_t> pos{64, 64};
+        const std::vector<ttiom::dense::Mode> modes{ttiom::dense::Mode::Decode, ttiom::dense::Mode::Decode};
+        const ttiom::dense::Step step{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = step_toks,
+            .start_pos = 64,
+            .logits = ttiom::dense::Logits::Last,
+            .sessions = sess,
+            .positions = pos,
+            .modes = modes};
+        p.tables({&step, 1});
+        p.write_tables(0);
+        d.env(t::kDecodeR).rows = 2;
+        const ttnn::Tensor& rows = hook.rows(step, t::kDecodeR);
+        t::HostTensor<float> in_row = d.golden().rows(kLayer, "in", 64, 1);
+        t::HostTensor<float> in2;
+        in2.shape = {2, kWide};
+        in2.data.reserve(static_cast<std::size_t>(2) * kWide);
+        in2.data.insert(in2.data.end(), in_row.data.begin(), in_row.data.end());
+        in2.data.insert(in2.data.end(), in_row.data.begin(), in_row.data.end());
+        t::StepContext ctx{.driver = d, .program = p, .step = step, .layer = kLayer, .first = 64, .rows = 2};
+        ctx.write(b.streams, in2);
+        p.slots().engram->run(kLayer, rows);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        const std::vector<float> out = t::read_floats(b.streams);
+        CHECK(bitwise_equal(
+            std::span<const float>(out).subspan(0, kWide), std::span<const float>(out).subspan(kWide, kWide)));
+        std::vector<float> hist = read_history(f2);
+        CHECK(bitwise_equal(set_rows(hist, 0), set_rows(hist, 1)));
+        d.env(t::kDecodeR).points = saved;
     }
 }

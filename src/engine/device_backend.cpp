@@ -237,6 +237,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.router_fused = c.get_bool("qwen4.router.fused");
     p.dense.shared_expert_layout = c.get_string("qwen4.shared_expert.layout");
     p.dense.gdn_fuse = c.get_string("qwen4.gdn_fuse");
+    p.dense.engram_fused = c.get_bool("qwen4.engram_fused");
     p.dense.moe_fused_experts = c.get_bool("moe.fused_experts");
     p.dense.drafter_head_vocab = static_cast<int>(c.get_int("qwen4.drafter.head_vocab"));
     p.dense.head_shortlist_rescore = c.get_string("qwen4.head.shortlist_rescore");
@@ -442,7 +443,8 @@ std::string kv_identity(
     std::string_view dense_plan,
     bool qsa_score_fp32,
     bool router_fused,
-    std::string_view shared_expert_layout) {
+    std::string_view shared_expert_layout,
+    bool engram_fused) {
     io::AlignedBuffer buf(std::size_t{1} << 20);
     std::vector<std::string> lines;
     lines.reserve(main.shard_count() + 7);
@@ -481,6 +483,7 @@ std::string kv_identity(
     }
     lines.push_back(std::string("router_fused=") + (router_fused ? "1" : "0"));
     lines.push_back("shared_expert_layout=" + std::string(shared_expert_layout.empty() ? "off" : shared_expert_layout));
+    lines.push_back(std::string("engram_fused=") + (engram_fused ? "1" : "0"));
     lines.push_back(std::string("moe_fused_experts=") + (moe_fused_experts ? "1" : "0"));
     if (!dense_plan.empty()) {
         lines.push_back("dense_plan=" + std::string(dense_plan));
@@ -1442,7 +1445,8 @@ private:
                 stack_->memory().dense_plan_digest,
                 p_.dense.qsa_score_fp32,
                 p_.dense.router_fused,
-                p_.dense.shared_expert_layout);
+                p_.dense.shared_expert_layout,
+                p_.dense.engram_fused);
             info_ = ModelInfo{
                 .vocab = logit_columns_,
                 .end_ids = models::qwen4::end_ids(*codec_),

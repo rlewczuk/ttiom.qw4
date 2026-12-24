@@ -18,8 +18,9 @@ namespace ttiom::models::qwen4 {
 struct GgufPlanOptions {
     bool gr_fused = false;
     bool qsa_fused = false;
-    bool gdn_proj = true;  // the effective table's linear_attn.in_proj_qkv.weight entry
-    bool gdn_norm = true;  // qwen4.gdn_fuse includes norm (L1 norm-shard handoff to out_proj)
+    bool gdn_proj = true;       // the effective table's linear_attn.in_proj_qkv.weight entry
+    bool gdn_norm = true;       // qwen4.gdn_fuse includes norm (L1 norm-shard handoff to out_proj)
+    bool engram_fused = false;  // concatenate ple_key + ple_value into ple.kv_proj.weight [2048, 10240]
     std::uint32_t dram_banks = 8;
     std::uint32_t dram_cores = 110;  // ttb1's 11x10 grid; Recipe::load passes ds::device_facts
     // Live device geometry for dense_stream_lookup (populated in Recipe::load; host callers synthesize from

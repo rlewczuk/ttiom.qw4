@@ -2572,6 +2572,71 @@ TEST_CASE("qwen4_gguf_plan: STREAM-REST sites resolve BankOrder Reordered, unpac
     CHECK(
         find_spec(bad_topo_plan, "layers.0.self_attn.q_proj.weight").plan.layout.kind ==
         ttiom::dense::LayoutKind::Interleaved);
+
+    // Paired Engram projection (engram_fused=true): concatenates ple_key + ple_value into ple.kv_proj.weight
+    // [2048, 10240] in place with no second copy, matching BF16/BFP8_b/BankOrder parity and 0 B padding growth.
+    {
+        const auto has_spec = [](const GgufUploadPlan& p, std::string_view name) {
+            return std::any_of(p.tensors.begin(), p.tensors.end(), [name](const GgufTensorSpec& s) {
+                return s.internal_name == name;
+            });
+        };
+        ttiom::models::qwen4::GgufPlanOptions fused_exact = exact_opts;
+        fused_exact.engram_fused = true;
+        const GgufUploadPlan fused_plan = qwen4_gguf_plan(set, args, true, fused_exact);
+        CHECK(has_spec(fused_plan, "layers.0.ple.kv_proj.weight"));
+        CHECK_FALSE(has_spec(fused_plan, "layers.0.ple.key_proj.weight"));
+        CHECK_FALSE(has_spec(fused_plan, "layers.0.ple.value_proj.weight"));
+
+        const auto& key_spec = find_spec(exact_plan, "layers.0.ple.key_proj.weight");
+        const auto& val_spec = find_spec(exact_plan, "layers.0.ple.value_proj.weight");
+        const auto& kv_spec = find_spec(fused_plan, "layers.0.ple.kv_proj.weight");
+        CHECK(kv_spec.rows == key_spec.rows);
+        CHECK(kv_spec.cols == key_spec.cols + val_spec.cols);
+        CHECK(kv_spec.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(kv_spec.plan.family == "engram");
+
+        std::vector<std::byte> key_pages, val_pages, kv_pages;
+        key_spec.produce_pages(set, 0U, key_spec.cols, key_pages);
+        val_spec.produce_pages(set, 0U, val_spec.cols, val_pages);
+        kv_spec.produce_pages(set, 0U, kv_spec.cols, kv_pages);
+        REQUIRE(kv_pages.size() == key_pages.size() + val_pages.size());
+        const std::uint32_t kt = kv_spec.rows / 32U;
+        const std::uint32_t key_nt = key_spec.cols / 32U;
+        const std::uint32_t val_nt = val_spec.cols / 32U;
+        const std::uint32_t kv_nt = kv_spec.cols / 32U;
+        const std::size_t tb = ttiom::dense::kBf16TileBytes;
+        for (std::uint32_t r = 0; r < kt; ++r) {
+            const std::size_t kv_row = std::size_t{r} * kv_nt * tb;
+            const std::size_t key_row = std::size_t{r} * key_nt * tb;
+            const std::size_t val_row = std::size_t{r} * val_nt * tb;
+            CHECK(std::memcmp(kv_pages.data() + kv_row, key_pages.data() + key_row, key_nt * tb) == 0);
+            CHECK(std::memcmp(kv_pages.data() + kv_row + (key_nt * tb), val_pages.data() + val_row, val_nt * tb) == 0);
+        }
+
+        ttiom::models::qwen4::GgufPlanOptions fused_reord = reordered_opts;
+        fused_reord.engram_fused = true;
+        const GgufUploadPlan bank_plan = qwen4_gguf_plan(set, args, true, fused_reord);
+        const auto& bank_spec = find_spec(bank_plan, "layers.0.ple.kv_proj.weight");
+        CHECK(bank_spec.plan.padded_bytes == kv_spec.plan.padded_bytes);
+        check_unpack_parity(bank_spec, kv_spec);
+
+        // Protected engram family rejects BFP8_b override and stays BF16 under dense_auto_bfp8.
+        ttiom::models::qwen4::GgufPlanOptions bfp8_opts = fused_exact;
+        bfp8_opts.dense_override_for = [](ttiom::dense::MatrixRole,
+                                          std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
+            if (name.ends_with("ple.kv_proj.weight")) {
+                return ttiom::dense::MatrixOverride{
+                    .logical = ttiom::dense::LogicalFormat::Bfp8B, .fidelity = ttiom::dense::Fidelity::HiFi4};
+            }
+            return std::nullopt;
+        };
+        CHECK_THROWS_AS(qwen4_gguf_plan(set, args, true, bfp8_opts), std::invalid_argument);
+        ttiom::models::qwen4::GgufPlanOptions auto_bfp8_opts = fused_exact;
+        auto_bfp8_opts.policy = ttiom::dense::parse_dense_policy(false, false, true, false, "", "");
+        const GgufUploadPlan auto_bfp8_plan = qwen4_gguf_plan(set, args, true, auto_bfp8_opts);
+        CHECK(find_spec(auto_bfp8_plan, "layers.0.ple.kv_proj.weight").dtype == ttnn::DataType::BFLOAT16);
+    }
 }
 
 namespace {

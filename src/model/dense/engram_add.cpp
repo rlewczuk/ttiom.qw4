@@ -17,6 +17,8 @@
 
 #include <tt-metalium/bfloat16.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
 #include <ttnn/operations/data_movement/transpose/transpose.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
@@ -27,6 +29,7 @@
 #include "dense/tensor_helpers.hpp"
 #include "model/dense/engram_history.hpp"
 #include "ttiom/ops/block_norm.hpp"
+#include "ttiom/ops/engram_add.hpp"
 #include "ttiom/ops/row_write.hpp"
 
 namespace ttiom::models::qwen4 {
@@ -64,42 +67,43 @@ public:
 class EngramAdd final : public EngramStage {
 public:
     EngramAdd(StageEnv& env, EngramHistory& history) :
-        env_(env),
-        history_(history),
-        eps_(static_cast<float>(env.args.rms_norm_eps)),
-        // One fidelity for either Device Pack dtype of key_proj and value_proj (bfp8_b, or bf16 under --dense-bf16):
-        // the stage names neither.
-        key_mm_(
-            env,
-            "ple.key_proj.weight",
-            env.first_loaded("ple.key_proj.weight", env.args.engram_layers),
-            tt::tt_metal::MathFidelity::HiFi4,
-            ttnn::DataType::FLOAT32,
-            ttnn::DataType::BFLOAT16),
-        value_mm_(
-            env,
-            "ple.value_proj.weight",
-            env.first_loaded("ple.value_proj.weight", env.args.engram_layers),
-            tt::tt_metal::MathFidelity::HiFi4,
-            ttnn::DataType::FLOAT32,
-            ttnn::DataType::BFLOAT16) {
+        env_(env), history_(history), eps_(static_cast<float>(env.args.rms_norm_eps)), fused_(env.engram_fused) {
         const auto R = static_cast<std::uint32_t>(env.R);
         if (env.args.hc_count != kStreams || env.args.ple_embed_dim != kWidth ||
             env.args.ple_conv_kernel_size != kTaps || R % 32 != 0) {
             throw std::invalid_argument("qwen4 engram: a model other than 4 streams of 2,048, kernel 4, or R % 32");
         }
-        X_ = rows_of(env, kWide);
-        A_ = rows_of(env, kWide);
-        C_ = rows_of(env, kWide);
-        value_ = rows_of(env, kWidth);
-        tap_ = rows_of(env, kWide, ttnn::Layout::ROW_MAJOR);
-        gate_ = zeros(env, ttnn::Shape({R / 32, kStreams, 32, 1}));
-        for (const int L : env.args.engram_layers) {
-            if (env.options.layers &&
-                std::find(env.options.layers->begin(), env.options.layers->end(), L) == env.options.layers->end()) {
-                continue;  // not loaded: run's weight lookup names the layer
+        if (fused_) {
+            kv_mm_.emplace(
+                env,
+                "ple.kv_proj.weight",
+                env.first_loaded("ple.kv_proj.weight", env.args.engram_layers),
+                tt::tt_metal::MathFidelity::HiFi4,
+                ttnn::DataType::FLOAT32,
+                ttnn::DataType::BFLOAT16);
+            kv_out_ = rows_of(env, kWide + kWidth);
+            if (R > 32U) {
+                X_ = rows_of(env, kWide);
+                value_ = rows_of(env, kWidth);
             }
-            conv_.emplace(L, conv_rows(env, L));
+        } else {
+            // One fidelity for either Device Pack dtype of key_proj and value_proj (bfp8_b, or bf16 under
+            // --dense-bf16): the stage names neither.
+            key_mm_.emplace(
+                env,
+                "ple.key_proj.weight",
+                env.first_loaded("ple.key_proj.weight", env.args.engram_layers),
+                tt::tt_metal::MathFidelity::HiFi4,
+                ttnn::DataType::FLOAT32,
+                ttnn::DataType::BFLOAT16);
+            value_mm_.emplace(
+                env,
+                "ple.value_proj.weight",
+                env.first_loaded("ple.value_proj.weight", env.args.engram_layers),
+                tt::tt_metal::MathFidelity::HiFi4,
+                ttnn::DataType::FLOAT32,
+                ttnn::DataType::BFLOAT16);
+            ensure_unfused_scratch();
         }
         for (int j = 1; j < kTaps; ++j) {
             env.tables.add(tap_name(j), {R});
@@ -116,20 +120,143 @@ public:
                 "qwen4 engram: layer " + std::to_string(layer) + "'s rows are not [1,1," + std::to_string(R) + "," +
                 std::to_string(kRowsWidth) + "] bf16 ROW_MAJOR");
         }
+        ttnn::Tensor& streams = env_.buffers.streams;
+        StepTables& tables = env_.tables;
+
+        if (fused_) {
+            {
+                const ttnn::Tensor x = ttnn::tilize_with_zero_padding(rows);
+                kv_mm_->run(layer, x, env_.weight(layer, "ple.kv_proj.weight"), kv_out_);
+            }
+            if (!want_unfused_points()) {
+                ttnn::Tensor key;
+                ttnn::Tensor val;
+                if (R == 32U) {
+                    key = dense::page_view(kv_out_, ttnn::Shape({1, 1, R, kWide}), 0U);
+                    val = dense::page_view(kv_out_, ttnn::Shape({1, 1, R, kWidth}), kWide / 32U);
+                } else {
+                    slice_kv(R);
+                    key = X_;
+                    val = value_;
+                }
+                const ops::EngramAddTables et{
+                    .tap = {tables.tensor(tap_name(1)), tables.tensor(tap_name(2)), tables.tensor(tap_name(3))},
+                    .hist =
+                        {tables.tensor(tap_history_name(1)),
+                         tables.tensor(tap_history_name(2)),
+                         tables.tensor(tap_history_name(3))},
+                    .write = tables.tensor(kHistoryWrite)};
+                const std::optional<ttnn::Tensor> live_rows =
+                    (R == 32U) ? std::optional<ttnn::Tensor>(tables.tensor("live_rows")) : std::nullopt;
+                ops::engram_add(
+                    key,
+                    val,
+                    streams,
+                    env_.weight(layer, "ple.norm_key.weight"),
+                    env_.weight(layer, "ple.norm_query.weight"),
+                    env_.weight(layer, "ple.norm_conv.weight"),
+                    env_.weight(layer, "ple.conv1d.weight"),
+                    history_.tensor(),
+                    et,
+                    ops::EngramAddConfig{.eps = eps_, .zero_centred = true},
+                    live_rows);
+                return;
+            }
+            ensure_unfused_scratch();
+            if (R == 32U) {
+                ttnn::copy(dense::page_view(kv_out_, ttnn::Shape({1, 1, R, kWide}), 0U), X_);
+                ttnn::copy(dense::page_view(kv_out_, ttnn::Shape({1, 1, R, kWidth}), kWide / 32U), value_);
+            } else {
+                slice_kv(R);
+            }
+            run_unfused_post_proj(layer, streams, tables);
+            return;
+        }
+
+        // Unfused fallback (qwen4.engram_fused=false): separate key/value projections + composite chain.
+        {
+            const ttnn::Tensor x = ttnn::tilize_with_zero_padding(rows);
+            key_mm_->run(layer, x, env_.weight(layer, "ple.key_proj.weight"), X_);
+            value_mm_->run(layer, x, env_.weight(layer, "ple.value_proj.weight"), value_);
+        }
+        run_unfused_post_proj(layer, streams, tables);
+    }
+
+    void tables(const dense::Step& step, int chunk, StepTables& t) override {
+        const EngramTables et = engram_tables(step, env_.R, history_.sets(), history_.slots());
+        for (int j = 1; j < kTaps; ++j) {
+            std::vector<std::uint32_t>& tap = t.host(tap_name(j), chunk);
+            std::vector<std::uint32_t>& hist = t.host(tap_history_name(j), chunk);
+            std::copy(
+                et.tap[static_cast<std::size_t>(j - 1)].begin(),
+                et.tap[static_cast<std::size_t>(j - 1)].end(),
+                tap.begin());
+            std::copy(
+                et.hist[static_cast<std::size_t>(j - 1)].begin(),
+                et.hist[static_cast<std::size_t>(j - 1)].end(),
+                hist.begin());
+        }
+        std::vector<std::uint32_t>& write = t.host(kHistoryWrite, chunk);
+        std::copy(et.write.begin(), et.write.end(), write.begin());
+    }
+
+private:
+    bool want_unfused_points() const {
+        const dense::PointSink* p = env_.shape.points;
+        if (p == nullptr || p->preserves_fused_path()) {
+            return false;
+        }
+        return p->wants("engram.key") || p->wants("engram.query") || p->wants("engram.value") ||
+               p->wants("engram.gated") || p->wants("engram.conv_in") || p->wants("engram.out");
+    }
+
+    void ensure_unfused_scratch() {
+        if (unfused_scratch_ready_) {
+            return;
+        }
+        const auto R = static_cast<std::uint32_t>(env_.R);
+        if (!fused_ || R == 32U) {
+            X_ = rows_of(env_, kWide);
+            value_ = rows_of(env_, kWidth);
+        }
+        A_ = rows_of(env_, kWide);
+        C_ = rows_of(env_, kWide);
+        tap_ = rows_of(env_, kWide, ttnn::Layout::ROW_MAJOR);
+        gate_ = zeros(env_, ttnn::Shape({R / 32, kStreams, 32, 1}));
+        for (const int L : env_.args.engram_layers) {
+            if (env_.options.layers &&
+                std::find(env_.options.layers->begin(), env_.options.layers->end(), L) == env_.options.layers->end()) {
+                continue;  // not loaded: run's weight lookup names the layer
+            }
+            conv_.emplace(L, conv_rows(env_, L));
+        }
+        unfused_scratch_ready_ = true;
+    }
+
+    void slice_kv(std::uint32_t R) {
+        (void)ttnn::slice(
+            kv_out_,
+            std::array<std::uint32_t, 4>{0, 0, 0, 0},
+            std::array<std::uint32_t, 4>{1, 1, R, kWide},
+            std::array<std::uint32_t, 4>{1, 1, 1, 1},
+            std::nullopt,
+            X_);
+        (void)ttnn::slice(
+            kv_out_,
+            std::array<std::uint32_t, 4>{0, 0, 0, kWide},
+            std::array<std::uint32_t, 4>{1, 1, R, kWide + kWidth},
+            std::array<std::uint32_t, 4>{1, 1, 1, 1},
+            std::nullopt,
+            value_);
+    }
+
+    void run_unfused_post_proj(int layer, ttnn::Tensor& streams, StepTables& tables) {
+        const auto R = static_cast<std::uint32_t>(env_.R);
         const std::string w = "ple.";
         const auto conv = conv_.find(layer);
         if (conv == conv_.end()) {
             (void)env_.weight(layer, w + "conv1d.weight");  // throws, naming the layer
             throw std::logic_error("qwen4 engram: no conv weights of layer " + std::to_string(layer));
-        }
-        ttnn::Tensor& streams = env_.buffers.streams;
-        StepTables& tables = env_.tables;
-
-        // key, value: bf16 rows times the Pack's weights, fp32 accumulation and output.
-        {
-            const ttnn::Tensor x = ttnn::tilize_with_zero_padding(rows);
-            key_mm_.run(layer, x, env_.weight(layer, w + "key_proj.weight"), X_);
-            value_mm_.run(layer, x, env_.weight(layer, w + "value_proj.weight"), value_);
         }
         env_.point("engram.value", layer, value_);
         ops::block_norm(X_, env_.weight(layer, w + "norm_key.weight"), eps_, A_, kGroup, true);
@@ -185,25 +312,6 @@ public:
         add(streams, C_, streams);
     }
 
-    void tables(const dense::Step& step, int chunk, StepTables& t) override {
-        const EngramTables et = engram_tables(step, env_.R, history_.sets(), history_.slots());
-        for (int j = 1; j < kTaps; ++j) {
-            std::vector<std::uint32_t>& tap = t.host(tap_name(j), chunk);
-            std::vector<std::uint32_t>& hist = t.host(tap_history_name(j), chunk);
-            std::copy(
-                et.tap[static_cast<std::size_t>(j - 1)].begin(),
-                et.tap[static_cast<std::size_t>(j - 1)].end(),
-                tap.begin());
-            std::copy(
-                et.hist[static_cast<std::size_t>(j - 1)].begin(),
-                et.hist[static_cast<std::size_t>(j - 1)].end(),
-                hist.begin());
-        }
-        std::vector<std::uint32_t>& write = t.host(kHistoryWrite, chunk);
-        std::copy(et.write.begin(), et.write.end(), write.begin());
-    }
-
-private:
     // conv1d [4, 8192] bf16 (row k = tap k) as four [1,1,1,8192] fp32 rows, read once here (bf16 widens exactly).
     static std::array<ttnn::Tensor, kTaps> conv_rows(StageEnv& env, int layer) {
         const ttnn::Tensor& w = env.weight(layer, "ple.conv1d.weight");
@@ -231,10 +339,13 @@ private:
     StageEnv& env_;
     EngramHistory& history_;
     float eps_;
-    WeightMatmul key_mm_, value_mm_;
+    bool fused_;
+    std::optional<WeightMatmul> kv_mm_, key_mm_, value_mm_;
+    ttnn::Tensor kv_out_;
     // fp32 TILE [1,1,R,8192] unless said: X key, then query, then gated; A key's norm, then key·query, then n; C the
     // conv, then the output; value [R, 2048]; tap_ [R, 8192] ROW_MAJOR, a tap's rows; gate_ [R/32, 4, 32, 1].
     ttnn::Tensor X_, A_, C_, value_, tap_, gate_;
+    bool unfused_scratch_ready_ = false;
     std::map<int, std::array<ttnn::Tensor, kTaps>> conv_;  // by Engram layer
 };
 

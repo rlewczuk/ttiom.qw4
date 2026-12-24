@@ -591,6 +591,25 @@ ttiom_add_test(NAME qwen4_fast_path_ud COMMAND test_qwen4_fast_path --test-case=
 #     scripts/device-run --device --ram --timeout 600 -- ctest --test-dir build -R '^qwen4_fast_path_drafter$'
 ttiom_add_test(NAME qwen4_fast_path_drafter COMMAND test_qwen4_fast_path --test-case=qwen4_fast_path_drafter
                LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL)
+
+# ENGRAM-WIRE delayed-RowSource overlap model test: 1 FullStack + MXFP4 MoeStepKit (~82 KiB uniform profile in temp).
+# Run alone, TTIOM_MODEL set:
+#   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
+#     scripts/device-run --device --ram --timeout 900 -- ctest --test-dir build -R '^model_qwen4_engram_overlap$' -V
+add_executable(test_qwen4_engram_overlap
+        test_engram_overlap.cpp
+)
+target_include_directories(test_qwen4_engram_overlap
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_qwen4_engram_overlap
+    PRIVATE
+        ttiom_qwen4_test_support
+        ttiom_moe_direct
+)
+ttiom_add_test(NAME model_qwen4_engram_overlap COMMAND test_qwen4_engram_overlap
+               LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL)
 # qwen4_fast_path_demb_dpos: constrained DRAM DEMB fallback (0 displaced Expert Cache slots) + full-model Q4_DPOS
 # lifecycle parity (consecutive decode, Session switch, Prompt Cache restore, Verify rollback, reset, repeated seed).
 #   TTIOM_MODEL=/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf \
