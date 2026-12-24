@@ -109,6 +109,17 @@ inline void zero_tile_row(uint32_t dst_tiles, uint32_t dst_r) {
     }
 }
 
+inline void bcast_row_full(volatile tt_l1_ptr uint32_t* dst, uint32_t i, uint32_t v0, uint32_t v1) {
+    for (uint32_t r = 1U; r < 16U; ++r) {
+        dst[r * 16U + i] = v0;
+        dst[256U + r * 16U + i] = v1;
+    }
+    for (uint32_t r = 0U; r < 16U; ++r) {
+        dst[512U + r * 16U + i] = v0;
+        dst[768U + r * 16U + i] = v1;
+    }
+}
+
 template <bool IS_FP32, typename Acc>
 inline void load_norm_w(
     const Acc& acc, uint32_t stream_tile0, uint32_t raw_ptr, uint32_t cb_dst, bool live_fast, uint32_t m_live) {
@@ -135,6 +146,8 @@ inline void load_norm_w(
                         dst[r * 16U + i] = v0;
                         dst[256U + r * 16U + i] = v1;
                     }
+                } else {
+                    bcast_row_full(dst, i, v0, v1);
                 }
             }
         } else {
@@ -149,6 +162,8 @@ inline void load_norm_w(
                         dst[r * 16U + i] = v0;
                         dst[256U + r * 16U + i] = v1;
                     }
+                } else {
+                    bcast_row_full(dst, i, v0, v1);
                 }
             }
         }
@@ -362,6 +377,8 @@ void kernel_main() {
                                     dst[r * 16U + i] = v0;
                                     dst[256U + r * 16U + i] = v1;
                                 }
+                            } else {
+                                bcast_row_full(dst, i, v0, v1);
                             }
                         }
                     } else {
@@ -377,6 +394,8 @@ void kernel_main() {
                                     dst[r * 16U + i] = v0;
                                     dst[256U + r * 16U + i] = v1;
                                 }
+                            } else {
+                                bcast_row_full(dst, i, v0, v1);
                             }
                         }
                     }
@@ -408,6 +427,8 @@ void kernel_main() {
                                     dst[r * 16U + i] = v0;
                                     dst[256U + r * 16U + i] = v1;
                                 }
+                            } else {
+                                bcast_row_full(dst, i, v0, v1);
                             }
                         }
                     } else {
@@ -423,6 +444,8 @@ void kernel_main() {
                                     dst[r * 16U + i] = v0;
                                     dst[256U + r * 16U + i] = v1;
                                 }
+                            } else {
+                                bcast_row_full(dst, i, v0, v1);
                             }
                         }
                     }
@@ -537,10 +560,20 @@ void kernel_main() {
                 }
             } else {
                 for (uint32_t r = 0; r < 16U; ++r) {
-                    gd[r * 16U] = sc[r * 16U + 0U];
-                    gd[512U + r * 16U] = sc[512U + r * 16U + 0U];
-                    sd[r * 16U] = sc[r * 16U + 1U];
-                    sd[512U + r * 16U] = sc[512U + r * 16U + 1U];
+                    const uint32_t gv0 = sc[r * 16U + 0U];
+                    const uint32_t gv1 = sc[512U + r * 16U + 0U];
+                    const uint32_t sv0 = sc[r * 16U + 1U];
+                    const uint32_t sv1 = sc[512U + r * 16U + 1U];
+                    for (uint32_t j = 0; j < 16U; ++j) {
+                        gd[r * 16U + j] = gv0;
+                        gd[256U + r * 16U + j] = gv0;
+                        gd[512U + r * 16U + j] = gv1;
+                        gd[768U + r * 16U + j] = gv1;
+                        sd[r * 16U + j] = sv0;
+                        sd[256U + r * 16U + j] = sv0;
+                        sd[512U + r * 16U + j] = sv1;
+                        sd[768U + r * 16U + j] = sv1;
+                    }
                 }
             }
             cb_pop_front(CB_SCALE, 1);

@@ -4,13 +4,16 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <tt-metalium/bfloat16.hpp>
@@ -695,6 +698,207 @@ TEST_SUITE("device") {
             CHECK(rel_l2_f64(hist_fused_h, hist_ref, hist_ref.size()) <= 1e-5);
             CHECK(rel_l2_f32(str_fused_h, str_unfused_h, active_elems) <= 1e-5);
             CHECK(rel_l2_f32(hist_fused_h, hist_unfused_h, hist_unfused_h.size()) <= 1e-5);
+        }
+    }
+
+    TEST_CASE("parity: live_fast vs full-tile bitwise equality") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t R32 = 32;
+        constexpr std::uint32_t R64 = 64;
+        constexpr int kSets = 2;
+        constexpr int kSlots = 12;
+        constexpr std::uint32_t H = kSets * kSlots;
+
+        auto check_bitwise_equal = [](const std::vector<float>& actual,
+                                      const std::vector<float>& expected,
+                                      std::size_t count,
+                                      std::string_view what) {
+            if (std::memcmp(actual.data(), expected.data(), count * sizeof(float)) == 0) {
+                CHECK(true);
+                return;
+            }
+            std::size_t first_idx = count;
+            std::uint32_t a_bits = 0;
+            std::uint32_t e_bits = 0;
+            std::size_t mismatches = 0;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto ab = std::bit_cast<std::uint32_t>(actual[i]);
+                const auto eb = std::bit_cast<std::uint32_t>(expected[i]);
+                if (ab != eb) {
+                    if (first_idx == count) {
+                        first_idx = i;
+                        a_bits = ab;
+                        e_bits = eb;
+                    }
+                    ++mismatches;
+                }
+            }
+            CAPTURE(what);
+            CAPTURE(first_idx);
+            CAPTURE(mismatches);
+            CAPTURE(a_bits);
+            CAPTURE(e_bits);
+            CHECK(a_bits == e_bits);
+        };
+
+        struct ParityVariant {
+            bool zero_centred;
+            bool norm_fp32;
+            bool conv_fp32;
+            bool conv_rm;
+            std::uint32_t seed_base;
+            bool all_m;
+        };
+
+        const std::array<ParityVariant, 4> variants{{
+            {.zero_centred = true,
+             .norm_fp32 = false,
+             .conv_fp32 = false,
+             .conv_rm = false,
+             .seed_base = 6000,
+             .all_m = true},
+            {.zero_centred = false,
+             .norm_fp32 = true,
+             .conv_fp32 = true,
+             .conv_rm = true,
+             .seed_base = 7000,
+             .all_m = true},
+            {.zero_centred = true,
+             .norm_fp32 = false,
+             .conv_fp32 = false,
+             .conv_rm = true,
+             .seed_base = 8000,
+             .all_m = false},
+            {.zero_centred = false,
+             .norm_fp32 = false,
+             .conv_fp32 = true,
+             .conv_rm = false,
+             .seed_base = 9000,
+             .all_m = false},
+        }};
+
+        for (const auto& v : variants) {
+            const EngramAddConfig cfg{.eps = 1e-6f, .zero_centred = v.zero_centred};
+            auto wk_h = make_random_floats(kWide, v.seed_base + 1, 0.1f);
+            auto wq_h = make_random_floats(kWide, v.seed_base + 2, 0.1f);
+            auto wc_h = make_random_floats(kWide, v.seed_base + 3, 0.1f);
+            auto cw_h = make_random_floats(kTaps * kWide, v.seed_base + 4, 0.2f);
+            if (!v.norm_fp32) {
+                wk_h = quantize_bf16(wk_h);
+                wq_h = quantize_bf16(wq_h);
+                wc_h = quantize_bf16(wc_h);
+            }
+            if (!v.conv_fp32) {
+                cw_h = quantize_bf16(cw_h);
+            }
+
+            const DataType norm_dt = v.norm_fp32 ? DataType::FLOAT32 : DataType::BFLOAT16;
+            const Tensor wk_d = upload_tile(dev, wk_h, 1, kWide, norm_dt);
+            const Tensor wq_d = upload_tile(dev, wq_h, 1, kWide, norm_dt);
+            const Tensor wc_d = upload_tile(dev, wc_h, 1, kWide, norm_dt);
+            Tensor cw_d = [&]() {
+                if (v.conv_rm) {
+                    return v.conv_fp32 ? upload_rm_f32(dev, cw_h, kTaps, kWide)
+                                       : upload_rm_bf16(dev, cw_h, kTaps, kWide);
+                }
+                return upload_tile(dev, cw_h, kTaps, kWide, v.conv_fp32 ? DataType::FLOAT32 : DataType::BFLOAT16);
+            }();
+
+            const std::vector<std::uint32_t> m_values =
+                v.all_m ? std::vector<std::uint32_t>{1U, 2U, 3U, 4U} : std::vector<std::uint32_t>{2U};
+            for (const std::uint32_t m_live : m_values) {
+                const auto key_64 = make_random_floats(R64 * kWide, v.seed_base + 100 + m_live);
+                const auto val_64 = make_random_floats(R64 * kWidth, v.seed_base + 200 + m_live);
+                const auto str_64 = make_random_floats(R64 * kWide, v.seed_base + 300 + m_live);
+                const auto hist_h = make_random_floats(H * kWide, v.seed_base + 400 + m_live, 0.3f);
+
+                const std::vector<float> key_32(
+                    key_64.begin(), key_64.begin() + static_cast<std::ptrdiff_t>(R32 * kWide));
+                const std::vector<float> val_32(
+                    val_64.begin(), val_64.begin() + static_cast<std::ptrdiff_t>(R32 * kWidth));
+                const std::vector<float> str_32(
+                    str_64.begin(), str_64.begin() + static_cast<std::ptrdiff_t>(R32 * kWide));
+
+                const std::vector<int> tokens(m_live, 1);
+                ttiom::dense::Step step;
+                step.tokens = tokens;
+                step.start_pos = 15;
+                const auto ht_32 =
+                    from_engram_tables(ttiom::models::qwen4::engram_tables(step, static_cast<int>(R32), kSets, kSlots));
+                const auto ht_64 =
+                    from_engram_tables(ttiom::models::qwen4::engram_tables(step, static_cast<int>(R64), kSets, kSlots));
+
+                const Tensor key_32_d = upload_tile(dev, key_32, R32, kWide);
+                const Tensor val_32_d = upload_tile(dev, val_32, R32, kWidth);
+                const EngramAddTables tables_32_d = upload_tables(dev, ht_32);
+
+                // 1. Baseline: live_fast (R == 32, live_rows_table = {m_live})
+                Tensor str_fast = upload_tile(dev, str_32, R32, kWide);
+                Tensor hist_fast = upload_rm_f32(dev, hist_h, H, kWide);
+                const Tensor live_m_d = upload_u32(dev, {m_live});
+                engram_add(key_32_d, val_32_d, str_fast, wk_d, wq_d, wc_d, cw_d, hist_fast, tables_32_d, cfg, live_m_d);
+                const auto str_fast_h = read_tile_f32(str_fast);
+                const auto hist_fast_h = read_rm_f32(hist_fast);
+
+                const std::size_t active_elems = std::size_t{m_live} * kWide;
+
+                // 2. full-tile: R == 32, live_rows_table = std::nullopt
+                {
+                    Tensor str_full = upload_tile(dev, str_32, R32, kWide);
+                    Tensor hist_full = upload_rm_f32(dev, hist_h, H, kWide);
+                    engram_add(
+                        key_32_d,
+                        val_32_d,
+                        str_full,
+                        wk_d,
+                        wq_d,
+                        wc_d,
+                        cw_d,
+                        hist_full,
+                        tables_32_d,
+                        cfg,
+                        std::nullopt);
+                    check_bitwise_equal(read_tile_f32(str_full), str_fast_h, active_elems, "streams R=32 nullopt");
+                    check_bitwise_equal(
+                        read_rm_f32(hist_full), hist_fast_h, hist_fast_h.size(), "history R=32 nullopt");
+                }
+
+                // 3. full-tile: R == 32, live_rows_table = {32}
+                {
+                    Tensor str_full = upload_tile(dev, str_32, R32, kWide);
+                    Tensor hist_full = upload_rm_f32(dev, hist_h, H, kWide);
+                    const Tensor live_32_d = upload_u32(dev, {R32});
+                    engram_add(
+                        key_32_d, val_32_d, str_full, wk_d, wq_d, wc_d, cw_d, hist_full, tables_32_d, cfg, live_32_d);
+                    check_bitwise_equal(read_tile_f32(str_full), str_fast_h, active_elems, "streams R=32 live={32}");
+                    check_bitwise_equal(
+                        read_rm_f32(hist_full), hist_fast_h, hist_fast_h.size(), "history R=32 live={32}");
+                }
+
+                // 4. full-tile: R == 64 prefill
+                {
+                    const Tensor key_64_d = upload_tile(dev, key_64, R64, kWide);
+                    const Tensor val_64_d = upload_tile(dev, val_64, R64, kWidth);
+                    Tensor str_full = upload_tile(dev, str_64, R64, kWide);
+                    Tensor hist_full = upload_rm_f32(dev, hist_h, H, kWide);
+                    const EngramAddTables tables_64_d = upload_tables(dev, ht_64);
+                    engram_add(
+                        key_64_d,
+                        val_64_d,
+                        str_full,
+                        wk_d,
+                        wq_d,
+                        wc_d,
+                        cw_d,
+                        hist_full,
+                        tables_64_d,
+                        cfg,
+                        std::nullopt);
+                    check_bitwise_equal(read_tile_f32(str_full), str_fast_h, active_elems, "streams R=64 prefill");
+                    check_bitwise_equal(
+                        read_rm_f32(hist_full), hist_fast_h, hist_fast_h.size(), "history R=64 prefill");
+                }
+            }
         }
     }
 

@@ -48,6 +48,10 @@ struct EngramAddTables {
 //   All arithmetic runs in FP32 (UnpackToDestFp32). History is read for all taps before any
 //   write[r] != skip_row updates history. Rows with write[r] == skip_row and unnamed session
 //   slots in history are untouched.
+//   The decode band-0 fast path (`live_fast`: R == 32 && 1 <= M_live <= 4) and the full-tile
+//   path (`!live_fast`) execute identical SFPI FP32 arithmetic and accumulation order, so FP32
+//   bit patterns in `streams` and `history` are bitwise identical and independent of `M_live`
+//   and `R` for matching active row inputs and history.
 //   Program-cache key hashes shapes, dtypes, layouts, memory configs, eps, zero_centred, and
 //   live_rows_table presence (never buffer addresses), so one cached program serves all table
 //   sets and Metal trace replays with zero device allocations.
@@ -55,7 +59,8 @@ struct EngramAddTables {
 // Change Class: Reordered.
 //   Uses 16-worker per-stream tree reduction in ascending worker order c = 0..15, algebraically
 //   factored 1-round-trip RMSNorm/dot-product/conv-norm scaling, and fused FP32 SFPU sigmoid/SiLU
-//   (rel_l2 <= 1e-5 vs both the unfused composite chain and an FP64 host reference).
+//   (rel_l2 <= 1e-5 vs both the unfused composite chain and an FP64 host reference), with exact
+//   internal bitwise parity across `M_live` and `R`.
 void engram_add(
     const ttnn::Tensor& key,
     const ttnn::Tensor& value,
