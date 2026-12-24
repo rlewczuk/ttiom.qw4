@@ -46,16 +46,33 @@ enum class Type : std::uint32_t {  // NOLINT(performance-enum-size): u32 ids as 
     BF16 = 30,
     MXFP4 = 39,
     F8_E4M3 = 43,
+
+    // Private Tenstorrent-native Card File tensor types (0x8000+).
+    TTIOM_BFP8_B = 0x8000,
+    TTIOM_BFP4_B = 0x8001,
+    TTIOM_MXFP4_CODED = 0x8002,
+    TTIOM_Q8_CODE_SCALE = 0x8003,
+    TTIOM_BF16_TILED = 0x8004,
+    TTIOM_F32_TILED = 0x8005,
 };
+
+constexpr std::uint32_t kCardTypeBase = 0x8000;
+
+constexpr bool is_card_type(Type type) { return static_cast<std::uint32_t>(type) >= kCardTypeBase; }
+
+constexpr bool is_known_card_type(Type type) {
+    const auto id = static_cast<std::uint32_t>(type);
+    return id >= kCardTypeBase && id <= static_cast<std::uint32_t>(Type::TTIOM_F32_TILED);
+}
 
 struct TypeTraits {
     std::uint32_t block_elems;
     std::uint32_t block_bytes;
 };
 
-// Throw std::invalid_argument for a value outside Type.
+// Throw std::invalid_argument for a value outside standard ggml types (including private Card types).
 TypeTraits traits(Type type);
-std::string_view type_name(Type type);  // ggml's spelling, e.g. "Q8_0"
+std::string_view type_name(Type type);  // ggml's spelling, e.g. "Q8_0", or Card type name, e.g. "TTIOM_BFP8_B"
 
 struct TensorInfo {
     std::string name;

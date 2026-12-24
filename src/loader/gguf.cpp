@@ -274,7 +274,18 @@ std::string describe(ValueType type, bool array) {
 
 TypeTraits traits(Type type) { return type_row(type, "traits").traits; }
 
-std::string_view type_name(Type type) { return type_row(type, "type_name").name; }
+std::string_view type_name(Type type) {
+    switch (type) {
+        case Type::TTIOM_BFP8_B: return "TTIOM_BFP8_B";
+        case Type::TTIOM_BFP4_B: return "TTIOM_BFP4_B";
+        case Type::TTIOM_MXFP4_CODED: return "TTIOM_MXFP4_CODED";
+        case Type::TTIOM_Q8_CODE_SCALE: return "TTIOM_Q8_CODE_SCALE";
+        case Type::TTIOM_BF16_TILED: return "TTIOM_BF16_TILED";
+        case Type::TTIOM_F32_TILED: return "TTIOM_F32_TILED";
+        default: break;
+    }
+    return type_row(type, "type_name").name;
+}
 
 Reader::Reader(const std::filesystem::path& path) : path_(path) {
     const Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
@@ -397,19 +408,25 @@ Reader::Reader(const std::filesystem::path& path) : path_(path) {
             }
         }
         const auto type = in.get<std::uint32_t>("a tensor type");
-        if (find_type(type) == nullptr) {
-            in.fail(where + ": unsupported tensor type " + str(type));
-        }
         info.type = static_cast<Type>(type);
-        const TypeTraits t = traits(info.type);
-        const std::uint64_t ne0 = info.ne.empty() ? 1 : info.ne[0];
-        if (ne0 % t.block_elems != 0) {
-            in.fail(
-                where + ": ne0 " + str(ne0) + " is not a multiple of the " + std::string(type_name(info.type)) +
-                " block size " + str(t.block_elems));
-        }
-        if (__builtin_mul_overflow(elements / t.block_elems, std::uint64_t{t.block_bytes}, &info.size)) {
-            in.fail(where + ": the size in bytes overflows");
+        if (is_card_type(info.type)) {
+            // Preserve private Card type IDs (including unrecognized >= 0x8000) so validate_card_file()
+            // produces the formatted refusal block. Payload size is derived from the aligned offset span below.
+            info.size = 0;
+        } else {
+            if (find_type(type) == nullptr) {
+                in.fail(where + ": unsupported tensor type " + str(type));
+            }
+            const TypeTraits t = traits(info.type);
+            const std::uint64_t ne0 = info.ne.empty() ? 1 : info.ne[0];
+            if (ne0 % t.block_elems != 0) {
+                in.fail(
+                    where + ": ne0 " + str(ne0) + " is not a multiple of the " + std::string(type_name(info.type)) +
+                    " block size " + str(t.block_elems));
+            }
+            if (__builtin_mul_overflow(elements / t.block_elems, std::uint64_t{t.block_bytes}, &info.size)) {
+                in.fail(where + ": the size in bytes overflows");
+            }
         }
         info.offset = in.get<std::uint64_t>("a tensor offset");  // relative until the data offset is known
         tensor_index_.emplace(info.name, tensors_.size());
@@ -422,20 +439,34 @@ Reader::Reader(const std::filesystem::path& path) : path_(path) {
     if (!tensors_.empty() && data_offset_ > file_size_) {
         in.fail("the data section starts at " + str(data_offset_) + ", past the file end " + str(file_size_));
     }
+    const std::uint64_t data_bytes = file_size_ >= data_offset_ ? file_size_ - data_offset_ : 0;
     std::uint64_t expected = 0;
-    for (TensorInfo& info : tensors_) {
+    for (std::size_t i = 0; i < tensors_.size(); ++i) {
+        TensorInfo& info = tensors_[i];
         const std::string where = "tensor '" + info.name + "'";
         if (info.offset != expected) {
             in.fail(where + ": offset " + str(info.offset) + ", expected " + str(expected));
         }
-        info.offset += data_offset_;
-        if (info.size > file_size_ || info.offset > file_size_ - info.size) {
-            in.fail(
-                where + ": " + str(info.size) + " bytes at offset " + str(info.offset) + " end past the file end " +
-                str(file_size_));
+        if (is_card_type(info.type)) {
+            const std::uint64_t next_rel = (i + 1 < tensors_.size()) ? tensors_[i + 1].offset : data_bytes;
+            if (next_rel < info.offset || next_rel > data_bytes) {
+                in.fail(
+                    where + ": private tensor span [" + str(info.offset) + ", " + str(next_rel) +
+                    ") out of range for data section of " + str(data_bytes) + " bytes");
+            }
+            info.size = next_rel - info.offset;
+            info.offset += data_offset_;
+            expected = next_rel;
+        } else {
+            info.offset += data_offset_;
+            if (info.size > file_size_ || info.offset > file_size_ - info.size) {
+                in.fail(
+                    where + ": " + str(info.size) + " bytes at offset " + str(info.offset) + " end past the file end " +
+                    str(file_size_));
+            }
+            // Bounded by the file size, so no overflow.
+            expected += (info.size + alignment_ - 1) / alignment_ * alignment_;
         }
-        // Bounded by the file size, so no overflow.
-        expected += (info.size + alignment_ - 1) / alignment_ * alignment_;
     }
 }
 

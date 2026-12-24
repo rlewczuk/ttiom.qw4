@@ -4,6 +4,7 @@
 add_executable(test_devexp
         devexp_test.cpp
         devexp_test.hpp
+        test_devexp_card.cpp
         test_devexp_device.cpp
         test_devexp_host.cpp
 )

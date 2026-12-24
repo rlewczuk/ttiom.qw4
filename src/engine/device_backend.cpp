@@ -34,6 +34,7 @@
 #include "dense/memory_report.hpp"
 #include "dense/points.hpp"
 #include "dense/weights.hpp"
+#include "engine/build_info.hpp"
 #include "engine/cache_reads.hpp"
 #include "engine/draft_path.hpp"
 #include "engine/events.hpp"
@@ -56,6 +57,7 @@
 #include "ttiom/engram/engram.hpp"
 #include "ttiom/loader/checksum.hpp"
 #include "ttiom/loader/gguf_set.hpp"
+#include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/placement/trace.hpp"
 #include "ttiom/tokenizer.hpp"
 
@@ -213,6 +215,7 @@ std::string_view device_mode_name(moe::DeviceMode mode) {
     switch (mode) {
         case moe::DeviceMode::bfp4_b: return "bfp4_b";
         case moe::DeviceMode::bfp8_b: return "bfp8_b";
+        case moe::DeviceMode::bfp4_native: return "bfp4_native";
     }
     return "?";
 }
@@ -487,6 +490,20 @@ std::string kv_identity(
     lines.push_back(std::string("moe_fused_experts=") + (moe_fused_experts ? "1" : "0"));
     if (!dense_plan.empty()) {
         lines.push_back("dense_plan=" + std::string(dense_plan));
+    }
+    auto append_card_identity = [&](const GgufSet& s, std::string_view prefix) {
+        if (!s.is_card_file() || s.card_metadata() == nullptr) {
+            return;
+        }
+        const CardMetadata& cm = *s.card_metadata();
+        lines.push_back(std::string(prefix) + "card_profile_sha256=" + cm.profile.profile_sha256);
+        const std::string hess =
+            (cm.source.gptq.enabled && cm.source.gptq.hessian_sha256) ? *cm.source.gptq.hessian_sha256 : "none";
+        lines.push_back(std::string(prefix) + "card_hessian_sha256=" + hess);
+    };
+    append_card_identity(main, "");
+    if (drafter != nullptr && drafter != &main) {
+        append_card_identity(*drafter, "drafter_");
     }
     std::string out;
     for (std::size_t i = 0; i < lines.size(); ++i) {
@@ -1302,6 +1319,10 @@ private:
     // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1); docs/engine.md § Startup gives the order.
     void open(const Config& config) {
         main_ = at_step("model", [&] { return GgufSet(p_.model); });
+        // Strict pre-allocation Card File validation (before opening the device or allocating any DRAM).
+        if (main_->is_card_file()) {
+            validate_card_file(*main_, CardRuntimeInfo{}, detail::build_info().ttiom_commit);
+        }
         // The Drafter (MTP-LOAD): --drafter's Drafter layer, else --model's, else none.
         at_step("drafter", [&] {
             if (!p_.drafter.empty()) {
@@ -1312,6 +1333,9 @@ private:
                 drafter_ = &*main_;
             }
         });
+        if (drafter_set_ && drafter_set_->is_card_file()) {
+            validate_card_file(*drafter_set_, CardRuntimeInfo{}, detail::build_info().ttiom_commit);
+        }
         if (p_.spec > 0 && drafter_ == nullptr) {
             notices_.warning("no_drafter", "no Drafter: no blk.40.* in --model and no --drafter; speculation off");
         }
@@ -1384,6 +1408,19 @@ private:
             device_ = dense::open_device(p_.device);
             dram_after_open_ = dram_bytes(*device_);
         });
+        // Re-validate Card Files against live device geometry (banks, worker_grid) before any DRAM allocation.
+        if (main_->is_card_file() || (drafter_set_ && drafter_set_->is_card_file())) {
+            const ops::DenseStreamDeviceInfo dev_info = ops::dense_stream_device_info(*device_);
+            CardRuntimeInfo live_runtime{};
+            live_runtime.dram_banks = dev_info.banks;
+            live_runtime.worker_grid = {dev_info.grid_x, dev_info.grid_y};
+            if (main_->is_card_file()) {
+                validate_card_file(*main_, live_runtime, detail::build_info().ttiom_commit);
+            }
+            if (drafter_set_ && drafter_set_->is_card_file()) {
+                validate_card_file(*drafter_set_, live_runtime, detail::build_info().ttiom_commit);
+            }
+        }
         rows_ = p_.dense.sessions > 1 || draft_length_ > 0;
         const std::string stack_step = rows_ ? "layer_stack (sessions=" + std::to_string(p_.dense.sessions) +
                                                    ", context_length=" + std::to_string(p_.dense.context_length) + ")"

@@ -23,9 +23,16 @@ class GgufSet;
 namespace ttiom::cache::detail {
 
 enum class SourceMode : std::uint8_t {
-    raw_gguf_mxfp4,  // GgufSet all-MXFP4 -> bfp4_b Coded Form (P = N * K / 2048)
-    raw_gguf_bfp8,   // GgufSet non-MXFP4 or mixed -> uniform bfp8_b (P = N * K / 1024)
+    raw_gguf_mxfp4,    // GgufSet all-MXFP4 -> bfp4_b Coded Form (P = N * K / 2048, 1,088 B/page)
+    raw_gguf_bfp8,     // GgufSet non-MXFP4 or mixed -> uniform bfp8_b (P = N * K / 1024, 1,088 B/page)
+    card_bfp4_b,       // Card TTIOM_BFP4_B -> straight copy (P = N * K / 1024, 576 B/page)
+    card_mxfp4_coded,  // Card TTIOM_MXFP4_CODED -> straight copy (P = N * K / 2048, 1,088 B/page)
+    card_bfp8_b,       // Card TTIOM_BFP8_B -> straight copy (P = N * K / 1024, 1,088 B/page)
 };
+
+constexpr bool is_card_source_mode(SourceMode m) {
+    return m == SourceMode::card_bfp4_b || m == SourceMode::card_mxfp4_coded || m == SourceMode::card_bfp8_b;
+}
 
 struct MatrixSource {
     std::string name;
@@ -34,8 +41,9 @@ struct MatrixSource {
     std::uint64_t copy_offset = 0;        // offset inside HostCopy::bytes
     std::uint32_t cols = 0;               // K
     gguf::Type type = gguf::Type::MXFP4;  // per-(layer, matrix) GGUF type
-    std::uint64_t in_strip_bytes = 0;     // 32 input rows in bytes
-    std::uint64_t out_strip_bytes = 0;    // 32 output pages in bytes
+    std::uint32_t page_bytes = kCodedPageBytes;
+    std::uint64_t in_strip_bytes = 0;   // 32 input rows in bytes
+    std::uint64_t out_strip_bytes = 0;  // 32 output pages in bytes
 };
 
 struct ExpertSource {
@@ -44,16 +52,18 @@ struct ExpertSource {
 };
 
 // One (layer, matrix)'s slot, the same for every expert of the layer: P pages of
-// kCodedPageBytes (1,088 B), the unit of reads and write calls.
+// page_bytes (576 B for TTIOM_BFP4_B, 1,088 B for Coded Form / bfp8_b), the unit of reads and write calls.
 struct MatrixKind {
     std::uint32_t pages = 0;
+    std::uint32_t page_bytes = kCodedPageBytes;
     std::uint32_t rows = 0;  // N (nonzero for GgufSet)
     std::uint32_t cols = 0;  // K (nonzero for GgufSet)
     gguf::Type type = gguf::Type::MXFP4;
     std::uint64_t in_strip_bytes = 0;
     std::uint64_t out_strip_bytes = 0;
 
-    std::uint64_t bytes() const { return std::uint64_t{pages} * kCodedPageBytes; }
+    std::uint32_t page_words() const { return page_bytes / 4U; }
+    std::uint64_t bytes() const { return std::uint64_t{pages} * page_bytes; }
 };
 
 struct ExpertTable {

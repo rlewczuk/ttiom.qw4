@@ -201,11 +201,15 @@ GgufSet::GgufSet(const std::filesystem::path& path, Contents contents) {
         throw LoadError(shard0.path(), "general.architecture is '" + arch + "', expected 'qwen4exp'");
     }
 
-    // Check 3: global tensor index and no duplicates across shards.
+    // Check 3: global tensor index and no duplicates across shards; also detect Card Files.
     index_.reserve(total_tensors);
+    is_card_file_ = shard0.has("ttiom.card.layout_version");
     for (std::uint32_t s = 0; s < n_shards; ++s) {
         const auto tensors = headers_[s].tensors();
         for (std::size_t i = 0; i < tensors.size(); ++i) {
+            if (gguf::is_card_type(tensors[i].type)) {
+                is_card_file_ = true;
+            }
             const auto [it, inserted] = index_.emplace(tensors[i].name, TensorLoc{s, i});
             if (!inserted) {
                 throw LoadError(
@@ -213,6 +217,9 @@ GgufSet::GgufSet(const std::filesystem::path& path, Contents contents) {
                     "duplicate tensor '" + tensors[i].name + "' in shards " + str(it->second.shard) + " and " + str(s));
             }
         }
+    }
+    if (is_card_file_) {
+        card_metadata_ = parse_card_metadata(shard0);
     }
 
     // Check 5: positive dimensions on shard 0; subtract optional nextn_predict_layers (the Drafter layer).
@@ -286,6 +293,24 @@ void GgufSet::check_layer_experts(std::uint32_t layer, std::size_t base_idx) {
     const std::string up_name = pfx + "ffn_up_exps.weight";
     const std::string down_name = pfx + "ffn_down_exps.weight";
 
+    const auto expert_slice_bytes = [&](const gguf::TensorInfo& info,
+                                        const std::string& name,
+                                        std::uint64_t rows,
+                                        std::uint64_t cols) -> std::uint64_t {
+        if (gguf::is_card_type(info.type)) {
+            if (card_metadata_) {
+                if (const auto* desc = card_metadata_->find_tensor(name);
+                    desc != nullptr && desc->layout == "slot_pages" && desc->bank_stride_bytes > 0) {
+                    return desc->bank_stride_bytes;
+                }
+            }
+            // Fallback for malformed/incompatible Card Files so validate_card_file() emits exit 3.
+            return n_experts > 0 ? info.size / n_experts : 0;
+        }
+        const auto tr = gguf::traits(info.type);
+        return rows * (cols / tr.block_elems * tr.block_bytes);
+    };
+
     const auto fused = find(fused_name);
     const auto gate = find(gate_name);
     const auto up = find(up_name);
@@ -302,8 +327,7 @@ void GgufSet::check_layer_experts(std::uint32_t layer, std::size_t base_idx) {
                 paths_[fused->shard],
                 fused_name + ": ne " + ne_string(info.ne) + ", expected " + ne_string(expected_ne));
         }
-        const auto tr = gguf::traits(info.type);
-        const std::uint64_t half_bytes = intermediate * (hidden / tr.block_elems * tr.block_bytes);
+        const std::uint64_t half_bytes = expert_slice_bytes(info, fused_name, intermediate, hidden);
         expert_tensors_[base_idx + 0] = {info.type, fused->shard, info.offset, 2 * half_bytes, half_bytes};
         expert_tensors_[base_idx + 1] = {info.type, fused->shard, info.offset + half_bytes, 2 * half_bytes, half_bytes};
     } else {
@@ -320,8 +344,7 @@ void GgufSet::check_layer_experts(std::uint32_t layer, std::size_t base_idx) {
                 throw LoadError(
                     paths_[st.shard], name + ": ne " + ne_string(info.ne) + ", expected " + ne_string(expected_ne));
             }
-            const auto tr = gguf::traits(info.type);
-            const std::uint64_t slice = intermediate * (hidden / tr.block_elems * tr.block_bytes);
+            const std::uint64_t slice = expert_slice_bytes(info, name, intermediate, hidden);
             return {info.type, st.shard, info.offset, slice, slice};
         };
         expert_tensors_[base_idx + 0] = check_split(*gate, gate_name);
@@ -338,8 +361,7 @@ void GgufSet::check_layer_experts(std::uint32_t layer, std::size_t base_idx) {
         throw LoadError(
             paths_[down->shard], down_name + ": ne " + ne_string(info.ne) + ", expected " + ne_string(expected_ne));
     }
-    const auto tr = gguf::traits(info.type);
-    const std::uint64_t slice = hidden * (intermediate / tr.block_elems * tr.block_bytes);
+    const std::uint64_t slice = expert_slice_bytes(info, down_name, hidden, intermediate);
     expert_tensors_[base_idx + 2] = {info.type, down->shard, info.offset, slice, slice};
 }
 

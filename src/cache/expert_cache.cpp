@@ -71,13 +71,18 @@ struct ExpertCache::State {
         return placement.slots;
     }
 
+    std::uint32_t page_bytes() const {
+        return table.kinds.empty() ? cache::detail::kCodedPageBytes : table.kinds[0][0].page_bytes;
+    }
+
     void check_config() const {
-        const std::size_t unit = std::lcm<std::size_t>(cache::detail::kCodedPageBytes, io::AlignedBuffer::alignment);
+        const std::uint32_t page = page_bytes();
+        const std::size_t unit = std::lcm<std::size_t>(page, io::AlignedBuffer::alignment);
         if (config.part_bytes < unit) {
             throw std::invalid_argument(
                 "Expert Cache: reader.part_kib holds less than " + std::to_string(unit) + " bytes");
         }
-        const std::uint64_t part_unit = cache::detail::Pipeline::part_unit(config.part_bytes);
+        const std::uint64_t part_unit = cache::detail::Pipeline::part_unit(config.part_bytes, page);
         for (const auto& layer : table.kinds) {
             for (const auto& k : layer) {
                 const std::uint64_t need = std::max(k.in_strip_bytes, k.out_strip_bytes);
@@ -88,7 +93,7 @@ struct ExpertCache::State {
                 }
             }
         }
-        if (config.write_bytes < cache::detail::kCodedPageBytes) {
+        if (config.write_bytes < page) {
             throw std::invalid_argument("Expert Cache: cache.write_kib is smaller than one page");
         }
     }
@@ -114,7 +119,8 @@ struct ExpertCache::State {
 
     void start(cache::SlotWriter& w, cache::ExpertReader& r) {
         writer = &w;
-        pipeline = std::make_unique<cache::detail::Pipeline>(config, *writer, r);
+        const bool needs_convert = !cache::detail::is_card_source_mode(table.mode);
+        pipeline = std::make_unique<cache::detail::Pipeline>(config, *writer, r, page_bytes(), needs_convert);
     }
 
     void check_range(int layer, int expert) const {
@@ -284,8 +290,7 @@ struct ExpertCache::State {
         const int layers = table.layers;
         tensors.resize(layers);
         std::vector<std::array<std::uint64_t, 3>> bytes(layers);
-        // [1, S_l, P, 272] UINT32 ROW_MAJOR: one page per row.
-        constexpr std::uint32_t words = cache::detail::kCodedPageBytes / 4;
+        // [1, S_l, P, page_words] UINT32 ROW_MAJOR: one page per row (144 words for bfp4_b, 272 for coded/bfp8_b).
         const tt::tt_metal::TensorLayout layout(
             tt::tt_metal::DataType::UINT32,
             tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
@@ -299,7 +304,7 @@ struct ExpertCache::State {
                 if (t.count == 0) {
                     continue;
                 }
-                const tt::tt_metal::TensorSpec spec(ttnn::Shape({1, t.count, k.pages, words}), layout);
+                const tt::tt_metal::TensorSpec spec(ttnn::Shape({1, t.count, k.pages, k.page_words()}), layout);
                 try {
                     (m == 0 ? t.gate : m == 1 ? t.up : t.down) = ttnn::create_device_tensor(spec, &device);
                 } catch (const std::exception& e) {

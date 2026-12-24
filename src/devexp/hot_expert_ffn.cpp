@@ -26,6 +26,7 @@
 
 #include "devexp/tables.hpp"
 #include "devexp/testing.hpp"
+#include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/expert_down.hpp"
 #include "ttiom/ops/expert_gate_up.hpp"
 #include "ttiom/ops/expert_shared.hpp"
@@ -168,11 +169,15 @@ struct PassViews {
     const ShapeViews* buffers = nullptr;    // State::shape_views' entry
 };
 
-// The Hot kernel's grouped mode takes one shared x [1, 1, 32, K] for every group and a padding index (mxfp4_matmul),
-// so the compact variant needs no copies of x and its padding groups read no W; bfp8_slot_matmul's grouped mode reads
-// x's row block g for group g and a slot for every group.
+// The Hot kernel's grouped mode takes one shared x [1, 1, 32, K] for every group and a padding index
+// (mxfp4_matmul or bfp4_slot_matmul), so the compact variant needs no copies of x and its padding groups read no W;
+// bfp8_slot_matmul's grouped mode reads x's row block g for group g and a slot for every group.
 bool mxfp4_hot(moe::HotKernel hot) { return hot == &ops::mxfp4_matmul; }
+bool shared_x_hot(moe::HotKernel hot) {
+    return hot == &ops::mxfp4_matmul || hot == static_cast<moe::HotKernel>(&ops::bfp4_slot_matmul);
+}
 static_assert(devexp::kCompactPad == ops::kMxfp4Pad);
+static_assert(devexp::kCompactPad == ops::kBfp4Pad);
 static_assert(devexp::kCompactPad == ops::kExpertGateUpPad);
 static_assert(devexp::kCompactPad == ops::kExpertDownPad);
 
@@ -646,8 +651,8 @@ struct HotExpertFfn::State {
         }
         const BucketTable& b = t.buckets[static_cast<std::size_t>(v - 1)];
         const FfnViews& f = views.at(b.groups);
-        if (mxfp4_hot(hot)) {
-            if (fused_experts) {
+        if (shared_x_hot(hot)) {
+            if (fused_experts && mxfp4_hot(hot)) {
                 const std::optional<ttnn::Tensor> live =
                     live_rows != nullptr ? std::optional<ttnn::Tensor>(*live_rows) : std::nullopt;
                 ops::expert_gate_up(
@@ -750,7 +755,7 @@ std::uint64_t HotExpertFfn::scan_bytes(const moe::MoeShape& shape, int slots, mo
     const std::uint64_t y_pages = std::max(S * dim_pages, whole_rows(inter_pages) + inter_pages);
     std::uint64_t bytes = (3 * whole_rows(inter_pages) * kBf16Page) + (whole_rows(y_pages) * kFp32Page);
     const int max_g = devexp::max_compact_groups(slots, dim_pages % kBanks == 0);
-    if (!mxfp4_hot(hot) && max_g > 0) {
+    if (!shared_x_hot(hot) && max_g > 0) {
         bytes += static_cast<std::uint64_t>(max_g) * dim_pages * kBf16Page;
     }
     return bytes;
@@ -787,7 +792,7 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
     const int largest_buckets = cap_buckets(largest);
     if (largest_buckets > 0) {
         const int max_g = devexp::kCompactBuckets[static_cast<std::size_t>(largest_buckets - 1)];
-        if (!mxfp4_hot(s.hot)) {
+        if (!shared_x_hot(s.hot)) {
             s.group_x_buf =
                 s.zeros(tile_spec(DataType::BFLOAT16, {1, static_cast<std::uint32_t>(max_g), kTile, s.dim}));
             for (std::uint32_t g = 0; g < static_cast<std::uint32_t>(max_g); ++g) {
@@ -799,7 +804,7 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
         }
         for (int bi = 0; bi < largest_buckets; ++bi) {
             const int G = devexp::kCompactBuckets[static_cast<std::size_t>(bi)];
-            if (!mxfp4_hot(s.hot)) {
+            if (!shared_x_hot(s.hot)) {
                 s.group_x_views.emplace(
                     G,
                     view(
@@ -829,7 +834,7 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
         t.buckets.reserve(static_cast<std::size_t>(n_buckets));
         for (int bi = 0; bi < n_buckets; ++bi) {
             const int G = devexp::kCompactBuckets[static_cast<std::size_t>(bi)];
-            devexp::CompactStage stage(count, G, mxfp4_hot(s.hot));
+            devexp::CompactStage stage(count, G, shared_x_hot(s.hot));
             ttnn::Tensor idx = ttnn::Tensor::from_vector(
                 stage.idx(), row_major_spec(DataType::UINT16, {1, 1, 1, static_cast<std::uint32_t>(G)}), &s.device);
             ttnn::Tensor group_weights =
@@ -884,7 +889,10 @@ ops::RouteTopkBTable HotExpertFfn::compact_table(int layer, int variant) const {
     }
     const BucketTable& b = t.buckets[static_cast<std::size_t>(variant - 1)];
     return ops::RouteTopkBTable{
-        .idx = b.idx, .group_weights = b.group_weights, .pad_with_last = !mxfp4_hot(s.hot), .clear_unused_rows = false};
+        .idx = b.idx,
+        .group_weights = b.group_weights,
+        .pad_with_last = !shared_x_hot(s.hot),
+        .clear_unused_rows = false};
 }
 
 void HotExpertFfn::enqueue(

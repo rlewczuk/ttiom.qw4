@@ -3,11 +3,13 @@
 # GGUF loader, direct I/O, and checksum utilities, part of libttiom.
 target_sources(libttiom
     PRIVATE
+        card.cpp
         checksum.cpp
         gguf.cpp
         gguf_dequant.cpp
         gguf_set.cpp
         io.cpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/loader/card.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/checksum.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/error.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/gguf.hpp

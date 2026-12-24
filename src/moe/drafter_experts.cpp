@@ -19,6 +19,7 @@
 #include "cache/mxfp4_coded.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/loader/io.hpp"
+#include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/bfp8_slot_matmul.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 
@@ -68,9 +69,9 @@ DrafterExperts::DrafterExperts(ttnn::MeshDevice& device, const GgufSet& source, 
     const bool mxfp4 = form_.mode == moe::DeviceMode::bfp4_b;
     const std::array<cd::MatrixKind, 3> kinds = cd::layer_kinds(source, layer_, mxfp4);
 
-    // The Expert Cache's slot layout: [1, experts, P, 272] UINT32 ROW_MAJOR, one 1,088-byte page per row.
+    // The Expert Cache's slot layout: [1, experts, P, page_words] UINT32 ROW_MAJOR (144 words for bfp4_b, 272 for
+    // coded/bfp8).
     const auto count = static_cast<std::uint32_t>(shape.experts);
-    constexpr std::uint32_t words = cd::kCodedPageBytes / 4;
     const tt::tt_metal::TensorLayout layout(
         tt::tt_metal::DataType::UINT32,
         tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
@@ -79,7 +80,7 @@ DrafterExperts::DrafterExperts(ttnn::MeshDevice& device, const GgufSet& source, 
     tensors[0].count = static_cast<std::uint16_t>(count);
     std::vector<std::array<std::uint64_t, 3>> matrix_bytes(1);
     for (int m = 0; m < 3; ++m) {
-        const tt::tt_metal::TensorSpec spec(ttnn::Shape({1, count, kinds[m].pages, words}), layout);
+        const tt::tt_metal::TensorSpec spec(ttnn::Shape({1, count, kinds[m].pages, kinds[m].page_words()}), layout);
         try {
             (m == 0   ? tensors[0].gate
              : m == 1 ? tensors[0].up
@@ -105,7 +106,9 @@ DrafterExperts::DrafterExperts(ttnn::MeshDevice& device, const GgufSet& source, 
             out[m].resize(k.bytes());
             const std::string where = "DrafterExperts: blk." + std::to_string(layer_) + ".ffn_" + kNames[m] +
                                       "_exps.weight[" + std::to_string(e) + "]";
-            if (mxfp4) {
+            if (gguf::is_card_type(k.type)) {
+                std::memcpy(out[m].data(), raw.data(), k.bytes());
+            } else if (mxfp4) {
                 if (const auto err = cd::mxfp4_strips_to_coded(raw, out[m], k.cols)) {
                     throw std::runtime_error(
                         where + ": row " + std::to_string(err->row) + " block " + std::to_string(err->block) +
@@ -146,6 +149,16 @@ moe::DeviceForm DrafterExperts::form_of(const GgufSet& source) {
     const std::optional<int> layer = source.drafter_layer();
     if (!layer) {
         throw std::invalid_argument("DrafterExperts: the source has no Drafter layer");
+    }
+    const gguf::Type t0 = source.expert_type(*layer, Matrix::gate);
+    if (t0 == gguf::Type::TTIOM_BFP4_B) {
+        return {.hot = static_cast<moe::HotKernel>(&ops::bfp4_slot_matmul), .mode = moe::DeviceMode::bfp4_native};
+    }
+    if (t0 == gguf::Type::TTIOM_MXFP4_CODED) {
+        return {.hot = &ops::mxfp4_matmul, .mode = moe::DeviceMode::bfp4_b};
+    }
+    if (t0 == gguf::Type::TTIOM_BFP8_B) {
+        return {.hot = &ops::bfp8_slot_matmul, .mode = moe::DeviceMode::bfp8_b};
     }
     bool mxfp4 = true;
     for (const Matrix m : kMatrices) {

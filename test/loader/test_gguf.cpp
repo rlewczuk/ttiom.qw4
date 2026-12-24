@@ -309,7 +309,8 @@ std::string break_one_rule(
         case 6: {
             std::uint32_t value;
             do {
-                value = uniform<std::uint32_t>(rng, 0, max32);
+                // Private Card File type IDs (>= 0x8000) are preserved by Reader for validate_card_file().
+                value = uniform<std::uint32_t>(rng, 0, ttiom::gguf::kCardTypeBase - 1);
             } while (is_type(value) || (value < 64 && uniform(rng, 0, 1)));  // half of them small
             store(out, pick(rng, a32_fields.tensor_types), value);
             return "tensor type";

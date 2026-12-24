@@ -839,6 +839,36 @@ TEST_SUITE("host") {
         cfg.moe_fast_path = true;
         CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, all).moe_fast_path());
     }
+
+    TEST_CASE("Recipe: Card File disables incompatible gr_fused, qsa_fused, and engram_fused defaults") {
+        const ttiom::test::TempDir tmp;
+        const std::filesystem::path path = tmp.path("test_qwen4_recipe_card_flags.gguf");
+        ttiom::test::GgufWriter w = make_full_writer();
+        w.add_u32("ttiom.card.layout_version", 1);
+        w.add_sparse_tensor("output.weight", ttiom::gguf::Type::BF16, {2048, 248320});
+        for (int l = 0; l < 40; ++l) {
+            const std::string pfx = "blk." + std::to_string(l) + ".";
+            w.add_sparse_tensor(pfx + "ffn_gate_up_exps.weight", ttiom::gguf::Type::MXFP4, {2048, 1024, 256});
+            w.add_sparse_tensor(pfx + "ffn_down_exps.weight", ttiom::gguf::Type::MXFP4, {512, 2048, 256});
+        }
+        w.write(path);
+
+        const ttiom::GgufSet gguf(path);
+        REQUIRE(gguf.is_card_file());
+        const Precision all{.hc = true, .qsa = true, .indexer = true, .router = true};
+        ttiom::dense::Config cfg;
+        CHECK(cfg.engram_fused);
+        CHECK(cfg.gr_fused);
+        CHECK(cfg.qsa_fused);
+        cfg.gr_deferred_norm = true;
+        cfg.qsa_score_fp32 = true;
+        const ttiom::models::qwen4::Recipe recipe(gguf, cfg, all);
+        CHECK_FALSE(recipe.engram_fused());
+        CHECK_FALSE(recipe.gr_fused());
+        CHECK_FALSE(recipe.gr_deferred_norm());
+        CHECK_FALSE(recipe.qsa_fused());
+        CHECK_FALSE(recipe.qsa_score_fp32());
+    }
 }
 
 TEST_SUITE("config") {

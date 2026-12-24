@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ttiom/loader/card.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/io.hpp"
 
@@ -57,6 +58,8 @@ public:
     FileRange expert_slice(int layer, Matrix matrix, int expert) const;
     gguf::Type expert_type(int layer, Matrix matrix) const;
     bool all_experts_mxfp4() const { return all_experts_mxfp4_; }
+    bool is_card_file() const { return is_card_file_; }
+    const CardMetadata* card_metadata() const { return card_metadata_ ? &*card_metadata_ : nullptr; }
 
     int layers() const { return layers_; }
     std::optional<int> drafter_layer() const { return drafter_layer_; }
@@ -97,6 +100,8 @@ private:
     std::uint64_t hidden_size_ = 0;
     std::uint64_t intermediate_size_ = 0;
     bool all_experts_mxfp4_ = false;
+    bool is_card_file_ = false;
+    std::optional<CardMetadata> card_metadata_;
     std::vector<std::filesystem::path> paths_;
     std::vector<gguf::Reader> headers_;
     std::vector<io::DirectReader> readers_;

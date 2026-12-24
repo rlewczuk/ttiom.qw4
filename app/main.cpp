@@ -43,6 +43,7 @@
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/engine/engine.hpp"
 #include "ttiom/engine/watchdog.hpp"
+#include "ttiom/loader/card.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/protocol/event.hpp"
 
@@ -543,6 +544,10 @@ int serve(const Config& cfg, Clock::time_point start) {
     try {
         backend = cfg.fake() ? ttiom::engine::make_fake_backend(cfg, *engine)
                              : ttiom::engine::make_device_backend(cfg, *engine);
+    } catch (const ttiom::CardIncompatibleError& e) {
+        foreign.drain();
+        err << e.what() << '\n' << std::flush;
+        std::_Exit(3);
     } catch (const std::exception& e) {
         foreign.drain();  // tt-metal's text from the failing step first
         engine->fail(3, "startup_failed", e.what());

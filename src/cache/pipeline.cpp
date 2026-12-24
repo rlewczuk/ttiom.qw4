@@ -79,19 +79,24 @@ void WriteGate::stop() {
     open_.notify_all();
 }
 
-std::uint64_t Pipeline::part_unit(std::uint64_t part_bytes) {
-    const std::uint64_t unit = std::lcm<std::uint64_t>(kCodedPageBytes, io::AlignedBuffer::alignment);
+std::uint64_t Pipeline::part_unit(std::uint64_t part_bytes, std::uint32_t page_bytes) {
+    const std::uint64_t unit = std::lcm<std::uint64_t>(page_bytes, io::AlignedBuffer::alignment);
     return std::max(unit, part_bytes / unit * unit);
 }
 
-Pipeline::Pipeline(const ExpertCacheConfig& config, SlotWriter& writer, ExpertReader& reader) :
+Pipeline::Pipeline(
+    const ExpertCacheConfig& config,
+    SlotWriter& writer,
+    ExpertReader& reader,
+    std::uint32_t page_bytes,
+    bool needs_convert) :
     writer_(writer),
     reader_(reader),
-    unit_(part_unit(config.part_bytes)),
+    unit_(part_unit(config.part_bytes, page_bytes)),
     write_bytes_(config.write_bytes),
     cpus_(config.cpus),
     upload_(config.upload),
-    convert_buf_(unit_) {
+    convert_buf_(needs_convert ? unit_ : 0U) {
     for (int b = 0; b < staging_buffers; ++b) {
         buffers_.emplace_back(unit_);
         free_.push_back(b);
@@ -498,7 +503,7 @@ void Pipeline::write_part(const Part& part, std::span<const std::byte> bytes) {
             }
             job.fenced = true;
         }
-        const std::size_t page = kCodedPageBytes;
+        const std::size_t page = job.pack->matrices[part.matrix].page_bytes;
         const std::size_t call = std::max(page, write_bytes_ / page * page);
         for (std::size_t pos = 0; pos < bytes.size(); pos += call) {
             const auto chunk = bytes.subspan(pos, std::min(call, bytes.size() - pos));

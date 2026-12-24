@@ -32,6 +32,7 @@ add_executable(test_cache
         cache_test.hpp
         test_bfp8_coded.cpp
         test_cache.cpp
+        test_cache_card.cpp
         test_cache_copy.cpp
         test_cache_device.cpp
         test_cache_gguf.cpp
@@ -57,6 +58,7 @@ target_compile_definitions(test_cache
     PRIVATE
         TTIOM_CACHE_FIXTURES="${fixtures}"
         TTIOM_CACHE_FIXTURES_WIDE="${fixtures_wide}"
+        TTIOM_LOADER_FIXTURES="${CMAKE_BINARY_DIR}/test/loader/fixtures"
         TTIOM_PLACEMENT_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/scratch"
         TTIOM_RTN_DATA_DIR="${PROJECT_SOURCE_DIR}/test/data/rtn"
         TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}
@@ -69,6 +71,8 @@ ttiom_add_test(NAME host_cache_perf COMMAND test_cache --test-suite=perf LABEL h
 set_tests_properties(host_cache_perf PROPERTIES FIXTURES_REQUIRED cache_fixtures RUN_SERIAL TRUE)  # alone under -j
 ttiom_add_test(NAME device_cache COMMAND test_cache --test-suite=device LABEL device)
 set_tests_properties(device_cache PROPERTIES FIXTURES_REQUIRED cache_fixtures)
+ttiom_add_test(NAME device_cache_card COMMAND test_cache --test-suite=card_device LABEL device)
+set_tests_properties(device_cache_card PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 # Two processes, one after the other, each open the device once (~1 s each).
 ttiom_add_test(NAME device_cache_repeat COMMAND test_cache --test-suite=repeat LABEL device)
 set_tests_properties(device_cache_repeat PROPERTIES FIXTURES_REQUIRED cache_fixtures)

@@ -1488,4 +1488,162 @@ TEST_SUITE("device") {
         CHECK(id_off == id_on);
         CHECK(id_off.find("fast_path") == std::string::npos);
     }
+
+    TEST_CASE("kv_identity: Card Files include card_profile_sha256 and card_hessian_sha256; portable GGUF unchanged") {
+        const ttiom::test::TempDir tmp;
+
+        auto write_tiny_card = [&](const std::string& filename,
+                                   const std::string& prof_sha,
+                                   bool gptq_enabled,
+                                   const std::string& hess_sha) {
+            std::vector<std::uint8_t> buf;
+            auto push_u32 = [&](std::uint32_t v) {
+                const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+                buf.insert(buf.end(), p, p + 4);
+            };
+            auto push_u64 = [&](std::uint64_t v) {
+                const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+                buf.insert(buf.end(), p, p + 8);
+            };
+            auto push_str = [&](const std::string& s) {
+                push_u64(s.size());
+                buf.insert(buf.end(), s.begin(), s.end());
+            };
+            auto push_kv_u32 = [&](const std::string& k, std::uint32_t v) {
+                push_str(k);
+                push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::UINT32));
+                push_u32(v);
+            };
+            auto push_kv_str = [&](const std::string& k, const std::string& v) {
+                push_str(k);
+                push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::STRING));
+                push_str(v);
+            };
+
+            const nlohmann::json prof = {
+                {"profile_name", "C3-GPTQ-v1"},
+                {"cli_profile", "c3-gptq"},
+                {"dense_dtype", "bfp8_b"},
+                {"expert_dtype", "bfp4_b"},
+                {"shared_expert_dtype", "q8_code"},
+                {"kv_dtype", "bfp8_b"},
+                {"index_dtype", "bfp8_b"},
+                {"fidelity",
+                 {{"bulk_dense", "HiFi2"},
+                  {"shared_expert", "HiFi4"},
+                  {"small_dense", "HiFi4"},
+                  {"lm_head", "LoFi"},
+                  {"routed_experts", "LoFi"}}},
+                {"overrides", nlohmann::json::object()},
+                {"profile_sha256", prof_sha},
+            };
+            const nlohmann::json dev = {
+                {"arch", "blackhole"},
+                {"dram_banks", 8},
+                {"worker_grid", nlohmann::json::array({11, 10})},
+                {"page_alignment", 4096},
+            };
+            nlohmann::json gptq = {{"enabled", gptq_enabled}};
+            if (gptq_enabled) {
+                gptq["hessian_sha256"] = hess_sha;
+            }
+            const nlohmann::json src = {
+                {"source_file", "hf_ckpt"},
+                {"source_format", "hf_bf16"},
+                {"source_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+                {"gptq", gptq},
+            };
+            const nlohmann::json exp_desc = {
+                {"layout", "slot_pages"},
+                {"banks", 1},
+                {"kt", 2},
+                {"nt", 2},
+                {"nt_per_bank", 2},
+                {"bank_stride_bytes", 2304},
+                {"tile_bytes", 576},
+                {"scale_offset_bytes", 0},
+                {"group_k_tiles", 0},
+                {"cols_per_worker", 0},
+                {"experts", 2},
+                {"pages_per_slot", 4},
+                {"transforms", nlohmann::json::array({"slot_pages_bfp4"})},
+            };
+            const nlohmann::json tens = {
+                {"blk.0.ffn_gate_exps.weight", exp_desc},
+                {"blk.0.ffn_up_exps.weight", exp_desc},
+                {"blk.0.ffn_down_exps.weight", exp_desc},
+            };
+
+            buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+            push_u32(3);
+            push_u64(3);   // 3 expert tensors
+            push_u64(11);  // 11 KVs
+            push_kv_u32("general.alignment", 4096);
+            push_kv_str("general.architecture", "qwen4exp");
+            push_kv_u32("qwen4exp.block_count", 1);
+            push_kv_u32("qwen4exp.expert_count", 2);
+            push_kv_u32("qwen4exp.embedding_length", 64);
+            push_kv_u32("qwen4exp.expert_feed_forward_length", 64);
+            push_kv_u32("ttiom.card.layout_version", 1);
+            push_kv_str("ttiom.card.profile", prof.dump());
+            push_kv_str("ttiom.card.device", dev.dump());
+            push_kv_str("ttiom.card.source", src.dump());
+            push_kv_str("ttiom.card.tensors", tens.dump());
+
+            std::uint64_t rel = 0;
+            for (const char* tname :
+                 {"blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"}) {
+                push_str(tname);
+                push_u32(3);
+                push_u64(64);
+                push_u64(64);
+                push_u64(2);
+                push_u32(static_cast<std::uint32_t>(ttiom::gguf::Type::TTIOM_BFP4_B));
+                push_u64(rel);
+                rel += 8192;  // align_up(4608, 4096)
+            }
+            const std::uint64_t data_off = (buf.size() + 4095) / 4096 * 4096;
+            buf.resize(data_off, 0);
+            const auto p = tmp.path(filename);
+            std::ofstream f(p, std::ios::binary | std::ios::trunc);
+            f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+            f.close();
+            std::filesystem::resize_file(p, data_off + rel);
+            return p;
+        };
+
+        const std::string sha_p1(64, 'a');
+        const std::string sha_p2(64, 'b');
+        const std::string sha_h1(64, 'c');
+        const std::string sha_h2(64, 'd');
+
+        const GgufSet card_a(write_tiny_card("card_a.gguf", sha_p1, true, sha_h1));
+        const GgufSet card_b(write_tiny_card("card_b.gguf", sha_p2, true, sha_h1));
+        const GgufSet card_c(write_tiny_card("card_c.gguf", sha_p1, true, sha_h2));
+        const GgufSet card_rtn(write_tiny_card("card_rtn.gguf", sha_p1, false, ""));
+        const GgufSet portable(ttiom::test::engine::write_mini_gguf(tmp.path("portable.gguf")));
+
+        const std::string id_a = ttiom::engine::kv_identity(card_a, ttiom::moe::DeviceMode::bfp4_native);
+        const std::string id_b = ttiom::engine::kv_identity(card_b, ttiom::moe::DeviceMode::bfp4_native);
+        const std::string id_c = ttiom::engine::kv_identity(card_c, ttiom::moe::DeviceMode::bfp4_native);
+        const std::string id_rtn = ttiom::engine::kv_identity(card_rtn, ttiom::moe::DeviceMode::bfp4_native);
+        const std::string id_port = ttiom::engine::kv_identity(portable, ttiom::moe::DeviceMode::bfp4_b);
+
+        CHECK(id_a.find("\ndevice_form=bfp4_native\n") != std::string::npos);
+        CHECK(id_a.find("\ncard_profile_sha256=" + sha_p1 + "\n") != std::string::npos);
+        CHECK(id_a.ends_with("\ncard_hessian_sha256=" + sha_h1));
+        CHECK(id_rtn.ends_with("\ncard_hessian_sha256=none"));
+        CHECK(id_a != id_b);
+        CHECK(id_a != id_c);
+        CHECK(id_a != id_rtn);
+        CHECK(
+            ttiom::engine::detail::prompt_cache_ns(id_a, "", 2) != ttiom::engine::detail::prompt_cache_ns(id_b, "", 2));
+        CHECK(
+            ttiom::engine::detail::prompt_cache_ns(id_a, "", 2) != ttiom::engine::detail::prompt_cache_ns(id_c, "", 2));
+
+        // Portable GGUF kv_identity is bitwise unchanged (no card_* keys).
+        CHECK(id_port.find("card_profile_sha256") == std::string::npos);
+        CHECK(id_port.find("card_hessian_sha256") == std::string::npos);
+        CHECK(id_port.ends_with("\nmoe_fused_experts=0"));
+    }
 }

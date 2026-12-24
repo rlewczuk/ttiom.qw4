@@ -548,6 +548,11 @@ MatrixPlan resolve_matrix_plan(
         }
     }
 
+    if (source_match(request.sources, [](gguf::Type t) { return t == gguf::Type::TTIOM_Q8_CODE_SCALE; }) == 2) {
+        q8_matched = true;
+        q8_prefix = "card";
+    }
+
     if (q8_matched) {
         const std::uint32_t banks = constraints.dram_banks;
         const std::uint32_t chunks = constraints.chunks > 0U ? constraints.chunks : 1U;

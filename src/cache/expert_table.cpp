@@ -30,10 +30,42 @@ std::array<MatrixKind, 3> layer_kinds(const GgufSet& set, int l, bool mxfp4_mode
         const std::uint64_t cols = (m == 2 ? inter : hidden);
 
         std::uint64_t pages = 0;
+        std::uint32_t page_bytes = kCodedPageBytes;
         std::uint64_t in_strip = 0;
         std::uint64_t out_strip = 0;
 
-        if (mxfp4_mode) {
+        if (gguf::is_card_type(type)) {
+            if (rows == 0 || rows % 32 != 0 || cols == 0 || cols % 32 != 0) {
+                throw std::runtime_error(
+                    "Expert Cache: layer " + std::to_string(l) + " " + matrix_names[m] + ": Card shape [" +
+                    std::to_string(rows) + ", " + std::to_string(cols) + "] requires multiples of 32");
+            }
+            if (type == gguf::Type::TTIOM_BFP4_B) {
+                page_bytes = 576U;
+                pages = (rows / 32) * (cols / 32);
+                in_strip = (cols / 32) * page_bytes;
+                out_strip = in_strip;
+            } else if (type == gguf::Type::TTIOM_MXFP4_CODED) {
+                if (cols % 64 != 0) {
+                    throw std::runtime_error(
+                        "Expert Cache: layer " + std::to_string(l) + " " + matrix_names[m] +
+                        ": TTIOM_MXFP4_CODED requires cols % 64 == 0");
+                }
+                page_bytes = kCodedPageBytes;
+                pages = (rows / 32) * (cols / 64);
+                in_strip = (cols / 64) * page_bytes;
+                out_strip = in_strip;
+            } else if (type == gguf::Type::TTIOM_BFP8_B) {
+                page_bytes = kCodedPageBytes;
+                pages = (rows / 32) * (cols / 32);
+                in_strip = (cols / 32) * page_bytes;
+                out_strip = in_strip;
+            } else {
+                throw std::runtime_error(
+                    "Expert Cache: layer " + std::to_string(l) + " " + matrix_names[m] +
+                    ": unsupported Card expert type " + std::string(gguf::type_name(type)));
+            }
+        } else if (mxfp4_mode) {
             if (rows == 0 || rows % 32 != 0 || cols == 0 || cols % 64 != 0) {
                 throw std::runtime_error(
                     "Expert Cache: layer " + std::to_string(l) + " " + matrix_names[m] + ": shape [" +
@@ -71,6 +103,7 @@ std::array<MatrixKind, 3> layer_kinds(const GgufSet& set, int l, bool mxfp4_mode
 
         kinds[m] = MatrixKind{
             .pages = static_cast<std::uint32_t>(pages),
+            .page_bytes = page_bytes,
             .rows = static_cast<std::uint32_t>(rows),
             .cols = static_cast<std::uint32_t>(cols),
             .type = type,
@@ -96,12 +129,23 @@ ExpertTable make_table(const GgufSet& set) {
     const int layers = set.layers();
     const int experts = set.experts();
     const bool mxfp4_mode = set.all_experts_mxfp4();
+    SourceMode mode = mxfp4_mode ? SourceMode::raw_gguf_mxfp4 : SourceMode::raw_gguf_bfp8;
+    if (layers > 0) {
+        const gguf::Type t0 = set.expert_type(0, Matrix::gate);
+        if (t0 == gguf::Type::TTIOM_BFP4_B) {
+            mode = SourceMode::card_bfp4_b;
+        } else if (t0 == gguf::Type::TTIOM_MXFP4_CODED) {
+            mode = SourceMode::card_mxfp4_coded;
+        } else if (t0 == gguf::Type::TTIOM_BFP8_B) {
+            mode = SourceMode::card_bfp8_b;
+        }
+    }
 
     ExpertTable table{
         .path = set.shard_paths().empty() ? std::filesystem::path{} : set.shard_paths()[0],
         .layers = layers,
         .experts = experts,
-        .mode = mxfp4_mode ? SourceMode::raw_gguf_mxfp4 : SourceMode::raw_gguf_bfp8,
+        .mode = mode,
         .kinds = {},
         .sources = {},
     };
@@ -126,6 +170,7 @@ ExpertTable make_table(const GgufSet& set) {
                     .copy_offset = copy_offset,
                     .cols = kinds[m].cols,
                     .type = kinds[m].type,
+                    .page_bytes = kinds[m].page_bytes,
                     .in_strip_bytes = kinds[m].in_strip_bytes,
                     .out_strip_bytes = kinds[m].out_strip_bytes,
                 };

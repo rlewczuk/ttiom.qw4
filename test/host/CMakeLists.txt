@@ -29,6 +29,7 @@ add_executable(test_hostexp
         alloc_hook.cpp
         alloc_hook.hpp
         test_block_mxfp4.cpp
+        test_card_host_form.cpp
         test_float_kernels.cpp
         test_gguf_host_form.cpp
         test_hostform.cpp
@@ -58,6 +59,11 @@ target_link_libraries(test_hostexp
         libttiom
 )
 
+target_compile_definitions(test_hostexp
+    PRIVATE
+        TTIOM_LOADER_FIXTURES="${CMAKE_BINARY_DIR}/test/loader/fixtures"
+)
+
 # No ISA TU of src/host may have a dynamic initializer (cmake/check-no-static-init.cmake).
 get_property(ttiom_host_isa_sources GLOBAL PROPERTY ttiom_host_isa_sources)
 list(JOIN ttiom_host_isa_sources "|" ttiom_host_isa_sources)
@@ -72,6 +78,8 @@ ttiom_add_test(NAME host_hostexp_quant_registry COMMAND test_hostexp --test-suit
 ttiom_add_test(NAME host_hostexp_block_mxfp4 COMMAND test_hostexp --test-suite=block_mxfp4 LABEL host)
 ttiom_add_test(NAME host_hostexp_float_kernels COMMAND test_hostexp --test-suite=float_kernels LABEL host)
 ttiom_add_test(NAME host_hostexp_gguf_host_form COMMAND test_hostexp --test-suite=gguf_hostform LABEL host)
+ttiom_add_test(NAME host_hostexp_card_host_form COMMAND test_hostexp --test-suite=card_hostform LABEL host)
+set_tests_properties(host_hostexp_card_host_form PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 ttiom_add_test(NAME host_hostexp_quant_legacy COMMAND test_hostexp --test-suite=quant_legacy LABEL host)
 ttiom_add_test(NAME host_hostexp_quant_k COMMAND test_hostexp --test-suite=quant_k LABEL host)
 ttiom_add_test(NAME host_hostexp_quant_i COMMAND test_hostexp --test-suite=quant_i LABEL host)

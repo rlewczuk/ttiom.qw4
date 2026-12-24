@@ -1049,6 +1049,28 @@ target_link_libraries(test_dense_stream_table
         libttiom
 )
 ttiom_add_test(NAME host_dense_stream_table COMMAND test_dense_stream_table LABEL host)
+
+# CARD-LOADER: straight-copy Card File dense upload, Card Profile fidelities, and device matmul parity.
+add_executable(test_card_dense
+        test_card_dense.cpp
+)
+target_include_directories(test_card_dense
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test
+)
+target_link_libraries(test_card_dense
+    PRIVATE
+        ttiom_test_main
+        ttiom_dense_test_support
+        libttiom
+)
+target_compile_definitions(test_card_dense
+    PRIVATE
+        TTIOM_LOADER_FIXTURES="${CMAKE_BINARY_DIR}/test/loader/fixtures"
+)
+ttiom_add_test(NAME device_card_dense COMMAND test_card_dense LABEL device)
+set_tests_properties(device_card_dense PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 # MTP-LOAD: Unsloth's Drafter layers (the UD-Q4_K_XL main GGUF's blk.40.* and the MTP-only Q8_0 file): drafter_layer,
 # form and the Drafter plan's pages, through --model and Drafter-only (host only; 3.3 s on beha, 2026-12-15).
 ttiom_add_test(NAME model_qwen4_drafter_unsloth COMMAND test_qwen4_gguf_dense_host --test-suite=model LABEL model

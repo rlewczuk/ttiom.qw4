@@ -87,11 +87,16 @@ private:
 class Pipeline {
 public:
     static constexpr int staging_buffers = 4;
-    // The Promotion part: whole Coded Form pages and 4 KiB blocks, part_bytes floored to them.
-    static std::uint64_t part_unit(std::uint64_t part_bytes);
+    // The Promotion part: whole pages (page_bytes) and 4 KiB blocks, part_bytes floored to them.
+    static std::uint64_t part_unit(std::uint64_t part_bytes, std::uint32_t page_bytes = kCodedPageBytes);
 
     // Starts CACHE's thread.
-    Pipeline(const ExpertCacheConfig&, SlotWriter&, ExpertReader&);
+    Pipeline(
+        const ExpertCacheConfig&,
+        SlotWriter&,
+        ExpertReader&,
+        std::uint32_t page_bytes = kCodedPageBytes,
+        bool needs_convert = true);
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
     // Cancels everything and joins the thread; then runs start_loads' done if it has not run, the

@@ -9,7 +9,7 @@ Writes the generic GGUF fixtures and data.bin (fixtures/generic.py) into OUT/ggu
 import json
 import sys
 
-from fixtures import common, generic
+from fixtures import card, common, generic
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -18,6 +18,7 @@ def main(argv: list[str] | None = None) -> None:
     common.prepare_out(args.out)
     record: dict = {}
     generic.write(args, record)
+    card.write(args, record)
     (args.out / "record.json").write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 

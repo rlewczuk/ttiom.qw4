@@ -981,7 +981,12 @@ void Config::resolve_model() {
     }
     try {
         const GgufSet set(model);
-        device_form_ = set.all_experts_mxfp4() ? "mxfp4" : "bfp8_b";
+        if (set.is_card_file() && set.layers() > 0) {
+            const gguf::Type t0 = set.expert_type(0, Matrix::gate);
+            device_form_ = (t0 == gguf::Type::TTIOM_BFP4_B || t0 == gguf::Type::TTIOM_MXFP4_CODED) ? "mxfp4" : "bfp8_b";
+        } else {
+            device_form_ = set.all_experts_mxfp4() ? "mxfp4" : "bfp8_b";
+        }
     } catch (const std::exception& e) {
         throw ConfigError("model", e.what());
     }

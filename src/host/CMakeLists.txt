@@ -6,6 +6,8 @@ target_sources(libttiom
     PRIVATE
         bfp8_face_encode.hpp
         bfp8_face_encode_avx512.hpp
+        card_host_form.cpp
+        card_host_form.hpp
         cpu_features.cpp
         cpu_features.hpp
         f16_kernels.cpp

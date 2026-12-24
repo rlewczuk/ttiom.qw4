@@ -1440,4 +1440,144 @@ TEST_SUITE("startup") {
             CHECK(o.out[0]["config"]["sessions"] == 8);
         }
     }
+
+    TEST_CASE("incompatible Card File: pre-allocation refusal block on stderr and exit 3") {
+        std::string tmpl = (std::filesystem::temp_directory_path() / "ttiom-card-refuse-XXXXXX").string();
+        REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+        const Remove tmp(tmpl);
+
+        auto write_bad_card =
+            [&](const std::string& filename, std::uint32_t layout_ver, const std::string& arch, bool gptq_enabled) {
+                std::vector<std::uint8_t> buf;
+                auto push_u32 = [&](std::uint32_t v) {
+                    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+                    buf.insert(buf.end(), p, p + 4);
+                };
+                auto push_u64 = [&](std::uint64_t v) {
+                    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+                    buf.insert(buf.end(), p, p + 8);
+                };
+                auto push_str = [&](const std::string& s) {
+                    push_u64(s.size());
+                    buf.insert(buf.end(), s.begin(), s.end());
+                };
+                auto push_kv_u32 = [&](const std::string& k, std::uint32_t v) {
+                    push_str(k);
+                    push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::UINT32));
+                    push_u32(v);
+                };
+                auto push_kv_str = [&](const std::string& k, const std::string& v) {
+                    push_str(k);
+                    push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::STRING));
+                    push_str(v);
+                };
+                const json prof = {
+                    {"profile_name", "C3-GPTQ-v1"},
+                    {"cli_profile", "c3-gptq"},
+                    {"dense_dtype", "bfp8_b"},
+                    {"expert_dtype", "bfp4_b"},
+                    {"shared_expert_dtype", "q8_code"},
+                    {"kv_dtype", "bfp8_b"},
+                    {"index_dtype", "bfp8_b"},
+                    {"fidelity",
+                     {{"bulk_dense", "HiFi2"},
+                      {"shared_expert", "HiFi4"},
+                      {"small_dense", "HiFi4"},
+                      {"lm_head", "LoFi"},
+                      {"routed_experts", "LoFi"}}},
+                    {"overrides", json::object()},
+                    {"profile_sha256", std::string(64, 'a')},
+                };
+                const json dev = {
+                    {"arch", arch},
+                    {"dram_banks", 8},
+                    {"worker_grid", json::array({11, 10})},
+                    {"page_alignment", 4096},
+                };
+                const json src = {
+                    {"source_file", "hf_ckpt"},
+                    {"source_format", "hf_bf16"},
+                    {"source_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+                    {"gptq", {{"enabled", gptq_enabled}}},
+                };
+                const json exp_desc = {
+                    {"layout", "slot_pages"},
+                    {"banks", 1},
+                    {"kt", 2},
+                    {"nt", 2},
+                    {"nt_per_bank", 2},
+                    {"bank_stride_bytes", 2304},
+                    {"tile_bytes", 576},
+                    {"scale_offset_bytes", 0},
+                    {"group_k_tiles", 0},
+                    {"cols_per_worker", 0},
+                    {"experts", 2},
+                    {"pages_per_slot", 4},
+                    {"transforms", json::array({"slot_pages_bfp4"})},
+                };
+                const json tens = {
+                    {"blk.0.ffn_gate_exps.weight", exp_desc},
+                    {"blk.0.ffn_up_exps.weight", exp_desc},
+                    {"blk.0.ffn_down_exps.weight", exp_desc},
+                };
+                buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+                push_u32(3);
+                push_u64(3);
+                push_u64(11);
+                push_kv_u32("general.alignment", 4096);
+                push_kv_str("general.architecture", "qwen4exp");
+                push_kv_u32("qwen4exp.block_count", 1);
+                push_kv_u32("qwen4exp.expert_count", 2);
+                push_kv_u32("qwen4exp.embedding_length", 64);
+                push_kv_u32("qwen4exp.expert_feed_forward_length", 64);
+                push_kv_u32("ttiom.card.layout_version", layout_ver);
+                push_kv_str("ttiom.card.profile", prof.dump());
+                push_kv_str("ttiom.card.device", dev.dump());
+                push_kv_str("ttiom.card.source", src.dump());
+                push_kv_str("ttiom.card.tensors", tens.dump());
+                std::uint64_t rel = 0;
+                for (const char* tname :
+                     {"blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight"}) {
+                    push_str(tname);
+                    push_u32(3);
+                    push_u64(64);
+                    push_u64(64);
+                    push_u64(2);
+                    push_u32(static_cast<std::uint32_t>(ttiom::gguf::Type::TTIOM_BFP4_B));
+                    push_u64(rel);
+                    rel += 8192;
+                }
+                const std::uint64_t data_off = (buf.size() + 4095) / 4096 * 4096;
+                buf.resize(data_off, 0);
+                const std::filesystem::path p = tmp.path / filename;
+                std::ofstream f(p, std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+                f.close();
+                std::filesystem::resize_file(p, data_off + rel);
+                return p;
+            };
+
+        auto check_cli_refusal = [&](const std::filesystem::path& p, bool expect_hessians, std::string_view reason) {
+            Subprocess proc({TTIOM_BIN, "--model", p.string()});
+            proc.close_stdin();
+            const Subprocess::Finished fin = proc.finish(Clock::now() + Subprocess::default_timeout());
+            CHECK_FALSE(fin.killed);
+            CHECK(fin.exit_code == 3);
+            std::string all_err;
+            for (const auto& line : fin.err) {
+                all_err += line.text + "\n";
+            }
+            CHECK(all_err.find("error: incompatible Card File '" + p.string() + "': ") != std::string::npos);
+            CHECK(all_err.find(reason) != std::string::npos);
+            CHECK(all_err.find("  file:   layout_version=") != std::string::npos);
+            CHECK(all_err.find("  engine: layout_version=1, device=blackhole/8banks (commit ") != std::string::npos);
+            CHECK(all_err.find("  source: hf_ckpt (sha256:0123456789ab)") != std::string::npos);
+            const std::string rebuild = "rebuild with:\n  ttiom-convert card --from hf_ckpt --profile c3-gptq --out " +
+                                        p.string() + (expect_hessians ? " --hessians <hessian_dir>\n" : "\n");
+            CHECK(all_err.find(rebuild) != std::string::npos);
+        };
+
+        check_cli_refusal(write_bad_card("bad_ver.gguf", 2, "blackhole", true), true, "layout_version 2");
+        check_cli_refusal(write_bad_card("bad_arch.gguf", 1, "wormhole", false), false, "wormhole");
+    }
 }

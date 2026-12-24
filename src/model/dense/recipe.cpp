@@ -35,11 +35,13 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     qsa_{config.context_length, kv_format(config), qsa_tail_slots(config.verify_rows), options.drafter != nullptr},
     precision_(precision),
     gdn_fuse_(qwen4::gdn_fuse(config)),
-    engram_fused_(config.engram_fused),
-    gr_fused_(config.gr_fused && precision.hc),
+    // Card File dense tensors are pre-packed in unfused GR/QSA/Engram layouts; disable those fused paths on Card Files.
+    engram_fused_(config.engram_fused && !set.is_card_file()),
+    gr_fused_(config.gr_fused && precision.hc && !set.is_card_file()),
     gr_deferred_norm_(config.gr_deferred_norm && gr_fused_),
     qsa_fused_(
-        config.qsa_fused && qsa_.format.dtype == ttnn::DataType::BFLOAT8_B && precision_.qsa && precision_.indexer),
+        config.qsa_fused && !set.is_card_file() && qsa_.format.dtype == ttnn::DataType::BFLOAT8_B && precision_.qsa &&
+        precision_.indexer),
     qsa_score_fp32_(config.qsa_score_fp32 && qsa_fused_),
     router_fused_(config.router_fused),
     shared_expert_layout_(config.shared_expert_layout),

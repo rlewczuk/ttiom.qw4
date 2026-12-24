@@ -33,6 +33,7 @@ set_tests_properties(loader_fixtures_deterministic PROPERTIES FIXTURES_REQUIRED 
 
 add_executable(test_loader
         loader_test.hpp
+        test_card.cpp
         test_gguf.cpp
         test_gguf_dequant.cpp
         test_gguf_set.cpp
