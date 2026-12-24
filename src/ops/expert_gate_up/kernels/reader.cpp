@@ -143,25 +143,34 @@ void kernel_main() {
         }
     };
 
-    for (uint32_t i = 0U; i < count; ++i) {
-        const uint32_t it = start + i;
+    auto col_base_of = [&](uint32_t item_idx) -> uint32_t {
+        const uint32_t it = start + item_idx;
         const uint32_t u = it / NT;
         const uint32_t c = it % NT;
-        const uint32_t slot = slot_of[u];
-        const uint32_t col_base = (slot * SLOT_PAGES) + (c * KP);
+        return (slot_of[u] * SLOT_PAGES) + (c * KP);
+    };
+
+    // Prefetch item 0 block 0 before entering the loop, and overlap item i+1 block 0 with item i's final unpack.
+    uint32_t blk_slot = 0U;
+    issue_block(col_base_of(0U), 0U, stg0);
+
+    for (uint32_t i = 0U; i < count; ++i) {
+        const uint32_t col_base = col_base_of(i);
 
         cb_reserve_back(CB_S_GATE, NSO);
         const uint32_t s_base = get_write_ptr(CB_S_GATE);
 
-        issue_block(col_base, 0U, stg0);
         for (uint32_t b = 0U; b < NB; ++b) {
-            const uint32_t cur_stg = ((b & 1U) == 0U) ? stg0 : stg1;
-            const uint32_t nxt_stg = ((b & 1U) == 0U) ? stg1 : stg0;
+            const uint32_t cur_stg = ((blk_slot & 1U) == 0U) ? stg0 : stg1;
+            const uint32_t nxt_stg = ((blk_slot & 1U) == 0U) ? stg1 : stg0;
             noc_async_read_barrier();
             invalidate_l1_cache();
             if (b + 1U < NB) {
                 issue_block(col_base, b + 1U, nxt_stg);
+            } else if (i + 1U < count) {
+                issue_block(col_base_of(i + 1U), 0U, nxt_stg);
             }
+            ++blk_slot;
 
             cb_reserve_back(CB_W_GATE, 2U * PB);
             const uint32_t w_dst = get_write_ptr(CB_W_GATE);

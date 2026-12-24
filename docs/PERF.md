@@ -463,6 +463,71 @@ Cold runs dropped the model's page cache with file-scoped `POSIX_FADV_DONTNEED` 
 - **Overlap model test (`model_qwen4_engram_overlap`):** wrapping `RowSource` with a `300 µs` delay (below layer 0's measured `523.7 µs` device time) kept 64-step median decode wall at `19.352 ms` vs `19.384 ms` undelayed (**−0.17%**, within 2%).
 - **Quality & Prompt Cache:** `ttiom-eval longgate --level reduced --class reordered` **PASS** (**13 / 13** budget rules, `reordered.d.tool_arg_match_delta_pp = 0.0`, 100.0% Hot, `beha`); `qwen4_engine_cache_exact` **PASS** (`ttb1`); `qwen4.engram_fused=false` is bitwise identical to pre-change unfused path.
 
+### In-op weight prefetch & combined `OVERLAP` closing (`015-QW4-PERF/OVERLAP/INOP-PREFETCH`)
+
+Measured `2026-12-24` on `ttb1` (boundary table, kernel-zone `launch → first weight read`, `opbench`, 8K and 256K `abba` vs pre-`OVERLAP` `c54fc9b1`) and `beha` (Exact `quality`/`repro`/`spec-identity`, reduced Reordered Long Gate, 512K 1,000-token residency soak, `batch-speed`, `--spec 3`, and paired `UD-Q4_K_XL` 8K/256K). Settings: `RelWithDebInfo`, `tt-metal` `e2c005851b`, `qwen4-35b-a3b-mxfp4.gguf` (and `qwen4-35b-a3b-mxfp4-mtp.gguf` for `--spec 3`, Unsloth `UD-Q4_K_XL` for `U1`/`U2`), `--spec 0` unless noted, 1 Session, greedy, `qwen4.kv_format=bfp8_b`, `--cores 16 --cap-gib default` (`--cap-gib 48` on `ttb1` `abba`, `--cap-gib 46` on `UD-Q4_K_XL`). Pre-`OVERLAP` baseline: `c54fc9b1` (`015-QW4-PERF/MOE/MOE-GATE`, before `STEPTABLES`, `ENGRAM-WIRE`, and `INOP-PREFETCH`).
+
+#### Post-GR/MOE/Engram/StepTables decode-step boundary table (8K and 256K, `ttb1`, `segment_profile_qwen4 --mode step --segments all --qsa-fused`)
+
+Full decode step has **588 ops/step** (`U_L0` 23 ops + `U_rest` 565 ops) across **40 unique producer → consumer boundaries** (pre-prefetch `b8528b4d`: 8K Σ dev `19.803 ms`, Σ gap `1.913 ms`, Σ tot `21.716 ms`, profiler-off wall **`20.630 ms`**; 256K Σ dev `20.564 ms`, Σ gap `1.913 ms`, Σ tot `22.476 ms`, profiler-off wall **`21.515 ms`**). Weight-bearing boundaries and top activation-only boundaries are listed below; `launch → first weight read` is measured per op from `TT_METAL_DEVICE_PROFILER=1` kernel zones (`CHIP_FREQ = 1350 MHz`) on `ttb1`:
+
+| Producer → Consumer (stage) | Calls / step | Launch → 1st weight tile (µs) | Exposed / step (µs) | Weight / DRAM bytes per call | 8K per-step total (µs) | 256K per-step total (µs) |
+|:--|--:|--:|--:|--:|--:|--:|
+| `GrUpMix` → `GdnProj` (`gdn`) | 30 | 0.03 | 0.9 | 50.6 MB | 3,583.7 | 3,582.8 |
+| **`RouteTopk` → `ExpertGateUp` (`moe_hot`)** | **40** | **0.78 (NCRISC) / 1.28 (BRISC)** | **31.2–51.2** | **8.91 MB** | **2,219.0** | **2,217.3** |
+| `GrUpMix` → `HeadTopk` (`head`) | 1 | 0.05 | <0.1 | 1,017.1 MB | 2,147.1 | 2,154.5 |
+| **`ExpertGateUp` → `ExpertDownWithShared` (`moe_hot`)** | **40** | **0.04 (shared) / 0.77 (`ed_read_w`)** | **30.8** | **10.75 MB** | **1,878.9** | **1,879.6** |
+| `GdnStep` → `DenseStream` (`gdn`) | 30 | 0.04 | 1.2 | 16.8 MB | 1,430.9 | 1,433.5 |
+| **`GdnProj` → `GdnStep` (`gdn`)** | **30** | **9.03 (max 13.26)** | **270.9** | **4.19 MB state + 64 KB `conv_w`** | **1,262.4** | **1,260.8** |
+| `QsaScan` → `QsaTopk` (`qsa`) | 10 | — *(no weights)* | — | 0 | 1,236.1 | 1,698.4 |
+| `GrUpMix` → `QsaProj` (`qsa`) | 10 | 0.07 | 0.7 | 40.4 MB | 873.3 | 874.5 |
+| `GrDown` → `GrUpMix` (`gr_read_attn` + `gr_read_ffn` + `final_mix`) | 81 | 0.04 | 3.2 | 4.19 MB | 1,389.5 | 1,389.3 |
+| `QsaOutGate` → `DenseStream` (`qsa`) | 10 | 0.04 | 0.4 | 16.8 MB | 695.6 | 696.0 |
+| `QsaTopk` → `QsaAttentionGroups` (`qsa`) | 10 | — *(KV cache)* | — | KV tiles | 676.1 | 675.9 |
+| `GrUpMix` → `RouterProj` (`router`) | 40 | 0.03 | 1.2 | 1.18 MB | 667.0 | 667.7 |
+| `GrWriteNorm` → `GrDown` (`gr_read_attn` + `gr_read_ffn` + `final_mix`) | 81 | 0.04 | 3.2 | 4.72 MB | 1,312.3 | 1,310.4 |
+| **`ExpertDownWithShared` / `DenseStream` / `EngramAdd` / `Copy` → `GrWriteNorm` (`gr_write_*`, `gr_read_attn`)** | **82** | **1.77–1.95** | **152.3** | **16 KB `norm_w`** | **1,129.4** | **1,132.5** |
+| `RouterProj` → `RouteTopk` (`router`) | 40 | — *(no weights)* | — | 0 | 532.2 | 531.3 |
+| `QsaProj` → `QsaPrep` → `QsaIndexPrep` → `QsaScan` / `QsaOutGate` (`qsa`) | 40 | — *(no weights)* | — | 0 | 465.5 | 753.6 |
+| `Tilize` → `Matmul` (`engram`) | 1 | — *(ttnn matmul)* | — | 41.9 MB | 111.2 | 111.7 |
+| `Matmul` → `EngramAdd` (`engram`) | 1 | ~4.0 | ~4.0 | 0.8 MB | 46.3 | 46.4 |
+| Remaining `embed` / `demb` / `dpos` / `engram` tilize (11 boundaries) | 13 | — | — | — | 65.9 | 66.0 |
+
+#### Per-boundary in-op prefetch changes & measured savings (`ttb1`)
+
+All four boundaries with `≥ 20 µs/step` exposed were audited; both implemented changes are **Exact** (NoC issue timing only, zero arithmetic or reduction-order change, no new toggle):
+
+| Boundary | Root cause & change | `opbench` saving (`ttb1`) | Full-step `segment_profile_qwen4` saving (`ttb1`) | `TT_METAL_WATCHER=1` (`beha`) |
+|:--|:--|:--|:--|:--|
+| **`GdnProj` → `GdnStep`** (×30, 270.9 µs/step exposed) | Eliminated t=0 bank-0 read storm (1,210 → 110 reads) by reading only `parts` before pushing `cb_units`, deferring `neg_a`/`norm_w` to active cores (`count > 0`) in `reader.cpp`; overlapped unit-0 DRAM `state` reads with `qk_weights` RV32 `row_tile` widening in `writer.cpp` (`count <= 2`, `FOLD_NORM`) | `fold-d1-split`: `109.1 → 105.3 µs` (**−3.8 µs/call = −114 µs/step**); `fold-v4-split`: `167.6 → 164.6 µs`; `fold-p32-split`: `577.0 → 573.4 µs`; `fold-s32-split`: `545.8 → 539.9 µs` | `GdnStepDeviceOperation`: `39.03 → 35.55 µs/call`, `1,170.9 → 1,066.4 µs/step` (**−104.5 µs/step**) | Clean (`op_gdn_step_device` 18/18, 2,554 assertions, 0 `Watcher detected`) |
+| **`RouteTopk` → `ExpertGateUp`** (×40, 31.2–51.2 µs/step exposed) | Kept `cid == 0` `x`/`wgt` multicast off the `w_up` block-0 DRAM read wait (issued right after mcast, hidden behind 11.2 µs `build_cb_a`), and added cross-item block-0 prefetch across `i → i+1` in `reader.cpp` and `writer.cpp` using continuous `blk_slot` parity | `g8-m1-l1`: `56.0 → 54.2 µs` (**−1.8 µs/call = −72 µs/step**); `g32-m1-l1`: `117.3 → 111.5 µs` (**−5.8 µs/call**); `g8-m4-l1`: `104.1 → 104.2 µs` (flat) | `ExpertGateUpDeviceOperation`: `55.18 → 52.96 µs/call`, `2,207.1 → 2,118.3 µs/step` (**−88.8 µs/step**) | Clean (`test_ops_expert_gate_up --test-suite=device` 7/7, 4,562,774 assertions, 0 `Watcher detected`) |
+| **`*` → `GrWriteNorm`** (×82, 152.3 µs/step exposed) | Audited & **reverted**: `gwn_r_prefetch_w` (1.47 µs, 16 KB) is already hidden behind the 6.9–9.7 µs cross-core reduction barrier; moving `norm_w` reads before `res`/`y` caused NOC_0 contention (`+0.2 µs/call` regression on `write_norm` and `write_norm_ffn_combine`) | Reverted (`+0.2 µs/call` regression) | Kept baseline (`12.84 µs/call`) | n/a (unmodified) |
+| **`ExpertGateUp` → `ExpertDownWithShared`** (×40, 30.8 µs/step exposed) | Audited & **no change needed**: `expert_shared_rd` already starts DRAM weight reads at `0.04 µs`; `ed_read_w`'s `0.77 µs` is the mandatory `idx` routing-table read before issuing DRAM reads, already double-buffered across all chunks, finishing at `31.8 µs` ahead of BRISC (`34.0 µs`) | n/a | n/a | n/a (unmodified) |
+
+- **Post-prefetch 8K `segment_profile_qwen4 --mode step --segments all --qsa-fused` (`ttb1`):** Σ dev `19.803 → 19.633 ms` (**−0.170 ms**), Σ tot `21.716 → 21.653 ms`, profiler-off step wall `20.630 → 20.307 ms` (**−0.323 ms/step**).
+
+#### Combined `015-QW4-PERF/OVERLAP` closing verification vs pre-`OVERLAP` (`c54fc9b1`)
+
+##### Paired `abba --kind speed` (`ttb1`, 2 rounds, `--spec 0`, 1 Session, `--cap-gib 48`)
+
+| Context / Prompt | Arm A (`c54fc9b1`) decode med / rate | Arm B (`INOP-PREFETCH`) decode med / rate | `decode_tok_s_median` gain (noise, `beyond_noise`) | `decode_tok_s_rate` gain (noise, `beyond_noise`) | Prefill A / B (gain, noise) |
+|:--|:--|:--|:--|:--|:--|
+| **8K** (131,072 / 8,192) | 47.63 / 47.56 tok/s | **48.87 / 48.80 tok/s** | **+2.59%** (`0.02%`, **`true`**) | **+2.60%** (`0.02%`, **`true`**) | 2,050.2 / 2,041.7 tok/s (**−0.42%**, `0.11%`) |
+| **256K filled** (`fill-260096`) | 45.20 / 45.14 tok/s | **47.25 / 47.19 tok/s** | **+4.56%** (`0.30%`, **`true`**) | **+4.41%** (`1.66%`, **`true`**) | 1,856.3 / 1,842.0 tok/s (**−0.52%**, `0.61%`) |
+
+##### Non-regression, 512K residency soak, and quality (`beha` & `ttb1`)
+
+| Workload / Check | Host | Before (`c54fc9b1`) | After (`INOP-PREFETCH`) | Δ / Verdict |
+|:--|:--|:--|:--|:--|
+| **`--spec 3` (`M_MTP`, 8K)** | `beha` | `61.78 tok/s` (`42.074 ms/step`, accept `2.60`, prefill `2,016.2`) | **`41.733 ms/step`** (`p90 42.13` vs `42.52 ms`, prefill `2,024.5` +0.41%; with `engram_fused=false` same tokens: **`61.96 tok/s`**, `41.947 ms/step`, accept `2.60`, prefill `2,032.5`) | **−0.81% step time / +0.29% same-token tok/s** (PASS) |
+| **`batch-speed` 2 Sessions** | `beha` | `81.87 tok/s`, TTFT p50 `1.0 s`, `writes 15.75` | **`82.76 tok/s`**, TTFT p50 `1.0 s`, `writes 2.01` | **+1.09%**, TTFT `0%` (PASS) |
+| **`batch-speed` 4 Sessions** | `beha` | `119.37 tok/s`, TTFT p50 `1.7 s`, `writes 18.05` | **`119.60 tok/s`**, TTFT p50 `1.7 s`, `writes 2.02` | **+0.19%**, TTFT `0%` (PASS) |
+| **`UD-Q4_K_XL` 8K (`U1`, `--cap-gib 46`)** | `beha` | `27.70 tok/s` (med `27.73`), prefill `863.6` | **`28.34 tok/s`** (med `28.37`), prefill **`886.6`** | **+2.31%** decode, **+2.66%** prefill (PASS) |
+| **`UD-Q4_K_XL` 256K (`U2`, `--cap-gib 46`)** | `beha` | `26.94 tok/s` (med `26.99`), prefill `833.4` | **`27.64 tok/s`** (med `27.64`), prefill **`859.5`** | **+2.60%** decode, **+3.13%** prefill (PASS) |
+| **512K 1,000-tok residency soak** (`bfp8_b` KV, `fill-522240`) | `beha` | `10,240` experts, `trace_used 27.8 MiB`, `free_dram 2,811.6 MiB` | `1,000` toks, **`10,240`** experts, `40/40` resident & fast layers, `319,680/319,680` Hot (`100.0%`), `0` placement changes / failures, **`trace_used 26.5 MiB`** (`/ 256 MiB`), **`free_dram 2,935.5 MiB`** contiguous | **PASS** |
+| **Exact gates** (Reordered toggles off) | `beha` | `c54fc9b1` `quality --configs default` `run.tsv` | `quality` `run.tsv` **byte-identical (`cmp`)** (`KL 0.09798`, top-1 `90.03%`, PPL `6.296`); `repro` **`identical`**; `spec-identity --spec 3` **`9/9 IDENTICAL`** (`0` diffs) | **PASS** |
+| **Reordered Long Gate** (all toggles on) | `beha` | `9fc39965225d-e64ad2bb` | `ttiom-eval longgate --level reduced --class reordered`: **PASS (13/13 budget rules)**, 100.0% Hot, `cap_honoured: true` (`reduced-long` `491.0 s`, `reduced-needles-agent` `713.1 s`, `smoke-needles-500k` `354.7 s`) | **PASS** |
+
 ## Speculative decoding (`014-QW4-MTP/QUALITY-BENCH`)
 
 Epic integration gate measured `2026-12-16` on clean RelWithDebInfo build `37a0a007` (`tt-metal` `e2c005851b`, `qwen4.drafter.head_vocab=98304`, `--cap-gib default` ≈ 46.8 GiB on `ttb1`; `agent_task.py` runs on `beha` with `memory.cap_mib=57344` per Round 1 Q1 a; all other runs on `ttb1`).

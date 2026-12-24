@@ -235,8 +235,8 @@ void kernel_main() {
         constexpr uint32_t kXXferBytes = KT * kBf16TileBytes;
         const uint32_t wgt_xfer_bytes = fast_live ? (((active * 16U) + 63U) & ~63U) : (active * 128U);
 
-        auto read_x_and_wgt_local = [&]() {
-            if (count > 0U && cached_a) {
+        auto read_x_and_wgt_local = [&](bool prefetch_now) {
+            if (prefetch_now && count > 0U && cached_a) {
                 const uint32_t slot0 = raw_idx[group_of[start / NT]];
                 issue_w_up_block((slot0 * SLOT_PAGES) + ((start % NT) * KP), 0U, stg0);
                 prefetched_first_w_up = true;
@@ -314,7 +314,8 @@ void kernel_main() {
             noc_semaphore_inc(sender_ready, 1U);
 
             if (cid == 0U) {
-                read_x_and_wgt_local();
+                // Keep w_up DRAM read off cid == 0's critical x/wgt multicast barrier; issue it right after mcast.
+                read_x_and_wgt_local(false);
                 noc_semaphore_wait(ready, NUM_CORES);
                 noc_semaphore_set(ready, 0U);
 
@@ -329,6 +330,11 @@ void kernel_main() {
                 noc_async_write_multicast_loopback_src(x_base, mc_x, kXXferBytes, NUM_CORES, true);
                 noc_async_write_multicast_loopback_src(wgt_raw_base, mc_wgt, wgt_xfer_bytes, NUM_CORES, true);
                 noc_semaphore_set_multicast_loopback_src(one_addr, mc_valid, NUM_CORES);
+                if (count > 0U && cached_a) {
+                    const uint32_t slot0 = raw_idx[group_of[start / NT]];
+                    issue_w_up_block((slot0 * SLOT_PAGES) + ((start % NT) * KP), 0U, stg0);
+                    prefetched_first_w_up = true;
+                }
                 noc_async_write_barrier();
             } else if (count > 0U && cached_a) {
                 const uint32_t slot0 = raw_idx[group_of[start / NT]];
@@ -337,7 +343,7 @@ void kernel_main() {
             }
             noc_semaphore_wait(valid, 1U);
         } else {
-            read_x_and_wgt_local();
+            read_x_and_wgt_local(true);
         }
         invalidate_l1_cache();
     }
@@ -453,13 +459,20 @@ void kernel_main() {
         }
     };
 
+    auto col_base_of = [&](uint32_t item_idx) -> uint32_t {
+        const uint32_t it = start + item_idx;
+        const uint32_t u = it / NT;
+        const uint32_t c = it % NT;
+        return (raw_idx[group_of[u]] * SLOT_PAGES) + (c * KP);
+    };
+
+    uint32_t blk_slot = 0U;
+    bool next_item_prefetched = prefetched_first_w_up;
+
     for (uint32_t i = 0U; i < count; ++i) {
         const uint32_t it = start + i;
         const uint32_t u = it / NT;
-        const uint32_t c = it % NT;
-        const uint32_t g = group_of[u];
-        const uint32_t slot = raw_idx[g];
-        const uint32_t col_base = (slot * SLOT_PAGES) + (c * KP);
+        const uint32_t col_base = col_base_of(i);
 
         drain_ready();
         if ((i - out_drained) >= CB_OUT_TILES) {
@@ -496,17 +509,22 @@ void kernel_main() {
         cb_reserve_back(CB_S_UP, NSO);
         const uint32_t s_base = get_write_ptr(CB_S_UP);
 
-        if (!(i == 0U && prefetched_first_w_up)) {
-            issue_w_up_block(col_base, 0U, stg0);
+        if (!next_item_prefetched) {
+            issue_w_up_block(col_base, 0U, ((blk_slot & 1U) == 0U) ? stg0 : stg1);
         }
+        next_item_prefetched = false;
         for (uint32_t b = 0U; b < NB; ++b) {
-            const uint32_t cur_stg = ((b & 1U) == 0U) ? stg0 : stg1;
-            const uint32_t nxt_stg = ((b & 1U) == 0U) ? stg1 : stg0;
+            const uint32_t cur_stg = ((blk_slot & 1U) == 0U) ? stg0 : stg1;
+            const uint32_t nxt_stg = ((blk_slot & 1U) == 0U) ? stg1 : stg0;
             noc_async_read_barrier();
             invalidate_l1_cache();
             if (b + 1U < NB) {
                 issue_w_up_block(col_base, b + 1U, nxt_stg);
+            } else if (i + 1U < count) {
+                issue_w_up_block(col_base_of(i + 1U), 0U, nxt_stg);
+                next_item_prefetched = true;
             }
+            ++blk_slot;
 
             cb_reserve_back(CB_W_UP, 2U * PB);
             const uint32_t w_dst = get_write_ptr(CB_W_UP);

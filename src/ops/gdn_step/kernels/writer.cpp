@@ -145,27 +145,6 @@ GDN_INLINE void row_tile(l1_words dst, const uint32_t (&r)[4], uint32_t nv) {
     }
 }
 
-// Key head `key`'s q and k conv weights into cb_wqk (staging: 4 rows of q at byte 0 and k at byte 512, 1 KiB apart).
-template <typename Accessor>
-GDN_INLINE void qk_weights(const Accessor& conv_w, uint32_t key, uint32_t staging) {
-    constexpr uint32_t esz = conv_bf16 ? 2 : 4;
-    for (uint32_t j = 0; j < 4; ++j) {
-        noc_async_read(conv_w.get_noc_addr(j, 128 * key * esz), staging + (1024 * j), 128 * esz);
-        noc_async_read(conv_w.get_noc_addr(j, ((hk * 128) + (128 * key)) * esz), staging + (1024 * j) + 512, 128 * esz);
-    }
-    noc_async_read_barrier();
-    asm volatile("" ::: "memory");
-    cb_reserve_back(cb_wqk, 2);
-    const l1_words w = reinterpret_cast<l1_words>(get_write_ptr(cb_wqk));
-    for (uint32_t h = 0; h < 2; ++h) {
-        const uint32_t o = staging + (512 * h);
-        const uint32_t r[4] = {o, o + 1024, o + 2048, o + 3072};
-        row_tile<conv_bf16>(w + (1024 * h), r, 4);
-    }
-    asm volatile("" ::: "memory");
-    cb_push_back(cb_wqk, 2);
-}
-
 // Issue unit n's state reads into cb_s0 (caller calls noc_async_read_barrier + cb_push_back).
 template <typename Accessor>
 inline void start_read_state(const Accessor& state, volatile tt_l1_ptr uint32_t* rec, uint32_t n, uint32_t nv) {
@@ -178,6 +157,38 @@ inline void start_read_state(const Accessor& state, volatile tt_l1_ptr uint32_t*
             noc_async_read(state.get_noc_addr(((block + b) * 4) + col + j), dst + (((4 * j) + b) * f32_tile), f32_tile);
         }
     }
+}
+
+// Key head `key`'s q and k conv weights into cb_wqk (staging: 4 rows of q at byte 0 and k at byte 512, 1 KiB apart).
+// When prefetch_state_u0 is true, launches unit 0's DRAM state reads right after conv_w's barrier so state traffic
+// overlaps with the RV32 row_tile widening loop.
+template <typename Accessor, typename StateAccessor>
+GDN_INLINE void qk_weights(
+    const Accessor& conv_w,
+    uint32_t key,
+    uint32_t staging,
+    const StateAccessor* state_opt = nullptr,
+    volatile tt_l1_ptr uint32_t* rec_opt = nullptr,
+    uint32_t nv_opt = 0) {
+    constexpr uint32_t esz = conv_bf16 ? 2 : 4;
+    for (uint32_t j = 0; j < 4; ++j) {
+        noc_async_read(conv_w.get_noc_addr(j, 128 * key * esz), staging + (1024 * j), 128 * esz);
+        noc_async_read(conv_w.get_noc_addr(j, ((hk * 128) + (128 * key)) * esz), staging + (1024 * j) + 512, 128 * esz);
+    }
+    noc_async_read_barrier();
+    if (state_opt != nullptr) {
+        start_read_state(*state_opt, rec_opt, 0, nv_opt);
+    }
+    asm volatile("" ::: "memory");
+    cb_reserve_back(cb_wqk, 2);
+    const l1_words w = reinterpret_cast<l1_words>(get_write_ptr(cb_wqk));
+    for (uint32_t h = 0; h < 2; ++h) {
+        const uint32_t o = staging + (512 * h);
+        const uint32_t r[4] = {o, o + 1024, o + 2048, o + 3072};
+        row_tile<conv_bf16>(w + (1024 * h), r, 4);
+    }
+    asm volatile("" ::: "memory");
+    cb_push_back(cb_wqk, 2);
 }
 
 // Unit n's state tiles into cb_s0.
@@ -229,10 +240,16 @@ void kernel_main() {
     constexpr uint32_t ratio = hv / hk;
     // The q, k weights one key head ahead: cb_wqk holds two sets, compute pops a set when the next key head starts.
     uint32_t built = 0;  // unit 0 always starts a key head
-    const auto build_next = [&](uint32_t from) {
+    bool state0_prefetched = false;
+    const auto build_next = [&](uint32_t from, bool prefetch_u0 = false) {
         for (uint32_t m = from; m < count; ++m) {
             if ((rec[4 + (8 * m) + 6] & 1U) != 0) {
-                qk_weights(conv_w, rec[4 + (8 * m) + 4] / ratio, staging);
+                if (prefetch_u0) {
+                    qk_weights(conv_w, rec[4 + (8 * m) + 4] / ratio, staging, &state, rec, nv);
+                    state0_prefetched = true;
+                } else {
+                    qk_weights(conv_w, rec[4 + (8 * m) + 4] / ratio, staging, static_cast<decltype(&state)>(nullptr));
+                }
                 built = m;
                 return;
             }
@@ -240,19 +257,23 @@ void kernel_main() {
         built = count;
     };
     if (count > 0) {
-        build_next(0);
+#ifdef FOLD_NORM
+        // For short single-unit decode (d1/v4, count <= 2), overlap unit 0's state reads with conv_w widening and
+        // reader's conv reads; wait for sem_fed only when multi-unit traffic would contend with reader's conv inputs.
+        build_next(0, count <= 2);
         if (built < count) {
             build_next(built + 1);
         }
-#ifdef FOLD_NORM
-        // For short single-unit decode (d1/v4), overlap unit 0's state reads with reader's conv reads; wait for
-        // sem_fed (resetting it) only when multi-unit traffic would contend with reader's first conv inputs.
         if (count > 2) {
             volatile tt_l1_ptr uint32_t* fed = words(get_semaphore(sem_fed));
             noc_semaphore_wait(fed, 1);
             noc_semaphore_set(fed, 0);
         }
 #else
+        build_next(0);
+        if (built < count) {
+            build_next(built + 1);
+        }
         // the state reads once the reader's first conv inputs have landed: 2 MB from every core would delay them
         volatile tt_l1_ptr uint32_t* fed = words(get_semaphore(sem_fed));
         noc_semaphore_wait(fed, 1);
@@ -263,7 +284,9 @@ void kernel_main() {
     // Overlap unit 0 row 0's qk_tx send with unit 0's DRAM state reads so peer cores don't stall behind read_state.
     bool sent_u0_r0_qk = false;
     if (count > 0 && (rec[4 + 6] & 16U) != 0) {
-        start_read_state(state, rec, 0, nv);
+        if (!state0_prefetched) {
+            start_read_state(state, rec, 0, nv);
+        }
         const uint32_t u0_rows = rec[4 + 2];
         const uint32_t p_owner = rec[4 + 6] >> 16;
         cb_wait_front(cb_qk_tx, 2);
@@ -288,7 +311,12 @@ void kernel_main() {
     } else
 #endif
         for (uint32_t n = 0; n < count && n < 2; ++n) {
-            read_state(state, rec, n, nv);
+            if (n == 0 && state0_prefetched) {
+                noc_async_read_barrier();
+                cb_push_back(cb_s0, 4 * nv);
+            } else {
+                read_state(state, rec, n, nv);
+            }
         }
 
     // +0 into the rows in no part: runs of zero face rows, in byte order (face f, row i at (256f + 16i) · esz)

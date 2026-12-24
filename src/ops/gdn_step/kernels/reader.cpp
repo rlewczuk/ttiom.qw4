@@ -291,24 +291,15 @@ void kernel_main() {
     const uint32_t slots_l1 = scratch + off_slots;
 #ifdef FOLD_GATES
     const uint32_t gates_const_l1 = scratch + off_gates_const;
-    if constexpr (hv <= 32) {
-        // Read all 32 heads of neg_a and dt_bias once (2 face rows = 128 B each, 64-B aligned).
-        noc_async_read(neg_a.get_noc_addr(0, 0), gates_const_l1, 64);
-        noc_async_read(neg_a.get_noc_addr(0, 1024), gates_const_l1 + 64, 64);
-    }
 #endif
 #ifdef FOLD_NORM
     const uint32_t norm_w_l1 = scratch + off_norm_w;
     const uint32_t z_tiles_l1 = scratch + off_z_tiles;
     const uint32_t o_inbox_l1 = scratch + off_o_inbox;
-    // Read norm_w [128] (4 bf16 tiles, row 0 = 2 face rows, 64-B aligned reads into 64-B aligned slots) once.
-    for (uint32_t t = 0; t < 4; ++t) {
-        noc_async_read(norm_w_acc.get_noc_addr(t, 0), norm_w_l1 + (t * 128), 64);
-        noc_async_read(norm_w_acc.get_noc_addr(t, 512), norm_w_l1 + (t * 128) + 64, 64);
-    }
 #endif
 
-    // The table, the strips and this core's units (partition.hpp).
+    // Read only the part table at t = 0 so all cores avoid a bank-0 storm on neg_a/norm_w before cb_units is pushed;
+    // active cores (count > 0) fetch neg_a and norm_w overlapped with unit 0's rd-reads below.
     noc_async_read(parts.get_noc_addr(0), table_l1, 640);
     noc_async_read_barrier();
     constexpr uint32_t ratio = hv / hk;
@@ -328,14 +319,6 @@ void kernel_main() {
     } else if (MAX_STRIPS > 2 && n_parts > 0 && 2 * sum * hv >= most * num_cores) {
         strips = 2;
     }
-#ifdef FOLD_NORM
-    // norm_w reads finished alongside parts_addr's barrier above; widen 128 bf16 -> 128 fp32 at norm_w_l1 + 512.
-    for (uint32_t t = 0; t < 4; ++t) {
-        l1_words nw = reinterpret_cast<l1_words>(norm_w_l1 + 512) + (32 * t);
-        widen<true>(nw, norm_w_l1 + (t * 128), 16);
-        widen<true>(nw + 16, norm_w_l1 + (t * 128) + 64, 16);
-    }
-#endif
     const uint32_t nv = 4 / strips;
     const uint32_t width = 32 * nv;
     const uint32_t per_part = hv * strips;
@@ -504,11 +487,19 @@ void kernel_main() {
                 noc_async_read(neg_a.get_noc_addr(head / 32, ce), gates_const_l1, 64);
                 noc_async_read(dt_bias.get_noc_addr(head / 32, ce), gates_const_l1 + 64, 64);
             } else if (n == 0) {
+                noc_async_read(neg_a.get_noc_addr(0, 0), gates_const_l1, 64);
+                noc_async_read(neg_a.get_noc_addr(0, 1024), gates_const_l1 + 64, 64);
                 noc_async_read(dt_bias.get_noc_addr(0, 0), gates_const_l1 + 128, 64);
                 noc_async_read(dt_bias.get_noc_addr(0, 1024), gates_const_l1 + 192, 64);
             }
 #endif
 #ifdef FOLD_NORM
+            if (n == 0) {
+                for (uint32_t t = 0; t < 4; ++t) {
+                    noc_async_read(norm_w_acc.get_noc_addr(t, 0), norm_w_l1 + (t * 128), 64);
+                    noc_async_read(norm_w_acc.get_noc_addr(t, 512), norm_w_l1 + (t * 128) + 64, 64);
+                }
+            }
             if (norm_mode != 1) {
                 for (uint32_t t = 0; t < z_n; ++t) {
                     const uint32_t page = (4 * head) + z_t0 + t;
@@ -558,6 +549,15 @@ void kernel_main() {
             }
             compiler_fence();
             cb_push_back(cb_wv, 1);
+#ifdef FOLD_NORM
+            if (n == 0) {
+                for (uint32_t t = 0; t < 4; ++t) {
+                    l1_words nw = reinterpret_cast<l1_words>(norm_w_l1 + 512) + (32 * t);
+                    widen<true>(nw, norm_w_l1 + (t * 128), 16);
+                    widen<true>(nw + 16, norm_w_l1 + (t * 128) + 64, 16);
+                }
+            }
+#endif
         }
 
         // History: for State Slots, sets != set are read by no unit and go straight from window_l1 to conv_state;
