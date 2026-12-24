@@ -24,6 +24,8 @@
 #include "ops/dense_stream/plan.hpp"
 #include "ops/expert_down/plan.hpp"
 #include "ops/expert_shared/expert_shared_kernel_sources.hpp"
+#include "ops/q8_code_matmul/q8_code_matmul_kernel_sources.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace ttiom::ops {
 
@@ -146,6 +148,41 @@ void validate_packed_weight(
     require(spec.num_cores() == kExpertSharedBanks, std::string(name) + " DRAM shard must span 8 banks");
 }
 
+void validate_packed_scale(
+    const Tensor& s,
+    const char* name,
+    ttnn::MeshDevice* dev,
+    const Tensor& code,
+    const Tensor& out,
+    std::uint32_t expected_nt_per_bank,
+    std::uint32_t expected_kt) {
+    require(
+        s.storage_type() == ttnn::StorageType::DEVICE && s.device() != nullptr && s.buffer() != nullptr,
+        std::string(name) + " must be on a device");
+    require(s.device() == dev, std::string(name) + " must be on the same device as x");
+    require(s.dtype() == DataType::UINT16, std::string(name) + " dtype must be UINT16");
+    require(s.layout() == Layout::ROW_MAJOR, std::string(name) + " must have ROW_MAJOR layout");
+    require(
+        is_dram_width_sharded(s) && s.memory_config().shard_spec().has_value(),
+        std::string(name) + " must be WIDTH_SHARDED DRAM");
+    const auto& ls = s.logical_shape();
+    require(ls.rank() == 4, std::string(name) + " must have rank 4");
+    require(s.padded_shape() == ls, std::string(name) + " padded_shape must match logical_shape");
+    const std::uint32_t expected_cols = kExpertSharedBanks * expected_kt * kExpertSharedTile;
+    require(
+        ls[0] == 1U && ls[1] == 1U && ls[2] == expected_nt_per_bank && ls[3] == expected_cols,
+        std::string(name) + " shape must be [1, 1, " + std::to_string(expected_nt_per_bank) + ", " +
+            std::to_string(expected_cols) + "]");
+    const ShardSpec& spec = *s.memory_config().shard_spec();
+    require(spec.num_cores() == kExpertSharedBanks, std::string(name) + " DRAM shard must span 8 banks");
+    require(
+        spec.shape[0] == expected_nt_per_bank && spec.shape[1] == expected_kt * kExpertSharedTile,
+        std::string(name) + " shard shape must be {" + std::to_string(expected_nt_per_bank) + ", " +
+            std::to_string(expected_kt * kExpertSharedTile) + "}");
+    require(!buffers_overlap(out, s), "out must not alias " + std::string(name));
+    require(!buffers_overlap(code, s), std::string(name) + " must not alias its code tensor");
+}
+
 struct ValidatedExpertShared {
     ExpertSharedPlan plan;
     Shard16cInfo x_info;
@@ -161,7 +198,8 @@ ValidatedExpertShared validate_expert_shared_args(
     const Tensor& out,
     const ExpertSharedConfig& cfg,
     const std::optional<Tensor>& live_rows_table,
-    const std::optional<std::vector<CoreCoord>>& override_cores) {
+    const std::optional<std::vector<CoreCoord>>& override_cores,
+    const ExpertSharedScales& scales) {
     require(
         x.storage_type() == ttnn::StorageType::DEVICE && x.device() != nullptr && x.buffer() != nullptr,
         "x must be on a device");
@@ -245,6 +283,24 @@ ValidatedExpertShared validate_expert_shared_args(
 
     const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*dev);
     const ExpertSharedPlan plan = plan_expert_shared(dev_info, w_gate.dtype(), cfg, override_cores);
+
+    const bool has_any_scale =
+        scales.w_gate_scales.has_value() || scales.w_up_scales.has_value() || scales.w_down_scales.has_value();
+    if (plan.weight_format == WeightFormat::Q8Code) {
+        require(
+            scales.w_gate_scales.has_value() && scales.w_up_scales.has_value() && scales.w_down_scales.has_value(),
+            "Q8Code requires w_gate_scales, w_up_scales, and w_down_scales");
+        constexpr std::uint32_t kGuNtPerBank = (kExpertSharedInter / kExpertSharedTile) / kExpertSharedBanks;
+        constexpr std::uint32_t kGuKt = kExpertSharedK / kExpertSharedTile;
+        constexpr std::uint32_t kDnNtPerBank = (kExpertSharedK / kExpertSharedTile) / kExpertSharedBanks;
+        constexpr std::uint32_t kDnKt = kExpertSharedInter / kExpertSharedTile;
+        validate_packed_scale(*scales.w_gate_scales, "w_gate_scales", dev, w_gate, out, kGuNtPerBank, kGuKt);
+        validate_packed_scale(*scales.w_up_scales, "w_up_scales", dev, w_up, out, kGuNtPerBank, kGuKt);
+        validate_packed_scale(*scales.w_down_scales, "w_down_scales", dev, w_down, out, kDnNtPerBank, kDnKt);
+    } else {
+        require(!has_any_scale, "scales must not be provided for non-Q8Code weights");
+    }
+
     return ValidatedExpertShared{.plan = plan, .x_info = x_info, .out_info = out_info};
 }
 
@@ -262,6 +318,7 @@ struct ExpertSharedDeviceOperation {
         const Tensor& shared_gate;
         const Tensor& out;
         std::optional<Tensor> live_rows_table;
+        ExpertSharedScales scales;
     };
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
@@ -280,7 +337,9 @@ struct ExpertSharedDeviceOperation {
                     .fidelity = attrs.fidelity,
                     .m_live = attrs.m_live == 0U ? 1U : attrs.m_live,
                     .weight_format = attrs.weight_format},
-                args.live_rows_table);
+                args.live_rows_table,
+                std::nullopt,
+                args.scales);
         }
     };
 
@@ -302,9 +361,9 @@ struct ExpertSharedDeviceOperation {
     }
 
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& attrs, const tensor_args_t& args) {
-        const std::optional<TensorSpec> live_spec = args.live_rows_table.has_value()
-                                                        ? std::optional<TensorSpec>(args.live_rows_table->tensor_spec())
-                                                        : std::nullopt;
+        const auto opt_spec = [](const std::optional<Tensor>& t) -> std::optional<TensorSpec> {
+            return t.has_value() ? std::optional<TensorSpec>(t->tensor_spec()) : std::nullopt;
+        };
         const std::uint32_t live_page_bytes =
             (args.live_rows_table.has_value() && args.live_rows_table->buffer() != nullptr)
                 ? static_cast<std::uint32_t>(args.live_rows_table->buffer()->aligned_page_size())
@@ -320,7 +379,10 @@ struct ExpertSharedDeviceOperation {
             args.w_down.tensor_spec(),
             args.shared_gate.tensor_spec(),
             args.out.tensor_spec(),
-            live_spec,
+            opt_spec(args.live_rows_table),
+            opt_spec(args.scales.w_gate_scales),
+            opt_spec(args.scales.w_up_scales),
+            opt_spec(args.scales.w_down_scales),
             live_page_bytes);
     }
 };
@@ -357,6 +419,7 @@ struct ExpertDownWithSharedDeviceOperation {
         const Tensor& shared_gate;
         const Tensor& shared_out;
         std::optional<Tensor> live_rows_table;
+        ExpertSharedScales shared_scales;
     };
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
@@ -386,7 +449,8 @@ struct ExpertDownWithSharedDeviceOperation {
                     .m_live = attrs.shared_m_live == 0U ? 1U : attrs.shared_m_live,
                     .weight_format = attrs.shared_weight_format},
                 args.live_rows_table,
-                shared_cores);
+                shared_cores,
+                args.shared_scales);
             return merge_disjoint_descriptors(std::move(down_desc), std::move(shared_desc));
         }
     };
@@ -419,9 +483,9 @@ struct ExpertDownWithSharedDeviceOperation {
             (args.live_rows_table.has_value() && args.live_rows_table->buffer() != nullptr)
                 ? static_cast<std::uint32_t>(args.live_rows_table->buffer()->aligned_page_size())
                 : 0U;
-        const std::optional<TensorSpec> live_spec = args.live_rows_table.has_value()
-                                                        ? std::optional<TensorSpec>(args.live_rows_table->tensor_spec())
-                                                        : std::nullopt;
+        const auto opt_spec = [](const std::optional<Tensor>& t) -> std::optional<TensorSpec> {
+            return t.has_value() ? std::optional<TensorSpec>(t->tensor_spec()) : std::nullopt;
+        };
         return ttsl::hash::hash_objects_with_default_seed(
             attrs.down_m_live,
             static_cast<std::uint32_t>(attrs.shared_fidelity),
@@ -439,7 +503,10 @@ struct ExpertDownWithSharedDeviceOperation {
             args.w_shared_down.tensor_spec(),
             args.shared_gate.tensor_spec(),
             args.shared_out.tensor_spec(),
-            live_spec,
+            opt_spec(args.live_rows_table),
+            opt_spec(args.shared_scales.w_gate_scales),
+            opt_spec(args.shared_scales.w_up_scales),
+            opt_spec(args.shared_scales.w_down_scales),
             w_down_page_bytes,
             idx_page_bytes,
             live_page_bytes);
@@ -491,14 +558,21 @@ ExpertSharedPlan plan_expert_shared(
 
     const WeightFormat wfmt =
         cfg.weight_format.has_value() ? *cfg.weight_format : detail::weight_format_from_dtype(w_dtype);
-    require(wfmt == WeightFormat::Bf16 || wfmt == WeightFormat::Bfp8B, "only Bf16 and Bfp8B are supported");
-    if (cfg.weight_format.has_value()) {
+    require(
+        wfmt == WeightFormat::Bf16 || wfmt == WeightFormat::Bfp8B || wfmt == WeightFormat::Q8Code,
+        "only Bf16, Bfp8B, and Q8Code are supported");
+    if (wfmt == WeightFormat::Q8Code) {
+        require(w_dtype == DataType::BFLOAT8_B, "Q8Code requires BFLOAT8_B code tensor");
+    } else if (cfg.weight_format.has_value()) {
         const WeightFormat dtype_fmt = detail::weight_format_from_dtype(w_dtype);
         require(wfmt == dtype_fmt, "cfg.weight_format does not match weight tensor dtype");
     }
     const MathFidelity fid = cfg.fidelity.has_value()
                                  ? *cfg.fidelity
-                                 : (wfmt == WeightFormat::Bf16 ? MathFidelity::HiFi4 : MathFidelity::HiFi2);
+                                 : (wfmt == WeightFormat::Bfp8B ? MathFidelity::HiFi2 : MathFidelity::HiFi4);
+    if (wfmt == WeightFormat::Q8Code) {
+        require(fid == MathFidelity::HiFi4, "Q8Code requires HiFi4 fidelity");
+    }
 
     ExpertSharedPlan p;
     p.m_live = cfg.m_live;
@@ -531,7 +605,9 @@ ExpertSharedPlan plan_expert_shared(
     const std::uint64_t cb_gate_sig = 4096ULL;
     const std::uint64_t cb_out = 4ULL * 4096ULL;
     const std::uint64_t cb_live = 64ULL;
-    p.cb_bytes = cb_x + cb_w + cb_h_local + cb_h + cb_gate_in + cb_gate_sig + cb_out + cb_live;
+    const std::uint64_t cb_s = (wfmt == WeightFormat::Q8Code) ? (std::uint64_t{p.ring_w_slots} * 4096ULL) : 0ULL;
+    const std::uint64_t cb_scr = (wfmt == WeightFormat::Q8Code) ? (2ULL * p.blk_k * 64ULL) : 0ULL;
+    p.cb_bytes = cb_x + cb_w + cb_h_local + cb_h + cb_gate_in + cb_gate_sig + cb_out + cb_live + cb_s + cb_scr;
     require(p.cb_bytes <= dev.l1_available_bytes, "circular buffers exceed available L1");
     return p;
 }
@@ -545,9 +621,10 @@ ProgramDescriptor make_expert_shared_descriptor(
     const Tensor& out,
     const ExpertSharedConfig& cfg,
     std::optional<Tensor> live_rows_table,
-    std::optional<std::vector<CoreCoord>> override_cores) {
-    const ValidatedExpertShared v =
-        validate_expert_shared_args(x, w_gate, w_up, w_down, shared_gate, out, cfg, live_rows_table, override_cores);
+    std::optional<std::vector<CoreCoord>> override_cores,
+    const ExpertSharedScales& scales) {
+    const ValidatedExpertShared v = validate_expert_shared_args(
+        x, w_gate, w_up, w_down, shared_gate, out, cfg, live_rows_table, override_cores, scales);
     auto* dev = x.device();
     const ExpertSharedPlan& plan = v.plan;
     const Shard16cInfo& x_info = v.x_info;
@@ -572,6 +649,9 @@ ProgramDescriptor make_expert_shared_descriptor(
     constexpr std::uint32_t kCbGateSig = tt::CBIndex::c_5;
     constexpr std::uint32_t kCbOut = tt::CBIndex::c_6;
     constexpr std::uint32_t kCbLive = tt::CBIndex::c_7;
+    constexpr std::uint32_t kCbS = tt::CBIndex::c_8;
+    constexpr std::uint32_t kCbScr = tt::CBIndex::c_9;
+    const bool is_q8 = (plan.weight_format == WeightFormat::Q8Code);
 
     constexpr std::uint32_t kSemX = 0U;
     constexpr std::uint32_t kSemH = 1U;
@@ -601,6 +681,11 @@ ProgramDescriptor make_expert_shared_descriptor(
     add_cb(kCbGateSig, 4096U, tt::DataFormat::Float32, 4096U);
     add_cb(kCbOut, 4U * 4096U, tt::DataFormat::Float32, 4096U, out_mode == 1U ? out.buffer() : nullptr);
     add_cb(kCbLive, 64U, tt::DataFormat::UInt32, 64U);
+    if (is_q8) {
+        constexpr std::uint32_t kStripBytes = static_cast<std::uint32_t>(kQ8ScaleStripBytes);
+        add_cb(kCbS, plan.ring_w_slots * 4096U, tt::DataFormat::Float32, 4096U);
+        add_cb(kCbScr, 2U * plan.blk_k * kStripBytes, tt::DataFormat::UInt16, kStripBytes);
+    }
 
     desc.semaphores.push_back(SemaphoreDescriptor{
         .id = kSemX, .core_type = tt::CoreType::WORKER, .core_ranges = core_set, .initial_value = 0U});
@@ -609,10 +694,16 @@ ProgramDescriptor make_expert_shared_descriptor(
 
     // Reader kernel (NCRISC, NOC_0).
     KernelDescriptor rd;
-    rd.kernel_source = expert_shared_kernels::reader;
+    rd.kernel_source = is_q8 ? (std::string("#define EXPERT_SHARED_Q8 1\n") + expert_shared_kernels::reader)
+                             : std::string(expert_shared_kernels::reader);
     rd.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     rd.core_ranges = core_set;
     rd.compile_time_args = {kCbW, w_tile_bytes, plan.blk_k, kReadNoc};
+    if (is_q8) {
+        rd.compile_time_args.push_back(kCbS);
+        rd.compile_time_args.push_back(kCbScr);
+        rd.compile_time_args.push_back(static_cast<std::uint32_t>(kQ8ScaleStripBytes));
+    }
     rd.config = ReaderConfigDescriptor{};
 
     // Compute kernel (TRISC, FP32 DEST).
@@ -623,12 +714,20 @@ ProgramDescriptor make_expert_shared_descriptor(
     cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     cc.unpack_to_dest_mode[kCbGateIn] = UnpackToDestMode::UnpackToDestFp32;
     cc.unpack_to_dest_mode[kCbGateSig] = UnpackToDestMode::UnpackToDestFp32;
+    if (is_q8) {
+        cc.unpack_to_dest_mode[kCbS] = UnpackToDestMode::UnpackToDestFp32;
+    }
 
     KernelDescriptor mm;
-    mm.kernel_source = expert_shared_kernels::compute;
+    mm.kernel_source = is_q8 ? (std::string("#define EXPERT_SHARED_Q8 1\n") +
+                                q8_code_matmul_kernels::scale_apply_helper + expert_shared_kernels::compute)
+                             : std::string(expert_shared_kernels::compute);
     mm.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
     mm.core_ranges = core_set;
     mm.compile_time_args = {kCbX, kCbW, kCbHLocal, kCbH, kCbGateIn, kCbGateSig, kCbOut, kCbLive, plan.blk_k};
+    if (is_q8) {
+        mm.compile_time_args.push_back(kCbS);
+    }
     mm.config = cc;
 
     // Writer kernel (BRISC, NOC_1).
@@ -685,10 +784,18 @@ ProgramDescriptor make_expert_shared_descriptor(
     Buffer* g_buf = shared_gate.buffer();
     Buffer* o_buf = out.buffer();
     Buffer* l_buf = live_rows_table.has_value() ? live_rows_table->buffer() : nullptr;
+    Buffer* wgs_buf = is_q8 ? scales.w_gate_scales->buffer() : nullptr;
+    Buffer* wus_buf = is_q8 ? scales.w_up_scales->buffer() : nullptr;
+    Buffer* wds_buf = is_q8 ? scales.w_down_scales->buffer() : nullptr;
 
     for (std::uint32_t cid = 0; cid < kExpertSharedTotalCores; ++cid) {
         const CoreCoord c = plan.cores[cid];
-        rd.emplace_runtime_args(c, {wg_buf, wu_buf, wd_buf, plan.core_bank[cid], plan.core_sub[cid]});
+        if (is_q8) {
+            rd.emplace_runtime_args(
+                c, {wg_buf, wu_buf, wd_buf, plan.core_bank[cid], plan.core_sub[cid], wgs_buf, wus_buf, wds_buf});
+        } else {
+            rd.emplace_runtime_args(c, {wg_buf, wu_buf, wd_buf, plan.core_bank[cid], plan.core_sub[cid]});
+        }
         mm.runtime_args.emplace_back(c, std::vector<std::uint32_t>{});
 
         std::vector<std::variant<std::uint32_t, Buffer*>> wargs;
@@ -736,9 +843,10 @@ void expert_shared(
     const Tensor& shared_gate,
     const Tensor& out,
     const ExpertSharedConfig& cfg,
-    std::optional<Tensor> live_rows_table) {
-    const ValidatedExpertShared v =
-        validate_expert_shared_args(x, w_gate, w_up, w_down, shared_gate, out, cfg, live_rows_table, std::nullopt);
+    std::optional<Tensor> live_rows_table,
+    const ExpertSharedScales& scales) {
+    const ValidatedExpertShared v = validate_expert_shared_args(
+        x, w_gate, w_up, w_down, shared_gate, out, cfg, live_rows_table, std::nullopt, scales);
     ttnn::device_operation::launch<ExpertSharedDeviceOperation>(
         ExpertSharedDeviceOperation::operation_attributes_t{
             .fidelity = v.plan.fidelity,
@@ -751,7 +859,8 @@ void expert_shared(
             .w_down = w_down,
             .shared_gate = shared_gate,
             .out = out,
-            .live_rows_table = std::move(live_rows_table)});
+            .live_rows_table = std::move(live_rows_table),
+            .scales = scales});
 }
 
 void expert_down_with_shared(
@@ -767,7 +876,8 @@ void expert_down_with_shared(
     const Tensor& shared_out,
     const ExpertDownConfig& down_cfg,
     const ExpertSharedConfig& shared_cfg,
-    std::optional<Tensor> live_rows_table) {
+    std::optional<Tensor> live_rows_table,
+    const ExpertSharedScales& shared_scales) {
     const ExpertDownPlan down_plan =
         detail::validate_expert_down_args(h, w_routed_down, idx, routed_out, down_cfg, live_rows_table);
     auto* dev = h.device();
@@ -785,7 +895,8 @@ void expert_down_with_shared(
         shared_out,
         shared_cfg,
         live_rows_table,
-        disjoint_cores);
+        disjoint_cores,
+        shared_scales);
 
     // Cross-op non-aliasing checks.
     require(!buffers_overlap(routed_out, shared_out), "routed_out must not alias shared_out");
@@ -794,6 +905,11 @@ void expert_down_with_shared(
     require(!buffers_overlap(routed_out, w_shared_up), "routed_out must not alias w_shared_up");
     require(!buffers_overlap(routed_out, w_shared_down), "routed_out must not alias w_shared_down");
     require(!buffers_overlap(routed_out, shared_gate), "routed_out must not alias shared_gate");
+    if (shared_scales.w_gate_scales.has_value()) {
+        require(!buffers_overlap(routed_out, *shared_scales.w_gate_scales), "routed_out must not alias w_gate_scales");
+        require(!buffers_overlap(routed_out, *shared_scales.w_up_scales), "routed_out must not alias w_up_scales");
+        require(!buffers_overlap(routed_out, *shared_scales.w_down_scales), "routed_out must not alias w_down_scales");
+    }
     require(!buffers_overlap(shared_out, h), "shared_out must not alias h");
     require(!buffers_overlap(shared_out, w_routed_down), "shared_out must not alias w_routed_down");
     require(!buffers_overlap(shared_out, idx), "shared_out must not alias idx");
@@ -815,7 +931,8 @@ void expert_down_with_shared(
             .w_shared_down = w_shared_down,
             .shared_gate = shared_gate,
             .shared_out = shared_out,
-            .live_rows_table = std::move(live_rows_table)});
+            .live_rows_table = std::move(live_rows_table),
+            .shared_scales = shared_scales});
 }
 
 }  // namespace ttiom::ops

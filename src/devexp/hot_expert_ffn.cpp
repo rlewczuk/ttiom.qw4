@@ -660,6 +660,16 @@ struct HotExpertFfn::State {
                     ops::ExpertGateUpConfig{.swiglu_limit = shape.swiglu_limit},
                     live);
                 if (shared != nullptr) {
+                    ops::ExpertSharedScales shared_scales;
+                    if (shared->w_gate_scales != nullptr) {
+                        shared_scales.w_gate_scales = *shared->w_gate_scales;
+                    }
+                    if (shared->w_up_scales != nullptr) {
+                        shared_scales.w_up_scales = *shared->w_up_scales;
+                    }
+                    if (shared->w_down_scales != nullptr) {
+                        shared_scales.w_down_scales = *shared->w_down_scales;
+                    }
                     ops::expert_down_with_shared(
                         f.h,
                         slots.down,
@@ -676,7 +686,8 @@ struct HotExpertFfn::State {
                             .fidelity = shared->fidelity,
                             .m_live = shared->m_live,
                             .weight_format = shared->weight_format},
-                        live);
+                        live,
+                        shared_scales);
                 } else {
                     ops::expert_down(f.h, slots.down, b.idx, out, ops::ExpertDownConfig{}, live);
                 }

@@ -44,6 +44,7 @@
 #include "ttiom/ops/expert_down.hpp"
 #include "ttiom/ops/expert_shared.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace {
 
@@ -170,6 +171,84 @@ Tensor pack_nmajor(ttnn::MeshDevice& dev, const Tensor& w_interleaved, std::uint
     const MemoryConfig w_mc = ops::weight_memory_config(plan, dev);
     const ttnn::Shape packed_shape({1U, 1U, plan.nt_per_bank * 32U, plan.banks * plan.k});
     return upload_raw_tile_bytes(dev, std::move(raw), packed_shape, w_interleaved.dtype(), w_mc);
+}
+
+std::uint64_t mix64(std::uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27U)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31U);
+}
+
+struct PackedQ8Matrix {
+    Tensor code;
+    Tensor scale;
+    std::vector<float> dequant_kn;
+};
+
+// Packs deterministic Q8_0 blocks [N, K] into bank-local code + scale tensors and returns the exact FP32 dequant
+// oracle via Q8CodeReader::dequantize(). Mixes normal scales, binary16 subnormals, and zero groups (or subnormals
+// only when `subnormal_only` is true).
+PackedQ8Matrix make_q8_matrix(
+    ttnn::MeshDevice& dev, std::uint32_t k, std::uint32_t n, std::uint64_t seed, bool subnormal_only = false) {
+    const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(dev);
+    const ops::Q8CodeMatmulPlan plan = ops::plan_q8_code_matmul(k, n, info);
+    const ops::Q8CodeGeometry& g = plan.geometry;
+    const std::uint32_t kt = k / 32U;
+    std::vector<std::byte> raw(std::size_t{n} * kt * ops::kQ8BlockBytes);
+    for (std::uint32_t col = 0; col < n; ++col) {
+        for (std::uint32_t ki = 0; ki < kt; ++ki) {
+            std::byte* blk = raw.data() + ((std::size_t{col} * kt + ki) * ops::kQ8BlockBytes);
+            const std::uint64_t h = mix64(
+                seed ^ (std::uint64_t{col} * 0x9E3779B97F4A7C15ULL) ^ (std::uint64_t{ki} * 0xD1B54A32D192ED03ULL));
+            std::uint16_t d_bits = 0U;
+            if (subnormal_only) {
+                const std::uint16_t mag = static_cast<std::uint16_t>(1U + ((h >> 16U) % 0x3FFU));
+                const std::uint16_t sign = ((h >> 8U) & 1U) != 0U ? 0x8000U : 0U;
+                d_bits = static_cast<std::uint16_t>(sign | mag);
+            } else {
+                const std::uint32_t mode = static_cast<std::uint32_t>(h % 1024U);
+                if (mode != 0U) {
+                    if (mode <= 16U) {
+                        d_bits = static_cast<std::uint16_t>(1U + ((h >> 16U) % 0x3FFU));
+                    } else {
+                        const float d = 0.0005F + static_cast<float>((h >> 24U) % 1000U) * 0.00001F;
+                        d_bits = ops::q8_narrow_binary16_rne(d);
+                    }
+                }
+            }
+            blk[0] = static_cast<std::byte>(d_bits & 0xFFU);
+            blk[1] = static_cast<std::byte>((d_bits >> 8U) & 0xFFU);
+            for (std::uint32_t i = 0; i < 32U; ++i) {
+                int q = 0;
+                if (d_bits != 0U) {
+                    const std::uint64_t hq = mix64(h + (std::uint64_t{i} + 1U) * 0x9E3779B97F4A7C15ULL);
+                    q = static_cast<int>(hq % 255U) - 127;
+                }
+                blk[2U + i] = static_cast<std::byte>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q)));
+            }
+        }
+    }
+    std::vector<std::byte> code_bytes(g.padded_code_bytes);
+    std::vector<std::byte> scale_bytes(g.padded_scale_bytes);
+    REQUIRE(!ops::pack_q8_0_bank_local(raw, k, n, g.banks, code_bytes, scale_bytes).has_value());
+
+    ops::Q8CodeReader reader(code_bytes, scale_bytes, g);
+    std::vector<float> dequant = reader.dequantize();
+
+    const MemoryConfig code_mc = ops::q8_code_weight_memory_config(plan, dev);
+    const ttnn::Shape code_shape({1U, 1U, g.nt_per_bank * 32U, g.banks * k});
+    Tensor code_t = upload_raw_tile_bytes(dev, std::move(code_bytes), code_shape, DataType::BFLOAT8_B, code_mc);
+
+    const MemoryConfig scale_mc = ops::q8_code_scale_memory_config(plan, dev);
+    const ttnn::Shape scale_shape({1U, 1U, g.nt_per_bank, g.banks * g.kt * 32U});
+    std::vector<std::uint16_t> scale_words(scale_bytes.size() / sizeof(std::uint16_t));
+    std::memcpy(scale_words.data(), scale_bytes.data(), scale_bytes.size());
+    const TensorSpec scale_spec(
+        scale_shape, TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), scale_mc));
+    Tensor scale_t = Tensor(HostBuffer(std::move(scale_words)), scale_spec).to_device(&dev, scale_mc);
+
+    return PackedQ8Matrix{.code = std::move(code_t), .scale = std::move(scale_t), .dequant_kn = std::move(dequant)};
 }
 
 std::vector<float> make_random_floats(std::size_t n, std::uint64_t seed, float stddev) {
@@ -438,22 +517,53 @@ TEST_SUITE("host") {
         CHECK(p_bfp8.m_live == 4U);
         // 64*2048 + 3*16*1088 + 2048 + 16*2048 + 4096 + 4096 + 4*4096 + 64 = 242,752 B
         CHECK(p_bfp8.cb_bytes == 242752ULL);
+
+        const auto p_q8 = ops::plan_expert_shared(
+            dev,
+            DataType::BFLOAT8_B,
+            ops::ExpertSharedConfig{.m_live = 2U, .weight_format = ops::WeightFormat::Q8Code});
+        CHECK(p_q8.weight_format == ops::WeightFormat::Q8Code);
+        CHECK(p_q8.fidelity == MathFidelity::HiFi4);
+        CHECK(p_q8.m_live == 2U);
+        // 242,752 B + CB_S (3*4096 = 12,288 B) + CB_SCR (2*16*64 = 2,048 B) = 257,088 B
+        CHECK(p_q8.cb_bytes == 257088ULL);
+
+        const auto p_q8_hifi4 = ops::plan_expert_shared(
+            dev,
+            DataType::BFLOAT8_B,
+            ops::ExpertSharedConfig{.fidelity = MathFidelity::HiFi4, .weight_format = ops::WeightFormat::Q8Code});
+        CHECK(p_q8_hifi4.weight_format == ops::WeightFormat::Q8Code);
+        CHECK(p_q8_hifi4.fidelity == MathFidelity::HiFi4);
     }
 
     TEST_CASE("plan_expert_shared rejects unsupported formats, m_live, banks, L1, and override_cores") {
         const auto dev = make_blackhole_p150a_info();
 
-        // Extension hook formats Bfp4B and Q8Code are rejected cleanly.
+        // Extension hook format Bfp4B is rejected cleanly.
         CHECK_THROWS_AS(
             ops::plan_expert_shared(
                 dev, DataType::BFLOAT4_B, ops::ExpertSharedConfig{.weight_format = ops::WeightFormat::Bfp4B}),
             std::invalid_argument);
-        CHECK_THROWS_AS(
-            ops::plan_expert_shared(
-                dev, DataType::BFLOAT8_B, ops::ExpertSharedConfig{.weight_format = ops::WeightFormat::Q8Code}),
-            std::invalid_argument);
         CHECK_THROWS_AS(ops::plan_expert_shared(dev, DataType::BFLOAT4_B), std::invalid_argument);
         CHECK_THROWS_AS(ops::plan_expert_shared(dev, DataType::FLOAT32), std::invalid_argument);
+
+        // Q8Code requires BFLOAT8_B storage and HiFi4 fidelity.
+        CHECK_THROWS_AS(
+            ops::plan_expert_shared(
+                dev, DataType::BFLOAT16, ops::ExpertSharedConfig{.weight_format = ops::WeightFormat::Q8Code}),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            ops::plan_expert_shared(
+                dev,
+                DataType::BFLOAT8_B,
+                ops::ExpertSharedConfig{.fidelity = MathFidelity::HiFi2, .weight_format = ops::WeightFormat::Q8Code}),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            ops::plan_expert_shared(
+                dev,
+                DataType::BFLOAT8_B,
+                ops::ExpertSharedConfig{.fidelity = MathFidelity::LoFi, .weight_format = ops::WeightFormat::Q8Code}),
+            std::invalid_argument);
 
         // Mismatched weight_format vs w_dtype.
         CHECK_THROWS_AS(
@@ -477,6 +587,14 @@ TEST_SUITE("host") {
         auto dev_small_l1 = dev;
         dev_small_l1.l1_available_bytes = 128ULL << 10;
         CHECK_THROWS_AS(ops::plan_expert_shared(dev_small_l1, DataType::BFLOAT16), std::invalid_argument);
+
+        auto dev_mid_l1 = dev;
+        dev_mid_l1.l1_available_bytes = 250000ULL;  // fits Bfp8B (242,752 B), not Q8Code (257,088 B)
+        CHECK_NOTHROW(ops::plan_expert_shared(dev_mid_l1, DataType::BFLOAT8_B));
+        CHECK_THROWS_AS(
+            ops::plan_expert_shared(
+                dev_mid_l1, DataType::BFLOAT8_B, ops::ExpertSharedConfig{.weight_format = ops::WeightFormat::Q8Code}),
+            std::invalid_argument);
 
         // Bad override_cores: wrong count, out-of-bounds, duplicate.
         CHECK_THROWS_AS(
@@ -930,5 +1048,328 @@ TEST_SUITE("device") {
                 fx.gate_1col,
                 out_dram),
             std::invalid_argument);
+
+        // Q8Code scale validation: missing scales, malformed scales, scales with Bf16/Bfp8B, non-HiFi4, aliasing.
+        const PackedQ8Matrix q8g = make_q8_matrix(dev, kH, kI, 0xC1001ULL);
+        const PackedQ8Matrix q8u = make_q8_matrix(dev, kH, kI, 0xC1002ULL);
+        const PackedQ8Matrix q8d = make_q8_matrix(dev, kI, kH, 0xC1003ULL);
+        const ops::ExpertSharedConfig q8_cfg{.weight_format = ops::WeightFormat::Q8Code};
+        const ops::ExpertSharedScales valid_scales{
+            .w_gate_scales = q8g.scale, .w_up_scales = q8u.scale, .w_down_scales = q8d.scale};
+
+        // Missing any scale tensor.
+        CHECK_THROWS_AS(
+            ops::expert_shared(
+                fx.x_dram,
+                q8g.code,
+                q8u.code,
+                q8d.code,
+                fx.gate_1col,
+                out_dram,
+                q8_cfg,
+                std::nullopt,
+                ops::ExpertSharedScales{.w_gate_scales = q8g.scale, .w_up_scales = q8u.scale}),
+            std::invalid_argument);
+        // Accidental scales with Bf16 or Bfp8B.
+        CHECK_THROWS_AS(
+            ops::expert_shared(
+                fx.x_dram,
+                fx.wg_bf16_packed,
+                fx.wu_bf16_packed,
+                fx.wd_bf16_packed,
+                fx.gate_1col,
+                out_dram,
+                {},
+                std::nullopt,
+                valid_scales),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            ops::expert_shared(
+                fx.x_dram,
+                fx.wg_bfp8_packed,
+                fx.wu_bfp8_packed,
+                fx.wd_bfp8_packed,
+                fx.gate_1col,
+                out_dram,
+                {},
+                std::nullopt,
+                valid_scales),
+            std::invalid_argument);
+        // Non-HiFi4 fidelity with Q8Code.
+        CHECK_THROWS_AS(
+            ops::expert_shared(
+                fx.x_dram,
+                q8g.code,
+                q8u.code,
+                q8d.code,
+                fx.gate_1col,
+                out_dram,
+                ops::ExpertSharedConfig{.fidelity = MathFidelity::HiFi2, .weight_format = ops::WeightFormat::Q8Code},
+                std::nullopt,
+                valid_scales),
+            std::invalid_argument);
+        // Malformed scale (swapped down_scales into gate_scales -> wrong shape, and interleaved scale).
+        CHECK_THROWS_AS(
+            ops::expert_shared(
+                fx.x_dram,
+                q8g.code,
+                q8u.code,
+                q8d.code,
+                fx.gate_1col,
+                out_dram,
+                q8_cfg,
+                std::nullopt,
+                ops::ExpertSharedScales{
+                    .w_gate_scales = q8d.scale, .w_up_scales = q8u.scale, .w_down_scales = q8d.scale}),
+            std::invalid_argument);
+        Tensor bad_scale_interleaved =
+            make_empty_dev(dev, DataType::UINT16, {1U, 1U, 2U, 16384U}, Layout::ROW_MAJOR, kDram);
+        CHECK_THROWS_AS(
+            ops::expert_shared(
+                fx.x_dram,
+                q8g.code,
+                q8u.code,
+                q8d.code,
+                fx.gate_1col,
+                out_dram,
+                q8_cfg,
+                std::nullopt,
+                ops::ExpertSharedScales{
+                    .w_gate_scales = bad_scale_interleaved, .w_up_scales = q8u.scale, .w_down_scales = q8d.scale}),
+            std::invalid_argument);
+    }
+
+    TEST_CASE("expert_shared and expert_down_with_shared: Q8Code accuracy, subnormals, L1/DRAM, Layout 2b") {
+        auto& dev = ttiom::test::dense::device();
+        SharedFixture fx(dev);
+
+        const PackedQ8Matrix q8g = make_q8_matrix(dev, kH, kI, 0xD1001ULL);
+        const PackedQ8Matrix q8u = make_q8_matrix(dev, kH, kI, 0xD1002ULL);
+        const PackedQ8Matrix q8d = make_q8_matrix(dev, kI, kH, 0xD1003ULL);
+        const ops::ExpertSharedConfig q8_cfg{.weight_format = ops::WeightFormat::Q8Code};
+        const ops::ExpertSharedScales q8_scales{
+            .w_gate_scales = q8g.scale, .w_up_scales = q8u.scale, .w_down_scales = q8d.scale};
+
+        const std::vector<float> x_bf16 = read_rm_fp32(fx.x_dram);
+        const std::vector<float> ref4 =
+            fp64_shared_ref(x_bf16, q8g.dequant_kn, q8u.dequant_kn, q8d.dequant_kn, fx.g_vals, 4U);
+
+        Tensor out_dram = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH});
+        Tensor out_l1 = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH}, Layout::TILE, fx.l1_fp32_mc);
+
+        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U}) {
+            CAPTURE(m_live);
+            const Tensor live_dev = upload_live_rows(dev, m_live);
+
+            ops::expert_shared(
+                fx.x_dram, q8g.code, q8u.code, q8d.code, fx.gate_1col, out_dram, q8_cfg, live_dev, q8_scales);
+            ops::expert_shared(
+                fx.x_l1, q8g.code, q8u.code, q8d.code, fx.gate_1col, out_l1, q8_cfg, live_dev, q8_scales);
+            const std::vector<float> got_dram = read_rm_fp32(out_dram);
+            const std::vector<float> got_l1 = read_rm_fp32(out_l1);
+
+            const Metrics m_oracle = compare_rows(got_dram, ref4, m_live, kH);
+            INFO("Q8Code m_live=" << m_live << " pcc=" << m_oracle.pcc << " rel_l2=" << m_oracle.rel_l2);
+            CHECK(m_oracle.pcc >= 0.99999);
+            CHECK(m_oracle.rel_l2 <= 5e-3);
+
+            const Metrics m_l1 = compare_rows(got_l1, got_dram, m_live, kH);
+            CHECK(m_l1.max_abs == 0.0);
+            CHECK(m_l1.bitwise);
+        }
+
+        // Subnormal-only binary16 scales: verify exact subnormal widening (non-zero, matches FP64 oracle).
+        const PackedQ8Matrix sub_g = make_q8_matrix(dev, kH, kI, 0xD2001ULL, /*subnormal_only=*/true);
+        const PackedQ8Matrix sub_u = make_q8_matrix(dev, kH, kI, 0xD2002ULL, /*subnormal_only=*/true);
+        const PackedQ8Matrix sub_d = make_q8_matrix(dev, kI, kH, 0xD2003ULL, /*subnormal_only=*/true);
+        const std::vector<float> x_big = make_random_floats(std::size_t{kR} * kH, 0xD2004ULL, 64.0f);
+        const Tensor x_big_dev = make_tile_tensor(dev, x_big, kR, kH, DataType::BFLOAT16);
+        const std::vector<float> ref_sub = fp64_shared_ref(
+            read_rm_fp32(x_big_dev), sub_g.dequant_kn, sub_u.dequant_kn, sub_d.dequant_kn, fx.g_vals, 2U);
+        const Tensor live2 = upload_live_rows(dev, 2U);
+        ops::expert_shared(
+            x_big_dev,
+            sub_g.code,
+            sub_u.code,
+            sub_d.code,
+            fx.gate_1col,
+            out_dram,
+            q8_cfg,
+            live2,
+            ops::ExpertSharedScales{
+                .w_gate_scales = sub_g.scale, .w_up_scales = sub_u.scale, .w_down_scales = sub_d.scale});
+        const std::vector<float> got_sub = read_rm_fp32(out_dram);
+        const Metrics m_sub = compare_rows(got_sub, ref_sub, 2U, kH);
+        INFO("Q8Code subnormal-only pcc=" << m_sub.pcc << " rel_l2=" << m_sub.rel_l2);
+        CHECK(m_sub.pcc >= 0.99999);
+        CHECK(m_sub.rel_l2 <= 5e-3);
+
+        // Layout 2b (expert_down_with_shared) with Q8Code: bitwise parity with standalone expert_shared & expert_down.
+        constexpr std::uint32_t kSlots = 8U;
+        const Tensor w_routed_down = make_coded_routed_down(dev, kSlots, 0xD3001ULL);
+        const std::vector<float> h_vals = make_random_floats(std::size_t{8U} * kR * kI, 0xD3002ULL, 0.25f);
+        const Tensor h_dev = ttnn::typecast(
+            Tensor::from_vector(h_vals, make_spec(DataType::FLOAT32, {1U, 8U, kR, kI}), &dev), DataType::BFLOAT16);
+        const std::vector<std::uint16_t> idx_vals = {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U};
+        const Tensor idx_dev =
+            Tensor::from_vector(idx_vals, make_spec(DataType::UINT16, {1U, 1U, 1U, 8U}, Layout::ROW_MAJOR), &dev);
+        const Tensor live4 = upload_live_rows(dev, 4U);
+
+        Tensor dn_ref = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH});
+        Tensor sh_ref = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH});
+        Tensor dn_l2 = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH}, Layout::TILE, fx.l1_fp32_mc);
+        Tensor sh_l2 = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH}, Layout::TILE, fx.l1_fp32_mc);
+
+        ops::expert_down(h_dev, w_routed_down, idx_dev, dn_ref, {}, live4);
+        ops::expert_shared(fx.x_dram, q8g.code, q8u.code, q8d.code, fx.gate_1col, sh_ref, q8_cfg, live4, q8_scales);
+        ops::expert_down_with_shared(
+            h_dev,
+            w_routed_down,
+            idx_dev,
+            dn_l2,
+            fx.x_l1,
+            q8g.code,
+            q8u.code,
+            q8d.code,
+            fx.gate_1col,
+            sh_l2,
+            {},
+            q8_cfg,
+            live4,
+            q8_scales);
+        CHECK(compare_rows(read_rm_fp32(sh_l2), read_rm_fp32(sh_ref), 4U, kH).bitwise);
+        CHECK(compare_rows(read_rm_fp32(dn_l2), read_rm_fp32(dn_ref), 4U, kH).bitwise);
+    }
+
+    TEST_CASE(
+        "expert_shared and expert_down_with_shared: Q8Code trace replay and cache hit with swapped scale buffers") {
+        auto& dev = ttiom::test::dense::device();
+        SharedFixture fx(dev);
+
+        const PackedQ8Matrix q8g_a = make_q8_matrix(dev, kH, kI, 0xE1001ULL);
+        const PackedQ8Matrix q8u_a = make_q8_matrix(dev, kH, kI, 0xE1002ULL);
+        const PackedQ8Matrix q8d_a = make_q8_matrix(dev, kI, kH, 0xE1003ULL);
+        const PackedQ8Matrix q8g_b = make_q8_matrix(dev, kH, kI, 0xE2001ULL);
+        const PackedQ8Matrix q8u_b = make_q8_matrix(dev, kH, kI, 0xE2002ULL);
+        const PackedQ8Matrix q8d_b = make_q8_matrix(dev, kI, kH, 0xE2003ULL);
+        REQUIRE(q8g_a.scale.buffer()->address() != q8g_b.scale.buffer()->address());
+        REQUIRE(q8u_a.scale.buffer()->address() != q8u_b.scale.buffer()->address());
+        REQUIRE(q8d_a.scale.buffer()->address() != q8d_b.scale.buffer()->address());
+
+        const ops::ExpertSharedConfig q8_cfg{.weight_format = ops::WeightFormat::Q8Code};
+        const ops::ExpertSharedScales scales_a{
+            .w_gate_scales = q8g_a.scale, .w_up_scales = q8u_a.scale, .w_down_scales = q8d_a.scale};
+        const ops::ExpertSharedScales scales_b{
+            .w_gate_scales = q8g_b.scale, .w_up_scales = q8u_b.scale, .w_down_scales = q8d_b.scale};
+
+        constexpr std::uint32_t kG = 8U;
+        const Tensor w_routed_down = make_coded_routed_down(dev, kG, 0xE3001ULL);
+        const Tensor h_dev = ttnn::typecast(
+            Tensor::from_vector(
+                make_random_floats(std::size_t{kG} * kR * kI, 0xE3002ULL, 0.25f),
+                make_spec(DataType::FLOAT32, {1U, kG, kR, kI}),
+                &dev),
+            DataType::BFLOAT16);
+        const Tensor idx_dev = Tensor::from_vector(
+            std::vector<std::uint16_t>{0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U},
+            make_spec(DataType::UINT16, {1U, 1U, 1U, kG}, Layout::ROW_MAJOR),
+            &dev);
+
+        Tensor x_l1_b = ttnn::to_memory_config(
+            make_tile_tensor(
+                dev, make_random_floats(std::size_t{kR} * kH, 0xE3003ULL, 0.5f), kR, kH, DataType::BFLOAT16),
+            fx.l1_bf16_mc);
+        Tensor sh_l1_a = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH}, Layout::TILE, fx.l1_fp32_mc);
+        Tensor sh_l1_b = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH}, Layout::TILE, fx.l1_fp32_mc);
+        Tensor dn_l1_a = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH}, Layout::TILE, fx.l1_fp32_mc);
+        Tensor dn_l1_b = make_empty_dev(dev, DataType::FLOAT32, {1U, 1U, kR, kH}, Layout::TILE, fx.l1_fp32_mc);
+        Tensor live_a = upload_live_rows(dev, 1U);
+        Tensor live_b = upload_live_rows(dev, 4U);
+
+        // Warm cache with set A.
+        ops::expert_shared(
+            fx.x_l1, q8g_a.code, q8u_a.code, q8d_a.code, fx.gate_1col, sh_l1_a, q8_cfg, live_a, scales_a);
+        ops::expert_down_with_shared(
+            h_dev,
+            w_routed_down,
+            idx_dev,
+            dn_l1_a,
+            fx.x_l1,
+            q8g_a.code,
+            q8u_a.code,
+            q8d_a.code,
+            fx.gate_1col,
+            sh_l1_a,
+            {},
+            q8_cfg,
+            live_a,
+            scales_a);
+        finish(dev);
+        const std::size_t entries_after_warm = dev.num_program_cache_entries();
+
+        // Hit cache with swapped set B (new codes, new scale buffers, new input/output/live): zero new allocations.
+        ttiom::test::dense::expect_no_allocation(dev, [&] {
+            ops::expert_shared(
+                x_l1_b, q8g_b.code, q8u_b.code, q8d_b.code, fx.gate_1col, sh_l1_b, q8_cfg, live_b, scales_b);
+            ops::expert_down_with_shared(
+                h_dev,
+                w_routed_down,
+                idx_dev,
+                dn_l1_b,
+                x_l1_b,
+                q8g_b.code,
+                q8u_b.code,
+                q8d_b.code,
+                fx.gate_1col,
+                sh_l1_b,
+                {},
+                q8_cfg,
+                live_b,
+                scales_b);
+        });
+        CHECK(dev.num_program_cache_entries() == entries_after_warm);
+
+        // Compare sh_l1_b against independent FP64 oracle for set B.
+        const std::vector<float> ref_b =
+            fp64_shared_ref(read_rm_fp32(x_l1_b), q8g_b.dequant_kn, q8u_b.dequant_kn, q8d_b.dequant_kn, fx.g_vals, 4U);
+        const Metrics m_b = compare_rows(read_rm_fp32(sh_l1_b), ref_b, 4U, kH);
+        CHECK(m_b.pcc >= 0.99999);
+        CHECK(m_b.rel_l2 <= 5e-3);
+
+        // Trace capture + replay with dynamic live_rows_table mutation (1 -> 4).
+        overwrite_live_rows(dev, live_a, 1U);
+        const auto tid = trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+        ops::expert_down_with_shared(
+            h_dev,
+            w_routed_down,
+            idx_dev,
+            dn_l1_a,
+            fx.x_l1,
+            q8g_a.code,
+            q8u_a.code,
+            q8d_a.code,
+            fx.gate_1col,
+            sh_l1_a,
+            {},
+            q8_cfg,
+            live_a,
+            scales_a);
+        trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+
+        const std::vector<float> ref_a4 =
+            fp64_shared_ref(read_rm_fp32(fx.x_l1), q8g_a.dequant_kn, q8u_a.dequant_kn, q8d_a.dequant_kn, fx.g_vals, 4U);
+
+        trace::execute_trace(&dev, tid, ttnn::QueueId(0), /*blocking=*/true);
+        const Metrics m_tr1 = compare_rows(read_rm_fp32(sh_l1_a), ref_a4, 1U, kH);
+        CHECK(m_tr1.pcc >= 0.99999);
+        CHECK(m_tr1.rel_l2 <= 5e-3);
+
+        overwrite_live_rows(dev, live_a, 4U);
+        trace::execute_trace(&dev, tid, ttnn::QueueId(0), /*blocking=*/true);
+        const Metrics m_tr4 = compare_rows(read_rm_fp32(sh_l1_a), ref_a4, 4U, kH);
+        CHECK(m_tr4.pcc >= 0.99999);
+        CHECK(m_tr4.rel_l2 <= 5e-3);
+
+        trace::release_trace(&dev, tid);
     }
 }

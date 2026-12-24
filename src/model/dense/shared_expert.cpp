@@ -57,7 +57,7 @@ ops::WeightFormat weight_format_of(dense::LogicalFormat logical) {
     switch (logical) {
         case dense::LogicalFormat::Bf16: return ops::WeightFormat::Bf16;
         case dense::LogicalFormat::Bfp8B: return ops::WeightFormat::Bfp8B;
-        case dense::LogicalFormat::Q8Code: break;
+        case dense::LogicalFormat::Q8Code: return ops::WeightFormat::Q8Code;
     }
     throw std::invalid_argument("qwen4 shared_expert: unsupported LogicalFormat for fused dispatch");
 }
@@ -89,8 +89,13 @@ std::map<int, FusedLayerConfig> collect_fused_shared_layers(const StageEnv& env)
             return {};
         }
         if (p.layout.kind != dense::LayoutKind::BankOrder || p.layout.banks != ops::kExpertSharedBanks ||
-            (p.logical != dense::LogicalFormat::Bf16 && p.logical != dense::LogicalFormat::Bfp8B) ||
+            (p.logical != dense::LogicalFormat::Bf16 && p.logical != dense::LogicalFormat::Bfp8B &&
+             p.logical != dense::LogicalFormat::Q8Code) ||
             (p.storage != ttnn::DataType::BFLOAT16 && p.storage != ttnn::DataType::BFLOAT8_B)) {
+            return {};
+        }
+        if (p.logical == dense::LogicalFormat::Q8Code &&
+            (p.storage != ttnn::DataType::BFLOAT8_B || p.fidelity != dense::Fidelity::HiFi4)) {
             return {};
         }
         LayerCheck& lc = seen[layer];
@@ -167,6 +172,7 @@ public:
             return std::nullopt;
         }
         const FusedLayerConfig& fc = fused_layers_.at(layer);
+        const bool is_q8 = (fc.weight_format == ops::WeightFormat::Q8Code);
         return dense::ConcurrentSharedExpert{
             .x = use_l1_ ? &*env_.buffers.ffn_x_l1 : &x_,
             .w_gate = &env_.weight(layer, kGate),
@@ -176,7 +182,10 @@ public:
             .out = use_l1_ ? &*env_.buffers.shared_y_l1 : &shared_y_,
             .m_live = 1U,
             .fidelity = fc.fidelity,
-            .weight_format = fc.weight_format};
+            .weight_format = fc.weight_format,
+            .w_gate_scales = is_q8 ? &env_.scale(layer, kGate) : nullptr,
+            .w_up_scales = is_q8 ? &env_.scale(layer, kUp) : nullptr,
+            .w_down_scales = is_q8 ? &env_.scale(layer, kDown) : nullptr};
     }
 
     void run(int layer) override {
@@ -188,6 +197,12 @@ public:
             cfg.fidelity = fc.fidelity;
             cfg.m_live = 1U;
             cfg.weight_format = fc.weight_format;
+            ops::ExpertSharedScales scales;
+            if (fc.weight_format == ops::WeightFormat::Q8Code) {
+                scales.w_gate_scales = env_.scale(layer, kGate);
+                scales.w_up_scales = env_.scale(layer, kUp);
+                scales.w_down_scales = env_.scale(layer, kDown);
+            }
             ops::expert_shared(
                 x_in,
                 env_.weight(layer, kGate),
@@ -196,7 +211,8 @@ public:
                 g_,
                 y_out,
                 cfg,
-                env_.tables.tensor("live_rows"));
+                env_.tables.tensor("live_rows"),
+                scales);
             return;
         }
         const ttnn::Tensor& gate_w = env_.weight(layer, kGate);

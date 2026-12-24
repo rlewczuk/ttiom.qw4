@@ -23,9 +23,15 @@ inline constexpr std::uint32_t kExpertSharedCoresPerBank = 2U;
 inline constexpr std::uint32_t kExpertSharedTotalCores = kExpertSharedBanks * kExpertSharedCoresPerBank;
 
 struct ExpertSharedConfig {
-    std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;  // default: HiFi4 (bf16), HiFi2 (bfp8_b)
+    std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;  // default: HiFi4 (bf16/q8), HiFi2 (bfp8_b)
     std::uint32_t m_live = 1U;                                          // active decode rows in [1, 32]
     std::optional<WeightFormat> weight_format = std::nullopt;           // inferred from w_gate dtype when unset
+};
+
+struct ExpertSharedScales {
+    std::optional<ttnn::Tensor> w_gate_scales = std::nullopt;
+    std::optional<ttnn::Tensor> w_up_scales = std::nullopt;
+    std::optional<ttnn::Tensor> w_down_scales = std::nullopt;
 };
 
 struct ExpertSharedPlan {
@@ -71,11 +77,12 @@ tt::tt_metal::ProgramDescriptor make_expert_shared_descriptor(
     const ttnn::Tensor& out,
     const ExpertSharedConfig& cfg = {},
     std::optional<ttnn::Tensor> live_rows_table = std::nullopt,
-    std::optional<std::vector<tt::tt_metal::CoreCoord>> override_cores = std::nullopt);
+    std::optional<std::vector<tt::tt_metal::CoreCoord>> override_cores = std::nullopt,
+    const ExpertSharedScales& scales = {});
 
 // Fused Shared Expert: out = fp32(down(bf16(silu(gate(x)) * up(x))) * sigmoid_accurate(shared_gate)).
 // Reads Direct16c L1 ffn_x_l1 or DRAM interleaved x; writes Direct16c L1 shared_y_l1 or DRAM interleaved out.
-// Weights are BankLocalNMajor WIDTH_SHARDED DRAM (bf16 or bfp8_b) packed via pack_bank_local_nmajor_inplace.
+// Weights are BankLocalNMajor WIDTH_SHARDED DRAM (bf16, bfp8_b, or Q8Code with per-32-K binary16 scales).
 void expert_shared(
     const ttnn::Tensor& x,
     const ttnn::Tensor& w_gate,
@@ -84,7 +91,8 @@ void expert_shared(
     const ttnn::Tensor& shared_gate,
     const ttnn::Tensor& out,
     const ExpertSharedConfig& cfg = {},
-    std::optional<ttnn::Tensor> live_rows_table = std::nullopt);
+    std::optional<ttnn::Tensor> live_rows_table = std::nullopt,
+    const ExpertSharedScales& scales = {});
 
 // Layout 2b disjoint-core concurrent op: runs MXFP4 expert_down on its 64 Spread10 cores and
 // expert_shared on 16 disjoint cores inside a single trace-safe, program-cache-safe ProgramDescriptor.
@@ -101,6 +109,7 @@ void expert_down_with_shared(
     const ttnn::Tensor& shared_out,
     const ExpertDownConfig& down_cfg = {},
     const ExpertSharedConfig& shared_cfg = {},
-    std::optional<ttnn::Tensor> live_rows_table = std::nullopt);
+    std::optional<ttnn::Tensor> live_rows_table = std::nullopt,
+    const ExpertSharedScales& shared_scales = {});
 
 }  // namespace ttiom::ops

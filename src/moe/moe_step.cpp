@@ -2190,7 +2190,10 @@ struct MoeStep::Impl {
                         .out = in.shared_expert->out,
                         .m_live = in.shared_expert->m_live,
                         .fidelity = in.shared_expert->fidelity,
-                        .weight_format = in.shared_expert->weight_format};
+                        .weight_format = in.shared_expert->weight_format,
+                        .w_gate_scales = in.shared_expert->w_gate_scales,
+                        .w_up_scales = in.shared_expert->w_up_scales,
+                        .w_down_scales = in.shared_expert->w_down_scales};
                 }
                 hot->enqueue(
                     in.layer,

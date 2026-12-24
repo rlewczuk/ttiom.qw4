@@ -2510,14 +2510,34 @@ TEST_CASE("MOE: supports_concurrent_shared gating and shared_expert forwarding t
             ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
         ttnn::Tensor shared_out =
             ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
+        const ttnn::Tensor s_gate =
+            ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
+        const ttnn::Tensor s_up =
+            ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
+        const ttnn::Tensor s_down =
+            ttnn::Tensor::from_vector(std::vector<bfloat16>(std::size_t{kDecodeRows} * kDim), dram_spec);
         const ttiom::dense::ConcurrentSharedExpert sh{
-            .x = &x, .w_gate = &x, .w_up = &x, .w_down = &x, .shared_gate = &x, .out = &shared_out, .m_live = 1U};
+            .x = &x,
+            .w_gate = &x,
+            .w_up = &x,
+            .w_down = &x,
+            .shared_gate = &x,
+            .out = &shared_out,
+            .m_live = 1U,
+            .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+            .weight_format = ttiom::ops::WeightFormat::Q8Code,
+            .w_gate_scales = &s_gate,
+            .w_up_scales = &s_up,
+            .w_down_scales = &s_down};
         rig->world.enqueues.clear();
         rig->step->hot(
             ttiom::dense::MoeDeviceInput{.layer = 0, .x = x, .chunk = 0, .variant = 1, .shared_expert = &sh});
         REQUIRE(rig->world.enqueues.size() == 1);
         CHECK(rig->world.enqueues[0].has_shared);
         CHECK(rig->world.enqueues[0].shared_out_ptr == &shared_out);
+        CHECK(rig->world.enqueues[0].shared_w_gate_scales_ptr == &s_gate);
+        CHECK(rig->world.enqueues[0].shared_w_up_scales_ptr == &s_up);
+        CHECK(rig->world.enqueues[0].shared_w_down_scales_ptr == &s_down);
 
         // Passing shared_expert on scan variant 0 throws logic_error.
         CHECK_THROWS_AS(

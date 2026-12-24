@@ -98,7 +98,10 @@ public:
              .out_ptr = &out,
              .live_rows_ptr = live_rows,
              .has_shared = shared != nullptr,
-             .shared_out_ptr = shared != nullptr ? shared->out : nullptr});
+             .shared_out_ptr = shared != nullptr ? shared->out : nullptr,
+             .shared_w_gate_scales_ptr = shared != nullptr ? shared->w_gate_scales : nullptr,
+             .shared_w_up_scales_ptr = shared != nullptr ? shared->w_up_scales : nullptr,
+             .shared_w_down_scales_ptr = shared != nullptr ? shared->w_down_scales : nullptr});
     }
 
 private:

@@ -2197,32 +2197,91 @@ TEST_SUITE("device") {
         CHECK(sg.logical == ttiom::dense::LogicalFormat::Bf16);
         CHECK(sg.storage == ttnn::DataType::BFLOAT16);
 
-        ttiom::dense::ShapeEnv senv{.device = device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
-        auto prog = rec.program(senv);
-        const ttiom::dense::Step step{
-            .mode = ttiom::dense::Mode::Decode,
-            .tokens = ids.subspan(0, 1),
-            .start_pos = 0,
-            .logits = ttiom::dense::Logits::None};
-        prog->tables({&step, 1});
-        prog->write_tables(0);
-        const auto& sh = prog->buffers().ffn_x.logical_shape();
-        const auto src = g.rows(kL, "ffn.x", 0, 1);
-        std::vector<bfloat16> v(static_cast<std::size_t>(sh[-2]) * sh[-1], bfloat16(0.0f));
-        for (std::size_t i = 0; i < std::min(v.size(), src.data.size()); ++i) {
-            v[i] = bfloat16(src.data[i]);
-        }
-        ttnn::copy_to_device(
-            ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::BFLOAT16), nullptr), prog->buffers().ffn_x);
-        prog->slots().shared_expert->run(kL);
-        finish();
-        const std::vector<float> y = t::read_floats(prog->buffers().shared_y);
-        REQUIRE(y.size() >= 2048U);
+        const auto run_layout = [&](const std::string& layout) {
+            ttiom::dense::Config run_cfg = cfg;
+            run_cfg.shared_expert_layout = layout;
+            q::RecipeOptions run_ropts;
+            run_ropts.layers = std::vector<int>{kL};
+            run_ropts.top = false;
+            run_ropts.allocate_state = false;
+            q::Recipe run_rec(gguf, run_cfg, q::Precision{true, true, true, true}, std::move(run_ropts));
+            ttiom::dense::MemoryReport run_rep;
+            run_rec.load(ctx, run_rep);
+            ttiom::dense::ShapeEnv senv{.device = device(), .R = t::kDecodeR, .config = run_cfg, .rows = 1, .step = 1};
+            auto prog = run_rec.program(senv);
+            const ttiom::dense::Step step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = ids.subspan(0, 1),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::None};
+            prog->tables({&step, 1});
+            prog->write_tables(0);
+            q::Buffers& b = prog->buffers();
+            const auto& sh = b.ffn_x.logical_shape();
+            const auto src = g.rows(kL, "ffn.x", 0, 1);
+            std::vector<bfloat16> v(static_cast<std::size_t>(sh[-2]) * sh[-1], bfloat16(0.0f));
+            for (std::size_t i = 0; i < std::min(v.size(), src.data.size()); ++i) {
+                v[i] = bfloat16(src.data[i]);
+            }
+            ttnn::copy_to_device(ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::BFLOAT16), nullptr), b.ffn_x);
+            if (b.ffn_x_l1.has_value() && (b.handoff.router_reads_l1 || b.handoff.shared_expert_reads_l1)) {
+                ttnn::to_memory_config(b.ffn_x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
+            }
+            if (b.shared_gate.has_value()) {
+                prog->slots().router->run(kL);
+            }
+            const auto conc = prog->slots().shared_expert->concurrent_shared(kL);
+            const bool scales_match =
+                conc.has_value() &&
+                conc->w_gate_scales == &run_rec.weights().scale_at(kL, "mlp.shared_expert.gate_proj.weight") &&
+                conc->w_up_scales == &run_rec.weights().scale_at(kL, "mlp.shared_expert.up_proj.weight") &&
+                conc->w_down_scales == &run_rec.weights().scale_at(kL, "mlp.shared_expert.down_proj.weight");
+            const bool reads_l1 = b.handoff.shared_expert_reads_l1;
+            const bool writes_l1 = b.handoff.shared_y_writes_l1;
+            prog->slots().shared_expert->run(kL);
+            finish();
+            std::vector<float> y =
+                (writes_l1 && b.shared_y_l1.has_value())
+                    ? t::read_floats(ttnn::to_memory_config(*b.shared_y_l1, tt::tt_metal::MemoryConfig{}))
+                    : t::read_floats(b.shared_y);
+            y.resize(2048U);
+            return std::tuple{std::move(y), conc, scales_match, reads_l1, writes_l1};
+        };
+
+        const auto [y_off, conc_off, scales_off, reads_l1_off, writes_l1_off] = run_layout("off");
+        const auto [y_fused, conc_fused, scales_fused, reads_l1_fused, writes_l1_fused] = run_layout("fused");
+        const auto [y_conc, conc_conc, scales_conc, reads_l1_conc, writes_l1_conc] = run_layout("concurrent");
+
+        // layout=off falls back to standalone q8_code_matmul (no concurrent descriptor, DRAM I/O).
+        CHECK_FALSE(conc_off.has_value());
+        CHECK_FALSE(scales_off);
+        CHECK_FALSE(reads_l1_off);
+        CHECK_FALSE(writes_l1_off);
+
+        // layout=fused dispatches through ops::expert_shared (L1 handoff, no concurrent descriptor).
+        CHECK_FALSE(conc_fused.has_value());
+        CHECK_FALSE(scales_fused);
+        CHECK(reads_l1_fused);
+        CHECK(writes_l1_fused);
+
+        // layout=concurrent populates ConcurrentSharedExpert with Q8Code + HiFi4 + all 3 scale pointers.
+        REQUIRE(conc_conc.has_value());
+        CHECK(conc_conc->weight_format == ttiom::ops::WeightFormat::Q8Code);
+        CHECK(conc_conc->fidelity == tt::tt_metal::MathFidelity::HiFi4);
+        CHECK(scales_conc);
+        CHECK(reads_l1_conc);
+        CHECK(writes_l1_conc);
+
+        // Fused Q8Code output matches standalone q8_code_matmul baseline closely and is finite/non-zero.
         bool any_nonzero = false;
         for (std::size_t i = 0; i < 2048U; ++i) {
-            CHECK(std::isfinite(y[i]));
-            any_nonzero = any_nonzero || (y[i] != 0.0f);
+            CHECK(std::isfinite(y_fused[i]));
+            any_nonzero = any_nonzero || (y_fused[i] != 0.0f);
         }
         CHECK(any_nonzero);
+        namespace bref = ttiom::test::qwen4::bfp8_ref;
+        CHECK(bref::pearson_pcc(y_fused, y_off) >= 0.9999);
+        CHECK(bref::rel_l2(y_fused, y_off) <= 5e-3);
+        CHECK(std::memcmp(y_fused.data(), y_conc.data(), y_fused.size() * sizeof(float)) == 0);
     }
 }

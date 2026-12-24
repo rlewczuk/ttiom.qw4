@@ -50,6 +50,7 @@
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 
 using namespace ttiom;
 using namespace ttiom::test::devexp;
@@ -2027,6 +2028,79 @@ TEST_SUITE("device") {
         CHECK(std::memcmp(r_ref.data(), r_conc.data(), r_ref.size() * sizeof(float)) == 0);
         // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact Layout 2b vs Layout 1 parity wanted
         CHECK(std::memcmp(s_ref.data(), s_conc.data(), s_ref.size() * sizeof(float)) == 0);
+
+        // Concurrent Layout 2b with Q8Code Shared Expert weights + scales via HotExpertFfn::enqueue.
+        const auto make_q8_weight = [&](std::uint32_t K, std::uint32_t N, std::uint32_t seed) {
+            const ops::Q8CodeMatmulPlan qplan = ops::plan_q8_code_matmul(K, N, info);
+            const ops::Q8CodeGeometry& g = qplan.geometry;
+            std::mt19937 qrng(seed);
+            std::normal_distribution<float> qdist(0.0F, 0.05F);
+            std::vector<std::uint16_t> bf16_kn(std::size_t{K} * N);
+            for (std::uint16_t& bits : bf16_kn) {
+                bits = std::bit_cast<std::uint16_t>(bfloat16(qdist(qrng)));
+            }
+            std::vector<std::byte> code_bytes(g.padded_code_bytes);
+            std::vector<std::byte> scale_bytes(g.padded_scale_bytes);
+            REQUIRE(!ops::pack_bf16_bank_local(bf16_kn, K, N, g.banks, code_bytes, scale_bytes).has_value());
+
+            std::vector<std::uint32_t> code_words(code_bytes.size() / sizeof(std::uint32_t));
+            std::memcpy(code_words.data(), code_bytes.data(), code_bytes.size());
+            const tt::tt_metal::MemoryConfig code_mc = ops::q8_code_weight_memory_config(qplan, d);
+            const tt::tt_metal::TensorSpec code_spec(
+                ttnn::Shape({1, 1, g.nt_per_bank * 32U, g.banks * K}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::BFLOAT8_B, tt::tt_metal::PageConfig(ttnn::Layout::TILE), code_mc));
+            ttnn::Tensor code_t =
+                ttnn::Tensor(tt::tt_metal::HostBuffer(std::move(code_words)), code_spec).to_device(&d, code_mc);
+
+            std::vector<std::uint16_t> scale_words(scale_bytes.size() / sizeof(std::uint16_t));
+            std::memcpy(scale_words.data(), scale_bytes.data(), scale_bytes.size());
+            const tt::tt_metal::MemoryConfig scale_mc = ops::q8_code_scale_memory_config(qplan, d);
+            const tt::tt_metal::TensorSpec scale_spec(
+                ttnn::Shape({1, 1, g.nt_per_bank, g.banks * g.kt * 32U}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::UINT16, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), scale_mc));
+            ttnn::Tensor scale_t =
+                ttnn::Tensor(tt::tt_metal::HostBuffer(std::move(scale_words)), scale_spec).to_device(&d, scale_mc);
+            return std::pair{std::move(code_t), std::move(scale_t)};
+        };
+        const auto [q8_wg, q8_sg] = make_q8_weight(2048U, 512U, 81U);
+        const auto [q8_wu, q8_su] = make_q8_weight(2048U, 512U, 82U);
+        const auto [q8_wd, q8_sd] = make_q8_weight(512U, 2048U, 83U);
+        ops::expert_shared(
+            x_dram,
+            q8_wg,
+            q8_wu,
+            q8_wd,
+            shared_gate,
+            shared_ref,
+            ops::ExpertSharedConfig{
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                .m_live = 1U,
+                .weight_format = ops::WeightFormat::Q8Code},
+            live_rows,
+            ops::ExpertSharedScales{.w_gate_scales = q8_sg, .w_up_scales = q8_su, .w_down_scales = q8_sd});
+        const HotExpertFfn::SharedExpertInput sh_q8{
+            .x = &x_dram,
+            .w_gate = &q8_wg,
+            .w_up = &q8_wu,
+            .w_down = &q8_wd,
+            .shared_gate = &shared_gate,
+            .out = &shared_conc,
+            .m_live = 1U,
+            .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+            .weight_format = ops::WeightFormat::Q8Code,
+            .w_gate_scales = &q8_sg,
+            .w_up_scales = &q8_su,
+            .w_down_scales = &q8_sd};
+        ffn.enqueue(0, layer.slots, x_dram, routed_conc, 0, 1, &live_rows, &sh_q8);
+        const std::vector<float> r_q8_conc = to_host(routed_conc);
+        const std::vector<float> s_q8_ref = to_host(shared_ref);
+        const std::vector<float> s_q8_conc = to_host(shared_conc);
+        // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact Layout 2b vs Layout 1 parity wanted
+        CHECK(std::memcmp(r_ref.data(), r_q8_conc.data(), r_ref.size() * sizeof(float)) == 0);
+        // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact Layout 2b vs Layout 1 parity wanted
+        CHECK(std::memcmp(s_q8_ref.data(), s_q8_conc.data(), s_q8_ref.size() * sizeof(float)) == 0);
 
         // Guard: scan variant (v == 0) rejects concurrent Shared Expert.
         CHECK_THROWS_AS(ffn.enqueue(0, layer.slots, x_dram, routed_conc, 0, 0, &live_rows, &sh), std::logic_error);

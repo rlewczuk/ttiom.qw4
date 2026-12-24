@@ -7504,6 +7504,101 @@ void add_expert_shared(Table& t) {
             }
         }
     }
+
+    // Q8Code (rotating weights + scales across 40 layers via capped_copies):
+    //   3 * 1,024 tiles: code = 3,145,728 B (1024 B/tile), exp = 196,608 B (64 B/tile), scale = 196,608 B (64 B/tile)
+    //   total = 3,538,944 B (3.375 MiB/layer; 135.00 MiB across 40 layers).
+    constexpr double kQ8Tiles = 3.0 * double((kH / 32U) * (kI / 32U));
+    constexpr double kQ8CodeBytes = kQ8Tiles * 1024.0;
+    constexpr double kQ8ExpBytes = kQ8Tiles * 64.0;
+    constexpr double kQ8ScaleBytes = kQ8Tiles * 64.0;
+    constexpr double kQ8TotalBytes = kQ8CodeBytes + kQ8ExpBytes + kQ8ScaleBytes;
+    for (const std::uint32_t m_live : {1U, 4U}) {
+        for (const bool l1 : {true, false}) {
+            const char* mem_tag = l1 ? "l1" : "dram";
+            const auto make = [=](ttnn::MeshDevice& d) {
+                const auto info = ttiom::ops::dense_stream_device_info(d);
+                const MemoryConfig x_mc = l1 ? ttiom::ops::gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16)
+                                             : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+                const MemoryConfig out_mc = l1 ? ttiom::ops::gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32)
+                                               : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+                const Tensor x =
+                    ttnn::zeros(ttnn::Shape({1U, 1U, R, kH}), DataType::BFLOAT16, Layout::TILE, std::ref(d), x_mc);
+                const Tensor out =
+                    ttnn::zeros(ttnn::Shape({1U, 1U, R, kH}), DataType::FLOAT32, Layout::TILE, std::ref(d), out_mc);
+                const auto gu_plan = ttiom::ops::plan_q8_code_matmul(kH, kI, info);
+                const auto dn_plan = ttiom::ops::plan_q8_code_matmul(kI, kH, info);
+                const MemoryConfig gu_w_mc = ttiom::ops::q8_code_weight_memory_config(gu_plan, d);
+                const MemoryConfig gu_s_mc = ttiom::ops::q8_code_scale_memory_config(gu_plan, d);
+                const MemoryConfig dn_w_mc = ttiom::ops::q8_code_weight_memory_config(dn_plan, d);
+                const MemoryConfig dn_s_mc = ttiom::ops::q8_code_scale_memory_config(dn_plan, d);
+                const std::uint32_t copies = capped_copies(d, 40U, kQ8TotalBytes);
+                std::vector<Tensor> wg, wu, wd, sg, su, sd;
+                wg.reserve(copies);
+                wu.reserve(copies);
+                wd.reserve(copies);
+                sg.reserve(copies);
+                su.reserve(copies);
+                sd.reserve(copies);
+                for (std::uint32_t c = 0U; c < copies; ++c) {
+                    wg.push_back(ttnn::zeros(
+                        ttnn::Shape({1U, 1U, gu_plan.geometry.nt_per_bank * 32U, gu_plan.geometry.banks * kH}),
+                        DataType::BFLOAT8_B,
+                        Layout::TILE,
+                        std::ref(d),
+                        gu_w_mc));
+                    wu.push_back(ttnn::zeros(
+                        ttnn::Shape({1U, 1U, gu_plan.geometry.nt_per_bank * 32U, gu_plan.geometry.banks * kH}),
+                        DataType::BFLOAT8_B,
+                        Layout::TILE,
+                        std::ref(d),
+                        gu_w_mc));
+                    wd.push_back(ttnn::zeros(
+                        ttnn::Shape({1U, 1U, dn_plan.geometry.nt_per_bank * 32U, dn_plan.geometry.banks * kI}),
+                        DataType::BFLOAT8_B,
+                        Layout::TILE,
+                        std::ref(d),
+                        dn_w_mc));
+                    sg.push_back(ttnn::zeros(
+                        ttnn::Shape(
+                            {1U, 1U, gu_plan.geometry.nt_per_bank, gu_plan.geometry.banks * gu_plan.geometry.kt * 32U}),
+                        DataType::UINT16,
+                        Layout::ROW_MAJOR,
+                        std::ref(d),
+                        gu_s_mc));
+                    su.push_back(ttnn::zeros(
+                        ttnn::Shape(
+                            {1U, 1U, gu_plan.geometry.nt_per_bank, gu_plan.geometry.banks * gu_plan.geometry.kt * 32U}),
+                        DataType::UINT16,
+                        Layout::ROW_MAJOR,
+                        std::ref(d),
+                        gu_s_mc));
+                    sd.push_back(ttnn::zeros(
+                        ttnn::Shape(
+                            {1U, 1U, dn_plan.geometry.nt_per_bank, dn_plan.geometry.banks * dn_plan.geometry.kt * 32U}),
+                        DataType::UINT16,
+                        Layout::ROW_MAJOR,
+                        std::ref(d),
+                        dn_s_mc));
+                }
+                const Tensor gate = zeros(d, {1U, 1U, R, 1U}, DataType::FLOAT32);
+                const Tensor live = Tensor::from_vector(
+                    std::vector<std::uint32_t>{m_live}, mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U}), &d);
+                const ttiom::ops::ExpertSharedConfig cfg{
+                    .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                    .m_live = m_live,
+                    .weight_format = ttiom::ops::WeightFormat::Q8Code};
+                const auto cursor = std::make_shared<std::size_t>(0);
+                return Case{.run = [=] {
+                    const std::size_t idx = (*cursor)++ % wg.size();
+                    const ttiom::ops::ExpertSharedScales scales{
+                        .w_gate_scales = sg[idx], .w_up_scales = su[idx], .w_down_scales = sd[idx]};
+                    ttiom::ops::expert_shared(x, wg[idx], wu[idx], wd[idx], gate, out, cfg, live, scales);
+                }};
+            };
+            t.push_back({std::format("expert_shared/q8-m{}-{}", m_live, mem_tag), 40, kQ8TotalBytes, make});
+        }
+    }
 }
 
 void add_expert_down_with_shared(Table& t) {
@@ -7603,6 +7698,141 @@ void add_expert_down_with_shared(Table& t) {
                          down_bytes + shared_bytes,
                          make});
                 }
+            }
+        }
+    }
+
+    // Q8Code Layout 2b (rotating shared weights + scales across 40 layers via capped_copies):
+    //   code = 3,145,728 B, exp = 196,608 B, scale = 196,608 B -> 3,538,944 B/layer.
+    constexpr double kQ8Tiles = 3.0 * double((kH / 32U) * (kI / 32U));
+    constexpr double kQ8SharedBytes = kQ8Tiles * (1024.0 + 64.0 + 64.0);
+    for (const std::uint32_t g : {8U, 32U}) {
+        const double down_bytes = double(g) * double(kP) * double(ttiom::ops::kExpertDownCodedPageBytes);
+        const int reps = (g == 8U) ? 40 : 20;
+        for (const std::uint32_t m_live : {1U, 4U}) {
+            for (const bool l1 : {true, false}) {
+                const char* mem_tag = l1 ? "l1" : "dram";
+                const auto make = [=](ttnn::MeshDevice& d) {
+                    const auto info = ttiom::ops::dense_stream_device_info(d);
+                    const MemoryConfig x_mc =
+                        l1 ? ttiom::ops::gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16)
+                           : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+                    const MemoryConfig out_mc =
+                        l1 ? ttiom::ops::gr_up_mix_output_l1_memory_config(info, DataType::FLOAT32)
+                           : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+                    const Tensor w_routed = ttnn::create_device_tensor(
+                        mx_spec(
+                            DataType::UINT32, Layout::ROW_MAJOR, {1U, kS, kP, ttiom::ops::kExpertDownCodedPageWords}),
+                        &d);
+                    const Tensor h = zeros(d, {1U, g, R, kI}, DataType::BFLOAT16);
+                    const std::vector<Tensor> idxs = make_idx_ring(d, g, (g == 8U) ? 8U : 4U);
+                    const Tensor routed_out =
+                        ttnn::zeros(ttnn::Shape({1U, 1U, R, kH}), DataType::FLOAT32, Layout::TILE, std::ref(d), out_mc);
+                    const Tensor x =
+                        ttnn::zeros(ttnn::Shape({1U, 1U, R, kH}), DataType::BFLOAT16, Layout::TILE, std::ref(d), x_mc);
+                    const Tensor shared_out =
+                        ttnn::zeros(ttnn::Shape({1U, 1U, R, kH}), DataType::FLOAT32, Layout::TILE, std::ref(d), out_mc);
+                    const auto gu_plan = ttiom::ops::plan_q8_code_matmul(kH, kI, info);
+                    const auto dn_plan = ttiom::ops::plan_q8_code_matmul(kI, kH, info);
+                    const MemoryConfig gu_w_mc = ttiom::ops::q8_code_weight_memory_config(gu_plan, d);
+                    const MemoryConfig gu_s_mc = ttiom::ops::q8_code_scale_memory_config(gu_plan, d);
+                    const MemoryConfig dn_w_mc = ttiom::ops::q8_code_weight_memory_config(dn_plan, d);
+                    const MemoryConfig dn_s_mc = ttiom::ops::q8_code_scale_memory_config(dn_plan, d);
+                    const std::uint32_t copies = capped_copies(d, 40U, kQ8SharedBytes);
+                    std::vector<Tensor> wg, wu, wd, sg, su, sd;
+                    wg.reserve(copies);
+                    wu.reserve(copies);
+                    wd.reserve(copies);
+                    sg.reserve(copies);
+                    su.reserve(copies);
+                    sd.reserve(copies);
+                    for (std::uint32_t c = 0U; c < copies; ++c) {
+                        wg.push_back(ttnn::zeros(
+                            ttnn::Shape({1U, 1U, gu_plan.geometry.nt_per_bank * 32U, gu_plan.geometry.banks * kH}),
+                            DataType::BFLOAT8_B,
+                            Layout::TILE,
+                            std::ref(d),
+                            gu_w_mc));
+                        wu.push_back(ttnn::zeros(
+                            ttnn::Shape({1U, 1U, gu_plan.geometry.nt_per_bank * 32U, gu_plan.geometry.banks * kH}),
+                            DataType::BFLOAT8_B,
+                            Layout::TILE,
+                            std::ref(d),
+                            gu_w_mc));
+                        wd.push_back(ttnn::zeros(
+                            ttnn::Shape({1U, 1U, dn_plan.geometry.nt_per_bank * 32U, dn_plan.geometry.banks * kI}),
+                            DataType::BFLOAT8_B,
+                            Layout::TILE,
+                            std::ref(d),
+                            dn_w_mc));
+                        sg.push_back(ttnn::zeros(
+                            ttnn::Shape(
+                                {1U,
+                                 1U,
+                                 gu_plan.geometry.nt_per_bank,
+                                 gu_plan.geometry.banks * gu_plan.geometry.kt * 32U}),
+                            DataType::UINT16,
+                            Layout::ROW_MAJOR,
+                            std::ref(d),
+                            gu_s_mc));
+                        su.push_back(ttnn::zeros(
+                            ttnn::Shape(
+                                {1U,
+                                 1U,
+                                 gu_plan.geometry.nt_per_bank,
+                                 gu_plan.geometry.banks * gu_plan.geometry.kt * 32U}),
+                            DataType::UINT16,
+                            Layout::ROW_MAJOR,
+                            std::ref(d),
+                            gu_s_mc));
+                        sd.push_back(ttnn::zeros(
+                            ttnn::Shape(
+                                {1U,
+                                 1U,
+                                 dn_plan.geometry.nt_per_bank,
+                                 dn_plan.geometry.banks * dn_plan.geometry.kt * 32U}),
+                            DataType::UINT16,
+                            Layout::ROW_MAJOR,
+                            std::ref(d),
+                            dn_s_mc));
+                    }
+                    const Tensor gate = zeros(d, {1U, 1U, R, 1U}, DataType::FLOAT32);
+                    const Tensor live = Tensor::from_vector(
+                        std::vector<std::uint32_t>{m_live}, mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U}), &d);
+                    const ttiom::ops::ExpertDownConfig down_cfg{.m_live = m_live};
+                    const ttiom::ops::ExpertSharedConfig shared_cfg{
+                        .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                        .m_live = m_live,
+                        .weight_format = ttiom::ops::WeightFormat::Q8Code};
+                    const auto step = std::make_shared<std::size_t>(0);
+                    return Case{.run = [=] {
+                        const std::size_t s = (*step)++;
+                        const Tensor& idx = idxs[s % idxs.size()];
+                        const std::size_t widx = s % wg.size();
+                        const ttiom::ops::ExpertSharedScales scales{
+                            .w_gate_scales = sg[widx], .w_up_scales = su[widx], .w_down_scales = sd[widx]};
+                        ttiom::ops::expert_down_with_shared(
+                            h,
+                            w_routed,
+                            idx,
+                            routed_out,
+                            x,
+                            wg[widx],
+                            wu[widx],
+                            wd[widx],
+                            gate,
+                            shared_out,
+                            down_cfg,
+                            shared_cfg,
+                            live,
+                            scales);
+                    }};
+                };
+                t.push_back(
+                    {std::format("expert_down_with_shared/q8-g{}-m{}-{}", g, m_live, mem_tag),
+                     reps,
+                     down_bytes + kQ8SharedBytes,
+                     make});
             }
         }
     }

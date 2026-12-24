@@ -101,6 +101,9 @@ struct ConcurrentSharedExpert {
     std::uint32_t m_live = 1U;
     std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;
     std::optional<ops::WeightFormat> weight_format = std::nullopt;
+    const ttnn::Tensor* w_gate_scales = nullptr;  // UINT16 ROW_MAJOR DRAM scales (Q8Code only)
+    const ttnn::Tensor* w_up_scales = nullptr;
+    const ttnn::Tensor* w_down_scales = nullptr;
 };
 
 struct MoeDeviceInput {  // device phases: device tensors only

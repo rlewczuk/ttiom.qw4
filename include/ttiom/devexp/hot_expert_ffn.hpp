@@ -43,6 +43,9 @@ public:
         std::uint32_t m_live = 1U;
         std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;
         std::optional<ops::WeightFormat> weight_format = std::nullopt;
+        const ttnn::Tensor* w_gate_scales = nullptr;
+        const ttnn::Tensor* w_up_scales = nullptr;
+        const ttnn::Tensor* w_down_scales = nullptr;
     };
     // Fixed buffers for the 32-row shape and for max_rows rows with shape.k picks each (max_rows:
     // dense::Config::chunk_tokens, DENSE's prefill rows; a multiple of 32), at the shape's dims (multiples of 64) and
