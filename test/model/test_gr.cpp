@@ -31,6 +31,7 @@
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/data_movement/reshape_view/reshape.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
@@ -323,8 +324,10 @@ TEST_CASE("tables at R 32: positions and the head row of a v1 step and of 3 Sess
     CHECK(s.qwen().env().gr_fused == gr().recipe->gr_fused());
     CHECK(s.qwen().env().tables.contains("live_rows"));
     CHECK(s.qwen().env().tables.contains("head_rows"));
-    CHECK(s.program->write_tables(0) == 5 + 11);
+    CHECK(s.program->write_tables(0) == 1);
     check_tables(s, 0, iota(100, 5));
+    CHECK(read(s.qwen().env().tables.tensor("qsa.windows")) == s.qwen().env().tables.host("qsa.windows", 0));
+    CHECK(read(s.qwen().env().tables.tensor("qsa.list_tails")) == s.qwen().env().tables.host("qsa.list_tails", 0));
 
     const std::vector<std::int32_t> six(6, 7), sessions{0, 0, 1, 1, 2, 2};
     const std::vector<std::int64_t> positions{10, 11, 0, 1, 500, 501};
@@ -339,8 +342,10 @@ TEST_CASE("tables at R 32: positions and the head row of a v1 step and of 3 Sess
         .modes = modes};
     s.program->tables({&rows, 1});
     CHECK(s.program->head_row() == 5);
-    CHECK(s.program->write_tables(0) == 5 + 11);
+    CHECK(s.program->write_tables(0) == 1);
     check_tables(s, 0, {10, 11, 0, 1, 500, 501});
+    CHECK(read(s.qwen().env().tables.tensor("qsa.windows")) == s.qwen().env().tables.host("qsa.windows", 0));
+    CHECK(read(s.qwen().env().tables.tensor("qsa.list_tails")) == s.qwen().env().tables.host("qsa.list_tails", 0));
 
     // The same step again: no table written, nothing allocated.
     ttiom::test::dense::expect_no_allocation(device(), [&] {
@@ -381,9 +386,10 @@ TEST_CASE("tables at R 512: a 300-row chunk and a 2-chunk sweep") {
     s.program->tables({&chunk, 1});
     CHECK(s.program->head_row() == 299);
     // positions, head_row, live_rows, the GDN stage's gdn.mask, gdn.history_in (set 0's rows) and gdn.history_out, and
-    // the QSA stage's 12 qsa.* tables but qsa.kv_start (0 at set 0).
-    CHECK(s.program->write_tables(0) == 6 + 11);
+    // the QSA stage's 12 qsa.* tables but qsa.kv_start (0 at set 0) — all collapsed into 1 contiguous slab write.
+    CHECK(s.program->write_tables(0) == 1);
     check_tables(s, 0, iota(0, 300));
+    CHECK(read(s.qwen().env().tables.tensor("gdn.mask")) == s.qwen().env().tables.host("gdn.mask", 0));
 
     const std::vector<dense::Step> sweep{
         {.mode = dense::Mode::Prefill, .tokens = tokens, .start_pos = 0, .logits = dense::Logits::None},
@@ -393,17 +399,17 @@ TEST_CASE("tables at R 512: a 300-row chunk and a 2-chunk sweep") {
          .logits = dense::Logits::Last}};
     s.program->tables(sweep);
     CHECK(s.program->head_row() == 99);
-    // Each chunk: positions, head_row, live_rows, gdn.mask and gdn.history_out (by n); gdn.history_in stays set 0's.
-    // And 10 of the 12 qsa.* tables: qsa.kv_start stays 0 and qsa.pool_from_tails stays all skip_row, while
-    // qsa.tail_rows writes the last 4 rows of each chunk into the raw-key ring.
-    CHECK(s.program->write_tables(0) == 5 + 10);
+    // Each chunk's dirty tables collapse into 1 contiguous slab write.
+    CHECK(s.program->write_tables(0) == 1);
     check_tables(s, 0, iota(0, 512));
-    CHECK(s.program->write_tables(1) == 5 + 10);
+    CHECK(read(s.qwen().env().tables.tensor("gdn.mask")) == s.qwen().env().tables.host("gdn.mask", 0));
+    CHECK(s.program->write_tables(1) == 1);
     check_tables(s, 1, iota(512, 100));
+    CHECK(read(s.qwen().env().tables.tensor("gdn.mask")) == s.qwen().env().tables.host("gdn.mask", 1));
     ttiom::test::dense::expect_no_allocation(device(), [&] {
         s.program->tables(sweep);
-        CHECK(s.program->write_tables(0) == 5 + 10);  // the tables hold chunk 1's
-        CHECK(s.program->write_tables(1) == 5 + 10);
+        CHECK(s.program->write_tables(0) == 1);  // the tables hold chunk 1's
+        CHECK(s.program->write_tables(1) == 1);
         CHECK(s.program->write_tables(1) == 0);
     });
 }
@@ -1071,13 +1077,13 @@ TEST_CASE("StepTables skip/invalidate and Program Q4_DPOS counter progression (e
     CHECK(t.contains("token_ids"));
     CHECK(t.contains("dpos.counter"));
 
-    // Standalone write_tables still skips token_ids and dpos.counter by default.
+    // Standalone write_tables still skips token_ids and dpos.counter by default, collapsing all active tables into 1.
     const std::vector<std::int32_t> tok1{42};
     const dense::Step step0{
         .mode = dense::Mode::Decode, .tokens = tok1, .start_pos = 100, .logits = dense::Logits::Last};
     s.program->tables({&step0, 1});
     std::uint64_t bytes = 0;
-    CHECK(s.program->write_tables(0, &bytes) == 15);
+    CHECK(s.program->write_tables(0, &bytes) == 1);
     CHECK(bytes > 0);
     check_tables(s, 0, {100});
 
@@ -1147,5 +1153,124 @@ TEST_CASE("StepTables skip/invalidate and Program Q4_DPOS counter progression (e
     CHECK(read(t.tensor("positions")) == want);
     want[0] = 502U;
     CHECK(read(t.tensor("dpos.counter")) == want);
+    ttnn::operations::trace::release_trace(&device(), tid);
+}
+
+TEST_CASE("StepTables batched: 1 H2D write across M_live=1/4 and (use_dpos, use_demb), no clobber, no alloc, trace") {
+    Shape s(32);
+    qwen4::StepTables& t = s.qwen().env().tables;
+
+    // 1. Steady-state decode across M_live = 1 and M_live = 4 (--spec 3) and all 4 (use_dpos, use_demb) combinations:
+    // every step issues exactly 1 contiguous H2D write, with zero per-step allocations, and never clobbers device
+    // positions/dpos.counter when use_dpos=true.
+    for (const bool use_dpos : {false, true}) {
+        for (const bool use_demb : {false, true}) {
+            for (const std::size_t m_live : {std::size_t{1}, std::size_t{4}}) {
+                CAPTURE(use_dpos);
+                CAPTURE(use_demb);
+                CAPTURE(m_live);
+                // Seed dpos when use_dpos=true so device holds 300 in positions and 301 in dpos.counter.
+                if (use_dpos) {
+                    s.program->prepare_step_inputs(
+                        {.use_demb = false, .use_dpos = true, .seed_dpos = true, .dpos_seed = 300});
+                    s.program->write_tables(0);
+                    s.program->run_dpos();
+                    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+                }
+
+                // Warm step (populates any cached slab slice view) followed by steady-state step with changing tables.
+                std::vector<std::int32_t> toks_a(m_live);
+                std::vector<std::int32_t> toks_b(m_live);
+                for (std::size_t i = 0; i < m_live; ++i) {
+                    toks_a[i] = static_cast<std::int32_t>(100 + i);
+                    toks_b[i] = static_cast<std::int32_t>(200 + i);
+                }
+                const dense::Step step_a{
+                    .mode = dense::Mode::Decode, .tokens = toks_a, .start_pos = 120, .logits = dense::Logits::Last};
+                const dense::Step step_b{
+                    .mode = dense::Mode::Decode, .tokens = toks_b, .start_pos = 124, .logits = dense::Logits::Last};
+
+                s.program->tables({&step_a, 1});
+                s.program->prepare_step_inputs(
+                    {.use_demb = use_demb, .use_dpos = use_dpos, .tokens = toks_a, .pad_token_id = 0U});
+                CHECK(s.program->write_tables(0) == 1);
+
+                ttiom::test::dense::expect_no_allocation(device(), [&] {
+                    s.program->tables({&step_b, 1});
+                    s.program->prepare_step_inputs(
+                        {.use_demb = use_demb, .use_dpos = use_dpos, .tokens = toks_b, .pad_token_id = 0U});
+                    CHECK(s.program->write_tables(0) == 1);
+                });
+
+                // Verify device contents of 1-page and multi-page tables match host, and skipped positions/dpos.counter
+                // were not clobbered by the batched slab write.
+                if (use_dpos) {
+                    std::vector<std::uint32_t> want_pos(32, 0U);
+                    want_pos[0] = 300U;
+                    std::vector<std::uint32_t> want_cnt(32, 0U);
+                    want_cnt[0] = 301U;
+                    CHECK(read(t.tensor("positions")) == want_pos);
+                    CHECK(read(t.tensor("dpos.counter")) == want_cnt);
+                } else {
+                    CHECK(read(t.tensor("positions")) == t.host("positions", 0));
+                }
+                CHECK(read(t.tensor("head_row")) == t.host("head_row", 0));
+                CHECK(read(t.tensor("live_rows")) == t.host("live_rows", 0));
+                CHECK(read(t.tensor("head_rows")) == t.host("head_rows", 0));
+                CHECK(read(t.tensor("gdn.parts")) == t.host("gdn.parts", 0));
+                CHECK(read(t.tensor("qsa.positions")) == t.host("qsa.positions", 0));
+                CHECK(read(t.tensor("qsa.windows")) == t.host("qsa.windows", 0));
+                CHECK(read(t.tensor("qsa.list_tails")) == t.host("qsa.list_tails", 0));
+                if (use_demb) {
+                    CHECK(read(t.tensor("token_ids")) == t.host("token_ids", 0));
+                }
+            }
+        }
+    }
+
+    // 2. Metal trace capture + replay across multiple steps with changing table contents (1-page and multi-page
+    // tables): trace reads fixed slab-view addresses and produces bitwise-identical outputs across steps.
+    const auto make_dst = [&](const ttnn::Shape& sh) {
+        const tt::tt_metal::TensorSpec spec(
+            sh,
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::UINT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
+        return ttnn::Tensor::from_vector(std::vector<std::uint32_t>(sh.volume(), 0U), spec, &device());
+    };
+    ttnn::Tensor pos_out = make_dst(ttnn::Shape({1, 1, 1, 32}));
+    ttnn::Tensor win_out = make_dst(ttnn::Shape({1, 1, 32, 2}));
+    ttnn::Tensor tail_out = make_dst(ttnn::Shape({1, 1, 32, 2}));
+
+    auto copy_tables = [&] {
+        ttnn::copy(ttnn::reshape(t.tensor("positions"), ttnn::Shape({1, 1, 1, 32})), pos_out);
+        ttnn::copy(ttnn::reshape(t.tensor("qsa.windows"), ttnn::Shape({1, 1, 32, 2})), win_out);
+        ttnn::copy(t.tensor("qsa.list_tails"), tail_out);
+    };
+    // Warm up program cache before trace capture.
+    copy_tables();
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+
+    const ttnn::MeshTraceId tid = ttnn::operations::trace::begin_trace_capture(&device(), ttnn::QueueId(0));
+    copy_tables();
+    ttnn::operations::trace::end_trace_capture(&device(), tid, ttnn::QueueId(0));
+
+    for (std::uint32_t step_idx = 0; step_idx < 3U; ++step_idx) {
+        const std::vector<std::int32_t> toks{static_cast<std::int32_t>(10 + step_idx), 20, 30, 40};
+        const dense::Step step{
+            .mode = dense::Mode::Decode,
+            .tokens = toks,
+            .start_pos = static_cast<std::int64_t>(400U + (step_idx * 17U)),
+            .logits = dense::Logits::Last};
+        s.program->tables({&step, 1});
+        s.program->prepare_step_inputs({.use_demb = true, .use_dpos = false, .tokens = toks, .pad_token_id = 0U});
+        CHECK(s.program->write_tables(0) == 1);
+        ttnn::operations::trace::execute_trace(&device(), tid, ttnn::QueueId(0), false);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        CHECK(read(pos_out) == t.host("positions", 0));
+        CHECK(read(win_out) == t.host("qsa.windows", 0));
+        CHECK(read(tail_out) == t.host("qsa.list_tails", 0));
+    }
     ttnn::operations::trace::release_trace(&device(), tid);
 }

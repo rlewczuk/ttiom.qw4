@@ -55,14 +55,14 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
         .shared_expert_layout = recipe.shared_expert_layout()},
     head_row_(shape.R) {
     const auto r = static_cast<std::uint32_t>(shape.R);
+    // Keep positions at slab start and token_ids at slab end (after stage tables), with dpos.counter unbatched,
+    // so every (use_dpos, use_demb) steady-state decode configuration has 1 contiguous active slab run.
     tables_.add("positions", {r});
     tables_.add("head_row", {r});
     tables_.add("live_rows", {1});
     if (shape.R == dense::kDecodeRows) {
         tables_.add("head_rows", {r});
-        tables_.add("token_ids", {1, 1, 1, r});
-        tables_.set_skip("token_ids", true);
-        tables_.add("dpos.counter", {r});
+        tables_.add("dpos.counter", {r}, /*batched=*/false);
         tables_.set_skip("dpos.counter", true);
         const tt::tt_metal::TensorSpec inc_spec(
             ttnn::Shape({1, 1, 1, r}),
@@ -76,33 +76,37 @@ Program::Program(dense::ShapeEnv& shape, Recipe& recipe) :
     }
     if (recipe.options().make_slots) {
         recipe.options().make_slots(env_, slots_);
-        return;
+    } else {
+        // The slots, one line each under their owner: a sibling replaces its line with its factory call.
+        // 007-QWEN4-35B/QWEN-STACK/GDN
+        slots_.gdn = make_gdn(env_);
+        // 007-QWEN4-35B/QWEN-STACK/QSA
+        slots_.qsa = make_qsa(env_);
+        // 007-QWEN4-35B/QWEN-STACK/ENGRAM
+        slots_.engram = make_engram_add(env_);
+        // 007-QWEN4-35B/QWEN-STACK/MOE: router
+        slots_.router = make_router(env_);
+        // 007-QWEN4-35B/QWEN-STACK/MOE: ffn_combine
+        slots_.ffn_combine = make_ffn_combine(env_);
+        // 007-QWEN4-35B/QWEN-STACK/MOE: shared_expert
+        slots_.shared_expert = make_shared_expert(env_);
+        // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_read_attn
+        slots_.gr_read_attn = make_gr_read(env_, Sublayer::attn);
+        // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_write_attn
+        slots_.gr_write_attn = make_gr_write(env_, Sublayer::attn, slots_.gr_read_attn.get());
+        // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_read_ffn
+        slots_.gr_read_ffn = make_gr_read(env_, Sublayer::ffn, slots_.gr_read_attn.get());  // shares its scratch
+        // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_write_ffn
+        slots_.gr_write_ffn = make_gr_write(env_, Sublayer::ffn, slots_.gr_read_attn.get());
+        // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: head (before final_mix so final_mix writes into head-owned head_x at R 32)
+        slots_.head = make_head(env_);
+        // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: final_mix
+        slots_.final_mix = make_final_mix(env_, slots_.gr_read_attn.get(), slots_.head->input());  // shares its scratch
     }
-    // The slots, one line each under their owner: a sibling replaces its line with its factory call.
-    // 007-QWEN4-35B/QWEN-STACK/GDN
-    slots_.gdn = make_gdn(env_);
-    // 007-QWEN4-35B/QWEN-STACK/QSA
-    slots_.qsa = make_qsa(env_);
-    // 007-QWEN4-35B/QWEN-STACK/ENGRAM
-    slots_.engram = make_engram_add(env_);
-    // 007-QWEN4-35B/QWEN-STACK/MOE: router
-    slots_.router = make_router(env_);
-    // 007-QWEN4-35B/QWEN-STACK/MOE: ffn_combine
-    slots_.ffn_combine = make_ffn_combine(env_);
-    // 007-QWEN4-35B/QWEN-STACK/MOE: shared_expert
-    slots_.shared_expert = make_shared_expert(env_);
-    // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_read_attn
-    slots_.gr_read_attn = make_gr_read(env_, Sublayer::attn);
-    // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_write_attn
-    slots_.gr_write_attn = make_gr_write(env_, Sublayer::attn, slots_.gr_read_attn.get());
-    // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_read_ffn
-    slots_.gr_read_ffn = make_gr_read(env_, Sublayer::ffn, slots_.gr_read_attn.get());  // shares its scratch
-    // 007-QWEN4-35B/QWEN-STACK/GR/STAGES: gr_write_ffn
-    slots_.gr_write_ffn = make_gr_write(env_, Sublayer::ffn, slots_.gr_read_attn.get());
-    // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: head (before final_mix so final_mix writes into head-owned head_x at R 32)
-    slots_.head = make_head(env_);
-    // 007-QWEN4-35B/QWEN-STACK/GR/HEAD: final_mix
-    slots_.final_mix = make_final_mix(env_, slots_.gr_read_attn.get(), slots_.head->input());  // shares its scratch
+    if (shape.R == dense::kDecodeRows) {
+        tables_.add("token_ids", {1, 1, 1, r});
+        tables_.set_skip("token_ids", true);
+    }
 }
 
 void Program::tables(std::span<const dense::Step> chunks) {

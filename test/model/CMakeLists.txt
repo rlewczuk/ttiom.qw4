@@ -8,6 +8,7 @@ add_executable(test_model
         test_model.cpp
         test_qwen4_config.cpp
         test_rope.cpp
+        test_step_tables_host.cpp
 )
 add_dependencies(test_model ttiom)
 target_compile_definitions(test_model
