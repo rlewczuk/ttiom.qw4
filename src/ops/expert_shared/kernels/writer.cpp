@@ -167,4 +167,6 @@ void kernel_main() {
             cb_pop_front(CB_OUT, 1U);
         }
     }
+
+    noc_async_atomic_barrier(WRITE_NOC);
 }
