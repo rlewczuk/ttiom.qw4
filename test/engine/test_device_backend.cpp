@@ -26,6 +26,7 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "dense/points.hpp"
+#include "dense/weights.hpp"
 #include "ttiom/engine/hardware_defaults.hpp"
 #include "engine/memory_ledger.hpp"
 #include "engine/probe_writer.hpp"
@@ -1026,6 +1027,73 @@ TEST_SUITE("device") {
         CHECK(id_a != id_b);
         check_store_namespace_isolation(
             ttiom::engine::detail::prompt_cache_ns(id_a, "", 2), ttiom::engine::detail::prompt_cache_ns(id_b, "", 2));
+    }
+
+    TEST_CASE(
+        "kv_identity: real dense_plan_digest for qwen4.dense_q8_codes isolates changed Q8_0 plan and preserves BF16 "
+        "hit") {
+        namespace pc = ttiom::prompt_cache;
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const auto digest_for = [](ttiom::gguf::Type src_type, bool q8_codes) {
+            ttiom::dense::MatrixRequest req;
+            req.internal_name = "layers.0.linear_attn.in_proj_qkv.weight";
+            req.family = "gdn_qkv";
+            req.sources = {{.type = src_type, .dims = {2048, 8192}}};
+            req.rows = 2048;
+            req.cols = 8192;
+            req.stream_eligible = true;
+            const ttiom::dense::MatrixConstraints c{.dram_banks = 8, .dram_cores = 110};
+            const ttiom::dense::DensePolicy pol =
+                ttiom::dense::parse_dense_policy(true, false, false, q8_codes, "", "");
+            const std::vector<ttiom::dense::MatrixPlan> plans{ttiom::dense::resolve_matrix_plan(req, pol, c)};
+            return ttiom::dense::dense_plan_digest(plans).hex();
+        };
+
+        // Q8_0 source: toggling qwen4.dense_q8_codes changes the effective plan digest -> Prompt Cache misses.
+        const std::string q8_off_dig = digest_for(ttiom::gguf::Type::Q8_0, false);
+        const std::string q8_on_dig = digest_for(ttiom::gguf::Type::Q8_0, true);
+        REQUIRE(q8_off_dig != q8_on_dig);
+        const std::string id_q8_off = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "hc,router", q8_off_dig);
+        const std::string id_q8_on = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "hc,router", q8_on_dig);
+        CHECK(id_q8_off != id_q8_on);
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_q8_off, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_q8_on, "", 2));
+
+        // BF16-only source (e.g. primary MXFP4 dense): toggling qwen4.dense_q8_codes keeps the digest and hits cache.
+        const std::string bf16_off_dig = digest_for(ttiom::gguf::Type::BF16, false);
+        const std::string bf16_on_dig = digest_for(ttiom::gguf::Type::BF16, true);
+        CHECK(bf16_off_dig == bf16_on_dig);
+        const std::string id_bf16_off = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "hc,router", bf16_off_dig);
+        const std::string id_bf16_on = ttiom::engine::kv_identity(
+            single, ttiom::moe::DeviceMode::bfp4_b, nullptr, true, false, false, "", false, "hc,router", bf16_on_dig);
+        CHECK(id_bf16_off == id_bf16_on);
+        const pc::Key ns_off = ttiom::engine::detail::prompt_cache_ns(id_bf16_off, "", 2);
+        const pc::Key ns_on = ttiom::engine::detail::prompt_cache_ns(id_bf16_on, "", 2);
+        CHECK(ns_off == ns_on);
+        std::vector<std::int32_t> tokens(512);
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            tokens[i] = static_cast<std::int32_t>(200 + i);
+        }
+        const pc::Chain chain_off(ns_off, tokens);
+        const pc::Chain chain_on(ns_on, tokens);
+        pc::Store store(ns_off, pc::Config{.host_bytes = 16ull << 20, .block_tokens = 512, .sweeper = false});
+        auto blk = store.allocate(16);
+        auto pt = store.allocate(16);
+        REQUIRE(blk);
+        REQUIRE(pt);
+        pc::Turn turn{
+            .id = "bf16-hit", .chain = &chain_off, .history_end = 512, .prompt_tokens = 512, .kv_tokens = 512};
+        turn.objects.push_back({.kind = pc::ObjectKind::block, .position = 512, .payload = std::move(*blk)});
+        turn.points.push_back({.position = 512, .kind = pc::PointKind::prompt_end});
+        turn.objects.push_back({.kind = pc::ObjectKind::point, .position = 512, .payload = std::move(*pt)});
+        REQUIRE(store.commit(std::move(turn)).id == "bf16-hit");
+        CHECK(store.lookup(chain_on).matched_tokens == 512);
     }
 
     TEST_CASE("kv_identity: prompt_cache::Store does not restore across qwen4.qsa.score_fp32=false and true") {

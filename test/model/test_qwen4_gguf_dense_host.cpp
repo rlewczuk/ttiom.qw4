@@ -3807,3 +3807,74 @@ TEST_CASE("qwen4_gguf_plan: BF16 dense_lossy per-family, combined sets, tied hea
         CHECK(md.plan.fidelity == Fidelity::HiFi2);
     }
 }
+
+TEST_CASE("qwen4_gguf_plan: Q8-GATE explicit-off BF16 parity and combined q8_codes + auto_bfp8 plan") {
+    using ttiom::dense::Fidelity;
+    using ttiom::dense::LogicalFormat;
+    using ttiom::dense::MatrixPlan;
+    using ttiom::dense::parse_dense_policy;
+
+    const ScopedFile q8_file{temp_dir() / "test_qwen4_q8_gate_q8.gguf"};
+    MiniCfg cfg;
+    cfg.fused = false;
+    cfg.linear_type = Type::Q8_0;
+    cfg.all_dense_use_linear_type = true;
+    write_mini_qwen4(q8_file.path, cfg);
+
+    const GgufSet set(q8_file.path);
+    const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+    const auto digest_of = [](const GgufUploadPlan& p) {
+        std::vector<MatrixPlan> plans;
+        plans.reserve(p.tensors.size());
+        for (const auto& t : p.tensors) {
+            plans.push_back(t.plan);
+        }
+        return ttiom::dense::dense_plan_digest(plans).hex();
+    };
+
+    // 1. Explicit dense_q8_codes=false with other precision controls disabled matches DensePolicy{} BF16 upload
+    //    bitwise (plans and digest) with zero Q8Code or Bfp8B entries.
+    ttiom::models::qwen4::GgufPlanOptions off_opts;
+    off_opts.gr_fused = true;
+    off_opts.policy = parse_dense_policy(false, false, false, false, "", "");
+    ttiom::models::qwen4::GgufPlanOptions base_opts = off_opts;
+    base_opts.policy = ttiom::dense::DensePolicy{};
+
+    const GgufUploadPlan off_plan = qwen4_gguf_plan(set, args, false, off_opts);
+    const GgufUploadPlan base_plan = qwen4_gguf_plan(set, args, false, base_opts);
+    REQUIRE(off_plan.tensors.size() == base_plan.tensors.size());
+    CHECK(digest_of(off_plan) == digest_of(base_plan));
+    for (std::size_t i = 0; i < off_plan.tensors.size(); ++i) {
+        CHECK_FALSE(off_plan.tensors[i].q8.has_value());
+        CHECK(off_plan.tensors[i].plan.logical != LogicalFormat::Q8Code);
+        CHECK(off_plan.tensors[i].plan.logical != LogicalFormat::Bfp8B);
+        CHECK(off_plan.tensors[i].dtype == base_plan.tensors[i].dtype);
+        CHECK(off_plan.tensors[i].plan.useful_bytes == base_plan.tensors[i].plan.useful_bytes);
+    }
+
+    // 2. Combined dense_q8_codes=true + dense_auto_bfp8=true activates Q8Code/HiFi4 on Q8_0 eligible families (never
+    //    demoting Q8_0 to Bfp8B), keeps protected families BF16, and separates dense_plan_digest from off.
+    ttiom::models::qwen4::GgufPlanOptions q8_only_opts = off_opts;
+    q8_only_opts.policy = parse_dense_policy(false, false, false, true, "", "");
+    ttiom::models::qwen4::GgufPlanOptions combined_opts = off_opts;
+    combined_opts.policy = parse_dense_policy(false, false, true, true, "", "");
+
+    const GgufUploadPlan q8_only_plan = qwen4_gguf_plan(set, args, false, q8_only_opts);
+    const GgufUploadPlan combined_plan = qwen4_gguf_plan(set, args, false, combined_opts);
+
+    CHECK(find_spec(combined_plan, "lm_head.weight").plan.logical == LogicalFormat::Q8Code);
+    CHECK(find_spec(combined_plan, "layers.0.linear_attn.in_proj_qkv.weight").plan.logical == LogicalFormat::Q8Code);
+    CHECK(find_spec(combined_plan, "layers.0.linear_attn.in_proj_qkv.weight").plan.fidelity == Fidelity::HiFi4);
+    CHECK(
+        find_spec(combined_plan, "layers.0.mlp.shared_expert.gate_proj.weight").plan.logical == LogicalFormat::Q8Code);
+    CHECK(find_spec(combined_plan, "layers.0.mlp.shared_expert_gate.weight").plan.logical == LogicalFormat::Bf16);
+    CHECK(find_spec(combined_plan, "layers.0.mlp.gate.weight").plan.logical == LogicalFormat::Bf16);
+
+    const std::string d_off = digest_of(off_plan);
+    const std::string d_q8 = digest_of(q8_only_plan);
+    const std::string d_comb = digest_of(combined_plan);
+    CHECK(d_off != d_q8);
+    CHECK(d_q8 == d_comb);  // Q8_0-only GGUF: auto_bfp8 leaves Q8_0 untouched.
+    CHECK(d_off != d_comb);
+}

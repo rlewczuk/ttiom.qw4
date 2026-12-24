@@ -228,6 +228,44 @@ Reference logits scored on the exact same GGUF files over `data/teacher/qwen4.id
 
 - **Note on `llama.cpp` CUDA `MXFP4` (`sm_120a`):** On `qwen4-35b-a3b-mxfp4.gguf`, `src.ref/llama.cpp` `1c67757a4` on RTX 5090 CUDA (`-ngl 99` and `-ngl 99 --cpu-moe`, which places experts in `CUDA_Host` executed by CUDA0) scored KL `0.16305` / conf. top-1 `96.28 %` vs Teacher, whereas pure CPU (`CUDA_VISIBLE_DEVICES=""`, `-ngl 0`, 44 s) on the exact same file scored KL `0.09531` / conf. top-1 `97.87 %`, matching `ttiom.qw4` (`default` `0.10095`, `cpu-repro` `0.09804`).
 
+### Q8_0 code gate and combined portable GGUF traffic (`015-QW4-PERF/WEIGHTS/Q8-GATE`)
+
+Measured `2026-12-24` (`RelWithDebInfo`, `tt-metal` `e2c005851b`, `ttiom.qw4` `1542b7d502b8` / `d72b39b455fd`; `--spec 0`, 1 Session, greedy, `qwen4.kv_format=bfp8_b`, `--cap-gib default`, `--cores 16`, manifest `data/longgate/qwen4.json` SHA-256 `5aada68740eb89e4146ab65eb71ea0d2a4b96e2d8eb06157f9876a4adac37979`). Isolated Q8 comparisons disable `qwen4.dense_auto_bfp8`, `qwen4.dense_lossy`, `qwen4.dense_lossy_fidelity`, and `qwen4.head.shortlist_rescore`; shards staged verbatim on NVMe (`ttb1` for `UD-Q4_K_XL` and `UD-Q8_K_XL`, `beha` for both arms of `ggml-org Q8_0`; primary `/v/data1/ttiom/longgate/baseline/` untouched).
+
+**Default decision: `qwen4.dense_q8_codes` stays `false` (opt-in).** All three real-GGUF FP32 oracle shapes pass `|Δ| ≤ γ_K Σ|d·q·x|` (`failures == 0`, worst `max_ratio = 7.35e-6`), and Teacher KL against each file's BF16 upload has `0` inside its paired 95% CI on all three files (`set`, `spans_all`, `8k`, `263k`). However, current Q8 kernel throughput (`23–40 GB/s`) caused `reduced-needles-agent` to exceed the 22.5-min (`1,350 s`) Long Gate job limit (`exit 124`) on both `UD-Q4_K_XL` and `ggml-org Q8_0`, and `UD-Q8_K_XL` missed 2 baseline needles at 256K (`reordered.c.needles_256k_s1 = 2`). Explicit `=true`/`=false` overrides remain supported.
+
+#### FP32 oracle bound ratios (`ttb1`, real GGUF weights, BF16 activations)
+
+| Op shape | File | `(K×N)` | `failures` | Worst `max_ratio` (`|Δ| / γ_K Σ|d·q·x|`) | `max_abs` |
+|:--|:--|:--|--:|--:|--:|
+| GDN `qkv` (`layers.0.linear_attn.in_proj_qkv.weight`) | `UD-Q4_K_XL` | `2048×8192` | `0` | `5.58908e-06` | `4.17233e-07` |
+| GDN `z` (`layers.0.linear_attn.in_proj_z.weight`) | `UD-Q4_K_XL` | `2048×4096` | `0` | `5.83064e-06` | `5.96046e-07` |
+| LM head (`output.weight`) | `Q8_0` | `2048×248320` | `0` | `5.07005e-06` | `2.98023e-07` |
+| GR (`blk.0.hc_attn_up.weight`) | `UD-Q4_K_XL` / `ggml-org Q8_0` | `256×8192` | `0` | `7.35351e-06` | `2.38419e-07` |
+
+#### Same-file BF16 vs Q8_0 comparisons & reduced Reordered Long Gate
+
+- **Shard SHA-256s:** `UD-Q4_K_XL` (`c70ce391…`, `419b9385…`), `UD-Q8_K_XL` (`fd55f4db…`, `537fac73…`), `ggml-org Q8_0` (`b03df4ac…`, `3c440901…`, `1711040e…`).
+- **Paired `dense_plan` digests (`off` → `on`) & bitwise `off` vs legacy `score` parity (7/7 score events):**
+  - `UD-Q4_K_XL` (`412` Q8 matrices): `b8191c5affe0ee0ba8ae08a51963b822` → `afc3a009c56876efd9dc10e93b1a6097` (bitwise `True`)
+  - `UD-Q8_K_XL` (`83` Q8 matrices): `b8191c5affe0ee0ba8ae08a51963b822` → `0fc921239708ef521570732ff301d859` (bitwise `True`)
+  - `ggml-org Q8_0` (`331` Q8 matrices): `3ae2d6e65b3fa7d1f67f2db9a2e960c4` → `3960e4050b69b670e8f4221db5329775` (bitwise `True`)
+- **Evidence paths:** `ttb1:/v/data1/ttiom/eval/q8-gate-r1/{ud-q4-k-xl-off,ud-q4-k-xl-on,ud-q4-k-xl-on-abe,ud-q8-k-xl-off,ud-q8-k-xl-on,sync8k-ud-q4-*,opbench.txt,primary-512k.log}`, `beha:/v/data1/ttiom/eval/q8-gate-r1/{ggml-org-q8-0-off,ggml-org-q8-0-on,ggml-org-q8-0-on-abe}`.
+
+| File (host) | `8k` ΔKL [95% CI] | `263k` ΔKL [95% CI] | `set` ΔKL [95% CI] | `256k` drift KL (`2×R`) | Reduced Reordered status |
+|:--|:--|:--|:--|:--:|:--|
+| `UD-Q4_K_XL` (`ttb1`) | `+0.00354 [−0.01955, +0.02958]` | `−0.00021 [−0.00130, +0.00079]` | `−0.00225 [−0.00703, +0.00317]` | `0.00233` (`≤ 0.04104`) | `a,b,e` **9/9 PASS** (`128k`/`256k` QSA pass; `256k` first diff tok 48 margin `0.1649`); `reduced-needles-agent` **exit 124** (1,350 s) |
+| `UD-Q8_K_XL` (`ttb1`) | `−0.00791 [−0.02702, +0.01084]` | `+0.00034 [−0.00030, +0.00100]` | `−0.00674 [−0.01767, +0.00255]` | `0.00228` (`R` uncal.) | **11/13 PASS** (`500k` smoke `0` missed, `256k` agent `100%` / `0.0 pp`, QSA pass); `256k` needles missed 2; `full-drift-cal-bf16` exceeded 46.8 GiB cap |
+| `ggml-org Q8_0` (`beha`) | `+0.00565 [−0.01522, +0.02594]` | `+0.00013 [−0.00047, +0.00077]` | `+0.00320 [−0.00035, +0.00767]` | `0.00208` (`≤ 0.01610`) | `a,b,e` **9/9 PASS** (`128k`/`256k` QSA pass; `256k` first diff tok 91 margin `0.0232`); `reduced-needles-agent` **exit 124** (1,350 s) |
+
+#### Combined `UD-Q4_K_XL` traffic (`dense_q8_codes=true` + `dense_auto_bfp8=true`), `opbench` & 8K stage timings
+
+- **Backbone useful dense traffic (`device_memory.dense_plan`, digest `5c2d0dc8e6ffdea44fea43dfd8dc5394`):** **`2,627.79 MB/token`** (target `2,621 MB/token ± 3%` = `[2,542.4, 2,699.6] MB/token`, down `−2,005.80 MB/token` / `−43.3%` from `4,633.59 MB/token` BF16; `weights` DRAM `4,636.3 → 2,664.6 MiB`). Padding: `+83.44 MB` tile, `+0.21 MB` chunk, `+10.60 MB` bank (`2,722.05 MB` total padded; `0` extra reads; protected `router`/`engram`/`qsa_indexer`/`gdn_ab`/`conv`/`norm` stay `bf16` = `121.58 MB` useful / `190.02 MB` padded).
+- **Per-family useful MB (combined):** `gdn_qkv` `566.23` (`q8`), `lm_head` `540.34` (`bfp8_b`), `gr_hc` `385.16` (`q8`, `405.80` padded), `gdn_out` `283.12` (`q8`), `gdn_z` `283.12` (`q8`), `qsa_q` `188.74` (`q8`), `shared` `141.56` (`q8`), `qsa_o` `94.37` (`q8`), `qsa_k` `11.80` (`q8`), `qsa_v` `11.80` (`q8`), protected `121.58` (`bf16`).
+- **Rotating `opbench` (`ttb1`, BF16 → Q8_0 HiFi4):** `gdn_proj` `115.7 → 818.7 µs` (`34.9 GB/s`), `head_topk` `2,065.0 → 17,182.5 µs` (`33.3 GB/s`), `qsa_proj` `86.2 → 612.4 µs` (`39.8 GB/s`), `gr_down` `15.4 → 105.6 µs` (`25.1 GB/s`), `gr_up_mix` `15.5 → 93.0 µs` (`25.4 GB/s`); standalone `q8_code_matmul` `23.3–36.5 GB/s`.
+- **8K `perf.sync_segments=true` (`UD-Q4_K_XL`):** BF16 `26.79 tok/s` (`device_a 19.537 ms, device_b 13.914 ms, device_h 2.326 ms, total 37.324 ms`) → Q8 only `9.84 tok/s` (`77.465 / 20.202 / 2.478 / 101.593 ms`) → Combined `9.74 tok/s` (`78.241 / 20.544 / 2.124 / 102.664 ms`).
+- **Primary 512K residency (`ttb1`, `qwen4-35b-a3b-mxfp4.gguf`, `context_length=524288`, `bfp8_b` KV, default config):** **`10,240` experts resident** (`failed=0`), `weights = 4,530.0 MiB` (`≤ 4,820 MiB`), `free_dram = largest_free_dram_block = 2,811.0 MiB`.
+
 ## Speculative decoding (`014-QW4-MTP`, `--spec 3`)
 
 Measured on quiet `ttb1` (2026-12-16, clean RelWithDebInfo build `37a0a007`, `tt-metal` `e2c005851b`, `--cap-gib default` ≈ 46.8 GiB, `qwen4.drafter.head_vocab=98304`, flat `hnorm`, `spec_grammar_spans=draft`; full method, quality/identity gates, A/Bs, and default decision in `docs/PERF.md` § Speculative decoding).

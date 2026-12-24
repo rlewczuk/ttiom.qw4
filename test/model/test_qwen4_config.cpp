@@ -679,6 +679,11 @@ TEST_SUITE("qwen4-config") {
         CHECK_FALSE(ignored.get_bool("qwen4.dense_stream"));
         CHECK(ignored.get_bool("qwen4.dense_reordered"));
 
+        const Config q8_off = qwen_config({"qwen4.dense_q8_codes=false"});
+        CHECK_FALSE(q8_off.get_bool("qwen4.dense_q8_codes"));
+        CHECK(q8_off.source("qwen4.dense_q8_codes") == Source::set);
+        CHECK_FALSE(dense_of(q8_off).dense_q8_codes);
+
         for (const char* bad :
              {"qwen4.dense_lossy=bogus", "qwen4.dense_lossy=gdn_z,gdn_z", "qwen4.dense_lossy=gdn_z,"}) {
             CAPTURE(bad);

@@ -970,6 +970,8 @@ TEST_SUITE("config") {
         CHECK(qwen_dense({}).dense_auto_bfp8);
         CHECK_FALSE(qwen_dense({"qwen4.dense_auto_bfp8=false"}).dense_auto_bfp8);
         CHECK_FALSE(qwen_dense({}).dense_q8_codes);
+        CHECK_FALSE(qwen_dense({"qwen4.dense_q8_codes=false"}).dense_q8_codes);
+        CHECK(qwen_dense({"qwen4.dense_q8_codes=true"}).dense_q8_codes);
         CHECK(qwen_dense({}).dense_lossy.empty());
         CHECK(qwen_dense({}).dense_lossy_fidelity.empty());
         const auto dense = qwen_dense(
