@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Sourced by scripts/quickcheck, scripts/fullcheck and scripts/qwen4-teacher: finds the
-# checkout, loads the machine values and provides the build helpers, load1, io_full60 and tool_run. Locks
+# checkout, loads the machine values and provides the build helpers, load1, io_full60,
+# ctest_skipped_tests, quickcheck_skipped_report and tool_run. Locks
 # and resets are scripts/device-run's.
 # Sets: top (this checkout), main (the main checkout, or top outside git), checkout_name, _ttiom_in_git.
 
@@ -158,4 +159,37 @@ tool_run() {
         echo "$why" >&2
     fi
     exec uv run --project "$project" "$sync" "${cmd[@]}"
+}
+
+# ctest_skipped_tests LOG...: prints the names of tests CTest reported as ***Skipped or
+# ***Not Run across the existing log files, one per line.
+ctest_skipped_tests() {
+    local f files=()
+    for f in "$@"; do
+        [ -f "$f" ] && files+=("$f")
+    done
+    [ ${#files[@]} -gt 0 ] || return 0
+    sed -nE 's/^[[:space:]]*[0-9]+\/[0-9]+[[:space:]]+Test[[:space:]]+#[0-9]+:[[:space:]]+([^[:space:]]+)[[:space:]]+\.*[[:space:]]*\*\*\*(Skipped|Not Run).*$/\1/p' "${files[@]}"
+}
+
+# quickcheck_skipped_report TOTAL TIMING LOG...: warns when any tests in LOG... were skipped
+# and prints quickcheck's PASS summary line (with the skipped count when non-zero).
+quickcheck_skipped_report() {
+    local total=$1 timing=$2; shift 2
+    local skipped=() name
+    while IFS= read -r name; do
+        [ -n "$name" ] && skipped+=("$name")
+    done < <(ctest_skipped_tests "$@")
+    local k=${#skipped[@]}
+    if [ "$k" -gt 0 ]; then
+        local names noun="tests" note=""
+        [ "$k" -eq 1 ] && noun="test"
+        names=$(printf '%s, ' "${skipped[@]}")
+        names=${names%, }
+        [ -n "${TTIOM_MODEL:-}" ] || note=" (TTIOM_MODEL is unset)"
+        echo "quickcheck: WARNING: $k $noun skipped: $names$note"
+        echo "quickcheck: PASS ($total tests, $k skipped; $timing)"
+    else
+        echo "quickcheck: PASS ($total tests; $timing)"
+    fi
 }

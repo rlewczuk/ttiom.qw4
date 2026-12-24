@@ -46,7 +46,9 @@
 # once (cmake/ttiom-test-guard.sh, --probe); each such reset is listed ("quickcheck: device hung
 # after <test>; reset before <next> ...", "quickcheck: device hung in <test> (...); reran: ...", from
 # <build>/quickcheck-device-events.log) before the FAIL or PASS line, without changing the exit
-# code. See AGENTS.md and docs/TESTING_MANUAL.md § Test duration, § Test disk writes.
+# code. Skipped tests (CTest ***Skipped / ***Not Run in <build>/quickcheck-{host,device}.log)
+# are warned before the PASS line and counted in it, without changing the exit code.
+# See AGENTS.md and docs/TESTING_MANUAL.md § Test duration, § Test disk writes.
 
 set -uo pipefail
 here=$(dirname "$(realpath "$0")")
@@ -190,4 +192,5 @@ slow=$(awk -F'\t' '$1 > 10' "$times" 2>/dev/null | sort -rn)
 # The bytes the tests wrote (docs/TESTING_MANUAL.md § Test disk writes).
 "$here/test-writes" "$writes" | tee -a "$log"
 show_events
-echo "quickcheck: PASS ($((n_host + n_device)) tests; $(times))"
+quickcheck_skipped_report "$((n_host + n_device))" "$(times)" \
+    "$build/quickcheck-host.log" "$build/quickcheck-device.log" | tee -a "$log"

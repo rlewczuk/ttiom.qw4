@@ -35,12 +35,11 @@ Machine paths are CMake cache options and environment variables of the same name
 
 | Name | Holds | CMake type |
 |---|---|---|
-| `TTIOM_MODEL_DIR` | the Model Directory | PATH |
+| `TTIOM_MODEL` | portable qwen4exp GGUF file or shard | FILEPATH |
 | `TTIOM_DATA_DIR` | large fixtures and outputs; their owners make the subdirectories (`refdata-qwen4/`, `teacher-qwen4/`, `calibration-qwen4/`, `traces/`, `expert-packs-qwen4/`, `eval/`) | PATH |
 | `TTIOM_LOCK_DIR` | `device.lock` and `ram.lock` (§ Shared machine) | PATH |
 | `TTIOM_DEVICE_RESET` | the device reset command | FILEPATH |
 | `TTIOM_QWEN4_CHECKPOINT_DIR` | Qwen4-35B-A3B's bf16 checkpoint (its tokenizer files: `tiktoken.model`, `tokenizer_config.json`, `tokenization_qwen4.py`) | PATH |
-| `TTIOM_QWEN4_MODEL_DIR` | Qwen4-35B-A3B's Model Directory, built by `ttiom-convert build` from `TTIOM_QWEN4_CHECKPOINT_DIR` | PATH |
 | `TTIOM_QWEN4_EXPERT_STATS_DIR` | Qwen4-35B-A3B's expert statistics (`manifest.json`, `layer-LL.safetensors`), which `ttiom-convert build` reads for its MXFP4 Coded Pack (`--expert-stats-dir` overrides it) | environment only |
 | `TTIOM_QWEN4_UNSLOTH_DIR` | Unsloth's `Qwen4-35B-A3B-GGUF` directory: `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf` (with the Drafter layer `blk.40.*`) and `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (the MTP-only Drafter), the `model_qwen4_drafter_unsloth` and `qwen4_engine_drafter` inputs | PATH |
 | `TTIOM_BUN` | bun, for the opt-in OR compliance test (`server_or_compliance`, which runs the vendored `third_party/openresponses`) | FILEPATH |
@@ -59,7 +58,7 @@ A git-ignored `CMakeUserPresets.json` can set the cache options, e.g. for an IDE
       "name": "local",
       "inherits": "default",
       "cacheVariables": {
-        "TTIOM_MODEL_DIR": "<model-dir>",
+        "TTIOM_MODEL": "<model-gguf>",
         "TTIOM_LOCK_DIR": "<lock-dir>",
         "TTIOM_DEVICE_RESET": "<reset-command>"
       }
