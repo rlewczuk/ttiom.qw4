@@ -93,15 +93,18 @@ struct Options {
     int sessions = 1, slot = 0, position = 0;  // the measured Session: its slot and its first Decode position
     int verify_rows = 0;
     std::int64_t context = ttiom::dense::Config{}.context_length;
-    bool zero_engram = false, jump = false;             // jump: --position-fill jump
-    bool gr_deferred_norm = false;                      // --gr-deferred-norm
-    bool qsa_fused = false;                             // --qsa-fused
-    bool qsa_score_fp32 = false;                        // --qsa-score-fp32
-    std::optional<std::string> gdn_fuse{};              // --gdn-fuse <val>; nullopt: Config default
-    bool dense_q8_codes = false;                        // --dense-q8-codes
-    bool fused_experts = true;                          // --fused-experts / --no-fused-experts
-    bool router_fused = true;                           // --router-fused / --no-router-fused
-    std::optional<std::string> shared_expert_layout{};  // --shared-expert-layout <off|fused|concurrent>
+    bool zero_engram = false, jump = false;                         // jump: --position-fill jump
+    bool gr_deferred_norm = false;                                  // --gr-deferred-norm
+    bool qsa_fused = false;                                         // --qsa-fused
+    bool qsa_score_fp32 = false;                                    // --qsa-score-fp32
+    std::optional<std::string> gdn_fuse{};                          // --gdn-fuse <val>; nullopt: Config default
+    bool dense_stream = ttiom::dense::Config{}.dense_stream;        // --dense-stream / --no-dense-stream
+    bool dense_reordered = ttiom::dense::Config{}.dense_reordered;  // --dense-reordered / --no-dense-reordered
+    bool dense_auto_bfp8 = ttiom::dense::Config{}.dense_auto_bfp8;  // --dense-auto-bfp8 / --no-dense-auto-bfp8
+    bool dense_q8_codes = false;                                    // --dense-q8-codes
+    bool fused_experts = true;                                      // --fused-experts / --no-fused-experts
+    bool router_fused = true;                                       // --router-fused / --no-router-fused
+    std::optional<std::string> shared_expert_layout{};              // --shared-expert-layout <off|fused|concurrent>
 };
 
 Options options;
@@ -216,6 +219,24 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
         } else if (a.starts_with("--gdn-fuse=")) {
             const std::string v = a.substr(std::string_view("--gdn-fuse=").size());
             options.gdn_fuse = (v == "none" || v == "\"\"") ? "" : v;
+            args_seen.push_back(a);
+        } else if (a == "--dense-stream") {
+            options.dense_stream = true;
+            args_seen.push_back(a);
+        } else if (a == "--no-dense-stream") {
+            options.dense_stream = false;
+            args_seen.push_back(a);
+        } else if (a == "--dense-reordered") {
+            options.dense_reordered = true;
+            args_seen.push_back(a);
+        } else if (a == "--no-dense-reordered") {
+            options.dense_reordered = false;
+            args_seen.push_back(a);
+        } else if (a == "--dense-auto-bfp8") {
+            options.dense_auto_bfp8 = true;
+            args_seen.push_back(a);
+        } else if (a == "--no-dense-auto-bfp8") {
+            options.dense_auto_bfp8 = false;
             args_seen.push_back(a);
         } else if (a == "--dense-q8-codes") {
             options.dense_q8_codes = true;
@@ -389,6 +410,9 @@ tp::TargetOptions target_options() {
         .qsa_fused = options.qsa_fused,
         .qsa_score_fp32 = options.qsa_score_fp32,
         .gdn_fuse = options.gdn_fuse,
+        .dense_stream = options.dense_stream,
+        .dense_reordered = options.dense_reordered,
+        .dense_auto_bfp8 = options.dense_auto_bfp8,
         .dense_q8_codes = options.dense_q8_codes,
         .fused_experts = options.fused_experts,
         .router_fused = options.router_fused,
@@ -1296,6 +1320,9 @@ int main(int argc, char** argv) {
             {"qsa_fused", options.qsa_fused},
             {"qsa_score_fp32", options.qsa_score_fp32},
             {"gdn_fuse", options.gdn_fuse.value_or(ttiom::dense::Config{}.gdn_fuse)},
+            {"dense_stream", options.dense_stream},
+            {"dense_reordered", options.dense_reordered},
+            {"dense_auto_bfp8", options.dense_auto_bfp8},
             {"dense_q8_codes", options.dense_q8_codes},
             {"router_fused", options.router_fused},
             {"profiler", options.profiler},

@@ -3943,3 +3943,151 @@ TEST_CASE("qwen4_gguf_plan: Q8-GATE explicit-off BF16 parity and combined q8_cod
     CHECK(d_q8 == d_comb);  // Q8_0-only GGUF: auto_bfp8 leaves Q8_0 untouched.
     CHECK(d_off != d_comb);
 }
+
+TEST_CASE("qwen4_gguf_plan: WEIGHTS-SWEEP combined toggle matrix across all six file source families") {
+    using ttiom::dense::Fidelity;
+    using ttiom::dense::LogicalFormat;
+    using ttiom::dense::MatrixPlan;
+    using ttiom::dense::parse_dense_policy;
+
+    const auto digest_of = [](const GgufUploadPlan& p) {
+        std::vector<MatrixPlan> plans;
+        plans.reserve(p.tensors.size());
+        for (const auto& t : p.tensors) {
+            plans.push_back(t.plan);
+        }
+        return ttiom::dense::dense_plan_digest(plans).hex();
+    };
+
+    const auto check_protected_unchanged = [](const GgufUploadPlan& p) {
+        for (const auto& t : p.tensors) {
+            if (t.plan.family == "router" || t.plan.family == "engram" || t.plan.family == "qsa_indexer" ||
+                t.plan.family == "gdn_ab" || t.plan.family == "norm" || t.plan.family == "conv" ||
+                t.plan.family == "mtp") {
+                CHECK(t.plan.logical != LogicalFormat::Bfp8B);
+                CHECK(t.plan.logical != LogicalFormat::Q8Code);
+            }
+        }
+    };
+
+    // 1. BF16 dense (primary MXFP4 GGUF): auto_bfp8 and q8_codes leave BF16 unchanged; dense_lossy activates BF16 only.
+    {
+        const ScopedFile f{temp_dir() / "test_qwen4_ws_bf16.gguf"};
+        MiniCfg cfg;
+        cfg.fused = false;
+        cfg.linear_type = Type::BF16;
+        cfg.all_dense_use_linear_type = true;
+        write_mini_qwen4(f.path, cfg);
+
+        const GgufSet set(f.path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.gr_fused = true;
+
+        opts.policy = parse_dense_policy(false, false, false, false, "", "");
+        const GgufUploadPlan p_off = qwen4_gguf_plan(set, args, false, opts);
+
+        opts.policy = parse_dense_policy(true, false, true, false, "", "");
+        const GgufUploadPlan p_def = qwen4_gguf_plan(set, args, false, opts);
+
+        opts.policy = parse_dense_policy(true, false, true, true, "", "");
+        const GgufUploadPlan p_q8 = qwen4_gguf_plan(set, args, false, opts);
+
+        opts.policy = parse_dense_policy(true, false, true, false, "lm_head,shared", "lm_head=lofi");
+        const GgufUploadPlan p_lossy = qwen4_gguf_plan(set, args, false, opts);
+
+        CHECK(find_spec(p_def, "lm_head.weight").plan.logical == LogicalFormat::Bf16);
+        CHECK(digest_of(p_def) == digest_of(p_q8));
+        CHECK(find_spec(p_lossy, "lm_head.weight").plan.logical == LogicalFormat::Bfp8B);
+        CHECK(find_spec(p_lossy, "lm_head.weight").plan.fidelity == Fidelity::LoFi);
+        CHECK(find_spec(p_lossy, "layers.0.mlp.shared_expert.gate_proj.weight").plan.logical == LogicalFormat::Q8Code);
+        CHECK(find_spec(p_lossy, "layers.0.mlp.shared_expert.gate_proj.weight").plan.fidelity == Fidelity::HiFi4);
+        CHECK(digest_of(p_def) != digest_of(p_lossy));
+        check_protected_unchanged(p_off);
+        check_protected_unchanged(p_def);
+        check_protected_unchanged(p_lossy);
+    }
+
+    // 2. Q6_K and Q4_K dense (UD-Q4_K_XL / UD-Q6_K_XL): auto_bfp8 promotes eligible tensors to Bfp8B; q8_codes leaves
+    //    K-quants on Bfp8B; protected families remain unchanged.
+    for (const Type t : {Type::Q6_K, Type::Q4_K}) {
+        const ScopedFile f{temp_dir() / ("test_qwen4_ws_kquant_" + std::to_string(static_cast<int>(t)) + ".gguf")};
+        MiniCfg cfg;
+        cfg.fused = false;
+        cfg.linear_type = t;
+        cfg.all_dense_use_linear_type = true;
+        write_mini_qwen4(f.path, cfg);
+
+        const GgufSet set(f.path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.gr_fused = true;
+
+        opts.policy = parse_dense_policy(false, false, false, false, "", "");
+        const GgufUploadPlan p_off = qwen4_gguf_plan(set, args, false, opts);
+
+        opts.policy = parse_dense_policy(true, false, true, false, "", "");
+        const GgufUploadPlan p_def = qwen4_gguf_plan(set, args, false, opts);
+
+        opts.policy = parse_dense_policy(true, false, true, true, "", "");
+        const GgufUploadPlan p_q8 = qwen4_gguf_plan(set, args, false, opts);
+
+        CHECK(find_spec(p_off, "lm_head.weight").plan.logical == LogicalFormat::Bf16);
+        CHECK(find_spec(p_def, "lm_head.weight").plan.logical == LogicalFormat::Bfp8B);
+        CHECK(find_spec(p_q8, "lm_head.weight").plan.logical == LogicalFormat::Bfp8B);
+        CHECK(digest_of(p_off) != digest_of(p_def));
+        CHECK(digest_of(p_def) == digest_of(p_q8));
+        check_protected_unchanged(p_def);
+        check_protected_unchanged(p_q8);
+    }
+
+    // 3. IQ4_XS dense (UD-IQ4_XS I-quant tensors): auto_bfp8 and q8_codes never expand to I-quants.
+    {
+        const ScopedFile f{temp_dir() / "test_qwen4_ws_iq4xs.gguf"};
+        MiniCfg cfg;
+        cfg.fused = false;
+        cfg.linear_type = Type::IQ4_XS;
+        cfg.all_dense_use_linear_type = true;
+        write_mini_qwen4(f.path, cfg);
+
+        const GgufSet set(f.path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.gr_fused = true;
+        opts.policy = parse_dense_policy(true, true, true, true, "", "");
+        const GgufUploadPlan p = qwen4_gguf_plan(set, args, false, opts);
+
+        CHECK(find_spec(p, "lm_head.weight").plan.logical == LogicalFormat::Bf16);
+        CHECK(find_spec(p, "layers.0.linear_attn.in_proj_qkv.weight").plan.logical == LogicalFormat::Bf16);
+        check_protected_unchanged(p);
+    }
+
+    // 4. Q8_0 dense (UD-Q8_K_XL / ggml-org Q8_0): combined default keeps BF16; q8_codes=true selects Q8Code/HiFi4;
+    //    protected families stay unchanged across all combinations.
+    {
+        const ScopedFile f{temp_dir() / "test_qwen4_ws_q8.gguf"};
+        MiniCfg cfg;
+        cfg.fused = false;
+        cfg.linear_type = Type::Q8_0;
+        cfg.all_dense_use_linear_type = true;
+        write_mini_qwen4(f.path, cfg);
+
+        const GgufSet set(f.path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+        ttiom::models::qwen4::GgufPlanOptions opts;
+        opts.gr_fused = true;
+
+        opts.policy = parse_dense_policy(true, false, true, false, "", "");
+        const GgufUploadPlan p_def = qwen4_gguf_plan(set, args, false, opts);
+
+        opts.policy = parse_dense_policy(true, true, true, true, "", "");
+        const GgufUploadPlan p_q8_reord = qwen4_gguf_plan(set, args, false, opts);
+
+        CHECK(find_spec(p_def, "lm_head.weight").plan.logical == LogicalFormat::Bf16);
+        CHECK(find_spec(p_q8_reord, "lm_head.weight").plan.logical == LogicalFormat::Q8Code);
+        CHECK(find_spec(p_q8_reord, "lm_head.weight").plan.fidelity == Fidelity::HiFi4);
+        CHECK(digest_of(p_def) != digest_of(p_q8_reord));
+        check_protected_unchanged(p_def);
+        check_protected_unchanged(p_q8_reord);
+    }
+}

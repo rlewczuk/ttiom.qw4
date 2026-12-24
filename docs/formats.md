@@ -383,6 +383,53 @@ When any routed expert tensor in the GGUF is non-`MXFP4` (e.g. `Q8_0`, `Q6_K`, `
 - **Fused GR down (K-sharded)**: the fused `down_inject`/final-down matrix stores code `[1, 1, N_packed, K]` `BFLOAT8_B` TILE `WIDTH_SHARDED` DRAM (the existing `gr_down_weight_memory_config` shape) in `pack_gr_down_inplace` `[nt, kt]` K-sharded page order, and a scale partner `[1, 1, N_packed / 32, K]` `UINT16` ROW_MAJOR `WIDTH_SHARDED` DRAM (shard `{N_packed / 32, K / banks}`) holding one 32-word strip per local code tile in the same `[nt, kt]` order. The original binary16 `d` is stored; `gr_down` applies its 1/4 factor after widening, and codes are never pre-folded or cast through BF16.
 - **Sizes**: `q8_code_geometry(k, n, banks)` and `q8_code_checked_bytes(k, n, banks, code_bytes, scale_bytes)` validate every chunk and report useful vs padded tiles/bytes. Useful traffic is `1,088 + 64 = 1,152 B` per 1,024 weights = **`1.125 B/weight` (`9.0 bpw`)**, before padding. `pack_q8_0_bank_local` packs raw GGML `block_q8_0` (`34 B`: fp16 `d` + 32 int8 `q`) blocks preserving file values; `pack_bf16_bank_local` is the numeric opt-in BF16 carrier (`amax/127`, RNE); `Q8CodeReader` decodes packed chunks on the host. Zero padding (padding bank slots, GR inject gaps, head tails) is deterministic, and a non-representable group falls back to the matrix's stored legacy producer/plan rather than clamping `-128`.
 
+### Dense weight upload policy and byte accounting
+
+Measured defaults for Qwen4-35B-A3B (`015-QW4-PERF/WEIGHTS/WEIGHTS-SWEEP`; `docs/engine.md` § Configuration, `docs/BENCHMARKS.md` § Portable GGUF dense sweep):
+
+| Config key | Default | Scope / Effect |
+|:--|:--|:--|
+| `qwen4.dense_stream` | `true` | Routes eligible standalone whole-tile dense projections through `ttiom::ops::dense_stream` on `BankLocalNMajor` weights (Exact order by default for mixer sites; `false` restores legacy `ds::Linear`/`ttnn::matmul` bitwise) |
+| `qwen4.dense_reordered` | `false` | Opt-in Reordered K-order for the five `STREAM-REST` standalone families (`ple.kv_proj` under `engram_fused=true` or `ple.key_proj`/`ple.value_proj` under `engram_fused=false`, unfused `q_proj`, unfused `*input_mix_weight_up`, Drafter `mtp.fc_*`); kept `false` after reduced Reordered Long Gate missed 1 needle in `smoke-needles-500k` (`12/13`) |
+| `qwen4.dense_auto_bfp8` | `true` | Automatically packs eligible pre-quantized dense sources (`Q6_K`, `Q5_K`, `Q4_K`, `MXFP4`) into `bfp8_b` from FP32 at existing fidelity, leaving protected families (`router`, `engram`, `qsa_indexer`, `gdn_ab`, `norm`, `conv`, `mtp`), `Q8_0`, `BF16`/`F16`/`F32`, and I-quants unchanged |
+| `qwen4.dense_q8_codes` | `false` | Opt-in exact `Q8Code` (`BFLOAT8_B` code + binary16 scale, `HiFi4`) for eligible `Q8_0` dense sources (`docs/BENCHMARKS.md` § Q8_0 code gate) |
+| `qwen4.dense_lossy` / `qwen4.dense_lossy_fidelity` | `""` / `""` | Opt-in Numeric BF16 dense families and fidelity overrides; both remain off by default (`docs/perf/exp/261223-LOSSY-DENSE.md`) |
+
+Backbone (excluding `mtp.*` and Drafter `layers.40.*`) logical useful bytes vs tile, chunk, and bank padding (`device_memory.dense_plan`, `0` extra reads on all six files). On `main@b8528b4d` / `HEAD`, `qwen4.engram_fused=true` replaces separate `ple.key_proj` + `ple.value_proj` with `ple.kv_proj` (`809` backbone matrices; primary default digest **`4427788f1e7e9022cce21fdbabe671ef`** with identical byte totals `4,633.59` useful / `4,748.81` padded MB/tok and `4,530.0 MiB` `weights`). Setting `qwen4.engram_fused=false` (`810` backbone matrices) reproduces the pre-`ENGRAM-WIRE` `weights-sweep-r1` campaign digests listed below:
+
+| File / Plan | Digest (`engram_fused=false`; `HEAD` default) | Useful MB/tok | Tile pad MB | Chunk pad MB | Bank pad MB | Total padded MB/tok | Device `weights` |
+|:--|:--|--:|--:|--:|--:|--:|--:|
+| Primary MXFP4 (`default`) | `3ae2d6e6…` (`HEAD`: `4427788f1e7e9022cce21fdbabe671ef`) | 4,633.59 | +99.49 | +0.40 | +15.33 | 4,748.81 | 4,530.0 MiB |
+| `UD-Q4_K_XL` (`all-off`) | `afbe808b43d1877496b353c10de84d53` | 4,633.59 | +99.49 | +0.40 | +15.33 | 4,748.81 | 4,636.3 MiB |
+| `UD-Q4_K_XL` (`default`, `auto_bfp8`) | `9eac8d270fa106ad1c5ffedea494aa32` | **4,156.81** (−476.77) | +99.50 | +0.21 | +10.60 | 4,267.12 | 4,138.1 MiB |
+| `UD-Q4_K_XL` (`q8_codes + auto_bfp8`) | `5c2d0dc8e6ffdea44fea43dfd8dc5394` | **2,627.79** (−2,005.80) | +83.44 | +0.21 | +10.60 | 2,722.05 | 2,664.6 MiB |
+| `UD-IQ4_XS` (`default`, `auto_bfp8`) | `0f852739948aef56517e94899c909446` | **3,291.74** (−1,341.85) | +99.49 | +0.21 | +10.60 | 3,402.05 | 3,313.1 MiB |
+| `UD-Q6_K_XL` (`default`) | `b8191c5affe0ee0ba8ae08a51963b822` | 4,633.59 | +99.49 | +0.40 | +15.33 | 4,748.81 | 4,636.3 MiB |
+| `UD-Q8_K_XL` (`default`) | `b8191c5affe0ee0ba8ae08a51963b822` | 4,633.59 | +99.49 | +0.40 | +15.33 | 4,748.81 | 4,636.3 MiB |
+| `ggml-org Q8_0` (`default`) | `3ae2d6e6…` (`HEAD`: `4427788f1e7e9022cce21fdbabe671ef`) | 4,633.59 | +99.49 | +0.40 | +15.33 | 4,748.81 | 4,530.0 MiB |
+
+Per-family backbone useful vs padded byte breakdown (`uv run --project python python -m ttiom.perf.weights_sweep --dump-plan <engine.stderr.jsonl>`; `0.00 MB` extra reads in all families; `engram` has `5` matrices under `engram_fused=true` / `6` under `engram_fused=false` with identical bytes):
+
+| Family | Matrices | Primary / `Q8_0` / `Q6_K` / `Q8_K` useful / padded MB (pad breakdown) | `UD-Q4_K_XL` `def` useful / padded MB | `UD-IQ4_XS` `def` useful / padded MB | `UD-Q4_K_XL` `q8+auto` useful / padded MB |
+|:--|--:|:--|--:|--:|--:|
+| `gdn_qkv` | 30 | `1,006.63` / `1,006.63` | `1,006.63` / `1,006.63` | `534.77` / `534.77` | `566.23` / `566.23` |
+| `lm_head` | 1 | `1,017.12` / `1,027.60` (`+0.39` chunk, `+10.09` bank) | `540.34` / `545.91` | `540.34` / `545.91` | `540.34` / `545.91` |
+| `gr_hc` | 162 | `684.72` / `721.42` (`+36.70` tile) | `684.72` / `721.42` | `527.43` / `564.13` | `385.16` / `405.80` |
+| `gdn_out` | 30 | `503.32` / `503.32` | `503.32` / `503.32` | `503.32` / `503.32` | `283.12` / `283.12` |
+| `gdn_z` | 30 | `503.32` / `503.32` | `503.32` / `503.32` | `267.39` / `267.39` | `283.12` / `283.12` |
+| `qsa_q` | 10 | `335.54` / `335.54` | `335.54` / `335.54` | `335.54` / `335.54` | `188.74` / `188.74` |
+| `shared` | 120 | `251.66` / `251.66` | `251.66` / `251.66` | `251.66` / `251.66` | `141.56` / `141.56` |
+| `qsa_o` | 10 | `167.77` / `167.77` | `167.77` / `167.77` | `167.77` / `167.77` | `94.37` / `94.37` |
+| `router` | 80 | `42.11` / `47.19` (`+5.08` tile) | `42.11` / `47.19` | `42.11` / `47.19` | `42.11` / `47.19` |
+| `engram` | 5 (6) | `42.06` / `44.04` (`+1.98` tile) | `42.06` / `44.04` | `42.06` / `44.04` | `42.06` / `44.04` |
+| `qsa_indexer` | 30 | `26.22` / `31.62` (`+0.16` tile, `+5.24` bank) | `26.22` / `31.62` | `26.22` / `31.62` | `26.22` / `31.62` |
+| `qsa_k` | 10 | `20.97` / `20.97` | `20.97` / `20.97` | `20.97` / `20.97` | `11.80` / `11.80` |
+| `qsa_v` | 10 | `20.97` / `20.97` | `20.97` / `20.97` | `20.97` / `20.97` | `11.80` / `11.80` |
+| `gdn_ab` | 120 | `7.87` / `7.99` (`+0.12` tile) | `7.87` / `7.99` | `7.87` / `7.99` | `7.87` / `7.99` |
+| `conv` | 30 | `1.97` / `15.73` (`+13.76` tile) | `1.97` / `15.73` | `1.97` / `15.73` | `1.97` / `15.73` |
+| `norm` | 131 | `1.35` / `43.04` (`+41.70` tile) | `1.35` / `43.04` | `1.35` / `43.04` | `1.35` / `43.04` |
+| **Backbone total** | **809 (810)** | **`4,633.59` / `4,748.81`** | **`4,156.81` / `4,267.12`** | **`3,291.74` / `3,402.05`** | **`2,627.79` / `2,722.05`** |
+
 ## Usage Profile
 
 The shipped profile (`usage-profile.shipped`) and the engine's `usage-profile.learned` live outside the GGUF weights as separate local files (`placement.profile.shipped` defaults to `<dir-of-model>/usage-profile.shipped`, optional with uniform-heat fallback when absent; `placement.profile.learned` defaults to `~/.cache/ttiom/<model-stem>.usage-profile.learned`). Both share one format: a 128-byte header, then one count per (layer, expert).

@@ -266,6 +266,108 @@ Measured `2026-12-24` (`RelWithDebInfo`, `tt-metal` `e2c005851b`, `ttiom.qw4` `1
 - **8K `perf.sync_segments=true` (`UD-Q4_K_XL`):** BF16 `26.79 tok/s` (`device_a 19.537 ms, device_b 13.914 ms, device_h 2.326 ms, total 37.324 ms`) → Q8 only `9.84 tok/s` (`77.465 / 20.202 / 2.478 / 101.593 ms`) → Combined `9.74 tok/s` (`78.241 / 20.544 / 2.124 / 102.664 ms`).
 - **Primary 512K residency (`ttb1`, `qwen4-35b-a3b-mxfp4.gguf`, `context_length=524288`, `bfp8_b` KV, default config):** **`10,240` experts resident** (`failed=0`), `weights = 4,530.0 MiB` (`≤ 4,820 MiB`), `free_dram = largest_free_dram_block = 2,811.0 MiB`.
 
+### Portable GGUF dense sweep, six-file matrix, and 512K soak (`015-QW4-PERF/WEIGHTS/WEIGHTS-SWEEP`)
+
+Measured `2026-12-24` (`RelWithDebInfo`, `tt-metal` `e2c005851b`, `main@b8528b4d` / `WEIGHTS-SWEEP` vs pre-WEIGHTS `before` `f2f2a055` = `b8c94633^`, parent of `DENSE-PLAN`; `--spec 0`, 1 Session, greedy, `qwen4.kv_format=bfp8_b`, `--cap-gib default`, `--cores 16`). The `weights-sweep-r1` measurement campaign ran on the pre-`ENGRAM-WIRE` branch baseline (`810` backbone matrices, separate `ple.key_proj`/`ple.value_proj`); rebasing onto `main@b8528b4d` (`ENGRAM-WIRE`, `qwen4.engram_fused=true` default) fuses `ple.key_proj` + `ple.value_proj` into `ple.kv_proj` (`809` backbone matrices, primary default digest `4427788f1e7e9022cce21fdbabe671ef`, identical `4,633.59 MB` useful / `4,748.81 MB` padded / `4,530.0 MiB` `weights`).
+- **Host conditions & artifact locations:**
+  - `ttb1` (`AMD Ryzen 9 9950X` 16c, `60.4 GiB`, PCIe Gen4 x4, Host Cache locked; `abba-8k` `load1 0.25–1.61`; `speed-8k-primary` `load1 0.36→8.38`, `io full avg60 4.27→8.33`, NVMe `49–50 °C`, cold cache): paired `before`/`after` comparisons, primary speed/crossover, bitwise parity, `dense_reordered` gate, startup, and 512K soak in `ttb1:/v/data1/ttiom/eval/weights-sweep-r1/`.
+  - `beha` (`AMD Ryzen 9 9950X` 16c, `186 GiB`, GGUF shards staged verbatim on NVMe): independent six-file 8K decode + paired Teacher KL (`all-off` vs `default`, both arms on the same host) in `beha:/v/data1/ttiom/eval/weights-sweep-r1/`.
+
+#### Default toggles, bitwise parity, and `qwen4.dense_reordered` gate
+
+- **Active defaults:** `qwen4.dense_stream=true`, `qwen4.dense_reordered=false`, `qwen4.dense_auto_bfp8=true`, `qwen4.dense_q8_codes=false`, `qwen4.dense_lossy=""`, `qwen4.dense_lossy_fidelity=""` (both BF16 opt-in full Long Gate reports linked in `docs/perf/exp/261223-LOSSY-DENSE.md`).
+- **Bitwise parity (`ttb1`, `reproducible=true`):**
+  - `weights-sweep-r1/parity/` (`before` `f2f2a055` vs matched legacy non-WEIGHTS config `qsa.fused=false, router.fused=false, shared_expert.layout=off, moe.fast_path=false`, 64-token `score` `s1` + `placement.trace`): matched **`63/63` raw score logits** and **`160/160` non-tick trace expert-pick records** bitwise for both `dense_stream=false` and Exact streaming (`dense_stream=true, dense_reordered=false`).
+  - Live `HEAD` parity (`ttb1`, `reproducible=true, moe.reproducible_tier=host, moe.host_fill=false`, 64-token `score` + 16-token greedy `generate` + `placement.trace`): `dense_stream=false` vs Exact streaming (`dense_stream=true, dense_reordered=false`) matched **`63/63` raw score logits**, **`16/16` generated tokens**, and **`800/800` non-tick trace expert-pick records** bitwise.
+- **Reduced Reordered Long Gate for `qwen4.dense_reordered=true` (`ttb1`, baseline `9fc39965225d-e64ad2bb`, manifest `5aada687…`, `lg-reordered/`):** **12/13 passed, 1 failed (`verdict: fail`)** — `reduced-long` (8K/263K/set CIs, 256K drift KL, 128K/256K QSA) and `reduced-needles-agent` (256K needles & agentic) passed, while `smoke-needles-500k` failed (`reordered.c.smoke_500k_needles = 1` vs `== 0`). Per `WEIGHTS/plan.md` Q2, `qwen4.dense_reordered` stays `false` by default (keeping `ple.kv_proj`/`ple.k`/`ple.v` `Interleaved` by default) and remains opt-in.
+
+#### Primary speed, 3-round 8K A/B crossover, non-regression, and startup (`ttb1`)
+
+| Workload / Check | `before` (`f2f2a055`) | `after` (`weights-sweep-r1`) | Delta / Ratio | Gate |
+|:--|:--|--:|--:|:--|
+| Primary 8K `--spec 0` (`speed-8k-primary`, 3 cold runs) | 35.13 tok/s (`abba` A) | **47.56 tok/s** (p50 `20.99 ms`, p90 `21.13 ms`, 100 % Hot) | **+35.46 %** (`noise 0.06 %`) | **PASS** (beyond noise; 2.10× REBASELINE `22.64`) |
+| Primary 8K prefill (`abba-8k`, 3 rounds × 4 runs) | 2,025.6 tok/s | **2,051.5 tok/s** (`TTFT 4.00 s`) | **+1.29 %** (`noise 0.46 %`) | **PASS** (≥ −2 %) |
+| Primary 256K `--spec 0` (`speed-256k-primary`, 3 cold runs) | — (REBASELINE `21.00`) | **45.16 tok/s** (p50 `22.12 ms`, prefill `1,855.5 tok/s`, 100 % Hot) | 2.15× REBASELINE | Recorded |
+| Primary 500K `--spec 0` (`speed-500k-primary`, cold) | — (REBASELINE `19.47`) | **44.63 tok/s** (p50 `22.38 ms`, prefill `1,572.8 tok/s`, 100 % Hot) | 2.29× REBASELINE | Recorded |
+| Non-regression: `--spec 3` (Variant C MTP, 8K) | 52.61 tok/s (prefill `2,011.2`) | **61.81 tok/s** (prefill `2,048.6`) | **+17.49 %** (prefill `+1.86 %`) | **PASS** (≥ −2 %) |
+| Non-regression: `batch-speed` 2 Sessions (`--spec 0`) | 62.72 tok/s (`TTFT 1.0 s`) | **81.47 tok/s** (`TTFT 1.0 s`) | **+29.89 %** | **PASS** (≥ −2 %) |
+| Non-regression: `batch-speed` 4 Sessions (`--spec 0`) | 95.78 tok/s (`TTFT 1.8 s`) | **117.56 tok/s** (`TTFT 1.7 s`) | **+22.74 %** (`TTFT −5.6 %`) | **PASS** (≥ −2 %) |
+| Startup load time: Primary MXFP4 (`abba-8k`, 6 runs/arm) | 8,614.4 ms | **8,860.2 ms** | **1.029×** | **PASS** (≤ 1.10×) |
+| Startup load time: `UD-Q4_K_XL` (NVMe staged) | 11,442.7 ms | **10,917.8 ms** | **0.954×** | **PASS** (≤ 1.10×) |
+
+#### 512K primary 1,000-token residency soak (`ttb1`, `soak-512k/`)
+
+`context_length=524,288`, `fill-522240.prompt.json`, `max_tokens=1,000`, `qwen4.kv_format=bfp8_b`, `spec=0`:
+- **Residency & memory:** `cache_slots = resident_experts = 10,240`, `weights = 4,530.0 MiB` (`4,750,082,048 B ≤ 4,820 MiB`), `free_dram = largest_free_dram_block = 2,809.5 MiB` (`2,945,941,504 B`), `kv = 5,680.9 MiB`, host `memory_ledger.cap = 50,251,243,520 B` (`47,923.3 MiB` / `46.80 GiB`, `cap_source=mem_available`).
+- **Stability:** `1,000` decode tokens completed (`finish_reason=length`, `44.66 tok/s`), **`0` placement changes** (after the one-time `10,240`-expert fill during prefill; `decode.ssd_promotion_bytes=0`, `decode.host_picks=0`, `decode.offline_picks=0`), **`0` evictions**, **`0` allocation/promotion failures** (`weights_sweep.check_soak`: 5/5 PASS).
+
+#### Six-file 8K decode, dense plans, byte targets, and paired Teacher KL (`beha`)
+
+All six files loaded and decoded 256 tokens at 8K (`beha`, shards staged verbatim on NVMe; `UD-Q4_K_XL` also ran 256K: `prefill 852.9 tok/s`, `decode 27.32 tok/s` vs REBASELINE `17.95 tok/s`). Paired Teacher KL compares `default` (`dense_stream=true, dense_auto_bfp8=true`) against `all-off` (`dense_stream=false, dense_auto_bfp8=false`) over 4,995 positions (64-token blocks, 4,000 bootstrap resamples, 95 % CI). Per-family useful vs padded byte breakdowns for every plan are tabulated in `docs/formats.md` § Dense weight upload policy (digests below are `engram_fused=false` `810`-matrix campaign digests; `HEAD` default `engram_fused=true` yields `809` backbone matrices with primary digest `4427788f1e7e9022cce21fdbabe671ef` and identical byte totals):
+
+| File (shard 1 SHA-256 prefix) | 8K decode `def` (tok/s) | Campaign digest (`useful` / `padded` MB/tok) | `all-off` KL | `default` KL | Paired ΔKL [95 % CI] | Paired Δconf. top-1 [95 % CI] |
+|:--|:--|--:|--:|--:|:--|:--|
+| Primary MXFP4 (`e64ad2bb`) | 47.56 (`ttb1`) | `3ae2d6e6…` (`4,633.59` / `4,748.81`) | 0.09718 | 0.09718 | `+0.00000 [+0.00000, +0.00000]` | `+0.00 pp [+0.00, +0.00]` |
+| `UD-Q4_K_XL` (`c70ce391`) | 28.02 | `9eac8d27…` (**`4,156.81`** / `4,267.12`) | 0.06889 | 0.06919 | `+0.00030 [−0.00577, +0.00631]` | `−0.06 pp [−0.44, +0.34]` |
+| `UD-IQ4_XS` (`513d029c`) | 28.62 | `0f852739…` (**`3,291.74`** / `3,402.05`) | 0.08204 | 0.08489 | `+0.00284 [−0.00282, +0.00930]` | `+0.11 pp [−0.27, +0.52]` |
+| `UD-Q6_K_XL` (`078773c0`) | 27.69 | `b8191c5a…` (`4,633.59` / `4,748.81`) | 0.05094 | 0.04677 | `−0.00416 [−0.00829, −0.00036]` | `+0.00 pp [−0.40, +0.37]` |
+| `UD-Q8_K_XL` (`fd55f4db`) | 27.92 | `b8191c5a…` (`4,633.59` / `4,748.81`) | 0.04236 | 0.04457 | `+0.00221 [−0.00025, +0.00509]` | `−0.09 pp [−0.36, +0.17]` |
+| `ggml-org Q8_0` (`b03df4ac`) | 27.95 | `3ae2d6e6…` (`4,633.59` / `4,748.81`) | 0.05104 | 0.05092 | `−0.00011 [−0.00409, +0.00355]` | `−0.09 pp [−0.29, +0.11]` |
+
+- **Byte targets (`weights_sweep.check_byte_targets`, 3/3 PASS):** `AUTO-BFP8` saves **`476.77 MB/tok`** on `UD-Q4_K_XL` (`−0.05 %` vs `477 ± 2 %`) and **`1,341.85 MB/tok`** on `UD-IQ4_XS` (`−0.01 %` vs `1,342 ± 2 %`); combined `dense_q8_codes=true + dense_auto_bfp8=true` on `UD-Q4_K_XL` uses **`2,627.79 MB/tok`** (`+0.26 %` vs `2,621 ± 3 %`, digest `5c2d0dc8e6ffdea44fea43dfd8dc5394`).
+- **Quality gate:** zero deterioration beyond 95 % CI on all six files (`UD-Q6_K_XL` improves KL by `−0.00416`).
+
+#### Exact commands (`weights-sweep-r1`)
+
+```sh
+# 1. Repeatable combined runner, dense_plan dumper, and bundle verifier:
+uv run --project python python -m ttiom.perf.weights_sweep \
+  --model "$TTIOM_MODEL" --before-bin /v/data1/tmp/ws-before-f2f2a055/build/ttiom \
+  --fill-256k /v/data1/ttiom/eval/fills/fill-260096.prompt.json \
+  --fill-512k /v/data1/ttiom/eval/fills/fill-522240.prompt.json \
+  --out /v/data1/ttiom/eval/weights-sweep-r1
+uv run --project python python -m ttiom.perf.weights_sweep --dump-plan <engine.stderr.jsonl>
+uv run --project python python -m ttiom.perf.weights_sweep --check <bundle-dir>
+
+# 2. 3-round 8K A/B crossover, 8K/256K/500K speed, --spec 3, and 2S/4S batch-speed (ttb1):
+uv run --project python ttiom-eval abba --kind speed --model "$TTIOM_MODEL" --spec 0 --cold \
+  --rounds 3 --cores 16 --cap-gib default --a-engine "$BEFORE_BIN" --b-engine build/ttiom \
+  --timeout 1350 --out "$OUT/abba-8k"
+uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --spec 0 --cold --runs 3 \
+  --cores 16 --cap-gib default --timeout 1350 --out "$OUT/speed-8k-primary"
+uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --spec 0 --cold --runs 3 \
+  --cores 16 --cap-gib default --set context_length=262144 --ids "$FILL_256K" --timeout 1350 --out "$OUT/speed-256k-primary"
+uv run --project python ttiom-eval speed --model "$TTIOM_MODEL" --spec 0 --cold --runs 3 \
+  --cores 16 --cap-gib default --set context_length=524288 --ids "$FILL_512K" --timeout 1350 --out "$OUT/speed-500k-primary"
+uv run --project python ttiom-eval speed --model "$TTIOM_MTP_MODEL" --spec 3 --cold --runs 3 \
+  --cores 16 --cap-gib default --timeout 1350 --out "$OUT/nonreg-spec3-after"
+uv run --project python ttiom-eval batch-speed --model "$TTIOM_MODEL" --spec 0 --sessions 2,4 \
+  --cores 16 --cap-gib default --timeout 1350 --out "$OUT/nonreg-batch-after"
+
+# 3. Reduced Reordered Long Gate (ttb1):
+uv run --project python ttiom-eval longgate --level reduced --class reordered \
+  --model "$TTIOM_MODEL" --set qwen4.dense_reordered=true --out "$OUT/lg-reordered"
+
+# 4. 512K 1,000-token residency soak (ttb1):
+scripts/device-run --device --ram --timeout 1350 -- build/ttiom --model "$TTIOM_MODEL" \
+  --set context_length=524288 --set qwen4.kv_format=bfp8_b --set spec=0 \
+  --set placement.profile.shipped_only=true --set prompt_cache.host.mib=0 \
+  < "$SOAK_512K_REQ" > "$OUT/soak-512k/engine.stdout.jsonl" 2> "$OUT/soak-512k/engine.stderr.jsonl"
+
+# 5. Six-file paired Teacher KL (beha; default vs all-off against teacher-qwen4/set):
+uv run --project python ttiom-eval quality --model "$MODEL" --configs default --teacher-set set \
+  --out "$OUT/qual-<tag>-def"
+uv run --project python ttiom-eval quality --model "$MODEL" --configs default --teacher-set set \
+  --set qwen4.dense_stream=false --set qwen4.dense_auto_bfp8=false --out "$OUT/qual-<tag>-off"
+uv run --project python python -c 'import sys; from ttiom.quality.paired import pair; from ttiom.quality.rows import read_rows; print(pair(read_rows(sys.argv[1]), read_rows(sys.argv[2]), read_rows(sys.argv[3])))' \
+  /v/data1/ttiom/teacher-qwen4/set/teacher.tsv "$OUT/qual-<tag>-def/default/run.tsv" "$OUT/qual-<tag>-off/default/run.tsv"
+
+# 6. Bitwise parity (ttb1, reproducible=true, 64-token score + 16-token greedy + placement.trace):
+scripts/device-run --device --ram --timeout 600 -- build/ttiom --model "$TTIOM_MODEL" \
+  --set reproducible=true --set moe.reproducible_tier=host --set moe.host_fill=false \
+  --set placement.trace="$OUT/parity/trace.jsonl" --set qwen4.dense_stream=false < "$PARITY_REQ"
+```
+
 ## Speculative decoding (`014-QW4-MTP`, `--spec 3`)
 
 Measured on quiet `ttb1` (2026-12-16, clean RelWithDebInfo build `37a0a007`, `tt-metal` `e2c005851b`, `--cap-gib default` ≈ 46.8 GiB, `qwen4.drafter.head_vocab=98304`, flat `hnorm`, `spec_grammar_spans=draft`; full method, quality/identity gates, A/Bs, and default decision in `docs/PERF.md` § Speculative decoding).

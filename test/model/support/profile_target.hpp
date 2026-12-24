@@ -89,17 +89,20 @@ struct TargetOptions {
     std::int64_t context = 0;
     int verify_rows = 0;
     bool zero_engram = false;
-    bool jump = false;                                  // --position-fill jump
-    bool gr_deferred_norm = false;                      // --gr-deferred-norm
-    bool qsa_fused = false;                             // --qsa-fused
-    bool qsa_score_fp32 = false;                        // --qsa-score-fp32
-    std::optional<std::string> gdn_fuse{};              // --gdn-fuse <val>; nullopt: Config default
-    bool dense_q8_codes = false;                        // --dense-q8-codes
-    bool fused_experts = true;                          // --fused-experts / --no-fused-experts
-    bool router_fused = true;                           // --router-fused / --no-router-fused
-    std::optional<std::string> shared_expert_layout{};  // --shared-expert-layout <off|fused|concurrent>
-    std::filesystem::path out{};                        // the run directory, for a target's own files
-    ttiom::perf::Breakdown* breakdown = nullptr;        // for a target's MoE hook that times itself (null: none)
+    bool jump = false;                                              // --position-fill jump
+    bool gr_deferred_norm = false;                                  // --gr-deferred-norm
+    bool qsa_fused = false;                                         // --qsa-fused
+    bool qsa_score_fp32 = false;                                    // --qsa-score-fp32
+    std::optional<std::string> gdn_fuse{};                          // --gdn-fuse <val>; nullopt: Config default
+    bool dense_stream = ttiom::dense::Config{}.dense_stream;        // --dense-stream / --no-dense-stream
+    bool dense_reordered = ttiom::dense::Config{}.dense_reordered;  // --dense-reordered / --no-dense-reordered
+    bool dense_auto_bfp8 = ttiom::dense::Config{}.dense_auto_bfp8;  // --dense-auto-bfp8 / --no-dense-auto-bfp8
+    bool dense_q8_codes = false;                                    // --dense-q8-codes
+    bool fused_experts = true;                                      // --fused-experts / --no-fused-experts
+    bool router_fused = true;                                       // --router-fused / --no-router-fused
+    std::optional<std::string> shared_expert_layout{};              // --shared-expert-layout <off|fused|concurrent>
+    std::filesystem::path out{};                                    // the run directory, for a target's own files
+    ttiom::perf::Breakdown* breakdown = nullptr;  // for a target's MoE hook that times itself (null: none)
 };
 
 class Qwen4Target {

@@ -2228,3 +2228,42 @@ Measured 2026-12-24 on `ttb1` (MXFP4 GGUF `/v/data1/models/qwen4-35b-a3b-gguf/qw
 | Engine decode `perf_writes.p` (`--spec 3`, 180–263 verify cycles) | ~14–17 (~12–15 backbone `StepTables::write` + 2 `eligibility[40]` writes) | **3.00** (1 batched backbone `StepTables::write` + 2 `eligibility[40]` writes in `MoeStep::drafter_step_begin`) | `ttiom-eval spec-identity --spec 3` (`specK`) |
 | Engine prefill `perf_writes.p` (steady-state chunk) | 15–17 | **1.00** | `ttiom-eval repro` (`r2`) |
 
+## Portable GGUF dense streaming and stage sweep (`015-QW4-PERF/WEIGHTS/WEIGHTS-SWEEP`)
+
+Measured `2026-12-24` on `ttb1` (`tt-metal` `e2c005851b`, primary MXFP4 GGUF `/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf`, `qwen4.kv_format=bfp8_b`, `--spec 0`, default toggles: `dense_stream=true`, `dense_reordered=false`, `dense_auto_bfp8=true`, `dense_q8_codes=false`, `dense_lossy=""`, `gr.fused=true`, `qsa.fused=true`, `gdn_fuse=proj,gates,norm`, `router.fused=true`, `shared_expert.layout=concurrent`, `moe.fast_path=true`, `engram_fused=true` on `main@b8528b4d` / `HEAD`; the `weights-sweep-r1` campaign ran on the pre-`ENGRAM-WIRE` branch baseline with separate `ple.key_proj`/`ple.value_proj`). Repeatable verifier: `uv run --project python python -m ttiom.perf.weights_sweep`.
+
+### Standalone dense site inventory and sibling fusions
+
+| Family / Site | Shape (`K×N`) | Default dispatch | Sibling fusion / Unfused fallback | Rotating `opbench` (legacy `today` → `dense_stream`) |
+|:--|:--|:--|:--|:--|
+| GDN `in_proj_qkv` | `2048×8192` | Fused (`ops::gdn_proj`, `gdn_fuse ∋ proj`) | Unfused (`gdn_fuse=""`): `dense_stream` Exact `BankOrder` | `77.2 µs` (`434.5 GB/s`) → `72.0 µs` (`466.0 GB/s` L1x) / `78.7 µs` (`426.3 GB/s`) |
+| GDN `in_proj_z` | `2048×4096` | Fused (`ops::gdn_proj`, `gdn_fuse ∋ proj`) | Unfused (`gdn_fuse=""`): `dense_stream` Exact `BankOrder` | `41.6 µs` (`402.9 GB/s`) → `37.2 µs` (`451.2 GB/s` L1x) / `44.4 µs` (`377.6 GB/s`) |
+| GDN `out_proj` | `4096×2048` | Standalone `dense_stream` Exact `BankOrder` (L1 `norm`) | `dense_stream=false`: legacy `ds::Linear` | `44.1 µs` (`380.5 GB/s`) → `43.9 µs` (`382.6 GB/s` `ds-w2`) |
+| QSA `q_proj` | `2048×8192` | Fused (`ops::qsa_proj`, `qsa.fused=true`) | Unfused (`qsa.fused=false`): `dense_stream` (`dense_reordered=true`), else legacy | `90.0 µs` (`372.8 GB/s`) → `85.6 µs` (`392.2 GB/s` Reordered) |
+| QSA `o_proj` | `4096×2048` | Standalone `dense_stream` Exact `BankOrder` | `dense_stream=false`: legacy `ds::Linear` | `53.1 µs` (`315.8 GB/s`) → `52.6 µs` (`318.8 GB/s` `ds-w2`) |
+| GR `input_mix_weight_up` | `256×8192` | Fused (`ops::gr_up_mix`, `gr.fused=true`) | Unfused (`gr.fused=false`): `dense_stream` (`dense_reordered=true`), else legacy | `19.0 µs` (`220.8 GB/s`) → `17.2 µs` (`243.2 GB/s` Reordered) |
+| Engram `ple.kv_proj` | `2048×10240` | Fused weight (`engram_fused=true`), legacy `Interleaved` (`dense_reordered=false` gate) | Opt-in `dense_reordered=true`: `dense_stream` Reordered `BankOrder`; replaces `ple.key_proj` + `ple.value_proj` | Covered by `ple.key_proj` + `ple.value_proj` (`engram_fused=true` joins K+V into one matmul + `ops::engram_add`) |
+| Engram `ple.key_proj` | `2048×8192` | Unfused (`engram_fused=false`) legacy `Interleaved` (`dense_reordered=false` gate) | Opt-in `dense_reordered=true`: `dense_stream` Reordered `BankOrder` | `89.9 µs` (`373.4 GB/s`) → `80.4 µs` (`417.4 GB/s` Reordered) |
+| Engram `ple.value_proj` | `2048×2048` | Unfused (`engram_fused=false`) legacy `Interleaved` (`dense_reordered=false` gate) | Opt-in `dense_reordered=true`: `dense_stream` Reordered `BankOrder` | `39.6 µs` (`212.1 GB/s`) → `30.1 µs` (`279.0 GB/s` Reordered) |
+| Drafter `mtp.fc_embedding`, `mtp.fc_hidden` | `2048×2048` | Legacy `Interleaved` (`dense_reordered=false` gate, when `hc` in `qwen4.fp32`) | Opt-in `dense_reordered=true`: `dense_stream` Reordered `BankOrder` | Covered by `qwen4_drafter_stage` (`reordered_only = true` in `dense_stream_table.hpp`) |
+| Shared Expert (`gate`/`up`/`down`) | `2048×512` / `512×2048` | Fused (`ops::expert_down_with_shared` / `expert_shared`) | `shared_expert.layout=off`: legacy `WidthSharded` | — (fused with Hot Experts in `device_b`) |
+| LM Head (`lm_head.weight`) | `2048×248320` | Fused (`ops::head_topk`, 1 op) | — | `2,400.9 µs` (`423.6 GB/s`) |
+
+Every rotating `opbench` site matches or beats legacy `today` (zero regressions), and all wide sites (`gdn_qkv`, `gdn_z`, `gdn_out`, `qsa_q`, `ple_key`, `lm_head`) exceed **`380 GB/s`** useful DRAM bandwidth (`382.6–466.0 GB/s`).
+
+### 8K `segment_profile_qwen4` vs `REBASELINE` (`P1`)
+
+Measured on `ttb1` (`build/test/perf/test_segment_profile --tracy --model "$TTIOM_MODEL" --mode step --segments all --context 131072 --position 8192 --position-fill jump --qsa-fused`, raw run `ttb1:/v/data1/ttiom/eval/weights-sweep-r1/stage-8k-def`):
+
+| Group | `REBASELINE` Ops | `REBASELINE` 8K ms | `WEIGHTS-SWEEP` Ops | `WEIGHTS-SWEEP` Device + Gap ms | Total ms (Share) | Δ vs `REBASELINE` |
+|:--|--:|--:|--:|--:|--:|--:|
+| **GR** | 1,520 | 14.066 | 242 | 3.461 + 0.324 | **3.785** (17.2 %) | **−73.1 %** |
+| **MoE** | 1,320 | 12.475 | 160 | 4.754 + 0.568 | **5.322** (24.2 %) | **−57.3 %** |
+| **GDN** | 420 | 8.018 | 90 | 5.744 + 0.535 | **6.279** (28.5 %) | **−21.7 %** |
+| **QSA** | 1,210 | 7.125 | 80 | 3.484 + 0.465 | **3.949** (17.9 %) | **−44.6 %** |
+| **head** | 17 | 2.524 | 1 | 2.129 + 0.016 | **2.146** (9.7 %) | **−15.0 %** |
+| **other** | 215 | 1.824 | 52 | 0.512 + 0.032 | **0.545** (2.5 %) | **−70.1 %** |
+| **Total (`Σ device + Σ gap`)** | **4,702** | **46.033** | **625** | **20.084 + 1.941** | **22.025** | **−52.2 %** |
+
+- **Summed wide stages (`GR + GDN + QSA + head`):** `31.733 ms → 16.159 ms` (**−49.1 %**, well beyond the −20 % target; `GDN + QSA` alone `15.143 ms → 10.228 ms`, **−32.5 %**). Profiled step wall median: **`22.269 ms`** (best `22.247 ms`, 0 dropped markers).
+

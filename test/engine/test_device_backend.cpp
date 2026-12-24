@@ -1137,6 +1137,78 @@ TEST_SUITE("device") {
         CHECK(store.lookup(chain_on).matched_tokens == 512);
     }
 
+    TEST_CASE(
+        "kv_identity: prompt_cache::Store separates all-off, combined default, and q8+auto_bfp8 dense plans on mixed "
+        "GGUF") {
+        const ttiom::test::TempDir tmp;
+        const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));
+
+        const auto digest_for = [](bool stream, bool reordered, bool auto_bfp8, bool q8_codes) {
+            const ttiom::dense::MatrixConstraints c{.dram_banks = 8, .dram_cores = 110};
+            const ttiom::dense::DensePolicy pol =
+                ttiom::dense::parse_dense_policy(stream, reordered, auto_bfp8, q8_codes, "", "");
+
+            ttiom::dense::MatrixRequest head;
+            head.internal_name = "lm_head.weight";
+            head.family = "lm_head";
+            head.sources = {{.type = ttiom::gguf::Type::Q6_K, .dims = {2048, 248320}}};
+            head.rows = 2048;
+            head.cols = 248320;
+            head.stream_eligible = false;
+
+            ttiom::dense::MatrixRequest qkv;
+            qkv.internal_name = "layers.0.linear_attn.in_proj_qkv.weight";
+            qkv.family = "gdn_qkv";
+            qkv.sources = {{.type = ttiom::gguf::Type::Q8_0, .dims = {2048, 8192}}};
+            qkv.rows = 2048;
+            qkv.cols = 8192;
+            qkv.stream_eligible = true;
+
+            const std::vector<ttiom::dense::MatrixPlan> plans{
+                ttiom::dense::resolve_matrix_plan(head, pol, c),
+                ttiom::dense::resolve_matrix_plan(qkv, pol, c),
+            };
+            return ttiom::dense::dense_plan_digest(plans).hex();
+        };
+
+        const std::string d_all_off = digest_for(false, false, false, false);
+        const std::string d_default = digest_for(true, false, true, false);
+        const std::string d_q8_comb = digest_for(true, false, true, true);
+        REQUIRE(d_all_off != d_default);
+        REQUIRE(d_default != d_q8_comb);
+        REQUIRE(d_all_off != d_q8_comb);
+
+        const auto id_of = [&](const std::string& dig) {
+            return ttiom::engine::kv_identity(
+                single,
+                ttiom::moe::DeviceMode::bfp4_b,
+                nullptr,
+                true,
+                false,
+                true,
+                "",
+                true,
+                "hc,qsa,indexer,router",
+                dig);
+        };
+        const std::string id_off = id_of(d_all_off);
+        const std::string id_def = id_of(d_default);
+        const std::string id_q8 = id_of(d_q8_comb);
+        CHECK(id_off != id_def);
+        CHECK(id_def != id_q8);
+        CHECK(id_off != id_q8);
+
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_off, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_def, "", 2));
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_def, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_q8, "", 2));
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_off, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_q8, "", 2));
+    }
+
     TEST_CASE("kv_identity: prompt_cache::Store does not restore across qwen4.qsa.score_fp32=false and true") {
         const ttiom::test::TempDir tmp;
         const GgufSet single(ttiom::test::engine::write_mini_gguf(tmp.path("single.gguf")));

@@ -233,6 +233,15 @@ FullStack::FullStack(const FullStackOptions& o) {
     if (o.engram_fused.has_value()) {
         config_.engram_fused = *o.engram_fused;
     }
+    if (o.dense_stream.has_value()) {
+        config_.dense_stream = *o.dense_stream;
+    }
+    if (o.dense_reordered.has_value()) {
+        config_.dense_reordered = *o.dense_reordered;
+    }
+    if (o.dense_auto_bfp8.has_value()) {
+        config_.dense_auto_bfp8 = *o.dense_auto_bfp8;
+    }
     config_.dense_q8_codes = o.dense_q8_codes;
     if (o.moe_fused_experts.has_value()) {
         config_.moe_fused_experts = *o.moe_fused_experts;
