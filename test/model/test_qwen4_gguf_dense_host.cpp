@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
+#include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -27,12 +29,14 @@
 #include "support/temp_dir.hpp"
 #include "test_paths.hpp"
 #include "ttiom/engine/device_backend.hpp"
+#include "ttiom/loader/card.hpp"
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/gguf_dequant.hpp"
 #include "ttiom/loader/gguf_set.hpp"
 #include "ttiom/moe/drafter_experts.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gr_down.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 #include "ttiom/ops/qsa_proj.hpp"
 
 namespace {
@@ -4089,5 +4093,756 @@ TEST_CASE("qwen4_gguf_plan: WEIGHTS-SWEEP combined toggle matrix across all six 
         CHECK(digest_of(p_def) != digest_of(p_q8_reord));
         check_protected_unchanged(p_def);
         check_protected_unchanged(p_q8_reord);
+    }
+}
+
+namespace {
+
+struct MiniQ8CardData {
+    // Raw GGML Q8_0 blocks [N, K] for selected tensors, used as the independent ground truth.
+    std::vector<std::byte> ssm_beta_q8;
+    std::vector<std::byte> ssm_alpha_q8;
+    std::vector<std::byte> indexer_qk_q8;
+    std::vector<std::byte> ple_kv_q8;
+    std::vector<std::byte> eh_proj_q8;
+    std::vector<std::byte> lm_head_q8;
+};
+
+// Builds deterministic GGML Q8_0 blocks for [N, K] (row-major: row n has K/32 34-byte blocks).
+// When include_neg128 is true, block (n=0, k_tile=0) uses all-even codes containing -128 (triggers exponent 134).
+std::vector<std::byte> make_q8_0_blocks(
+    std::uint32_t K, std::uint32_t N, std::uint32_t seed, bool include_neg128 = false) {
+    const std::uint32_t kt = K / 32U;
+    std::vector<std::byte> out(std::size_t{N} * kt * ttiom::ops::kQ8BlockBytes, std::byte{0});
+    for (std::uint32_t n = 0; n < N; ++n) {
+        for (std::uint32_t kb = 0; kb < kt; ++kb) {
+            std::byte* blk = out.data() + ((std::size_t{n} * kt + kb) * ttiom::ops::kQ8BlockBytes);
+            const float scale = 0.0625f * static_cast<float>(((seed + n * 5U + kb * 3U) % 15U) + 1U);
+            const std::uint16_t d_bits = ttiom::ops::q8_narrow_binary16_rne(scale);
+            std::memcpy(blk, &d_bits, sizeof(d_bits));
+            for (std::uint32_t i = 0; i < 32U; ++i) {
+                std::int8_t q = 0;
+                if (include_neg128 && kb == 0U && i == 0U && n < 16U) {
+                    q = (n == 0U) ? static_cast<std::int8_t>(-128)
+                                  : static_cast<std::int8_t>((static_cast<int>(n % 15U) - 7) * 2);
+                } else {
+                    const int raw = static_cast<int>((seed * 7U + n * 13U + kb * 17U + i * 11U) % 255U) - 127;
+                    q = static_cast<std::int8_t>(raw);
+                }
+                blk[2U + i] = static_cast<std::byte>(q);
+            }
+        }
+    }
+    return out;
+}
+
+// Reference value for (k, n) from raw GGML Q8_0 blocks [N, K]: bfloat16(float(q) * float(fp16_scale)).
+std::uint16_t ref_q8_0_bf16(std::span<const std::byte> raw_q8, std::uint32_t K, std::uint32_t k, std::uint32_t n) {
+    const std::uint32_t kt = K / 32U;
+    const std::byte* blk = raw_q8.data() + ((std::size_t{n} * kt + (k / 32U)) * ttiom::ops::kQ8BlockBytes);
+    std::uint16_t d_bits = 0;
+    std::memcpy(&d_bits, blk, sizeof(d_bits));
+    const auto q = static_cast<std::int8_t>(blk[2U + (k % 32U)]);
+    const float val = static_cast<float>(q) * ttiom::ops::q8_widen_binary16(d_bits);
+    return ttiom::dense::float_to_bf16_finite(val);
+}
+
+// Writes a compact synthetic GGUF-sourced Card File where wired, unwired, and K-sliced dense tensors are
+// TTIOM_Q8_CODE_SCALE in bank_local_nmajor layout under bulk_dense=HiFi2, lm_head=LoFi.
+MiniQ8CardData write_mini_q8_card_file(const fs::path& path) {
+    using json = nlohmann::json;
+    constexpr std::uint64_t kAlign = 4096;
+    constexpr std::uint32_t kBanks = 8;
+    constexpr std::uint32_t kHidden = 64;
+    constexpr std::uint32_t kHcCount = 4;
+    constexpr std::uint32_t kHcLowrank = 32;
+    constexpr std::uint32_t kKHc = kHidden * kHcCount;  // 256 (kt=8, divisible by kBanks=8 for fused_gr_down)
+    constexpr std::uint32_t kVocab = 3200;              // 100 tiles -> 7 chunks of 16 tiles (12 trailing zero tiles)
+    constexpr std::uint32_t kExperts = 4;
+    constexpr std::uint32_t kSharedInter = 32;
+    constexpr std::uint32_t kNk = 2;
+    constexpr std::uint32_t kNv = 4;
+    constexpr std::uint32_t kKd = 16;
+    constexpr std::uint32_t kVd = 16;
+    constexpr std::uint32_t kKDim = kNk * kKd;            // 32
+    constexpr std::uint32_t kVDim = kNv * kVd;            // 64
+    constexpr std::uint32_t kQkvDim = 2 * kKDim + kVDim;  // 128
+    constexpr std::uint32_t kNh = 2;
+    constexpr std::uint32_t kNkv = 1;
+    constexpr std::uint32_t kHd = 32;
+    constexpr std::uint32_t kIxNh = 2;
+    constexpr std::uint32_t kIxNkv = 1;
+    constexpr std::uint32_t kIxHd = 32;  // (2 + 1) * 32 = 96 cols -> WidthSharded pads to 128 cols
+
+    const auto align_up = [](std::uint64_t n, std::uint64_t a) { return ((n + a - 1U) / a) * a; };
+
+    MiniQ8CardData data;
+    data.ssm_beta_q8 = make_q8_0_blocks(kHidden, kNv, 1U, /*include_neg128=*/true);
+    data.ssm_alpha_q8 = make_q8_0_blocks(kHidden, kNv, 2U, /*include_neg128=*/false);
+    data.indexer_qk_q8 = make_q8_0_blocks(kHidden, (kIxNh + kIxNkv) * kIxHd, 3U, /*include_neg128=*/true);
+    data.ple_kv_q8 = make_q8_0_blocks(kHidden, kKHc + kHidden, 4U, /*include_neg128=*/false);
+    data.eh_proj_q8 = make_q8_0_blocks(2U * kHidden, kHidden, 6U, /*include_neg128=*/true);
+    data.lm_head_q8 = make_q8_0_blocks(kHidden, kVocab, 7U, /*include_neg128=*/true);
+
+    struct Entry {
+        std::string name;
+        std::uint32_t type_id = 0;
+        std::vector<std::uint64_t> ne;
+        std::vector<std::byte> payload;
+    };
+    json tensors_json = json::object();
+    std::vector<Entry> tensors;
+
+    auto add_q8_card =
+        [&](const std::string& name, std::uint32_t K, std::uint32_t N, std::span<const std::byte> raw_q8 = {}) {
+            const std::uint32_t kt = (K + 31U) / 32U;
+            const std::uint32_t nt = (N + 31U) / 32U;
+            const std::uint32_t nt_pb = (nt + kBanks - 1U) / kBanks;
+            const std::uint64_t code_bytes_pb = std::uint64_t{kt} * nt_pb * ttiom::ops::kQ8CodeTileBytes;
+            const std::uint64_t scale_off = align_up(code_bytes_pb, kAlign);
+            const std::uint64_t scale_bytes_pb = std::uint64_t{kt} * nt_pb * ttiom::ops::kQ8ScaleStripBytes;
+            const std::uint64_t stride = scale_off + align_up(scale_bytes_pb, kAlign);
+            std::vector<std::byte> payload(std::size_t{kBanks} * stride, std::byte{0});
+
+            if (!raw_q8.empty()) {
+                // Pad N to multiple of 32 with zero Q8_0 rows for pack_q8_0_bank_local.
+                const std::uint32_t n_pad = nt * 32U;
+                std::vector<std::byte> padded_q8(std::size_t{n_pad} * kt * ttiom::ops::kQ8BlockBytes, std::byte{0});
+                std::memcpy(padded_q8.data(), raw_q8.data(), raw_q8.size());
+                const auto geom = ttiom::ops::q8_code_geometry(kt * 32U, n_pad, kBanks);
+                std::vector<std::byte> packed_code(geom.padded_code_bytes, std::byte{0});
+                std::vector<std::byte> packed_scale(geom.padded_scale_bytes, std::byte{0});
+                const auto err =
+                    ttiom::ops::pack_q8_0_bank_local(padded_q8, kt * 32U, n_pad, kBanks, packed_code, packed_scale);
+                REQUIRE_FALSE(err.has_value());
+                // Rearrange [nl][b][kt] -> bank-contiguous [b][nl][kt] with per-bank stride and scale_off.
+                const std::size_t code_row = std::size_t{kt} * ttiom::ops::kQ8CodeTileBytes;
+                const std::size_t scale_row = std::size_t{kt} * ttiom::ops::kQ8ScaleStripBytes;
+                for (std::uint32_t b = 0; b < kBanks; ++b) {
+                    for (std::uint32_t nl = 0; nl < nt_pb; ++nl) {
+                        const std::size_t src_idx = (std::size_t{nl} * kBanks) + b;
+                        std::memcpy(
+                            payload.data() + (std::size_t{b} * stride) + (std::size_t{nl} * code_row),
+                            packed_code.data() + (src_idx * code_row),
+                            code_row);
+                        std::memcpy(
+                            payload.data() + (std::size_t{b} * stride) + scale_off + (std::size_t{nl} * scale_row),
+                            packed_scale.data() + (src_idx * scale_row),
+                            scale_row);
+                    }
+                }
+            }
+
+            tensors_json[name] = {
+                {"layout", "bank_local_nmajor"},
+                {"banks", kBanks},
+                {"kt", kt},
+                {"nt", nt},
+                {"nt_per_bank", nt_pb},
+                {"bank_stride_bytes", stride},
+                {"tile_bytes", ttiom::ops::kQ8CodeTileBytes},
+                {"scale_offset_bytes", scale_off},
+                {"group_k_tiles", 0},
+                {"cols_per_worker", 0},
+                {"transforms", json::array({"transpose_kn"})},
+            };
+            tensors.push_back(
+                {name,
+                 static_cast<std::uint32_t>(Type::TTIOM_Q8_CODE_SCALE),
+                 {std::uint64_t{kt} * 32U, std::uint64_t{nt} * 32U},
+                 std::move(payload)});
+        };
+
+    auto add_q8_fused_gr_down = [&](const std::string& name, std::uint32_t K, std::uint32_t N) {
+        const std::uint32_t kt = (K + 31U) / 32U;
+        const std::uint32_t nt = (N + 31U) / 32U;
+        REQUIRE(kt % kBanks == 0U);
+        const std::uint32_t kt_pb = kt / kBanks;
+        const std::uint64_t code_bytes_pb = std::uint64_t{nt} * kt_pb * ttiom::ops::kQ8CodeTileBytes;
+        const std::uint64_t scale_off = align_up(code_bytes_pb, kAlign);
+        const std::uint64_t scale_bytes_pb = std::uint64_t{nt} * kt_pb * ttiom::ops::kQ8ScaleStripBytes;
+        const std::uint64_t stride = scale_off + align_up(scale_bytes_pb, kAlign);
+        tensors_json[name] = {
+            {"layout", "fused_gr_down"},
+            {"banks", kBanks},
+            {"kt", kt},
+            {"nt", nt},
+            {"nt_per_bank", nt},
+            {"bank_stride_bytes", stride},
+            {"tile_bytes", ttiom::ops::kQ8CodeTileBytes},
+            {"scale_offset_bytes", scale_off},
+            {"group_k_tiles", 0},
+            {"cols_per_worker", 0},
+            {"transforms", json::array({"transpose_kn"})},
+        };
+        tensors.push_back(
+            {name,
+             static_cast<std::uint32_t>(Type::TTIOM_Q8_CODE_SCALE),
+             {std::uint64_t{kt} * 32U, std::uint64_t{nt} * 32U},
+             std::vector<std::byte>(std::size_t{kBanks} * stride, std::byte{0})});
+    };
+
+    auto add_std = [&](const std::string& name, Type type, std::vector<std::uint64_t> ne, float fill = 0.0f) {
+        std::uint64_t elems = 1;
+        for (std::uint64_t d : ne) {
+            elems *= d;
+        }
+        std::vector<std::byte> payload;
+        if (type == Type::F32) {
+            payload = pack_f32(std::vector<float>(elems, fill));
+        } else {
+            payload = pack_bf16(std::vector<float>(elems, fill));
+        }
+        tensors.push_back({name, static_cast<std::uint32_t>(type), std::move(ne), std::move(payload)});
+    };
+
+    auto add_bf16_card = [&](const std::string& name, std::uint32_t K, std::uint32_t N) {
+        const std::uint32_t kt = (K + 31U) / 32U;
+        const std::uint32_t nt = (N + 31U) / 32U;
+        const std::uint64_t nbytes = std::uint64_t{kt} * nt * ttiom::dense::kBf16TileBytes;
+        tensors_json[name] = {
+            {"layout", "interleaved_tiles"},
+            {"banks", 1},
+            {"kt", kt},
+            {"nt", nt},
+            {"nt_per_bank", nt},
+            {"bank_stride_bytes", nbytes},
+            {"tile_bytes", ttiom::dense::kBf16TileBytes},
+            {"scale_offset_bytes", 0},
+            {"group_k_tiles", 0},
+            {"cols_per_worker", 0},
+            {"transforms", json::array({"transpose_kn"})},
+        };
+        tensors.push_back(
+            {name,
+             static_cast<std::uint32_t>(Type::TTIOM_BF16_TILED),
+             {std::uint64_t{kt} * 32U, std::uint64_t{nt} * 32U},
+             std::vector<std::byte>(nbytes, std::byte{0})});
+    };
+
+    auto add_card_exp = [&](const std::string& name, std::uint32_t K, std::uint32_t N) {
+        const std::uint32_t kt = K / 32U;
+        const std::uint32_t nt = N / 32U;
+        const std::uint32_t pages = kt * nt;
+        const std::uint64_t slot_bytes = std::uint64_t{pages} * 576U;
+        tensors_json[name] = {
+            {"layout", "slot_pages"},
+            {"banks", 1},
+            {"kt", kt},
+            {"nt", nt},
+            {"nt_per_bank", nt},
+            {"bank_stride_bytes", slot_bytes},
+            {"tile_bytes", 576},
+            {"scale_offset_bytes", 0},
+            {"group_k_tiles", 0},
+            {"cols_per_worker", 0},
+            {"experts", kExperts},
+            {"pages_per_slot", pages},
+            {"transforms", json::array({"slot_pages_bfp4"})},
+        };
+        tensors.push_back(
+            {name,
+             static_cast<std::uint32_t>(Type::TTIOM_BFP4_B),
+             {K, N, kExperts},
+             std::vector<std::byte>(std::size_t{kExperts} * slot_bytes, std::byte{0})});
+    };
+
+    // Top tensors.
+    add_std("token_embd.weight", Type::BF16, {kHidden, kVocab});
+    add_q8_card("output.weight", kHidden, kVocab, data.lm_head_q8);
+    add_std("output_hc_norm.weight", Type::F32, {kKHc}, 1.0f);
+    add_q8_fused_gr_down("output_hc_down.weight", kKHc, kHcLowrank);
+    add_q8_card("output_hc_up.weight", kHcLowrank, kKHc);
+
+    // Layer 0 (GDN + Engram), Layer 1 (QSA), Layer 2 (Drafter QSA).
+    for (std::uint32_t l = 0; l < 3U; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        for (const char* hc : {"hc_attn", "hc_ffn"}) {
+            add_std(pfx + hc + "_norm.weight", Type::F32, {kKHc}, 1.0f);
+            add_q8_fused_gr_down(pfx + hc + "_down_inject.weight", kKHc, kHcLowrank + kHcCount);
+            add_q8_card(pfx + hc + "_up.weight", kHcLowrank, kKHc);
+        }
+        add_std(pfx + "ffn_gate_inp.weight", Type::BF16, {kHidden, kExperts});
+        add_std(pfx + "ffn_gate_inp_shexp.weight", Type::F32, {kHidden}, 1.0f);
+        add_q8_card(pfx + "ffn_gate_shexp.weight", kHidden, kSharedInter);
+        add_q8_card(pfx + "ffn_up_shexp.weight", kHidden, kSharedInter);
+        add_q8_card(pfx + "ffn_down_shexp.weight", kSharedInter, kHidden);
+        add_card_exp(pfx + "ffn_gate_exps.weight", kHidden, kSharedInter);
+        add_card_exp(pfx + "ffn_up_exps.weight", kHidden, kSharedInter);
+        add_card_exp(pfx + "ffn_down_exps.weight", kSharedInter, kHidden);
+
+        if (l == 0U) {
+            add_q8_card(pfx + "attn_qkv.weight", kHidden, kQkvDim);
+            add_q8_card(pfx + "attn_gate.weight", kHidden, kVDim);
+            add_bf16_card(pfx + "ssm_conv1d.weight", 4, kQkvDim);
+            add_std(pfx + "ssm_dt.bias", Type::F32, {kNv}, 0.0f);
+            add_std(pfx + "ssm_a", Type::F32, {kNv}, -1.0f);
+            add_q8_card(pfx + "ssm_beta.weight", kHidden, kNv, data.ssm_beta_q8);
+            add_q8_card(pfx + "ssm_alpha.weight", kHidden, kNv, data.ssm_alpha_q8);
+            add_std(pfx + "ssm_norm.weight", Type::F32, {kVd}, 1.0f);
+            add_q8_card(pfx + "ssm_out.weight", kVDim, kHidden);
+            // Engram on layer 0 (v2 fused ple_kv)
+            add_q8_card(pfx + "ple_kv.weight", kHidden, kKHc + kHidden, data.ple_kv_q8);
+            add_std(pfx + "ple_norm_key.weight", Type::F32, {kKHc}, 1.0f);
+            add_std(pfx + "ple_norm_query.weight", Type::F32, {kKHc}, 1.0f);
+            add_std(pfx + "ple_norm_conv.weight", Type::F32, {kKHc}, 1.0f);
+            add_bf16_card(pfx + "ple_conv1d.weight", 4, kKHc);
+        } else {
+            add_q8_card(pfx + "attn_q.weight", kHidden, 2U * kNh * kHd);
+            add_q8_card(pfx + "attn_k.weight", kHidden, kNkv * kHd);
+            add_q8_card(pfx + "attn_v.weight", kHidden, kNkv * kHd);
+            add_q8_card(pfx + "attn_output.weight", kNh * kHd, kHidden);
+            add_std(pfx + "attn_q_norm.weight", Type::F32, {kHd}, 1.0f);
+            add_std(pfx + "attn_k_norm.weight", Type::F32, {kHd}, 1.0f);
+            add_q8_card(
+                pfx + "indexer.index_qk_proj.weight",
+                kHidden,
+                (kIxNh + kIxNkv) * kIxHd,
+                std::span<const std::byte>(data.indexer_qk_q8));
+            add_std(pfx + "indexer.q_norm.weight", Type::F32, {kIxHd}, 1.0f);
+            add_std(pfx + "indexer.k_norm.weight", Type::F32, {kIxHd}, 1.0f);
+        }
+    }
+
+    // Drafter MTP top tensors (K-sliced eh_proj stored as TTIOM_Q8_CODE_SCALE).
+    add_std("blk.2.nextn.enorm.weight", Type::F32, {kHidden}, 1.0f);
+    add_std("blk.2.nextn.hnorm.weight", Type::F32, {kKHc}, 1.0f);
+    add_q8_card("blk.2.nextn.eh_proj.weight", 2U * kHidden, kHidden, data.eh_proj_q8);
+    add_std("blk.2.nextn.hc_head_norm.weight", Type::F32, {kKHc}, 1.0f);
+    add_q8_fused_gr_down("blk.2.nextn.hc_head_down.weight", kKHc, kHcLowrank);
+    add_q8_card("blk.2.nextn.hc_head_up.weight", kHcLowrank, kKHc);
+
+    const json profile_json = {
+        {"profile_name", "GGUF-Q8-Test"},
+        {"cli_profile", "gguf-q8"},
+        {"dense_dtype", "bfp8_b"},
+        {"expert_dtype", "bfp4_b"},
+        {"shared_expert_dtype", "q8_code"},
+        {"kv_dtype", "bfp8_b"},
+        {"index_dtype", "bfp8_b"},
+        {"fp32_parts", json::array({"hc", "gdn_state", "qsa_softmax", "router"})},
+        {"fidelity",
+         {{"bulk_dense", "HiFi2"},
+          {"shared_expert", "HiFi4"},
+          {"small_dense", "HiFi4"},
+          {"lm_head", "LoFi"},
+          {"routed_experts", "LoFi"}}},
+        {"overrides", json::object()},
+        {"profile_sha256", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+    };
+    const json device_json = {
+        {"arch", "blackhole"},
+        {"dram_banks", kBanks},
+        {"worker_grid", json::array({11, 10})},
+        {"harvesting", "p150a_11x10"},
+        {"page_alignment", kAlign},
+    };
+    const json source_json = {
+        {"source_file", "synthetic_gguf_q8"},
+        {"source_format", "gguf"},
+        {"source_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+        {"converter_commit", "test"},
+        {"gptq", {{"enabled", false}}},
+    };
+
+    std::vector<std::uint8_t> out;
+    auto push_u32 = [&](std::uint32_t v) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        out.insert(out.end(), p, p + sizeof(v));
+    };
+    auto push_u64 = [&](std::uint64_t v) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+        out.insert(out.end(), p, p + sizeof(v));
+    };
+    auto push_str = [&](std::string_view s) {
+        push_u64(s.size());
+        out.insert(
+            out.end(),
+            reinterpret_cast<const std::uint8_t*>(s.data()),
+            reinterpret_cast<const std::uint8_t*>(s.data() + s.size()));
+    };
+
+    out.insert(out.end(), {'G', 'G', 'U', 'F'});
+    push_u32(3U);
+    push_u64(tensors.size());
+    const std::size_t kv_pos = out.size();
+    push_u64(0U);
+
+    std::uint64_t kv_count = 0;
+    auto kv_str = [&](std::string_view k, std::string_view v) {
+        push_str(k);
+        push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::STRING));
+        push_str(v);
+        ++kv_count;
+    };
+    auto kv_u32 = [&](std::string_view k, std::uint32_t v) {
+        push_str(k);
+        push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::UINT32));
+        push_u32(v);
+        ++kv_count;
+    };
+    auto kv_f32 = [&](std::string_view k, float v) {
+        push_str(k);
+        push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::FLOAT32));
+        push_u32(std::bit_cast<std::uint32_t>(v));
+        ++kv_count;
+    };
+
+    kv_str("general.architecture", "qwen4exp");
+    kv_u32("general.alignment", static_cast<std::uint32_t>(kAlign));
+    kv_u32("qwen4exp.embedding_length", kHidden);
+    kv_u32("qwen4exp.hyper_connection.count", kHcCount);
+    kv_u32("qwen4exp.hyper_connection.low_rank", kHcLowrank);
+    kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    kv_u32("qwen4exp.vocab_size", kVocab);
+    kv_u32("qwen4exp.block_count", 3U);
+    kv_u32("qwen4exp.nextn_predict_layers", 1U);
+    kv_u32("qwen4exp.full_attention_interval", 2U);
+    kv_u32("qwen4exp.ssm.group_count", kNk);
+    kv_u32("qwen4exp.ssm.time_step_rank", kNv);
+    kv_u32("qwen4exp.ssm.state_size", kVd);
+    kv_u32("qwen4exp.ssm.inner_size", kVDim);
+    kv_u32("qwen4exp.ssm.conv_kernel", 4U);
+    kv_u32("qwen4exp.attention.head_count", kNh);
+    kv_u32("qwen4exp.attention.head_count_kv", kNkv);
+    kv_u32("qwen4exp.attention.key_length", kHd);
+    kv_f32("qwen4exp.rope.freq_base", 10000000.0f);
+    kv_u32("qwen4exp.rope.dimension_count", 8U);
+    kv_u32("qwen4exp.attention.indexer.head_count", kIxNh);
+    kv_u32("qwen4exp.attention.indexer.key_length", kIxHd);
+    push_str("qwen4exp.attention.compress_ratios");
+    push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::ARRAY));
+    push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::INT32));
+    push_u64(3U);
+    push_u32(0U);
+    push_u32(4U);
+    push_u32(4U);
+    ++kv_count;
+    kv_u32("qwen4exp.attention.indexer.top_k", 32U);
+    kv_u32("qwen4exp.expert_count", kExperts);
+    kv_u32("qwen4exp.expert_used_count", 2U);
+    kv_u32("qwen4exp.expert_feed_forward_length", kSharedInter);
+    kv_u32("qwen4exp.expert_shared_feed_forward_length", kSharedInter);
+    push_str("qwen4exp.ple.layers");
+    push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::ARRAY));
+    push_u32(static_cast<std::uint32_t>(ttiom::gguf::ValueType::INT32));
+    push_u64(1U);
+    push_u32(0U);
+    ++kv_count;
+    kv_u32("qwen4exp.embedding_length_per_layer_input", kHidden);
+    kv_u32("qwen4exp.ple.conv_kernel", 4U);
+    kv_u32("qwen4exp.ple.ngram_size", 3U);
+    kv_u32("qwen4exp.ple.heads_per_ngram", 2U);
+    kv_u32("qwen4exp.ple.eos_token_id", 0U);
+    kv_u32("ttiom.card.layout_version", 2U);
+    kv_str("ttiom.card.profile", profile_json.dump());
+    kv_str("ttiom.card.device", device_json.dump());
+    kv_str("ttiom.card.source", source_json.dump());
+    kv_str("ttiom.card.tensors", tensors_json.dump());
+
+    std::memcpy(out.data() + kv_pos, &kv_count, sizeof(kv_count));
+
+    std::uint64_t rel_off = 0;
+    for (const auto& t : tensors) {
+        push_str(t.name);
+        push_u32(static_cast<std::uint32_t>(t.ne.size()));
+        for (std::uint64_t d : t.ne) {
+            push_u64(d);
+        }
+        push_u32(t.type_id);
+        push_u64(rel_off);
+        rel_off += align_up(t.payload.size(), kAlign);
+    }
+
+    out.resize(align_up(out.size(), kAlign), 0U);
+    for (const auto& t : tensors) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(t.payload.data());
+        out.insert(out.end(), p, p + t.payload.size());
+        out.resize(align_up(out.size(), kAlign), 0U);
+    }
+
+    fs::create_directories(path.parent_path());
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.good());
+    f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    REQUIRE(f.good());
+    return data;
+}
+
+void check_gguf_spec(const GgufTensorSpec& s) {
+    CHECK(s.rows > 0U);
+    CHECK(s.cols > 0U);
+    CHECK_NOTHROW(ttiom::dense::validate_matrix_plan(s.plan));
+    if (s.q8.has_value()) {
+        const auto& q8 = *s.q8;
+        CHECK(static_cast<bool>(q8.produce));
+        CHECK(static_cast<bool>(q8.code_device_spec));
+        CHECK(static_cast<bool>(q8.scale_device_spec));
+        CHECK(static_cast<bool>(q8.fallback_produce_pages));
+        CHECK(s.plan.logical == ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(s.dtype == s.plan.storage);
+        CHECK_NOTHROW(ttiom::dense::validate_matrix_plan(q8.fallback_plan));
+        CHECK(q8.fallback_plan.logical != ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(q8.fallback_dtype == q8.fallback_plan.storage);
+    } else {
+        CHECK(s.plan.logical != ttiom::dense::LogicalFormat::Q8Code);
+        CHECK(static_cast<bool>(s.produce_pages));
+        CHECK(s.dtype == s.plan.storage);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("qwen4_gguf_plan: card q8 wired families resolve Q8Code HiFi4 and unwired/K-sliced decode to BF16") {
+    using ttiom::dense::Fidelity;
+    using ttiom::dense::LayoutKind;
+    using ttiom::dense::LogicalFormat;
+
+    const ScopedFile f{temp_dir() / "test_qwen4_card_q8_wired_unwired.card.gguf"};
+    const MiniQ8CardData data = write_mini_q8_card_file(f.path);
+
+    const GgufSet set(f.path);
+    REQUIRE(set.is_card_file());
+    Qwen4Args args = Qwen4Args::from_gguf(set);
+    args.ple_embed_dim = args.hidden_size;
+
+    ttiom::models::qwen4::GgufPlanOptions opts{};
+    opts.gr_fused = true;
+    opts.qsa_fused = true;
+    opts.engram_fused = true;
+    opts.policy.stream = true;
+
+    const GgufUploadPlan plan = qwen4_gguf_plan(set, args, /*engram=*/true, opts);
+    REQUIRE(set.drafter_layer().has_value());
+    const GgufUploadPlan drafter = qwen4_drafter_plan(set, args, *set.drafter_layer(), opts);
+
+    // 1. All 10 wired Q8 families resolve to Q8Code / HiFi4 (FusedGrDown for hc_down_inject, BankOrder for the rest).
+    {
+        const GgufTensorSpec& di = find_spec(plan, "layers.0.attn_hyper_connection.down_inject.weight");
+        CHECK(di.plan.logical == LogicalFormat::Q8Code);
+        CHECK(di.plan.fidelity == Fidelity::HiFi4);
+        CHECK(di.plan.layout.kind == LayoutKind::FusedGrDown);
+        CHECK(di.cols == di.plan.layout.padded_cols);
+        REQUIRE(di.q8.has_value());
+        CHECK(di.q8->fallback_plan.layout.kind == LayoutKind::FusedGrDown);
+        check_gguf_spec(di);
+    }
+    const std::vector<std::string_view> wired = {
+        "layers.0.attn_hyper_connection.input_mix_weight_up.weight",  // gr_hc
+        "layers.0.linear_attn.in_proj_qkv.weight",                    // gdn_qkv
+        "layers.0.linear_attn.in_proj_z.weight",                      // gdn_z
+        "layers.0.linear_attn.out_proj.weight",                       // gdn_out
+        "layers.1.self_attn.q_proj.weight",                           // qsa_q
+        "layers.1.self_attn.k_proj.weight",                           // qsa_k
+        "layers.1.self_attn.v_proj.weight",                           // qsa_v
+        "layers.1.self_attn.o_proj.weight",                           // qsa_o
+        "layers.0.mlp.shared_expert.gate_proj.weight",                // shared
+        "lm_head.weight",                                             // lm_head
+    };
+    for (const std::string_view name : wired) {
+        CAPTURE(name);
+        const GgufTensorSpec& spec = find_spec(plan, name);
+        CHECK(spec.plan.logical == LogicalFormat::Q8Code);
+        CHECK(spec.plan.fidelity == Fidelity::HiFi4);
+        CHECK(spec.plan.layout.kind == LayoutKind::BankOrder);
+        CHECK(spec.q8.has_value());
+        check_gguf_spec(spec);
+    }
+
+    // 2. Unwired Q8 families and K-sliced Drafter tensors skip attach_q8() and decode bit-exact to BF16.
+    auto check_unwired_bf16 = [&](const GgufUploadPlan& p,
+                                  std::string_view name,
+                                  std::span<const std::byte> raw_q8,
+                                  std::uint32_t src_K,
+                                  std::uint32_t k_offset,
+                                  std::uint32_t K,
+                                  std::uint32_t N,
+                                  std::uint32_t padded_cols) {
+        CAPTURE(name);
+        const GgufTensorSpec& spec = find_spec(p, name);
+        CHECK_FALSE(spec.q8.has_value());
+        CHECK(spec.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(spec.plan.logical == LogicalFormat::Bf16);
+        check_gguf_spec(spec);
+
+        std::vector<std::byte> pages;
+        spec.produce_pages(set, 0U, padded_cols, pages);
+        const std::uint32_t kt = (K + 31U) / 32U;
+        const std::uint32_t pad_nt = (padded_cols + 31U) / 32U;
+        REQUIRE(pages.size() == std::size_t{kt} * pad_nt * ttiom::dense::kBf16TileBytes);
+
+        for (std::uint32_t k = 0; k < K; ++k) {
+            for (std::uint32_t n = 0; n < pad_nt * 32U; ++n) {
+                const std::uint16_t got = read_tiled_bf16(pages, pad_nt, k, n);
+                const std::uint16_t expected =
+                    (n < N) ? ref_q8_0_bf16(raw_q8, src_K, k_offset + k, n) : std::uint16_t{0};
+                REQUIRE(got == expected);
+            }
+        }
+
+        // Past-end slice returns all zeros.
+        std::vector<std::byte> past_end;
+        spec.produce_pages(set, ((N + 31U) / 32U) * 32U, 32U, past_end);
+        REQUIRE(past_end.size() == std::size_t{kt} * ttiom::dense::kBf16TileBytes);
+        for (std::byte b : past_end) {
+            REQUIRE(b == std::byte{0});
+        }
+    };
+
+    check_unwired_bf16(plan, "layers.0.linear_attn.in_proj_b.weight", data.ssm_beta_q8, 64U, 0U, 64U, 4U, 32U);
+    check_unwired_bf16(plan, "layers.0.linear_attn.in_proj_a.weight", data.ssm_alpha_q8, 64U, 0U, 64U, 4U, 32U);
+    check_unwired_bf16(
+        drafter, "layers.2.self_attn.indexer.index_qk_proj.weight", data.indexer_qk_q8, 64U, 0U, 64U, 96U, 128U);
+    check_unwired_bf16(plan, "layers.0.ple.kv_proj.weight", data.ple_kv_q8, 64U, 0U, 64U, 320U, 320U);
+    check_unwired_bf16(drafter, "mtp.fc_embedding.weight", data.eh_proj_q8, 128U, 0U, 64U, 64U, 64U);
+    check_unwired_bf16(drafter, "mtp.fc_hidden.weight", data.eh_proj_q8, 128U, 64U, 64U, 64U, 64U);
+
+    // 3. Unwired qsa_indexer under qsa_fused=true (force_bank_order=true) decodes to BankOrder BF16 ([nl][b][k]).
+    {
+        const GgufTensorSpec& ix = find_spec(plan, "layers.1.self_attn.indexer.index_qk_proj.weight");
+        CHECK_FALSE(ix.q8.has_value());
+        CHECK(ix.dtype == ttnn::DataType::BFLOAT16);
+        CHECK(ix.plan.logical == LogicalFormat::Bf16);
+        CHECK(ix.plan.fidelity == Fidelity::HiFi4);
+        CHECK(ix.plan.layout.kind == LayoutKind::BankOrder);
+        CHECK(static_cast<bool>(ix.device_spec));
+        check_gguf_spec(ix);
+
+        std::vector<std::byte> pages;
+        ix.produce_pages(set, 0U, 96U, pages);
+        constexpr std::uint32_t kBanks = 8U;
+        constexpr std::uint32_t kKt = 2U;
+        constexpr std::uint32_t kNt = 3U;
+        constexpr std::uint32_t kNtPerBank = 1U;
+        REQUIRE(pages.size() == std::size_t{kNtPerBank} * kBanks * kKt * ttiom::dense::kBf16TileBytes);
+        for (std::uint32_t b = 0; b < kBanks; ++b) {
+            const std::uint32_t valid_n = b < kNt ? 1U : 0U;
+            for (std::uint32_t k = 0; k < 64U; ++k) {
+                const std::uint32_t kt_i = k / 32U;
+                const std::size_t tile_idx = (std::size_t{b} * kKt) + kt_i;
+                const std::byte* tile = pages.data() + (tile_idx * ttiom::dense::kBf16TileBytes);
+                const std::uint32_t r = k % 32U;
+                const std::uint32_t face_r = r / 16U;
+                const std::uint32_t fr = r % 16U;
+                for (std::uint32_t c = 0; c < 32U; ++c) {
+                    const std::uint32_t face_c = c / 16U;
+                    const std::uint32_t fc = c % 16U;
+                    const std::size_t elem = (std::size_t{(face_r * 2U) + face_c} * 256U) + (fr * 16U) + fc;
+                    std::uint16_t got = 0;
+                    std::memcpy(&got, tile + (elem * sizeof(std::uint16_t)), sizeof(got));
+                    const std::uint16_t expected =
+                        (valid_n > 0U) ? ref_q8_0_bf16(data.indexer_qk_q8, 64U, k, (b * 32U) + c) : std::uint16_t{0};
+                    REQUIRE(got == expected);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("qwen4_gguf_plan: card q8 chunked lm_head slicing produces bit-exact code and scale buffers") {
+    using ttiom::dense::Fidelity;
+    using ttiom::dense::LayoutKind;
+    using ttiom::dense::LogicalFormat;
+
+    const ScopedFile f{temp_dir() / "test_qwen4_card_q8_chunked_head.card.gguf"};
+    const MiniQ8CardData data = write_mini_q8_card_file(f.path);
+
+    const GgufSet set(f.path);
+    REQUIRE(set.is_card_file());
+    Qwen4Args args = Qwen4Args::from_gguf(set);
+    args.ple_embed_dim = args.hidden_size;
+
+    ttiom::models::qwen4::GgufPlanOptions opts{};
+    opts.gr_fused = true;
+    opts.qsa_fused = true;
+    opts.engram_fused = true;
+    opts.policy.stream = true;
+
+    const GgufUploadPlan plan = qwen4_gguf_plan(set, args, /*engram=*/true, opts);
+    const GgufTensorSpec& head = find_spec(plan, "lm_head.weight");
+    REQUIRE(head.plan.logical == LogicalFormat::Q8Code);
+    REQUIRE(head.plan.fidelity == Fidelity::HiFi4);
+    REQUIRE(head.plan.layout.kind == LayoutKind::BankOrder);
+    REQUIRE(head.plan.layout.chunks == 7U);
+    REQUIRE(head.plan.layout.chunk_tiles == 16U);
+    REQUIRE(head.q8.has_value());
+    check_gguf_spec(head);
+
+    constexpr std::uint32_t kK = 64U;
+    constexpr std::uint32_t kKt = kK / 32U;
+    constexpr std::uint32_t kVocab = 3200U;
+    constexpr std::uint32_t kBanks = 8U;
+    const std::uint32_t chunk_cols = head.plan.layout.chunk_tiles * 32U;  // 512
+    const auto chunk_geom = ttiom::ops::q8_code_geometry(kK, chunk_cols, kBanks);
+    const std::size_t q8_row_bytes = std::size_t{kKt} * ttiom::ops::kQ8BlockBytes;
+
+    for (std::uint32_t c = 0; c < head.plan.layout.chunks; ++c) {
+        const std::uint32_t first_col = c * chunk_cols;
+        std::vector<std::byte> code;
+        std::vector<std::byte> scale;
+        const auto err = head.q8->produce(set, first_col, chunk_cols, code, scale);
+        REQUIRE_FALSE(err.has_value());
+        REQUIRE(code.size() == chunk_geom.padded_code_bytes);
+        REQUIRE(scale.size() == chunk_geom.padded_scale_bytes);
+
+        // Build independent expected chunk directly from raw GGML Q8_0 rows [first_col .. first_col + chunk_cols).
+        std::vector<std::byte> chunk_q8(std::size_t{chunk_cols} * q8_row_bytes, std::byte{0});
+        if (first_col < kVocab) {
+            const std::uint32_t valid = std::min(chunk_cols, kVocab - first_col);
+            std::memcpy(
+                chunk_q8.data(),
+                data.lm_head_q8.data() + (std::size_t{first_col} * q8_row_bytes),
+                std::size_t{valid} * q8_row_bytes);
+        }
+        std::vector<std::byte> ref_code(chunk_geom.padded_code_bytes, std::byte{0});
+        std::vector<std::byte> ref_scale(chunk_geom.padded_scale_bytes, std::byte{0});
+        const auto pack_err = ttiom::ops::pack_q8_0_bank_local(chunk_q8, kK, chunk_cols, kBanks, ref_code, ref_scale);
+        REQUIRE_FALSE(pack_err.has_value());
+
+        CAPTURE(c);
+        CAPTURE(first_col);
+        CHECK(code == ref_code);
+        CHECK(scale == ref_scale);
+
+        // Cross-check decoded codes and scales through Q8CodeReader on boundary tiles (including chunk 6 tail zeros).
+        const ttiom::ops::Q8CodeReader reader(code, scale, chunk_geom);
+        for (std::uint32_t nt_local : {0U, chunk_geom.nt - 1U}) {
+            for (std::uint32_t kt_i = 0; kt_i < kKt; ++kt_i) {
+                for (std::uint32_t j = 0; j < 32U; ++j) {
+                    const std::uint32_t n_glob = first_col + (nt_local * 32U) + j;
+                    if (n_glob < kVocab) {
+                        const std::byte* blk =
+                            data.lm_head_q8.data() + ((std::size_t{n_glob} * kKt + kt_i) * ttiom::ops::kQ8BlockBytes);
+                        std::uint16_t d_bits = 0;
+                        std::memcpy(&d_bits, blk, sizeof(d_bits));
+                        REQUIRE(reader.scale_bits(kt_i, nt_local, j) == d_bits);
+                        for (std::uint32_t i = 0; i < 32U; ++i) {
+                            REQUIRE(reader.code(kt_i, nt_local, i, j) == static_cast<std::int8_t>(blk[2U + i]));
+                        }
+                    } else {
+                        REQUIRE(reader.scale_bits(kt_i, nt_local, j) == 0U);
+                        for (std::uint32_t i = 0; i < 32U; ++i) {
+                            REQUIRE(reader.code(kt_i, nt_local, i, j) == 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Whole-chunk-past-end call returns all zeros of exact chunk size.
+    {
+        std::vector<std::byte> code;
+        std::vector<std::byte> scale;
+        const auto err = head.q8->produce(set, head.plan.layout.chunks * chunk_cols, chunk_cols, code, scale);
+        REQUIRE_FALSE(err.has_value());
+        REQUIRE(code.size() == chunk_geom.padded_code_bytes);
+        REQUIRE(scale.size() == chunk_geom.padded_scale_bytes);
+        for (std::byte b : code) {
+            REQUIRE(b == std::byte{0});
+        }
+        for (std::byte b : scale) {
+            REQUIRE(b == std::byte{0});
+        }
     }
 }

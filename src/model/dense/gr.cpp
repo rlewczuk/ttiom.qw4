@@ -173,6 +173,16 @@ public:
                         "qwen4 gr: a read without reuse_in_as_g cannot share scratch without g");
                 }
                 s_ = other->s_;
+                if (spec_.post != nullptr) {
+                    const std::uint32_t logical_di = static_cast<std::uint32_t>(env.args.hc_lowrank) + kInjectWidth;
+                    const std::uint32_t need_di = down_.width(logical_di);
+                    if (need_di > s_->di.logical_shape()[-1]) {
+                        if (!s_->di_unpadded) {
+                            s_->di_unpadded = std::move(s_->di);
+                        }
+                        s_->di = zeros(env, static_cast<int>(need_di), ttnn::DataType::FLOAT32);
+                    }
+                }
             } else if (const ttnn::Tensor* shared_xn = fused_chunk_gr_xn(spec_.share); shared_xn != nullptr) {
                 const auto streams = static_cast<std::uint32_t>(env.args.hc_count * env.args.hidden_size);
                 const ttnn::Shape want({1, 1, static_cast<std::uint32_t>(env.R), streams});
@@ -206,7 +216,7 @@ public:
         // BankOrder (including Q8Code) uses exact logical width; WidthSharded pads output to down_.width(...).
         const std::uint32_t want = down_bank_order ? logical_w : down_.width(logical_w);
         ttnn::Tensor& di =
-            spec_.post != nullptr ? ((down_bank_order && s.di_unpadded) ? *s.di_unpadded : s.di) : s.down;
+            spec_.post != nullptr ? ((want == logical_w && s.di_unpadded) ? *s.di_unpadded : s.di) : s.down;
         if ((!down_bank_order && down_w.logical_shape()[-1] != want) || di.logical_shape()[-1] != want) {
             throw std::logic_error(
                 "qwen4 gr: " + down_name() + " has " + std::to_string(down_w.logical_shape()[-1]) +

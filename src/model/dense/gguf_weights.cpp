@@ -141,8 +141,6 @@ bool is_card_tensor(const GgufSet& set, std::string_view name) {
     return st.has_value() && gguf::is_card_type(st->info->type);
 }
 
-std::uint32_t align_up_u32(std::uint32_t n, std::uint32_t a) { return (n + a - 1U) / a * a; }
-
 ttnn::DataType card_storage_dtype(gguf::Type type) {
     switch (type) {
         case gguf::Type::TTIOM_BFP8_B: return ttnn::DataType::BFLOAT8_B;
@@ -254,6 +252,58 @@ void read_card_fused_gr_down_raw(
     }
 }
 
+// Reads a [first_col, first_col + padded_cols) bank-local slice from a bank_local_nmajor Card tensor into the
+// destination chunk's WIDTH_SHARDED host layout ([dst_nl][dst_bank][kt]), zero-padding tiles past desc.nt.
+void read_card_bank_local_slice(
+    const GgufSet& set,
+    const ShardTensor& st,
+    const CardTensorDesc& desc,
+    std::uint64_t intra_bank_offset,
+    std::uint32_t item_bytes,
+    std::uint32_t first_col,
+    std::uint32_t padded_cols,
+    std::uint32_t dst_banks,
+    std::vector<std::byte>& out) {
+    if (desc.layout != "bank_local_nmajor") {
+        throw std::invalid_argument("qwen4 gguf: unsupported Card Q8 layout '" + desc.layout + "' for slicing");
+    }
+    if (first_col % dense::kTileDim != 0U || padded_cols == 0U || padded_cols % dense::kTileDim != 0U) {
+        throw std::invalid_argument(
+            "qwen4 gguf: Card bank-local slice requires 32-aligned first_col and positive 32-aligned padded_cols");
+    }
+    const std::uint32_t kt = desc.kt;
+    const ops::Q8CodeGeometry dst_geom = ops::q8_code_geometry(kt * dense::kTileDim, padded_cols, dst_banks);
+    out.assign(std::size_t{dst_geom.padded_tiles} * item_bytes, std::byte{0});
+
+    const std::uint32_t first_nt = first_col / dense::kTileDim;
+    if (first_nt >= desc.nt) {
+        return;
+    }
+    const std::uint32_t end_nt = std::min(desc.nt, first_nt + dst_geom.nt);
+    const std::size_t row_bytes = std::size_t{kt} * item_bytes;
+    const std::uint64_t shard_bytes = std::uint64_t{desc.nt_per_bank} * row_bytes;
+
+    io::AlignedBuffer buf;
+    for (std::uint32_t b = 0; b < desc.banks; ++b) {
+        const auto [valid_n, out_base] = card_bank_n_range(desc.nt, desc.banks, b);
+        const std::uint32_t b_lo = std::max(out_base, first_nt);
+        const std::uint32_t b_hi = std::min(out_base + valid_n, end_nt);
+        if (b_lo >= b_hi) {
+            continue;
+        }
+        const FileRange range{
+            st.shard, st.info->offset + (std::uint64_t{b} * desc.bank_stride_bytes) + intra_bank_offset, shard_bytes};
+        const auto src = set.read(range, buf);
+        for (std::uint32_t ng = b_lo; ng < b_hi; ++ng) {
+            const std::uint32_t src_nl = ng - out_base;
+            const std::uint32_t dst_n = ng - first_nt;
+            const std::uint64_t dst_tile_0 = ops::q8_code_packed_tile_index(0U, dst_n, dst_geom);
+            std::memcpy(
+                out.data() + (dst_tile_0 * item_bytes), src.data() + (std::size_t{src_nl} * row_bytes), row_bytes);
+        }
+    }
+}
+
 // Zero-repack tile-level copy from interleaved_tiles or bank_local_nmajor into [k_tile_count, pad_nt, tile_bytes].
 void read_card_tiles_slice(
     const GgufSet& set,
@@ -327,6 +377,132 @@ void read_card_tiles_slice(
     }
 
     throw std::invalid_argument("qwen4 gguf: unsupported Card dense layout '" + desc.layout + "'");
+}
+
+// Decodes a single TTIOM_Q8_CODE_SCALE tile (1,088 B code + 64 B binary16 scale strip) into a 2,048 B BF16 tile.
+void decode_q8_tile_to_bf16(std::span<const std::byte> code_tile, const std::byte* scale_strip, std::byte* dst_tile) {
+    std::array<std::int8_t, 1024> codes{};
+    std::array<float, 32> scales{};
+    ops::q8_decode_tile(code_tile, codes);
+    for (std::uint32_t j = 0; j < 32U; ++j) {
+        std::uint16_t d_bits = 0;
+        std::memcpy(&d_bits, scale_strip + (std::size_t{j} * sizeof(std::uint16_t)), sizeof(d_bits));
+        scales[j] = ops::q8_widen_binary16(d_bits);
+    }
+    for (std::uint32_t face_r = 0; face_r < 2U; ++face_r) {
+        for (std::uint32_t face_c = 0; face_c < 2U; ++face_c) {
+            const std::uint32_t face = (face_r * 2U) + face_c;
+            for (std::uint32_t r = 0; r < 16U; ++r) {
+                const std::uint32_t kr = (face_r * 16U) + r;
+                for (std::uint32_t c = 0; c < 16U; ++c) {
+                    const std::uint32_t nc = (face_c * 16U) + c;
+                    const float val = static_cast<float>(codes[(kr * 32U) + nc]) * scales[nc];
+                    const std::uint16_t bf16 = dense::float_to_bf16_finite(val);
+                    const std::size_t elem_off = (std::size_t{face} * 256U) + (std::size_t{r} * 16U) + c;
+                    std::memcpy(dst_tile + (elem_off * sizeof(std::uint16_t)), &bf16, sizeof(bf16));
+                }
+            }
+        }
+    }
+}
+
+// Host-decodes a [k_tile_start .. k_tile_start + k_tile_count) x [first_col .. first_col + padded_cols) slice of a
+// bank_local_nmajor TTIOM_Q8_CODE_SCALE Card tensor into standard BF16 TILED_NFACES pages (2,048 B/tile).
+void decode_card_q8_to_bf16_slice(
+    const GgufSet& set,
+    const ShardTensor& st,
+    const CardTensorDesc& desc,
+    std::uint32_t first_col,
+    std::uint32_t padded_cols,
+    std::uint32_t k_tile_start,
+    std::uint32_t k_tile_count,
+    std::vector<std::byte>& out) {
+    if (desc.layout != "bank_local_nmajor") {
+        throw std::invalid_argument("qwen4 gguf: unsupported Card Q8 layout '" + desc.layout + "' for BF16 decode");
+    }
+    if (first_col % dense::kTileDim != 0U) {
+        throw std::invalid_argument("qwen4 gguf: Card Q8 BF16 decode first_col must be a multiple of 32");
+    }
+    const std::uint32_t pad_nt = (padded_cols + dense::kTileDim - 1U) / dense::kTileDim;
+    const std::uint32_t first_nt = first_col / dense::kTileDim;
+    out.assign(std::size_t{k_tile_count} * pad_nt * dense::kBf16TileBytes, std::byte{0});
+    if (first_nt >= desc.nt) {
+        return;
+    }
+    const std::uint32_t end_nt = std::min(desc.nt, first_nt + pad_nt);
+    const std::uint32_t banks = desc.banks;
+    const std::uint32_t kt = desc.kt;
+    const std::uint64_t code_shard_bytes = std::uint64_t{desc.nt_per_bank} * kt * ops::kQ8CodeTileBytes;
+    const std::uint64_t scale_shard_bytes = std::uint64_t{desc.nt_per_bank} * kt * ops::kQ8ScaleStripBytes;
+
+    io::AlignedBuffer code_buf;
+    io::AlignedBuffer scale_buf;
+
+    for (std::uint32_t b = 0; b < banks; ++b) {
+        const auto [valid_n, out_base] = card_bank_n_range(desc.nt, banks, b);
+        const std::uint32_t b_lo = std::max(out_base, first_nt);
+        const std::uint32_t b_hi = std::min(out_base + valid_n, end_nt);
+        if (b_lo >= b_hi) {
+            continue;
+        }
+        const std::uint64_t bank_base = st.info->offset + (std::uint64_t{b} * desc.bank_stride_bytes);
+        const auto code_src = set.read(FileRange{st.shard, bank_base, code_shard_bytes}, code_buf);
+        const auto scale_src =
+            set.read(FileRange{st.shard, bank_base + desc.scale_offset_bytes, scale_shard_bytes}, scale_buf);
+
+        for (std::uint32_t ng = b_lo; ng < b_hi; ++ng) {
+            const std::uint32_t nl = ng - out_base;
+            const std::uint32_t dst_n = ng - first_nt;
+            for (std::uint32_t k = 0; k < k_tile_count; ++k) {
+                const std::uint32_t src_k = k_tile_start + k;
+                const std::size_t tile_idx = (std::size_t{nl} * kt) + src_k;
+                std::byte* dst_tile = out.data() + (((std::size_t{k} * pad_nt) + dst_n) * dense::kBf16TileBytes);
+                decode_q8_tile_to_bf16(
+                    code_src.subspan(tile_idx * ops::kQ8CodeTileBytes, ops::kQ8CodeTileBytes),
+                    scale_src.data() + (tile_idx * ops::kQ8ScaleStripBytes),
+                    dst_tile);
+            }
+        }
+    }
+}
+
+// Host-decodes a bank_local_nmajor TTIOM_Q8_CODE_SCALE Card tensor into WIDTH_SHARDED host [nl][b][kt] BF16 tiles.
+void decode_card_q8_to_bf16_bank_local(
+    const GgufSet& set, const ShardTensor& st, const CardTensorDesc& desc, std::vector<std::byte>& out) {
+    if (desc.layout != "bank_local_nmajor") {
+        throw std::invalid_argument(
+            "qwen4 gguf: unsupported Card Q8 layout '" + desc.layout + "' for bank-local BF16 decode");
+    }
+    const std::uint32_t banks = desc.banks;
+    const std::uint32_t kt = desc.kt;
+    const std::uint32_t nt_per_bank = desc.nt_per_bank;
+    const std::uint64_t code_shard_bytes = std::uint64_t{nt_per_bank} * kt * ops::kQ8CodeTileBytes;
+    const std::uint64_t scale_shard_bytes = std::uint64_t{nt_per_bank} * kt * ops::kQ8ScaleStripBytes;
+    out.assign(std::size_t{nt_per_bank} * banks * kt * dense::kBf16TileBytes, std::byte{0});
+
+    io::AlignedBuffer code_buf;
+    io::AlignedBuffer scale_buf;
+    for (std::uint32_t b = 0; b < banks; ++b) {
+        const auto [valid_n, out_base] = card_bank_n_range(desc.nt, banks, b);
+        if (valid_n == 0U) {
+            continue;
+        }
+        const std::uint64_t bank_base = st.info->offset + (std::uint64_t{b} * desc.bank_stride_bytes);
+        const auto code_src = set.read(FileRange{st.shard, bank_base, code_shard_bytes}, code_buf);
+        const auto scale_src =
+            set.read(FileRange{st.shard, bank_base + desc.scale_offset_bytes, scale_shard_bytes}, scale_buf);
+        for (std::uint32_t nl = 0; nl < valid_n; ++nl) {
+            for (std::uint32_t k = 0; k < kt; ++k) {
+                const std::size_t tile_idx = (std::size_t{nl} * kt) + k;
+                std::byte* dst_tile =
+                    out.data() + (((((std::size_t{nl} * banks) + b) * kt) + k) * dense::kBf16TileBytes);
+                decode_q8_tile_to_bf16(
+                    code_src.subspan(tile_idx * ops::kQ8CodeTileBytes, ops::kQ8CodeTileBytes),
+                    scale_src.data() + (tile_idx * ops::kQ8ScaleStripBytes),
+                    dst_tile);
+            }
+        }
+    }
 }
 
 tt::tt_metal::MathFidelity math_fidelity_of(dense::Fidelity f) {
@@ -2805,6 +2981,38 @@ PlanDims plan_dims(const Qwen4Args& args) {
             conv_t, k_dim,    v_dim,      qkv_dim, nh,    nkv,   hd,           rope_r, ix_nh, ix_nkv, ix_hd};
 }
 
+std::function<tt::tt_metal::TensorSpec(ttnn::MeshDevice&)> make_card_bank_order_device_spec(
+    const std::string& internal_name,
+    std::uint32_t K,
+    std::uint32_t N,
+    std::uint32_t banks,
+    const std::optional<DenseStreamChoice>& stream,
+    ttnn::DataType dt) {
+    const ops::DenseStreamConfig cfg = stream ? stream->config
+                                              : ops::DenseStreamConfig{
+                                                    .layout = ops::DenseStreamLayout::BankLocalNMajor,
+                                                    .placement = ops::DenseStreamPlacement::Direct16c};
+    const ttnn::DataType x_dtype = stream ? stream->plan.x_dtype : ttnn::DataType::BFLOAT16;
+    const ttnn::DataType out_dtype = stream ? stream->plan.out_dtype : ttnn::DataType::BFLOAT16;
+    const bool four_d_shape = !stream.has_value() && matrix_family(internal_name) == "shared";
+    return [K, N, banks, cfg, x_dtype, dt, out_dtype, four_d_shape, name = internal_name](ttnn::MeshDevice& dev) {
+        const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(dev);
+        if (info.banks != banks) {
+            throw std::invalid_argument(
+                "qwen4 gguf: " + name + " device DRAM banks (" + std::to_string(info.banks) + ") != Card banks (" +
+                std::to_string(banks) + ")");
+        }
+        const ops::DenseStreamPlan ds_plan =
+            ops::plan_dense_stream(K, N, info, cfg, x_dtype, dt, out_dtype, /*rows=*/1U);
+        const auto mc = ops::weight_memory_config(ds_plan, dev);
+        const ttnn::Shape shape =
+            four_d_shape ? ttnn::Shape({1, 1, ds_plan.nt_per_bank * dense::kTileDim, ds_plan.banks * ds_plan.k})
+                         : ttnn::Shape({ds_plan.nt_per_bank * dense::kTileDim, ds_plan.banks * ds_plan.k});
+        return tt::tt_metal::TensorSpec(
+            shape, tt::tt_metal::TensorLayout(dt, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+    };
+}
+
 GgufTensorSpec make_card_dense_spec(
     const PlanContext& ctx,
     std::string internal_name,
@@ -2839,14 +3047,26 @@ GgufTensorSpec make_card_dense_spec(
 
     const dense::Fidelity fidelity = card_fidelity_for(*set.card_metadata(), internal_name, gguf_name);
 
-    // 1. TTIOM_Q8_CODE_SCALE: straight copy into OP-Q8-CODE-MATMUL or OP-GR-DOWN code & scale WIDTH_SHARDED DRAM.
+    // 1. TTIOM_Q8_CODE_SCALE: Q8Code straight-copy/slice on wired families (always HiFi4, including fused_gr_down),
+    //    or host BF16 decode fallback on unwired families and K-sliced tensors.
     if (st.info->type == gguf::Type::TTIOM_Q8_CODE_SCALE) {
-        if (k_offset_tiles != 0U) {
-            throw std::invalid_argument("qwen4 gguf: TTIOM_Q8_CODE_SCALE does not support K slicing");
-        }
         const bool is_gr_down = desc.layout == "fused_gr_down";
-        const std::uint32_t n_packed = align_up_u32(N, dense::kTileDim);
-        const dense::LayoutKind q8_layout = is_gr_down ? dense::LayoutKind::FusedGrDown : dense::LayoutKind::BankOrder;
+        if (is_gr_down && k_offset_tiles != 0U) {
+            throw std::invalid_argument(
+                "qwen4 gguf: Card Q8 fused_gr_down " + gguf_name + " does not support K slicing");
+        }
+        const std::uint32_t n_packed = nt * dense::kTileDim;
+        const std::optional<DenseStreamChoice> bf16_stream =
+            (!is_gr_down && desc.layout == "bank_local_nmajor" && k_offset_tiles == 0U)
+                ? ctx.dense_stream_choice(internal_name, K, N, ttnn::DataType::BFLOAT16, dense::Fidelity::HiFi4)
+                : std::nullopt;
+        const bool q8_fallback_bank_order =
+            !is_gr_down && desc.layout == "bank_local_nmajor" && k_offset_tiles == 0U &&
+            (force_bank_order || (bf16_stream.has_value() && bf16_stream->k_order == dense::KOrder::Standard));
+        const std::optional<dense::LayoutKind> q8_layout =
+            is_gr_down ? std::optional<dense::LayoutKind>(dense::LayoutKind::FusedGrDown)
+                       : (q8_fallback_bank_order ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder)
+                                                 : std::nullopt);
         dense::MatrixPlan plan = ctx.resolve1(
             internal_name,
             gguf_name,
@@ -2854,51 +3074,105 @@ GgufTensorSpec make_card_dense_spec(
             N,
             ttnn::DataType::BFLOAT16,
             q8_layout,
-            /*q8_scale_groups_intact=*/true,
+            /*q8_scale_groups_intact=*/(k_offset_tiles == 0U),
             /*q8_head_shortlist=*/false,
             dense::KOrder::Standard,
-            fidelity,
+            dense::Fidelity::HiFi4,
             /*explicit_dtype_override=*/false);
-        dense::MatrixPlan legacy_plan = plan;
-        legacy_plan.logical = dense::LogicalFormat::Bf16;
-        legacy_plan.storage = ttnn::DataType::BFLOAT16;
-        legacy_plan.useful_bytes = std::uint64_t{K} * N * 2U;
-        legacy_plan.layout.kind = dense::LayoutKind::Interleaved;
-        legacy_plan.layout.banks = 0;
-        legacy_plan.layout.nt_per_bank = 0;
-        legacy_plan.layout.chunk_tiles = 0;
-        legacy_plan.layout.padded_cols = legacy_plan.layout.n_tiles * dense::kTileDim;
-        const std::uint64_t bf16_bytes =
-            std::uint64_t{legacy_plan.layout.k_tiles} * legacy_plan.layout.n_tiles * dense::kBf16TileBytes;
-        legacy_plan.tile_bytes = legacy_plan.chunk_bytes = legacy_plan.bank_bytes = legacy_plan.padded_bytes =
-            bf16_bytes;
+        auto bf16_producer =
+            [gguf_name, desc, k_offset_tiles, kt](
+                const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                decode_card_q8_to_bf16_slice(
+                    s, require_tensor(s, gguf_name), desc, first_col, padded_cols, k_offset_tiles, kt, out);
+            };
+        if (k_offset_tiles != 0U || plan.logical != dense::LogicalFormat::Q8Code) {
+            if (q8_fallback_bank_order && plan.layout.kind == dense::LayoutKind::BankOrder) {
+                auto bank_order_dev_spec = make_card_bank_order_device_spec(
+                    internal_name, K, N, desc.banks, bf16_stream, ttnn::DataType::BFLOAT16);
+                return GgufTensorSpec{
+                    .internal_name = std::move(internal_name),
+                    .layer = layer,
+                    .rows = K,
+                    .cols = N,
+                    .dtype = ttnn::DataType::BFLOAT16,
+                    .produce_pages =
+                        [gguf_name = std::move(gguf_name), desc, N](
+                            const GgufSet& s,
+                            std::uint32_t first_col,
+                            std::uint32_t padded_cols,
+                            std::vector<std::byte>& out) {
+                            if (first_col != 0U || padded_cols != N) {
+                                throw std::invalid_argument(
+                                    "qwen4 gguf: Card Q8 bank-order BF16 fallback " + gguf_name +
+                                    " does not support column slicing");
+                            }
+                            decode_card_q8_to_bf16_bank_local(s, require_tensor(s, gguf_name), desc, out);
+                        },
+                    .device_spec = std::move(bank_order_dev_spec),
+                    .plan = std::move(plan)};
+            }
+            return GgufTensorSpec{
+                .internal_name = std::move(internal_name),
+                .layer = layer,
+                .rows = K,
+                .cols = N,
+                .dtype = ttnn::DataType::BFLOAT16,
+                .produce_pages = std::move(bf16_producer),
+                .plan = std::move(plan)};
+        }
+        const std::optional<dense::LayoutKind> legacy_layout =
+            is_gr_down ? std::optional<dense::LayoutKind>(dense::LayoutKind::FusedGrDown) : std::nullopt;
+        dense::MatrixPlan legacy_plan = ctx.resolve1(
+            internal_name,
+            gguf_name,
+            K,
+            N,
+            ttnn::DataType::BFLOAT16,
+            legacy_layout,
+            /*q8_scale_groups_intact=*/false,
+            /*q8_head_shortlist=*/false,
+            dense::KOrder::Standard,
+            dense::Fidelity::HiFi4,
+            /*explicit_dtype_override=*/true);
         GgufTensorSpec legacy{
             .internal_name = internal_name,
             .layer = layer,
             .rows = K,
             .cols = is_gr_down ? n_packed : N,
             .dtype = ttnn::DataType::BFLOAT16,
-            .produce_pages =
-                [gguf_name](const GgufSet&, std::uint32_t, std::uint32_t, std::vector<std::byte>&) {
-                    throw std::logic_error("qwen4 gguf: legacy producer called for Card Q8 tensor " + gguf_name);
-                },
+            .produce_pages = std::move(bf16_producer),
             .plan = std::move(legacy_plan)};
-        dense::Q8PageProducer producer = [gguf_name, desc, n_packed, is_gr_down](
+        const std::uint32_t plan_banks = plan.layout.banks;
+        dense::Q8PageProducer producer = [gguf_name, desc, n_packed, is_gr_down, plan_banks](
                                              const GgufSet& s,
                                              std::uint32_t first_col,
                                              std::uint32_t padded_cols,
                                              std::vector<std::byte>& code,
                                              std::vector<std::byte>& scale) -> Q8Error {
-            if (first_col != 0U || padded_cols != n_packed) {
-                throw std::invalid_argument("qwen4 gguf: Card Q8 tensor " + gguf_name + " does not support slicing");
-            }
             const ShardTensor src = require_tensor(s, gguf_name);
             if (is_gr_down) {
+                if (first_col != 0U || padded_cols != n_packed) {
+                    throw std::invalid_argument(
+                        "qwen4 gguf: Card Q8 fused_gr_down tensor " + gguf_name + " does not support slicing");
+                }
                 read_card_fused_gr_down_raw(s, src, desc, 0U, ops::kQ8CodeTileBytes, code);
                 read_card_fused_gr_down_raw(s, src, desc, desc.scale_offset_bytes, ops::kQ8ScaleStripBytes, scale);
-            } else {
+            } else if (first_col == 0U && padded_cols == desc.nt * dense::kTileDim && desc.banks == plan_banks) {
                 read_card_bank_local_raw(s, src, desc, 0U, ops::kQ8CodeTileBytes, code);
                 read_card_bank_local_raw(s, src, desc, desc.scale_offset_bytes, ops::kQ8ScaleStripBytes, scale);
+            } else {
+                read_card_bank_local_slice(
+                    s, src, desc, 0U, ops::kQ8CodeTileBytes, first_col, padded_cols, plan_banks, code);
+                read_card_bank_local_slice(
+                    s,
+                    src,
+                    desc,
+                    desc.scale_offset_bytes,
+                    ops::kQ8ScaleStripBytes,
+                    first_col,
+                    padded_cols,
+                    plan_banks,
+                    scale);
             }
             return std::nullopt;
         };
@@ -2990,14 +3264,7 @@ GgufTensorSpec make_card_dense_spec(
         /*explicit_dtype_override=*/true);
 
     if (use_bank_order && plan.layout.kind == dense::LayoutKind::BankOrder) {
-        const std::uint32_t banks = desc.banks;
-        const ops::DenseStreamConfig cfg = stream ? stream->config
-                                                  : ops::DenseStreamConfig{
-                                                        .layout = ops::DenseStreamLayout::BankLocalNMajor,
-                                                        .placement = ops::DenseStreamPlacement::Direct16c};
-        const ttnn::DataType x_dtype = stream ? stream->plan.x_dtype : ttnn::DataType::BFLOAT16;
-        const ttnn::DataType out_dtype = stream ? stream->plan.out_dtype : ttnn::DataType::BFLOAT16;
-        const bool four_d_shape = !stream.has_value() && matrix_family(internal_name) == "shared";
+        auto bank_order_dev_spec = make_card_bank_order_device_spec(internal_name, K, N, desc.banks, stream, dt);
         GgufTensorSpec spec{
             .internal_name = internal_name,
             .layer = layer,
@@ -3013,24 +3280,7 @@ GgufTensorSpec make_card_dense_spec(
                     }
                     read_card_bank_local_raw(s, require_tensor(s, gguf_name), desc, 0U, desc.tile_bytes, out);
                 },
-            .device_spec =
-                [K, N, banks, cfg, x_dtype, dt, out_dtype, four_d_shape, name = internal_name](ttnn::MeshDevice& dev) {
-                    const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(dev);
-                    if (info.banks != banks) {
-                        throw std::invalid_argument(
-                            "qwen4 gguf: " + name + " device DRAM banks (" + std::to_string(info.banks) +
-                            ") != Card banks (" + std::to_string(banks) + ")");
-                    }
-                    const ops::DenseStreamPlan ds_plan =
-                        ops::plan_dense_stream(K, N, info, cfg, x_dtype, dt, out_dtype, /*rows=*/1U);
-                    const auto mc = ops::weight_memory_config(ds_plan, dev);
-                    const ttnn::Shape shape =
-                        four_d_shape
-                            ? ttnn::Shape({1, 1, ds_plan.nt_per_bank * dense::kTileDim, ds_plan.banks * ds_plan.k})
-                            : ttnn::Shape({ds_plan.nt_per_bank * dense::kTileDim, ds_plan.banks * ds_plan.k});
-                    return tt::tt_metal::TensorSpec(
-                        shape, tt::tt_metal::TensorLayout(dt, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
-                },
+            .device_spec = std::move(bank_order_dev_spec),
             .plan = std::move(plan)};
         return spec;
     }

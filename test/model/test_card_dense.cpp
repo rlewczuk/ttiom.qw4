@@ -35,6 +35,7 @@
 #include "model/dense/args.hpp"
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/gguf_weights.hpp"
+#include "model/dense/gr.hpp"
 #include "model/dense/recipe.hpp"
 #include "support/temp_dir.hpp"
 #include "ttiom/dense/layer_recipe.hpp"
@@ -205,8 +206,14 @@ std::vector<float> decode_card_dense_from_file(
                             val = sign * std::ldexp(static_cast<float>(mag), static_cast<int>(exp) - 133);
                         }
                     } else if (st->info->type == gguf::Type::TTIOM_Q8_CODE_SCALE) {
+                        const std::uint8_t exp = tile[(face * 16U) + r];
                         const std::uint8_t sm = tile[64U + (face * 256U) + (r * 16U) + c];
-                        const int q = (sm & 0x80U) != 0U ? -static_cast<int>(sm & 0x7FU) : static_cast<int>(sm & 0x7FU);
+                        int q = (sm & 0x80U) != 0U ? -static_cast<int>(sm & 0x7FU) : static_cast<int>(sm & 0x7FU);
+                        if (exp == 0U) {
+                            q = 0;
+                        } else if (exp == ops::kQ8CodeExponentTwo) {
+                            q *= 2;
+                        }
                         std::uint16_t d_bits = 0;
                         std::memcpy(&d_bits, raw.data() + scale_off + (std::size_t{nc} * 2U), sizeof(d_bits));
                         val = static_cast<float>(q) * fp16_bits_to_f32(d_bits);
@@ -669,6 +676,398 @@ std::filesystem::path write_sparse_full_card_file(const std::filesystem::path& p
     }
     REQUIRE(::ftruncate(fd, static_cast<off_t>(total_size)) == 0);
     ::close(fd);
+    return path;
+}
+
+std::vector<std::byte> make_synthetic_q8_0(std::uint32_t K, std::uint32_t N, std::uint32_t seed) {
+    const std::uint32_t kt = K / 32U;
+    std::vector<std::byte> out(std::size_t{N} * kt * ops::kQ8BlockBytes, std::byte{0});
+    for (std::uint32_t n = 0; n < N; ++n) {
+        for (std::uint32_t kb = 0; kb < kt; ++kb) {
+            std::byte* blk = out.data() + ((std::size_t{n} * kt + kb) * ops::kQ8BlockBytes);
+            const float scale = 0.03125F * static_cast<float>(((seed + n * 3U + kb * 5U) % 15U) + 1U);
+            const std::uint16_t d_bits = ops::q8_narrow_binary16_rne(scale);
+            std::memcpy(blk, &d_bits, sizeof(d_bits));
+            for (std::uint32_t i = 0; i < 32U; ++i) {
+                const int raw = static_cast<int>((seed * 11U + n * 7U + kb * 13U + i * 5U) % 199U) - 99;
+                blk[2U + i] = static_cast<std::byte>(static_cast<std::int8_t>(raw));
+            }
+        }
+    }
+    return out;
+}
+
+// Compact (< 1 MiB) synthetic v2 GGUF-sourced Card File mixing TTIOM_Q8_CODE_SCALE across wired bulk
+// (gr_hc fused_gr_down + bank_local, GDN, QSA), unwired (gdn_ab, qsa_indexer), and chunked lm_head
+// under bulk_dense=HiFi2, lm_head=LoFi.
+std::filesystem::path write_mini_gguf_q8_card_file(const std::filesystem::path& path) {
+    constexpr std::uint64_t kAlign = 4096;
+    constexpr std::uint32_t kBanks = 8;
+    constexpr std::uint32_t kHidden = 64;
+    constexpr std::uint32_t kHcCount = 4;
+    constexpr std::uint32_t kHcLowrank = 32;
+    constexpr std::uint32_t kKHc = kHidden * kHcCount;  // 256 (kt=8, divisible by kBanks=8 for fused_gr_down)
+    constexpr std::uint32_t kVocab = 3200;              // 100 tiles -> 7 chunks of 16 tiles (512 cols)
+    constexpr std::uint32_t kExperts = 4;
+    constexpr std::uint32_t kSharedInter = 32;
+    constexpr std::uint32_t kNk = 2;
+    constexpr std::uint32_t kNv = 4;
+    constexpr std::uint32_t kKd = 16;
+    constexpr std::uint32_t kVd = 16;
+    constexpr std::uint32_t kKDim = kNk * kKd;
+    constexpr std::uint32_t kVDim = kNv * kVd;
+    constexpr std::uint32_t kQkvDim = 2 * kKDim + kVDim;
+    constexpr std::uint32_t kNh = 2;
+    constexpr std::uint32_t kNkv = 1;
+    constexpr std::uint32_t kHd = 32;
+    constexpr std::uint32_t kIxNh = 2;
+    constexpr std::uint32_t kIxNkv = 1;
+    constexpr std::uint32_t kIxHd = 32;
+
+    const auto align_up = [](std::uint64_t n, std::uint64_t a) { return ((n + a - 1U) / a) * a; };
+
+    struct Entry {
+        std::string name;
+        std::uint32_t type_id = 0;
+        std::vector<std::uint64_t> ne;
+        std::vector<std::byte> payload;
+    };
+    json tensors_json = json::object();
+    std::vector<Entry> tensors;
+
+    auto add_q8_card = [&](const std::string& name, std::uint32_t K, std::uint32_t N, std::uint32_t seed) {
+        const std::uint32_t kt = (K + 31U) / 32U;
+        const std::uint32_t nt = (N + 31U) / 32U;
+        const std::uint32_t nt_pb = (nt + kBanks - 1U) / kBanks;
+        const std::uint64_t code_bytes_pb = std::uint64_t{kt} * nt_pb * ops::kQ8CodeTileBytes;
+        const std::uint64_t scale_off = align_up(code_bytes_pb, kAlign);
+        const std::uint64_t scale_bytes_pb = std::uint64_t{kt} * nt_pb * ops::kQ8ScaleStripBytes;
+        const std::uint64_t stride = scale_off + align_up(scale_bytes_pb, kAlign);
+        std::vector<std::byte> payload(std::size_t{kBanks} * stride, std::byte{0});
+
+        if (seed != 0U) {
+            const std::vector<std::byte> raw_q8 = make_synthetic_q8_0(K, N, seed);
+            const std::uint32_t n_pad = nt * 32U;
+            std::vector<std::byte> padded_q8(std::size_t{n_pad} * kt * ops::kQ8BlockBytes, std::byte{0});
+            std::memcpy(padded_q8.data(), raw_q8.data(), raw_q8.size());
+            const auto geom = ops::q8_code_geometry(kt * 32U, n_pad, kBanks);
+            std::vector<std::byte> packed_code(geom.padded_code_bytes, std::byte{0});
+            std::vector<std::byte> packed_scale(geom.padded_scale_bytes, std::byte{0});
+            const auto err = ops::pack_q8_0_bank_local(padded_q8, kt * 32U, n_pad, kBanks, packed_code, packed_scale);
+            REQUIRE_FALSE(err.has_value());
+            const std::size_t code_row = std::size_t{kt} * ops::kQ8CodeTileBytes;
+            const std::size_t scale_row = std::size_t{kt} * ops::kQ8ScaleStripBytes;
+            for (std::uint32_t b = 0; b < kBanks; ++b) {
+                for (std::uint32_t nl = 0; nl < nt_pb; ++nl) {
+                    const std::size_t src_idx = (std::size_t{nl} * kBanks) + b;
+                    std::memcpy(
+                        payload.data() + (std::size_t{b} * stride) + (std::size_t{nl} * code_row),
+                        packed_code.data() + (src_idx * code_row),
+                        code_row);
+                    std::memcpy(
+                        payload.data() + (std::size_t{b} * stride) + scale_off + (std::size_t{nl} * scale_row),
+                        packed_scale.data() + (src_idx * scale_row),
+                        scale_row);
+                }
+            }
+        }
+
+        tensors_json[name] = {
+            {"layout", "bank_local_nmajor"},
+            {"banks", kBanks},
+            {"kt", kt},
+            {"nt", nt},
+            {"nt_per_bank", nt_pb},
+            {"bank_stride_bytes", stride},
+            {"tile_bytes", ops::kQ8CodeTileBytes},
+            {"scale_offset_bytes", scale_off},
+            {"group_k_tiles", 0},
+            {"cols_per_worker", 0},
+            {"transforms", json::array({"transpose_kn"})},
+        };
+        tensors.push_back(
+            {name,
+             static_cast<std::uint32_t>(gguf::Type::TTIOM_Q8_CODE_SCALE),
+             {std::uint64_t{kt} * 32U, std::uint64_t{nt} * 32U},
+             std::move(payload)});
+    };
+
+    auto add_q8_fused_gr_down = [&](const std::string& name, std::uint32_t K, std::uint32_t N) {
+        const std::uint32_t kt = (K + 31U) / 32U;
+        const std::uint32_t nt = (N + 31U) / 32U;
+        REQUIRE(kt % kBanks == 0U);
+        const std::uint32_t kt_pb = kt / kBanks;
+        const std::uint64_t code_bytes_pb = std::uint64_t{nt} * kt_pb * ops::kQ8CodeTileBytes;
+        const std::uint64_t scale_off = align_up(code_bytes_pb, kAlign);
+        const std::uint64_t scale_bytes_pb = std::uint64_t{nt} * kt_pb * ops::kQ8ScaleStripBytes;
+        const std::uint64_t stride = scale_off + align_up(scale_bytes_pb, kAlign);
+        tensors_json[name] = {
+            {"layout", "fused_gr_down"},
+            {"banks", kBanks},
+            {"kt", kt},
+            {"nt", nt},
+            {"nt_per_bank", nt},
+            {"bank_stride_bytes", stride},
+            {"tile_bytes", ops::kQ8CodeTileBytes},
+            {"scale_offset_bytes", scale_off},
+            {"group_k_tiles", 0},
+            {"cols_per_worker", 0},
+            {"transforms", json::array({"transpose_kn"})},
+        };
+        tensors.push_back(
+            {name,
+             static_cast<std::uint32_t>(gguf::Type::TTIOM_Q8_CODE_SCALE),
+             {std::uint64_t{kt} * 32U, std::uint64_t{nt} * 32U},
+             std::vector<std::byte>(std::size_t{kBanks} * stride, std::byte{0})});
+    };
+
+    auto add_std = [&](const std::string& name, gguf::Type type, std::vector<std::uint64_t> ne, float fill = 0.0F) {
+        std::uint64_t elems = 1;
+        for (std::uint64_t d : ne) {
+            elems *= d;
+        }
+        const std::size_t eb = type == gguf::Type::F32 ? 4U : 2U;
+        std::vector<std::byte> payload(elems * eb, std::byte{0});
+        if (type == gguf::Type::F32 && fill != 0.0F) {
+            for (std::uint64_t i = 0; i < elems; ++i) {
+                std::memcpy(payload.data() + (i * 4U), &fill, 4U);
+            }
+        }
+        tensors.push_back({name, static_cast<std::uint32_t>(type), std::move(ne), std::move(payload)});
+    };
+
+    auto add_bf16_card = [&](const std::string& name, std::uint32_t K, std::uint32_t N, std::uint32_t seed = 0U) {
+        const std::uint32_t kt = (K + 31U) / 32U;
+        const std::uint32_t nt = (N + 31U) / 32U;
+        const std::uint64_t nbytes = std::uint64_t{kt} * nt * 2048U;
+        std::vector<std::byte> payload(nbytes, std::byte{0});
+        if (seed != 0U) {
+            const std::size_t elems = static_cast<std::size_t>(nbytes / 2U);
+            for (std::size_t i = 0; i < elems; ++i) {
+                const float v = std::sin(static_cast<float>(i + 1U) * 0.031F + static_cast<float>(seed)) * 0.25F;
+                const std::uint16_t bits = std::bit_cast<std::uint16_t>(bfloat16(v));
+                std::memcpy(payload.data() + (i * 2U), &bits, sizeof(bits));
+            }
+        }
+        tensors_json[name] = {
+            {"layout", "interleaved_tiles"},
+            {"banks", 1},
+            {"kt", kt},
+            {"nt", nt},
+            {"nt_per_bank", nt},
+            {"bank_stride_bytes", nbytes},
+            {"tile_bytes", 2048},
+            {"scale_offset_bytes", 0},
+            {"group_k_tiles", 0},
+            {"cols_per_worker", 0},
+            {"transforms", json::array({"transpose_kn"})},
+        };
+        tensors.push_back(
+            {name,
+             static_cast<std::uint32_t>(gguf::Type::TTIOM_BF16_TILED),
+             {std::uint64_t{kt} * 32U, std::uint64_t{nt} * 32U},
+             std::move(payload)});
+    };
+
+    auto add_card_exp = [&](const std::string& name, std::uint32_t K, std::uint32_t N) {
+        const std::uint32_t kt = K / 32U;
+        const std::uint32_t nt = N / 32U;
+        const std::uint32_t pages = kt * nt;
+        const std::uint64_t slot_bytes = std::uint64_t{pages} * 576U;
+        tensors_json[name] = {
+            {"layout", "slot_pages"},
+            {"banks", 1},
+            {"kt", kt},
+            {"nt", nt},
+            {"nt_per_bank", nt},
+            {"bank_stride_bytes", slot_bytes},
+            {"tile_bytes", 576},
+            {"scale_offset_bytes", 0},
+            {"group_k_tiles", 0},
+            {"cols_per_worker", 0},
+            {"experts", kExperts},
+            {"pages_per_slot", pages},
+            {"transforms", json::array({"slot_pages_bfp4"})},
+        };
+        tensors.push_back(
+            {name,
+             static_cast<std::uint32_t>(gguf::Type::TTIOM_BFP4_B),
+             {K, N, kExperts},
+             std::vector<std::byte>(std::size_t{kExperts} * slot_bytes, std::byte{0})});
+    };
+
+    add_std("token_embd.weight", gguf::Type::BF16, {kHidden, kVocab});
+    add_q8_card("output.weight", kHidden, kVocab, /*seed=*/11U);
+    add_std("output_hc_norm.weight", gguf::Type::F32, {kKHc}, 1.0F);
+    add_q8_fused_gr_down("output_hc_down.weight", kKHc, kHcLowrank);
+    add_q8_card("output_hc_up.weight", kHcLowrank, kKHc, 0U);
+
+    for (std::uint32_t l = 0; l < 2U; ++l) {
+        const std::string pfx = "blk." + std::to_string(l) + ".";
+        for (const char* hc : {"hc_attn", "hc_ffn"}) {
+            const bool is_attn = std::string_view(hc) == "hc_attn";
+            const std::uint32_t up_seed = (l == 0U && is_attn) ? 1U : 0U;
+            add_std(pfx + hc + "_norm.weight", gguf::Type::F32, {kKHc}, 1.0F);
+            add_q8_fused_gr_down(pfx + hc + "_down_inject.weight", kKHc, kHcLowrank + kHcCount);
+            add_q8_card(pfx + hc + "_up.weight", kHcLowrank, kKHc, up_seed);
+        }
+        add_std(pfx + "ffn_gate_inp.weight", gguf::Type::BF16, {kHidden, kExperts});
+        add_std(pfx + "ffn_gate_inp_shexp.weight", gguf::Type::F32, {kHidden}, 1.0F);
+        add_q8_card(pfx + "ffn_gate_shexp.weight", kHidden, kSharedInter, 0U);
+        add_q8_card(pfx + "ffn_up_shexp.weight", kHidden, kSharedInter, 0U);
+        add_q8_card(pfx + "ffn_down_shexp.weight", kSharedInter, kHidden, 0U);
+        add_card_exp(pfx + "ffn_gate_exps.weight", kHidden, kSharedInter);
+        add_card_exp(pfx + "ffn_up_exps.weight", kHidden, kSharedInter);
+        add_card_exp(pfx + "ffn_down_exps.weight", kSharedInter, kHidden);
+
+        if (l == 0U) {
+            add_q8_card(pfx + "attn_qkv.weight", kHidden, kQkvDim, /*seed=*/2U);
+            add_q8_card(pfx + "attn_gate.weight", kHidden, kVDim, 0U);
+            add_bf16_card(pfx + "ssm_conv1d.weight", 4, kQkvDim);
+            add_std(pfx + "ssm_dt.bias", gguf::Type::F32, {kNv}, 0.0F);
+            add_std(pfx + "ssm_a", gguf::Type::F32, {kNv}, -1.0F);
+            add_q8_card(pfx + "ssm_beta.weight", kHidden, kNv, /*seed=*/3U);
+            add_q8_card(pfx + "ssm_alpha.weight", kHidden, kNv, /*seed=*/4U);
+            add_std(pfx + "ssm_norm.weight", gguf::Type::F32, {kVd}, 1.0F);
+            add_q8_card(pfx + "ssm_out.weight", kVDim, kHidden, 0U);
+        } else {
+            add_q8_card(pfx + "attn_q.weight", kHidden, 2U * kNh * kHd, /*seed=*/5U);
+            add_q8_card(pfx + "attn_k.weight", kHidden, kNkv * kHd, 0U);
+            add_q8_card(pfx + "attn_v.weight", kHidden, kNkv * kHd, 0U);
+            add_q8_card(pfx + "attn_output.weight", kNh * kHd, kHidden, 0U);
+            add_std(pfx + "attn_q_norm.weight", gguf::Type::F32, {kHd}, 1.0F);
+            add_std(pfx + "attn_k_norm.weight", gguf::Type::F32, {kHd}, 1.0F);
+            add_q8_card(pfx + "indexer.index_qk_proj.weight", kHidden, (kIxNh + kIxNkv) * kIxHd, /*seed=*/6U);
+            add_std(pfx + "indexer.q_norm.weight", gguf::Type::F32, {kIxHd}, 1.0F);
+            add_std(pfx + "indexer.k_norm.weight", gguf::Type::F32, {kIxHd}, 1.0F);
+        }
+    }
+
+    const json profile_json = {
+        {"profile_name", "GGUF-Q8-Device-Test"},
+        {"cli_profile", "gguf-q8"},
+        {"dense_dtype", "bfp8_b"},
+        {"expert_dtype", "bfp4_b"},
+        {"shared_expert_dtype", "q8_code"},
+        {"kv_dtype", "bfp8_b"},
+        {"index_dtype", "bfp8_b"},
+        {"fp32_parts", json::array({"hc", "gdn_state", "qsa_softmax", "router"})},
+        {"fidelity",
+         {{"bulk_dense", "HiFi2"},
+          {"shared_expert", "HiFi4"},
+          {"small_dense", "HiFi4"},
+          {"lm_head", "LoFi"},
+          {"routed_experts", "LoFi"}}},
+        {"overrides", json::object()},
+        {"profile_sha256", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+    };
+    const json device_json = {
+        {"arch", "blackhole"},
+        {"dram_banks", kBanks},
+        {"worker_grid", json::array({11, 10})},
+        {"harvesting", "p150a_11x10"},
+        {"page_alignment", kAlign},
+    };
+    const json source_json = {
+        {"source_file", "synthetic_gguf_q8_device"},
+        {"source_format", "gguf"},
+        {"source_sha256", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+        {"converter_commit", "test"},
+        {"gptq", {{"enabled", false}}},
+    };
+
+    std::vector<std::uint8_t> out;
+    out.reserve(1 << 20);
+    out.insert(out.end(), {'G', 'G', 'U', 'F'});
+    append_u32(out, 3U);
+    append_u64(out, tensors.size());
+    const std::size_t kv_pos = out.size();
+    append_u64(out, 0U);
+
+    std::uint64_t kv_count = 0;
+    auto kv_str = [&](std::string_view k, std::string_view v) {
+        append_str(out, k);
+        append_u32(out, static_cast<std::uint32_t>(gguf::ValueType::STRING));
+        append_str(out, v);
+        ++kv_count;
+    };
+    auto kv_u32 = [&](std::string_view k, std::uint32_t v) {
+        append_str(out, k);
+        append_u32(out, static_cast<std::uint32_t>(gguf::ValueType::UINT32));
+        append_u32(out, v);
+        ++kv_count;
+    };
+    auto kv_f32 = [&](std::string_view k, float v) {
+        append_str(out, k);
+        append_u32(out, static_cast<std::uint32_t>(gguf::ValueType::FLOAT32));
+        append_u32(out, std::bit_cast<std::uint32_t>(v));
+        ++kv_count;
+    };
+
+    kv_str("general.architecture", "qwen4exp");
+    kv_u32("general.alignment", static_cast<std::uint32_t>(kAlign));
+    kv_u32("qwen4exp.embedding_length", kHidden);
+    kv_u32("qwen4exp.hyper_connection.count", kHcCount);
+    kv_u32("qwen4exp.hyper_connection.low_rank", kHcLowrank);
+    kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6F);
+    kv_u32("qwen4exp.vocab_size", kVocab);
+    kv_u32("qwen4exp.block_count", 2U);
+    kv_u32("qwen4exp.full_attention_interval", 2U);
+    kv_u32("qwen4exp.ssm.group_count", kNk);
+    kv_u32("qwen4exp.ssm.time_step_rank", kNv);
+    kv_u32("qwen4exp.ssm.state_size", kVd);
+    kv_u32("qwen4exp.ssm.inner_size", kVDim);
+    kv_u32("qwen4exp.ssm.conv_kernel", 4U);
+    kv_u32("qwen4exp.attention.head_count", kNh);
+    kv_u32("qwen4exp.attention.head_count_kv", kNkv);
+    kv_u32("qwen4exp.attention.key_length", kHd);
+    kv_f32("qwen4exp.rope.freq_base", 10000000.0F);
+    kv_u32("qwen4exp.rope.dimension_count", 8U);
+    kv_u32("qwen4exp.attention.indexer.head_count", kIxNh);
+    kv_u32("qwen4exp.attention.indexer.key_length", kIxHd);
+    append_str(out, "qwen4exp.attention.compress_ratios");
+    append_u32(out, static_cast<std::uint32_t>(gguf::ValueType::ARRAY));
+    append_u32(out, static_cast<std::uint32_t>(gguf::ValueType::INT32));
+    append_u64(out, 2U);
+    append_u32(out, 0U);
+    append_u32(out, 4U);
+    ++kv_count;
+    kv_u32("qwen4exp.attention.indexer.top_k", 32U);
+    kv_u32("qwen4exp.expert_count", kExperts);
+    kv_u32("qwen4exp.expert_used_count", 2U);
+    kv_u32("qwen4exp.expert_feed_forward_length", kSharedInter);
+    kv_u32("qwen4exp.expert_shared_feed_forward_length", kSharedInter);
+    kv_u32("ttiom.card.layout_version", 2U);
+    kv_str("ttiom.card.profile", profile_json.dump());
+    kv_str("ttiom.card.device", device_json.dump());
+    kv_str("ttiom.card.source", source_json.dump());
+    kv_str("ttiom.card.tensors", tensors_json.dump());
+
+    std::memcpy(out.data() + kv_pos, &kv_count, sizeof(kv_count));
+
+    std::uint64_t rel_off = 0;
+    for (const auto& t : tensors) {
+        append_str(out, t.name);
+        append_u32(out, static_cast<std::uint32_t>(t.ne.size()));
+        for (const std::uint64_t d : t.ne) {
+            append_u64(out, d);
+        }
+        append_u32(out, t.type_id);
+        append_u64(out, rel_off);
+        rel_off += align_up(t.payload.size(), kAlign);
+    }
+
+    out.resize(align_up(out.size(), kAlign), 0U);
+    for (const auto& t : tensors) {
+        const auto* p = reinterpret_cast<const std::uint8_t*>(t.payload.data());
+        out.insert(out.end(), p, p + t.payload.size());
+        out.resize(align_up(out.size(), kAlign), 0U);
+    }
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(f.good());
+    f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    REQUIRE(f.good());
     return path;
 }
 
@@ -2092,6 +2491,557 @@ TEST_SUITE("card_dense") {
             tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
             check_rows_parity(c_qkv, p_qkv, 64U, kQkvDim, "gdn.qkv prefill");
             check_rows_parity(c_z, p_z, 64U, kVDim, "gdn.z prefill");
+        }
+    }
+
+    TEST_CASE("card dense: GGUF-sourced Q8 Card File uploads wired bulk, unwired gdn_ab, and chunked lm_head") {
+        const test::TempDir tmp;
+        const std::filesystem::path card_path = write_mini_gguf_q8_card_file(tmp.path("gguf_q8_mini.card.gguf"));
+        const GgufSet set(card_path);
+        REQUIRE(set.is_card_file());
+        REQUIRE_NOTHROW(validate_card_file(set, CardRuntimeInfo{}, "test"));
+
+        ttnn::MeshDevice& dev = test::dense::device();
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+        GgufPlanOptions opts{};
+        opts.gr_fused = true;
+        opts.qsa_fused = true;
+        opts.engram_fused = true;
+        opts.policy.stream = true;
+        opts.dense_stream_device = ops::dense_stream_device_info(dev);
+
+        const dense::GgufUploadPlan full_plan = qwen4_gguf_plan(set, args, /*engram=*/false, opts);
+        const auto sharded = dram_sharded_table_for(
+            ttnn::DataType::BFLOAT16,
+            /*gr_fused=*/true,
+            /*gdn_proj=*/true,
+            /*qsa_fused=*/true,
+            /*shared_expert_bank_order=*/false);
+
+        dense::GgufUploadPlan upload_plan;
+        upload_plan.top = {"lm_head.weight"};
+        for (const auto& spec : full_plan.tensors) {
+            const std::string_view n = spec.internal_name;
+            if (n == "lm_head.weight" || n == "layers.0.attn_hyper_connection.down_inject.weight" ||
+                n == "layers.0.attn_hyper_connection.input_mix_weight_up.weight" ||
+                n == "layers.0.linear_attn.in_proj_qkv.weight" || n == "layers.0.linear_attn.in_proj_b.weight" ||
+                n == "layers.0.linear_attn.in_proj_a.weight" || n == "layers.1.self_attn.q_proj.weight" ||
+                n == "layers.1.self_attn.indexer.index_qk_proj.weight") {
+                upload_plan.tensors.push_back(spec);
+            }
+        }
+
+        const std::vector<int> layers{0, 1};
+        const dense::Weights weights(dev, set, sharded, upload_plan, layers, /*top=*/true);
+        CHECK(weights.has_layer(0));
+        CHECK(weights.has_layer(1));
+        CHECK(weights.has_top());
+
+        // Wired fused_gr_down Q8 tensor resolves to Q8Code / HiFi4 / FusedGrDown and uploads cleanly.
+        {
+            const auto& sp = weights.plan("layers.0.attn_hyper_connection.down_inject.weight");
+            CHECK(sp.logical == dense::LogicalFormat::Q8Code);
+            CHECK(sp.fidelity == dense::Fidelity::HiFi4);
+            CHECK(sp.layout.kind == dense::LayoutKind::FusedGrDown);
+            CHECK(weights.scale_at(0, "attn_hyper_connection.down_inject.weight").dtype() == ttnn::DataType::UINT16);
+        }
+
+        // Wired bulk Q8 tensors resolved to Q8Code / HiFi4 / BankOrder and match independent file decode on device.
+        auto check_q8_device = [&](int layer, std::string_view rel_name, std::string_view gguf_name) {
+            const std::string full_name = "layers." + std::to_string(layer) + "." + std::string(rel_name);
+            const auto& sp = weights.plan(full_name);
+            CHECK(sp.logical == dense::LogicalFormat::Q8Code);
+            CHECK(sp.fidelity == dense::Fidelity::HiFi4);
+            CHECK(sp.layout.kind == dense::LayoutKind::BankOrder);
+            const ttnn::Tensor& w_code = weights.at(layer, rel_name);
+            const ttnn::Tensor& w_scale = weights.scale_at(layer, rel_name);
+            const std::uint32_t K = sp.rows;
+            const std::uint32_t N = sp.cols;
+            std::vector<float> x_vals(32U * K);
+            for (std::size_t i = 0; i < x_vals.size(); ++i) {
+                x_vals[i] = std::sin(static_cast<float>(i + 1) * 0.09F) * 0.5F;
+            }
+            const tt::tt_metal::TensorSpec x_fp32_spec(
+                ttnn::Shape({1, 1, 32, K}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::FLOAT32,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    tt::tt_metal::MemoryConfig{}));
+            const ttnn::Tensor x =
+                ttnn::typecast(ttnn::Tensor::from_vector(x_vals, x_fp32_spec, &dev), ttnn::DataType::BFLOAT16);
+            ttnn::Tensor y =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, N}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+            ops::Q8CodeMatmulConfig cfg;
+            cfg.m_live = 32U;
+            ops::q8_code_matmul(x, w_code, w_scale, y, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const std::vector<float> y_dev = y.to_vector<float>();
+            const std::vector<float> w_ref = decode_card_dense_from_file(set, gguf_name, K, N);
+            const std::vector<float> y_ref = host_matmul(x_vals, w_ref, 32U, K, N);
+            const double err = rel_l2(y_dev, y_ref);
+            CAPTURE(full_name);
+            CAPTURE(err);
+            CHECK(err <= 1e-2);
+        };
+
+        check_q8_device(0, "attn_hyper_connection.input_mix_weight_up.weight", "blk.0.hc_attn_up.weight");
+        check_q8_device(0, "linear_attn.in_proj_qkv.weight", "blk.0.attn_qkv.weight");
+        check_q8_device(1, "self_attn.q_proj.weight", "blk.1.attn_q.weight");
+
+        // Unwired gdn_ab (ssm_beta) decoded to BF16 and matches independent file decode via ttnn::matmul.
+        {
+            const auto& sp = weights.plan("layers.0.linear_attn.in_proj_b.weight");
+            CHECK(sp.logical == dense::LogicalFormat::Bf16);
+            CHECK(sp.fidelity == dense::Fidelity::HiFi4);
+            const ttnn::Tensor& w = weights.at(0, "linear_attn.in_proj_b.weight");
+            CHECK(w.dtype() == ttnn::DataType::BFLOAT16);
+            const std::uint32_t K = w.logical_shape()[-2];
+            const std::uint32_t N = w.logical_shape()[-1];
+            std::vector<float> x_vals(32U * K);
+            for (std::size_t i = 0; i < x_vals.size(); ++i) {
+                x_vals[i] = std::cos(static_cast<float>(i + 1) * 0.13F) * 0.5F;
+            }
+            const ttnn::Tensor x = make_device_bf16(dev, x_vals, 32U, K);
+            const ttnn::Tensor y = ttnn::matmul(x, w);
+            const std::vector<float> y_dev = to_f32_vec(y);
+            const std::vector<float> w_ref = decode_card_dense_from_file(set, "blk.0.ssm_beta.weight", K, N);
+            const std::vector<float> y_ref = host_matmul(x_vals, w_ref, 32U, K, N);
+            const double err = rel_l2(y_dev, y_ref);
+            CAPTURE(err);
+            CHECK(err <= 1e-2);
+        }
+
+        // Unwired qsa_indexer under qsa_fused=true decodes to BankOrder BF16 and matches via ops::dense_stream.
+        {
+            const auto& sp = weights.plan("layers.1.self_attn.indexer.index_qk_proj.weight");
+            CHECK(sp.logical == dense::LogicalFormat::Bf16);
+            CHECK(sp.fidelity == dense::Fidelity::HiFi4);
+            CHECK(sp.layout.kind == dense::LayoutKind::BankOrder);
+            const ttnn::Tensor& w = weights.at(1, "self_attn.indexer.index_qk_proj.weight");
+            CHECK(w.dtype() == ttnn::DataType::BFLOAT16);
+            const std::uint32_t K = sp.rows;
+            const std::uint32_t N = sp.cols;
+            std::vector<float> x_vals(32U * K);
+            for (std::size_t i = 0; i < x_vals.size(); ++i) {
+                x_vals[i] = std::sin(static_cast<float>(i + 1U) * 0.11F) * 0.5F;
+            }
+            const ttnn::Tensor x = make_device_bf16(dev, x_vals, 32U, K);
+            ttnn::Tensor y =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, N}), ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, std::ref(dev));
+            ops::DenseStreamConfig ds_cfg{};
+            ds_cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
+            ds_cfg.placement = ops::DenseStreamPlacement::Direct16c;
+            ds_cfg.fidelity = tt::tt_metal::MathFidelity::HiFi4;
+            ds_cfg.m_live = 32U;
+            ops::dense_stream(x, w, y, ds_cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const std::vector<float> y_dev = to_f32_vec(y);
+            const std::vector<float> w_ref =
+                decode_card_dense_from_file(set, "blk.1.indexer.index_qk_proj.weight", K, N);
+            const std::vector<float> y_ref = host_matmul(x_vals, w_ref, 32U, K, N);
+            const double err = rel_l2(y_dev, y_ref);
+            CAPTURE(err);
+            CHECK(err <= 1e-2);
+        }
+
+        // Chunked Q8 lm_head.weight: 7 chunks of 512 cols; verify chunk 0 and final partially-padded chunk 6 on device.
+        {
+            const auto& hp = weights.plan("lm_head.weight");
+            CHECK(hp.logical == dense::LogicalFormat::Q8Code);
+            CHECK(hp.fidelity == dense::Fidelity::HiFi4);
+            CHECK(hp.layout.kind == dense::LayoutKind::BankOrder);
+            CHECK(hp.layout.chunks == 7U);
+            const auto code_chunks = weights.top_chunks("lm_head.weight");
+            const auto scale_chunks = weights.top_scale_chunks("lm_head.weight");
+            REQUIRE(code_chunks.size() == 7U);
+            REQUIRE(scale_chunks.size() == 7U);
+
+            const std::uint32_t K = hp.rows;
+            const std::uint32_t N = hp.cols;
+            const std::uint32_t chunk_cols = hp.layout.chunk_tiles * 32U;
+            const std::vector<float> w_full = decode_card_dense_from_file(set, "output.weight", K, N);
+
+            std::vector<float> x_vals(32U * K);
+            for (std::size_t i = 0; i < x_vals.size(); ++i) {
+                x_vals[i] = std::sin(static_cast<float>(i + 1) * 0.05F) * 0.5F;
+            }
+            const tt::tt_metal::TensorSpec x_fp32_spec(
+                ttnn::Shape({1, 1, 32, K}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::FLOAT32,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    tt::tt_metal::MemoryConfig{}));
+            const ttnn::Tensor x =
+                ttnn::typecast(ttnn::Tensor::from_vector(x_vals, x_fp32_spec, &dev), ttnn::DataType::BFLOAT16);
+
+            for (std::uint32_t c : {0U, 6U}) {
+                ttnn::Tensor y = ttnn::zeros(
+                    ttnn::Shape({1, 1, 32, chunk_cols}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+                ops::Q8CodeMatmulConfig cfg;
+                cfg.m_live = 32U;
+                ops::q8_code_matmul(x, code_chunks[c], scale_chunks[c], y, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                const std::vector<float> y_dev = y.to_vector<float>();
+                REQUIRE(y_dev.size() == std::size_t{32U} * chunk_cols);
+
+                const std::uint32_t first_col = c * chunk_cols;
+                const std::uint32_t valid_cols = first_col < N ? std::min(chunk_cols, N - first_col) : 0U;
+                std::vector<float> w_chunk(std::size_t{K} * chunk_cols, 0.0F);
+                for (std::uint32_t k = 0; k < K; ++k) {
+                    std::memcpy(
+                        w_chunk.data() + (std::size_t{k} * chunk_cols),
+                        w_full.data() + (std::size_t{k} * N) + first_col,
+                        std::size_t{valid_cols} * sizeof(float));
+                }
+                const std::vector<float> y_ref = host_matmul(x_vals, w_chunk, 32U, K, chunk_cols);
+                const double err = rel_l2(y_dev, y_ref);
+                CAPTURE(c);
+                CAPTURE(err);
+                CHECK(err <= 1e-2);
+                // Trailing padded columns on chunk 6 must be identically zero.
+                for (std::uint32_t r = 0; r < 32U; ++r) {
+                    for (std::uint32_t col = valid_cols; col < chunk_cols; ++col) {
+                        REQUIRE(y_dev[(std::size_t{r} * chunk_cols) + col] == 0.0F);
+                    }
+                }
+            }
+        }
+    }
+
+    TEST_CASE("card dense: GrRead shared GrScratch::di promotion (BankOrder/Q8Code and Interleaved + WidthSharded)") {
+        ttnn::MeshDevice& dev = test::dense::device();
+        const test::TempDir tmp;
+        // Reuse a compact Card File only as a GgufSet handle for dense::Weights; the 6 unfused GR specs below
+        // produce their pages directly in memory so GrRead promotion stays independent of v2 Card gr_fused=true.
+        const std::filesystem::path card_path = write_mini_gguf_q8_card_file(tmp.path("gr_share_handle.card.gguf"));
+        const GgufSet set(card_path);
+        const Qwen4Args args = Qwen4Args::from_gguf(set);
+
+        constexpr std::uint32_t kBanks = 8U;
+        const std::uint32_t kKHc = static_cast<std::uint32_t>(args.hc_count * args.hidden_size);       // 256
+        const std::uint32_t kHcLowrank = static_cast<std::uint32_t>(args.hc_lowrank);                  // 32
+        const std::uint32_t kDiCols = kHcLowrank + (32U * static_cast<std::uint32_t>(args.hc_count));  // 160
+
+        const auto make_bf16_tiles = [](std::uint32_t K, std::uint32_t padded_cols, std::uint32_t seed) {
+            const std::uint32_t kt = (K + 31U) / 32U;
+            const std::uint32_t nt = (padded_cols + 31U) / 32U;
+            std::vector<std::byte> buf(std::size_t{kt} * nt * 2048U, std::byte{0});
+            const std::size_t elems = buf.size() / 2U;
+            for (std::size_t i = 0; i < elems; ++i) {
+                const float v = std::sin(static_cast<float>(i + 1U) * 0.031F + static_cast<float>(seed)) * 0.25F;
+                const std::uint16_t bits = std::bit_cast<std::uint16_t>(bfloat16(v));
+                std::memcpy(buf.data() + (i * 2U), &bits, sizeof(bits));
+            }
+            return buf;
+        };
+
+        GgufPlanOptions v2_opts{};
+        v2_opts.gr_fused = true;
+        v2_opts.qsa_fused = true;
+        v2_opts.engram_fused = true;
+        v2_opts.policy.stream = true;
+        v2_opts.dense_stream_device = ops::dense_stream_device_info(dev);
+        const dense::GgufUploadPlan v2_plan = qwen4_gguf_plan(set, args, /*engram=*/false, v2_opts);
+        const auto find_v2_spec = [&](std::string_view name) {
+            for (const auto& s : v2_plan.tensors) {
+                if (s.internal_name == name) {
+                    return s;
+                }
+            }
+            throw std::logic_error("missing spec " + std::string(name));
+        };
+
+        const auto constraints_for = [&](std::string_view name, std::span<const dense::ds::Entry> table) {
+            dense::MatrixConstraints c{.dram_banks = kBanks, .dram_cores = 110U};
+            const std::size_t dot = name.find("layers.0.");
+            const std::string_view key = (dot == 0U) ? name.substr(9U) : name;
+            if (const dense::ds::Entry* e = dense::ds::entry(table, key); e != nullptr && e->readers > 0U) {
+                c.readers = e->readers;
+                c.chunks = e->chunks;
+                c.out = e->out;
+                c.pads = e->pads;
+            }
+            return c;
+        };
+
+        const auto make_bf16_spec = [&](std::string name,
+                                        std::uint32_t K,
+                                        std::uint32_t N,
+                                        std::uint32_t seed,
+                                        std::span<const dense::ds::Entry> table) {
+            const dense::MatrixConstraints c = constraints_for(name, table);
+            dense::MatrixRequest req{
+                .internal_name = name,
+                .family = "gr_hc",
+                .sources = {dense::MatrixSource{.type = gguf::Type::BF16, .dims = {K, N}}},
+                .rows = K,
+                .cols = N,
+                .stage_dtype = ttnn::DataType::BFLOAT16,
+                .fidelity = dense::Fidelity::HiFi4,
+                .layout = c.readers > 0U ? dense::LayoutKind::WidthSharded : dense::LayoutKind::Interleaved,
+                .explicit_dtype_override = true};
+            dense::MatrixPlan mp = dense::resolve_matrix_plan(req, dense::DensePolicy{}, c);
+            return dense::GgufTensorSpec{
+                .internal_name = std::move(name),
+                .layer = 0,
+                .rows = K,
+                .cols = N,
+                .dtype = ttnn::DataType::BFLOAT16,
+                .produce_pages =
+                    [K, seed, make_bf16_tiles](
+                        const GgufSet&, std::uint32_t, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                        out = make_bf16_tiles(K, padded_cols, seed);
+                    },
+                .plan = std::move(mp)};
+        };
+
+        const auto make_q8_di_spec =
+            [&](std::string name, std::uint32_t seed, std::span<const dense::ds::Entry> table) {
+                const dense::MatrixConstraints c = constraints_for(name, table);
+                dense::MatrixRequest q8_req{
+                    .internal_name = name,
+                    .family = "gr_hc",
+                    .sources = {dense::MatrixSource{.type = gguf::Type::TTIOM_Q8_CODE_SCALE, .dims = {kKHc, kDiCols}}},
+                    .rows = kKHc,
+                    .cols = kDiCols,
+                    .stage_dtype = ttnn::DataType::BFLOAT16,
+                    .fidelity = dense::Fidelity::HiFi4,
+                    .layout = c.readers > 0U ? dense::LayoutKind::WidthSharded : dense::LayoutKind::Interleaved,
+                    .q8_scale_groups_intact = true,
+                    .explicit_dtype_override = false};
+                dense::MatrixPlan q8_plan = dense::resolve_matrix_plan(q8_req, dense::DensePolicy{}, c);
+                dense::MatrixRequest fb_req = q8_req;
+                fb_req.q8_scale_groups_intact = false;
+                fb_req.explicit_dtype_override = true;
+                dense::MatrixPlan fb_plan = dense::resolve_matrix_plan(fb_req, dense::DensePolicy{}, c);
+
+                dense::Q8PageSpec q8{};
+                q8.produce = [kKHc, kDiCols, seed](
+                                 const GgufSet&,
+                                 std::uint32_t,
+                                 std::uint32_t,
+                                 std::vector<std::byte>& code,
+                                 std::vector<std::byte>& scale) -> std::optional<ops::Q8CodeError> {
+                    const std::vector<std::byte> raw = make_synthetic_q8_0(kKHc, kDiCols, seed);
+                    const ops::Q8CodeGeometry geom = ops::q8_code_geometry(kKHc, kDiCols, kBanks);
+                    code.resize(geom.padded_code_bytes);
+                    scale.resize(geom.padded_scale_bytes);
+                    return ops::pack_q8_0_bank_local(raw, kKHc, kDiCols, kBanks, code, scale);
+                };
+                q8.code_device_spec = [kKHc, kDiCols](ttnn::MeshDevice& d) {
+                    const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(d);
+                    const ops::Q8CodeMatmulPlan p = ops::plan_q8_code_matmul(kKHc, kDiCols, info);
+                    return tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1, 1, p.geometry.nt_per_bank * 32U, p.geometry.banks * kKHc}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::BFLOAT8_B,
+                            tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                            ops::q8_code_weight_memory_config(p, d)));
+                };
+                q8.scale_device_spec = [kKHc, kDiCols](ttnn::MeshDevice& d) {
+                    const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(d);
+                    const ops::Q8CodeMatmulPlan p = ops::plan_q8_code_matmul(kKHc, kDiCols, info);
+                    return tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1, 1, p.geometry.nt_per_bank, p.geometry.banks * p.geometry.kt * 32U}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::UINT16,
+                            tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                            ops::q8_code_scale_memory_config(p, d)));
+                };
+                q8.fallback_dtype = ttnn::DataType::BFLOAT16;
+                q8.fallback_produce_pages =
+                    [kKHc, seed, make_bf16_tiles](
+                        const GgufSet&, std::uint32_t, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                        out = make_bf16_tiles(kKHc, padded_cols, seed);
+                    };
+                q8.fallback_plan = std::move(fb_plan);
+                q8.fallback_reason_prefix = "test";
+                return dense::GgufTensorSpec{
+                    .internal_name = std::move(name),
+                    .layer = 0,
+                    .rows = kKHc,
+                    .cols = kDiCols,
+                    .dtype = q8_plan.storage,
+                    .plan = std::move(q8_plan),
+                    .q8 = std::move(q8)};
+            };
+
+        // Exercise both owning-read layouts whose unpadded di width (logical_di = 32 + 128 = 160) is smaller than
+        // the sharing WidthSharded read's padded width (8 banks * 32 = 256):
+        //   1. attn = BankOrder/Q8Code, ffn = WidthSharded BF16 (UD-Q4_K_XL mix)
+        //   2. attn = Interleaved BF16, ffn = WidthSharded BF16
+        for (const bool attn_interleaved : {false, true}) {
+            CAPTURE(attn_interleaved);
+            auto sharded = dram_sharded_table_for(
+                ttnn::DataType::BFLOAT16,
+                /*gr_fused=*/false,
+                /*gdn_proj=*/true,
+                /*qsa_fused=*/false,
+                /*shared_expert_bank_order=*/false);
+            if (attn_interleaved) {
+                std::erase_if(sharded, [](const dense::ds::Entry& e) {
+                    return e.name == "attn_hyper_connection.down_inject.weight";
+                });
+            }
+
+            dense::GgufUploadPlan upload_plan;
+            upload_plan.tensors.push_back(find_v2_spec("layers.0.attn_hyper_connection.hc_norm.weight"));
+            upload_plan.tensors.push_back(
+                attn_interleaved
+                    ? make_bf16_spec("layers.0.attn_hyper_connection.down_inject.weight", kKHc, kDiCols, 7U, sharded)
+                    : make_q8_di_spec("layers.0.attn_hyper_connection.down_inject.weight", 7U, sharded));
+            upload_plan.tensors.push_back(make_bf16_spec(
+                "layers.0.attn_hyper_connection.input_mix_weight_up.weight", kHcLowrank, kKHc, 8U, sharded));
+            upload_plan.tensors.push_back(find_v2_spec("layers.0.mlp_hyper_connection.hc_norm.weight"));
+            upload_plan.tensors.push_back(
+                make_bf16_spec("layers.0.mlp_hyper_connection.down_inject.weight", kKHc, kDiCols, 9U, sharded));
+            upload_plan.tensors.push_back(make_bf16_spec(
+                "layers.0.mlp_hyper_connection.input_mix_weight_up.weight", kHcLowrank, kKHc, 10U, sharded));
+            REQUIRE(upload_plan.tensors.size() == 6U);
+
+            const std::vector<int> layers{0};
+            const dense::Weights weights(dev, set, sharded, upload_plan, layers, /*top=*/false);
+            const auto& attn_plan = weights.plan("layers.0.attn_hyper_connection.down_inject.weight");
+            const auto& ffn_plan = weights.plan("layers.0.mlp_hyper_connection.down_inject.weight");
+            REQUIRE(
+                attn_plan.layout.kind ==
+                (attn_interleaved ? dense::LayoutKind::Interleaved : dense::LayoutKind::BankOrder));
+            REQUIRE(ffn_plan.layout.kind == dense::LayoutKind::WidthSharded);
+            REQUIRE(ffn_plan.layout.chunk_tiles * 32U > ffn_plan.cols);
+
+            constexpr int kR = 32;
+            const std::uint32_t streams = static_cast<std::uint32_t>(args.hc_count * args.hidden_size);
+            const std::uint32_t hidden = static_cast<std::uint32_t>(args.hidden_size);
+
+            auto make_fp32 = [&](std::uint32_t w, float seed) {
+                std::vector<float> vals(static_cast<std::size_t>(kR) * w, 0.0F);
+                if (seed != 0.0F) {
+                    for (std::size_t i = 0; i < vals.size(); ++i) {
+                        vals[i] = std::sin(static_cast<float>(i + 1U) * 0.07F + seed) * 0.5F;
+                    }
+                }
+                const tt::tt_metal::TensorSpec spec(
+                    ttnn::Shape({1, 1, static_cast<std::uint32_t>(kR), w}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::FLOAT32,
+                        tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                        tt::tt_metal::MemoryConfig{}));
+                return ttnn::Tensor::from_vector(vals, spec, &dev);
+            };
+            auto make_bf16_zero = [&](std::uint32_t w) {
+                return ttnn::zeros(
+                    ttnn::Shape({1, 1, static_cast<std::uint32_t>(kR), w}),
+                    ttnn::DataType::BFLOAT16,
+                    ttnn::Layout::TILE,
+                    std::ref(dev));
+            };
+
+            const RecipeOptions rec_opts{.layers = layers, .top = false, .allocate_state = false};
+            Buffers buffers(dev, kR);
+            StepTables tables(dev, kR);
+            const Precision prec{.hc = true};
+            dense::Config cfg{};
+            const dense::ShapeEnv shape_env{.device = dev, .R = kR, .config = cfg};
+            SessionState session_state{};
+            StageEnv env{
+                .device = dev,
+                .args = args,
+                .weights = weights,
+                .options = rec_opts,
+                .buffers = buffers,
+                .tables = tables,
+                .R = kR,
+                .precision = prec,
+                .shape = shape_env,
+                .state = session_state,
+                .gr_fused = false};
+
+            ttnn::Tensor in_attn = make_fp32(streams, 1.0F);
+            ttnn::Tensor in_ffn = make_fp32(streams, 2.0F);
+
+            // Shared pair: attn owns scratch (logical_di = 160), ffn shares and promotes di to 256.
+            ttnn::Tensor sh_attn_x = make_bf16_zero(hidden);
+            ttnn::Tensor sh_attn_x32 = make_fp32(hidden, 0.0F);
+            ttnn::Tensor sh_attn_post = make_fp32(kPostWidth, 0.0F);
+            ttnn::Tensor sh_ffn_x = make_bf16_zero(hidden);
+            ttnn::Tensor sh_ffn_x32 = make_fp32(hidden, 0.0F);
+            ttnn::Tensor sh_ffn_post = make_fp32(kPostWidth, 0.0F);
+
+            auto sh_attn = make_gr_read(
+                env,
+                GrReadSpec{
+                    .points = "attn",
+                    .weights = "attn_hyper_connection.",
+                    .top = false,
+                    .in = in_attn,
+                    .x = &sh_attn_x,
+                    .x32 = sh_attn_x32,
+                    .post = &sh_attn_post,
+                    .share = nullptr});
+            auto sh_ffn = make_gr_read(
+                env,
+                GrReadSpec{
+                    .points = "ffn",
+                    .weights = "mlp_hyper_connection.",
+                    .top = false,
+                    .in = in_ffn,
+                    .x = &sh_ffn_x,
+                    .x32 = sh_ffn_x32,
+                    .post = &sh_ffn_post,
+                    .share = sh_attn.get()});
+
+            // Unshared references.
+            ttnn::Tensor ref_attn_x = make_bf16_zero(hidden);
+            ttnn::Tensor ref_attn_x32 = make_fp32(hidden, 0.0F);
+            ttnn::Tensor ref_attn_post = make_fp32(kPostWidth, 0.0F);
+            ttnn::Tensor ref_ffn_x = make_bf16_zero(hidden);
+            ttnn::Tensor ref_ffn_x32 = make_fp32(hidden, 0.0F);
+            ttnn::Tensor ref_ffn_post = make_fp32(kPostWidth, 0.0F);
+
+            auto ref_attn = make_gr_read(
+                env,
+                GrReadSpec{
+                    .points = "attn",
+                    .weights = "attn_hyper_connection.",
+                    .top = false,
+                    .in = in_attn,
+                    .x = &ref_attn_x,
+                    .x32 = ref_attn_x32,
+                    .post = &ref_attn_post,
+                    .share = nullptr});
+            auto ref_ffn = make_gr_read(
+                env,
+                GrReadSpec{
+                    .points = "ffn",
+                    .weights = "mlp_hyper_connection.",
+                    .top = false,
+                    .in = in_ffn,
+                    .x = &ref_ffn_x,
+                    .x32 = ref_ffn_x32,
+                    .post = &ref_ffn_post,
+                    .share = nullptr});
+
+            REQUIRE_NOTHROW(sh_attn->run(0));
+            REQUIRE_NOTHROW(sh_ffn->run(0));
+            REQUIRE_NOTHROW(ref_attn->run(0));
+            REQUIRE_NOTHROW(ref_ffn->run(0));
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+            const auto check_eq_nonzero = [](const ttnn::Tensor& got, const ttnn::Tensor& ref) {
+                const std::vector<float> g = to_f32_vec(got);
+                const std::vector<float> r = to_f32_vec(ref);
+                REQUIRE(g.size() == r.size());
+                CHECK(g == r);
+                const bool any_nonzero = std::any_of(g.begin(), g.end(), [](float v) { return v != 0.0F; });
+                CHECK(any_nonzero);
+            };
+            check_eq_nonzero(sh_attn_x32, ref_attn_x32);
+            check_eq_nonzero(sh_attn_x, ref_attn_x);
+            check_eq_nonzero(sh_attn_post, ref_attn_post);
+            check_eq_nonzero(sh_ffn_x32, ref_ffn_x32);
+            check_eq_nonzero(sh_ffn_x, ref_ffn_x);
+            check_eq_nonzero(sh_ffn_post, ref_ffn_post);
         }
     }
 }
