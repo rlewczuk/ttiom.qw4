@@ -37,6 +37,7 @@
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/bfloat16.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
+#include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
@@ -157,6 +158,14 @@ public:
 
     void run(int layer) override {
         const auto R = static_cast<std::uint32_t>(env_.R);
+        // When all three FFN L1 consumers opt in (GR-HANDOFF), FusedGrRead elides the DRAM ffn_x mirror.
+        // Host-routed steps (Router::run, never Fast-path run_fast) still stage ffn_x to host for Cold Experts
+        // and may fall back to scan mode (v == 0) reading DRAM ffn_x; materialize ffn_x_l1 -> x_ in place.
+        const auto& h = env_.buffers.handoff;
+        if (layer < env_.args.num_hidden_layers && !env_.gr_points_active() && env_.buffers.ffn_x_l1.has_value() &&
+            h.router_reads_l1 && h.shared_expert_reads_l1 && h.moe_hot_reads_l1) {
+            ttnn::to_memory_config(*env_.buffers.ffn_x_l1, tt::tt_metal::MemoryConfig{}, std::nullopt, x_);
+        }
         project(layer);
         const auto half = static_cast<std::uint32_t>(kWidth / 2), width = static_cast<std::uint32_t>(staging_width());
         ttnn::experimental::slice_write(ttnn::untilize(x_), staging_x_, {0, 0, 0, 0}, {1, 1, R, kWidth}, {1, 1, 1, 1});

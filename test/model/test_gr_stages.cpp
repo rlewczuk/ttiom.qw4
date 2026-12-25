@@ -1756,7 +1756,7 @@ TEST_CASE("GR handoff: shared_expert_layout=fused opts in shared_expert_reads_l1
     ctx.write(b.shared_y, sentinel);
     ctx.write(b.routed, "routed.out");
     p.slots().gr_read_ffn->run(0);
-    p.slots().router->run(0);
+    p.slots().router->run_fast(0);
     p.slots().shared_expert->run(0);
     p.slots().gr_write_ffn->run(0);
     tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));

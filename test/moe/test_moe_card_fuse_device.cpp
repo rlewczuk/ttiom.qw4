@@ -839,3 +839,203 @@ TEST_CASE("CARD-MOE-FUSE device: Fast-path B_L v1, fused AB_L, Verify M_live=4, 
         step->end(conc_step);
     }
 }
+
+TEST_CASE("CARD-MOE-FUSE device: mixed hot/cold with routed_l1 and add_cold_to_l1 matches unfused reference") {
+    const ttiom::test::TempDir tmp;
+    const std::filesystem::path card_path = write_synthetic_bfp4_card(tmp.path("card-moe-mixed.gguf"));
+    const std::filesystem::path profile_path =
+        ttiom::test::moe::write_uniform_profile(tmp.path("usage-profile.shipped"), kCardLayers, kCardExperts, kCardK);
+    const GgufSet gguf(card_path);
+    REQUIRE(gguf.is_card_file());
+
+    const moe::DeviceForm device_form = moe::make_device_form(gguf);
+    const moe::MoeShape shape{
+        .backbone_layers = kCardLayers,
+        .drafter_layers = 0,
+        .experts = kCardExperts,
+        .k = kCardK,
+        .dim = kCardDim,
+        .inter = kCardInter,
+        .swiglu_limit = 0.0F};
+
+    host::ThreadPool pool(host::ThreadPoolOptions{.cpus = available_cpus(2)});
+    auto form = host::make_host_form(gguf, shape);
+    std::vector<std::uint64_t> sb;
+    sb.reserve(static_cast<std::size_t>(kCardLayers) * kCardExperts);
+    for (int l = 0; l < kCardLayers; ++l) {
+        for (int e = 0; e < kCardExperts; ++e) {
+            sb.push_back(form->slot_bytes(l, e));
+        }
+    }
+
+    auto make_step = [&](bool fused_experts, int loaded_on_l0) {
+        placement::UsageProfile profile = placement::UsageProfile::load(
+            {.shipped = profile_path,
+             .learned = profile_path.parent_path() / "unused.learned",
+             .read_only = true,
+             .shipped_only = true,
+             .layers = static_cast<std::uint16_t>(kCardLayers),
+             .experts = static_cast<std::uint16_t>(kCardExperts)});
+        auto reader =
+            std::make_unique<reader::Reader>(reader::Replicas::open(gguf, {}).files(), reader::ReaderConfig{});
+        const reader::Pack pack = reader::file_pack(form->locate(0, 0).file);
+        const auto floor = static_cast<std::uint32_t>(reader->lanes(pack)) + static_cast<std::uint32_t>(pool.size());
+        const placement::HostBudget host_budget = placement::host_classes(std::uint64_t{16} << 20, sb, floor, profile);
+
+        // Full slot capacity on all Backbone layers (so fused_l1_out() == true when fused_experts == true),
+        // but only `loaded_on_l0` experts initially loaded on layer 0 (simulating in-flight async initial load).
+        placement::CardPlacement pl;
+        pl.slots = {static_cast<std::uint16_t>(kCardExperts), static_cast<std::uint16_t>(kCardExperts)};
+        pl.spare = {0U, 0U};
+        std::uint32_t next_id = 1;
+        for (int e = 0; e < loaded_on_l0; ++e) {
+            pl.loads.push_back(placement::Promotion{
+                .id = next_id++, .layer = 0, .expert = static_cast<placement::Expert>(e), .replaces = -1});
+        }
+        for (int e = 0; e < kCardExperts; ++e) {
+            pl.loads.push_back(placement::Promotion{
+                .id = next_id++, .layer = 1, .expert = static_cast<placement::Expert>(e), .replaces = -1});
+        }
+
+        struct Owned {
+            placement::UsageProfile profile;
+            std::unique_ptr<reader::Reader> reader;
+            std::unique_ptr<MoeStep> step;
+        };
+        auto owned = std::make_unique<Owned>(Owned{std::move(profile), std::move(reader), nullptr});
+        ExpertCacheConfig cache_cfg{};
+        HostCacheConfig host_cfg{
+            .layers = static_cast<std::uint16_t>(kCardLayers),
+            .experts = static_cast<std::uint16_t>(kCardExperts),
+            .lock = false};
+        auto pol = std::make_unique<ScriptedPolicy>(pl);
+        MoeOptions opts;
+        opts.fast_path = true;
+        opts.fused_experts = fused_experts;
+        opts.host_fill = false;
+        auto backend = moe::make_backend(
+            shape, *form, gguf, device_form, pool, cache_cfg, *owned->reader, host_cfg, fused_experts);
+        owned->step = moe::testing::make(
+            std::move(backend), shape, std::move(pol), owned->profile, nullptr, std::move(opts), host_budget);
+        const dense::Context ctx{
+            .device = device(),
+            .decode_rows = kCardDecodeRows,
+            .chunk_tokens = kCardDecodeRows,
+            .sweep_tokens = kCardDecodeRows,
+            .gguf = &gguf};
+        owned->step->prepare(ctx);
+        owned->step->load_initial_experts(true);
+        return owned;
+    };
+
+    // Deterministic BF16 x tensor (row 0 active).
+    std::vector<bfloat16> x_host(std::size_t{32} * kCardDim, bfloat16(0.0F));
+    for (int c = 0; c < kCardDim; ++c) {
+        x_host[static_cast<std::size_t>(c)] = bfloat16(std::sin(static_cast<float>(c + 1) * 0.13F));
+    }
+    const ttnn::Tensor x_dram = tt::tt_metal::to_layout(
+                                    ttnn::Tensor::from_vector(
+                                        x_host,
+                                        tt::tt_metal::TensorSpec(
+                                            ttnn::Shape({1, 1, 32, kCardDim}),
+                                            tt::tt_metal::TensorLayout(
+                                                ttnn::DataType::BFLOAT16,
+                                                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                                                tt::tt_metal::MemoryConfig{}))),
+                                    ttnn::Layout::TILE)
+                                    .to_device(&device());
+    const ttnn::Tensor x_l1 = ttnn::to_memory_config(x_dram, l1_width_sharded_256());
+
+    ttnn::Tensor out_l1 = ttnn::create_device_tensor(
+        tt::tt_metal::TensorSpec(
+            ttnn::Shape({1, 1, 32, kCardDim}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), l1_width_sharded_256())),
+        &device());
+    ttnn::Tensor out_dram =
+        ttnn::zeros(ttnn::Shape({1, 1, 32, kCardDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(device()));
+    ttnn::Tensor live_rows = ttnn::Tensor::from_vector(
+        std::vector<std::uint32_t>{1U},
+        tt::tt_metal::TensorSpec(
+            ttnn::Shape({1}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::UINT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{})),
+        &device());
+
+    // Picks span experts {0, 1, 2, 10, 15, 20, 25, 35}.
+    // With loaded_on_l0 = 3 -> 3 hot + 5 cold; loaded_on_l0 = 0 -> 0 hot + 8 cold; loaded_on_l0 = 40 -> 8 hot + 0 cold.
+    const std::array<std::int32_t, kCardK> picks{0, 1, 2, 10, 15, 20, 25, 35};
+    const std::array<float, kCardK> weights{0.20F, 0.18F, 0.15F, 0.13F, 0.11F, 0.09F, 0.08F, 0.06F};
+
+    for (const int loaded : {0, 3, 40}) {
+        CAPTURE(loaded);
+        auto fused = make_step(/*fused_experts=*/true, loaded);
+        auto unfused = make_step(/*fused_experts=*/false, loaded);
+        REQUIRE(fused->step->fused_l1_out());
+        REQUIRE_FALSE(unfused->step->fused_l1_out());
+
+        const std::array<std::int32_t, 1> tok{1};
+        const Step s{.mode = Mode::Decode, .tokens = tok, .start_pos = 0, .logits = Logits::None};
+
+        // Run fused path with L1 handoff (routed_l1 + add_cold_to_l1).
+        fused->step->begin(s);
+        const dense::MoeInput in_fused{
+            .step = s,
+            .layer = 0,
+            .rows = 1,
+            .k = kCardK,
+            .picks = picks,
+            .weights = weights,
+            .x_host = [&x_host] { return std::span<const bfloat16>(x_host.data(), kCardDim); },
+            .routed_l1 = &out_l1};
+        const int vf = fused->step->route(in_fused);
+        fused->step->hot(dense::MoeDeviceInput{
+            .layer = 0,
+            .x = x_dram,
+            .chunk = 0,
+            .variant = vf,
+            .live_rows = &live_rows,
+            .x_l1 = &x_l1,
+            .out_l1 = &out_l1});
+        fused->step->cold(in_fused);
+        finish();
+        const std::vector<float> got_fused =
+            ttnn::to_memory_config(out_l1, tt::tt_metal::MemoryConfig{}).to_vector<float>();
+        fused->step->end(s);
+
+        // Run unfused DRAM reference path.
+        unfused->step->begin(s);
+        const dense::MoeInput in_unfused{
+            .step = s,
+            .layer = 0,
+            .rows = 1,
+            .k = kCardK,
+            .picks = picks,
+            .weights = weights,
+            .x_host = [&x_host] { return std::span<const bfloat16>(x_host.data(), kCardDim); },
+            .routed_l1 = nullptr};
+        const int vu = unfused->step->route(in_unfused);
+        unfused->step->hot(
+            dense::MoeDeviceInput{.layer = 0, .x = x_dram, .chunk = 0, .variant = vu, .live_rows = &live_rows});
+        unfused->step->cold(in_unfused);
+        unfused->step->combine(dense::MoeDeviceInput{.layer = 0, .x = x_dram, .chunk = 0}, out_dram);
+        finish();
+        const std::vector<float> got_ref = out_dram.to_vector<float>();
+        unfused->step->end(s);
+
+        REQUIRE(has_nonzero(std::span<const float>(got_ref.data(), kCardDim)));
+        double sum_sq_diff = 0.0;
+        double sum_sq_ref = 0.0;
+        for (int c = 0; c < kCardDim; ++c) {
+            const double d = static_cast<double>(got_fused[c]) - static_cast<double>(got_ref[c]);
+            const double r = static_cast<double>(got_ref[c]);
+            sum_sq_diff += d * d;
+            sum_sq_ref += r * r;
+        }
+        const double rel_l2 = std::sqrt(sum_sq_diff / std::max(sum_sq_ref, 1e-30));
+        CAPTURE(rel_l2);
+        CHECK(rel_l2 < 1e-2);
+    }
+}

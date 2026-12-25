@@ -557,6 +557,71 @@ TEST_SUITE("device") {
         }
     }
 
+    TEST_CASE(
+        "router fused: when moe_hot_reads_l1 elides DRAM ffn_x, Router::run stages L1 ffn_x_l1 for cold experts") {
+        t::Fixture& f_fused = t::Fixture::get({.layers = {0}});
+        t::Driver d_fused(f_fused, "s1", 0);
+        const std::vector<std::int32_t>& tokens = d_fused.golden().tokens();
+        constexpr float kSentinel = 123.5f;
+        for (const int rows : {1, 4}) {
+            CAPTURE(rows);
+            const ttiom::dense::Step step{
+                .mode = rows == 1 ? ttiom::dense::Mode::Decode : ttiom::dense::Mode::Prefill,
+                .tokens = std::span(tokens).first(static_cast<std::size_t>(rows)),
+                .start_pos = 0,
+                .logits = ttiom::dense::Logits::Last};
+            (void)d_fused.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                REQUIRE(b.ffn_x_l1.has_value());
+                REQUIRE(b.handoff.router_reads_l1);
+                REQUIRE(b.handoff.shared_expert_reads_l1);
+                const bool saved_moe_in = b.handoff.moe_hot_reads_l1;
+                struct Restore {
+                    bool& flag;
+                    bool prev;
+                    ~Restore() { flag = prev; }
+                } restore{b.handoff.moe_hot_reads_l1, saved_moe_in};
+                b.handoff.moe_hot_reads_l1 = true;
+
+                // Populate ffn_x_l1 from golden ffn.x, then overwrite DRAM ffn_x with a sentinel to model
+                // FusedGrRead eliding mirror_dram when all FFN L1 consumers opt in.
+                c.write(b.ffn_x, c.golden_padded("ffn.x"));
+                ttnn::to_memory_config(b.ffn_x, b.ffn_x_l1->memory_config(), std::nullopt, *b.ffn_x_l1);
+                finish();
+                const std::vector<bfloat16> expected_x = b.ffn_x.to_vector<bfloat16>();
+                const t::HostTensor<float> sentinel{
+                    {t::kDecodeR, q::kWidth},
+                    std::vector<float>(static_cast<std::size_t>(t::kDecodeR) * q::kWidth, kSentinel)};
+                c.write(b.ffn_x, sentinel);
+
+                ttiom::dense::ShapeEnv& shape_env = c.driver.env(c.program.env().R);
+                ttiom::dense::PointSink* old = shape_env.points;
+                shape_env.points = nullptr;
+                c.program.slots().router->run(c.layer);
+                shape_env.points = old;
+                finish();
+
+                const std::vector<float> staging = t::read_floats(b.staging);
+                const std::vector<bfloat16> dram_x = b.ffn_x.to_vector<bfloat16>();
+                for (int r = 0; r < rows; ++r) {
+                    std::vector<bfloat16> staged_row(q::kWidth);
+                    std::memcpy(
+                        staged_row.data(),
+                        staging.data() + static_cast<std::ptrdiff_t>(r * kStagingWidth),
+                        q::kWidth * sizeof(bfloat16));
+                    for (int col = 0; col < q::kWidth; ++col) {
+                        const std::size_t idx = static_cast<std::size_t>(r) * q::kWidth + static_cast<std::size_t>(col);
+                        REQUIRE(
+                            std::bit_cast<std::uint16_t>(staged_row[static_cast<std::size_t>(col)]) ==
+                            std::bit_cast<std::uint16_t>(expected_x[idx]));
+                        REQUIRE(
+                            std::bit_cast<std::uint16_t>(dram_x[idx]) == std::bit_cast<std::uint16_t>(expected_x[idx]));
+                    }
+                }
+            });
+        }
+    }
+
     TEST_CASE("router fused: preserving PointSink captures logits_out_ and probs, and omits logits when unwanted") {
         t::Fixture& f_fused = t::Fixture::get({.layers = {0}});
         t::Fixture& f_unfused = t::Fixture::get({.layers = {0}, .router_fused = false});
