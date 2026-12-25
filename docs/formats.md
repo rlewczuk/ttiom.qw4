@@ -11,6 +11,7 @@ The byte-level formats of the portable `qwen4exp` GGUF model, the Usage Profile,
 | Format | Writers | Readers |
 |---|---|---|
 | Portable `qwen4exp` GGUF (`--model`) | `ttiom-convert` (`build`), or external (`llama.cpp`, Unsloth) | `LOADER` (`GgufSet`), `ttiom-convert verify`, standard GGUF tools |
+| Card File (`*.card.gguf`, `--model`) | `ttiom-convert card` (from HF BF16 or loadable GGUF) | `LOADER` (`GgufSet`, `validate_card_file`), `ttiom-convert verify` |
 | Usage Profile, `usage-profile.shipped` | `PROFILE` | `POLICY` (`UsageProfile::load`), `PROFILE` (`compare`) |
 | Usage Profile, `usage-profile.learned` | `POLICY` (`UsageProfile::save`, run by the engine) | `POLICY` |
 | Prompt Cache files (`prompt_cache.ssd.dirs`) | `SsdTier` writer | `SsdTier` startup scan and `fetch` |
@@ -25,6 +26,7 @@ The byte-level formats of the portable `qwen4exp` GGUF model, the Usage Profile,
 | Format | Magic | Version |
 |---|---|---|
 | Portable `qwen4exp` GGUF | GGUF v3, `general.architecture` = `qwen4exp` (shard 0 only) | GGUF format version 3 |
+| Card File (`*.card.gguf`) | GGUF v3, `general.architecture` = `qwen4exp` + `ttiom.card.layout_version` | GGUF v3, `ttiom.card.layout_version` = 2 |
 | Usage Profile | bytes 0–7 = ASCII `TTIOM-UP` | u16 major at byte 8 = 1, u16 minor at byte 10 = 0 |
 | Prompt Cache object, Entry file | bytes 0–7 = ASCII `ttiompc1`, `ttiompe1` | u32 at byte 8 = 1 |
 | Routing trace | bytes 0–7 = ASCII `TTIOM-RT` | u16 major at byte 8 = 2, u16 minor at byte 10 = 1 (REF traces: 1.0) |
@@ -429,6 +431,58 @@ Per-family backbone useful vs padded byte breakdown (`uv run --project python py
 | `conv` | 30 | `1.97` / `15.73` (`+13.76` tile) | `1.97` / `15.73` | `1.97` / `15.73` | `1.97` / `15.73` |
 | `norm` | 131 | `1.35` / `43.04` (`+41.70` tile) | `1.35` / `43.04` | `1.35` / `43.04` | `1.35` / `43.04` |
 | **Backbone total** | **809 (810)** | **`4,633.59` / `4,748.81`** | **`4,156.81` / `4,267.12`** | **`3,291.74` / `3,402.05`** | **`2,627.79` / `2,722.05`** |
+
+## Card File (`*.card.gguf`)
+
+A Card File is a Tenstorrent-native GGUF v3 model container written by `ttiom-convert card` (from HF BF16 or any loadable portable `qwen4exp` GGUF) and loaded via straight-copy `O_DIRECT` DMA without on-the-fly weight repacking (`docs/adr/015-qw4-perf.md`, "C3-GPTQ-v1 is the primary Card Profile and Card Files use private 0x8000+ bank-order GGUF types"). Standard `qwen4exp` portable GGUFs remain unchanged and continue to load as Tier-1 references.
+
+### Private tensor types (`0x8000`–`0x8005`)
+
+All device transforms (kn transpose, TT RoPE permutation on QSA/indexer `q`/`k`, fused `gr_down` / `qsa_proj` / `ple.kv_proj`, GDN V-head grouped reorder, and `conv1d` tap-major transpose) are baked into the Card File at conversion time.
+
+| `ttiom::gguf::Type` | ID (hex / dec) | Tile / page bytes | Logical `ne` | Payload byte layout (little-endian, DRAM bank / slot order) |
+|---|---:|---:|---|---|
+| `TTIOM_BFP8_B` | `0x8000` / `32768` | `1,088 B` / 32×32 tile | `[K_pad, N_pad]` or `[K, N, E]` | TT `Bfp8_b` `TILED_NFACES` tiles (`64 B` face-row shared exponents + `1,024 B` sign-mag bytes, `-0` canonicalized to `0x00`), ordered per tensor's bank descriptor (`bank_local_nmajor`, `fused_gr_down`, `rotating_bank`, `interleaved_tiles`, or `slot_pages`). |
+| `TTIOM_BFP4_B` | `0x8001` / `32769` | `576 B` / 32×32 tile | `[K_pad, N_pad]` or `[K, N, E]` | TT `Bfp4_b` `TILED_NFACES` tiles (`64 B` face-row shared exponents + `512 B` packed 4-bit sign-mag nibbles, `-0` `0x8 → 0x0`). For routed experts (`[K, N, E]`), stored as `E` back-to-back slices of `P = (K/32)·(N/32) = 1,024` single-tile `576 B` slot pages (`589,824 B`/matrix = `144 × 4,096 B`, naturally 4 KiB-aligned; `1,769,472 B`/expert) in N-major `kn` order for `ops::bfp4_slot_matmul`, `ops::bfp4_expert_gate_up`, and `ops::bfp4_expert_down` (`LoFi`). |
+| `TTIOM_MXFP4_CODED` | `0x8002` / `32770` | `1,088 B` / 2-tile page | `[K, N, E]` | Pre-packed Coded Form `bfp4_b` `1,088 B` pages (`P = 512` pages = `557,056 B`/matrix = `136 × 4,096 B`, naturally 4 KiB-aligned) for zero-repack `ops::mxfp4_matmul`. |
+| `TTIOM_Q8_CODE_SCALE` | `0x8003` / `32771` | `1,088 B` code + `64 B` scale (`1,152 B`/tile) | `[K_pad, N_pad]` | Packed for `ops::q8_code_matmul` (`WeightFormat::Q8Code`): per bank shard, contiguous `bfp8_b` int8-code tiles followed at `scale_offset_bytes` by per-`(n, kt)` binary16 scale strips (`64 B` each), padded to 4 KiB. |
+| `TTIOM_BF16_TILED` | `0x8004` / `32772` | `2,048 B` / 32×32 tile | `[K_pad, N_pad]` | Pre-tiled `bf16` `TILED_NFACES` tiles in bank order (used for `C3-GPTQ-v1` `shared_expert` `HiFi4` concurrent with `ops::bfp4_expert_down`, and protected dense tensors). |
+| `TTIOM_F32_TILED` | `0x8005` / `32773` | `4,096 B` / 32×32 tile | `[K_pad, N_pad]` | Pre-tiled `fp32` tiles in bank order (reserved for FP32 tiled weights). |
+
+### Card metadata keys (`ttiom.card.*`, shard 0 only)
+
+Standard `general.*`, `qwen4exp.*`, `qwen4exp.ple.*`, and `tokenizer.ggml.*` keys stay identical to portable `qwen4exp` GGUF (`tokenizer.ggml.bos_token_id` is optional when absent in a GGUF source such as `UD-Q4_K_XL`). Card Files add five required keys:
+
+| Key | GGUF ValueType | Semantics |
+|---|---|---|
+| `ttiom.card.layout_version` | `UINT32` | Format major version (`kSupportedCardLayoutVersion = 2`). Any mismatch is a hard refusal. |
+| `ttiom.card.profile` | `STRING` (JSON) | Canonical Card Profile: `profile_name`, `cli_profile`, `dense_dtype`, `expert_dtype`, `shared_expert_dtype`, `kv_dtype`, `index_dtype`, `fp32_parts`, per-family `fidelity`, per-tensor `overrides`, and `profile_sha256` (fed into Prompt Cache `kv_identity`). |
+| `ttiom.card.device` | `STRING` (JSON) | Target hardware contract: `arch` (`"blackhole"`), `dram_banks` (`8`), `worker_grid` (`[11, 10]`), `harvesting` (`"p150a_11x10"`), `page_alignment` (`4096`). |
+| `ttiom.card.source` | `STRING` (JSON) | Provenance: `source_file`, `source_format` (`"hf_bf16"` \| `"gguf"`), `source_sha256`, `converter_commit`, and `gptq` (`enabled`, `damp`, `dead_policy`, `exp_search`, `hessian_sha256`, `calibration_tokens`, `agentic_weight`). |
+| `ttiom.card.tensors` | `STRING` (JSON) | Per-tensor bank descriptor map keyed by GGUF tensor name for every private-type tensor (`>= 0x8000`). |
+
+### Per-tensor bank descriptors and alignment
+
+- `general.alignment` is `4096` (`UINT32`), so every tensor payload starts on a 4 KiB boundary for zero-copy `O_DIRECT` reads.
+- Each `ttiom.card.tensors[<name>]` entry carries `layout` (`"bank_local_nmajor"`, `"fused_gr_down"`, `"rotating_bank"`, `"slot_pages"`, or `"interleaved_tiles"`), `banks`, `kt`, `nt`, `nt_per_bank`, `bank_stride_bytes`, `tile_bytes`, `scale_offset_bytes`, `group_k_tiles`, `cols_per_worker`, `experts`, `pages_per_slot`, and `transforms`.
+- For `bank_local_nmajor` (`WIDTH_SHARDED` across `banks = 8` DRAM channels), bank `b` occupies `[b * bank_stride_bytes, b * bank_stride_bytes + kt * nt_per_bank * tile_bytes)` with `bank_stride_bytes = ceil_4k(kt * nt_per_bank * tile_bytes)` and zero-padded trailing columns.
+- For `slot_pages`, `TTIOM_BFP4_B` stores `pages_per_slot = 1,024` `576 B` pages (`589,824 B`/matrix, naturally 4 KiB-aligned) and `TTIOM_MXFP4_CODED` stores `pages_per_slot = 512` `1,088 B` pages (`557,056 B`/matrix, naturally 4 KiB-aligned) with zero inter-expert padding.
+- Standard-type tensors remain standard GGUF types: 1-D norms, `ssm_a`, `ssm_dt.bias`, `ssm_conv1d`, `ple_conv1d` (`F32`); router `blk.L.ffn_gate_inp.weight` (`BF16`) and `blk.L.ffn_gate_inp_shexp.weight` (`F32`); host `token_embd.weight` (`BF16`) and `per_layer_token_embd.weight` (`Q8_0` / `F8_E4M3`); tokenizer metadata.
+
+### Mismatch refusal message
+
+`validate_card_file()` (`src/loader/card.cpp`) checks `layout_version`, `device.arch`, `device.dram_banks`, `profile` dtypes/fidelities, unknown private type IDs, descriptor byte-size equality (`info.size == ceil_align(expected_bytes)`), uniform routed-expert Card type within backbone/drafter, and `rotating_bank` `cols_per_worker` divisibility before allocating device DRAM. Any mismatch aborts startup (exit 3) with:
+
+```text
+error: incompatible Card File '<model_path>': <reason>
+  file:   layout_version=<file_ver>, device=<file_arch>/<file_banks>banks, profile=<file_profile>
+  engine: layout_version=<eng_ver>, device=<eng_arch>/<eng_banks>banks (commit <eng_commit>)
+  source: <source_file> (sha256:<source_sha256_prefix>)
+rebuild with:
+  ttiom-convert card --from <source_file> --profile <file_profile> --out <model_path>
+```
+
+When `gptq.enabled == true` in `ttiom.card.source`, the rebuild line appends ` --hessians <hessian_dir>`.
 
 ## Usage Profile
 

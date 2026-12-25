@@ -5,12 +5,34 @@ Measured results of the Qwen4-35B-A3B engine and how to reproduce them. How to r
 ## Setup
 
 - Host: AMD Ryzen 9 9950X (16 cores), no swap, one Blackhole p150a on PCIe 4.0 x4, model files on NVMe SSD (`ttb1`: 60.4 GiB RAM, `ulimit -l` 56 GiB).
-- Portable GGUF (`$TTIOM_MODEL`): `/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf` (41.48 GiB, `ttiom-convert` `qwen4exp`, M2 GPTQ MXFP4 routed experts, BF16 dense weights; Variant C MTP: `qwen4-35b-a3b-mxfp4-mtp.gguf`).
+- Primary Card File (`C3-GPTQ-v1`, signed off 2026-12-25): `/v/data1/models/qwen4-35b-a3b-card/qwen4-35b-a3b-c3-gptq-v1.card.gguf` (41.06 GiB, `layout_version = 2`, 240K 2×-agentic Tensix-layout `bfp4_b` GPTQ routed experts, `BF16` `shared_expert`, fused `bfp8_b` bulk dense & `lm_head`; § Card File primary).
+- Tier-1 reference portable GGUF (`$TTIOM_MODEL`): `/v/data1/models/qwen4-35b-a3b-gguf/qwen4-35b-a3b-mxfp4.gguf` (41.48 GiB, `ttiom-convert` `qwen4exp`, M2 GPTQ MXFP4 routed experts, BF16 dense weights; Variant C MTP: `qwen4-35b-a3b-mxfp4-mtp.gguf`).
 - Decode baseline build & date: clean `ttiom.qw4` `85a1d0bb` (`ttiom_dirty` false, `tt-metal` `e2c005851b`), measured `2026-12-17` (`015-QW4-PERF/REBASELINE`; full record `docs/perf/exp/261217-REBASELINE.md`). Historical legacy-pack tables (`adabe770`, `2026-12-14`) are labelled below.
 - Gated configuration: `device_form=mxfp4`, `qwen4.kv_format=bfp8_b`, `qwen4.fp32=hc,qsa,indexer,router` (the defaults), `context_length=131,072`, 1 Session, Qwen's committed 8,192-token speed prompt, 256 decode steps, 16 cores, `--cap-gib default` (≤ 56 GiB on `ttb1`, ≈ 46.8 GiB), `--cold`, `--runs 3`, `--spec 0` for plain decode (or `--spec 3` for speculative decoding).
 - Memory caps (`memory.cap_mib`) are the engine's whole host-memory budget, enforced by a cgroup, **not RAM sizes**: a machine with that much RAM runs at a smaller cap (`README.md` § Sizing). `"8 cores"` pins the engine to one CCD.
 - Quality is EVAL `default`: KL and top-1 agreement against Qwen4's fp32 Teacher (HF transformers) over 4,995 teacher-forced positions of `data/teacher/qwen4.ids.json`, paired against CEILING's four-part ceiling at ceiling precision (§ Qwen quality).
 - Prompts unless noted: `qwen4` speed prompts (`python/src/ttiom/eval/data/qwen4/`), `placement.profile.shipped_only=true`, an already loaded Host Cache, the defaults of `docs/engine.md` § Hardware defaults.
+
+## Card File primary (`015-QW4-PERF/CARD-FORMAT/CARD-PRIMARY-SWITCH`)
+
+Signed-off production `C3-GPTQ-v1` Card File (`qwen4-35b-a3b-c3-gptq-v1.card.gguf`, `44,082,839,552 B` / `41.06 GiB`, SHA-256 `725e55435190…`, 240K 2×-agentic Hessians `33c92a668a35…`) measured on `ttiom.qw4` `43542ef9a7e9` (`tt-metal` `e2c005851b`, 2026-12-25; full report `docs/perf/exp/261225-CARD-PRIMARY-SWITCH.md`, ADR `docs/adr/015-qw4-perf.md`). Portable MXFP4 GGUF (`qwen4-35b-a3b-mxfp4.gguf`) remains the Tier-1 reference.
+
+### Same-host decode speed and cold load (`ttb1`, `--cold --runs 3`, `context_length=524,288`, `--spec 0`)
+
+| Model | Prompt | Decode median rate (gap) | p50 / p90 ms | Prefill tok/s | Peak RSS | Notes |
+|:--|:--|--:|--:|--:|--:|:--|
+| **`C3-GPTQ-v1` Card File** | 8K (`8,192`) | **56.87** (`56.97`) tok/s | `17.55 / 17.69` | `1,841.4` | `18.56 GiB` | **`+16.5%` vs portable MXFP4** (100% Hot) |
+| **`C3-GPTQ-v1` Card File** | 256K (`260,096`) | **54.71** (`54.79`) tok/s | `18.25 / 18.38` | `1,665.9` | `18.72 GiB` | 100% Hot, 0 Cold picks |
+| **`C3-GPTQ-v1` Card File** | 500K (`522,240`) | **52.73** (`52.80`) tok/s | `18.94 / 19.07` | `1,438.6` | `23.66 GiB` | 100% Hot, 0 Cold picks |
+| Portable `MXFP4` GGUF | 8K (`8,192`) | **48.80** (`48.86`) tok/s | `20.46 / 20.59` | `2,037.4` | `17.61 GiB` | Tier-1 reference |
+
+Same-host cold load (`ttb1`, 8K `--cold --runs 3`, median): `C3-GPTQ-v1` Card File **`startup_ms = 4,458.4 ms`** (`−53.9%` vs portable MXFP4 `9,667.3 ms`), **`cache_loaded_ms = 3,237.4 ms`** (`−44.6%` vs `5,848.7 ms`), **`host_cache_loaded_ms = 11,414.5 ms`** (`−14.6%` vs `13,359.5 ms`); combined `startup_ms + cache_loaded_ms = 7,695.8 ms` vs `15,516.0 ms` (**`2.02×` faster**). Final Epic Tier-2 hard decode targets (`≥ 75 / 68 / 60 tok/s`) are decoupled to `015-QW4-PERF/INTEGRATION`.
+
+### 512K soak, `UD-Q4_K_XL` Card File residency, and Full 500K Long Gate
+
+- **512K 1,000-token decode soak (`beha`, `C3-GPTQ-v1` Card File, `fill-522240`, `--spec 0`):** **PASS** — `10,240/10,240` Hot Experts (`40/40` Fast-path Layers), `0` evictions/promotions/alloc failures, `free_dram = 2.68 GiB` (`2,745.7 MiB`), `52.628 tok/s`.
+- **`UD-Q4_K_XL` Card File (`beha`, `--experts bfp4-gptq`, `31.54 GiB`, SHA-256 `c4dce450761a…`):** `ttiom-convert verify` **PASS**; 512K residency **PASS** (`10,240/10,240` Hot Experts, `40/40` Fast-path Layers, `0` evictions, `free_dram = 2.69 GiB`).
+- **Full 500K Long Gate (`ttb1`, `--level full --class numeric`, post-fusion MXFP4 baseline `card-primary-switch-baseline-5cb5a168`, strict `2·R` untouched in code):** **PASS** on the user-approved cross-format switch bar (2026-12-25; `23/33` strict): Check A `set` KL `0.9468×`, `spans_all` KL `0.9727×`, `set` PPL `−1.851%`, `spans_all` PPL `−6.348%`, `set`/`spans_all` conf. top-1 `+0.142 / +0.074 pp`, `set` top-1 `−0.601 pp`, `spans_all` top-1 `+0.122 pp`; Check C **`66/72` facts, `15/18` chains** (vs MXFP4 `53/72` facts, `9/18` chains); Check D schema `1.0` (`256k` `+4.839 pp`, `500k` `−4.762 pp`); Check E `3/3` QSA self-check PASS; all 14 jobs ≤ `724.4 s` (budget `1,350 s`).
 
 ## Decode baseline (`015-QW4-PERF/REBASELINE`)
 
