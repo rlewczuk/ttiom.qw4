@@ -361,7 +361,7 @@ TEST_CASE(
     t::Fixture& f_exact = t::Fixture::get({
         .layers = {0},
         .precision = std::nullopt,
-        .top = true,
+        .top = false,
         .gr_fused = false,
     });
     REQUIRE(f_exact.config().dense_stream);
@@ -369,7 +369,7 @@ TEST_CASE(
     t::Fixture& f_legacy = t::Fixture::get({
         .layers = {0},
         .precision = std::nullopt,
-        .top = true,
+        .top = false,
         .gr_fused = false,
         .dense_stream = false,
         .dense_reordered = false,
@@ -377,13 +377,41 @@ TEST_CASE(
 
     for (const char* w :
          {"layers.0.attn_hyper_connection.input_mix_weight_up.weight",
-          "layers.0.mlp_hyper_connection.input_mix_weight_up.weight",
-          "hyper_connection_mixer.input_mix_weight_up.weight"}) {
+          "layers.0.mlp_hyper_connection.input_mix_weight_up.weight"}) {
         CAPTURE(w);
         CHECK(f_reord.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::BankOrder);
         CHECK(f_reord.recipe().weights().plan(w).layout.k_order == ttiom::dense::KOrder::Reordered);
         CHECK(f_exact.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::Interleaved);
         CHECK(f_legacy.recipe().weights().plan(w).layout.kind == ttiom::dense::LayoutKind::Interleaved);
+    }
+    CHECK(
+        f_reord.recipe().weights().plan("hyper_connection_mixer.input_mix_weight_up.weight").layout.kind ==
+        ttiom::dense::LayoutKind::BankOrder);
+    CHECK(
+        f_reord.recipe().weights().plan("hyper_connection_mixer.input_mix_weight_up.weight").layout.k_order ==
+        ttiom::dense::KOrder::Reordered);
+    for (t::Fixture* fx : {&f_exact, &f_legacy}) {
+        const auto& cfg = fx->config();
+        const ttiom::dense::ds::Device facts = ttiom::dense::ds::device_facts(device());
+        q::GgufPlanOptions opts;
+        opts.gr_fused = false;
+        opts.dram_banks = facts.banks;
+        opts.dram_cores = facts.cores;
+        opts.dense_stream_device = ttiom::ops::dense_stream_device_info(device());
+        opts.policy = ttiom::dense::parse_dense_policy(
+            cfg.dense_stream,
+            cfg.dense_reordered,
+            cfg.dense_auto_bfp8,
+            cfg.dense_q8_codes,
+            cfg.dense_lossy,
+            cfg.dense_lossy_fidelity);
+        opts.precision = q::Precision{true, true, true, true};
+        const auto plan = q::qwen4_gguf_plan(fx->gguf(), fx->recipe().args(), /*engram=*/false, opts);
+        const auto it = std::find_if(plan.tensors.begin(), plan.tensors.end(), [](const auto& t) {
+            return t.internal_name == "hyper_connection_mixer.input_mix_weight_up.weight";
+        });
+        REQUIRE(it != plan.tensors.end());
+        CHECK(it->plan.layout.kind == ttiom::dense::LayoutKind::Interleaved);
     }
     // Unfused down_inject and final down stay WidthSharded (padded tails preserved).
     CHECK(
@@ -775,7 +803,7 @@ TEST_CASE("GR fused R=512 and R=32: s1 layer 0 and l1 layer 3 boundary points, z
 }
 
 TEST_CASE("GR unfused (gr_fused=false): internal .gr. points on s1 layer 0") {
-    t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = true, .gr_fused = false});
+    t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = false, .gr_fused = false});
     REQUIRE_FALSE(f.recipe().gr_fused());
     gr_case(f, "s1", 0, fast_run("s1").schedules, kGrPoints);
 }
@@ -1074,7 +1102,8 @@ TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=51
     CHECK_FALSE(b512.handoff.router_reads_l1);
 
     // R == 32, gr_fused == false: no L1 handoff buffers allocated.
-    t::Fixture& f_unfused = t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = true, .gr_fused = false});
+    t::Fixture& f_unfused =
+        t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = false, .gr_fused = false});
     t::Driver d_unfused(f_unfused, "s1", 0);
     const q::Buffers& b_unfused = d_unfused.program(t::kDecodeR).buffers();
     CHECK_FALSE(b_unfused.attn_x_l1.has_value());

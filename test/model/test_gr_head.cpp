@@ -1502,31 +1502,34 @@ TEST_CASE("head: ordinary Bfp8B lm_head without host rescoring (full logits, hea
 }
 
 TEST_CASE("head + gr: qwen4.dense_lossy default/explicit-off bitwise logits and ordinary vs LoFi fidelity dispatch") {
-    const ttiom::GgufSet& gguf = fast().gguf();
+    auto& fx = fast();
+    const ttiom::GgufSet& gguf = fx.gguf();
     const t::Golden g = t::Golden::open("s1");
     const std::span<const std::int32_t> ids(g.tokens());
     const auto vocab = static_cast<std::size_t>(t::kVocab);
 
-    auto run_top = [&](std::string lossy, std::string fid, bool set_explicit) {
-        dense::Config cfg;
-        cfg.context_length = 4096;
-        cfg.chunk_tokens = 128;
-        cfg.sessions = 1;
-        cfg.gr_fused = true;
-        cfg.head_shortlist_rescore = "off";
-        if (set_explicit) {
-            cfg.dense_lossy = std::move(lossy);
-            cfg.dense_lossy_fidelity = std::move(fid);
-        }
-        q::RecipeOptions ropts;
-        ropts.layers = std::vector<int>{};
-        ropts.top = true;
-        ropts.allocate_state = false;
-        q::Recipe rec(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
-        dense::MemoryReport rep;
-        const dense::Context ctx{.device = ttiom::test::dense::device(), .gguf = &gguf};
-        rec.load(ctx, rep);
+    struct Result {
+        std::vector<float> logits;
+        std::string digest;
+        dense::MatrixPlan head_plan;
+        dense::MatrixPlan down_plan;
+        dense::MatrixPlan norm_plan;
+    };
 
+    auto top_digest = [](std::span<const dense::MatrixPlan> plans) {
+        std::vector<dense::MatrixPlan> top;
+        for (const dense::MatrixPlan& p : plans) {
+            if (!p.internal_name.starts_with("layers.")) {
+                top.push_back(p);
+            }
+        }
+        std::sort(top.begin(), top.end(), [](const dense::MatrixPlan& a, const dense::MatrixPlan& b) {
+            return a.internal_name < b.internal_name;
+        });
+        return dense::dense_plan_digest(top).hex();
+    };
+
+    auto eval_top = [&](q::Recipe& rec, const dense::Config& cfg, std::string digest) {
         dense::ShapeEnv env{
             .device = ttiom::test::dense::device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
         auto prog = rec.program(env);
@@ -1554,27 +1557,81 @@ TEST_CASE("head + gr: qwen4.dense_lossy default/explicit-off bitwise logits and 
         prog->head().run(q::kTopLayer);
         const std::span<const float> logits = prog->head().logits(step);
         REQUIRE(logits.size() == vocab);
-        struct Result {
-            std::vector<float> logits;
-            std::string digest;
-            dense::MatrixPlan head_plan;
-            dense::MatrixPlan down_plan;
-            dense::MatrixPlan norm_plan;
-        };
         return Result{
             .logits = std::vector<float>(logits.begin(), logits.end()),
-            .digest = rep.dense_plan->digest,
+            .digest = std::move(digest),
             .head_plan = rec.weights().plan("lm_head.weight"),
             .down_plan = rec.weights().plan("hyper_connection_mixer.input_mix_weight_down.weight"),
             .norm_plan = rec.weights().plan("hyper_connection_mixer.hc_norm.weight")};
     };
 
-    // Default and explicit empty strings produce the same plan digest and bitwise-identical logits.
-    const auto r_def = run_top("", "", false);
-    const auto r_off = run_top("", "", true);
-    CHECK(r_def.digest == r_off.digest);
+    auto run_top = [&](std::string lossy, std::string fid, bool set_explicit) {
+        dense::Config cfg;
+        cfg.context_length = 4096;
+        cfg.chunk_tokens = 128;
+        cfg.sessions = 1;
+        cfg.gr_fused = true;
+        cfg.head_shortlist_rescore = "off";
+        if (set_explicit) {
+            cfg.dense_lossy = std::move(lossy);
+            cfg.dense_lossy_fidelity = std::move(fid);
+        }
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{};
+        ropts.top = true;
+        ropts.allocate_state = false;
+        q::Recipe rec(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+        dense::MemoryReport rep;
+        const dense::Context ctx{.device = ttiom::test::dense::device(), .gguf = &gguf};
+        rec.load(ctx, rep);
+        return eval_top(rec, cfg, rep.dense_plan->digest);
+    };
+
+    // Reuse fast()'s already-uploaded default BF16 top weights for r_def, and verify default vs explicit-off plan
+    // digest equality on host via qwen4_gguf_plan to avoid two redundant 1 GiB lm_head.weight uploads.
+    REQUIRE(fx.config().dense_lossy.empty());
+    REQUIRE(fx.config().dense_lossy_fidelity.empty());
+    REQUIRE(fx.config().gr_fused);
+    REQUIRE(fx.config().head_shortlist_rescore == "off");
+    const auto r_def = eval_top(fx.recipe(), fx.config(), top_digest(fx.recipe().weights().plans()));
     CHECK(r_def.head_plan.logical == dense::LogicalFormat::Bf16);
-    CHECK(std::memcmp(r_def.logits.data(), r_off.logits.data(), vocab * sizeof(float)) == 0);
+
+    const q::Qwen4Args args = q::Qwen4Args::from_gguf(gguf);
+    const dense::ds::Device facts = dense::ds::device_facts(ttiom::test::dense::device());
+    auto host_top_digest = [&](bool set_explicit) {
+        dense::Config cfg;
+        cfg.gr_fused = true;
+        cfg.head_shortlist_rescore = "off";
+        if (set_explicit) {
+            cfg.dense_lossy = "";
+            cfg.dense_lossy_fidelity = "";
+        }
+        q::GgufPlanOptions opts;
+        opts.gr_fused = cfg.gr_fused;
+        opts.dram_banks = facts.banks;
+        opts.dram_cores = facts.cores;
+        opts.dense_stream_device = ttiom::ops::dense_stream_device_info(ttiom::test::dense::device());
+        opts.policy = dense::parse_dense_policy(
+            cfg.dense_stream,
+            cfg.dense_reordered,
+            cfg.dense_auto_bfp8,
+            cfg.dense_q8_codes,
+            cfg.dense_lossy,
+            cfg.dense_lossy_fidelity);
+        opts.precision = q::Precision{true, true, true, true};
+        const dense::GgufUploadPlan plan = q::qwen4_gguf_plan(gguf, args, /*engram=*/false, opts);
+        std::vector<dense::MatrixPlan> top;
+        for (const auto& t : plan.tensors) {
+            if (t.layer < 0) {
+                top.push_back(t.plan);
+            }
+        }
+        return top_digest(top);
+    };
+    const std::string host_def_digest = host_top_digest(false);
+    const std::string host_off_digest = host_top_digest(true);
+    CHECK(host_def_digest == r_def.digest);
+    CHECK(host_def_digest == host_off_digest);
 
     // Ordinary vs lower-fidelity lossy sets dispatch different fidelities on identical BFLOAT8_B tiles.
     const auto r_ord = run_top("gr_hc,lm_head", "", true);

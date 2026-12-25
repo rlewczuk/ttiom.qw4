@@ -1003,7 +1003,7 @@ void run_drafter_fast_path_stage() {
         .moe_fast_path = true,
         .verify_rows = 4};
     q::RecipeOptions ropt{
-        .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &drafter_gguf};
+        .layers = std::vector<int>{39}, .top = false, .allocate_state = true, .drafter = &drafter_gguf};
     q::Recipe recipe(model, cfg, q::Precision::parse(cfg.fp32), std::move(ropt));
     ttiom::dense::Context ctx{
         .device = td::device(),
@@ -1212,7 +1212,7 @@ void run_drafter_stream_rest_smoke() {
         .dense_reordered = true};
 
     q::RecipeOptions ropt{
-        .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &shared_drafter_gguf()};
+        .layers = std::vector<int>{39}, .top = false, .allocate_state = true, .drafter = &shared_drafter_gguf()};
     q::Recipe recipe(shared_model_gguf(), cfg, precision, std::move(ropt));
     ttiom::dense::Context ctx{
         .device = td::device(),

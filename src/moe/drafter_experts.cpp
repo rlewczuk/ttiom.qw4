@@ -93,52 +93,85 @@ DrafterExperts::DrafterExperts(ttnn::MeshDevice& device, const GgufSet& source, 
         bytes_ += std::uint64_t{count} * kinds[m].bytes();
     }
 
-    // One-shot fill: no slot was ever read, so DeviceSlotWriter's write and finish suffice (no E_free/E_ready).
+    // One-shot fill: no slot was ever read, so DeviceSlotWriter's write_contiguous and finish suffice (no
+    // E_free/E_ready). Matrix-major contiguous batches (up to kBatch same-shard experts per O_DIRECT read and CQ1
+    // upload) with double-buffered host output overlap each CQ1 DMA with the next batch's read and conversion.
     cd::DeviceSlotWriter writer(device, tensors, matrix_bytes);
     io::AlignedBuffer in;
-    std::array<std::vector<std::byte>, 3> out;  // one expert's three matrices
-    for (int e = 0; e < shape.experts; ++e) {
-        // Read and convert all three matrices before enqueueing any async CQ1 DMA writes, so a read or conversion
-        // error never unwinds out/tensors while earlier matrices of this expert are in flight.
-        for (int m = 0; m < 3; ++m) {
-            const cd::MatrixKind& k = kinds[m];
-            const std::span<const std::byte> raw = source.read(source.expert_slice(layer_, kMatrices[m], e), in);
-            out[m].resize(k.bytes());
-            const std::string where = "DrafterExperts: blk." + std::to_string(layer_) + ".ffn_" + kNames[m] +
-                                      "_exps.weight[" + std::to_string(e) + "]";
-            if (gguf::is_card_type(k.type)) {
-                std::memcpy(out[m].data(), raw.data(), k.bytes());
-            } else if (mxfp4) {
-                if (const auto err = cd::mxfp4_strips_to_coded(raw, out[m], k.cols)) {
-                    throw std::runtime_error(
-                        where + ": row " + std::to_string(err->row) + " block " + std::to_string(err->block) +
-                        ": MXFP4 scale " + std::to_string(err->scale) + " out of range");
+    std::array<std::vector<std::byte>, 2> batch_out;
+    int buf_idx = 0;
+    bool pending = false;
+    struct DrainGuard {
+        cd::DeviceSlotWriter& writer;
+        bool& pending;
+        ~DrainGuard() {
+            if (pending) {
+                try {
+                    writer.finish();
+                } catch (...) {
                 }
-            } else if (const auto err = cd::bfp8_strips_from_gguf(k.type, raw, out[m], k.cols)) {
-                throw std::runtime_error(
-                    where + ": row " + std::to_string(err->row) + " column " + std::to_string(err->face_col) +
-                    ": exponent " + std::to_string(err->exp) + " out of the bfp8_b range");
             }
         }
-        bool pending = false;
-        struct DrainGuard {
-            cd::DeviceSlotWriter& writer;
-            bool& pending;
-            ~DrainGuard() {
-                if (pending) {
-                    try {
-                        writer.finish();
-                    } catch (...) {
+    } drain{writer, pending};
+    constexpr int kBatch = 16;
+    for (int m = 0; m < 3; ++m) {
+        const cd::MatrixKind& k = kinds[m];
+        for (int first_e = 0; first_e < shape.experts;) {
+            const FileRange s0 = source.expert_slice(layer_, kMatrices[m], first_e);
+            int run = 1;
+            while (run < kBatch && first_e + run < shape.experts) {
+                const FileRange s = source.expert_slice(layer_, kMatrices[m], first_e + run);
+                if (s.file != s0.file || s.size != s0.size ||
+                    s.offset != s0.offset + static_cast<std::uint64_t>(run) * s0.size) {
+                    break;
+                }
+                ++run;
+            }
+            const FileRange batch_range{
+                .file = s0.file, .offset = s0.offset, .size = static_cast<std::uint64_t>(run) * s0.size};
+            const std::span<const std::byte> raw_batch = source.read(batch_range, in);
+            const std::size_t out_bytes = static_cast<std::size_t>(run) * k.bytes();
+            std::vector<std::byte>& cur_out = batch_out[static_cast<std::size_t>(buf_idx)];
+            cur_out.resize(out_bytes);
+            if (gguf::is_card_type(k.type) && s0.size == k.bytes()) {
+                std::memcpy(cur_out.data(), raw_batch.data(), out_bytes);
+            } else {
+                for (int i = 0; i < run; ++i) {
+                    const std::span<const std::byte> raw =
+                        raw_batch.subspan(static_cast<std::size_t>(i) * s0.size, s0.size);
+                    const std::span<std::byte> dst =
+                        std::span<std::byte>(cur_out).subspan(static_cast<std::size_t>(i) * k.bytes(), k.bytes());
+                    const std::string where = "DrafterExperts: blk." + std::to_string(layer_) + ".ffn_" + kNames[m] +
+                                              "_exps.weight[" + std::to_string(first_e + i) + "]";
+                    if (gguf::is_card_type(k.type)) {
+                        std::memcpy(dst.data(), raw.data(), k.bytes());
+                    } else if (mxfp4) {
+                        if (const auto err = cd::mxfp4_strips_to_coded(raw, dst, k.cols)) {
+                            throw std::runtime_error(
+                                where + ": row " + std::to_string(err->row) + " block " + std::to_string(err->block) +
+                                ": MXFP4 scale " + std::to_string(err->scale) + " out of range");
+                        }
+                    } else if (const auto err = cd::bfp8_strips_from_gguf(k.type, raw, dst, k.cols)) {
+                        throw std::runtime_error(
+                            where + ": row " + std::to_string(err->row) + " column " + std::to_string(err->face_col) +
+                            ": exponent " + std::to_string(err->exp) + " out of the bfp8_b range");
                     }
                 }
             }
-        } drain{writer, pending};
-        for (int m = 0; m < 3; ++m) {
-            writer.write(0, m, static_cast<std::uint16_t>(e), 0, out[m]);
+            if (pending) {
+                writer.finish();  // drain the previous batch before its buffer is reused by the next iteration
+                pending = false;
+            }
+            writer.write_contiguous(
+                0, m, static_cast<std::uint16_t>(first_e), static_cast<std::uint16_t>(run), k.bytes(), cur_out);
             pending = true;
+            buf_idx ^= 1;
+            first_e += run;
         }
+    }
+    if (pending) {
+        writer.finish();
         pending = false;
-        writer.finish();  // the writes may read the host bytes until then; the next expert reuses them
     }
     slots_ = std::move(tensors[0]);
 }

@@ -39,10 +39,13 @@
 #include "dense/testing.hpp"
 #include "device_fixture.hpp"
 #include "full_stack.hpp"
+#include "model/dense/drafter.hpp"
+#include "model/dense/program.hpp"
 #include "model/dense/qsa_state.hpp"
 #include "model/model.hpp"
 #include "moe/testing.hpp"
 #include "qsa_state_io.hpp"
+#include "test_paths.hpp"
 #include "transients.hpp"
 #include "ttiom/dense/drafter.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
@@ -686,36 +689,108 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
     CHECK(bytes_equal(logits_m6, logits_m1));
 
     // (d) Unfused fallback (qwen4.gr.fused = false): zero second copy vs fused, runs unfused GR stages cleanly.
+    // Uses a 1-layer Recipe + Program + DrafterProgram instead of a 40-layer FullStack to avoid 39 redundant layers.
     const std::size_t fused_dw_count = fdw->size();
     reset_shared_drafter();
     {
-        tq::FullStack unfused(tq::FullStackOptions{
-            .sessions = 1,
+        const GgufSet model_gguf(ttiom::test::require_path("TTIOM_MODEL"));
+        ttiom::dense::Config cfg{
             .context_length = 4096,
             .chunk_tokens = 32,
-            .verify_rows = 4,
+            .sessions = 1,
+            .fp32 = "hc,qsa,indexer,router",
+            .kv_format = "bfp8_b",
             .gr_fused = false,
-            .drafter = &shared_drafter_gguf(),
-            .replay = false});
-        REQUIRE_FALSE(unfused.recipe().gr_fused());
-        const ttiom::dense::Weights* udw = unfused.recipe().drafter_weights();
+            .verify_rows = 4};
+        q::RecipeOptions ropt{
+            .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &shared_drafter_gguf()};
+        q::Recipe recipe(model_gguf, cfg, q::Precision::parse(cfg.fp32), std::move(ropt));
+        ttiom::dense::Context ctx{
+            .device = td::device(),
+            .decode_rows = 32,
+            .chunk_tokens = 32,
+            .upload = {},
+            .upload_sharded = {},
+            .sweep_tokens = 32,
+            .engram_layers = {},
+            .gguf = &model_gguf};
+        ttiom::dense::MemoryReport mem;
+        recipe.load(ctx, mem);
+
+        REQUIRE_FALSE(recipe.gr_fused());
+        const ttiom::dense::Weights* udw = recipe.drafter_weights();
         REQUIRE(udw != nullptr);
         CHECK(udw->size() == fused_dw_count);
         CHECK(udw->at(D, "attn_hyper_connection.down_inject.weight").buffer()->size() > kDown288Bytes);
 
-        unfused.reset(0);
-        unfused.stack().run(step4);
-        const auto unfused_cu_ops = count_ops([&] { unfused.stack().drafter().catch_up(std::span(&cu4, 1)); });
+        tq::ZeroMoe zero_moe;
+        zero_moe.prepare(ctx);
+        ttiom::dense::ShapeEnv env{.device = td::device(), .R = 32, .config = cfg, .rows = 4, .step = 1};
+        q::Program backbone(env, recipe);
+        q::DrafterProgram drafter(env, recipe, backbone);
+        ttiom::dense::SegmentHooks hooks(zero_moe, nullptr, env, backbone, recipe.engram_layers());
+
+        // Zero-fill e0 and backbone.streams so Drafter reads deterministic finite inputs.
+        ttnn::copy(
+            ttnn::zeros(
+                drafter.e0().logical_shape(),
+                drafter.e0().dtype(),
+                drafter.e0().layout(),
+                std::ref(td::device()),
+                tt::tt_metal::MemoryConfig{}),
+            drafter.e0());
+        ttnn::copy(
+            ttnn::zeros(
+                backbone.buffers().streams.logical_shape(),
+                backbone.buffers().streams.dtype(),
+                backbone.buffers().streams.layout(),
+                std::ref(td::device()),
+                tt::tt_metal::MemoryConfig{}),
+            backbone.buffers().streams);
+
+        const std::vector<q::QsaRow> cu_qsa{
+            {.row = 0, .session = 0, .pos = 0},
+            {.row = 1, .session = 0, .pos = 1},
+            {.row = 2, .session = 0, .pos = 2},
+            {.row = 3, .session = 0, .pos = 3}};
+        const std::vector<int> cu_head{3};
+        drafter.set_tables(q::DrafterStepPlan{
+            .h_source = q::DrafterStepPlan::Source::backbone,
+            .qsa_rows = cu_qsa,
+            .head_rows = cu_head,
+            .save_out = true});
+        drafter.write_tables();
+
+        const auto unfused_cu_ops = count_ops([&] {
+            drafter.segment_a();
+            drafter.segment_b(hooks);
+            drafter.segment_h(hooks);
+            tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+        });
         CHECK(unfused_cu_ops.gr_write_norm == 0);
         CHECK(unfused_cu_ops.gr_down == 0);
         CHECK(unfused_cu_ops.gr_up_mix == 0);
         CHECK(unfused_cu_ops.hc_pre == 3);
         CHECK(unfused_cu_ops.hc_post == 2);
 
-        const std::vector<int> s0{0};
-        std::vector<std::int32_t> drafts_u(3);
-        unfused.stack().drafter().draft(s0, 3, drafts_u);
-        for (const std::int32_t tok : drafts_u) {
+        std::vector<std::uint32_t> argmax(static_cast<std::size_t>(drafter.head_slots()));
+        const std::vector<int> draft_head{0};
+        for (int d = 0; d < 3; ++d) {
+            const std::vector<q::QsaRow> dq{{.row = 0, .session = 0, .pos = 4 + d}};
+            drafter.set_tables(q::DrafterStepPlan{
+                .h_source = d == 0 ? q::DrafterStepPlan::Source::pending : q::DrafterStepPlan::Source::streams,
+                .qsa_rows = dq,
+                .head_rows = draft_head,
+                .save_out = false});
+            drafter.write_tables();
+            env.rows = 1;
+            ++env.step;
+            drafter.segment_a();
+            drafter.segment_b(hooks);
+            drafter.segment_h(hooks);
+            tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+            drafter.head().read_drafter_argmax(argmax);
+            const auto tok = static_cast<std::int32_t>(argmax[0]);
             CHECK(tok >= 0);
             CHECK(tok < vocab);
         }
