@@ -252,7 +252,9 @@ struct ExpertCache::State {
             auto status = f.status;
             if (status == Result::Status::done && frozen) {
                 status = Result::Status::cancelled;  // nothing changes after freeze()
-                writer->dropped(f.id);
+                if (f.has_ready) {
+                    writer->dropped(f.id);
+                }
             }
             if (status == Result::Status::done) {
                 residency.make_hot(p.layer, p.expert, p.slot);
@@ -261,7 +263,9 @@ struct ExpertCache::State {
                         evicted(p.layer, *slot);
                     }
                 }
-                writer->made_hot(f.id);
+                if (f.has_ready) {
+                    writer->made_hot(f.id);
+                }
                 ++stats.done;
                 stats.bytes += f.bytes;
                 stats.from_host += f.from_host ? 1 : 0;
@@ -415,8 +419,68 @@ void ExpertCache::start_initial_load(std::function<void(const InitialLoadReport&
     }
     s.loads_started = true;
     s.pipeline->start_loads(s.loads.size(), s.loads_cancelled, std::move(done));
+    if (!cache::detail::is_card_source_mode(s.table.mode)) {
+        for (const placement::Promotion& p : s.loads) {
+            s.pipeline->push(s.job(p.id, s.pending.at(p.id), true));
+        }
+        return;
+    }
+
+    // Group Card File initial loads by layer (preserving per-layer slot order from take_loads())
+    // and coalesce maximal runs contiguous in both slot and disk offset up to unit_.
+    std::vector<std::vector<const placement::Promotion*>> by_layer(static_cast<std::size_t>(s.table.layers));
     for (const placement::Promotion& p : s.loads) {
-        s.pipeline->push(s.job(p.id, s.pending.at(p.id), true));
+        by_layer[p.layer].push_back(&p);
+    }
+    const std::uint64_t unit = cache::detail::Pipeline::part_unit(s.config.part_bytes, s.page_bytes());
+    const auto is_contiguous = [&](const placement::Promotion& prev, const placement::Promotion& cur) {
+        const State::Pending& pp = s.pending.at(prev.id);
+        const State::Pending& cp = s.pending.at(cur.id);
+        if (cp.slot != pp.slot + 1U) {
+            return false;
+        }
+        const cache::detail::ExpertSource& ps = s.table.expert(prev.layer, prev.expert);
+        const cache::detail::ExpertSource& cs = s.table.expert(cur.layer, cur.expert);
+        for (int m = 0; m < 3; ++m) {
+            const FileRange& pr = ps.matrices[m].bytes;
+            const FileRange& cr = cs.matrices[m].bytes;
+            if (cr.file != pr.file || cr.offset != pr.offset + pr.size) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (int l = 0; l < s.table.layers; ++l) {
+        const auto& layer_loads = by_layer[static_cast<std::size_t>(l)];
+        if (layer_loads.empty()) {
+            continue;
+        }
+        const auto& kinds = s.table.kinds[static_cast<std::size_t>(l)];
+        const std::uint64_t max_matrix_bytes = std::max({kinds[0].bytes(), kinds[1].bytes(), kinds[2].bytes()});
+        const std::size_t max_k =
+            max_matrix_bytes > 0 ? std::max<std::size_t>(1U, static_cast<std::size_t>(unit / max_matrix_bytes)) : 1U;
+        for (std::size_t i = 0; i < layer_loads.size();) {
+            std::size_t j = i + 1;
+            while (j < layer_loads.size() && (j - i) < max_k && is_contiguous(*layer_loads[j - 1], *layer_loads[j])) {
+                ++j;
+            }
+            if (j - i == 1) {
+                const placement::Promotion& p = *layer_loads[i];
+                s.pipeline->push(s.job(p.id, s.pending.at(p.id), true));
+            } else {
+                const placement::Promotion& first = *layer_loads[i];
+                auto batch_job = s.job(first.id, s.pending.at(first.id), true);
+                batch_job->batch.reserve(j - i);
+                for (std::size_t k = i; k < j; ++k) {
+                    const placement::Promotion& p = *layer_loads[k];
+                    const State::Pending& pend = s.pending.at(p.id);
+                    batch_job->batch.push_back(
+                        cache::detail::BatchItem{p.id, pend.slot, &s.table.expert(p.layer, p.expert)});
+                }
+                s.pipeline->push(std::move(batch_job));
+            }
+            i = j;
+        }
     }
 }
 

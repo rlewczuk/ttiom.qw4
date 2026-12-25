@@ -35,6 +35,13 @@ public:
         std::uint16_t slot,
         std::uint64_t offset,
         std::span<const std::byte> bytes) override;
+    void write_contiguous(
+        std::uint16_t layer,
+        int matrix,
+        std::uint16_t first_slot,
+        std::uint16_t slot_count,
+        std::uint64_t slot_bytes,
+        std::span<const std::byte> bytes) override;
     void ready(std::uint32_t id) override;
     void freed(std::uint16_t layer, std::uint16_t slot) override;
     void made_hot(std::uint32_t id) override;

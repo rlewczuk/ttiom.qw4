@@ -37,6 +37,26 @@ public:
         std::uint16_t slot,
         std::uint64_t offset,
         std::span<const std::byte> bytes) = 0;
+    // Writes slot_count contiguous slots starting at first_slot (offset 0 of each slot,
+    // slot_bytes per slot). Default forwards to write() per slot for mocks.
+    virtual void write_contiguous(
+        std::uint16_t layer,
+        int matrix,
+        std::uint16_t first_slot,
+        std::uint16_t slot_count,
+        std::uint64_t slot_bytes,
+        std::span<const std::byte> bytes) {
+        for (std::uint16_t k = 0; k < slot_count; ++k) {
+            write(
+                layer,
+                matrix,
+                static_cast<std::uint16_t>(first_slot + k),
+                0,
+                bytes.subspan(
+                    static_cast<std::size_t>(k) * static_cast<std::size_t>(slot_bytes),
+                    static_cast<std::size_t>(slot_bytes)));
+        }
+    }
     // After the Promotion's last write call returned: records its E_ready on CQ1.
     virtual void ready(std::uint32_t id) = 0;
     // The slot left the residency map: records its E_free on CQ0.

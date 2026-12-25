@@ -65,7 +65,7 @@ target_compile_definitions(test_cache
 )
 
 ttiom_add_test(NAME host_cache COMMAND test_cache --test-suite=host LABEL host)
-set_tests_properties(host_cache PROPERTIES FIXTURES_REQUIRED "cache_fixtures;cache_fixtures_wide")
+set_tests_properties(host_cache PROPERTIES FIXTURES_REQUIRED "cache_fixtures;cache_fixtures_wide;loader_fixtures")
 # The 1 ms p99 bound is checked only in a release build without sanitizers, with factor 1.
 ttiom_add_test(NAME host_cache_perf COMMAND test_cache --test-suite=perf LABEL host)
 set_tests_properties(host_cache_perf PROPERTIES FIXTURES_REQUIRED cache_fixtures RUN_SERIAL TRUE)  # alone under -j

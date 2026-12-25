@@ -33,6 +33,12 @@ namespace ttiom::cache::detail {
 
 using Clock = std::chrono::steady_clock;
 
+struct BatchItem {
+    std::uint32_t id;
+    std::uint16_t slot;
+    const ExpertSource* pack;
+};
+
 struct Job {
     std::uint32_t id;
     std::uint16_t layer;
@@ -41,6 +47,9 @@ struct Job {
     SourceMode mode = SourceMode::raw_gguf_mxfp4;
     Clock::time_point applied;
     const ExpertSource* pack;
+    // Non-empty only for coalesced contiguous Card File initial-load batches (size >= 2);
+    // when non-empty, id/slot/pack mirror batch.front().
+    std::vector<BatchItem> batch;
     // A HostCopy's bytes (pack->copy_bytes): its parts are cut like read ones but skip the reader; empty: read.
     std::span<const std::byte> copy;
     std::atomic<bool> cancel{false};
@@ -56,6 +65,9 @@ struct Job {
     bool stopped = false;  // cancelled or failed: no more parts submitted or written
     placement::Result::Status status = placement::Result::Status::done;
     std::string cause;
+
+    std::size_t count() const { return batch.empty() ? 1U : batch.size(); }
+    std::uint32_t ready_id() const { return batch.empty() ? id : batch.back().id; }
 };
 
 struct Finished {
@@ -63,8 +75,9 @@ struct Finished {
     placement::Result::Status status;
     std::uint64_t bytes;  // written to the slot
     float queue_ms, read_ms, upload_ms, total_ms;
-    std::string cause;  // why it failed
-    bool from_host;     // uploaded from a HostCopy
+    std::string cause;      // why it failed
+    bool from_host;         // uploaded from a HostCopy
+    bool has_ready = true;  // true when SlotWriter::ready(id) was recorded for this id
 };
 
 // Dekker-style with seq_cst atomics: a writer marks itself busy, then checks open; close()
@@ -145,7 +158,7 @@ private:
     void end_if_settled(Job&);
     void write_part(const Part&, std::span<const std::byte>);
     void finish(Job&, placement::Result::Status, std::string cause);
-    void loads_progress(bool done, std::unique_lock<std::mutex>&);
+    void loads_progress(bool done, std::size_t count, std::unique_lock<std::mutex>&);
     void report_loads(std::unique_lock<std::mutex>&);
     template <typename F>
     bool gated(F&& f);

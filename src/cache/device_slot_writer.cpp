@@ -46,6 +46,25 @@ void DeviceSlotWriter::write(
         tt::tt_metal::BufferRegion(start, bytes.size()));
 }
 
+void DeviceSlotWriter::write_contiguous(
+    std::uint16_t layer,
+    int matrix,
+    std::uint16_t first_slot,
+    std::uint16_t slot_count,
+    std::uint64_t slot_bytes,
+    std::span<const std::byte> bytes) {
+    (void)slot_count;
+    (void)slot_bytes;
+    SlotTensors& t = tensors_[layer];
+    ttnn::Tensor& tensor = matrix == 0 ? t.gate : matrix == 1 ? t.up : t.down;
+    const std::uint64_t start = std::uint64_t{first_slot} * matrix_bytes_[layer][matrix];
+    ttnn::copy_to_device(
+        device_.mesh_command_queue(promotion_queue),
+        bytes.data(),
+        tensor,
+        tt::tt_metal::BufferRegion(start, bytes.size()));
+}
+
 void DeviceSlotWriter::ready(std::uint32_t id) {
     auto event = device_.mesh_command_queue(promotion_queue).enqueue_record_event();
     std::lock_guard lock(mu_);

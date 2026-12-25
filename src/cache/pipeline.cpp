@@ -179,16 +179,54 @@ Pipeline::Cancel Pipeline::cancel(std::uint32_t id) {
         it->second->cancel.store(true);
         return Cancel::in_flight;
     }
-    auto it = std::find_if(queue_.begin(), queue_.end(), [id](const auto& job) { return job->id == id; });
-    if (it == queue_.end()) {
-        return Cancel::unknown;
+    for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+        const std::shared_ptr<Job>& job = *it;
+        if (job->batch.empty()) {
+            if (job->id != id) {
+                continue;
+            }
+            const bool load = job->load;
+            queue_.erase(it);
+            if (load) {
+                loads_progress(false, 1, lock);
+            }
+            return Cancel::queued;
+        }
+        const auto bit =
+            std::find_if(job->batch.begin(), job->batch.end(), [id](const BatchItem& item) { return item.id == id; });
+        if (bit == job->batch.end()) {
+            continue;
+        }
+        const bool load = job->load;
+        const auto make_slice = [&](auto first, auto last) {
+            auto sub = std::make_shared<Job>();
+            sub->id = first->id;
+            sub->layer = job->layer;
+            sub->slot = first->slot;
+            sub->load = job->load;
+            sub->mode = job->mode;
+            sub->applied = job->applied;
+            sub->pack = first->pack;
+            if (std::distance(first, last) > 1) {
+                sub->batch.assign(first, last);
+            }
+            return sub;
+        };
+        std::vector<std::shared_ptr<Job>> replacement;
+        if (bit != job->batch.begin()) {
+            replacement.push_back(make_slice(job->batch.begin(), bit));
+        }
+        if (std::next(bit) != job->batch.end()) {
+            replacement.push_back(make_slice(std::next(bit), job->batch.end()));
+        }
+        auto pos = queue_.erase(it);
+        queue_.insert(pos, replacement.begin(), replacement.end());
+        if (load) {
+            loads_progress(false, 1, lock);
+        }
+        return Cancel::queued;
     }
-    const bool load = (*it)->load;
-    queue_.erase(it);
-    if (load) {
-        loads_progress(false, lock);
-    }
-    return Cancel::queued;
+    return Cancel::unknown;
 }
 
 std::vector<Finished> Pipeline::take_finished() {
@@ -215,9 +253,10 @@ void Pipeline::wait_loads() {
 }
 
 // Called with lock held on mu_; releases it.
-void Pipeline::loads_progress(bool done, std::unique_lock<std::mutex>& lock) {
-    ++(done ? loads_report_.experts : loads_report_.failed);
-    if (--loads_left_ == 0) {
+void Pipeline::loads_progress(bool done, std::size_t count, std::unique_lock<std::mutex>& lock) {
+    (done ? loads_report_.experts : loads_report_.failed) += static_cast<std::uint32_t>(count);
+    loads_left_ -= count;
+    if (loads_left_ == 0) {
         report_loads(lock);
     }
 }
@@ -264,7 +303,9 @@ void Pipeline::run() {
             {
                 std::lock_guard lock(mu_);
                 for (const auto& [id, job] : in_flight_) {
-                    uploading += job->uploading ? 1 : 0;
+                    if (id == job->id && job->uploading) {
+                        ++uploading;
+                    }
                 }
             }
             for (std::size_t i = 0; i < uploading && upload_; ++i) {
@@ -300,7 +341,13 @@ void Pipeline::top_up(std::shared_ptr<Job>& current) {
             }
             current = std::move(queue_.front());
             queue_.pop_front();
-            in_flight_.emplace(current->id, current);
+            if (current->batch.empty()) {
+                in_flight_.emplace(current->id, current);
+            } else {
+                for (const BatchItem& item : current->batch) {
+                    in_flight_.emplace(item.id, current);
+                }
+            }
         }
         // A part boundary: a cancelled Promotion stops here.
         if (current->cancel.load()) {
@@ -340,10 +387,18 @@ void Pipeline::queue_copy(const std::shared_ptr<Job>& job) {
 
 void Pipeline::submit_part(const std::shared_ptr<Job>& job) {
     const MatrixSource& matrix = job->pack->matrices[job->matrix];
-    const std::uint64_t strips_step = gguf_strips_per_part(unit_, matrix.in_strip_bytes, matrix.out_strip_bytes);
-    const std::uint64_t in_step = strips_step * matrix.in_strip_bytes;
-    const std::uint64_t in_size = std::min(in_step, matrix.bytes.size - job->in_offset);
-    const std::uint64_t out_size = (in_size / matrix.in_strip_bytes) * matrix.out_strip_bytes;
+    const bool batched = !job->batch.empty();
+    std::uint64_t in_size = 0;
+    std::uint64_t out_size = 0;
+    if (batched) {
+        in_size = static_cast<std::uint64_t>(job->batch.size()) * matrix.bytes.size;
+        out_size = in_size;
+    } else {
+        const std::uint64_t strips_step = gguf_strips_per_part(unit_, matrix.in_strip_bytes, matrix.out_strip_bytes);
+        const std::uint64_t in_step = strips_step * matrix.in_strip_bytes;
+        in_size = std::min(in_step, matrix.bytes.size - job->in_offset);
+        out_size = (in_size / matrix.in_strip_bytes) * matrix.out_strip_bytes;
+    }
     const std::uint64_t read_size = in_size;
     const int buffer = free_.back();
     if (job->first_submit == Clock::time_point{}) {
@@ -364,7 +419,7 @@ void Pipeline::submit_part(const std::shared_ptr<Job>& job) {
     ++job->outstanding;
     job->in_offset += in_size;
     job->out_offset += out_size;
-    if (job->in_offset == matrix.bytes.size) {
+    if (batched || job->in_offset == matrix.bytes.size) {
         ++job->matrix;
         job->in_offset = 0;
         job->out_offset = 0;
@@ -466,7 +521,7 @@ void Pipeline::end_if_settled(Job& job) {
     }
     if (status == placement::Result::Status::done) {
         try {
-            if (!gated([&] { writer_.ready(job.id); })) {
+            if (!gated([&] { writer_.ready(job.ready_id()); })) {
                 status = placement::Result::Status::cancelled;
             }
         } catch (const std::exception& e) {
@@ -497,14 +552,48 @@ void Pipeline::write_part(const Part& part, std::span<const std::byte> bytes) {
     const bool copy = !job.copy.empty();
     try {
         if (!job.fenced) {
-            if (!gated([&] { writer_.wait_free(job.layer, job.slot); })) {
+            if (!gated([&] {
+                    if (job.batch.empty()) {
+                        writer_.wait_free(job.layer, job.slot);
+                    } else {
+                        for (const BatchItem& item : job.batch) {
+                            writer_.wait_free(job.layer, item.slot);
+                        }
+                    }
+                })) {
                 stop(job, placement::Result::Status::cancelled, {});
                 return;
             }
             job.fenced = true;
         }
+        const auto mark_uploading = [&] {
+            if (!job.uploading) {
+                job.uploading = true;
+                job.upload_start = Clock::now();
+                if (upload_) {
+                    upload_(true);
+                }
+            }
+        };
+        if (!job.batch.empty()) {
+            const std::uint64_t slot_bytes = job.pack->matrices[part.matrix].bytes.size;
+            const bool ran = gated([&] {
+                mark_uploading();
+                writer_.write_contiguous(
+                    job.layer, part.matrix, job.slot, static_cast<std::uint16_t>(job.batch.size()), slot_bytes, bytes);
+                job.upload_end = Clock::now();
+            });
+            if (!ran) {
+                stop(job, placement::Result::Status::cancelled, {});
+                return;
+            }
+            job.written += bytes.size();
+            return;
+        }
+        const bool whole_part = job.load && is_card_source_mode(job.mode);
         const std::size_t page = job.pack->matrices[part.matrix].page_bytes;
-        const std::size_t call = std::max(page, write_bytes_ / page * page);
+        const std::size_t call =
+            whole_part ? std::max<std::size_t>(page, bytes.size()) : std::max(page, write_bytes_ / page * page);
         for (std::size_t pos = 0; pos < bytes.size(); pos += call) {
             const auto chunk = bytes.subspan(pos, std::min(call, bytes.size() - pos));
             // A copy's call boundary: with no reads to wait for, its parts take no time to arrive.
@@ -513,13 +602,7 @@ void Pipeline::write_part(const Part& part, std::span<const std::byte> bytes) {
                 return;
             }
             const bool ran = gated([&] {
-                if (!job.uploading) {
-                    job.uploading = true;
-                    job.upload_start = Clock::now();
-                    if (upload_) {
-                        upload_(true);
-                    }
-                }
+                mark_uploading();
                 writer_.write(job.layer, part.matrix, job.slot, part.out_offset + pos, chunk);
                 job.upload_end = Clock::now();
             });
@@ -545,21 +628,50 @@ void Pipeline::finish(Job& job, placement::Result::Status status, std::string ca
     if (job.first_submit == Clock::time_point{}) {
         job.first_submit = now;  // stopped before its first part
     }
-    Finished finished{
-        job.id,
-        status,
-        job.written,
-        static_cast<float>(ms_between(job.applied, job.first_submit)),
-        static_cast<float>(job.read_ms),
-        job.uploading ? static_cast<float>(ms_between(job.upload_start, job.upload_end)) : 0.0f,
-        static_cast<float>(ms_between(job.applied, now)),
-        std::move(cause),
-        !job.copy.empty()};
+    const std::size_t n = job.count();
+    const float queue_ms = static_cast<float>(ms_between(job.applied, job.first_submit));
+    const float read_ms = static_cast<float>(job.read_ms / static_cast<double>(n));
+    const float upload_ms =
+        job.uploading ? static_cast<float>(ms_between(job.upload_start, job.upload_end) / static_cast<double>(n))
+                      : 0.0f;
+    const float total_ms = static_cast<float>(ms_between(job.applied, now));
+    const std::uint64_t per_bytes = job.written / n;
+    const std::uint64_t rem_bytes = job.written % n;
+
     std::unique_lock lock(mu_);
-    in_flight_.erase(job.id);
-    finished_.push_back(std::move(finished));
+    if (job.batch.empty()) {
+        in_flight_.erase(job.id);
+        finished_.push_back(Finished{
+            job.id,
+            status,
+            job.written,
+            queue_ms,
+            read_ms,
+            upload_ms,
+            total_ms,
+            std::move(cause),
+            !job.copy.empty(),
+            true});
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            const BatchItem& item = job.batch[i];
+            const bool last = (i + 1 == n);
+            in_flight_.erase(item.id);
+            finished_.push_back(Finished{
+                item.id,
+                status,
+                per_bytes + (last ? rem_bytes : 0U),
+                queue_ms,
+                read_ms,
+                upload_ms,
+                total_ms,
+                last ? std::move(cause) : cause,
+                false,
+                last});
+        }
+    }
     if (job.load) {
-        loads_progress(status == placement::Result::Status::done, lock);
+        loads_progress(status == placement::Result::Status::done, n, lock);
     }
 }
 
