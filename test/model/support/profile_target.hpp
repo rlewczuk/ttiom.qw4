@@ -53,6 +53,9 @@ public:
     bool supports_concurrent_shared(int layer, int variant) const override {
         return inner().supports_concurrent_shared(layer, variant);
     }
+    bool prefers_route_topk_shared(int layer, int variant) const override {
+        return inner().prefers_route_topk_shared(layer, variant);
+    }
     void hot(const ttiom::dense::MoeDeviceInput& in) override { inner().hot(in); }
     void cold(const ttiom::dense::MoeInput& in) override { inner().cold(in); }
     void cold_sum(const ttiom::dense::MoeInput& in) override { inner().cold_sum(in); }

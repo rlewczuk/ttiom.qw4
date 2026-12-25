@@ -26,6 +26,7 @@ void kernel_main() {
     constexpr uint32_t NUM_CORES = get_compile_time_arg_val(7);
     constexpr uint32_t NT = get_compile_time_arg_val(8);
     constexpr uint32_t MAX_COLS = get_compile_time_arg_val(9);
+    constexpr uint32_t CB_W1 = get_compile_time_arg_val(10);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_H, CB_W, CB_OUT);
     fill_tile_init();
@@ -68,13 +69,14 @@ void kernel_main() {
                 fill_tile(1, 0.0f);
                 MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
             }
+            const uint32_t cb_w = (cid != 0U && (u & 1U) != 0U) ? CB_W1 : CB_W;
             for (uint32_t b = 0; b < NB; ++b) {
                 cb_wait_front(CB_H, KB);
-                cb_wait_front(CB_W, KB);
+                cb_wait_front(cb_w, KB);
                 for (uint32_t k = 0; k < KB; ++k) {
-                    matmul_tiles(CB_H, CB_W, k, k, 1);
+                    matmul_tiles(CB_H, cb_w, k, k, 1);
                 }
-                cb_pop_front(CB_W, KB);
+                cb_pop_front(cb_w, KB);
                 cb_pop_front(CB_H, KB);
             }
             if (fast_live) {

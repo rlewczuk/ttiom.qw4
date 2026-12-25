@@ -176,6 +176,9 @@ public:
     // Layout 2b concurrent Shared Expert capability on Backbone R == 32 (requires MXFP4 or bfp4_native,
     // fused_experts, slots > 0, variant > 0).
     virtual bool supports_concurrent_shared(int /*layer*/, int /*variant*/) const { return false; }
+    // Prefer overlapping expert_shared with route_topk (route_topk_with_shared) instead of expert_down on
+    // Backbone R == 32 (bfp4_native, where down+shared suffers 80-core DRAM bank contention).
+    virtual bool prefers_route_topk_shared(int /*layer*/, int /*variant*/) const { return false; }
     virtual void hot(const MoeDeviceInput&) = 0;  // device: the Hot Experts into the hook's Hot sum
     // host: the Cold Experts, write their sum; in a Prefill Sweep (chunks > 1) once per layer, after every chunk's
     // `hot`, and it writes no sum

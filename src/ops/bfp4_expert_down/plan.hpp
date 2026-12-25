@@ -18,13 +18,16 @@ inline constexpr std::uint32_t kBfp4ExpertDownFp32TileBytes = 4096U;
 
 struct Bfp4ExpertDownCbLayout {
     std::uint32_t w = 0;
+    std::uint32_t w1 = 0;
     std::uint32_t h = 0;
     std::uint32_t out = 0;
     std::uint32_t idx_r = 0;
     std::uint32_t idx_w = 0;
     std::uint32_t meta = 0;
 
-    [[nodiscard]] std::uint64_t total() const noexcept { return std::uint64_t{w} + h + out + idx_r + idx_w + meta; }
+    [[nodiscard]] std::uint64_t total() const noexcept {
+        return std::uint64_t{w} + w1 + h + out + idx_r + idx_w + meta;
+    }
 };
 
 inline std::uint32_t align_up_64(std::uint32_t n) noexcept {
@@ -39,8 +42,10 @@ inline Bfp4ExpertDownCbLayout bfp4_expert_down_cb_layout(
     std::uint32_t ring_h_slots) noexcept {
     const std::uint32_t raw_idx = align_up_64(idx_page_bytes > (g * 2U) ? idx_page_bytes : (g * 2U));
     const std::uint32_t scratch = raw_idx + align_up_64(g * 2U) + kBfp4ExpertDownAlign;
+    const std::uint32_t w_bytes = ring_w_slots * kb * kBfp4ExpertDownPageBytes;
     return Bfp4ExpertDownCbLayout{
-        .w = ring_w_slots * kb * kBfp4ExpertDownPageBytes,
+        .w = w_bytes,
+        .w1 = w_bytes,
         .h = ring_h_slots * kb * kBfp4ExpertDownBf16TileBytes,
         .out = 2U * kBfp4ExpertDownFp32TileBytes,
         .idx_r = scratch,

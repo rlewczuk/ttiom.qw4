@@ -7,6 +7,8 @@
 
 #include <ttnn/tensor/tensor.hpp>
 
+#include "ttiom/ops/expert_shared.hpp"
+
 namespace ttiom::ops {
 
 struct RouteTopkBTable {
@@ -33,5 +35,26 @@ void route_topk(
     const RouteTopkConfig& cfg = {},
     const std::optional<ttnn::Tensor>& active_row =
         std::nullopt);  // optional [1] UINT32 RM DRAM row index r in [0, 31] (default 0; m_live_cap == 1 only)
+
+// Disjoint-core concurrent op: runs route_topk on its 1..m_live_cap cores and expert_shared on
+// 16 disjoint cores inside a single trace-safe, program-cache-safe ProgramDescriptor.
+void route_topk_with_shared(
+    const ttnn::Tensor& probs,
+    const ttnn::Tensor& live_rows,
+    const ttnn::Tensor& slot_map,
+    const ttnn::Tensor& eligibility,
+    const ttnn::Tensor& picks_out,
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& w_shared_gate,
+    const ttnn::Tensor& w_shared_up,
+    const ttnn::Tensor& w_shared_down,
+    const ttnn::Tensor& shared_gate,
+    const ttnn::Tensor& shared_out,
+    const std::optional<RouteTopkBTable>& b_tables = std::nullopt,
+    const RouteTopkConfig& route_cfg = {},
+    const ExpertSharedConfig& shared_cfg = {},
+    const std::optional<ttnn::Tensor>& active_row = std::nullopt,
+    std::optional<ttnn::Tensor> live_rows_table = std::nullopt,
+    const ExpertSharedScales& shared_scales = {});
 
 }  // namespace ttiom::ops

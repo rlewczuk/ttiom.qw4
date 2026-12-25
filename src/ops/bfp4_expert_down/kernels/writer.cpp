@@ -14,7 +14,31 @@ namespace {
 
 constexpr uint32_t kBf16TileBytes = 2048U;
 constexpr uint32_t kFp32TileBytes = 4096U;
+constexpr uint32_t kPageBytes = 576U;
 constexpr uint16_t kPad = 0xFFFFU;
+
+template <uint32_t KB, uint32_t FAST_DRAM_8B, typename WAcc>
+inline void issue_w_block(const WAcc& w_acc, uint32_t w_addr, uint32_t block_base, uint32_t rot, uint32_t dst) {
+    if constexpr (FAST_DRAM_8B != 0U && KB == 16U) {
+        const uint32_t bank_base = block_base & 7U;
+        const uint32_t page_row0 = block_base >> 3U;
+        const uint32_t rot_b = rot & 7U;
+        for (uint32_t j = 0; j < 8U; ++j) {
+            const uint32_t k0 = (j + rot_b) & 7U;
+            const uint32_t sum_b = bank_base + k0;
+            const uint32_t bank_id = sum_b & 7U;
+            const uint32_t row = page_row0 + (sum_b >> 3U);
+            const uint64_t noc0 = get_noc_addr_from_bank_id<true>(bank_id, w_addr + (row * kPageBytes));
+            noc_async_read_one_packet(noc0, dst + (k0 * kPageBytes), kPageBytes);
+            noc_async_read_one_packet(noc0 + kPageBytes, dst + ((k0 + 8U) * kPageBytes), kPageBytes);
+        }
+    } else {
+        for (uint32_t j = 0; j < KB; ++j) {
+            const uint32_t k = (j + rot < KB) ? (j + rot) : (j + rot - KB);
+            noc_async_read_one_packet(w_acc.get_noc_addr(block_base + k), dst + (k * kPageBytes), kPageBytes);
+        }
+    }
+}
 
 template <uint32_t Base, uint32_t Idx, uint32_t End>
 inline uint32_t lookup_shard_xy(uint32_t target) {
@@ -75,20 +99,35 @@ void kernel_main() {
     constexpr uint32_t L1_SHARD_TILES = get_compile_time_arg_val(27);
     constexpr uint32_t NUM_SHARDS = get_compile_time_arg_val(28);
     constexpr uint32_t RING_H = get_compile_time_arg_val(29);
+    constexpr uint32_t H_IS_L1_SHARDED = get_compile_time_arg_val(30);
+    constexpr uint32_t H_GRID_W = get_compile_time_arg_val(31);
+    constexpr uint32_t H_GRID_H = get_compile_time_arg_val(32);
+    constexpr uint32_t H_SHARD_HT = get_compile_time_arg_val(33);
+    constexpr uint32_t H_SHARD_WT = get_compile_time_arg_val(34);
+    constexpr uint32_t CB_W1 = get_compile_time_arg_val(35);
+    constexpr uint32_t SLOT_PAGES = get_compile_time_arg_val(36);
+    constexpr uint32_t FAST_DRAM_8B = get_compile_time_arg_val(37);
+    constexpr uint32_t W_PAGE_BYTES = get_compile_time_arg_val(38);
 
-    constexpr auto h_args = TensorAccessorArgs<30>();
+    constexpr auto h_args = TensorAccessorArgs<39>();
     constexpr auto idx_args = TensorAccessorArgs<h_args.next_compile_time_args_offset()>();
     constexpr auto out_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
     constexpr auto live_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
-    constexpr uint32_t SHARD_XY_OFFSET = live_args.next_compile_time_args_offset();
+    constexpr auto w_args = TensorAccessorArgs<live_args.next_compile_time_args_offset()>();
+    constexpr uint32_t SHARD_XY_OFFSET = w_args.next_compile_time_args_offset();
+    constexpr uint32_t H_COL_X_OFFSET = SHARD_XY_OFFSET + NUM_SHARDS;
+    constexpr uint32_t H_ROW_Y_OFFSET = H_COL_X_OFFSET + H_GRID_W;
 
     const uint32_t h_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t idx_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t out_addr = get_common_arg_val<uint32_t>(2);
     const uint32_t live_addr = get_common_arg_val<uint32_t>(3);
+    const uint32_t w_addr = get_common_arg_val<uint32_t>(4);
 
-    const uint32_t cid =
-        (static_cast<uint32_t>(get_absolute_logical_y()) * RECT_W) + static_cast<uint32_t>(get_absolute_logical_x());
+    const uint32_t lx = static_cast<uint32_t>(get_absolute_logical_x());
+    const uint32_t ly = static_cast<uint32_t>(get_absolute_logical_y());
+    const uint32_t cid = (ly * RECT_W) + lx;
+    const uint32_t bank_phase = lx + ly;
     constexpr uint32_t BASE_COLS = NT / NUM_CORES;
     constexpr uint32_t REM_COLS = NT % NUM_CORES;
     const uint32_t col_start = (cid * BASE_COLS) + (cid < REM_COLS ? cid : REM_COLS);
@@ -139,7 +178,6 @@ void kernel_main() {
     const uint64_t sender_ready = get_noc_addr(SENDER_PHYS_X, SENDER_PHYS_Y, ready_addr);
     const uint64_t mc_valid = get_noc_multicast_addr(MC_X0, MC_Y0, MC_X1, MC_Y1, valid_addr);
 
-    const auto h_acc = TensorAccessor(h_args, h_addr, kBf16TileBytes);
     constexpr uint32_t kBlockBytes = KB * kBf16TileBytes;
     const uint32_t cb_h_base = get_write_ptr(CB_H);
 
@@ -151,14 +189,72 @@ void kernel_main() {
     }
 
     const uint32_t steps_per_col = active * NB;
-    auto tile_base_of = [&](uint32_t local_s) -> uint32_t {
+    auto read_h_step = [&](uint32_t local_s, uint32_t dst_addr) {
         const uint32_t u = (NB == 1U) ? local_s : (local_s / NB);
         const uint32_t b = (NB == 1U) ? 0U : (local_s - (u * NB));
-        return (static_cast<uint32_t>(group_of[u]) * KT) + (b * KB);
+        const uint32_t g = static_cast<uint32_t>(group_of[u]);
+        const uint32_t k_start = b * KB;
+        if constexpr (H_IS_L1_SHARDED != 0U) {
+            const uint32_t sy = g / H_SHARD_HT;
+            const uint32_t local_y = g % H_SHARD_HT;
+            const uint32_t src_y = lookup_shard_xy<H_ROW_Y_OFFSET, 0U, H_GRID_H>(sy);
+            if (fast_live) {
+                constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
+                for (uint32_t k = 0U; k < KB; ++k) {
+                    const uint32_t kt_idx = k_start + k;
+                    const uint32_t sx = kt_idx / H_SHARD_WT;
+                    const uint32_t local_tile = (local_y * H_SHARD_WT) + (kt_idx % H_SHARD_WT);
+                    const uint32_t src_x = lookup_shard_xy<H_COL_X_OFFSET, 0U, H_GRID_W>(sx);
+                    noc_async_read_one_packet(
+                        get_noc_addr(src_x, src_y, h_addr + (local_tile * kBf16TileBytes)),
+                        dst_addr + (k * kBf16TileBytes),
+                        kHalfTileBytes);
+                }
+            } else if constexpr ((KB % H_SHARD_WT) == 0U) {
+                const uint32_t sx0 = k_start / H_SHARD_WT;
+                constexpr uint32_t kShardsPerBlock = KB / H_SHARD_WT;
+                constexpr uint32_t kShardBytes = H_SHARD_WT * kBf16TileBytes;
+                const uint32_t row_tile_base = local_y * H_SHARD_WT;
+                for (uint32_t s = 0U; s < kShardsPerBlock; ++s) {
+                    const uint32_t src_x = lookup_shard_xy<H_COL_X_OFFSET, 0U, H_GRID_W>(sx0 + s);
+                    noc_async_read(
+                        get_noc_addr(src_x, src_y, h_addr + (row_tile_base * kBf16TileBytes)),
+                        dst_addr + (s * kShardBytes),
+                        kShardBytes);
+                }
+            } else {
+                for (uint32_t k = 0U; k < KB; ++k) {
+                    const uint32_t kt_idx = k_start + k;
+                    const uint32_t sx = kt_idx / H_SHARD_WT;
+                    const uint32_t local_tile = (local_y * H_SHARD_WT) + (kt_idx % H_SHARD_WT);
+                    const uint32_t src_x = lookup_shard_xy<H_COL_X_OFFSET, 0U, H_GRID_W>(sx);
+                    noc_async_read(
+                        get_noc_addr(src_x, src_y, h_addr + (local_tile * kBf16TileBytes)),
+                        dst_addr + (k * kBf16TileBytes),
+                        kBf16TileBytes);
+                }
+            }
+        } else {
+            const auto h_acc = TensorAccessor(h_args, h_addr, kBf16TileBytes);
+            read_h_block(h_acc, (g * KT) + k_start, KB, dst_addr, fast_live);
+        }
+    };
+
+    const auto w_acc = TensorAccessor(w_args, w_addr, W_PAGE_BYTES);
+    auto issue_odd_w_step = [&](uint32_t col, uint32_t local_s) {
+        const uint32_t u = (NB == 1U) ? local_s : (local_s / NB);
+        const uint32_t b = (NB == 1U) ? 0U : (local_s - (u * NB));
+        const uint32_t slot = raw[group_of[u]];
+        const uint32_t col_base = (slot * SLOT_PAGES) + (col * KT);
+        const uint32_t rot = (bank_phase + u + 4U) % KB;
+        cb_reserve_back(CB_W1, KB);
+        issue_w_block<KB, FAST_DRAM_8B>(w_acc, w_addr, col_base + (b * KB), rot, get_write_ptr(CB_W1));
     };
 
     uint32_t global_step = 0U;
     for (uint32_t col_pass = 0; col_pass < MAX_COLS; ++col_pass) {
+        const bool has_col = (col_pass < col_count);
+        const uint32_t col = col_start + col_pass;
         if (steps_per_col > 0U) {
             DeviceZoneScopedN("bfp4_ed_mcast_h");
             if constexpr (USE_MCAST != 0U) {
@@ -167,8 +263,7 @@ void kernel_main() {
                     if (global_step >= RING_H) {
                         noc_semaphore_inc(sender_ready, 1);
                     }
-                    read_h_block(
-                        h_acc, tile_base_of(0U), KB, cb_h_base + ((global_step % RING_H) * kBlockBytes), fast_live);
+                    read_h_step(0U, cb_h_base + ((global_step % RING_H) * kBlockBytes));
                     noc_async_read_barrier();
 
                     for (uint32_t local_s = 0; local_s < steps_per_col; ++local_s, ++global_step) {
@@ -180,7 +275,7 @@ void kernel_main() {
                         const uint32_t cur_dst = cb_h_base + ((global_step % RING_H) * kBlockBytes);
                         *one = global_step + 1U;
                         const uint64_t mc_dst = get_noc_multicast_addr(MC_X0, MC_Y0, MC_X1, MC_Y1, cur_dst);
-                        noc_async_write_multicast_loopback_src(cur_dst, mc_dst, kBlockBytes, NUM_CORES, true);
+                        noc_async_write_multicast(cur_dst, mc_dst, kBlockBytes, NUM_CORES - 1U, true);
                         noc_semaphore_set_multicast_loopback_src(one_addr, mc_valid, NUM_CORES);
 
                         if (local_s + 1U < steps_per_col) {
@@ -189,7 +284,7 @@ void kernel_main() {
                                 noc_semaphore_inc(sender_ready, 1);
                             }
                             const uint32_t next_dst = cb_h_base + (((global_step + 1U) % RING_H) * kBlockBytes);
-                            read_h_block(h_acc, tile_base_of(local_s + 1U), KB, next_dst, fast_live);
+                            read_h_step(local_s + 1U, next_dst);
                         }
                         noc_async_write_barrier();
                         noc_semaphore_wait_min(valid, global_step + 1U);
@@ -199,6 +294,12 @@ void kernel_main() {
                         }
                     }
                 } else {
+                    // Non-sender cores (63/64): prefetch odd-u w_down on NOC_1 from t=0 while waiting for h multicast.
+                    bool w_in_flight = false;
+                    if (has_col && active > 1U) {
+                        issue_odd_w_step(col, NB);  // u = 1, b = 0
+                        w_in_flight = true;
+                    }
                     for (uint32_t local_s = 0; local_s < steps_per_col; ++local_s, ++global_step) {
                         cb_reserve_back(CB_H, KB);
                         if (global_step >= RING_H) {
@@ -206,14 +307,53 @@ void kernel_main() {
                         }
                         noc_semaphore_wait_min(valid, global_step + 1U);
                         cb_push_back(CB_H, KB);
+                        if (has_col && w_in_flight) {
+                            const uint32_t u = (NB == 1U) ? local_s : (local_s / NB);
+                            const uint32_t b = (NB == 1U) ? 0U : (local_s - (u * NB));
+                            if constexpr (NB == 1U) {
+                                // When NB == 1, finish & push the prefetched odd u on the preceding even local_s
+                                // so the next odd u starts one full h-multicast step earlier.
+                                if ((u & 1U) == 0U) {
+                                    noc_async_read_barrier();
+                                    cb_push_back(CB_W1, KB);
+                                    w_in_flight = false;
+                                    const uint32_t next_odd = u + 3U;
+                                    if (next_odd < steps_per_col) {
+                                        issue_odd_w_step(col, next_odd);
+                                        w_in_flight = true;
+                                    }
+                                }
+                            } else if ((u & 1U) != 0U) {
+                                noc_async_read_barrier();
+                                cb_push_back(CB_W1, KB);
+                                w_in_flight = false;
+                                // Prefetch next odd-u block if any.
+                                const uint32_t next_s = (b + 1U < NB) ? (local_s + 1U) : ((u + 2U) * NB);
+                                if (next_s < steps_per_col) {
+                                    issue_odd_w_step(col, next_s);
+                                    w_in_flight = true;
+                                }
+                            }
+                        }
                     }
                 }
             } else {
                 for (uint32_t local_s = 0; local_s < steps_per_col; ++local_s, ++global_step) {
                     cb_reserve_back(CB_H, KB);
-                    read_h_block(h_acc, tile_base_of(local_s), KB, get_write_ptr(CB_H), fast_live);
+                    read_h_step(local_s, get_write_ptr(CB_H));
+                    bool issued_w = false;
+                    if (has_col && cid != 0U) {
+                        const uint32_t u = (NB == 1U) ? local_s : (local_s / NB);
+                        if ((u & 1U) != 0U) {
+                            issue_odd_w_step(col, local_s);
+                            issued_w = true;
+                        }
+                    }
                     noc_async_read_barrier();
                     cb_push_back(CB_H, KB);
+                    if (issued_w) {
+                        cb_push_back(CB_W1, KB);
+                    }
                 }
             }
         }

@@ -261,7 +261,7 @@ void Program::ffn_tail(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(la
 
 void Program::ffn_tail_fast(int layer, dense::SegmentHooks& hooks) { ffn_tail_impl(layer, hooks, /*fast=*/true); }
 
-void Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks, bool run_dpos_at_0) {
+bool Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks, bool run_dpos_at_0) {
     if (layer == 0) {
         if (fast && env_.R == dense::kDecodeRows) {
             if (device_embedding_ != nullptr) {
@@ -307,14 +307,21 @@ void Program::segment_prefix(int layer, bool fast, dense::SegmentHooks& hooks, b
         ZoneScopedN("ttiom.stage.gr_read_ffn");
         slots_.gr_read_ffn->run(layer);  // mid → ffn_x, ffn_x32, ffn_post
     }
+    bool shared_done = false;
     {
         ZoneScopedN("ttiom.stage.router");
         if (fast) {
-            slots_.router->run_fast(layer);  // probs and route_topk, no staging copies
+            if (auto sh = slots_.shared_expert->concurrent_shared(layer);
+                sh && hooks.moe_prefers_route_topk_shared(layer)) {
+                shared_done = slots_.router->run_fast(layer, &*sh);
+            } else {
+                (void)slots_.router->run_fast(layer);  // probs and route_topk, no staging copies
+            }
         } else {
             slots_.router->run(layer);  // staging = ffn_x ‖ probabilities
         }
     }
+    return shared_done;
 }
 
 void Program::segment_a(int layer, dense::SegmentHooks& hooks) {
@@ -344,9 +351,13 @@ void Program::segment_ab(int layer, dense::SegmentHooks& hooks, int variant) {
     } restore{env_.live_rows_override, saved};
     env_.live_rows_override = dense::fast_path_cap(v);
     shape_.variant = v;
-    segment_prefix(layer, /*fast=*/true, hooks, /*run_dpos_at_0=*/v == 1);
+    const bool shared_done = segment_prefix(layer, /*fast=*/true, hooks, /*run_dpos_at_0=*/v == 1);
     shape_.variant = v;
-    segment_b(layer, hooks);
+    if (shared_done) {
+        segment_b_hot(layer, hooks);
+    } else {
+        segment_b(layer, hooks);
+    }
 }
 
 void Program::segment_b_shared(int layer) {

@@ -94,9 +94,12 @@ void kernel_main() {
 
     DeviceZoneScopedN("bfp4_ed_read_w");
     const auto w_acc = TensorAccessor(w_args, w_addr, W_PAGE_BYTES);
+    // Core 0's BRISC drives h multicast, so core 0's NCRISC reads all active groups; cores 1..N-1 split even/odd
+    // groups across NCRISC (NOC_0) and BRISC (NOC_1) when NUM_CORES > 1.
+    const uint32_t u_step = (cid == 0U) ? 1U : 2U;
     for (uint32_t col_pass = 0; col_pass < col_count; ++col_pass) {
         const uint32_t col = col_start + col_pass;
-        for (uint32_t u = 0; u < active; ++u) {
+        for (uint32_t u = 0; u < active; u += u_step) {
             const uint32_t slot = slot_of[u];
             const uint32_t col_base = (slot * SLOT_PAGES) + (col * KT);
             const uint32_t rot = (bank_phase + u) % KB;

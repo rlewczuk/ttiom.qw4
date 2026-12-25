@@ -1866,6 +1866,10 @@ bool SegmentHooks::moe_supports_concurrent_shared(int layer) const {
     return env_.R == kDecodeRows && moe_.supports_concurrent_shared(layer, env_.variant);
 }
 
+bool SegmentHooks::moe_prefers_route_topk_shared(int layer) const {
+    return env_.R == kDecodeRows && moe_.prefers_route_topk_shared(layer, env_.variant);
+}
+
 void SegmentHooks::moe_hot(
     int layer, const ttnn::Tensor* live_rows, bool allow_l1, const ConcurrentSharedExpert* shared_expert) {
     ZoneScopedN("ttiom.stage.moe_hot");

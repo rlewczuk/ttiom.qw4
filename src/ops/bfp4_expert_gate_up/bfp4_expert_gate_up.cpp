@@ -55,6 +55,11 @@ bool is_l1_width_sharded(const Tensor& t) {
            t.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED;
 }
 
+bool is_l1_block_sharded(const Tensor& t) {
+    return t.memory_config().buffer_type() == BufferType::L1 &&
+           t.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED;
+}
+
 std::uint32_t pack_xy(const CoreCoord& phys) {
     return (static_cast<std::uint32_t>(phys.x) << 16U) | (static_cast<std::uint32_t>(phys.y) & 0xFFFFU);
 }
@@ -102,6 +107,70 @@ XShardInfo inspect_x_shard(const Tensor& x, std::uint32_t kt) {
     info.is_l1 = true;
     info.tiles_per_shard = tiles_per_shard;
     info.shard_cores = cores;
+    return info;
+}
+
+struct HOutShardInfo {
+    bool is_l1 = false;
+    std::uint32_t grid_w = 0;
+    std::uint32_t grid_h = 0;
+    std::uint32_t shard_ht = 0;
+    std::uint32_t shard_wt = 0;
+    std::vector<std::uint32_t> col_x;
+    std::vector<std::uint32_t> row_y;
+};
+
+HOutShardInfo inspect_h_out_shard(const Tensor& h_out, std::uint32_t g, std::uint32_t nt) {
+    HOutShardInfo info;
+    if (is_dram_interleaved(h_out)) {
+        return info;
+    }
+    require(
+        is_l1_block_sharded(h_out) && h_out.memory_config().shard_spec().has_value(),
+        "h_out must be DRAM INTERLEAVED or L1 BLOCK_SHARDED");
+    const ShardSpec& spec = *h_out.memory_config().shard_spec();
+    require(spec.orientation == ShardOrientation::ROW_MAJOR, "h_out L1 shard orientation must be ROW_MAJOR");
+    require(spec.grid.ranges().size() == 1U, "h_out L1 shard grid must be a single rectangle");
+    const CoreRange& rect = spec.grid.ranges().front();
+    const std::uint32_t grid_w = static_cast<std::uint32_t>(rect.end_coord.x - rect.start_coord.x + 1U);
+    const std::uint32_t grid_h = static_cast<std::uint32_t>(rect.end_coord.y - rect.start_coord.y + 1U);
+    require(
+        spec.shape[0] >= kBfp4ExpertGateUpTile && (spec.shape[0] % kBfp4ExpertGateUpTile) == 0U &&
+            spec.shape[1] >= kBfp4ExpertGateUpTile && (spec.shape[1] % kBfp4ExpertGateUpTile) == 0U,
+        "h_out L1 shard shape must be positive multiples of 32");
+    const std::uint32_t shard_ht = spec.shape[0] / kBfp4ExpertGateUpTile;
+    const std::uint32_t shard_wt = spec.shape[1] / kBfp4ExpertGateUpTile;
+    require(grid_h * shard_ht == g, "h_out L1 shard height * grid_h must equal G");
+    require(grid_w * shard_wt == nt, "h_out L1 shard width * grid_w must equal N / 32");
+
+    auto* dev = h_out.device();
+    info.col_x.resize(grid_w);
+    info.row_y.resize(grid_h);
+    for (std::uint32_t sy = 0U; sy < grid_h; ++sy) {
+        for (std::uint32_t sx = 0U; sx < grid_w; ++sx) {
+            const CoreCoord p =
+                dev->worker_core_from_logical_core(CoreCoord{rect.start_coord.x + sx, rect.start_coord.y + sy});
+            if (sy == 0U) {
+                info.col_x[sx] = static_cast<std::uint32_t>(p.x);
+            } else {
+                require(
+                    static_cast<std::uint32_t>(p.x) == info.col_x[sx],
+                    "h_out L1 shard grid physical X must be separable");
+            }
+            if (sx == 0U) {
+                info.row_y[sy] = static_cast<std::uint32_t>(p.y);
+            } else {
+                require(
+                    static_cast<std::uint32_t>(p.y) == info.row_y[sy],
+                    "h_out L1 shard grid physical Y must be separable");
+            }
+        }
+    }
+    info.is_l1 = true;
+    info.grid_w = grid_w;
+    info.grid_h = grid_h;
+    info.shard_ht = shard_ht;
+    info.shard_wt = shard_wt;
     return info;
 }
 
@@ -205,7 +274,9 @@ struct Bfp4ExpertGateUpDeviceOperation {
             const std::uint32_t k = args.x.logical_shape()[3];
             const std::uint32_t n = args.h_out.logical_shape()[3];
             const std::uint32_t kt = k / kBfp4ExpertGateUpTile;
+            const std::uint32_t nt = n / kBfp4ExpertGateUpTile;
             const XShardInfo x_info = inspect_x_shard(args.x, kt);
+            const HOutShardInfo h_info = inspect_h_out_shard(args.h_out, g, nt);
             const bool has_live = args.live_rows_table.has_value();
             const bool live_is_dram =
                 has_live && args.live_rows_table->memory_config().buffer_type() == BufferType::DRAM;
@@ -249,17 +320,10 @@ struct Bfp4ExpertGateUpDeviceOperation {
             };
 
             const std::uint32_t idx_page_bytes = static_cast<std::uint32_t>(args.idx.buffer()->aligned_page_size());
+            const std::uint32_t w_slot_bytes = plan.kb * kBfp4ExpertGateUpPageBytes;
             add_cb(cb_x, tt::DataFormat::Float16_b, plan.kt * kBf16TileBytes, kBf16TileBytes);
-            add_cb(
-                cb_w_gate,
-                tt::DataFormat::Bfp4_b,
-                plan.ring_w_slots * plan.kb * kBfp4ExpertGateUpPageBytes,
-                kBfp4ExpertGateUpPageBytes);
-            add_cb(
-                cb_w_up,
-                tt::DataFormat::Bfp4_b,
-                plan.ring_w_slots * plan.kb * kBfp4ExpertGateUpPageBytes,
-                kBfp4ExpertGateUpPageBytes);
+            add_cb(cb_w_gate, tt::DataFormat::Bfp4_b, plan.ring_w_slots * w_slot_bytes, kBfp4ExpertGateUpPageBytes);
+            add_cb(cb_w_up, tt::DataFormat::Bfp4_b, plan.ring_w_slots * w_slot_bytes, kBfp4ExpertGateUpPageBytes);
             add_cb(cb_wgt_tile, tt::DataFormat::Float32, plan.cb_wgt_tile_slots * kFp32TileBytes, kFp32TileBytes);
             add_cb(cb_meta, tt::DataFormat::UInt32, kAlignBytes, kAlignBytes);
             add_cb(cb_idx_r, tt::DataFormat::UInt32, 2U * idx_page_bytes, 2U * idx_page_bytes);
@@ -290,6 +354,11 @@ struct Bfp4ExpertGateUpDeviceOperation {
             Buffer* h_out_buf = args.h_out.buffer();
             Buffer* live_buf = has_live ? args.live_rows_table->buffer() : idx_buf;
 
+            const std::uint32_t w_gate_page_bytes = static_cast<std::uint32_t>(w_gate_buf->aligned_page_size());
+            const std::uint32_t w_up_page_bytes = static_cast<std::uint32_t>(w_up_buf->aligned_page_size());
+            const bool fast_dram_8b = (dev_info.banks == 8U) && (w_gate_page_bytes == kBfp4ExpertGateUpPageBytes) &&
+                                      (w_up_page_bytes == kBfp4ExpertGateUpPageBytes);
+
             // NCRISC (NOC_0): w_gate reader.
             KernelDescriptor reader;
             reader.kernel_source = bfp4_expert_gate_up_kernels::reader;
@@ -308,6 +377,7 @@ struct Bfp4ExpertGateUpDeviceOperation {
                 plan.total_cores,
                 idx_page_bytes,
                 slot_pages,
+                fast_dram_8b ? 1U : 0U,
             };
             TensorAccessorArgs(*w_gate_buf).append_to(reader.compile_time_args);
             TensorAccessorArgs(*idx_buf).append_to(reader.compile_time_args);
@@ -352,16 +422,30 @@ struct Bfp4ExpertGateUpDeviceOperation {
                 sem_ready,
                 sem_valid,
                 sem_one,
+                h_info.is_l1 ? 1U : 0U,
+                h_info.is_l1 ? h_info.grid_w : 1U,
+                h_info.is_l1 ? h_info.grid_h : 1U,
+                h_info.is_l1 ? h_info.shard_ht : 1U,
+                h_info.is_l1 ? h_info.shard_wt : 1U,
+                fast_dram_8b ? 1U : 0U,
             };
             TensorAccessorArgs(x_info.is_l1 ? *idx_buf : *x_buf).append_to(writer.compile_time_args);
             TensorAccessorArgs(*w_up_buf).append_to(writer.compile_time_args);
             TensorAccessorArgs(*idx_buf).append_to(writer.compile_time_args);
             TensorAccessorArgs(*wgt_buf).append_to(writer.compile_time_args);
-            TensorAccessorArgs(*h_out_buf).append_to(writer.compile_time_args);
+            TensorAccessorArgs(h_info.is_l1 ? *idx_buf : *h_out_buf).append_to(writer.compile_time_args);
             TensorAccessorArgs(*live_buf).append_to(writer.compile_time_args);
             if (x_info.is_l1) {
                 for (const CoreCoord& c : x_info.shard_cores) {
                     writer.compile_time_args.push_back(pack_xy(dev->worker_core_from_logical_core(c)));
+                }
+            }
+            if (h_info.is_l1) {
+                for (const std::uint32_t cx : h_info.col_x) {
+                    writer.compile_time_args.push_back(cx);
+                }
+                for (const std::uint32_t ry : h_info.row_y) {
+                    writer.compile_time_args.push_back(ry);
                 }
             }
             writer.emplace_common_runtime_args({x_buf, w_up_buf, idx_buf, wgt_buf, h_out_buf, live_buf});
@@ -421,7 +505,6 @@ struct Bfp4ExpertGateUpDeviceOperation {
         require(is_dram_interleaved(args.w_up), "w_up must be DRAM INTERLEAVED");
         require(is_dram_interleaved(args.idx), "idx must be DRAM INTERLEAVED");
         require(is_dram_interleaved(args.group_weights), "group_weights must be DRAM INTERLEAVED");
-        require(is_dram_interleaved(args.h_out), "h_out must be DRAM INTERLEAVED");
 
         require(args.x.dtype() == DataType::BFLOAT16 && args.x.layout() == Layout::TILE, "x must be BFLOAT16 TILE");
         require(
@@ -476,6 +559,7 @@ struct Bfp4ExpertGateUpDeviceOperation {
         require(hs[1] == g, "h_out G must match idx");
 
         const XShardInfo x_info = inspect_x_shard(args.x, k / kBfp4ExpertGateUpTile);
+        (void)inspect_h_out_shard(args.h_out, g, n / kBfp4ExpertGateUpTile);
 
         const Buffer* h_buf = args.h_out.buffer();
         require(!buffers_overlap(h_buf, args.x.buffer()), "h_out must not alias x");

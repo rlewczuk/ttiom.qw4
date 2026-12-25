@@ -22,7 +22,8 @@ constexpr std::uint32_t kMaxKb = 16;
 constexpr std::uint32_t kBf16TileBytes = 2048;
 constexpr std::uint32_t kFp32TileBytes = 4096;
 constexpr std::uint32_t kAlignBytes = 64;
-constexpr std::uint32_t kRingWSlots = 4;
+constexpr std::uint32_t kPreferredRingWSlots = 8;
+constexpr std::uint32_t kMinRingWSlots = 4;
 constexpr std::uint32_t kCbOutTiles = 4;
 constexpr std::uint32_t kCbWgtTileSlots = 2;
 
@@ -121,8 +122,6 @@ Bfp4ExpertGateUpPlan plan_bfp4_expert_gate_up(
     const std::uint32_t wgt_raw_bytes = g * kBfp4ExpertGateUpTile * static_cast<std::uint32_t>(sizeof(float));
 
     const std::uint64_t cb_x = std::uint64_t{kt} * kBf16TileBytes;
-    const std::uint64_t cb_w_gate = std::uint64_t{kRingWSlots} * kb * kBfp4ExpertGateUpPageBytes;
-    const std::uint64_t cb_w_up = std::uint64_t{kRingWSlots} * kb * kBfp4ExpertGateUpPageBytes;
     const std::uint64_t cb_wgt_tile = std::uint64_t{kCbWgtTileSlots} * kFp32TileBytes;
     constexpr std::uint64_t cb_meta = kAlignBytes;
     const std::uint64_t cb_idx_r = 2ULL * idx_page_bytes;
@@ -130,10 +129,20 @@ Bfp4ExpertGateUpPlan plan_bfp4_expert_gate_up(
     const std::uint64_t cb_wgt_raw = wgt_raw_bytes;
     constexpr std::uint64_t cb_zero = kBf16TileBytes;
     const std::uint64_t cb_out = std::uint64_t{kCbOutTiles} * kBf16TileBytes;
-    const std::uint64_t cb_bytes =
-        cb_x + cb_w_gate + cb_w_up + cb_wgt_tile + cb_meta + cb_idx_r + cb_idx_w + cb_wgt_raw + cb_zero + cb_out;
+    const std::uint64_t cb_fixed = cb_x + cb_wgt_tile + cb_meta + cb_idx_r + cb_idx_w + cb_wgt_raw + cb_zero + cb_out;
+    const std::uint64_t w_slot_bytes = std::uint64_t{kb} * kBfp4ExpertGateUpPageBytes;
 
-    if (cb_bytes > dev.l1_available_bytes) {
+    std::uint32_t ring_w_slots = 0U;
+    std::uint64_t cb_bytes = 0U;
+    for (const std::uint32_t cand_slots : {kPreferredRingWSlots, kMinRingWSlots}) {
+        const std::uint64_t cand_bytes = cb_fixed + (2ULL * cand_slots * w_slot_bytes);
+        if (cand_bytes <= dev.l1_available_bytes) {
+            ring_w_slots = cand_slots;
+            cb_bytes = cand_bytes;
+            break;
+        }
+    }
+    if (ring_w_slots == 0U) {
         throw std::invalid_argument("bfp4_expert_gate_up: circular buffers exceed available L1");
     }
 
@@ -149,7 +158,7 @@ Bfp4ExpertGateUpPlan plan_bfp4_expert_gate_up(
     p.rect_w = rect_w;
     p.rect_h = rect_h;
     p.total_cores = rect_w * rect_h;
-    p.ring_w_slots = kRingWSlots;
+    p.ring_w_slots = ring_w_slots;
     p.cb_out_tiles = kCbOutTiles;
     p.cb_wgt_tile_slots = kCbWgtTileSlots;
     p.idx_page_bytes = idx_page_bytes;

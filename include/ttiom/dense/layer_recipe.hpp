@@ -36,9 +36,13 @@ public:
 
 class RouterStage : public Stage {
 public:
-    // Capture-time fast router: projection, Shared Expert gate, FP32 softmax and route_topk, without the staging
-    // untilizes and slice writes. The default runs the ordinary router.
-    virtual void run_fast(int layer) { run(layer); }
+    // Capture-time fast router: projection, Shared Expert gate, FP32 softmax and route_topk (optionally overlapped
+    // with expert_shared on disjoint cores when `shared != nullptr`), without the staging untilizes and slice writes.
+    // Returns true when `shared` was executed concurrently inside route_topk_with_shared.
+    virtual bool run_fast(int layer, const ConcurrentSharedExpert* /*shared*/ = nullptr) {
+        run(layer);
+        return false;
+    }
     // Host: from staging_rows (the readback: rows of fp32 whose last `experts` columns are the scores, the whole
     // staging rows or, at the chunk shape, the scores alone), picks and weights, rows × k each, and rows × A
     // alternates with their weights (route_rows; empty spans: none).
@@ -120,6 +124,7 @@ public:
         bool allow_l1 = true,
         const ConcurrentSharedExpert* shared_expert = nullptr);
     bool moe_supports_concurrent_shared(int layer) const;
+    bool moe_prefers_route_topk_shared(int layer) const;
     // EngramHook::rows(layer, R) of the segment's shape; nullptr when the stack has no Engram hook (tests open
     // stacks without one). std::logic_error for a layer outside the recipe's engram_layers(), hook or not.
     const ttnn::Tensor* engram_rows(int layer);

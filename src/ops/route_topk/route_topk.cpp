@@ -25,7 +25,11 @@
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/types.hpp>
 
+#include "ops/dense_stream/plan.hpp"
+#include "ops/expert_shared/validate.hpp"
 #include "ops/route_topk/route_topk_kernel_sources.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/expert_shared.hpp"
 
 namespace ttiom::ops {
 
@@ -60,6 +64,9 @@ bool is_valid_groups(std::uint32_t g) {
 bool buffers_overlap(const Buffer* a, const Buffer* b) {
     if (a == b) {
         return true;
+    }
+    if (a->buffer_type() != b->buffer_type()) {
+        return false;
     }
     const std::uint64_t a_lo = a->address();
     const std::uint64_t a_hi = a_lo + a->aligned_size_per_bank();
@@ -304,9 +311,11 @@ struct RouteTopkDeviceOperation {
     using tensor_return_value_t = Tensor;
 
     struct SingleCore {
-        static ProgramDescriptor create_descriptor(
-            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
-            const CoreCoord core{0, 0};
+        static ProgramDescriptor create_descriptor_on(
+            const operation_attributes_t& attrs,
+            const tensor_args_t& args,
+            tensor_return_value_t& out,
+            const CoreCoord& core) {
             const CoreRangeSet core_set(CoreRange(core, core));
             const std::uint32_t align = noc_alignment();
             const std::uint32_t cb_bytes = scratch_cb_bytes(attrs.has_b_tables, align);
@@ -380,13 +389,18 @@ struct RouteTopkDeviceOperation {
             return desc;
         }
 
-        static void override_runtime_arguments(
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
+            return create_descriptor_on(attrs, args, out, CoreCoord{0, 0});
+        }
+
+        static void override_runtime_arguments_on(
             Program& program,
             const operation_attributes_t& attrs,
             const tensor_args_t& args,
             tensor_return_value_t& out,
-            const std::optional<ttnn::MeshCoordinate>&) {
-            auto& r = GetRuntimeArgs(program, kKernelIdx, CoreCoord{0, 0});
+            const CoreCoord& core) {
+            auto& r = GetRuntimeArgs(program, kKernelIdx, core);
             r[0] = args.probs.buffer()->address();
             r[1] = args.live_rows.buffer()->address();
             r[2] = args.slot_map.buffer()->address();
@@ -400,15 +414,25 @@ struct RouteTopkDeviceOperation {
             r[10] = attrs.pad_with_last ? 1U : 0U;
             r[11] = attrs.clear_unused_rows ? 1U : 0U;
         }
+
+        static void override_runtime_arguments(
+            Program& program,
+            const operation_attributes_t& attrs,
+            const tensor_args_t& args,
+            tensor_return_value_t& out,
+            const std::optional<ttnn::MeshCoordinate>&) {
+            override_runtime_arguments_on(program, attrs, args, out, CoreCoord{0, 0});
+        }
     };
 
     struct MultiCore {
-        static ProgramDescriptor create_descriptor(
-            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
+        static ProgramDescriptor create_descriptor_on(
+            const operation_attributes_t& attrs,
+            const tensor_args_t& args,
+            tensor_return_value_t& out,
+            const CoreRangeSet& core_set,
+            const std::vector<CoreCoord>& cores) {
             IDevice* const dev = args.probs.device();
-            const CoreCoord grid = dev->compute_with_storage_grid_size();
-            const CoreRangeSet core_set = num_cores_to_corerangeset(attrs.m_live_cap, grid, /*row_wise=*/true);
-            const std::vector<CoreCoord> cores = corerange_to_cores(core_set, attrs.m_live_cap, /*row_wise=*/true);
             const CoreCoord merge_phys = dev->worker_core_from_logical_core(cores[0]);
 
             const std::uint32_t align = noc_alignment();
@@ -493,6 +517,15 @@ struct RouteTopkDeviceOperation {
             return desc;
         }
 
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
+            IDevice* const dev = args.probs.device();
+            const CoreCoord grid = dev->compute_with_storage_grid_size();
+            const CoreRangeSet core_set = num_cores_to_corerangeset(attrs.m_live_cap, grid, /*row_wise=*/true);
+            const std::vector<CoreCoord> cores = corerange_to_cores(core_set, attrs.m_live_cap, /*row_wise=*/true);
+            return create_descriptor_on(attrs, args, out, core_set, cores);
+        }
+
         static void override_runtime_arguments(
             Program& program,
             const operation_attributes_t& attrs,
@@ -566,6 +599,324 @@ struct RouteTopkDeviceOperation {
     }
 };
 
+std::vector<CoreCoord> select_disjoint_route_topk_cores(
+    const DenseStreamDeviceInfo& dev, std::uint32_t m_live_cap, const std::vector<CoreCoord>& occupied) {
+    std::vector<CoreCoord> cores;
+    cores.reserve(m_live_cap);
+    for (std::size_t y = 0; y < dev.grid_y && cores.size() < m_live_cap; ++y) {
+        for (std::size_t x = 0; x < dev.grid_x && cores.size() < m_live_cap; ++x) {
+            const CoreCoord c{x, y};
+            if (std::find(occupied.begin(), occupied.end(), c) == occupied.end()) {
+                cores.push_back(c);
+            }
+        }
+    }
+    if (cores.size() != m_live_cap) {
+        throw std::invalid_argument("route_topk_with_shared: cannot find disjoint cores for route_topk");
+    }
+    return cores;
+}
+
+ProgramDescriptor merge_disjoint_descriptors(ProgramDescriptor a, ProgramDescriptor b) {
+    for (auto& k : b.kernels) {
+        a.kernels.push_back(std::move(k));
+    }
+    for (auto& cb : b.cbs) {
+        a.cbs.push_back(std::move(cb));
+    }
+    for (auto& s : b.semaphores) {
+        a.semaphores.push_back(std::move(s));
+    }
+    return a;
+}
+
+void override_expert_shared_runtime_args(
+    Program& program,
+    const std::vector<CoreCoord>& shared_cores,
+    bool is_q8,
+    const Tensor& x,
+    const Tensor& w_shared_gate,
+    const Tensor& w_shared_up,
+    const Tensor& w_shared_down,
+    const Tensor& shared_gate,
+    const Tensor& shared_out,
+    const std::optional<Tensor>& live_rows_table,
+    const ExpertSharedScales& shared_scales) {
+    constexpr std::uint32_t kSharedRdIdx = 1U;
+    constexpr std::uint32_t kSharedWrIdx = 3U;
+
+    const std::uint32_t wg_addr = w_shared_gate.buffer()->address();
+    const std::uint32_t wu_addr = w_shared_up.buffer()->address();
+    const std::uint32_t wd_addr = w_shared_down.buffer()->address();
+    const std::uint32_t wgs_addr = is_q8 ? shared_scales.w_gate_scales->buffer()->address() : 0U;
+    const std::uint32_t wus_addr = is_q8 ? shared_scales.w_up_scales->buffer()->address() : 0U;
+    const std::uint32_t wds_addr = is_q8 ? shared_scales.w_down_scales->buffer()->address() : 0U;
+
+    const std::uint32_t x_addr = x.buffer()->address();
+    const std::uint32_t g_addr = shared_gate.buffer()->address();
+    const std::uint32_t o_addr = shared_out.buffer()->address();
+    const std::uint32_t l_addr = live_rows_table.has_value() ? live_rows_table->buffer()->address() : 0U;
+
+    for (const CoreCoord& c : shared_cores) {
+        auto& rd_r = GetRuntimeArgs(program, kSharedRdIdx, c);
+        rd_r[0] = wg_addr;
+        rd_r[1] = wu_addr;
+        rd_r[2] = wd_addr;
+        if (is_q8) {
+            rd_r[5] = wgs_addr;
+            rd_r[6] = wus_addr;
+            rd_r[7] = wds_addr;
+        }
+        auto& wr_r = GetRuntimeArgs(program, kSharedWrIdx, c);
+        wr_r[0] = x_addr;
+        wr_r[1] = g_addr;
+        wr_r[2] = o_addr;
+        wr_r[3] = l_addr;
+    }
+
+    // Update kCbOut (c_6) dynamic CB address when expert_shared uses out_mode == 1 (shared_out sharded on
+    // shared_cores).
+    if (shared_out.memory_config().buffer_type() == BufferType::L1 &&
+        shared_out.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED &&
+        shared_out.memory_config().shard_spec().has_value()) {
+        const ShardSpec& spec = *shared_out.memory_config().shard_spec();
+        const bool row_wise = (spec.orientation == ShardOrientation::ROW_MAJOR);
+        if (corerange_to_cores(spec.grid, std::nullopt, row_wise) == shared_cores) {
+            for (const auto& cb : program.circular_buffers()) {
+                if (cb->buffer_indices().contains(static_cast<std::uint8_t>(tt::CBIndex::c_6))) {
+                    UpdateDynamicCircularBufferAddress(program, cb->id(), *shared_out.buffer());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct RouteTopkWithSharedDeviceOperation {
+    struct operation_attributes_t {
+        std::uint32_t layer = 0;
+        std::uint32_t m_live_cap = 1;
+        bool has_b_tables = false;
+        std::uint32_t groups = 0;
+        bool pad_with_last = false;
+        bool clear_unused_rows = false;
+        bool has_active_row = false;
+        MathFidelity shared_fidelity = MathFidelity::HiFi4;
+        std::uint32_t shared_m_live = 1U;
+        std::optional<WeightFormat> shared_weight_format = std::nullopt;
+    };
+    struct tensor_args_t {
+        const Tensor& probs;
+        const Tensor& live_rows;
+        const Tensor& slot_map;
+        const Tensor& eligibility;
+        const Tensor& active_row;
+        std::optional<Tensor> picks_out;
+        std::optional<Tensor> idx;
+        std::optional<Tensor> group_weights;
+        const Tensor& x;
+        const Tensor& w_shared_gate;
+        const Tensor& w_shared_up;
+        const Tensor& w_shared_down;
+        const Tensor& shared_gate;
+        const Tensor& shared_out;
+        std::optional<Tensor> live_rows_table;
+        ExpertSharedScales shared_scales;
+    };
+    using spec_return_value_t = TensorSpec;
+    using tensor_return_value_t = Tensor;
+
+    static RouteTopkDeviceOperation::operation_attributes_t route_attrs(const operation_attributes_t& attrs) {
+        return {
+            .layer = attrs.layer,
+            .m_live_cap = attrs.m_live_cap,
+            .has_b_tables = attrs.has_b_tables,
+            .groups = attrs.groups,
+            .pad_with_last = attrs.pad_with_last,
+            .clear_unused_rows = attrs.clear_unused_rows,
+            .has_active_row = attrs.has_active_row,
+        };
+    }
+
+    static RouteTopkDeviceOperation::tensor_args_t route_args(const tensor_args_t& args) {
+        return {
+            .probs = args.probs,
+            .live_rows = args.live_rows,
+            .slot_map = args.slot_map,
+            .eligibility = args.eligibility,
+            .active_row = args.active_row,
+            .picks_out = args.picks_out,
+            .idx = args.idx,
+            .group_weights = args.group_weights,
+        };
+    }
+
+    static ProgramDescriptor build_merged_descriptor(
+        ProgramDescriptor route_desc, const operation_attributes_t& attrs, const tensor_args_t& args) {
+        ProgramDescriptor shared_desc = make_expert_shared_descriptor(
+            args.x,
+            args.w_shared_gate,
+            args.w_shared_up,
+            args.w_shared_down,
+            args.shared_gate,
+            args.shared_out,
+            ExpertSharedConfig{
+                .fidelity = attrs.shared_fidelity,
+                .m_live = attrs.shared_m_live == 0U ? 1U : attrs.shared_m_live,
+                .weight_format = attrs.shared_weight_format},
+            args.live_rows_table,
+            std::nullopt,
+            args.shared_scales);
+        return merge_disjoint_descriptors(std::move(route_desc), std::move(shared_desc));
+    }
+
+    struct SingleCore {
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
+            const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*args.probs.device());
+            const std::vector<CoreCoord> shared_cores =
+                select_cores(dev_info, DenseStreamPlacement::Direct16c, kExpertSharedCoresPerBank);
+            const std::vector<CoreCoord> route_cores = select_disjoint_route_topk_cores(dev_info, 1U, shared_cores);
+            ProgramDescriptor route_desc = RouteTopkDeviceOperation::SingleCore::create_descriptor_on(
+                route_attrs(attrs), route_args(args), out, route_cores.front());
+            return build_merged_descriptor(std::move(route_desc), attrs, args);
+        }
+
+        static void override_runtime_arguments(
+            Program& program,
+            const operation_attributes_t& attrs,
+            const tensor_args_t& args,
+            tensor_return_value_t& out,
+            const std::optional<ttnn::MeshCoordinate>&) {
+            const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*args.probs.device());
+            const std::vector<CoreCoord> shared_cores =
+                select_cores(dev_info, DenseStreamPlacement::Direct16c, kExpertSharedCoresPerBank);
+            const std::vector<CoreCoord> route_cores = select_disjoint_route_topk_cores(dev_info, 1U, shared_cores);
+            RouteTopkDeviceOperation::SingleCore::override_runtime_arguments_on(
+                program, route_attrs(attrs), route_args(args), out, route_cores.front());
+            const bool is_q8 =
+                attrs.shared_weight_format.has_value() && *attrs.shared_weight_format == WeightFormat::Q8Code;
+            override_expert_shared_runtime_args(
+                program,
+                shared_cores,
+                is_q8,
+                args.x,
+                args.w_shared_gate,
+                args.w_shared_up,
+                args.w_shared_down,
+                args.shared_gate,
+                args.shared_out,
+                args.live_rows_table,
+                args.shared_scales);
+        }
+    };
+
+    struct MultiCore {
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
+            const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*args.probs.device());
+            const std::vector<CoreCoord> shared_cores =
+                select_cores(dev_info, DenseStreamPlacement::Direct16c, kExpertSharedCoresPerBank);
+            const std::vector<CoreCoord> route_cores =
+                select_disjoint_route_topk_cores(dev_info, attrs.m_live_cap, shared_cores);
+            const CoreRangeSet route_crs = detail::cores_to_range_set(route_cores).merge_ranges();
+            ProgramDescriptor route_desc = RouteTopkDeviceOperation::MultiCore::create_descriptor_on(
+                route_attrs(attrs), route_args(args), out, route_crs, route_cores);
+            return build_merged_descriptor(std::move(route_desc), attrs, args);
+        }
+
+        static void override_runtime_arguments(
+            Program& program,
+            const operation_attributes_t& attrs,
+            const tensor_args_t& args,
+            tensor_return_value_t& out,
+            const std::optional<ttnn::MeshCoordinate>& coord) {
+            RouteTopkDeviceOperation::MultiCore::override_runtime_arguments(
+                program, route_attrs(attrs), route_args(args), out, coord);
+            const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*args.probs.device());
+            const std::vector<CoreCoord> shared_cores =
+                select_cores(dev_info, DenseStreamPlacement::Direct16c, kExpertSharedCoresPerBank);
+            const bool is_q8 =
+                attrs.shared_weight_format.has_value() && *attrs.shared_weight_format == WeightFormat::Q8Code;
+            override_expert_shared_runtime_args(
+                program,
+                shared_cores,
+                is_q8,
+                args.x,
+                args.w_shared_gate,
+                args.w_shared_up,
+                args.w_shared_down,
+                args.shared_gate,
+                args.shared_out,
+                args.live_rows_table,
+                args.shared_scales);
+        }
+    };
+
+    using program_factory_t = std::variant<SingleCore, MultiCore>;
+
+    static const Tensor& out_of(const tensor_args_t& args) {
+        TT_FATAL(args.picks_out.has_value(), "route_topk_with_shared: picks_out tensor is missing");
+        return *args.picks_out;
+    }
+
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& attrs, const tensor_args_t& args) {
+        const auto opt_spec = [](const std::optional<Tensor>& t) -> std::optional<TensorSpec> {
+            return t.has_value() ? std::optional<TensorSpec>(t->tensor_spec()) : std::nullopt;
+        };
+        const std::uint32_t live_page_bytes =
+            (args.live_rows_table.has_value() && args.live_rows_table->buffer() != nullptr)
+                ? static_cast<std::uint32_t>(args.live_rows_table->buffer()->aligned_page_size())
+                : 0U;
+        return ttsl::hash::hash_objects_with_default_seed(
+            attrs.m_live_cap,
+            attrs.has_b_tables,
+            attrs.groups,
+            static_cast<std::uint32_t>(attrs.shared_fidelity),
+            attrs.shared_weight_format.has_value() ? static_cast<std::uint32_t>(*attrs.shared_weight_format)
+                                                   : 0xFFFFFFFFU,
+            args.live_rows_table.has_value(),
+            args.live_rows_table.has_value() ? 0U : attrs.shared_m_live,
+            args.probs.tensor_spec(),
+            args.live_rows.tensor_spec(),
+            args.slot_map.tensor_spec(),
+            args.eligibility.tensor_spec(),
+            args.active_row.tensor_spec(),
+            out_of(args).tensor_spec(),
+            opt_spec(args.idx),
+            opt_spec(args.group_weights),
+            args.x.tensor_spec(),
+            args.w_shared_gate.tensor_spec(),
+            args.w_shared_up.tensor_spec(),
+            args.w_shared_down.tensor_spec(),
+            args.shared_gate.tensor_spec(),
+            args.shared_out.tensor_spec(),
+            opt_spec(args.live_rows_table),
+            opt_spec(args.shared_scales.w_gate_scales),
+            opt_spec(args.shared_scales.w_up_scales),
+            opt_spec(args.shared_scales.w_down_scales),
+            live_page_bytes);
+    }
+
+    static program_factory_t select_program_factory(const operation_attributes_t& attrs, const tensor_args_t&) {
+        if (attrs.m_live_cap == 1U) {
+            return SingleCore{};
+        }
+        return MultiCore{};
+    }
+
+    static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&) {}
+    static void validate_on_program_cache_hit(const operation_attributes_t&, const tensor_args_t&) {}
+
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t& args) {
+        return out_of(args).tensor_spec();
+    }
+
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t& args) {
+        return out_of(args);
+    }
+};
+
 }  // namespace
 
 void route_topk(
@@ -599,6 +950,124 @@ void route_topk(
             .picks_out = picks_out,
             .idx = has_b_tables ? std::optional<Tensor>{b_tables->idx} : std::nullopt,
             .group_weights = has_b_tables ? std::optional<Tensor>{b_tables->group_weights} : std::nullopt,
+        });
+}
+
+void route_topk_with_shared(
+    const ttnn::Tensor& probs,
+    const ttnn::Tensor& live_rows,
+    const ttnn::Tensor& slot_map,
+    const ttnn::Tensor& eligibility,
+    const ttnn::Tensor& picks_out,
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& w_shared_gate,
+    const ttnn::Tensor& w_shared_up,
+    const ttnn::Tensor& w_shared_down,
+    const ttnn::Tensor& shared_gate,
+    const ttnn::Tensor& shared_out,
+    const std::optional<RouteTopkBTable>& b_tables,
+    const RouteTopkConfig& route_cfg,
+    const ExpertSharedConfig& shared_cfg,
+    const std::optional<ttnn::Tensor>& active_row,
+    std::optional<ttnn::Tensor> live_rows_table,
+    const ExpertSharedScales& shared_scales) {
+    const std::uint32_t groups =
+        validate_inputs(probs, live_rows, slot_map, eligibility, picks_out, b_tables, route_cfg, active_row);
+    auto* dev = probs.device();
+    if (x.storage_type() != ttnn::StorageType::DEVICE || x.device() != dev || x.buffer() == nullptr) {
+        throw std::invalid_argument("route_topk_with_shared: x must be on the same device as probs");
+    }
+    const DenseStreamDeviceInfo dev_info = dense_stream_device_info(*dev);
+    const std::vector<CoreCoord> shared_cores =
+        select_cores(dev_info, DenseStreamPlacement::Direct16c, kExpertSharedCoresPerBank);
+    (void)select_disjoint_route_topk_cores(dev_info, route_cfg.m_live_cap, shared_cores);
+    const ExpertSharedPlan shared_plan = detail::validate_expert_shared_args(
+        x,
+        w_shared_gate,
+        w_shared_up,
+        w_shared_down,
+        shared_gate,
+        shared_out,
+        shared_cfg,
+        live_rows_table,
+        std::nullopt,
+        shared_scales);
+
+    // Cross-op non-aliasing checks.
+    const std::array<const Buffer*, 3> route_out_bufs = {
+        picks_out.buffer(),
+        b_tables.has_value() ? b_tables->idx.buffer() : nullptr,
+        b_tables.has_value() ? b_tables->group_weights.buffer() : nullptr,
+    };
+    const std::array<const Buffer*, 10> shared_bufs = {
+        x.buffer(),
+        w_shared_gate.buffer(),
+        w_shared_up.buffer(),
+        w_shared_down.buffer(),
+        shared_gate.buffer(),
+        shared_out.buffer(),
+        live_rows_table.has_value() ? live_rows_table->buffer() : nullptr,
+        shared_scales.w_gate_scales.has_value() ? shared_scales.w_gate_scales->buffer() : nullptr,
+        shared_scales.w_up_scales.has_value() ? shared_scales.w_up_scales->buffer() : nullptr,
+        shared_scales.w_down_scales.has_value() ? shared_scales.w_down_scales->buffer() : nullptr,
+    };
+    for (const Buffer* ro : route_out_bufs) {
+        if (ro == nullptr) {
+            continue;
+        }
+        for (const Buffer* sb : shared_bufs) {
+            if (sb != nullptr && buffers_overlap(ro, sb)) {
+                throw std::invalid_argument(
+                    "route_topk_with_shared: route_topk outputs must not alias or overlap expert_shared tensors");
+            }
+        }
+    }
+    const std::array<const Buffer*, 5> route_in_bufs = {
+        probs.buffer(),
+        live_rows.buffer(),
+        slot_map.buffer(),
+        eligibility.buffer(),
+        active_row.has_value() ? active_row->buffer() : nullptr,
+    };
+    const Buffer* const shared_out_buf = shared_out.buffer();
+    for (const Buffer* ri : route_in_bufs) {
+        if (ri != nullptr && buffers_overlap(shared_out_buf, ri)) {
+            throw std::invalid_argument(
+                "route_topk_with_shared: shared_out must not alias or overlap route_topk inputs");
+        }
+    }
+
+    const bool has_b_tables = b_tables.has_value();
+    ttnn::device_operation::launch<RouteTopkWithSharedDeviceOperation>(
+        RouteTopkWithSharedDeviceOperation::operation_attributes_t{
+            .layer = route_cfg.layer,
+            .m_live_cap = route_cfg.m_live_cap,
+            .has_b_tables = has_b_tables,
+            .groups = groups,
+            .pad_with_last = has_b_tables ? b_tables->pad_with_last : false,
+            .clear_unused_rows = has_b_tables ? b_tables->clear_unused_rows : false,
+            .has_active_row = active_row.has_value(),
+            .shared_fidelity = shared_plan.fidelity,
+            .shared_m_live = live_rows_table.has_value() ? 0U : shared_plan.m_live,
+            .shared_weight_format = shared_plan.weight_format,
+        },
+        RouteTopkWithSharedDeviceOperation::tensor_args_t{
+            .probs = probs,
+            .live_rows = live_rows,
+            .slot_map = slot_map,
+            .eligibility = eligibility,
+            .active_row = active_row.has_value() ? *active_row : live_rows,
+            .picks_out = picks_out,
+            .idx = has_b_tables ? std::optional<Tensor>{b_tables->idx} : std::nullopt,
+            .group_weights = has_b_tables ? std::optional<Tensor>{b_tables->group_weights} : std::nullopt,
+            .x = x,
+            .w_shared_gate = w_shared_gate,
+            .w_shared_up = w_shared_up,
+            .w_shared_down = w_shared_down,
+            .shared_gate = shared_gate,
+            .shared_out = shared_out,
+            .live_rows_table = std::move(live_rows_table),
+            .shared_scales = shared_scales,
         });
 }
 

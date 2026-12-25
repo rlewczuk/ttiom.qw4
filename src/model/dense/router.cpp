@@ -174,9 +174,9 @@ public:
         route_topk(layer);
     }
 
-    void run_fast(int layer) override {
+    bool run_fast(int layer, const dense::ConcurrentSharedExpert* shared = nullptr) override {
         project(layer);
-        route_topk(layer);
+        return route_topk(layer, shared);
     }
 
     void pick(
@@ -206,7 +206,7 @@ private:
     // G-bucket tables on device inside A_L / AB_L. Eligibility gates every write, so a host-routed layer in the same
     // capture is a no-op; clear_unused_rows zeroes stale group_weights rows [M_live, 32) a prior host step may have
     // left.
-    void route_topk(int layer) {
+    bool route_topk(int layer, const dense::ConcurrentSharedExpert* shared = nullptr) {
         const auto R = static_cast<std::uint32_t>(env_.R);
         if (R == kTile && env_.moe_fast_path && env_.moe != nullptr) {
             // The Drafter (015-QW4-PERF/MOE/DRAFTER-FAST) has sparse head rows: its "live_rows" stays max_row + 1 for
@@ -221,6 +221,39 @@ private:
                     b->b_table->clear_unused_rows = true;
                 }
                 const ttnn::Tensor& route_live = env_.tables.tensor(has_active_row ? "route_live_rows" : "live_rows");
+                if (shared != nullptr && !has_active_row) {
+                    ttiom::ops::ExpertSharedScales shared_scales;
+                    if (shared->w_gate_scales != nullptr) {
+                        shared_scales.w_gate_scales = *shared->w_gate_scales;
+                    }
+                    if (shared->w_up_scales != nullptr) {
+                        shared_scales.w_up_scales = *shared->w_up_scales;
+                    }
+                    if (shared->w_down_scales != nullptr) {
+                        shared_scales.w_down_scales = *shared->w_down_scales;
+                    }
+                    ttiom::ops::route_topk_with_shared(
+                        probs_,
+                        route_live,
+                        *b->slot_map,
+                        *b->eligibility,
+                        *b->picks_out,
+                        *shared->x,
+                        *shared->w_gate,
+                        *shared->w_up,
+                        *shared->w_down,
+                        *shared->shared_gate,
+                        *shared->out,
+                        b->b_table,
+                        {.layer = static_cast<std::uint32_t>(layer), .k = 8, .m_live_cap = m_live_cap},
+                        {.fidelity = shared->fidelity,
+                         .m_live = shared->m_live,
+                         .weight_format = shared->weight_format},
+                        std::nullopt,
+                        route_live,
+                        shared_scales);
+                    return true;
+                }
                 std::optional<ttnn::Tensor> active_row;
                 if (has_active_row) {
                     active_row = env_.tables.tensor("active_row");
@@ -236,6 +269,7 @@ private:
                     active_row);
             }
         }
+        return false;
     }
 
     static int staging_width() { return (kWidth / 2) + kExperts; }

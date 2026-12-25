@@ -207,6 +207,8 @@ struct HotExpertFfn::State {
     ttnn::Tensor group_x_buf;
     std::vector<ttnn::Tensor> group_x;
     std::map<int, ttnn::Tensor> group_x_views;
+    // Persistent L1 BLOCK_SHARDED h buffers for bfp4_native fused GateUp -> Down (G in {8, 16, 32}).
+    std::map<int, ttnn::Tensor> h_l1_views;
     std::vector<LayerTables> layers;
 
     // The prefill shape (R = max_rows > 32): buffers for ARCH's 2R grouped rows (x, gate, up and h bf16; y fp32, which
@@ -707,13 +709,15 @@ struct HotExpertFfn::State {
                 const std::optional<ttnn::Tensor> live =
                     live_rows != nullptr ? std::optional<ttnn::Tensor>(*live_rows) : std::nullopt;
                 const std::uint32_t m_live = live ? 1U : kTile;
+                const auto l1_it = h_l1_views.find(b.groups);
+                const ttnn::Tensor& h_tensor = (l1_it != h_l1_views.end()) ? l1_it->second : f.h;
                 ops::bfp4_expert_gate_up(
                     x,
                     slots.gate,
                     slots.up,
                     b.idx,
                     b.group_weights,
-                    f.h,
+                    h_tensor,
                     ops::Bfp4ExpertGateUpConfig{
                         .swiglu_limit = shape.swiglu_limit, .fidelity = mt::MathFidelity::LoFi, .m_live = m_live},
                     live);
@@ -729,7 +733,7 @@ struct HotExpertFfn::State {
                         shared_scales.w_down_scales = *shared->w_down_scales;
                     }
                     ops::bfp4_expert_down_with_shared(
-                        f.h,
+                        h_tensor,
                         slots.down,
                         b.idx,
                         out,
@@ -748,7 +752,7 @@ struct HotExpertFfn::State {
                         shared_scales);
                 } else {
                     ops::bfp4_expert_down(
-                        f.h,
+                        h_tensor,
                         slots.down,
                         b.idx,
                         out,
@@ -862,6 +866,9 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
                     std::uint64_t{g} * (s.dim / kTile)));
             }
         }
+        const mt::CoreCoord grid = s.device.compute_with_storage_grid_size();
+        const bool use_l1_h = s.fused_experts && bfp4_native_hot(s.hot) && grid.x >= 8U && grid.y >= 8U &&
+                              s.inter >= 256U && (s.inter % 256U) == 0U;
         for (int bi = 0; bi < largest_buckets; ++bi) {
             const int G = devexp::kCompactBuckets[static_cast<std::size_t>(bi)];
             if (!shared_x_hot(s.hot)) {
@@ -874,6 +881,19 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots, int prefi
             }
             if (!s.views.contains(G)) {
                 s.views.emplace(G, s.make_views(G));
+            }
+            if (use_l1_h && (G == 8 || G == 16 || G == 32) && !s.h_l1_views.contains(G)) {
+                const mt::MemoryConfig h_l1_mc(
+                    mt::TensorMemoryLayout::BLOCK_SHARDED,
+                    mt::BufferType::L1,
+                    mt::ShardSpec(
+                        mt::CoreRangeSet(mt::CoreRange(mt::CoreCoord{0, 0}, mt::CoreCoord{7, 7})),
+                        {static_cast<std::uint32_t>(G / 8) * kTile, s.inter / 8U},
+                        mt::ShardOrientation::ROW_MAJOR));
+                const mt::TensorSpec h_l1_spec(
+                    ttnn::Shape({1U, static_cast<std::uint32_t>(G), kTile, s.inter}),
+                    mt::TensorLayout(DataType::BFLOAT16, mt::PageConfig(ttnn::Layout::TILE), h_l1_mc));
+                s.h_l1_views.emplace(G, ttnn::create_device_tensor(h_l1_spec, &s.device));
             }
         }
     }

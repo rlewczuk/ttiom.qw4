@@ -4084,16 +4084,20 @@ void add_bfp4_expert_gate_up(Table& t) {
         std::uint32_t g;
         std::uint32_t m_live;
         bool l1_x;
+        bool l1_h;
     };
     const BenchCfg cfgs[] = {
-        {8U, 1U, false},
-        {8U, 1U, true},
-        {8U, 4U, false},
-        {8U, 4U, true},
-        {32U, 1U, false},
-        {32U, 1U, true},
-        {32U, 4U, false},
-        {32U, 4U, true},
+        {8U, 1U, false, false},
+        {8U, 1U, true, false},
+        {8U, 1U, true, true},
+        {8U, 4U, false, false},
+        {8U, 4U, true, false},
+        {8U, 4U, true, true},
+        {32U, 1U, false, false},
+        {32U, 1U, true, false},
+        {32U, 4U, false, false},
+        {32U, 4U, true, false},
+        {32U, 4U, true, true},
     };
     for (const BenchCfg& bc : cfgs) {
         const auto make = [=](ttnn::MeshDevice& d) {
@@ -4110,7 +4114,18 @@ void add_bfp4_expert_gate_up(Table& t) {
                                            ttiom::ops::gr_up_mix_output_l1_memory_config(
                                                ttiom::ops::dense_stream_device_info(d), DataType::BFLOAT16))
                                      : x_dram;
-            const Tensor h_out = zeros(d, {1U, bc.g, R, kN}, DataType::BFLOAT16);
+            const Tensor h_dram = zeros(d, {1U, bc.g, R, kN}, DataType::BFLOAT16);
+            const Tensor h_out = bc.l1_h
+                                     ? ttnn::to_memory_config(
+                                           h_dram,
+                                           MemoryConfig(
+                                               TensorMemoryLayout::BLOCK_SHARDED,
+                                               BufferType::L1,
+                                               tt::tt_metal::ShardSpec(
+                                                   tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange({0, 0}, {7, 7})),
+                                                   {(bc.g / 8U) * 32U, 64U},
+                                                   tt::tt_metal::ShardOrientation::ROW_MAJOR)))
+                                     : h_dram;
             const Tensor live = Tensor::from_vector(
                 std::vector<std::uint32_t>{bc.m_live},
                 mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U, 1U, 1U, 1U}),
@@ -4123,7 +4138,8 @@ void add_bfp4_expert_gate_up(Table& t) {
             return Case{.run = [=] { ttiom::ops::bfp4_expert_gate_up(x, w_gate, w_up, idx, wgt, h_out, cfg, live); }};
         };
         t.push_back(
-            {std::format("bfp4_expert_gate_up/g{}-m{}-{}", bc.g, bc.m_live, bc.l1_x ? "l1" : "dram"),
+            {std::format(
+                 "bfp4_expert_gate_up/g{}-m{}-{}{}", bc.g, bc.m_live, bc.l1_x ? "l1" : "dram", bc.l1_h ? "-l1h" : ""),
              20,
              double(bc.g) * kPerGroupBytes,
              make,
@@ -7476,23 +7492,37 @@ void add_bfp4_expert_down(Table& t) {
         std::uint32_t active;
         std::uint32_t m_live;
         bool l1_out;
+        bool l1_h;
         int reps;
     };
     constexpr Cfg kCfgs[] = {
-        {"g8-m1-dram", 8, 8, 1, false, 40},
-        {"g8-m1-l1", 8, 8, 1, true, 40},
-        {"g8-m4-dram", 8, 8, 4, false, 40},
-        {"g8-m4-l1", 8, 8, 4, true, 40},
-        {"g32-m1-dram", 32, 32, 1, false, 20},
-        {"g32-m4-dram", 32, 32, 4, false, 20},
-        {"g32-m4-l1", 32, 32, 4, true, 20},
+        {"g8-m1-dram", 8, 8, 1, false, false, 40},
+        {"g8-m1-l1", 8, 8, 1, true, false, 40},
+        {"g8-m1-l1-l1h", 8, 8, 1, true, true, 40},
+        {"g8-m4-dram", 8, 8, 4, false, false, 40},
+        {"g8-m4-l1", 8, 8, 4, true, false, 40},
+        {"g8-m4-l1-l1h", 8, 8, 4, true, true, 40},
+        {"g32-m1-dram", 32, 32, 1, false, false, 20},
+        {"g32-m4-dram", 32, 32, 4, false, false, 20},
+        {"g32-m4-l1", 32, 32, 4, true, false, 20},
+        {"g32-m4-l1-l1h", 32, 32, 4, true, true, 20},
     };
 
     for (const Cfg& c : kCfgs) {
         const auto make = [=](ttnn::MeshDevice& d) {
             const Tensor w = ttnn::create_device_tensor(
                 mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1, kS, kP, ttiom::ops::kBfp4ExpertDownPageWords}), &d);
-            const Tensor h = zeros(d, {1, c.g, R, kK}, DataType::BFLOAT16);
+            const Tensor h_dram = zeros(d, {1, c.g, R, kK}, DataType::BFLOAT16);
+            const Tensor h = c.l1_h ? ttnn::to_memory_config(
+                                          h_dram,
+                                          MemoryConfig(
+                                              TensorMemoryLayout::BLOCK_SHARDED,
+                                              BufferType::L1,
+                                              tt::tt_metal::ShardSpec(
+                                                  tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange({0, 0}, {7, 7})),
+                                                  {(c.g / 8U) * 32U, 64U},
+                                                  tt::tt_metal::ShardOrientation::ROW_MAJOR)))
+                                    : h_dram;
             const std::vector<std::uint32_t> picked = mx_spread(c.active, kS);
             std::vector<std::uint16_t> idx_u16(c.g, ttiom::ops::kBfp4ExpertDownPad);
             for (std::uint32_t i = 0; i < c.active; ++i) {
@@ -8222,6 +8252,103 @@ void add_route_topk(Table& t) {
                 }
                 const RouteTopkConfig cfg{.layer = 5U, .m_live_cap = s.m_live_cap};
                 return Case{.run = [=] { route_topk(probs, live_rows, slot_map, eligibility, picks_out, bt, cfg); }};
+            },
+        });
+    }
+
+    // Disjoint-core concurrent route_topk || expert_shared (bf16 shared weights, Direct16c L1 x/out).
+    for (const auto& [tag, cap, groups] : std::array<std::tuple<const char*, std::uint32_t, std::uint32_t>, 2>{
+             {{"route_topk_with_shared/bf16-g8-m1-l1", 1U, 8U}, {"route_topk_with_shared/bf16-g32-m4-l1", 4U, 32U}}}) {
+        t.push_back(Bench{
+            .name = tag,
+            .reps = 40,
+            .bytes = 3.0 * 2048.0 * 512.0 * 2.0,
+            .make = [cap, groups](ttnn::MeshDevice& dev) -> Case {
+                const auto dev_info = ttiom::ops::dense_stream_device_info(dev);
+                const MemoryConfig l1_bf16 =
+                    ttiom::ops::gr_up_mix_output_l1_memory_config(dev_info, DataType::BFLOAT16);
+                const MemoryConfig l1_fp32 = ttiom::ops::gr_up_mix_output_l1_memory_config(dev_info, DataType::FLOAT32);
+                const auto make_w = [&](std::uint32_t k, std::uint32_t n) {
+                    const auto plan = ttiom::ops::plan_dense_stream(
+                        k, n, dev_info, ttiom::ops::DenseStreamConfig{}, DataType::BFLOAT16, DataType::BFLOAT16);
+                    return ttnn::create_device_tensor(
+                        tt::tt_metal::TensorSpec(
+                            ttnn::Shape({1U, 1U, plan.nt_per_bank * 32U, plan.banks * plan.k}),
+                            tt::tt_metal::TensorLayout(
+                                DataType::BFLOAT16,
+                                tt::tt_metal::PageConfig(Layout::TILE),
+                                ttiom::ops::weight_memory_config(plan, dev))),
+                        &dev);
+                };
+                const Tensor wg = make_w(2048U, 512U);
+                const Tensor wu = make_w(2048U, 512U);
+                const Tensor wd = make_w(512U, 2048U);
+                const Tensor x = ttnn::to_memory_config(zeros(dev, {1U, 1U, R, 2048U}, DataType::BFLOAT16), l1_bf16);
+                const Tensor sg = zeros(dev, {1U, 1U, R, 1U}, DataType::FLOAT32);
+                const Tensor sh_out = ttnn::create_device_tensor(
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1U, 1U, R, 2048U}),
+                        tt::tt_metal::TensorLayout(DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), l1_fp32)),
+                    &dev);
+                const Tensor probs = zeros(dev, {1U, 1U, R, kExperts}, DataType::FLOAT32);
+                const Tensor live_rows = Tensor::from_vector(
+                    std::vector<std::uint32_t>{cap},
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1}),
+                        tt::tt_metal::TensorLayout(
+                            DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                    &dev);
+                const Tensor slot_map = Tensor::from_vector(
+                    std::vector<std::uint16_t>(std::size_t{kLayers} * kExperts, 0U),
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({kLayers, kExperts}),
+                        tt::tt_metal::TensorLayout(
+                            DataType::UINT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                    &dev);
+                const Tensor eligibility = Tensor::from_vector(
+                    std::vector<std::uint32_t>(kLayers, 1U),
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({kLayers}),
+                        tt::tt_metal::TensorLayout(
+                            DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                    &dev);
+                const Tensor picks_out = Tensor::from_vector(
+                    std::vector<std::uint32_t>(std::size_t{kLayers} * cap * 16U, 0U),
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({kLayers, cap, 16}),
+                        tt::tt_metal::TensorLayout(
+                            DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                    &dev);
+                const Tensor idx = Tensor::from_vector(
+                    std::vector<std::uint16_t>(groups, 0xFFFFU),
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1, 1, 1, groups}),
+                        tt::tt_metal::TensorLayout(
+                            DataType::UINT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{})),
+                    &dev);
+                const Tensor gw = zeros(dev, {1U, groups, R, 1U}, DataType::FLOAT32);
+                const RouteTopkBTable bt{.idx = idx, .group_weights = gw, .clear_unused_rows = true};
+                const RouteTopkConfig rcfg{.layer = 5U, .m_live_cap = cap};
+                const ttiom::ops::ExpertSharedConfig scfg{.m_live = cap};
+                return Case{.run = [=] {
+                    ttiom::ops::route_topk_with_shared(
+                        probs,
+                        live_rows,
+                        slot_map,
+                        eligibility,
+                        picks_out,
+                        x,
+                        wg,
+                        wu,
+                        wd,
+                        sg,
+                        sh_out,
+                        bt,
+                        rcfg,
+                        scfg,
+                        std::nullopt,
+                        live_rows);
+                }};
             },
         });
     }

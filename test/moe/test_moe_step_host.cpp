@@ -2342,6 +2342,7 @@ TEST_CASE("MOE: fused_l1_in and fused_l1_out gating across residency, format, al
     {
         World world;
         world.is_mxfp4 = false;
+        world.is_bfp4_native = true;
         world.supports_fused_l1 = true;
         world.hot_variants = 2;
         placement::UsageProfile profile = load_profile();
@@ -2353,10 +2354,14 @@ TEST_CASE("MOE: fused_l1_in and fused_l1_out gating across residency, format, al
         CHECK(step->fused_l1_out());
         CHECK(step->supports_concurrent_shared(0, 1));
         CHECK_FALSE(step->supports_concurrent_shared(0, 0));
+        CHECK(step->prefers_route_topk_shared(0, 1));
+        CHECK_FALSE(step->prefers_route_topk_shared(0, 0));
+        CHECK_FALSE(step->prefers_route_topk_shared(40, 1));
     }
     {
         World world;
         world.is_mxfp4 = false;
+        world.is_bfp4_native = true;
         world.supports_fused_l1 = true;
         world.hot_variants = 2;
         placement::UsageProfile profile = load_profile();
@@ -2367,11 +2372,13 @@ TEST_CASE("MOE: fused_l1_in and fused_l1_out gating across residency, format, al
         CHECK_FALSE(step->fused_l1_in());
         CHECK_FALSE(step->fused_l1_out());
         CHECK_FALSE(step->supports_concurrent_shared(0, 1));
+        CHECK_FALSE(step->prefers_route_topk_shared(0, 1));
     }
-    // bfp4_native with slots == 0 on layer 0: supports_concurrent_shared is false.
+    // bfp4_native with slots == 0 on layer 0: supports_concurrent_shared and prefers_route_topk_shared are false.
     {
         World world;
         world.is_mxfp4 = false;
+        world.is_bfp4_native = true;
         world.supports_fused_l1 = true;
         world.hot_variants = 2;
         placement::UsageProfile profile = load_profile();
@@ -2383,6 +2390,23 @@ TEST_CASE("MOE: fused_l1_in and fused_l1_out gating across residency, format, al
         ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
         CHECK_FALSE(step->supports_concurrent_shared(0, 1));
         CHECK(step->supports_concurrent_shared(1, 1));
+        CHECK_FALSE(step->prefers_route_topk_shared(0, 1));
+        CHECK(step->prefers_route_topk_shared(1, 1));
+    }
+    // MXFP4 (is_mxfp4=true, is_bfp4_native=false): supports_concurrent_shared is true, prefers_route_topk_shared is
+    // false.
+    {
+        World world;
+        world.is_mxfp4 = true;
+        world.is_bfp4_native = false;
+        world.hot_variants = 2;
+        placement::UsageProfile profile = load_profile();
+        auto policy = std::make_unique<RecordingPolicy>(world, std::vector<CardPlacement>{uniform(384)});
+        auto step = ttiom::moe::testing::make(
+            make_backend(world), kShape, std::move(policy), profile, nullptr, MoeOptions{.fused_experts = true});
+        ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+        CHECK(step->supports_concurrent_shared(0, 1));
+        CHECK_FALSE(step->prefers_route_topk_shared(0, 1));
     }
     // bfp8_b (supports_fused_l1=false, is_mxfp4=false): supports_concurrent_shared is false even with fused_experts.
     {

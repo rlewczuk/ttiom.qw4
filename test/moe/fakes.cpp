@@ -848,7 +848,8 @@ public:
         return {.layers = kLayers, .experts = w_.experts, .picks = static_cast<std::uint16_t>(w_.picks)};
     }
     bool is_mxfp4() const override { return w_.is_mxfp4; }
-    bool supports_fused_l1() const override { return w_.supports_fused_l1.value_or(w_.is_mxfp4); }
+    bool is_bfp4_native() const override { return w_.is_bfp4_native; }
+    bool supports_fused_l1() const override { return w_.supports_fused_l1.value_or(w_.is_mxfp4 || w_.is_bfp4_native); }
     std::vector<placement::Drive> drives() const override { return w_.drives; }
     placement::IoSnapshot io() override { return {.queued = w_.io_queued, .drive_rate_bps = w_.io_rates}; }
     placement::CardBudget budgets() override {

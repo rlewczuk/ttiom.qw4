@@ -445,6 +445,7 @@ public:
     void bind(ttnn::MeshDevice& device) override { device_ = &device; }
     placement::TraceDims dims() const override { return pack_dims(gguf_, shape_); }
     bool is_mxfp4() const override { return device_mode_ == DeviceMode::bfp4_b; }
+    bool is_bfp4_native() const override { return device_mode_ == DeviceMode::bfp4_native; }
     bool supports_fused_l1() const override {
         return device_mode_ == DeviceMode::bfp4_b || device_mode_ == DeviceMode::bfp4_native;
     }

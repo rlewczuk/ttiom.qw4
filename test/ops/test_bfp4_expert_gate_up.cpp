@@ -388,7 +388,8 @@ TEST_SUITE("host") {
             CHECK(p.worker_grid.ranges().size() == 1U);
             CHECK((g * p.nt) % p.total_cores == 0U);
             CHECK(p.cb_bytes <= dev.l1_available_bytes);
-            CHECK(p.cb_bytes < (300ULL << 10));
+            CHECK(p.cb_bytes < (320ULL << 10));
+            CHECK(p.ring_w_slots == 8U);
         }
     }
 
@@ -478,6 +479,19 @@ TEST_SUITE("host") {
         DenseStreamDeviceInfo tiny_l1 = dev;
         tiny_l1.l1_available_bytes = 64ULL << 10;
         CHECK_THROWS_AS(plan_bfp4_expert_gate_up(8U, 2048U, 512U, tiny_l1), std::invalid_argument);
+
+        // Tight L1 budget that fits 4 weight slots but not 8 falls back to ring_w_slots == 4.
+        const Bfp4ExpertGateUpPlan p_full = plan_bfp4_expert_gate_up(8U, 2048U, 512U, dev);
+        REQUIRE(p_full.ring_w_slots == 8U);
+        DenseStreamDeviceInfo mid_l1 = dev;
+        mid_l1.l1_available_bytes = p_full.cb_bytes - 1ULL;
+        const Bfp4ExpertGateUpPlan p_mid = plan_bfp4_expert_gate_up(8U, 2048U, 512U, mid_l1);
+        CHECK(p_mid.ring_w_slots == 4U);
+        CHECK(p_mid.cb_bytes <= mid_l1.l1_available_bytes);
+        CHECK(p_full.cb_bytes - p_mid.cb_bytes == 2ULL * 4U * p_full.kb * kBfp4ExpertGateUpPageBytes);
+        DenseStreamDeviceInfo below_min_l1 = dev;
+        below_min_l1.l1_available_bytes = p_mid.cb_bytes - 1ULL;
+        CHECK_THROWS_AS(plan_bfp4_expert_gate_up(8U, 2048U, 512U, below_min_l1), std::invalid_argument);
 
         // Zero grid / banks
         DenseStreamDeviceInfo bad_dev = dev;
@@ -1202,5 +1216,140 @@ TEST_SUITE("device") {
         }
 
         ttnn::operations::trace::release_trace(&dev, tid);
+    }
+
+    TEST_CASE("L1 BLOCK_SHARDED h_out: G=8/16/32, m_live=1/4/32, pad groups, bitwise vs DRAM, trace, validation") {
+        using tt::tt_metal::CoreCoord;
+        using tt::tt_metal::CoreRange;
+        using tt::tt_metal::CoreRangeSet;
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t K = 2048U;
+        constexpr std::uint32_t N = 512U;
+        constexpr std::uint32_t S = 16U;
+
+        const PackedSlots slots = make_slots(dev, S, K, N, /*seed=*/777U);
+        std::mt19937 gen(888U);
+        std::normal_distribution<float> xdist(0.0f, 0.35f);
+        std::vector<float> x_rm(32U * K);
+        for (float& v : x_rm) {
+            v = xdist(gen);
+        }
+        std::vector<float> x_bf16;
+        const Tensor x_dram = upload_bf16_x(dev, x_rm, K, x_bf16);
+
+        const auto make_l1_h_mc = [](std::uint32_t g) {
+            return MemoryConfig(
+                TensorMemoryLayout::BLOCK_SHARDED,
+                BufferType::L1,
+                tt::tt_metal::ShardSpec(
+                    CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{7, 7})),
+                    {(g / 8U) * 32U, 64U},
+                    tt::tt_metal::ShardOrientation::ROW_MAJOR));
+        };
+
+        // 1. Bitwise equality vs DRAM h_out across G in {8, 16, 32}, m_live in {1, 4, 32}, full & pad groups.
+        for (const std::uint32_t g : {8U, 16U, 32U}) {
+            std::vector<std::uint16_t> idx_full(g);
+            std::vector<std::uint16_t> idx_pad(g);
+            for (std::uint32_t i = 0; i < g; ++i) {
+                idx_full[i] = static_cast<std::uint16_t>((i * 3U + 1U) % S);
+                idx_pad[i] = (i % 4U == 2U) ? kBfp4ExpertGateUpPad : static_cast<std::uint16_t>((i * 5U) % S);
+            }
+
+            const MemoryConfig l1_mc = make_l1_h_mc(g);
+            for (const auto& idx_vals : {idx_full, idx_pad}) {
+                const Tensor idx = upload_idx(dev, idx_vals);
+                for (const std::uint32_t m_live : {1U, 4U, 32U}) {
+                    if (g == 32U && m_live == 32U) {
+                        continue;  // Keep test fast while covering all G and production M_live <= 4.
+                    }
+                    std::vector<float> w_vals(std::size_t{g} * 32U, 0.0f);
+                    for (std::uint32_t gi = 0; gi < g; ++gi) {
+                        if (idx_vals[gi] == kBfp4ExpertGateUpPad) {
+                            continue;
+                        }
+                        for (std::uint32_t r = 0; r < m_live; ++r) {
+                            w_vals[(std::size_t{gi} * 32U) + r] = 0.1f + 0.05f * static_cast<float>((gi + r) % 7U);
+                        }
+                    }
+                    const Tensor gw = upload_group_weights(dev, w_vals, g);
+
+                    Tensor h_dram = make_filled_bf16(dev, g, N, -3.5f);
+                    Tensor h_l1 = ttnn::to_memory_config(make_filled_bf16(dev, g, N, -3.5f), l1_mc);
+                    const Bfp4ExpertGateUpConfig cfg{
+                        .swiglu_limit = 0.0f, .fidelity = MathFidelity::LoFi, .m_live = m_live};
+
+                    bfp4_expert_gate_up(x_dram, slots.w_gate, slots.w_up, idx, gw, h_dram, cfg);
+                    bfp4_expert_gate_up(x_dram, slots.w_gate, slots.w_up, idx, gw, h_l1, cfg);
+
+                    const auto dram_bits = read_bf16_bits(h_dram);
+                    const auto l1_bits = read_bf16_bits(
+                        ttnn::to_memory_config(h_l1, MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)));
+                    REQUIRE(dram_bits.size() == l1_bits.size());
+                    CHECK_MESSAGE(
+                        std::memcmp(dram_bits.data(), l1_bits.data(), dram_bits.size() * sizeof(std::uint16_t)) == 0,
+                        "G=" << g << " m_live=" << m_live);
+                }
+            }
+        }
+
+        // 2. Trace replay + zero allocation with L1 BLOCK_SHARDED h_out (G=8).
+        {
+            constexpr std::uint32_t g = 8U;
+            const std::vector<std::uint16_t> idx_vals = {0U, 2U, 4U, 6U, 8U, 10U, 12U, 14U};
+            const Tensor idx = upload_idx(dev, idx_vals);
+            std::vector<float> w_vals(std::size_t{g} * 32U, 0.0f);
+            for (std::uint32_t gi = 0; gi < g; ++gi) {
+                w_vals[std::size_t{gi} * 32U] = 0.125f;
+            }
+            const Tensor gw = upload_group_weights(dev, w_vals, g);
+            const MemoryConfig l1_mc = make_l1_h_mc(g);
+            Tensor h_dram = make_filled_bf16(dev, g, N, -1.0f);
+            Tensor h_l1 = ttnn::to_memory_config(make_filled_bf16(dev, g, N, -1.0f), l1_mc);
+            const Bfp4ExpertGateUpConfig cfg{.swiglu_limit = 0.0f, .fidelity = MathFidelity::LoFi, .m_live = 1U};
+
+            bfp4_expert_gate_up(x_dram, slots.w_gate, slots.w_up, idx, gw, h_dram, cfg);
+            bfp4_expert_gate_up(x_dram, slots.w_gate, slots.w_up, idx, gw, h_l1, cfg);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue());
+
+            const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+            bfp4_expert_gate_up(x_dram, slots.w_gate, slots.w_up, idx, gw, h_l1, cfg);
+            ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+            ttiom::test::dense::expect_no_allocation(
+                dev, [&]() { ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true); });
+
+            const auto dram_bits = read_bf16_bits(h_dram);
+            const auto l1_bits = read_bf16_bits(
+                ttnn::to_memory_config(h_l1, MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM)));
+            CHECK(std::memcmp(dram_bits.data(), l1_bits.data(), dram_bits.size() * sizeof(std::uint16_t)) == 0);
+            ttnn::operations::trace::release_trace(&dev, tid);
+        }
+
+        // 3. Validation errors on invalid L1 shard specs.
+        {
+            const Tensor idx = upload_idx(dev, std::vector<std::uint16_t>(8U, 0U));
+            const Tensor gw = upload_group_weights(dev, std::vector<float>(8U * 32U, 0.125f), 8U);
+            const MemoryConfig bad_col_major(
+                TensorMemoryLayout::BLOCK_SHARDED,
+                BufferType::L1,
+                tt::tt_metal::ShardSpec(
+                    CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{7, 7})),
+                    {32U, 64U},
+                    tt::tt_metal::ShardOrientation::COL_MAJOR));
+            const Tensor h_col = ttnn::to_memory_config(make_filled_bf16(dev, 8U, N, 0.0f), bad_col_major);
+            CHECK_THROWS_AS(
+                bfp4_expert_gate_up(x_dram, slots.w_gate, slots.w_up, idx, gw, h_col), std::invalid_argument);
+
+            const MemoryConfig bad_width_sharded(
+                TensorMemoryLayout::WIDTH_SHARDED,
+                BufferType::L1,
+                tt::tt_metal::ShardSpec(
+                    CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{7, 0})),
+                    {256U, 64U},
+                    tt::tt_metal::ShardOrientation::ROW_MAJOR));
+            const Tensor h_ws = ttnn::to_memory_config(make_filled_bf16(dev, 8U, N, 0.0f), bad_width_sharded);
+            CHECK_THROWS_AS(
+                bfp4_expert_gate_up(x_dram, slots.w_gate, slots.w_up, idx, gw, h_ws), std::invalid_argument);
+        }
     }
 }  // TEST_SUITE("device")

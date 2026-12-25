@@ -20,15 +20,35 @@ namespace {
 
 constexpr uint32_t kBf16TileBytes = 2048U;
 
+template <uint32_t Base, uint32_t Idx, uint32_t End>
+inline uint32_t lookup_ct_arg(uint32_t target) {
+    if constexpr (Idx < End) {
+        if (target == Idx) {
+            return get_compile_time_arg_val(Base + Idx);
+        }
+        return lookup_ct_arg<Base, Idx + 1U, End>(target);
+    }
+    return 0U;
+}
+
 template <uint32_t Base, uint32_t Idx, uint32_t NumShards, uint32_t TilesPerShard>
-inline void issue_l1_x_reads(uint32_t x_addr, uint32_t x_base) {
+inline void issue_l1_x_reads(uint32_t x_addr, uint32_t x_base, bool fast_live) {
     if constexpr (Idx < NumShards) {
         constexpr uint32_t xy = get_compile_time_arg_val(Base + Idx);
         constexpr uint32_t sx = xy >> 16U;
         constexpr uint32_t sy = xy & 0xFFFFU;
         constexpr uint32_t shard_bytes = TilesPerShard * kBf16TileBytes;
-        noc_async_read(get_noc_addr(sx, sy, x_addr), x_base + (Idx * shard_bytes), shard_bytes);
-        issue_l1_x_reads<Base, Idx + 1U, NumShards, TilesPerShard>(x_addr, x_base);
+        if (fast_live) {
+            constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
+            for (uint32_t t = 0U; t < TilesPerShard; ++t) {
+                const uint32_t off = t * kBf16TileBytes;
+                noc_async_read_one_packet(
+                    get_noc_addr(sx, sy, x_addr + off), x_base + (Idx * shard_bytes) + off, kHalfTileBytes);
+            }
+        } else {
+            noc_async_read(get_noc_addr(sx, sy, x_addr), x_base + (Idx * shard_bytes), shard_bytes);
+        }
+        issue_l1_x_reads<Base, Idx + 1U, NumShards, TilesPerShard>(x_addr, x_base, fast_live);
     }
 }
 
@@ -86,14 +106,22 @@ void kernel_main() {
     constexpr uint32_t SEM_READY = get_compile_time_arg_val(29);
     constexpr uint32_t SEM_VALID = get_compile_time_arg_val(30);
     constexpr uint32_t SEM_ONE = get_compile_time_arg_val(31);
+    constexpr uint32_t H_OUT_IS_L1_SHARDED = get_compile_time_arg_val(32);
+    constexpr uint32_t H_GRID_W = get_compile_time_arg_val(33);
+    constexpr uint32_t H_GRID_H = get_compile_time_arg_val(34);
+    constexpr uint32_t H_SHARD_HT = get_compile_time_arg_val(35);
+    constexpr uint32_t H_SHARD_WT = get_compile_time_arg_val(36);
+    constexpr uint32_t FAST_DRAM_8B = get_compile_time_arg_val(37);
 
-    constexpr auto x_args = TensorAccessorArgs<32>();
+    constexpr auto x_args = TensorAccessorArgs<38>();
     constexpr auto w_up_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto idx_args = TensorAccessorArgs<w_up_args.next_compile_time_args_offset()>();
     constexpr auto wgt_args = TensorAccessorArgs<idx_args.next_compile_time_args_offset()>();
     constexpr auto h_out_args = TensorAccessorArgs<wgt_args.next_compile_time_args_offset()>();
     constexpr auto live_args = TensorAccessorArgs<h_out_args.next_compile_time_args_offset()>();
     constexpr uint32_t X_SHARD_XY_OFFSET = live_args.next_compile_time_args_offset();
+    constexpr uint32_t H_COL_X_OFFSET = X_SHARD_XY_OFFSET + ((X_IS_L1_SHARDED != 0U) ? (KT / X_TILES_PER_SHARD) : 0U);
+    constexpr uint32_t H_ROW_Y_OFFSET = H_COL_X_OFFSET + H_GRID_W;
 
     constexpr uint32_t kFp32TileBytes = 4096U;
     constexpr uint32_t kFp32FaceBytes = 1024U;
@@ -114,7 +142,20 @@ void kernel_main() {
     const auto w_up_acc = TensorAccessor(w_up_args, w_up_addr, kPageBytes);
     const auto idx_acc = TensorAccessor(idx_args, idx_addr, IDX_PAGE_BYTES);
     const auto wgt_acc = TensorAccessor(wgt_args, wgt_addr, kFp32TileBytes);
-    const auto h_out_acc = TensorAccessor(h_out_args, h_out_addr, kBf16TileBytes);
+
+    auto write_h_tile = [&](uint32_t g, uint32_t c, uint32_t src_addr) {
+        if constexpr (H_OUT_IS_L1_SHARDED != 0U) {
+            const uint32_t sx = c / H_SHARD_WT;
+            const uint32_t sy = g / H_SHARD_HT;
+            const uint32_t local_tile = ((g % H_SHARD_HT) * H_SHARD_WT) + (c % H_SHARD_WT);
+            const uint32_t dx = lookup_ct_arg<H_COL_X_OFFSET, 0U, H_GRID_W>(sx);
+            const uint32_t dy = lookup_ct_arg<H_ROW_Y_OFFSET, 0U, H_GRID_H>(sy);
+            noc_async_write(src_addr, get_noc_addr(dx, dy, h_out_addr + (local_tile * kBf16TileBytes)), kBf16TileBytes);
+        } else {
+            const auto h_out_acc = TensorAccessor(h_out_args, h_out_addr, kBf16TileBytes);
+            noc_async_write_page((g * NT) + c, h_out_acc, src_addr);
+        }
+    };
 
     // 1. Read idx (and optional live_rows_table overlapped) into CB_IDX_W scratch.
     const uint32_t idx_base = get_write_ptr(CB_IDX_W);
@@ -162,13 +203,30 @@ void kernel_main() {
         cb_reserve_back(CB_W_UP, KB);
         const uint32_t dst_base = get_write_ptr(CB_W_UP);
         const uint32_t rot = ((cid + b + (BANKS >> 1U)) % BANKS) % KB;
-        for (uint32_t j = 0U; j < KB; ++j) {
-            const uint32_t k_local = (j + rot < KB) ? (j + rot) : (j + rot - KB);
-            noc_async_read(w_up_acc.get_noc_addr(block_page + k_local), dst_base + (k_local * kPageBytes), kPageBytes);
+        if constexpr (FAST_DRAM_8B != 0U && KB == 16U) {
+            const uint32_t bank_base = block_page & 7U;
+            const uint32_t page_row0 = block_page >> 3U;
+            const uint32_t rot_b = rot & 7U;
+            for (uint32_t j = 0U; j < 8U; ++j) {
+                const uint32_t k0 = (j + rot_b) & 7U;
+                const uint32_t sum_b = bank_base + k0;
+                const uint32_t bank_id = sum_b & 7U;
+                const uint32_t row = page_row0 + (sum_b >> 3U);
+                const uint64_t noc0 = get_noc_addr_from_bank_id<true>(bank_id, w_up_addr + (row * kPageBytes));
+                noc_async_read_one_packet(noc0, dst_base + (k0 * kPageBytes), kPageBytes);
+                noc_async_read_one_packet(noc0 + kPageBytes, dst_base + ((k0 + 8U) * kPageBytes), kPageBytes);
+            }
+        } else {
+            for (uint32_t j = 0U; j < KB; ++j) {
+                const uint32_t k_local = (j + rot < KB) ? (j + rot) : (j + rot - KB);
+                noc_async_read_one_packet(
+                    w_up_acc.get_noc_addr(block_page + k_local), dst_base + (k_local * kPageBytes), kPageBytes);
+            }
         }
     };
 
-    bool prefetched_first_w_up = false;
+    uint32_t prefetched_pushed = 0U;
+    uint32_t prefetched_issued = 0U;
 
     // 2. Read & multicast full-tile x and compact group_weights when active > 0.
     if (active > 0U) {
@@ -183,16 +241,23 @@ void kernel_main() {
             if (count > 0U) {
                 const uint32_t slot0 = raw_idx[group_of[start / NT]];
                 issue_w_up_block(slot0, start % NT, 0U);
-                prefetched_first_w_up = true;
+                prefetched_issued = 1U;
             }
 
             if constexpr (X_IS_L1_SHARDED != 0U) {
                 constexpr uint32_t kNumShards = KT / X_TILES_PER_SHARD;
-                issue_l1_x_reads<X_SHARD_XY_OFFSET, 0U, kNumShards, X_TILES_PER_SHARD>(x_addr, x_base);
+                issue_l1_x_reads<X_SHARD_XY_OFFSET, 0U, kNumShards, X_TILES_PER_SHARD>(x_addr, x_base, fast_live);
             } else {
                 const auto x_acc = TensorAccessor(x_args, x_addr, kBf16TileBytes);
-                for (uint32_t k = 0U; k < KT; ++k) {
-                    noc_async_read_page(k, x_acc, x_base + (k * kBf16TileBytes));
+                if (fast_live) {
+                    constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
+                    for (uint32_t k = 0U; k < KT; ++k) {
+                        noc_async_read(x_acc.get_noc_addr(k), x_base + (k * kBf16TileBytes), kHalfTileBytes);
+                    }
+                } else {
+                    for (uint32_t k = 0U; k < KT; ++k) {
+                        noc_async_read_page(k, x_acc, x_base + (k * kBf16TileBytes));
+                    }
                 }
             }
 
@@ -268,15 +333,37 @@ void kernel_main() {
                 const uint64_t mc_wgt = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wgt_raw_base);
                 const uint64_t mc_valid = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr);
 
-                noc_async_write_multicast_loopback_src(x_base, mc_x, kXXferBytes, NUM_CORES, true);
-                noc_async_write_multicast_loopback_src(wgt_raw_base, mc_wgt, wgt_xfer_bytes, NUM_CORES, true);
+                if (fast_live) {
+                    constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
+                    for (uint32_t k = 0U; k < KT; ++k) {
+                        const uint32_t tile_addr = x_base + (k * kBf16TileBytes);
+                        const uint64_t mc_tile = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, tile_addr);
+                        noc_async_write_multicast(tile_addr, mc_tile, kHalfTileBytes, NUM_CORES - 1U, true);
+                    }
+                } else {
+                    noc_async_write_multicast(x_base, mc_x, kXXferBytes, NUM_CORES - 1U, true);
+                }
+                noc_async_write_multicast(wgt_raw_base, mc_wgt, wgt_xfer_bytes, NUM_CORES - 1U, true);
                 noc_semaphore_set_multicast_loopback_src(one_addr, mc_valid, NUM_CORES);
                 noc_async_write_barrier();
             } else if (count > 0U) {
-                // Non-sender cores prefetch item 0 block 0 of w_up on NOC_1 while waiting on x multicast.
+                // Non-sender cores prefetch up to 3 blocks of item 0 w_up on NOC_1 while waiting on x multicast
+                // (CB_W_UP has ring_w_slots >= 4 when NB >= 4, >= 2 otherwise).
                 const uint32_t slot0 = raw_idx[group_of[start / NT]];
-                issue_w_up_block(slot0, start % NT, 0U);
-                prefetched_first_w_up = true;
+                const uint32_t c0 = start % NT;
+                constexpr uint32_t kPushCap = (NB >= 4U) ? 3U : 0U;
+                for (uint32_t pb = 0U; pb < kPushCap; ++pb) {
+                    issue_w_up_block(slot0, c0, pb);
+                    noc_async_read_barrier();
+                    cb_push_back(CB_W_UP, KB);
+                    ++prefetched_pushed;
+                }
+                if (prefetched_pushed < NB) {
+                    issue_w_up_block(slot0, c0, prefetched_pushed);
+                    prefetched_issued = prefetched_pushed + 1U;
+                } else {
+                    prefetched_issued = prefetched_pushed;
+                }
             }
             noc_semaphore_wait(valid, 1U);
         } else {
@@ -313,7 +400,7 @@ void kernel_main() {
                 const uint32_t pit = p_start + p;
                 const uint32_t pg = pad_of[pit / NT];
                 const uint32_t pc = pit % NT;
-                noc_async_write_page((pg * NT) + pc, h_out_acc, zero_base);
+                write_h_tile(pg, pc, zero_base);
             }
             wrote_any = true;
         }
@@ -339,7 +426,7 @@ void kernel_main() {
         const uint32_t d_g = group_of[d_it / NT];
         const uint32_t d_c = d_it % NT;
         cb_wait_front(CB_OUT, 1);
-        noc_async_write_page((d_g * NT) + d_c, h_out_acc, get_read_ptr(CB_OUT));
+        write_h_tile(d_g, d_c, get_read_ptr(CB_OUT));
         noc_async_writes_flushed();
         cb_pop_front(CB_OUT, 1);
         ++out_drained;
@@ -383,7 +470,10 @@ void kernel_main() {
 
         // Stream w_up blocks with +banks/2 stagger relative to NCRISC.
         for (uint32_t b = 0U; b < NB; ++b) {
-            if (!(i == 0U && b == 0U && prefetched_first_w_up)) {
+            if (i == 0U && b < prefetched_pushed) {
+                continue;
+            }
+            if (!(i == 0U && b < prefetched_issued)) {
                 issue_w_up_block(slot, c, b);
             }
             noc_async_read_barrier();

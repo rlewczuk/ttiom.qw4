@@ -2349,4 +2349,157 @@ TEST_SUITE("device") {
         CHECK(bref::rel_l2(y_fused, y_off) <= 5e-3);
         CHECK(std::memcmp(y_fused.data(), y_conc.data(), y_fused.size() * sizeof(float)) == 0);
     }
+
+    TEST_CASE(
+        "segment_ab: prefers_route_topk_shared overlaps shared_expert with route_topk bitwise; MXFP4 keeps "
+        "down_with_shared") {
+        t::Fixture& f = t::Fixture::get({.layers = {0}, .top = false, .sessions = 2, .moe_fast_path = true});
+        t::Driver d(f, "s1", 0);
+        const std::int32_t sess0 = 0;
+        const std::int32_t sess1 = 1;
+        const std::int64_t pos0 = 0;
+        const ttiom::dense::Mode mode0 = ttiom::dense::Mode::Decode;
+        const ttiom::dense::Step step0{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = std::span(d.golden().tokens()).first(1),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::None,
+            .sessions = {&sess0, 1},
+            .positions = {&pos0, 1},
+            .modes = {&mode0, 1}};
+        const ttiom::dense::Step step1{
+            .mode = ttiom::dense::Mode::Decode,
+            .tokens = std::span(d.golden().tokens()).first(1),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::None,
+            .sessions = {&sess1, 1},
+            .positions = {&pos0, 1},
+            .modes = {&mode0, 1}};
+
+        struct OverlapProbeMoe final : ttiom::dense::MoeHook {
+            bool prefer_route = false;
+            bool support_down = true;
+            int hot_calls = 0;
+            int hot_with_shared = 0;
+            ttnn::Tensor slot_map, eligibility, picks_out, idx, gw;
+
+            OverlapProbeMoe() {
+                auto& dev = device();
+                std::vector<std::uint16_t> sm(41U * 256U);
+                for (std::size_t i = 0; i < sm.size(); ++i) {
+                    sm[i] = static_cast<std::uint16_t>(i % 256U);
+                }
+                const auto rm_spec = [](ttnn::DataType dt, std::vector<std::uint32_t> s) {
+                    return tt::tt_metal::TensorSpec(
+                        ttnn::Shape(std::move(s)),
+                        tt::tt_metal::TensorLayout(
+                            dt, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+                };
+                slot_map = ttnn::Tensor::from_vector(sm, rm_spec(ttnn::DataType::UINT16, {41, 256}), &dev);
+                eligibility = ttnn::Tensor::from_vector(
+                    std::vector<std::uint32_t>(41U, 1U), rm_spec(ttnn::DataType::UINT32, {41}), &dev);
+                picks_out = ttnn::Tensor::from_vector(
+                    std::vector<std::uint32_t>(41U * 16U, 0U), rm_spec(ttnn::DataType::UINT32, {41, 1, 16}), &dev);
+                idx = ttnn::Tensor::from_vector(
+                    std::vector<std::uint16_t>(8U, 0xFFFFU), rm_spec(ttnn::DataType::UINT16, {1, 1, 1, 8}), &dev);
+                gw = ttnn::Tensor::from_vector(
+                    std::vector<float>(8U * 32U, 0.0f),
+                    tt::tt_metal::TensorSpec(
+                        ttnn::Shape({1, 8, 32, 1}),
+                        tt::tt_metal::TensorLayout(
+                            ttnn::DataType::FLOAT32,
+                            tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                            tt::tt_metal::MemoryConfig{})),
+                    &dev);
+            }
+
+            int route(const ttiom::dense::MoeInput&) override { return 1; }
+            int variants(int) const override { return 2; }
+            bool supports_concurrent_shared(int, int v) const override { return support_down && v > 0; }
+            bool prefers_route_topk_shared(int, int v) const override { return prefer_route && v > 0; }
+            std::optional<ttiom::dense::FastPathBindings> fast_path_bindings(int, int) const override {
+                return ttiom::dense::FastPathBindings{
+                    .slot_map = &slot_map,
+                    .eligibility = &eligibility,
+                    .picks_out = &picks_out,
+                    .b_table = ttiom::ops::RouteTopkBTable{.idx = idx, .group_weights = gw},
+                };
+            }
+            void hot(const ttiom::dense::MoeDeviceInput& in) override {
+                ++hot_calls;
+                if (in.shared_expert != nullptr) {
+                    ++hot_with_shared;
+                }
+            }
+            void cold(const ttiom::dense::MoeInput&) override {}
+            void combine(const ttiom::dense::MoeDeviceInput&, ttnn::Tensor&) override {}
+        };
+
+        std::vector<std::uint32_t> picks_ref, picks_ov;
+        std::vector<std::uint16_t> idx_ref, idx_ov;
+        std::vector<float> gw_ref, gw_ov, y_ref, y_ov;
+
+        // 1. Baseline: run_fast(0, nullptr) + shared_expert->run(0), plus MXFP4 segment_ab check.
+        OverlapProbeMoe mxfp4_moe;
+        mxfp4_moe.prefer_route = false;
+        mxfp4_moe.support_down = true;
+        {
+            t::Driver d1(f, "s1", 0);
+            (void)d1.run_step(step0, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                auto& senv = c.driver.env(t::kDecodeR);
+                const auto saved_pts = senv.points;
+                senv.points = nullptr;
+                c.program.env().moe = &mxfp4_moe;
+                c.driver.moe_hook = &mxfp4_moe;
+                c.write(b.e0, c.golden_padded("ffn.x"));
+                c.program.segment_ab(0, c.driver.hooks(t::kDecodeR), /*variant=*/1);
+                c.program.slots().shared_expert->run(0);
+                finish();
+                picks_ref = mxfp4_moe.picks_out.to_vector<std::uint32_t>();
+                idx_ref = mxfp4_moe.idx.to_vector<std::uint16_t>();
+                gw_ref = mxfp4_moe.gw.to_vector<float>();
+                y_ref = (b.handoff.shared_y_writes_l1 && b.shared_y_l1.has_value())
+                            ? t::read_floats(ttnn::to_memory_config(*b.shared_y_l1, tt::tt_metal::MemoryConfig{}))
+                            : t::read_floats(b.shared_y);
+                senv.points = saved_pts;
+            });
+        }
+        CHECK(mxfp4_moe.hot_calls == 1);
+        CHECK(mxfp4_moe.hot_with_shared == 1);
+
+        // 2. bfp4_native overlap: prefers_route_topk_shared = true -> route_topk_with_shared runs shared_expert,
+        //    and hot() receives shared_expert == nullptr.
+        OverlapProbeMoe bfp4_moe;
+        bfp4_moe.prefer_route = true;
+        bfp4_moe.support_down = true;
+        {
+            t::Driver d2(f, "s1", 0);
+            (void)d2.run_step(step1, t::kDecodeR, {}, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                auto& senv = c.driver.env(t::kDecodeR);
+                const auto saved_pts = senv.points;
+                senv.points = nullptr;
+                c.program.env().moe = &bfp4_moe;
+                c.driver.moe_hook = &bfp4_moe;
+                c.write(b.e0, c.golden_padded("ffn.x"));
+                c.program.segment_ab(0, c.driver.hooks(t::kDecodeR), /*variant=*/1);
+                finish();
+                picks_ov = bfp4_moe.picks_out.to_vector<std::uint32_t>();
+                idx_ov = bfp4_moe.idx.to_vector<std::uint16_t>();
+                gw_ov = bfp4_moe.gw.to_vector<float>();
+                y_ov = (b.handoff.shared_y_writes_l1 && b.shared_y_l1.has_value())
+                           ? t::read_floats(ttnn::to_memory_config(*b.shared_y_l1, tt::tt_metal::MemoryConfig{}))
+                           : t::read_floats(b.shared_y);
+                senv.points = saved_pts;
+            });
+        }
+        CHECK(bfp4_moe.hot_calls == 1);
+        CHECK(bfp4_moe.hot_with_shared == 0);
+        CHECK(picks_ov == picks_ref);
+        CHECK(idx_ov == idx_ref);
+        CHECK(std::memcmp(gw_ov.data(), gw_ref.data(), gw_ref.size() * sizeof(float)) == 0);
+        REQUIRE(y_ov.size() == y_ref.size());
+        CHECK(std::memcmp(y_ov.data(), y_ref.data(), 2048U * sizeof(float)) == 0);
+    }
 }

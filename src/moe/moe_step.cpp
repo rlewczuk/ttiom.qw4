@@ -2150,6 +2150,14 @@ struct MoeStep::Impl {
                placement.slots[static_cast<std::size_t>(layer)] > 0 && variant > 0 && variant < variants(layer);
     }
 
+    bool prefers_route_topk_shared(int layer, int variant) const {
+        if (!hot || is_drafter_layer(layer) || layer < 0 || static_cast<std::size_t>(layer) >= placement.slots.size()) {
+            return false;
+        }
+        return options.fused_experts && backend->is_bfp4_native() &&
+               placement.slots[static_cast<std::size_t>(layer)] > 0 && variant > 0 && variant < variants(layer);
+    }
+
     void hot_phase(const dense::MoeDeviceInput& in) {
         const int R = static_cast<int>(in.x.logical_shape()[-2]);
         if (in.shared_expert != nullptr && (R != decode_rows || !supports_concurrent_shared(in.layer, in.variant))) {
@@ -3021,6 +3029,9 @@ bool MoeStep::fused_l1_in() const { return impl_->fused_l1_in_; }
 bool MoeStep::fused_l1_out() const { return impl_->fused_l1_out_; }
 bool MoeStep::supports_concurrent_shared(int layer, int variant) const {
     return impl_->supports_concurrent_shared(layer, variant);
+}
+bool MoeStep::prefers_route_topk_shared(int layer, int variant) const {
+    return impl_->prefers_route_topk_shared(layer, variant);
 }
 void MoeStep::hot(const dense::MoeDeviceInput& in) { impl_->hot_phase(in); }
 void MoeStep::cold(const dense::MoeInput& in) { impl_->cold_phase(in); }

@@ -64,11 +64,27 @@ void kernel_main() {
     cb_reserve_back(CB_X, 64U);
     const uint32_t x_dst_base = get_write_ptr(CB_X);
     if constexpr (X_IS_L1_SHARDED != 0U) {
-        for (uint32_t step = 0; step < 16U; ++step) {
-            const uint32_t s = (cid + step) & 15U;
-            const uint32_t pxy = get_arg_val<uint32_t>(21U + s);
-            const uint64_t src = get_noc_addr(pxy >> 16U, pxy & 0xFFFFU, x_addr, WRITE_NOC);
-            noc_async_read(src, x_dst_base + s * kXShardBytes, kXShardBytes, WRITE_NOC);
+        if (m_live <= 4U) {
+            constexpr uint32_t kHalfTileBytes = kBf16TileBytes / 2U;
+            for (uint32_t step = 0; step < 16U; ++step) {
+                const uint32_t s = (cid + step) & 15U;
+                const uint32_t pxy = get_arg_val<uint32_t>(21U + s);
+                const uint32_t sx = pxy >> 16U;
+                const uint32_t sy = pxy & 0xFFFFU;
+                const uint32_t dst_shard = x_dst_base + s * kXShardBytes;
+                for (uint32_t t = 0; t < 4U; ++t) {
+                    const uint32_t off = t * kBf16TileBytes;
+                    noc_async_read_one_packet(
+                        get_noc_addr(sx, sy, x_addr + off, WRITE_NOC), dst_shard + off, kHalfTileBytes, WRITE_NOC);
+                }
+            }
+        } else {
+            for (uint32_t step = 0; step < 16U; ++step) {
+                const uint32_t s = (cid + step) & 15U;
+                const uint32_t pxy = get_arg_val<uint32_t>(21U + s);
+                const uint64_t src = get_noc_addr(pxy >> 16U, pxy & 0xFFFFU, x_addr, WRITE_NOC);
+                noc_async_read(src, x_dst_base + s * kXShardBytes, kXShardBytes, WRITE_NOC);
+            }
         }
         noc_async_read_barrier(WRITE_NOC);
     } else {
@@ -129,13 +145,14 @@ void kernel_main() {
     const uint32_t sem_h_addr = get_semaphore(SEM_H);
     auto* sem_h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_h_addr);
 
+    const uint32_t h_xfer_bytes = (m_live <= 4U) ? (kBf16TileBytes / 2U) : kBf16TileBytes;
     for (uint32_t step = 0; step < 16U; ++step) {
         const uint32_t peer = (cid + step) & 15U;
         const uint32_t pxy = get_arg_val<uint32_t>(5U + peer);
         const uint32_t dx = pxy >> 16U;
         const uint32_t dy = pxy & 0xFFFFU;
         const uint64_t dst = get_noc_addr(dx, dy, h_dst_base + cid * kBf16TileBytes, WRITE_NOC);
-        noc_async_write(h_src, dst, kBf16TileBytes, WRITE_NOC);
+        noc_async_write_one_packet(h_src, dst, h_xfer_bytes, WRITE_NOC);
         if (peer != cid) {
             noc_semaphore_inc(get_noc_addr(dx, dy, sem_h_addr, WRITE_NOC), 1U, WRITE_NOC);
         }
@@ -162,10 +179,11 @@ void kernel_main() {
         for (uint32_t j = 0; j < 4U; ++j) {
             cb_wait_front(CB_OUT, 1U);
             const uint64_t dst = get_noc_addr(dx, dy, out_addr + j * kFp32TileBytes, WRITE_NOC);
-            noc_async_write(get_read_ptr(CB_OUT), dst, kFp32TileBytes, WRITE_NOC);
-            noc_async_write_barrier(WRITE_NOC);
+            noc_async_write_one_packet(get_read_ptr(CB_OUT), dst, kFp32TileBytes, WRITE_NOC);
+            noc_async_writes_flushed(WRITE_NOC);
             cb_pop_front(CB_OUT, 1U);
         }
+        noc_async_write_barrier(WRITE_NOC);
     }
 
     noc_async_atomic_barrier(WRITE_NOC);

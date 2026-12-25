@@ -20,12 +20,15 @@
 #include <utility>
 #include <vector>
 
+#include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/core_coord.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/host_buffer.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <tt-metalium/program_cache.hpp>
+#include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/storage.hpp>
@@ -38,9 +41,14 @@
 #include "devexp/tables.hpp"
 #include "device_fixture.hpp"
 #include "model/golden.hpp"
+#include "ops/dense_stream/plan.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/expert_shared.hpp"
+#include "ttiom/ops/q8_code_matmul.hpp"
 #include "ttiom/ops/route_topk.hpp"
 
 using ttiom::ops::route_topk;
+using ttiom::ops::route_topk_with_shared;
 using ttiom::ops::RouteTopkBTable;
 using ttiom::ops::RouteTopkConfig;
 using ttiom::test::dense::device;
@@ -2109,4 +2117,532 @@ TEST_CASE("multi-row trace capture and replay with dynamic live_rows transitions
             {.m_live = 16U, .elig = 0U, .seed = 0xB0BULL, .pre_dirty_face2 = false, .label = "cap16 elig=0"},
             {.m_live = 1U, .elig = 1U, .seed = 0xC0CULL, .pre_dirty_face2 = true, .label = "cap16 M=1 end"},
         });
+}
+
+namespace {
+
+std::vector<float> make_deterministic_floats(std::size_t n, std::uint64_t seed, float scale = 0.08F) {
+    SplitMix64 rng{seed};
+    std::vector<float> v(n);
+    for (float& x : v) {
+        const std::uint32_t u = static_cast<std::uint32_t>(rng.next() & 0xFFFFU);
+        x = (static_cast<float>(u) / 32768.0F - 1.0F) * scale;
+    }
+    return v;
+}
+
+ttnn::Tensor make_tile_tensor(
+    const std::vector<float>& vals,
+    std::uint32_t rows,
+    std::uint32_t cols,
+    DataType dt,
+    const MemoryConfig& mc = kDram) {
+    ttnn::Tensor t = ttnn::Tensor::from_vector(
+        vals, make_spec(DataType::FLOAT32, {1U, 1U, rows, cols}, Layout::TILE, kDram), &device());
+    if (dt != DataType::FLOAT32) {
+        t = ttnn::typecast(t, dt);
+    }
+    if (mc != kDram) {
+        t = ttnn::to_memory_config(t, mc);
+    }
+    return t;
+}
+
+std::vector<std::byte> extract_raw_tile_bytes(const ttnn::Tensor& t) {
+    const ttnn::Tensor cpu_t = t.cpu();
+    if (t.dtype() == DataType::BFLOAT16) {
+        const auto span = tt::tt_metal::host_buffer::get_as<bfloat16>(cpu_t);
+        const auto bytes = std::as_bytes(span);
+        return std::vector<std::byte>(bytes.begin(), bytes.end());
+    }
+    const auto span = tt::tt_metal::host_buffer::get_as<std::uint32_t>(cpu_t);
+    const auto bytes = std::as_bytes(span);
+    return std::vector<std::byte>(bytes.begin(), bytes.end());
+}
+
+ttnn::Tensor upload_raw_tile_bytes(
+    std::vector<std::byte> raw_bytes, const ttnn::Shape& shape, DataType dt, const MemoryConfig& mc) {
+    const TensorSpec spec(shape, tt::tt_metal::TensorLayout(dt, tt::tt_metal::PageConfig(Layout::TILE), mc));
+    if (dt == DataType::BFLOAT16) {
+        std::vector<bfloat16> typed(raw_bytes.size() / sizeof(bfloat16));
+        std::memcpy(typed.data(), raw_bytes.data(), raw_bytes.size());
+        return ttnn::Tensor(tt::tt_metal::HostBuffer(std::move(typed)), spec).to_device(&device(), mc);
+    }
+    std::vector<std::uint32_t> typed(raw_bytes.size() / sizeof(std::uint32_t));
+    std::memcpy(typed.data(), raw_bytes.data(), raw_bytes.size());
+    return ttnn::Tensor(tt::tt_metal::HostBuffer(std::move(typed)), spec).to_device(&device(), mc);
+}
+
+ttnn::Tensor pack_shared_nmajor(std::uint32_t k, std::uint32_t n, DataType dt, std::uint64_t seed) {
+    auto& dev = device();
+    const ttnn::Tensor w = make_tile_tensor(make_deterministic_floats(std::size_t{k} * n, seed), k, n, dt);
+    const ttiom::ops::DenseStreamDeviceInfo info = ttiom::ops::dense_stream_device_info(dev);
+    const ttiom::ops::DenseStreamPlan plan =
+        ttiom::ops::plan_dense_stream(k, n, info, ttiom::ops::DenseStreamConfig{}, DataType::BFLOAT16, w.dtype());
+    const std::size_t tile_bytes = ttiom::ops::detail::dense_stream_tile_bytes(w.dtype());
+    std::vector<std::byte> raw = extract_raw_tile_bytes(w);
+    raw.resize(std::size_t{plan.kt} * plan.banks * plan.nt_per_bank * tile_bytes, std::byte{0});
+    ttiom::ops::pack_bank_local_nmajor_inplace(raw, tile_bytes, plan.kt, plan.nt, plan.banks);
+    const MemoryConfig w_mc = ttiom::ops::weight_memory_config(plan, dev);
+    const ttnn::Shape packed_shape({1U, 1U, plan.nt_per_bank * 32U, plan.banks * plan.k});
+    return upload_raw_tile_bytes(std::move(raw), packed_shape, w.dtype(), w_mc);
+}
+
+struct PackedQ8SharedWeight {
+    ttnn::Tensor code;
+    ttnn::Tensor scale;
+};
+
+PackedQ8SharedWeight make_q8_shared_weight(std::uint32_t k, std::uint32_t n, std::uint64_t seed) {
+    auto& dev = device();
+    const ttiom::ops::DenseStreamDeviceInfo info = ttiom::ops::dense_stream_device_info(dev);
+    const ttiom::ops::Q8CodeMatmulPlan plan = ttiom::ops::plan_q8_code_matmul(k, n, info);
+    const ttiom::ops::Q8CodeGeometry& g = plan.geometry;
+    const std::uint32_t kt = k / 32U;
+    std::vector<std::byte> raw(std::size_t{n} * kt * ttiom::ops::kQ8BlockBytes);
+    SplitMix64 rng{seed};
+    for (std::uint32_t col = 0; col < n; ++col) {
+        for (std::uint32_t ki = 0; ki < kt; ++ki) {
+            std::byte* blk = raw.data() + ((std::size_t{col} * kt + ki) * ttiom::ops::kQ8BlockBytes);
+            const std::uint64_t h = rng.next();
+            const float d = 0.001F + static_cast<float>((h >> 24U) % 500U) * 0.00002F;
+            const std::uint16_t d_bits = ttiom::ops::q8_narrow_binary16_rne(d);
+            blk[0] = static_cast<std::byte>(d_bits & 0xFFU);
+            blk[1] = static_cast<std::byte>((d_bits >> 8U) & 0xFFU);
+            for (std::uint32_t i = 0; i < 32U; ++i) {
+                const int q = static_cast<int>(rng.next() % 255U) - 127;
+                blk[2U + i] = static_cast<std::byte>(static_cast<std::uint8_t>(static_cast<std::int8_t>(q)));
+            }
+        }
+    }
+    std::vector<std::byte> code_bytes(g.padded_code_bytes);
+    std::vector<std::byte> scale_bytes(g.padded_scale_bytes);
+    REQUIRE(!ttiom::ops::pack_q8_0_bank_local(raw, k, n, g.banks, code_bytes, scale_bytes).has_value());
+
+    const MemoryConfig code_mc = ttiom::ops::q8_code_weight_memory_config(plan, dev);
+    const ttnn::Shape code_shape({1U, 1U, g.nt_per_bank * 32U, g.banks * k});
+    ttnn::Tensor code = upload_raw_tile_bytes(std::move(code_bytes), code_shape, DataType::BFLOAT8_B, code_mc);
+
+    const MemoryConfig scale_mc = ttiom::ops::q8_code_scale_memory_config(plan, dev);
+    const ttnn::Shape scale_shape({1U, 1U, g.nt_per_bank, g.banks * kt * 32U});
+    std::vector<std::uint16_t> scale_u16(scale_bytes.size() / sizeof(std::uint16_t));
+    std::memcpy(scale_u16.data(), scale_bytes.data(), scale_bytes.size());
+    const TensorSpec scale_spec(
+        scale_shape,
+        tt::tt_metal::TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), scale_mc));
+    ttnn::Tensor scale =
+        ttnn::Tensor(tt::tt_metal::HostBuffer(std::move(scale_u16)), scale_spec).to_device(&dev, scale_mc);
+    return {.code = std::move(code), .scale = std::move(scale)};
+}
+
+MemoryConfig make_l1_16c_mem_config(const std::vector<tt::tt_metal::CoreCoord>& cores) {
+    const CoreRangeSet crs = ttiom::ops::detail::cores_to_range_set(cores).merge_ranges();
+    return MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        tt::tt_metal::ShardSpec(crs, {32U, 128U}, tt::tt_metal::ShardOrientation::ROW_MAJOR));
+}
+
+}  // namespace
+
+TEST_CASE("route_topk_with_shared: validation, bitwise parity, program-cache reuse, and trace replay") {
+    auto& dev = device();
+    constexpr std::uint32_t kH = ttiom::ops::kExpertSharedK;
+    constexpr std::uint32_t kI = ttiom::ops::kExpertSharedInter;
+
+    const ttiom::ops::DenseStreamDeviceInfo dev_info = ttiom::ops::dense_stream_device_info(dev);
+    const std::vector<tt::tt_metal::CoreCoord> direct16_cores = ttiom::ops::select_cores(
+        dev_info, ttiom::ops::DenseStreamPlacement::Direct16c, ttiom::ops::kExpertSharedCoresPerBank);
+    const MemoryConfig l1_direct16 = make_l1_16c_mem_config(direct16_cores);
+
+    // Pack two distinct BF16 shared-expert weight sets + one Q8Code set.
+    const ttnn::Tensor wg_a = pack_shared_nmajor(kH, kI, DataType::BFLOAT16, 0xA101ULL);
+    const ttnn::Tensor wu_a = pack_shared_nmajor(kH, kI, DataType::BFLOAT16, 0xA102ULL);
+    const ttnn::Tensor wd_a = pack_shared_nmajor(kI, kH, DataType::BFLOAT16, 0xA103ULL);
+
+    const ttnn::Tensor wg_b = pack_shared_nmajor(kH, kI, DataType::BFLOAT16, 0xB201ULL);
+    const ttnn::Tensor wu_b = pack_shared_nmajor(kH, kI, DataType::BFLOAT16, 0xB202ULL);
+    const ttnn::Tensor wd_b = pack_shared_nmajor(kI, kH, DataType::BFLOAT16, 0xB203ULL);
+
+    const ttnn::Tensor wg_bfp8 = pack_shared_nmajor(kH, kI, DataType::BFLOAT8_B, 0xC301ULL);
+    const ttnn::Tensor wu_bfp8 = pack_shared_nmajor(kH, kI, DataType::BFLOAT8_B, 0xC302ULL);
+    const ttnn::Tensor wd_bfp8 = pack_shared_nmajor(kI, kH, DataType::BFLOAT8_B, 0xC303ULL);
+
+    const PackedQ8SharedWeight q8_g = make_q8_shared_weight(kH, kI, 0xD401ULL);
+    const PackedQ8SharedWeight q8_u = make_q8_shared_weight(kH, kI, 0xD402ULL);
+    const PackedQ8SharedWeight q8_d = make_q8_shared_weight(kI, kH, 0xD403ULL);
+
+    const ttnn::Tensor x_dram =
+        make_tile_tensor(make_deterministic_floats(32U * kH, 0x111ULL, 0.5F), 32U, kH, DataType::BFLOAT16);
+    const ttnn::Tensor x_l1 = ttnn::to_memory_config(x_dram, l1_direct16);
+    const ttnn::Tensor sg_a =
+        make_tile_tensor(make_deterministic_floats(32U * 32U, 0x222ULL, 1.0F), 32U, 32U, DataType::FLOAT32);
+    const ttnn::Tensor sg_b =
+        make_tile_tensor(make_deterministic_floats(32U * 32U, 0x333ULL, 1.0F), 32U, 32U, DataType::FLOAT32);
+
+    // Prepare routing inputs.
+    auto make_probs = [&](std::uint64_t seed) {
+        SplitMix64 rng{seed};
+        std::vector<float> mat(std::size_t{32} * kExperts);
+        for (float& v : mat) {
+            v = rng.next_prob();
+        }
+        return ttnn::Tensor::from_vector(mat, make_spec(DataType::FLOAT32, {1, 1, 32, kExperts}, Layout::TILE), &dev);
+    };
+    const ttnn::Tensor probs_a = make_probs(0x444ULL);
+    const ttnn::Tensor probs_b = make_probs(0x555ULL);
+    const ttnn::Tensor live_1 =
+        ttnn::Tensor::from_vector(std::vector<std::uint32_t>{1U}, make_spec(DataType::UINT32, {1}), &dev);
+    const ttnn::Tensor live_4 =
+        ttnn::Tensor::from_vector(std::vector<std::uint32_t>{4U}, make_spec(DataType::UINT32, {1}), &dev);
+    const ttnn::Tensor smap = ttnn::Tensor::from_vector(
+        make_permuted_slot_map(0x666ULL), make_spec(DataType::UINT16, {kLayers, kExperts}), &dev);
+    const ttnn::Tensor elig_all = ttnn::Tensor::from_vector(
+        std::vector<std::uint32_t>(kLayers, 1U), make_spec(DataType::UINT32, {kLayers}), &dev);
+
+    // 1. Cross-op aliasing validation throws std::invalid_argument.
+    {
+        const ttnn::Tensor picks = make_device_tensor(DataType::UINT32, {kLayers, 1, kPicksWords});
+        const ttnn::Tensor shared_out = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE);
+        const ttnn::Tensor idx = make_device_tensor(DataType::UINT16, {1, 1, 1, 8});
+        const ttnn::Tensor gw = make_device_tensor(DataType::FLOAT32, {1, 8, 32, 1}, Layout::TILE);
+        const RouteTopkBTable bt{.idx = idx, .group_weights = gw};
+
+        const ttnn::Tensor picks_alias_shared =
+            make_buffer_view(shared_out, make_spec(DataType::UINT32, {kLayers, 1, kPicksWords}), 0);
+        CHECK_THROWS_AS(
+            route_topk_with_shared(
+                probs_a, live_1, smap, elig_all, picks_alias_shared, x_dram, wg_a, wu_a, wd_a, sg_a, shared_out, bt),
+            std::invalid_argument);
+        const ttnn::Tensor shared_alias_probs =
+            make_buffer_view(probs_a, make_spec(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE), 0);
+        CHECK_THROWS_AS(
+            route_topk_with_shared(
+                probs_a, live_1, smap, elig_all, picks, x_dram, wg_a, wu_a, wd_a, sg_a, shared_alias_probs, bt),
+            std::invalid_argument);
+    }
+
+    auto check_bitwise_f32 = [](const ttnn::Tensor& got_t, const ttnn::Tensor& ref_t, const std::string& label) {
+        const std::vector<float> got = got_t.to_vector<float>();
+        const std::vector<float> ref = ref_t.to_vector<float>();
+        REQUIRE_MESSAGE(got.size() == ref.size(), label);
+        CHECK_MESSAGE(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0, label);
+    };
+
+    // 2. SingleCore (m_live_cap=1) + L1 Direct16c x/out (out_mode=1, zero-copy dynamic CB) + 40-layer 1-program cache
+    // reuse across distinct buffers.
+    {
+        const ttnn::Tensor picks_ref = make_device_tensor(DataType::UINT32, {kLayers, 1, kPicksWords});
+        const ttnn::Tensor idx_ref = make_device_tensor(DataType::UINT16, {1, 1, 1, 8});
+        const ttnn::Tensor gw_ref = make_device_tensor(DataType::FLOAT32, {1, 8, 32, 1}, Layout::TILE);
+        const ttnn::Tensor y_ref_a = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE, l1_direct16);
+        const ttnn::Tensor y_ref_b = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE, l1_direct16);
+
+        const ttnn::Tensor picks_got = make_device_tensor(DataType::UINT32, {kLayers, 1, kPicksWords});
+        const ttnn::Tensor idx_got = make_device_tensor(DataType::UINT16, {1, 1, 1, 8});
+        const ttnn::Tensor gw_got = make_device_tensor(DataType::FLOAT32, {1, 8, 32, 1}, Layout::TILE);
+        const ttnn::Tensor y_got_a = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE, l1_direct16);
+        const ttnn::Tensor y_got_b = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE, l1_direct16);
+
+        const RouteTopkBTable bt_ref{.idx = idx_ref, .group_weights = gw_ref, .clear_unused_rows = true};
+        const RouteTopkBTable bt_got{.idx = idx_got, .group_weights = gw_got, .clear_unused_rows = true};
+
+        // Standalone baselines for layer 3 (set A) and layer 19 (set B).
+        route_topk(probs_a, live_1, smap, elig_all, picks_ref, bt_ref, RouteTopkConfig{.layer = 3, .m_live_cap = 1});
+        ttiom::ops::expert_shared(x_l1, wg_a, wu_a, wd_a, sg_a, y_ref_a, {.m_live = 1U}, live_1);
+        const auto ref_picks_a = picks_ref.to_vector<std::uint32_t>();
+        const auto ref_idx_a = idx_ref.to_vector<std::uint16_t>();
+        const auto ref_gw_a = gw_ref.to_vector<float>();
+
+        route_topk(probs_b, live_1, smap, elig_all, picks_ref, bt_ref, RouteTopkConfig{.layer = 19, .m_live_cap = 1});
+        ttiom::ops::expert_shared(x_l1, wg_b, wu_b, wd_b, sg_b, y_ref_b, {.m_live = 1U}, live_1);
+        const auto ref_picks_b = picks_ref.to_vector<std::uint32_t>();
+        const auto ref_idx_b = idx_ref.to_vector<std::uint16_t>();
+        const auto ref_gw_b = gw_ref.to_vector<float>();
+
+        // First merged call compiles 1 program; subsequent 39 layers + swapped weight/out buffers must reuse it.
+        const std::size_t before = dev.num_program_cache_entries();
+        route_topk_with_shared(
+            probs_a,
+            live_1,
+            smap,
+            elig_all,
+            picks_got,
+            x_l1,
+            wg_a,
+            wu_a,
+            wd_a,
+            sg_a,
+            y_got_a,
+            bt_got,
+            RouteTopkConfig{.layer = 3, .m_live_cap = 1},
+            {.m_live = 1U},
+            std::nullopt,
+            live_1);
+        const std::size_t after_first = dev.num_program_cache_entries();
+        CHECK(after_first == before + 1U);
+        CHECK(idx_got.to_vector<std::uint16_t>() == ref_idx_a);
+        const auto got_gw_a = gw_got.to_vector<float>();
+        CHECK(std::memcmp(got_gw_a.data(), ref_gw_a.data(), ref_gw_a.size() * sizeof(float)) == 0);
+        check_bitwise_f32(y_got_a, y_ref_a, "SingleCore out_mode=1 set A shared_out");
+
+        // Second call with completely different weights, probs, shared_gate, shared_out, and layer=19.
+        route_topk_with_shared(
+            probs_b,
+            live_1,
+            smap,
+            elig_all,
+            picks_got,
+            x_l1,
+            wg_b,
+            wu_b,
+            wd_b,
+            sg_b,
+            y_got_b,
+            bt_got,
+            RouteTopkConfig{.layer = 19, .m_live_cap = 1},
+            {.m_live = 1U},
+            std::nullopt,
+            live_1);
+        CHECK(dev.num_program_cache_entries() == after_first);
+        CHECK(idx_got.to_vector<std::uint16_t>() == ref_idx_b);
+        const auto got_gw_b = gw_got.to_vector<float>();
+        CHECK(std::memcmp(got_gw_b.data(), ref_gw_b.data(), ref_gw_b.size() * sizeof(float)) == 0);
+        check_bitwise_f32(y_got_b, y_ref_b, "SingleCore out_mode=1 set B shared_out (dynamic CB updated)");
+        // Verify layer 3 picks and layer 19 picks in picks_got.
+        const auto got_picks = picks_got.to_vector<std::uint32_t>();
+        for (std::uint32_t w = 0; w < kPicksWords; ++w) {
+            CHECK(got_picks[3U * kPicksWords + w] == ref_picks_a[3U * kPicksWords + w]);
+            CHECK(got_picks[19U * kPicksWords + w] == ref_picks_b[19U * kPicksWords + w]);
+        }
+    }
+
+    // 3. SingleCore with out_mode == 2 (shared_out sharded on non-Direct16c cores, remote L1 write) + cache reuse
+    // across two out buffers.
+    {
+        const CoreRangeSet single_route_crs(CoreRange({0, 0}, {0, 0}));
+        const std::vector<tt::tt_metal::CoreCoord> disjoint_cores =
+            ttiom::ops::select_disjoint_expert_shared_cores(dev_info, single_route_crs);
+        const MemoryConfig l1_disjoint = make_l1_16c_mem_config(disjoint_cores);
+
+        const ttnn::Tensor picks = make_device_tensor(DataType::UINT32, {kLayers, 1, kPicksWords});
+        const ttnn::Tensor y_ref_a = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE, l1_disjoint);
+        const ttnn::Tensor y_ref_b = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE, l1_disjoint);
+        const ttnn::Tensor y_got_a = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE, l1_disjoint);
+        const ttnn::Tensor y_got_b = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE, l1_disjoint);
+
+        ttiom::ops::expert_shared(x_l1, wg_a, wu_a, wd_a, sg_a, y_ref_a, {.m_live = 1U}, live_1);
+        ttiom::ops::expert_shared(x_l1, wg_b, wu_b, wd_b, sg_b, y_ref_b, {.m_live = 1U}, live_1);
+
+        const std::size_t before = dev.num_program_cache_entries();
+        route_topk_with_shared(
+            probs_a,
+            live_1,
+            smap,
+            elig_all,
+            picks,
+            x_l1,
+            wg_a,
+            wu_a,
+            wd_a,
+            sg_a,
+            y_got_a,
+            std::nullopt,
+            {.layer = 0},
+            {.m_live = 1U},
+            std::nullopt,
+            live_1);
+        const std::size_t after_first = dev.num_program_cache_entries();
+        CHECK(after_first == before + 1U);
+        route_topk_with_shared(
+            probs_b,
+            live_1,
+            smap,
+            elig_all,
+            picks,
+            x_l1,
+            wg_b,
+            wu_b,
+            wd_b,
+            sg_b,
+            y_got_b,
+            std::nullopt,
+            {.layer = 1},
+            {.m_live = 1U},
+            std::nullopt,
+            live_1);
+        CHECK(dev.num_program_cache_entries() == after_first);
+        check_bitwise_f32(y_got_a, y_ref_a, "out_mode=2 set A");
+        check_bitwise_f32(y_got_b, y_ref_b, "out_mode=2 set B (remote L1 write)");
+    }
+
+    // 4. MultiCore (m_live_cap=4, G=32) with BFP8_B and Q8Code shared weights + trace replay + zero allocation.
+    {
+        const ttnn::Tensor picks_ref = make_device_tensor(DataType::UINT32, {kLayers, 4, kPicksWords});
+        const ttnn::Tensor idx_ref = make_device_tensor(DataType::UINT16, {1, 1, 1, 32});
+        const ttnn::Tensor gw_ref = make_device_tensor(DataType::FLOAT32, {1, 32, 32, 1}, Layout::TILE);
+        const ttnn::Tensor y_ref = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE);
+
+        const ttnn::Tensor picks_got = make_device_tensor(DataType::UINT32, {kLayers, 4, kPicksWords});
+        const ttnn::Tensor idx_got = make_device_tensor(DataType::UINT16, {1, 1, 1, 32});
+        const ttnn::Tensor gw_got = make_device_tensor(DataType::FLOAT32, {1, 32, 32, 1}, Layout::TILE);
+        const ttnn::Tensor y_got = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE);
+
+        const RouteTopkBTable bt_ref{.idx = idx_ref, .group_weights = gw_ref, .clear_unused_rows = true};
+        const RouteTopkBTable bt_got{.idx = idx_got, .group_weights = gw_got, .clear_unused_rows = true};
+        const RouteTopkConfig rcfg{.layer = 7, .m_live_cap = 4};
+
+        // BF16 MultiCore cache reuse across swapped probs, weights, shared_gate, shared_out, and layer.
+        {
+            const ttnn::Tensor y_ref_b = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE);
+            const ttnn::Tensor y_got_b = make_device_tensor(DataType::FLOAT32, {1, 1, 32, kH}, Layout::TILE);
+            const RouteTopkConfig rcfg_b{.layer = 19, .m_live_cap = 4};
+
+            route_topk(probs_a, live_4, smap, elig_all, picks_ref, bt_ref, rcfg);
+            ttiom::ops::expert_shared(x_dram, wg_a, wu_a, wd_a, sg_a, y_ref, {.m_live = 4U}, live_4);
+            const auto ref_idx_a = idx_ref.to_vector<std::uint16_t>();
+            const auto ref_gw_a = gw_ref.to_vector<float>();
+
+            route_topk(probs_b, live_4, smap, elig_all, picks_ref, bt_ref, rcfg_b);
+            ttiom::ops::expert_shared(x_dram, wg_b, wu_b, wd_b, sg_b, y_ref_b, {.m_live = 4U}, live_4);
+            const auto ref_idx_b = idx_ref.to_vector<std::uint16_t>();
+            const auto ref_gw_b = gw_ref.to_vector<float>();
+            const auto ref_picks = picks_ref.to_vector<std::uint32_t>();
+
+            const std::size_t before = dev.num_program_cache_entries();
+            route_topk_with_shared(
+                probs_a,
+                live_4,
+                smap,
+                elig_all,
+                picks_got,
+                x_dram,
+                wg_a,
+                wu_a,
+                wd_a,
+                sg_a,
+                y_got,
+                bt_got,
+                rcfg,
+                {.m_live = 4U},
+                std::nullopt,
+                live_4);
+            const std::size_t after_first = dev.num_program_cache_entries();
+            CHECK(after_first == before + 1U);
+            CHECK(idx_got.to_vector<std::uint16_t>() == ref_idx_a);
+            const auto got_gw_a = gw_got.to_vector<float>();
+            CHECK(std::memcmp(got_gw_a.data(), ref_gw_a.data(), ref_gw_a.size() * sizeof(float)) == 0);
+            check_bitwise_f32(y_got, y_ref, "MultiCore cap=4 BF16 set A");
+
+            route_topk_with_shared(
+                probs_b,
+                live_4,
+                smap,
+                elig_all,
+                picks_got,
+                x_dram,
+                wg_b,
+                wu_b,
+                wd_b,
+                sg_b,
+                y_got_b,
+                bt_got,
+                rcfg_b,
+                {.m_live = 4U},
+                std::nullopt,
+                live_4);
+            CHECK(dev.num_program_cache_entries() == after_first);
+            CHECK(idx_got.to_vector<std::uint16_t>() == ref_idx_b);
+            const auto got_gw_b = gw_got.to_vector<float>();
+            CHECK(std::memcmp(got_gw_b.data(), ref_gw_b.data(), ref_gw_b.size() * sizeof(float)) == 0);
+            check_bitwise_f32(y_got_b, y_ref_b, "MultiCore cap=4 BF16 set B (override_runtime_arguments)");
+            const auto got_picks = picks_got.to_vector<std::uint32_t>();
+            for (std::uint32_t r = 0; r < 4U; ++r) {
+                for (std::uint32_t w = 0; w < kPicksWords; ++w) {
+                    CHECK(got_picks[(7U * 4U + r) * kPicksWords + w] == ref_picks[(7U * 4U + r) * kPicksWords + w]);
+                    CHECK(got_picks[(19U * 4U + r) * kPicksWords + w] == ref_picks[(19U * 4U + r) * kPicksWords + w]);
+                }
+            }
+        }
+
+        // BFP8_B parity.
+        route_topk(probs_a, live_4, smap, elig_all, picks_ref, bt_ref, rcfg);
+        ttiom::ops::expert_shared(x_dram, wg_bfp8, wu_bfp8, wd_bfp8, sg_a, y_ref, {.m_live = 4U}, live_4);
+        route_topk_with_shared(
+            probs_a,
+            live_4,
+            smap,
+            elig_all,
+            picks_got,
+            x_dram,
+            wg_bfp8,
+            wu_bfp8,
+            wd_bfp8,
+            sg_a,
+            y_got,
+            bt_got,
+            rcfg,
+            {.m_live = 4U},
+            std::nullopt,
+            live_4);
+        CHECK(idx_got.to_vector<std::uint16_t>() == idx_ref.to_vector<std::uint16_t>());
+        check_bitwise_f32(y_got, y_ref, "MultiCore cap=4 BFP8_B shared_out");
+
+        // Q8Code parity + trace replay + zero dynamic allocation.
+        const ttiom::ops::ExpertSharedConfig q8_cfg{.m_live = 4U, .weight_format = ttiom::ops::WeightFormat::Q8Code};
+        const ttiom::ops::ExpertSharedScales q8_scales{
+            .w_gate_scales = q8_g.scale, .w_up_scales = q8_u.scale, .w_down_scales = q8_d.scale};
+        ttiom::ops::expert_shared(x_dram, q8_g.code, q8_u.code, q8_d.code, sg_b, y_ref, q8_cfg, live_4, q8_scales);
+
+        // Warm program cache before trace capture.
+        route_topk_with_shared(
+            probs_b,
+            live_4,
+            smap,
+            elig_all,
+            picks_got,
+            x_dram,
+            q8_g.code,
+            q8_u.code,
+            q8_d.code,
+            sg_b,
+            y_got,
+            bt_got,
+            rcfg,
+            q8_cfg,
+            std::nullopt,
+            live_4,
+            q8_scales);
+        route_topk(probs_b, live_4, smap, elig_all, picks_ref, bt_ref, rcfg);
+        CHECK(idx_got.to_vector<std::uint16_t>() == idx_ref.to_vector<std::uint16_t>());
+        check_bitwise_f32(y_got, y_ref, "MultiCore cap=4 Q8Code eager");
+
+        auto* mesh = &dev;
+        const auto tid = ttnn::operations::trace::begin_trace_capture(mesh, ttnn::QueueId(0));
+        route_topk_with_shared(
+            probs_b,
+            live_4,
+            smap,
+            elig_all,
+            picks_got,
+            x_dram,
+            q8_g.code,
+            q8_u.code,
+            q8_d.code,
+            sg_b,
+            y_got,
+            bt_got,
+            rcfg,
+            q8_cfg,
+            std::nullopt,
+            live_4,
+            q8_scales);
+        ttnn::operations::trace::end_trace_capture(mesh, tid, ttnn::QueueId(0));
+
+        ttiom::test::dense::expect_no_allocation(
+            *mesh, [&] { ttnn::operations::trace::execute_trace(mesh, tid, ttnn::QueueId(0), false); });
+        CHECK(idx_got.to_vector<std::uint16_t>() == idx_ref.to_vector<std::uint16_t>());
+        check_bitwise_f32(y_got, y_ref, "MultiCore cap=4 Q8Code trace replay");
+        ttnn::operations::trace::release_trace(mesh, tid);
+    }
 }

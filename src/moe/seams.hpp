@@ -171,7 +171,8 @@ public:
     // The Coded Pack's expert layers and count, and the picks per token (k) of its inference config.
     virtual placement::TraceDims dims() const = 0;
     virtual bool is_mxfp4() const { return false; }
-    virtual bool supports_fused_l1() const { return is_mxfp4(); }
+    virtual bool is_bfp4_native() const { return false; }
+    virtual bool supports_fused_l1() const { return is_mxfp4() || is_bfp4_native(); }
     virtual std::unique_ptr<HotSeam> make_hot(int max_rows) = 0;
     virtual std::unique_ptr<ColdSeam> make_cold(int max_rows) = 0;
     // chunk_sets: the chunk shape's Hot sums, W_max (1 without Prefill Sweeps).

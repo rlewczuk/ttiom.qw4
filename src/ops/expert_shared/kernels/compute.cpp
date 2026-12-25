@@ -79,13 +79,24 @@ inline void sigmoid_live4() {
     }
 }
 
-// Elementwise FP32 DST 0 *= DST 1 on rows 0..3 (all 32 cols).
+// Elementwise FP32 DST 0 *= DST 1 on rows 0..3 (all 32 cols), zeroing dead rows 4..31 so full-tile
+// readback is deterministic when writer transfers only Faces 0..1 (rows 0..15) for m_live <= 4.
 inline void mul_dst01_live4() {
     constexpr int idxs[4] = {0, 1, 8, 9};
 #pragma GCC unroll 4
     for (int i = 0; i < 4; ++i) {
         const int r = idxs[i];
         dst_reg[r] = vFloat(dst_reg[r]) * vFloat(dst_reg[32 + r]);
+    }
+    const vFloat zero = 0.0f;
+    for (int r = 2; r < 8; ++r) {
+        dst_reg[r] = zero;
+    }
+    for (int r = 10; r < 16; ++r) {
+        dst_reg[r] = zero;
+    }
+    for (int r = 16; r < 32; ++r) {
+        dst_reg[r] = zero;
     }
 }
 

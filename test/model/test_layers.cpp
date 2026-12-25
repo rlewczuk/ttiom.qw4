@@ -681,6 +681,9 @@ public:
     bool supports_concurrent_shared(int layer, int variant) const override {
         return inner_.supports_concurrent_shared(layer, variant);
     }
+    bool prefers_route_topk_shared(int layer, int variant) const override {
+        return inner_.prefers_route_topk_shared(layer, variant);
+    }
     int route(const ttiom::dense::MoeInput& in) override {
         std::set<std::int32_t> uniq(in.picks.begin(), in.picks.end());
         const int v = inner_.route(in);

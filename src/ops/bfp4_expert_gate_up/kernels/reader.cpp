@@ -23,8 +23,9 @@ void kernel_main() {
     constexpr uint32_t NUM_CORES = get_compile_time_arg_val(9);
     constexpr uint32_t IDX_PAGE_BYTES = get_compile_time_arg_val(10);
     constexpr uint32_t SLOT_PAGES = get_compile_time_arg_val(11);
+    constexpr uint32_t FAST_DRAM_8B = get_compile_time_arg_val(12);
 
-    constexpr auto w_gate_args = TensorAccessorArgs<12>();
+    constexpr auto w_gate_args = TensorAccessorArgs<13>();
     constexpr auto idx_args = TensorAccessorArgs<w_gate_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t kPageBytes = 576U;
@@ -76,10 +77,25 @@ void kernel_main() {
             cb_reserve_back(CB_W_GATE, KB);
             const uint32_t dst_base = get_write_ptr(CB_W_GATE);
             const uint32_t rot = ((cid + b) % BANKS) % KB;
-            for (uint32_t j = 0U; j < KB; ++j) {
-                const uint32_t k_local = (j + rot < KB) ? (j + rot) : (j + rot - KB);
-                noc_async_read(
-                    w_gate_acc.get_noc_addr(block_page + k_local), dst_base + (k_local * kPageBytes), kPageBytes);
+            if constexpr (FAST_DRAM_8B != 0U && KB == 16U) {
+                const uint32_t bank_base = block_page & 7U;
+                const uint32_t page_row0 = block_page >> 3U;
+                const uint32_t rot_b = rot & 7U;
+                for (uint32_t j = 0U; j < 8U; ++j) {
+                    const uint32_t k0 = (j + rot_b) & 7U;
+                    const uint32_t sum_b = bank_base + k0;
+                    const uint32_t bank_id = sum_b & 7U;
+                    const uint32_t row = page_row0 + (sum_b >> 3U);
+                    const uint64_t noc0 = get_noc_addr_from_bank_id<true>(bank_id, w_gate_addr + (row * kPageBytes));
+                    noc_async_read_one_packet(noc0, dst_base + (k0 * kPageBytes), kPageBytes);
+                    noc_async_read_one_packet(noc0 + kPageBytes, dst_base + ((k0 + 8U) * kPageBytes), kPageBytes);
+                }
+            } else {
+                for (uint32_t j = 0U; j < KB; ++j) {
+                    const uint32_t k_local = (j + rot < KB) ? (j + rot) : (j + rot - KB);
+                    noc_async_read_one_packet(
+                        w_gate_acc.get_noc_addr(block_page + k_local), dst_base + (k_local * kPageBytes), kPageBytes);
+                }
             }
             noc_async_read_barrier();
             cb_push_back(CB_W_GATE, KB);

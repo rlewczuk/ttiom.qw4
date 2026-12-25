@@ -51,6 +51,11 @@ bool is_l1_width_sharded(const Tensor& t) {
            t.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED;
 }
 
+bool is_l1_block_sharded(const Tensor& t) {
+    return t.memory_config().buffer_type() == BufferType::L1 &&
+           t.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED;
+}
+
 std::uint32_t pack_xy(const CoreCoord& phys) {
     return (static_cast<std::uint32_t>(phys.x) << 16U) | (static_cast<std::uint32_t>(phys.y) & 0xFFFFU);
 }
@@ -131,8 +136,71 @@ bool physical_rect_is_monotonic(ttnn::MeshDevice& dev, std::uint32_t rect_w, std
     return true;
 }
 
+struct HShardInfo {
+    bool is_l1 = false;
+    std::uint32_t grid_w = 0;
+    std::uint32_t grid_h = 0;
+    std::uint32_t shard_ht = 0;
+    std::uint32_t shard_wt = 0;
+    std::vector<std::uint32_t> col_x;
+    std::vector<std::uint32_t> row_y;
+};
+
+HShardInfo inspect_h_shard(const Tensor& h, std::uint32_t g, std::uint32_t kt) {
+    HShardInfo info;
+    if (is_dram_interleaved(h)) {
+        return info;
+    }
+    require(
+        is_l1_block_sharded(h) && h.memory_config().shard_spec().has_value(),
+        "h must be DRAM INTERLEAVED or L1 BLOCK_SHARDED");
+    const ShardSpec& spec = *h.memory_config().shard_spec();
+    require(spec.orientation == ShardOrientation::ROW_MAJOR, "h L1 shard orientation must be ROW_MAJOR");
+    require(spec.grid.ranges().size() == 1U, "h L1 shard grid must be a single rectangle");
+    const CoreRange& rect = spec.grid.ranges().front();
+    const std::uint32_t grid_w = static_cast<std::uint32_t>(rect.end_coord.x - rect.start_coord.x + 1U);
+    const std::uint32_t grid_h = static_cast<std::uint32_t>(rect.end_coord.y - rect.start_coord.y + 1U);
+    require(
+        spec.shape[0] >= detail::kBfp4ExpertDownTile && (spec.shape[0] % detail::kBfp4ExpertDownTile) == 0U &&
+            spec.shape[1] >= detail::kBfp4ExpertDownTile && (spec.shape[1] % detail::kBfp4ExpertDownTile) == 0U,
+        "h L1 shard shape must be positive multiples of 32");
+    const std::uint32_t shard_ht = spec.shape[0] / detail::kBfp4ExpertDownTile;
+    const std::uint32_t shard_wt = spec.shape[1] / detail::kBfp4ExpertDownTile;
+    require(grid_h * shard_ht == g, "h L1 shard height * grid_h must equal G");
+    require(grid_w * shard_wt == kt, "h L1 shard width * grid_w must equal K / 32");
+
+    auto* dev = h.device();
+    info.col_x.resize(grid_w);
+    info.row_y.resize(grid_h);
+    for (std::uint32_t sy = 0U; sy < grid_h; ++sy) {
+        for (std::uint32_t sx = 0U; sx < grid_w; ++sx) {
+            const CoreCoord p =
+                dev->worker_core_from_logical_core(CoreCoord{rect.start_coord.x + sx, rect.start_coord.y + sy});
+            if (sy == 0U) {
+                info.col_x[sx] = static_cast<std::uint32_t>(p.x);
+            } else {
+                require(
+                    static_cast<std::uint32_t>(p.x) == info.col_x[sx], "h L1 shard grid physical X must be separable");
+            }
+            if (sx == 0U) {
+                info.row_y[sy] = static_cast<std::uint32_t>(p.y);
+            } else {
+                require(
+                    static_cast<std::uint32_t>(p.y) == info.row_y[sy], "h L1 shard grid physical Y must be separable");
+            }
+        }
+    }
+    info.is_l1 = true;
+    info.grid_w = grid_w;
+    info.grid_h = grid_h;
+    info.shard_ht = shard_ht;
+    info.shard_wt = shard_wt;
+    return info;
+}
+
 struct ValidatedBfp4ExpertDown {
     Bfp4ExpertDownPlan plan;
+    HShardInfo h_info;
     OutLayoutInfo out_info;
     DenseStreamDeviceInfo dev_info;
 };
@@ -156,7 +224,6 @@ ValidatedBfp4ExpertDown validate_bfp4_expert_down_impl(
     }
 
     require(h.dtype() == DataType::BFLOAT16 && h.layout() == Layout::TILE, "h must be BFLOAT16 TILE");
-    require(is_dram_interleaved(h), "h must be DRAM INTERLEAVED");
     require(w.dtype() == DataType::UINT32 && w.layout() == Layout::ROW_MAJOR, "w_down must be UINT32 ROW_MAJOR");
     require(is_dram_interleaved(w), "w_down must be DRAM INTERLEAVED");
     require(idx.dtype() == DataType::UINT16 && idx.layout() == Layout::ROW_MAJOR, "idx must be UINT16 ROW_MAJOR");
@@ -194,6 +261,7 @@ ValidatedBfp4ExpertDown validate_bfp4_expert_down_impl(
     require(ws[3] == kBfp4ExpertDownPageWords, "w_down width must be 144 uint32 words (576 B)");
     require(std::uint64_t{ws[2]} == std::uint64_t{kt} * nt, "w_down page count P must equal (K/32)*(N/32)");
 
+    const HShardInfo h_info = inspect_h_shard(h, g, kt);
     const OutLayoutInfo out_info = inspect_out_layout(out, nt);
 
     require(!buffers_overlap(out, h), "out must not alias h");
@@ -219,7 +287,7 @@ ValidatedBfp4ExpertDown validate_bfp4_expert_down_impl(
         detail::bfp4_expert_down_cb_layout(p.kb, p.g, idx_page_bytes, p.ring_w_slots, p.ring_h_slots);
     require(cb_layout.total() <= dev_info.l1_available_bytes, "circular buffers exceed available L1");
 
-    return ValidatedBfp4ExpertDown{.plan = p, .out_info = out_info, .dev_info = dev_info};
+    return ValidatedBfp4ExpertDown{.plan = p, .h_info = h_info, .out_info = out_info, .dev_info = dev_info};
 }
 
 ProgramDescriptor merge_disjoint_descriptors(ProgramDescriptor a, ProgramDescriptor b) {
@@ -455,6 +523,7 @@ tt::tt_metal::ProgramDescriptor make_bfp4_expert_down_descriptor(
     const ValidatedBfp4ExpertDown v = validate_bfp4_expert_down_impl(h, w_down, idx, out, cfg, live_rows_table);
     auto* dev = h.device();
     const DenseStreamDeviceInfo& dev_info = v.dev_info;
+    const HShardInfo& h_info = v.h_info;
     const OutLayoutInfo& out_info = v.out_info;
     const Bfp4ExpertDownPlan& p = v.plan;
 
@@ -471,6 +540,7 @@ tt::tt_metal::ProgramDescriptor make_bfp4_expert_down_descriptor(
     constexpr std::uint32_t cb_idx_r = tt::CBIndex::c_2;
     constexpr std::uint32_t cb_idx_w = tt::CBIndex::c_3;
     constexpr std::uint32_t cb_meta = tt::CBIndex::c_4;
+    constexpr std::uint32_t cb_w1 = tt::CBIndex::c_5;
     constexpr std::uint32_t cb_out = tt::CBIndex::c_16;
 
     constexpr std::uint32_t sem_ready = 0;
@@ -492,6 +562,7 @@ tt::tt_metal::ProgramDescriptor make_bfp4_expert_down_descriptor(
         });
     };
     add_cb(cb_w, tt::DataFormat::Bfp4_b, cb.w, kBfp4ExpertDownPageBytes);
+    add_cb(cb_w1, tt::DataFormat::Bfp4_b, cb.w1, kBfp4ExpertDownPageBytes);
     add_cb(cb_h, tt::DataFormat::Float16_b, cb.h, detail::kBfp4ExpertDownBf16TileBytes);
     add_cb(cb_idx_r, tt::DataFormat::UInt32, cb.idx_r, cb.idx_r);
     add_cb(cb_idx_w, tt::DataFormat::UInt32, cb.idx_w, cb.idx_w);
@@ -576,15 +647,33 @@ tt::tt_metal::ProgramDescriptor make_bfp4_expert_down_descriptor(
         out_info.is_l1_sharded ? out_info.shard_tiles : 1U,
         static_cast<std::uint32_t>(out_info.shard_cores.size()),
         p.ring_h_slots,
+        h_info.is_l1 ? 1U : 0U,
+        h_info.is_l1 ? h_info.grid_w : 1U,
+        h_info.is_l1 ? h_info.grid_h : 1U,
+        h_info.is_l1 ? h_info.shard_ht : 1U,
+        h_info.is_l1 ? h_info.shard_wt : 1U,
+        cb_w1,
+        p.slot_pages,
+        fast_dram_8b ? 1U : 0U,
+        w_page_bytes,
     };
-    TensorAccessorArgs(*h_buf).append_to(writer.compile_time_args);
+    TensorAccessorArgs(h_info.is_l1 ? *idx_buf : *h_buf).append_to(writer.compile_time_args);
     TensorAccessorArgs(*idx_buf).append_to(writer.compile_time_args);
-    TensorAccessorArgs(out_info.is_l1_sharded ? *h_buf : *out_buf).append_to(writer.compile_time_args);
+    TensorAccessorArgs(out_info.is_l1_sharded ? *idx_buf : *out_buf).append_to(writer.compile_time_args);
     TensorAccessorArgs(*live_buf).append_to(writer.compile_time_args);
+    TensorAccessorArgs(*w_buf).append_to(writer.compile_time_args);
     for (const CoreCoord& c : out_info.shard_cores) {
         writer.compile_time_args.push_back(pack_xy(dev->worker_core_from_logical_core(c)));
     }
-    writer.emplace_common_runtime_args({h_buf, idx_buf, out_buf, live_buf});
+    if (h_info.is_l1) {
+        for (const std::uint32_t cx : h_info.col_x) {
+            writer.compile_time_args.push_back(cx);
+        }
+        for (const std::uint32_t ry : h_info.row_y) {
+            writer.compile_time_args.push_back(ry);
+        }
+    }
+    writer.emplace_common_runtime_args({h_buf, idx_buf, out_buf, live_buf, w_buf});
     writer.config = WriterConfigDescriptor{};
 
     // TRISC: compute (zero runtime args).
@@ -603,6 +692,7 @@ tt::tt_metal::ProgramDescriptor make_bfp4_expert_down_descriptor(
         p.total_cores,
         p.nt,
         p.max_cols_per_core,
+        cb_w1,
     };
     ComputeConfigDescriptor cc{
         .math_fidelity = cfg.fidelity,
