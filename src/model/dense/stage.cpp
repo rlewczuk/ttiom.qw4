@@ -370,6 +370,8 @@ WeightMatmul::WeightMatmul(
                             bo.chunk_config = choice->config;
                         } else {
                             const bool allow_reordered = p.layout.k_order == dense::KOrder::Reordered;
+                            std::optional<tt::tt_metal::MemoryConfig> common_ws_mc;
+                            bool all_width_sharded = true;
                             for (std::size_t bi = 0; bi < kDecodeLiveBuckets.size(); ++bi) {
                                 const std::uint32_t m_live = kDecodeLiveBuckets[bi];
                                 const auto choice = select_dense_stream_choice(
@@ -401,6 +403,18 @@ WeightMatmul::WeightMatmul(
                                     bucket.replicate_x_mc = ops::input_l1_memory_config(choice->plan);
                                     bucket.replicate_x_cores = choice->plan.total_cores;
                                 }
+                                if (!choice->plan.stream_x && choice->plan.split_k == 1U &&
+                                    choice->plan.kt % choice->plan.total_cores == 0U) {
+                                    const tt::tt_metal::MemoryConfig ws_mc =
+                                        ops::input_width_sharded_l1_memory_config(choice->plan);
+                                    if (!common_ws_mc) {
+                                        common_ws_mc = ws_mc;
+                                    } else if (*common_ws_mc != ws_mc) {
+                                        all_width_sharded = false;
+                                    }
+                                } else {
+                                    all_width_sharded = false;
+                                }
                                 bo.decode_buckets[bi] = std::move(bucket);
                             }
                             if (bo.decode_buckets[0].stream_x) {
@@ -413,6 +427,14 @@ WeightMatmul::WeightMatmul(
                                             banks, env.device.compute_with_storage_grid_size(), true),
                                         {dense::kTileDim, p.rows / banks},
                                         tt::tt_metal::ShardOrientation::ROW_MAJOR));
+                                if (!x_mc_) {
+                                    x_mc_ = bo.x_mc;
+                                }
+                            } else if (all_width_sharded && common_ws_mc) {
+                                for (StreamBucket& bucket : bo.decode_buckets) {
+                                    bucket.width_sharded_x = true;
+                                }
+                                bo.x_mc = *common_ws_mc;
                                 if (!x_mc_) {
                                     x_mc_ = bo.x_mc;
                                 }
@@ -649,7 +671,7 @@ void WeightMatmul::run_sharded_binding(
                 throw std::logic_error("qwen4 WeightMatmul: run_sharded is R == 32 only");
             }
             const StreamBucket& bucket = decode_bucket(bo);
-            if (bucket.stream_x && (!bo.x_mc || xs.memory_config() == *bo.x_mc)) {
+            if ((bucket.stream_x || bucket.width_sharded_x) && (!bo.x_mc || xs.memory_config() == *bo.x_mc)) {
                 for (std::size_t i = 0; i < ws.size(); ++i) {
                     ops::dense_stream(xs, ws[i], outs[i], bucket.config);
                 }

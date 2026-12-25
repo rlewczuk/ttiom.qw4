@@ -32,6 +32,10 @@ void kernel_main() {
     const uint32_t cid = get_arg_val<uint32_t>(5);
     const uint32_t n_dsts = get_arg_val<uint32_t>(6);
 
+    if (n_dsts == 0xFFFFU) {
+        return;
+    }
+
     if constexpr (BURST != 0) {
         DeviceZoneScopedN("ds_x_bursts");
         const auto x = TensorAccessor(in0_args, in0_addr, IN0_TILE_BYTES);
@@ -68,8 +72,16 @@ void kernel_main() {
             cb_push_back(CB_IN0, BURST);
         }
     } else {
-        ds_fanout_in0<CB_IN0, KT, IN0_TILE_BYTES, IN0_IS_SHARDED, M_LIVE, SEM_IN0, WRITE_NOC, 11>(
-            in0_addr, cid, n_dsts, 7U);
+        ds_fanout_in0<
+            CB_IN0,
+            KT,
+            IN0_TILE_BYTES,
+            IN0_IS_SHARDED,
+            M_LIVE,
+            SEM_IN0,
+            WRITE_NOC,
+            11,
+            out_args.next_compile_time_args_offset()>(in0_addr, cid, n_dsts, 7U);
     }
 
     if constexpr (OUT_IS_SHARDED == 0) {
@@ -83,5 +95,10 @@ void kernel_main() {
                 cb_pop_front(CB_OUT, 1);
             }
         }
+    }
+
+    if constexpr (IN0_IS_SHARDED == 2U) {
+        noc_async_write_barrier(WRITE_NOC);
+        noc_async_atomic_barrier(WRITE_NOC);
     }
 }

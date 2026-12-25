@@ -31,6 +31,8 @@
 #include "model/dense/dense_stream_table.hpp"
 #include "ops/dense_stream/plan.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gdn_step.hpp"
+#include "ttiom/ops/qsa_out_gate.hpp"
 
 using namespace ttiom::ops;
 using tt::tt_metal::CoreCoord;
@@ -680,6 +682,27 @@ TEST_SUITE("host") {
         DenseStreamConfig q8;
         q8.weight_format = WeightFormat::Q8Code;
         validate_dense_stream_weight_shape(q8, K, N, dev, DataType::BFLOAT8_B, 64, 8 * K);
+    }
+
+    TEST_CASE("input_width_sharded_l1_memory_config matches qsa_out_gate on Direct16c and validates kt divisibility") {
+        const auto dev = p150a_device();
+        DenseStreamConfig cfg;
+        cfg.placement = DenseStreamPlacement::Direct16c;
+        cfg.fidelity = tt::tt_metal::MathFidelity::HiFi2;
+        const auto plan =
+            plan_dense_stream(4096, 2048, dev, cfg, DataType::FLOAT32, DataType::BFLOAT8_B, DataType::BFLOAT16);
+        const auto mc = input_width_sharded_l1_memory_config(plan);
+        CHECK(mc == qsa_out_gate_l1_memory_config(dev));
+        CHECK(mc.buffer_type() == tt::tt_metal::BufferType::L1);
+        CHECK(mc.memory_layout() == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED);
+        REQUIRE(mc.shard_spec().has_value());
+        CHECK(mc.shard_spec()->shape == std::array<std::uint32_t, 2>{32U, 256U});
+        CHECK(mc.shard_spec()->orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+
+        // kt = 8 is not divisible by total_cores = 16.
+        const auto bad_plan =
+            plan_dense_stream(256, 2048, dev, cfg, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16);
+        CHECK_THROWS_AS(input_width_sharded_l1_memory_config(bad_plan), std::invalid_argument);
     }
 }
 
@@ -2156,6 +2179,191 @@ TEST_SUITE("device") {
             ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true);
             ttnn::operations::trace::release_trace(&dev, tid);
             CHECK(same_bits(read_row_major_fp32(out_rep), read_row_major_fp32(out_tr)));
+        }
+    }
+
+    TEST_CASE(
+        "nmajor L1 WIDTH_SHARDED x all-gather matches DRAM x bitwise across m_live, qsa_out_gate, gdn_step, and "
+        "trace") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        const auto head = [](const std::vector<float>& v, std::uint32_t rows, std::uint32_t cols) {
+            return std::vector<float>(v.begin(), v.begin() + std::size_t{rows} * cols);
+        };
+
+        constexpr std::uint32_t K = 4096;
+        constexpr std::uint32_t N = 2048;
+        const auto w_vals = make_random_floats(std::size_t{K} * N, 4100, 0.25F);
+        const Tensor w_inter = upload_tile_tensor(dev, w_vals, K, N, DataType::BFLOAT8_B);
+
+        DenseStreamConfig base_cfg;
+        base_cfg.placement = DenseStreamPlacement::Direct16c;
+        base_cfg.fidelity = MathFidelity::HiFi2;
+        const auto plan_f32 =
+            plan_dense_stream(K, N, info, base_cfg, DataType::FLOAT32, DataType::BFLOAT8_B, DataType::BFLOAT16);
+        const Tensor w_packed = pack_device_weight_nmajor(dev, w_inter, plan_f32);
+        const MemoryConfig ws_mc = input_width_sharded_l1_memory_config(plan_f32);
+        REQUIRE(ws_mc == qsa_out_gate_l1_memory_config(info));
+
+        // 1. Direct bitwise parity vs DRAM x across FP32 (qsa_o) and BF16 (gdn_out) and all 6 decode m_live buckets.
+        for (const DataType x_dt : {DataType::FLOAT32, DataType::BFLOAT16}) {
+            const auto x_vals = make_random_floats(32U * K, x_dt == DataType::FLOAT32 ? 4200U : 4300U, 0.5F);
+            const Tensor x_dram = upload_tile_tensor(dev, x_vals, 32, K, x_dt);
+            const Tensor x_l1 = ttnn::to_memory_config(x_dram, ws_mc);
+
+            for (const std::uint32_t live : {1U, 2U, 3U, 4U, 16U, 32U}) {
+                DenseStreamConfig cfg = base_cfg;
+                cfg.m_live = live;
+                Tensor out_ref =
+                    ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                Tensor out_l1 =
+                    ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                dense_stream(x_dram, w_packed, out_ref, cfg);
+                dense_stream(x_l1, w_packed, out_l1, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(
+                    same_bits(head(read_row_major_fp32(out_l1), live, N), head(read_row_major_fp32(out_ref), live, N)));
+            }
+
+            // Trace replay parity (m_live = 1).
+            DenseStreamConfig cfg1 = base_cfg;
+            cfg1.m_live = 1;
+            Tensor out_ref = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            Tensor out_tr = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            dense_stream(x_dram, w_packed, out_ref, cfg1);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+            dense_stream(x_l1, w_packed, out_tr, cfg1);
+            ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+            ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), true);
+            ttnn::operations::trace::release_trace(&dev, tid);
+            CHECK(same_bits(head(read_row_major_fp32(out_tr), 1, N), head(read_row_major_fp32(out_ref), 1, N)));
+        }
+
+        // 2. End-to-end qsa_out_gate (L1 Direct16c) -> dense_stream vs DRAM qsa_out_gate -> dense_stream.
+        {
+            const Tensor attn =
+                upload_tile_tensor(dev, make_random_floats(32U * K, 4400, 0.5F), 32, K, DataType::FLOAT32);
+            const Tensor gate =
+                upload_tile_tensor(dev, make_random_floats(32U * K, 4401, 0.5F), 32, K, DataType::FLOAT32);
+            Tensor gated_dram = ttnn::zeros(ttnn::Shape({1, 1, 32, K}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            Tensor gated_l1 =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, K}), DataType::FLOAT32, Layout::TILE, std::ref(dev), ws_mc);
+            qsa_out_gate(attn, gate, gated_dram);
+            qsa_out_gate(attn, gate, gated_l1);
+            for (const std::uint32_t live : {1U, 4U}) {
+                DenseStreamConfig cfg = base_cfg;
+                cfg.m_live = live;
+                Tensor out_ref =
+                    ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                Tensor out_l1 =
+                    ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                dense_stream(gated_dram, w_packed, out_ref, cfg);
+                dense_stream(gated_l1, w_packed, out_l1, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(
+                    same_bits(head(read_row_major_fp32(out_l1), live, N), head(read_row_major_fp32(out_ref), live, N)));
+            }
+        }
+
+        // 3. End-to-end gdn_step (L1 Direct16c {32, 256}) -> dense_stream vs DRAM gdn_step -> dense_stream.
+        {
+            constexpr int Hk = 16;
+            constexpr int Hv = 32;  // Hv * 128 = 4096 = K
+            constexpr std::uint32_t C = (2 * Hk + Hv) * 128;
+            const Tensor qkv =
+                upload_tile_tensor(dev, make_random_floats(32U * C, 4500, 0.25F), 32, C, DataType::BFLOAT16);
+            const Tensor g =
+                upload_tile_tensor(dev, make_random_floats(32U * Hv, 4501, 0.1F), 32, Hv, DataType::FLOAT32);
+            const Tensor beta =
+                upload_tile_tensor(dev, make_random_floats(32U * Hv, 4502, 0.1F), 32, Hv, DataType::FLOAT32);
+            const TensorSpec conv_w_spec(
+                ttnn::Shape({1, 1, 4, C}),
+                TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+            const Tensor conv_w = Tensor::from_vector(make_random_floats(4U * C, 4503, 0.2F), conv_w_spec, &dev);
+            const auto part_words = gdn_step_table(std::array<GdnPart, 1>{GdnPart{0, 0, 4, 0}}, 1);
+            const TensorSpec parts_spec(
+                ttnn::Shape({1, 1, 1, static_cast<std::uint32_t>(kGdnTableWords)}),
+                TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+            const Tensor parts =
+                Tensor::from_vector(std::vector<std::uint32_t>(part_words.begin(), part_words.end()), parts_spec, &dev);
+            const Tensor state_a =
+                ttnn::zeros(ttnn::Shape({1, Hv, 128, 128}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            const Tensor state_b =
+                ttnn::zeros(ttnn::Shape({1, Hv, 128, 128}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            const Tensor conv_state_a =
+                ttnn::zeros(ttnn::Shape({1, 1, 3, C}), DataType::FLOAT32, Layout::ROW_MAJOR, std::ref(dev));
+            const Tensor conv_state_b =
+                ttnn::zeros(ttnn::Shape({1, 1, 3, C}), DataType::FLOAT32, Layout::ROW_MAJOR, std::ref(dev));
+            const Tensor z =
+                upload_tile_tensor(dev, make_random_floats(32U * K, 4504, 0.5F), 32, K, DataType::BFLOAT16);
+            const TensorSpec norm_w_spec(
+                ttnn::Shape({128}), TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), MemoryConfig{}));
+            const Tensor norm_w = ttnn::typecast(
+                Tensor::from_vector(
+                    make_random_floats(128, 4505, 0.5F),
+                    TensorSpec(
+                        ttnn::Shape({128}), TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), MemoryConfig{})),
+                    &dev),
+                DataType::BFLOAT16);
+            (void)norm_w_spec;
+
+            Tensor normed_dram =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, K}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            Tensor normed_l1 =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, K}), DataType::BFLOAT16, Layout::TILE, std::ref(dev), ws_mc);
+            const GdnNorm norm{.z = z, .weight = norm_w, .eps = 1e-6F};
+            gdn_step(qkv, GdnDecay{.g = g, .beta = beta}, conv_w, parts, state_a, conv_state_a, normed_dram, Hk, norm);
+            gdn_step(qkv, GdnDecay{.g = g, .beta = beta}, conv_w, parts, state_b, conv_state_b, normed_l1, Hk, norm);
+
+            for (const std::uint32_t live : {1U, 4U}) {
+                DenseStreamConfig cfg = base_cfg;
+                cfg.m_live = live;
+                Tensor out_ref =
+                    ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                Tensor out_l1 =
+                    ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+                dense_stream(normed_dram, w_packed, out_ref, cfg);
+                dense_stream(normed_l1, w_packed, out_l1, cfg);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+                CHECK(
+                    same_bits(head(read_row_major_fp32(out_l1), live, N), head(read_row_major_fp32(out_ref), live, N)));
+            }
+        }
+
+        // 4. Validation error cases: wrong shard shape, wrong shard grid, split_k > 1 with WIDTH_SHARDED L1 x.
+        {
+            const Tensor out = ttnn::zeros(ttnn::Shape({1, 1, 32, N}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            // Wrong shard shape (8 cores x 512 instead of 16 cores x 256).
+            const MemoryConfig bad_shape_mc(
+                tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED,
+                BufferType::L1,
+                tt::tt_metal::ShardSpec(
+                    tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange({0, 0}, {7, 0})),
+                    {32U, 512U},
+                    tt::tt_metal::ShardOrientation::ROW_MAJOR));
+            const Tensor x_bad_shape =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, K}), DataType::BFLOAT16, Layout::TILE, std::ref(dev), bad_shape_mc);
+            CHECK_THROWS_AS(dense_stream(x_bad_shape, w_packed, out, base_cfg), std::invalid_argument);
+
+            // Wrong shard grid (16-core rectangle {0,0}-{3,3} instead of Direct16c).
+            const MemoryConfig bad_grid_mc(
+                tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED,
+                BufferType::L1,
+                tt::tt_metal::ShardSpec(
+                    tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange({0, 0}, {3, 3})),
+                    {32U, 256U},
+                    tt::tt_metal::ShardOrientation::ROW_MAJOR));
+            const Tensor x_bad_grid =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, K}), DataType::BFLOAT16, Layout::TILE, std::ref(dev), bad_grid_mc);
+            CHECK_THROWS_AS(dense_stream(x_bad_grid, w_packed, out, base_cfg), std::invalid_argument);
+
+            // split_k > 1 rejects WIDTH_SHARDED L1 x.
+            const Tensor x_ws =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, K}), DataType::BFLOAT16, Layout::TILE, std::ref(dev), ws_mc);
+            DenseStreamConfig split_cfg = base_cfg;
+            split_cfg.split_k = 2;
+            CHECK_THROWS_AS(dense_stream(x_ws, w_packed, out, split_cfg), std::invalid_argument);
         }
     }
 }

@@ -266,7 +266,7 @@ struct DenseStreamUnpackDeviceOperation {
             const DenseStreamPlan& p = *plan_holder;
             const std::uint32_t w_tile = detail::dense_stream_tile_bytes(args.packed.dtype());
             const std::uint32_t chunk_tiles = std::min<std::uint32_t>(p.kt, 32U);
-            const CoreRangeSet worker_crs = detail::cores_to_range_set(p.cores);
+            const CoreRangeSet worker_crs = detail::cores_to_range_set(p.cores).merge_ranges();
 
             ProgramDescriptor desc;
             desc.cbs.push_back(CBDescriptor{
@@ -462,12 +462,17 @@ struct DenseStreamDeviceOperation {
                 *dev, attrs.k, attrs.n, attrs.config(), args.x.dtype(), args.w.dtype(), out.dtype(), attrs.rows);
             const DenseStreamPlan& p = *plan_holder;
 
-            const CoreRangeSet worker_crs = detail::cores_to_range_set(p.cores);
+            const CoreRangeSet worker_crs = detail::cores_to_range_set(p.cores).merge_ranges();
             const bool in0_sharded = is_l1_height_sharded(args.x);
             const bool stream_x = p.stream_x && !in0_sharded;
+            const bool in0_width_sharded = !in0_sharded && !stream_x && is_l1_width_sharded(args.x);
+            const std::uint32_t in0_sharded_mode = in0_sharded ? 1U : (in0_width_sharded ? 2U : 0U);
             const bool out_sharded = is_l1_width_sharded(out);
             const bool is_rotating = (p.layout == DenseStreamLayout::RotatingBank);
             const bool is_splitk = (p.split_k > 1U);
+            const bool use_bbox =
+                in0_width_sharded && !is_splitk && !is_rotating && !out_sharded && worker_crs.ranges().size() > 1U;
+            const CoreRangeSet kernel_crs = use_bbox ? CoreRangeSet(worker_crs.bounding_box()) : worker_crs;
             const bool use_part = is_rotating && (p.cols_per_worker > 4);
             const bool use_accum_part =
                 !is_rotating && !is_splitk && p.accum_k_block > 0 && (p.kt / p.accum_k_block > 1U);
@@ -536,7 +541,7 @@ struct DenseStreamDeviceOperation {
             // NCRISC weight reader.
             KernelDescriptor reader;
             reader.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            reader.core_ranges = worker_crs;
+            reader.core_ranges = kernel_crs;
             if (is_splitk) {
                 reader.kernel_source = dense_stream_kernels::splitk_reader;
                 reader.compile_time_args = {kCbW, p.kt, w_tile, p.reader_noc, p.blk_k};
@@ -564,7 +569,7 @@ struct DenseStreamDeviceOperation {
             // BRISC activation fanout + partial/output writer.
             KernelDescriptor writer;
             writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            writer.core_ranges = worker_crs;
+            writer.core_ranges = kernel_crs;
             if (is_splitk) {
                 writer.kernel_source =
                     std::string(dense_stream_kernels::writer_common) + "\n" + dense_stream_kernels::splitk_writer;
@@ -592,7 +597,7 @@ struct DenseStreamDeviceOperation {
                     p.kt,
                     x_tile,
                     out_tile,
-                    in0_sharded ? 1U : 0U,
+                    in0_sharded_mode,
                     out_sharded ? 1U : 0U,
                     p.m_live,
                     kSemIn0,
@@ -601,6 +606,15 @@ struct DenseStreamDeviceOperation {
             }
             TensorAccessorArgs(*args.x.buffer()).append_to(writer.compile_time_args);
             TensorAccessorArgs(*out.buffer()).append_to(writer.compile_time_args);
+            if (in0_width_sharded) {
+                const auto rm_cores = corerange_to_cores(args.x.memory_config().shard_spec()->grid, std::nullopt, true);
+                writer.compile_time_args.push_back(p.total_cores);
+                for (std::uint32_t s = 0; s < p.total_cores; ++s) {
+                    const CoreCoord pxy = dev->worker_core_from_logical_core(rm_cores[s]);
+                    writer.compile_time_args.push_back(
+                        (static_cast<std::uint32_t>(pxy.x) << 16U) | static_cast<std::uint32_t>(pxy.y));
+                }
+            }
             writer.config = DataMovementConfigDescriptor{
                 .processor = DataMovementProcessor::RISCV_0,
                 .noc = kernel_noc(p.writer_noc),
@@ -609,7 +623,7 @@ struct DenseStreamDeviceOperation {
             // TRISC: matmul compute.
             KernelDescriptor compute;
             compute.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
-            compute.core_ranges = worker_crs;
+            compute.core_ranges = kernel_crs;
             ComputeConfigDescriptor cc{
                 .math_fidelity = p.fidelity,
                 .fp32_dest_acc_en = true,
@@ -653,6 +667,7 @@ struct DenseStreamDeviceOperation {
                 phys[i] = dev->worker_core_from_logical_core(p.cores[i]);
             }
             auto tree = build_fanout_tree(p.total_cores);
+            std::vector<std::uint32_t> shard_id(p.total_cores, 0U);
             if (stream_x) {
                 // Four workers share each legacy start. The first gathers X and signals the other three.
                 for (std::uint32_t i = 0; i < p.total_cores; i += 4) {
@@ -660,6 +675,16 @@ struct DenseStreamDeviceOperation {
                     for (auto j = i + 1; j < i + 4; ++j) {
                         tree[j] = {i};
                     }
+                }
+            } else if (in0_width_sharded) {
+                const auto rm_cores = corerange_to_cores(args.x.memory_config().shard_spec()->grid, std::nullopt, true);
+                for (std::uint32_t cid = 0; cid < p.total_cores; ++cid) {
+                    const auto it = std::find(rm_cores.begin(), rm_cores.end(), p.cores[cid]);
+                    if (it == rm_cores.end()) {
+                        throw std::logic_error("dense_stream: worker core missing from L1 WIDTH_SHARDED x grid");
+                    }
+                    shard_id[cid] = static_cast<std::uint32_t>(it - rm_cores.begin());
+                    tree[cid].clear();
                 }
             }
 
@@ -733,8 +758,10 @@ struct DenseStreamDeviceOperation {
                     w_args.emplace_back(ns);
                     w_args.emplace_back(ne);
                     w_args.emplace_back(p.core_out_tile_base[cid]);
-                    w_args.emplace_back(stream_x ? p.core_k_start[cid] : cid);
-                    w_args.emplace_back(static_cast<std::uint32_t>(tree[cid].size()));
+                    w_args.emplace_back(stream_x ? p.core_k_start[cid] : (in0_width_sharded ? shard_id[cid] : cid));
+                    w_args.emplace_back(
+                        in0_width_sharded ? (p.total_cores > 0U ? p.total_cores - 1U : 0U)
+                                          : static_cast<std::uint32_t>(tree[cid].size()));
                     for (const std::uint32_t dst_id : tree[cid]) {
                         w_args.emplace_back(static_cast<std::uint32_t>(phys[dst_id].x));
                         w_args.emplace_back(static_cast<std::uint32_t>(phys[dst_id].y));
@@ -742,6 +769,15 @@ struct DenseStreamDeviceOperation {
                     writer.emplace_runtime_args(c, w_args);
                     compute.runtime_args.emplace_back(
                         c, KernelDescriptor::CoreRuntimeArgs{ne - ns, p.core_k_start[cid]});
+                }
+            }
+
+            if (use_bbox) {
+                const CoreRangeSet idle_crs = kernel_crs.subtract(worker_crs);
+                for (const CoreCoord& ic : corerange_to_cores(idle_crs)) {
+                    reader.emplace_runtime_args(ic, {0U, 0U, 0U, 0U, 0U});
+                    writer.emplace_runtime_args(ic, {0U, 0U, 0U, 0U, 0U, 0U, 0xFFFFU});
+                    compute.runtime_args.emplace_back(ic, KernelDescriptor::CoreRuntimeArgs{0U, 0xFFFFU});
                 }
             }
 
@@ -853,6 +889,15 @@ struct DenseStreamDeviceOperation {
                     ShardOrientation::ROW_MAJOR));
             if (x_shape[-2] != 32 || args.x.memory_config() != norm) {
                 throw std::invalid_argument("dense_stream: expected eight row-major 32x512 norm shards");
+            }
+        } else if (!plan.stream_x && plan.split_k == 1U && is_l1_width_sharded(args.x)) {
+            if (plan.kt % plan.total_cores != 0U ||
+                args.x.memory_config() != input_width_sharded_l1_memory_config(plan)) {
+                throw std::invalid_argument(
+                    "dense_stream: L1 WIDTH_SHARDED x must match input_width_sharded_l1_memory_config(plan)");
+            }
+            if (x_shape[-2] < plan.m_live || x_shape[-2] > detail::kDenseStreamTile) {
+                throw std::invalid_argument("dense_stream: L1 WIDTH_SHARDED x rows must be in [m_live, 32]");
             }
         } else if (args.x.memory_config() == input_l1_memory_config(plan)) {
             if (x_shape[-2] != plan.total_cores * detail::kDenseStreamTile) {

@@ -179,8 +179,10 @@ void validate_dense_stream_weight_shape(
 tt::tt_metal::MemoryConfig weight_memory_config(const DenseStreamPlan& plan, ttnn::MeshDevice& dev);
 
 // For stream_x plans, x may also be a 32x4096 tiled L1 tensor with eight row-major 32x512 width shards.
-// Optional zero-copy L1-sharded memory configs for x (HEIGHT_SHARDED replicated) and out (WIDTH_SHARDED).
+// Optional zero-copy L1-sharded memory configs for x (HEIGHT_SHARDED replicated or WIDTH_SHARDED across plan.cores)
+// and out (WIDTH_SHARDED).
 tt::tt_metal::MemoryConfig input_l1_memory_config(const DenseStreamPlan& plan);
+tt::tt_metal::MemoryConfig input_width_sharded_l1_memory_config(const DenseStreamPlan& plan);
 tt::tt_metal::MemoryConfig output_l1_memory_config(const DenseStreamPlan& plan);
 
 // In-place host tile packers (cycle-following permutation, 1-tile scratch + visited bitset).

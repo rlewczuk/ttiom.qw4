@@ -421,7 +421,19 @@ public:
             gate_ = scratch(env, kQ, f32);
             q_normed_ = scratch(env, kQ, att_dt_);
             attn_ = scratch(env, kQ, att_dt_);
-            gated_ = scratch(env, kQ, att_dt_);
+            if (fused_4d_ && o_mm_->is_sharded()) {
+                const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(d);
+                if (info.banks == 8U && o_mm_->x_memory_config() == ops::qsa_out_gate_l1_memory_config(info)) {
+                    gated_sharded_ = true;
+                }
+            }
+            gated_ = gated_sharded_ ? ttnn::zeros(
+                                          ttnn::Shape({1, 1, R_, kQ}),
+                                          att_dt_,
+                                          ttnn::Layout::TILE,
+                                          std::ref(d),
+                                          o_mm_->x_memory_config())
+                                    : scratch(env, kQ, att_dt_);
         }
         k_ = scratch(env, kKv, f32);
         if (!qsa_fused_decode_) {
@@ -714,7 +726,11 @@ public:
                 qh_, state_.k(i), state_.v(i), picks_, t.tensor(kListTails), kScale, attn_, live_rows);
             env_.point("qsa.attn", layer, attn_);
             ops::qsa_out_gate(attn_, gate_, gated_, {}, live_rows);
-            env_.point("qsa.gated", layer, gated_);
+            if (env_.shape.points != nullptr) {
+                ttnn::Tensor gated_probe =
+                    gated_sharded_ ? ttnn::to_memory_config(gated_, tt::tt_metal::MemoryConfig{}) : gated_;
+                env_.point("qsa.gated", layer, gated_probe);
+            }
         } else {
             if (!list_) {
                 list_ =
@@ -732,7 +748,11 @@ public:
             mul(attn_, gate_, gated_);
             env_.point("qsa.gated", layer, gated_);
         }
-        o_mm_->run(layer, gated_, env_.weight(layer, w + "o_proj.weight"), b.attn_y);
+        if (gated_sharded_) {
+            o_mm_->run_sharded(layer, gated_, env_.weight(layer, w + "o_proj.weight"), b.attn_y);
+        } else {
+            o_mm_->run(layer, gated_, env_.weight(layer, w + "o_proj.weight"), b.attn_y);
+        }
     }
 
     void run_kv_only(int layer) {
@@ -1154,6 +1174,7 @@ private:
     bool score_fp32_ = false;  // fused 4C decode with qwen4.qsa.score_fp32: FP32 score buffer and qsa_scan
     bool qsa_packed_ = false;
     bool qsa_fused_decode_ = false;
+    bool gated_sharded_ = false;
     ttnn::DataType att_dt_, ix_dt_;
     float eps_;
     ttnn::ComputeKernelConfig hifi4_, score_;

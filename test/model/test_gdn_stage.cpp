@@ -56,6 +56,7 @@
 #include "ttiom/loader/io.hpp"
 #include "ttiom/ops/gdn_proj.hpp"
 #include "ttiom/ops/q8_code_matmul.hpp"
+#include "ttiom/ops/qsa_out_gate.hpp"
 #include "model/dense/dense_stream_table.hpp"
 #include "model/dense/dram_sharded_table.hpp"
 #include "model/dense/gdn.hpp"
@@ -2577,6 +2578,108 @@ TEST_SUITE("stage") {
                 CAPTURE(pt);
                 CHECK(bitwise(l1_out.at(pt), dram_out.at(pt)));
             }
+        }
+    }
+
+    TEST_CASE(
+        "WeightMatmul: BankOrder bfp8_b Direct16c exposes WIDTH_SHARDED L1 x_memory_config and run_sharded parity") {
+        const ttiom::GgufSet& gguf = fixture().gguf();
+        const auto info = ttiom::ops::dense_stream_device_info(device());
+        const auto expected_mc = ttiom::ops::qsa_out_gate_l1_memory_config(info);
+
+        ttiom::dense::Config cfg;
+        cfg.context_length = 4096;
+        cfg.chunk_tokens = 128;
+        cfg.sessions = 1;
+        cfg.gdn_fuse = "proj,gates,norm";
+        cfg.qsa_fused = true;
+        cfg.dense_stream = true;
+        cfg.dense_lossy = "gdn_out,qsa_o";
+        cfg.dense_lossy_fidelity = "gdn_out=hifi2,qsa_o=hifi2";
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{0, 3};  // layer 0 = GDN, layer 3 = QSA
+        ropts.top = false;
+        ropts.allocate_state = false;
+        q::Recipe rec(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+        ttiom::dense::MemoryReport rep;
+        const ttiom::dense::Context ctx{.device = device(), .gguf = &gguf};
+        rec.load(ctx, rep);
+
+        ttiom::dense::ShapeEnv senv{.device = device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
+        auto prog = rec.program(senv);
+        q::StepTables tables(device(), t::kDecodeR);
+        q::StageEnv env{
+            .device = device(),
+            .args = rec.args(),
+            .weights = rec.weights(),
+            .options = rec.options(),
+            .buffers = prog->buffers(),
+            .tables = tables,
+            .R = t::kDecodeR,
+            .precision = rec.precision(),
+            .shape = senv,
+            .state = rec.session_state(),
+            .gr_fused = true,
+            .qsa_fused = true,
+            .gdn_fuse = q::GdnFuse{.proj = true, .gates = true, .norm = true}};
+
+        const q::WeightMatmul gdn_out_mm(
+            env,
+            "linear_attn.out_proj.weight",
+            &env.weight(0, "linear_attn.out_proj.weight"),
+            tt::tt_metal::MathFidelity::HiFi4,
+            ttnn::DataType::FLOAT32,
+            ttnn::DataType::BFLOAT16);
+        REQUIRE(gdn_out_mm.is_sharded());
+        CHECK(gdn_out_mm.x_memory_config() == expected_mc);
+
+        const q::WeightMatmul qsa_o_mm(
+            env,
+            "self_attn.o_proj.weight",
+            &env.weight(3, "self_attn.o_proj.weight"),
+            tt::tt_metal::MathFidelity::HiFi4,
+            ttnn::DataType::FLOAT32,
+            ttnn::DataType::FLOAT32);
+        REQUIRE(qsa_o_mm.is_sharded());
+        CHECK(qsa_o_mm.x_memory_config() == expected_mc);
+
+        // Verify bitwise parity between run (DRAM) and run_sharded (L1 WIDTH_SHARDED) across M_live = 1..4.
+        std::mt19937 rng(4600);
+        std::normal_distribution<float> dist(0.0f, 0.25f);
+        std::vector<float> x_vals(32U * 4096U);
+        std::vector<bfloat16> x_bf16_vals(32U * 4096U);
+        for (std::size_t i = 0; i < x_vals.size(); ++i) {
+            x_vals[i] = dist(rng);
+            x_bf16_vals[i] = bfloat16(x_vals[i]);
+        }
+        const ttnn::Tensor x_f32_dram = ttnn::Tensor::from_vector(
+            x_vals, q::spec(ttnn::Shape({1, 1, 32, 4096}), ttnn::DataType::FLOAT32), &device());
+        const ttnn::Tensor x_bf16_dram = ttnn::Tensor::from_vector(
+            x_bf16_vals, q::spec(ttnn::Shape({1, 1, 32, 4096}), ttnn::DataType::BFLOAT16), &device());
+        const ttnn::Tensor x_f32_l1 = ttnn::to_memory_config(x_f32_dram, expected_mc);
+        const ttnn::Tensor x_bf16_l1 = ttnn::to_memory_config(x_bf16_dram, expected_mc);
+
+        for (const int m : {1, 2, 3, 4}) {
+            senv.rows = m;
+            ttnn::Tensor y_ref = q::scratch(env, 2048, ttnn::DataType::FLOAT32);
+            ttnn::Tensor y_l1 = q::scratch(env, 2048, ttnn::DataType::FLOAT32);
+            gdn_out_mm.run(0, x_bf16_dram, env.weight(0, "linear_attn.out_proj.weight"), y_ref);
+            gdn_out_mm.run_sharded(0, x_bf16_l1, env.weight(0, "linear_attn.out_proj.weight"), y_l1);
+            finish();
+            auto ref_v = t::read_floats(y_ref);
+            auto l1_v = t::read_floats(y_l1);
+            ref_v.resize(static_cast<std::size_t>(m) * 2048U);
+            l1_v.resize(static_cast<std::size_t>(m) * 2048U);
+            CHECK(bitwise(l1_v, ref_v));
+
+            qsa_o_mm.run(3, x_f32_dram, env.weight(3, "self_attn.o_proj.weight"), y_ref);
+            qsa_o_mm.run_sharded(3, x_f32_l1, env.weight(3, "self_attn.o_proj.weight"), y_l1);
+            finish();
+            ref_v = t::read_floats(y_ref);
+            l1_v = t::read_floats(y_l1);
+            ref_v.resize(static_cast<std::size_t>(m) * 2048U);
+            l1_v.resize(static_cast<std::size_t>(m) * 2048U);
+            CHECK(bitwise(l1_v, ref_v));
         }
     }
 }  // TEST_SUITE

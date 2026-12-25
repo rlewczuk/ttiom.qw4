@@ -3,10 +3,16 @@
 // nmajor_writer.cpp and splitk_writer.cpp).
 
 #include <cstdint>
+#include <utility>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "api/tensor/tensor_accessor.h"
+
+template <uint32_t Offset, uint32_t... Is>
+FORCE_INLINE void ds_load_ct_u32(uint32_t* dst, std::integer_sequence<uint32_t, Is...>) {
+    ((dst[Is] = get_compile_time_arg_val(Offset + Is)), ...);
+}
 
 // Loads the KT activation tiles into CB_IN0 (core 0 reads DRAM, compacting live rows when M_LIVE <= 4; peers wait
 // on SEM_IN0), fans the payload out through the caller's 2-level destination list, and scatters the compact live
@@ -19,7 +25,8 @@ template <
     uint32_t M_LIVE,
     uint32_t SEM_IN0,
     uint32_t WRITE_NOC,
-    uint32_t IN0_ARGS_OFFSET>
+    uint32_t IN0_ARGS_OFFSET,
+    uint32_t PEER_CT_OFFSET = 0>
 FORCE_INLINE void ds_fanout_in0(uint32_t in0_addr, uint32_t cid, uint32_t n_dsts, uint32_t dst_base) {
     DeviceZoneScopedN("ds_in0_fanout");
     cb_reserve_back(CB_IN0, KT);
@@ -97,6 +104,82 @@ FORCE_INLINE void ds_fanout_in0(uint32_t in0_addr, uint32_t cid, uint32_t n_dsts
             for (uint32_t w = 0; w < LIVE_WORDS; ++w) {
                 base[F1_W + w] = base[FACE_STRIDE_W + w];
             }
+        }
+    } else if constexpr (IN0_IS_SHARDED == 2) {
+        const uint32_t cb0_base = get_write_ptr(CB_IN0);
+        constexpr uint32_t N_CORES = get_compile_time_arg_val(PEER_CT_OFFSET);
+        constexpr uint32_t SHARD_TILES = KT / N_CORES;
+        constexpr uint32_t SHARD_BYTES = SHARD_TILES * IN0_TILE_BYTES;
+        const uint32_t my_dst = cb0_base + cid * SHARD_BYTES;
+        constexpr uint32_t FACE_BYTES = IN0_TILE_BYTES / 4U;
+        constexpr uint32_t ROW_BYTES = FACE_BYTES / 16U;
+        constexpr uint32_t LIVE_BYTES = M_LIVE * ROW_BYTES;
+        constexpr uint32_t LIVE_SPAN = FACE_BYTES + LIVE_BYTES;
+        const uint32_t sem0_addr = get_semaphore(SEM_IN0);
+        volatile tt_l1_ptr uint32_t* sem0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem0_addr);
+
+        uint32_t peers[N_CORES];
+        ds_load_ct_u32<PEER_CT_OFFSET + 1U>(peers, std::make_integer_sequence<uint32_t, N_CORES>{});
+
+        // Copy local shard to our own CB_IN0 slot first and barrier so it is ready for compute, then send to peers
+        // in staggered ring order and wait only for incoming peer shards before pushing CB_IN0 (outgoing write ACKs
+        // overlap with compute and are drained by noc_async_write_barrier before writer exit).
+        {
+            const uint32_t self_packed = peers[cid];
+            const uint32_t sx = self_packed >> 16U;
+            const uint32_t sy = self_packed & 0xFFFFU;
+            if constexpr (M_LIVE <= 4U && IN0_TILE_BYTES <= 2048U) {
+                noc_async_write_one_packet_set_state(get_noc_addr(sx, sy, 0), LIVE_SPAN, WRITE_NOC);
+                for (uint32_t t = 0; t < SHARD_TILES; ++t) {
+                    const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
+                    const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
+                    noc_async_write_one_packet_with_state(src, dst, WRITE_NOC);
+                }
+            } else if constexpr (M_LIVE <= 4U) {
+                noc_async_write_one_packet_set_state(get_noc_addr(sx, sy, 0), LIVE_BYTES, WRITE_NOC);
+                for (uint32_t t = 0; t < SHARD_TILES; ++t) {
+                    const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
+                    const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
+                    noc_async_write_one_packet_with_state(src, dst, WRITE_NOC);
+                    noc_async_write_one_packet_with_state(src + FACE_BYTES, dst + FACE_BYTES, WRITE_NOC);
+                }
+            } else {
+                noc_async_write(in0_addr, get_noc_addr(sx, sy, my_dst), SHARD_BYTES, WRITE_NOC);
+            }
+            noc_async_write_barrier(WRITE_NOC);
+        }
+
+        for (uint32_t step = 1U; step < N_CORES; ++step) {
+            uint32_t dst_id = cid + step;
+            if (dst_id >= N_CORES) {
+                dst_id -= N_CORES;
+            }
+            const uint32_t packed = peers[dst_id];
+            const uint32_t dx = packed >> 16U;
+            const uint32_t dy = packed & 0xFFFFU;
+            if constexpr (M_LIVE <= 4U && IN0_TILE_BYTES <= 2048U) {
+                noc_async_write_one_packet_set_state(get_noc_addr(dx, dy, 0), LIVE_SPAN, WRITE_NOC);
+                for (uint32_t t = 0; t < SHARD_TILES; ++t) {
+                    const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
+                    const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
+                    noc_async_write_one_packet_with_state(src, dst, WRITE_NOC);
+                }
+            } else if constexpr (M_LIVE <= 4U) {
+                noc_async_write_one_packet_set_state(get_noc_addr(dx, dy, 0), LIVE_BYTES, WRITE_NOC);
+                for (uint32_t t = 0; t < SHARD_TILES; ++t) {
+                    const uint32_t src = in0_addr + t * IN0_TILE_BYTES;
+                    const uint32_t dst = my_dst + t * IN0_TILE_BYTES;
+                    noc_async_write_one_packet_with_state(src, dst, WRITE_NOC);
+                    noc_async_write_one_packet_with_state(src + FACE_BYTES, dst + FACE_BYTES, WRITE_NOC);
+                }
+            } else {
+                noc_async_write(in0_addr, get_noc_addr(dx, dy, my_dst), SHARD_BYTES, WRITE_NOC);
+            }
+            noc_semaphore_inc(get_noc_addr(dx, dy, sem0_addr), 1, WRITE_NOC);
+        }
+        if constexpr (N_CORES > 1U) {
+            noc_semaphore_wait_min(sem0, N_CORES - 1U);
+            noc_semaphore_set(sem0, 0);
         }
     }
     cb_push_back(CB_IN0, KT);

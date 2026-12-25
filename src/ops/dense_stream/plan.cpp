@@ -725,6 +725,21 @@ MemoryConfig input_l1_memory_config(const DenseStreamPlan& plan) {
             detail::cores_to_range_set(plan.cores), {detail::kDenseStreamTile, plan.k}, ShardOrientation::ROW_MAJOR));
 }
 
+MemoryConfig input_width_sharded_l1_memory_config(const DenseStreamPlan& plan) {
+    if (plan.total_cores == 0 || plan.kt % plan.total_cores != 0) {
+        throw std::invalid_argument(
+            "dense_stream: input_width_sharded_l1_memory_config requires kt to be divisible by total_cores");
+    }
+    const std::uint32_t k_per_core = (plan.kt / plan.total_cores) * detail::kDenseStreamTile;
+    return MemoryConfig(
+        TensorMemoryLayout::WIDTH_SHARDED,
+        BufferType::L1,
+        ShardSpec(
+            detail::cores_to_range_set(plan.cores).merge_ranges(),
+            {detail::kDenseStreamTile, k_per_core},
+            ShardOrientation::ROW_MAJOR));
+}
+
 MemoryConfig output_l1_memory_config(const DenseStreamPlan& plan) {
     if (plan.nt % plan.total_cores != 0) {
         throw std::invalid_argument("dense_stream: output_l1_memory_config requires nt to be divisible by total_cores");

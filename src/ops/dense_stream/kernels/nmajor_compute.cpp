@@ -28,6 +28,10 @@ void kernel_main() {
     const uint32_t start = get_arg_val<uint32_t>(1);
     const uint32_t n_cnt = get_arg_val<uint32_t>(0);
 
+    if (n_cnt == 0U && start == 0xFFFFU) {
+        return;
+    }
+
     compute_kernel_hw_startup(CB_W, CB_IN0, CB_OUT);
     matmul_init(CB_IN0, CB_W, 0);
     constexpr bool STREAM_X = get_compile_time_arg_val(8);
