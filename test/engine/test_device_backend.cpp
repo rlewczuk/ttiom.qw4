@@ -1645,5 +1645,18 @@ TEST_SUITE("device") {
         CHECK(id_port.find("card_profile_sha256") == std::string::npos);
         CHECK(id_port.find("card_hessian_sha256") == std::string::npos);
         CHECK(id_port.ends_with("\nmoe_fused_experts=0"));
+
+        // bfp4_native Card Files include moe_fused_experts and isolate Prompt Cache entries between false and true.
+        const std::string id_card_unfused = ttiom::engine::kv_identity(
+            card_a, ttiom::moe::DeviceMode::bfp4_native, nullptr, true, false, false, "", false);
+        const std::string id_card_fused = ttiom::engine::kv_identity(
+            card_a, ttiom::moe::DeviceMode::bfp4_native, nullptr, true, false, false, "", true);
+        CHECK(id_card_unfused.find("\ndevice_form=bfp4_native\n") != std::string::npos);
+        CHECK(id_card_unfused.find("\nmoe_fused_experts=0\n") != std::string::npos);
+        CHECK(id_card_fused.find("\nmoe_fused_experts=1\n") != std::string::npos);
+        CHECK(id_card_unfused != id_card_fused);
+        check_store_namespace_isolation(
+            ttiom::engine::detail::prompt_cache_ns(id_card_unfused, "", 2),
+            ttiom::engine::detail::prompt_cache_ns(id_card_fused, "", 2));
     }
 }

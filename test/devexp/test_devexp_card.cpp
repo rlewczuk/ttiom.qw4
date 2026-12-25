@@ -3,22 +3,36 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <random>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include <tt-metalium/distributed.hpp>
+#include <ttnn/operations/copy/typecast/typecast.hpp>
+#include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/eltwise/binary/binary.hpp>
+#include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
+#include "devexp/tables.hpp"
 #include "device_fixture.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
+#include "ttiom/ops/bfp4_expert_down.hpp"
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
+#include "ttiom/ops/slot_sum.hpp"
 
 namespace {
 
@@ -281,6 +295,466 @@ TEST_SUITE("device") {
             const double err = rel_l2(got, ref);
             CAPTURE(err);
             CHECK(err <= 5e-3);
+        }
+    }
+
+    TEST_CASE("devexp card: fused bfp4_b compact G in {8..128} x M_live in {1..4}, scan/prefill parity, shared guard") {
+        ttnn::MeshDevice& dev = test::dense::device();
+        constexpr int kDim = 256;
+        constexpr int kInter = 128;
+        constexpr int kSlots = 130;  // > 128 -> all 5 compact buckets G in {8, 16, 32, 64, 128} + scan
+        constexpr int kPrefillRows = 64;
+
+        moe::MoeShape shape{};
+        shape.backbone_layers = 1;
+        shape.experts = kSlots;
+        shape.k = 4;
+        shape.dim = kDim;
+        shape.inter = kInter;
+        shape.swiglu_limit = 7.0F;
+
+        const auto hot = static_cast<moe::HotKernel>(&ops::bfp4_slot_matmul);
+        const Bfp4SlotData gate = make_bfp4_slots(kSlots, kInter, kDim, 1001);
+        const Bfp4SlotData up = make_bfp4_slots(kSlots, kInter, kDim, 2002);
+        const Bfp4SlotData down = make_bfp4_slots(kSlots, kDim, kInter, 3003);
+
+        const int gu_pages = (kInter / 32) * (kDim / 32);
+        const int dn_pages = (kDim / 32) * (kInter / 32);
+        SlotTensors slots;
+        slots.count = kSlots;
+        slots.gate = upload_slot_tensor(dev, gate.words, kSlots, gu_pages);
+        slots.up = upload_slot_tensor(dev, up.words, kSlots, gu_pages);
+        slots.down = upload_slot_tensor(dev, down.words, kSlots, dn_pages);
+
+        HotExpertFfn fused(dev, shape, hot, kPrefillRows, /*fused_experts=*/true);
+        HotExpertFfn unfused(dev, shape, hot, kPrefillRows, /*fused_experts=*/false);
+        const std::array<std::uint16_t, 1> layer_slots{kSlots};
+        fused.allocate_scan(layer_slots, /*sets=*/1);
+        unfused.allocate_scan(layer_slots, /*sets=*/1);
+        REQUIRE(fused.variants(0) == 6);  // scan + 5 compact buckets
+
+        std::vector<float> x_vals(32U * kDim, 0.0F);
+        std::mt19937 rng_fix(1234U);
+        std::normal_distribution<float> norm_fix(0.0F, 1.0F);
+        for (float& v : x_vals) {
+            v = static_cast<float>(bfloat16(norm_fix(rng_fix)));
+        }
+        const ttnn::Tensor x = make_x_tile(dev, x_vals, 32, kDim);
+
+        const tt::tt_metal::TensorSpec live_spec(
+            ttnn::Shape({1}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::UINT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
+        ttnn::Tensor live_rows = ttnn::Tensor::from_vector(std::vector<std::uint32_t>{1U}, live_spec, &dev);
+        const auto set_live = [&](std::uint32_t m) {
+            const std::uint32_t v = m;
+            ttnn::copy_to_device(dev.mesh_command_queue(0), reinterpret_cast<const std::byte*>(&v), live_rows);
+        };
+
+        ttnn::Tensor out_fused =
+            ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+        ttnn::Tensor out_unfused =
+            ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+
+        // All 5 compact buckets G in {8, 16, 32, 64, 128} with 0xFFFF padding groups and 0-pick rows,
+        // across M_live in {1, 2, 3, 4}.
+        constexpr std::array<int, 5> kDistinctPerBucket = {5, 11, 21, 45, 90};
+        for (std::size_t bi = 0; bi < kDistinctPerBucket.size(); ++bi) {
+            const int expected_variant = static_cast<int>(bi) + 1;
+            const int n_distinct = kDistinctPerBucket[bi];
+            for (const int m_live : {1, 2, 3, 4}) {
+                CAPTURE(bi);
+                CAPTURE(n_distinct);
+                CAPTURE(m_live);
+                set_live(static_cast<std::uint32_t>(m_live));
+                std::vector<HotPick> picks;
+                // Leave row 1 as a 0-pick row when m_live >= 3 to exercise 0-pick active rows.
+                for (int d = 0; d < n_distinct; ++d) {
+                    int row = d % m_live;
+                    if (m_live >= 3 && row == 1) {
+                        row = 0;
+                    }
+                    const auto slot = static_cast<std::int16_t>((d * 7 + bi * 3) % kSlots);
+                    // Avoid duplicate (row, slot).
+                    bool dup = false;
+                    for (const HotPick& p : picks) {
+                        if (p.row == row && p.slot == slot) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        picks.push_back(HotPick{
+                            .row = row,
+                            .expert = slot,
+                            .slot = slot,
+                            .weight = 0.05F + 0.01F * static_cast<float>(d % 7)});
+                    }
+                }
+                fused.run(0, slots, x, picks, out_fused, &live_rows);
+                unfused.run(0, slots, x, picks, out_unfused, &live_rows);
+                REQUIRE(fused.variant(0) == expected_variant);
+                REQUIRE(unfused.variant(0) == expected_variant);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+                const std::vector<float> got_f = out_fused.to_vector<float>();
+                const std::vector<float> got_u = out_unfused.to_vector<float>();
+                const double err = rel_l2(
+                    std::span<const float>(got_f.data(), static_cast<std::size_t>(m_live) * kDim),
+                    std::span<const float>(got_u.data(), static_cast<std::size_t>(m_live) * kDim));
+                CAPTURE(err);
+                // Unfused HotExpertFfn rounds v.gate/v.up to BF16 (~3.4e-3 RMS) and uses fast TTNN SILU (~2.5e-3 RMS)
+                // before FP32 SwiGLU, giving an irreducible ~4.4e-3 floor vs fused FP32-Dst accurate SwiGLU.
+                CHECK(err <= 6e-3);
+
+                // Rows >= m_live (and 0-pick row 1 when m_live >= 3) must be exact +0.0f.
+                for (int r = m_live; r < 32; ++r) {
+                    for (int c = 0; c < kDim; ++c) {
+                        CHECK(std::bit_cast<std::uint32_t>(got_f[static_cast<std::size_t>(r) * kDim + c]) == 0U);
+                    }
+                }
+                if (m_live >= 3) {
+                    for (int c = 0; c < kDim; ++c) {
+                        CHECK(std::bit_cast<std::uint32_t>(got_f[static_cast<std::size_t>(kDim) + c]) == 0U);
+                    }
+                }
+            }
+        }
+
+        // live_rows == nullptr processes all 32 rows (m_live defaults to kTile = 32, not 1).
+        {
+            const std::vector<HotPick> picks{
+                HotPick{.row = 0, .expert = 2, .slot = 2, .weight = 0.35F},
+                HotPick{.row = 31, .expert = 9, .slot = 9, .weight = 0.45F},
+            };
+            fused.run(0, slots, x, picks, out_fused, nullptr);
+            unfused.run(0, slots, x, picks, out_unfused, nullptr);
+            REQUIRE(fused.variant(0) == 1);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const std::vector<float> got_f = out_fused.to_vector<float>();
+            const std::vector<float> got_u = out_unfused.to_vector<float>();
+            const double err31 = rel_l2(
+                std::span<const float>(got_f.data() + 31U * kDim, kDim),
+                std::span<const float>(got_u.data() + 31U * kDim, kDim));
+            CAPTURE(err31);
+            CHECK(err31 <= 6e-3);
+        }
+
+        // Scan v == 0 is bitwise identical between fused_experts=true and false.
+        {
+            std::vector<HotPick> scan_picks;
+            for (int s = 0; s < kSlots; ++s) {
+                scan_picks.push_back(HotPick{
+                    .row = s % 4,
+                    .expert = static_cast<std::int16_t>(s),
+                    .slot = static_cast<std::int16_t>(s),
+                    .weight = 0.02F});
+            }
+            fused.run(0, slots, x, scan_picks, out_fused, &live_rows);
+            unfused.run(0, slots, x, scan_picks, out_unfused, &live_rows);
+            REQUIRE(fused.variant(0) == 0);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const std::vector<float> got_f = out_fused.to_vector<float>();
+            const std::vector<float> got_u = out_unfused.to_vector<float>();
+            CHECK(std::memcmp(got_f.data(), got_u.data(), got_f.size() * sizeof(float)) == 0);
+        }
+
+        // Prefill R = 64 is bitwise identical between fused_experts=true and false.
+        {
+            std::vector<float> x_pre_vals(static_cast<std::size_t>(kPrefillRows) * kDim);
+            for (std::size_t i = 0; i < x_pre_vals.size(); ++i) {
+                const float raw = std::cos(static_cast<float>(i + 1) * 0.07F) * 0.5F;
+                x_pre_vals[i] = std::round(raw * 16.0F) / 16.0F;
+            }
+            const ttnn::Tensor x_pre = make_x_tile(dev, x_pre_vals, kPrefillRows, kDim);
+            std::vector<HotPick> picks;
+            for (int r = 0; r < kPrefillRows; ++r) {
+                for (int j = 0; j < shape.k; ++j) {
+                    const auto s = static_cast<std::int16_t>((r * 3 + j * 11) % kSlots);
+                    picks.push_back(HotPick{.row = r, .expert = s, .slot = s, .weight = 0.25F});
+                }
+            }
+            ttnn::Tensor pre_f = ttnn::zeros(
+                ttnn::Shape({1, 1, kPrefillRows, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+            ttnn::Tensor pre_u = ttnn::zeros(
+                ttnn::Shape({1, 1, kPrefillRows, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+            fused.run(0, slots, x_pre, picks, pre_f);
+            unfused.run(0, slots, x_pre, picks, pre_u);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const std::vector<float> got_f = pre_f.to_vector<float>();
+            const std::vector<float> got_u = pre_u.to_vector<float>();
+            CHECK(std::memcmp(got_f.data(), got_u.data(), got_f.size() * sizeof(float)) == 0);
+        }
+
+        // Concurrent Shared Expert (Layout 2b) is MXFP4-only and throws on bfp4_native.
+        {
+            HotExpertFfn::SharedExpertInput sh{};
+            sh.x = &x;
+            sh.out = &out_fused;
+            CHECK_THROWS_AS(fused.enqueue(0, slots, x, out_fused, 0, 1, &live_rows, &sh), std::logic_error);
+        }
+    }
+
+    TEST_CASE("devexp card: fused bfp4_b Qwen4 dims parity, bitwise down, Direct16c L1, and trace == eager") {
+        ttnn::MeshDevice& dev = test::dense::device();
+        constexpr int kDim = 2048;
+        constexpr int kInter = 512;
+        constexpr int kSlots = 12;
+
+        moe::MoeShape shape{};
+        shape.backbone_layers = 1;
+        shape.experts = kSlots;
+        shape.k = 8;
+        shape.dim = kDim;
+        shape.inter = kInter;
+        shape.swiglu_limit = 0.0F;
+
+        const auto hot = static_cast<moe::HotKernel>(&ops::bfp4_slot_matmul);
+        const Bfp4SlotData gate = make_bfp4_slots(kSlots, kInter, kDim, 4001);
+        const Bfp4SlotData up = make_bfp4_slots(kSlots, kInter, kDim, 5002);
+        const Bfp4SlotData down = make_bfp4_slots(kSlots, kDim, kInter, 6003);
+
+        const int gu_pages = (kInter / 32) * (kDim / 32);
+        const int dn_pages = (kDim / 32) * (kInter / 32);
+        SlotTensors slots;
+        slots.count = kSlots;
+        slots.gate = upload_slot_tensor(dev, gate.words, kSlots, gu_pages);
+        slots.up = upload_slot_tensor(dev, up.words, kSlots, gu_pages);
+        slots.down = upload_slot_tensor(dev, down.words, kSlots, dn_pages);
+
+        HotExpertFfn fused(dev, shape, hot, 32, /*fused_experts=*/true);
+        HotExpertFfn unfused(dev, shape, hot, 32, /*fused_experts=*/false);
+        const std::array<std::uint16_t, 1> layer_slots{kSlots};
+        fused.allocate_scan(layer_slots, /*sets=*/1);
+        unfused.allocate_scan(layer_slots, /*sets=*/1);
+        REQUIRE(fused.variants(0) == 2);
+
+        std::vector<float> x_vals(32U * kDim, 0.0F);
+        std::mt19937 rng_qw(5678U);
+        std::normal_distribution<float> norm_qw(0.0F, 1.0F);
+        for (int r = 0; r < 4; ++r) {
+            for (int i = 0; i < kDim; ++i) {
+                x_vals[static_cast<std::size_t>(r) * kDim + i] = static_cast<float>(bfloat16(norm_qw(rng_qw)));
+            }
+        }
+        const ttnn::Tensor x_dram = make_x_tile(dev, x_vals, 32, kDim);
+
+        const tt::tt_metal::TensorSpec live_spec(
+            ttnn::Shape({1}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::UINT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
+        ttnn::Tensor live_rows = ttnn::Tensor::from_vector(std::vector<std::uint32_t>{1U}, live_spec, &dev);
+        const auto set_live = [&](std::uint32_t m) {
+            const std::uint32_t v = m;
+            ttnn::copy_to_device(dev.mesh_command_queue(0), reinterpret_cast<const std::byte*>(&v), live_rows);
+        };
+
+        ttnn::Tensor out_fused =
+            ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+        ttnn::Tensor out_unfused =
+            ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+
+        // 1. Direct16c L1 x and out setup.
+        const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(dev);
+        const tt::tt_metal::TensorSpec x_l1_spec(
+            ttnn::Shape({1, 1, 32U, static_cast<std::uint32_t>(kDim)}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::BFLOAT16,
+                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                ops::gr_up_mix_output_l1_memory_config(info, ttnn::DataType::BFLOAT16)));
+        const tt::tt_metal::TensorSpec out_l1_spec(
+            ttnn::Shape({1, 1, 32U, static_cast<std::uint32_t>(kDim)}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::FLOAT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                ops::gr_up_mix_output_l1_memory_config(info, ttnn::DataType::FLOAT32)));
+        ttnn::Tensor x_l1 = ttnn::create_device_tensor(x_l1_spec, &dev);
+        ttnn::Tensor out_l1 = ttnn::create_device_tensor(out_l1_spec, &dev);
+        ttnn::to_memory_config(x_dram, x_l1.memory_config(), std::nullopt, x_l1);
+
+        // 2. Parity vs unfused + Direct16c L1 vs DRAM across M_live in {1, 2, 4}.
+        for (const int m_live : {1, 2, 4}) {
+            CAPTURE(m_live);
+            set_live(static_cast<std::uint32_t>(m_live));
+            std::vector<HotPick> picks;
+            for (int r = 0; r < m_live; ++r) {
+                for (int j = 0; j < 2; ++j) {
+                    const auto s = static_cast<std::int16_t>((r * 2 + j) % 8);
+                    picks.push_back(HotPick{.row = r, .expert = s, .slot = s, .weight = 0.25F + 0.05F * j});
+                }
+            }
+            fused.run(0, slots, x_dram, picks, out_fused, &live_rows);
+            unfused.run(0, slots, x_dram, picks, out_unfused, &live_rows);
+            fused.run(0, slots, x_l1, picks, out_l1, &live_rows);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+            const std::vector<float> got_f = out_fused.to_vector<float>();
+            const std::vector<float> got_u = out_unfused.to_vector<float>();
+            const std::vector<float> got_l1 =
+                ttnn::to_memory_config(out_l1, tt::tt_metal::MemoryConfig{}).to_vector<float>();
+
+            const std::vector<float> ref = ref_ffn(x_vals, 32, kDim, kInter, picks, gate, up, down);
+            const double err = rel_l2(
+                std::span<const float>(got_f.data(), static_cast<std::size_t>(m_live) * kDim),
+                std::span<const float>(got_u.data(), static_cast<std::size_t>(m_live) * kDim));
+            const double err_f_ref = rel_l2(
+                std::span<const float>(got_f.data(), static_cast<std::size_t>(m_live) * kDim),
+                std::span<const float>(ref.data(), static_cast<std::size_t>(m_live) * kDim));
+            const double err_u_ref = rel_l2(
+                std::span<const float>(got_u.data(), static_cast<std::size_t>(m_live) * kDim),
+                std::span<const float>(ref.data(), static_cast<std::size_t>(m_live) * kDim));
+            CAPTURE(err);
+            CAPTURE(err_f_ref);
+            CAPTURE(err_u_ref);
+            CHECK(err <= 6e-3);
+            CHECK(err_f_ref < err_u_ref);  // FP32 Dst SwiGLU is strictly closer to FP64 oracle than BF16 unfused
+            CHECK(std::memcmp(got_f.data(), got_l1.data(), got_f.size() * sizeof(float)) == 0);
+        }
+
+        // 3. Standalone down stage: ops::bfp4_expert_down matches ops::bfp4_slot_matmul(FP32) + ops::slot_sum bitwise.
+        {
+            constexpr std::uint32_t kG = 8U;
+            std::vector<bfloat16> h_vals(kG * 32U * kInter, bfloat16(0.0F));
+            for (std::uint32_t g = 0; g < kG; ++g) {
+                for (std::uint32_t r = 0; r < 4U; ++r) {
+                    for (std::uint32_t k = 0; k < static_cast<std::uint32_t>(kInter); ++k) {
+                        const float v = std::sin(static_cast<float>(g * 97 + r * 31 + k + 1) * 0.11F) * 0.25F;
+                        h_vals[(g * 32U + r) * kInter + k] = bfloat16(v);
+                    }
+                }
+            }
+            const tt::tt_metal::TensorSpec h_spec(
+                ttnn::Shape({1, kG, 32U, static_cast<std::uint32_t>(kInter)}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::BFLOAT16,
+                    tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                    tt::tt_metal::MemoryConfig{}));
+            const ttnn::Tensor h_dev =
+                tt::tt_metal::to_layout(ttnn::Tensor::from_vector(std::move(h_vals), h_spec), ttnn::Layout::TILE)
+                    .to_device(&dev);
+            const std::vector<std::uint16_t> idx_vals{0, 2, 5, 7, 9, 11, ops::kBfp4Pad, ops::kBfp4Pad};
+            const ttnn::Tensor idx = ttnn::Tensor::from_vector(
+                idx_vals,
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1, 1, 1, kG}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::UINT16,
+                        tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                        tt::tt_metal::MemoryConfig{})),
+                &dev);
+
+            ttnn::Tensor y_slots = ttnn::zeros(
+                ttnn::Shape({1, kG, 32U, static_cast<std::uint32_t>(kDim)}),
+                ttnn::DataType::FLOAT32,
+                ttnn::Layout::TILE,
+                std::ref(dev));
+            ttnn::Tensor down_ref =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+            ttnn::Tensor down_fused =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+
+            ops::bfp4_slot_matmul(ops::SlotMode::grouped, h_dev, slots.down, idx, y_slots);
+            ops::slot_sum(y_slots, down_ref);
+            ops::bfp4_expert_down(
+                h_dev,
+                slots.down,
+                idx,
+                down_fused,
+                ops::Bfp4ExpertDownConfig{.fidelity = tt::tt_metal::MathFidelity::LoFi, .m_live = 4U});
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+            const std::vector<float> got_ref = down_ref.to_vector<float>();
+            const std::vector<float> got_dn = down_fused.to_vector<float>();
+            CHECK(std::memcmp(got_ref.data(), got_dn.data(), 4U * kDim * sizeof(float)) == 0);
+
+            // Also verify full FFN against FP32-intermediate bfp4_slot_matmul + FP32 SwiGLU + slot_sum (<= 4e-3).
+            ttnn::Tensor gate32 = ttnn::zeros(
+                ttnn::Shape({1, kG, 32U, static_cast<std::uint32_t>(kInter)}),
+                ttnn::DataType::FLOAT32,
+                ttnn::Layout::TILE,
+                std::ref(dev));
+            ttnn::Tensor up32 = ttnn::zeros(
+                ttnn::Shape({1, kG, 32U, static_cast<std::uint32_t>(kInter)}),
+                ttnn::DataType::FLOAT32,
+                ttnn::Layout::TILE,
+                std::ref(dev));
+            ops::bfp4_slot_matmul(ops::SlotMode::grouped, x_dram, slots.gate, idx, gate32);
+            ops::bfp4_slot_matmul(ops::SlotMode::grouped, x_dram, slots.up, idx, up32);
+            const ttnn::operations::unary::EltwiseUnaryWithParam silu_act[] = {
+                {ttnn::operations::unary::UnaryOpType::SILU}};
+            ttnn::multiply(gate32, up32, ttnn::DataType::FLOAT32, std::nullopt, gate32, {}, silu_act, {});
+            std::vector<HotPick> fp32_picks;
+            for (std::uint32_t g = 0; g < 6U; ++g) {
+                const auto s = static_cast<std::int16_t>(idx_vals[g]);
+                fp32_picks.push_back(HotPick{.row = static_cast<int>(g % 4U), .expert = s, .slot = s, .weight = 0.25F});
+            }
+            devexp::CompactStage stage(kSlots, static_cast<int>(kG), /*pad_index=*/true);
+            stage.update(fp32_picks);
+            ttnn::Tensor gw =
+                ttnn::zeros(ttnn::Shape({1, kG, 32U, 1U}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+            ttnn::copy_to_device(
+                dev.mesh_command_queue(0), reinterpret_cast<const std::byte*>(stage.weight_tiles().data()), gw);
+            ttnn::multiply(gate32, gw, ttnn::DataType::FLOAT32, std::nullopt, gate32);
+            ttnn::Tensor h_fp32 = ttnn::typecast(gate32, ttnn::DataType::BFLOAT16);
+            ops::bfp4_slot_matmul(ops::SlotMode::grouped, h_fp32, slots.down, idx, y_slots);
+            ops::slot_sum(y_slots, down_ref);
+            set_live(4U);
+            fused.run(0, slots, x_dram, fp32_picks, out_fused, &live_rows);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+            const std::vector<float> got_fp32_ref = down_ref.to_vector<float>();
+            const std::vector<float> got_fp32_fused = out_fused.to_vector<float>();
+            const double err_fp32 = rel_l2(
+                std::span<const float>(got_fp32_fused.data(), 4U * kDim),
+                std::span<const float>(got_fp32_ref.data(), 4U * kDim));
+            CAPTURE(err_fp32);
+            CHECK(err_fp32 <= 4e-3);
+        }
+
+        // 4. Trace capture (live_rows = 0 at capture) == eager bitwise across M_live in {1, 4}.
+        {
+            ttnn::Tensor trace_out =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+            // Warm up before trace capture.
+            set_live(1U);
+            fused.enqueue(0, slots, x_dram, trace_out, 0, 1, &live_rows);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+            set_live(0U);
+            const auto trace = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+            fused.enqueue(0, slots, x_dram, trace_out, 0, 1, &live_rows);
+            ttnn::operations::trace::end_trace_capture(&dev, trace, ttnn::QueueId(0));
+
+            for (const int m_live : {1, 4}) {
+                CAPTURE(m_live);
+                set_live(static_cast<std::uint32_t>(m_live));
+                std::vector<HotPick> picks;
+                for (int r = 0; r < m_live; ++r) {
+                    picks.push_back(HotPick{
+                        .row = r,
+                        .expert = static_cast<std::int16_t>(r * 2),
+                        .slot = static_cast<std::int16_t>(r * 2),
+                        .weight = 0.30F});
+                    picks.push_back(HotPick{
+                        .row = r,
+                        .expert = static_cast<std::int16_t>(r * 2 + 1),
+                        .slot = static_cast<std::int16_t>(r * 2 + 1),
+                        .weight = 0.20F});
+                }
+                (void)fused.write_picks(0, 32, picks, 0);
+                REQUIRE(fused.variant(0) == 1);
+                fused.enqueue(0, slots, x_dram, out_fused, 0, 1, &live_rows);
+                ttnn::operations::trace::execute_trace(&dev, trace, ttnn::QueueId(0), /*blocking=*/false);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+                const std::vector<float> got_eager = out_fused.to_vector<float>();
+                const std::vector<float> got_trace = trace_out.to_vector<float>();
+                CHECK(std::memcmp(got_eager.data(), got_trace.data(), got_eager.size() * sizeof(float)) == 0);
+            }
+            ttnn::operations::trace::release_trace(&dev, trace);
         }
     }
 }

@@ -260,7 +260,7 @@ struct MoeStep::Impl {
     std::vector<placement::Tier> picks_tiers;
 
     bool cold_started = false;         // route() (or cold() with overlap off) started the layer's Cold job
-    bool fused_l1_in_ = false;         // GR-HANDOFF Direct16c L1 input opt-in (MXFP4 + fused_experts + !all_cold)
+    bool fused_l1_in_ = false;         // GR-HANDOFF Direct16c L1 input opt-in (fused_l1 + fused_experts + !all_cold)
     bool fused_l1_out_ = false;        // GR-HANDOFF Direct16c L1 output opt-in (fused_l1_in_ + all Backbone full)
     bool all_backbone_full_ = false;   // every Backbone layer has slots == experts after prepare()
     bool streaming = false;            // the layer is a chunk step's: its reads go through the ordered issue
@@ -503,7 +503,7 @@ struct MoeStep::Impl {
         const placement::CardBudget budgets = backend->budgets();
         placement = options.forced ? check_forced(*options.forced, budgets) : settle(budgets);
         any_slots = largest(placement) > 0 || drafter_hot != nullptr;
-        fused_l1_in_ = options.fused_experts && backend->is_mxfp4() && !options.all_cold;
+        fused_l1_in_ = options.fused_experts && backend->supports_fused_l1() && !options.all_cold;
         bool all_backbone_full = dims.layers > 0 && dims.experts > 0 && placement.slots.size() == dims.layers;
         for (std::size_t l = 0; l < placement.slots.size() && all_backbone_full; ++l) {
             if (placement.slots[l] != dims.experts) {

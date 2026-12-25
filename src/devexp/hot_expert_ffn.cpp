@@ -26,6 +26,8 @@
 
 #include "devexp/tables.hpp"
 #include "devexp/testing.hpp"
+#include "ttiom/ops/bfp4_expert_down.hpp"
+#include "ttiom/ops/bfp4_expert_gate_up.hpp"
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/expert_down.hpp"
 #include "ttiom/ops/expert_gate_up.hpp"
@@ -173,6 +175,7 @@ struct PassViews {
 // (mxfp4_matmul or bfp4_slot_matmul), so the compact variant needs no copies of x and its padding groups read no W;
 // bfp8_slot_matmul's grouped mode reads x's row block g for group g and a slot for every group.
 bool mxfp4_hot(moe::HotKernel hot) { return hot == &ops::mxfp4_matmul; }
+bool bfp4_native_hot(moe::HotKernel hot) { return hot == static_cast<moe::HotKernel>(&ops::bfp4_slot_matmul); }
 bool shared_x_hot(moe::HotKernel hot) {
     return hot == &ops::mxfp4_matmul || hot == static_cast<moe::HotKernel>(&ops::bfp4_slot_matmul);
 }
@@ -180,6 +183,8 @@ static_assert(devexp::kCompactPad == ops::kMxfp4Pad);
 static_assert(devexp::kCompactPad == ops::kBfp4Pad);
 static_assert(devexp::kCompactPad == ops::kExpertGateUpPad);
 static_assert(devexp::kCompactPad == ops::kExpertDownPad);
+static_assert(devexp::kCompactPad == ops::kBfp4ExpertGateUpPad);
+static_assert(devexp::kCompactPad == ops::kBfp4ExpertDownPad);
 
 }  // namespace
 
@@ -696,6 +701,32 @@ struct HotExpertFfn::State {
                 } else {
                     ops::expert_down(f.h, slots.down, b.idx, out, ops::ExpertDownConfig{}, live);
                 }
+                return;
+            }
+            if (fused_experts && bfp4_native_hot(hot)) {
+                if (shared != nullptr) {
+                    throw std::logic_error(std::string(kWho) + ": concurrent Shared Expert requires MXFP4 HotKernel");
+                }
+                const std::optional<ttnn::Tensor> live =
+                    live_rows != nullptr ? std::optional<ttnn::Tensor>(*live_rows) : std::nullopt;
+                const std::uint32_t m_live = live ? 1U : kTile;
+                ops::bfp4_expert_gate_up(
+                    x,
+                    slots.gate,
+                    slots.up,
+                    b.idx,
+                    b.group_weights,
+                    f.h,
+                    ops::Bfp4ExpertGateUpConfig{
+                        .swiglu_limit = shape.swiglu_limit, .fidelity = mt::MathFidelity::LoFi, .m_live = m_live},
+                    live);
+                ops::bfp4_expert_down(
+                    f.h,
+                    slots.down,
+                    b.idx,
+                    out,
+                    ops::Bfp4ExpertDownConfig{.fidelity = mt::MathFidelity::LoFi, .m_live = m_live},
+                    live);
                 return;
             }
             if (shared != nullptr) {

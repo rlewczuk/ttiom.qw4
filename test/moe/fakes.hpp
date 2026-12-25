@@ -119,6 +119,7 @@ struct World {
     int picks = kK;               // Backend::dims().picks
     bool device_tensors = false;  // FakeDeviceWork exposes slot_map/eligibility/picks_out host tensors
     bool is_mxfp4 = false;
+    std::optional<bool> supports_fused_l1{};
     std::function<int(int layer, int expert)> slot = [](int, int) { return -1; };
     std::uint64_t cache_bytes = 1'000'000;
     std::uint64_t reserve_bytes = 0;

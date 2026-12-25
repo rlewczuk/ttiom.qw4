@@ -114,3 +114,21 @@ target_link_libraries(test_moe_pick_accounting_device
         ttiom_moe_direct
 )
 ttiom_add_test(NAME moe_pick_accounting_device COMMAND test_moe_pick_accounting_device LABEL device)
+
+# CARD-MOE-FUSE device test: synthetic TTIOM_BFP4_B Card File (2 Backbone + blk.2 Drafter, 40 experts, ~3.3 MiB)
+# running real MoeStep (fused_experts=true, fast_path=true, L1 WIDTH_SHARDED handoff) across Fast-path B_L v1,
+# fused AB_L, Verify Window (M_live=4, AB_Lv3), and Drafter D_B v1 (writes < 8 MiB, target <= 10 s).
+add_executable(test_moe_card_fuse_device
+        test_moe_card_fuse_device.cpp
+)
+target_include_directories(test_moe_card_fuse_device
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/support
+        ${PROJECT_SOURCE_DIR}/test/engine/support
+)
+target_link_libraries(test_moe_card_fuse_device
+    PRIVATE
+        ttiom_moe_direct
+)
+ttiom_add_test(NAME moe_card_fuse_device COMMAND test_moe_card_fuse_device LABEL device)

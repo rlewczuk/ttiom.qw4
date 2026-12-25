@@ -108,6 +108,7 @@
 #include "ops/qsa_attention/qsa_attention_detail.hpp"
 #include "ops/qsa_index_list/qsa_index_list_detail.hpp"
 #include "ttiom/dense/device.hpp"
+#include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/bfp4_expert_down.hpp"
@@ -3971,6 +3972,104 @@ void add_bfp4_hot(Table& t) {
             return Case{.differing = [=] { return fails; }, .against = "contract", .bound = 0.0};
         };
         t.push_back({std::format("bfp4_hot/probe-sparse-l1acc{}", int(l1_acc)), 1, 0, make});
+    }
+}
+
+void add_hot_expert_ffn(Table& t) {
+    constexpr std::uint32_t kDim = 2048U;
+    constexpr std::uint32_t kInter = 512U;
+    constexpr std::uint32_t kS = 64U;
+    constexpr std::uint32_t kG = 8U;
+    constexpr std::uint32_t kBfp4P = (kDim / 32U) * (kInter / 32U);           // 1024 pages = 589,824 B/matrix
+    constexpr std::uint32_t kMxP = (kDim / 64U) * (kInter / 32U);             // 512 pages = 557,056 B/matrix
+    constexpr double kBfp4Bytes = double(kG) * 3.0 * double(kBfp4P) * 576.0;  // 14,155,776 B (14.16 MB/layer)
+    constexpr double kMxBytes = double(kG) * 3.0 * double(kMxP) * 1088.0;     // 13,369,344 B (13.37 MB/layer)
+
+    struct Cfg {
+        const char* tag;
+        bool bfp4;
+        bool fused;
+        std::uint32_t m_live;
+        bool l1;
+        int reps;
+    };
+    constexpr Cfg kCfgs[] = {
+        {"bfp4-fused-g8-m1-dram", true, true, 1U, false, 40},
+        {"bfp4-fused-g8-m1-l1", true, true, 1U, true, 40},
+        {"bfp4-unfused-g8-m1-dram", true, false, 1U, false, 20},
+        {"mxfp4-fused-g8-m1-dram", false, true, 1U, false, 40},
+        {"mxfp4-fused-g8-m1-l1", false, true, 1U, true, 40},
+        {"bfp4-fused-g8-m4-dram", true, true, 4U, false, 40},
+        {"bfp4-fused-g8-m4-l1", true, true, 4U, true, 40},
+        {"bfp4-unfused-g8-m4-dram", true, false, 4U, false, 20},
+        {"mxfp4-fused-g8-m4-dram", false, true, 4U, false, 40},
+    };
+
+    for (const Cfg& c : kCfgs) {
+        const auto make = [=](ttnn::MeshDevice& d) {
+            ttiom::moe::MoeShape shape{};
+            shape.backbone_layers = 1;
+            shape.experts = static_cast<int>(kS);
+            shape.k = static_cast<int>(kG);
+            shape.dim = static_cast<int>(kDim);
+            shape.inter = static_cast<int>(kInter);
+            shape.swiglu_limit = 0.0F;
+
+            const ttiom::moe::HotKernel hot =
+                c.bfp4 ? static_cast<ttiom::moe::HotKernel>(&ttiom::ops::bfp4_slot_matmul) : &ttiom::ops::mxfp4_matmul;
+            auto ffn = std::make_shared<ttiom::HotExpertFfn>(d, shape, hot, static_cast<int>(R), c.fused);
+            const std::array<std::uint16_t, 1> layer_slots{static_cast<std::uint16_t>(kS)};
+            ffn->allocate_scan(layer_slots, /*prefill_sets=*/1, /*max_compact_buckets=*/1);
+
+            auto slots = std::make_shared<ttiom::SlotTensors>();
+            slots->count = static_cast<int>(kS);
+            if (c.bfp4) {
+                const auto spec = mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U, kS, kBfp4P, 144U});
+                slots->gate = ttnn::create_device_tensor(spec, &d);
+                slots->up = ttnn::create_device_tensor(spec, &d);
+                slots->down = ttnn::create_device_tensor(spec, &d);
+            } else {
+                std::vector<std::uint32_t> words(
+                    std::size_t{kS} * kMxP * ttiom::ops::kExpertGateUpPageWords, 0x7F7F7F7FU);
+                const auto spec =
+                    mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U, kS, kMxP, ttiom::ops::kExpertGateUpPageWords});
+                slots->gate = Tensor::from_vector(words, spec, &d);
+                slots->up = Tensor::from_vector(words, spec, &d);
+                slots->down = Tensor::from_vector(words, spec, &d);
+            }
+
+            const std::vector<std::uint32_t> picked = mx_spread(kG, kS);
+            std::vector<ttiom::HotPick> picks;
+            picks.reserve(kG);
+            for (std::uint32_t i = 0U; i < kG; ++i) {
+                const auto s = static_cast<std::int16_t>(picked[i]);
+                picks.push_back(ttiom::HotPick{
+                    .row = static_cast<std::int32_t>(i % c.m_live), .expert = s, .slot = s, .weight = 0.125F});
+            }
+            (void)ffn->write_picks(0, static_cast<int>(R), picks, 0);
+
+            const Tensor x_dram = zeros(d, {1U, 1U, R, kDim}, DataType::BFLOAT16);
+            const Tensor x = c.l1 ? ttnn::to_memory_config(
+                                        x_dram,
+                                        ttiom::ops::gr_up_mix_output_l1_memory_config(
+                                            ttiom::ops::dense_stream_device_info(d), DataType::BFLOAT16))
+                                  : x_dram;
+            const MemoryConfig out_mc = c.l1 ? ttiom::ops::gr_up_mix_output_l1_memory_config(
+                                                   ttiom::ops::dense_stream_device_info(d), DataType::FLOAT32)
+                                             : MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::DRAM);
+            auto out = std::make_shared<Tensor>(ttnn::create_device_tensor(
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1U, 1U, R, kDim}),
+                    tt::tt_metal::TensorLayout(DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), out_mc)),
+                &d));
+            auto live = std::make_shared<Tensor>(Tensor::from_vector(
+                std::vector<std::uint32_t>{c.m_live},
+                mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1U, 1U, 1U, 1U}),
+                &d));
+
+            return Case{.run = [=] { ffn->enqueue(0, *slots, x, *out, 0, /*variant=*/1, live.get()); }};
+        };
+        t.push_back({std::format("hot_expert_ffn/{}", c.tag), c.reps, c.bfp4 ? kBfp4Bytes : kMxBytes, make});
     }
 }
 
@@ -7994,6 +8093,7 @@ Table benches() {
     add_expert_shared(t);
     add_expert_down_with_shared(t);
     add_expert_gate_up(t);
+    add_hot_expert_ffn(t);
     add_qsa_attention(t);
     add_gdn_step(t);
     add_qwen_narrow(t);

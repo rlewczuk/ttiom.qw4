@@ -2337,6 +2337,34 @@ TEST_CASE("MOE: fused_l1_in and fused_l1_out gating across residency, format, al
         CHECK_FALSE(in_l1);
         CHECK_FALSE(out_l1);
     }
+    // bfp4_native (supports_fused_l1=true, is_mxfp4=false): enables L1 handoffs when fused_experts=true, keeps
+    // supports_concurrent_shared=false (Layout 2b is MXFP4-only).
+    {
+        World world;
+        world.is_mxfp4 = false;
+        world.supports_fused_l1 = true;
+        world.hot_variants = 2;
+        placement::UsageProfile profile = load_profile();
+        auto policy = std::make_unique<RecordingPolicy>(world, std::vector<CardPlacement>{uniform(384)});
+        auto step = ttiom::moe::testing::make(
+            make_backend(world), kShape, std::move(policy), profile, nullptr, MoeOptions{.fused_experts = true});
+        ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+        CHECK(step->fused_l1_in());
+        CHECK(step->fused_l1_out());
+        CHECK_FALSE(step->supports_concurrent_shared(0, 1));
+    }
+    {
+        World world;
+        world.is_mxfp4 = false;
+        world.supports_fused_l1 = true;
+        placement::UsageProfile profile = load_profile();
+        auto policy = std::make_unique<RecordingPolicy>(world, std::vector<CardPlacement>{uniform(384)});
+        auto step = ttiom::moe::testing::make(
+            make_backend(world), kShape, std::move(policy), profile, nullptr, MoeOptions{.fused_experts = false});
+        ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+        CHECK_FALSE(step->fused_l1_in());
+        CHECK_FALSE(step->fused_l1_out());
+    }
 }
 
 TEST_CASE("MOE: hot_phase L1 vs DRAM, v == 0 copy_hot reshard, and cold_phase add_cold_to_l1 gating") {
