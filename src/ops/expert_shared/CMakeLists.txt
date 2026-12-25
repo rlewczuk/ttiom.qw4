@@ -10,5 +10,6 @@ ttiom_embed_kernels(
 target_sources(libttiom
     PRIVATE
         expert_shared.cpp
+        validate.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/ops/expert_shared.hpp
 )

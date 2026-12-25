@@ -179,7 +179,7 @@ def build_card_from_source(
     profile: str = card_profile.DEFAULT_PROFILE,
     hessians_dir: Path | str | None = None,
     experts: str = "auto",
-    shared_expert: str = "q8-code",
+    shared_expert: str = card_profile.DEFAULT_SHARED_EXPERT,
     include_drafter: bool | None = None,
     split_max_size: int = card_plan.DEFAULT_SPLIT_MAX_SIZE,
     jobs: int = 1,
@@ -296,7 +296,7 @@ def build_card(
     profile: str = card_profile.DEFAULT_PROFILE,
     hessians_dir: Path | str | None = None,
     experts: str = "auto",
-    shared_expert: str = "q8-code",
+    shared_expert: str = card_profile.DEFAULT_SHARED_EXPERT,
     include_drafter: bool | None = None,
     split_max_size: int = card_plan.DEFAULT_SPLIT_MAX_SIZE,
     jobs: int = 1,
@@ -357,8 +357,8 @@ def add_parser(subparsers) -> argparse.ArgumentParser:
     parser.add_argument(
         "--shared-expert",
         choices=card_profile.SHARED_EXPERT_MODES,
-        default="q8-code",
-        help="shared_expert format (default: q8-code)",
+        default=card_profile.DEFAULT_SHARED_EXPERT,
+        help=f"shared_expert format (default: {card_profile.DEFAULT_SHARED_EXPERT})",
     )
     drafter = parser.add_mutually_exclusive_group()
     drafter.add_argument(

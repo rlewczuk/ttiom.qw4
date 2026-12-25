@@ -32,7 +32,8 @@ struct HotPick {
 
 class HotExpertFfn {
 public:
-    // Shared Expert inputs for Layout 2b (ops::expert_down_with_shared) concurrent dispatch on compact MXFP4 R == 32.
+    // Shared Expert inputs for Layout 2b (ops::expert_down_with_shared / ops::bfp4_expert_down_with_shared)
+    // concurrent dispatch on compact MXFP4 or bfp4_native R == 32.
     struct SharedExpertInput {
         const ttnn::Tensor* x = nullptr;
         const ttnn::Tensor* w_gate = nullptr;

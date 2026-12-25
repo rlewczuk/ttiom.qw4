@@ -50,6 +50,8 @@
 #include "ttiom/moe/device_form.hpp"
 #include "ttiom/moe/moe_step.hpp"
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
+#include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/expert_shared.hpp"
 #include "ttiom/ops/route_topk.hpp"
 #include "ttiom/perf/breakdown.hpp"
 #include "ttiom/placement/usage_profile.hpp"
@@ -148,7 +150,7 @@ std::filesystem::path write_synthetic_bfp4_card(const std::filesystem::path& pat
         {"cli_profile", "c3-gptq"},
         {"dense_dtype", "bfp8_b"},
         {"expert_dtype", "bfp4_b"},
-        {"shared_expert_dtype", "q8_code"},
+        {"shared_expert_dtype", "bf16"},
         {"kv_dtype", "bfp8_b"},
         {"index_dtype", "bfp8_b"},
         {"fidelity",
@@ -395,11 +397,13 @@ TEST_CASE("CARD-MOE-FUSE device: Fast-path B_L v1, fused AB_L, Verify M_live=4, 
     step->prepare(ctx);
     step->load_initial_experts(true);
 
-    // Verify GR-HANDOFF L1 opt-in enabled for bfp4_native, concurrent shared stays MXFP4-only.
+    // Verify GR-HANDOFF L1 opt-in and concurrent shared enabled for bfp4_native.
     CHECK(step->fused_l1_in());
     CHECK(step->fused_l1_out());
-    CHECK_FALSE(step->supports_concurrent_shared(0, 1));
-    CHECK(step->variants(0) == 4);  // scan + G in {8, 16, 32}
+    CHECK(step->supports_concurrent_shared(0, 1));
+    CHECK_FALSE(step->supports_concurrent_shared(0, 0));
+    CHECK_FALSE(step->supports_concurrent_shared(kCardLayers, 1));  // Drafter never runs concurrent shared
+    CHECK(step->variants(0) == 4);                                  // scan + G in {8, 16, 32}
     CHECK(step->variants(1) == 4);
     CHECK(step->variants(2) == 2);  // Drafter blk.2: scan + G=8
 
@@ -704,5 +708,134 @@ TEST_CASE("CARD-MOE-FUSE device: Fast-path B_L v1, fused AB_L, Verify M_live=4, 
 
         ttnn::operations::trace::release_trace(&device(), dtrace);
         step->end(draft_step);
+    }
+
+    // 4. Concurrent BF16 Shared Expert via MoeStep::hot_phase on bfp4_native (B_0 v1): bitwise parity vs standalone.
+    {
+        const std::array<std::int32_t, 1> tok{7};
+        const Step conc_step{.mode = Mode::Decode, .tokens = tok, .start_pos = 6, .logits = Logits::None};
+        step->begin(conc_step);
+
+        const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(device());
+        const auto make_sh_weight = [&](std::uint32_t K, std::uint32_t N, std::uint64_t seed) {
+            ops::DenseStreamConfig ds_cfg;
+            ds_cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
+            ds_cfg.placement = ops::DenseStreamPlacement::Direct16c;
+            const ops::DenseStreamPlan ds_plan = ops::plan_dense_stream(
+                K, N, info, ds_cfg, ttnn::DataType::BFLOAT16, ttnn::DataType::BFLOAT16, ttnn::DataType::BFLOAT16, 1U);
+            std::uint64_t rng = seed;
+            std::vector<bfloat16> vals(std::size_t{ds_plan.nt_per_bank * 32U} * ds_plan.banks * ds_plan.k);
+            for (bfloat16& v : vals) {
+                const float f = static_cast<float>(static_cast<int>(splitmix64(rng) % 21U) - 10) * 0.01F;
+                v = bfloat16(f);
+            }
+            const tt::tt_metal::TensorSpec w_spec(
+                ttnn::Shape({1, 1, ds_plan.nt_per_bank * 32U, ds_plan.banks * ds_plan.k}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::BFLOAT16,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    ops::weight_memory_config(ds_plan, device())));
+            return ttnn::Tensor::from_vector(vals, w_spec, &device());
+        };
+
+        const ttnn::Tensor w_sh_gate = make_sh_weight(2048U, 512U, 0x901ULL);
+        const ttnn::Tensor w_sh_up = make_sh_weight(2048U, 512U, 0x902ULL);
+        const ttnn::Tensor w_sh_down = make_sh_weight(512U, 2048U, 0x903ULL);
+        std::vector<bfloat16> x_sh_host(std::size_t{32} * 2048U, bfloat16(0.0F));
+        for (int c = 0; c < 2048; ++c) {
+            x_sh_host[static_cast<std::size_t>(c)] = bfloat16(std::sin(static_cast<float>(c + 1) * 0.07F));
+        }
+        const ttnn::Tensor x_sh = ttnn::Tensor::from_vector(
+            x_sh_host,
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, 32U, 2048U}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::BFLOAT16,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    tt::tt_metal::MemoryConfig{})),
+            &device());
+        const ttnn::Tensor sh_gate = ttnn::Tensor::from_vector(
+            std::vector<float>(32U, 0.4F),
+            tt::tt_metal::TensorSpec(
+                ttnn::Shape({1, 1, 32U, 1U}),
+                tt::tt_metal::TensorLayout(
+                    ttnn::DataType::FLOAT32,
+                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                    tt::tt_metal::MemoryConfig{})),
+            &device());
+        ttnn::Tensor sh_ref =
+            ttnn::zeros(ttnn::Shape({1, 1, 32, 2048}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(device()));
+        ttnn::Tensor sh_conc =
+            ttnn::zeros(ttnn::Shape({1, 1, 32, 2048}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(device()));
+
+        std::vector<float> p0(kSlotMapExperts, 0.0F);
+        for (int e = 0; e < kCardExperts; ++e) {
+            p0[static_cast<std::size_t>(e)] = static_cast<float>((e * 11 + 3) % kCardExperts) + 1.0F;
+        }
+        const ttnn::Tensor probs0 = make_probs_rows({p0});
+        auto bt0 = b0_v1->b_table;
+        bt0->clear_unused_rows = true;
+
+        set_live(1U);
+        ops::route_topk(
+            probs0,
+            live_rows,
+            *b0_v1->slot_map,
+            *b0_v1->eligibility,
+            *b0_v1->picks_out,
+            bt0,
+            {.layer = 0, .k = 8, .m_live_cap = 1});
+
+        // Standalone routed + standalone shared_expert.
+        step->hot(dense::MoeDeviceInput{
+            .layer = 0,
+            .x = x_dram,
+            .chunk = 0,
+            .variant = 1,
+            .live_rows = &live_rows,
+            .x_l1 = &x_l1,
+            .out_l1 = &out0_l1});
+        ops::expert_shared(
+            x_sh,
+            w_sh_gate,
+            w_sh_up,
+            w_sh_down,
+            sh_gate,
+            sh_ref,
+            ops::ExpertSharedConfig{
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4, .m_live = 1U, .weight_format = ops::WeightFormat::Bf16},
+            live_rows);
+        finish();
+        const std::vector<float> routed_ref =
+            ttnn::to_memory_config(out0_l1, tt::tt_metal::MemoryConfig{}).to_vector<float>();
+        const std::vector<float> shared_ref = sh_ref.to_vector<float>();
+
+        // Concurrent routed + shared_expert via MoeStep::hot_phase.
+        const dense::ConcurrentSharedExpert cse{
+            .x = &x_sh,
+            .w_gate = &w_sh_gate,
+            .w_up = &w_sh_up,
+            .w_down = &w_sh_down,
+            .shared_gate = &sh_gate,
+            .out = &sh_conc,
+            .m_live = 1U,
+            .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+            .weight_format = ops::WeightFormat::Bf16};
+        step->hot(dense::MoeDeviceInput{
+            .layer = 0,
+            .x = x_dram,
+            .chunk = 0,
+            .variant = 1,
+            .live_rows = &live_rows,
+            .x_l1 = &x_l1,
+            .out_l1 = &out0_l1,
+            .shared_expert = &cse});
+        finish();
+        const std::vector<float> routed_conc =
+            ttnn::to_memory_config(out0_l1, tt::tt_metal::MemoryConfig{}).to_vector<float>();
+        const std::vector<float> shared_conc = sh_conc.to_vector<float>();
+        CHECK(std::memcmp(routed_ref.data(), routed_conc.data(), routed_ref.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(shared_ref.data(), shared_conc.data(), shared_ref.size() * sizeof(float)) == 0);
+        step->end(conc_step);
     }
 }

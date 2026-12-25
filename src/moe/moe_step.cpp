@@ -2146,8 +2146,8 @@ struct MoeStep::Impl {
         if (!hot || is_drafter_layer(layer) || layer < 0 || static_cast<std::size_t>(layer) >= placement.slots.size()) {
             return false;
         }
-        return options.fused_experts && backend->is_mxfp4() && placement.slots[static_cast<std::size_t>(layer)] > 0 &&
-               variant > 0 && variant < variants(layer);
+        return options.fused_experts && backend->supports_fused_l1() &&
+               placement.slots[static_cast<std::size_t>(layer)] > 0 && variant > 0 && variant < variants(layer);
     }
 
     void hot_phase(const dense::MoeDeviceInput& in) {

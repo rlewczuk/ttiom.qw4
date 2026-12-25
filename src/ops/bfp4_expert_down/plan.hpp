@@ -49,4 +49,14 @@ inline Bfp4ExpertDownCbLayout bfp4_expert_down_cb_layout(
     };
 }
 
+// Validates all bfp4_expert_down tensor and config arguments, returning the validated Bfp4ExpertDownPlan.
+// Throws std::invalid_argument on any contract violation.
+Bfp4ExpertDownPlan validate_bfp4_expert_down_args(
+    const ttnn::Tensor& h,
+    const ttnn::Tensor& w_down,
+    const ttnn::Tensor& idx,
+    const ttnn::Tensor& out,
+    const Bfp4ExpertDownConfig& cfg,
+    const std::optional<ttnn::Tensor>& live_rows_table);
+
 }  // namespace ttiom::ops::detail

@@ -20,6 +20,7 @@ from ttiom.convert.card_gguf import ALIGNMENT, CardType, align_up
 from ttiom.convert.card_profile import (
     BLACKHOLE_P150A_DEVICE,
     DEFAULT_PROFILE,
+    DEFAULT_SHARED_EXPERT,
     CardProfile,
     build_source_metadata,
     canonical_json,
@@ -1012,7 +1013,7 @@ def make_card_plan(
     profile: str = DEFAULT_PROFILE,
     hessians_dir: Path | str | None = None,
     experts: str = "auto",
-    shared_expert: str = "q8-code",
+    shared_expert: str = DEFAULT_SHARED_EXPERT,
     include_drafter: bool | None = None,
     split_max_size: int = DEFAULT_SPLIT_MAX_SIZE,
     alignment: int = ALIGNMENT,

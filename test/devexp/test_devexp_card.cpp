@@ -30,6 +30,7 @@
 #include "ttiom/ops/bfp4_expert_down.hpp"
 #include "ttiom/ops/bfp4_slot_matmul.hpp"
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/expert_shared.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/slot_sum.hpp"
@@ -488,12 +489,13 @@ TEST_SUITE("device") {
             CHECK(std::memcmp(got_f.data(), got_u.data(), got_f.size() * sizeof(float)) == 0);
         }
 
-        // Concurrent Shared Expert (Layout 2b) is MXFP4-only and throws on bfp4_native.
+        // Concurrent Shared Expert guards: scan variant (v == 0) and !fused_experts reject shared != nullptr.
         {
             HotExpertFfn::SharedExpertInput sh{};
             sh.x = &x;
             sh.out = &out_fused;
-            CHECK_THROWS_AS(fused.enqueue(0, slots, x, out_fused, 0, 1, &live_rows, &sh), std::logic_error);
+            CHECK_THROWS_AS(fused.enqueue(0, slots, x, out_fused, 0, 0, &live_rows, &sh), std::logic_error);
+            CHECK_THROWS_AS(unfused.enqueue(0, slots, x, out_fused, 0, 1, &live_rows, &sh), std::logic_error);
         }
     }
 
@@ -755,6 +757,104 @@ TEST_SUITE("device") {
                 CHECK(std::memcmp(got_eager.data(), got_trace.data(), got_eager.size() * sizeof(float)) == 0);
             }
             ttnn::operations::trace::release_trace(&dev, trace);
+        }
+
+        // 5. Concurrent BF16 Shared Expert on bfp4_native: bitwise parity vs standalone fused.enqueue + expert_shared,
+        //    plus guard checks (v == 0, !fused_experts).
+        {
+            const ops::DenseStreamDeviceInfo info = ops::dense_stream_device_info(dev);
+            const auto make_bank_weight = [&](std::uint32_t K, std::uint32_t N, unsigned seed) {
+                ops::DenseStreamConfig ds_cfg;
+                ds_cfg.layout = ops::DenseStreamLayout::BankLocalNMajor;
+                ds_cfg.placement = ops::DenseStreamPlacement::Direct16c;
+                const ops::DenseStreamPlan ds_plan = ops::plan_dense_stream(
+                    K,
+                    N,
+                    info,
+                    ds_cfg,
+                    ttnn::DataType::BFLOAT16,
+                    ttnn::DataType::BFLOAT16,
+                    ttnn::DataType::BFLOAT16,
+                    1U);
+                std::mt19937 wrng(seed);
+                std::normal_distribution<float> dist(0.0F, 0.05F);
+                std::vector<bfloat16> vals(std::size_t{ds_plan.nt_per_bank * 32U} * ds_plan.banks * ds_plan.k);
+                for (bfloat16& v : vals) {
+                    v = bfloat16(dist(wrng));
+                }
+                const tt::tt_metal::TensorSpec w_spec(
+                    ttnn::Shape({1, 1, ds_plan.nt_per_bank * 32U, ds_plan.banks * ds_plan.k}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::BFLOAT16,
+                        tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                        ops::weight_memory_config(ds_plan, dev)));
+                return ttnn::Tensor::from_vector(vals, w_spec, &dev);
+            };
+            const ttnn::Tensor w_sh_gate = make_bank_weight(2048U, 512U, 701U);
+            const ttnn::Tensor w_sh_up = make_bank_weight(2048U, 512U, 702U);
+            const ttnn::Tensor w_sh_down = make_bank_weight(512U, 2048U, 703U);
+            const ttnn::Tensor shared_gate = ttnn::Tensor::from_vector(
+                std::vector<float>(32U, 0.25F),
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1, 1, 32U, 1U}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::FLOAT32,
+                        tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                        tt::tt_metal::MemoryConfig{})),
+                &dev);
+            ttnn::Tensor routed_ref =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+            ttnn::Tensor routed_conc =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+            ttnn::Tensor shared_ref =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+            ttnn::Tensor shared_conc =
+                ttnn::zeros(ttnn::Shape({1, 1, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(dev));
+
+            set_live(2U);
+            std::vector<HotPick> picks;
+            for (int r = 0; r < 2; ++r) {
+                for (int j = 0; j < 2; ++j) {
+                    const auto s = static_cast<std::int16_t>((r * 2 + j) % 8);
+                    picks.push_back(HotPick{.row = r, .expert = s, .slot = s, .weight = 0.25F + 0.05F * j});
+                }
+            }
+            (void)fused.write_picks(0, 32, picks, 0);
+            REQUIRE(fused.variant(0) == 1);
+
+            fused.enqueue(0, slots, x_dram, routed_ref, 0, 1, &live_rows);
+            ops::expert_shared(
+                x_dram,
+                w_sh_gate,
+                w_sh_up,
+                w_sh_down,
+                shared_gate,
+                shared_ref,
+                ops::ExpertSharedConfig{.m_live = 1U},
+                live_rows);
+
+            const HotExpertFfn::SharedExpertInput sh{
+                .x = &x_dram,
+                .w_gate = &w_sh_gate,
+                .w_up = &w_sh_up,
+                .w_down = &w_sh_down,
+                .shared_gate = &shared_gate,
+                .out = &shared_conc,
+                .m_live = 1U,
+                .fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                .weight_format = ops::WeightFormat::Bf16};
+            fused.enqueue(0, slots, x_dram, routed_conc, 0, 1, &live_rows, &sh);
+            tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0));
+
+            const std::vector<float> r_ref = routed_ref.to_vector<float>();
+            const std::vector<float> r_conc = routed_conc.to_vector<float>();
+            const std::vector<float> s_ref = shared_ref.to_vector<float>();
+            const std::vector<float> s_conc = shared_conc.to_vector<float>();
+            CHECK(std::memcmp(r_ref.data(), r_conc.data(), r_ref.size() * sizeof(float)) == 0);
+            CHECK(std::memcmp(s_ref.data(), s_conc.data(), s_ref.size() * sizeof(float)) == 0);
+
+            CHECK_THROWS_AS(fused.enqueue(0, slots, x_dram, routed_conc, 0, 0, &live_rows, &sh), std::logic_error);
+            CHECK_THROWS_AS(unfused.enqueue(0, slots, x_dram, routed_conc, 0, 1, &live_rows, &sh), std::logic_error);
         }
     }
 }

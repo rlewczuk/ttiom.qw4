@@ -8,9 +8,11 @@
 
 #include <tt-metalium/base_types.hpp>
 #include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/program_descriptors.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/ops/dense_stream.hpp"
+#include "ttiom/ops/expert_shared.hpp"
 
 namespace ttiom::ops {
 
@@ -62,6 +64,16 @@ Bfp4ExpertDownPlan plan_bfp4_expert_down(
     const Bfp4ExpertDownConfig& cfg = {},
     bool out_l1_sharded = false);
 
+// Builds a standalone ProgramDescriptor for bfp4_expert_down (reusable for disjoint-core merges such as
+// bfp4_expert_down_with_shared). Validates inputs and throws std::invalid_argument on mismatch.
+tt::tt_metal::ProgramDescriptor make_bfp4_expert_down_descriptor(
+    const ttnn::Tensor& h,
+    const ttnn::Tensor& w_down,
+    const ttnn::Tensor& idx,
+    const ttnn::Tensor& out,
+    const Bfp4ExpertDownConfig& cfg = {},
+    std::optional<ttnn::Tensor> live_rows_table = std::nullopt);
+
 // Column-owning native Bfp4_b routed-expert down projection [M_live, K] x [K, N] with fused
 // strict ascending-group FP32 RNE accumulation from +0.0f into [1, 1, 32, N] FLOAT32 output.
 void bfp4_expert_down(
@@ -71,5 +83,23 @@ void bfp4_expert_down(
     const ttnn::Tensor& out,
     const Bfp4ExpertDownConfig& cfg = {},
     std::optional<ttnn::Tensor> live_rows_table = std::nullopt);
+
+// Disjoint-core concurrent op: runs native Bfp4_b bfp4_expert_down on its worker rectangle (64 cores for Qwen4
+// N = 2048) and expert_shared on 16 disjoint cores inside a single trace-safe, program-cache-safe ProgramDescriptor.
+void bfp4_expert_down_with_shared(
+    const ttnn::Tensor& h,
+    const ttnn::Tensor& w_routed_down,
+    const ttnn::Tensor& idx,
+    const ttnn::Tensor& routed_out,
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& w_shared_gate,
+    const ttnn::Tensor& w_shared_up,
+    const ttnn::Tensor& w_shared_down,
+    const ttnn::Tensor& shared_gate,
+    const ttnn::Tensor& shared_out,
+    const Bfp4ExpertDownConfig& down_cfg = {},
+    const ExpertSharedConfig& shared_cfg = {},
+    std::optional<ttnn::Tensor> live_rows_table = std::nullopt,
+    const ExpertSharedScales& shared_scales = {});
 
 }  // namespace ttiom::ops

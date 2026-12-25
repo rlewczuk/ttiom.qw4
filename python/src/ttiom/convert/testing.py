@@ -372,7 +372,7 @@ def write_mini_card_file(
     seed: int = 0,
     profile: str = "c3-gptq",
     experts: str = "auto",
-    shared_expert: str = "q8-code",
+    shared_expert: str = "bf16",
     include_drafter: bool | None = None,
     split_max_size: int = 0,
     jobs: int = 1,

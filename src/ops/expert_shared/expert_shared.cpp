@@ -24,6 +24,7 @@
 #include "ops/dense_stream/plan.hpp"
 #include "ops/expert_down/plan.hpp"
 #include "ops/expert_shared/expert_shared_kernel_sources.hpp"
+#include "ops/expert_shared/validate.hpp"
 #include "ops/q8_code_matmul/q8_code_matmul_kernel_sources.hpp"
 #include "ttiom/ops/q8_code_matmul.hpp"
 
@@ -514,6 +515,26 @@ struct ExpertDownWithSharedDeviceOperation {
 };
 
 }  // namespace
+
+namespace detail {
+
+ExpertSharedPlan validate_expert_shared_args(
+    const Tensor& x,
+    const Tensor& w_gate,
+    const Tensor& w_up,
+    const Tensor& w_down,
+    const Tensor& shared_gate,
+    const Tensor& out,
+    const ExpertSharedConfig& cfg,
+    const std::optional<Tensor>& live_rows_table,
+    const std::optional<std::vector<CoreCoord>>& override_cores,
+    const ExpertSharedScales& scales) {
+    return ttiom::ops::validate_expert_shared_args(
+               x, w_gate, w_up, w_down, shared_gate, out, cfg, live_rows_table, override_cores, scales)
+        .plan;
+}
+
+}  // namespace detail
 
 std::vector<CoreCoord> select_disjoint_expert_shared_cores(
     const DenseStreamDeviceInfo& dev, const CoreRangeSet& occupied) {

@@ -23,9 +23,10 @@ VT = GGUFValueType
 
 CARD_LAYOUT_VERSION = 1
 DEFAULT_PROFILE = "c3-gptq"
+DEFAULT_SHARED_EXPERT = "bf16"
 PROFILES = ("c3-gptq", "exact-mxfp4")
 EXPERT_MODES = ("auto", "bfp4-gptq", "bfp4-rtn", "mxfp4-coded", "bfp8")
-SHARED_EXPERT_MODES = ("q8-code", "bf16")
+SHARED_EXPERT_MODES = ("bf16", "q8-code")
 
 REQUIRED_CARD_KEYS = (
     "ttiom.card.layout_version",
@@ -102,7 +103,7 @@ def resolve_profile(
     profile: str = DEFAULT_PROFILE,
     *,
     experts: str = "auto",
-    shared_expert: str = "q8-code",
+    shared_expert: str = DEFAULT_SHARED_EXPERT,
     has_hessians: bool = False,
     source_all_mxfp4: bool = False,
 ) -> CardProfile:

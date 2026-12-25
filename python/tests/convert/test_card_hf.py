@@ -228,16 +228,26 @@ def test_card_gguf_expected_bytes_for_all_layouts():
 def test_card_profile_c3_gptq_resolution_and_refusal():
     """c3-gptq refuses missing --hessians unless explicit non-GPTQ --experts is passed."""
     with pytest.raises(ValueError, match=r"(?=.*--hessians)(?=.*--experts bfp4-rtn)"):
-        card_profile.resolve_profile("c3-gptq", experts="auto", shared_expert="q8-code", has_hessians=False)
+        card_profile.resolve_profile("c3-gptq", experts="auto", has_hessians=False)
 
     with pytest.raises(ValueError, match=r"(?=.*--hessians)(?=.*--experts bfp4-rtn)"):
-        card_profile.resolve_profile("c3-gptq", experts="bfp4-gptq", shared_expert="q8-code", has_hessians=False)
+        card_profile.resolve_profile("c3-gptq", experts="bfp4-gptq", has_hessians=False)
 
-    prof = card_profile.resolve_profile("c3-gptq", experts="auto", shared_expert="q8-code", has_hessians=True)
-    assert prof.profile_name == "C3-GPTQ-v1"
-    assert prof.expert_type == card_gguf.CardType.TTIOM_BFP4_B
-    assert prof.shared_expert_type == card_gguf.CardType.TTIOM_Q8_CODE_SCALE
-    assert prof.gptq_enabled is True
+    prof_default = card_profile.resolve_profile("c3-gptq", experts="auto", has_hessians=True)
+    assert prof_default.profile_name == "C3-GPTQ-v1"
+    assert prof_default.expert_type == card_gguf.CardType.TTIOM_BFP4_B
+    assert prof_default.shared_expert_mode == "bf16"
+    assert prof_default.shared_expert_dtype == "bf16"
+    assert prof_default.shared_expert_type == card_gguf.CardType.TTIOM_BF16_TILED
+    assert prof_default.gptq_enabled is True
+
+    prof_q8 = card_profile.resolve_profile("c3-gptq", experts="auto", shared_expert="q8-code", has_hessians=True)
+    assert prof_q8.profile_name == "C3-GPTQ-v1"
+    assert prof_q8.expert_type == card_gguf.CardType.TTIOM_BFP4_B
+    assert prof_q8.shared_expert_mode == "q8-code"
+    assert prof_q8.shared_expert_dtype == "q8_code"
+    assert prof_q8.shared_expert_type == card_gguf.CardType.TTIOM_Q8_CODE_SCALE
+    assert prof_q8.gptq_enabled is True
 
     prof_rtn = card_profile.resolve_profile("c3-gptq", experts="bfp4-rtn", shared_expert="bf16", has_hessians=False)
     assert prof_rtn.expert_type == card_gguf.CardType.TTIOM_BFP4_B
@@ -247,10 +257,11 @@ def test_card_profile_c3_gptq_resolution_and_refusal():
 
 def test_card_profile_json_sha256_and_descriptors():
     """Canonical profile JSON embeds verifiable profile_sha256 and descriptors match expected_bytes."""
-    prof = card_profile.resolve_profile("c3-gptq", experts="auto", shared_expert="q8-code", has_hessians=True)
+    prof = card_profile.resolve_profile("c3-gptq", experts="auto", has_hessians=True)
     raw = card_profile.profile_json(prof)
     parsed = json.loads(raw)
     assert parsed["profile_name"] == "C3-GPTQ-v1"
+    assert parsed["shared_expert_dtype"] == "bf16"
     assert parsed["kv_dtype"] == "bfp8_b"
     assert parsed["index_dtype"] == "bfp8_b"
     assert parsed["fp32_parts"] == ["hc", "gdn_state", "qsa_softmax", "router"]
@@ -505,7 +516,7 @@ def built_card_primary(mini_hf_with_stats, tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def built_card_variants(mini_hf_with_stats, tmp_path_factory):
-    """Build sharded and bf16-shared Card File variants once for the module."""
+    """Build sharded and q8-code-shared Card File variants once for the module."""
     ckpt_dir, stats_dir = mini_hf_with_stats
     root = tmp_path_factory.mktemp("built_card_variants")
     out: dict[str, object] = {}
@@ -518,12 +529,12 @@ def built_card_variants(mini_hf_with_stats, tmp_path_factory):
             split_max_size=256 * 1024,
             jobs=1,
         )
-        out["shared_bf16"] = card.build_card(
+        out["shared_q8"] = card.build_card(
             ckpt_dir,
-            root / "mini-bf16sh.card.gguf",
+            root / "mini-q8sh.card.gguf",
             profile="c3-gptq",
             experts="bfp4-rtn",
-            shared_expert="bf16",
+            shared_expert="q8-code",
             include_drafter=False,
             jobs=1,
         )
@@ -583,8 +594,8 @@ def test_card_hf_single_sharded_and_drafter_alignment(built_card_primary, built_
     assert not any(t.name.startswith(f"blk.{testing.DEFAULT_SHAPE.layers}.") for t in nd.tensors)
 
 
-def test_card_hf_c3_gptq_type_assignment_and_shared_bf16(built_card_primary, built_card_variants):
-    """AC 2: exact uint32 private type IDs match C3-GPTQ-v1 and --shared-expert bf16."""
+def test_card_hf_c3_gptq_type_assignment_and_shared_q8_override(built_card_primary, built_card_variants):
+    """AC 2: exact uint32 private type IDs match C3-GPTQ-v1 (BF16 shared_expert) and --shared-expert q8-code."""
     hdr = card_gguf.read_gguf_header(built_card_primary["single"][0])
     by_name = {t.name: t for t in hdr.tensors}
 
@@ -592,10 +603,12 @@ def test_card_hf_c3_gptq_type_assignment_and_shared_bf16(built_card_primary, bui
     assert by_name["blk.0.ffn_gate_exps.weight"].type_id == 0x8001
     assert by_name["blk.0.ffn_up_exps.weight"].type_id == 0x8001
     assert by_name["blk.0.ffn_down_exps.weight"].type_id == 0x8001
-    # Shared expert -> TTIOM_Q8_CODE_SCALE (0x8003)
-    assert by_name["blk.0.ffn_gate_shexp.weight"].type_id == 0x8003
-    assert by_name["blk.0.ffn_up_shexp.weight"].type_id == 0x8003
-    assert by_name["blk.0.ffn_down_shexp.weight"].type_id == 0x8003
+    # Shared expert -> TTIOM_BF16_TILED (0x8004) by default under C3-GPTQ-v1
+    assert by_name["blk.0.ffn_gate_shexp.weight"].type_id == 0x8004
+    assert by_name["blk.0.ffn_up_shexp.weight"].type_id == 0x8004
+    assert by_name["blk.0.ffn_down_shexp.weight"].type_id == 0x8004
+    prof = json.loads(hdr.kv_value("ttiom.card.profile"))
+    assert prof["shared_expert_dtype"] == "bf16"
     # Bulk dense + lm_head -> TTIOM_BFP8_B (0x8000)
     for name in (
         "output.weight",
@@ -630,12 +643,16 @@ def test_card_hf_c3_gptq_type_assignment_and_shared_bf16(built_card_primary, bui
     assert by_name["blk.0.ssm_dt.bias"].type_id == int(QT.F32)
     assert by_name["blk.0.ssm_a"].type_id == int(QT.F32)
 
-    # --shared-expert bf16 + --experts bfp4-rtn
-    hdr_bf16 = card_gguf.read_gguf_header(built_card_variants["shared_bf16"][0])
-    by_name_bf16 = {t.name: t for t in hdr_bf16.tensors}
-    assert by_name_bf16["blk.0.ffn_gate_shexp.weight"].type_id == 0x8004
-    src_bf16 = json.loads(hdr_bf16.kv_value("ttiom.card.source"))
-    assert src_bf16["gptq"]["enabled"] is False
+    # --shared-expert q8-code + --experts bfp4-rtn
+    hdr_q8 = card_gguf.read_gguf_header(built_card_variants["shared_q8"][0])
+    by_name_q8 = {t.name: t for t in hdr_q8.tensors}
+    assert by_name_q8["blk.0.ffn_gate_shexp.weight"].type_id == 0x8003
+    assert by_name_q8["blk.0.ffn_up_shexp.weight"].type_id == 0x8003
+    assert by_name_q8["blk.0.ffn_down_shexp.weight"].type_id == 0x8003
+    prof_q8 = json.loads(hdr_q8.kv_value("ttiom.card.profile"))
+    assert prof_q8["shared_expert_dtype"] == "q8_code"
+    src_q8 = json.loads(hdr_q8.kv_value("ttiom.card.source"))
+    assert src_q8["gptq"]["enabled"] is False
 
 
 def test_card_hf_cli_refuses_missing_hessians_and_accepts_bfp4_rtn(mini_hf_with_stats, tmp_path, capsys):
@@ -835,7 +852,7 @@ def test_card_hf_resumable_journal_and_restart(mini_hf_with_stats, built_card_pr
                 out_path,
                 profile="c3-gptq",
                 hessians_dir=stats_dir,
-                shared_expert="bf16",
+                shared_expert="q8-code",
                 include_drafter=False,
                 jobs=1,
             )
@@ -858,13 +875,13 @@ def test_card_hf_resumable_journal_and_restart(mini_hf_with_stats, built_card_pr
             out_path,
             profile="c3-gptq",
             hessians_dir=stats_dir,
-            shared_expert="bf16",
+            shared_expert="q8-code",
             include_drafter=False,
             jobs=1,
             restart=True,
         )
         hdr = card_gguf.read_gguf_header(out_path)
-        assert next(t for t in hdr.tensors if t.name == "blk.0.ffn_gate_shexp.weight").type_id == 0x8004
+        assert next(t for t in hdr.tensors if t.name == "blk.0.ffn_gate_shexp.weight").type_id == 0x8003
 
 
 def test_card_hf_write_mini_card_file_helper_and_alt_expert_modes(mini_hf_with_stats, tmp_path):

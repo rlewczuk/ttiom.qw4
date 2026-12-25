@@ -528,12 +528,12 @@ def test_vhead_unreorder_matches_scalar_formula():
 
 
 def test_profile_exact_mxfp4_and_all_mxfp4_auto_default():
-    # All-MXFP4 GGUF with --experts auto defaults to mxfp4-coded without requiring --hessians
-    prof_mxfp4 = card_profile.resolve_profile(
-        "c3-gptq", experts="auto", shared_expert="q8-code", has_hessians=False, source_all_mxfp4=True
-    )
+    # All-MXFP4 GGUF with --experts auto defaults to mxfp4-coded and bf16 shared_expert without requiring --hessians
+    prof_mxfp4 = card_profile.resolve_profile("c3-gptq", experts="auto", has_hessians=False, source_all_mxfp4=True)
     assert prof_mxfp4.expert_mode == "mxfp4-coded"
     assert prof_mxfp4.expert_type == card_gguf.CardType.TTIOM_MXFP4_CODED
+    assert prof_mxfp4.shared_expert_dtype == "bf16"
+    assert prof_mxfp4.shared_expert_type == card_gguf.CardType.TTIOM_BF16_TILED
     assert prof_mxfp4.gptq_enabled is False
 
     # All-MXFP4 GGUF with explicit --experts bfp4-gptq --hessians upgrades to TTIOM_BFP4_B GPTQ
@@ -542,6 +542,7 @@ def test_profile_exact_mxfp4_and_all_mxfp4_auto_default():
     )
     assert prof_up.expert_mode == "bfp4-gptq"
     assert prof_up.expert_type == card_gguf.CardType.TTIOM_BFP4_B
+    assert prof_up.shared_expert_type == card_gguf.CardType.TTIOM_Q8_CODE_SCALE
     assert prof_up.gptq_enabled is True
 
     # Non-MXFP4 without --hessians refuses naming --hessians, --experts bfp4-rtn, and --experts bfp8

@@ -704,9 +704,6 @@ struct HotExpertFfn::State {
                 return;
             }
             if (fused_experts && bfp4_native_hot(hot)) {
-                if (shared != nullptr) {
-                    throw std::logic_error(std::string(kWho) + ": concurrent Shared Expert requires MXFP4 HotKernel");
-                }
                 const std::optional<ttnn::Tensor> live =
                     live_rows != nullptr ? std::optional<ttnn::Tensor>(*live_rows) : std::nullopt;
                 const std::uint32_t m_live = live ? 1U : kTile;
@@ -720,13 +717,44 @@ struct HotExpertFfn::State {
                     ops::Bfp4ExpertGateUpConfig{
                         .swiglu_limit = shape.swiglu_limit, .fidelity = mt::MathFidelity::LoFi, .m_live = m_live},
                     live);
-                ops::bfp4_expert_down(
-                    f.h,
-                    slots.down,
-                    b.idx,
-                    out,
-                    ops::Bfp4ExpertDownConfig{.fidelity = mt::MathFidelity::LoFi, .m_live = m_live},
-                    live);
+                if (shared != nullptr) {
+                    ops::ExpertSharedScales shared_scales;
+                    if (shared->w_gate_scales != nullptr) {
+                        shared_scales.w_gate_scales = *shared->w_gate_scales;
+                    }
+                    if (shared->w_up_scales != nullptr) {
+                        shared_scales.w_up_scales = *shared->w_up_scales;
+                    }
+                    if (shared->w_down_scales != nullptr) {
+                        shared_scales.w_down_scales = *shared->w_down_scales;
+                    }
+                    ops::bfp4_expert_down_with_shared(
+                        f.h,
+                        slots.down,
+                        b.idx,
+                        out,
+                        *shared->x,
+                        *shared->w_gate,
+                        *shared->w_up,
+                        *shared->w_down,
+                        *shared->shared_gate,
+                        *shared->out,
+                        ops::Bfp4ExpertDownConfig{.fidelity = mt::MathFidelity::LoFi, .m_live = m_live},
+                        ops::ExpertSharedConfig{
+                            .fidelity = shared->fidelity,
+                            .m_live = shared->m_live,
+                            .weight_format = shared->weight_format},
+                        live,
+                        shared_scales);
+                } else {
+                    ops::bfp4_expert_down(
+                        f.h,
+                        slots.down,
+                        b.idx,
+                        out,
+                        ops::Bfp4ExpertDownConfig{.fidelity = mt::MathFidelity::LoFi, .m_live = m_live},
+                        live);
+                }
                 return;
             }
             if (shared != nullptr) {
@@ -735,7 +763,8 @@ struct HotExpertFfn::State {
             ffn(f, slots, t.mask, x, b.group_weights, b.idx);
         } else {
             if (shared != nullptr) {
-                throw std::logic_error(std::string(kWho) + ": concurrent Shared Expert requires MXFP4 HotKernel");
+                throw std::logic_error(
+                    std::string(kWho) + ": concurrent Shared Expert requires MXFP4 or bfp4_native HotKernel");
             }
             for (int g = 0; g < b.groups; ++g) {
                 ttnn::copy(x, group_x[static_cast<std::size_t>(g)]);

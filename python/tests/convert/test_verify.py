@@ -321,12 +321,11 @@ def test_verify_card_rejects_metadata_and_header_defects(built_card_models, buil
         verify.verify(p_leak, check_values=False)
 
 
-def test_verify_card_rejects_payload_invariants(built_card_models, tmp_path):
+def test_verify_card_rejects_payload_invariants(built_card_models, mini_checkpoint, tmp_path):
     """Defects 7 & 8: -0 in TTIOM_BFP4_B / TTIOM_BFP8_B, non-finite BF16 and Q8Code scale."""
     single = built_card_models["single"]
     hdr = card_gguf.read_gguf_header(single)
     by_name = {t.name: t for t in hdr.tensors}
-    descs = json.loads(hdr.kv_value("ttiom.card.tensors"))
 
     # Reuse one copy and restore mutated bytes after each check to stay well under the 8 MiB write budget.
     work = tmp_path / "mutate.card.gguf"
@@ -355,11 +354,30 @@ def test_verify_card_rejects_payload_invariants(built_card_models, tmp_path):
     t_dense = by_name["output.weight"]
     check_mutation(t_dense.data_offset + 64, bytes([0x80]), "-0")
 
-    # 8a. Non-finite BF16 in TTIOM_BF16_TILED
+    # 8a. Non-finite BF16 in TTIOM_BF16_TILED (both small dense and default BF16 shared_expert)
     t_conv = by_name["blk.0.ssm_conv1d.weight"]
     check_mutation(t_conv.data_offset, np.array([0x7FC0], dtype="<u2").tobytes(), "non-finite BF16")
+    t_sh_bf16 = by_name["blk.0.ffn_gate_shexp.weight"]
+    assert t_sh_bf16.type_id == int(card_gguf.CardType.TTIOM_BF16_TILED)
+    check_mutation(t_sh_bf16.data_offset, np.array([0x7FC0], dtype="<u2").tobytes(), "non-finite BF16")
 
-    # 8b. Non-finite binary16 scale in TTIOM_Q8_CODE_SCALE
-    t_sh = by_name["blk.0.ffn_gate_shexp.weight"]
-    scale_off = descs[t_sh.name]["scale_offset_bytes"]
-    check_mutation(t_sh.data_offset + scale_off, np.array([0x7E00], dtype="<u2").tobytes(), "non-finite.*scale")
+    # 8b. Non-finite binary16 scale in TTIOM_Q8_CODE_SCALE (explicit shared_expert="q8-code")
+    work_q8 = testing.write_mini_card_file(
+        tmp_path / "mutate_q8.card.gguf",
+        checkpoint_dir=mini_checkpoint,
+        experts="bfp4-rtn",
+        shared_expert="q8-code",
+        include_drafter=False,
+    )[0]
+    hdr_q8 = card_gguf.read_gguf_header(work_q8)
+    by_name_q8 = {t.name: t for t in hdr_q8.tensors}
+    descs_q8 = json.loads(hdr_q8.kv_value("ttiom.card.tensors"))
+    t_sh_q8 = by_name_q8["blk.0.ffn_gate_shexp.weight"]
+    assert t_sh_q8.type_id == int(card_gguf.CardType.TTIOM_Q8_CODE_SCALE)
+    scale_off = descs_q8[t_sh_q8.name]["scale_offset_bytes"]
+    with open(work_q8, "r+b") as f:
+        f.seek(t_sh_q8.data_offset + scale_off)
+        f.write(np.array([0x7E00], dtype="<u2").tobytes())
+    assert cli.main(["verify", str(work_q8)]) == 1
+    with pytest.raises(VerifyError, match="non-finite.*scale"):
+        verify.verify(work_q8)
