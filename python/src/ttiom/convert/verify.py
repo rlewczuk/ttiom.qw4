@@ -20,6 +20,7 @@ from ttiom.convert import gguf as tg
 from ttiom.convert.card_gguf import CardType
 
 QT = gguf.GGMLQuantizationType
+VT = gguf.GGUFValueType
 _SHARD_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$")
 _CHUNK_BYTES = 16 << 20  # 16 MiB
 
@@ -65,7 +66,6 @@ _REQUIRED_TOKENIZER_KEYS = (
     "tokenizer.ggml.pre",
     "tokenizer.ggml.tokens",
     "tokenizer.ggml.token_type",
-    "tokenizer.ggml.bos_token_id",
     "tokenizer.ggml.eos_token_id",
 )
 
@@ -93,6 +93,15 @@ def _get(reader: gguf.GGUFReader, key: str, path: Path):
     if field is None:
         raise VerifyError(f"{path.name}: missing required metadata key {key!r}")
     return field.contents()
+
+
+def _check_optional_bos_token_id(path: Path, value: Any, vtype: gguf.GGUFValueType | None, vocab_size: int) -> None:
+    if vtype != VT.UINT32 or isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        got = vtype.name if vtype is not None else type(value).__name__
+        raise VerifyError(f"{path.name}: tokenizer.ggml.bos_token_id must be uint32 (got {got})")
+    bos = int(value)
+    if bos < 0 or bos >= vocab_size:
+        raise VerifyError(f"{path.name}: tokenizer.ggml.bos_token_id {bos} outside vocabulary [0, {vocab_size})")
 
 
 def _discover_shard_set[T](
@@ -475,6 +484,10 @@ def _verify_card(path: Path, initial: card_gguf.GgufHeader, *, check_values: boo
         _card_get(h0, key, p0)
     for key in _REQUIRED_TOKENIZER_KEYS:
         _card_get(h0, key, p0)
+    bos_kv = h0.kvs.get("tokenizer.ggml.bos_token_id")
+    if bos_kv is not None:
+        tokens = _card_get(h0, "tokenizer.ggml.tokens", p0)
+        _check_optional_bos_token_id(p0, bos_kv.value, bos_kv.vtype, len(tokens))
     ple_layers = h0.kv_value("qwen4exp.ple.layers") or []
     if ple_layers:
         for key in _REQUIRED_PLE_KEYS:
@@ -684,6 +697,10 @@ def verify(path: Path | str, *, check_values: bool = True) -> VerifySummary:
         raise VerifyError(
             f"{p0.name}: tokenizer length ({len(tokens)}/{len(token_types)}) != vocab_size ({vocab_size})"
         )
+    bos_field = r0.get_field("tokenizer.ggml.bos_token_id")
+    if bos_field is not None:
+        bos_vtype = bos_field.types[0] if bos_field.types else None
+        _check_optional_bos_token_id(p0, bos_field.contents(), bos_vtype, vocab_size)
 
     ple_layers_field = r0.get_field("qwen4exp.ple.layers")
     ple_layers = [int(x) for x in ple_layers_field.contents()] if ple_layers_field is not None else []

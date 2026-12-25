@@ -381,3 +381,76 @@ def test_verify_card_rejects_payload_invariants(built_card_models, mini_checkpoi
     assert cli.main(["verify", str(work_q8)]) == 1
     with pytest.raises(VerifyError, match="non-finite.*scale"):
         verify.verify(work_q8)
+
+
+def test_verify_accepts_absent_bos_token_id_and_requires_eos(built_models, built_card_models, tmp_path):
+    # Portable GGUF without bos_token_id passes; without eos_token_id fails.
+    p_kvs, p_tensors = _header(built_models["bf16"])
+    p_no_bos = tmp_path / "no_bos.gguf"
+    tg.write_portable_header(p_no_bos, [kv for kv in p_kvs if kv[0] != "tokenizer.ggml.bos_token_id"], p_tensors)
+    summary = verify.verify(p_no_bos)
+    assert summary.shard_count == 1
+    assert cli.main(["verify", str(p_no_bos)]) == 0
+
+    p_no_eos = tmp_path / "no_eos.gguf"
+    tg.write_portable_header(p_no_eos, [kv for kv in p_kvs if kv[0] != "tokenizer.ggml.eos_token_id"], p_tensors)
+    with pytest.raises(VerifyError, match="tokenizer.ggml.eos_token_id"):
+        verify.verify(p_no_eos, check_values=False)
+
+    # Card File without bos_token_id passes; without eos_token_id fails.
+    c_kvs, c_tensors = _card_header_parts(built_card_models["single"])
+    c_no_bos = tmp_path / "no_bos.card.gguf"
+    card_gguf.write_card_header(c_no_bos, [kv for kv in c_kvs if kv[0] != "tokenizer.ggml.bos_token_id"], c_tensors)
+    c_summary = verify.verify(c_no_bos)
+    assert c_summary.shard_count == 1
+    assert cli.main(["verify", str(c_no_bos)]) == 0
+
+    c_no_eos = tmp_path / "no_eos.card.gguf"
+    card_gguf.write_card_header(c_no_eos, [kv for kv in c_kvs if kv[0] != "tokenizer.ggml.eos_token_id"], c_tensors)
+    with pytest.raises(VerifyError, match="tokenizer.ggml.eos_token_id"):
+        verify.verify(c_no_eos, check_values=False)
+
+
+def test_verify_validates_bos_token_id_when_present(built_models, built_card_models, tmp_path):
+    def replace_kv(kvs, key, vtype, value):
+        return [(k, vtype, value) if k == key else kv for kv in kvs for k in (kv[0],)]
+
+    # Portable GGUF
+    p_kvs, p_tensors = _header(built_models["bf16"])
+    p_vocab = len(next(kv[2] for kv in p_kvs if kv[0] == "tokenizer.ggml.tokens"))
+
+    p_ok = tmp_path / "bos_ok.gguf"
+    tg.write_portable_header(p_ok, replace_kv(p_kvs, "tokenizer.ggml.bos_token_id", VT.UINT32, p_vocab - 1), p_tensors)
+    verify.verify(p_ok, check_values=False)
+
+    p_oor = tmp_path / "bos_oor.gguf"
+    tg.write_portable_header(p_oor, replace_kv(p_kvs, "tokenizer.ggml.bos_token_id", VT.UINT32, p_vocab), p_tensors)
+    with pytest.raises(VerifyError, match="bos_token_id"):
+        verify.verify(p_oor, check_values=False)
+
+    for tag, vtype, value in (("str", VT.STRING, "0"), ("i32", VT.INT32, 0)):
+        p_bad = tmp_path / f"bos_{tag}.gguf"
+        tg.write_portable_header(p_bad, replace_kv(p_kvs, "tokenizer.ggml.bos_token_id", vtype, value), p_tensors)
+        with pytest.raises(VerifyError, match="bos_token_id"):
+            verify.verify(p_bad, check_values=False)
+
+    # Card File
+    c_kvs, c_tensors = _card_header_parts(built_card_models["single"])
+    c_vocab = len(next(kv[2] for kv in c_kvs if kv[0] == "tokenizer.ggml.tokens"))
+
+    c_ok = tmp_path / "bos_ok.card.gguf"
+    card_gguf.write_card_header(
+        c_ok, replace_kv(c_kvs, "tokenizer.ggml.bos_token_id", VT.UINT32, c_vocab - 1), c_tensors
+    )
+    verify.verify(c_ok, check_values=False)
+
+    c_oor = tmp_path / "bos_oor.card.gguf"
+    card_gguf.write_card_header(c_oor, replace_kv(c_kvs, "tokenizer.ggml.bos_token_id", VT.UINT32, c_vocab), c_tensors)
+    with pytest.raises(VerifyError, match="bos_token_id"):
+        verify.verify(c_oor, check_values=False)
+
+    for tag, vtype, value in (("str", VT.STRING, "0"), ("i32", VT.INT32, 0)):
+        c_bad = tmp_path / f"bos_{tag}.card.gguf"
+        card_gguf.write_card_header(c_bad, replace_kv(c_kvs, "tokenizer.ggml.bos_token_id", vtype, value), c_tensors)
+        with pytest.raises(VerifyError, match="bos_token_id"):
+            verify.verify(c_bad, check_values=False)
