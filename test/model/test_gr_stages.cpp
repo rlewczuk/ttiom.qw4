@@ -659,8 +659,14 @@ TEST_CASE(
             seed_l12();
             run_l1_to_l2();
             tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+            const auto read_attn_x = [&] {
+                if (b.handoff.gdn_reads_l1 && b.attn_x_l1.has_value()) {
+                    return t::read_floats(ttnn::to_memory_config(*b.attn_x_l1, ttnn::DRAM_MEMORY_CONFIG));
+                }
+                return t::read_floats(b.attn_x);
+            };
             const std::vector<float> eager_l1_out = t::read_floats(b.streams);
-            const std::vector<float> eager_l2_x = t::read_floats(b.attn_x);
+            const std::vector<float> eager_l2_x = read_attn_x();
             check_close(
                 "L1 out (WriteNormFfnCombine)",
                 first_m(eager_l1_out, m, t::kHc * t::kDim),
@@ -677,7 +683,7 @@ TEST_CASE(
             tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
             CHECK(bitwise_equal(
                 first_m(t::read_floats(b.streams), m, t::kHc * t::kDim), first_m(eager_l1_out, m, t::kHc * t::kDim)));
-            CHECK(bitwise_equal(first_m(t::read_floats(b.attn_x), m, t::kDim), first_m(eager_l2_x, m, t::kDim)));
+            CHECK(bitwise_equal(first_m(read_attn_x(), m, t::kDim), first_m(eager_l2_x, m, t::kDim)));
 
             // Site 4: Layer 39 FFN -> WriteNormFfnCombine -> DRAM streams + final_mix (skipping NormOnly).
             t::StepContext ctx39{.driver = d, .program = p, .step = step, .layer = 39, .first = 10, .rows = rows};
@@ -1056,8 +1062,9 @@ TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=51
     CHECK(kIntraGrBytesPerCore + handoff_bytes <= 112U * 1024U);
     CHECK(kIntraGrBytesPerCore + handoff_bytes + kMaxProgramCbBytesPerCore <= 412U * 1024U);
 
-    // Default handoff opt-in flags: fused QSA, router, and Shared Expert read/write L1 on Backbone; the rest are false.
-    CHECK_FALSE(b32.handoff.gdn_reads_l1);
+    // Default handoff opt-in flags: fused GDN, QSA, router, and Shared Expert read/write L1 on Backbone; the rest are
+    // false.
+    CHECK(b32.handoff.gdn_reads_l1);
     CHECK_FALSE(b32.handoff.gdn_writes_l1);
     CHECK_FALSE(b32.handoff.gdn_needs_x32);
     CHECK(b32.handoff.qsa_reads_l1);

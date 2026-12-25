@@ -132,6 +132,12 @@ q::GdnState& state(t::Fixture& f) {
 
 void finish() { tt::tt_metal::distributed::Finish(device().mesh_command_queue(0)); }
 
+void mirror_attn_x_l1(q::Buffers& b) {
+    if (b.handoff.gdn_reads_l1 && b.attn_x_l1.has_value()) {
+        ttnn::to_memory_config(b.attn_x, b.attn_x_l1->memory_config(), std::nullopt, *b.attn_x_l1);
+    }
+}
+
 // HF's conv state [8192, 4] → the device's history [3, 8192] (support/conv_history.hpp).
 std::vector<float> hf_history(const t::HostTensor<float>& conv) { return t::gdn_hf_history(conv.data); }
 
@@ -752,6 +758,7 @@ TEST_SUITE("stage") {
         std::vector<float> want_a, want_b;
         const auto got = d.run_step(rows.step(), t::kDecodeR, {"gdn.a", "gdn.b"}, [&](t::StepContext& c) {
             c.write(program.buffers().attn_x, "attn.x");
+            mirror_attn_x_l1(program.buffers());
             restore(f, d.golden(), 0, 64);
             program.slots().gdn->run(kLayer);
             // The separate calls on the same attn_x, as main makes them: the merge changes no bit.
@@ -875,6 +882,7 @@ TEST_SUITE("stage") {
         ttiom::dense::ShapeEnv& env = d.env(t::kDecodeR);
         d.run_step(rows.step(), t::kDecodeR, {}, [&](t::StepContext& c) {
             c.write(program.buffers().attn_x, "attn.x");
+            mirror_attn_x_l1(program.buffers());
             ttiom::dense::PointSink* sink = env.points;
             env.points = nullptr;
             const auto run = [&] { program.slots().gdn->run(kLayer); };
@@ -2256,6 +2264,7 @@ TEST_SUITE("stage") {
                 r.session_state().gdn->reset(0);
                 const t::HostTensor<float> x = g.rows(kL, "attn.x", pos, n_rows);
                 write_padded(prog->buffers().attn_x, x);
+                mirror_attn_x_l1(prog->buffers());
                 write_padded(prog->buffers().attn_x32, x);
 
                 GdnCapture cap;
@@ -2341,6 +2350,7 @@ TEST_SUITE("stage") {
                 prog->write_tables(0);
                 const t::HostTensor<float> x = g.rows(kL, "attn.x", 64, 1);
                 write_padded(prog->buffers().attn_x, x);
+                mirror_attn_x_l1(prog->buffers());
                 rec->session_state().gdn->reset(0);
                 prog->slots().gdn->run(kL);  // warm-up
                 rec->session_state().gdn->reset(0);
@@ -2409,6 +2419,7 @@ TEST_SUITE("stage") {
             }
             ttnn::copy_to_device(
                 ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::BFLOAT16), nullptr), prog->buffers().attn_x);
+            mirror_attn_x_l1(prog->buffers());
             prog->slots().gdn->run(kL);
             finish();
             struct Out {
@@ -2432,6 +2443,141 @@ TEST_SUITE("stage") {
         CHECK(mix.z.fidelity == ttiom::dense::Fidelity::HiFi4);
         CHECK(mix.out.fidelity == ttiom::dense::Fidelity::HiFi2);
         CHECK_FALSE(bitwise(ord.y, mix.y));
+    }
+
+    TEST_CASE("gdn: gdn_reads_l1 opt-in matrix, DRAM-poison proof, and mixed-fidelity single-call bitwise Exact") {
+        // 1. Opt-in matrix: gdn_reads_l1 is true iff R == 32 && gr_fused && fuse_.proj.
+        {
+            t::Fixture& f_def = fixture();
+            t::Driver d_def(f_def, "s1", kLayer);
+            CHECK(d_def.program(t::kDecodeR).buffers().handoff.gdn_reads_l1);
+            CHECK_FALSE(d_def.program(t::kChunkR).buffers().handoff.gdn_reads_l1);
+
+            t::Fixture& f_noproj = fixture(std::string("gates,norm"));
+            t::Driver d_noproj(f_noproj, "s1", kLayer);
+            CHECK_FALSE(d_noproj.program(t::kDecodeR).buffers().handoff.gdn_reads_l1);
+
+            t::Fixture& f_unfused =
+                t::Fixture::get({.layers = {kLayer}, .precision = std::nullopt, .top = false, .gr_fused = false});
+            t::Driver d_unfused(f_unfused, "s1", kLayer);
+            CHECK_FALSE(d_unfused.program(t::kDecodeR).buffers().handoff.gdn_reads_l1);
+
+            // 2. DRAM-poison proof: with gdn_reads_l1 == true, poisoning DRAM attn_x does not alter any GDN output.
+            const t::Golden& g = d_def.golden();
+            const std::vector<std::int32_t> id1{g.tokens().at(64)};
+            const ttiom::dense::Step dec1{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = id1,
+                .start_pos = 64,
+                .logits = ttiom::dense::Logits::Last};
+            const std::vector<std::string> pts = {"gdn.qkv", "gdn.z", "gdn.a", "gdn.b", "attn.y"};
+
+            restore(f_unfused, g, 0, 64);
+            const auto ref_cap =
+                d_unfused.run_step(dec1, t::kDecodeR, pts, [&](t::StepContext& c) { gdn_call(c, q::GdnVariant::A); });
+
+            restore(f_def, g, 0, 64);
+            const t::HostTensor<float> poison{{1, t::kDim}, std::vector<float>(t::kDim, -999.0f)};
+            const auto l1_cap = d_def.run_step(dec1, t::kDecodeR, pts, [&](t::StepContext& c) {
+                q::Buffers& b = c.program.buffers();
+                REQUIRE(b.handoff.gdn_reads_l1);
+                REQUIRE(b.attn_x_l1.has_value());
+                c.write(b.attn_x, "attn.x");
+                mirror_attn_x_l1(b);
+                c.write(b.attn_x, poison);  // poison DRAM attn_x after mirroring to L1
+                c.program.slots().gdn->run(c.layer);
+                c.point("attn.y", b.attn_y);
+            });
+
+            for (const std::string& pt : pts) {
+                CAPTURE(pt);
+                CHECK(bitwise(l1_cap.at(pt).values, ref_cap.at(pt).values));
+            }
+        }
+
+        // 3. Mixed-fidelity single-call (qkv=hifi2, z=hifi2, a/b=bf16 hifi4): L1 path matches DRAM path bitwise.
+        {
+            const ttiom::GgufSet& gguf = fixture().gguf();
+            const t::Golden g = t::Golden::open("s1");
+            const std::span<const std::int32_t> ids(g.tokens());
+
+            auto run_mix = [&](bool gr_fused) {
+                ttiom::dense::Config cfg;
+                cfg.context_length = 4096;
+                cfg.chunk_tokens = 128;
+                cfg.sessions = 1;
+                cfg.gdn_fuse = "proj,gates,norm";
+                cfg.gr_fused = gr_fused;
+                cfg.dense_stream = true;
+                cfg.dense_lossy = "gdn_qkv,gdn_z,gdn_out";
+                cfg.dense_lossy_fidelity = "gdn_qkv=hifi2,gdn_z=hifi2,gdn_out=hifi2";
+                q::RecipeOptions ropts;
+                ropts.layers = std::vector<int>{kLayer};
+                ropts.top = false;
+                ropts.allocate_state = true;
+                q::Recipe rec(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
+                ttiom::dense::MemoryReport rep;
+                const ttiom::dense::Context ctx{.device = device(), .gguf = &gguf};
+                rec.load(ctx, rep);
+
+                ttiom::dense::ShapeEnv senv{.device = device(), .R = t::kDecodeR, .config = cfg, .rows = 1, .step = 1};
+                auto prog = rec.program(senv);
+                CHECK(prog->buffers().handoff.gdn_reads_l1 == gr_fused);
+                const ttiom::dense::Step step{
+                    .mode = ttiom::dense::Mode::Decode,
+                    .tokens = ids.subspan(64, 1),
+                    .start_pos = 64,
+                    .logits = ttiom::dense::Logits::None};
+                prog->tables({&step, 1});
+                prog->write_tables(0);
+                rec.session_state().gdn->reset(0);
+
+                const auto& sh = prog->buffers().attn_x.logical_shape();
+                const auto src = g.rows(kLayer, "attn.x", 64, 1);
+                std::vector<bfloat16> v(static_cast<std::size_t>(sh[-2]) * sh[-1], bfloat16(0.0f));
+                for (std::size_t i = 0; i < std::min(v.size(), src.data.size()); ++i) {
+                    v[i] = bfloat16(src.data[i]);
+                }
+                ttnn::copy_to_device(
+                    ttnn::Tensor::from_vector(v, q::spec(sh, ttnn::DataType::BFLOAT16), nullptr),
+                    prog->buffers().attn_x);
+                mirror_attn_x_l1(prog->buffers());
+
+                std::map<std::string, std::vector<float>> out;
+                struct Sink final : ttiom::dense::PointSink {
+                    explicit Sink(std::map<std::string, std::vector<float>>* d) : dst(d) {}
+                    std::map<std::string, std::vector<float>>* dst;
+                    void step_begin(const ttiom::dense::Step&) override {}
+                    bool runs_layer(int) const override { return true; }
+                    void at_point(
+                        std::string_view name,
+                        int,
+                        ttnn::Tensor& ten,
+                        int rows,
+                        const ttiom::dense::PointMap*) override {
+                        auto vals = t::read_floats(ten);
+                        const std::size_t cols = vals.size() / 32U;
+                        vals.resize(static_cast<std::size_t>(rows) * cols);
+                        (*dst)[std::string(name)] = std::move(vals);
+                    }
+                    void step_end() override {}
+                } sink{&out};
+                senv.points = &sink;
+                prog->slots().gdn->run(kLayer);
+                finish();
+                auto y = t::read_floats(prog->buffers().attn_y);
+                y.resize(t::kDim);
+                out["attn.y"] = std::move(y);
+                return out;
+            };
+
+            const auto dram_out = run_mix(false);
+            const auto l1_out = run_mix(true);
+            for (const char* pt : {"gdn.qkv", "gdn.z", "gdn.a", "gdn.b", "attn.y"}) {
+                CAPTURE(pt);
+                CHECK(bitwise(l1_out.at(pt), dram_out.at(pt)));
+            }
+        }
     }
 }  // TEST_SUITE
 
@@ -2592,6 +2738,7 @@ TEST_SUITE("full") {
               {"1-row decode", decode}}) {
             d.run_step(step, t::kDecodeR, {}, [&](t::StepContext& c) {
                 c.write(rows32.buffers().attn_x, "attn.x");
+                mirror_attn_x_l1(rows32.buffers());
                 ttiom::dense::PointSink* sink = rows32_env.points;
                 rows32_env.points = nullptr;
                 const auto prepare = [&] { restore(f, g, 0, 2496); };

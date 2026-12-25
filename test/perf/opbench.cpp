@@ -6123,6 +6123,89 @@ void add_gdn_proj(Table& t) {
             }};
         },
     });
+
+    // 5. gdn_proj/fused-nmajor-c3: BankLocalNMajor bfp8_b HiFi2 qkv + z + bf16 HiFi4 a + b, Direct16c L1 x, m_live=1.
+    t.push_back(Bench{
+        .name = "gdn_proj/fused-nmajor-c3",
+        .reps = kReps,
+        .bytes = kBfp8Bytes,
+        .make = [](ttnn::MeshDevice& dev) -> Case {
+            const auto info = dense_stream_device_info(dev);
+            const std::uint32_t banks = info.banks;
+            const std::uint32_t n_ab = (banks + 1) * N_HEAD;
+            DenseStreamConfig cfg;
+            cfg.layout = DenseStreamLayout::BankLocalNMajor;
+            const auto qp =
+                plan_dense_stream(K, N_QKV, info, cfg, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16);
+            const auto zp =
+                plan_dense_stream(K, N_Z, info, cfg, DataType::BFLOAT16, DataType::BFLOAT8_B, DataType::BFLOAT16);
+            const auto q_mc = ttiom::ops::weight_memory_config(qp, dev);
+            const auto z_mc = ttiom::ops::weight_memory_config(zp, dev);
+
+            const std::uint32_t copies = capped_copies(dev, kLayers, kBfp8Bytes);
+            std::vector<Tensor> w_qkv, w_z, w_ab;
+            w_qkv.reserve(copies);
+            w_z.reserve(copies);
+            w_ab.reserve(copies);
+            for (std::uint32_t i = 0; i < copies; ++i) {
+                w_qkv.push_back(zeros(dev, {qp.nt_per_bank * 32U, banks * K}, DataType::BFLOAT8_B, Layout::TILE, q_mc));
+                w_z.push_back(zeros(dev, {zp.nt_per_bank * 32U, banks * K}, DataType::BFLOAT8_B, Layout::TILE, z_mc));
+                w_ab.push_back(zeros(dev, {K, n_ab}, DataType::BFLOAT16));
+            }
+            const Tensor x = ttnn::to_memory_config(
+                rnd(dev, {R, K}, DataType::BFLOAT16),
+                ttiom::ops::gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16));
+            const Tensor o_qkv = zeros(dev, {R, N_QKV}, DataType::BFLOAT16);
+            const Tensor o_z = zeros(dev, {R, N_Z}, DataType::BFLOAT16);
+            const Tensor o_ab = zeros(dev, {R, n_ab}, DataType::FLOAT32);
+            const Tensor o_a = ttiom::dense::page_view(o_ab, ttnn::Shape({1, 1, R, N_HEAD}), 0);
+            const Tensor o_b = ttiom::dense::page_view(o_ab, ttnn::Shape({1, 1, R, N_HEAD}), banks);
+            const auto cursor = std::make_shared<std::size_t>(0);
+            return {.run = [=] {
+                (void)o_ab;
+                const std::size_t idx = (*cursor)++ % copies;
+                const std::array<GdnProjBlock, 4> blks = {{
+                    {w_qkv[idx],
+                     0,
+                     N_QKV / 32,
+                     o_qkv,
+                     0,
+                     ttiom::ops::WeightFormat::Bfp8B,
+                     nullptr,
+                     ttiom::ops::GdnProjWeightLayout::BankLocalNMajor,
+                     MathFidelity::HiFi2},
+                    {w_z[idx],
+                     0,
+                     N_Z / 32,
+                     o_z,
+                     0,
+                     ttiom::ops::WeightFormat::Bfp8B,
+                     nullptr,
+                     ttiom::ops::GdnProjWeightLayout::BankLocalNMajor,
+                     MathFidelity::HiFi2},
+                    {w_ab[idx],
+                     0,
+                     1,
+                     o_a,
+                     0,
+                     ttiom::ops::WeightFormat::Bf16,
+                     nullptr,
+                     ttiom::ops::GdnProjWeightLayout::Interleaved,
+                     MathFidelity::HiFi4},
+                    {w_ab[idx],
+                     banks,
+                     1,
+                     o_b,
+                     0,
+                     ttiom::ops::WeightFormat::Bf16,
+                     nullptr,
+                     ttiom::ops::GdnProjWeightLayout::Interleaved,
+                     MathFidelity::HiFi4},
+                }};
+                gdn_proj(x, blks, MathFidelity::HiFi4, 1);
+            }};
+        },
+    });
 }
 
 void add_gr_site_deferred(Table& t) {

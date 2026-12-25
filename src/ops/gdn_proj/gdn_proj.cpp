@@ -24,6 +24,7 @@
 #include "ops/gdn_proj/gdn_proj_kernel_sources.hpp"
 #include "ops/gdn_proj/plan.hpp"
 #include "ops/q8_code_matmul/q8_code_matmul_kernel_sources.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/q8_code_matmul.hpp"
 
 namespace ttiom::ops {
@@ -63,6 +64,15 @@ std::uint32_t weight_layout_code(detail::GdnProjWeightLayout layout) {
         case detail::GdnProjWeightLayout::Interleaved: return 2U;
     }
     throw std::invalid_argument("gdn_proj: unknown GdnProjWeightLayout");
+}
+
+std::uint32_t pack_xy(const CoreCoord& c) {
+    return (static_cast<std::uint32_t>(c.x) << 16U) | (static_cast<std::uint32_t>(c.y) & 0xFFFFU);
+}
+
+bool is_l1_width_sharded(const Tensor& t) {
+    return t.memory_config().buffer_type() == BufferType::L1 &&
+           t.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED;
 }
 
 // 2-level fanout tree over [0, n_cores): returns dst core indices for each cid.
@@ -143,6 +153,7 @@ struct BlockAttr {
     ttnn::DataType w_dtype = ttnn::DataType::BFLOAT16;
     ttnn::DataType out_dtype = ttnn::DataType::BFLOAT16;
     BufferType out_buffer_type = BufferType::DRAM;
+    std::optional<MathFidelity> fidelity = std::nullopt;
 };
 
 struct GdnProjDeviceOperation {
@@ -185,13 +196,15 @@ struct GdnProjDeviceOperation {
                     .out_buffer_type = ba.out_buffer_type,
                     .weight_format = ba.weight_format,
                     .has_scales = args.scales[bi].has_value(),
-                    .scale_bytes = args.scales[bi] ? args.scales[bi]->buffer()->size() : 0});
+                    .scale_bytes = args.scales[bi] ? args.scales[bi]->buffer()->size() : 0,
+                    .fidelity = ba.fidelity});
             }
 
             const detail::GdnProjPlan plan = detail::plan_gdn_proj(attrs.k, specs, info, attrs.fidelity, attrs.m_live);
             const CoreRangeSet all_crs = detail::cores_to_range_set(plan.all_cores);
             const bool has_ctrl = !plan.ctrl_cores.empty();
             const bool has_stream = !plan.stream_cores.empty();
+            const bool in0_l1_sharded = is_l1_width_sharded(args.x);
             const CoreRangeSet ctrl_crs = detail::cores_to_range_set(plan.ctrl_cores);
             const CoreRangeSet stream_crs = detail::cores_to_range_set(plan.stream_cores);
 
@@ -253,18 +266,30 @@ struct GdnProjDeviceOperation {
                 }
             }
 
-            desc.semaphores.push_back(SemaphoreDescriptor{.id = kSemIn0, .core_ranges = all_crs, .initial_value = 0});
+            if (!in0_l1_sharded) {
+                desc.semaphores.push_back(
+                    SemaphoreDescriptor{.id = kSemIn0, .core_ranges = all_crs, .initial_value = 0});
+            }
 
-            // Unified BRISC writer (NOC_1) on all_cores: x fanout + output writes.
+            // Unified BRISC writer (NOC_1) on all_cores: x gather/fanout + output writes.
             KernelDescriptor writer;
             writer.kernel_source = gdn_proj_kernels::writer;
             writer.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
             writer.core_ranges = all_crs;
-            writer.compile_time_args = {plan.kt, plan.m_live, kSemIn0};
-            TensorAccessorArgs(*args.x.buffer()).append_to(writer.compile_time_args);
+            writer.compile_time_args = {plan.kt, plan.m_live, kSemIn0, in0_l1_sharded ? 1U : 0U};
+            TensorAccessorArgs(in0_l1_sharded ? *args.outs[0].buffer() : *args.x.buffer())
+                .append_to(writer.compile_time_args);
             for (std::uint32_t bi = 0; bi < kMaxGdnProjBlocks; ++bi) {
                 const std::uint32_t idx = bi < attrs.num_blocks ? bi : 0U;
                 TensorAccessorArgs(*args.outs[idx].buffer()).append_to(writer.compile_time_args);
+            }
+            if (in0_l1_sharded) {
+                const auto& spec = *args.x.memory_config().shard_spec();
+                const auto shard_cores =
+                    corerange_to_cores(spec.grid, std::nullopt, spec.orientation == ShardOrientation::ROW_MAJOR);
+                for (const CoreCoord& sc : shard_cores) {
+                    writer.compile_time_args.push_back(pack_xy(dev->worker_core_from_logical_core(sc)));
+                }
             }
             writer.config = WriterConfigDescriptor{};
 
@@ -273,7 +298,8 @@ struct GdnProjDeviceOperation {
             for (std::uint32_t i = 0; i < total_cores; ++i) {
                 phys[i] = dev->worker_core_from_logical_core(plan.all_cores[i]);
             }
-            const auto tree = build_fanout_tree(total_cores);
+            const auto tree =
+                in0_l1_sharded ? std::vector<std::vector<std::uint32_t>>(total_cores) : build_fanout_tree(total_cores);
 
             for (std::uint32_t cid = 0; cid < total_cores; ++cid) {
                 const CoreCoord c = plan.all_cores[cid];
@@ -320,7 +346,7 @@ struct GdnProjDeviceOperation {
                     if (bi < attrs.num_blocks && plan.blocks[bi].w_layout == detail::GdnProjWeightLayout::Interleaved) {
                         TensorAccessorArgs(*args.weights[bi].buffer()).append_to(s_reader.compile_time_args);
                     } else {
-                        TensorAccessorArgs(*args.x.buffer()).append_to(s_reader.compile_time_args);
+                        TensorAccessorArgs(*args.outs[0].buffer()).append_to(s_reader.compile_time_args);
                     }
                 }
                 s_reader.config = ReaderConfigDescriptor{};
@@ -340,7 +366,7 @@ struct GdnProjDeviceOperation {
                 s_compute.compile_time_args = {
                     plan.kt, plan.ds_pass_w, plan.ds_blk_k, plan.nm_blk_k, init_cb_w, init_cb_out};
                 ComputeConfigDescriptor cc{
-                    .math_fidelity = plan.fidelity,
+                    .math_fidelity = plan.stream_fidelity,
                     .fp32_dest_acc_en = true,
                     .dst_full_sync_en = true,
                     .unpack_to_dest_mode = {},
@@ -409,7 +435,7 @@ struct GdnProjDeviceOperation {
                     if (bi < attrs.num_blocks && plan.blocks[bi].w_layout == detail::GdnProjWeightLayout::Interleaved) {
                         TensorAccessorArgs(*args.weights[bi].buffer()).append_to(c_reader.compile_time_args);
                     } else {
-                        TensorAccessorArgs(*args.x.buffer()).append_to(c_reader.compile_time_args);
+                        TensorAccessorArgs(*args.outs[0].buffer()).append_to(c_reader.compile_time_args);
                     }
                 }
                 c_reader.config = ReaderConfigDescriptor{};
@@ -424,7 +450,7 @@ struct GdnProjDeviceOperation {
                 c_compute.core_ranges = ctrl_crs;
                 c_compute.compile_time_args = {plan.kt, plan.ctrl_blk_k, init_cb_w, init_cb_out};
                 ComputeConfigDescriptor ctrl_cc{
-                    .math_fidelity = plan.fidelity,
+                    .math_fidelity = plan.ctrl_fidelity,
                     .fp32_dest_acc_en = true,
                     .dst_full_sync_en = false,
                     .unpack_to_dest_mode = {},
@@ -504,6 +530,7 @@ struct GdnProjDeviceOperation {
                 ba.w_dtype,
                 ba.out_dtype,
                 ba.out_buffer_type,
+                ba.fidelity,
                 args.weights[bi].memory_config(),
                 args.outs[bi].memory_config());
         }
@@ -545,11 +572,6 @@ void gdn_proj(
     if (x.dtype() != ttnn::DataType::BFLOAT16) {
         throw std::invalid_argument("gdn_proj: x must be bf16");
     }
-    const auto& x_mc = x.memory_config();
-    if (x_mc.memory_layout() != TensorMemoryLayout::INTERLEAVED ||
-        (x_mc.buffer_type() != BufferType::DRAM && x_mc.buffer_type() != BufferType::L1)) {
-        throw std::invalid_argument("gdn_proj: x must be DRAM or L1 interleaved");
-    }
     const auto& x_shape = x.logical_shape();
     if (x_shape.rank() != 4 || x_shape[0] != 1 || x_shape[1] != 1 || x_shape[2] != 32 || x_shape[3] == 0 ||
         x_shape[3] % 32 != 0) {
@@ -561,11 +583,23 @@ void gdn_proj(
     const std::uint32_t k = x_shape[3];
     const std::uint32_t kt = k / 32;
 
+    const auto& x_mc = x.memory_config();
+    const bool x_interleaved = x_mc.memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+                               (x_mc.buffer_type() == BufferType::DRAM || x_mc.buffer_type() == BufferType::L1);
+    const bool x_l1_sharded =
+        !x_interleaved && k == 2048U && (x_mc == gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16));
+    if (!x_interleaved && !x_l1_sharded) {
+        throw std::invalid_argument(
+            "gdn_proj: x must be DRAM/L1 interleaved or Direct16c WIDTH_SHARDED L1 "
+            "(gr_up_mix_output_l1_memory_config, K == 2048)");
+    }
+
     std::vector<detail::GdnProjBlockSpec> specs;
     specs.reserve(blocks.size());
     std::vector<detail::InterleavedBufferSpan> out_spans;
     out_spans.reserve(blocks.size());
-    const detail::InterleavedBufferSpan x_span = buffer_span(x);
+    const std::optional<detail::InterleavedBufferSpan> x_span =
+        x_l1_sharded ? std::nullopt : std::optional<detail::InterleavedBufferSpan>(buffer_span(x));
 
     GdnProjDeviceOperation::operation_attributes_t attrs;
     attrs.k = k;
@@ -715,7 +749,11 @@ void gdn_proj(
         }
 
         const detail::InterleavedBufferSpan ospan = buffer_span(b.out);
-        if (detail::interleaved_spans_overlap(ospan, x_span)) {
+        if (x_l1_sharded) {
+            if (b.out.buffer() == x.buffer()) {
+                throw std::invalid_argument(block_err(i, "out aliases x"));
+            }
+        } else if (detail::interleaved_spans_overlap(ospan, *x_span)) {
             throw std::invalid_argument(block_err(i, "out aliases x"));
         }
         for (std::size_t j = 0; j < i; ++j) {
@@ -738,7 +776,8 @@ void gdn_proj(
             .out_buffer_type = out_mc.buffer_type(),
             .weight_format = b.weight_format,
             .has_scales = (b.scales != nullptr),
-            .scale_bytes = b.scales ? b.scales->buffer()->size() : 0});
+            .scale_bytes = b.scales ? b.scales->buffer()->size() : 0,
+            .fidelity = b.fidelity});
 
         weights.push_back(b.weight);
         outs.push_back(b.out);
@@ -775,7 +814,8 @@ void gdn_proj(
             .weight_format = plan.blocks[i].weight_format,
             .w_dtype = specs[i].w_dtype,
             .out_dtype = specs[i].out_dtype,
-            .out_buffer_type = specs[i].out_buffer_type};
+            .out_buffer_type = specs[i].out_buffer_type,
+            .fidelity = specs[i].fidelity};
     }
 
     GdnProjDeviceOperation::tensor_args_t args{

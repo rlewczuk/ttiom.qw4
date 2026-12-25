@@ -35,6 +35,7 @@
 #include "ops/gdn_proj/plan.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gdn_proj.hpp"
+#include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/q8_code_matmul.hpp"
 #include "q8_reference.hpp"
 
@@ -833,6 +834,115 @@ TEST_SUITE("host") {
         CHECK(interleaved_spans_overlap(a, a));
         CHECK(interleaved_spans_overlap(ab, b));
         CHECK(!interleaved_spans_overlap(a, l1_a));
+    }
+
+    TEST_CASE("plan_gdn_proj resolves per-group fidelity and sizes BankLocalNMajor bursts to 32 tiles") {
+        auto dev = p150a_device();
+        std::vector<GdnProjBlockSpec> blocks = {
+            GdnProjBlockSpec{
+                .w_k_tiles = 64,
+                .w_n_tiles = 256,
+                .shard_n_tiles = 32,
+                .first_col = 0,
+                .cols = 256,
+                .w_layout = GdnProjWeightLayout::BankLocalNMajor,
+                .w_dtype = DataType::BFLOAT8_B,
+                .out_dtype = DataType::BFLOAT16,
+                .out_buffer_type = BufferType::DRAM,
+                .fidelity = MathFidelity::HiFi2},
+            GdnProjBlockSpec{
+                .w_k_tiles = 64,
+                .w_n_tiles = 128,
+                .shard_n_tiles = 16,
+                .first_col = 0,
+                .cols = 128,
+                .w_layout = GdnProjWeightLayout::BankLocalNMajor,
+                .w_dtype = DataType::BFLOAT8_B,
+                .out_dtype = DataType::BFLOAT16,
+                .out_buffer_type = BufferType::DRAM,
+                .fidelity = MathFidelity::HiFi2},
+            GdnProjBlockSpec{
+                .w_k_tiles = 64,
+                .w_n_tiles = 9,
+                .first_col = 0,
+                .cols = 1,
+                .w_layout = GdnProjWeightLayout::Interleaved,
+                .w_dtype = DataType::BFLOAT16,
+                .out_dtype = DataType::FLOAT32,
+                .out_buffer_type = BufferType::DRAM,
+                .fidelity = MathFidelity::HiFi4},
+            GdnProjBlockSpec{
+                .w_k_tiles = 64,
+                .w_n_tiles = 9,
+                .first_col = 8,
+                .cols = 1,
+                .w_layout = GdnProjWeightLayout::Interleaved,
+                .w_dtype = DataType::BFLOAT16,
+                .out_dtype = DataType::FLOAT32,
+                .out_buffer_type = BufferType::DRAM,
+                .fidelity = MathFidelity::HiFi4},
+        };
+
+        const GdnProjPlan plan = plan_gdn_proj(2048, blocks, dev, MathFidelity::HiFi4);
+        CHECK(plan.stream_fidelity == MathFidelity::HiFi2);
+        CHECK(plan.ctrl_fidelity == MathFidelity::HiFi4);
+        CHECK(plan.nm_blk_k == 32);
+        CHECK(plan.ds_blk_k == 32);
+        CHECK(plan.ring_depth == 3);
+        check_stream_rings(plan);
+
+        // Tight L1 triggers the (2, 8, 2) fallback.
+        auto tight = dev;
+        tight.l1_available_bytes = plan.stream_cb_bytes - 1;
+        const GdnProjPlan fallback = plan_gdn_proj(2048, blocks, tight, MathFidelity::HiFi4);
+        CHECK(fallback.nm_blk_k == 8);
+        CHECK(fallback.ds_blk_k == 8);
+        CHECK(fallback.ring_depth == 2);
+        check_stream_rings(fallback);
+
+        // Intra-group fidelity mismatch is rejected naming the offending block.
+        {
+            auto bad = blocks;
+            bad[1].fidelity = MathFidelity::HiFi4;
+            try {
+                (void)plan_gdn_proj(2048, bad, dev, MathFidelity::HiFi2);
+                FAIL("expected std::invalid_argument");
+            } catch (const std::invalid_argument& e) {
+                CHECK(std::string(e.what()).find("block 1") != std::string::npos);
+            }
+        }
+        {
+            auto bad = blocks;
+            bad[3].fidelity = MathFidelity::HiFi2;
+            try {
+                (void)plan_gdn_proj(2048, bad, dev, MathFidelity::HiFi4);
+                FAIL("expected std::invalid_argument");
+            } catch (const std::invalid_argument& e) {
+                CHECK(std::string(e.what()).find("block 3") != std::string::npos);
+            }
+        }
+
+        // Q8Code validates against the block's effective fidelity, not just the call default.
+        std::vector<GdnProjBlockSpec> q8_blocks = {
+            GdnProjBlockSpec{
+                .w_k_tiles = 64,
+                .w_n_tiles = 256,
+                .shard_n_tiles = 32,
+                .first_col = 0,
+                .cols = 256,
+                .w_layout = GdnProjWeightLayout::BankLocalNMajor,
+                .w_dtype = DataType::BFLOAT8_B,
+                .weight_format = WeightFormat::Q8Code,
+                .has_scales = true,
+                .scale_bytes = 256ULL * 64 * 64,
+                .fidelity = MathFidelity::HiFi4},
+        };
+        const auto q8_plan = plan_gdn_proj(2048, q8_blocks, dev, MathFidelity::HiFi2);
+        CHECK(q8_plan.stream_fidelity == MathFidelity::HiFi4);
+        CHECK(q8_plan.nm_blk_k == 32);
+
+        q8_blocks[0].fidelity = MathFidelity::HiFi2;
+        CHECK_THROWS_AS(plan_gdn_proj(2048, q8_blocks, dev, MathFidelity::HiFi4), std::invalid_argument);
     }
 }
 
@@ -1769,5 +1879,217 @@ TEST_SUITE("device") {
         const GdnProjBlock nm_past_first[] = {{w_nm, 10, 8, out8, 0}};
         expect_block_err_widths(nm_past_cols, valid_padded, "block 0");
         expect_block_err_widths(nm_past_first, valid_padded, "block 0");
+    }
+
+    TEST_CASE("gdn_proj mixed-fidelity single launch and Direct16c L1 x match DRAM bitwise across M_live and formats") {
+        auto& dev = ttiom::test::dense::device();
+        const auto info = dense_stream_device_info(dev);
+        constexpr std::uint32_t R = 32;
+        constexpr std::uint32_t K = 2048;
+        constexpr std::uint32_t N_QKV = 512;
+        constexpr std::uint32_t N_Z = 256;
+        constexpr std::uint32_t N_HEAD = 32;
+        const std::uint32_t banks = info.banks;
+        const std::uint32_t N_AB = (banks + 1) * N_HEAD;
+
+        const auto x_host = make_random_bf16(std::size_t{R} * K, 701);
+        const auto w_qkv_host = make_random_bf16(std::size_t{K} * N_QKV, 702);
+        const auto w_z_host = make_random_bf16(std::size_t{K} * N_Z, 703);
+        const auto w_ab_host = make_random_bf16(std::size_t{K} * N_AB, 704);
+
+        const Tensor x_dram = upload_bf16_tile(dev, x_host, ttnn::Shape({1, 1, R, K}));
+        const Tensor x_l1 = ttnn::to_memory_config(x_dram, gr_up_mix_output_l1_memory_config(info, DataType::BFLOAT16));
+        const Tensor w_ab = upload_bf16_tile(dev, w_ab_host, ttnn::Shape({K, N_AB}));
+
+        DenseStreamConfig nm_cfg;
+        nm_cfg.layout = DenseStreamLayout::BankLocalNMajor;
+        const auto pack_nm = [&](const std::vector<bfloat16>& h, std::uint32_t n, DataType dt) {
+            const Tensor w_inter = convert_weight(upload_bf16_tile(dev, h, ttnn::Shape({K, n})), dt, MemoryConfig{});
+            const auto plan = plan_dense_stream(K, n, info, nm_cfg, DataType::BFLOAT16, dt, DataType::BFLOAT16);
+            return pack_device_weight_nmajor(dev, w_inter, plan);
+        };
+
+        const Tensor w_qkv_bf16 = pack_nm(w_qkv_host, N_QKV, DataType::BFLOAT16);
+        const Tensor w_z_bf16 = pack_nm(w_z_host, N_Z, DataType::BFLOAT16);
+        const Tensor w_qkv_bfp8 = pack_nm(w_qkv_host, N_QKV, DataType::BFLOAT8_B);
+        const Tensor w_z_bfp8 = pack_nm(w_z_host, N_Z, DataType::BFLOAT8_B);
+        const auto w_qkv_q8 = make_device_weight(dev, raw_q8(K, N_QKV, 705), K, N_QKV);
+        const auto w_z_q8 = make_device_weight(dev, raw_q8(K, N_Z, 706), K, N_Z);
+
+        auto alloc_outs = [&]() {
+            struct Outs {
+                Tensor qkv, z, ab, a, b;
+            };
+            Tensor qkv = ttnn::zeros(ttnn::Shape({1, 1, R, N_QKV}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            Tensor z = ttnn::zeros(ttnn::Shape({1, 1, R, N_Z}), DataType::BFLOAT16, Layout::TILE, std::ref(dev));
+            Tensor ab = ttnn::zeros(ttnn::Shape({1, 1, R, N_AB}), DataType::FLOAT32, Layout::TILE, std::ref(dev));
+            Tensor a = ttiom::dense::page_view(ab, ttnn::Shape({1, 1, R, N_HEAD}), 0);
+            Tensor b = ttiom::dense::page_view(ab, ttnn::Shape({1, 1, R, N_HEAD}), banks);
+            return Outs{std::move(qkv), std::move(z), std::move(ab), std::move(a), std::move(b)};
+        };
+
+        auto check_prefix_bf16 = [](const Tensor& got, const Tensor& ref, std::uint32_t m_live, std::uint32_t cols) {
+            auto g = read_rm_bf16_bits(got);
+            auto r = read_rm_bf16_bits(ref);
+            const std::size_t n = std::size_t{m_live} * cols;
+            g.resize(n);
+            r.resize(n);
+            CHECK(count_diff_bits(g, r) == 0);
+        };
+        auto check_prefix_fp32 = [](const Tensor& got, const Tensor& ref, std::uint32_t m_live, std::uint32_t cols) {
+            auto g = read_rm_fp32_bits(got);
+            auto r = read_rm_fp32_bits(ref);
+            const std::size_t n = std::size_t{m_live} * cols;
+            g.resize(n);
+            r.resize(n);
+            CHECK(count_diff_bits(g, r) == 0);
+        };
+
+        // (a) Single-call bfp8_b HiFi2 stream + bf16 HiFi4 ctrl matches two separate calls bitwise.
+        {
+            const auto sep = alloc_outs();
+            const std::array<GdnProjBlock, 2> stream_blks = {{
+                {w_qkv_bfp8,
+                 0,
+                 N_QKV / 32,
+                 sep.qkv,
+                 0,
+                 WeightFormat::Bfp8B,
+                 nullptr,
+                 GdnProjWeightLayout::BankLocalNMajor},
+                {w_z_bfp8, 0, N_Z / 32, sep.z, 0, WeightFormat::Bfp8B, nullptr, GdnProjWeightLayout::BankLocalNMajor},
+            }};
+            const std::array<GdnProjBlock, 2> ctrl_blks = {{
+                {w_ab, 0, 1, sep.a, 0, WeightFormat::Bf16, nullptr, GdnProjWeightLayout::Interleaved},
+                {w_ab, banks, 1, sep.b, 0, WeightFormat::Bf16, nullptr, GdnProjWeightLayout::Interleaved},
+            }};
+            gdn_proj(x_dram, stream_blks, MathFidelity::HiFi2, 1);
+            gdn_proj(x_dram, ctrl_blks, MathFidelity::HiFi4, 1);
+
+            const auto fused = alloc_outs();
+            const std::array<GdnProjBlock, 4> fused_blks = {{
+                {w_qkv_bfp8,
+                 0,
+                 N_QKV / 32,
+                 fused.qkv,
+                 0,
+                 WeightFormat::Bfp8B,
+                 nullptr,
+                 GdnProjWeightLayout::BankLocalNMajor,
+                 MathFidelity::HiFi2},
+                {w_z_bfp8,
+                 0,
+                 N_Z / 32,
+                 fused.z,
+                 0,
+                 WeightFormat::Bfp8B,
+                 nullptr,
+                 GdnProjWeightLayout::BankLocalNMajor,
+                 MathFidelity::HiFi2},
+                {w_ab,
+                 0,
+                 1,
+                 fused.a,
+                 0,
+                 WeightFormat::Bf16,
+                 nullptr,
+                 GdnProjWeightLayout::Interleaved,
+                 MathFidelity::HiFi4},
+                {w_ab,
+                 banks,
+                 1,
+                 fused.b,
+                 0,
+                 WeightFormat::Bf16,
+                 nullptr,
+                 GdnProjWeightLayout::Interleaved,
+                 MathFidelity::HiFi4},
+            }};
+            gdn_proj(x_dram, fused_blks, MathFidelity::HiFi4, 1);
+
+            check_prefix_bf16(fused.qkv, sep.qkv, 1, N_QKV);
+            check_prefix_bf16(fused.z, sep.z, 1, N_Z);
+            check_prefix_fp32(fused.a, sep.a, 1, N_HEAD);
+            check_prefix_fp32(fused.b, sep.b, 1, N_HEAD);
+        }
+
+        // (b) L1-sharded x matches DRAM x bitwise across M_live = 1..4, 32 and bf16 / bfp8_b / Q8Code.
+        struct FmtCase {
+            const char* name;
+            const Tensor* w_qkv;
+            const Tensor* w_z;
+            const Tensor* s_qkv;
+            const Tensor* s_z;
+            WeightFormat fmt;
+            MathFidelity stream_fid;
+        };
+        const std::array<FmtCase, 3> fmt_cases = {{
+            {"bf16", &w_qkv_bf16, &w_z_bf16, nullptr, nullptr, WeightFormat::Bf16, MathFidelity::HiFi4},
+            {"bfp8_b", &w_qkv_bfp8, &w_z_bfp8, nullptr, nullptr, WeightFormat::Bfp8B, MathFidelity::HiFi2},
+            {"q8",
+             &w_qkv_q8.code,
+             &w_z_q8.code,
+             &w_qkv_q8.scale,
+             &w_z_q8.scale,
+             WeightFormat::Q8Code,
+             MathFidelity::HiFi4},
+        }};
+
+        for (const auto& fc : fmt_cases) {
+            for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 32U}) {
+                CAPTURE(fc.name);
+                CAPTURE(m_live);
+                const auto ref = alloc_outs();
+                const auto got = alloc_outs();
+                const auto run_with = [&](const Tensor& x_in, const auto& out) {
+                    const std::array<GdnProjBlock, 4> blks = {{
+                        {*fc.w_qkv,
+                         0,
+                         N_QKV / 32,
+                         out.qkv,
+                         0,
+                         fc.fmt,
+                         fc.s_qkv,
+                         GdnProjWeightLayout::BankLocalNMajor,
+                         fc.stream_fid},
+                        {*fc.w_z,
+                         0,
+                         N_Z / 32,
+                         out.z,
+                         0,
+                         fc.fmt,
+                         fc.s_z,
+                         GdnProjWeightLayout::BankLocalNMajor,
+                         fc.stream_fid},
+                        {w_ab,
+                         0,
+                         1,
+                         out.a,
+                         0,
+                         WeightFormat::Bf16,
+                         nullptr,
+                         GdnProjWeightLayout::Interleaved,
+                         MathFidelity::HiFi4},
+                        {w_ab,
+                         banks,
+                         1,
+                         out.b,
+                         0,
+                         WeightFormat::Bf16,
+                         nullptr,
+                         GdnProjWeightLayout::Interleaved,
+                         MathFidelity::HiFi4},
+                    }};
+                    gdn_proj(x_in, blks, MathFidelity::HiFi4, m_live);
+                };
+                run_with(x_dram, ref);
+                run_with(x_l1, got);
+
+                check_prefix_bf16(got.qkv, ref.qkv, m_live, N_QKV);
+                check_prefix_bf16(got.z, ref.z, m_live, N_Z);
+                check_prefix_fp32(got.a, ref.a, m_live, N_HEAD);
+                check_prefix_fp32(got.b, ref.b, m_live, N_HEAD);
+            }
+        }
     }
 }

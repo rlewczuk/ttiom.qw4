@@ -86,6 +86,9 @@ void engram_call(EngramHook& hook, StepContext& c) {
 void gdn_call(StepContext& c, bool x32, const std::function<void()>& before_run) {
     q::Buffers& b = c.program.buffers();
     c.write(b.attn_x, "attn.x");
+    if (b.handoff.gdn_reads_l1 && b.attn_x_l1.has_value()) {
+        ttnn::to_memory_config(b.attn_x, b.attn_x_l1->memory_config(), std::nullopt, *b.attn_x_l1);
+    }
     if (x32) {
         c.write(b.attn_x32, "attn.x");
     }

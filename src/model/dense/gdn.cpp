@@ -165,10 +165,12 @@ public:
                 "qwen4 gdn: a model other than 16 key and 32 value heads of 128, conv kernel 4 and a sigmoid output "
                 "gate, or R % 32");
         }
-        // Tell FusedGrRead whether this GDN variant needs FP32 attn_x32 (GdnVariant::A reads BF16 attn_x only).
-        // L1 handoff contract (GDN-WIRE): set handoff.gdn_reads_l1 / gdn_writes_l1 when consuming *attn_x_l1 and
-        // producing *attn_y_l1 directly.
+        // Tell FusedGrRead whether this GDN variant needs FP32 attn_x32 (GdnVariant::A reads BF16 attn_x only)
+        // and whether GdnProj consumes *attn_x_l1 directly.
         env.buffers.handoff.gdn_needs_x32 = (variant != GdnVariant::A);
+        if (fuse_.proj && env.buffers.attn_x_l1.has_value()) {
+            env.buffers.handoff.gdn_reads_l1 = true;
+        }
         for (std::size_t L = 0; L < a.layer_types.size(); ++L) {
             const int layer = static_cast<int>(L);
             if (a.layer_types[L] != "linear_attention" ||
@@ -214,7 +216,8 @@ public:
     // β = sigmoid(b).
     void project(int layer, const LayerConsts& k) {
         const std::string w = "linear_attn.";
-        ttnn::Tensor& x = env_.buffers.attn_x;
+        const bool use_l1 = fuse_.proj && env_.buffers.handoff.gdn_reads_l1 && env_.buffers.attn_x_l1.has_value();
+        const ttnn::Tensor& x = use_l1 ? *env_.buffers.attn_x_l1 : env_.buffers.attn_x;
         if (fuse_.proj) {
             // All 4 blocks use in0_block_w = 0 (OP-GDN-PROJ Exact vs ds::Linear for qkv/z and vs ttnn::matmul for a/b;
             // qkv is Reordered vs ""'s interleaved ttnn::matmul because ttnn::matmul's packer_l1_acc K-chunking differs
@@ -227,6 +230,8 @@ public:
             const ops::GdnProjWeightLayout z_layout = gdn_proj_layout(z_plan);
             const ops::WeightFormat qkv_format = gdn_proj_format(qkv_plan);
             const ops::WeightFormat z_format = gdn_proj_format(z_plan);
+            const tt::tt_metal::MathFidelity qkv_fid = gdn_proj_fidelity(qkv_plan);
+            const tt::tt_metal::MathFidelity z_fid = gdn_proj_fidelity(z_plan);
             const ttnn::Tensor* qkv_scales =
                 qkv_format == ops::WeightFormat::Q8Code ? &env_.scale(layer, qkv_name) : nullptr;
             const ttnn::Tensor* z_scales = z_format == ops::WeightFormat::Q8Code ? &env_.scale(layer, z_name) : nullptr;
@@ -238,7 +243,8 @@ public:
                  .in0_block_w = 0,
                  .weight_format = qkv_format,
                  .scales = qkv_scales,
-                 .weight_layout = qkv_layout},
+                 .weight_layout = qkv_layout,
+                 .fidelity = qkv_fid},
                 {.weight = env_.weight(layer, z_name),
                  .first_col = 0,
                  .cols = kValue / 32,
@@ -246,7 +252,8 @@ public:
                  .in0_block_w = 0,
                  .weight_format = z_format,
                  .scales = z_scales,
-                 .weight_layout = z_layout},
+                 .weight_layout = z_layout,
+                 .fidelity = z_fid},
                 {.weight = k.ab_w,
                  .first_col = 0,
                  .cols = 1,
@@ -254,7 +261,8 @@ public:
                  .in0_block_w = 0,
                  .weight_format = ops::WeightFormat::Bf16,
                  .scales = nullptr,
-                 .weight_layout = ops::GdnProjWeightLayout::Interleaved},
+                 .weight_layout = ops::GdnProjWeightLayout::Interleaved,
+                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
                 {.weight = k.ab_w,
                  .first_col = banks_,
                  .cols = 1,
@@ -262,7 +270,8 @@ public:
                  .in0_block_w = 0,
                  .weight_format = ops::WeightFormat::Bf16,
                  .scales = nullptr,
-                 .weight_layout = ops::GdnProjWeightLayout::Interleaved},
+                 .weight_layout = ops::GdnProjWeightLayout::Interleaved,
+                 .fidelity = tt::tt_metal::MathFidelity::HiFi4},
             }};
             const std::array<std::uint32_t, 4> logical_tiles{{
                 qkv_layout == ops::GdnProjWeightLayout::BankLocalNMajor ? qkv_plan.layout.n_tiles : 0U,
@@ -273,9 +282,7 @@ public:
             const int live_rows = env_.live_rows_override.value_or(env_.shape.rows);
             const std::uint32_t m_live =
                 (live_rows >= 1 && live_rows <= 4) ? static_cast<std::uint32_t>(live_rows) : 32U;
-            const tt::tt_metal::MathFidelity qkv_fid = gdn_proj_fidelity(qkv_plan);
-            const tt::tt_metal::MathFidelity z_fid = gdn_proj_fidelity(z_plan);
-            if (qkv_fid == tt::tt_metal::MathFidelity::HiFi4 && z_fid == tt::tt_metal::MathFidelity::HiFi4) {
+            if (qkv_fid == z_fid) {
                 ops::gdn_proj(x, blocks, tt::tt_metal::MathFidelity::HiFi4, m_live, logical_tiles);
             } else {
                 const std::array<tt::tt_metal::MathFidelity, 4> block_fids{

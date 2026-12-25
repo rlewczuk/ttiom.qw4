@@ -36,6 +36,7 @@ struct GdnProjBlockSpec {
     std::optional<WeightFormat> weight_format = std::nullopt;
     bool has_scales = false;
     std::uint64_t scale_bytes = 0;
+    std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;
 };
 
 struct GdnProjCoreStrip {
@@ -69,10 +70,12 @@ struct GdnProjPlan {
     std::uint32_t banks = 0;
     std::uint32_t m_live = 32;
     tt::tt_metal::MathFidelity fidelity = tt::tt_metal::MathFidelity::HiFi4;
+    tt::tt_metal::MathFidelity stream_fidelity = tt::tt_metal::MathFidelity::HiFi4;
+    tt::tt_metal::MathFidelity ctrl_fidelity = tt::tt_metal::MathFidelity::HiFi4;
 
     std::uint32_t ds_pass_w = 8;
     std::uint32_t ds_blk_k = 4;
-    std::uint32_t nm_blk_k = 16;
+    std::uint32_t nm_blk_k = 32;
     std::uint32_t ring_depth = 3;
     std::uint32_t stream_weight_tiles = 0;
     std::uint32_t stream_output_tiles = 0;

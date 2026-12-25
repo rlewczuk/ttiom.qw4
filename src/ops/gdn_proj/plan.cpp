@@ -131,10 +131,14 @@ GdnProjPlan plan_gdn_proj(
     plan.banks = dev.banks;
     plan.m_live = m_live;
     plan.fidelity = fidelity;
+    plan.stream_fidelity = fidelity;
+    plan.ctrl_fidelity = fidelity;
     plan.blocks.reserve(blocks.size());
 
     std::uint32_t num_ctrl = 0;
     std::uint32_t num_stream = 0;
+    std::optional<tt::tt_metal::MathFidelity> stream_fid;
+    std::optional<tt::tt_metal::MathFidelity> ctrl_fid;
 
     for (std::size_t i = 0; i < blocks.size(); ++i) {
         const auto& b = blocks[i];
@@ -183,8 +187,9 @@ GdnProjPlan plan_gdn_proj(
             wfmt = weight_format_from_dtype(b.w_dtype);
         }
 
+        const tt::tt_metal::MathFidelity eff_fid = b.fidelity.value_or(fidelity);
         if (wfmt == WeightFormat::Q8Code) {
-            if (fidelity != tt::tt_metal::MathFidelity::HiFi4 || b.w_layout != GdnProjWeightLayout::BankLocalNMajor) {
+            if (eff_fid != tt::tt_metal::MathFidelity::HiFi4 || b.w_layout != GdnProjWeightLayout::BankLocalNMajor) {
                 throw std::invalid_argument(block_msg(i, "Q8Code requires HiFi4 and BankLocalNMajor"));
             }
             if ((b.w_n_tiles - 1) / dev.banks + 1 != b.shard_n_tiles ||
@@ -233,6 +238,11 @@ GdnProjPlan plan_gdn_proj(
         pb.in0_block_w = eff_bw;
 
         if (grp == GdnProjGroup::Control) {
+            if (!ctrl_fid.has_value()) {
+                ctrl_fid = eff_fid;
+            } else if (*ctrl_fid != eff_fid) {
+                throw std::invalid_argument(block_msg(i, "control blocks must share the same MathFidelity"));
+            }
             pb.ctrl_core_idx = num_ctrl++;
             plan.ctrl_has_bf16_w |= (wfmt == WeightFormat::Bf16);
             plan.ctrl_has_bfp8_w |= (wfmt == WeightFormat::Bfp8B || wfmt == WeightFormat::Q8Code);
@@ -240,6 +250,11 @@ GdnProjPlan plan_gdn_proj(
             plan.ctrl_has_bf16_out |= (b.out_dtype == ttnn::DataType::BFLOAT16);
             plan.ctrl_has_fp32_out |= (b.out_dtype == ttnn::DataType::FLOAT32);
         } else {
+            if (!stream_fid.has_value()) {
+                stream_fid = eff_fid;
+            } else if (*stream_fid != eff_fid) {
+                throw std::invalid_argument(block_msg(i, "stream blocks must share the same MathFidelity"));
+            }
             ++num_stream;
             plan.stream_has_bf16_w |= (wfmt == WeightFormat::Bf16);
             plan.stream_has_bfp8_w |= (wfmt == WeightFormat::Bfp8B || wfmt == WeightFormat::Q8Code);
@@ -249,6 +264,13 @@ GdnProjPlan plan_gdn_proj(
         }
 
         plan.blocks.push_back(pb);
+    }
+
+    if (stream_fid.has_value()) {
+        plan.stream_fidelity = *stream_fid;
+    }
+    if (ctrl_fid.has_value()) {
+        plan.ctrl_fidelity = *ctrl_fid;
     }
 
     if (num_stream > 0) {
@@ -421,7 +443,7 @@ GdnProjPlan plan_gdn_proj(
             const auto scratch = plan.stream_has_q8 ? plan.nm_blk_k * 64ULL : 0ULL;
             plan.stream_cb_bytes = cb_in0 + output_bytes + plan.stream_weight_tiles * weight_bytes_per_tile + scratch;
         };
-        size_stream(3, 16, 4);
+        size_stream(3, 32, 4);
         if (plan.stream_cb_bytes > dev.l1_available_bytes) {
             size_stream(2, 8, 2);
         }

@@ -32,6 +32,9 @@ struct GdnProjBlock {
     // Inferred from weight shape/memory_config when unambiguous; required when a WIDTH_SHARDED weight has
     // nt_per_bank == kt (matches both DsKMajor and BankLocalNMajor shapes).
     std::optional<GdnProjWeightLayout> weight_layout = std::nullopt;
+    // Per-block MathFidelity override; defaults to the call's fidelity when unset.
+    // All stream blocks must share one effective fidelity and all control blocks must share one.
+    std::optional<tt::tt_metal::MathFidelity> fidelity = std::nullopt;
 };
 
 // Q8Code requires explicit BankLocalNMajor and HiFi4. Both tensors use WIDTH_SHARDED DRAM.
