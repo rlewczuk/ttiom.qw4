@@ -18,7 +18,7 @@ namespace ttiom {
 
 class GgufSet;
 
-constexpr std::uint32_t kSupportedCardLayoutVersion = 1;
+constexpr std::uint32_t kSupportedCardLayoutVersion = 2;
 constexpr std::uint64_t kCardAlignment = 4096;
 constexpr std::uint64_t kQ8ScaleStripBytes = 64;
 

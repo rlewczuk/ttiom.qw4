@@ -56,14 +56,20 @@ def _encode_private_dense(source: CardSource, spec: CardTensorSpec) -> bytes:
         tiles = card_pack.encode_bfp8_tiles(f32, name=spec.name)
         if layout == "bank_local_nmajor":
             return card_pack.stripe_bank_local_nmajor(tiles, banks=banks)
+        if layout == "fused_gr_down":
+            return card_pack.stripe_fused_gr_down(tiles, banks=banks)
         return tiles.tobytes()
 
     if ctype == CardType.TTIOM_Q8_CODE_SCALE:
         q8_raw = source.read_private_dense_q8_0_raw(spec)
         if q8_raw is not None:
             k_pad, n_pad = spec.ne
+            if layout == "fused_gr_down":
+                return card_pack.pack_q8_0_blocks_fused_gr_down(q8_raw, k_pad, n_pad, banks=banks, name=spec.name)
             return card_pack.pack_q8_0_blocks_bank_local(q8_raw, k_pad, n_pad, banks=banks, name=spec.name)
         bf16_u16 = source.read_private_dense_bf16_u16(spec)
+        if layout == "fused_gr_down":
+            return card_pack.pack_q8_code_scale_fused_gr_down(bf16_u16, banks=banks, name=spec.name)
         return card_pack.pack_q8_code_scale_bank_local(bf16_u16, banks=banks, name=spec.name)
 
     if ctype == CardType.TTIOM_BF16_TILED:
@@ -71,6 +77,8 @@ def _encode_private_dense(source: CardSource, spec: CardTensorSpec) -> bytes:
         tiles = card_pack.encode_bf16_tiles(bf16_u16, name=spec.name)
         if layout == "bank_local_nmajor":
             return card_pack.stripe_bank_local_nmajor(tiles, banks=banks)
+        if layout == "fused_gr_down":
+            return card_pack.stripe_fused_gr_down(tiles, banks=banks)
         return tiles.tobytes()
 
     if ctype == CardType.TTIOM_F32_TILED:
@@ -78,6 +86,8 @@ def _encode_private_dense(source: CardSource, spec: CardTensorSpec) -> bytes:
         tiles = card_pack.encode_f32_tiles(f32, name=spec.name)
         if layout == "bank_local_nmajor":
             return card_pack.stripe_bank_local_nmajor(tiles, banks=banks)
+        if layout == "fused_gr_down":
+            return card_pack.stripe_fused_gr_down(tiles, banks=banks)
         return tiles.tobytes()
 
     raise ValueError(f"{spec.name}: unsupported private dense type {ctype.name}")

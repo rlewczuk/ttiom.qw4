@@ -104,7 +104,7 @@ std::filesystem::path write_raw_card_gguf(
 
 struct SyntheticCardSpec {
     bool include_layout_version = true;
-    std::uint32_t layout_version = 1;
+    std::uint32_t layout_version = 2;
     bool include_profile = true;
     bool include_device = true;
     bool include_source = true;
@@ -323,7 +323,7 @@ TEST_SUITE("host") {
             REQUIRE(set.card_metadata() != nullptr);
             const CardMetadata& meta = *set.card_metadata();
             CHECK(meta.has_layout_version);
-            CHECK(meta.layout_version == 1);
+            CHECK(meta.layout_version == 2);
             CHECK(meta.profile.profile_name == "C3-GPTQ-v1");
             CHECK(meta.profile.cli_profile == "c3-gptq");
             CHECK(meta.profile.dense_dtype == "bfp8_b");
@@ -414,7 +414,7 @@ TEST_SUITE("host") {
                 CHECK(msg.find(expected_reason_substr) != std::string::npos);
                 CHECK(msg.find("\n  file:   layout_version=") != std::string::npos);
                 CHECK(
-                    msg.find("\n  engine: layout_version=1, device=blackhole/8banks (commit 123456789abc)") !=
+                    msg.find("\n  engine: layout_version=2, device=blackhole/8banks (commit 123456789abc)") !=
                     std::string::npos);
                 CHECK(msg.find("\n  source: hf_ckpt (sha256:0123456789ab)") != std::string::npos);
                 const std::string base_rebuild =
@@ -428,11 +428,11 @@ TEST_SUITE("host") {
             CHECK(threw);
         };
 
-        SUBCASE("layout_version mismatch with gptq.enabled=true") {
+        SUBCASE("layout_version mismatch (v1 refused) with gptq.enabled=true") {
             SyntheticCardSpec s{};
-            s.layout_version = 2;
+            s.layout_version = 1;
             s.gptq_enabled = true;
-            expect_refusal(make_synthetic_card("bad_ver.gguf", s), runtime, "layout_version 2", true);
+            expect_refusal(make_synthetic_card("bad_ver.gguf", s), runtime, "layout_version 1", true);
         }
 
         SUBCASE("device.arch mismatch with gptq.enabled=false") {
@@ -621,7 +621,7 @@ TEST_SUITE("host") {
                 {"qwen4exp.expert_count", gguf::ValueType::UINT32, experts, ""},
                 {"qwen4exp.embedding_length", gguf::ValueType::UINT32, hidden, ""},
                 {"qwen4exp.expert_feed_forward_length", gguf::ValueType::UINT32, inter, ""},
-                {"ttiom.card.layout_version", gguf::ValueType::UINT32, 1, ""},
+                {"ttiom.card.layout_version", gguf::ValueType::UINT32, 2, ""},
                 {"ttiom.card.profile", gguf::ValueType::STRING, 0, profile_json.dump()},
                 {"ttiom.card.device", gguf::ValueType::STRING, 0, device_json.dump()},
                 {"ttiom.card.source", gguf::ValueType::STRING, 0, source_json.dump()},
@@ -643,6 +643,57 @@ TEST_SUITE("host") {
             };
             expect_refusal(
                 write_raw_card_gguf("mixed_experts.gguf", kvs, tensors), runtime, "mixed routed expert", true);
+        }
+
+        SUBCASE("fused_gr_down descriptor validation and rejection") {
+            // Valid non-Q8 fused_gr_down: K=256 (kt=8, 1/bank), N=288 (nt=9), 8 banks
+            CardTensorDesc d{};
+            d.layout = "fused_gr_down";
+            d.banks = 8;
+            d.kt = 8;
+            d.nt = 9;
+            d.nt_per_bank = 9;
+            d.tile_bytes = 1088;
+            const std::uint64_t want_stride = ((9ULL * 1088ULL) + 4095ULL) / 4096ULL * 4096ULL;
+            d.bank_stride_bytes = want_stride;
+            d.scale_offset_bytes = 0;
+            const std::array<std::uint64_t, 2> ne{256ULL, 288ULL};
+            CHECK(expected_card_tensor_bytes(d, gguf::Type::TTIOM_BFP8_B, ne) == 8ULL * want_stride);
+
+            // Valid Q8 fused_gr_down: K=256 (kt=8), N=256 (nt=8), 8 banks
+            CardTensorDesc q8 = d;
+            q8.nt = 8;
+            q8.nt_per_bank = 8;
+            const std::uint64_t q8_code = 8ULL * 1088ULL;
+            const std::uint64_t q8_scale_off = (q8_code + 4095ULL) / 4096ULL * 4096ULL;
+            const std::uint64_t q8_stride = q8_scale_off + (((8ULL * 64ULL) + 4095ULL) / 4096ULL * 4096ULL);
+            q8.scale_offset_bytes = q8_scale_off;
+            q8.bank_stride_bytes = q8_stride;
+            const std::array<std::uint64_t, 2> q8_ne{256ULL, 256ULL};
+            CHECK(expected_card_tensor_bytes(q8, gguf::Type::TTIOM_Q8_CODE_SCALE, q8_ne) == 8ULL * q8_stride);
+
+            // Reject kt % banks != 0
+            CardTensorDesc bad_kt = d;
+            bad_kt.kt = 7;
+            const std::array<std::uint64_t, 2> bad_kt_ne{224ULL, 288ULL};
+            CHECK_THROWS_AS(
+                expected_card_tensor_bytes(bad_kt, gguf::Type::TTIOM_BFP8_B, bad_kt_ne), std::runtime_error);
+
+            // Reject nt_per_bank != nt
+            CardTensorDesc bad_ntpb = d;
+            bad_ntpb.nt_per_bank = 2;
+            CHECK_THROWS_AS(expected_card_tensor_bytes(bad_ntpb, gguf::Type::TTIOM_BFP8_B, ne), std::runtime_error);
+
+            // Reject wrong bank_stride_bytes
+            CardTensorDesc bad_stride = d;
+            bad_stride.bank_stride_bytes = want_stride + 4096ULL;
+            CHECK_THROWS_AS(expected_card_tensor_bytes(bad_stride, gguf::Type::TTIOM_BFP8_B, ne), std::runtime_error);
+
+            // Reject wrong scale_offset_bytes on Q8
+            CardTensorDesc bad_scale = q8;
+            bad_scale.scale_offset_bytes = q8_scale_off + 4096ULL;
+            CHECK_THROWS_AS(
+                expected_card_tensor_bytes(bad_scale, gguf::Type::TTIOM_Q8_CODE_SCALE, q8_ne), std::runtime_error);
         }
     }
 

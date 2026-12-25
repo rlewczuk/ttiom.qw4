@@ -16,11 +16,12 @@ from gguf import GGMLQuantizationType, GGUFValueType
 
 from ttiom.convert import card_gguf, card_pack, gguf_dequant, rules
 from ttiom.convert import gguf as tg
-from ttiom.convert.card_gguf import CardType
+from ttiom.convert.card_gguf import CardType, align_up
 from ttiom.convert.card_plan import (
     CardPlanError,
     CardTensorSpec,
     _priv_bank_local,
+    _priv_fused_gr_down,
     _priv_interleaved,
     _std_dense,
 )
@@ -370,12 +371,25 @@ class GgufCardSource:
         role: str,
         profile: CardProfile,
         banks: int,
+        layout: str | None = None,
         transform: str = "linear_kn",
         transforms: Sequence[str] = ("transpose_kn",),
         layer: int | None = None,
     ) -> CardTensorSpec:
         ctype = self._resolve_dense_type(sources, role, profile)
-        if role == "small_dense" and ctype != CardType.TTIOM_Q8_CODE_SCALE:
+        if layout == "fused_gr_down":
+            if ctype != CardType.TTIOM_Q8_CODE_SCALE and "scale_0.25" not in transforms:
+                transforms = (*transforms, "scale_0.25")
+            return _priv_fused_gr_down(
+                name, ctype, k, n, sources, banks=banks, transform=transform, transforms=transforms, layer=layer
+            )
+        if layout == "bank_local_nmajor":
+            return _priv_bank_local(
+                name, ctype, k, n, sources, banks=banks, transform=transform, transforms=transforms, layer=layer
+            )
+        if (
+            layout == "interleaved_tiles" or role in ("small_dense", "lm_head")
+        ) and ctype != CardType.TTIOM_Q8_CODE_SCALE:
             return _priv_interleaved(
                 name, ctype, k, n, sources, transform=transform, transforms=transforms, layer=layer
             )
@@ -396,7 +410,7 @@ class GgufCardSource:
         hc = cfg.hc_count
         hc_dim = hc * h
         hc_lr = cfg.hc_lowrank
-        hc_down_out = hc_lr + 32 * hc
+        hc_down_out = align_up(hc_lr + hc, 32)
         key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim
         value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim
         conv_dim = 2 * key_dim + value_dim
@@ -437,6 +451,7 @@ class GgufCardSource:
                     role="bulk",
                     profile=profile,
                     banks=banks,
+                    layout="fused_gr_down",
                     transform=hc_tr,
                     transforms=("transpose_kn", "hc_down_inject_fused"),
                     layer=layer,
@@ -697,6 +712,7 @@ class GgufCardSource:
                     role="small_dense",
                     profile=profile,
                     banks=banks,
+                    layout="bank_local_nmajor",
                     transform=idx_tr,
                     transforms=("transpose_kn", "tt_rope"),
                     layer=layer,
@@ -727,25 +743,19 @@ class GgufCardSource:
             pk = cfg.ple_conv_kernel_size
             specs.append(
                 self._emit_private_dense(
-                    f"{gp}ple_key.weight",
+                    f"{gp}ple_kv.weight",
                     h,
-                    hc_dim,
-                    (self._require(f"{gp}ple_key.weight", ((h, hc_dim),)),),
+                    hc_dim + h,
+                    (
+                        self._require(f"{gp}ple_key.weight", ((h, hc_dim),)),
+                        self._require(f"{gp}ple_value.weight", ((h, h),)),
+                    ),
                     role="bulk",
                     profile=profile,
                     banks=banks,
-                    layer=layer,
-                )
-            )
-            specs.append(
-                self._emit_private_dense(
-                    f"{gp}ple_value.weight",
-                    h,
-                    h,
-                    (self._require(f"{gp}ple_value.weight", ((h, h),)),),
-                    role="bulk",
-                    profile=profile,
-                    banks=banks,
+                    layout="interleaved_tiles",
+                    transform="concat_dim0_kn",
+                    transforms=("transpose_kn", "ple_kv_fused"),
                     layer=layer,
                 )
             )
@@ -913,6 +923,7 @@ class GgufCardSource:
                 role="bulk",
                 profile=profile,
                 banks=banks,
+                layout="fused_gr_down",
                 layer=layer,
             ),
             self._emit_private_dense(
@@ -969,6 +980,7 @@ class GgufCardSource:
                 role="bulk",
                 profile=profile,
                 banks=banks,
+                layout="fused_gr_down",
             )
         )
         specs.append(
@@ -1075,11 +1087,11 @@ class GgufCardSource:
 
         def fuse_hc(down: np.ndarray, inj: np.ndarray) -> np.ndarray:
             if not is_q8_blocks:
-                return card_pack.fuse_hc_down_inject(down, inj)
-            out = np.zeros((down.shape[0] + 32 * inj.shape[0], down.shape[1], 34), dtype=np.uint8)
+                return card_pack.fuse_hc_down_inject_packed(down, inj)
+            n_packed = align_up(down.shape[0] + inj.shape[0], 32)
+            out = np.zeros((n_packed, down.shape[1], 34), dtype=np.uint8)
             out[: down.shape[0]] = down
-            for idx in range(inj.shape[0]):
-                out[down.shape[0] + 32 * idx] = inj[idx]
+            out[down.shape[0] : down.shape[0] + inj.shape[0]] = inj
             return out
 
         def rope_rows(w: np.ndarray, *, n_heads: int, head_dim: int, head_stride: int) -> np.ndarray:
@@ -1096,6 +1108,8 @@ class GgufCardSource:
 
         if tr == "linear_kn":
             return reader(spec.sources[0])
+        if tr == "concat_dim0_kn":
+            return np.concatenate([reader(spec.sources[0]), reader(spec.sources[1])], axis=0)
         if tr == "hc_down_inject_fused":
             return fuse_hc(reader(spec.sources[0]), reader(spec.sources[1]))
         if tr == "gguf_hc_down_inject_fused":
@@ -1182,13 +1196,25 @@ class GgufCardSource:
             return None
         return self._transform_dense_nk(spec, self._read_2d_q8_0_blocks, is_q8_blocks=True)
 
+    def _needs_gr_down_scale(self, spec: CardTensorSpec) -> bool:
+        return (
+            spec.descriptor is not None
+            and spec.descriptor["layout"] == "fused_gr_down"
+            and spec.type_id != int(CardType.TTIOM_Q8_CODE_SCALE)
+        )
+
     def read_private_dense_bf16_u16(self, spec: CardTensorSpec) -> np.ndarray:
+        if self._needs_gr_down_scale(spec):
+            return card_pack.f32_to_bf16_u16(self.read_private_dense_f32(spec), name=spec.name)
         w_nk = self._transform_dense_nk(spec, self._read_2d_bf16_u16, is_q8_blocks=False)
         return card_pack.transpose_kn(w_nk)
 
     def read_private_dense_f32(self, spec: CardTensorSpec) -> np.ndarray:
         w_nk = self._transform_dense_nk(spec, self._read_2d_f32, is_q8_blocks=False)
-        return card_pack.transpose_kn(w_nk)
+        w_kn = card_pack.transpose_kn(w_nk)
+        if self._needs_gr_down_scale(spec):
+            return w_kn * np.float32(0.25)
+        return w_kn
 
     def _routed_expert_slice(self, spec: CardTensorSpec, expert: int) -> tuple[GgufTensorLoc, int, int]:
         assert spec.matrix is not None

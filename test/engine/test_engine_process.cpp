@@ -1570,14 +1570,14 @@ TEST_SUITE("startup") {
             CHECK(all_err.find("error: incompatible Card File '" + p.string() + "': ") != std::string::npos);
             CHECK(all_err.find(reason) != std::string::npos);
             CHECK(all_err.find("  file:   layout_version=") != std::string::npos);
-            CHECK(all_err.find("  engine: layout_version=1, device=blackhole/8banks (commit ") != std::string::npos);
+            CHECK(all_err.find("  engine: layout_version=2, device=blackhole/8banks (commit ") != std::string::npos);
             CHECK(all_err.find("  source: hf_ckpt (sha256:0123456789ab)") != std::string::npos);
             const std::string rebuild = "rebuild with:\n  ttiom-convert card --from hf_ckpt --profile c3-gptq --out " +
                                         p.string() + (expect_hessians ? " --hessians <hessian_dir>\n" : "\n");
             CHECK(all_err.find(rebuild) != std::string::npos);
         };
 
-        check_cli_refusal(write_bad_card("bad_ver.gguf", 2, "blackhole", true), true, "layout_version 2");
-        check_cli_refusal(write_bad_card("bad_arch.gguf", 1, "wormhole", false), false, "wormhole");
+        check_cli_refusal(write_bad_card("bad_ver.gguf", 1, "blackhole", true), true, "layout_version 1");
+        check_cli_refusal(write_bad_card("bad_arch.gguf", 2, "wormhole", false), false, "wormhole");
     }
 }

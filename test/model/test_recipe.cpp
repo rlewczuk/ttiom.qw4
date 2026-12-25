@@ -840,11 +840,11 @@ TEST_SUITE("host") {
         CHECK(ttiom::models::qwen4::Recipe(gguf, cfg, all).moe_fast_path());
     }
 
-    TEST_CASE("Recipe: Card File disables incompatible gr_fused, qsa_fused, and engram_fused defaults") {
+    TEST_CASE("Recipe: v2 Card File enables fused defaults and refuses unfused GR/Engram") {
         const ttiom::test::TempDir tmp;
         const std::filesystem::path path = tmp.path("test_qwen4_recipe_card_flags.gguf");
         ttiom::test::GgufWriter w = make_full_writer();
-        w.add_u32("ttiom.card.layout_version", 1);
+        w.add_u32("ttiom.card.layout_version", 2);
         w.add_sparse_tensor("output.weight", ttiom::gguf::Type::BF16, {2048, 248320});
         for (int l = 0; l < 40; ++l) {
             const std::string pfx = "blk." + std::to_string(l) + ".";
@@ -863,11 +863,48 @@ TEST_SUITE("host") {
         cfg.gr_deferred_norm = true;
         cfg.qsa_score_fp32 = true;
         const ttiom::models::qwen4::Recipe recipe(gguf, cfg, all);
-        CHECK_FALSE(recipe.engram_fused());
-        CHECK_FALSE(recipe.gr_fused());
-        CHECK_FALSE(recipe.gr_deferred_norm());
-        CHECK_FALSE(recipe.qsa_fused());
-        CHECK_FALSE(recipe.qsa_score_fp32());
+        CHECK(recipe.engram_fused());
+        CHECK(recipe.gr_fused());
+        CHECK(recipe.gr_deferred_norm());
+        CHECK(recipe.qsa_fused());
+        CHECK(recipe.qsa_score_fp32());
+
+        // qwen4.qsa.fused=false remains allowed on v2 Card Files.
+        {
+            ttiom::dense::Config qsa_off = cfg;
+            qsa_off.qsa_fused = false;
+            qsa_off.qsa_score_fp32 = false;
+            const ttiom::models::qwen4::Recipe r_qsa_off(gguf, qsa_off, all);
+            CHECK_FALSE(r_qsa_off.qsa_fused());
+            CHECK(r_qsa_off.gr_fused());
+            CHECK(r_qsa_off.engram_fused());
+        }
+
+        // qwen4.gr.fused=false, !precision.hc, and qwen4.engram.fused=false are refused on v2 Card Files.
+        {
+            ttiom::dense::Config gr_off = cfg;
+            gr_off.gr_fused = false;
+            gr_off.gr_deferred_norm = false;
+            CHECK_THROWS_WITH_AS(
+                ttiom::models::qwen4::Recipe(gguf, gr_off, all),
+                doctest::Contains("portable GGUF"),
+                std::invalid_argument);
+        }
+        {
+            const Precision no_hc{.hc = false, .qsa = true, .indexer = true, .router = true};
+            CHECK_THROWS_WITH_AS(
+                ttiom::models::qwen4::Recipe(gguf, cfg, no_hc),
+                doctest::Contains("portable GGUF"),
+                std::invalid_argument);
+        }
+        {
+            ttiom::dense::Config eng_off = cfg;
+            eng_off.engram_fused = false;
+            CHECK_THROWS_WITH_AS(
+                ttiom::models::qwen4::Recipe(gguf, eng_off, all),
+                doctest::Contains("portable GGUF"),
+                std::invalid_argument);
+        }
     }
 }
 

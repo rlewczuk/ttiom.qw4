@@ -308,13 +308,16 @@ def _check_card_tensor_values(
     layout = desc["layout"]
     banks = int(desc["banks"])
     kt = int(desc["kt"])
+    nt = int(desc["nt"])
     nt_per_bank = int(desc["nt_per_bank"])
     stride = int(desc["bank_stride_bytes"])
+    bank_tiles = (kt // banks) * nt if layout == "fused_gr_down" else kt * nt_per_bank
+    is_banked = layout in ("bank_local_nmajor", "fused_gr_down")
 
     with open(path, "rb") as f:
         if ctype == CardType.TTIOM_BFP4_B:
-            if layout == "bank_local_nmajor":
-                bank_tile_bytes = kt * nt_per_bank * 576
+            if is_banked:
+                bank_tile_bytes = bank_tiles * 576
                 ranges = [(offset + b * stride, bank_tile_bytes) for b in range(banks)]
             else:
                 ranges = [(offset, nbytes)]
@@ -332,8 +335,8 @@ def _check_card_tensor_values(
                         raise VerifyError(f"{path.name}: {name}: TTIOM_BFP4_B contains non-canonical -0 nibble (0x8)")
                     remaining -= len(raw)
         elif ctype == CardType.TTIOM_BFP8_B:
-            if layout == "bank_local_nmajor":
-                bank_tile_bytes = kt * nt_per_bank * 1088
+            if is_banked:
+                bank_tile_bytes = bank_tiles * 1088
                 for b in range(banks):
                     _check_bfp8_tiles_stream(f, path, name, offset + b * stride, bank_tile_bytes, q8_code=False)
             else:
@@ -359,8 +362,8 @@ def _check_card_tensor_values(
                 remaining -= len(raw)
         elif ctype == CardType.TTIOM_Q8_CODE_SCALE:
             scale_off = int(desc["scale_offset_bytes"])
-            code_bytes = kt * nt_per_bank * 1088
-            scale_bytes = kt * nt_per_bank * card_gguf.Q8_SCALE_STRIP_BYTES
+            code_bytes = bank_tiles * 1088
+            scale_bytes = bank_tiles * card_gguf.Q8_SCALE_STRIP_BYTES
             for b in range(banks):
                 base = offset + b * stride
                 _check_bfp8_tiles_stream(f, path, name, base, code_bytes, q8_code=True)
@@ -372,15 +375,15 @@ def _check_card_tensor_values(
                 if ((scales_u16 & 0x7C00) == 0x7C00).any():
                     raise VerifyError(f"{path.name}: {name}: non-finite binary16 scale in TTIOM_Q8_CODE_SCALE")
         elif ctype == CardType.TTIOM_BF16_TILED:
-            if layout == "bank_local_nmajor":
-                bank_tile_bytes = kt * nt_per_bank * 2048
+            if is_banked:
+                bank_tile_bytes = bank_tiles * 2048
                 for b in range(banks):
                     _check_bf16_stream(f, path, name, offset + b * stride, bank_tile_bytes)
             else:
                 _check_bf16_stream(f, path, name, offset, nbytes)
         elif ctype == CardType.TTIOM_F32_TILED:
-            if layout == "bank_local_nmajor":
-                bank_tile_bytes = kt * nt_per_bank * 4096
+            if is_banked:
+                bank_tile_bytes = bank_tiles * 4096
                 for b in range(banks):
                     _check_f32_stream(f, path, name, offset + b * stride, bank_tile_bytes)
             else:

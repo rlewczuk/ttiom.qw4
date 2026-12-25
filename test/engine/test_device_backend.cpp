@@ -1584,7 +1584,7 @@ TEST_SUITE("device") {
             push_kv_u32("qwen4exp.expert_count", 2);
             push_kv_u32("qwen4exp.embedding_length", 64);
             push_kv_u32("qwen4exp.expert_feed_forward_length", 64);
-            push_kv_u32("ttiom.card.layout_version", 1);
+            push_kv_u32("ttiom.card.layout_version", 2);
             push_kv_str("ttiom.card.profile", prof.dump());
             push_kv_str("ttiom.card.device", dev.dump());
             push_kv_str("ttiom.card.source", src.dump());

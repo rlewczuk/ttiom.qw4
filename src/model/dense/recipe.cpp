@@ -35,13 +35,11 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     qsa_{config.context_length, kv_format(config), qsa_tail_slots(config.verify_rows), options.drafter != nullptr},
     precision_(precision),
     gdn_fuse_(qwen4::gdn_fuse(config)),
-    // Card File dense tensors are pre-packed in unfused GR/QSA/Engram layouts; disable those fused paths on Card Files.
-    engram_fused_(config.engram_fused && !set.is_card_file()),
-    gr_fused_(config.gr_fused && precision.hc && !set.is_card_file()),
+    engram_fused_(config.engram_fused),
+    gr_fused_(config.gr_fused && precision.hc),
     gr_deferred_norm_(config.gr_deferred_norm && gr_fused_),
     qsa_fused_(
-        config.qsa_fused && !set.is_card_file() && qsa_.format.dtype == ttnn::DataType::BFLOAT8_B && precision_.qsa &&
-        precision_.indexer),
+        config.qsa_fused && qsa_.format.dtype == ttnn::DataType::BFLOAT8_B && precision_.qsa && precision_.indexer),
     qsa_score_fp32_(config.qsa_score_fp32 && qsa_fused_),
     router_fused_(config.router_fused),
     shared_expert_layout_(config.shared_expert_layout),
@@ -60,6 +58,18 @@ Recipe::Recipe(const GgufSet& set, const dense::Config& config, Precision precis
     }
     if (config.qsa_score_fp32 && !config.qsa_fused) {
         throw std::invalid_argument("qwen4::Recipe: qwen4.qsa.score_fp32 requires qwen4.qsa.fused=true");
+    }
+    if (set.is_card_file()) {
+        if (!gr_fused_) {
+            throw std::invalid_argument(
+                "qwen4::Recipe: qwen4.gr.fused=false (or non-fp32 hc precision) is not supported on Card Files; "
+                "use a portable GGUF for unfused GR debugging");
+        }
+        if (!engram_fused_) {
+            throw std::invalid_argument(
+                "qwen4::Recipe: qwen4.engram.fused=false is not supported on Card Files; "
+                "use a portable GGUF for unfused Engram debugging");
+        }
     }
     check_args(args_, config);
     if (head_shortlist_rescore_ != "off" && head_shortlist_rescore_ != "bfp8" && head_shortlist_rescore_ != "bfp4") {

@@ -893,9 +893,10 @@ def test_gguf_plan_variants_and_rules(tmp_path):
 
     # No drafter tensors
     assert not any(name.startswith("blk.4.") for name in by_name)
-    # Tied output emitted from token_embd.weight (Q8_0 -> TTIOM_Q8_CODE_SCALE)
+    # Tied output emitted from token_embd.weight (Q8_0 -> TTIOM_Q8_CODE_SCALE bank_local_nmajor)
     assert by_name["output.weight"].type_id == int(card_gguf.CardType.TTIOM_Q8_CODE_SCALE)
     assert by_name["output.weight"].sources == ("token_embd.weight",)
+    assert by_name["output.weight"].descriptor["layout"] == "bank_local_nmajor"
     # Q8_0 dense (including small_dense ssm_beta/ssm_alpha) -> TTIOM_Q8_CODE_SCALE bank_local_nmajor
     for q8_name in (
         "blk.0.attn_qkv.weight",
@@ -907,9 +908,16 @@ def test_gguf_plan_variants_and_rules(tmp_path):
     ):
         assert by_name[q8_name].type_id == int(card_gguf.CardType.TTIOM_Q8_CODE_SCALE)
         assert by_name[q8_name].descriptor["layout"] == "bank_local_nmajor"
-    # K-quant dense -> TTIOM_BFP8_B
+    # K-quant GR down -> TTIOM_BFP8_B fused_gr_down
     assert by_name["output_hc_down.weight"].type_id == int(card_gguf.CardType.TTIOM_BFP8_B)
+    assert by_name["output_hc_down.weight"].descriptor["layout"] == "fused_gr_down"
     assert by_name["blk.0.hc_attn_down_inject.weight"].type_id == int(card_gguf.CardType.TTIOM_BFP8_B)
+    assert by_name["blk.0.hc_attn_down_inject.weight"].descriptor["layout"] == "fused_gr_down"
+    # v2 QSA indexer & PLE layouts
+    assert by_name["blk.3.indexer.index_qk_proj.weight"].descriptor["layout"] == "bank_local_nmajor"
+    assert by_name["blk.1.ple_kv.weight"].descriptor["layout"] == "interleaved_tiles"
+    assert "blk.1.ple_key.weight" not in by_name
+    assert "blk.1.ple_value.weight" not in by_name
     # F8_E4M3 PLE + scale preserved verbatim
     assert by_name["per_layer_token_embd.weight"].type_id == card_gguf.F8_E4M3_TYPE_ID
     assert by_name["per_layer_token_embd.scale"].type_id == int(QT.F32)
@@ -987,6 +995,7 @@ def test_cli_lossless_q8_0_dense_split_bit_exact(tmp_path):
         "blk.3.attn_q.weight": int(QT.Q8_0),
         "blk.3.attn_k.weight": int(QT.Q8_0),
         "output.weight": int(QT.Q8_0),
+        "output_hc_down.weight": int(QT.Q8_0),
     }
     src = _write_synthetic_portable_gguf(
         tmp_path / "q8_dense.gguf",
@@ -1033,6 +1042,14 @@ def test_cli_lossless_q8_0_dense_split_bit_exact(tmp_path):
             got_scales[:n], np.ascontiguousarray(exp_blocks[:, :, :2]).view("<u2").reshape(n, k // 32)
         )
         assert np.array_equal(got_codes_kn[:k, :n], exp_blocks[:, :, 2:].view(np.int8).reshape(n, k).T)
+
+    # Check Q8_0 output_hc_down is fused_gr_down and unscaled (identical to pack_q8_0_blocks_fused_gr_down)
+    st, sraw = _read_tensor_bytes(src, "output_hc_down.weight")
+    ct, craw = _read_tensor_bytes(out, "output_hc_down.weight")
+    assert ct.type_id == int(card_gguf.CardType.TTIOM_Q8_CODE_SCALE)
+    k, n = st.ne
+    s_blocks = np.frombuffer(sraw, dtype=np.uint8).reshape(n, k // 32, 34)
+    assert craw == card_pack.pack_q8_0_blocks_fused_gr_down(s_blocks, ct.ne[0], ct.ne[1], banks=8)
 
 
 def test_cli_lossless_q8_0_dense_fused_bit_exact(tmp_path):
@@ -1182,14 +1199,20 @@ def test_cli_kquant_and_mxfp4_dense_to_bfp8(tmp_path):
     assert cli.main(["card", "--from", str(src), "--out", str(out), "--jobs", "1"]) == 0
     verify.verify(out)
 
-    # Check output_hc_down (Q6_K) and output.weight (MXFP4) pack identically to dequant -> BFP8
-    for name in ("output_hc_down.weight", "output.weight"):
-        st, sraw = _read_tensor_bytes(src, name)
-        ct, craw = _read_tensor_bytes(out, name)
-        assert ct.type_id == int(card_gguf.CardType.TTIOM_BFP8_B)
-        f32_nk = gguf_dequant.dequantize_2d_f32(st.type_id, sraw, st.ne[1], st.ne[0])
-        want = card_pack.stripe_bank_local_nmajor(card_pack.encode_bfp8_tiles(f32_nk.T), banks=8)
-        assert craw == want
+    # Check output_hc_down (Q6_K -> BFP8 fused_gr_down with 0.25x scale) and output.weight (MXFP4 -> BFP8 interleaved)
+    st, sraw = _read_tensor_bytes(src, "output_hc_down.weight")
+    ct, craw = _read_tensor_bytes(out, "output_hc_down.weight")
+    assert ct.type_id == int(card_gguf.CardType.TTIOM_BFP8_B)
+    f32_nk = gguf_dequant.dequantize_2d_f32(st.type_id, sraw, st.ne[1], st.ne[0])
+    want_gr = card_pack.stripe_fused_gr_down(card_pack.encode_bfp8_tiles(f32_nk.T * np.float32(0.25)), banks=8)
+    assert craw == want_gr
+
+    st, sraw = _read_tensor_bytes(src, "output.weight")
+    ct, craw = _read_tensor_bytes(out, "output.weight")
+    assert ct.type_id == int(card_gguf.CardType.TTIOM_BFP8_B)
+    f32_nk = gguf_dequant.dequantize_2d_f32(st.type_id, sraw, st.ne[1], st.ne[0])
+    want_out = card_pack.encode_bfp8_tiles(f32_nk.T).tobytes()
+    assert craw == want_out
 
     # Check Q5_K and Q4_K fused hc_down_inject tensors are TTIOM_BFP8_B
     for name in ("blk.0.hc_attn_down_inject.weight", "blk.0.hc_ffn_down_inject.weight"):

@@ -394,7 +394,7 @@ def expected_bytes(
     if not isinstance(descriptor, dict):
         raise ValueError("tensor descriptor must be a JSON object")
     layout = descriptor.get("layout")
-    if layout not in ("bank_local_nmajor", "rotating_bank", "slot_pages", "interleaved_tiles"):
+    if layout not in ("bank_local_nmajor", "fused_gr_down", "rotating_bank", "slot_pages", "interleaved_tiles"):
         raise ValueError(f"unknown tensor descriptor layout {layout!r}")
 
     banks = _req_int(descriptor, "banks", min_val=1)
@@ -416,8 +416,10 @@ def expected_bytes(
         want_tile = TILE_BYTES_BY_TYPE[CardType(type_id)]
         if tile_bytes != want_tile:
             raise ValueError(f"tile_bytes {tile_bytes} != {want_tile} for {CardType(type_id).name}")
-        if type_id == CardType.TTIOM_Q8_CODE_SCALE and layout != "bank_local_nmajor":
-            raise ValueError(f"TTIOM_Q8_CODE_SCALE requires layout 'bank_local_nmajor', got {layout!r}")
+        if type_id == CardType.TTIOM_Q8_CODE_SCALE and layout not in ("bank_local_nmajor", "fused_gr_down"):
+            raise ValueError(
+                f"TTIOM_Q8_CODE_SCALE requires layout 'bank_local_nmajor' or 'fused_gr_down', got {layout!r}"
+            )
 
     if ne is not None:
         want_rank = 3 if layout == "slot_pages" else 2
@@ -439,6 +441,28 @@ def expected_bytes(
             if scale_offset_bytes != want_scale_off:
                 raise ValueError(f"scale_offset_bytes {scale_offset_bytes} != {want_scale_off}")
             scale_bytes = kt * nt_per_bank * Q8_SCALE_STRIP_BYTES
+            want_stride = want_scale_off + align_up(scale_bytes, ALIGNMENT)
+        else:
+            if scale_offset_bytes != 0:
+                raise ValueError(f"scale_offset_bytes must be 0 for non-Q8 layout, got {scale_offset_bytes}")
+            want_stride = align_up(code_bytes, ALIGNMENT)
+        if bank_stride_bytes != want_stride:
+            raise ValueError(f"bank_stride_bytes {bank_stride_bytes} != expected {want_stride}")
+        return banks * bank_stride_bytes
+
+    if layout == "fused_gr_down":
+        if kt % banks != 0:
+            raise ValueError(f"fused_gr_down requires kt ({kt}) divisible by banks ({banks})")
+        if nt_per_bank != nt:
+            raise ValueError(f"fused_gr_down requires nt_per_bank ({nt_per_bank}) == nt ({nt})")
+        kt_per_bank = kt // banks
+        code_bytes = nt * kt_per_bank * tile_bytes
+        is_q8 = type_id == CardType.TTIOM_Q8_CODE_SCALE or (type_id is None and scale_offset_bytes > 0)
+        if is_q8:
+            want_scale_off = align_up(code_bytes, ALIGNMENT)
+            if scale_offset_bytes != want_scale_off:
+                raise ValueError(f"scale_offset_bytes {scale_offset_bytes} != {want_scale_off}")
+            scale_bytes = nt * kt_per_bank * Q8_SCALE_STRIP_BYTES
             want_stride = want_scale_off + align_up(scale_bytes, ALIGNMENT)
         else:
             if scale_offset_bytes != 0:

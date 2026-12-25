@@ -21,7 +21,7 @@ from ttiom.convert.card_gguf import (
 
 VT = GGUFValueType
 
-CARD_LAYOUT_VERSION = 1
+CARD_LAYOUT_VERSION = 2
 DEFAULT_PROFILE = "c3-gptq"
 DEFAULT_SHARED_EXPERT = "bf16"
 PROFILES = ("c3-gptq", "exact-mxfp4")
@@ -259,6 +259,45 @@ def make_bank_local_descriptor(
         "kt": kt,
         "nt": nt,
         "nt_per_bank": nt_per_bank,
+        "bank_stride_bytes": bank_stride_bytes,
+        "tile_bytes": tile_bytes,
+        "scale_offset_bytes": scale_offset_bytes,
+        "group_k_tiles": 0,
+        "cols_per_worker": 0,
+        "transforms": list(transforms),
+    }
+
+
+def make_fused_gr_down_descriptor(
+    type_id: CardType,
+    k_pad: int,
+    n_pad: int,
+    *,
+    banks: int = 8,
+    transforms: Sequence[str] = (),
+) -> dict[str, Any]:
+    if k_pad <= 0 or n_pad <= 0 or k_pad % 32 != 0 or n_pad % 32 != 0:
+        raise ValueError(f"fused_gr_down requires positive multiples of 32, got ({k_pad}, {n_pad})")
+    kt = k_pad // 32
+    nt = n_pad // 32
+    if banks <= 0 or kt % banks != 0:
+        raise ValueError(f"fused_gr_down requires kt ({kt}) divisible by banks ({banks})")
+    kt_per_bank = kt // banks
+    tile_bytes = TILE_BYTES_BY_TYPE[type_id]
+    code_bytes = nt * kt_per_bank * tile_bytes
+    if type_id == CardType.TTIOM_Q8_CODE_SCALE:
+        scale_offset_bytes = align_up(code_bytes, ALIGNMENT)
+        scale_bytes = nt * kt_per_bank * Q8_SCALE_STRIP_BYTES
+        bank_stride_bytes = scale_offset_bytes + align_up(scale_bytes, ALIGNMENT)
+    else:
+        scale_offset_bytes = 0
+        bank_stride_bytes = align_up(code_bytes, ALIGNMENT)
+    return {
+        "layout": "fused_gr_down",
+        "banks": banks,
+        "kt": kt,
+        "nt": nt,
+        "nt_per_bank": nt,
         "bank_stride_bytes": bank_stride_bytes,
         "tile_bytes": tile_bytes,
         "scale_offset_bytes": scale_offset_bytes,

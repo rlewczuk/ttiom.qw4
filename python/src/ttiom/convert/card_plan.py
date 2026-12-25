@@ -26,6 +26,7 @@ from ttiom.convert.card_profile import (
     canonical_json,
     card_metadata_kvs,
     make_bank_local_descriptor,
+    make_fused_gr_down_descriptor,
     make_interleaved_descriptor,
     make_slot_pages_descriptor,
     profile_json,
@@ -211,6 +212,35 @@ def _priv_bank_local(
     )
 
 
+def _priv_fused_gr_down(
+    name: str,
+    ctype: CardType,
+    k: int,
+    n: int,
+    sources: tuple[str, ...],
+    *,
+    banks: int,
+    transform: str = "linear_kn",
+    transforms: Sequence[str] = ("transpose_kn",),
+    layer: int | None = None,
+) -> CardTensorSpec:
+    k_pad = align_up(k, 32)
+    n_pad = align_up(n, 32)
+    desc = make_fused_gr_down_descriptor(ctype, k_pad, n_pad, banks=banks, transforms=transforms)
+    nbytes = card_gguf.expected_bytes(desc, ctype)
+    return CardTensorSpec(
+        name=name,
+        type_id=int(ctype),
+        ne=(k_pad, n_pad),
+        nbytes=nbytes,
+        kind="private_dense",
+        sources=sources,
+        transform=transform,
+        descriptor=desc,
+        layer=layer,
+    )
+
+
 def _priv_interleaved(
     name: str,
     ctype: CardType,
@@ -253,7 +283,7 @@ def _hf_layer_specs(
     hc = cfg.hc_count
     hc_dim = hc * h
     hc_lr = cfg.hc_lowrank
-    hc_down_out = hc_lr + 32 * hc
+    hc_down_out = align_up(hc_lr + hc, 32)
     key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim
     value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim
     conv_dim = 2 * key_dim + value_dim
@@ -276,8 +306,13 @@ def _hf_layer_specs(
                 layer,
             )
         )
+        gr_down_transforms = (
+            ("transpose_kn", "hc_down_inject_fused", "scale_0.25")
+            if profile.dense_type != CardType.TTIOM_Q8_CODE_SCALE
+            else ("transpose_kn", "hc_down_inject_fused")
+        )
         specs.append(
-            _priv_bank_local(
+            _priv_fused_gr_down(
                 f"{gp}hc_{part}_down_inject.weight",
                 profile.dense_type,
                 hc_dim,
@@ -288,7 +323,7 @@ def _hf_layer_specs(
                 ),
                 banks=banks,
                 transform="hc_down_inject_fused",
-                transforms=("transpose_kn", "hc_down_inject_fused"),
+                transforms=gr_down_transforms,
                 layer=layer,
             )
         )
@@ -482,12 +517,13 @@ def _hf_layer_specs(
             )
         )
         specs.append(
-            _priv_interleaved(
+            _priv_bank_local(
                 f"{gp}indexer.index_qk_proj.weight",
                 profile.small_dense_type,
                 h,
                 idx_qk,
                 (_require(checkpoint, sa + "indexer.index_qk_proj.weight", (idx_qk, h)),),
+                banks=banks,
                 transform="indexer_qk_rope",
                 transforms=("transpose_kn", "tt_rope"),
                 layer=layer,
@@ -518,24 +554,17 @@ def _hf_layer_specs(
         ple_p = f"{lp}ple."
         pk = cfg.ple_conv_kernel_size
         specs.append(
-            _priv_bank_local(
-                f"{gp}ple_key.weight",
+            _priv_interleaved(
+                f"{gp}ple_kv.weight",
                 profile.dense_type,
                 h,
-                hc_dim,
-                (_require(checkpoint, ple_p + "key_proj.weight", (hc_dim, h)),),
-                banks=banks,
-                layer=layer,
-            )
-        )
-        specs.append(
-            _priv_bank_local(
-                f"{gp}ple_value.weight",
-                profile.dense_type,
-                h,
-                h,
-                (_require(checkpoint, ple_p + "value_proj.weight", (h, h)),),
-                banks=banks,
+                hc_dim + h,
+                (
+                    _require(checkpoint, ple_p + "key_proj.weight", (hc_dim, h)),
+                    _require(checkpoint, ple_p + "value_proj.weight", (h, h)),
+                ),
+                transform="concat_dim0_kn",
+                transforms=("transpose_kn", "ple_kv_fused"),
                 layer=layer,
             )
         )
@@ -714,13 +743,16 @@ def _hf_nextn_specs(
             "norm_plus_one",
             layer,
         ),
-        _priv_bank_local(
+        _priv_fused_gr_down(
             f"{gp}hc_head_down.weight",
             profile.dense_type,
             hc_dim,
             hc_lr,
             (_require(checkpoint, hm + "input_mix_weight_down.weight", (hc_lr, hc_dim)),),
             banks=banks,
+            transforms=("transpose_kn", "scale_0.25")
+            if profile.dense_type != CardType.TTIOM_Q8_CODE_SCALE
+            else ("transpose_kn",),
             layer=layer,
         ),
         _priv_bank_local(
@@ -809,16 +841,27 @@ class HfCardSource:
             )
         ]
         if (not cfg.tie_word_embeddings) and ("lm_head.weight" in ckpt.tensors):
-            specs.append(
-                _priv_bank_local(
-                    "output.weight",
-                    profile.lm_head_type,
-                    h,
-                    cfg.vocab_size,
-                    (_require(ckpt, "lm_head.weight", (cfg.vocab_size, h)),),
-                    banks=banks,
+            if profile.lm_head_type == CardType.TTIOM_Q8_CODE_SCALE:
+                specs.append(
+                    _priv_bank_local(
+                        "output.weight",
+                        profile.lm_head_type,
+                        h,
+                        cfg.vocab_size,
+                        (_require(ckpt, "lm_head.weight", (cfg.vocab_size, h)),),
+                        banks=banks,
+                    )
                 )
-            )
+            else:
+                specs.append(
+                    _priv_interleaved(
+                        "output.weight",
+                        profile.lm_head_type,
+                        h,
+                        cfg.vocab_size,
+                        (_require(ckpt, "lm_head.weight", (cfg.vocab_size, h)),),
+                    )
+                )
         hm = f"{p}hyper_connection_mixer."
         specs.append(
             _std_dense(
@@ -830,13 +873,16 @@ class HfCardSource:
             )
         )
         specs.append(
-            _priv_bank_local(
+            _priv_fused_gr_down(
                 "output_hc_down.weight",
                 profile.dense_type,
                 hc_dim,
                 hc_lr,
                 (_require(ckpt, hm + "input_mix_weight_down.weight", (hc_lr, hc_dim)),),
                 banks=banks,
+                transforms=("transpose_kn", "scale_0.25")
+                if profile.dense_type != CardType.TTIOM_Q8_CODE_SCALE
+                else ("transpose_kn",),
             )
         )
         specs.append(
@@ -892,12 +938,16 @@ class HfCardSource:
     def read_private_dense_q8_0_raw(self, spec: CardTensorSpec) -> np.ndarray | None:
         return None
 
-    def read_private_dense_bf16_u16(self, spec: CardTensorSpec) -> np.ndarray:
+    def _read_private_dense_bf16_u16_unscaled(self, spec: CardTensorSpec) -> np.ndarray:
         tr = spec.transform
         cfg = self._cfg
         rope_r = int(round(cfg.head_dim * cfg.partial_rotary_factor))
         if tr == "linear_kn":
             return card_pack.transpose_kn(self._read_bf16_u16(spec.sources[0]))
+        if tr == "concat_dim0_kn":
+            a = self._read_bf16_u16(spec.sources[0])
+            b = self._read_bf16_u16(spec.sources[1])
+            return card_pack.transpose_kn(np.concatenate([a, b], axis=0))
         if tr == "concat_dim1_kn":
             a = self._read_bf16_u16(spec.sources[0])
             b = self._read_bf16_u16(spec.sources[1])
@@ -905,7 +955,7 @@ class HfCardSource:
         if tr == "hc_down_inject_fused":
             down = self._read_bf16_u16(spec.sources[0])
             inj = self._read_bf16_u16(spec.sources[1])
-            return card_pack.transpose_kn(card_pack.fuse_hc_down_inject(down, inj))
+            return card_pack.transpose_kn(card_pack.fuse_hc_down_inject_packed(down, inj))
         if tr == "qsa_q_rope":
             w = self._read_bf16_u16(spec.sources[0])
             w = card_pack.tt_rope_permute_rows(
@@ -940,9 +990,26 @@ class HfCardSource:
             return card_pack.conv1d_tap_major(self._read_bf16_u16(spec.sources[0]))
         raise ValueError(f"{spec.name}: unknown private dense transform {tr!r}")
 
+    def _needs_gr_down_scale(self, spec: CardTensorSpec) -> bool:
+        return (
+            spec.descriptor is not None
+            and spec.descriptor["layout"] == "fused_gr_down"
+            and spec.type_id != int(CardType.TTIOM_Q8_CODE_SCALE)
+        )
+
+    def read_private_dense_bf16_u16(self, spec: CardTensorSpec) -> np.ndarray:
+        u16 = self._read_private_dense_bf16_u16_unscaled(spec)
+        if self._needs_gr_down_scale(spec):
+            f32 = (u16.astype("<u4") << np.uint32(16)).view("<f4") * np.float32(0.25)
+            return card_pack.f32_to_bf16_u16(f32, name=spec.name)
+        return u16
+
     def read_private_dense_f32(self, spec: CardTensorSpec) -> np.ndarray:
-        u16 = self.read_private_dense_bf16_u16(spec)
-        return (u16.astype("<u4") << np.uint32(16)).view("<f4")
+        u16 = self._read_private_dense_bf16_u16_unscaled(spec)
+        f32 = (u16.astype("<u4") << np.uint32(16)).view("<f4")
+        if self._needs_gr_down_scale(spec):
+            return f32 * np.float32(0.25)
+        return f32
 
     def read_routed_expert_mxfp4_raw(self, spec: CardTensorSpec, expert: int) -> bytes | None:
         return None

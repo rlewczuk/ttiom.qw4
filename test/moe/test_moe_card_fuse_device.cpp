@@ -250,7 +250,7 @@ std::filesystem::path write_synthetic_bfp4_card(const std::filesystem::path& pat
     push_kv_u32("qwen4exp.expert_count", kCardExperts);
     push_kv_u32("qwen4exp.embedding_length", kCardDim);
     push_kv_u32("qwen4exp.expert_feed_forward_length", kCardInter);
-    push_kv_u32("ttiom.card.layout_version", 1U);
+    push_kv_u32("ttiom.card.layout_version", 2U);
     push_kv_str("ttiom.card.profile", prof.dump());
     push_kv_str("ttiom.card.device", dev.dump());
     push_kv_str("ttiom.card.source", src.dump());

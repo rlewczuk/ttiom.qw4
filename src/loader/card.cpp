@@ -201,8 +201,10 @@ std::uint64_t expected_card_tensor_bytes(
     if (desc.banks == 0 || desc.kt == 0 || desc.nt == 0 || desc.nt_per_bank == 0 || desc.bank_stride_bytes == 0) {
         throw std::runtime_error("descriptor has zero dimension or stride");
     }
-    if (type == gguf::Type::TTIOM_Q8_CODE_SCALE && desc.layout != "bank_local_nmajor") {
-        throw std::runtime_error("TTIOM_Q8_CODE_SCALE requires layout 'bank_local_nmajor', got '" + desc.layout + "'");
+    if (type == gguf::Type::TTIOM_Q8_CODE_SCALE && desc.layout != "bank_local_nmajor" &&
+        desc.layout != "fused_gr_down") {
+        throw std::runtime_error(
+            "TTIOM_Q8_CODE_SCALE requires layout 'bank_local_nmajor' or 'fused_gr_down', got '" + desc.layout + "'");
     }
 
     const std::size_t want_rank = desc.layout == "slot_pages" ? 3 : 2;
@@ -235,6 +237,44 @@ std::uint64_t expected_card_tensor_bytes(
                     std::format("scale_offset_bytes {} != {}", desc.scale_offset_bytes, want_scale_off));
             }
             const std::uint64_t scale_bytes = checked_mul_u64(tiles_per_bank, kQ8ScaleStripBytes, "bank scale_bytes");
+            const std::uint64_t aligned_scale_bytes =
+                checked_align_up(scale_bytes, kCardAlignment, "aligned bank scale_bytes");
+            want_stride = checked_add_u64(want_scale_off, aligned_scale_bytes, "Q8 bank_stride_bytes");
+        } else {
+            if (desc.scale_offset_bytes != 0) {
+                throw std::runtime_error(
+                    std::format("scale_offset_bytes must be 0 for non-Q8 layout, got {}", desc.scale_offset_bytes));
+            }
+            want_stride = checked_align_up(code_bytes, kCardAlignment, "bank_stride_bytes");
+        }
+        if (desc.bank_stride_bytes != want_stride) {
+            throw std::runtime_error(
+                std::format("bank_stride_bytes {} != expected {}", desc.bank_stride_bytes, want_stride));
+        }
+        return checked_mul_u64(desc.banks, desc.bank_stride_bytes, "banks*bank_stride_bytes");
+    }
+
+    if (desc.layout == "fused_gr_down") {
+        if ((desc.kt % desc.banks) != 0) {
+            throw std::runtime_error(
+                std::format("fused_gr_down requires kt ({}) divisible by banks ({})", desc.kt, desc.banks));
+        }
+        if (desc.nt_per_bank != desc.nt) {
+            throw std::runtime_error(
+                std::format("fused_gr_down requires nt_per_bank ({}) == nt ({})", desc.nt_per_bank, desc.nt));
+        }
+        const std::uint64_t kt_per_bank = desc.kt / desc.banks;
+        const std::uint64_t tiles_per_bank = checked_mul_u64(desc.nt, kt_per_bank, "nt*kt_per_bank");
+        const std::uint64_t code_bytes = checked_mul_u64(tiles_per_bank, desc.tile_bytes, "fused_gr_down code_bytes");
+        std::uint64_t want_stride = 0;
+        if (type == gguf::Type::TTIOM_Q8_CODE_SCALE) {
+            const std::uint64_t want_scale_off = checked_align_up(code_bytes, kCardAlignment, "scale_offset_bytes");
+            if (desc.scale_offset_bytes != want_scale_off) {
+                throw std::runtime_error(
+                    std::format("scale_offset_bytes {} != {}", desc.scale_offset_bytes, want_scale_off));
+            }
+            const std::uint64_t scale_bytes =
+                checked_mul_u64(tiles_per_bank, kQ8ScaleStripBytes, "fused_gr_down scale_bytes");
             const std::uint64_t aligned_scale_bytes =
                 checked_align_up(scale_bytes, kCardAlignment, "aligned bank scale_bytes");
             want_stride = checked_add_u64(want_scale_off, aligned_scale_bytes, "Q8 bank_stride_bytes");
@@ -624,10 +664,12 @@ void validate_card_file(const GgufSet& set, const CardRuntimeInfo& runtime, std:
                         info.name));
                 }
             }
-            if (desc->layout == "bank_local_nmajor" && desc->banks != runtime.dram_banks) {
+            if ((desc->layout == "bank_local_nmajor" || desc->layout == "fused_gr_down") &&
+                desc->banks != runtime.dram_banks) {
                 refuse(std::format(
-                    "tensor '{}' bank_local_nmajor banks {} != runtime dram_banks {}",
+                    "tensor '{}' {} banks {} != runtime dram_banks {}",
                     info.name,
+                    desc->layout,
                     desc->banks,
                     runtime.dram_banks));
             }

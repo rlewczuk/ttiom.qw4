@@ -72,6 +72,19 @@ def tt_rope_permute_rows(
     return out
 
 
+def fuse_hc_down_inject_packed(down_nk: np.ndarray, inject_nk: np.ndarray) -> np.ndarray:
+    """Fuse HC down [hc_lowrank, K_hc] and inject [hc_count, K_hc] into packed [align_up(L+S, 32), K_hc]."""
+    if down_nk.ndim != 2 or inject_nk.ndim != 2 or down_nk.shape[1] != inject_nk.shape[1]:
+        raise ValueError(f"fuse_hc_down_inject_packed: incompatible shapes {down_nk.shape} and {inject_nk.shape}")
+    hc_lr, k_hc = down_nk.shape
+    hc_count = inject_nk.shape[0]
+    n_packed = align_up(hc_lr + hc_count, 32)
+    out = np.zeros((n_packed, k_hc), dtype=down_nk.dtype)
+    out[:hc_lr] = down_nk
+    out[hc_lr : hc_lr + hc_count] = inject_nk
+    return out
+
+
 def fuse_hc_down_inject(down_nk: np.ndarray, inject_nk: np.ndarray) -> np.ndarray:
     """Fuse HC down [hc_lowrank, K_hc] and inject [hc_count, K_hc] into [hc_lowrank + 32*hc_count, K_hc]."""
     if down_nk.ndim != 2 or inject_nk.ndim != 2 or down_nk.shape[1] != inject_nk.shape[1]:
@@ -268,18 +281,64 @@ def pack_q8_code_scale_bank_local(w_bf16_u16: np.ndarray, *, banks: int = 8, nam
     return _stripe_q8_code_scale_bank_local(code_tiles, scale_strips, banks=banks)
 
 
-def pack_q8_0_blocks_bank_local(
+def stripe_fused_gr_down(tiles_kt_nt: np.ndarray, *, banks: int = 8) -> bytes:
+    """Stripe [kt, nt, tile_bytes] uint8 tiles into K-sharded [b][n][kt_per_bank] with 4 KiB bank strides."""
+    if tiles_kt_nt.ndim != 3 or tiles_kt_nt.dtype != np.uint8:
+        raise ValueError(f"expected uint8 [kt, nt, tile_bytes], got {tiles_kt_nt.dtype} {tiles_kt_nt.shape}")
+    kt, nt, tile_bytes = tiles_kt_nt.shape
+    if banks <= 0 or kt % banks != 0:
+        raise ValueError(f"stripe_fused_gr_down requires kt ({kt}) divisible by banks ({banks})")
+    kt_per_bank = kt // banks
+    bank_data_bytes = nt * kt_per_bank * tile_bytes
+    bank_stride_bytes = align_up(bank_data_bytes, ALIGNMENT)
+
+    out = bytearray(banks * bank_stride_bytes)
+    for b in range(banks):
+        k0 = b * kt_per_bank
+        bank_chunk = np.ascontiguousarray(tiles_kt_nt[k0 : k0 + kt_per_bank, :, :].transpose(1, 0, 2))
+        start = b * bank_stride_bytes
+        raw = bank_chunk.tobytes()
+        out[start : start + len(raw)] = raw
+    return bytes(out)
+
+
+def _stripe_q8_code_scale_fused_gr_down(code_tiles: np.ndarray, scale_strips: np.ndarray, *, banks: int = 8) -> bytes:
+    kt, nt, tile_bytes = code_tiles.shape
+    if banks <= 0 or kt % banks != 0:
+        raise ValueError(f"fused_gr_down requires kt ({kt}) divisible by banks ({banks})")
+    kt_per_bank = kt // banks
+    code_bytes = nt * kt_per_bank * tile_bytes
+    scale_offset = align_up(code_bytes, ALIGNMENT)
+    scale_bytes = nt * kt_per_bank * Q8_SCALE_STRIP_BYTES
+    bank_stride = scale_offset + align_up(scale_bytes, ALIGNMENT)
+
+    out = bytearray(banks * bank_stride)
+    for b in range(banks):
+        k0 = b * kt_per_bank
+        c_slice = code_tiles[k0 : k0 + kt_per_bank, :, :].transpose(1, 0, 2)
+        s_slice = scale_strips[k0 : k0 + kt_per_bank, :, :].transpose(1, 0, 2)
+        c_chunk = np.ascontiguousarray(c_slice).tobytes()
+        s_chunk = np.ascontiguousarray(s_slice).tobytes()
+        base = b * bank_stride
+        out[base : base + len(c_chunk)] = c_chunk
+        out[base + scale_offset : base + scale_offset + len(s_chunk)] = s_chunk
+    return bytes(out)
+
+
+def pack_q8_code_scale_fused_gr_down(w_bf16_u16: np.ndarray, *, banks: int = 8, name: str = "") -> bytes:
+    """Encode [K, N] BF16 matrix into per-bank TTIOM_Q8_CODE_SCALE fused_gr_down payload."""
+    code_tiles, scale_strips = encode_q8_code_tiles(w_bf16_u16, name=name)
+    return _stripe_q8_code_scale_fused_gr_down(code_tiles, scale_strips, banks=banks)
+
+
+def _encode_q8_0_blocks_tiles(
     blocks_nk_u8: np.ndarray,
     k_pad: int,
     n_pad: int,
     *,
-    banks: int = 8,
     name: str = "",
-) -> bytes:
-    """Losslessly pack raw GGML Q8_0 blocks [N, K/32, 34] uint8 into TTIOM_Q8_CODE_SCALE bank_local_nmajor.
-
-    Matches src/ops/q8_code_matmul/pack.cpp pack_q8_0_bank_local with zero dequantize/requantize rounding.
-    """
+) -> tuple[np.ndarray, np.ndarray]:
+    """Losslessly convert raw GGML Q8_0 blocks [N, K/32, 34] uint8 into (code_tiles, scale_strips)."""
     arr = np.ascontiguousarray(blocks_nk_u8, dtype=np.uint8)
     if arr.ndim != 3 or arr.shape[2] != 34:
         raise ValueError(f"{name}: expected Q8_0 blocks shape [N, K/32, 34], got {arr.shape}")
@@ -318,7 +377,36 @@ def pack_q8_0_blocks_bank_local(
     sign = np.where(faces < 0, np.uint8(0x80), np.uint8(0)).astype(np.uint8)
     sm = (sign | (mag & np.uint8(0x7F))).reshape(kt, nt, 1024)
     code_tiles = np.concatenate([exp.reshape(kt, nt, 64), sm], axis=-1)
+    return code_tiles, scale_strips
+
+
+def pack_q8_0_blocks_bank_local(
+    blocks_nk_u8: np.ndarray,
+    k_pad: int,
+    n_pad: int,
+    *,
+    banks: int = 8,
+    name: str = "",
+) -> bytes:
+    """Losslessly pack raw GGML Q8_0 blocks [N, K/32, 34] uint8 into TTIOM_Q8_CODE_SCALE bank_local_nmajor.
+
+    Matches src/ops/q8_code_matmul/pack.cpp pack_q8_0_bank_local with zero dequantize/requantize rounding.
+    """
+    code_tiles, scale_strips = _encode_q8_0_blocks_tiles(blocks_nk_u8, k_pad, n_pad, name=name)
     return _stripe_q8_code_scale_bank_local(code_tiles, scale_strips, banks=banks)
+
+
+def pack_q8_0_blocks_fused_gr_down(
+    blocks_nk_u8: np.ndarray,
+    k_pad: int,
+    n_pad: int,
+    *,
+    banks: int = 8,
+    name: str = "",
+) -> bytes:
+    """Losslessly pack raw GGML Q8_0 blocks [N, K/32, 34] uint8 into TTIOM_Q8_CODE_SCALE fused_gr_down."""
+    code_tiles, scale_strips = _encode_q8_0_blocks_tiles(blocks_nk_u8, k_pad, n_pad, name=name)
+    return _stripe_q8_code_scale_fused_gr_down(code_tiles, scale_strips, banks=banks)
 
 
 def repack_mxfp4_blocks_to_coded(

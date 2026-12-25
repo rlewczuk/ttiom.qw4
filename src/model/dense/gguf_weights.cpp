@@ -225,6 +225,35 @@ void read_card_bank_local_raw(
     }
 }
 
+// Zero-repack straight copy from fused_gr_down [b][n][kt_per_bank] on disk to WIDTH_SHARDED host [n][b][kt_per_bank].
+void read_card_fused_gr_down_raw(
+    const GgufSet& set,
+    const ShardTensor& st,
+    const CardTensorDesc& desc,
+    std::uint64_t intra_bank_offset,
+    std::uint32_t item_bytes,
+    std::vector<std::byte>& out) {
+    const std::uint32_t banks = desc.banks;
+    const std::uint32_t kt_per_bank = desc.kt / banks;
+    const std::uint32_t nt = desc.nt;
+    const std::size_t row_bytes = std::size_t{kt_per_bank} * item_bytes;
+    const std::uint64_t shard_bytes = std::uint64_t{nt} * row_bytes;
+    out.resize(std::size_t{nt} * banks * row_bytes);
+
+    io::AlignedBuffer buf;
+    for (std::uint32_t b = 0; b < banks; ++b) {
+        const FileRange range{
+            st.shard, st.info->offset + (std::uint64_t{b} * desc.bank_stride_bytes) + intra_bank_offset, shard_bytes};
+        const auto src = set.read(range, buf);
+        for (std::uint32_t n = 0; n < nt; ++n) {
+            std::memcpy(
+                out.data() + ((std::size_t{n} * banks) + b) * row_bytes,
+                src.data() + (std::size_t{n} * row_bytes),
+                row_bytes);
+        }
+    }
+}
+
 // Zero-repack tile-level copy from interleaved_tiles or bank_local_nmajor into [k_tile_count, pad_nt, tile_bytes].
 void read_card_tiles_slice(
     const GgufSet& set,
@@ -2810,18 +2839,21 @@ GgufTensorSpec make_card_dense_spec(
 
     const dense::Fidelity fidelity = card_fidelity_for(*set.card_metadata(), internal_name, gguf_name);
 
-    // 1. TTIOM_Q8_CODE_SCALE: straight copy into OP-Q8-CODE-MATMUL code & scale WIDTH_SHARDED DRAM tensors.
+    // 1. TTIOM_Q8_CODE_SCALE: straight copy into OP-Q8-CODE-MATMUL or OP-GR-DOWN code & scale WIDTH_SHARDED DRAM.
     if (st.info->type == gguf::Type::TTIOM_Q8_CODE_SCALE) {
         if (k_offset_tiles != 0U) {
             throw std::invalid_argument("qwen4 gguf: TTIOM_Q8_CODE_SCALE does not support K slicing");
         }
+        const bool is_gr_down = desc.layout == "fused_gr_down";
+        const std::uint32_t n_packed = align_up_u32(N, dense::kTileDim);
+        const dense::LayoutKind q8_layout = is_gr_down ? dense::LayoutKind::FusedGrDown : dense::LayoutKind::BankOrder;
         dense::MatrixPlan plan = ctx.resolve1(
             internal_name,
             gguf_name,
             K,
             N,
             ttnn::DataType::BFLOAT16,
-            dense::LayoutKind::BankOrder,
+            q8_layout,
             /*q8_scale_groups_intact=*/true,
             /*q8_head_shortlist=*/false,
             dense::KOrder::Standard,
@@ -2844,39 +2876,105 @@ GgufTensorSpec make_card_dense_spec(
             .internal_name = internal_name,
             .layer = layer,
             .rows = K,
-            .cols = N,
+            .cols = is_gr_down ? n_packed : N,
             .dtype = ttnn::DataType::BFLOAT16,
             .produce_pages =
                 [gguf_name](const GgufSet&, std::uint32_t, std::uint32_t, std::vector<std::byte>&) {
                     throw std::logic_error("qwen4 gguf: legacy producer called for Card Q8 tensor " + gguf_name);
                 },
             .plan = std::move(legacy_plan)};
-        dense::Q8PageProducer producer = [gguf_name, desc, N](
+        dense::Q8PageProducer producer = [gguf_name, desc, n_packed, is_gr_down](
                                              const GgufSet& s,
                                              std::uint32_t first_col,
                                              std::uint32_t padded_cols,
                                              std::vector<std::byte>& code,
                                              std::vector<std::byte>& scale) -> Q8Error {
-            if (first_col != 0U || padded_cols != align_up_u32(N, dense::kTileDim)) {
+            if (first_col != 0U || padded_cols != n_packed) {
                 throw std::invalid_argument("qwen4 gguf: Card Q8 tensor " + gguf_name + " does not support slicing");
             }
             const ShardTensor src = require_tensor(s, gguf_name);
-            read_card_bank_local_raw(s, src, desc, 0U, ops::kQ8CodeTileBytes, code);
-            read_card_bank_local_raw(s, src, desc, desc.scale_offset_bytes, ops::kQ8ScaleStripBytes, scale);
+            if (is_gr_down) {
+                read_card_fused_gr_down_raw(s, src, desc, 0U, ops::kQ8CodeTileBytes, code);
+                read_card_fused_gr_down_raw(s, src, desc, desc.scale_offset_bytes, ops::kQ8ScaleStripBytes, scale);
+            } else {
+                read_card_bank_local_raw(s, src, desc, 0U, ops::kQ8CodeTileBytes, code);
+                read_card_bank_local_raw(s, src, desc, desc.scale_offset_bytes, ops::kQ8ScaleStripBytes, scale);
+            }
             return std::nullopt;
         };
         return attach_q8(std::move(legacy), plan, std::move(producer), "card");
     }
 
     const ttnn::DataType dt = card_storage_dtype(st.info->type);
+
+    // 2. Non-Q8 fused_gr_down: straight copy into K-sharded WIDTH_SHARDED DRAM for ops::gr_down.
+    if (desc.layout == "fused_gr_down") {
+        if (k_offset_tiles != 0U) {
+            throw std::invalid_argument("qwen4 gguf: Card fused_gr_down " + gguf_name + " does not support K slicing");
+        }
+        const std::uint32_t n_packed = nt * dense::kTileDim;
+        const std::uint32_t banks = desc.banks;
+        dense::MatrixPlan plan = ctx.resolve1(
+            internal_name,
+            gguf_name,
+            K,
+            N,
+            dt,
+            dense::LayoutKind::FusedGrDown,
+            /*q8_scale_groups_intact=*/true,
+            /*q8_head_shortlist=*/false,
+            dense::KOrder::Standard,
+            fidelity,
+            /*explicit_dtype_override=*/true);
+        return GgufTensorSpec{
+            .internal_name = std::move(internal_name),
+            .layer = layer,
+            .rows = K,
+            .cols = n_packed,
+            .dtype = dt,
+            .produce_pages =
+                [gguf_name = std::move(gguf_name), desc, n_packed](
+                    const GgufSet& s, std::uint32_t first_col, std::uint32_t padded_cols, std::vector<std::byte>& out) {
+                    if (first_col != 0U || padded_cols != n_packed) {
+                        throw std::invalid_argument(
+                            "qwen4 gguf: Card fused_gr_down " + gguf_name + " does not support column slicing");
+                    }
+                    read_card_fused_gr_down_raw(s, require_tensor(s, gguf_name), desc, 0U, desc.tile_bytes, out);
+                },
+            .device_spec =
+                [K, n_packed, banks, dt](ttnn::MeshDevice& dev) {
+                    const std::uint32_t dev_banks =
+                        static_cast<std::uint32_t>(dev.dram_grid_size().x * dev.dram_grid_size().y);
+                    if (dev_banks != banks) {
+                        throw std::invalid_argument(
+                            "qwen4 gguf: gr_down device DRAM banks (" + std::to_string(dev_banks) +
+                            ") != Card banks (" + std::to_string(banks) + ")");
+                    }
+                    const auto mc = ops::gr_down_weight_memory_config(K, n_packed, dt, dev);
+                    return tt::tt_metal::TensorSpec(
+                        ttnn::Shape({n_packed, K}),
+                        tt::tt_metal::TensorLayout(dt, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+                },
+            .plan = std::move(plan)};
+    }
+
     const std::optional<DenseStreamChoice> stream = (desc.layout == "bank_local_nmajor" && k_offset_tiles == 0U)
                                                         ? ctx.dense_stream_choice(internal_name, K, N, dt, fidelity)
                                                         : std::nullopt;
     const bool use_bank_order =
         desc.layout == "bank_local_nmajor" && k_offset_tiles == 0U &&
         (force_bank_order || (stream.has_value() && stream->k_order == dense::KOrder::Standard));
-    const std::optional<dense::LayoutKind> layout =
-        use_bank_order ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder) : std::nullopt;
+    const std::optional<DenseStreamChoice> reordered_stream =
+        (desc.layout == "interleaved_tiles" && k_offset_tiles == 0U && ctx.options != nullptr &&
+         ctx.options->policy.reordered)
+            ? ctx.dense_stream_choice(internal_name, K, N, dt, fidelity)
+            : std::nullopt;
+    const bool use_reordered_interleaved =
+        reordered_stream.has_value() && reordered_stream->k_order == dense::KOrder::Reordered;
+    const std::optional<dense::LayoutKind> layout = (use_bank_order || use_reordered_interleaved)
+                                                        ? std::optional<dense::LayoutKind>(dense::LayoutKind::BankOrder)
+                                                        : std::nullopt;
+    const dense::KOrder k_order = use_reordered_interleaved ? dense::KOrder::Reordered : dense::KOrder::Standard;
 
     dense::MatrixPlan plan = ctx.resolve1(
         internal_name,
@@ -2887,7 +2985,7 @@ GgufTensorSpec make_card_dense_spec(
         layout,
         /*q8_scale_groups_intact=*/true,
         /*q8_head_shortlist=*/false,
-        dense::KOrder::Standard,
+        k_order,
         fidelity,
         /*explicit_dtype_override=*/true);
 
@@ -2899,7 +2997,7 @@ GgufTensorSpec make_card_dense_spec(
                                                         .placement = ops::DenseStreamPlacement::Direct16c};
         const ttnn::DataType x_dtype = stream ? stream->plan.x_dtype : ttnn::DataType::BFLOAT16;
         const ttnn::DataType out_dtype = stream ? stream->plan.out_dtype : ttnn::DataType::BFLOAT16;
-        const bool four_d_shape = !stream.has_value();
+        const bool four_d_shape = !stream.has_value() && matrix_family(internal_name) == "shared";
         GgufTensorSpec spec{
             .internal_name = internal_name,
             .layer = layer,
@@ -2937,7 +3035,7 @@ GgufTensorSpec make_card_dense_spec(
         return spec;
     }
 
-    return GgufTensorSpec{
+    GgufTensorSpec spec{
         .internal_name = std::move(internal_name),
         .layer = layer,
         .rows = K,
@@ -2950,6 +3048,10 @@ GgufTensorSpec make_card_dense_spec(
                     s, require_tensor(s, gguf_name), desc, first_col, padded_cols, k_offset_tiles, kt, out);
             },
         .plan = std::move(plan)};
+    if (use_reordered_interleaved && spec.plan.layout.kind == dense::LayoutKind::BankOrder) {
+        return make_bank_order_spec(std::move(spec), *reordered_stream, spec.plan.layout.banks);
+    }
+    return spec;
 }
 
 // One layer's dense tensors under "layers.L.": its hyper-connections, router and shared expert, GDN (`linear`) or
@@ -2998,8 +3100,7 @@ void add_layer_specs(
         const std::string down_int = lp + hc_int + "down_inject.weight";
         const std::string card_di_name = blk + hc_gguf + "_down_inject.weight";
         if (is_card_tensor(set, card_di_name)) {
-            plan.tensors.push_back(
-                make_card_dense_spec(ctx, down_int, L, card_di_name, K_hc, hc_lowrank + (32U * hc_count)));
+            plan.tensors.push_back(make_card_dense_spec(ctx, down_int, L, card_di_name, K_hc, hc_lowrank + hc_count));
         } else {
             const ttnn::DataType down_dt = resolve_gr_dtype(options, down_int);
             if (options.gr_fused) {
@@ -3014,7 +3115,8 @@ void add_layer_specs(
         const std::string up_name = blk + hc_gguf + "_up.weight";
         const std::string up_int = lp + hc_int + "input_mix_weight_up.weight";
         if (is_card_tensor(set, up_name)) {
-            plan.tensors.push_back(make_card_dense_spec(ctx, up_int, L, up_name, hc_lowrank, K_hc));
+            plan.tensors.push_back(make_card_dense_spec(
+                ctx, up_int, L, up_name, hc_lowrank, K_hc, 0U, /*force_bank_order=*/options.gr_fused));
         } else {
             check_2d_shape(*require_tensor(set, up_name).info, hc_lowrank, K_hc);
             const ttnn::DataType up_dt = resolve_gr_dtype(options, up_int);
@@ -3133,9 +3235,23 @@ void add_layer_specs(
         if (is_card_tensor(set, blk + "attn_qkv.weight")) {
             // Card File GDN layer: transforms (transpose_kn, gdn_v_grouped, conv1d_tap_major) are already baked in.
             plan.tensors.push_back(make_card_dense_spec(
-                ctx, lp + "linear_attn.in_proj_qkv.weight", L, blk + "attn_qkv.weight", hidden, qkv_dim));
+                ctx,
+                lp + "linear_attn.in_proj_qkv.weight",
+                L,
+                blk + "attn_qkv.weight",
+                hidden,
+                qkv_dim,
+                0U,
+                /*force_bank_order=*/options.gdn_proj));
             plan.tensors.push_back(make_card_dense_spec(
-                ctx, lp + "linear_attn.in_proj_z.weight", L, blk + "attn_gate.weight", hidden, v_dim));
+                ctx,
+                lp + "linear_attn.in_proj_z.weight",
+                L,
+                blk + "attn_gate.weight",
+                hidden,
+                v_dim,
+                0U,
+                /*force_bank_order=*/options.gdn_proj));
             plan.tensors.push_back(make_card_dense_spec(
                 ctx, lp + "linear_attn.conv1d.weight", L, blk + "ssm_conv1d.weight", conv_t, qkv_dim));
             plan.tensors.push_back(
@@ -3564,12 +3680,33 @@ void add_layer_specs(
             const std::uint32_t q_rows = 2U * nh * hd;
             const std::uint32_t kv_rows = nkv * hd;
             const std::uint32_t ix_qk_rows = (ix_nh + ix_nkv) * ix_hd;
-            plan.tensors.push_back(
-                make_card_dense_spec(ctx, lp + "self_attn.q_proj.weight", L, blk + "attn_q.weight", hidden, q_rows));
-            plan.tensors.push_back(
-                make_card_dense_spec(ctx, lp + "self_attn.k_proj.weight", L, blk + "attn_k.weight", hidden, kv_rows));
-            plan.tensors.push_back(
-                make_card_dense_spec(ctx, lp + "self_attn.v_proj.weight", L, blk + "attn_v.weight", hidden, kv_rows));
+            plan.tensors.push_back(make_card_dense_spec(
+                ctx,
+                lp + "self_attn.q_proj.weight",
+                L,
+                blk + "attn_q.weight",
+                hidden,
+                q_rows,
+                0U,
+                /*force_bank_order=*/options.qsa_fused));
+            plan.tensors.push_back(make_card_dense_spec(
+                ctx,
+                lp + "self_attn.k_proj.weight",
+                L,
+                blk + "attn_k.weight",
+                hidden,
+                kv_rows,
+                0U,
+                /*force_bank_order=*/options.qsa_fused));
+            plan.tensors.push_back(make_card_dense_spec(
+                ctx,
+                lp + "self_attn.v_proj.weight",
+                L,
+                blk + "attn_v.weight",
+                hidden,
+                kv_rows,
+                0U,
+                /*force_bank_order=*/options.qsa_fused));
             plan.tensors.push_back(make_card_dense_spec(
                 ctx, lp + "self_attn.o_proj.weight", L, blk + "attn_output.weight", nh * hd, hidden));
             plan.tensors.push_back(make_card_dense_spec(
@@ -3578,7 +3715,9 @@ void add_layer_specs(
                 L,
                 blk + "indexer.index_qk_proj.weight",
                 hidden,
-                ix_qk_rows));
+                ix_qk_rows,
+                0U,
+                /*force_bank_order=*/options.qsa_fused));
         } else {
             // QSA: attn_qkv (fused) vs attn_q + attn_k + attn_v (split).
             const std::uint32_t q_rows = 2U * nh * hd;
@@ -3749,11 +3888,9 @@ void add_layer_specs(
         const auto ple_d = static_cast<std::uint32_t>(args.ple_embed_dim);
         const auto ple_t = static_cast<std::uint32_t>(args.ple_conv_kernel_size);
 
-        if (is_card_tensor(set, blk + "ple_key.weight")) {
+        if (is_card_tensor(set, blk + "ple_kv.weight")) {
             plan.tensors.push_back(
-                make_card_dense_spec(ctx, lp + "ple.key_proj.weight", L, blk + "ple_key.weight", ple_d, K_hc));
-            plan.tensors.push_back(
-                make_card_dense_spec(ctx, lp + "ple.value_proj.weight", L, blk + "ple_value.weight", ple_d, hidden));
+                make_card_dense_spec(ctx, lp + "ple.kv_proj.weight", L, blk + "ple_kv.weight", ple_d, K_hc + hidden));
         } else {
             check_2d_shape(*require_tensor(set, blk + "ple_key.weight").info, ple_d, K_hc);
             check_2d_shape(*require_tensor(set, blk + "ple_value.weight").info, ple_d, hidden);
@@ -3832,9 +3969,16 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
 
     GgufPlanOptions eff_opts = options;
     if (set.is_card_file()) {
-        eff_opts.gr_fused = false;
-        eff_opts.qsa_fused = false;
-        eff_opts.engram_fused = false;
+        if (!eff_opts.gr_fused) {
+            throw std::invalid_argument(
+                "qwen4 gguf: qwen4.gr.fused=false is not supported on Card Files; "
+                "use a portable GGUF for unfused GR debugging");
+        }
+        if (!eff_opts.engram_fused) {
+            throw std::invalid_argument(
+                "qwen4 gguf: qwen4.engram.fused=false is not supported on Card Files; "
+                "use a portable GGUF for unfused Engram debugging");
+        }
     }
 
     const bool shared_bank_order = eff_opts.shared_expert_bank_order && eff_opts.role == dense::MatrixRole::Backbone &&
@@ -3902,7 +4046,14 @@ GgufUploadPlan qwen4_gguf_plan(const GgufSet& set, const Qwen4Args& args, bool e
 
         if (is_card_tensor(set, "output_hc_up.weight")) {
             plan.tensors.push_back(make_card_dense_spec(
-                ctx, "hyper_connection_mixer.input_mix_weight_up.weight", -1, "output_hc_up.weight", hc_lowrank, K_hc));
+                ctx,
+                "hyper_connection_mixer.input_mix_weight_up.weight",
+                -1,
+                "output_hc_up.weight",
+                hc_lowrank,
+                K_hc,
+                0U,
+                /*force_bank_order=*/eff_opts.gr_fused));
         } else {
             check_2d_shape(*require_tensor(set, "output_hc_up.weight").info, hc_lowrank, K_hc);
             const ttnn::DataType out_up_dt =
@@ -3951,15 +4102,16 @@ GgufUploadPlan qwen4_drafter_plan(
     const std::uint32_t K_hc = dims.K_hc;
 
     GgufUploadPlan plan;
-    // Drafter QSA weights always keep the unfused layout (QSA-WIRE-PREP); Card Files also disable fused GR/Engram.
+    // Drafter QSA weights always keep the unfused layout (QSA-WIRE-PREP).
     GgufPlanOptions drafter_opts = options;
     drafter_opts.qsa_fused = false;
     drafter_opts.qsa_dtype_for = nullptr;
     drafter_opts.shared_expert_bank_order = false;
     drafter_opts.role = dense::MatrixRole::Drafter;
-    if (source.is_card_file()) {
-        drafter_opts.gr_fused = false;
-        drafter_opts.engram_fused = false;
+    if (source.is_card_file() && !drafter_opts.gr_fused) {
+        throw std::invalid_argument(
+            "qwen4 gguf: qwen4.gr.fused=false is not supported on Card Files; "
+            "use a portable GGUF for unfused GR debugging");
     }
     const auto drafter_sharded =
         dram_sharded_table(ttnn::DataType::BFLOAT16, drafter_opts.gr_fused, /*qsa_fused=*/false);
@@ -4039,7 +4191,9 @@ GgufUploadPlan qwen4_drafter_plan(
             -1,
             nextn + "hc_head_up.weight",
             hc_lowrank,
-            K_hc));
+            K_hc,
+            0U,
+            /*force_bank_order=*/drafter_opts.gr_fused));
     } else {
         check_2d_shape(*require_tensor(source, nextn + "hc_head_up.weight").info, hc_lowrank, K_hc);
         const ttnn::DataType head_up_dt =

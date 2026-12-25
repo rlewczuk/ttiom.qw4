@@ -11,7 +11,7 @@ import gguf
 import numpy as np
 import pytest
 
-from ttiom.convert import build, card_gguf, cli, testing, verify
+from ttiom.convert import build, card_gguf, card_pack, card_profile, cli, testing, verify
 from ttiom.convert import gguf as tg
 from ttiom.convert.verify import VerifyError
 
@@ -257,9 +257,9 @@ def test_verify_card_rejects_metadata_and_header_defects(built_card_models, buil
     single = built_card_models["single"]
     kvs, tensors = _card_header_parts(single)
 
-    # 1. Wrong layout_version
+    # 1. Wrong layout_version (v1 rejected on v2)
     bad_ver = tmp_path / "bad_ver.card.gguf"
-    kvs_ver = [(k, vt, 2 if k == "ttiom.card.layout_version" else v, *s) for k, vt, v, *s in kvs]
+    kvs_ver = [(k, vt, 1 if k == "ttiom.card.layout_version" else v, *s) for k, vt, v, *s in kvs]
     card_gguf.write_card_header(bad_ver, kvs_ver, tensors)
     assert cli.main(["verify", str(bad_ver)]) == 1
     with pytest.raises(VerifyError, match="layout_version"):
@@ -454,3 +454,81 @@ def test_verify_validates_bos_token_id_when_present(built_models, built_card_mod
         card_gguf.write_card_header(c_bad, replace_kv(c_kvs, "tokenizer.ggml.bos_token_id", vtype, value), c_tensors)
         with pytest.raises(VerifyError, match="bos_token_id"):
             verify.verify(c_bad, check_values=False)
+
+
+def test_card_v2_fused_gr_down_descriptor_packer_and_verifier(tmp_path):
+    assert card_profile.CARD_LAYOUT_VERSION == 2
+
+    # Non-Q8 fused_gr_down descriptor: K=256 (kt=8, 1 per bank), N=288 (nt=9), 8 banks
+    desc_bfp8 = card_profile.make_fused_gr_down_descriptor(
+        card_gguf.CardType.TTIOM_BFP8_B, 256, 288, banks=8, transforms=("fuse_hc_down_inject", "scale_0.25")
+    )
+    assert desc_bfp8["layout"] == "fused_gr_down"
+    assert desc_bfp8["banks"] == 8
+    assert desc_bfp8["kt"] == 8
+    assert desc_bfp8["nt"] == 9
+    assert desc_bfp8["nt_per_bank"] == 9
+    assert desc_bfp8["scale_offset_bytes"] == 0
+    want_stride_bfp8 = card_gguf.align_up(9 * 1 * 1088, card_gguf.ALIGNMENT)
+    assert desc_bfp8["bank_stride_bytes"] == want_stride_bfp8
+    assert card_gguf.expected_bytes(desc_bfp8, int(card_gguf.CardType.TTIOM_BFP8_B), (256, 288)) == 8 * want_stride_bfp8
+
+    # Q8 fused_gr_down descriptor
+    desc_q8 = card_profile.make_fused_gr_down_descriptor(card_gguf.CardType.TTIOM_Q8_CODE_SCALE, 256, 256, banks=8)
+    want_scale_off = card_gguf.align_up(8 * 1 * 1088, card_gguf.ALIGNMENT)
+    want_stride_q8 = want_scale_off + card_gguf.align_up(8 * 1 * 64, card_gguf.ALIGNMENT)
+    assert desc_q8["scale_offset_bytes"] == want_scale_off
+    assert desc_q8["bank_stride_bytes"] == want_stride_q8
+    assert (
+        card_gguf.expected_bytes(desc_q8, int(card_gguf.CardType.TTIOM_Q8_CODE_SCALE), (256, 256)) == 8 * want_stride_q8
+    )
+
+    # Reject malformed fused_gr_down descriptors
+    bad_kt = dict(desc_bfp8, kt=7)
+    with pytest.raises(ValueError, match="kt.*divisible|banks"):
+        card_gguf.expected_bytes(bad_kt, int(card_gguf.CardType.TTIOM_BFP8_B), (224, 288))
+
+    bad_ntpb = dict(desc_bfp8, nt_per_bank=2)
+    with pytest.raises(ValueError, match="nt_per_bank"):
+        card_gguf.expected_bytes(bad_ntpb, int(card_gguf.CardType.TTIOM_BFP8_B), (256, 288))
+
+    bad_stride = dict(desc_bfp8, bank_stride_bytes=want_stride_bfp8 + 4096)
+    with pytest.raises(ValueError, match="bank_stride_bytes"):
+        card_gguf.expected_bytes(bad_stride, int(card_gguf.CardType.TTIOM_BFP8_B), (256, 288))
+
+    bad_q8_scale = dict(desc_q8, scale_offset_bytes=want_scale_off + 4096)
+    with pytest.raises(ValueError, match="scale_offset_bytes"):
+        card_gguf.expected_bytes(bad_q8_scale, int(card_gguf.CardType.TTIOM_Q8_CODE_SCALE), (256, 256))
+
+    # fuse_hc_down_inject_packed: rows [0..L) = down, [L..L+S) = inject, zero-padded to multiple of 32
+    down = np.arange(32 * 64, dtype=np.float32).reshape(32, 64) + 1.0
+    inj = np.arange(4 * 64, dtype=np.float32).reshape(4, 64) + 1000.0
+    fused = card_pack.fuse_hc_down_inject_packed(down, inj)
+    assert fused.shape == (64, 64)
+    np.testing.assert_array_equal(fused[:32], down)
+    np.testing.assert_array_equal(fused[32:36], inj)
+    np.testing.assert_array_equal(fused[36:], 0.0)
+
+    # stripe_fused_gr_down: [kt, nt, tile_bytes] -> [b][n][kt_per_bank] with 4 KiB-aligned bank_stride_bytes
+    kt, nt, banks, tb = 16, 3, 8, 16
+    tiles = np.arange(kt * nt * tb, dtype=np.uint8).reshape(kt, nt, tb)
+    striped = card_pack.stripe_fused_gr_down(tiles, banks=banks)
+    stride = card_gguf.align_up(nt * (kt // banks) * tb, card_gguf.ALIGNMENT)
+    assert len(striped) == banks * stride
+    for b in range(banks):
+        kt_pb = kt // banks
+        want_chunk = np.ascontiguousarray(tiles[b * kt_pb : (b + 1) * kt_pb, :, :].transpose(1, 0, 2)).tobytes()
+        assert striped[b * stride : b * stride + len(want_chunk)] == want_chunk
+
+    # Q8 fused_gr_down packers match tile layout and byte size
+    rng = np.random.default_rng(7)
+    w_bf16 = card_pack.f32_to_bf16_u16(rng.standard_normal((256, 256)).astype(np.float32) * 0.1)
+    q8_buf = card_pack.pack_q8_code_scale_fused_gr_down(w_bf16, banks=8, name="gr_q8")
+    assert len(q8_buf) == 8 * want_stride_q8
+
+    # Raw Q8_0 blocks [N, K/32, 34] -> fused_gr_down
+    raw_q8 = np.zeros((256, 8, 34), dtype=np.uint8)
+    raw_q8[:, :, :2] = np.frombuffer(np.float16(0.01).tobytes(), dtype=np.uint8)
+    raw_q8[:, :, 2:] = np.int8(5).view(np.uint8)
+    q8_raw_buf = card_pack.pack_q8_0_blocks_fused_gr_down(raw_q8, 256, 256, banks=8, name="gr_q8_raw")
+    assert len(q8_raw_buf) == 8 * want_stride_q8

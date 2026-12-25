@@ -35,7 +35,7 @@ def test_card_gguf_round_trip_standard_and_private_types(tmp_path):
     path = tmp_path / "sample.card.gguf"
     kvs = [
         ("general.architecture", VT.STRING, "qwen4exp"),
-        ("ttiom.card.layout_version", VT.UINT32, 1),
+        ("ttiom.card.layout_version", VT.UINT32, 2),
         ("test.flag", VT.BOOL, True),
         ("test.f32", VT.FLOAT32, 1.5),
         ("test.i32_arr", VT.ARRAY, [1, -2, 3], VT.INT32),
@@ -65,7 +65,7 @@ def test_card_gguf_round_trip_standard_and_private_types(tmp_path):
     assert hdr.data_offset == data_offset
     assert hdr.file_size == planned_size
     assert hdr.kv_value("general.architecture") == "qwen4exp"
-    assert hdr.kv_value("ttiom.card.layout_version") == 1
+    assert hdr.kv_value("ttiom.card.layout_version") == 2
     assert hdr.kv_value("test.flag") is True
     assert hdr.kv_value("test.f32") == pytest.approx(1.5)
     assert hdr.kv_value("test.i32_arr") == [1, -2, 3]
@@ -555,7 +555,7 @@ def test_card_hf_single_sharded_and_drafter_alignment(built_card_primary, built_
     # Shard 0 carries all 5 ttiom.card.* keys; profile_sha256 matches; descriptors match payload bytes
     for key in card_profile.REQUIRED_CARD_KEYS:
         assert key in hdr.kvs
-    assert hdr.kv_value("ttiom.card.layout_version") == 1
+    assert hdr.kv_value("ttiom.card.layout_version") == 2
     prof = json.loads(hdr.kv_value("ttiom.card.profile"))
     assert card_profile.verify_profile_sha256(prof)
     dev = json.loads(hdr.kv_value("ttiom.card.device"))
@@ -621,10 +621,18 @@ def test_card_hf_c3_gptq_type_assignment_and_shared_q8_override(built_card_prima
         "blk.3.attn_k.weight",
         "blk.3.attn_v.weight",
         "blk.3.attn_output.weight",
-        "blk.1.ple_key.weight",
-        "blk.1.ple_value.weight",
+        "blk.1.ple_kv.weight",
     ):
         assert by_name[name].type_id == 0x8000, name
+    assert "blk.1.ple_key.weight" not in by_name
+    assert "blk.1.ple_value.weight" not in by_name
+    descs = json.loads(hdr.kv_value("ttiom.card.tensors"))
+    assert descs["output.weight"]["layout"] == "interleaved_tiles"
+    assert descs["output_hc_down.weight"]["layout"] == "fused_gr_down"
+    assert descs["blk.0.hc_attn_down_inject.weight"]["layout"] == "fused_gr_down"
+    assert descs[f"blk.{testing.DEFAULT_SHAPE.layers}.nextn.hc_head_down.weight"]["layout"] == "fused_gr_down"
+    assert descs["blk.3.indexer.index_qk_proj.weight"]["layout"] == "bank_local_nmajor"
+    assert descs["blk.1.ple_kv.weight"]["layout"] == "interleaved_tiles"
     # Small sensitive dense + conv1d -> TTIOM_BF16_TILED (0x8004)
     for name in (
         "blk.0.ssm_beta.weight",
@@ -715,12 +723,13 @@ def test_card_hf_end_to_end_transform_parity_against_source(mini_hf_with_stats, 
         exp, sm = rtn.bfp8(faces)
         return torch.cat([exp.reshape(kt, nt, 64), sm.reshape(kt, nt, 1024)], dim=-1).numpy()
 
-    # 1. blk.3.indexer.index_qk_proj.weight (TTIOM_BF16_TILED, interleaved, transpose_kn + tt_rope)
+    # 1. blk.3.indexer.index_qk_proj.weight (TTIOM_BF16_TILED, bank_local_nmajor, transpose_kn + tt_rope)
     name = "blk.3.indexer.index_qk_proj.weight"
     d = descs[name]
+    assert d["layout"] == "bank_local_nmajor"
     assert d["transforms"] == ["transpose_kn", "tt_rope"]
     raw = read_payload(name)
-    tiles = np.frombuffer(raw, dtype=np.uint8).reshape(d["kt"], d["nt"], 2048)
+    tiles = _ref_unstripe_bank_local(raw, kt=d["kt"], nt=d["nt"], tile_bytes=2048, banks=8)
     got_kn = _ref_detile_nfaces(tiles, d["kt"], d["nt"], dtype="<u2")
     src_nk = np.frombuffer(
         ckpt.read("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"), dtype="<u2"
@@ -763,21 +772,50 @@ def test_card_hf_end_to_end_transform_parity_against_source(mini_hf_with_stats, 
     want_conv[want_conv == 0x8000] = 0
     assert np.array_equal(got_conv[:4, : want_conv.shape[1]], want_conv)
 
-    # 3. blk.0.hc_attn_down_inject.weight (TTIOM_BFP8_B, bank_local_nmajor, nt=5 exercises nt%8!=0)
+    # 3. blk.0.hc_attn_down_inject.weight (TTIOM_BFP8_B, fused_gr_down, packed + 0.25x scaled)
+    def _ref_unstripe_fused_gr_down(raw_bytes: bytes, *, kt: int, nt: int, tile_bytes: int, banks: int) -> np.ndarray:
+        kt_pb = kt // banks
+        stride = card_gguf.align_up(nt * kt_pb * tile_bytes, card_gguf.ALIGNMENT)
+        out_t = np.zeros((kt, nt, tile_bytes), dtype=np.uint8)
+        for b in range(banks):
+            chunk = np.frombuffer(raw_bytes, dtype=np.uint8, count=nt * kt_pb * tile_bytes, offset=b * stride)
+            out_t[b * kt_pb : (b + 1) * kt_pb, :, :] = chunk.reshape(nt, kt_pb, tile_bytes).transpose(1, 0, 2)
+        return out_t
+
     name = "blk.0.hc_attn_down_inject.weight"
     d = descs[name]
-    assert d["transforms"] == ["transpose_kn", "hc_down_inject_fused"]
-    assert d["nt"] == (s.hc_lowrank + 32 * s.hc_count) // 32
+    assert d["layout"] == "fused_gr_down"
+    assert d["transforms"] == ["transpose_kn", "hc_down_inject_fused", "scale_0.25"]
+    assert d["nt"] == card_gguf.align_up(s.hc_lowrank + s.hc_count, 32) // 32
     raw = read_payload(name)
-    unstriped = _ref_unstripe_bank_local(raw, kt=d["kt"], nt=d["nt"], tile_bytes=1088, banks=8)
+    unstriped = _ref_unstripe_fused_gr_down(raw, kt=d["kt"], nt=d["nt"], tile_bytes=1088, banks=8)
     src_down = np.frombuffer(
         ckpt.read("model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight"), dtype="<u2"
     ).reshape(s.hc_lowrank, s.hc_count * s.hidden)
     src_inj = np.frombuffer(
         ckpt.read("model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight"), dtype="<u2"
     ).reshape(s.hc_count, s.hc_count * s.hidden)
-    fused_kn = card_pack.fuse_hc_down_inject(src_down, src_inj).T
-    assert np.array_equal(unstriped, ref_bfp8_tiles_from_bf16_kn(fused_kn))
+    fused_kn = card_pack.fuse_hc_down_inject_packed(src_down, src_inj).T
+    fused_f32 = (fused_kn.astype("<u4") << np.uint32(16)).view("<f4") * np.float32(0.25)
+    assert np.array_equal(unstriped, card_pack.encode_bfp8_tiles(fused_f32))
+
+    # 3b. blk.1.ple_kv.weight (TTIOM_BFP8_B, interleaved_tiles, concatenated ple_key + ple_value)
+    name = "blk.1.ple_kv.weight"
+    d = descs[name]
+    assert d["layout"] == "interleaved_tiles"
+    assert d["transforms"] == ["transpose_kn", "ple_kv_fused"]
+    raw = read_payload(name)
+    src_pk = np.frombuffer(ckpt.read("model.language_model.layers.1.ple.key_proj.weight"), dtype="<u2").reshape(
+        s.hc_count * s.hidden, s.hidden
+    )
+    src_pv = np.frombuffer(ckpt.read("model.language_model.layers.1.ple.value_proj.weight"), dtype="<u2").reshape(
+        s.hidden, s.hidden
+    )
+    want_pkv = np.concatenate([src_pk, src_pv], axis=0).T
+    assert np.array_equal(
+        np.frombuffer(raw, dtype=np.uint8).reshape(d["kt"], d["nt"], 1088),
+        ref_bfp8_tiles_from_bf16_kn(want_pkv),
+    )
 
     # 4. blk.0.ffn_gate_exps.weight (TTIOM_BFP4_B, slot_pages) matches bfp4_gptq with Hessian
     name = "blk.0.ffn_gate_exps.weight"
