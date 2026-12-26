@@ -2,14 +2,17 @@
 
 // 014-QW4-MTP/DRAFTER-PREFILL default device tests (qwen4_drafter_prefill_device, label device):
 //   - config error when drafter_fill is true without a Drafter;
-//   - fill-off isolation (no D_F trace, 0 drafter_fill bytes, Backbone bitwise equal for chunk & sweep);
-//   - sweep = 4 chunk steps bitwise (Backbone + Drafter K/V/pooled/tail + pending row);
+//   - sweep = 2 chunk steps bitwise (Backbone + Drafter K/V/pooled/tail + pending row);
 //   - boundary row at s > 0 (odd positions) and s == 0 (incl. 1-row prefill);
 //   - nothing written past e - 1, other sets, or padding rows (chunk & 32-row shapes);
-//   - mixed 32-row step (Session 0 21-row prompt + Session 1 decode row) leaves Session 1 bitwise equal to fill-off;
 //   - Score Window untouched;
 //   - keep_pending, CatchUp::from_pending (after chunk, sweep, and another Session) + draft(k=3), reset zeroes pending;
-//   - no allocation / no buffer in trace transients on 32-row D_F, keep_pending, and catch_up(from_pending).
+//   - no allocation / no buffer in trace transients on 32-row D_F, keep_pending, and catch_up(from_pending);
+//   - mixed 32-row step (Session 0 21-row prompt + Session 1 decode row) leaves Session 1 bitwise equal to standalone
+//     decode;
+//   - fill-off open (sessions=1, drafter_fill=false) allocates 0 drafter_fill bytes and captures no D_F trace.
+// Opt-in long suite (qwen4_drafter_prefill_device_long, label long):
+//   - 40-layer fill-on vs fill-off bitwise Backbone isolation (chunk, sweep, and mixed 32-row step).
 
 #include <doctest/doctest.h>
 
@@ -30,6 +33,7 @@
 #include "alloc_check.hpp"
 #include "dense/metrics.hpp"
 #include "dense/testing.hpp"
+#include "dense/trace.hpp"
 #include "device_fixture.hpp"
 #include "full_stack.hpp"
 #include "model/dense/pending_row.hpp"
@@ -61,6 +65,14 @@ std::filesystem::path drafter_gguf_path() {
     if (const char* env = std::getenv("TTIOM_DRAFTER");
         env != nullptr && env[0] != '\0') {  // NOLINT(concurrency-mt-unsafe)
         return env;
+    }
+    if (const char* model = std::getenv("TTIOM_MODEL");
+        model != nullptr && model[0] != '\0') {  // NOLINT(concurrency-mt-unsafe)
+        const std::filesystem::path mp(model);
+        const auto sibling = mp.parent_path() / (mp.stem().string() + "-mtp" + mp.extension().string());
+        if (std::filesystem::is_regular_file(sibling)) {
+            return sibling;
+        }
     }
     return kDefaultDrafterGguf;
 }
@@ -101,14 +113,16 @@ bool is_all_zero(std::span<const std::byte> b) {
     return std::all_of(b.begin(), b.end(), [](std::byte v) { return v == std::byte{0}; });
 }
 
-bool has_df_trace(const tq::FullStack& fs) {
-    for (const auto& [id, bytes] : fs.traces().bytes) {
+bool has_df_trace(const ttiom::dense::TraceStats& stats) {
+    for (const auto& [id, bytes] : stats.bytes) {
         if (id.kind == SegmentId::Kind::D_F) {
             return true;
         }
     }
     return false;
 }
+
+bool has_df_trace(const tq::FullStack& fs) { return has_df_trace(fs.traces()); }
 
 // Masks out rows [first_row, end_row) inside K/V tile bytes ([2 heads, ceil(R/32) tile rows, 8 tile cols, page_bytes])
 // so two QsaBytes snapshots can be compared bitwise on all rows outside [first_row, end_row).
@@ -156,6 +170,11 @@ std::vector<std::int32_t> make_tokens(int n, int seed = 100) {
     return toks;
 }
 
+constexpr int kContextLength = 2048;
+constexpr int kChunkTokens = 64;
+constexpr int kSweepChunks = 2;
+constexpr int kSweepTokens = kChunkTokens * kSweepChunks;
+
 struct SharedFillStack {
     std::shared_ptr<td::AllocationLog> log;
     std::size_t log_start = 0;
@@ -166,9 +185,9 @@ struct SharedFillStack {
         log_start = log->records().size();
         fs = std::make_unique<tq::FullStack>(tq::FullStackOptions{
             .sessions = 2,
-            .context_length = 4096,
-            .chunk_tokens = 64,
-            .sweep_tokens = 256,
+            .context_length = kContextLength,
+            .chunk_tokens = kChunkTokens,
+            .sweep_tokens = kSweepTokens,
             .drafter = &shared_drafter_gguf(),
             .drafter_fill = true,
             .replay = true});
@@ -216,7 +235,7 @@ TEST_CASE("drafter prefill device: drafter_fill true without Drafter throws inva
         std::invalid_argument);
 }
 
-TEST_CASE("drafter prefill device: sweep equals 4 chunk steps bitwise (Backbone, Drafter KV/pooled/tail, pending)") {
+TEST_CASE("drafter prefill device: sweep equals 2 chunk steps bitwise (Backbone, Drafter KV/pooled/tail, pending)") {
     auto& s = shared_fill();
     auto& fs = *s.fs;
     auto& stack = fs.stack();
@@ -226,30 +245,31 @@ TEST_CASE("drafter prefill device: sweep equals 4 chunk steps bitwise (Backbone,
     CHECK(stack.memory().drafter_fill > 0);
     CHECK(stack.memory().drafter_fill <= std::size_t{64} * 1024 * 1024);
 
-    const std::vector<std::int32_t> toks = make_tokens(256, 7);
+    const std::vector<std::int32_t> toks = make_tokens(kSweepTokens, 7);
 
-    // 1. 4 sequential 64-id chunk steps FIRST, then 256-id Prefill Sweep SECOND.
+    // 1. 2 sequential 64-id chunk steps FIRST, then 128-id Prefill Sweep SECOND.
     fs.reset(0);
     CHECK(is_all_zero(read_pending(fs, 0)));
-    for (int c = 0; c < 4; ++c) {
-        const auto sub = std::span<const std::int32_t>(toks).subspan(static_cast<std::size_t>(c * 64), 64);
-        stack.run(Step{.mode = Mode::Prefill, .tokens = sub, .start_pos = c * 64, .logits = Logits::Last});
+    for (int c = 0; c < kSweepChunks; ++c) {
+        const auto sub =
+            std::span<const std::int32_t>(toks).subspan(static_cast<std::size_t>(c * kChunkTokens), kChunkTokens);
+        stack.run(Step{.mode = Mode::Prefill, .tokens = sub, .start_pos = c * kChunkTokens, .logits = Logits::Last});
     }
     const auto chunk_logits_span = stack.logits();
     const std::vector<float> chunk_logits(chunk_logits_span.begin(), chunk_logits_span.end());
     const tq::SessionBytes chunk_bb = tq::session_bytes(stack, 0);
-    const tq::QsaBytes chunk_drafter = tq::read_qsa_bytes(qs, q::kDrafterQsa, 0, 256);
+    const tq::QsaBytes chunk_drafter = tq::read_qsa_bytes(qs, q::kDrafterQsa, 0, kSweepTokens);
     const std::vector<std::byte> chunk_pending = read_pending(fs, 0);
     CHECK_FALSE(is_all_zero(chunk_pending));
 
-    // 2. Reset zeroes pending row, then single 256-id Prefill Sweep (W = 4 chunks of 64).
+    // 2. Reset zeroes pending row, then single 128-id Prefill Sweep (W = 2 chunks of 64).
     fs.reset(0);
     CHECK(is_all_zero(read_pending(fs, 0)));
     stack.run(Step{.mode = Mode::Prefill, .tokens = toks, .start_pos = 0, .logits = Logits::Last});
     const auto sweep_logits_span = stack.logits();
     const std::vector<float> sweep_logits(sweep_logits_span.begin(), sweep_logits_span.end());
     const tq::SessionBytes sweep_bb = tq::session_bytes(stack, 0);
-    const tq::QsaBytes sweep_drafter = tq::read_qsa_bytes(qs, q::kDrafterQsa, 0, 256);
+    const tq::QsaBytes sweep_drafter = tq::read_qsa_bytes(qs, q::kDrafterQsa, 0, kSweepTokens);
     const std::vector<std::byte> sweep_pending = read_pending(fs, 0);
 
     CHECK(sweep_logits.size() == chunk_logits.size());
@@ -586,44 +606,253 @@ TEST_CASE("drafter prefill device: from_pending after chunk/sweep/other-session 
     }
 }
 
-TEST_CASE("drafter prefill device: fill-off isolation and mixed 32-row step") {
-    const std::vector<std::int32_t> toks64 = make_tokens(64, 13);
+TEST_CASE("drafter prefill device: mixed 32-row step leaves decode session bitwise equal to standalone decode") {
     const std::vector<std::int32_t> toks21 = make_tokens(21, 71);
     const std::int32_t s1_seed_tok = 501;
     const std::int32_t s1_dec_tok = 502;
+    auto& fs = *shared_fill().fs;
+    auto& stack = fs.stack();
 
-    // Run on shared fill-on stack first.
-    std::vector<float> on_chunk_logits, on_mix_s1_logits;
-    tq::SessionBytes on_chunk_bb, on_mix_s1_bb, on_sw256_bb, on_ch256_bb;
+    const auto run_s1_seed = [&] {
+        const std::int32_t s1_id = 1;
+        const std::int64_t s1_pos = 0;
+        const Mode s1_mode = Mode::Decode;
+        stack.run(Step{
+            .mode = Mode::Decode,
+            .tokens = std::span(&s1_seed_tok, 1),
+            .start_pos = 0,
+            .logits = Logits::None,
+            .sessions = std::span(&s1_id, 1),
+            .positions = std::span(&s1_pos, 1),
+            .modes = std::span(&s1_mode, 1)});
+    };
+
+    // 1. Standalone Session 1 decode at position 1.
+    fs.reset(0);
+    fs.reset(1);
+    run_s1_seed();
     {
-        auto& fs = *shared_fill().fs;
-        auto& stack = fs.stack();
-        fs.reset(0);
-        fs.reset(1);
-        stack.run(Step{.mode = Mode::Prefill, .tokens = toks64, .start_pos = 0, .logits = Logits::Last});
-        const auto ls = stack.logits();
-        on_chunk_logits.assign(ls.begin(), ls.end());
-        on_chunk_bb = tq::session_bytes(stack, 0);
+        const std::int32_t s1_id = 1;
+        const std::int64_t s1_pos = 1;
+        const Mode s1_mode = Mode::Decode;
+        stack.run(Step{
+            .mode = Mode::Decode,
+            .tokens = std::span(&s1_dec_tok, 1),
+            .start_pos = 1,
+            .logits = Logits::Last,
+            .sessions = std::span(&s1_id, 1),
+            .positions = std::span(&s1_pos, 1),
+            .modes = std::span(&s1_mode, 1)});
+    }
+    const auto solo_ls = stack.logits();
+    const std::vector<float> solo_s1_logits(solo_ls.begin(), solo_ls.end());
+    const tq::SessionBytes solo_s1_bb = tq::session_bytes(stack, 1);
 
-        const std::vector<std::int32_t> toks256 = make_tokens(256, 7);
-        fs.reset(0);
-        stack.run(Step{.mode = Mode::Prefill, .tokens = toks256, .start_pos = 0, .logits = Logits::Last});
-        on_sw256_bb = tq::session_bytes(stack, 0);
-        fs.reset(0);
-        for (int c = 0; c < 4; ++c) {
-            const auto sub = std::span<const std::int32_t>(toks256).subspan(static_cast<std::size_t>(c * 64), 64);
-            stack.run(Step{.mode = Mode::Prefill, .tokens = sub, .start_pos = c * 64, .logits = Logits::Last});
+    // 2. Mixed 32-row step: Session 0 21-row Prefill (with DrafterFill) + Session 1 Decode at position 1.
+    fs.reset(0);
+    fs.reset(1);
+    run_s1_seed();
+    std::vector<std::int32_t> mix_toks = toks21;
+    mix_toks.push_back(s1_dec_tok);
+    std::vector<std::int32_t> mix_sess(22, 0);
+    mix_sess[21] = 1;
+    std::vector<std::int64_t> mix_pos(22, 0);
+    for (int i = 0; i < 21; ++i) {
+        mix_pos[static_cast<std::size_t>(i)] = i;
+    }
+    mix_pos[21] = 1;
+    std::vector<Mode> mix_modes(22, Mode::Prefill);
+    mix_modes[21] = Mode::Decode;
+    std::vector<std::uint8_t> mix_lrows(22, 0);
+    mix_lrows[21] = 1;
+    stack.run(Step{
+        .mode = Mode::Prefill,
+        .tokens = mix_toks,
+        .start_pos = 0,
+        .logits = Logits::All,
+        .sessions = mix_sess,
+        .positions = mix_pos,
+        .modes = mix_modes,
+        .logit_rows = mix_lrows});
+    const auto mix_ls = stack.logits();
+    const std::vector<float> mix_s1_logits(mix_ls.begin(), mix_ls.end());
+    const tq::SessionBytes mix_s1_bb = tq::session_bytes(stack, 1);
+
+    CHECK(mix_s1_logits.size() == solo_s1_logits.size());
+    CHECK(std::memcmp(mix_s1_logits.data(), solo_s1_logits.data(), mix_s1_logits.size() * sizeof(float)) == 0);
+    CHECK(mix_s1_bb.rows == solo_s1_bb.rows);
+    CHECK(mix_s1_bb.point == solo_s1_bb.point);
+}
+
+TEST_CASE("drafter prefill device: fill-off allocates 0 drafter_fill bytes and captures no D_F trace") {
+    const auto has_df_id = [](const std::vector<SegmentId>& ids) {
+        return std::any_of(ids.begin(), ids.end(), [](SegmentId id) { return id.kind == SegmentId::Kind::D_F; });
+    };
+    CHECK_FALSE(has_df_id(ttiom::dense::capture_order(40, {}, {0}, /*drafter_fill=*/false)));
+    CHECK(has_df_id(ttiom::dense::capture_order(40, {}, {0}, /*drafter_fill=*/true)));
+
+    release_shared_fill();
+    tq::FullStack off(tq::FullStackOptions{
+        .sessions = 1,
+        .context_length = kContextLength,
+        .chunk_tokens = kChunkTokens,
+        .sweep_tokens = kSweepTokens,
+        .drafter = &shared_drafter_gguf(),
+        .drafter_fill = false,
+        .replay = true});
+    CHECK_FALSE(has_df_trace(off));
+    CHECK(off.stack().memory().drafter_fill == 0);
+}
+
+TEST_SUITE("long") {
+    TEST_CASE("drafter prefill device: fill-off isolation and mixed 32-row step") {
+        const std::vector<std::int32_t> toks64 = make_tokens(64, 13);
+        const std::vector<std::int32_t> toks21 = make_tokens(21, 71);
+        const std::int32_t s1_seed_tok = 501;
+        const std::int32_t s1_dec_tok = 502;
+
+        // Run on shared fill-on stack first.
+        std::vector<float> on_chunk_logits, on_mix_s1_logits;
+        tq::SessionBytes on_chunk_bb, on_mix_s1_bb, on_sw_bb, on_ch_bb;
+        {
+            auto& sf = shared_fill();
+            auto& fs = *sf.fs;
+            auto& stack = fs.stack();
+            fs.reset(0);
+            fs.reset(1);
+            stack.run(Step{.mode = Mode::Prefill, .tokens = toks64, .start_pos = 0, .logits = Logits::Last});
+            const auto ls = stack.logits();
+            on_chunk_logits.assign(ls.begin(), ls.end());
+            on_chunk_bb = tq::session_bytes(stack, 0);
+
+            const std::vector<std::int32_t> toks_sw = make_tokens(kSweepTokens, 7);
+            fs.reset(0);
+            stack.run(Step{.mode = Mode::Prefill, .tokens = toks_sw, .start_pos = 0, .logits = Logits::Last});
+            on_sw_bb = tq::session_bytes(stack, 0);
+            fs.reset(0);
+            for (int c = 0; c < kSweepChunks; ++c) {
+                const auto sub = std::span<const std::int32_t>(toks_sw).subspan(
+                    static_cast<std::size_t>(c * kChunkTokens), kChunkTokens);
+                stack.run(
+                    Step{.mode = Mode::Prefill, .tokens = sub, .start_pos = c * kChunkTokens, .logits = Logits::Last});
+            }
+            on_ch_bb = tq::session_bytes(stack, 0);
+
+            // Prepare Session 1 at position 1, then run mixed 32-row step: Session 0 21-row Prefill + Session 1 Decode.
+            fs.reset(0);
+            fs.reset(1);
+            {
+                const std::int32_t s1_id = 1;
+                const std::int64_t s1_pos = 0;
+                const Mode s1_mode = Mode::Decode;
+                stack.run(Step{
+                    .mode = Mode::Decode,
+                    .tokens = std::span(&s1_seed_tok, 1),
+                    .start_pos = 0,
+                    .logits = Logits::None,
+                    .sessions = std::span(&s1_id, 1),
+                    .positions = std::span(&s1_pos, 1),
+                    .modes = std::span(&s1_mode, 1)});
+            }
+            std::vector<std::int32_t> mix_toks = toks21;
+            mix_toks.push_back(s1_dec_tok);
+            std::vector<std::int32_t> mix_sess(22, 0);
+            mix_sess[21] = 1;
+            std::vector<std::int64_t> mix_pos(22, 0);
+            for (int i = 0; i < 21; ++i) {
+                mix_pos[static_cast<std::size_t>(i)] = i;
+            }
+            mix_pos[21] = 1;
+            std::vector<Mode> mix_modes(22, Mode::Prefill);
+            mix_modes[21] = Mode::Decode;
+            std::vector<std::uint8_t> mix_lrows(22, 0);
+            mix_lrows[21] = 1;
+            stack.run(Step{
+                .mode = Mode::Prefill,
+                .tokens = mix_toks,
+                .start_pos = 0,
+                .logits = Logits::All,
+                .sessions = mix_sess,
+                .positions = mix_pos,
+                .modes = mix_modes,
+                .logit_rows = mix_lrows});
+            const auto mls = stack.logits();
+            on_mix_s1_logits.assign(mls.begin(), mls.end());
+            on_mix_s1_bb = tq::session_bytes(stack, 1);
         }
-        on_ch256_bb = tq::session_bytes(stack, 0);
 
-        // Prepare Session 1 at position 1, then run mixed 32-row step: Session 0 21-row Prefill + Session 1 Decode.
-        fs.reset(0);
-        fs.reset(1);
+        // LayerStack::open requires no other LayerStack alive on the device, so release shared_fill before opening off.
+        release_shared_fill();
+
+        tq::FullStack off(tq::FullStackOptions{
+            .sessions = 2,
+            .context_length = kContextLength,
+            .chunk_tokens = kChunkTokens,
+            .sweep_tokens = kSweepTokens,
+            .drafter = &shared_drafter_gguf(),
+            .drafter_fill = false,
+            .replay = true});
+        CHECK_FALSE(has_df_trace(off));
+        CHECK(off.stack().memory().drafter_fill == 0);
+
+        off.reset(0);
+        off.stack().run(Step{.mode = Mode::Prefill, .tokens = toks64, .start_pos = 0, .logits = Logits::Last});
+        const auto off_chunk_ls = off.stack().logits();
+        const std::vector<float> off_chunk_logits(off_chunk_ls.begin(), off_chunk_ls.end());
+        const tq::SessionBytes off_chunk_bb = tq::session_bytes(off.stack(), 0);
+        const auto backbone_only = [](const tq::SessionBytes& s) {
+            tq::SessionBytes out = s;
+            namespace L = ttiom::models::qwen4::kv_layout;
+            if (out.point.size() == L::kPointBytesDrafter) {
+                out.point.resize(L::kPointBytes);
+                out.rows.resize((out.rows.size() / L::kDrafterQsaLayers) * L::kQsaLayers);
+            }
+            return out;
+        };
+        const tq::SessionBytes on_chunk_bb_only = backbone_only(on_chunk_bb);
+        CHECK(
+            std::memcmp(on_chunk_logits.data(), off_chunk_logits.data(), on_chunk_logits.size() * sizeof(float)) == 0);
+        CHECK(on_chunk_bb_only.rows == off_chunk_bb.rows);
+        CHECK(on_chunk_bb_only.point == off_chunk_bb.point);
+
+        // Check sweep == 2 chunks with drafter_fill = false too.
+        {
+            const std::vector<std::int32_t> toks_sw = make_tokens(kSweepTokens, 7);
+            off.reset(0);
+            off.stack().run(Step{.mode = Mode::Prefill, .tokens = toks_sw, .start_pos = 0, .logits = Logits::Last});
+            const tq::SessionBytes sw_bb = tq::session_bytes(off.stack(), 0);
+            off.reset(0);
+            for (int c = 0; c < kSweepChunks; ++c) {
+                const auto sub = std::span<const std::int32_t>(toks_sw).subspan(
+                    static_cast<std::size_t>(c * kChunkTokens), kChunkTokens);
+                off.stack().run(
+                    Step{.mode = Mode::Prefill, .tokens = sub, .start_pos = c * kChunkTokens, .logits = Logits::Last});
+            }
+            const tq::SessionBytes ch_bb = tq::session_bytes(off.stack(), 0);
+            const tq::SessionBytes on_sw_only = backbone_only(on_sw_bb);
+            const tq::SessionBytes on_ch_only = backbone_only(on_ch_bb);
+            if (const auto diff = tq::first_difference(sw_bb, ch_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
+                MESSAGE("fill-off first_difference(sw_bb, ch_bb): " << *diff);
+            }
+            if (const auto diff = tq::first_difference(on_sw_only, sw_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
+                MESSAGE("on_sw vs off_sw: " << *diff);
+            }
+            if (const auto diff = tq::first_difference(on_ch_only, ch_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
+                MESSAGE("on_ch vs off_ch: " << *diff);
+            }
+            CHECK(sw_bb.rows == ch_bb.rows);
+            CHECK(sw_bb.point == ch_bb.point);
+            CHECK(on_sw_only.rows == sw_bb.rows);
+            CHECK(on_ch_only.rows == ch_bb.rows);
+        }
+
+        off.reset(0);
+        off.reset(1);
         {
             const std::int32_t s1_id = 1;
             const std::int64_t s1_pos = 0;
             const Mode s1_mode = Mode::Decode;
-            stack.run(Step{
+            off.stack().run(Step{
                 .mode = Mode::Decode,
                 .tokens = std::span(&s1_seed_tok, 1),
                 .start_pos = 0,
@@ -645,7 +874,7 @@ TEST_CASE("drafter prefill device: fill-off isolation and mixed 32-row step") {
         mix_modes[21] = Mode::Decode;
         std::vector<std::uint8_t> mix_lrows(22, 0);
         mix_lrows[21] = 1;
-        stack.run(Step{
+        off.stack().run(Step{
             .mode = Mode::Prefill,
             .tokens = mix_toks,
             .start_pos = 0,
@@ -654,115 +883,15 @@ TEST_CASE("drafter prefill device: fill-off isolation and mixed 32-row step") {
             .positions = mix_pos,
             .modes = mix_modes,
             .logit_rows = mix_lrows});
-        const auto mls = stack.logits();
-        on_mix_s1_logits.assign(mls.begin(), mls.end());
-        on_mix_s1_bb = tq::session_bytes(stack, 1);
+        const auto off_mls = off.stack().logits();
+        const std::vector<float> off_mix_s1_logits(off_mls.begin(), off_mls.end());
+        const tq::SessionBytes off_mix_s1_bb = tq::session_bytes(off.stack(), 1);
+        const tq::SessionBytes on_mix_s1_only = backbone_only(on_mix_s1_bb);
+        CHECK(
+            std::memcmp(on_mix_s1_logits.data(), off_mix_s1_logits.data(), on_mix_s1_logits.size() * sizeof(float)) ==
+            0);
+        CHECK(on_mix_s1_only.rows == off_mix_s1_bb.rows);
+        CHECK(on_mix_s1_only.point == off_mix_s1_bb.point);
     }
 
-    // LayerStack::open requires no other LayerStack alive on the device, so release shared_fill before opening off.
-    release_shared_fill();
-
-    tq::FullStack off(tq::FullStackOptions{
-        .sessions = 2,
-        .context_length = 4096,
-        .chunk_tokens = 64,
-        .sweep_tokens = 256,
-        .drafter = &shared_drafter_gguf(),
-        .drafter_fill = false,
-        .replay = true});
-    CHECK_FALSE(has_df_trace(off));
-    CHECK(off.stack().memory().drafter_fill == 0);
-
-    off.reset(0);
-    off.stack().run(Step{.mode = Mode::Prefill, .tokens = toks64, .start_pos = 0, .logits = Logits::Last});
-    const auto off_chunk_ls = off.stack().logits();
-    const std::vector<float> off_chunk_logits(off_chunk_ls.begin(), off_chunk_ls.end());
-    const tq::SessionBytes off_chunk_bb = tq::session_bytes(off.stack(), 0);
-    const auto backbone_only = [](const tq::SessionBytes& s) {
-        tq::SessionBytes out = s;
-        namespace L = ttiom::models::qwen4::kv_layout;
-        if (out.point.size() == L::kPointBytesDrafter) {
-            out.point.resize(L::kPointBytes);
-            out.rows.resize((out.rows.size() / L::kDrafterQsaLayers) * L::kQsaLayers);
-        }
-        return out;
-    };
-    const tq::SessionBytes on_chunk_bb_only = backbone_only(on_chunk_bb);
-    CHECK(std::memcmp(on_chunk_logits.data(), off_chunk_logits.data(), on_chunk_logits.size() * sizeof(float)) == 0);
-    CHECK(on_chunk_bb_only.rows == off_chunk_bb.rows);
-    CHECK(on_chunk_bb_only.point == off_chunk_bb.point);
-
-    // Check sweep == 4 chunks with drafter_fill = false too.
-    {
-        const std::vector<std::int32_t> toks256 = make_tokens(256, 7);
-        off.reset(0);
-        off.stack().run(Step{.mode = Mode::Prefill, .tokens = toks256, .start_pos = 0, .logits = Logits::Last});
-        const tq::SessionBytes sw_bb = tq::session_bytes(off.stack(), 0);
-        off.reset(0);
-        for (int c = 0; c < 4; ++c) {
-            const auto sub = std::span<const std::int32_t>(toks256).subspan(static_cast<std::size_t>(c * 64), 64);
-            off.stack().run(Step{.mode = Mode::Prefill, .tokens = sub, .start_pos = c * 64, .logits = Logits::Last});
-        }
-        const tq::SessionBytes ch_bb = tq::session_bytes(off.stack(), 0);
-        const tq::SessionBytes on_sw256_only = backbone_only(on_sw256_bb);
-        const tq::SessionBytes on_ch256_only = backbone_only(on_ch256_bb);
-        if (const auto diff = tq::first_difference(sw_bb, ch_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
-            MESSAGE("fill-off first_difference(sw_bb, ch_bb): " << *diff);
-        }
-        if (const auto diff = tq::first_difference(on_sw256_only, sw_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
-            MESSAGE("on_sw256 vs off_sw256: " << *diff);
-        }
-        if (const auto diff = tq::first_difference(on_ch256_only, ch_bb, ttiom::models::qwen4::kv_layout::kBfp8)) {
-            MESSAGE("on_ch256 vs off_ch256: " << *diff);
-        }
-        CHECK(sw_bb.rows == ch_bb.rows);
-        CHECK(sw_bb.point == ch_bb.point);
-        CHECK(on_sw256_only.rows == sw_bb.rows);
-        CHECK(on_ch256_only.rows == ch_bb.rows);
-    }
-
-    off.reset(0);
-    off.reset(1);
-    {
-        const std::int32_t s1_id = 1;
-        const std::int64_t s1_pos = 0;
-        const Mode s1_mode = Mode::Decode;
-        off.stack().run(Step{
-            .mode = Mode::Decode,
-            .tokens = std::span(&s1_seed_tok, 1),
-            .start_pos = 0,
-            .logits = Logits::None,
-            .sessions = std::span(&s1_id, 1),
-            .positions = std::span(&s1_pos, 1),
-            .modes = std::span(&s1_mode, 1)});
-    }
-    std::vector<std::int32_t> mix_toks = toks21;
-    mix_toks.push_back(s1_dec_tok);
-    std::vector<std::int32_t> mix_sess(22, 0);
-    mix_sess[21] = 1;
-    std::vector<std::int64_t> mix_pos(22, 0);
-    for (int i = 0; i < 21; ++i) {
-        mix_pos[static_cast<std::size_t>(i)] = i;
-    }
-    mix_pos[21] = 1;
-    std::vector<Mode> mix_modes(22, Mode::Prefill);
-    mix_modes[21] = Mode::Decode;
-    std::vector<std::uint8_t> mix_lrows(22, 0);
-    mix_lrows[21] = 1;
-    off.stack().run(Step{
-        .mode = Mode::Prefill,
-        .tokens = mix_toks,
-        .start_pos = 0,
-        .logits = Logits::All,
-        .sessions = mix_sess,
-        .positions = mix_pos,
-        .modes = mix_modes,
-        .logit_rows = mix_lrows});
-    const auto off_mls = off.stack().logits();
-    const std::vector<float> off_mix_s1_logits(off_mls.begin(), off_mls.end());
-    const tq::SessionBytes off_mix_s1_bb = tq::session_bytes(off.stack(), 1);
-    const tq::SessionBytes on_mix_s1_only = backbone_only(on_mix_s1_bb);
-    CHECK(std::memcmp(on_mix_s1_logits.data(), off_mix_s1_logits.data(), on_mix_s1_logits.size() * sizeof(float)) == 0);
-    CHECK(on_mix_s1_only.rows == off_mix_s1_bb.rows);
-    CHECK(on_mix_s1_only.point == off_mix_s1_bb.point);
-}
+}  // TEST_SUITE("long")

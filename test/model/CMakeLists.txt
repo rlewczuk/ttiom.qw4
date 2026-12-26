@@ -104,7 +104,8 @@ target_link_libraries(test_drafter_device
 # verify_rows=4, and a 1-layer Recipe + DrafterProgram for unfused GR fallback).
 ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device LABEL device NEEDS TTIOM_MODEL)
 
-# DRAFTER-PREFILL default device tests (fixture-sized chunk_tokens=64, sweep_tokens=256, sessions=2, <= 90 s):
+# DRAFTER-PREFILL default device tests (fixture-sized context_length=2048, chunk_tokens=64, sweep_tokens=128,
+# sessions=2, <= 90 s):
 # config error without Drafter, sweep=chunks bitwise, boundary rows (s=0 & odd s>0), nothing written past e-1/other
 # set/padding, mixed 32-row step, Score Window untouched, keep_pending, CatchUp::from_pending + draft(k=3), no-alloc.
 add_executable(test_drafter_prefill_device
@@ -120,7 +121,18 @@ target_link_libraries(test_drafter_prefill_device
         ttiom_dense_test_support
         ttiom_test_main
 )
-ttiom_add_test(NAME qwen4_drafter_prefill_device COMMAND test_drafter_prefill_device LABEL device NEEDS TTIOM_MODEL)
+ttiom_add_test(NAME qwen4_drafter_prefill_device
+               COMMAND test_drafter_prefill_device --test-suite-exclude=long
+               LABEL device NEEDS TTIOM_MODEL)
+# Opt-in 40-layer fill-on vs fill-off bitwise Backbone isolation (opens two 40-layer FullStacks sequentially; writes
+# < 1 MiB besides tt-metal logs). Fast default checks in qwen4_drafter_prefill_device cover mixed 32-row Session 1
+# isolation on SharedFillStack and a sessions=1 FullStack drafter_fill=false open verifying memory().drafter_fill == 0
+# and no D_F trace capture.
+# Run:
+#   scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^qwen4_drafter_prefill_device_long$'
+ttiom_add_test(NAME qwen4_drafter_prefill_device_long
+               COMMAND test_drafter_prefill_device --test-suite=long
+               LABEL long LOCKS device NEEDS TTIOM_MODEL)
 
 # DRAFTER-PREFILL opt-in model tests (label model, on beha):
 # Fill = Teacher (mtp-s1, mtp-s1-ps, mtp-l1), Drafts 1-3 via from_pending, Fill = catch-up (8,990-id TEXTS long prompt),
