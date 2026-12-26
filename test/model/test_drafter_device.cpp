@@ -524,6 +524,7 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
     const auto count_ops = [&](const std::function<void()>& fn) {
         struct Counts {
             int gr_write_norm = 0;
+            int gr_read = 0;
             int gr_down = 0;
             int gr_up_mix = 0;
             int hc_pre = 0;
@@ -547,6 +548,8 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
             const std::string name = params[graph::kName].get<std::string>();
             if (name.find("GrWriteNorm") != std::string::npos) {
                 ++c.gr_write_norm;
+            } else if (name.find("GrRead") != std::string::npos) {
+                ++c.gr_read;
             } else if (name.find("GrDown") != std::string::npos) {
                 ++c.gr_down;
             } else if (name.find("GrUpMix") != std::string::npos) {
@@ -591,8 +594,9 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
     const auto fused_cu_ops = count_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
     const std::vector<float> logits_cu4_ref = read_logits(fs.stack(), 0, vocab);
     CHECK(fused_cu_ops.gr_write_norm == 3);
-    CHECK(fused_cu_ops.gr_down == 3);
-    CHECK(fused_cu_ops.gr_up_mix == 3);
+    CHECK(fused_cu_ops.gr_read == 3);
+    CHECK(fused_cu_ops.gr_down == 0);
+    CHECK(fused_cu_ops.gr_up_mix == 0);
     CHECK(fused_cu_ops.hc_pre == 0);
     CHECK(fused_cu_ops.hc_post == 0);
 
@@ -625,8 +629,9 @@ TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/sit
         }();
         const std::vector<float> logits_cu4_probed = read_logits(fs.stack(), 0, vocab);
         CHECK(probed_cu_ops.gr_write_norm == 3);
-        CHECK(probed_cu_ops.gr_down == 3);
-        CHECK(probed_cu_ops.gr_up_mix == 3);
+        CHECK(probed_cu_ops.gr_read == 3);
+        CHECK(probed_cu_ops.gr_down == 0);
+        CHECK(probed_cu_ops.gr_up_mix == 0);
         CHECK(probed_cu_ops.hc_pre == 0);
         CHECK(probed_cu_ops.hc_post == 0);
         CHECK_FALSE(fused_sink.saw_ffn_y);

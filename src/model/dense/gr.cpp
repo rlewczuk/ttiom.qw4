@@ -26,6 +26,7 @@
 #include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/dense_stream.hpp"
 #include "ttiom/ops/gr_down.hpp"
+#include "ttiom/ops/gr_read.hpp"
 #include "ttiom/ops/gr_site_deferred.hpp"
 #include "ttiom/ops/gr_up_mix.hpp"
 #include "ttiom/ops/gr_write_norm.hpp"
@@ -527,6 +528,7 @@ public:
         const dense::MatrixPlan& down_plan = env_.dense_plan(gr_internal_name(layer, spec_.top, dn));
         const dense::MatrixPlan& up_plan =
             env_.dense_plan(gr_internal_name(layer, spec_.top, spec_.weights + "input_mix_weight_up.weight"));
+        const bool fuse_read = !env_.gr_deferred_norm && gr_plan_fidelity(down_plan) == gr_plan_fidelity(up_plan);
 
         if (env_.gr_deferred_norm) {
             if (run_norm) {
@@ -592,18 +594,20 @@ public:
                     live_rows);
             }
 
-            const ttnn::Tensor& down_w = top_or_layer(layer, dn);
-            ops::gr_down(
-                s.xn,
-                down_w,
-                s.act,
-                post_out,
-                ops::GrDownConfig{
-                    .emit_inject = has_post,
-                    .fidelity = gr_plan_fidelity(down_plan),
-                    .weight_format = gr_plan_format(down_plan)},
-                live_rows,
-                down_q8.scales);
+            if (!fuse_read) {
+                const ttnn::Tensor& down_w = top_or_layer(layer, dn);
+                ops::gr_down(
+                    s.xn,
+                    down_w,
+                    s.act,
+                    post_out,
+                    ops::GrDownConfig{
+                        .emit_inject = has_post,
+                        .fidelity = gr_plan_fidelity(down_plan),
+                        .weight_format = gr_plan_format(down_plan)},
+                    live_rows,
+                    down_q8.scales);
+            }
         }
 
         const std::string un = spec_.weights + "input_mix_weight_up.weight";
@@ -615,107 +619,148 @@ public:
         const bool qsa_need_fp32 = env_.precision.qsa || env_.precision.indexer;
         const bool qsa_need_bf16 = !env_.precision.qsa || !env_.precision.indexer;
 
+        auto dispatch_read = [&](std::optional<ttnn::Tensor> x_bf16_out,
+                                 std::optional<ttnn::Tensor> x_fp32_out,
+                                 std::optional<ttnn::Tensor> x_dram_mirror,
+                                 bool emit_bf16,
+                                 bool emit_fp32,
+                                 bool mirror_dram) {
+            if (fuse_read) {
+                const ttnn::Tensor& down_w = top_or_layer(layer, dn);
+                ops::gr_read(
+                    s.xn,
+                    down_w,
+                    up_w,
+                    post_out,
+                    std::move(x_bf16_out),
+                    std::move(x_fp32_out),
+                    std::move(x_dram_mirror),
+                    ops::GrReadConfig{
+                        .emit_inject = has_post,
+                        .emit_bf16 = emit_bf16,
+                        .emit_fp32 = emit_fp32,
+                        .mirror_dram = mirror_dram,
+                        .fidelity = gr_plan_fidelity(up_plan),
+                        .down_weight_format = gr_plan_format(down_plan),
+                        .up_weight_format = gr_plan_format(up_plan)},
+                    live_rows,
+                    down_q8.scales,
+                    up_q8.scales);
+            } else {
+                ops::gr_up_mix(
+                    s.act,
+                    s.xn,
+                    up_w,
+                    std::move(x_bf16_out),
+                    std::move(x_fp32_out),
+                    std::move(x_dram_mirror),
+                    ops::GrUpMixConfig{
+                        .emit_bf16 = emit_bf16,
+                        .emit_fp32 = emit_fp32,
+                        .mirror_dram = mirror_dram,
+                        .fidelity = gr_plan_fidelity(up_plan),
+                        .weight_format = gr_plan_format(up_plan)},
+                    live_rows,
+                    up_q8.scales);
+            }
+        };
+
         if (!points_on && b.attn_x_l1.has_value()) {
             std::optional<ttnn::Tensor> x_bf16_out = std::nullopt;
             std::optional<ttnn::Tensor> x_fp32_out = std::nullopt;
             std::optional<ttnn::Tensor> x_dram_mirror = std::nullopt;
-            ops::GrUpMixConfig up_cfg{
-                .emit_bf16 = false,
-                .emit_fp32 = false,
-                .mirror_dram = false,
-                .fidelity = gr_plan_fidelity(up_plan),
-                .weight_format = gr_plan_format(up_plan)};
+            bool emit_bf16 = false;
+            bool emit_fp32 = false;
+            bool mirror_dram = false;
 
             if (spec_.top) {
                 if (spec_.x != nullptr) {
-                    up_cfg.emit_bf16 = true;
+                    emit_bf16 = true;
                     x_bf16_out = *spec_.x;
                 } else {
-                    up_cfg.emit_fp32 = true;
+                    emit_fp32 = true;
                     x_fp32_out = spec_.x32;
                 }
             } else if (spec_.points == "ffn") {
                 const bool need_dram = is_drafter || !b.handoff.router_reads_l1 || !b.handoff.shared_expert_reads_l1 ||
                                        !b.handoff.moe_hot_reads_l1;
-                up_cfg.emit_bf16 = true;
+                emit_bf16 = true;
                 x_bf16_out = *b.ffn_x_l1;
                 if (need_dram && spec_.x != nullptr) {
-                    up_cfg.mirror_dram = true;
+                    mirror_dram = true;
                     x_dram_mirror = *spec_.x;
                 }
             } else if (spec_.points == "attn" && !is_qsa) {
                 if (!b.handoff.gdn_needs_x32) {
-                    up_cfg.emit_bf16 = true;
+                    emit_bf16 = true;
                     x_bf16_out = *b.attn_x_l1;
                     if (!b.handoff.gdn_reads_l1 && spec_.x != nullptr) {
-                        up_cfg.mirror_dram = true;
+                        mirror_dram = true;
                         x_dram_mirror = *spec_.x;
                     }
                 } else {
-                    up_cfg.emit_bf16 = true;
-                    up_cfg.emit_fp32 = true;
+                    emit_bf16 = true;
+                    emit_fp32 = true;
                     if (b.handoff.gdn_reads_l1) {
                         x_bf16_out = *b.attn_x_l1;
                         x_fp32_out = *b.attn_x32_l1;
                     } else {
                         x_bf16_out = spec_.x != nullptr ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
                         x_fp32_out = spec_.x32;
-                        up_cfg.emit_bf16 = x_bf16_out.has_value();
+                        emit_bf16 = x_bf16_out.has_value();
                     }
                 }
             } else if (spec_.points == "attn" && is_qsa) {
                 const bool qsa_l1 = !is_drafter && b.handoff.qsa_reads_l1;
                 if (qsa_need_fp32 && !qsa_need_bf16) {
-                    up_cfg.emit_fp32 = true;
+                    emit_fp32 = true;
                     x_fp32_out = *b.attn_x32_l1;
                     if (!qsa_l1) {
-                        up_cfg.mirror_dram = true;
+                        mirror_dram = true;
                         x_dram_mirror = spec_.x32;
                     }
                 } else if (qsa_need_bf16 && !qsa_need_fp32) {
-                    up_cfg.emit_bf16 = true;
+                    emit_bf16 = true;
                     x_bf16_out = *b.attn_x_l1;
                     if (!qsa_l1 && spec_.x != nullptr) {
-                        up_cfg.mirror_dram = true;
+                        mirror_dram = true;
                         x_dram_mirror = *spec_.x;
                     }
                 } else {
-                    up_cfg.emit_bf16 = true;
-                    up_cfg.emit_fp32 = true;
+                    emit_bf16 = true;
+                    emit_fp32 = true;
                     if (qsa_l1) {
                         x_bf16_out = *b.attn_x_l1;
                         x_fp32_out = *b.attn_x32_l1;
                     } else {
                         x_bf16_out = spec_.x != nullptr ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
                         x_fp32_out = spec_.x32;
-                        up_cfg.emit_bf16 = x_bf16_out.has_value();
+                        emit_bf16 = x_bf16_out.has_value();
                     }
                 }
             } else {
-                up_cfg.emit_bf16 = spec_.x != nullptr;
-                up_cfg.emit_fp32 = true;
-                x_bf16_out = up_cfg.emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
+                emit_bf16 = spec_.x != nullptr;
+                emit_fp32 = true;
+                x_bf16_out = emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt;
                 x_fp32_out = spec_.x32;
             }
 
-            ops::gr_up_mix(s.act, s.xn, up_w, x_bf16_out, x_fp32_out, x_dram_mirror, up_cfg, live_rows, up_q8.scales);
+            dispatch_read(
+                std::move(x_bf16_out),
+                std::move(x_fp32_out),
+                std::move(x_dram_mirror),
+                emit_bf16,
+                emit_fp32,
+                mirror_dram);
         } else {
             const bool emit_bf16 = !points_on && spec_.x != nullptr;
-            ops::gr_up_mix(
-                s.act,
-                s.xn,
-                up_w,
+            dispatch_read(
                 emit_bf16 ? std::optional<ttnn::Tensor>(*spec_.x) : std::nullopt,
                 spec_.x32,
                 std::nullopt,
-                ops::GrUpMixConfig{
-                    .emit_bf16 = emit_bf16,
-                    .emit_fp32 = true,
-                    .mirror_dram = false,
-                    .fidelity = gr_plan_fidelity(up_plan),
-                    .weight_format = gr_plan_format(up_plan)},
-                live_rows,
-                up_q8.scales);
+                emit_bf16,
+                true,
+                false);
 
             if (points_on) {
                 env_.point(spec_.points + ".x", layer, spec_.x32);
