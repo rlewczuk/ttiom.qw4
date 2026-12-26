@@ -56,7 +56,9 @@ const ttiom::GgufSet& model_gguf() {
 
 // GR's shape().moe from a Recipe made on the host only (check_args included; no load).
 const ttiom::moe::MoeShape& shape() {
-    static const ttiom::moe::MoeShape s = q::Recipe(model_gguf(), ttiom::dense::Config{}, q::Precision{}).moe_shape();
+    static const ttiom::dense::Config shape_cfg{};
+    static const ttiom::moe::MoeShape s =
+        q::Recipe(model_gguf(), shape_cfg, q::Precision::parse(shape_cfg.fp32)).moe_shape();
     return s;
 }
 

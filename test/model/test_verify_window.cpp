@@ -144,7 +144,8 @@ void run_moe_verify_case(bool all_cold) {
         std::filesystem::temp_directory_path() / (all_cold ? "qwen4_verify_cold.profile" : "qwen4_verify_hot.profile");
     t::FullStackOptions fo{.sessions = 2, .context_length = 4'096, .verify_rows = 4};
     fo.moe = [&](const ttiom::GgufSet& model) -> dense::MoeHook& {
-        const ttiom::moe::MoeShape shape = q::Recipe(model, dense::Config{}, q::Precision{}).moe_shape();
+        const dense::Config shape_cfg{};
+        const ttiom::moe::MoeShape shape = q::Recipe(model, shape_cfg, q::Precision::parse(shape_cfg.fp32)).moe_shape();
         moe::MoeStepOptions mo;
         mo.placement.profile.shipped = moe::write_uniform_profile(tmp, shape.backbone_layers, shape.experts, shape.k);
         mo.moe.reproducible = true;

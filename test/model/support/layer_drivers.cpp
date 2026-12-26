@@ -412,7 +412,9 @@ LayersStack::LayersStack(const LayersOptions& o) : options_(o) {
         ttiom::dense::MoeHook* inner = &zero_;
         if (options_.routed == Routed::real) {
             // GR's shape().moe from a host-only Recipe (no load), as test_moe_all_hot.cpp.
-            const ttiom::moe::MoeShape shape = q::Recipe(model, ttiom::dense::Config{}, q::Precision{}).moe_shape();
+            const ttiom::dense::Config shape_cfg{};
+            const ttiom::moe::MoeShape shape =
+                q::Recipe(model, shape_cfg, q::Precision::parse(shape_cfg.fp32)).moe_shape();
             tmp_ = std::make_unique<TempDir>();
             moe::MoeStepOptions mo;
             mo.placement.profile.shipped = moe::write_uniform_profile(

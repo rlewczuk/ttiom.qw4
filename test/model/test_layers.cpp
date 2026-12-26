@@ -732,8 +732,9 @@ TEST_SUITE("wide_compact") {
             .replay = true,
         };
         fo.moe = [&](const ttiom::GgufSet& model) -> ttiom::dense::MoeHook& {
+            const ttiom::dense::Config shape_cfg{};
             const ttiom::moe::MoeShape shape =
-                ttiom::models::qwen4::Recipe(model, ttiom::dense::Config{}, ttiom::models::qwen4::Precision{})
+                ttiom::models::qwen4::Recipe(model, shape_cfg, ttiom::models::qwen4::Precision::parse(shape_cfg.fp32))
                     .moe_shape();
             tmp = std::make_unique<ttiom::test::TempDir>();
             ttiom::test::moe::MoeStepOptions mo;
