@@ -93,13 +93,17 @@ const std::vector<std::string> kCompare = {"qsa.gate", "qsa.attn", "qsa.gated", 
 const std::vector<std::pair<std::string, int>> kPermuted = {
     {"qsa.q_normed", 256}, {"qsa.k_normed", 256}, {"qsa.q", 256}, {"indexer.qk", 128}, {"indexer.q_normed", 128}};
 
-t::Fixture& fixture(std::vector<int> layers, std::optional<q::Precision> precision = std::nullopt, int sessions = 1) {
+t::Fixture& fixture(
+    std::vector<int> layers,
+    std::optional<q::Precision> precision = std::nullopt,
+    int sessions = 1,
+    std::int64_t context_length = 4096) {
     return t::Fixture::get(
         {.layers = std::move(layers),
          .precision = precision,
          .top = false,
          .sessions = sessions,
-         .context_length = 4096});
+         .context_length = context_length});
 }
 
 q::QsaState& state(t::Fixture& f) {
@@ -2781,9 +2785,12 @@ TEST_SUITE("full") {
     // holds what N 1's does, so every point and the own picks equal the whole-R run's (B = R at N 1).
     TEST_CASE("qsa: row-block scoring (B < R): s1 layer 3 F1 at N 8 sets against N 1, bitwise, rows in block 1") {
         constexpr int kManySets = 8;
-        t::Fixture& one = fixture({3});
-        t::Fixture& many = fixture({3}, std::nullopt, kManySets);
+        constexpr std::int64_t kFullC = 131'072;
+        t::Fixture& one = fixture({3}, std::nullopt, 1, kFullC);
+        t::Fixture& many = fixture({3}, std::nullopt, kManySets, kFullC);
         const auto T = [&](t::Fixture& f) { return static_cast<std::uint64_t>(state(f).pooled(0).logical_shape()[2]); };
+        REQUIRE(state(one).S() == kFullC);
+        REQUIRE(state(many).S() == kFullC);
         REQUIRE(state(many).sets() == kManySets);
         const std::uint32_t whole_rows = q::qsa_score_rows(t::kChunkR, T(one));
         const std::uint32_t B = q::qsa_score_rows(t::kChunkR, T(many));
@@ -2818,7 +2825,7 @@ TEST_SUITE("full") {
     }
 
     TEST_CASE("qsa: s1 layer 3 F1 at Precision{} (bf16 activations): printed only, every value finite") {
-        qsa_case(fixture({3}, q::Precision{}), "s1", 3, schedule("s1", 0), {96, 99, 104}, false);
+        qsa_case(fixture({3}, q::Precision{}, 1, 131'072), "s1", 3, schedule("s1", 0), {96, 99, 104}, false);
     }
 
     // QSA/BREADTH: every QSA layer × {s1 F1, s1 F2, l1 from state/2048}, one fixture per KV format at C 131,072.
