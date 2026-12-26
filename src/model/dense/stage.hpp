@@ -147,7 +147,8 @@ public:
         const ttnn::Tensor* weight,
         tt::tt_metal::MathFidelity,
         ttnn::DataType out,
-        ttnn::DataType in0);
+        ttnn::DataType in0,
+        bool qsa_unpacked = false);
 
     // The output's width for a weight of N columns: N, or the DRAM-sharded plan's padded N.
     std::uint32_t width(std::uint32_t n) const;

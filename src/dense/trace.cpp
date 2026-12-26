@@ -28,8 +28,7 @@ std::size_t index(SegmentId id) {
         case SegmentId::Kind::B: return (std::size_t{2} * static_cast<std::size_t>(id.layer)) + 1;
         case SegmentId::Kind::H: return std::size_t{2} * static_cast<std::size_t>(id.layer);  // layer: the count
         case SegmentId::Kind::AB:
-        case SegmentId::Kind::U_L0:
-        case SegmentId::Kind::U_rest: return 0;
+        case SegmentId::Kind::U: return 0;
     }
     return 0;
 }
@@ -44,8 +43,7 @@ std::string name(SegmentId id) {
         case SegmentId::Kind::H: return id.variant == 0 ? "H" : "Hv" + std::to_string(id.variant);
         case SegmentId::Kind::AB:
             return "AB_" + std::to_string(id.layer) + (id.variant <= 1 ? "" : "v" + std::to_string(id.variant));
-        case SegmentId::Kind::U_L0: return "U_L0";
-        case SegmentId::Kind::U_rest: return id.variant == 0 ? "U_rest" : "U_restv" + std::to_string(id.variant);
+        case SegmentId::Kind::U: return id.variant == 0 ? "U" : "Uv" + std::to_string(id.variant);
         case SegmentId::Kind::D_A: return "D_A";
         case SegmentId::Kind::D_B: return "D_B" + (id.variant == 0 ? std::string() : "v" + std::to_string(id.variant));
         case SegmentId::Kind::D_H: return "D_H";
@@ -133,10 +131,9 @@ std::vector<SegmentId> capture_order(
         }
     }
     if (unified) {
-        order.push_back({.kind = SegmentId::Kind::U_L0, .layer = 0});
-        order.push_back({.kind = SegmentId::Kind::U_rest, .layer = layers, .variant = 0});
+        order.push_back({.kind = SegmentId::Kind::U, .layer = layers, .variant = 0});
         if (h_variants > 1) {
-            order.push_back({.kind = SegmentId::Kind::U_rest, .layer = layers, .variant = 1});
+            order.push_back({.kind = SegmentId::Kind::U, .layer = layers, .variant = 1});
         }
     }
     if (!drafter_b_variants.empty()) {
@@ -191,8 +188,7 @@ void Traces::release_all() noexcept {
     b_ids_.clear();
     h_ids_ = {};
     ab_ids_.clear();
-    u_l0_.reset();
-    u_rest_ids_ = {};
+    u_ids_ = {};
     drafter_a_.reset();
     drafter_b_.clear();
     drafter_h_.reset();
@@ -306,8 +302,7 @@ void Traces::keep(SegmentId id, ttnn::MeshTraceId trace_id) {
             slots[v] = trace_id;
             return;
         }
-        case SegmentId::Kind::U_L0: u_l0_ = trace_id; return;
-        case SegmentId::Kind::U_rest: u_rest_ids_.at(static_cast<std::size_t>(id.variant)) = trace_id; return;
+        case SegmentId::Kind::U: u_ids_.at(static_cast<std::size_t>(id.variant)) = trace_id; return;
         case SegmentId::Kind::D_A: drafter_a_ = trace_id; return;
         case SegmentId::Kind::D_B: {
             const auto v = static_cast<std::size_t>(id.variant);
@@ -350,10 +345,9 @@ std::optional<ttnn::MeshTraceId> Traces::lookup(SegmentId id) const {
                 }
             }
             return std::nullopt;
-        case SegmentId::Kind::U_L0: return id.variant == 0 ? u_l0_ : std::nullopt;
-        case SegmentId::Kind::U_rest:
-            if (id.variant >= 0 && static_cast<std::size_t>(id.variant) < u_rest_ids_.size()) {
-                return u_rest_ids_[static_cast<std::size_t>(id.variant)];
+        case SegmentId::Kind::U:
+            if (id.layer == layers_ && id.variant >= 0 && static_cast<std::size_t>(id.variant) < u_ids_.size()) {
+                return u_ids_[static_cast<std::size_t>(id.variant)];
             }
             return std::nullopt;
         case SegmentId::Kind::D_A: return id.variant == 0 ? drafter_a_ : std::nullopt;

@@ -144,10 +144,11 @@ const std::vector<KeyDef>& engine_keys() {
         // PERF § 6C shortlist + exact FP32 CPU rescore (Numeric, default off): uploads lm_head as bfp8_b or bfp4_b
         // and rescores top-64 candidates on CPU against a host BF16 lm_head copy.
         {"qwen4.head.shortlist_rescore", Kind::enumeration, "off", 0, 0, {"off", "bfp8", "bfp4"}},
-        // Dense plan policy (015-QW4-PERF/WEIGHTS/DENSE-PLAN): dense_stream defaults on for supported standalone
-        // projections; other controls default off/empty and record unavailable requests as fallback with their reason.
+        // Dense plan policy (015-QW4-PERF/WEIGHTS/DENSE-PLAN, INTEGRATION/UNIFIED-TRACE-RETUNE): dense_stream and
+        // dense_reordered (Reordered whole-K / 16-core L1-input mixer & PLE kv_proj) default on; lossy controls
+        // default off/empty and record unavailable requests as fallback with their reason.
         {"qwen4.dense_stream", Kind::boolean, true},
-        {"qwen4.dense_reordered", Kind::boolean, false},
+        {"qwen4.dense_reordered", Kind::boolean, true},
         {"qwen4.dense_auto_bfp8", Kind::boolean, true},
         {"qwen4.dense_q8_codes", Kind::boolean, false},
         {"qwen4.dense_lossy", Kind::lossy_families, ""},
@@ -351,6 +352,17 @@ CpuDefaults cpu_defaults(const CpuTopology& topology) {
         if (smt) {
             std::erase_if(
                 aux, [&](int cpu) { return std::find(service.begin(), service.end(), cpu) != service.end(); });
+            // Over 8 cores, host.cpus takes core 1's sibling so service has only 1 CPU; give Engram's 4 decode
+            // readers 3 more SMT sibling CPUs from aux (disjoint from step_cpu and host.cpus) so the 1-trace U
+            // pre-launch Engram lookup runs in parallel instead of serializing on one CPU.
+            if (cores.size() > 8 && engram.size() < 4) {
+                for (const int cpu : aux) {
+                    if (engram.size() >= 4) {
+                        break;
+                    }
+                    engram.push_back(cpu);
+                }
+            }
         }
     }
     return {step, format_cpu_list(host), format_cpu_list(aux), format_cpu_list(engram), format_cpu_list(service)};

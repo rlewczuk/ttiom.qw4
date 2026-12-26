@@ -198,9 +198,9 @@ std::unique_ptr<FastStack> open_stack(const StackSpec& spec) {
         if (spec.kind == PlacementKind::mixed) {
             CHECK(stats.bytes.size() == 85);
         } else if (spec.kind == PlacementKind::all_hot && spec.sessions == 1 && spec.verify_rows == 0) {
-            // Spec 3 (Drafter with drafter_fill) adds D_A, D_Bv1, D_H and D_F to the 125 backbone/fallback captures.
+            // Spec 3 (Drafter with drafter_fill) adds D_A, D_Bv1, D_H and D_F to the 124 backbone/fallback captures.
             const std::size_t drafter_segments = spec.drafter ? (spec.drafter_fill ? 4U : 3U) : 0U;
-            CHECK(stats.bytes.size() == 125 + drafter_segments);
+            CHECK(stats.bytes.size() == 124 + drafter_segments);
         }
         // AC6: 1.5x allocated is at most 90 MiB at spec 0 and 150 MiB at spec 3 (within the 256 MiB region).
         if (spec.kind == PlacementKind::all_hot && spec.sessions == 1 && spec.verify_rows == 0) {
@@ -322,8 +322,8 @@ DecodeRecord run_decode(
             CHECK(ttiom::dense::testing::demb_enabled(stack));
             CHECK(
                 ttiom::dense::testing::last_step_sequence(stack) ==
-                (last_none ? std::vector<std::string>{"U_L0", "engram.upload(1)", "U_rest"}
-                           : std::vector<std::string>{"U_L0", "engram.upload(1)", "U_restv1"}));
+                (last_none ? std::vector<std::string>{"engram.upload(1)", "U"}
+                           : std::vector<std::string>{"engram.upload(1)", "Uv1"}));
             if (i == 0 || i == steps - 1) {
                 std::vector<std::uint32_t> want_pos(32, 0U);
                 want_pos[0] = static_cast<std::uint32_t>(base_pos + i);
@@ -336,6 +336,7 @@ DecodeRecord run_decode(
                 const ttiom::perf::Totals tot = greedy_bd.totals();
                 CHECK(tot.class_writes[static_cast<std::size_t>(ttiom::perf::Write::e0)] == 0U);
                 CHECK(tot.class_writes[static_cast<std::size_t>(ttiom::perf::Write::l2)] == 0U);
+                CHECK(tot.replays == 1U);
                 CHECK(tot.readbacks == 1U);  // 1 blocking token readback, 0 staging readbacks
                 ttiom::dense::testing::set_breakdown(stack, nullptr);
             }
@@ -403,7 +404,7 @@ TEST_CASE("qwen4_fast_path_8k") {
         REQUIRE(got.profile[static_cast<std::size_t>(l)].size() == static_cast<std::size_t>(kExperts));
         CHECK(got.profile[static_cast<std::size_t>(l)] == ref.profile[static_cast<std::size_t>(l)]);
     }
-    // Non-verify unified decode: 256 greedy tokens bitwise, U_L0 / U_restv1 sequence, L1 handoff.
+    // Non-verify unified decode: 256 greedy tokens bitwise, single Uv1 trace, L1 handoff.
     const StackSpec unver_spec{
         .context_length = 131'072, .chunk_tokens = kChunk, .fast_path = true, .verify = false, .head_none_last = true};
     const DecodeRecord unver = run_decode(unver_spec, prompt, kGreedyTokens + 1, kGreedyTokens, &ref);
@@ -429,7 +430,7 @@ TEST_CASE("qwen4_fast_path_256k") {
             CHECK(got.sampled[ui] == ref.sampled[ui]);
         }
     }
-    // Non-verify unified decode: 256 greedy tokens bitwise at 256K, sequence U_L0 / U_restv1.
+    // Non-verify unified decode: 256 greedy tokens bitwise at 256K, single Uv1 trace.
     const StackSpec unver_spec{
         .context_length = 262'144, .chunk_tokens = kChunk, .fast_path = true, .verify = false, .head_none_last = true};
     const DecodeRecord unver = run_decode(unver_spec, prompt, kGreedyTokens + 1, kGreedyTokens, &ref);
@@ -501,7 +502,7 @@ TEST_CASE("qwen4_fast_path_mixed") {
                     CHECK(pos("AB_7") != seq.end());
                     CHECK(pos("AB_2") == seq.end());
                     CHECK(pos("AB_6") == seq.end());
-                    CHECK(pos("U_L0") == seq.end());
+                    CHECK(pos("U") == seq.end());
                     CHECK(pos("A_2") < pos("B_2v1"));
                     CHECK(pos("B_2v1") < pos("AB_3"));
                     CHECK(pos("AB_4") < pos("A_5"));
@@ -512,7 +513,7 @@ TEST_CASE("qwen4_fast_path_mixed") {
                     CHECK_FALSE(ttiom::dense::testing::has_trace(
                         stack, {.kind = ttiom::dense::SegmentId::Kind::AB, .layer = 2, .variant = 1}));
                     CHECK_FALSE(ttiom::dense::testing::has_trace(
-                        stack, {.kind = ttiom::dense::SegmentId::Kind::U_L0, .layer = 0}));
+                        stack, {.kind = ttiom::dense::SegmentId::Kind::U, .layer = kLayers}));
                 }
             }
         }
@@ -582,20 +583,19 @@ TEST_CASE("qwen4_fast_path_mixed") {
 
 TEST_CASE("qwen4_fast_path_drafter") {
     // Plan step 5 / AC6: spec 3 (Drafter with drafter_fill) + moe.fast_path=true captures the full inventory:
-    // 125 backbone/fallback segments + Drafter D_A, D_Bv1, D_H, D_F = 129, with 1.5x allocated <= 150 MiB within the
+    // 124 backbone/fallback segments + Drafter D_A, D_Bv1, D_H, D_F = 128, with 1.5x allocated <= 150 MiB within the
     // 256 MiB region. open_stack prints the inventory and asserts the count and both bounds.
     const StackSpec spec{.fast_path = true, .drafter = true, .drafter_fill = true};
     auto fs = open_stack(spec);
     const ttiom::dense::TraceStats& stats = fs->full->traces();
     CHECK(stats.region_bytes == (std::size_t{256} << 20));
-    CHECK(stats.bytes.size() == 129);
+    CHECK(stats.bytes.size() == 128);
     std::size_t ab = 0, unified = 0, drafter = 0;
     for (const auto& [id, bytes] : stats.bytes) {
         CHECK(bytes > 0);
         switch (id.kind) {
             case ttiom::dense::SegmentId::Kind::AB: ++ab; break;
-            case ttiom::dense::SegmentId::Kind::U_L0:
-            case ttiom::dense::SegmentId::Kind::U_rest: ++unified; break;
+            case ttiom::dense::SegmentId::Kind::U: ++unified; break;
             case ttiom::dense::SegmentId::Kind::D_A:
             case ttiom::dense::SegmentId::Kind::D_B:
             case ttiom::dense::SegmentId::Kind::D_H:
@@ -604,7 +604,7 @@ TEST_CASE("qwen4_fast_path_drafter") {
         }
     }
     CHECK(ab == 40);
-    CHECK(unified == 3);
+    CHECK(unified == 2);
     CHECK(drafter == 4);
     CHECK(3 * stats.total_bytes <= 2 * stats.region_bytes);
 }
@@ -691,7 +691,7 @@ TEST_CASE("qwen4_fast_path_ud") {
 
 TEST_CASE("qwen4_fast_path_demb_dpos") {
     // 1. Constrained DRAM reserve triggers DEMB host fallback with 0 displaced Expert Cache slots, while Q4_DPOS stays
-    //    active on U_L0.
+    //    active on U.
     {
         const StackSpec spec{
             .context_length = 8'192,
@@ -711,9 +711,7 @@ TEST_CASE("qwen4_fast_path_demb_dpos") {
         fs->kit->step().end_prompt(0);
         const std::array<std::int32_t, 1> tok{t::token(4, 0)};
         stack.run(Step{.mode = Mode::Decode, .tokens = tok, .start_pos = 16, .logits = Logits::None});
-        CHECK(
-            ttiom::dense::testing::last_step_sequence(stack) ==
-            std::vector<std::string>{"U_L0", "engram.upload(1)", "U_rest"});
+        CHECK(ttiom::dense::testing::last_step_sequence(stack) == std::vector<std::string>{"engram.upload(1)", "U"});
         std::vector<std::uint32_t> want_pos(32, 0U);
         want_pos[0] = 16U;
         CHECK(ttiom::dense::testing::read_device_positions(stack) == want_pos);

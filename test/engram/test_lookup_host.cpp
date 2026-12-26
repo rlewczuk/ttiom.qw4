@@ -575,8 +575,95 @@ TEST_CASE("LOOKUP: reads refuse an id outside the table") {
     const int layer = kPleLayer;
     const std::vector<std::uint32_t> ids{0, static_cast<std::uint32_t>(kTableRows)};
     std::vector<std::byte> out(ids.size() * kRowBytes);
-    CHECK_THROWS_AS(reader.read(layer, ids, Path::Batch, out), std::out_of_range);
-    CHECK(reader.read(layer, std::span(ids).first(1), Path::Batch, std::span(out).first(kRowBytes)) == 1);
+    for (const Path path : {Path::Decode, Path::Batch}) {
+        INFO((path == Path::Decode ? "decode" : "batch"));
+        CHECK_THROWS_AS(reader.read(layer, ids, path, out), std::out_of_range);
+        CHECK(reader.read(layer, std::span(ids).first(1), path, std::span(out).first(kRowBytes)) == 1);
+    }
+}
+
+TEST_CASE("LOOKUP: Path::Decode multi-row, duplicates, multi-slot, and zero allocations") {
+    RowReader reader(synthetic(), Config{});
+    reader.reserve(128);
+    const int layer = kPleLayer;
+    const auto& table = table_rows(layer);
+
+    // Exercise <= 64 distinct (io_uring path) with duplicates and > 64 distinct (pool fallback).
+    for (const std::size_t n : {std::size_t{16}, std::size_t{64}, std::size_t{80}}) {
+        INFO("n=" << n);
+        std::vector<std::uint32_t> ids = random_ids(layer, n, 200 + static_cast<unsigned>(n));
+        if (n >= 4) {
+            ids[1] = ids[0];
+            ids[n - 1] = ids[2];
+        }
+        const std::size_t want_distinct = distinct(ids);
+        std::vector<bfloat16> bf16_out(n * kRowValues);
+        std::vector<std::byte> raw_out(n * kRowBytes);
+
+        // Warm once, then verify zero heap allocations in issue + wait.
+        CHECK(reader.issue(0, layer, ids, Path::Decode, bf16_out) == want_distinct);
+        CHECK(reader.wait(0) == want_distinct);
+        CHECK(same_bits(bf16_out, expected_rows(layer, ids)));
+
+        ttiom::test::host::start_counting_allocations();
+        const std::size_t d_bf16 = reader.issue(0, layer, ids, Path::Decode, bf16_out);
+        const std::size_t w_bf16 = reader.wait(0);
+        const std::size_t d_raw = reader.issue(0, layer, ids, Path::Decode, raw_out);
+        const std::size_t w_raw = reader.wait(0);
+        const std::size_t allocs = ttiom::test::host::stop_counting_allocations();
+        CHECK(allocs == 0);
+        CHECK(d_bf16 == want_distinct);
+        CHECK(w_bf16 == want_distinct);
+        CHECK(d_raw == want_distinct);
+        CHECK(w_raw == want_distinct);
+        CHECK(same_bits(bf16_out, expected_rows(layer, ids)));
+        for (std::size_t i = 0; i < n; ++i) {
+            CHECK(
+                std::memcmp(
+                    raw_out.data() + i * kRowBytes, table.data() + std::size_t{ids[i]} * kRowBytes, kRowBytes) == 0);
+        }
+    }
+
+    // Two Decode slots in flight simultaneously, waited out of order.
+    const auto ids0 = random_ids(layer, 16, 301);
+    const auto ids1 = random_ids(layer, 16, 302);
+    std::vector<bfloat16> out0(ids0.size() * kRowValues);
+    std::vector<bfloat16> out1(ids1.size() * kRowValues);
+    CHECK(reader.issue(0, layer, ids0, Path::Decode, out0) == distinct(ids0));
+    CHECK(reader.issue(1, layer, ids1, Path::Decode, out1) == distinct(ids1));
+    CHECK(reader.wait(1) == distinct(ids1));
+    CHECK(reader.wait(0) == distinct(ids0));
+    CHECK(same_bits(out0, expected_rows(layer, ids0)));
+    CHECK(same_bits(out1, expected_rows(layer, ids1)));
+}
+
+TEST_CASE("LOOKUP: Path::Decode truncated file reports short read and recovers") {
+    TempDir tmp("trunc_decode");
+    const auto copy = tmp.path / "model.gguf";
+    std::filesystem::copy_file(synthetic_fixture().gguf_path, copy, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::permissions(copy, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+    const auto original = std::filesystem::file_size(copy);
+    const GgufSet file(copy);
+    RowReader reader(file, Config{});
+    const int layer = kPleLayer;
+    const auto ids = random_ids(layer, 16, 401);
+    const std::uint32_t top = *std::max_element(ids.begin(), ids.end());
+    const auto found = file.find("per_layer_token_embd.weight");
+    REQUIRE(found.has_value());
+    // Cut halfway through the highest row so we exercise partial/short read handling on Path::Decode.
+    const auto cut = found->info->offset + std::uint64_t{top} * kRowBytes + (kRowBytes / 2);
+    std::filesystem::resize_file(copy, cut);
+
+    std::vector<bfloat16> out(ids.size() * kRowValues);
+    reader.issue(0, layer, ids, Path::Decode, out);
+    CHECK(throws_naming<std::runtime_error>([&] { (void)reader.wait(0); }, "short read"));
+
+    // Restoring the file lets the same reader slot succeed cleanly on the next Decode read.
+    std::filesystem::copy_file(synthetic_fixture().gguf_path, copy, std::filesystem::copy_options::overwrite_existing);
+    REQUIRE(std::filesystem::file_size(copy) == original);
+    CHECK(reader.issue(0, layer, ids, Path::Decode, out) == distinct(ids));
+    CHECK(reader.wait(0) == distinct(ids));
+    CHECK(same_bits(out, expected_rows(layer, ids)));
 }
 
 TEST_CASE("LOOKUP: rows by mode") {

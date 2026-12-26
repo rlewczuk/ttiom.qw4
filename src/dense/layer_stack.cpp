@@ -191,6 +191,7 @@ struct Runtime {
     std::vector<std::string> step_sequence;   // last run's segment names and Engram upload markers
     std::function<void(int)> segment_b_hook;  // test-only: before segment_b_shared on overlapped chunk steps
     std::vector<Step> chunk_steps;  // a sweep's chunk steps for its program's tables: views of its Step, that call only
+    std::vector<std::uint8_t> fast_layers;  // per-step scratch in run(): avoids heap alloc on pre-U critical path
     class DrafterImpl;
     std::unique_ptr<models::qwen4::DrafterProgram> drafter_program;
     std::unique_ptr<models::qwen4::DrafterPrefill> drafter_prefill;
@@ -470,7 +471,7 @@ void Runtime::capture() {
     }
     // Structural support for the fused captures: enabled fast path, usable device bindings and compact bucket `v`.
     // AB_L(v) is captured for reachable decode buckets where layer L and its predecessor are structurally fast at v;
-    // the 1-row unified pieces where all layers are fast at v=1 and every configured Engram layer is layer 1 or absent.
+    // the 1-row unified trace U where all layers are fast at v=1.
     const int n_layers = moe_shape.backbone_layers;
     std::vector<int> ab_buckets;
     if (config.moe_fast_path) {
@@ -502,8 +503,7 @@ void Runtime::capture() {
                fast_struct[static_cast<std::size_t>(layer)][static_cast<std::size_t>(v)];
     };
     const bool unified_capture =
-        std::all_of(fast_struct.begin(), fast_struct.end(), [](const std::array<bool, 6>& row) { return row[1]; }) &&
-        std::all_of(engram_layers.begin(), engram_layers.end(), [](int layer) { return layer == 1; });
+        std::all_of(fast_struct.begin(), fast_struct.end(), [](const std::array<bool, 6>& row) { return row[1]; });
     traces.capture(
         [&](SegmentId id) {
             if (const auto& obs = testing_capture_observer()) {
@@ -688,15 +688,11 @@ void Runtime::segment(Shape& s, SegmentId id) {
             s.program->segment_ab(id.layer, s.hooks, v);
             break;
         }
-        case SegmentId::Kind::U_L0:
-            s.env.variant = 1;
-            s.env.h_logits = false;
-            s.program->segment_ab(0, s.hooks, 1);
-            break;
-        case SegmentId::Kind::U_rest: {
+        case SegmentId::Kind::U: {
             const int h_variant = id.variant;
             s.env.variant = 1;
-            for (int layer = 1; layer < moe_shape.backbone_layers; ++layer) {
+            s.env.h_logits = false;
+            for (int layer = 0; layer < moe_shape.backbone_layers; ++layer) {
                 s.program->segment_ab(layer, s.hooks, 1);
             }
             s.program->ffn_tail_fast_last(s.hooks);
@@ -751,25 +747,21 @@ void Runtime::run(const Step& step) {
     }
     const bool decode_fast_shape = R == kDecodeRows && all_decode_or_verify;
     const int fast_variant = decode_fast_shape ? fast_path_variant(rows) : 1;
-    std::vector<bool> fast_layers(static_cast<std::size_t>(n_layers), false);
+    fast_layers.assign(static_cast<std::size_t>(n_layers), 0);
     if (decode_fast_shape && sink == nullptr && config.moe_fast_path) {
         for (int layer = 0; layer < n_layers; ++layer) {
             fast_layers[static_cast<std::size_t>(layer)] =
-                moe.is_fast_path(layer) && moe.fast_path_bindings(layer, fast_variant).has_value();
+                (moe.is_fast_path(layer) && moe.fast_path_bindings(layer, fast_variant).has_value()) ? 1U : 0U;
         }
     }
     const int h_variant = (R == kDecodeRows && (step.logits != Logits::None || step.head_logits)) ? 1 : 0;
-    const bool all_fast = std::all_of(fast_layers.begin(), fast_layers.end(), [](bool v) { return v; });
-    const bool engram_at_most_1 =
-        std::all_of(engram_layers.begin(), engram_layers.end(), [](int layer) { return layer == 1; });
-    const SegmentId u_l0{.kind = SegmentId::Kind::U_L0, .layer = 0};
-    const SegmentId u_rest{.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = h_variant};
+    const bool all_fast = std::all_of(fast_layers.begin(), fast_layers.end(), [](std::uint8_t v) { return v != 0; });
+    const SegmentId u{.kind = SegmentId::Kind::U, .layer = n_layers, .variant = h_variant};
     const SegmentId ab0{.kind = SegmentId::Kind::AB, .layer = 0, .variant = fast_variant};
     const bool unified = rows == 1 && rows <= R && replay && sink == nullptr && config.moe_fast_path &&
-                         !config.moe_fast_path_verify && all_fast && engram_at_most_1 && traces.has(u_l0) &&
-                         traces.has(u_rest);
+                         !config.moe_fast_path_verify && all_fast && traces.has(u);
     const bool ab0_replay = rows <= R && !unified && replay && sink == nullptr && config.moe_fast_path &&
-                            !config.moe_fast_path_verify && fast_layers[0] && traces.has(ab0);
+                            !config.moe_fast_path_verify && fast_layers[0] != 0 && traces.has(ab0);
     const bool layer0_fast_replay = unified || ab0_replay;
     const bool use_demb = layer0_fast_replay && device_embedding != nullptr;
     const bool use_dpos = layer0_fast_replay && rows == 1;
@@ -822,15 +814,16 @@ void Runtime::run(const Step& step) {
             !replay && R > kDecodeRows && !sync_segments && s.scores.has_value() && rows >= kScoresReadRows;
         std::uint64_t fast_layers_mask = 0;
         if (unified) {
-            run_segment(s, u_l0, replay);
+            if (engram != nullptr) {
+                for (const int layer : engram_layers) {
+                    engram->upload(step, layer);
+                    record_upload(layer);
+                }
+            }
+            run_segment(s, u, replay);
             if (use_dpos) {
                 dpos_state.record(step_session, step_pos);
             }
-            if (engram != nullptr && engram_layer(1)) {
-                engram->upload(step, 1);
-                record_upload(1);
-            }
-            run_segment(s, u_rest, replay);
             for (int layer = 0; layer < n_layers; ++layer) {
                 fast_layers_mask |= std::uint64_t{1} << layer;
                 moe.device_routed(layer);
@@ -838,8 +831,8 @@ void Runtime::run(const Step& step) {
             perf::mark(bd, n_layers - 1, perf::Event::a_next_enqueued);
         }
         for (int layer = 0; !unified && layer < n_layers; ++layer) {
-            bool fast = fast_layers[static_cast<std::size_t>(layer)];
-            const bool prev_fast = layer == 0 || fast_layers[static_cast<std::size_t>(layer - 1)];
+            bool fast = fast_layers[static_cast<std::size_t>(layer)] != 0;
+            const bool prev_fast = layer == 0 || fast_layers[static_cast<std::size_t>(layer - 1)] != 0;
             const SegmentId ab{.kind = SegmentId::Kind::AB, .layer = layer, .variant = fast_variant};
             if (fast && replay && !config.moe_fast_path_verify && prev_fast && traces.has(ab)) {
                 fast_layers_mask |= std::uint64_t{1} << layer;
@@ -863,7 +856,7 @@ void Runtime::run(const Step& step) {
             const bool eager_multi_row_fast = fast && rows > 1 && (!replay || config.moe_fast_path_verify);
             if (fast && rows > 1 && !eager_multi_row_fast) {
                 fast = false;
-                fast_layers[static_cast<std::size_t>(layer)] = false;
+                fast_layers[static_cast<std::size_t>(layer)] = 0;
             }
             if (engram_layer(layer)) {
                 engram->upload(step, layer);
@@ -1019,11 +1012,9 @@ void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
     if (recording_sequence) {
         step_sequence.push_back(name(id));
     }
-    if (id.kind == SegmentId::Kind::H || id.kind == SegmentId::Kind::U_rest) {
+    if (id.kind == SegmentId::Kind::H || id.kind == SegmentId::Kind::U) {
         s.env.variant = id.variant;
         s.env.h_logits = (id.variant == 1);
-    } else if (id.kind == SegmentId::Kind::U_L0) {
-        s.env.h_logits = false;
     }
     perf::Breakdown* bd = config.breakdown;
     const bool sync_segments = bd != nullptr && bd->sync_segments();
@@ -1658,15 +1649,19 @@ std::vector<int32_t> LayerStack::sample(std::span<const RowSample> entries) {
     const auto rows = static_cast<int>(r.last_step.tokens.size());
     const int h_row = r.last_first_row + r.last_shape->program->head_row();
     const SampleReads reads = plan_sample_reads(entries, rows, h_row, r.last_shape->R != kDecodeRows);
-    {
+    // When HeadStage::sample issues a blocking copy_to_host on CQ0 (record or argmax readback), CQ0 FIFO order
+    // already lands U and any preceding non-blocking copy_picks_out in one round-trip without a redundant Finish(cq0).
+    const bool head_reads_cq0 =
+        !entries.empty() && (reads.record_count > 0 || reads.ids_from != SampleReads::From::none);
+    if (!head_reads_cq0) {
         const perf::Scope wait(r.config.breakdown, perf::Part::device_h);
         tt::tt_metal::distributed::Finish(r.device.mesh_command_queue(0));
     }
-    r.moe.cq0_finished();
     std::vector<int32_t> out(entries.size());
     if (!entries.empty()) {
         r.last_shape->program->head().sample(entries, reads, out);
     }
+    r.moe.cq0_finished();
     return out;
 }
 

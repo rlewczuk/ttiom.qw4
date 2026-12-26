@@ -2053,7 +2053,12 @@ TEST_SUITE("stage") {
         for (const std::string mode : {"gates,norm", "proj,gates,norm"}) {
             CAPTURE(mode);
             t::Fixture& f_stream = t::Fixture::get(
-                {.layers = {kLayer}, .top = false, .sessions = 1, .gdn_fuse = mode, .dense_stream = true});
+                {.layers = {kLayer},
+                 .top = false,
+                 .sessions = 1,
+                 .gdn_fuse = mode,
+                 .dense_stream = true,
+                 .dense_reordered = false});
             t::Fixture& f_legacy = t::Fixture::get(
                 {.layers = {kLayer}, .top = false, .sessions = 1, .gdn_fuse = mode, .dense_stream = false});
 

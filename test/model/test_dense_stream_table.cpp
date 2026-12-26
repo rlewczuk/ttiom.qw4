@@ -428,7 +428,17 @@ TEST_SUITE("host") {
                 const auto r = dense_stream_lookup(dev, k);
                 REQUIRE(r);
                 REQUIRE(r->exact);
-                CHECK_FALSE(r->reordered);
+                if (k.k == 4096U) {
+                    REQUIRE(r->reordered);
+                    CHECK(r->reordered->k_order == ttiom::dense::KOrder::Reordered);
+                    CHECK(r->reordered->config.schedule == DenseStreamSchedule::Default);
+                    CHECK(r->reordered->config.accum_k_block == 0U);
+                    CHECK(r->reordered->config.cores_per_bank == 2U);
+                    CHECK(r->reordered->config.blk_k == 32U);
+                    CHECK(r->reordered->config.use_trid_ring);
+                } else {
+                    CHECK_FALSE(r->reordered);
+                }
                 CHECK(r->exact->config.schedule == k.schedule);
                 CHECK(r->exact->config.accum_k_block == k.legacy_k_block);
                 CHECK(r->exact->config.m_live == rows);

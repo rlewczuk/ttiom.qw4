@@ -274,7 +274,7 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
 }
 
 // --segments: "all"; "layers=0,2,20" (A_L and B_L of those layers, then H); or a list of A_<L>, B_<L>, AB_<L>, H,
-// U_L0, U_rest[v0|v1], A_*, B_*, AB_*. In segment_order(n_layers), each once.
+// U[v0|v1], A_*, B_*, AB_*. In segment_order(n_layers), each once.
 std::vector<SegmentId> parse_segments(std::string_view text) {
     const auto layer_of = [&](std::string_view s) {
         int L = -1;
@@ -316,9 +316,8 @@ std::vector<SegmentId> parse_segments(std::string_view text) {
             add(id);
         }
         add_layers(SegmentId::Kind::AB, 1);
-        add({.kind = SegmentId::Kind::U_L0, .layer = 0});
-        add({.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = 0});
-        add({.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = 1});
+        add({.kind = SegmentId::Kind::U, .layer = n_layers, .variant = 0});
+        add({.kind = SegmentId::Kind::U, .layer = n_layers, .variant = 1});
     } else if (text.starts_with("layers=")) {
         for (const std::string_view s : split(text.substr(7))) {
             const int L = layer_of(s);
@@ -330,12 +329,10 @@ std::vector<SegmentId> parse_segments(std::string_view text) {
         for (const std::string_view s : split(text)) {
             if (s == "H") {
                 add({.kind = SegmentId::Kind::H, .layer = n_layers});
-            } else if (s == "U_L0") {
-                add({.kind = SegmentId::Kind::U_L0, .layer = 0});
-            } else if (s == "U_rest" || s == "U_restv0") {
-                add({.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = 0});
-            } else if (s == "U_restv1") {
-                add({.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = 1});
+            } else if (s == "U" || s == "Uv0") {
+                add({.kind = SegmentId::Kind::U, .layer = n_layers, .variant = 0});
+            } else if (s == "Uv1") {
+                add({.kind = SegmentId::Kind::U, .layer = n_layers, .variant = 1});
             } else if (s.size() > 3 && s.starts_with("AB_")) {
                 if (s.substr(3) == "*") {
                     add_layers(SegmentId::Kind::AB, 1);
@@ -352,7 +349,7 @@ std::vector<SegmentId> parse_segments(std::string_view text) {
             } else {
                 throw std::invalid_argument(
                     "--segments: '" + std::string(s) +
-                    "' is none of A_<layer>, B_<layer>, AB_<layer>, H, U_L0, U_rest[v0|v1], A_*, B_*, AB_*, all, "
+                    "' is none of A_<layer>, B_<layer>, AB_<layer>, H, U[v0|v1], A_*, B_*, AB_*, all, "
                     "layers=…");
             }
         }
@@ -365,15 +362,12 @@ std::vector<SegmentId> parse_segments(std::string_view text) {
     return out;
 }
 
-// The target's kind; "head" for H, the layer-0 kind for U_L0, "backbone" for U_rest.
+// The target's kind; "head" for H, "backbone" for U.
 std::string layer_kind(SegmentId id) {
     if (id.kind == SegmentId::Kind::H) {
         return "head";
     }
-    if (id.kind == SegmentId::Kind::U_L0) {
-        return target->layer_kind(0);
-    }
-    if (id.kind == SegmentId::Kind::U_rest) {
+    if (id.kind == SegmentId::Kind::U) {
         return "backbone";
     }
     return target->layer_kind(id.layer);
@@ -923,26 +917,20 @@ TEST_CASE("segment_profile") {
             segment_entry(at, "AB", false);
         }
     }
-    {
-        const SegmentId at{.kind = SegmentId::Kind::U_L0, .layer = 0};
-        if (ttiom::dense::testing::has_trace(stack, at)) {
-            segment_entry(at, "U", false);
-        }
-    }
     // Variant captures (docs/architecture.md § 6.1): a step replays one of B_L's captures, or the selected
-    // U_rest's head variant.
+    // U's head variant.
     json variants = json::array();
     {
-        const SegmentId u_rest{.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = 0};
-        if (ttiom::dense::testing::has_trace(stack, u_rest)) {
+        const SegmentId u{.kind = SegmentId::Kind::U, .layer = n_layers, .variant = 0};
+        if (ttiom::dense::testing::has_trace(stack, u)) {
             const bool any_u = std::any_of(
-                selected.begin(), selected.end(), [&](SegmentId s) { return s.kind == SegmentId::Kind::U_rest; });
-            segment_entry(u_rest, "U", any_u);
-            const SegmentId at{.kind = SegmentId::Kind::U_rest, .layer = n_layers, .variant = 1};
+                selected.begin(), selected.end(), [&](SegmentId s) { return s.kind == SegmentId::Kind::U; });
+            segment_entry(u, "U", any_u);
+            const SegmentId at{.kind = SegmentId::Kind::U, .layer = n_layers, .variant = 1};
             if (ttiom::dense::testing::has_trace(stack, at)) {
                 variants.push_back(
                     {{"name", ttiom::dense::name(at)},
-                     {"segment", ttiom::dense::name(u_rest)},
+                     {"segment", ttiom::dense::name(u)},
                      {"variant", 1},
                      {"trace_id", *ttiom::dense::testing::trace_id(stack, at)}});
             }
@@ -1150,7 +1138,7 @@ TEST_CASE("segment_profile") {
                 q["mode"] = "replay";
                 q["segment"] = ttiom::dense::name(id);
                 // segment_report composes f"{segment}v{variant}" from a nonzero `variant`; only B_L's base name
-                // lacks its variant, while AB_L and U_restv1 already carry theirs.
+                // lacks its variant, while AB_L and Uv1 already carry theirs.
                 q["variant"] = id.kind == SegmentId::Kind::B ? at.variant : 0;
                 q["wall_ms"] = walls;
                 phases.push_back(q);

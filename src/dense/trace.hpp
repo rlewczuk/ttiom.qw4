@@ -18,13 +18,13 @@
 namespace ttiom::dense {
 
 // One Traced Segment of the 32-row step (docs/architecture.md § 6.1): A_L and B_L per layer, then H, plus the
-// fused Fast-path captures AB_L (layer L, variant >= 1; AB_L for v=1, AB_Lv<v> for v>1), the unified decode pieces
-// U_L0 (layer 0) and U_rest (layer = the count; variant 0 greedy head, 1 logits head), and optional Drafter segments
+// fused Fast-path captures AB_L (layer L, variant >= 1; AB_L for v=1, AB_Lv<v> for v>1), the unified decode trace
+// U (layer = the count; variant 0 greedy head "U", 1 logits head "Uv1"), and optional Drafter segments
 // D_A, D_B (variants 0..n-1), D_H, and (with drafter_fill) D_F.
 struct SegmentId {
-    enum class Kind : std::uint8_t { A, B, H, AB, U_L0, U_rest, D_A, D_B, D_H, D_F } kind;
-    int layer;        // H / U_rest / D_*: the backbone layer count; U_L0: 0
-    int variant = 0;  // B, H, AB (>= 1), U_rest (0/1), and D_B only
+    enum class Kind : std::uint8_t { A, B, H, AB, U, D_A, D_B, D_H, D_F } kind;
+    int layer;        // H / U / D_*: the backbone layer count
+    int variant = 0;  // B, H, AB (>= 1), U (0/1), and D_B only
 };
 
 inline constexpr int kDecodeRows = 32;  // the step shape the segments are traced and replayed at
@@ -35,7 +35,7 @@ std::vector<SegmentId> segment_order(int layers);
 
 // The exact sequence of segments warm-up and Traces::capture run: A_L (and B_L variant 0 if present in b_variants(L))
 // per layer, H (variant 0), then B_L variants > 0 by layer, H variant 1 (when h_variants > 1), the fused captures
-// AB_L (for each variant >= 1 in ab_variants(L)), U_L0 and U_rest (v0, and v1 when h_variants > 1) when `unified` is
+// AB_L (for each variant >= 1 in ab_variants(L)), U (v0, and v1 when h_variants > 1) when `unified` is
 // true, and (when drafter_b_variants is non-empty) D_A, D_B for each listed variant, D_H, and (when drafter_fill) D_F.
 // An empty b_variants defaults to {0} for every layer, preserving segment_order(layers) followed by Hv1; an empty
 // ab_variants and unified false add no fused captures.
@@ -100,8 +100,7 @@ private:
     std::vector<std::vector<std::optional<ttnn::MeshTraceId>>> b_ids_;   // [layers_][variant]
     std::array<std::optional<ttnn::MeshTraceId>, 2> h_ids_{};            // H (0), Hv1 (1)
     std::vector<std::vector<std::optional<ttnn::MeshTraceId>>> ab_ids_;  // [layers_][variant] (variant >= 1)
-    std::optional<ttnn::MeshTraceId> u_l0_;                              // U_L0
-    std::array<std::optional<ttnn::MeshTraceId>, 2> u_rest_ids_{};       // U_rest (0), U_restv1 (1)
+    std::array<std::optional<ttnn::MeshTraceId>, 2> u_ids_{};            // U (0), Uv1 (1)
     std::optional<ttnn::MeshTraceId> drafter_a_;
     std::vector<std::optional<ttnn::MeshTraceId>> drafter_b_;  // [variant]
     std::optional<ttnn::MeshTraceId> drafter_h_;

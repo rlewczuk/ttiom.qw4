@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Delayed-RowSource overlap model test (015-QW4-PERF/OVERLAP/ENGRAM-WIRE): wraps RowSource with a 300 us deadline
-// from begin() enforced in wait(1) on a full 40-layer LayerStack with moe_fast_path=true and engram_fused=true.
-// Measures and prints layer 0's device time (U_L0 + Finish), asserts 300 us < layer0_us, and checks that median
-// step wall over 64 decode steps stays within 2% of the undelayed run.
+// Unified 1-trace Engram model test (015-QW4-PERF/INTEGRATION/UNIFIED-TRACE-RETUNE): verifies on a full 40-layer
+// LayerStack with moe_fast_path=true and engram_fused=true that layer-1 Engram rows are uploaded before the single
+// unified decode trace U (`{"engram.upload(1)", "U"}`, `replays == 1`) and that 1-trace greedy outputs match eager
+// execution bitwise across 16 decode steps.
 
 #include <doctest/doctest.h>
 
@@ -17,11 +17,7 @@
 #include <span>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
-#include <ttnn/operations/trace.hpp>
-
 #include "dense/testing.hpp"
-#include "device_fixture.hpp"
 #include "full_stack.hpp"
 #include "model/dense/args.hpp"
 #include "model/dense/recipe.hpp"
@@ -31,7 +27,7 @@
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/engram/engram.hpp"
-#include "ttiom/engram/lookup.hpp"
+#include "ttiom/perf/breakdown.hpp"
 
 namespace {
 
@@ -41,34 +37,6 @@ namespace q = ttiom::models::qwen4;
 namespace t = ttiom::test::qwen4;
 
 using Clock = std::chrono::steady_clock;
-
-class DelayedRowSource final : public ttiom::engram::RowSource {
-public:
-    DelayedRowSource(const ttiom::GgufSet& gguf, const ttiom::engram::HashPolicy& policy) :
-        lookup_(gguf, policy, ttiom::engram::Config{}) {}
-
-    void set_delay_us(int us) { delay_us_ = us; }
-    void reset(int session) { lookup_.reset(session); }
-
-    void begin(const ttiom::dense::Step& step) override {
-        deadline_ = Clock::now() + std::chrono::microseconds(delay_us_);
-        lookup_.begin(step);
-    }
-
-    std::span<const bfloat16> wait(int layer) override {
-        const std::span<const bfloat16> rows = lookup_.wait(layer);
-        if (delay_us_ > 0) {
-            while (Clock::now() < deadline_) {
-            }
-        }
-        return rows;
-    }
-
-private:
-    ttiom::engram::Lookup lookup_;
-    int delay_us_ = 0;
-    Clock::time_point deadline_{};
-};
 
 double median_of(std::vector<double> v) {
     REQUIRE(!v.empty());
@@ -80,14 +48,13 @@ double median_of(std::vector<double> v) {
 }  // namespace
 
 TEST_SUITE("model") {
-    TEST_CASE("engram overlap: 300 us delayed RowSource keeps 64-step decode median wall within 2% of undelayed") {
-        constexpr int kWarmupSteps = 8;
-        constexpr int kMeasureSteps = 64;
-        constexpr int kDelayUs = 300;
+    TEST_CASE("engram unified 1-trace: upload before U, replays == 1, and bitwise greedy parity with eager") {
+        constexpr int kParitySteps = 16;
+        constexpr int kWarmupSteps = 4;
+        constexpr int kMeasureSteps = 32;
 
         ttiom::test::TempDir tmp;
         std::unique_ptr<moe::MoeStepKit> kit;
-        std::unique_ptr<DelayedRowSource> source;
 
         t::FullStackOptions fo{
             .sessions = 1,
@@ -107,76 +74,73 @@ TEST_SUITE("model") {
             kit = moe::kit_or_skip(model, shape, mo);
             return kit->step();
         };
-        fo.engram = [&](const ttiom::GgufSet& model, const ttiom::engram::HashPolicy& policy) {
-            source = std::make_unique<DelayedRowSource>(model, policy);
-            return std::make_unique<ttiom::engram::EngramStage>(*source, q::kWidth);
-        };
 
         t::FullStack full(fo);
         REQUIRE(kit != nullptr);
-        REQUIRE(source != nullptr);
         kit->step().load_initial_experts(true);
 
-        const ttiom::dense::SegmentId u_l0{.kind = ttiom::dense::SegmentId::Kind::U_L0, .layer = 0};
-        REQUIRE(dense_testing::has_trace(full.stack(), u_l0));
-        const ttnn::MeshTraceId u_l0_id = dense_testing::trace_id(full.stack(), u_l0);
+        constexpr int kLayers = 40;
+        const ttiom::dense::SegmentId u_seg{.kind = ttiom::dense::SegmentId::Kind::U, .layer = kLayers};
+        REQUIRE(dense_testing::has_trace(full.stack(), u_seg));
 
-        const auto run_steps = [&](int delay_us, int warmup, int count) {
-            source->set_delay_us(delay_us);
+        const auto run_parity = [&](bool replay_on) {
+            dense_testing::set_replay(full.stack(), replay_on);
             full.reset(0);
-            source->reset(0);
             std::int32_t tok = 1234;
             const ttiom::dense::Sampling greedy{.temperature = 0.0f};
-            std::vector<double> step_ms;
-            step_ms.reserve(static_cast<std::size_t>(count));
-            for (int i = 0; i < warmup + count; ++i) {
+            std::vector<std::int32_t> out;
+            out.reserve(kParitySteps);
+            ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
+            dense_testing::set_breakdown(full.stack(), &bd);
+            for (int i = 0; i < kParitySteps; ++i) {
                 const std::array<std::int32_t, 1> toks{tok};
-                const ttiom::dense::Step step{
+                const auto before = bd.totals();
+                full.stack().run(ttiom::dense::Step{
                     .mode = ttiom::dense::Mode::Decode,
                     .tokens = toks,
                     .start_pos = i,
-                    .logits = ttiom::dense::Logits::None};
-                const auto t0 = Clock::now();
-                full.stack().run(step);
-                const std::int32_t out_tok = full.stack().sample(greedy, i);
-                const auto t1 = Clock::now();
-                tok = out_tok;
-                if (i == warmup) {
-                    const auto& seq = dense_testing::last_step_sequence(full.stack());
-                    CHECK(seq == std::vector<std::string>{"U_L0", "engram.upload(1)", "U_rest"});
+                    .logits = ttiom::dense::Logits::None});
+                const std::int32_t next = full.stack().sample(greedy, i);
+                const auto delta = bd.totals() - before;
+                if (replay_on) {
+                    CHECK(
+                        dense_testing::last_step_sequence(full.stack()) ==
+                        std::vector<std::string>{"engram.upload(1)", "U"});
+                    CHECK(delta.replays == 1U);
+                    CHECK(delta.readbacks == 1U);
                 }
-                if (i >= warmup) {
-                    step_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-                }
+                out.push_back(next);
+                tok = next;
             }
-            return median_of(std::move(step_ms));
+            dense_testing::set_breakdown(full.stack(), nullptr);
+            return out;
         };
 
-        // Measure layer 0's device time directly (U_L0 replay + Finish).
-        (void)run_steps(0, 2, 2);
-        auto& cq0 = ttiom::test::dense::device().mesh_command_queue(0);
-        tt::tt_metal::distributed::Finish(cq0);
-        std::vector<double> l0_us_samples;
-        l0_us_samples.reserve(16);
-        for (int i = 0; i < 16; ++i) {
+        const std::vector<std::int32_t> eager_tokens = run_parity(false);
+        const std::vector<std::int32_t> unified_tokens = run_parity(true);
+        CHECK(unified_tokens == eager_tokens);
+
+        // Measure warm 1-trace step wall with real Engram upload before U.
+        dense_testing::set_replay(full.stack(), true);
+        full.reset(0);
+        std::int32_t tok = 1234;
+        const ttiom::dense::Sampling greedy{.temperature = 0.0f};
+        std::vector<double> step_ms;
+        step_ms.reserve(kMeasureSteps);
+        for (int i = 0; i < kWarmupSteps + kMeasureSteps; ++i) {
+            const std::array<std::int32_t, 1> toks{tok};
             const auto t0 = Clock::now();
-            ttnn::operations::trace::execute_trace(&ttiom::test::dense::device(), u_l0_id, ttnn::QueueId(0), true);
-            tt::tt_metal::distributed::Finish(cq0);
+            full.stack().run(ttiom::dense::Step{
+                .mode = ttiom::dense::Mode::Decode,
+                .tokens = toks,
+                .start_pos = i,
+                .logits = ttiom::dense::Logits::None});
+            tok = full.stack().sample(greedy, i);
             const auto t1 = Clock::now();
-            l0_us_samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            if (i >= kWarmupSteps) {
+                step_ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            }
         }
-        const double layer0_us = median_of(std::move(l0_us_samples));
-
-        const double undelayed_ms = run_steps(0, kWarmupSteps, kMeasureSteps);
-        const double delayed_ms = run_steps(kDelayUs, kWarmupSteps, kMeasureSteps);
-        const double pct = ((delayed_ms - undelayed_ms) / undelayed_ms) * 100.0;
-
-        std::cout << "engram_overlap: layer0_device_us=" << layer0_us << " us, delay_us=" << kDelayUs
-                  << " us, undelayed_median_ms=" << undelayed_ms << " ms, delayed_median_ms=" << delayed_ms
-                  << " ms, delta=" << pct << "%\n"
-                  << std::flush;
-
-        CHECK(static_cast<double>(kDelayUs) < layer0_us);
-        CHECK(delayed_ms <= undelayed_ms * 1.02);
+        std::cout << "engram_unified_1trace: median_step_ms=" << median_of(std::move(step_ms)) << " ms\n" << std::flush;
     }
 }

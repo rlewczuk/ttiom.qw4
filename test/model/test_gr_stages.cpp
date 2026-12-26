@@ -365,6 +365,7 @@ TEST_CASE(
         .top = false,
         .context_length = 4096,
         .gr_fused = false,
+        .dense_reordered = false,
     });
     REQUIRE(f_exact.config().dense_stream);
     REQUIRE_FALSE(f_exact.config().dense_reordered);

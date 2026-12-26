@@ -115,9 +115,58 @@ struct RowReader::State {
         const Task& task,
         std::span<std::byte> row,
         std::span<float, static_cast<std::size_t>(kRowValues)> scratch) noexcept;
+    void finish_pread(int layer, std::uint32_t id, std::span<std::byte> row, std::size_t got);
+    void emit_row(
+        Job& job,
+        std::size_t pair_begin,
+        std::size_t pair_end,
+        std::span<const std::byte> row,
+        std::span<float, static_cast<std::size_t>(kRowValues)> scratch);
     void worker(Pool& pool, std::size_t index, const cpu_set_t* pin) noexcept;
     void stop_all() noexcept;
 };
+
+void RowReader::State::finish_pread(int layer, std::uint32_t id, std::span<std::byte> row, std::size_t got) {
+    const auto offset = static_cast<off_t>(source.row_offset(layer, id));
+    while (got < row.size()) {
+        const ssize_t n = ::pread(fd, row.data() + got, row.size() - got, offset + static_cast<off_t>(got));
+        const int err = errno;  // before the error text's allocations can change it
+        if (n < 0 && err == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            const std::string where =
+                source.path.string() + ": layer " + std::to_string(layer) + " row " + std::to_string(id) + ": ";
+            throw std::runtime_error(
+                n < 0 ? where + std::generic_category().message(err)
+                      : where + "short read (" + std::to_string(got) + " of " + std::to_string(row.size()) + " B)");
+        }
+        got += static_cast<std::size_t>(n);
+    }
+}
+
+void RowReader::State::emit_row(
+    Job& job,
+    std::size_t pair_begin,
+    std::size_t pair_end,
+    std::span<const std::byte> row,
+    std::span<float, static_cast<std::size_t>(kRowValues)> scratch) {
+    if (auto* raw = std::get_if<std::span<std::byte>>(&job.sink)) {
+        for (std::size_t i = pair_begin; i < pair_end; ++i) {
+            const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
+            std::copy(row.begin(), row.end(), raw->subspan(slot * source.row_bytes).begin());
+        }
+    } else {
+        auto& rows = std::get<std::span<bfloat16>>(job.sink);
+        const std::size_t first_slot = job.pairs[pair_begin] & 0xFFFFFFFFu;
+        const auto first = rows.subspan(first_slot * kRowValues, kRowValues);
+        detail::decode_row(source.type, source.scale, source.has_scale, row, scratch, first);
+        for (std::size_t i = pair_begin + 1; i < pair_end; ++i) {
+            const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
+            std::copy(first.begin(), first.end(), rows.subspan(slot * kRowValues).begin());
+        }
+    }
+}
 
 void RowReader::State::run(
     const Task& task,
@@ -140,40 +189,12 @@ void RowReader::State::run(
         }
         for (std::size_t i = task.begin; i < task.end;) {
             const auto id = static_cast<std::uint32_t>(job.pairs[i] >> 32);
-            const auto offset = static_cast<off_t>(source.row_offset(job.layer, id));
-            std::size_t got = 0;
-            while (got < row.size()) {
-                const ssize_t n = ::pread(fd, row.data() + got, row.size() - got, offset + static_cast<off_t>(got));
-                const int err = errno;  // before the error text's allocations can change it
-                if (n < 0 && err == EINTR) {
-                    continue;
-                }
-                if (n <= 0) {
-                    const std::string where = source.path.string() + ": layer " + std::to_string(job.layer) + " row " +
-                                              std::to_string(id) + ": ";
-                    throw std::runtime_error(
-                        n < 0 ? where + std::generic_category().message(err)
-                              : where + "short read (" + std::to_string(got) + " of " + std::to_string(row.size()) +
-                                    " B)");
-                }
-                got += static_cast<std::size_t>(n);
+            const std::size_t begin = i;
+            while (i < task.end && (job.pairs[i] >> 32) == id) {
+                ++i;
             }
-            // Every slot of this id: the first one decoded, the others copied.
-            const std::size_t first_slot = job.pairs[i] & 0xFFFFFFFFu;
-            if (auto* raw = std::get_if<std::span<std::byte>>(&job.sink)) {
-                for (; i < task.end && (job.pairs[i] >> 32) == id; ++i) {
-                    const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
-                    std::copy(row.begin(), row.end(), raw->subspan(slot * source.row_bytes).begin());
-                }
-            } else {
-                auto& rows = std::get<std::span<bfloat16>>(job.sink);
-                const auto first = rows.subspan(first_slot * kRowValues, kRowValues);
-                detail::decode_row(source.type, source.scale, source.has_scale, row, scratch, first);
-                for (++i; i < task.end && (job.pairs[i] >> 32) == id; ++i) {
-                    const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
-                    std::copy(first.begin(), first.end(), rows.subspan(slot * kRowValues).begin());
-                }
-            }
+            finish_pread(job.layer, id, row, 0);
+            emit_row(job, begin, i, row, scratch);
         }
     } catch (const std::exception& e) {
         const std::lock_guard lock(job.m);
@@ -371,6 +392,16 @@ std::size_t RowReader::wait(int slot) {
         throw std::out_of_range("RowReader::wait: slot " + std::to_string(slot));
     }
     Job& job = state_->jobs[slot];
+    // Brief spin on the decode critical path (1-trace U uploads layer-1 Engram before launch) to avoid the
+    // ~10-20 us futex sleep/wake latency when the 16-row lookup finishes in tens of microseconds.
+    if (job.pending.load(std::memory_order_acquire) > 0) {
+        const std::int64_t spin_until = now_ns() + 200'000;  // 200 us cap
+        while (job.pending.load(std::memory_order_acquire) > 0 && now_ns() < spin_until) {
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#endif
+        }
+    }
     std::unique_lock lock(job.m);
     if (!job.issued) {
         throw std::logic_error("RowReader::wait: slot " + std::to_string(slot) + " was not issued");

@@ -67,8 +67,7 @@ std::vector<std::pair<std::string, int>> device_phases(SegmentId id) {
         case SegmentId::Kind::B: c.emplace_back("moe.hot", id.layer); break;
         case SegmentId::Kind::H: c.emplace_back("moe.combine", kLayers - 1); break;
         case SegmentId::Kind::AB:
-        case SegmentId::Kind::U_L0:
-        case SegmentId::Kind::U_rest:
+        case SegmentId::Kind::U:
         case SegmentId::Kind::D_A:
         case SegmentId::Kind::D_B:
         case SegmentId::Kind::D_H:

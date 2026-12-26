@@ -131,6 +131,7 @@ const GgufUploadPlan& qwen4_plan() {
         opts.dense_stream_device = ttiom::ops::dense_stream_device_info(device());
         opts.precision = qwen4::Precision{};  // identity_recipe opens with Precision{} (bf16)
         opts.policy.stream = Config{}.dense_stream;
+        opts.policy.reordered = Config{}.dense_reordered;
         opts.engram_fused = Config{}.engram_fused;
         opts.shared_expert_bank_order = shared_bank_order_default();
         return qwen4::qwen4_gguf_plan(model(), args, /*engram=*/true, opts);
@@ -1689,7 +1690,7 @@ void run_decode_one(LayerStack& stack, RecordingMoeHook& moe, Recorder& rec, std
 
 }  // namespace
 
-TEST_CASE("Fused captures and unified replay: U_L0, Engram upload, U_rest sequence, both head variants") {
+TEST_CASE("Fused captures and unified replay: Engram upload before single U trace, both head variants") {
     Recorder rec;
     RecordingMoeHook moe(rec);
     RecordingEngramHook engram(rec);
@@ -1705,10 +1706,9 @@ TEST_CASE("Fused captures and unified replay: U_L0, Engram upload, U_rest sequen
         std::vector<int>{},
         false);
     const auto& stats = dense_testing::trace_stats(*stack);
-    CHECK(stats.bytes.size() == 125);
-    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_L0, .layer = 0}));
-    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_rest, .layer = 40}));
-    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_rest, .layer = 40, .variant = 1}));
+    CHECK(stats.bytes.size() == 124);
+    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = 40}));
+    CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = 40, .variant = 1}));
     for (int l : {0, 1, 39}) {
         CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = l, .variant = 1}));
     }
@@ -1721,10 +1721,11 @@ TEST_CASE("Fused captures and unified replay: U_L0, Engram upload, U_rest sequen
     REQUIRE(head != nullptr);
     // Greedy head variant 0.
     {
+        const auto before = bd.totals();
         run_decode_one(*stack, moe, rec, 800, Logits::None);
-        CHECK(
-            dense_testing::last_step_sequence(*stack) ==
-            std::vector<std::string>{"U_L0", "engram.upload(1)", "U_rest"});
+        const auto delta = bd.totals() - before;
+        CHECK(delta.replays == 1U);
+        CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"engram.upload(1)", "U"});
         CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
         CHECK(count_prefix(rec.calls, "moe.device_routed ") == kLayers);
         CHECK(count_prefix(rec.calls, "moe.route ") == 0);
@@ -1736,10 +1737,11 @@ TEST_CASE("Fused captures and unified replay: U_L0, Engram upload, U_rest sequen
     }
     // Logits head variant 1.
     {
+        const auto before = bd.totals();
         run_decode_one(*stack, moe, rec, 801, Logits::Last);
-        CHECK(
-            dense_testing::last_step_sequence(*stack) ==
-            std::vector<std::string>{"U_L0", "engram.upload(1)", "U_restv1"});
+        const auto delta = bd.totals() - before;
+        CHECK(delta.replays == 1U);
+        CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"engram.upload(1)", "Uv1"});
         CHECK(moe.last_fast_mask == ((std::uint64_t{1} << kLayers) - 1));
         CHECK(count_prefix(rec.calls, "moe.route ") == 0);
         CHECK(count_prefix(rec.calls, "moe.cold ") == 0);
@@ -1751,7 +1753,7 @@ TEST_CASE("Fused captures and unified replay: U_L0, Engram upload, U_rest sequen
     stack.reset();
 }
 
-TEST_CASE("Layer-1 capture-split guard: no trace capture spans layers 0 and 1 while Engram is on") {
+TEST_CASE("Unified trace capture spans all 40 layers with Engram uploaded before U") {
     Recorder rec;
     RecordingMoeHook moe(rec);
     RecordingEngramHook engram(rec);
@@ -1804,32 +1806,18 @@ TEST_CASE("Layer-1 capture-split guard: no trace capture spans layers 0 and 1 wh
 
     const auto& stats = dense_testing::trace_stats(*stack);
     REQUIRE(captured_layers.size() == stats.bytes.size());
-    for (const auto& [seg_name, layers] : captured_layers) {
-        CAPTURE(seg_name);
-        const bool has_l0 = std::find(layers.begin(), layers.end(), 0) != layers.end();
-        const bool has_l1 = std::find(layers.begin(), layers.end(), 1) != layers.end();
-        CHECK_FALSE((has_l0 && has_l1));
-    }
 
-    REQUIRE(captured_layers.contains("U_L0"));
-    CHECK(captured_layers.at("U_L0") == std::vector<int>{0});
-    for (const char* rest_name : {"U_rest", "U_restv1"}) {
-        REQUIRE(captured_layers.contains(rest_name));
-        const auto& rest = captured_layers.at(rest_name);
-        CHECK(std::find(rest.begin(), rest.end(), 0) == rest.end());
-        CHECK(std::find(rest.begin(), rest.end(), 1) != rest.end());
+    std::vector<int> all_layers(static_cast<std::size_t>(kLayers));
+    for (int l = 0; l < kLayers; ++l) {
+        all_layers[static_cast<std::size_t>(l)] = l;
+    }
+    for (const char* u_name : {"U", "Uv1"}) {
+        REQUIRE(captured_layers.contains(u_name));
+        CHECK(captured_layers.at(u_name) == all_layers);
     }
 
     run_decode_one(*stack, moe, rec, 805, Logits::None);
-    const auto& seq = dense_testing::last_step_sequence(*stack);
-    const auto it_l0 = std::find(seq.begin(), seq.end(), "U_L0");
-    const auto it_up = std::find(seq.begin(), seq.end(), "engram.upload(1)");
-    const auto it_rest = std::find(seq.begin(), seq.end(), "U_rest");
-    REQUIRE(it_l0 != seq.end());
-    REQUIRE(it_up != seq.end());
-    REQUIRE(it_rest != seq.end());
-    CHECK(it_l0 < it_up);
-    CHECK(it_up < it_rest);
+    CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"engram.upload(1)", "U"});
 }
 TEST_CASE("Mixed fast layers: AB_L gating and host->fast / fast->host transitions") {
     Recorder rec;
@@ -1849,7 +1837,7 @@ TEST_CASE("Mixed fast layers: AB_L gating and host->fast / fast->host transition
     CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 3, .variant = 1}));
     CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 2, .variant = 1}));
     CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 5, .variant = 1}));
-    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_L0, .layer = 0}));
+    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers}));
 
     ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
     dense_testing::set_breakdown(*stack, &bd);
@@ -2011,7 +1999,7 @@ TEST_CASE("All-host: no fused captures, ordinary A/B/H sequence") {
         false);
     CHECK(dense_testing::trace_stats(*stack).bytes.size() == 82);
     CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 1}));
-    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_L0, .layer = 0}));
+    CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers}));
     run_decode_one(*stack, moe, rec, 830, Logits::None);
     std::vector<std::string> want;
     for (int l = 0; l < kLayers; ++l) {
@@ -2083,12 +2071,12 @@ TEST_CASE("DeviceEmbedding: bitwise BF16 gather parity, zero sentinel padding, a
     }
 }
 
-TEST_CASE("DEMB active on U_L0 and AB_0: zero write_e0, bitwise e0 parity, invalid ID rejected, host return") {
+TEST_CASE("DEMB active on U and AB_0: zero write_e0, bitwise e0 parity, invalid ID rejected, host return") {
     const ttiom::dense::EmbeddingTable host_table(model());
     const std::size_t row_bytes = host_table.row_bytes();
     const std::vector<std::byte> zero_row(row_bytes, std::byte{0});
 
-    // 1. All-fast U_L0 path with DEMB enabled.
+    // 1. All-fast U path with DEMB enabled.
     {
         Recorder rec;
         RecordingMoeHook moe(rec);
@@ -2110,13 +2098,13 @@ TEST_CASE("DEMB active on U_L0 and AB_0: zero write_e0, bitwise e0 parity, inval
         ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
         dense_testing::set_breakdown(*stack, &bd);
 
-        // Active DEMB replay on U_L0: 0 write_e0 writes, bitwise e0 match + zero padding.
+        // Active DEMB replay on U: 0 write_e0 writes, bitwise e0 match + zero padding.
         const std::vector<std::int32_t> tok_a{17};
         const auto before_a = bd.totals();
         stack->run(Step{.mode = Mode::Decode, .tokens = tok_a, .start_pos = 0, .logits = Logits::None});
         const auto delta_a = bd.totals() - before_a;
         CHECK(delta_a.class_writes[static_cast<std::size_t>(ttiom::perf::Write::e0)] == 0);
-        CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"U_L0", "U_rest"});
+        CHECK(dense_testing::last_step_sequence(*stack) == std::vector<std::string>{"U"});
         {
             const std::vector<std::byte> got = dense_testing::read_device_e0(*stack);
             std::vector<std::byte> want(row_bytes);
@@ -2217,7 +2205,7 @@ TEST_CASE("DEMB fallback allows Q4_DPOS, and Q4_DPOS tracks positions across all
         return v;
     };
 
-    // Unknown capacity (default nullopt) disables DEMB with a logged reason, while Q4_DPOS stays active on U_L0.
+    // Unknown capacity (default nullopt) disables DEMB with a logged reason, while Q4_DPOS stays active on U.
     Recorder rec;
     RecordingMoeHook moe(rec);
     for (int l = 0; l < kLayers; ++l) {
@@ -2406,7 +2394,7 @@ TEST_CASE("MULTI-ROW: reachable AB_L(variant) captures, bucket dispatch, Verify 
         CHECK_FALSE(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 2}));
         CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 0, .variant = 3}));
         CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::AB, .layer = 39, .variant = 3}));
-        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U_L0, .layer = 0}));
+        CHECK(dense_testing::has_trace(*stack, SegmentId{.kind = SegmentId::Kind::U, .layer = kLayers}));
 
         ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layers = kLayers});
         dense_testing::set_breakdown(*stack, &bd);

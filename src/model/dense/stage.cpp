@@ -182,7 +182,8 @@ WeightMatmul::WeightMatmul(
     const ttnn::Tensor* weight,
     tt::tt_metal::MathFidelity fidelity,
     ttnn::DataType out,
-    ttnn::DataType in0) :
+    ttnn::DataType in0,
+    bool qsa_unpacked) :
     env_(&env),
     name_(name),
     default_fidelity_(dense_fidelity_of(fidelity)),
@@ -284,7 +285,12 @@ WeightMatmul::WeightMatmul(
                     case dense::LayoutKind::BankOrder: {
                         const ops::WeightFormat wf = weight_format_of(p.logical, p.internal_name);
                         const auto site = standalone_dense_stream_site(
-                            name, /*gdn_proj=*/false, env.gdn_fuse.norm, env.gr_fused, env.qsa_fused, env.precision);
+                            name,
+                            /*gdn_proj=*/false,
+                            env.gdn_fuse.norm,
+                            env.gr_fused,
+                            qsa_unpacked ? false : env.qsa_fused,
+                            env.precision);
                         const bool is_shared_expert_weight = name == "mlp.shared_expert.gate_proj.weight" ||
                                                              name == "mlp.shared_expert.up_proj.weight" ||
                                                              name == "mlp.shared_expert.down_proj.weight";

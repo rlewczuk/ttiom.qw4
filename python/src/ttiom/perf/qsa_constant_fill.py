@@ -17,7 +17,7 @@ from statistics import median
 
 from ttiom.perf.stage_table import summarize
 
-# The fused sweep sequence, repeated ten times in a single U_rest trace.
+# The fused sweep sequence, repeated ten times in a single U (or legacy U_rest) trace.
 # STREAM-MIXERS replaces the 3-op o_proj sequence with a single DenseStream op.
 OPS_BASE = (
     ("QsaProj", "qsa_proj"),
@@ -90,8 +90,8 @@ def _breakdown_with_count(path: Path) -> tuple[float, int]:
     device = defaultdict(float)
     gaps = 0.0
     for row, (op, bucket) in zip(rows, ops * 10, strict=True):
-        if row["segment"] != "U_rest" or row["op"] != op + "DeviceOperation":
-            raise ValueError(f"{path}: expected {op} in U_rest at {row['idx']}")
+        if row["segment"] not in ("U", "U_rest") or row["op"] != op + "DeviceOperation":
+            raise ValueError(f"{path}: expected {op} in U/U_rest at {row['idx']}")
         us, gap = float(row["device_us"]), float(row["gap_us"])
         if not (math.isfinite(us) and us > 0 and math.isfinite(gap)):
             raise ValueError(f"{path}: invalid timing at {row['idx']}")

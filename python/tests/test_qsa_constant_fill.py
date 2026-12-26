@@ -6,7 +6,7 @@ import pytest
 from ttiom.perf.qsa_constant_fill import compare_gathers, main
 
 
-def campaign(root, a=10, b=10, stream=False, merged_prep=False):
+def campaign(root, a=10, b=10, stream=False, merged_prep=False, segment="U"):
     o_proj = ("DenseStream",) if stream else ("InterleavedToSharded", "Matmul", "ShardedToInterleaved")
     prep = ("QsaPrep",) if merged_prep else ("QsaPrep", "QsaIndexPrep")
     names = (
@@ -55,7 +55,7 @@ def campaign(root, a=10, b=10, stream=False, merged_prep=False):
             print("mode,segment,idx,stage,op,device_us,gap_us", file=f)
             for layer in range(3, 40, 4):
                 for i, name in enumerate(names):
-                    print(f"step,U_rest,{100 * layer + i},qsa,{name}DeviceOperation,{us - 1},1", file=f)
+                    print(f"step,{segment},{100 * layer + i},qsa,{name}DeviceOperation,{us - 1},1", file=f)
     return runs
 
 
@@ -123,6 +123,8 @@ def test_rejects_mixed_handover(tmp_path):
 def test_accepts_stream_mixer_o_proj_and_rejects_mixed_sequences(tmp_path):
     stream_runs = campaign(tmp_path / "stream", a=10, b=10.2, stream=True)
     assert main(stream_runs) == 0
+    legacy_u_rest = campaign(tmp_path / "legacy_u_rest", a=10, b=10.2, stream=True, segment="U_rest")
+    assert main(legacy_u_rest) == 0
     merged_runs = campaign(tmp_path / "merged", a=10, b=10.2, stream=True, merged_prep=True)
     assert main(merged_runs) == 0
     legacy_runs = campaign(tmp_path / "legacy", a=10, b=10.2, stream=False)

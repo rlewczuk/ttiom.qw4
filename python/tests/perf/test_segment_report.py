@@ -141,15 +141,15 @@ def test_a_variant_capture_is_its_own_segment_after_its_base(run_dir):
     assert t.step_us == pytest.approx(23.85)  # B_0 measured through its variant, as before
 
 
-def test_ab_and_u_rest_replay_phases_are_attributed(run_dir):
-    # segment_profile writes AB_0 and U_restv1 with variant 0: their names already carry any variant suffix, so
-    # phase_segment must not compose AB_0v1 or U_restv1v1.
+def test_ab_and_u_replay_phases_are_attributed(run_dir):
+    # segment_profile writes AB_0 and Uv1 with variant 0: their names already carry any variant suffix, so
+    # phase_segment must not compose AB_0v1 or Uv1v1.
     data = json.loads((run_dir / "segments.json").read_text())
     data["segments"] += [
         {"name": "AB_0", "class": "AB", "layer": 0, "layer_kind": "window", "trace_id": 82, "selected": True},
-        {"name": "U_rest", "class": "U", "layer": 40, "layer_kind": "head", "trace_id": 83, "selected": True},
+        {"name": "U", "class": "U", "layer": 40, "layer_kind": "head", "trace_id": 83, "selected": True},
     ]
-    data["variants"] = [{"name": "U_restv1", "segment": "U_rest", "variant": 1, "trace_id": 84}]
+    data["variants"] = [{"name": "Uv1", "segment": "U", "variant": 1, "trace_id": 84}]
     report = run_dir / sr.REPORT
     with report.open(newline="") as f:
         reader = csv.DictReader(f)
@@ -193,12 +193,12 @@ def test_ab_and_u_rest_replay_phases_are_attributed(run_dir):
             "wall_ms": [0.01],
         },
         {
-            "name": "replay U_restv1",
+            "name": "replay Uv1",
             "mode": "replay",
             "rows": [first + 2, first + 4],
             "sessions": [[84, 9]],
             "untraced": 0,
-            "segment": "U_restv1",
+            "segment": "Uv1",
             "variant": 0,
             "wall_ms": [0.02],
         },
@@ -206,11 +206,11 @@ def test_ab_and_u_rest_replay_phases_are_attributed(run_dir):
     (run_dir / "segments.json").write_text(json.dumps(data))
     run = sr.load_run(run_dir)
     ab = [i for i in run.instances if i.mode == "replay" and i.segment == "AB_0"]
-    ur = [i for i in run.instances if i.mode == "replay" and i.segment == "U_restv1"]
+    ur = [i for i in run.instances if i.mode == "replay" and i.segment == "Uv1"]
     assert [(i.idx, i.op) for i in ab] == [(0, "MatmulDeviceOperation"), (1, "BinaryNgDeviceOperation")]
     assert [(i.idx, i.op) for i in ur] == [(0, "MatmulDeviceOperation"), (1, "SoftmaxDeviceOperation")]
     assert sr.replay_walls(run)["AB_0"] == [0.01]
-    assert sr.replay_walls(run)["U_restv1"] == [0.02]
+    assert sr.replay_walls(run)["Uv1"] == [0.02]
 
 
 def test_attrs_and_stages_from_tracy(run_dir):

@@ -983,7 +983,7 @@ private:
         ttnn::DataType in0) {
         const ttnn::Tensor* w =
             drafter_layer ? &env.weight(*drafter_layer, name) : env.first_loaded(name, env.args.qsa_layers);
-        return {env, name, w, tt::tt_metal::MathFidelity::HiFi4, out, in0};
+        return {env, name, w, tt::tt_metal::MathFidelity::HiFi4, out, in0, drafter_layer.has_value()};
     }
 
     // q_proj's [R, 8192]: head h's q is tile columns 16h … 16h + 7, its gate 16h + 8 … 16h + 15. On the ROW_MAJOR

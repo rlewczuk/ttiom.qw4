@@ -133,10 +133,18 @@ inline const std::vector<DenseStreamTableEntry>& entries() {
         const bool matched = wf == WeightFormat::Bf16 && fid == h4;
         const std::uint32_t blk_k = matched ? (qkv ? 16U : k == 4096U ? 8U : 32U) : 32U;
         auto cfg = dense_stream_cfg(wf, fid, matched ? block : 0U, blk_k);
+        std::optional<ttiom::ops::DenseStreamConfig> reordered;
         if (matched) {
             cfg.schedule = key_schedule;
             cfg.cores_per_bank = n == 4096 ? 4 : 8;
             cfg.use_trid_ring = qkv;
+            if (k == 4096U) {
+                auto rcfg = dense_stream_cfg(wf, fid, 0U, 32U);
+                rcfg.use_trid_ring = true;
+                reordered = rcfg;
+            }
+        } else if (k == 4096U) {
+            cfg.use_trid_ring = true;
         }
         return DenseStreamTableEntry{
             .k = k,
@@ -149,7 +157,7 @@ inline const std::vector<DenseStreamTableEntry>& entries() {
             .legacy_k_block = block,
             .schedule = key_schedule,
             .exact = cfg,
-            .reordered = std::nullopt};
+            .reordered = reordered};
     };
     const auto bfp8_gr_up = [=](MathFidelity fid) {
         return DenseStreamTableEntry{
@@ -285,6 +293,26 @@ inline const std::vector<DenseStreamTableEntry>& entries() {
          .legacy_k_block = 2,
          .exact = dense_stream_cfg(WeightFormat::Bfp8B, h4, 2),
          .reordered = dense_stream_cfg(WeightFormat::Bfp8B, h4, 0)},
+        {.k = 2048,
+         .n = 10240,
+         .io = dram,
+         .weight_format = WeightFormat::Bfp8B,
+         .x_dtype = bf16,
+         .out_dtype = fp32,
+         .fidelity = h2,
+         .legacy_k_block = 2,
+         .exact = dense_stream_cfg(WeightFormat::Bfp8B, h2, 2),
+         .reordered = dense_stream_cfg(WeightFormat::Bfp8B, h2, 0)},
+        {.k = 2048,
+         .n = 10240,
+         .io = dram,
+         .weight_format = WeightFormat::Bfp8B,
+         .x_dtype = bf16,
+         .out_dtype = fp32,
+         .fidelity = lofi,
+         .legacy_k_block = 2,
+         .exact = dense_stream_cfg(WeightFormat::Bfp8B, lofi, 2),
+         .reordered = dense_stream_cfg(WeightFormat::Bfp8B, lofi, 0)},
         // PLE value (bf16 -> fp32, 2048x2048): DRAM and L1 whole-K wins for BF16 and BFP8_b; Exact available-only.
         {.k = 2048,
          .n = 2048,
