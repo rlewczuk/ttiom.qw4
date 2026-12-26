@@ -98,12 +98,10 @@ target_link_libraries(test_drafter_device
         ttiom_dense_test_support
         ttiom_test_main
 )
-# qwen4_drafter_device default cases near 10 s:
-#  - "prefix head matches full-head argmax...": 9.9 s (load 0.96 -> 1.12, io full avg60 0.11 -> 0.03, ttb1,
-#    2026-12-25) — opens the prefix-head FullStack (4.9 s), closes it, then opens the single SharedDrafter FullStack
-#    (5.0 s, reused by the next 6 cases) so the two cannot overlap in L1.
-# Whole entry ~30.1 s (reduced from 56.3 s by populating FastDrafterFixture's 256 bfp8_b SlotTensors in memory
-# and using a 1-layer Recipe + DrafterProgram for the unfused GR check).
+# qwen4_drafter_device default cases (all <= 10 s on quiet ttb1, load 0.89 -> 1.94, io full avg60 1.38 -> 0.79,
+# 2026-12-26): whole entry ~26 s, max case 5.8 s ("fast path sequences..."); every case opens at most one 40-layer
+# FullStack (shared_drafter() at verify_rows=16, prefix-head pf after full-head reference, fast_drafter() at
+# verify_rows=4, and a 1-layer Recipe + DrafterProgram for unfused GR fallback).
 ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device LABEL device NEEDS TTIOM_MODEL)
 
 # DRAFTER-PREFILL default device tests (fixture-sized chunk_tokens=64, sweep_tokens=256, sessions=2, <= 90 s):

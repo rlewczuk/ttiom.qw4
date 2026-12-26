@@ -40,6 +40,7 @@
 #include "device_fixture.hpp"
 #include "full_stack.hpp"
 #include "model/dense/drafter.hpp"
+#include "model/dense/head.hpp"
 #include "model/dense/program.hpp"
 #include "model/dense/qsa_state.hpp"
 #include "model/model.hpp"
@@ -115,7 +116,7 @@ q::QsaState& qsa_state_of(tq::FullStack& fs) {
 // Defined beside the fast-path fixture below; keeps the two full-stack fixtures mutually exclusive.
 void reset_fast_drafter();
 
-// One 4-session FullStack with Drafter shared across the bitwise and allocation cases.
+// One 4-session FullStack with Drafter (verify_rows = 16, T = 32) shared across the bitwise and allocation cases.
 struct SharedDrafter {
     std::shared_ptr<td::AllocationLog> log;
     std::unique_ptr<tq::FullStack> fs;
@@ -126,12 +127,62 @@ struct SharedDrafter {
             .sessions = 4,
             .context_length = 4096,
             .chunk_tokens = 32,
-            .verify_rows = 4,
+            .verify_rows = 16,
             .drafter = &shared_drafter_gguf(),
             .replay = true});
         log->mark_open_done();
     }
 };
+
+struct GrOpCounts {
+    int gr_write_norm = 0;
+    int gr_read = 0;
+    int gr_down = 0;
+    int gr_up_mix = 0;
+    int hc_pre = 0;
+    int hc_post = 0;
+};
+
+GrOpCounts count_gr_ops(const std::function<void()>& fn) {
+    namespace graph = ttnn::graph;
+    GrOpCounts c{};
+    nlohmann::json trace;
+    {
+        graph::ScopedGraphCapture capture(graph::GraphProcessor::RunMode::NORMAL);
+        fn();
+        tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+        trace = capture.end_graph_capture();
+    }
+    for (const auto& node : trace) {
+        if (!node.contains(graph::kNodeType) || node[graph::kNodeType] != graph::kNodeFunctionStart) {
+            continue;
+        }
+        const auto& params = node[graph::kParams];
+        if (!params.contains(graph::kName) || !params[graph::kName].is_string()) {
+            continue;
+        }
+        const std::string name = params[graph::kName].get<std::string>();
+        if (name.find("GrWriteNorm") != std::string::npos) {
+            ++c.gr_write_norm;
+        } else if (name.find("GrRead") != std::string::npos) {
+            ++c.gr_read;
+        } else if (name.find("GrDown") != std::string::npos) {
+            ++c.gr_down;
+        } else if (name.find("GrUpMix") != std::string::npos) {
+            ++c.gr_up_mix;
+        } else if (name.find("HcPre") != std::string::npos) {
+            ++c.hc_pre;
+        } else if (name.find("HcPost") != std::string::npos) {
+            ++c.hc_post;
+        }
+    }
+    return c;
+}
+
+std::size_t& recorded_fused_drafter_weight_count() {
+    static std::size_t n = 0;
+    return n;
+}
 
 std::unique_ptr<SharedDrafter>& shared_drafter_slot() {
     static std::unique_ptr<SharedDrafter> s;
@@ -172,95 +223,6 @@ TEST_CASE("drafter device: recipe without Drafter throws logic_error, allocates 
         CHECK(id.kind != SegmentId::Kind::D_B);
         CHECK(id.kind != SegmentId::Kind::D_H);
     }
-}
-
-TEST_CASE("drafter device: prefix head matches full-head argmax over prefix chunks bitwise") {
-    const auto host_argmax = [](std::span<const float> logits) -> std::int32_t {
-        std::size_t best = 0;
-        for (std::size_t i = 1; i < logits.size(); ++i) {
-            if (logits[i] > logits[best]) {
-                best = i;
-            }
-        }
-        return static_cast<std::int32_t>(best);
-    };
-
-    const std::vector<std::int32_t> prompt{100, 200, 300, 400};
-    const std::vector<std::int32_t> next_tok{200, 300, 400, 500};
-    const Step step{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::None};
-    const CatchUp cu{.session = 0, .first_row = 0, .rows = 4, .next_tokens = next_tok, .draft = true};
-    const std::vector<int> s0{0};
-    constexpr int kPrefixVocab = 98304;
-
-    std::size_t dv = 0;
-    std::vector<float> pref_logits_0;
-    std::vector<float> pref_logits_2;
-    std::vector<std::int32_t> pref_drafts(3);
-
-    {
-        reset_shared_drafter();
-        tq::FullStack pf(tq::FullStackOptions{
-            .sessions = 1,
-            .context_length = 4096,
-            .chunk_tokens = 32,
-            .verify_rows = 4,
-            .drafter_head_vocab = kPrefixVocab,
-            .drafter = &shared_drafter_gguf(),
-            .replay = true});
-        const int vocab = pf.recipe().args().vocab_size;
-        dv = dt::drafter_head_vocab(pf.stack());
-        REQUIRE(dv >= static_cast<std::size_t>(kPrefixVocab));
-        REQUIRE(dv < static_cast<std::size_t>(vocab));
-
-        pf.reset(0);
-        pf.stack().run(step);
-        pf.stack().drafter().catch_up(std::span(&cu, 1));
-        pref_logits_0 = read_logits(pf.stack(), 0, static_cast<int>(dv));
-
-        pf.stack().drafter().draft(s0, 3, pref_drafts);
-        pref_logits_2 = read_logits(pf.stack(), 0, static_cast<int>(dv));
-
-        for (const std::int32_t tok : pref_drafts) {
-            CHECK(tok >= 0);
-            CHECK(static_cast<std::size_t>(tok) < dv);
-        }
-
-        // Zero step-time allocations with prefix active.
-        td::expect_no_allocation(td::device(), [&] {
-            pf.stack().drafter().catch_up(std::span(&cu, 1));
-            pf.stack().drafter().draft(s0, 3, pref_drafts);
-        });
-    }
-
-    // Open shared_drafter() (drafter_head_vocab = 0) once after pf closes so pf's destructor does not clear
-    // shared_drafter()'s program cache; subsequent SharedDrafter cases reuse this single open.
-    auto& full = *shared_drafter().fs;
-    const int vocab = full.recipe().args().vocab_size;
-    CHECK(dt::drafter_head_vocab(full.stack()) == static_cast<std::size_t>(vocab));
-    dt::set_replay(full.stack(), false);
-
-    full.reset(0);
-    full.stack().run(step);
-    full.stack().drafter().catch_up(std::span(&cu, 1));
-    const std::vector<float> full_logits_0 = read_logits(full.stack(), 0, vocab);
-
-    CHECK(bytes_equal(pref_logits_0, std::span(full_logits_0).first(dv)));
-    CHECK(pref_drafts[0] == host_argmax(std::span(full_logits_0).first(dv)));
-
-    // Feed pref_drafts[0..1] into the full-head stack to verify chained Draft 2 logits and argmax bitwise.
-    const std::vector<std::int32_t> chain{pref_drafts[0], pref_drafts[1]};
-    full.reset(0);
-    full.stack().run(step);
-    full.stack().drafter().catch_up(std::span(&cu, 1));
-    dt::set_drafter_chain_tokens(full.stack(), chain);
-    std::vector<std::int32_t> full_chained(3);
-    full.stack().drafter().draft(s0, 3, full_chained);
-    dt::set_drafter_chain_tokens(full.stack(), {});
-    const std::vector<float> full_logits_2 = read_logits(full.stack(), 0, vocab);
-    dt::set_replay(full.stack(), true);
-
-    CHECK(bytes_equal(pref_logits_2, std::span(full_logits_2).first(dv)));
-    CHECK(pref_drafts[2] == host_argmax(std::span(full_logits_2).first(dv)));
 }
 
 TEST_CASE("drafter device: bitwise (a) traced replay equals eager for Drafts and logits") {
@@ -405,412 +367,9 @@ TEST_CASE("drafter device: bitwise (c) split catch_up equals single catch_up inc
     CHECK(kv_split.tail == kv_whole.tail);
 }
 
-TEST_CASE("drafter device: bitwise (d) ring invariance across draft(k=3) + catch_up at verify_rows=4") {
-    auto& sd = shared_drafter();
-    auto& fs = *sd.fs;
-    const int vocab = fs.recipe().args().vocab_size;
-    const int T = qsa_state_of(fs).tail_slots();
-    REQUIRE(T == 8);
-    constexpr std::size_t kTailRowBytes = 128 * sizeof(float);
-
-    // 7 rows (pos 0..6, last_pos % 4 == 2 so unpooled tail holds 4, 5, 6), then 3 rows (pos 7..9, closes block 1).
-    const std::vector<std::int32_t> tok1{10, 11, 12, 13, 14, 15, 16};
-    const std::vector<std::int32_t> nxt1{11, 12, 13, 14, 15, 16, 17};
-    const std::vector<std::int32_t> tok2{17, 18, 19};
-    const std::vector<std::int32_t> nxt2{18, 19, 20};
-    const Step step1{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None};
-    const Step step2{.mode = Mode::Prefill, .tokens = tok2, .start_pos = 7, .logits = Logits::None};
-    const std::vector<int> s0{0};
-
-    // Reference: never drafted.
-    fs.reset(0);
-    fs.stack().run(step1);
-    const CatchUp cu1_ref{.session = 0, .first_row = 0, .rows = 7, .next_tokens = nxt1, .draft = false};
-    fs.stack().drafter().catch_up(std::span(&cu1_ref, 1));
-    fs.stack().run(step2);
-    const CatchUp cu2{.session = 0, .first_row = 0, .rows = 3, .next_tokens = nxt2, .draft = true};
-    fs.stack().drafter().catch_up(std::span(&cu2, 1));
-    std::vector<std::int32_t> d_ref(1);
-    fs.stack().drafter().draft(s0, 1, d_ref);
-    const std::vector<float> logits_ref = read_logits(fs.stack(), 0, vocab);
-    const auto kv_ref = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 10);
-
-    // With draft(k=3) in between (chain rows write scratch positions 7, 8 -> ring slots 7, 0; tail 4, 5, 6 untouched).
-    fs.reset(0);
-    fs.stack().run(step1);
-    const CatchUp cu1_dft{.session = 0, .first_row = 0, .rows = 7, .next_tokens = nxt1, .draft = true};
-    fs.stack().drafter().catch_up(std::span(&cu1_dft, 1));
-    std::vector<std::int32_t> scratch_drafts(3);
-    fs.stack().drafter().draft(s0, 3, scratch_drafts);
-    fs.stack().run(step2);
-    fs.stack().drafter().catch_up(std::span(&cu2, 1));
-    std::vector<std::int32_t> d_after(1);
-    fs.stack().drafter().draft(s0, 1, d_after);
-    const std::vector<float> logits_after = read_logits(fs.stack(), 0, vocab);
-    const auto kv_after = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 10);
-
-    CHECK(d_after == d_ref);
-    CHECK(bytes_equal(logits_after, logits_ref));
-    CHECK(kv_after.k == kv_ref.k);
-    CHECK(kv_after.v == kv_ref.v);
-    CHECK(kv_after.pooled == kv_ref.pooled);
-    // Every true position in the ring window [10 - T, 10) has its ring slot p % T bitwise equal.
-    for (int p = 10 - T; p < 10; ++p) {
-        const std::size_t off = static_cast<std::size_t>(p % T) * kTailRowBytes;
-        CHECK(std::memcmp(kv_after.tail.data() + off, kv_ref.tail.data() + off, kTailRowBytes) == 0);
-    }
-}
-
-TEST_CASE("drafter device: no allocation or trace-transient overlap over catch_up and draft at 1 and 4 Sessions") {
-    auto& sd = shared_drafter();
-    auto& fs = *sd.fs;
-
-    // 1 Session.
-    fs.reset(0);
-    const std::vector<std::int32_t> tok{100, 101, 102, 103};
-    const std::vector<std::int32_t> nxt{101, 102, 103, 104};
-    fs.stack().run(Step{.mode = Mode::Prefill, .tokens = tok, .start_pos = 0, .logits = Logits::None});
-    const CatchUp cu{.session = 0, .first_row = 0, .rows = 4, .next_tokens = nxt, .draft = true};
-    const std::vector<int> s0{0};
-    std::vector<std::int32_t> out(3);
-    td::expect_no_allocation(td::device(), [&] {
-        fs.stack().drafter().catch_up(std::span(&cu, 1));
-        fs.stack().drafter().draft(s0, 3, out);
-    });
-    const td::GraphPeak pk1 = td::graph_peak(td::device(), [&] {
-        fs.stack().drafter().catch_up(std::span(&cu, 1));
-        fs.stack().drafter().draft(s0, 3, out);
-    });
-    CHECK(pk1.buffer_allocations == 0);
-
-    // 4 Sessions.
-    for (int s = 0; s < 4; ++s) {
-        fs.reset(s);
-    }
-    const std::vector<std::int32_t> all_tok{10, 20, 30, 40};
-    const std::vector<std::int32_t> all_sess{0, 1, 2, 3};
-    const std::vector<std::int64_t> all_pos{0, 0, 0, 0};
-    const std::vector<Mode> all_m(4, Mode::Prefill);
-    fs.stack().run(Step{
-        .mode = Mode::Prefill,
-        .tokens = all_tok,
-        .start_pos = 0,
-        .logits = Logits::None,
-        .sessions = all_sess,
-        .positions = all_pos,
-        .modes = all_m});
-    const std::vector<std::int32_t> n0{11}, n1{21}, n2{31}, n3{41};
-    const std::vector<CatchUp> parts{
-        {.session = 0, .first_row = 0, .rows = 1, .next_tokens = n0, .draft = true},
-        {.session = 1, .first_row = 1, .rows = 1, .next_tokens = n1, .draft = true},
-        {.session = 2, .first_row = 2, .rows = 1, .next_tokens = n2, .draft = true},
-        {.session = 3, .first_row = 3, .rows = 1, .next_tokens = n3, .draft = true}};
-    const std::vector<int> all4{0, 1, 2, 3};
-    std::vector<std::int32_t> out4(12);
-    td::expect_no_allocation(td::device(), [&] {
-        fs.stack().drafter().catch_up(parts);
-        fs.stack().drafter().draft(all4, 3, out4);
-    });
-    const td::GraphPeak pk4 = td::graph_peak(td::device(), [&] {
-        fs.stack().drafter().catch_up(parts);
-        fs.stack().drafter().draft(all4, 3, out4);
-    });
-    CHECK(pk4.buffer_allocations == 0);
-    td::expect_no_buffer_in_transients(td::device(), *sd.log, dt::trace_ids(fs.stack()), dt::trace_stats(fs.stack()));
-}
-
-TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/site, M_live, unfused fallback)") {
-    namespace graph = ttnn::graph;
-    const auto count_ops = [&](const std::function<void()>& fn) {
-        struct Counts {
-            int gr_write_norm = 0;
-            int gr_read = 0;
-            int gr_down = 0;
-            int gr_up_mix = 0;
-            int hc_pre = 0;
-            int hc_post = 0;
-        } c{};
-        nlohmann::json trace;
-        {
-            graph::ScopedGraphCapture capture(graph::GraphProcessor::RunMode::NORMAL);
-            fn();
-            tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
-            trace = capture.end_graph_capture();
-        }
-        for (const auto& node : trace) {
-            if (!node.contains(graph::kNodeType) || node[graph::kNodeType] != graph::kNodeFunctionStart) {
-                continue;
-            }
-            const auto& params = node[graph::kParams];
-            if (!params.contains(graph::kName) || !params[graph::kName].is_string()) {
-                continue;
-            }
-            const std::string name = params[graph::kName].get<std::string>();
-            if (name.find("GrWriteNorm") != std::string::npos) {
-                ++c.gr_write_norm;
-            } else if (name.find("GrRead") != std::string::npos) {
-                ++c.gr_read;
-            } else if (name.find("GrDown") != std::string::npos) {
-                ++c.gr_down;
-            } else if (name.find("GrUpMix") != std::string::npos) {
-                ++c.gr_up_mix;
-            } else if (name.find("HcPre") != std::string::npos) {
-                ++c.hc_pre;
-            } else if (name.find("HcPost") != std::string::npos) {
-                ++c.hc_post;
-            }
-        }
-        return c;
-    };
-
-    auto& sd = shared_drafter();
-    auto& fs = *sd.fs;
-    REQUIRE(fs.recipe().gr_fused());
-    const int vocab = fs.recipe().args().vocab_size;
-    const int D = fs.recipe().args().num_hidden_layers;
-
-    // (b) Drafter GR weight buffer sizes (288-col blk.40, 256-col mtp hc_head, bank-order up).
-    const ttiom::dense::Weights* fdw = fs.recipe().drafter_weights();
-    REQUIRE(fdw != nullptr);
-    constexpr std::size_t kK = 8192U;
-    constexpr std::size_t kDown288Bytes = kK * 288U * 2U;
-    constexpr std::size_t kDown256Bytes = kK * 256U * 2U;
-    constexpr std::size_t kUpBytes = 256U * kK * 2U;
-    CHECK(fdw->at(D, "attn_hyper_connection.down_inject.weight").buffer()->size() == kDown288Bytes);
-    CHECK(fdw->at(D, "mlp_hyper_connection.down_inject.weight").buffer()->size() == kDown288Bytes);
-    CHECK(fdw->at(D, "attn_hyper_connection.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
-    CHECK(fdw->at(D, "mlp_hyper_connection.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
-    CHECK(fdw->top("mtp.hyper_connection_mixer.input_mix_weight_down.weight").buffer()->size() == kDown256Bytes);
-    CHECK(fdw->top("mtp.hyper_connection_mixer.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
-
-    // (a) Fused Drafter GR op counts on eager catch_up (D_A attn + D_A ffn + D_H ffn+hc_head = 3 sites * 3 ops).
-    dt::set_replay(fs.stack(), false);
-    const std::vector<std::int32_t> prompt{100, 200, 300, 400};
-    const std::vector<std::int32_t> next_tok{200, 300, 400, 500};
-    const Step step4{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::None};
-    const CatchUp cu4{.session = 0, .first_row = 0, .rows = 4, .next_tokens = next_tok, .draft = true};
-    fs.reset(0);
-    fs.stack().run(step4);
-    const auto fused_cu_ops = count_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
-    const std::vector<float> logits_cu4_ref = read_logits(fs.stack(), 0, vocab);
-    CHECK(fused_cu_ops.gr_write_norm == 3);
-    CHECK(fused_cu_ops.gr_read == 3);
-    CHECK(fused_cu_ops.gr_down == 0);
-    CHECK(fused_cu_ops.gr_up_mix == 0);
-    CHECK(fused_cu_ops.hc_pre == 0);
-    CHECK(fused_cu_ops.hc_post == 0);
-
-    // (a2) Read-only PointSink with preserves_fused_path() == true keeps DrafterProgram::segment_h fused
-    //      (3 gr_write_norm ops, no ffn_combine) and produces bitwise-identical logits to points == nullptr.
-    {
-        struct ReadOnlyFusedSink final : ttiom::dense::PointSink {
-            void step_begin(const Step&) override {}
-            bool runs_layer(int) const override { return true; }
-            void at_point(std::string_view name, int, ttnn::Tensor&, int, const ttiom::dense::PointMap*) override {
-                if (name == "ffn.y") {
-                    saw_ffn_y = true;
-                }
-            }
-            void step_end() override {}
-            bool preserves_fused_path() const override { return true; }
-            bool saw_ffn_y = false;
-        };
-        struct SinkGuard {
-            ttiom::dense::LayerStack& stack;
-            SinkGuard(ttiom::dense::LayerStack& s, ttiom::dense::PointSink* p) : stack(s) { stack.set_point_sink(p); }
-            ~SinkGuard() { stack.set_point_sink(nullptr); }
-        };
-        ReadOnlyFusedSink fused_sink;
-        fs.reset(0);
-        fs.stack().run(step4);
-        const auto probed_cu_ops = [&] {
-            const SinkGuard guard(fs.stack(), &fused_sink);
-            return count_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
-        }();
-        const std::vector<float> logits_cu4_probed = read_logits(fs.stack(), 0, vocab);
-        CHECK(probed_cu_ops.gr_write_norm == 3);
-        CHECK(probed_cu_ops.gr_read == 3);
-        CHECK(probed_cu_ops.gr_down == 0);
-        CHECK(probed_cu_ops.gr_up_mix == 0);
-        CHECK(probed_cu_ops.hc_pre == 0);
-        CHECK(probed_cu_ops.hc_post == 0);
-        CHECK_FALSE(fused_sink.saw_ffn_y);
-        CHECK(bytes_equal(logits_cu4_probed, logits_cu4_ref));
-    }
-
-    // (c) M_live = 1 vs M_live = 4 vs M_live = 6 (> 4 fallback, shifted first_row): bitwise identical live-row logits.
-    const std::vector<std::int32_t> tok1{100};
-    const std::vector<std::int32_t> nxt1{200};
-    fs.reset(0);
-    fs.stack().run(Step{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None});
-    const CatchUp cu1{.session = 0, .first_row = 0, .rows = 1, .next_tokens = nxt1, .draft = true};
-    fs.stack().drafter().catch_up(std::span(&cu1, 1));
-    const std::vector<float> logits_m1 = read_logits(fs.stack(), 0, vocab);
-
-    // Pack session 0 at row 0 (M_live = 4: 4 sessions, 1 row each) and at row 5 (M_live = 6 > 4, shifted first_row).
-    for (int s = 0; s < 4; ++s) {
-        fs.reset(s);
-    }
-    const std::vector<std::int32_t> tok_m4{100, 11, 21, 31};
-    const std::vector<std::int32_t> sess_m4{0, 1, 2, 3};
-    const std::vector<std::int64_t> pos_m4{0, 0, 0, 0};
-    const std::vector<Mode> mode_m4(4, Mode::Prefill);
-    fs.stack().run(Step{
-        .mode = Mode::Prefill,
-        .tokens = tok_m4,
-        .start_pos = 0,
-        .logits = Logits::None,
-        .sessions = sess_m4,
-        .positions = pos_m4,
-        .modes = mode_m4});
-    const std::vector<std::int32_t> nxt_a{12}, nxt_b{22}, nxt_c{32};
-    const std::vector<CatchUp> parts_m4{
-        {.session = 0, .first_row = 0, .rows = 1, .next_tokens = nxt1, .draft = true},
-        {.session = 1, .first_row = 1, .rows = 1, .next_tokens = nxt_a, .draft = true},
-        {.session = 2, .first_row = 2, .rows = 1, .next_tokens = nxt_b, .draft = true},
-        {.session = 3, .first_row = 3, .rows = 1, .next_tokens = nxt_c, .draft = true}};
-    fs.stack().drafter().catch_up(parts_m4);
-    const std::vector<float> logits_m4 = read_logits(fs.stack(), 0, vocab);
-    CHECK(bytes_equal(logits_m4, logits_m1));
-
-    for (int s = 0; s < 4; ++s) {
-        fs.reset(s);
-    }
-    const std::vector<std::int32_t> tok_m6{11, 12, 13, 14, 15, 100};
-    const std::vector<std::int32_t> sess_m6{1, 1, 1, 1, 1, 0};
-    const std::vector<std::int64_t> pos_m6{0, 1, 2, 3, 4, 0};
-    const std::vector<Mode> mode_m6(6, Mode::Prefill);
-    fs.stack().run(Step{
-        .mode = Mode::Prefill,
-        .tokens = tok_m6,
-        .start_pos = 0,
-        .logits = Logits::None,
-        .sessions = sess_m6,
-        .positions = pos_m6,
-        .modes = mode_m6});
-    const CatchUp cu_shifted{.session = 0, .first_row = 5, .rows = 1, .next_tokens = nxt1, .draft = true};
-    fs.stack().drafter().catch_up(std::span(&cu_shifted, 1));
-    const std::vector<float> logits_m6 = read_logits(fs.stack(), 0, vocab);
-    CHECK(bytes_equal(logits_m6, logits_m1));
-
-    // (d) Unfused fallback (qwen4.gr.fused = false): zero second copy vs fused, runs unfused GR stages cleanly.
-    // Uses a 1-layer Recipe + Program + DrafterProgram instead of a 40-layer FullStack to avoid 39 redundant layers.
-    const std::size_t fused_dw_count = fdw->size();
-    reset_shared_drafter();
-    {
-        const GgufSet model_gguf(ttiom::test::require_path("TTIOM_MODEL"));
-        ttiom::dense::Config cfg{
-            .context_length = 4096,
-            .chunk_tokens = 32,
-            .sessions = 1,
-            .fp32 = "hc,qsa,indexer,router",
-            .kv_format = "bfp8_b",
-            .gr_fused = false,
-            .verify_rows = 4};
-        q::RecipeOptions ropt{
-            .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &shared_drafter_gguf()};
-        q::Recipe recipe(model_gguf, cfg, q::Precision::parse(cfg.fp32), std::move(ropt));
-        ttiom::dense::Context ctx{
-            .device = td::device(),
-            .decode_rows = 32,
-            .chunk_tokens = 32,
-            .upload = {},
-            .upload_sharded = {},
-            .sweep_tokens = 32,
-            .engram_layers = {},
-            .gguf = &model_gguf};
-        ttiom::dense::MemoryReport mem;
-        recipe.load(ctx, mem);
-
-        REQUIRE_FALSE(recipe.gr_fused());
-        const ttiom::dense::Weights* udw = recipe.drafter_weights();
-        REQUIRE(udw != nullptr);
-        CHECK(udw->size() == fused_dw_count);
-        CHECK(udw->at(D, "attn_hyper_connection.down_inject.weight").buffer()->size() > kDown288Bytes);
-
-        tq::ZeroMoe zero_moe;
-        zero_moe.prepare(ctx);
-        ttiom::dense::ShapeEnv env{.device = td::device(), .R = 32, .config = cfg, .rows = 4, .step = 1};
-        q::Program backbone(env, recipe);
-        q::DrafterProgram drafter(env, recipe, backbone);
-        ttiom::dense::SegmentHooks hooks(zero_moe, nullptr, env, backbone, recipe.engram_layers());
-
-        // Zero-fill e0 and backbone.streams so Drafter reads deterministic finite inputs.
-        ttnn::copy(
-            ttnn::zeros(
-                drafter.e0().logical_shape(),
-                drafter.e0().dtype(),
-                drafter.e0().layout(),
-                std::ref(td::device()),
-                tt::tt_metal::MemoryConfig{}),
-            drafter.e0());
-        ttnn::copy(
-            ttnn::zeros(
-                backbone.buffers().streams.logical_shape(),
-                backbone.buffers().streams.dtype(),
-                backbone.buffers().streams.layout(),
-                std::ref(td::device()),
-                tt::tt_metal::MemoryConfig{}),
-            backbone.buffers().streams);
-
-        const std::vector<q::QsaRow> cu_qsa{
-            {.row = 0, .session = 0, .pos = 0},
-            {.row = 1, .session = 0, .pos = 1},
-            {.row = 2, .session = 0, .pos = 2},
-            {.row = 3, .session = 0, .pos = 3}};
-        const std::vector<int> cu_head{3};
-        drafter.set_tables(q::DrafterStepPlan{
-            .h_source = q::DrafterStepPlan::Source::backbone,
-            .qsa_rows = cu_qsa,
-            .head_rows = cu_head,
-            .save_out = true});
-        drafter.write_tables();
-
-        const auto unfused_cu_ops = count_ops([&] {
-            drafter.segment_a();
-            drafter.segment_b(hooks);
-            drafter.segment_h(hooks);
-            tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
-        });
-        CHECK(unfused_cu_ops.gr_write_norm == 0);
-        CHECK(unfused_cu_ops.gr_down == 0);
-        CHECK(unfused_cu_ops.gr_up_mix == 0);
-        CHECK(unfused_cu_ops.hc_pre == 3);
-        CHECK(unfused_cu_ops.hc_post == 2);
-
-        std::vector<std::uint32_t> argmax(static_cast<std::size_t>(drafter.head_slots()));
-        const std::vector<int> draft_head{0};
-        for (int d = 0; d < 3; ++d) {
-            const std::vector<q::QsaRow> dq{{.row = 0, .session = 0, .pos = 4 + d}};
-            drafter.set_tables(q::DrafterStepPlan{
-                .h_source = d == 0 ? q::DrafterStepPlan::Source::pending : q::DrafterStepPlan::Source::streams,
-                .qsa_rows = dq,
-                .head_rows = draft_head,
-                .save_out = false});
-            drafter.write_tables();
-            env.rows = 1;
-            ++env.step;
-            drafter.segment_a();
-            drafter.segment_b(hooks);
-            drafter.segment_h(hooks);
-            tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
-            drafter.head().read_drafter_argmax(argmax);
-            const auto tok = static_cast<std::int32_t>(argmax[0]);
-            CHECK(tok >= 0);
-            CHECK(tok < vocab);
-        }
-    }
-}
-
 TEST_CASE("drafter device: bitwise (d) ring invariance across draft(k=15) + catch_up at verify_rows=16") {
-    reset_shared_drafter();
-    tq::FullStack fs(tq::FullStackOptions{
-        .sessions = 1,
-        .context_length = 4096,
-        .chunk_tokens = 32,
-        .verify_rows = 16,
-        .drafter = &shared_drafter_gguf(),
-        .replay = true});
+    auto& sd = shared_drafter();
+    auto& fs = *sd.fs;
     const int vocab = fs.recipe().args().vocab_size;
     const int T = qsa_state_of(fs).tail_slots();
     REQUIRE(T == 32);
@@ -883,6 +442,420 @@ TEST_CASE("drafter device: bitwise (d) ring invariance across draft(k=15) + catc
     for (int p = 0; p < 21; ++p) {
         const std::size_t off = static_cast<std::size_t>(p % T) * kTailRowBytes;
         CHECK(std::memcmp(kv3_after.tail.data() + off, kv3_ref.tail.data() + off, kTailRowBytes) == 0);
+    }
+}
+
+TEST_CASE("drafter device: no allocation or trace-transient overlap over catch_up and draft at 1 and 4 Sessions") {
+    auto& sd = shared_drafter();
+    auto& fs = *sd.fs;
+
+    // 1 Session.
+    fs.reset(0);
+    const std::vector<std::int32_t> tok{100, 101, 102, 103};
+    const std::vector<std::int32_t> nxt{101, 102, 103, 104};
+    fs.stack().run(Step{.mode = Mode::Prefill, .tokens = tok, .start_pos = 0, .logits = Logits::None});
+    const CatchUp cu{.session = 0, .first_row = 0, .rows = 4, .next_tokens = nxt, .draft = true};
+    const std::vector<int> s0{0};
+    std::vector<std::int32_t> out(3);
+    td::expect_no_allocation(td::device(), [&] {
+        fs.stack().drafter().catch_up(std::span(&cu, 1));
+        fs.stack().drafter().draft(s0, 3, out);
+    });
+    const td::GraphPeak pk1 = td::graph_peak(td::device(), [&] {
+        fs.stack().drafter().catch_up(std::span(&cu, 1));
+        fs.stack().drafter().draft(s0, 3, out);
+    });
+    CHECK(pk1.buffer_allocations == 0);
+
+    // 4 Sessions.
+    for (int s = 0; s < 4; ++s) {
+        fs.reset(s);
+    }
+    const std::vector<std::int32_t> all_tok{10, 20, 30, 40};
+    const std::vector<std::int32_t> all_sess{0, 1, 2, 3};
+    const std::vector<std::int64_t> all_pos{0, 0, 0, 0};
+    const std::vector<Mode> all_m(4, Mode::Prefill);
+    fs.stack().run(Step{
+        .mode = Mode::Prefill,
+        .tokens = all_tok,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = all_sess,
+        .positions = all_pos,
+        .modes = all_m});
+    const std::vector<std::int32_t> n0{11}, n1{21}, n2{31}, n3{41};
+    const std::vector<CatchUp> parts{
+        {.session = 0, .first_row = 0, .rows = 1, .next_tokens = n0, .draft = true},
+        {.session = 1, .first_row = 1, .rows = 1, .next_tokens = n1, .draft = true},
+        {.session = 2, .first_row = 2, .rows = 1, .next_tokens = n2, .draft = true},
+        {.session = 3, .first_row = 3, .rows = 1, .next_tokens = n3, .draft = true}};
+    const std::vector<int> all4{0, 1, 2, 3};
+    std::vector<std::int32_t> out4(12);
+    td::expect_no_allocation(td::device(), [&] {
+        fs.stack().drafter().catch_up(parts);
+        fs.stack().drafter().draft(all4, 3, out4);
+    });
+    const td::GraphPeak pk4 = td::graph_peak(td::device(), [&] {
+        fs.stack().drafter().catch_up(parts);
+        fs.stack().drafter().draft(all4, 3, out4);
+    });
+    CHECK(pk4.buffer_allocations == 0);
+    td::expect_no_buffer_in_transients(td::device(), *sd.log, dt::trace_ids(fs.stack()), dt::trace_stats(fs.stack()));
+}
+
+TEST_CASE("drafter device: fused GR invariants (288/256-col weights, <=4 ops/site, M_live)") {
+    auto& sd = shared_drafter();
+    auto& fs = *sd.fs;
+    REQUIRE(fs.recipe().gr_fused());
+    const int vocab = fs.recipe().args().vocab_size;
+    const int D = fs.recipe().args().num_hidden_layers;
+
+    // (b) Drafter GR weight buffer sizes (288-col blk.40, 256-col mtp hc_head, bank-order up).
+    const ttiom::dense::Weights* fdw = fs.recipe().drafter_weights();
+    REQUIRE(fdw != nullptr);
+    recorded_fused_drafter_weight_count() = fdw->size();
+    constexpr std::size_t kK = 8192U;
+    constexpr std::size_t kDown288Bytes = kK * 288U * 2U;
+    constexpr std::size_t kDown256Bytes = kK * 256U * 2U;
+    constexpr std::size_t kUpBytes = 256U * kK * 2U;
+    CHECK(fdw->at(D, "attn_hyper_connection.down_inject.weight").buffer()->size() == kDown288Bytes);
+    CHECK(fdw->at(D, "mlp_hyper_connection.down_inject.weight").buffer()->size() == kDown288Bytes);
+    CHECK(fdw->at(D, "attn_hyper_connection.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
+    CHECK(fdw->at(D, "mlp_hyper_connection.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
+    CHECK(fdw->top("mtp.hyper_connection_mixer.input_mix_weight_down.weight").buffer()->size() == kDown256Bytes);
+    CHECK(fdw->top("mtp.hyper_connection_mixer.input_mix_weight_up.weight").buffer()->size() == kUpBytes);
+
+    // (a) Fused Drafter GR op counts on eager catch_up (D_A attn + D_A ffn + D_H ffn+hc_head = 3 sites * 3 ops).
+    dt::set_replay(fs.stack(), false);
+    const std::vector<std::int32_t> prompt{100, 200, 300, 400};
+    const std::vector<std::int32_t> next_tok{200, 300, 400, 500};
+    const Step step4{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::None};
+    const CatchUp cu4{.session = 0, .first_row = 0, .rows = 4, .next_tokens = next_tok, .draft = true};
+    fs.reset(0);
+    fs.stack().run(step4);
+    const auto fused_cu_ops = count_gr_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
+    const std::vector<float> logits_cu4_ref = read_logits(fs.stack(), 0, vocab);
+    CHECK(fused_cu_ops.gr_write_norm == 3);
+    CHECK(fused_cu_ops.gr_read == 3);
+    CHECK(fused_cu_ops.gr_down == 0);
+    CHECK(fused_cu_ops.gr_up_mix == 0);
+    CHECK(fused_cu_ops.hc_pre == 0);
+    CHECK(fused_cu_ops.hc_post == 0);
+
+    // (a2) Read-only PointSink with preserves_fused_path() == true keeps DrafterProgram::segment_h fused
+    //      (3 gr_write_norm ops, no ffn_combine) and produces bitwise-identical logits to points == nullptr.
+    {
+        struct ReadOnlyFusedSink final : ttiom::dense::PointSink {
+            void step_begin(const Step&) override {}
+            bool runs_layer(int) const override { return true; }
+            void at_point(std::string_view name, int, ttnn::Tensor&, int, const ttiom::dense::PointMap*) override {
+                if (name == "ffn.y") {
+                    saw_ffn_y = true;
+                }
+            }
+            void step_end() override {}
+            bool preserves_fused_path() const override { return true; }
+            bool saw_ffn_y = false;
+        };
+        struct SinkGuard {
+            ttiom::dense::LayerStack& stack;
+            SinkGuard(ttiom::dense::LayerStack& s, ttiom::dense::PointSink* p) : stack(s) { stack.set_point_sink(p); }
+            ~SinkGuard() { stack.set_point_sink(nullptr); }
+        };
+        ReadOnlyFusedSink fused_sink;
+        fs.reset(0);
+        fs.stack().run(step4);
+        const auto probed_cu_ops = [&] {
+            const SinkGuard guard(fs.stack(), &fused_sink);
+            return count_gr_ops([&] { fs.stack().drafter().catch_up(std::span(&cu4, 1)); });
+        }();
+        const std::vector<float> logits_cu4_probed = read_logits(fs.stack(), 0, vocab);
+        CHECK(probed_cu_ops.gr_write_norm == 3);
+        CHECK(probed_cu_ops.gr_read == 3);
+        CHECK(probed_cu_ops.gr_down == 0);
+        CHECK(probed_cu_ops.gr_up_mix == 0);
+        CHECK(probed_cu_ops.hc_pre == 0);
+        CHECK(probed_cu_ops.hc_post == 0);
+        CHECK_FALSE(fused_sink.saw_ffn_y);
+        CHECK(bytes_equal(logits_cu4_probed, logits_cu4_ref));
+    }
+
+    // (c) M_live = 1 vs M_live = 4 vs M_live = 6 (> 4 fallback, shifted first_row): bitwise identical live-row logits.
+    const std::vector<std::int32_t> tok1{100};
+    const std::vector<std::int32_t> nxt1{200};
+    fs.reset(0);
+    fs.stack().run(Step{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None});
+    const CatchUp cu1{.session = 0, .first_row = 0, .rows = 1, .next_tokens = nxt1, .draft = true};
+    fs.stack().drafter().catch_up(std::span(&cu1, 1));
+    const std::vector<float> logits_m1 = read_logits(fs.stack(), 0, vocab);
+
+    // Pack session 0 at row 0 (M_live = 4: 4 sessions, 1 row each) and at row 5 (M_live = 6 > 4, shifted first_row).
+    for (int s = 0; s < 4; ++s) {
+        fs.reset(s);
+    }
+    const std::vector<std::int32_t> tok_m4{100, 11, 21, 31};
+    const std::vector<std::int32_t> sess_m4{0, 1, 2, 3};
+    const std::vector<std::int64_t> pos_m4{0, 0, 0, 0};
+    const std::vector<Mode> mode_m4(4, Mode::Prefill);
+    fs.stack().run(Step{
+        .mode = Mode::Prefill,
+        .tokens = tok_m4,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = sess_m4,
+        .positions = pos_m4,
+        .modes = mode_m4});
+    const std::vector<std::int32_t> nxt_a{12}, nxt_b{22}, nxt_c{32};
+    const std::vector<CatchUp> parts_m4{
+        {.session = 0, .first_row = 0, .rows = 1, .next_tokens = nxt1, .draft = true},
+        {.session = 1, .first_row = 1, .rows = 1, .next_tokens = nxt_a, .draft = true},
+        {.session = 2, .first_row = 2, .rows = 1, .next_tokens = nxt_b, .draft = true},
+        {.session = 3, .first_row = 3, .rows = 1, .next_tokens = nxt_c, .draft = true}};
+    fs.stack().drafter().catch_up(parts_m4);
+    const std::vector<float> logits_m4 = read_logits(fs.stack(), 0, vocab);
+    CHECK(bytes_equal(logits_m4, logits_m1));
+
+    for (int s = 0; s < 4; ++s) {
+        fs.reset(s);
+    }
+    const std::vector<std::int32_t> tok_m6{11, 12, 13, 14, 15, 100};
+    const std::vector<std::int32_t> sess_m6{1, 1, 1, 1, 1, 0};
+    const std::vector<std::int64_t> pos_m6{0, 1, 2, 3, 4, 0};
+    const std::vector<Mode> mode_m6(6, Mode::Prefill);
+    fs.stack().run(Step{
+        .mode = Mode::Prefill,
+        .tokens = tok_m6,
+        .start_pos = 0,
+        .logits = Logits::None,
+        .sessions = sess_m6,
+        .positions = pos_m6,
+        .modes = mode_m6});
+    const CatchUp cu_shifted{.session = 0, .first_row = 5, .rows = 1, .next_tokens = nxt1, .draft = true};
+    fs.stack().drafter().catch_up(std::span(&cu_shifted, 1));
+    const std::vector<float> logits_m6 = read_logits(fs.stack(), 0, vocab);
+    CHECK(bytes_equal(logits_m6, logits_m1));
+    dt::set_replay(fs.stack(), true);
+}
+
+TEST_CASE("drafter device: prefix head matches full-head argmax over prefix chunks bitwise") {
+    const auto host_argmax = [](std::span<const float> logits) -> std::int32_t {
+        std::size_t best = 0;
+        for (std::size_t i = 1; i < logits.size(); ++i) {
+            if (logits[i] > logits[best]) {
+                best = i;
+            }
+        }
+        return static_cast<std::int32_t>(best);
+    };
+
+    const std::vector<std::int32_t> prompt{100, 200, 300, 400};
+    const std::vector<std::int32_t> next_tok{200, 300, 400, 500};
+    const Step step{.mode = Mode::Prefill, .tokens = prompt, .start_pos = 0, .logits = Logits::None};
+    const CatchUp cu{.session = 0, .first_row = 0, .rows = 4, .next_tokens = next_tok, .draft = true};
+    const std::vector<int> s0{0};
+    constexpr int kPrefixVocab = 98304;
+
+    // Run the full-head reference on the already-open shared_drafter() before closing it and opening pf,
+    // so this case opens only one 40-layer FullStack (pf).
+    std::size_t dv_expected = 0;
+    std::vector<float> full_logits_0;
+    std::vector<float> full_logits_2;
+    std::int32_t expected_d0 = -1;
+    std::int32_t expected_d1 = -1;
+    std::int32_t expected_d2 = -1;
+    {
+        auto& full = *shared_drafter().fs;
+        const int vocab = full.recipe().args().vocab_size;
+        CHECK(dt::drafter_head_vocab(full.stack()) == static_cast<std::size_t>(vocab));
+
+        const auto head_chunks = full.recipe().weights().top_chunks("lm_head.weight");
+        REQUIRE(!head_chunks.empty());
+        const std::size_t chunk_vocab = head_chunks.front().padded_shape()[-1];
+        const std::size_t pref_chunks = q::drafter_head_chunks(kPrefixVocab, head_chunks.size(), chunk_vocab);
+        dv_expected = pref_chunks == head_chunks.size()
+                          ? static_cast<std::size_t>(vocab)
+                          : std::min(static_cast<std::size_t>(vocab), pref_chunks * chunk_vocab);
+        REQUIRE(dv_expected >= static_cast<std::size_t>(kPrefixVocab));
+        REQUIRE(dv_expected < static_cast<std::size_t>(vocab));
+
+        dt::set_replay(full.stack(), false);
+        full.reset(0);
+        full.stack().run(step);
+        full.stack().drafter().catch_up(std::span(&cu, 1));
+        full_logits_0 = read_logits(full.stack(), 0, vocab);
+        expected_d0 = host_argmax(std::span(full_logits_0).first(dv_expected));
+
+        full.reset(0);
+        full.stack().run(step);
+        full.stack().drafter().catch_up(std::span(&cu, 1));
+        dt::set_drafter_chain_tokens(full.stack(), std::vector<std::int32_t>{expected_d0});
+        std::vector<std::int32_t> full_chained(3);
+        full.stack().drafter().draft(s0, 2, std::span(full_chained).first(2));
+        const std::vector<float> full_logits_1 = read_logits(full.stack(), 0, vocab);
+        expected_d1 = host_argmax(std::span(full_logits_1).first(dv_expected));
+
+        full.reset(0);
+        full.stack().run(step);
+        full.stack().drafter().catch_up(std::span(&cu, 1));
+        dt::set_drafter_chain_tokens(full.stack(), std::vector<std::int32_t>{expected_d0, expected_d1});
+        full.stack().drafter().draft(s0, 3, full_chained);
+        dt::set_drafter_chain_tokens(full.stack(), {});
+        full_logits_2 = read_logits(full.stack(), 0, vocab);
+        dt::set_replay(full.stack(), true);
+        expected_d2 = host_argmax(std::span(full_logits_2).first(dv_expected));
+    }
+
+    reset_shared_drafter();
+    tq::FullStack pf(tq::FullStackOptions{
+        .sessions = 1,
+        .context_length = 4096,
+        .chunk_tokens = 32,
+        .verify_rows = 4,
+        .drafter_head_vocab = kPrefixVocab,
+        .drafter = &shared_drafter_gguf(),
+        .replay = true});
+    const int vocab = pf.recipe().args().vocab_size;
+    const std::size_t dv = dt::drafter_head_vocab(pf.stack());
+    REQUIRE(dv == dv_expected);
+    REQUIRE(dv >= static_cast<std::size_t>(kPrefixVocab));
+    REQUIRE(dv < static_cast<std::size_t>(vocab));
+
+    pf.reset(0);
+    pf.stack().run(step);
+    pf.stack().drafter().catch_up(std::span(&cu, 1));
+    const std::vector<float> pref_logits_0 = read_logits(pf.stack(), 0, static_cast<int>(dv));
+
+    std::vector<std::int32_t> pref_drafts(3);
+    pf.stack().drafter().draft(s0, 3, pref_drafts);
+    const std::vector<float> pref_logits_2 = read_logits(pf.stack(), 0, static_cast<int>(dv));
+
+    for (const std::int32_t tok : pref_drafts) {
+        CHECK(tok >= 0);
+        CHECK(static_cast<std::size_t>(tok) < dv);
+    }
+    CHECK(bytes_equal(pref_logits_0, std::span(full_logits_0).first(dv)));
+    CHECK(pref_drafts[0] == expected_d0);
+    CHECK(pref_drafts[1] == expected_d1);
+    CHECK(bytes_equal(pref_logits_2, std::span(full_logits_2).first(dv)));
+    CHECK(pref_drafts[2] == expected_d2);
+
+    // Zero step-time allocations with prefix active.
+    td::expect_no_allocation(td::device(), [&] {
+        pf.stack().drafter().catch_up(std::span(&cu, 1));
+        pf.stack().drafter().draft(s0, 3, pref_drafts);
+    });
+}
+
+TEST_CASE("drafter device: unfused GR fallback (qwen4.gr.fused = false) runs cleanly with zero second copy") {
+    // Uses a 1-layer Recipe + Program + DrafterProgram instead of a 40-layer FullStack to avoid 39 redundant layers.
+    reset_shared_drafter();
+    reset_fast_drafter();
+    const GgufSet model_gguf(ttiom::test::require_path("TTIOM_MODEL"));
+    const q::Qwen4Args args = q::Qwen4Args::from_gguf(model_gguf);
+    const int vocab = args.vocab_size;
+    const int D = args.num_hidden_layers;
+    constexpr std::size_t kK = 8192U;
+    constexpr std::size_t kDown288Bytes = kK * 288U * 2U;
+
+    ttiom::dense::Config cfg{
+        .context_length = 4096,
+        .chunk_tokens = 32,
+        .sessions = 1,
+        .fp32 = "hc,qsa,indexer,router",
+        .kv_format = "bfp8_b",
+        .gr_fused = false,
+        .verify_rows = 4};
+    q::RecipeOptions ropt{
+        .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &shared_drafter_gguf()};
+    q::Recipe recipe(model_gguf, cfg, q::Precision::parse(cfg.fp32), std::move(ropt));
+    ttiom::dense::Context ctx{
+        .device = td::device(),
+        .decode_rows = 32,
+        .chunk_tokens = 32,
+        .upload = {},
+        .upload_sharded = {},
+        .sweep_tokens = 32,
+        .engram_layers = {},
+        .gguf = &model_gguf};
+    ttiom::dense::MemoryReport mem;
+    recipe.load(ctx, mem);
+
+    REQUIRE_FALSE(recipe.gr_fused());
+    const ttiom::dense::Weights* udw = recipe.drafter_weights();
+    REQUIRE(udw != nullptr);
+    CHECK(udw->size() > 0);
+    if (recorded_fused_drafter_weight_count() > 0) {
+        CHECK(udw->size() == recorded_fused_drafter_weight_count());
+    }
+    CHECK(udw->at(D, "attn_hyper_connection.down_inject.weight").buffer()->size() > kDown288Bytes);
+
+    tq::ZeroMoe zero_moe;
+    zero_moe.prepare(ctx);
+    ttiom::dense::ShapeEnv env{.device = td::device(), .R = 32, .config = cfg, .rows = 4, .step = 1};
+    q::Program backbone(env, recipe);
+    q::DrafterProgram drafter(env, recipe, backbone);
+    ttiom::dense::SegmentHooks hooks(zero_moe, nullptr, env, backbone, recipe.engram_layers());
+
+    // Zero-fill e0 and backbone.streams so Drafter reads deterministic finite inputs.
+    ttnn::copy(
+        ttnn::zeros(
+            drafter.e0().logical_shape(),
+            drafter.e0().dtype(),
+            drafter.e0().layout(),
+            std::ref(td::device()),
+            tt::tt_metal::MemoryConfig{}),
+        drafter.e0());
+    ttnn::copy(
+        ttnn::zeros(
+            backbone.buffers().streams.logical_shape(),
+            backbone.buffers().streams.dtype(),
+            backbone.buffers().streams.layout(),
+            std::ref(td::device()),
+            tt::tt_metal::MemoryConfig{}),
+        backbone.buffers().streams);
+
+    const std::vector<q::QsaRow> cu_qsa{
+        {.row = 0, .session = 0, .pos = 0},
+        {.row = 1, .session = 0, .pos = 1},
+        {.row = 2, .session = 0, .pos = 2},
+        {.row = 3, .session = 0, .pos = 3}};
+    const std::vector<int> cu_head{3};
+    drafter.set_tables(q::DrafterStepPlan{
+        .h_source = q::DrafterStepPlan::Source::backbone, .qsa_rows = cu_qsa, .head_rows = cu_head, .save_out = true});
+    drafter.write_tables();
+
+    const auto unfused_cu_ops = count_gr_ops([&] {
+        drafter.segment_a();
+        drafter.segment_b(hooks);
+        drafter.segment_h(hooks);
+        tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+    });
+    CHECK(unfused_cu_ops.gr_write_norm == 0);
+    CHECK(unfused_cu_ops.gr_down == 0);
+    CHECK(unfused_cu_ops.gr_up_mix == 0);
+    CHECK(unfused_cu_ops.hc_pre == 3);
+    CHECK(unfused_cu_ops.hc_post == 2);
+
+    std::vector<std::uint32_t> argmax(static_cast<std::size_t>(drafter.head_slots()));
+    const std::vector<int> draft_head{0};
+    for (int d = 0; d < 3; ++d) {
+        const std::vector<q::QsaRow> dq{{.row = 0, .session = 0, .pos = 4 + d}};
+        drafter.set_tables(q::DrafterStepPlan{
+            .h_source = d == 0 ? q::DrafterStepPlan::Source::pending : q::DrafterStepPlan::Source::streams,
+            .qsa_rows = dq,
+            .head_rows = draft_head,
+            .save_out = false});
+        drafter.write_tables();
+        env.rows = 1;
+        ++env.step;
+        drafter.segment_a();
+        drafter.segment_b(hooks);
+        drafter.segment_h(hooks);
+        tt::tt_metal::distributed::Finish(td::device().mesh_command_queue(0));
+        drafter.head().read_drafter_argmax(argmax);
+        const auto tok = static_cast<std::int32_t>(argmax[0]);
+        CHECK(tok >= 0);
+        CHECK(tok < vocab);
     }
 }
 
@@ -1117,9 +1090,10 @@ ttiom::SlotTensors make_synthetic_drafter_slots(ttnn::MeshDevice& device, const 
     slots.down = ttnn::create_device_tensor(spec, &device);
 
     const std::size_t slot_words = std::size_t{pages} * kWordsPerPage;
-    std::vector<std::uint32_t> host(std::size_t{count} * slot_words);
+    auto host = std::make_unique_for_overwrite<std::uint32_t[]>(std::size_t{count} * slot_words);
     auto& queue = device.mesh_command_queue(0);
     ttnn::Tensor* const mats[3] = {&slots.gate, &slots.up, &slots.down};
+    std::array<std::uint32_t, 2U * kWordsPerPage> pair{};
     for (std::uint32_t m = 0; m < 3U; ++m) {
         for (std::uint32_t e = 0; e < count; ++e) {
             // Valid bfp8_b exponent in [123, 126] (small finite magnitude, distinct per expert/matrix).
@@ -1129,14 +1103,21 @@ ttiom::SlotTensors make_synthetic_drafter_slots(ttnn::MeshDevice& device, const 
             const std::uint32_t mag0 = 8U + (((e * 37U) + (m * 17U)) & 0x1FU);
             const std::uint32_t mag1 = 8U + (((e * 53U) + (m * 29U) + 11U) & 0x1FU);
             const std::uint32_t mant_word = mag0 | ((0x80U | mag1) << 8U) | (mag1 << 16U) | ((0x80U | mag0) << 24U);
-            std::uint32_t* dst = host.data() + (std::size_t{e} * slot_words);
-            for (std::uint32_t p = 0; p < pages; ++p) {
-                std::fill_n(dst, kExpWords, exp_word);
-                std::fill_n(dst + kExpWords, kWordsPerPage - kExpWords, mant_word ^ ((p & 1U) ? 0x80808080U : 0U));
-                dst += kWordsPerPage;
+            std::fill_n(pair.data(), kExpWords, exp_word);
+            std::fill_n(pair.data() + kExpWords, kWordsPerPage - kExpWords, mant_word);
+            std::fill_n(pair.data() + kWordsPerPage, kExpWords, exp_word);
+            std::fill_n(pair.data() + kWordsPerPage + kExpWords, kWordsPerPage - kExpWords, mant_word ^ 0x80808080U);
+            std::uint32_t* dst = host.get() + (std::size_t{e} * slot_words);
+            std::uint32_t p = 0;
+            for (; p + 1U < pages; p += 2U) {
+                std::memcpy(dst, pair.data(), sizeof(pair));
+                dst += 2U * kWordsPerPage;
+            }
+            if (p < pages) {
+                std::memcpy(dst, pair.data(), kWordsPerPage * sizeof(std::uint32_t));
             }
         }
-        ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(host.data()), *mats[m], std::nullopt);
+        ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(host.get()), *mats[m], std::nullopt);
         tt::tt_metal::distributed::Finish(queue);
     }
     return slots;
@@ -1683,4 +1664,63 @@ TEST_CASE(
     fs.reset(0);
     fs.reset(1);
     moe.force_host = false;
+}
+
+TEST_CASE("drafter device: bitwise (d) ring invariance across draft(k=3) + catch_up at verify_rows=4") {
+    FastDrafterFixture& f = fast_drafter();
+    auto& moe = *f.moe;
+    auto& fs = *f.fs;
+    moe.force_host = false;
+    const int vocab = fs.recipe().args().vocab_size;
+    const int T = qsa_state_of(fs).tail_slots();
+    REQUIRE(T == 8);
+    constexpr std::size_t kTailRowBytes = 128 * sizeof(float);
+
+    // 7 rows (pos 0..6, last_pos % 4 == 2 so unpooled tail holds 4, 5, 6), then 3 rows (pos 7..9, closes block 1).
+    const std::vector<std::int32_t> tok1{10, 11, 12, 13, 14, 15, 16};
+    const std::vector<std::int32_t> nxt1{11, 12, 13, 14, 15, 16, 17};
+    const std::vector<std::int32_t> tok2{17, 18, 19};
+    const std::vector<std::int32_t> nxt2{18, 19, 20};
+    const Step step1{.mode = Mode::Prefill, .tokens = tok1, .start_pos = 0, .logits = Logits::None};
+    const Step step2{.mode = Mode::Prefill, .tokens = tok2, .start_pos = 7, .logits = Logits::None};
+    const std::vector<int> s0{0};
+
+    // Reference: never drafted.
+    fs.reset(0);
+    fs.stack().run(step1);
+    const CatchUp cu1_ref{.session = 0, .first_row = 0, .rows = 7, .next_tokens = nxt1, .draft = false};
+    fs.stack().drafter().catch_up(std::span(&cu1_ref, 1));
+    fs.stack().run(step2);
+    const CatchUp cu2{.session = 0, .first_row = 0, .rows = 3, .next_tokens = nxt2, .draft = true};
+    fs.stack().drafter().catch_up(std::span(&cu2, 1));
+    std::vector<std::int32_t> d_ref(1);
+    fs.stack().drafter().draft(s0, 1, d_ref);
+    const std::vector<float> logits_ref = read_logits(fs.stack(), 0, vocab);
+    const auto kv_ref = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 10);
+
+    // With draft(k=3) in between (chain rows write scratch positions 7, 8 -> ring slots 7, 0; tail 4, 5, 6 untouched).
+    fs.reset(0);
+    fs.stack().run(step1);
+    const CatchUp cu1_dft{.session = 0, .first_row = 0, .rows = 7, .next_tokens = nxt1, .draft = true};
+    fs.stack().drafter().catch_up(std::span(&cu1_dft, 1));
+    std::vector<std::int32_t> scratch_drafts(3);
+    fs.stack().drafter().draft(s0, 3, scratch_drafts);
+    fs.stack().run(step2);
+    fs.stack().drafter().catch_up(std::span(&cu2, 1));
+    std::vector<std::int32_t> d_after(1);
+    fs.stack().drafter().draft(s0, 1, d_after);
+    const std::vector<float> logits_after = read_logits(fs.stack(), 0, vocab);
+    const auto kv_after = tq::read_qsa_bytes(qsa_state_of(fs), q::kDrafterQsa, 0, 10);
+
+    CHECK(d_after == d_ref);
+    CHECK(bytes_equal(logits_after, logits_ref));
+    CHECK(kv_after.k == kv_ref.k);
+    CHECK(kv_after.v == kv_ref.v);
+    CHECK(kv_after.pooled == kv_ref.pooled);
+    // Every true position in the ring window [10 - T, 10) has its ring slot p % T bitwise equal.
+    for (int p = 10 - T; p < 10; ++p) {
+        const std::size_t off = static_cast<std::size_t>(p % T) * kTailRowBytes;
+        CHECK(std::memcmp(kv_after.tail.data() + off, kv_ref.tail.data() + off, kTailRowBytes) == 0);
+    }
+    fs.reset(0);
 }
