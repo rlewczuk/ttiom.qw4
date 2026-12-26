@@ -7217,12 +7217,12 @@ void add_qsa_topk(Table& t) {
     };
 
     const std::vector<TopkSpec> specs = {
-        {"qsa_topk/shortcut-bf16-m1", 2048U, 512U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
-        {"qsa_topk/8k-bf16-m1", 2048U, 2048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
-        {"qsa_topk/256k-bf16-m1", 65568U, 65536U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
-        {"qsa_topk/500k-130k-bf16-m1", 131104U, 130048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
-        {"qsa_topk/500k-131k-bf16-m1", 131104U, 131072U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
-        {"qsa_topk/500k-131k-bf16-m4", 131104U, 131072U, 4U, DataType::BFLOAT16, true, QsaTopkOrder::FusedBf16},
+        {"qsa_topk/shortcut-bf16-m1", 2048U, 512U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/8k-bf16-m1", 2048U, 2048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/256k-bf16-m1", 65568U, 65536U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/500k-130k-bf16-m1", 131104U, 130048U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/500k-131k-bf16-m1", 131104U, 131072U, 1U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
+        {"qsa_topk/500k-131k-bf16-m4", 131104U, 131072U, 4U, DataType::BFLOAT16, true, QsaTopkOrder::AscendingId},
         {"qsa_topk/500k-131k-fp32-m1", 131104U, 131072U, 1U, DataType::FLOAT32, true, QsaTopkOrder::AscendingId},
         {"qsa_topk/500k-131k-fp32-m4", 131104U, 131072U, 4U, DataType::FLOAT32, true, QsaTopkOrder::AscendingId},
         {"qsa_topk/500k-131k-bf16-m1-desc",

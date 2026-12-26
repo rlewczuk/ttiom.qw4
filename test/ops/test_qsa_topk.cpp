@@ -455,6 +455,83 @@ TEST_SUITE("host") {
             plan_qsa_topk(11U, 10U, 4096ULL, DataType::BFLOAT16, QsaTopkOrder::AscendingId), std::invalid_argument);
     }
 
+    TEST_CASE("partition_qsa_topk_active and qsa_topk_use_u16_hist cover all regimes and u16 overflow boundary") {
+        // Degenerate zero grid.
+        CHECK(partition_qsa_topk_active(0U, 8U, 2048U).active_cores == 0U);
+        CHECK(partition_qsa_topk_active(8U, 0U, 2048U).active_cores == 0U);
+
+        // 8x8 group (M_live = 1): 1-level 8x1 for <= 8192, 8x2 for <= 16384, 8x4 for <= 32768, 8x8 above.
+        {
+            const auto a512 = partition_qsa_topk_active(8U, 8U, 512U);
+            CHECK(a512.active_w == 8U);
+            CHECK(a512.active_h == 1U);
+            CHECK(a512.active_cores == 8U);
+
+            const auto a2048 = partition_qsa_topk_active(8U, 8U, 2048U);
+            CHECK(a2048.active_w == 8U);
+            CHECK(a2048.active_h == 1U);
+            CHECK(a2048.active_cores == 8U);
+
+            const auto a4096 = partition_qsa_topk_active(8U, 8U, 4096U);
+            CHECK(a4096.active_w == 8U);
+            CHECK(a4096.active_h == 1U);
+            CHECK(a4096.active_cores == 8U);
+
+            const auto a8192 = partition_qsa_topk_active(8U, 8U, 8192U);
+            CHECK(a8192.active_w == 8U);
+            CHECK(a8192.active_h == 1U);
+            CHECK(a8192.active_cores == 8U);
+
+            const auto a16384 = partition_qsa_topk_active(8U, 8U, 16384U);
+            CHECK(a16384.active_w == 8U);
+            CHECK(a16384.active_h == 2U);
+            CHECK(a16384.active_cores == 16U);
+
+            const auto a32768 = partition_qsa_topk_active(8U, 8U, 32768U);
+            CHECK(a32768.active_w == 8U);
+            CHECK(a32768.active_h == 4U);
+            CHECK(a32768.active_cores == 32U);
+
+            const auto a65536 = partition_qsa_topk_active(8U, 8U, 65536U);
+            CHECK(a65536.active_w == 8U);
+            CHECK(a65536.active_h == 8U);
+            CHECK(a65536.active_cores == 64U);
+
+            const auto a131072 = partition_qsa_topk_active(8U, 8U, 131072U);
+            CHECK(a131072.active_w == 8U);
+            CHECK(a131072.active_h == 8U);
+            CHECK(a131072.active_cores == 64U);
+        }
+
+        // Sweep M_live = 1..32 and len_r in 512..524288 on 8x8, 4x4, 2x2, 1x1 grids: active rectangle always fits
+        // within group and is non-empty.
+        for (const auto [gw, gh] :
+             std::vector<std::pair<std::uint32_t, std::uint32_t>>{{8, 8}, {4, 4}, {2, 2}, {1, 1}}) {
+            for (const std::uint32_t m_live : {1U, 2U, 3U, 4U, 5U, 8U, 16U, 32U}) {
+                const auto grp = partition_qsa_topk_groups(gw, gh, m_live);
+                for (const std::uint32_t len_r :
+                     {512U, 513U, 2048U, 4096U, 8192U, 16384U, 32768U, 65536U, 131072U, 524288U}) {
+                    const auto act = partition_qsa_topk_active(gw, grp.rows_per_group, len_r);
+                    CHECK(act.active_w >= 1U);
+                    CHECK(act.active_w <= gw);
+                    CHECK(act.active_h >= 1U);
+                    CHECK(act.active_h <= grp.rows_per_group);
+                    CHECK(act.active_cores == act.active_w * act.active_h);
+                }
+            }
+        }
+
+        // Exact u16 histogram boundary: chunk_elems <= kQsaTopkMaxL1Keys (16,384) and chunk_elems * active_w <= 65535.
+        CHECK(qsa_topk_use_u16_hist(kQsaTopkMaxL1Keys, 1U));
+        CHECK_FALSE(qsa_topk_use_u16_hist(kQsaTopkMaxL1Keys + 1U, 1U));
+        CHECK(qsa_topk_use_u16_hist(16383U, 4U));             // 65,532 <= 65,535
+        CHECK_FALSE(qsa_topk_use_u16_hist(16384U, 4U));       // 65,536 > 65,535
+        CHECK(qsa_topk_use_u16_hist(8191U, 8U));              // 65,528 <= 65,535
+        CHECK_FALSE(qsa_topk_use_u16_hist(8192U, 8U));        // 65,536 > 65,535 (500K M_live=4 boundary)
+        CHECK(qsa_topk_use_u16_hist(2048U, 8U));              // 16,384 <= 65,535 (500K M_live=1)
+        CHECK_FALSE(qsa_topk_use_u16_hist(0x40000000U, 8U));  // 32-bit multiply overflow must not wrap
+    }
+
     TEST_CASE("full_sort_topk and verify_topk_exact_set pass Exit 3521 fixture and catch negative mutations") {
         constexpr std::uint32_t kT = 4096U;
         constexpr std::uint32_t kStart = 128U;
@@ -1620,5 +1697,181 @@ TEST_SUITE("device") {
         }
 
         ttnn::operations::trace::release_trace(&dev, tid);
+    }
+
+    TEST_CASE("qsa_topk: adaptive active-grid regimes, mixed-len_r semaphore reuse, ties/-inf/NaN, and u16 boundary") {
+        auto& dev = ttiom::test::dense::device();
+        constexpr std::uint32_t kT = 65536U;
+        const std::uint16_t neg_inf_bf16 = 0xFF80U;
+        const std::uint16_t nan_bf16 = 0x7FC0U;
+        const std::uint16_t tie_bf16 = float_to_bf16_bits(2.5F);
+        const std::uint16_t hi_bf16 = float_to_bf16_bits(12.0F);
+        const std::uint16_t lo_bf16 = float_to_bf16_bits(-3.0F);
+
+        std::vector<std::uint16_t> bf16_host(std::size_t{kQsaTopkRows} * kT, lo_bf16);
+        std::vector<float> fp32_host(std::size_t{kQsaTopkRows} * kT, -3.0F);
+        for (std::uint32_t r = 0; r < 16U; ++r) {
+            const std::size_t row_off = std::size_t{r} * kT;
+            for (std::uint32_t c = 0; c < kT; ++c) {
+                if ((c % 37U) == (r % 7U)) {
+                    bf16_host[row_off + c] = neg_inf_bf16;
+                    fp32_host[row_off + c] = -std::numeric_limits<float>::infinity();
+                } else if ((c % 53U) == (r % 11U)) {
+                    bf16_host[row_off + c] = nan_bf16;
+                    fp32_host[row_off + c] = std::numeric_limits<float>::quiet_NaN();
+                } else if ((c % 5U) == 0U) {
+                    bf16_host[row_off + c] = tie_bf16;
+                    fp32_host[row_off + c] = 2.5F;
+                }
+            }
+            // Plant 128 strict-top blocks across [0, 65536), leaving 384 slots to be filled from the tie group.
+            for (std::uint32_t i = 0; i < 128U; ++i) {
+                const std::uint32_t pos = (i < 64U) ? (i * 7U + 1U) : (kT - 1U - (i - 64U) * 19U);
+                bf16_host[row_off + pos] = hi_bf16;
+                fp32_host[row_off + pos] = 12.0F;
+            }
+        }
+
+        const auto ord_bf16 = to_ordered_bf16(bf16_host);
+        const auto ord_fp32 = to_ordered_fp32(fp32_host);
+        const Tensor bf16_dev = upload_bf16_scores(dev, bf16_host, kT);
+        const Tensor fp32_dev = upload_fp32_scores(dev, fp32_host, kT);
+
+        // 1. M_live = 1..4 across every adaptive active-grid threshold (128..65,536 blocks = 512..262,144 tokens).
+        for (const std::uint32_t m_live : {1U, 2U, 3U, 4U}) {
+            const Tensor live_dev = upload_live_rows(dev, m_live);
+            for (const std::uint32_t len_r : {128U, 512U, 513U, 2048U, 4096U, 8192U, 16384U, 32768U, 65536U}) {
+                CAPTURE(m_live);
+                CAPTURE(len_r);
+                std::vector<std::uint32_t> windows(2U * kQsaTopkRows, 0U);
+                for (std::uint32_t r = 0; r < m_live; ++r) {
+                    windows[2U * r] = 0U;
+                    windows[2U * r + 1U] = len_r;
+                }
+                const Tensor win_dev = upload_windows(dev, windows);
+                Tensor picks_bf16 = alloc_picks(dev);
+                qsa_topk(bf16_dev, win_dev, picks_bf16, {}, live_dev);
+                const auto got_bf16 = picks_bf16.to_vector<std::uint32_t>();
+                const auto ref_bf16 = full_sort_topk(
+                    ord_bf16,
+                    windows,
+                    kQsaTopkRows,
+                    kT,
+                    kQsaTopkBf16NegInfOrdered,
+                    QsaTopkOrder::AscendingId,
+                    true,
+                    m_live);
+                CHECK(got_bf16 == ref_bf16);
+                const auto chk_bf16 = verify_topk_exact_set(
+                    ord_bf16,
+                    windows,
+                    got_bf16,
+                    kQsaTopkRows,
+                    kT,
+                    kQsaTopkBf16NegInfOrdered,
+                    QsaTopkOrder::AscendingId,
+                    true,
+                    m_live);
+                CHECK_MESSAGE(chk_bf16.ok, chk_bf16.reason);
+            }
+        }
+
+        // 2. Mixed-len_r rows inside the same group (M_live = 16 -> 2 rows/group on 8x8): alternating 2,048 (8x1,
+        // u16 hist) and 65,536 (8x1, u32 hist) in both orders, stressing per-row semaphore reuse and u16/u32 mode
+        // transitions across rows, including CQ0 trace replay.
+        {
+            std::vector<std::uint32_t> win_a(2U * kQsaTopkRows, 0U);
+            std::vector<std::uint32_t> win_b(2U * kQsaTopkRows, 0U);
+            for (std::uint32_t r = 0; r < 16U; ++r) {
+                const bool small_a = (r < 8U);
+                win_a[2U * r] = 0U;
+                win_a[2U * r + 1U] = small_a ? 2048U : 65536U;
+                win_b[2U * r] = 0U;
+                win_b[2U * r + 1U] = small_a ? 65536U : 2048U;
+            }
+            const Tensor live16 = upload_live_rows(dev, 16U);
+            Tensor tr_win = upload_windows(dev, win_a);
+            const Tensor win_a_src = upload_windows(dev, win_a);
+            const Tensor win_b_src = upload_windows(dev, win_b);
+            Tensor picks_bf16 = alloc_picks(dev);
+            Tensor picks_fp32 = alloc_picks(dev);
+
+            // Eager BF16 & FP32
+            qsa_topk(bf16_dev, tr_win, picks_bf16, {}, live16);
+            CHECK(
+                picks_bf16.to_vector<std::uint32_t>() == full_sort_topk(
+                                                             ord_bf16,
+                                                             win_a,
+                                                             kQsaTopkRows,
+                                                             kT,
+                                                             kQsaTopkBf16NegInfOrdered,
+                                                             QsaTopkOrder::AscendingId,
+                                                             true,
+                                                             16U));
+
+            qsa_topk(fp32_dev, tr_win, picks_fp32, {}, live16);
+            CHECK(
+                picks_fp32.to_vector<std::uint32_t>() == full_sort_topk(
+                                                             ord_fp32,
+                                                             win_a,
+                                                             kQsaTopkRows,
+                                                             kT,
+                                                             kQsaTopkFp32NegInfOrdered,
+                                                             QsaTopkOrder::AscendingId,
+                                                             true,
+                                                             16U));
+
+            // Traced replay toggling small->large and large->small mixed rows
+            const auto tid = ttnn::operations::trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+            qsa_topk(bf16_dev, tr_win, picks_bf16, {}, live16);
+            ttnn::operations::trace::end_trace_capture(&dev, tid, ttnn::QueueId(0));
+
+            for (const bool use_b : {true, false, true}) {
+                ttnn::copy(use_b ? win_b_src : win_a_src, tr_win);
+                tt::tt_metal::distributed::Finish(dev.mesh_command_queue());
+                ttnn::operations::trace::execute_trace(&dev, tid, ttnn::QueueId(0), /*blocking=*/true);
+                const auto& win = use_b ? win_b : win_a;
+                CHECK(
+                    picks_bf16.to_vector<std::uint32_t>() == full_sort_topk(
+                                                                 ord_bf16,
+                                                                 win,
+                                                                 kQsaTopkRows,
+                                                                 kT,
+                                                                 kQsaTopkBf16NegInfOrdered,
+                                                                 QsaTopkOrder::AscendingId,
+                                                                 true,
+                                                                 16U));
+            }
+            ttnn::operations::trace::release_trace(&dev, tid);
+        }
+
+        // 3. Exact u16 overflow boundary: M_live = 4, len_r = 131,072 (524,288 tokens) -> chunk = 8,192, active_w = 8,
+        // chunk * active_w = 65,536 > 65,535. All 131,072 elements tied at one BF16 value would wrap u16 to 0 if u16
+        // mode were mistakenly selected.
+        {
+            constexpr std::uint32_t kT500 = 131072U;
+            const std::vector<std::uint16_t> all_tied(std::size_t{kQsaTopkRows} * kT500, tie_bf16);
+            std::vector<std::uint32_t> windows(2U * kQsaTopkRows, 0U);
+            for (std::uint32_t r = 0; r < 4U; ++r) {
+                windows[2U * r] = 0U;
+                windows[2U * r + 1U] = kT500;
+            }
+            const Tensor tied_dev = upload_bf16_scores(dev, all_tied, kT500);
+            const Tensor win_dev = upload_windows(dev, windows);
+            const Tensor live4 = upload_live_rows(dev, 4U);
+            Tensor picks_dev = alloc_picks(dev);
+            qsa_topk(tied_dev, win_dev, picks_dev, {}, live4);
+            const auto got = picks_dev.to_vector<std::uint32_t>();
+            for (std::uint32_t r = 0; r < 4U; ++r) {
+                for (std::uint32_t j = 0; j < kQsaTopkK; ++j) {
+                    CHECK(got[std::size_t{r} * kQsaTopkK + j] == j);
+                }
+            }
+            for (std::uint32_t r = 4U; r < kQsaTopkRows; ++r) {
+                for (std::uint32_t j = 0; j < kQsaTopkK; ++j) {
+                    CHECK(got[std::size_t{r} * kQsaTopkK + j] == skip_row);
+                }
+            }
+        }
     }
 }

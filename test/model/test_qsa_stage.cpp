@@ -3231,7 +3231,7 @@ TEST_SUITE("full") {
 
             // (a) p = 2,050 (2,051 visible positions, visible = 512): shortcut path.
             const ProbedRun p2050 = run_probed(d_fused, {{0, 2050}});
-            verify_probed(p2050, {{0, 2050}}, t::TopkOrder::FusedBf16);
+            verify_probed(p2050, {{0, 2050}}, t::TopkOrder::AscendingId);
             CHECK(row_has_pick(p2050.picks, 0, 511U));
             CHECK_FALSE(row_has_pick(p2050.picks, 0, 512U));
             CHECK(p2050.stats.last_scorer == q::QsaScorerPath::QsaScan);  // probing=true keeps scores alive
@@ -3255,7 +3255,7 @@ TEST_SUITE("full") {
 
             // (b) p = 2,051 (2,052 visible positions, visible = 513, closes block 512): full radix top-k path.
             const ProbedRun p2051 = run_probed(d_fused, {{0, 2051}});
-            verify_probed(p2051, {{0, 2051}}, t::TopkOrder::FusedBf16);
+            verify_probed(p2051, {{0, 2051}}, t::TopkOrder::AscendingId);
             CHECK(row_has_pick(p2051.picks, 0, 512U));
             CHECK_FALSE(row_has_pick(p2051.picks, 0, 513U));
             CHECK(p2051.stats.last_scorer == q::QsaScorerPath::QsaScan);
@@ -3338,7 +3338,7 @@ TEST_SUITE("full") {
 
             const std::vector<std::pair<int, std::int64_t>> mixed{{0, 2050}, {1, 2052}};
             const ProbedRun pm = run_probed(d_fused, mixed);
-            verify_probed(pm, mixed, t::TopkOrder::FusedBf16);
+            verify_probed(pm, mixed, t::TopkOrder::AscendingId);
             CHECK(row_has_pick(pm.picks, 0, 511U));
             CHECK_FALSE(row_has_pick(pm.picks, 0, 512U));
             CHECK(row_has_pick(pm.picks, 1, kQuarter + 512U));
@@ -3372,14 +3372,14 @@ TEST_SUITE("full") {
             plant_pooled(st_fused, amps);
 
             const ProbedRun p992 = run_probed(d_fused, {{1, 3968}});
-            verify_probed(p992, {{1, 3968}}, t::TopkOrder::FusedBf16);
+            verify_probed(p992, {{1, 3968}}, t::TopkOrder::AscendingId);
             CHECK_FALSE(row_has_pick(p992.picks, 0, kQuarter + 992U));
             CHECK(p992.stats.last_scorer == q::QsaScorerPath::QsaScan);
             CHECK(p992.stats.topk_shortcut_rows == 0U);
             CHECK(p992.stats.topk_radix_rows == 1U);
 
             const ProbedRun p993 = run_probed(d_fused, {{1, 3972}});
-            verify_probed(p993, {{1, 3972}}, t::TopkOrder::FusedBf16);
+            verify_probed(p993, {{1, 3972}}, t::TopkOrder::AscendingId);
             CHECK(row_has_pick(p993.picks, 0, kQuarter + 992U));
             CHECK_FALSE(row_has_pick(p993.picks, 0, kQuarter + 993U));
             const SilentRun t993 = run_silent(prog_f, d_fused, {{1, 3972}}, true);
@@ -3398,7 +3398,7 @@ TEST_SUITE("full") {
             plant_pooled(st_fused, amps);
 
             const ProbedRun p1023 = run_probed(d_fused, {{1, 4092}});
-            verify_probed(p1023, {{1, 4092}}, t::TopkOrder::FusedBf16);
+            verify_probed(p1023, {{1, 4092}}, t::TopkOrder::AscendingId);
             CHECK(row_has_pick(p1023.picks, 0, kQuarter + 1022U));
             CHECK_FALSE(row_has_pick(p1023.picks, 0, kQuarter + 1023U));
             for (std::uint32_t pad = 2U * kQuarter; pad < kTotalT; ++pad) {
@@ -3443,7 +3443,7 @@ TEST_SUITE("full") {
                 tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
             }
             const ProbedRun p1024 = run_probed(d_fused, {{1, 4095}});
-            verify_probed(p1024, {{1, 4095}}, t::TopkOrder::FusedBf16);
+            verify_probed(p1024, {{1, 4095}}, t::TopkOrder::AscendingId);
             CHECK(row_has_pick(p1024.picks, 0, kQuarter + 1023U));
             for (std::uint32_t pad = 2U * kQuarter; pad < kTotalT; ++pad) {
                 CHECK_FALSE(row_has_pick(p1024.picks, 0, pad));

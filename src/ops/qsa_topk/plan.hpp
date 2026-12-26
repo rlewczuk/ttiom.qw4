@@ -89,6 +89,12 @@ struct QsaTopkGroupPartition {
     std::uint32_t group_cores = 0;
 };
 
+struct QsaTopkActiveGrid {
+    std::uint32_t active_w = 0;
+    std::uint32_t active_h = 0;
+    std::uint32_t active_cores = 0;
+};
+
 struct QsaTopkPlan {
     std::uint32_t grid_w = 0;
     std::uint32_t grid_h = 0;
@@ -103,6 +109,11 @@ struct QsaTopkPlan {
 
 QsaTopkGroupPartition partition_qsa_topk_groups(
     std::uint32_t grid_w, std::uint32_t grid_h, std::uint32_t m_live) noexcept;
+
+QsaTopkActiveGrid partition_qsa_topk_active(
+    std::uint32_t grid_w, std::uint32_t rows_per_group, std::uint32_t len_r) noexcept;
+
+bool qsa_topk_use_u16_hist(std::uint32_t chunk_elems, std::uint32_t active_w) noexcept;
 
 QsaTopkPlan plan_qsa_topk(
     std::uint32_t grid_x,

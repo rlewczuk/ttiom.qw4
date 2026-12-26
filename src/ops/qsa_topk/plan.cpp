@@ -86,6 +86,37 @@ QsaTopkGroupPartition partition_qsa_topk_groups(
     };
 }
 
+QsaTopkActiveGrid partition_qsa_topk_active(
+    std::uint32_t grid_w, std::uint32_t rows_per_group, std::uint32_t len_r) noexcept {
+    if (grid_w == 0U || rows_per_group == 0U) {
+        return {};
+    }
+    std::uint32_t desired_w = grid_w;
+    std::uint32_t desired_h = rows_per_group;
+    if (len_r <= 8192U) {
+        desired_w = 8U;
+        desired_h = 1U;
+    } else if (len_r <= 16384U) {
+        desired_w = 8U;
+        desired_h = 2U;
+    } else if (len_r <= 32768U) {
+        desired_w = 8U;
+        desired_h = 4U;
+    }
+    const std::uint32_t active_w = std::min(desired_w, grid_w);
+    const std::uint32_t active_h = std::min(desired_h, rows_per_group);
+    return QsaTopkActiveGrid{
+        .active_w = active_w,
+        .active_h = active_h,
+        .active_cores = active_w * active_h,
+    };
+}
+
+bool qsa_topk_use_u16_hist(std::uint32_t chunk_elems, std::uint32_t active_w) noexcept {
+    return chunk_elems <= kQsaTopkMaxL1Keys &&
+           static_cast<std::uint64_t>(chunk_elems) * static_cast<std::uint64_t>(active_w) <= 65535ULL;
+}
+
 QsaTopkPlan plan_qsa_topk(
     std::uint32_t grid_x,
     std::uint32_t grid_y,
