@@ -182,15 +182,20 @@ public:
 bool has_final(const Lines& out, const std::string& id) { return !of(out, "final", id).empty(); }
 
 // Serves `lines` (one write), closes stdin and returns stdout's lines; run() must return 0.
-Lines serve(EngineHarness& h, const std::vector<json>& lines) {
+// Also waits for `host_cache_loaded` on stderr so FakeBackend's async `load_initial_experts(false)` thread
+// finishes emitting `cache_loaded`, `device_memory` (at info), and `host_cache_loaded` before callers inspect
+// `h.err().lines()`. Callers must use a backend (default FakeBackend or a Forwarding wrapper) that emits
+// `host_cache_loaded`.
+Lines serve(EngineHarness& h, const std::vector<json>& lines, ttiom::engine::Backend* backend = nullptr) {
     std::string all;
     for (const json& l : lines) {
         all += l.dump() + "\n";
     }
     h.send(all);
     h.close();
-    h.start();
+    h.start(backend);
     CHECK(h.join() == 0);
+    REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "host_cache_loaded").empty(); }));
     return h.out().lines();
 }
 
@@ -1490,6 +1495,39 @@ TEST_SUITE("requests") {
                 CHECK(diags.empty());
             }
         }
+    }
+
+    TEST_CASE("stderr: serve waits for async initial-load diags before returning") {
+        class DelayedInitialLoad final : public Forwarding {
+        public:
+            using Forwarding::Forwarding;
+            ~DelayedInitialLoad() override {
+                if (loader_.joinable()) {
+                    loader_.join();
+                }
+            }
+            DelayedInitialLoad(const DelayedInitialLoad&) = delete;
+            DelayedInitialLoad& operator=(const DelayedInitialLoad&) = delete;
+            ttiom::perf::Totals breakdown() const override { return fake_.breakdown(); }
+            void load_initial_experts(bool wait) override {
+                if (wait) {
+                    fake_.load_initial_experts(true);
+                    return;
+                }
+                loader_ = std::thread([this] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    fake_.load_initial_experts(true);
+                });
+            }
+
+        private:
+            std::thread loader_;
+        };
+        EngineHarness h({"log.level=info"});
+        DelayedInitialLoad backend(h);
+        const json f{{"text", "x"}, {"max_tokens", 3}};
+        serve(h, {gen("a", f), gen("b", f)}, &backend);
+        CHECK(of(h.err().lines(), "diag").size() == 11);
     }
 
     TEST_CASE("breakdown: every final carries the three phases; counts per step; zeros where nothing ran") {
