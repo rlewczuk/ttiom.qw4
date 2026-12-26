@@ -12,6 +12,9 @@
 #include <string>
 #include <vector>
 
+#include "host/card_host_kernels.hpp"
+#include "host/cpu_features.hpp"
+#include "host/mxfp4_kernels.hpp"
 #include "host/sweep.hpp"
 #include "ttiom/loader/card.hpp"
 #include "ttiom/reader/reader.hpp"
@@ -21,6 +24,8 @@ namespace ttiom::host::detail {
 namespace {
 
 constexpr int kTile = 32;
+constexpr int kChunk = 16;
+constexpr int kQuantizeRows = 4;
 constexpr std::size_t kFixedBytes = std::size_t{64} * 1024;
 const char* const kWho = "HostKernel (card)";
 
@@ -160,25 +165,46 @@ void eval_card_block(gguf::Type type, const std::byte* slice, int tile_n, int kt
     }
 }
 
+void eval_card_rows_avx512(
+    gguf::Type type,
+    const std::byte* slice,
+    int tile_n,
+    int kt,
+    int n_rows,
+    const float* const* xs_fp32,
+    const std::byte* const* xs_bf16,
+    float* const* out) {
+    switch (type) {
+        case gguf::Type::TTIOM_BFP4_B: card::bfp4_kn_rows_dot(slice, tile_n, kt, n_rows, xs_fp32, out); return;
+        case gguf::Type::TTIOM_MXFP4_CODED: mxfp4::rows_dot(slice, kt, tile_n, n_rows, xs_bf16, out); return;
+        case gguf::Type::TTIOM_BFP8_B: card::bfp8_nk_rows_dot(slice, tile_n, kt, n_rows, xs_fp32, out); return;
+        default: invalid("unsupported Card expert tensor type " + std::string(gguf::type_name(type)));
+    }
+}
+
 struct CardLayerMeta {
     std::array<gguf::Type, 3> types{};
     std::array<std::size_t, 3> slice_bytes{};
     std::size_t up_offset = 0;
     std::size_t down_offset = 0;
     std::uint64_t slot_bytes = 0;
+    bool needs_x_bf16 = false;
 };
 
 struct CardLayout {
     moe::MoeShape shape{};
+    bool needs_x_bf16 = false;
     std::vector<CardLayerMeta> layers;
 };
 
 std::uint64_t card_scratch_bytes(const CardLayout& layout, int max_rows) {
     const int rows = std::max(max_rows, 1);
     const int picks = PickTable::max_picks_for(kWho, rows, layout.shape.k);
+    const std::size_t x_total =
+        layout.needs_x_bf16 ? static_cast<std::size_t>(rows) * mxfp4::act_bytes(layout.shape.dim) : 0U;
     const std::size_t h_total =
         static_cast<std::size_t>(picks) * static_cast<std::size_t>(layout.shape.inter) * sizeof(float);
-    return h_total + PickTable::bytes_for(rows, picks, std::max(layout.shape.experts, 1)) + kFixedBytes;
+    return x_total + h_total + PickTable::bytes_for(rows, picks, std::max(layout.shape.experts, 1)) + kFixedBytes;
 }
 
 class CardHostKernel final : public HostKernel {
@@ -188,8 +214,13 @@ public:
         table_(make_table(layout, max_rows)),
         hidden_(layout.shape.dim),
         inter_(layout.shape.inter),
+        use_avx512_(missing_mxfp4_cpu_feature(cpu_features()) == nullptr),
         ha_(static_cast<std::size_t>(table_.max_picks()) * static_cast<std::size_t>(inter_) * sizeof(float)),
-        sweep_(pool, units(), layout.shape.experts) {}
+        sweep_(pool, units(), layout.shape.experts) {
+        if (use_avx512_ && layout_.needs_x_bf16) {
+            xa_ = Scratch(static_cast<std::size_t>(table_.max_rows()) * mxfp4::act_bytes(hidden_));
+        }
+    }
 
     ~CardHostKernel() override { sweep_.wait(); }
     CardHostKernel(const CardHostKernel&) = delete;
@@ -218,8 +249,11 @@ public:
         x_data_ = x.data();
         y_data_ = y.data();
         n_rows_ = rows;
+        const CardLayerMeta& lm = layout_.layers[static_cast<std::size_t>(layer)];
         SweepJob job;
-        job.prologue_tasks = 0;
+        job.prologue_tasks = (use_avx512_ && lm.needs_x_bf16)
+                                 ? static_cast<std::size_t>((rows + kQuantizeRows - 1) / kQuantizeRows)
+                                 : 0U;
         job.n_active = table_.n_active();
         job.landed = table_.active_landed();
         job.waves = table_.waves(n_waves);
@@ -250,15 +284,31 @@ private:
         SweepUnits u;
         u.gate_up_units = inter_ / kTile;
         u.down_blocks = hidden_ / kTile;
-        u.prologue = nullptr;
+        u.prologue = &CardHostKernel::quantize_task;
         u.gate_up = &CardHostKernel::gate_up_unit;
         u.down = &CardHostKernel::down_unit;
         u.ctx = this;
         return u;
     }
 
+    std::byte* x_bf16_row(int r) const {
+        return xa_.as<std::byte>() + static_cast<std::size_t>(r) * mxfp4::act_bytes(hidden_);
+    }
+
     float* h_slot(int s) const {
         return ha_.as<float>() + static_cast<std::size_t>(s) * static_cast<std::size_t>(inter_);
+    }
+
+    std::byte* h_bf16_slot(int s) const { return reinterpret_cast<std::byte*>(h_slot(s)); }
+
+    static void quantize_task(void* ctx, std::size_t task, int /*worker*/) {
+        const auto& m = *static_cast<const CardHostKernel*>(ctx);
+        const int r0 = static_cast<int>(task) * kQuantizeRows;
+        const int r1 = std::min(m.n_rows_, r0 + kQuantizeRows);
+        for (int r = r0; r < r1; ++r) {
+            const float* xr = m.x_data_ + static_cast<std::size_t>(r) * static_cast<std::size_t>(m.hidden_);
+            mxfp4::round_row(xr, m.hidden_, m.x_bf16_row(r));
+        }
     }
 
     static void gate_up_unit(void* ctx, int a, int unit, int /*worker*/) {
@@ -273,24 +323,63 @@ private:
         const int c0 = unit * kTile;
         const float limit = m.layout_.shape.swiglu_limit;
 
-        std::array<float, kTile> g_buf{};
-        std::array<float, kTile> u_buf{};
-        for (int s = es[e]; s < es[e + 1]; ++s) {
-            const int row = t.slot_row()[s];
-            const float* xr = m.x_data_ + static_cast<std::size_t>(row) * static_cast<std::size_t>(m.hidden_);
-            eval_card_block(lm.types[0], gate, unit, kt, xr, g_buf.data());
-            eval_card_block(lm.types[1], up, unit, kt, xr, u_buf.data());
-            const float weight = t.slot_weight()[s];
-            float* dst = m.h_slot(s) + c0;
-            for (int j = 0; j < kTile; ++j) {
-                float gv = g_buf[j];
-                float uv = u_buf[j];
-                if (limit > 0.0F) {
-                    gv = std::min(gv, limit);
-                    uv = std::clamp(uv, -limit, limit);
+        if (!m.use_avx512_) {
+            std::array<float, kTile> g_buf{};
+            std::array<float, kTile> u_buf{};
+            for (int s = es[e]; s < es[e + 1]; ++s) {
+                const int row = t.slot_row()[s];
+                const float* xr = m.x_data_ + static_cast<std::size_t>(row) * static_cast<std::size_t>(m.hidden_);
+                eval_card_block(lm.types[0], gate, unit, kt, xr, g_buf.data());
+                eval_card_block(lm.types[1], up, unit, kt, xr, u_buf.data());
+                const float weight = t.slot_weight()[s];
+                float* dst = m.h_slot(s) + c0;
+                for (int j = 0; j < kTile; ++j) {
+                    float gv = g_buf[j];
+                    float uv = u_buf[j];
+                    if (limit > 0.0F) {
+                        gv = std::min(gv, limit);
+                        uv = std::clamp(uv, -limit, limit);
+                    }
+                    const float silu = gv / (1.0F + std::exp(-gv));
+                    dst[j] = weight * (silu * uv);
                 }
-                const float silu = gv / (1.0F + std::exp(-gv));
-                dst[j] = weight * (silu * uv);
+            }
+            return;
+        }
+
+        alignas(64) float g_buf[kChunk * kTile];
+        alignas(64) float u_buf[kChunk * kTile];
+        float* gp[kChunk];
+        float* up_p[kChunk];
+        for (int i = 0; i < kChunk; ++i) {
+            gp[i] = g_buf + static_cast<std::ptrdiff_t>(i) * kTile;
+            up_p[i] = u_buf + static_cast<std::ptrdiff_t>(i) * kTile;
+        }
+        const float* xs_fp32[kChunk];
+        const std::byte* xs_bf16[kChunk];
+        const bool down_is_bf16 = (lm.types[2] == gguf::Type::TTIOM_MXFP4_CODED);
+        const std::size_t h_bf16_off = mxfp4::act_bytes(c0);
+
+        for (int s0 = es[e]; s0 < es[e + 1]; s0 += kChunk) {
+            const int n = std::min(kChunk, es[e + 1] - s0);
+            for (int i = 0; i < n; ++i) {
+                const int row = t.slot_row()[s0 + i];
+                xs_fp32[i] = m.x_data_ + static_cast<std::size_t>(row) * static_cast<std::size_t>(m.hidden_);
+                if (lm.needs_x_bf16) {
+                    xs_bf16[i] = m.x_bf16_row(row);
+                }
+            }
+            eval_card_rows_avx512(lm.types[0], gate, unit, kt, n, xs_fp32, xs_bf16, gp);
+            eval_card_rows_avx512(lm.types[1], up, unit, kt, n, xs_fp32, xs_bf16, up_p);
+            for (int i = 0; i < n; ++i) {
+                const float weight = t.slot_weight()[s0 + i];
+                if (down_is_bf16) {
+                    alignas(64) float h_tmp[kTile];
+                    mxfp4::h_block(gp[i], up_p[i], weight, limit, h_tmp);
+                    mxfp4::round_row(h_tmp, kTile, m.h_bf16_slot(s0 + i) + h_bf16_off);
+                } else {
+                    card::swiglu_block_fp32(gp[i], up_p[i], weight, limit, m.h_slot(s0 + i) + c0);
+                }
             }
         }
     }
@@ -312,12 +401,44 @@ private:
         const std::byte* down = t.record(e) + lm.down_offset;
         const int kt = m.inter_ / kTile;
 
-        std::array<float, kTile> o_buf{};
-        for (int s = es[e]; s < es[e + 1]; ++s) {
-            eval_card_block(lm.types[2], down, block, kt, m.h_slot(s), o_buf.data());
-            float* yr = m.y_data_ + static_cast<std::size_t>(t.slot_row()[s]) * static_cast<std::size_t>(hidden) + c0;
-            for (int j = 0; j < kTile; ++j) {
-                yr[j] += o_buf[j];
+        if (!m.use_avx512_) {
+            std::array<float, kTile> o_buf{};
+            for (int s = es[e]; s < es[e + 1]; ++s) {
+                eval_card_block(lm.types[2], down, block, kt, m.h_slot(s), o_buf.data());
+                float* yr =
+                    m.y_data_ + static_cast<std::size_t>(t.slot_row()[s]) * static_cast<std::size_t>(hidden) + c0;
+                for (int j = 0; j < kTile; ++j) {
+                    yr[j] += o_buf[j];
+                }
+            }
+            return;
+        }
+
+        alignas(64) float o_buf[kChunk * kTile];
+        float* op[kChunk];
+        for (int i = 0; i < kChunk; ++i) {
+            op[i] = o_buf + static_cast<std::ptrdiff_t>(i) * kTile;
+        }
+        const float* hs_fp32[kChunk];
+        const std::byte* hs_bf16[kChunk];
+        const bool down_is_bf16 = (lm.types[2] == gguf::Type::TTIOM_MXFP4_CODED);
+
+        for (int s0 = es[e]; s0 < es[e + 1]; s0 += kChunk) {
+            const int n = std::min(kChunk, es[e + 1] - s0);
+            for (int i = 0; i < n; ++i) {
+                if (down_is_bf16) {
+                    hs_bf16[i] = m.h_bf16_slot(s0 + i);
+                } else {
+                    hs_fp32[i] = m.h_slot(s0 + i);
+                }
+            }
+            eval_card_rows_avx512(lm.types[2], down, block, kt, n, hs_fp32, hs_bf16, op);
+            for (int i = 0; i < n; ++i) {
+                float* yr =
+                    m.y_data_ + static_cast<std::size_t>(t.slot_row()[s0 + i]) * static_cast<std::size_t>(hidden) + c0;
+                for (int j = 0; j < kTile; ++j) {
+                    yr[j] += op[i][j];
+                }
             }
         }
     }
@@ -326,6 +447,8 @@ private:
     PickTable table_;
     int hidden_;
     int inter_;
+    bool use_avx512_ = false;
+    Scratch xa_;
     Scratch ha_;
     JobTimes times_;
     std::chrono::steady_clock::time_point started_;
@@ -382,6 +505,9 @@ public:
             lm.down_offset = lm.slice_bytes[0] + lm.slice_bytes[1];
             const std::uint64_t payload = lm.slice_bytes[0] + lm.slice_bytes[1] + lm.slice_bytes[2];
             lm.slot_bytes = (payload + 4095ULL) / 4096ULL * 4096ULL;
+            lm.needs_x_bf16 =
+                (lm.types[0] == gguf::Type::TTIOM_MXFP4_CODED || lm.types[1] == gguf::Type::TTIOM_MXFP4_CODED);
+            layout_.needs_x_bf16 = layout_.needs_x_bf16 || lm.needs_x_bf16;
         }
     }
 
@@ -408,8 +534,10 @@ public:
     bool copies_feed_promotions() const override { return true; }
 
     std::uint64_t sweep_row_scratch() const override {
-        return static_cast<std::uint64_t>(layout_.shape.k) * static_cast<std::uint64_t>(layout_.shape.inter) *
-               sizeof(float);
+        const std::uint64_t x_row =
+            layout_.needs_x_bf16 ? static_cast<std::uint64_t>(mxfp4::act_bytes(layout_.shape.dim)) : 0ULL;
+        return x_row + static_cast<std::uint64_t>(layout_.shape.k) * static_cast<std::uint64_t>(layout_.shape.inter) *
+                           sizeof(float);
     }
 
     std::uint64_t scratch_bytes(int max_rows) const override { return card_scratch_bytes(layout_, max_rows); }

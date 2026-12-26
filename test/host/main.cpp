@@ -20,7 +20,8 @@ int main(int argc, char** argv) {
     bool mxfp4 = false;
     for (int i = 1; i < argc; ++i) {
         baseline_only = baseline_only || std::strcmp(argv[i], "--test-suite=pool") == 0 ||
-                        std::strcmp(argv[i], "--test-suite=quant_registry") == 0;
+                        std::strcmp(argv[i], "--test-suite=quant_registry") == 0 ||
+                        std::strcmp(argv[i], "--test-suite=card_hostform") == 0;
         mxfp4 = mxfp4 || std::strncmp(argv[i], "--test-suite=mxfp4", 18) == 0 ||
                 std::strcmp(argv[i], "--test-suite=hostform") == 0 ||
                 std::strcmp(argv[i], "--test-suite=block_mxfp4") == 0 ||

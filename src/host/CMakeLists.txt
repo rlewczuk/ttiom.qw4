@@ -8,6 +8,8 @@ target_sources(libttiom
         bfp8_face_encode_avx512.hpp
         card_host_form.cpp
         card_host_form.hpp
+        card_host_kernels.cpp
+        card_host_kernels.hpp
         cpu_features.cpp
         cpu_features.hpp
         f16_kernels.cpp
@@ -79,9 +81,10 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/iq_avx512.cpp
     PROPERTIES COMPILE_OPTIONS "${ttiom_host_isa};-mavx512vpopcntdq"
 )
 
-# The MXFP4 and float kernels (K-BF16) need AVX512_BF16 and no VNNI; cpu_features.cpp checks their set.
+# The MXFP4, Card, and float kernels (K-BF16) need AVX512_BF16 and no VNNI; cpu_features.cpp checks their set.
 set(ttiom_host_mxfp4_isa -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512bf16 -ffp-contract=off)
 set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/card_host_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/float_kernels.cpp
     TARGET_DIRECTORY libttiom
@@ -99,6 +102,7 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/f16_kernels.cpp
 # initializer (it would run that ISA's code before main, ahead of the CPU check).
 set_property(GLOBAL APPEND PROPERTY ttiom_host_isa_sources
     ${ttiom_host_kernel_sources}
+    ${CMAKE_CURRENT_SOURCE_DIR}/card_host_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/iq_avx512.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_kernels.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/float_kernels.cpp
