@@ -587,40 +587,60 @@ enum class Part : std::uint8_t { engram, gdn, qsa };
 
 std::string part_name(Part p) { return p == Part::engram ? "Engram" : p == Part::gdn ? "GDN" : "QSA"; }
 
-// One part's run of `s` at `layer` on Session `session` of f's golden set, through the stage tests' calls
-// (support/stage_calls.hpp); the driver compares every point it emits on every step within bounds. Returns the
-// captured points.
-std::map<std::string, t::Captured> part_run(
-    Fixture& f, const std::string& set, int layer, Part part, const t::Schedule& s, int session) {
-    t::Driver d(f, set, layer);
-    d.session = session;
-    if (part == Part::engram) {
-        t::GoldenEngramSource source;
-        t::EngramHook hook(f, t::golden_engram_stage(source, d.golden()));
-        return d.run(
-            s,
-            {"engram.key", "engram.query", "engram.value", "engram.gated", "engram.conv_in", "engram.out"},
-            [&](t::StepContext& c) { t::engram_call(hook, c); });
+// One (layer, part)'s reusable driver and hook across sessions and schedules: constructs Golden/CeilingReport,
+// Program shapes, EngramHook (for Part::engram), and golden-pick overrides (for Part::qsa) once instead of per
+// session and schedule.
+struct PartRunner {
+    int layer;
+    Part part;
+    t::Driver driver;
+    std::unique_ptr<t::GoldenEngramSource> engram_source;
+    std::unique_ptr<t::EngramHook> engram_hook;
+    std::vector<std::string> gdn_points;
+
+    PartRunner(Fixture& f, const std::string& set, int l, Part p) : layer(l), part(p), driver(f, set, l) {
+        if (part == Part::engram) {
+            engram_source = std::make_unique<t::GoldenEngramSource>();
+            engram_hook = std::make_unique<t::EngramHook>(f, t::golden_engram_stage(*engram_source, driver.golden()));
+        } else if (part == Part::qsa) {
+            t::use_golden_picks(driver, layer);
+        } else {
+            const q::GdnFuse fuse = f.recipe().gdn_fuse();
+            gdn_points = {"gdn.qkv", "gdn.z", "gdn.a", "gdn.b"};
+            if (!fuse.gates) {
+                gdn_points.emplace_back("gdn.g");
+                gdn_points.emplace_back("gdn.beta");
+            }
+            if (!fuse.norm) {
+                gdn_points.emplace_back("gdn.core");
+            }
+            gdn_points.emplace_back("gdn.normed");
+            gdn_points.emplace_back("attn.y");
+        }
     }
-    if (part == Part::qsa) {
-        t::use_golden_picks(d, layer);
-        return d.run(s, {"qsa.gate", "qsa.attn", "qsa.gated", "attn.y"}, [&](t::StepContext& c) { t::qsa_call(d, c); });
+
+    // One part's run of `s` at `layer` on Session `session` of f's golden set, through the stage tests' calls
+    // (support/stage_calls.hpp); the driver compares every point it emits on every step within bounds. Returns the
+    // captured points.
+    std::map<std::string, t::Captured> run(const t::Schedule& s, int session) {
+        driver.session = session;
+        if (part == Part::engram) {
+            return driver.run(
+                s,
+                {"engram.key", "engram.query", "engram.value", "engram.gated", "engram.conv_in", "engram.out"},
+                [&](t::StepContext& c) { t::engram_call(*engram_hook, c); });
+        }
+        if (part == Part::qsa) {
+            return driver.run(
+                s, {"qsa.gate", "qsa.attn", "qsa.gated", "attn.y"}, [&](t::StepContext& c) { t::qsa_call(driver, c); });
+        }
+        return t::run_segments(driver, s, gdn_points, [&](t::StepContext& c) { t::gdn_call(c); });
     }
-    const q::GdnFuse fuse = f.recipe().gdn_fuse();
-    std::vector<std::string> gdn_points = {"gdn.qkv", "gdn.z", "gdn.a", "gdn.b"};
-    if (!fuse.gates) {
-        gdn_points.emplace_back("gdn.g");
-        gdn_points.emplace_back("gdn.beta");
-    }
-    if (!fuse.norm) {
-        gdn_points.emplace_back("gdn.core");
-    }
-    gdn_points.emplace_back("gdn.normed");
-    gdn_points.emplace_back("attn.y");
-    return t::run_segments(d, s, gdn_points, [&](t::StepContext& c) { t::gdn_call(c); });
-}
+};
 
 // The source (Session 0, golden-loaded) and the restored Session 1 on the same schedule, the latter bitwise equal.
+// The parts in `runs` touch disjoint state parts/layers, so Session 0 is loaded and copied into Session 1 once per
+// schedule rather than once per (schedule, part).
 void golden_restore_case(
     Fixture& f,
     const std::string& set,
@@ -629,19 +649,24 @@ void golden_restore_case(
     const std::vector<int>& gdn,
     const std::vector<int>& qsa,
     const std::vector<t::Schedule>& schedules) {
+    REQUIRE(!runs.empty());
+    std::vector<std::unique_ptr<PartRunner>> runners;
+    runners.reserve(runs.size());
+    for (const auto& [layer, part] : runs) {
+        runners.push_back(std::make_unique<PartRunner>(f, set, layer, part));
+    }
     for (const t::Schedule& s : schedules) {
-        for (const auto& [layer, part] : runs) {
-            const std::string what = set + " L" + std::to_string(layer) + " " + part_name(part) + " from " +
-                                     std::to_string(R) +
+        load_source(f, runners.front()->driver.golden(), R, gdn, qsa);
+        copy_source(f, R);
+        for (const auto& runner : runners) {
+            const std::string what = set + " L" + std::to_string(runner->layer) + " " + part_name(runner->part) +
+                                     " from " + std::to_string(R) +
                                      (s.segments.front().shape == t::Shape::Chunk ? " Chunk" : " Score16");
             CAPTURE(what);
-            const t::Driver loader(f, set, layer);
-            load_source(f, loader.golden(), R, gdn, qsa);
-            copy_source(f, R);
             MESSAGE(what << ": the source Session 0");
-            const auto source = part_run(f, set, layer, part, s, 0);
+            const auto source = runner->run(s, 0);
             MESSAGE(what << ": Session 1, restored from Session 0's rows and point");
-            const auto restored = part_run(f, set, layer, part, s, 1);
+            const auto restored = runner->run(s, 1);
             REQUIRE(restored.size() == source.size());
             for (const auto& [name, c] : source) {
                 CAPTURE(name);

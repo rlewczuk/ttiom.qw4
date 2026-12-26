@@ -655,9 +655,12 @@ ttiom_add_test(NAME qwen4_kv_io COMMAND test_qwen4_kv_io --test-suite=copy
                LABEL device NEEDS TTIOM_MODEL)
 # qwen4_kv_io_golden (suite golden): s1's state/64 loaded into Session 0 by the owners' loaders, its rows and point
 # restored into Session 1; Engram and GDN at layer 1, QSA at layer 3, over Chunk and Score16 [64, 96) + Decode, both
-# Sessions within the per-layer bounds, Session 1 bitwise equal to Session 0. qwen4_kv_io + qwen4_kv_io_golden: 5.1 s
-# and 2.9 s entries with the fixture loads (2026-12-10 Quickcheck, warm kernel cache, load 1.6–2.0); write nothing
-# besides tt-metal's logs.
+# Sessions within the per-layer bounds, Session 1 bitwise equal to Session 0. 1.18–1.33 s case / 1.69 s warm entry on
+# quiet ttb1 (2026-12-26, 10 runs, load 2.07–10.64, io full avg60 0.15–5.93; baseline before Driver/copy reuse: 2.06 s
+# case / 9.51 s cold-cache entry at load 1.50–2.31, io full avg60 0.00–2.14); writes nothing besides tt-metal's logs.
+# Loaded-machine reason (015-QW4-PERF/KV-IO-GOLDEN-SLOW-15S): quiet 1.3 s case / 1.7 s entry (load 2.1, io 0.15),
+# loaded up to 14.9 s case / 63.3 s entry (load 1.63->22.45, io full avg60 0.37->5.51) from host/I/O contention during
+# fixture weight load (~200 MB) and device open; required in Quickcheck for golden KV I/O restore coverage.
 ttiom_add_test(NAME qwen4_kv_io_golden COMMAND test_qwen4_kv_io --test-suite=golden
                LABEL device NEEDS TTIOM_MODEL TTIOM_DATA_DIR)
 # qwen4_kv_io_golden_l1 (long, suite golden_l1): l1's state/2048 at layers 3 and 39 (QSA's K, V and tails past 2,048
