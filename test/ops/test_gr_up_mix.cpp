@@ -263,20 +263,27 @@ std::vector<float> host_gr_up_mix_fp64(
     const std::vector<float>& w_dequant,
     std::uint32_t m_live) {
     std::vector<float> out(std::size_t{m_live} * kGrUpMixOutCols, 0.0F);
+    std::vector<double> dots(kGrUpMixN);
     for (std::uint32_t r = 0; r < m_live; ++r) {
+        std::fill(dots.begin(), dots.end(), 0.0);
+        const float* act_r = act.data() + std::size_t{r} * kGrUpMixK;
+        for (std::uint32_t k = 0; k < kGrUpMixK; ++k) {
+            const double a = static_cast<double>(act_r[k]);
+            const float* w_k = w_dequant.data() + std::size_t{k} * kGrUpMixN;
+            for (std::uint32_t col = 0; col < kGrUpMixN; ++col) {
+                dots[col] += a * static_cast<double>(w_k[col]);
+            }
+        }
+        const float* xn_r = xn.data() + std::size_t{r} * kGrUpMixN;
+        float* out_r = out.data() + std::size_t{r} * kGrUpMixOutCols;
         for (std::uint32_t c = 0; c < kGrUpMixOutCols; ++c) {
             double acc = 0.0;
             for (std::uint32_t s = 0; s < kGrUpMixStreams; ++s) {
                 const std::uint32_t col = s * kGrUpMixOutCols + c;
-                double dot = 0.0;
-                for (std::uint32_t k = 0; k < kGrUpMixK; ++k) {
-                    dot += static_cast<double>(act[std::size_t{r} * kGrUpMixK + k]) *
-                           static_cast<double>(w_dequant[std::size_t{k} * kGrUpMixN + col]);
-                }
-                const double g = 1.0 / (1.0 + std::exp(-dot));
-                acc += 0.25 * g * static_cast<double>(xn[std::size_t{r} * kGrUpMixN + col]);
+                const double g = 1.0 / (1.0 + std::exp(-dots[col]));
+                acc += 0.25 * g * static_cast<double>(xn_r[col]);
             }
-            out[std::size_t{r} * kGrUpMixOutCols + c] = static_cast<float>(acc);
+            out_r[c] = static_cast<float>(acc);
         }
     }
     return out;

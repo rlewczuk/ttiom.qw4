@@ -19,6 +19,7 @@
 #include <tt-metalium/program_cache.hpp>
 #include <ttnn/device.hpp>
 #include <ttnn/operations/core/core.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
@@ -137,13 +138,12 @@ struct Dst {
         }
     }
 
-    void check_bits(const Bits& expected, const std::string& what) const {
-        const Bits got = bits(tensor.to_vector<float>());
+    static void check_bit_vectors(const Bits& got, const Bits& expected, std::uint32_t w, const std::string& what) {
         REQUIRE(got.size() == expected.size());
         std::set<std::uint32_t> wrong;
         for (std::size_t k = 0; k < got.size(); ++k) {
             if (got[k] != expected[k]) {
-                wrong.insert(static_cast<std::uint32_t>(k / width));
+                wrong.insert(static_cast<std::uint32_t>(k / w));
             }
         }
         if (wrong.empty()) {
@@ -162,6 +162,10 @@ struct Dst {
             }
         }
         FAIL_CHECK(what << ": " << wrong.size() << " rows differ (" << list << ")");
+    }
+
+    void check_bits(const Bits& expected, const std::string& what) const {
+        check_bit_vectors(bits(tensor.to_vector<float>()), expected, width, what);
     }
 
     void check(const std::string& what) const { check_bits(host, what); }
@@ -193,21 +197,37 @@ Ids scattered_ids(std::uint32_t r, std::uint32_t t, std::uint64_t seed, bool wit
 TEST_CASE("qwen prefill shapes: bit-exact against untilize + write_rows and host scatter") {
     constexpr std::uint32_t W = 2048;
     constexpr std::uint32_t T = 16384;
+    // Upload the 128 MiB base destination once and reset got/ref on-device per R (avoids 11 redundant 128 MiB H2D
+    // uploads and 6 redundant 128 MiB D2H readbacks).
+    const Dst base(T, W, 0x1002ULL);
+    const TensorSpec dst_spec = spec(DataType::FLOAT32, {1, 1, T, W});
+    ttnn::Tensor got_tensor = ttnn::create_device_tensor(dst_spec, &device());
+    ttnn::Tensor ref_tensor = ttnn::create_device_tensor(dst_spec, &device());
     for (const std::uint32_t R : {4096U, 2048U, 1024U, 512U, 128U, 32U}) {
         const std::uint64_t seed = 0x1000ULL + R;
         const Src src(R, W, seed);
         const Ids ids = scattered_ids(R, T, seed + 1, R >= 64);
         const ttnn::Tensor rows = ids_tensor(ids);
 
-        Dst got(T, W, seed + 2);
-        untilize_row_scatter(src.tensor, rows, got.tensor, 0);
-        got.apply(src.host, ids, 0);
-        got.check("host scatter R=" + std::to_string(R));
+        ttnn::copy(base.tensor, got_tensor);
+        untilize_row_scatter(src.tensor, rows, got_tensor, 0);
+        const Bits got_bits = bits(got_tensor.to_vector<float>());
+        Bits expected_host = base.host;
+        for (std::size_t r = 0; r < ids.size(); ++r) {
+            if (ids[r] < T) {
+                std::copy_n(
+                    src.host.begin() + static_cast<std::ptrdiff_t>(r * W),
+                    W,
+                    expected_host.begin() + static_cast<std::ptrdiff_t>(std::size_t{ids[r]} * W));
+            }
+        }
+        Dst::check_bit_vectors(got_bits, expected_host, W, "host scatter R=" + std::to_string(R));
 
         // Also compare bit-for-bit against main's ttnn::untilize + ops::write_rows path.
-        Dst ref(T, W, seed + 2);
-        write_rows(ttnn::untilize(src.tensor), rows, ref.tensor, 0);
-        got.check_bits(bits(ref.tensor.to_vector<float>()), "untilize+write_rows R=" + std::to_string(R));
+        ttnn::copy(base.tensor, ref_tensor);
+        write_rows(ttnn::untilize(src.tensor), rows, ref_tensor, 0);
+        Dst::check_bit_vectors(
+            got_bits, bits(ref_tensor.to_vector<float>()), W, "untilize+write_rows R=" + std::to_string(R));
     }
 }
 

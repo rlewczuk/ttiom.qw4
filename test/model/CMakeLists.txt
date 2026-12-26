@@ -98,11 +98,11 @@ target_link_libraries(test_drafter_device
         ttiom_dense_test_support
         ttiom_test_main
 )
-# qwen4_drafter_device default cases (all <= 10 s on quiet ttb1, load 1.01 -> 53.92 / focused load 7.81 -> 2.01,
-# io full avg60 0.05 -> 0.41, 2026-12-26): whole entry ~21.3 s, max case 4.6 s ("fast path sequences..."); prefers
-# local sibling *-mtp.gguf over NFS, and every case opens at most one 40-layer FullStack (shared_drafter() at
-# verify_rows=16, prefix-head pf after full-head reference, fast_drafter() at verify_rows=4, and a 1-layer Recipe +
-# DrafterProgram for unfused GR fallback).
+# qwen4_drafter_device default cases (all <= 10 s on quiet ttb1, load 2.63 -> 1.52, io full avg60 0.10 -> 0.73,
+# 2026-12-26): whole entry ~17.2 s, max case ~4.5 s ("fast path sequences..."); prefers local sibling *-mtp.gguf over
+# NFS, checks drafter_fill=false on shared_drafter() (no-Drafter 40-layer open checked on qwen4_trace's shared
+# FullStack), and every case opens at most one 40-layer FullStack (shared_drafter() at verify_rows=16, prefix-head pf
+# after full-head reference, fast_drafter() at verify_rows=4, and a 1-layer Recipe + DrafterProgram for unfused GR).
 ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device LABEL device NEEDS TTIOM_MODEL)
 
 # DRAFTER-PREFILL default device tests (fixture-sized context_length=2048, chunk_tokens=64, sweep_tokens=128,
@@ -126,9 +126,9 @@ ttiom_add_test(NAME qwen4_drafter_prefill_device
                COMMAND test_drafter_prefill_device --test-suite-exclude=long
                LABEL device NEEDS TTIOM_MODEL)
 # Opt-in 40-layer fill-on vs fill-off bitwise Backbone isolation (opens two 40-layer FullStacks sequentially; writes
-# < 1 MiB besides tt-metal logs). Fast default checks in qwen4_drafter_prefill_device cover mixed 32-row Session 1
-# isolation on SharedFillStack and a sessions=1 FullStack drafter_fill=false open verifying memory().drafter_fill == 0
-# and no D_F trace capture.
+# < 1 MiB besides tt-metal logs). Fast default checks cover mixed 32-row Session 1 isolation on SharedFillStack and
+# capture_order in qwen4_drafter_prefill_device, plus the 40-layer drafter_fill=false FullStack open (0 drafter_fill
+# bytes, no D_F trace) on qwen4_drafter_device's shared_drafter().
 # Run:
 #   scripts/device-run --device --timeout 450 -- ctest --test-dir build -R '^qwen4_drafter_prefill_device_long$'
 ttiom_add_test(NAME qwen4_drafter_prefill_device_long

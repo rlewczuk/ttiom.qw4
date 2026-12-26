@@ -684,24 +684,16 @@ TEST_CASE("drafter prefill device: mixed 32-row step leaves decode session bitwi
     CHECK(mix_s1_bb.point == solo_s1_bb.point);
 }
 
-TEST_CASE("drafter prefill device: fill-off allocates 0 drafter_fill bytes and captures no D_F trace") {
+TEST_CASE("drafter prefill device: fill-off capture_order omits D_F") {
+    // The 40-layer FullStack drafter_fill=false open check (memory().drafter_fill == 0 and no D_F trace captured)
+    // runs on qwen4_drafter_device's shared_drafter() (which opens a 40-layer FullStack with drafter_fill=false),
+    // avoiding a duplicate 40-layer FullStack open here; full fill-off isolation is in
+    // qwen4_drafter_prefill_device_long.
     const auto has_df_id = [](const std::vector<SegmentId>& ids) {
         return std::any_of(ids.begin(), ids.end(), [](SegmentId id) { return id.kind == SegmentId::Kind::D_F; });
     };
     CHECK_FALSE(has_df_id(ttiom::dense::capture_order(40, {}, {0}, /*drafter_fill=*/false)));
     CHECK(has_df_id(ttiom::dense::capture_order(40, {}, {0}, /*drafter_fill=*/true)));
-
-    release_shared_fill();
-    tq::FullStack off(tq::FullStackOptions{
-        .sessions = 1,
-        .context_length = kContextLength,
-        .chunk_tokens = kChunkTokens,
-        .sweep_tokens = kSweepTokens,
-        .drafter = &shared_drafter_gguf(),
-        .drafter_fill = false,
-        .replay = true});
-    CHECK_FALSE(has_df_trace(off));
-    CHECK(off.stack().memory().drafter_fill == 0);
 }
 
 TEST_SUITE("long") {

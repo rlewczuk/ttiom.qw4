@@ -215,21 +215,14 @@ void reset_shared_drafter() { shared_drafter_slot().reset(); }
 
 }  // namespace
 
-TEST_CASE("drafter device: recipe without Drafter throws logic_error, allocates no Drafter buffer, captures no D_*") {
-    tq::FullStack fs(tq::FullStackOptions{
-        .sessions = 1,
-        .context_length = 4096,
-        .chunk_tokens = 32,
-        .drafter_head_vocab = 98304,
-        .drafter = nullptr,
-        .replay = true});
-    CHECK_THROWS_AS((void)fs.stack().drafter(), std::logic_error);
-    CHECK(fs.stack().memory().drafter_weights == 0);
-    CHECK(dt::drafter_head_vocab(fs.stack()) == static_cast<std::size_t>(fs.recipe().args().vocab_size));
+// No-Drafter 40-layer FullStack isolation (throws logic_error, 0 drafter_weights, vocab_size head, no D_A/D_B/D_H)
+// is checked on qwen4_trace's already-open no-Drafter FullStack ("Capture: no-Drafter stack...").
+TEST_CASE("drafter device: fill-off allocates 0 drafter_fill bytes and captures no D_F trace") {
+    auto& sd = shared_drafter();
+    auto& fs = *sd.fs;
+    CHECK(fs.stack().memory().drafter_fill == 0);
     for (const auto& [id, bytes] : fs.traces().bytes) {
-        CHECK(id.kind != SegmentId::Kind::D_A);
-        CHECK(id.kind != SegmentId::Kind::D_B);
-        CHECK(id.kind != SegmentId::Kind::D_H);
+        CHECK(id.kind != SegmentId::Kind::D_F);
     }
 }
 

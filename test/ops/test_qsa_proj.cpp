@@ -553,16 +553,21 @@ std::vector<float> host_matmul_fp64_rows(
     pool.reserve(n_threads);
     for (std::uint32_t tid = 0; tid < n_threads; ++tid) {
         pool.emplace_back([&, tid]() {
+            std::vector<double> acc(n);
             for (std::size_t ri = tid; ri < rows.size(); ri += n_threads) {
                 const std::uint32_t r = rows[ri];
                 const float* xr = x.data() + std::size_t{r} * k;
                 float* yr = y.data() + ri * n;
-                for (std::uint32_t c = 0; c < n; ++c) {
-                    double acc = 0.0;
-                    for (std::uint32_t i = 0; i < k; ++i) {
-                        acc += static_cast<double>(xr[i]) * static_cast<double>(w[std::size_t{i} * n + c]);
+                std::fill(acc.begin(), acc.end(), 0.0);
+                for (std::uint32_t i = 0; i < k; ++i) {
+                    const double xi = static_cast<double>(xr[i]);
+                    const float* wi = w.data() + std::size_t{i} * n;
+                    for (std::uint32_t c = 0; c < n; ++c) {
+                        acc[c] += xi * static_cast<double>(wi[c]);
                     }
-                    yr[c] = static_cast<float>(acc);
+                }
+                for (std::uint32_t c = 0; c < n; ++c) {
+                    yr[c] = static_cast<float>(acc[c]);
                 }
             }
         });

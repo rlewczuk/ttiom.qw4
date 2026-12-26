@@ -19,6 +19,7 @@
 #include <set>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -107,7 +108,9 @@ Shared& shared() {
         std::ostringstream out;
         std::streambuf* old = std::cout.rdbuf(out.rdbuf());
         try {
-            s->full = std::make_unique<t::FullStack>(t::FullStackOptions{});
+            // Passing drafter_head_vocab without a Drafter also lets Capture check no-Drafter isolation
+            // without opening a separate 40-layer FullStack in qwen4_drafter_device.
+            s->full = std::make_unique<t::FullStack>(t::FullStackOptions{.drafter_head_vocab = 98304});
         } catch (...) {
             std::cout.rdbuf(old);
             throw;
@@ -214,6 +217,20 @@ TEST_SUITE("fast") {
         CAPTURE(line);
         CHECK(line.find(" s; dense traces: 82 segments, total ") != std::string::npos);
         CHECK(line.find(", largest ") != std::string::npos);
+    }
+
+    TEST_CASE("Capture: no-Drafter stack throws on drafter(), allocates 0 drafter bytes, captures no D_*") {
+        t::FullStack& fs = *shared().full;
+        CHECK_THROWS_AS((void)fs.stack().drafter(), std::logic_error);
+        CHECK(fs.stack().memory().drafter_weights == 0);
+        CHECK(
+            ttiom::dense::testing::drafter_head_vocab(fs.stack()) ==
+            static_cast<std::size_t>(fs.recipe().args().vocab_size));
+        for (const auto& [id, bytes] : fs.traces().bytes) {
+            CHECK(id.kind != SegmentId::Kind::D_A);
+            CHECK(id.kind != SegmentId::Kind::D_B);
+            CHECK(id.kind != SegmentId::Kind::D_H);
+        }
     }
 
     // Every segment eagerly at the chunk shape, then at 32 (with H variant Hv1), then every segment capturing at 32
