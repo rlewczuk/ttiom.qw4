@@ -666,12 +666,13 @@ TEST_CASE("head § 6C shortlist + exact FP32 CPU rescore (bfp8 and bfp4) model s
         REQUIRE(recipe.host_head_bf16().size() == vocab * static_cast<std::size_t>(recipe.args().hidden_size));
         CHECK(report.weights > 0);
 
-        // Coexistence regression test: R = 32 decode Program holds FusedGrScratch L1 buffers while R = 2048 chunk
-        // Program runs head_only() (ds::Linear::run_sharded), as in Runtime::capture() under qwen4.gr.fused=true.
+        // Coexistence regression test (run once on bfp8; L1 layout is independent of bfp8 vs bfp4): R = 32 decode
+        // Program holds FusedGrScratch L1 buffers while R = 2048 chunk Program runs head_only()
+        // (ds::Linear::run_sharded), as in Runtime::capture() under qwen4.gr.fused=true.
         dense::ShapeEnv env{.device = ttiom::test::dense::device(), .R = t::kDecodeR, .config = cfg};
         auto prog = recipe.program(env);
         prog->head().warm();
-        {
+        if (std::string_view(mode) == "bfp8") {
             dense::ShapeEnv chunk_env{.device = ttiom::test::dense::device(), .R = cfg.chunk_tokens, .config = cfg};
             auto chunk_prog = recipe.program(chunk_env);
             const dense::Step chunk_step{
@@ -1297,6 +1298,42 @@ TEST_CASE(
     }
 }
 
+namespace {
+
+// Shared top-only ordinary Bfp8B (HiFi4) recipe for gr_hc + lm_head, reused across the ordinary Bfp8B head case and
+// the dense_lossy ordinary-vs-LoFi case to avoid a second 1 GiB lm_head.weight read/quantize/upload.
+struct SharedBfp8Top {
+    dense::Config config;
+    std::unique_ptr<q::Recipe> recipe;
+    dense::MemoryReport report;
+};
+
+SharedBfp8Top& shared_bfp8_top() {
+    static SharedBfp8Top* p = [] {
+        const ttiom::GgufSet& gguf = fast().gguf();
+        auto* s = new SharedBfp8Top{};
+        s->config.context_length = 4096;
+        s->config.chunk_tokens = 128;
+        s->config.sessions = 1;
+        s->config.gr_fused = true;
+        s->config.head_shortlist_rescore = "off";
+        s->config.dense_lossy = "gr_hc,lm_head";
+        q::RecipeOptions ropts;
+        ropts.layers = std::vector<int>{};
+        ropts.top = true;
+        ropts.allocate_state = false;
+        s->recipe =
+            std::make_unique<q::Recipe>(gguf, s->config, q::Precision{true, true, true, true}, std::move(ropts));
+        const dense::Context ctx{.device = ttiom::test::dense::device(), .gguf = &gguf};
+        s->recipe->load(ctx, s->report);
+        ttiom::test::dense::before_device_close([s] { delete s; });
+        return s;
+    }();
+    return *p;
+}
+
+}  // namespace
+
 TEST_CASE("head: ordinary Bfp8B lm_head without host rescoring (full logits, head_topk, Chunk Step, trace replay)") {
     namespace trace = ttnn::operations::trace;
     const ttiom::GgufSet& gguf = fast().gguf();
@@ -1304,39 +1341,11 @@ TEST_CASE("head: ordinary Bfp8B lm_head without host rescoring (full logits, hea
     const std::span<const std::int32_t> ids(g.tokens());
     const auto vocab = static_cast<std::size_t>(t::kVocab);
 
-    dense::Config cfg;
-    cfg.context_length = 4096;
-    cfg.chunk_tokens = 128;
-    cfg.sessions = 1;
-    cfg.gr_fused = true;
-    cfg.head_shortlist_rescore = "off";
-
-    auto load_rec = [&](bool compact) {
-        q::RecipeOptions ropts;
-        ropts.layers = std::vector<int>{};
-        ropts.top = true;
-        ropts.allocate_state = false;
-        if (compact) {
-            ropts.dense_override_for = [](ttiom::dense::MatrixRole,
-                                          std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {
-                using ttiom::dense::Fidelity;
-                using ttiom::dense::LogicalFormat;
-                using ttiom::dense::MatrixOverride;
-                if (name == "lm_head.weight" || name == "hyper_connection_mixer.input_mix_weight_down.weight" ||
-                    name == "hyper_connection_mixer.input_mix_weight_up.weight") {
-                    return MatrixOverride{.logical = LogicalFormat::Bfp8B, .fidelity = Fidelity::HiFi4};
-                }
-                return std::nullopt;
-            };
-        }
-        auto rec = std::make_unique<q::Recipe>(gguf, cfg, q::Precision{true, true, true, true}, std::move(ropts));
-        dense::MemoryReport rep;
-        const dense::Context ctx{.device = ttiom::test::dense::device(), .gguf = &gguf};
-        rec->load(ctx, rep);
-        return std::pair{std::move(rec), std::move(rep)};
-    };
-
-    const auto [rec, rep] = load_rec(true);
+    SharedBfp8Top& top = shared_bfp8_top();
+    const dense::Config& cfg = top.config;
+    const auto& rec = top.recipe;
+    const dense::MemoryReport& rep = top.report;
+    (void)rep;
     // Ordinary Bfp8B head must NOT allocate host_head_bf16_ (~970 MiB) or use CPU rescoring.
     CHECK(rec->host_head_bf16().empty());
     const dense::MatrixPlan& hp = rec->weights().plan("lm_head.weight");
@@ -1634,7 +1643,8 @@ TEST_CASE("head + gr: qwen4.dense_lossy default/explicit-off bitwise logits and 
     CHECK(host_def_digest == host_off_digest);
 
     // Ordinary vs lower-fidelity lossy sets dispatch different fidelities on identical BFLOAT8_B tiles.
-    const auto r_ord = run_top("gr_hc,lm_head", "", true);
+    SharedBfp8Top& ord_top = shared_bfp8_top();
+    const auto r_ord = eval_top(*ord_top.recipe, ord_top.config, ord_top.report.dense_plan->digest);
     const auto r_low = run_top("gr_hc,lm_head", "gr_hc=hifi2,lm_head=lofi", true);
     CHECK(r_ord.head_plan.logical == dense::LogicalFormat::Bfp8B);
     CHECK(r_ord.head_plan.fidelity == dense::Fidelity::HiFi4);

@@ -61,7 +61,10 @@ inline std::vector<std::string> gr_points(const Golden& g, int layer, bool gr_fu
 }
 
 // qwen4-fast's layers and the top at the ceiling precision: one upload per binary for every fast case.
-inline Fixture& fast() { return Fixture::get({.layers = {0, 1, 2, 3, 39}, .precision = std::nullopt, .top = true}); }
+// C=4,096 covers both s1 (0..104) and l1 (2,048..2,568) without allocating a 131,072-token KV cache.
+inline Fixture& fast() {
+    return Fixture::get({.layers = {0, 1, 2, 3, 39}, .precision = std::nullopt, .top = true, .context_length = 4096});
+}
 
 // Every layer and the top, at the ceiling precision or, hc unset, with Precision::hc false (suite `full`).
 inline Fixture& full(bool hc) {

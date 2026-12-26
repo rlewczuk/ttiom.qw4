@@ -98,10 +98,11 @@ target_link_libraries(test_drafter_device
         ttiom_dense_test_support
         ttiom_test_main
 )
-# qwen4_drafter_device default cases (all <= 10 s on quiet ttb1, load 0.89 -> 1.94, io full avg60 1.38 -> 0.79,
-# 2026-12-26): whole entry ~26 s, max case 5.8 s ("fast path sequences..."); every case opens at most one 40-layer
-# FullStack (shared_drafter() at verify_rows=16, prefix-head pf after full-head reference, fast_drafter() at
-# verify_rows=4, and a 1-layer Recipe + DrafterProgram for unfused GR fallback).
+# qwen4_drafter_device default cases (all <= 10 s on quiet ttb1, load 1.01 -> 53.92 / focused load 7.81 -> 2.01,
+# io full avg60 0.05 -> 0.41, 2026-12-26): whole entry ~21.3 s, max case 4.6 s ("fast path sequences..."); prefers
+# local sibling *-mtp.gguf over NFS, and every case opens at most one 40-layer FullStack (shared_drafter() at
+# verify_rows=16, prefix-head pf after full-head reference, fast_drafter() at verify_rows=4, and a 1-layer Recipe +
+# DrafterProgram for unfused GR fallback).
 ttiom_add_test(NAME qwen4_drafter_device COMMAND test_drafter_device LABEL device NEEDS TTIOM_MODEL)
 
 # DRAFTER-PREFILL default device tests (fixture-sized context_length=2048, chunk_tokens=64, sweep_tokens=128,
@@ -159,13 +160,13 @@ ttiom_add_test(NAME qwen4_drafter_prefill_model COMMAND test_drafter_prefill_mod
 
 # DRAFTER stage tests: fast (mtp-s1 per-layer + DRAFTER-FAST fast-path stage, device) and full (mtp-s1-ps, mtp-l1,
 # free runs, model).
-# qwen4_drafter_stage stays in the default device set: 4 fast cases, entry ~27 s (21.6 s mtp-s1 per-layer + 1.4 s
-# STREAM-REST smoke + 1.3 s fast-path stage + 2.4 s Bfp8B heterogeneous plan, load 7.96 -> 2.03, io full avg60
-# 3.72 -> 0.71 on ttb1, 2026-12-25). mtp-s1 per-layer uploads layer-40 Drafter dense + 256 routed experts + lm_head;
-# the other cases build layer-39 + Drafter Recipe/Program to check STREAM-REST, fast-path route_topk, and Bfp8B
-# heterogeneous plans. Together they check all 4 mtp-s1 per-layer phases (prefill, decode, chain/2, chain/3) and the
-# sole default-set numerical accuracy gate for the Drafter forward (014-QW4-MTP/DRAFTER); uses the default 180 s
-# device TIMEOUT.
+# qwen4_drafter_stage stays in the default device set: 4 fast cases, entry ~23 s (20.5 s mtp-s1 per-layer + 0.3 s
+# STREAM-REST smoke + 0.2 s fast-path stage + 1.3 s Bfp8B heterogeneous plan, load 7.81 -> 2.01, io full avg60
+# 0.05 -> 0.41 on ttb1, 2026-12-26). mtp-s1 per-layer uploads layer-40 Drafter dense + lm_head (local sibling
+# *-mtp.gguf when present) + 256 BF16 routed experts; the other cases build layer-39 + Drafter Recipe/Program from
+# the local sibling to check STREAM-REST, fast-path route_topk, and Bfp8B heterogeneous plans. Together they check all
+# 4 mtp-s1 per-layer phases (prefill, decode, chain/2, chain/3) and the sole default-set numerical accuracy gate for
+# the Drafter forward (014-QW4-MTP/DRAFTER); uses the default 180 s device TIMEOUT.
 # Full run: TTIOM_MODEL=... scripts/device-run --device --timeout 1800 -- ctest --test-dir build -R '^qwen4_drafter_stage_full$'
 add_executable(test_drafter_stage
         test_drafter_stage.cpp

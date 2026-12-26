@@ -354,6 +354,7 @@ TEST_CASE(
         .layers = {0},
         .precision = std::nullopt,
         .top = true,
+        .context_length = 4096,
         .gr_fused = false,
         .dense_stream = true,
         .dense_reordered = true,
@@ -362,6 +363,7 @@ TEST_CASE(
         .layers = {0},
         .precision = std::nullopt,
         .top = false,
+        .context_length = 4096,
         .gr_fused = false,
     });
     REQUIRE(f_exact.config().dense_stream);
@@ -370,6 +372,7 @@ TEST_CASE(
         .layers = {0},
         .precision = std::nullopt,
         .top = false,
+        .context_length = 4096,
         .gr_fused = false,
         .dense_stream = false,
         .dense_reordered = false,
@@ -809,13 +812,14 @@ TEST_CASE("GR fused R=512 and R=32: s1 layer 0 and l1 layer 3 boundary points, z
 }
 
 TEST_CASE("GR unfused (gr_fused=false): internal .gr. points on s1 layer 0") {
-    t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = false, .gr_fused = false});
+    t::Fixture& f = t::Fixture::get(
+        {.layers = {0}, .precision = std::nullopt, .top = false, .context_length = 4096, .gr_fused = false});
     REQUIRE_FALSE(f.recipe().gr_fused());
     gr_case(f, "s1", 0, fast_run("s1").schedules, kGrPoints);
 }
 
 TEST_CASE("GR read and write at Precision{} (hc off): s1 layer 0; the head without the top throws") {
-    t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = q::Precision{}, .top = false});
+    t::Fixture& f = t::Fixture::get({.layers = {0}, .precision = q::Precision{}, .top = false, .context_length = 4096});
     t::Driver d(f, "s1", 0);
     d.run(fast_run("s1").schedules.at(0), kGrPoints, gr_stages);
 
@@ -1077,7 +1081,7 @@ TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=51
 
     // Toggle-off (shared_expert_layout=off) disables shared_expert_reads_l1 and shared_y_writes_l1.
     {
-        t::Fixture& f_off = t::Fixture::get({.layers = {0}, .shared_expert_layout = "off"});
+        t::Fixture& f_off = t::Fixture::get({.layers = {0}, .context_length = 4096, .shared_expert_layout = "off"});
         t::Driver d_off(f_off, "s1", 0);
         const q::Buffers& b_off = d_off.program(t::kDecodeR).buffers();
         CHECK_FALSE(b_off.handoff.shared_expert_reads_l1);
@@ -1109,8 +1113,8 @@ TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=51
     CHECK_FALSE(b512.handoff.router_reads_l1);
 
     // R == 32, gr_fused == false: no L1 handoff buffers allocated.
-    t::Fixture& f_unfused =
-        t::Fixture::get({.layers = {0}, .precision = std::nullopt, .top = false, .gr_fused = false});
+    t::Fixture& f_unfused = t::Fixture::get(
+        {.layers = {0}, .precision = std::nullopt, .top = false, .context_length = 4096, .gr_fused = false});
     t::Driver d_unfused(f_unfused, "s1", 0);
     const q::Buffers& b_unfused = d_unfused.program(t::kDecodeR).buffers();
     CHECK_FALSE(b_unfused.attn_x_l1.has_value());
@@ -1121,7 +1125,7 @@ TEST_CASE("GR handoff: Buffers L1 allocation, aliasing, shard geometry, and R=51
     CHECK_FALSE(b_unfused.shared_y_l1.has_value());
 
     // R == 32, gr_fused == true, qwen4.router.fused=false: the unfused merged router does not read L1.
-    t::Fixture& f_router_unfused = t::Fixture::get({.layers = {0}, .router_fused = false});
+    t::Fixture& f_router_unfused = t::Fixture::get({.layers = {0}, .context_length = 4096, .router_fused = false});
     t::Driver d_router_unfused(f_router_unfused, "s1", 0);
     const q::Buffers& b32_router_unfused = d_router_unfused.program(t::kDecodeR).buffers();
     REQUIRE(b32_router_unfused.ffn_x_l1.has_value());
@@ -1720,7 +1724,7 @@ TEST_CASE("GR fused R=32: PointSink::preserves_fused_path preserves fused GR, L1
 }
 
 TEST_CASE("GR handoff: shared_expert_layout=fused opts in shared_expert_reads_l1 and shared_y_writes_l1") {
-    t::Fixture& f_fused = t::Fixture::get({.layers = {0}, .shared_expert_layout = "fused"});
+    t::Fixture& f_fused = t::Fixture::get({.layers = {0}, .context_length = 4096, .shared_expert_layout = "fused"});
     t::Driver d(f_fused, "s1", 0);
     q::Program& p = d.program(t::kDecodeR);
     q::Buffers& b = p.buffers();

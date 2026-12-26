@@ -94,7 +94,12 @@ const std::vector<std::pair<std::string, int>> kPermuted = {
     {"qsa.q_normed", 256}, {"qsa.k_normed", 256}, {"qsa.q", 256}, {"indexer.qk", 128}, {"indexer.q_normed", 128}};
 
 t::Fixture& fixture(std::vector<int> layers, std::optional<q::Precision> precision = std::nullopt, int sessions = 1) {
-    return t::Fixture::get({.layers = std::move(layers), .precision = precision, .top = false, .sessions = sessions});
+    return t::Fixture::get(
+        {.layers = std::move(layers),
+         .precision = precision,
+         .top = false,
+         .sessions = sessions,
+         .context_length = 4096});
 }
 
 q::QsaState& state(t::Fixture& f) {
@@ -1325,7 +1330,7 @@ TEST_SUITE("stage") {
     }
 
     TEST_CASE("qsa fused: s1 layer 3 F2 and F1 eager internal-point golden run passes all bounds") {
-        t::Fixture& f = t::Fixture::get({.layers = {kLayer}, .top = false, .qsa_fused = true});
+        t::Fixture& f = fused_stage_fixture(true);
         REQUIRE(f.recipe().qsa_fused());
         qsa_case(f, "s1", kLayer, schedule("s1", 1), {64, 96, 99, 104}, true);
         qsa_case(f, "s1", kLayer, schedule("s1", 0), {96, 99, 104}, true);
@@ -1447,9 +1452,21 @@ TEST_SUITE("stage") {
         for (const bool qsa_fused : {false, true}) {
             CAPTURE(qsa_fused);
             t::Fixture& f_stream = t::Fixture::get(
-                {.layers = {kL}, .top = false, .sessions = 1, .qsa_fused = qsa_fused, .dense_stream = true});
+                {.layers = {kL},
+                 .top = false,
+                 .sessions = 1,
+                 .context_length = kSmallC,
+                 .qsa_fused = qsa_fused,
+                 .dense_stream = true,
+                 .dense_reordered = false});
             t::Fixture& f_legacy = t::Fixture::get(
-                {.layers = {kL}, .top = false, .sessions = 1, .qsa_fused = qsa_fused, .dense_stream = false});
+                {.layers = {kL},
+                 .top = false,
+                 .sessions = 1,
+                 .context_length = kSmallC,
+                 .qsa_fused = qsa_fused,
+                 .dense_stream = false,
+                 .dense_reordered = false});
             CHECK(
                 f_stream.recipe().weights().plan("layers.3.self_attn.o_proj.weight").layout.kind ==
                 ttiom::dense::LayoutKind::BankOrder);
@@ -1540,6 +1557,7 @@ TEST_SUITE("stage") {
             .layers = {kL},
             .top = false,
             .sessions = 1,
+            .context_length = kSmallC,
             .qsa_fused = false,
             .dense_stream = true,
             .dense_reordered = true,
@@ -1548,6 +1566,7 @@ TEST_SUITE("stage") {
             .layers = {kL},
             .top = false,
             .sessions = 1,
+            .context_length = kSmallC,
             .qsa_fused = false,
             .dense_stream = true,
             .dense_reordered = false,
@@ -1556,6 +1575,7 @@ TEST_SUITE("stage") {
             .layers = {kL},
             .top = false,
             .sessions = 1,
+            .context_length = kSmallC,
             .qsa_fused = false,
             .dense_stream = false,
             .dense_reordered = false,

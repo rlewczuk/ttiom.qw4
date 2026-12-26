@@ -96,10 +96,43 @@ std::filesystem::path drafter_gguf_path() {
     return kDefaultDrafterGguf;
 }
 
+std::filesystem::path local_drafter_gguf_path() {
+    if (const char* env = std::getenv("TTIOM_DRAFTER");
+        env != nullptr && env[0] != '\0') {  // NOLINT(concurrency-mt-unsafe)
+        return env;
+    }
+    if (const char* model = std::getenv("TTIOM_MODEL");
+        model != nullptr && model[0] != '\0') {  // NOLINT(concurrency-mt-unsafe)
+        const std::filesystem::path mp(model);
+        const auto sibling = mp.parent_path() / (mp.stem().string() + "-mtp" + mp.extension().string());
+        if (std::filesystem::is_regular_file(sibling)) {
+            return sibling;
+        }
+    }
+    return kDefaultDrafterGguf;
+}
+
 const GgufSet& shared_drafter_gguf() {
     static std::unique_ptr<GgufSet> g;
     if (!g) {
         const auto p = drafter_gguf_path();
+        if (!std::filesystem::is_regular_file(p)) {
+            std::cerr << "skipped: no drafter GGUF at " << p.string() << "\n";
+            std::exit(77);
+        }
+        g = std::make_unique<GgufSet>(p);
+    }
+    return *g;
+}
+
+// Local sibling *-mtp.gguf when available (same BF16 dense layer-40 weights, avoids NFS latency).
+const GgufSet& shared_local_drafter_gguf() {
+    static std::unique_ptr<GgufSet> g;
+    if (!g) {
+        const auto p = local_drafter_gguf_path();
+        if (p == drafter_gguf_path()) {
+            return shared_drafter_gguf();
+        }
         if (!std::filesystem::is_regular_file(p)) {
             std::cerr << "skipped: no drafter GGUF at " << p.string() << "\n";
             std::exit(77);
@@ -233,7 +266,7 @@ void run_drafter_per_layer(std::string_view set_name, std::int64_t from_state, b
         .dense_reordered = dense_reordered};
 
     q::RecipeOptions ropt{
-        .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &shared_drafter_gguf()};
+        .layers = std::vector<int>{39}, .top = true, .allocate_state = true, .drafter = &shared_local_drafter_gguf()};
     q::Recipe recipe(shared_model_gguf(), cfg, precision, std::move(ropt));
     ttiom::dense::Context ctx{
         .device = td::device(),
@@ -992,7 +1025,7 @@ private:
 // sentinels, and Backbone's Router::run still selects "live_rows" with no active_row.
 void run_drafter_fast_path_stage() {
     const auto& model = shared_model_gguf();
-    const auto& drafter_gguf = shared_drafter_gguf();
+    const auto& drafter_gguf = shared_local_drafter_gguf();
     const auto& emb = shared_embedding();
     ttiom::dense::Config cfg{
         .context_length = 4'096,
@@ -1212,7 +1245,7 @@ void run_drafter_stream_rest_smoke() {
         .dense_reordered = true};
 
     q::RecipeOptions ropt{
-        .layers = std::vector<int>{39}, .top = false, .allocate_state = true, .drafter = &shared_drafter_gguf()};
+        .layers = std::vector<int>{39}, .top = false, .allocate_state = true, .drafter = &shared_local_drafter_gguf()};
     q::Recipe recipe(shared_model_gguf(), cfg, precision, std::move(ropt));
     ttiom::dense::Context ctx{
         .device = td::device(),
@@ -1353,7 +1386,7 @@ TEST_SUITE("fast") {
             .layers = std::vector<int>{39},
             .top = true,
             .allocate_state = true,
-            .drafter = &shared_drafter_gguf(),
+            .drafter = &shared_local_drafter_gguf(),
             .drafter_head_vocab = 98304,
             .dense_override_for = [](ttiom::dense::MatrixRole role,
                                      std::string_view name) -> std::optional<ttiom::dense::MatrixOverride> {

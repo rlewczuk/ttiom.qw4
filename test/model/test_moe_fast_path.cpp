@@ -68,6 +68,14 @@ std::filesystem::path drafter_gguf_path() {
         env != nullptr && env[0] != '\0') {  // NOLINT(concurrency-mt-unsafe)
         return env;
     }
+    if (const char* model = std::getenv("TTIOM_MODEL");
+        model != nullptr && model[0] != '\0') {  // NOLINT(concurrency-mt-unsafe)
+        const std::filesystem::path mp(model);
+        const auto sibling = mp.parent_path() / (mp.stem().string() + "-mtp" + mp.extension().string());
+        if (std::filesystem::is_regular_file(sibling)) {
+            return sibling;
+        }
+    }
     return kDefaultDrafterGguf;
 }
 
